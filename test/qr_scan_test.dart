@@ -262,13 +262,22 @@ void main() {
       expect(find.text('上一页'), findsOneWidget);
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
-    testWidgets('环境暗时框里出「轻触照亮」，点了开手电筒变「轻触关闭」，关灯前一直在；点画面对焦', (tester) async {
+    testWidgets('环境暗时取景框正下方出「轻触照亮」（不压码，在提示上方），点了开手电筒变「轻触关闭」，关灯前一直在；点画面对焦', (tester) async {
+      tester.view.physicalSize = _phone * 3;
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
       final fake = _fakeCamera();
       await _open(tester, QrScanPage(accept: (_) => null));
       expect(fake.created, 1);
       expect(find.text('轻触照亮'), findsNothing);
       _view(tester).onDark(true);
       await tester.pump();
+      // 取景框边长是屏幕短边的 0.68，在屏幕正中
+      final boxBottom = (_phone.height + _phone.width * .68) / 2;
+      final button = tester.getRect(find.ancestor(of: find.text('轻触照亮'), matching: find.byType(TextButton)));
+      expect(button.top, greaterThan(boxBottom));
+      expect(button.bottom, lessThan(tester.getRect(find.text('把二维码放入框内')).top));
+      expect(button.center.dx, closeTo(_phone.width / 2, 1));
       await tester.tap(find.text('轻触照亮'));
       await tester.pump();
       expect(fake.flashModes, [FlashMode.torch]);
