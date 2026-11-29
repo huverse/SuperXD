@@ -184,7 +184,8 @@ class _QrScanPageState extends State<QrScanPage> {
   Widget build(BuildContext context) {
     // 相机画面上的文字与取景框固定用白色（文字衬半透明深色底），与系统相机一致；不跟随配色，否则在亮处看不清。
     const onCamera = Colors.white;
-    final side = MediaQuery.sizeOf(context).shortestSide * .68;
+    final screen = MediaQuery.sizeOf(context);
+    final side = screen.shortestSide * .68;
     final steps = [for (final step in _zoomSteps) if (step <= _maxZoom) step];
     return Scaffold(
       backgroundColor: Colors.black,
@@ -236,29 +237,25 @@ class _QrScanPageState extends State<QrScanPage> {
               }),
           },
         ),
-        // 环境暗时取景框里下方的「轻触照亮」，开着手电筒时是「轻触关闭」（人工决策见 qr_camera.dart 文件头第 3 条）。
+        // 环境暗时取景框正下方（框外，不压码）的「轻触照亮」，开着手电筒时是「轻触关闭」（人工决策见 qr_camera.dart 文件头第 3 条）。
         if (_camera != null && _torchUsable && (_dark || _torch))
-          Center(child: SizedBox.square(
-            dimension: side,
-            child: Align(
-              alignment: Alignment.bottomCenter,
-              child: Padding(
-                padding: const EdgeInsets.only(bottom: CampusGap.large),
-                child: TextButton.icon(
-                  onPressed: _toggleTorch,
-                  style: TextButton.styleFrom(
-                    backgroundColor: Colors.black54,
-                    foregroundColor: onCamera,
-                    shape: const StadiumBorder(),
-                    padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.medium),
-                    textStyle: const TextStyle(fontSize: CampusFontSize.body),
-                  ),
-                  icon: const CampusIcon(CampusIcons.flashlight, color: onCamera),
-                  label: Text(_torch ? '轻触关闭' : '轻触照亮'),
-                ),
+          Positioned(
+            top: (screen.height + side) / 2 + CampusGap.medium,
+            left: 0,
+            right: 0,
+            child: Center(child: TextButton.icon(
+              onPressed: _toggleTorch,
+              style: TextButton.styleFrom(
+                backgroundColor: Colors.black54,
+                foregroundColor: onCamera,
+                shape: const StadiumBorder(),
+                padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.medium),
+                textStyle: const TextStyle(fontSize: CampusFontSize.body),
               ),
-            ),
-          )),
+              icon: const CampusIcon(CampusIcons.flashlight, color: onCamera),
+              label: Text(_torch ? '轻触关闭' : '轻触照亮'),
+            )),
+          ),
         if (_camera != null && steps.length > 1)
           Align(
             alignment: const Alignment(0, .84),
