@@ -1,0 +1,118 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
+
+import 'package:superxd/page/qr_decode.dart';
+
+class _Reader implements QrFallbackReader {
+  var calls = 0, disposed = 0;
+  Future<String?> Function()? decode;
+  @override
+  Future<String?> read(QrPixels pixels) async {
+    calls++;
+    return decode == null ? 'synthetic' : decode!();
+  }
+  @override
+  Future<void> dispose() async => disposed++;
+}
+
+QrPixels _pixels() => QrPixels(Uint8List(16), 4, 4, rowStride: 4);
+
+void main() {
+  test('相机亮度平面与 BGRA 行尾有填充，最后一行没有填满也能打包', () {
+    final gray = QrPixels(Uint8List.fromList([1, 2, 99, 3, 4]), 2, 2, rowStride: 3);
+    expect(gray.packed(), [1, 2, 3, 4]);
+    final bgra = QrPixels(Uint8List.fromList([1, 2, 3, 4, 99, 5, 6, 7, 8]), 1, 2, format: QrPixelFormat.bgra, rowStride: 5);
+    expect(bgra.packed(), [1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(() => QrPixels(Uint8List(4), 2, 2, rowStride: 3).packed(), throwsFormatException);
+  });
+
+  test('补认懒加载、最多每半秒一次，忙时丢帧不排队', () async {
+    var now = DateTime.utc(2026, 11, 29), opens = 0;
+    final reader = _Reader();
+    final fallback = QrFallback(open: () async { opens++; return reader; }, now: () => now);
+    expect(opens, 0);
+    expect(await fallback.read(_pixels()), 'synthetic');
+    now = now.add(const Duration(milliseconds: 499));
+    expect(await fallback.read(_pixels()), isNull);
+    expect(reader.calls, 1);
+    now = now.add(const Duration(milliseconds: 1));
+    final gate = Completer<String?>();
+    reader.decode = () => gate.future;
+    final pending = fallback.read(_pixels());
+    await Future<void>.delayed(Duration.zero);
+    now = now.add(const Duration(seconds: 1));
+    expect(await fallback.read(_pixels()), isNull);
+    expect(reader.calls, 2);
+    gate.complete('later');
+    expect(await pending, 'later');
+    expect(opens, 1);
+    await fallback.dispose();
+    expect(reader.disposed, 1);
+  });
+
+  test('补认还没建好就离开：不开始解码，建好后释放一次', () async {
+    final gate = Completer<QrFallbackReader>(), reader = _Reader();
+    final fallback = QrFallback(open: () => gate.future);
+    final pending = fallback.read(_pixels());
+    final closing = fallback.dispose();
+    expect(await fallback.read(_pixels()), isNull);
+    gate.complete(reader);
+    expect(await pending, isNull);
+    await closing;
+    await fallback.dispose();
+    expect(reader.calls, 0);
+    expect(reader.disposed, 1);
+  });
+
+  test('在途识别结束后才释放，迟到结果不再交给页面', () async {
+    final gate = Completer<String?>(), reader = _Reader();
+    reader.decode = () => gate.future;
+    final fallback = QrFallback(open: () async => reader);
+    final pending = fallback.read(_pixels());
+    await Future<void>.delayed(Duration.zero);
+    expect(reader.calls, 1);
+    final closing = fallback.dispose();
+    expect(reader.disposed, 0);
+    gate.complete('late');
+    expect(await pending, isNull);
+    await closing;
+    expect(reader.disposed, 1);
+  });
+
+  test('补认建失败或解码失败都停用这一份，之后能正常释放', () async {
+    for (final failOpen in [false, true]) {
+      final reader = _Reader()..decode = () => throw StateError('synthetic');
+      var opens = 0;
+      final fallback = QrFallback(open: () async {
+        opens++;
+        if (failOpen) throw StateError('synthetic');
+        return reader;
+      });
+      expect(await fallback.read(_pixels()), isNull);
+      expect(await fallback.read(_pixels()), isNull);
+      await fallback.dispose();
+      expect(opens, 1);
+      expect(reader.disposed, failOpen ? 0 : 1);
+    }
+  });
+
+  // 合成二维码（example.com），上方紧贴深色条，复现用户电脑照片里的定位干扰；不包含真实设备编号或用户截图。
+  // 相同输入已用 App 的 zxing-cpp 3.1.1 与 3.2.0 解码均失败；此处实际调用 wxscan 原生库，不是假解码器。
+  test('微信补认真实解码：紧贴深色边框的合成码，灰度、相册 RGBA 与 iOS BGRA 都能识别', () async {
+    final image = img.decodePng(File('test/fixtures/qr_tight_edge.png').readAsBytesSync())!;
+    for (final format in QrPixelFormat.values) {
+      final gray = format == QrPixelFormat.gray;
+      final bytes = gray ? image.convert(numChannels: 1).getBytes() : image.getBytes(order: format == QrPixelFormat.bgra ? img.ChannelOrder.bgra : img.ChannelOrder.rgba);
+      final fallback = QrFallback();
+      try {
+        expect(await fallback.read(QrPixels(bytes, image.width, image.height, format: format, rowStride: image.width * (gray ? 1 : 4))), 'https://example.com/qr/device?code=synthetic-0001');
+      } finally {
+        await fallback.dispose();
+      }
+    }
+  });
+}

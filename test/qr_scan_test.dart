@@ -195,6 +195,27 @@ Future<void> _feed(WidgetTester tester, _FakeCamera fake, _Clock clock, CameraIm
 
 void main() {
   group('扫码页', () {
+    testWidgets('相机开启八秒仍没认出时原地提示；业务拒绝提示优先，切后台与重开重计时', (tester) async {
+      _fakeCamera();
+      await _open(tester, QrScanPage(accept: (_) => '不是设备码'));
+      await tester.pump(const Duration(seconds: 7));
+      expect(find.text('还没识别到，试试拉近或换个角度'), findsNothing);
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('还没识别到，试试拉近或换个角度'), findsOneWidget);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(find.text('还没识别到，试试拉近或换个角度'), findsNothing);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.pump();
+      _scan(tester, 'other');
+      await tester.pump(const Duration(seconds: 9));
+      expect(find.text('不是设备码'), findsOneWidget);
+      expect(find.text('还没识别到，试试拉近或换个角度'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 1));
+    });
+
     testWidgets('相机打不开时原地说明（没给权限另说），可从相册识别；没有手电筒与缩放档位', (tester) async {
       await _open(tester, QrScanPage(accept: (_) => null));
       _view(tester).onCamera(null, CameraException('CameraAccessDenied', '用户拒绝'), StackTrace.current);

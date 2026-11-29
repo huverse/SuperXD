@@ -67,6 +67,7 @@ dependencies:
   webview_flutter: ^4.10.0
   webview_flutter_android: ^4.14.1
   flutter_zxing: ^3.1.1
+  wxscan: ^0.1.7
   camera: ^0.12.2
   package_info_plus: ^10.2.2
   url_launcher: ^6.3.3
@@ -108,6 +109,12 @@ dev_dependencies:
 # following page: https://dart.dev/tools/pub/pubspec
 
 # The following section is specific to Flutter packages.
+hooks:
+  user_defines:
+    wxscan:
+      # 扫码只交像素，相册仍由系统解码；不重复打包 HEIC 等解码器。
+      image_formats: []
+
 flutter:
   default-flavor: production
 
