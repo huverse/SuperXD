@@ -5,6 +5,7 @@ import android.os.Build
 import android.os.Bundle
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMethodCodec
 
@@ -16,6 +17,7 @@ class MainActivity : FlutterActivity() {
     private var powerSave: PowerSaveChannel? = null
     private var sensitiveClipboard: SensitiveClipboard? = null
     private var pangguaiCaptcha: PangguaiCaptcha? = null
+    private var ambientLight: AmbientLight? = null
 
     // 系统启动图（Android 12 起由系统画，图标设成透明、只有底色，见 res/values-v31/styles.xml）在 Flutter 画出第一帧时淡出，露出下面的开屏画作（lib/page/painting_splash.dart），不一下切走。
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,6 +58,9 @@ class MainActivity : FlutterActivity() {
         // 住理生活蓝牙连上设备后调高连接优先级（见 ZhuliBleBoost.kt）。
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "superxd/zhuli_ble")
             .setMethodCallHandler(ZhuliBleBoost(flutterEngine))
+        // 扫码页判断环境暗不暗（见 AmbientLight.kt）。
+        ambientLight = AmbientLight(applicationContext)
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "superxd/ambient_light").setStreamHandler(ambientLight)
         sensitiveClipboard = SensitiveClipboard(this)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "superxd/sensitive_clipboard")
             .setMethodCallHandler(sensitiveClipboard)
@@ -84,6 +89,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        ambientLight?.close()
         sensitiveClipboard?.close()
         toolboxFiles?.close()
         chaoxingDevice?.close()

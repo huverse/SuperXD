@@ -12,7 +12,9 @@ import 'package:flutter_zxing/flutter_zxing.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/page/appearance_page.dart';
+import 'package:superxd/page/qr_camera.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 
 // 通用扫码页：相机取景与相册识别都用 zxing-cpp（flutter_zxing）在本机解码，画面与内容不上传、不联网。
@@ -23,6 +25,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 // [人工决策-2026-10-28 14:44:29] 识别引擎由 Google ML Kit（mobile_scanner）换成 zxing-cpp（用户选定）：用户在教室后排扫投影上的签到码，
 // 取景认不出、拍照后从相册识别也说没有二维码；同一张照片 ML Kit 整张认不出（只有把码紧裁再放大两倍才认得出），zxing-cpp 整张直接解出、缩到 768 像素仍能解。
 // 取景按 1080p 整帧找码、可两指缩放与点 1×/2×/4× 拉近（远处的码要放大才认得出）；相册图用系统解码器缩到 2048 像素再交给 zxing，在后台线程解。
+// 取景、测光、夜里的曝光调节与「轻触照亮」见 qr_camera.dart（11-29 的人工决策在那里）。
 typedef QrAccept = String? Function(String raw);
 
 class QrScanPage extends StatefulWidget {
@@ -54,7 +57,8 @@ class _QrScanPageState extends State<QrScanPage> {
   CameraController? _camera;
   String? _cameraError;
   double _zoom = 1, _minZoom = 1, _maxZoom = 1, _pinchFrom = 1;
-  bool _torch = false, _torchUsable = true;
+  bool _torch = false, _torchUsable = true, _dark = false;
+  final _view = GlobalKey<QrCameraViewState>();
 
   // 调用方没给进度文字时用的空占位，只建一次、随页面释放。
   final _noStatus = ValueNotifier<String?>(null);
@@ -98,20 +102,22 @@ class _QrScanPageState extends State<QrScanPage> {
     Navigator.pop(context, raw);
   }
 
-  // 相机开好（切后台回来会重开一个）或打不开时由取景组件回调。缩放与手电筒跟着新相机从头算。
-  void _onCamera(CameraController? camera, Exception? error) {
+  // 相机开好（切后台回来会重开一个）、关掉或打不开时由取景组件回调。缩放、手电筒与环境暗不暗跟着新相机从头算。
+  void _onCamera(CameraController? camera, Object? error, StackTrace? stack) {
     if (error != null) {
-      campusLog('[QrScan] action=camera errorType=${error.runtimeType}${error is CameraException ? ' code=${error.code}' : ''}');
+      campusLog('[QrScan] action=camera errorType=${error.runtimeType}${error is CameraException ? ' code=${error.code}' : ''}\n$stack');
       if (mounted) setState(() => _cameraError = error is CameraException && error.code.startsWith('CameraAccess') ? '没有相机权限，可在系统设置中开启，或从相册选择二维码截图' : '相机暂不可用，可从相册选择二维码截图');
       return;
     }
-    if (camera == null || !mounted) return;
+    if (!mounted) return;
     setState(() {
       _camera = camera;
       _cameraError = null;
       _zoom = 1;
       _torch = false;
+      _dark = false;
     });
+    if (camera == null) return;
     unawaited(() async {
       try {
         final (min, max) = (await camera.getMinZoomLevel(), await camera.getMaxZoomLevel());
@@ -183,26 +189,14 @@ class _QrScanPageState extends State<QrScanPage> {
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(fit: StackFit.expand, children: [
-        ReaderWidget(
-          codeFormat: Format.qrCode,
-          tryHarder: true,
-          tryDownscale: true,
-          // 整帧都找：码不必正好对准框；取景框只是提示。
-          cropPercent: 0,
-          resolution: ResolutionPreset.veryHigh,
-          scanDelay: const Duration(milliseconds: 150),
-          scanDelaySuccess: const Duration(milliseconds: 500),
-          showScannerOverlay: false,
-          showFlashlight: false,
-          showToggleCamera: false,
-          showGallery: false,
-          allowPinchZoom: false,
-          actionButtonsBackgroundColor: Colors.transparent,
-          loading: const ColoredBox(color: Colors.black),
-          onScan: (code) {
-            if (code.isValid) _accept(code.text ?? '');
-          },
-          onControllerCreated: _onCamera,
+        // 整帧都找：码不必正好对准框；取景框只是提示，测光与亮度统计按框里那一块。
+        QrCameraView(
+          key: _view,
+          focusSide: side,
+          torch: _torch,
+          onCamera: _onCamera,
+          onCode: _accept,
+          onDark: (dark) => setState(() => _dark = dark),
         ),
         Center(child: Container(
           width: side,
@@ -229,10 +223,12 @@ class _QrScanPageState extends State<QrScanPage> {
             ),
           ),
         ),
-        // 两指缩放（拉近远处的码），盖在取景框与提示上面（框的边框会接住触摸），按钮在它上面；一指的横滑照常交给 iOS 的右滑返回。
+        // 两指缩放（拉近远处的码）与点按对焦，盖在取景框与提示上面（框的边框会接住触摸），按钮在它上面；一指的横滑照常交给 iOS 的右滑返回。
         RawGestureDetector(
           behavior: HitTestBehavior.opaque,
           gestures: {
+            TapGestureRecognizer: GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(TapGestureRecognizer.new, (recognizer) => recognizer
+              ..onTapUp = (details) => unawaited(_view.currentState?.focusAt(details.localPosition))),
             _PinchRecognizer: GestureRecognizerFactoryWithHandlers<_PinchRecognizer>(_PinchRecognizer.new, (recognizer) => recognizer
               ..onStart = ((_) => _pinchFrom = _zoom)
               ..onUpdate = (details) {
@@ -240,6 +236,29 @@ class _QrScanPageState extends State<QrScanPage> {
               }),
           },
         ),
+        // 环境暗时取景框里下方的「轻触照亮」，开着手电筒时是「轻触关闭」（人工决策见 qr_camera.dart 文件头第 3 条）。
+        if (_camera != null && _torchUsable && (_dark || _torch))
+          Center(child: SizedBox.square(
+            dimension: side,
+            child: Align(
+              alignment: Alignment.bottomCenter,
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: CampusGap.large),
+                child: TextButton.icon(
+                  onPressed: _toggleTorch,
+                  style: TextButton.styleFrom(
+                    backgroundColor: Colors.black54,
+                    foregroundColor: onCamera,
+                    shape: const StadiumBorder(),
+                    padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.medium),
+                    textStyle: const TextStyle(fontSize: CampusFontSize.body),
+                  ),
+                  icon: const CampusIcon(CampusIcons.flashlight, color: onCamera),
+                  label: Text(_torch ? '轻触关闭' : '轻触照亮'),
+                ),
+              ),
+            ),
+          )),
         if (_camera != null && steps.length > 1)
           Align(
             alignment: const Alignment(0, .84),
