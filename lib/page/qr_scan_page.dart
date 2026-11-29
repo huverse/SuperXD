@@ -13,11 +13,12 @@ import 'package:flutter_zxing/flutter_zxing.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/page/appearance_page.dart';
 import 'package:superxd/page/qr_camera.dart';
+import 'package:superxd/page/qr_decode.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 
-// 通用扫码页：相机取景与相册识别都用 zxing-cpp（flutter_zxing）在本机解码，画面与内容不上传、不联网。
+// 通用扫码页：相机取景与相册先用 zxing-cpp，失败后 wxscan 补认（人工决策见 qr_decode.dart），画面与内容不上传、不联网。
 // 只把内容交给调用方的 accept 判断，认下的原样返回，不跳转、不打开链接；不认的原地提示后继续扫。
 // 好友二维码与课堂签到二维码共用这一页，accept 由调用方给（见 friend_add_page.dart 与 app_shell.dart）。
 // 连续模式（onCode 非空）：认下的码交给 onCode 后接着扫，until 完成时自动关；status 是取景页上的进度文字。
@@ -58,6 +59,8 @@ class _QrScanPageState extends State<QrScanPage> {
   String? _cameraError;
   double _zoom = 1, _minZoom = 1, _maxZoom = 1, _pinchFrom = 1;
   bool _torch = false, _torchUsable = true, _dark = false;
+  bool _waiting = false, _readingImage = false;
+  Timer? _waitHint;
   final _view = GlobalKey<QrCameraViewState>();
 
   // 调用方没给进度文字时用的空占位，只建一次、随页面释放。
@@ -76,12 +79,15 @@ class _QrScanPageState extends State<QrScanPage> {
 
   @override
   void dispose() {
+    _waitHint?.cancel();
     _noStatus.dispose();
     super.dispose();
   }
 
   void _accept(String raw) {
     if (_done || raw.isEmpty || raw == _last) return;
+    _waitHint?.cancel();
+    _waiting = false;
     _last = raw;
     final rejected = widget.accept(raw);
     if (rejected != null) {
@@ -104,6 +110,7 @@ class _QrScanPageState extends State<QrScanPage> {
 
   // 相机开好（切后台回来会重开一个）、关掉或打不开时由取景组件回调。缩放、手电筒与环境暗不暗跟着新相机从头算。
   void _onCamera(CameraController? camera, Object? error, StackTrace? stack) {
+    _waitHint?.cancel();
     if (error != null) {
       campusLog('[QrScan] action=camera errorType=${error.runtimeType}${error is CameraException ? ' code=${error.code}' : ''}\n$stack');
       if (mounted) setState(() => _cameraError = error is CameraException && error.code.startsWith('CameraAccess') ? '没有相机权限，可在系统设置中开启，或从相册选择二维码截图' : '相机暂不可用，可从相册选择二维码截图');
@@ -116,8 +123,13 @@ class _QrScanPageState extends State<QrScanPage> {
       _zoom = 1;
       _torch = false;
       _dark = false;
+      _waiting = false;
     });
     if (camera == null) return;
+    // 用户选定补认时一并确认：持续未识别时给原地提示，不弹窗、不把「没解出内容」说成「不是设备码」。
+    _waitHint = Timer(const Duration(seconds: 8), () {
+      if (mounted && !_done) setState(() => _waiting = true);
+    });
     unawaited(() async {
       try {
         final (min, max) = (await camera.getMinZoomLevel(), await camera.getMaxZoomLevel());
@@ -158,6 +170,8 @@ class _QrScanPageState extends State<QrScanPage> {
 
   // 相册识别：复用壁纸的选图（系统照片选择器只给选中的那一张，不申请存储权限），识别完即删插件留在缓存里的副本。
   Future<void> _fromGallery() async {
+    if (_readingImage) return;
+    setState(() => _readingImage = true);
     try {
       final picked = await pickWallpaperFromGallery();
       if (picked == null) return;
@@ -177,6 +191,8 @@ class _QrScanPageState extends State<QrScanPage> {
     } catch (error, stack) {
       campusLog('[QrScan] action=gallery errorType=${error.runtimeType}\n$stack');
       if (mounted) setState(() => _hint = '图片识别失败');
+    } finally {
+      if (mounted) setState(() => _readingImage = false);
     }
   }
 
@@ -196,7 +212,7 @@ class _QrScanPageState extends State<QrScanPage> {
           focusSide: side,
           torch: _torch,
           onCamera: _onCamera,
-          onCode: _accept,
+          onCode: (raw) { if (!_readingImage) _accept(raw); },
           onDark: (dark) => setState(() => _dark = dark),
         ),
         Center(child: Container(
@@ -215,7 +231,7 @@ class _QrScanPageState extends State<QrScanPage> {
                 child: ValueListenableBuilder<String?>(
                   valueListenable: widget.status ?? _noStatus,
                   builder: (context, status, _) => Text(
-                    _cameraError ?? _hint ?? status ?? widget.hint ?? '把二维码放入框内',
+                    _readingImage ? '正在识别图片' : _cameraError ?? _hint ?? status ?? (_waiting ? '还没识别到，试试拉近或换个角度' : widget.hint ?? '把二维码放入框内'),
                     textAlign: TextAlign.center,
                     style: const TextStyle(fontSize: 16, color: onCamera),
                   ),
@@ -303,10 +319,17 @@ Future<String?> _decodeFile(String path) async {
   final (width, height) = (image.width, image.height);
   final pixels = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!.buffer.asUint8List();
   image.dispose();
-  return Isolate.run(() {
+  final raw = await Isolate.run(() {
     final code = zx.readBarcode(pixels, DecodeParams(imageFormat: ImageFormat.rgba, format: Format.qrCode, width: width, height: height, tryHarder: true, tryDownscale: true));
     return code.isValid ? code.text : null;
   });
+  if (raw != null) return raw;
+  final fallback = QrFallback();
+  try {
+    return await fallback.read(QrPixels(pixels, width, height, format: QrPixelFormat.rgba, rowStride: width * 4));
+  } finally {
+    await fallback.dispose();
+  }
 }
 
 // 两指一落下就认作缩放：iOS 的页面任意位置右滑返回（campus_transitions.dart）也在抢横向移动，两指分开时先走够距离的那根手指会被它拿走。

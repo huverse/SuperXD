@@ -104,6 +104,14 @@ GPL 的例外：下文第四节所述 math-curve-loaders 改编部分（lib/them
    许可全文见“全部依赖许可”中的 Newsreader。
 
 
+13. wxscan 与 TensorFlow Lite（本机二维码补认）
+   来源：https://github.com/wilinz/wxscan 、https://github.com/tensorflow/tensorflow
+   许可：Apache License 2.0（全文见第七节）；wxscan 的 Dart 包许可由构建工具收集。
+   版权：wxscan contributors；TensorFlow Authors（各文件的版权与第三方声明以对应源码为准）。
+   用途：zxing-cpp 未识别时在本机补认。只接收内存像素，不联网、不下载识别模型、不保存画面；相册图片由系统解码。
+   构建：wxscan 的 Rust 源码与依赖清单随 pub 包提供，TensorFlow Lite 预编译包的来源与 SHA-256 固定在该包的 tool/tflite.lock；没有随本应用修改。
+
+
 三、参考与借鉴
 
 Kazumi（https://github.com/Predidit/Kazumi，参考版本 d464ac9d96809d68e929f25d015f9f2c40ad7326）
@@ -177,7 +185,7 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 Apache License 2.0
-适用于 zxing-cpp，各自的版权声明见上文第二节。
+适用于 zxing-cpp、wxscan 与 TensorFlow Lite，各自的版权声明见上文第二节。
 
                                  Apache License
                            Version 2.0, January 2004

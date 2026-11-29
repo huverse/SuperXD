@@ -385,7 +385,7 @@ const _privacySections = [
     title: '附录一 第三方 SDK 与服务',
     body: '集成在应用里的 SDK：\n'
         '1. 高德地图 JS API（网页版，北京高德图强科技有限公司）：学习通位置签到的地图，在应用内网页里运行，只加载 *.amap.com 和 *.is.autonavi.com 的内容。高德收到你的 IP 地址、地图范围、网页的设备与浏览器信息和本应用的高德 key；当前位置由手机系统定位提供、不经高德。隐私政策：https://lbs.amap.com/pages/privacy/\n'
-        '2. zxing-cpp（开源，经 flutter_zxing 集成）：扫码，在本机识别、不联网。\n'
+        '2. zxing-cpp（开源，经 flutter_zxing 集成）与 wxscan（开源，使用微信二维码算法与 TensorFlow Lite）：扫码，在本机识别、不联网。\n'
         '3. Android_CN_OAID（开源，作者 gzu-liyujiang）：学习通签到时读取 OAID，它自带的电话、存储、写设置和广告 ID 权限已移除。随它打包的华为广告标识 SDK（com.huawei.hms:ads-identifier）和荣耀广告标识 SDK（com.hihonor.mcs:ads-identifier）在各自的设备上读取 OAID。应用不展示广告，OAID 只用来算学习通设备码。\n'
         '4. 支付宝 SDK（支付宝（中国）网络技术有限公司，经 tobias 集成）：只在住理生活、胖乖生活付款时调起。按支付宝的说明，它采集设备标识（Android ID、OAID 等）、设备型号与系统、网络信息（IP、MAC、运营商、Wi-Fi 状态与列表）和传感器信息，用于支付安全；本应用不申请电话权限，IMEI、IMSI 这类它拿不到。隐私政策：https://opendocs.alipay.com/common/02kiq3\n'
         '5. 网易易盾行为式验证码（杭州网易智企科技有限公司；安卓 io.github.yidun:captcha、iOS NTESVerifyCode）：只在胖乖生活登录、胖乖要求人机验证时弹出。按易盾的说明，它收集设备品牌、型号与系统版本，以及网络类型、IP 地址和运营商，用于识别异常设备和机器操作；本应用关掉了它的崩溃与日志上报，不申请电话权限。隐私政策：https://dun.163.com/clause/privacy\n\n'

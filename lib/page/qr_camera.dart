@@ -8,9 +8,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_zxing/flutter_zxing.dart' show DecodeParams, Format, cameraImageFormat, zx;
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/page/qr_decode.dart';
 import 'package:superxd/page/qr_exposure.dart';
 
-// 扫码取景 QrCameraView：自己接相机（camera 插件），把每一帧交给 zxing-cpp（flutter_zxing）解码，替换 flutter_zxing 自带的取景组件 ReaderWidget。
+// 扫码取景 QrCameraView：自己接相机（camera 插件），先用 zxing-cpp（flutter_zxing）解码，失败后限频交给 wxscan 补认（人工决策见 qr_decode.dart）。
 // 自带组件不给画面、不设测光，夜里只能等相机自己慢慢收敛。识别引擎、1080p 整帧找码与解码参数同原来（人工决策见 qr_scan_page.dart 文件头）。
 // [人工决策-2026-11-29 13:49:26] 夜里扫码优化（用户反馈夜里对准后码的那块一片亮白、要等相机自己调过来才可能认出，大多认不出；两项都选推荐）：
 // 1. 测光对准取景框中间；安卓 CameraX 的测光点 5 秒后自动撤销、回到整帧测光，所以每 4 秒补设一次，iOS 设一次一直有效。
@@ -50,6 +51,7 @@ const _ambientLight = EventChannel('superxd/ambient_light');
 class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   CameraController? _camera;
   QrExposure? _exposure;
+  QrFallback? _fallback;
   Future<void>? _decoder, _closing;
   StreamSubscription<Object?>? _luxSubscription;
   double? _sensorLux;
@@ -84,6 +86,8 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
     _ring.dispose();
     final camera = _camera;
     _camera = null;
+    unawaited(_fallback?.dispose());
+    _fallback = null;
     if (camera != null) unawaited(_release(camera));
     unawaited(_decoder?.whenComplete(() {
       if (_decoderReady) zx.stopCameraProcessing();
@@ -172,6 +176,8 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
     final camera = _camera;
     if (camera == null) return;
     _generation++;
+    unawaited(_fallback?.dispose());
+    _fallback = null;
     unawaited(_luxSubscription?.cancel());
     _luxSubscription = null;
     _sensorLux = null;
@@ -209,7 +215,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
   Future<void> _scan(CameraImage image, int generation) async {
     try {
       _observe(image);
-      final raw = await _decode(image);
+      final raw = await _decode(image, generation);
       if (!mounted || generation != _generation || raw == null || raw.isEmpty) return;
       // 码一直在画面里时每一帧都会认出：只在换了内容时记一次（不记内容本身）。
       if (campusDiagnostics && raw != _lastCode) {
@@ -219,6 +225,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
       widget.onCode(raw);
       await Future<void>.delayed(_afterCode);
     } catch (error, stack) {
+      if (!mounted || generation != _generation) return;
       // 每一帧都可能撞上同一个错，只记第一次。
       if (!_frameFailed) campusLog('[QrScan] action=frame errorType=${error.runtimeType}\n$stack');
       _frameFailed = true;
@@ -228,11 +235,18 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
     }
   }
 
-  Future<String?> _decode(CameraImage image) async {
+  Future<String?> _decode(CameraImage image, int generation) async {
     if (widget.decode case final decode?) return decode(image);
     if (!_decoderReady) return null;
     final code = await zx.processCameraImage(image, DecodeParams(imageFormat: cameraImageFormat(image), format: Format.qrCode, width: image.width, height: image.height, tryHarder: true, tryDownscale: true));
-    return code.isValid ? code.text : null;
+    if (code.isValid) return code.text;
+    if (!mounted || generation != _generation) return null;
+    final plane = image.planes.first;
+    return (_fallback ??= QrFallback(now: widget.now)).read(QrPixels(
+      plane.bytes, image.width, image.height,
+      format: image.format.group == ImageFormatGroup.bgra8888 ? QrPixelFormat.bgra : QrPixelFormat.gray,
+      rowStride: plane.bytesPerRow,
+    ));
   }
 
   void _observe(CameraImage image) {

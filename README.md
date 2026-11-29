@@ -211,7 +211,7 @@ SuperXD 一开始只是看课表和成绩的客户端，现在是一个校园全
 - **节日活动**：节日当天在你不忙的时候播一段庆祝动画，有的节日可以抽支付宝红包（要登录应用账号，每人每次活动抽一次）。
 - **开发者模式**：在「关于」里连点版本号 7 次打开，详细记录日志，页面上多一个悬浮的开发者工具（标记页面、看日志、性能浮层）；日志可以导出，或加密后上传诊断包、凭编号联系开发者，登录着应用账号时传的记在账号下，可以自己删。开发者模式不改任何业务行为。
 - **新版本反馈**：装了新版本 14 天内，「关于」里可以说一句好不好用（匿名）。
-- **扫码**：加好友、课堂签到、驿站码、洗浴设备码都在手机上识别，不联网，可以两指缩放、点画面对焦或从相册识别；测光对准取景框，夜里码被拍成一片白时自动压暗，环境暗时取景框下方提示开手电筒。
+- **扫码**：加好友、课堂签到、驿站码、洗浴设备码都在手机上识别，不联网，可以两指缩放、点画面对焦或从相册识别；测光对准取景框，夜里码被拍成一片白时自动压暗，环境暗时取景框下方提示开手电筒；难认的码会换一种算法补认，仍未识别时原地提示。
 
 ## 现状与已知限制
 
@@ -364,7 +364,7 @@ SuperXD 建立在许多开源项目之上，主要有：
 - 电影院的规则写法借鉴 [Kazumi](https://github.com/Predidit/Kazumi)（GPL-3.0）
 - [media_kit](https://github.com/media-kit/media-kit)（libmpv、FFmpeg）与 video_player（安卓上的 ExoPlayer）
 - [liquid_glass_widgets](https://github.com/sdegenaar/liquid_glass_widgets)（液态玻璃）
-- [flutter_zxing](https://github.com/khoren93/flutter_zxing) 与 [zxing-cpp](https://github.com/zxing-cpp/zxing-cpp)（本机扫码）
+- [flutter_zxing](https://github.com/khoren93/flutter_zxing)、[zxing-cpp](https://github.com/zxing-cpp/zxing-cpp) 与 [wxscan](https://github.com/wilinz/wxscan)（本机扫码与补认）
 - [bluetooth_low_energy](https://pub.dev/packages/bluetooth_low_energy)（面对面私信与蓝牙洗浴）
 - [forge2d](https://github.com/flame-engine/forge2d) 与 [Box2D](https://github.com/erincatto/box2d)（游乐场的物理题）
 - [tobias](https://github.com/OpenFlutter/tobias)（支付宝 SDK 的 Flutter 插件）与 [Android_CN_OAID](https://github.com/gzu-liyujiang/Android_CN_OAID)

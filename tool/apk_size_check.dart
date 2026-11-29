@@ -14,7 +14,9 @@ import 'dart:io';
 // 11-22 住理生活两轮（第一轮的 flutter_svg 与登录、券、订单约 0.92MB，第二轮的洗浴与蓝牙开关水约 0.13MB）调高：基数改成本机编出的 140,679,880 字节。
 // 11-28 胖乖生活调高：同机全新编出比 main 多 1,121,969 字节（主要是易盾行为式验证码 SDK 与它要的 AndroidX 版 Glide 4.16 的 dex，加胖乖页面与两条原生通道），
 // 基数改成本机编出的 142,632,653 字节。本机在同一个构建目录里反复编时增量打包会留空隙（那次量出 157MB，条目加起来只多 1.1MB），量之前先删掉旧包。
-const apkBudgetBytes = 142632653 + apkBudgetSlack;
+// 11-29 用户选 wxscan 补认后调高：arm64 增加 wxscan 与 TensorFlow Lite 约 5MB，图片格式解码器已关闭，识别模型不打包。
+// 本机完整 production profile 包为 147,758,172 字节；补认选择见 page/qr_decode.dart 的人工决策。
+const apkBudgetBytes = 147758172 + apkBudgetSlack;
 const apkBudgetSlack = 1024 * 1024;
 
 void main(List<String> args) {
