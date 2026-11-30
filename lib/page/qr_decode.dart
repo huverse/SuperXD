@@ -31,6 +31,19 @@ class QrPixels {
     }
     return result;
   }
+  // 精查中央半幅时按有效行裁出，兼容亮度与 RGBA/BGRA 的行尾填充。
+  QrPixels crop(int left, int top, int cropWidth, int cropHeight) {
+    if (left < 0 || top < 0 || cropWidth <= 0 || cropHeight <= 0 || left + cropWidth > width || top + cropHeight > height) {
+      throw const FormatException('invalid camera crop');
+    }
+    final data = packed(), stride = format == QrPixelFormat.gray ? 1 : 4;
+    final rowBytes = cropWidth * stride, out = Uint8List(cropWidth * cropHeight * stride);
+    for (var y = 0; y < cropHeight; y++) {
+      out.setRange(y * rowBytes, (y + 1) * rowBytes, data, ((top + y) * width + left) * stride);
+    }
+    return QrPixels(out, cropWidth, cropHeight, format: format, rowStride: rowBytes);
+  }
+
 }
 
 abstract interface class QrFallbackReader {
@@ -71,8 +84,20 @@ class _WechatReader implements QrFallbackReader {
     // 无模型时返回的是整帧假候选，不能交给自动变焦。
     candidates = scanner.hasDetector ? [for (final quad in outcome.candidates)
       Rect.fromLTRB(quad.bounds.left / pixels.width, quad.bounds.top / pixels.height, quad.bounds.right / pixels.width, quad.bounds.bottom / pixels.height)] : const [];
-    final raw = outcome.results.where((result) => result.text.isNotEmpty).firstOrNull?.text;
+    var raw = outcome.results.where((result) => result.text.isNotEmpty).firstOrNull?.text;
     if (raw != null || !scanner.hasDetector) return raw;
+    // 整帧模型会缩到约 400×400 的面积，小码容易丢失。没有局部候选时精查中央半幅，再映射回原帧。
+    // 一轮最多加一次；已有稳定小候选无需再算，外侧目标仍由整帧路径覆盖。
+    if (!candidates.any((r) => r.width < .3 && r.height < .3) && pixels.width >= 4 && pixels.height >= 4) {
+      final left = pixels.width ~/ 4, top = pixels.height ~/ 4;
+      final crop = pixels.crop(left, top, pixels.width ~/ 2, pixels.height ~/ 2);
+      final detail = await scanner.scanPixels(crop.packed(), crop.width, crop.height, format: format);
+      raw = detail.results.where((result) => result.text.isNotEmpty).firstOrNull?.text;
+      candidates = [...candidates, for (final q in detail.candidates)
+        Rect.fromLTRB((left + q.bounds.left) / pixels.width, (top + q.bounds.top) / pixels.height,
+          (left + q.bounds.right) / pixels.width, (top + q.bounds.bottom) / pixels.height)];
+      if (raw != null) return raw;
+    }
     // 模型有漏检：保留上一轮整帧补认，紧贴边框的码不能因加模型退回去。
     final plain = _plain ??= await WxScanner.create();
     final full = await plain.scanPixels(bytes, pixels.width, pixels.height, format: format);
