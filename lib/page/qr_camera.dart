@@ -515,7 +515,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
 // 相机画面按 cover 铺满 view 时的大小：横竖跟 CameraPreview 自己判断的方向一致（同原来取景组件的算法），否则画面会被拉伸。
 Size _coverSize(CameraValue value, Size view) {
   final orientation = value.previewPauseOrientation ?? value.lockedCaptureOrientation ?? value.deviceOrientation;
-  // 只读相机报的方向，不改屏幕方向；按「不是竖着」判断横放，免得被当成转横屏的地方（test/shell_layout_test.dart 只许电影院转横屏）。
+  // 只读相机报的方向，不改屏幕方向；屏幕方向的设置入口由 test/shell_layout_test.dart 守护。
   final landscape = orientation != DeviceOrientation.portraitUp && orientation != DeviceOrientation.portraitDown;
   final aspect = landscape ? value.aspectRatio : 1 / value.aspectRatio;
   return view.width / view.height > aspect ? Size(view.width, view.width / aspect) : Size(view.height * aspect, view.height);
