@@ -205,8 +205,12 @@ class _TrackingReader implements QrFallbackReader {
   @override
   List<Rect> candidates = const [Rect.fromLTWH(.4, .5, .08, .12)];
   Completer<String?>? gate;
+  int? rotation;
   @override
-  Future<String?> read(QrPixels pixels) async => gate == null ? null : await gate!.future;
+  Future<String?> read(QrPixels pixels) async {
+    rotation = pixels.rotation;
+    return gate == null ? null : await gate!.future;
+  }
   @override
   Future<void> dispose() async {}
 }
@@ -475,6 +479,7 @@ void main() {
       expect(fake.zooms, isEmpty);
       await _feed(tester, fake, clock, frame);
       expect(fake.zooms, [1.5]);
+      expect(reader.rotation, 90, reason: '传感器横置帧按设备方向转正后定位');
       expect(fake.focusPoints.single!.x, closeTo(.41, .001));
       expect(fake.focusPoints.single!.y, closeTo(.41, .001));
       fake.zoomGate = Completer<void>();

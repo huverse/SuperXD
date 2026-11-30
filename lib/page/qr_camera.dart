@@ -71,7 +71,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
   bool _meterFailed = false, _focusFailed = false;
   // 相机每重开一次加一，旧相机在路上的帧与回调按它丢掉。
   int _generation = 0;
-  DateTime? _readyAt;
+  DateTime? _readyAt, _lastTrackingLog;
   String? _lastCode;
   Timer? _meter, _tapEnd;
   Offset? _tap;
@@ -271,6 +271,9 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
   }
 
   Future<String?> _decode(CameraImage image, int generation) async {
+    final interaction = _interaction;
+    final frameZoom = _zoom;
+    final rotation = _camera == null ? 0 : _frameRotation(_camera!);
     if (widget.decode case final decode?) {
       final raw = await decode(image);
       if (raw != null || widget.fallback == null) return raw;
@@ -281,22 +284,37 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
     }
     if (!mounted || generation != _generation) return null;
     final plane = image.planes.first;
-    final interaction = _interaction;
     return (_fallback ??= widget.fallback?.call() ?? QrFallback(now: widget.now)).read(QrPixels(
       plane.bytes, image.width, image.height,
       format: image.format.group == ImageFormatGroup.bgra8888 ? QrPixelFormat.bgra : QrPixelFormat.gray,
       rowStride: plane.bytesPerRow,
+      rotation: rotation,
     ), onCandidates: (candidates) {
-      if (mounted && generation == _generation && interaction == _interaction) {
+      if (mounted && generation == _generation && interaction == _interaction && frameZoom == _zoom) {
         unawaited(_track(candidates, Size(image.width.toDouble(), image.height.toDouble())));
       }
     });
+  }
+
+  int _frameRotation(CameraController camera) {
+    if (defaultTargetPlatform != TargetPlatform.android) return 0;
+    final degrees = switch (camera.value.deviceOrientation) {
+      DeviceOrientation.portraitUp => 0,
+      DeviceOrientation.portraitDown => 180,
+      DeviceOrientation.landscapeLeft => 90,
+      DeviceOrientation.landscapeRight => 270,
+    };
+    return (camera.description.sensorOrientation - degrees + 360) % 360;
   }
 
   Future<void> _track(List<Rect> candidates, Size imageSize) async {
     final camera = _camera;
     if (camera == null || _trackingOperation != null || _zooming != null) return;
     final action = _tracking.observe(candidates, widget.now(), zoom: _zoom, maxZoom: _maxZoom, imageSize: imageSize);
+    if (campusDiagnostics && (_lastTrackingLog == null || widget.now().difference(_lastTrackingLog!) >= const Duration(seconds: 2))) {
+      _lastTrackingLog = widget.now();
+      campusLog('[QrScan] action=candidates count=${candidates.length} central=${candidates.where((r) => qrCentralSmallTarget(r, imageSize)).length} frame=${imageSize.width.toInt()}x${imageSize.height.toInt()} zoom=$_zoom next=${action?.zoom}');
+    }
     if (action == null) return;
     if (action.reset) _interaction++; // 复位要取消旧的追焦，旧回调不再改新状态。
     final interaction = _interaction;
@@ -307,15 +325,8 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
       if (action.zoom case final zoom?) await _setZoom(zoom);
       if (!mounted || !identical(camera, _camera) || interaction != _interaction) return;
       if (action.reset || action.focus != null) {
-        final orientation = camera.value.deviceOrientation;
-        final deviceDegrees = switch (orientation) {
-          DeviceOrientation.portraitUp => 0,
-          DeviceOrientation.portraitDown => 180,
-          DeviceOrientation.landscapeLeft => 90,
-          DeviceOrientation.landscapeRight => 270,
-        };
         final adjusted = action.focus == null ? null : _center + (action.focus! - _center) * (_zoom / previousZoom);
-        final point = adjusted == null ? null : qrRotatePoint(adjusted, defaultTargetPlatform == TargetPlatform.android ? (camera.description.sensorOrientation - deviceDegrees + 360) % 360 : 0);
+        final point = adjusted == null ? null : qrRotatePoint(adjusted, _frameRotation(camera));
         if (_focusOperation == null || action.reset) unawaited(_focusTarget(camera, point, interaction));
       }
       if (!mounted || !identical(camera, _camera) || interaction != _interaction) return;

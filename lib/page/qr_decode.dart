@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:wxscan/wxscan.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/page/qr_tracking.dart';
 
 // [人工决策-2026-11-29 22:11:51] 用户选 wxscan 补认：保留 zxing-cpp 先解，失败再用微信算法的 Rust 移植版，取景与相册共用。
 // 电脑上显示的饮水机照片，码上边紧贴深色边框，zxing-cpp 原图认不出、补白边后能认；wxscan 原图可解，且比 OpenCV 接法小。
@@ -13,10 +14,12 @@ import 'package:superxd/domain/campus_log.dart';
 enum QrPixelFormat { gray, rgba, bgra }
 
 class QrPixels {
-  const QrPixels(this.bytes, this.width, this.height, {this.format = QrPixelFormat.gray, required this.rowStride});
+  const QrPixels(this.bytes, this.width, this.height, {this.format = QrPixelFormat.gray, required this.rowStride, this.rotation = 0});
   final Uint8List bytes;
   final int width, height, rowStride;
   final QrPixelFormat format;
+  // Android 灰度帧到竖直预览的顺时针角度；定位模型要看转正的图。相册与 iOS 已转正。
+  final int rotation;
 
   // 相机的行可能有填充，最后一行又不一定补满。按有效像素打包，不能把行尾当下一行，也不能把缺少的末尾填充当坏帧。
   Uint8List packed() {
@@ -41,7 +44,7 @@ class QrPixels {
     for (var y = 0; y < cropHeight; y++) {
       out.setRange(y * rowBytes, (y + 1) * rowBytes, data, ((top + y) * width + left) * stride);
     }
-    return QrPixels(out, cropWidth, cropHeight, format: format, rowStride: rowBytes);
+    return QrPixels(out, cropWidth, cropHeight, format: format, rowStride: rowBytes, rotation: rotation);
   }
 
 }
@@ -74,35 +77,44 @@ class _WechatReader implements QrFallbackReader {
 
   @override
   Future<String?> read(QrPixels pixels) async {
-    final bytes = pixels.packed();
-    final format = switch (pixels.format) {
-      QrPixelFormat.gray => WxPixelFormat.gray,
-      QrPixelFormat.rgba => WxPixelFormat.rgba,
-      QrPixelFormat.bgra => WxPixelFormat.bgra,
-    };
-    final outcome = await scanner.scanPixels(bytes, pixels.width, pixels.height, format: format);
-    // 无模型时返回的是整帧假候选，不能交给自动变焦。
-    candidates = scanner.hasDetector ? [for (final quad in outcome.candidates)
-      Rect.fromLTRB(quad.bounds.left / pixels.width, quad.bounds.top / pixels.height, quad.bounds.right / pixels.width, quad.bounds.bottom / pixels.height)] : const [];
-    var raw = outcome.results.where((result) => result.text.isNotEmpty).firstOrNull?.text;
+    final outcome = await _scan(scanner, pixels);
+    // 无模型时返回整帧假候选，不能交给自动变焦。
+    candidates = scanner.hasDetector ? _boxes(outcome, pixels) : const [];
+    var raw = _text(outcome);
     if (raw != null || !scanner.hasDetector) return raw;
-    // 整帧模型会缩到约 400×400 的面积，小码容易丢失。没有局部候选时精查中央半幅，再映射回原帧。
-    // 一轮最多加一次；已有稳定小候选无需再算，外侧目标仍由整帧路径覆盖。
-    if (!candidates.any((r) => r.width < .3 && r.height < .3) && pixels.width >= 4 && pixels.height >= 4) {
-      final left = pixels.width ~/ 4, top = pixels.height ~/ 4;
-      final crop = pixels.crop(left, top, pixels.width ~/ 2, pixels.height ~/ 2);
-      final detail = await scanner.scanPixels(crop.packed(), crop.width, crop.height, format: format);
-      raw = detail.results.where((result) => result.text.isNotEmpty).firstOrNull?.text;
-      candidates = [...candidates, for (final q in detail.candidates)
-        Rect.fromLTRB((left + q.bounds.left) / pixels.width, (top + q.bounds.top) / pixels.height,
-          (left + q.bounds.right) / pixels.width, (top + q.bounds.bottom) / pixels.height)];
+    // 模型默认把整帧缩到约 400×400 面积。远处小码需要逐级查看中央半幅、四分之一幅。
+    // 旁边的误候选或大框不能挡住精查；找到中央的小候选才停止，仍受半秒限频与单任务约束。
+    for (final divisor in [2, 4]) {
+      if (candidates.any((r) => qrCentralSmallTarget(r, Size(pixels.width.toDouble(), pixels.height.toDouble())))) break;
+      if (pixels.width < divisor || pixels.height < divisor) break;
+      final width = pixels.width ~/ divisor, height = pixels.height ~/ divisor;
+      final left = (pixels.width - width) ~/ 2, top = (pixels.height - height) ~/ 2;
+      final crop = pixels.crop(left, top, width, height);
+      final detail = await _scan(scanner, crop);
+      raw = _text(detail);
+      candidates = [...candidates, for (final r in _boxes(detail, crop))
+        Rect.fromLTRB((left + r.left * width) / pixels.width, (top + r.top * height) / pixels.height,
+          (left + r.right * width) / pixels.width, (top + r.bottom * height) / pixels.height)];
       if (raw != null) return raw;
     }
-    // 模型有漏检：保留上一轮整帧补认，紧贴边框的码不能因加模型退回去。
+    // 模型仍可能漏检；保留原有整帧补认。
     final plain = _plain ??= await WxScanner.create();
-    final full = await plain.scanPixels(bytes, pixels.width, pixels.height, format: format);
-    return full.results.where((result) => result.text.isNotEmpty).firstOrNull?.text;
+    return _text(await _scan(plain, pixels));
   }
+
+  String? _text(ScanOutcome outcome) => outcome.results.where((r) => r.text.isNotEmpty).firstOrNull?.text;
+
+  Future<ScanOutcome> _scan(WxScanner reader, QrPixels pixels) => pixels.format == QrPixelFormat.gray
+      ? reader.scanFrame(pixels.packed(), pixels.width, pixels.height, rotation: pixels.rotation)
+      : reader.scanPixels(pixels.packed(), pixels.width, pixels.height,
+          format: pixels.format == QrPixelFormat.bgra ? WxPixelFormat.bgra : WxPixelFormat.rgba);
+
+  // 原生返回转正后的坐标；先逆转回传感器，再由相机统一映射到预览，避免重复旋转。
+  List<Rect> _boxes(ScanOutcome outcome, QrPixels pixels) => [for (final q in outcome.candidates)
+    if (q.isNotEmpty && outcome.width > 0 && outcome.height > 0)
+      q.map((p) => qrRotatePoint(Offset(p.dx / outcome.width, p.dy / outcome.height), -pixels.rotation))
+          .map((p) => Rect.fromLTWH(p.dx, p.dy, 0, 0)).reduce((a, b) => a.expandToInclude(b)),
+  ];
 
   @override
   Future<void> dispose() async {

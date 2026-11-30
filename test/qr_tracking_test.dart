@@ -4,6 +4,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/page/qr_tracking.dart';
 
 void main() {
+  test('只有中央像素近似方形的小候选停止精查：边上误框和大框继续找', () {
+    const size = Size(1920, 1080);
+    expect(qrCentralSmallTarget(const Rect.fromLTWH(.49, .48, .02, .04), size), isTrue);
+    expect(qrCentralSmallTarget(const Rect.fromLTWH(.1, .4, .1, .1), size), isFalse);
+    expect(qrCentralSmallTarget(const Rect.fromLTWH(.4, .4, .2, .2), size), isFalse);
+    expect(qrCentralSmallTarget(const Rect.fromLTWH(.4, .49, .2, .01), size), isFalse);
+    expect(qrCentralSmallTarget(const Rect.fromLTWH(-.01, .48, .02, .04), size), isFalse);
+    expect(qrCentralSmallTarget(const Rect.fromLTWH(.49, .48, double.nan, .04), size), isFalse);
+  });
   const small = Rect.fromLTWH(.45, .45, .1, .1);
   const size = Size(1920, 1080);
   final start = DateTime.utc(2026, 11, 30);

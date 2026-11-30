@@ -81,3 +81,11 @@ Offset qrRotatePoint(Offset point, int clockwiseDegrees) => switch (clockwiseDeg
   270 => Offset(point.dy, 1 - point.dx),
   _ => point,
 };
+
+// 只有中央的局部小码才足以停止放大精查。按像素比较宽高，横长传感器中的方码不能按归一化宽高判断。
+bool qrCentralSmallTarget(Rect r, Size size) {
+  if (size.isEmpty || r.width <= 0 || r.height <= 0 || !r.left.isFinite || !r.top.isFinite || !r.right.isFinite || !r.bottom.isFinite) return false;
+  if (r.left < 0 || r.top < 0 || r.right > 1 || r.bottom > 1 || (r.center - const Offset(.5, .5)).distance > .22) return false;
+  final width = r.width * size.width, height = r.height * size.height;
+  return math.max(width, height) < size.shortestSide * .18 && width / height >= .4 && width / height <= 2.5;
+}

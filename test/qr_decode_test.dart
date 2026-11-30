@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 
 import 'package:superxd/page/qr_decode.dart';
+import 'package:superxd/page/qr_tracking.dart';
 
 class _Reader implements QrFallbackReader {
   var calls = 0, disposed = 0;
@@ -57,6 +58,26 @@ void main() {
       expect(box.height * image.height, inInclusiveRange(40, 110));
     } finally {
       await fallback.dispose();
+    }
+  });
+
+  test('更远的小码：四分之一幅精查，Android 原始横置帧先转正，候选回到原帧', () async {
+    final upright = img.decodePng(File('test/fixtures/qr_tiny_candidate.png').readAsBytesSync())!;
+    for (final rotation in [0, 90, 270]) {
+      final frame = img.copyRotate(upright, angle: -rotation).convert(numChannels: 1);
+      final fallback = QrFallback();
+      List<Rect>? candidates;
+      try {
+        expect(await fallback.read(QrPixels(frame.getBytes(), frame.width, frame.height, rowStride: frame.width, rotation: rotation), onCandidates: (v) => candidates = v), isNull);
+        expect(candidates, isNotEmpty, reason: 'rotation=$rotation');
+        final target = candidates!.where((box) => (qrRotatePoint(box.center, rotation) - const Offset(580 / 1080, 900 / 1920)).distance < .015).toList();
+        expect(target, isNotEmpty, reason: '实际二维码的位置在原帧中必须正确');
+        final box = target.first;
+        expect(box.width * frame.width, inInclusiveRange(20, 65));
+        expect(box.height * frame.height, inInclusiveRange(20, 65));
+      } finally {
+        await fallback.dispose();
+      }
     }
   });
 
