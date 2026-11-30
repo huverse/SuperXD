@@ -35,6 +35,7 @@ const cinemaParseFlag = FeatureFlag('toolbox.cinema.parse', fallback: false);
 // 默认关，先在中转点名给开发者测，再看要不要放量（用户 11-27 晚确认照上一轮）。人工决策的其余部分见 toolbox/life/pangguai/pangguai_service.dart 文件头。
 // [人工决策-2026-11-28 17:01:02] 随 1.0.0-alpha.45 分批放量（用户定的起点、每隔几小时加多少与上限，写在私有灰度配置的 stages 里，不进公开仓库）：
 // 用户知情真实付款、付完开机、取水扣费与易盾弹窗还没在真机上走过，iOS 原生部分只有 CI 编译；fallback 不改，出事改配置收回、不用发版。
+// [人工决策-2026-11-30 18:08:40] 用户要求「胖乖生活全量解禁放开，然后发版」：私有灰度配置改为 100%，取代上一条分批放量；保留开关作为远程收回入口。
 const pangguaiFlag = FeatureFlag('toolbox.life.pangguai', fallback: false);
 
 const featureFlags = <FeatureFlag>[cinemaParseFlag, pangguaiFlag];
