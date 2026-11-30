@@ -508,6 +508,24 @@ void main() {
       await tester.pump();
     });
 
+    testWidgets('目标消失时仍在等对焦：恢复倍率并撤掉焦点，不等旧对焦完成', (tester) async {
+      final reader = _TrackingReader();
+      late QrFallback fallback;
+      final (fake, clock, _, _) = await _openView(tester, maxZoom: 8, fallback: () => fallback);
+      fallback = QrFallback(open: () async => reader, now: clock.now);
+      fake.focusGate = Completer<void>();
+      final frame = _frame(background: 100, center: 160);
+      await _feed(tester, fake, clock, frame);
+      await _feed(tester, fake, clock, frame);
+      reader.candidates = [];
+      await _feed(tester, fake, clock, frame, after: const Duration(seconds: 3));
+      expect(fake.zooms, [1.5, 1]);
+      expect(fake.focusPoints, hasLength(2));
+      expect(fake.focusPoints.last, isNull);
+      fake.focusGate!.complete();
+      await tester.pump();
+    });
+
     testWidgets('模型结果迟到：手动点按或关闭后不抢焦点、不变焦', (tester) async {
       final reader = _TrackingReader();
       late QrFallback fallback;

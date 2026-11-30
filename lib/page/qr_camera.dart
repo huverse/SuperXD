@@ -298,6 +298,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
     if (camera == null || _trackingOperation != null || _zooming != null) return;
     final action = _tracking.observe(candidates, widget.now(), zoom: _zoom, maxZoom: _maxZoom, imageSize: imageSize);
     if (action == null) return;
+    if (action.reset) _interaction++; // 复位要取消旧的追焦，旧回调不再改新状态。
     final interaction = _interaction;
     final operation = _trackingOperation = Object();
     try {
@@ -315,7 +316,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
         };
         final adjusted = action.focus == null ? null : _center + (action.focus! - _center) * (_zoom / previousZoom);
         final point = adjusted == null ? null : qrRotatePoint(adjusted, defaultTargetPlatform == TargetPlatform.android ? (camera.description.sensorOrientation - deviceDegrees + 360) % 360 : 0);
-        if (_focusOperation == null) unawaited(_focusTarget(camera, point, interaction));
+        if (_focusOperation == null || action.reset) unawaited(_focusTarget(camera, point, interaction));
       }
       if (!mounted || !identical(camera, _camera) || interaction != _interaction) return;
       if (campusDiagnostics && mounted && identical(camera, _camera)) campusLog('[QrScan] action=tracking zoom=$_zoom reset=${action.reset}');

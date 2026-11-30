@@ -5,7 +5,7 @@ import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 
-// 扫到的码里认出的设备：key 是交给胖乖扫码接口的参数名（NQT、IMEI、SN），water 是饮水机（apwork.cn 码 ? 后面的 32 或 35 位十六进制，同官方）。
+// 扫到的码里认出的设备：key 是交给胖乖扫码接口的参数名（NQT、IMEI、SN），water 是饮水机（apwork.cn 码 ? 后面的 32 或 35 位十六进制）。
 // 认 h5.qiekj.com 或 qiekj.com 链接里的 NQT、IMEI、SN，单独的 NQT（UUID 写法）与单独的 32 或 35 位十六进制；别的码一律不认（不对任意链接跳转、不追加凭据）。
 typedef PangguaiCode = ({String key, String value});
 
