@@ -641,6 +641,8 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
           onExpansionChanged: (expanded) => setState(() => _summaryExpanded = expanded),
           trailing: CampusMorphIcon(from: CampusIcons.expand, to: CampusIcons.collapse, selected: _summaryExpanded),
           title: const Text('教务汇总明细'),
+          // 明细占满展开区，长短内容都从同一左缘排起。
+          expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             for (final row in _view!.summaries)
               Padding(
