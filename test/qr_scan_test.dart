@@ -30,11 +30,11 @@ void _scan(WidgetTester tester, String text) => _view(tester).onCode(text);
 
 // 合成的一帧亮度平面：背景一个亮度，正中边长为短边 part 的方块另一个亮度；每行末尾补 8 个字节（同相机的行对齐）。
 // iOS 的帧另带光圈、快门时间（纳秒）与感光度（exif）。
-CameraImageData _frame({int width = 192, int height = 108, required int background, required int center, double part = .5, (double, int, double)? exif}) {
+CameraImageData _frame({int width = 192, int height = 108, required int background, required int center, double part = .5, Offset spot = const Offset(.5, .5), (double, int, double)? exif}) {
   final rowStride = width + 8;
   final bytes = Uint8List(rowStride * height)..fillRange(0, rowStride * height, background);
   final side = (min(width, height) * part).round();
-  final left = (width - side) ~/ 2, top = (height - side) ~/ 2;
+  final left = (width * spot.dx - side / 2).round(), top = (height * spot.dy - side / 2).round();
   for (var y = top; y < top + side; y++) {
     bytes.fillRange(y * rowStride + left, y * rowStride + left + side, center);
   }
@@ -72,7 +72,8 @@ CameraImageData _frame({int width = 192, int height = 108, required int backgrou
 class _FakeCamera extends CameraPlatform {
   double minOffset = -2, maxOffset = 2, step = 1 / 6, maxZoom = 1;
   final zooms = <double>[];
-  Completer<void>? zoomGate, focusGate;
+  Completer<void>? zoomGate, focusGate, exposureGate;
+  var meterWaitsForFocus = false, focusing = false;
   // 定焦相机与模拟器：设测光点、对焦点都报错（每次照样记下来）。
   var pointsFail = false;
   final exposurePoints = <Point<double>?>[];
@@ -112,19 +113,22 @@ class _FakeCamera extends CameraPlatform {
   @override
   Future<double> setExposureOffset(int cameraId, double offset) async {
     offsets.add(offset);
+    await exposureGate?.future;
     return offset;
   }
 
   @override
   Future<void> setExposurePoint(int cameraId, Point<double>? point) async {
     exposurePoints.add(point);
+    if (meterWaitsForFocus && focusing) await focusGate?.future;
     if (pointsFail) throw PlatformException(code: 'meteringUnsupported');
   }
 
   @override
   Future<void> setFocusPoint(int cameraId, Point<double>? point) async {
     focusPoints.add(point);
-    await focusGate?.future;
+    focusing = point != null;
+    if (point != null) await focusGate?.future;
     if (pointsFail) throw PlatformException(code: 'meteringUnsupported');
   }
   @override
@@ -394,9 +398,14 @@ void main() {
       expect(exposure.observe(dimCode, at(900), torch: false), isNull);
       expect(exposure.observe(blown, at(1000), torch: false), -2);
       expect(exposure.observe(clear, at(1700), torch: false), isNull, reason: '亮端还在 170 以上，调亮会再过曝');
-      expect(exposure.observe(dimmed, at(2400), torch: false), -1);
-      expect(exposure.observe(dimmed, at(3100), torch: false), 0);
-      expect(exposure.observe(dimCode, at(3800), torch: false), isNull);
+      expect(exposure.observe(dimmed, at(2400), torch: false), isNull, reason: '单次暗帧先保持');
+      expect(exposure.observe(dimmed, at(2800), torch: false), -1.5);
+      for (final time in [3500, 4600, 5700]) {
+        expect(exposure.observe(dimmed, at(time), torch: false), isNull);
+        exposure.observe(dimmed, at(time + 400), torch: false);
+      }
+      expect(exposure.offset, 0);
+      expect(exposure.observe(dimCode, at(6800), torch: false), isNull);
     });
 
     test('相机不支持曝光补偿时不调；相机拒绝后停在当前值', () {
@@ -493,19 +502,24 @@ void main() {
       expect(fake.zooms, [2, 3, 4]);
     });
 
-    testWidgets('对焦尚未完成也先拉近，拉近后的焦点按裁切重新定位', (tester) async {
+    testWidgets('连续变焦不等旧对焦；先撤旧焦点再测光，新倍率的焦点立即跟上', (tester) async {
       final reader = _TrackingReader();
       late QrFallback fallback;
       final (fake, clock, _, _) = await _openView(tester, maxZoom: 8, fallback: () => fallback);
       fallback = QrFallback(open: () async => reader, now: clock.now);
       fake.focusGate = Completer<void>();
+      fake.meterWaitsForFocus = true;
       await _feed(tester, fake, clock, _frame(background: 100, center: 160));
       expect(fake.zooms, [2], reason: '相机一直等合焦时，变焦也已发出');
       expect(fake.focusPoints.single!.x, closeTo(.38, .001));
       expect(fake.focusPoints.single!.y, closeTo(.38, .001));
+      reader.candidates = const [Rect.fromLTWH(.38, .50, .12, .18)];
       await _feed(tester, fake, clock, _frame(background: 100, center: 160), after: const Duration(milliseconds: 700));
       expect(fake.zooms, [2, 4], reason: '在途对焦不挡住下一步变焦');
-      expect(fake.focusPoints, hasLength(1), reason: '也不排队重复对焦');
+      expect(fake.focusPoints, hasLength(3), reason: '旧 AF 撤销后发出最新 AF，AE 不再等旧 AF');
+      expect(fake.focusPoints[1], isNull);
+      expect(fake.focusPoints.last!.x, closeTo(.32, .001));
+      expect(fake.exposurePoints.last, fake.focusPoints.last);
       fake.focusGate!.complete();
       await tester.pump();
     });
@@ -524,11 +538,44 @@ void main() {
       expect(fake.zooms, [2, 4]);
       await _feed(tester, fake, clock, frame, after: const Duration(seconds: 2));
       expect(fake.zooms, [2, 4, 1]);
-      expect(fake.focusPoints, hasLength(2));
+      expect(fake.focusPoints, hasLength(4));
       expect(fake.focusPoints.last, isNull);
       fake.focusGate!.complete();
       await tester.pump();
     });
+
+    testWidgets('被新目标替代的旧对焦失败，不停用新目标追焦', (tester) async {
+      final reader = _TrackingReader();
+      late QrFallback fallback;
+      final (fake, clock, _, _) = await _openView(tester, maxZoom: 8, fallback: () => fallback);
+      fallback = QrFallback(open: () async => reader, now: clock.now);
+      final pending = fake.focusGate = Completer<void>();
+      final frame = _frame(background: 100, center: 160);
+      await _feed(tester, fake, clock, frame);
+      fake.focusGate = null;
+      await _feed(tester, fake, clock, frame);
+      pending.completeError(PlatformException(code: 'OperationCanceledException'));
+      await tester.pump();
+      final count = fake.focusPoints.length;
+      await _feed(tester, fake, clock, frame, after: const Duration(seconds: 3));
+      expect(fake.focusPoints.length, greaterThan(count));
+      expect(fake.focusPoints.last, isNotNull);
+      expect(fake.zooms, [2, 4, 8]);
+    });
+
+    testWidgets('iOS 变焦后直接更新连续对焦目标，不先回中央扫焦', (tester) async {
+      final reader = _TrackingReader();
+      late QrFallback fallback;
+      final (fake, clock, _, _) = await _openView(tester, maxZoom: 8, fallback: () => fallback);
+      fallback = QrFallback(open: () async => reader, now: clock.now);
+      final frame = _frame(background: 100, center: 160);
+      await _feed(tester, fake, clock, frame);
+      await _feed(tester, fake, clock, frame);
+      expect(fake.zooms, [2, 4]);
+      expect(fake.focusPoints, hasLength(2));
+      expect(fake.focusPoints.every((point) => point != null), isTrue);
+      expect(fake.focusPoints.last, fake.exposurePoints.last);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     testWidgets('模型结果迟到：手动点按或关闭后不抢焦点、不变焦', (tester) async {
       final reader = _TrackingReader();
@@ -545,7 +592,7 @@ void main() {
       final prior = fake.focusPoints.first;
       reader.gate!.complete(null);
       await tester.pump(const Duration(seconds: 1));
-      expect(fake.focusPoints, [prior, manual]);
+      expect(fake.focusPoints, [prior, null, manual]);
       expect(fake.zooms, [2]);
       reader.gate = Completer<String?>();
       clock.time = clock.time.add(const Duration(seconds: 6));
@@ -555,7 +602,7 @@ void main() {
       await tester.pump();
       reader.gate!.complete(null);
       await tester.pump(const Duration(seconds: 1));
-      expect(fake.focusPoints, [prior, manual]);
+      expect(fake.focusPoints, [prior, null, manual]);
       expect(fake.zooms, [2]);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump();
@@ -575,8 +622,36 @@ void main() {
       await _feed(tester, fake, clock, _frame(background: 5, center: 200));
       expect(fake.offsets, hasLength(1));
       await _feed(tester, fake, clock, _frame(background: 5, center: 150));
-      expect(fake.offsets.last, closeTo(-1, 1e-9));
+      expect(fake.offsets, hasLength(1), reason: '一帧变暗不马上调亮');
+      await _feed(tester, fake, clock, _frame(background: 5, center: 150));
+      expect(fake.offsets.last, closeTo(-1.5, 1e-9));
       expect(probe.darks, isEmpty, reason: '框里有发亮的码，不提示开灯');
+    });
+
+    testWidgets('亮度统计跟随偏心小码；背景暗不掩盖目标的一片白', (tester) async {
+      final reader = _TrackingReader()..candidates = const [Rect.fromLTWH(.64, .50, .08, .12)];
+      late QrFallback fallback;
+      final (fake, clock, _, _) = await _openView(tester, fallback: () => fallback);
+      fallback = QrFallback(open: () async => reader, now: clock.now);
+      final frame = _frame(background: 10, center: 255, part: .15, spot: const Offset(.68, .56));
+      await _feed(tester, fake, clock, frame);
+      await _feed(tester, fake, clock, frame);
+      expect(fake.offsets, [-.5], reason: '使用二维码局部亮度，并小步压高光');
+    });
+
+    testWidgets('曝光请求在途不叠加，收敛等待从实际完成时起算', (tester) async {
+      final (fake, clock, _, _) = await _openView(tester, minOffset: -3);
+      fake.exposureGate = Completer<void>();
+      final frame = _frame(background: 10, center: 255);
+      await _feed(tester, fake, clock, frame, after: const Duration(seconds: 1));
+      await _feed(tester, fake, clock, frame, after: const Duration(seconds: 2));
+      expect(fake.offsets, [-2]);
+      fake.exposureGate!.complete();
+      await tester.pump();
+      await _feed(tester, fake, clock, frame, after: const Duration(milliseconds: 300));
+      expect(fake.offsets, [-2]);
+      await _feed(tester, fake, clock, frame, after: const Duration(milliseconds: 400));
+      expect(fake.offsets, [-2, -3]);
     });
 
     testWidgets('安卓按环境光传感器判断暗不暗（画面被相机拉亮了也算暗），关相机时停止听传感器', (tester) async {
