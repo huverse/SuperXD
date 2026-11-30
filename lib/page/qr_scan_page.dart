@@ -145,15 +145,7 @@ class _QrScanPageState extends State<QrScanPage> {
   }
 
   Future<void> _setZoom(double zoom) async {
-    final camera = _camera;
-    if (camera == null) return;
-    final next = zoom.clamp(_minZoom, _maxZoom);
-    setState(() => _zoom = next);
-    try {
-      await camera.setZoomLevel(next);
-    } catch (error, stack) {
-      campusLog('[QrScan] action=zoom errorType=${error.runtimeType}\n$stack');
-    }
+    await _view.currentState?.setZoom(zoom.clamp(_minZoom, _maxZoom));
   }
 
   Future<void> _toggleTorch() async {
@@ -212,6 +204,7 @@ class _QrScanPageState extends State<QrScanPage> {
           focusSide: side,
           torch: _torch,
           onCamera: _onCamera,
+          onZoom: (zoom) { if (mounted) setState(() => _zoom = zoom); },
           onCode: (raw) { if (!_readingImage) _accept(raw); },
           onDark: (dark) => setState(() => _dark = dark),
         ),
@@ -320,7 +313,7 @@ Future<String?> _decodeFile(String path) async {
   final pixels = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!.buffer.asUint8List();
   image.dispose();
   final raw = await Isolate.run(() {
-    final code = zx.readBarcode(pixels, DecodeParams(imageFormat: ImageFormat.rgba, format: Format.qrCode, width: width, height: height, tryHarder: true, tryDownscale: true));
+    final code = zx.readBarcode(pixels, DecodeParams(imageFormat: ImageFormat.rgba, format: Format.qrCode, width: width, height: height, tryHarder: true, tryDownscale: true, tryInverted: true));
     return code.isValid ? code.text : null;
   });
   if (raw != null) return raw;

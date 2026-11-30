@@ -94,6 +94,33 @@ Future<void> reveal(WidgetTester tester, Finder finder) async {
 }
 
 void main() {
+  for (final (width, scale) in [(411.0, 1.0), (360.0, 1.3)]) {
+    testWidgets('汇总明细 ${width}dp ×$scale：长短分类都从同一左缘开始', (tester) async {
+      await tester.binding.setSurfaceSize(Size(width, 2400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await loadCampusFonts(tester);
+      final gateway = _Gateway()..custom = (term) => GradesView(
+        empty: false, message: '', term: term, student: student,
+        summary: summary, effective: courses, original: original,
+        summaries: const [
+          GradeSummary(category: '必修课', earnedCredit: 20, gpa: 3, averageScore: 80, weightedAverage: null),
+          GradeSummary(category: '通识教育选修课任选课', earnedCredit: 2, gpa: 1.3, averageScore: 63, weightedAverage: null),
+          GradeSummary(category: '合计', earnedCredit: 22, gpa: 2.8, averageScore: 78, weightedAverage: 79),
+        ],
+      );
+      await tester.pumpWidget(app(GradesPage(gateway: gateway), scale: scale));
+      await tester.pumpAndSettle();
+      await reveal(tester, find.text('教务汇总明细'));
+      await tester.tap(find.text('教务汇总明细'));
+      await tester.pumpAndSettle();
+      final rows = find.descendant(of: find.byType(ExpansionTile), matching: find.byType(DotSeparatedText));
+      expect(rows, findsNWidgets(3));
+      final lefts = [for (var i = 0; i < 3; i++) tester.getTopLeft(rows.at(i)).dx];
+      expect(lefts[1], closeTo(lefts[0], .01));
+      expect(lefts[2], closeTo(lefts[0], .01));
+      expect(tester.takeException(), isNull);
+    });
+  }
   for (final scale in [1.0, 1.4, 2.8]) {
     testWidgets('成绩筛选区 ×$scale：学年标签不压内容，搜索框与筛选按钮同一行，弹层里的选择标签不裁切', (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 2400));

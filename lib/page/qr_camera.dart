@@ -10,6 +10,7 @@ import 'package:flutter_zxing/flutter_zxing.dart' show DecodeParams, Format, cam
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/page/qr_decode.dart';
 import 'package:superxd/page/qr_exposure.dart';
+import 'package:superxd/page/qr_tracking.dart';
 
 // 扫码取景 QrCameraView：自己接相机（camera 插件），先用 zxing-cpp（flutter_zxing）解码，失败后限频交给 wxscan 补认（人工决策见 qr_decode.dart）。
 // 自带组件不给画面、不设测光，夜里只能等相机自己慢慢收敛。识别引擎、1080p 整帧找码与解码参数同原来（人工决策见 qr_scan_page.dart 文件头）。
@@ -20,8 +21,9 @@ import 'package:superxd/page/qr_exposure.dart';
 //    [人工决策-2026-11-29 16:13:56] 按钮放在取景框正下方、框外（用户从「框外正下方」「顶替底部提示」「框内只放图标」里选了推荐）：原来在框里靠底边，码占满框时压在码上。
 //    暗不暗按环境照度：安卓读环境光传感器（android 的 AmbientLight.kt），iOS 按每帧的曝光参数算；都拿不到时才看画面亮度（规则见 qr_exposure.dart）。
 // 4. 点画面对焦：点哪里就对哪里对焦并按那里测光，出一个圈，5 秒后回到框中间。
+// 自动追踪的追加决定见 qr_tracking.dart：稳定定位时测光与对焦跟随目标，无目标时仍按上述规则处理。
 class QrCameraView extends StatefulWidget {
-  const QrCameraView({super.key, required this.focusSide, required this.torch, required this.onCamera, required this.onCode, required this.onDark, this.decode, this.now = DateTime.now});
+  const QrCameraView({super.key, required this.focusSide, required this.torch, required this.onCamera, required this.onCode, required this.onDark, this.decode, this.fallback, this.onZoom, this.now = DateTime.now});
   // 取景框边长（逻辑像素，框在本组件正中）：亮度统计只看框里那一块。
   final double focusSide;
   // 手电筒开着时不判断环境暗不暗（见 QrExposure）。
@@ -33,6 +35,8 @@ class QrCameraView extends StatefulWidget {
   // 测试注入的解码与时钟；不给解码就用 zxing-cpp。
   final Future<String?> Function(CameraImage image)? decode;
   final DateTime Function() now;
+  final QrFallback Function()? fallback;
+  final ValueChanged<double>? onZoom;
   @override
   State<QrCameraView> createState() => QrCameraViewState();
 }
@@ -52,6 +56,13 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
   CameraController? _camera;
   QrExposure? _exposure;
   QrFallback? _fallback;
+  QrTracking _tracking = QrTracking();
+  Offset? _trackedFocus;
+  double _zoom = 1, _minZoom = 1, _maxZoom = 1;
+  double? _wantedZoom;
+  Future<void>? _zooming;
+  int _interaction = 0;
+  Object? _trackingOperation;
   Future<void>? _decoder, _closing;
   StreamSubscription<Object?>? _luxSubscription;
   double? _sensorLux;
@@ -137,6 +148,25 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
         unawaited(_release(camera));
         return;
       }
+      _meterFailed = _focusFailed = _frameFailed = false;
+      _tracking = QrTracking();
+      _trackedFocus = null;
+      _zoom = 1;
+      _zooming = null;
+      _wantedZoom = null;
+      _trackingOperation = null;
+      _minZoom = _maxZoom = 1;
+      try {
+        final range = await Future.wait([camera.getMinZoomLevel(), camera.getMaxZoomLevel()]);
+        _minZoom = range[0];
+        _maxZoom = range[1];
+      } catch (error, stack) {
+        campusLog('[QrScan] action=zoomRange errorType=${error.runtimeType}\n$stack');
+      }
+      if (!mounted || generation != _generation) {
+        unawaited(_release(camera));
+        return;
+      }
       _exposure = await _exposureOf(camera);
       _readyAt = widget.now();
       await camera.startImageStream((image) => _onFrame(image, generation));
@@ -176,6 +206,8 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
     final camera = _camera;
     if (camera == null) return;
     _generation++;
+    _interaction++;
+    _wantedZoom = null;
     unawaited(_fallback?.dispose());
     _fallback = null;
     unawaited(_luxSubscription?.cancel());
@@ -221,6 +253,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
       if (campusDiagnostics && raw != _lastCode) {
         campusLog('[QrScan] action=decoded ms=${widget.now().difference(_readyAt!).inMilliseconds} ev=${_exposure?.offset} torch=${widget.torch} dark=${_exposure?.dark}');
       }
+      _tracking.decoded(widget.now());
       _lastCode = raw;
       widget.onCode(raw);
       await Future<void>.delayed(_afterCode);
@@ -236,17 +269,103 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
   }
 
   Future<String?> _decode(CameraImage image, int generation) async {
-    if (widget.decode case final decode?) return decode(image);
-    if (!_decoderReady) return null;
-    final code = await zx.processCameraImage(image, DecodeParams(imageFormat: cameraImageFormat(image), format: Format.qrCode, width: image.width, height: image.height, tryHarder: true, tryDownscale: true));
-    if (code.isValid) return code.text;
+    if (widget.decode case final decode?) {
+      final raw = await decode(image);
+      if (raw != null || widget.fallback == null) return raw;
+    } else {
+      if (!_decoderReady) return null;
+      final code = await zx.processCameraImage(image, DecodeParams(imageFormat: cameraImageFormat(image), format: Format.qrCode, width: image.width, height: image.height, tryHarder: true, tryDownscale: true, tryInverted: true));
+      if (code.isValid) return code.text;
+    }
     if (!mounted || generation != _generation) return null;
     final plane = image.planes.first;
-    return (_fallback ??= QrFallback(now: widget.now)).read(QrPixels(
+    final interaction = _interaction;
+    return (_fallback ??= widget.fallback?.call() ?? QrFallback(now: widget.now)).read(QrPixels(
       plane.bytes, image.width, image.height,
       format: image.format.group == ImageFormatGroup.bgra8888 ? QrPixelFormat.bgra : QrPixelFormat.gray,
       rowStride: plane.bytesPerRow,
-    ));
+    ), onCandidates: (candidates) {
+      if (mounted && generation == _generation && interaction == _interaction) {
+        unawaited(_track(candidates, Size(image.width.toDouble(), image.height.toDouble())));
+      }
+    });
+  }
+
+  Future<void> _track(List<Rect> candidates, Size imageSize) async {
+    final camera = _camera;
+    if (camera == null || _trackingOperation != null || _zooming != null) return;
+    final action = _tracking.observe(candidates, widget.now(), zoom: _zoom, maxZoom: _maxZoom, imageSize: imageSize);
+    if (action == null) return;
+    final interaction = _interaction;
+    final operation = _trackingOperation = Object();
+    try {
+      if (action.reset || action.focus != null) {
+        final orientation = camera.value.deviceOrientation;
+        final deviceDegrees = switch (orientation) {
+          DeviceOrientation.portraitUp => 0,
+          DeviceOrientation.portraitDown => 180,
+          DeviceOrientation.landscapeLeft => 90,
+          DeviceOrientation.landscapeRight => 270,
+        };
+        final point = action.focus == null ? null : qrRotatePoint(action.focus!, defaultTargetPlatform == TargetPlatform.android ? (camera.description.sensorOrientation - deviceDegrees + 360) % 360 : 0);
+        _trackedFocus = point;
+        await _meterCenter();
+        if (!mounted || !identical(camera, _camera) || interaction != _interaction) return;
+        if (camera.value.focusPointSupported && !_focusFailed) {
+          try {
+            await camera.setFocusPoint(point);
+          } catch (error, stack) {
+            if (identical(camera, _camera)) {
+              _focusFailed = true;
+              campusLog('[QrScan] action=trackingFocus errorType=${error.runtimeType}\n$stack');
+            }
+          }
+        }
+      }
+      if (!mounted || !identical(camera, _camera) || interaction != _interaction) return;
+      if (action.zoom case final zoom?) await _setZoom(zoom);
+      if (campusDiagnostics && mounted && identical(camera, _camera)) campusLog('[QrScan] action=tracking zoom=$_zoom reset=${action.reset}');
+    } finally {
+      if (identical(_trackingOperation, operation)) _trackingOperation = null;
+    }
+  }
+
+  // 手势与快捷倍率共用一个串行入口：连续手势只保留最后一个值，旧相机的回调不改新相机。
+  Future<void> setZoom(double zoom) {
+    _interaction++;
+    _tracking.manual(widget.now(), zoom: true);
+    return _setZoom(zoom);
+  }
+
+  Future<void> _setZoom(double zoom) {
+    _wantedZoom = zoom.clamp(_minZoom, _maxZoom);
+    if (_zooming case final pending?) return pending;
+    final pending = _zooming = _drainZoom();
+    unawaited(pending.whenComplete(() {
+      if (identical(_zooming, pending)) _zooming = null;
+    }));
+    return pending;
+  }
+
+  Future<void> _drainZoom() async {
+    final camera = _camera;
+    if (camera == null) { _wantedZoom = null; return; }
+    while (_wantedZoom != null && mounted && identical(camera, _camera)) {
+      final next = _wantedZoom!;
+      _wantedZoom = null;
+      if ((next - _zoom).abs() < .01) continue;
+      try {
+        await camera.setZoomLevel(next);
+        if (!mounted || !identical(camera, _camera)) return;
+        _zoom = next;
+        widget.onZoom?.call(next);
+      } catch (error, stack) {
+        if (!mounted || !identical(camera, _camera)) return;
+        // 自动变焦失败后停止争抢控制；手动仍可再试。
+        _tracking.manual(widget.now(), zoom: true);
+        campusLog('[QrScan] action=zoom errorType=${error.runtimeType}\n$stack');
+      }
+    }
   }
 
   void _observe(CameraImage image) {
@@ -299,7 +418,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
     final camera = _camera;
     if (camera == null || _meterFailed || (_tapEnd?.isActive ?? false) || !camera.value.exposurePointSupported) return;
     try {
-      await camera.setExposurePoint(_center);
+      await camera.setExposurePoint(_trackedFocus ?? _center);
     } catch (error, stack) {
       _meterFailed = true;
       campusLog('[QrScan] action=meter errorType=${error.runtimeType}\n$stack');
@@ -311,6 +430,9 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
   Future<void> focusAt(Offset position) async {
     final camera = _camera;
     if (camera == null || _shown.isEmpty || (_meterFailed && _focusFailed)) return;
+    _interaction++;
+    _tracking.manual(widget.now());
+    _trackedFocus = null;
     final point = Offset(
       ((position.dx + (_shown.width - _view.width) / 2) / _shown.width).clamp(0, 1),
       ((position.dy + (_shown.height - _view.height) / 2) / _shown.height).clamp(0, 1),
@@ -393,7 +515,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
 // 相机画面按 cover 铺满 view 时的大小：横竖跟 CameraPreview 自己判断的方向一致（同原来取景组件的算法），否则画面会被拉伸。
 Size _coverSize(CameraValue value, Size view) {
   final orientation = value.previewPauseOrientation ?? value.lockedCaptureOrientation ?? value.deviceOrientation;
-  // 只读相机报的方向，不改屏幕方向；按「不是竖着」判断横放，免得被当成转横屏的地方（test/shell_layout_test.dart 只许电影院转横屏）。
+  // 只读相机报的方向，不改屏幕方向；屏幕方向的设置入口由 test/shell_layout_test.dart 守护。
   final landscape = orientation != DeviceOrientation.portraitUp && orientation != DeviceOrientation.portraitDown;
   final aspect = landscape ? value.aspectRatio : 1 / value.aspectRatio;
   return view.width / view.height > aspect ? Size(view.width, view.width / aspect) : Size(view.height * aspect, view.height);

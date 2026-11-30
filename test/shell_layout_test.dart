@@ -268,11 +268,12 @@ void main() {
     final orientations = RegExp(r'<key>UISupportedInterfaceOrientations</key>\s*<array>([\s\S]*?)</array>').firstMatch(plist)!.group(1)!;
     expect(RegExp(r'<string>(\w+)</string>').allMatches(orientations).map((match) => match.group(1)), ['UIInterfaceOrientationPortrait', 'UIInterfaceOrientationLandscapeLeft', 'UIInterfaceOrientationLandscapeRight']);
     expect(File('lib/main.dart').readAsStringSync(), contains('setPreferredOrientations(const [DeviceOrientation.portraitUp])'));
-    final landscapeCallers = [
+    // 只约束改变屏幕方向的入口；扫码读设备方向换算图像坐标，不会把界面转横屏。
+    final orientationCallers = [
       for (final file in Directory('lib').listSync(recursive: true).whereType<File>().where((file) => file.path.endsWith('.dart')))
-        if (file.readAsStringSync().contains('DeviceOrientation.landscape')) file.path.replaceAll(r'\', '/'),
-    ];
-    expect(landscapeCallers, ['lib/toolbox/cinema/cinema_player_page.dart']);
+        if (file.readAsStringSync().contains('setPreferredOrientations')) file.path.replaceAll(r'\', '/'),
+    ]..sort();
+    expect(orientationCallers, ['lib/main.dart', 'lib/toolbox/cinema/cinema_player_page.dart']);
   });
 
   // [人工决策] 见 lib/page/animated_branches.dart：iOS 上切分支直接到位，安卓照旧两页并排滑动。

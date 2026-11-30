@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/page/qr_camera.dart';
+import 'package:superxd/page/qr_decode.dart';
 import 'package:superxd/page/qr_exposure.dart';
 import 'package:superxd/page/qr_scan_page.dart';
 import 'package:superxd/theme/campus_theme.dart';
@@ -69,7 +70,9 @@ CameraImageData _frame({int width = 192, int height = 108, required int backgrou
 }
 
 class _FakeCamera extends CameraPlatform {
-  double minOffset = -2, maxOffset = 2, step = 1 / 6;
+  double minOffset = -2, maxOffset = 2, step = 1 / 6, maxZoom = 1;
+  final zooms = <double>[];
+  Completer<void>? zoomGate;
   // 定焦相机与模拟器：设测光点、对焦点都报错（每次照样记下来）。
   var pointsFail = false;
   final exposurePoints = <Point<double>?>[];
@@ -128,7 +131,9 @@ class _FakeCamera extends CameraPlatform {
   @override
   Future<double> getMinZoomLevel(int cameraId) async => 1;
   @override
-  Future<double> getMaxZoomLevel(int cameraId) async => 1;
+  Future<double> getMaxZoomLevel(int cameraId) async => maxZoom;
+  @override
+  Future<void> setZoomLevel(int cameraId, double zoom) async { zooms.add(zoom); await zoomGate?.future; }
   @override
   Widget buildPreview(int cameraId) => const ColoredBox(color: Colors.grey);
   @override
@@ -158,21 +163,22 @@ class _ViewProbe {
   final codes = <String>[];
 }
 
-Future<(_FakeCamera, _Clock, _ViewProbe, GlobalKey<QrCameraViewState>)> _openView(WidgetTester tester, {bool torch = false, double minOffset = -2, double maxOffset = 2, bool pointsFail = false}) async {
+Future<(_FakeCamera, _Clock, _ViewProbe, GlobalKey<QrCameraViewState>)> _openView(WidgetTester tester, {bool torch = false, double minOffset = -2, double maxOffset = 2, bool pointsFail = false, QrFallback Function()? fallback, double maxZoom = 1}) async {
   tester.view.physicalSize = _phone * 3;
   tester.view.devicePixelRatio = 3;
   addTearDown(tester.view.reset);
   final fake = _fakeCamera()
     ..minOffset = minOffset
     ..maxOffset = maxOffset
-    ..pointsFail = pointsFail;
+    ..pointsFail = pointsFail
+    ..maxZoom = maxZoom;
   final (clock, probe, key) = (_Clock(), _ViewProbe(), GlobalKey<QrCameraViewState>());
-  await tester.pumpWidget(_viewApp(key, clock, probe, torch: torch));
+  await tester.pumpWidget(_viewApp(key, clock, probe, torch: torch, fallback: fallback));
   await tester.pump();
   return (fake, clock, probe, key);
 }
 
-Widget _viewApp(GlobalKey<QrCameraViewState> key, _Clock clock, _ViewProbe probe, {required bool torch}) => MaterialApp(
+Widget _viewApp(GlobalKey<QrCameraViewState> key, _Clock clock, _ViewProbe probe, {required bool torch, QrFallback Function()? fallback}) => MaterialApp(
   home: QrCameraView(
     key: key,
     focusSide: _focusSide,
@@ -181,6 +187,7 @@ Widget _viewApp(GlobalKey<QrCameraViewState> key, _Clock clock, _ViewProbe probe
     onCode: probe.codes.add,
     onDark: probe.darks.add,
     decode: (image) async => null,
+    fallback: fallback,
     now: clock.now,
   ),
 );
@@ -191,6 +198,16 @@ Future<void> _feed(WidgetTester tester, _FakeCamera fake, _Clock clock, CameraIm
   fake.frames!.add(frame);
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 200));
+}
+
+class _TrackingReader implements QrFallbackReader {
+  @override
+  List<Rect> candidates = const [Rect.fromLTWH(.4, .5, .08, .12)];
+  Completer<String?>? gate;
+  @override
+  Future<String?> read(QrPixels pixels) async => gate == null ? null : await gate!.future;
+  @override
+  Future<void> dispose() async {}
 }
 
 void main() {
@@ -447,6 +464,62 @@ void main() {
   });
 
   group('取景', () {
+    testWidgets('真实取景接线：稳定候选转为预览焦点并拉近；手动倍率优先、在途缩放只保留最新值', (tester) async {
+      final reader = _TrackingReader();
+      late QrFallback fallback;
+      final (fake, clock, _, key) = await _openView(tester, maxZoom: 8, fallback: () => fallback);
+      fallback = QrFallback(open: () async => reader, now: clock.now);
+      final frame = _frame(background: 100, center: 160);
+      await _feed(tester, fake, clock, frame);
+      expect(fake.zooms, isEmpty);
+      await _feed(tester, fake, clock, frame);
+      expect(fake.zooms, [1.5]);
+      expect(fake.focusPoints.single!.x, closeTo(.44, .001));
+      expect(fake.focusPoints.single!.y, closeTo(.44, .001));
+      fake.zoomGate = Completer<void>();
+      final zoom = key.currentState!.setZoom(2);
+      unawaited(key.currentState!.setZoom(3));
+      unawaited(key.currentState!.setZoom(4));
+      expect(fake.zooms, [1.5, 2]);
+      fake.zoomGate!.complete();
+      await tester.pump();
+      await zoom;
+      expect(fake.zooms, [1.5, 2, 4]);
+      for (var i = 0; i < 10; i++) { await _feed(tester, fake, clock, frame); }
+      expect(fake.zooms, [1.5, 2, 4]);
+    });
+
+    testWidgets('模型结果迟到：手动点按或关闭后不抢焦点、不变焦', (tester) async {
+      final reader = _TrackingReader();
+      late QrFallback fallback;
+      final (fake, clock, _, key) = await _openView(tester, maxZoom: 8, fallback: () => fallback);
+      fallback = QrFallback(open: () async => reader, now: clock.now);
+      await _feed(tester, fake, clock, _frame(background: 100, center: 160));
+      reader.gate = Completer<String?>();
+      clock.time = clock.time.add(const Duration(seconds: 1));
+      fake.frames!.add(_frame(background: 100, center: 160));
+      await tester.pump();
+      await key.currentState!.focusAt(const Offset(100, 200));
+      final manual = fake.focusPoints.last;
+      reader.gate!.complete(null);
+      await tester.pump(const Duration(seconds: 1));
+      expect(fake.focusPoints, [manual]);
+      expect(fake.zooms, isEmpty);
+      reader.gate = Completer<String?>();
+      clock.time = clock.time.add(const Duration(seconds: 6));
+      fake.frames!.add(_frame(background: 100, center: 160));
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      reader.gate!.complete(null);
+      await tester.pump(const Duration(seconds: 1));
+      expect(fake.focusPoints, [manual]);
+      expect(fake.zooms, isEmpty);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.pump();
+    });
+
     testWidgets('夜里对着发亮的码：测光先对准框中间，过曝就压低曝光补偿，看清了往回调', (tester) async {
       final (fake, clock, probe, _) = await _openView(tester);
       expect(probe.cameras.single, isNotNull);

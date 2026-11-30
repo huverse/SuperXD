@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui';
+import 'package:superxd/domain/campus_log.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
@@ -9,6 +11,8 @@ import 'package:superxd/page/qr_decode.dart';
 
 class _Reader implements QrFallbackReader {
   var calls = 0, disposed = 0;
+  @override
+  List<Rect> candidates = const [];
   Future<String?> Function()? decode;
   @override
   Future<String?> read(QrPixels pixels) async {
@@ -22,6 +26,7 @@ class _Reader implements QrFallbackReader {
 QrPixels _pixels() => QrPixels(Uint8List(16), 4, 4, rowStride: 4);
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   test('相机亮度平面与 BGRA 行尾有填充，最后一行没有填满也能打包', () {
     final gray = QrPixels(Uint8List.fromList([1, 2, 99, 3, 4]), 2, 2, rowStride: 3);
     expect(gray.packed(), [1, 2, 3, 4]);
@@ -97,6 +102,31 @@ void main() {
       await fallback.dispose();
       expect(opens, 1);
       expect(reader.disposed, failOpen ? 0 : 1);
+    }
+  });
+
+  test('小而模糊的二维码尚不能解码时，真实模型返回局部位置；空白图不返回整帧候选', () async {
+    final logs = <String>[];
+    final previousLog = campusLog;
+    campusLog = logs.add;
+    addTearDown(() => campusLog = previousLog);
+    final image = img.decodePng(File('test/fixtures/qr_distant_blurred.png').readAsBytesSync())!;
+    var now = DateTime.utc(2026, 11, 30);
+    final fallback = QrFallback(now: () => now);
+    List<Rect>? candidates;
+    try {
+      expect(await fallback.read(QrPixels(image.convert(numChannels: 1).getBytes(), image.width, image.height, rowStride: image.width), onCandidates: (value) => candidates = value), isNull);
+      expect(candidates, hasLength(1));
+      expect(candidates!.single.center.dx, closeTo(.5, .03));
+      expect(candidates!.single.center.dy, closeTo(.5, .03));
+      expect(candidates!.single.width, inInclusiveRange(.05, .2));
+      now = now.add(const Duration(seconds: 1));
+      final blank = Uint8List(image.width * image.height)..fillRange(0, image.width * image.height, 160);
+      expect(await fallback.read(QrPixels(blank, image.width, image.height, rowStride: image.width), onCandidates: (value) => candidates = value), isNull);
+      expect(candidates, isEmpty);
+      expect(logs.where((line) => line.contains('errorType=')), isEmpty, reason: '模型未加载时不能以退回普通解码冒充定位成功');
+    } finally {
+      await fallback.dispose();
     }
   });
 
