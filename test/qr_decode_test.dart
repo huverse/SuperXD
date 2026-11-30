@@ -35,6 +35,31 @@ void main() {
     expect(() => QrPixels(Uint8List(4), 2, 2, rowStride: 3).packed(), throwsFormatException);
   });
 
+  test('中央裁切保留正确像素：灰度与 BGRA 行尾填充、奇数宽高', () {
+    final pixels = QrPixels(Uint8List.fromList([1,2,3,99,4,5,6,99,7,8,9]), 3, 3, rowStride: 4);
+    expect(pixels.crop(1, 1, 2, 2).packed(), [5,6,8,9]);
+    final rgba = QrPixels(Uint8List.fromList([1,2,3,4,5,6,7,8,99,9,10,11,12,13,14,15,16]), 2, 2, format: QrPixelFormat.bgra, rowStride: 9);
+    expect(rgba.crop(1, 0, 1, 2).packed(), [5,6,7,8,13,14,15,16]);
+    expect(() => pixels.crop(2, 2, 2, 2), throwsFormatException);
+  });
+
+  test('1080p 中央小码整帧漏检后精查定位，位置回到原帧而非裁切坐标', () async {
+    final image = img.decodePng(File('test/fixtures/qr_small_candidate.png').readAsBytesSync())!;
+    final fallback = QrFallback();
+    List<Rect>? candidates;
+    try {
+      expect(await fallback.read(QrPixels(image.convert(numChannels: 1).getBytes(), image.width, image.height, rowStride: image.width), onCandidates: (v) => candidates = v), isNull);
+      expect(candidates, isNotEmpty);
+      final box = candidates!.single;
+      expect(box.center.dx, closeTo(.5, .02));
+      expect(box.center.dy, closeTo(.5, .02));
+      expect(box.width * image.width, inInclusiveRange(40, 110));
+      expect(box.height * image.height, inInclusiveRange(40, 110));
+    } finally {
+      await fallback.dispose();
+    }
+  });
+
   test('补认懒加载、最多每半秒一次，忙时丢帧不排队', () async {
     var now = DateTime.utc(2026, 11, 29), opens = 0;
     final reader = _Reader();

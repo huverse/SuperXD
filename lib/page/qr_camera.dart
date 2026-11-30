@@ -62,7 +62,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
   double? _wantedZoom;
   Future<void>? _zooming;
   int _interaction = 0;
-  Object? _trackingOperation;
+  Object? _trackingOperation, _focusOperation;
   Future<void>? _decoder, _closing;
   StreamSubscription<Object?>? _luxSubscription;
   double? _sensorLux;
@@ -155,6 +155,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
       _zooming = null;
       _wantedZoom = null;
       _trackingOperation = null;
+      _focusOperation = null;
       _minZoom = _maxZoom = 1;
       try {
         final range = await Future.wait([camera.getMinZoomLevel(), camera.getMaxZoomLevel()]);
@@ -192,7 +193,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
     try {
       final [min, max, step] = await Future.wait([camera.getMinExposureOffset(), camera.getMaxExposureOffset(), camera.getExposureOffsetStepSize()]);
       if (campusDiagnostics) {
-        campusLog('[QrScan] action=open preview=${camera.value.previewSize} ev=$min..$max step=$step meter=${camera.value.exposurePointSupported} focus=${camera.value.focusPointSupported}');
+        campusLog('[QrScan] action=open preview=${camera.value.previewSize?.width.toInt()}x${camera.value.previewSize?.height.toInt()} zoom=$_minZoom..$_maxZoom ev=$min..$max step=$step meter=${camera.value.exposurePointSupported} focus=${camera.value.focusPointSupported}');
       }
       return QrExposure(min: min, max: max, step: math.max(0, step), start: widget.now());
     } catch (error, stack) {
@@ -253,6 +254,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
       if (campusDiagnostics && raw != _lastCode) {
         campusLog('[QrScan] action=decoded ms=${widget.now().difference(_readyAt!).inMilliseconds} ev=${_exposure?.offset} torch=${widget.torch} dark=${_exposure?.dark}');
       }
+      _interaction++; // 在途自动对焦回来不能再拉近已识别的码。
       _tracking.decoded(widget.now());
       _lastCode = raw;
       widget.onCode(raw);
@@ -296,9 +298,14 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
     if (camera == null || _trackingOperation != null || _zooming != null) return;
     final action = _tracking.observe(candidates, widget.now(), zoom: _zoom, maxZoom: _maxZoom, imageSize: imageSize);
     if (action == null) return;
+    if (action.reset) _interaction++; // 复位要取消旧的追焦，旧回调不再改新状态。
     final interaction = _interaction;
     final operation = _trackingOperation = Object();
     try {
+      final previousZoom = _zoom;
+      // CameraX 的点对焦可能等数秒，不能让它挡住变焦；先拉近，再把焦点换算到裁切后的画面。
+      if (action.zoom case final zoom?) await _setZoom(zoom);
+      if (!mounted || !identical(camera, _camera) || interaction != _interaction) return;
       if (action.reset || action.focus != null) {
         final orientation = camera.value.deviceOrientation;
         final deviceDegrees = switch (orientation) {
@@ -307,26 +314,31 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
           DeviceOrientation.landscapeLeft => 90,
           DeviceOrientation.landscapeRight => 270,
         };
-        final point = action.focus == null ? null : qrRotatePoint(action.focus!, defaultTargetPlatform == TargetPlatform.android ? (camera.description.sensorOrientation - deviceDegrees + 360) % 360 : 0);
-        _trackedFocus = point;
-        await _meterCenter();
-        if (!mounted || !identical(camera, _camera) || interaction != _interaction) return;
-        if (camera.value.focusPointSupported && !_focusFailed) {
-          try {
-            await camera.setFocusPoint(point);
-          } catch (error, stack) {
-            if (identical(camera, _camera)) {
-              _focusFailed = true;
-              campusLog('[QrScan] action=trackingFocus errorType=${error.runtimeType}\n$stack');
-            }
-          }
-        }
+        final adjusted = action.focus == null ? null : _center + (action.focus! - _center) * (_zoom / previousZoom);
+        final point = adjusted == null ? null : qrRotatePoint(adjusted, defaultTargetPlatform == TargetPlatform.android ? (camera.description.sensorOrientation - deviceDegrees + 360) % 360 : 0);
+        if (_focusOperation == null || action.reset) unawaited(_focusTarget(camera, point, interaction));
       }
       if (!mounted || !identical(camera, _camera) || interaction != _interaction) return;
-      if (action.zoom case final zoom?) await _setZoom(zoom);
       if (campusDiagnostics && mounted && identical(camera, _camera)) campusLog('[QrScan] action=tracking zoom=$_zoom reset=${action.reset}');
     } finally {
       if (identical(_trackingOperation, operation)) _trackingOperation = null;
+    }
+  }
+
+  // 对焦在途时不重复发，但不阻塞后续变焦；有些设备要等到合焦或超时才返回。
+  Future<void> _focusTarget(CameraController camera, Offset? point, int interaction) async {
+    final operation = _focusOperation = Object();
+    try {
+      _trackedFocus = point;
+      await _meterCenter();
+      if (!mounted || !identical(camera, _camera) || interaction != _interaction) return;
+      if (camera.value.focusPointSupported && !_focusFailed) await camera.setFocusPoint(point);
+    } catch (error, stack) {
+      if (!mounted || !identical(camera, _camera) || interaction != _interaction) return;
+      _focusFailed = true;
+      campusLog('[QrScan] action=trackingFocus errorType=${error.runtimeType}${error is CameraException ? ' code=${error.code}' : ''}\n$stack');
+    } finally {
+      if (identical(_focusOperation, operation)) _focusOperation = null;
     }
   }
 
@@ -420,6 +432,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
     try {
       await camera.setExposurePoint(_trackedFocus ?? _center);
     } catch (error, stack) {
+      if (!mounted || !identical(camera, _camera)) return;
       _meterFailed = true;
       campusLog('[QrScan] action=meter errorType=${error.runtimeType}\n$stack');
     }
@@ -430,7 +443,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
   Future<void> focusAt(Offset position) async {
     final camera = _camera;
     if (camera == null || _shown.isEmpty || (_meterFailed && _focusFailed)) return;
-    _interaction++;
+    final interaction = ++_interaction;
     _tracking.manual(widget.now());
     _trackedFocus = null;
     final point = Offset(
@@ -446,14 +459,17 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
       try {
         await camera.setExposurePoint(point);
       } catch (error, stack) {
+        if (!mounted || !identical(camera, _camera) || interaction != _interaction) return;
         _meterFailed = true;
         campusLog('[QrScan] action=meter errorType=${error.runtimeType}\n$stack');
       }
     }
+    if (!mounted || !identical(camera, _camera) || interaction != _interaction) return;
     if (camera.value.focusPointSupported && !_focusFailed) {
       try {
         await camera.setFocusPoint(point);
       } catch (error, stack) {
+        if (!mounted || !identical(camera, _camera) || interaction != _interaction) return;
         _focusFailed = true;
         campusLog('[QrScan] action=focus errorType=${error.runtimeType}\n$stack');
       }
@@ -471,7 +487,7 @@ class QrCameraViewState extends State<QrCameraView> with WidgetsBindingObserver,
         campusLog('[QrScan] action=focusReset errorType=${error.runtimeType}\n$stack');
       }
     }
-    await _meterCenter();
+    if (mounted && identical(camera, _camera)) await _meterCenter();
   }
 
   @override

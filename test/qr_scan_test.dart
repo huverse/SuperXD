@@ -72,7 +72,7 @@ CameraImageData _frame({int width = 192, int height = 108, required int backgrou
 class _FakeCamera extends CameraPlatform {
   double minOffset = -2, maxOffset = 2, step = 1 / 6, maxZoom = 1;
   final zooms = <double>[];
-  Completer<void>? zoomGate;
+  Completer<void>? zoomGate, focusGate;
   // 定焦相机与模拟器：设测光点、对焦点都报错（每次照样记下来）。
   var pointsFail = false;
   final exposurePoints = <Point<double>?>[];
@@ -124,6 +124,7 @@ class _FakeCamera extends CameraPlatform {
   @override
   Future<void> setFocusPoint(int cameraId, Point<double>? point) async {
     focusPoints.add(point);
+    await focusGate?.future;
     if (pointsFail) throw PlatformException(code: 'meteringUnsupported');
   }
   @override
@@ -474,8 +475,8 @@ void main() {
       expect(fake.zooms, isEmpty);
       await _feed(tester, fake, clock, frame);
       expect(fake.zooms, [1.5]);
-      expect(fake.focusPoints.single!.x, closeTo(.44, .001));
-      expect(fake.focusPoints.single!.y, closeTo(.44, .001));
+      expect(fake.focusPoints.single!.x, closeTo(.41, .001));
+      expect(fake.focusPoints.single!.y, closeTo(.41, .001));
       fake.zoomGate = Completer<void>();
       final zoom = key.currentState!.setZoom(2);
       unawaited(key.currentState!.setZoom(3));
@@ -487,6 +488,42 @@ void main() {
       expect(fake.zooms, [1.5, 2, 4]);
       for (var i = 0; i < 10; i++) { await _feed(tester, fake, clock, frame); }
       expect(fake.zooms, [1.5, 2, 4]);
+    });
+
+    testWidgets('对焦尚未完成也先拉近，拉近后的焦点按裁切重新定位', (tester) async {
+      final reader = _TrackingReader();
+      late QrFallback fallback;
+      final (fake, clock, _, _) = await _openView(tester, maxZoom: 8, fallback: () => fallback);
+      fallback = QrFallback(open: () async => reader, now: clock.now);
+      fake.focusGate = Completer<void>();
+      await _feed(tester, fake, clock, _frame(background: 100, center: 160));
+      await _feed(tester, fake, clock, _frame(background: 100, center: 160));
+      expect(fake.zooms, [1.5], reason: '相机一直等合焦时，变焦也已发出');
+      expect(fake.focusPoints.single!.x, closeTo(.41, .001));
+      expect(fake.focusPoints.single!.y, closeTo(.41, .001));
+      await _feed(tester, fake, clock, _frame(background: 100, center: 160), after: const Duration(milliseconds: 1300));
+      expect(fake.zooms, [1.5, 2.25], reason: '在途对焦不挡住下一步变焦');
+      expect(fake.focusPoints, hasLength(1), reason: '也不排队重复对焦');
+      fake.focusGate!.complete();
+      await tester.pump();
+    });
+
+    testWidgets('目标消失时仍在等对焦：恢复倍率并撤掉焦点，不等旧对焦完成', (tester) async {
+      final reader = _TrackingReader();
+      late QrFallback fallback;
+      final (fake, clock, _, _) = await _openView(tester, maxZoom: 8, fallback: () => fallback);
+      fallback = QrFallback(open: () async => reader, now: clock.now);
+      fake.focusGate = Completer<void>();
+      final frame = _frame(background: 100, center: 160);
+      await _feed(tester, fake, clock, frame);
+      await _feed(tester, fake, clock, frame);
+      reader.candidates = [];
+      await _feed(tester, fake, clock, frame, after: const Duration(seconds: 3));
+      expect(fake.zooms, [1.5, 1]);
+      expect(fake.focusPoints, hasLength(2));
+      expect(fake.focusPoints.last, isNull);
+      fake.focusGate!.complete();
+      await tester.pump();
     });
 
     testWidgets('模型结果迟到：手动点按或关闭后不抢焦点、不变焦', (tester) async {

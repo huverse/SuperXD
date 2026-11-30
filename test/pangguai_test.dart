@@ -342,6 +342,17 @@ void main() {
       }
     });
 
+    test('饮水机码：兼容实物的 35 位标识，保留 32 位；异常链接不混进设备参数', () {
+      const extended = '${_hash}ABC';
+      for (final raw in [extended, 'http://apwork.cn/scan/qie?$extended', 'https://apwork.cn/scan/qie?$extended']) {
+        expect(pangguaiParseCode(raw), (key: 'water', value: extended));
+      }
+      for (final raw in ['https://apwork.cn.evil.test/scan/qie?$extended', 'https://apwork.cn@evil.test/scan/qie?$extended',
+        'https://apwork.cn/scan/qie?$extended&token=x', 'https://apwork.cn/scan/qie?${extended}F', 'https://apwork.cn/scan/qie?${_hash}ZZZ']) {
+        expect(pangguaiParseCode(raw), isNull);
+      }
+    });
+
     test('档位：洗衣机的程序写约几分钟与标价；吹风机的时长档按分钟排、关着的不能选；items 照契约写', () {
       final fake = _FakePangguai();
       final washer = decodePangguaiSkus(fake.skus[_washer]);
@@ -965,6 +976,24 @@ void main() {
       final phone = tester.widget<TextField>(find.widgetWithText(TextField, '胖乖生活手机号'));
       expect(phone.controller!.text, _phone);
       expect(phone.enabled, isFalse);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('35 位饮水机码从首页扫码进入饮水机页，完整原串交给扫码接口', (tester) async {
+      await tester.runAsync(kit.signIn);
+      const extended = '${_hash}ABC';
+      Future<String?> scan(BuildContext context, String hint, String? Function(String raw) accept, {Widget Function(String raw)? then}) async {
+        const raw = 'http://apwork.cn/scan/qie?$extended';
+        expect(accept(raw), isNull);
+        await Navigator.of(context).push<void>(CampusPageRoute(builder: (_) => then!(raw)));
+        return null;
+      }
+      await show(tester, PangguaiPage(runtime: runtime(scan: scan)));
+      await tester.tap(find.text('扫码'));
+      await _settle(tester);
+      expect(find.text('开始取水'), findsOneWidget);
+      expect(kit.fake.requests.any((r) => r.path == '/distributor/scan' && r.fields['reqMap[imei]'] == extended), isTrue);
+      expect(kit.fake.paths(), isNot(contains('/distributor/unlock')));
       await tester.pumpWidget(const SizedBox());
     });
 

@@ -5,11 +5,12 @@ import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 
-// 扫到的码里认出的设备：key 是交给胖乖扫码接口的参数名（NQT、IMEI、SN），water 是饮水机（apwork.cn 码 ? 后面的 32 位十六进制，同官方）。
-// 认 h5.qiekj.com 或 qiekj.com 链接里的 NQT、IMEI、SN，单独的 NQT（UUID 写法）与单独的 32 位十六进制；别的码一律不认（不对任意链接跳转、不追加凭据）。
+// 扫到的码里认出的设备：key 是交给胖乖扫码接口的参数名（NQT、IMEI、SN），water 是饮水机（apwork.cn 码 ? 后面的 32 或 35 位十六进制）。
+// 认 h5.qiekj.com 或 qiekj.com 链接里的 NQT、IMEI、SN，单独的 NQT（UUID 写法）与单独的 32 或 35 位十六进制；别的码一律不认（不对任意链接跳转、不追加凭据）。
 typedef PangguaiCode = ({String key, String value});
 
-final _waterHash = RegExp(r'^[0-9A-Fa-f]{32}$');
+// 实物照片里 /scan/qie 的标识有 35 位；原移交包的 32 位限制不是协议上限。两种已见格式都原样传递，不能截短成另一个设备。
+final _waterHash = RegExp(r'^(?:[0-9A-Fa-f]{32}|[0-9A-Fa-f]{35})$');
 final _uuid = RegExp(r'^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$');
 
 PangguaiCode? pangguaiParseCode(String raw) {
