@@ -205,8 +205,12 @@ class _TrackingReader implements QrFallbackReader {
   @override
   List<Rect> candidates = const [Rect.fromLTWH(.4, .5, .08, .12)];
   Completer<String?>? gate;
+  int? rotation;
   @override
-  Future<String?> read(QrPixels pixels) async => gate == null ? null : await gate!.future;
+  Future<String?> read(QrPixels pixels) async {
+    rotation = pixels.rotation;
+    return gate == null ? null : await gate!.future;
+  }
   @override
   Future<void> dispose() async {}
 }
@@ -465,29 +469,28 @@ void main() {
   });
 
   group('取景', () {
-    testWidgets('真实取景接线：稳定候选转为预览焦点并拉近；手动倍率优先、在途缩放只保留最新值', (tester) async {
+    testWidgets('真实取景接线：中央小候选首次出现转为预览焦点并拉近；手动倍率优先、在途缩放只保留最新值', (tester) async {
       final reader = _TrackingReader();
       late QrFallback fallback;
       final (fake, clock, _, key) = await _openView(tester, maxZoom: 8, fallback: () => fallback);
       fallback = QrFallback(open: () async => reader, now: clock.now);
       final frame = _frame(background: 100, center: 160);
       await _feed(tester, fake, clock, frame);
-      expect(fake.zooms, isEmpty);
-      await _feed(tester, fake, clock, frame);
-      expect(fake.zooms, [1.5]);
-      expect(fake.focusPoints.single!.x, closeTo(.41, .001));
-      expect(fake.focusPoints.single!.y, closeTo(.41, .001));
+      expect(fake.zooms, [2]);
+      expect(reader.rotation, 90, reason: '传感器横置帧按设备方向转正后定位');
+      expect(fake.focusPoints.single!.x, closeTo(.38, .001));
+      expect(fake.focusPoints.single!.y, closeTo(.38, .001));
       fake.zoomGate = Completer<void>();
-      final zoom = key.currentState!.setZoom(2);
-      unawaited(key.currentState!.setZoom(3));
+      final zoom = key.currentState!.setZoom(3);
+      unawaited(key.currentState!.setZoom(3.5));
       unawaited(key.currentState!.setZoom(4));
-      expect(fake.zooms, [1.5, 2]);
+      expect(fake.zooms, [2, 3]);
       fake.zoomGate!.complete();
       await tester.pump();
       await zoom;
-      expect(fake.zooms, [1.5, 2, 4]);
+      expect(fake.zooms, [2, 3, 4]);
       for (var i = 0; i < 10; i++) { await _feed(tester, fake, clock, frame); }
-      expect(fake.zooms, [1.5, 2, 4]);
+      expect(fake.zooms, [2, 3, 4]);
     });
 
     testWidgets('对焦尚未完成也先拉近，拉近后的焦点按裁切重新定位', (tester) async {
@@ -497,12 +500,11 @@ void main() {
       fallback = QrFallback(open: () async => reader, now: clock.now);
       fake.focusGate = Completer<void>();
       await _feed(tester, fake, clock, _frame(background: 100, center: 160));
-      await _feed(tester, fake, clock, _frame(background: 100, center: 160));
-      expect(fake.zooms, [1.5], reason: '相机一直等合焦时，变焦也已发出');
-      expect(fake.focusPoints.single!.x, closeTo(.41, .001));
-      expect(fake.focusPoints.single!.y, closeTo(.41, .001));
-      await _feed(tester, fake, clock, _frame(background: 100, center: 160), after: const Duration(milliseconds: 1300));
-      expect(fake.zooms, [1.5, 2.25], reason: '在途对焦不挡住下一步变焦');
+      expect(fake.zooms, [2], reason: '相机一直等合焦时，变焦也已发出');
+      expect(fake.focusPoints.single!.x, closeTo(.38, .001));
+      expect(fake.focusPoints.single!.y, closeTo(.38, .001));
+      await _feed(tester, fake, clock, _frame(background: 100, center: 160), after: const Duration(milliseconds: 700));
+      expect(fake.zooms, [2, 4], reason: '在途对焦不挡住下一步变焦');
       expect(fake.focusPoints, hasLength(1), reason: '也不排队重复对焦');
       fake.focusGate!.complete();
       await tester.pump();
@@ -519,7 +521,9 @@ void main() {
       await _feed(tester, fake, clock, frame);
       reader.candidates = [];
       await _feed(tester, fake, clock, frame, after: const Duration(seconds: 3));
-      expect(fake.zooms, [1.5, 1]);
+      expect(fake.zooms, [2, 4]);
+      await _feed(tester, fake, clock, frame, after: const Duration(seconds: 2));
+      expect(fake.zooms, [2, 4, 1]);
       expect(fake.focusPoints, hasLength(2));
       expect(fake.focusPoints.last, isNull);
       fake.focusGate!.complete();
@@ -538,10 +542,11 @@ void main() {
       await tester.pump();
       await key.currentState!.focusAt(const Offset(100, 200));
       final manual = fake.focusPoints.last;
+      final prior = fake.focusPoints.first;
       reader.gate!.complete(null);
       await tester.pump(const Duration(seconds: 1));
-      expect(fake.focusPoints, [manual]);
-      expect(fake.zooms, isEmpty);
+      expect(fake.focusPoints, [prior, manual]);
+      expect(fake.zooms, [2]);
       reader.gate = Completer<String?>();
       clock.time = clock.time.add(const Duration(seconds: 6));
       fake.frames!.add(_frame(background: 100, center: 160));
@@ -550,8 +555,8 @@ void main() {
       await tester.pump();
       reader.gate!.complete(null);
       await tester.pump(const Duration(seconds: 1));
-      expect(fake.focusPoints, [manual]);
-      expect(fake.zooms, isEmpty);
+      expect(fake.focusPoints, [prior, manual]);
+      expect(fake.zooms, [2]);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump();
       await tester.pump();
