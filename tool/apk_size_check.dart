@@ -16,7 +16,8 @@ import 'dart:io';
 // 基数改成本机编出的 142,632,653 字节。本机在同一个构建目录里反复编时增量打包会留空隙（那次量出 157MB，条目加起来只多 1.1MB），量之前先删掉旧包。
 // 11-29 用户选 wxscan 补认后调高：arm64 增加 wxscan 与 TensorFlow Lite 约 5MB，图片格式解码器已关闭，识别模型不打包。
 // 本机完整 production profile 包为 147,758,172 字节；补认选择见 page/qr_decode.dart 的人工决策。
-const apkBudgetBytes = 147758172 + apkBudgetSlack;
+// 11-30 用户选择内置远处二维码定位与小码增强模型（约 1.05MiB），基数按清除旧 APK 后的完整 profile 包更新。
+const apkBudgetBytes = 148856581 + apkBudgetSlack;
 const apkBudgetSlack = 1024 * 1024;
 
 void main(List<String> args) {

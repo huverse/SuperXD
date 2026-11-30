@@ -1,5 +1,6 @@
 import 'dart:async';
-import 'dart:typed_data';
+
+import 'package:flutter/services.dart';
 
 import 'package:wxscan/wxscan.dart';
 
@@ -7,7 +8,8 @@ import 'package:superxd/domain/campus_log.dart';
 
 // [人工决策-2026-11-29 22:11:51] 用户选 wxscan 补认：保留 zxing-cpp 先解，失败再用微信算法的 Rust 移植版，取景与相册共用。
 // 电脑上显示的饮水机照片，码上边紧贴深色边框，zxing-cpp 原图认不出、补白边后能认；wxscan 原图可解，且比 OpenCV 接法小。
-// 不带识别模型、不下载内容，像素只在内存里交给后台线程；pubspec 关闭图片格式解码（相册继续用系统解码器，保留 HEIC 支持）。
+// [人工决策-2026-11-30 12:18:13] 用户选择内置定位与小码增强模型，供远处二维码的自动追踪、对焦和拉近使用；取代上一轮不带模型的取舍。
+// 模型随安装包提供，不下载内容，像素只在内存里交给后台线程；pubspec 关闭图片格式解码（相册继续用系统解码器，保留 HEIC 支持）。
 enum QrPixelFormat { gray, rgba, bgra }
 
 class QrPixels {
@@ -33,26 +35,55 @@ class QrPixels {
 
 abstract interface class QrFallbackReader {
   Future<String?> read(QrPixels pixels);
+  List<Rect> get candidates;
   Future<void> dispose();
 }
 
 class _WechatReader implements QrFallbackReader {
   _WechatReader(this.scanner);
   final WxScanner scanner;
-  static Future<QrFallbackReader> open() async => _WechatReader(await WxScanner.create());
-
+  WxScanner? _plain;
   @override
-  Future<String?> read(QrPixels pixels) async {
-    final outcome = await scanner.scanPixels(pixels.packed(), pixels.width, pixels.height, format: switch (pixels.format) {
-      QrPixelFormat.gray => WxPixelFormat.gray,
-      QrPixelFormat.rgba => WxPixelFormat.rgba,
-      QrPixelFormat.bgra => WxPixelFormat.bgra,
-    });
-    return outcome.results.where((result) => result.text.isNotEmpty).firstOrNull?.text;
+  List<Rect> candidates = const [];
+
+  static Future<QrFallbackReader> open() async {
+    try {
+      // AssetBundle 在缓存命中时可能同步完成；包一层 async，让 Future.wait 的计数先建好。
+      final weights = await Future.wait(['detect', 'sr'].map((name) async => rootBundle.load('assets/qr_models/$name.tflite')));
+      final scanner = await WxScanner.create(detectModel: Uint8List.sublistView(weights[0]), srModel: Uint8List.sublistView(weights[1]));
+      if (!scanner.hasModels) campusLog('[QrScan] action=models errorType=ModelsUnavailable');
+      return _WechatReader(scanner);
+    } catch (error, stack) {
+      campusLog('[QrScan] action=models errorType=${error.runtimeType}\n$stack');
+      return _WechatReader(await WxScanner.create());
+    }
   }
 
   @override
-  Future<void> dispose() => scanner.dispose();
+  Future<String?> read(QrPixels pixels) async {
+    final bytes = pixels.packed();
+    final format = switch (pixels.format) {
+      QrPixelFormat.gray => WxPixelFormat.gray,
+      QrPixelFormat.rgba => WxPixelFormat.rgba,
+      QrPixelFormat.bgra => WxPixelFormat.bgra,
+    };
+    final outcome = await scanner.scanPixels(bytes, pixels.width, pixels.height, format: format);
+    // 无模型时返回的是整帧假候选，不能交给自动变焦。
+    candidates = scanner.hasDetector ? [for (final quad in outcome.candidates)
+      Rect.fromLTRB(quad.bounds.left / pixels.width, quad.bounds.top / pixels.height, quad.bounds.right / pixels.width, quad.bounds.bottom / pixels.height)] : const [];
+    final raw = outcome.results.where((result) => result.text.isNotEmpty).firstOrNull?.text;
+    if (raw != null || !scanner.hasDetector) return raw;
+    // 模型有漏检：保留上一轮整帧补认，紧贴边框的码不能因加模型退回去。
+    final plain = _plain ??= await WxScanner.create();
+    final full = await plain.scanPixels(bytes, pixels.width, pixels.height, format: format);
+    return full.results.where((result) => result.text.isNotEmpty).firstOrNull?.text;
+  }
+
+  @override
+  Future<void> dispose() async {
+    await scanner.dispose();
+    await _plain?.dispose();
+  }
 }
 
 // 每个相机实例一份，第一次需要补认才建；最多每 500ms 一次，忙时丢新帧、不排队。离开或切后台先拒收，等在途识别结束再释放。
@@ -68,13 +99,13 @@ class QrFallback {
   String? _lastCode;
   bool _closed = false, _failed = false;
 
-  Future<String?> read(QrPixels pixels) async {
+  Future<String?> read(QrPixels pixels, {void Function(List<Rect>)? onCandidates}) async {
     if (_closed || _failed || _pending != null) return null;
     final now = _now();
     if (_next != null && now.isBefore(_next!)) return null;
     _next = now.add(const Duration(milliseconds: 500));
     try {
-      return await (_pending = _read(pixels));
+      return await (_pending = _read(pixels, onCandidates));
     } catch (error, stack) {
       if (!_closed) {
         _failed = true;
@@ -86,7 +117,7 @@ class QrFallback {
     }
   }
 
-  Future<String?> _read(QrPixels pixels) async {
+  Future<String?> _read(QrPixels pixels, void Function(List<Rect>)? onCandidates) async {
     final reader = await (_reader ??= _open());
     if (_closed) return null;
     final watch = Stopwatch()..start();
@@ -94,6 +125,7 @@ class QrFallback {
     if (_closed) return null;
     if (raw != null && raw != _lastCode && campusDiagnostics) campusLog('[QrScan] action=fallbackDecoded ms=${watch.elapsedMilliseconds}');
     if (raw != null) _lastCode = raw;
+    if (raw == null) onCandidates?.call(reader.candidates);
     return raw;
   }
 
