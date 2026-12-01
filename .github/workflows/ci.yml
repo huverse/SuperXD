@@ -84,7 +84,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t files < shard_files.txt
-          flutter test --coverage --reporter expanded "${files[@]}"
+          bash tool/ci_native_retry.sh flutter test --coverage --reporter expanded "${files[@]}"
       # 基准图（test/golden_test.dart）对不上时把差异图留下来，下载看过再决定是修代码还是重生成。只有基准图测试写 test/failures，四片里最多一片有。
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -202,7 +202,7 @@ jobs:
           path: ~/Library/Caches/CocoaPods
           key: pods-${{ runner.os }}-${{ hashFiles('pubspec.lock', 'ios/Podfile') }}
           restore-keys: pods-${{ runner.os }}-
-      - run: flutter build ios --release --no-codesign --flavor alpha
+      - run: bash tool/ci_native_retry.sh flutter build ios --release --no-codesign --flavor alpha
       - name: Package unsigned ipa
         run: |
           mkdir -p build/ios-ipa/Payload
@@ -273,7 +273,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build/ios-smoke
-          flutter build ios --simulator --debug --flavor alpha
+          bash tool/ci_native_retry.sh flutter build ios --simulator --debug --flavor alpha
           app=$(find build/ios/iphonesimulator -maxdepth 1 -name '*.app' -print -quit)
           bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
           xcrun simctl list devices available -j > build/ios-smoke/devices.json
@@ -348,9 +348,9 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties', 'pubspec.lock') }}
           restore-keys: gradle-${{ runner.os }}-
-      - run: flutter build apk --profile --flavor production --target-platform android-arm64
+      - run: bash tool/ci_native_retry.sh flutter build apk --profile --flavor production --target-platform android-arm64
       # 安装包体积预算（11-18 性能审查 P2-6）：超了失败，有意变大在同一个 PR 里调高预算并写原因（口径与做法见 tool/apk_size_check.dart 文件头）。
-      - run: dart run tool/apk_size_check.dart build/app/outputs/flutter-apk/app-production-profile.apk
+      - run: bash tool/ci_native_retry.sh dart run tool/apk_size_check.dart build/app/outputs/flutter-apk/app-production-profile.apk
 
   relay-check:
     name: Relay server test

@@ -145,7 +145,7 @@ jobs:
         run: flutter pub get --enforce-lockfile
       # 构建之前先核对 CHANGELOG，缺版本节或更新说明就不构建。
       - if: steps.version.outputs.build == 'true'
-        run: dart run tool/release_changelog.dart --version "${{ steps.version.outputs.version }}" --commit "$GITHUB_SHA" --certificate "$RELEASE_CERT_SHA256" --notes-out "$RUNNER_TEMP/notes.txt" --body-out "$RUNNER_TEMP/body.md"
+        run: bash tool/ci_native_retry.sh dart run tool/release_changelog.dart --version "${{ steps.version.outputs.version }}" --commit "$GITHUB_SHA" --certificate "$RELEASE_CERT_SHA256" --notes-out "$RUNNER_TEMP/notes.txt" --body-out "$RUNNER_TEMP/body.md"
 
   # [人工决策-2026-12-01 17:14:12] 安卓三个架构分三台机器同时编（用户 12-01 选定，见 ci.yml 文件开头 CI 提速那条）：以前在一个作业里依次编三份要 11 分钟。
   # 每台只编一个架构，签名配置在每台上各写一次、编完即删；验签、校验和与版本清单放到后面的「核对与签清单」作业，产物 release 与 release-symbols 的名字和内容不变。
@@ -196,7 +196,7 @@ jobs:
           SUPERXD_AMAP_WEB_SECRET: ${{ secrets.AMAP_WEB_SECRET }}
           SUPERXD_SVPARSE_KEY: ${{ secrets.SVPARSE_KEY }}
         run: |
-          flutter build apk --release --flavor alpha --split-per-abi --target-platform "$PLATFORM" --split-debug-info=build/release_symbols \
+          bash tool/ci_native_retry.sh flutter build apk --release --flavor alpha --split-per-abi --target-platform "$PLATFORM" --split-debug-info=build/release_symbols \
             --dart-define=SUPERXD_RELAY="$SUPERXD_RELAY" --dart-define=SUPERXD_AMAP_WEB_KEY="$SUPERXD_AMAP_WEB_KEY" \
             --dart-define=SUPERXD_AMAP_WEB_SECRET="$SUPERXD_AMAP_WEB_SECRET" --dart-define=SUPERXD_SVPARSE_KEY="$SUPERXD_SVPARSE_KEY"
       - name: 删除签名配置
@@ -273,7 +273,7 @@ jobs:
           MANIFEST_SIGNING_KEY: ${{ secrets.MANIFEST_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          dart run tool/release_changelog.dart --version "$VERSION" --commit "$GITHUB_SHA" --certificate "$RELEASE_CERT_SHA256" --notes-out "$RUNNER_TEMP/notes.txt" --body-out dist/release_body.md
+          bash tool/ci_native_retry.sh dart run tool/release_changelog.dart --version "$VERSION" --commit "$GITHUB_SHA" --certificate "$RELEASE_CERT_SHA256" --notes-out "$RUNNER_TEMP/notes.txt" --body-out dist/release_body.md
           key="$RUNNER_TEMP/manifest_signing_key.pem"
           trap 'rm -f "$key"' EXIT
           (umask 077 && printf '%s\n' "$MANIFEST_SIGNING_KEY" > "$key")
@@ -326,7 +326,7 @@ jobs:
           SUPERXD_AMAP_WEB_SECRET: ${{ secrets.AMAP_WEB_SECRET }}
           SUPERXD_SVPARSE_KEY: ${{ secrets.SVPARSE_KEY }}
         run: |
-          flutter build ios --release --no-codesign --flavor alpha --dart-define=SUPERXD_RELAY="$SUPERXD_RELAY" \
+          bash tool/ci_native_retry.sh flutter build ios --release --no-codesign --flavor alpha --dart-define=SUPERXD_RELAY="$SUPERXD_RELAY" \
             --dart-define=SUPERXD_AMAP_WEB_KEY="$SUPERXD_AMAP_WEB_KEY" --dart-define=SUPERXD_AMAP_WEB_SECRET="$SUPERXD_AMAP_WEB_SECRET" --dart-define=SUPERXD_SVPARSE_KEY="$SUPERXD_SVPARSE_KEY"
       - name: 核对与打包
         run: |
