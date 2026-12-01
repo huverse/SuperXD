@@ -727,6 +727,8 @@ class ChaoxingController extends ChangeNotifier {
     final record = await delegate.importTicket(raw, accountCount: accountList.length);
     _dropClient(record.phoneNumber);
     accountList = await accounts.list();
+    // 再导入当前代签账号后立即换会话，否则仍用内存里的旧设备码与旧设备信息。
+    if (current?.phoneNumber == record.phoneNumber) await _open(record);
     _notify();
     return record;
   }

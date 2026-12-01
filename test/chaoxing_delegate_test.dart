@@ -170,6 +170,27 @@ void main() {
     await otherStore.close();
   });
 
+  test('再导入当前代签账号后立即改用新设备码和设备信息', () async {
+    final owner = controllerFor(store, vault, hub: hub());
+    await owner.signIn('13800138000', 'myPassword123');
+    final otherStore = await ChaoxingStore.open(path.join(directory.path, 'reimport.db'));
+    final guest = controllerFor(otherStore, MemoryChaoxingVault(), hub: hub());
+    final first = await guest.importCredentialTicket((await owner.delegate.createTicket()).ticket);
+    await guest.select(first);
+    await guest.refresh();
+    final ownerClient = await owner.clientOf(owner.current!);
+    await owner.accounts.resetDeviceCode(ownerClient);
+    final replacement = await guest.importCredentialTicket((await owner.delegate.createTicket()).ticket);
+    expect(replacement.deviceCode, isNot(first.deviceCode));
+    expect(guest.account!.deviceCode, replacement.deviceCode);
+    final guestClient = await guest.clientOf(guest.current!);
+    expect(guestClient.http.uniqueId, replacement.uniqueId);
+    expect(guestClient.http.deviceModel, replacement.deviceModel);
+    await guest.signOut();
+    await owner.signOut();
+    guest.dispose(); owner.dispose(); await otherStore.close();
+  });
+
   test('第 3 版分享固定随机码及来源，导入方沿用且如实标成随机', () async {
     final first = controllerFor(store, vault, hub: hub());
     await first.signIn('13800138000', 'myPassword123');
