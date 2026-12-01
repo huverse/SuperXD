@@ -990,8 +990,9 @@ void main() {
       await tester.runAsync(kit.signIn);
       await show(tester, PangguaiWaterPage(service: kit.service, phone: _phone, hash: _hash));
       await tester.tap(find.text('开始取水')); await _settleWater(tester);
-      expect(find.text('常温水已开启，请按机器按钮取水'), findsOneWidget);
-      expect(find.text('返回首页'), findsOneWidget);
+      expect(find.text('常温水已开启'), findsOneWidget);
+      expect(find.text('返回首页'), findsNothing);
+      expect(tester.widget<Semantics>(find.byKey(const ValueKey('water-opened'))).properties.liveRegion, isTrue);
       expect(find.text('正在看取水状态'), findsNothing);
       expect(find.text('常温水 已开启'), findsOneWidget);
       expect(_waterStart(tester).onPressed, isNull, reason: '刚开启的水种不立即重发');
@@ -1006,7 +1007,7 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('4063'))); await tester.pump();
       expect(_waterStart(tester).onPressed, isNotNull, reason: '常温水没释放也可开其他水');
       await tester.tap(find.text('开始取水')); await _settleWater(tester);
-      expect(find.text('开水已开启，请按机器按钮取水'), findsOneWidget);
+      expect(find.text('开水已开启'), findsOneWidget);
       expect(kit.fake.paths().where((p) => p == '/distributor/unlock'), hasLength(2));
       kit.fake.hotAvailable = false;
       await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
@@ -1028,8 +1029,10 @@ void main() {
       unawaited(nav.currentState!.push<void>(CampusPageRoute(builder: (_) => PangguaiWaterPage(service: kit.service, phone: _phone, hash: _hash))));
       await _settle(tester);
       await tester.tap(find.text('开始取水')); await _settleWater(tester);
-      await tester.ensureVisible(find.text('返回首页'));
-      await tester.tap(find.text('返回首页')); await _settle(tester);
+      expect(find.text('返回首页'), findsNothing);
+      await tester.pump(const Duration(seconds: 6)); await _settleWater(tester);
+      expect(find.text('常温水已开启'), findsOneWidget, reason: '结果在操作处保留，不随提示条计时消失');
+      await tester.tap(find.byTooltip('返回').last); await _settle(tester);
       expect(find.text('胖乖首页'), findsOneWidget);
       expect(find.byType(PangguaiWaterPage), findsNothing);
       final count = kit.fake.requests.length;

@@ -13,7 +13,6 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_refresh.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
-import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/life/life_money.dart';
@@ -25,6 +24,7 @@ import 'package:superxd/toolbox/life/pangguai/pangguai_service.dart';
 // [人工决策-2026-12-01 13:12:02] 用户反馈提前点「好了」会丢掉取水状态、可用性不自动恢复，要求去掉手动结束、自动查询。
 // 页面可见时单链路每 4 秒查状态/水种；每次打开、回前台、手动刷新或锁机最多查 10 分钟/150 轮，失败停止并给刷新。
 // [人工决策-2026-12-01 13:38:31] 用户纠正多人共用场景：开启成功只提示，保留选择区、可返回；每轮更新所有水种，不让一条水路挡住其他水种。
+// [人工决策-2026-12-01 13:53:57] 用户实测确认多人方案，要求去掉「返回首页」按钮、成功提示更醒目；改为操作处常驻结果块，顶栏照常返回。
 // 只暂存刚开启但尚未在扫描快照里体现的水种，下一次查到占用便交回扫描状态；编号可用时核对旧空闲快照，缺编号以最新扫描可用性为准。
 // 结束不等于扣了费，过一会儿重读余额与用水记录（订单与余额都会晚一点才出来，一次查不到别急着再锁）。
 // 余额不够时「充值」：选档后跳支付宝小程序（同官方网页），回来重读余额；余额涨了也不当成这一笔到账的凭据。
@@ -48,7 +48,7 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
   var _unsure = false;
   // 只在本页保存，最多每种水一条；首次新扫描确认后删除，不用于宣称停止或扣费。
   final _opening = <String, ({PangguaiWater water, PangguaiWaterChoice choice, String? workingId})>{};
-  var _opened = false;
+  String? _openedName;
   var _polls = 0;
   Timer? _poll;
   Future<void>? _refreshing;
@@ -198,6 +198,7 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
     _poll?.cancel();
     setState(() {
       _locking = true;
+      _openedName = null;
       _actionError = null;
       _unsure = false;
     });
@@ -208,14 +209,13 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
       if (!mounted) return;
       setState(() {
         _opening[run.choice.id] = run;
-        _opened = true;
+        _openedName = run.choice.name;
         _water = run.water;
         _error = null;
         _recordReads = 3;
         _recordsIn = 2;
         _beginWatch();
       });
-      if (_active) showCampusToast(context, '${run.choice.name}已开启，请按机器按钮取水');
 
     } on PangguaiException catch (error) {
       if (mounted) {
@@ -436,18 +436,39 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
             Text('¥${lifeYuan(card.balance)}', style: const TextStyle(fontSize: CampusFontSize.headline, fontWeight: FontWeight.w600)),
             if (short) Text('不到 ¥${lifeYuan(water.minimum)}，先充值', style: secondary),
           ],
+          if (_openedName case final name?) ...[
+            const SizedBox(height: CampusGap.medium),
+            Semantics(
+              key: const ValueKey('water-opened'),
+              liveRegion: true,
+              child: Container(
+                padding: const EdgeInsets.all(CampusGap.medium),
+                decoration: BoxDecoration(
+                  color: palette.onSurface.withValues(alpha: .06),
+                  border: Border.all(color: palette.onSurface.withValues(alpha: .2)),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(children: [
+                      CampusIcon(CampusIcons.check, color: palette.onSurface),
+                      const SizedBox(width: CampusGap.small),
+                      Expanded(child: Text('$name已开启', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600))),
+                    ]),
+                    const SizedBox(height: CampusGap.small),
+                    Text('按机器上闪灯的按钮出水，再按一次停止', style: secondary),
+                  ],
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: CampusGap.large),
           FilledButton(
             style: campusProminent,
             onPressed: water.unusable == null && !short && selectedAvailable && card != null && !_locking && !_recharging ? () => unawaited(_unlock()) : null,
             child: CampusBusyContent(busy: _locking, label: '开始取水', busyLabel: '正在锁机', icon: const CampusIcon(CampusIcons.water)),
           ),
-          if (_opened) ...[
-            const SizedBox(height: CampusGap.medium),
-            Text('按机器上闪灯的按钮出水，再按一次停止', style: secondary),
-            const SizedBox(height: CampusGap.small),
-            OutlinedButton.icon(onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back), label: const Text('返回首页')),
-          ],
           if (error != null) ...[const SizedBox(height: CampusGap.medium), Text(error, style: TextStyle(color: palette.danger))],
           if (_unsure) ...[
             const SizedBox(height: CampusGap.small),
