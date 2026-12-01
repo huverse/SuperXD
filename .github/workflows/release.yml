@@ -96,6 +96,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+      # 原生构建钩子与插件现下的预编译库按版本缓存（做法与原因见 ci.yml 的 flutter-test 作业）；dart run 发版工具时也会跑这些钩子。
+      - &native-key
+        id: native-key
+        name: Native download cache key
+        run: echo "key=$GITHUB_JOB-${ABI:-all}-$(awk '/^  (sqlite3|wxscan|media_kit_libs_android_video):$/ {name = $1; sub(/:$/, "@", name)} name && /^    version:/ {gsub(/"/, "", $2); printf "%s%s-", name, $2; name = ""}' pubspec.lock)" >> "$GITHUB_OUTPUT"
+      - &native-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .dart_tool/hooks_runner/shared/sqlite3/build/download-*
+            .dart_tool/hooks_runner/shared/wxscan/build/tflite/*.tar.gz
+            build/media_kit_libs_android_video/v*
+          key: native-downloads-${{ runner.os }}-${{ steps.native-key.outputs.key }}
       # 新版本号还没有标签才发；改 pubspec 别的内容（依赖等）不发。构建号必须比上一版大，客户端不认降级。
       - id: version
         env:
@@ -134,18 +147,30 @@ jobs:
       - if: steps.version.outputs.build == 'true'
         run: dart run tool/release_changelog.dart --version "${{ steps.version.outputs.version }}" --commit "$GITHUB_SHA" --certificate "$RELEASE_CERT_SHA256" --notes-out "$RUNNER_TEMP/notes.txt" --body-out "$RUNNER_TEMP/body.md"
 
+  # [人工决策-2026-12-01 17:14:12] 安卓三个架构分三台机器同时编（用户 12-01 选定，见 ci.yml 文件开头 CI 提速那条）：以前在一个作业里依次编三份要 11 分钟。
+  # 每台只编一个架构，签名配置在每台上各写一次、编完即删；验签、校验和与版本清单放到后面的「核对与签清单」作业，产物 release 与 release-symbols 的名字和内容不变。
   build:
-    name: 构建与核对
+    name: 构建安卓（${{ matrix.abi }}）
     needs: plan
     if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     environment: release
+    strategy:
+      matrix:
+        include:
+          - abi: arm64-v8a
+            platform: android-arm64
+          - abi: armeabi-v7a
+            platform: android-arm
+          - abi: x86_64
+            platform: android-x64
     env:
-      VERSION: ${{ needs.plan.outputs.version }}
-      CODE: ${{ needs.plan.outputs.code }}
+      ABI: ${{ matrix.abi }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *native-key
+      - *native-cache
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
           flutter-version: '3.47.2'
@@ -162,20 +187,64 @@ jobs:
           mkdir -p "$RUNNER_TEMP/signing"
           printf '%s' "$SIGNING_KEYSTORE" | base64 -d > "$RUNNER_TEMP/signing/alpha.jks"
           printf '%s' "$SIGNING_PROPERTIES" | base64 -d > "$RUNNER_TEMP/signing/signing.properties"
-      - name: 构建三个架构
+      - name: 构建
         env:
           ORG_GRADLE_PROJECT_superxdSigningProperties: ${{ runner.temp }}/signing/signing.properties
+          PLATFORM: ${{ matrix.platform }}
           SUPERXD_RELAY: ${{ secrets.RELAY_URL }}
           SUPERXD_AMAP_WEB_KEY: ${{ secrets.AMAP_WEB_KEY }}
           SUPERXD_AMAP_WEB_SECRET: ${{ secrets.AMAP_WEB_SECRET }}
           SUPERXD_SVPARSE_KEY: ${{ secrets.SVPARSE_KEY }}
         run: |
-          flutter build apk --release --flavor alpha --split-per-abi --split-debug-info=build/release_symbols \
+          flutter build apk --release --flavor alpha --split-per-abi --target-platform "$PLATFORM" --split-debug-info=build/release_symbols \
             --dart-define=SUPERXD_RELAY="$SUPERXD_RELAY" --dart-define=SUPERXD_AMAP_WEB_KEY="$SUPERXD_AMAP_WEB_KEY" \
             --dart-define=SUPERXD_AMAP_WEB_SECRET="$SUPERXD_AMAP_WEB_SECRET" --dart-define=SUPERXD_SVPARSE_KEY="$SUPERXD_SVPARSE_KEY"
       - name: 删除签名配置
         if: always()
         run: rm -rf "$RUNNER_TEMP/signing"
+      # 三台机器的安装包与符号先各自传成临时产物，「核对与签清单」收齐后再合成 release 与 release-symbols。
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-apk-${{ matrix.abi }}
+          path: build/app/outputs/flutter-apk/app-${{ matrix.abi }}-alpha-release.apk
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-symbols-${{ matrix.abi }}
+          path: build/release_symbols/
+          if-no-files-found: error
+          retention-days: 1
+
+  verify:
+    name: 核对与签清单
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      CODE: ${{ needs.plan.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *native-key
+      - *native-cache
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.47.2'
+          channel: stable
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: release-apk-*
+          path: build/app/outputs/flutter-apk
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: release-symbols-*
+          path: build/release_symbols
+          merge-multiple: true
       # 逐个核对：签名证书只有一个且对得上、包名、版本号、不可调试、架构；再生成 SHA256SUMS。
       # 最低 Android 11 起只有 v3 签名，apksigner 打印「V3.0 Signer: certificate SHA-256 digest」，所以按摘要行取值、不认签名者编号。
       - name: 改名、验签与校验和
@@ -236,6 +305,8 @@ jobs:
       CODE: ${{ needs.plan.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *native-key
+      - *native-cache
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
           flutter-version: '3.47.2'
@@ -307,7 +378,7 @@ jobs:
 
   github:
     name: 发布 GitHub Release
-    needs: [plan, build, ios]
+    needs: [plan, verify, ios]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -355,8 +426,8 @@ jobs:
 
   relay:
     name: 上传中转
-    needs: [plan, build, github]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.plan.outputs.publish != 'true' || needs.github.result == 'success') }}
+    needs: [plan, verify, github]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.plan.outputs.publish != 'true' || needs.github.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: relay
