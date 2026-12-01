@@ -14,10 +14,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  flutter-check:
-    name: Flutter analyze and test
+  # [人工决策-2026-12-01 17:14:12] CI 提速（用户 12-01 四项全选：测试分片、iOS 冒烟并行、缓存常失败的下载、发版安卓按架构并行）：
+  # 分析与测试拆开，测试按文件分 4 片在 4 台机器上同时跑（以前 137 个测试文件在一台机器上跑 10 分钟左右）。
+  # 分片按文件大小贪心分配，各片 2.5 分钟上下；按文件名轮流分会差到一倍。不用 flutter test 自带的 --total-shards，它每片都编译加载全部文件，只分其中的用例。
+  # 覆盖率合并四片后照旧按门槛检查。必需检查的名字「Flutter analyze and test」留给最后汇总的作业，分支保护不用改。
+  flutter-analyze:
+    name: Flutter analyze
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
@@ -27,8 +31,61 @@ jobs:
           cache: true
       - run: flutter pub get --enforce-lockfile
       - run: flutter analyze
-      - run: flutter test --coverage --reporter expanded
-      # 基准图（test/golden_test.dart）对不上时把差异图留下来，下载看过再决定是修代码还是重生成。
+
+  flutter-test:
+    name: Flutter test (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # 原生构建钩子与插件从 GitHub 现下的预编译库（sqlite3、wxscan 的 TFLite、media_kit 的 libmpv）常偶发失败，整个作业得重跑（12-01 一天三次）。
+      # 按这三个包的版本缓存下载好的文件；三者用之前都会核对内置的哈希（sqlite3 与 TFLite 是 sha256，libmpv 是 md5），对不上就重下，缓存只省下载、不改内容。
+      # 只缓存下载，不缓存编译输出（wxscan 现编的 Rust 照旧每次编）。键按作业名（发版再加架构），各作业要的平台不同。
+      - &native-key
+        id: native-key
+        name: Native download cache key
+        run: echo "key=$GITHUB_JOB-${ABI:-all}-$(awk '/^  (sqlite3|wxscan|media_kit_libs_android_video):$/ {name = $1; sub(/:$/, "@", name)} name && /^    version:/ {gsub(/"/, "", $2); printf "%s%s-", name, $2; name = ""}' pubspec.lock)" >> "$GITHUB_OUTPUT"
+      - &native-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .dart_tool/hooks_runner/shared/sqlite3/build/download-*
+            .dart_tool/hooks_runner/shared/wxscan/build/tflite/*.tar.gz
+            build/media_kit_libs_android_video/v*
+          key: native-downloads-${{ runner.os }}-${{ steps.native-key.outputs.key }}
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.47.2'
+          channel: stable
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - name: Pick shard files
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          python3 -I - "$SHARD" 4 > shard_files.txt <<'EOF'
+          import os, pathlib, sys
+          shard, total = int(sys.argv[1]), int(sys.argv[2])
+          files = sorted(str(path) for path in pathlib.Path('test').rglob('*_test.dart'))
+          load = [0] * total
+          for file in sorted(files, key=lambda file: (-os.path.getsize(file), file)):
+              target = load.index(min(load))
+              load[target] += os.path.getsize(file)
+              if target == shard:
+                  print(file)
+          EOF
+          echo "[TestShard] shard=$SHARD files=$(wc -l < shard_files.txt)"
+      - name: Run shard tests
+        run: |
+          set -euo pipefail
+          mapfile -t files < shard_files.txt
+          bash tool/ci_native_retry.sh flutter test --coverage --reporter expanded "${files[@]}"
+      # 基准图（test/golden_test.dart）对不上时把差异图留下来，下载看过再决定是修代码还是重生成。只有基准图测试写 test/failures，四片里最多一片有。
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -36,8 +93,45 @@ jobs:
           path: test/failures
           if-no-files-found: ignore
           retention-days: 14
-      # lib 的行覆盖率低于门槛就失败（门槛与 [人工决策] 在工具文件里）。
-      - run: dart run tool/coverage_check.dart
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: coverage-${{ matrix.shard }}
+          path: coverage/lcov.info
+          retention-days: 1
+
+  flutter-check:
+    name: Flutter analyze and test
+    needs: [flutter-analyze, flutter-test]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Analyze and every shard passed
+        env:
+          ANALYZE: ${{ needs.flutter-analyze.result }}
+          TEST: ${{ needs.flutter-test.result }}
+        run: |
+          echo "[FlutterCheck] analyze=$ANALYZE test=$TEST"
+          [ "$ANALYZE" = success ] && [ "$TEST" = success ]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.47.2'
+          channel: stable
+          cache: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: coverage-*
+          path: coverage-shards
+      # lib 的行覆盖率低于门槛就失败（门槛与 [人工决策] 在工具文件里）。工具只用 dart:io，复制到仓库外跑，
+      # 免得 dart run 先把整个项目的原生构建钩子跑一遍（下载预编译库、编 Rust，这个作业用不上）。
+      - name: Coverage threshold
+        run: |
+          set -euo pipefail
+          args=()
+          for lcov in "$GITHUB_WORKSPACE"/coverage-shards/*/lcov.info; do args+=(--lcov "$lcov"); done
+          cp tool/coverage_check.dart "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP" && dart coverage_check.dart "${args[@]}"
 
   # [人工决策-2026-11-19 13:27:19] iOS 构建按改动范围跑（用户选定的流程提速：iOS 构建加模拟器冒烟每条 PR 要 14–31 分钟，是最慢的一项）：
   # PR 上只有动了 iOS 宿主、依赖、组合根（lib/main.dart、lib/app_*.dart）、设备适配（lib/device）、这份工作流，或改到的 dart 文件里用了原生通道、
@@ -84,14 +178,18 @@ jobs:
   # [人工决策-2026-10-26 20:18:03] iOS 只出未签名 ipa，测试者在手机上用全能签加自己的证书签名安装（用户选定，不买开发者账号、不走 TestFlight）。
   # 本机是 Linux、没有 Mac，iOS 只能在这里编译；PR 包不带中转地址与高德 key，私信、代签、更新与地图不可用。
   # 系统玻璃（UIGlassEffect、玻璃按钮）要 iOS 26 SDK，固定用带 Xcode 26 的 macos-26 镜像。
-  ios-build:
-    name: iOS build
+  # [人工决策-2026-12-01 17:14:12] 正式包构建与模拟器冒烟拆成两台 Mac 同时跑（用户 12-01 选定，见文件开头 CI 提速那条）：以前串在一个作业里中位 23.5 分钟，
+  # 冒烟本身要另编一份模拟器调试包，与正式包互不依赖。两项检查都保留，由汇总作业「iOS build」给出必需检查的结果，分支保护不用改。
+  ios-release:
+    name: iOS release build
     needs: changes
     if: needs.changes.outputs.ios == 'true'
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *native-key
+      - *native-cache
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
           flutter-version: '3.47.2'
@@ -104,7 +202,7 @@ jobs:
           path: ~/Library/Caches/CocoaPods
           key: pods-${{ runner.os }}-${{ hashFiles('pubspec.lock', 'ios/Podfile') }}
           restore-keys: pods-${{ runner.os }}-
-      - run: flutter build ios --release --no-codesign --flavor alpha
+      - run: bash tool/ci_native_retry.sh flutter build ios --release --no-codesign --flavor alpha
       - name: Package unsigned ipa
         run: |
           mkdir -p build/ios-ipa/Payload
@@ -144,17 +242,38 @@ jobs:
             ios/**/Package.resolved
           retention-days: 14
 
-      # [人工决策-2026-11-11 23:48:44] iOS 模拟器启动冒烟（用户 11-10 同意第二轮架构项、11-11 要求按最佳实践做完）：本机没有 Mac，
-      # iOS 能不能启动以前只能等测试者装包回报。这里在模拟器上装调试包（模拟器只跑得了调试包）、冷启动、停 30 秒看进程还在不在，
-      # 截图与这段系统日志留作产物 ios-simulator-smoke；进程没了就失败。调试包是 JIT、发版是 AOT，抓得到启动就崩的原生与插件问题，
-      # 抓不到只在 release 下才出的问题；模拟器上也没有钥匙串共享组、推送与小组件的真机行为。
+  # [人工决策-2026-11-11 23:48:44] iOS 模拟器启动冒烟（用户 11-10 同意第二轮架构项、11-11 要求按最佳实践做完）：本机没有 Mac，
+  # iOS 能不能启动以前只能等测试者装包回报。这里在模拟器上装调试包（模拟器只跑得了调试包）、冷启动、停 30 秒看进程还在不在，
+  # 截图与这段系统日志留作产物 ios-simulator-smoke；进程没了就失败。调试包是 JIT、发版是 AOT，抓得到启动就崩的原生与插件问题，
+  # 抓不到只在 release 下才出的问题；模拟器上也没有钥匙串共享组、推送与小组件的真机行为。
+  ios-smoke:
+    name: iOS simulator smoke
+    needs: changes
+    if: needs.changes.outputs.ios == 'true'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *native-key
+      - *native-cache
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.47.2'
+          channel: stable
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: pods-${{ runner.os }}-${{ hashFiles('pubspec.lock', 'ios/Podfile') }}
+          restore-keys: pods-${{ runner.os }}-
       - name: iOS simulator smoke
         id: ios-smoke
         timeout-minutes: 20
         run: |
           set -euo pipefail
           mkdir -p build/ios-smoke
-          flutter build ios --simulator --debug --flavor alpha
+          bash tool/ci_native_retry.sh flutter build ios --simulator --debug --flavor alpha
           app=$(find build/ios/iphonesimulator -maxdepth 1 -name '*.app' -print -quit)
           bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
           xcrun simctl list devices available -j > build/ios-smoke/devices.json
@@ -183,6 +302,22 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # 必需检查「iOS build」：正式包与冒烟都过才算过；没动 iOS 相关的 PR 上两项都跳过，这一项也跳过（跳过的必需检查算通过，同以前）。
+  ios-build:
+    name: iOS build
+    needs: [changes, ios-release, ios-smoke]
+    if: ${{ !cancelled() && needs.changes.outputs.ios == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Release build and smoke passed
+        env:
+          RELEASE: ${{ needs.ios-release.result }}
+          SMOKE: ${{ needs.ios-smoke.result }}
+        run: |
+          echo "[IosBuild] release=$RELEASE smoke=$SMOKE"
+          [ "$RELEASE" = success ] && [ "$SMOKE" = success ]
+
   # [人工决策-2026-11-17 21:24:25] 安卓构建与模拟器启动冒烟（用户同意审查建议 P1-5，按最佳实践做）：安卓是主平台，以前 CI 不编安卓原生，
   # 插件、Gradle 与 Kotlin 的问题要到发版构建才暴露。Android build 编开发包的 profile 包（arm64：Dart 按发版同样 AOT 编译、原生照常编，调试签名）；
   # release 的 R8 不在这里（release 必须正式签名，见 android/app/build.gradle.kts 的人工决策）。先不设为必需检查，跑稳了再由维护者加进 main 的保护规则。
@@ -197,6 +332,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *native-key
+      - *native-cache
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
           flutter-version: '3.47.2'
@@ -211,9 +348,9 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties', 'pubspec.lock') }}
           restore-keys: gradle-${{ runner.os }}-
-      - run: flutter build apk --profile --flavor production --target-platform android-arm64
+      - run: bash tool/ci_native_retry.sh flutter build apk --profile --flavor production --target-platform android-arm64
       # 安装包体积预算（11-18 性能审查 P2-6）：超了失败，有意变大在同一个 PR 里调高预算并写原因（口径与做法见 tool/apk_size_check.dart 文件头）。
-      - run: dart run tool/apk_size_check.dart build/app/outputs/flutter-apk/app-production-profile.apk
+      - run: bash tool/ci_native_retry.sh dart run tool/apk_size_check.dart build/app/outputs/flutter-apk/app-production-profile.apk
 
   relay-check:
     name: Relay server test
