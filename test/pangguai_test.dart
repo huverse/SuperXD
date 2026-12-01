@@ -82,7 +82,9 @@ class _FakePangguai {
   final orders = <String, Map<String, Object?>>{};
   var waterBalance = 4.65;
   var waterState = 0;
-  var waterAvailable = true;
+  var waterAvailable = true, hotAvailable = true;
+  var waterWorkStatus = 1;
+  final waterStates = <String, int>{};
   String? workingId = 'WORKING1';
   Completer<void>? holdWaterScan, holdWaterStatus;
   // 新订单的创建时刻（胖乖写北京时间）。
@@ -219,7 +221,7 @@ class _FakePangguai {
       case '/distributor/unlock':
         data = {'lock': true, 'data': workingId};
       case '/distributor/deviceStatus':
-        data = {'deviceWorkStatus': waterState};
+        data = {'deviceWorkStatus': waterStates[fields['reqMap[passagewaySort]']] ?? waterState};
         await holdWaterStatus?.future;
       case '/distributorOrder/list':
         data = {'total': 1, 'items': [{'orderNo': '0410000000000000000001', 'thirdCreateTime': '2026-11-27 22:03:56', 'status': 1000, 'goodsName': '0000001', 'realPrice': '0.05'}]};
@@ -233,14 +235,14 @@ class _FakePangguai {
           'deviceName': '合成直饮水',
           'respCode': '0000',
           'token': 'W-S',
-          'deviceWorkStatus': 1,
+          'deviceWorkStatus': waterWorkStatus,
           'redirectUrl': 'https://apwork.cn/ewash/water-qie/recharge.html?merchantId=ABCD&washerAreaId=DCBA',
           'accountInfo': {'accountId': 'A1', 'areaId': 6519, 'amount': waterBalance, 'giftAmount': 0.0, 'totalBalance': waterBalance, 'isShare': 1},
           'waterInit': {'maxWater': 5.0, 'balanceLimit': 0.3},
           'deviceInfo': {'macAddress': '0QHJM0000001', 'buildName': '合成公寓', 'floors': '2', 'washerId': 'W1', 'deviceStatus': 0, 'areaName': '合成校区'},
           'accountShare': [{'areaId': 6519, 'totalBalance': waterBalance, 'areaName': '合成校区'}],
           'waterPassageways': [
-            {'passagewayName': '开水', 'passagewaySettingId': 4063, 'passgetwaySort': 1, 'status': 1, 'waterCharge': 0.3},
+            {'passagewayName': '开水', 'passagewaySettingId': 4063, 'passgetwaySort': 1, 'status': hotAvailable ? 1 : 2, 'waterCharge': 0.3},
             {'passagewayName': '常温水', 'passagewaySettingId': 1556, 'passgetwaySort': 3, 'status': waterAvailable ? 1 : 2, 'waterCharge': 0.2},
             {'passagewayName': '冰水', 'passagewaySettingId': 1557, 'passgetwaySort': 4, 'status': 0, 'waterCharge': 0.2},
           ],
@@ -927,7 +929,7 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('饮水机：默认常温水，取水结束且水种可用自动回来；余额不够不给取水；充值档位点了才读', (tester) async {
+    testWidgets('饮水机：默认常温水，开启后仍可选择水种和返回；余额不够不给取水；充值档位点了才读', (tester) async {
       await tester.runAsync(kit.signIn);
       await show(tester, PangguaiWaterPage(service: kit.service, phone: _phone, hash: _hash));
       expect(find.text('¥4.65'), findsOneWidget);
@@ -955,7 +957,7 @@ void main() {
       await tester.pump(const Duration(seconds: 10));
     });
 
-    testWidgets('饮水机：结束状态先到但水种尚未释放，继续更新到可用且仍选常温水；不重复锁机', (tester) async {
+    testWidgets('饮水机：水种尚未释放时仍能选其他水，恢复后选项自动可用；不重复锁机', (tester) async {
       await tester.runAsync(kit.signIn);
       await show(tester, PangguaiWaterPage(service: kit.service, phone: _phone, hash: _hash));
       await tester.tap(find.text('开始取水'));
@@ -963,12 +965,13 @@ void main() {
       kit.fake.waterState = 2;
       kit.fake.waterAvailable = false;
       await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
-      expect(find.text('出水中，再按一次按钮停止'), findsOneWidget);
+      expect(find.text('常温水 暂不可用'), findsOneWidget);
+      expect(find.text('正在看取水状态'), findsNothing);
       expect(find.text('好了'), findsNothing);
       kit.fake.waterState = 5;
       await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
-      expect(find.text('取水已结束，正在等水种恢复可用'), findsOneWidget);
-      expect(find.text('开始取水'), findsNothing);
+      expect(find.text('常温水 暂不可用'), findsOneWidget);
+      expect(_waterStart(tester).onPressed, isNull);
       kit.fake.waterAvailable = true;
       kit.fake.waterBalance = 4.4;
       await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
@@ -978,7 +981,61 @@ void main() {
       expect(kit.fake.paths().where((p) => p == '/distributor/unlock'), hasLength(1));
       final records = kit.fake.paths().where((p) => p == '/distributorOrder/list').length;
       await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
+      await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
       expect(kit.fake.paths().where((p) => p == '/distributorOrder/list').length, greaterThan(records));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('饮水机：开启成功留在选择区，其他人占用的水种独立刷新，可继续开启另一水种', (tester) async {
+      await tester.runAsync(kit.signIn);
+      await show(tester, PangguaiWaterPage(service: kit.service, phone: _phone, hash: _hash));
+      await tester.tap(find.text('开始取水')); await _settleWater(tester);
+      expect(find.text('常温水已开启，请按机器按钮取水'), findsOneWidget);
+      expect(find.text('返回首页'), findsOneWidget);
+      expect(find.text('正在看取水状态'), findsNothing);
+      expect(find.text('常温水 已开启'), findsOneWidget);
+      expect(_waterStart(tester).onPressed, isNull, reason: '刚开启的水种不立即重发');
+      kit.fake.waterAvailable = false;
+      kit.fake.hotAvailable = false;
+      kit.fake.waterWorkStatus = 2;
+      await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
+      expect(find.text('常温水 暂不可用'), findsOneWidget);
+      expect(find.text('开水 暂不可用'), findsOneWidget, reason: '另一个人的水路也实时更新');
+      kit.fake.hotAvailable = true;
+      await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
+      await tester.tap(find.byKey(const ValueKey('4063'))); await tester.pump();
+      expect(_waterStart(tester).onPressed, isNotNull, reason: '常温水没释放也可开其他水');
+      await tester.tap(find.text('开始取水')); await _settleWater(tester);
+      expect(find.text('开水已开启，请按机器按钮取水'), findsOneWidget);
+      expect(kit.fake.paths().where((p) => p == '/distributor/unlock'), hasLength(2));
+      kit.fake.hotAvailable = false;
+      await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
+      kit.fake.waterAvailable = true;
+      await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
+      expect(find.text('常温水 ¥0.20/升'), findsOneWidget);
+      expect(find.text('开水 暂不可用'), findsOneWidget);
+      expect(tester.widget<CampusGlassChip>(find.byKey(const ValueKey('4063'))).selected, isTrue, reason: '另一水种恢复不抢当前选择');
+      await tester.tap(find.byKey(const ValueKey('1556'))); await tester.pump();
+      expect(_waterStart(tester).onPressed, isNotNull);
+      expect(kit.fake.paths().where((p) => p == '/distributor/unlock'), hasLength(2), reason: '可用性变化不自动开启');
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('饮水机：开启成功可立即返回首页，离开停止刷新，不等待水种恢复', (tester) async {
+      await tester.runAsync(kit.signIn);
+      final nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), navigatorKey: nav, home: const Scaffold(body: Text('胖乖首页'))));
+      unawaited(nav.currentState!.push<void>(CampusPageRoute(builder: (_) => PangguaiWaterPage(service: kit.service, phone: _phone, hash: _hash))));
+      await _settle(tester);
+      await tester.tap(find.text('开始取水')); await _settleWater(tester);
+      await tester.ensureVisible(find.text('返回首页'));
+      await tester.tap(find.text('返回首页')); await _settle(tester);
+      expect(find.text('胖乖首页'), findsOneWidget);
+      expect(find.byType(PangguaiWaterPage), findsNothing);
+      final count = kit.fake.requests.length;
+      await tester.pump(const Duration(seconds: 20)); await _settleWater(tester);
+      expect(kit.fake.requests, hasLength(count));
+      expect(kit.fake.paths().where((p) => p == '/distributor/unlock'), hasLength(1));
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -994,7 +1051,7 @@ void main() {
       kit.fake.waterAvailable = true;
       await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
       expect(start().onPressed, isNotNull);
-      expect(kit.fake.paths().where((p) => p == '/distributorOrder/list'), hasLength(1), reason: '平时只查水种，不每轮重取记录');
+      expect(kit.fake.paths().where((p) => p == '/distributorOrder/list'), hasLength(1), reason: '状态变化后延迟查记录，不每轮重取');
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -1005,7 +1062,7 @@ void main() {
       kit.fake.dropped.add('/distributor/deviceStatus');
       await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
       expect(find.text('刷新状态'), findsOneWidget);
-      expect(find.text('开始取水'), findsNothing);
+      expect(_waterStart(tester).onPressed, isNull);
       final count = kit.fake.requests.length;
       await tester.pump(const Duration(seconds: 20)); await _settleWater(tester);
       expect(kit.fake.requests, hasLength(count));
@@ -1053,12 +1110,13 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('饮水机：没给取水编号，旧空闲快照不假定结束；观察水种占用后释放才自动回选择区', (tester) async {
+    testWidgets('饮水机：没给取水编号也保留全部选项，下一次扫描按各水种更新，不宣称结算完成', (tester) async {
       await tester.runAsync(kit.signIn); kit.fake.workingId = null;
       await show(tester, PangguaiWaterPage(service: kit.service, phone: _phone, hash: _hash));
       await tester.tap(find.text('开始取水')); await _settleWater(tester);
+      expect(_waterStart(tester).onPressed, isNull);
       await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
-      expect(find.text('开始取水'), findsNothing);
+      expect(_waterStart(tester).onPressed, isNotNull);
       kit.fake.waterAvailable = false;
       await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
       kit.fake.waterAvailable = true;
@@ -1100,7 +1158,7 @@ void main() {
       await tester.pump(const Duration(seconds: 4)); await _settleWater(tester);
       expect(kit.fake.requests, hasLength(count));
       expect(find.text('自动更新已暂停，请刷新状态'), findsOneWidget);
-      expect(find.text('开始取水'), findsNothing);
+      expect(_waterStart(tester).onPressed, isNull);
       kit.fake.waterState = 5;
       await tester.tap(find.text('刷新状态')); await _settleWater(tester);
       expect(find.text('开始取水'), findsOneWidget);
@@ -1207,3 +1265,5 @@ Future<void> _settleWater(WidgetTester tester) async {
     await tester.pump();
   }
 }
+
+FilledButton _waterStart(WidgetTester tester) => tester.widget<FilledButton>(find.ancestor(of: find.text('开始取水'), matching: find.byType(FilledButton)));
