@@ -267,21 +267,21 @@ jobs:
           path: ~/Library/Caches/CocoaPods
           key: pods-${{ runner.os }}-${{ hashFiles('pubspec.lock', 'ios/Podfile') }}
           restore-keys: pods-${{ runner.os }}-
-      # 拆成单独作业后模拟器调试包要从头编（10 分钟上下），新开的模拟器首次启动还要做数据迁移（2–9 分钟，12-01 一次撞上原来 20 分钟的上限）：
-      # 选好设备先在后台开机，与编译同时进行，编完再等它就绪；上限放到 30 分钟。
+      # 拆成单独作业后模拟器调试包要从头编（10 分钟上下），新开的模拟器首次启动还要做数据迁移（2–9 分钟，12-01 一次撞上原来 20 分钟的上限），上限放到 30 分钟。
+      # 试过选好设备就先开机、与编译同时进行（#397）：数据迁移把机器拖慢，编译前多出 5–6 分钟、Xcode 编译从 626 秒涨到 754、823 秒，整步更慢，已改回先编译后开机。
       - name: iOS simulator smoke
         id: ios-smoke
         timeout-minutes: 30
         run: |
           set -euo pipefail
           mkdir -p build/ios-smoke
-          xcrun simctl list devices available -j > build/ios-smoke/devices.json
-          udid=$(python3 -c "import json; d=json.load(open('build/ios-smoke/devices.json'))['devices']; print(next(x['udid'] for r in sorted(d, reverse=True) if '.iOS-' in r for x in d[r] if x['name'].startswith('iPhone')))")
-          xcrun simctl boot "$udid"
           bash tool/ci_native_retry.sh flutter build ios --simulator --debug --flavor alpha
           app=$(find build/ios/iphonesimulator -maxdepth 1 -name '*.app' -print -quit)
           bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
+          xcrun simctl list devices available -j > build/ios-smoke/devices.json
+          udid=$(python3 -c "import json; d=json.load(open('build/ios-smoke/devices.json'))['devices']; print(next(x['udid'] for r in sorted(d, reverse=True) if '.iOS-' in r for x in d[r] if x['name'].startswith('iPhone')))")
           echo "[IosSmoke] bundle=$bundle device=$udid"
+          xcrun simctl boot "$udid"
           xcrun simctl bootstatus "$udid" -b
           xcrun simctl install "$udid" "$app"
           xcrun simctl launch "$udid" "$bundle"
