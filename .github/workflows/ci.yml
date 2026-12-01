@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       # 原生构建钩子与插件从 GitHub 现下的预编译库（sqlite3、wxscan 的 TFLite、media_kit 的 libmpv）常偶发失败，整个作业得重跑（12-01 一天三次）。
       # 按这三个包的版本缓存下载好的文件；三者用之前都会核对内置的哈希（sqlite3 与 TFLite 是 sha256，libmpv 是 md5），对不上就重下，缓存只省下载、不改内容。
-      # 只缓存下载，不缓存编译输出（wxscan 现编的 Rust 照旧每次编）。键按作业名，各作业要的平台不同。
+      # 键按作业名，各作业要的平台不同。钩子编出来的结果另由下一步按 pubspec.lock 缓存。
       - &native-key
         id: native-key
         name: Native download cache key
@@ -57,6 +57,21 @@ jobs:
             .dart_tool/hooks_runner/shared/wxscan/build/tflite/*.tar.gz
             build/media_kit_libs_android_video/v*
           key: native-downloads-${{ runner.os }}-${{ steps.native-key.outputs.key }}
+      # [人工决策-2026-12-01 20:06:05] 原生构建钩子的结果也缓存（用户 12-01 选定）：wxscan 的钩子每个作业都要装它固定的 Rust 工具链（1.95.0 带 12 个目标平台）再编一遍。
+      # #399 实测命中后：安卓构建省约 50 秒、iOS 正式包约 66 秒、冒烟约 30 秒；测试分片基本不变（第一条测试前的一分多钟主要是编译测试，不是钩子）。
+      # 钩子运行器按内容哈希判断要不要重跑（依赖文件、package_config、Dart 版本与 PATH 等环境变量），缓存各包的钩子结果目录与最终产物后，
+      # 依赖没变就整个跳过；cargo 的中间产物（每个平台二三百 MB）不缓存。键按 pubspec.lock 与本工作流文件取，依赖或 Flutter 版本一变就换新键重编，旧键 7 天没用自动清掉。
+      - &native-hooks
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .dart_tool/hooks_runner/*/??????????
+            .dart_tool/hooks_runner/shared/forge2d
+            .dart_tool/hooks_runner/shared/objective_c
+            .dart_tool/hooks_runner/shared/cupertino_http
+            .dart_tool/hooks_runner/shared/wxscan/build/tflite
+            .dart_tool/hooks_runner/shared/wxscan/build/*/target/*/release/libwxscan_core.*
+          key: native-hooks-${{ runner.os }}-${{ github.job }}-${{ hashFiles('pubspec.lock', '.github/workflows/ci.yml') }}
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
           flutter-version: '3.47.2'
@@ -190,6 +205,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - *native-key
       - *native-cache
+      - *native-hooks
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
           flutter-version: '3.47.2'
@@ -256,6 +272,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - *native-key
       - *native-cache
+      - *native-hooks
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
           flutter-version: '3.47.2'
@@ -336,6 +353,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - *native-key
       - *native-cache
+      - *native-hooks
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
         with:
           flutter-version: '3.47.2'

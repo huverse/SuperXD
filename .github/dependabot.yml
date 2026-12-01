@@ -67,6 +67,11 @@ updates:
       default-days: 7
     commit-message:
       prefix: chore(android)
+    ignore:
+      # [人工决策-2026-12-01 20:06:05] Glide 5 不让 Dependabot 提（用户 12-01 同意写进忽略）：5.x 要求 compileSdk 37，Flutter 3.47 给的是 36；
+      # 这里的 Glide 只是给易盾验证码 SDK（按 Glide 4.9 编译）换成 AndroidX 版，跨主版本有二进制兼容风险。统一升 compileSdk 时与 permission_handler 一起再看。
+      - dependency-name: com.github.bumptech.glide:glide
+        update-types: [version-update:semver-major]
     groups:
       android-minor-patch:
         patterns: ['*']
