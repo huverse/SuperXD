@@ -7,6 +7,9 @@ import 'dart:ui';
 // 非中央小码保留两次稳定确认。手动缩放接管本次相机会话，点按让位五秒；空白画面不自动放大。
 class QrTracking {
   Rect? _previous;
+  // 最近一次 observe 选中的当前帧目标；漏检或手动让位时为空，不把旧框当新证据。
+  Rect? get target => _target;
+  Rect? _target;
   Offset? _focused;
   DateTime? _seen, _acted, _manualUntil;
   bool _manualZoom = false, _adjusted = false, _decoded = false;
@@ -27,6 +30,7 @@ class QrTracking {
   }
 
   ({Offset? focus, double? zoom, bool reset})? observe(List<Rect> candidates, DateTime now, {required double zoom, required double maxZoom, required Size imageSize}) {
+    _target = null;
     if (_manualUntil != null && now.isBefore(_manualUntil!)) return null;
     // 优先框中央。过滤退化框与铺满整帧的假候选（无模型 wxscan 的返回值），也不追出画面的目标。
     final valid = candidates.where((r) => r.left.isFinite && r.top.isFinite && r.right.isFinite && r.bottom.isFinite &&
@@ -48,6 +52,7 @@ class QrTracking {
     }
     // 小码优先于套在外面的屏幕大框；同类候选仍选中间的。
     final target = valid.where((r) => qrQuickTarget(r, imageSize)).firstOrNull ?? valid.first;
+    _target = target;
     final old = _previous, lastSeen = _seen;
     _decoded = false;
     _previous = target;
@@ -75,7 +80,8 @@ class QrTracking {
     _acted = now;
     _adjusted = true;
     _focused = target.center;
-    return (focus: refocus ? target.center : null, zoom: next, reset: false);
+    // 倍率改变会改变目标在预览中的位置与镜头焦距，即使原帧中心没变也要重新追焦。
+    return (focus: refocus || next != null ? target.center : null, zoom: next, reset: false);
   }
 }
 
