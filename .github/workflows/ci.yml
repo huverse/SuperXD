@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # [人工决策-2026-12-01 17:14:12] CI 提速（用户 12-01 四项全选：测试分片、iOS 冒烟并行、缓存常失败的下载、发版安卓按架构并行）：
+  # [人工决策-2026-12-01 17:14:12] CI 提速（用户 12-01 四项全选：测试分片、iOS 冒烟并行、缓存常失败的下载、发版安卓按架构并行；第四项试跑没提速，18:27 撤回，见 release.yml）：
   # 分析与测试拆开，测试按文件分 4 片在 4 台机器上同时跑（以前 137 个测试文件在一台机器上跑 10 分钟左右）。
   # 分片按文件大小贪心分配，各片 2.5 分钟上下；按文件名轮流分会差到一倍。不用 flutter test 自带的 --total-shards，它每片都编译加载全部文件，只分其中的用例。
   # 覆盖率合并四片后照旧按门槛检查。必需检查的名字「Flutter analyze and test」留给最后汇总的作业，分支保护不用改。
@@ -44,11 +44,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       # 原生构建钩子与插件从 GitHub 现下的预编译库（sqlite3、wxscan 的 TFLite、media_kit 的 libmpv）常偶发失败，整个作业得重跑（12-01 一天三次）。
       # 按这三个包的版本缓存下载好的文件；三者用之前都会核对内置的哈希（sqlite3 与 TFLite 是 sha256，libmpv 是 md5），对不上就重下，缓存只省下载、不改内容。
-      # 只缓存下载，不缓存编译输出（wxscan 现编的 Rust 照旧每次编）。键按作业名（发版再加架构），各作业要的平台不同。
+      # 只缓存下载，不缓存编译输出（wxscan 现编的 Rust 照旧每次编）。键按作业名，各作业要的平台不同。
       - &native-key
         id: native-key
         name: Native download cache key
-        run: echo "key=$GITHUB_JOB-${ABI:-all}-$(awk '/^  (sqlite3|wxscan|media_kit_libs_android_video):$/ {name = $1; sub(/:$/, "@", name)} name && /^    version:/ {gsub(/"/, "", $2); printf "%s%s-", name, $2; name = ""}' pubspec.lock)" >> "$GITHUB_OUTPUT"
+        run: echo "key=$GITHUB_JOB-$(awk '/^  (sqlite3|wxscan|media_kit_libs_android_video):$/ {name = $1; sub(/:$/, "@", name)} name && /^    version:/ {gsub(/"/, "", $2); printf "%s%s-", name, $2; name = ""}' pubspec.lock)" >> "$GITHUB_OUTPUT"
       - &native-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -267,19 +267,21 @@ jobs:
           path: ~/Library/Caches/CocoaPods
           key: pods-${{ runner.os }}-${{ hashFiles('pubspec.lock', 'ios/Podfile') }}
           restore-keys: pods-${{ runner.os }}-
+      # 拆成单独作业后模拟器调试包要从头编（10 分钟上下），新开的模拟器首次启动还要做数据迁移（2–9 分钟，12-01 一次撞上原来 20 分钟的上限）：
+      # 选好设备先在后台开机，与编译同时进行，编完再等它就绪；上限放到 30 分钟。
       - name: iOS simulator smoke
         id: ios-smoke
-        timeout-minutes: 20
+        timeout-minutes: 30
         run: |
           set -euo pipefail
           mkdir -p build/ios-smoke
+          xcrun simctl list devices available -j > build/ios-smoke/devices.json
+          udid=$(python3 -c "import json; d=json.load(open('build/ios-smoke/devices.json'))['devices']; print(next(x['udid'] for r in sorted(d, reverse=True) if '.iOS-' in r for x in d[r] if x['name'].startswith('iPhone')))")
+          xcrun simctl boot "$udid"
           bash tool/ci_native_retry.sh flutter build ios --simulator --debug --flavor alpha
           app=$(find build/ios/iphonesimulator -maxdepth 1 -name '*.app' -print -quit)
           bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
-          xcrun simctl list devices available -j > build/ios-smoke/devices.json
-          udid=$(python3 -c "import json; d=json.load(open('build/ios-smoke/devices.json'))['devices']; print(next(x['udid'] for r in sorted(d, reverse=True) if '.iOS-' in r for x in d[r] if x['name'].startswith('iPhone')))")
           echo "[IosSmoke] bundle=$bundle device=$udid"
-          xcrun simctl boot "$udid"
           xcrun simctl bootstatus "$udid" -b
           xcrun simctl install "$udid" "$app"
           xcrun simctl launch "$udid" "$bundle"
