@@ -168,5 +168,5 @@ dependencies {
     // 胖乖生活登录前的人机验证：网易易盾行为式验证码（闭源 SDK，用户 11-27 选的，人工决策见 lib/toolbox/life/pangguai/pangguai_service.dart；接法见 PangguaiCaptcha.kt）。
     // 它依赖的 Glide 4.9 还拖着旧的 support 库，这里显式要 AndroidX 版的 Glide 4.16（Gradle 取高版本），不开 Jetifier。
     implementation("io.github.yidun:captcha:3.7.1.1")
-    implementation("com.github.bumptech.glide:glide:4.16.0")
+    implementation("com.github.bumptech.glide:glide:5.0.10")
 }
