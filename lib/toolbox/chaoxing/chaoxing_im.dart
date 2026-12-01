@@ -22,16 +22,8 @@ String chaoxingImPassword(String encryptedHex) {
     throw const ChaoxingFailure(ChaoxingFailureCode.server, '群聊密码读不出来，请重新登录后再试');
   }
   final key = utf8.encode(chaoxingImSecretKey);
-  final cipher = castle.PaddedBlockCipherImpl(
-    castle.PKCS7Padding(),
-    castle.ECBBlockCipher(castle.DESedeEngine()),
-  )..init(
-    false,
-    castle.PaddedBlockCipherParameters<castle.KeyParameter, Null>(
-      castle.KeyParameter(Uint8List.fromList([...key, ...key, ...key])),
-      null,
-    ),
-  );
+  final cipher = castle.PaddedBlockCipherImpl(castle.PKCS7Padding(), castle.ECBBlockCipher(castle.DESedeEngine()))
+    ..init(false, castle.PaddedBlockCipherParameters<castle.KeyParameter, Null>(castle.KeyParameter(Uint8List.fromList([...key, ...key, ...key])), null));
   final plain = cipher.process(Uint8List.fromList(bytes));
   final text = utf8.decode(plain, allowMalformed: true);
   if (utf8.encode(text).length != plain.length) {
@@ -79,7 +71,11 @@ class ChaoxingImActivity {
     required this.atypeName,
     required this.groupName,
     this.startTime,
+    this.legacy = false,
+    this.chatId,
   });
+  final bool legacy;
+  final String? chatId;
   final int activeId;
   final int classId;
   final int courseId;
@@ -179,8 +175,7 @@ List<ChaoxingChatGroup> chaoxingChatGroups(List<ChaoxingImGroup> chats, Set<Stri
     merged.putIfAbsent(chat.displayName, () => []).add(chat);
   }
   final entries = [
-    for (final entry in merged.entries)
-      ChaoxingChatGroup(name: entry.key, groups: entry.value, pinned: entry.value.any((chat) => pinnedIds.contains(chat.id))),
+    for (final entry in merged.entries) ChaoxingChatGroup(name: entry.key, groups: entry.value, pinned: entry.value.any((chat) => pinnedIds.contains(chat.id))),
   ];
   return [...entries.where((entry) => entry.pinned), ...entries.where((entry) => !entry.pinned)];
 }
@@ -203,11 +198,7 @@ Future<List<ChaoxingImActivity>> chaoxingImActivitiesOf(ChaoxingClient client, C
 }
 
 // 拉一个群的漫游消息，从里面挑出签到附件。
-Future<List<ChaoxingImActivity>> chaoxingImGroupActivities(
-  ChaoxingClient client, {
-  required ChaoxingImConfig config,
-  required ChaoxingImGroup group,
-}) async {
+Future<List<ChaoxingImActivity>> chaoxingImGroupActivities(ChaoxingClient client, {required ChaoxingImConfig config, required ChaoxingImGroup group}) async {
   final response = await client.http.postForm(
     Uri.parse('https://a1-vip6.easecdn.com/cx-dev/cxstudy/users/${config.username}/messageroaming'),
     jsonEncode({'end': '-1', 'queue': '${group.id}@conference.easemob.com', 'start': '-1'}),
@@ -235,6 +226,7 @@ Future<List<ChaoxingImActivity>> chaoxingImGroupActivities(
       final activity = chaoxingImActivityOf(
         attachment,
         group.displayName,
+        chatId: group.id,
         startTime: sentAt > 0 ? DateTime.fromMillisecondsSinceEpoch(sentAt, isUtc: true) : null,
       );
       if (activity != null) activities.add(activity);
@@ -269,7 +261,7 @@ List<Map<String, Object?>> chaoxingImAttachments(List<int> metaBytes) {
 }
 
 // 附件里只有 attachmentType 为 15、活动类型是签到的才是签到；其余（公告、作业等）跳过。
-ChaoxingImActivity? chaoxingImActivityOf(Map<String, Object?> attachment, String groupName, {DateTime? startTime}) {
+ChaoxingImActivity? chaoxingImActivityOf(Map<String, Object?> attachment, String groupName, {DateTime? startTime, String? chatId}) {
   if (chaoxingInt(attachment['attachmentType']) != 15) return null;
   final signInfo = attachment['att_chat_course'];
   if (signInfo is! Map) return null;
@@ -280,6 +272,8 @@ ChaoxingImActivity? chaoxingImActivityOf(Map<String, Object?> attachment, String
   final course = courseInfo is Map ? courseInfo : const <String, Object?>{};
   return ChaoxingImActivity(
     activeId: activeId,
+    legacy: courseInfo is! Map,
+    chatId: chatId,
     classId: chaoxingInt(course['classid']),
     courseId: chaoxingInt(course['courseid']),
     courseName: chaoxingString(course['coursename']),

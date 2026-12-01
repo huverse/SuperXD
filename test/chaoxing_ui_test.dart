@@ -382,6 +382,46 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('手势获取只填入，确认签到后才提交', (tester) async {
+    usePhoneScreen(tester);
+    fake.activities.first['otherId'] = '3';
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ChaoxingPage(runtime: runtime)));
+    await login(tester);
+    await openSignSheet(tester);
+    await tester.tap(find.text('获取手势'));
+    await waitUntil(tester, () => find.text('已获取手势').evaluate().isNotEmpty);
+    expect(fake.signQuery, isNull);
+    final submit = find.widgetWithText(FilledButton, '签到');
+    await tester.ensureVisible(submit);
+    await tester.tap(submit);
+    await waitUntil(tester, () => fake.signQuery != null);
+    expect(fake.signQuery!['signCode'], '159');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('首页扫描静态码只扫一次，签到弹层直接提交', (tester) async {
+    usePhoneScreen(tester);
+    fake.activeInfo = {'otherId': '2', 'clazzid': 88, 'courseId': 9001};
+    var scans = 0;
+    runtime = buildRuntime(scanQrCode: (context, hint, accept, {then}) async {
+      scans++;
+      return 'SIGNIN:aid=501&Code=static';
+    });
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ChaoxingPage(runtime: runtime)));
+    await login(tester);
+    await tester.tap(find.byTooltip('扫签到二维码'));
+    await waitUntil(tester, () => find.widgetWithText(FilledButton, '签到').evaluate().isNotEmpty);
+    final submit = find.widgetWithText(FilledButton, '签到');
+    await tester.ensureVisible(submit);
+    await tester.pumpAndSettle();
+    await tester.tap(submit);
+    await waitUntil(tester, () => fake.signQuery != null);
+    expect(scans, 1);
+    expect(fake.signQuery!.containsKey('enc'), isFalse);
+    expect(fake.signDetailQueries, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('二维码签到：扫码后带 enc 提交', (tester) async {
     usePhoneScreen(tester);
     fake.activities = [

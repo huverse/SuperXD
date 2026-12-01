@@ -18,10 +18,7 @@ const chaoxingPasswordMaxLength = 16;
 const chaoxingAccountTimeout = Duration(seconds: 30);
 
 // 登录表单固定字段；手机号与密码是 AES 密文，按表单编码提交。
-String chaoxingLoginBody({
-  required String encryptedPhone,
-  required String encryptedPassword,
-}) => chaoxingFormBody({
+String chaoxingLoginBody({required String encryptedPhone, required String encryptedPassword}) => chaoxingFormBody({
   'fid': '-1',
   'uname': encryptedPhone,
   'password': encryptedPassword,
@@ -43,14 +40,7 @@ String chaoxingDeviceCode([Random? random]) {
 
 // 一个学习通账号的会话：cookie 在 http 的 jar 里，凭据在安全存储里，这里只负责协议。
 class ChaoxingClient {
-  ChaoxingClient({
-    required this.http,
-    required this.phoneNumber,
-    required this.encryptedPassword,
-    required this.deviceCode,
-    this.account,
-    this.device,
-  });
+  ChaoxingClient({required this.http, required this.phoneNumber, required this.encryptedPassword, required this.deviceCode, this.account, this.device});
 
   final ChaoxingHttp http;
   final String phoneNumber;
@@ -110,10 +100,7 @@ class ChaoxingClient {
   Future<void> login() async {
     final response = await http.postForm(
       Uri.parse(chaoxingLoginUri),
-      chaoxingLoginBody(
-        encryptedPhone: await chaoxingEncrypt(phoneNumber),
-        encryptedPassword: encryptedPassword,
-      ),
+      chaoxingLoginBody(encryptedPhone: await chaoxingEncrypt(phoneNumber), encryptedPassword: encryptedPassword),
       timeout: chaoxingAccountTimeout,
     );
     final result = chaoxingJson(response.body);
@@ -145,7 +132,7 @@ class ChaoxingClient {
 
   // 用户信息接口按上传的设备信息下发人脸签名要的 clientId：带得上设备信息就 POST，带不上退回 GET（学习通客户端同样如此）。
   Future<ChaoxingAccount> loadAccount() async {
-    final data = await chaoxingEncryptedDeviceInfo(device, http.profile.packageName);
+    final data = await chaoxingEncryptedDeviceInfo(device, http.profile.packageName, deviceModel: http.deviceModel);
     final response = data == null
         ? await http.get(Uri.parse(chaoxingUserInfoUri), timeout: chaoxingAccountTimeout)
         : await http.postForm(Uri.parse(chaoxingUserInfoUri), chaoxingFormBody({'data': data}), timeout: chaoxingAccountTimeout);

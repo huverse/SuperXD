@@ -19,6 +19,9 @@ class ChaoxingAccountRecord {
     this.clientId = '',
     this.units = const [],
     this.deviceCodeBound = false,
+    this.deviceCodeReset = false,
+    this.uniqueId = '',
+    this.deviceModel = '',
     this.label = '',
     this.sort = 0,
     this.sessionExpired = false,
@@ -46,6 +49,9 @@ class ChaoxingAccountRecord {
   // 设备码是否与真实设备一致（本机 OAID 算出的、或对方代签码里带来的）；否则是固定随机码，
   // 本人在官方客户端签过到后再用这里签会被标「更换设备」。
   final bool deviceCodeBound;
+  final bool deviceCodeReset;
+  final String uniqueId;
+  final String deviceModel;
 
   // 手动起的备注名（多账号管理里改），空时显示昵称。
   final String label;
@@ -65,23 +71,40 @@ class ChaoxingAccountRecord {
   String? get ownerLabel => isOtherUser ? '代签账号' : null;
 
   // [人工决策-2026-10-15 17:53:28] 设备码只在是固定随机码时提示（可能被标「更换设备」），真实设备码不写。
-  String? get deviceCodeLabel => deviceCodeBound ? null : '固定随机设备码';
+  String? get deviceCodeLabel => deviceCodeReset
+      ? '设备码冲突后已更换'
+      : deviceCodeBound
+      ? null
+      : '固定随机设备码';
 
   String? get sessionLabel => sessionExpired ? '登录已失效' : null;
 
-  ChaoxingAccountRecord change({int? fid, String? schoolName, String? clientId, List<ChaoxingUnit>? units}) => ChaoxingAccountRecord(
+  ChaoxingAccountRecord change({
+    int? fid,
+    String? schoolName,
+    String? clientId,
+    List<ChaoxingUnit>? units,
+    String? deviceCode,
+    bool? deviceCodeBound,
+    bool? deviceCodeReset,
+    String? uniqueId,
+    String? deviceModel,
+  }) => ChaoxingAccountRecord(
     phoneNumber: phoneNumber,
     uid: uid,
     puid: puid,
     fid: fid ?? this.fid,
     name: name,
     schoolName: schoolName ?? this.schoolName,
-    deviceCode: deviceCode,
+    deviceCode: deviceCode ?? this.deviceCode,
     isOtherUser: isOtherUser,
     createdAt: createdAt,
     clientId: clientId ?? this.clientId,
     units: units ?? this.units,
-    deviceCodeBound: deviceCodeBound,
+    deviceCodeBound: deviceCodeBound ?? this.deviceCodeBound,
+    deviceCodeReset: deviceCodeReset ?? this.deviceCodeReset,
+    uniqueId: uniqueId ?? this.uniqueId,
+    deviceModel: deviceModel ?? this.deviceModel,
     label: label,
     sort: sort,
     sessionExpired: sessionExpired,
@@ -105,12 +128,7 @@ class ChaoxingFaceImage {
 }
 
 class ChaoxingSavedLocation {
-  const ChaoxingSavedLocation({
-    required this.id,
-    required this.label,
-    required this.location,
-    required this.updatedAt,
-  });
+  const ChaoxingSavedLocation({required this.id, required this.label, required this.location, required this.updatedAt});
   final int id;
   final String label;
   final ChaoxingLocation location;
@@ -151,72 +169,75 @@ class ChaoxingStore {
     final store = ChaoxingStore._(
       await databaseFactory.openDatabase(
         path,
-        options: OpenDatabaseOptions(version: 10, rollbackActiveTransactionOnOpen: true,
-        onCreate: (database, _) async {
-          await database.execute(
-            'CREATE TABLE accounts (phone_number TEXT PRIMARY KEY, uid INTEGER NOT NULL, puid INTEGER NOT NULL, '
-            'fid INTEGER NOT NULL, name TEXT NOT NULL, school_name TEXT NOT NULL, device_code TEXT NOT NULL, '
-            'is_other_user INTEGER NOT NULL, created_at INTEGER NOT NULL, client_id TEXT NOT NULL DEFAULT \'\', '
-            'units TEXT NOT NULL DEFAULT \'[]\', device_code_bound INTEGER NOT NULL DEFAULT 0, '
-            'label TEXT NOT NULL DEFAULT \'\', sort INTEGER NOT NULL DEFAULT 0, session_expired INTEGER NOT NULL DEFAULT 0)',
-          );
-          await database.execute(
-            'CREATE TABLE locations (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, address TEXT NOT NULL, '
-            'latitude REAL NOT NULL, longitude REAL NOT NULL, system TEXT NOT NULL, updated_at INTEGER NOT NULL)',
-          );
-          await database.execute(
-            'CREATE INDEX locations_used ON locations (updated_at DESC)',
-          );
-          await _createFaceTables(database);
-          await _addFaceStats(database);
-          await _createVersion3Tables(database);
-          await _createClassLocations(database);
-          await _createPinnedChats(database);
-          await _createTagTables(database);
-          await _createQuietPlaces(database);
-        },
-        onUpgrade: (database, oldVersion, _) async {
-          if (oldVersion < 2) {
-            await database.execute("ALTER TABLE accounts ADD COLUMN client_id TEXT NOT NULL DEFAULT ''");
+        options: OpenDatabaseOptions(
+          version: 11,
+          rollbackActiveTransactionOnOpen: true,
+          onCreate: (database, _) async {
+            await database.execute(
+              'CREATE TABLE accounts (phone_number TEXT PRIMARY KEY, uid INTEGER NOT NULL, puid INTEGER NOT NULL, '
+              'fid INTEGER NOT NULL, name TEXT NOT NULL, school_name TEXT NOT NULL, device_code TEXT NOT NULL, '
+              'is_other_user INTEGER NOT NULL, created_at INTEGER NOT NULL, client_id TEXT NOT NULL DEFAULT \'\', '
+              'units TEXT NOT NULL DEFAULT \'[]\', device_code_bound INTEGER NOT NULL DEFAULT 0, '
+              'label TEXT NOT NULL DEFAULT \'\', sort INTEGER NOT NULL DEFAULT 0, session_expired INTEGER NOT NULL DEFAULT 0)',
+            );
+            await database.execute(
+              'CREATE TABLE locations (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, address TEXT NOT NULL, '
+              'latitude REAL NOT NULL, longitude REAL NOT NULL, system TEXT NOT NULL, updated_at INTEGER NOT NULL)',
+            );
+            await database.execute('CREATE INDEX locations_used ON locations (updated_at DESC)');
             await _createFaceTables(database);
-          }
-          if (oldVersion < 3) {
-            await database.execute("ALTER TABLE accounts ADD COLUMN units TEXT NOT NULL DEFAULT '[]'");
-            await database.execute('ALTER TABLE accounts ADD COLUMN device_code_bound INTEGER NOT NULL DEFAULT 0');
             await _addFaceStats(database);
             await _createVersion3Tables(database);
-          }
-          // 第 4 版去掉签到记录：只写不读，参考项目也不在本机留签到历史。
-          if (oldVersion < 4) await database.execute('DROP TABLE IF EXISTS sign_records');
-          // 第 5 版：账号加备注名与手动排序（多账号管理用）。
-          if (oldVersion < 5) {
-            await database.execute("ALTER TABLE accounts ADD COLUMN label TEXT NOT NULL DEFAULT ''");
-            await database.execute('ALTER TABLE accounts ADD COLUMN sort INTEGER NOT NULL DEFAULT 0');
-          }
-          // 第 6 版：按班级记住签到位置，取代偏好表里的「上次地图选点」（map_center）。
-          if (oldVersion < 6) {
             await _createClassLocations(database);
-            await database.delete('preferences', where: 'key = ?', whereArgs: ['map_center']);
-          }
-          // 第 7 版：账号不再按「自己的在前」分段排，全靠 sort；按升级前看到的顺序一次性编号，升级后顺序不跳。
-          if (oldVersion < 7) {
-            await database.execute(
-              'UPDATE accounts SET sort = (SELECT ranked.position FROM (SELECT phone_number, '
-              'ROW_NUMBER() OVER (ORDER BY is_other_user, sort, created_at DESC) - 1 AS position FROM accounts) ranked '
-              'WHERE ranked.phone_number = accounts.phone_number)',
-            );
-          }
-          // 第 8 版：群聊列表可置顶（按账号存群号）。
-          if (oldVersion < 8) await _createPinnedChats(database);
-          // 第 9 版：账号的「登录已失效」标记与账号标签。
-          if (oldVersion < 9) {
-            await _addColumn(database, 'accounts', 'session_expired', 'INTEGER NOT NULL DEFAULT 0');
+            await _createPinnedChats(database);
             await _createTagTables(database);
-          }
-          // 第 10 版：签完问收藏时「这附近不再问」的地点。
-          if (oldVersion < 10) await _createQuietPlaces(database);
-        },
-      )),
+            await _createQuietPlaces(database);
+            await _addDeviceIdentity(database);
+          },
+          onUpgrade: (database, oldVersion, _) async {
+            if (oldVersion < 2) {
+              await database.execute("ALTER TABLE accounts ADD COLUMN client_id TEXT NOT NULL DEFAULT ''");
+              await _createFaceTables(database);
+            }
+            if (oldVersion < 3) {
+              await database.execute("ALTER TABLE accounts ADD COLUMN units TEXT NOT NULL DEFAULT '[]'");
+              await database.execute('ALTER TABLE accounts ADD COLUMN device_code_bound INTEGER NOT NULL DEFAULT 0');
+              await _addFaceStats(database);
+              await _createVersion3Tables(database);
+            }
+            // 第 4 版去掉签到记录：只写不读，参考项目也不在本机留签到历史。
+            if (oldVersion < 4) await database.execute('DROP TABLE IF EXISTS sign_records');
+            // 第 5 版：账号加备注名与手动排序（多账号管理用）。
+            if (oldVersion < 5) {
+              await database.execute("ALTER TABLE accounts ADD COLUMN label TEXT NOT NULL DEFAULT ''");
+              await database.execute('ALTER TABLE accounts ADD COLUMN sort INTEGER NOT NULL DEFAULT 0');
+            }
+            // 第 6 版：按班级记住签到位置，取代偏好表里的「上次地图选点」（map_center）。
+            if (oldVersion < 6) {
+              await _createClassLocations(database);
+              await database.delete('preferences', where: 'key = ?', whereArgs: ['map_center']);
+            }
+            // 第 7 版：账号不再按「自己的在前」分段排，全靠 sort；按升级前看到的顺序一次性编号，升级后顺序不跳。
+            if (oldVersion < 7) {
+              await database.execute(
+                'UPDATE accounts SET sort = (SELECT ranked.position FROM (SELECT phone_number, '
+                'ROW_NUMBER() OVER (ORDER BY is_other_user, sort, created_at DESC) - 1 AS position FROM accounts) ranked '
+                'WHERE ranked.phone_number = accounts.phone_number)',
+              );
+            }
+            // 第 8 版：群聊列表可置顶（按账号存群号）。
+            if (oldVersion < 8) await _createPinnedChats(database);
+            // 第 9 版：账号的「登录已失效」标记与账号标签。
+            if (oldVersion < 9) {
+              await _addColumn(database, 'accounts', 'session_expired', 'INTEGER NOT NULL DEFAULT 0');
+              await _createTagTables(database);
+            }
+            // 第 10 版：签完问收藏时「这附近不再问」的地点。
+            if (oldVersion < 10) await _createQuietPlaces(database);
+            if (oldVersion < 11) await _addDeviceIdentity(database);
+          },
+        ),
+      ),
     );
     await store._pruneAll();
     return store;
@@ -243,9 +264,7 @@ class ChaoxingStore {
       'CREATE TABLE pinned_courses (phone_number TEXT NOT NULL, class_id INTEGER NOT NULL, created_at INTEGER NOT NULL, '
       'PRIMARY KEY (phone_number, class_id))',
     );
-    await database.execute(
-      'CREATE TABLE lesson_cache (phone_number TEXT PRIMARY KEY, payload TEXT NOT NULL, fetched_at INTEGER NOT NULL)',
-    );
+    await database.execute('CREATE TABLE lesson_cache (phone_number TEXT PRIMARY KEY, payload TEXT NOT NULL, fetched_at INTEGER NOT NULL)');
   }
 
   // 每个班最近一次签到成功用的位置（班级号是学习通的，几个账号在同一个班时共用）。
@@ -275,9 +294,7 @@ class ChaoxingStore {
     await database.execute(
       'CREATE TABLE IF NOT EXISTS tags (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, color INTEGER NOT NULL, created_at INTEGER NOT NULL)',
     );
-    await database.execute(
-      'CREATE TABLE IF NOT EXISTS account_tags (phone_number TEXT NOT NULL, tag_id INTEGER NOT NULL, PRIMARY KEY (phone_number, tag_id))',
-    );
+    await database.execute('CREATE TABLE IF NOT EXISTS account_tags (phone_number TEXT NOT NULL, tag_id INTEGER NOT NULL, PRIMARY KEY (phone_number, tag_id))');
   }
 
   static Future<void> _createQuietPlaces(Database database) async {
@@ -293,11 +310,7 @@ class ChaoxingStore {
     await _pruneClassLocations();
     await _pruneQuietPlaces();
     // 学习通课表缓存过期即删（读的时候也按 fetchedAt 判断，这里不让过期的原文一直躺在库里）。
-    await _database.delete(
-      'lesson_cache',
-      where: 'fetched_at < ?',
-      whereArgs: [DateTime.now().toUtc().subtract(lessonCacheLifetime).millisecondsSinceEpoch],
-    );
+    await _database.delete('lesson_cache', where: 'fetched_at < ?', whereArgs: [DateTime.now().toUtc().subtract(lessonCacheLifetime).millisecondsSinceEpoch]);
     // 每个账号各自留最近几张人脸照片、最近置顶的课程。
     await _database.rawDelete(
       'DELETE FROM face_images WHERE id NOT IN ('
@@ -316,18 +329,16 @@ class ChaoxingStore {
     );
   }
 
-  Future<void> _pruneLocations() => _database.rawDelete(
-    'DELETE FROM locations WHERE id NOT IN (SELECT id FROM locations ORDER BY updated_at DESC, id DESC LIMIT $locationLimit)',
-  );
+  Future<void> _pruneLocations() =>
+      _database.rawDelete('DELETE FROM locations WHERE id NOT IN (SELECT id FROM locations ORDER BY updated_at DESC, id DESC LIMIT $locationLimit)');
 
   Future<void> _pruneClassLocations() => _database.rawDelete(
     'DELETE FROM class_locations WHERE class_id NOT IN '
     '(SELECT class_id FROM class_locations ORDER BY updated_at DESC LIMIT $classLocationLimit)',
   );
 
-  Future<void> _pruneQuietPlaces() => _database.rawDelete(
-    'DELETE FROM quiet_places WHERE id NOT IN (SELECT id FROM quiet_places ORDER BY id DESC LIMIT $quietPlaceLimit)',
-  );
+  Future<void> _pruneQuietPlaces() =>
+      _database.rawDelete('DELETE FROM quiet_places WHERE id NOT IN (SELECT id FROM quiet_places ORDER BY id DESC LIMIT $quietPlaceLimit)');
 
   Future<void> _pruneFaceImages(String phoneNumber) => _database.rawDelete(
     'DELETE FROM face_images WHERE phone_number = ? AND id NOT IN '
@@ -363,10 +374,7 @@ class ChaoxingStore {
 
   Future<List<ChaoxingAccountTag>> tags() async {
     final rows = await _database.query('tags', orderBy: 'created_at, id', limit: tagLimit);
-    return [
-      for (final row in rows)
-        ChaoxingAccountTag(id: row['id']! as int, name: row['name']! as String, colorIndex: row['color']! as int),
-    ];
+    return [for (final row in rows) ChaoxingAccountTag(id: row['id']! as int, name: row['name']! as String, colorIndex: row['color']! as int)];
   }
 
   // 新建（id 为空）或改名、换颜色；上限与重名由账号闭环先查，这里只管写。
@@ -428,11 +436,7 @@ class ChaoxingStore {
     );
     return [
       for (final row in rows)
-        ChaoxingFaceImage(
-          objectId: row['object_id']! as String,
-          useCount: row['use_count']! as int,
-          failedBefore: (row['failed_before']! as int) == 1,
-        ),
+        ChaoxingFaceImage(objectId: row['object_id']! as String, useCount: row['use_count']! as int, failedBefore: (row['failed_before']! as int) == 1),
     ];
   }
 
@@ -480,13 +484,7 @@ class ChaoxingStore {
   }
 
   Future<Set<int>> pinnedCourses(String phoneNumber) async {
-    final rows = await _database.query(
-      'pinned_courses',
-      columns: ['class_id'],
-      where: 'phone_number = ?',
-      whereArgs: [phoneNumber],
-      limit: pinnedCourseLimit,
-    );
+    final rows = await _database.query('pinned_courses', columns: ['class_id'], where: 'phone_number = ?', whereArgs: [phoneNumber], limit: pinnedCourseLimit);
     return {for (final row in rows) row['class_id']! as int};
   }
 
@@ -495,11 +493,7 @@ class ChaoxingStore {
     final now = DateTime.now().toUtc().millisecondsSinceEpoch;
     for (final classId in classIds) {
       if (pinned) {
-        batch.insert(
-          'pinned_courses',
-          {'phone_number': phoneNumber, 'class_id': classId, 'created_at': now},
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
+        batch.insert('pinned_courses', {'phone_number': phoneNumber, 'class_id': classId, 'created_at': now}, conflictAlgorithm: ConflictAlgorithm.replace);
       } else {
         batch.delete('pinned_courses', where: 'phone_number = ? AND class_id = ?', whereArgs: [phoneNumber, classId]);
       }
@@ -509,13 +503,7 @@ class ChaoxingStore {
   }
 
   Future<Set<String>> pinnedChats(String phoneNumber) async {
-    final rows = await _database.query(
-      'pinned_chats',
-      columns: ['group_id'],
-      where: 'phone_number = ?',
-      whereArgs: [phoneNumber],
-      limit: pinnedChatLimit,
-    );
+    final rows = await _database.query('pinned_chats', columns: ['group_id'], where: 'phone_number = ?', whereArgs: [phoneNumber], limit: pinnedChatLimit);
     return {for (final row in rows) row['group_id']! as String};
   }
 
@@ -524,11 +512,7 @@ class ChaoxingStore {
     final now = DateTime.now().toUtc().millisecondsSinceEpoch;
     for (final groupId in groupIds) {
       if (pinned) {
-        batch.insert(
-          'pinned_chats',
-          {'phone_number': phoneNumber, 'group_id': groupId, 'created_at': now},
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
+        batch.insert('pinned_chats', {'phone_number': phoneNumber, 'group_id': groupId, 'created_at': now}, conflictAlgorithm: ConflictAlgorithm.replace);
       } else {
         batch.delete('pinned_chats', where: 'phone_number = ? AND group_id = ?', whereArgs: [phoneNumber, groupId]);
       }
@@ -545,17 +529,14 @@ class ChaoxingStore {
   Future<({String payload, DateTime fetchedAt})?> lessonCache(String phoneNumber) async {
     final rows = await _database.query('lesson_cache', where: 'phone_number = ?', whereArgs: [phoneNumber], limit: 1);
     if (rows.isEmpty) return null;
-    return (
-      payload: rows.first['payload']! as String,
-      fetchedAt: DateTime.fromMillisecondsSinceEpoch(rows.first['fetched_at']! as int, isUtc: true),
-    );
+    return (payload: rows.first['payload']! as String, fetchedAt: DateTime.fromMillisecondsSinceEpoch(rows.first['fetched_at']! as int, isUtc: true));
   }
 
-  Future<void> putLessonCache(String phoneNumber, String payload) => _database.insert(
-    'lesson_cache',
-    {'phone_number': phoneNumber, 'payload': payload, 'fetched_at': DateTime.now().toUtc().millisecondsSinceEpoch},
-    conflictAlgorithm: ConflictAlgorithm.replace,
-  );
+  Future<void> putLessonCache(String phoneNumber, String payload) => _database.insert('lesson_cache', {
+    'phone_number': phoneNumber,
+    'payload': payload,
+    'fetched_at': DateTime.now().toUtc().millisecondsSinceEpoch,
+  }, conflictAlgorithm: ConflictAlgorithm.replace);
 
   static ChaoxingAccountRecord _account(Map<String, Object?> row) => ChaoxingAccountRecord(
     phoneNumber: row['phone_number']! as String,
@@ -570,6 +551,9 @@ class ChaoxingStore {
     clientId: '${row['client_id'] ?? ''}',
     units: _units('${row['units'] ?? '[]'}'),
     deviceCodeBound: row['device_code_bound'] == 1,
+    deviceCodeReset: row['device_code_reset'] == 1,
+    uniqueId: '${row['unique_id'] ?? ''}',
+    deviceModel: '${row['device_model'] ?? ''}',
     label: '${row['label'] ?? ''}',
     sort: row['sort'] == null ? 0 : row['sort']! as int,
     sessionExpired: row['session_expired'] == 1,
@@ -589,27 +573,59 @@ class ChaoxingStore {
     }
   }
 
-  Future<void> putAccount(ChaoxingAccountRecord record) => _database.insert(
-    'accounts',
-    {
-      'phone_number': record.phoneNumber,
-      'uid': record.uid,
-      'puid': record.puid,
-      'fid': record.fid,
-      'name': record.name,
-      'school_name': record.schoolName,
-      'device_code': record.deviceCode,
-      'is_other_user': record.isOtherUser ? 1 : 0,
-      'created_at': record.createdAt.millisecondsSinceEpoch,
-      'client_id': record.clientId,
+  Future<void> putAccount(ChaoxingAccountRecord record) => _database.insert('accounts', {
+    'phone_number': record.phoneNumber,
+    'uid': record.uid,
+    'puid': record.puid,
+    'fid': record.fid,
+    'name': record.name,
+    'school_name': record.schoolName,
+    'device_code': record.deviceCode,
+    'is_other_user': record.isOtherUser ? 1 : 0,
+    'created_at': record.createdAt.millisecondsSinceEpoch,
+    'client_id': record.clientId,
+    'units': jsonEncode([for (final unit in record.units) unit.toJson()]),
+    'device_code_bound': record.deviceCodeBound ? 1 : 0,
+    'device_code_reset': record.deviceCodeReset ? 1 : 0,
+    'unique_id': record.uniqueId,
+    'device_model': record.deviceModel,
+    'label': record.label,
+    'sort': record.sort,
+    'session_expired': record.sessionExpired ? 1 : 0,
+  }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  // 用户信息刷新只写它负责的列，不覆盖同期恢复的设备码和设备标识。
+  Future<void> updateAccountDetails(ChaoxingAccountRecord record) async {
+    await _database.update('accounts', {
+      'fid': record.fid, 'school_name': record.schoolName, 'client_id': record.clientId,
       'units': jsonEncode([for (final unit in record.units) unit.toJson()]),
-      'device_code_bound': record.deviceCodeBound ? 1 : 0,
-      'label': record.label,
-      'sort': record.sort,
-      'session_expired': record.sessionExpired ? 1 : 0,
-    },
-    conflictAlgorithm: ConflictAlgorithm.replace,
-  );
+    }, where: 'phone_number = ?', whereArgs: [record.phoneNumber]);
+  }
+
+  static Future<void> _addDeviceIdentity(Database db) async {
+    await _addColumn(db, 'accounts', 'unique_id', "TEXT NOT NULL DEFAULT ''");
+    await _addColumn(db, 'accounts', 'device_model', "TEXT NOT NULL DEFAULT ''");
+    await _addColumn(db, 'accounts', 'device_code_reset', 'INTEGER NOT NULL DEFAULT 0');
+  }
+
+  // 只改设备字段，后台用户信息刷新不能覆盖它；并发恢复只让第一个失败会话换码。
+  Future<ChaoxingAccountRecord?> updateDeviceIdentity(String phone, {String? uniqueId, String? deviceModel, String? rejectedCode, String? replacementCode}) =>
+      _database.transaction((tx) async {
+        final rows = await tx.query('accounts', where: 'phone_number = ?', whereArgs: [phone]);
+        if (rows.isEmpty) return null;
+        final current = _account(rows.single);
+        final changes = <String, Object?>{
+          if (current.uniqueId.isEmpty && uniqueId != null) 'unique_id': uniqueId,
+          if (current.deviceModel.isEmpty && deviceModel != null) 'device_model': deviceModel,
+          if (rejectedCode != null && replacementCode != null && current.deviceCode == rejectedCode) ...{
+            'device_code': replacementCode,
+            'device_code_bound': 0,
+            'device_code_reset': 1,
+          },
+        };
+        if (changes.isNotEmpty) await tx.update('accounts', changes, where: 'phone_number = ?', whereArgs: [phone]);
+        return _account({...rows.single, ...changes});
+      });
 
   // 账号删掉后，它的置顶课程与群、标签、课表缓存与人脸照片索引一起清掉。
   Future<void> removeAccount(String phoneNumber) async {
@@ -679,7 +695,9 @@ class ChaoxingStore {
   // 「这附近不再问」的地点（只记坐标，名称用不着）。
   Future<List<ChaoxingLocation>> quietPlaces() async {
     final rows = await _database.query('quiet_places', orderBy: 'id DESC', limit: quietPlaceLimit);
-    return [for (final row in rows) _location({...row, 'address': ''})];
+    return [
+      for (final row in rows) _location({...row, 'address': ''}),
+    ];
   }
 
   Future<void> putQuietPlace(ChaoxingLocation location) async {

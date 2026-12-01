@@ -61,7 +61,9 @@ void main() {
     expect(decodeChaoxingCredentialPack(encodeChaoxingCredentialPack(withFaces)).faceObjectIds, ['face-1', 'face_2']);
 
     // 第 1 版：版本号 1，四个字段后面没有人脸照片段。
-    final v2 = encodeChaoxingCredentialPack(_pack);
+    final v3 = encodeChaoxingCredentialPack(_pack);
+    final v2 = Uint8List.fromList([2, ...v3.sublist(1, v3.length - 6)]);
+    expect(decodeChaoxingCredentialPack(v2).deviceCodeBound, isTrue);
     final v1 = Uint8List.fromList([chaoxingPackLegacyVersion, ...v2.sublist(1, v2.length - 1)]);
     final legacy = decodeChaoxingCredentialPack(v1);
     expect(legacy.deviceCode, 'device-code-1');

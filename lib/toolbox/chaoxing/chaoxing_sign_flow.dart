@@ -35,6 +35,7 @@ class ChaoxingSignContext {
     required this.clientOf,
     required this.currentPhone,
     required this.run,
+    required this.resetDeviceCode,
     required this.faceImages,
     required this.markFaceImageUsed,
   });
@@ -42,6 +43,7 @@ class ChaoxingSignContext {
 
   // 页面当前打开的账号（本人的判断依据）：给别的账号签时按课程号换成他自己所在的班级。
   final String? Function() currentPhone;
+  final Future<void> Function(ChaoxingClient client) resetDeviceCode;
   final Future<T> Function<T>(ChaoxingClient client, Future<T> Function() action) run;
   final Future<List<ChaoxingFaceImage>> Function(String phoneNumber) faceImages;
   final Future<void> Function(String phoneNumber, String objectId, {required bool failed}) markFaceImageUsed;
@@ -71,7 +73,7 @@ class ChaoxingSignFlow {
     var signed = activity;
     if (force) {
       // 强制签到跳过全部签到前检查；给别的账号签时按课程号换成他自己所在的班级。
-      if (target.phoneNumber != context.currentPhone()) {
+      if (!activity.legacy && target.phoneNumber != context.currentPhone()) {
         final classId = await context.run(client, () => chaoxingClassIdOfCourse(client, activity.courseId));
         if (classId != null) signed = activity.change(classId: classId);
       }
@@ -91,10 +93,11 @@ class ChaoxingSignFlow {
     String? validate;
     String? enc2;
     var autoCaptchaTried = false;
-    for (var attempt = 0; ; attempt++) {
-      final faceEnc = faceObjectId == null
-          ? null
-          : await _faceEncCounted(client, signed.activeId, faceObjectId);
+    var deviceReset = false;
+    var captchaAttempts = 0;
+    var faceChecks = 0;
+    while (true) {
+      final faceEnc = faceObjectId == null ? null : await _faceEncCounted(client, signed, faceObjectId);
       final submission = ChaoxingSignSubmission(
         activity: signed,
         activeId: qrCode?.activeId,
@@ -103,7 +106,8 @@ class ChaoxingSignFlow {
         enc: qrCode?.enc,
         objectId: target.photoObjectId,
         faceObjectId: faceObjectId,
-        faceEnc: faceEnc,
+        faceEnc: faceEnc?.enc,
+        faceCode: faceEnc?.code,
         captchaValidate: validate,
         enc2: enc2,
         tightenLocation: tightened,
@@ -114,7 +118,15 @@ class ChaoxingSignFlow {
         return result;
       } on ChaoxingFailure catch (failure) {
         switch (failure.code) {
-          case ChaoxingFailureCode.captchaRequired when attempt < 3:
+          case ChaoxingFailureCode.duplicateDevice when !deviceReset:
+            deviceReset = true;
+            await context.resetDeviceCode(client);
+            validate = null;
+            enc2 = null;
+            final blocked = await _presignFailure(client, signed);
+            if (blocked != null && !force) throw blocked;
+          case ChaoxingFailureCode.captchaRequired when captchaAttempts < 3:
+            captchaAttempts++;
             // 先自动试一次，没过或认不准才弹手动滑块（人工决策见 chaoxing_captcha.dart）。
             final automatic = autoCaptchaTried ? null : await _autoCaptcha(client, signed);
             autoCaptchaTried = true;
@@ -130,11 +142,12 @@ class ChaoxingSignFlow {
           case ChaoxingFailureCode.wrongPosition:
             // 收紧档仍出界：带标志抛出，连签据此停队（刚收紧的第一次出界不停，后面的人用收紧档接着签）。
             throw ChaoxingFailure(failure.code, failure.message, payload: failure.payload, locationTightened: true);
-          case ChaoxingFailureCode.qrCodeExpired when freshQrCode != null && qrCode != null:
+          case ChaoxingFailureCode.qrCodeExpired when freshQrCode != null && qrCode != null && !qrCode.isStatic:
             await Future<void>.delayed(const Duration(milliseconds: 500));
             qrCode = await freshQrCode(qrCode);
           // checkFace_ 是「校验没完成」：后缀 enc2 续传重发即可，不算人脸未通过（不记照片失败）。
-          case ChaoxingFailureCode.faceCheck when attempt < 2:
+          case ChaoxingFailureCode.faceCheck when faceChecks < 2:
+            faceChecks++;
             enc2 = failure.payload ?? enc2;
           case ChaoxingFailureCode.faceRequired when faceObjectId != null:
             await context.markFaceImageUsed(client.phoneNumber, faceObjectId, failed: true);
@@ -161,9 +174,17 @@ class ChaoxingSignFlow {
   }
 
   // faceEnc 的换取失败也计一次照片使用（参考项目对任何结局都记用量，只是不标失败）。
-  Future<String> _faceEncCounted(ChaoxingClient client, int activeId, String faceObjectId) async {
+  Future<ChaoxingFaceVerification> _faceEncCounted(ChaoxingClient client, ChaoxingActivity activity, String faceObjectId) async {
     try {
-      return await context.run(client, () => chaoxingFaceEnc(client, activeId: activeId, objectId: faceObjectId));
+      return await context.run(
+        client,
+        () => chaoxingFaceVerification(
+          client,
+          activeId: activity.activeId,
+          objectId: faceObjectId,
+          referer: chaoxingPreSignRequestUri(activity: activity, account: client.account!),
+        ),
+      );
     } catch (failure) {
       if (failure is! ChaoxingFailure || failure.code != ChaoxingFailureCode.cancelled) {
         await context.markFaceImageUsed(client.phoneNumber, faceObjectId, failed: false);
@@ -203,7 +224,7 @@ class ChaoxingSignFlow {
     if (presign == ChaoxingPreSignStatus.expired) {
       return const ChaoxingFailure(ChaoxingFailureCode.expired, '签到已截止', predicted: true);
     }
-    if (await context.run(client, () => chaoxingClassValid(client, activity.classId)) == false) {
+    if (!activity.legacy && await context.run(client, () => chaoxingClassValid(client, activity.classId)) == false) {
       return const ChaoxingFailure(ChaoxingFailureCode.noPermission, '这个账号不在该班级里', predicted: true);
     }
     return null;

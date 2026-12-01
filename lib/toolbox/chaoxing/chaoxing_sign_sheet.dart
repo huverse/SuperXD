@@ -69,14 +69,7 @@ Future<ChaoxingSignSummary?> showChaoxingSignSheet(
 );
 
 class _ChaoxingSignSheet extends StatefulWidget {
-  const _ChaoxingSignSheet({
-    required this.controller,
-    required this.activity,
-    this.scanQrCode,
-    this.watchQrCode,
-    this.pickImage,
-    this.pickImages,
-  });
+  const _ChaoxingSignSheet({required this.controller, required this.activity, this.scanQrCode, this.watchQrCode, this.pickImage, this.pickImages});
   final ChaoxingController controller;
   final ChaoxingActivity activity;
   final ToolboxQrScan? scanQrCode;
@@ -116,7 +109,7 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
   bool get _needsLocation => _type == ChaoxingSignType.location || (_info?.needLocation ?? false);
   bool get _needsPhoto => _type == ChaoxingSignType.photo && (_info?.needPhoto ?? false);
   bool get _needsFace => _info != null && chaoxingFaceApplies(_type, _info!);
-  bool get _needsCode => _type == ChaoxingSignType.password || _type == ChaoxingSignType.gesture;
+  bool get _needsCode => !_activity.legacy && (_type == ChaoxingSignType.password || _type == ChaoxingSignType.gesture);
   bool get _multi => _batch.targets.length > 1;
   bool get _busy => _preparing || _loadingRelated || _scanning || _batch.running;
 
@@ -160,7 +153,7 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
       setState(() {
         _info = info;
         // 列表里认不出的类型，用详情里认出的补上（对齐参考项目；详情也认不出就保持 unknown，提交前提示不支持）。
-        if (_activity.signType == ChaoxingSignType.unknown && info.signType != null) {
+        if ((_activity.legacy || _activity.signType == ChaoxingSignType.unknown) && info.signType != null) {
           _activity = _activity.change(signType: info.signType);
         }
         _loadError = null;
@@ -184,7 +177,10 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
   //（提交时会再查一次，选了仍然签到的人不再查）。
   Future<void> _presignOnOpen() async {
     final checked = _activity.activeId;
-    final selected = [for (final target in _batch.targets) if (target.selected) target];
+    final selected = [
+      for (final target in _batch.targets)
+        if (target.selected) target,
+    ];
     if (selected.isEmpty) return;
     final blocked = <ChaoxingSignTarget, ChaoxingFailure>{};
     // 每人要 preSign、analysis 两步加班级检查，多人时并发 3 个（与刷新列表同口径），不逐人串行干等。
@@ -234,7 +230,10 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
       _ => (failure.message, null),
     };
     // 没被拦、还没签成功的账号：点「为其他账号签到」时把它们勾上。
-    final others = [for (final target in _batch.targets) if (!blocked.containsKey(target) && !target.done) target];
+    final others = [
+      for (final target in _batch.targets)
+        if (!blocked.containsKey(target) && !target.done) target,
+    ];
     final choice = await showCampusDialog<int>(
       context: context,
       builder: (context) => CampusGlassDialog(
@@ -547,6 +546,35 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
     return true;
   }
 
+  Future<void> _fetchGesture() async {
+    if (_busy) return;
+    setState(() {
+      _preparing = true;
+      _error = null;
+    });
+    try {
+      final code = await widget.controller.gestureCode(_activity);
+      if (mounted) {
+        setState(() {
+          _code.text = code;
+          _codeWrong = false;
+        });
+      }
+    } on ChaoxingFailure catch (failure) {
+      if (mounted) {
+        setState(() {
+          _error = failure.message;
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _preparing = false;
+        });
+      }
+    }
+  }
+
   // 补给缺的人脸照片：学习通里有默认照片时先给「重处理默认照片 / 拍摄新照片」的选择，
   // 拍摄走相机并进 3:4 裁剪；补到的照片写回这个签到对象，取消返回 false。
   Future<bool> _supplyMissingFace(ChaoxingSignTarget target) async {
@@ -615,7 +643,10 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             SizedBox(height: campusFieldGap(dialog)),
-            TextField(controller: name, decoration: const InputDecoration(labelText: '收藏名')),
+            TextField(
+              controller: name,
+              decoration: const InputDecoration(labelText: '收藏名'),
+            ),
           ],
         ),
         actions: [
@@ -639,7 +670,10 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
   // 开签前现拍的人脸照片：签好的人问一次要不要存进人脸照片（同参考项目），不存就只这次用；
   // 没签好的先留着，重试签好后再问。
   Future<void> _offerSaveFaces() async {
-    final fresh = {for (final entry in _newFaces.entries) if (entry.key.done) entry.key: entry.value};
+    final fresh = {
+      for (final entry in _newFaces.entries)
+        if (entry.key.done) entry.key: entry.value,
+    };
     if (fresh.isEmpty || !mounted) return;
     _newFaces.removeWhere((target, _) => fresh.containsKey(target));
     final agreed = await showCampusConfirm(
@@ -717,6 +751,33 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
     if (_busy) return;
     final base = _inputs();
     if (base == null) return;
+    if (_activity.staticCode != null) {
+      setState(() {
+        _scanning = true;
+      });
+      try {
+        if (!await _prepareFaces()) return;
+        final inputs = ChaoxingSignInputs(
+          location: base.location,
+          qrCode: ChaoxingQrCode(enc: '', activeId: _activity.activeId, code: _activity.staticCode),
+        );
+        final signer = _signer(() => inputs);
+        if (only == null) {
+          await _batch.run(signer);
+        } else {
+          await _batch.retry(only, signer, force: force);
+        }
+        await _afterRun(inputs);
+      } finally {
+        if (mounted) {
+          setState(() {
+            _scanning = false;
+          });
+        }
+      }
+      _finishIfDone();
+      return;
+    }
     final watch = widget.watchQrCode;
     final scan = widget.scanQrCode;
     if (watch == null && scan == null) {
@@ -760,30 +821,35 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
       final parsed = chaoxingParseQrCode(raw);
       if (parsed == null || !checkedEncs.add(parsed.enc)) return;
       unawaited(
-        widget.controller.qrCodeExpired(parsed, _activity).then((expired) {
-          // 签完收尾后 status 已经释放，晚回来的查询结果不再写它。
-          if (expired == true && !done.isCompleted) status.value = '这个二维码已过期，请对准老师屏幕上的新码';
-        }).catchError((Object error, StackTrace stack) {
-          campusLog('[Chaoxing] action=qr_check errorType=${error.runtimeType}\n$stack');
-        }),
+        widget.controller
+            .qrCodeExpired(parsed, _activity)
+            .then((expired) {
+              // 签完收尾后 status 已经释放，晚回来的查询结果不再写它。
+              if (expired == true && !done.isCompleted) status.value = '这个二维码已过期，请对准老师屏幕上的新码';
+            })
+            .catchError((Object error, StackTrace stack) {
+              campusLog('[Chaoxing] action=qr_check errorType=${error.runtimeType}\n$stack');
+            }),
       );
     }
 
     if (watch != null && mounted) {
       unawaited(
         watch(
-          context,
-          hint: _multi ? '对准老师的二维码，签完所有人自动关闭' : '把课堂签到二维码放入框内',
-          accept: (raw) => chaoxingParseQrCode(raw) == null ? '这不是课堂签到二维码' : null,
-          onCode: (raw) {
-            feed.push(chaoxingParseQrCode(raw)!);
-            checkFresh(raw);
-          },
-          until: done.future,
-          status: status,
-        ).catchError((Object error, StackTrace stack) {
-          campusLog('[Chaoxing] action=qr_watch errorType=${error.runtimeType}\n$stack');
-        }).whenComplete(feed.close),
+              context,
+              hint: _multi ? '对准老师的二维码，签完所有人自动关闭' : '把课堂签到二维码放入框内',
+              accept: (raw) => chaoxingParseQrCode(raw) == null ? '这不是课堂签到二维码' : null,
+              onCode: (raw) {
+                feed.push(chaoxingParseQrCode(raw)!);
+                checkFresh(raw);
+              },
+              until: done.future,
+              status: status,
+            )
+            .catchError((Object error, StackTrace stack) {
+              campusLog('[Chaoxing] action=qr_watch errorType=${error.runtimeType}\n$stack');
+            })
+            .whenComplete(feed.close),
       );
     }
     Future<ChaoxingQrCode> next(ChaoxingQrCode? expired) async {
@@ -802,7 +868,10 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
         return next(expired);
       }
 
-      final signer = _signer(() => ChaoxingSignInputs(location: base.location, qrCode: feed.latest ?? firstCode), freshQrCode: fresh);
+      final signer = _signer(
+        () => ChaoxingSignInputs(location: base.location, qrCode: feed.latest ?? firstCode),
+        freshQrCode: fresh,
+      );
       if (only == null) {
         // 连续扫码是逐码连签：任何一人失败就停，已签过、不在班级、登录过期的跳过接着签（对齐参考项目），等新码也是为了当前这个人。
         await _batch.run(signer, stopOnFailure: true);
@@ -894,11 +963,7 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
             Row(
               children: [
                 Expanded(child: Text('签到', style: Theme.of(context).textTheme.titleLarge)),
-                IconButton(
-                  tooltip: '关闭',
-                  onPressed: () => Navigator.pop(context),
-                  icon: const CampusIcon(CampusIcons.close),
-                ),
+                IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
               ],
             ),
             // 读取、出错与失败操作出现时，弹层高度平滑过渡而不是跳变（同成绩页的展开收起）。
@@ -957,7 +1022,10 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
         const SizedBox(height: 4),
         DotSeparatedText(_activity.displayTitle, style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
         // 时间单独一行：完整的日期时间跟在活动名后面会被折断。
-        _SignWindow(activity: _activity, style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
+        _SignWindow(
+          activity: _activity,
+          style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant),
+        ),
         ChaoxingTimeNotice(activity: _activity),
         ChaoxingSignOutNotice(info: info, onOpenRelated: _busy ? null : _openRelated),
         if (_needsLocation) ...[
@@ -991,8 +1059,20 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
         if (_needsCode) ...[
           SizedBox(height: campusFieldGap(context)),
           if (_type == ChaoxingSignType.gesture) ...[
+            TextButton.icon(
+              onPressed: _busy ? null : _fetchGesture,
+              icon: const CampusIcon(CampusIcons.sync),
+              label: Text(
+                _preparing
+                    ? '正在获取…'
+                    : _code.text.isEmpty
+                    ? '获取手势'
+                    : '已获取手势',
+              ),
+            ),
             // 手势签到画 3×3 图案（对齐学习通客户端），画完自动校验并提交。
             ChaoxingGestureField(
+              pattern: _code.text,
               onCompleted: (pattern) {
                 _code.text = pattern;
                 unawaited(_start());
@@ -1016,27 +1096,24 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
           const SizedBox(height: 16),
           Row(
             children: [
-              Expanded(child: Text('签到对象', style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant))),
+              Expanded(
+                child: Text('签到对象', style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
+              ),
               TextButton.icon(
                 onPressed: _busy || _batch.targets.every((target) => target.done)
                     ? null
                     : () => setState(() {
-                      final allSelected = _batch.targets.where((target) => !target.done).every((target) => target.selected);
-                      for (final target in _batch.targets) {
-                        if (!target.done) target.selected = !allSelected;
-                      }
-                    }),
+                        final allSelected = _batch.targets.where((target) => !target.done).every((target) => target.selected);
+                        for (final target in _batch.targets) {
+                          if (!target.done) target.selected = !allSelected;
+                        }
+                      }),
                 icon: CampusIcon(_batch.targets.where((target) => !target.done).every((target) => target.selected) ? CampusIcons.close : CampusIcons.check),
-                label: Text(
-                  _batch.targets.where((target) => !target.done).every((target) => target.selected) ? '全不选' : '全选',
-                ),
+                label: Text(_batch.targets.where((target) => !target.done).every((target) => target.selected) ? '全不选' : '全选'),
               ),
             ],
           ),
-          if (_tagChips(palette) case final chips when chips.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Wrap(spacing: 8, runSpacing: 8, children: chips),
-          ],
+          if (_tagChips(palette) case final chips when chips.isNotEmpty) ...[const SizedBox(height: 8), Wrap(spacing: 8, runSpacing: 8, children: chips)],
           // 好几个人都还缺照片时，一次从相册选齐（每人一行的按钮照旧能单独换）。
           if (_needsPhoto && widget.pickImages != null)
             if (_missingPhotos() case final missing when missing.length > 1) ...[
@@ -1077,10 +1154,7 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
           ],
           if (_needsFace) ...[
             const SizedBox(height: 16),
-            Text(
-              single.faceObjectId == null ? '需要人脸识别' : '已选这次用的人脸照片',
-              style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant),
-            ),
+            Text(single.faceObjectId == null ? '需要人脸识别' : '已选这次用的人脸照片', style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
             const SizedBox(height: 8),
             OutlinedButton.icon(
               onPressed: _busy ? null : () => _pickFace(single),
@@ -1091,10 +1165,7 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
           if (single.state == ChaoxingTargetState.failed || single.state == ChaoxingTargetState.idle && single.needsRepair)
             _failureActions(palette, single, inline: false),
         ],
-        if (_error != null) ...[
-          const SizedBox(height: 12),
-          Text(_error!, style: TextStyle(fontSize: 14, color: palette.danger)),
-        ],
+        if (_error != null) ...[const SizedBox(height: 12), Text(_error!, style: TextStyle(fontSize: 14, color: palette.danger))],
         const SizedBox(height: 20),
         FilledButton(
           style: campusProminent,
@@ -1112,7 +1183,7 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
 
   String _primaryLabel() {
     final count = _batch.pending.length;
-    final base = _type == ChaoxingSignType.qrCode ? '扫码签到' : '签到';
+    final base = _type == ChaoxingSignType.qrCode && _activity.staticCode == null ? '扫码签到' : '签到';
     return _multi && count > 1 ? '$base（$count 人）' : base;
   }
 
@@ -1126,11 +1197,13 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
             label: tag.name,
             selected: tagged.every((target) => target.selected),
             leading: CampusIcon(CampusIcons.tag, size: 18, color: palette.tagColors[tag.colorIndex]),
-            onSelected: _busy ? null : (selected) => setState(() {
-              for (final target in tagged) {
-                target.selected = selected;
-              }
-            }),
+            onSelected: _busy
+                ? null
+                : (selected) => setState(() {
+                    for (final target in tagged) {
+                      target.selected = selected;
+                    }
+                  }),
           ),
     ];
   }
@@ -1152,46 +1225,45 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           // 整行点按切换勾选（同系统设置里的勾选列表），不只勾选框能点；读屏把勾选框与名字、状态合成一项。
-          MergeSemantics(child: InkWell(
-            onTap: _busy || target.done ? null : () => setState(() => target.selected = !target.selected),
-            borderRadius: BorderRadius.circular(12),
-            child: Row(
-              children: [
-                Checkbox(
-                  value: target.selected,
-                  onChanged: _busy || target.done ? null : (value) => setState(() => target.selected = value ?? false),
-                ),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(record.displayName, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: palette.onSurface)),
-                      // 没开签时只写例外（「主账号」「代签账号 · 固定随机设备码」，都没有就不占这一行），开签后这一行换成状态。
-                      if (target.state == ChaoxingTargetState.idle && statusText.isNotEmpty)
-                        DotSeparatedText(statusText, style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant))
-                      else if (target.state != ChaoxingTargetState.idle)
+          MergeSemantics(
+            child: InkWell(
+              onTap: _busy || target.done ? null : () => setState(() => target.selected = !target.selected),
+              borderRadius: BorderRadius.circular(12),
+              child: Row(
+                children: [
+                  Checkbox(value: target.selected, onChanged: _busy || target.done ? null : (value) => setState(() => target.selected = value ?? false)),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                         Text(
-                          statusText,
-                          style: TextStyle(
-                            fontSize: 14,
-                            color: target.state == ChaoxingTargetState.failed ? palette.danger : palette.onSurfaceVariant,
-                          ),
+                          record.displayName,
+                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: palette.onSurface),
                         ),
-                    ],
+                        // 没开签时只写例外（「主账号」「代签账号 · 固定随机设备码」，都没有就不占这一行），开签后这一行换成状态。
+                        if (target.state == ChaoxingTargetState.idle && statusText.isNotEmpty)
+                          DotSeparatedText(statusText, style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant))
+                        else if (target.state != ChaoxingTargetState.idle)
+                          Text(
+                            statusText,
+                            style: TextStyle(fontSize: 14, color: target.state == ChaoxingTargetState.failed ? palette.danger : palette.onSurfaceVariant),
+                          ),
+                      ],
+                    ),
                   ),
-                ),
-                // 签到中的加载与签好的勾原地交替淡入，不突然换图。
-                AnimatedSwitcher(
-                  duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 200),
-                  child: switch (target.state) {
-                    ChaoxingTargetState.signing => const CampusLoader(key: ValueKey('signing'), size: 20, delay: Duration.zero),
-                    ChaoxingTargetState.succeeded => const CampusIcon(CampusIcons.success, key: ValueKey('succeeded')),
-                    _ => const SizedBox.shrink(key: ValueKey('idle')),
-                  },
-                ),
-              ],
+                  // 签到中的加载与签好的勾原地交替淡入，不突然换图。
+                  AnimatedSwitcher(
+                    duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 200),
+                    child: switch (target.state) {
+                      ChaoxingTargetState.signing => const CampusLoader(key: ValueKey('signing'), size: 20, delay: Duration.zero),
+                      ChaoxingTargetState.succeeded => const CampusIcon(CampusIcons.success, key: ValueKey('succeeded')),
+                      _ => const SizedBox.shrink(key: ValueKey('idle')),
+                    },
+                  ),
+                ],
+              ),
             ),
-          )),
+          ),
           if (target.selected && !target.done && (_needsPhoto || _needsFace))
             Padding(
               padding: const EdgeInsets.only(left: 12, top: 4),
@@ -1241,11 +1313,7 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
           runSpacing: 8,
           children: [
             if (target.needsRepair)
-              OutlinedButton.icon(
-                onPressed: _busy ? null : () => _repair(target),
-                icon: const CampusIcon(CampusIcons.login),
-                label: const Text('重新登录'),
-              )
+              OutlinedButton.icon(onPressed: _busy ? null : () => _repair(target), icon: const CampusIcon(CampusIcons.login), label: const Text('重新登录'))
             else ...[
               OutlinedButton.icon(
                 onPressed: _busy ? null : () => _retry(target, force: false),

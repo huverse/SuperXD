@@ -91,6 +91,7 @@ class FakeChaoxing {
   // 用户信息里的头像地址，空串表示没有头像。
   String photo = 'http://p.ananas.chaoxing.com/star3/photo.jpg';
   Map<String, String>? signQuery;
+  final signQueries = <Map<String, String>>[];
   String? preSignBody;
 
   List<Map<String, Object?>> courses = [];
@@ -177,7 +178,8 @@ class FakeChaoxing {
   );
 
   http.Client client() => MockClient((request) async {
-    calls.add('${request.method} ${request.url.host}${request.url.path}');
+    final host = request.url.host == 'data-xxt.aichaoxing.com' ? 'mobilelearn.chaoxing.com' : request.url.host;
+    calls.add('${request.method} $host${request.url.path}');
     lastUserAgent = request.headers['User-Agent'] ?? request.headers['user-agent'];
     final path = request.url.path;
     if (request.url.host == 'passport2.chaoxing.com' && path == '/fanyalogin') {
@@ -229,6 +231,7 @@ class FakeChaoxing {
         'channelList': [for (final course in courses) {'cataName': '课程', ...course}],
       });
     }
+    if (request.url.host == 'mobilewx.chaoxing.com') return _text('<input id="signCode" value="159">');
     if (request.url.host == 'kb.chaoxing.com') {
       return _json({'data': lessons});
     }
@@ -236,7 +239,7 @@ class FakeChaoxing {
       // 尺寸要不小于 16：人脸照片的重处理（随机裁剪旋转）对更小的图会按「照片读取失败」拒绝。
       return _image(picture.encodePng(picture.Image(width: 64, height: 64)));
     }
-    if (request.url.host == 'mobilelearn.chaoxing.com') {
+    if (host == 'mobilelearn.chaoxing.com') {
       switch (path) {
         case '/v2/apis/active/student/activelist':
           await activityListGate?.future;
@@ -253,7 +256,8 @@ class FakeChaoxing {
           return _json({'data': {'oldObjectId': profileFaceObjectId}});
         case '/pptSign/check-face-result':
           faceQuery = request.url.queryParameters;
-          return _json({'enc': faceEnc});
+          return _json({'enc': faceEnc, 'code': 'FACE-CODE'});
+        case '/sign/preStuSign':
         case '/newsign/preSign':
           preSignBody = request.body;
           if (forbiddenPreSigns > 0) {
@@ -267,8 +271,10 @@ class FakeChaoxing {
         case '/pptSign/analysis2':
           analysis2Code = request.url.queryParameters['code'];
           return _text('');
+        case '/sign/stuSignajax':
         case '/pptSign/stuSignajax':
-          signQuery = request.url.queryParameters;
+          signQuery = request.method == 'POST' ? Uri.splitQueryString(request.body) : request.url.queryParameters;
+          signQueries.add(Map.of(signQuery!));
           return _text(signResponses.isEmpty ? signResponse : signResponses.removeAt(0), type: 'text/plain');
         case '/widget/sign/pcStuSignController/checkSignCode':
           return _json({'result': checkSignCodeResult});

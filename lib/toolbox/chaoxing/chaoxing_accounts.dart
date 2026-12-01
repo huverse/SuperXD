@@ -20,12 +20,8 @@ const chaoxingMainAccountKey = 'main_account';
 
 // 学习通账号的闭环：登录、恢复会话、切换学校单位、修复与删除。凭据在安全存储，账号索引在本机库。
 class ChaoxingAccounts {
-  ChaoxingAccounts({
-    required this.store,
-    required this.vault,
-    ChaoxingHttp Function(ChaoxingCookieJar)? transport,
-    this.device,
-  }) : _transport = transport ?? ((cookies) => ChaoxingHttp(cookies: cookies));
+  ChaoxingAccounts({required this.store, required this.vault, ChaoxingHttp Function(ChaoxingCookieJar)? transport, this.device})
+    : _transport = transport ?? ((cookies) => ChaoxingHttp(cookies: cookies));
 
   final ChaoxingStore store;
   final ChaoxingVault vault;
@@ -44,9 +40,14 @@ class ChaoxingAccounts {
     final own = records.where((record) => !record.isOtherUser).toList();
     if (own.isEmpty) return records;
     final chosen = await store.preference(chaoxingMainAccountKey);
-    final main = own.where((record) => record.phoneNumber == chosen).firstOrNull ??
+    final main =
+        own.where((record) => record.phoneNumber == chosen).firstOrNull ??
         own.reduce((earliest, record) => record.createdAt.isBefore(earliest.createdAt) ? record : earliest);
-    return [main, for (final record in records) if (record.phoneNumber != main.phoneNumber) record];
+    return [
+      main,
+      for (final record in records)
+        if (record.phoneNumber != main.phoneNumber) record,
+    ];
   }
 
   // 设为主账号：只限自己登录的账号，代签账号是别人交来的。
@@ -57,8 +58,7 @@ class ChaoxingAccounts {
     await store.setPreference(chaoxingMainAccountKey, record.phoneNumber);
   }
 
-  Future<ChaoxingAccountRecord?> record(String phoneNumber) async =>
-      (await store.accounts()).where((item) => item.phoneNumber == phoneNumber).firstOrNull;
+  Future<ChaoxingAccountRecord?> record(String phoneNumber) async => (await store.accounts()).where((item) => item.phoneNumber == phoneNumber).firstOrNull;
 
   static const full = ChaoxingFailure(ChaoxingFailureCode.invalidInput, '最多保存 ${ChaoxingStore.accountLimit} 个学习通账号，请先删掉不用的');
 
@@ -91,20 +91,49 @@ class ChaoxingAccounts {
 
   ChaoxingHttp _http(ChaoxingCookieJar cookies) => _transport(cookies)..profile = profile;
 
+  Future<ChaoxingHttp> _identityHttp(
+    ChaoxingCookieJar cookies,
+    ChaoxingAccountRecord? stored, {
+    required bool other,
+    String? uniqueId,
+    String? deviceModel,
+  }) async {
+    final id = uniqueId?.isNotEmpty == true
+        ? uniqueId!
+        : stored?.uniqueId.isNotEmpty == true
+        ? stored!.uniqueId
+        : chaoxingUniqueId();
+    final model = deviceModel?.isNotEmpty == true
+        ? deviceModel!
+        : stored?.deviceModel.isNotEmpty == true
+        ? stored!.deviceModel
+        : await chaoxingAccountDeviceModel(device, profile.packageName, other: other);
+    final current = stored == null ? null : await store.updateDeviceIdentity(stored.phoneNumber, uniqueId: id, deviceModel: model);
+    return _http(cookies)
+      ..uniqueId = uniqueId?.isNotEmpty == true ? uniqueId! : current?.uniqueId ?? id
+      ..deviceModel = deviceModel?.isNotEmpty == true ? deviceModel! : current?.deviceModel ?? model;
+  }
+
+  // [人工决策-2026-12-01 21:45:28] 明确设备码冲突时保存新随机码，只重提一次；以后登录不再恢复冲突的 OAID 码。
+  Future<void> resetDeviceCode(ChaoxingClient client) async {
+    final record = await store.updateDeviceIdentity(client.phoneNumber, rejectedCode: client.deviceCode, replacementCode: chaoxingDeviceCode());
+    if (record == null) throw const ChaoxingFailure(ChaoxingFailureCode.cancelled, '账号已删除');
+    client.deviceCode = record.deviceCode;
+    client.account = client.account?.change(deviceCode: record.deviceCode);
+    campusLog('[Chaoxing] action=device_code_reset result=saved');
+  }
+
   // 本人账号：本机能取到 OAID 就用与学习通客户端一致的设备码；取不到时沿用这个账号原来的码，新账号才生成固定随机码。
   // 退出登录后再用密码登回来不换码（换了老师端会看到「更换了签到设备」），参考项目的随机码也是生成一次就存住。
-  Future<ChaoxingAccount> signIn({
-    required String phoneNumber,
-    required String password,
-  }) async {
+  Future<ChaoxingAccount> signIn({required String phoneNumber, required String password}) async {
     final existing = await record(phoneNumber.trim());
     if (existing != null && existing.isOtherUser) {
       throw const ChaoxingFailure(ChaoxingFailureCode.invalidInput, '该账号已作为代签账号导入，不能再作为本人登录');
     }
     await ensureRoomFor(phoneNumber);
-    final localCode = await chaoxingLocalDeviceCode(device);
+    final localCode = existing?.deviceCodeReset == true ? '' : await chaoxingLocalDeviceCode(device);
     final client = await ChaoxingClient.signIn(
-      http: _http(ChaoxingCookieJar()),
+      http: await _identityHttp(ChaoxingCookieJar(), existing, other: false),
       phoneNumber: phoneNumber,
       password: password,
       deviceCode: localCode.isNotEmpty ? localCode : (existing?.deviceCode ?? chaoxingDeviceCode()),
@@ -113,12 +142,7 @@ class ChaoxingAccounts {
     // 这个会话只用来登录与落库（页面随后按库里的记录另开会话），用完就关，以前每登录一次漏一个连接。
     try {
       _keepUnit(client, existing);
-      await _persist(
-        client,
-        isOtherUser: false,
-        existing: existing,
-        deviceCodeBound: localCode.isNotEmpty || (existing?.deviceCodeBound ?? false),
-      );
+      await _persist(client, isOtherUser: false, existing: existing, deviceCodeBound: localCode.isNotEmpty || (existing?.deviceCodeBound ?? false));
       return client.account!;
     } finally {
       client.close();
@@ -128,7 +152,7 @@ class ChaoxingAccounts {
   Future<ChaoxingClient?> clientFor(String phoneNumber) async {
     final stored = await record(phoneNumber);
     if (stored == null) return null;
-    final http = _http(ChaoxingCookieJar(session: await vault.readCookies(phoneNumber)));
+    final http = await _identityHttp(ChaoxingCookieJar(session: await vault.readCookies(phoneNumber)), stored, other: stored.isOtherUser);
     return ChaoxingClient(
       http: http,
       phoneNumber: phoneNumber,
@@ -187,7 +211,7 @@ class ChaoxingAccounts {
 
   // 补一次用户信息：clientId 与群聊密码都只在这里下发；clientId 记进库里，签人脸时要用。
   Future<void> refreshAccount(ChaoxingClient client) => run(client, () async {
-    client.account = await client.loadAccount();
+    client.account = (await client.loadAccount()).change(deviceCode: client.deviceCode);
     // 记录在响应之后再读：后台刷新期间用户可能切换了学校单位，按最新的记录恢复所选单位，
     // 别拿刷新前的快照把用户刚选的单位覆盖回去。
     final existing = await record(client.phoneNumber);
@@ -196,13 +220,8 @@ class ChaoxingAccounts {
     _keepUnit(client, existing);
     await vault.writeCookies(client.phoneNumber, client.http.cookies.session);
     final account = client.account!;
-    await store.putAccount(
-      existing.change(
-        fid: account.fid,
-        schoolName: account.schoolName,
-        clientId: account.clientId ?? existing.clientId,
-        units: account.units,
-      ),
+    await store.updateAccountDetails(
+      existing.change(fid: account.fid, schoolName: account.schoolName, clientId: account.clientId ?? existing.clientId, units: account.units),
     );
   });
 
@@ -218,7 +237,7 @@ class ChaoxingAccounts {
       rethrow;
     }
     final existing = await record(client.phoneNumber);
-    client.account = await client.loadAccount();
+    client.account = (await client.loadAccount()).change(deviceCode: client.deviceCode);
     _keepUnit(client, existing);
     await _persist(
       client,
@@ -239,7 +258,7 @@ class ChaoxingAccounts {
     client.applyUnit(unit.fid);
     await vault.writeCookies(client.phoneNumber, client.http.cookies.session);
     final existing = await record(client.phoneNumber);
-    if (existing != null) await store.putAccount(existing.change(fid: unit.fid, schoolName: unit.name));
+    if (existing != null) await store.updateAccountDetails(existing.change(fid: unit.fid, schoolName: unit.name));
   }
 
   // 导入别人的代签凭据：密文密码与对方设备码进安全存储，再登录一次拿真实的 uid/fid 与昵称。
@@ -251,7 +270,7 @@ class ChaoxingAccounts {
     }
     await ensureRoomFor(pack.phoneNumber);
     final client = ChaoxingClient(
-      http: _http(ChaoxingCookieJar()),
+      http: await _identityHttp(ChaoxingCookieJar(), existing, other: true, uniqueId: pack.uniqueId, deviceModel: pack.deviceModel),
       phoneNumber: pack.phoneNumber,
       encryptedPassword: pack.encryptedPassword,
       deviceCode: pack.deviceCode.isEmpty ? (existing?.deviceCode ?? chaoxingDeviceCode()) : pack.deviceCode,
@@ -259,13 +278,10 @@ class ChaoxingAccounts {
     );
     try {
       await client.login();
-      client.account = await client.loadAccount();
+      client.account = (await client.loadAccount()).change(deviceCode: client.deviceCode);
     } on ChaoxingFailure catch (error) {
       client.close();
-      throw ChaoxingFailure(
-        error.code == ChaoxingFailureCode.login ? ChaoxingFailureCode.login : error.code,
-        '这个账号登不上去，请让对方重新生成代签码',
-      );
+      throw ChaoxingFailure(error.code == ChaoxingFailureCode.login ? ChaoxingFailureCode.login : error.code, '这个账号登不上去，请让对方重新生成代签码');
     }
     _keepUnit(client, existing);
     await _persist(
@@ -273,7 +289,8 @@ class ChaoxingAccounts {
       isOtherUser: true,
       name: pack.name,
       existing: existing,
-      deviceCodeBound: pack.deviceCode.isNotEmpty || (existing?.deviceCodeBound ?? false),
+      deviceCodeBound: pack.deviceCode.isNotEmpty ? pack.deviceCodeBound : (existing?.deviceCodeBound ?? false),
+      deviceCodeReset: pack.deviceCode.isNotEmpty ? pack.deviceCodeReset : null,
     );
     for (final objectId in pack.faceObjectIds.reversed) {
       await store.putFaceImage(pack.phoneNumber, objectId);
@@ -320,6 +337,7 @@ class ChaoxingAccounts {
     required bool isOtherUser,
     required bool deviceCodeBound,
     String? name,
+    bool? deviceCodeReset,
     ChaoxingAccountRecord? existing,
   }) async {
     final account = client.account!;
@@ -339,6 +357,9 @@ class ChaoxingAccounts {
         clientId: account.clientId ?? '',
         units: account.units,
         deviceCodeBound: deviceCodeBound,
+        deviceCodeReset: deviceCodeReset ?? existing?.deviceCodeReset ?? false,
+        uniqueId: client.http.uniqueId,
+        deviceModel: client.http.deviceModel,
         // 重新登录、修复或再导入时备注名与手动排序照旧（以前会被清回默认）。
         label: existing?.label ?? '',
         sort: existing?.sort ?? 0,

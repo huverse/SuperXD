@@ -7,6 +7,8 @@ enum ChaoxingFailureCode {
   noPermission,
   expired,
   alreadySigned,
+  duplicateDevice,
+  faceConfirmation,
   wrongPosition,
   captchaRequired,
   faceRequired,
@@ -156,7 +158,13 @@ class ChaoxingActivity {
     required this.userStatus,
     required this.ext,
     this.endTime,
+    this.legacy = false,
+    this.chatId,
+    this.staticCode,
   });
+  final bool legacy;
+  final String? chatId;
+  final String? staticCode;
   final int activeId;
   final int courseId;
   final int classId;
@@ -192,6 +200,9 @@ class ChaoxingActivity {
     userStatus: userStatus,
     ext: ext,
     endTime: endTime,
+    legacy: legacy,
+    chatId: chatId,
+    staticCode: staticCode,
   );
 
   // [人工决策-2026-10-06 23:16:39] 活动名与签到类型名相同时只显示一个：真实数据里活动名常常
@@ -210,14 +221,7 @@ int chaoxingNewestFirst(ChaoxingActivity first, ChaoxingActivity second) {
 }
 
 class ChaoxingCourse {
-  const ChaoxingCourse({
-    required this.courseId,
-    required this.classId,
-    required this.name,
-    this.teacher = '',
-    this.cover = '',
-    this.schools = '',
-  });
+  const ChaoxingCourse({required this.courseId, required this.classId, required this.name, this.teacher = '', this.cover = '', this.schools = ''});
   final int courseId;
   final int classId;
   final String name;

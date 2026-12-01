@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_models.dart';
+import 'package:superxd/toolbox/chaoxing/chaoxing_crypto.dart';
 
 // 学习通 Android 客户端的 User-Agent，接口按这个身份分发响应。
 const chaoxingUserAgent =
@@ -24,12 +25,7 @@ class ChaoxingClientProfile {
   final String userAgent;
   final String packageName;
 
-  static const chaoxing = ChaoxingClientProfile(
-    id: 'chaoxing',
-    label: '学习通',
-    userAgent: chaoxingUserAgent,
-    packageName: 'com.chaoxing.mobile',
-  );
+  static const chaoxing = ChaoxingClientProfile(id: 'chaoxing', label: '学习通', userAgent: chaoxingUserAgent, packageName: 'com.chaoxing.mobile');
 
   static const xuezaixidian = ChaoxingClientProfile(
     id: 'xuezaixidian',
@@ -41,6 +37,18 @@ class ChaoxingClientProfile {
         '(@Kalimdor)_f8777230ca1e45b2831ec7e36a9da1ea',
     packageName: 'com.chaoxing.mobile.xuezaixidian',
   );
+
+  String forDevice(String uniqueId, String model) {
+    if (uniqueId.isEmpty || model.isEmpty) return userAgent;
+    if (id == customId) {
+      return userAgent.replaceAll(RegExp(r'\(device:[^)]*\)'), '(device:$model)').replaceAllMapped(
+        RegExp(r'(Android [^;)]*;\s*)[^;)]+?(\s+Build/)'), (match) => '${match[1]}$model${match[2]}');
+    }
+    final product = id == xuezaixidian.id ? '1000149_6.3.7_android_phone_6005_249' : '3_6.7.5_android_phone_10941_314';
+    final core = '(device:$model) Language/zh_CN $packageName/ChaoXingStudy_$product (@Kalimdor)_$uniqueId';
+    final signature = chaoxingMd5('(schild:${r'ipL$TkeiEmfy1gTXb2XHrdLN0a@7c^vu'}) $core');
+    return 'Dalvik/2.1.0 (Linux; U; Android 12; $model) (schild:$signature) $core';
+  }
 
   static const presets = [chaoxing, xuezaixidian];
   static const customId = 'custom';
@@ -82,6 +90,7 @@ class ChaoxingCookieJar {
   Map<String, String> get session => Map.unmodifiable(_chaoxing);
 
   void restore(Map<String, String> session) {
+    _hosts.clear();
     _chaoxing
       ..clear()
       ..addAll(session);
@@ -91,24 +100,35 @@ class ChaoxingCookieJar {
 
   void set(String name, String value) => _chaoxing[name] = value;
 
+  static bool _isChaoxing(String host) => host == 'chaoxing.com' || host.endsWith('.chaoxing.com');
+  static String _host(Uri url) => url.host == 'data-xxt.aichaoxing.com' ? 'mobilelearn.chaoxing.com' : url.host;
+
   void save(Uri url, Map<String, String> cookies) {
     if (cookies.isEmpty) return;
-    if (url.host.endsWith('chaoxing.com')) {
-      if (url.path == '/fanyalogin') {
-        _chaoxing
-          ..clear()
-          ..addAll(cookies);
-      } else if (url.path == '/apis/login/userLogin4Uname.do') {
-        _chaoxing.addAll(cookies);
+    final host = _host(url);
+    if (_isChaoxing(host) && url.path == '/fanyalogin') {
+      _chaoxing
+        ..clear()
+        ..addAll(cookies);
+      _hosts.removeWhere((host, _) => _isChaoxing(host));
+    } else if (_isChaoxing(host) && url.path == '/apis/login/userLogin4Uname.do') {
+      _chaoxing.addAll(cookies);
+    } else {
+      // 每个账号最多保留少量站点和 Cookie，避免外部回复令内存无限增长。
+      if (!_hosts.containsKey(host) && _hosts.length >= 32) _hosts.remove(_hosts.keys.first);
+      final saved = _hosts.putIfAbsent(host, () => {});
+      saved.addAll(cookies);
+      while (saved.length > 64) {
+        saved.remove(saved.keys.first);
       }
-      return;
     }
-    _hosts[url.host] = Map.of(cookies);
+    while (_chaoxing.length > 64) { _chaoxing.remove(_chaoxing.keys.first); }
   }
 
-  Map<String, String> load(Uri url) => url.host.endsWith('chaoxing.com')
-      ? Map.of(_chaoxing)
-      : Map.of(_hosts[url.host] ?? const {});
+  Map<String, String> load(Uri url) {
+    final host = _host(url);
+    return {if (_isChaoxing(host)) ..._chaoxing, ...?_hosts[host]};
+  }
 
   static Map<String, String> parseSetCookie(List<String> headers) {
     final cookies = <String, String>{};
@@ -128,20 +148,23 @@ class ChaoxingHttp {
     ChaoxingCookieJar? cookies,
     this.timeout = const Duration(seconds: 15),
     this.profile = ChaoxingClientProfile.chaoxing,
+    this.routeSignRequests = true,
   }) : _http = CampusHttp('chaoxing', client: client),
        cookies = cookies ?? ChaoxingCookieJar();
 
   static const payloadLimit = 1024 * 1024;
 
   final CampusHttp _http;
+  final bool routeSignRequests;
+  String uniqueId = '';
+  String deviceModel = '';
   final ChaoxingCookieJar cookies;
   final Duration timeout;
 
   // 模拟的客户端在设置里可换，换了之后已开着的会话也跟着换。
   ChaoxingClientProfile profile;
 
-  Future<ChaoxingResponse> get(Uri uri, {Duration? timeout, Map<String, String>? headers}) =>
-      _send('GET', uri, headers: headers, timeout: timeout);
+  Future<ChaoxingResponse> get(Uri uri, {Duration? timeout, Map<String, String>? headers}) => _send('GET', uri, headers: headers, timeout: timeout);
 
   // payloadLimit 放宽响应上限：人脸照片原图预览这类大文件不受默认 1MB 约束。
   Future<Uint8List> getBytes(Uri uri, {Duration? timeout, int? payloadLimit}) async =>
@@ -186,14 +209,15 @@ class ChaoxingHttp {
     final loaded = cookies.load(uri);
     final limit = payloadLimit ?? ChaoxingHttp.payloadLimit;
     try {
-      final response = await _http.send(
+      Future<http.Response> send(Uri destination, Duration remaining, {bool routed = false}) => _http.send(
         method,
-        uri,
-        timeout: timeout ?? this.timeout,
+        destination,
+        timeout: remaining,
         limit: limit,
         headers: {
           if (body != null && contentType != null) 'Content-Type': contentType,
-          'User-Agent': profile.userAgent,
+          'User-Agent': profile.forDevice(uniqueId, deviceModel),
+          if (routed) 'Host': 'mobilelearn.chaoxing.com',
           'Accept': '*/*',
           ...?headers,
           if (loaded.isNotEmpty) 'Cookie': loaded.entries.map((entry) => '${entry.key}=${entry.value}').join('; '),
@@ -201,15 +225,36 @@ class ChaoxingHttp {
         body: body,
         multipart: multipart,
       );
-      cookies.save(uri, ChaoxingCookieJar.parseSetCookie(response.headersSplitValues['set-cookie'] ?? const []));
-      if (response.statusCode >= 400) {
-        campusLog('[Chaoxing] action=http errorType=status path=${uri.path} status=${response.statusCode}');
-        if (forbiddenExpired && response.statusCode == 403) {
+      // [人工决策-2026-12-01 21:45:28] 同步新线路，保留原 Host/Cookie/Referer；总超时不翻倍。
+      // 提交结果未知时绝不重发：只有只读 GET 的网络失败、或明确 404 才回原站一次。
+      final budget = timeout ?? this.timeout;
+      final watch = Stopwatch()..start();
+      final routed = routeSignRequests && uri.host == 'mobilelearn.chaoxing.com';
+      var fallback = false;
+      http.Response? response;
+      try {
+        response = await send(routed ? uri.replace(host: 'data-xxt.aichaoxing.com') : uri, budget, routed: routed);
+        fallback = routed && response.statusCode == 404;
+      } catch (error) {
+        final readOnly = method == 'GET' && !uri.path.endsWith('/stuSignajax');
+        fallback = routed && readOnly && (error is SocketException || error is http.ClientException || error is TlsException || error is TimeoutException);
+        if (!fallback) rethrow;
+      }
+      if (fallback) {
+        final remaining = budget - watch.elapsed;
+        if (remaining <= Duration.zero) throw TimeoutException('request deadline');
+        response = await send(uri, remaining);
+      }
+      final received = response!;
+      cookies.save(uri, ChaoxingCookieJar.parseSetCookie(received.headersSplitValues['set-cookie'] ?? const []));
+      if (received.statusCode >= 400) {
+        campusLog('[Chaoxing] action=http errorType=status path=${uri.path} status=${received.statusCode}');
+        if (forbiddenExpired && received.statusCode == 403) {
           throw const ChaoxingFailure(ChaoxingFailureCode.sessionExpired, chaoxingSessionExpiredMessage);
         }
-        throw ChaoxingFailure(ChaoxingFailureCode.server, '学习通返回错误码 ${response.statusCode}');
+        throw ChaoxingFailure(ChaoxingFailureCode.server, '学习通返回错误码 ${received.statusCode}');
       }
-      return ChaoxingResponse(response.statusCode, response.bodyBytes);
+      return ChaoxingResponse(received.statusCode, received.bodyBytes);
     } on ChaoxingFailure {
       rethrow;
     } on CampusHttpTooLarge {
@@ -240,9 +285,8 @@ class ChaoxingHttp {
 }
 
 // 表单体按标准表单编码：登录的密文里有 + 与 =，签到活动的 ext 是 JSON，都要编码后再拼。
-String chaoxingFormBody(Map<String, String> fields) => fields.entries
-    .map((entry) => '${Uri.encodeQueryComponent(entry.key)}=${Uri.encodeQueryComponent(entry.value)}')
-    .join('&');
+String chaoxingFormBody(Map<String, String> fields) =>
+    fields.entries.map((entry) => '${Uri.encodeQueryComponent(entry.key)}=${Uri.encodeQueryComponent(entry.value)}').join('&');
 
 // 学习通改版时最先坏在这里：认不出的格式记一行（只记类型与长度，不记响应内容），排障能定位到哪类接口变了。
 Map<String, Object?> chaoxingJson(String body) {
@@ -263,16 +307,16 @@ Map<String, Object?> chaoxingData(String body) {
   final data = json['data'];
   if (data is Map) return data.cast<String, Object?>();
   final result = json['result'];
-  campusLog('[Chaoxing] action=json errorType=no_data type=${data.runtimeType} result=${result is num ? result : result.runtimeType} keys=${(json.keys.toList()..sort()).take(12).join(',')}');
+  campusLog(
+    '[Chaoxing] action=json errorType=no_data type=${data.runtimeType} result=${result is num ? result : result.runtimeType} keys=${(json.keys.toList()..sort()).take(12).join(',')}',
+  );
   throw const ChaoxingFailure(ChaoxingFailureCode.invalidResponse, _unknownFormat);
 }
 
 const _unknownFormat = '学习通返回了未知格式';
 
-int chaoxingInt(Object? value, {int fallback = 0}) =>
-    value is num ? value.toInt() : int.tryParse('$value') ?? fallback;
+int chaoxingInt(Object? value, {int fallback = 0}) => value is num ? value.toInt() : int.tryParse('$value') ?? fallback;
 
 double? chaoxingDouble(Object? value) => value is num ? value.toDouble() : double.tryParse('${value ?? ''}');
 
-String chaoxingString(Object? value, {String fallback = ''}) =>
-    value == null ? fallback : '$value';
+String chaoxingString(Object? value, {String fallback = ''}) => value == null ? fallback : '$value';
