@@ -60,7 +60,7 @@ dependencies:
   image_picker: ^1.2.4
   image_picker_android: ^0.8.13+23
   image_picker_platform_interface: ^2.11.2
-  flutter_local_notifications: ^22.3.1
+  flutter_local_notifications: ^23.0.4
   cryptography: ^2.9.0
   pretty_qr_code: ^3.6.0
   barcode_widget: ^2.0.4
