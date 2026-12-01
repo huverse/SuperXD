@@ -10,6 +10,7 @@ import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_refresh.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
@@ -1031,7 +1032,7 @@ void main() {
       await tester.tap(find.text('开始取水')); await _settleWater(tester);
       expect(find.text('返回首页'), findsNothing);
       await tester.pump(const Duration(seconds: 6)); await _settleWater(tester);
-      expect(find.text('常温水已开启'), findsOneWidget, reason: '结果在操作处保留，不随提示条计时消失');
+      expect(find.byKey(const ValueKey('water-opened')), findsNothing, reason: '成功提示最多保留四秒');
       await tester.tap(find.byTooltip('返回').last); await _settle(tester);
       expect(find.text('胖乖首页'), findsOneWidget);
       expect(find.byType(PangguaiWaterPage), findsNothing);
@@ -1040,6 +1041,35 @@ void main() {
       expect(kit.fake.requests, hasLength(count));
       expect(kit.fake.paths().where((p) => p == '/distributor/unlock'), hasLength(1));
       await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('饮水机：成功提示四秒消失；提前查到结束或切水种立即收起，新开启重新计时', (tester) async {
+      await tester.runAsync(kit.signIn);
+      await show(tester, PangguaiWaterPage(service: kit.service, phone: _phone, hash: _hash));
+      await tester.tap(find.text('开始取水')); await _settleWater(tester);
+      expect(find.text('常温水已开启'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 3)); await _settleWater(tester);
+      expect(find.text('常温水已开启'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 1)); await _settleWater(tester);
+      expect(find.byKey(const ValueKey('water-opened')), findsNothing);
+      kit.fake.waterState = 5;
+      unawaited((tester.widget<CustomScrollView>(find.byType(CustomScrollView)).slivers.first as CampusRefreshControl).onRefresh());
+      await _settleWater(tester);
+      await tester.tap(find.text('开始取水')); await _settleWater(tester);
+      expect(find.text('常温水已开启'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 1));
+      unawaited((tester.widget<CustomScrollView>(find.byType(CustomScrollView)).slivers.first as CampusRefreshControl).onRefresh());
+      await _settleWater(tester);
+      expect(find.byKey(const ValueKey('water-opened')), findsNothing, reason: '已确认结束，即使没满四秒也撤掉');
+      await tester.tap(find.text('开始取水')); await _settleWater(tester);
+      expect(find.text('常温水已开启'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('4063'))); await tester.pump();
+      expect(find.byKey(const ValueKey('water-opened')), findsNothing, reason: '换水种不留旧成功提示');
+      await tester.tap(find.text('开始取水')); await _settleWater(tester);
+      expect(find.text('开水已开启'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 5));
+      expect(tester.takeException(), isNull, reason: '离开后取消提示计时');
     });
 
     testWidgets('饮水机：选择区的可用性自动更新，失效选择不变成开水，恢复后可继续取', (tester) async {

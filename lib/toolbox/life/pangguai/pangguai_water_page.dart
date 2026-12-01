@@ -24,7 +24,8 @@ import 'package:superxd/toolbox/life/pangguai/pangguai_service.dart';
 // [人工决策-2026-12-01 13:12:02] 用户反馈提前点「好了」会丢掉取水状态、可用性不自动恢复，要求去掉手动结束、自动查询。
 // 页面可见时单链路每 4 秒查状态/水种；每次打开、回前台、手动刷新或锁机最多查 10 分钟/150 轮，失败停止并给刷新。
 // [人工决策-2026-12-01 13:38:31] 用户纠正多人共用场景：开启成功只提示，保留选择区、可返回；每轮更新所有水种，不让一条水路挡住其他水种。
-// [人工决策-2026-12-01 13:53:57] 用户实测确认多人方案，要求去掉「返回首页」按钮、成功提示更醒目；改为操作处常驻结果块，顶栏照常返回。
+// [人工决策-2026-12-01 13:53:57] 用户实测确认多人方案，要求去掉「返回首页」按钮、成功提示更醒目；改为操作处结果块，顶栏照常返回。
+// [人工决策-2026-12-01 14:10:42] 用户纠正常驻提示：只短暂反馈，不能用完仍写已开启；最多4秒，结束/可用/换水种/再次操作即提前收起。
 // 只暂存刚开启但尚未在扫描快照里体现的水种，下一次查到占用便交回扫描状态；编号可用时核对旧空闲快照，缺编号以最新扫描可用性为准。
 // 结束不等于扣了费，过一会儿重读余额与用水记录（订单与余额都会晚一点才出来，一次查不到别急着再锁）。
 // 余额不够时「充值」：选档后跳支付宝小程序（同官方网页），回来重读余额；余额涨了也不当成这一笔到账的凭据。
@@ -49,6 +50,8 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
   // 只在本页保存，最多每种水一条；首次新扫描确认后删除，不用于宣称停止或扣费。
   final _opening = <String, ({PangguaiWater water, PangguaiWaterChoice choice, String? workingId})>{};
   String? _openedName;
+  String? _openedChoiceId;
+  Timer? _openedHint;
   var _polls = 0;
   Timer? _poll;
   Future<void>? _refreshing;
@@ -74,6 +77,7 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
+    _openedHint?.cancel();
     widget.onClose?.call();
     super.dispose();
   }
@@ -86,6 +90,7 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
     _visible = visible;
     if (!visible) {
       _poll?.cancel();
+      _clearOpenedHint();
     } else if (_foreground) {
       WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted && _active) unawaited(_load()); });
     }
@@ -96,6 +101,7 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
     _foreground = state == AppLifecycleState.resumed;
     if (!_foreground) {
       _poll?.cancel();
+      setState(_clearOpenedHint);
     } else if (_visible) {
       unawaited(_load());
     }
@@ -142,6 +148,12 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
     if (!water.cards.any((card) => card.areaId == _areaId)) _areaId = water.cards.firstOrNull?.areaId;
   }
 
+  void _clearOpenedHint() {
+    _openedHint?.cancel();
+    _openedName = null;
+    _openedChoiceId = null;
+  }
+
   Future<void> _refreshCycle({required bool records}) async {
     try {
       if (!_active) return;
@@ -155,6 +167,11 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
         _recordsIn = 3;
       }
       setState(() {
+        if (_openedChoiceId case final id?) {
+          final wasBusy = _water?.choices.any((choice) => choice.id == id && !choice.available) ?? false;
+          final ready = water.choices.any((choice) => choice.id == id && choice.available);
+          if (wasBusy && ready) _clearOpenedHint();
+        }
         _applyWater(water);
         _error = null;
       });
@@ -163,12 +180,20 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
         final run = _opening[id]!;
         final choice = water.choices.where((choice) => choice.id == id).firstOrNull;
         if (choice == null || !choice.available || run.workingId == null) {
-          setState(() => _opening.remove(id));
+          setState(() {
+            _opening.remove(id);
+            if (_openedChoiceId == id && (choice == null || (choice.available && run.workingId == null))) _clearOpenedHint();
+          });
           continue;
         }
         final state = await widget.service.run(widget.phone, (token) => widget.service.client.waterStatus(token, run.water, run.choice, run.workingId!));
         if (!_active) return;
-        if (state == 3 || state == 5) setState(() => _opening.remove(id));
+        if (state == 3 || state == 5) {
+          setState(() {
+            _opening.remove(id);
+            if (_openedChoiceId == id) _clearOpenedHint();
+          });
+        }
       }
       if (_recordReads > 0) _recordsIn--;
       if (records || (_recordReads > 0 && _recordsIn <= 0)) {
@@ -198,7 +223,7 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
     _poll?.cancel();
     setState(() {
       _locking = true;
-      _openedName = null;
+      _clearOpenedHint();
       _actionError = null;
       _unsure = false;
     });
@@ -210,11 +235,15 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
       setState(() {
         _opening[run.choice.id] = run;
         _openedName = run.choice.name;
+        _openedChoiceId = run.choice.id;
         _water = run.water;
         _error = null;
         _recordReads = 3;
         _recordsIn = 2;
         _beginWatch();
+      });
+      _openedHint = Timer(const Duration(seconds: 4), () {
+        if (mounted) setState(_clearOpenedHint);
       });
 
     } on PangguaiException catch (error) {
@@ -413,7 +442,7 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
                   label: _opening.containsKey(choice.id) ? '${choice.name} 已开启' : choice.available ? '${choice.name} ¥${lifeYuan(choice.rate)}/升' : '${choice.name} 暂不可用',
                   selected: choice.id == _choiceId,
                   unavailable: !_available(choice),
-                  onSelected: _locking ? null : (_) => setState(() => _choiceId = choice.id),
+                  onSelected: _locking ? null : (_) => setState(() { _choiceId = choice.id; _clearOpenedHint(); }),
                 ),
             ],
           ),
