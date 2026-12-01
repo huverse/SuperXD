@@ -143,7 +143,10 @@ class ChaoxingController extends ChangeNotifier {
 
   List<ChaoxingAccountTag> tagsOf(ChaoxingAccountRecord record) {
     final ids = accountTags[record.phoneNumber] ?? const <int>{};
-    return [for (final tag in tags) if (ids.contains(tag.id)) tag];
+    return [
+      for (final tag in tags)
+        if (ids.contains(tag.id)) tag,
+    ];
   }
 
   bool hasTag(ChaoxingAccountRecord record, ChaoxingAccountTag tag) => accountTags[record.phoneNumber]?.contains(tag.id) ?? false;
@@ -374,7 +377,9 @@ class ChaoxingController extends ChangeNotifier {
 
   Future<ChaoxingActiveInfo> activeInfo(ChaoxingActivity activity) async {
     final client = _requireClient();
-    return accounts.run(client, () => chaoxingActiveInfo(client, activity.activeId));
+    return activity.legacy
+        ? accounts.run(client, () => chaoxingLegacyInfo(client, activity))
+        : accounts.run(client, () => chaoxingActiveInfo(client, activity.activeId));
   }
 
   // 给签到对象开会话：当前账号直接用，其余账号按需打开并留着，整页关掉时一起关。
@@ -407,6 +412,7 @@ class ChaoxingController extends ChangeNotifier {
       clientOf: clientOf,
       currentPhone: () => current?.phoneNumber,
       run: accounts.run,
+      resetDeviceCode: accounts.resetDeviceCode,
       faceImages: accounts.store.faceImages,
       markFaceImageUsed: (phoneNumber, objectId, {required failed}) => accounts.store.markFaceImageUsed(phoneNumber, objectId, failed: failed),
     ),
@@ -442,7 +448,10 @@ class ChaoxingController extends ChangeNotifier {
   void _markSigned(String phoneNumber, ChaoxingActivity activity) {
     _signedHere.putIfAbsent(phoneNumber, () => {}).add(activity.activeId);
     if (phoneNumber != current?.phoneNumber) return;
-    lessonActivities = [for (final item in lessonActivities) if (item.activeId != activity.activeId) item];
+    lessonActivities = [
+      for (final item in lessonActivities)
+        if (item.activeId != activity.activeId) item,
+    ];
     _notify();
   }
 
@@ -463,8 +472,7 @@ class ChaoxingController extends ChangeNotifier {
   }
 
   // 开签前预检人脸照片（选了的→本机存的→学习通里的），缺的现在就报。
-  Future<void> prepareFace(ChaoxingSignTarget target, ChaoxingActivity activity, ChaoxingActiveInfo info) =>
-      signFlow.prepareFace(target, activity, info);
+  Future<void> prepareFace(ChaoxingSignTarget target, ChaoxingActivity activity, ChaoxingActiveInfo info) => signFlow.prepareFace(target, activity, info);
 
   // 从主签到跳到它关联的签退活动（或反过来）：详情里拿类型与时间重组一个活动。
   Future<ChaoxingActivity> relatedActivity(ChaoxingActivity current, int activeId) async {
@@ -499,7 +507,7 @@ class ChaoxingController extends ChangeNotifier {
     }
     final client = _requireClient();
     final info = await accounts.run(client, () => chaoxingActiveInfo(client, activeId));
-    final signType = info.signType;
+    final signType = code.isStatic ? ChaoxingSignType.qrCode : info.signType;
     if (signType == null) {
       throw const ChaoxingFailure(ChaoxingFailureCode.unsupported, chaoxingUnsupportedTypeMessage);
     }
@@ -517,6 +525,7 @@ class ChaoxingController extends ChangeNotifier {
       status: _statusOf(info.endTime),
       userStatus: 0,
       ext: '',
+      staticCode: code.isStatic ? code.code : null,
     );
   }
 
@@ -531,15 +540,15 @@ class ChaoxingController extends ChangeNotifier {
     }
   }
 
-  Future<ChaoxingCaptchaPuzzle> captchaPuzzle(ChaoxingClient client, ChaoxingActivity activity) =>
-      accounts.run(client, () => chaoxingCaptchaPuzzle(client, referer: chaoxingPreSignRequestUri(activity: activity, account: client.account!)));
+  Future<ChaoxingCaptchaPuzzle> captchaPuzzle(ChaoxingClient client, ChaoxingActivity activity) => accounts.run(
+    client,
+    () => chaoxingCaptchaPuzzle(
+      client,
+      referer: chaoxingPreSignRequestUri(activity: activity, account: client.account!),
+    ),
+  );
 
-  Future<ChaoxingCaptchaAnswer> solveCaptcha(
-    ChaoxingClient client,
-    ChaoxingActivity activity,
-    ChaoxingCaptchaPuzzle puzzle,
-    double position,
-  ) => accounts.run(
+  Future<ChaoxingCaptchaAnswer> solveCaptcha(ChaoxingClient client, ChaoxingActivity activity, ChaoxingCaptchaPuzzle puzzle, double position) => accounts.run(
     client,
     () => chaoxingCaptchaVerify(
       client,
@@ -554,7 +563,13 @@ class ChaoxingController extends ChangeNotifier {
   // 签到码与手势码在开签之前用当前账号校验一次。
   Future<bool> checkSignCode(ChaoxingActivity activity, String signCode) async {
     final client = _requireClient();
+    if (activity.legacy) return true;
     return accounts.run(client, () => chaoxingCheckSignCode(client, activeId: activity.activeId, signCode: signCode));
+  }
+
+  Future<String> gestureCode(ChaoxingActivity activity) {
+    final client = _requireClient();
+    return accounts.run(client, () => chaoxingGestureCode(client, activity.activeId));
   }
 
   // 群聊列表：换环信令牌、列出加入的群（一次请求，最多 chaoxingImGroupLimit 个），连同这个账号置顶的群；不拉消息。
@@ -588,11 +603,32 @@ class ChaoxingController extends ChangeNotifier {
     for (final item in found) {
       var signType = chaoxingSignTypeOfAtypeName(item.atypeName);
       ChaoxingActiveInfo? info;
-      if (signType == null) {
+      if (item.legacy || signType == null) {
         // 群附件里的类型名认不出来时要去详情里问；单条问不到就跳过这一条，不能让整页失败
         // （与 _loadActivities 一个口径：个别活动读不到不影响其余）。
         try {
-          final detail = await accounts.run(client, () => chaoxingActiveInfo(client, item.activeId));
+          final detail = await accounts.run(
+            client,
+            () => item.legacy
+                ? chaoxingLegacyInfo(
+                    client,
+                    ChaoxingActivity(
+                      activeId: item.activeId,
+                      courseId: item.courseId,
+                      classId: item.classId,
+                      title: item.title,
+                      subtitle: item.groupName,
+                      signType: signType ?? ChaoxingSignType.unknown,
+                      startTime: item.startTime,
+                      status: 1,
+                      userStatus: 0,
+                      ext: '',
+                      legacy: true,
+                      chatId: item.chatId,
+                    ),
+                  )
+                : chaoxingActiveInfo(client, item.activeId),
+          );
           info = detail;
           signType = detail.signType;
         } catch (failure, stack) {
@@ -607,6 +643,8 @@ class ChaoxingController extends ChangeNotifier {
       activities.add(
         ChaoxingActivity(
           activeId: item.activeId,
+          legacy: item.legacy,
+          chatId: item.chatId,
           courseId: item.courseId,
           classId: item.classId,
           title: item.title.isEmpty ? resolved.label : item.title,
@@ -634,7 +672,8 @@ class ChaoxingController extends ChangeNotifier {
     final keyword = query.trim().toLowerCase();
     final grouped = <String, List<ChaoxingCourse>>{};
     for (final course in courses) {
-      final matched = keyword.isEmpty ||
+      final matched =
+          keyword.isEmpty ||
           course.name.toLowerCase().contains(keyword) ||
           course.teacher.toLowerCase().contains(keyword) ||
           course.schools.toLowerCase().contains(keyword);
@@ -642,11 +681,7 @@ class ChaoxingController extends ChangeNotifier {
     }
     final groups = [
       for (final entry in grouped.entries)
-        ChaoxingCourseGroup(
-          name: entry.key,
-          courses: entry.value,
-          pinned: entry.value.any((course) => pinnedClassIds.contains(course.classId)),
-        ),
+        ChaoxingCourseGroup(name: entry.key, courses: entry.value, pinned: entry.value.any((course) => pinnedClassIds.contains(course.classId))),
     ];
     return [...groups.where((group) => group.pinned), ...groups.where((group) => !group.pinned)];
   }
@@ -692,6 +727,8 @@ class ChaoxingController extends ChangeNotifier {
     final record = await delegate.importTicket(raw, accountCount: accountList.length);
     _dropClient(record.phoneNumber);
     accountList = await accounts.list();
+    // 再导入当前代签账号后立即换会话，否则仍用内存里的旧设备码与旧设备信息。
+    if (current?.phoneNumber == record.phoneNumber) await _open(record);
     _notify();
     return record;
   }
@@ -801,8 +838,7 @@ class ChaoxingController extends ChangeNotifier {
   // 只存本机、不算收藏，清除数据随库删。
   Future<ChaoxingLocation?> signedLocation(ChaoxingActivity activity) => accounts.store.signedLocation(activity.classId);
 
-  Future<void> rememberSignedLocation(ChaoxingActivity activity, ChaoxingLocation location) =>
-      accounts.store.putSignedLocation(activity.classId, location);
+  Future<void> rememberSignedLocation(ChaoxingActivity activity, ChaoxingLocation location) => accounts.store.putSignedLocation(activity.classId, location);
 
   // 离这个位置 withinMeters 米内已有的收藏（签完提示收藏时用它判断「附近已经收藏过了」，对齐参考项目）。
   ChaoxingSavedLocation? nearbyLocation(ChaoxingLocation location, {double withinMeters = 500}) {
@@ -913,8 +949,14 @@ class ChaoxingController extends ChangeNotifier {
       final loaded = await _fetchActivities(client, record);
       if (!latest()) return;
       courses = loaded.courses;
-      activities = [for (final activity in loaded.collected) if (activity.ongoing) activity];
-      pastActivities = [for (final activity in loaded.collected) if (!activity.ongoing) activity];
+      activities = [
+        for (final activity in loaded.collected)
+          if (activity.ongoing) activity,
+      ];
+      pastActivities = [
+        for (final activity in loaded.collected)
+          if (!activity.ongoing) activity,
+      ];
       lessonActivities = loaded.lessons.activities;
       lessonPlan = loaded.lessons.plan;
       _lessonCourses = loaded.lessons.courses;
@@ -968,11 +1010,7 @@ class ChaoxingController extends ChangeNotifier {
     // 两组分开展示、不混排；往期的活动照样能签（签到页提示可能记为迟到），签到前检查判定已截止/已签到时
     // 还可以强制签到。取代 2026-10-06 23:24:35「往期只读、按截止时间分组」的决定。
     collected.sort(chaoxingNewestFirst);
-    return (
-      courses: loadedCourses,
-      collected: collected,
-      lessons: await _inferFromLessons(client, record, loadedCourses, collected),
-    );
+    return (courses: loadedCourses, collected: collected, lessons: await _inferFromLessons(client, record, loadedCourses, collected));
   }
 
   // 课表推断只是提示，读不到课表不影响主列表（记日志即可）。今天的课落到的班级一并交回，给之后的轮询与签完后的重算用。
@@ -1018,14 +1056,23 @@ class ChaoxingController extends ChangeNotifier {
       );
     }
     final problems = <ChaoxingLessonSource, String>{};
-    for (final source in [lessonSource, for (final source in ChaoxingLessonSource.values) if (source != lessonSource) source]) {
+    for (final source in [
+      lessonSource,
+      for (final source in ChaoxingLessonSource.values)
+        if (source != lessonSource) source,
+    ]) {
       final read = switch (source) {
         ChaoxingLessonSource.app => await _appSlots(),
         ChaoxingLessonSource.chaoxing => await _chaoxingSlots(client, record, now),
       };
       final problem = read.problem;
       if (problem == null) {
-        return ChaoxingLessonPlan(used: source, slots: read.slots, appProblem: problems[ChaoxingLessonSource.app], chaoxingProblem: problems[ChaoxingLessonSource.chaoxing]);
+        return ChaoxingLessonPlan(
+          used: source,
+          slots: read.slots,
+          appProblem: problems[ChaoxingLessonSource.app],
+          chaoxingProblem: problems[ChaoxingLessonSource.chaoxing],
+        );
       }
       problems[source] = problem;
     }
@@ -1095,18 +1142,20 @@ class ChaoxingController extends ChangeNotifier {
       if (_disposed || !latest() || lessonActivities.isNotEmpty || !DateTime.now().isBefore(deadline)) return;
       if (_currentLessonCourses(DateTime.now().toUtc()).isEmpty) return;
       _lessonPoll = Timer(lessonPollInterval, () {
-        _pollLessons(client).then((found) {
-          if (_disposed || !latest()) return;
-          if (found.isEmpty) {
-            schedule();
-            return;
-          }
-          campusLog('[Chaoxing] action=lessons_poll result=found count=${found.length}');
-          lessonActivities = found;
-          _notify();
-        }).catchError((Object error, StackTrace stack) {
-          campusLog('[Chaoxing] action=lessons_poll errorType=${error.runtimeType}\n$stack');
-        });
+        _pollLessons(client)
+            .then((found) {
+              if (_disposed || !latest()) return;
+              if (found.isEmpty) {
+                schedule();
+                return;
+              }
+              campusLog('[Chaoxing] action=lessons_poll result=found count=${found.length}');
+              lessonActivities = found;
+              _notify();
+            })
+            .catchError((Object error, StackTrace stack) {
+              campusLog('[Chaoxing] action=lessons_poll errorType=${error.runtimeType}\n$stack');
+            });
       });
     }
 
@@ -1136,8 +1185,7 @@ class ChaoxingController extends ChangeNotifier {
   // 群聊与签退跳转拼出来的活动没有列表 status，按截止时间补：没截止的当进行中。
   int _statusOf(DateTime? endTime) => endTime == null || DateTime.now().toUtc().isBefore(endTime) ? 1 : 2;
 
-  ChaoxingClient _requireClient() =>
-      _client ?? (throw const ChaoxingFailure(ChaoxingFailureCode.sessionExpired, chaoxingSessionExpiredMessage));
+  ChaoxingClient _requireClient() => _client ?? (throw const ChaoxingFailure(ChaoxingFailureCode.sessionExpired, chaoxingSessionExpiredMessage));
 
   void _dropClient(String phoneNumber) => _clients.remove(phoneNumber)?.close();
 
@@ -1183,4 +1231,3 @@ typedef _LessonInference = ({ChaoxingLessonPlan? plan, List<({ChaoxingCourse cou
 
 // 一份课表今天的课；用不了时 problem 是写给用户看的原因。
 typedef _LessonSlots = ({List<ChaoxingLessonSlot> slots, String? problem});
-

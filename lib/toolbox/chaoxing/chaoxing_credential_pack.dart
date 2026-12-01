@@ -8,10 +8,10 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_models.dart';
 
 // 代签凭据包：把「手机号 + 学习通密文密码 + 昵称 + 设备码 + 人脸照片」打成一个包，交给信得过的人。
 // 包体用一次性随机密钥做 AES-256-GCM 加密：密钥不进服务器，也不跟密文放在一起（二维码里才有一份）。
-// 设备码跟着一起走，是为了让对方签到时用同一个设备号，避免学习通提示「更换了签到设备」（只带真实设备码，固定随机码时为空）；
+// 设备码跟着一起走，是为了让对方签到时用同一个设备号，避免学习通提示「更换了签到设备」（第 3 版同时带来源标记，固定随机码也保持一致）；
 // 人脸照片只带学习通云盘里的 objectId（最多 5 张），对方替你签人脸签到时用。
-// 第 2 版加了人脸照片；第 1 版的包照样能解（没有人脸照片）。
-const chaoxingPackVersion = 2;
+// 第 3 版增加设备码来源、冲突标记、账号设备标识与机型；第 1、2 版仍可导入。
+const chaoxingPackVersion = 3;
 const chaoxingPackLegacyVersion = 1;
 const chaoxingPackFaceLimit = 5;
 const chaoxingPackObjectIdMaxLength = 64;
@@ -28,6 +28,10 @@ class ChaoxingCredentialPack {
     required this.name,
     required this.deviceCode,
     this.faceObjectIds = const [],
+    this.deviceCodeBound = true,
+    this.deviceCodeReset = false,
+    this.uniqueId = '',
+    this.deviceModel = '',
   });
   final String phoneNumber;
 
@@ -36,6 +40,10 @@ class ChaoxingCredentialPack {
   final String name;
   final String deviceCode;
   final List<String> faceObjectIds;
+  final bool deviceCodeBound;
+  final bool deviceCodeReset;
+  final String uniqueId;
+  final String deviceModel;
 }
 
 // 编好的包与给它用的密钥分开拿着：密钥随二维码给人，密文可以放服务器。
@@ -64,6 +72,10 @@ Uint8List encodeChaoxingCredentialPack(ChaoxingCredentialPack pack) {
   }
   builder.addByte(pack.faceObjectIds.length);
   pack.faceObjectIds.forEach(addString);
+  builder.addByte(pack.deviceCodeBound ? 1 : 0);
+  builder.addByte(pack.deviceCodeReset ? 1 : 0);
+  addString(pack.uniqueId);
+  addString(pack.deviceModel);
   final encoded = builder.toBytes();
   if (encoded.length > chaoxingPackMaxBytes) {
     throw const ChaoxingFailure(ChaoxingFailureCode.invalidInput, '凭据包太大，无法分享');
@@ -78,7 +90,7 @@ ChaoxingCredentialPack decodeChaoxingCredentialPack(List<int> bytes) {
   }
   final reader = _ByteReader(bytes);
   final version = reader.readByte();
-  if (version != chaoxingPackVersion && version != chaoxingPackLegacyVersion) {
+  if (version < chaoxingPackLegacyVersion || version > chaoxingPackVersion) {
     throw const ChaoxingFailure(ChaoxingFailureCode.invalidInput, '凭据包版本不认识，请让对方更新应用');
   }
   final fields = [for (var index = 0; index < 4; index++) reader.readString()];
@@ -92,12 +104,23 @@ ChaoxingCredentialPack decodeChaoxingCredentialPack(List<int> bytes) {
     name: fields[2],
     deviceCode: fields[3],
     faceObjectIds: [for (var index = 0; index < faceCount; index++) reader.readString()],
+    deviceCodeBound: version < 3 ? fields[3].isNotEmpty : reader.readFlag(),
+    deviceCodeReset: version >= 3 && reader.readFlag(),
+    uniqueId: version >= 3 ? reader.readString() : '',
+    deviceModel: version >= 3 ? reader.readString() : '',
   );
+  if (!reader.atEnd) throw const ChaoxingFailure(ChaoxingFailureCode.invalidInput, '凭据包包含多余内容');
   _checkPack(pack);
   return pack;
 }
 
 void _checkPack(ChaoxingCredentialPack pack) {
+  if ((pack.uniqueId.isNotEmpty && !RegExp(r'^[a-f0-9]{32}$').hasMatch(pack.uniqueId)) ||
+      pack.deviceModel.length > 80 ||
+      pack.deviceModel.codeUnits.any((c) => c < 32 || c > 126) ||
+      (pack.deviceCodeReset && pack.deviceCodeBound)) {
+    throw const ChaoxingFailure(ChaoxingFailureCode.invalidInput, '凭据包里的设备信息不对');
+  }
   if (pack.phoneNumber.length != chaoxingPackPhoneLength || int.tryParse(pack.phoneNumber) == null) {
     throw const ChaoxingFailure(ChaoxingFailureCode.invalidInput, '凭据包里的手机号不对');
   }
@@ -122,10 +145,7 @@ Future<ChaoxingSealedPack> sealChaoxingCredentialPack(ChaoxingCredentialPack pac
     throw const ChaoxingFailure(ChaoxingFailureCode.invalidInput, '密钥长度不对');
   }
   final box = await _aesGcm.encrypt(encodeChaoxingCredentialPack(pack), secretKey: SecretKey(secret));
-  return ChaoxingSealedPack(
-    key: secret,
-    cipherText: Uint8List.fromList([...box.nonce, ...box.cipherText, ...box.mac.bytes]),
-  );
+  return ChaoxingSealedPack(key: secret, cipherText: Uint8List.fromList([...box.nonce, ...box.cipherText, ...box.mac.bytes]));
 }
 
 Future<ChaoxingCredentialPack> openChaoxingCredentialPack(ChaoxingSealedPack sealed) async {
@@ -158,8 +178,7 @@ class ChaoxingPackTicket {
   final Uint8List key;
 }
 
-String encodeChaoxingPackTicket(ChaoxingPackTicket ticket) =>
-    '$chaoxingPackTicketPrefix${ticket.pickupId}.${base64UrlNoPad(ticket.key)}';
+String encodeChaoxingPackTicket(ChaoxingPackTicket ticket) => '$chaoxingPackTicketPrefix${ticket.pickupId}.${base64UrlNoPad(ticket.key)}';
 
 ChaoxingPackTicket? decodeChaoxingPackTicket(String raw) {
   final text = raw.trim();
@@ -177,6 +196,13 @@ class _ByteReader {
   _ByteReader(this._bytes);
   final List<int> _bytes;
   var _offset = 0;
+
+  bool get atEnd => _offset == _bytes.length;
+  bool readFlag() {
+    final value = readByte();
+    if (value > 1) throw const ChaoxingFailure(ChaoxingFailureCode.invalidInput, '凭据包里的标记不对');
+    return value == 1;
+  }
 
   int readByte() {
     if (_offset >= _bytes.length) {

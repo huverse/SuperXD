@@ -170,7 +170,28 @@ void main() {
     await otherStore.close();
   });
 
-  test('出示人取不到 OAID 时代签码不带随机码，导入方自己生成并标成随机', () async {
+  test('再导入当前代签账号后立即改用新设备码和设备信息', () async {
+    final owner = controllerFor(store, vault, hub: hub());
+    await owner.signIn('13800138000', 'myPassword123');
+    final otherStore = await ChaoxingStore.open(path.join(directory.path, 'reimport.db'));
+    final guest = controllerFor(otherStore, MemoryChaoxingVault(), hub: hub());
+    final first = await guest.importCredentialTicket((await owner.delegate.createTicket()).ticket);
+    await guest.select(first);
+    await guest.refresh();
+    final ownerClient = await owner.clientOf(owner.current!);
+    await owner.accounts.resetDeviceCode(ownerClient);
+    final replacement = await guest.importCredentialTicket((await owner.delegate.createTicket()).ticket);
+    expect(replacement.deviceCode, isNot(first.deviceCode));
+    expect(guest.account!.deviceCode, replacement.deviceCode);
+    final guestClient = await guest.clientOf(guest.current!);
+    expect(guestClient.http.uniqueId, replacement.uniqueId);
+    expect(guestClient.http.deviceModel, replacement.deviceModel);
+    await guest.signOut();
+    await owner.signOut();
+    guest.dispose(); owner.dispose(); await otherStore.close();
+  });
+
+  test('第 3 版分享固定随机码及来源，导入方沿用且如实标成随机', () async {
     final first = controllerFor(store, vault, hub: hub());
     await first.signIn('13800138000', 'myPassword123');
     final randomCode = first.account!.deviceCode;
@@ -180,9 +201,9 @@ void main() {
     final otherStore = await ChaoxingStore.open(path.join(directory.path, 'r.db'));
     final second = controllerFor(otherStore, MemoryChaoxingVault(), hub: hub());
     final imported = await second.importCredentialTicket(ticket);
-    // 随机码不跟着走：导入方如实标成固定随机设备码，不冒充对方的真实设备。
+    // 第 3 版沿用对方的随机码，同时明确来源，不误标成真实设备码。
     expect(imported.deviceCode, isNotEmpty);
-    expect(imported.deviceCode, isNot(randomCode));
+    expect(imported.deviceCode, randomCode);
     expect(imported.deviceCodeBound, isFalse);
     expect(imported.deviceCodeLabel, '固定随机设备码');
     second.dispose();

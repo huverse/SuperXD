@@ -11,6 +11,7 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_activity_card.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_controller.dart';
+import 'package:superxd/toolbox/chaoxing/chaoxing_group_page.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
 
 // 按课程查看：课程列表可搜课名、老师与学校，可置顶常用的课；同名课程（一门课多个班）合并成一项。
@@ -133,6 +134,9 @@ class _ChaoxingCoursePageState extends State<ChaoxingCoursePage> {
                               ],
                             ),
                           ),
+                          // [人工决策-2026-12-01 21:45:28] 用户同意补课程群入口；点开才列群，按课名预填搜索，不在后台自动抓全部群消息。
+                          IconButton(tooltip: '查找课程群', icon: const CampusIcon(CampusIcons.messages),
+                            onPressed: () => showChaoxingGroupPage(context, launcher: widget.launcher, initialQuery: group.name)),
                           IconButton(
                             tooltip: group.pinned ? '取消置顶' : '置顶',
                             onPressed: () => _togglePin(group),

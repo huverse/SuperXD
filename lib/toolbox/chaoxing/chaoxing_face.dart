@@ -10,8 +10,7 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_models.dart';
 // 人脸识别签到：学习通要求带上人脸照片的 objectId 与一份设备信息签名，先换一次性的 faceEnc 再提交。
 // clientId 是学习通客户端用自己私钥签出的设备信息，这里只能拿公钥做模幂把它还原回来，
 // 里面除设备号外还有一个秘密串 sc，用它按字段拼出的 md5 就是 signToken。
-const chaoxingFaceResultUri =
-    'https://mobilelearn.chaoxing.com/pptSign/check-face-result?DB_STRATEGY=PRIMARY_KEY&STRATEGY_PARA=activeId';
+const chaoxingFaceResultUri = 'https://mobilelearn.chaoxing.com/pptSign/check-face-result?DB_STRATEGY=PRIMARY_KEY&STRATEGY_PARA=activeId';
 const chaoxingProfileFaceUri = 'https://mobilelearn.chaoxing.com/v2/apis/sign/collectionfilephotoEnc?DB_STRATEGY=DEFAULT';
 
 // 学习通云盘里人脸照片的原图地址，预览用。
@@ -62,23 +61,10 @@ String chaoxingFaceSignToken({required Map<String, String> fields, required Stri
   return chaoxingMd5(buffer.toString());
 }
 
-Future<Map<String, Object?>> chaoxingFaceResult(
-  ChaoxingClient client, {
-  required String objectId,
-  DateTime? now,
-}) async {
-  final fields = <String, String>{
-    'currentFaceId': objectId,
-    'LiveDetectionStatus': '1',
-    'collectStatus': '1',
-  };
+Future<Map<String, Object?>> chaoxingFaceResult(ChaoxingClient client, {required String objectId, DateTime? now}) async {
+  final fields = <String, String>{'currentFaceId': objectId, 'LiveDetectionStatus': '1', 'collectStatus': '1'};
   final cxtime = '${(now ?? DateTime.now()).millisecondsSinceEpoch}';
-  final result = <String, Object?>{
-    'currentFaceId': objectId,
-    'LiveDetectionStatus': 1,
-    'collectStatus': 1,
-    'cxtime': cxtime,
-  };
+  final result = <String, Object?>{'currentFaceId': objectId, 'LiveDetectionStatus': 1, 'collectStatus': 1, 'cxtime': cxtime};
   final clientId = client.account?.clientId ?? '';
   final deviceInfo = chaoxingDecryptClientId(clientId);
   final cid = chaoxingString(deviceInfo?['cid']);
@@ -95,18 +81,29 @@ Future<Map<String, Object?>> chaoxingFaceResult(
   return result;
 }
 
-Future<String> chaoxingFaceEnc(ChaoxingClient client, {required int activeId, required String objectId}) async {
+class ChaoxingFaceVerification {
+  const ChaoxingFaceVerification(this.enc, this.code);
+  final String enc;
+  final String code;
+}
+
+Future<ChaoxingFaceVerification> chaoxingFaceVerification(
+  ChaoxingClient client, {
+  required int activeId,
+  required String objectId,
+  required Uri referer,
+}) async {
   final result = await chaoxingFaceResult(client, objectId: objectId);
   final response = await client.http.get(
-    Uri.parse(chaoxingFaceResultUri).replace(
-      queryParameters: {'activeId': '$activeId', 'faceResult': jsonEncode(result)},
-    ),
+    Uri.parse(chaoxingFaceResultUri).replace(queryParameters: {'activeId': '$activeId', 'faceResult': jsonEncode(result)}),
+    headers: {'Referer': referer.toString()},
   );
-  final enc = chaoxingString(chaoxingJson(response.body)['enc']);
+  final json = chaoxingJson(response.body);
+  final enc = chaoxingString(json['enc']);
   if (enc.isEmpty) {
     throw const ChaoxingFailure(ChaoxingFailureCode.faceRequired, '人脸识别没通过，请换一张再试');
   }
-  return enc;
+  return ChaoxingFaceVerification(enc, chaoxingString(json['code']));
 }
 
 // 学习通里已经存着的人脸照片：取它的 objectId 直接用，不用再传一次。
@@ -131,3 +128,10 @@ Uint8List _intToFixedBytes(BigInt value, {int length = chaoxingRsaBlockBytes}) {
 // 人脸参数只在位置与二维码签到上带（学习通客户端只在这两类上做人脸）。
 bool chaoxingFaceApplies(ChaoxingSignType type, ChaoxingActiveInfo info) =>
     info.needFace && (type == ChaoxingSignType.location || type == ChaoxingSignType.qrCode);
+
+Future<String> chaoxingFaceEnc(ChaoxingClient client, {required int activeId, required String objectId}) async => (await chaoxingFaceVerification(
+  client,
+  activeId: activeId,
+  objectId: objectId,
+  referer: Uri.https('mobilelearn.chaoxing.com', '/newsign/preSign', {'activePrimaryId': '$activeId'}),
+)).enc;

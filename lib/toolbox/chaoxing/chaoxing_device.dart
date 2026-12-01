@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_crypto.dart';
@@ -83,7 +84,7 @@ abstract interface class ChaoxingDeviceProbe {
 
 // 学习通用户信息接口要的设备信息，字段与顺序照学习通客户端：设备唯一号由「客户端包名:ANDROID_ID:系统指纹」做 sha256。
 // app_name 报的是被模拟的学习通客户端包名，与 UA、签名摘要是同一个身份。
-Map<String, Object?> chaoxingDeviceInfo(ChaoxingDeviceFacts facts, {required String packageName, required DateTime now}) {
+Map<String, Object?> chaoxingDeviceInfo(ChaoxingDeviceFacts facts, {required String packageName, required DateTime now, String? deviceModel}) {
   final deviceUniqueId = chaoxingSha256Hex('$packageName:${facts.androidId}:${facts.fingerprint}');
   return {
     'deviceUniqueId': deviceUniqueId,
@@ -99,7 +100,7 @@ Map<String, Object?> chaoxingDeviceInfo(ChaoxingDeviceFacts facts, {required Str
     'brand': facts.brand,
     'board': facts.board,
     'hardware': facts.hardware,
-    'model': facts.model,
+    'model': deviceModel?.isNotEmpty == true ? deviceModel : facts.model,
     'cpu_ar': facts.abis,
     'app_name': packageName,
     'app_ver': facts.appVersionName ?? chaoxingDefaultAppVersion,
@@ -112,11 +113,11 @@ Map<String, Object?> chaoxingDeviceInfo(ChaoxingDeviceFacts facts, {required Str
 }
 
 // 上传给用户信息接口的 data 参数；取不到设备信息时返回空，调用方退回不带参数的 GET。
-Future<String?> chaoxingEncryptedDeviceInfo(ChaoxingDeviceProbe? probe, String packageName) async {
+Future<String?> chaoxingEncryptedDeviceInfo(ChaoxingDeviceProbe? probe, String packageName, {String? deviceModel}) async {
   if (probe == null) return null;
   try {
     final facts = await probe.facts(packageName);
-    return chaoxingRsaEncrypt(utf8.encode(jsonEncode(chaoxingDeviceInfo(facts, packageName: packageName, now: DateTime.now()))));
+    return chaoxingRsaEncrypt(utf8.encode(jsonEncode(chaoxingDeviceInfo(facts, packageName: packageName, now: DateTime.now(), deviceModel: deviceModel))));
   } catch (error, stack) {
     campusLog('[Chaoxing] action=device_info errorType=${error.runtimeType}\n$stack');
     return null;
@@ -135,4 +136,22 @@ Future<String> chaoxingLocalDeviceCode(ChaoxingDeviceProbe? probe) async {
     campusLog('[Chaoxing] action=oaid errorType=${error.runtimeType}\n$stack');
     return '';
   }
+}
+
+// [人工决策-2026-12-01 21:45:28] 用户同意同步参考项目的账号设备信息：随机标识和代签机型生成一次、随账号保存及分享。
+String chaoxingUniqueId() => List.generate(16, (_) => Random.secure().nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+String chaoxingRandomDeviceModel() {
+  const models = ['Pixel 8', 'SM-S9180', '23013RK75C', 'PHB110'];
+  return models[Random.secure().nextInt(models.length)];
+}
+
+Future<String> chaoxingAccountDeviceModel(ChaoxingDeviceProbe? probe, String packageName, {required bool other}) async {
+  if (other) return chaoxingRandomDeviceModel();
+  try {
+    final model = (await probe?.facts(packageName))?.model ?? '';
+    if (model.isNotEmpty && model.length <= 80 && model.codeUnits.every((c) => c >= 32 && c <= 126)) return model;
+  } catch (error, stack) {
+    campusLog('[Chaoxing] action=device_model errorType=${error.runtimeType}\n$stack');
+  }
+  return 'Android';
 }

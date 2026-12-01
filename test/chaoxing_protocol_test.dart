@@ -483,7 +483,7 @@ void main() {
     final signed = chaoxingParseQrCode('SIGNIN:id=501&enc=ENCVALUE-1.2.3');
     expect(signed?.activeId, 501);
     expect(signed?.enc, 'ENCVALUE');
-    expect(signed?.code, '501');
+    expect(signed?.code, isNull); // aid 不再误作轮换签到码。
 
     final url = chaoxingParseQrCode('https://mobilelearn.chaoxing.com/newsign/preSign?enc=ENC2&id=502&c=99');
     expect(url?.enc, 'ENC2');

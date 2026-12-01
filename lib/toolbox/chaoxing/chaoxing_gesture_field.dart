@@ -9,16 +9,18 @@ import 'package:superxd/theme/campus_palette.dart';
 // 图案用原始指针事件画、不走手势竞技场：pan 的触发阈值（36 像素）比弹层拖动关闭的竖向拖动（18 像素）大，
 // 在弹层里竞技场会判给弹层；外面再包一层空的竖向拖动先把手势接走，图案区里拖动不会把弹层拖走。
 class ChaoxingGestureField extends StatefulWidget {
-  const ChaoxingGestureField({super.key, required this.onCompleted, this.error});
+  const ChaoxingGestureField({super.key, required this.onCompleted, this.error, this.pattern = ''});
   final ValueChanged<String> onCompleted;
   final String? error;
+  final String pattern;
 
   @override
   State<ChaoxingGestureField> createState() => _ChaoxingGestureFieldState();
 }
 
 class _ChaoxingGestureFieldState extends State<ChaoxingGestureField> {
-  final _selected = <int>[];
+  late final _selected = _points(widget.pattern);
+  List<int> _points(String pattern) => [for (final c in pattern.split('')) if (int.tryParse(c) case final int n when n >= 1 && n <= 9) n - 1];
   Offset? _dragPosition;
   bool _dragging = false;
 
@@ -28,6 +30,9 @@ class _ChaoxingGestureFieldState extends State<ChaoxingGestureField> {
   @override
   void didUpdateWidget(ChaoxingGestureField oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!_dragging && oldWidget.pattern != widget.pattern && widget.pattern.isNotEmpty) {
+      _selected..clear()..addAll(_points(widget.pattern));
+    }
     if (widget.error != null && oldWidget.error == null) {
       _showError = true;
       HapticFeedback.heavyImpact();

@@ -55,7 +55,7 @@ Future<void> importChaoxingTicket(
     context,
     title: '导入代签账号',
     // 长文案：导入代签账号的授权说明。
-    message: '导入后本机会保存对方的手机号、登录凭据、设备码与附带的人脸照片记录，用来替他签到；对方改了密码时可以重新登录修复。你可以在账号菜单里随时删掉。',
+    message: '导入后本机会保存对方的手机号、登录凭据、设备码、账号设备标识与机型、附带的人脸照片记录，用来替他签到；对方改了密码时可以重新登录修复。你可以在账号菜单里随时删掉。',
     action: '导入',
   );
   if (!agreed || !context.mounted) return;
@@ -77,7 +77,8 @@ Future<void> importChaoxingTicket(
 // 第 4 条改正为网页版高德与系统定位（11-10 起已是网页版，旧文还写高德 SDK 与高德定位，与隐私政策不符）；升版本让已同意过的人重新确认。
 // 同意记录按工具 id 存，清除数据时框架按同一个 id 撤掉。
 const chaoxingConsentService = ChaoxingService.serviceId;
-const chaoxingConsentVersion = 'chaoxing-sign-6';
+// [人工决策-2026-12-01 21:45:28] 用户同意同步设备信息与分享格式；说明新增按账号保存标识/机型、设备码冲突恢复和学习通新线路，再次同意后才联网。
+const chaoxingConsentVersion = 'chaoxing-sign-7';
 
 class ChaoxingPage extends StatefulWidget {
   const ChaoxingPage({super.key, required this.runtime});
@@ -155,7 +156,7 @@ class _ChaoxingPageState extends State<ChaoxingPage> {
           // 长文案：学习通签到的同意说明。
           '1. 学习通账号和密码存在本机的系统安全存储，用来登录超星学习通（chaoxing.com）并提交签到。\n'
           '2. 签到时的位置、照片和账号信息发给学习通。\n'
-          '3. 登录时把设备信息（型号、系统版本、ANDROID_ID、DRM 设备号等）加密后发给学习通，并读取系统的匿名设备标识（OAID）算出设备码，和学习通客户端一致。\n'
+          '3. 登录时加密发送设备信息，读取 OAID 算设备码。每个账号保存设备标识和机型，代签码会带上；设备码冲突时换成固定随机码再试一次，可能被标为更换设备。请求发给学习通 chaoxing.com 和 data-xxt.aichaoxing.com。\n'
           '4. 位置签到用网页版高德地图选点。打开位置签到时申请定位权限，由手机系统定位取当前位置作默认选点，不发给高德；不授权也能手动选。\n'
           '5. 推断正在上的课时，在本机读本应用里当前教务账号的课表，不发给任何人，也不读教务密码。',
           gap: 6,

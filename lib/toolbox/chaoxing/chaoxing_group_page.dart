@@ -15,18 +15,19 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_models.dart';
 // 群聊里的签到：有些签到只发在班级群里，课表那边的活动列表看不到。
 // [人工决策-2026-10-15 19:07:26] 先列群（可搜群名、置顶，同名群合并成一项），点进某一项才拉那几个群的消息（同参考项目）；
 // 以前一打开就并发拉全部群（最多 200 个）的漫游，工作量随全部群数增长、一下子打出几百个请求。
-Future<void> showChaoxingGroupPage(BuildContext context, {required ChaoxingSignLauncher launcher}) =>
-    Navigator.of(context).push<void>(CampusPageRoute(builder: (_) => ChaoxingGroupPage(launcher: launcher)));
+Future<void> showChaoxingGroupPage(BuildContext context, {required ChaoxingSignLauncher launcher, String initialQuery = ''}) =>
+    Navigator.of(context).push<void>(CampusPageRoute(builder: (_) => ChaoxingGroupPage(launcher: launcher, initialQuery: initialQuery)));
 
 class ChaoxingGroupPage extends StatefulWidget {
-  const ChaoxingGroupPage({super.key, required this.launcher});
+  const ChaoxingGroupPage({super.key, required this.launcher, this.initialQuery = ''});
   final ChaoxingSignLauncher launcher;
+  final String initialQuery;
   @override
   State<ChaoxingGroupPage> createState() => _ChaoxingGroupPageState();
 }
 
 class _ChaoxingGroupPageState extends State<ChaoxingGroupPage> {
-  final _query = TextEditingController();
+  late final _query = TextEditingController(text: widget.initialQuery);
   List<ChaoxingImGroup>? _chats;
   Set<String> _pinned = const {};
   String? _error;

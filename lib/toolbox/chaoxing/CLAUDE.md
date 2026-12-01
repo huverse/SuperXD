@@ -9,19 +9,19 @@
   - chaoxing_crypto.dart：学习通固定的传输加密（AES-128-CBC）、MD5/SHA-256、设备公钥（设备信息 RSA 分块加密与 clientId 还原）与设备码的 AES-ECB。
   - chaoxing_device.dart：设备信息端口 ChaoxingDeviceProbe，按学习通客户端的字段与顺序组设备信息并 RSA 加密；按 OAID 算设备码，取不到返回空，由调用方退回固定随机码。
   - chaoxing_device_channel.dart：端口的原生实现（通道 superxd/chaoxing_device，见 ChaoxingDevice.kt；iOS 是 ChaoxingDevice.swift，按安卓字段报 iPhone 的真实机型与系统、OAID 给空，[人工决策] 在文件头；两个调用各有 3 秒兜底超时），由 toolbox_runtime.dart 注入。单独成文件是为了让协议链路不依赖 Flutter，tool/verify_chaoxing.dart 才能用纯 Dart 跑。
-  - chaoxing_http.dart：请求封装与 Cookie 会话 ChaoxingCookieJar；模拟的客户端 ChaoxingClientProfile（学习通、学在西电、自定义 UA 与包名），UA 随它走。默认超时 15 秒（登录与用户信息 30 秒，见 chaoxing_client.dart 的人工决策）、响应上限 1MB、日志只记路径。
+  - chaoxing_http.dart：请求封装与 Cookie 会话 ChaoxingCookieJar；模拟的客户端 ChaoxingClientProfile（学习通、学在西电、自定义 UA 与包名），UA 随它走并带账号的固定标识/机型。签到域经 data-xxt.aichaoxing.com 发、保留原 Host；只读网络失败或明确 404 回原站一次，共享超时，提交结果未知不重发。Cookie 合并登录会话与站点回复，别名归到原站，每会话最多 32 个站点、每站点 64 个 Cookie。默认超时 15 秒（登录与用户信息 30 秒，见 chaoxing_client.dart 的人工决策）、响应上限 1MB、日志只记路径。
   - chaoxing_client.dart：登录、用户信息、重登与设备码。带得上设备信息就 POST（clientId 靠它下发），否则 GET；解析学校单位，登录后把会话 fid 改回所选单位。
   - chaoxing_activity.dart：课程列表（只认带 cataName 的频道）、活动列表与详情、按班级号查班级名（gas/clazz）、签到前的班级检查。
-  - chaoxing_signer.dart：preSign（302 或「校验失败」即不在班级；403 按会话过期报，由 accounts.run 重登一次再重发）后紧跟 analysis → analysis2；各签到类型的提交参数逐项照学习通客户端；success2 按失败处理，迟到按截止时间判断；出界认 errorLocation_ 与中文「不在可签到范围内，距教师指定签到地点X米」两种写法（距离可能是科学计数法）。
+  - chaoxing_signer.dart：新旧协议 preSign（302 或「校验失败」即不在班级；403 按会话过期报，由 accounts.run 重登一次再重发）后紧跟 analysis → analysis2；新版提交用 POST 表单及 Referer，旧群聊按旧路径；人脸透传 code，faceFail_ 原表单确认至多一次；success2 按失败处理，迟到按截止时间判断；出界认 errorLocation_ 与中文「不在可签到范围内，距教师指定签到地点X米」两种写法（距离可能是科学计数法）。
   - chaoxing_batch.dart：多人连签 ChaoxingBatchSigning：按勾选顺序逐个签、相邻间隔 200 毫秒；选了「仍然签到」的人跳过检查；位置刚出界时收紧偏移再试；连续扫码一人失败就停队，但已签过、不在班级、登录过期只跳过这个人。
   - chaoxing_lessons.dart：课表推断：两份课表（本应用课表、学习通课表 kb.chaoxing.com）都换成今天的课 ChaoxingLessonSlot；用哪份见 ChaoxingLessonSource 的人工决策（主源加自动备用，默认本应用课表，代签账号只用它自己的学习通课表）；正在上的课（前后半小时）按课名相似度对上课程，同名多班老师对得上的优先；这节课时段里发起、仍在进行的签到算「可能正在签到」（人工决策在 chaoxingLessonActivity，不知道开始时间的不算）。周次与日界按校园时区。
   - chaoxing_location.dart：坐标模型、坐标系转换（提交口径 BD-09；WGS-84 换 GCJ-02 与国内范围判断用 domain/china_coordinates.dart，和胖乖生活共用）、随机偏移、老师坐标能否用（chaoxingUsablePoint，只用来决定画不画范围圈）、出界距离的写法（chaoxingDistanceLabel）与位置负载。
   - chaoxing_photo.dart：拍照签到：上传前随机裁剪、旋转再裁齐（同一张照片反复用会被教师端比对出来），再传云盘拿 objectId。
-  - chaoxing_qrcode.dart：课堂签到二维码的解析（SIGNIN: 内嵌串与带 enc 的链接）与过期查询（码里的 c/Code 是轮换签到码、不等于活动号时才查，人工决策在文件内）。
+  - chaoxing_qrcode.dart：课堂签到二维码的解析（按键名解析 SIGNIN 与链接，兼容无 enc 的静态码）与过期查询（码里的 c/Code 是轮换签到码、不等于活动号时才查，人工决策在文件内）。
   - chaoxing_captcha.dart：滑块验证码：取配置与底图、按 280 宽的坐标空间提交拖动位置、换一次性 validate（按签到对象各自的会话取；三个 JSONP 接口都要带 callback）；自动找缺口 chaoxingCaptchaMatch（自写、不用模型：缺口块内部与底图逐列算归一化相关，认不准返回空，人工决策在文件内）。
   - chaoxing_face.dart：人脸识别签到：用设备公钥从 clientId 还原设备信息、算 signToken 换一次性 faceEnc；也取学习通里存着的人脸照片 objectId 与原图地址。
   - chaoxing_im.dart：群聊签到走环信：DES 解出登录下发的环信密码换令牌、列群、拉漫游消息，用极简 protobuf 取签到附件；群按名字合并、置顶在前，只拉给定几个群的漫游。
-  - chaoxing_credential_pack.dart：代签凭据包（手机号、密文密码、昵称、对方设备码、最多 5 张人脸照片 objectId）的编解码与一次性密钥封装（AES-256-GCM），以及二维码取件票（SXDC1:）。第 2 版加了人脸照片，第 1 版照样能解；包来自别人的二维码，一律按外部输入逐项校验。
+  - chaoxing_credential_pack.dart：代签凭据包（手机号、密文密码、昵称、对方设备码、最多 5 张人脸照片 objectId）的编解码与一次性密钥封装（AES-256-GCM），以及二维码取件票（SXDC1:）。第 3 版增加设备码来源、冲突标记、账号设备标识与机型，第 1、2 版照样能解；包来自别人的二维码，一律按外部输入逐项校验。
   - chaoxing_pack_client.dart：代签凭据包的自建中转客户端：投递换取件号与作废口令、凭号取件（取走即删）、凭口令作废（老版本中转不给口令时跳过）。没配中转时代签入口不显示；chaoxingTicketLifetime（10 分钟）与中转一致。
 - 本机数据与服务：
   - chaoxing_service.dart：学习通的服务 ChaoxingService（实现 ToolboxService）：打开、关闭与清除库、安全存储、设备通道与代签中转客户端。清除数据删掉安全存储 superxd_chaoxing 命名空间的全部凭据与 chaoxing.db，不动学习通云盘与已导出的文件。serviceId（chaoxing）就是工具 id，也是同意记录的键。
@@ -29,16 +29,16 @@
   - chaoxing_vault.dart：密码与 Cookie 的存放，Secure 版用系统安全存储（命名空间 superxd_chaoxing，deleteAll 只清这个命名空间），测试用内存版。
   - chaoxing_accounts.dart：账号闭环：登录、恢复会话、补用户信息、切换学校单位、修复（重输密码）、删除、主账号与模拟客户端。
     - 会话过期自动重登一次并重放该次请求，重登被学习通拒绝时记「登录已失效」（[人工决策] 在 run）；主账号排第一（[人工决策] 在 list）。
-    - 重新登录、修复与再导入保留备注名与排序；标签校验 saveTag；本人设备码优先用 OAID 算的，取不到沿用原码，新账号才生成固定随机码。
+    - 重新登录、修复与再导入保留备注名与排序；标签校验 saveTag；本人设备码优先用 OAID 算的；明确冲突后保存固定随机码，再登录不覆盖。账号设备标识与机型按账号保存，旧账号首次使用时补齐。
 - 状态与流程：
   - chaoxing_controller.dart：页面状态：打开进主账号；账号切换按代次丢弃切换前的异步结果；登录与切换账号在会话开好就返回，列表在后台加载，加载完（成败都算）再后台刷新用户信息（人工决策在 _loadThenRefreshAccount）；登录失败返回原因交给表单显示，不写首页的 error；刷新课程与活动（最多并发三个课程请求，进行中与往期按 status 分；刷新不占账号忙，有一轮在拉就等它，只认最新一轮的结果）；签完只重拉这门课并合并进列表（refreshCourse，人工决策在方法上）；改学校单位或客户端先存好就返回，再清空列表重拉（[人工决策] 在 _reloadActivities）；课表推断（主课表存在设置 lesson_source，本应用课表经运行时注入的只读回调读；学习通课表为空隔 6 小时、读不到隔半小时才重拉；有课时每 5 秒重查这节课，最多 2 分钟；本账号在本应用里签成功或签到前检查说已签的只记内存，移出推断那组、在进行中标「已签到」，活动列表的 userStatus 实测不可靠）；扫码打开签到；收藏位置与「这附近不再问」（500 米内有就不问）。人脸照片与代签码交给两个子控制器（构造注入，不反向依赖本类）。
   - chaoxing_face_controller.dart：人脸照片子控制器：列表、上传（可只上传给这次用）、预览缓存（总字节封顶 20MB）、保存到本机、学习通默认照片的读取与重处理。
-  - chaoxing_delegate_controller.dart：代签码子控制器：出示（封包投递换取件票与作废口令）与取件导入（解封后用对方设备码登录确认，按代签账号存入）；代签码只带真实设备码（[人工决策] 在文件内）。
-  - chaoxing_sign_flow.dart：一个人的完整签到流程 ChaoxingSignFlow（签到前检查、拍照上传、人脸、提交，验证码先自动试一次、没过或认不准再弹手动滑块，换码与位置收紧重试）；会话与存储经 ChaoxingSignContext 注入。签到输入与回调类型也定义在这里。
+  - chaoxing_delegate_controller.dart：代签码子控制器：出示（封包投递换取件票与作废口令）与取件导入（解封后用对方设备码登录确认，按代签账号存入）；代签码携带实际使用的设备码和来源、冲突标记、账号设备标识与机型（[人工决策] 在文件内）。
+  - chaoxing_sign_flow.dart：一个人的完整签到流程 ChaoxingSignFlow（签到前检查、拍照上传、人脸、提交，设备码明确冲突时换码仅重提一次，验证码先自动试一次、没过或认不准再弹手动滑块，换码与位置收紧重试）；会话与存储经 ChaoxingSignContext 注入。签到输入与回调类型也定义在这里。
   - chaoxing_qr_feed.dart：连续扫码时的最新二维码 ChaoxingQrFeed：要新码时有更新的就直接给，没有就等下一次扫到，取景页关掉以「已取消」结束。
 - 界面：
   - chaoxing_page.dart：首页与登录表单（先取同意再登录，同意说明按条分点、文字不变；登录表单接系统自动填充；首页账号卡与切换账号列表的手机号打码 chaoxingMaskedPhone，[人工决策] 在 chaoxing_models.dart；失败原因在表单里原地显示，「登录其他账号」的弹层等登录结果、成功才关）：首页分「可能正在签到」与「进行中的签到」两组，底下是往期、群聊签到、按课程三个入口（排列见文件内人工决策）；账号操作在⋯菜单；顶栏「扫签到二维码」（玻璃圆钮，同应用其他页顶栏操作）直接打开那场签到（课程列表里没有也能签）；刷新只有下拉一个入口，同一时刻只转一个加载（人工决策在文件内）。账号卡的头像（与按课程页的课程封面）经百宝箱根目录的 ToolboxRemoteImage 取、按 44dp 解码。
-  - chaoxing_sign_sheet.dart：签到弹层：
+  - chaoxing_sign_sheet.dart：签到弹层（手势可先获取后确认；静态码无需再开相机）：
     - 先取详情再按类型要输入（详情读不到时原地给重试，只重读详情）；多个账号时可多选签到对象，每人一行原地显示状态（点名字那一行也能勾选，不只勾选框），点某一行的重试或强制签到会先把这个人勾上。
     - 打开即检查，勾选的人全被拦时按原因弹窗：「仍然签到」放行并强制这个人、只关弹窗，「为其他账号签到」把没签的勾上、留在页面（[人工决策] 在文件内）。
     - 二维码签到连续扫码，扫到就提交，过期检查只在取景页提示，过期以提交结果为准、那时再等新码（[人工决策] 在 _scanAndSign）；位置默认与签完问收藏见人工决策；开签前现拍的人脸只给这次用，签好再问存不存。
@@ -48,7 +48,7 @@
   - chaoxing_map_view.dart：地图端口：选点页给出要画成的样子 ChaoxingMapScene（标记、范围圈、平面卫星、定位请求），ChaoxingMapView 按内容比较、只把变了的交给地图（覆盖物重画会闪）；地图回报点按、定位结果（已是 GCJ-02）与加载状态。实现可替换，测试注入假地图。
   - chaoxing_web_map.dart：端口的网页版实现（[人工决策] 在文件头：删原生高德 SDK、改网页版）：内嵌网页装内置页面 assets/chaoxing_map/map.html（高德 JS API 2.0），经 JS 通道 SuperXdMap 收发 JSON。key 与安全密钥走构建参数 SUPERXD_AMAP_WEB_KEY、SUPERXD_AMAP_WEB_SECRET，不进源码，安全密钥在加载高德脚本前设置。页面装在 https://localhost 下（高德脚本里有 // 开头的地址，取位置要安全上下文），主框架只许停在这一页（chaoxingMapNavigation），页面的内容安全策略只放行 *.amap.com 与图块域名 *.is.autonavi.com；网页消息按外部输入逐项校验（chaoxingMapMessage：只认约定的几种、坐标与精度限范围、字符串限长限字符）。定位走网页的系统定位：安卓网页要位置时只给内置页、且应用已有定位权限才放行（不记住），iOS 用 Info.plist 的使用说明；拿到的 WGS-84 在本机换成 GCJ-02，不发给高德；回到前台时重新开始定位。拖动全归网页（EagerGestureRecognizer）。
   - chaoxing_code_cells.dart：签到码格子 ChaoxingCodeCells：真正的输入框（EditableText，自己不接点按）藏在格子底下，点格子或缝隙都经 requestKeyboard 叫键盘（键盘被收起后输入框仍聚焦，只 requestFocus 不会再弹）；输错标红保留到重新输入（[人工决策] 在文件头）。
-  - chaoxing_gesture_field.dart：手势签到的 3×3 图案输入：用原始指针事件，不走手势竞技场（弹层的拖动关闭抢不走）；画错的图案标红留到下一次按下（[人工决策] 在文件头）。
+  - chaoxing_gesture_field.dart：手势签到的 3×3 图案输入与获取后的图案预览：用原始指针事件，不走手势竞技场（弹层的拖动关闭抢不走）；画错的图案标红留到下一次按下（[人工决策] 在文件头）。
   - chaoxing_captcha_dialog.dart：滑块验证弹窗，底图上拖缺口块，不通过自动换一张。
   - chaoxing_image_pick.dart：人脸照片取图（相册或拍摄，进 3:4 裁剪页）、现场拍摄与相册一次选多张；取图用注入的 ToolboxImagePick，留下的文件读成字节后即删（人脸属于生物特征，不在缓存留存）。
   - chaoxing_face_sheet.dart：人脸照片弹层：预览、用过几次、⋯里保存到本机与删除；「用学习通里存的那张」先重处理再入列表（[人工决策] 在文件内）。
@@ -59,7 +59,7 @@
   - chaoxing_settings_sheet.dart：签到设置弹层（学校单位始终显示、只挂一个时只读，[人工决策] 在文件内；推断用哪份课表并只读写明这次实际用的哪份、模拟的客户端；点了就勾上，存的时候都不禁用，也不等列表）与修复账号时重输密码的对话框。
   - chaoxing_sign_notices.dart：签到弹层里的时间提示与签退提示；往期活动照样能签、提示可能记为迟到（[人工决策] 在文件内）。
   - chaoxing_activity_card.dart：各页共用的活动卡片、签到入口 ChaoxingSignLauncher、一组签到的列表页 ChaoxingActivitiesPage 与二级页刷新按钮（顶栏玻璃圆钮，刷新中在圆钮里原地转）；整页读取失败用 theme 的 CampusLoadError。
-  - chaoxing_group_page.dart：群聊签到：先列群（一次请求、最多 200 个，可搜、可置顶、同名合并），点进一项才拉那几个群的消息（[人工决策] 在文件头）。
+  - chaoxing_group_page.dart：群聊签到：先列群（一次请求、最多 200 个，可搜、可置顶、同名合并，课程入口预填搜索），点进一项才拉那几个群的消息（[人工决策] 在文件头）。
   - chaoxing_history_page.dart：往期签到页（status 不为 1 的活动），复用主列表那一次拉取，不额外请求；列表没读到时显示加载或原因与重试，不写「还没有」。
   - chaoxing_course_page.dart：按课程查看：可搜课名、老师与学校，可置顶，同名课程合并；课程没读到时同上。
 
@@ -71,7 +71,7 @@
 - 凭据：不碰教务凭据与 cookie；学习通密码与 cookie 只进系统安全存储，业务库只存账号索引；本机不存签到记录与群消息。
 - 扫码页在 page 层，百宝箱用组合根注入的 ToolboxQrScan（单次）与 ToolboxQrWatch（连续）取二维码原文，不依赖 page。
 - 本应用课表经组合根注入的 ToolboxTimetable 读（application/campus_timetable.dart，只读本地、不联网），只在本机比对课名与时间，不发给学习通；不依赖教务相关的层。
-- 设备信息与 OAID 只在学习通签到时取，加密后只发给学习通，不在本机另存。OAID 库自带的电话状态、存储、写设置与广告 ID 权限在清单里移除；它带入的华为、荣耀广告标识 SDK 列在隐私政策附录一（第三方 SDK 与服务），增删这类 SDK 时同步改隐私政策。
+- 原始设备信息与 OAID 只在用时现取，加密后只发给学习通，不在本机另存；账号的随机设备标识、使用的机型与设备码保存在账号行，随账号删除，条数受 accountLimit 限制。OAID 库自带的电话状态、存储、写设置与广告 ID 权限在清单里移除；它带入的华为、荣耀广告标识 SDK 列在隐私政策附录一（第三方 SDK 与服务），增删这类 SDK 时同步改隐私政策。
 - 依赖仓库按组限定（android/build.gradle.kts 的 thirdPartyRepositoryGroups）：JitPack 只给 OAID 库与 uCrop，华为、荣耀仓库只给各自的组；新增走这几个仓库的依赖先登记它的组。
 - 位置：提交口径 BD-09，WGS-84、GCJ-02 先在 chaoxing_location.dart 换算，再按小范围随机偏移（超范围时收紧到 0.00001 重试一次）；手输坐标按高德 GCJ-02；坐标系尚未用真账号校准。默认选点是这门课上次签到用的 → 上次签到用的 → 当前位置，地图用不了时预填进经纬度框；不拿老师的签到点当默认（11-09 删除「签到点附近」，人工决策在 chaoxing_map_page.dart，含别再加回的理由）。详情给了老师坐标时只画范围圈，-1 占位或不在国内范围的当没有（chaoxingUsablePoint）；不读签到前检查网页里的坐标；不做被判出界后连续提交探测距离。定位只在打开位置签到时申请（仅使用期间、不后台定位）；隐私政策第七节写位置签到与记住的位置、附录一列网页版高德（加载的域名与发去的数据），学习通同意说明为第 6 版（第 5 版起写明在本机读本应用课表，第 6 版改正为网页版高德与系统定位，人工决策在 chaoxing_page.dart 的 chaoxingConsentVersion）。
 - 代签：
@@ -84,6 +84,8 @@
 - 地图是网页版高德，任何架构都能跑（x86_64 模拟器也有地图），要联网加载高德的脚本与图块；没有原生 SDK，也就没有混淆规则与清单声明的要求。
 
 # 测试
+
+- chaoxing_upgrade_test.dart：设备冲突的单次恢复、并发与重登持久化、旧库迁移，Cookie 与新线路的重发边界、人脸确认上限、静态码和新版凭据包。
 
 - chaoxing_protocol_test.dart：协议、设备信息与设备码、学校单位、课表推断与坐标转换、人脸公钥与签名、验证码自动找缺口（合成题目 syntheticCaptcha 在 chaoxing_fake_server.dart）。
 - chaoxing_store_test.dart：本机库、上限与升级。chaoxing_batch_test.dart：多人连签的顺序、间隔、停止与强制。
