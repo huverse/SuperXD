@@ -21,7 +21,7 @@ tool/verify_toolbox.dart为手动Android原生下载验证入口，不进入正�
 - 发版由流水线.github/workflows/release.yml全自动完成：改了版本号的提交合并到main即构建与发布，不再要网页批准；发版的关口是合并带新版本号的PR本身，没改版本号的PR不发布APK（[人工决策]在工作流文件头）：
   1. 升版本：维护者说发版时，在这一轮那条PR的最后一个提交里升版本（11-19起不再单开一条升版本PR，省一整轮CI；没说发版就只写Unreleased）：pubspec.yaml的version改成新版本名、构建号加一；CHANGELOG.md的Unreleased改成「## <版本名> - <日期>」，最前面加「### 更新说明」，写几行面向用户的话（每条一行，合计不超过4000字），它就是应用内更新弹窗里的说明。test/release_changelog_test.dart检查最新版本节取得出更新说明。
   2. 合并到main后，流水线核对：还没有v<版本名>标签、构建号比上一版大、CHANGELOG有版本节和更新说明，都满足才构建；只改pubspec其他内容不会触发。
-  3. 接着自动：构建三个架构的Alpha包，并在macOS机器上构建iOS未签名包（核对包名、构建号与小组件扩展，附在Release上、校验和接在SHA256SUMS后面，不传中转）；逐个核对签名证书（等于工作流里的RELEASE_CERT_SHA256、只有一个签名者）、包名、版本号、不可调试与架构；生成SHA256SUMS、Release正文（tool/release_body.md套CHANGELOG版本节）与版本清单alpha.json（按架构签名，再按客户端源码内置的公钥验一遍）；打标签发GitHub Release并下载回来校验；确认中转能透传签名后经受限账号传中转（先包、最后清单，再删旧包）；在公网逐架构核对清单（含签名信封）与断点下载。
+  3. 接着自动：三个架构的Alpha包各在一台机器上同时构建，并在macOS机器上构建iOS未签名包（核对包名、构建号与小组件扩展，附在Release上、校验和接在SHA256SUMS后面，不传中转）；逐个核对签名证书（等于工作流里的RELEASE_CERT_SHA256、只有一个签名者）、包名、版本号、不可调试与架构；生成SHA256SUMS、Release正文（tool/release_body.md套CHANGELOG版本节）与版本清单alpha.json（按架构签名，再按客户端源码内置的公钥验一遍）；打标签发GitHub Release并下载回来校验；确认中转能透传签名后经受限账号传中转（先包、最后清单，再删旧包）；在公网逐架构核对清单（含签名信封）与断点下载。
   4. 某步失败在Actions里重跑失败的作业：已有的Release不再重建，中转上传可以重复执行。
 - 替换已发的版本（发出后才发现问题）：版本名不变、构建号加一，合并带新版本号的PR之前先删掉这个版本的Release与标签（gh release delete v<版本名> --cleanup-tag），流水线按新提交重发、覆盖中转上同名安装包；装着旧构建号的在应用内会收到更新。
 - 试跑：在Actions里手动运行Release（默认勾选dry_run），只构建、核对、生成清单并试连中转，不发Release、不改中转。改了发版流程、签名或构建配置后先试跑。
@@ -60,14 +60,14 @@ ORG_GRADLE_PROJECT_superxdSigningProperties=/仓库外的绝对路径/signing.pr
 - 界面库升级前要走查：liquid_glass_widgets 不进合并的那条、单独一条 PR，它和 morphnext、flutter_slidable、lucide_icons_flutter 这类改外观的库升级后，先看基准图测试（test/golden_test.dart）过没过、差异图是否在意料之中，再在模拟器上看受影响的页面、深浅色、字号与转场，看过再合并。
 - 不让 Dependabot 提的升级写进 dependabot.yml 的 ignore 并注明原因（如 permission_handler 13 要 compileSdk 37），条件满足后删掉那条。
 - iOS 依赖锁定：CocoaPods 的 ios/Podfile.lock 与 Swift Package 的 Package.resolved 都提交进仓库，CI 与发版的 iOS 作业构建后核对它们没被改写，被改写或新生成就失败（[人工决策]在 ci.yml）。本机是 Linux、没有 Mac，改了 iOS 依赖（升降插件、改 ios/Podfile）后这样取新锁文件：
-  1. 推送分支，等 CI 的 iOS build 在「Check iOS lockfiles」失败。
+  1. 推送分支，等 CI 的 iOS release build 在「Check iOS lockfiles」失败（汇总项 iOS build 随之失败）。
   2. 下载这次运行的产物：gh run download <运行号> -n ios-lockfiles -D <临时目录>，里面的路径相对 ios 目录。
   3. 用 git diff --no-index 对照仓库里的旧锁文件，确认变化只来自这次改动的依赖，放回 ios 下同样的位置提交，再推一次，直到 iOS build 通过。
 - 安卓第三方仓库：android/build.gradle.kts 把 JitPack 与华为、荣耀仓库限定为各自该给的组。11-19 起 Gradle 依赖校验只核对这几组（[人工决策]在 android/build.gradle.kts）：android/gradle/verification-metadata.xml 用一条反向信任规则信任其余一切，只给这几组记 SHA-256，test/legal_page_test.dart 核对两边的组一致。
   - 对不上时 Android build 失败（报告里写哪个包、哪个仓库）。OAID 或 image_cropper 升级、这几个仓库加减组时，先确认新版本来源可信，再在 android 目录重新生成：PUB_HOSTED_URL=https://pub.dev ORG_GRADLE_PROJECT_superxdSigningProperties=<仓库外的 signing.properties> ./gradlew --write-verification-metadata sha256 :app:assembleAlphaRelease -Ptarget-platform=android-arm64，看 diff 只多了这次升级的包再提交；加减组时先改信任规则那一行。Dependabot 不改这个文件，它的这类 PR 要在本机补一个提交。
 - 没选全量校验（2026-11 试过）：全量生成有一千三百多个组件、六百多 KB（含 Flutter 引擎各构建模式的包与插件测试用的库），Dependabot 不改这个文件，pub 的插件升级、Gradle 的升级与每次升 Flutter（引擎包的版本跟着变）都要重新生成。Google、Maven Central 与 Flutter 的包所在仓库本身签名、不可改，按组信任；JitPack 按 GitHub 标签现编、标签能被改指，厂商仓库审核少，所以只钉这几组。
 - 发布来源证明：发版流水线发 Release 之前，给各架构安装包与 iOS 未签名包生成 SLSA 构建来源证明（[人工决策]在 release.yml 的 github 作业）。核对：gh attestation verify SuperXD-<版本名>-arm64-v8a.apk -R huverse/SuperXD，要更严再加 --signer-workflow huverse/SuperXD/.github/workflows/release.yml --source-ref refs/heads/main；iOS 包要在重新签名之前核对。它证明文件由本仓库这条流水线在哪个提交上构建，不代替安装时的签名证书核对。
-- 覆盖率门槛：CI 的 Flutter 作业带覆盖率跑测试，tool/coverage_check.dart 算 lib 的合计行覆盖率，低于工具里的门槛就失败。新代码带测试；门槛只在覆盖率确实涨上去后调高，不为过线调低。
+- 覆盖率门槛：CI 把测试按文件分 4 片带覆盖率跑，汇总作业 Flutter analyze and test 合并四份后由 tool/coverage_check.dart 算 lib 的合计行覆盖率，低于工具里的门槛就失败。新代码带测试；门槛只在覆盖率确实涨上去后调高，不为过线调低。
 
 # 许可与第三方
 
