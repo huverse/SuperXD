@@ -18,6 +18,7 @@ import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/account_gateway.dart';
+import 'package:superxd/edu/edu_adapters.dart';
 import 'package:superxd/local/account_store.dart';
 import 'package:superxd/local/credential_store.dart';
 import 'package:superxd/local/diagnostic_log.dart';
@@ -146,7 +147,7 @@ Future<void> _runHeadless(DateTime deadline) async {
     await headlessAutoSync(deadline, support: support, claim: claim, openGateway: () async {
       final store = await AccountStore.open();
       _release = store.release;
-      return AccountGateway(store: store, credentials: SecureCredentialStore());
+      return AccountGateway(store: store, credentials: SecureCredentialStore(), adapters: const EduAdapters());
     });
   } finally {
     claim.close();
