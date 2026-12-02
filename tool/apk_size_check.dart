@@ -17,7 +17,9 @@ import 'dart:io';
 // 11-29 用户选 wxscan 补认后调高：arm64 增加 wxscan 与 TensorFlow Lite 约 5MB，图片格式解码器已关闭，识别模型不打包。
 // 本机完整 production profile 包为 147,758,172 字节；补认选择见 page/qr_decode.dart 的人工决策。
 // 11-30 用户选择内置远处二维码定位与小码增强模型（约 1.05MiB），基数按清除旧 APK 后的完整 profile 包更新。
-const apkBudgetBytes = 148856581 + apkBudgetSlack;
+// 12-02 教务插件引入自维护 superxd_qjs：同机同口径 main 基线 149,512,009 字节，引擎包 151,020,610 字节，增加 1,508,601 字节；
+// 其中 arm64 libsuperxd_qjs.so 为 1,496,680 字节。两次均从清除旧 APK 的构建状态打包；保留原 1MiB 工具链浮动余量。
+const apkBudgetBytes = 151020610 + apkBudgetSlack;
 const apkBudgetSlack = 1024 * 1024;
 
 void main(List<String> args) {

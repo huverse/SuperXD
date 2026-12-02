@@ -31,6 +31,12 @@ jobs:
           cache: true
       - run: flutter pub get --enforce-lockfile
       - run: flutter analyze
+      - name: Analyze vendored JavaScript engine
+        working-directory: packages/superxd_qjs
+        run: |
+          dart pub get
+          dart analyze
+          sha256sum -c QUICKJS_SHA256SUMS
 
   flutter-test:
     name: Flutter test (${{ matrix.shard }})
@@ -151,6 +157,7 @@ jobs:
   # [人工决策-2026-11-19 13:27:19] iOS 构建按改动范围跑（用户选定的流程提速：iOS 构建加模拟器冒烟每条 PR 要 14–31 分钟，是最慢的一项）：
   # PR 上只有动了 iOS 宿主、依赖、组合根（lib/main.dart、lib/app_*.dart）、设备适配（lib/device）、这份工作流，或改到的 dart 文件里用了原生通道、
   # 平台判断或 UiKitView 时才编 iOS 与冒烟，其余 PR 这一项跳过（跳过的必需检查算通过）；推到 main 与手动运行照常全跑，发版流水线照常编 iOS。
+  # [人工决策-2026-12-02 18:20:25] 教务脚本选用自维护 dart_qjs 修补版；首次引入及以后包内改动（含 C 源码）都编 iOS。
   changes:
     name: Changed paths
     runs-on: ubuntu-latest
@@ -173,7 +180,7 @@ jobs:
           fi
           git diff --name-only "$BASE"...HEAD > changed.txt
           ios=false
-          if grep -qE '^(ios/|pubspec\.(yaml|lock)$|\.github/workflows/ci\.yml$|lib/(main|app_[a-z_]+)\.dart$|lib/device/)' changed.txt; then
+          if grep -qE '^(ios/|packages/superxd_qjs/|pubspec\.(yaml|lock)$|\.github/workflows/ci\.yml$|lib/(main|app_[a-z_]+)\.dart$|lib/device/)' changed.txt; then
             ios=true
           else
             while IFS= read -r file; do

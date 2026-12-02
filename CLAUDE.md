@@ -15,6 +15,7 @@
 - 公开 Alpha 测试，仓库公开、以 GPL-3.0 开源（curve_geometry.dart 例外，见 README 许可一节）。Flutter 与 Dart 版本以 CI 配置和 pubspec.yaml 为准，依赖锁定在 pubspec.lock。
 - 相关文档：设计语言 UITEMP/design_language.md；README.md（定位、全部功能按用户定的轻重分档写、现状与已知限制、数据去向、架构与从源码构建，分档的 [人工决策] 在文件顶部注释；工具的操作细节链到 docs）；百宝箱说明 docs/toolbox.md、常见问题 docs/faq.md，README 截图与首屏拼图在 docs/images（tool/readme_demo.dart 的合成数据拍）；发布、签名与贡献约定 CONTRIBUTING.md；变更记录 CHANGELOG.md。功能、数据流向或隐私政策变了，README 的功能小节、现状与已知限制、数据去向与 docs 两页一起看要不要改。
 - 教务适配公开规范：docs/edu_plugins/platform.md（内置、配置与脚本适配的端口、安全边界和阶段验收；脚本相关草案在对应阶段定稿）。
+- packages/superxd_qjs：自维护的纯 Dart QuickJS 引擎包，来源、补丁、许可、vendor 哈希与升级步骤见包内 README.md，文件职责及分析命令见包内 CLAUDE.md；引擎接入冒烟在 edu_engine_smoke_test.dart。
 - P2 学校注册表：application/edu_schools.dart 与 local/edu_school_memory.dart，学校配置是设备级可备份数据，最多 20 所自填学校；组合根在创建 AccountGateway 前加载注册表，登录与后台按学校 id 创建适配。
 
 # 常用命令
