@@ -84,7 +84,8 @@ void main() {
 
       final loggedOut = AppSession(FixtureAccounts(inner, signedIn: false));
       await loggedOut.restore();
-      await tester.pumpWidget(SuperXdApp(session: loggedOut, backgroundPhase: .18, services: AppServices(display: display, toolbox: fixture.runtime)));
+      final schools = await tester.runAsync(fixtureSchools);
+      await tester.pumpWidget(SuperXdApp(session: loggedOut, backgroundPhase: .18, services: AppServices(display: display, toolbox: fixture.runtime, schools: schools)));
       await tester.pumpAndSettle();
       expect(_problems(tester), isEmpty, reason: '登录页');
       // 同意行：「用户协议 和 隐私政策」整组在同一行，换行后行距按文字排，不按 48 的按钮触区撑开。
@@ -102,6 +103,17 @@ void main() {
       // 记住账号与同意行的勾选框中心、文字左边对齐（11-19 用户截图里两行各偏几个点）。
       expect(tester.getCenter(find.byKey(const ValueKey('remember-account'))).dx, closeTo(tester.getCenter(find.byKey(const ValueKey('agree-terms'))).dx, .5));
       expect(tester.getTopLeft(find.text('记住账号')).dx, closeTo(tester.getTopLeft(agree).dx, .5));
+      // 选择学校与添加学校（人工决策见 school_pages.dart 文件头）。
+      await tester.tap(find.text('山东现代学院'));
+      await tester.pumpAndSettle();
+      expect(_problems(tester), isEmpty, reason: '选择学校页');
+      await tester.tap(find.text('添加学校'));
+      await tester.pumpAndSettle();
+      expect(_problems(tester), isEmpty, reason: '添加学校页');
+      await tester.tap(find.text('添加').last);
+      await tester.pumpAndSettle();
+      expect(find.text('请输入有效的 http 或 https 教务地址'), findsOneWidget);
+      expect(_problems(tester), isEmpty, reason: '添加学校页的错误提示');
       await tester.pumpWidget(const SizedBox());
       loggedOut.dispose();
 

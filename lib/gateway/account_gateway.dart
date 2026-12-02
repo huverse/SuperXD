@@ -25,12 +25,14 @@ import 'package:superxd/edu/kingo_adapter.dart';
 
 // 门面只选择固定账号上下文；协议、缓存和课表业务仍由原网关负责。
 class AccountGateway extends AccountAccess {
-  AccountGateway({required this.store, this.clientFactory, this.credentials, DateTime Function()? now, this.adapters})
+  AccountGateway({required this.store, this.clientFactory, this.credentials, DateTime Function()? now, this.adapters, this.adaptersFactory, this.schoolBindingGuard})
       : _now = now ?? DateTime.now;
 
   final AccountStore store;
   final CredentialStore? credentials;
   final EduAdapters? adapters;
+  final EduAdapters Function()? adaptersFactory;
+  final SchoolBindingGuard? schoolBindingGuard;
   String? _accountNotice;
   int _recoveryEpoch = 0;
   EduAdapter? _recoveryClient;
@@ -68,10 +70,17 @@ class AccountGateway extends AccountAccess {
   SessionView? get activeSession => _active?.session;
   @override
   AccountIdentity? get activeIdentity => _active?.identity;
+  @override
+  SchoolProfile? get activeSchool => _active?.gateway.adapter.school;
+  @override
+  AccountAdapterBinding? get activeAdapterBinding {
+    final adapter = _active?.gateway.adapter;
+    return adapter == null ? null : AccountAdapterBinding(schoolId: adapter.school.id, adapterId: adapter.school.adapterId, adapterVersion: adapter.version);
+  }
 
-  EduAdapter _newClient({String? source, AccountAdapterBinding? binding}) => clientFactory != null
+  EduAdapter _newClient({String? source, String? schoolId, AccountAdapterBinding? binding}) => clientFactory != null
       ? KingoAdapter(client: clientFactory!())
-      : (adapters ?? const EduAdapters()).create(source: source, binding: binding);
+      : (adaptersFactory?.call() ?? adapters ?? const EduAdapters()).create(source: source, schoolId: schoolId, binding: binding);
 
   // [人工决策-2026-11-14 11:07:58] 启动不等教务（用户选「先进应用、后台重登」，大厂的离线优先做法；查明 11-14 事故另有原因后用户仍选保留）：
   // 原来本机会话行没了时，启动卡在「正在恢复账号」联网自动登录（串行九个请求、每个 25 秒，教务慢时最长近 4 分钟、不能跳过，中途退出重进从头再来），
@@ -134,18 +143,18 @@ class AccountGateway extends AccountAccess {
   }));
 
   @override
-  Future<GatewayResult<LoginView>> login(String account, String password) => _login(account, password);
+  Future<GatewayResult<LoginView>> login(String account, String password, {String? schoolId}) => _login(account, password, schoolId: schoolId);
 
   @override
-  Future<GatewayResult<LoginView>> loginRemembered(String account, String password, {required bool remember}) => _login(account, password, remember: remember);
+  Future<GatewayResult<LoginView>> loginRemembered(String account, String password, {required bool remember, String? schoolId}) => _login(account, password, remember: remember, schoolId: schoolId);
 
-  Future<GatewayResult<LoginView>> _login(String account, String password, {bool? remember}) {
+  Future<GatewayResult<LoginView>> _login(String account, String password, {bool? remember, String? schoolId}) {
     _cancelRecovery();
     return _guard(() async {
     final pending = await _transition.synchronized(() {
       if (_closed) return null;
       _cancelPending();
-      final candidate = _PendingLogin(epoch: _attemptEpoch, auth: EduAuth(adapter: _newClient(), now: _now), remember: remember, credential: remember == true ? RememberedCredential(account: account, password: password) : null);
+      final candidate = _PendingLogin(epoch: _attemptEpoch, auth: EduAuth(adapter: _newClient(schoolId: schoolId), now: _now), remember: remember, credential: remember == true ? RememberedCredential(account: account, password: password) : null);
       _pending = candidate;
       return candidate;
     });
@@ -223,6 +232,24 @@ class AccountGateway extends AccountAccess {
         _cancelPending();
       }
     }
+    final guard = schoolBindingGuard;
+    if (guard == null) return _activateLogin(pending, result, identity);
+    try {
+      return await guard(pending.auth.adapter.school, () async {
+        // 等学校锁时取消了登录，既不写入也不让旧结果清掉新的尝试。
+        if (!_isPending(pending)) return _changed<LoginView>();
+        return _activateLogin(pending, result, identity);
+      });
+    } on EduAdapterException catch (error, stack) {
+      campusLog('[AccountGateway] action=bind_school errorType=${error.runtimeType}\n$stack');
+      if (!_isPending(pending)) return _changed();
+      _cancelPending();
+      return _fail(GatewayCode.adapterUnavailable, error.message);
+    }
+  });
+
+  // 调用方已持有账号切换锁；有学校注册表时，同时持有学校变更锁直至提交或回滚完成。
+  Future<GatewayResult<LoginView>> _activateLogin(_PendingLogin pending, GatewayResult<LoginView> result, AccountIdentity identity) async {
     final old = _active;
     final sameAccount = old != null && store.keyOf(old.identity) == store.keyOf(identity);
     AppDatabase? database;
@@ -326,7 +353,7 @@ class AccountGateway extends AccountAccess {
       _changing = false;
       if (committed) notifyListeners();
     }
-  });
+  }
 
   void _cancelPending() {
     _attemptEpoch++;

@@ -22,16 +22,22 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 String accountDetail(SessionView? account) => account == null ? '' : [if (account.name.isNotEmpty) account.loginId, account.className].where((part) => part.isNotEmpty).join(' · ');
 
 // 账号卡标题：姓名加次要色副标题，“我的”页（只传姓名）与账号页共用。
+// [人工决策-2026-12-02 18:29:56] 账号页的账号卡在姓名下多一行学校名（能选学校以后，同一学号可能在两所学校各有一个账号），学号 · 班级在它下面。
 class AccountTitle extends StatelessWidget {
-  const AccountTitle({super.key, required this.name, this.detail = ''});
+  const AccountTitle({super.key, required this.name, this.detail = '', this.school = ''});
   final String name;
   final String detail;
+  final String school;
 
   @override
-  Widget build(BuildContext context) => Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-    Text(name.isEmpty ? '我的账号' : name, style: Theme.of(context).textTheme.titleLarge),
-    if (detail.isNotEmpty) ...[const SizedBox(height: 2), DotSeparatedText(detail, style: TextStyle(fontSize: 14, color: CampusPalette.of(context).onSurfaceVariant))],
-  ]);
+  Widget build(BuildContext context) {
+    final secondary = TextStyle(fontSize: 14, color: CampusPalette.of(context).onSurfaceVariant);
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+      Text(name.isEmpty ? '我的账号' : name, style: Theme.of(context).textTheme.titleLarge),
+      if (school.isNotEmpty) ...[const SizedBox(height: 2), Text(school, style: secondary)],
+      if (detail.isNotEmpty) ...[const SizedBox(height: 2), DotSeparatedText(detail, style: secondary)],
+    ]);
+  }
 }
 
 // [人工决策-2026-10-05 01:28:53] 账号操作收进“我的”头像卡进入的账号页（同 iOS Apple ID）：记住账号、切换账号、导入旧版本数据一组，退出登录单独一组、红字放最底。
@@ -136,7 +142,7 @@ class _AccountPageState extends State<AccountPage> {
           CampusSurface(padding: const EdgeInsets.all(20), child: Row(children: [
             CircleAvatar(radius: 28, backgroundColor: colors.surfaceSelected, child: CampusIcon(CampusIcons.account, color: colors.primary, size: 28)),
             const SizedBox(width: 16),
-            Expanded(child: AccountTitle(name: widget.name, detail: accountDetail(widget.session.gateway.activeSession))),
+            Expanded(child: AccountTitle(name: widget.name, detail: accountDetail(widget.session.gateway.activeSession), school: widget.session.gateway.activeSchool?.name ?? '')),
           ])),
           const SizedBox(height: 16),
           // 多行卡片去掉横向内边距，行自带 20 边距：按下变暗时整行铺满卡片宽度，同 iOS 分组列表。

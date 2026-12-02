@@ -411,7 +411,7 @@ class _DemoAccounts extends AccountAccess {
   @override
   Future<GatewayResult<SessionView>> restoreSession() async => GatewayResult(ok: true, source: 'local', fetchedAt: DateTime.now().toUtc().toIso8601String(), data: _student);
   @override
-  Future<GatewayResult<LoginView>> login(String account, String password) async => GatewayResult(ok: true, source: 'local', fetchedAt: DateTime.now().toUtc().toIso8601String(), data: LoginView(session: _student));
+  Future<GatewayResult<LoginView>> login(String account, String password, {String? schoolId}) async => GatewayResult(ok: true, source: 'local', fetchedAt: DateTime.now().toUtc().toIso8601String(), data: LoginView(session: _student));
   @override
   Future<void> cancelLogin() async {}
   @override

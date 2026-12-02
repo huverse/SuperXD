@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as path;
+import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/application/quick_nav.dart';
 import 'package:superxd/application/account_diagnostics.dart';
@@ -40,6 +41,10 @@ import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/painting.dart';
 import 'package:superxd/domain/pass.dart';
 import 'package:superxd/domain/rollout.dart';
+import 'package:superxd/application/edu_schools.dart';
+import 'package:superxd/local/edu_school_memory.dart';
+import 'package:superxd/local/account_store.dart';
+import 'package:superxd/edu/builtin_schools.dart';
 import 'package:superxd/domain/unlock.dart';
 import 'package:superxd/local/app_update_memory.dart';
 import 'package:superxd/local/developer_note_memory.dart';
@@ -70,7 +75,7 @@ import 'package:superxd/relay/relay_pass_client.dart';
 // 组合根造好的设备级服务（[人工决策-2026-11-16 17:26:21] 组合根改应用模块，用户选定架构推荐方案）：打包成一份交给应用外壳、账号应用与路由，
 // 新功能只在这里加一个字段，不再在 SuperXdApp、账号应用与 buildRouter 三处各加一个参数。为空的表示这项没有（没配中转、测试没给），页面照各自的规则藏起入口。
 class AppServices {
-  const AppServices({this.display, this.toolbox, this.playground, this.reminders, this.social, this.nearby, this.updates, this.legal, this.developer, this.logs, this.paintings, this.shortcuts, this.notes, this.festivals, this.appAccounts, this.diagnostics, this.challenges, this.unlocks, this.leisure, this.moments, this.autoSync, this.health, this.network, this.features, this.passes, this.quickNav});
+  const AppServices({this.display, this.toolbox, this.playground, this.reminders, this.social, this.nearby, this.updates, this.legal, this.developer, this.logs, this.paintings, this.shortcuts, this.notes, this.festivals, this.appAccounts, this.diagnostics, this.challenges, this.unlocks, this.leisure, this.moments, this.autoSync, this.health, this.network, this.features, this.passes, this.quickNav, this.schools});
   // 显示设置；为空时用一份只在内存里的。
   final DisplaySettings? display;
   // 百宝箱运行时；为空时外壳按注册表自己建。
@@ -117,6 +122,16 @@ class AppServices {
   final PassAccess? passes;
   // 今天页侧栏的常用与最近（人工决策见 page/side_drawer.dart）；为空时（测试）今天页没有侧栏。
   final QuickNav? quickNav;
+  // 学校注册表（设备级配置，P2）：启动时加载后交给账号门面与登录页。
+  final EduSchools? schools;
+}
+
+// 前台和无界面后台共用：本机配置先加载，账号网关才可同步按绑定造适配。
+Future<EduSchools> openEduSchools(Directory support, AccountStore accounts) async {
+  final memory = await FileEduSchoolMemory.open(File(path.join(support.path, 'edu_schools.json')));
+  final schools = EduSchools(memory: memory, builtins: const [builtinKingoSchool], bindingCount: accounts.bindingCountForSchool, mutationLock: Lock());
+  await schools.load();
+  return schools;
 }
 
 // 中转服务地址来自构建参数 SUPERXD_RELAY；未配置或格式不对时私信与应用更新都不可用，不猜默认地址。

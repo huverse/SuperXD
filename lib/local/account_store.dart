@@ -24,7 +24,7 @@ class AccountStore {
   static Future<AccountStore> open({String? directory, bool reclaim = false}) async {
     final root = path.normalize(path.absolute(directory ?? await getDatabasesPath()));
     await Directory(root).create(recursive: true);
-    final index = await databaseFactory.openDatabase(path.join(root, 'account_index.db'), options: OpenDatabaseOptions(version: 2, singleInstance: reclaim, rollbackActiveTransactionOnOpen: reclaim,
+    final index = await databaseFactory.openDatabase(path.join(root, 'account_index.db'), options: OpenDatabaseOptions(version: 3, singleInstance: reclaim, rollbackActiveTransactionOnOpen: reclaim,
       onCreate: (db, version) async {
         await db.execute('''
 CREATE TABLE account (
@@ -49,6 +49,7 @@ CREATE TABLE legacy_claim (
   account_key TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('claimed', 'done'))
 )''');
+        await db.execute('CREATE INDEX account_school_binding ON account (school_id)');
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -57,6 +58,7 @@ CREATE TABLE legacy_claim (
             if (!columns.contains(column)) await db.execute('ALTER TABLE account ADD COLUMN $column TEXT');
           }
         }
+        if (oldVersion < 3) await db.execute('CREATE INDEX IF NOT EXISTS account_school_binding ON account (school_id)');
       },
     ));
     return AccountStore._(index, root, reclaim);
@@ -64,14 +66,7 @@ CREATE TABLE legacy_claim (
 
   // URL 保留校园部署的 base path；端口、大小写和末尾斜线的等价写法共用账号库。
   AccountIdentity _normalize(AccountIdentity identity) {
-    final source = Uri.parse(identity.source.trim()).normalizePath();
-    if ((source.scheme != 'http' && source.scheme != 'https') || source.host.isEmpty || source.userInfo.isNotEmpty || source.hasQuery || source.hasFragment) {
-      throw ArgumentError.value(identity.source, 'source', '教务来源必须是无凭据、查询或片段的 HTTP(S) base URL');
-    }
-    final loginId = identity.loginId.trim();
-    if (loginId.isEmpty) throw ArgumentError.value(identity.loginId, 'loginId', '必须使用教务确认的非空账号');
-    final basePath = source.path.replaceFirst(RegExp(r'/+$'), '');
-    return AccountIdentity(source: '${source.origin}$basePath', loginId: loginId);
+    return normalizeAccountIdentity(identity);
   }
 
   String keyOf(AccountIdentity identity) {
@@ -119,6 +114,11 @@ ON CONFLICT(account_key) DO UPDATE SET display_name = CASE WHEN excluded.display
       throw const FormatException('教务适配绑定不完整');
     }
     return AccountAdapterBinding(schoolId: row['school_id'] as String, adapterId: row['adapter_id'] as String, adapterVersion: row['adapter_version'] as String);
+  }
+
+  Future<int> bindingCountForSchool(String schoolId) async {
+    final rows = await _index.rawQuery('SELECT COUNT(*) AS count FROM account WHERE school_id = ?', [schoolId]);
+    return (rows.single['count'] as int?) ?? 0;
   }
 
   Future<void> saveBinding(AccountIdentity identity, AccountAdapterBinding? binding) async {

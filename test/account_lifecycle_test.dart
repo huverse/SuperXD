@@ -999,7 +999,7 @@ class _Accounts extends AccountAccess {
     return GatewayResult(ok: true, source: 'edu', fetchedAt: '', data: LoginView(session: _active));
   }
   @override
-  Future<GatewayResult<LoginView>> loginRemembered(String account, String password, {required bool remember}) async {
+  Future<GatewayResult<LoginView>> loginRemembered(String account, String password, {required bool remember, String? schoolId}) async {
     rememberRequests.add(remember);
     if (password != 'wrong') remembered = remember;
     return login(account, password);
@@ -1017,7 +1017,7 @@ class _Accounts extends AccountAccess {
   @override
   Future<GatewayResult<SessionView>> restoreSession() async => GatewayResult(ok: _active != null, source: 'local', fetchedAt: 'stamp', data: _active);
   @override
-  Future<GatewayResult<LoginView>> login(String account, String password) async {
+  Future<GatewayResult<LoginView>> login(String account, String password, {String? schoolId}) async {
     if (password == 'wrong') return const GatewayResult(ok: false, source: 'edu', fetchedAt: 'stamp', error: GatewayError(code: 'PASSWORD_WRONG', message: '密码错误'));
     _active = SessionView(loginId: account, name: '用户$account', className: '');
     _generation++;

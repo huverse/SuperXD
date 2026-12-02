@@ -153,6 +153,7 @@ void main() async {
   // 开库时接管同一进程里旧引擎遗留的账号库连接、回滚停在中间的事务（人工决策见 local/account_store.dart 的 open）。
   final foregroundClaim = claimAccountStore();
   final storeOpen = foregroundClaim.then((_) => AccountStore.open(reclaim: true));
+  final schoolsOpen = storeOpen.then((store) => openEduSchools(support, store));
   // 衬线等要下载的字体（人工决策见 domain/font_pack.dart）：文件在应用支持目录的 font_packs（排除备份）；选着的在显示设置打开时（首帧前）核对并注册，
   // 升级上来还没下的等同意协议与政策之后自动下回来（见下面 ensureFontPack）；没配中转时下不了。
   final fontPacks = FontPackLibrary(directory: Directory(path.join(support.path, 'font_packs')), source: switch (relay) {
@@ -169,7 +170,7 @@ void main() async {
   ensureCampusClock();
   configureCampusIcons();
   registerCampusLicenses();
-  await Future.wait<Object?>([splashOpen, developerOpen, edgeToEdge, portrait, storeOpen, displayOpen, glassLoad, databasesPath, networkOpen, legalOpen, quickOpen]);
+  await Future.wait<Object?>([splashOpen, developerOpen, edgeToEdge, portrait, storeOpen, displayOpen, glassLoad, databasesPath, networkOpen, legalOpen, quickOpen, schoolsOpen]);
   final (:launched, :painting, image: splashImage) = await splashOpen;
   final paintings = await paintingsOpen, developer = await developerOpen, store = await storeOpen, display = await displayOpen;
   final socialDirectory = await databasesPath, legal = await legalOpen;
@@ -178,7 +179,8 @@ void main() async {
 
   watchDeveloperMode(developer, logs, environment: appEnvironment);
   unawaited(recordExitReasons(marker: File(path.join(support.path, 'last_exit_seen')), read: readExitReasons, onAbnormal: (at) => markExit(at)));
-  final session = AppSession(AccountGateway(store: store, credentials: SecureCredentialStore(), adapters: const EduAdapters()));
+  final schools = await schoolsOpen;
+  final session = AppSession(AccountGateway(store: store, credentials: SecureCredentialStore(), adaptersFactory: () => EduAdapters(schools: schools.profiles), schoolBindingGuard: schools.withSchoolBinding));
   // 选壁纸走系统照片选择器：不申请存储权限，只拿到用户选中的那一张（API 36 起插件默认如此，更低版本须显式打开）。
   final picker = ImagePickerPlatform.instance;
   if (picker is ImagePickerAndroid) picker.useAndroidPhotoPicker = true;
@@ -259,7 +261,7 @@ void main() async {
   final splashed = painting != null && splashImage != null;
   final splashGone = ValueNotifier(!splashed);
   final restored = Completer<void>();
-  final services = AppServices(display: display, reminders: reminders, social: social, nearby: nearby, updates: updates, legal: legal, developer: developer, logs: logs, paintings: paintings, shortcuts: shortcuts, notes: notes, festivals: festivals, appAccounts: appAccounts, diagnostics: diagnostics, challenges: challenges, unlocks: unlocks, playground: playground, leisure: leisure, moments: moments, autoSync: autoSync, health: health, network: network, features: rollouts, passes: passes, quickNav: quickNav);
+  final services = AppServices(display: display, reminders: reminders, social: social, nearby: nearby, updates: updates, legal: legal, developer: developer, logs: logs, paintings: paintings, shortcuts: shortcuts, notes: notes, festivals: festivals, appAccounts: appAccounts, diagnostics: diagnostics, challenges: challenges, unlocks: unlocks, playground: playground, leisure: leisure, moments: moments, autoSync: autoSync, health: health, network: network, features: rollouts, passes: passes, quickNav: quickNav, schools: schools);
   final app = SuperXdApp(session: session, services: services, launch: launched, splashGone: splashGone);
   runApp(splashed ? PaintingSplash(painting: painting, image: splashImage, ready: restored.future, onGone: () => splashGone.value = true, child: app) : app);
   // 首帧上屏：健康回报的启动档按这段时长记（只记档位次数，人工决策见 domain/app_health.dart 的 11-17 那条）。

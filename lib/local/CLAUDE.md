@@ -4,6 +4,8 @@
 
 # 文件职责
 
+- edu_school_memory.dart：FileEduSchoolMemory 保存 edu_schools.json（配置保留在备份中），最多 customSchoolLimit 所学校和一个最近选校 id；文件上限 eduSchoolFileLimit，逐项重验并去重、坏项丢弃记日志、未知版本或坏文件按空处理。写入排队、临时文件改名，成功后才发布新快照；删除即清理。
+
 - account_store.dart：账号索引与账号库定位。
   - account_index.db 有三张表：
     - account：账号键、来源、学号、显示名、旧库暂缓标记。显示名是教务姓名，同步课表时记下（saveDisplayName），登录时传空不覆盖已知的；会话被清后靠它补回（displayNameOf）。
@@ -15,7 +17,7 @@
   - 账号库路径为 accounts/账号键.db，打开时校验 owner。
   - 打开方式（人工决策在 open）：前台以 reclaim 打开，账号索引与账号库用单实例并回滚遗留的事务，接管同一进程里旧 Flutter 引擎留下的连接（sqflite 的原生连接在引擎销毁时不关，停在事务中间会一直锁库）；后台自动同步那份引擎用独立连接、用完关掉，而且前台与后台同一时刻只有一份用账号库（sqflite 全进程一条原生线程，两份各开连接会互等锁卡死，人工决策在 app_background_sync.dart 文件头 11-19 那条）；被系统叫停时 release 立即关掉它开过的全部连接（进行中的事务回滚，人工决策在 release）。
   - 旧版单库 superxd.db：用户确认归属后只认领一次，导入目标必须是该账号自己的库。
-  - 账号索引的 school_id、adapter_id、adapter_version 记录适配绑定（旧行全空即默认内置学校）；bindingOf 与 saveBinding 只按账号键读写，activate 可在激活事务内保存，换绑定不换身份键或业务库文件名。升级按缺列补齐，可重复执行，记录数量随已有账号行封顶。
+  - 账号索引的 school_id、adapter_id、adapter_version 记录适配绑定（旧行全空即默认内置学校）；bindingOf 与 saveBinding 只按账号键读写，bindingCountForSchool 按 account_school_binding 索引统计包含非活动账号的学校占用，activate 可在激活事务内保存，换绑定不换身份键或业务库文件名。升级按缺列补齐，可重复执行，记录数量随已有账号行封顶。
 - app_database.dart：单个账号的业务库 AppDatabase（版本号见 openDatabase 的 version）。
   - 表：
     - session：会话与 cookie，只有一行。
@@ -95,6 +97,8 @@
 - AppDatabase 的 revisionSummaries、termStartDate、gradesPayload、insertRevision、openMemory 只有测试或工具在用，删除前先改测试。
 
 # 测试
+
+- edu_schools_test.dart：学校配置文件的读写、版本、字段校验、数量与文件大小上限；edu_school_account_test.dart：账号跨学校隔离、删除占用和后台重新加载。
 
 - 联网偏好的本机记录：network_mode_test.dart；游乐场记录清空：leisure_test.dart。
 - 账号库与旧库：account_store_test.dart、account_isolation_test.dart、legacy_import_test.dart；教务适配绑定与旧索引升级：account_adapter_migration_test.dart。

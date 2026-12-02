@@ -12,6 +12,9 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/app_session.dart';
 import 'package:superxd/application/app_health.dart';
+import 'package:superxd/application/edu_schools.dart';
+import 'package:superxd/domain/school_profile.dart';
+import 'package:superxd/page/school_pages.dart';
 import 'package:superxd/application/app_updates.dart';
 import 'package:superxd/domain/painting.dart';
 import 'package:superxd/gateway/account_access.dart';
@@ -27,10 +30,12 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/page/account_dialogs.dart';
 
 class LoginPage extends StatefulWidget {
-  const LoginPage({super.key, required this.gateway, required this.session, this.switching = false, this.updates, this.health, this.developer, this.logs, this.paintings});
+  const LoginPage({super.key, required this.gateway, required this.session, this.switching = false, this.schools, this.updates, this.health, this.developer, this.logs, this.paintings});
   final AccountAccess gateway;
   final AppSession session;
   final bool switching;
+  // 学校注册表（设备级）；为空时（测试没给）不画「学校」字段，登录用内置学校。
+  final EduSchools? schools;
   // 关于页要的应用更新、开发者模式与本机日志（设备级），没登录也能检查更新、开开发者模式。
   final AppUpdates? updates;
   final AppHealth? health;
@@ -57,10 +62,44 @@ class _LoginPageState extends State<LoginPage> {
 
   Future<void> _chooseRemember(bool value) async {
     if (!value) { setState(() => _remember = false); return; }
+    // 所选学校的教务是 HTTP 明文时才写传输不加密那句（自己添加的学校可能是 HTTPS）；没有学校注册表时是内置学校，照旧写。
+    final school = _school?.profile.id;
+    final plain = _school?.profile.origin.startsWith('http:') ?? true;
     final confirmed = await showCampusConfirm(context, title: '记住账号', action: '同意并开启',
       // 长文案：记住账号的授权说明。
-      message: 'SuperXD本地版的记住账号功能将会把账号鉴权数据加密存储在本地，用于会话失效后自动登录。\n\n仅在此账号成功登录后保存，你可在「我的 › 教务账号」关闭记住账号，或退出登录清除凭据。\n\n本地加密不等于传输加密：当前教务系统使用HTTP。请只在你信任的设备和网络上启用。');
-    if (mounted && confirmed) setState(() => _remember = true);
+      message: 'SuperXD本地版的记住账号功能将会把账号鉴权数据加密存储在本地，用于会话失效后自动登录。\n\n仅在此账号成功登录后保存，你可在「我的 › 教务账号」关闭记住账号，或退出登录清除凭据。\n\n${plain ? '本地加密不等于传输加密：当前教务系统使用HTTP。' : ''}请只在你信任的设备和网络上启用。');
+    // 确认框开着时学校换了（所选的被删），这次确认是按原来那所给的，不算数。
+    if (mounted && confirmed && _school?.profile.id == school) setState(() => _remember = true);
+  }
+
+  // 所选学校：默认上次选的（没选过是内置学校）；学校列表变了（删掉了所选的）回到默认。
+  EduSchoolEntry? _school;
+
+  // [人工决策-2026-12-02 21:49:40] 换成另一所学校时清空密码、取消「记住账号」（P2 审查 R1，用户选了推荐方案）：
+  // 密码和「记住账号」的确认都是对原来那所学校的教务给的（发到哪、是不是 HTTP），换了去向要重新填、重新确认；
+  // 学号与同意协议保留（同意的是本应用的协议，与学校无关），再选同一所不清。所选学校被删、自动换回默认学校时同样处理。
+  void _setSchool(EduSchoolEntry? next) {
+    final changed = _school != null && next?.profile.id != _school?.profile.id;
+    _school = next;
+    if (!changed) return;
+    _password.clear();
+    _remember = false;
+  }
+
+  void _schoolsChanged() {
+    final schools = widget.schools;
+    if (schools == null || !mounted) return;
+    setState(() => _setSchool(schools.byId(_school?.profile.id) ?? schools.loginSchool));
+  }
+
+  Future<void> _pickSchool() async {
+    final schools = widget.schools;
+    if (schools == null || _busy) return;
+    final picked = await pickSchool(context, schools, selected: _school?.profile.id);
+    if (picked == null || !mounted) return;
+    setState(() => _setSchool(picked));
+    final error = await schools.rememberLoginSchool(picked.profile.id);
+    if (error != null && mounted) showCampusToast(context, error);
   }
   bool _busy = false;
   bool _attemptStarted = false;
@@ -68,6 +107,11 @@ class _LoginPageState extends State<LoginPage> {
   @override
   void initState() {
     super.initState();
+    final schools = widget.schools;
+    if (schools != null) {
+      _school = schools.loaded ? schools.loginSchool : null;
+      schools.changes.addListener(_schoolsChanged);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted || widget.switching) return;
       final message = widget.session.takeNotice();
@@ -77,6 +121,7 @@ class _LoginPageState extends State<LoginPage> {
 
   @override
   void dispose() {
+    widget.schools?.changes.removeListener(_schoolsChanged);
     _nudge?.cancel();
     _account.dispose();
     _password.dispose();
@@ -124,7 +169,7 @@ class _LoginPageState extends State<LoginPage> {
     setState(() => _busy = true);
     _attemptStarted = true;
     try {
-      final result = await widget.gateway.loginRemembered(_account.text.trim(), _password.text, remember: _remember);
+      final result = await widget.gateway.loginRemembered(_account.text.trim(), _password.text, remember: _remember, schoolId: _school?.profile.id);
       if (!mounted) return;
       // 登录成功时让系统的自动填充（密码管理器）有机会记下这对账号密码；其余情况不保存。
       if (result.ok && result.needsInput == null) TextInput.finishAutofillContext();
@@ -193,6 +238,12 @@ class _LoginPageState extends State<LoginPage> {
                 CampusSurface(padding: const EdgeInsets.all(20), child: Column(children: [
                   Text('SuperXD', style: Theme.of(context).textTheme.titleLarge),
                   const SizedBox(height: 32),
+                  // [人工决策-2026-12-02 18:29:56] 卡片最上面是「学校」（用户看过效果图后选定）：样子同下拉字段、行尾「›」，点了推入选择学校页
+                  // （page/school_pages.dart）；切换账号页同样有。学号和密码发到所选学校的教务。
+                  if (_school case final school?) ...[
+                    _SchoolField(name: school.profile.name, onTap: _busy ? null : () => unawaited(_pickSchool())),
+                    SizedBox(height: campusFieldGap(context)),
+                  ],
                   AutofillGroup(onDisposeAction: AutofillContextAction.cancel, child: Column(children: [
                     TextField(
                       controller: _account, enabled: !_busy, onChanged: (_) => setState(() => _accountError = null),
@@ -257,4 +308,23 @@ class _LoginPageState extends State<LoginPage> {
       ),
     );
   }
+}
+
+// 「学校」字段：外观同带浮动标签的下拉字段（theme 的 CampusMenuField），行尾是「›」，因为点了推入一页而不是弹菜单。
+class _SchoolField extends StatelessWidget {
+  const _SchoolField({required this.name, required this.onTap});
+  final String name;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    button: true,
+    child: InkWell(
+      onTap: onTap,
+      child: InputDecorator(
+        decoration: InputDecoration(labelText: '学校', enabled: onTap != null, suffixIcon: const CampusIcon(CampusIcons.next)),
+        child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.titleMedium),
+      ),
+    ),
+  );
 }
