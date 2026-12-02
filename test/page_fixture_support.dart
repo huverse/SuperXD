@@ -4,6 +4,9 @@ import 'package:superxd/domain/account.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/gateway/account_access.dart';
+import 'package:superxd/application/edu_schools.dart';
+import 'package:superxd/domain/school_profile.dart';
+import 'package:superxd/edu/builtin_schools.dart';
 
 import 'fixture_campus_gateway.dart';
 
@@ -76,3 +79,19 @@ class FixtureAccounts extends AccountAccess {
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
+
+// 登录页的学校列表（只在内存里）：内置学校一所，没有自己添加的。
+class _FixtureSchoolMemory implements EduSchoolMemory {
+  EduSchoolMemoryState state = const EduSchoolMemoryState();
+  @override
+  Future<EduSchoolMemoryState> load() async => state;
+  @override
+  Future<void> save(EduSchoolMemoryState value) async => state = value;
+}
+
+Future<EduSchools> fixtureSchools() async {
+  final schools = EduSchools(memory: _FixtureSchoolMemory(), builtins: const [builtinKingoSchool], bindingCount: (_) async => 0);
+  await schools.load();
+  return schools;
+}
+

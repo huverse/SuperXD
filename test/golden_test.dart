@@ -100,7 +100,8 @@ void main() {
 
       final loggedOut = AppSession(FixtureAccounts(inner, signedIn: false));
       await loggedOut.restore();
-      await tester.pumpWidget(SuperXdApp(session: loggedOut, backgroundPhase: .18, services: AppServices(display: display, toolbox: fixture.runtime)));
+      final schools = await tester.runAsync(fixtureSchools);
+      await tester.pumpWidget(SuperXdApp(session: loggedOut, backgroundPhase: .18, services: AppServices(display: display, toolbox: fixture.runtime, schools: schools)));
       await _expectGolden(tester, 'login_$suffix');
       await tester.pumpWidget(const SizedBox());
       loggedOut.dispose();

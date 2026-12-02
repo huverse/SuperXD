@@ -556,7 +556,8 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
     );
   }
 
-  String _termLabel(TermRef term) => term.xq == '0' ? '第一学期' : term.xq == '1' ? '第二学期' : term.label;
+  // 学年里的学期按名字去掉学年那一截（「2025-2026学年第一学期」写「第一学期」）；名字里没有「学年」的照原样，不再按青果的 xq 猜（各校学期写法不同）。
+  String _termLabel(TermRef term) => RegExp(r'学年\s*(\S.*)$').firstMatch(term.label)?.group(1) ?? (term.label.isEmpty ? term.key : term.label);
 
   // 学年概览里的一个学期（点了切到这个学期的详情）。
   Widget _overviewPanel(GradeTermOverview overview) =>

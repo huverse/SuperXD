@@ -1,0 +1,256 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import 'package:superxd/application/edu_schools.dart';
+import 'package:superxd/domain/school_profile.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_glass_menu.dart';
+import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_search_field.dart';
+import 'package:superxd/theme/campus_surface.dart';
+import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/theme/scroll_edge_fade.dart';
+
+// [人工决策-2026-12-02 18:29:56] 选择学校与添加学校（用户看过效果图后说「可以」，见 docs/edu_plugins/platform.md 的 P2）：
+// 登录页的「学校」字段推入选择学校页：搜索框、学校列表（下面一行写教务系统、内置还是自己添加，自己添加的写地址；当前所选浅激活色底加对勾；
+// 自己添加的行尾 ⋯ 里删除，还有账号在用时不删、原样说明原因），最下面「添加学校」推入添加页：选教务系统、学校名称、教务地址，
+// 一句授权说明，底部「添加」，错误在输入框下原地写。地址就是账号身份的来源，加了不能改，要换就删了重加。
+// 选中的学校交回调用方；加好的学校直接当作选中交回。
+Future<EduSchoolEntry?> pickSchool(BuildContext context, EduSchools schools, {String? selected}) =>
+    Navigator.of(context).push(CampusPageRoute<EduSchoolEntry>(builder: (_) => SchoolPickerPage(schools: schools, selected: selected)));
+
+// 学校下面那一行：教务系统 · 内置或自己添加 · 自己添加的地址。
+String schoolDetail(EduSchoolEntry entry) => [entry.system.displayName, if (entry.isCustom) ...['自己添加', entry.addressHostPort] else '内置'].join(' · ');
+
+class SchoolPickerPage extends StatefulWidget {
+  const SchoolPickerPage({super.key, required this.schools, this.selected});
+  final EduSchools schools;
+  final String? selected;
+
+  @override
+  State<SchoolPickerPage> createState() => _SchoolPickerPageState();
+}
+
+class _SchoolPickerPageState extends State<SchoolPickerPage> {
+  final _query = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    widget.schools.changes.addListener(_changed);
+    _query.addListener(_changed);
+  }
+
+  @override
+  void dispose() {
+    widget.schools.changes.removeListener(_changed);
+    _query.dispose();
+    super.dispose();
+  }
+
+  void _changed() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _add() async {
+    final added = await Navigator.of(context).push(CampusPageRoute<EduSchoolEntry>(builder: (_) => SchoolAddPage(schools: widget.schools)));
+    if (added != null && mounted) Navigator.pop(context, added);
+  }
+
+  Future<void> _manage(BuildContext anchor, EduSchoolEntry entry) async {
+    final action = await showCampusMenu<String>(anchor, items: const [CampusMenuItem(value: 'delete', label: '删除', icon: CampusIcons.delete, destructive: true)]);
+    if (action != 'delete' || !mounted) return;
+    final confirmed = await showCampusConfirm(context, title: '删除「${entry.profile.name}」？', message: '只删除这台手机上的学校配置。', action: '删除', destructive: true);
+    if (!confirmed || !mounted) return;
+    final result = await widget.schools.removeCustom(entry.profile.id);
+    if (!mounted) return;
+    if (result.removed) {
+      showCampusToast(context, '已删除');
+    } else {
+      await showCampusNotice(context, result.error ?? '没能删除，请重试');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = CampusPalette.of(context);
+    final query = _query.text.trim();
+    final found = widget.schools.search(query);
+    final addable = widget.schools.addableSystems.isNotEmpty;
+    return Scaffold(
+      appBar: AppBar(leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)), title: const Text('选择学校')),
+      body: CampusScrollFade(child: SafeArea(bottom: false, child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: ListView(
+        padding: campusScrollPadding(context, const EdgeInsets.all(16)),
+        children: [
+          CampusSearchField(controller: _query, hint: '搜索学校名称或简称'),
+          const SizedBox(height: CampusGap.large),
+          if (found.isEmpty)
+            Padding(padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8), child: Text('没有找到「$query」', style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)))
+          else
+            CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
+              for (final entry in found) _SchoolRow(
+                key: ValueKey(entry.profile.id),
+                entry: entry,
+                selected: entry.profile.id == widget.selected,
+                onTap: () => Navigator.pop(context, entry),
+                onManage: entry.isCustom ? (anchor) => _manage(anchor, entry) : null,
+              ),
+            ])),
+          if (addable) ...[
+            const SizedBox(height: CampusGap.large),
+            CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+              leading: const CampusIcon(CampusIcons.add),
+              title: const Text('添加学校'),
+              subtitle: Text('选教务系统，填学校的教务地址', style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)),
+              trailing: const CampusIcon(CampusIcons.next),
+              onTap: _add,
+            )),
+          ],
+        ],
+      ))))),
+    );
+  }
+}
+
+class _SchoolRow extends StatelessWidget {
+  const _SchoolRow({super.key, required this.entry, required this.selected, required this.onTap, this.onManage});
+  final EduSchoolEntry entry;
+  final bool selected;
+  final VoidCallback onTap;
+  final void Function(BuildContext anchor)? onManage;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = CampusPalette.of(context);
+    final manage = onManage;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: Material(type: MaterialType.transparency, child: ListTile(
+        selected: selected,
+        tileColor: selected ? colors.selectedFill : null,
+        selectedTileColor: colors.selectedFill,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+        title: Text(entry.profile.name, style: TextStyle(color: selected ? colors.primary : colors.onSurface, fontWeight: selected ? FontWeight.w600 : null)),
+        subtitle: DotSeparatedText(schoolDetail(entry), style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)),
+        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+          if (selected) CampusIcon(CampusIcons.check, color: colors.primary),
+          if (manage != null) Builder(builder: (anchor) => IconButton(tooltip: '更多', onPressed: () => manage(anchor), icon: CampusIcon(CampusIcons.manage, color: colors.onSurfaceVariant))),
+        ]),
+        onTap: onTap,
+      )),
+    );
+  }
+}
+
+class SchoolAddPage extends StatefulWidget {
+  const SchoolAddPage({super.key, required this.schools});
+  final EduSchools schools;
+
+  @override
+  State<SchoolAddPage> createState() => _SchoolAddPageState();
+}
+
+class _SchoolAddPageState extends State<SchoolAddPage> {
+  final _name = TextEditingController();
+  final _address = TextEditingController();
+  late String _system = widget.schools.addableSystems.first.adapterId;
+  Map<String, String> _errors = const {};
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _address.dispose();
+    super.dispose();
+  }
+
+  EduSystemInfo get _info => widget.schools.addableSystems.firstWhere((system) => system.adapterId == _system);
+
+  Future<void> _submit() async {
+    if (_busy) return;
+    final checked = widget.schools.check(_system, _name.text, _address.text);
+    if (!checked.ok) {
+      setState(() => _errors = checked.errors);
+      if (checked.errors['adapterId'] case final error?) await showCampusNotice(context, error);
+      return;
+    }
+    setState(() {
+      _errors = const {};
+      _busy = true;
+    });
+    final result = await widget.schools.addCustom(_system, _name.text, _address.text);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _errors = result.errors;
+    });
+    if (result.entry case final entry?) {
+      Navigator.pop(context, entry);
+    } else if (result.error case final error?) {
+      await showCampusNotice(context, error);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = CampusPalette.of(context);
+    final systems = widget.schools.addableSystems;
+    return Scaffold(
+      appBar: AppBar(leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)), title: const Text('添加学校')),
+      body: Column(children: [
+        Expanded(child: CampusScrollFade(child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            CampusSurface(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              CampusMenuField<String>(
+                label: '教务系统',
+                value: _system,
+                items: [for (final system in systems) CampusMenuItem(value: system.adapterId, label: system.fullName)],
+                onChanged: _busy ? null : (value) => setState(() => _system = value),
+              ),
+              SizedBox(height: campusFieldGap(context)),
+              TextField(
+                controller: _name, enabled: !_busy, textInputAction: TextInputAction.next,
+                onChanged: (_) => setState(() => _errors = {..._errors}..remove('name')),
+                style: const TextStyle(fontSize: CampusFontSize.body),
+                decoration: InputDecoration(labelText: '学校名称', errorText: _errors['name']),
+              ),
+              SizedBox(height: campusFieldGap(context)),
+              TextField(
+                controller: _address, enabled: !_busy, keyboardType: TextInputType.url, autocorrect: false, enableSuggestions: false,
+                textInputAction: TextInputAction.done, onSubmitted: (_) => unawaited(_submit()),
+                onChanged: (_) => setState(() => _errors = {..._errors}..remove('address')),
+                style: const TextStyle(fontSize: CampusFontSize.body),
+                decoration: InputDecoration(labelText: '教务地址', hintText: _info.addressExample, errorText: _errors['address']),
+              ),
+              const SizedBox(height: CampusGap.medium),
+              // 账号授权说明：登录时学号和密码直接发到这里，地址只能由用户自己确认。
+              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Padding(padding: const EdgeInsets.only(top: 2), child: CampusIcon(CampusIcons.info, size: 18, color: colors.onSurfaceVariant)),
+                const SizedBox(width: CampusGap.small),
+                Expanded(child: BalancedText('学号和密码会直接发到这个地址，请只填学校官方的教务系统。', style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant))),
+              ]),
+            ])),
+          ],
+        ))))),
+        CampusToastAnchor(child: SafeArea(top: false, child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+          child: SizedBox(width: double.infinity, child: FilledButton(
+            style: campusProminent,
+            onPressed: _busy ? null : () => unawaited(_submit()),
+            child: CampusBusyContent(busy: _busy, label: '添加', busyLabel: '正在添加', icon: const CampusIcon(CampusIcons.add)),
+          )),
+        ))),
+      ]),
+    );
+  }
+}
