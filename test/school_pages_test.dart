@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/app_services.dart';
@@ -15,6 +16,7 @@ import 'package:superxd/page/school_pages.dart';
 import 'package:superxd/theme/campus_theme.dart';
 
 import 'fixture_campus_gateway.dart';
+import 'form_layout_support.dart';
 import 'page_fixture_support.dart';
 
 // 选择学校（人工决策见 lib/page/school_pages.dart 文件头）：登录页的学校字段、选择学校页与添加学校页，只用合成学校与合成账号。
@@ -146,6 +148,21 @@ void main() {
     expect(find.text('示例理工学院'), findsNothing);
     expect(find.text('已删除'), findsOneWidget);
     expect(find.text('山东现代学院'), findsOneWidget, reason: '内置学校没有删除');
+  });
+
+  // 12-02 模拟器（Pixel 7、411dp）上地址的错误提示被截成「…教务地…」：错误提示要能折行写全。
+  testWidgets('添加学校页的错误提示在手机宽度下写全，不截断', (tester) async {
+    tester.view.devicePixelRatio = 2.625;
+    tester.view.physicalSize = const Size(1080, 2400);
+    addTearDown(tester.view.reset);
+    await loadCampusFonts(tester);
+    final schools = await _schools(_Memory());
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: SchoolAddPage(schools: schools)));
+    await tester.enterText(find.widgetWithText(TextField, '学校名称'), '示例理工学院');
+    await tester.tap(find.text('添加').last);
+    await tester.pumpAndSettle();
+    final error = tester.renderObject<RenderParagraph>(find.text('请输入有效的 http 或 https 教务地址'));
+    expect(error.didExceedMaxLines, isFalse);
   });
 
   testWidgets('教务账号页的账号卡写学校名', (tester) async {

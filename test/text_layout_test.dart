@@ -110,6 +110,10 @@ void main() {
       await tester.tap(find.text('添加学校'));
       await tester.pumpAndSettle();
       expect(_problems(tester), isEmpty, reason: '添加学校页');
+      await tester.tap(find.text('添加').last);
+      await tester.pumpAndSettle();
+      expect(find.text('请输入有效的 http 或 https 教务地址'), findsOneWidget);
+      expect(_problems(tester), isEmpty, reason: '添加学校页的错误提示');
       await tester.pumpWidget(const SizedBox());
       loggedOut.dispose();
 

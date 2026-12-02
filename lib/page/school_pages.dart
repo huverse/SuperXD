@@ -173,6 +173,13 @@ class _SchoolAddPageState extends State<SchoolAddPage> {
     super.dispose();
   }
 
+  // 输入框下的错误写全、均衡折行（同主题默认的错误样式）：窄屏下「…教务地址」不截断，也不剩一个「址」单独成行（12-02 模拟器与排版扫描）。
+  Widget? _fieldError(BuildContext context, String? message) {
+    if (message == null) return null;
+    final theme = Theme.of(context);
+    return BalancedText(message, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error));
+  }
+
   EduSystemInfo get _info => widget.schools.addableSystems.firstWhere((system) => system.adapterId == _system);
 
   Future<void> _submit() async {
@@ -222,7 +229,7 @@ class _SchoolAddPageState extends State<SchoolAddPage> {
                 controller: _name, enabled: !_busy, textInputAction: TextInputAction.next,
                 onChanged: (_) => setState(() => _errors = {..._errors}..remove('name')),
                 style: const TextStyle(fontSize: CampusFontSize.body),
-                decoration: InputDecoration(labelText: '学校名称', errorText: _errors['name']),
+                decoration: InputDecoration(labelText: '学校名称', error: _fieldError(context, _errors['name'])),
               ),
               SizedBox(height: campusFieldGap(context)),
               TextField(
@@ -230,7 +237,7 @@ class _SchoolAddPageState extends State<SchoolAddPage> {
                 textInputAction: TextInputAction.done, onSubmitted: (_) => unawaited(_submit()),
                 onChanged: (_) => setState(() => _errors = {..._errors}..remove('address')),
                 style: const TextStyle(fontSize: CampusFontSize.body),
-                decoration: InputDecoration(labelText: '教务地址', hintText: _info.addressExample, errorText: _errors['address']),
+                decoration: InputDecoration(labelText: '教务地址', hintText: _info.addressExample, error: _fieldError(context, _errors['address'])),
               ),
               const SizedBox(height: CampusGap.medium),
               // 账号授权说明：登录时学号和密码直接发到这里，地址只能由用户自己确认。
