@@ -55,6 +55,8 @@
 
 # 测试
 
+- kingo_adapter_contract_test.dart：通过 MockClient 与合成页面验证适配登录、验证码、学期、课表、作息、成绩、失效、限流及请求配置与次数。
+
 - 修改解析规则时先在这些测试里加合成样本：contract_test.dart、kingo_client_response_test.dart、sync_boundary_regression_test.dart、grades_test.dart。
 - 真实页面只在授权环境下用 tool/verify_edu.dart、tool/verify_grades.dart 手动核对，样本不入库。
 
