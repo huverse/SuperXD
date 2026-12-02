@@ -40,6 +40,8 @@ class SchoolPickerPage extends StatefulWidget {
 
 class _SchoolPickerPageState extends State<SchoolPickerPage> {
   final _query = TextEditingController();
+  // 正在删除的学校：那一行原地转圈、点不了，删完再恢复（P2 审查 R3）。
+  final _removing = <String>{};
 
   @override
   void initState() {
@@ -68,9 +70,11 @@ class _SchoolPickerPageState extends State<SchoolPickerPage> {
     final action = await showCampusMenu<String>(anchor, items: const [CampusMenuItem(value: 'delete', label: '删除', icon: CampusIcons.delete, destructive: true)]);
     if (action != 'delete' || !mounted) return;
     final confirmed = await showCampusConfirm(context, title: '删除「${entry.profile.name}」？', message: '只删除这台手机上的学校配置。', action: '删除', destructive: true);
-    if (!confirmed || !mounted) return;
+    if (!confirmed || !mounted || _removing.contains(entry.profile.id)) return;
+    setState(() => _removing.add(entry.profile.id));
     final result = await widget.schools.removeCustom(entry.profile.id);
     if (!mounted) return;
+    setState(() => _removing.remove(entry.profile.id));
     if (result.removed) {
       showCampusToast(context, '已删除');
     } else {
@@ -99,6 +103,7 @@ class _SchoolPickerPageState extends State<SchoolPickerPage> {
                 key: ValueKey(entry.profile.id),
                 entry: entry,
                 selected: entry.profile.id == widget.selected,
+                removing: _removing.contains(entry.profile.id),
                 onTap: () => Navigator.pop(context, entry),
                 onManage: entry.isCustom ? (anchor) => _manage(anchor, entry) : null,
               ),
@@ -121,9 +126,10 @@ class _SchoolPickerPageState extends State<SchoolPickerPage> {
 }
 
 class _SchoolRow extends StatelessWidget {
-  const _SchoolRow({super.key, required this.entry, required this.selected, required this.onTap, this.onManage});
+  const _SchoolRow({super.key, required this.entry, required this.selected, required this.removing, required this.onTap, this.onManage});
   final EduSchoolEntry entry;
   final bool selected;
+  final bool removing;
   final VoidCallback onTap;
   final void Function(BuildContext anchor)? onManage;
 
@@ -143,9 +149,12 @@ class _SchoolRow extends StatelessWidget {
         subtitle: DotSeparatedText(schoolDetail(entry), style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)),
         trailing: Row(mainAxisSize: MainAxisSize.min, children: [
           if (selected) CampusIcon(CampusIcons.check, color: colors.primary),
-          if (manage != null) Builder(builder: (anchor) => IconButton(tooltip: '更多', onPressed: () => manage(anchor), icon: CampusIcon(CampusIcons.manage, color: colors.onSurfaceVariant))),
+          if (removing)
+            Semantics(label: '正在删除', child: const SizedBox.square(dimension: 48, child: Center(child: CampusLoader(size: 24))))
+          else if (manage != null)
+            Builder(builder: (anchor) => IconButton(tooltip: '更多', onPressed: () => manage(anchor), icon: CampusIcon(CampusIcons.manage, color: colors.onSurfaceVariant))),
         ]),
-        onTap: onTap,
+        onTap: removing ? null : onTap,
       )),
     );
   }

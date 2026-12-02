@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,6 +15,7 @@ import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/page/account_page.dart';
 import 'package:superxd/page/login_page.dart';
 import 'package:superxd/page/school_pages.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_theme.dart';
 
 import 'fixture_campus_gateway.dart';
@@ -24,10 +27,15 @@ import 'page_fixture_support.dart';
 class _Memory implements EduSchoolMemory {
   _Memory([this.state = const EduSchoolMemoryState()]);
   EduSchoolMemoryState state;
+  // 给了就等它完成才写（测删除中的原地状态）。
+  Completer<void>? saving;
   @override
   Future<EduSchoolMemoryState> load() async => state;
   @override
-  Future<void> save(EduSchoolMemoryState value) async => state = value;
+  Future<void> save(EduSchoolMemoryState value) async {
+    await saving?.future;
+    state = value;
+  }
 }
 
 // 登录交给网关时记下所选学校；登录本身按失败返回，页面停在登录页。
@@ -148,6 +156,77 @@ void main() {
     expect(find.text('示例理工学院'), findsNothing);
     expect(find.text('已删除'), findsOneWidget);
     expect(find.text('山东现代学院'), findsOneWidget, reason: '内置学校没有删除');
+  });
+
+  // [人工决策-2026-12-02 21:49:40] 见 login_page.dart 的 _setSchool（P2 审查 R1）。
+  testWidgets('换成另一所学校：清空密码、取消记住账号，学号与同意保留；再选同一所不清；所选学校被删换回默认时同样清', (tester) async {
+    final memory = _Memory(EduSchoolMemoryState(custom: [_otherSchool], lastSelectedSchoolId: _otherSchool.id));
+    final schools = await _schools(memory);
+    await _pumpLogin(tester, schools);
+    expect(find.text('示例理工学院'), findsOneWidget);
+    bool remembered() => tester.widget<Checkbox>(find.byKey(const ValueKey('remember-account'))).value == true;
+    bool agreed() => tester.widget<Checkbox>(find.byKey(const ValueKey('agree-terms'))).value == true;
+    String field(String label) => tester.widget<TextField>(find.widgetWithText(TextField, label)).controller!.text;
+
+    Future<void> fill() async {
+      await tester.enterText(find.widgetWithText(TextField, '学号'), '20260001');
+      await tester.enterText(find.widgetWithText(TextField, '密码'), 'synthetic');
+      if (!agreed()) await tester.tap(find.byKey(const ValueKey('agree-terms')));
+      await tester.tap(find.byKey(const ValueKey('remember-account')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('当前教务系统使用HTTP'), findsNothing, reason: 'HTTPS 的学校不写明文那句');
+      await _tapText(tester, '同意并开启');
+      expect(remembered(), isTrue);
+    }
+
+    await fill();
+    await _tapText(tester, '示例理工学院');
+    await _tapText(tester, '示例理工学院');
+    expect(field('密码'), 'synthetic', reason: '再选同一所不清');
+    expect(remembered(), isTrue);
+
+    await _tapText(tester, '示例理工学院');
+    await _tapText(tester, '山东现代学院');
+    expect(find.text('山东现代学院'), findsOneWidget);
+    expect(field('密码'), isEmpty);
+    expect(remembered(), isFalse, reason: '换了去向，记住账号要按新学校重新确认');
+    expect(field('学号'), '20260001');
+    expect(agreed(), isTrue, reason: '同意的是本应用的协议，与学校无关');
+    await tester.tap(find.byKey(const ValueKey('remember-account')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('当前教务系统使用HTTP'), findsOneWidget, reason: '重新确认时按新学校写');
+    await _tapText(tester, '取消');
+
+    await _tapText(tester, '山东现代学院');
+    await _tapText(tester, '示例理工学院');
+    await fill();
+    await tester.runAsync(() => schools.removeCustom(_otherSchool.id));
+    await tester.pumpAndSettle();
+    expect(find.text('山东现代学院'), findsOneWidget, reason: '所选学校被删，换回默认学校');
+    expect(field('密码'), isEmpty);
+    expect(remembered(), isFalse);
+  });
+
+  testWidgets('删除学校时那一行原地转圈、点不了，删完收起', (tester) async {
+    final memory = _Memory(EduSchoolMemoryState(custom: [_otherSchool]));
+    final schools = await _schools(memory);
+    await _pumpLogin(tester, schools);
+    await _tapText(tester, '山东现代学院');
+    final saving = memory.saving = Completer<void>();
+    final row = find.ancestor(of: find.text('示例理工学院'), matching: find.byType(ListTile));
+    await tester.tap(find.descendant(of: row, matching: find.byTooltip('更多')));
+    await tester.pumpAndSettle();
+    await _tapText(tester, '删除');
+    await tester.tap(find.widgetWithText(FilledButton, '删除'));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.descendant(of: row, matching: find.byType(CampusLoader)), findsOneWidget);
+    expect(find.descendant(of: row, matching: find.byTooltip('更多')), findsNothing, reason: '删除中不能再打开菜单');
+    expect(tester.widget<ListTile>(row).onTap, isNull, reason: '删除中这一行点不了');
+    saving.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('示例理工学院'), findsNothing);
+    expect(find.text('已删除'), findsOneWidget);
+    expect(find.byType(CampusLoader), findsNothing);
   });
 
   // 12-02 模拟器（Pixel 7、411dp）上地址的错误提示被截成「…教务地…」：错误提示要能折行写全。
