@@ -149,7 +149,7 @@ Future<void> _runHeadless(DateTime deadline) async {
       final store = await AccountStore.open();
       _release = store.release;
       final schools = await openEduSchools(support, store);
-      return AccountGateway(store: store, credentials: SecureCredentialStore(), adaptersFactory: () => EduAdapters(schools: schools.profiles));
+      return AccountGateway(store: store, credentials: SecureCredentialStore(), adaptersFactory: () => EduAdapters(schools: schools.profiles), schoolBindingGuard: schools.withSchoolBinding);
     });
   } finally {
     claim.close();

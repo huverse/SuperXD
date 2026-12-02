@@ -180,7 +180,7 @@ void main() async {
   watchDeveloperMode(developer, logs, environment: appEnvironment);
   unawaited(recordExitReasons(marker: File(path.join(support.path, 'last_exit_seen')), read: readExitReasons, onAbnormal: (at) => markExit(at)));
   final schools = await schoolsOpen;
-  final session = AppSession(AccountGateway(store: store, credentials: SecureCredentialStore(), adaptersFactory: () => EduAdapters(schools: schools.profiles)));
+  final session = AppSession(AccountGateway(store: store, credentials: SecureCredentialStore(), adaptersFactory: () => EduAdapters(schools: schools.profiles), schoolBindingGuard: schools.withSchoolBinding));
   // 选壁纸走系统照片选择器：不申请存储权限，只拿到用户选中的那一张（API 36 起插件默认如此，更低版本须显式打开）。
   final picker = ImagePickerPlatform.instance;
   if (picker is ImagePickerAndroid) picker.useAndroidPhotoPicker = true;

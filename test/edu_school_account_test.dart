@@ -61,6 +61,7 @@ void main() {
     store = await AccountStore.open(directory: '${directory.path}/databases');
     schools = await openEduSchools(directory, store);
     gateway = AccountGateway(
+      schoolBindingGuard: schools.withSchoolBinding,
       store: store,
       credentials: _Credentials(),
       adaptersFactory: () => EduAdapters(
@@ -204,6 +205,7 @@ void main() {
     store = await AccountStore.open(directory: '${directory.path}/databases');
     schools = await openEduSchools(directory, store);
     gateway = AccountGateway(
+      schoolBindingGuard: schools.withSchoolBinding,
       store: store,
       adaptersFactory: () => EduAdapters(
         schools: schools.profiles,
@@ -255,6 +257,7 @@ void main() {
           backgroundStore,
         );
         return AccountGateway(
+          schoolBindingGuard: backgroundSchools.withSchoolBinding,
           store: backgroundStore,
           adaptersFactory: () => EduAdapters(
             schools: backgroundSchools.profiles,
@@ -265,6 +268,7 @@ void main() {
     );
     store = await AccountStore.open(directory: '${directory.path}/databases');
     gateway = AccountGateway(
+      schoolBindingGuard: schools.withSchoolBinding,
       store: store,
       adaptersFactory: () => EduAdapters(
         schools: schools.profiles,
@@ -299,6 +303,7 @@ void main() {
     store = await AccountStore.open(directory: '${directory.path}/databases');
     schools = await openEduSchools(directory, store);
     gateway = AccountGateway(
+      schoolBindingGuard: schools.withSchoolBinding,
       store: store,
       adaptersFactory: () => EduAdapters(
         schools: schools.profiles,

@@ -5,7 +5,7 @@
 # 文件职责
 
 - edu_adapter.dart：教务协议端口、能力、会话快照、不透明学期标识与显式空结果；数据只在宿主边界转成页面视图。
-- school_profile.dart：学校配置、账号绑定、内置教务系统信息、来源与表单结果和存储端口；自填校验、固定 id 与上限共用，地址规范化复用 account.dart。
+- school_profile.dart：学校配置、账号绑定、内置教务系统信息、来源与表单结果和存储端口；自填校验、固定 id 与上限共用，地址规范化复用 account.dart；SchoolBindingGuard 是登录落库与学校删除共用的互斥端口。
 
 - account.dart：账号身份 AccountIdentity（教务来源 URL 加学号），以及旧库导入的状态与报告类型；normalizeEduOrigin 与 normalizeAccountIdentity 统一学校表单和账号库的来源规范化。
 - campus_gateway.dart：

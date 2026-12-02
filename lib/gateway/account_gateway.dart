@@ -25,13 +25,14 @@ import 'package:superxd/edu/kingo_adapter.dart';
 
 // 门面只选择固定账号上下文；协议、缓存和课表业务仍由原网关负责。
 class AccountGateway extends AccountAccess {
-  AccountGateway({required this.store, this.clientFactory, this.credentials, DateTime Function()? now, this.adapters, this.adaptersFactory})
+  AccountGateway({required this.store, this.clientFactory, this.credentials, DateTime Function()? now, this.adapters, this.adaptersFactory, this.schoolBindingGuard})
       : _now = now ?? DateTime.now;
 
   final AccountStore store;
   final CredentialStore? credentials;
   final EduAdapters? adapters;
   final EduAdapters Function()? adaptersFactory;
+  final SchoolBindingGuard? schoolBindingGuard;
   String? _accountNotice;
   int _recoveryEpoch = 0;
   EduAdapter? _recoveryClient;
@@ -231,6 +232,24 @@ class AccountGateway extends AccountAccess {
         _cancelPending();
       }
     }
+    final guard = schoolBindingGuard;
+    if (guard == null) return _activateLogin(pending, result, identity);
+    try {
+      return await guard(pending.auth.adapter.school, () async {
+        // 等学校锁时取消了登录，既不写入也不让旧结果清掉新的尝试。
+        if (!_isPending(pending)) return _changed<LoginView>();
+        return _activateLogin(pending, result, identity);
+      });
+    } on EduAdapterException catch (error, stack) {
+      campusLog('[AccountGateway] action=bind_school errorType=${error.runtimeType}\n$stack');
+      if (!_isPending(pending)) return _changed();
+      _cancelPending();
+      return _fail(GatewayCode.adapterUnavailable, error.message);
+    }
+  });
+
+  // 调用方已持有账号切换锁；有学校注册表时，同时持有学校变更锁直至提交或回滚完成。
+  Future<GatewayResult<LoginView>> _activateLogin(_PendingLogin pending, GatewayResult<LoginView> result, AccountIdentity identity) async {
     final old = _active;
     final sameAccount = old != null && store.keyOf(old.identity) == store.keyOf(identity);
     AppDatabase? database;
@@ -334,7 +353,7 @@ class AccountGateway extends AccountAccess {
       _changing = false;
       if (committed) notifyListeners();
     }
-  });
+  }
 
   void _cancelPending() {
     _attemptEpoch++;

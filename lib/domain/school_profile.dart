@@ -193,3 +193,7 @@ SchoolCheckResult checkCustomSchool(
     ),
   );
 }
+
+// 在学校仍存在时提交账号绑定；实现方把存在性检查和action放在删除学校的同一把锁内。
+// 锁内只处理本机落库，不包含教务登录请求。
+typedef SchoolBindingGuard = Future<T> Function<T>(SchoolProfile school, Future<T> Function() action);

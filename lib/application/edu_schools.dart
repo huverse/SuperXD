@@ -4,6 +4,7 @@ import 'package:synchronized/synchronized.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/school_profile.dart';
 import 'package:superxd/domain/account.dart';
+import 'package:superxd/domain/edu_adapter.dart';
 
 typedef SchoolBindingCount = Future<int> Function(String schoolId);
 
@@ -14,13 +15,15 @@ class EduSchools extends ChangeNotifier {
     required List<SchoolProfile> builtins,
     required this.bindingCount,
     List<EduSystemInfo> systems = builtinEduSystems,
+    Lock? mutationLock,
   }) : builtins = List.unmodifiable(builtins),
-       systems = List.unmodifiable(systems);
+       systems = List.unmodifiable(systems),
+       _lock = mutationLock ?? Lock();
   final EduSchoolMemory memory;
   final List<SchoolProfile> builtins;
   final SchoolBindingCount bindingCount;
   final List<EduSystemInfo> systems;
-  final _lock = Lock();
+  final Lock _lock;
   EduSchoolMemoryState _state = const EduSchoolMemoryState();
   Future<void>? _loading;
   bool _loaded = false;
@@ -149,6 +152,16 @@ class EduSchools extends ChangeNotifier {
       return const SchoolAddResult(error: '学校配置未能保存，请重试');
     }
     return SchoolAddResult(entry: byId(profile.id));
+  });
+
+  // [人工决策-2026-12-02 21:56:38] P2审查R2：删除与绑定互斥；先删除的登录不落库，先绑定的学校不能删。
+  // 组合根给删除和账号激活同一把锁；后台与前台另由HeadlessClaim保证只有一份引擎持有账号库。
+  Future<T> withSchoolBinding<T>(SchoolProfile school, Future<T> Function() action) => _lock.synchronized(() async {
+    final current = byId(school.id)?.profile;
+    if (!_loaded || current == null || current.adapterId != school.adapterId || normalizeEduOrigin(current.origin) != normalizeEduOrigin(school.origin)) {
+      throw const EduAdapterException(EduFailure.unavailable, '这所学校已被删除，请重新选择');
+    }
+    return action();
   });
 
   Future<SchoolRemoveResult> removeCustom(

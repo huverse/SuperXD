@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as path;
+import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/application/quick_nav.dart';
 import 'package:superxd/application/account_diagnostics.dart';
@@ -128,7 +129,7 @@ class AppServices {
 // 前台和无界面后台共用：本机配置先加载，账号网关才可同步按绑定造适配。
 Future<EduSchools> openEduSchools(Directory support, AccountStore accounts) async {
   final memory = await FileEduSchoolMemory.open(File(path.join(support.path, 'edu_schools.json')));
-  final schools = EduSchools(memory: memory, builtins: const [builtinKingoSchool], bindingCount: accounts.bindingCountForSchool);
+  final schools = EduSchools(memory: memory, builtins: const [builtinKingoSchool], bindingCount: accounts.bindingCountForSchool, mutationLock: Lock());
   await schools.load();
   return schools;
 }
