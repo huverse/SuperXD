@@ -7,14 +7,15 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:superxd/edu/kingo_adapter.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/gateway_code.dart';
 import 'package:superxd/edu/kingo_client.dart';
 import 'package:superxd/edu/login_rules.dart';
-import 'package:superxd/gateway/kingo_auth.dart';
+import 'package:superxd/gateway/edu_auth.dart';
 import 'package:superxd/local/app_database.dart';
 
-// 一次登录的暂态 KingoAuth（审查 P2-14：教务登录是最关键的路径之一，以前只测了验证码走通）：验证码、密码错误、输错次数、锁定、
+// 一次登录的暂态 EduAuth（审查 P2-14：教务登录是最关键的路径之一，以前只测了验证码走通）：验证码、密码错误、输错次数、锁定、
 // 教务不给身份、迟到回写、处理中重复提交、各类网络异常与落库。教务一律是合成数据：按顺序回答的假客户端，最后一组走真实客户端加假的教务接口。
 void main() {
   setUpAll(() {
@@ -22,7 +23,7 @@ void main() {
     databaseFactory = databaseFactoryFfi;
   });
 
-  KingoAuth authOf(_ScriptedKingo client) => KingoAuth(client: client, now: () => DateTime.utc(2026, 9, 24, 8));
+  EduAuth authOf(_ScriptedKingo client) => EduAuth(adapter: KingoAdapter(client: client), now: () => DateTime.utc(2026, 9, 24, 8));
 
   test('验证码：停在同一次会话，刷新沿用这次会话，输错再要，输对才成功；会话里没有密码', () async {
     final client = _ScriptedKingo([_needsCaptcha(), _needsCaptcha(hint: '验证码不正确，请重新输入'), _success()]);
@@ -198,18 +199,18 @@ void main() {
     await bareDatabase.close();
   });
 
-  test('真实客户端加合成教务接口：密码错误、锁定与验证码三种回答经 KingoAuth 给出对应结果', () async {
+  test('真实客户端加合成教务接口：密码错误、锁定与验证码三种回答经 EduAuth 给出对应结果', () async {
     final replies = {
       '{"status":"402","message":"账号或密码有误!"}': GatewayCode.passwordWrong,
       '{"status":"402","message":"您的账号已被锁定"}': GatewayCode.accountLocked,
     };
     for (final MapEntry(key: body, value: code) in replies.entries) {
-      final auth = KingoAuth(client: KingoClient(client: _school(body)));
+      final auth = EduAuth(adapter: KingoAdapter(client: KingoClient(client: _school(body))));
       final result = await auth.login('20260000001', 'secret-value');
       expect(result.error?.code, code, reason: body);
       expect(auth.session, isNull);
     }
-    final captcha = KingoAuth(client: KingoClient(client: _school('{"status":"401","message":"验证码不正确"}')));
+    final captcha = EduAuth(adapter: KingoAdapter(client: KingoClient(client: _school('{"status":"401","message":"验证码不正确"}'))));
     final asked = await captcha.login('20260000001', 'secret-value');
     expect(asked.needsInput, 'captcha');
     expect(asked.data?.captcha?.hint, '验证码不正确，请重新输入');

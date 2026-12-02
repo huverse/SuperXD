@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
-import 'package:superxd/gateway/kingo_campus_gateway.dart';
+import 'package:superxd/gateway/edu_campus_gateway.dart';
 import 'package:superxd/local/app_database.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/schedule_store.dart';
@@ -24,7 +24,7 @@ Future<void> main() async {
       supportedLocales: const [Locale('zh', 'CN')],
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       home: ScheduleEditorPage(
-        gateway: KingoCampusGateway(database: database),
+        gateway: EduCampusGateway(database: database),
         term: term,
       ),
     ),

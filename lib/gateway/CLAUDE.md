@@ -4,6 +4,8 @@
 
 # 文件职责
 
+- edu_errors.dart：适配失败到网关码的统一映射；内置兼容码的人工决策在文件头。
+
 - account_access.dart：账号生命周期接口 AccountAccess。
   - 继承 ChangeNotifier，并实现 CampusGateway。
   - 提供代次 generation、当前会话与身份、记住账号（含已登录时输密码重新开启 rememberWithPassword）、登出与会话过期、旧库导入状态。
@@ -11,13 +13,13 @@
   - scheduleChanges：学期、课表、作息、开学日或提醒设置在本机写入成功后通知，组合根据此重新对账课前提醒；默认实现从不通知。
   - recordSync、readSyncRecords：同步记录（人工决策见 domain/sync_record.dart），默认实现不接库（测试替身用），AccountGateway 转给账号库。
 - account_gateway.dart：AccountAccess 的实现 AccountGateway。这个门面只负责选中固定的账号上下文。
-  - 活动上下文包含身份、会话和该账号专属的 KingoCampusGateway。
+  - 活动上下文包含身份、会话和该账号专属的 EduCampusGateway。
     - 业务调用经 _dispatch 转发，并记录在途请求数。
     - 账号变化后，迟到的调用返回 ACCOUNT_CHANGED。
     - 写入类调用经 _notifyWrite 包一层，成功后触发 scheduleChanges。
   - 切换锁：登录落定、退出、会话过期、旧库导入和关闭都在同一把锁里执行。切换前，旧上下文先停止接收请求，并等在途请求全部结束。
   - 登录：
-    - 每次尝试都新建一个 KingoAuth 和一个客户端，用尝试编号（epoch）防止旧尝试回写。
+    - 每次尝试都新建一个 EduAuth 和一个客户端，用尝试编号（epoch）防止旧尝试回写。
     - 成功后依次写会话、激活账号索引，再按用户选择写入或删除凭据。任何一步失败都回滚到原值。
     - 只核对（rememberWithPassword，关闭后重新开启记住账号）：以当前学号走同一套尝试与验证码流程，认证成功只写凭据，不换会话与客户端、不加代次（[人工决策] 在方法上）。
   - restoreLocalSession：只用本机会话恢复，给后台自动同步启动时用：恢复不了就算了，不拿记住的账号登录、不清活动账号指针、不写提示（之后同步中遇到失效照常按下面「同步中会话失效」自动重登）。
@@ -32,11 +34,11 @@
     - 密码错误、错误次数超限或账号锁定时删除凭据；这些、要验证码或重放后仍失效，都报会话失效（页面转登录），该上下文不再自动恢复。
   - 登录成功、会话恢复成功、退出和导入完成时，代次 generation 都会加一。
   - 姓名：登录不给，同步课表时教务才给。学到后记进账号索引的显示名，并更新活动会话、发通知（我的页随之刷新）；登录时会话行里没有就从账号索引补回，自动重登后把当前会话已知的写回（会话失效时整行会话已被清）。
-- kingo_auth.dart：一次登录的暂态 KingoAuth。
+- edu_auth.dart：一次登录的暂态 EduAuth。
   - 账号密码只在本次认证过程中暂存；提交验证码时沿用同一个会话。
   - 用 epoch 和 busy 标记防止并发提交与迟到回写。
   - persistSession 把会话和学期写入账号库。固定账号网关和切换门面共用这一个方法。
-- kingo_campus_gateway.dart：固定账号的 CampusGateway 实现 KingoCampusGateway。
+- edu_campus_gateway.dart：固定账号的 CampusGateway 实现 EduCampusGateway，只依赖 EduAdapter 的协议能力。
   - 读操作只读本地库，例如 readSchedule、readGrades、readGradeYear、readBells。
   - 同步操作访问教务网络：syncTerms、syncSchedule、syncGrades、syncBells。成绩同步与其他网络同步互斥，冲突时返回 SYNC_BUSY。
   - syncSchedule：发现本地有自定义版本时不写入，只返回确认文案；由 planScheduleSync 判断（冲突时带上基准，最近一次教务同步的版本），再由 commitScheduleSync（整份）或 commitScheduleMerge（逐项合并）提交。
@@ -62,15 +64,16 @@
 
 - 新增 CampusGateway 方法的步骤：
   1. 在 domain 端口里加方法签名。
-  2. 在 KingoCampusGateway 里实现。
+  2. 在 EduCampusGateway 里实现。
   3. 在 AccountGateway 里经 _dispatch 转发；需要会话恢复的网络同步传 recover: true。
   4. 补齐 test/fixture_campus_gateway.dart 和各测试替身。
 - 任何异常都不得穿出网关。新的失败类型先在 domain/gateway_code.dart 登记。
 - 旧上下文的迟到结果一律丢弃（返回 ACCOUNT_CHANGED），不得写入新账号的库，也不得改动新会话。
-- 登录密码只在 KingoAuth 里暂存到认证结束。认证成功后，只有用户选择了记住账号，才交给 CredentialStore。
+- 登录密码只在 EduAuth 里暂存到认证结束。认证成功后，只有用户选择了记住账号，才交给 CredentialStore。
 
 # 测试
 
+- edu_adapter_gateway_test.dart：非青果适配的快照、能力、显式空、抬头、合计、作息来源、互斥、错误码与缺失适配恢复。
 - account_isolation_test.dart、account_lifecycle_test.dart、remembered_session_test.dart、kingo_gateway_test.dart、kingo_auth_test.dart（一次登录的各条分支：验证码、密码错误与锁定、迟到回写、处理中重复提交、异常换码与落库）、sync_boundary_regression_test.dart。
 - 页面与同步用的合成数据网关是 test/fixture_campus_gateway.dart（读 assets/fixtures），新增端口方法时一并补齐。
 

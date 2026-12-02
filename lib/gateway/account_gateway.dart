@@ -4,31 +4,36 @@ import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart' show DatabaseException;
 import 'package:synchronized/synchronized.dart';
 
-import 'package:superxd/gateway/kingo_auth.dart';
+import 'package:superxd/gateway/edu_auth.dart';
 import 'package:superxd/edu/kingo_client.dart';
 import 'package:superxd/gateway/account_access.dart';
 import 'package:superxd/domain/account.dart';
 import 'package:superxd/domain/auto_sync.dart';
 import 'package:superxd/domain/campus_gateway.dart';
-import 'package:superxd/gateway/kingo_campus_gateway.dart';
+import 'package:superxd/gateway/edu_campus_gateway.dart';
+import 'package:superxd/domain/edu_adapter.dart';
 import 'package:superxd/local/account_store.dart';
 import 'package:superxd/local/app_database.dart';
 import 'package:superxd/local/credential_store.dart';
 import 'package:superxd/domain/schedule_store.dart';
+import 'package:superxd/domain/school_profile.dart';
 import 'package:superxd/domain/sync_record.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/gateway_code.dart';
+import 'package:superxd/edu/edu_adapters.dart';
+import 'package:superxd/edu/kingo_adapter.dart';
 
 // 门面只选择固定账号上下文；协议、缓存和课表业务仍由原网关负责。
 class AccountGateway extends AccountAccess {
-  AccountGateway({required this.store, this.clientFactory, this.credentials, DateTime Function()? now})
+  AccountGateway({required this.store, this.clientFactory, this.credentials, DateTime Function()? now, this.adapters})
       : _now = now ?? DateTime.now;
 
   final AccountStore store;
   final CredentialStore? credentials;
+  final EduAdapters? adapters;
   String? _accountNotice;
   int _recoveryEpoch = 0;
-  KingoClient? _recoveryClient;
+  EduAdapter? _recoveryClient;
 
   @override
   String? takeAccountNotice() { final notice = _accountNotice; _accountNotice = null; return notice; }
@@ -64,7 +69,9 @@ class AccountGateway extends AccountAccess {
   @override
   AccountIdentity? get activeIdentity => _active?.identity;
 
-  KingoClient _newClient({String? source}) => clientFactory?.call() ?? KingoClient(base: source ?? kingoBase);
+  EduAdapter _newClient({String? source, AccountAdapterBinding? binding}) => clientFactory != null
+      ? KingoAdapter(client: clientFactory!())
+      : (adapters ?? const EduAdapters()).create(source: source, binding: binding);
 
   // [人工决策-2026-11-14 11:07:58] 启动不等教务（用户选「先进应用、后台重登」，大厂的离线优先做法；查明 11-14 事故另有原因后用户仍选保留）：
   // 原来本机会话行没了时，启动卡在「正在恢复账号」联网自动登录（串行九个请求、每个 25 秒，教务慢时最长近 4 分钟、不能跳过，中途退出重进从头再来），
@@ -96,14 +103,15 @@ class AccountGateway extends AccountAccess {
     if (active != null) return _ok(active.session);
     final identity = await store.currentIdentity();
     if (identity == null || (remembered != null && store.keyOf(identity) != store.keyOf(remembered))) return _loginRequired();
+    final binding = await store.bindingOf(identity);
     final database = await store.openAccount(identity);
-    final client = _newClient(source: identity.source);
+    final client = _newClient(source: identity.source, binding: binding);
     var retained = false;
     try {
-      if (store.keyOf(AccountIdentity(source: client.base, loginId: identity.loginId)) != store.keyOf(identity)) {
+      if (store.keyOf(AccountIdentity(source: client.school.origin, loginId: identity.loginId)) != store.keyOf(identity)) {
         return _fail(GatewayCode.accountSourceChanged, '教务来源已变化，请重新登录');
       }
-      final gateway = KingoCampusGateway(database: database, client: client, now: _now);
+      final gateway = EduCampusGateway(database: database, adapter: client, now: _now);
       var restored = await gateway.restoreSession();
       if (remembered != null && restored.error?.code == GatewayCode.sessionExpired) {
         campusLog('[AccountGateway] action=restore_offline');
@@ -137,7 +145,7 @@ class AccountGateway extends AccountAccess {
     final pending = await _transition.synchronized(() {
       if (_closed) return null;
       _cancelPending();
-      final candidate = _PendingLogin(epoch: _attemptEpoch, auth: KingoAuth(client: _newClient(), now: _now), remember: remember, credential: remember == true ? RememberedCredential(account: account, password: password) : null);
+      final candidate = _PendingLogin(epoch: _attemptEpoch, auth: EduAuth(adapter: _newClient(), now: _now), remember: remember, credential: remember == true ? RememberedCredential(account: account, password: password) : null);
       _pending = candidate;
       return candidate;
     });
@@ -158,7 +166,7 @@ class AccountGateway extends AccountAccess {
       _cancelPending();
       final candidate = _PendingLogin(
         epoch: _attemptEpoch,
-        auth: KingoAuth(client: _newClient(source: active.identity.source), now: _now),
+        auth: EduAuth(adapter: _newClient(source: active.identity.source, binding: AccountAdapterBinding(schoolId: active.gateway.adapter.school.id, adapterId: active.gateway.adapter.school.adapterId, adapterVersion: active.gateway.adapter.version)), now: _now),
         remember: true,
         credential: RememberedCredential(account: active.identity.loginId, password: password),
         expected: active.identity,
@@ -200,7 +208,7 @@ class AccountGateway extends AccountAccess {
       _cancelPending();
       return result;
     }
-    final identity = AccountIdentity(source: pending.auth.client.base, loginId: authenticated.loginId);
+    final identity = AccountIdentity(source: pending.auth.adapter.school.origin, loginId: authenticated.loginId);
     if (pending.expected != null && store.keyOf(identity) != store.keyOf(pending.expected!)) { _cancelPending(); return _fail(GatewayCode.accountMismatch, '自动登录身份不一致，已停止'); }
     if (pending.verifyOnly) {
       try {
@@ -220,6 +228,7 @@ class AccountGateway extends AccountAccess {
     AppDatabase? database;
     SavedSession? previousSession;
     AccountIdentity? previousIdentity;
+    AccountAdapterBinding? previousBinding;
     var sessionWritten = false;
     var indexWritten = false;
     RememberedCredential? previousCredential;
@@ -237,6 +246,7 @@ class AccountGateway extends AccountAccess {
       checkAttempt();
       previousSession = await database.readSession();
       previousIdentity = await store.currentIdentity();
+      previousBinding = await store.bindingOf(identity);
       checkAttempt();
       sessionWritten = true;
       await pending.auth.persistSession(database);
@@ -246,7 +256,7 @@ class AccountGateway extends AccountAccess {
       final name = persisted.displayName.isNotEmpty ? persisted.displayName : await store.displayNameOf(identity);
       if (name != persisted.displayName) await database.updateSessionNames(name, persisted.className);
       checkAttempt();
-      await store.activate(identity, displayName: name);
+      await store.activate(identity, displayName: name, binding: AccountAdapterBinding(schoolId: pending.auth.adapter.school.id, adapterId: pending.auth.adapter.school.adapterId, adapterVersion: pending.auth.adapter.version));
       indexWritten = true;
       checkAttempt();
       if (pending.remember != null) {
@@ -269,13 +279,13 @@ class AccountGateway extends AccountAccess {
         pending.credential = null;
       }
       checkAttempt();
-      final gateway = KingoCampusGateway(database: database, client: pending.auth.client, now: _now);
+      final gateway = EduCampusGateway(database: database, adapter: pending.auth.adapter, now: _now);
       _active = _AccountContext(identity: identity, session: SessionView(loginId: persisted.loginId, name: name, className: persisted.className), gateway: gateway);
       _pending = null;
       _generation++;
       committed = true;
       if (old != null) {
-        old.gateway.client.dispose();
+        old.gateway.adapter.dispose();
         if (!sameAccount) await old.gateway.database.close();
       }
       return result;
@@ -300,11 +310,12 @@ class AccountGateway extends AccountAccess {
           }
         }
         if (indexWritten) {
-          final identity = previousIdentity;
-          if (identity == null) {
+          await store.saveBinding(identity, previousBinding);
+          final restoredIdentity = previousIdentity;
+          if (restoredIdentity == null) {
             await store.clearCurrent();
           } else {
-            await store.activate(identity);
+            await store.activate(restoredIdentity);
           }
         }
         if (database != null && !sameAccount) await database.close();
@@ -324,7 +335,7 @@ class AccountGateway extends AccountAccess {
     if (pending == null) return;
     pending.credential = null;
     pending.auth.cancel();
-    pending.auth.client.dispose();
+    pending.auth.adapter.dispose();
   }
 
   @override
@@ -337,7 +348,7 @@ class AccountGateway extends AccountAccess {
   Future<void> _pause(_AccountContext? context) async {
     if (context == null) return;
     context.accepting = false;
-    context.gateway.client.cancelRequests();
+    context.gateway.adapter.cancelRequests();
     await context.drain();
   }
 
@@ -360,7 +371,7 @@ class AccountGateway extends AccountAccess {
       _active = null;
       _generation++;
       if (old != null) {
-        old.gateway.client.dispose();
+        old.gateway.adapter.dispose();
         await old.gateway.database.close();
       }
     } finally {
@@ -398,7 +409,7 @@ class AccountGateway extends AccountAccess {
         _active = _AccountContext(
           identity: context.identity,
           session: context.session,
-          gateway: KingoCampusGateway(database: context.gateway.database, client: context.gateway.client, now: _now),
+          gateway: EduCampusGateway(database: context.gateway.database, adapter: context.gateway.adapter, now: _now),
         );
         _generation++;
         imported = true;
@@ -424,7 +435,7 @@ class AccountGateway extends AccountAccess {
     await _pause(old);
     _active = null;
     if (old != null) {
-      old.gateway.client.dispose();
+      old.gateway.adapter.dispose();
       await old.gateway.database.close();
     }
     await store.close();
@@ -491,7 +502,7 @@ class AccountGateway extends AccountAccess {
   @override
   Future<GatewayResult<ReminderSetting>> saveReminderSetting(TermRef term, ReminderSetting setting) => _notifyWrite(_dispatch((gateway) => gateway.saveReminderSetting(term, setting)));
 
-  Future<GatewayResult<T>> _dispatch<T>(Future<GatewayResult<T>> Function(KingoCampusGateway gateway) operation, {bool recover = false}) async {
+  Future<GatewayResult<T>> _dispatch<T>(Future<GatewayResult<T>> Function(EduCampusGateway gateway) operation, {bool recover = false}) async {
     final context = _active;
     final expectedGeneration = generation;
     if (_changing || (context != null && !context.accepting)) return _changed();
@@ -532,16 +543,16 @@ class AccountGateway extends AccountAccess {
   Future<GatewayResult<bool>> _recoverOnce(_AccountContext context) async {
     final epoch = _recoveryEpoch;
     bool active() => !_closed && identical(context, _active) && context.accepting && epoch == _recoveryEpoch;
-    KingoClient? client;
+    EduAdapter? client;
     try {
       final saved = await credentials!.read(store.keyOf(context.identity));
       if (!active()) return _changed();
       if (saved == null) return _fail(GatewayCode.sessionExpired, '会话已失效，请登录或开启记住账号');
       await context.drain();
       if (!active()) return _changed();
-      client = _newClient(source: context.identity.source);
+      client = _newClient(source: context.identity.source, binding: await store.bindingOf(context.identity));
       _recoveryClient = client;
-      final auth = KingoAuth(client: client, now: _now);
+      final auth = EduAuth(adapter: client, now: _now);
       final login = await auth.login(saved.account, saved.password);
       if (!active()) return _changed();
       // 教务连不上不算登录失效（人工决策见 restoreSession）：报原错误、页面不转登录，也不挡用户下次同步再自动重登。
@@ -564,8 +575,8 @@ class AccountGateway extends AccountAccess {
           if (previous == null) { await context.gateway.database.clearSession(); } else { await context.gateway.database.writeSession(previous); }
           return _changed();
         }
-        context.gateway.client.dispose();
-        context.gateway = KingoCampusGateway(database: context.gateway.database, client: client!, now: _now);
+        context.gateway.adapter.dispose();
+        context.gateway = EduCampusGateway(database: context.gateway.database, adapter: client!, now: _now);
         context.sessionRevision++;
         _recoveryClient = null;
         client = null;
@@ -664,7 +675,7 @@ class _CancelledAccountSwitch implements Exception {
 class _PendingLogin {
   _PendingLogin({required this.epoch, required this.auth, this.remember, this.credential, this.expected, this.verifyOnly = false});
   final int epoch;
-  final KingoAuth auth;
+  final EduAuth auth;
   final bool? remember;
   RememberedCredential? credential;
   final AccountIdentity? expected;
@@ -676,7 +687,7 @@ class _AccountContext {
   _AccountContext({required this.identity, required this.session, required this.gateway});
   final AccountIdentity identity;
   SessionView session;
-  KingoCampusGateway gateway;
+  EduCampusGateway gateway;
   Future<GatewayResult<bool>>? recovery;
   bool recoveryBlocked = false;
   int sessionRevision = 0;

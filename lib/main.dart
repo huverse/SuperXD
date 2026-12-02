@@ -39,6 +39,7 @@ import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/account_gateway.dart';
+import 'package:superxd/edu/edu_adapters.dart';
 import 'package:superxd/local/account_store.dart';
 import 'package:superxd/local/credential_store.dart';
 import 'package:superxd/local/developer_settings.dart';
@@ -177,7 +178,7 @@ void main() async {
 
   watchDeveloperMode(developer, logs, environment: appEnvironment);
   unawaited(recordExitReasons(marker: File(path.join(support.path, 'last_exit_seen')), read: readExitReasons, onAbnormal: (at) => markExit(at)));
-  final session = AppSession(AccountGateway(store: store, credentials: SecureCredentialStore()));
+  final session = AppSession(AccountGateway(store: store, credentials: SecureCredentialStore(), adapters: const EduAdapters()));
   // 选壁纸走系统照片选择器：不申请存储权限，只拿到用户选中的那一张（API 36 起插件默认如此，更低版本须显式打开）。
   final picker = ImagePickerPlatform.instance;
   if (picker is ImagePickerAndroid) picker.useAndroidPhotoPicker = true;

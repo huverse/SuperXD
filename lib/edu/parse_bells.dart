@@ -1,3 +1,5 @@
+import 'package:superxd/edu/builtin_schools.dart';
+
 class ParsedBell {
   const ParsedBell({
     required this.period,
@@ -23,9 +25,10 @@ class ParsedBells {
 
 const _dayPart = {'上午': 'morning', '下午': 'afternoon', '晚上': 'evening'};
 
-ParsedBells parseBellsHtml(String html) {
+ParsedBells parseBellsHtml(String html, {String? schoolName}) {
+  schoolName ??= builtinKingoSchool.name;
   final title = (RegExp(r'作息时间[\s\S]{0,40}').firstMatch(html)?.group(0) ?? '').replaceAll(RegExp(r'\s+'), '');
-  final termLabel = (RegExp(r'山东现代学院([^<]*作息时间)').firstMatch(html)?.group(1) ?? title).replaceAll(RegExp(r'\s+'), '');
+  final termLabel = (RegExp('${RegExp.escape(schoolName)}([^<]*作息时间)').firstMatch(html)?.group(1) ?? title).replaceAll(RegExp(r'\s+'), '');
   if (html.contains('未设置作息时间')) {
     return ParsedBells(empty: true, message: '教务系统当前学期未设置作息时间', termLabel: termLabel, periods: const []);
   }

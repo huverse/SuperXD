@@ -5,9 +5,10 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:sqflite/sqflite.dart';
 
-import 'package:superxd/gateway/kingo_auth.dart';
-import 'package:superxd/edu/kingo_client.dart';
-import 'package:superxd/edu/parse_grades.dart';
+import 'package:superxd/gateway/edu_auth.dart';
+import 'package:superxd/gateway/edu_errors.dart';
+import 'package:superxd/domain/edu_adapter.dart';
+import 'package:superxd/edu/edu_adapters.dart';
 import 'package:superxd/domain/auto_sync.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/campus_clock.dart';
@@ -20,13 +21,13 @@ import 'package:superxd/domain/grades.dart' as grades;
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/gateway_code.dart';
 
-class KingoCampusGateway implements CampusGateway {
-  KingoCampusGateway({required this.database, KingoClient? client, DateTime Function()? now})
-      : client = client ?? KingoClient(),
+class EduCampusGateway implements CampusGateway {
+  EduCampusGateway({required this.database, EduAdapter? adapter, DateTime Function()? now})
+      : adapter = adapter ?? const EduAdapters().create(),
         _now = now ?? DateTime.now;
 
   final AppDatabase database;
-  final KingoClient client;
+  final EduAdapter adapter;
   final DateTime Function() _now;
   int _networkCalls = 0;
   Future<GatewayResult<GradesView>>? _gradesInFlight;
@@ -37,15 +38,15 @@ class KingoCampusGateway implements CampusGateway {
     _networkCalls++;
     try { return await _guard(body); } finally { _networkCalls--; }
   }
-  late final KingoAuth _auth = KingoAuth(client: client, now: _now);
+  late final EduAuth _auth = EduAuth(adapter: adapter, now: _now);
 
   @override
-  Future<GatewayResult<SessionView>> restoreSession() async {
+  Future<GatewayResult<SessionView>> restoreSession() => _guard(() async {
     final saved = await database.readSession();
     if (saved == null) return _fail(GatewayCode.sessionExpired, '教务登录已失效，需要重新登录');
     _applyCookie(saved.cookieJson);
     return _ok(_sessionOf(saved), source: 'local', fetchedAt: saved.savedAt);
-  }
+  });
 
   @override
   Future<GatewayResult<LoginView>> login(String account, String password) => _guard(() async => _saveLogin(await _auth.login(account, password)));
@@ -70,28 +71,29 @@ class KingoCampusGateway implements CampusGateway {
       final session = await _openSession();
       // 先取公开的学期列表，再取身份信息：学校整个连不上时在第一个请求就报错；只有身份页没回应或被断开时（11-16 用户诊断包里是身份页 25 秒无响应），
       // 照样用公开列表与它标注的当前学期，这次只是不刷新会话里的身份。会话失效照旧抛出、交给上层自动重登。
-      final listed = await client.listTerms();
-      final profile = session == null ? null : await _profileOrSkip();
-      final terms = listed.terms.map((term) => TermRef(xn: term.xn, xq: term.xq, label: term.label)).toList();
-      final xn = profile?.xn ?? listed.published?.xn;
-      final xq = profile?.xq ?? listed.published?.xq;
-      if (xn != null && xq != null && !terms.any((term) => term.xn == xn && term.xq == xq)) {
-        terms.add(TermRef(xn: xn, xq: xq, label: '$xn-${int.parse(xn) + 1}学年第${xq == '0' ? '一' : '二'}学期'));
-      }
+      requireEduCapability(adapter, EduCapability.terms);
+      final listed = await adapter.listTerms();
+      final profile = session == null || !adapter.capabilities.contains(EduCapability.profile) ? null : await _profileOrSkip();
+      final terms = listed.terms.map((term) => term.storage).toList();
+      final current = profile?.current ?? listed.current;
+      final xn = current?.storage.xn;
+      final xq = current?.storage.xq;
+      if (current != null && !terms.any((term) => term.key == current.storage.key)) terms.add(current.storage);
       if (terms.isEmpty) return _fail(GatewayCode.upstreamFormat, '教务未返回学期列表');
       await database.saveTerms(terms, currentXn: xn, currentXq: xq);
       if (session != null && profile != null) {
         await database.writeSession(SavedSession(loginId: session.loginId, displayName: session.displayName, className: session.className,
-          cookieJson: jsonEncode({'cookies': client.jar, 'pageSession': client.pageSession, 'userCode': profile.userCode}), savedAt: _stamp()));
+          cookieJson: adapter.exportSession(), savedAt: _stamp()));
       }
       final ordered = (await database.terms()).where((term) => terms.any((remote) => remote.key == term.key)).toList();
       return _ok(ordered, source: 'edu', fetchedAt: _stamp());
     });
   }
 
-  Future<KingoProfile?> _profileOrSkip() async {
+  Future<EduProfile?> _profileOrSkip() async {
     try {
-      return await client.fetchProfile();
+      requireEduCapability(adapter, EduCapability.profile);
+      return await adapter.fetchProfile();
     } on TimeoutException catch (error, stack) {
       campusLog('[KingoCampusGateway] action=profile skipped=true errorType=${error.runtimeType}\n$stack');
     } on SocketException catch (error, stack) {
@@ -107,12 +109,13 @@ class KingoCampusGateway implements CampusGateway {
     return _networkGuard(() async {
       final saved = await _openSession();
       if (saved == null) return _fail(GatewayCode.sessionExpired, '教务登录已失效，需要重新登录');
-      final userCode = _userCodeOf(saved.cookieJson);
-      if (userCode.isEmpty) {
-        await database.clearSession();
-        return _fail(GatewayCode.sessionExpired, '教务登录已失效，需要重新登录');
-      }
-      final parsed = await client.fetchSchedule(xn: term.xn, xq: term.xq, userCode: userCode);
+      requireEduCapability(adapter, EduCapability.schedule);
+      final parsed = await adapter.fetchSchedule(adapter.term(term));
+      // [人工决策-2026-09-24 20:10:21] 仅明确无课提示视为空；权限或维护错误不得生成空版本覆盖本地课表。
+      // [人工决策-2026-12-02 13:24:50] 用户确认仍有效，从青果推广到所有教务适配。
+      if (parsed.courses.isEmpty != parsed.empty) throw const FormatException('课表缺少明确为空语义');
+      // [人工决策-2026-09-24 21:39:35] 同课程可拆成多个教学班；课程门数核对唯一课程代码，保留全部教学班。
+      // [人工决策-2026-12-02 13:24:50] 用户确认仍有效，从青果推广到所有教务适配。
       final courses = parsed.courses;
       var conflict = false;
       try {
@@ -188,31 +191,37 @@ class KingoCampusGateway implements CampusGateway {
     final saved = await _openSession();
     if (saved == null) return _fail(GatewayCode.sessionExpired, '教务登录已失效，需要重新登录');
     campusLog('[Grades] action=sync term=${term.key} state=start');
-    final form = await client.fetchGradeForm();
-    final pages = await client.fetchGrades(xn: term.xn, xq: term.xq, rxnj: form.rxnj, nj: form.nj);
-    final bothEmpty = pages.effective.courses.isEmpty && pages.original.courses.isEmpty;
+    requireEduCapability(adapter, EduCapability.grades);
+    final pages = await adapter.fetchGrades(adapter.term(term));
+    final allPages = [pages.effective, if (pages.original != null) pages.original!];
+    final bothEmpty = allPages.every((page) => page.empty && page.courses.isEmpty);
     var missingEmptyHeader = false;
-    for (final page in [pages.effective, pages.original]) {
+    // [人工决策-2026-09-25 01:48:56] 只有明确无成绩语义才写空缓存；未知、维护、权限和截断页面不得清空已同步成绩。
+    // [人工决策-2026-12-02 13:24:50] 用户确认仍有效，从青果推广到所有教务适配。
+    for (final page in allPages) {
+      if (page.courses.isEmpty != page.empty) throw const grades.GradeDataException('成绩缺少明确为空语义，保留原成绩');
       if (page.loginId.isEmpty || page.termLabel.isEmpty) {
         if (!bothEmpty) throw const grades.GradeDataException('成绩单归属信息不完整，保留原成绩');
         missingEmptyHeader = true;
       }
       if (page.loginId.isNotEmpty && page.loginId != saved.loginId) throw const grades.GradeDataException('成绩单身份与当前账号不一致，保留原成绩');
-      final label = page.termLabel.replaceAll(RegExp(r'\s+'), '').replaceAll('–', '-');
-      final semester = term.xq == '0' ? r'(?:第一|第1|一|1)' : r'(?:第二|第2|二|2)';
-      if (label.isNotEmpty && !RegExp('^${term.xn}-${int.parse(term.xn) + 1}学年$semester学期\$').hasMatch(label)) throw const grades.GradeDataException('成绩单学期与查询不一致，保留原成绩');
+      if (page.termLabel.isNotEmpty && !adapter.matchesGradeTerm(page.termLabel, adapter.term(term))) throw const grades.GradeDataException('成绩单学期与查询不一致，保留原成绩');
     }
     if (missingEmptyHeader) {
+      if (pages.original == null) throw const grades.GradeDataException('空成绩响应缺少第二份明确结果，保留原成绩');
+      requireEduCapability(adapter, EduCapability.profile);
       // [人工决策-2026-09-25 02:27:38] 学校空页无抬头：双份明确空+重新核对会话身份才接收，已有非空缓存绝不自动清空。
-      final profile = await client.fetchProfile();
+      // [人工决策-2026-12-02 13:24:50] 用户确认仍有效，从青果推广到所有教务适配。
+      final profile = await adapter.fetchProfile();
       if (profile.loginId != saved.loginId) throw const grades.GradeDataException('空成绩响应的会话身份无法确认，保留原成绩');
       final previous = await database.gradesRow(term);
       if (previous != null && !grades.gradesFromJson(grades.decodeGradeJson(previous['payload_json'] as String), term).empty) throw const grades.GradeDataException('教务返回无抬头空结果，已保留此前非空成绩，请核对教务');
     }
-    final effective = pages.effective.courses.map(_gradeCourse).toList();
-    final original = pages.original.courses.map(_gradeCourse).toList();
-    final summaries = pages.effective.summary.map((row) => GradeSummary(category: row.category, earnedCredit: row.earnedCredit, gpa: row.gpa, averageScore: row.averageScore, weightedAverage: row.weightedAverage)).toList();
+    final effective = pages.effective.courses;
+    final original = pages.original?.courses ?? const <GradeCourse>[];
+    final summaries = pages.effective.summaries;
     // [人工决策-2026-09-25 01:48:56] 只展示明确教务合计；分类不能冒充总计，不自行推算、换算或合并重修成绩。
+    // [人工决策-2026-12-02 13:24:50] 用户确认仍有效，从青果推广到所有教务适配。
     final totals = summaries.where((row) => row.category == '合计').toList();
     if (totals.length > 1) throw const grades.GradeDataException('教务合计不唯一，保留原成绩');
     final view = GradesView(empty: effective.isEmpty && original.isEmpty, message: effective.isEmpty && original.isEmpty ? '教务明确暂无成绩记录' : '',
@@ -297,6 +306,7 @@ class KingoCampusGateway implements CampusGateway {
   @override
   Future<GatewayResult<TermRef>> useBellsSource(TermRef target, TermRef source) async {
     // [人工决策-2026-09-24 19:22:21] 采用来源只引用原始缓存；确认后持久化，普通同步不改绑定。
+    // [人工决策-2026-12-02 13:24:50] 用户确认仍有效，从青果推广到所有教务适配。
     final row = await database.bellsRow(source.xn, source.xq);
     if (row == null || row['empty'] == 1) return _fail(GatewayCode.bellsSourceInvalid, '这套作息没有可用时间，原选择保持不变');
     final periods = jsonDecode(row['periods_json'] as String) as List<dynamic>;
@@ -308,7 +318,8 @@ class KingoCampusGateway implements CampusGateway {
   @override
   Future<GatewayResult<BellsView>> syncBells(TermRef term) {
     return _networkGuard(() async {
-      final parsed = await client.fetchBells(xn: term.xn, xq: term.xq);
+      requireEduCapability(adapter, EduCapability.bells);
+      final parsed = await adapter.fetchBells(adapter.term(term));
       final periods = parsed.periods
           .map((period) => BellPeriod(
                 period: period.period,
@@ -499,42 +510,10 @@ class KingoCampusGateway implements CampusGateway {
     });
   }
 
-  void _applyCookie(String cookieJson) {
-    final decoded = jsonDecode(cookieJson);
-    if (decoded is! Map) return;
-    final map = decoded.cast<String, Object?>();
-    final cookies = map['cookies'];
-    client.jar
-      ..clear()
-      ..addAll(cookies is Map ? cookies.map((key, value) => MapEntry('$key', '$value')) : const {});
-    client.pageSession = map['pageSession'] as String? ?? '';
-  }
-
-  String _userCodeOf(String cookieJson) {
-    final decoded = jsonDecode(cookieJson);
-    if (decoded is! Map) return '';
-    return decoded.cast<String, Object?>()['userCode'] as String? ?? '';
-  }
+  void _applyCookie(String cookieJson) => adapter.restoreSession(cookieJson);
 
   SessionView _sessionOf(SavedSession saved) {
     return SessionView(loginId: saved.loginId, name: saved.displayName, className: saved.className);
-  }
-
-  GradeCourse _gradeCourse(ParsedGradeCourse course) {
-    return GradeCourse(
-      courseCode: course.courseCode,
-      courseName: course.courseName,
-      credit: course.credit,
-      attributes: course.attributes,
-      score: course.score,
-      earnedCredit: course.earnedCredit,
-      gradePoint: course.gradePoint,
-      usualScore: course.usualScore,
-      midtermScore: course.midtermScore,
-      finalScore: course.finalScore,
-      skillScore: course.skillScore,
-      totalScore: course.totalScore,
-    );
   }
 
   Future<ScheduleStore> _rules(TermRef term, {String? revisionId}) => database.loadTermStore(term, revisionId: revisionId);
@@ -568,14 +547,13 @@ class KingoCampusGateway implements CampusGateway {
     } on ScheduleValidation catch (error, stack) {
       campusLog('[Schedule] action=validate failed=true\n$stack');
       return _fail(GatewayCode.invalidSchedule, error.message);
-    } on KingoCallException catch (error, stack) {
-      campusLog('[KingoCampusGateway] code=${error.failure.code}\n$stack');
-      if (error.failure.code == GatewayCode.sessionExpired) {
+    } on EduAdapterException catch (error, stack) {
+      campusLog('[KingoCampusGateway] code=${eduGatewayCode(error.failure)}\n$stack');
+      if (eduGatewayCode(error.failure) == GatewayCode.sessionExpired) {
         await database.clearSession();
-        client.jar.clear();
-        client.pageSession = '';
+        adapter.clearSession();
       }
-      return _fail(error.failure.code, error.failure.message);
+      return _fail(eduGatewayCode(error.failure), error.message);
     } on TimeoutException catch (error, stack) {
       campusLog('[KingoCampusGateway] $error\n$stack');
       return _fail(GatewayCode.networkTimeout, eduTimeoutMessage);

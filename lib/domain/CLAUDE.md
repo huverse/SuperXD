@@ -4,6 +4,9 @@
 
 # 文件职责
 
+- edu_adapter.dart：教务协议端口、能力、会话快照、不透明学期标识与显式空结果；数据只在宿主边界转成页面视图。
+- school_profile.dart：学校纯数据配置与账号的适配绑定，身份键不受绑定影响。
+
 - account.dart：账号身份 AccountIdentity（教务来源 URL 加学号），以及旧库导入的状态与报告类型。
 - campus_gateway.dart：
   - 业务端口 CampusGateway，覆盖会话、学期、课表、成绩、作息、开学日和课表版本的读取、同步与写入。所有方法都返回 GatewayResult，不抛异常。按功能拆成窄接口（[人工决策] 在接口上方）：CampusSessionPort、CampusTermPort、SchedulePort、GradesPort、BellsPort、SyncLedgerPort，CampusGateway 是它们的合集；同步步骤与以后的页面只依赖用到的那一块，加一类教务数据就加一个接口。
@@ -106,6 +109,8 @@
 - 时间：今天、周次等业务日界只通过 campus_clock 和 week 计算；持久化的时间是 UTC ISO 字符串，展示时才转成校园时区。
 
 # 测试
+
+- 教务适配错误码与通用协议规则：edu_adapter_gateway_test.dart。
 
 - 课表：schedule_edit_test.dart、schedule_merge_test.dart、schedule_version_test.dart、period_day_test.dart。
 - 课程实例与下游：reminder_test.dart、calendar_export_test.dart、home_widget_test.dart。

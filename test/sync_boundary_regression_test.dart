@@ -4,13 +4,14 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:superxd/edu/kingo_adapter.dart';
 import 'package:superxd/application/campus_sync.dart';
 import 'package:superxd/domain/auto_sync.dart';
 import 'package:superxd/edu/kingo_client.dart';
 import 'package:superxd/edu/parse_bells.dart';
 import 'package:superxd/edu/parse_schedule.dart';
 import 'package:superxd/domain/campus_gateway.dart';
-import 'package:superxd/gateway/kingo_campus_gateway.dart';
+import 'package:superxd/gateway/edu_campus_gateway.dart';
 import 'package:superxd/local/app_database.dart';
 import 'package:superxd/domain/schedule_store.dart';
 
@@ -49,7 +50,7 @@ void main() {
     databaseFactory = databaseFactoryFfi;
     final db = await AppDatabase.openMemory();
     final client = _BellsClient();
-    final gateway = KingoCampusGateway(database: db, client: client);
+    final gateway = EduCampusGateway(database: db, adapter: KingoAdapter(client: client));
     expect((await gateway.syncBells(_term)).ok, isTrue);
     client.periods = [const ParsedBell(period: 1, dayPart: '上午', dayPartCode: 'morning', start: '99:00', end: '10:00')];
     expect((await gateway.syncBells(_term)).error?.code, 'UPSTREAM_FORMAT');
