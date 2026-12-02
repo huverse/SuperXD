@@ -5,8 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:html/parser.dart' as html;
 import 'package:http/http.dart' as http;
 
+import 'package:superxd/edu/kingo_adapter.dart';
 import 'package:superxd/edu/kingo_client.dart';
-import 'package:superxd/gateway/kingo_campus_gateway.dart';
+import 'package:superxd/gateway/edu_campus_gateway.dart';
 import 'package:superxd/local/account_store.dart';
 import 'package:superxd/domain/campus_log.dart';
 
@@ -29,7 +30,7 @@ Future<void> main() async {
   final database = await store.openAccount(identity);
   final client = KingoClient(client: _InspectClient(), base: identity.source);
   try {
-    final gateway = KingoCampusGateway(database: database, client: client);
+    final gateway = EduCampusGateway(database: database, adapter: KingoAdapter(client: client));
     final session = await gateway.restoreSession();
     if (!session.ok) {
       debugPrint('[GradesVerify] session_unavailable');

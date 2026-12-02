@@ -19,8 +19,8 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/gateway_code.dart';
 
 // 保留协议工具的旧入口；配置的唯一权威定义在 builtin_schools.dart。
-const kingoBase = 'http://42.247.18.146';
-const kingoUserAgent = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36';
+const kingoBase = builtinKingoOrigin;
+const kingoUserAgent = builtinKingoUserAgent;
 
 class KingoClient {
   KingoClient({http.Client? client, SchoolProfile school = builtinKingoSchool, String? base, String? userAgent, this.requestTimeout = const Duration(seconds: 25), this.idleTimeout = const Duration(seconds: 10), int? dataQuota, Duration? dataWindow})
@@ -230,7 +230,8 @@ class KingoClient {
     );
     _throwIfExpired(page.body);
     if (!page.body.contains('作息时间')) throw const FormatException('作息页面结构无法识别');
-    final parsed = await _offMain(page.body, (html) => parseBellsHtml(html, schoolName: bellsSchoolName));
+    final schoolName = bellsSchoolName;
+    final parsed = await _offMain(page.body, (html) => parseBellsHtml(html, schoolName: schoolName));
     if (parsed.periods.isEmpty && !page.body.contains('未设置作息时间')) throw const FormatException('作息页面缺少时间数据');
     return parsed;
   }

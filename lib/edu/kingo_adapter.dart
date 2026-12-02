@@ -115,6 +115,8 @@ class KingoAdapter implements EduAdapter {
     GatewayCode.rateLimited => EduFailure.rateLimited,
     GatewayCode.upstreamFormat => EduFailure.pageChanged,
     GatewayCode.upstreamHttp => EduFailure.upstreamHttp,
+    GatewayCode.networkTimeout => EduFailure.networkTimeout,
+    GatewayCode.networkFailed => EduFailure.networkFailed,
     GatewayCode.serverUnavailable => EduFailure.notAvailable,
     _ => EduFailure.loginFailed,
   }, failure.message, cause: cause);

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:superxd/edu/kingo_adapter.dart';
 import 'package:superxd/edu/kingo_client.dart';
 import 'package:superxd/edu/parse_bells.dart';
 import 'package:superxd/edu/parse_grades.dart';
@@ -11,8 +12,8 @@ import 'package:superxd/edu/parse_schedule.dart';
 import 'package:superxd/edu/parse_terms.dart';
 import 'package:superxd/edu/login_rules.dart';
 import 'package:superxd/domain/gateway_code.dart';
-import 'package:superxd/gateway/kingo_auth.dart';
-import 'package:superxd/gateway/kingo_campus_gateway.dart';
+import 'package:superxd/gateway/edu_auth.dart';
+import 'package:superxd/gateway/edu_campus_gateway.dart';
 import 'package:superxd/local/app_database.dart';
 import 'package:superxd/domain/schedule_store.dart';
 
@@ -25,7 +26,7 @@ void main() {
   test('登录验证码留在同一次会话，成功后写入 SQLite，密码不落库', () async {
     final database = await AppDatabase.openMemory();
     final fake = _FakeKingo();
-    final gateway = KingoCampusGateway(database: database, client: fake, now: () => DateTime.utc(2026, 9, 24));
+    final gateway = EduCampusGateway(database: database, adapter: KingoAdapter(client: fake), now: () => DateTime.utc(2026, 9, 24));
     final first = await gateway.login('20260000001', 'secret-value');
     expect(first.ok, isTrue);
     expect(first.needsInput, 'captcha');
@@ -39,7 +40,7 @@ void main() {
     final saved = await database.readSession();
     expect(saved?.cookieJson.contains('secret-value'), isFalse);
     expect(saved?.cookieJson.contains('U1'), isTrue);
-    final restored = KingoCampusGateway(database: database, client: _FakeKingo(), now: () => DateTime.utc(2026, 9, 24));
+    final restored = EduCampusGateway(database: database, adapter: KingoAdapter(client: _FakeKingo()), now: () => DateTime.utc(2026, 9, 24));
     final session = await restored.restoreSession();
     expect(session.ok, isTrue);
     expect(session.data?.loginId, '20260000001');
@@ -47,8 +48,8 @@ void main() {
 
   // 11-16 用户诊断包：移动网络下身份页（SetMainInfo.jsp）25 秒无响应，整轮同步卡在「学期列表」。先取公开学期列表，身份页超时或被断开时照样用列表。
   test('刷新学期：身份页超时或被断开时照样用公开学期列表；学校整个连不上时报换网络的提示；会话失效照旧报失效', () async {
-    Future<KingoCampusGateway> signedIn(_FakeKingo client) async {
-      final gateway = KingoCampusGateway(database: await AppDatabase.openMemory(), client: client, now: () => DateTime.utc(2026, 9, 24));
+    Future<EduCampusGateway> signedIn(_FakeKingo client) async {
+      final gateway = EduCampusGateway(database: await AppDatabase.openMemory(), adapter: KingoAdapter(client: client), now: () => DateTime.utc(2026, 9, 24));
       await gateway.login('20260000001', 'secret-value');
       expect((await gateway.submitLoginCaptcha('ok')).ok, isTrue);
       return gateway;
@@ -69,7 +70,7 @@ void main() {
 
   test('课表同步和自定义版本写入 SQLite，重新打开仍能回退', () async {
     final database = await AppDatabase.openMemory();
-    final gateway = KingoCampusGateway(database: database, client: _FakeKingo(), now: () => DateTime.utc(2026, 9, 24, 1));
+    final gateway = EduCampusGateway(database: database, adapter: KingoAdapter(client: _FakeKingo()), now: () => DateTime.utc(2026, 9, 24, 1));
     await gateway.login('20260000001', 'secret-value');
     await gateway.submitLoginCaptcha('ok');
     expect((await gateway.listTerms()).data, isNotEmpty);
@@ -93,7 +94,7 @@ void main() {
     expect(denied.ok, isFalse);
     expect(denied.error?.code, 'SYNC_CONFLICT');
     await gateway.commitScheduleSync(term, synced.data!.courses, confirm: true, expectedRevisionId: plan.data!.revisionId);
-    final reopened = KingoCampusGateway(database: database, client: _FakeKingo(), now: () => DateTime.utc(2026, 9, 24, 2));
+    final reopened = EduCampusGateway(database: database, adapter: KingoAdapter(client: _FakeKingo()), now: () => DateTime.utc(2026, 9, 24, 2));
     final revisions = await reopened.listScheduleRevisions(term);
     expect(revisions.data, hasLength(3));
     final user = revisions.data!.firstWhere((row) => row.summary == '改教室');
@@ -104,7 +105,7 @@ void main() {
 
   test('开学日、成绩和作息分别写入 term、grades_cache、bells_cache', () async {
     final database = await AppDatabase.openMemory();
-    final gateway = KingoCampusGateway(database: database, client: _FakeKingo(), now: () => DateTime.utc(2026, 9, 24, 3));
+    final gateway = EduCampusGateway(database: database, adapter: KingoAdapter(client: _FakeKingo()), now: () => DateTime.utc(2026, 9, 24, 3));
     await gateway.login('20260000001', 'secret-value');
     await gateway.submitLoginCaptcha('ok');
     expect((await gateway.listTerms()).data, isNotEmpty);
@@ -124,7 +125,7 @@ void main() {
     expect((periods.single as Map)['start'], '08:00');
     expect(bells['empty'], 0);
 
-    final reopened = KingoCampusGateway(database: database, client: _FakeKingo(), now: () => DateTime.utc(2026, 9, 24, 4));
+    final reopened = EduCampusGateway(database: database, adapter: KingoAdapter(client: _FakeKingo()), now: () => DateTime.utc(2026, 9, 24, 4));
     final cachedGrades = await reopened.readGrades(term);
     expect(cachedGrades.source, 'local');
     expect(cachedGrades.data!.effective.single.score, 87);

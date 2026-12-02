@@ -1,11 +1,15 @@
 # edu 教务协议与页面解析
 
-定位：只负责 Kingo 教务的 HTTP 协议、登录加密和页面解析，只依赖 domain，不访问数据库，也不感知账号。出错时直接抛异常（KingoCallException、FormatException、TimeoutException 或网络异常），由 gateway 层统一转成 GatewayResult。
+定位：实现教务适配端口，内置青果负责 HTTP 协议、登录加密和页面解析，只依赖 domain，不访问数据库，也不感知账号。出错时直接抛异常（KingoCallException、FormatException、TimeoutException 或网络异常），由 gateway 层统一转成 GatewayResult。
 
 # 文件职责
 
+- kingo_adapter.dart：内置青果实现 EduAdapter，转换协议结果、保管会话快照与青果学期语义，不增加请求或解析 isolate。
+- builtin_schools.dart：内置学校地址、名称、UA、查询配额与作息标题配置。
+- edu_adapters.dart：按账号绑定创建适配；缺失或版本不兼容时返回只允许本地恢复的不可用适配。
+
 - kingo_client.dart：HTTP 客户端 KingoClient。
-  - 教务地址 kingoBase 写死为单校地址。统一设置请求头，维护 cookie 罐（jar、pageSession）。
+  - 教务地址与请求参数来自 SchoolProfile，kingoBase 是兼容工具的默认入口。统一设置请求头，维护 cookie 罐（jar、pageSession）。
   - 每次请求 25 秒超时，另有 10 秒无进展超时（idleTimeout：连不上、没回应、响应体中途停住都算）；只允许与 base 同源的地址，不跟随重定向。
   - 会话失效的判定：重定向到登录页，或页面内容提示重新登录。非 2xx 响应报 UPSTREAM_HTTP。
   - 教务限流：几秒内连续约 10 次数据查询（课表、成绩数据页）后，会跳转 406 页（“请求太过频繁”）。
@@ -35,7 +39,7 @@
   - 辅助函数：expandWeeks 展开周次表达式与单双周；parseMeetings 解析上课时段文本。
   - 解析失败抛 ScheduleParseException。
 - parse_grades.dart：按列名解析成绩页 HTML，包括有效成绩、原始成绩、分类汇总和抬头信息；buildGradeBody 拼装查询表单。
-- parse_bells.dart：把作息页 HTML 解析为节次、时段（上午、下午、晚上）和起止时间；起止两格都空的节次（学校没填，如 2022-2023 学年第一学期第 8 节）跳过、不进结果，其余照常。页面标题的匹配规则里写死了校名。
+- parse_bells.dart：把作息页 HTML 解析为节次、时段（上午、下午、晚上）和起止时间；起止两格都空的节次（学校没填，如 2022-2023 学年第一学期第 8 节）跳过、不进结果，其余照常。页面标题按学校配置匹配。
 
 # 关键规则
 
@@ -46,7 +50,7 @@
 - 课表的课程门数按唯一课程代码核对。同一课程可能拆成多个教学班，全部保留。
 - 解析失败时抛 FormatException，或抛带 UPSTREAM_FORMAT 的 KingoCallException。网关据此报错，保留已有缓存。
 - 日志不写原始 HTML、链接、cookie 或凭据。
-- 单校写死：教务地址是 kingoBase，作息解析里写死了校名。换校要把来源改成配置，并迁移账号身份键（身份键包含来源 URL）。
+- 学校与协议分开：内置默认配置保持原来源；配置变化不重写已有账号的身份键。
 - 性能观察项：成绩响应分块累加，没有真机 profile 证据前不要改。
 
 # 测试

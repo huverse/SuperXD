@@ -8,10 +8,11 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:superxd/edu/kingo_adapter.dart';
 import 'package:superxd/edu/kingo_client.dart';
 import 'package:superxd/edu/parse_grades.dart';
 import 'package:superxd/domain/campus_gateway.dart';
-import 'package:superxd/gateway/kingo_campus_gateway.dart';
+import 'package:superxd/gateway/edu_campus_gateway.dart';
 import 'package:superxd/local/app_database.dart';
 import 'package:superxd/domain/grades.dart' as grades;
 import 'package:superxd/domain/schedule_store.dart';
@@ -135,7 +136,7 @@ void main() {
 
   group('缓存安全', () {
     late AppDatabase database;
-    late KingoCampusGateway gateway;
+    late EduCampusGateway gateway;
     late _Client client;
     setUp(() async {
       database = await AppDatabase.openMemory();
@@ -154,9 +155,9 @@ void main() {
         ),
       );
       client = _Client();
-      gateway = KingoCampusGateway(
+      gateway = EduCampusGateway(
         database: database,
-        client: client,
+        adapter: KingoAdapter(client: client),
         now: () => DateTime.utc(2026, 9, 25),
       );
     });
@@ -295,7 +296,7 @@ void main() {
     await raw.setVersion(4);
     await raw.close();
     database = await AppDatabase.open(databasePath: path);
-    final result = await KingoCampusGateway(database: database)
+    final result = await EduCampusGateway(database: database)
         .readGrades(term);
     expect(result.data!.cached, isTrue);
     expect(result.data!.empty, isTrue);

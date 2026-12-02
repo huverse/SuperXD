@@ -3,7 +3,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-import 'package:superxd/gateway/kingo_campus_gateway.dart';
+import 'package:superxd/gateway/edu_campus_gateway.dart';
 import 'package:superxd/local/app_database.dart';
 import 'package:superxd/domain/schedule_store.dart';
 
@@ -34,13 +34,13 @@ void main() {
   });
   late Directory directory;
   late AppDatabase database;
-  late KingoCampusGateway gateway;
+  late EduCampusGateway gateway;
   setUp(() async {
     directory = await Directory.systemTemp.createTemp('schedule-version-');
     database = await AppDatabase.open(
       databasePath: '${directory.path}/account.db',
     );
-    gateway = KingoCampusGateway(
+    gateway = EduCampusGateway(
       database: database,
       now: () => DateTime.utc(2026),
     );
@@ -124,7 +124,7 @@ void main() {
       expectedRevisionId: second.data!.id,
     );
     expect(duplicate.data!.id, second.data!.id);
-    gateway = KingoCampusGateway(
+    gateway = EduCampusGateway(
       database: database,
       now: () => DateTime.utc(2020),
     );
@@ -139,7 +139,7 @@ void main() {
     database = await AppDatabase.open(
       databasePath: '${directory.path}/account.db',
     );
-    gateway = KingoCampusGateway(database: database);
+    gateway = EduCampusGateway(database: database);
     final history = (await gateway.listScheduleRevisions(term)).data!;
     expect(history.map((row) => row.summary), ['三', '二', '一']);
     expect(history.map((row) => row.sequence), [3, 2, 1]);

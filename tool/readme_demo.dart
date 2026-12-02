@@ -23,7 +23,7 @@ import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/domain/sync_record.dart';
 import 'package:superxd/gateway/account_access.dart';
-import 'package:superxd/gateway/kingo_campus_gateway.dart';
+import 'package:superxd/gateway/edu_campus_gateway.dart';
 import 'package:superxd/local/app_database.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/local/quick_nav_memory.dart';
@@ -87,7 +87,7 @@ Future<void> main() async {
   configureCampusIcons();
   registerCampusLicenses();
   final database = await AppDatabase.openMemory();
-  final gateway = KingoCampusGateway(database: database);
+  final gateway = EduCampusGateway(database: database);
   const term = TermRef(xn: '2026', xq: '0', label: '2026-2027学年第一学期');
   const previous = TermRef(xn: '2025', xq: '1', label: '2025-2026学年第二学期');
   await database.saveTerms([term, previous], currentXn: term.xn, currentXq: term.xq);

@@ -11,7 +11,7 @@ import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/course_occurrence.dart';
 import 'package:superxd/domain/gateway_code.dart';
 import 'package:superxd/domain/schedule_store.dart';
-import 'package:superxd/gateway/kingo_campus_gateway.dart';
+import 'package:superxd/gateway/edu_campus_gateway.dart';
 import 'package:superxd/local/app_database.dart';
 
 import 'fixture_campus_gateway.dart';
@@ -73,11 +73,11 @@ void main() {
     });
     late Directory directory;
     late AppDatabase database;
-    late KingoCampusGateway gateway;
+    late EduCampusGateway gateway;
     setUp(() async {
       directory = await Directory.systemTemp.createTemp('auto-sync-');
       database = await AppDatabase.open(databasePath: '${directory.path}/account.db');
-      gateway = KingoCampusGateway(database: database, now: () => now);
+      gateway = EduCampusGateway(database: database, now: () => now);
     });
     tearDown(() async {
       await database.close();

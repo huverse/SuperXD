@@ -7,9 +7,10 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:superxd/edu/kingo_adapter.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/edu/kingo_client.dart';
-import 'package:superxd/gateway/kingo_campus_gateway.dart';
+import 'package:superxd/gateway/edu_campus_gateway.dart';
 import 'package:superxd/local/app_database.dart';
 import 'package:superxd/domain/schedule_store.dart';
 
@@ -32,7 +33,7 @@ void main() {
     await db.writeSession(const SavedSession(loginId: 'test', displayName: '', className: '', cookieJson: '{"cookies":{},"userCode":"test"}', savedAt: 'stamp'));
     var body = '<h1>学生个人课表</h1><tbody><tr><td colspan="12">没有访问权限，请联系管理员</td></tr></tbody>';
     final client = KingoClient(client: MockClient((_) async => http.Response(body, 200, headers: {'content-type': 'text/html; charset=utf-8'})));
-    final gateway = KingoCampusGateway(database: db, client: client);
+    final gateway = EduCampusGateway(database: db, adapter: KingoAdapter(client: client));
     const term = TermRef(xn: '2026', xq: '0');
     final original = [CourseRecord(courseCode: 'C1', courseName: '不能丢的课程', sectionId: 'S1', credit: 1, teacherName: '', meetings: [])];
     await gateway.commitScheduleSync(term, original, confirm: false);
@@ -163,7 +164,7 @@ void main() {
     final db = await AppDatabase.openMemory();
     await db.writeSession(const SavedSession(loginId: 'test', displayName: '', className: '', cookieJson: '{"cookies":{},"userCode":"test"}', savedAt: 'stamp'));
     final transport = MockClient((_) async => http.Response('server unavailable', 500));
-    final gateway = KingoCampusGateway(database: db, client: KingoClient(client: transport));
+    final gateway = EduCampusGateway(database: db, adapter: KingoAdapter(client: KingoClient(client: transport)));
     const term = TermRef(xn: '2026', xq: '0');
     final saved = await gateway.saveScheduleRevision(term, [], '原始本地记录', expectedRevisionId: null);
     final result = await gateway.syncSchedule(term);

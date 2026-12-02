@@ -4,9 +4,10 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:superxd/edu/kingo_adapter.dart';
 import 'package:superxd/edu/kingo_client.dart';
 import 'package:superxd/edu/parse_bells.dart';
-import 'package:superxd/gateway/kingo_campus_gateway.dart';
+import 'package:superxd/gateway/edu_campus_gateway.dart';
 import 'package:superxd/local/app_database.dart';
 import 'package:superxd/domain/schedule_store.dart';
 
@@ -59,13 +60,13 @@ void main() {
     await db.saveTerms([current, previous], currentXn: current.xn, currentXq: current.xq);
     await _writeBells(db, previous);
     await db.writeBells(xn: current.xn, xq: current.xq, fetchedAt: 'stamp', empty: true, message: '未设置', periodsJson: '[]');
-    var gateway = KingoCampusGateway(database: db, client: _NoNetwork());
+    var gateway = EduCampusGateway(database: db, adapter: KingoAdapter(client: _NoNetwork()));
     expect((await gateway.useBellsSource(current, previous)).ok, isTrue);
     expect((await db.bellsRow(current.xn, current.xq))?['periods_json'], '[]');
     await db.close();
 
     db = await AppDatabase.open(databasePath: file);
-    gateway = KingoCampusGateway(database: db, client: _NoNetwork());
+    gateway = EduCampusGateway(database: db, adapter: KingoAdapter(client: _NoNetwork()));
     final effective = await gateway.readBells(current);
     expect(effective.source, 'local');
     expect(effective.data?.term.key, current.key);
@@ -78,7 +79,7 @@ void main() {
     expect((await gateway.useBellsSource(current, invalid)).ok, isFalse);
     expect((await gateway.readBellsSource(current)).data?.key, previous.key);
 
-    final syncing = KingoCampusGateway(database: db, client: _BellsClient());
+    final syncing = EduCampusGateway(database: db, adapter: KingoAdapter(client: _BellsClient()));
     expect((await syncing.syncBells(current)).ok, isTrue);
     expect((await syncing.readBellsSource(current)).data?.key, previous.key);
     expect((await syncing.readBells(current)).data?.periods.first.start, '08:00');

@@ -6,7 +6,7 @@ import 'package:superxd/domain/school_profile.dart';
 enum EduCapability { password, captcha, profile, terms, schedule, bells, grades }
 
 // 前九项对应公开脚本契约；其余是内置适配保留现有行为所需的宿主分类。
-enum EduFailure { invalidCredentials, accountLocked, captchaRequired, captchaWrong, sessionExpired, rateLimited, pageChanged, notAvailable, unsupported, unavailable, failed, passwordWrongCount, smsRequired, accountState, loginFailed, upstreamHttp }
+enum EduFailure { invalidCredentials, accountLocked, captchaRequired, captchaWrong, sessionExpired, rateLimited, pageChanged, notAvailable, unsupported, unavailable, failed, passwordWrongCount, smsRequired, accountState, loginFailed, upstreamHttp, networkTimeout, networkFailed }
 
 class EduAdapterException implements Exception {
   const EduAdapterException(this.failure, this.message, {this.cause});
