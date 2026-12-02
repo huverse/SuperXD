@@ -103,8 +103,8 @@ class AccountGateway extends AccountAccess {
     if (active != null) return _ok(active.session);
     final identity = await store.currentIdentity();
     if (identity == null || (remembered != null && store.keyOf(identity) != store.keyOf(remembered))) return _loginRequired();
-    final database = await store.openAccount(identity);
     final binding = await store.bindingOf(identity);
+    final database = await store.openAccount(identity);
     final client = _newClient(source: identity.source, binding: binding);
     var retained = false;
     try {
