@@ -6,7 +6,7 @@
 
 - kingo_adapter.dart：内置青果实现 EduAdapter，转换协议结果、保管会话快照与青果学期语义，不增加请求或解析 isolate。
 - builtin_schools.dart：内置学校地址、名称、UA、查询配额与作息标题配置。
-- edu_adapters.dart：按账号绑定创建适配；缺失或版本不兼容时返回只允许本地恢复的不可用适配。
+- edu_adapters.dart：按账号绑定创建适配；缺失或版本不兼容时返回只允许本地恢复的不可用适配。 create 可接学校 id；已绑定账号按学校 id、适配 id 和版本匹配，未知学校不回退默认。
 
 - kingo_client.dart：HTTP 客户端 KingoClient。
   - 教务地址与请求参数来自 SchoolProfile，kingoBase 是兼容工具的默认入口。统一设置请求头，维护 cookie 罐（jar、pageSession）。

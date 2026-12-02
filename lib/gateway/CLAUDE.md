@@ -9,7 +9,7 @@
 - account_access.dart：账号生命周期接口 AccountAccess。
   - 继承 ChangeNotifier，并实现 CampusGateway。
   - 提供代次 generation、当前会话与身份、记住账号（含已登录时输密码重新开启 rememberWithPassword）、登出与会话过期、旧库导入状态。
-  - 页面和 AppSession 只依赖这个接口。
+  - 页面和 AppSession 只依赖这个接口；login 与 loginRemembered 可传 schoolId，省略仍用内置学校；activeSchool 与 activeAdapterBinding 给账号页读当前学校与绑定。
   - scheduleChanges：学期、课表、作息、开学日或提醒设置在本机写入成功后通知，组合根据此重新对账课前提醒；默认实现从不通知。
   - recordSync、readSyncRecords：同步记录（人工决策见 domain/sync_record.dart），默认实现不接库（测试替身用），AccountGateway 转给账号库。
 - account_gateway.dart：AccountAccess 的实现 AccountGateway。这个门面只负责选中固定的账号上下文。
@@ -19,6 +19,7 @@
     - 写入类调用经 _notifyWrite 包一层，成功后触发 scheduleChanges。
   - 切换锁：登录落定、退出、会话过期、旧库导入和关闭都在同一把锁里执行。切换前，旧上下文先停止接收请求，并等在途请求全部结束。
   - 登录：
+    - adaptersFactory 在每次造适配时取注册表的最新学校配置；学校 id 固定在本次登录暂态，验证码续提与自动重登沿用绑定，未知学校不会退回默认学校。
     - 每次尝试都新建一个 EduAuth 和一个客户端，用尝试编号（epoch）防止旧尝试回写。
     - 成功后依次写会话、激活账号索引，再按用户选择写入或删除凭据。任何一步失败都回滚到原值。
     - 只核对（rememberWithPassword，关闭后重新开启记住账号）：以当前学号走同一套尝试与验证码流程，认证成功只写凭据，不换会话与客户端、不加代次（[人工决策] 在方法上）。
@@ -72,6 +73,8 @@
 - 登录密码只在 EduAuth 里暂存到认证结束。认证成功后，只有用户选择了记住账号，才交给 CredentialStore。
 
 # 测试
+
+- edu_school_account_test.dart：自填学校登录、同学号跨校独立库、自动重登与重启、学校缺失本机读取、后台同步按绑定造适配。
 
 - edu_adapter_gateway_test.dart：非青果适配的快照、能力、显式空、抬头、合计、作息来源、互斥、错误码与缺失适配恢复。
 - account_isolation_test.dart、account_lifecycle_test.dart、remembered_session_test.dart、kingo_gateway_test.dart、kingo_auth_test.dart（一次登录的各条分支：验证码、密码错误与锁定、迟到回写、处理中重复提交、异常换码与落库）、sync_boundary_regression_test.dart。
