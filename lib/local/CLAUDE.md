@@ -15,6 +15,7 @@
   - 账号库路径为 accounts/账号键.db，打开时校验 owner。
   - 打开方式（人工决策在 open）：前台以 reclaim 打开，账号索引与账号库用单实例并回滚遗留的事务，接管同一进程里旧 Flutter 引擎留下的连接（sqflite 的原生连接在引擎销毁时不关，停在事务中间会一直锁库）；后台自动同步那份引擎用独立连接、用完关掉，而且前台与后台同一时刻只有一份用账号库（sqflite 全进程一条原生线程，两份各开连接会互等锁卡死，人工决策在 app_background_sync.dart 文件头 11-19 那条）；被系统叫停时 release 立即关掉它开过的全部连接（进行中的事务回滚，人工决策在 release）。
   - 旧版单库 superxd.db：用户确认归属后只认领一次，导入目标必须是该账号自己的库。
+  - 账号索引的 school_id、adapter_id、adapter_version 记录适配绑定（旧行全空即默认内置学校）；bindingOf 与 saveBinding 只按账号键读写，activate 可在激活事务内保存，换绑定不换身份键或业务库文件名。升级按缺列补齐，可重复执行，记录数量随已有账号行封顶。
 - app_database.dart：单个账号的业务库 AppDatabase（版本号见 openDatabase 的 version）。
   - 表：
     - session：会话与 cookie，只有一行。
@@ -96,7 +97,7 @@
 # 测试
 
 - 联网偏好的本机记录：network_mode_test.dart；游乐场记录清空：leisure_test.dart。
-- 账号库与旧库：account_store_test.dart、account_isolation_test.dart、legacy_import_test.dart。
+- 账号库与旧库：account_store_test.dart、account_isolation_test.dart、legacy_import_test.dart；教务适配绑定与旧索引升级：account_adapter_migration_test.dart。
 - 课表与作息持久化：schedule_version_test.dart、schedule_migration_test.dart、bells_persistence_test.dart；等用户来选的教务课表、自动同步设置与 v8 升级：auto_sync_test.dart。
 - 显示设置与壁纸：appearance_settings_test.dart、wallpaper_test.dart；字体包的本机文件、核对、注册与显示设置的接线：font_pack_test.dart；开屏画作的轮换、播放顺序与保存：painting_test.dart；应用更新检查记录：app_update_test.dart；开发者的话的本机记录：developer_notes_test.dart；节日的本机记录：festival_test.dart；灰度的本机记录：rollout_test.dart；协议已读记录：legal_page_test.dart；本机日志与开发者设置：diagnostic_log_test.dart。
 

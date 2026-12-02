@@ -6,6 +6,7 @@ import 'package:path/path.dart' as path;
 import 'package:sqflite/sqflite.dart';
 
 import 'package:superxd/domain/account.dart';
+import 'package:superxd/domain/school_profile.dart';
 import 'package:superxd/local/app_database.dart';
 
 class AccountStore {
@@ -23,7 +24,7 @@ class AccountStore {
   static Future<AccountStore> open({String? directory, bool reclaim = false}) async {
     final root = path.normalize(path.absolute(directory ?? await getDatabasesPath()));
     await Directory(root).create(recursive: true);
-    final index = await databaseFactory.openDatabase(path.join(root, 'account_index.db'), options: OpenDatabaseOptions(version: 1, singleInstance: reclaim, rollbackActiveTransactionOnOpen: reclaim,
+    final index = await databaseFactory.openDatabase(path.join(root, 'account_index.db'), options: OpenDatabaseOptions(version: 2, singleInstance: reclaim, rollbackActiveTransactionOnOpen: reclaim,
       onCreate: (db, version) async {
         await db.execute('''
 CREATE TABLE account (
@@ -31,7 +32,10 @@ CREATE TABLE account (
   source TEXT NOT NULL,
   login_id TEXT NOT NULL,
   display_name TEXT NOT NULL DEFAULT '',
-  legacy_deferred INTEGER NOT NULL DEFAULT 0
+  legacy_deferred INTEGER NOT NULL DEFAULT 0,
+  school_id TEXT,
+  adapter_id TEXT,
+  adapter_version TEXT
 )''');
         await db.execute('''
 CREATE TABLE active_account (
@@ -45,6 +49,14 @@ CREATE TABLE legacy_claim (
   account_key TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('claimed', 'done'))
 )''');
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          final columns = (await db.rawQuery('PRAGMA table_info(account)')).map((row) => row['name']).toSet();
+          for (final column in ['school_id', 'adapter_id', 'adapter_version']) {
+            if (!columns.contains(column)) await db.execute('ALTER TABLE account ADD COLUMN $column TEXT');
+          }
+        }
       },
     ));
     return AccountStore._(index, root, reclaim);
@@ -82,7 +94,7 @@ WHERE active_account.id = 1 LIMIT 1
 
   // 显示名是教务姓名，只有同步课表时才知道；登录时不知道（传空）就保留已知的。会话失效时整行会话被清，
   // 姓名靠这里在重新登录后补回。
-  Future<void> activate(AccountIdentity identity, {String displayName = ''}) async {
+  Future<void> activate(AccountIdentity identity, {String displayName = '', AccountAdapterBinding? binding}) async {
     final normalized = _normalize(identity);
     final key = keyOf(normalized);
     await _index.transaction((transaction) async {
@@ -90,8 +102,33 @@ WHERE active_account.id = 1 LIMIT 1
 INSERT INTO account (account_key, source, login_id, display_name) VALUES (?, ?, ?, ?)
 ON CONFLICT(account_key) DO UPDATE SET display_name = CASE WHEN excluded.display_name = '' THEN account.display_name ELSE excluded.display_name END
 ''', [key, normalized.source, normalized.loginId, displayName]);
+      if (binding != null) {
+        await transaction.update('account', _bindingColumns(binding), where: 'account_key = ?', whereArgs: [key]);
+      }
       await transaction.insert('active_account', {'id': 1, 'account_key': key}, conflictAlgorithm: ConflictAlgorithm.replace);
     });
+  }
+
+  // 旧行没有绑定时沿用内置默认学校，身份键与业务库文件名不受绑定影响。
+  Future<AccountAdapterBinding?> bindingOf(AccountIdentity identity) async {
+    final rows = await _index.query('account', columns: ['school_id', 'adapter_id', 'adapter_version'], where: 'account_key = ?', whereArgs: [keyOf(identity)], limit: 1);
+    if (rows.isEmpty) return null;
+    final row = rows.single;
+    if (row['school_id'] == null && row['adapter_id'] == null && row['adapter_version'] == null) return null;
+    if (row['school_id'] is! String || row['adapter_id'] is! String || row['adapter_version'] is! String) {
+      throw const FormatException('教务适配绑定不完整');
+    }
+    return AccountAdapterBinding(schoolId: row['school_id'] as String, adapterId: row['adapter_id'] as String, adapterVersion: row['adapter_version'] as String);
+  }
+
+  Future<void> saveBinding(AccountIdentity identity, AccountAdapterBinding? binding) async {
+    final updated = await _index.update('account', binding == null ? {'school_id': null, 'adapter_id': null, 'adapter_version': null} : _bindingColumns(binding), where: 'account_key = ?', whereArgs: [keyOf(identity)]);
+    if (updated != 1) throw StateError('账号不存在，不能保存教务适配绑定');
+  }
+
+  Map<String, Object?> _bindingColumns(AccountAdapterBinding binding) {
+    if (binding.schoolId.isEmpty || binding.adapterId.isEmpty || binding.adapterVersion.isEmpty) throw ArgumentError('教务适配绑定不能为空');
+    return {'school_id': binding.schoolId, 'adapter_id': binding.adapterId, 'adapter_version': binding.adapterVersion};
   }
 
   Future<void> clearCurrent() async {
