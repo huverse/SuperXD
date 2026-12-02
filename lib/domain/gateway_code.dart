@@ -66,6 +66,12 @@ abstract final class GatewayCode {
   static const invalidAutoSync = 'INVALID_AUTO_SYNC';
   // 本地数据库读写失败
   static const localStorageFailed = 'LOCAL_STORAGE_FAILED';
+  // 适配没有声明这项教务能力
+  static const adapterUnsupported = 'ADAPTER_UNSUPPORTED';
+  // 适配运行失败或超过资源预算，保留本地数据
+  static const adapterFailed = 'ADAPTER_FAILED';
+  // 账号绑定的适配不可用，仍可查看本地数据
+  static const adapterUnavailable = 'ADAPTER_UNAVAILABLE';
   // 未归类的操作失败兜底
   static const operationFailed = 'OPERATION_FAILED';
 }

@@ -6,6 +6,8 @@ import 'package:enough_convert/enough_convert.dart';
 import 'package:http/http.dart' as http;
 
 import 'package:superxd/edu/kingo_codec.dart';
+import 'package:superxd/edu/builtin_schools.dart';
+import 'package:superxd/domain/school_profile.dart';
 import 'package:superxd/edu/login_rules.dart';
 import 'package:superxd/edu/parse_bells.dart';
 import 'package:superxd/edu/parse_grades.dart';
@@ -16,11 +18,20 @@ import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/gateway_code.dart';
 
+// 保留协议工具的旧入口；配置的唯一权威定义在 builtin_schools.dart。
 const kingoBase = 'http://42.247.18.146';
 const kingoUserAgent = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36';
 
 class KingoClient {
-  KingoClient({http.Client? client, this.base = kingoBase, this.requestTimeout = const Duration(seconds: 25), this.idleTimeout = const Duration(seconds: 10), this.dataQuota = 6, this.dataWindow = const Duration(seconds: 10)}) : _http = CampusHttp('edu', client: client);
+  KingoClient({http.Client? client, SchoolProfile school = builtinKingoSchool, String? base, String? userAgent, this.requestTimeout = const Duration(seconds: 25), this.idleTimeout = const Duration(seconds: 10), int? dataQuota, Duration? dataWindow})
+      : base = base ?? school.origin,
+        userAgent = userAgent ?? school.options['userAgent'] as String? ?? kingoUserAgent,
+        bellsSchoolName = school.options['bellsSchoolName'] as String? ?? school.name,
+        dataQuota = dataQuota ?? school.options['dataQuota'] as int? ?? 6,
+        dataWindow = dataWindow ?? Duration(milliseconds: school.options['dataWindowMs'] as int? ?? 10000),
+        _http = CampusHttp('edu', client: client);
+  final String userAgent;
+  final String bellsSchoolName;
 
   final Duration requestTimeout;
   // 多久没有进展就放弃（连不上、发出去没回应、响应体中途停住都算）：学校在部分移动网络下整个不回应，原来每个请求要等满 requestTimeout 才报错。
@@ -219,7 +230,7 @@ class KingoClient {
     );
     _throwIfExpired(page.body);
     if (!page.body.contains('作息时间')) throw const FormatException('作息页面结构无法识别');
-    final parsed = await _offMain(page.body, parseBellsHtml);
+    final parsed = await _offMain(page.body, (html) => parseBellsHtml(html, schoolName: bellsSchoolName));
     if (parsed.periods.isEmpty && !page.body.contains('未设置作息时间')) throw const FormatException('作息页面缺少时间数据');
     return parsed;
   }
@@ -306,7 +317,7 @@ class KingoClient {
         idleTimeout: idleTimeout,
         limit: grades ? gradePayloadLimit : pageLimit,
         headers: {
-          'User-Agent': kingoUserAgent,
+          'User-Agent': userAgent,
           'Accept': accept,
           if (jar.isNotEmpty) 'Cookie': jar.entries.map((entry) => '${entry.key}=${entry.value}').join('; '),
           if (referer != null) 'Referer': referer.startsWith('http') ? referer : '$base$referer',
