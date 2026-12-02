@@ -4,6 +4,8 @@
 
 # 文件职责
 
+- edu_schools.dart：设备级学校注册表 EduSchools（人工决策在类上）：本机加载、稳定排序、搜索、逐字段校验、自填增删和最近选校；删除前经注入回调查询账号占用，变更排队且保存成功后才通知。
+
 - campus_sync.dart：显式同步的唯一编排入口 CampusSync。
   - 先刷新学期列表，再按所选学年依次处理：先同步全部学期的课表，再逐学期同步作息和成绩；每个实例内按顺序逐项请求。
   - 同步流水线（[人工决策] 在 CampusSyncStep 上）：每类数据一个步骤（ScheduleSyncStep、BellsSyncStep、GradesSyncStep，各自只用对应的窄端口），登记在 campusSyncSteps，登记顺序即执行顺序、leading 的先做完全部学期；CampusSync 只管学期、待办、离开与该停就停，步骤返回这一项做没做完（没做完的留在未处理里）；加一类数据只加一个步骤。
@@ -49,6 +51,8 @@
 - 只经 domain 端口做事，不直接访问 SQLite、教务客户端或系统 API。
 
 # 测试
+
+- edu_schools_test.dart：学校排序搜索、地址与身份规范化一致、并发上限与写入失败、占用阻止删除、最近选校；账号联动与后台同源加载见 edu_school_account_test.dart。
 
 - campus_sync_test.dart、sync_ui_test.dart、transition_sync_test.dart（同步编排与同步界面）；auto_sync_test.dart（到期规则、账号库、自动同步编排与打扰时机的先后）；sync_merge_test.dart（合并页、手动同步流程、打扰时机弹窗、自动同步设置）
 - reminder_test.dart、home_widget_test.dart（课前提醒、小组件）；campus_timetable_test.dart（本应用课表今天的课）

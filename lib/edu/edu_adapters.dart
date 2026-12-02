@@ -12,8 +12,11 @@ class EduAdapters {
   final List<SchoolProfile> schools;
   final Map<String, EduAdapterFactory> factories;
 
-  EduAdapter create({String? source, AccountAdapterBinding? binding}) {
-    final school = binding == null ? builtinKingoSchool : schools.where((value) => value.id == binding.schoolId && value.adapterId == binding.adapterId).firstOrNull;
+
+  EduAdapter create({String? source, String? schoolId, AccountAdapterBinding? binding}) {
+    final school = binding == null
+        ? schools.where((value) => value.id == (schoolId ?? builtinKingoSchool.id)).firstOrNull ?? (schoolId == null ? builtinKingoSchool : null)
+        : schools.where((value) => value.id == binding.schoolId && value.adapterId == binding.adapterId).firstOrNull;
     final selected = school?.withOrigin(source ?? school.origin);
     if (selected != null) {
       final custom = factories[selected.adapterId];
@@ -23,7 +26,7 @@ class EduAdapters {
         adapter.dispose();
       }
     }
-    return _UnavailableAdapter(selected ?? SchoolProfile(id: binding?.schoolId ?? '', name: '', adapterId: binding?.adapterId ?? '', origin: source ?? ''), binding?.adapterVersion ?? '');
+    return _UnavailableAdapter(selected ?? SchoolProfile(id: binding?.schoolId ?? schoolId ?? '', name: '', adapterId: binding?.adapterId ?? '', origin: source ?? ''), binding?.adapterVersion ?? '');
   }
 }
 
