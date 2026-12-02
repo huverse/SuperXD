@@ -33,6 +33,12 @@ void main() {
   });
   tearDown(() async { adapter.dispose(); await db.close(); });
 
+  test('适配恢复坏快照返回错误而不向页面抛异常，不清本机会话', () async {
+    adapter.badSnapshot = true;
+    final result = await gateway.restoreSession();
+    expect(result.error!.code, 'UPSTREAM_FORMAT');
+    expect(await db.readSession(), isNotNull);
+  });
   test('非青果不透明学期和快照原样往返，不支持能力不调用协议', () async {
     expect((await gateway.restoreSession()).ok, true);
     expect(adapter.snapshot, '{"opaque":"state"}');
@@ -113,6 +119,7 @@ class _Adapter implements EduAdapter {
   @override SchoolProfile get school=>_school;
   @override String get version=>'1';
   @override final capabilities=EduCapability.values.toSet();
+  bool badSnapshot=false;
   String snapshot='{}'; int profiles=0,scheduleCalls=0; EduFailure? failure;
   EduSchedule schedule=EduSchedule(courses:_courses,empty:false);
   EduGrades grades=const EduGrades(effective:EduGradePage(courses:[_grade],empty:false,loginId:'A',termLabel:'合成学期'));
@@ -123,7 +130,7 @@ class _Adapter implements EduAdapter {
   @override void clearSession(){snapshot='{}';}
   @override void dispose(){}
   @override String exportSession()=>snapshot;
-  @override void restoreSession(String value){snapshot=value;}
+  @override void restoreSession(String value){if(badSnapshot)throw const FormatException('synthetic snapshot');snapshot=value;}
   @override EduTerm term(TermRef stored)=>EduTerm(id:'opaque:${stored.xn}',name:stored.label,storage:stored);
   @override bool matchesGradeTerm(String label,EduTerm requested)=>label==requested.name;
   @override Future<EduLogin> login(String account,String password,{String captcha=''})async=>EduLogin(loginId:account,terms:[term(_term)],current:term(_term));

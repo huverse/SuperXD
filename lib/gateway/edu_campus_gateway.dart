@@ -41,12 +41,12 @@ class EduCampusGateway implements CampusGateway {
   late final EduAuth _auth = EduAuth(adapter: adapter, now: _now);
 
   @override
-  Future<GatewayResult<SessionView>> restoreSession() async {
+  Future<GatewayResult<SessionView>> restoreSession() => _guard(() async {
     final saved = await database.readSession();
     if (saved == null) return _fail(GatewayCode.sessionExpired, '教务登录已失效，需要重新登录');
     _applyCookie(saved.cookieJson);
     return _ok(_sessionOf(saved), source: 'local', fetchedAt: saved.savedAt);
-  }
+  });
 
   @override
   Future<GatewayResult<LoginView>> login(String account, String password) => _guard(() async => _saveLogin(await _auth.login(account, password)));
