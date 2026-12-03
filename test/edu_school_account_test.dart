@@ -59,7 +59,7 @@ void main() {
     queried.clear();
     expired = false;
     store = await AccountStore.open(directory: '${directory.path}/databases');
-    schools = await openEduSchools(directory, store);
+    schools = await openEduSchools(directory, store, appBuild: 51);
     gateway = AccountGateway(
       schoolBindingGuard: schools.withSchoolBinding,
       store: store,
@@ -203,7 +203,7 @@ void main() {
     await gateway.close();
     schools.dispose();
     store = await AccountStore.open(directory: '${directory.path}/databases');
-    schools = await openEduSchools(directory, store);
+    schools = await openEduSchools(directory, store, appBuild: 51);
     gateway = AccountGateway(
       schoolBindingGuard: schools.withSchoolBinding,
       store: store,
@@ -255,6 +255,7 @@ void main() {
         final backgroundSchools = await openEduSchools(
           directory,
           backgroundStore,
+          appBuild: 51,
         );
         return AccountGateway(
           schoolBindingGuard: backgroundSchools.withSchoolBinding,
@@ -301,7 +302,7 @@ void main() {
     await File('${directory.path}/edu_schools.json')
         .writeAsString('{"version":1,"custom":[]}');
     store = await AccountStore.open(directory: '${directory.path}/databases');
-    schools = await openEduSchools(directory, store);
+    schools = await openEduSchools(directory, store, appBuild: 51);
     gateway = AccountGateway(
       schoolBindingGuard: schools.withSchoolBinding,
       store: store,

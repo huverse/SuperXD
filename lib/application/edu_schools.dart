@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/application/edu_plugins.dart';
 import 'package:superxd/domain/school_profile.dart';
 import 'package:superxd/domain/account.dart';
 import 'package:superxd/domain/edu_adapter.dart';
@@ -16,13 +17,27 @@ class EduSchools extends ChangeNotifier {
     required this.bindingCount,
     List<EduSystemInfo> systems = builtinEduSystems,
     Lock? mutationLock,
+    this.plugins,
   }) : builtins = List.unmodifiable(builtins),
-       systems = List.unmodifiable(systems),
+       _systems = List.unmodifiable(systems),
        _lock = mutationLock ?? Lock();
   final EduSchoolMemory memory;
   final List<SchoolProfile> builtins;
   final SchoolBindingCount bindingCount;
-  final List<EduSystemInfo> systems;
+  final List<EduSystemInfo> _systems;
+  final EduPlugins? plugins;
+  List<EduSystemInfo> get systems => [
+    ..._systems,
+    if (plugins?.enabled ?? false)
+      ...plugins!.installed.map((item) => item.package.manifest.system),
+  ];
+  void pluginsChanged() => notifyListeners();
+  @override
+  void dispose() {
+    plugins?.removeListener(pluginsChanged);
+    plugins?.dispose();
+    super.dispose();
+  }
   final Lock _lock;
   EduSchoolMemoryState _state = const EduSchoolMemoryState();
   Future<void>? _loading;
@@ -43,12 +58,18 @@ class EduSchools extends ChangeNotifier {
         EduSchoolEntry(
           profile: profile,
           source: source,
+          unreviewed: plugins?.byId(profile.adapterId)?.unreviewed ?? false,
           system: systems.firstWhere(
             (system) => system.adapterId == profile.adapterId,
           ),
         );
     final custom =
         _state.custom
+            .where(
+              (profile) => systems.any(
+                (system) => system.adapterId == profile.adapterId,
+              ),
+            )
             .map((profile) => entry(profile, SchoolSource.custom))
             .toList()
           ..sort((a, b) {
@@ -59,6 +80,11 @@ class EduSchools extends ChangeNotifier {
           });
     return List.unmodifiable([
       ...builtins.map((profile) => entry(profile, SchoolSource.builtin)),
+      if (plugins?.enabled ?? false)
+        for (final plugin in plugins!.installed)
+          ...plugin.package.manifest.schools.map(
+            (profile) => entry(profile, SchoolSource.plugin),
+          ),
       ...custom,
     ]);
   }
@@ -71,7 +97,9 @@ class EduSchools extends ChangeNotifier {
         profile.adapterId,
         profile.name,
         profile.origin,
-        systems: systems,
+        systems: [
+          ?storedSchoolSystem(profile.adapterId),
+        ],
       ).normalized;
       if (checked == null ||
           checked.id != profile.id ||
@@ -156,9 +184,16 @@ class EduSchools extends ChangeNotifier {
 
   // [人工决策-2026-12-02 21:56:38] P2审查R2：删除与绑定互斥；先删除的登录不落库，先绑定的学校不能删。
   // 组合根给删除和账号激活同一把锁；后台与前台另由HeadlessClaim保证只有一份引擎持有账号库。
-  Future<T> withSchoolBinding<T>(SchoolProfile school, Future<T> Function() action) => _lock.synchronized(() async {
+  Future<T> withSchoolBinding<T>(
+    SchoolProfile school,
+    Future<T> Function() action,
+  ) => _lock.synchronized(() async {
     final current = byId(school.id)?.profile;
-    if (!_loaded || current == null || current.adapterId != school.adapterId || normalizeEduOrigin(current.origin) != normalizeEduOrigin(school.origin)) {
+    if (!_loaded ||
+        current == null ||
+        current.adapterId != school.adapterId ||
+        normalizeEduOrigin(current.origin) !=
+            normalizeEduOrigin(school.origin)) {
       throw const EduAdapterException(EduFailure.unavailable, '这所学校已被删除，请重新选择');
     }
     return action();

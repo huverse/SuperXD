@@ -136,6 +136,9 @@ GradesView gradesFromJson(Map<String, Object?> json, TermRef term) {
   if (rawTerm['xn'] != term.xn || rawTerm['xq'] != term.xq) {
     throw const GradeDataException('缓存学期与请求不一致');
   }
+  final cachedLabel = _text(rawTerm['label']);
+  // 早期插件缓存将学期键写入 label。有本机显示名时直接用于离线展示。
+  final label = (cachedLabel.isEmpty || cachedLabel == term.key) && term.label.isNotEmpty ? term.label : cachedLabel;
   final student = _map(json['student']);
   final effective = _courses(json['effective']);
   final original = _courses(json['original']);
@@ -154,7 +157,7 @@ GradesView gradesFromJson(Map<String, Object?> json, TermRef term) {
   return GradesView(
     empty: json['empty'] as bool,
     message: _text(json['message']),
-    term: TermRef(xn: term.xn, xq: term.xq, label: _text(rawTerm['label'])),
+    term: TermRef(xn: term.xn, xq: term.xq, label: label),
     student: SessionView(
       loginId: _text(student['loginId']),
       name: _text(student['name']),

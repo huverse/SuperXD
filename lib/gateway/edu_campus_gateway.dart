@@ -9,6 +9,7 @@ import 'package:superxd/gateway/edu_auth.dart';
 import 'package:superxd/gateway/edu_errors.dart';
 import 'package:superxd/domain/edu_adapter.dart';
 import 'package:superxd/edu/edu_adapters.dart';
+import 'package:superxd/edu/script_adapter.dart';
 import 'package:superxd/domain/auto_sync.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/campus_clock.dart';
@@ -33,10 +34,12 @@ class EduCampusGateway implements CampusGateway {
   Future<GatewayResult<GradesView>>? _gradesInFlight;
   String? _gradesTerm;
 
-  Future<GatewayResult<T>> _networkGuard<T>(Future<GatewayResult<T>> Function() body) async {
+  Future<GatewayResult<T>> _networkGuard<T>(Future<GatewayResult<T>> Function(SavedSession?) body, {bool publicBells = false}) async {
     if (_gradesInFlight != null) return _fail(GatewayCode.syncBusy, '成绩同步进行中，请稍后重试');
+    // 脚本的每次方法都从快照恢复。前一次从读取到提交之间不能交错恢复同一个适配。
+    if (adapter is ScriptAdapter && _networkCalls > 0) return _fail(GatewayCode.syncBusy, '其他教务同步进行中，请稍后重试');
     _networkCalls++;
-    try { return await _guard(body); } finally { _networkCalls--; }
+    try { return await _syncGuard(body, publicBells: publicBells); } finally { _networkCalls--; }
   }
   late final EduAuth _auth = EduAuth(adapter: adapter, now: _now);
 
@@ -67,8 +70,7 @@ class EduCampusGateway implements CampusGateway {
 
   @override
   Future<GatewayResult<List<TermRef>>> syncTerms() {
-    return _networkGuard(() async {
-      final session = await _openSession();
+    return _networkGuard((session) async {
       // 先取公开的学期列表，再取身份信息：学校整个连不上时在第一个请求就报错；只有身份页没回应或被断开时（11-16 用户诊断包里是身份页 25 秒无响应），
       // 照样用公开列表与它标注的当前学期，这次只是不刷新会话里的身份。会话失效照旧抛出、交给上层自动重登。
       requireEduCapability(adapter, EduCapability.terms);
@@ -80,11 +82,8 @@ class EduCampusGateway implements CampusGateway {
       final xq = current?.storage.xq;
       if (current != null && !terms.any((term) => term.key == current.storage.key)) terms.add(current.storage);
       if (terms.isEmpty) return _fail(GatewayCode.upstreamFormat, '教务未返回学期列表');
+      if (!await _saveSnapshot(session, refresh: profile != null)) return _sessionChanged();
       await database.saveTerms(terms, currentXn: xn, currentXq: xq);
-      if (session != null && profile != null) {
-        await database.writeSession(SavedSession(loginId: session.loginId, displayName: session.displayName, className: session.className,
-          cookieJson: adapter.exportSession(), savedAt: _stamp()));
-      }
       final ordered = (await database.terms()).where((term) => terms.any((remote) => remote.key == term.key)).toList();
       return _ok(ordered, source: 'edu', fetchedAt: _stamp());
     });
@@ -106,16 +105,19 @@ class EduCampusGateway implements CampusGateway {
 
   @override
   Future<GatewayResult<ScheduleView>> syncSchedule(TermRef term) {
-    return _networkGuard(() async {
-      final saved = await _openSession();
+    return _networkGuard((saved) async {
       if (saved == null) return _fail(GatewayCode.sessionExpired, '教务登录已失效，需要重新登录');
       requireEduCapability(adapter, EduCapability.schedule);
       final parsed = await adapter.fetchSchedule(adapter.term(term));
+      if (parsed.loginId.isNotEmpty && parsed.loginId != saved.loginId) {
+        return _fail(GatewayCode.upstreamFormat, '课表学号与当前账号不一致，已保留本地课表');
+      }
       // [人工决策-2026-09-24 20:10:21] 仅明确无课提示视为空；权限或维护错误不得生成空版本覆盖本地课表。
       // [人工决策-2026-12-02 13:24:50] 用户确认仍有效，从青果推广到所有教务适配。
       if (parsed.courses.isEmpty != parsed.empty) throw const FormatException('课表缺少明确为空语义');
       // [人工决策-2026-09-24 21:39:35] 同课程可拆成多个教学班；课程门数核对唯一课程代码，保留全部教学班。
       // [人工决策-2026-12-02 13:24:50] 用户确认仍有效，从青果推广到所有教务适配。
+      if (!await _saveSnapshot(saved)) return _sessionChanged();
       final courses = parsed.courses;
       var conflict = false;
       try {
@@ -187,8 +189,7 @@ class EduCampusGateway implements CampusGateway {
     return future.whenComplete(() { _gradesInFlight = null; _gradesTerm = null; });
   }
 
-  Future<GatewayResult<GradesView>> _syncGrades(TermRef term) => _guard(() async {
-    final saved = await _openSession();
+  Future<GatewayResult<GradesView>> _syncGrades(TermRef term) => _syncGuard((saved) async {
     if (saved == null) return _fail(GatewayCode.sessionExpired, '教务登录已失效，需要重新登录');
     campusLog('[Grades] action=sync term=${term.key} state=start');
     requireEduCapability(adapter, EduCapability.grades);
@@ -200,12 +201,13 @@ class EduCampusGateway implements CampusGateway {
     // [人工决策-2026-12-02 13:24:50] 用户确认仍有效，从青果推广到所有教务适配。
     for (final page in allPages) {
       if (page.courses.isEmpty != page.empty) throw const grades.GradeDataException('成绩缺少明确为空语义，保留原成绩');
-      if (page.loginId.isEmpty || page.termLabel.isEmpty) {
+      final headerTerm = page.termId ?? page.termLabel;
+      if (page.loginId.isEmpty || headerTerm.isEmpty) {
         if (!bothEmpty) throw const grades.GradeDataException('成绩单归属信息不完整，保留原成绩');
         missingEmptyHeader = true;
       }
       if (page.loginId.isNotEmpty && page.loginId != saved.loginId) throw const grades.GradeDataException('成绩单身份与当前账号不一致，保留原成绩');
-      if (page.termLabel.isNotEmpty && !adapter.matchesGradeTerm(page.termLabel, adapter.term(term))) throw const grades.GradeDataException('成绩单学期与查询不一致，保留原成绩');
+      if (headerTerm.isNotEmpty && !adapter.matchesGradeTerm(headerTerm, adapter.term(term))) throw const grades.GradeDataException('成绩单学期与查询不一致，保留原成绩');
     }
     if (missingEmptyHeader) {
       if (pages.original == null) throw const grades.GradeDataException('空成绩响应缺少第二份明确结果，保留原成绩');
@@ -230,6 +232,7 @@ class EduCampusGateway implements CampusGateway {
     final payload = jsonEncode(grades.gradesJson(view));
     grades.gradesFromJson(grades.decodeGradeJson(payload), term);
     final fetchedAt = _stamp();
+    if (!await _saveSnapshot(saved)) return _sessionChanged();
     await database.writeGrades(term.xn, term.xq, fetchedAt, payload, summaryJson: jsonEncode(grades.gradeOverviewJson(view)));
     campusLog('[Grades] action=sync term=${term.key} state=done effective=${effective.length} original=${original.length}');
     return _ok(view, source: 'edu', fetchedAt: fetchedAt);
@@ -317,7 +320,7 @@ class EduCampusGateway implements CampusGateway {
 
   @override
   Future<GatewayResult<BellsView>> syncBells(TermRef term) {
-    return _networkGuard(() async {
+    return _networkGuard((saved) async {
       requireEduCapability(adapter, EduCapability.bells);
       final parsed = await adapter.fetchBells(adapter.term(term));
       final periods = parsed.periods
@@ -337,6 +340,7 @@ class EduCampusGateway implements CampusGateway {
         return _fail(GatewayCode.upstreamFormat, '作息时间数据异常，保留已有缓存');
       }
       final fetchedAt = _stamp();
+      if (!await _saveSnapshot(saved)) return _sessionChanged();
       await database.writeBells(
         xn: term.xn,
         xq: term.xq,
@@ -355,7 +359,7 @@ class EduCampusGateway implements CampusGateway {
         source: 'edu',
         fetchedAt: fetchedAt,
       );
-    });
+    }, publicBells: true);
   }
 
   @override
@@ -488,6 +492,32 @@ class EduCampusGateway implements CampusGateway {
     if (result.ok && result.data?.session != null) await _auth.persistSession(database);
     return result;
   }
+
+  Future<GatewayResult<T>> _syncGuard<T>(Future<GatewayResult<T>> Function(SavedSession?) body, {bool publicBells = false}) {
+    return _guard(() async {
+      // 青果可以匿名查作息。脚本需要恢复自己的 Cookie 和跨方法状态。
+      final script = adapter is ScriptAdapter;
+      final saved = publicBells && !script ? null : await _openSession();
+      try {
+        return await body(saved);
+      } on EduAdapterException catch (error, stack) {
+        if (!script || error.failure != EduFailure.sessionExpired) rethrow;
+        if (saved != null && !await database.clearSessionIfCurrent(saved)) return _sessionChanged();
+        adapter.clearSession();
+        campusLog('[EduCampusGateway] code=SESSION_EXPIRED errorType=${error.runtimeType}\n$stack');
+        return _fail(GatewayCode.sessionExpired, error.message);
+      }
+    });
+  }
+
+  Future<bool> _saveSnapshot(SavedSession? expected, {bool refresh = false}) async {
+    if (expected == null) return true;
+    final snapshot = adapter.exportSession();
+    if (!refresh && adapter is! ScriptAdapter && snapshot == expected.cookieJson) return true;
+    return database.updateSessionSnapshot(expected, snapshot, _stamp());
+  }
+
+  GatewayResult<T> _sessionChanged<T>() => _fail(GatewayCode.accountChanged, '账号会话已变化，请重试');
 
   Future<SavedSession?> _openSession() async {
     final saved = await database.readSession();

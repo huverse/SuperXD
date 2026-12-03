@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -12,6 +14,7 @@ import 'package:superxd/local/diagnostic_log.dart';
 import 'package:superxd/page/festival/festival_catalog.dart';
 import 'package:superxd/page/festival/festival_reward.dart';
 import 'package:superxd/page/festival/festival_stage.dart';
+import 'package:superxd/page/edu_plugins_page.dart';
 import 'package:superxd/theme/campus_field_table.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
@@ -26,6 +29,7 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 
 // 导出日志包的结果：安卓存进 Download/SuperXD，iOS 弹系统分享面板（取消也算没完成）。
 String _exportedText(String? filename) => filename == null ? '导出没完成，请重试' : defaultTargetPlatform == TargetPlatform.iOS ? '已导出：$filename' : '已保存到 Download/SuperXD：$filename';
@@ -61,7 +65,9 @@ class _DeveloperPageState extends State<DeveloperPage> {
   });
 
   Future<void> _turnOff() async {
-    final agreed = await showCampusConfirm(context, title: '关闭开发者模式', message: '删除开发者模式日志，错误记录保留', action: '关闭', destructive: true);
+    // 装了本机教务插件时一并说明会停用（插件页的人工决策见 edu_plugins_page.dart 文件头）。
+    final plugins = EduPluginsScope.of(context)?.installed.isNotEmpty ?? false;
+    final agreed = await showCampusConfirm(context, title: '关闭开发者模式', message: plugins ? '删除开发者模式日志，错误记录保留；本机教务插件会停用' : '删除开发者模式日志，错误记录保留', action: '关闭', destructive: true);
     if (!agreed || !mounted) return;
     await widget.developer.setEnabled(false);
     await widget.logs.clearDiagnostics();
@@ -218,6 +224,17 @@ class _DeveloperPageState extends State<DeveloperPage> {
                 ),
               ]),
             ])),
+            if (EduPluginsScope.of(context) case final plugins?) ...[
+              const SizedBox(height: CampusGap.large),
+              ListenableBuilder(listenable: plugins.changes, builder: (context, _) => CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+                leading: CampusIcon(CampusIcons.puzzle, color: colors.primary),
+                title: const Text('教务插件'),
+                subtitle: Text(plugins.installed.isEmpty ? '从文件安装本机插件' : '本机安装 ${plugins.installed.length} 个', style: secondary),
+                trailing: const CampusIcon(CampusIcons.next),
+                onTap: () => unawaited(Navigator.push(context, CampusPageRoute<void>(builder: (_) => EduPluginsPage(plugins: plugins)))),
+              ))),
+            ],
             const SizedBox(height: 16),
             CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: CampusSwitchTile(
               title: const Text('性能浮层'),

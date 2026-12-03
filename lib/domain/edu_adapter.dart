@@ -54,11 +54,13 @@ class EduSchedule {
 }
 
 class EduGradePage {
-  const EduGradePage({required this.courses, required this.empty, this.loginId = '', this.termLabel = '', this.name = '', this.className = '', this.summaries = const []});
+  const EduGradePage({required this.courses, required this.empty, this.loginId = '', this.termLabel = '', this.termId, this.name = '', this.className = '', this.summaries = const []});
   final List<GradeCourse> courses;
   final bool empty;
   final String loginId;
   final String termLabel;
+  // 脚本适配传抬头中的 id（无字段时为空串）；原生适配仍按其教务学期名称核对。
+  final String? termId;
   final String name;
   final String className;
   final List<GradeSummary> summaries;

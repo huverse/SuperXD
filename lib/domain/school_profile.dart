@@ -46,7 +46,7 @@ const customSchoolLimit = 20;
 const schoolNameLimit = 40;
 const schoolAddressLimit = 2048;
 
-enum SchoolSource { builtin, custom }
+enum SchoolSource { builtin, custom, plugin }
 
 class EduSystemInfo {
   const EduSystemInfo({
@@ -78,10 +78,12 @@ class EduSchoolEntry {
     required this.profile,
     required this.source,
     required this.system,
+    this.unreviewed = false,
   });
   final SchoolProfile profile;
   final SchoolSource source;
   final EduSystemInfo system;
+  final bool unreviewed;
   bool get isCustom => source == SchoolSource.custom;
   String get addressHostPort {
     if (!isCustom) return '';
@@ -196,4 +198,26 @@ SchoolCheckResult checkCustomSchool(
 
 // 在学校仍存在时提交账号绑定；实现方把存在性检查和action放在删除学校的同一把锁内。
 // 锁内只处理本机落库，不包含教务登录请求。
-typedef SchoolBindingGuard = Future<T> Function<T>(SchoolProfile school, Future<T> Function() action);
+typedef SchoolBindingGuard = Future<T> Function<T>(
+  SchoolProfile school,
+  Future<T> Function() action,
+);
+
+// 文件只验证自填配置形状；插件未启用时也保留配置，下次开启可恢复。
+EduSystemInfo? storedSchoolSystem(String id) {
+  for (final system in builtinEduSystems) {
+    if (system.adapterId == id) return system;
+  }
+  if (!RegExp(r'^[a-z][a-z0-9]*(\.[a-z][a-z0-9-]*){1,4}$').hasMatch(id) ||
+      id.length > 64 ||
+      id.startsWith('builtin.')) {
+    return null;
+  }
+  return EduSystemInfo(
+    adapterId: id,
+    displayName: '',
+    fullName: '',
+    supportsCustomAddress: true,
+    addressExample: '',
+  );
+}

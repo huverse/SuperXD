@@ -4,6 +4,16 @@
 
 # 文件职责
 
+- script_adapter.dart：脚本实现 EduAdapter，会话快照、能力检查、错误映射与方法调用。
+- script_data.dart：脚本协议结果逐类校验，只接收明确空结果与有效数据，学期 id 对应本机键；成绩的 termId 用于归属核对，termName 用于展示。
+
+- script_runtime.dart：worker 复用但每方法新引擎、监督墙钟、取消与原生进程共享弃置计数；HTTP 在持有适配的 isolate 执行，同步能力在 worker 执行。
+- script_bootstrap.dart：脚本入口、能力检查与动态执行加固，宿主桥留在闭包内。
+
+- script_http.dart：脚本的受限 HTTP 出口、请求预算、取消、跨方法的多路径共用滑动窗口配额（多项命中同时记账）与按来源的 Cookie；请求记录由 CampusHttp 在持有适配的 isolate 发出。
+- script_host.dart：每方法的同步 HTML 句柄、编码、密码学及 session 能力，不直接联网。
+- edu_plugin_package.dart：ZIP 文件清单、路径、压缩方式、解压上限与 UTF-8 校验，读包后返回清单与脚本。
+
 - kingo_adapter.dart：内置青果实现 EduAdapter，转换协议结果、保管会话快照与青果学期语义，不增加请求或解析 isolate。
 - builtin_schools.dart：内置学校地址、名称、UA、查询配额与作息标题配置。
 - edu_adapters.dart：按账号绑定创建适配；缺失或版本不兼容时返回只允许本地恢复的不可用适配。 create 可接学校 id；已绑定账号按学校 id、适配 id 和版本匹配，未知学校不回退默认。
@@ -64,3 +74,7 @@
 
 - 命令：grep -rn 人工决策- lib/edu
 - 本目录的标记位于课表空页判定、多教学班保留、成绩空缓存判定、数据查询配额四处。
+
+- 脚本测试：edu_plugin_manifest_test.dart、edu_plugin_package_test.dart、edu_script_http_test.dart、edu_script_runtime_test.dart、edu_script_host_test.dart、edu_script_crypto_test.dart、edu_script_adapter_test.dart、edu_script_pacing_test.dart、edu_script_kingo_test.dart、edu_script_limits_test.dart、edu_script_data_test.dart。
+
+- 脚本资源：每运行时堆64MiB、连续2秒、累计5秒、方法前台60秒（后台取剩余时限），每方法32请求/32次HTML/16MiB解析，单响应/桥/结果4MiB。节点句柄按DOM去重、方法结束清理；Cookie和session仅随会话快照，退出清理；开发者日志正文仅在内存保留200条/插件，campusLog 只记录操作和级别。

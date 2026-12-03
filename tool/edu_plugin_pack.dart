@@ -1,0 +1,43 @@
+// 确定性打包：PUB_HOSTED_URL=https://pub.dev dart run tool/edu_plugin_pack.dart <插件目录> <输出.sxdedu>
+// 只打包公开契约规定的文件；固定时间、顺序、权限和存储压缩，同输入逐字节相同。
+import 'dart:io';
+
+import 'package:archive/archive.dart';
+
+import 'package:superxd/edu/edu_plugin_package.dart';
+
+Future<void> main(List<String> args) async {
+  if (args.length != 2) {
+    stderr.writeln('用法：edu_plugin_pack.dart <插件目录> <输出.sxdedu>');
+    exitCode = 2;
+    return;
+  }
+  final directory = Directory(args[0]);
+  final files = directory.listSync();
+  if (files.any(
+    (file) =>
+        file is! File ||
+        !{
+          'manifest.json',
+          'index.js',
+          'LICENSE',
+        }.contains(file.uri.pathSegments.last),
+  )) {
+    throw const FormatException('插件目录包含多余文件');
+  }
+  final archive = Archive();
+  for (final name in ['manifest.json', 'index.js', 'LICENSE']) {
+    final file = File('${directory.path}/$name');
+    if (!file.existsSync() && name == 'LICENSE') continue;
+    final bytes = file.readAsBytesSync();
+    archive.add(
+      ArchiveFile(name, bytes.length, bytes)
+        ..mode = 0x81a4
+        ..lastModDosTime = 0x00210000
+        ..compression = CompressionType.none,
+    );
+  }
+  final bytes = ZipEncoder().encode(archive, level: 0);
+  readEduPluginPackage(bytes, appBuild: 0x7fffffff);
+  await File(args[1]).writeAsBytes(bytes, flush: true);
+}

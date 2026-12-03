@@ -23,6 +23,7 @@
     - 每次尝试都新建一个 EduAuth 和一个客户端，用尝试编号（epoch）防止旧尝试回写。
     - 成功后依次写会话、激活账号索引，再按用户选择写入或删除凭据。任何一步失败都回滚到原值。
     - 只核对（rememberWithPassword，关闭后重新开启记住账号）：以当前学号走同一套尝试与验证码流程，认证成功只写凭据，不换会话与客户端、不加代次（[人工决策] 在方法上）。
+  - 脚本适配恢复及下一次联网调用时同主版本保留快照并更新绑定；主版本变化清协议会话、保留本机身份和数据，需重新登录。内置适配仍严格比版本。
   - restoreLocalSession：只用本机会话恢复，给后台自动同步启动时用：恢复不了就算了，不拿记住的账号登录、不清活动账号指针、不写提示（之后同步中遇到失效照常按下面「同步中会话失效」自动重登）。
   - keepSessionDuring：自动同步期间教务说会话失效也不丢本机会话行（不打断，人工决策见 domain/auto_sync.dart）；在切换锁里写回，期间账号变了、或账号索引里的当前账号已不是它（另一份引擎退出了登录）就不动，手动操作遇到失效仍按原规则清掉。这期间自动重登没成只算这一轮，结束时恢复进来时的「不再自动恢复」标记。
   - 启动恢复（不访问教务，人工决策在 restoreSession 上）：
@@ -42,13 +43,14 @@
 - edu_campus_gateway.dart：固定账号的 CampusGateway 实现 EduCampusGateway，只依赖 EduAdapter 的协议能力。
   - 读操作只读本地库，例如 readSchedule、readGrades、readGradeYear、readBells。
   - 同步操作访问教务网络：syncTerms、syncSchedule、syncGrades、syncBells。成绩同步与其他网络同步互斥，冲突时返回 SYNC_BUSY。
-  - syncSchedule：发现本地有自定义版本时不写入，只返回确认文案；由 planScheduleSync 判断（冲突时带上基准，最近一次教务同步的版本），再由 commitScheduleSync（整份）或 commitScheduleMerge（逐项合并）提交。
+  - syncSchedule：写库和更新姓名前，核对适配返回的非空学号与当前会话。发现本地有自定义版本时不写入，只返回确认文案；由 planScheduleSync 判断（冲突时带上基准，最近一次教务同步的版本），再由 commitScheduleSync（整份）或 commitScheduleMerge（逐项合并）提交。
   - holdScheduleSync、readHeldScheduleSyncs：等用户来选的教务课表；readAutoSync、saveAutoSyncSetting、recordAutoSync：自动同步的设置与上次结果；recordSync、readSyncRecords：同步记录（最多 50 条）；都只读写本机账号库。
   - syncGrades：
-    - 两份成绩页的抬头学号和学期都必须一致。
+    - 两份成绩页的抬头学号和学期都必须一致。脚本按学期 id 核对，以教务显示名或所查学期名入缓存。
     - 学校的空成绩页没有抬头。此时要求两份都明确为空，并重新核对会话身份；已有非空缓存时不覆盖。
     - 只展示教务明确给出的“合计”，不自行推算。
   - useBellsSource：只能采用某学期的原始缓存，而且时间必须完整有效。
+  - 同一个脚本适配的网络同步在读快照至写回间互斥。成功时更新现有会话行中的快照，取消、失效或已被新会话替代的响应不能重建旧会话。
   - _guard 把异常映射为错误码：
     - GradeDataException → GRADE_DATA_INVALID
     - RevisionConflict → REVISION_CONFLICT
@@ -74,9 +76,11 @@
 
 # 测试
 
+- edu_plugin_upgrade_test.dart、edu_plugin_background_test.dart：脚本升级、模式开关、后台入口按绑定造适配；cancelScriptRequests 只取消脚本在途任务，系统后台叫停时立即调用。
 - edu_school_binding_race_test.dart：先删除则晚到登录不写索引、账号库或凭据，先绑定则删除等待后报占用，取消与文件写入失败释放锁。
 - edu_school_account_test.dart：自填学校登录、同学号跨校独立库、自动重登与重启、学校缺失本机读取、后台同步按绑定造适配。
 
+- edu_script_gateway_regression_test.dart：脚本课表归属、跨方法会话与 Cookie 重启、取消和晚到失效、成绩学期 ID 与显示名及旧缓存回读。
 - edu_adapter_gateway_test.dart：非青果适配的快照、能力、显式空、抬头、合计、作息来源、互斥、错误码与缺失适配恢复。
 - account_isolation_test.dart、account_lifecycle_test.dart、remembered_session_test.dart、kingo_gateway_test.dart、kingo_auth_test.dart（一次登录的各条分支：验证码、密码错误与锁定、迟到回写、处理中重复提交、异常换码与落库）、sync_boundary_regression_test.dart。
 - 页面与同步用的合成数据网关是 test/fixture_campus_gateway.dart（读 assets/fixtures），新增端口方法时一并补齐。

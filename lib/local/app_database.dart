@@ -339,11 +339,27 @@ CREATE TABLE IF NOT EXISTS reminder_setting (
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
+  static const _expectedSession = 'id = 1 AND login_id = ? AND cookie_json = ? AND saved_at = ?';
+
+  // 在途请求只能更新发起时的会话。用 UPDATE 保留同期更新的姓名，也不会重建已删除的行。
+  Future<bool> updateSessionSnapshot(SavedSession expected, String snapshot, String savedAt) async {
+    final updated = await _db.update('session', {'cookie_json': snapshot, 'saved_at': savedAt},
+      where: _expectedSession,
+      whereArgs: [expected.loginId, expected.cookieJson, expected.savedAt]);
+    return updated == 1;
+  }
+
   Future<void> updateSessionNames(String displayName, String className) async {
     await _db.update('session', {
       'display_name': displayName,
       'class_name': className,
     }, where: 'id = 1');
+  }
+
+  Future<bool> clearSessionIfCurrent(SavedSession expected) async {
+    final removed = await _db.delete('session', where: _expectedSession,
+      whereArgs: [expected.loginId, expected.cookieJson, expected.savedAt]);
+    return removed == 1;
   }
 
   Future<void> clearSession() async {

@@ -22,6 +22,8 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/gateway_code.dart';
 import 'package:superxd/edu/edu_adapters.dart';
 import 'package:superxd/edu/kingo_adapter.dart';
+import 'package:superxd/edu/script_adapter.dart';
+import 'package:superxd/domain/edu_plugin.dart';
 
 // 门面只选择固定账号上下文；协议、缓存和课表业务仍由原网关负责。
 class AccountGateway extends AccountAccess {
@@ -78,6 +80,14 @@ class AccountGateway extends AccountAccess {
     return adapter == null ? null : AccountAdapterBinding(schoolId: adapter.school.id, adapterId: adapter.school.adapterId, adapterVersion: adapter.version);
   }
 
+  void cancelScriptRequests() {
+    final adapter=_active?.gateway.adapter;
+    if(adapter is ScriptAdapter)adapter.cancelRequests();
+    final pending=_pending?.auth.adapter;
+    if(pending is ScriptAdapter)pending.cancelRequests();
+    final recovery=_recoveryClient;if(recovery is ScriptAdapter)recovery.cancelRequests();
+  }
+
   EduAdapter _newClient({String? source, String? schoolId, AccountAdapterBinding? binding}) => clientFactory != null
       ? KingoAdapter(client: clientFactory!())
       : (adaptersFactory?.call() ?? adapters ?? const EduAdapters()).create(source: source, schoolId: schoolId, binding: binding);
@@ -120,6 +130,7 @@ class AccountGateway extends AccountAccess {
       if (store.keyOf(AccountIdentity(source: client.school.origin, loginId: identity.loginId)) != store.keyOf(identity)) {
         return _fail(GatewayCode.accountSourceChanged, '教务来源已变化，请重新登录');
       }
+      await _migrateScriptBinding(client,binding,identity,database);
       final gateway = EduCampusGateway(database: database, adapter: client, now: _now);
       var restored = await gateway.restoreSession();
       if (remembered != null && restored.error?.code == GatewayCode.sessionExpired) {
@@ -529,11 +540,45 @@ class AccountGateway extends AccountAccess {
   @override
   Future<GatewayResult<ReminderSetting>> saveReminderSetting(TermRef term, ReminderSetting setting) => _notifyWrite(_dispatch((gateway) => gateway.saveReminderSetting(term, setting)));
 
+  Future<void> _migrateScriptBinding(EduAdapter client,AccountAdapterBinding? binding,AccountIdentity identity,AppDatabase database) async {
+    if(client is! ScriptAdapter || binding==null || binding.adapterVersion==client.version) return;
+    final previous=EduPluginVersion.parse(binding.adapterVersion);
+    if(previous.major!=client.plugin.manifest.version.major) {
+      final saved=await database.readSession();
+      client.clearSession();client.requiresLogin=true;
+      if(saved!=null) await database.writeSession(SavedSession(loginId:saved.loginId,displayName:saved.displayName,className:saved.className,cookieJson:client.exportSession(),savedAt:saved.savedAt));
+    }
+    await store.saveBinding(identity,AccountAdapterBinding(schoolId:client.school.id,adapterId:client.school.adapterId,adapterVersion:client.version));
+  }
+
+  Future<GatewayResult<bool>> _refreshScript(_AccountContext context) => _guard(() => _transition.synchronized(() async {
+    if(!identical(context,_active)||_closed)return _changed();
+    final binding=await store.bindingOf(context.identity);
+    if(binding==null||binding.adapterId.startsWith('builtin.'))return _ok(true);
+    final candidate=_newClient(source:context.identity.source,binding:binding);
+    if(candidate is! ScriptAdapter) {candidate.dispose();return _ok(true);}
+    final current=context.gateway.adapter;
+    if(current is ScriptAdapter && current.plugin.digest==candidate.plugin.digest){candidate.dispose();return _ok(true);}
+    await _pause(context);
+    try {
+      final database=context.gateway.database;
+      await _migrateScriptBinding(candidate,binding,context.identity,database);
+      final next=EduCampusGateway(database:database,adapter:candidate,now:_now);
+      final restored=await next.restoreSession();
+      if(!restored.ok){candidate.dispose();return _fail(restored.error!.code,restored.error!.message);}
+      context.gateway=next;current.dispose();return _ok(true);
+    } finally {context.accepting=true;}
+  }));
+
   Future<GatewayResult<T>> _dispatch<T>(Future<GatewayResult<T>> Function(EduCampusGateway gateway) operation, {bool recover = false}) async {
     final context = _active;
     final expectedGeneration = generation;
     if (_changing || (context != null && !context.accepting)) return _changed();
     if (_closed || context == null) return _loginRequired();
+    if(recover && !context.gateway.adapter.school.adapterId.startsWith('builtin.')) {
+      final refreshed=await _refreshScript(context);
+      if(!refreshed.ok)return _fail(refreshed.error!.code,refreshed.error!.message);
+    }
     if (recover && context.recovery != null) {
       final restored = await context.recovery!;
       if (!restored.ok) return _fail(restored.error!.code, restored.error!.message);

@@ -60,7 +60,8 @@ void main() {
     expect((await store.currentIdentity())?.loginId, 'student-a');
     await store.close();
     final checked = await openReadOnlyDatabase(indexPath, singleInstance: false);
-    expect(await checked.getVersion(), 3);
+    expect(await checked.getVersion(), 4);
+    expect((await checked.rawQuery("PRAGMA index_list(account)")).map((row)=>row['name']), contains('account_adapter_binding'));
     expect((await checked.query('account')).single['legacy_deferred'], 1);
     expect((await checked.query('legacy_claim')).single['status'], 'done');
     await checked.close();

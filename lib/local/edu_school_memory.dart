@@ -72,6 +72,9 @@ class FileEduSchoolMemory implements EduSchoolMemory {
       value['adapterId'] as String,
       value['name'] as String,
       value['origin'] as String,
+      systems: [
+        ?storedSchoolSystem(value['adapterId'] as String),
+      ],
     );
     final school = checked.normalized;
     return school != null && school.id == value['id'] ? school : null;

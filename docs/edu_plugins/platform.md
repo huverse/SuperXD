@@ -142,77 +142,207 @@ SchoolProfile（P1 定型，P2 加来源）：
   - 不清账号、不转登录页。
 - 后台自动同步（无界面引擎）要能按绑定造出同一个适配，包括脚本插件。
 
-## 9. 脚本插件：包与清单 v1（草案，P3 定稿）
+## 9. 脚本插件：包与清单 v1（P3 定稿）
 
 插件包：
-- 文件扩展名 .sxdedu，zip 格式。
-- 内容是 manifest.json、index.js（打包后的单文件），以及可选的 schools.json。
-- 包大小与解压后大小都有上限，具体数在 P3 定。
+- 扩展名 .sxdedu，zip 格式，只认存储与 deflate 两种压缩。
+- 里面只有 manifest.json 与 index.js（kind 为 script 时必须有），可另带 LICENSE；不许有目录、链接、重名、绝对路径或「..」。
+- 上限：包 1MiB；解压后合计 2MiB；index.js 1MiB（UTF-8）；manifest.json 64KiB。
+- 学校列表写在清单的 schools 里，不另带 schools.json。
+- 文件哈希不写进清单：P4 的签名目录记整个包的 SHA-256；开发者模式装的本机包没有签名，标「未审核」。
 
-清单字段：
+清单 manifest.json（UTF-8 JSON）：
+- 宿主按 apiVersion 严格解析：不认识的字段、类型不对、超出上限，整个包拒收，并写明是哪个字段。加字段要升 apiVersion。
 - 身份与版本：
-  - id：小写反向域名，发出后不改。
-  - name、version（三段语义版本，同版本不可覆盖）、apiVersion（从 1 开始）、kind（config 或 script）、minAppBuild。
+  - id：小写反向域名，^[a-z][a-z0-9]*(\.[a-z][a-z0-9-]*){1,4}$，最长 64，不许以 builtin. 开头。发出后不改；它同时是学校配置里的 adapterId。
+  - name：1–40 字。description：最多 200 字。
+  - version：MAJOR.MINOR.PATCH，不带预发布后缀；同一 id 同一版本，内容不许变。
+  - apiVersion：1。
+  - kind：script。config 留给 P4，这一版拒收。
+  - minAppBuild：整数，低于它的应用不装。
 - 协议：
-  - system、entry（仅 script）、extends（仅 config，指向内置或另一个脚本插件）。
-  - capabilities：auth.password、auth.captcha、session.check、terms、profile、schedule、bells、grades。
-- 学校：schools，每项有 id、name、aliases、region、origin，以及按配置传给适配的 options。
+  - system：[a-z0-9_]{2,32}，比如 kingo、zf、qz、urp、eams、jinzhi。
+  - systemName：给用户看的名字，1–20 字，比如「青果教务」。
+  - capabilities：从 password、captcha、profile、terms、schedule、bells、grades 里选（同 domain 的 EduCapability），password、profile、terms 必须有。
+- 学校：
+  - schools：0–500 项。每项：
+    - id：[a-z0-9-]{1,40}；宿主拼成「插件 id:学校 id」作学校配置 id。
+    - name：1–40 字。
+    - aliases：最多 10 个，各 1–40 字。
+    - origin：http 或 https 的来源，规范化同 normalizeEduOrigin。
+    - options：字符串到字符串，最多 32 项，各 200 字以内，原样交给脚本。
+  - customAddress：布尔，为真时用户可以按这个教务系统自己添加学校（同内置青果）。
+  - addressExample：给添加页的地址示例。
 - 网络：
-  - network：数组，每项写 origin、pathPrefix、methods（GET、POST）、purposes（auth、query），只许 origin 精确匹配。
-  - pacing：限流节奏，按 pathPrefix 写每个窗口最多几次。
-  - charset、userAgent。
-- 元数据：license（只认与 GPL-3.0 兼容的几种）、repository、maintainers、description、changelog、verified（作者自述验证过的范围，展示用、不授权）。
-- files：每个文件的 SHA-256，打包工具生成。
+  - network：1–32 项，每项 origin、pathPrefix（以 / 开头）、methods（GET、POST 的子集）、purposes（auth、query 的子集）。
+  - origin 只许写精确的来源，或写 $school，表示「当前学校的 origin」（清单里的学校和用户自填的学校都用它）。不许通配。
+  - 请求放行要同时满足四条：来源与某项精确相等，路径以它的 pathPrefix 开头，方法在 methods 里，用途在 purposes 里。
+  - pacing：0–16 项，每项是一份共用的配额：
+    - pathPrefixes：1–8 个，各以 / 开头。请求路径（不含查询串）以其中任何一个开头，就算这份配额的一次，不分方法。
+    - max（1–100）、windowMs（1000–600000）：任意 windowMs 内，这份配额最多放行 max 次，超了宿主排队等。
+    - 一个请求同时落在几项里，要每一项都放行才发出，发出时每一项各记一次。
+    - 排队记录在宿主的适配实例上，跨方法保留（同内置青果一个客户端一份），不随每次方法的新运行时清掉。
+    - 排队等待的时间算进这次方法的总时长；cancelRequests 立即打断排队，被打断的不再发出。
+    - 例：青果的课表数据页与成绩数据页共用「任意 10 秒最多 6 次」，写成一项，pathPrefixes 列两条路径；成绩导出接口与其他页面不写进去，不排队。
+  - userAgent：可选，最多 300 字；没写用宿主默认。
+  - charset：可选，auto（默认）、utf-8、gbk，是响应默认的解码方式。
+  - readCookies：可选，0–8 个 cookie 名，各 [A-Za-z0-9_.-]{1,64}。只有写在这里的，脚本才能用 sxd.cookies.get 读（第 11 节），审核时逐个看用途。
+- 元数据：
+  - license：只认第 2 节第 15 条的名单，用 SPDX 写法。
+  - repository：https 地址。
+  - maintainers：1–5 项，每项 name（公开的昵称或组织名，不写实名）与可选的 contact（https 地址或邮箱）。
+  - verified：可选，最多 200 字。作者自述验证过的学校与功能，只展示，不授权。
+  - changelog：可选，最多 500 字。
 
-## 10. 数据契约 v1（草案，P3 定稿；P1 的 EduAdapter 数据类型要能一一对上）
+## 10. 数据契约 v1（P3 定稿；与 domain 的 EduAdapter 数据类型一一对上）
 
-- 登录结果：已登录（学号、可选姓名）、要验证码（图片 base64、类型、提示）、失败（错误码与可展示文案）。宿主核对学号非空，并在后续抬头核对里使用。
-- 学期：id、name、order、current、可选的开学日。
-- 课表：
-  - 课程有 code、name、sectionId、credit、teacher、meetings；每个 meeting 有 weekday 1–7、periodStart、periodEnd、place、weeks 1–53、parity。
-  - 可选 student（学号、姓名、班级）。
-  - 空课表必须写 empty: true。
-  - 宿主照 domain 的 validateSchedule 校验，上限与现有一致：500 门、每门 100 个时段、节次 1–30、各文本 200 字。
-- 作息：periods，每项有 period、dayPart（morning、afternoon、evening）、start、end，用 HH:mm；空作息必须写 empty: true。
-- 成绩：
-  - header（studentId、termName）、effective 课程列表、可选 original、summaries（教务给的合计行）、empty。
-  - 课程常见字段固定，其余进 attributes。
-  - 上限同 domain/grades.dart：载荷 4MB、1000 条、单个文本 2000 字。
+通用：
+- 脚本返回纯 JSON 数据：对象、数组、字符串、有限数字、布尔、null。宿主按下面的形状逐项校验。
+- 不合格的结果整个作废，按 PAGE_CHANGED（UPSTREAM_FORMAT）处理、保留本地数据，日志写明是哪个字段。
+- 文本先去掉首尾空白再校验长度；没写的可选字段当作空。
 
-## 11. 宿主能力 v1（草案，P3 定稿；脚本里能用的全部东西）
+学期 {id, name, year, yearName?, order?}：
+- id 写成「学年段-学期段」，两段各 [0-9A-Za-z_]{1,16}，比如 2025-0；year 必须等于 id 的学年段。
+- 宿主直接拿 id 当本机库的学期键（TermRef 的 xn 与 xq），所以同一个学期的 id 永远不能变。青果 JS 版用 xn-xq，和内置青果一致，换适配不丢数据。
+- name：1–40 字，比如「2025-2026学年第一学期」。yearName：可选，学年的显示名。
+- order：可选整数，越大越新；没写就按列表顺序。
+- 列表最多 100 项。
 
-- http.request：
-  - 地址必须落在清单 network 内，每一跳重定向重新核对。
-  - 宿主统一 cookie（按账号持久化进会话快照）、编码（GBK 与 UTF-8 自动识别，可指定）、超时（默认同青果，25 秒整体、10 秒无进展）、响应上限（默认 4MB），以及 pacing 排队。
+login({account, password, captcha}) 返回下面两种之一，失败一律抛 sxd.fail（第 11 节）：
+- {status: 'ok', loginId, name?, terms?, currentTermId?}：loginId 不能为空，宿主拿它和之后的抬头核对。
+- {status: 'captcha', captcha: {imageBase64, contentType, prompt?, hint?}}：图片最大 512KiB；contentType 只认 image/png、image/jpeg、image/gif、image/bmp。
+
+refreshCaptcha() → captcha，格式同上。
+
+profile() → {loginId, name?, currentTermId?}：宿主恢复会话、核对身份时用。
+
+terms() → {terms: [学期], currentTermId?}。
+
+schedule({term}) → {empty, courses, termName?, student?}，term 是 {id, name, year}：
+- courses 每项 {code, name, sectionId, credit?, teacher?, meetings}。
+- meetings 每项：
+  - weekday：1–7。
+  - periodStart、periodEnd：1–30，start 不大于 end。
+  - place：可选。
+  - weeks：1–53 的整数数组，不重复。
+  - parity：可选，all、odd、even，默认 all。
+- 无课必须写 empty: true，且 courses 为空；empty 为假而 courses 为空，按格式错误处理。
+- student：可选 {loginId?, name?, className?}；写了 loginId，宿主就核对。
+- 上限照 domain 的 validateSchedule：500 门、每门 100 个时段、各文本 200 字。
+
+grades({term}) → {effective: 成绩页, original?: 成绩页}。成绩页是 {empty, header, courses, summaries?}：
+- header {loginId?, termId?, termName?, name?, className?}：
+  - termId 是脚本自己判断「这一页是哪个学期」的结果。宿主只在 termId 等于请求的学期 id 时接收；没写或不一样，都当抬头不符、保留本地成绩（第 7 节）。
+  - 写了 loginId 就核对。
+- courses 每项 {code, name, credit?, score?, earnedCredit?, gradePoint?, usualScore?, midtermScore?, finalScore?, skillScore?, totalScore?, attributes?}：
+  - 分数类字段是字符串或数字，原样展示。
+  - attributes 是字符串到字符串，最多 20 项。
+- summaries 每项 {category, earnedCredit?, gpa?, averageScore?, weightedAverage?}：只放教务页面上给的合计，不许脚本自己算（第 7 节）。
+- 上限同 domain/grades.dart：每页 1000 条、单个文本 2000 字、整次结果 4MiB。
+
+bells({term}) → {empty, periods, message?, termName?}：
+- periods 每项：
+  - period：1–30。
+  - dayPart：morning、afternoon、evening；宿主按它补显示名（上午、下午、晚上）。
+  - start、end：HH:mm，start 早于 end。
+- 无作息必须写 empty: true。
+- message：给用户看的一句说明，最多 60 字。
+
+会话：
+- cookie 由宿主按来源保管；脚本另可用 sxd.session 存少量字符串（第 11 节）。两者一起存成账号的会话快照，退出登录即清。
+- 同一主版本内，新版本必须能读旧版本存的会话。主版本变了，宿主丢掉旧会话、要用户重新登录；账号与本机数据不动，绑定改成新版本。
+
+## 11. 宿主能力 v1（P3 定稿；脚本里能用的全部东西）
+
+入口：
+- index.js 按普通脚本求值（不是模块），求值时必须恰好调用一次 defineAdapter(adapter)。
+- adapter 按能力提供方法：
+  - password 对应 login。
+  - captcha 对应 refreshCaptcha。
+  - profile、terms、schedule、grades、bells 各对应同名方法。
+- 清单声明的能力必须有对应方法，没声明的不许有。方法可以是 async。
+- 脚本里能用的只有 ECMAScript 本身加全局对象 sxd：没有 console、定时器、fetch、TextEncoder、模块加载，也没有 eval 与 Function 构造。
+
+sxd.school：只读的 {id, name, origin, options}，是当前学校。
+
+sxd.http.request(options) → Promise<response>：
+- options：
+  - url：绝对地址，或以 / 开头、相对当前学校的 origin。
+  - method：GET、POST。
+  - purpose：auth、query。
+  - headers：可选；不许写 Cookie、Host、Content-Length、Transfer-Encoding、Connection。
+  - body：可选。字符串，或 {form: {键: 值}, charset?}，由宿主按编码拼表单。
+  - charset：auto、utf-8、gbk，覆盖清单的设置。
+  - responseType：text 或 base64，默认 text。
+  - timeoutMs：可选，只能比 25000 小。maxBytes：可选，只能比 4MiB 小。
+- response：{status, url, headers, location?, text 或 base64}。headers 的键是小写，不含 set-cookie；location 只在 3xx 时有，已解析成绝对地址。
+- 宿主不自动跟随重定向；要跟就自己再请求 location，每一跳照样核对 network、照样计数。
+- 宿主负责：
+  - network 核对、pacing 排队、cookie、User-Agent。
+  - 超时：整体 25 秒，10 秒没有进展。响应上限。取消。
+  - 按 charset 解码：auto 同青果，声明了 GB 系用 GBK，否则 UTF-8，UTF-8 解不开回退 GBK。
   - 开发者模式下经 campusRequestLog 记录。
-  - 插件只能把超时和上限调得更小。
-- html：宿主用 package:html 解析，返回句柄；插件用 CSS 选择器取文本、属性与子节点。大页面不在引擎之间来回复制。
-- crypto：MD5、SHA-1/256、Base64、DES/3DES、AES（ECB、CBC）、RSA PKCS#1 v1.5，都在 Dart 侧实现。
-- encoding：GBK 编解码、按指定编码的 URL 编码。
-- state：每账号每插件一份键值存储，总量有上限。不许存密码，审核时查。
-- log：经 campusLog 输出并掩码，禁止打印原始页面。
+- 非 2xx 照样返回，由脚本判断。网络失败、超时由宿主直接结束这次方法，报 NETWORK_FAILED、NETWORK_TIMEOUT。
 
-以外的一律没有：
-- 没有文件、系统接口、其他插件的数据。
-- 没有清单外的网络。
-- 没有无限定时器。
+sxd.html.parse(text) → 节点：
+- 节点的方法：
+  - select(css) → 节点数组；selectOne(css) → 节点或 null。
+  - text()：去掉首尾空白、合并连续空白。
+  - attr(name) → 字符串或 null。
+  - tag。
+  - children() → 节点数组。
+- 节点只是句柄，解析在宿主侧做，方法结束就作废。
 
-宿主函数分两类（12-02 按 P0 数据定）：
-- 同步：html、crypto、encoding、state、log。P0 实测每次同步调用只要几微秒，解析一页课表上千次查询也不成问题。
-- 异步：只有 http.request。等待用事件驱动的任务队列，不用定时轮询；轮询在 P0 里让 1000 次异步往返多花 1 秒以上。队列每批处理的任务数有上限，累计时间计入预算。
+sxd.encoding（字节一律用 base64 字符串过桥）：
+- encode(text, charset) → base64；decode(base64, charset) → text；charset 取 utf-8、gbk。
+- toHex(base64)；fromHex(hex) → base64。
+- urlEncode(text, charset)。
 
-预算（P0 给的起点，P3 用真实插件再校准）：
-- JS 堆：每个运行时 64MB。
-- 单段连续 JS 执行：2 秒；一次适配方法累计的 JS 执行：5 秒，不含网络等待。
-- 一次方法的总时长：前台 60 秒；后台继承这一轮同步剩下的时间，不能每个方法重新给。
-- 一次方法的对外请求数：先定 32 次，每一跳重定向都算。P0 建议的 8 次不够：现在的青果登录一次就要 10 个请求。
-- 单个响应与单次桥接的数据：4MB，按解码后的大小计。
-- 同时运行：全局只有一个活动脚本。一次同步操作共用一个运行时，结束就销毁，不跨账号复用。
+sxd.crypto（输入输出的字节都是 base64，摘要可选 hex）：
+- md5、sha1、sha256(base64, {output: 'hex' | 'base64'})；hmacSha256(keyBase64, dataBase64)。
+- cipher({algorithm, mode, padding, key, iv?, data, decrypt?}) → base64：
+  - algorithm：des、3des、aes。
+  - mode：ecb、cbc。
+  - padding：pkcs7、zero、none。
+- rsaEncrypt({modulusHex, exponentHex} 或 {publicKeyPem}, dataBase64) → base64，PKCS#1 v1.5。
+  - 大数运算放在宿主做。脚本里不要自己算 BigInt：宿主打断不了，兜底会让这次方法失败。
+
+sxd.session：
+- get(key)、set(key, value)、delete(key)、clear()。
+- 键 1–64 字，值是字符串，合计 64KiB。
+- 存进会话快照，退出登录即清。不许存密码，审核时查。
+
+sxd.cookies.get(name) → 字符串或 null（只读）：
+- name 必须写在清单的 readCookies 里，否则算脚本出错。
+- 读的是宿主替当前学校的 origin 保管的那一份 cookie，也就是宿主发往 sxd.school.origin 时会带上的值；清单 network 里的其他来源一律读不到。
+- 按名字取：同名的以最近一次 Set-Cookie 为准；已过期或被删掉的返回 null；值原样返回，不解码。HttpOnly 不影响读取，它防的是网页里的脚本，插件是审核过的宿主侧代码。
+- 不能写、不能删。cookie 值不许写进 sxd.log、sxd.session 与 sxd.fail 的文案。
+- 为什么能给：脚本本来就能带着这些 cookie 请求学校，能连的地址又只有清单里审核过的那几个，所以读到值并不多开出口。青果登录在页面没有 _ssessionid 时要拿 JSESSIONID 拼加密表单（lib/edu/kingo_client.dart 的 login），没有这一项就做不到和内置青果一致。
+
+sxd.log(level, message)：
+- level 取 debug、info、warn。
+- 只在开发者模式下记，经 campusLog 掩码，每条最多 500 字。
+- 不许写页面原文、cookie、密码。
+
+sxd.fail(code, message) → 一个错误对象，用 throw sxd.fail(...) 抛出：
+- code 只能是第 12 节表里的适配错误码。
+- message 可以给用户看：1–60 字、单行；空着或超长时，宿主用这个码的标准文案。
+- 抛出别的东西（普通 Error、字符串等）一律算脚本出错：对外报 ADAPTER_FAILED，日志记 SCRIPT_ERROR。
+
+预算（P3 的起点；用青果 JS 版实测后可以调，调了写回本节）：
+- JS 堆：每个运行时 64MiB。
+- 执行时间：单段连续执行 2 秒；一次方法累计执行 5 秒，不含等网络。
+- 一次方法的总时长：前台 60 秒；后台不超过这一轮同步剩下的时间，到点同 cancelRequests，立即放弃。
+- 一次方法最多 32 个请求，每一跳重定向都算。
+- 单个响应、单次过桥的数据、一次方法的结果：各 4MiB。
+- 一次方法里 html.parse 最多 32 次，解析的文本合计 16MiB。
+- 全局只有一个活动脚本。一次方法用一个新的运行时，结束即销毁，不跨方法、不跨账号复用；方法之间靠会话快照接上。
 
 超限的处理：
 - 引擎能打断的（普通死循环、正则回溯、堆超限），当场中断。
-- 引擎打断不了的（P0 复现：一次超大 BigInt 运算越过 100 毫秒限制跑了 854 毫秒），由宿主兜底：脚本跑在单独的 worker isolate 里，监督方按墙钟到点就放弃这个 worker，下次另起新的。被放弃的线程可能还会忙一会儿，但不会卡住同步和界面。
-- 以上一律在日志里记内部原因 RESOURCE_LIMIT，对外映射成 ADAPTER_FAILED，页面只认登记过的网关码。
+- 引擎打断不了的（大数运算），由监督方兜底：脚本跑在单独的 worker isolate 里，监督方按墙钟到点就放弃这个 worker，下次另起。
+- 被放弃、还没退出的 worker 同时最多 1 个；已经有 1 个时，不再起新脚本，直接报 ADAPTER_FAILED，等它退出（第 2 节第 10 条）。
+- 以上对外一律报 ADAPTER_FAILED，日志记内部原因 RESOURCE_LIMIT；页面只认登记过的网关码。
 
 ## 12. 错误码
 
@@ -280,7 +410,7 @@ SchoolProfile（P1 定型，P2 加来源）：
 - 下载与授权：在选学校处原地显示下载进度，完成后出授权说明。
 - 账号页：显示学校与适配版本，可以换适配或回滚。
 - 插件中心（「我的」里）：分发现与已安装，可更新、回滚、卸载。
-- 开发者模式：本机插件调试页，可装本机文件、看运行日志、跑契约自检。
+- 开启开发者模式后，在「开发者选项 › 教务插件 › 从文件安装」选择 .sxdedu 文件。在插件详情查看网络权限、运行日志或运行契约自检。自检在本机完成。
 - 协议与政策文案同步改：去掉「只对接山东现代学院」，加插件目录去向，修订号加一。
 - 界面只用 application 层给的接口：学校注册表、插件编排、同意记录。对应阶段的 PR 会记录接口。
 
