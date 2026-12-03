@@ -4,6 +4,8 @@
 
 # 文件职责
 
+- edu_plugins.dart：设备级插件安装、删除、契约自检、开发者模式可用性与通知；只接收字节和文件名，使用 domain 注入的存储、读包、自检端口；日志仅内存，每插件最多 eduPluginLogLimit 条。
+
 - edu_schools.dart：设备级学校注册表 EduSchools（人工决策在类上）：本机加载、稳定排序、搜索、逐字段校验、自填增删和最近选校；删除前经注入回调查询账号占用，变更排队且保存成功后才通知；withSchoolBinding 在同一锁内核对学校并执行登录落库，人工决策在方法上。
 
 - campus_sync.dart：显式同步的唯一编排入口 CampusSync。
@@ -73,3 +75,5 @@
 - app_moments.dart：打扰时机的业务条件、课表冲突排在哪。
 - 应用账号的决定（自己的账号体系、与教务各管各的）在 domain/app_account.dart；组合根接线在 app_lifecycle.dart 的 watchAppAccounts。
 - 自动同步与三方合并的决定在 domain/auto_sync.dart。
+
+- edu_plugins_test.dart、edu_plugin_upgrade_test.dart：设备文件重启、安装自检、日志上限、模式开关、在用不删与主次版本绑定。

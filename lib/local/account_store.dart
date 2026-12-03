@@ -24,7 +24,7 @@ class AccountStore {
   static Future<AccountStore> open({String? directory, bool reclaim = false}) async {
     final root = path.normalize(path.absolute(directory ?? await getDatabasesPath()));
     await Directory(root).create(recursive: true);
-    final index = await databaseFactory.openDatabase(path.join(root, 'account_index.db'), options: OpenDatabaseOptions(version: 3, singleInstance: reclaim, rollbackActiveTransactionOnOpen: reclaim,
+    final index = await databaseFactory.openDatabase(path.join(root, 'account_index.db'), options: OpenDatabaseOptions(version: 4, singleInstance: reclaim, rollbackActiveTransactionOnOpen: reclaim,
       onCreate: (db, version) async {
         await db.execute('''
 CREATE TABLE account (
@@ -50,6 +50,7 @@ CREATE TABLE legacy_claim (
   status TEXT NOT NULL CHECK (status IN ('claimed', 'done'))
 )''');
         await db.execute('CREATE INDEX account_school_binding ON account (school_id)');
+        await db.execute('CREATE INDEX account_adapter_binding ON account (adapter_id)');
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -59,6 +60,7 @@ CREATE TABLE legacy_claim (
           }
         }
         if (oldVersion < 3) await db.execute('CREATE INDEX IF NOT EXISTS account_school_binding ON account (school_id)');
+        if (oldVersion < 4) await db.execute('CREATE INDEX IF NOT EXISTS account_adapter_binding ON account (adapter_id)');
       },
     ));
     return AccountStore._(index, root, reclaim);
@@ -114,6 +116,11 @@ ON CONFLICT(account_key) DO UPDATE SET display_name = CASE WHEN excluded.display
       throw const FormatException('教务适配绑定不完整');
     }
     return AccountAdapterBinding(schoolId: row['school_id'] as String, adapterId: row['adapter_id'] as String, adapterVersion: row['adapter_version'] as String);
+  }
+
+  Future<int> bindingCountForAdapter(String adapterId) async {
+    final rows = await _index.rawQuery('SELECT COUNT(*) AS count FROM account WHERE adapter_id = ?', [adapterId]);
+    return rows.single['count'] as int;
   }
 
   Future<int> bindingCountForSchool(String schoolId) async {

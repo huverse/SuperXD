@@ -11,7 +11,7 @@ import 'package:workmanager/workmanager.dart';
 
 import 'package:superxd/app_lifecycle.dart';
 import 'package:superxd/app_session.dart';
-import 'package:superxd/app_services.dart' show openEduSchools;
+import 'package:superxd/app_services.dart' show openEduSchools, eduAdaptersOf;
 import 'package:superxd/application/auto_sync.dart';
 import 'package:superxd/device/diagnostic_device.dart';
 import 'package:superxd/device/sync_notifications.dart';
@@ -19,7 +19,6 @@ import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/account_gateway.dart';
-import 'package:superxd/edu/edu_adapters.dart';
 import 'package:superxd/local/account_store.dart';
 import 'package:superxd/local/credential_store.dart';
 import 'package:superxd/local/diagnostic_log.dart';
@@ -52,6 +51,7 @@ var _stopped = false;
 Future<void>? _headless;
 // 这份引擎自己开的账号库连接：叫停后等不到检查点就直接收回（人工决策见 local/account_store.dart 的 release）。
 Future<void> Function()? _release;
+void Function()? _cancelScripts;
 // 叫停后等这一轮自己停在检查点、关好账号库的时间；等不到（教务请求还在路上，最长 25 秒）就收回连接再交还引擎。
 const _stopGrace = Duration(seconds: 3);
 
@@ -80,6 +80,7 @@ void autoSyncDispatcher() {
     // 引擎销毁时这份引擎开的连接一条不留。
     onTaskStopped: (task, reason) async {
       _stopped = true;
+      _cancelScripts?.call();
       campusLog('[AutoSync] action=background stopped=${reason.name}');
       final headless = _headless;
       if (headless == null) return;
@@ -149,7 +150,7 @@ Future<void> _runHeadless(DateTime deadline) async {
       final store = await AccountStore.open();
       _release = store.release;
       final schools = await openEduSchools(support, store);
-      return AccountGateway(store: store, credentials: SecureCredentialStore(), adaptersFactory: () => EduAdapters(schools: schools.profiles), schoolBindingGuard: schools.withSchoolBinding);
+      return AccountGateway(store: store, credentials: SecureCredentialStore(), adaptersFactory: () => eduAdaptersOf(schools, deadline: deadline), schoolBindingGuard: schools.withSchoolBinding);
     });
   } finally {
     claim.close();
@@ -174,6 +175,7 @@ Future<void> headlessAutoSync(DateTime deadline, {required Directory support, re
     campusLog('[AutoSync] action=background skipped=handed_over');
     return;
   }
+  _cancelScripts=gateway.cancelScriptRequests;
   try {
     if (!(await gateway.restoreLocalSession()).ok) {
       campusLog('[AutoSync] action=background skipped=no_session');
@@ -184,6 +186,7 @@ Future<void> headlessAutoSync(DateTime deadline, {required Directory support, re
       keepGoing: () => !_stopped && !(claim?.released ?? false) && DateTime.now().isBefore(deadline) && IsolateNameServer.lookupPortByName(_portName) == null,
     );
   } finally {
+    _cancelScripts=null;
     await gateway.close();
   }
 }
