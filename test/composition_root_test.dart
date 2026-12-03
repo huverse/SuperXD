@@ -18,6 +18,7 @@ import 'package:superxd/domain/challenge.dart';
 import 'package:superxd/domain/course_occurrence.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/local/network_mode_memory.dart';
+import 'package:superxd/local/account_store.dart';
 import 'package:superxd/social/identity_vault.dart';
 import 'package:superxd/relay/app_account_vault.dart';
 import 'package:superxd/social/social_service.dart';
@@ -136,6 +137,43 @@ void main() {
     expect(_logged.where((line) => line.contains('action=hook errorType=')), isEmpty);
     expect(_logged.where((line) => line.startsWith('[RelayEgress]')), isEmpty);
   }
+
+  test('教务目录接线：首次同意前与仅本机不刷新，恢复联网后补做', () async {
+    final support = await Directory.systemTemp.createTemp('edu-hook-');
+    addTearDown(() => support.delete(recursive: true));
+    final store = await AccountStore.open(directory: path.join(support.path, 'db'));
+    addTearDown(store.close);
+    final network = NetworkPreference(memory: FileNetworkModeMemory.memory());
+    addTearDown(network.dispose);
+    final agreed = Completer<void>();
+    final schools = await openEduSchools(support, store, appBuild: 51,
+      distributionBase: 'http://127.0.0.1:9',
+      canRefresh: () => agreed.isCompleted && network.allows(NetworkService.eduPlugins),
+      canDownload: () => agreed.isCompleted,
+    );
+    addTearDown(schools.dispose);
+    final distribution = schools.plugins!.distribution!;
+    var starts = 0;
+    schools.plugins!.addListener(() {
+      if (distribution.refreshing && distribution.refreshError == null) starts++;
+    });
+    final hooks = AppHooks(agreed: agreed.future, policy: network);
+    watchEduDistribution(distribution, hooks);
+    _cycle();
+    await _settle();
+    expect(starts, 0);
+    await network.setMode(NetworkMode.local);
+    agreed.complete();
+    await _settle();
+    _cycle();
+    await _settle();
+    expect(starts, 0);
+    expect(distribution.refreshError, isNull);
+    await network.setMode(NetworkMode.online);
+    await _until(() => !distribution.refreshing && distribution.refreshError != null, '恢复联网应补做一次目录检查');
+    expect(starts, 1);
+    expectNoHookErrors();
+  });
 
   test('联网化：同意之前不发签名请求；同意之后看一眼账号、问点名，开启私信挂到账号；本地化停下、改回接着用；退出应用账号私信跟着退', () async {
     final app = await _compose(mode: NetworkMode.online);

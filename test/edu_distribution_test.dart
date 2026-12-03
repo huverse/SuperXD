@@ -255,6 +255,7 @@ void main() {
   late FileEduDistribution storage;
   late Uint8List bytes, envelope;
   Uint8List? snapshot;
+  String? responseEtag, sentEtag;
   late DateTime now;
   late bool online;
   int requests = 0, downloads = 0;
@@ -266,7 +267,15 @@ void main() {
       client: MockClient((req) async {
         if (req.url.path.endsWith('/catalog')) {
           requests++;
-          return http.Response.bytes(envelope, 200, headers: {'etag': '"tag"'});
+          sentEtag = req.headers['if-none-match'];
+          if (responseEtag != null && responseEtag == sentEtag) {
+            return http.Response('', 304);
+          }
+          return http.Response.bytes(
+            envelope,
+            200,
+            headers: {'etag': responseEtag ?? '"tag"'},
+          );
         }
         downloads++;
         started?.complete();
@@ -320,6 +329,7 @@ void main() {
       online = true;
       requests = downloads = 0;
       snapshot = null;
+      responseEtag = sentEtag = null;
       downloadWait = started = null;
       dir = await Directory.systemTemp.createTemp('edu-dist-');
       bytes = bundle('1.0.0');
@@ -329,6 +339,26 @@ void main() {
     tearDown(() async {
       manager.dispose();
       await dir.delete(recursive: true);
+    });
+    test('重启后带回 ETag，304 复用已签目录，同版本不同内容也不覆盖', () async {
+      responseEtag = '"one"';
+      await distribution.refresh();
+      expect(sentEtag, isNull);
+      manager.dispose();
+      await open();
+      now = now.add(const Duration(days: 1));
+      envelope = Uint8List(0);
+      await distribution.refresh();
+      expect(sentEtag, '"one"');
+      expect(distribution.refreshError, isNull);
+      expect(distribution.catalog!.current, contains(pluginId));
+      expect(distribution.lastRefresh, now);
+      now = now.add(const Duration(days: 1));
+      responseEtag = '"two"';
+      envelope = await seal(payload(1));
+      await distribution.refresh();
+      expect(distribution.catalog!.current, contains(pluginId));
+      expect(distribution.refreshError, isNull);
     });
     test('前台日界、页面一小时、同版降级、离线与快照择新', () async {
       await distribution.refresh();
