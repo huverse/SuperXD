@@ -299,7 +299,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build/ios-smoke
-          bash tool/ci_native_retry.sh flutter build ios --simulator --debug --flavor alpha
+          bash tool/ci_native_retry.sh flutter build ios --simulator --debug --flavor alpha --target tool/ios_engine_smoke.dart
           app=$(find build/ios/iphonesimulator -maxdepth 1 -name '*.app' -print -quit)
           bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
           xcrun simctl list devices available -j > build/ios-smoke/devices.json
