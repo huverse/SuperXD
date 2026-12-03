@@ -177,7 +177,13 @@ SchoolProfile（P1 定型，P2 加来源）：
   - network：1–32 项，每项 origin、pathPrefix（以 / 开头）、methods（GET、POST 的子集）、purposes（auth、query 的子集）。
   - origin 只许写精确的来源，或写 $school，表示「当前学校的 origin」（清单里的学校和用户自填的学校都用它）。不许通配。
   - 请求放行要同时满足四条：来源与某项精确相等，路径以它的 pathPrefix 开头，方法在 methods 里，用途在 purposes 里。
-  - pacing：0–16 项，每项 pathPrefix、max（1–100）、windowMs（1000–600000）：任意 windowMs 内，这类请求最多 max 次，宿主排队。
+  - pacing：0–16 项，每项是一份共用的配额：
+    - pathPrefixes：1–8 个，各以 / 开头。请求路径（不含查询串）以其中任何一个开头，就算这份配额的一次，不分方法。
+    - max（1–100）、windowMs（1000–600000）：任意 windowMs 内，这份配额最多放行 max 次，超了宿主排队等。
+    - 一个请求同时落在几项里，要每一项都放行才发出，发出时每一项各记一次。
+    - 排队记录在宿主的适配实例上，跨方法保留（同内置青果一个客户端一份），不随每次方法的新运行时清掉。
+    - 排队等待的时间算进这次方法的总时长；cancelRequests 立即打断排队，被打断的不再发出。
+    - 例：青果的课表数据页与成绩数据页共用「任意 10 秒最多 6 次」，写成一项，pathPrefixes 列两条路径；成绩导出接口与其他页面不写进去，不排队。
   - userAgent：可选，最多 300 字；没写用宿主默认。
   - charset：可选，auto（默认）、utf-8、gbk，是响应默认的解码方式。
   - readCookies：可选，0–8 个 cookie 名，各 [A-Za-z0-9_.-]{1,64}。只有写在这里的，脚本才能用 sxd.cookies.get 读（第 11 节），审核时逐个看用途。

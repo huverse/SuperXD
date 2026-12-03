@@ -129,4 +129,4 @@
 - 命令：grep -rn 人工决策- lib/domain
 - 本目录的标记位于灰度（rollout.dart 文件头，含 11-16 混合判定与本机签名上传两条）、功能开关登记（feature_flags.dart 文件头）、自动同步与三方合并（auto_sync.dart 文件头）、共用请求内核（campus_http.dart 的 CampusHttp）、日志出口、节次展开、单周调整、按课名合并、版本恢复、开发者的话（developer_note.dart 文件头）、打扰时机的安静期（interruption.dart 文件头）、节日（festival.dart 文件头）、娱乐与积分的开关（leisure.dart 文件头）、诊断包上传（diagnostic_upload.dart 文件头）、字体裁剪与字体包（font_pack.dart 文件头）。
 
-- edu_plugin_manifest_test.dart：清单逐字段拒绝、许可白名单、readCookies 与版本规则。
+- edu_plugin_manifest_test.dart：清单逐字段拒绝、许可白名单、readCookies、pacing.pathPrefixes 共用配额与版本规则。

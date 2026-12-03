@@ -36,6 +36,36 @@ Map<String, Object?> sampleManifest() => {
 EduPluginManifest parse(Map<String, Object?> input) =>
     EduPluginManifest.decode(utf8.encode(jsonEncode(input)), appBuild: 51);
 void main() {
+  test('pacing 的多个前缀属于同一配额，旧字段与空列表拒收', () {
+    final input = sampleManifest()
+      ..['pacing'] = [
+        {
+          'pathPrefixes': ['/wsxk/data', '/student/data.jsp'],
+          'max': 6,
+          'windowMs': 10000,
+        },
+      ];
+    final rules = parse(input).pacing;
+    expect(rules, hasLength(1));
+    expect(rules.single.pathPrefixes, ['/wsxk/data', '/student/data.jsp']);
+    expect(rules.single.max, 6);
+    for (final rule in [
+      {'pathPrefix': '/', 'max': 6, 'windowMs': 10000},
+      {'pathPrefixes': <String>[], 'max': 6, 'windowMs': 10000},
+    ]) {
+      expect(
+        () => parse(sampleManifest()..['pacing'] = [rule]),
+        throwsA(
+          isA<EduPluginInvalid>().having(
+            (error) => error.field,
+            'field',
+            startsWith('pacing[0].'),
+          ),
+        ),
+      );
+    }
+  });
+
   test('清单解析生成学校与系统；版本与名单保持原值', () {
     final input = sampleManifest();
     input['schools'] = [
@@ -72,20 +102,20 @@ void main() {
       ['password', 'profile', 'terms', 'fetch'],
       ['password', 'profile', 'terms', 'terms'],
     ],
-    'schools': [{}, List.filled(501, <String,Object?>{})],
+    'schools': [{}, List.filled(501, <String, Object?>{})],
     'customAddress': ['true'],
     'addressExample': [
       'file:///tmp',
       'https://user:secret@example.org',
       'https://example.org?a=1',
     ],
-    'network': [[], List.filled(33, <String,Object?>{})],
-    'pacing': [List.filled(17, <String,Object?>{})],
+    'network': [[], List.filled(33, <String, Object?>{})],
+    'pacing': [List.filled(17, <String, Object?>{})],
     'userAgent': ['a' * 301],
     'charset': ['utf16'],
     'license': ['GPL-2.0-only', 'AGPL-3.0-only'],
     'repository': ['http://example.org'],
-    'maintainers': [[], List.filled(6, <String,Object?>{})],
+    'maintainers': [[], List.filled(6, <String, Object?>{})],
     'verified': ['a' * 201],
     'changelog': ['a' * 501],
     'readCookies': [

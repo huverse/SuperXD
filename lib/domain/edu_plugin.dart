@@ -82,8 +82,8 @@ class EduPluginNetwork {
 }
 
 class EduPluginPacing {
-  const EduPluginPacing(this.pathPrefix, this.max, this.windowMs);
-  final String pathPrefix;
+  const EduPluginPacing(this.pathPrefixes, this.max, this.windowMs);
+  final List<String> pathPrefixes;
   final int max;
   final int windowMs;
 }
@@ -257,13 +257,22 @@ class EduPluginManifest {
     for (var index = 0; index < rawPacing.length; index++) {
       final field = 'pacing[$index]';
       final rule = _object(rawPacing[index], field, {
-        'pathPrefix',
+        'pathPrefixes',
         'max',
         'windowMs',
       });
       pacing.add(
         EduPluginPacing(
-          _prefix(rule['pathPrefix'], '$field.pathPrefix'),
+          List.unmodifiable(
+            _list(
+              rule['pathPrefixes'],
+              '$field.pathPrefixes',
+              8,
+              min: 1,
+            ).indexed.map(
+              (item) => _prefix(item.$2, '$field.pathPrefixes[${item.$1}]'),
+            ),
+          ),
           _integer(rule['max'], '$field.max', min: 1, max: 100),
           _integer(rule['windowMs'], '$field.windowMs', min: 1000, max: 600000),
         ),
