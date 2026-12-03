@@ -3,7 +3,7 @@
 - 纯 Dart 与 FFI 包，不依赖 Flutter 和 SuperXD 业务层；包内保留上游的 part 组织方式。
 - lib/superxd_qjs.dart：公开入口，导出运行时、JS 包装值及求值标记。
 - lib/src/engine.dart：运行时创建、求值、事件队列、预算及关闭，不安装 Web 扩展。
-- lib/src/ffi.dart：原生桥声明及运行时引用；lib/src/wrapper.dart：Dart 与 JS 值和 Promise 转换。
+- lib/src/ffi.dart：原生桥声明及运行时引用；lib/src/wrapper.dart：Dart 与 JS 值和 Promise 转换，getter/Proxy 的转换范围计入同一预算，异常时释放返回值与属性枚举。
 - lib/src/object.dart：JS 函数与错误包装；lib/src/isolate.dart：上游的 isolate 接口，不等于应用的监督与预算实现。
 - hook/build.dart 与 src/CMakeLists.txt：从包内源码构建动态原生资产，不联网获取引擎；src/ffi.cpp 与 src/ffi.h 是自维护的 C 桥。
 - src/quickjs：固定上游 vendor，逐文件哈希见 QUICKJS_SHA256SUMS、版本见 QUICKJS_UPSTREAM.json；保持源码和许可原样，升级按 README.md 操作。
@@ -13,3 +13,5 @@
 
 - 包目录运行 PUB_HOSTED_URL=https://pub.dev dart pub get 与 dart analyze；sha256sum -c QUICKJS_SHA256SUMS 核对 vendor。
 - 应用根目录运行 PUB_HOSTED_URL=https://pub.dev flutter test test/edu_engine_smoke_test.dart，另跑两个全局规范测试；CI 分析作业单独分析包并核对哈希，包内改动必须触发 iOS 构建。
+
+- edu_engine_budget_test.dart：getter 与 Proxy 转换超时、getter 异常不降为 null；构建钩子按具体源码文件失效缓存。

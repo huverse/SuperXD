@@ -223,9 +223,11 @@ class FlutterQjs {
       jsFreeValue(ctx, jsval);
       throw _parseJSException(ctx);
     }
-    final result = _jsToDart(ctx, jsval);
-    jsFreeValue(ctx, jsval);
-    return result as T;
+    try {
+      return _jsToDart(ctx, jsval) as T;
+    } finally {
+      jsFreeValue(ctx, jsval);
+    }
   }
 
   /// Set a property on `globalThis`.

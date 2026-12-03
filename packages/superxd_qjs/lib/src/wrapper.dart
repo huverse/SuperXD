@@ -153,6 +153,30 @@ Pointer<JSValue> _dartToJs(
 
 dynamic _jsToDart(
   Pointer<JSContext> ctx,
+  Pointer<JSValue> value, {
+  Map<int, dynamic>? cache,
+}) {
+  final runtime = jsGetRuntime(ctx);
+  jsBeginConversion(runtime);
+  try {
+    if (jsWasInterrupted(runtime) != 0) {
+      throw JSError('JavaScript execution budget exceeded');
+    }
+    if (jsIsException(value) != 0) {
+      throw _parseJSException(ctx) ?? JSError('JavaScript conversion failed');
+    }
+    final result = _convertJsToDart(ctx, value, cache: cache);
+    if (jsWasInterrupted(runtime) != 0) {
+      throw JSError('JavaScript execution budget exceeded');
+    }
+    return result;
+  } finally {
+    jsEndConversion(runtime);
+  }
+}
+
+dynamic _convertJsToDart(
+  Pointer<JSContext> ctx,
   Pointer<JSValue> val, {
   Map<int, dynamic>? cache,
 }) {
@@ -236,13 +260,21 @@ dynamic _jsToDart(
         return completer.future;
       } else if (jsIsArray(ctx, val) != 0) {
         final jslength = _jsGetPropertyValue(ctx, val, 'length');
-        final length = jsToInt64(ctx, jslength);
+        final int length;
+        try {
+          length = jsToInt64(ctx, jslength);
+        } finally {
+          jsFreeValue(ctx, jslength);
+        }
         final ret = [];
         cache[valptr] = ret;
         for (var i = 0; i < length; ++i) {
           final jsProp = _jsGetPropertyValue(ctx, val, i);
-          ret.add(_jsToDart(ctx, jsProp, cache: cache));
-          jsFreeValue(ctx, jsProp);
+          try {
+            ret.add(_jsToDart(ctx, jsProp, cache: cache));
+          } finally {
+            jsFreeValue(ctx, jsProp);
+          }
         }
         return ret;
       } else if (jsIsMap(ctx, val) != 0) {
@@ -270,27 +302,33 @@ dynamic _jsToDart(
         if (jsGetOwnPropertyNames(ctx, ptab, plen, val, -1) != 0) {
           malloc.free(plen);
           malloc.free(ptab);
-          return null;
+          throw _parseJSException(ctx) ??
+              JSError('JavaScript property enumeration failed');
         }
         final len = plen.value;
         malloc.free(plen);
         final ret = <String, dynamic>{};
         cache[valptr] = ret;
-        for (var i = 0; i < len; ++i) {
-          final jsAtom = jsPropertyEnumGetAtom(ptab.value, i);
-          final jsAtomValue = jsAtomToValue(ctx, jsAtom);
-          final jsProp = jsGetProperty(ctx, val, jsAtom);
-          ret[_jsToDart(ctx, jsAtomValue, cache: cache).toString()] = _jsToDart(
-            ctx,
-            jsProp,
-            cache: cache,
-          );
-          jsFreeValue(ctx, jsAtomValue);
-          jsFreeValue(ctx, jsProp);
-          jsFreeAtom(ctx, jsAtom);
+        try {
+          for (var i = 0; i < len; ++i) {
+            final jsAtom = jsPropertyEnumGetAtom(ptab.value, i);
+            final jsAtomValue = jsAtomToValue(ctx, jsAtom);
+            final jsProp = jsGetProperty(ctx, val, jsAtom);
+            try {
+              ret[_jsToDart(ctx, jsAtomValue, cache: cache).toString()] =
+                  _jsToDart(ctx, jsProp, cache: cache);
+            } finally {
+              jsFreeValue(ctx, jsAtomValue);
+              jsFreeValue(ctx, jsProp);
+            }
+          }
+        } finally {
+          for (var i = 0; i < len; ++i) {
+            jsFreeAtom(ctx, jsPropertyEnumGetAtom(ptab.value, i));
+          }
+          jsFree(ctx, ptab.value);
+          malloc.free(ptab);
         }
-        jsFree(ctx, ptab.value);
-        malloc.free(ptab);
         return ret;
       }
     default:

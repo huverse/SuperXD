@@ -196,9 +196,11 @@ class _JSFunction extends _JSObject
       jsFreeValue(ctx, jsRet);
       throw _parseJSException(ctx);
     }
-    final ret = _jsToDart(ctx, jsRet);
-    jsFreeValue(ctx, jsRet);
-    return ret;
+    try {
+      return _jsToDart(ctx, jsRet);
+    } finally {
+      jsFreeValue(ctx, jsRet);
+    }
   }
 
   Pointer<JSValue> _invoke(List<dynamic> arguments, [dynamic thisVal]) {

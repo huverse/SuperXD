@@ -40,7 +40,12 @@ void main(List<String> args) async {
     }
 
     final sourceDir = input.packageRoot.resolve('src/');
-    output.dependencies.add(sourceDir);
+    // Directory metadata alone does not change when an existing C file is edited.
+    output.dependencies.addAll(
+      Directory.fromUri(
+        sourceDir,
+      ).listSync(recursive: true).whereType<File>().map((file) => file.uri),
+    );
     output.dependencies.add(input.packageRoot.resolve('QUICKJS_SHA256SUMS'));
     final builder = CMakeBuilder.create(
       name: 'superxd_qjs',

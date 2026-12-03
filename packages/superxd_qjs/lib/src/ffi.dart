@@ -871,3 +871,14 @@ external int jsWasInterrupted(Pointer<JSRuntime> rt);
   symbol: 'jsBeginCallBudget',
 )
 external void jsBeginCallBudget(Pointer<JSRuntime> rt, int milliseconds);
+
+@Native<Void Function(Pointer<JSRuntime>)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsBeginConversion',
+)
+external void jsBeginConversion(Pointer<JSRuntime> runtime);
+@Native<Void Function(Pointer<JSRuntime>)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsEndConversion',
+)
+external void jsEndConversion(Pointer<JSRuntime> runtime);

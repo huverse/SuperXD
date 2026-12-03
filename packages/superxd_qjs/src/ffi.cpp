@@ -219,6 +219,11 @@ extern "C"
     if (opaque && --opaque->depth == 0) opaque->elapsed += monotonic_us() - opaque->start;
   }
 
+  // Conversion may execute arbitrary getters and Proxy traps. Keep the whole
+  // Dart conversion in one native budget scope, including nested bridge calls.
+  DLLEXPORT void jsBeginConversion(JSRuntime *rt) { js_begin_call(rt); }
+  DLLEXPORT void jsEndConversion(JSRuntime *rt) { js_end_call(rt); }
+
   DLLEXPORT JSValue *jsEval(JSContext *ctx, const char *input, size_t input_len, const char *filename, int32_t eval_flags)
   {
     JSRuntime *rt = JS_GetRuntime(ctx);
