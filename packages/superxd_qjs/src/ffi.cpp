@@ -10,6 +10,8 @@
 // Counts native wrapper allocations outside the QuickJS heap. The counter is
 // process-wide and atomic because multiple Dart workers can own runtimes.
 static std::atomic<int64_t> value_cells{0};
+// 0 idle, 1 running, 2 abandoned; shared by all Flutter engines/isolate groups.
+static std::atomic<int32_t> host_execution{0};
 static JSValue *new_value_cell(JSValue value) {
   auto cell = new JSValue(value);
   ++value_cells;
@@ -25,6 +27,10 @@ extern "C"
 
   DLLEXPORT int32_t jsHasPendingJob(JSRuntime *runtime) { return JS_IsJobPending(runtime); }
   DLLEXPORT int64_t jsExecutionMicroseconds(JSRuntime *runtime) ;
+  DLLEXPORT int32_t jsAcquireHostExecution() { int32_t expected=0; return host_execution.compare_exchange_strong(expected,1); }
+  DLLEXPORT void jsAbandonHostExecution() { host_execution.store(2); }
+  DLLEXPORT void jsReleaseHostExecution() { host_execution.store(0); }
+  DLLEXPORT int32_t jsAbandonedHostExecution() { return host_execution.load()==2; }
   DLLEXPORT int64_t jsLiveValueCells() { return value_cells.load(); }
 
   DLLEXPORT JSValue *jsThrow(JSContext *ctx, JSValue *obj)

@@ -8,6 +8,11 @@ typedef JsHostPromiseRejectionHandler = void Function(dynamic reason);
 
 /// Quickjs engine for flutter.
 class FlutterQjs {
+  static bool acquireHostExecution() => jsAcquireHostExecution() != 0;
+  static void abandonHostExecution() => jsAbandonHostExecution();
+  static void releaseHostExecution() => jsReleaseHostExecution();
+  static int get abandonedHostExecutions => jsAbandonedHostExecution();
+
   /// Live C bridge JSValue cells, including all runtimes in this process.
   /// Used for native leak regression checks; not a JavaScript capability.
   static int get liveNativeValueCells => jsLiveValueCells();
@@ -79,7 +84,12 @@ class FlutterQjs {
               final JSInvokable func = _jsToDart(ctx, (pdata + 3).value);
               return _dartToJs(
                 ctx,
-                func.invoke(pargs, _jsToDart(ctx, pdata.value)),
+                func.invoke(
+                  pargs,
+                  func is _DartFunction && !func.passThis
+                      ? null
+                      : _jsToDart(ctx, pdata.value),
+                ),
               );
             case JSChannelType.module:
               if (moduleHandler == null) throw JSError('No ModuleHandler');

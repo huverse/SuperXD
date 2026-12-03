@@ -1,6 +1,6 @@
 # superxd_qjs
 
-SuperXD 自维护的纯 Dart QuickJS-NG 桥，应用通过 path 依赖使用，不发布到 pub.dev。当前只引入引擎，业务层尚未接入脚本插件；本包不是完整沙箱。
+SuperXD 自维护的纯 Dart QuickJS-NG 桥，应用通过 path 依赖使用，不发布到 pub.dev。业务层通过受限宿主运行脚本；本包不是完整沙箱。
 
 来源：[`dart_qjs` 1.0.6](https://pub.dev/packages/dart_qjs/versions/1.0.6)，上游仓库 [ynyxx/dart_qjs](https://github.com/ynyxx/dart_qjs)。导入基线为 P0.5 修补仓库提交 `91b274c`；原样发布归档的首提交为 `5288bf3`。引擎固定 QuickJS-NG **v0.18.0**，提交 `d7215b0ad3fc2c562e8317fd9bca058fd4863804`，见 `QUICKJS_UPSTREAM.json`。`src/quickjs` 是上游原样源码树，包含文档和测试；`QUICKJS_SHA256SUMS` 逐文件记录 SHA-256。
 
@@ -38,9 +38,9 @@ try {
 
 包目录：`PUB_HOSTED_URL=https://pub.dev dart pub get`、`dart analyze`、`sha256sum -c QUICKJS_SHA256SUMS`。应用根目录：`PUB_HOSTED_URL=https://pub.dev flutter test test/edu_engine_smoke_test.dart`。单次方法累计预算默认 5 秒，事件批预算不等于 JS 总预算；实际应用必须由可信宿主设置参数及 reset，不交给脚本。
 
-## 尚待 P3 宿主阶段补齐
+## 运行边界
 
-getter/Proxy 的转换预算窗口及异常清理已补齐，见 edu_engine_budget_test.dart；构建钩子改为登记具体源码文件，避免只改 C 文件仍用旧库。C 桥宿主回调与属性写入消费的临时 JSValue 单元已补释放，转换缓存改为独立持有引用，见 edu_engine_memory_test.dart；预算重置现在同时核对原生 job 与未返回给 Dart 的宿主 Future；close 销毁排队任务并忽略迟到回复，见 edu_engine_lifecycle_test.dart。应用宿主仍须每方法销毁运行时并取消在途 I/O。不得仅凭冒烟测试将本包暴露给不受信任脚本。后续每项修复都要有回归测试和内存证据。
+getter/Proxy 的转换预算窗口及异常清理已补齐，见 edu_engine_budget_test.dart；构建钩子改为登记具体源码文件，避免只改 C 文件仍用旧库。C 桥宿主回调与属性写入消费的临时 JSValue 单元已补释放，转换缓存改为独立持有引用，见 edu_engine_memory_test.dart；预算重置现在同时核对原生 job 与未返回给 Dart 的宿主 Future；close 销毁排队任务并忽略迟到回复，见 edu_engine_lifecycle_test.dart。应用宿主仍须每方法销毁运行时并取消在途 I/O。不能把这些回归外推为完整引擎安全审计。后续每项修复都要有回归测试和内存证据。
 
 BigInt 仍可绕过引擎中断，必须由监督 isolate 按墙钟放弃 worker，且同时最多一个未退出的弃置 worker。isolate 不能即时终止卡住的 C 运算，也不提供操作系统级隔离。原 `IsolateQjs` 不实现这个监督策略。iOS 接入需 CI 构建核实；本机 Linux 构建结果不能代替 iOS 结果。
 

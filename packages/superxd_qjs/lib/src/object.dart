@@ -18,13 +18,13 @@ abstract class JSInvokable extends JSRef {
 class _DartFunction extends JSInvokable {
   final Function _func;
   _DartFunction(this._func);
+  late final bool passThis = RegExp(
+    '{.*thisVal.*}',
+  ).hasMatch(_func.runtimeType.toString());
 
   @override
   invoke(List args, [thisVal]) {
     /// wrap this into function
-    final passThis = RegExp(
-      '{.*thisVal.*}',
-    ).hasMatch(_func.runtimeType.toString());
     final ret = Function.apply(
       _func,
       args,

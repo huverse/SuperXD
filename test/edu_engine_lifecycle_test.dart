@@ -1,9 +1,29 @@
 import 'dart:async';
+import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd_qjs/superxd_qjs.dart';
 
 void main() {
+  test('执行互斥状态跨 Dart isolate 共享', () async {
+    expect(FlutterQjs.acquireHostExecution(), true);
+    try {
+      expect(await Isolate.run(FlutterQjs.acquireHostExecution), false);
+      FlutterQjs.abandonHostExecution();
+      expect(await Isolate.run(() => FlutterQjs.abandonedHostExecutions), 1);
+    } finally {
+      FlutterQjs.releaseHostExecution();
+    }
+    expect(
+      await Isolate.run(() {
+        final acquired = FlutterQjs.acquireHostExecution();
+        if (acquired) FlutterQjs.releaseHostExecution();
+        return acquired;
+      }),
+      true,
+    );
+  });
+
   test('丢弃未返回的 Promise job 不能用重置预算继续运行', () {
     final engine = FlutterQjs();
     try {
