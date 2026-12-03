@@ -135,7 +135,7 @@ class AppServices {
 
 // 前台和无界面后台共用：本机配置先加载，账号网关才可同步按绑定造适配。
 Future<EduSchools> openEduSchools(Directory support, AccountStore accounts, {DeveloperSettings? developer, int? appBuild}) async {
-  final settings = developer ?? await DeveloperSettings.open(File(path.join(support.path,'developer.json')));
+  final settings = developer ?? await DeveloperSettings.open(File(path.join(Platform.isIOS ? path.join(support.path, 'device_only') : support.path, 'developer.json')));
   final lock=Lock();
   final build=appBuild ?? int.parse((await PackageInfo.fromPlatform()).buildNumber);
   final plugins=EduPlugins(storage:FileEduPluginStorage(Directory(path.join(support.path,'edu_plugins'))),read:(bytes)=>readEduPluginPackage(bytes,appBuild:build),bindingCount:accounts.bindingCountForAdapter,developerMode:()=>settings.enabled,mutationLock:lock,checkPackage:(plugin)async{

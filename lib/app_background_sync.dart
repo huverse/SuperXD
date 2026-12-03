@@ -11,6 +11,7 @@ import 'package:workmanager/workmanager.dart';
 
 import 'package:superxd/app_lifecycle.dart';
 import 'package:superxd/app_session.dart';
+import 'package:superxd/local/developer_settings.dart';
 import 'package:superxd/app_services.dart' show openEduSchools, eduAdaptersOf;
 import 'package:superxd/application/auto_sync.dart';
 import 'package:superxd/device/diagnostic_device.dart';
@@ -149,7 +150,9 @@ Future<void> _runHeadless(DateTime deadline) async {
     await headlessAutoSync(deadline, support: support, claim: claim, openGateway: () async {
       final store = await AccountStore.open();
       _release = store.release;
-      final schools = await openEduSchools(support, store);
+      final developer = await DeveloperSettings.open(File(path.join(Platform.isIOS ? path.join(support.path, 'device_only') : support.path, 'developer.json')));
+      campusDiagnostics = developer.enabled;
+      final schools = await openEduSchools(support, store, developer: developer);
       return AccountGateway(store: store, credentials: SecureCredentialStore(), adaptersFactory: () => eduAdaptersOf(schools, deadline: deadline), schoolBindingGuard: schools.withSchoolBinding);
     });
   } finally {
