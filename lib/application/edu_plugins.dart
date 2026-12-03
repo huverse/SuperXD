@@ -1,10 +1,16 @@
+import 'dart:async';
 import 'dart:collection';
+
+import 'package:superxd/domain/campus_clock.dart';
+import 'package:crypto/crypto.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/edu_plugin.dart';
+
+part 'edu_distribution.dart';
 
 class EduPlugins extends ChangeNotifier {
   EduPlugins({
@@ -14,7 +20,14 @@ class EduPlugins extends ChangeNotifier {
     required this.bindingCount,
     required this.developerMode,
     required this.mutationLock,
+    this.distribution,
   });
+  final EduDistribution? distribution;
+  Iterable<InstalledEduPlugin> get usable => installed.where(isAvailable);
+  bool isAvailable(InstalledEduPlugin plugin) =>
+      plugin.unreviewed ? enabled : distribution?.isAvailable(plugin) == true;
+  bool consented(InstalledEduPlugin plugin) =>
+      distribution?.consented(plugin) ?? false;
   final EduPluginStorage storage;
   final EduPluginReader read;
   final EduPluginChecker checkPackage;
@@ -31,6 +44,7 @@ class EduPlugins extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    distribution?.dispose();
     onDispose?.call();
     _logs.clear();
     _configuration.dispose();
@@ -56,6 +70,8 @@ class EduPlugins extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _distributionChanged(){if(!_disposed)notifyListeners();}
+
   void developerModeChanged() {
     if (!_disposed) {
       _configuration.pulse();
@@ -78,6 +94,7 @@ class EduPlugins extends ChangeNotifier {
         );
       }
     }
+    await distribution?._load(this);
     _loaded = true;
     notifyListeners();
   });
@@ -90,13 +107,18 @@ class EduPlugins extends ChangeNotifier {
       return await mutationLock.synchronized(() async {
         if (!enabled) return const EduPluginAction(error: '请先开启开发者模式');
         final old = _installed[package.manifest.id];
+        if (old?.source == EduPluginSource.catalog) {
+          return const EduPluginAction(error: '已安装同名签名插件，请先卸载');
+        }
         if (old != null &&
             old.package.manifest.version.compareTo(package.manifest.version) ==
                 0 &&
             old.package.digest != package.digest) {
           return const EduPluginAction(error: '同一版本的插件内容不能改变');
         }
-        if (old == null && _installed.length >= eduPluginInstallLimit) {
+        if (old == null &&
+            _installed.values.where((p) => p.unreviewed).length >=
+                eduPluginInstallLimit) {
           return const EduPluginAction(error: '本机插件已达到10个上限');
         }
         final installed = InstalledEduPlugin(
@@ -127,7 +149,14 @@ class EduPlugins extends ChangeNotifier {
               error: '有$count个账号在用，不能删除',
             );
           }
-          await storage.remove(id);
+          final signed = !_installed[id]!.unreviewed;
+          await distribution?._forget(id);
+          if (signed) {
+            await distribution!.storage.removeVersions(id);
+            distribution!._versions.remove(id);
+          } else {
+            await storage.remove(id);
+          }
           _installed.remove(id);
           _logs.remove(id);
           _configuration.pulse();

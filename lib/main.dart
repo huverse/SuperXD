@@ -152,7 +152,13 @@ void main() async {
   // 开库时接管同一进程里旧引擎遗留的账号库连接、回滚停在中间的事务（人工决策见 local/account_store.dart 的 open）。
   final foregroundClaim = claimAccountStore();
   final storeOpen = foregroundClaim.then((_) => AccountStore.open(reclaim: true));
-  final schoolsOpen = storeOpen.then((store) async => openEduSchools(support, store, developer: await developerOpen));
+  final legalOpen = LegalNoticeMemory.open(File(path.join(support.path, 'legal_notice.json')));
+  final schoolsOpen = storeOpen.then((store) async {
+    final legal=await legalOpen;
+    return openEduSchools(support,store,developer:await developerOpen,distributionBase:relay?.base,
+      canDownload:()=>legal.agreedRevision!=null && relay!=null,
+      canRefresh:()=>legal.agreedRevision!=null && relay!=null && network.allows(NetworkService.eduPlugins));
+  });
   // 衬线等要下载的字体（人工决策见 domain/font_pack.dart）：文件在应用支持目录的 font_packs（排除备份）；选着的在显示设置打开时（首帧前）核对并注册，
   // 升级上来还没下的等同意协议与政策之后自动下回来（见下面 ensureFontPack）；没配中转时下不了。
   final fontPacks = FontPackLibrary(directory: Directory(path.join(support.path, 'font_packs')), source: switch (relay) {
@@ -163,7 +169,6 @@ void main() async {
   final glassLoad = CampusGlassGuard.load();
   final databasesPath = getDatabasesPath();
   final networkOpen = FileNetworkModeMemory.open(File(path.join(support.path, 'network_mode.json')), legacy: File(path.join(support.path, 'leisure.json')));
-  final legalOpen = LegalNoticeMemory.open(File(path.join(support.path, 'legal_notice.json')));
   // 今天页侧栏的常用与最近（人工决策见 page/side_drawer.dart）：设备级，只存本机。
   final quickOpen = FileQuickNavMemory.open(File(path.join(support.path, 'quick_nav.json')));
   ensureCampusClock();
@@ -288,6 +293,7 @@ void main() async {
   watchLocalSchedule(session, hooks, reminders: reminders, widgets: widgets);
   watchWidgetTheme(display, widgetPort);
   if (updates != null) watchAppUpdates(updates, hooks);
+  if (schools.plugins?.distribution case final distribution?) watchEduDistribution(distribution,hooks);
   watchMoments(moments, hooks, notes: notes, festivals: festivals, appAccounts: appAccounts);
   watchAutoSync(session, autoSync, hooks, await foregroundClaim);
   if (appAccounts != null) watchAppAccounts(appAccounts, hooks);

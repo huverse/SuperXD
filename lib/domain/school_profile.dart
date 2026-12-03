@@ -73,17 +73,32 @@ const builtinEduSystems = [
   ),
 ];
 
+enum EduSchoolAvailability { available, downloadRequired, incompatible }
+enum EduSchoolReview { builtin, reviewed, unreviewed, custom }
 class EduSchoolEntry {
   const EduSchoolEntry({
     required this.profile,
     required this.source,
     required this.system,
     this.unreviewed = false,
+    this.availability = EduSchoolAvailability.available,
+    this.review = EduSchoolReview.builtin,
+    this.maintainers = const [],
+    this.initials,
+    this.downloadName,
+    this.downloadBytes,
+    this.directoryMaintainer=false,
   });
   final SchoolProfile profile;
   final SchoolSource source;
   final EduSystemInfo system;
   final bool unreviewed;
+  final EduSchoolAvailability availability;
+  final EduSchoolReview review;
+  final List<String> maintainers;
+  final String? initials, downloadName;
+  final int? downloadBytes;
+  final bool directoryMaintainer;
   bool get isCustom => source == SchoolSource.custom;
   String get addressHostPort {
     if (!isCustom) return '';

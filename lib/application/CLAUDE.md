@@ -48,11 +48,15 @@
 
 # 关键规则
 
+- edu_distribution.dart：EduPlugins 的签名分发编排，按校园日或页面一小时间隔刷新，安装、更新、取消、同意与回滚共享学校绑定锁，下载在锁外。
+
 - 课前提醒与小组件只读本地、从不联网；对账时机由 app_lifecycle.dart 的 watchLocalSchedule 决定（启动恢复会话后、回到前台、切换账号或退出、本机课表相关写入后 AccountAccess.scheduleChanges），1 秒防抖。小组件配色由 app_lifecycle.dart 的 watchWidgetTheme 跟随显示设置单独下发。
 - 同步遇到 SESSION_EXPIRED 立即停止并交给 onSessionExpired；遇到 RATE_LIMITED 本轮立即停止，不自动重试、不转登录。
 - 只经 domain 端口做事，不直接访问 SQLite、教务客户端或系统 API。
 
 # 测试
+
+- edu_distribution_test.dart、edu_distribution_binding_test.dart：目录、安装与同意、升级回滚和下架、取消与刷新竞争、同步版本固定、切换账号晚到结果。
 
 - edu_schools_test.dart：学校排序搜索、地址与身份规范化一致、并发上限与写入失败、占用阻止删除、最近选校；账号联动与后台同源加载见 edu_school_account_test.dart；删除与绑定两个顺序、失败回滚与取消守护在 edu_school_binding_race_test.dart。
 

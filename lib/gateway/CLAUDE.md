@@ -65,6 +65,8 @@
 
 # 关键规则
 
+- 账号换适配用 changeAdapter，在同源学校之间重新登录。同步轮次由 withSyncAdapter 固定适配；切账号后旧轮次返回 ACCOUNT_CHANGED。
+
 - 新增 CampusGateway 方法的步骤：
   1. 在 domain 端口里加方法签名。
   2. 在 EduCampusGateway 里实现。

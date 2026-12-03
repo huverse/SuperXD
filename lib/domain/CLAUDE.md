@@ -4,6 +4,7 @@
 
 # 文件职责
 
+- edu_catalog.dart：教务签名目录的严格解析、配置学校选项与下载端口，数量和大小上限集中在这里。
 - edu_plugin.dart：脚本插件清单严格解析、许可名单、版本与网络声明；字段错误携带路径，readCookies 只声明允许读取的 Cookie 名。
 
 - edu_adapter.dart：教务协议端口、能力、会话快照、不透明学期标识与显式空结果，成绩抬头的归属标识与显示名分开传递；数据只在宿主边界转成页面视图。
@@ -111,6 +112,8 @@
 - 时间：今天、周次等业务日界只通过 campus_clock 和 week 计算；持久化的时间是 UTC ISO 字符串，展示时才转成校园时区。
 
 # 测试
+
+- edu_distribution_test.dart：签名目录字段、上限与错误路径，发布与运行时使用同一套校验。
 
 - 教务适配错误码与通用协议规则：edu_adapter_gateway_test.dart。
 

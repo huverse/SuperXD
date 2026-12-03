@@ -152,7 +152,7 @@ Future<void> _runHeadless(DateTime deadline) async {
       _release = store.release;
       final developer = await DeveloperSettings.open(File(path.join(Platform.isIOS ? path.join(support.path, 'device_only') : support.path, 'developer.json')));
       campusDiagnostics = developer.enabled;
-      final schools = await openEduSchools(support, store, developer: developer);
+      final schools = await openEduSchools(support, store, developer: developer, headless: true);
       return AccountGateway(store: store, credentials: SecureCredentialStore(), adaptersFactory: () => eduAdaptersOf(schools, deadline: deadline), schoolBindingGuard: schools.withSchoolBinding);
     });
   } finally {

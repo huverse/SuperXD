@@ -92,23 +92,27 @@ class CampusSync {
     void Function(CampusSyncProgress progress)? onProgress,
     bool yields = false,
   }) async {
-    final changes = <SyncChange>[];
-    final report = await _run(contents: contents, years: years, resolveSchedule: resolveSchedule, chooseBells: chooseBells, isActive: isActive, onProgress: onProgress, yields: yields, changes: changes);
-    if (report.busy || (report.items.isEmpty && changes.isEmpty)) return report;
-    final record = await _record(SyncRecord(
-      at: DateTime.now().toUtc(),
-      trigger: yields ? SyncTrigger.auto : SyncTrigger.manual,
-      changes: changes,
-      // 同步完了、没有记下变化的课表与成绩（比对过、和上次一样），记录里逐项写出（人工决策见 domain/sync_record.dart）。
-      same: [
-        for (final item in report.items)
-          if (item.outcome == SyncOutcome.completed && (item.label.startsWith('课表 · ') || item.label.startsWith('成绩 · ')) && !changes.any((change) => item.label == '${change is ScheduleSyncChange ? '课表' : '成绩'} · ${change.termLabel.isEmpty ? change.termKey : change.termLabel}'))
-            item.label,
-      ],
-      failures: [for (final item in report.items) if (item.outcome == SyncOutcome.failed) '${item.label}：${item.message}'],
-      cancelled: report.cancelled,
-    ));
-    return CampusSyncReport(report.items, cancelled: report.cancelled, unfinished: report.unfinished, record: record);
+    Future<CampusSyncReport> sync() async {
+      final changes = <SyncChange>[];
+      final report = await _run(contents: contents, years: years, resolveSchedule: resolveSchedule, chooseBells: chooseBells, isActive: isActive, onProgress: onProgress, yields: yields, changes: changes);
+      if (report.busy || (report.items.isEmpty && changes.isEmpty)) return report;
+      final record = await _record(SyncRecord(
+        at: DateTime.now().toUtc(),
+        trigger: yields ? SyncTrigger.auto : SyncTrigger.manual,
+        changes: changes,
+        // 同步完了、没有记下变化的课表与成绩（比对过、和上次一样），记录里逐项写出（人工决策见 domain/sync_record.dart）。
+        same: [
+          for (final item in report.items)
+            if (item.outcome == SyncOutcome.completed && (item.label.startsWith('课表 · ') || item.label.startsWith('成绩 · ')) && !changes.any((change) => item.label == '${change is ScheduleSyncChange ? '课表' : '成绩'} · ${change.termLabel.isEmpty ? change.termKey : change.termLabel}'))
+              item.label,
+        ],
+        failures: [for (final item in report.items) if (item.outcome == SyncOutcome.failed) '${item.label}：${item.message}'],
+        cancelled: report.cancelled,
+      ));
+      return CampusSyncReport(report.items, cancelled: report.cancelled, unfinished: report.unfinished, record: record);
+    }
+    final port = gateway;
+    return port is EduSyncLease ? (port as EduSyncLease).withSyncAdapter(sync) : sync();
   }
 
   // 记不成只记日志：同步本身已经落库，不因记录失败报错。

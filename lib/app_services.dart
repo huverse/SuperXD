@@ -11,6 +11,8 @@ import 'package:synchronized/synchronized.dart';
 import 'package:superxd/application/quick_nav.dart';
 import 'package:superxd/application/edu_plugins.dart';
 import 'package:superxd/local/edu_plugin_store.dart';
+import 'package:superxd/local/edu_distribution_storage.dart';
+import 'package:superxd/device/edu_distribution_source.dart';
 import 'package:superxd/edu/edu_plugin_package.dart';
 import 'package:superxd/edu/script_adapter.dart';
 import 'package:superxd/edu/edu_adapters.dart';
@@ -134,36 +136,118 @@ class AppServices {
 }
 
 // 前台和无界面后台共用：本机配置先加载，账号网关才可同步按绑定造适配。
-Future<EduSchools> openEduSchools(Directory support, AccountStore accounts, {DeveloperSettings? developer, int? appBuild}) async {
-  final settings = developer ?? await DeveloperSettings.open(File(path.join(Platform.isIOS ? path.join(support.path, 'device_only') : support.path, 'developer.json')));
-  final lock=Lock();
-  final build=appBuild ?? int.parse((await PackageInfo.fromPlatform()).buildNumber);
-  final plugins=EduPlugins(storage:FileEduPluginStorage(Directory(path.join(support.path,'edu_plugins'))),read:(bytes)=>readEduPluginPackage(bytes,appBuild:build),bindingCount:accounts.bindingCountForAdapter,developerMode:()=>settings.enabled,mutationLock:lock,checkPackage:(plugin)async{
-    final school=plugin.manifest.schools.firstOrNull??SchoolProfile(id:'check',name:'契约自检',adapterId:plugin.manifest.id,origin:plugin.manifest.json['addressExample'] as String);
-    final adapter=ScriptAdapter(school:school,plugin:plugin);
-    try {await adapter.check();} finally {adapter.dispose();}
-  });
+
+Future<EduSchools> openEduSchools(
+  Directory support,
+  AccountStore accounts, {
+  DeveloperSettings? developer,
+  int? appBuild,
+  bool headless = false,
+  String? distributionBase,
+  bool Function()? canRefresh,
+  bool Function()? canDownload,
+}) async {
+  final settings =
+      developer ??
+      await DeveloperSettings.open(
+        File(path.join(Platform.isIOS ? path.join(support.path, 'device_only') : support.path, 'developer.json')),
+      );
+  final lock = Lock();
+  final build = appBuild ?? int.parse((await PackageInfo.fromPlatform()).buildNumber);
+  final feed = RelayEduDistribution([if (distributionBase != null) EduDistributionLocation.relay(distributionBase)]);
+  final directory = Directory(path.join(support.path, 'edu_plugins'));
+  final storage = FileEduDistribution(
+    Directory(path.join(directory.path, 'distribution')),
+    readSnapshot: () async {
+      const asset = 'assets/edu/catalog.json';
+      final assets = await AssetManifest.loadFromAssetBundle(rootBundle);
+      if (!assets.listAssets().contains(asset)) return null;
+      final data = await rootBundle.load(asset);
+      return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+    },
+  );
+  final distribution = EduDistribution(
+    source: feed,
+    storage: storage,
+    appBuild: build,
+    readStored: (bytes) => readEduPluginPackage(bytes, appBuild: 0x7fffffffffffffff),
+    canRefresh: canRefresh ?? () => false,
+    canDownload: canDownload ?? () => false,
+  );
+  final plugins = EduPlugins(
+    distribution: distribution,
+    storage: FileEduPluginStorage(directory),
+    read: (bytes) => readEduPluginPackage(bytes, appBuild: build),
+    bindingCount: accounts.bindingCountForAdapter,
+    developerMode: () => settings.enabled,
+    mutationLock: lock,
+    checkPackage: (plugin) async {
+      final school =
+          plugin.manifest.schools.firstOrNull ??
+          SchoolProfile(
+            id: 'check',
+            name: '契约自检',
+            adapterId: plugin.manifest.id,
+            origin: plugin.manifest.json['addressExample'] as String,
+          );
+      final adapter = ScriptAdapter(school: school, plugin: plugin);
+      try {
+        await adapter.check();
+      } finally {
+        adapter.dispose();
+      }
+    },
+  );
   await plugins.load();
+  for (final stored in await storage.retainedSchools(await accounts.boundCatalogSchools(), prune: !headless)) {
+    distribution.retained[stored.profile.id] = stored;
+  }
   final memory = await FileEduSchoolMemory.open(File(path.join(support.path, 'edu_schools.json')));
-  final schools = EduSchools(memory: memory, builtins: const [builtinKingoSchool], bindingCount: accounts.bindingCountForSchool, mutationLock: lock,plugins:plugins);
+  final schools = EduSchools(
+    memory: memory,
+    builtins: const [builtinKingoSchool],
+    bindingCount: accounts.bindingCountForSchool,
+    mutationLock: lock,
+    plugins: plugins,
+  );
   await schools.load();
   plugins.addListener(schools.pluginsChanged);
   settings.addListener(plugins.developerModeChanged);
-  plugins.onDispose=()=>settings.removeListener(plugins.developerModeChanged);
+  plugins.onDispose = () {
+    settings.removeListener(plugins.developerModeChanged);
+    feed.close();
+  };
   return schools;
 }
 
-EduAdapters eduAdaptersOf(EduSchools schools,{DateTime? deadline}) => EduAdapters(schools:schools.profiles,factories:{
-  if(schools.plugins case final plugins?)
-    if(plugins.enabled)
-      for(final plugin in plugins.installed)
-        plugin.package.manifest.id:(school){
-          final adapter=ScriptAdapter(school:school,plugin:plugin.package,enabled:()=>plugins.enabled&&plugins.byId(plugin.package.manifest.id)?.package.digest==plugin.package.digest,onLog:(level,message)=>plugins.record(plugin.package.manifest.id,level,message))..deadline=deadline;
-          plugins.configurationChanges.addListener(adapter.cancelRequests);
-          adapter.onDispose=()=>plugins.configurationChanges.removeListener(adapter.cancelRequests);
+EduAdapters eduAdaptersOf(EduSchools schools, {DateTime? deadline}) => EduAdapters(
+  schools: schools.profiles,
+  factories: {
+    if (schools.plugins case final plugins?)
+      for (final plugin in plugins.usable)
+        plugin.package.manifest.id: (school) {
+          final id = plugin.package.manifest.id;
+          final adapter = ScriptAdapter(
+            school: school,
+            plugin: plugin.package,
+            enabled: () {
+              final installed = plugins.byId(id);
+              if (!plugins.isAvailable(plugin) || installed?.source != plugin.source) return false;
+              return !plugin.unreviewed || installed?.package.digest == plugin.package.digest;
+            },
+            requiresConsent: (interactiveLogin) =>
+                !plugins.consented(plugin) ||
+                interactiveLogin && plugins.distribution?.pending(id) == EduUpdatePending.consent,
+            onLog: (level, message) => plugins.record(id, level, message),
+          )..deadline = deadline;
+          if (plugin.unreviewed) {
+            plugins.configurationChanges.addListener(adapter.cancelRequests);
+            adapter.onDispose = () => plugins.configurationChanges.removeListener(adapter.cancelRequests);
+          }
           return adapter;
         },
-});
+  },
+);
 
 // 中转服务地址来自构建参数 SUPERXD_RELAY；未配置或格式不对时私信与应用更新都不可用，不猜默认地址。
 String? relayBase() {

@@ -45,6 +45,8 @@ void main() {
         '合成学校',
         'https://synthetic.example',
       )).entry!;
+      final notice = schools.plugins!.distribution!.notice(school.profile.adapterId)!;
+      expect((await schools.plugins!.distribution!.agree(notice.id, notice.digest)).ok, true);
       expect(
         (await accounts.login(
           'synthetic',

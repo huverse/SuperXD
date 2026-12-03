@@ -6,6 +6,8 @@ enum NetworkService {
   edu,
   // 教务自动同步（含系统后台任务）。
   eduAuto,
+  // 教务插件目录与下载（仅本机时只允许用户主动下载）。
+  eduPlugins,
   // 应用账号：注册、登录、扫码登录、找回、隔一天核一次账号。
   appAccount,
   // 私信：经中转收发卡片、好友、接管。
@@ -65,7 +67,7 @@ class OnlineNetworkPolicy implements NetworkPolicy {
 // 界面、提示、隐私政策与文档一起改，规则与修订号都不变；代码里的名字照旧（online 即联网、local 即仅本机），注释里旧的「本地化」就是仅本机。
 enum NetworkMode { online, local }
 
-const localModeDenied = {NetworkService.appAccount, NetworkService.social, NetworkService.challenge, NetworkService.unlock, NetworkService.festival, NetworkService.appHealth};
+const localModeDenied = {NetworkService.appAccount, NetworkService.social, NetworkService.challenge, NetworkService.unlock, NetworkService.festival, NetworkService.appHealth, NetworkService.eduPlugins};
 
 bool networkModeAllows(NetworkMode mode, NetworkService service) => mode == NetworkMode.online || !localModeDenied.contains(service);
 

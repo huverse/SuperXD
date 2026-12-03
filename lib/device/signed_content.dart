@@ -20,7 +20,8 @@ enum SignedContent {
   release('SXD1-release\n'),
   notes('SXD1-notes\n'),
   rollout('SXD1-rollout\n'),
-  cinema('SXD1-cinema\n');
+  cinema('SXD1-cinema\n'),
+  eduPlugin('SXD1-eduplugin\n');
 
   const SignedContent(this.domain);
   final String domain;
@@ -38,12 +39,14 @@ class TrustedSigningKey {
 // 内置的受信公钥，私钥都不在仓库里：
 // - release：发版清单，私钥在 GitHub release 环境的机密 MANIFEST_SIGNING_KEY；
 // - notes：开发者的话与灰度配置，私钥在 relay 环境的机密 NOTES_SIGNING_KEY；
-// - offline：离线备用，私钥只在维护者本机，三类都受信；线上钥丢失或泄露时用它签一版换钥（步骤见 CONTRIBUTING.md）。
+// - offline：离线备用，私钥只在维护者本机，所有签名内容均受信；线上钥丢失或泄露时用它签一版换钥（步骤见 CONTRIBUTING.md）。
 // 发版与 notes 流水线签完用这张表与客户端的解析代码再验一遍（tool/content_signing.dart），机密里的私钥和这里的公钥对不上就停。
 const trustedSigningKeys = [
   TrustedSigningKey('release-2026-11', 'gCb1CCRvjVPWWDiVmUKY93Y2TGCObCx3Z8BHqd1194E', {SignedContent.release}),
   TrustedSigningKey('notes-2026-11', 'SKpm-cUy-FYmrldyyjRZE-mIdU6Jt4ODG6ULf1XZEwk', {SignedContent.notes, SignedContent.rollout, SignedContent.cinema}),
-  TrustedSigningKey('offline-2026-11', 'tab0o-Uwvm8JQs6WwxnuBKN3fVu4y2txxU-f9eKzs6o', {SignedContent.release, SignedContent.notes, SignedContent.rollout, SignedContent.cinema}),
+  // [人工决策-2026-12-03 20:46:23] 教务插件由独立钥匙或离线备用钥签名。
+  TrustedSigningKey('eduplugin-2026-12', 'qR6Smg7_bq8cVuDt39L0izPDaWLI85SqozVkxP3tk0g', {SignedContent.eduPlugin}),
+  TrustedSigningKey('offline-2026-11', 'tab0o-Uwvm8JQs6WwxnuBKN3fVu4y2txxU-f9eKzs6o', {SignedContent.release, SignedContent.notes, SignedContent.rollout, SignedContent.cinema, SignedContent.eduPlugin}),
 ];
 
 // 一个信封最多几个签名（换钥时新旧两把各签一份，留余量）；中转按同一上限校验（server/src/modules/app_release/app_release.dto.ts）。

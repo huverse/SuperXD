@@ -14,10 +14,10 @@ void main() {
   late TestSigning signing;
   setUpAll(() async => signing = await TestSigning.create());
 
-  test('内置的受信公钥：三把、编号不重复、都是 32 字节；两类内容各有线上钥，离线备用钥两类都能签', () {
-    expect(trustedSigningKeys, hasLength(3));
-    expect({for (final key in trustedSigningKeys) key.keyId}, hasLength(3));
-    expect({for (final key in trustedSigningKeys) key.publicKey}, hasLength(3));
+  test('内置的受信公钥：四把、编号不重复、都是 32 字节；两类内容各有线上钥，离线备用钥两类都能签', () {
+    expect(trustedSigningKeys, hasLength(4));
+    expect({for (final key in trustedSigningKeys) key.keyId}, hasLength(4));
+    expect({for (final key in trustedSigningKeys) key.publicKey}, hasLength(4));
     for (final key in trustedSigningKeys) {
       expect(keyIdPattern.hasMatch(key.keyId), isTrue, reason: key.keyId);
       expect(tryDecodeBase64UrlNoPad(key.publicKey), hasLength(32), reason: key.keyId);
@@ -26,7 +26,8 @@ void main() {
     expect(contentsOf('release-'), {SignedContent.release});
     // 灰度配置与电影院的片源规则包由开发者的话那把钥与离线备用钥签（人工决策见 lib/domain/rollout.dart 与 lib/device/signed_content.dart），发版钥签不了。
     expect(contentsOf('notes-'), {SignedContent.notes, SignedContent.rollout, SignedContent.cinema});
-    expect(contentsOf('offline-'), {SignedContent.release, SignedContent.notes, SignedContent.rollout, SignedContent.cinema});
+    expect(contentsOf('eduplugin-'), {SignedContent.eduPlugin});
+    expect(contentsOf('offline-'), SignedContent.values.toSet());
   });
 
   test('签名原文带域前缀：同一份载荷签成开发者的话，不能当更新清单用', () async {

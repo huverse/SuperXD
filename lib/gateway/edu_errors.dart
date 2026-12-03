@@ -12,6 +12,7 @@ String eduGatewayCode(EduFailure failure) => switch (failure) {
   EduFailure.notAvailable => GatewayCode.serverUnavailable,
   EduFailure.unsupported => GatewayCode.adapterUnsupported,
   EduFailure.unavailable => GatewayCode.adapterUnavailable,
+  EduFailure.consentRequired => GatewayCode.adapterConsentRequired,
   EduFailure.failed => GatewayCode.adapterFailed,
   EduFailure.passwordWrongCount => GatewayCode.passwordWrongCount,
   EduFailure.smsRequired => GatewayCode.smsRequired,

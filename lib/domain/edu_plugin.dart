@@ -5,6 +5,8 @@ import 'package:superxd/domain/account.dart';
 import 'package:superxd/domain/edu_adapter.dart';
 import 'package:superxd/domain/school_profile.dart';
 
+part 'edu_catalog.dart';
+
 // [人工决策-2026-12-02 22:56:37] 用户确认的插件 SPDX 许可白名单；公开契约 v1。
 const eduPluginLicenses = {
   'GPL-3.0-only',

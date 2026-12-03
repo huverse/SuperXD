@@ -18,6 +18,7 @@ class ScriptAdapter implements EduAdapter {
     required this.plugin,
     http.Client? client,
     this.enabled,
+    this.requiresConsent,
     this.onLog,
     this.onMeasured,
   }) {
@@ -32,6 +33,7 @@ class ScriptAdapter implements EduAdapter {
   final SchoolProfile school;
   final EduPluginPackage plugin;
   final bool Function()? enabled;
+  final bool Function(bool login)? requiresConsent;
   final void Function(String level, String message)? onLog;
   final void Function(String method, ScriptRunResult result)? onMeasured;
   final _cookies = ScriptCookies();
@@ -42,6 +44,7 @@ class ScriptAdapter implements EduAdapter {
   void Function()? onDispose;
   var _disposed = false;
   bool requiresLogin = false;
+  bool automaticLogin = false;
   var _captcha = false;
   int _epoch = 0;
   DateTime? deadline;
@@ -132,6 +135,12 @@ class ScriptAdapter implements EduAdapter {
   Future<Object?> _call(String method, Map<String, Object?> input) async {
     if (_disposed || (enabled != null && !enabled!())) {
       throw const EduAdapterException(EduFailure.unavailable, '此账号的教务适配不可用');
+    }
+    if (requiresConsent?.call(!automaticLogin && (method == 'login' || method == 'refreshCaptcha')) == true) {
+      if (automaticLogin || (method != 'login' && method != 'refreshCaptcha')) {
+        throw const EduAdapterException(EduFailure.unavailable, '此版本尚未获得授权');
+      }
+      throw const EduAdapterException(EduFailure.consentRequired, '请先确认教务插件的授权说明');
     }
     if (requiresLogin &&
         method != 'login' &&
