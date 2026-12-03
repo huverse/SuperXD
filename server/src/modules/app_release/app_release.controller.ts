@@ -3,13 +3,14 @@ import { ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
 
 import { AppReleaseService } from 'src/modules/app_release/app_release.service';
+import { EduDistributionService } from 'src/modules/app_release/edu_distribution.service';
 import * as dtos from 'src/modules/app_release/app_release.dto';
 
 // 应用内检查更新与下载安装包，免签名（客户端未开私信也要能更新）。
 @ApiTags('app')
 @Controller('v1/app')
 export class AppReleaseController {
-  constructor(private readonly releases: AppReleaseService) {}
+  constructor(private readonly releases: AppReleaseService, private readonly edu: EduDistributionService) {}
 
   @Get('releases/:channel')
   latest(@Param() param: dtos.AppReleaseParamDto, @Query() query: dtos.AppReleaseQueryDto, @Ip() ip: string): Promise<dtos.AppReleaseDto> {
@@ -39,6 +40,16 @@ export class AppReleaseController {
   @Get('cinema')
   cinema(@Ip() ip: string): Promise<dtos.CinemaRulesDto> {
     return this.releases.cinema(ip);
+  }
+
+  @Get('edu/catalog')
+  getEduCatalogApi(@Ip() ip: string, @Res() response: Response): Promise<void> {
+    return this.edu.catalog(ip, response);
+  }
+
+  @Get('edu/plugins/:file')
+  getEduPluginApi(@Param() param: dtos.EduPluginParamDto, @Ip() ip: string, @Res() response: Response): Promise<void> {
+    return this.edu.send(ip, param.file, response);
   }
 
   @Get('files/:name')

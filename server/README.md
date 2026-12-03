@@ -108,6 +108,11 @@
 - GET /v1/app/passes 免签名、不带标识，返回清单；GET /v1/passes（应用账号签名）返回 {held: [{id, until}], serverTime}：还没到期的券；POST /v1/passes/<编号>/buy：清单里没有回 409 PASS_UNAVAILABLE，花积分（先扣快过期的）与续期同一事务，到期时刻 = max(现在, 原到期) + 天数，积分不够回 409 POINTS_SHORT；返回同 GET。
 - 从清单拿掉一项就是不再收这项（谁都能用），已买的不退也不用退；account_pass 一个账号一种一行，随账号删除与「删除游乐场与积分」一起删，到期满 30 天由每小时一次的清理任务删除（按到期时刻的索引，抢锁、每轮最多 20 批、每批 1000 行）。
 
+# 教务插件目录与下载
+
+- 发布目录下的 edu/catalog.json 是原始签名信封。GET /v1/app/edu/catalog 返回相同字节，支持 ETag 与 If-None-Match。服务端校验文件大小和信封外形，客户端验签。
+- edu/plugins/ 存目录引用的 .sxdedu 文件。GET /v1/app/edu/plugins/:file 支持 Range 与条件请求。先放好包，再原子替换目录，即刻生效。两个接口免身份验证，各按来源限流；文件缺失返回 RELEASE_NOT_FOUND。上限见 src/common/relay_limits.ts。
+
 # 上限与保留（src/common/relay_limits.ts）
 
 - 好友每设备 500；单条密文 256KB；每设备待取 1000 条，超出返回 MAILBOX_FULL。

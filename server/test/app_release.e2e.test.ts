@@ -431,3 +431,62 @@ describe('电影院片源规则包', () => {
     expect(response.body.code).toBe('RATE_LIMITED');
   });
 });
+
+describe('教务插件目录与下载', () => {
+  const catalog = '/v1/app/edu/catalog';
+  const plugin = '/v1/app/edu/plugins/sample-1.sxdedu';
+  beforeEach(async () => {
+    await mkdir(join(dir(), 'edu/plugins'), { recursive: true });
+  });
+
+  it('目录原样返回，条件请求给 304，同大小替换立即生效', async () => {
+    const path = join(dir(), 'edu/catalog.json');
+    const raw = JSON.stringify(envelope('one'), null, 2) + '\n';
+    await writeFile(path, raw);
+    const first = await request(server).get(catalog).expect(200);
+    expect(first.text).toBe(raw);
+    const tag = first.headers.etag;
+    expect(tag).toBeTruthy();
+    await request(server).get(catalog).set('If-None-Match', tag).expect(304);
+    await writeFile(path, JSON.stringify(envelope('two'), null, 2) + '\n');
+    const changed = await request(server).get(catalog).set('If-None-Match', tag).expect(200);
+    expect(changed.headers.etag).not.toBe(tag);
+  });
+
+  it('目录和插件都报告文件缺失，目录校验信封外形与文件上限', async () => {
+    for (const url of [catalog, plugin]) {
+      const response = await request(server).get(url);
+      expect(response.body.code).toBe('RELEASE_NOT_FOUND');
+      expect(response.status).toBe(404);
+    }
+    for (const raw of ['null', '[]', '{}', '{"signed":"abc","signatures":[]}', ' '.repeat(2 * 1024 * 1024)]) {
+      await writeFile(join(dir(), 'edu/catalog.json'), raw);
+      await request(server).get(catalog).expect(500);
+    }
+  });
+
+  it('下载整包、Range 和条件请求，拒绝超大包与白名单以外的名字', async () => {
+    const path = join(dir(), 'edu/plugins/sample-1.sxdedu');
+    await writeFile(path, apkBytes);
+    const first = await request(server).get(plugin).expect(200);
+    expect(first.body).toEqual(apkBytes);
+    const partial = await request(server).get(plugin).set('Range', 'bytes=32-63').expect(206);
+    expect(partial.body).toEqual(apkBytes.subarray(32, 64));
+    await request(server).get(plugin).set('If-None-Match', first.headers.etag).expect(304);
+    for (const name of ['.hidden.sxdedu', 'Modern.sxdedu', 'catalog.json', '..%2Fsample.sxdedu']) {
+      await request(server).get('/v1/app/edu/plugins/' + name).expect(400);
+    }
+    await writeFile(path, Buffer.alloc(1024 * 1024 + 1));
+    await request(server).get(plugin).expect(500);
+  });
+
+  it('分别按来源限流', async () => {
+    pinClock();
+    for (const [url, scope] of [[catalog, 'edu_catalog'], [plugin, 'edu_plugin']]) {
+      await request(server).get(url);
+      await fillRate(scope, 100000);
+      const response = await request(server).get(url).expect(429);
+      expect(response.body.code).toBe('RATE_LIMITED');
+    }
+  });
+});
