@@ -5,7 +5,7 @@
 # 文件职责
 
 - script_adapter.dart：脚本实现 EduAdapter，会话快照、能力检查、错误映射与方法调用。
-- script_data.dart：脚本协议结果逐类校验，只接收明确空结果与有效数据，学期 id 对应本机键。
+- script_data.dart：脚本协议结果逐类校验，只接收明确空结果与有效数据，学期 id 对应本机键；成绩的 termId 用于归属核对，termName 用于展示。
 
 - script_runtime.dart：worker 复用但每方法新引擎、监督墙钟、取消与原生进程共享弃置计数；HTTP 在持有适配的 isolate 执行，同步能力在 worker 执行。
 - script_bootstrap.dart：脚本入口、能力检查与动态执行加固，宿主桥留在闭包内。

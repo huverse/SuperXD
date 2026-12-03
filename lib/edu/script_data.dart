@@ -243,7 +243,6 @@ EduGradePage scriptGradePage(Object? value, String field) {
     'name',
     'className',
   });
-  scriptText(header['termName'], '$field.header.termName', max: 2000);
   final courses = <GradeCourse>[];
   for (var i = 0; i < raw.length; i++) {
     final at = '$field.courses[$i]';
@@ -318,7 +317,8 @@ EduGradePage scriptGradePage(Object? value, String field) {
     courses: courses,
     empty: empty,
     loginId: scriptText(header['loginId'], '$field.header.loginId', max: 2000),
-    termLabel: scriptText(header['termId'], '$field.header.termId', max: 33),
+    termId: scriptText(header['termId'], '$field.header.termId', max: 33),
+    termLabel: scriptText(header['termName'], '$field.header.termName', max: 2000),
     name: scriptText(header['name'], '$field.header.name', max: 2000),
     className: scriptText(
       header['className'],

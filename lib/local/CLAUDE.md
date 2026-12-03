@@ -22,7 +22,7 @@
   - 账号索引的 school_id、adapter_id、adapter_version 记录适配绑定（旧行全空即默认内置学校）；bindingOf 与 saveBinding 只按账号键读写，bindingCountForAdapter 按 account_adapter_binding 索引统计插件占用；bindingCountForSchool 按 account_school_binding 索引统计包含非活动账号的学校占用，activate 可在激活事务内保存，换绑定不换身份键或业务库文件名。升级按缺列补齐，可重复执行，记录数量随已有账号行封顶。
 - app_database.dart：单个账号的业务库 AppDatabase（版本号见 openDatabase 的 version）。
   - 表：
-    - session：会话与 cookie，只有一行。
+    - session：会话与 cookie，只有一行。同步更新快照或按旧请求清理时，用发起时的学号、快照及保存时刻核对当前行。
     - term：学期、当前学期标记、开学日。
     - schedule_revision：课表版本。
     - schedule_head：每学期的当前版本。

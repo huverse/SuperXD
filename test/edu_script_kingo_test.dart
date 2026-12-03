@@ -225,7 +225,7 @@ void main() {
         nonemptyA.effective.summaries.map(gradeSummaryJson).toList(),
       );
       expect(
-        script.matchesGradeTerm(nonemptyB.effective.termLabel, term),
+        script.matchesGradeTerm(nonemptyB.effective.termId!, term),
         builtin.matchesGradeTerm(nonemptyA.effective.termLabel, term),
       );
       expect(
