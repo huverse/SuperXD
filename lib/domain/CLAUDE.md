@@ -4,6 +4,8 @@
 
 # 文件职责
 
+- edu_plugin.dart：脚本插件清单严格解析、许可名单、版本与网络声明；字段错误携带路径，readCookies 只声明允许读取的 Cookie 名。
+
 - edu_adapter.dart：教务协议端口、能力、会话快照、不透明学期标识与显式空结果；数据只在宿主边界转成页面视图。
 - school_profile.dart：学校配置、账号绑定、内置教务系统信息、来源与表单结果和存储端口；自填校验、固定 id 与上限共用，地址规范化复用 account.dart；SchoolBindingGuard 是登录落库与学校删除共用的互斥端口。
 
@@ -126,3 +128,5 @@
 
 - 命令：grep -rn 人工决策- lib/domain
 - 本目录的标记位于灰度（rollout.dart 文件头，含 11-16 混合判定与本机签名上传两条）、功能开关登记（feature_flags.dart 文件头）、自动同步与三方合并（auto_sync.dart 文件头）、共用请求内核（campus_http.dart 的 CampusHttp）、日志出口、节次展开、单周调整、按课名合并、版本恢复、开发者的话（developer_note.dart 文件头）、打扰时机的安静期（interruption.dart 文件头）、节日（festival.dart 文件头）、娱乐与积分的开关（leisure.dart 文件头）、诊断包上传（diagnostic_upload.dart 文件头）、字体裁剪与字体包（font_pack.dart 文件头）。
+
+- edu_plugin_manifest_test.dart：清单逐字段拒绝、许可白名单、readCookies 与版本规则。
