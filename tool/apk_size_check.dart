@@ -19,7 +19,9 @@ import 'dart:io';
 // 11-30 用户选择内置远处二维码定位与小码增强模型（约 1.05MiB），基数按清除旧 APK 后的完整 profile 包更新。
 // 12-02 教务插件引入自维护 superxd_qjs：同机同口径 main 基线 149,512,009 字节，引擎包 151,020,610 字节，增加 1,508,601 字节；
 // 其中 arm64 libsuperxd_qjs.so 为 1,496,680 字节。两次均从清除旧 APK 的构建状态打包；保留原 1MiB 工具链浮动余量。
-const apkBudgetBytes = 151020610 + apkBudgetSlack;
+// 12-03 教务插件的运行时、宿主与参考插件（GPT 实测 151,872,578 字节，比引擎提交多约 0.85MB），加开发者模式插件页与选本机插件包的 file_selector
+// （又多 180,828 字节）：同机同口径、清除旧 APK 与增量打包缓存后编出 152,053,406 字节，基数改成这个实测值，余量照旧。
+const apkBudgetBytes = 152053406 + apkBudgetSlack;
 const apkBudgetSlack = 1024 * 1024;
 
 void main(List<String> args) {

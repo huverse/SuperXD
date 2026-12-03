@@ -23,6 +23,7 @@ import 'package:superxd/domain/festival.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/page/app_update_dialog.dart';
 import 'package:superxd/page/developer_notes_page.dart';
+import 'package:superxd/page/edu_plugins_page.dart';
 import 'package:superxd/page/developer_page.dart';
 import 'package:superxd/page/nearby_page.dart';
 import 'package:superxd/page/festival/festival_catalog.dart';
@@ -418,6 +419,9 @@ class _AccountAppState extends State<_AccountApp> {
       ),
   };
 
+  // 开发者选项里的「教务插件」从这里取插件编排（page/edu_plugins_page.dart 的 EduPluginsScope），套在导航器外面，推进来的页面都拿得到。
+  Widget _plugins(Widget navigator) => EduPluginsScope(plugins: widget.services.eduPlugins, child: navigator);
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(listenable: Listenable.merge([_display, campusGlassCapped]), builder: (context, _) => MaterialApp.router(
@@ -442,8 +446,8 @@ class _AccountAppState extends State<_AccountApp> {
         followLimit: comfortable,
         child: AnnotatedRegion<SystemUiOverlayStyle>(value: campusSystemOverlay(CampusPalette.of(context)), child: NativeAppearanceSync(child: CampusStatusBarScroll(child: CampusGlassScope.wrap(mode: CampusGlassMode.values.byName(_display.glassMode), capped: campusGlassCapped.value, child: CampusMotion(child: CampusAtmosphere(phase: widget.backgroundPhase, wallpaper: _wallpaper(), overlays: campusOverlayDepth, child: CampusEntryFade(child: LiveClock(child: switch ((widget.services.developer, widget.services.logs)) {
         // 开发者模式下浮在所有页面上的开发者工具按钮（见 page/developer_page.dart 的 DeveloperOverlay）；字号状态记录见 app_diagnostics.dart 的 TextSizeWatch。
-        (final developer?, final logs?) => TextSizeWatch(developer: developer, logs: logs, display: _display, child: DeveloperOverlay(developer: developer, logs: logs, navigator: _router.routerDelegate.navigatorKey, location: () => _router.routerDelegate.currentConfiguration.uri.path, child: child!)),
-        _ => child!,
+        (final developer?, final logs?) => TextSizeWatch(developer: developer, logs: logs, display: _display, child: DeveloperOverlay(developer: developer, logs: logs, navigator: _router.routerDelegate.navigatorKey, location: () => _router.routerDelegate.currentConfiguration.uri.path, child: _plugins(child!))),
+        _ => _plugins(child!),
       })))))))),
       ))))),
     ));

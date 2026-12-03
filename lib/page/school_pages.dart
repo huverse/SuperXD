@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'package:superxd/application/edu_schools.dart';
 import 'package:superxd/domain/school_profile.dart';
+import 'package:superxd/page/edu_plugins_page.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -23,11 +24,16 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 // 自己添加的行尾 ⋯ 里删除，还有账号在用时不删、原样说明原因），最下面「添加学校」推入添加页：选教务系统、学校名称、教务地址，
 // 一句授权说明，底部「添加」，错误在输入框下原地写。地址就是账号身份的来源，加了不能改，要换就删了重加。
 // 选中的学校交回调用方；加好的学校直接当作选中交回。
+// 12-03 起当前所选的对勾只在高对比度下画，插件来的学校多一行「本机插件，未审核」，见 _SchoolRow 上的人工决策。
 Future<EduSchoolEntry?> pickSchool(BuildContext context, EduSchools schools, {String? selected}) =>
     Navigator.of(context).push(CampusPageRoute<EduSchoolEntry>(builder: (_) => SchoolPickerPage(schools: schools, selected: selected)));
 
-// 学校下面那一行：教务系统 · 内置或自己添加 · 自己添加的地址。
-String schoolDetail(EduSchoolEntry entry) => [entry.system.displayName, if (entry.isCustom) ...['自己添加', entry.addressHostPort] else '内置'].join(' · ');
+// 学校下面那一行：教务系统 · 来源（内置、自己添加、插件）· 自己添加的地址。
+String schoolDetail(EduSchoolEntry entry) => [entry.system.displayName, ...switch (entry.source) {
+  SchoolSource.builtin => ['内置'],
+  SchoolSource.custom => ['自己添加', entry.addressHostPort],
+  SchoolSource.plugin => ['插件'],
+}].join(' · ');
 
 class SchoolPickerPage extends StatefulWidget {
   const SchoolPickerPage({super.key, required this.schools, this.selected});
@@ -146,9 +152,17 @@ class _SchoolRow extends StatelessWidget {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         contentPadding: const EdgeInsets.symmetric(horizontal: 12),
         title: Text(entry.profile.name, style: TextStyle(color: selected ? colors.primary : colors.onSurface, fontWeight: selected ? FontWeight.w600 : null)),
-        subtitle: DotSeparatedText(schoolDetail(entry), style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)),
+        subtitle: entry.unreviewed
+          ? Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              DotSeparatedText(schoolDetail(entry), style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)),
+              const SizedBox(height: CampusGap.hairline),
+              unreviewedPluginLine(),
+            ])
+          : DotSeparatedText(schoolDetail(entry), style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)),
         trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-          if (selected) CampusIcon(CampusIcons.check, color: colors.primary),
+          // [人工决策-2026-12-03 17:58:14] 当前所选不再画对勾（用户看效果图时说对勾有点冗余，改 12-02 18:29:56 那条的「加对勾」）：
+          // 浅激活色底加主色加粗已经表明选中，读屏照旧念已选中（ListTile.selected）；高对比度下浅底不够明显才补对勾，同选择标签 CampusGlassChip。
+          if (selected && MediaQuery.highContrastOf(context)) CampusIcon(CampusIcons.check, color: colors.primary),
           if (removing)
             Semantics(label: '正在删除', child: const SizedBox.square(dimension: 48, child: Center(child: CampusLoader(size: 24))))
           else if (manage != null)
@@ -188,6 +202,15 @@ class _SchoolAddPageState extends State<SchoolAddPage> {
     final theme = Theme.of(context);
     return BalancedText(message, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error));
   }
+
+  bool _unreviewed(String adapterId) => widget.schools.plugins?.byId(adapterId)?.unreviewed ?? false;
+
+  // 添加页的说明行：图标对齐第一行文字，文字均衡折行。
+  Widget _note(IconData icon, Color color, String text) => Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+    Padding(padding: const EdgeInsets.only(top: 2), child: CampusIcon(icon, size: 18, color: color)),
+    const SizedBox(width: CampusGap.small),
+    Expanded(child: BalancedText(text, style: TextStyle(fontSize: CampusFontSize.secondary, color: color))),
+  ]);
 
   EduSystemInfo get _info => widget.schools.addableSystems.firstWhere((system) => system.adapterId == _system);
 
@@ -230,7 +253,7 @@ class _SchoolAddPageState extends State<SchoolAddPage> {
               CampusMenuField<String>(
                 label: '教务系统',
                 value: _system,
-                items: [for (final system in systems) CampusMenuItem(value: system.adapterId, label: system.fullName)],
+                items: [for (final system in systems) CampusMenuItem(value: system.adapterId, label: _unreviewed(system.adapterId) ? '${system.fullName}（本机插件）' : system.fullName)],
                 onChanged: _busy ? null : (value) => setState(() => _system = value),
               ),
               SizedBox(height: campusFieldGap(context)),
@@ -250,11 +273,12 @@ class _SchoolAddPageState extends State<SchoolAddPage> {
               ),
               const SizedBox(height: CampusGap.medium),
               // 账号授权说明：登录时学号和密码直接发到这里，地址只能由用户自己确认。
-              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Padding(padding: const EdgeInsets.only(top: 2), child: CampusIcon(CampusIcons.info, size: 18, color: colors.onSurfaceVariant)),
-                const SizedBox(width: CampusGap.small),
-                Expanded(child: BalancedText('学号和密码会直接发到这个地址，请只填学校官方的教务系统。', style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant))),
-              ]),
+              _note(CampusIcons.info, colors.onSurfaceVariant, '学号和密码会直接发到这个地址，请只填学校官方的教务系统。'),
+              // 选的是未审核的本机插件时多一句：插件能拿到学号和密码（人工决策见 edu_plugins_page.dart 文件头）。
+              if (_unreviewed(_system)) ...[
+                const SizedBox(height: CampusGap.small),
+                _note(CampusIcons.warning, colors.attentionText, '这个教务系统来自未审核的本机插件，学号和密码会先交给插件。'),
+              ],
             ])),
           ],
         ))))),
