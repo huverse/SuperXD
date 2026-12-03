@@ -8,6 +8,7 @@ import 'package:superxd/application/edu_plugins.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/edu_plugin.dart';
+import 'package:superxd/domain/school_profile.dart';
 import 'package:superxd/theme/campus_field_table.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -24,7 +25,12 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 // 开发者选项里一张卡进入；列表每行写教务系统与版本，未审核用提醒色加图标；页底「从文件安装」，选文件前先说明本机插件未审核、
 // 登录时能拿到学号和密码（装前不列地址，P4 签名下载时再做「装前列出地址」）；详情页写权限（能连的地址、能读的 cookie）与信息，
 // 自检通过只写「插件本身检查通过 · 没有联网」，不说学校能用；删除单独一组红字，先确认；运行日志只在内存里。
-// 选中学校不再画对勾，见 school_pages.dart 的 _SchoolRow。
+// 选中学校不再画对勾，见 school_pages.dart 的 _SchoolRow。12-03 22:47:01 起与签名插件合成一页，见下一条。
+// [人工决策-2026-12-03 22:47:01] P4 合成一页「教务插件」（用户看过效果图 mock/p4_row1–4.png 后三项都选推荐，改上一条「只在开发者模式」）：
+// 普通用户看签名发布的插件，分「已安装」「可下载」两组，状态写待同意、待更新、已下架，有待办时「更新」放在文字下面，下载在那一行原地显示进度与取消；
+// 开发者模式再多出本机插件、页底「从文件安装」、详情里的自检与运行日志。入口不放「我的」（那页只留四项，见 section_pages.dart 的 11-19 13:09:34），
+// 放选择学校页底部、教务账号页与开发者选项三处；没装插件、目录里没有、也没开开发者模式时前两处不显示（eduPluginsVisible）。
+// 签名插件下载装好后、登录与换适配遇到没同意的版本、新版本要的权限变多时，都弹同一个授权说明（showEduPluginConsent）。
 
 // 组合根套在 MaterialApp.builder 里：开发者选项从这里取插件编排，不经关于页一层层传。
 class EduPluginsScope extends InheritedWidget {
@@ -63,9 +69,9 @@ Future<PickedPluginFile?> pickPluginFile() async {
 
 TextStyle _secondary(BuildContext context) => TextStyle(fontSize: CampusFontSize.secondary, color: CampusPalette.of(context).onSurfaceVariant);
 
-// 未审核是只读状态：提醒色加图标，不用主色。
-class _Unreviewed extends StatelessWidget {
-  const _Unreviewed(this.text);
+// 未审核、已下架、需要新版应用是只读状态：提醒色加图标，不用主色（教务账号页也用）。
+class EduAttention extends StatelessWidget {
+  const EduAttention(this.text, {super.key});
   final String text;
 
   @override
@@ -80,12 +86,240 @@ class _Unreviewed extends StatelessWidget {
 }
 
 // 学校列表也用：插件来的学校多一行。
-Widget unreviewedPluginLine() => const _Unreviewed('本机插件，未审核');
+Widget unreviewedPluginLine() => const EduAttention('本机插件，未审核');
 
 PreferredSizeWidget _bar(BuildContext context, String title) => AppBar(
   leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
   title: Text(title),
 );
+
+// 分组的组名（选择学校页也用）：次要色小字，读屏是小节标题。
+class EduGroupTitle extends StatelessWidget {
+  const EduGroupTitle(this.text, {super.key});
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+    child: Semantics(header: true, child: Text(text, style: _secondary(context))),
+  );
+}
+
+String eduMegabytes(int bytes) => (bytes / 1048576).toStringAsFixed(1);
+
+List<String> _maintainers(EduPluginManifest manifest) => [
+  for (final item in manifest.json['maintainers'] as List? ?? const []) if (item is Map && item['name'] is String) item['name'] as String,
+];
+
+// 签名发布的写「某某维护 · 已审核」（选择学校页也用）。
+String eduMaintainedLine(List<String> maintainers) => [if (maintainers.isNotEmpty) '${maintainers.join('、')}维护', '已审核'].join(' · ');
+
+// 三处入口（选择学校页、教务账号页、开发者选项）里前两处的显隐：装着签名插件、目录里有插件或开着开发者模式（能从文件装）才有可看的；
+// 本机插件跟着开发者模式，关着时不算。
+bool eduPluginsVisible(EduPlugins? plugins) =>
+    plugins != null && (plugins.enabled || plugins.installed.any((plugin) => !plugin.unreviewed) || (plugins.distribution?.catalog?.current.isNotEmpty ?? false));
+
+// 装着却用不了的原因（只读）：签名插件的这个版本下架了，或要新版应用；本机插件跟着开发者模式（插件页只在开着时列出它们，教务账号页会写）。
+String? eduUnavailableReason(EduPlugins plugins, InstalledEduPlugin plugin) {
+  if (plugins.isAvailable(plugin)) return null;
+  if (plugin.unreviewed) return '开发者模式关着，已停用';
+  return plugin.package.manifest.minAppBuild > (plugins.distribution?.appBuild ?? 0) ? '需要新版应用' : '已下架';
+}
+
+// 原地下载（同界面页的字体包）：进度条加取消，下面一行写收到多少；总量取目录里的大小。
+class EduDownloadProgress extends StatelessWidget {
+  const EduDownloadProgress({super.key, required this.received, required this.total, required this.onCancel});
+  final int received;
+  final int total;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) => Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+    const SizedBox(height: CampusGap.small),
+    Row(children: [
+      Expanded(child: LinearProgressIndicator(value: total > 0 ? (received / total).clamp(0.0, 1.0) : null, borderRadius: BorderRadius.circular(4))),
+      IconButton(tooltip: '取消下载', onPressed: onCancel, icon: const CampusIcon(CampusIcons.close)),
+    ]),
+    Text('正在下载 ${eduMegabytes(received)} / ${eduMegabytes(total)} MB', style: _secondary(context).copyWith(fontFeatures: const [FontFeature.tabularFigures()])),
+  ]);
+}
+
+// 能连的地址写给人看（12-03 审查 R4：原样写出协议、端口与来源里的路径，不只写主机名）：$school 是所选学校的教务地址，
+// 路径前缀 / 是这个地址下的全部路径；宿主的放行规则见 edu/script_http.dart（来源的路径与前缀都要满足）。
+String _originLabel(String origin) => origin == r'$school' ? '所选学校的教务地址' : origin;
+
+String _pathLabel(String prefix) => prefix == '/' ? '这个地址下的全部路径' : '只限 $prefix 开头的路径';
+
+String _networkDetail(EduPluginNetwork network) => [
+  _pathLabel(network.pathPrefix),
+  (network.methods.toList()..sort()).join('、'),
+  [for (final purpose in ['auth', 'query']) if (network.purposes.contains(purpose)) purpose == 'auth' ? '登录' : '查询'].join('、'),
+].join(' · ');
+
+// 新版本比已同意的多要了什么：「多连 1 个地址」「多读 1 个 cookie」。
+String _addedLabel(EduPluginScope added) => [
+  if (added.addresses.isNotEmpty) '多连 ${added.addresses.length} 个地址',
+  if (added.cookies.isNotEmpty) '多读 ${added.cookies.length} 个 cookie',
+].join('、');
+
+// 自己点了取消的下载不再弹窗（编排按取消的时机回「下载已取消」或「包：下载已取消」）；别的失败原样写编排给的原因。
+Future<void> showEduPluginFailure(BuildContext context, EduPluginAction result) async {
+  if (result.ok || (result.error?.endsWith('下载已取消') ?? false) || !context.mounted) return;
+  await showCampusNotice(context, result.error!);
+}
+
+// 授权说明（规范第 13 节第 3 条与 14.4）：签名与本机插件第一次用、新版本要的权限变多时，先列出能连的地址（原样写协议、端口与路径）
+// 与能读的 cookie，写明学号和密码会交给插件；同意按这次给人看的 digest 记下（EduDistribution.agree），权限变多的新版本同意时
+// 编排重新下载、核对后才换上。返回同意成了没有，失败原样写编排给的原因。school 是所选学校（插件写 $school 时并列它的地址）；
+// optional 为真（插件中心与详情页点的更新）时写明不同意就继续用旧版；登录时不写这句（不同意这次就登录不了）。
+Future<bool> showEduPluginConsent(BuildContext context, EduPlugins plugins, String id, {SchoolProfile? school, bool optional = false, String? action}) async {
+  final notice = plugins.distribution?.notice(id);
+  if (notice == null) return false;
+  return await showCampusSheet<bool>(
+    context: context,
+    builder: (_) => CampusSheetPanel(child: _ConsentSheet(plugins: plugins, notice: notice, school: school, optional: optional, action: action)),
+  ) ?? false;
+}
+
+class _ConsentSheet extends StatefulWidget {
+  const _ConsentSheet({required this.plugins, required this.notice, required this.school, required this.optional, required this.action});
+  final EduPlugins plugins;
+  final EduPluginNotice notice;
+  final SchoolProfile? school;
+  final bool optional;
+  final String? action;
+
+  @override
+  State<_ConsentSheet> createState() => _ConsentSheetState();
+}
+
+class _ConsentSheetState extends State<_ConsentSheet> {
+  bool _busy = false;
+
+  // 权限变多的新版本同意后要重新下载、核对，要等一会儿：按钮原地转圈，这时不让关。
+  Future<void> _agree() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    final result = await widget.plugins.distribution!.agree(widget.notice.id, widget.notice.digest);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (!result.ok) await showCampusNotice(context, result.error!);
+    if (mounted) Navigator.pop(context, result.ok);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = CampusPalette.of(context);
+    final notice = widget.notice;
+    final installed = widget.plugins.byId(notice.id);
+    final update = installed != null && installed.package.digest != notice.digest;
+    // 新版本（候选）的名字与版本取目录当前那一项：候选的哈希一定是它（目录换了编排就丢掉候选）；第一次用取已装的包。
+    final next = update ? widget.plugins.distribution?.catalog?.current[notice.id] : null;
+    final manifest = installed?.package.manifest;
+    final version = next?.version ?? manifest?.version;
+    final secondary = _secondary(context);
+    final body = TextStyle(fontSize: CampusFontSize.body, color: colors.onSurface);
+    final added = _addedLabel(notice.added);
+    int rank((String, String) address) => address.$1 == r'$school' ? 0 : 1;
+    final addresses = notice.scope.addresses.toList()..sort((a, b) => rank(a) != rank(b) ? rank(a) - rank(b) : '${a.$1} ${a.$2}'.compareTo('${b.$1} ${b.$2}'));
+    final cookies = notice.scope.cookies.toList()..sort();
+    // 地址原样写（协议、端口与路径），单独一行用普通 Text：网址只在 // 后面折，不按「甲 · 乙」均衡折断主机名；
+    // 「新增」写在地址下面一行，不占行尾（占了行尾网址可用的宽度变窄，会在主机名中间折断）。
+    Widget item(IconData icon, String title, List<String> lines, {required bool isNew}) => ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: CampusIcon(icon, color: colors.onSurfaceVariant),
+      title: Text(title),
+      subtitle: lines.isEmpty && !isNew ? null : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        if (isNew) Text('新增', style: TextStyle(fontSize: CampusFontSize.secondary, fontWeight: FontWeight.w600, color: colors.attentionText)),
+        for (final line in lines) Text(line, style: secondary),
+      ]),
+    );
+    return PopScope(
+      canPop: !_busy,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .85),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 12, 12, 20),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Row(children: [
+              Expanded(child: Semantics(header: true, child: Text('授权说明', style: Theme.of(context).textTheme.titleLarge))),
+              IconButton(tooltip: '关闭', onPressed: _busy ? null : () => Navigator.pop(context, false), icon: const CampusIcon(CampusIcons.close)),
+            ]),
+            Flexible(child: ListView(shrinkWrap: true, padding: const EdgeInsets.only(right: 12), children: [
+              Text(next?.name ?? manifest?.name ?? notice.id, style: Theme.of(context).textTheme.titleMedium),
+              const SizedBox(height: CampusGap.tight),
+              if (version != null) DotSeparatedText('${next?.systemName ?? manifest?.systemName ?? ''} · 版本 $version', style: secondary),
+              const SizedBox(height: CampusGap.hairline),
+              if (notice.reviewed) DotSeparatedText(eduMaintainedLine(notice.maintainers), style: secondary) else const EduAttention('本机安装，未审核'),
+              const SizedBox(height: CampusGap.medium),
+              if (update && added.isNotEmpty) ...[
+                Text('新版本要$added。', style: body),
+                if (widget.optional && manifest != null) Text('不同意就继续用 ${manifest.version}。', style: body),
+              ] else
+                BalancedText('登录时，学号和密码会交给这个插件，由它发到下面的地址。', style: body),
+              const SizedBox(height: CampusGap.medium),
+              Text('能连的地址', style: secondary),
+              for (final address in addresses) item(CampusIcons.web, _originLabel(address.$1), [
+                if (address.$1 == r'$school' && widget.school != null) widget.school!.origin,
+                _pathLabel(address.$2),
+              ], isNew: notice.added.addresses.contains(address)),
+              if (cookies.isNotEmpty) ...[
+                const SizedBox(height: CampusGap.small),
+                Text('能读的 cookie', style: secondary),
+                for (final cookie in cookies) item(CampusIcons.key, cookie, const [], isNew: notice.added.cookies.contains(cookie)),
+              ],
+            ])),
+            const SizedBox(height: CampusGap.medium),
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: FilledButton(
+                style: campusProminent,
+                onPressed: _busy ? null : () => unawaited(_agree()),
+                child: CampusBusyContent(busy: _busy, label: widget.action ?? (update ? '同意并更新' : '同意并继续'), busyLabel: update ? '正在更新' : '正在保存', icon: const CampusIcon(CampusIcons.check)),
+              ),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+
+// 更新一个插件（插件中心的「更新」与详情页共用）：待同意的先看授权说明，同意了编排重新下载、核对后换上；待更新（主版本变了）的先下载，
+// 权限没变多直接换上，变多了编排记成候选、接着问。换上主版本不同的新版后，用它的账号要重新登录（P3 的绑定规则）。
+Future<void> updateEduPlugin(BuildContext context, EduPlugins plugins, String id) async {
+  final distribution = plugins.distribution!;
+  final before = plugins.byId(id)?.package.manifest.version;
+  if (distribution.pending(id) == EduUpdatePending.update) {
+    final result = await distribution.install(id);
+    if (!context.mounted) return;
+    if (!result.ok) return showEduPluginFailure(context, result);
+    if (result.plugin == null && !await showEduPluginConsent(context, plugins, id, optional: true)) return;
+  } else if (!await showEduPluginConsent(context, plugins, id, optional: true)) {
+    return;
+  }
+  final after = plugins.byId(id)?.package.manifest.version;
+  if (!context.mounted || before == null || after == null || after.compareTo(before) <= 0) return;
+  showCampusToast(context, after.major == before.major ? '已更新到 $after' : '已更新到 $after，需要重新登录');
+}
+
+// 回滚到上一版（插件详情与教务账号页共用，规范 14.4）：两份对调，现在这一版留在手机上、能再换回来；主版本不同时照绑定规则要重新登录，先写明。
+Future<void> rollbackEduPlugin(BuildContext context, EduPlugins plugins, String id) async {
+  final distribution = plugins.distribution!;
+  final current = plugins.byId(id)?.package.manifest.version;
+  final previous = distribution.previousVersion(id);
+  if (current == null || previous == null) return;
+  final confirmed = await showCampusConfirm(context, title: '回滚到 $previous？', action: '回滚',
+    message: previous.major == current.major ? '$current 留在手机上，可以再换回来。' : '换回后要重新登录；$current 留在手机上，可以再换回来。');
+  if (!confirmed || !context.mounted) return;
+  final result = await showCampusWaiting(context, label: '正在回滚', operation: () => distribution.rollback(id));
+  if (!context.mounted) return;
+  if (result.plugin case final plugin?) {
+    showCampusToast(context, '已换回 ${plugin.package.manifest.version}');
+  } else {
+    await showCampusNotice(context, result.error ?? '插件操作未完成，请检查插件后重试');
+  }
+}
 
 class EduPluginsPage extends StatefulWidget {
   const EduPluginsPage({super.key, required this.plugins, this.pickFile = pickPluginFile});
@@ -98,10 +332,33 @@ class EduPluginsPage extends StatefulWidget {
 
 class _EduPluginsPageState extends State<EduPluginsPage> {
   bool _installing = false;
+  // 这一页打开期间每个插件第一次出现在哪一组（真为「可下载」）：下载装好时那一行原地变样，不跳到「已安装」（同选择学校页）。
+  final _downloadGroup = <String, bool>{};
+
+  @override
+  void initState() {
+    super.initState();
+    // 打开时距上次超过一小时就检查目录（间隔由编排判断）；等这一帧建好再发，「开始检查」的通知不落在构建期间。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(widget.plugins.distribution?.refresh(fromPage: true));
+    });
+  }
 
   Future<void> _open(String id) async {
     final removed = await Navigator.push<bool>(context, CampusPageRoute(builder: (_) => EduPluginDetailPage(plugins: widget.plugins, id: id)));
-    if (removed == true && mounted) showCampusToast(context, '已删除');
+    if (removed != true || !mounted) return;
+    // 删掉的签名插件回到「可下载」末尾（在详情页删的，不算原地变化）。
+    setState(() => _downloadGroup.remove(id));
+    showCampusToast(context, '已删除');
+  }
+
+  Future<void> _download(String id) async {
+    final result = await widget.plugins.distribution!.install(id);
+    if (!mounted) return;
+    final plugin = result.plugin;
+    if (plugin == null) return showEduPluginFailure(context, result);
+    // 装好先列出它要连的地址（上面 17:58:14 那条留给 P4 的「装前列出地址」）：不同意也留着，用它登录前还会再问。
+    if (!widget.plugins.consented(plugin)) await showEduPluginConsent(context, widget.plugins, id, action: '同意');
   }
 
   Future<void> _install() async {
@@ -144,36 +401,65 @@ class _EduPluginsPageState extends State<EduPluginsPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    final colors = CampusPalette.of(context);
+  Widget build(BuildContext context) => ListenableBuilder(listenable: widget.plugins.changes, builder: (context, _) {
+    final plugins = widget.plugins;
+    final distribution = plugins.distribution;
+    final developer = plugins.enabled;
+    final catalog = distribution?.catalog;
+    for (final plugin in plugins.installed) {
+      if (!plugin.unreviewed || developer) _downloadGroup.putIfAbsent(plugin.package.manifest.id, () => false);
+    }
+    for (final item in distribution?.discoverable ?? const <EduCatalogPlugin>[]) {
+      _downloadGroup.putIfAbsent(item.id, () => true);
+    }
+    // 每一行画什么：装着的画已装的（本机插件只在开发者模式下），没装而目录里有的画可下载的。
+    final installedRows = <Object>[], downloadRows = <Object>[];
+    for (final MapEntry(key: id, value: download) in _downloadGroup.entries) {
+      final row = switch (plugins.byId(id)) {
+        final installed? => !installed.unreviewed || developer ? installed : null,
+        null => catalog?.current[id],
+      };
+      if (row != null) (download ? downloadRows : installedRows).add(row);
+    }
+    final groups = [('已安装', installedRows), ('可下载', downloadRows)].where((group) => group.$2.isNotEmpty).toList();
+    // 页底没有「从文件安装」时列表画到屏幕底，末尾留出手势条（campusScrollPadding 的同一件事）。
+    final inset = developer ? 0.0 : MediaQuery.paddingOf(context).bottom;
+    // 插件最多两百来个（目录 200、签名 20、本机 10），按需建：下载进度每来一块只重建看得见的几行。
+    Widget card(List<Object> rows) => CampusSliverCard(sliver: SliverList.builder(itemCount: rows.length, itemBuilder: (_, index) => CampusCardRow(
+      first: index == 0,
+      last: index == rows.length - 1,
+      child: switch (rows[index]) {
+        final InstalledEduPlugin plugin => _InstalledRow(
+          key: ValueKey(plugin.package.manifest.id),
+          plugins: plugins,
+          plugin: plugin,
+          onTap: () => unawaited(_open(plugin.package.manifest.id)),
+          onUpdate: () => unawaited(updateEduPlugin(context, plugins, plugin.package.manifest.id)),
+        ),
+        final EduCatalogPlugin item => _CatalogRow(key: ValueKey(item.id), distribution: distribution!, item: item, onDownload: () => unawaited(_download(item.id))),
+        _ => const SizedBox.shrink(),
+      },
+    )));
+    final list = CampusScrollFade(child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: CustomScrollView(slivers: [
+      SliverPadding(
+        padding: EdgeInsets.fromLTRB(CampusGap.large, CampusGap.large, CampusGap.large, CampusGap.large + inset),
+        sliver: SliverMainAxisGroup(slivers: [
+          if (groups.isEmpty) SliverToBoxAdapter(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8), child: Text('还没有教务插件', style: _secondary(context)))),
+          for (final (index, (title, rows)) in groups.indexed) ...[
+            if (index > 0) const SliverToBoxAdapter(child: SizedBox(height: CampusGap.large)),
+            // 只有一组时不写组名：行里的状态与按钮已经说明了。
+            if (groups.length > 1) SliverToBoxAdapter(child: EduGroupTitle(title)),
+            card(rows),
+          ],
+          if (distribution != null) SliverToBoxAdapter(child: _CatalogStatus(distribution: distribution, developer: developer)),
+        ]),
+      ),
+    ]))));
+    if (!developer) return Scaffold(appBar: _bar(context, '教务插件'), body: list);
     return Scaffold(
       appBar: _bar(context, '教务插件'),
       body: Column(children: [
-        Expanded(child: CampusScrollFade(child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: ListenableBuilder(
-          listenable: widget.plugins.changes,
-          builder: (context, _) {
-            final installed = widget.plugins.installed;
-            return ListView(padding: const EdgeInsets.all(16), children: [
-              if (installed.isEmpty)
-                Padding(padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8), child: Text('还没有本机插件', style: _secondary(context)))
-              else
-                CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
-                  for (final plugin in installed) ListTile(
-                    key: ValueKey(plugin.package.manifest.id),
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 20),
-                    leading: CampusIcon(CampusIcons.puzzle, color: colors.primary),
-                    title: Text(plugin.package.manifest.name),
-                    subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      DotSeparatedText('${plugin.package.manifest.systemName} · ${plugin.package.manifest.version}', style: _secondary(context)),
-                      if (plugin.unreviewed) ...[const SizedBox(height: CampusGap.hairline), const _Unreviewed('未审核')],
-                    ]),
-                    trailing: const CampusIcon(CampusIcons.next),
-                    onTap: () => unawaited(_open(plugin.package.manifest.id)),
-                  ),
-                ])),
-            ]);
-          },
-        ))))),
+        Expanded(child: list),
         CampusToastAnchor(child: SafeArea(top: false, child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
           child: SizedBox(width: double.infinity, child: FilledButton(
@@ -184,18 +470,104 @@ class _EduPluginsPageState extends State<EduPluginsPage> {
         ))),
       ]),
     );
+  });
+}
+
+// 已装的一行：教务系统与版本；签名的写维护者与审核，本机的写未审核；用不了写原因；有新版本写待同意或待更新、下面给「更新」，下载中原地显示进度。
+class _InstalledRow extends StatelessWidget {
+  const _InstalledRow({super.key, required this.plugins, required this.plugin, required this.onTap, required this.onUpdate});
+  final EduPlugins plugins;
+  final InstalledEduPlugin plugin;
+  final VoidCallback onTap;
+  final VoidCallback onUpdate;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = CampusPalette.of(context);
+    final secondary = _secondary(context);
+    final manifest = plugin.package.manifest;
+    final distribution = plugins.distribution;
+    final pending = distribution?.pending(manifest.id);
+    final next = distribution?.catalog?.current[manifest.id];
+    final received = distribution?.received(manifest.id);
+    final reason = eduUnavailableReason(plugins, plugin);
+    return ListTile(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+      leading: CampusIcon(CampusIcons.puzzle, color: colors.primary),
+      title: Text(manifest.name),
+      subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        DotSeparatedText('${manifest.systemName} · ${manifest.version}', style: secondary),
+        const SizedBox(height: CampusGap.hairline),
+        if (plugin.unreviewed) const EduAttention('本机安装，未审核') else DotSeparatedText(eduMaintainedLine(_maintainers(manifest)), style: secondary),
+        if (reason != null) ...[const SizedBox(height: CampusGap.hairline), EduAttention(reason)],
+        if (pending != null && next != null) ...[
+          const SizedBox(height: CampusGap.hairline),
+          DotSeparatedText('新版本 ${next.version} · ${pending == EduUpdatePending.consent ? '待同意' : '待更新'}', style: secondary),
+        ],
+        if (received != null && next != null)
+          EduDownloadProgress(received: received, total: next.size, onCancel: () => distribution!.cancel(manifest.id))
+        else if (pending != null) ...[
+          // 有待办时操作放在文字下面（同字体包的「重试」），不和文字抢一行的宽度。
+          const SizedBox(height: CampusGap.small),
+          Align(alignment: AlignmentDirectional.centerStart, child: FilledButton.icon(onPressed: onUpdate, icon: const CampusIcon(CampusIcons.sync), label: const Text('更新'))),
+        ],
+      ]),
+      trailing: const CampusIcon(CampusIcons.next),
+      onTap: onTap,
+    );
   }
 }
 
-// 能连的地址写给人看（12-03 审查 R4：原样写出协议、端口与来源里的路径，不只写主机名）：$school 是所选学校的教务地址，
-// 路径前缀 / 是这个地址下的全部路径；宿主的放行规则见 edu/script_http.dart（来源的路径与前缀都要满足）。
-String _originLabel(String origin) => origin == r'$school' ? '所选学校的教务地址' : origin;
+// 目录里还没装的一行：教务系统与大小、维护者与审核；点了或点下载按钮就在这一行原地下载；要新版应用的点不了。
+class _CatalogRow extends StatelessWidget {
+  const _CatalogRow({super.key, required this.distribution, required this.item, required this.onDownload});
+  final EduDistribution distribution;
+  final EduCatalogPlugin item;
+  final VoidCallback onDownload;
 
-String _networkDetail(EduPluginNetwork network) => [
-  network.pathPrefix == '/' ? '这个地址下的全部路径' : '只限 ${network.pathPrefix} 开头的路径',
-  (network.methods.toList()..sort()).join('、'),
-  [for (final purpose in ['auth', 'query']) if (network.purposes.contains(purpose)) purpose == 'auth' ? '登录' : '查询'].join('、'),
-].join(' · ');
+  @override
+  Widget build(BuildContext context) {
+    final colors = CampusPalette.of(context);
+    final secondary = _secondary(context);
+    final received = distribution.received(item.id);
+    final compatible = item.compatible(distribution.appBuild);
+    final ready = received == null && compatible;
+    return ListTile(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+      leading: CampusIcon(CampusIcons.puzzle, color: compatible ? colors.primary : colors.onSurfaceVariant),
+      title: Text(item.name, style: compatible ? null : TextStyle(color: colors.onSurfaceVariant)),
+      subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        DotSeparatedText('${item.systemName} · ${eduMegabytes(item.size)} MB', style: secondary),
+        const SizedBox(height: CampusGap.hairline),
+        DotSeparatedText(eduMaintainedLine(item.maintainers), style: secondary),
+        if (!compatible) ...[const SizedBox(height: CampusGap.hairline), const EduAttention('需要新版应用')],
+        if (received != null) EduDownloadProgress(received: received, total: item.size, onCancel: () => distribution.cancel(item.id)),
+      ]),
+      trailing: ready ? IconButton(tooltip: '下载', onPressed: onDownload, icon: CampusIcon(CampusIcons.download, color: colors.primary)) : null,
+      onTap: ready ? onDownload : null,
+    );
+  }
+}
+
+// 目录状态（只读的一行小字）：正在检查、上次检查的时刻；没检查成写一句，原因只在开发者模式下写（读取失败照旧用上次验过签的目录）。
+class _CatalogStatus extends StatelessWidget {
+  const _CatalogStatus({required this.distribution, required this.developer});
+  final EduDistribution distribution;
+  final bool developer;
+
+  @override
+  Widget build(BuildContext context) {
+    final secondary = _secondary(context);
+    final last = distribution.lastRefresh;
+    final error = distribution.refreshError;
+    final lines = [
+      if (distribution.refreshing) Text('正在检查插件目录', style: secondary) else if (last != null) Text('${formatCampusRelative(last.toIso8601String())} 检查过插件目录', style: secondary),
+      if (!distribution.refreshing && error != null) ...[const EduAttention('没能检查插件目录'), if (developer) BalancedText(error, style: secondary)],
+    ];
+    if (lines.isEmpty) return const SizedBox.shrink();
+    return Padding(padding: const EdgeInsets.fromLTRB(4, CampusGap.medium, 4, 0), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: lines));
+  }
+}
 
 class EduPluginDetailPage extends StatefulWidget {
   const EduPluginDetailPage({super.key, required this.plugins, required this.id});
@@ -243,13 +615,23 @@ class _EduPluginDetailPageState extends State<EduPluginDetailPage> {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(listenable: widget.plugins.changes, builder: (context, _) {
-    final plugin = widget.plugins.byId(widget.id);
+    final plugins = widget.plugins;
+    final plugin = plugins.byId(widget.id);
     if (plugin == null) return Scaffold(appBar: _bar(context, '教务插件'));
     final manifest = plugin.package.manifest;
     final colors = CampusPalette.of(context);
+    final secondary = _secondary(context);
+    final distribution = plugins.distribution;
     final description = manifest.json['description'] as String? ?? '';
     final verified = manifest.json['verified'] as String? ?? '';
-    final maintainers = [for (final item in manifest.json['maintainers'] as List? ?? const []) if (item is Map && item['name'] is String) item['name'] as String];
+    final pending = distribution?.pending(widget.id);
+    final next = distribution?.catalog?.current[widget.id];
+    final received = distribution?.received(widget.id);
+    final previous = distribution?.previousVersion(widget.id);
+    final rollbackTo = distribution?.canRollback(widget.id) ?? false ? previous : null;
+    final added = pending == EduUpdatePending.consent ? _addedLabel(distribution?.notice(widget.id)?.added ?? const EduPluginScope({}, {})) : '';
+    final reason = eduUnavailableReason(plugins, plugin);
+    final developer = plugins.enabled;
     final checked = _checked;
     return Scaffold(
       appBar: _bar(context, manifest.name),
@@ -259,10 +641,36 @@ class _EduPluginDetailPageState extends State<EduPluginDetailPage> {
           CampusSurface(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(manifest.name, style: Theme.of(context).textTheme.titleLarge),
             const SizedBox(height: CampusGap.tight),
-            DotSeparatedText('${manifest.systemName} · 版本 ${manifest.version}', style: _secondary(context)),
-            if (plugin.unreviewed) ...[const SizedBox(height: CampusGap.small), const _Unreviewed('本机安装，未审核')],
+            DotSeparatedText('${manifest.systemName} · 版本 ${manifest.version}', style: secondary),
+            if (plugin.unreviewed) ...[const SizedBox(height: CampusGap.small), const EduAttention('本机安装，未审核')],
+            if (reason != null) ...[const SizedBox(height: CampusGap.small), EduAttention(reason)],
             if (description.isNotEmpty) ...[const SizedBox(height: CampusGap.medium), BalancedText(description, style: TextStyle(fontSize: CampusFontSize.body, color: colors.onSurface))],
           ])),
+          // 有新版本：待同意的写多要了什么、点了先看授权说明；待更新（主版本变了）的写换上后要重新登录；下载中原地显示进度。
+          if (next != null && (pending != null || received != null)) ...[
+            const SizedBox(height: CampusGap.large),
+            CampusSurface(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('新版本 ${next.version}', style: Theme.of(context).textTheme.titleMedium),
+              if (pending != null) ...[
+                const SizedBox(height: CampusGap.tight),
+                Text(switch (pending) {
+                  EduUpdatePending.consent => added.isEmpty ? '同意后才换上。' : '要$added，同意后才换上。',
+                  EduUpdatePending.update => '换上后要重新登录。',
+                }, style: secondary),
+              ],
+              if (received != null)
+                EduDownloadProgress(received: received, total: next.size, onCancel: () => distribution!.cancel(widget.id))
+              else ...[
+                const SizedBox(height: CampusGap.medium),
+                FilledButton.icon(
+                  style: campusProminent,
+                  onPressed: () => unawaited(updateEduPlugin(context, plugins, widget.id)),
+                  icon: const CampusIcon(CampusIcons.sync),
+                  label: Text(pending == EduUpdatePending.consent ? '查看并更新' : '更新'),
+                ),
+              ],
+            ])),
+          ],
           const SizedBox(height: CampusGap.large),
           _SectionTitle('权限'),
           CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
@@ -270,47 +678,59 @@ class _EduPluginDetailPageState extends State<EduPluginDetailPage> {
               contentPadding: const EdgeInsets.symmetric(horizontal: 20),
               leading: CampusIcon(CampusIcons.web, color: colors.onSurfaceVariant),
               title: Text(_originLabel(network.origin)),
-              subtitle: DotSeparatedText(_networkDetail(network), style: _secondary(context)),
+              subtitle: DotSeparatedText(_networkDetail(network), style: secondary),
             ),
             if (manifest.readCookies.isNotEmpty) ListTile(
               contentPadding: const EdgeInsets.symmetric(horizontal: 20),
               leading: CampusIcon(CampusIcons.key, color: colors.onSurfaceVariant),
               title: const Text('读取 cookie'),
-              subtitle: Text((manifest.readCookies.toList()..sort()).join('、'), style: _secondary(context)),
+              subtitle: Text((manifest.readCookies.toList()..sort()).join('、'), style: secondary),
             ),
           ])),
           const SizedBox(height: CampusGap.large),
           _SectionTitle('信息'),
           CampusSurface(padding: const EdgeInsets.all(20), child: CampusFieldTable(rows: [
+            ('来源', plugin.unreviewed ? '从文件安装' : '签名发布，已审核'),
+            ('维护者', _maintainers(manifest).join('、')),
             ('许可', manifest.json['license'] as String? ?? ''),
-            ('维护者', maintainers.join('、')),
             ('源代码', manifest.json['repository'] as String? ?? ''),
             ('自带学校', manifest.schools.isNotEmpty ? '${manifest.schools.length} 所' : manifest.customAddress ? '没有，可以自己添加学校' : '没有'),
             ('作者说明', verified),
             ('安装时间', formatCampusRelative(plugin.installedAt.toIso8601String())),
+            ('上一版本', previous?.toString() ?? ''),
             ('插件 ID', manifest.id),
           ])),
-          const SizedBox(height: CampusGap.large),
-          CampusSurface(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Wrap(spacing: 8, runSpacing: 8, children: [
-              OutlinedButton(onPressed: _checking ? null : () => unawaited(_check()), child: CampusBusyContent(busy: _checking, label: '自检', busyLabel: '自检中', icon: const CampusIcon(CampusIcons.check))),
-              OutlinedButton.icon(
-                onPressed: () => unawaited(Navigator.push(context, CampusPageRoute<void>(builder: (_) => EduPluginLogsPage(plugins: widget.plugins, id: widget.id)))),
-                icon: const CampusIcon(CampusIcons.logs),
-                label: const Text('运行日志'),
-              ),
-            ]),
-            if (checked != null) ...[
-              const SizedBox(height: CampusGap.medium),
-              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                CampusIcon(checked.ok ? CampusIcons.success : CampusIcons.warning, size: 18, color: checked.ok ? colors.onSurfaceVariant : colors.danger),
-                const SizedBox(width: CampusGap.small),
-                Expanded(child: checked.ok
-                  ? DotSeparatedText('插件本身检查通过 · 没有联网', style: _secondary(context))
-                  : BalancedText(checked.error ?? '', style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.danger))),
+          // 回滚给所有人；自检与运行日志只在开发者模式下。
+          if (rollbackTo != null || developer) ...[
+            const SizedBox(height: CampusGap.large),
+            CampusSurface(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Wrap(spacing: 8, runSpacing: 8, children: [
+                if (rollbackTo != null) OutlinedButton.icon(
+                  onPressed: () => unawaited(rollbackEduPlugin(context, plugins, widget.id)),
+                  icon: const CampusIcon(CampusIcons.restore),
+                  label: Text('回滚到 $rollbackTo'),
+                ),
+                if (developer) ...[
+                  OutlinedButton(onPressed: _checking ? null : () => unawaited(_check()), child: CampusBusyContent(busy: _checking, label: '自检', busyLabel: '自检中', icon: const CampusIcon(CampusIcons.check))),
+                  OutlinedButton.icon(
+                    onPressed: () => unawaited(Navigator.push(context, CampusPageRoute<void>(builder: (_) => EduPluginLogsPage(plugins: plugins, id: widget.id)))),
+                    icon: const CampusIcon(CampusIcons.logs),
+                    label: const Text('运行日志'),
+                  ),
+                ],
               ]),
-            ],
-          ])),
+              if (checked != null) ...[
+                const SizedBox(height: CampusGap.medium),
+                Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  CampusIcon(checked.ok ? CampusIcons.success : CampusIcons.warning, size: 18, color: checked.ok ? colors.onSurfaceVariant : colors.danger),
+                  const SizedBox(width: CampusGap.small),
+                  Expanded(child: checked.ok
+                    ? DotSeparatedText('插件本身检查通过 · 没有联网', style: secondary)
+                    : BalancedText(checked.error ?? '', style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.danger))),
+                ]),
+              ],
+            ])),
+          ],
           const SizedBox(height: CampusGap.large),
           CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: ListTile(
             // 删除带图标（12-03 审查：可点的一律带图标，同应用账号页的注销）；删除中图标换成转圈。

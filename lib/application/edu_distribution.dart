@@ -345,6 +345,10 @@ class EduDistribution {
     return previous != null && isAvailable(previous);
   }
 
+  // 界面写「回滚到 x.y.z」用；没有上一版为空。
+  EduPluginVersion? previousVersion(String id) =>
+      _versions[id]?.previous?.package.manifest.version;
+
   Future<EduPluginAction> rollback(String id) =>
       _owner.mutationLock.synchronized(() async {
         try {

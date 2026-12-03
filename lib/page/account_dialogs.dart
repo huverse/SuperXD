@@ -90,16 +90,23 @@ class _LegacyImportGateState extends State<LegacyImportGate> {
 }
 
 // 开启记住账号时要密码：学号就是当前账号，只输密码；返回空表示取消。
-Future<String?> askRememberPassword(BuildContext context) => showCampusDialog<String>(context: context, builder: (context) => const _RememberPasswordDialog());
+Future<String?> askRememberPassword(BuildContext context) => askEduPassword(context, title: '开启记住账号', message: '输入当前账号的教务密码，核对通过后保存在本机安全存储，以后自动登录。', action: '开启');
 
-class _RememberPasswordDialog extends StatefulWidget {
-  const _RememberPasswordDialog();
+// 当前账号再输一次教务密码（开启记住账号、换一个适配）：学号就是当前账号，只输密码；返回空表示取消。
+Future<String?> askEduPassword(BuildContext context, {required String title, required String message, required String action}) =>
+    showCampusDialog<String>(context: context, builder: (context) => _PasswordDialog(title: title, message: message, action: action));
+
+class _PasswordDialog extends StatefulWidget {
+  const _PasswordDialog({required this.title, required this.message, required this.action});
+  final String title;
+  final String message;
+  final String action;
 
   @override
-  State<_RememberPasswordDialog> createState() => _RememberPasswordDialogState();
+  State<_PasswordDialog> createState() => _PasswordDialogState();
 }
 
-class _RememberPasswordDialogState extends State<_RememberPasswordDialog> {
+class _PasswordDialogState extends State<_PasswordDialog> {
   final _password = TextEditingController();
 
   @override
@@ -114,9 +121,9 @@ class _RememberPasswordDialogState extends State<_RememberPasswordDialog> {
 
   @override
   Widget build(BuildContext context) => CampusGlassDialog(
-    title: const Text('开启记住账号'),
+    title: Text(widget.title),
     content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      const Text('输入当前账号的教务密码，核对通过后保存在本机安全存储，以后自动登录。', style: TextStyle(fontSize: 14)),
+      Text(widget.message, style: const TextStyle(fontSize: 14)),
       SizedBox(height: campusFieldGap(context)),
       TextField(
         controller: _password,
@@ -129,7 +136,7 @@ class _RememberPasswordDialogState extends State<_RememberPasswordDialog> {
     ]),
     actions: [
       TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
-      FilledButton(onPressed: _password.text.isEmpty ? null : _submit, child: const Text('开启')),
+      FilledButton(onPressed: _password.text.isEmpty ? null : _submit, child: Text(widget.action)),
     ],
   );
 }
