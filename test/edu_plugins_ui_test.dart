@@ -45,14 +45,28 @@ List<int> _kingo({Map<String, Object?> Function(Map<String, Object?> manifest)? 
     ..add(ArchiveFile.string('index.js', File('edu_plugins/kingo/index.js').readAsStringSync())));
 }
 
-EduPlugins _plugins({int Function()? using, Future<void> Function(EduPluginPackage)? check}) => EduPlugins(
+EduPlugins _plugins({int Function()? using, Future<void> Function(EduPluginPackage)? check, bool Function()? developerMode}) => EduPlugins(
   storage: _Storage(),
   read: (bytes) => readEduPluginPackage(bytes, appBuild: 51),
   checkPackage: check ?? (_) async {},
   bindingCount: (_) async => using?.call() ?? 0,
-  developerMode: () => true,
+  developerMode: developerMode ?? () => true,
   mutationLock: Lock(),
 );
+
+// 审查 R4 用的合成清单：除了所选学校，还写死一个带路径的固定来源（协议、主机与 /dept 都要原样写给用户看）。
+Map<String, Object?> _withPortal(Map<String, Object?> manifest) => manifest..['network'] = [
+  ...manifest['network']! as List,
+  {'origin': 'https://portal.example.test/dept', 'pathPrefix': '/', 'methods': ['POST'], 'purposes': ['auth']},
+];
+
+// 同组合根（app_services.dart）：插件变了学校注册表跟着通知。
+Future<EduSchools> _schools(WidgetTester tester, EduPlugins plugins) async {
+  final schools = EduSchools(memory: _Memory(), builtins: const [builtinKingoSchool], bindingCount: (_) async => 0, plugins: plugins);
+  plugins.addListener(schools.pluginsChanged);
+  await tester.runAsync(schools.load);
+  return schools;
+}
 
 int _discarded = 0;
 PickedPluginFile _file(List<int> bytes, {String name = 'kingo.sxdedu'}) => (name: name, length: bytes.length, read: () async => bytes, discard: () async => _discarded++);
@@ -240,7 +254,74 @@ void main() {
     await tester.tap(find.text('青果教务（Kingo）'));
     await tester.pumpAndSettle();
     await _tap(tester, '青果教务 JS（本机插件）');
-    expect(find.text('这个教务系统来自未审核的本机插件，学号和密码会先交给插件。'), findsOneWidget);
+    expect(find.text('这个教务系统来自未审核的本机插件，学号和密码会先交给插件，再由它发到这个地址。'), findsOneWidget);
+    expect(find.text('学号和密码会直接发到这个地址，请只填学校官方的教务系统。'), findsNothing, reason: '插件的不是直接发');
+  });
+
+  testWidgets('审查 R4：权限原样写出固定来源的协议与路径；添加学校按插件声明写出账号会发到哪些地址', (tester) async {
+    _tall(tester);
+    final plugins = _plugins();
+    await tester.runAsync(plugins.load);
+    final installed = await tester.runAsync(() => plugins.install(_kingo(edit: _withPortal), 'kingo.bin'));
+    expect(installed!.ok, isTrue, reason: '${installed.error}');
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: EduPluginDetailPage(plugins: plugins, id: 'io.github.huverse.kingo')));
+    await tester.pumpAndSettle();
+    expect(find.text('https://portal.example.test/dept'), findsOneWidget);
+    expect(find.text('portal.example.test'), findsNothing);
+    expect(findDotted('这个地址下的全部路径 · POST · 登录'), findsOneWidget);
+    expect(find.text('所选学校的教务地址'), findsOneWidget);
+
+    final schools = await _schools(tester, plugins);
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: SchoolAddPage(schools: schools)));
+    await tester.pumpAndSettle();
+    expect(find.text('学号和密码会直接发到这个地址，请只填学校官方的教务系统。'), findsOneWidget, reason: '内置青果直接发');
+    await tester.tap(find.text('青果教务（Kingo）'));
+    await tester.pumpAndSettle();
+    await _tap(tester, '青果教务 JS（本机插件）');
+    expect(find.text('这个教务系统来自未审核的本机插件，学号和密码会先交给插件，再由它发到这个地址，以及：'), findsOneWidget);
+    expect(find.text('https://portal.example.test/dept'), findsOneWidget);
+    expect(find.text('请只填学校官方的教务系统。'), findsOneWidget);
+  });
+
+  testWidgets('审查 R3：添加学校选着插件时关掉开发者模式或删掉插件，改回内置并提示，接着能填', (tester) async {
+    var developer = true;
+    final plugins = _plugins(developerMode: () => developer);
+    await tester.runAsync(plugins.load);
+    await tester.runAsync(() => plugins.install(_kingo(), 'kingo.sxdedu'));
+    final schools = await _schools(tester, plugins);
+
+    Future<void> pickPlugin() async {
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: SchoolAddPage(schools: schools)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('青果教务（Kingo）'));
+      await tester.pumpAndSettle();
+      await _tap(tester, '青果教务 JS（本机插件）');
+      await tester.enterText(find.widgetWithText(TextField, '学校名称'), '本机测试');
+      await tester.pumpAndSettle();
+    }
+
+    await pickPlugin();
+    developer = false;
+    plugins.developerModeChanged();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('所选的教务插件不能用了，已改回「青果教务（Kingo）」'), findsOneWidget);
+    expect(find.text('青果教务（Kingo）'), findsOneWidget);
+    expect(find.textContaining('本机插件'), findsNothing);
+    await tester.enterText(find.widgetWithText(TextField, '学校名称'), '本机测试学校');
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('本机测试学校'), findsOneWidget, reason: '填过的留着、还能接着填');
+
+    developer = true;
+    plugins.developerModeChanged();
+    await pickPlugin();
+    await tester.runAsync(() => plugins.remove('io.github.huverse.kingo'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('所选的教务插件不能用了，已改回「青果教务（Kingo）」'), findsOneWidget);
+    expect(find.text('青果教务（Kingo）'), findsOneWidget);
   });
 
   // 新页面在 360dp 大字号、宋体加粗体文本与 411dp 标准下不裁字、不剩一行标点、不留孤字（口径同 text_layout_test.dart）。
@@ -256,7 +337,7 @@ void main() {
       final family = font == 'serif' ? fontPacks['serif']!.family : 'Maple Mono NF CN';
       final plugins = _plugins();
       await tester.runAsync(plugins.load);
-      await tester.runAsync(() => plugins.install(_kingo(), 'kingo.sxdedu'));
+      await tester.runAsync(() => plugins.install(_kingo(edit: _withPortal), 'kingo.sxdedu'));
       plugins.record('io.github.huverse.kingo', 'warn', '课表页没有教学班编号，按课程代码合并');
       final schools = EduSchools(memory: _Memory(), builtins: const [builtinKingoSchool], bindingCount: (_) async => 0, plugins: plugins);
       await tester.runAsync(schools.load);

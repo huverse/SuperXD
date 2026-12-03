@@ -187,15 +187,12 @@ class _EduPluginsPageState extends State<EduPluginsPage> {
   }
 }
 
-// 能连的地址写给人看：$school 是所选学校的教务地址，路径 / 是全部路径。
-String _originLabel(String origin) {
-  if (origin == r'$school') return '所选学校的教务地址';
-  final uri = Uri.parse(origin);
-  return '${uri.host}${uri.hasPort ? ':${uri.port}' : ''}';
-}
+// 能连的地址写给人看（12-03 审查 R4：原样写出协议、端口与来源里的路径，不只写主机名）：$school 是所选学校的教务地址，
+// 路径前缀 / 是这个地址下的全部路径；宿主的放行规则见 edu/script_http.dart（来源的路径与前缀都要满足）。
+String _originLabel(String origin) => origin == r'$school' ? '所选学校的教务地址' : origin;
 
 String _networkDetail(EduPluginNetwork network) => [
-  network.pathPrefix == '/' ? '全部路径' : network.pathPrefix,
+  network.pathPrefix == '/' ? '这个地址下的全部路径' : '只限 ${network.pathPrefix} 开头的路径',
   (network.methods.toList()..sort()).join('、'),
   [for (final purpose in ['auth', 'query']) if (network.purposes.contains(purpose)) purpose == 'auth' ? '登录' : '查询'].join('、'),
 ].join(' · ');
@@ -316,9 +313,12 @@ class _EduPluginDetailPageState extends State<EduPluginDetailPage> {
           ])),
           const SizedBox(height: CampusGap.large),
           CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: ListTile(
-            title: Center(child: _removing
-              ? Row(mainAxisSize: MainAxisSize.min, children: [const SizedBox.square(dimension: 20, child: CampusLoader(size: 20)), const SizedBox(width: CampusGap.small), Text('正在删除', style: TextStyle(color: colors.danger))])
-              : Text('删除插件', style: TextStyle(color: colors.danger))),
+            // 删除带图标（12-03 审查：可点的一律带图标，同应用账号页的注销）；删除中图标换成转圈。
+            title: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+              _removing ? const SizedBox.square(dimension: 20, child: CampusLoader(size: 20)) : CampusIcon(CampusIcons.delete, color: colors.danger),
+              const SizedBox(width: CampusGap.small),
+              Text(_removing ? '正在删除' : '删除插件', style: TextStyle(color: colors.danger)),
+            ]),
             onTap: _removing ? null : () => unawaited(_remove(manifest.name)),
           )),
         ],

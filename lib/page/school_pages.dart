@@ -190,10 +190,26 @@ class _SchoolAddPageState extends State<SchoolAddPage> {
   bool _busy = false;
 
   @override
+  void initState() {
+    super.initState();
+    widget.schools.changes.addListener(_systemsChanged);
+  }
+
+  @override
   void dispose() {
+    widget.schools.changes.removeListener(_systemsChanged);
     _name.dispose();
     _address.dispose();
     super.dispose();
+  }
+
+  // 选着的教务系统没了（12-03 审查 R3：在这页开着时经悬浮工具关掉开发者模式、或删掉了这个插件）：改回第一个并说一声，已填的名称与地址留着。
+  void _systemsChanged() {
+    if (!mounted) return;
+    final systems = widget.schools.addableSystems;
+    if (systems.any((system) => system.adapterId == _system)) return;
+    setState(() => _system = systems.first.adapterId);
+    showCampusToast(context, '所选的教务插件不能用了，已改回「${systems.first.fullName}」');
   }
 
   // 输入框下的错误写全、均衡折行（同主题默认的错误样式）：窄屏下「…教务地址」不截断，也不剩一个「址」单独成行（12-02 模拟器与排版扫描）。
@@ -205,14 +221,40 @@ class _SchoolAddPageState extends State<SchoolAddPage> {
 
   bool _unreviewed(String adapterId) => widget.schools.plugins?.byId(adapterId)?.unreviewed ?? false;
 
-  // 添加页的说明行：图标对齐第一行文字，文字均衡折行。
-  Widget _note(IconData icon, Color color, String text) => Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+  // 添加页的说明行：图标对齐第一行文字，文字均衡折行；lines 是接在下面的地址，一行一个。
+  Widget _note(IconData icon, Color color, String text, {List<String> lines = const []}) => Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
     Padding(padding: const EdgeInsets.only(top: 2), child: CampusIcon(icon, size: 18, color: color)),
     const SizedBox(width: CampusGap.small),
-    Expanded(child: BalancedText(text, style: TextStyle(fontSize: CampusFontSize.secondary, color: color))),
+    Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      BalancedText(text, style: TextStyle(fontSize: CampusFontSize.secondary, color: color)),
+      for (final line in lines) Padding(padding: const EdgeInsets.only(top: CampusGap.tight), child: Text(line, style: TextStyle(fontSize: CampusFontSize.secondary, color: color))),
+    ])),
   ]);
 
-  EduSystemInfo get _info => widget.schools.addableSystems.firstWhere((system) => system.adapterId == _system);
+  // 账号去向（12-03 审查 R4：按教务系统的来源写）：内置的直接发到填的地址；插件的先交给插件，再由它发到清单声明的地址，
+  // 也就是填的这个地址（清单写了 $school 才算）与插件写死的固定地址，固定地址逐个列出（同插件详情的权限）。
+  List<Widget> _destination(CampusPalette colors) {
+    final id = _info.adapterId;
+    final manifest = widget.schools.plugins?.byId(id)?.package.manifest;
+    if (manifest == null) return [_note(CampusIcons.info, colors.onSurfaceVariant, '学号和密码会直接发到这个地址，请只填学校官方的教务系统。')];
+    final school = manifest.network.any((network) => network.origin == r'$school');
+    final fixed = {for (final network in manifest.network) if (network.origin != r'$school') network.origin}.toList();
+    final where = school ? (fixed.isEmpty ? '这个地址。' : '这个地址，以及：') : '这些地址：';
+    return [
+      // 长文案：插件能拿到学号和密码、会发到哪里，是账号授权说明，不能省。
+      _note(CampusIcons.warning, colors.attentionText, '${_unreviewed(id) ? '这个教务系统来自未审核的本机插件，' : ''}学号和密码会先交给插件，再由它发到$where', lines: fixed),
+      if (school) ...[
+        const SizedBox(height: CampusGap.small),
+        _note(CampusIcons.info, colors.onSurfaceVariant, '请只填学校官方的教务系统。'),
+      ],
+    ];
+  }
+
+  // 选着的系统刚没了、监听还没改回时也不出错：找不到先按第一个画。
+  EduSystemInfo get _info {
+    final systems = widget.schools.addableSystems;
+    return systems.firstWhere((system) => system.adapterId == _system, orElse: () => systems.first);
+  }
 
   Future<void> _submit() async {
     if (_busy) return;
@@ -252,7 +294,7 @@ class _SchoolAddPageState extends State<SchoolAddPage> {
             CampusSurface(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               CampusMenuField<String>(
                 label: '教务系统',
-                value: _system,
+                value: _info.adapterId,
                 items: [for (final system in systems) CampusMenuItem(value: system.adapterId, label: _unreviewed(system.adapterId) ? '${system.fullName}（本机插件）' : system.fullName)],
                 onChanged: _busy ? null : (value) => setState(() => _system = value),
               ),
@@ -272,13 +314,8 @@ class _SchoolAddPageState extends State<SchoolAddPage> {
                 decoration: InputDecoration(labelText: '教务地址', hintText: _info.addressExample, error: _fieldError(context, _errors['address'])),
               ),
               const SizedBox(height: CampusGap.medium),
-              // 账号授权说明：登录时学号和密码直接发到这里，地址只能由用户自己确认。
-              _note(CampusIcons.info, colors.onSurfaceVariant, '学号和密码会直接发到这个地址，请只填学校官方的教务系统。'),
-              // 选的是未审核的本机插件时多一句：插件能拿到学号和密码（人工决策见 edu_plugins_page.dart 文件头）。
-              if (_unreviewed(_system)) ...[
-                const SizedBox(height: CampusGap.small),
-                _note(CampusIcons.warning, colors.attentionText, '这个教务系统来自未审核的本机插件，学号和密码会先交给插件。'),
-              ],
+              // 账号授权说明：学号和密码发到哪里，地址只能由用户自己确认；插件的写明先交给插件（人工决策见 edu_plugins_page.dart 文件头）。
+              ..._destination(colors),
             ])),
           ],
         ))))),
