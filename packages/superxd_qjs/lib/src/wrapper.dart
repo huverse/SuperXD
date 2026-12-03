@@ -102,6 +102,7 @@ Pointer<JSValue> _convertDartToJs(
     rej.free();
     final rt = jsGetRuntime(ctx);
     final runtime = runtimeOpaques[rt];
+    if (runtime != null) runtime.pendingHostCalls++;
     void settle(dynamic value, bool failed) {
       if (!identical(runtimeOpaques[rt], runtime)) return;
       try {
@@ -113,6 +114,7 @@ Pointer<JSValue> _convertDartToJs(
           if (!completer.isCompleted) completer.completeError(error);
         }
       } finally {
+        if (runtime != null) runtime.pendingHostCalls--;
         refRes.free();
         refRej.free();
       }

@@ -23,6 +23,8 @@ static void delete_value_cell(JSValue *cell) {
 extern "C"
 {
 
+  DLLEXPORT int32_t jsHasPendingJob(JSRuntime *runtime) { return JS_IsJobPending(runtime); }
+  DLLEXPORT int64_t jsExecutionMicroseconds(JSRuntime *runtime) ;
   DLLEXPORT int64_t jsLiveValueCells() { return value_cells.load(); }
 
   DLLEXPORT JSValue *jsThrow(JSContext *ctx, JSValue *obj)
@@ -54,6 +56,10 @@ extern "C"
       int64_t execution_budget;
       int64_t elapsed;
   };
+
+  DLLEXPORT int64_t jsExecutionMicroseconds(JSRuntime *runtime) {
+    return ((RuntimeOpaque *)JS_GetRuntimeOpaque(runtime))->elapsed;
+  }
 
   JSModuleDef *js_module_loader(
       JSContext *ctx,

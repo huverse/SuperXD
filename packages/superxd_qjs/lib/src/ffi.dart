@@ -223,6 +223,7 @@ class JSRuntimeOpaque {
   final ReceivePort _port;
   int? _dartObjectClassId;
   final List<Completer<dynamic>> pendingPromises = [];
+  int pendingHostCalls = 0;
   JSRuntimeOpaque(this._channel, this._port);
 
   int? get dartObjectClassId => _dartObjectClassId;
@@ -885,3 +886,14 @@ external void jsEndConversion(Pointer<JSRuntime> runtime);
 
 @Native<Int64 Function()>(assetId: _qjsAssetId, symbol: 'jsLiveValueCells')
 external int jsLiveValueCells();
+
+@Native<Int32 Function(Pointer<JSRuntime>)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsHasPendingJob',
+)
+external int jsHasPendingJob(Pointer<JSRuntime> runtime);
+@Native<Int64 Function(Pointer<JSRuntime>)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsExecutionMicroseconds',
+)
+external int jsExecutionMicroseconds(Pointer<JSRuntime> runtime);

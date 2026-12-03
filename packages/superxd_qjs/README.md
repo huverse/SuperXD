@@ -40,7 +40,7 @@ try {
 
 ## 尚待 P3 宿主阶段补齐
 
-getter/Proxy 的转换预算窗口及异常清理已补齐，见 edu_engine_budget_test.dart；构建钩子改为登记具体源码文件，避免只改 C 文件仍用旧库。C 桥宿主回调与属性写入消费的临时 JSValue 单元已补释放，转换缓存改为独立持有引用，见 edu_engine_memory_test.dart；未返回的异步任务收尾仍待补齐。不得仅凭冒烟测试将本包暴露给不受信任脚本。后续每项修复都要有回归测试和内存证据。
+getter/Proxy 的转换预算窗口及异常清理已补齐，见 edu_engine_budget_test.dart；构建钩子改为登记具体源码文件，避免只改 C 文件仍用旧库。C 桥宿主回调与属性写入消费的临时 JSValue 单元已补释放，转换缓存改为独立持有引用，见 edu_engine_memory_test.dart；预算重置现在同时核对原生 job 与未返回给 Dart 的宿主 Future；close 销毁排队任务并忽略迟到回复，见 edu_engine_lifecycle_test.dart。应用宿主仍须每方法销毁运行时并取消在途 I/O。不得仅凭冒烟测试将本包暴露给不受信任脚本。后续每项修复都要有回归测试和内存证据。
 
 BigInt 仍可绕过引擎中断，必须由监督 isolate 按墙钟放弃 worker，且同时最多一个未退出的弃置 worker。isolate 不能即时终止卡住的 C 运算，也不提供操作系统级隔离。原 `IsolateQjs` 不实现这个监督策略。iOS 接入需 CI 构建核实；本机 Linux 构建结果不能代替 iOS 结果。
 

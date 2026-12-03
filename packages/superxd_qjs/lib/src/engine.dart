@@ -206,11 +206,24 @@ class FlutterQjs {
   /// or while the previous operation still has a pending returned Promise.
   void beginCallBudget({Duration? budget}) {
     _ensureEngine();
-    if (runtimeOpaques[_rt]?.pendingPromises.isNotEmpty ?? false) {
+    if (hasPendingTasks) {
       throw StateError('Previous JavaScript operation is still pending');
     }
     jsBeginCallBudget(_rt!, (budget ?? callBudget).inMilliseconds);
   }
+
+  /// Includes jobs and host Futures even when JS discarded the return value.
+  bool get hasPendingTasks {
+    final runtime = _rt;
+    if (runtime == null) return false;
+    final opaque = runtimeOpaques[runtime];
+    return jsHasPendingJob(runtime) != 0 ||
+        (opaque?.pendingHostCalls ?? 0) != 0 ||
+        (opaque?.pendingPromises.isNotEmpty ?? false);
+  }
+
+  Duration get executionTime =>
+      Duration(microseconds: _rt == null ? 0 : jsExecutionMicroseconds(_rt!));
 
   /// Evaluate js script.
   T evaluate<T>(String command, {String? name, int? evalFlags}) {

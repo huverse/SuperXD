@@ -17,3 +17,5 @@
 - edu_engine_budget_test.dart：getter 与 Proxy 转换超时、getter 异常不降为 null；构建钩子按具体源码文件失效缓存。
 
 - edu_engine_memory_test.dart：重复宿主调用的原生临时单元计数、RSS 记录及共享对象引用；计数是诊断 API，不暴露给脚本。
+
+- edu_engine_lifecycle_test.dart：丢弃 Promise/job 与宿主 Future 时禁止预算重置，close 后不执行晚到任务；executionTime 提供累计原生执行耗时。
