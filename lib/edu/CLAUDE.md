@@ -75,6 +75,6 @@
 - 命令：grep -rn 人工决策- lib/edu
 - 本目录的标记位于课表空页判定、多教学班保留、成绩空缓存判定、数据查询配额四处。
 
-- 脚本测试：edu_plugin_manifest_test.dart、edu_plugin_package_test.dart、edu_script_http_test.dart、edu_script_runtime_test.dart、edu_script_host_test.dart、edu_script_adapter_test.dart、edu_script_pacing_test.dart、edu_script_kingo_test.dart、edu_script_limits_test.dart、edu_script_data_test.dart。
+- 脚本测试：edu_plugin_manifest_test.dart、edu_plugin_package_test.dart、edu_script_http_test.dart、edu_script_runtime_test.dart、edu_script_host_test.dart、edu_script_crypto_test.dart、edu_script_adapter_test.dart、edu_script_pacing_test.dart、edu_script_kingo_test.dart、edu_script_limits_test.dart、edu_script_data_test.dart。
 
 - 脚本资源：每运行时堆64MiB、连续2秒、累计5秒、方法前台60秒（后台取剩余时限），每方法32请求/32次HTML/16MiB解析，单响应/桥/结果4MiB。节点句柄按DOM去重、方法结束清理；Cookie和session仅随会话快照，退出清理；开发者日志内存200条/插件。

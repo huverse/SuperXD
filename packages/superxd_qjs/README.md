@@ -20,7 +20,7 @@ P0.5 已包含：
 
 - Dart 包、入口文件、原生资产及动态库改为 `superxd_qjs`，避免与 pub 包混淆；保留原运行时类名 `FlutterQjs`，它不依赖 Flutter。
 - 删除已停用的 Web 扩展源码、私有 HTTP/定时器辅助代码及不可达 console 桥，不带上游 Web 示例工程、过时 Web 测试和 P0.5 探针程序。原试验源码仍在固定来源提交中。
-- 清理类型注解、集合写法和命名等分析问题，未关闭 lint；求值标记名改为 `JSEvalFlag.global` / `module`。vendor C 源码和 C 桥逻辑均保持来源版本。
+- 清理类型注解、集合写法和命名等分析问题，未关闭 lint；求值标记名改为 `JSEvalFlag.global` / `module`。首次导入时 vendor C 源码和 C 桥逻辑均保持来源版本；后续 P3 修改仅在自维护 C 桥，vendor 仍逐字节原样。
 
 ## 最小用法与验证
 
@@ -37,6 +37,14 @@ try {
 ```
 
 包目录：`PUB_HOSTED_URL=https://pub.dev dart pub get`、`dart analyze`、`sha256sum -c QUICKJS_SHA256SUMS`。应用根目录：`PUB_HOSTED_URL=https://pub.dev flutter test test/edu_engine_smoke_test.dart`。单次方法累计预算默认 5 秒，事件批预算不等于 JS 总预算；实际应用必须由可信宿主设置参数及 reset，不交给脚本。
+
+## P3 桥接修补
+
+- getter/Proxy 转换整个范围计入预算，异常不转为 null 成功结果，异常路径释放枚举和返回单元。
+- 宿主返回与属性赋值转移所有权时释放临时 C 单元；用进程级原子计数验证重复调用归零，转换缓存独立保留引用。
+- 原生 job 与未返回给 Dart 的宿主 Future 都阻止预算重置，关闭时不执行残余任务。
+- 原生原子状态保护跨 Flutter 引擎的单活动脚本和最多一个弃置 worker；预算超限后仅实际退出才能释放弃置名额。
+- 普通宿主函数按需处理 this，保留声明 thisVal 的兼容接口；构建钩子逐源码文件登记内容依赖。
 
 ## 运行边界
 
