@@ -25,6 +25,7 @@ Future<ScriptRunResult> run(
   Duration limit = const Duration(seconds: 10),
   ScriptRuntime? runtime,
   http.Client? client,
+  void Function(String level, String message)? log,
 }) async {
   final manifest = parse(sampleManifest());
   final cookies = ScriptCookies();
@@ -46,6 +47,7 @@ Future<ScriptRunResult> run(
       http: host,
       cookies: cookies,
       wallLimit: limit,
+      log: log,
     );
   } finally {
     worker.close();
@@ -58,13 +60,15 @@ void main() {
     final previous = campusLog;
     final enabled = campusDiagnostics;
     final lines = <String>[];
+    final memory = <String>[];
     campusLog = lines.add;
     campusDiagnostics = true;
     try {
       await run(
         source(
-          'await sxd.http.request({url:"/",method:"GET",purpose:"auth"});sxd.log("info","Cookie SECRET https://synthetic.example/path");sxd.log("warn","<html>synthetic page</html>");return 1;',
+          'await sxd.http.request({url:"/",method:"GET",purpose:"auth"});sxd.log("info","memory-only-marker SECRET https://synthetic.example/path");sxd.log("warn","<html>synthetic page</html>");return 1;',
         ),
+        log: (_, message) => memory.add(message),
         client: MockClient(
           (_) async => http.Response(
             'ok',
@@ -82,6 +86,9 @@ void main() {
         ),
         false,
       );
+      expect(memory.first, contains('memory-only-marker'));
+      expect(memory.join(), isNot(contains('SECRET')));
+      expect(lines.join(), isNot(contains('memory-only-marker')));
       expect(lines.any((line) => line.contains('[EduPlugin]')), true);
       lines.clear();
       campusDiagnostics = false;

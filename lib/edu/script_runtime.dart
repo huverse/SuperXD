@@ -197,9 +197,8 @@ class ScriptRuntime {
             ]) {
               if (secret.isNotEmpty) text = text.replaceAll(secret, '[已隐藏]');
             }
-            campusLog(
-              '[EduPlugin] action=script_log level=$level message=$text',
-            );
+            // 诊断出口会写盘。脚本正文只交给开发者页的内存日志。
+            campusLog('[EduPlugin] action=script_log level=$level');
             log?.call(level, text);
           }
         } else if (message['type'] == 'done') {
