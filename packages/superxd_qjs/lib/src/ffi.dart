@@ -882,3 +882,6 @@ external void jsBeginConversion(Pointer<JSRuntime> runtime);
   symbol: 'jsEndConversion',
 )
 external void jsEndConversion(Pointer<JSRuntime> runtime);
+
+@Native<Int64 Function()>(assetId: _qjsAssetId, symbol: 'jsLiveValueCells')
+external int jsLiveValueCells();

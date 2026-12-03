@@ -15,3 +15,5 @@
 - 应用根目录运行 PUB_HOSTED_URL=https://pub.dev flutter test test/edu_engine_smoke_test.dart，另跑两个全局规范测试；CI 分析作业单独分析包并核对哈希，包内改动必须触发 iOS 构建。
 
 - edu_engine_budget_test.dart：getter 与 Proxy 转换超时、getter 异常不降为 null；构建钩子按具体源码文件失效缓存。
+
+- edu_engine_memory_test.dart：重复宿主调用的原生临时单元计数、RSS 记录及共享对象引用；计数是诊断 API，不暴露给脚本。

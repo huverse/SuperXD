@@ -2,31 +2,47 @@
 #include <functional>
 #include <future>
 #include <chrono>
+#include <atomic>
 #include <string.h>
 
 #define JS_BOOL bool
 
+// Counts native wrapper allocations outside the QuickJS heap. The counter is
+// process-wide and atomic because multiple Dart workers can own runtimes.
+static std::atomic<int64_t> value_cells{0};
+static JSValue *new_value_cell(JSValue value) {
+  auto cell = new JSValue(value);
+  ++value_cells;
+  return cell;
+}
+static void delete_value_cell(JSValue *cell) {
+  --value_cells;
+  delete cell;
+}
+
 extern "C"
 {
 
+  DLLEXPORT int64_t jsLiveValueCells() { return value_cells.load(); }
+
   DLLEXPORT JSValue *jsThrow(JSContext *ctx, JSValue *obj)
   {
-    return new JSValue(JS_Throw(ctx, JS_DupValue(ctx, *obj)));
+    return new_value_cell(JS_Throw(ctx, JS_DupValue(ctx, *obj)));
   }
 
   DLLEXPORT JSValue *jsEXCEPTION()
   {
-    return new JSValue(JS_EXCEPTION);
+    return new_value_cell(JS_EXCEPTION);
   }
 
   DLLEXPORT JSValue *jsUNDEFINED()
   {
-    return new JSValue(JS_UNDEFINED);
+    return new_value_cell(JS_UNDEFINED);
   }
 
   DLLEXPORT JSValue *jsNULL()
   {
-    return new JSValue(JS_NULL);
+    return new_value_cell(JS_NULL);
   }
 
   struct RuntimeOpaque {
@@ -64,7 +80,10 @@ extern "C"
     data[1] = &argc;
     data[2] = argv;
     data[3] = func_data;
-    return *(JSValue *)opaque->channel(ctx, JSChannelType_METHON, data);
+    JSValue *cell = (JSValue *)opaque->channel(ctx, JSChannelType_METHON, data);
+    JSValue result = *cell;
+    delete_value_cell(cell); // QuickJS now owns the value, not its wrapper cell.
+    return result;
   }
 
   void js_promise_rejection_tracker(JSContext *ctx, JSValueConst promise,
@@ -155,7 +174,7 @@ extern "C"
 
   DLLEXPORT JSValue *jsNewObjectClass(JSContext *ctx, uint32_t QJSClassId, void *opaque)
   {
-    auto jsobj = new JSValue(JS_NewObjectClass(ctx, QJSClassId));
+    auto jsobj = new_value_cell(JS_NewObjectClass(ctx, QJSClassId));
     if (JS_IsException(*jsobj))
       return jsobj;
     JS_SetOpaque(*jsobj, opaque);
@@ -183,12 +202,12 @@ extern "C"
 
   DLLEXPORT JSValue *jsNewCFunction(JSContext *ctx, JSValue *funcData)
   {
-    return new JSValue(JS_NewCFunctionData(ctx, js_channel, 0, 0, 1, funcData));
+    return new_value_cell(JS_NewCFunctionData(ctx, js_channel, 0, 0, 1, funcData));
   }
 
   DLLEXPORT JSValue *jsGetGlobalObject(JSContext *ctx)
   {
-    return new JSValue(JS_GetGlobalObject(ctx));
+    return new_value_cell(JS_GetGlobalObject(ctx));
   }
 
   DLLEXPORT JSContext *jsNewContext(JSRuntime *rt)
@@ -228,7 +247,7 @@ extern "C"
   {
     JSRuntime *rt = JS_GetRuntime(ctx);
     js_begin_call(rt);
-    JSValue *ret = new JSValue(JS_Eval(ctx, input, input_len, filename, eval_flags));
+    JSValue *ret = new_value_cell(JS_Eval(ctx, input, input_len, filename, eval_flags));
     js_end_call(rt);
     return ret;
   }
@@ -250,61 +269,61 @@ extern "C"
 
   DLLEXPORT JSValue *jsNewBool(JSContext *ctx, int32_t val)
   {
-    return new JSValue(JS_NewBool(ctx, val));
+    return new_value_cell(JS_NewBool(ctx, val));
   }
 
   DLLEXPORT JSValue *jsNewInt64(JSContext *ctx, int64_t val)
   {
-    return new JSValue(JS_NewInt64(ctx, val));
+    return new_value_cell(JS_NewInt64(ctx, val));
   }
 
   DLLEXPORT JSValue *jsNewFloat64(JSContext *ctx, double val)
   {
-    return new JSValue(JS_NewFloat64(ctx, val));
+    return new_value_cell(JS_NewFloat64(ctx, val));
   }
 
   DLLEXPORT JSValue *jsNewString(JSContext *ctx, const char *str)
   {
-    return new JSValue(JS_NewString(ctx, str));
+    return new_value_cell(JS_NewString(ctx, str));
   }
 
   DLLEXPORT JSValue *jsNewArrayBufferCopy(JSContext *ctx, const uint8_t *buf, size_t len)
   {
-    return new JSValue(JS_NewArrayBufferCopy(ctx, buf, len));
+    return new_value_cell(JS_NewArrayBufferCopy(ctx, buf, len));
   }
 
   DLLEXPORT JSValue *jsNewArray(JSContext *ctx)
   {
-    return new JSValue(JS_NewArray(ctx));
+    return new_value_cell(JS_NewArray(ctx));
   }
 
   DLLEXPORT JSValue *jsNewObject(JSContext *ctx)
   {
-    return new JSValue(JS_NewObject(ctx));
+    return new_value_cell(JS_NewObject(ctx));
   }
 
   DLLEXPORT void jsFreeValue(JSContext *ctx, JSValue *v, int32_t free)
   {
     JS_FreeValue(ctx, *v);
     if (free)
-      delete v;
+      delete_value_cell(v);
   }
 
   DLLEXPORT void jsFreeValueRT(JSRuntime *rt, JSValue *v, int32_t free)
   {
     JS_FreeValueRT(rt, *v);
     if (free)
-      delete v;
+      delete_value_cell(v);
   }
 
   DLLEXPORT JSValue *jsDupValue(JSContext *ctx, JSValueConst *v)
   {
-    return new JSValue(JS_DupValue(ctx, *v));
+    return new_value_cell(JS_DupValue(ctx, *v));
   }
 
   DLLEXPORT JSValue *jsDupValueRT(JSRuntime *rt, JSValue *v)
   {
-    return new JSValue(JS_DupValueRT(rt, *v));
+    return new_value_cell(JS_DupValueRT(rt, *v));
   }
 
   DLLEXPORT int32_t jsToBool(JSContext *ctx, JSValueConst *val)
@@ -372,19 +391,21 @@ extern "C"
 
   DLLEXPORT JSValue *jsNewError(JSContext *ctx)
   {
-    return new JSValue(JS_NewError(ctx));
+    return new_value_cell(JS_NewError(ctx));
   }
 
   DLLEXPORT JSValue *jsGetProperty(JSContext *ctx, JSValueConst *this_obj,
                                    JSAtom prop)
   {
-    return new JSValue(JS_GetProperty(ctx, *this_obj, prop));
+    return new_value_cell(JS_GetProperty(ctx, *this_obj, prop));
   }
 
   DLLEXPORT int32_t jsDefinePropertyValue(JSContext *ctx, JSValueConst *this_obj,
                                           JSAtom prop, JSValue *val, int32_t flags)
   {
-    return JS_DefinePropertyValue(ctx, *this_obj, prop, *val, flags);
+    int result = JS_DefinePropertyValue(ctx, *this_obj, prop, *val, flags);
+    delete_value_cell(val); // JS_DefinePropertyValue consumes val even on failure.
+    return result;
   }
 
   DLLEXPORT void jsFreeAtom(JSContext *ctx, JSAtom v)
@@ -399,7 +420,7 @@ extern "C"
 
   DLLEXPORT JSValue *jsAtomToValue(JSContext *ctx, JSAtom val)
   {
-    return new JSValue(JS_AtomToValue(ctx, val));
+    return new_value_cell(JS_AtomToValue(ctx, val));
   }
 
   DLLEXPORT int32_t jsGetOwnPropertyNames(JSContext *ctx, JSPropertyEnum **ptab,
@@ -428,7 +449,7 @@ extern "C"
   {
     JSRuntime *rt = JS_GetRuntime(ctx);
     js_begin_call(rt);
-    JSValue *ret = new JSValue(JS_Call(ctx, *func_obj, *this_obj, argc, argv));
+    JSValue *ret = new_value_cell(JS_Call(ctx, *func_obj, *this_obj, argc, argv));
     js_end_call(rt);
     return ret;
   }
@@ -440,7 +461,7 @@ extern "C"
 
   DLLEXPORT JSValue *jsGetException(JSContext *ctx)
   {
-    return new JSValue(JS_GetException(ctx));
+    return new_value_cell(JS_GetException(ctx));
   }
 
   DLLEXPORT int32_t jsExecutePendingJob(JSRuntime *rt)
@@ -454,7 +475,7 @@ extern "C"
 
   DLLEXPORT JSValue *jsNewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs)
   {
-    return new JSValue(JS_NewPromiseCapability(ctx, resolving_funcs));
+    return new_value_cell(JS_NewPromiseCapability(ctx, resolving_funcs));
   }
 
   DLLEXPORT void jsFree(JSContext *ctx, void *ptab)

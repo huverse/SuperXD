@@ -21,15 +21,22 @@ void _definePropertyValue(
 }) {
   final jsAtomVal = _dartToJs(ctx, key, cache: cache);
   final jsAtom = jsValueToAtom(ctx, jsAtomVal);
-  jsDefinePropertyValue(
-    ctx,
-    obj,
-    jsAtom,
-    _dartToJs(ctx, val, cache: cache),
-    JSProp.configurableWritableEnumerable,
-  );
-  jsFreeAtom(ctx, jsAtom);
-  jsFreeValue(ctx, jsAtomVal);
+  try {
+    final result = jsDefinePropertyValue(
+      ctx,
+      obj,
+      jsAtom,
+      _dartToJs(ctx, val, cache: cache),
+      JSProp.configurableWritableEnumerable,
+    );
+    if (result < 0) {
+      throw _parseJSException(ctx) ??
+          JSError('JavaScript property allocation failed');
+    }
+  } finally {
+    jsFreeAtom(ctx, jsAtom);
+    jsFreeValue(ctx, jsAtomVal);
+  }
 }
 
 Pointer<JSValue> _jsGetPropertyValue(
@@ -47,6 +54,22 @@ Pointer<JSValue> _jsGetPropertyValue(
 }
 
 Pointer<JSValue> _dartToJs(
+  Pointer<JSContext> ctx,
+  dynamic value, {
+  Map<dynamic, Pointer<JSValue>>? cache,
+}) {
+  if (cache != null) return _convertDartToJs(ctx, value, cache: cache);
+  final owned = Map<dynamic, Pointer<JSValue>>.identity();
+  try {
+    return _convertDartToJs(ctx, value, cache: owned);
+  } finally {
+    for (final cell in owned.values) {
+      jsFreeValue(ctx, cell);
+    }
+  }
+}
+
+Pointer<JSValue> _convertDartToJs(
   Pointer<JSContext> ctx,
   dynamic val, {
   Map<dynamic, Pointer<JSValue>>? cache,
@@ -119,19 +142,29 @@ Pointer<JSValue> _dartToJs(
   }
   if (val is List) {
     final ret = jsNewArray(ctx);
-    cache[val] = ret;
-    for (int i = 0; i < val.length; ++i) {
-      _definePropertyValue(ctx, ret, i, val[i], cache: cache);
+    cache[val] = jsDupValue(ctx, ret);
+    try {
+      for (int i = 0; i < val.length; ++i) {
+        _definePropertyValue(ctx, ret, i, val[i], cache: cache);
+      }
+      return ret;
+    } catch (_) {
+      jsFreeValue(ctx, ret);
+      rethrow;
     }
-    return ret;
   }
   if (val is Map) {
     final ret = jsNewObject(ctx);
-    cache[val] = ret;
-    for (MapEntry<dynamic, dynamic> entry in val.entries) {
-      _definePropertyValue(ctx, ret, entry.key, entry.value, cache: cache);
+    cache[val] = jsDupValue(ctx, ret);
+    try {
+      for (MapEntry<dynamic, dynamic> entry in val.entries) {
+        _definePropertyValue(ctx, ret, entry.key, entry.value, cache: cache);
+      }
+      return ret;
+    } catch (_) {
+      jsFreeValue(ctx, ret);
+      rethrow;
     }
-    return ret;
   }
   // wrap Function to JSInvokable
   final valWrap = JSInvokable._wrap(val);

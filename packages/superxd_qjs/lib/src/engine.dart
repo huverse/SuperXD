@@ -8,6 +8,9 @@ typedef JsHostPromiseRejectionHandler = void Function(dynamic reason);
 
 /// Quickjs engine for flutter.
 class FlutterQjs {
+  /// Live C bridge JSValue cells, including all runtimes in this process.
+  /// Used for native leak regression checks; not a JavaScript capability.
+  static int get liveNativeValueCells => jsLiveValueCells();
   Pointer<JSRuntime>? _rt;
   Pointer<JSContext>? _ctx;
   bool _closed = false;
