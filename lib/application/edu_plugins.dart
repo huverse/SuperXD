@@ -83,9 +83,7 @@ class EduPlugins extends ChangeNotifier {
   });
   Future<EduPluginAction> install(List<int> bytes, String fileName) async {
     if (!enabled) return const EduPluginAction(error: '请先开启开发者模式');
-    if (!fileName.toLowerCase().endsWith('.sxdedu')) {
-      return const EduPluginAction(error: '请选择 .sxdedu 插件包');
-    }
+    // Android 文件选择器可能按 MIME 类型给缓存副本改名。包格式由 read 校验。
     try {
       final package = read(bytes);
       await checkPackage(package);

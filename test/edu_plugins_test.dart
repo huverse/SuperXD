@@ -95,6 +95,36 @@ void main() {
       await dir.delete(recursive: true);
     }
   });
+  test('系统选择器将合法插件改名为 .bin 时仍可安装，伪装的包被拒绝', () async {
+    final dir = await Directory.systemTemp.createTemp('edu-picked-');
+    final store = await AccountStore.open(directory: '${dir.path}/db');
+    final developer = DeveloperSettings.memory(enabled: true);
+    final schools = await openEduSchools(
+      dir,
+      store,
+      developer: developer,
+      appBuild: 51,
+    );
+    final plugins = schools.plugins!;
+    try {
+      final valid = await plugins.install(bundle(), 'kingo-reference.bin');
+      expect(valid.error, isNull);
+      expect(valid.plugin!.package.manifest.id, 'io.github.synthetic.kingo');
+      for (final name in ['invalid.bin', 'invalid.sxdedu']) {
+        expect(
+          (await plugins.install([1, 2, 3], name)).error,
+          startsWith('包：'),
+        );
+      }
+      expect(plugins.installed, hasLength(1));
+    } finally {
+      schools.dispose();
+      developer.dispose();
+      await store.close();
+      await dir.delete(recursive: true);
+    }
+  });
+
   test('安装与自检、设备文件重启、开发者模式隐藏恢复及删除通知', () async {
     final dir = await Directory.systemTemp.createTemp('edu-plugins-');
     final accounts = await AccountStore.open(directory: '${dir.path}/db');
