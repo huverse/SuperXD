@@ -286,9 +286,15 @@ class ForegroundSync {
       }
       reply.send(true);
       final until = DateTime.fromMillisecondsSinceEpoch(deadline);
+      final gateway = autoSync.gateway;
+      final generation = gateway is AccountGateway ? gateway.generation : null;
+      // 转交前台也遵守后台墙钟：原生脚本或 HTTP 未返回时不等下一同步检查点。
+      final stop = Timer(until.difference(DateTime.now()), () {
+        if (gateway is AccountGateway && gateway.generation == generation) gateway.cancelScriptRequests();
+      });
       unawaited(autoSync.runIfDue(keepGoing: () => DateTime.now().isBefore(until)).catchError((Object error, StackTrace stack) {
         campusLog('[AutoSync] action=forwarded errorType=${error.runtimeType}\n$stack');
-      }).whenComplete(() => reply.send(true)));
+      }).whenComplete(() { stop.cancel(); reply.send(true); }));
     }
   }
 }
