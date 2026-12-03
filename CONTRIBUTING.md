@@ -50,6 +50,13 @@ ORG_GRADLE_PROJECT_superxdSigningProperties=/仓库外的绝对路径/signing.pr
 - 节日（人工决策见lib/domain/festival.dart）：不预制，维护者点名哪个节日就为那一次单独做动画——在lib/page/festival下写场景、在festival_catalog.dart登记一项（编号如spring-2027，发出后不改），先在开发者选项的「节日预览」里逐帧看，再在模拟器上改系统日期走一遍真实触发（打扰时机的安静期、只播一次）；动画要随某个版本发出去，所以要赶在节日前发版。要发红包时，在服务器上用维护命令建同编号的活动、导入奖品（见server/README.md部署第6步），编号写进这一项的campaign。
 - 性能比较使用同设备、同构建模式、同数据与显示设置；真机profile才能作为性能验收。字体保持实际字重、不用假粗体；裁字只按 tool/font_subset.py 的固定字符集做（《通用规范汉字表》加界面符号，用户 2026-11-10 选定），改字符集或换字体后重跑脚本、换掉 assets/fonts 与 font_packs 的文件并同步 lib/domain/font_pack.dart 的登记。
 
+# 教务插件目录的签名与发布
+
+- 教务目录使用独立 Ed25519 私钥，保存在维护者本机的 ~/.local/share/superxd-signing/content_signing_eduplugin.pem。创建时用 umask 077 和 openssl genpkey -algorithm ed25519，已有文件时保留原钥。运行 dart run tool/content_signing.dart public-key <私钥路径> 导出公钥。受信表另含离线备用钥。
+- 工具输入为配置 JSON 和本期在架的插件包目录，格式见 tool/edu_catalog.dart 文件头。publishedAt 由发布者给定，配置学校的首字母可手填，其余用本机 ICU 的 uconv 生成。复现时使用相同版本 ICU。
+- 用 --previous 提供上一份签名目录，首次使用 --first。工具核对版本、包哈希、学校来源与编号、学校保留，生成 catalog.json 与内容寻址的 plugins 目录。--snapshot 可额外导出客户端 assets/edu/catalog.json；首次加入快照时同步登记 Flutter 资源。
+- 发布前运行 dart run tool/content_signing.dart check-edu <目录文件>。经当次授权后，按 tool/edu_publish.sh 文件头设置 RELAY_URL 与 RELAY_TARGET，从公网取上一份、先传包再传目录并核对。这一步会改动中转发布目录。
+
 # 供应链
 
 - 仓库开着密钥扫描与推送保护、Dependabot 告警与安全更新、私密漏洞报告。推送被推送保护拦下时先看是不是真密钥：真的就先在服务方作废、换新，再把它从提交里去掉；确认是误报才在网页上放行。
