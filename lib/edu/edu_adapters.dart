@@ -4,6 +4,7 @@ import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/school_profile.dart';
 import 'package:superxd/edu/builtin_schools.dart';
 import 'package:superxd/edu/kingo_adapter.dart';
+import 'package:superxd/edu/script_adapter.dart';
 
 typedef EduAdapterFactory = EduAdapter Function(SchoolProfile school);
 
@@ -22,7 +23,7 @@ class EduAdapters {
       final custom = factories[selected.adapterId];
       final adapter = custom?.call(selected) ?? (selected.adapterId == 'builtin.kingo' ? KingoAdapter(school: selected) : null);
       if (adapter != null) {
-        if (binding == null || binding.adapterVersion == adapter.version) return adapter;
+        if (binding == null || binding.adapterVersion == adapter.version || adapter is ScriptAdapter) return adapter;
         adapter.dispose();
       }
     }

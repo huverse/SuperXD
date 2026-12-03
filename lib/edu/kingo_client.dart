@@ -23,7 +23,7 @@ const kingoBase = builtinKingoOrigin;
 const kingoUserAgent = builtinKingoUserAgent;
 
 class KingoClient {
-  KingoClient({http.Client? client, SchoolProfile school = builtinKingoSchool, String? base, String? userAgent, this.requestTimeout = const Duration(seconds: 25), this.idleTimeout = const Duration(seconds: 10), int? dataQuota, Duration? dataWindow})
+  KingoClient({http.Client? client, SchoolProfile school = builtinKingoSchool, String? base, String? userAgent, this.requestTimeout = const Duration(seconds: 25), this.idleTimeout = const Duration(seconds: 10), int? dataQuota, Duration? dataWindow, this.elapsed, this.waitForPacing})
       : base = base ?? school.origin,
         userAgent = userAgent ?? school.options['userAgent'] as String? ?? kingoUserAgent,
         bellsSchoolName = school.options['bellsSchoolName'] as String? ?? school.name,
@@ -41,6 +41,8 @@ class KingoClient {
   // 耗时与数据页一样（约 50 毫秒）、给的是同一份成绩 HTML；排队只管课表（与导出回空时退回的那次数据页）。遇 406 照旧停下、不自动重试。
   final int dataQuota;
   final Duration dataWindow;
+  final Duration Function()? elapsed;
+  final Future<void> Function(Duration)? waitForPacing;
   final Stopwatch _clock = Stopwatch()..start();
   final List<Duration> _dataSlots = [];
 
@@ -298,14 +300,14 @@ class KingoClient {
     try {
       if (data) {
         // 按调用先后预约发出时刻，保证任意dataWindow内至多dataQuota次；排队中可被cancelRequests立即打断且不再发出。
-        final now = _clock.elapsed;
+        final now = elapsed?.call() ?? _clock.elapsed;
         _dataSlots.removeWhere((slot) => slot <= now - dataWindow);
         var slot = _dataSlots.isNotEmpty && _dataSlots.last > now ? _dataSlots.last : now;
         if (_dataSlots.length >= dataQuota && _dataSlots[_dataSlots.length - dataQuota] + dataWindow > slot) {
           slot = _dataSlots[_dataSlots.length - dataQuota] + dataWindow;
         }
         _dataSlots.add(slot);
-        if (slot > now) await Future.any([Future<void>.delayed(slot - now), abort.future]);
+        if (slot > now) await Future.any([(waitForPacing ?? Future<void>.delayed)(slot - now), abort.future]);
         if (_disposed || epoch != _requestEpoch) throw http.RequestAbortedException(uri);
       }
       final grades = uri.path.endsWith('/xscj.stuckcj_data.jsp') || uri.path.endsWith('/xscj.stuckcj_data_exp.jsp');
