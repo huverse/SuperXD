@@ -171,6 +171,12 @@ String _addedLabel(EduPluginScope added) => [
   if (added.cookies.isNotEmpty) '多读 ${added.cookies.length} 个 cookie',
 ].join('、');
 
+// 待同意的候选：新版本已下好核过、等用户同意才换上（编排在目录换了版本时丢掉过时的候选），notice 给的摘要和已装的不同就是它。
+EduPluginNotice? eduCandidate(EduPlugins plugins, String id) {
+  final notice = plugins.distribution?.notice(id);
+  return notice != null && notice.digest != plugins.byId(id)?.package.digest ? notice : null;
+}
+
 // 自己点了取消的下载不再弹窗（编排按取消的时机回「下载已取消」或「包：下载已取消」）；别的失败原样写编排给的原因。
 Future<void> showEduPluginFailure(BuildContext context, EduPluginAction result) async {
   if (result.ok || (result.error?.endsWith('下载已取消') ?? false) || !context.mounted) return;
@@ -209,6 +215,9 @@ class _ConsentSheetState extends State<_ConsentSheet> {
   late final bool _update = _installed != null && _installed.package.digest != widget.notice.digest;
   // 新版本（候选）的名字、版本与大小取目录当前那一项：候选的哈希一定是它（目录换了编排就丢掉候选）；第一次用取已装的包。
   late final EduCatalogPlugin? _next = _update ? widget.plugins.distribution?.catalog?.current[widget.notice.id] : null;
+  // 已装的版本没同意过（装好关掉了说明、期间出了新版）：候选的「新增」是对空同意集算的，按第一次用写——写明学号和密码交给插件、
+  // 不逐条标新增，也不写继续用旧版（旧版没同意过，谈不上继续用；外部审查 2.3，12-04）。
+  late final bool _firstUse = _installed == null || !widget.plugins.consented(_installed);
 
   // 权限变多的新版本同意后由编排重新下载、核对：下载中在按钮的位置原地显示进度与取消（12-04 审查 R4），这时不让关弹层；
   // 自己取消的不弹窗、留在这里，按钮恢复成「同意并更新」，旧版与它的上一版照旧可用。
@@ -273,7 +282,7 @@ class _ConsentSheetState extends State<_ConsentSheet> {
                 const EduAttention('本机安装，未审核'),
               ],
               const SizedBox(height: CampusGap.medium),
-              if (update && added.isNotEmpty) ...[
+              if (update && !_firstUse && added.isNotEmpty) ...[
                 Text('新版本要$added。', style: body),
                 if (widget.optional && manifest != null) Text('不同意就继续用 ${manifest.version}。', style: body),
               ] else
@@ -283,11 +292,11 @@ class _ConsentSheetState extends State<_ConsentSheet> {
               for (final address in addresses) item(CampusIcons.web, _originLabel(address.$1), [
                 if (address.$1 == r'$school' && widget.school != null) widget.school!.origin,
                 _pathLabel(address.$2),
-              ], isNew: notice.added.addresses.contains(address)),
+              ], isNew: !_firstUse && notice.added.addresses.contains(address)),
               if (cookies.isNotEmpty) ...[
                 const SizedBox(height: CampusGap.small),
                 Text('能读的 cookie', style: secondary),
-                for (final cookie in cookies) item(CampusIcons.key, cookie, const [], isNew: notice.added.cookies.contains(cookie)),
+                for (final cookie in cookies) item(CampusIcons.key, cookie, const [], isNew: !_firstUse && notice.added.cookies.contains(cookie)),
               ],
             ])),
             const SizedBox(height: CampusGap.medium),
@@ -315,10 +324,12 @@ class _ConsentSheetState extends State<_ConsentSheet> {
 
 // 更新一个插件（插件中心的「更新」与详情页共用）：待同意的先看授权说明，同意了编排重新下载、核对后换上；待更新（主版本变了）的先下载，
 // 权限没变多直接换上，变多了编排记成候选、接着问。换上主版本不同的新版后，用它的账号要重新登录（P3 的绑定规则）。
+// 待更新而后台已下好多要权限的候选时直接问，不先再下一遍（外部审查 2.3，12-04）。
 Future<void> updateEduPlugin(BuildContext context, EduPlugins plugins, String id) async {
   final distribution = plugins.distribution!;
   final before = plugins.byId(id)?.package.manifest.version;
-  if (distribution.pending(id) == EduUpdatePending.update) {
+  final candidate = eduCandidate(plugins, id);
+  if (distribution.pending(id) == EduUpdatePending.update && (candidate == null || candidate.added.isEmpty)) {
     final result = await distribution.install(id);
     if (!context.mounted) return;
     if (!result.ok) return showEduPluginFailure(context, result);
@@ -690,7 +701,8 @@ class _EduPluginDetailPageState extends State<EduPluginDetailPage> {
     final received = distribution?.received(widget.id);
     final previous = distribution?.previousVersion(widget.id);
     final rollbackTo = distribution?.canRollback(widget.id) ?? false ? previous : null;
-    final added = pending == EduUpdatePending.consent ? _addedLabel(distribution?.notice(widget.id)?.added ?? const EduPluginScope({}, {})) : '';
+    // 已装的版本没同意过时，候选的「新增」是对空同意集算的，不写多要了什么（同授权说明的第一次用，外部审查 2.3）。
+    final added = pending == EduUpdatePending.consent && plugins.consented(plugin) ? _addedLabel(distribution?.notice(widget.id)?.added ?? const EduPluginScope({}, {})) : '';
     final reason = eduUnavailableReason(plugins, plugin);
     final developer = plugins.enabled;
     final checked = _checked;
