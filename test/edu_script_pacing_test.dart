@@ -235,4 +235,73 @@ void main() {
       );
     }
   });
+
+  testWidgets('学校含 /jwweb 基础路径时，青果 JS 配额仍按 10 秒 6 次并守段边界', (tester) async {
+    const subSchool = SchoolProfile(
+      id: 'sub',
+      name: '合成子路径学校',
+      adapterId: 'io.github.huverse.kingo',
+      origin: 'https://jw.example.edu/jwweb',
+    );
+    var now = 0;
+    final sent = <String>[];
+    final manifest = sampleManifest()
+      ..['pacing'] = [
+        {
+          'pathPrefixes': [
+            '/wsxk/xkjg.ckdgxsxdkchj_data10319.jsp',
+            '/student/xscj.stuckcj_data.jsp',
+          ],
+          'max': 6,
+          'windowMs': 10000,
+        },
+      ];
+    final host = ScriptHttp(
+      manifest: parse(manifest),
+      school: subSchool,
+      cookies: ScriptCookies(),
+      elapsedMilliseconds: () => now,
+      client: MockClient((r) async {
+        sent.add(r.url.path);
+        return http.Response('ok', 200);
+      }),
+    );
+    addTearDown(host.close);
+    host.beginMethod();
+    for (var i = 0; i < 6; i++) {
+      unawaited(
+        host.request({
+          'url': '/wsxk/xkjg.ckdgxsxdkchj_data10319.jsp',
+          'method': 'GET',
+          'purpose': 'query',
+        }),
+      );
+      await tester.pump();
+    }
+    expect(sent, hasLength(6));
+    var seventhDone = false;
+    unawaited(
+      host
+          .request({
+            'url': '/student/xscj.stuckcj_data.jsp',
+            'method': 'POST',
+            'purpose': 'query',
+          })
+          .then((_) => seventhDone = true),
+    );
+    await tester.pump();
+    expect(seventhDone, isFalse);
+    // 非段边界同前缀名不占配额也不排队。
+    await host.request({
+      'url': '/student/xscj.stuckcj_data.jsp.bak',
+      'method': 'GET',
+      'purpose': 'query',
+    });
+    expect(sent, hasLength(7));
+    expect(seventhDone, isFalse);
+    now = 10000;
+    await tester.pump(const Duration(seconds: 10));
+    expect(seventhDone, isTrue);
+    expect(sent, hasLength(8));
+  });
 }

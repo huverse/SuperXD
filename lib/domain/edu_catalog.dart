@@ -290,7 +290,7 @@ class EduPluginScope {
   EduPluginScope difference(EduPluginScope allowed) => EduPluginScope({
     for (final address in addresses)
       if (!allowed.addresses.any(
-        (a) => a.$1 == address.$1 && address.$2.startsWith(a.$2),
+        (a) => a.$1 == address.$1 && matchesEduPathPrefix(address.$2, a.$2),
       ))
         address,
   }, cookies.difference(allowed.cookies));

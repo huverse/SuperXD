@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pointycastle/export.dart' as castle;
 import 'package:pointycastle/asn1.dart';
+import 'package:superxd/domain/edu_adapter.dart';
 import 'package:superxd/edu/script_host.dart';
 
 void main() {
@@ -136,6 +137,39 @@ void main() {
           ),
         );
       expect(decoder.process(base64Decode(encrypted)), plaintext);
+    }
+  });
+
+  test('RSA 模数位长必须在 512–4096 之间且指数不超过模数位长', () {
+    final host = ScriptHost({});
+    final data = base64Encode(utf8.encode('a'));
+    final mod512 = (BigInt.one << 511) | BigInt.one;
+    final mod256 = (BigInt.one << 255) | BigInt.one;
+    final mod4097 = (BigInt.one << 4096) | BigInt.one;
+    for (final bad in [
+      {
+        'modulusHex': mod256.toRadixString(16),
+        'exponentHex': '10001',
+      },
+      {
+        'modulusHex': mod4097.toRadixString(16),
+        'exponentHex': '10001',
+      },
+      {
+        'modulusHex': mod512.toRadixString(16),
+        'exponentHex': ((BigInt.one << 512) | BigInt.one).toRadixString(16),
+      },
+    ]) {
+      expect(
+        () => host.call('crypto.rsaEncrypt', [bad, data]),
+        throwsA(
+          isA<EduAdapterException>().having(
+            (e) => e.cause,
+            'cause',
+            'SCRIPT_ERROR',
+          ),
+        ),
+      );
     }
   });
 }

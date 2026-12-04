@@ -65,4 +65,52 @@ void main() {
       adapter.dispose();
     }
   });
+
+  test('带 /jwweb 基础路径时，登录跳转的根相对与相对地址都不重复拼基础路径', () async {
+    const subSchool = SchoolProfile(
+      id: 'synthetic.sub',
+      name: '合成学院',
+      adapterId: 'builtin.kingo',
+      origin: 'https://jw.example.edu/jwweb',
+    );
+    for (final redirect in ['/jwweb/frame/homes.action', 'frame/homes.action']) {
+      final seen = <http.Request>[];
+      final adapter = KingoAdapter(
+        school: subSchool,
+        client: KingoClient(
+          school: subSchool,
+          client: MockClient((request) async {
+            seen.add(request);
+            final p = request.url.path;
+            var body = '';
+            if (p == '/jwweb/cas/login.action') body = 'var _ssessionid="S";';
+            if (request.url.queryParameters['method'] == 'getTempDeskey') body = 'a1b2c3d4e5f6a7b8';
+            if (request.url.queryParameters['method'] == 'getTempNowtime') body = '1790000000000';
+            if (p == '/jwweb/cas/logon.action') body = '{"status":"200","result":"$redirect"}';
+            if (p == '/jwweb/frame/home/js/SetMainInfo.jsp') {
+              body = "G_USER_CODE='internal';_currentXn='2026';_currentXq='0';_loginid='A';";
+            }
+            if (p == '/jwweb/public/SchoolTimetable.jsp') {
+              body = '<input id="xn" value="2026"><input id="xq_m" value="0">';
+            }
+            if (p == '/jwweb/frame/droplist/getDropLists.action') {
+              body = '[{"code":"2026-0","name":"2026-2027学年第一学期"}]';
+            }
+            return http.Response(body, 200, headers: {'content-type': 'text/html; charset=utf-8'});
+          }),
+        ),
+      );
+      addTearDown(adapter.dispose);
+      final logged = await adapter.login('A', 'synthetic');
+      expect(logged.loginId, 'A');
+      expect(
+        seen.any((r) => r.url.path == '/jwweb/frame/homes.action'),
+        isTrue,
+        reason: 'redirect=$redirect 应请求 /jwweb/frame/homes.action',
+      );
+      expect(seen.any((r) => r.url.path.contains('/jwweb/jwweb/')), isFalse);
+      final infoReq = seen.firstWhere((r) => r.url.path.endsWith('SetMainInfo.jsp'));
+      expect(infoReq.headers['Referer'], 'https://jw.example.edu/jwweb/frame/homes.action');
+    }
+  });
 }

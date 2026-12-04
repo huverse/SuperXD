@@ -224,4 +224,111 @@ void main() {
     );
     expect(scriptUrlEncode('检索', 'gbk'), '%BC%EC%CB%F7');
   });
+
+  test('合并的 Set-Cookie 在带引号的值里含逗号与等号时不切碎', () {
+    final jar = ScriptCookies();
+    jar.merge(
+      school.origin,
+      'TOKEN="alpha, beta=gamma"; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Path=/, JSESSIONID=REAL_SID; Path=/',
+    );
+    final values = jar.values(school.origin);
+    expect(values['TOKEN'], '"alpha, beta=gamma"');
+    expect(values['JSESSIONID'], 'REAL_SID');
+  });
+
+  test('带 /jwweb 基础路径与无尾斜杠前缀时，相对基础路径并按段边界放行', () async {
+    const subSchool = SchoolProfile(
+      id: 'sub',
+      name: '合成子路径学校',
+      adapterId: 'io.github.synthetic.kingo',
+      origin: 'https://jw.example.edu/jwweb',
+    );
+    final requested = <String>[];
+    final manifest = parse(
+      sampleManifest()
+        ..['network'] = [
+          {
+            'origin': r'$school',
+            'pathPrefix': '/api/',
+            'methods': ['GET'],
+            'purposes': ['query'],
+          },
+          {
+            'origin': r'$school',
+            'pathPrefix': '/auth',
+            'methods': ['POST'],
+            'purposes': ['auth'],
+          },
+          {
+            'origin': 'https://cas.example.edu',
+            'pathPrefix': '/sso/login',
+            'methods': ['GET'],
+            'purposes': ['auth'],
+          },
+        ],
+    );
+    final host = ScriptHttp(
+      manifest: manifest,
+      school: subSchool,
+      cookies: ScriptCookies(),
+      client: MockClient((r) async {
+        requested.add('${r.method} ${r.url}');
+        return http.Response('ok', 200);
+      }),
+    );
+    addTearDown(host.close);
+    host.beginMethod();
+    await host.request({'url': '/api/x', 'method': 'GET', 'purpose': 'query'});
+    await host.request({
+      'url': 'https://jw.example.edu/jwweb/api/y',
+      'method': 'GET',
+      'purpose': 'query',
+    });
+    await host.request({'url': '/auth', 'method': 'POST', 'purpose': 'auth'});
+    await host.request({
+      'url': '/auth/token',
+      'method': 'POST',
+      'purpose': 'auth',
+    });
+    await host.request({
+      'url': 'https://cas.example.edu/sso/login',
+      'method': 'GET',
+      'purpose': 'auth',
+    });
+    await host.request({
+      'url': 'https://cas.example.edu/sso/login/next',
+      'method': 'GET',
+      'purpose': 'auth',
+    });
+    for (final denied in [
+      ('GET', 'https://jw.example.edu/api/x', 'query'),
+      ('GET', '/api', 'query'),
+      ('POST', '/authorize', 'auth'),
+      ('GET', 'https://cas.example.edu/sso/login2', 'auth'),
+    ]) {
+      await expectLater(
+        host.request({
+          'url': denied.$2,
+          'method': denied.$1,
+          'purpose': denied.$3,
+        }),
+        throwsA(
+          isA<EduAdapterException>().having(
+            (e) => e.cause,
+            'cause',
+            'SCRIPT_ERROR',
+          ),
+        ),
+        reason: '必须拒绝 ${denied.$1} ${denied.$2}',
+      );
+    }
+    expect(requested, [
+      'GET https://jw.example.edu/jwweb/api/x',
+      'GET https://jw.example.edu/jwweb/api/y',
+      'POST https://jw.example.edu/jwweb/auth',
+      'POST https://jw.example.edu/jwweb/auth/token',
+      'GET https://cas.example.edu/sso/login',
+      'GET https://cas.example.edu/sso/login/next',
+    ]);
+  });
 }
