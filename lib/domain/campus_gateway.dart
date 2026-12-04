@@ -286,3 +286,8 @@ abstract interface class SyncLedgerPort {
 }
 
 abstract class CampusGateway implements CampusSessionPort, CampusTermPort, SchedulePort, GradesPort, BellsPort, SyncLedgerPort {}
+
+// 一轮同步中所有教务请求共用开始时的适配版本。
+abstract interface class EduSyncLease {
+  Future<T> withSyncAdapter<T>(Future<T> Function() run);
+}

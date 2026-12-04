@@ -65,8 +65,8 @@ class _DeveloperPageState extends State<DeveloperPage> {
   });
 
   Future<void> _turnOff() async {
-    // 装了本机教务插件时一并说明会停用（插件页的人工决策见 edu_plugins_page.dart 文件头）。
-    final plugins = EduPluginsScope.of(context)?.installed.isNotEmpty ?? false;
+    // 装了本机教务插件时一并说明会停用（插件页的人工决策见 edu_plugins_page.dart 文件头；签名发布的不跟开发者模式）。
+    final plugins = EduPluginsScope.of(context)?.installed.any((plugin) => plugin.unreviewed) ?? false;
     final agreed = await showCampusConfirm(context, title: '关闭开发者模式', message: plugins ? '删除开发者模式日志，错误记录保留；本机教务插件会停用' : '删除开发者模式日志，错误记录保留', action: '关闭', destructive: true);
     if (!agreed || !mounted) return;
     await widget.developer.setEnabled(false);
@@ -230,7 +230,7 @@ class _DeveloperPageState extends State<DeveloperPage> {
                 contentPadding: const EdgeInsets.symmetric(horizontal: 20),
                 leading: CampusIcon(CampusIcons.puzzle, color: colors.primary),
                 title: const Text('教务插件'),
-                subtitle: Text(plugins.installed.isEmpty ? '从文件安装本机插件' : '本机安装 ${plugins.installed.length} 个', style: secondary),
+                subtitle: Text(switch (plugins.installed.where((plugin) => plugin.unreviewed).length) { 0 => '从文件安装本机插件', final count => '本机安装 $count 个' }, style: secondary),
                 trailing: const CampusIcon(CampusIcons.next),
                 onTap: () => unawaited(Navigator.push(context, CampusPageRoute<void>(builder: (_) => EduPluginsPage(plugins: plugins)))),
               ))),

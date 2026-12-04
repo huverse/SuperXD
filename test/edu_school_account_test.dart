@@ -23,6 +23,7 @@ const _term = TermRef(xn: '2026', xq: '0', label: '合成学期');
 
 void main() {
   setUpAll(() {
+    TestWidgetsFlutterBinding.ensureInitialized();
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
   });

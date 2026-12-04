@@ -1,3 +1,4 @@
+import 'package:superxd/application/edu_plugins.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -120,6 +121,11 @@ void watchAppHealth(AppHealth health, AppHooks hooks) {
   hooks.onResume('AppHealth', health.markActive, agreedOnly: false);
   hooks.afterAgreed('AppHealth', health.reportDue, service: NetworkService.appHealth);
   hooks.onResume('AppHealthReport', health.reportDue, service: NetworkService.appHealth);
+}
+
+void watchEduDistribution(EduDistribution distribution,AppHooks hooks) {
+  hooks.afterAgreed('EduPlugins',()=>distribution.refresh(),service:NetworkService.eduPlugins);
+  hooks.onResume('EduPlugins',()=>distribution.refresh(),service:NetworkService.eduPlugins);
 }
 
 void watchRollouts(Rollouts rollouts, AppHooks hooks) {

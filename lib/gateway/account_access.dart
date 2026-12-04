@@ -23,6 +23,8 @@ abstract class AccountAccess extends ChangeNotifier implements CampusGateway {
   @override
   Future<GatewayResult<List<SyncRecord>>> readSyncRecords() async => GatewayResult(ok: true, data: const [], source: 'local', fetchedAt: DateTime.now().toUtc().toIso8601String());
   Future<GatewayResult<LoginView>> loginRemembered(String account, String password, {required bool remember, String? schoolId}) => login(account, password, schoolId: schoolId);
+  Future<GatewayResult<LoginView>> changeAdapter(String schoolId,String password,{required int expectedGeneration}) async =>
+      const GatewayResult(ok:false,source:'local',fetchedAt:'',error:GatewayError(code:GatewayCode.adapterUnavailable,message:'此账号的教务适配不可用'));
   Future<bool> isRemembered() async => false;
   // 已登录时用密码核对一次（要验证码时经 submitLoginCaptcha 接着交）后开启记住账号，不切换当前会话。
   Future<GatewayResult<LoginView>> rememberWithPassword(String password) async => const GatewayResult(

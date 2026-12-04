@@ -108,7 +108,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('从文件安装本机插件'), findsOneWidget, reason: '没装插件时入口写怎么装');
     await _tap(tester, '教务插件');
-    expect(find.text('还没有本机插件'), findsOneWidget);
+    expect(find.text('还没有教务插件'), findsOneWidget);
 
     // 换成可注入选文件的页面（入口默认用系统的选文件）；先清掉旧导航器里推进来的那页。
     await tester.pumpWidget(const SizedBox());
@@ -133,7 +133,7 @@ void main() {
     await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
     expect(find.text('青果参考适配'), findsOneWidget);
-    expect(find.text('未审核'), findsOneWidget);
+    expect(find.text('本机安装，未审核'), findsOneWidget);
   });
 
   testWidgets('安装失败原样说明是哪个字段；超过 1MiB 的文件不读；两种情况都删掉选文件时的副本', (tester) async {
@@ -200,7 +200,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(EduPluginDetailPage), findsNothing);
     expect(find.text('已删除'), findsOneWidget);
-    expect(find.text('还没有本机插件'), findsOneWidget);
+    expect(find.text('还没有教务插件'), findsOneWidget);
   });
 
   testWidgets('自检失败原样写原因；运行日志最新在上、来新日志就更新', (tester) async {

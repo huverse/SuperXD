@@ -33,11 +33,10 @@ Future<void> main(List<String> args) async {
     archive.add(
       ArchiveFile(name, bytes.length, bytes)
         ..mode = 0x81a4
-        ..lastModDosTime = 0x00210000
         ..compression = CompressionType.none,
     );
   }
-  final bytes = ZipEncoder().encode(archive, level: 0);
+  final bytes = ZipEncoder().encode(archive, level: 0, modified: DateTime.utc(1980));
   readEduPluginPackage(bytes, appBuild: 0x7fffffff);
   await File(args[1]).writeAsBytes(bytes, flush: true);
 }

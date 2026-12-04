@@ -12,6 +12,7 @@ import 'package:superxd/application/app_accounts.dart';
 import 'package:superxd/application/app_health.dart';
 import 'package:superxd/application/app_updates.dart';
 import 'package:superxd/application/developer_notes.dart';
+import 'package:superxd/application/edu_schools.dart';
 import 'package:superxd/domain/painting.dart';
 import 'package:superxd/local/developer_settings.dart';
 import 'package:superxd/local/diagnostic_log.dart';
@@ -46,8 +47,10 @@ class ServicePage extends StatelessWidget {
 }
 
 class MinePage extends StatelessWidget {
-  const MinePage({super.key, required this.session, this.updates, this.health, this.developer, this.logs, this.paintings, this.notes, this.appAccounts, this.openAppAccount});
+  const MinePage({super.key, required this.session, this.updates, this.health, this.developer, this.logs, this.paintings, this.notes, this.appAccounts, this.openAppAccount, this.schools});
   final AppSession session;
+  // 学校注册表：交给教务账号页的「适配」一组。
+  final EduSchools? schools;
   // 应用账号（设备级，与教务各管各的）；没配中转时为空，不显示那一行。
   final AppAccounts? appAccounts;
   // 推入应用账号页（组合根给，开发者的话与红包也在那页）。
@@ -77,7 +80,7 @@ class MinePage extends StatelessWidget {
             ListenableBuilder(listenable: session, builder: (context, _) {
               final account = session.gateway.activeSession;
               final name = account == null ? '' : account.name.isEmpty ? account.loginId : account.name;
-              return CampusSurface(padding: const EdgeInsets.all(20), onTap: () => _push(context, AccountPage(session: session, name: name)), child: Row(children: [
+              return CampusSurface(padding: const EdgeInsets.all(20), onTap: () => _push(context, AccountPage(session: session, name: name, schools: schools)), child: Row(children: [
                 CircleAvatar(radius: 28, backgroundColor: CampusPalette.of(context).surfaceSelected, child: CampusIcon(CampusIcons.account, color: CampusPalette.of(context).primary, size: 28)),
                 const SizedBox(width: 16),
                 Expanded(child: AccountTitle(name: name)),

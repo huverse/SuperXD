@@ -47,7 +47,7 @@ class FileEduSchoolMemory implements EduSchoolMemory {
         final selected = decoded['lastSelectedSchoolId'];
         state = EduSchoolMemoryState(
           custom: List.unmodifiable(schools),
-          lastSelectedSchoolId: selected is String && selected.length <= 100
+          lastSelectedSchoolId: selected is String && selected.length <= 105
               ? selected
               : null,
         );

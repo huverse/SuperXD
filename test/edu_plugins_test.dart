@@ -32,6 +32,7 @@ List<int> bundle({String version = '1.0.0'}) {
 
 void main() {
   setUpAll(() {
+    TestWidgetsFlutterBinding.ensureInitialized();
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
   });

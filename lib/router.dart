@@ -93,7 +93,7 @@ GoRouter buildRouter({required AppSession session, required AppServices services
     for (final game in playgroundCatalog)
       if (unlocks?.locked(playgroundUnlockId(game.id)) != true) QuickEntry(id: '/playground/${game.id}', title: game.name, icon: game.icon, group: '游乐场', open: (context) => context.push('/playground/${game.id}')),
     QuickEntry(id: 'appearance', title: '界面', icon: CampusIcons.palette, group: '设置', keywords: const ['字号', '配色', '字体', '深色', '壁纸', '玻璃'], open: (context) => push(context, const AppearancePage())),
-    QuickEntry(id: 'account', title: '教务账号', icon: CampusIcons.account, group: '设置', keywords: const ['切换账号', '退出登录', '记住账号'], open: (context) => push(context, AccountPage(session: session, name: sessionName()))),
+    QuickEntry(id: 'account', title: '教务账号', icon: CampusIcons.account, group: '设置', keywords: const ['切换账号', '退出登录', '记住账号'], open: (context) => push(context, AccountPage(session: session, name: sessionName(), schools: schools))),
     if (openAccount != null) QuickEntry(id: 'app-account', title: '应用账号', icon: CampusIcons.mainAccount, group: '设置', keywords: const ['开发者的话', '红包', '联网', '恢复码'], open: openAccount),
     QuickEntry(id: 'about', title: '关于', icon: CampusIcons.info, group: '设置', keywords: const ['检查更新', '版本', '隐私政策', '用户协议', '开屏画作'], open: (context) => push(context, AboutPage(updates: updates, health: health, developer: developer, logs: logs, paintings: paintings))),
   ];
@@ -186,7 +186,7 @@ GoRouter buildRouter({required AppSession session, required AppServices services
           StatefulShellBranch(routes: [GoRoute(path: '/today', builder: (context, state) => TodayPage(gateway: gateway, onSessionExpired: () => session.expire(generation), isAccountCurrent: () => session.generation == generation && session.loggedIn, syncRequest: todaySync, autoSync: autoSync))]),
           StatefulShellBranch(routes: [GoRoute(path: '/service', builder: (context, state) => const ServicePage())]),
           StatefulShellBranch(routes: [GoRoute(path: '/message', builder: (context, state) => MessagePage(social: social, nearby: nearby, gateway: gateway, openVideo: openVideo, openAccount: openAccount))]),
-          StatefulShellBranch(routes: [GoRoute(path: '/mine', builder: (context, state) => MinePage(session: session, updates: updates, health: health, developer: developer, logs: logs, paintings: paintings, notes: notes, appAccounts: appAccounts, openAppAccount: openAccount))]),
+          StatefulShellBranch(routes: [GoRoute(path: '/mine', builder: (context, state) => MinePage(session: session, updates: updates, health: health, developer: developer, logs: logs, paintings: paintings, notes: notes, appAccounts: appAccounts, openAppAccount: openAccount, schools: schools))]),
         ],
       ),
     ],

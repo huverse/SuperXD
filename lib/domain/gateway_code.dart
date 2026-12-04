@@ -72,6 +72,8 @@ abstract final class GatewayCode {
   static const adapterFailed = 'ADAPTER_FAILED';
   // 账号绑定的适配不可用，仍可查看本地数据
   static const adapterUnavailable = 'ADAPTER_UNAVAILABLE';
+  // 脚本适配需要先确认声明的网络与 Cookie 范围。
+  static const adapterConsentRequired = 'ADAPTER_CONSENT_REQUIRED';
   // 未归类的操作失败兜底
   static const operationFailed = 'OPERATION_FAILED';
 }

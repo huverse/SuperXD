@@ -4,13 +4,18 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import 'package:superxd/app_session.dart';
+import 'package:superxd/application/edu_schools.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/gateway_code.dart';
+import 'package:superxd/domain/school_profile.dart';
 import 'package:superxd/page/account_dialogs.dart';
+import 'package:superxd/page/edu_plugins_page.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
@@ -42,9 +47,11 @@ class AccountTitle extends StatelessWidget {
 
 // [人工决策-2026-10-05 01:28:53] 账号操作收进“我的”头像卡进入的账号页（同 iOS Apple ID）：记住账号、切换账号、导入旧版本数据一组，退出登录单独一组、红字放最底。
 class AccountPage extends StatefulWidget {
-  const AccountPage({super.key, required this.session, required this.name});
+  const AccountPage({super.key, required this.session, required this.name, this.schools});
   final AppSession session;
   final String name;
+  // 学校注册表（组合根给）：「适配」一组从它取当前适配、同一来源的别的适配与插件编排；没给时不画那一组。
+  final EduSchools? schools;
 
   @override
   State<AccountPage> createState() => _AccountPageState();
@@ -82,15 +89,35 @@ class _AccountPageState extends State<AccountPage> {
     } finally { if (mounted) setState(() => _busy = false); }
   }
 
+  // 交互核对（开启记住账号、换一个适配）遇到 ADAPTER_CONSENT_REQUIRED：插件还没同意（P3 升级来的旧插件）或有待同意的新版本，
+  // 先弹授权说明；同意后只在页面还在、账号代次没变时让调用方用同一个密码重试一次（同登录页，12-04 审查 R2）。
+  // 返回空是这里弹不了（没有插件编排），照常写原因；真是可以重试；假是没同意或账号已变，停下不再提示。
+  Future<bool?> _consent(String adapterId, SchoolProfile? school, int generation) async {
+    final plugins = widget.schools?.plugins;
+    if (plugins == null) return null;
+    if (!mounted) return false;
+    final agreed = await showEduPluginConsent(context, plugins, adapterId, school: school);
+    return agreed && mounted && widget.session.gateway.generation == generation;
+  }
+
   // 关闭后重新开启：输密码，后台登录一次核对（要验证码就弹），通过才保存；只核对不切换，停在本页（人工决策见 AccountGateway.rememberWithPassword）。
   Future<void> _remember() async {
     final password = await askRememberPassword(context);
     if (!mounted || password == null) return;
     final gateway = widget.session.gateway;
+    final generation = gateway.generation;
+    Future<GatewayResult<LoginView>> check() => showCampusWaiting(context, label: '正在核对密码', operation: () => gateway.rememberWithPassword(password));
     setState(() => _busy = true);
     try {
-      final result = await showCampusWaiting(context, label: '正在核对密码', operation: () => gateway.rememberWithPassword(password));
+      var result = await check();
       if (!mounted) return;
+      if (result.error?.code == GatewayCode.adapterConsentRequired) {
+        final binding = gateway.activeAdapterBinding;
+        final retry = binding == null ? null : await _consent(binding.adapterId, gateway.activeSchool, generation);
+        if (retry == false || !mounted) return;
+        if (retry == true) result = await check();
+        if (!mounted) return;
+      }
       if (result.needsInput == 'captcha' && result.data?.captcha != null) {
         final error = await showCampusDialog<String>(context: context, barrierDismissible: false, builder: (context) => LoginCaptchaDialog(gateway: gateway, captcha: result.data!.captcha!));
         if (!mounted) return;
@@ -109,6 +136,80 @@ class _AccountPageState extends State<AccountPage> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  // 换一个适配（规范 14.4）：同一来源地址的另一个学校配置，账号与本机数据不动；换了要用教务密码重新登录一次，
+  // 换到没同意过的插件先看授权说明、同意了用同一个密码再试一次（同登录页）；成功后账号代次变了，整个账号应用重建。
+  Future<void> _changeAdapter(EduSchools schools, EduAccountAdapterInfo info) async {
+    final target = await showCampusSheet<EduSchoolEntry>(context: context, builder: (_) => CampusSheetPanel(child: _AdapterSheet(schools: schools, info: info)));
+    if (target == null || !mounted) return;
+    final password = await askEduPassword(context, title: '重新登录', message: '换成「${_adapterLabel(schools, target).$1}」要重新登录一次，本机的课表和成绩不动。', action: '登录');
+    if (password == null || !mounted) return;
+    final gateway = widget.session.gateway;
+    final generation = gateway.generation;
+    Future<GatewayResult<LoginView>> change() => showCampusWaiting(context, label: '正在登录', operation: () => gateway.changeAdapter(target.profile.id, password, expectedGeneration: generation));
+    setState(() => _busy = true);
+    try {
+      var result = await change();
+      if (!mounted) return;
+      if (result.error?.code == GatewayCode.adapterConsentRequired) {
+        final retry = await _consent(target.profile.adapterId, target.profile, generation);
+        if (retry == false || !mounted) return;
+        if (retry == true) result = await change();
+        if (!mounted) return;
+      }
+      if (result.needsInput == 'captcha' && result.data?.captcha != null) {
+        final error = await showCampusDialog<String>(context: context, barrierDismissible: false, builder: (context) => LoginCaptchaDialog(gateway: gateway, captcha: result.data!.captcha!));
+        if (mounted && error != null) await showCampusNotice(context, error);
+      } else if (!result.ok) {
+        await showCampusNotice(context, result.error?.message ?? '没能换成这个适配，请重试');
+      }
+    } catch (error, stack) {
+      campusLog('[AccountPage] action=change_adapter errorType=${error.runtimeType}\n$stack');
+      if (mounted) await showCampusNotice(context, '没能换成这个适配，请重试');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  // [人工决策-2026-12-03 22:47:01] 教务账号页的「适配」一组（P4，用户看过效果图 mock/p4_row3.png 后选推荐）：当前适配一行（插件写教务系统、
+  // 版本与审核，点进插件详情；内置写「内置 · 跟着应用更新」、只读），同一来源还有别的适配时「换一个适配」，有上一版时「回滚到 x.y.z」（先确认），
+  // 最后是「教务插件」入口（显隐同选择学校页，见 edu_plugins_page.dart 文件头）；没有绑定信息的账号只有入口，什么都没有就不画这一组。
+  List<Widget> _adapterRows(EduSchools schools) {
+    final colors = CampusPalette.of(context);
+    final secondary = TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant);
+    final gateway = widget.session.gateway;
+    final binding = gateway.activeAdapterBinding, school = gateway.activeSchool;
+    final info = binding == null || school == null ? null : schools.accountInfo(binding, school);
+    final plugins = schools.plugins;
+    final plugin = info == null ? null : plugins?.byId(info.binding.adapterId);
+    final previous = info != null && info.canRollback ? plugins?.distribution?.previousVersion(info.binding.adapterId) : null;
+    const rowPadding = EdgeInsets.symmetric(horizontal: 20);
+    void push(Widget page) => unawaited(Navigator.of(context).push(CampusPageRoute<void>(builder: (_) => page)));
+    return [
+      if (info != null) ListTile(
+        contentPadding: rowPadding,
+        leading: const CampusIcon(CampusIcons.academic),
+        title: Text(info.adapterName),
+        subtitle: info.review == EduSchoolReview.builtin
+          ? DotSeparatedText('内置 · 跟着应用更新', style: secondary)
+          : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              DotSeparatedText([?plugin?.package.manifest.systemName, info.binding.adapterVersion, if (info.review == EduSchoolReview.reviewed) '已审核'].join(' · '), style: secondary),
+              if (info.review == EduSchoolReview.unreviewed) ...[const SizedBox(height: CampusGap.hairline), const EduAttention('本机安装，未审核')],
+              if (plugin == null) ...[const SizedBox(height: CampusGap.hairline), const EduAttention('不可用')]
+              else if (eduUnavailableReason(plugins!, plugin) case final reason?) ...[const SizedBox(height: CampusGap.hairline), EduAttention(reason)],
+            ]),
+        trailing: plugin == null ? null : const CampusIcon(CampusIcons.next),
+        enabled: !_busy,
+        onTap: plugin == null ? null : () => push(EduPluginDetailPage(plugins: plugins!, id: plugin.package.manifest.id)),
+      ),
+      if (info != null && info.alternatives.isNotEmpty)
+        ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.swapDevice), trailing: const CampusIcon(CampusIcons.next), title: const Text('换一个适配'), enabled: !_busy, onTap: () => unawaited(_changeAdapter(schools, info))),
+      if (info != null && previous != null)
+        ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.restore), title: Text('回滚到 $previous'), enabled: !_busy, onTap: () => unawaited(rollbackEduPlugin(context, plugins!, info.binding.adapterId))),
+      if (eduPluginsVisible(plugins))
+        ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.puzzle), trailing: const CampusIcon(CampusIcons.next), title: const Text('教务插件'), enabled: !_busy, onTap: () => push(EduPluginsPage(plugins: plugins!))),
+    ];
   }
 
   Future<void> _logout() async {
@@ -167,6 +268,11 @@ class _AccountPageState extends State<AccountPage> {
               }),
             ),
           ])),
+          if (widget.schools case final schools?) ListenableBuilder(listenable: schools.changes, builder: (context, _) {
+            final rows = _adapterRows(schools);
+            if (rows.isEmpty) return const SizedBox.shrink();
+            return Padding(padding: const EdgeInsets.only(top: CampusGap.large), child: CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: rows)));
+          }),
           // 应用账号不在这页（人工决策见「我的」页 MinePage 的 11-19 13:09:34 那条，取代 11-13 23:07:30 这页单独一组应用账号）。
           const SizedBox(height: 16),
           CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: ListTile(
@@ -178,6 +284,55 @@ class _AccountPageState extends State<AccountPage> {
           )),
         ],
       ))))),
+    );
+  }
+}
+
+// 换适配弹层里的一项：插件写插件名，下面写教务系统、维护者与审核；内置的写教务系统，下面写来源（内置、自己添加、SuperXD 收录）。
+(String, String) _adapterLabel(EduSchools schools, EduSchoolEntry entry) {
+  final plugin = schools.plugins?.byId(entry.profile.adapterId);
+  if (plugin == null) return (entry.system.displayName, entry.isCustom ? '自己添加' : entry.directoryMaintainer ? 'SuperXD 收录' : '内置');
+  final manifest = plugin.package.manifest;
+  return (manifest.name, plugin.unreviewed ? '${manifest.systemName} · 本机插件，未审核' : '${manifest.systemName} · ${eduMaintainedLine(entry.maintainers)}');
+}
+
+// 换一个适配：上面一句写换了要重新登录、本机数据不动；当前这个浅激活色底、点不了，点别的交回那所学校配置（同选择学校页的选中样子，不画对勾）。
+class _AdapterSheet extends StatelessWidget {
+  const _AdapterSheet({required this.schools, required this.info});
+  final EduSchools schools;
+  final EduAccountAdapterInfo info;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = CampusPalette.of(context);
+    final secondary = TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant);
+    final system = schools.plugins?.byId(info.binding.adapterId)?.package.manifest.systemName ?? schools.byId(info.binding.schoolId)?.system.displayName;
+    Widget option(String title, String detail, EduSchoolEntry? entry) => Material(type: MaterialType.transparency, child: ListTile(
+      selected: entry == null,
+      tileColor: entry == null ? colors.selectedFill : null,
+      selectedTileColor: colors.selectedFill,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+      title: Text(title, style: TextStyle(color: entry == null ? colors.primary : colors.onSurface, fontWeight: entry == null ? FontWeight.w600 : null)),
+      subtitle: DotSeparatedText(detail, style: secondary),
+      onTap: entry == null ? null : () => Navigator.pop(context, entry),
+    ));
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .85),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(24, 12, 12, 20),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Row(children: [
+            Expanded(child: Semantics(header: true, child: Text('换一个适配', style: Theme.of(context).textTheme.titleLarge))),
+            IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
+          ]),
+          Padding(padding: const EdgeInsets.only(right: 12, bottom: 8), child: BalancedText('换了要重新登录，本机的课表和成绩不动。', style: secondary)),
+          Flexible(child: ListView(shrinkWrap: true, padding: const EdgeInsets.only(right: 12), children: [
+            option(info.adapterName, [?system, '正在用'].join(' · '), null),
+            for (final entry in info.alternatives) option(_adapterLabel(schools, entry).$1, _adapterLabel(schools, entry).$2, entry),
+          ])),
+        ]),
+      ),
     );
   }
 }

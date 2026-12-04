@@ -40,6 +40,10 @@ export class AppReleaseQueryDto {
 // 只许字母数字与 . _ -、不以点开头，杜绝路径穿越与清单等别的文件。
 const appDownloadFileName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(apk|ttf)$/;
 
+export class EduPluginParamDto {
+  @ApiProperty({ description: '签名目录列出的教务插件文件名' }) @Matches(/^[a-z0-9][a-z0-9._-]{0,99}\.sxdedu$/) file: string;
+}
+
 export class AppFileParamDto {
   @ApiProperty({ description: '安装包或字体包文件名' }) @Matches(appDownloadFileName) name: string;
 }

@@ -12,8 +12,10 @@ import 'package:superxd/local/developer_settings.dart';
 
 import 'edu_plugin_manifest_test.dart' show sampleManifest;
 
-List<int> plugin(String version) {
-  final manifest = sampleManifest()..['version'] = version;
+List<int> plugin(String version, {Map<String, Object?>? fields}) {
+  final manifest = sampleManifest()
+    ..['version'] = version
+    ..addAll(fields ?? {});
   return ZipEncoder().encode(
     Archive()
       ..add(ArchiveFile.string('manifest.json', jsonEncode(manifest)))
@@ -28,6 +30,7 @@ List<int> plugin(String version) {
 
 void main() {
   setUpAll(() {
+    TestWidgetsFlutterBinding.ensureInitialized();
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
   });
@@ -55,6 +58,19 @@ void main() {
         '合成学校',
         'https://synthetic.example',
       )).entry!;
+      expect(
+        (await accounts.login(
+          'synthetic',
+          'synthetic',
+          schoolId: entry.profile.id,
+        )).error?.code,
+        'ADAPTER_CONSENT_REQUIRED',
+      );
+      final notice = plugins.distribution!.notice(entry.profile.adapterId)!;
+      expect(
+        (await plugins.distribution!.agree(notice.id, notice.digest)).ok,
+        true,
+      );
       expect(
         (await accounts.login(
           'synthetic',

@@ -64,6 +64,15 @@ export const appFilePerHour = 300;
 export const appDownloadsPerInstance = 32;
 export const appReleaseFileMaxBytes = 128 * 1024;
 
+// 教务目录载荷最大 1MiB；无填充 base64 与最多四个签名、字段及换行预留 4KiB。
+export const eduPluginFileMaxBytes = 1024 * 1024;
+export const eduCatalogFileMaxBytes = Math.ceil(eduPluginFileMaxBytes * 4 / 3) + 4096;
+// 校园 NAT 共用出口，每小时允许 600 次目录查询和 300 次包下载（含分段），各自计数。
+export const eduCatalogPerHour = 600;
+export const eduPluginPerHour = 300;
+// 单实例限制同时发送的插件数，避免下载挤占其它请求的连接和带宽。
+export const eduPluginDownloadsPerInstance = 32;
+
 // 开发者的话：维护者写的信由流水线放进发布目录（developer_notes.json），客户端启动与回到前台时看一眼（间隔不到一小时不联网），
 // 同一 IP 每小时 600 次（与查清单同档）。只下发最近 30 封，标题不超过 40 字、正文不超过 4000 字（与客户端 lib/domain/developer_note.dart 一致），
 // 文件超过 1MB 视为放错文件，拒绝读取（明文一份加签名载荷一份，30 封写满也不到 900KB；与 tool/developer_notes.dart 及客户端的响应上限一致）。

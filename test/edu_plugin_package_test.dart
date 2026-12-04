@@ -29,6 +29,8 @@ void main() {
     final dir = await Directory.systemTemp.createTemp('edu-pack-');
     try {
       await pack.main(['edu_plugins/kingo', '${dir.path}/first.sxdedu']);
+      // ZIP 时间以两秒为一格，连续调用可能掩盖使用当前时间的缺陷。
+      await Future<void>.delayed(const Duration(milliseconds: 2100));
       await pack.main(['edu_plugins/kingo', '${dir.path}/second.sxdedu']);
       expect(
         await File('${dir.path}/first.sxdedu').readAsBytes(),

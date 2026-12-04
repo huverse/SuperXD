@@ -6,6 +6,7 @@ import 'package:superxd/application/edu_plugins.dart';
 import 'package:superxd/domain/school_profile.dart';
 import 'package:superxd/domain/account.dart';
 import 'package:superxd/domain/edu_adapter.dart';
+import 'package:superxd/domain/edu_plugin.dart';
 
 typedef SchoolBindingCount = Future<int> Function(String schoolId);
 
@@ -28,9 +29,20 @@ class EduSchools extends ChangeNotifier {
   final EduPlugins? plugins;
   List<EduSystemInfo> get systems => [
     ..._systems,
-    if (plugins?.enabled ?? false)
-      ...plugins!.installed.map((item) => item.package.manifest.system),
+    if (plugins != null)
+      ...plugins!.usable.map((item) => item.package.manifest.system),
   ];
+  List<EduSchoolEntry>? _entries;
+  Map<String, EduSchoolEntry>? _byId;
+  List<List<String>>? _terms;
+  @override
+  void notifyListeners() {
+    _entries = null;
+    _byId = null;
+    _terms = null;
+    super.notifyListeners();
+  }
+
   void pluginsChanged() => notifyListeners();
   @override
   void dispose() {
@@ -38,6 +50,7 @@ class EduSchools extends ChangeNotifier {
     plugins?.dispose();
     super.dispose();
   }
+
   final Lock _lock;
   EduSchoolMemoryState _state = const EduSchoolMemoryState();
   Future<void>? _loading;
@@ -50,43 +63,119 @@ class EduSchools extends ChangeNotifier {
   );
   EduSchoolEntry get loginSchool =>
       byId(_state.lastSelectedSchoolId) ?? schools.first;
-  List<SchoolProfile> get profiles =>
-      List.unmodifiable(schools.map((entry) => entry.profile));
+  List<SchoolProfile> get profiles => List.unmodifiable(
+    schools
+        .where((entry) => entry.availability == EduSchoolAvailability.available)
+        .map((entry) => entry.profile),
+  );
 
-  List<EduSchoolEntry> get schools {
-    EduSchoolEntry entry(SchoolProfile profile, SchoolSource source) =>
-        EduSchoolEntry(
+  List<EduSchoolEntry> get schools => _entries ??= _buildEntries();
+  List<EduSchoolEntry> _buildEntries() {
+    final systemMap = {for (final item in systems) item.adapterId: item};
+    final distribution = plugins?.distribution, catalog = distribution?.catalog;
+    final listed = {
+      ...?distribution?.retained,
+      for (final school in catalog?.schools ?? const <EduCatalogSchool>[])
+        school.profile.id: school,
+    };
+    final result = <String, EduSchoolEntry>{};
+    void add(
+      SchoolProfile profile,
+      SchoolSource source, {
+      EduCatalogPlugin? remote,
+    }) {
+      final installed = plugins?.byId(profile.adapterId),
+          system = systemMap[profile.adapterId];
+      if (system == null && remote == null && installed == null) return;
+      if (source == SchoolSource.custom && system == null) return;
+      final config = profile.id.startsWith('catalog:');
+      final local = installed?.unreviewed == true;
+      final needs =
+          remote != null &&
+          (installed == null ||
+              plugins?.isAvailable(installed) != true ||
+              !installed.package.manifest.schools.any(
+                (s) => s.id == profile.id,
+              ));
+      final review = source == SchoolSource.custom
+          ? EduSchoolReview.custom
+          : local
+          ? EduSchoolReview.unreviewed
+          : config || remote != null || installed != null
+          ? EduSchoolReview.reviewed
+          : EduSchoolReview.builtin;
+      final maintainers = installed != null
+          ? [
+              for (final m
+                  in installed.package.manifest.json['maintainers'] as List)
+                m['name'] as String,
+            ]
+          : remote?.maintainers ??
+                (source == SchoolSource.custom || config
+                    ? const <String>[]
+                    : const ['SuperXD']);
+      result.putIfAbsent(
+        profile.id,
+        () => EduSchoolEntry(
           profile: profile,
           source: source,
-          unreviewed: plugins?.byId(profile.adapterId)?.unreviewed ?? false,
-          system: systems.firstWhere(
-            (system) => system.adapterId == profile.adapterId,
-          ),
-        );
-    final custom =
-        _state.custom
-            .where(
-              (profile) => systems.any(
-                (system) => system.adapterId == profile.adapterId,
+          system:
+              system ??
+              installed?.package.manifest.system ??
+              EduSystemInfo(
+                adapterId: profile.adapterId,
+                displayName: remote!.systemName,
+                fullName: remote.systemName,
+                supportsCustomAddress: false,
+                addressExample: '',
               ),
-            )
-            .map((profile) => entry(profile, SchoolSource.custom))
-            .toList()
-          ..sort((a, b) {
-            final compared = a.profile.name.compareTo(b.profile.name);
-            return compared != 0
-                ? compared
-                : a.profile.id.compareTo(b.profile.id);
-          });
-    return List.unmodifiable([
-      ...builtins.map((profile) => entry(profile, SchoolSource.builtin)),
-      if (plugins?.enabled ?? false)
-        for (final plugin in plugins!.installed)
-          ...plugin.package.manifest.schools.map(
-            (profile) => entry(profile, SchoolSource.plugin),
-          ),
-      ...custom,
-    ]);
+          unreviewed: local,
+          // [人工决策-2026-12-03 21:45:17] 配置型学校统一归目录维护者，界面给出显示名。
+          directoryMaintainer: config,
+          review: review,
+          maintainers: maintainers,
+          initials: listed[profile.id]?.initials,
+          availability:
+              installed != null &&
+                  !plugins!.isAvailable(installed) &&
+                  remote == null
+              ? EduSchoolAvailability.incompatible
+              : !needs
+              ? EduSchoolAvailability.available
+              : remote.compatible(distribution!.appBuild)
+              ? EduSchoolAvailability.downloadRequired
+              : EduSchoolAvailability.incompatible,
+          downloadName: needs ? remote.name : null,
+          downloadBytes: needs ? remote.size : null,
+        ),
+      );
+    }
+
+    for (final school in builtins) {
+      add(school, SchoolSource.builtin);
+    }
+    for (final plugin in plugins?.installed ?? const <InstalledEduPlugin>[]) {
+      if (plugin.unreviewed && !plugins!.enabled) continue;
+      for (final school in plugin.package.manifest.schools) {
+        add(school, SchoolSource.plugin);
+      }
+    }
+    for (final school in listed.values) {
+      add(
+        school.profile,
+        SchoolSource.plugin,
+        remote: catalog?.current[school.profile.adapterId],
+      );
+    }
+    final custom = _state.custom.toList()
+      ..sort((a, b) {
+        final order = a.name.compareTo(b.name);
+        return order == 0 ? a.id.compareTo(b.id) : order;
+      });
+    for (final school in custom) {
+      add(school, SchoolSource.custom);
+    }
+    return List.unmodifiable(result.values);
   }
 
   Future<void> load() => _loading ??= _lock.synchronized(() async {
@@ -97,9 +186,7 @@ class EduSchools extends ChangeNotifier {
         profile.adapterId,
         profile.name,
         profile.origin,
-        systems: [
-          ?storedSchoolSystem(profile.adapterId),
-        ],
+        systems: [?storedSchoolSystem(profile.adapterId)],
       ).normalized;
       if (checked == null ||
           checked.id != profile.id ||
@@ -125,20 +212,62 @@ class EduSchools extends ChangeNotifier {
   List<EduSchoolEntry> search(String query) {
     final needle = query.trim().toLowerCase();
     if (needle.isEmpty) return schools;
-    return List.unmodifiable(
-      schools.where(
-        (entry) => [
+    final list = schools;
+    final terms = _terms ??= [
+      for (final entry in list)
+        [
           entry.profile.name,
           ...entry.profile.aliases,
+          ?entry.initials,
           entry.addressHostPort,
-        ].any((value) => value.toLowerCase().contains(needle)),
-      ),
-    );
+        ].map((s) => s.toLowerCase()).toList(),
+    ];
+    return [
+      for (var i = 0; i < list.length; i++)
+        if (terms[i].any((term) => term.contains(needle))) list[i],
+    ];
   }
 
-  EduSchoolEntry? byId(String? id) => id == null
-      ? null
-      : schools.where((entry) => entry.profile.id == id).firstOrNull;
+  EduSchoolEntry? byId(String? id) =>
+      (_byId ??= {for (final entry in schools) entry.profile.id: entry})[id];
+
+  List<EduSchoolEntry> alternativeAdapters(SchoolProfile school) => schools
+      .where(
+        (s) =>
+            s.profile.origin == school.origin &&
+            s.profile.adapterId != school.adapterId &&
+            s.availability == EduSchoolAvailability.available,
+      )
+      .toList();
+
+  EduAccountAdapterInfo accountInfo(
+    AccountAdapterBinding binding,
+    SchoolProfile school,
+  ) {
+    final plugin = plugins?.byId(binding.adapterId);
+    final entry = byId(binding.schoolId),
+        builtin = binding.adapterId.startsWith('builtin.');
+    final source = plugin?.source;
+    return EduAccountAdapterInfo(
+      school: entry?.profile ?? school,
+      adapterName:
+          plugin?.package.manifest.name ??
+          entry?.system.displayName ??
+          binding.adapterId,
+      binding: binding,
+      source: source,
+      review: builtin
+          ? EduSchoolReview.builtin
+          : source == EduPluginSource.catalog
+          ? EduSchoolReview.reviewed
+          : source == EduPluginSource.local
+          ? EduSchoolReview.unreviewed
+          : null,
+      alternatives: alternativeAdapters(school),
+      canRollback:
+          plugins?.distribution?.canRollback(binding.adapterId) ?? false,
+    );
+  }
 
   SchoolCheckResult check(String adapterId, String name, String address) {
     final checked = checkCustomSchool(
@@ -190,11 +319,19 @@ class EduSchools extends ChangeNotifier {
   ) => _lock.synchronized(() async {
     final current = byId(school.id)?.profile;
     if (!_loaded ||
+        byId(school.id)?.availability != EduSchoolAvailability.available ||
         current == null ||
         current.adapterId != school.adapterId ||
         normalizeEduOrigin(current.origin) !=
             normalizeEduOrigin(school.origin)) {
       throw const EduAdapterException(EduFailure.unavailable, '这所学校已被删除，请重新选择');
+    }
+    final distribution = plugins?.distribution;
+    if (school.id.startsWith('catalog:') && distribution != null) {
+      final listed = distribution.catalog?.schools
+          .where((s) => s.profile.id == school.id)
+          .firstOrNull;
+      if (listed != null) await distribution.retain(listed);
     }
     return action();
   });
@@ -264,4 +401,23 @@ class EduSchools extends ChangeNotifier {
       return false;
     }
   }
+}
+
+class EduAccountAdapterInfo {
+  const EduAccountAdapterInfo({
+    required this.school,
+    required this.adapterName,
+    required this.binding,
+    required this.source,
+    required this.review,
+    required this.alternatives,
+    required this.canRollback,
+  });
+  final SchoolProfile school;
+  final String adapterName;
+  final AccountAdapterBinding binding;
+  final EduPluginSource? source;
+  final EduSchoolReview? review;
+  final List<EduSchoolEntry> alternatives;
+  final bool canRollback;
 }

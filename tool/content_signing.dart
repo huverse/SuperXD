@@ -1,5 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:superxd/device/edu_distribution_source.dart';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:superxd/device/relay_note_feed.dart';
@@ -10,6 +13,7 @@ import 'package:superxd/toolbox/cinema/cinema_rule.dart';
 import 'package:superxd/domain/campus_crypto.dart';
 import 'package:superxd/domain/developer_note.dart';
 import 'package:superxd/domain/rollout.dart';
+import 'package:superxd/domain/edu_plugin.dart';
 
 // 更新清单与开发者的话的签名与核对（人工决策见 lib/device/signed_content.dart）。release_manifest.dart、developer_notes.dart 用它签名；
 // 流水线签完再用它的 check-release、check-notes 按客户端源码里内置的公钥与客户端的解析代码验一遍，对不上就停。
@@ -20,6 +24,7 @@ import 'package:superxd/domain/rollout.dart';
 //   dart run tool/content_signing.dart check-rollout <rollout.json>
 //   dart run tool/content_signing.dart check-flags <flags.json>
 //   dart run tool/content_signing.dart check-cinema <cinema.json>
+//   dart run tool/content_signing.dart check-edu <catalog.json>
 //   dart run tool/content_signing.dart public-key <私钥.pem>      换钥时取新钥的公钥，写进 lib/device/signed_content.dart
 const releaseAbis = ['arm64-v8a', 'armeabi-v7a', 'x86_64'];
 
@@ -156,10 +161,18 @@ Future<void> main(List<String> args) async {
         await checkFlagsConfig(jsonDecode(await File(path).readAsString()) as Map<String, Object?>);
       case ['check-cinema', final path]:
         await checkCinemaRules(jsonDecode(await File(path).readAsString()) as Map<String, Object?>);
+      case ['check-edu', final path]:
+        final source = RelayEduDistribution(const []);
+        try {
+          final file = File(path);
+          if (await file.length() > eduCatalogEnvelopeLimit) throw const FormatException('教务目录文件过大');
+          final copy = await source.verify(Uint8List.fromList(await file.readAsBytes()));
+          stdout.writeln('[EduCatalog] action=verify version=${copy.catalog.version}');
+        } finally { source.close(); }
       case ['public-key', final path]:
         stdout.writeln(await publicKeyOfSeed(seedFromPem(await File(path).readAsString())));
       default:
-        stderr.writeln('usage: dart run tool/content_signing.dart check-release <file> --channel <channel> | check-notes <file> | check-rollout <file> | check-flags <file> | check-cinema <file> | public-key <pem>');
+        stderr.writeln('usage: dart run tool/content_signing.dart check-release <file> --channel <channel> | check-notes <file> | check-rollout <file> | check-flags <file> | check-cinema <file> | check-edu <file> | public-key <pem>');
         exitCode = 64;
     }
   } on FormatException catch (error) {
@@ -167,6 +180,9 @@ Future<void> main(List<String> args) async {
     exitCode = 1;
   } on SignedEnvelopeException catch (error) {
     stderr.writeln('[ContentSigning] failed errorType=SignedEnvelopeException reason=${error.reason}');
+    exitCode = 1;
+  } on EduPluginInvalid catch (error) {
+    stderr.writeln('[ContentSigning] failed field=${error.field} reason=${error.reason}');
     exitCode = 1;
   } on CinemaRuleException catch (error) {
     stderr.writeln('[ContentSigning] failed errorType=CinemaRuleException reason=${error.message}');

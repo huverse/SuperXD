@@ -118,6 +118,11 @@ ON CONFLICT(account_key) DO UPDATE SET display_name = CASE WHEN excluded.display
     return AccountAdapterBinding(schoolId: row['school_id'] as String, adapterId: row['adapter_id'] as String, adapterVersion: row['adapter_version'] as String);
   }
 
+  Future<Set<String>> boundCatalogSchools() async {
+    final rows=await _index.rawQuery("SELECT DISTINCT school_id FROM account WHERE school_id LIKE 'catalog:%'");
+    return {for(final row in rows) row['school_id'] as String};
+  }
+
   Future<int> bindingCountForAdapter(String adapterId) async {
     final rows = await _index.rawQuery('SELECT COUNT(*) AS count FROM account WHERE adapter_id = ?', [adapterId]);
     return rows.single['count'] as int;

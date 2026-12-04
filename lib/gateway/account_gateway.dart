@@ -26,7 +26,7 @@ import 'package:superxd/edu/script_adapter.dart';
 import 'package:superxd/domain/edu_plugin.dart';
 
 // 门面只选择固定账号上下文；协议、缓存和课表业务仍由原网关负责。
-class AccountGateway extends AccountAccess {
+class AccountGateway extends AccountAccess implements EduSyncLease {
   AccountGateway({required this.store, this.clientFactory, this.credentials, DateTime Function()? now, this.adapters, this.adaptersFactory, this.schoolBindingGuard})
       : _now = now ?? DateTime.now;
 
@@ -48,7 +48,16 @@ class AccountGateway extends AccountAccess {
     return identity != null && await credentials?.read(store.keyOf(identity)) != null;
   }
 
-  void _cancelRecovery() { _recoveryEpoch++; _recoveryClient?.dispose(); _recoveryClient = null; }
+  void _cancelRecovery() {
+    _recoveryEpoch++;
+    final client = _recoveryClient;
+    if (identical(client, _active?.gateway.adapter)) {
+      client?.cancelRequests();
+    } else {
+      client?.dispose();
+    }
+    _recoveryClient = null;
+  }
 
   @override
   Future<void> forgetCredential() async {
@@ -159,18 +168,45 @@ class AccountGateway extends AccountAccess {
   @override
   Future<GatewayResult<LoginView>> loginRemembered(String account, String password, {required bool remember, String? schoolId}) => _login(account, password, remember: remember, schoolId: schoolId);
 
-  Future<GatewayResult<LoginView>> _login(String account, String password, {bool? remember, String? schoolId}) {
+  @override
+  Future<GatewayResult<LoginView>> changeAdapter(String schoolId, String password, {required int expectedGeneration}) {
+    final active = _active;
+    if (active == null || generation != expectedGeneration) return Future.value(_changed());
+    return _login(active.identity.loginId, password, schoolId: schoolId, expected: active);
+  }
+
+  Future<GatewayResult<LoginView>> _login(
+    String account,
+    String password, {
+    bool? remember,
+    String? schoolId,
+    _AccountContext? expected,
+  }) {
     _cancelRecovery();
     return _guard(() async {
-    final pending = await _transition.synchronized(() {
-      if (_closed) return null;
-      _cancelPending();
-      final candidate = _PendingLogin(epoch: _attemptEpoch, auth: EduAuth(adapter: _newClient(schoolId: schoolId), now: _now), remember: remember, credential: remember == true ? RememberedCredential(account: account, password: password) : null);
-      _pending = candidate;
-      return candidate;
-    });
-    if (pending == null) return _loginRequired();
-    return _finishLogin(pending, await pending.auth.login(account, password));
+      final pending = await _transition.synchronized(() {
+        if (_closed) return null;
+        _cancelPending();
+        if (expected != null && !identical(expected, _active)) return null;
+        final adapter = _newClient(schoolId: schoolId);
+        if (expected != null &&
+            (adapter.school.origin != expected.identity.source ||
+                adapter.school.adapterId == expected.gateway.adapter.school.adapterId)) {
+          adapter.dispose();
+          return null;
+        }
+        final candidate = _PendingLogin(
+          epoch: _attemptEpoch,
+          auth: EduAuth(adapter: adapter, now: _now),
+          expected: expected?.identity,
+          remember: remember,
+          credential: remember == true ? RememberedCredential(account: account, password: password) : null,
+        );
+        _pending = candidate;
+        return candidate;
+      });
+      if (pending == null) return expected == null ? _loginRequired() : _changed();
+      return _finishLogin(pending, await pending.auth.login(account, password));
     });
   }
 
@@ -551,28 +587,67 @@ class AccountGateway extends AccountAccess {
     await store.saveBinding(identity,AccountAdapterBinding(schoolId:client.school.id,adapterId:client.school.adapterId,adapterVersion:client.version));
   }
 
-  Future<GatewayResult<bool>> _refreshScript(_AccountContext context) => _guard(() => _transition.synchronized(() async {
-    if(!identical(context,_active)||_closed)return _changed();
-    final binding=await store.bindingOf(context.identity);
-    if(binding==null||binding.adapterId.startsWith('builtin.'))return _ok(true);
-    final candidate=_newClient(source:context.identity.source,binding:binding);
-    if(candidate is! ScriptAdapter) {candidate.dispose();return _ok(true);}
-    final current=context.gateway.adapter;
-    if(current is ScriptAdapter && current.plugin.digest==candidate.plugin.digest){candidate.dispose();return _ok(true);}
-    await _pause(context);
+  final _leaseZone = Object();
+  @override
+  Future<T> withSyncAdapter<T>(Future<T> Function() run) async {
+    final context = _active;
+    if (context == null) return run();
+    final result = context.gateway.adapter.school.adapterId.startsWith('builtin.')
+        ? _ok(true) : await _refreshScript(context);
+    context.syncLeases++;
     try {
-      final database=context.gateway.database;
-      await _migrateScriptBinding(candidate,binding,context.identity,database);
-      final next=EduCampusGateway(database:database,adapter:candidate,now:_now);
-      final restored=await next.restoreSession();
-      if(!restored.ok){candidate.dispose();return _fail(restored.error!.code,restored.error!.message);}
-      context.gateway=next;current.dispose();return _ok(true);
-    } finally {context.accepting=true;}
-  }));
+      return await runZoned(run, zoneValues: {_leaseZone: (context, result.error)});
+    } finally {
+      context.syncLeases--;
+    }
+  }
+
+  Future<GatewayResult<bool>> _refreshScript(_AccountContext context) => _guard(
+    () => _transition.synchronized(() async {
+      if (!identical(context, _active) || _closed) return _changed();
+      if (context.syncLeases > 0 || context.inflight > 0) return _ok(true);
+      final binding = await store.bindingOf(context.identity);
+      if (binding == null || binding.adapterId.startsWith('builtin.')) return _ok(true);
+      final candidate = _newClient(source: context.identity.source, binding: binding);
+      if (candidate is! ScriptAdapter) {
+        candidate.dispose();
+        return _ok(true);
+      }
+      final current = context.gateway.adapter;
+      if (current is ScriptAdapter && current.plugin.digest == candidate.plugin.digest) {
+        candidate.dispose();
+        return _ok(true);
+      }
+      if (context.inflight > 0 || context.syncLeases > 0) {
+        candidate.dispose();
+        return _ok(true);
+      }
+      context.accepting = false;
+      try {
+        final database = context.gateway.database;
+        await _migrateScriptBinding(candidate, binding, context.identity, database);
+        final next = EduCampusGateway(database: database, adapter: candidate, now: _now);
+        final restored = await next.restoreSession();
+        if (!restored.ok) {
+          candidate.dispose();
+          return _fail(restored.error!.code, restored.error!.message);
+        }
+        context.gateway = next;
+        current.dispose();
+        return _ok(true);
+      } finally {
+        context.accepting = true;
+      }
+    }),
+  );
 
   Future<GatewayResult<T>> _dispatch<T>(Future<GatewayResult<T>> Function(EduCampusGateway gateway) operation, {bool recover = false}) async {
     final context = _active;
     final expectedGeneration = generation;
+    if (Zone.current[_leaseZone] case (final _AccountContext owner, final GatewayError? error)) {
+      if (!identical(owner, context)) return _changed();
+      if (recover && error != null) return _fail(error.code, error.message);
+    }
     if (_changing || (context != null && !context.accepting)) return _changed();
     if (_closed || context == null) return _loginRequired();
     if(recover && !context.gateway.adapter.school.adapterId.startsWith('builtin.')) {
@@ -616,13 +691,21 @@ class AccountGateway extends AccountAccess {
     final epoch = _recoveryEpoch;
     bool active() => !_closed && identical(context, _active) && context.accepting && epoch == _recoveryEpoch;
     EduAdapter? client;
+    ScriptAdapter? reusedScript;
     try {
       final saved = await credentials!.read(store.keyOf(context.identity));
       if (!active()) return _changed();
       if (saved == null) return _fail(GatewayCode.sessionExpired, '会话已失效，请登录或开启记住账号');
       await context.drain();
       if (!active()) return _changed();
-      client = _newClient(source: context.identity.source, binding: await store.bindingOf(context.identity));
+      // 会话恢复属于当前请求及其同步轮次。复用脚本适配保留本轮包与配额，不能从新目录另选版本。
+      final current = context.gateway.adapter;
+      reusedScript = current is ScriptAdapter ? current : null;
+      client = reusedScript ?? _newClient(source: context.identity.source, binding: await store.bindingOf(context.identity));
+      if(client is ScriptAdapter){
+        if(client.requiresConsent?.call(false)==true)return _fail(GatewayCode.adapterUnavailable,'此版本尚未获得授权');
+        client.automaticLogin=true;
+      }
       _recoveryClient = client;
       final auth = EduAuth(adapter: client, now: _now);
       final login = await auth.login(saved.account, saved.password);
@@ -647,7 +730,7 @@ class AccountGateway extends AccountAccess {
           if (previous == null) { await context.gateway.database.clearSession(); } else { await context.gateway.database.writeSession(previous); }
           return _changed();
         }
-        context.gateway.adapter.dispose();
+        if (!identical(context.gateway.adapter, client)) context.gateway.adapter.dispose();
         context.gateway = EduCampusGateway(database: context.gateway.database, adapter: client!, now: _now);
         context.sessionRevision++;
         _recoveryClient = null;
@@ -658,7 +741,11 @@ class AccountGateway extends AccountAccess {
       campusLog('[AccountGateway] action=recover errorType=${error.runtimeType}\n$stack');
       context.recoveryBlocked = true;
       return _fail(GatewayCode.sessionExpired, '无法自动恢复登录，请手动登录');
-    } finally { client?.dispose(); if (identical(client, _recoveryClient)) _recoveryClient = null; }
+    } finally {
+      reusedScript?.automaticLogin = false;
+      if (!identical(client, reusedScript)) client?.dispose();
+      if (identical(client, _recoveryClient)) _recoveryClient = null;
+    }
   }
 
   @override
@@ -758,6 +845,7 @@ class _PendingLogin {
 class _AccountContext {
   _AccountContext({required this.identity, required this.session, required this.gateway});
   final AccountIdentity identity;
+  int syncLeases=0;
   SessionView session;
   EduCampusGateway gateway;
   Future<GatewayResult<bool>>? recovery;

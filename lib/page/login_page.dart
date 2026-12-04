@@ -14,6 +14,8 @@ import 'package:superxd/app_session.dart';
 import 'package:superxd/application/app_health.dart';
 import 'package:superxd/application/edu_schools.dart';
 import 'package:superxd/domain/school_profile.dart';
+import 'package:superxd/domain/gateway_code.dart';
+import 'package:superxd/page/edu_plugins_page.dart';
 import 'package:superxd/page/school_pages.dart';
 import 'package:superxd/application/app_updates.dart';
 import 'package:superxd/domain/painting.dart';
@@ -164,12 +166,34 @@ class _LoginPageState extends State<LoginPage> {
     if (mounted) await showCampusNotice(context, message);
   }
 
+  // 用插件学校登录、这个插件还没同意（或新版本要的权限变多，规范 14.4）：先弹授权说明，同意了用同一组学号与密码重试一次，
+  // 只在还停在这页、账号代次与所选学校都没变时重试；没同意就停下，不再弹「请先确认」（人工决策见 edu_plugins_page.dart 文件头 12-03 22:47:01）。
+  // 返回空是这里弹不了（没有插件编排），照常写原因；真是同意了、可以重试；假是没同意或页面已变，停下不再提示。
+  Future<bool?> _consent(EduSchoolEntry? school) async {
+    final plugins = widget.schools?.plugins;
+    if (plugins == null || school == null) return null;
+    if (!mounted) return false;
+    final agreed = await showEduPluginConsent(context, plugins, school.profile.adapterId, school: school.profile);
+    return agreed && mounted && _generation == widget.gateway.generation && _school?.profile.id == school.profile.id;
+  }
+
   Future<void> _login() async {
     if (!_canLogin) return;
     setState(() => _busy = true);
     _attemptStarted = true;
+    final account = _account.text.trim(), password = _password.text, school = _school;
     try {
-      final result = await widget.gateway.loginRemembered(_account.text.trim(), _password.text, remember: _remember, schoolId: _school?.profile.id);
+      var result = await widget.gateway.loginRemembered(account, password, remember: _remember, schoolId: school?.profile.id);
+      var declined = false;
+      if (result.error?.code == GatewayCode.adapterConsentRequired) {
+        switch (await _consent(school)) {
+          case true:
+            result = await widget.gateway.loginRemembered(account, password, remember: _remember, schoolId: school?.profile.id);
+          case false:
+            declined = true;
+          case null:
+        }
+      }
       if (!mounted) return;
       // 登录成功时让系统的自动填充（密码管理器）有机会记下这对账号密码；其余情况不保存。
       if (result.ok && result.needsInput == null) TextInput.finishAutofillContext();
@@ -183,7 +207,7 @@ class _LoginPageState extends State<LoginPage> {
         );
         if (!mounted) return;
         if (error != null) await _notice(error);
-      } else if (!result.ok) {
+      } else if (!result.ok && !declined) {
         await _notice(result.error?.message ?? '登录未完成');
       }
       // 成功仅由账号协调器发布新的generation，不由页面自行翻loggedIn。

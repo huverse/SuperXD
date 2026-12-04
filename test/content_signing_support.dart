@@ -22,7 +22,8 @@ class TestSigning {
     final keys = [
       TrustedSigningKey('release-test', await publicKeyOfSeed(releaseSeed), {SignedContent.release}),
       TrustedSigningKey('notes-test', await publicKeyOfSeed(notesSeed), {SignedContent.notes, SignedContent.rollout, SignedContent.cinema}),
-      TrustedSigningKey('offline-test', await publicKeyOfSeed(offlineSeed), {SignedContent.release, SignedContent.notes, SignedContent.rollout, SignedContent.cinema}),
+      TrustedSigningKey('eduplugin-test', await publicKeyOfSeed(List.filled(32, 4)), {SignedContent.eduPlugin}),
+      TrustedSigningKey('offline-test', await publicKeyOfSeed(offlineSeed), {...SignedContent.values}),
     ];
     final impostor = [TrustedSigningKey('release-test', await publicKeyOfSeed(strangerSeed), {SignedContent.release, SignedContent.notes})];
     return TestSigning._(
