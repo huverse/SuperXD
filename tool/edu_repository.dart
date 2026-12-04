@@ -258,7 +258,11 @@ Future<void> main(List<String> args) async {
         'version': unchanged ? prior['version'] : next['version'],
       }),
     );
-    stdout.writeln('[EduRepository] action=$command changed=${!unchanged}');
+    stdout.writeln(
+      command == 'check'
+          ? '[EduRepository] action=check result=ok comparedPrevious=${prior != null}'
+          : '[EduRepository] action=build changed=${!unchanged}',
+    );
   } catch (error, stack) {
     stderr.writeln(
       error is FormatException

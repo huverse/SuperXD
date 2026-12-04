@@ -127,9 +127,9 @@
 - CI 把全量测试按文件大小分 4 片并行、带覆盖率跑，汇总作业 Flutter analyze and test 合并四份覆盖率后由 tool/coverage_check.dart 算 lib 的行覆盖率，低于工具里的门槛就失败（[人工决策] 在 ci.yml）；本机复现先 flutter test --coverage 再 dart run 它。CI 与发版里会触发原生构建钩子的命令经 tool/ci_native_retry.sh 跑：sqlite3、wxscan 的 TFLite 与 libmpv 预编译库按版本缓存，只有它们下载失败时才整条重跑，最多 3 次；各包钩子的结果另按 pubspec.lock 缓存，依赖没变时 wxscan 不再现装 Rust 工具链、现编。Android build 编完开发包的 arm64 profile 包后由 tool/apk_size_check.dart 查体积预算（超了失败，有意变大在同一个 PR 里调高预算并写原因，口径见文件头）。Relay server test 同样带覆盖率跑服务端测试（npm run coverage），报告是产物 relay-coverage，先不设门槛。
 - edu_plugins/kingo：GPL-3.0-or-later 的青果 JS 参考插件，清单与纯 JS 源码；对拍在 edu_script_kingo_test.dart，共用配额在 edu_script_pacing_test.dart。
 - ios_engine_smoke.dart：iOS CI 模拟器入口先加载 JS 引擎求值再进正式 main，失败退出；复用原调试构建，正式包入口不变。
-- edu_runner.dart：用合成样本离线运行脚本的全部能力；edu_runner_test.dart 验证请求匹配、预算和输出契约。
+- edu_runner.dart：用合成样本离线运行脚本的全部能力，差异带位置与掩码预览，预期失败用单行结果；edu_runner_test.dart 验证请求匹配、预算和输出契约。
 - edu_types.dart：从 platform.md 生成 types/edu_plugin.d.ts，CI 检查产物是否过时。
-- edu_repository.dart、edu_scan.mjs、edu_stage.dart：适配仓库共用的投稿检查、目录准备和公网核对工具，运行方式见文件头。
+- edu_repository.dart、edu_scan.mjs、edu_stage.dart：适配仓库共用的投稿检查、目录准备和公网核对工具，运行方式见文件头。edu_scan_test.mjs 检查错误位置与敏感值隐藏，服务端 CI 安装依赖后运行。
 - edu_plugin_pack.dart：本机插件目录确定性打包，校验 .sxdedu 文件范围与大小；运行方式见文件头。
 - tool 下其余是手动入口，不进 CI（发版三个工具由发版流水线调用），运行方式见各文件头：
   - 访问真实服务，只在授权环境与授权账号上手动运行：verify_edu.dart、verify_grades.dart（教务）、verify_chaoxing.dart（学习通，输出脱敏）。

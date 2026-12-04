@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:superxd/domain/campus_log.dart';
 
 import '../tool/edu_runner.dart';
 import '../tool/edu_types.dart';
@@ -30,7 +31,11 @@ void main() {
           isA<FormatException>().having(
             (e) => e.message,
             'path',
-            contains('requests[0].$key'),
+            allOf(
+              contains('requests[0].$key'),
+              contains('expected='),
+              contains('actual='),
+            ),
           ),
         ),
       );
@@ -106,6 +111,88 @@ void main() {
           ),
         ),
       );
+    }
+  });
+
+  test('预期失败只报告步骤，意外失败保留宿主诊断，日志出口恢复', () async {
+    final dir = await Directory.systemTemp.createTemp('edu-expected-');
+    addTearDown(() => dir.delete(recursive: true));
+    await Directory('${dir.path}/samples').create();
+    final manifest = jsonDecode(
+      await File('edu_plugins/kingo/manifest.json').readAsString(),
+    ) as Map;
+    manifest['capabilities'] = ['password', 'profile', 'terms'];
+    await File('${dir.path}/manifest.json').writeAsString(jsonEncode(manifest));
+    await File('${dir.path}/index.js').writeAsString(
+      "defineAdapter({login:({password})=>{if(password==='synthetic-wrong')throw sxd.fail('INVALID_CREDENTIALS');return {status:'ok',loginId:'synthetic'};},profile:()=>({loginId:'synthetic'}),terms:()=>({terms:[]})});",
+    );
+    final suite = {
+      'format': 1,
+      'scenarios': [
+        {
+          'school': {
+            'name': '示例学院',
+            'origin': 'https://example.edu',
+            'options': <String, String>{},
+          },
+          'requests': <Object?>[],
+          'calls': [
+            {
+              'method': 'login',
+              'input': {
+                'account': 'synthetic',
+                'password': 'synthetic-wrong',
+                'captcha': '',
+              },
+              'failure': 'invalidCredentials',
+            },
+            {
+              'method': 'login',
+              'input': {
+                'account': 'synthetic',
+                'password': 'synthetic',
+                'captcha': '',
+              },
+              'expect': {'status': 'ok', 'loginId': 'synthetic'},
+            },
+            {
+              'method': 'profile',
+              'input': <String, Object?>{},
+              'expect': {'loginId': 'synthetic'},
+            },
+            {
+              'method': 'terms',
+              'input': <String, Object?>{},
+              'expect': {'terms': <Object?>[]},
+            },
+          ],
+        },
+      ],
+    };
+    final file = File('${dir.path}/samples/suite.json');
+    await file.writeAsString(jsonEncode(suite));
+    final original = campusLog, logs = <String>[];
+    void record(String line) => logs.add(line);
+    campusLog = record;
+    try {
+      await runEduSamples(dir);
+      expect(
+        logs.where(
+          (line) => line.contains('expectedFailure=invalidCredentials'),
+        ),
+        hasLength(1),
+      );
+      expect(logs.join(), isNot(contains('ScriptAdapter')));
+      expect(identical(campusLog, record), isTrue);
+      final unexpected = jsonDecode(jsonEncode(suite)) as Map;
+      unexpected['scenarios'][0]['calls'][0]['failure'] = 'sessionExpired';
+      await file.writeAsString(jsonEncode(unexpected));
+      logs.clear();
+      await expectLater(runEduSamples(dir), throwsFormatException);
+      expect(logs.join(), contains('ScriptAdapter'));
+      expect(identical(campusLog, record), isTrue);
+    } finally {
+      campusLog = original;
     }
   });
   test('生成声明与公开契约和宿主源码一致', () {

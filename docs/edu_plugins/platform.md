@@ -629,7 +629,7 @@ declare const sxd: {
 - requests 每项必填 method、url、body（无正文时为空串）、response。按执行顺序逐字节核对请求方法、完整地址、正文；不能用通配符。response 为 status、headers，以及 body（UTF-8 文本）或 bodyBase64 二选一，单项最多 4MiB。样本都是合成数据。
 - calls 每项为 method、input、expect 或 failure。method 取 login、refreshCaptcha、profile、terms、schedule、grades、bells；input 同第 10 节，没参数用空对象。expect 是插件输出的完整 JSON，对象键顺序不影响比较。failure 是 EduFailure 的宿主分类（例如 pageChanged、failed），用于故意失败的测试。
 - 每项清单能力必须至少执行一次成功样本；login 对应 password，refreshCaptcha 对应 captcha。每步输出先由 ScriptAdapter 校验再比期望。请求不匹配、缺少样本或未用完样本都失败，不能用预期失败掩盖未匹配请求。
-- tool/edu_runner.dart 接插件目录，复用应用的 ScriptAdapter、ScriptRuntime 和预算。样本环境将 Date.now 固定为 1790000000000，Math.random 固定为 0.5，缓存破除参数也逐字节匹配。所有 HTTP 由样本替身提供，未知请求直接失败。报告只给不同字段的路径，避免输出凭据。源码与样本目录分开打包，samples 不进入 .sxdedu。
+- tool/edu_runner.dart 接插件目录，复用应用的 ScriptAdapter、ScriptRuntime 和预算。样本环境将 Date.now 固定为 1790000000000，Math.random 固定为 0.5，缓存破除参数也逐字节匹配。所有 HTTP 由样本替身提供，未知请求直接失败。报告给出不同字段路径、首个差异位置、长度与最多240字符的期望/实际预览；常见凭据字段掩码。按预期发生的失败只报告一行步骤结果，意外失败保留宿主诊断。源码与样本目录分开打包，samples 不进入 .sxdedu。
 
 ## 17. 隐私、合规与数据保留
 

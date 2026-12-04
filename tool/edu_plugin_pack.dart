@@ -15,6 +15,7 @@ Future<void> main(List<String> args) async {
   }
   try {
     await packEduPlugin(Directory(args[0]), File(args[1]));
+    stdout.writeln('[EduPack] result=ok bytes=${await File(args[1]).length()}');
   } on EduPluginInvalid catch (error) {
     stderr.writeln(error.message);
     exitCode = 1;

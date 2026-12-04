@@ -1,9 +1,13 @@
 // 合成样本运行器：PUB_HOSTED_URL=https://pub.dev dart run tool/edu_runner.dart <插件目录>
 // samples/suite.json 的格式见 docs/edu_plugins/platform.md 第16节。
 // ScriptAdapter 负责运行时、网络边界与结果契约，传输只由样本应答。对不上请求立即失败。
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+
+import 'package:synchronized/synchronized.dart';
+import 'package:superxd/domain/campus_log.dart';
 
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -58,9 +62,62 @@ String? eduSampleDifference(
   return expected == actual ? null : path;
 }
 
-Future<void> runEduSamples(
+// 工具独占这一段日志出口；成功及预期失败只报告一步，异常仍保留宿主诊断。
+final _sampleRunLock = Lock();
+Future<void> runEduSamples(Directory directory, {int appBuild = 0x7fffffff}) =>
+    _sampleRunLock.synchronized(() async {
+      final previous = campusLog;
+      final diagnostics = <String>[];
+      campusLog = (message) {
+        diagnostics.add(message);
+        if (diagnostics.length > 4) diagnostics.removeAt(0);
+      };
+      try {
+        await _runEduSamples(
+          directory,
+          appBuild: appBuild,
+          report: previous,
+          diagnostics: diagnostics,
+        );
+      } catch (_) {
+        for (final line in diagnostics) {
+          previous(line);
+        }
+        rethrow;
+      } finally {
+        campusLog = previous;
+      }
+    });
+
+// 只对离线样本提供短预览，凭据键值掩码，长正文指出第一个不同字符的位置。
+String _preview(Object? value) {
+  var text = value is String ? value : jsonEncode(value);
+  text = text.replaceAllMapped(
+    RegExp(
+      r'("?(?:password|passwd|pwd|cookie|token|secret|account|xh|loginId)"?\s*[:=]\s*)("[^"]*"|[^&\s,}]+)',
+      caseSensitive: false,
+    ),
+    (match) => '${match[1]}[redacted]',
+  );
+  return jsonEncode(text.length > 240 ? '${text.substring(0, 240)}…' : text);
+}
+
+String _requestDifference(Object? expected, String actual) {
+  final text = expected is String ? expected : jsonEncode(expected);
+  var offset = 0;
+  while (offset < text.length &&
+      offset < actual.length &&
+      text[offset] == actual[offset]) {
+    offset++;
+  }
+  return 'offset=$offset expectedLength=${text.length} actualLength=${actual.length} expected=${_preview(expected)} actual=${_preview(actual)}';
+}
+
+Future<void> _runEduSamples(
   Directory directory, {
-  int appBuild = 0x7fffffff,
+  required int appBuild,
+  required void Function(String) report,
+  required List<String> diagnostics,
 }) async {
   final manifest = EduPluginManifest.decode(
     await File('${directory.path}/manifest.json').readAsBytes(),
@@ -110,7 +167,7 @@ Future<void> runEduSamples(
       }.entries) {
         if (expected[entry.key] != entry.value) {
           mismatch =
-              'scenarios[$scenarioIndex].requests[${cursor - 1}].${entry.key} 不匹配';
+              'samples/suite.json scenarios[$scenarioIndex].requests[${cursor - 1}].${entry.key} 不匹配 ${_requestDifference(expected[entry.key], entry.value)}';
           throw FormatException(mismatch!);
         }
       }
@@ -146,6 +203,7 @@ Future<void> runEduSamples(
             method = call['method'] as String;
         final input = call['input'] as Map<String, dynamic>;
         output = null;
+        diagnostics.clear();
         EduAdapterException? failure;
         try {
           switch (method) {
@@ -180,6 +238,9 @@ Future<void> runEduSamples(
               'scenarios[$scenarioIndex].calls[$callIndex].failure 不匹配',
             );
           }
+          report(
+            '[EduRunner] scenario=${scenarioIndex + 1} step=${callIndex + 1} method=$method expectedFailure=${failure!.failure.name}',
+          );
         } else {
           if (failure != null) {
             throw FormatException(
@@ -196,6 +257,9 @@ Future<void> runEduSamples(
             );
           }
           succeeded.add(method);
+          report(
+            '[EduRunner] scenario=${scenarioIndex + 1} step=${callIndex + 1} method=$method result=ok',
+          );
         }
       }
       if (cursor != requests.length) {

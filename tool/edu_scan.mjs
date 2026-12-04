@@ -5,7 +5,15 @@ import path from 'node:path';
 import ts from '../server/node_modules/typescript/lib/typescript.js';
 
 const directory = process.argv[2];
-const fail = (reason) => { throw new Error(reason); };
+let activeNode;
+const location = (sourceFile, node) => {
+  const position = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
+  return sourceFile.fileName + ':' + (position.line + 1) + ':' + (position.character + 1);
+};
+const fail = (reason) => {
+  const hint = reason.startsWith('network:') ? ' 请在请求处写可静态解析的 url、method、purpose，并核对 network' : '';
+  throw new Error(location(source, activeNode ?? source) + ' ' + reason + hint);
+};
 const manifest = JSON.parse(fs.readFileSync(path.join(directory, 'manifest.json'), 'utf8'));
 const source = ts.createSourceFile('index.js', fs.readFileSync(path.join(directory, 'index.js'), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
 const constants = new Map();
@@ -36,6 +44,7 @@ const allowed = (text,method=null,purpose=null) => schools.every(school => {
 try {
   if (source.parseDiagnostics.length) fail('syntax');
   walk(source, node => {
+    activeNode = node;
     if (node.kind === ts.SyntaxKind.ImportKeyword || ts.isImportDeclaration(node)) fail('dangerous:import');
     if (ts.isIdentifier(node) && ['eval','Function','WebAssembly','fetch','XMLHttpRequest','require'].includes(node.text)) fail('dangerous:'+node.text);
     if (ts.isElementAccessExpression(node)) {
@@ -61,22 +70,38 @@ try {
       if (url===null || method===null || purpose===null || !allowed(url,method,purpose)) fail('network:request');
     }
   });
-  const scanSample = (value, key='') => {
-    if (typeof value === 'string') {
-      if (/(?<!\d)1[3-9]\d{9}(?!\d)|(?<!\d)\d{17}[\dXx](?!\d)/.test(value)) fail('samples:personal-number');
-      if (/^(name|teacher|className|loginId|account|password)$/.test(key) &&
-          value && !/synthetic|example|合成|示例|同学[甲乙]|教师[甲乙]/i.test(value)) fail('samples:synthetic-identity');
-      if (value.startsWith('{') || value.startsWith('[')) {
-        let nested; try { nested=JSON.parse(value); } catch { return; }
-        scanSample(nested);
+  const sampleText = fs.readFileSync(path.join(directory, 'samples/suite.json'), 'utf8');
+  const sampleSource = ts.parseJsonText('samples/suite.json', sampleText);
+  const scanSample = (node, sourceFile, field, key = '', anchor = null) => {
+    const at = anchor ?? location(sourceFile, node);
+    const reject = (reason, hint) => { throw new Error(at + ' ' + field + ' ' + reason + ' ' + hint); };
+    if (ts.isStringLiteralLike(node)) {
+      const value = key === 'bodyBase64' ? Buffer.from(node.text, 'base64').toString('utf8') : node.text;
+      if (/(?<!\d)1[3-9]\d{9}(?!\d)|(?<!\d)\d{17}[\dXx](?!\d)/.test(value)) {
+        reject('samples:personal-number', '检测到号码形状，请替换为合成标识（值已隐藏）');
       }
-    } else if (Array.isArray(value)) value.forEach(item=>scanSample(item,key));
-    else if (value && typeof value === 'object') Object.entries(value).forEach(([name,item])=>{
-      if (name==='bodyBase64') {
-        scanSample(Buffer.from(item,'base64').toString('utf8'),'body');
-      } else scanSample(item,name);
-    });
+      if (/^(name|teacher|className|loginId|account|password)$/.test(key) &&
+          value && !/synthetic|example|合成|示例|同学[甲乙]|教师[甲乙]/i.test(value)) {
+        reject('samples:synthetic-identity', '该字段需包含 synthetic、example、合成或示例等标记（值已隐藏）');
+      }
+      if (value.startsWith('{') || value.startsWith('[')) {
+        const nested = ts.parseJsonText('embedded.json', value);
+        if (!nested.parseDiagnostics.length && nested.statements.length) {
+          scanSample(nested.statements[0].expression, nested, field + (key === 'bodyBase64' ? '<base64>' : '<json>'), '', at);
+        }
+      }
+    } else if (ts.isArrayLiteralExpression(node)) {
+      node.elements.forEach((child, index) => scanSample(child, sourceFile, field + '[' + index + ']', key, anchor));
+    } else if (ts.isObjectLiteralExpression(node)) {
+      node.properties.forEach(property => {
+        const name = property.name.text;
+        scanSample(property.initializer, sourceFile, field + '.' + name, name, anchor);
+      });
+    }
   };
-  scanSample(JSON.parse(fs.readFileSync(path.join(directory,'samples/suite.json'),'utf8')));
+  if (sampleSource.parseDiagnostics.length || !sampleSource.statements.length) {
+    throw new Error('samples/suite.json syntax:json 格式无效');
+  }
+  scanSample(sampleSource.statements[0].expression, sampleSource, '$');
   process.stdout.write('[EduScan] result=ok\n');
 } catch (error) { process.stderr.write(error.message+'\n');process.exitCode=1; }
