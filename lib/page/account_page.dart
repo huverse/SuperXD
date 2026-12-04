@@ -175,6 +175,9 @@ class _AccountPageState extends State<AccountPage> {
   // [人工决策-2026-12-03 22:47:01] 教务账号页的「适配」一组（P4，用户看过效果图 mock/p4_row3.png 后选推荐）：当前适配一行（插件写教务系统、
   // 版本与审核，点进插件详情；内置写「内置 · 跟着应用更新」、只读），同一来源还有别的适配时「换一个适配」，有上一版时「回滚到 x.y.z」（先确认），
   // 最后是「教务插件」入口（显隐同选择学校页，见 edu_plugins_page.dart 文件头）；没有绑定信息的账号只有入口，什么都没有就不画这一组。
+  // [人工决策-2026-12-04 14:28:38] 已装的版本和账号在用的不一样时（新版装好了，账号要等下一轮同步才换，见 lib/gateway/CLAUDE.md 关键规则）
+  // 改上一条的写法（用户看过效果图 mock/acct_version_compare.png 后选方案 A）：版本下面一行灰字「下次同步换成 x」（主版本不同再写要重新登录）；
+  // 上一版正是账号在用的那版时，「回滚到」写成「继续用 x」，确认框写下次同步不换；上一版更新时写「换成 x」（eduRollbackLabel）。
   List<Widget> _adapterRows(EduSchools schools) {
     final colors = CampusPalette.of(context);
     final secondary = TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant);
@@ -184,6 +187,9 @@ class _AccountPageState extends State<AccountPage> {
     final plugins = schools.plugins;
     final plugin = info == null ? null : plugins?.byId(info.binding.adapterId);
     final previous = info != null && info.canRollback ? plugins?.distribution?.previousVersion(info.binding.adapterId) : null;
+    final installedVersion = plugin?.package.manifest.version;
+    final pending = info != null && installedVersion != null && installedVersion.toString() != info.binding.adapterVersion ? installedVersion : null;
+    final keep = pending != null && previous?.toString() == info!.binding.adapterVersion;
     const rowPadding = EdgeInsets.symmetric(horizontal: 20);
     void push(Widget page) => unawaited(Navigator.of(context).push(CampusPageRoute<void>(builder: (_) => page)));
     return [
@@ -195,6 +201,10 @@ class _AccountPageState extends State<AccountPage> {
           ? DotSeparatedText('内置 · 跟着应用更新', style: secondary)
           : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               DotSeparatedText([?plugin?.package.manifest.systemName, info.binding.adapterVersion, if (info.review == EduSchoolReview.reviewed) '已审核'].join(' · '), style: secondary),
+              if (pending != null) ...[
+                const SizedBox(height: CampusGap.hairline),
+                Text(info.binding.adapterVersion.split('.').first == '${pending.major}' ? '下次同步换成 $pending' : '下次同步换成 $pending，要重新登录', style: secondary),
+              ],
               if (info.review == EduSchoolReview.unreviewed) ...[const SizedBox(height: CampusGap.hairline), const EduAttention('本机安装，未审核')],
               if (plugin == null) ...[const SizedBox(height: CampusGap.hairline), const EduAttention('不可用')]
               else if (eduUnavailableReason(plugins!, plugin) case final reason?) ...[const SizedBox(height: CampusGap.hairline), EduAttention(reason)],
@@ -206,7 +216,7 @@ class _AccountPageState extends State<AccountPage> {
       if (info != null && info.alternatives.isNotEmpty)
         ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.swapDevice), trailing: const CampusIcon(CampusIcons.next), title: const Text('换一个适配'), enabled: !_busy, onTap: () => unawaited(_changeAdapter(schools, info))),
       if (info != null && previous != null)
-        ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.restore), title: Text('回滚到 $previous'), enabled: !_busy, onTap: () => unawaited(rollbackEduPlugin(context, plugins!, info.binding.adapterId))),
+        ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.restore), title: Text(keep ? '继续用 $previous' : eduRollbackLabel(previous, installedVersion!)), enabled: !_busy, onTap: () => unawaited(rollbackEduPlugin(context, plugins!, info.binding.adapterId, keep: keep))),
       if (eduPluginsVisible(plugins))
         ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.puzzle), trailing: const CampusIcon(CampusIcons.next), title: const Text('教务插件'), enabled: !_busy, onTap: () => push(EduPluginsPage(plugins: plugins!))),
     ];
