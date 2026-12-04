@@ -55,7 +55,7 @@ class RelayEduDistribution implements EduDistributionSource {
   Future<({EduCatalogCopy? copy, String? etag})> refresh(String? etag) async {
     final rejected = <EduDistributionLocation>{};
     _rejected = rejected;
-    var reason = '没有可用的目录来源';
+    var failure = const EduPluginInvalid('catalog', '没有可用的目录来源');
     for (final source in locations) {
       try {
         final response = await _http.send(
@@ -80,17 +80,18 @@ class RelayEduDistribution implements EduDistributionSource {
         if (error is SignedEnvelopeException || error is FormatException) {
           rejected.add(source);
         }
-        reason = error is EduPluginInvalid
-            ? error.message
-            : error is SignedEnvelopeException
-            ? '目录签名未通过'
-            : '无法读取教务插件目录';
+        failure = error is EduPluginInvalid
+            ? error
+            : EduPluginInvalid(
+                'catalog',
+                error is SignedEnvelopeException ? '目录签名未通过' : '无法读取教务插件目录',
+              );
         campusLog(
           '[EduPlugins] action=refresh errorType=${error.runtimeType}${error is EduPluginInvalid ? ' field=${error.field}' : ''}\n$stack',
         );
       }
     }
-    throw EduPluginInvalid('catalog', reason);
+    throw failure;
   }
 
   @override

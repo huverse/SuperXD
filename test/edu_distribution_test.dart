@@ -301,6 +301,24 @@ void main() {
       source.close();
     }
   });
+
+  test('目录来源的404错误只带一个字段前缀', () async {
+    final source = RelayEduDistribution(
+      eduDistributionLocations(null),
+      client: MockClient((_) async => http.Response('', 404)),
+    );
+    addTearDown(source.close);
+    await expectLater(
+      source.refresh(null),
+      throwsA(
+        isA<EduPluginInvalid>().having(
+          (error) => error.message,
+          'message',
+          'catalog：目录服务器返回 404',
+        ),
+      ),
+    );
+  });
   late Directory dir;
   late EduPlugins manager;
   late EduDistribution distribution;
