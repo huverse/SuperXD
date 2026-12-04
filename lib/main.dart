@@ -209,11 +209,12 @@ void main() async {
     await folder.create(recursive: true);
     return SocialStore.open(path.join(folder.path, 'nearby.db'));
   });
-  // iOS 默认把应用数据带进 iCloud 备份与换机迁移：与安卓 data_extraction_rules.xml 排除的同一批（百宝箱、下载记录、字体包、日志与开发者设置、私信库）在这里标记排除；钥匙串见 ios/Runner/DeviceOnlyData.swift。
+  // iOS 默认把应用数据带进 iCloud 备份与换机迁移：与安卓 data_extraction_rules.xml 排除的同一批（百宝箱、下载记录、字体包、教务插件、日志与开发者设置、私信库）在这里标记排除；钥匙串见 ios/Runner/DeviceOnlyData.swift。
+  // [人工决策-2026-12-04 19:57:41] 整个 edu_plugins 目录排除出备份与换机迁移，会话快照留在账号库。
   if (Platform.isIOS) {
     unawaited(excludeFromBackup(
       folders: [
-        for (final folder in ['toolbox', 'backgroundDownloaderTaskRecords', 'backgroundDownloaderResumeData', 'backgroundDownloaderDatabase', 'font_packs']) Directory(path.join(support.path, folder)),
+        for (final folder in ['toolbox', 'backgroundDownloaderTaskRecords', 'backgroundDownloaderResumeData', 'backgroundDownloaderDatabase', 'font_packs', 'edu_plugins']) Directory(path.join(support.path, folder)),
         deviceOnly,
         Directory(path.join(socialDirectory, SocialSpaces.accountFolder)),
       ],

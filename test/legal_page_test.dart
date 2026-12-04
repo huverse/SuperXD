@@ -231,8 +231,8 @@ void main() {
         expect(rule.allMatches(extraction).length, 2, reason: 'data_extraction_rules 的云备份与换机迁移都要排除 $prefs');
       }
     }
-    // 本机诊断日志（应用专属外部目录的 logs，取不到时退回应用支持目录的 logs）与开发者设置同样只属于这台设备。
-    for (final rule in ['<exclude domain="external" path="logs/" />', '<exclude domain="file" path="logs/" />', '<exclude domain="file" path="developer.json" />']) {
+    // 本机诊断日志（应用专属外部目录的 logs，取不到时退回应用支持目录的 logs）、开发者设置与教务插件目录同样排除出系统备份与换机迁移。
+    for (final rule in ['<exclude domain="external" path="logs/" />', '<exclude domain="file" path="logs/" />', '<exclude domain="file" path="developer.json" />', '<exclude domain="file" path="edu_plugins/" />']) {
       expect(backup, contains(rule));
       expect(rule.allMatches(extraction).length, 2, reason: 'data_extraction_rules 的云备份与换机迁移都要有 $rule');
     }
