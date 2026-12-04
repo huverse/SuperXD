@@ -111,6 +111,7 @@
 # 教务插件目录与下载
 
 - 日常由适配仓库的发布流水线签名和上传，edu/plugins/ 与 Pages 只保留最近两份目录引用的包。公网核对成功后，流水线清理中转中不再引用的包，Pages 的部署产物只包含保留集。
+- 发布目录根层的 APK、字体包与渠道清单由主仓库 release.yml 管理；edu/ 整棵树由适配仓库流水线管理。应用发版清理时保护 edu/ 的所有文件与子目录，包括插件包及正在上传的临时文件。
 
 - 发布目录下的 edu/catalog.json 是原始签名信封。GET /v1/app/edu/catalog 返回相同字节，支持 ETag 与 If-None-Match。服务端校验文件大小和信封外形，客户端验签。
 - edu/plugins/ 存目录引用的 .sxdedu 文件。GET /v1/app/edu/plugins/:file 支持 Range 与条件请求。先放好包，再原子替换目录，即刻生效。两个接口免身份验证，各按来源限流；文件缺失返回 RELEASE_NOT_FOUND。上限见 src/common/relay_limits.ts。

@@ -121,6 +121,7 @@
 
 # 测试
 
+- release_cleanup_test.dart：在临时目录执行发版工作流的 rsync 清理命令，核对教务发布目录、当前安装包与字体保留，过期文件删除；需要本机有 bash 和 rsync。
 - 改哪个模块先跑该模块 CLAUDE.md「测试」一节；全局规范测试 project_structure_test.dart（分层（含 export、不许相对导入）、同层工具与游戏互不依赖、日志、请求记录、索引登记）与 code_conventions_test.dart（setState、IconButton tooltip、路由、lib/theme 以外不用 Material 的筹码加载圆环与下拉刷新、页面滚动区渐隐与不包 SafeArea 底边、顶栏玻璃圆钮、toImageSync 只用于云雾贴图、内嵌网页拖动归网页、界面文案长度、界面文案引号用「」、「甲 · 乙」说明行按项换行、字号与间距字面量只许减少），每次都跑。改发版工具或 CHANGELOG 版本节时跑 release_changelog_test.dart。
 - 基准图 golden_test.dart：登录、服务、我的、界面、成绩、百宝箱（含左滑露出的按钮）深浅两套，只在 Linux 上比、容差万分之一；改了样子是有意的，看过 test/failures 的差异图（CI 失败时是产物 golden-failures）再 flutter test --update-goldens test/golden_test.dart 重生成一起提交。界面库升级与主题改动都靠它把关。
 - 共用的测试支撑：flutter_test_config.dart（test 下每个文件的入口配置，游乐场快得不正常的门槛按真实时间算、测试里默认关掉）、fixture_campus_gateway.dart（合成数据教务网关，读 assets/fixtures）、page_fixture_support.dart（整应用页面测试的合成账号与教务数据）、toolbox_test_support.dart、form_layout_support.dart、text_fit_support.dart（扫一屏文字的裁切、孤字与单独成行的标点）、app_update_fakes.dart、content_signing_support.dart（测试用签名钥）、fake_relay.dart、chaoxing_fake_server.dart、chaoxing_fake_hub.dart。
