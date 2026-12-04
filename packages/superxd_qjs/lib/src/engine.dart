@@ -59,9 +59,6 @@ final class HostExecutionLease implements Finalizable {
 
 /// Quickjs engine for flutter.
 class FlutterQjs {
-  static bool acquireHostExecution() => jsAcquireHostExecution() != 0;
-  static void abandonHostExecution() => jsAbandonHostExecution();
-  static void releaseHostExecution() => jsReleaseHostExecution();
   static int get abandonedHostExecutions => jsAbandonedHostExecution();
   static HostExecutionLease? acquireHostLease() {
     final out = calloc<Int64>();

@@ -20,7 +20,6 @@ struct HostRegistry {
   uint64_t next_id{1};
   std::unordered_set<uint64_t> live_workers;
   uint64_t current_slot_id{0};
-  uint64_t legacy_slot_id{0};
   bool supervisor_held{false};
   bool abandoned{false};
   bool job_running{false};
@@ -46,7 +45,6 @@ static bool is_slot_occupied_locked(const HostRegistry &r) {
 
 static void prune_current_slot_locked(HostRegistry &r) {
   if (r.current_slot_id != 0 && !is_slot_occupied_locked(r)) {
-    if (r.legacy_slot_id == r.current_slot_id) r.legacy_slot_id = 0;
     r.current_slot_id = 0;
     r.abandoned = false;
     r.job_running = false;
@@ -68,39 +66,6 @@ extern "C"
 
   DLLEXPORT int32_t jsHasPendingJob(JSRuntime *runtime) { return JS_IsJobPending(runtime); }
   DLLEXPORT int64_t jsExecutionMicroseconds(JSRuntime *runtime) ;
-  DLLEXPORT int32_t jsAcquireHostExecution() {
-    auto &r = host_registry();
-    std::lock_guard<std::mutex> lock(r.mutex);
-    prune_current_slot_locked(r);
-    if (r.current_slot_id != 0) return 0;
-    const uint64_t id = r.next_id++;
-    r.current_slot_id = id;
-    r.legacy_slot_id = id;
-    r.supervisor_held = true;
-    r.abandoned = false;
-    r.job_running = false;
-    r.slot_worker_id = 0;
-    return 1;
-  }
-  DLLEXPORT void jsAbandonHostExecution() {
-    auto &r = host_registry();
-    std::lock_guard<std::mutex> lock(r.mutex);
-    if (r.legacy_slot_id != 0 && r.current_slot_id == r.legacy_slot_id) {
-      r.abandoned = true;
-      r.job_running = true;
-    }
-  }
-  DLLEXPORT void jsReleaseHostExecution() {
-    auto &r = host_registry();
-    std::lock_guard<std::mutex> lock(r.mutex);
-    if (r.legacy_slot_id != 0 && r.current_slot_id == r.legacy_slot_id) {
-      r.legacy_slot_id = 0;
-      r.supervisor_held = false;
-      r.job_running = false;
-      r.abandoned = false;
-      prune_current_slot_locked(r);
-    }
-  }
   DLLEXPORT int32_t jsAbandonedHostExecution() {
     auto &r = host_registry();
     std::lock_guard<std::mutex> lock(r.mutex);

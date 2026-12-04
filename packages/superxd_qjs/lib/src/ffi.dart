@@ -900,15 +900,6 @@ external int jsExecutionMicroseconds(Pointer<JSRuntime> runtime);
 
 @Native<Int32 Function()>(
   assetId: _qjsAssetId,
-  symbol: 'jsAcquireHostExecution',
-)
-external int jsAcquireHostExecution();
-@Native<Void Function()>(assetId: _qjsAssetId, symbol: 'jsAbandonHostExecution')
-external void jsAbandonHostExecution();
-@Native<Void Function()>(assetId: _qjsAssetId, symbol: 'jsReleaseHostExecution')
-external void jsReleaseHostExecution();
-@Native<Int32 Function()>(
-  assetId: _qjsAssetId,
   symbol: 'jsAbandonedHostExecution',
 )
 external int jsAbandonedHostExecution();
