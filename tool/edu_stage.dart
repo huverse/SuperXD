@@ -30,7 +30,9 @@ Future<void> main(List<String> args) async {
       await File(args[2]).writeAsBytes(response.bodyBytes);
       return;
     }
-    if (args.first != 'retain') throw const FormatException('见文件头用法');
+    if (!{'retain', 'hydrate'}.contains(args.first)) {
+      throw const FormatException('见文件头用法');
+    }
     final keys = args.contains('--test-key')
         ? (await eduCheckSigner()).keys
         : trustedSigningKeys;
@@ -41,7 +43,8 @@ Future<void> main(List<String> args) async {
       await File('${root.path}/catalog.json').readAsBytes(),
       keys,
     );
-    if ((old['version'] as int) >= (next['version'] as int)) {
+    if (args.first == 'retain' &&
+        (old['version'] as int) >= (next['version'] as int)) {
       throw const FormatException('保留的旧目录必须更早');
     }
     for (final raw in old['plugins'] as List) {
@@ -66,7 +69,9 @@ Future<void> main(List<String> args) async {
         throw const FormatException('旧包校验失败');
       }
     }
-    await File('${root.path}/previous.json').writeAsBytes(previous);
+    if (args.first == 'retain') {
+      await File('${root.path}/previous.json').writeAsBytes(previous);
+    }
   } catch (error) {
     stderr.writeln(
       error is FormatException ? error.message : '发布准备失败 ${error.runtimeType}',
