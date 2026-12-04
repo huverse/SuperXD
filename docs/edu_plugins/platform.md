@@ -430,7 +430,8 @@ sxd.fail(code, message) → 一个错误对象，用 throw sxd.fail(...) 抛出�
 
 - 客户端有一张来源表，每项是目录地址与插件包地址的拼法。P4 只有中转一项。
 - 依次尝试：连不上、超时、非 2xx、超大、验签失败，才换下一个；验签失败的来源这一轮不再用。
-- 镜像不受信：目录本机验签、包本机核哈希。P5 适配仓库建好后加 GitHub（地址另行确认）。
+- 镜像不受信：目录本机验签、包本机核哈希。
+- P5 加第二项 GitHub Pages（第 2 节第 26 条）：目录 https://huverse.github.io/superxd-edu-plugins/edu/catalog.json，包 https://huverse.github.io/superxd-edu-plugins/edu/plugins/<file>。地址写死在应用里，不走构建参数；没配中转的构建也能用它。中转与 Pages 共用同一套超时、上限与联网服务登记。
 
 ### 14.4 客户端
 
@@ -474,24 +475,46 @@ sxd.fail(code, message) → 一个错误对象，用 throw sxd.fail(...) 抛出�
 ### 14.5 签名钥匙与发布工具（[人工决策-2026-12-03 20:46:23]，第 2 节第 18 条）
 
 - 新钥只签 eduPlugin，命名照 TrustedSigningKey 现有的写法；离线备用钥也能签。
-- 私钥在维护者电脑上、仓库外。维护者用 OpenSSL 生成 Ed25519 私钥，用 tool/content_signing.dart public-key 导出公钥登记在客户端。私钥不进仓库、不进对话。
+- 私钥在维护者电脑上、仓库外。GPT 给出生成步骤（复用 tool/content_signing.dart 的生成命令，没有就加），用户在本机执行，只把公钥交出来写进受信表。私钥不进仓库、不进对话。
 - 发布工具（同 cinema_rules.dart 与 cinema_publish.sh）：
   - tool/edu_catalog.dart：从一组 .sxdedu 与配置型学校表生成目录载荷，生成拼音首字母，签名后用客户端的解析代码再验一遍（同 content_signing.dart 的 check-cinema）。同样的输入逐字节一样。
   - 对照上一版目录检查：version 只升；同一 id 同一版本的哈希不变；学校 id 与 origin 不改；插件新版本不删已有的学校。
   - 可以同时输出内置快照文件。
   - tool/edu_publish.sh：签名、核对、上传中转发布目录、公网核对。上传就是部署，要用户当次同意。
+- P5 起（第 2 节第 25 条）：日常发布改由适配仓库的流水线做，私钥在它的受保护环境里；edu_publish.sh 只在流水线不能用时应急，用法照旧。
 
 ### 14.6 上限与数据保留（不变量 10）
 
 - 目录一份；签名插件最多 20 个、每个两个版本；同意记录随插件，卸载即删；下载临时文件用完即删。
 - 都是设备级，切换教务账号保留。备份规则跟 P3 的本机插件目录一致；恢复后按记下的哈希核对，对不上丢弃。
 - 具体数值与清理时机写进对应模块的 CLAUDE.md。
+- 发布端：中转发布目录的 edu/plugins/ 与 Pages 都只留最近两份目录（当前与上一份）引用到的包，流水线每次发布后删掉其余的；写进 server/README.md。
 
-### 14.7 适配仓库（P5）
+### 14.7 适配仓库（P5，第 2 节第 24–26 条）
 
-- 每个插件一个目录（清单、源码、合成样本），另有配置型学校表。
-- CI 做格式校验、契约测试（只用合成样本，不访问真实学校）、网络范围与危险调用扫描。
-- 维护者合并后，流水线用 14.5 的工具打包、签目录，传到中转发布目录，并推到 GitHub 镜像。
+- 仓库：https://github.com/huverse/superxd-edu-plugins，公开，GPL-3.0；每个插件另在清单写自己的许可（第 2 节第 15 条）。
+- 布局：
+  - plugins/<插件 id>/：清单、源码、合成样本（samples/，请求与响应、期望输出，全部合成）。
+  - schools.json：配置型学校表，就是 tool/edu_catalog.dart 的配置输入。
+  - template/：面向合成学校的模板插件，教程与 CI 自检用，不发布。
+  - docs/：教程、各系统已知差异、投稿流程、审核清单、给 AI 的提示词模板（第 16 节）。
+  - 类型声明：从主仓库钉住的那个提交里取，CI 核对一致。
+  - 钉住主仓库的文件：写一个 main 上的提交号，CI 与流水线按它取工具。
+- 投稿检查（PR 上跑，不碰机密）：
+  - 清单与包：用主仓库的读包代码校验，许可、大小与解压上限、apiVersion 与 minAppBuild。
+  - 契约测试：本机运行器只用合成样本跑插件的全部能力，核对输出；不访问真实学校。
+  - 网络范围：脚本里出现的地址与路径必须落在清单的 network 里；危险写法（eval、new Function、动态 import、WebAssembly、大段编码数据与混淆）直接拒。
+  - 合成数据：样本里不许出现像手机号、身份证号的串，学号与姓名用合成的；扫描规则写在文档里。
+  - 配置型学校表：格式、学校 id 与 origin 对照上一份已发布目录不改。
+- 审核：维护者照 docs 里的审核清单读完代码再合并，合并即「已审核」。投稿人的昵称作为维护者公开，不写实名。
+- 发布流水线（push 到 main，受保护环境）：
+  1. 按钉住的主仓库提交取工具，确定性打包 plugins/ 下的每个插件。
+  2. 从中转取上一份签名目录对照，生成新目录（version 加一；内容和上一份一样就不发布），用环境里的私钥签名，用客户端代码再验一遍。
+  3. 先传包、再原子替换目录，传到中转发布目录（专用的 SSH 钥，rrsync 只能写 edu/）。
+  4. 部署 Pages（同样的目录与包）。
+  5. 从公网分别核对中转与 Pages 返回的目录与包，逐字节一致才算发布成功。
+  6. 按 14.6 删掉不再引用的包。
+- 第一次真发布、配机密、开 Pages、给中转加专用钥，都要用户当次同意。
 
 ## 15. 界面（P2 起实施）
 
@@ -505,12 +528,96 @@ sxd.fail(code, message) → 一个错误对象，用 throw sxd.fail(...) 抛出�
 
 ## 16. 开发者体验（P5）
 
-- 文档：接口标准（本规范的公开版）、从零写插件教程、各系统已知差异、投稿流程、给开发者用 AI 写插件的提示词模板。
-- 工具：
-  - 从契约生成的 TypeScript 类型声明。
-  - 本机运行器：用 Dart 实现，复用应用里同一套运行时，读合成样本模拟学校，跑完插件全部能力并核对输出。
-  - 打包与自检命令。
-- 参考插件：青果 JS 版，和内置青果用同一批合成样本，输出必须一致。
+- 文档（中文，放适配仓库 docs/，接口标准仍以主仓库 docs/edu_plugins/platform.md 为准、只链不抄）：
+  - 从零写插件教程：照着做，从复制模板开始，写一个合成学校的插件，录合成样本，本机跑通运行器，提 PR 过 CI。教程里的每条命令都要真跑过。
+  - 各系统已知差异：只写有证据的（青果来自内置适配与对拍；别的系统标「未实测」）。
+  - 投稿流程与审核清单。
+  - 给开发者用 AI 写插件的提示词模板：喂给 AI 的规矩（只用合成样本、不写实名、网络范围最小、不混淆）与输出格式。
+- 工具（都在主仓库 tool/，用法写在文件头）：
+  - 从契约生成的 TypeScript 类型声明：只有一个来源，主仓库 CI 核对生成结果没过时。
+  - 本机运行器：用 Dart 实现，复用应用里同一套运行时与宿主限制，读合成样本模拟学校（按请求对上样本，对不上就报错），跑完插件全部能力并核对输出；不发任何真实网络请求。只装 Dart 就能跑是加分项（第 2 节第 7 条）。
+  - 打包与自检命令（P3、P4 已有的，适配仓库直接用）。
+- 参考插件：青果 JS 版留在主仓库，和内置青果用同一批合成样本，输出必须一致；模板插件在适配仓库（第 2 节 P5 定稿那几条）。
+- 应用里的入口：开发者模式的插件页「写一个插件」（第 2 节第 27 条，界面归 Claude）。
+
+### 16.1 编辑器类型源
+
+以下 TypeScript 块是编辑器声明的唯一来源，tool/edu_types.dart 从本节生成 types/edu_plugin.d.ts，并将第 9–12 节与宿主实现摘要写进文件头。字段的值域、上限和运行时校验仍以第 9–12 节为准。改契约或宿主必须重新生成并检查差异。
+
+```typescript
+type EduJson = null | boolean | number | string | EduJson[] | {[key: string]: EduJson};
+type EduResult<T> = T | Promise<T>;
+interface EduTerm { id: string; name: string; year: string; yearName?: string; order?: number; }
+interface EduCaptcha { imageBase64: string; contentType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/bmp'; prompt?: string; hint?: string; }
+type EduLogin = {status: 'ok'; loginId: string; name?: string; terms?: EduTerm[]; currentTermId?: string} | {status: 'captcha'; captcha: EduCaptcha};
+interface EduProfile { loginId: string; name?: string; currentTermId?: string; }
+interface EduTerms { terms: EduTerm[]; currentTermId?: string; }
+interface EduMeeting { weekday: number; periodStart: number; periodEnd: number; place?: string; weeks: number[]; parity?: 'all' | 'odd' | 'even'; }
+interface EduCourse { code: string; name: string; sectionId: string; credit?: number; teacher?: string; meetings: EduMeeting[]; }
+interface EduSchedule { empty: boolean; courses: EduCourse[]; termName?: string; student?: {loginId?: string; name?: string; className?: string}; }
+type EduGradeValue = string | number | null;
+interface EduGradeCourse {
+  code: string; name: string; credit?: EduGradeValue; score?: EduGradeValue; earnedCredit?: EduGradeValue;
+  gradePoint?: EduGradeValue; usualScore?: EduGradeValue; midtermScore?: EduGradeValue;
+  finalScore?: EduGradeValue; skillScore?: EduGradeValue; totalScore?: EduGradeValue; attributes?: Record<string,string>;
+}
+interface EduGradeSummary { category: string; earnedCredit?: EduGradeValue; gpa?: EduGradeValue; averageScore?: EduGradeValue; weightedAverage?: EduGradeValue; }
+interface EduGradePage {
+  empty: boolean; header: {loginId?: string; termId?: string; termName?: string; name?: string; className?: string};
+  courses: EduGradeCourse[]; summaries?: EduGradeSummary[];
+}
+interface EduGrades { effective: EduGradePage; original?: EduGradePage; }
+interface EduBells { empty: boolean; periods: {period: number; dayPart: 'morning' | 'afternoon' | 'evening'; start: string; end: string}[]; message?: string; termName?: string; }
+interface EduAdapter {
+  login(input: {account: string; password: string; captcha: string}): EduResult<EduLogin>;
+  refreshCaptcha?(): EduResult<EduCaptcha>;
+  profile(): EduResult<EduProfile>;
+  terms(): EduResult<EduTerms>;
+  schedule?(input: {term: EduTerm}): EduResult<EduSchedule>;
+  grades?(input: {term: EduTerm}): EduResult<EduGrades>;
+  bells?(input: {term: EduTerm}): EduResult<EduBells>;
+}
+declare function defineAdapter(adapter: EduAdapter): void;
+interface EduNode {
+  select(css: string): EduNode[]; selectOne(css: string): EduNode | null; text(): string;
+  attr(name: string): string | null; readonly tag: string; children(): EduNode[];
+}
+type EduCharset = 'utf-8' | 'gbk';
+interface EduHttpOptions {
+  url: string; method: 'GET' | 'POST'; purpose: 'auth' | 'query'; headers?: Record<string,string>;
+  body?: string | {form: Record<string,string>; charset?: EduCharset}; charset?: 'auto' | EduCharset;
+  responseType?: 'text' | 'base64'; timeoutMs?: number; maxBytes?: number;
+}
+interface EduHttpResponse { status: number; url: string; headers: Record<string,string>; location?: string; text?: string; base64?: string; }
+type EduFailureCode = 'INVALID_CREDENTIALS' | 'ACCOUNT_LOCKED' | 'CAPTCHA_REQUIRED' | 'CAPTCHA_WRONG' | 'SESSION_EXPIRED' | 'RATE_LIMITED' | 'PAGE_CHANGED' | 'NOT_AVAILABLE' | 'UNSUPPORTED';
+declare const sxd: {
+  readonly school: {readonly id: string; readonly name: string; readonly origin: string; readonly options: Readonly<Record<string,string>>};
+  readonly http: {request(options: EduHttpOptions): Promise<EduHttpResponse>};
+  readonly html: {parse(text: string): EduNode};
+  readonly encoding: {encode(text: string, charset: EduCharset): string; decode(base64: string, charset: EduCharset): string; toHex(base64: string): string; fromHex(hex: string): string; urlEncode(text: string, charset: EduCharset): string};
+  readonly crypto: {
+    md5(base64: string, options?: {output: 'hex' | 'base64'}): string;
+    sha1(base64: string, options?: {output: 'hex' | 'base64'}): string;
+    sha256(base64: string, options?: {output: 'hex' | 'base64'}): string;
+    hmacSha256(keyBase64: string, dataBase64: string): string;
+    cipher(options: {algorithm: 'des' | '3des' | 'aes'; mode: 'ecb' | 'cbc'; padding: 'pkcs7' | 'zero' | 'none'; key: string; iv?: string; data: string; decrypt?: boolean}): string;
+    rsaEncrypt(key: {modulusHex: string; exponentHex: string} | {publicKeyPem: string}, dataBase64: string): string;
+  };
+  readonly session: {get(key: string): string | null; set(key: string, value: string): void; delete(key: string): void; clear(): void};
+  readonly cookies: {get(name: string): string | null};
+  log(level: 'debug' | 'info' | 'warn', message: string): void;
+  fail(code: EduFailureCode, message?: string): object;
+};
+```
+
+### 16.2 合成样本格式
+
+- 插件源码目录中保存 samples/suite.json，UTF-8 JSON，最大 16MiB。format 为 1，scenarios 最多 100 项。每个场景创建新的适配，同场景的方法按顺序执行并共用 session、Cookie 和配额。
+- 场景字段为 school（name、origin、options）、requests（最多 4096 项）、calls（最多 100 项）。
+- requests 每项必填 method、url、body（无正文时为空串）、response。按执行顺序逐字节核对请求方法、完整地址、正文；不能用通配符。response 为 status、headers，以及 body（UTF-8 文本）或 bodyBase64 二选一，单项最多 4MiB。样本都是合成数据。
+- calls 每项为 method、input、expect 或 failure。method 取 login、refreshCaptcha、profile、terms、schedule、grades、bells；input 同第 10 节，没参数用空对象。expect 是插件输出的完整 JSON，对象键顺序不影响比较。failure 是 EduFailure 的宿主分类（例如 pageChanged、failed），用于故意失败的测试。
+- 每项清单能力必须至少执行一次成功样本；login 对应 password，refreshCaptcha 对应 captcha。每步输出先由 ScriptAdapter 校验再比期望。请求不匹配、缺少样本或未用完样本都失败，不能用预期失败掩盖未匹配请求。
+- tool/edu_runner.dart 接插件目录，复用应用的 ScriptAdapter、ScriptRuntime 和预算。样本环境将 Date.now 固定为 1790000000000，Math.random 固定为 0.5，缓存破除参数也逐字节匹配。所有 HTTP 由样本替身提供，未知请求直接失败。报告只给不同字段的路径，避免输出凭据。源码与样本目录分开打包，samples 不进入 .sxdedu。
 
 ## 17. 隐私、合规与数据保留
 
@@ -521,7 +628,7 @@ sxd.fail(code, message) → 一个错误对象，用 throw sxd.fail(...) 抛出�
   - 插件状态有总量上限，卸载即删。
 - 安卓网络安全配置与 test/legal_page_test.dart 中「教务地址同 kingoBase」的核对，改为对内置学校配置核对。
 
-## 18. 验收标准（按阶段验证）
+## 18. 验收标准（每阶段 GPT 自查后验收，Claude 也会审设计一致性）
 
 - 每次：
   - PUB_HOSTED_URL=https://pub.dev flutter analyze。
@@ -533,9 +640,14 @@ sxd.fail(code, message) → 一个错误对象，用 throw sxd.fail(...) 抛出�
   - 新增：适配契约测试（青果适配加 MockClient 合成页面）、网关对任意假适配都执行第 7 节规则的测试、账号索引迁移测试。
   - 全量测试通过；模拟器上登录、同步课表、成绩、作息、自动同步、切换账号走一遍（真实教务账号按用户授权使用，没授权只用合成数据）。
 - P3：
-  - 青果 JS 版与内置版对同一批合成样本输出一致。
-  - 越界访问、重定向越界、死循环、超内存、超大响应、超时、超请求次数都有测试，确认被拦下并报对错误码。
-  - 后台引擎里能跑。
+  - 第一个提交只引入引擎，推上去跑过 Android 与 iOS 两边的 CI 构建，再做后面的。
+  - 青果 JS 版与内置版对同一批合成样本输出一致，覆盖登录（含页面没有 _ssessionid、改用 JSESSIONID 的回退）、验证码、学期、课表、作息、成绩、会话失效、限流。
+  - sxd.cookies.get 的边界有测试：没写进 readCookies 的名字、清单里其他来源的 cookie、过期与被删掉的、同名覆盖。
+  - pacing 有测试：一项里几条路径共用配额（青果两类数据查询合计任意 10 秒不超过 6 次）、不在配额里的路径不排队、落在几项里的请求、跨方法保留、排队中 cancelRequests 立即打断不再发出。
+  - 越界访问、重定向越界、死循环、超内存、超大响应、超时、超请求次数、大数运算、清单不合格、返回数据不合格，都有测试，确认被拦下并报对错误码。
+  - P0.5 复核列出的引擎缺口都有回归测试：对象转换时 getter 与 Proxy 也计入预算；C 桥每次调用不漏临时单元（重复调用的内存有证据）；方法结束不留异步任务；被放弃的 worker 同时最多 1 个。
+  - 后台无界面引擎里能跑，能被 cancelRequests 与后台时限打断。
+  - 应用包体增量写进 tool/apk_size_check.dart 的预算并写明原因。
 - P4：
   - 目录：验签失败（错钥、错域、篡改）、版本降级与同版本、格式不合格（逐字段）、内置快照与本机目录谁新用谁、离线用旧目录、来源表第一个连不上或验签失败换下一个，都有测试。
   - 安装：大小或哈希对不上、包内清单与目录项不一致、minAppBuild 或 apiVersion 不满足、已下架、与本机装的同 id 冲突、上限，都被拒并写明原因；读取已装的包时哈希对不上就丢弃。
@@ -544,22 +656,46 @@ sxd.fail(code, message) → 一个错误对象，用 throw sxd.fail(...) 抛出�
   - 联网：登记的新联网服务受「仅本机」与联网策略约束；仅本机时不在后台刷新与更新，用户点的下载照常。
   - 发布工具：同输入同输出；对照上一版目录检查版本只升、学校 id 与 origin 不变、插件不删学校；签完用客户端代码再验一遍。
   - 服务端：两条接口、ETag 与 304、Range、文件名白名单、文件缺失、超大文件、限流，跑服务端测试与 typecheck。
+- P5：
+  - 来源表：中转连不上、超时、非 2xx、超大或验签失败时换到 Pages；Pages 也带 ETag 与 304；两项都失败照旧用本机目录。
+  - 运行器：模板插件与青果 JS 参考插件都能跑通全部能力；请求对不上样本、越界访问、超预算、输出不合契约都报错，并有测试。
+  - 类型声明：主仓库 CI 核对生成结果没过时；改契约不重新生成就失败。
+  - 投稿检查：每一项都有一个故意不合格的样例插件会被拒（清单字段、许可、网络范围外的地址、eval 等危险写法、样本里像手机号的串、学校 id 或 origin 改了），合格的模板能过。
+  - 发布流水线：发布逻辑写成脚本，工作流只是薄壳。在本机用测试钥演练整条流程：本机目录充当中转发布目录与 Pages，本机 HTTP 服务充当公网核对，不碰真实中转与 Pages。证明同输入同输出、内容没变不发布、version 只升、先包后目录、删掉不再引用的包、公网核对失败就报错。真发布只在用户当次同意后做一次，核对中转与 Pages 逐字节一致。
+  - 教程：Claude 照教程从零写一个合成学校的插件，本机跑通运行器并在适配仓库的 PR 上过 CI；跑不通的步骤就是文档问题。
 
-## 19. 实施阶段
+## 19. 阶段与分工
 
-| 阶段 | 范围 |
-| --- | --- |
-| P0 / P0.5 | 运行时验证与修补版比较，确定依赖与资源限制 |
-| P1 | 协议端口、青果内置适配、通用网关、账号绑定与升级；页面行为保持原样 |
-| P2 | 学校注册表、学校选择与自填地址、协议政策更新 |
-| P3 | 脚本运行时、受限宿主能力、青果 JS 参考适配与本机调试 |
-| P4 | 签名分发、目录镜像、安装更新回滚与插件中心 |
-| P5 | 独立适配仓库、投稿 CI、文档与开发工具 |
+| 阶段 | GPT（非界面、审查、验收） | Claude（设计与界面） |
+| --- | --- | --- |
+| P0 | JS 引擎试验报告（不进主干） | 本规范定稿、学校选择与插件中心效果图，给用户确认 |
+| P1 | 端口、青果改造、通用网关、学校配置数据化、账号绑定与迁移、测试、索引、CHANGELOG | 审接口与规范一致性 |
+| P2 | 学校注册表、自填地址的配置校验与存储、application 接口 | 登录页学校入口、学校选择页、自填地址页、协议政策文案、页面测试与基准图 |
+| P3 | 运行时、宿主能力、预算、青果 JS 参考插件、契约自检、本机插件加载 | 开发者模式调试页 |
+| P4 | 签名目录与包、中转接口、镜像、编排、同意记录、服务端测试 | 插件中心、详情与授权说明、账号页适配信息 |
+| P5 | 适配仓库模板与 CI、签名发布流水线、文档、类型声明、本机运行器、提示词模板、来源表加 Pages | 审文档与开发者体验（照教程走一遍）、开发者模式插件页「写一个插件」、隐私政策修订 22 |
 
-## 20. 路线图
+协作规矩：
+- 每阶段一条分支、一条 PR（feat/edu-plugin-pN），按主题分提交，CHANGELOG 只写一次，由 GPT 在阶段末写。
+- 同一阶段两边都要改的，GPT 先提交非界面部分，并在 PR 描述写明给界面的接口；Claude 在同一分支追加界面提交；最后 GPT 审查并验收。
+- 文件归属：
+  - Claude 改 lib/page、lib/theme、lib/router.dart、lib/app_shell.dart，以及它们的测试与基准图、page 与 theme 的 CLAUDE.md。
+  - 其余由 GPT 改。
+  - 两边不改对方的文件；需要对方改的写进 PR 描述。
+- 不合并 PR、不发版、不部署服务器、不新建 GitHub 仓库、不使用真实教务账号；这些都要等用户在当次明确同意。
 
-- P0.5 比较 flutter_qjs_next 与 dart_qjs 修补版后确定运行时；flutter_js 已淘汰。只安装 Dart 即可运行开发工具是加分项，不作为必需条件。
-- P3 引入运行时前，核对引擎安全修复、完成预算与取消验证，并按实测更新包体预算；当前 CI 的单架构 profile APK 仍可能包含插件的其他架构原生库，不能用单个 .so 估计它的总体增量。
-- P3 定稿插件许可白名单、包大小与解压上限、状态保留和协议契约。
-- P5 公布独立适配仓库及投稿入口，并定 GitHub 镜像地址。
-- 网页登录、考试安排、调课、宿主代填密码和更多官方适配留待后续评估；不属于第一版承诺。
+## 20. 待定事项
+
+| 事项 | 何时定 | 谁定 |
+| --- | --- | --- |
+| JS 引擎选型：已定为 dart_qjs 修补版（第 2 节第 9、10 条；对比见 runtime-spike.md 与 runtime-spike-2.md） | 已定 | 用户 |
+| 包体预算调整：已在 P3 第一个提交（8f3c75c）调整。实测 arm64 profile 包从 149,512,009 增至 151,020,610 字节，多 1,508,601 字节，其中引擎动态库 1,496,680 字节；正式分架构的包每个约多 1.5MB，与 P0.5 的估计一致 | 已定 | GPT 已调，原因写在 tool/apk_size_check.dart |
+| 开发者本机运行器能否只装 Dart 就跑（不装 Flutter）：已定为加分项，不是硬条件（第 2 节第 7 条） | 已定 | 用户 |
+| 适配仓库：已定，huverse/superxd-edu-plugins（第 2 节第 24 条） | 已定 | 用户 |
+| 镜像：已定，P4 只走中转，P5 加 GitHub Pages（第 2 节第 16、26 条） | 已定 | 用户 |
+| 签名与发布：已定，流水线签、合并即发布（第 2 节第 25 条） | 已定 | 用户 |
+| 投稿入口：已定，开发者模式插件页「写一个插件」（第 2 节第 27 条） | 已定 | 用户 |
+| 第一次真发布的内容（含要不要上架青果 JS 版）、流水线机密与中转专用钥的配置 | P5 流水线演练通过后 | 用户 |
+| 插件签名钥匙：存放已定（第 2 节第 18 条）；生成在 P4 里由用户按 GPT 给的步骤在本机执行，只把公钥交出来 | P4 中 | 用户执行，GPT 给步骤 |
+| 插件允许的许可清单：已定（第 2 节第 15 条） | 已定 | 用户 |
+| 网页登录、考试安排、调课、宿主代填密码 | P5 之后 | 用户 |

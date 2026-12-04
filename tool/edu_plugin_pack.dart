@@ -16,12 +16,15 @@ Future<void> main(List<String> args) async {
   final files = directory.listSync();
   if (files.any(
     (file) =>
-        file is! File ||
-        !{
-          'manifest.json',
-          'index.js',
-          'LICENSE',
-        }.contains(file.uri.pathSegments.last),
+        !(file is Directory &&
+            file.uri.pathSegments.where((s) => s.isNotEmpty).last ==
+                'samples') &&
+        (file is! File ||
+            !{
+              'manifest.json',
+              'index.js',
+              'LICENSE',
+            }.contains(file.uri.pathSegments.last)),
   )) {
     throw const FormatException('插件目录包含多余文件');
   }
@@ -36,7 +39,11 @@ Future<void> main(List<String> args) async {
         ..compression = CompressionType.none,
     );
   }
-  final bytes = ZipEncoder().encode(archive, level: 0, modified: DateTime.utc(1980));
+  final bytes = ZipEncoder().encode(
+    archive,
+    level: 0,
+    modified: DateTime.utc(1980),
+  );
   readEduPluginPackage(bytes, appBuild: 0x7fffffff);
   await File(args[1]).writeAsBytes(bytes, flush: true);
 }

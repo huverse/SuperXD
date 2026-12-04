@@ -31,6 +31,8 @@ jobs:
           cache: true
       - run: flutter pub get --enforce-lockfile
       - run: flutter analyze
+      - name: Check generated education plugin declarations
+        run: dart run tool/edu_types.dart --check
       - name: Analyze vendored JavaScript engine
         working-directory: packages/superxd_qjs
         run: |
