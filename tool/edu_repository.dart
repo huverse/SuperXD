@@ -64,8 +64,11 @@ Future<void> checkEduRepository(Directory repo, Directory output) async {
   if (directories.length > 201) throw const FormatException('插件数量超过目录上限');
   final ids = <String>{};
   for (final directory in directories) {
-    await for(final file in directory.list(recursive:true,followLinks:false)){
-      if(file is Link)throw const FormatException('插件与样本不允许链接');
+    await for (final file in directory.list(
+      recursive: true,
+      followLinks: false,
+    )) {
+      if (file is Link) throw const FormatException('插件与样本不允许链接');
     }
     final manifest = EduPluginManifest.decode(
       await File('${directory.path}/manifest.json').readAsBytes(),
@@ -82,7 +85,9 @@ Future<void> checkEduRepository(Directory repo, Directory output) async {
             manifest.id) {
       throw const FormatException('插件目录名必须等于 id');
     }
-    if (directory != directories.first && !ids.add(manifest.id)) throw const FormatException('插件 id 重复');
+    if (directory != directories.first && !ids.add(manifest.id)) {
+      throw const FormatException('插件 id 重复');
+    }
     final scan = await Process.run('node', [
       'tool/edu_scan.mjs',
       directory.path,
@@ -90,7 +95,10 @@ Future<void> checkEduRepository(Directory repo, Directory output) async {
     if (scan.exitCode != 0) throw FormatException('投稿扫描 ${scan.stderr}');
     await runEduSamples(directory);
     if (directory != directories.first) {
-      await pack.main([directory.path, '${output.path}/${manifest.id}.sxdedu']);
+      await pack.packEduPlugin(
+        directory,
+        File('${output.path}/${manifest.id}.sxdedu'),
+      );
     }
   }
   if (await File('${repo.path}/types/edu_plugin.d.ts').readAsString() !=

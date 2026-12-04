@@ -310,15 +310,17 @@ void main() {
   String? responseEtag, sentEtag;
   late DateTime now;
   late bool online;
+  bool bothOffline = false;
   int requests = 0, downloads = 0;
   Completer<void>? downloadWait, started;
   Future<void> open({
     EduDistributionSource Function(EduDistributionSource)? wrapSource,
   }) async {
     final feed = RelayEduDistribution(
-      [EduDistributionLocation.relay('https://relay.example')],
+      eduDistributionLocations('https://relay.example'),
       keys: signing.keys,
       client: MockClient((req) async {
+        if (bothOffline) throw const SocketException('synthetic outage');
         if (req.url.path.endsWith('/catalog')) {
           requests++;
           sentEtag = req.headers['if-none-match'];
@@ -381,6 +383,7 @@ void main() {
     setUp(() async {
       now = DateTime.utc(2026, 12, 1);
       online = true;
+      bothOffline = false;
       requests = downloads = 0;
       snapshot = null;
       responseEtag = sentEtag = null;
@@ -413,6 +416,15 @@ void main() {
       await distribution.refresh();
       expect(distribution.catalog!.current, contains(pluginId));
       expect(distribution.refreshError, isNull);
+    });
+    test('中转和 Pages 均失败时保留已验签目录', () async {
+      await distribution.refresh();
+      final old = distribution.catalog;
+      bothOffline = true;
+      now = now.add(const Duration(days: 1));
+      await distribution.refresh();
+      expect(distribution.catalog, same(old));
+      expect(distribution.refreshError, isNotNull);
     });
     test('前台日界、页面一小时、同版降级、离线与快照择新', () async {
       await distribution.refresh();

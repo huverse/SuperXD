@@ -40,9 +40,12 @@ try {
     if (ts.isIdentifier(node) && ['eval','Function','WebAssembly','fetch','XMLHttpRequest','require'].includes(node.text)) fail('dangerous:'+node.text);
     if (ts.isElementAccessExpression(node)) {
       const name = node.argumentExpression && staticText(node.argumentExpression);
-      if (name === 'constructor' || name === 'eval' || name === 'Function') fail('dangerous:computed');
+      if (['constructor','eval','Function','WebAssembly','require','fetch'].includes(name)) fail('dangerous:computed');
     }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'constructor') fail('dangerous:constructor');
+    if (ts.isArrayLiteralExpression(node) && node.elements.length > 256 && node.elements.every(ts.isNumericLiteral)) fail('obfuscated:numeric-array');
+    if (ts.isPropertyAccessExpression(node) && node.getText(source)==='sxd.http.request' &&
+        !(ts.isCallExpression(node.parent) && node.parent.expression===node)) fail('network:request-alias');
     if (ts.isStringLiteralLike(node)) {
       if (/[A-Za-z0-9+/=_-]{512}/.test(node.text) || /(?:\\x[0-9a-f]{2}|\\u[0-9a-f]{4}){16}/i.test(node.getText(source))) fail('obfuscated:encoded');
       if (/^https?:\/\//.test(node.text) && !allowed(node.text)) fail('network:literal');

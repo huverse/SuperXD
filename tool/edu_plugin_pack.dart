@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:archive/archive.dart';
 
 import 'package:superxd/edu/edu_plugin_package.dart';
+import 'package:superxd/domain/edu_plugin.dart';
 
 Future<void> main(List<String> args) async {
   if (args.length != 2) {
@@ -12,7 +13,18 @@ Future<void> main(List<String> args) async {
     exitCode = 2;
     return;
   }
-  final directory = Directory(args[0]);
+  try {
+    await packEduPlugin(Directory(args[0]), File(args[1]));
+  } on EduPluginInvalid catch (error) {
+    stderr.writeln(error.message);
+    exitCode = 1;
+  } on FormatException catch (error) {
+    stderr.writeln(error.message);
+    exitCode = 1;
+  }
+}
+
+Future<void> packEduPlugin(Directory directory, File output) async {
   final files = directory.listSync();
   if (files.any(
     (file) =>
@@ -45,5 +57,5 @@ Future<void> main(List<String> args) async {
     modified: DateTime.utc(1980),
   );
   readEduPluginPackage(bytes, appBuild: 0x7fffffff);
-  await File(args[1]).writeAsBytes(bytes, flush: true);
+  await output.writeAsBytes(bytes, flush: true);
 }
