@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'package:superxd/application/edu_plugins.dart';
 import 'package:superxd/domain/campus_clock.dart';
@@ -31,6 +32,13 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 // 开发者模式再多出本机插件、页底「从文件安装」、详情里的自检与运行日志。入口不放「我的」（那页只留四项，见 section_pages.dart 的 11-19 13:09:34），
 // 放选择学校页底部、教务账号页与开发者选项三处；没装插件、目录里没有、也没开开发者模式时前两处不显示（eduPluginsVisible）。
 // 签名插件下载装好后、登录与换适配遇到没同意的版本、新版本要的权限变多时，都弹同一个授权说明（showEduPluginConsent）。
+// [人工决策-2026-12-04 15:27:04] P5 投稿入口（用户看过效果图 mock/contrib_compare.png、contrib_narrow_compare.png、contrib_icon_compare.png
+// 后选方案 1 并换图标）：开发者模式下列表末尾单独一张卡「写一个插件」，代码图标、行尾外链图标（同关于页「源代码」），打开适配仓库的教程；
+// 页底仍只有「从文件安装」一个主按钮，它的图标从外链箭头换成文件（CampusIcons.installFile），免得和真正跳出应用的那一行混淆。
+// 不并排放进页底：360dp 加 1.3 倍字号时两个按钮的字都折出单字。
+
+// 适配仓库的教程（spec 第 2 节第 27 条）：路径由适配仓库固定不改。
+const eduPluginTutorialUrl = 'https://github.com/huverse/superxd-edu-plugins/blob/main/docs/tutorial.md';
 
 // 组合根套在 MaterialApp.builder 里：开发者选项从这里取插件编排，不经关于页一层层传。
 class EduPluginsScope extends InheritedWidget {
@@ -351,9 +359,11 @@ Future<void> rollbackEduPlugin(BuildContext context, EduPlugins plugins, String 
 }
 
 class EduPluginsPage extends StatefulWidget {
-  const EduPluginsPage({super.key, required this.plugins, this.pickFile = pickPluginFile});
+  const EduPluginsPage({super.key, required this.plugins, this.pickFile = pickPluginFile, this.openUrl});
   final EduPlugins plugins;
   final PluginFilePicker pickFile;
+  // 打开外链（测试注入）；不给用系统浏览器。
+  final Future<bool> Function(Uri uri)? openUrl;
 
   @override
   State<EduPluginsPage> createState() => _EduPluginsPageState();
@@ -388,6 +398,17 @@ class _EduPluginsPageState extends State<EduPluginsPage> {
     if (plugin == null) return showEduPluginFailure(context, result);
     // 装好先列出它要连的地址（上面 17:58:14 那条留给 P4 的「装前列出地址」）：不同意也留着，用它登录前还会再问。
     if (!widget.plugins.consented(plugin)) await showEduPluginConsent(context, widget.plugins, id, action: '同意');
+  }
+
+  // 打开教程（同关于页的外链）：打不开写出地址，用户可以自己抄。
+  Future<void> _openTutorial() async {
+    var opened = false;
+    try {
+      opened = await (widget.openUrl ?? (uri) => launchUrl(uri, mode: LaunchMode.externalApplication))(Uri.parse(eduPluginTutorialUrl));
+    } catch (error, stack) {
+      campusLog('[EduPlugins] action=open_tutorial errorType=${error.runtimeType}\n$stack');
+    }
+    if (!opened && mounted) await showCampusNotice(context, '没有可打开链接的浏览器。\n$eduPluginTutorialUrl');
   }
 
   Future<void> _install() async {
@@ -480,6 +501,17 @@ class _EduPluginsPageState extends State<EduPluginsPage> {
             if (groups.length > 1) SliverToBoxAdapter(child: EduGroupTitle(title)),
             card(rows),
           ],
+          // 投稿入口只在开发者模式下（人工决策见文件头 12-04 15:27:04）。
+          if (developer) ...[
+            const SliverToBoxAdapter(child: SizedBox(height: CampusGap.large)),
+            SliverToBoxAdapter(child: CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+              leading: const CampusIcon(CampusIcons.sourceCode),
+              title: const Text('写一个插件'),
+              trailing: const CampusIcon(CampusIcons.open),
+              onTap: () => unawaited(_openTutorial()),
+            ))),
+          ],
           if (distribution != null) SliverToBoxAdapter(child: _CatalogStatus(distribution: distribution, developer: developer)),
         ]),
       ),
@@ -494,7 +526,7 @@ class _EduPluginsPageState extends State<EduPluginsPage> {
           child: SizedBox(width: double.infinity, child: FilledButton(
             style: campusProminent,
             onPressed: _installing ? null : () => unawaited(_install()),
-            child: CampusBusyContent(busy: _installing, label: '从文件安装', busyLabel: '正在安装', icon: const CampusIcon(CampusIcons.open)),
+            child: CampusBusyContent(busy: _installing, label: '从文件安装', busyLabel: '正在安装', icon: const CampusIcon(CampusIcons.installFile)),
           )),
         ))),
       ]),

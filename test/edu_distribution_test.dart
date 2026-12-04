@@ -249,6 +249,76 @@ void main() {
     expect(calls, ['offline.example', 'ok.example']);
   });
 
+  test('P5 来源表固定中转在前，没配中转也保留 Pages', () {
+    final locations = eduDistributionLocations('https://relay.example');
+    expect(
+      locations.first.catalog.toString(),
+      'https://relay.example/v1/app/edu/catalog',
+    );
+    expect(
+      locations.last.catalog.toString(),
+      'https://huverse.github.io/superxd-edu-plugins/edu/catalog.json',
+    );
+    expect(eduDistributionLocations(null), hasLength(1));
+  });
+  test('中转非成功、超大与超时换到 Pages，Pages ETag 支持304', () async {
+    final good = await seal(payload(1));
+    for (final mode in ['status', 'large', 'timeout']) {
+      final requested = <String>[];
+      final source = RelayEduDistribution(
+        eduDistributionLocations('https://relay.example'),
+        keys: signing.keys,
+        client: MockClient((r) async {
+          requested.add(r.url.host);
+          if (r.url.host == 'relay.example') {
+            if (mode == 'timeout') throw TimeoutException('synthetic');
+            if (mode == 'large') {
+              return http.Response.bytes(
+                Uint8List(eduCatalogEnvelopeLimit + 1),
+                200,
+              );
+            }
+            return http.Response('', 503);
+          }
+          if (r.headers['if-none-match'] == '"pages"') {
+            return http.Response('', 304);
+          }
+          return http.Response.bytes(good, 200, headers: {'etag': '"pages"'});
+        }),
+      );
+      final first = await source.refresh(null);
+      expect(first.copy!.catalog.version, 1);
+      expect(first.etag, '"pages"');
+      final next = await source.refresh(first.etag);
+      expect(next.copy, isNull);
+      expect(next.etag, '"pages"');
+      expect(requested, [
+        'relay.example',
+        'huverse.github.io',
+        'relay.example',
+        'huverse.github.io',
+      ]);
+      source.close();
+    }
+  });
+
+  test('目录来源的404错误只带一个字段前缀', () async {
+    final source = RelayEduDistribution(
+      eduDistributionLocations(null),
+      client: MockClient((_) async => http.Response('', 404)),
+    );
+    addTearDown(source.close);
+    await expectLater(
+      source.refresh(null),
+      throwsA(
+        isA<EduPluginInvalid>().having(
+          (error) => error.message,
+          'message',
+          'catalog：目录服务器返回 404',
+        ),
+      ),
+    );
+  });
   late Directory dir;
   late EduPlugins manager;
   late EduDistribution distribution;
@@ -258,15 +328,17 @@ void main() {
   String? responseEtag, sentEtag;
   late DateTime now;
   late bool online;
+  bool bothOffline = false;
   int requests = 0, downloads = 0;
   Completer<void>? downloadWait, started;
   Future<void> open({
     EduDistributionSource Function(EduDistributionSource)? wrapSource,
   }) async {
     final feed = RelayEduDistribution(
-      [EduDistributionLocation.relay('https://relay.example')],
+      eduDistributionLocations('https://relay.example'),
       keys: signing.keys,
       client: MockClient((req) async {
+        if (bothOffline) throw const SocketException('synthetic outage');
         if (req.url.path.endsWith('/catalog')) {
           requests++;
           sentEtag = req.headers['if-none-match'];
@@ -329,6 +401,7 @@ void main() {
     setUp(() async {
       now = DateTime.utc(2026, 12, 1);
       online = true;
+      bothOffline = false;
       requests = downloads = 0;
       snapshot = null;
       responseEtag = sentEtag = null;
@@ -361,6 +434,15 @@ void main() {
       await distribution.refresh();
       expect(distribution.catalog!.current, contains(pluginId));
       expect(distribution.refreshError, isNull);
+    });
+    test('中转和 Pages 均失败时保留已验签目录', () async {
+      await distribution.refresh();
+      final old = distribution.catalog;
+      bothOffline = true;
+      now = now.add(const Duration(days: 1));
+      await distribution.refresh();
+      expect(distribution.catalog, same(old));
+      expect(distribution.refreshError, isNotNull);
     });
     test('前台日界、页面一小时、同版降级、离线与快照择新', () async {
       await distribution.refresh();

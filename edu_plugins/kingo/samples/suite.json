@@ -1,0 +1,467 @@
+{
+  "format": 1,
+  "scenarios": [
+    {
+      "school": {
+        "name": "合成学院",
+        "origin": "https://synthetic.example",
+        "options": {
+          "bellsSchoolName": "合成学院"
+        }
+      },
+      "requests": [
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/cas/login.action",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8",
+              "set-cookie": "JSESSIONID=S; Path=/; HttpOnly"
+            },
+            "bodyBase64": "dmFyIF9zc2Vzc2lvbmlkPSJTIjs="
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/custom/js/GetKingoEncypt.jsp?random=1790000000000",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": ""
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/custom/js/SetKingoEncypt.jsp?random=1790000000000",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": ""
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/frame/homepage?method=getTempDeskey",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "YTFiMmMzZDRlNWY2YTdiOA=="
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/frame/homepage?method=getTempNowtime",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "MTc5MDAwMDAwMDAwMA=="
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://synthetic.example/cas/logon.action",
+          "body": "params=QUExODJFQ0I0ODFFRTQ3MTZCRkEzNERCQ0Y2RkQzOEMyM0E1RUU2MjMwQjE2MzZCQjY2NzcxRDQ1NDc4MjE0MjFFOUM1ODFGOERCMDQ5MTcxN0NBMEVDRkNGMzg4QjI0OTRDNTdFRkVDRUYwQTJCNTcyNzhBRTI1M0E4RkRBMTQwOTQ5M0FBREI0QjM5NkRCRUM4QUMxNTNCRTU0RTZCRTlCRUY5QkExQTVENTU5NTZFMzM5Rjc3QzYzMjUxODQ3QTQ3NEY1OTVBMkFFM0E0Mzc1MUFCNDJBQUYyOEFGQzNEQ0M0MzkxNDc1MkY5OUU0OEVCQjkzQjQ0MDAzMThENTE3QzEyNEY1MzRDQTdEQkFDNzRCMzUxRURCMjdCRDJFNjZCOTUxRkFEMDJFQjRERTUxNDE3QzNFMDZEMzMxQkU3ODdDOUU0OUQxODI5MzM3N0Y4OTBFRjdFMjdFQTE2REEwMzEwOEEyOTIyMUREOUM5RUJERkQ1REUzODVEMkU1RDhGQTBCMkZGQkY3ODI2RDc4N0M5RTQ5RDE4MjkzMzcxQ0UxODJCRUVDMzU2RjI1RTdEN0U4MThGNUIwQzdDQzA0Q0JCQUIwOUNFNzI4NEI3ODdDOUU0OUQxODI5MzM3NzMyRjU4ODcwRTc4ODkzM0Y5RUE3NkJCODI5NDU4MTgxMTg5RTU3NkFDMDU5NTZGQjQwNEM0RUY3RUMwQzc1MTI5QTM3MzhDMjZCMjFCRjUwMUNDNjIzOTMxQTBEMUI4N0ZCNUZBNkVBNUFDMTY5REUyMkZFQjUyNzU2RkZCQjQ0MjYwRDQxMDI5RDlDRjVBNTlEQ0NDREE4NjkxODY3MUYzNEM0QTRFRTcyRjI3N0I=&token=75b9ba1d9ce8f1bdd2160ae146f4a17c&timestamp=1790000000000&deskey=&ssessionid=S",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "eyJzdGF0dXMiOiI0MDEiLCJtZXNzYWdlIjoi6aqM6K+B56CBIn0="
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/cas/genValidateCode?v=1",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "image/png"
+            },
+            "bodyBase64": "AQID"
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/cas/genValidateCode?v=1",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "image/png"
+            },
+            "bodyBase64": "AQID"
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/custom/js/GetKingoEncypt.jsp?random=1790000000000",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": ""
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/custom/js/SetKingoEncypt.jsp?random=1790000000000",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": ""
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/frame/homepage?method=getTempDeskey",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "YTFiMmMzZDRlNWY2YTdiOA=="
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/frame/homepage?method=getTempNowtime",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "MTc5MDAwMDAwMDAwMA=="
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://synthetic.example/cas/logon.action",
+          "body": "params=MDI1MDdFNkQxQzAyMDBBOTYzQTIwNDZCQTA1NDhFQkQ2QkZBMzREQkNGNkZEMzhDMjNBNUVFNjIzMEIxNjM2QjEyOUQ1NEFEOUQxQTdCM0I4RjJDNzBBQjk4MkFGRTk4MDAwOTNBNEY3ODQzMERGOTZBRTMzMDZDRjY0NUY0QjhCNTdDMTJFQTI1RDY1NjkwQjJFNTAwRDY4MkI4M0MxRTcwMzExMTg1RTIwRkNENTNFODg5NDQ5NzU2QzY3OTQwREI2NjU2MENEOTM0MzI3MzQ5QTc5RUVBOEI4QzlENUFBNDc0RjU5NUEyQUUzQTQzNzUxQUI0MkFBRjI4QUZDMzdDQjlDMUZCNzlEMTM5QTk4NDYyNTFERERGMEE3Rjc3OEVCQjkzQjQ0MDAzMThENTE3QzEyNEY1MzRDQTdEQkFDNzRCMzUxRURCMjdCRDJFNjZCOTUxRkFEMDJFQjRERTUxNDE3QzNFMDZEMzMxQkU3ODdDOUU0OUQxODI5MzM3N0Y4OTBFRjdFMjdFQTE2REEwMzEwOEEyOTIyMUREOUM5RUJERkQ1REUzODVEMkU1RDhGQTBCMkZGQkY3ODI2RDc4N0M5RTQ5RDE4MjkzMzcxQ0UxODJCRUVDMzU2RjI1RTdEN0U4MThGNUIwQzdDQzA0Q0JCQUIwOUNFNzI4NEI3ODdDOUU0OUQxODI5MzM3NzMyRjU4ODcwRTc4ODkzM0Y5RUE3NkJCODI5NDU4MTgxMTg5RTU3NkFDMDU5NTZGQjQwNEM0RUY3RUMwQzc1MTI5QTM3MzhDMjZCMjFCRjUzMjI0NkU0RkZEODQyNERDMjlBMzczOEMyNkIyMUJGNTAxQ0M2MjM5MzFBMEQxQjhFNTMyQTY5OTIwQTFFQUE1OTE5MENDMzlCMDIwNzc3NA==&token=76170890250e7f7f9b3d48b1f73ba970&timestamp=1790000000000&deskey=&ssessionid=S",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "eyJzdGF0dXMiOiIyMDAiLCJyZXN1bHQiOiIvZnJhbWUvaG9tZXMuYWN0aW9uIn0="
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/frame/homes.action",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": ""
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/frame/home/js/SetMainInfo.jsp",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "R19VU0VSX0NPREU9J2ludGVybmFsJztfY3VycmVudFhuPScyMDI2JztfY3VycmVudFhxPScwJztfbG9naW5pZD0nQSc7"
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/public/SchoolTimetable.jsp",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "PGlucHV0IGlkPSJ4biIgdmFsdWU9IjIwMjYiPjxpbnB1dCBpZD0ieHFfbSIgdmFsdWU9IjAiPg=="
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://synthetic.example/frame/droplist/getDropLists.action",
+          "body": "comboBoxName=MsXnxqDxDesc&paramValue=&isYXB=0&isCDDW=0&isXQ=0&isDJKSLB=0&isZY=0",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "W3siY29kZSI6IjIwMjYtMCIsIm5hbWUiOiIyMDI2LTIwMjflrablubTnrKzkuIDlrabmnJ8ifV0="
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/frame/home/js/SetMainInfo.jsp",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "R19VU0VSX0NPREU9J2ludGVybmFsJztfY3VycmVudFhuPScyMDI2JztfY3VycmVudFhxPScwJztfbG9naW5pZD0nQSc7"
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/public/SchoolTimetable.jsp",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "PGlucHV0IGlkPSJ4biIgdmFsdWU9IjIwMjYiPjxpbnB1dCBpZD0ieHFfbSIgdmFsdWU9IjAiPg=="
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://synthetic.example/frame/droplist/getDropLists.action",
+          "body": "comboBoxName=MsXnxqDxDesc&paramValue=&isYXB=0&isCDDW=0&isXQ=0&isDJKSLB=0&isZY=0",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "W3siY29kZSI6IjIwMjYtMCIsIm5hbWUiOiIyMDI2LTIwMjflrablubTnrKzkuIDlrabmnJ8ifV0="
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/wsxk/xkjg.ckdgxsxdkchj_data10319.jsp?params=eG49MjAyNiZ4cT0wJnhoPWludGVybmFs",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "PGgxPuWtpueUn+S4quS6uuivvuihqDwvaDE+PHA+6K++56iL6Zeo5pWw77yaMDwvcD4="
+          }
+        },
+        {
+          "method": "GET",
+          "url": "https://synthetic.example/student/xscj.stuckcj.jsp?menucode=S40303",
+          "body": "",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "PGlucHV0IGlkPSJyeG5qIiB2YWx1ZT0iMjAyNiI+PGlucHV0IGlkPSJuaiIgdmFsdWU9IjIwMjYiPg=="
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://synthetic.example/student/xscj.stuckcj_data_exp.jsp",
+          "body": "sjxz=sjxz3&ysyx=yxcj&zx=1&fx=0&wz=0&rxnj=2026&nj=2026&btnExport=%B5%BC%B3%F6&xn=2026&xn1=2027&xq=0&ysyxS=on&sjxzS=on&zxC=on&xsjd=1&menucode_current=S40303",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "PHA+5a2m55Sf5oiQ57upPC9wPjxwPuayoeacieajgOe0ouWIsOiusOW9lSE8L3A+"
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://synthetic.example/student/xscj.stuckcj_data_exp.jsp",
+          "body": "sjxz=sjxz3&ysyx=yscj&zx=1&fx=0&wz=0&rxnj=2026&nj=2026&btnExport=%B5%BC%B3%F6&xn=2026&xn1=2027&xq=0&ysyxS=on&sjxzS=on&zxC=on&xsjd=1&menucode_current=S40303",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "PHA+5a2m55Sf5oiQ57upPC9wPjxwPuayoeacieajgOe0ouWIsOiusOW9lSE8L3A+"
+          }
+        },
+        {
+          "method": "POST",
+          "url": "https://synthetic.example/public/SchoolTimetable.show.jsp",
+          "body": "menucode=&xn=2026&xq_m=0&is_ssxq=0&btnQry=%BC%EC%CB%F7",
+          "response": {
+            "status": 200,
+            "headers": {
+              "content-type": "text/html; charset=utf-8"
+            },
+            "bodyBase64": "PGgxPuWQiOaIkOWtpumZojIwMjYtMjAyN+WtpuW5tOesrOS4gOWtpuacn+S9nOaBr+aXtumXtDwvaDE+PHRhYmxlPjx0cj48dGQ+5LiK5Y2IPC90ZD48dGQ+MTwvdGQ+PHRkPjA4OjAwPC90ZD48dGQ+MDg6NDU8L3RkPjwvdHI+PC90YWJsZT4="
+          }
+        }
+      ],
+      "calls": [
+        {
+          "method": "login",
+          "input": {
+            "account": "A",
+            "password": "synthetic",
+            "captcha": ""
+          },
+          "expect": {
+            "status": "captcha",
+            "captcha": {
+              "imageBase64": "AQID",
+              "contentType": "image/png",
+              "prompt": "请输入图中的验证码",
+              "hint": "验证码不正确，请重新输入"
+            }
+          }
+        },
+        {
+          "method": "refreshCaptcha",
+          "input": {},
+          "expect": {
+            "imageBase64": "AQID",
+            "contentType": "image/png",
+            "prompt": "请输入图中的验证码",
+            "hint": "请输入图中的验证码"
+          }
+        },
+        {
+          "method": "login",
+          "input": {
+            "account": "A",
+            "password": "synthetic",
+            "captcha": "0000"
+          },
+          "expect": {
+            "status": "ok",
+            "loginId": "A",
+            "terms": [
+              {
+                "id": "2026-0",
+                "name": "2026-2027学年第一学期",
+                "year": "2026"
+              }
+            ],
+            "currentTermId": "2026-0"
+          }
+        },
+        {
+          "method": "profile",
+          "input": {},
+          "expect": {
+            "loginId": "A",
+            "currentTermId": "2026-0"
+          }
+        },
+        {
+          "method": "terms",
+          "input": {},
+          "expect": {
+            "terms": [
+              {
+                "id": "2026-0",
+                "name": "2026-2027学年第一学期",
+                "year": "2026"
+              }
+            ],
+            "currentTermId": "2026-0"
+          }
+        },
+        {
+          "method": "schedule",
+          "input": {
+            "term": {
+              "id": "2026-0",
+              "name": "2026-2027学年第一学期",
+              "year": "2026"
+            }
+          },
+          "expect": {
+            "empty": true,
+            "courses": [],
+            "termName": "",
+            "student": {
+              "loginId": "",
+              "name": "",
+              "className": ""
+            }
+          }
+        },
+        {
+          "method": "grades",
+          "input": {
+            "term": {
+              "id": "2026-0",
+              "name": "2026-2027学年第一学期",
+              "year": "2026"
+            }
+          },
+          "expect": {
+            "effective": {
+              "empty": true,
+              "courses": [],
+              "summaries": [],
+              "header": {
+                "loginId": "",
+                "name": "",
+                "className": "",
+                "termName": "",
+                "termId": ""
+              }
+            },
+            "original": {
+              "empty": true,
+              "courses": [],
+              "summaries": [],
+              "header": {
+                "loginId": "",
+                "name": "",
+                "className": "",
+                "termName": "",
+                "termId": ""
+              }
+            }
+          }
+        },
+        {
+          "method": "bells",
+          "input": {
+            "term": {
+              "id": "2026-0",
+              "name": "2026-2027学年第一学期",
+              "year": "2026"
+            }
+          },
+          "expect": {
+            "empty": false,
+            "periods": [
+              {
+                "period": 1,
+                "dayPart": "morning",
+                "start": "08:00",
+                "end": "08:45"
+              }
+            ],
+            "message": "",
+            "termName": "2026-2027学年第一学期作息时间"
+          }
+        }
+      ]
+    }
+  ]
+}

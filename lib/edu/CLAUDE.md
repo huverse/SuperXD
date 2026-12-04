@@ -67,6 +67,8 @@
 
 # 测试
 
+- edu_runner_test.dart：运行器复用 ScriptAdapter 的合成青果全能力、请求差异、输出契约与预算。
+
 - kingo_adapter_contract_test.dart：通过 MockClient 与合成页面验证适配登录、验证码、学期、课表、作息、成绩、失效、限流及请求配置与次数。
 
 - 修改解析规则时先在这些测试里加合成样本：contract_test.dart、kingo_client_response_test.dart、sync_boundary_regression_test.dart、grades_test.dart。

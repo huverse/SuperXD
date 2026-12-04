@@ -17,6 +17,15 @@ class EduDistributionLocation {
   final Uri catalog, plugins;
 }
 
+// [人工决策-2026-12-04 15:14:31] 中转优先，GitHub Pages 作第二来源；未配中转时也能使用 Pages。
+List<EduDistributionLocation> eduDistributionLocations(String? relay) => [
+  if (relay != null) EduDistributionLocation.relay(relay),
+  EduDistributionLocation(
+    Uri.parse('https://huverse.github.io/superxd-edu-plugins/edu/catalog.json'),
+    Uri.parse('https://huverse.github.io/superxd-edu-plugins/edu/plugins/'),
+  ),
+];
+
 class RelayEduDistribution implements EduDistributionSource {
   RelayEduDistribution(
     this.locations, {
@@ -46,7 +55,7 @@ class RelayEduDistribution implements EduDistributionSource {
   Future<({EduCatalogCopy? copy, String? etag})> refresh(String? etag) async {
     final rejected = <EduDistributionLocation>{};
     _rejected = rejected;
-    var reason = '没有可用的目录来源';
+    var failure = const EduPluginInvalid('catalog', '没有可用的目录来源');
     for (final source in locations) {
       try {
         final response = await _http.send(
@@ -71,17 +80,18 @@ class RelayEduDistribution implements EduDistributionSource {
         if (error is SignedEnvelopeException || error is FormatException) {
           rejected.add(source);
         }
-        reason = error is EduPluginInvalid
-            ? error.message
-            : error is SignedEnvelopeException
-            ? '目录签名未通过'
-            : '无法读取教务插件目录';
+        failure = error is EduPluginInvalid
+            ? error
+            : EduPluginInvalid(
+                'catalog',
+                error is SignedEnvelopeException ? '目录签名未通过' : '无法读取教务插件目录',
+              );
         campusLog(
           '[EduPlugins] action=refresh errorType=${error.runtimeType}${error is EduPluginInvalid ? ' field=${error.field}' : ''}\n$stack',
         );
       }
     }
-    throw EduPluginInvalid('catalog', reason);
+    throw failure;
   }
 
   @override
