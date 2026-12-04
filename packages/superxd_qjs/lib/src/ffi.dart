@@ -912,3 +912,69 @@ external void jsReleaseHostExecution();
   symbol: 'jsAbandonedHostExecution',
 )
 external int jsAbandonedHostExecution();
+
+@Native<Pointer<Void> Function(Pointer<Int64>)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsCreateHostWorker',
+)
+external Pointer<Void> jsCreateHostWorker(Pointer<Int64> outId);
+
+@Native<Void Function(Int64)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsMarkHostWorkerExited',
+)
+external void jsMarkHostWorkerExited(int workerId);
+
+@Native<Void Function(Pointer<Void>)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsDisposeHostWorker',
+)
+external void jsDisposeHostWorker(Pointer<Void> token);
+
+@Native<Pointer<NativeFinalizerFunction> Function()>(
+  assetId: _qjsAssetId,
+  symbol: 'jsDisposeHostWorkerFinalizerPtr',
+)
+external Pointer<NativeFinalizerFunction> jsDisposeHostWorkerFinalizerPtr();
+
+@Native<Pointer<Void> Function(Pointer<Int64>)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsAcquireHostSlot',
+)
+external Pointer<Void> jsAcquireHostSlot(Pointer<Int64> outId);
+
+@Native<Void Function(Int64, Int64)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsArmHostSlotWorker',
+)
+external void jsArmHostSlotWorker(int slotId, int workerId);
+
+@Native<Void Function(Int64)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsFinishHostSlotJob',
+)
+external void jsFinishHostSlotJob(int slotId);
+
+@Native<Void Function(Int64)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsAbandonHostSlot',
+)
+external void jsAbandonHostSlot(int slotId);
+
+@Native<Void Function(Pointer<Void>)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsReleaseHostSlot',
+)
+external void jsReleaseHostSlot(Pointer<Void> token);
+
+@Native<Pointer<NativeFinalizerFunction> Function()>(
+  assetId: _qjsAssetId,
+  symbol: 'jsReleaseHostSlotFinalizerPtr',
+)
+external Pointer<NativeFinalizerFunction> jsReleaseHostSlotFinalizerPtr();
+
+@Native<Void Function()>(
+  assetId: _qjsAssetId,
+  symbol: 'jsInterruptHostExecution',
+)
+external void jsInterruptHostExecution();

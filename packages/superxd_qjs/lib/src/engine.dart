@@ -6,12 +6,92 @@ typedef JsModuleHandler = String Function(String name);
 /// Handler to manage unhandled promise rejection.
 typedef JsHostPromiseRejectionHandler = void Function(dynamic reason);
 
+final NativeFinalizer _hostSlotFinalizer = NativeFinalizer(
+  jsReleaseHostSlotFinalizerPtr(),
+);
+final NativeFinalizer _hostWorkerFinalizer = NativeFinalizer(
+  jsDisposeHostWorkerFinalizerPtr(),
+);
+
+final class HostWorkerToken implements Finalizable {
+  HostWorkerToken._(this._ptr, this.id) {
+    _hostWorkerFinalizer.attach(this, _ptr, detach: this);
+  }
+  Pointer<Void> _ptr;
+  final int id;
+  bool _disposed = false;
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _hostWorkerFinalizer.detach(this);
+    jsDisposeHostWorker(_ptr);
+    _ptr = nullptr;
+  }
+}
+
+final class HostExecutionLease implements Finalizable {
+  HostExecutionLease._(this._ptr, this.id) {
+    _hostSlotFinalizer.attach(this, _ptr, detach: this);
+  }
+  Pointer<Void> _ptr;
+  final int id;
+  bool _released = false;
+
+  void armWorker(int workerId) {
+    if (_released || workerId <= 0) return;
+    jsArmHostSlotWorker(id, workerId);
+  }
+
+  void abandon() {
+    if (_released) return;
+    jsAbandonHostSlot(id);
+  }
+
+  void release() {
+    if (_released) return;
+    _released = true;
+    _hostSlotFinalizer.detach(this);
+    jsReleaseHostSlot(_ptr);
+    _ptr = nullptr;
+  }
+}
+
 /// Quickjs engine for flutter.
 class FlutterQjs {
   static bool acquireHostExecution() => jsAcquireHostExecution() != 0;
   static void abandonHostExecution() => jsAbandonHostExecution();
   static void releaseHostExecution() => jsReleaseHostExecution();
   static int get abandonedHostExecutions => jsAbandonedHostExecution();
+  static HostExecutionLease? acquireHostLease() {
+    final out = calloc<Int64>();
+    try {
+      final ptr = jsAcquireHostSlot(out);
+      return ptr == nullptr ? null : HostExecutionLease._(ptr, out.value);
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  static HostWorkerToken createHostWorker() {
+    final out = calloc<Int64>();
+    try {
+      final ptr = jsCreateHostWorker(out);
+      return HostWorkerToken._(ptr, out.value);
+    } finally {
+      calloc.free(out);
+    }
+  }
+
+  static void markHostWorkerExited(int workerId) {
+    if (workerId > 0) jsMarkHostWorkerExited(workerId);
+  }
+
+  static void finishHostSlotJob(int slotId) {
+    if (slotId > 0) jsFinishHostSlotJob(slotId);
+  }
+
+  static void interruptHostExecution() => jsInterruptHostExecution();
 
   /// Live C bridge JSValue cells, including all runtimes in this process.
   /// Used for native leak regression checks; not a JavaScript capability.
@@ -123,14 +203,18 @@ class FlutterQjs {
             print('host Promise Rejection Handler error: $e');
             return nullptr;
           }
-          final throwObj = _dartToJs(ctx, e);
-          final err = jsThrow(ctx, throwObj);
-          jsFreeValue(ctx, throwObj);
-          if (type == JSChannelType.module) {
-            jsFreeValue(ctx, err);
-            return nullptr;
+          try {
+            final throwObj = _dartToJs(ctx, e);
+            final err = jsThrow(ctx, throwObj);
+            jsFreeValue(ctx, throwObj);
+            if (type == JSChannelType.module) {
+              jsFreeValue(ctx, err);
+              return nullptr;
+            }
+            return err;
+          } catch (_) {
+            return type == JSChannelType.module ? nullptr : jsEXCEPTION();
           }
-          return err;
         }
       },
       timeout ?? 0,

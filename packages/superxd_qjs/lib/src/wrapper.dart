@@ -79,34 +79,62 @@ Pointer<JSValue> _convertDartToJs(
   if (val is Exception) return _dartToJs(ctx, JSError(val));
   if (val is JSError) {
     final ret = jsNewError(ctx);
-    _definePropertyValue(ctx, ret, "name", "");
-    _definePropertyValue(ctx, ret, "message", val.message);
-    _definePropertyValue(ctx, ret, "stack", val.stack);
-    return ret;
+    if (jsIsException(ret) != 0) {
+      jsFreeValue(ctx, ret);
+      throw _parseJSException(ctx) ??
+          JSError('JavaScript error allocation failed');
+    }
+    try {
+      _definePropertyValue(ctx, ret, "name", "");
+      _definePropertyValue(ctx, ret, "message", val.message);
+      _definePropertyValue(ctx, ret, "stack", val.stack);
+      return ret;
+    } catch (_) {
+      jsFreeValue(ctx, ret);
+      rethrow;
+    }
   }
   if (val is _JSObject) return jsDupValue(ctx, val._val!);
   if (val is Future) {
-    final resolvingFunc = malloc<Uint8>(sizeOfJSValue * 2).cast<JSValue>();
+    final resolvingFunc = calloc<Uint8>(sizeOfJSValue * 2).cast<JSValue>();
     final resolvingFunc2 = Pointer<JSValue>.fromAddress(
       resolvingFunc.address + sizeOfJSValue,
     );
     final ret = jsNewPromiseCapability(ctx, resolvingFunc);
-    final _JSFunction res = _jsToDart(ctx, resolvingFunc);
-    final _JSFunction rej = _jsToDart(ctx, resolvingFunc2);
-    jsFreeValue(ctx, resolvingFunc, free: false);
-    jsFreeValue(ctx, resolvingFunc2, free: false);
-    malloc.free(resolvingFunc);
-    final refRes = _DartObject(ctx, res);
-    final refRej = _DartObject(ctx, rej);
-    res.free();
-    rej.free();
+    if (jsIsException(ret) != 0) {
+      calloc.free(resolvingFunc);
+      jsFreeValue(ctx, ret);
+      throw _parseJSException(ctx) ??
+          JSError('JavaScript promise allocation failed');
+    }
+    _JSFunction? res;
+    _JSFunction? rej;
+    try {
+      res = _jsToDart(ctx, resolvingFunc);
+      rej = _jsToDart(ctx, resolvingFunc2);
+    } catch (_) {
+      res?.free();
+      rej?.free();
+      jsFreeValue(ctx, ret);
+      rethrow;
+    } finally {
+      jsFreeValue(ctx, resolvingFunc, free: false);
+      jsFreeValue(ctx, resolvingFunc2, free: false);
+      calloc.free(resolvingFunc);
+    }
+    final resolveFn = res!;
+    final rejectFn = rej!;
+    final refRes = _DartObject(ctx, resolveFn);
+    final refRej = _DartObject(ctx, rejectFn);
+    resolveFn.free();
+    rejectFn.free();
     final rt = jsGetRuntime(ctx);
     final runtime = runtimeOpaques[rt];
     if (runtime != null) runtime.pendingHostCalls++;
     void settle(dynamic value, bool failed) {
       if (!identical(runtimeOpaques[rt], runtime)) return;
       try {
-        (failed ? rej : res).invoke([value]);
+        (failed ? rejectFn : resolveFn).invoke([value]);
       } catch (error) {
         final pending = [...?runtime?.pendingPromises];
         runtime?.pendingPromises.clear();
@@ -256,19 +284,27 @@ dynamic _convertJsToDart(
       } else if (jsIsError(ctx, val) != 0) {
         final err = jsToCString(ctx, val);
         final pstack = _jsGetPropertyValue(ctx, val, 'stack');
-        final stack = jsToBool(ctx, pstack) != 0
-            ? jsToCString(ctx, pstack)
-            : null;
-        jsFreeValue(ctx, pstack);
-        return JSError(err, stack);
+        try {
+          final stack =
+              jsIsException(pstack) == 0 && jsToBool(ctx, pstack) > 0
+              ? jsToCString(ctx, pstack)
+              : null;
+          return JSError(err, stack);
+        } finally {
+          jsFreeValue(ctx, pstack);
+        }
       } else if (jsIsPromise(ctx, val) != 0) {
         final jsPromiseThen = _jsGetPropertyValue(ctx, val, 'then');
-        final _JSFunction promiseThen = _jsToDart(
-          ctx,
-          jsPromiseThen,
-          cache: cache,
-        );
-        jsFreeValue(ctx, jsPromiseThen);
+        final _JSFunction promiseThen;
+        try {
+          promiseThen = _jsToDart(
+            ctx,
+            jsPromiseThen,
+            cache: cache,
+          );
+        } finally {
+          jsFreeValue(ctx, jsPromiseThen);
+        }
         final completer = Completer<dynamic>();
         completer.future.catchError((e) {});
         final runtime = runtimeOpaques[jsGetRuntime(ctx)];

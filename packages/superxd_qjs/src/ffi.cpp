@@ -3,6 +3,8 @@
 #include <future>
 #include <chrono>
 #include <atomic>
+#include <mutex>
+#include <unordered_set>
 #include <string.h>
 
 #define JS_BOOL bool
@@ -10,8 +12,47 @@
 // Counts native wrapper allocations outside the QuickJS heap. The counter is
 // process-wide and atomic because multiple Dart workers can own runtimes.
 static std::atomic<int64_t> value_cells{0};
-// 0 idle, 1 running, 2 abandoned; shared by all Flutter engines/isolate groups.
-static std::atomic<int32_t> host_execution{0};
+
+struct RuntimeOpaque;
+
+struct HostRegistry {
+  std::mutex mutex;
+  uint64_t next_id{1};
+  std::unordered_set<uint64_t> live_workers;
+  uint64_t current_slot_id{0};
+  uint64_t legacy_slot_id{0};
+  bool supervisor_held{false};
+  bool abandoned{false};
+  bool job_running{false};
+  uint64_t slot_worker_id{0};
+  std::mutex runtime_mutex;
+  RuntimeOpaque *active_runtime{nullptr};
+};
+
+// Heap-allocated so process exit (__cxa_finalize) never destroys mutexes while
+// Dart VM background isolates or NativeFinalizers are still shutting down.
+static HostRegistry &host_registry() {
+  static auto *reg = new HostRegistry();
+  return *reg;
+}
+
+static bool is_slot_occupied_locked(const HostRegistry &r) {
+  if (r.current_slot_id == 0) return false;
+  const bool worker_active =
+      r.job_running &&
+      (r.slot_worker_id == 0 || r.live_workers.count(r.slot_worker_id) != 0);
+  return r.supervisor_held || worker_active;
+}
+
+static void prune_current_slot_locked(HostRegistry &r) {
+  if (r.current_slot_id != 0 && !is_slot_occupied_locked(r)) {
+    if (r.legacy_slot_id == r.current_slot_id) r.legacy_slot_id = 0;
+    r.current_slot_id = 0;
+    r.abandoned = false;
+    r.job_running = false;
+    r.slot_worker_id = 0;
+  }
+}
 static JSValue *new_value_cell(JSValue value) {
   auto cell = new JSValue(value);
   ++value_cells;
@@ -27,10 +68,133 @@ extern "C"
 
   DLLEXPORT int32_t jsHasPendingJob(JSRuntime *runtime) { return JS_IsJobPending(runtime); }
   DLLEXPORT int64_t jsExecutionMicroseconds(JSRuntime *runtime) ;
-  DLLEXPORT int32_t jsAcquireHostExecution() { int32_t expected=0; return host_execution.compare_exchange_strong(expected,1); }
-  DLLEXPORT void jsAbandonHostExecution() { host_execution.store(2); }
-  DLLEXPORT void jsReleaseHostExecution() { host_execution.store(0); }
-  DLLEXPORT int32_t jsAbandonedHostExecution() { return host_execution.load()==2; }
+  DLLEXPORT int32_t jsAcquireHostExecution() {
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    prune_current_slot_locked(r);
+    if (r.current_slot_id != 0) return 0;
+    const uint64_t id = r.next_id++;
+    r.current_slot_id = id;
+    r.legacy_slot_id = id;
+    r.supervisor_held = true;
+    r.abandoned = false;
+    r.job_running = false;
+    r.slot_worker_id = 0;
+    return 1;
+  }
+  DLLEXPORT void jsAbandonHostExecution() {
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    if (r.legacy_slot_id != 0 && r.current_slot_id == r.legacy_slot_id) {
+      r.abandoned = true;
+      r.job_running = true;
+    }
+  }
+  DLLEXPORT void jsReleaseHostExecution() {
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    if (r.legacy_slot_id != 0 && r.current_slot_id == r.legacy_slot_id) {
+      r.legacy_slot_id = 0;
+      r.supervisor_held = false;
+      r.job_running = false;
+      r.abandoned = false;
+      prune_current_slot_locked(r);
+    }
+  }
+  DLLEXPORT int32_t jsAbandonedHostExecution() {
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    prune_current_slot_locked(r);
+    return r.current_slot_id != 0 && r.abandoned ? 1 : 0;
+  }
+  DLLEXPORT void *jsCreateHostWorker(int64_t *outId) {
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    const uint64_t id = r.next_id++;
+    r.live_workers.insert(id);
+    if (outId != nullptr) *outId = static_cast<int64_t>(id);
+    return new uint64_t(id);
+  }
+  DLLEXPORT void jsMarkHostWorkerExited(int64_t workerId) {
+    if (workerId <= 0) return;
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    r.live_workers.erase(static_cast<uint64_t>(workerId));
+    prune_current_slot_locked(r);
+  }
+  DLLEXPORT void jsDisposeHostWorker(void *token) {
+    if (token == nullptr) return;
+    auto *handle = static_cast<uint64_t *>(token);
+    const uint64_t id = *handle;
+    delete handle;
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    r.live_workers.erase(id);
+    prune_current_slot_locked(r);
+  }
+  DLLEXPORT void *jsDisposeHostWorkerFinalizerPtr() {
+    return reinterpret_cast<void *>(&jsDisposeHostWorker);
+  }
+  DLLEXPORT void *jsAcquireHostSlot(int64_t *outId) {
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    prune_current_slot_locked(r);
+    if (r.current_slot_id != 0) return nullptr;
+    const uint64_t id = r.next_id++;
+    r.current_slot_id = id;
+    r.supervisor_held = true;
+    r.abandoned = false;
+    r.job_running = false;
+    r.slot_worker_id = 0;
+    if (outId != nullptr) *outId = static_cast<int64_t>(id);
+    return new uint64_t(id);
+  }
+  DLLEXPORT void jsArmHostSlotWorker(int64_t slotId, int64_t workerId) {
+    if (slotId <= 0) return;
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    if (r.current_slot_id != static_cast<uint64_t>(slotId)) return;
+    const uint64_t wid = workerId > 0 ? static_cast<uint64_t>(workerId) : 0;
+    r.slot_worker_id = wid;
+    if (wid != 0 && r.live_workers.count(wid) != 0) {
+      r.job_running = true;
+    }
+  }
+  DLLEXPORT void jsFinishHostSlotJob(int64_t slotId) {
+    if (slotId <= 0) return;
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    if (r.current_slot_id == static_cast<uint64_t>(slotId)) {
+      r.job_running = false;
+      prune_current_slot_locked(r);
+    }
+  }
+  DLLEXPORT void jsAbandonHostSlot(int64_t slotId) {
+    if (slotId <= 0) return;
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    if (r.current_slot_id == static_cast<uint64_t>(slotId)) {
+      prune_current_slot_locked(r);
+      if (r.current_slot_id == static_cast<uint64_t>(slotId)) {
+        r.abandoned = true;
+      }
+    }
+  }
+  DLLEXPORT void jsReleaseHostSlot(void *token) {
+    if (token == nullptr) return;
+    auto *handle = static_cast<uint64_t *>(token);
+    const uint64_t id = *handle;
+    delete handle;
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    if (r.current_slot_id == id) {
+      r.supervisor_held = false;
+      prune_current_slot_locked(r);
+    }
+  }
+  DLLEXPORT void *jsReleaseHostSlotFinalizerPtr() {
+    return reinterpret_cast<void *>(&jsReleaseHostSlot);
+  }
   DLLEXPORT int64_t jsLiveValueCells() { return value_cells.load(); }
 
   DLLEXPORT JSValue *jsThrow(JSContext *ctx, JSValue *obj)
@@ -58,10 +222,18 @@ extern "C"
       int64_t timeout;
       int64_t start;
       int depth;
-      bool interrupted;
+      std::atomic<bool> interrupted;
       int64_t execution_budget;
       int64_t elapsed;
   };
+
+  DLLEXPORT void jsInterruptHostExecution() {
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.runtime_mutex);
+    if (r.active_runtime != nullptr) {
+      r.active_runtime->interrupted.store(true);
+    }
+  }
 
   DLLEXPORT int64_t jsExecutionMicroseconds(JSRuntime *runtime) {
     return ((RuntimeOpaque *)JS_GetRuntimeOpaque(runtime))->elapsed;
@@ -115,9 +287,9 @@ extern "C"
   int js_interrupt_handler(JSContext *ctx, void *opaque) {
     RuntimeOpaque *op = (RuntimeOpaque *)opaque;
     const int64_t current = op->depth ? monotonic_us() - op->start : 0;
-    if (op->interrupted || (op->timeout > 0 && current >= op->timeout * 1000) ||
+    if (op->interrupted.load() || (op->timeout > 0 && current >= op->timeout * 1000) ||
         (op->execution_budget > 0 && op->elapsed + current >= op->execution_budget * 1000)) {
-      op->interrupted = true;
+      op->interrupted.store(true);
       return 1;
     }
     return 0;
@@ -132,17 +304,17 @@ extern "C"
     if (opaque->depth != 0) return;
     opaque->execution_budget = milliseconds;
     opaque->elapsed = 0;
-    opaque->interrupted = false;
+    opaque->interrupted.store(false);
   }
 
   DLLEXPORT int32_t jsWasInterrupted(JSRuntime *rt) {
-    return ((RuntimeOpaque *)JS_GetRuntimeOpaque(rt))->interrupted;
+    return ((RuntimeOpaque *)JS_GetRuntimeOpaque(rt))->interrupted.load();
   }
 
   DLLEXPORT JSRuntime *jsNewRuntime(JSChannel channel, int64_t timeout)
   {
     JSRuntime *rt = JS_NewRuntime();
-    RuntimeOpaque *opaque = new RuntimeOpaque({channel, timeout, 0, 0, false, 0, 0});
+    RuntimeOpaque *opaque = new RuntimeOpaque{channel, timeout, 0, 0, {false}, 0, 0};
     JS_SetRuntimeOpaque(rt, opaque);
     JS_SetHostPromiseRejectionTracker(rt, js_promise_rejection_tracker, opaque);
     JS_SetModuleLoaderFunc(rt, nullptr, js_module_loader, opaque);
@@ -206,6 +378,11 @@ extern "C"
   DLLEXPORT void jsFreeRuntime(JSRuntime *rt)
   {
     RuntimeOpaque *opauqe = (RuntimeOpaque *)JS_GetRuntimeOpaque(rt);
+    {
+      auto &r = host_registry();
+      std::lock_guard<std::mutex> lock(r.runtime_mutex);
+      if (r.active_runtime == opauqe) r.active_runtime = nullptr;
+    }
     if (opauqe)
       delete opauqe;
     JS_SetRuntimeOpaque(rt, nullptr);
@@ -242,12 +419,22 @@ extern "C"
   void js_begin_call(JSRuntime *rt) {
     JS_UpdateStackTop(rt);
     RuntimeOpaque *opaque = (RuntimeOpaque *)JS_GetRuntimeOpaque(rt);
-    if (opaque && opaque->depth++ == 0) opaque->start = monotonic_us();
+    if (opaque && opaque->depth++ == 0) {
+      opaque->start = monotonic_us();
+      auto &r = host_registry();
+      std::lock_guard<std::mutex> lock(r.runtime_mutex);
+      r.active_runtime = opaque;
+    }
   }
 
   void js_end_call(JSRuntime *rt) {
     RuntimeOpaque *opaque = (RuntimeOpaque *)JS_GetRuntimeOpaque(rt);
-    if (opaque && --opaque->depth == 0) opaque->elapsed += monotonic_us() - opaque->start;
+    if (opaque && --opaque->depth == 0) {
+      opaque->elapsed += monotonic_us() - opaque->start;
+      auto &r = host_registry();
+      std::lock_guard<std::mutex> lock(r.runtime_mutex);
+      if (r.active_runtime == opaque) r.active_runtime = nullptr;
+    }
   }
 
   // Conversion may execute arbitrary getters and Proxy traps. Keep the whole
