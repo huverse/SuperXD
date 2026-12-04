@@ -115,8 +115,9 @@ Future<void> checkEduRepository(Directory repo, Directory output) async {
 Future<void> verifyEduSite(
   Directory output,
   Uri catalogUrl,
-  Uri pluginsUrl,
-) async {
+  Uri pluginsUrl, {
+  List<TrustedSigningKey> keys = trustedSigningKeys,
+}) async {
   final client = CampusHttp('edu_publish');
   try {
     final local = await File('${output.path}/catalog.json').readAsBytes();
@@ -129,6 +130,17 @@ Future<void> verifyEduSite(
     );
     if (response.statusCode != 200 || !sameBytes(local, response.bodyBytes)) {
       throw const FormatException('公网目录与本次产物不同');
+    }
+    final catalog = await catalogPayload(local, keys);
+    for (final item in catalog['plugins'] as List) {
+      final plugin = EduCatalogPlugin.parse(item, 'plugins');
+      final package = File('${output.path}/plugins/${plugin.file}');
+      if (!await package.exists() ||
+          await package.length() != plugin.size ||
+          sha256.convert(await package.readAsBytes()).toString() !=
+              plugin.sha256) {
+        throw const FormatException('本次目录引用的包缺失或哈希不符');
+      }
     }
     await for (final file in Directory('${output.path}/plugins').list()) {
       if (file is! File) throw const FormatException('暂存目录包含非文件');
@@ -167,6 +179,9 @@ Future<void> main(List<String> args) async {
         Directory(args[1]),
         Uri.parse(args[2]),
         Uri.parse(args[3]),
+        keys: args.contains('--test-key')
+            ? (await eduCheckSigner()).keys
+            : trustedSigningKeys,
       );
       return;
     }
