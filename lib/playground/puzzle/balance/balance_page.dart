@@ -130,7 +130,7 @@ class _BalancePageState extends State<BalancePage> with TickerProviderStateMixin
     setState(() {
       _session.next(tier: tier);
       _reset();
-      // 指认错的次数同罚时：从头来接着算，换题才清。
+      // 指认错的次数同罚时：换题、从头来都清。
       _wrongs = 0;
     });
     if (_scroll.hasClients) _scroll.jumpTo(0);
@@ -139,6 +139,7 @@ class _BalancePageState extends State<BalancePage> with TickerProviderStateMixin
   void _restart() => setState(() {
     _session.restart();
     _reset();
+    _wrongs = 0;
   });
 
   // 从头播一段；减少动画时直接到位。

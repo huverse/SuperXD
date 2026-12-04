@@ -28,8 +28,10 @@ import 'package:superxd/theme/dot_separated_text.dart';
 // 各游戏的归类写在 playground_catalog.dart 文件头。挑战模式以服务器计时为准，不看它。
 // 挑战模式（给了 challenge）：题面与档位是服务器给的，不出题、不换档、不记本机成绩；判对错与完成都交服务器核对（人工决策见 challenge/challenge_rules.dart）。
 // [人工决策-2026-11-17 19:19:39] 用户要求把「乱点、全点、穷举就能通关或刷出快成绩」的路子都堵上（全游戏审查结论见 lib/playground/CLAUDE.md）。框架里的三条：
-// 1. 同一道题从头来，用时与罚时接着算（表停在原处、下一步接着走），同挑战里服务器的计时不因从头来归零：不然乱试几轮、从头来再碰对的那一轮，
-//    或者解开、判错看过标记后从头来照着走一遍，成绩只算最后那几秒（冰面入门乱滑一轮成功率中位 17%，碰对的那一轮约 1.4 秒）。换一道题才清零。
+// 1. 同一道题从头来不进成绩：[人工决策-2026-12-04 23:10:44] 用户报「从头来计时不重置」，选「清零但这局不记成绩」，取代 11-17 的「用时与罚时接着算」。
+//    从头来时用时与罚时清零、重新计时（益智应用里重来一般就是清零，表接着走像没重来），这一题之后解开不记成绩、结果弹层写原因，换一道题才照常记。
+//    要堵的还是同一条：乱试几轮、从头来再碰对的那一轮，或者解开、判错看过标记后从头来照着走一遍，成绩只算最后那几秒
+//    （冰面入门乱滑一轮成功率中位 17%，碰对的那一轮约 1.4 秒）。挑战里的计时在服务器，不因从头来归零。
 // 2. 罚时 penalize：自由模式点错（舒尔特）、判错（骑士与无赖、逻辑网格、天平称球的指认）加的时间，算进用时与成绩；挑战模式由服务器计错交，不罚时。
 // 3. 看过答案 spoiled：答案整个亮出来过的题（扫雷踩雷揭开全部雷），之后再解开也不记成绩。
 // [人工决策-2026-11-17 20:13:19] 用户选「快得不正常的不记纪录」：自由模式解开时用时（含罚时）不到这题预计用时的 playTooFastRatio、也不到 playTooFastFloor，
@@ -78,13 +80,15 @@ class PlaySession<P, A> extends ChangeNotifier {
   final _watch = Stopwatch();
   bool _paused = false;
   // 表在走：题一出现（或第一步）起到解开或结束为止（切后台时 _watch 停着、这里不变，回来接着走）；
-  // 从头来时题一出现就计时的接着走，其余停在原处、下一步接着走。
+  // 换题、从头来时题一出现就计时的从零走，其余等下一步。
   bool _ticking = false;
-  // 这道题动过（走过一步）：换档前要不要先确认看它，换一道题才清。
+  // 这道题动过（走过一步）：换档前要不要先确认看它，换题、从头来都清。
   bool _touched = false;
-  // 罚时与看过答案（见类上的人工决策）：同一道题从头来都留着，换一道题才清。
+  // 罚时（换题、从头来都清）与看过答案（同一道题从头来留着，换一道题才清），见类上的人工决策。
   var _penalty = Duration.zero;
   bool _spoiled = false;
+  // 这道题从头来过：之后解开不记成绩，换一道题才清（类上 12-04 那条）。
+  bool _retried = false;
   // 这一次解开得快得不正常、没记成绩（见类上 11-17 20:13:19 那条）；从头来、换题清掉。
   bool _tooFast = false;
   bool finished = false;
@@ -127,6 +131,7 @@ class PlaySession<P, A> extends ChangeNotifier {
   Duration get elapsed => _watch.elapsed + _penalty;
   Duration get penalty => _penalty;
   bool get spoiled => _spoiled;
+  bool get retried => _retried;
   bool get tooFast => _tooFast;
 
   // 测试用：测试一下子就走完一局、用的又是真实时间，快得不正常的门槛在测试里默认关掉（test/flutter_test_config.dart），专门测它的用例自己打开。
@@ -177,26 +182,22 @@ class PlaySession<P, A> extends ChangeNotifier {
   // 快得不正常（见类上 11-17 20:13:19 那条）：先比 30 秒（多数局到不了这一步就不用算预计用时）。
   bool get _tooFastNow => tooFastGuard && game.clock != PlayClock.start && elapsed < playTooFastFloor && elapsed.inMilliseconds < _expectedSeconds * 1000 * playTooFastRatio;
 
-  // 同一道题从头来（见类上的人工决策第 1 条）：棋盘由对局页清，用时与罚时接着算；题一出现就计时的表接着走，其余停到下一步再走。
-  void restart() {
-    _ticking = false;
-    _watch.stop();
-    if (_onSight) _run();
-    _tooFast = false;
-    finished = false;
-    notifyListeners();
-  }
+  // 同一道题从头来（见类上的人工决策第 1 条）：棋盘由对局页清，用时与罚时清零重新计时，之后解开不记成绩。
+  void restart() => _fresh(retry: true);
 
-  // 换了一道题：用时、罚时与看过答案都清掉；题一出现就计时的从这一刻走表。
-  void _fresh() {
+  // 换了一道题，或同一道题从头来（retry）：用时与罚时清零，题一出现就计时的从这一刻走表；看过答案只在换题时清，从头来过记下。
+  void _fresh({bool retry = false}) {
     _ticking = false;
     _touched = false;
     _watch
       ..stop()
       ..reset();
     _penalty = Duration.zero;
-    _expected = null;
-    _spoiled = false;
+    if (!retry) {
+      _expected = null;
+      _spoiled = false;
+    }
+    _retried = retry;
     _tooFast = false;
     finished = false;
     if (_onSight) _run();
@@ -257,7 +258,7 @@ class PlaySession<P, A> extends ChangeNotifier {
     super.dispose();
   }
 
-  // 解开了：停表、记成绩（用时含罚时），返回是不是这一档的新纪录；看过答案的题与快得不正常的不记（返回 false）。
+  // 解开了：停表、记成绩（用时含罚时），返回是不是这一档的新纪录；看过答案、从头来过的题与快得不正常的不记（返回 false）。
   // 挑战模式不记本机成绩，把答案交服务器核对（submission，结果弹层等它），返回 false。
   Future<bool> finish({int? moves, A? answer}) async {
     _ticking = false;
@@ -268,7 +269,7 @@ class PlaySession<P, A> extends ChangeNotifier {
     if (challenge == null) {
       // 结果弹层里有「换到下一档」：下一档也先备一道。
       if (tier.index + 1 < PuzzleTier.values.length) _prepare(PuzzleTier.values[tier.index + 1]);
-      if (_spoiled || (_tooFast = _tooFastNow)) return false;
+      if (_spoiled || _retried || (_tooFast = _tooFastNow)) return false;
       return store.finish(game.id, tier, millis: elapsed.inMilliseconds, moves: moves, at: DateTime.now());
     }
     if (_passed case final passed?) {

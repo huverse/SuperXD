@@ -40,7 +40,7 @@ class _SchultePageState extends State<SchultePage> with TickerProviderStateMixin
   // 成绩按含罚时的用时记；状态行写点错次数、末尾原地写「+1 秒」，结果写点错几次罚了几秒。
   // 点了「开始」没有：之前格子全是空白的浅底格（红黑表也不露颜色），点格不算，读屏只有「开始」；换题、从头来回到盖着。
   var _started = false;
-  // 点对了几下（下一下该点第 _step 个数）；点错的次数就是这一题的罚时秒数（从头来接着算，换题才清，见 PlaySession）。
+  // 点对了几下（下一下该点第 _step 个数）；点错的次数就是这一题的罚时秒数（换题、从头来都清，见 PlaySession）。
   var _step = 0;
   static const _missPenalty = Duration(seconds: 1);
   int get _misses => _session.penalty.inMilliseconds ~/ _missPenalty.inMilliseconds;

@@ -1003,7 +1003,8 @@ void main() {
       await _tapBall(tester, draw.solution.balls.single);
       await _button(tester, '确认');
       await _frames(tester, 1500);
-      expect(find.text('新纪录'), findsOneWidget);
+      // 解开了；从头来过的题不记成绩（人工决策见 play_frame.dart 的 PlaySession，12-04）。
+      expect(find.text('这局不记成绩'), findsOneWidget);
       semantics.dispose();
     });
 

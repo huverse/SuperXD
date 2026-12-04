@@ -428,7 +428,7 @@ void main() {
       semantics.dispose();
     });
 
-    testWidgets('判错时对不上的卡片左右晃一下，晃完回原位；这一题从头来清掉标记', (tester) async {
+    testWidgets('判错时对不上的卡片左右晃一下，晃完回原位；这一题从头来清掉标记与判错次数，再解开不记成绩', (tester) async {
       final semantics = tester.ensureSemantics();
       await _open(tester, seed: 6, tier: PuzzleTier.normal);
       final draw = _rules.generate(6, PuzzleTier.normal);
@@ -459,6 +459,14 @@ void main() {
       expect(_status(0, 4), findsOneWidget);
       expect(find.bySemanticsLabel(_label(draw.puzzle, 0, '未定')), findsOneWidget);
       expect(find.bySemanticsLabel(RegExp('对不上')), findsNothing);
+      // 从头来清掉判错次数（同罚时，人工决策见 play_frame.dart 的 PlaySession，12-04）：一次填对，结果写一次就对、这局不记成绩。
+      for (var person = 0; person < draw.solution.length; person++) {
+        await _tapChip(tester, person, draw.solution[person]);
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('这局不记成绩'), findsOneWidget);
+      expect(find.text('这道题从头来过'), findsOneWidget);
+      expect(find.textContaining('一次就对'), findsOneWidget);
       semantics.dispose();
     });
 

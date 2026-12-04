@@ -81,7 +81,7 @@ class _LogicGridPageState extends State<LogicGridPage> with TickerProviderStateM
   // 标了用过的线索；填满却不成立时不成立的线索（改了任何一格就重新算）。
   var _used = <int>{};
   var _violations = <int>{};
-  // 这一题判错过几次（结果里写；从头来接着算，同罚时，换题才清）。
+  // 这一题判错过几次（结果里写；同罚时，换题、从头来都清）。
   var _wrongs = 0;
   late var _clueKeys = _keys();
   final _scroll = ScrollController();
@@ -130,6 +130,7 @@ class _LogicGridPageState extends State<LogicGridPage> with TickerProviderStateM
 
   void _restart() => setState(() {
     _clear();
+    _wrongs = 0;
     _session.restart();
     _reset();
   });
