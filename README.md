@@ -389,3 +389,5 @@ SuperXD 以 [GNU GPL v3.0](LICENSE) 开源，版权所有 (C) 2026 Galaxyous。�
 - 其他第三方组件按各自许可使用，清单见 [assets/third_party_notices.txt](assets/third_party_notices.txt)。
 
 **免责声明**：本项目与学校、Kingo 教务系统、超星学习通、拼多多、住理生活、胖乖生活、支付宝、短视频平台和影视片源站均无关联。请只用本人或已获授权的账号；视频解析只处理本人或已获授权的作品；电影院里的影视内容来自第三方，版权归原权利人。本软件按 GPL-3.0「按原样」提供，不作任何明示或暗示的保证。
+
+开发者可从[教务插件教程](https://github.com/huverse/superxd-edu-plugins/blob/main/docs/tutorial.md)开始编写和投稿适配；参考实现为本仓库 edu_plugins/kingo。

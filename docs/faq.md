@@ -49,3 +49,5 @@
 ### 为什么学习通代签码提示版本不认识？
 
 新版代签码还包含设备码来源、账号设备标识与机型，接收方需要更新应用；新版可以接收旧版的码。
+
+开发者可从[教务插件教程](https://github.com/huverse/superxd-edu-plugins/blob/main/docs/tutorial.md)开始编写和投稿适配；参考实现为本仓库 edu_plugins/kingo。

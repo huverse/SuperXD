@@ -52,6 +52,8 @@ ORG_GRADLE_PROJECT_superxdSigningProperties=/仓库外的绝对路径/signing.pr
 
 # 教务插件目录的签名与发布
 
+- 日常发布由 huverse/superxd-edu-plugins 的 publish 环境流水线执行，维护者合并投稿后自动签名、同步中转和 GitHub Pages。机密与受限 SSH 配置步骤见适配仓库 docs/setup.md。以下本机 edu_publish.sh 路径保留作流水线不可用时的应急方式。
+
 - 教务目录使用独立 Ed25519 私钥，保存在维护者本机的 ~/.local/share/superxd-signing/content_signing_eduplugin.pem。创建时用 umask 077 和 openssl genpkey -algorithm ed25519，已有文件时保留原钥。运行 dart run tool/content_signing.dart public-key <私钥路径> 导出公钥。受信表另含离线备用钥。
 - 工具输入为配置 JSON 和本期在架的插件包目录，格式见 tool/edu_catalog.dart 文件头。publishedAt 由发布者给定，配置学校的首字母可手填，其余用本机 ICU 的 uconv 生成。复现时使用相同版本 ICU。
 - 用 --previous 提供上一份签名目录，首次使用 --first。工具核对版本、包哈希、学校来源与编号、学校保留，生成 catalog.json 与内容寻址的 plugins 目录。--snapshot 可额外导出客户端 assets/edu/catalog.json；首次加入快照时同步登记 Flutter 资源。
