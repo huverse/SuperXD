@@ -323,19 +323,28 @@ Future<void> updateEduPlugin(BuildContext context, EduPlugins plugins, String id
   showCampusToast(context, after.major == before.major ? '已更新到 $after' : '已更新到 $after，需要重新登录');
 }
 
-// 回滚到上一版（插件详情与教务账号页共用，规范 14.4）：两份对调，现在这一版留在手机上、能再换回来；主版本不同时照绑定规则要重新登录，先写明。
-Future<void> rollbackEduPlugin(BuildContext context, EduPlugins plugins, String id) async {
+// [人工决策-2026-12-04 14:28:38] 换到上一版的文案按方向写（用户看过效果图 mock/acct_version_compare.png 与 acct_version_after_compare.png 后选定）：
+// 上一版比现在的旧写「回滚到 x」，比现在的新（回滚过一次、新版成了上一版）写「换成 x」；插件详情与教务账号页一样。
+String eduRollbackLabel(EduPluginVersion previous, EduPluginVersion current) => previous.compareTo(current) > 0 ? '换成 $previous' : '回滚到 $previous';
+
+// 换到上一版（插件详情与教务账号页共用，规范 14.4）：两份对调，现在这一版留在手机上、能再换回来；主版本不同时照绑定规则要重新登录，先写明。
+// keep 为真是教务账号页的「继续用」（上一版正是账号在用的那版，新版还没换上）：说的是下次同步不换，账号不用重新登录。
+Future<void> rollbackEduPlugin(BuildContext context, EduPlugins plugins, String id, {bool keep = false}) async {
   final distribution = plugins.distribution!;
   final current = plugins.byId(id)?.package.manifest.version;
   final previous = distribution.previousVersion(id);
   if (current == null || previous == null) return;
-  final confirmed = await showCampusConfirm(context, title: '回滚到 $previous？', action: '回滚',
-    message: previous.major == current.major ? '$current 留在手机上，可以再换回来。' : '换回后要重新登录；$current 留在手机上，可以再换回来。');
+  final newer = previous.compareTo(current) > 0;
+  final confirmed = keep
+    ? await showCampusConfirm(context, title: '继续用 $previous？', action: '继续用', message: '下次同步不换成 $current。$current 留在手机上，以后还能换上。')
+    : await showCampusConfirm(context, title: '${eduRollbackLabel(previous, current)}？', action: newer ? '换成' : '回滚',
+        message: previous.major == current.major ? '$current 留在手机上，可以再换回来。' : '${newer ? '换成' : '换回'}后要重新登录；$current 留在手机上，可以再换回来。');
   if (!confirmed || !context.mounted) return;
-  final result = await showCampusWaiting(context, label: '正在回滚', operation: () => distribution.rollback(id));
+  final result = await showCampusWaiting(context, label: keep || newer ? '正在切换' : '正在回滚', operation: () => distribution.rollback(id));
   if (!context.mounted) return;
   if (result.plugin case final plugin?) {
-    showCampusToast(context, '已换回 ${plugin.package.manifest.version}');
+    final version = plugin.package.manifest.version;
+    showCampusToast(context, keep ? '下次同步继续用 $version' : newer ? '已换成 $version' : '已换回 $version');
   } else {
     await showCampusNotice(context, result.error ?? '插件操作未完成，请检查插件后重试');
   }
@@ -728,7 +737,7 @@ class _EduPluginDetailPageState extends State<EduPluginDetailPage> {
                 if (rollbackTo != null) OutlinedButton.icon(
                   onPressed: () => unawaited(rollbackEduPlugin(context, plugins, widget.id)),
                   icon: const CampusIcon(CampusIcons.restore),
-                  label: Text('回滚到 $rollbackTo'),
+                  label: Text(eduRollbackLabel(rollbackTo, manifest.version)),
                 ),
                 if (developer) ...[
                   OutlinedButton(onPressed: _checking ? null : () => unawaited(_check()), child: CampusBusyContent(busy: _checking, label: '自检', busyLabel: '自检中', icon: const CampusIcon(CampusIcons.check))),

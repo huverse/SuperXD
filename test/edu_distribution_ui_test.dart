@@ -407,6 +407,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('已换回 1.3.0'), findsOneWidget);
     expect(harness.plugins.byId(_zf)!.package.manifest.version.toString(), '1.3.0');
+    // 回滚过一次，1.4.0 成了上一版：按方向写「换成」（人工决策见 eduRollbackLabel）。
+    await _tap(tester, '换成 1.4.0');
+    expect(find.text('换成 1.4.0？'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, '换成'));
+    await tester.pumpAndSettle();
+    expect(find.text('已换成 1.4.0'), findsOneWidget);
+    expect(harness.plugins.byId(_zf)!.package.manifest.version.toString(), '1.4.0');
+    expect(find.text('回滚到 1.3.0'), findsOneWidget);
 
     await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
@@ -472,6 +480,53 @@ void main() {
     expect(_row(tester, '青果教务').onTap, isNull, reason: '内置的只读');
     expect(find.text('换一个适配'), findsNothing);
     expect(find.text('教务插件'), findsNothing, reason: '没装、目录为空、没开开发者模式时不给入口');
+  });
+
+  // 人工决策-2026-12-04 14:28:38：新版装好、账号要等下一轮同步才换时，账号页写明，并把回滚写成「继续用」。
+  testWidgets('教务账号页：新版装好而账号还在用旧版时写「下次同步换成」与「继续用」，确认后换回旧版、上一版写「换成」；主版本不同写要重新登录', (tester) async {
+    _tall(tester);
+    final source = _Source(_catalog(1, plugins: [_entry(_zf, _zf130, '1.3.0')], schools: [_school(_normal, '示例师范大学', _zf, 'https://jw.normal.example')]))
+      ..files[_file(_zf, '1.3.0')] = _zf130
+      ..files[_file(_zf, '1.3.1')] = _zf131;
+    final harness = _Harness(source);
+    await harness.open(tester);
+    await harness.installAgreed(tester, _zf);
+    await harness.publish(tester, _catalog(2, plugins: [_entry(_zf, _zf131, '1.3.1')], schools: [_school(_normal, '示例师范大学', _zf, 'https://jw.normal.example')]));
+    expect(harness.plugins.byId(_zf)!.package.manifest.version.toString(), '1.3.1', reason: '权限没变多，自动换上');
+    Future<void> pump(String inUse) async {
+      final accounts = _Accounts(binding: AccountAdapterBinding(schoolId: _normal, adapterId: _zf, adapterVersion: inUse), school: harness.schools.byId(_normal)!.profile);
+      final session = AppSession(accounts);
+      await session.restore();
+      addTearDown(session.dispose);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: AccountPage(session: session, name: '同学甲', schools: harness.schools)));
+      await tester.pumpAndSettle();
+    }
+
+    await pump('1.3.0');
+    expect(findDotted('正方教务 · 1.3.0 · 已审核'), findsOneWidget, reason: '写账号在用的版本');
+    expect(find.text('下次同步换成 1.3.1'), findsOneWidget);
+    expect(find.text('回滚到 1.3.0'), findsNothing);
+    await _tap(tester, '继续用 1.3.0');
+    expect(find.text('继续用 1.3.0？'), findsOneWidget);
+    expect(find.text('下次同步不换成 1.3.1。1.3.1 留在手机上，以后还能换上。'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, '继续用'));
+    await tester.pumpAndSettle();
+    expect(find.text('下次同步继续用 1.3.0'), findsOneWidget);
+    expect(harness.plugins.byId(_zf)!.package.manifest.version.toString(), '1.3.0');
+    expect(find.textContaining('下次同步换成'), findsNothing, reason: '已装的和在用的一样了');
+    expect(find.text('换成 1.3.1'), findsOneWidget, reason: '上一版比现在的新');
+
+    // 账号在用的是上一个主版本（例如 0.9.0）：换版要重新登录；上一版不是在用的那版，照旧写回滚。
+    await tester.runAsync(() => harness.distribution.rollback(_zf));
+    await pump('0.9.0');
+    expect(find.text('下次同步换成 1.3.1，要重新登录'), findsOneWidget);
+    expect(find.text('回滚到 1.3.0'), findsOneWidget);
+  });
+
+  test('换到上一版的文案按方向写', () {
+    expect(eduRollbackLabel(const EduPluginVersion(1, 3, 0), const EduPluginVersion(1, 3, 1)), '回滚到 1.3.0');
+    expect(eduRollbackLabel(const EduPluginVersion(1, 3, 1), const EduPluginVersion(1, 3, 0)), '换成 1.3.1');
   });
 
   // 12-04 审查 R2：P3 升级来的旧插件没有同意记录、或有待同意的新版本时，开启记住账号的核对也会要授权。
