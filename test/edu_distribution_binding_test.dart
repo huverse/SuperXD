@@ -8,6 +8,10 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:synchronized/synchronized.dart';
+import 'package:superxd/local/credential_store.dart';
+import 'package:superxd/local/app_database.dart';
+import 'package:superxd/edu/script_adapter.dart';
+import 'package:superxd/edu/edu_adapters.dart';
 import 'package:superxd/app_services.dart';
 import 'package:superxd/application/edu_plugins.dart';
 import 'package:superxd/application/edu_schools.dart';
@@ -109,9 +113,24 @@ void main() {
     await schools.load();
     manager.addListener(schools.pluginsChanged);
     addTearDown(schools.dispose);
+    final created = <ScriptAdapter>[];
     final accounts = AccountGateway(
+      credentials: _SavedCredential(),
       store: store,
-      adaptersFactory: () => eduAdaptersOf(schools),
+      adaptersFactory: () {
+        final adapters = eduAdaptersOf(schools);
+        return EduAdapters(
+          schools: adapters.schools,
+          factories: {
+            for (final entry in adapters.factories.entries)
+              entry.key: (school) {
+                final adapter = entry.value(school);
+                if (adapter is ScriptAdapter) created.add(adapter);
+                return adapter;
+              },
+          },
+        );
+      },
       schoolBindingGuard: schools.withSchoolBinding,
     );
     addTearDown(accounts.close);
@@ -147,6 +166,36 @@ void main() {
     });
     expect((await accounts.syncTerms()).ok, true);
     expect(accounts.activeAdapterBinding!.adapterVersion, '1.1.0');
+
+    await accounts.withSyncAdapter(() async {
+      final adapter = created.singleWhere(
+        (a) => a.version == '1.1.0' && a.exportSession().contains('nonce'),
+      );
+      await offer('1.2.0');
+      await distribution.refresh();
+      // 合成插件缺少 nonce 时报告 SESSION_EXPIRED。
+      adapter.clearSession();
+      final database = await store.openAccount(identity);
+      final saved = (await database.readSession())!;
+      await database.writeSession(
+        SavedSession(
+          loginId: saved.loginId,
+          displayName: saved.displayName,
+          className: saved.className,
+          cookieJson: adapter.exportSession(),
+          savedAt: saved.savedAt,
+        ),
+      );
+      final result = await accounts.syncTerms();
+      expect(result.ok, true);
+      expect(
+        accounts.activeAdapterBinding!.adapterVersion,
+        '1.1.0',
+        reason: '自动重登与重放必须沿用本轮的包',
+      );
+    });
+    expect((await accounts.syncTerms()).ok, true);
+    expect(accounts.activeAdapterBinding!.adapterVersion, '1.2.0');
     await offer('2.0.0');
     await distribution.refresh();
     await distribution.install(pluginId);
@@ -214,4 +263,17 @@ void main() {
       'ACCOUNT_CHANGED',
     );
   });
+}
+
+class _SavedCredential implements CredentialStore {
+  @override
+  Future<RememberedCredential?> read(String accountKey) async =>
+      const RememberedCredential(account: 'synthetic', password: 'secret');
+  @override
+  Future<void> write(
+    String accountKey,
+    RememberedCredential credential,
+  ) async {}
+  @override
+  Future<void> delete(String accountKey) async {}
 }

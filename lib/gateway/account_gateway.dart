@@ -48,7 +48,16 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
     return identity != null && await credentials?.read(store.keyOf(identity)) != null;
   }
 
-  void _cancelRecovery() { _recoveryEpoch++; _recoveryClient?.dispose(); _recoveryClient = null; }
+  void _cancelRecovery() {
+    _recoveryEpoch++;
+    final client = _recoveryClient;
+    if (identical(client, _active?.gateway.adapter)) {
+      client?.cancelRequests();
+    } else {
+      client?.dispose();
+    }
+    _recoveryClient = null;
+  }
 
   @override
   Future<void> forgetCredential() async {
@@ -682,13 +691,17 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
     final epoch = _recoveryEpoch;
     bool active() => !_closed && identical(context, _active) && context.accepting && epoch == _recoveryEpoch;
     EduAdapter? client;
+    ScriptAdapter? reusedScript;
     try {
       final saved = await credentials!.read(store.keyOf(context.identity));
       if (!active()) return _changed();
       if (saved == null) return _fail(GatewayCode.sessionExpired, '会话已失效，请登录或开启记住账号');
       await context.drain();
       if (!active()) return _changed();
-      client = _newClient(source: context.identity.source, binding: await store.bindingOf(context.identity));
+      // 会话恢复属于当前请求及其同步轮次。复用脚本适配保留本轮包与配额，不能从新目录另选版本。
+      final current = context.gateway.adapter;
+      reusedScript = current is ScriptAdapter ? current : null;
+      client = reusedScript ?? _newClient(source: context.identity.source, binding: await store.bindingOf(context.identity));
       if(client is ScriptAdapter){
         if(client.requiresConsent?.call(false)==true)return _fail(GatewayCode.adapterUnavailable,'此版本尚未获得授权');
         client.automaticLogin=true;
@@ -717,7 +730,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
           if (previous == null) { await context.gateway.database.clearSession(); } else { await context.gateway.database.writeSession(previous); }
           return _changed();
         }
-        context.gateway.adapter.dispose();
+        if (!identical(context.gateway.adapter, client)) context.gateway.adapter.dispose();
         context.gateway = EduCampusGateway(database: context.gateway.database, adapter: client!, now: _now);
         context.sessionRevision++;
         _recoveryClient = null;
@@ -728,7 +741,11 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
       campusLog('[AccountGateway] action=recover errorType=${error.runtimeType}\n$stack');
       context.recoveryBlocked = true;
       return _fail(GatewayCode.sessionExpired, '无法自动恢复登录，请手动登录');
-    } finally { client?.dispose(); if (identical(client, _recoveryClient)) _recoveryClient = null; }
+    } finally {
+      reusedScript?.automaticLogin = false;
+      if (!identical(client, reusedScript)) client?.dispose();
+      if (identical(client, _recoveryClient)) _recoveryClient = null;
+    }
   }
 
   @override

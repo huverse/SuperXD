@@ -65,7 +65,7 @@
 
 # 关键规则
 
-- 账号换适配用 changeAdapter，在同源学校之间重新登录。同步轮次由 withSyncAdapter 固定适配；切账号后旧轮次返回 ACCOUNT_CHANGED。
+- 账号换适配用 changeAdapter，在同源学校之间重新登录。同步轮次由 withSyncAdapter 固定适配，脚本自动重登也复用该版本与配额；切账号后旧轮次返回 ACCOUNT_CHANGED。
 
 - 新增 CampusGateway 方法的步骤：
   1. 在 domain 端口里加方法签名。
@@ -77,6 +77,8 @@
 - 登录密码只在 EduAuth 里暂存到认证结束。认证成功后，只有用户选择了记住账号，才交给 CredentialStore。
 
 # 测试
+
+- edu_distribution_binding_test.dart：签名安装、同意、同步轮次固定版本（含失效自动重登）、跨主版本回滚与换适配的旧代次保护。
 
 - edu_plugin_upgrade_test.dart、edu_plugin_background_test.dart：脚本升级、模式开关、后台入口按绑定造适配；cancelScriptRequests 只取消脚本在途任务，系统后台叫停时立即调用。
 - edu_school_binding_race_test.dart：先删除则晚到登录不写索引、账号库或凭据，先绑定则删除等待后报占用，取消与文件写入失败释放锁。
