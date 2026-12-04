@@ -249,6 +249,58 @@ void main() {
     expect(calls, ['offline.example', 'ok.example']);
   });
 
+  test('P5 来源表固定中转在前，没配中转也保留 Pages', () {
+    final locations = eduDistributionLocations('https://relay.example');
+    expect(
+      locations.first.catalog.toString(),
+      'https://relay.example/v1/app/edu/catalog',
+    );
+    expect(
+      locations.last.catalog.toString(),
+      'https://huverse.github.io/superxd-edu-plugins/edu/catalog.json',
+    );
+    expect(eduDistributionLocations(null), hasLength(1));
+  });
+  test('中转非成功、超大与超时换到 Pages，Pages ETag 支持304', () async {
+    final good = await seal(payload(1));
+    for (final mode in ['status', 'large', 'timeout']) {
+      final requested = <String>[];
+      final source = RelayEduDistribution(
+        eduDistributionLocations('https://relay.example'),
+        keys: signing.keys,
+        client: MockClient((r) async {
+          requested.add(r.url.host);
+          if (r.url.host == 'relay.example') {
+            if (mode == 'timeout') throw TimeoutException('synthetic');
+            if (mode == 'large') {
+              return http.Response.bytes(
+                Uint8List(eduCatalogEnvelopeLimit + 1),
+                200,
+              );
+            }
+            return http.Response('', 503);
+          }
+          if (r.headers['if-none-match'] == '"pages"') {
+            return http.Response('', 304);
+          }
+          return http.Response.bytes(good, 200, headers: {'etag': '"pages"'});
+        }),
+      );
+      final first = await source.refresh(null);
+      expect(first.copy!.catalog.version, 1);
+      expect(first.etag, '"pages"');
+      final next = await source.refresh(first.etag);
+      expect(next.copy, isNull);
+      expect(next.etag, '"pages"');
+      expect(requested, [
+        'relay.example',
+        'huverse.github.io',
+        'relay.example',
+        'huverse.github.io',
+      ]);
+      source.close();
+    }
+  });
   late Directory dir;
   late EduPlugins manager;
   late EduDistribution distribution;

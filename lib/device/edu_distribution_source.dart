@@ -17,6 +17,15 @@ class EduDistributionLocation {
   final Uri catalog, plugins;
 }
 
+// [人工决策-2026-12-04 15:14:31] 中转优先，GitHub Pages 作第二来源；未配中转时也能使用 Pages。
+List<EduDistributionLocation> eduDistributionLocations(String? relay) => [
+  if (relay != null) EduDistributionLocation.relay(relay),
+  EduDistributionLocation(
+    Uri.parse('https://huverse.github.io/superxd-edu-plugins/edu/catalog.json'),
+    Uri.parse('https://huverse.github.io/superxd-edu-plugins/edu/plugins/'),
+  ),
+];
+
 class RelayEduDistribution implements EduDistributionSource {
   RelayEduDistribution(
     this.locations, {

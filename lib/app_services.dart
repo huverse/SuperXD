@@ -154,7 +154,7 @@ Future<EduSchools> openEduSchools(
       );
   final lock = Lock();
   final build = appBuild ?? int.parse((await PackageInfo.fromPlatform()).buildNumber);
-  final feed = RelayEduDistribution([if (distributionBase != null) EduDistributionLocation.relay(distributionBase)]);
+  final feed = RelayEduDistribution(eduDistributionLocations(distributionBase));
   final directory = Directory(path.join(support.path, 'edu_plugins'));
   final storage = FileEduDistribution(
     Directory(path.join(directory.path, 'distribution')),

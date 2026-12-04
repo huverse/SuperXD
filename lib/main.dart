@@ -156,8 +156,8 @@ void main() async {
   final schoolsOpen = storeOpen.then((store) async {
     final legal=await legalOpen;
     return openEduSchools(support,store,developer:await developerOpen,distributionBase:relay?.base,
-      canDownload:()=>legal.agreedRevision!=null && relay!=null,
-      canRefresh:()=>legal.agreedRevision!=null && relay!=null && network.allows(NetworkService.eduPlugins));
+      canDownload:()=>legal.agreedRevision!=null,
+      canRefresh:()=>legal.agreedRevision!=null && network.allows(NetworkService.eduPlugins));
   });
   // 衬线等要下载的字体（人工决策见 domain/font_pack.dart）：文件在应用支持目录的 font_packs（排除备份）；选着的在显示设置打开时（首帧前）核对并注册，
   // 升级上来还没下的等同意协议与政策之后自动下回来（见下面 ensureFontPack）；没配中转时下不了。
