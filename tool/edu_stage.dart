@@ -47,8 +47,17 @@ Future<void> main(List<String> args) async {
         (old['version'] as int) >= (next['version'] as int)) {
       throw const FormatException('保留的旧目录必须更早');
     }
+    final withdrawnInNext = {
+      for (final raw in next['plugins'] as List)
+        if (EduCatalogPlugin.parse(raw, 'plugins').withdrawn)
+          '${(raw as Map)['id']}:${raw['version']}',
+    };
     for (final raw in old['plugins'] as List) {
       final plugin = EduCatalogPlugin.parse(raw, 'plugins');
+      if (plugin.withdrawn ||
+          withdrawnInNext.contains('${plugin.id}:${plugin.version}')) {
+        continue;
+      }
       final file = File('${root.path}/plugins/${plugin.file}');
       if (!await file.exists()) {
         final response = await client.send(

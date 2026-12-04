@@ -43,8 +43,8 @@ export class AppReleaseController {
   }
 
   @Get('edu/catalog')
-  getEduCatalogApi(@Ip() ip: string, @Res() response: Response): Promise<void> {
-    return this.edu.catalog(ip, response);
+  getEduCatalogApi(@Ip() ip: string, @Headers('if-none-match') known: string | undefined, @Res() response: Response): Promise<void> {
+    return this.edu.catalog(ip, known, response);
   }
 
   @Get('edu/plugins/:file')
