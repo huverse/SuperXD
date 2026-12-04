@@ -461,7 +461,8 @@ jobs:
           rsync -t --chmod=F644 dist/alpha.json "$RELAY_TARGET:"
           mkdir keep
           cp dist/SuperXD-*.apk dist/alpha.json source/font_packs/*.ttf keep/
-          rsync -r --delete --existing --ignore-existing --filter='P *.json' keep/ "$RELAY_TARGET:"
+          # JSON 配置各自发布；edu/ 整棵树由适配仓库发布与清理，包和发布中的临时文件都要保留。
+          rsync -r --delete --existing --ignore-existing --filter='P *.json' --filter='P /edu/***' keep/ "$RELAY_TARGET:"
           rsync --list-only "$RELAY_TARGET:"
           for font in source/font_packs/*.ttf; do
             status=$(curl -sS --max-time 30 -r 0-0 -o /dev/null -w '%{http_code}' "$RELAY_URL/v1/app/files/$(basename "$font")")
