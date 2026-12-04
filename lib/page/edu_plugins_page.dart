@@ -105,7 +105,8 @@ class EduGroupTitle extends StatelessWidget {
   );
 }
 
-String eduMegabytes(int bytes) => (bytes / 1048576).toStringAsFixed(1);
+// 大小写给人看：插件包最大 1MiB（eduPluginPackageLimit）、多数只有几十到几百 KB，不满 1MB 按 KB 写（向上取整，不写成 0 KB），满了按 MB 写一位小数。
+String eduSize(int bytes) => bytes < 1048576 ? '${(bytes / 1024).ceil()} KB' : '${(bytes / 1048576).toStringAsFixed(1)} MB';
 
 List<String> _maintainers(EduPluginManifest manifest) => [
   for (final item in manifest.json['maintainers'] as List? ?? const []) if (item is Map && item['name'] is String) item['name'] as String,
@@ -140,7 +141,7 @@ class EduDownloadProgress extends StatelessWidget {
       Expanded(child: LinearProgressIndicator(value: total > 0 ? (received / total).clamp(0.0, 1.0) : null, borderRadius: BorderRadius.circular(4))),
       IconButton(tooltip: '取消下载', onPressed: onCancel, icon: const CampusIcon(CampusIcons.close)),
     ]),
-    Text('正在下载 ${eduMegabytes(received)} / ${eduMegabytes(total)} MB', style: _secondary(context).copyWith(fontFeatures: const [FontFeature.tabularFigures()])),
+    Text('正在下载 ${eduSize(received)} / ${eduSize(total)}', style: _secondary(context).copyWith(fontFeatures: const [FontFeature.tabularFigures()])),
   ]);
 }
 
@@ -195,28 +196,34 @@ class _ConsentSheet extends StatefulWidget {
 
 class _ConsentSheetState extends State<_ConsentSheet> {
   bool _busy = false;
+  // 弹出时给人看的样子定下来：同意后新版本换上、已装的包变了，弹层退场前也不改成「第一次用」的写法。
+  late final InstalledEduPlugin? _installed = widget.plugins.byId(widget.notice.id);
+  late final bool _update = _installed != null && _installed.package.digest != widget.notice.digest;
+  // 新版本（候选）的名字、版本与大小取目录当前那一项：候选的哈希一定是它（目录换了编排就丢掉候选）；第一次用取已装的包。
+  late final EduCatalogPlugin? _next = _update ? widget.plugins.distribution?.catalog?.current[widget.notice.id] : null;
 
-  // 权限变多的新版本同意后要重新下载、核对，要等一会儿：按钮原地转圈，这时不让关。
+  // 权限变多的新版本同意后由编排重新下载、核对：下载中在按钮的位置原地显示进度与取消（12-04 审查 R4），这时不让关弹层；
+  // 自己取消的不弹窗、留在这里，按钮恢复成「同意并更新」，旧版与它的上一版照旧可用。
   Future<void> _agree() async {
     if (_busy) return;
     setState(() => _busy = true);
     final result = await widget.plugins.distribution!.agree(widget.notice.id, widget.notice.digest);
     if (!mounted) return;
     setState(() => _busy = false);
+    if (result.error?.endsWith('下载已取消') ?? false) return;
     if (!result.ok) await showCampusNotice(context, result.error!);
     if (mounted) Navigator.pop(context, result.ok);
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(listenable: widget.plugins.changes, builder: (context, _) {
     final colors = CampusPalette.of(context);
     final notice = widget.notice;
-    final installed = widget.plugins.byId(notice.id);
-    final update = installed != null && installed.package.digest != notice.digest;
-    // 新版本（候选）的名字与版本取目录当前那一项：候选的哈希一定是它（目录换了编排就丢掉候选）；第一次用取已装的包。
-    final next = update ? widget.plugins.distribution?.catalog?.current[notice.id] : null;
-    final manifest = installed?.package.manifest;
+    final update = _update, next = _next;
+    final manifest = _installed?.package.manifest;
     final version = next?.version ?? manifest?.version;
+    final distribution = widget.plugins.distribution;
+    final received = _busy ? distribution?.received(notice.id) : null;
     final secondary = _secondary(context);
     final body = TextStyle(fontSize: CampusFontSize.body, color: colors.onSurface);
     final added = _addedLabel(notice.added);
@@ -250,7 +257,13 @@ class _ConsentSheetState extends State<_ConsentSheet> {
               const SizedBox(height: CampusGap.tight),
               if (version != null) DotSeparatedText('${next?.systemName ?? manifest?.systemName ?? ''} · 版本 $version', style: secondary),
               const SizedBox(height: CampusGap.hairline),
-              if (notice.reviewed) DotSeparatedText(eduMaintainedLine(notice.maintainers), style: secondary) else const EduAttention('本机安装，未审核'),
+              // 本机插件同样写维护者（12-04 审查 R3：签名与本机插件都要告诉用户由谁维护），下面再写未审核。
+              if (notice.reviewed)
+                DotSeparatedText(eduMaintainedLine(notice.maintainers), style: secondary)
+              else ...[
+                if (notice.maintainers.isNotEmpty) BalancedText('${notice.maintainers.join('、')}维护', style: secondary),
+                const EduAttention('本机安装，未审核'),
+              ],
               const SizedBox(height: CampusGap.medium),
               if (update && added.isNotEmpty) ...[
                 Text('新版本要$added。', style: body),
@@ -270,19 +283,26 @@ class _ConsentSheetState extends State<_ConsentSheet> {
               ],
             ])),
             const SizedBox(height: CampusGap.medium),
-            Padding(
-              padding: const EdgeInsets.only(right: 12),
-              child: FilledButton(
-                style: campusProminent,
-                onPressed: _busy ? null : () => unawaited(_agree()),
-                child: CampusBusyContent(busy: _busy, label: widget.action ?? (update ? '同意并更新' : '同意并继续'), busyLabel: update ? '正在更新' : '正在保存', icon: const CampusIcon(CampusIcons.check)),
+            // 进度比按钮高一截：按钮与进度互换时弹层平滑长高、缩回，不突然跳。
+            AnimatedSize(
+              duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 200),
+              curve: Curves.easeOutCubic,
+              child: Padding(
+                padding: const EdgeInsets.only(right: 12),
+                child: received != null
+                  ? EduDownloadProgress(received: received, total: next?.size ?? 0, onCancel: () => distribution!.cancel(notice.id))
+                  : FilledButton(
+                      style: campusProminent,
+                      onPressed: _busy ? null : () => unawaited(_agree()),
+                      child: CampusBusyContent(busy: _busy, label: widget.action ?? (update ? '同意并更新' : '同意并继续'), busyLabel: update ? '正在更新' : '正在保存', icon: const CampusIcon(CampusIcons.check)),
+                    ),
               ),
             ),
           ]),
         ),
       ),
     );
-  }
+  });
 }
 
 // 更新一个插件（插件中心的「更新」与详情页共用）：待同意的先看授权说明，同意了编排重新下载、核对后换上；待更新（主版本变了）的先下载，
@@ -537,7 +557,7 @@ class _CatalogRow extends StatelessWidget {
       leading: CampusIcon(CampusIcons.puzzle, color: compatible ? colors.primary : colors.onSurfaceVariant),
       title: Text(item.name, style: compatible ? null : TextStyle(color: colors.onSurfaceVariant)),
       subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        DotSeparatedText('${item.systemName} · ${eduMegabytes(item.size)} MB', style: secondary),
+        DotSeparatedText('${item.systemName} · ${eduSize(item.size)}', style: secondary),
         const SizedBox(height: CampusGap.hairline),
         DotSeparatedText(eduMaintainedLine(item.maintainers), style: secondary),
         if (!compatible) ...[const SizedBox(height: CampusGap.hairline), const EduAttention('需要新版应用')],

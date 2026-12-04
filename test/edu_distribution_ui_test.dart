@@ -169,6 +169,7 @@ class _Harness {
   final _Source source;
   final storage = _DistStorage();
   var now = DateTime.utc(2026, 12, 3, 1);
+  var developer = false;
   late final EduDistribution distribution;
   late final EduPlugins plugins;
   late final EduSchools schools;
@@ -181,7 +182,7 @@ class _Harness {
       read: (bytes) => readEduPluginPackage(bytes, appBuild: 51),
       checkPackage: (_) async {},
       bindingCount: (_) async => 0,
-      developerMode: () => false,
+      developerMode: () => developer,
       mutationLock: Lock(),
     );
     await tester.runAsync(plugins.load);
@@ -241,6 +242,7 @@ class _Accounts extends FixtureAccounts {
   final SchoolProfile? school;
   final logins = <(String, String, String?)>[];
   final changes = <(String, String, int)>[];
+  final remembers = <String>[];
   @override
   AccountAdapterBinding? get activeAdapterBinding => binding;
   @override
@@ -251,6 +253,15 @@ class _Accounts extends FixtureAccounts {
     return logins.length == 1
       ? const GatewayResult(ok: false, source: 'local', fetchedAt: '', error: GatewayError(code: GatewayCode.adapterConsentRequired, message: '请先确认教务插件的授权说明'))
       : const GatewayResult(ok: false, source: 'edu', fetchedAt: 'stamp', error: GatewayError(code: 'LOGIN_FAILED', message: '合成登录失败'));
+  }
+
+  @override
+  Future<GatewayResult<LoginView>> rememberWithPassword(String password) async {
+    remembers.add(password);
+    // 前两次（第一次关掉说明、第二次同意前）要授权，同意后的那次按失败返回。
+    return remembers.length <= 2
+      ? const GatewayResult(ok: false, source: 'local', fetchedAt: '', error: GatewayError(code: GatewayCode.adapterConsentRequired, message: '请先确认教务插件的授权说明'))
+      : const GatewayResult(ok: false, source: 'edu', fetchedAt: 'stamp', error: GatewayError(code: 'LOGIN_FAILED', message: '合成核对失败'));
   }
 
   @override
@@ -272,7 +283,7 @@ void main() {
       expect(find.text(title), findsOneWidget);
     }
     expect(findDotted('青果教务 · SuperXD 收录'), findsOneWidget, reason: '配置型学校写目录维护者');
-    expect(findDotted('正方教务 · ${eduMegabytes(_zf130.length)} MB'), findsOneWidget);
+    expect(findDotted('正方教务 · ${eduSize(_zf130.length)}'), findsOneWidget);
     expect(findDotted('示例同学维护 · 已审核'), findsOneWidget);
     expect(findDotted('金智教务 · 需要新版应用'), findsOneWidget);
     expect(_row(tester, '示例农业大学').onTap, isNull, reason: '暂不可用的点不了');
@@ -461,6 +472,81 @@ void main() {
     expect(_row(tester, '青果教务').onTap, isNull, reason: '内置的只读');
     expect(find.text('换一个适配'), findsNothing);
     expect(find.text('教务插件'), findsNothing, reason: '没装、目录为空、没开开发者模式时不给入口');
+  });
+
+  // 12-04 审查 R2：P3 升级来的旧插件没有同意记录、或有待同意的新版本时，开启记住账号的核对也会要授权。
+  testWidgets('审查 R2：开启记住账号遇到没同意的插件，弹授权说明，同意后用同一个密码再核对一次；不同意就停下', (tester) async {
+    _tall(tester);
+    final harness = _Harness(_pickerSource());
+    await harness.open(tester);
+    await harness.installAgreed(tester, _zf);
+    final accounts = _Accounts(binding: const AccountAdapterBinding(schoolId: _normal, adapterId: _zf, adapterVersion: '1.3.0'), school: harness.schools.byId(_normal)!.profile);
+    final session = AppSession(accounts);
+    await session.restore();
+    addTearDown(session.dispose);
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: AccountPage(session: session, name: '同学甲', schools: harness.schools)));
+    await tester.pumpAndSettle();
+    Future<void> remember() async {
+      await _tap(tester, '记住账号');
+      await tester.enterText(find.widgetWithText(TextField, '教务密码'), 'synthetic');
+      await tester.pump();
+      await _tap(tester, '开启');
+      expect(find.text('授权说明'), findsOneWidget);
+    }
+
+    await remember();
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(accounts.remembers, ['synthetic'], reason: '不同意不再核对');
+    expect(find.text('请先确认教务插件的授权说明'), findsNothing, reason: '自己关掉的不再弹「请先确认」');
+
+    await remember();
+    await _tap(tester, '同意并继续');
+    expect(accounts.remembers, ['synthetic', 'synthetic', 'synthetic'], reason: '同意后用同一个密码再核对一次');
+    expect(find.text('合成核对失败'), findsOneWidget);
+  });
+
+  test('大小：不满 1MB 按 KB 向上取整，满了按 MB 一位小数', () {
+    expect(eduSize(696), '1 KB');
+    expect(eduSize(300 * 1024), '300 KB');
+    expect(eduSize(1048576 + 104858), '1.1 MB');
+  });
+
+  testWidgets('审查 R3：本机插件的授权说明也写维护者，下面写未审核', (tester) async {
+    final harness = _Harness(_pickerSource())..developer = true;
+    await harness.open(tester);
+    final installed = await tester.runAsync(() => harness.plugins.install(_package('org.example.local', '1.0.0', name: '示例本机插件'), 'local.sxdedu'));
+    expect(installed!.ok, isTrue, reason: installed.error);
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: Builder(builder: (context) => Scaffold(body: Center(child: TextButton(onPressed: () => showEduPluginConsent(context, harness.plugins, 'org.example.local'), child: const Text('打开')))))));
+    await _tap(tester, '打开');
+    expect(find.text('示例同学维护'), findsOneWidget);
+    expect(find.text('本机安装，未审核'), findsOneWidget);
+  });
+
+  testWidgets('审查 R4：同意权限变多的新版本后重新下载，在按钮的位置原地显示进度、能取消；取消后留在说明里、旧版照用，再同意能换上', (tester) async {
+    final harness = _Harness(_pickerSource()..files[_file(_zf, '1.4.0')] = _zf140);
+    await harness.open(tester);
+    await harness.installAgreed(tester, _zf);
+    await harness.publish(tester, _catalog(2, plugins: [_entry(_zf, _zf140, '1.4.0')], schools: [_school(_normal, '示例师范大学', _zf, 'https://jw.normal.example')]));
+    bool? agreed;
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: Builder(builder: (context) => Scaffold(body: Center(child: TextButton(onPressed: () async => agreed = await showEduPluginConsent(context, harness.plugins, _zf, optional: true), child: const Text('打开')))))));
+    await _tap(tester, '打开');
+    harness.source.gate = Completer<void>();
+    await tester.tap(find.text('同意并更新'));
+    await tester.pump();
+    expect(find.textContaining('正在下载'), findsOneWidget);
+    await tester.tap(find.byTooltip('取消下载'));
+    await tester.pumpAndSettle();
+    expect(find.text('授权说明'), findsOneWidget, reason: '取消后留在说明里');
+    expect(find.text('同意并更新'), findsOneWidget);
+    expect(find.text('知道了'), findsNothing, reason: '自己取消的不弹窗');
+    expect(harness.plugins.byId(_zf)!.package.manifest.version.toString(), '1.3.0', reason: '旧版照用');
+    expect(harness.distribution.pending(_zf), EduUpdatePending.consent);
+
+    harness.source.gate = null;
+    await _tap(tester, '同意并更新');
+    expect(agreed, isTrue);
+    expect(harness.plugins.byId(_zf)!.package.manifest.version.toString(), '1.4.0');
   });
 
   // 新页面在 360dp 大字号、宋体加粗体文本与 411dp 标准下不裁字、不剩一行标点、不留孤字（口径同 text_layout_test.dart）。

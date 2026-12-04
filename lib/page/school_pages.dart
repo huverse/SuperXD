@@ -124,7 +124,7 @@ class _SchoolPickerPageState extends State<SchoolPickerPage> {
     if (entry.directoryMaintainer) return ['$system · SuperXD 收录'];
     if (entry.unreviewed) return ['$system · 插件'];
     final bytes = entry.downloadBytes;
-    return [bytes == null ? system : '$system · ${eduMegabytes(bytes)} MB', eduMaintainedLine(entry.maintainers)];
+    return [bytes == null ? system : '$system · ${eduSize(bytes)}', eduMaintainedLine(entry.maintainers)];
   }
 
   @override

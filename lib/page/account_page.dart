@@ -89,15 +89,35 @@ class _AccountPageState extends State<AccountPage> {
     } finally { if (mounted) setState(() => _busy = false); }
   }
 
+  // 交互核对（开启记住账号、换一个适配）遇到 ADAPTER_CONSENT_REQUIRED：插件还没同意（P3 升级来的旧插件）或有待同意的新版本，
+  // 先弹授权说明；同意后只在页面还在、账号代次没变时让调用方用同一个密码重试一次（同登录页，12-04 审查 R2）。
+  // 返回空是这里弹不了（没有插件编排），照常写原因；真是可以重试；假是没同意或账号已变，停下不再提示。
+  Future<bool?> _consent(String adapterId, SchoolProfile? school, int generation) async {
+    final plugins = widget.schools?.plugins;
+    if (plugins == null) return null;
+    if (!mounted) return false;
+    final agreed = await showEduPluginConsent(context, plugins, adapterId, school: school);
+    return agreed && mounted && widget.session.gateway.generation == generation;
+  }
+
   // 关闭后重新开启：输密码，后台登录一次核对（要验证码就弹），通过才保存；只核对不切换，停在本页（人工决策见 AccountGateway.rememberWithPassword）。
   Future<void> _remember() async {
     final password = await askRememberPassword(context);
     if (!mounted || password == null) return;
     final gateway = widget.session.gateway;
+    final generation = gateway.generation;
+    Future<GatewayResult<LoginView>> check() => showCampusWaiting(context, label: '正在核对密码', operation: () => gateway.rememberWithPassword(password));
     setState(() => _busy = true);
     try {
-      final result = await showCampusWaiting(context, label: '正在核对密码', operation: () => gateway.rememberWithPassword(password));
+      var result = await check();
       if (!mounted) return;
+      if (result.error?.code == GatewayCode.adapterConsentRequired) {
+        final binding = gateway.activeAdapterBinding;
+        final retry = binding == null ? null : await _consent(binding.adapterId, gateway.activeSchool, generation);
+        if (retry == false || !mounted) return;
+        if (retry == true) result = await check();
+        if (!mounted) return;
+      }
       if (result.needsInput == 'captcha' && result.data?.captcha != null) {
         final error = await showCampusDialog<String>(context: context, barrierDismissible: false, builder: (context) => LoginCaptchaDialog(gateway: gateway, captcha: result.data!.captcha!));
         if (!mounted) return;
@@ -132,9 +152,10 @@ class _AccountPageState extends State<AccountPage> {
     try {
       var result = await change();
       if (!mounted) return;
-      if (result.error?.code == GatewayCode.adapterConsentRequired && schools.plugins != null) {
-        if (!await showEduPluginConsent(context, schools.plugins!, target.profile.adapterId, school: target.profile) || !mounted || gateway.generation != generation) return;
-        result = await change();
+      if (result.error?.code == GatewayCode.adapterConsentRequired) {
+        final retry = await _consent(target.profile.adapterId, target.profile, generation);
+        if (retry == false || !mounted) return;
+        if (retry == true) result = await change();
         if (!mounted) return;
       }
       if (result.needsInput == 'captcha' && result.data?.captcha != null) {
