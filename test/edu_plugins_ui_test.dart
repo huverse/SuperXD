@@ -324,6 +324,36 @@ void main() {
     expect(find.text('青果教务（Kingo）'), findsOneWidget);
   });
 
+  // 人工决策-2026-12-04 15:27:04：投稿入口只在开发者模式下，列表末尾一行，打开适配仓库的教程；页底「从文件安装」用文件图标。
+  testWidgets('开发者模式下列表末尾「写一个插件」打开适配仓库的教程，打不开写出地址；关了开发者模式不显示', (tester) async {
+    _tall(tester);
+    var developer = true;
+    final plugins = _plugins(developerMode: () => developer);
+    await tester.runAsync(plugins.load);
+    final opened = <Uri>[];
+    var canOpen = true;
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: EduPluginsPage(plugins: plugins, openUrl: (uri) async {
+      opened.add(uri);
+      return canOpen;
+    })));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithIcon(FilledButton, CampusIcons.installFile), findsOneWidget, reason: '从文件安装用文件图标，不用外链箭头');
+    await _tap(tester, '写一个插件');
+    expect(opened, [Uri.parse(eduPluginTutorialUrl)]);
+    expect(find.text('知道了'), findsNothing);
+
+    canOpen = false;
+    await _tap(tester, '写一个插件');
+    expect(find.text('没有可打开链接的浏览器。\n$eduPluginTutorialUrl'), findsOneWidget);
+    await _tap(tester, '知道了');
+
+    developer = false;
+    plugins.developerModeChanged();
+    await tester.pumpAndSettle();
+    expect(find.text('写一个插件'), findsNothing);
+    expect(find.text('从文件安装'), findsNothing);
+  });
+
   // 新页面在 360dp 大字号、宋体加粗体文本与 411dp 标准下不裁字、不剩一行标点、不留孤字（口径同 text_layout_test.dart）。
   for (final (font, width, scale, bold) in [('maple', 360.0, 1.3, false), ('serif', 360.0, 1.3, true), ('maple', 411.0, 1.0, false)]) {
     testWidgets('排版：$font ${width.toInt()}dp ×$scale${bold ? ' 粗体文本' : ''}：插件列表、安装说明、详情、日志、选择与添加学校', (tester) async {

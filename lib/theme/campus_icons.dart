@@ -75,6 +75,8 @@ abstract final class CampusIcons {
   static const pause = LucideIcons.pause;
   static const resume = LucideIcons.play;
   static const open = LucideIcons.externalLink;
+  // 从文件安装（开发者模式的教务插件页）：选一个本机文件装进来，不用外链箭头（同页还有真正打开浏览器的一行）。
+  static const installFile = LucideIcons.fileUp;
   static const web = LucideIcons.globe;
   static const settings = LucideIcons.settings;
   static const paste = LucideIcons.clipboardPaste;
