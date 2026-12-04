@@ -56,7 +56,7 @@
 
 # 测试
 
-- edu_distribution_test.dart、edu_distribution_binding_test.dart：目录、安装与同意、升级回滚和下架、取消与刷新竞争、同步版本固定、切换账号晚到结果。
+- edu_distribution_test.dart、edu_distribution_binding_test.dart：目录、安装与同意、升级回滚和下架、取消与刷新竞争、迟到下载进度不恢复状态或覆盖新任务、同步版本固定、切换账号晚到结果。
 
 - edu_schools_test.dart：学校排序搜索、地址与身份规范化一致、并发上限与写入失败、占用阻止删除、最近选校；账号联动与后台同源加载见 edu_school_account_test.dart；删除与绑定两个顺序、失败回滚与取消守护在 edu_school_binding_race_test.dart。
 

@@ -267,6 +267,12 @@ class EduDistribution {
         item,
         cancel: abort.future,
         progress: (n) {
+          // 取消或超时后，底层仍可能送来进度；只接收当前这次下载的回调。
+          if (_owner._disposed ||
+              abort.isCompleted ||
+              !identical(_abort[id], abort)) {
+            return;
+          }
           _received[id] = n;
           _notify();
         },

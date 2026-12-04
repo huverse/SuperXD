@@ -260,7 +260,9 @@ void main() {
   late bool online;
   int requests = 0, downloads = 0;
   Completer<void>? downloadWait, started;
-  Future<void> open() async {
+  Future<void> open({
+    EduDistributionSource Function(EduDistributionSource)? wrapSource,
+  }) async {
     final feed = RelayEduDistribution(
       [EduDistributionLocation.relay('https://relay.example')],
       keys: signing.keys,
@@ -286,7 +288,7 @@ void main() {
     storage = FileEduDistribution(dir, readSnapshot: () async => snapshot);
     distribution = EduDistribution(
       storage: storage,
-      source: feed,
+      source: wrapSource?.call(feed) ?? feed,
       appBuild: 51,
       canRefresh: () => online,
       canDownload: () => true,
@@ -463,6 +465,72 @@ void main() {
         expect(manager.installed, isEmpty);
         expect(distribution.received(pluginId), null);
       }
+    });
+    for (final restart in [false, true]) {
+      test('取消后底层响应迟到不会恢复进度或覆盖新下载 restart=$restart', () async {
+        await distribution.refresh();
+        final oldResponse = Completer<void>();
+        downloadWait = oldResponse;
+        started = Completer<void>();
+        final first = distribution.install(pluginId);
+        await started!.future;
+        distribution.cancel(pluginId);
+        expect((await first).error, endsWith('下载已取消'));
+        expect(distribution.received(pluginId), isNull);
+
+        Future<EduPluginAction>? second;
+        final newResponse = Completer<void>();
+        if (restart) {
+          downloadWait = newResponse;
+          started = Completer<void>();
+          second = distribution.install(pluginId);
+          await started!.future;
+          expect(distribution.received(pluginId), 0);
+        }
+        var notifications = 0;
+        void changed() => notifications++;
+        manager.addListener(changed);
+        oldResponse.complete();
+        // 真实 CampusHttp 的取消已结束，而 MockClient 的旧响应现在才进入 collect。
+        await pumpEventQueue();
+        expect(distribution.received(pluginId), restart ? 0 : null);
+        expect(notifications, 0, reason: '迟到块也不能触发页面重建');
+        expect(manager.installed, isEmpty);
+        manager.removeListener(changed);
+        if (second != null) {
+          newResponse.complete();
+          expect((await second).ok, isTrue);
+          expect(distribution.received(pluginId), isNull);
+          expect(manager.installed, hasLength(1));
+        }
+      });
+    }
+    test('超时结束的下载不再报进度，也不覆盖随后重试', () async {
+      manager.dispose();
+      final progress = <void Function(int)>[];
+      final replies = <Completer<Uint8List>>[];
+      await open(
+        wrapSource: (feed) => _ControlledDownload(feed, (callback) {
+          progress.add(callback);
+          final reply = Completer<Uint8List>();
+          replies.add(reply);
+          return reply.future;
+        }),
+      );
+      await distribution.refresh();
+      final first = distribution.install(pluginId);
+      replies.first.completeError(TimeoutException('synthetic timeout'));
+      expect((await first).ok, isFalse);
+      progress.first(99);
+      expect(distribution.received(pluginId), isNull);
+      final retry = distribution.install(pluginId);
+      progress.last(12);
+      progress.first(99);
+      expect(distribution.received(pluginId), 12);
+      replies.last.complete(bytes);
+      expect((await retry).ok, isTrue);
+      progress.last(bytes.length);
+      expect(distribution.received(pluginId), isNull);
     });
     test('目录大小、哈希、包清单、安装来源互斥、兼容和在架状态', () async {
       final entry = pluginEntry(bytes, '1.0.0');
@@ -709,4 +777,22 @@ void main() {
       expect(() => checkEduPublication(next, old), throwsFormatException);
     }
   });
+}
+
+class _ControlledDownload implements EduDistributionSource {
+  _ControlledDownload(this.delegate, this.start);
+  final EduDistributionSource delegate;
+  final Future<Uint8List> Function(void Function(int)) start;
+  @override
+  Future<EduCatalogCopy> verify(Uint8List envelope) =>
+      delegate.verify(envelope);
+  @override
+  Future<({EduCatalogCopy? copy, String? etag})> refresh(String? etag) =>
+      delegate.refresh(etag);
+  @override
+  Future<Uint8List> download(
+    EduCatalogPlugin plugin, {
+    required Future<void> cancel,
+    required void Function(int) progress,
+  }) => start(progress);
 }
