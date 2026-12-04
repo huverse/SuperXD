@@ -2,7 +2,6 @@
 // fetch <catalogURL> <file>：404 返回退出码3，其它失败退出1。
 // retain <stage/edu> <oldCatalog> <oldPackagesURL>：保留新旧两份目录所需包，核对旧包哈希。
 // 以上命令可带 --test-key。fetch 不解析信封（后续 build/retain 验签）。
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -68,10 +67,6 @@ Future<void> main(List<String> args) async {
       }
     }
     await File('${root.path}/previous.json').writeAsBytes(previous);
-    // previous.json 供发布恢复与保留计算，不是客户端下载目录。
-    await File('${root.path}/retained.json').writeAsString(
-      jsonEncode({'version': next['version'], 'previous': old['version']}),
-    );
   } catch (error) {
     stderr.writeln(
       error is FormatException ? error.message : '发布准备失败 ${error.runtimeType}',

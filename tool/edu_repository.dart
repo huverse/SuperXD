@@ -53,6 +53,11 @@ Future<Map<String, dynamic>> catalogPayload(
 Future<void> checkEduRepository(Directory repo, Directory output) async {
   if (await output.exists()) throw const FormatException('out 必须是新的暂存目录');
   await output.create(recursive: true);
+  await for (final item in Directory(
+    '${repo.path}/plugins',
+  ).list(followLinks: false)) {
+    if (item is Link) throw const FormatException('插件目录不允许链接');
+  }
   final directories = [
     Directory('${repo.path}/template'),
     ...await Directory('${repo.path}/plugins')
