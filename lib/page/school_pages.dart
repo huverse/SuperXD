@@ -116,10 +116,11 @@ class _SchoolPickerPageState extends State<SchoolPickerPage> {
     if (mounted && picked?.availability == EduSchoolAvailability.available) Navigator.pop(context, picked);
   }
 
-  // 暂不可用的原因：目录里的版本要新版应用；装着的签名插件下架了或要新版应用。
+  // 暂不可用的原因：目录里的版本要新版应用；装着的签名插件下架了或要新版应用；自己添加的学校所用的插件删掉了（外部审查 2.2）。
   String _reason(EduSchoolEntry entry) {
     final plugins = widget.schools.plugins;
     final installed = plugins?.byId(entry.profile.adapterId);
+    if (entry.isCustom && entry.downloadName == null && installed == null) return '插件已删除';
     if (entry.downloadName != null || plugins == null || installed == null) return '需要新版应用';
     return eduUnavailableReason(plugins, installed) ?? '需要新版应用';
   }

@@ -171,10 +171,11 @@ String _addedLabel(EduPluginScope added) => [
   if (added.cookies.isNotEmpty) '多读 ${added.cookies.length} 个 cookie',
 ].join('、');
 
-// 待同意的候选：新版本已下好核过、等用户同意才换上（编排在目录换了版本时丢掉过时的候选），notice 给的摘要和已装的不同就是它。
+// 待同意的候选：新版本已下好核过、多要了权限（已装的没同意过时就是全部权限），等用户同意才换上；notice 给的摘要和已装的不同就是候选
+// （编排在目录换了版本时丢掉过时的）。主版本更新在后台也记成候选，没多要权限的不算待同意，照常下载换上（整合时 Gemini 审查指出）。
 EduPluginNotice? eduCandidate(EduPlugins plugins, String id) {
   final notice = plugins.distribution?.notice(id);
-  return notice != null && notice.digest != plugins.byId(id)?.package.digest ? notice : null;
+  return notice != null && notice.digest != plugins.byId(id)?.package.digest && !notice.added.isEmpty ? notice : null;
 }
 
 // 自己点了取消的下载不再弹窗（编排按取消的时机回「下载已取消」或「包：下载已取消」）；别的失败原样写编排给的原因。
@@ -328,8 +329,7 @@ class _ConsentSheetState extends State<_ConsentSheet> {
 Future<void> updateEduPlugin(BuildContext context, EduPlugins plugins, String id) async {
   final distribution = plugins.distribution!;
   final before = plugins.byId(id)?.package.manifest.version;
-  final candidate = eduCandidate(plugins, id);
-  if (distribution.pending(id) == EduUpdatePending.update && (candidate == null || candidate.added.isEmpty)) {
+  if (distribution.pending(id) == EduUpdatePending.update && eduCandidate(plugins, id) == null) {
     final result = await distribution.install(id);
     if (!context.mounted) return;
     if (!result.ok) return showEduPluginFailure(context, result);

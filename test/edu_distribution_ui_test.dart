@@ -648,6 +648,28 @@ void main() {
     expect(source.downloads, hasLength(before + 1), reason: '只在同意后下载一次');
   });
 
+  // 整合时 Gemini 审查指出：主版本更新在后台也记成候选（不自动换），没多要权限的候选不该当成待同意的。
+  testWidgets('外部审查 1.1：已同意的插件出了没多要权限的新主版本、又新收录这所学校，点了直接换上并选中、不弹授权说明', (tester) async {
+    _tall(tester);
+    final zf200 = _package(_zf, '2.0.0', tech: true);
+    final source = _pickerSource()..files[_file(_zf, '2.0.0')] = zf200;
+    final harness = _Harness(source);
+    await harness.open(tester);
+    await harness.installAgreed(tester, _zf);
+    await harness.publish(tester, _catalog(2, plugins: [_entry(_zf, zf200, '2.0.0')], schools: [
+      _school(_normal, '示例师范大学', _zf, 'https://jw.normal.example'),
+      _school('$_zf:tech', '示例理工大学', _zf, 'https://jw.tech.example'),
+    ]));
+    expect(harness.distribution.pending(_zf), EduUpdatePending.update, reason: '主版本不自动换');
+    EduSchoolEntry? picked;
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: Builder(builder: (context) => Scaffold(body: Center(child: TextButton(onPressed: () async => picked = await pickSchool(context, harness.schools), child: const Text('打开')))))));
+    await _tap(tester, '打开');
+    await _tap(tester, '示例理工大学');
+    expect(find.text('授权说明'), findsNothing, reason: '没多要权限、旧版同意过');
+    expect(picked?.profile.id, '$_zf:tech');
+    expect(harness.plugins.byId(_zf)!.package.manifest.version.toString(), '2.0.0');
+  });
+
   testWidgets('外部审查 1.1：后台没下成时，点了先下载，下好成了候选就弹授权说明，同意后换上并选中', (tester) async {
     _tall(tester);
     final zf140 = _package(_zf, '1.4.0', extra: true, tech: true);
