@@ -52,16 +52,21 @@ void main() {
     expect((await run(source('return 42;'))).output['value'], 42);
   });
   test('宿主错误不能通过脚本 catch 变成成功，超出次数不继续发', () async {
-    await expectLater(
-      run(source('try{sxd.cookies.get("not-permitted");}catch(_){}return 42;')),
-      throwsA(
-        isA<EduAdapterException>().having(
-          (e) => e.cause,
-          'reason',
-          'SCRIPT_ERROR',
+    for (final stmt in [
+      'sxd.cookies.get("not-permitted");',
+      'sxd.crypto.cipher({algorithm:"des",mode:"ecb",padding:"none",key:"bad",data:""});',
+    ]) {
+      await expectLater(
+        run(source('try{$stmt}catch(_){}return 42;')),
+        throwsA(
+          isA<EduAdapterException>().having(
+            (e) => e.cause,
+            'reason',
+            'SCRIPT_ERROR',
+          ),
         ),
-      ),
-    );
-    await drained();
+      );
+      await drained();
+    }
   });
 }

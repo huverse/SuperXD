@@ -29,38 +29,74 @@ class ScriptRunResult {
 
 class ScriptRuntime {
   // 前后台的账号库由 HeadlessClaim 排他；同一持有适配的 isolate 串行执行。
+  static const _acquireWait = Duration(milliseconds: 120);
+  static const _cancelGrace = Duration(milliseconds: 80);
   static int get abandonedWorkers => FlutterQjs.abandonedHostExecutions;
   Isolate? _worker;
   SendPort? _workerPort;
+  int _workerId = 0;
   Future<void>? _starting;
   void Function()? _onWorkerExit;
   bool _closed = false;
   void Function()? _cancel;
+
+  Future<HostExecutionLease> _acquireLease() async {
+    if (_closed) scriptResourceLimit();
+    final immediate = FlutterQjs.acquireHostLease();
+    if (immediate != null) return immediate;
+    final clock = Stopwatch()..start();
+    while (!_closed && clock.elapsed < _acquireWait) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      if (_closed) break;
+      final lease = FlutterQjs.acquireHostLease();
+      if (lease != null) return lease;
+    }
+    scriptResourceLimit();
+  }
+
   Future<void> _ensureWorker() => _starting ??= () async {
     final ready = ReceivePort(), exited = ReceivePort(), errors = ReceivePort();
-    _worker = await Isolate.spawn(
+    final spawned = await Isolate.spawn(
       _workerLoop,
       ready.sendPort,
       onExit: exited.sendPort,
       onError: errors.sendPort,
       errorsAreFatal: true,
     );
-    // Fatal isolate errors are followed by onExit; only onExit releases the
-    // abandoned slot, never the earlier error notification.
+    final handshake = await ready.first as List<Object?>;
+    ready.close();
+    final port = handshake[0]! as SendPort;
+    final workerId = handshake[1]! as int;
+    _worker = spawned;
+    _workerPort = port;
+    _workerId = workerId;
+    // Fatal isolate errors are followed by onExit; only onExit / NativeFinalizer
+    // marks the worker exited to release any abandoned slot.
     final subscription = errors.listen((_) {});
     exited.listen((_) async {
+      FlutterQjs.markHostWorkerExited(workerId);
+      if (identical(_worker, spawned)) {
+        _worker = null;
+        _workerPort = null;
+        _workerId = 0;
+        _starting = null;
+      }
       _onWorkerExit?.call();
       await subscription.cancel();
       errors.close();
       exited.close();
     });
-    _workerPort = await ready.first as SendPort;
-    ready.close();
   }();
+
   void close() {
     _closed = true;
+    final port = _workerPort;
+    _workerPort = null;
+    _worker = null;
+    _workerId = 0;
+    _starting = null;
     cancel();
-    _workerPort?.send(null);
+    port?.send(null);
   }
 
   void cancel() => _cancel?.call();
@@ -76,39 +112,63 @@ class ScriptRuntime {
     Duration wallLimit = const Duration(seconds: 60),
     void Function(String level, String message)? log,
   }) async {
-    if (_closed || !FlutterQjs.acquireHostExecution()) scriptResourceLimit();
+    final lease = await _acquireLease();
     final messages = ReceivePort();
     final result = Completer<ScriptRunResult>();
     final watch = Stopwatch()..start();
     SendPort? command;
-
-    var abandoned = false;
-    var released = false;
-    void releaseOnce() {
-      if (!released) {
-        released = true;
-        FlutterQjs.releaseHostExecution();
-      }
-    }
+    Isolate? workerRef;
+    SendPort? workerPortRef;
 
     var exited = false;
+    var stopping = false;
     var settled = false;
+    (Object, StackTrace)? pendingError;
+    Timer? graceTimer;
     ScriptRunResult? completed;
-    void finishError(Object error, StackTrace stack) {
+    final sessionSecrets = <String>{
+      for (final value in session.values)
+        if (value.runes.length >= 8) value,
+    };
+
+    void settleError(Object error, StackTrace stack, {required bool abandon}) {
       if (settled) return;
       settled = true;
-      abandoned = !exited;
-      if (abandoned) FlutterQjs.abandonHostExecution();
-      _workerPort?.send(null);
-      _workerPort = null;
-      _worker = null;
-      _starting = null;
+      graceTimer?.cancel();
+      if (abandon && !exited) {
+        lease.abandon();
+        workerPortRef?.send(null);
+        workerRef?.kill(priority: Isolate.immediate);
+        if (identical(_worker, workerRef)) {
+          _worker = null;
+          _workerPort = null;
+          _workerId = 0;
+          _starting = null;
+        }
+      }
       http.cancel();
-      command?.send({'cancel': true});
       result.completeError(error, stack);
     }
 
-    _cancel = () => finishError(
+    void requestStop(Object error, StackTrace stack) {
+      if (settled) return;
+      pendingError ??= (error, stack);
+      http.cancel();
+      FlutterQjs.interruptHostExecution();
+      command?.send({'cancel': true});
+      if (stopping) return;
+      stopping = true;
+      if (exited || (workerRef == null && _starting == null)) {
+        settleError(pendingError!.$1, pendingError!.$2, abandon: false);
+        return;
+      }
+      graceTimer = Timer(_cancelGrace, () {
+        final err = pendingError!;
+        settleError(err.$1, err.$2, abandon: !exited);
+      });
+    }
+
+    _cancel = () => requestStop(
       const EduAdapterException(
         EduFailure.failed,
         '教务插件调用已取消',
@@ -118,7 +178,7 @@ class ScriptRuntime {
     );
     final timer = Timer(
       wallLimit,
-      () => finishError(
+      () => requestStop(
         const EduAdapterException(
           EduFailure.failed,
           '教务插件超出运行限制',
@@ -136,9 +196,10 @@ class ScriptRuntime {
     Timer? executionWatch;
     void armExecutionWatch() {
       executionWatch?.cancel();
+      if (stopping || settled) return;
       executionWatch = Timer(
         const Duration(seconds: 2),
-        () => finishError(
+        () => requestStop(
           const EduAdapterException(
             EduFailure.failed,
             '教务插件超出运行限制',
@@ -153,14 +214,43 @@ class ScriptRuntime {
     subscription = messages.listen((dynamic message) async {
       if (message is SendPort) {
         command = message;
-        armExecutionWatch();
-        if (settled) command!.send({'cancel': true});
+        if (stopping || settled) {
+          command!.send({'cancel': true});
+        } else {
+          armExecutionWatch();
+        }
         return;
       }
       if (settled || message is! Map) return;
+      if (message['type'] == 'done') {
+        graceTimer?.cancel();
+        settled = true;
+        if (pendingError case (final err, final stack)) {
+          result.completeError(err, stack);
+        } else if (completed != null) {
+          result.complete(completed!);
+        } else {
+          result.completeError(
+            const EduAdapterException(
+              EduFailure.failed,
+              '教务插件运行失败',
+              cause: 'SCRIPT_ERROR',
+            ),
+            StackTrace.current,
+          );
+        }
+        return;
+      }
+      if (stopping) return;
       try {
         if (message['type'] == 'heartbeat') {
           armExecutionWatch();
+          return;
+        }
+        if (message['type'] == 'sessionSecrets') {
+          for (final item in message['values'] as List) {
+            sessionSecrets.add(item as String);
+          }
           return;
         }
         if (message['type'] == 'http') {
@@ -168,7 +258,7 @@ class ScriptRuntime {
           final reply = await http.request(
             Map<String, Object?>.from(message['options'] as Map),
           );
-          if (!settled) {
+          if (!stopping && !settled) {
             command!.send({
               'id': message['id'],
               'value': jsonEncode(reply),
@@ -191,7 +281,8 @@ class ScriptRuntime {
                     '[已隐藏]',
                   );
             for (final secret in [
-              ...cookies.values(Uri.parse(school.origin).origin).values,
+              ...cookies.allValues,
+              ...sessionSecrets,
               input['password'] as String? ?? '',
               input['account'] as String? ?? '',
             ]) {
@@ -200,15 +291,6 @@ class ScriptRuntime {
             // 诊断出口会写盘。脚本正文只交给开发者页的内存日志。
             campusLog('[EduPlugin] action=script_log level=$level');
             log?.call(level, text);
-          }
-        } else if (message['type'] == 'done') {
-          if (!settled && completed != null) {
-            settled = true;
-            result.complete(completed!);
-          }
-          if (!abandoned) {
-            _onWorkerExit = null;
-            await cleanMessages();
           }
         } else if (message['type'] == 'result') {
           completed = ScriptRunResult(
@@ -221,7 +303,7 @@ class ScriptRuntime {
             watch.elapsed,
           );
         } else if (message['type'] == 'error') {
-          finishError(
+          requestStop(
             EduAdapterException(
               EduFailure.failed,
               '教务插件运行失败',
@@ -231,34 +313,39 @@ class ScriptRuntime {
           );
         }
       } catch (error, stack) {
-        finishError(error, stack);
+        requestStop(error, stack);
       }
     });
     _onWorkerExit = () {
       exited = true;
-      if (abandoned) {
-        releaseOnce();
-        abandoned = false;
-      }
       if (!settled) {
-        finishError(
-          const EduAdapterException(
-            EduFailure.failed,
-            '教务插件运行失败',
-            cause: 'SCRIPT_ERROR',
-          ),
-          StackTrace.current,
+        final err = pendingError;
+        settleError(
+          err?.$1 ??
+              const EduAdapterException(
+                EduFailure.failed,
+                '教务插件运行失败',
+                cause: 'SCRIPT_ERROR',
+              ),
+          err?.$2 ?? StackTrace.current,
+          abandon: false,
         );
       }
-      unawaited(cleanMessages());
     };
     try {
       await _ensureWorker();
-      if (settled) {
-        _workerPort?.send(null);
+      workerRef = _worker;
+      workerPortRef = _workerPort;
+      if (stopping || settled || workerPortRef == null) {
+        if (!settled) {
+          final err = pendingError!;
+          settleError(err.$1, err.$2, abandon: false);
+        }
         return await result.future;
       }
-      _workerPort!.send({
+      lease.armWorker(_workerId);
+      workerPortRef.send({
+        'slot': lease.id,
         'port': messages.sendPort,
         'school': school,
         'manifest': manifest,
@@ -270,34 +357,42 @@ class ScriptRuntime {
       });
       return await result.future;
     } catch (error, stack) {
-      if (_worker == null && !settled) {
-        exited = true;
-        finishError(error, stack);
-        await cleanMessages();
+      if (!settled) {
+        exited = workerRef == null;
+        settleError(error, stack, abandon: false);
       }
       Error.throwWithStackTrace(error, stack);
     } finally {
       timer.cancel();
       executionWatch?.cancel();
+      graceTimer?.cancel();
       http.cancel();
       _cancel = null;
-      if (!abandoned) releaseOnce();
+      _onWorkerExit = null;
+      await cleanMessages();
+      lease.release();
     }
   }
 }
 
 Future<void> _workerLoop(SendPort ready) async {
+  final workerToken = FlutterQjs.createHostWorker();
   final jobs = ReceivePort();
-  ready.send(jobs.sendPort);
-  await for (final job in jobs) {
-    if (job == null) break;
-    await _worker(Map<String, Object?>.from(job as Map));
+  ready.send([jobs.sendPort, workerToken.id]);
+  try {
+    await for (final job in jobs) {
+      if (job == null) break;
+      await _worker(Map<String, Object?>.from(job as Map));
+    }
+  } finally {
+    jobs.close();
+    workerToken.dispose();
   }
-  jobs.close();
 }
 
 Future<void> _worker(Map<String, Object?> args) async {
   final cold = Stopwatch()..start();
+  final slotId = args['slot'] as int? ?? 0;
   final output = args['port'] as SendPort;
   final commands = ReceivePort();
   output.send(commands.sendPort);
@@ -445,12 +540,22 @@ Future<void> _worker(Map<String, Object?> args) async {
       });
     }
   } finally {
+    if (logs.isNotEmpty) {
+      output.send({
+        'type': 'sessionSecrets',
+        'values': [
+          for (final value in session.values)
+            if (value.runes.length >= 8) value,
+        ],
+      });
+    }
     for (final record in logs) {
       output.send(record);
     }
     stopped = true;
     heartbeat.cancel();
     engine.close();
+    FlutterQjs.finishHostSlotJob(slotId);
     await subscription.cancel();
     commands.close();
     output.send({'type': 'done'});

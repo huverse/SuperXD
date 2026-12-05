@@ -20,6 +20,7 @@ import 'package:superxd/local/edu_plugin_store.dart';
 
 import '../tool/content_signing.dart';
 import '../tool/edu_catalog.dart';
+import '../tool/edu_repository.dart' show eduCheckSigner, verifyEduSite;
 import 'content_signing_support.dart';
 import 'edu_plugin_manifest_test.dart' show sampleManifest;
 import 'edu_schools_test.dart' show MemorySchools;
@@ -858,6 +859,142 @@ void main() {
     ]) {
       expect(() => checkEduPublication(next, old), throwsFormatException);
     }
+  });
+
+  test('授权范围比较按路径段边界判断子集，/auth 改成 /authorize-export 算新增', () {
+    const consented = EduPluginScope({
+      (r'$school', '/auth'),
+      ('https://cas.example.edu', '/api/'),
+    }, {'SID'});
+    final narrow = const EduPluginScope({
+      (r'$school', '/auth'),
+      (r'$school', '/auth/callback'),
+      ('https://cas.example.edu', '/api/v2'),
+    }, {'SID'}).difference(consented);
+    expect(narrow.isEmpty, isTrue);
+
+    final expanded = const EduPluginScope({
+      (r'$school', '/authorize-export'),
+      ('https://cas.example.edu', '/api'),
+    }, {'SID'}).difference(consented);
+    expect(expanded.addresses, {
+      (r'$school', '/authorize-export'),
+      ('https://cas.example.edu', '/api'),
+    });
+  });
+
+  test('下架标记结转进后续目录，但 retain 与公网核对不再要求下架版本的包存在', () async {
+    final root = await Directory.systemTemp.createTemp('edu_withdrawn_stage_');
+    addTearDown(() => root.delete(recursive: true));
+    final dry = await eduCheckSigner();
+    final v1Bytes = bundle('1.0.0');
+    final v2Bytes = bundle('1.1.0');
+    final pkgs1 = Directory('${root.path}/pkgs1')..createSync();
+    await File('${pkgs1.path}/v1.sxdedu').writeAsBytes(v1Bytes);
+    final out1 = Directory('${root.path}/out1');
+    await buildEduCatalog(
+      config: {
+        'version': 1,
+        'publishedAt': '2026-12-03T00:00:00Z',
+        'schools': <Object?>[],
+      },
+      packages: pkgs1,
+      output: out1,
+      signers: [dry.signer],
+      keys: dry.keys,
+    );
+
+    // 第 2 版下架 1.0.0，且远端已人工删掉 1.0.0 的包文件。
+    final emptyPkgs = Directory('${root.path}/pkgs2')..createSync();
+    final out2 = Directory('${root.path}/out2');
+    await buildEduCatalog(
+      config: {
+        'version': 2,
+        'publishedAt': '2026-12-03T01:00:00Z',
+        'schools': <Object?>[],
+        'withdrawn': [
+          {'id': pluginId, 'version': '1.0.0'},
+        ],
+      },
+      packages: emptyPkgs,
+      output: out2,
+      signers: [dry.signer],
+      keys: dry.keys,
+      previous: await File('${out1.path}/catalog.json').readAsBytes(),
+    );
+
+    final served = Directory('${root.path}/served/plugins')..createSync(recursive: true);
+    await File('${out2.path}/catalog.json').copy('${root.path}/served/catalog.json');
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    server.listen((req) async {
+      final rel = req.uri.path.startsWith('/') ? req.uri.path.substring(1) : req.uri.path;
+      final file = File('${root.path}/served/$rel');
+      if (!await file.exists()) {
+        req.response.statusCode = 404;
+      } else {
+        req.response.statusCode = 200;
+        req.response.add(await file.readAsBytes());
+      }
+      await req.response.close();
+    });
+    final baseUrl = 'http://127.0.0.1:${server.port}';
+
+    final retain2 = await Process.run('dart', [
+      'run',
+      'tool/edu_stage.dart',
+      'retain',
+      out2.path,
+      '${out1.path}/catalog.json',
+      '$baseUrl/plugins/',
+      '--test-key',
+    ], environment: {...Platform.environment, 'PUB_HOSTED_URL': 'https://pub.dev'});
+    expect(retain2.exitCode, 0, reason: '${retain2.stdout}\n${retain2.stderr}');
+    expect(Directory('${out2.path}/plugins').listSync(), isEmpty);
+    await verifyEduSite(
+      out2,
+      Uri.parse('$baseUrl/catalog.json'),
+      Uri.parse('$baseUrl/plugins/'),
+      keys: dry.keys,
+    );
+
+    // 第 3 版上架 1.1.0：1.0.0 下架标记仍在目录里，但只保留与核对 1.1.0 的包。
+    final pkgs3 = Directory('${root.path}/pkgs3')..createSync();
+    await File('${pkgs3.path}/v2.sxdedu').writeAsBytes(v2Bytes);
+    final out3 = Directory('${root.path}/out3');
+    await buildEduCatalog(
+      config: {
+        'version': 3,
+        'publishedAt': '2026-12-03T02:00:00Z',
+        'schools': <Object?>[],
+      },
+      packages: pkgs3,
+      output: out3,
+      signers: [dry.signer],
+      keys: dry.keys,
+      previous: await File('${out2.path}/catalog.json').readAsBytes(),
+    );
+    for (final file in Directory('${out3.path}/plugins').listSync().whereType<File>()) {
+      await file.copy('${served.path}/${file.uri.pathSegments.last}');
+    }
+    await File('${out3.path}/catalog.json').copy('${root.path}/served/catalog.json');
+    final retain3 = await Process.run('dart', [
+      'run',
+      'tool/edu_stage.dart',
+      'retain',
+      out3.path,
+      '${out2.path}/catalog.json',
+      '$baseUrl/plugins/',
+      '--test-key',
+    ], environment: {...Platform.environment, 'PUB_HOSTED_URL': 'https://pub.dev'});
+    expect(retain3.exitCode, 0, reason: '${retain3.stdout}\n${retain3.stderr}');
+    expect(Directory('${out3.path}/plugins').listSync(), hasLength(1));
+    await verifyEduSite(
+      out3,
+      Uri.parse('$baseUrl/catalog.json'),
+      Uri.parse('$baseUrl/plugins/'),
+      keys: dry.keys,
+    );
   });
 }
 

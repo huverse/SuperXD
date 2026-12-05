@@ -134,6 +134,7 @@ Future<void> verifyEduSite(
     final catalog = await catalogPayload(local, keys);
     for (final item in catalog['plugins'] as List) {
       final plugin = EduCatalogPlugin.parse(item, 'plugins');
+      if (plugin.withdrawn) continue;
       final package = File('${output.path}/plugins/${plugin.file}');
       if (!await package.exists() ||
           await package.length() != plugin.size ||

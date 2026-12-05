@@ -6,19 +6,20 @@ import 'package:superxd_qjs/superxd_qjs.dart';
 
 void main() {
   test('执行互斥状态跨 Dart isolate 共享', () async {
-    expect(FlutterQjs.acquireHostExecution(), true);
+    final lease = FlutterQjs.acquireHostLease();
+    expect(lease, isNotNull);
     try {
-      expect(await Isolate.run(FlutterQjs.acquireHostExecution), false);
-      FlutterQjs.abandonHostExecution();
+      expect(await Isolate.run(() => FlutterQjs.acquireHostLease() != null), false);
+      lease!.abandon();
       expect(await Isolate.run(() => FlutterQjs.abandonedHostExecutions), 1);
     } finally {
-      FlutterQjs.releaseHostExecution();
+      lease?.release();
     }
     expect(
       await Isolate.run(() {
-        final acquired = FlutterQjs.acquireHostExecution();
-        if (acquired) FlutterQjs.releaseHostExecution();
-        return acquired;
+        final other = FlutterQjs.acquireHostLease();
+        other?.release();
+        return other != null;
       }),
       true,
     );

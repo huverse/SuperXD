@@ -90,6 +90,27 @@ class EduPluginPacing {
   final int windowMs;
 }
 
+// [人工决策-2026-12-04 19:57:41] 发往 $school 的请求先去掉学校地址的基础路径再比；
+// 以 / 结尾的前缀按字符串前缀，不以 / 结尾的只认相等或后面紧接 / 的路径段。
+bool matchesEduPathPrefix(String path, String prefix) =>
+    prefix.endsWith('/')
+        ? path.startsWith(prefix)
+        : path == prefix || path.startsWith('$prefix/');
+
+String? relativeEduSchoolPath(Uri schoolBase, Uri target) {
+  if (target.origin != schoolBase.origin) return null;
+  final fullPath = target.path.isEmpty ? '/' : target.path;
+  final basePath = schoolBase.path.endsWith('/')
+      ? schoolBase.path.substring(0, schoolBase.path.length - 1)
+      : schoolBase.path;
+  if (basePath.isEmpty) return fullPath;
+  if (fullPath == basePath) return '/';
+  if (fullPath.startsWith('$basePath/')) {
+    return fullPath.substring(basePath.length);
+  }
+  return null;
+}
+
 class EduPluginManifest {
   EduPluginManifest._(
     this.json,

@@ -139,7 +139,18 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
       if (store.keyOf(AccountIdentity(source: client.school.origin, loginId: identity.loginId)) != store.keyOf(identity)) {
         return _fail(GatewayCode.accountSourceChanged, '教务来源已变化，请重新登录');
       }
-      await _migrateScriptBinding(client,binding,identity,database);
+      final majorChanged = client is ScriptAdapter &&
+          binding != null &&
+          binding.adapterVersion != client.version &&
+          EduPluginVersion.parse(binding.adapterVersion).major != client.plugin.manifest.version.major;
+      if (majorChanged) {
+        final saved = await database.readSession();
+        client.clearSession();
+        client.requiresLogin = true;
+        if (saved != null) {
+          await database.writeSession(SavedSession(loginId: saved.loginId, displayName: saved.displayName, className: saved.className, cookieJson: client.exportSession(), savedAt: saved.savedAt));
+        }
+      }
       final gateway = EduCampusGateway(database: database, adapter: client, now: _now);
       var restored = await gateway.restoreSession();
       if (remembered != null && restored.error?.code == GatewayCode.sessionExpired) {
@@ -148,6 +159,9 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
       }
       if (!restored.ok || restored.data == null || restored.data!.loginId != identity.loginId) {
         return _loginRequired();
+      }
+      if (client is ScriptAdapter && binding != null && binding.adapterVersion != client.version) {
+        await store.saveBinding(identity, AccountAdapterBinding(schoolId: client.school.id, adapterId: client.school.adapterId, adapterVersion: client.version));
       }
       _active = _AccountContext(identity: identity, session: restored.data!, gateway: gateway);
       retained = true;
@@ -168,6 +182,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
   @override
   Future<GatewayResult<LoginView>> loginRemembered(String account, String password, {required bool remember, String? schoolId}) => _login(account, password, remember: remember, schoolId: schoolId);
 
+  // [人工决策-2026-12-04 19:57:41] 换一个适配登录成功时，当前账号已开启记住账号的同步更新保存的密码；未开启的不写。
   @override
   Future<GatewayResult<LoginView>> changeAdapter(String schoolId, String password, {required int expectedGeneration}) {
     final active = _active;
@@ -200,7 +215,9 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
           auth: EduAuth(adapter: adapter, now: _now),
           expected: expected?.identity,
           remember: remember,
-          credential: remember == true ? RememberedCredential(account: account, password: password) : null,
+          credential: remember == true || expected != null
+              ? RememberedCredential(account: account, password: password)
+              : null,
         );
         _pending = candidate;
         return candidate;
@@ -333,16 +350,20 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
       await store.activate(identity, displayName: name, binding: AccountAdapterBinding(schoolId: pending.auth.adapter.school.id, adapterId: pending.auth.adapter.school.adapterId, adapterVersion: pending.auth.adapter.version));
       indexWritten = true;
       checkAttempt();
-      if (pending.remember != null) {
+      if (pending.remember != null || (pending.expected != null && credentials != null)) {
         try {
           if (credentials == null && pending.remember == true) throw StateError('安全存储不可用');
           previousCredential = await credentials?.read(store.keyOf(identity));
           checkAttempt();
-          credentialWritten = credentials != null;
           if (pending.remember == true) {
+            credentialWritten = true;
             await credentials!.write(store.keyOf(identity), pending.credential!);
-          } else {
+          } else if (pending.remember == false) {
+            credentialWritten = credentials != null;
             await credentials?.delete(store.keyOf(identity));
+          } else if (previousCredential != null && pending.credential != null) {
+            credentialWritten = true;
+            await credentials!.write(store.keyOf(identity), pending.credential!);
           }
         } on _CancelledAccountSwitch {
           rethrow;
@@ -576,17 +597,6 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
   @override
   Future<GatewayResult<ReminderSetting>> saveReminderSetting(TermRef term, ReminderSetting setting) => _notifyWrite(_dispatch((gateway) => gateway.saveReminderSetting(term, setting)));
 
-  Future<void> _migrateScriptBinding(EduAdapter client,AccountAdapterBinding? binding,AccountIdentity identity,AppDatabase database) async {
-    if(client is! ScriptAdapter || binding==null || binding.adapterVersion==client.version) return;
-    final previous=EduPluginVersion.parse(binding.adapterVersion);
-    if(previous.major!=client.plugin.manifest.version.major) {
-      final saved=await database.readSession();
-      client.clearSession();client.requiresLogin=true;
-      if(saved!=null) await database.writeSession(SavedSession(loginId:saved.loginId,displayName:saved.displayName,className:saved.className,cookieJson:client.exportSession(),savedAt:saved.savedAt));
-    }
-    await store.saveBinding(identity,AccountAdapterBinding(schoolId:client.school.id,adapterId:client.school.adapterId,adapterVersion:client.version));
-  }
-
   final _leaseZone = Object();
   @override
   Future<T> withSyncAdapter<T>(Future<T> Function() run) async {
@@ -622,21 +632,38 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
         candidate.dispose();
         return _ok(true);
       }
+      var swapped = false;
       context.accepting = false;
       try {
         final database = context.gateway.database;
-        await _migrateScriptBinding(candidate, binding, context.identity, database);
+        final saved = await database.readSession();
+        final majorChanged = binding.adapterVersion != candidate.version &&
+            EduPluginVersion.parse(binding.adapterVersion).major != candidate.plugin.manifest.version.major;
         final next = EduCampusGateway(database: database, adapter: candidate, now: _now);
-        final restored = await next.restoreSession();
-        if (!restored.ok) {
-          candidate.dispose();
-          return _fail(restored.error!.code, restored.error!.message);
+        if (majorChanged) {
+          candidate.clearSession();
+          candidate.requiresLogin = true;
+        } else {
+          final restored = await next.restoreSession();
+          if (!restored.ok && restored.error?.code != GatewayCode.sessionExpired) {
+            candidate.dispose();
+            return _fail(restored.error!.code, restored.error!.message);
+          }
+        }
+        if (majorChanged && saved != null) {
+          await database.writeSession(SavedSession(loginId: saved.loginId, displayName: saved.displayName, className: saved.className, cookieJson: candidate.exportSession(), savedAt: saved.savedAt));
+        }
+        if (binding.adapterVersion != candidate.version) {
+          await store.saveBinding(context.identity, AccountAdapterBinding(schoolId: candidate.school.id, adapterId: candidate.school.adapterId, adapterVersion: candidate.version));
         }
         context.gateway = next;
+        context.recoveryBlocked = false;
         current.dispose();
+        swapped = true;
         return _ok(true);
       } finally {
         context.accepting = true;
+        if (swapped) notifyListeners();
       }
     }),
   );

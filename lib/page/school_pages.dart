@@ -93,24 +93,34 @@ class _SchoolPickerPageState extends State<SchoolPickerPage> {
   }
 
   // 点要下载的学校：下好插件先弹授权说明，同意了直接选中回到登录页；没同意、失败（原样写原因）或自己取消都留在本页。
+  // 装着旧版而新版才收录这所学校时，新版多要权限（或旧版没同意过）就成了待同意的候选：已有和目录一致的候选直接问，下好才成候选的接着问，
+  // 同意时由编排下载换上（外部审查 1.1，12-04：原来点了只是再下一遍、静默留在「需要下载」）。
   Future<void> _download(EduSchoolEntry entry) async {
     final plugins = widget.schools.plugins;
     final distribution = plugins?.distribution;
     if (plugins == null || distribution == null) return;
     final id = entry.profile.adapterId;
-    final result = await distribution.install(id);
-    if (!mounted) return;
-    final plugin = result.plugin;
-    if (plugin == null) return showEduPluginFailure(context, result);
-    if (!plugins.consented(plugin) && !await showEduPluginConsent(context, plugins, id, school: entry.profile)) return;
+    if (eduCandidate(plugins, id) == null) {
+      final result = await distribution.install(id);
+      if (!mounted) return;
+      final plugin = result.plugin;
+      if (plugin == null && eduCandidate(plugins, id) == null) return showEduPluginFailure(context, result);
+      if (plugin != null && plugins.consented(plugin)) return _pick(entry);
+    }
+    if (!mounted || !await showEduPluginConsent(context, plugins, id, school: entry.profile)) return;
+    _pick(entry);
+  }
+
+  void _pick(EduSchoolEntry entry) {
     final picked = widget.schools.byId(entry.profile.id);
     if (mounted && picked?.availability == EduSchoolAvailability.available) Navigator.pop(context, picked);
   }
 
-  // 暂不可用的原因：目录里的版本要新版应用；装着的签名插件下架了或要新版应用。
+  // 暂不可用的原因：目录里的版本要新版应用；装着的签名插件下架了或要新版应用；自己添加的学校所用的插件删掉了（外部审查 2.2）。
   String _reason(EduSchoolEntry entry) {
     final plugins = widget.schools.plugins;
     final installed = plugins?.byId(entry.profile.adapterId);
+    if (entry.isCustom && entry.downloadName == null && installed == null) return '插件已删除';
     if (entry.downloadName != null || plugins == null || installed == null) return '需要新版应用';
     return eduUnavailableReason(plugins, installed) ?? '需要新版应用';
   }

@@ -9,8 +9,13 @@ import 'package:superxd/edu/script_adapter.dart';
 typedef EduAdapterFactory = EduAdapter Function(SchoolProfile school);
 
 class EduAdapters {
-  const EduAdapters({this.schools = const [builtinKingoSchool], this.factories = const {}});
+  const EduAdapters({
+    this.schools = const [builtinKingoSchool],
+    this.knownSchools = const [],
+    this.factories = const {},
+  });
   final List<SchoolProfile> schools;
+  final List<SchoolProfile> knownSchools;
   final Map<String, EduAdapterFactory> factories;
 
 
@@ -27,7 +32,15 @@ class EduAdapters {
         adapter.dispose();
       }
     }
-    return _UnavailableAdapter(selected ?? SchoolProfile(id: binding?.schoolId ?? schoolId ?? '', name: '', adapterId: binding?.adapterId ?? '', origin: source ?? ''), binding?.adapterVersion ?? '');
+    final known = selected ??
+        (binding == null
+            ? knownSchools.where((value) => value.id == schoolId).firstOrNull
+            : knownSchools.where((value) => value.id == binding.schoolId && value.adapterId == binding.adapterId).firstOrNull);
+    return _UnavailableAdapter(
+      known?.withOrigin(source ?? known.origin) ??
+          SchoolProfile(id: binding?.schoolId ?? schoolId ?? '', name: '', adapterId: binding?.adapterId ?? '', origin: source ?? ''),
+      binding?.adapterVersion ?? '',
+    );
   }
 }
 

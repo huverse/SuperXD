@@ -33,21 +33,100 @@ class ScriptCookies {
   void merge(String origin, String? raw) {
     if (raw == null) return;
     final jar = _origins.putIfAbsent(origin, () => {});
-    for (final part in raw.split(RegExp(r',\s*(?=[^ ;,=]+=)'))) {
-      final Cookie cookie;
-      try {
-        cookie = Cookie.fromSetCookieValue(part);
-      } on FormatException {
-        continue;
-      }
-      final expires = cookie.maxAge == null
-          ? cookie.expires?.toUtc()
-          : _now().toUtc().add(Duration(seconds: cookie.maxAge!));
+    for (final part in _splitSetCookie(raw)) {
+      final parsed = _parseSetCookie(part);
+      if (parsed == null) continue;
+      final expires = parsed.maxAge == null
+          ? parsed.expires?.toUtc()
+          : _now().toUtc().add(Duration(seconds: parsed.maxAge!));
       if (expires != null && !expires.isAfter(_now().toUtc())) {
-        jar.remove(cookie.name);
+        jar.remove(parsed.name);
       } else {
-        jar[cookie.name] = (value: cookie.value, expires: expires);
+        jar[parsed.name] = (value: parsed.value, expires: expires);
       }
+    }
+  }
+
+  static ({String name, String value, int? maxAge, DateTime? expires})?
+      _parseSetCookie(String part) {
+    final segments = <String>[];
+    var start = 0;
+    var inQuotes = false;
+    for (var i = 0; i < part.length; i++) {
+      final ch = part.codeUnitAt(i);
+      if (ch == 0x22 && (i == 0 || part.codeUnitAt(i - 1) != 0x5c)) {
+        inQuotes = !inQuotes;
+      } else if (ch == 0x3b /* ; */ && !inQuotes) {
+        segments.add(part.substring(start, i));
+        start = i + 1;
+      }
+    }
+    if (inQuotes) return null;
+    segments.add(part.substring(start));
+    final pair = segments.first;
+    final eq = pair.indexOf('=');
+    if (eq <= 0) return null;
+    final name = pair.substring(0, eq).trim();
+    final value = pair.substring(eq + 1).trim();
+    if (!RegExp(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$").hasMatch(name) ||
+        RegExp(r'[\x00-\x1f\x7f]').hasMatch(value)) {
+      return null;
+    }
+    int? maxAge;
+    DateTime? expires;
+    for (final attr in segments.skip(1)) {
+      final index = attr.indexOf('=');
+      if (index <= 0) continue;
+      final key = attr.substring(0, index).trim().toLowerCase();
+      final val = attr.substring(index + 1).trim();
+      if (key == 'max-age') {
+        final parsed = int.tryParse(val);
+        if (parsed != null) maxAge = parsed;
+      } else if (key == 'expires') {
+        try {
+          expires = HttpDate.parse(val);
+        } on FormatException {
+          try {
+            expires = Cookie.fromSetCookieValue('k=v; Expires=$val').expires;
+          } on FormatException {
+            // Ignore malformed Expires attribute per RFC 6265 §5.2.1.
+          }
+        }
+      }
+    }
+    return (name: name, value: value, maxAge: maxAge, expires: expires);
+  }
+
+  static List<String> _splitSetCookie(String raw) {
+    final parts = <String>[];
+    final nextCookie = RegExp(r'^\s*[^ ;,="]+=');
+    var start = 0;
+    var inQuotes = false;
+    for (var i = 0; i < raw.length; i++) {
+      final ch = raw.codeUnitAt(i);
+      if (ch == 0x22 /* " */ && (i == 0 || raw.codeUnitAt(i - 1) != 0x5c)) {
+        inQuotes = !inQuotes;
+      } else if (ch == 0x2c /* , */ &&
+          !inQuotes &&
+          nextCookie.hasMatch(raw.substring(i + 1))) {
+        parts.add(raw.substring(start, i).trim());
+        start = i + 1;
+        while (start < raw.length && raw.codeUnitAt(start) == 0x20) {
+          start++;
+        }
+        i = start - 1;
+      }
+    }
+    if (start <= raw.length) {
+      final tail = raw.substring(start).trim();
+      if (tail.isNotEmpty) parts.add(tail);
+    }
+    return parts;
+  }
+
+  Iterable<String> get allValues sync* {
+    for (final origin in _origins.keys.toList()) {
+      yield* values(origin).values;
     }
   }
 
@@ -193,17 +272,26 @@ class ScriptHttp {
     }
     final method = options['method'];
     final purpose = options['purpose'];
+    final schoolBase = Uri.parse(school.origin);
+    final schoolPath = relativeEduSchoolPath(schoolBase, uri);
+    final fullPath = uri.path.isEmpty ? '/' : uri.path;
     final allowed = manifest.network.any((rule) {
-      final source = Uri.parse(
-        rule.origin == r'$school' ? school.origin : rule.origin,
-      );
+      if (!rule.methods.contains(method) || !rule.purposes.contains(purpose)) {
+        return false;
+      }
+      if (rule.origin == r'$school') {
+        return schoolPath != null &&
+            matchesEduPathPrefix(schoolPath, rule.pathPrefix);
+      }
+      final source = Uri.parse(rule.origin);
+      final sourceBase = source.path.endsWith('/')
+          ? source.path.substring(0, source.path.length - 1)
+          : source.path;
       return uri.origin == source.origin &&
-          (source.path.isEmpty ||
-              uri.path == source.path ||
-              uri.path.startsWith('${source.path}/')) &&
-          uri.path.startsWith(rule.pathPrefix) &&
-          rule.methods.contains(method) &&
-          rule.purposes.contains(purpose);
+          (sourceBase.isEmpty ||
+              fullPath == sourceBase ||
+              fullPath.startsWith('$sourceBase/')) &&
+          matchesEduPathPrefix(fullPath, rule.pathPrefix);
     });
     if (!allowed) scriptInvalidCall();
     if (RegExp(r'%2f|%5c|%00|%25', caseSensitive: false).hasMatch(uri.path) ||
@@ -265,8 +353,13 @@ class ScriptHttp {
         limit = _smaller(options, 'maxBytes', scriptBridgeLimit);
     final epoch = _epoch;
     final cancelled = _cancel.future;
+    final pacingPath = schoolPath ?? fullPath;
     final rules = manifest.pacing
-        .where((rule) => rule.pathPrefixes.any(uri.path.startsWith))
+        .where(
+          (rule) => rule.pathPrefixes.any(
+            (prefix) => matchesEduPathPrefix(pacingPath, prefix),
+          ),
+        )
         .toList();
     // One atomic reservation across all matching quotas. Count at actual send,
     // so cancellation neither consumes slots nor leaves queues in later methods.

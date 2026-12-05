@@ -8,7 +8,7 @@ import { createRelayApp } from 'src/relay_app';
 import { env } from 'src/config/env';
 import { REDIS } from 'src/common/redis/redis.module';
 import { RedisKeys } from 'src/common/redis/redis_keys';
-import { appFilePerHour, appReleaseFileMaxBytes, appReleasePerHour, cinemaFileMaxBytes, cinemaRulesPerHour, developerNotesPerHour, rolloutConfigPerHour, rolloutFileMaxBytes } from 'src/common/relay_limits';
+import { appFilePerHour, appReleaseFileMaxBytes, appReleasePerHour, cinemaFileMaxBytes, cinemaRulesPerHour, developerNotesPerHour, eduCatalogPerHour, rolloutConfigPerHour, rolloutFileMaxBytes } from 'src/common/relay_limits';
 
 let app: NestExpressApplication;
 let server: string;
@@ -488,5 +488,32 @@ describe('教务插件目录与下载', () => {
       const response = await request(server).get(url).expect(429);
       expect(response.body.code).toBe('RATE_LIMITED');
     }
+  });
+
+  it('目录条件请求未变化时回 304 且不计限流，文件替换后照常回全量并受限流保护', async () => {
+    pinClock();
+    const path = join(dir(), 'edu/catalog.json');
+    const rawOne = JSON.stringify(envelope('one'), null, 2) + '\n';
+    const rawTwo = JSON.stringify(envelope('two'), null, 2) + '\n';
+    await writeFile(path, rawOne);
+    const first = await request(server).get(catalog).expect(200);
+    const tag = first.headers.etag;
+    expect(tag).toBeTruthy();
+
+    for (let i = 0; i < eduCatalogPerHour + 3; i++) {
+      await request(server).get(catalog).set('If-None-Match', tag).expect(304);
+    }
+    // 此前全部 304 均未消耗配额，文件替换后仍能正常拿到 200 全量。
+    stamp += 10;
+    await writeFile(path, rawTwo);
+    await utimes(path, stamp, stamp);
+    const updated = await request(server).get(catalog).set('If-None-Match', tag).expect(200);
+    expect(updated.text).toBe(rawTwo);
+    expect(updated.headers.etag).not.toBe(tag);
+
+    // 配额耗尽时，命中当前 ETag 的条件请求仍回 304；不带或带旧 ETag 的请求回 429。
+    await fillRate('edu_catalog', eduCatalogPerHour);
+    await request(server).get(catalog).set('If-None-Match', updated.headers.etag).expect(304);
+    await request(server).get(catalog).set('If-None-Match', tag).expect(429);
   });
 });

@@ -521,7 +521,10 @@ class EduCampusGateway implements CampusGateway {
 
   Future<SavedSession?> _openSession() async {
     final saved = await database.readSession();
-    if (saved == null) return null;
+    if (saved == null) {
+      if (adapter is ScriptAdapter) adapter.clearSession();
+      return null;
+    }
     _applyCookie(saved.cookieJson);
     return saved;
   }

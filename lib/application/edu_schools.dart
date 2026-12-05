@@ -61,8 +61,16 @@ class EduSchools extends ChangeNotifier {
   List<EduSystemInfo> get addableSystems => List.unmodifiable(
     systems.where((system) => system.supportsCustomAddress),
   );
-  EduSchoolEntry get loginSchool =>
-      byId(_state.lastSelectedSchoolId) ?? schools.first;
+  EduSchoolEntry get loginSchool {
+    final selected = byId(_state.lastSelectedSchoolId);
+    return selected != null &&
+            selected.availability == EduSchoolAvailability.available
+        ? selected
+        : schools.firstWhere(
+            (entry) => entry.availability == EduSchoolAvailability.available,
+            orElse: () => schools.first,
+          );
+  }
   List<SchoolProfile> get profiles => List.unmodifiable(
     schools
         .where((entry) => entry.availability == EduSchoolAvailability.available)
@@ -86,11 +94,20 @@ class EduSchools extends ChangeNotifier {
     }) {
       final installed = plugins?.byId(profile.adapterId),
           system = systemMap[profile.adapterId];
-      if (system == null && remote == null && installed == null) return;
-      if (source == SchoolSource.custom && system == null) return;
+      if (source != SchoolSource.custom &&
+          system == null &&
+          remote == null &&
+          installed == null) {
+        return;
+      }
+      final catalogPlugin =
+          remote ??
+          catalog?.current[profile.adapterId] ??
+          catalog?.plugins.where((p) => p.id == profile.adapterId).firstOrNull;
       final config = profile.id.startsWith('catalog:');
       final local = installed?.unreviewed == true;
       final needs =
+          source != SchoolSource.custom &&
           remote != null &&
           (installed == null ||
               plugins?.isAvailable(installed) != true ||
@@ -114,6 +131,7 @@ class EduSchools extends ChangeNotifier {
                 (source == SchoolSource.custom || config
                     ? const <String>[]
                     : const ['SuperXD']);
+      final systemLabel = catalogPlugin?.systemName ?? profile.adapterId;
       result.putIfAbsent(
         profile.id,
         () => EduSchoolEntry(
@@ -124,8 +142,8 @@ class EduSchools extends ChangeNotifier {
               installed?.package.manifest.system ??
               EduSystemInfo(
                 adapterId: profile.adapterId,
-                displayName: remote!.systemName,
-                fullName: remote.systemName,
+                displayName: systemLabel,
+                fullName: systemLabel,
                 supportsCustomAddress: false,
                 addressExample: '',
               ),
@@ -135,10 +153,13 @@ class EduSchools extends ChangeNotifier {
           review: review,
           maintainers: maintainers,
           initials: listed[profile.id]?.initials,
-          availability:
-              installed != null &&
-                  !plugins!.isAvailable(installed) &&
-                  remote == null
+          availability: source == SchoolSource.custom
+              ? (system != null
+                    ? EduSchoolAvailability.available
+                    : EduSchoolAvailability.incompatible)
+              : installed != null &&
+                    !plugins!.isAvailable(installed) &&
+                    remote == null
               ? EduSchoolAvailability.incompatible
               : !needs
               ? EduSchoolAvailability.available
@@ -157,7 +178,13 @@ class EduSchools extends ChangeNotifier {
     for (final plugin in plugins?.installed ?? const <InstalledEduPlugin>[]) {
       if (plugin.unreviewed && !plugins!.enabled) continue;
       for (final school in plugin.package.manifest.schools) {
-        add(school, SchoolSource.plugin);
+        add(
+          school,
+          SchoolSource.plugin,
+          remote: plugin.unreviewed
+              ? null
+              : catalog?.current[plugin.package.manifest.id],
+        );
       }
     }
     for (final school in listed.values) {
@@ -278,7 +305,7 @@ class EduSchools extends ChangeNotifier {
     );
     final profile = checked.normalized;
     if (profile != null &&
-        profiles.any(
+        [...profiles, ..._state.custom].any(
           (school) =>
               school.adapterId == adapterId &&
               normalizeEduOrigin(school.origin) == profile.origin,

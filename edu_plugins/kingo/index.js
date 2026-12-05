@@ -2,6 +2,7 @@
 (() => {
   const failure = (code,message) => { throw sxd.fail(code,message); };
   const format = () => failure('PAGE_CHANGED','教务页面结构无法识别');
+  const parseJson = (text) => { try { return JSON.parse(text); } catch (_) { format(); } };
   const capture = (text,pattern) => pattern.exec(text)?.[1] ?? '';
   const state = sxd.session;
   const textOf = (node) => node?.text() ?? '';
@@ -57,7 +58,8 @@
   const terms=async()=>{
     const shell=await get('/public/SchoolTimetable.jsp');state.set('timetableOpened','1');
     const text=await post('/frame/droplist/getDropLists.action','comboBoxName=MsXnxqDxDesc&paramValue=&isYXB=0&isCDDW=0&isXQ=0&isDJKSLB=0&isZY=0','/public/SchoolTimetable.jsp');expired(text);
-    const listed=JSON.parse(text).map((row)=>{if(!/^\d{4}-\d$/.test(row.code))format();return {id:row.code,name:row.name,year:row.code.split('-')[0]};});
+    const rows=parseJson(text);if(!Array.isArray(rows))format();
+    const listed=rows.map((row)=>{if(!row||typeof row!=='object'||!/^\d{4}-\d$/.test(row.code)||typeof row.name!=='string')format();return {id:row.code,name:row.name,year:row.code.split('-')[0]};});
     state.set('terms',JSON.stringify(listed));
     const year=capture(shell,/id="xn"[^>]*value="(\d{4})"/),half=capture(shell,/id="xq_m"[^>]*value="(\d)"/);
     const current=listed.find((term)=>term.id===year+'-'+half);return current?{terms:listed,currentTermId:current.id}:{terms:listed};
@@ -73,7 +75,7 @@
     const key=(await get('/frame/homepage?method=getTempDeskey','/cas/login.action','auth')).trim(),timestamp=(await get('/frame/homepage?method=getTempNowtime','/cas/login.action','auth')).trim();if(!key||!timestamp)format();
     const plain=loginPlain(account,password,pageSession,code);
     const raw=await post('/cas/logon.action',`params=${encrypt(plain,key)}&token=${md5(md5(plain)+md5(timestamp))}&timestamp=${timestamp}&deskey=&ssessionid=${pageSession}`,'/cas/login.action','auth');
-    let result;try{result=JSON.parse(raw);}catch(_){format();}
+    const result=parseJson(raw);if(!result||typeof result!=='object'||Array.isArray(result))format();
     const status=String(result.status),message=String(result.message??''),text=message.split('|')[0],count=Number(message.split('|')[1]);
     if(status!=='200'){
       if(status==='401'||text.includes('验证码')||count>=2)return {status:'captcha',captcha:await captcha(status==='401'||text.includes('验证码')?'验证码不正确，请重新输入':text||'请输入图中的验证码')};
@@ -82,7 +84,7 @@
       if(/凭证已失效|请重新登录/.test(text))failure('SESSION_EXPIRED','教务登录已失效，需要重新登录');
       failure('NOT_AVAILABLE',text||'教务登录失败');
     }
-    if(typeof result.result!=='string')format();let location=result.result;if(!location.startsWith('http'))location=sxd.school.origin+(location.startsWith('/')?'':'/')+location;
+    if(typeof result.result!=='string')format();const site=/^https?:\/\/[^/]+/.exec(sxd.school.origin)?.[0]??sxd.school.origin;let location=result.result;if(!location.startsWith('http'))location=location.startsWith('/')?site+location:sxd.school.origin+'/'+location;
     await get(location,'/cas/login.action','auth');const identity=profileOf(await get('/frame/home/js/SetMainInfo.jsp',location,'auth'));
     const listed=await terms();return {status:'ok',loginId:identity.loginId,terms:listed.terms,currentTermId:listed.currentTermId??identity.currentTermId};
   };
@@ -151,7 +153,7 @@
     return {empty:courses.length===0,courses,summaries,header:{loginId:pick('学号'),name:pick('姓名'),className:pick('行政班级'),termName,termId:term?term[1]+'-'+('一1'.includes(term[2])?'0':'1'):''}};
   };
   const grades=async({term})=>{
-    let form=state.get('gradeForm');if(!form){const page=await get('/student/xscj.stuckcj.jsp?menucode=S40303','/frame/homes.action');expired(page);const rxnj=capture(page,/id="rxnj"[^>]*value="([^"]*)"/),nj=capture(page,/id="nj"[^>]*value="([^"]*)"/);if(!rxnj)format();form=JSON.stringify({rxnj,nj:nj||rxnj});state.set('gradeForm',form);}const {rxnj,nj}=JSON.parse(form),[year,half]=term.id.split('-');
+    let form=state.get('gradeForm');if(!form){const page=await get('/student/xscj.stuckcj.jsp?menucode=S40303','/frame/homes.action');expired(page);const rxnj=capture(page,/id="rxnj"[^>]*value="([^"]*)"/),nj=capture(page,/id="nj"[^>]*value="([^"]*)"/);if(!rxnj)format();form=JSON.stringify({rxnj,nj:nj||rxnj});state.set('gradeForm',form);}const parsedForm=parseJson(form);if(!parsedForm||typeof parsedForm!=='object')format();const {rxnj,nj}=parsedForm,[year,half]=term.id.split('-');
     const load=async(kind)=>{const body=`sjxz=sjxz3&ysyx=${kind}&zx=1&fx=0&wz=0&rxnj=${rxnj}&nj=${nj}&btnExport=%B5%BC%B3%F6&xn=${year}&xn1=${Number(year)+1}&xq=${half}&ysyxS=on&sjxzS=on&zxC=on&xsjd=1&menucode_current=S40303`;let page=await post('/student/xscj.stuckcj_data_exp.jsp',body,'/student/xscj.stuckcj.jsp?menucode=S40303');
       // 人工决策见 kingo_client.dart：导出只有空正文才回退数据页；406 不重试。
       if(page==='')page=await post('/student/xscj.stuckcj_data.jsp',body,'/student/xscj.stuckcj.jsp?menucode=S40303');expired(page);return gradePage(page,kind==='yscj');};

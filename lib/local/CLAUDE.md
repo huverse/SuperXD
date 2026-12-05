@@ -4,7 +4,7 @@
 
 # 文件职责
 
-- edu_plugin_store.dart：设备级本机插件文件，最多 eduPluginInstallLimit 个，每插件只留当前一份，安装原子替换、删除即删；坏文件逐项丢弃，包大小与读取上限受限。
+- edu_plugin_store.dart：设备级本机插件文件（位于应用支持目录 edu_plugins 下，整目录排除出系统备份与换机迁移），最多 eduPluginInstallLimit 个，每插件只留当前一份，安装原子替换、删除即删；坏文件逐项丢弃，包大小与读取上限受限。
 
 - edu_school_memory.dart：FileEduSchoolMemory 保存 edu_schools.json（配置保留在备份中），最多 customSchoolLimit 所学校和一个最近选校 id；文件上限 eduSchoolFileLimit，逐项重验并去重、坏项丢弃记日志、未知版本或坏文件按空处理。写入排队、临时文件改名，成功后才发布新快照；删除即清理。
 
@@ -88,7 +88,7 @@
 
 # 关键规则
 
-- edu_distribution_storage.dart：目录和下载校验信息位于设备的 edu_plugins/distribution。最多 eduSignedInstallLimit 个签名插件，各留两个包，每次加载核对哈希。同意和待办随插件删除，用过的目录配置随账号保留，启动时清理无绑定项。
+- edu_distribution_storage.dart：目录和下载校验信息位于设备的 edu_plugins/distribution（随 edu_plugins 排除出云备份与换机迁移，人工决策在 main.dart 与备份规则文件）。最多 eduSignedInstallLimit 个签名插件，各留两个包，每次加载核对哈希。同意和待办随插件删除，用过的目录配置随账号保留，启动时清理无绑定项。
 
 - 前台的本机库（账号库、显示设置，以及私信与百宝箱各自的库）一律经 databaseFactory.openDatabase 单实例打开并显式写 rollbackActiveTransactionOnOpen（sqflite 默认只在调试包回滚），退出再进入时接回旧引擎的连接并回滚停在中间的事务；新增本机库照做，account_store_test.dart 守护。
 - 每个账号独立一个库。库内 owner 与当前身份不一致时直接拒绝打开；不认领没有 owner 的旧库。

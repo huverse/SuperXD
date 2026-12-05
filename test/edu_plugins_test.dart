@@ -6,8 +6,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/app_services.dart';
+import 'package:superxd/domain/account.dart';
 import 'package:superxd/domain/edu_adapter.dart';
+import 'package:superxd/domain/school_profile.dart';
 import 'package:superxd/application/edu_plugins.dart';
+import 'package:superxd/gateway/account_gateway.dart';
+import 'package:superxd/local/app_database.dart';
 import 'package:superxd/local/edu_plugin_store.dart';
 import 'package:superxd/edu/edu_plugin_package.dart';
 import 'package:synchronized/synchronized.dart';
@@ -161,10 +165,18 @@ void main() {
         contains(EduCapability.password),
       );
       await developer.setEnabled(false);
-      expect(schools.byId(custom.entry!.profile.id), null);
+      final disabledEntry = schools.byId(custom.entry!.profile.id);
+      expect(disabledEntry, isNotNull, reason: '插件停用时自填学校仍在列表里');
+      expect(disabledEntry!.availability, EduSchoolAvailability.incompatible);
+      expect(disabledEntry.isCustom, true);
+      expect(disabledEntry.system.displayName, '合成教务');
+      expect(schools.profiles.any((p) => p.id == custom.entry!.profile.id), false);
       expect(plugins.installed, hasLength(1));
       await developer.setEnabled(true);
-      expect(schools.byId(custom.entry!.profile.id), isNotNull);
+      expect(
+        schools.byId(custom.entry!.profile.id)?.availability,
+        EduSchoolAvailability.available,
+      );
       final restored = await openEduSchools(
         dir,
         accounts,
@@ -177,11 +189,66 @@ void main() {
         plugins.record(result.plugin!.package.manifest.id, 'info', 'synthetic');
       }
       expect(plugins.logs(result.plugin!.package.manifest.id), hasLength(200));
+
+      // 绑定账号后关开发者模式冷启动恢复：不可用适配仍保留存着的学校名，且有账号占用时不能删该自填学校。
+      final altStore = await AccountStore.open(directory: '${dir.path}/alt-db');
+      final altSchools = await openEduSchools(
+        dir,
+        altStore,
+        developer: developer,
+        appBuild: 51,
+      );
+      final gateway = AccountGateway(
+        store: altStore,
+        adaptersFactory: () => eduAdaptersOf(altSchools),
+        schoolBindingGuard: altSchools.withSchoolBinding,
+      );
+      final identity = const AccountIdentity(
+        source: 'https://example.edu',
+        loginId: '20260001',
+      );
+      final accountDb = await altStore.openAccount(identity);
+      await accountDb.writeSession(
+        const SavedSession(
+          loginId: '20260001',
+          displayName: '同学甲',
+          className: '',
+          cookieJson: '{"requiresLogin":false,"cookies":{},"session":{},"terms":[]}',
+          savedAt: '2026-12-04T00:00:00Z',
+        ),
+      );
+      await accountDb.close();
+      await altStore.activate(
+        identity,
+        displayName: '同学甲',
+        binding: AccountAdapterBinding(
+          schoolId: custom.entry!.profile.id,
+          adapterId: result.plugin!.package.manifest.id,
+          adapterVersion: '1.0.0',
+        ),
+      );
+      await developer.setEnabled(false);
+      expect((await gateway.restoreSession()).ok, true);
+      expect(gateway.activeSchool?.name, '合成学校', reason: '不可用适配保留存着的校名');
+      expect(
+        (await altSchools.removeCustom(custom.entry!.profile.id)).accountsUsing,
+        1,
+      );
+      await gateway.logout();
+      await gateway.close();
+      altSchools.dispose();
+      await developer.setEnabled(true);
+
       expect(
         (await plugins.remove(result.plugin!.package.manifest.id)).ok,
         true,
       );
       expect(plugins.installed, isEmpty);
+      final orphan = schools.byId(custom.entry!.profile.id);
+      expect(orphan?.availability, EduSchoolAvailability.incompatible, reason: '插件删掉后自填学校仍可看见并删除');
+      expect((await schools.removeCustom(custom.entry!.profile.id)).removed, true);
+      expect(schools.byId(custom.entry!.profile.id), isNull);
+      restored.dispose();
     } finally {
       await accounts.close();
       schools.dispose();
