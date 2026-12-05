@@ -160,7 +160,7 @@ void main() {
       expect(await database.termStartDate(_term.xn, _term.xq), '2026-08-31');
       await database.close();
       final upgraded = await openReadOnlyDatabase(file, singleInstance: false);
-      expect(await upgraded.getVersion(), 9);
+      expect(await upgraded.getVersion(), 10);
       expect(await upgraded.query('account_owner'), isEmpty);
       expect(await upgraded.query('legacy_import_marker'), isEmpty);
       expect(await upgraded.query('reminder_setting'), isEmpty);

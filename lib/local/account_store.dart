@@ -6,6 +6,7 @@ import 'package:path/path.dart' as path;
 import 'package:sqflite/sqflite.dart';
 
 import 'package:superxd/domain/account.dart';
+import 'package:superxd/domain/compact_storage.dart';
 import 'package:superxd/domain/school_profile.dart';
 import 'package:superxd/local/app_database.dart';
 
@@ -24,11 +25,10 @@ class AccountStore {
   static Future<AccountStore> open({String? directory, bool reclaim = false}) async {
     final root = path.normalize(path.absolute(directory ?? await getDatabasesPath()));
     await Directory(root).create(recursive: true);
-    final index = await databaseFactory.openDatabase(path.join(root, 'account_index.db'), options: OpenDatabaseOptions(version: 4, singleInstance: reclaim, rollbackActiveTransactionOnOpen: reclaim,
-      onConfigure: (db) async {
-        await db.rawQuery('PRAGMA journal_mode = WAL');
-        await db.execute('PRAGMA synchronous = NORMAL');
-      },
+    final indexPath = path.join(root, 'account_index.db');
+    final index = await databaseFactory.openDatabase(indexPath, options: OpenDatabaseOptions(version: 4, singleInstance: reclaim, rollbackActiveTransactionOnOpen: reclaim,
+      onConfigure: (db) => configureCompactSqlite(path: indexPath, query: db.rawQuery, execute: db.execute),
+      onOpen: (db) => reclaimCompactSqlite(path: indexPath, query: db.rawQuery, execute: db.execute),
       onCreate: (db, version) async {
         await db.execute('''
 CREATE TABLE account (

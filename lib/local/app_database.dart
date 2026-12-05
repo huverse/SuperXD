@@ -5,6 +5,7 @@ import 'package:sqflite/sqflite.dart';
 import 'package:superxd/domain/account.dart';
 import 'package:superxd/domain/auto_sync.dart';
 import 'package:superxd/domain/campus_gateway.dart';
+import 'package:superxd/domain/compact_storage.dart';
 import 'package:superxd/local/legacy_import.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/schedule_edit.dart';
@@ -37,13 +38,20 @@ class AppDatabase {
 
   static Future<AppDatabase> open({String? databasePath}) async {
     if (databasePath == null) throw ArgumentError('必须显式指定数据库路径；账号数据库请使用 AccountStore');
-    final db = await openDatabase(databasePath, version: 9, onConfigure: (db) => _configure(db, databasePath), onCreate: _create, onUpgrade: _upgrade);
+    final db = await openDatabase(
+      databasePath,
+      version: 10,
+      onConfigure: (db) => _configure(db, databasePath),
+      onCreate: _create,
+      onUpgrade: _upgrade,
+      onOpen: (db) => _reclaim(db, databasePath),
+    );
     return AppDatabase(db);
   }
 
   // reclaim：前台接管旧引擎遗留的连接（人工决策见 AccountStore.open）。
   static Future<AppDatabase> openForAccount({required String databasePath, required AccountIdentity identity, bool reclaim = false}) async {
-    final db = await databaseFactory.openDatabase(databasePath, options: OpenDatabaseOptions(version: 9, singleInstance: reclaim, rollbackActiveTransactionOnOpen: reclaim,
+    final db = await databaseFactory.openDatabase(databasePath, options: OpenDatabaseOptions(version: 10, singleInstance: reclaim, rollbackActiveTransactionOnOpen: reclaim,
       onConfigure: (db) async {
         await _configure(db, databasePath);
         // Android 会先创建 android_metadata；它不是旧业务数据，不能阻止新账号库初始化。
@@ -55,7 +63,10 @@ class AppDatabase {
         await db.insert('account_owner', {'id': 1, 'source': identity.source, 'login_id': identity.loginId});
       },
       onUpgrade: _upgrade,
-      onOpen: (db) => _verifyOwner(db, identity),
+      onOpen: (db) async {
+        await _verifyOwner(db, identity);
+        await _reclaim(db, databasePath);
+      },
     ));
     return AppDatabase(db);
   }
@@ -117,6 +128,62 @@ class AppDatabase {
     }
     if (oldVersion < 8) await _createAutoSync(db);
     if (oldVersion < 9) await _createSyncRecord(db);
+    if (oldVersion < 10) await _compressLegacyPayloads(db);
+  }
+
+  static Future<bool> _hasTable(DatabaseExecutor db, String name) async =>
+      (await db.rawQuery("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1", [name])).isNotEmpty;
+
+  // v10：将存量明文课表历史、成绩缓存、作息缓存与同步记录原地转为压缩二进制，空闲页在 onOpen 事务外统一紧缩。
+  static Future<void> _compressLegacyPayloads(Database db) async {
+    if (await _hasTable(db, 'schedule_revision')) {
+      while (true) {
+        final rows = await db.rawQuery("SELECT id, courses_json FROM schedule_revision WHERE typeof(courses_json) = 'text' AND length(courses_json) >= $compactTextMinBytes LIMIT 100");
+        if (rows.isEmpty) break;
+        final batch = db.batch();
+        var changed = false;
+        for (final row in rows) {
+          final packed = encodeCompactText(row['courses_json'] as String);
+          if (packed is! String) {
+            batch.update('schedule_revision', {'courses_json': packed}, where: 'id = ?', whereArgs: [row['id']]);
+            changed = true;
+          }
+        }
+        if (!changed) break;
+        await batch.commit(noResult: true);
+      }
+    }
+    if (await _hasTable(db, 'schedule_sync_hold')) {
+      for (final row in await db.rawQuery("SELECT xn, xq, courses_json FROM schedule_sync_hold WHERE typeof(courses_json) = 'text'")) {
+        final packed = encodeCompactText(row['courses_json'] as String);
+        if (packed is! String) {
+          await db.update('schedule_sync_hold', {'courses_json': packed}, where: 'xn = ? AND xq = ?', whereArgs: [row['xn'], row['xq']]);
+        }
+      }
+    }
+    if (await _hasTable(db, 'grades_cache')) {
+      for (final row in await db.rawQuery("SELECT xn, xq, payload_json, summary_json FROM grades_cache WHERE typeof(payload_json) = 'text' OR typeof(summary_json) = 'text'")) {
+        final payload = row['payload_json'] is String ? encodeCompactText(row['payload_json'] as String) : row['payload_json'];
+        final summary = row['summary_json'] is String ? encodeCompactText(row['summary_json'] as String) : row['summary_json'];
+        await db.update('grades_cache', {'payload_json': payload, 'summary_json': summary}, where: 'xn = ? AND xq = ?', whereArgs: [row['xn'], row['xq']]);
+      }
+    }
+    if (await _hasTable(db, 'bells_cache')) {
+      for (final row in await db.rawQuery("SELECT xn, xq, periods_json FROM bells_cache WHERE typeof(periods_json) = 'text'")) {
+        final packed = encodeCompactText(row['periods_json'] as String);
+        if (packed is! String) {
+          await db.update('bells_cache', {'periods_json': packed}, where: 'xn = ? AND xq = ?', whereArgs: [row['xn'], row['xq']]);
+        }
+      }
+    }
+    if (await _hasTable(db, 'sync_record')) {
+      for (final row in await db.rawQuery("SELECT id, payload FROM sync_record WHERE typeof(payload) = 'text'")) {
+        final packed = encodeCompactText(row['payload'] as String);
+        if (packed is! String) {
+          await db.update('sync_record', {'payload': packed}, where: 'id = ?', whereArgs: [row['id']]);
+        }
+      }
+    }
   }
 
   static Future<void> _revisionIndexes(DatabaseExecutor db) async {
@@ -184,10 +251,15 @@ CREATE TABLE IF NOT EXISTS term_bells_source (
 
   static Future<void> _configure(Database db, String databasePath) async {
     if (databasePath != inMemoryDatabasePath && !databasePath.startsWith(':memory:')) {
-      await db.rawQuery('PRAGMA journal_mode = WAL');
-      await db.execute('PRAGMA synchronous = NORMAL');
+      await configureCompactSqlite(path: databasePath, query: db.rawQuery, execute: db.execute);
     }
     await db.execute('PRAGMA foreign_keys = ON');
+  }
+
+  static Future<void> _reclaim(Database db, String databasePath) async {
+    if (databasePath != inMemoryDatabasePath && !databasePath.startsWith(':memory:')) {
+      await reclaimCompactSqlite(path: databasePath, query: db.rawQuery, execute: db.execute);
+    }
   }
 
   static Future<void> _create(Database db, int version) async {
@@ -499,7 +571,7 @@ ON CONFLICT(xn, xq) DO UPDATE SET
   // 三方合并的基准：这学期最近一次教务同步的版本（走 (xn, xq, source, sequence) 索引，只取一行）。
   Future<List<CourseRecord>?> latestEduCourses(TermRef term) async {
     final rows = await _db.query('schedule_revision', columns: ['courses_json'], where: "xn = ? AND xq = ? AND source = 'edu'", whereArgs: [term.xn, term.xq], orderBy: 'sequence DESC', limit: 1);
-    return rows.isEmpty ? null : coursesFromJson(jsonDecode(rows.single['courses_json'] as String));
+    return rows.isEmpty ? null : coursesFromJson(jsonDecode(decodeCompactText(rows.single['courses_json'])));
   }
 
   Future<void> _releaseHold(DatabaseExecutor executor, TermRef term) => executor.delete('schedule_sync_hold', where: 'xn = ? AND xq = ?', whereArgs: [term.xn, term.xq]);
@@ -508,11 +580,11 @@ ON CONFLICT(xn, xq) DO UPDATE SET
   Future<bool> holdSchedule(TermRef term, List<CourseRecord> courses, {required bool dismissed, required String now}) => _db.transaction((transaction) async {
     final rows = await transaction.query('schedule_sync_hold', columns: ['courses_json', 'dismissed'], where: 'xn = ? AND xq = ?', whereArgs: [term.xn, term.xq], limit: 1);
     final existing = rows.firstOrNull;
-    if (!dismissed && existing?['dismissed'] == 1 && fingerprint(coursesFromJson(jsonDecode(existing!['courses_json'] as String))) == fingerprint(courses)) return false;
+    if (!dismissed && existing?['dismissed'] == 1 && fingerprint(coursesFromJson(jsonDecode(decodeCompactText(existing!['courses_json'])))) == fingerprint(courses)) return false;
     await transaction.insert('schedule_sync_hold', {
       'xn': term.xn,
       'xq': term.xq,
-      'courses_json': jsonEncode(courses.map((course) => course.toJson()).toList()),
+      'courses_json': encodeCompactText(jsonEncode(courses.map((course) => course.toJson()).toList())),
       'fetched_at': now,
       'dismissed': dismissed ? 1 : 0,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
@@ -530,7 +602,7 @@ WHERE hold.dismissed = 0 ORDER BY hold.xn DESC, hold.xq DESC
       for (final row in rows)
         HeldScheduleSync(
           term: TermRef(xn: row['xn'] as String, xq: row['xq'] as String, label: row['label'] as String? ?? ''),
-          courses: coursesFromJson(jsonDecode(row['courses_json'] as String)),
+          courses: coursesFromJson(jsonDecode(decodeCompactText(row['courses_json']))),
           fetchedAt: row['fetched_at'] as String,
         ),
     ];
@@ -578,14 +650,14 @@ ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, interval_minutes = exc
   // 还没存过设置时先按默认值落一行，再写结果。
   Future<SyncRecord> insertSyncRecord(SyncRecord record) => _db.transaction((transaction) async {
     final at = record.at.toUtc().toIso8601String(), payload = jsonEncode(record.toJson());
-    final id = await transaction.insert('sync_record', {'at': at, 'trigger': record.trigger.name, 'payload': payload});
+    final id = await transaction.insert('sync_record', {'at': at, 'trigger': record.trigger.name, 'payload': encodeCompactText(payload)});
     await transaction.rawDelete('DELETE FROM sync_record WHERE id <= ?', [id - syncRecordLimit]);
     return SyncRecord.fromRow(id: id, at: at, trigger: record.trigger.name, payload: payload);
   }).whenComplete(() => _writeRevision++);
 
   Future<List<SyncRecord>> syncRecords({int limit = syncRecordLimit}) async => [
     for (final row in await _db.query('sync_record', orderBy: 'id DESC', limit: limit.clamp(1, syncRecordLimit)))
-      SyncRecord.fromRow(id: row['id'] as int, at: row['at'] as String, trigger: row['trigger'] as String, payload: row['payload'] as String),
+      SyncRecord.fromRow(id: row['id'] as int, at: row['at'] as String, trigger: row['trigger'] as String, payload: decodeCompactText(row['payload'])),
   ];
 
   Future<SyncRecord?> latestSyncRecord() async => (await syncRecords(limit: 1)).firstOrNull;
@@ -641,7 +713,7 @@ ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, interval_minutes = exc
       parentId: row['parent_id'] as String?,
       createdAt: row['created_at'] as String,
       summary: row['summary'] as String,
-      courses: coursesFromJson(jsonDecode(row['courses_json'] as String)),
+      courses: coursesFromJson(jsonDecode(decodeCompactText(row['courses_json']))),
       sequence: row['sequence'] as int,
       operation: row['operation'] as String,
       restoredFromId: row['restored_from_id'] as String?,
@@ -669,7 +741,7 @@ ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, interval_minutes = exc
         'sequence': sequence,
         'operation': row.operation,
         'restored_from_id': row.restoredFromId,
-        'courses_json': jsonEncode(row.courses.map((course) => course.toJson()).toList()),
+        'courses_json': encodeCompactText(jsonEncode(row.courses.map((course) => course.toJson()).toList())),
       });
       await transaction.rawInsert(
         '''
@@ -691,13 +763,14 @@ ON CONFLICT(xn, xq) DO UPDATE SET revision_id = excluded.revision_id
   Future<String?> gradesPayload(String xn, String xq) async {
     final rows = await _db.query('grades_cache', columns: ['payload_json'], where: 'xn = ? AND xq = ?', whereArgs: [xn, xq]);
     if (rows.isEmpty) return null;
-    return rows.single['payload_json'] as String;
+    return decodeCompactText(rows.single['payload_json']);
   }
 
   Future<Map<String, Object?>?> bellsRow(String xn, String xq) async {
     final rows = await _db.query('bells_cache', where: 'xn = ? AND xq = ?', whereArgs: [xn, xq]);
     if (rows.isEmpty) return null;
-    return rows.single.cast<String, Object?>();
+    final row = rows.single;
+    return {...row, 'periods_json': decodeCompactText(row['periods_json'])};
   }
 
   Future<TermRef?> bellsSource(String xn, String xq) async {
@@ -727,29 +800,54 @@ ON CONFLICT(xn, xq) DO UPDATE SET revision_id = excluded.revision_id
 
   Future<Map<String, Object?>?> gradesRow(TermRef term) async {
     final rows = await _db.query('grades_cache', where: 'xn = ? AND xq = ?', whereArgs: [term.xn, term.xq], limit: 1);
-    return rows.firstOrNull;
+    final row = rows.firstOrNull;
+    if (row == null) return null;
+    return {
+      ...row,
+      'payload_json': decodeCompactText(row['payload_json']),
+      'summary_json': decodeCompactTextOrNull(row['summary_json']),
+    };
   }
 
-  Future<List<Map<String, Object?>>> gradeYearRows(String year) => _db.rawQuery('''
+  Future<List<Map<String, Object?>>> gradeYearRows(String year) async {
+    final rows = await _db.rawQuery('''
 SELECT term.xn, term.xq, term.label, grades_cache.fetched_at, grades_cache.summary_json,
 CASE WHEN grades_cache.summary_json IS NULL THEN grades_cache.payload_json ELSE NULL END AS legacy_payload
 FROM term LEFT JOIN grades_cache ON term.xn = grades_cache.xn AND term.xq = grades_cache.xq
 WHERE term.xn = ? ORDER BY term.xq LIMIT 10
 ''', [year]);
+    return [
+      for (final row in rows)
+        {
+          ...row,
+          'summary_json': decodeCompactTextOrNull(row['summary_json']),
+          'legacy_payload': decodeCompactTextOrNull(row['legacy_payload']),
+        },
+    ];
+  }
 
   Future<void> backfillGradeSummaries(List<({TermRef term, String payload, String fetchedAt, String summary})> rows) async {
     if (rows.isEmpty) return;
     final batch = _db.batch();
     for (final row in rows) {
-      batch.update('grades_cache', {'summary_json': row.summary}, where: 'xn = ? AND xq = ? AND fetched_at = ? AND payload_json = ? AND summary_json IS NULL', whereArgs: [row.term.xn, row.term.xq, row.fetchedAt, row.payload]);
+      final compactPayload = encodeCompactText(row.payload);
+      batch.update(
+        'grades_cache',
+        {'summary_json': encodeCompactText(row.summary)},
+        where: 'xn = ? AND xq = ? AND fetched_at = ? AND (payload_json = ? OR payload_json = ?) AND summary_json IS NULL',
+        whereArgs: [row.term.xn, row.term.xq, row.fetchedAt, row.payload, compactPayload],
+      );
     }
     await batch.commit(noResult: true);
   }
 
   Future<void> writeGrades(String xn, String xq, String fetchedAt, String payloadJson, {String? summaryJson}) async {
     await _db.insert('grades_cache', {
-      'xn': xn, 'xq': xq, 'fetched_at': fetchedAt,
-      'payload_json': payloadJson, 'summary_json': summaryJson,
+      'xn': xn,
+      'xq': xq,
+      'fetched_at': fetchedAt,
+      'payload_json': encodeCompactText(payloadJson),
+      'summary_json': summaryJson == null ? null : encodeCompactText(summaryJson),
     }, conflictAlgorithm: ConflictAlgorithm.replace);
     _writeRevision++;
   }
@@ -768,7 +866,7 @@ WHERE term.xn = ? ORDER BY term.xq LIMIT 10
       'fetched_at': fetchedAt,
       'empty': empty ? 1 : 0,
       'message': message,
-      'periods_json': periodsJson,
+      'periods_json': encodeCompactText(periodsJson),
     }, conflictAlgorithm: ConflictAlgorithm.replace);
     _writeRevision++;
   }

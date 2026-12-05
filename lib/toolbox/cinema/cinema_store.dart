@@ -2,7 +2,9 @@ import 'dart:typed_data';
 
 import 'package:sqflite/sqflite.dart';
 
+import 'package:superxd/domain/compact_storage.dart';
 import 'package:superxd/toolbox/cinema/cinema_models.dart';
+import 'package:superxd/toolbox/cinema/cinema_rule.dart';
 
 // 电影院自己的本机库 cinema.db（设备级，清除数据时整库删掉）：
 // - package：上次验签通过的规则包载荷（只留一份，拉不到新的就照旧用它）；
@@ -35,8 +37,12 @@ class CinemaStore {
         rollbackActiveTransactionOnOpen: true,
         onConfigure: (database) async {
           if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
-            await database.rawQuery('PRAGMA journal_mode = WAL');
-            await database.execute('PRAGMA synchronous = NORMAL');
+            await configureCompactSqlite(path: path, query: database.rawQuery, execute: database.execute);
+          }
+        },
+        onOpen: (database) async {
+          if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
+            await reclaimCompactSqlite(path: path, query: database.rawQuery, execute: database.execute);
           }
         },
         onUpgrade: (database, from, _) async {
@@ -62,11 +68,12 @@ class CinemaStore {
   Future<({int version, Uint8List payload, DateTime fetchedAt})?> package() async {
     final row = (await _database.query('package', limit: 1)).firstOrNull;
     if (row == null) return null;
-    return (version: row['version'] as int, payload: row['payload'] as Uint8List, fetchedAt: DateTime.fromMillisecondsSinceEpoch(row['fetched_at'] as int, isUtc: true));
+    final bytes = decodeCompactFileBytes(row['payload'] as Uint8List, maxExpandedBytes: cinemaPackageMaxBytes);
+    return (version: row['version'] as int, payload: bytes, fetchedAt: DateTime.fromMillisecondsSinceEpoch(row['fetched_at'] as int, isUtc: true));
   }
 
   Future<void> savePackage(int version, List<int> payload, DateTime fetchedAt) async {
-    await _database.insert('package', {'id': 1, 'version': version, 'payload': Uint8List.fromList(payload), 'fetched_at': fetchedAt.toUtc().millisecondsSinceEpoch}, conflictAlgorithm: ConflictAlgorithm.replace);
+    await _database.insert('package', {'id': 1, 'version': version, 'payload': encodeCompactFileBytes(payload), 'fetched_at': fetchedAt.toUtc().millisecondsSinceEpoch}, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   // 只记拉取时刻（拉到的不比本机新时）。

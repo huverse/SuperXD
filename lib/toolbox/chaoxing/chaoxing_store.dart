@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:sqflite/sqflite.dart';
 
+import 'package:superxd/domain/compact_storage.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_location.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_models.dart';
 
@@ -170,12 +171,11 @@ class ChaoxingStore {
       await databaseFactory.openDatabase(
         path,
         options: OpenDatabaseOptions(
-          version: 11,
+          version: 12,
           rollbackActiveTransactionOnOpen: true,
           onConfigure: (database) async {
             if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
-              await database.rawQuery('PRAGMA journal_mode = WAL');
-              await database.execute('PRAGMA synchronous = NORMAL');
+              await configureCompactSqlite(path: path, query: database.rawQuery, execute: database.execute);
             }
           },
           onCreate: (database, _) async {
@@ -241,12 +241,25 @@ class ChaoxingStore {
             // 第 10 版：签完问收藏时「这附近不再问」的地点。
             if (oldVersion < 10) await _createQuietPlaces(database);
             if (oldVersion < 11) await _addDeviceIdentity(database);
+            if (oldVersion < 12) await _compressLessonCache(database);
           },
         ),
       ),
     );
     await store._pruneAll();
+    if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
+      await reclaimCompactSqlite(path: path, query: store._database.rawQuery, execute: store._database.execute);
+    }
     return store;
+  }
+
+  static Future<void> _compressLessonCache(Database database) async {
+    for (final row in await database.rawQuery("SELECT phone_number, payload FROM lesson_cache WHERE typeof(payload) = 'text'")) {
+      final packed = encodeCompactText(row['payload'] as String);
+      if (packed is! String) {
+        await database.update('lesson_cache', {'payload': packed}, where: 'phone_number = ?', whereArgs: [row['phone_number']]);
+      }
+    }
   }
 
   // 人脸照片只记 objectId（照片本身在学习通的云盘里），每人最多 5 张。
@@ -531,16 +544,16 @@ class ChaoxingStore {
     );
   }
 
-  // 学习通课表缓存：原样存接口里的 data 段，过期时间由调用方按 fetchedAt 判断。
+  // 学习通课表缓存：透明压缩存接口里的 data 段（兼容旧版明文行），过期时间由调用方按 fetchedAt 判断。
   Future<({String payload, DateTime fetchedAt})?> lessonCache(String phoneNumber) async {
     final rows = await _database.query('lesson_cache', where: 'phone_number = ?', whereArgs: [phoneNumber], limit: 1);
     if (rows.isEmpty) return null;
-    return (payload: rows.first['payload']! as String, fetchedAt: DateTime.fromMillisecondsSinceEpoch(rows.first['fetched_at']! as int, isUtc: true));
+    return (payload: decodeCompactText(rows.first['payload']), fetchedAt: DateTime.fromMillisecondsSinceEpoch(rows.first['fetched_at']! as int, isUtc: true));
   }
 
   Future<void> putLessonCache(String phoneNumber, String payload) => _database.insert('lesson_cache', {
     'phone_number': phoneNumber,
-    'payload': payload,
+    'payload': encodeCompactText(payload),
     'fetched_at': DateTime.now().toUtc().millisecondsSinceEpoch,
   }, conflictAlgorithm: ConflictAlgorithm.replace);
 
