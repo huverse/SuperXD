@@ -115,9 +115,9 @@ class EduCampusGateway implements CampusGateway, WarmCampusGateway {
   }
 
   @override
-  GradesView? peekGrades(TermRef term) {
+  ({GradesView view, String fetchedAt})? peekGrades(TermRef term) {
     _syncCacheEpoch();
-    return _gradesCache[term.key]?.view;
+    return _gradesCache[term.key];
   }
 
   @override

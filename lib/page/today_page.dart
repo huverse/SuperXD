@@ -616,22 +616,17 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
   // 顶栏高：至少 56（同 AppBar）；日期两行（看别的日子时第二行写明天、几天前）按当前字号与字体量出来放得下为准，今天与别的日子同一个高、切日不跳。
   // 不再按 56 × 字号倍数：两侧圆钮固定 44，跟着放大只多出留白（见 shell_page.dart 底栏 11-25 的人工决策）。
   double _topBarHeight(BuildContext context) {
-    final primary = campusTextPainter(context, '12月31日', style: _datePrimary, maxLines: 1);
-    final secondary = campusTextPainter(context, '周三 · 明天', style: _dateSecondary, maxLines: 1);
-    final height = math.max(56.0, primary.height + secondary.height + 8);
-    primary.dispose();
-    secondary.dispose();
-    return height.ceilToDouble();
+    final primary = campusTextHeight(context, '12月31日', style: _datePrimary);
+    final secondary = campusTextHeight(context, '周三 · 明天', style: _dateSecondary);
+    return math.max(56.0, primary + secondary + 8).ceilToDouble();
   }
 
   // 回今天胶囊占的高：主题的 FilledButton（触区至少 48，上下内边距加一行字），按这一行在当前字号下的实际高度算；
   // 以前是 48 × 字号倍数，触区与内边距跟着放大，大字号下列表末尾多空出一截。
   double _returnHeight(BuildContext context) {
     final style = Theme.of(context).filledButtonTheme.style!;
-    final line = campusTextPainter(context, '今天', style: style.textStyle!.resolve(const {}), maxLines: 1);
-    final height = math.max(48.0, style.padding!.resolve(const {})!.vertical + line.height);
-    line.dispose();
-    return height;
+    final line = campusTextHeight(context, '今天', style: style.textStyle!.resolve(const {}));
+    return math.max(48.0, style.padding!.resolve(const {})!.vertical + line);
   }
 
   Widget _layout(BuildContext context, Widget date, Widget body, bool previewing) {
@@ -874,7 +869,7 @@ class _ClassNowState extends State<_ClassNow> {
       style: DefaultTextStyle.of(context).style.merge(TextStyle(color: soon ? palette.accentText : palette.onSurface)),
       duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : campusEnter,
       child: seconds
-          ? _SecondsCountdown(key: const ValueKey('class-now-remaining'), deadline: instant.add(Duration(seconds: left)), left: left, live: widget.now == null && LiveClock.liveOf(context), style: figure, unit: unit, strut: strut)
+          ? RepaintBoundary(child: _SecondsCountdown(key: const ValueKey('class-now-remaining'), deadline: instant.add(Duration(seconds: left)), left: left, live: widget.now == null && LiveClock.liveOf(context), style: figure, unit: unit, strut: strut))
           : Row(key: const ValueKey('class-now-remaining'), mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [
               for (final (text, number) in classDurationParts(moment.remainingMinutes))
                 number ? CampusRollingText(text, style: figure, strutStyle: strut, countsDown: true) : Text(text, style: unit),

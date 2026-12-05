@@ -215,6 +215,7 @@ class _NonogramPageState extends State<NonogramPage> with SingleTickerProviderSt
     }
     if (_stroke == null) return;
     final cell = layout.cellAt(event.localPosition, clamp: true)!;
+    if (cell == _focus) return;
     setState(() {
       _focus = cell;
       _extend(cell);

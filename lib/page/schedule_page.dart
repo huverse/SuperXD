@@ -76,8 +76,14 @@ class ScheduleSelection {
   );
 }
 
+// [人工决策-2026-12-05 14:02:06] 课表视图状态随当前会话代次暂存内存（见 AcademicHost）：同一账号会话内离开再进直接原位恢复，切换账号自动清空。
+class ScheduleViewMemory {
+  String? termKey;
+  ScheduleSelection? selection;
+}
+
 class SchedulePage extends StatefulWidget {
-  const SchedulePage({super.key, required this.gateway, this.reminders, this.openCalendar = openCalendarFile, this.social, this.onSync});
+  const SchedulePage({super.key, required this.gateway, this.reminders, this.openCalendar = openCalendarFile, this.social, this.onSync, this.memory});
   final CampusGateway gateway;
   // 「去同步」：回到今天页打开同步范围并预选这一学年（人工决策见 today_page.dart 的 TodaySyncRequest）；为空时只提示去今天页。
   final void Function(String? year)? onSync;
@@ -86,6 +92,7 @@ class SchedulePage extends StatefulWidget {
   // 为空时不显示课前提醒入口（测试与未接入提醒的环境）。
   final CampusReminders? reminders;
   final CalendarOpener openCalendar;
+  final ScheduleViewMemory? memory;
   @override
   State<SchedulePage> createState() => _SchedulePageState();
 }
@@ -115,10 +122,52 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
   void initState() {
     super.initState();
     _dayTransition.addStatusListener((status) { if (status == AnimationStatus.completed && mounted && _outgoingDay != null) setState(() => _outgoingDay = null); });
+    _hydrateWarm();
     _load();
   }
   @override
-  void dispose() { _pager?.dispose(); _dayCurve.dispose(); _dayTransition.dispose(); _stripScroll.dispose(); super.dispose(); }
+  void dispose() {
+    _remember();
+    _pager?.dispose();
+    _dayCurve.dispose();
+    _dayTransition.dispose();
+    _stripScroll.dispose();
+    super.dispose();
+  }
+
+  void _remember() {
+    final memory = widget.memory;
+    if (memory == null || _term == null) return;
+    memory.termKey = _term!.key;
+    memory.selection = _selection.copy(clearDetail: true);
+  }
+
+  void _hydrateWarm() {
+    final terms = widget.gateway.peekTerms();
+    if (terms == null || terms.isEmpty) return;
+    final savedTermKey = widget.memory?.termKey;
+    final term = (savedTermKey == null ? null : terms.where((item) => item.key == savedTermKey).firstOrNull) ?? terms.first;
+    final schedule = widget.gateway.peekSchedule(ScheduleScope.term(term));
+    final bells = widget.gateway.peekBells(term);
+    if (schedule == null || bells == null) return;
+    _terms = terms;
+    _term = term;
+    _courses = schedule.courses;
+    _knownSchedule = schedule.revisionId != null;
+    _start = schedule.termStartDate;
+    _bells = bells.periods;
+    final saved = widget.memory?.selection;
+    if (saved != null && savedTermKey == term.key) {
+      _selection = saved.copy(year: saved.year.isEmpty ? term.xn : saved.year, clearDetail: true);
+      _rebuildCalendar();
+      if (_selection.showRail && _selection.month == null) _selection = _drilled(_selection);
+    } else {
+      _selection = _selection.copy(year: term.xn, date: campusToday(), clearDrill: true, clearDetail: true);
+      _rebuildCalendar();
+      _selection = _drilled(_selection);
+    }
+    _loading = false;
+  }
 
   Future<void> _load() async {
     try {
@@ -134,29 +183,52 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
         return;
       }
       _terms = listed.data!;
-      await _loadTerm(_terms.first, date: campusToday());
+      final savedTermKey = widget.memory?.termKey;
+      final target = (savedTermKey == null ? null : _terms.where((item) => item.key == savedTermKey).firstOrNull) ?? _terms.first;
+      final saved = savedTermKey == target.key ? widget.memory?.selection : null;
+      await _loadTerm(target, date: saved?.date ?? campusToday(), restored: saved);
     } catch (error, stack) {
       campusLog('[Schedule] action=load errorType=${error.runtimeType}\n$stack');
       if (mounted) { setState(() => _loading = false); await _notice('读取本地课表失败'); }
     }
   }
 
-  Future<void> _loadTerm(TermRef term, {String? date}) async {
+  Future<void> _loadTerm(TermRef term, {String? date, ScheduleSelection? restored}) async {
     final request = ++_request;
-    setState(() { _refreshingCurrent = _term?.key == term.key; _loading = true; });
+    final hadHydrated = !_loading && _term?.key == term.key;
+    if (!hadHydrated) {
+      setState(() { _refreshingCurrent = _term?.key == term.key; _loading = true; });
+    }
     try {
       final full = await widget.gateway.readSchedule(ScheduleScope.term(term));
       final bells = await widget.gateway.readBells(term);
       if (!mounted || request != _request) return;
       if (!full.ok || full.data == null) { setState(() => _loading = false); await _notice(full.error?.message ?? '课表读取失败'); return; }
+      final sameData = hadHydrated &&
+          _knownSchedule == (full.data!.revisionId != null) &&
+          _start == full.data!.termStartDate &&
+          identical(_courses, full.data!.courses) &&
+          identical(_bells, bells.data?.periods);
+      if (sameData) {
+        _remember();
+        if (!bells.ok) await _notice(bells.error?.message ?? '作息读取失败');
+        return;
+      }
       _term = term;
       _courses = full.data!.courses;
       _knownSchedule = full.data!.revisionId != null;
       _start = full.data!.termStartDate;
       _bells = bells.data?.periods ?? [];
-      _selection = _selection.copy(year: term.xn, date: date ?? _selection.date, clearDrill: true, clearDetail: true);
-      _rebuildCalendar();
-      _selection = _drilled(_selection);
+      if (restored != null) {
+        _selection = restored.copy(year: restored.year.isEmpty ? term.xn : restored.year, date: date ?? restored.date, clearDetail: true);
+        _rebuildCalendar();
+        if (_selection.showRail && _selection.month == null) _selection = _drilled(_selection);
+      } else {
+        _selection = _selection.copy(year: term.xn, date: date ?? _selection.date, clearDrill: true, clearDetail: true);
+        _rebuildCalendar();
+        _selection = _drilled(_selection);
+      }
+      _remember();
       setState(() => _loading = false);
       if (!bells.ok) await _notice(bells.error?.message ?? '作息读取失败');
     } catch (error, stack) {
@@ -199,6 +271,7 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
       _dayTransition.forward(from: 0);
     }
     setState(() => _selection = _selection.copy(date: date, month: parseIsoDate(mondayOf(date)).month, week: week, clearDetail: true));
+    _remember();
     // 显式目标一次提交，绝不经过中间月份。手势页自身移动，不反向驱动controller。
     if (!fromSwipe) {
       if (_pager?.hasClients == true) {
@@ -214,6 +287,7 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
   void _selectRange(ScheduleRange range) {
     if (range == _selection.range) return;
     setState(() => _selection = _drilled(_selection.copy(range: range, inYearTerm: false, clearDetail: true, clearDrill: true)));
+    _remember();
   }
 
   // [人工决策-2026-10-19 17:55:48] 学期视图一打开就展开所看日期的月份、选中那一周，本周的周次卡写「本周」；天视图标题旁写第几周（用户选定，
@@ -260,16 +334,19 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
     final term = _term;
     if (term == null || _loading) return;
     final selection = _selection;
-    await Navigator.push<bool>(context, CampusPageRoute(builder: (context) => ScheduleEditorPage(
+    var editorChanged = false;
+    final popped = await Navigator.push<bool>(context, CampusPageRoute(builder: (context) => ScheduleEditorPage(
       gateway: widget.gateway, term: term, courseId: course == null ? null : courseKey(course), slot: slot,
       selectedWeek: _start == null ? null : weekIndex(_start!, _selection.date),
+      onChanged: () => editorChanged = true,
     )));
-    if (!mounted) return;
+    if (!mounted || (!editorChanged && popped != true)) return;
     await _loadTerm(term, date: selection.date);
     if (!mounted) return;
     final selectedDate = _selection.date;
     setState(() => _selection = selection.copy(date: selectedDate, clearDetail: true,
       clearDrill: selectedDate != selection.date || selection.week != null && selection.week! > _weekCount));
+    _remember();
     if (selectedDate != selection.date) await _notice('已切换到课表的有效日期');
   }
 

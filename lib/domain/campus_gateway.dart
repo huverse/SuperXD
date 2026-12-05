@@ -293,7 +293,7 @@ abstract interface class WarmCampusGateway {
   List<TermRef>? peekTerms();
   ScheduleView? peekSchedule(ScheduleScope scope);
   BellsView? peekBells(TermRef term);
-  GradesView? peekGrades(TermRef term);
+  ({GradesView view, String fetchedAt})? peekGrades(TermRef term);
   List<GradeTermOverview>? peekGradeYear(String year);
   (bool, SyncRecord?) peekLatestSyncRecord();
   Future<GatewayResult<SyncRecord?>> readLatestSyncRecord();
@@ -315,7 +315,7 @@ extension CampusGatewayWarm on CampusGateway {
     _ => null,
   };
 
-  GradesView? peekGrades(TermRef term) => switch (this) {
+  ({GradesView view, String fetchedAt})? peekGrades(TermRef term) => switch (this) {
     final WarmCampusGateway warm => warm.peekGrades(term),
     _ => null,
   };

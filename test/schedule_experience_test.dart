@@ -856,6 +856,41 @@ void main() {
     expect(settings.textSize, 1.25);
     await settings.close(); await dir.delete(recursive: true);
   });
+
+  // [人工决策-2026-12-05 14:02:06] 课表视图状态在同一会话内暂存内存，离开再进原位恢复；进入管理课程未改动直接返回不重新读库刷屏。
+  testWidgets('同一会话内离开再进课表页保留范围与日期，管理课程未改动返回不重复读课表', (tester) async {
+    final memory = ScheduleViewMemory();
+    final gateway = _CountingEveryDayGateway(start: _pastTermStart);
+    await tester.pumpWidget(app(SchedulePage(gateway: gateway, memory: memory)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('学期'));
+    await tester.pumpAndSettle();
+    expect(memory.selection?.range, ScheduleRange.term);
+
+    final readsBeforeManage = gateway.scheduleReads;
+    await tester.tap(find.byTooltip('管理课程'));
+    await tester.pumpAndSettle();
+    final editorReads = gateway.scheduleReads;
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(gateway.scheduleReads, editorReads, reason: '未修改课程直接返回不触发课表页重读');
+    expect(editorReads, greaterThan(readsBeforeManage));
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(app(SchedulePage(gateway: gateway, memory: memory)));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('月'), findsWidgets, reason: '再次进入仍停在学期视图');
+  });
+}
+
+class _CountingEveryDayGateway extends _EveryDayGateway {
+  _CountingEveryDayGateway({super.start});
+  int scheduleReads = 0;
+  @override
+  Future<GatewayResult<ScheduleView>> readSchedule(ScheduleScope scope) {
+    scheduleReads++;
+    return super.readSchedule(scope);
+  }
 }
 
 class _Gateway extends FixtureCampusGateway {

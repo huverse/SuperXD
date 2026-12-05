@@ -39,10 +39,9 @@ class ShellPage extends StatelessWidget {
       : _layout(context);
 
   Widget _layout(BuildContext context, {double? nativeHeight}) {
-    final media = MediaQuery.of(context);
-    final keyboard = media.viewInsets.bottom > 0;
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
     final barHeight = DragNavigationBar.heightOf(context) + 8;
-    final bottom = media.padding.bottom + 12;
+    final bottom = MediaQuery.paddingOf(context).bottom + 12;
     // 底栏上方都多留 12：回今天胶囊、列表末项同底栏之间的间隙（today_page.dart 10-05 的人工决策：可见间隙约 18dp）；
     // iOS 原来只留系统底栏的总高，胶囊几乎贴着底栏（10-27 真机截图约 6pt）。
     final reserved = keyboard ? 0.0 : (nativeHeight ?? barHeight + bottom) + 12;
@@ -76,9 +75,10 @@ class ShellPage extends StatelessWidget {
                 right: 0,
                 bottom: 0,
                 height: nativeHeight,
-                child: CampusToastAnchor(child: ListenableBuilder(
-                  listenable: Listenable.merge([social, notes]),
-                  builder: (context, _) => NativeTabBar(
+                child: CampusToastAnchor(child: _ShellBadges(
+                  social: social,
+                  notes: notes,
+                  builder: (context, unread, dot) => NativeTabBar(
                     selected: navigationShell.currentIndex,
                     tint: CampusPalette.of(context).primary,
                     items: [
@@ -87,9 +87,9 @@ class ShellPage extends StatelessWidget {
                           title: label,
                           icon: _DragNavigationBarState.icons[index],
                           selectedIcon: _DragNavigationBarState.selectedIcons[index],
-                          badge: index == 2 ? social?.unread ?? 0 : 0,
-                          dot: index == 3 && (notes?.unread ?? false),
-                          accessibilityValue: index == 2 && (social?.unread ?? 0) > 0 ? '${social!.unread} 条未读' : index == 3 && (notes?.unread ?? false) ? '有新的' : null,
+                          badge: index == 2 ? unread : 0,
+                          dot: index == 3 && dot,
+                          accessibilityValue: index == 2 && unread > 0 ? '$unread 条未读' : index == 3 && dot ? '有新的' : null,
                         ),
                     ],
                     onSelected: (index) => index != navigationShell.currentIndex ? navigationShell.goBranch(index) : _reselect(index),
@@ -99,29 +99,45 @@ class ShellPage extends StatelessWidget {
                   ),
                 )),
               ),
-            if (!keyboard && nativeHeight == null)
+            if (nativeHeight == null)
               Positioned(
                 left: 16,
                 right: 16,
                 bottom: bottom,
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 620),
-                    child: CampusToastAnchor(child: ListenableBuilder(
-                      listenable: Listenable.merge([social, notes]),
-                      builder: (context, _) => DragNavigationBar(
-                        selected: navigationShell.currentIndex,
-                        badges: [0, 0, social?.unread ?? 0, 0],
-                        dots: [false, false, false, notes?.unread ?? false],
-                        onSelected: (index) {
-                          if (index != navigationShell.currentIndex) {
-                            navigationShell.goBranch(index);
-                          }
-                        },
-                        // iOS 16–18 用的也是这条自绘底栏，照旧保留 iOS 的再点当前项；安卓不变。
-                        onReselected: campusIos ? _reselect : null,
+                child: Offstage(
+                  offstage: keyboard,
+                  child: TickerMode(
+                    enabled: !keyboard,
+                    child: IgnorePointer(
+                      ignoring: keyboard,
+                      child: ExcludeSemantics(
+                        excluding: keyboard,
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 620),
+                            child: CampusToastAnchor(
+                              enabled: !keyboard,
+                              child: _ShellBadges(
+                                social: social,
+                                notes: notes,
+                                builder: (context, unread, dot) => DragNavigationBar(
+                                  selected: navigationShell.currentIndex,
+                                  badges: [0, 0, unread, 0],
+                                  dots: [false, false, false, dot],
+                                  onSelected: (index) {
+                                    if (index != navigationShell.currentIndex) {
+                                      navigationShell.goBranch(index);
+                                    }
+                                  },
+                                  // iOS 16–18 用的也是这条自绘底栏，照旧保留 iOS 的再点当前项；安卓不变。
+                                  onReselected: campusIos ? _reselect : null,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
-                    )),
+                    ),
                   ),
                 ),
               ),
@@ -139,6 +155,66 @@ class ShellPage extends StatelessWidget {
 
 // iOS 系统底栏的总高（含底部安全区），由原生按系统排好的样子量好报上来；量到之前按 49 加底部安全区留位置。
 final _nativeBarHeight = ValueNotifier<double?>(null);
+
+// 只在私信未读数或开发者的话小圆点真的变了时重建底栏（忽略好友状态刷新、发送心跳等无关通知）。
+class _ShellBadges extends StatefulWidget {
+  const _ShellBadges({required this.social, required this.notes, required this.builder});
+  final SocialService? social;
+  final DeveloperNotes? notes;
+  final Widget Function(BuildContext context, int unread, bool dot) builder;
+
+  @override
+  State<_ShellBadges> createState() => _ShellBadgesState();
+}
+
+class _ShellBadgesState extends State<_ShellBadges> {
+  late int _unread = widget.social?.unread ?? 0;
+  late bool _dot = widget.notes?.unread ?? false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.social?.addListener(_check);
+    widget.notes?.addListener(_check);
+  }
+
+  @override
+  void didUpdateWidget(_ShellBadges oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.social != widget.social) {
+      oldWidget.social?.removeListener(_check);
+      widget.social?.addListener(_check);
+    }
+    if (oldWidget.notes != widget.notes) {
+      oldWidget.notes?.removeListener(_check);
+      widget.notes?.addListener(_check);
+    }
+    _unread = widget.social?.unread ?? 0;
+    _dot = widget.notes?.unread ?? false;
+  }
+
+  @override
+  void dispose() {
+    widget.social?.removeListener(_check);
+    widget.notes?.removeListener(_check);
+    super.dispose();
+  }
+
+  void _check() {
+    final unread = widget.social?.unread ?? 0;
+    final dot = widget.notes?.unread ?? false;
+    if (unread == _unread && dot == _dot) return;
+    if (mounted) {
+      setState(() {
+        _unread = unread;
+        _dot = dot;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _unread, _dot);
+}
 
 extension on ShellPage {
   // [人工决策-2026-10-27 00:45:04] 再点当前项（同 iOS 系统）：这一栏有推入的页面时回到这一栏首页，已在首页时滚回顶部（用户选定「同系统：直接切」）。

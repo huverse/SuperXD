@@ -142,9 +142,25 @@ class GalleryPreview extends StatefulWidget {
 
 class _GalleryPreviewState extends State<GalleryPreview> {
   late final _pages = PageController(initialPage: widget.initialIndex);
+  final _transform = TransformationController();
   late int _index = widget.initialIndex;
+  bool _zoomed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _transform.addListener(_onTransform);
+  }
+
+  void _onTransform() {
+    final zoomed = _transform.value.getMaxScaleOnAxis() > 1.01;
+    if (zoomed != _zoomed && mounted) setState(() => _zoomed = zoomed);
+  }
+
   @override
   void dispose() {
+    _transform.removeListener(_onTransform);
+    _transform.dispose();
     _pages.dispose();
     super.dispose();
   }
@@ -162,9 +178,14 @@ class _GalleryPreviewState extends State<GalleryPreview> {
     body: SafeArea(
       child: PageView.builder(
         controller: _pages,
+        physics: _zoomed ? const NeverScrollableScrollPhysics() : null,
         itemCount: widget.images.length,
-        onPageChanged: (index) => setState(() => _index = index),
+        onPageChanged: (index) {
+          _transform.value = Matrix4.identity();
+          setState(() => _index = index);
+        },
         itemBuilder: (context, index) => InteractiveViewer(
+          transformationController: index == _index ? _transform : null,
           minScale: 1,
           maxScale: 4,
           child: Center(

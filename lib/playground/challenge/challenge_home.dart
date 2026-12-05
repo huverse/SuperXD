@@ -74,8 +74,7 @@ class _ChallengeHomeState extends State<ChallengeHome> {
     }
     setState(() => _error = null);
     try {
-      final catalog = await widget.hub.catalog(_supported);
-      final points = await widget.hub.points();
+      final (catalog, points) = await (widget.hub.catalog(_supported), widget.hub.points()).wait;
       if (!mounted || load != _loads) return;
       setState(() {
         _catalog = catalog;

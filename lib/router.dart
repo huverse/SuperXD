@@ -193,10 +193,18 @@ GoRouter buildRouter({required AppSession session, required AppServices services
   );
   // 进了目录里登记的页面（从哪里进的都算，含侧栏、服务页与快捷入口）就记进侧栏的最近；没路由的设置页由侧栏打开时自己记。
   if (quickNav != null) {
+    Set<String>? cachedIds;
+    String? lastVisited;
+    for (final stream in [?unlocks?.changes, ?features?.changes]) {
+      unawaited(stream.forEach((_) => cachedIds = null));
+    }
     router.routerDelegate.addListener(() {
       if (router.routerDelegate.currentConfiguration.isEmpty) return;
       final location = router.state.matchedLocation;
-      if (quickEntries().any((entry) => entry.id == location)) quickNav.visit(location);
+      if (location == lastVisited) return;
+      lastVisited = location;
+      final ids = cachedIds ??= {for (final entry in quickEntries()) if (entry.id.startsWith('/')) entry.id};
+      if (ids.contains(location)) quickNav.visit(location);
     });
   }
   return router;

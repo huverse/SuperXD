@@ -25,12 +25,14 @@ class ScheduleEditorPage extends StatefulWidget {
     this.courseId,
     this.slot,
     this.selectedWeek,
+    this.onChanged,
   });
   final CampusGateway gateway;
   final TermRef term;
   final String? courseId;
   final CourseMeeting? slot;
   final int? selectedWeek;
+  final VoidCallback? onChanged;
   @override
   State<ScheduleEditorPage> createState() => _ScheduleEditorPageState();
 }
@@ -45,14 +47,30 @@ class _ScheduleEditorPageState extends State<ScheduleEditorPage> {
   @override
   void initState() {
     super.initState();
+    final warmView = widget.gateway.peekSchedule(ScheduleScope.term(widget.term));
+    final warmBells = widget.gateway.peekBells(widget.term);
+    if (warmView != null && warmBells != null) {
+      _view = warmView;
+      _bells = warmBells.periods;
+      _loading = false;
+    }
     _load(openCourse: true);
   }
 
+  void _markChanged() {
+    _changed = true;
+    widget.onChanged?.call();
+  }
+
   Future<void> _load({bool openCourse = false}) async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+    if (_view == null) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    } else if (_error != null) {
+      setState(() => _error = null);
+    }
     try {
       final result = await widget.gateway.readSchedule(
         ScheduleScope.term(widget.term),
@@ -100,7 +118,7 @@ class _ScheduleEditorPageState extends State<ScheduleEditorPage> {
       expectedRevisionId: expected,
     );
     if (!result.ok) return result.error?.message ?? '保存失败，未更改课表';
-    _changed = _changed || result.data!.id != expected;
+    if (result.data!.id != expected) _markChanged();
     await _load();
     return null;
   }
@@ -241,7 +259,7 @@ class _ScheduleEditorPageState extends State<ScheduleEditorPage> {
         setState(() => _error = result.error?.message ?? '删除失败');
         return;
       }
-      _changed = true;
+      _markChanged();
       await _load();
       if (!mounted) return;
       showCampusToast(
@@ -291,8 +309,10 @@ class _ScheduleEditorPageState extends State<ScheduleEditorPage> {
             ScheduleHistoryPage(gateway: widget.gateway, term: widget.term),
       ),
     );
-    if (changed == true) _changed = true;
-    if (mounted) await _load();
+    if (changed == true) {
+      _markChanged();
+      if (mounted) await _load();
+    }
   }
 
   // 整门课只有一位老师时写在课名下面一次，几位老师时写在各自的时段后面。

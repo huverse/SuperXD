@@ -43,6 +43,7 @@ class _ConversationPageState extends State<ConversationPage> {
   Set<String>? _known;
   int _loadVersion = 0;
   bool _preparing = false;
+  String? _renderedSignature;
 
   FriendMessaging get _social => widget.social;
   SocialFriend? get _friend => _social.friends.where((friend) => friend.deviceId == widget.friendId).firstOrNull;
@@ -61,17 +62,29 @@ class _ConversationPageState extends State<ConversationPage> {
     super.dispose();
   }
 
-  // 服务有变化（发送状态、新消息）时重读本会话；会话最多 200 条，读本机很快。看到的新消息即算已读。
+  // 服务有变化（发送状态、新消息）时重读本会话；别的会话或轮询心跳没有改动本会话时不重建页面。看到的新消息即算已读。
   Future<void> _reload() async {
     final version = ++_loadVersion;
     try {
       final messages = await _social.conversation(widget.friendId);
       if (!mounted || version != _loadVersion) return;
+      final friend = _friend;
+      final signature = [
+        friend?.displayName ?? '',
+        friend?.removed ?? false,
+        friend?.signPublicKey ?? '',
+        for (final message in messages) '${message.id}:${message.state.name}',
+      ].join('\u0000');
+      if (_messages != null && signature == _renderedSignature) {
+        if ((friend?.unread ?? 0) > 0) await _social.markRead(widget.friendId);
+        return;
+      }
+      _renderedSignature = signature;
       setState(() {
         _messages = messages;
         _known ??= {for (final message in messages) message.id};
       });
-      if ((_friend?.unread ?? 0) > 0) await _social.markRead(widget.friendId);
+      if ((friend?.unread ?? 0) > 0) await _social.markRead(widget.friendId);
     } catch (error, stack) {
       campusLog('[Conversation] action=load errorType=${error.runtimeType}\n$stack');
     }

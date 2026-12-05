@@ -26,7 +26,32 @@ class MediaImage extends StatefulWidget {
 }
 
 class _MediaImageState extends State<MediaImage> {
-  CampusHttp? _http;
+  static final _sharedHttp = CampusHttp('short_video_image');
+  static const _cacheMaxEntries = 12;
+  static const _cacheMaxBytes = 16 * 1024 * 1024;
+  static final _recentBytes = <Uri, Uint8List>{};
+  static int _recentTotalBytes = 0;
+
+  static Uint8List? _takeCached(Uri url) {
+    final cached = _recentBytes.remove(url);
+    if (cached != null) _recentBytes[url] = cached;
+    return cached;
+  }
+
+  static void _storeCached(Uri url, Uint8List bytes) {
+    if (bytes.length > _cacheMaxBytes ~/ 2) return;
+    final previous = _recentBytes.remove(url);
+    if (previous != null) _recentTotalBytes -= previous.length;
+    while (_recentBytes.isNotEmpty && (_recentBytes.length >= _cacheMaxEntries || _recentTotalBytes + bytes.length > _cacheMaxBytes)) {
+      final oldestKey = _recentBytes.keys.first;
+      final removed = _recentBytes.remove(oldestKey)!;
+      _recentTotalBytes -= removed.length;
+    }
+    _recentBytes[url] = bytes;
+    _recentTotalBytes += bytes.length;
+  }
+
+  CampusHttp? _ownedHttp;
   Completer<void>? _abort;
   bool _failed = false;
   ImageProvider? _image;
@@ -47,7 +72,8 @@ class _MediaImageState extends State<MediaImage> {
   void _release() {
     final abort = _abort;
     if (abort != null && !abort.isCompleted) abort.complete();
-    _http?.close();
+    _ownedHttp?.close();
+    _ownedHttp = null;
     _image?.evict().catchError((Object error, StackTrace stack) {
       campusLog(
         '[MediaImage] action=evict errorType=${error.runtimeType}\n$stack',
@@ -60,13 +86,30 @@ class _MediaImageState extends State<MediaImage> {
   Future<void> _load() async {
     final generation = ++_generation;
     _release();
-    final client = CampusHttp('short_video_image', client: widget.createClient?.call());
+    final injected = widget.createClient;
+    if (injected == null) {
+      final cached = _takeCached(widget.url);
+      if (cached != null) {
+        setState(() {
+          _failed = false;
+          _image = ResizeImage(
+            MemoryImage(cached),
+            width: widget.width,
+            allowUpscaling: false,
+          );
+        });
+        return;
+      }
+    }
+    final owned = injected == null ? null : CampusHttp('short_video_image', client: injected());
+    final client = owned ?? _sharedHttp;
     final abort = Completer<void>();
-    _http = client;
+    _ownedHttp = owned;
     _abort = abort;
     setState(() => _failed = false);
     try {
       final bytes = await _fetch(client, abort.future);
+      if (injected == null) _storeCached(widget.url, bytes);
       if (mounted && generation == _generation) {
         setState(
           () => _image = ResizeImage(
@@ -83,7 +126,8 @@ class _MediaImageState extends State<MediaImage> {
       if (mounted && generation == _generation) setState(() => _failed = true);
     } finally {
       if (!abort.isCompleted) abort.complete();
-      client.close();
+      owned?.close();
+      if (identical(_ownedHttp, owned)) _ownedHttp = null;
     }
   }
 
@@ -158,6 +202,7 @@ class _MediaImageState extends State<MediaImage> {
       : Image(
           image: _image!,
           fit: BoxFit.contain,
+          gaplessPlayback: true,
           errorBuilder: (_, error, stack) {
             campusLog(
               '[MediaImage] action=decode errorType=${error.runtimeType}\n$stack',

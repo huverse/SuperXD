@@ -261,20 +261,25 @@ class EduDistribution {
     final abort = Completer<void>();
     _abort[id] = abort;
     _received[id] = 0;
+    var lastReported = 0;
+    final minStep = item.size > 0 ? (item.size ~/ 100).clamp(4096, 65536) : 16384;
     _notify();
     try {
       final bytes = await source.download(
         item,
         cancel: abort.future,
         progress: (n) {
-          // 取消或超时后，底层仍可能送来进度；只接收当前这次下载的回调。
+          // 取消或超时后，底层仍可能送来进度；只接收当前这次下载的回调，且按百分之一或 64KB 节流避免每个 TCP 分片都刷界面。
           if (_owner._disposed ||
               abort.isCompleted ||
               !identical(_abort[id], abort)) {
             return;
           }
           _received[id] = n;
-          _notify();
+          if (n == 0 || n >= item.size || n - lastReported >= minStep) {
+            lastReported = n;
+            _notify();
+          }
         },
       );
       if (bytes.length != item.size ||

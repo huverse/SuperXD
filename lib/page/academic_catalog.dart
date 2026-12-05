@@ -8,8 +8,21 @@ import 'package:superxd/social/social_service.dart';
 import 'package:superxd/theme/campus_icons.dart';
 
 // 学业页面共用的接线（路由给）：当前账号的网关、代次核对与会话失效、回今天页同步、去登录，以及课前提醒与私信。
+// [人工决策-2026-12-05 14:02:06] 课表与成绩的视图状态（所看范围/日期/月周、学年/模式/筛选/排序）只随当前会话代次保存在内存里：
+// 同一会话内返回再进入首帧即原位还原，切换或退出账号时随新路由代次新建 AcademicHost 自动丢弃（不跨账号保留，见 [人工决策-2026-09-24 20:40:27]）。
 class AcademicHost {
-  const AcademicHost({required this.gateway, required this.isAccountCurrent, required this.onSessionExpired, required this.requestSync, required this.requestLogin, this.reminders, this.social});
+  AcademicHost({
+    required this.gateway,
+    required this.isAccountCurrent,
+    required this.onSessionExpired,
+    required this.requestSync,
+    required this.requestLogin,
+    this.reminders,
+    this.social,
+    ScheduleViewMemory? scheduleMemory,
+    GradesViewMemory? gradesMemory,
+  }) : scheduleMemory = scheduleMemory ?? ScheduleViewMemory(),
+       gradesMemory = gradesMemory ?? GradesViewMemory();
   final CampusGateway gateway;
   final bool Function() isAccountCurrent;
   final Future<void> Function() onSessionExpired;
@@ -18,6 +31,8 @@ class AcademicHost {
   final VoidCallback requestLogin;
   final CampusReminders? reminders;
   final SocialService? social;
+  final ScheduleViewMemory scheduleMemory;
+  final GradesViewMemory gradesMemory;
 }
 
 // 学业功能登记（[人工决策-2026-11-16 17:26:21] 学业功能注册表，用户选定架构推荐方案）：学业页的入口与路由都从这里生成（同百宝箱的 toolboxCatalog），
@@ -32,6 +47,6 @@ class AcademicFeature {
 }
 
 final academicFeatures = <AcademicFeature>[
-  AcademicFeature(id: 'schedule', title: '课表', icon: CampusIcons.todaySelected, builder: (context, host) => SchedulePage(gateway: host.gateway, reminders: host.reminders, social: host.social, onSync: host.requestSync)),
-  AcademicFeature(id: 'grades', title: '成绩', icon: CampusIcons.grades, builder: (context, host) => GradesPage(gateway: host.gateway, isAccountCurrent: host.isAccountCurrent, onLoginRequired: host.requestLogin)),
+  AcademicFeature(id: 'schedule', title: '课表', icon: CampusIcons.todaySelected, builder: (context, host) => SchedulePage(gateway: host.gateway, reminders: host.reminders, social: host.social, onSync: host.requestSync, memory: host.scheduleMemory)),
+  AcademicFeature(id: 'grades', title: '成绩', icon: CampusIcons.grades, builder: (context, host) => GradesPage(gateway: host.gateway, isAccountCurrent: host.isAccountCurrent, onLoginRequired: host.requestLogin, memory: host.gradesMemory)),
 ];

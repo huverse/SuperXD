@@ -358,6 +358,30 @@ void main() {
     expect(find.text('教务明确暂无成绩记录，不代表0分。'), findsNothing);
     expect(find.text('重新读取本地成绩'), findsOneWidget);
   });
+
+  // [人工决策-2026-12-05 14:02:06] 成绩页视图状态在同一会话内暂存内存，成绩列表用按需构建分组卡。
+  testWidgets('同一会话内离开再进成绩页保留筛选搜索与学期，列表走按需分组卡', (tester) async {
+    final memory = GradesViewMemory();
+    final gateway = _Gateway();
+    await tester.pumpWidget(app(GradesPage(gateway: gateway, memory: memory)));
+    await tester.pumpAndSettle();
+    expect(find.byType(CampusSliverCard), findsOneWidget);
+    await reveal(tester, find.widgetWithText(FilledButton, '筛选'));
+    await tester.tap(find.widgetWithText(FilledButton, '筛选'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: find.byType(CampusSheetPanel), matching: find.text('原始成绩')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '数学');
+    await tester.pumpAndSettle();
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(app(GradesPage(gateway: gateway, memory: memory)));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(FilledButton, '筛选 1'), findsOneWidget);
+    expect(tester.widget<TextField>(find.byType(TextField)).controller?.text, '数学');
+  });
 }
 
 class _Gateway implements CampusGateway {

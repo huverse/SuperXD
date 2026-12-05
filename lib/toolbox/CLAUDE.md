@@ -12,7 +12,7 @@
   - toolbox_models.dart：公共模型与接口：ToolboxException、ToolboxCancellation、ToolboxResource、ToolboxDownloadRequest、ToolboxDownload 及其状态机（origin 是发起工具的附加信息，下载管理原样存取），接口 ToolboxTransfer、ToolboxFilePublisher、ToolboxService（close 与 clearData）。
   - toolbox_store.dart：toolbox.db：downloads（下载记录）、consent（按来源与版本记录同意，清除工具数据时按工具 id 撤销）、resources（已装的按需资源）。旧版本的 toolbox_preferences、parse_history 属于短视频，由短视频库打开时搬走后删表。
   - toolbox_resource_manager.dart：重型按需资源的安装、校验（版本、sha256、字节数）与卸载；每个工具只留当前版本，卸载只删本工具的资源、不删用户已导出的文件。
-  - toolbox_image.dart：小网络图 ToolboxRemoteImage（学习通头像与课程封面、电影院海报）：每个模块共用一份 CampusHttp（随进程存在，跨图片复用连接）、同时最多取 concurrency 张（[人工决策] 在类上；测试注入的客户端仍是每次一份、用完关掉），视频打开或卡住缓冲时经 ToolboxImageGate 先等（最多 10 秒，播放优先，[人工决策] 在类上，电影院播放页 hold 与 release）；经共用内核取字节（整次 15 秒、上限 2MB、请求记录带模块名），逐跳只认公网 https、最多跳 5 次，按铺满边长 side 物理像素的方块解码（不按原图），取失败的从图片缓存拿掉、不自动重试；lib 里不许用 Flutter 自带的 Image.network、NetworkImage（test/project_structure_test.dart 守护）。
+  - toolbox_image.dart：小网络图 ToolboxRemoteImage（学习通头像与课程封面、电影院海报）：每个模块共用一份 CampusHttp（随进程存在，跨图片复用连接）、同时最多取 concurrency 张（[人工决策] 在类上；测试注入的客户端仍是每次一份、用完关掉），并在系统临时目录按模块保留有界磁盘缓存（clearDiskCache 在工具清除数据时清掉）；视频打开或卡住缓冲时经 ToolboxImageGate 先等（最多 10 秒，播放优先，[人工决策] 在类上，电影院播放页 hold 与 release）；经共用内核取字节（整次 15 秒、上限 2MB、请求记录带模块名），逐跳只认公网 https、最多跳 5 次，按铺满边长 side 物理像素的方块解码（不按原图），取失败的从图片缓存拿掉、不自动重试；lib 里不许用 Flutter 自带的 Image.network、NetworkImage（test/project_structure_test.dart 守护）。
   - toolbox_url.dart：toolboxPublicUrl 只接受公开的 http 或 https 地址（拒绝本机、内网、带凭据或非标准端口，anyPort 时不限端口（电影院的媒体地址），长度上限 8192；地址判定用 domain/campus_http.dart 的 campusPublicAddress）；shortVideoInput 从分享文案中提取唯一的作品链接。
 - life 生活根目录（子模块共用，子模块之间不互引）：
   - life_money.dart：金额换算 lifeCents（数或十进制文本按文本换成分、四舍五入，不经浮点）与 lifeYuan（分写成两位小数的元）。
@@ -39,8 +39,8 @@
   - short_video_controller.dart：短视频页状态：来源选择与启用、历史开关、解析与取消；从历史或下载任务重开时按原来源解析，不改写用户保存的来源选择。
   - short_video_page.dart：短视频页：首次使用来源前要用户同意；最近解析与下载入口可直达结果页；解析设置在底部弹层（[人工决策] 在文件内）。autoParse 打开好友分享的作品时直接开始解析，首次使用来源仍先征得本人同意。
   - media_result_page.dart：结果页：预览与逐项下载，下载按钮原地切换为进度、暂停继续，完成后变为打开；注入了 shareVideo 时可分享给好友（只发作品原链接与标题作者）。汇总「进行中」含排队项；视频那项下面写来源给的画质、大小、时长与分辨率（两条 [人工决策] 都在文件内）。
-  - media_preview.dart：视频预览 MediaPreview 与图集预览 GalleryPreview。
-  - media_image.dart：网络图片 MediaImage，加载失败后点按重试，不自动循环请求。
+  - media_preview.dart：视频预览 MediaPreview 与图集预览 GalleryPreview（双指放大时锁住横向翻页，不抢平移手势）。
+  - media_image.dart：网络图片 MediaImage（默认共用连接并带近期原文字节有界缓存，翻看图集不重复拉取），加载失败后点按重试，不自动循环请求。
   - parse_history_page.dart：解析历史全部页 ParseHistoryPage 与条目 ParseHistoryTile，可删除单条与清空。
 
 # 关键规则

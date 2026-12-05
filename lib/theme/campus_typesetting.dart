@@ -5,16 +5,26 @@ import 'package:flutter/rendering.dart';
 
 const _textMeasureCacheLimit = 256;
 final _singleLineMeasureCache = <Object, (double, double)>{};
+bool _listeningSystemFonts = false;
+
+void _ensureFontInvalidation() {
+  if (_listeningSystemFonts) return;
+  _listeningSystemFonts = true;
+  PaintingBinding.instance.systemFonts.addListener(_singleLineMeasureCache.clear);
+}
 
 (double, double) _measureSingleLine(BuildContext context, String text, {TextStyle? style, TextScaler? textScaler}) {
+  _ensureFontInvalidation();
   final defaults = DefaultTextStyle.of(context);
   var effective = defaults.style.merge(style);
   if (MediaQuery.boldTextOf(context)) effective = effective.merge(const TextStyle(fontWeight: FontWeight.bold));
   final direction = Directionality.of(context);
   final locale = Localizations.maybeLocaleOf(context);
   final scaler = textScaler ?? MediaQuery.textScalerOf(context);
+  final scaledFont = scaler.scale(effective.fontSize ?? 14);
+  final scaledUnit = scaler.scale(100);
   final heightBehavior = defaults.textHeightBehavior;
-  final key = (text, effective, direction, locale, scaler, heightBehavior);
+  final key = (text, effective, direction, locale, scaledFont, scaledUnit, heightBehavior);
   final cached = _singleLineMeasureCache.remove(key);
   if (cached != null) {
     _singleLineMeasureCache[key] = cached;
@@ -55,6 +65,9 @@ TextPainter campusTextPainter(BuildContext context, String text, {TextStyle? sty
 
 double campusTextWidth(BuildContext context, String text, {TextStyle? style, TextScaler? textScaler}) =>
     _measureSingleLine(context, text, style: style, textScaler: textScaler).$1;
+
+double campusTextHeight(BuildContext context, String text, {TextStyle? style, TextScaler? textScaler}) =>
+    _measureSingleLine(context, text, style: style, textScaler: textScaler).$2;
 
 // 小图标与一段文字的第一行垂直居中时，图标顶上要留的距离：按这段文字在当前字号、字体与粗体文本下的单行实际高度量，
 // 不写死行高倍数（以前写 14×字号×1.43，Maple、宋体与系统字体的行高各不相同，换了字体就对不齐）。

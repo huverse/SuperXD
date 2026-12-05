@@ -594,7 +594,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
   @override
   BellsView? peekBells(TermRef term) => _active?.accepting == true ? _active!.gateway.peekBells(term) : null;
   @override
-  GradesView? peekGrades(TermRef term) => _active?.accepting == true ? _active!.gateway.peekGrades(term) : null;
+  ({GradesView view, String fetchedAt})? peekGrades(TermRef term) => _active?.accepting == true ? _active!.gateway.peekGrades(term) : null;
   @override
   List<GradeTermOverview>? peekGradeYear(String year) => _active?.accepting == true ? _active!.gateway.peekGradeYear(year) : null;
   @override
