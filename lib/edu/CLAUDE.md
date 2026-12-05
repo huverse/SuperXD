@@ -4,19 +4,19 @@
 
 # 文件职责
 
-- script_adapter.dart：脚本实现 EduAdapter，会话快照、能力检查、错误映射与方法调用。
-- script_data.dart：脚本协议结果逐类校验，只接收明确空结果与有效数据，学期 id 对应本机键；成绩的 termId 用于归属核对，termName 用于展示。
+- script_adapter.dart：脚本实现 EduAdapter，会话快照、能力检查、错误映射、跨全来源 Cookie 与长 session 值的文案掩码及方法调用；跨主版本需重登时报 SESSION_EXPIRED（[人工决策] 在 requiresLogin 拦截处）。
+- script_data.dart：脚本协议结果逐类校验，只接收明确空结果与有效数据，学期 id 对应本机键，作息 dayPart 允许空串；成绩的 termId 用于归属核对，termName 用于展示。
 
-- script_runtime.dart：worker 复用但每方法新引擎、监督墙钟、取消与原生进程共享弃置计数；HTTP 在持有适配的 isolate 执行，同步能力在 worker 执行。
+- script_runtime.dart：worker 复用但每方法新引擎、监督墙钟、协作取消收尾宽限与原生终结器守护的名额回收；HTTP 在持有适配的 isolate 执行，同步能力在 worker 执行。
 - script_bootstrap.dart：脚本入口、能力检查与动态执行加固，宿主桥留在闭包内。
 
-- script_http.dart：脚本的受限 HTTP 出口、请求预算、取消、跨方法的多路径共用滑动窗口配额（多项命中同时记账）与按来源的 Cookie；请求记录由 CampusHttp 在持有适配的 isolate 发出。
-- script_host.dart：每方法的同步 HTML 句柄、编码、密码学及 session 能力，不直接联网。
+- script_http.dart：脚本的受限 HTTP 出口（$school 去基础路径、按路径段匹配，[人工决策] 在 matchesEduPathPrefix）、请求预算、取消、跨方法的多路径共用滑动窗口配额（多项命中同时记账）与按来源的 Cookie（引号内逗号不切分）；请求记录由 CampusHttp 在持有适配的 isolate 发出。
+- script_host.dart：每方法的同步 HTML 句柄、编码、密码学（RSA 模数限制 512–4096 位且指数不超过模数位长）及 session 能力，不直接联网。
 - edu_plugin_package.dart：ZIP 文件清单、路径、压缩方式、解压上限与 UTF-8 校验，读包后返回清单与脚本。
 
 - kingo_adapter.dart：内置青果实现 EduAdapter，转换协议结果、保管会话快照与青果学期语义，不增加请求或解析 isolate。
 - builtin_schools.dart：内置学校地址、名称、UA、查询配额与作息标题配置。
-- edu_adapters.dart：按账号绑定创建适配；缺失或版本不兼容时返回只允许本地恢复的不可用适配。 create 可接学校 id；已绑定账号按学校 id、适配 id 和版本匹配，未知学校不回退默认。
+- edu_adapters.dart：按账号绑定创建适配；缺失或版本不兼容时返回只允许本地恢复的不可用适配（经 knownSchools 保留本机存着的校名）。create 可接学校 id；已绑定账号按学校 id、适配 id 和版本匹配，未知学校不回退默认。
 
 - kingo_client.dart：HTTP 客户端 KingoClient。
   - 教务地址与请求参数来自 SchoolProfile，kingoBase 是兼容工具的默认入口。统一设置请求头，维护 cookie 罐（jar、pageSession）。
@@ -53,7 +53,7 @@
 
 # 关键规则
 
-- ScriptAdapter 经组合根注入的同意检查在交给脚本凭据或执行查询前生效，主版本变更仍要求重新登录。
+- ScriptAdapter 经组合根注入的同意检查在交给脚本凭据或执行查询前生效；主版本变更要求重新登录并报 SESSION_EXPIRED，供网关按记住账号自动重登一次。
 
 - 只有明确语义才算空：
   - 课表：只有明确的无课提示才视为空。权限、维护等错误不得生成空版本去覆盖本地课表。
@@ -77,7 +77,7 @@
 # 人工决策检索
 
 - 命令：grep -rn 人工决策- lib/edu
-- 本目录的标记位于课表空页判定、多教学班保留、成绩空缓存判定、数据查询配额四处。
+- 本目录的标记位于课表空页判定、多教学班保留、成绩空缓存判定、数据查询配额与脚本跨主版本按会话失效处理五处。
 
 - 脚本测试：edu_plugin_manifest_test.dart、edu_plugin_package_test.dart、edu_script_http_test.dart、edu_script_runtime_test.dart、edu_script_host_test.dart、edu_script_crypto_test.dart、edu_script_adapter_test.dart、edu_script_pacing_test.dart、edu_script_kingo_test.dart、edu_script_limits_test.dart、edu_script_data_test.dart。
 

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -45,6 +46,33 @@ void main() {
     } finally {
       engine.close();
     }
-    expect(FlutterQjs.liveNativeValueCells, initial, reason: '关闭后归还所有 C 桥单元');
+      expect(FlutterQjs.liveNativeValueCells, initial, reason: '关闭后归还所有 C 桥单元');
+  });
+
+  test('堆上限下宿主返回 Future 或抛 JSError 不读脏内存、关闭后不漏原生单元', () async {
+    final initial = FlutterQjs.liveNativeValueCells;
+    for (final kind in ['error', 'future']) {
+      final engine = FlutterQjs(memoryLimit: 512 * 1024, timeout: 2000);
+      final gate = Completer<int>();
+      engine.setGlobal('boomError', () => JSError('x' * 500000, 's' * 500000));
+      engine.setGlobal('boomFuture', () => gate.future);
+      try {
+        try {
+          engine.evaluate<dynamic>(
+            kind == 'error'
+                ? 'const a=[];let i=0;try{while(true)a.push(new Array(64).fill(i++));}catch(_){} a.pop(); boomError(); 0;'
+                : 'const a=[];let i=0;try{while(true)a.push(new Array(64).fill(i++));}catch(_){} a.pop(); for(let j=0;j<500;j++) boomFuture(); 0;',
+          );
+        } catch (_) {}
+      } finally {
+        engine.close();
+        if (!gate.isCompleted) gate.complete(1);
+      }
+      expect(
+        FlutterQjs.liveNativeValueCells,
+        initial,
+        reason: '$kind 在堆上限失败后必须归还全部 JSValue 单元',
+      );
+    }
   });
 }

@@ -324,6 +324,43 @@ void main() {
     expect(find.text('青果教务（Kingo）'), findsOneWidget);
   });
 
+  // 外部审查 2.2（12-04，核实见 build/superxd_verify/edu-plugin/review-ext-1204/VERIFY.md）：插件停用或删掉后，按它添加的自填学校原来被藏起来、
+  // 还占着 20 所的名额；现在列在「暂不可用」写原因、⋯ 里能删。
+  testWidgets('外部审查 2.2：本机插件停用或删掉后，按它添加的学校列在暂不可用、写原因，⋯ 里能删', (tester) async {
+    var developer = true;
+    final plugins = _plugins(developerMode: () => developer);
+    await tester.runAsync(plugins.load);
+    await tester.runAsync(() => plugins.install(_kingo(), 'kingo.sxdedu'));
+    final schools = await _schools(tester, plugins);
+    final added = await tester.runAsync(() => schools.addCustom('io.github.huverse.kingo', '本机测试学校', 'http://127.0.0.1:8765'));
+    expect(added!.ok, isTrue);
+    Future<void> pump() async {
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: SchoolPickerPage(schools: schools)));
+      await tester.pumpAndSettle();
+    }
+
+    developer = false;
+    plugins.developerModeChanged();
+    await pump();
+    expect(find.text('暂不可用'), findsOneWidget);
+    expect(findDotted('青果教务 JS · 开发者模式关着，已停用'), findsOneWidget);
+
+    developer = true;
+    plugins.developerModeChanged();
+    await tester.runAsync(() => plugins.remove('io.github.huverse.kingo'));
+    await pump();
+    expect(find.text('暂不可用'), findsOneWidget);
+    expect(findDotted('io.github.huverse.kingo · 插件已删除'), findsOneWidget, reason: '插件删掉了，写插件 id 与原因（不写需要新版应用）');
+    await tester.tap(find.byTooltip('更多'));
+    await tester.pumpAndSettle();
+    await _tap(tester, '删除');
+    await tester.tap(find.widgetWithText(FilledButton, '删除'));
+    await tester.pumpAndSettle();
+    expect(find.text('本机测试学校'), findsNothing);
+    expect(schools.schools.any((entry) => entry.profile.id == added.entry!.profile.id), isFalse);
+  });
+
   // 人工决策-2026-12-04 15:27:04：投稿入口只在开发者模式下，列表末尾一行，打开适配仓库的教程；页底「从文件安装」用文件图标。
   testWidgets('开发者模式下列表末尾「写一个插件」打开适配仓库的教程，打不开写出地址；关了开发者模式不显示', (tester) async {
     _tall(tester);

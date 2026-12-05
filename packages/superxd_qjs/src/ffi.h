@@ -136,4 +136,16 @@ extern "C"
   DLLEXPORT JSValue *jsNewPromiseCapability(JSContext *ctx, JSValue *resolving_funcs);
 
   DLLEXPORT void jsFree(JSContext *ctx, void *ptab);
+
+  DLLEXPORT void *jsCreateHostWorker(int64_t *outId);
+  DLLEXPORT void jsMarkHostWorkerExited(int64_t workerId);
+  DLLEXPORT void jsDisposeHostWorker(void *token);
+  DLLEXPORT void *jsDisposeHostWorkerFinalizerPtr();
+  DLLEXPORT void *jsAcquireHostSlot(int64_t *outId);
+  DLLEXPORT void jsArmHostSlotWorker(int64_t slotId, int64_t workerId);
+  DLLEXPORT void jsFinishHostSlotJob(int64_t slotId);
+  DLLEXPORT void jsAbandonHostSlot(int64_t slotId);
+  DLLEXPORT void jsReleaseHostSlot(void *token);
+  DLLEXPORT void *jsReleaseHostSlotFinalizerPtr();
+  DLLEXPORT void jsInterruptHostExecution();
 }

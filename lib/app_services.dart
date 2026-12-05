@@ -10,6 +10,7 @@ import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/application/quick_nav.dart';
 import 'package:superxd/application/edu_plugins.dart';
+import 'package:superxd/domain/edu_plugin.dart';
 import 'package:superxd/local/edu_plugin_store.dart';
 import 'package:superxd/local/edu_distribution_storage.dart';
 import 'package:superxd/device/edu_distribution_source.dart';
@@ -222,6 +223,11 @@ Future<EduSchools> openEduSchools(
 
 EduAdapters eduAdaptersOf(EduSchools schools, {DateTime? deadline}) => EduAdapters(
   schools: schools.profiles,
+  knownSchools: [
+    for (final entry in schools.schools) entry.profile,
+    for (final plugin in schools.plugins?.installed ?? const <InstalledEduPlugin>[])
+      for (final school in plugin.package.manifest.schools) school,
+  ],
   factories: {
     if (schools.plugins case final plugins?)
       for (final plugin in plugins.usable)

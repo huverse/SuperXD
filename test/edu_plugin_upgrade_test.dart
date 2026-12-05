@@ -91,7 +91,7 @@ void main() {
       await developer.setEnabled(true);
       expect((await accounts.syncTerms()).ok, true);
       await plugins.install(plugin('2.0.0'), 'test.sxdedu');
-      expect((await accounts.syncTerms()).error!.code, 'ADAPTER_UNAVAILABLE');
+      expect((await accounts.syncTerms()).error!.code, 'SESSION_EXPIRED');
       expect((await accounts.listTerms()).ok, true);
       expect(store.keyOf(accounts.activeIdentity!), key);
       expect((await store.bindingOf(identity))!.adapterVersion, '2.0.0');

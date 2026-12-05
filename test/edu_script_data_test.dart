@@ -113,4 +113,15 @@ void main() {
     expect(result.effective.empty, true);
     expect(result.effective.termLabel, '');
   });
+
+  test('作息 dayPart 允许空串（教务未写分段），显示名为空', () {
+    final bells = scriptBells({
+      'empty': false,
+      'periods': [
+        {'period': 1, 'dayPart': '', 'start': '12:00', 'end': '12:45'},
+      ],
+    });
+    expect(bells.periods.single.dayPart, '');
+    expect(bells.periods.single.dayPartCode, '');
+  });
 }

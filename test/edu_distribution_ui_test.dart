@@ -39,14 +39,17 @@ const _sso = 'https://sso.normal.example';
 
 Map<String, Object?> _manifestSchool(String id, String name, String origin) => {'id': id, 'name': name, 'aliases': <String>[], 'origin': origin, 'options': <String, String>{}};
 
-// 合成插件包：所选学校的教务地址全部路径，extra 为真时多连一个只限 /cas/ 的固定地址（新版本权限变多用）。
-Uint8List _package(String id, String version, {String name = '示例正方插件', String system = '正方教务', bool extra = false}) {
+// 合成插件包：所选学校的教务地址全部路径，extra 为真时多连一个只限 /cas/ 的固定地址（新版本权限变多用），tech 为真时多收录一所学校。
+Uint8List _package(String id, String version, {String name = '示例正方插件', String system = '正方教务', bool extra = false, bool tech = false}) {
   final manifest = sampleManifest()
     ..['id'] = id
     ..['version'] = version
     ..['name'] = name
     ..['systemName'] = system
-    ..['schools'] = [if (id == _zf) _manifestSchool('normal', '示例师范大学', 'https://jw.normal.example')]
+    ..['schools'] = [
+      if (id == _zf) _manifestSchool('normal', '示例师范大学', 'https://jw.normal.example'),
+      if (tech) _manifestSchool('tech', '示例理工大学', 'https://jw.tech.example'),
+    ]
     ..['maintainers'] = [{'name': '示例同学'}]
     ..['network'] = [
       {'origin': r'$school', 'pathPrefix': '/', 'methods': ['GET', 'POST'], 'purposes': ['auth', 'query']},
@@ -88,11 +91,14 @@ Map<String, Object?> _catalog(int version, {List<Map<String, Object?>> plugins =
 };
 
 // 目录来源替身：refresh 给当前这份目录，download 先报一半进度；给了 gate 就等它放行或取消（取消照编排的口径报「下载已取消」）。
+// downloads 记每次下载的文件（数有没有多下一遍），fail 为真时下载失败（后台自动更新没下成）。
 class _Source implements EduDistributionSource {
   _Source(this.catalog);
   Map<String, Object?> catalog;
   final files = <String, Uint8List>{};
+  final downloads = <String>[];
   Completer<void>? gate;
+  var fail = false;
 
   @override
   Future<EduCatalogCopy> verify(Uint8List envelope) async => EduCatalogCopy(EduCatalog.decode(envelope), envelope);
@@ -102,6 +108,8 @@ class _Source implements EduDistributionSource {
 
   @override
   Future<Uint8List> download(EduCatalogPlugin plugin, {required Future<void> cancel, required void Function(int) progress}) async {
+    downloads.add(plugin.file);
+    if (fail) throw const EduPluginInvalid('包', '合成下载失败');
     final bytes = files[plugin.file]!;
     var cancelled = false;
     unawaited(cancel.then((_) => cancelled = true));
@@ -602,6 +610,135 @@ void main() {
     await _tap(tester, '同意并更新');
     expect(agreed, isTrue);
     expect(harness.plugins.byId(_zf)!.package.manifest.version.toString(), '1.4.0');
+  });
+
+  // 外部审查 1.1（12-04，核实见 build/superxd_verify/edu-plugin/review-ext-1204/VERIFY.md）：装着旧版、新版才收录这所学校又多要权限时，
+  // 新版成了待同意的候选；原来点了只是再下一遍、静默留在「需要下载」。
+  testWidgets('外部审查 1.1：新版才收录又多要权限的学校，点了直接看授权说明、不先多下一遍；不同意再点照样问，同意后换上新版并选中', (tester) async {
+    _tall(tester);
+    final zf140 = _package(_zf, '1.4.0', extra: true, tech: true);
+    final source = _pickerSource()..files[_file(_zf, '1.4.0')] = zf140;
+    final harness = _Harness(source);
+    await harness.open(tester);
+    await harness.installAgreed(tester, _zf);
+    await harness.publish(tester, _catalog(2, plugins: [_entry(_zf, zf140, '1.4.0')], schools: [
+      _school(_normal, '示例师范大学', _zf, 'https://jw.normal.example'),
+      _school('$_zf:tech', '示例理工大学', _zf, 'https://jw.tech.example'),
+    ]));
+    expect(harness.distribution.pending(_zf), EduUpdatePending.consent, reason: '后台已下好、记成候选');
+    final before = source.downloads.length;
+    EduSchoolEntry? picked;
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: Builder(builder: (context) => Scaffold(body: Center(child: TextButton(onPressed: () async => picked = await pickSchool(context, harness.schools), child: const Text('打开')))))));
+    await _tap(tester, '打开');
+    expect(find.text('需要下载'), findsOneWidget);
+
+    await _tap(tester, '示例理工大学');
+    expect(find.text('授权说明'), findsOneWidget);
+    expect(find.text('新版本要多连 1 个地址。'), findsOneWidget);
+    expect(source.downloads, hasLength(before), reason: '已有和目录一致的候选，不先下一遍');
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.byType(SchoolPickerPage), findsOneWidget, reason: '不同意留在本页');
+
+    await _tap(tester, '示例理工大学');
+    expect(find.text('授权说明'), findsOneWidget, reason: '再点照样问，不静默');
+    await _tap(tester, '同意并更新');
+    expect(picked?.profile.id, '$_zf:tech');
+    expect(harness.plugins.byId(_zf)!.package.manifest.version.toString(), '1.4.0');
+    expect(source.downloads, hasLength(before + 1), reason: '只在同意后下载一次');
+  });
+
+  // 整合时 Gemini 审查指出：主版本更新在后台也记成候选（不自动换），没多要权限的候选不该当成待同意的。
+  testWidgets('外部审查 1.1：已同意的插件出了没多要权限的新主版本、又新收录这所学校，点了直接换上并选中、不弹授权说明', (tester) async {
+    _tall(tester);
+    final zf200 = _package(_zf, '2.0.0', tech: true);
+    final source = _pickerSource()..files[_file(_zf, '2.0.0')] = zf200;
+    final harness = _Harness(source);
+    await harness.open(tester);
+    await harness.installAgreed(tester, _zf);
+    await harness.publish(tester, _catalog(2, plugins: [_entry(_zf, zf200, '2.0.0')], schools: [
+      _school(_normal, '示例师范大学', _zf, 'https://jw.normal.example'),
+      _school('$_zf:tech', '示例理工大学', _zf, 'https://jw.tech.example'),
+    ]));
+    expect(harness.distribution.pending(_zf), EduUpdatePending.update, reason: '主版本不自动换');
+    EduSchoolEntry? picked;
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: Builder(builder: (context) => Scaffold(body: Center(child: TextButton(onPressed: () async => picked = await pickSchool(context, harness.schools), child: const Text('打开')))))));
+    await _tap(tester, '打开');
+    await _tap(tester, '示例理工大学');
+    expect(find.text('授权说明'), findsNothing, reason: '没多要权限、旧版同意过');
+    expect(picked?.profile.id, '$_zf:tech');
+    expect(harness.plugins.byId(_zf)!.package.manifest.version.toString(), '2.0.0');
+  });
+
+  testWidgets('外部审查 1.1：后台没下成时，点了先下载，下好成了候选就弹授权说明，同意后换上并选中', (tester) async {
+    _tall(tester);
+    final zf140 = _package(_zf, '1.4.0', extra: true, tech: true);
+    final source = _pickerSource()..files[_file(_zf, '1.4.0')] = zf140;
+    final harness = _Harness(source);
+    await harness.open(tester);
+    await harness.installAgreed(tester, _zf);
+    source.fail = true;
+    await harness.publish(tester, _catalog(2, plugins: [_entry(_zf, zf140, '1.4.0')], schools: [
+      _school(_normal, '示例师范大学', _zf, 'https://jw.normal.example'),
+      _school('$_zf:tech', '示例理工大学', _zf, 'https://jw.tech.example'),
+    ]));
+    source.fail = false;
+    expect(harness.distribution.pending(_zf), isNull, reason: '后台没下成，还没有候选');
+    EduSchoolEntry? picked;
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: Builder(builder: (context) => Scaffold(body: Center(child: TextButton(onPressed: () async => picked = await pickSchool(context, harness.schools), child: const Text('打开')))))));
+    await _tap(tester, '打开');
+    await _tap(tester, '示例理工大学');
+    expect(find.text('授权说明'), findsOneWidget, reason: '下好成了候选，接着问');
+    await _tap(tester, '同意并更新');
+    expect(picked?.profile.id, '$_zf:tech');
+    expect(harness.plugins.byId(_zf)!.package.manifest.version.toString(), '1.4.0');
+  });
+
+  // 外部审查 2.3：装好没同意、期间出了新版，候选的「新增」是对空同意集算的；原来按更新写，漏了首次告知、还写继续用没同意过的旧版。
+  testWidgets('外部审查 2.3：已装的版本没同意过时，新版本的授权说明按第一次用写（学号和密码交给插件），不写继续用旧版、不标新增', (tester) async {
+    _tall(tester);
+    final source = _Source(_catalog(1, plugins: [_entry(_zf, _zf130, '1.3.0')]))
+      ..files[_file(_zf, '1.3.0')] = _zf130
+      ..files[_file(_zf, '1.3.1')] = _zf131;
+    final harness = _Harness(source);
+    await harness.open(tester);
+    await tester.runAsync(() => harness.distribution.install(_zf));
+    await harness.publish(tester, _catalog(2, plugins: [_entry(_zf, _zf131, '1.3.1')]));
+    expect(harness.distribution.pending(_zf), EduUpdatePending.consent);
+
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: EduPluginsPage(plugins: harness.plugins)));
+    await tester.pumpAndSettle();
+    await _tap(tester, '更新');
+    expect(find.text('登录时，学号和密码会交给这个插件，由它发到下面的地址。'), findsOneWidget);
+    expect(find.textContaining('新版本要'), findsNothing);
+    expect(find.textContaining('不同意就继续用'), findsNothing, reason: '1.3.0 没同意过，谈不上继续用');
+    expect(find.text('新增'), findsNothing, reason: '第一次用，全部都是要同意的，不逐条标新增');
+    await _tap(tester, '同意并更新');
+    expect(find.text('已更新到 1.3.1'), findsOneWidget);
+    expect(harness.plugins.consented(harness.plugins.byId(_zf)!), isTrue);
+  });
+
+  testWidgets('外部审查 2.3：主版本更新又多要权限、后台已下好候选时，点更新直接看授权说明，只在同意后下载一次', (tester) async {
+    _tall(tester);
+    final zf200 = _package(_zf, '2.0.0', extra: true);
+    final source = _Source(_catalog(1, plugins: [_entry(_zf, _zf130, '1.3.0')]))
+      ..files[_file(_zf, '1.3.0')] = _zf130
+      ..files[_file(_zf, '2.0.0')] = zf200;
+    final harness = _Harness(source);
+    await harness.open(tester);
+    await harness.installAgreed(tester, _zf);
+    await harness.publish(tester, _catalog(2, plugins: [_entry(_zf, zf200, '2.0.0')]));
+    expect(harness.distribution.pending(_zf), EduUpdatePending.update);
+    final before = source.downloads.length;
+
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: EduPluginsPage(plugins: harness.plugins)));
+    await tester.pumpAndSettle();
+    await _tap(tester, '更新');
+    expect(find.text('新版本要多连 1 个地址。'), findsOneWidget);
+    expect(source.downloads, hasLength(before), reason: '已有同一摘要的候选，不先下一遍');
+    await _tap(tester, '同意并更新');
+    expect(find.text('已更新到 2.0.0，需要重新登录'), findsOneWidget);
+    expect(source.downloads, hasLength(before + 1));
   });
 
   // 新页面在 360dp 大字号、宋体加粗体文本与 411dp 标准下不裁字、不剩一行标点、不留孤字（口径同 text_layout_test.dart）。

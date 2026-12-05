@@ -7,6 +7,7 @@ import 'package:html/parser.dart' as html;
 import 'package:pointycastle/export.dart' as cipher;
 import 'package:pointycastle/asn1.dart';
 
+import 'package:superxd/domain/edu_adapter.dart';
 import 'package:superxd/edu/script_http.dart';
 
 // 每方法一份；节点句柄、session 工作副本随 runtime 一起销毁。
@@ -243,33 +244,48 @@ class ScriptHost {
   String _rsa(Object? value, Uint8List data) {
     if (value is! Map) scriptInvalidCall();
     final BigInt modulus, exponent;
-    if (value.keys.toSet().containsAll({'modulusHex', 'exponentHex'}) &&
-        value.length == 2) {
-      modulus = BigInt.parse(_string(value['modulusHex']), radix: 16);
-      exponent = BigInt.parse(_string(value['exponentHex']), radix: 16);
-    } else if (value.length == 1 && value['publicKeyPem'] is String) {
-      final pem = value['publicKeyPem'] as String;
-      final encoded = pem.replaceAll(RegExp(r'-----[^-]+-----|\s'), '');
-      var sequence =
-          ASN1Parser(base64Decode(encoded)).nextObject() as ASN1Sequence;
-      if (sequence.elements!.first is! ASN1Integer) {
-        final bits = sequence.elements![1] as ASN1BitString;
-        sequence =
-            ASN1Parser(Uint8List.fromList(bits.stringValues!)).nextObject()
-                as ASN1Sequence;
+    try {
+      if (value.keys.toSet().containsAll({'modulusHex', 'exponentHex'}) &&
+          value.length == 2) {
+        modulus = BigInt.parse(_string(value['modulusHex']), radix: 16);
+        exponent = BigInt.parse(_string(value['exponentHex']), radix: 16);
+      } else if (value.length == 1 && value['publicKeyPem'] is String) {
+        final pem = value['publicKeyPem'] as String;
+        final encoded = pem.replaceAll(RegExp(r'-----[^-]+-----|\s'), '');
+        var sequence =
+            ASN1Parser(base64Decode(encoded)).nextObject() as ASN1Sequence;
+        if (sequence.elements!.first is! ASN1Integer) {
+          final bits = sequence.elements![1] as ASN1BitString;
+          sequence =
+              ASN1Parser(Uint8List.fromList(bits.stringValues!)).nextObject()
+                  as ASN1Sequence;
+        }
+        modulus = (sequence.elements![0] as ASN1Integer).integer!;
+        exponent = (sequence.elements![1] as ASN1Integer).integer!;
+      } else {
+        scriptInvalidCall();
       }
-      modulus = (sequence.elements![0] as ASN1Integer).integer!;
-      exponent = (sequence.elements![1] as ASN1Integer).integer!;
-    } else {
+      if (modulus <= BigInt.zero ||
+          modulus.isEven ||
+          modulus.bitLength < 512 ||
+          modulus.bitLength > 4096 ||
+          exponent <= BigInt.one ||
+          exponent.isEven ||
+          exponent.bitLength > modulus.bitLength) {
+        scriptInvalidCall();
+      }
+      final engine = cipher.PKCS1Encoding(cipher.RSAEngine())
+        ..init(
+          true,
+          cipher.PublicKeyParameter<cipher.RSAPublicKey>(
+            cipher.RSAPublicKey(modulus, exponent),
+          ),
+        );
+      return base64Encode(engine.process(data));
+    } on EduAdapterException {
+      rethrow;
+    } catch (_) {
       scriptInvalidCall();
     }
-    final engine = cipher.PKCS1Encoding(cipher.RSAEngine())
-      ..init(
-        true,
-        cipher.PublicKeyParameter<cipher.RSAPublicKey>(
-          cipher.RSAPublicKey(modulus, exponent),
-        ),
-      );
-    return base64Encode(engine.process(data));
   }
 }

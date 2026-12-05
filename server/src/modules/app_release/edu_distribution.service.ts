@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { BigIntStats } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { HttpStatus, Injectable } from '@nestjs/common';
@@ -26,9 +27,39 @@ export class EduDistributionService {
     if (retryAfter !== null) throw new RelayError(RelayCode.rateLimited, HttpStatus.TOO_MANY_REQUESTS, '请求过于频繁', { retryAfter });
   }
 
-  async catalog(ip: string, response: Response): Promise<void> {
+  private matchesEtag(known: string | undefined, etag: string): boolean {
+    if (known === undefined) return false;
+    return known.split(',').some((item) => item.trim().replace(/^W\//, '') === etag);
+  }
+
+  private identityOf(info: BigIntStats): string {
+    return [info.dev, info.ino, info.ctimeNs, info.mtimeNs, info.size].join('/');
+  }
+
+  async catalog(ip: string, known: string | undefined, response: Response): Promise<void> {
+    const filePath = join(env().releasesDir, 'edu/catalog.json');
+    if (known !== undefined && this.cache !== undefined) {
+      const info = await stat(filePath, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') {
+          this.cache = undefined;
+          return null;
+        }
+        throw error;
+      });
+      if (
+        info !== null &&
+        info.isFile() &&
+        info.size <= limits.eduCatalogFileMaxBytes &&
+        this.cache.identity === this.identityOf(info) &&
+        this.matchesEtag(known, this.cache.etag)
+      ) {
+        response.setHeader('ETag', this.cache.etag);
+        response.status(HttpStatus.NOT_MODIFIED).end();
+        return;
+      }
+    }
     await this.checkRate(ip, 'edu_catalog', limits.eduCatalogPerHour);
-    const handle = await open(join(env().releasesDir, 'edu/catalog.json'), 'r').catch((error: NodeJS.ErrnoException) => {
+    const handle = await open(filePath, 'r').catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') throw missingFile();
       throw error;
     });
@@ -36,7 +67,7 @@ export class EduDistributionService {
       // 发布端用 rename 替换。用同一个打开文件核对元数据、读取内容，ETag 始终对应这一份字节。
       const info = await handle.stat({ bigint: true });
       if (!info.isFile() || info.size > limits.eduCatalogFileMaxBytes) throw new Error('教务目录文件大小不合格');
-      const identity = [info.dev, info.ino, info.ctimeNs, info.size].join('/');
+      const identity = this.identityOf(info);
       let entry = this.cache;
       if (entry?.identity !== identity) {
         const bytes = await handle.readFile();
@@ -49,6 +80,10 @@ export class EduDistributionService {
         this.cache = entry;
       }
       response.setHeader('ETag', entry.etag);
+      if (this.matchesEtag(known, entry.etag)) {
+        response.status(HttpStatus.NOT_MODIFIED).end();
+        return;
+      }
       response.type('application/json').send(entry.bytes);
     } finally {
       await handle.close();

@@ -121,9 +121,13 @@ class KingoClient {
     String currentXq = '';
     if (data != null && '$status' == '200' && data['result'] != null) {
       var location = '${data['result']}';
-      if (!location.startsWith('http')) location = '$base${location.startsWith('/') ? '' : '/'}$location';
-      await _get(location.replaceFirst(base, ''), referer: '/cas/login.action');
-      final info = await _get('/frame/home/js/SetMainInfo.jsp', referer: location.replaceFirst(base, ''));
+      if (!location.startsWith('http')) {
+        location = location.startsWith('/')
+            ? '${Uri.parse(base).origin}$location'
+            : '$base/$location';
+      }
+      await _get(location, referer: '/cas/login.action');
+      final info = await _get('/frame/home/js/SetMainInfo.jsp', referer: location);
       final profile = _profileOf(info.body);
       loginId = profile.loginId;
       userCode = profile.userCode;

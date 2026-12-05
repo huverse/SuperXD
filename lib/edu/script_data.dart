@@ -362,6 +362,7 @@ EduBells scriptBells(Object? value) {
       'morning' => '上午',
       'afternoon' => '下午',
       'evening' => '晚上',
+      '' => '',
       _ => null,
     };
     if (name == null || !used.add(period)) invalidScriptData('periods');

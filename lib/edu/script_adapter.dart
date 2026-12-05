@@ -142,11 +142,12 @@ class ScriptAdapter implements EduAdapter {
       }
       throw const EduAdapterException(EduFailure.consentRequired, '请先确认教务插件的授权说明');
     }
+    // [人工决策-2026-12-04 19:57:41] 跨主版本升级或回滚按会话失效处理：记住账号的自动重登一次，未记住或重登失败转登录页。
     if (requiresLogin &&
         method != 'login' &&
         method != 'refreshCaptcha' &&
         method != 'check') {
-      throw const EduAdapterException(EduFailure.unavailable, '插件主版本已升级，请重新登录');
+      throw const EduAdapterException(EduFailure.sessionExpired, '教务插件已更新，请重新登录');
     }
     final epoch = _epoch;
     var wall = const Duration(seconds: 60);
@@ -187,7 +188,12 @@ class ScriptAdapter implements EduAdapter {
                   supplied.runes.length <= 60 &&
                   !supplied.contains(RegExp(r'[\r\n]|https?://|<[^>]+>')) &&
                   ![
-                    ..._cookies.values(Uri.parse(school.origin).origin).values,
+                    ..._cookies.allValues,
+                    for (final value in [
+                      ..._session.values,
+                      ...run.session.values,
+                    ])
+                      if (value.runes.length >= 8) value,
                     input['password'] as String? ?? '',
                   ].any(
                     (secret) => secret.isNotEmpty && supplied.contains(secret),

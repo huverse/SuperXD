@@ -11,12 +11,18 @@ import 'package:superxd/edu/edu_plugin_package.dart';
 import 'edu_plugin_manifest_test.dart' show sampleManifest;
 
 List<int> packageBytes({
+  Map<String, Object?>? manifest,
   String script = 'defineAdapter({});',
   String scriptName = 'index.js',
   List<ArchiveFile> extra = const [],
 }) {
   final archive = Archive()
-    ..add(ArchiveFile.string('manifest.json', jsonEncode(sampleManifest())))
+    ..add(
+      ArchiveFile.string(
+        'manifest.json',
+        jsonEncode(manifest ?? sampleManifest()),
+      ),
+    )
     ..add(ArchiveFile.string(scriptName, script));
   for (final file in extra) {
     archive.add(file);
