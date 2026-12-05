@@ -28,16 +28,18 @@ class PlaygroundStore extends ChangeNotifier {
   PlaygroundStore.inSupportDirectory() : _locate = (() async => File(path.join((await getApplicationSupportDirectory()).path, 'playground', 'playground.json')));
 
   // 测试用：只在内存里。
-  PlaygroundStore.memory() : _locate = null;
+  PlaygroundStore.memory() : _locate = null, _isReady = true;
 
   final Future<File> Function()? _locate;
   File? _file;
+  bool _isReady = false;
+  bool get isReady => _isReady;
   final _best = <String, Map<PuzzleTier, PlaygroundBest>>{};
   final _tiers = <String, PuzzleTier>{};
   final _recent = <String>[];
   ({String runId, String text})? _notes;
   final _saveLock = Lock();
-  late final Future<void> ready = _load();
+  late final Future<void> ready = _isReady ? SynchronousFuture<void>(null) : _load();
 
   static const playgroundRecentLimit = 6;
   static const playgroundNotesLimit = 2000;
@@ -87,6 +89,8 @@ class PlaygroundStore extends ChangeNotifier {
       if (json['notes'] case {'runId': final String runId, 'text': final String text}) _notes = (runId: runId, text: text.length > playgroundNotesLimit ? text.substring(0, playgroundNotesLimit) : text);
     } catch (error, stack) {
       campusLog('[Playground] action=records_read errorType=${error.runtimeType}\n$stack');
+    } finally {
+      _isReady = true;
     }
   }
 

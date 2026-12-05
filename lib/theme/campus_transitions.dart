@@ -133,25 +133,53 @@ class _CampusPageSlide extends StatefulWidget {
 class _CampusPageSlideState extends State<_CampusPageSlide> {
   late CurvedAnimation _enter = _curved(widget.animation);
   late CurvedAnimation _leave = _curved(widget.secondaryAnimation);
+  VoidCallback? _releaseInteraction;
 
   static CurvedAnimation _curved(Animation<double> parent) =>
       CurvedAnimation(parent: parent, curve: campusSpringCurve, reverseCurve: campusSpringCurve.flipped);
+
+  void _syncInteraction([AnimationStatus? _]) {
+    final moving = widget.animation.isAnimating || widget.secondaryAnimation.isAnimating;
+    if (moving) {
+      _releaseInteraction ??= campusInteractionActive.acquire();
+    } else {
+      _releaseInteraction?.call();
+      _releaseInteraction = null;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.animation.addStatusListener(_syncInteraction);
+    widget.secondaryAnimation.addStatusListener(_syncInteraction);
+    _syncInteraction();
+  }
 
   @override
   void didUpdateWidget(_CampusPageSlide oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.animation != widget.animation) {
+      oldWidget.animation.removeStatusListener(_syncInteraction);
+      widget.animation.addStatusListener(_syncInteraction);
       _enter.dispose();
       _enter = _curved(widget.animation);
     }
     if (oldWidget.secondaryAnimation != widget.secondaryAnimation) {
+      oldWidget.secondaryAnimation.removeStatusListener(_syncInteraction);
+      widget.secondaryAnimation.addStatusListener(_syncInteraction);
       _leave.dispose();
       _leave = _curved(widget.secondaryAnimation);
     }
+    _syncInteraction();
   }
 
   @override
   void dispose() {
+    widget.animation.removeStatusListener(_syncInteraction);
+    widget.secondaryAnimation.removeStatusListener(_syncInteraction);
+    _releaseInteraction?.call();
+    _releaseInteraction = null;
     _enter.dispose();
     _leave.dispose();
     super.dispose();
@@ -163,7 +191,7 @@ class _CampusPageSlideState extends State<_CampusPageSlide> {
       position: (following ? widget.secondaryAnimation : _leave).drive(Tween(begin: Offset.zero, end: Offset(-direction, 0))),
       child: SlideTransition(
         position: (following ? widget.animation : _enter).drive(Tween(begin: Offset(direction, 0), end: Offset.zero)),
-        child: widget.child,
+        child: RepaintBoundary(child: widget.child),
       ),
     );
   }
@@ -378,7 +406,7 @@ class _IosPageSlideState extends State<_IosPageSlide> {
       child: Stack(fit: StackFit.expand, children: [
         SlideTransition(
           position: enter.drive(Tween(begin: Offset(direction, 0), end: Offset.zero)),
-          child: CustomPaint(painter: _IosEdgeShadow(enter, direction), child: widget.child),
+          child: CustomPaint(painter: _IosEdgeShadow(enter, direction), child: RepaintBoundary(child: widget.child)),
         ),
         Positioned.fill(
           child: IgnorePointer(

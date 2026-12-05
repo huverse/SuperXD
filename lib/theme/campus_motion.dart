@@ -48,22 +48,67 @@ class CampusFirstFrameVsync implements TickerProvider {
 class _FirstFrameClock {
   _FirstFrameClock(this.onTick);
   final TickerCallback onTick;
-  final _sinceFirst = Stopwatch();
+  final _betweenTicks = Stopwatch();
+  Duration _lastElapsed = Duration.zero;
   Duration _skipped = Duration.zero;
   static const _frame = Duration(milliseconds: 17);
-  static const _slow = Duration(milliseconds: 50);
+  // 单拍真实耗时超过约 2.5 帧（60Hz 下 42ms、120Hz 下 5 帧）视为构建或栅格卡顿，在转场前半程持续扣掉超出部分：
+  // 既覆盖首帧（字体、着色器编译），也覆盖次帧异步本机数据返回后的整页展开，不让弹簧曲线在峰值速度段一把跳到底变成硬切；
+  // 测试的假时钟两拍之间真实耗时接近零，不会误扣。
+  static const _slow = Duration(milliseconds: 42);
+  static const _guardWindow = Duration(milliseconds: 180);
 
   void tick(Duration elapsed) {
     // 每次开始（推入、返回、跟手松手后的续接）第一拍的 elapsed 都是零。
     if (elapsed == Duration.zero) {
       _skipped = Duration.zero;
-      _sinceFirst..reset()..start();
-    } else if (_sinceFirst.isRunning) {
-      _sinceFirst.stop();
-      final gap = _sinceFirst.elapsed;
-      if (gap > _slow) _skipped = gap - _frame < elapsed ? gap - _frame : elapsed;
+      _lastElapsed = Duration.zero;
+      _betweenTicks..reset()..start();
+      onTick(Duration.zero);
+      return;
     }
+    final adjustedBefore = _lastElapsed - _skipped;
+    if (_betweenTicks.isRunning) {
+      final wallGap = _betweenTicks.elapsed;
+      final tickGap = elapsed - _lastElapsed;
+      if (adjustedBefore < _guardWindow && wallGap > _slow && tickGap > _frame) {
+        final stall = wallGap - _frame;
+        final maxDeduct = tickGap - _frame;
+        final deduct = stall < maxDeduct ? stall : maxDeduct;
+        if (deduct > Duration.zero) _skipped += deduct;
+      }
+      if (elapsed - _skipped >= _guardWindow) {
+        _betweenTicks.stop();
+      } else {
+        _betweenTicks..reset()..start();
+      }
+    }
+    _lastElapsed = elapsed;
     onTick(elapsed - _skipped);
+  }
+}
+
+// 页面推入返回、底栏切页、侧栏拖拉或跟手滑动正在进行时的计数：背景云雾在这期间暂停每 50ms 的离屏贴图合成（[人工决策-2026-12-05 14:02:06]），
+// 把主线程与 GPU 帧预算全部让给前景交互，停稳后从当前相位无感续走。
+final campusInteractionActive = _InteractionDepth();
+
+class _InteractionDepth extends ValueNotifier<bool> {
+  _InteractionDepth() : super(false);
+  int _count = 0;
+
+  VoidCallback acquire() {
+    _count++;
+    if (_count == 1) value = true;
+    var released = false;
+    return () {
+      if (released) return;
+      released = true;
+      _count--;
+      if (_count <= 0) {
+        _count = 0;
+        value = false;
+      }
+    };
   }
 }
 

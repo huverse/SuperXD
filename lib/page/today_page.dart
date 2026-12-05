@@ -222,7 +222,37 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     widget.syncRequest?.addListener(_onSyncRequest);
     widget.autoSync?.addListener(_onAutoSync);
+    _hydrateWarm();
     _refresh();
+  }
+
+  // 启动恢复已在首帧前把当前学期、课表与作息读进网关内存：这里同步取出，首屏第一帧就直接画出真实课程，不闪一次加载占位。
+  void _hydrateWarm() {
+    final terms = widget.gateway.peekTerms();
+    if (terms == null) return;
+    final term = terms.firstOrNull;
+    if (term == null) {
+      _loading = false;
+      return;
+    }
+    final schedule = widget.gateway.peekSchedule(ScheduleScope.term(term));
+    final bells = widget.gateway.peekBells(term);
+    if (schedule == null || bells == null) return;
+    final start = schedule.termStartDate;
+    final revision = schedule.revisionId;
+    final hasWeeks = schedule.courses.any((course) => course.meetings.any((meeting) => meeting.weeks.isNotEmpty));
+    _term = term;
+    _loading = false;
+    _knownSchedule = revision != null;
+    _needsStart = _knownSchedule && (start == null || start.isEmpty);
+    _schedule = schedule;
+    _termLastPeriod = schedule.termLastPeriod ?? maxCoursePeriod(schedule.courses);
+    _bells = bells.periods;
+    _first = _knownSchedule && !_needsStart && hasWeeks ? start : null;
+    _last = _first == null ? null : weekRange(_first!, maxCourseWeek(schedule.courses)).end;
+    if (revision != null) {
+      _signature = [term.key, revision, start, schedule.termLastPeriod, for (final period in bells.periods) '${period.period}/${period.dayPart}/${period.dayPartCode}/${period.start}/${period.end}'].join('\u0000');
+    }
   }
 
   // 前台的自动同步每记一次结果都会通知：看得见时马上重读本机（课表、作息变了才重排），不用等切页或下次打开（11-19 用户选定）。

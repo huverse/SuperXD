@@ -54,8 +54,24 @@ class _AcademicPageState extends State<AcademicPage> {
   @override
   void initState() {
     super.initState();
+    _hydrateWarm();
     widget.autoSync?.addListener(_onAutoSync);
     unawaited(_load());
+  }
+
+  void _hydrateWarm() {
+    final terms = widget.gateway.peekTerms();
+    if (terms != null) {
+      final term = terms.firstOrNull;
+      _term = term;
+      if (term != null) {
+        final start = widget.gateway.peekSchedule(ScheduleScope.term(term))?.termStartDate;
+        final week = start == null ? null : weekIndex(start, campusToday());
+        _week = week != null && week >= 1 ? week : null;
+      }
+    }
+    final (hasSync, latest) = widget.gateway.peekLatestSyncRecord();
+    if (hasSync) _latest = latest;
   }
 
   // 前台的自动同步记下结果时重读最近一条同步记录与当前学期（11-19 用户选定：同步完马上看得到）。
@@ -74,13 +90,16 @@ class _AcademicPageState extends State<AcademicPage> {
     final terms = await widget.gateway.listTerms();
     final term = terms.data?.firstOrNull;
     final start = term == null ? null : (await widget.gateway.readSchedule(ScheduleScope.term(term))).data?.termStartDate;
-    final records = await widget.gateway.readSyncRecords();
+    final latest = await widget.gateway.readLatestSyncRecord();
     if (!_current) return;
     final week = start == null ? null : weekIndex(start, campusToday());
+    final nextWeek = week != null && week >= 1 ? week : null;
+    final nextLatest = latest.data;
+    if (_term == term && _week == nextWeek && _latest?.id == nextLatest?.id && _latest?.at == nextLatest?.at) return;
     setState(() {
       _term = term;
-      _week = week != null && week >= 1 ? week : null;
-      _latest = records.data?.firstOrNull;
+      _week = nextWeek;
+      _latest = nextLatest;
     });
   }
 

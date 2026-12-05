@@ -287,6 +287,56 @@ abstract interface class SyncLedgerPort {
 
 abstract class CampusGateway implements CampusSessionPort, CampusTermPort, SchedulePort, GradesPort, BellsPort, SyncLedgerPort {}
 
+// 本机已热身的数据只读快取：不改动 CampusGateway 接口签名（测试替身无需补齐），支持快取的网关实现它后，
+// 页面可在 initState 首帧同步拿到已读过的学期、课表、作息、成绩与最近同步记录，省去推入首帧的空白占位与二次重排。
+abstract interface class WarmCampusGateway {
+  List<TermRef>? peekTerms();
+  ScheduleView? peekSchedule(ScheduleScope scope);
+  BellsView? peekBells(TermRef term);
+  GradesView? peekGrades(TermRef term);
+  List<GradeTermOverview>? peekGradeYear(String year);
+  (bool, SyncRecord?) peekLatestSyncRecord();
+  Future<GatewayResult<SyncRecord?>> readLatestSyncRecord();
+}
+
+extension CampusGatewayWarm on CampusGateway {
+  List<TermRef>? peekTerms() => switch (this) {
+    final WarmCampusGateway warm => warm.peekTerms(),
+    _ => null,
+  };
+
+  ScheduleView? peekSchedule(ScheduleScope scope) => switch (this) {
+    final WarmCampusGateway warm => warm.peekSchedule(scope),
+    _ => null,
+  };
+
+  BellsView? peekBells(TermRef term) => switch (this) {
+    final WarmCampusGateway warm => warm.peekBells(term),
+    _ => null,
+  };
+
+  GradesView? peekGrades(TermRef term) => switch (this) {
+    final WarmCampusGateway warm => warm.peekGrades(term),
+    _ => null,
+  };
+
+  List<GradeTermOverview>? peekGradeYear(String year) => switch (this) {
+    final WarmCampusGateway warm => warm.peekGradeYear(year),
+    _ => null,
+  };
+
+  (bool, SyncRecord?) peekLatestSyncRecord() => switch (this) {
+    final WarmCampusGateway warm => warm.peekLatestSyncRecord(),
+    _ => (false, null),
+  };
+
+  Future<GatewayResult<SyncRecord?>> readLatestSyncRecord() async {
+    if (this case final WarmCampusGateway warm) return warm.readLatestSyncRecord();
+    final all = await readSyncRecords();
+    return GatewayResult(ok: all.ok, source: all.source, fetchedAt: all.fetchedAt, error: all.error, needsInput: all.needsInput, data: all.data?.firstOrNull);
+  }
+}
+
 // 一轮同步中所有教务请求共用开始时的适配版本。
 abstract interface class EduSyncLease {
   Future<T> withSyncAdapter<T>(Future<T> Function() run);

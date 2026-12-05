@@ -400,7 +400,7 @@ void main() {
     final spans = periodSpans([for (var start = 1; start <= 9; start += 2) course(start, start + 1, name: '课程$start')]);
     await tester.pumpWidget(app(CourseDayCards(spans: spans, bells: const [], date: '2026-09-21', obscuredBottom: 100)));
     await tester.pumpAndSettle();
-    expect(find.byType(ShaderMask), findsOneWidget);
+    expect(tester.layers.whereType<ShaderMaskLayer>(), isNotEmpty);
     expect(tester.widget<ScrollEdgeFade>(find.byType(ScrollEdgeFade)).top, 0);
     await tester.drag(find.byType(Scrollable), const Offset(0, -2000));
     await tester.pumpAndSettle();
@@ -411,7 +411,7 @@ void main() {
 
   testWidgets('高对比度下不渐隐内容', (tester) async {
     await tester.pumpWidget(MaterialApp(home: MediaQuery(data: const MediaQueryData(highContrast: true), child: ScrollEdgeFade(top: 24, bottom: 100, child: const SizedBox.expand()))));
-    expect(find.byType(ShaderMask), findsNothing);
+    expect(tester.layers.whereType<ShaderMaskLayer>(), isEmpty);
   });
 
   testWidgets('三门课加空档默认字号完整容纳首屏，有课卡等高，空档一行也显示对应时间', (tester) async {

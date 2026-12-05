@@ -102,7 +102,7 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
             ? ChallengeHome(hub: hub, games: widget.games, store: widget.store, openAccount: widget.openAccount!, bottom: inset, unlocks: widget.unlocks)
             : FutureBuilder<void>(
                 future: widget.store.ready,
-                builder: (context, snapshot) => snapshot.connectionState != ConnectionState.done
+                builder: (context, snapshot) => !widget.store.isReady && snapshot.connectionState != ConnectionState.done
                     ? const CampusLoading(label: '正在准备游乐场')
                     : ListenableBuilder(listenable: widget.store, builder: (context, _) => ListView(
                         padding: EdgeInsets.fromLTRB(16, 8, 16, 16 + inset),

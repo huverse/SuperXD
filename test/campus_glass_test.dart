@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ShaderMaskLayer;
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -815,7 +816,8 @@ void main() {
       expect(find.descendant(of: find.byType(CampusTopBar), matching: find.byType(DecoratedBox)).evaluate().where((element) => (element.widget as DecoratedBox).decoration is BoxDecoration && ((element.widget as DecoratedBox).decoration as BoxDecoration).color != null), isEmpty);
       expect(find.descendant(of: find.byType(CampusTopBar), matching: find.byType(liquid.AdaptiveGlass)), findsOneWidget);
       double top() => tester.widget<ScrollEdgeFade>(find.byType(ScrollEdgeFade)).top;
-      expect(find.byType(ShaderMask), findsOneWidget);
+      expect(find.byType(ScrollEdgeFade), findsOneWidget);
+      expect(tester.layers.whereType<ShaderMaskLayer>(), isNotEmpty);
       expect(top(), 0);
       scroll.jumpTo(10);
       await tester.pump();
@@ -823,7 +825,8 @@ void main() {
       scroll.jumpTo(300);
       await tester.pump();
       expect(top(), 24);
-      expect(find.byType(ShaderMask), findsOneWidget);
+      expect(find.byType(ScrollEdgeFade), findsOneWidget);
+      expect(tester.layers.whereType<ShaderMaskLayer>(), isNotEmpty);
     });
 
     testWidgets('分段控件：选中块滑到所选项，读屏带选中态；减少动画直接到位', (tester) async {
