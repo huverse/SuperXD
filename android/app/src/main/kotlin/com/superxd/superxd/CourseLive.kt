@@ -86,7 +86,9 @@ object CourseLive {
     }
 
     // 发出或更新所有该显示的课，再排下一个时刻的闹钟；没有了就撤销闹钟。
-    fun run(context: Context, plan: List<LiveCourse> = readPlan(context), skip: Set<String> = dismissed(context)) {
+    fun run(context: Context) = run(context, readPlan(context), dismissed(context))
+
+    private fun run(context: Context, plan: List<LiveCourse>, skip: Set<String>) {
         val alarm = PendingIntent.getBroadcast(context, 0, Intent(context, CourseLiveReceiver::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val alarms = context.getSystemService(AlarmManager::class.java)
         if (!supported() || plan.isEmpty()) {
