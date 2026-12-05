@@ -63,7 +63,7 @@ class MinePage extends StatelessWidget {
   final DiagnosticLog? logs;
   final PaintingGallery? paintings;
 
-  void _push(BuildContext context, Widget page) => Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(builder: (context) => page));
+  void _push(BuildContext context, String name, Widget page) => Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(name: name, builder: (context) => page));
 
   @override
   Widget build(BuildContext context) {
@@ -80,7 +80,7 @@ class MinePage extends StatelessWidget {
             ListenableBuilder(listenable: session, builder: (context, _) {
               final account = session.gateway.activeSession;
               final name = account == null ? '' : account.name.isEmpty ? account.loginId : account.name;
-              return CampusSurface(padding: const EdgeInsets.all(20), onTap: () => _push(context, AccountPage(session: session, name: name, schools: schools)), child: Row(children: [
+              return CampusSurface(padding: const EdgeInsets.all(20), onTap: () => _push(context, 'AccountPage', AccountPage(session: session, name: name, schools: schools)), child: Row(children: [
                 CircleAvatar(radius: 28, backgroundColor: CampusPalette.of(context).surfaceSelected, child: CampusIcon(CampusIcons.account, color: CampusPalette.of(context).primary, size: 28)),
                 const SizedBox(width: 16),
                 Expanded(child: AccountTitle(name: name)),
@@ -96,8 +96,8 @@ class MinePage extends StatelessWidget {
               // 应用账号只这一个常驻入口，开发者的话与节日红包挪进应用账号页最上面一组；有没读的信时这一行行尾一个小圆点（底栏「我的」同时有一个）。
               // 同一次选定：自动同步设置只留学业页一处（今天页与学业页的同步范围弹窗里不再给入口），检查到的同类重复入口一并收掉。
               if ((appAccounts, openAppAccount) case (final appAccounts?, final open?)) AppAccountRow(appAccounts: appAccounts, notes: notes, padding: rowPadding, onTap: () => open(context)),
-              ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.palette), trailing: const CampusIcon(CampusIcons.next), title: const Text('界面'), onTap: () => _push(context, const AppearancePage())),
-              ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.info), trailing: const CampusIcon(CampusIcons.next), title: const Text('关于'), onTap: () => _push(context, AboutPage(updates: updates, health: health, developer: developer, logs: logs, paintings: paintings))),
+              ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.palette), trailing: const CampusIcon(CampusIcons.next), title: const Text('界面'), onTap: () => _push(context, 'AppearancePage', const AppearancePage())),
+              ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.info), trailing: const CampusIcon(CampusIcons.next), title: const Text('关于'), onTap: () => _push(context, 'AboutPage', AboutPage(updates: updates, health: health, developer: developer, logs: logs, paintings: paintings))),
             ])),
           ]),
         ))))),

@@ -32,6 +32,8 @@ class GalaxyousAttribution extends StatelessWidget {
   );
 }
 
+List<MapEntry<String, List<LicenseEntry>>>? _cachedRegistryPackages;
+
 class CampusLicensesPage extends StatefulWidget {
   const CampusLicensesPage({super.key, this.licenses});
   final Stream<LicenseEntry>? licenses;
@@ -41,7 +43,10 @@ class CampusLicensesPage extends StatefulWidget {
 
 class _CampusLicensesPageState extends State<CampusLicensesPage> {
   late final Future<List<MapEntry<String, List<LicenseEntry>>>> _licenses =
-      _load();
+      widget.licenses == null && _cachedRegistryPackages != null
+          ? SynchronousFuture<List<MapEntry<String, List<LicenseEntry>>>>(_cachedRegistryPackages!)
+          : _load();
+
   Future<List<MapEntry<String, List<LicenseEntry>>>> _load() async {
     final packages = <String, List<LicenseEntry>>{};
     try {
@@ -50,10 +55,12 @@ class _CampusLicensesPageState extends State<CampusLicensesPage> {
           packages.putIfAbsent(package, () => []).add(entry);
         }
       }
-      return packages.entries.toList()..sort(
-        (left, right) =>
-            left.key.toLowerCase().compareTo(right.key.toLowerCase()),
+      final sorted = List<MapEntry<String, List<LicenseEntry>>>.unmodifiable(
+        packages.entries.toList()
+          ..sort((left, right) => left.key.toLowerCase().compareTo(right.key.toLowerCase())),
       );
+      if (widget.licenses == null) _cachedRegistryPackages = sorted;
+      return sorted;
     } catch (error, stack) {
       campusLog('[Licenses] action=load errorType=${error.runtimeType}\n$stack');
       rethrow;
@@ -74,6 +81,7 @@ class _CampusLicensesPageState extends State<CampusLicensesPage> {
       bottom: false,
       child: FutureBuilder<List<MapEntry<String, List<LicenseEntry>>>>(
         future: _licenses,
+        initialData: widget.licenses == null ? _cachedRegistryPackages : null,
         builder: (context, snapshot) {
           if (snapshot.hasError) {
             return const Center(child: Text('许可读取失败，请返回后重试'));
@@ -94,6 +102,7 @@ class _CampusLicensesPageState extends State<CampusLicensesPage> {
                   onTap: () => Navigator.push(
                     context,
                     CampusPageRoute<void>(
+                      name: 'LicenseDetail',
                       builder: (context) => _LicenseDetail(
                         package: package.key,
                         entries: package.value,
@@ -127,10 +136,23 @@ class _CampusLicensesPageState extends State<CampusLicensesPage> {
   );
 }
 
-class _LicenseDetail extends StatelessWidget {
+class _LicenseDetail extends StatefulWidget {
   const _LicenseDetail({required this.package, required this.entries});
   final String package;
   final List<LicenseEntry> entries;
+
+  @override
+  State<_LicenseDetail> createState() => _LicenseDetailState();
+}
+
+class _LicenseDetailState extends State<_LicenseDetail> {
+  late final List<LicenseParagraph?> _items = [
+    for (final entry in widget.entries) ...[
+      ...entry.paragraphs,
+      null,
+    ],
+  ];
+
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
@@ -139,31 +161,32 @@ class _LicenseDetail extends StatelessWidget {
         onPressed: () => Navigator.pop(context),
         icon: const CampusIcon(CampusIcons.back),
       ),
-      title: Text(package),
+      title: Text(widget.package),
     ),
     body: CampusScrollFade(child: SafeArea(
       bottom: false,
-      child: ListView(
-        padding: campusScrollPadding(context, const EdgeInsets.all(20)),
-        children: [
-          for (final entry in entries) ...[
-            for (final paragraph in entry.paragraphs)
-              Padding(
-                padding: EdgeInsets.only(
-                  left: paragraph.indent > 0 ? paragraph.indent * 12.0 : 0,
-                  bottom: 12,
-                ),
-                child: SelectableText(
-                  paragraph.text,
-                  textAlign: paragraph.indent == LicenseParagraph.centeredIndent
-                      ? TextAlign.center
-                      : TextAlign.start,
-                  style: const TextStyle(fontSize: 14, height: 1.65),
-                ),
+      child: SelectionArea(
+        child: ListView.builder(
+          padding: campusScrollPadding(context, const EdgeInsets.all(20)),
+          itemCount: _items.length,
+          itemBuilder: (context, index) {
+            final paragraph = _items[index];
+            if (paragraph == null) return const Divider(height: 32);
+            return Padding(
+              padding: EdgeInsets.only(
+                left: paragraph.indent > 0 ? paragraph.indent * 12.0 : 0,
+                bottom: 12,
               ),
-            const Divider(height: 32),
-          ],
-        ],
+              child: Text(
+                paragraph.text,
+                textAlign: paragraph.indent == LicenseParagraph.centeredIndent
+                    ? TextAlign.center
+                    : TextAlign.start,
+                style: const TextStyle(fontSize: 14, height: 1.65),
+              ),
+            );
+          },
+        ),
       ),
     )),
   );

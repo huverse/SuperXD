@@ -83,6 +83,75 @@ Future<void> initializeCampusGlass() async {
   }
 }
 
+bool _glassPipelinesWarmed = false;
+
+// 首帧后异步在 1×1 离屏画布上把满档液态玻璃与渐进模糊的片段着色器提交给栅格线程预编译 GPU PSO：
+// liquid_glass_widgets 1.25.2 的 initialize() 只将 SPIR-V 读入内存，不触发 Vulkan/Impeller 管线编译；
+// 若启动在「关闭/简化」模式，首次切到「完整」档现编 PSO 会造成约 280ms 的单帧光栅卡顿。
+Future<void> warmCampusGlassPipelines() async {
+  if (_glassPipelinesWarmed || campusIos || !campusGlassReady.value || !ui.ImageFilter.isShaderFilterSupported) return;
+  _glassPipelinesWarmed = true;
+  ui.Image? dummy;
+  final shaders = <ui.FragmentShader>[];
+  try {
+    final seedRecorder = ui.PictureRecorder();
+    Canvas(seedRecorder).drawRect(const Rect.fromLTWH(0, 0, 1, 1), Paint()..color = const Color(0x01FFFFFF));
+    final seedPicture = seedRecorder.endRecording();
+    dummy = await seedPicture.toImage(1, 1);
+    seedPicture.dispose();
+
+    Future<ui.FragmentShader?> load(String asset) async {
+      try {
+        return (await ui.FragmentProgram.fromAsset(asset)).fragmentShader();
+      } catch (_) {
+        return null;
+      }
+    }
+
+    final geometry = await load('packages/liquid_glass_widgets/shaders/liquid_glass_geometry_blended.frag');
+    final render = await load('packages/liquid_glass_widgets/shaders/liquid_glass_render.frag');
+    final indicator = await load('packages/liquid_glass_widgets/shaders/interactive_indicator.frag');
+    final progressive = await load('packages/liquid_glass_widgets/shaders/progressive_blur.frag');
+    final warp = await load('packages/liquid_glass_widgets/shaders/lens_content_warp.frag');
+    for (final s in [geometry, render, indicator, progressive, warp]) {
+      if (s != null) shaders.add(s);
+    }
+    if (shaders.isEmpty) return;
+
+    const unit = Rect.fromLTWH(0, 0, 1, 1);
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder)..drawRect(unit, Paint()..color = const Color(0x01FFFFFF));
+    if (geometry != null) {
+      canvas.drawRect(unit, Paint()..shader = geometry);
+    }
+    if (render != null) {
+      render.setImageSampler(1, dummy);
+      canvas
+        ..saveLayer(unit, Paint()..imageFilter = ui.ImageFilter.shader(render))
+        ..drawRect(unit, Paint()..color = const Color(0x01FFFFFF))
+        ..restore();
+    }
+    for (final filterShader in [indicator, progressive, warp]) {
+      if (filterShader == null) continue;
+      canvas
+        ..saveLayer(unit, Paint()..imageFilter = ui.ImageFilter.shader(filterShader))
+        ..drawRect(unit, Paint()..color = const Color(0x01FFFFFF))
+        ..restore();
+    }
+    final picture = recorder.endRecording();
+    final out = await picture.toImage(1, 1);
+    out.dispose();
+    picture.dispose();
+  } catch (_) {
+    // 测试环境或驱动不支持时静默跳过，不影响常规回退管线。
+  } finally {
+    for (final shader in shaders) {
+      shader.dispose();
+    }
+    dummy?.dispose();
+  }
+}
+
 enum GlassEdge { top, bottom }
 
 class GlassPanelScope extends InheritedWidget {
@@ -188,7 +257,7 @@ class CampusChrome extends InheritedWidget {
 
 // [人工决策-2026-10-03 17:37:24] 顶栏保留整条，静止时透明、与主体同一背景，无底板和分割线；内容滚到栏下时由内容自身渐隐露出真实背景
 // （鸿蒙 GRADIENT_BLUR、iOS 滚动边缘的轻量做法），不额外模糊背景；栏内按钮仍是玻璃胶囊。取代整宽玻璃顶栏（与主体割裂）。
-// 栏内并排的多个满档玻璃按钮经 GlassBackdropGroup.hoisted 将 Pass-1 雾化提升并共用 Pass-2 背景读取（外层已有页面级提升组时直接并入），把 N 块玻璃压到 2 次整屏拷贝。
+// 栏内并排的多个满档玻璃按钮经 GlassBackdropGroup 共享同一次背景采样与雾化（单枚按钮时库内部零开销直通）。
 class CampusTopBar extends StatelessWidget {
   const CampusTopBar({super.key, required this.child});
   final Widget child;
@@ -196,15 +265,8 @@ class CampusTopBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final safe = SafeArea(bottom: false, child: child);
-    if (campusIos) return CampusChrome(child: safe);
-    final enclosed = liquid.GlassBackdropGroup.keyOf(context) != null;
     return CampusChrome(
-      child: enclosed
-          ? liquid.GlassBackdropGroup(joinEnclosing: true, child: safe)
-          : liquid.GlassBackdropGroup.hoisted(
-              backdrop: const SizedBox.shrink(),
-              overlay: safe,
-            ),
+      child: campusIos ? safe : liquid.GlassBackdropGroup(joinEnclosing: true, child: safe),
     );
   }
 }

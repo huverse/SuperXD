@@ -27,43 +27,62 @@ const _createTitleSource = 'CREATE TABLE title_source (key TEXT NOT NULL, positi
 class CinemaStore {
   CinemaStore._(this._database);
   final Database _database;
+  List<CinemaHistory>? _cachedHistory;
 
-  static Future<CinemaStore> open(String path) async => CinemaStore._(
-    // 单实例并回滚遗留的事务：退出再进入时接回旧引擎留下的连接（人工决策见 local/account_store.dart 的 open）。
-    await databaseFactory.openDatabase(
-      path,
-      options: OpenDatabaseOptions(
-        version: 4,
-        rollbackActiveTransactionOnOpen: true,
-        onConfigure: (database) async {
-          if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
-            await configureCompactSqlite(path: path, query: database.rawQuery, execute: database.execute);
-          }
-        },
-        onOpen: (database) async {
-          if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
-            await reclaimCompactSqlite(path: path, query: database.rawQuery, execute: database.execute);
-          }
-        },
-        onUpgrade: (database, from, _) async {
-          if (from < 2) await database.execute(_createSourceStat);
-          if (from < 3) await database.execute(_createTitleSource);
-          if (from < 4) await database.execute(_createPreference);
-        },
-        onCreate: (database, _) async {
-          await database.execute('CREATE TABLE package (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, payload BLOB NOT NULL, fetched_at INTEGER NOT NULL)');
-          await database.execute('CREATE TABLE consent (subject TEXT PRIMARY KEY, version TEXT NOT NULL)');
-          await database.execute(
-            'CREATE TABLE history (key TEXT PRIMARY KEY, name TEXT NOT NULL, cover TEXT NOT NULL, rule_id TEXT NOT NULL, source TEXT NOT NULL, road INTEGER NOT NULL, episode INTEGER NOT NULL, episode_name TEXT NOT NULL, position_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL, updated_at INTEGER NOT NULL)',
-          );
-          await database.execute('CREATE INDEX history_time ON history (updated_at DESC)');
-          await database.execute(_createSourceStat);
-          await database.execute(_createTitleSource);
-          await database.execute(_createPreference);
-        },
+  // 若最近列表已在内存且无过期项则直接返回（供进入页面首帧直出）；含过期项时返回空，走 history(now) 顺带清掉关联表。
+  List<CinemaHistory>? peekHistory(DateTime now) {
+    final cached = _cachedHistory;
+    if (cached == null) return null;
+    final cutoff = now.toUtc().subtract(cinemaHistoryLifetime).millisecondsSinceEpoch;
+    for (final entry in cached) {
+      if (entry.updatedAt.toUtc().millisecondsSinceEpoch < cutoff) return null;
+    }
+    return List<CinemaHistory>.unmodifiable(cached);
+  }
+
+  static Future<CinemaStore> open(String path) async {
+    final store = CinemaStore._(
+      // 单实例并回滚遗留的事务：退出再进入时接回旧引擎留下的连接（人工决策见 local/account_store.dart 的 open）。
+      await databaseFactory.openDatabase(
+        path,
+        options: OpenDatabaseOptions(
+          version: 4,
+          rollbackActiveTransactionOnOpen: true,
+          onConfigure: (database) async {
+            if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
+              await configureCompactSqlite(path: path, query: database.rawQuery, execute: database.execute);
+            }
+          },
+          onOpen: (database) async {
+            if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
+              await reclaimCompactSqlite(path: path, query: database.rawQuery, execute: database.execute);
+            }
+          },
+          onUpgrade: (database, from, _) async {
+            if (from < 2) await database.execute(_createSourceStat);
+            if (from < 3) await database.execute(_createTitleSource);
+            if (from < 4) await database.execute(_createPreference);
+          },
+          onCreate: (database, _) async {
+            await database.execute('CREATE TABLE package (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, payload BLOB NOT NULL, fetched_at INTEGER NOT NULL)');
+            await database.execute('CREATE TABLE consent (subject TEXT PRIMARY KEY, version TEXT NOT NULL)');
+            await database.execute(
+              'CREATE TABLE history (key TEXT PRIMARY KEY, name TEXT NOT NULL, cover TEXT NOT NULL, rule_id TEXT NOT NULL, source TEXT NOT NULL, road INTEGER NOT NULL, episode INTEGER NOT NULL, episode_name TEXT NOT NULL, position_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL, updated_at INTEGER NOT NULL)',
+            );
+            await database.execute('CREATE INDEX history_time ON history (updated_at DESC)');
+            await database.execute(_createSourceStat);
+            await database.execute(_createTitleSource);
+            await database.execute(_createPreference);
+          },
+        ),
       ),
-    ),
-  );
+    );
+    store._cachedHistory = [
+      for (final row in await store._database.query('history', orderBy: 'updated_at DESC', limit: cinemaHistoryLimit))
+        _historyOf(row),
+    ];
+    return store;
+  }
 
   Future<({int version, Uint8List payload, DateTime fetchedAt})?> package() async {
     final row = (await _database.query('package', limit: 1)).firstOrNull;
@@ -102,7 +121,9 @@ class CinemaStore {
   // 读看过的之前先删掉超过 cinemaHistoryLifetime 没再看的（11-22 Codex 复核：原来只在写新记录时清，长期不用再回来，181 天前的照样显示）。
   Future<List<CinemaHistory>> history(DateTime now, {int limit = cinemaHistoryLimit}) async {
     await _expireHistory(now);
-    return [for (final row in await _database.query('history', orderBy: 'updated_at DESC', limit: limit)) _historyOf(row)];
+    final items = [for (final row in await _database.query('history', orderBy: 'updated_at DESC', limit: limit)) _historyOf(row)];
+    if (limit >= cinemaHistoryLimit) _cachedHistory = [...items.take(cinemaHistoryLimit)];
+    return items;
   }
 
   Future<CinemaHistory?> historyOf(String key, DateTime now) async {
@@ -111,12 +132,18 @@ class CinemaStore {
     return row == null ? null : _historyOf(row);
   }
 
-  Future<void> _expireHistory(DateTime now) => _database.transaction((transaction) async {
-    final removed = await transaction.delete('history', where: 'updated_at < ?', whereArgs: [now.toUtc().subtract(cinemaHistoryLifetime).millisecondsSinceEpoch]);
-    if (removed > 0) await transaction.execute('DELETE FROM title_source WHERE key NOT IN (SELECT key FROM history)');
-  });
+  Future<void> _expireHistory(DateTime now) async {
+    final cutoff = now.toUtc().subtract(cinemaHistoryLifetime).millisecondsSinceEpoch;
+    if ((await _database.query('history', columns: ['key'], where: 'updated_at < ?', whereArgs: [cutoff], limit: 1)).isEmpty) return;
+    await _database.transaction((transaction) async {
+      final removed = await transaction.delete('history', where: 'updated_at < ?', whereArgs: [cutoff]);
+      if (removed > 0) await transaction.execute('DELETE FROM title_source WHERE key NOT IN (SELECT key FROM history)');
+    });
+    _cachedHistory?.removeWhere((item) => item.updatedAt.toUtc().millisecondsSinceEpoch < cutoff);
+  }
 
   Future<void> saveHistory(CinemaHistory entry) async {
+    final cutoff = entry.updatedAt.toUtc().subtract(cinemaHistoryLifetime).millisecondsSinceEpoch;
     await _database.transaction((transaction) async {
       await transaction.insert('history', {
         'key': entry.key,
@@ -131,11 +158,18 @@ class CinemaStore {
         'duration_ms': entry.duration.inMilliseconds,
         'updated_at': entry.updatedAt.toUtc().millisecondsSinceEpoch,
       }, conflictAlgorithm: ConflictAlgorithm.replace);
-      final cutoff = entry.updatedAt.toUtc().subtract(cinemaHistoryLifetime).millisecondsSinceEpoch;
       await transaction.delete('history', where: 'updated_at < ?', whereArgs: [cutoff]);
       await transaction.execute('DELETE FROM history WHERE key NOT IN (SELECT key FROM history ORDER BY updated_at DESC LIMIT ?)', [cinemaHistoryLimit]);
       await transaction.execute('DELETE FROM title_source WHERE key NOT IN (SELECT key FROM history)');
     });
+    if (_cachedHistory case final cached?) {
+      final updated = [
+        entry,
+        for (final item in cached)
+          if (item.key != entry.key && item.updatedAt.toUtc().millisecondsSinceEpoch >= cutoff) item,
+      ]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      _cachedHistory = updated.take(cinemaHistoryLimit).toList();
+    }
   }
 
   Future<void> deleteHistory(String key) async {
@@ -143,6 +177,7 @@ class CinemaStore {
       await transaction.delete('history', where: 'key = ?', whereArgs: [key]);
       await transaction.delete('title_source', where: 'key = ?', whereArgs: [key]);
     });
+    _cachedHistory?.removeWhere((item) => item.key == key);
   }
 
   // 一部看过的片的各个源（按给的先后，最多 cinemaTitleSourceLimit 个），整份换掉；history 里没有这部就不记。

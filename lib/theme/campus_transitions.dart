@@ -73,13 +73,13 @@ class _CoverBackdrop extends StatefulWidget {
 }
 
 class _CoverBackdropState extends State<_CoverBackdrop> {
-  late bool _settled = widget.animation.isCompleted;
+  late final _settled = ValueNotifier<bool>(widget.animation.isCompleted);
   // 副本画一次就拍成图，之后每帧只贴图：弹窗开着时云雾停着（见 CampusAtmosphere 的 overlays），副本不会变；
   // 直接画副本每帧要重画几层全屏大渐变，OPPO 上转场每帧多约 3ms。
   final _snapshot = SnapshotController(allowSnapshotting: true);
 
   void _status(AnimationStatus status) {
-    if (status.isCompleted != _settled) setState(() => _settled = status.isCompleted);
+    _settled.value = status.isCompleted;
   }
 
   @override
@@ -94,22 +94,29 @@ class _CoverBackdropState extends State<_CoverBackdrop> {
     if (oldWidget.animation == widget.animation) return;
     oldWidget.animation.removeStatusListener(_status);
     widget.animation.addStatusListener(_status);
-    _settled = widget.animation.isCompleted;
+    _settled.value = widget.animation.isCompleted;
   }
 
   @override
   void dispose() {
     widget.animation.removeStatusListener(_status);
+    _settled.dispose();
     _snapshot.dispose();
     super.dispose();
   }
 
-  // 副本与页面同在平移里；子树位置不变，换显隐时页面不重建。
+  // 副本与页面同在平移里；子树位置不变，转场停稳摘除快照时只局部更新背景槽，不触发上层页面重建。
   @override
   Widget build(BuildContext context) {
     final backdrop = CampusBackdrop.maybeOf(context);
     return Stack(fit: StackFit.expand, children: [
-      if (backdrop != null && !_settled) SnapshotWidget(controller: _snapshot, child: backdrop(context)) else const SizedBox.shrink(),
+      if (backdrop == null)
+        const SizedBox.shrink()
+      else
+        ValueListenableBuilder<bool>(
+          valueListenable: _settled,
+          builder: (context, settled, _) => settled ? const SizedBox.shrink() : SnapshotWidget(controller: _snapshot, child: backdrop(context)),
+        ),
       widget.child,
     ]);
   }
@@ -287,7 +294,9 @@ MaterialPage<void> campusPage({required LocalKey key, required Widget child}) =>
 // 全应用页面路由一律用它（GoRouter 页面经 campusPage），不直接用 MaterialPageRoute：契约与转场同 Material，
 // 只是转场计时从新页首帧画完后开始，首帧再慢也能完整滑入，不会硬切（见 CampusFirstFrameVsync）。
 class CampusPageRoute<T> extends MaterialPageRoute<T> with _CampusCoverRoute<T> {
-  CampusPageRoute({required super.builder, super.settings});
+  CampusPageRoute({required super.builder, super.settings, this.name});
+  // 开启 --obfuscate 后 runtimeType 会被混淆成短符号；关键命令式路由显式传 name（或走 settings.name），诊断日志可读。
+  final String? name;
   // 开发者模式下记一笔命令式推入与返回的页面（go_router 的页面按路径另记，见 app_diagnostics.dart 的 watchRoutes），
   // 卡顿统计才对得上是哪个页面（10-27 iPhone 日志里卡得最重的两段落在这类页面上，看不出是哪页）。
   String? _page;
@@ -297,7 +306,7 @@ class CampusPageRoute<T> extends MaterialPageRoute<T> with _CampusCoverRoute<T> 
   Widget buildContent(BuildContext context) {
     final page = super.buildContent(context);
     if (_page == null) {
-      _page = page.runtimeType.toString();
+      _page = name ?? settings.name ?? page.runtimeType.toString();
       if (campusDiagnostics) campusLog('[Route] action=push page=$_page');
     }
     return page;

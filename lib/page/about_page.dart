@@ -187,11 +187,11 @@ class _AboutPageState extends State<AboutPage> {
           const SizedBox(height: 16),
           // 开屏画作：看全部画作、存原图到相册（人工决策见 painting_splash.dart）。
           if (widget.paintings case final paintings? when paintings.paintings.isNotEmpty) ...[
-            CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: row(CampusIcons.images, '开屏画作', () => Navigator.push(context, CampusPageRoute<void>(builder: (context) => PaintingsPage(gallery: paintings))))),
+            CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: row(CampusIcons.images, '开屏画作', () => Navigator.push(context, CampusPageRoute<void>(name: 'PaintingsPage', builder: (context) => PaintingsPage(gallery: paintings))))),
             const SizedBox(height: 16),
           ],
           CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
-            row(CampusIcons.info, '开源许可', () => Navigator.push(context, CampusPageRoute<void>(builder: (context) => const ThirdPartyPage()))),
+            row(CampusIcons.info, '开源许可', () => Navigator.push(context, CampusPageRoute<void>(name: 'ThirdPartyPage', builder: (context) => const ThirdPartyPage()))),
             row(CampusIcons.sourceCode, '源代码', () => _open(sourceRepositoryUrl), external: true),
             row(CampusIcons.feedback, '反馈问题', () => _open('$sourceRepositoryUrl/issues'), external: true),
           ])),
@@ -205,7 +205,7 @@ class _AboutPageState extends State<AboutPage> {
                         child: CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: row(
                           CampusIcons.developer,
                           '开发者选项',
-                          () => Navigator.push(context, CampusPageRoute<void>(builder: (context) => DeveloperPage(developer: developer, logs: logs))),
+                          () => Navigator.push(context, CampusPageRoute<void>(name: 'DeveloperPage', builder: (context) => DeveloperPage(developer: developer, logs: logs))),
                         )),
                       )
                     : const SizedBox.shrink(),

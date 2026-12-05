@@ -140,26 +140,36 @@ class _SuperXdAppState extends State<SuperXdApp> {
     null => null,
   };
 
+  Timer? _warmTimer;
+  VoidCallback? _warmSplashListener;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       unawaited(precacheCampusMorphIcons(context));
+      unawaited(warmCampusGlassPipelines());
       final splashGone = widget.splashGone;
-      if (splashGone != null && !splashGone.value) {
-        void warmAfterSplash() {
-          if (!splashGone.value) return;
-          splashGone.removeListener(warmAfterSplash);
-          Future<void>.delayed(const Duration(milliseconds: 900), () {
-            if (mounted && widget.services.toolbox == null) {
-              unawaited(_toolbox.initialize().catchError((Object error, StackTrace stack) {
-                campusLog('[Toolbox] action=warm errorType=${error.runtimeType}\n$stack');
-              }));
-            }
+      if (splashGone != null && widget.services.toolbox == null) {
+        void scheduleWarm() {
+          _warmTimer?.cancel();
+          _warmTimer = Timer(const Duration(milliseconds: 900), () {
+            if (mounted) unawaited(_warmToolbox());
           });
         }
-        splashGone.addListener(warmAfterSplash);
+        if (splashGone.value) {
+          scheduleWarm();
+        } else {
+          void warmAfterSplash() {
+            if (!splashGone.value) return;
+            splashGone.removeListener(warmAfterSplash);
+            _warmSplashListener = null;
+            if (mounted) scheduleWarm();
+          }
+          _warmSplashListener = warmAfterSplash;
+          splashGone.addListener(warmAfterSplash);
+        }
       }
     });
     final shortcuts = _shortcuts;
@@ -178,8 +188,23 @@ class _SuperXdAppState extends State<SuperXdApp> {
     if (_shortcuts?.pending.value != null) widget.services.moments?.taskLaunch();
   }
 
+  Future<void> _warmToolbox() async {
+    try {
+      await _toolbox.initialize();
+      await _toolbox.service('short_video');
+    } on MissingPluginException {
+      // 纯组件测试未挂载平台目录通道时静默跳过后台预热。
+    } catch (error, stack) {
+      campusLog('[Toolbox] action=warm errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
   @override
   void dispose() {
+    _warmTimer?.cancel();
+    if (_warmSplashListener case final listener?) {
+      widget.splashGone?.removeListener(listener);
+    }
     _shortcuts?.pending.removeListener(_onShortcutLaunch);
     _shortcuts?.dispose();
     if (widget.services.toolbox == null) {
@@ -448,11 +473,29 @@ class _AccountAppState extends State<_AccountApp> {
   // 开发者选项里的「教务插件」从这里取插件编排（page/edu_plugins_page.dart 的 EduPluginsScope），套在导航器外面，推进来的页面都拿得到。
   Widget _plugins(Widget navigator) => EduPluginsScope(plugins: widget.services.eduPlugins, child: navigator);
 
+  // 缓存当前配色与字体对应的浅深两套 ThemeData：campusTheme 内部带有按钮 backgroundBuilder 闭包，每次重调都会生成不相等的新 ThemeData，
+  // 若不缓存，只改玻璃效果或字号也会误触发 MaterialApp 的 260ms AnimatedTheme 全应用逐帧插值重建。
+  (String, String?)? _themeKey;
+  ThemeData? _lightTheme;
+  ThemeData? _darkTheme;
+
+  (ThemeData, ThemeData) _themes() {
+    final key = (_display.paletteId, _display.fontFamily);
+    if (_themeKey != key || _lightTheme == null || _darkTheme == null) {
+      _themeKey = key;
+      _lightTheme = campusTheme(palette: CampusPalette.byId(key.$1), fontFamily: key.$2);
+      _darkTheme = campusTheme(palette: CampusPalette.byId(key.$1, brightness: Brightness.dark), fontFamily: key.$2);
+    }
+    return (_lightTheme!, _darkTheme!);
+  }
+
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(listenable: Listenable.merge([_display, campusGlassCapped]), builder: (context, _) => MaterialApp.router(
-      title: 'SuperXD', theme: campusTheme(palette: CampusPalette.byId(_display.paletteId), fontFamily: _display.fontFamily),
-      darkTheme: campusTheme(palette: CampusPalette.byId(_display.paletteId, brightness: Brightness.dark), fontFamily: _display.fontFamily),
+    return ListenableBuilder(listenable: Listenable.merge([_display, campusGlassCapped]), builder: (context, _) {
+      final (lightTheme, darkTheme) = _themes();
+      return MaterialApp.router(
+      title: 'SuperXD', theme: lightTheme,
+      darkTheme: darkTheme,
       themeMode: _display.themeMode, routerConfig: _router, scrollBehavior: const CampusScrollBehavior(),
       themeAnimationDuration: WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations || WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.reduceMotion ? Duration.zero : const Duration(milliseconds: 260),
       locale: const Locale('zh', 'CN'), supportedLocales: const [Locale('zh', 'CN')],
@@ -476,6 +519,7 @@ class _AccountAppState extends State<_AccountApp> {
         _ => _plugins(child!),
       })))))))),
       ))))),
-    ));
+    );
+    });
   }
 }

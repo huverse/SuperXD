@@ -12,7 +12,9 @@ import 'package:superxd/toolbox/toolbox_url.dart';
 import 'package:superxd/domain/campus_log.dart';
 
 class ShortVideoController extends ChangeNotifier {
-  ShortVideoController(this.service);
+  ShortVideoController(this.service) {
+    seedFromCache();
+  }
   final ShortVideoService service;
   ParseCoordinator get coordinator => service.coordinator;
   ShortVideoStore get store => service.store;
@@ -25,6 +27,19 @@ class ShortVideoController extends ChangeNotifier {
   bool historyEnabled = true;
   ToolboxCancellation? _request;
   bool _disposed = false;
+
+  void seedFromCache() {
+    var source = store.peekPreference('parse_source') ?? ParseCoordinator.automatic;
+    if (source != ParseCoordinator.automatic && !coordinator.providers.containsKey(source)) {
+      source = ParseCoordinator.automatic;
+    }
+    selected = source;
+    final raw = store.peekPreference('enabled_sources');
+    enabled = raw == null
+        ? coordinator.providers.keys.toSet()
+        : (jsonDecode(raw) as List).whereType<String>().where(coordinator.providers.containsKey).toSet();
+    historyEnabled = store.peekPreference('history_enabled') != 'false';
+  }
 
   Future<void> initialize() async {
     selected =

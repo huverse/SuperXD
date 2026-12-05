@@ -139,7 +139,8 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
   // 进了搜索就不再跟（列表淡出时还在回弹，跟着会把圈停在半路）；往上滚了多远交给左上角的字样。
   bool _scrolled(ScrollNotification notification) {
     if (notification.depth != 0 || (_drawer?.expanded.value ?? false)) return false;
-    _scroll.value = math.max(0, notification.metrics.pixels - notification.metrics.minScrollExtent);
+    // 左上角签名在滚过 _collapseDistance 后已完全切换为静态字标，夹住上限避免深滚时每帧无效重建字标与 ShaderMask。
+    _scroll.value = (notification.metrics.pixels - notification.metrics.minScrollExtent).clamp(0.0, _collapseDistance);
     final over = notification.metrics.minScrollExtent - notification.metrics.pixels;
     final pull = over > 0 ? over / _pullDistance : 0.0;
     final dragging = (notification is ScrollUpdateNotification && notification.dragDetails != null) || (notification is OverscrollNotification && notification.dragDetails != null);
@@ -189,10 +190,22 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
               return Stack(children: [
                 // 各层带键：一层出现或拿掉时别的层按键对上，不按位置错配（错配会把顶上一行重建掉，输入框断了输入法连接、键盘收起）。
                 if (leaving < 1)
-                  Positioned.fill(key: const ValueKey('home'), child: IgnorePointer(ignoring: searching, child: Opacity(opacity: 1 - leaving, child: Transform.translate(offset: Offset(0, 24 * leaving), child: home)))),
+                  Positioned.fill(
+                    key: const ValueKey('home'),
+                    child: IgnorePointer(
+                      ignoring: searching,
+                      child: leaving == 0 ? home : Opacity(opacity: 1 - leaving, child: Transform.translate(offset: Offset(0, 24 * leaving), child: home)),
+                    ),
+                  ),
                 if (arriving > 0)
-                  Positioned.fill(key: const ValueKey('results'), child: IgnorePointer(ignoring: !searching, child: Opacity(opacity: arriving, child: Transform.translate(offset: Offset(0, 16 * (1 - arriving)), child: results)))),
-                Positioned(key: const ValueKey('header'), left: 0, right: 0, top: MediaQuery.paddingOf(context).top, height: _headerHeight, child: _header(t, searching)),
+                  Positioned.fill(
+                    key: const ValueKey('results'),
+                    child: IgnorePointer(
+                      ignoring: !searching,
+                      child: arriving == 1 ? results : Opacity(opacity: arriving, child: Transform.translate(offset: Offset(0, 16 * (1 - arriving)), child: results)),
+                    ),
+                  ),
+                Positioned(key: const ValueKey('header'), left: 0, right: 0, top: MediaQuery.paddingOf(context).top, height: _headerHeight, child: RepaintBoundary(child: _header(t, searching))),
               ]);
             },
           );

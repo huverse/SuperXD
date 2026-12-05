@@ -7,10 +7,21 @@ import 'package:superxd/toolbox/toolbox_store.dart';
 class ShortVideoStore {
   ShortVideoStore._(this._database);
   final Database _database;
+  final _preferences = <String, String>{};
+  List<Map<String, Object?>> _recent = const [];
   bool _closed = false;
 
   static const historyLimit = 80;
+  static const recentLimit = 5;
   static const historyLifetime = Duration(days: 30);
+
+  String? peekPreference(String key) => _preferences[key];
+
+  List<Map<String, Object?>> get recentHistory {
+    if (_recent.isEmpty) return const [];
+    final cutoff = DateTime.now().toUtc().subtract(historyLifetime).millisecondsSinceEpoch;
+    return [for (final row in _recent) if ((row['created_at'] as int) >= cutoff) row];
+  }
 
   static Future<ShortVideoStore> open(String path, {required ToolboxStore legacy}) async {
     // 单实例并回滚遗留的事务：退出再进入时接回旧引擎留下的连接（人工决策见 local/account_store.dart 的 open）。
@@ -34,6 +45,11 @@ class ShortVideoStore {
       )),
     );
     await store._migrate(legacy);
+    await _pruneHistory(store._database);
+    for (final row in await store._database.query('preferences')) {
+      store._preferences[row['key'] as String] = row['value'] as String;
+    }
+    store._recent = List<Map<String, Object?>>.unmodifiable(await store.history(limit: recentLimit));
     return store;
   }
 
@@ -52,10 +68,16 @@ class ShortVideoStore {
     await legacy.dropLegacyShortVideoTables();
   }
 
-  Future<String?> preference(String key) async =>
-      (await _database.query('preferences', where: 'key = ?', whereArgs: [key], limit: 1)).firstOrNull?['value'] as String?;
+  Future<String?> preference(String key) async {
+    final cached = _preferences[key];
+    if (cached != null) return cached;
+    final loaded = (await _database.query('preferences', where: 'key = ?', whereArgs: [key], limit: 1)).firstOrNull?['value'] as String?;
+    if (loaded != null) _preferences[key] = loaded;
+    return loaded;
+  }
 
   Future<void> setPreference(String key, String value) async {
+    _preferences[key] = value;
     await _database.insert('preferences', {'key': key, 'value': value}, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
@@ -68,17 +90,25 @@ class ShortVideoStore {
     required String kind,
   }) async {
     if (await preference('history_enabled') == 'false') return;
+    final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final inserted = <String, Object?>{
+      'id': id,
+      'source_url': sourceUrl.toString(),
+      'provider_id': providerId,
+      'title': title,
+      'kind': kind,
+      'created_at': nowMs,
+    };
     await _database.transaction((transaction) async {
-      await transaction.insert('parse_history', {
-        'id': id,
-        'source_url': sourceUrl.toString(),
-        'provider_id': providerId,
-        'title': title,
-        'kind': kind,
-        'created_at': DateTime.now().toUtc().millisecondsSinceEpoch,
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      await transaction.insert('parse_history', inserted, conflictAlgorithm: ConflictAlgorithm.replace);
       await _pruneHistory(transaction);
     });
+    final cutoff = nowMs - historyLifetime.inMilliseconds;
+    _recent = List<Map<String, Object?>>.unmodifiable([
+      Map<String, Object?>.unmodifiable(inserted),
+      for (final row in _recent)
+        if (row['id'] != id && (row['created_at'] as int) >= cutoff) row,
+    ].take(recentLimit));
   }
 
   static Future<void> _pruneHistory(DatabaseExecutor database) async {
@@ -92,17 +122,31 @@ class ShortVideoStore {
     );
   }
 
+  // 读取只做索引扫描过滤过期项，不在读路径触发 DELETE 写事务冲刷 WAL（清理已在打开与写入时完成）。
   Future<List<Map<String, Object?>>> history({int limit = historyLimit}) async {
-    await _pruneHistory(_database);
-    return _database.query('parse_history', orderBy: 'created_at DESC, id DESC', limit: limit);
+    final cutoff = DateTime.now().toUtc().subtract(historyLifetime).millisecondsSinceEpoch;
+    final capped = limit > historyLimit ? historyLimit : limit;
+    final rows = await _database.query(
+      'parse_history',
+      where: 'created_at >= ?',
+      whereArgs: [cutoff],
+      orderBy: 'created_at DESC, id DESC',
+      limit: capped,
+    );
+    if (limit >= recentLimit) _recent = List<Map<String, Object?>>.unmodifiable(rows.take(recentLimit));
+    return rows;
   }
 
   Future<void> deleteHistory(String id) async {
     await _database.delete('parse_history', where: 'id = ?', whereArgs: [id]);
+    if (_recent.any((row) => row['id'] == id)) {
+      _recent = List<Map<String, Object?>>.unmodifiable(await history(limit: recentLimit));
+    }
   }
 
   Future<void> clearHistory() async {
     await _database.delete('parse_history');
+    _recent = const [];
   }
 
   Future<void> close() async {
