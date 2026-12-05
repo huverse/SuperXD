@@ -188,10 +188,14 @@ class CampusChrome extends InheritedWidget {
 
 // [人工决策-2026-10-03 17:37:24] 顶栏保留整条，静止时透明、与主体同一背景，无底板和分割线；内容滚到栏下时由内容自身渐隐露出真实背景
 // （鸿蒙 GRADIENT_BLUR、iOS 滚动边缘的轻量做法），不额外模糊背景；栏内按钮仍是玻璃胶囊。取代整宽玻璃顶栏（与主体割裂）。
+// 栏内并排的多个满档玻璃按钮经 GlassBackdropGroup 共用一次整屏背景读取与雾化（同 SwiftUI GlassEffectContainer），省去按按钮数成倍复制屏幕。
 class CampusTopBar extends StatelessWidget {
   const CampusTopBar({super.key, required this.child});
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => CampusChrome(child: SafeArea(bottom: false, child: child));
+  Widget build(BuildContext context) {
+    final safe = SafeArea(bottom: false, child: child);
+    return CampusChrome(child: campusIos ? safe : liquid.GlassBackdropGroup(child: safe));
+  }
 }

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -9,10 +11,28 @@ import 'package:superxd/theme/campus_glass_button.dart';
 // 越界与 iOS、鸿蒙一致用弹性回弹，只平移内容。Android 默认的拉伸越界会给整个列表套图像滤镜，
 // 列表里的玻璃在滤镜下取不到背景，拉到边缘或快速甩到边缘时就退成底色实板。显式指定夹紧的列表（今天页切日）不受影响。
 // [人工决策-2026-10-03 19:52:06] 保留弹性回弹，取代设计文档旧的“页面与列表不做弹性过冲”；列表 stagger 与转场弹簧仍不做。
+class _CampusBouncingScrollPhysics extends BouncingScrollPhysics {
+  const _CampusBouncingScrollPhysics({super.parent, super.decelerationRate});
+
+  @override
+  _CampusBouncingScrollPhysics applyTo(ScrollPhysics? ancestor) =>
+      _CampusBouncingScrollPhysics(parent: buildParent(ancestor), decelerationRate: decelerationRate);
+
+  // 临界阻尼快速收尾：越界回弹干脆到位，不拖一段近一秒的亚像素蠕动尾巴阻塞列表末尾控件的首按命中。
+  @override
+  SpringDescription get spring => SpringDescription.withDampingRatio(mass: .5, stiffness: 200, ratio: 1);
+
+  @override
+  Tolerance toleranceFor(ScrollMetrics position) {
+    final base = super.toleranceFor(position);
+    return Tolerance(velocity: math.max(base.velocity, 20), distance: base.distance, time: base.time);
+  }
+}
+
 class CampusScrollBehavior extends MaterialScrollBehavior {
   const CampusScrollBehavior();
   @override
-  ScrollPhysics getScrollPhysics(BuildContext context) => const BouncingScrollPhysics();
+  ScrollPhysics getScrollPhysics(BuildContext context) => const _CampusBouncingScrollPhysics();
   @override
   Widget buildOverscrollIndicator(BuildContext context, Widget child, ScrollableDetails details) => child;
   // iOS 惯例：拖动滚动区时收起键盘（同系统的设置与信息）；安卓照旧不收。

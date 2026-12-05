@@ -19,6 +19,7 @@ class DisplaySettings extends ChangeNotifier {
   DisplaySettings.memory({Directory? wallpaperDirectory, this.fontPacks})
     : _database = null,
       _wallpaper = wallpaperDirectory == null ? null : WallpaperStore(wallpaperDirectory) {
+    _persisted = _snapshot();
     _watchFontPacks();
   }
   DisplaySettings._(
@@ -36,6 +37,7 @@ class DisplaySettings extends ChangeNotifier {
     this._wallpaperFade,
     this._classNowCollapsed,
   ) {
+    _persisted = _snapshot();
     _watchFontPacks();
   }
   final Database? _database;
@@ -324,7 +326,8 @@ class DisplaySettings extends ChangeNotifier {
   // 此刻卡收起或展开：外观立即更新，落库在保存锁内排队（见 classNowCollapsed）。
   Future<void> setClassNowCollapsed(bool value) {
     classNowCollapsed.value = value;
-    return _saveLock.synchronized(() => _write(classNowCollapsed: value));
+    _apply(classNowCollapsed: value);
+    return _saveLock.synchronized(_persist);
   }
 
   void _checkLook(({int blur, int fade}) look) {
@@ -337,17 +340,59 @@ class DisplaySettings extends ChangeNotifier {
     if (wallpaper == null) throw StateError('不支持自定义壁纸');
     return _saveLock.synchronized(() async {
       final name = await wallpaper.import(source);
-      await _write(wallpaperFile: name, wallpaperTone: tone);
+      _apply(wallpaperFile: name, wallpaperTone: tone);
+      await _persist();
       await wallpaper.prune(name);
     });
   }
 
-  Future<void> clearWallpaper() => _saveLock.synchronized(() async {
-    await _write(clearWallpaper: true);
-    await _wallpaper?.prune(null);
-  });
+  Future<void> clearWallpaper() {
+    _apply(clearWallpaper: true);
+    return _saveLock.synchronized(() async {
+      await _persist();
+      await _wallpaper?.prune(null);
+    });
+  }
+
+  late ({
+    double textSize,
+    String paletteId,
+    String fontId,
+    ThemeMode themeMode,
+    String glassMode,
+    String? wallpaperFile,
+    String? wallpaperTone,
+    int wallpaperBlur,
+    int wallpaperFade,
+    bool classNowCollapsed,
+  }) _persisted;
+
+  ({
+    double textSize,
+    String paletteId,
+    String fontId,
+    ThemeMode themeMode,
+    String glassMode,
+    String? wallpaperFile,
+    String? wallpaperTone,
+    int wallpaperBlur,
+    int wallpaperFade,
+    bool classNowCollapsed,
+  }) _snapshot() => (
+    textSize: _textSize,
+    paletteId: _paletteId,
+    fontId: _fontId,
+    themeMode: _themeMode,
+    glassMode: _glassMode,
+    wallpaperFile: _wallpaperFile,
+    wallpaperTone: _wallpaperTone,
+    wallpaperBlur: _wallpaperBlur,
+    wallpaperFade: _wallpaperFade,
+    classNowCollapsed: _classNowCollapsed,
+  );
 
   // [人工决策-2026-09-25 17:43:48] 配色/字体/字号属于设备，切账号保留；锁内合并完整快照，防快速切换覆盖其他设置。
+  // 内存态与监听通知先同步更新（冷启动后数据库线程忙时点选项也第一帧立即生效），完整快照落库在 _saveLock 内串行合并完成。
   Future<void> _save({
     double? textSize,
     String? paletteId,
@@ -356,18 +401,20 @@ class DisplaySettings extends ChangeNotifier {
     String? glassMode,
     int? wallpaperBlur,
     int? wallpaperFade,
-  }) => _saveLock.synchronized(() => _write(
-    textSize: textSize,
-    paletteId: paletteId,
-    fontId: fontId,
-    themeMode: themeMode,
-    glassMode: glassMode,
-    wallpaperBlur: wallpaperBlur,
-    wallpaperFade: wallpaperFade,
-  ));
+  }) {
+    _apply(
+      textSize: textSize,
+      paletteId: paletteId,
+      fontId: fontId,
+      themeMode: themeMode,
+      glassMode: glassMode,
+      wallpaperBlur: wallpaperBlur,
+      wallpaperFade: wallpaperFade,
+    );
+    return _saveLock.synchronized(_persist);
+  }
 
-  // 合并完整快照并落库，调用方须已持有 _saveLock；壁纸也属于设备，同一份快照里保存。
-  Future<void> _write({
+  void _apply({
     double? textSize,
     String? paletteId,
     String? fontId,
@@ -379,7 +426,7 @@ class DisplaySettings extends ChangeNotifier {
     int? wallpaperFade,
     bool? classNowCollapsed,
     bool clearWallpaper = false,
-  }) async {
+  }) {
     final nextTextSize = textSize ?? _textSize,
         nextPalette = paletteId ?? _paletteId,
         nextFont = fontId ?? _fontId,
@@ -401,19 +448,6 @@ class DisplaySettings extends ChangeNotifier {
         nextBlur != _wallpaperBlur ||
         nextFade != _wallpaperFade;
     if (!appearance && nextCollapsed == _classNowCollapsed) return;
-    await _database?.insert('display_settings', {
-      'id': 1,
-      'text_scale': nextTextSize,
-      'palette_id': nextPalette,
-      'font_id': nextFont,
-      'theme_mode': nextMode.name,
-      'glass_mode': nextGlass,
-      'wallpaper_file': nextFile,
-      'wallpaper_tone': nextTone,
-      'wallpaper_blur': nextBlur,
-      'wallpaper_fade': nextFade,
-      'class_now_collapsed': nextCollapsed ? 1 : 0,
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
     _textSize = nextTextSize;
     _paletteId = nextPalette;
     _fontId = nextFont;
@@ -427,6 +461,46 @@ class DisplaySettings extends ChangeNotifier {
     if (!appearance) return;
     _shownFont = fontInUse;
     notifyListeners();
+  }
+
+  // 把最新完整快照写入数据库，调用方须已持有 _saveLock；并发连改已被上一轮顺带落库时不重复写。
+  Future<void> _persist() async {
+    final target = _snapshot();
+    if (target == _persisted) return;
+    try {
+      await _database?.insert('display_settings', {
+        'id': 1,
+        'text_scale': target.textSize,
+        'palette_id': target.paletteId,
+        'font_id': target.fontId,
+        'theme_mode': target.themeMode.name,
+        'glass_mode': target.glassMode,
+        'wallpaper_file': target.wallpaperFile,
+        'wallpaper_tone': target.wallpaperTone,
+        'wallpaper_blur': target.wallpaperBlur,
+        'wallpaper_fade': target.wallpaperFade,
+        'class_now_collapsed': target.classNowCollapsed ? 1 : 0,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      _persisted = target;
+    } catch (_) {
+      if (_snapshot() == target) {
+        _textSize = _persisted.textSize;
+        _paletteId = _persisted.paletteId;
+        _fontId = _persisted.fontId;
+        _themeMode = _persisted.themeMode;
+        _glassMode = _persisted.glassMode;
+        _wallpaperFile = _persisted.wallpaperFile;
+        _wallpaperTone = _persisted.wallpaperTone;
+        _wallpaperBlur = _persisted.wallpaperBlur;
+        _wallpaperFade = _persisted.wallpaperFade;
+        _classNowCollapsed = _persisted.classNowCollapsed;
+        classNowCollapsed.value = _persisted.classNowCollapsed;
+        wallpaperLook.value = (blur: _persisted.wallpaperBlur, fade: _persisted.wallpaperFade);
+        _shownFont = fontInUse;
+        notifyListeners();
+      }
+      rethrow;
+    }
   }
   Future<void> close() async {
     await _database?.close();

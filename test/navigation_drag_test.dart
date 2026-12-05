@@ -127,13 +127,64 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.getCenter(_capsule).dx, closeTo(tester.getCenter(find.text('服务')).dx, .1));
 
-    final hold = await tester.startGesture(tester.getCenter(find.text('服务')));
-    await tester.pump(const Duration(milliseconds: 80));
+    final hold = await tester.startGesture(tester.getCenter(find.text('消息')));
+    await tester.pump(const Duration(milliseconds: 200));
     await tester.pump(const Duration(milliseconds: 40));
     expect(lens, findsOneWidget);
     await hold.up();
     await tester.pumpAndSettle();
+    expect(selected, 2);
     expect(lens, findsNothing);
     expect(tester.widget<Opacity>(find.ancestor(of: _capsule, matching: find.byType(Opacity)).first).opacity, 1);
+  });
+
+  testWidgets('快速拖动后手指停住并伴有高频触控微抖时果冻速度迅速归零、不持续抖动排帧，透镜两端与栏边齐平', (tester) async {
+    campusGlassReady.value = true;
+    addTearDown(() => campusGlassReady.value = false);
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: CampusGlassScope(
+        mode: CampusGlassMode.full,
+        capped: false,
+        child: Scaffold(
+          body: Align(
+            alignment: Alignment.bottomCenter,
+            child: DragNavigationBar(selected: 0, onSelected: (_) {}),
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final lens = find.byType(liquid.AnimatedGlassIndicator);
+    final panel = tester.getRect(find.byType(GlassPanel));
+    final start = tester.getCenter(find.text('今天'));
+    final stop = tester.getCenter(find.text('消息'));
+    var elapsed = Duration.zero;
+    final drag = await tester.startGesture(start);
+    for (var step = 1; step <= 4; step++) {
+      elapsed += const Duration(milliseconds: 16);
+      await drag.moveTo(Offset.lerp(start, stop, step / 4)!, timeStamp: elapsed);
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(lens, findsOneWidget);
+    final moving = tester.widget<liquid.AnimatedGlassIndicator>(lens);
+    expect(moving.velocity.abs(), greaterThan(0));
+    expect(moving.paintInnerShadow, isFalse);
+    // 静止胶囊距栏外沿 12，横向鼓出恰好 12：落到首尾槽时透镜外沿不悬出底栏之外。
+    expect(moving.expansion, const EdgeInsets.symmetric(horizontal: 12, vertical: 10));
+    expect(panel.width, greaterThan(0));
+
+    // 模拟手指停在原处、高采样率电容屏每 4ms 产生 ±0.4dp 微抖：速度须衰减归零并停掉帧调度。
+    for (var tick = 0; tick < 16; tick++) {
+      elapsed += const Duration(milliseconds: 4);
+      final jitter = tick.isEven ? .4 : -.4;
+      await drag.moveTo(Offset(stop.dx + jitter, stop.dy), timeStamp: elapsed);
+      await tester.pump(const Duration(milliseconds: 4));
+    }
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(tester.widget<liquid.AnimatedGlassIndicator>(lens).velocity, 0);
+    expect(tester.binding.hasScheduledFrame, isFalse);
+    await drag.up();
+    await tester.pumpAndSettle();
   });
 }

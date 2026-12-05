@@ -102,4 +102,17 @@ class _AnchoredScrollPosition extends ScrollPositionWithSingleContext {
     controller.release();
     super.jumpTo(value);
   }
+
+  // 越界回弹和低速收尾阶段不开启视图级 IgnorePointer：滚到页底立刻点选项（如界面页末尾的玻璃效果分段控件）第一下就命中；
+  // 只有高速惯性飞滚时才先刹停列表、不误触滑过的行。
+  @override
+  void goBallistic(double velocity) {
+    final simulation = physics.createBallisticSimulation(this, velocity);
+    if (simulation == null) {
+      goIdle();
+      return;
+    }
+    final ignore = (activity?.shouldIgnorePointer ?? false) && !outOfRange && velocity.abs() > 180;
+    beginActivity(BallisticScrollActivity(this, simulation, context.vsync, ignore));
+  }
 }
