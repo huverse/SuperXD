@@ -216,7 +216,7 @@ jobs:
           SUPERXD_AMAP_WEB_SECRET: ${{ secrets.AMAP_WEB_SECRET }}
           SUPERXD_SVPARSE_KEY: ${{ secrets.SVPARSE_KEY }}
         run: |
-          bash tool/ci_native_retry.sh flutter build apk --release --flavor alpha --split-per-abi --split-debug-info=build/release_symbols \
+          bash tool/ci_native_retry.sh flutter build apk --release --flavor alpha --split-per-abi --obfuscate --split-debug-info=build/release_symbols \
             --dart-define=SUPERXD_RELAY="$SUPERXD_RELAY" --dart-define=SUPERXD_AMAP_WEB_KEY="$SUPERXD_AMAP_WEB_KEY" \
             --dart-define=SUPERXD_AMAP_WEB_SECRET="$SUPERXD_AMAP_WEB_SECRET" --dart-define=SUPERXD_SVPARSE_KEY="$SUPERXD_SVPARSE_KEY"
       - name: 删除签名配置
@@ -304,7 +304,7 @@ jobs:
           SUPERXD_AMAP_WEB_SECRET: ${{ secrets.AMAP_WEB_SECRET }}
           SUPERXD_SVPARSE_KEY: ${{ secrets.SVPARSE_KEY }}
         run: |
-          bash tool/ci_native_retry.sh flutter build ios --release --no-codesign --flavor alpha --dart-define=SUPERXD_RELAY="$SUPERXD_RELAY" \
+          bash tool/ci_native_retry.sh flutter build ios --release --no-codesign --flavor alpha --obfuscate --split-debug-info=build/ios_release_symbols --dart-define=SUPERXD_RELAY="$SUPERXD_RELAY" \
             --dart-define=SUPERXD_AMAP_WEB_KEY="$SUPERXD_AMAP_WEB_KEY" --dart-define=SUPERXD_AMAP_WEB_SECRET="$SUPERXD_AMAP_WEB_SECRET" --dart-define=SUPERXD_SVPARSE_KEY="$SUPERXD_SVPARSE_KEY"
       - name: 核对与打包
         run: |
@@ -345,13 +345,14 @@ jobs:
           set -euo pipefail
           mkdir -p dsym
           find build/ios -maxdepth 3 -name '*.dSYM' -print0 | xargs -0 -I{} cp -R {} dsym/
-          # 没有 dSYM 不挡发版，只提醒（Release-alpha 配置是 dwarf-with-dsym，正常都有）。
-          if [ -z "$(ls dsym)" ]; then echo "::warning::没找到 dSYM"; exit 0; fi
+          if [ -z "$(ls dsym)" ]; then echo "::error::iOS Release 构建没找到 dSYM"; exit 1; fi
           (cd dsym && zip -qry "../SuperXD-$VERSION-ios-dSYMs.zip" .)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: release-ios-dsyms
-          path: SuperXD-${{ env.VERSION }}-ios-dSYMs.zip
+          path: |
+            SuperXD-${{ env.VERSION }}-ios-dSYMs.zip
+            build/ios_release_symbols/
           retention-days: 90
 
   github:

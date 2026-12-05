@@ -299,8 +299,8 @@ class CinemaProxy {
         return (await _http.fetch(uri, headers, limit: _probeBytes, timeout: probeBudget, range: 'bytes=0-1', cancel: stop.future)).status < 400;
       } on CinemaHttpException catch (error) {
         // 分片比上限大说明对方没理 Range、直接给了整段：取得到。
-        if (error.message == '回复太大') return true;
-        return error.message == '超时' ? null : false;
+        if (error.kind == CinemaHttpErrorKind.tooLarge) return true;
+        return error.kind == CinemaHttpErrorKind.timeout ? null : false;
       } on http.RequestAbortedException {
         return null;
       }

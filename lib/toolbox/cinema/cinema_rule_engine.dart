@@ -72,7 +72,7 @@ Object? decodeCinemaJson(String raw) {
   try {
     return jsonDecode(raw);
   } on FormatException {
-    throw const CinemaRuleException('返回的不是 JSON');
+    throw const CinemaRuleException('返回的不是 JSON', kind: CinemaRuleErrorKind.notJson);
   }
 }
 
@@ -125,8 +125,8 @@ List<CinemaHit> parseCinemaSearch(String raw, CinemaRule rule, {Uri? base}) {
 void _expectList(Object? document, String listPath) {
   if (!listPath.endsWith('[*]')) return;
   final containers = _compiledCinemaPath(listPath.substring(0, listPath.length - 3)).readValues(document);
-  if (containers.isEmpty) throw const CinemaRuleException('回复里没有结果列表');
-  if (containers.any((value) => value != null && value is! List)) throw const CinemaRuleException('结果列表格式不对');
+  if (containers.isEmpty) throw const CinemaRuleException('回复里没有结果列表', kind: CinemaRuleErrorKind.noList);
+  if (containers.any((value) => value != null && value is! List)) throw const CinemaRuleException('结果列表格式不对', kind: CinemaRuleErrorKind.badList);
 }
 
 // 选集：详情回复整份按 chapterApiConfig 解，相对地址按选集请求的地址补全。

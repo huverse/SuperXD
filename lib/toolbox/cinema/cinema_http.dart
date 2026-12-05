@@ -28,9 +28,12 @@ const cinemaRedirectLimit = 5;
 // 片源回这些状态码算「拒绝访问」（CinemaFailureKind.refused）：要登录、被禁、要代理认证、限流、按法律屏蔽。
 const cinemaRefusedStatuses = {401, 403, 407, 429, 451};
 
+enum CinemaHttpErrorKind { timeout, tooLarge, unreachable, badAddress, tooManyRedirects, httpStatus, other }
+
 class CinemaHttpException implements Exception {
-  const CinemaHttpException(this.message, {this.status, this.refused = false, this.challenge = false, this.stage});
+  const CinemaHttpException(this.message, {this.kind = CinemaHttpErrorKind.other, this.status, this.refused = false, this.challenge = false, this.stage});
   final String message;
+  final CinemaHttpErrorKind kind;
   final int? status;
   // 超时卡在哪一步，只进开发者模式的日志：CampusHttpTimeout 的 stage，或 forward（境外转发那头取片源超时）。
   final String? stage;
@@ -104,28 +107,29 @@ class CinemaHttp {
         cancel: cancel,
       );
     } on TimeoutException catch (error) {
-      throw CinemaHttpException('超时', stage: error is CampusHttpTimeout ? error.stage : null);
+      throw CinemaHttpException('超时', kind: CinemaHttpErrorKind.timeout, stage: error is CampusHttpTimeout ? error.stage : null);
     } on CampusHttpTooLarge {
-      throw const CinemaHttpException('回复太大');
+      throw const CinemaHttpException('回复太大', kind: CinemaHttpErrorKind.tooLarge);
     } on http.RequestAbortedException {
       rethrow;
     } catch (error, stack) {
       campusLog('[Cinema] action=request errorType=${error.runtimeType}\n$stack');
-      throw const CinemaHttpException('连不上');
+      throw const CinemaHttpException('连不上', kind: CinemaHttpErrorKind.unreachable);
     }
     final forwardError = forward == null ? null : response.headers['x-forward-error'];
     if (forwardError != null) {
       throw switch (forwardError) {
-        'timeout' => const CinemaHttpException('超时', stage: 'forward'),
-        'too_large' => const CinemaHttpException('回复太大'),
-        'unreachable' => const CinemaHttpException('连不上'),
-        _ => CinemaHttpException('转发不可用（HTTP ${response.statusCode}）', status: response.statusCode),
+        'timeout' => const CinemaHttpException('超时', kind: CinemaHttpErrorKind.timeout, stage: 'forward'),
+        'too_large' => const CinemaHttpException('回复太大', kind: CinemaHttpErrorKind.tooLarge),
+        'unreachable' => const CinemaHttpException('连不上', kind: CinemaHttpErrorKind.unreachable),
+        _ => CinemaHttpException('转发不可用（HTTP ${response.statusCode}）', kind: CinemaHttpErrorKind.httpStatus, status: response.statusCode),
       };
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       final challenge = cinemaChallenge(response);
       throw CinemaHttpException(
         challenge ? '暂不可用（HTTP ${response.statusCode}，人机验证）' : '暂不可用（HTTP ${response.statusCode}）',
+        kind: CinemaHttpErrorKind.httpStatus,
         status: response.statusCode,
         refused: challenge || cinemaRefusedStatuses.contains(response.statusCode),
         challenge: challenge,
@@ -142,25 +146,25 @@ class CinemaHttp {
     for (var hop = 0; hop <= cinemaRedirectLimit; hop++) {
       if (!cinemaPublicUrl(current)) {
         campusLog('[Cinema] action=fetch blocked=private hop=$hop');
-        throw const CinemaHttpException('地址不对');
+        throw const CinemaHttpException('地址不对', kind: CinemaHttpErrorKind.badAddress);
       }
       final left = timeout - watch.elapsed;
-      if (left <= Duration.zero) throw const CinemaHttpException('超时');
+      if (left <= Duration.zero) throw const CinemaHttpException('超时', kind: CinemaHttpErrorKind.timeout);
       final http.Response response;
       try {
         response = await _media.send('GET', current, timeout: left, limit: limit, followRedirects: false, headers: {...headers, 'range': ?range}, cancel: cancel);
       } on TimeoutException {
-        throw const CinemaHttpException('超时');
+        throw const CinemaHttpException('超时', kind: CinemaHttpErrorKind.timeout);
       } on CampusHttpTooLarge {
-        throw const CinemaHttpException('回复太大');
+        throw const CinemaHttpException('回复太大', kind: CinemaHttpErrorKind.tooLarge);
       } on CampusHttpPrivateAddress {
         campusLog('[Cinema] action=fetch blocked=private_address hop=$hop');
-        throw const CinemaHttpException('地址不对');
+        throw const CinemaHttpException('地址不对', kind: CinemaHttpErrorKind.badAddress);
       } on http.RequestAbortedException {
         rethrow;
       } catch (error, stack) {
         campusLog('[Cinema] action=fetch errorType=${error.runtimeType}\n$stack');
-        throw const CinemaHttpException('连不上');
+        throw const CinemaHttpException('连不上', kind: CinemaHttpErrorKind.unreachable);
       }
       final location = response.headers['location'];
       if (response.statusCode >= 300 && response.statusCode < 400 && location != null) {
@@ -169,7 +173,7 @@ class CinemaHttp {
       }
       return CinemaFetched(uri: current, status: response.statusCode, bytes: response.bodyBytes, contentType: response.headers['content-type']);
     }
-    throw const CinemaHttpException('跳转太多');
+    throw const CinemaHttpException('跳转太多', kind: CinemaHttpErrorKind.tooManyRedirects);
   }
 
   void close() {

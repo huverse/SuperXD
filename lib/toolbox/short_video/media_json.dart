@@ -53,8 +53,9 @@ ParseResult normalizeMediaJson(Map<String, dynamic> data, Uri sourceUrl, String 
     }
   }
 
+  const maxAlbumItems = 500;
   String text(Object? value, int length) => value is String
-      ? value.substring(0, value.length.clamp(0, length))
+      ? String.fromCharCodes(value.runes.take(length))
       : '';
   final type = text(data['type'], 20).toLowerCase();
   if (type != 'image' && type != 'live') {
@@ -62,7 +63,7 @@ ParseResult normalizeMediaJson(Map<String, dynamic> data, Uri sourceUrl, String 
   }
   final backups = data['video_backup'];
   if (backups is List) {
-    for (var index = 0; index < backups.length.clamp(0, 9); index++) {
+    for (var index = 0; index < backups.length.clamp(0, maxAlbumItems); index++) {
       final entry = backups[index];
       append(
         entry is Map ? entry['url'] : entry,
@@ -75,10 +76,10 @@ ParseResult normalizeMediaJson(Map<String, dynamic> data, Uri sourceUrl, String 
   }
   final images = data['images'];
   if (images is List) {
-    if (images.length > 100) {
+    if (images.length > maxAlbumItems) {
       throw const ParseFailure(
         ParseFailureCode.unsupported,
-        '图集超过100项，请缩小范围',
+        '图集超过500项，暂不支持解析',
       );
     }
     for (var index = 0; index < images.length; index++) {
@@ -93,8 +94,8 @@ ParseResult normalizeMediaJson(Map<String, dynamic> data, Uri sourceUrl, String 
   }
   final live = data['live_photo'];
   if (live is List) {
-    if (live.length > 100) {
-      throw const ParseFailure(ParseFailureCode.unsupported, '实况图集超过100项');
+    if (live.length > maxAlbumItems) {
+      throw const ParseFailure(ParseFailureCode.unsupported, '实况图集超过500项，暂不支持解析');
     }
     for (var index = 0; index < live.length; index++) {
       final entry = live[index];
@@ -122,8 +123,8 @@ ParseResult normalizeMediaJson(Map<String, dynamic> data, Uri sourceUrl, String 
       );
     }
   }
-  if (resources.where((item) => item.kind == MediaKind.image).length > 100) {
-    throw const ParseFailure(ParseFailureCode.unsupported, '图集超过100项');
+  if (resources.where((item) => item.kind == MediaKind.image).length > maxAlbumItems) {
+    throw const ParseFailure(ParseFailureCode.unsupported, '图集超过500项，暂不支持解析');
   }
   if (!resources.any((item) => item.kind != MediaKind.audio)) {
     throw const ParseFailure(

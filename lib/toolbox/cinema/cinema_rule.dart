@@ -14,9 +14,12 @@ const cinemaPackageFormat = 1;
 
 final cinemaRuleIdPattern = RegExp(r'^[a-z0-9][a-z0-9_-]{0,31}$');
 
+enum CinemaRuleErrorKind { notJson, noList, badList, other }
+
 class CinemaRuleException implements Exception {
-  const CinemaRuleException(this.message);
+  const CinemaRuleException(this.message, {this.kind = CinemaRuleErrorKind.other});
   final String message;
+  final CinemaRuleErrorKind kind;
   @override
   String toString() => 'CinemaRuleException: $message';
 }
