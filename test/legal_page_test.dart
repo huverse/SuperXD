@@ -23,7 +23,8 @@ void main() {
     expect(find.textContaining('开发者收不到'), findsOneWidget);
     expect(find.textContaining('HTTP 明文'), findsWidgets);
     final scrollable = find.byType(Scrollable).first;
-    // 按文档顺序往下滚。
+    // 按文档顺序往下滚。正文按段落懒加载，同一小节滚到后面时节标题已移出视口，因此每个节标题只定位一次。
+    String? lastTitle;
     for (final (title, fragment) in [
       ('一、处理者与服务器', '你同意本政策之前，应用不会自动联网'),
       ('一、处理者与服务器', '服务器能看到你的 IP 地址，只用来限流'),
@@ -35,9 +36,9 @@ void main() {
       // 11-14 私信跟着应用账号（人工决策见 social/social_service.dart）：服务器能看出账号之间的好友关系、换手机时公钥由服务器转交，都要写明。
       ('四、私信', '所以服务器知道哪些应用账号互为好友'),
       ('四、私信', '新手机的好友名单和公钥由服务器给出'),
+      ('七、百宝箱：学习通签到', '本机不存签到记录和群消息'),
       ('七、百宝箱：学习通签到', '打开位置签到时申请定位权限（仅使用期间）'),
       ('七、百宝箱：学习通签到', '在本机换算，不发给高德'),
-      ('七、百宝箱：学习通签到', '本机不存签到记录和群消息'),
       ('八、百宝箱：快递（拼多多）', '会让你其他设备上的拼多多下线'),
       ('八、百宝箱：快递（拼多多）', '身份码是取件凭证，不写入文件，也不进日志'),
       // 11-20 电影院（人工决策见 lib/page/legal_page.dart 的 11-20 12:15:42 那条）：片名同意后才发给第三方、境外转发写明、视频不经开发者的服务器。
@@ -58,20 +59,20 @@ void main() {
       ('十三、本机存储、日志与诊断包', '本机留一份约 1MB 的错误记录'),
       ('十三、本机存储、日志与诊断包', '只在你点「导出日志」时存到 Download/SuperXD'),
       ('十三、本机存储、日志与诊断包', '只有你点「上传诊断包」并确认后才发送'),
-      ('十四、你的选择与权利', '撤回同意'),
       ('十四、你的选择与权利', '这时应用账号、经服务器的私信、挑战与积分、解锁和节日抽奖都不联网'),
+      ('十四、你的选择与权利', '撤回同意'),
       ('十五、未成年人', '未满 14 周岁'),
       ('十六、政策更新与联系方式', '私下联系开发者：QQ 209320162，邮箱 vbhcchhvvvhh@gmail.com'),
-      ('附录一 第三方 SDK 与服务', 'https://lbs.amap.com/pages/privacy/'),
       ('附录一 第三方 SDK 与服务', '当前位置由手机系统定位提供、不经高德'),
+      ('附录一 第三方 SDK 与服务', 'https://lbs.amap.com/pages/privacy/'),
       ('附录一 第三方 SDK 与服务', 'zxing-cpp（开源，经 flutter_zxing 集成）'),
       ('附录一 第三方 SDK 与服务', '在本机识别、不联网'),
       ('附录一 第三方 SDK 与服务', 'com.hihonor.mcs:ads-identifier'),
-      ('附录一 第三方 SDK 与服务', 'https://opendocs.alipay.com/common/02kiq3'),
       ('附录一 第三方 SDK 与服务', '本应用不申请电话权限，IMEI、IMSI 这类它拿不到'),
-      ('附录一 第三方 SDK 与服务', '拼多多（pinduoduo.com、yangkeduo.com）'),
+      ('附录一 第三方 SDK 与服务', 'https://opendocs.alipay.com/common/02kiq3'),
       ('附录一 第三方 SDK 与服务', '网易易盾行为式验证码（杭州网易智企科技有限公司'),
       ('附录一 第三方 SDK 与服务', '本应用关掉了它的崩溃与日志上报'),
+      ('附录一 第三方 SDK 与服务', '拼多多（pinduoduo.com、yangkeduo.com）'),
       ('附录一 第三方 SDK 与服务', '胖乖生活（qiekj.com）和它的饮水机合作方 apwork.cn'),
       ('附录二 系统权限', '相机：扫码（加好友、签到二维码、代签码、住理生活和胖乖生活的设备码）'),
       ('附录二 系统权限', '位置：学习通位置签到、胖乖生活找附近门店和打开设备，仅使用期间、用到时读一次'),
@@ -82,7 +83,11 @@ void main() {
       ('附录三 保存期限', '注销应用账号不提前删除抽签结果'),
       ('附录三 保存期限', '诊断包 30 天后删除'),
     ]) {
-      await tester.scrollUntilVisible(find.text(title), 300, scrollable: scrollable);
+      if (title != lastTitle) {
+        await tester.scrollUntilVisible(find.text(title), 300, scrollable: scrollable);
+        lastTitle = title;
+      }
+      await tester.scrollUntilVisible(find.textContaining(fragment), 300, scrollable: scrollable);
       await tester.pumpAndSettle();
       expect(find.textContaining(fragment), findsOneWidget);
     }
@@ -108,21 +113,20 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('用户协议'), findsOneWidget);
       final scrollable = find.byType(Scrollable).first;
-      await tester.scrollUntilVisible(find.text('一、SuperXD 是什么'), 300, scrollable: scrollable);
-      expect(find.textContaining('不是学校官方应用'), findsOneWidget);
-      await tester.scrollUntilVisible(find.text('二、开源许可'), 300, scrollable: scrollable);
-      expect(find.textContaining('GNU GPL v3.0'), findsOneWidget);
-      await tester.scrollUntilVisible(find.text('四、私信'), 300, scrollable: scrollable);
-      expect(find.textContaining('开发者无法查看'), findsOneWidget);
-      await tester.scrollUntilVisible(find.text('五、百宝箱'), 300, scrollable: scrollable);
-      expect(find.textContaining('开发者不提供、不存放任何影视内容'), findsOneWidget);
-      expect(find.textContaining('遵守拼多多的服务条款'), findsOneWidget);
-      expect(find.textContaining('遵守住理生活的服务条款'), findsOneWidget);
-      await tester.scrollUntilVisible(find.text('六、应用更新'), 300, scrollable: scrollable);
-      expect(find.textContaining('可能要求先更新再继续使用'), findsOneWidget);
-      await tester.scrollUntilVisible(find.text('七、节日活动与红包'), 300, scrollable: scrollable);
-      expect(find.textContaining('不是商业抽奖'), findsOneWidget);
-      expect(find.textContaining('每个应用账号每次活动只能抽一次'), findsOneWidget);
+      for (final (title, fragments) in [
+        ('一、SuperXD 是什么', ['不是学校官方应用']),
+        ('二、开源许可', ['GNU GPL v3.0']),
+        ('四、私信', ['开发者无法查看']),
+        ('五、百宝箱', ['开发者不提供、不存放任何影视内容', '遵守拼多多的服务条款', '遵守住理生活的服务条款']),
+        ('六、应用更新', ['可能要求先更新再继续使用']),
+        ('七、节日活动与红包', ['不是商业抽奖', '每个应用账号每次活动只能抽一次']),
+      ]) {
+        await tester.scrollUntilVisible(find.text(title), 300, scrollable: scrollable);
+        for (final fragment in fragments) {
+          await tester.scrollUntilVisible(find.textContaining(fragment), 300, scrollable: scrollable);
+          expect(find.textContaining(fragment), findsOneWidget);
+        }
+      }
       expect(find.textContaining('待替换'), findsNothing);
       expect(tester.takeException(), isNull);
       // 换主题前卸载，否则复用的列表停在上一轮的滚动位置。

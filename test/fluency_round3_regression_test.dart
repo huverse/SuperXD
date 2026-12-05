@@ -280,6 +280,40 @@ void main() {
 
     await tester.pumpAndSettle();
     expect(viewport().scrollCacheExtent, const ScrollCacheExtent.pixels(250), reason: '转场停稳后恢复标准预取保证长滚顺滑');
+
+    // 协议与隐私政策正文必须在 Scaffold 的 Material 默认样式下排版，绝不能继承路由根部的黄色双下划线 / monospace / w900 兜底样式。
+    void expectCleanLegalParagraphStyles() {
+      var checkedParagraphs = 0;
+      for (final paragraph in tester.allRenderObjects.whereType<RenderParagraph>()) {
+        paragraph.text.visitChildren((span) {
+          final style = span.style;
+          if (style != null) {
+            checkedParagraphs++;
+            expect(style.decoration, isNot(TextDecoration.underline), reason: '正文不得出现无 Material 祖先导致的双下划线');
+            expect(style.decorationStyle, isNot(TextDecorationStyle.double), reason: '正文不得出现双下划线兜底样式');
+            expect(style.decorationColor, isNot(const Color(0xffffff00)), reason: '正文不得出现黄色兜底下划线色');
+            expect(style.fontWeight, isNot(FontWeight.w900), reason: '正文不得回落为 w900 兜底粗体');
+            expect(style.fontFamily, isNot('monospace'), reason: '正文不得回落为根部 monospace 兜底字体');
+          }
+          return true;
+        });
+      }
+      expect(checkedParagraphs, greaterThan(5));
+    }
+
+    expectCleanLegalParagraphStyles();
+
+    // 用户协议（privacy: false）也做同样校验，避免仅验证隐私政策漏掉另一入口。
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: const LegalPage(privacy: false),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('用户协议'), findsOneWidget);
+    expectCleanLegalParagraphStyles();
     await tester.pumpWidget(const SizedBox());
   });
 

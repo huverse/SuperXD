@@ -567,18 +567,39 @@ Future<bool> showLegalUpdateNotice(BuildContext context) async => await showCamp
   ),
 ) == true;
 
-final class _LegalSectionData {
-  const _LegalSectionData(this.title, this.lines);
-  final String title;
-  final List<CampusProseLine> lines;
+sealed class _LegalRow {
+  const _LegalRow();
 }
 
-List<_LegalSectionData> _parseLegalSections(List<({String title, String body})> sections) => List<_LegalSectionData>.unmodifiable([
-  for (final section in sections) _LegalSectionData(section.title, CampusProse.parse(section.body)),
-]);
+final class _LegalDateRow extends _LegalRow {
+  const _LegalDateRow();
+}
 
-final List<_LegalSectionData> _parsedTermsSections = _parseLegalSections(_termsSections);
-final List<_LegalSectionData> _parsedPrivacySections = _parseLegalSections(_privacySections);
+final class _LegalTitleRow extends _LegalRow {
+  const _LegalTitleRow(this.title);
+  final String title;
+}
+
+final class _LegalProseRow extends _LegalRow {
+  const _LegalProseRow(this.line, {required this.bottomGap});
+  final CampusProseLine line;
+  final double bottomGap;
+}
+
+List<_LegalRow> _flattenLegalSections(List<({String title, String body})> sections) {
+  final rows = <_LegalRow>[const _LegalDateRow()];
+  for (final section in sections) {
+    rows.add(_LegalTitleRow(section.title));
+    final lines = CampusProse.parse(section.body);
+    for (var i = 0; i < lines.length; i++) {
+      rows.add(_LegalProseRow(lines[i], bottomGap: i == lines.length - 1 ? 34 : 10));
+    }
+  }
+  return List<_LegalRow>.unmodifiable(rows);
+}
+
+final List<_LegalRow> _flattenedTermsRows = _flattenLegalSections(_termsSections);
+final List<_LegalRow> _flattenedPrivacyRows = _flattenLegalSections(_privacySections);
 
 class LegalPage extends StatefulWidget {
   const LegalPage({super.key, required this.privacy});
@@ -626,101 +647,96 @@ class _LegalPageState extends State<LegalPage> {
   Widget build(BuildContext context) {
     // [人工决策-2026-10-19 18:51:59] 正文按行排版：段内小标题半粗、行间留白、编号悬挂缩进，文字不变（用户从整段文字、
     // 这一种与再分卡片三种实物中选定；分卡片后每行字数变少、折行更多）。
-    // 将各节正文在静态期预解析为 CampusProseLine，并关闭 ListView 默认的逐节 RepaintBoundary：避免附录一、附录三等超长节在触边那一帧
-    // 分配数十 MB 离屏大图（光栅飙至 67ms），由 Impeller 直接按视口裁剪绘制文字图元；滑入转场期间 cacheExtent 收至 0 只排首屏。
-    final sections = widget.privacy ? _parsedPrivacySections : _parsedTermsSections;
+    // 将各节正文在静态期预展开为段落级扁平条目并关闭逐项 RepaintBoundary：避免附录一、附录三等超长节在触边那一帧
+    // 一次性排版数十段与分配大纹理（光栅飙至 67ms）；滑入转场期间 cacheExtent 收至 0 只排首屏。
+    final rows = widget.privacy ? _flattenedPrivacyRows : _flattenedTermsRows;
     final colors = CampusPalette.of(context);
     final theme = Theme.of(context);
     final titleStyle = theme.textTheme.titleMedium;
-    final proseBase = DefaultTextStyle.of(context).style.merge(
-      TextStyle(fontSize: 16, height: 1.6, color: colors.onSurface),
-    );
-    final proseStrong = proseBase.copyWith(fontWeight: FontWeight.w600);
     return CampusBackground(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: Column(
-          children: [
-            CampusTopBar(
-              // 至少 56 高、标题放不下时按实际的高长，不按字号倍数放大（同 section_pages.dart 的 SectionTitleBar）。
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 56),
-                // 返回图标对齐 16、标题从 56 起，同 AppBar（见 campus_theme.dart 的顶栏人工决策）。
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: Row(
-                    children: [
-                      const SizedBox(width: 4),
-                      IconButton(
-                        tooltip: '返回',
-                        onPressed: () => context.pop(),
-                        icon: CampusIcon(
-                          CampusIcons.back,
-                          color: colors.onSurface,
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      Expanded(
-                        child: Text(
-                          widget.privacy ? '隐私政策' : '用户协议',
-                          style: theme.textTheme.titleLarge,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            Expanded(
-              child: SafeArea(
-                bottom: false,
-                top: false,
-                child: Center(
+        body: Builder(
+          builder: (bodyContext) {
+            // 必须在 Scaffold 内部读取 Material 提供的 DefaultTextStyle，切勿在 Scaffold 外部读取（否则会继承根部黄色双下划线兜底样式）。
+            final proseBase = DefaultTextStyle.of(bodyContext).style.merge(
+              TextStyle(fontSize: 16, height: 1.6, color: colors.onSurface),
+            );
+            final proseStrong = proseBase.copyWith(fontWeight: FontWeight.w600);
+            return Column(
+              children: [
+                CampusTopBar(
+                  // 至少 56 高、标题放不下时按实际的高长，不按字号倍数放大（同 section_pages.dart 的 SectionTitleBar）。
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 800),
-                    child: CampusScrollFade(
-                      child: ListView.builder(
-                        addRepaintBoundaries: false,
-                        scrollCacheExtent: ScrollCacheExtent.pixels(_transitionSettled ? 250 : 0),
-                        padding: campusScrollPadding(context, const EdgeInsets.all(20)),
-                        itemCount: sections.length + 1,
-                        itemBuilder: (context, index) {
-                          if (index == 0) {
-                            return Padding(
-                              padding: const EdgeInsets.only(bottom: 24),
-                              child: Text(
-                                '更新日期：$legalUpdated',
-                                style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant),
-                              ),
-                            );
-                          }
-                          final section = sections[index - 1];
-                          return Padding(
-                            padding: const EdgeInsets.only(bottom: 24),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Text(section.title, style: titleStyle),
-                                const SizedBox(height: 10),
-                                for (final line in section.lines)
-                                  CampusProse.buildLine(
-                                    line,
-                                    base: proseBase,
-                                    strong: proseStrong,
-                                    bottomGap: 10,
-                                    spacerHeight: 10,
-                                  ),
-                              ],
+                    constraints: const BoxConstraints(minHeight: 56),
+                    // 返回图标对齐 16、标题从 56 起，同 AppBar（见 campus_theme.dart 的顶栏人工决策）。
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Row(
+                        children: [
+                          const SizedBox(width: 4),
+                          IconButton(
+                            tooltip: '返回',
+                            onPressed: () => context.pop(),
+                            icon: CampusIcon(
+                              CampusIcons.back,
+                              color: colors.onSurface,
                             ),
-                          );
-                        },
+                          ),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              widget.privacy ? '隐私政策' : '用户协议',
+                              style: theme.textTheme.titleLarge,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
                 ),
-              ),
-            ),
-          ],
+                Expanded(
+                  child: SafeArea(
+                    bottom: false,
+                    top: false,
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 800),
+                        child: CampusScrollFade(
+                          child: ListView.builder(
+                            addRepaintBoundaries: false,
+                            scrollCacheExtent: ScrollCacheExtent.pixels(_transitionSettled ? 250 : 0),
+                            padding: campusScrollPadding(bodyContext, const EdgeInsets.all(20)),
+                            itemCount: rows.length,
+                            itemBuilder: (context, index) => switch (rows[index]) {
+                              _LegalDateRow() => Padding(
+                                padding: const EdgeInsets.only(bottom: 24),
+                                child: Text(
+                                  '更新日期：$legalUpdated',
+                                  style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant),
+                                ),
+                              ),
+                              _LegalTitleRow(:final title) => Padding(
+                                padding: const EdgeInsets.only(bottom: 10),
+                                child: Text(title, style: titleStyle),
+                              ),
+                              _LegalProseRow(:final line, :final bottomGap) => CampusProse.buildLine(
+                                line,
+                                base: proseBase,
+                                strong: proseStrong,
+                                bottomGap: bottomGap,
+                                spacerHeight: 10,
+                              ),
+                            },
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
         ),
       ),
     );
