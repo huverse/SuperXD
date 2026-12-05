@@ -76,6 +76,6 @@ void main() {
     expect(textOf('SuperXD'), contains('GNU GENERAL PUBLIC LICENSE'));
     expect(textOf('Maple Mono NF CN'), contains('SIL Open Font License'));
     expect(textOf('Noto Serif SC'), contains('SIL OPEN FONT LICENSE'));
-    expect(textOf('SuperXD 第三方组件与改编来源'), contains('liquid_glass_widgets 1.8.1'));
+    expect(textOf('SuperXD 第三方组件与改编来源'), contains('liquid_glass_widgets 1.22.0'));
   });
 }

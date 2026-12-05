@@ -294,6 +294,7 @@ class FakeVideoParser implements ParseProvider {
     host: 'api.bugpk.com',
     version: '2',
     consentVersion: 'bugpk-short-video-1',
+    interval: Duration.zero,
   );
   @override
   bool supports(Uri uri) => true;
