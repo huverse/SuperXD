@@ -11,8 +11,9 @@ Color campusSurfaceFill(BuildContext context, {bool selected = false, bool solid
   return (selected ? Color.alphaBlend(palette.selectedFill, palette.surface) : palette.surface).withValues(alpha: opaque ? 1 : .91);
 }
 
-// [人工决策-2026-12-05 14:02:06] 普通内容卡片去掉不可见的 1.6% 颗粒纹理（FrostTexture，同下方 CampusSliverCard）与默认抗锯齿裁剪：
-// 每张卡少一层 RepaintBoundary 图层纹理、一个 drawRawPoints 批次和一次圆角裁剪（圆角背景与描边由 Material 的 shape 直接画，按压水波纹由 InkWell 的 borderRadius 裁）。
+// [人工决策-2026-12-05 14:02:06] 普通内容卡片去掉不可见的 1.6% 颗粒纹理（FrostTexture，同下方 CampusSliverCard）与多余圆角裁剪：
+// 内边距留足（四边 ≥ 12）的文字卡片不触及圆角弧，默认 Clip.none 省去 ClipRRectLayer（圆角底色描边由 Material shape 直接画，按压由 InkWell borderRadius 裁）；
+// 贴边铺色或画布的子视图（如 padding 为 0 的色板、画作、棋盘）自动用 Clip.antiAlias 裁齐圆角，调用方也可显式指定 clipBehavior。
 class CampusSurface extends StatelessWidget {
   const CampusSurface({
     super.key,
@@ -23,7 +24,7 @@ class CampusSurface extends StatelessWidget {
     this.onTap,
     this.onLongPress,
     this.margin = EdgeInsets.zero,
-    this.clipBehavior = Clip.none,
+    this.clipBehavior,
   });
   final Widget child;
   final EdgeInsetsGeometry padding;
@@ -33,16 +34,21 @@ class CampusSurface extends StatelessWidget {
   // 长按（带系统的长按反馈：安卓震动，同 InkWell）。
   final VoidCallback? onLongPress;
   final EdgeInsetsGeometry margin;
-  final Clip clipBehavior;
+  final Clip? clipBehavior;
   @override
   Widget build(BuildContext context) {
-    final content = Padding(padding: padding, child: child);
+    final resolvedPadding = padding.resolve(Directionality.of(context));
+    final effectiveClip = clipBehavior ??
+        (resolvedPadding.left < 12 || resolvedPadding.right < 12 || resolvedPadding.top < 12 || resolvedPadding.bottom < 12
+            ? Clip.antiAlias
+            : Clip.none);
+    final content = Padding(padding: resolvedPadding, child: child);
     return Padding(
       padding: margin,
       child: Material(
         color: campusSurfaceFill(context, selected: selected),
         elevation: 0,
-        clipBehavior: clipBehavior,
+        clipBehavior: effectiveClip,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(radius),
           // 选中：激活色实线描边（画在里沿，卡片尺寸不变）。

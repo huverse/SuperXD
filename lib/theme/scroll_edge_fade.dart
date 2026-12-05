@@ -136,7 +136,7 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
     final hidden = _bottom * .2;
     final maskLayer = (layer as ShaderMaskLayer? ?? ShaderMaskLayer())
       ..shader = _resolveShader(size)
-      ..maskRect = Offset.zero & size
+      ..maskRect = offset & size
       ..blendMode = BlendMode.dstIn;
     layer = maskLayer;
     context.pushLayer(
