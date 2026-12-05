@@ -1,5 +1,3 @@
-import 'dart:ui' as ui;
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,7 +9,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/page/date_rail.dart';
 
 void main() {
-  testWidgets('模糊遮罩弹窗共享进度，正反向都无骤变且可点击遮罩取消', (tester) async {
+  testWidgets('遮罩弹窗共享进度、不套整屏可变模糊，正反向都无骤变且可点击遮罩取消', (tester) async {
     await tester.pumpWidget(
       MaterialApp(
         theme: campusTheme(),
@@ -38,15 +36,15 @@ void main() {
         ),
       ),
     );
-    // 面板显隐与模糊取同一条路由进度：玻璃面板由面板自己淡入（此处玻璃未就绪，走实色淡入），系统弹窗整体改不透明度。
+    // [人工决策-2026-12-05 14:02:06] 面板显隐与暗色遮罩取同一条路由进度，不再给遮罩套逐帧变半径的整屏 BackdropFilter。
     Future<void> expectShared(String text, double Function() panelOpacity) async {
       final route = ModalRoute.of(tester.element(find.text(text)))!;
       expect(route.animation!.value, 0);
+      expect(find.byType(BackdropFilter), findsNothing);
       for (final elapsed in [75, 75, 75]) {
         await tester.pump(Duration(milliseconds: elapsed));
         final t = Curves.easeInOutCubic.transform(route.animation!.value);
-        final filter = tester.widget<BackdropFilter>(find.byType(BackdropFilter));
-        expect(filter.filter, ui.ImageFilter.blur(sigmaX: 5 * t, sigmaY: 5 * t));
+        expect(find.byType(BackdropFilter), findsNothing);
         expect(panelOpacity(), closeTo(t, .0001));
       }
     }
@@ -139,6 +137,31 @@ void main() {
     await tester.pump(const Duration(milliseconds: 120));
     final left = tester.getTopLeft(find.text('新页面')).dx;
     expect(left, inExclusiveRange(0, width * .5));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(find.text('新页面')).dx, 0);
+  });
+  testWidgets('新页第 2 帧异步展开耗时 480ms 时，首段卡顿补偿仍保留后续滑入过渡，不跳终态', (tester) async {
+    final navigator = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), navigatorKey: navigator, home: const SizedBox.expand(child: Text('旧页面'))));
+    final width = tester.getSize(find.byType(MaterialApp)).width;
+    var ready = false;
+    late StateSetter expand;
+    navigator.currentState!.push(CampusPageRoute<void>(builder: (context) => StatefulBuilder(builder: (context, setState) {
+      expand = setState;
+      if (ready) {
+        final watch = Stopwatch()..start();
+        while (watch.elapsedMilliseconds < 480) {}
+        ready = false;
+      }
+      return const SizedBox.expand(child: Text('新页面'));
+    })));
+    await tester.pump();
+    expand(() => ready = true);
+    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(milliseconds: 480));
+    expect(tester.getTopLeft(find.text('新页面')).dx, greaterThan(width * .4));
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(tester.getTopLeft(find.text('新页面')).dx, inExclusiveRange(0, width * .4));
     await tester.pumpAndSettle();
     expect(tester.getTopLeft(find.text('新页面')).dx, 0);
   });

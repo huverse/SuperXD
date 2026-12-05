@@ -139,7 +139,7 @@ class _ToolboxPageState extends State<ToolboxPage> {
               }),
             );
           }
-          if (snapshot.connectionState != ConnectionState.done) {
+          if (!widget.runtime.isInitialized && snapshot.connectionState != ConnectionState.done) {
             return const Center(child: CampusLoading(label: '正在准备百宝箱'));
           }
           return ListenableBuilder(

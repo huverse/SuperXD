@@ -419,6 +419,41 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  // [人工决策-2026-12-05 14:02:06] 页面推入/返回、分支切换、侧栏拖动与滚动期间暂停云雾重绘，停稳后从当前相位接着走。
+  testWidgets('转场、侧栏互动与列表滚动期间云雾暂停重绘，停稳后从原相位连续恢复', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      home: CampusMotion(
+        child: CampusAtmosphere(
+          child: ListView.builder(itemCount: 40, itemExtent: 64, itemBuilder: (_, index) => Text('第$index行')),
+        ),
+      ),
+    ));
+    Animation<double> progress() => (tester.widget<CustomPaint>(find.byWidgetPredicate((widget) => widget is CustomPaint && widget.painter is AtmospherePainter)).painter! as AtmospherePainter).progress;
+    await tester.pump(const Duration(seconds: 1));
+    final beforeInteraction = progress().value;
+    expect(beforeInteraction, closeTo(1 / 24, .01));
+    final release = campusInteractionActive.acquire();
+    await tester.pump();
+    final held = progress().value;
+    await tester.pump(const Duration(seconds: 1));
+    expect(progress().value, held, reason: '转场或侧栏互动期间云雾不重绘贴图');
+    release();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(progress().value, closeTo(held + 1 / 24, .01), reason: '互动结束后从原相位无缝接着走');
+    final drag = await tester.startGesture(const Offset(200, 300));
+    await drag.moveBy(const Offset(0, -120));
+    await tester.pump();
+    final scrolling = progress().value;
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(progress().value, scrolling, reason: '滚动期间暂停云雾更新');
+    await drag.up();
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump(const Duration(seconds: 1));
+    expect(progress().value, closeTo(scrolling + 1 / 24, .02), reason: '滚动停稳后恢复流动');
+    await tester.pumpWidget(const SizedBox());
+  });
+
   // 颗粒的小圆点拼成一组一次画完（见 FrostTexture）：不逐个画圆，也不经离屏贴图，图案同原来逐点画的小圆一样。
   testWidgets('颗粒每张表面一次画完，图案同逐点画的一样', (tester) async {
     // 直接画进录制再转成图片（不对渲染树截图），按测试的像素密度 3 对比；两边都按卡片的圆角裁剪（原来的颗粒自带圆角裁剪，现在由卡片裁）。

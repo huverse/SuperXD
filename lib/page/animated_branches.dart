@@ -19,10 +19,19 @@ class _AnimatedBranchesState extends State<AnimatedBranches> with SingleTickerPr
   late final _curve = CurvedAnimation(parent: _controller, curve: campusSpringCurve);
   int? _previous;
   double _direction = 1;
+  VoidCallback? _releaseInteraction;
   @override
   void initState() {
     super.initState();
-    _controller.addStatusListener((status) { if (status == AnimationStatus.completed && mounted) setState(() => _previous = null); });
+    _controller.addStatusListener((status) {
+      if (status.isAnimating) {
+        _releaseInteraction ??= campusInteractionActive.acquire();
+      } else {
+        _releaseInteraction?.call();
+        _releaseInteraction = null;
+      }
+      if (status == AnimationStatus.completed && mounted) setState(() => _previous = null);
+    });
   }
   @override
   void didUpdateWidget(AnimatedBranches oldWidget) {
@@ -38,14 +47,21 @@ class _AnimatedBranchesState extends State<AnimatedBranches> with SingleTickerPr
     else { _controller.forward(from: 0); }
   }
   @override
-  void dispose() { _curve.dispose(); _controller.dispose(); super.dispose(); }
+  void dispose() {
+    _releaseInteraction?.call();
+    _releaseInteraction = null;
+    _curve.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
   @override
   Widget build(BuildContext context) => Stack(fit: StackFit.expand, children: [
     for (var index = 0; index < widget.children.length; index++)
       Offstage(offstage: index != widget.index && index != _previous, child: TickerMode(enabled: index == widget.index,
         child: ExcludeSemantics(excluding: index != widget.index, child: IgnorePointer(ignoring: index != widget.index,
           // 分支页透明、共用背景，进出两页整屏并排平移互不重叠；不淡入淡出，否则页内玻璃转场中取不到背景、结束时突变。
-          child: AnimatedBuilder(animation: index == widget.index || index == _previous ? _curve : const AlwaysStoppedAnimation(1.0), child: widget.children[index], builder: (context, child) => FractionalTranslation(translation: Offset((index == widget.index ? (1 - _curve.value) : -_curve.value) * _direction, 0), child: child)),
+          // 子树外包 RepaintBoundary：滑入滑出每帧只改平移偏移，不在主线程重录两页的绘制指令。
+          child: AnimatedBuilder(animation: index == widget.index || index == _previous ? _curve : const AlwaysStoppedAnimation(1.0), child: RepaintBoundary(child: widget.children[index]), builder: (context, child) => FractionalTranslation(translation: Offset((index == widget.index ? (1 - _curve.value) : -_curve.value) * _direction, 0), child: child)),
         )),
       )),
   ]);

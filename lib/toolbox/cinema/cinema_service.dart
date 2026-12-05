@@ -18,6 +18,7 @@ import 'package:superxd/toolbox/cinema/cinema_proxy.dart';
 import 'package:superxd/toolbox/cinema/cinema_rule.dart';
 import 'package:superxd/toolbox/cinema/cinema_rule_engine.dart';
 import 'package:superxd/toolbox/cinema/cinema_store.dart';
+import 'package:superxd/toolbox/toolbox_image.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 
@@ -503,10 +504,11 @@ class CinemaService implements ToolboxService {
     await store.close();
   }
 
-  // 清除数据：删掉 cinema.db（规则包缓存、同意记录、看过的记录），再用要重新拉规则、重新同意。
+  // 清除数据：删掉 cinema.db（规则包缓存、同意记录、看过的记录）与海报磁盘缓存，再用要重新拉规则、重新同意。
   @override
   Future<void> clearData() async {
     await close();
+    await ToolboxRemoteImage.clearDiskCache('cinema');
     if (await _directory.exists()) await _directory.delete(recursive: true);
   }
 }

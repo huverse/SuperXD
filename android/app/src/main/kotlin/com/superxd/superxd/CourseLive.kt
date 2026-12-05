@@ -38,9 +38,8 @@ private class LiveCourse(
     val id get() = ID_BASE + Math.floorMod(key.hashCode(), 10000)
 }
 
-// 计划是持久化的 JSON：解析失败时当没有计划并记日志，不让闹钟崩溃。
-private fun readPlan(context: Context): List<LiveCourse> = try {
-    val array = JSONArray(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("items", "[]"))
+private fun parsePlan(raw: String): List<LiveCourse> = try {
+    val array = JSONArray(raw)
     List(array.length()) { index ->
         val item = array.getJSONObject(index)
         LiveCourse(
@@ -52,6 +51,10 @@ private fun readPlan(context: Context): List<LiveCourse> = try {
     Log.e("CourseLive", "action=read", error)
     emptyList()
 }
+
+// 计划是持久化的 JSON：解析失败时当没有计划并记日志，不让闹钟崩溃。
+private fun readPlan(context: Context): List<LiveCourse> =
+    parsePlan(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("items", "[]") ?: "[]")
 
 private fun dismissed(context: Context): Set<String> =
     context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getStringSet("dismissed", emptySet()).orEmpty()
@@ -66,28 +69,33 @@ object CourseLive {
 
     // 整体替换计划：不在新计划里的课撤下通知，划掉记录只留新计划里的课（条数随计划有界）。
     fun replace(context: Context, items: String) {
-        val old = readPlan(context)
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        prefs.edit().putString("items", items).commit()
-        val plan = readPlan(context)
-        val keys = plan.map { it.key }.toSet()
-        prefs.edit().putStringSet("dismissed", dismissed(context).intersect(keys)).commit()
-        val manager = context.getSystemService(NotificationManager::class.java)
-        for (course in old) if (course.key !in keys) manager.cancel(course.id)
-        run(context)
+        val previous = prefs.getString("items", null)
+        val plan = parsePlan(items)
+        if (previous != items) {
+            val old = if (previous == null) emptyList() else parsePlan(previous)
+            val keys = plan.map { it.key }.toSet()
+            val keptDismissed = dismissed(context).intersect(keys)
+            prefs.edit().putString("items", items).putStringSet("dismissed", keptDismissed).apply()
+            val manager = context.getSystemService(NotificationManager::class.java)
+            for (course in old) if (course.key !in keys) manager.cancel(course.id)
+            run(context, plan, keptDismissed)
+            return
+        }
+        run(context, plan, dismissed(context))
     }
 
     // 发出或更新所有该显示的课，再排下一个时刻的闹钟；没有了就撤销闹钟。
-    fun run(context: Context) {
+    fun run(context: Context) = run(context, readPlan(context), dismissed(context))
+
+    private fun run(context: Context, plan: List<LiveCourse>, skip: Set<String>) {
         val alarm = PendingIntent.getBroadcast(context, 0, Intent(context, CourseLiveReceiver::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val alarms = context.getSystemService(AlarmManager::class.java)
-        val plan = readPlan(context)
         if (!supported() || plan.isEmpty()) {
             alarms.cancel(alarm)
             return
         }
         val now = System.currentTimeMillis()
-        val skip = dismissed(context)
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "课前提醒", NotificationManager.IMPORTANCE_HIGH).apply { description = "上课前按设置的提前时间提醒" })
         for (course in plan) {
@@ -155,7 +163,7 @@ class CourseLiveChannel(private val activity: Activity) : MethodChannel.MethodCa
                     result.success(null)
                 }
                 "openSettings" -> {
-                    activity.startActivity(promotionSettings())
+                    activity.runOnUiThread { activity.startActivity(promotionSettings()) }
                     result.success(null)
                 }
                 else -> result.notImplemented()

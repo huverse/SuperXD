@@ -26,7 +26,7 @@ import 'package:superxd/edu/script_adapter.dart';
 import 'package:superxd/domain/edu_plugin.dart';
 
 // 门面只选择固定账号上下文；协议、缓存和课表业务仍由原网关负责。
-class AccountGateway extends AccountAccess implements EduSyncLease {
+class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGateway {
   AccountGateway({required this.store, this.clientFactory, this.credentials, DateTime Function()? now, this.adapters, this.adaptersFactory, this.schoolBindingGuard})
       : _now = now ?? DateTime.now;
 
@@ -43,9 +43,16 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
   String? takeAccountNotice() { final notice = _accountNotice; _accountNotice = null; return notice; }
 
   @override
+  bool? peekRemembered() => _active?.remembered;
+
+  @override
   Future<bool> isRemembered() async {
-    final identity = activeIdentity;
-    return identity != null && await credentials?.read(store.keyOf(identity)) != null;
+    final active = _active;
+    if (active == null) return false;
+    if (active.remembered case final cached?) return cached;
+    final remembered = await credentials?.read(store.keyOf(active.identity)) != null;
+    if (identical(_active, active)) active.remembered = remembered;
+    return remembered;
   }
 
   void _cancelRecovery() {
@@ -61,9 +68,14 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
 
   @override
   Future<void> forgetCredential() async {
-    final identity = activeIdentity;
+    final active = _active;
+    final identity = active?.identity;
     _cancelRecovery();
-    if (identity != null) await credentials?.delete(store.keyOf(identity));
+    if (identity != null) {
+      active?.remembered = null;
+      await credentials?.delete(store.keyOf(identity));
+      if (identical(_active, active)) active?.remembered = false;
+    }
   }
   final KingoClient Function()? clientFactory;
   final DateTime Function() _now;
@@ -163,7 +175,8 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
       if (client is ScriptAdapter && binding != null && binding.adapterVersion != client.version) {
         await store.saveBinding(identity, AccountAdapterBinding(schoolId: client.school.id, adapterId: client.school.adapterId, adapterVersion: client.version));
       }
-      _active = _AccountContext(identity: identity, session: restored.data!, gateway: gateway);
+      await gateway.warmPrimary();
+      _active = _AccountContext(identity: identity, session: restored.data!, gateway: gateway, remembered: remembered != null ? true : null);
       retained = true;
       _generation++;
       notifyListeners();
@@ -288,6 +301,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
         final active = _active;
         if (active == null || store.keyOf(active.identity) != store.keyOf(identity)) return _changed();
         await credentials!.write(store.keyOf(identity), pending.credential!);
+        active.remembered = true;
         return result;
       } catch (error, stack) {
         campusLog('[AccountGateway] action=remember_verified errorType=${error.runtimeType}\n$stack');
@@ -375,7 +389,12 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
       }
       checkAttempt();
       final gateway = EduCampusGateway(database: database, adapter: pending.auth.adapter, now: _now);
-      _active = _AccountContext(identity: identity, session: SessionView(loginId: persisted.loginId, name: name, className: persisted.className), gateway: gateway);
+      await gateway.warmPrimary();
+      final rememberedState = switch (pending.remember) {
+        final explicit? => explicit,
+        null => credentialWritten ? true : null,
+      };
+      _active = _AccountContext(identity: identity, session: SessionView(loginId: persisted.loginId, name: name, className: persisted.className), gateway: gateway, remembered: rememberedState);
       _pending = null;
       _generation++;
       committed = true;
@@ -565,6 +584,21 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
   Future<GatewayResult<SyncRecord>> recordSync(SyncRecord record) => _dispatch((gateway) => gateway.recordSync(record));
   @override
   Future<GatewayResult<List<SyncRecord>>> readSyncRecords() => _dispatch((gateway) => gateway.readSyncRecords());
+  @override
+  Future<GatewayResult<SyncRecord?>> readLatestSyncRecord() => _dispatch((gateway) => gateway.readLatestSyncRecord());
+
+  @override
+  List<TermRef>? peekTerms() => _active?.accepting == true ? _active!.gateway.peekTerms() : null;
+  @override
+  ScheduleView? peekSchedule(ScheduleScope scope) => _active?.accepting == true ? _active!.gateway.peekSchedule(scope) : null;
+  @override
+  BellsView? peekBells(TermRef term) => _active?.accepting == true ? _active!.gateway.peekBells(term) : null;
+  @override
+  ({GradesView view, String fetchedAt})? peekGrades(TermRef term) => _active?.accepting == true ? _active!.gateway.peekGrades(term) : null;
+  @override
+  List<GradeTermOverview>? peekGradeYear(String year) => _active?.accepting == true ? _active!.gateway.peekGradeYear(year) : null;
+  @override
+  (bool, SyncRecord?) peekLatestSyncRecord() => _active?.accepting == true ? _active!.gateway.peekLatestSyncRecord() : (false, null);
 
   // 在切换锁里写回，和退出、切换账号互斥：期间账号变了（用户退出、换了账号、页面转了登录）就不动，退出就是退出。
   // 另一份引擎（后台任务跑着时用户打开了应用）可能已经退出了这个账号：账号索引里的当前账号不再是它也不写回，不让退出的会话复活。
@@ -742,7 +776,10 @@ class AccountGateway extends AccountAccess implements EduSyncLease {
       if (login.needsInput == null && _unreachable.contains(code)) return _fail(code!, login.error!.message);
       if (!login.ok || login.needsInput != null) {
         context.recoveryBlocked = true;
-        if (code == GatewayCode.passwordWrong || code == GatewayCode.passwordWrongCount || code == GatewayCode.accountLocked) await credentials!.delete(store.keyOf(context.identity));
+        if (code == GatewayCode.passwordWrong || code == GatewayCode.passwordWrongCount || code == GatewayCode.accountLocked) {
+          context.remembered = false;
+          await credentials!.delete(store.keyOf(context.identity));
+        }
         return _fail(GatewayCode.sessionExpired, login.needsInput == 'captcha' ? '自动登录需要验证码，请手动登录完成验证' : '自动登录未完成：${login.error?.message ?? '需要人工验证'}');
       }
       if (auth.session?.loginId != context.identity.loginId) { context.recoveryBlocked = true; return _fail(GatewayCode.sessionExpired, '自动登录身份不一致，已停止'); }
@@ -870,11 +907,12 @@ class _PendingLogin {
 }
 
 class _AccountContext {
-  _AccountContext({required this.identity, required this.session, required this.gateway});
+  _AccountContext({required this.identity, required this.session, required this.gateway, this.remembered});
   final AccountIdentity identity;
   int syncLeases=0;
   SessionView session;
   EduCampusGateway gateway;
+  bool? remembered;
   Future<GatewayResult<bool>>? recovery;
   bool recoveryBlocked = false;
   int sessionRevision = 0;

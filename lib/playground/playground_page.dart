@@ -45,6 +45,7 @@ class PlaygroundPage extends StatefulWidget {
 
 class _PlaygroundPageState extends State<PlaygroundPage> {
   var _challenge = false;
+  var _challengeMounted = false;
   StreamSubscription<void>? _unlockChanges;
 
   @override
@@ -96,13 +97,24 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
         if (hub != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-            child: CampusSegmented<bool>(values: const [false, true], label: (challenge) => challenge ? '挑战' : '自由', selected: _challenge, onSelected: (value) => setState(() => _challenge = value)),
+            child: CampusSegmented<bool>(
+              values: const [false, true],
+              label: (challenge) => challenge ? '挑战' : '自由',
+              selected: _challenge,
+              onSelected: (value) => setState(() {
+                _challenge = value;
+                if (value) _challengeMounted = true;
+              }),
+            ),
           ),
-        Expanded(child: CampusScrollFade(bottom: inset, child: hub != null && _challenge
-            ? ChallengeHome(hub: hub, games: widget.games, store: widget.store, openAccount: widget.openAccount!, bottom: inset, unlocks: widget.unlocks)
-            : FutureBuilder<void>(
+        Expanded(child: CampusScrollFade(bottom: inset, child: IndexedStack(
+          index: hub != null && _challenge ? 1 : 0,
+          children: [
+            TickerMode(
+              enabled: !(hub != null && _challenge),
+              child: FutureBuilder<void>(
                 future: widget.store.ready,
-                builder: (context, snapshot) => snapshot.connectionState != ConnectionState.done
+                builder: (context, snapshot) => !widget.store.isReady && snapshot.connectionState != ConnectionState.done
                     ? const CampusLoading(label: '正在准备游乐场')
                     : ListenableBuilder(listenable: widget.store, builder: (context, _) => ListView(
                         padding: EdgeInsets.fromLTRB(16, 8, 16, 16 + inset),
@@ -132,7 +144,16 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
                             ],
                         ],
                       )),
-              ))),
+              ),
+            ),
+            TickerMode(
+              enabled: hub != null && _challenge,
+              child: hub != null && (_challenge || _challengeMounted)
+                  ? ChallengeHome(hub: hub, games: widget.games, store: widget.store, openAccount: widget.openAccount!, bottom: inset, unlocks: widget.unlocks)
+                  : const SizedBox.shrink(),
+            ),
+          ],
+        ))),
       ]),
     );
   }
@@ -158,6 +179,18 @@ class _GameGrid extends StatelessWidget {
     // 一张卡要放得下一句十个字的玩法不折行：按真实字体量，手机上与大字号下自然是一列。
     final least = campusTextWidth(context, '把一叠盘子挪到目标柱', style: const TextStyle(fontSize: 14)) + 20 + 28 + 20 + 12 + 24 + 20;
     final columns = constraints.maxWidth >= 2 * least + 12 ? 2 : 1;
+    if (columns == 1) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final (index, game) in games.indexed)
+            Padding(
+              padding: EdgeInsets.only(top: index == 0 ? 0 : 12),
+              child: _GameCard(game: game, store: store, offer: offer(game), onOpen: onOpen),
+            ),
+        ],
+      );
+    }
     final rows = <Widget>[];
     for (var start = 0; start < games.length; start += columns) {
       final slice = games.sublist(start, math.min(start + columns, games.length));
@@ -241,15 +274,51 @@ class PlaygroundGameHost extends StatefulWidget {
 class _PlaygroundGameHostState extends State<PlaygroundGameHost> {
   late final Future<PlayFirst?> _first = _prepare();
   Timer? _patience;
+  bool _recordedOpen = false;
+  Animation<double>? _routeAnimation;
+  AnimationStatusListener? _routeListener;
+
+  void _recordOpened() {
+    if (_recordedOpen) return;
+    _recordedOpen = true;
+    unawaited(widget.store.opened(widget.game.id).catchError((Object error, StackTrace stack) => campusLog('[Playground] action=recent_save errorType=${error.runtimeType}\n$stack')));
+  }
+
+  void _scheduleRecordOpened() {
+    if (_recordedOpen) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _recordOpened();
+    });
+  }
 
   @override
-  void initState() {
-    super.initState();
-    unawaited(widget.store.opened(widget.game.id).catchError((Object error, StackTrace stack) => campusLog('[Playground] action=recent_save errorType=${error.runtimeType}\n$stack')));
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_recordedOpen || _routeAnimation != null) return;
+    final animation = ModalRoute.of(context)?.animation;
+    if (animation == null || animation.isCompleted || MediaQuery.disableAnimationsOf(context)) {
+      _scheduleRecordOpened();
+      return;
+    }
+    _routeAnimation = animation;
+    void listener(AnimationStatus status) {
+      if (status != AnimationStatus.completed) return;
+      animation.removeStatusListener(listener);
+      _routeAnimation = null;
+      _routeListener = null;
+      if (mounted) _scheduleRecordOpened();
+    }
+    _routeListener = listener;
+    animation.addStatusListener(listener);
   }
 
   @override
   void dispose() {
+    if (_routeAnimation != null && _routeListener != null) {
+      _routeAnimation!.removeStatusListener(_routeListener!);
+      _routeAnimation = null;
+      _routeListener = null;
+    }
     _patience?.cancel();
     super.dispose();
   }

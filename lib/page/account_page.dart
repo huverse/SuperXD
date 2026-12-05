@@ -66,6 +66,7 @@ class _AccountPageState extends State<AccountPage> {
   @override
   void initState() {
     super.initState();
+    _remembered = widget.session.gateway.peekRemembered();
     _load();
   }
 
@@ -75,7 +76,9 @@ class _AccountPageState extends State<AccountPage> {
     catch (error, stack) { campusLog('[RememberAccount] action=read errorType=${error.runtimeType}\n$stack'); }
     try { legacy = (await widget.session.gateway.legacyImportState()).available; }
     catch (error, stack) { campusLog('[LegacyImport] action=state errorType=${error.runtimeType}\n$stack'); }
-    if (mounted) setState(() { _remembered = remembered; _legacy = legacy; });
+    if (mounted && (_remembered != remembered || _legacy != legacy)) {
+      setState(() { _remembered = remembered; _legacy = legacy; });
+    }
   }
 
   Future<void> _forget() async {

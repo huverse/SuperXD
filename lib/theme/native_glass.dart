@@ -199,7 +199,8 @@ class _NativeTabBarState extends State<NativeTabBar> {
   bool _current = true;
   double _width = 0;
   String? _sentLook;
-  Map<String, Object>? _sentGeometry;
+  double? _sentShift, _sentCover;
+  bool? _sentVisible, _sentInteractive;
 
   @override
   void initState() {
@@ -305,10 +306,15 @@ class _NativeTabBarState extends State<NativeTabBar> {
     final leave = !pushed ? 0.0 : following ? secondary.value : _leave!.value;
     final visible = (widget.revealed?.value ?? true) && (_current || pushed);
     final drawer = widget.shift?.value ?? 0;
-    final geometry = <String, Object>{'shift': drawer - _width * leave / 3, 'cover': _width * (1 - enter), 'visible': visible, 'interactive': !pushed && _current && drawer == 0};
-    if (mapEquals(geometry, _sentGeometry)) return;
-    _sentGeometry = geometry;
-    _invoke('geometry', geometry);
+    final shift = drawer - _width * leave / 3;
+    final cover = _width * (1 - enter);
+    final interactive = !pushed && _current && drawer == 0;
+    if (shift == _sentShift && cover == _sentCover && visible == _sentVisible && interactive == _sentInteractive) return;
+    _sentShift = shift;
+    _sentCover = cover;
+    _sentVisible = visible;
+    _sentInteractive = interactive;
+    _invoke('geometry', <String, Object>{'shift': shift, 'cover': cover, 'visible': visible, 'interactive': interactive});
   }
 
   @override

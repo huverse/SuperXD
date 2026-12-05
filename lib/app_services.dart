@@ -84,7 +84,7 @@ import 'package:superxd/relay/relay_pass_client.dart';
 // 组合根造好的设备级服务（[人工决策-2026-11-16 17:26:21] 组合根改应用模块，用户选定架构推荐方案）：打包成一份交给应用外壳、账号应用与路由，
 // 新功能只在这里加一个字段，不再在 SuperXdApp、账号应用与 buildRouter 三处各加一个参数。为空的表示这项没有（没配中转、测试没给），页面照各自的规则藏起入口。
 class AppServices {
-  const AppServices({this.display, this.toolbox, this.playground, this.reminders, this.social, this.nearby, this.updates, this.legal, this.developer, this.logs, this.paintings, this.shortcuts, this.notes, this.festivals, this.appAccounts, this.diagnostics, this.challenges, this.unlocks, this.leisure, this.moments, this.autoSync, this.health, this.network, this.features, this.passes, this.quickNav, this.schools});
+  const AppServices({this.display, this.toolbox, this.playground, this.reminders, this.social, this.nearby, this.updates, this.legal, this.developer, this.logs, this.paintings, this.shortcuts, this.shortcutsCache, this.notes, this.festivals, this.appAccounts, this.diagnostics, this.challenges, this.unlocks, this.leisure, this.moments, this.autoSync, this.health, this.network, this.features, this.passes, this.quickNav, this.schools});
   // 显示设置；为空时用一份只在内存里的。
   final DisplaySettings? display;
   // 百宝箱运行时；为空时外壳按注册表自己建。
@@ -107,6 +107,8 @@ class AppServices {
   final PaintingGallery? paintings;
   // 常用功能的快捷入口（系统端口，接线见 app_shortcuts.dart）；为空时不发布入口、页面不显示「添加到桌面」。
   final AppShortcutPort? shortcuts;
+  // 快捷入口图标 PNG 的磁盘缓存目录（临时目录 shortcuts）；为空时现画。
+  final Directory? shortcutsCache;
   // 开发者的话；为空时应用账号页不显示这一行。
   final DeveloperNotes? notes;
   // 节日；为空时不播节日动画、应用账号页没有「我的红包」。
@@ -136,6 +138,17 @@ class AppServices {
   EduPlugins? get eduPlugins => schools?.plugins;
 }
 
+// 随包附带的教务目录快照：直接读资源字节，不再为判断单个文件在不在而解析整份 AssetManifest。
+Future<Uint8List?>? _bundledEduCatalog;
+Future<Uint8List?> _readBundledEduCatalog() => _bundledEduCatalog ??= () async {
+  try {
+    final data = await rootBundle.load('assets/edu/catalog.json');
+    return Uint8List.fromList(data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes));
+  } on FlutterError {
+    return null;
+  }
+}();
+
 // 前台和无界面后台共用：本机配置先加载，账号网关才可同步按绑定造适配。
 
 Future<EduSchools> openEduSchools(
@@ -159,13 +172,7 @@ Future<EduSchools> openEduSchools(
   final directory = Directory(path.join(support.path, 'edu_plugins'));
   final storage = FileEduDistribution(
     Directory(path.join(directory.path, 'distribution')),
-    readSnapshot: () async {
-      const asset = 'assets/edu/catalog.json';
-      final assets = await AssetManifest.loadFromAssetBundle(rootBundle);
-      if (!assets.listAssets().contains(asset)) return null;
-      final data = await rootBundle.load(asset);
-      return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-    },
+    readSnapshot: _readBundledEduCatalog,
   );
   final distribution = EduDistribution(
     source: feed,
@@ -271,7 +278,8 @@ String? relayBase() {
 // 出口策略（审查 P2-2，relay/relay_egress.dart）：每个签名客户端拿 transportFor(它属于的联网服务)，联网策略 allows 不许时在本机拒掉、不发出；
 // 各服务与钩子里原有的判断照旧（不起无用的请求），合规由出口兜底。用应用账号身份发的点名与诊断包认领归应用账号（仅本机时灰度配置与诊断包上传照旧、只是不带账号）。
 class RelayWiring {
-  const RelayWiring({required this.base, required this.transport, required this.allows, this.accountKeys = const SecureAppAccountVault(), this.signals});
+  RelayWiring({required this.base, required this.transport, required this.allows, AppAccountVault? accountKeys, this.signals})
+      : accountKeys = accountKeys ?? SecureAppAccountVault();
   final String base;
   final RelayTransport transport;
   // 签名传输把回复头里的灰度版本号报到这里，灰度编排从这里听（人工决策见 domain/rollout.dart 的 RolloutSignals）；测试的假中转为空。

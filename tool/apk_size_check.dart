@@ -21,7 +21,9 @@ import 'dart:io';
 // 其中 arm64 libsuperxd_qjs.so 为 1,496,680 字节。两次均从清除旧 APK 的构建状态打包；保留原 1MiB 工具链浮动余量。
 // 12-03 教务插件的运行时、宿主与参考插件（GPT 实测 151,872,578 字节，比引擎提交多约 0.85MB），加开发者模式插件页与选本机插件包的 file_selector
 // （又多 180,828 字节）：同机同口径、清除旧 APK 与增量打包缓存后编出 152,053,406 字节，基数改成这个实测值，余量照旧。
-const apkBudgetBytes = 152053406 + apkBudgetSlack;
+// 12-05 升级 liquid_glass_widgets 1.22.0、引入 cryptography_flutter 原生加速并做全应用流畅度升级（[人工决策-2026-12-05 14:02:06]）：
+// 同机同口径清除 build/app 后编出 152,745,522 字节（增加 692,116 字节），更新基数并保留 1MiB 工具链余量。
+const apkBudgetBytes = 152745522 + apkBudgetSlack;
 const apkBudgetSlack = 1024 * 1024;
 
 void main(List<String> args) {

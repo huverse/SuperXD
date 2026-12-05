@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -15,10 +16,13 @@ import 'package:superxd/toolbox/toolbox_module.dart';
 // 画好图标交给系统（长按应用图标的菜单、添加到桌面）；点了入口要去的页面先记在 pending，由账号应用等会话恢复好再推入（openShortcut）。
 // 入口 id 是「工具 id.入口 id」，页面是 /toolbox/工具 id/入口 id；子模块的入口同理（life.zhuli.scan，/toolbox/life/zhuli/scan）。
 class AppShortcuts {
-  AppShortcuts({required this.port, required this.tools, required this.pixelRatio});
+  AppShortcuts({required this.port, required this.tools, required this.pixelRatio, this.cacheDirectory, this.renderIcons = true});
   final AppShortcutPort port;
   final List<ToolboxModule> tools;
   final double pixelRatio;
+  final Directory? cacheDirectory;
+  // iOS 的 AppShortcuts.swift 只认 SF Symbols、不用 PNG 图标，跳过画图编码。
+  final bool renderIcons;
   final pending = ValueNotifier<String?>(null);
   final _icons = <String, Uint8List>{};
   StreamSubscription<String>? _launches;
@@ -54,7 +58,30 @@ class AppShortcuts {
   }
 
   Future<AppShortcut> _shortcut(({String id, ToolboxShortcut shortcut, String location}) entry) async =>
-      AppShortcut(id: entry.id, label: entry.shortcut.label, icon: _icons[entry.id] ??= await shortcutIcon(entry.shortcut.icon, pixelRatio));
+      AppShortcut(id: entry.id, label: entry.shortcut.label, icon: renderIcons ? (_icons[entry.id] ??= await _loadOrRenderIcon(entry.shortcut.icon)) : Uint8List(0));
+
+  Future<Uint8List> _loadOrRenderIcon(IconData icon) async {
+    final dir = cacheDirectory;
+    if (dir == null) return shortcutIcon(icon, pixelRatio);
+    final palette = CampusPalette.byId(DisplaySettings.defaultPaletteId);
+    final side = (108 * pixelRatio).round();
+    final key = 'v1_${icon.codePoint}_${side}_${palette.backgroundTop.toARGB32().toRadixString(16)}_${palette.accent.toARGB32().toRadixString(16)}.png';
+    final file = File('${dir.path}/$key');
+    try {
+      if (await file.exists()) {
+        final bytes = await file.readAsBytes();
+        if (bytes.length > 8) return bytes;
+      }
+    } catch (_) {}
+    final png = await shortcutIcon(icon, pixelRatio);
+    try {
+      await dir.create(recursive: true);
+      final temp = File('${file.path}.tmp');
+      await temp.writeAsBytes(png);
+      await temp.rename(file.path);
+    } catch (_) {}
+    return png;
+  }
 
   void dispose() {
     _launches?.cancel();

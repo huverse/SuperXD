@@ -25,22 +25,37 @@ import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/domain/campus_log.dart';
 
+// [人工决策-2026-12-05 14:02:06] 成绩页视图状态随当前会话代次暂存内存（见 AcademicHost）：同一账号会话内离开再进直接原位恢复，切换账号自动清空。
+class GradesViewMemory {
+  String? termKey;
+  String? year;
+  bool yearMode = false;
+  bool original = false;
+  String query = '';
+  grades.GradeFilter filter = grades.GradeFilter.all;
+  grades.GradeSort sort = grades.GradeSort.original;
+  bool initialized = false;
+}
+
 class GradesPage extends StatefulWidget {
   const GradesPage({
     super.key,
     required this.gateway,
     this.isAccountCurrent,
     this.onLoginRequired,
+    this.memory,
   });
   final CampusGateway gateway;
   final bool Function()? isAccountCurrent;
   final VoidCallback? onLoginRequired;
+  final GradesViewMemory? memory;
   @override
   State<GradesPage> createState() => _GradesPageState();
 }
 
 class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateMixin {
   final _search = TextEditingController();
+  final _visibleRows = ValueNotifier<List<GradeCourse>>(const []);
   late final _syncService = CampusSync(widget.gateway);
   List<TermRef> _terms = [];
   TermRef? _term;
@@ -62,25 +77,33 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
   bool get _hasVisibleData => _yearMode ? _overviewYear == _year : _view?.term.key == _term?.key && _view != null;
   grades.GradeFilter _filter = grades.GradeFilter.all;
   grades.GradeSort _sort = grades.GradeSort.original;
-  List<GradeCourse> _visible = [];
   Map<String, List<GradeCourse>> _originalByCode = {};
   bool get _active => mounted && (widget.isAccountCurrent?.call() ?? true);
   // [人工决策-2026-10-04 16:08:17] 成绩页切换学期详情/学年概览、学期、学年时淡出淡入，分段控件立即滑过去；用户实测确认。
-  // 学期详情与学年概览、学期、学年之间的切换（淡出淡入）：旧内容先淡出，看不见时再换数据、读本地，
-  // 读到（最多等 300ms）再淡入，高度与滚动位置的变化都发生在看不见的时候。分段控件按待切换的值立即滑过去，不等内容。
+  // 学期详情与学年概览、学期、学年之间的切换（淡出淡入）：旧内容淡出期间并行预读目标本机数据，到 0 不透明度时一步换上数据再淡入，
+  // 高度与滚动位置的变化都发生在看不见的时候，且省去淡出结束后的串行读库停顿。分段控件按待切换的值立即滑过去，不等内容。
   // 内容区只有卡片与色调胶囊、没有玻璃，可以整体改不透明度。减少动画时直接切换。
   late final _content = AnimationController(vsync: this, value: 1);
   int _switching = 0;
   bool? _pendingYearMode;
   TermRef? _pendingTerm;
 
-  Future<void> _switchContent(VoidCallback apply, {bool? yearMode, TermRef? term}) async {
+  Future<void> _switchContent(VoidCallback apply, {bool? yearMode, TermRef? term, String? year}) async {
     final switching = ++_switching;
     if (MediaQuery.disableAnimationsOf(context)) {
       setState(apply);
+      _remember();
       await _loadView();
       return;
     }
+    final targetYearMode = yearMode ?? _yearMode;
+    final targetTerm = term ?? (year == null ? _term : _terms.where((item) => item.xn == year).firstOrNull ?? _term);
+    final targetYear = year ?? targetTerm?.xn ?? _year;
+    final prefetch = targetTerm == null
+        ? null
+        : targetYearMode
+        ? widget.gateway.readGradeYear(targetYear)
+        : widget.gateway.readGrades(targetTerm);
     setState(() {
       _pendingYearMode = yearMode;
       _pendingTerm = term;
@@ -93,7 +116,11 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
         _pendingYearMode = null;
         _pendingTerm = null;
       });
-      await Future.any([_loadView(), Future<void>.delayed(const Duration(milliseconds: 300))]);
+      _remember();
+      await Future.any([
+        _loadView(prefetched: prefetch),
+        Future<void>.delayed(const Duration(milliseconds: 300)),
+      ]);
       if (!mounted || switching != _switching) return;
       await _content.animateTo(1, duration: const Duration(milliseconds: 220), curve: Curves.easeOutCubic).orCancel;
     } on TickerCanceled {
@@ -104,23 +131,93 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
   @override
   void initState() {
     super.initState();
+    _restoreMemory();
+    _hydrateWarm();
     _search.addListener(_selectRows);
     _loadTerms();
   }
 
   @override
   void dispose() {
+    _remember();
     _content.dispose();
     _search.dispose();
+    _visibleRows.dispose();
     super.dispose();
+  }
+
+  void _restoreMemory() {
+    final memory = widget.memory;
+    if (memory == null || !memory.initialized) return;
+    _yearMode = memory.yearMode;
+    _original = memory.original;
+    _filter = memory.filter;
+    _sort = memory.sort;
+    if (memory.query.isNotEmpty) _search.text = memory.query;
+  }
+
+  void _remember() {
+    final memory = widget.memory;
+    if (memory == null) return;
+    memory
+      ..termKey = _term?.key
+      ..year = _year
+      ..yearMode = _yearMode
+      ..original = _original
+      ..query = _search.text
+      ..filter = _filter
+      ..sort = _sort
+      ..initialized = true;
+  }
+
+  void _indexOriginals(GradesView? view) {
+    _originalByCode = {};
+    for (final course in view?.original ?? const <GradeCourse>[]) {
+      if (course.courseCode.isNotEmpty) {
+        _originalByCode.putIfAbsent(course.courseCode, () => []).add(course);
+      }
+    }
+  }
+
+  void _hydrateWarm() {
+    final terms = widget.gateway.peekTerms();
+    if (terms == null) return;
+    _terms = terms;
+    final savedKey = widget.memory?.termKey;
+    _term = (savedKey == null ? null : terms.where((item) => item.key == savedKey).firstOrNull) ?? terms.firstOrNull;
+    final savedYear = widget.memory?.year;
+    _year = savedYear != null && terms.any((item) => item.xn == savedYear) ? savedYear : (_term?.xn ?? '');
+    if (_term == null) {
+      _loading = false;
+      return;
+    }
+    if (_yearMode) {
+      final warmYear = widget.gateway.peekGradeYear(_year);
+      if (warmYear != null) {
+        _overview = warmYear;
+        _overviewYear = _year;
+        _loading = false;
+      }
+    } else {
+      final warmGrades = widget.gateway.peekGrades(_term!);
+      if (warmGrades != null) {
+        _view = warmGrades.view;
+        _fetchedAt = warmGrades.view.cached ? warmGrades.fetchedAt : null;
+        _indexOriginals(_view);
+        _updateRows();
+        _loading = false;
+      }
+    }
   }
 
   Future<void> _loadTerms() async {
     final request = ++_generation;
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+    if (!_hasVisibleData && _terms.isEmpty) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
     try {
       final result = await widget.gateway.listTerms();
       if (!_active || request != _generation) return;
@@ -132,10 +229,13 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
         return;
       }
       _terms = result.data!;
+      final preferredKey = _term?.key ?? widget.memory?.termKey;
       _term =
-          _terms.where((term) => term.key == _term?.key).firstOrNull ??
+          _terms.where((term) => term.key == preferredKey).firstOrNull ??
           _terms.firstOrNull;
-      _year = _term?.xn ?? '';
+      if (_year.isEmpty || !_terms.any((term) => term.xn == _year)) {
+        _year = _term?.xn ?? '';
+      }
       if (_term == null) {
         setState(() => _loading = false);
         return;
@@ -154,40 +254,42 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
     }
   }
 
-  Future<void> _loadView() async {
+  Future<void> _loadView({Future<Object?>? prefetched}) async {
     if (_term == null) return;
     final request = ++_generation;
     final term = _term!;
     final year = _year;
     final yearMode = _yearMode;
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+    final alreadyReady = _hasVisibleData && !_loading && _error == null;
+    if (!alreadyReady) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
     try {
       if (yearMode) {
-        final result = await widget.gateway.readGradeYear(year);
+        final result = prefetched is Future<GatewayResult<List<GradeTermOverview>>>
+            ? await prefetched
+            : await widget.gateway.readGradeYear(year);
         if (!_active || request != _generation) return;
+        if (alreadyReady && result.ok && identical(_overview, result.data)) return;
         setState(() {
           if (result.ok) { _overview = result.data!; _overviewYear = year; }
           _error = result.ok ? null : result.error?.message;
           _loading = false;
         });
       } else {
-        final result = await widget.gateway.readGrades(term);
+        final result = prefetched is Future<GatewayResult<GradesView>>
+            ? await prefetched
+            : await widget.gateway.readGrades(term);
         if (!_active || request != _generation) return;
+        if (alreadyReady && result.ok && identical(_view, result.data) && _fetchedAt == (result.data?.cached == true ? result.fetchedAt : null)) return;
         setState(() {
           if (result.ok) { _view = result.data; _fetchedAt = result.data?.cached == true ? result.fetchedAt : null; }
           _error = result.ok ? null : result.error?.message;
           _loading = false;
-          _originalByCode = {};
-          for (final course in _view?.original ?? <GradeCourse>[]) {
-            if (course.courseCode.isNotEmpty) {
-              _originalByCode
-                  .putIfAbsent(course.courseCode, () => [])
-                  .add(course);
-            }
-          }
+          _indexOriginals(_view);
           _updateRows();
         });
       }
@@ -205,7 +307,7 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
   }
 
   void _updateRows() {
-    _visible = grades.selectGrades(
+    _visibleRows.value = grades.selectGrades(
       _original ? _view?.original ?? [] : _view?.effective ?? [],
       original: _original,
       query: _search.text,
@@ -215,7 +317,9 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
   }
 
   void _selectRows() {
-    if (mounted) setState(_updateRows);
+    if (!mounted) return;
+    _remember();
+    _updateRows();
   }
 
   void _chooseTerm(TermRef term) {
@@ -224,7 +328,7 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
       _year = term.xn;
       _yearMode = false;
       _view = null;
-      _visible = [];
+      _visibleRows.value = const [];
     }, yearMode: false, term: term);
   }
 
@@ -357,6 +461,7 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
     void choose(VoidCallback change) {
       setState(() {
         change();
+        _remember();
         _updateRows();
       });
       setSheet(() {});
@@ -384,13 +489,29 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
     ));
   }));
 
-  // 一学期的课不多（十几到几十门），整组一次画完；按下整行变暗，读屏读整句。
-  Widget _gradeList() => Padding(padding: const EdgeInsets.only(top: 8), child: CampusSurface(padding: const EdgeInsets.symmetric(vertical: 6), child: Column(children: [
-    for (final (index, course) in _visible.indexed) ...[
-      if (index > 0) Divider(height: 1, indent: 16, endIndent: 16, color: CampusPalette.of(context).outline.withValues(alpha: .3)),
-      _gradeRow(course),
-    ],
-  ])));
+  // 按需建的成绩分组卡（CampusSliverCard + SliverList.builder）：几十门原始成绩只排可视区行，搜索时只重建这一段 sliver。
+  Widget _gradeSliver(List<GradeCourse> courses) => SliverPadding(
+    padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+    sliver: CampusSliverCard(
+      inset: 6,
+      sliver: SliverList.builder(
+        itemCount: courses.length,
+        itemBuilder: (context, index) => CampusCardRow(
+          first: index == 0,
+          last: index == courses.length - 1,
+          inset: 6,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (index > 0)
+                Divider(height: 1, indent: 16, endIndent: 16, color: CampusPalette.of(context).outline.withValues(alpha: .3)),
+              _gradeRow(courses[index]),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
 
   Widget _gradeRow(GradeCourse course) {
     final palette = CampusPalette.of(context);
@@ -497,7 +618,7 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
                   _term = _terms.firstWhere((term) => term.xn == year);
                   _view = null;
                   _overview = [];
-                }),
+                }, year: year),
         ),
         const SizedBox(height: 12),
         // 二选一用分段控件（同 iOS、鸿蒙），切换时选中块滑过去。
@@ -656,14 +777,22 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
         ),
       _filterBar(),
       const SizedBox(height: 12),
-      DotSeparatedText(
-        '${_original ? '原始成绩 · ' : ''}显示 ${_visible.length} 条',
-        style: const TextStyle(fontSize: 14),
-      ),
-      if (_visible.isEmpty)
-        _panel(
-          child: const Text('没有符合筛选条件的成绩'),
+      ValueListenableBuilder<List<GradeCourse>>(
+        valueListenable: _visibleRows,
+        builder: (context, visible, _) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            DotSeparatedText(
+              '${_original ? '原始成绩 · ' : ''}显示 ${visible.length} 条',
+              style: const TextStyle(fontSize: 14),
+            ),
+            if (visible.isEmpty)
+              _panel(
+                child: const Text('没有符合筛选条件的成绩'),
+              ),
+          ],
         ),
+      ),
     ],
   ];
 
@@ -755,10 +884,13 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
                       !_yearMode &&
                       _view?.cached == true &&
                       _view?.empty == false)
-                    SliverFadeTransition(opacity: _content, sliver: SliverPadding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-                      sliver: SliverToBoxAdapter(child: _gradeList()),
-                    )),
+                    SliverFadeTransition(
+                      opacity: _content,
+                      sliver: ValueListenableBuilder<List<GradeCourse>>(
+                        valueListenable: _visibleRows,
+                        builder: (context, visible, _) => visible.isEmpty ? const SliverToBoxAdapter(child: SizedBox.shrink()) : _gradeSliver(visible),
+                      ),
+                    ),
                   const CampusScrollTail(),
                 ],
               )),

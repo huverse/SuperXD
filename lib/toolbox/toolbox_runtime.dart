@@ -111,6 +111,7 @@ class ToolboxRuntime with WidgetsBindingObserver {
     _external.addAll(services ?? const <String, ToolboxService>{});
     _store = store;
     _downloads = downloads;
+    _isInitialized = true;
     _initialization = SynchronousFuture<void>(null);
   }
   final Map<String, ToolboxResource> resourceSpecifications;
@@ -147,6 +148,8 @@ class ToolboxRuntime with WidgetsBindingObserver {
   ToolboxStore? _store;
   ToolboxDownloadManager? _downloads;
   Future<void>? _initialization;
+  bool _isInitialized = false;
+  bool get isInitialized => _isInitialized;
   ToolboxStore get store => _store!;
   ToolboxDownloadManager get downloads => _downloads!;
 
@@ -188,16 +191,19 @@ class ToolboxRuntime with WidgetsBindingObserver {
   }
 
   // [人工决策-2026-09-27 20:12:08] 百宝箱免教务登录，设备级任务独立于账号；不读取教务凭据，切账号不销毁下载。
-  Future<void> initialize() => _initialization ??= _initialize().catchError((
-    Object error,
-    StackTrace stack,
-  ) {
-    campusLog(
-      '[Toolbox] action=initialize errorType=${error.runtimeType}\n$stack',
-    );
-    _initialization = null;
-    Error.throwWithStackTrace(error, stack);
-  });
+  Future<void> initialize() {
+    if (_isInitialized) return SynchronousFuture<void>(null);
+    return _initialization ??= _initialize().catchError((
+      Object error,
+      StackTrace stack,
+    ) {
+      campusLog(
+        '[Toolbox] action=initialize errorType=${error.runtimeType}\n$stack',
+      );
+      _initialization = null;
+      Error.throwWithStackTrace(error, stack);
+    });
+  }
 
   Future<void> _initialize() async {
     final base = Directory(
@@ -232,6 +238,7 @@ class ToolboxRuntime with WidgetsBindingObserver {
     }
     _store = store;
     _downloads = downloads;
+    _isInitialized = true;
     WidgetsBinding.instance.addObserver(this);
   }
 

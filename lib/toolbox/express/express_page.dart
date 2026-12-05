@@ -147,14 +147,27 @@ class _ExpressPageState extends State<ExpressPage> {
     await showExpressTrackSheet(context, track);
   }
 
-  // anti_content 的隐藏 WebView：只建一次、常驻且一直被绘制（页面稳定位置、不随列表或控制器重建），
-  // 这样 window.__sxdGen 能常驻、现取 anti_content 不用每次重载（被盖住重置时还有重载兜底，见 express_anti_content.dart）。
+  // anti_content 的隐藏 WebView：平时不建、不挂（查快递与身份码不用它）；首次需要风控令牌时按需建一次并常驻在页面稳定位置，
+  // 这样之后现取 anti_content 不用每次重载（被盖住重置时还有重载兜底，见 express_anti_content.dart）。
   // 1px、IgnorePointer，不显示拼多多页面也不吃点按；测试里假实现无 controller 则不挂。
   Widget? _antiHost;
+  WebViewController? _antiController;
   Widget _antiHostWidget() {
-    final webController = _service.antiContent?.webViewController;
-    if (webController == null) return const SizedBox.shrink();
-    return _antiHost ??= IgnorePointer(child: SizedBox(width: 1, height: 1, child: WebViewWidget(controller: webController)));
+    final anti = _service.antiContent;
+    if (anti == null) return const SizedBox.shrink();
+    Widget buildHost() {
+      final webController = anti.webViewController;
+      if (webController == null) return const SizedBox.shrink();
+      if (!identical(webController, _antiController)) {
+        _antiController = webController;
+        _antiHost = IgnorePointer(child: SizedBox(width: 1, height: 1, child: WebViewWidget(controller: webController)));
+      }
+      return _antiHost!;
+    }
+    return switch (anti) {
+      final Listenable listenable => ListenableBuilder(listenable: listenable, builder: (context, _) => buildHost()),
+      _ => buildHost(),
+    };
   }
 
   // [人工决策-2026-10-19 23:35:59] 功能范围为核心四项（登录、绑定手机号、驿站待取件、身份码）加驿站扫码进入；

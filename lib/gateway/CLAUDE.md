@@ -41,7 +41,7 @@
   - 用 epoch 和 busy 标记防止并发提交与迟到回写。
   - persistSession 把会话和学期写入账号库。固定账号网关和切换门面共用这一个方法。
 - edu_campus_gateway.dart：固定账号的 CampusGateway 实现 EduCampusGateway，只依赖 EduAdapter 的协议能力。
-  - 读操作只读本地库，例如 readSchedule、readGrades、readGradeYear、readBells。
+  - 读操作只读本地库，例如 readSchedule、readGrades、readGradeYear、readBells；同时实现 WarmCampusGateway，按本机库写修订号维护内存热缓存（启动与切账号后经 warmPrimary 预热当前学期），供页面首帧同步 peek、省去推入首帧的空白占位。
   - 同步操作访问教务网络：syncTerms、syncSchedule、syncGrades、syncBells。成绩同步与其他网络同步互斥，冲突时返回 SYNC_BUSY。
   - syncSchedule：写库和更新姓名前，核对适配返回的非空学号与当前会话。发现本地有自定义版本时不写入，只返回确认文案；由 planScheduleSync 判断（冲突时带上基准，最近一次教务同步的版本），再由 commitScheduleSync（整份）或 commitScheduleMerge（逐项合并）提交。
   - holdScheduleSync、readHeldScheduleSyncs：等用户来选的教务课表；readAutoSync、saveAutoSyncSetting、recordAutoSync：自动同步的设置与上次结果；recordSync、readSyncRecords：同步记录（最多 50 条）；都只读写本机账号库。

@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -133,25 +132,53 @@ class _CampusPageSlide extends StatefulWidget {
 class _CampusPageSlideState extends State<_CampusPageSlide> {
   late CurvedAnimation _enter = _curved(widget.animation);
   late CurvedAnimation _leave = _curved(widget.secondaryAnimation);
+  VoidCallback? _releaseInteraction;
 
   static CurvedAnimation _curved(Animation<double> parent) =>
       CurvedAnimation(parent: parent, curve: campusSpringCurve, reverseCurve: campusSpringCurve.flipped);
+
+  void _syncInteraction([AnimationStatus? _]) {
+    final moving = widget.animation.isAnimating || widget.secondaryAnimation.isAnimating;
+    if (moving) {
+      _releaseInteraction ??= campusInteractionActive.acquire();
+    } else {
+      _releaseInteraction?.call();
+      _releaseInteraction = null;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.animation.addStatusListener(_syncInteraction);
+    widget.secondaryAnimation.addStatusListener(_syncInteraction);
+    _syncInteraction();
+  }
 
   @override
   void didUpdateWidget(_CampusPageSlide oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.animation != widget.animation) {
+      oldWidget.animation.removeStatusListener(_syncInteraction);
+      widget.animation.addStatusListener(_syncInteraction);
       _enter.dispose();
       _enter = _curved(widget.animation);
     }
     if (oldWidget.secondaryAnimation != widget.secondaryAnimation) {
+      oldWidget.secondaryAnimation.removeStatusListener(_syncInteraction);
+      widget.secondaryAnimation.addStatusListener(_syncInteraction);
       _leave.dispose();
       _leave = _curved(widget.secondaryAnimation);
     }
+    _syncInteraction();
   }
 
   @override
   void dispose() {
+    widget.animation.removeStatusListener(_syncInteraction);
+    widget.secondaryAnimation.removeStatusListener(_syncInteraction);
+    _releaseInteraction?.call();
+    _releaseInteraction = null;
     _enter.dispose();
     _leave.dispose();
     super.dispose();
@@ -163,7 +190,7 @@ class _CampusPageSlideState extends State<_CampusPageSlide> {
       position: (following ? widget.secondaryAnimation : _leave).drive(Tween(begin: Offset.zero, end: Offset(-direction, 0))),
       child: SlideTransition(
         position: (following ? widget.animation : _enter).drive(Tween(begin: Offset(direction, 0), end: Offset.zero)),
-        child: widget.child,
+        child: RepaintBoundary(child: widget.child),
       ),
     );
   }
@@ -378,7 +405,7 @@ class _IosPageSlideState extends State<_IosPageSlide> {
       child: Stack(fit: StackFit.expand, children: [
         SlideTransition(
           position: enter.drive(Tween(begin: Offset(direction, 0), end: Offset.zero)),
-          child: CustomPaint(painter: _IosEdgeShadow(enter, direction), child: widget.child),
+          child: CustomPaint(painter: _IosEdgeShadow(enter, direction), child: RepaintBoundary(child: widget.child)),
         ),
         Positioned.fill(
           child: IgnorePointer(
@@ -571,17 +598,13 @@ class CampusDialogRoute<T> extends DialogRoute<T> with CampusOverlayDepthRoute<T
   Widget buildTransitions(BuildContext context, Animation<double> animation, Animation<double> secondaryAnimation, Widget child) {
     final media = MediaQuery.of(context);
     if (media.disableAnimations) return child;
-    // [人工决策-2026-09-25 17:43:48] 遮罩、模糊、弹窗共用route进度；反向同程，修复固定sigma导致的突变，不叠加默认fade。
-    // 玻璃面板的显隐同样取这条进度，只是交给面板自己做（见 CampusOverlayReveal），外层不再套 Opacity。
+    // [人工决策-2026-09-25 17:43:48] 遮罩与弹窗共用 route 进度，反向同程，不叠加默认 fade。
+    // [人工决策-2026-12-05 14:02:06] 更新上一条：安卓与 iOS 统一遮罩只平滑压暗、不再每帧套全屏可变 sigma 的 BackdropFilter
+    // （弹窗卡片本身已有 CampusOverlayGlass 雾化玻璃；全屏可变模糊在 300ms 转场的每一帧都要重采整屏纹理，开启玻璃时极易掉帧）。
     return AnimatedBuilder(animation: animation, child: glassPanel ? CampusOverlayReveal(animation: _reveal, child: child) : child, builder: (context, child) {
       final progress = Curves.easeInOutCubic.transform(animation.value);
-      // iOS 不模糊整屏、只压暗（同系统弹窗；整屏模糊在转场里每帧都要重算，更费电）。
-      final sigma = campusIos || media.highContrast || media.accessibleNavigation ? 0.0 : 5 * progress;
       final moved = Transform.translate(offset: Offset(0, 8 * (1 - progress)), child: child);
-      return Stack(children: [
-        if (sigma > 0) Positioned.fill(child: IgnorePointer(child: BackdropFilter(filter: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma), child: const SizedBox.expand()))),
-        glassPanel ? moved : Opacity(opacity: progress, child: moved),
-      ]);
+      return glassPanel ? moved : Opacity(opacity: progress, child: moved);
     });
   }
 }

@@ -90,7 +90,7 @@
 
 - edu_distribution_storage.dart：目录和下载校验信息位于设备的 edu_plugins/distribution（随 edu_plugins 排除出云备份与换机迁移，人工决策在 main.dart 与备份规则文件）。最多 eduSignedInstallLimit 个签名插件，各留两个包，每次加载核对哈希。同意和待办随插件删除，用过的目录配置随账号保留，启动时清理无绑定项。
 
-- 前台的本机库（账号库、显示设置，以及私信与百宝箱各自的库）一律经 databaseFactory.openDatabase 单实例打开并显式写 rollbackActiveTransactionOnOpen（sqflite 默认只在调试包回滚），退出再进入时接回旧引擎的连接并回滚停在中间的事务；新增本机库照做，account_store_test.dart 守护。
+- 前台的本机库（账号库、显示设置，以及私信与百宝箱各自的库）一律经 databaseFactory.openDatabase 单实例打开、显式写 rollbackActiveTransactionOnOpen（sqflite 默认只在调试包回滚）并开启 WAL 与 NORMAL 同步（内存库除外），退出再进入时接回旧引擎的连接并回滚停在中间的事务，只读查询（如 loadTermStore）不抢写事务锁；新增本机库照做，account_store_test.dart 守护。
 - 每个账号独立一个库。库内 owner 与当前身份不一致时直接拒绝打开；不认领没有 owner 的旧库。
 - 切换账号时保留各账号的数据；退出登录只清会话，不删除缓存。
 - 凭据只在用户明确同意记住账号且认证成功后写入系统安全存储；业务库、账号索引和日志都不存密码。

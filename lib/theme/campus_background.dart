@@ -58,11 +58,15 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
   // 也重新计这 8 秒。起因：云雾每秒 20 次重画，底栏玻璃与页面边缘渐隐跟着每帧重算，应用开着放着不动也一直在用 GPU（发热与耗电）；
   // 同 iOS 动态壁纸、天气背景不操作时静止。上课中此刻点的漾开照旧（它自己听节拍，云雾停了节拍照样有人听就走，见 campus_motion.dart 的 campusDecorTick）。
   // 没选：不停只减半、连漾开一起停、保持一直流动。
+  // [人工决策-2026-12-05 14:02:06] 补充上一条：页面转场、底栏切页、侧栏拖拉（campusInteractionActive）及列表滚动中暂停云雾贴图合成，
+  // 避免转场峰值与高刷滚动时每 50ms 额外触发一次 toImageSync 与底栏玻璃全采样重算；交互一停稳即从当前相位无感续走。
   var _ticking = false;
   // 当前具备流动条件（前台、允许动效、没壁纸、没弹窗），与是否空闲无关；从无到有时重新计空闲。
   var _wanted = false;
   var _idle = false;
+  var _scrolling = false;
   Timer? _idleTimer;
+  Timer? _scrollTimer;
   // 每一拍先画成半分辨率贴图，每帧只贴图（见 AtmosphereCache）。
   final _fogCache = AtmosphereCache();
   // 离开前台立即停：后台不出帧、不重建，等 CampusMotion 经重建传过来要到回前台，定时器会在后台一直空转。
@@ -106,10 +110,38 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
     final want = _allowed && _foreground && widget.phase == null && _shown == null && (widget.overlays?.value ?? 0) == 0;
     if (want && !_wanted) _armIdle();
     _wanted = want;
-    final run = want && !_idle;
+    final run = want && !_idle && !campusInteractionActive.value && !_scrolling;
     if (run == _ticking) return;
     _ticking = run;
     run ? campusDecorTick.addListener(_advance) : campusDecorTick.removeListener(_advance);
+  }
+
+  bool _onScroll(ScrollNotification notification) {
+    if (!_wanted) return false;
+    if (notification is ScrollEndNotification) {
+      _scrollTimer?.cancel();
+      if (_scrolling) {
+        _scrolling = false;
+        _armIdle();
+        _updatePlayback();
+      }
+      return false;
+    }
+    if (notification is ScrollUpdateNotification) {
+      _scrollTimer?.cancel();
+      if (!_scrolling) {
+        _scrolling = true;
+        _updatePlayback();
+      }
+      _scrollTimer = Timer(const Duration(milliseconds: 140), () {
+        _scrolling = false;
+        if (mounted) {
+          _armIdle();
+          _updatePlayback();
+        }
+      });
+    }
+    return false;
   }
 
   // 重新计空闲：清掉空闲、idleAfter 后再停。不具备流动条件时不计（等具备时从头计）。
@@ -138,6 +170,7 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
     WidgetsBinding.instance.addObserver(this);
     GestureBinding.instance.pointerRouter.addGlobalRoute(_onPointer);
     widget.overlays?.addListener(_updatePlayback);
+    campusInteractionActive.addListener(_updatePlayback);
   }
 
   @override
@@ -156,7 +189,9 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
     WidgetsBinding.instance.removeObserver(this);
     GestureBinding.instance.pointerRouter.removeGlobalRoute(_onPointer);
     widget.overlays?.removeListener(_updatePlayback);
+    campusInteractionActive.removeListener(_updatePlayback);
     _idleTimer?.cancel();
+    _scrollTimer?.cancel();
     if (_ticking) campusDecorTick.removeListener(_advance);
     _fogCache.dispose();
     _controller.dispose();
@@ -199,7 +234,13 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
     fit: StackFit.expand,
     children: [
       Positioned.fill(child: _layer(context)),
-      CampusBackdrop(layer: _layer, child: widget.child),
+      CampusBackdrop(
+        layer: _layer,
+        child: NotificationListener<ScrollNotification>(
+          onNotification: _onScroll,
+          child: widget.child,
+        ),
+      ),
     ],
   );
 }

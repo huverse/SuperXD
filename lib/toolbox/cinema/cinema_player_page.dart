@@ -139,6 +139,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
   var _savedSources = 0;
   // 现在是否让屏幕常亮（见 _syncAwake）。
   var _awake = false;
+  var _initialOpenScheduled = false;
+  Animation<double>? _routeAnimation;
+  AnimationStatusListener? _routeListener;
 
   bool get _titleMode => widget.title != null;
 
@@ -159,7 +162,28 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
     _syncAwake();
     _lifecycle = AppLifecycleListener(onHide: () => unawaited(_saves.now()));
     _sourceChanges = widget.title?.changes.listen((_) => _onSources());
-    unawaited(_open(start: widget.start));
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_initialOpenScheduled) return;
+    _initialOpenScheduled = true;
+    final animation = ModalRoute.of(context)?.animation;
+    if (animation == null || animation.isCompleted || MediaQuery.disableAnimationsOf(context)) {
+      unawaited(_open(start: widget.start));
+      return;
+    }
+    _routeAnimation = animation;
+    void listener(AnimationStatus status) {
+      if (status != AnimationStatus.completed) return;
+      animation.removeStatusListener(listener);
+      _routeAnimation = null;
+      _routeListener = null;
+      if (mounted) unawaited(_open(start: widget.start));
+    }
+    _routeListener = listener;
+    animation.addStatusListener(listener);
   }
 
   // 挂上播放内核的事件（换内核时先 _detach 再挂新的）。
@@ -651,6 +675,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
 
   @override
   void dispose() {
+    if (_routeAnimation != null && _routeListener != null) {
+      _routeAnimation!.removeStatusListener(_routeListener!);
+      _routeAnimation = null;
+      _routeListener = null;
+    }
     ToolboxImageGate.release(this);
     if (_awake) _toggleAwake(false);
     unawaited(_sourceChanges?.cancel());

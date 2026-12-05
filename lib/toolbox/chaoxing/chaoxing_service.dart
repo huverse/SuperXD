@@ -6,6 +6,7 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_pack_client.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_store.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_vault.dart';
 import 'package:superxd/toolbox/download/channel_file_publisher.dart';
+import 'package:superxd/toolbox/toolbox_image.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 
@@ -48,6 +49,7 @@ class ChaoxingService implements ToolboxService {
   Future<void> clearData() async {
     await accounts.vault.deleteAll();
     hub?.close();
+    await ToolboxRemoteImage.clearDiskCache('chaoxing_image');
     await accounts.store.destroy();
   }
 }

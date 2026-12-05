@@ -13,6 +13,12 @@ class ToolboxStore {
     await databaseFactory.openDatabase(
       path,
       options: OpenDatabaseOptions(version: 2, rollbackActiveTransactionOnOpen: true,
+      onConfigure: (database) async {
+        if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
+          await database.rawQuery('PRAGMA journal_mode = WAL');
+          await database.execute('PRAGMA synchronous = NORMAL');
+        }
+      },
       onCreate: (database, _) async {
         await database.execute(
           'CREATE TABLE downloads (id TEXT PRIMARY KEY, tool_id TEXT NOT NULL, terminal INTEGER NOT NULL, updated_at INTEGER NOT NULL, payload TEXT NOT NULL)',

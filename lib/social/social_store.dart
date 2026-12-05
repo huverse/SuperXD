@@ -130,7 +130,12 @@ class SocialStore {
 
   // 单实例并回滚遗留的事务：退出再进入时接回旧引擎留下的连接（人工决策见 local/account_store.dart 的 open）。
   // 第 2 版（11-14 私信跟着应用账号）：profile 加 bound。第 3 版（11-18 面对面私信）：friend 加归属 owner、加并进账号的选择 owner_choice，线上私信的库用不到、留空。
-  static Future<SocialStore> open(String path) async => SocialStore._(await databaseFactory.openDatabase(path, options: OpenDatabaseOptions(version: 3, rollbackActiveTransactionOnOpen: true, onUpgrade: (database, from, _) async {
+  static Future<SocialStore> open(String path) async => SocialStore._(await databaseFactory.openDatabase(path, options: OpenDatabaseOptions(version: 3, rollbackActiveTransactionOnOpen: true, onConfigure: (database) async {
+    if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
+      await database.rawQuery('PRAGMA journal_mode = WAL');
+      await database.execute('PRAGMA synchronous = NORMAL');
+    }
+  }, onUpgrade: (database, from, _) async {
     if (from < 2) await database.execute('ALTER TABLE profile ADD COLUMN bound INTEGER NOT NULL DEFAULT 0');
     if (from < 3) await _addOwners(database);
   }, onCreate: (database, _) async {

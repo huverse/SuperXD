@@ -37,7 +37,7 @@ GPL 的例外：下文第四节所述 math-curve-loaders 改编部分（lib/them
    上游一：Morphicons（https://github.com/guillermolg00/morphicons，核验版本 38d2a7221633a453eeafebd872ee3649b9274b22；Morphnext 声明引用版本 2cdc9292c2b6165274d34ea16909a941cf550cab），MIT，Copyright (c) 2026 Guillermo
    上游二：icon_font_generator 4.1.0（https://github.com/ScerIO/icon_font_generator，修订 498965ac0c0c34f73ecfccd3e8fc02cfdf8ea874），字体读取器，MIT，Copyright (c) 2019 Serge Shkurko, Igor Kharakhordin
 
-4. liquid_glass_widgets 1.8.1
+4. liquid_glass_widgets 1.22.0
    来源：https://github.com/sdegenaar/liquid_glass_widgets
    许可：MIT
    版权：Copyright (c) 2024–2026 Sebastian Degenaar

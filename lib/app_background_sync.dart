@@ -308,8 +308,9 @@ void watchAutoSync(AppSession session, AutoSync autoSync, AppHooks hooks, Foregr
     if (session.loggedIn) await autoSync.runIfDue(foreground: true);
   }
 
+  // 端口立即接上，后台任务转发进来时不扑空；启动到期补跑放到首屏交互稳下来以后，避免刚进应用就拉教务抢主线程与本机库。
+  foreground.attach(autoSync);
   hooks.afterAgreed('AutoSync', () {
-    foreground.attach(autoSync);
     var generation = session.generation, loggedIn = session.loggedIn;
     session.addListener(() {
       if (session.generation == generation && session.loggedIn == loggedIn) return;
@@ -322,5 +323,5 @@ void watchAutoSync(AppSession session, AutoSync autoSync, AppHooks hooks, Foregr
       if (session.loggedIn) return autoSync.runIfDue(foreground: true);
     }, service: NetworkService.eduAuto);
     return changed(relogin: false);
-  }, service: NetworkService.eduAuto);
+  }, service: NetworkService.eduAuto, background: true);
 }

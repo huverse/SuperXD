@@ -30,10 +30,14 @@ class AppDatabase {
   AppDatabase(this._db);
 
   final Database _db;
+  int _writeRevision = 0;
+
+  // 本机库每次发生写入就加一：网关层只读缓存据此判定快照是否仍然新鲜，测试里绕过网关直写本机库时缓存也会自动失效。
+  int get writeRevision => _writeRevision;
 
   static Future<AppDatabase> open({String? databasePath}) async {
     if (databasePath == null) throw ArgumentError('必须显式指定数据库路径；账号数据库请使用 AccountStore');
-    final db = await openDatabase(databasePath, version: 9, onConfigure: _configure, onCreate: _create, onUpgrade: _upgrade);
+    final db = await openDatabase(databasePath, version: 9, onConfigure: (db) => _configure(db, databasePath), onCreate: _create, onUpgrade: _upgrade);
     return AppDatabase(db);
   }
 
@@ -41,7 +45,7 @@ class AppDatabase {
   static Future<AppDatabase> openForAccount({required String databasePath, required AccountIdentity identity, bool reclaim = false}) async {
     final db = await databaseFactory.openDatabase(databasePath, options: OpenDatabaseOptions(version: 9, singleInstance: reclaim, rollbackActiveTransactionOnOpen: reclaim,
       onConfigure: (db) async {
-        await _configure(db);
+        await _configure(db, databasePath);
         // Android 会先创建 android_metadata；它不是旧业务数据，不能阻止新账号库初始化。
         final tables = await db.rawQuery("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'android_metadata' LIMIT 1");
         if (tables.isNotEmpty) await _verifyOwner(db, identity);
@@ -85,7 +89,7 @@ class AppDatabase {
       final report = await importLegacyDatabase(legacy: legacy, target: transaction, legacyKey: legacyKey);
       await _pruneAllRevisions(transaction);
       return report;
-    });
+    }).whenComplete(() => _writeRevision++);
   }
 
   static Future<void> _upgrade(Database db, int oldVersion, int newVersion) async {
@@ -178,7 +182,11 @@ CREATE TABLE IF NOT EXISTS term_bells_source (
     await db.execute('CREATE INDEX IF NOT EXISTS schedule_revision_term_created ON schedule_revision (xn, xq, created_at, id)');
   }
 
-  static Future<void> _configure(Database db) async {
+  static Future<void> _configure(Database db, String databasePath) async {
+    if (databasePath != inMemoryDatabasePath && !databasePath.startsWith(':memory:')) {
+      await db.rawQuery('PRAGMA journal_mode = WAL');
+      await db.execute('PRAGMA synchronous = NORMAL');
+    }
     await db.execute('PRAGMA foreign_keys = ON');
   }
 
@@ -309,11 +317,14 @@ CREATE TABLE IF NOT EXISTS reminder_setting (
     return row == null ? null : ReminderSetting(enabled: row['enabled'] == 1, leadMinutes: row['lead_minutes'] as int, live: row['live'] == 1);
   }
 
-  Future<void> saveReminderSetting(TermRef term, ReminderSetting setting, {required String now}) => _db.insert(
-    'reminder_setting',
-    {'xn': term.xn, 'xq': term.xq, 'enabled': setting.enabled ? 1 : 0, 'lead_minutes': setting.leadMinutes, 'live': setting.live ? 1 : 0, 'updated_at': now},
-    conflictAlgorithm: ConflictAlgorithm.replace,
-  );
+  Future<void> saveReminderSetting(TermRef term, ReminderSetting setting, {required String now}) async {
+    await _db.insert(
+      'reminder_setting',
+      {'xn': term.xn, 'xq': term.xq, 'enabled': setting.enabled ? 1 : 0, 'lead_minutes': setting.leadMinutes, 'live': setting.live ? 1 : 0, 'updated_at': now},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    _writeRevision++;
+  }
 
   Future<SavedSession?> readSession() async {
     final rows = await _db.query('session', where: 'id = 1');
@@ -337,6 +348,7 @@ CREATE TABLE IF NOT EXISTS reminder_setting (
       'cookie_json': session.cookieJson,
       'saved_at': session.savedAt,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+    _writeRevision++;
   }
 
   static const _expectedSession = 'id = 1 AND login_id = ? AND cookie_json = ? AND saved_at = ?';
@@ -346,6 +358,7 @@ CREATE TABLE IF NOT EXISTS reminder_setting (
     final updated = await _db.update('session', {'cookie_json': snapshot, 'saved_at': savedAt},
       where: _expectedSession,
       whereArgs: [expected.loginId, expected.cookieJson, expected.savedAt]);
+    if (updated > 0) _writeRevision++;
     return updated == 1;
   }
 
@@ -354,16 +367,19 @@ CREATE TABLE IF NOT EXISTS reminder_setting (
       'display_name': displayName,
       'class_name': className,
     }, where: 'id = 1');
+    _writeRevision++;
   }
 
   Future<bool> clearSessionIfCurrent(SavedSession expected) async {
     final removed = await _db.delete('session', where: _expectedSession,
       whereArgs: [expected.loginId, expected.cookieJson, expected.savedAt]);
+    if (removed > 0) _writeRevision++;
     return removed == 1;
   }
 
   Future<void> clearSession() async {
     await _db.delete('session', where: 'id = 1');
+    _writeRevision++;
   }
 
   Future<List<TermRef>> terms() async {
@@ -391,6 +407,7 @@ ON CONFLICT(xn, xq) DO UPDATE SET
       );
     }
     await batch.commit(noResult: true);
+    _writeRevision++;
   }
 
   Future<void> setTermStart(TermRef term, String date) async {
@@ -404,9 +421,11 @@ ON CONFLICT(xn, xq) DO UPDATE SET
 ''',
       [term.xn, term.xq, term.label, date],
     );
+    _writeRevision++;
   }
 
-  Future<ScheduleStore> loadTermStore(TermRef term, {String? revisionId}) => _db.transaction((transaction) => _loadTermStore(transaction, term, revisionId: revisionId));
+  // 只读不加写锁（WAL 下读操作天然拿一致性快照，不再经 _db.transaction 抢 BEGIN IMMEDIATE 写锁与多两趟通道往返）。
+  Future<ScheduleStore> loadTermStore(TermRef term, {String? revisionId}) => _loadTermStore(_db, term, revisionId: revisionId);
 
   Future<ScheduleStore> _loadTermStore(DatabaseExecutor transaction, TermRef term, {String? revisionId}) async {
       final termRows = await transaction.query('term', where: 'xn = ? AND xq = ?', whereArgs: [term.xn, term.xq], limit: 1);
@@ -449,7 +468,7 @@ ON CONFLICT(xn, xq) DO UPDATE SET
     validateSchedule(normalized);
     final row = store.edit(term, normalized, summary, now);
     return row.id == expectedRevisionId ? row : await _insertRevision(transaction, row);
-  });
+  }).whenComplete(() => _writeRevision++);
 
   Future<ScheduleRevision> syncSchedule(TermRef term, List<CourseRecord> courses, {required bool confirm, String? expectedRevisionId, required String now}) => _db.transaction((transaction) async {
     final store = await _loadTermStore(transaction, term);
@@ -459,7 +478,7 @@ ON CONFLICT(xn, xq) DO UPDATE SET
     // 教务课表落了（或本来就一样），等用户来选的那份就作废了。
     await _releaseHold(transaction, term);
     return row.id == before ? row : await _insertRevision(transaction, row);
-  });
+  }).whenComplete(() => _writeRevision++);
 
   // 逐项合并教务课表：同 syncSchedule 在一个事务里核对 head，先记教务同步、再记合并结果（规则见 ScheduleStore.commitMerge）。
   Future<ScheduleRevision> mergeSchedule(TermRef term, List<CourseRecord> courses, List<CourseRecord> merged, String summary, {required String? expectedRevisionId, required String now}) => _db.transaction((transaction) async {
@@ -475,7 +494,7 @@ ON CONFLICT(xn, xq) DO UPDATE SET
       last = await _insertRevision(transaction, row);
     }
     return last;
-  });
+  }).whenComplete(() => _writeRevision++);
 
   // 三方合并的基准：这学期最近一次教务同步的版本（走 (xn, xq, source, sequence) 索引，只取一行）。
   Future<List<CourseRecord>?> latestEduCourses(TermRef term) async {
@@ -498,7 +517,7 @@ ON CONFLICT(xn, xq) DO UPDATE SET
       'dismissed': dismissed ? 1 : 0,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
     return !dismissed;
-  });
+  }).whenComplete(() => _writeRevision++);
 
   // 等用户来选的那几份，行数不超过学期数；学期名从 term 表补上。
   Future<List<HeldScheduleSync>> heldSchedules() async {
@@ -541,17 +560,20 @@ WHERE hold.dismissed = 0 ORDER BY hold.xn DESC, hold.xq DESC
     );
   }
 
-  Future<void> saveAutoSyncSetting(AutoSyncSetting setting, {required String now}) => _db.rawInsert('''
+  Future<void> saveAutoSyncSetting(AutoSyncSetting setting, {required String now}) async {
+    await _db.rawInsert('''
 INSERT INTO auto_sync (id, enabled, interval_minutes, years_json, contents_json, updated_at) VALUES (1, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, interval_minutes = excluded.interval_minutes, years_json = excluded.years_json,
   contents_json = excluded.contents_json, updated_at = excluded.updated_at
 ''', [
-    setting.enabled ? 1 : 0,
-    setting.interval.inMinutes,
-    switch (setting.years) { final years? => jsonEncode([...years]..sort()), null => null },
-    jsonEncode([for (final content in SyncContent.values) if (setting.contents.contains(content)) content.name]),
-    now,
-  ]);
+      setting.enabled ? 1 : 0,
+      setting.interval.inMinutes,
+      switch (setting.years) { final years? => jsonEncode([...years]..sort()), null => null },
+      jsonEncode([for (final content in SyncContent.values) if (setting.contents.contains(content)) content.name]),
+      now,
+    ]);
+    _writeRevision++;
+  }
 
   // 还没存过设置时先按默认值落一行，再写结果。
   Future<SyncRecord> insertSyncRecord(SyncRecord record) => _db.transaction((transaction) async {
@@ -559,12 +581,14 @@ ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, interval_minutes = exc
     final id = await transaction.insert('sync_record', {'at': at, 'trigger': record.trigger.name, 'payload': payload});
     await transaction.rawDelete('DELETE FROM sync_record WHERE id <= ?', [id - syncRecordLimit]);
     return SyncRecord.fromRow(id: id, at: at, trigger: record.trigger.name, payload: payload);
-  });
+  }).whenComplete(() => _writeRevision++);
 
-  Future<List<SyncRecord>> syncRecords() async => [
-    for (final row in await _db.query('sync_record', orderBy: 'id DESC', limit: syncRecordLimit))
+  Future<List<SyncRecord>> syncRecords({int limit = syncRecordLimit}) async => [
+    for (final row in await _db.query('sync_record', orderBy: 'id DESC', limit: limit.clamp(1, syncRecordLimit)))
       SyncRecord.fromRow(id: row['id'] as int, at: row['at'] as String, trigger: row['trigger'] as String, payload: row['payload'] as String),
   ];
+
+  Future<SyncRecord?> latestSyncRecord() async => (await syncRecords(limit: 1)).firstOrNull;
 
   Future<void> recordAutoSync(AutoSyncStatus status, {required String now}) => _db.transaction((transaction) async {
     await transaction.rawInsert('INSERT INTO auto_sync (id, enabled, interval_minutes, contents_json, updated_at) VALUES (1, 0, ?, ?, ?) ON CONFLICT(id) DO NOTHING', [
@@ -578,14 +602,14 @@ ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, interval_minutes = exc
       'last_message': status.message,
       'updated_at': now,
     }, where: 'id = 1');
-  });
+  }).whenComplete(() => _writeRevision++);
 
   Future<ScheduleRevision> restoreRevision(TermRef term, String id, {required String? expectedRevisionId, required String now}) => _db.transaction((transaction) async {
     final store = await _loadTermStore(transaction, term, revisionId: id);
     if (store.head(term)?.id != expectedRevisionId) throw const RevisionConflict();
     final row = store.restore(term, id, now);
     return row.id == expectedRevisionId ? row : await _insertRevision(transaction, row);
-  });
+  }).whenComplete(() => _writeRevision++);
 
   Stream<({String id, String source, String createdAt, String summary})> revisionSummaries(TermRef term) async* {
     String? afterDate;
@@ -628,7 +652,7 @@ ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, interval_minutes = exc
     final head = await transaction.query('schedule_head', where: 'xn = ? AND xq = ?', whereArgs: [row.xn, row.xq], limit: 1);
     if (head.firstOrNull?['revision_id'] != row.parentId) throw const RevisionConflict();
     await _insertRevision(transaction, row);
-  });
+  }).whenComplete(() => _writeRevision++);
 
   Future<ScheduleRevision> _insertRevision(Transaction transaction, ScheduleRevision row) async {
       final latest = await transaction.query('schedule_revision', columns: ['sequence'], where: 'xn = ? AND xq = ?', whereArgs: [row.xn, row.xq], orderBy: 'sequence DESC', limit: 1);
@@ -689,6 +713,7 @@ ON CONFLICT(xn, xq) DO UPDATE SET revision_id = excluded.revision_id
   Future<void> setBellsSource({required String targetXn, required String targetXq, required String sourceXn, required String sourceXq}) async {
     if (targetXn == sourceXn && targetXq == sourceXq) {
       await _db.delete('term_bells_source', where: 'target_xn = ? AND target_xq = ?', whereArgs: [targetXn, targetXq]);
+      _writeRevision++;
       return;
     }
     await _db.insert('term_bells_source', {
@@ -697,6 +722,7 @@ ON CONFLICT(xn, xq) DO UPDATE SET revision_id = excluded.revision_id
       'source_xn': sourceXn,
       'source_xq': sourceXq,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+    _writeRevision++;
   }
 
   Future<Map<String, Object?>?> gradesRow(TermRef term) async {
@@ -725,6 +751,7 @@ WHERE term.xn = ? ORDER BY term.xq LIMIT 10
       'xn': xn, 'xq': xq, 'fetched_at': fetchedAt,
       'payload_json': payloadJson, 'summary_json': summaryJson,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+    _writeRevision++;
   }
 
   Future<void> writeBells({
@@ -743,5 +770,6 @@ WHERE term.xn = ? ORDER BY term.xq LIMIT 10
       'message': message,
       'periods_json': periodsJson,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+    _writeRevision++;
   }
 }

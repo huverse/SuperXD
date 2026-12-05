@@ -1,10 +1,15 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:http/http.dart' as http;
+import 'package:path/path.dart' as path;
+import 'package:path_provider/path_provider.dart';
 import 'package:pool/pool.dart';
 
 import 'package:superxd/domain/campus_http.dart';
@@ -31,12 +36,75 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   static const timeout = Duration(seconds: 15);
   static const limit = 2 * 1024 * 1024;
   static const concurrency = 6;
+  static const _diskMaxFiles = 240;
+  static final _inFlutterTest = Platform.environment.containsKey('FLUTTER_TEST');
   static final _shared = <String, CampusHttp>{};
   static final _pool = Pool(concurrency);
+  static Directory? _resolvedCacheRoot;
+  static bool _prunedOnce = false;
 
   // 一个模块共用的那份（随进程存在，不关）。
   @visibleForTesting
   static CampusHttp transportFor(String module) => _shared.putIfAbsent(module, () => CampusHttp(module));
+
+  // 清掉本机临时目录里的图片缓存（工具「清除数据」时按模块清）。
+  static Future<void> clearDiskCache([String? module]) async {
+    if (_inFlutterTest) return;
+    try {
+      final root = _resolvedCacheRoot ?? await _resolveCacheRoot();
+      if (root == null) return;
+      final target = module == null ? root : Directory(path.join(root.path, module));
+      if (await target.exists()) await target.delete(recursive: true);
+    } catch (_) {}
+  }
+
+  static Future<Directory?> _resolveCacheRoot() async {
+    if (_inFlutterTest) return null;
+    if (_resolvedCacheRoot case final cached?) return cached;
+    try {
+      final temp = await getTemporaryDirectory();
+      final root = Directory(path.join(temp.path, 'toolbox_images'));
+      if (!await root.exists()) await root.create(recursive: true);
+      return _resolvedCacheRoot = root;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<File?> _diskSlot(String module, String url) async {
+    if (_inFlutterTest) return null;
+    final root = _resolvedCacheRoot ?? await _resolveCacheRoot();
+    if (root == null) return null;
+    final dir = Directory(path.join(root.path, module));
+    if (!await dir.exists()) await dir.create(recursive: true);
+    final digest = sha256.convert(utf8.encode(url)).toString().substring(0, 32);
+    return File(path.join(dir.path, '$digest.img'));
+  }
+
+  static Future<void> _pruneIfNeeded(Directory root) async {
+    if (_prunedOnce) return;
+    _prunedOnce = true;
+    try {
+      final files = <File>[];
+      await for (final entity in root.list(recursive: true, followLinks: false)) {
+        if (entity is File) files.add(entity);
+      }
+      if (files.length <= _diskMaxFiles) return;
+      final dated = <(File, DateTime)>[];
+      for (final file in files) {
+        try {
+          dated.add((file, (await file.stat()).modified));
+        } catch (_) {}
+      }
+      dated.sort((a, b) => a.$2.compareTo(b.$2));
+      final removeCount = dated.length - (_diskMaxFiles * 3 ~/ 4);
+      for (var i = 0; i < removeCount && i < dated.length; i++) {
+        try {
+          await dated[i].$1.delete();
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
 
   @override
   Future<ToolboxRemoteImage> obtainKey(ImageConfiguration configuration) => SynchronousFuture(this);
@@ -48,9 +116,32 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
     final injected = key.client;
     final transport = injected == null ? transportFor(key.module) : CampusHttp(key.module, client: injected());
     try {
-      // 播放优先（见 ToolboxImageGate）：视频在打开或卡住缓冲时先等一等，再排进同时取的上限里。
-      await ToolboxImageGate.wait();
-      final bytes = await _pool.withResource(() => _fetch(transport, key.url));
+      Uint8List? bytes;
+      File? diskFile;
+      if (injected == null) {
+        try {
+          diskFile = await _diskSlot(key.module, key.url);
+          if (diskFile != null && await diskFile.exists()) {
+            final cached = await diskFile.readAsBytes();
+            if (cached.isNotEmpty) bytes = cached;
+          }
+        } catch (_) {}
+      }
+      if (bytes == null) {
+        // 播放优先（见 ToolboxImageGate）：视频在打开或卡住缓冲时先等一等，再排进同时取的上限里。
+        await ToolboxImageGate.wait();
+        final fetched = await _pool.withResource(() => _fetch(transport, key.url));
+        bytes = fetched;
+        if (injected == null && diskFile != null) {
+          unawaited(() async {
+            try {
+              await diskFile!.writeAsBytes(fetched, flush: false);
+              final root = _resolvedCacheRoot;
+              if (root != null) await _pruneIfNeeded(root);
+            } catch (_) {}
+          }());
+        }
+      }
       return await decode(await ui.ImmutableBuffer.fromUint8List(bytes), getTargetSize: (width, height) {
         final scale = math.max(key.side / width, key.side / height);
         return scale >= 1 ? const ui.TargetImageSize() : ui.TargetImageSize(width: math.max(1, (width * scale).ceil()), height: math.max(1, (height * scale).ceil()));

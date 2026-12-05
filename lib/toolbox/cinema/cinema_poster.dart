@@ -76,10 +76,9 @@ class CinemaHistoryCard extends StatelessWidget {
   static TextStyle? _episodeStyle(BuildContext context) => Theme.of(context).textTheme.bodyMedium;
 
   static double heightOf(BuildContext context) {
-    final title = campusTextPainter(context, '字', style: _titleStyle(context), maxLines: 1), episode = campusTextPainter(context, '字', style: _episodeStyle(context), maxLines: 1);
-    final lines = title.height + math.max(episode.height, _more);
-    title.dispose();
-    episode.dispose();
+    final title = campusTextHeight(context, '字', style: _titleStyle(context));
+    final episode = campusTextHeight(context, '字', style: _episodeStyle(context));
+    final lines = title + math.max(episode, _more);
     return CampusGap.small + posterHeight + CampusGap.small + lines + CampusGap.small;
   }
 
@@ -168,6 +167,7 @@ class _CinemaPosterState extends State<CinemaPoster> {
                 key: ValueKey(url),
                 image: ToolboxRemoteImage(url, module: 'cinema', side: (height * MediaQuery.devicePixelRatioOf(context)).round()),
                 fit: BoxFit.cover,
+                gaplessPlayback: true,
                 excludeFromSemantics: true,
                 errorBuilder: (_, _, _) {
                   WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -175,7 +175,16 @@ class _CinemaPosterState extends State<CinemaPoster> {
                   });
                   return placeholder;
                 },
-                frameBuilder: (context, child, frame, synchronous) => frame == null && !synchronous ? placeholder : child,
+                frameBuilder: (context, child, frame, synchronous) {
+                  if (synchronous || MediaQuery.disableAnimationsOf(context)) return frame == null && !synchronous ? placeholder : child;
+                  return Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      placeholder,
+                      AnimatedOpacity(opacity: frame == null ? 0 : 1, duration: const Duration(milliseconds: 180), curve: Curves.easeOut, child: child),
+                    ],
+                  );
+                },
               )
             : placeholder,
       ),

@@ -16,9 +16,28 @@ class CinemaPreparedRequest {
   final String? body;
 }
 
+final _templateVariable = RegExp(r'(?<![A-Za-z0-9_])@([A-Za-z_][A-Za-z0-9_]*)');
+const _jsonPathCacheLimit = 128;
+final _jsonPathCache = <String, JsonPath>{};
+
+JsonPath _compiledCinemaPath(String expression) {
+  final cached = _jsonPathCache.remove(expression);
+  if (cached != null) {
+    _jsonPathCache[expression] = cached;
+    return cached;
+  }
+  validateCinemaJsonPath(expression);
+  final compiled = JsonPath(expression);
+  if (_jsonPathCache.length >= _jsonPathCacheLimit) {
+    _jsonPathCache.remove(_jsonPathCache.keys.first);
+  }
+  _jsonPathCache[expression] = compiled;
+  return compiled;
+}
+
 // 填模板：url 里的 @变量按 URL 编码替换，query、headers、body 里的原样替换（交给 Uri 与表单编码）。没给的变量抛错。
 CinemaPreparedRequest prepareCinemaRequest(CinemaRequest request, Map<String, String> variables) {
-  String render(String template, {bool encode = false}) => template.replaceAllMapped(RegExp(r'(?<![A-Za-z0-9_])@([A-Za-z_][A-Za-z0-9_]*)'), (match) {
+  String render(String template, {bool encode = false}) => template.replaceAllMapped(_templateVariable, (match) {
     final value = variables[match.group(1)!];
     if (value == null) throw CinemaRuleException('缺少模板变量 @${match.group(1)}');
     return encode ? Uri.encodeComponent(value) : value;
@@ -57,10 +76,8 @@ Object? decodeCinemaJson(String raw) {
   }
 }
 
-List<Object?> readCinemaPath(Object? document, String expression) {
-  validateCinemaJsonPath(expression);
-  return JsonPath(expression).readValues(document).toList();
-}
+List<Object?> readCinemaPath(Object? document, String expression) =>
+    _compiledCinemaPath(expression).readValues(document).toList();
 
 String _first(Object? document, String expression) {
   if (expression.isEmpty) return '';
@@ -107,7 +124,7 @@ List<CinemaHit> parseCinemaSearch(String raw, CinemaRule rule, {Uri? base}) {
 // 上游的 msg 不进日志：有的站会把搜的片名写进提示里，片名不写日志。
 void _expectList(Object? document, String listPath) {
   if (!listPath.endsWith('[*]')) return;
-  final containers = JsonPath(listPath.substring(0, listPath.length - 3)).readValues(document);
+  final containers = _compiledCinemaPath(listPath.substring(0, listPath.length - 3)).readValues(document);
   if (containers.isEmpty) throw const CinemaRuleException('回复里没有结果列表');
   if (containers.any((value) => value != null && value is! List)) throw const CinemaRuleException('结果列表格式不对');
 }

@@ -24,6 +24,15 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 
 const sourceRepositoryUrl = 'https://github.com/huverse/SuperXD';
 
+PackageInfo? _cachedPackageInfo;
+
+// 启动时顺手读好一次安装包信息，打开关于页首帧就能直接画出版本号、不再跳变。
+Future<void> warmPackageInfo() async {
+  try {
+    _cachedPackageInfo = await PackageInfo.fromPlatform();
+  } catch (_) {}
+}
+
 // [人工决策-2026-10-05 01:28:53] “我的”只留“关于”一个入口：版本、用户协议、隐私政策、开源许可（原“开源与第三方声明”并入）、源代码与反馈都在关于页。
 class AboutPage extends StatefulWidget {
   const AboutPage({super.key, this.packageInfo, this.openUrl, this.updates, this.health, this.developer, this.logs, this.paintings});
@@ -132,6 +141,7 @@ class _AboutPageState extends State<AboutPage> {
         children: [
           Padding(padding: const EdgeInsets.symmetric(vertical: 24), child: FutureBuilder<PackageInfo>(
             future: _info,
+            initialData: widget.packageInfo == null ? _cachedPackageInfo : null,
             builder: (context, snapshot) {
               final info = snapshot.data;
               return Column(children: [

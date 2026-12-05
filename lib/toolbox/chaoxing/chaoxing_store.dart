@@ -172,6 +172,12 @@ class ChaoxingStore {
         options: OpenDatabaseOptions(
           version: 11,
           rollbackActiveTransactionOnOpen: true,
+          onConfigure: (database) async {
+            if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
+              await database.rawQuery('PRAGMA journal_mode = WAL');
+              await database.execute('PRAGMA synchronous = NORMAL');
+            }
+          },
           onCreate: (database, _) async {
             await database.execute(
               'CREATE TABLE accounts (phone_number TEXT PRIMARY KEY, uid INTEGER NOT NULL, puid INTEGER NOT NULL, '

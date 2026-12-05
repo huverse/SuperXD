@@ -5,6 +5,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 
 // 侧栏 CampusSideDrawer（同 Claude、ChatGPT 的侧栏）：点按钮或在页面上从左往右滑拉出，手指拖多少走多少，松手按速度与位置决定开合，
@@ -50,17 +51,32 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   double _full = 0;
   bool _dismissOnCover = false;
   Animation<double>? _covering;
+  VoidCallback? _releaseInteraction;
 
   Animation<double> get progress => _open;
   Animation<double> get expansion => _expand;
   bool get isOpen => _open.value > 0 || _open.isAnimating;
+
+  void _syncInteraction() {
+    final active = _open.isAnimating || _expand.isAnimating || (_open.value > 0 && _open.value < 1);
+    if (active) {
+      _releaseInteraction ??= campusInteractionActive.acquire();
+    } else {
+      _releaseInteraction?.call();
+      _releaseInteraction = null;
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     _open.addListener(_shift);
     _expand.addListener(_shift);
-    _open.addStatusListener((status) => _engaged.value = !status.isDismissed);
+    _open.addStatusListener((status) {
+      _engaged.value = !status.isDismissed;
+      _syncInteraction();
+    });
+    _expand.addStatusListener((_) => _syncInteraction());
   }
 
   @override
@@ -80,6 +96,8 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
 
   @override
   void dispose() {
+    _releaseInteraction?.call();
+    _releaseInteraction = null;
     _covering?.removeStatusListener(_covered);
     _open.dispose();
     _expand.dispose();
@@ -89,7 +107,10 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
     super.dispose();
   }
 
-  void _shift() => shift.value = _open.value * (lerpDouble(_base, _full, _expand.value) ?? 0);
+  void _shift() {
+    shift.value = _open.value * (lerpDouble(_base, _full, _expand.value) ?? 0);
+    _syncInteraction();
+  }
 
   void _covered(AnimationStatus status) {
     if (status != AnimationStatus.completed || !_dismissOnCover) return;
@@ -179,7 +200,7 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
                   HorizontalDragGestureRecognizer: GestureRecognizerFactoryWithHandlers<HorizontalDragGestureRecognizer>(
                     () => HorizontalDragGestureRecognizer(debugOwner: this),
                     (recognizer) => recognizer
-                      ..dragStartBehavior = DragStartBehavior.down
+                      ..dragStartBehavior = DragStartBehavior.start
                       ..onStart = _dragStart
                       ..onUpdate = _dragUpdate
                       ..onEnd = _dragEnd
@@ -189,7 +210,7 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
               child: Stack(children: [
                 Positioned.fill(child: Transform.translate(
                   offset: Offset(shown, 0),
-                  child: ExcludeSemantics(excluding: !closed, child: widget.child),
+                  child: ExcludeSemantics(excluding: !closed, child: RepaintBoundary(child: widget.child)),
                 )),
                 if (!closed)
                   Positioned(left: shown, top: 0, bottom: 0, width: _full, child: IgnorePointer(ignoring: !dimming, child: Semantics(
@@ -212,7 +233,7 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
                         namesRoute: true,
                         explicitChildNodes: true,
                         label: '侧栏',
-                        child: widget.drawer,
+                        child: RepaintBoundary(child: widget.drawer),
                       )),
                     ])),
                   ),

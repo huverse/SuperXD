@@ -49,6 +49,7 @@ import 'package:superxd/local/network_mode_memory.dart';
 import 'package:superxd/local/legal_notice_memory.dart';
 import 'package:superxd/local/painting_library.dart';
 import 'package:superxd/local/quick_nav_memory.dart';
+import 'package:superxd/page/about_page.dart' show warmPackageInfo;
 import 'package:superxd/page/painting_splash.dart';
 import 'package:superxd/playground/playground_store.dart';
 import 'package:superxd/social/identity_vault.dart';
@@ -167,6 +168,8 @@ void main() async {
   });
   final displayOpen = DisplaySettings.open(wallpaperDirectory: Directory(path.join(support.path, 'display', 'wallpaper')), fontPacks: fontPacks);
   final glassLoad = CampusGlassGuard.load();
+  final glassInit = initializeCampusGlass();
+  unawaited(warmPackageInfo());
   final databasesPath = getDatabasesPath();
   final networkOpen = FileNetworkModeMemory.open(File(path.join(support.path, 'network_mode.json')), legacy: File(path.join(support.path, 'leisure.json')));
   // 今天页侧栏的常用与最近（人工决策见 page/side_drawer.dart）：设备级，只存本机。
@@ -174,7 +177,7 @@ void main() async {
   ensureCampusClock();
   configureCampusIcons();
   registerCampusLicenses();
-  await Future.wait<Object?>([splashOpen, developerOpen, edgeToEdge, portrait, storeOpen, displayOpen, glassLoad, databasesPath, networkOpen, legalOpen, quickOpen, schoolsOpen]);
+  await Future.wait<Object?>([splashOpen, developerOpen, edgeToEdge, portrait, storeOpen, displayOpen, glassLoad, glassInit, databasesPath, networkOpen, legalOpen, quickOpen, schoolsOpen]);
   final (:launched, :painting, image: splashImage) = await splashOpen;
   final paintings = await paintingsOpen, developer = await developerOpen, store = await storeOpen, display = await displayOpen;
   final socialDirectory = await databasesPath, legal = await legalOpen;
@@ -196,15 +199,15 @@ void main() async {
   // 私信（人工决策见 social/social_service.dart）：每个应用账号一份，库在数据库目录（旧版的 social.db 与 social 文件夹，见 social/social_spaces.dart）；
   // 挂账号用应用账号的设备密钥签名，中转说账号不在了让应用账号马上核一次。
   final social = SocialService(
-    spaces: SocialSpaces(vault: const SecureIdentityVault(), directory: socialDirectory),
-    accountKeys: relay?.accountKeys ?? const SecureAppAccountVault(),
+    spaces: SocialSpaces(vault: SecureIdentityVault(), directory: socialDirectory),
+    accountKeys: relay?.accountKeys ?? SecureAppAccountVault(),
     transport: relay?.transportFor(NetworkService.social),
     accountGone: () => unawaited(appAccounts?.check(force: true)),
     polling: true,
   );
   // 面对面私信（蓝牙，人工决策见 social/nearby_service.dart）：设备级，身份在私信的安全存储命名空间（nearby 一项），库是 social 文件夹里的 nearby.db（同私信排除备份）；
   // 蓝牙插件只在面对面页打开时才创建，这里只造服务、不碰蓝牙。
-  final nearby = NearbyService(radio: BleNearbyRadio(), vault: const SecureIdentityVault(), openStore: () async {
+  final nearby = NearbyService(radio: BleNearbyRadio(), vault: SecureIdentityVault(), openStore: () async {
     final folder = Directory(path.join(socialDirectory, SocialSpaces.accountFolder));
     await folder.create(recursive: true);
     return SocialStore.open(path.join(folder.path, 'nearby.db'));
@@ -218,7 +221,11 @@ void main() async {
         deviceOnly,
         Directory(path.join(socialDirectory, SocialSpaces.accountFolder)),
       ],
-      files: [File(path.join(socialDirectory, SocialSpaces.legacyDatabase))],
+      files: [
+        File(path.join(socialDirectory, SocialSpaces.legacyDatabase)),
+        File(path.join(socialDirectory, '${SocialSpaces.legacyDatabase}-wal')),
+        File(path.join(socialDirectory, '${SocialSpaces.legacyDatabase}-shm')),
+      ],
     ));
   }
   appAccounts = appAccountsOf(relay, onDeleted: (account) {
@@ -239,9 +246,12 @@ void main() async {
     leisure.addListener(unlocks.reconsider);
     network.addListener(unlocks.reconsider);
   }
-  // 第二批：要等灰度与应用账号造好的几份本机记录同时打开。
+  // 第二批：要等灰度与应用账号造好的几份本机记录与本机账号会话同时打开（restore 只读本机 SQLite 与凭据，首帧前定下账号代次，避免 runApp 后整棵路由树拆掉重建）。
+  final sessionRestore = session.restore().catchError((Object error, StackTrace stack) {
+    campusLog('[AppSession] action=restore errorType=${error.runtimeType}\n$stack');
+  });
   final updatesOpen = appUpdates(support, relay, rollouts), notesOpen = developerNotes(support, relay), festivalsOpen = festivalsOf(support, relay, appAccounts, online: networkOnline), passesOpen = passesOf(support, relay, appAccounts, online: networkOnline);
-  await Future.wait<Object?>([updatesOpen, notesOpen, festivalsOpen, passesOpen]);
+  await Future.wait<Object?>([updatesOpen, notesOpen, festivalsOpen, passesOpen, sessionRestore]);
   final updates = await updatesOpen, notes = await notesOpen, festivals = await festivalsOpen, passes = await passesOpen;
   final health = await appHealthOf(support, relay);
   for (final at in fatalBefore) {
@@ -265,31 +275,26 @@ void main() async {
   final moments = AppMoments(notes: notes, festivals: festivals, autoSync: autoSync, updates: updates, timetable: () => campusTimetableToday(session.gateway, signedIn: session.loggedIn));
   final splashed = painting != null && splashImage != null;
   final splashGone = ValueNotifier(!splashed);
-  final restored = Completer<void>();
-  final services = AppServices(display: display, reminders: reminders, social: social, nearby: nearby, updates: updates, legal: legal, developer: developer, logs: logs, paintings: paintings, shortcuts: shortcuts, notes: notes, festivals: festivals, appAccounts: appAccounts, diagnostics: diagnostics, challenges: challenges, unlocks: unlocks, playground: playground, leisure: leisure, moments: moments, autoSync: autoSync, health: health, network: network, features: rollouts, passes: passes, quickNav: quickNav, schools: schools);
+  final releaseGlassHold = holdCampusGlassMeasurement();
+  final settled = _waitForInteractiveSettle(splashGone);
+  unawaited(settled.whenComplete(releaseGlassHold));
+  final services = AppServices(display: display, reminders: reminders, social: social, nearby: nearby, updates: updates, legal: legal, developer: developer, logs: logs, paintings: paintings, shortcuts: shortcuts, shortcutsCache: Directory(path.join(temporary.path, 'shortcuts')), notes: notes, festivals: festivals, appAccounts: appAccounts, diagnostics: diagnostics, challenges: challenges, unlocks: unlocks, playground: playground, leisure: leisure, moments: moments, autoSync: autoSync, health: health, network: network, features: rollouts, passes: passes, quickNav: quickNav, schools: schools);
   final app = SuperXdApp(session: session, services: services, launch: launched, splashGone: splashGone);
-  runApp(splashed ? PaintingSplash(painting: painting, image: splashImage, ready: restored.future, onGone: () => splashGone.value = true, child: app) : app);
+  runApp(splashed ? PaintingSplash(painting: painting, image: splashImage, ready: Future<void>.value(), onGone: () => splashGone.value = true, child: app) : app);
   // 首帧上屏：健康回报的启动档按这段时长记（只记档位次数，人工决策见 domain/app_health.dart 的 11-17 那条）。
   unawaited(WidgetsBinding.instance.waitUntilFirstFrameRasterized.then((_) {
     if (campusDiagnostics) campusLog('[App] action=first_frame ms=${launch.elapsedMilliseconds}');
     return health.markLaunch(launch.elapsed);
   }));
-  unawaited(initializeCampusGlass());
   // 低电量（iOS）与省电模式（安卓）时装饰动效停下，先要一次当前状态（见 theme/native_glass.dart 的 nativeLowPower）。
   unawaited(watchNativeLowPower());
   // 各功能在同意协议与政策之后、回到前台时做什么，统一挂在生命周期钩子上（见 app_lifecycle.dart）。
-  final hooks = AppHooks(agreed: legal.agreed, policy: network);
+  final hooks = AppHooks(agreed: legal.agreed, policy: network, settled: settled);
   // 私信跟着当前应用账号；打开失败只影响私信（状态 failed），不影响应用。已开启私信的会立即联网收取，所以等用户同意协议与政策之后再打开。
   watchSocial(social, appAccounts, hooks, network: network);
   watchNearby(nearby, appAccounts);
   // 选着字体包而本机没有（升级上来原先就选着衬线的）：同意之后下回来，装好界面就换过去；失败下次启动再试。
   hooks.afterAgreed('FontPacks', display.ensureFontPack, service: NetworkService.fontPack);
-  try {
-    await session.restore();
-  } catch (error, stack) {
-    campusLog('[AppSession] action=restore errorType=${error.runtimeType}\n$stack');
-  }
-  restored.complete();
   unawaited(checkLegalNotice(legal));
   watchLocalSchedule(session, hooks, reminders: reminders, widgets: widgets);
   watchWidgetTheme(display, widgetPort);
@@ -301,4 +306,19 @@ void main() async {
   watchRollouts(rollouts, hooks);
   watchAppHealth(health, hooks);
   if (unlocks != null) watchUnlocks(unlocks, hooks);
+  hooks.afterSettled('PlaygroundWarm', () => playground.ready.then<void>((_) {}));
+}
+
+Future<void> _waitForInteractiveSettle(ValueNotifier<bool> splashGone) async {
+  if (!splashGone.value) {
+    final gone = Completer<void>();
+    void listener() {
+      if (!splashGone.value || gone.isCompleted) return;
+      splashGone.removeListener(listener);
+      gone.complete();
+    }
+    splashGone.addListener(listener);
+    await gone.future;
+  }
+  await Future<void>.delayed(const Duration(milliseconds: 600));
 }

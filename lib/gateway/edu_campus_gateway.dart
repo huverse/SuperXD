@@ -22,7 +22,7 @@ import 'package:superxd/domain/grades.dart' as grades;
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/gateway_code.dart';
 
-class EduCampusGateway implements CampusGateway {
+class EduCampusGateway implements CampusGateway, WarmCampusGateway {
   EduCampusGateway({required this.database, EduAdapter? adapter, DateTime Function()? now})
       : adapter = adapter ?? const EduAdapters().create(),
         _now = now ?? DateTime.now;
@@ -33,6 +33,104 @@ class EduCampusGateway implements CampusGateway {
   int _networkCalls = 0;
   Future<GatewayResult<GradesView>>? _gradesInFlight;
   String? _gradesTerm;
+
+  int _cachedWriteRevision = -1;
+  List<TermRef>? _termsCache;
+  bool _sessionCached = false;
+  SavedSession? _sessionCache;
+  final _storeCache = <String, ScheduleStore>{};
+  final _bellsCache = <String, BellsView>{};
+  final _gradesCache = <String, ({GradesView view, String fetchedAt})>{};
+  final _gradeYearCache = <String, List<GradeTermOverview>>{};
+  bool _latestSyncCached = false;
+  SyncRecord? _latestSyncCache;
+  final _reminderSettingCache = <String, ReminderSetting>{};
+
+  void _syncCacheEpoch() {
+    if (_cachedWriteRevision == database.writeRevision) return;
+    _cachedWriteRevision = database.writeRevision;
+    _termsCache = null;
+    _sessionCached = false;
+    _sessionCache = null;
+    _storeCache.clear();
+    _bellsCache.clear();
+    _gradesCache.clear();
+    _gradeYearCache.clear();
+    _latestSyncCached = false;
+    _latestSyncCache = null;
+    _reminderSettingCache.clear();
+  }
+
+  Future<SavedSession?> _readSessionCached() async {
+    _syncCacheEpoch();
+    if (_sessionCached) return _sessionCache;
+    final saved = await database.readSession();
+    if (_cachedWriteRevision == database.writeRevision) {
+      _sessionCache = saved;
+      _sessionCached = true;
+    }
+    return saved;
+  }
+
+  Future<ScheduleStore> _readStoreCached(TermRef term) async {
+    _syncCacheEpoch();
+    final cached = _storeCache[term.key];
+    if (cached != null) return cached;
+    final store = await database.loadTermStore(term);
+    if (_cachedWriteRevision == database.writeRevision) _storeCache[term.key] = store;
+    return store;
+  }
+
+  // 启动恢复或切账号后顺带热身当前学期：首屏（今天页）与接着点开的学业、课表首帧就能同步读到完整数据。
+  Future<void> warmPrimary() async {
+    try {
+      final terms = await listTerms();
+      final current = terms.data?.firstOrNull;
+      await Future.wait<Object?>([
+        readLatestSyncRecord(),
+        if (current != null) readSchedule(ScheduleScope.term(current)),
+        if (current != null) readBells(current),
+      ]);
+    } catch (_) {}
+  }
+
+  @override
+  List<TermRef>? peekTerms() {
+    _syncCacheEpoch();
+    return _termsCache;
+  }
+
+  @override
+  ScheduleView? peekSchedule(ScheduleScope scope) {
+    _syncCacheEpoch();
+    final store = _storeCache[scope.term.key];
+    if (store == null || !_sessionCached) return null;
+    return _buildScheduleView(scope, store, _sessionCache).data;
+  }
+
+  @override
+  BellsView? peekBells(TermRef term) {
+    _syncCacheEpoch();
+    return _bellsCache[term.key];
+  }
+
+  @override
+  ({GradesView view, String fetchedAt})? peekGrades(TermRef term) {
+    _syncCacheEpoch();
+    return _gradesCache[term.key];
+  }
+
+  @override
+  List<GradeTermOverview>? peekGradeYear(String year) {
+    _syncCacheEpoch();
+    return _gradeYearCache[year];
+  }
+
+  @override
+  (bool, SyncRecord?) peekLatestSyncRecord() {
+    _syncCacheEpoch();
+    return (_latestSyncCached, _latestSyncCache);
+  }
 
   Future<GatewayResult<T>> _networkGuard<T>(Future<GatewayResult<T>> Function(SavedSession?) body, {bool publicBells = false}) async {
     if (_gradesInFlight != null) return _fail(GatewayCode.syncBusy, '成绩同步进行中，请稍后重试');
@@ -45,7 +143,7 @@ class EduCampusGateway implements CampusGateway {
 
   @override
   Future<GatewayResult<SessionView>> restoreSession() => _guard(() async {
-    final saved = await database.readSession();
+    final saved = await _readSessionCached();
     if (saved == null) return _fail(GatewayCode.sessionExpired, '教务登录已失效，需要重新登录');
     _applyCookie(saved.cookieJson);
     return _ok(_sessionOf(saved), source: 'local', fetchedAt: saved.savedAt);
@@ -63,7 +161,11 @@ class EduCampusGateway implements CampusGateway {
   @override
   Future<GatewayResult<List<TermRef>>> listTerms() {
     return _guard(() async {
-      final local = await database.terms();
+      _syncCacheEpoch();
+      final cached = _termsCache;
+      if (cached != null) return _ok(cached, source: 'local', fetchedAt: _stamp());
+      final local = List<TermRef>.unmodifiable(await database.terms());
+      if (_cachedWriteRevision == database.writeRevision) _termsCache = local;
       return _ok(local, source: 'local', fetchedAt: _stamp());
     });
   }
@@ -146,12 +248,9 @@ class EduCampusGateway implements CampusGateway {
     });
   }
 
-  @override
-  Future<GatewayResult<ScheduleView>> readSchedule(ScheduleScope scope) async {
-    final store = await _rules(scope.term);
+  GatewayResult<ScheduleView> _buildScheduleView(ScheduleScope scope, ScheduleStore store, SavedSession? session) {
     final head = store.head(scope.term);
     final courses = head?.courses ?? const <CourseRecord>[];
-    final session = await database.readSession();
     final student = session == null
         ? const SessionView(loginId: '', name: '', className: '')
         : _sessionOf(session);
@@ -176,6 +275,13 @@ class EduCampusGateway implements CampusGateway {
     } on StateError catch (error) {
       return _fail(GatewayCode.termStartRequired, error.message);
     }
+  }
+
+  @override
+  Future<GatewayResult<ScheduleView>> readSchedule(ScheduleScope scope) async {
+    final store = await _readStoreCached(scope.term);
+    final session = await _readSessionCached();
+    return _buildScheduleView(scope, store, session);
   }
 
   @override
@@ -240,16 +346,26 @@ class EduCampusGateway implements CampusGateway {
 
   @override
   Future<GatewayResult<GradesView>> readGrades(TermRef term) => _guard(() async {
+    _syncCacheEpoch();
+    if (_gradesCache[term.key] case final cached?) return _ok(cached.view, source: 'local', fetchedAt: cached.fetchedAt);
     final row = await database.gradesRow(term);
-    if (row == null) return _ok(GradesView(empty: true, cached: false, message: '尚未同步此学期', term: term, student: const SessionView(loginId: '', name: '', className: ''), summary: null, effective: const [], original: const []), source: 'local', fetchedAt: '');
+    if (row == null) {
+      final empty = GradesView(empty: true, cached: false, message: '尚未同步此学期', term: term, student: const SessionView(loginId: '', name: '', className: ''), summary: null, effective: const [], original: const []);
+      if (_cachedWriteRevision == database.writeRevision) _gradesCache[term.key] = (view: empty, fetchedAt: '');
+      return _ok(empty, source: 'local', fetchedAt: '');
+    }
     final view = grades.gradesFromJson(grades.decodeGradeJson(row['payload_json'] as String), term);
     final fetchedAt = row['fetched_at'] as String;
     if (row['summary_json'] == null) await database.backfillGradeSummaries([(term: term, payload: row['payload_json'] as String, fetchedAt: fetchedAt, summary: jsonEncode(grades.gradeOverviewJson(view)))]);
+    _syncCacheEpoch();
+    _gradesCache[term.key] = (view: view, fetchedAt: fetchedAt);
     return _ok(view, source: 'local', fetchedAt: fetchedAt);
   });
 
   @override
   Future<GatewayResult<List<GradeTermOverview>>> readGradeYear(String year) => _guard(() async {
+    _syncCacheEpoch();
+    if (_gradeYearCache[year] case final cached?) return _ok(cached, source: 'local', fetchedAt: _stamp());
     final rows = await database.gradeYearRows(year);
     final result = <GradeTermOverview>[];
     final backfill = <({TermRef term, String payload, String fetchedAt, String summary})>[];
@@ -272,18 +388,25 @@ class EduCampusGateway implements CampusGateway {
       }
     }
     await database.backfillGradeSummaries(backfill);
-    return _ok(result, source: 'local', fetchedAt: _stamp());
+    final frozen = List<GradeTermOverview>.unmodifiable(result);
+    _syncCacheEpoch();
+    _gradeYearCache[year] = frozen;
+    return _ok(frozen, source: 'local', fetchedAt: _stamp());
   });
 
   @override
   Future<GatewayResult<BellsView>> readBells(TermRef term) async {
+    _syncCacheEpoch();
+    if (_bellsCache[term.key] case final cached?) return _ok(cached, source: 'local', fetchedAt: _stamp());
     final adopted = await database.bellsSource(term.xn, term.xq);
     final resolved = adopted ?? term;
     final row = await database.bellsRow(resolved.xn, resolved.xq);
     if (row == null) {
-      return _ok(BellsView(empty: true, message: '还没有作息', term: term, periods: const []), source: 'local', fetchedAt: _stamp());
+      final empty = BellsView(empty: true, message: '还没有作息', term: term, periods: const []);
+      if (_cachedWriteRevision == database.writeRevision) _bellsCache[term.key] = empty;
+      return _ok(empty, source: 'local', fetchedAt: _stamp());
     }
-    final periods = (jsonDecode(row['periods_json'] as String) as List<dynamic>).map((item) {
+    final periods = List<BellPeriod>.unmodifiable((jsonDecode(row['periods_json'] as String) as List<dynamic>).map((item) {
       final period = (item as Map).cast<String, Object?>();
       return BellPeriod(
         period: period['period'] as int,
@@ -292,9 +415,11 @@ class EduCampusGateway implements CampusGateway {
         start: period['start'] as String? ?? '',
         end: period['end'] as String? ?? '',
       );
-    }).toList();
+    }));
+    final view = BellsView(empty: row['empty'] == 1, message: row['message'] as String? ?? '', term: term, periods: periods, sourceTerm: resolved);
+    if (_cachedWriteRevision == database.writeRevision) _bellsCache[term.key] = view;
     return _ok(
-      BellsView(empty: row['empty'] == 1, message: row['message'] as String? ?? '', term: term, periods: periods, sourceTerm: resolved),
+      view,
       source: 'local',
       fetchedAt: row['fetched_at'] as String? ?? _stamp(),
     );
@@ -441,10 +566,35 @@ class EduCampusGateway implements CampusGateway {
   });
 
   @override
-  Future<GatewayResult<SyncRecord>> recordSync(SyncRecord record) => _guard(() async => _ok(await database.insertSyncRecord(record), source: 'local', fetchedAt: _stamp()));
+  Future<GatewayResult<SyncRecord>> recordSync(SyncRecord record) => _guard(() async {
+    final saved = await database.insertSyncRecord(record);
+    _syncCacheEpoch();
+    _latestSyncCache = saved;
+    _latestSyncCached = true;
+    return _ok(saved, source: 'local', fetchedAt: _stamp());
+  });
 
   @override
-  Future<GatewayResult<List<SyncRecord>>> readSyncRecords() => _guard(() async => _ok(await database.syncRecords(), source: 'local', fetchedAt: _stamp()));
+  Future<GatewayResult<List<SyncRecord>>> readSyncRecords() => _guard(() async {
+    final records = await database.syncRecords();
+    if (_cachedWriteRevision == database.writeRevision) {
+      _latestSyncCache = records.firstOrNull;
+      _latestSyncCached = true;
+    }
+    return _ok(records, source: 'local', fetchedAt: _stamp());
+  });
+
+  @override
+  Future<GatewayResult<SyncRecord?>> readLatestSyncRecord() => _guard(() async {
+    _syncCacheEpoch();
+    if (_latestSyncCached) return _ok(_latestSyncCache, source: 'local', fetchedAt: _stamp());
+    final latest = await database.latestSyncRecord();
+    if (_cachedWriteRevision == database.writeRevision) {
+      _latestSyncCache = latest;
+      _latestSyncCached = true;
+    }
+    return _ok(latest, source: 'local', fetchedAt: _stamp());
+  });
 
   @override
   Future<GatewayResult<RevisionView>> commitScheduleSync(TermRef term, List<CourseRecord> courses, {required bool confirm, String? expectedRevisionId}) => _guard(() async {
@@ -478,7 +628,11 @@ class EduCampusGateway implements CampusGateway {
 
   @override
   Future<GatewayResult<ReminderSetting>> readReminderSetting(TermRef term) => _guard(() async {
-    return _ok(await database.readReminderSetting(term) ?? ReminderSetting.initial, source: 'local', fetchedAt: _stamp());
+    _syncCacheEpoch();
+    if (_reminderSettingCache[term.key] case final cached?) return _ok(cached, source: 'local', fetchedAt: _stamp());
+    final setting = await database.readReminderSetting(term) ?? ReminderSetting.initial;
+    if (_cachedWriteRevision == database.writeRevision) _reminderSettingCache[term.key] = setting;
+    return _ok(setting, source: 'local', fetchedAt: _stamp());
   });
 
   @override

@@ -10,24 +10,41 @@ import 'package:cryptography/cryptography.dart';
 
 final _random = Random.secure();
 final _ed25519 = Ed25519();
+final _base64UrlPattern = RegExp(r'^[A-Za-z0-9_-]*$');
+
+int _base64UrlDigit(int codeUnit) {
+  if (codeUnit >= 0x41 && codeUnit <= 0x5a) return codeUnit - 0x41;
+  if (codeUnit >= 0x61 && codeUnit <= 0x7a) return codeUnit - 0x61 + 26;
+  if (codeUnit >= 0x30 && codeUnit <= 0x39) return codeUnit - 0x30 + 52;
+  return codeUnit == 0x2d ? 62 : 63;
+}
 
 String base64UrlNoPad(List<int> bytes) => base64Url.encode(bytes).replaceAll('=', '');
 
 // 严格解码外部给的 base64url：只认无填充的规范写法（编回去要一字不差），给了 length 还要正好这么多字节；不合格返回 null。
 Uint8List? tryDecodeBase64UrlNoPad(String text, {int? length}) {
-  if (!RegExp(r'^[A-Za-z0-9_-]*$').hasMatch(text) || text.length % 4 == 1) return null;
+  final remainder = text.length & 3;
+  if (remainder == 1 || !_base64UrlPattern.hasMatch(text)) return null;
+  if (length != null && (text.length * 3) ~/ 4 != length) return null;
+  if (remainder == 2 && (_base64UrlDigit(text.codeUnitAt(text.length - 1)) & 0x0f) != 0) return null;
+  if (remainder == 3 && (_base64UrlDigit(text.codeUnitAt(text.length - 1)) & 0x03) != 0) return null;
   final Uint8List bytes;
   try {
-    // 末位的低位不为 0（非规范写法）时 dart:convert 直接抛。
-    bytes = base64Url.decode(text.padRight((text.length + 3) ~/ 4 * 4, '='));
+    bytes = base64Url.decode(remainder == 0 ? text : text.padRight(text.length + (4 - remainder), '='));
   } on FormatException {
     return null;
   }
-  if (base64UrlNoPad(bytes) != text || length != null && bytes.length != length) return null;
+  if (length != null && bytes.length != length) return null;
   return bytes;
 }
 
-Uint8List secureRandomBytes(int length) => Uint8List.fromList([for (var index = 0; index < length; index++) _random.nextInt(256)]);
+Uint8List secureRandomBytes(int length) {
+  final bytes = Uint8List(length);
+  for (var index = 0; index < length; index++) {
+    bytes[index] = _random.nextInt(256);
+  }
+  return bytes;
+}
 
 // 公钥 32 字节、签名 64 字节，长度不对直接算验不过。
 Future<bool> verifyEd25519(List<int> publicKey, List<int> message, List<int> signature) async {

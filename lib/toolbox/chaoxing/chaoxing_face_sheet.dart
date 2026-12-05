@@ -269,7 +269,12 @@ class _FaceTileState extends State<_FaceTile> {
               child: FutureBuilder<Uint8List>(
                 future: _bytes,
                 builder: (context, snapshot) => switch (snapshot) {
-                  AsyncSnapshot(hasData: true, :final data?) => Image.memory(data, fit: BoxFit.cover),
+                  AsyncSnapshot(hasData: true, :final data?) => Image.memory(
+                    data,
+                    fit: BoxFit.cover,
+                    gaplessPlayback: true,
+                    cacheWidth: (64 * MediaQuery.devicePixelRatioOf(context)).round(),
+                  ),
                   AsyncSnapshot(hasError: true) => IconButton(
                     tooltip: '重新加载照片',
                     onPressed: () => setState(() {

@@ -18,6 +18,12 @@ class ShortVideoStore {
       await databaseFactory.openDatabase(
         path,
         options: OpenDatabaseOptions(version: 1, rollbackActiveTransactionOnOpen: true,
+        onConfigure: (database) async {
+          if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
+            await database.rawQuery('PRAGMA journal_mode = WAL');
+            await database.execute('PRAGMA synchronous = NORMAL');
+          }
+        },
         onCreate: (database, _) async {
           await database.execute('CREATE TABLE preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
           await database.execute(

@@ -23,11 +23,16 @@ enum CourseBridge {
         return
       }
       do {
+        let target = directory.appendingPathComponent("\(key).json")
+        if (try? String(contentsOf: target, encoding: .utf8)) == value {
+          result(nil)
+          return
+        }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try directory.setResourceValues(values)
-        try Data(value.utf8).write(to: directory.appendingPathComponent("\(key).json"), options: .atomic)
+        try Data(value.utf8).write(to: target, options: .atomic)
         WidgetCenter.shared.reloadAllTimelines()
       } catch {
         NSLog("[CourseWidget] action=%@ errorType=%@", call.method, String(describing: type(of: error)))

@@ -178,10 +178,17 @@ class _CourseDayCardsState extends State<CourseDayCards> with SingleTickerProvid
   double _timeWidth = 56;
   // 内容一栏太窄时改两栏，时刻写在内容第一行（见 _cardHeight）。
   bool _stacked = false;
+  final _topFade = ValueNotifier<double>(0);
+
+  void _syncTopFade() {
+    final next = widget.obscuredBottom > 0 && _scroll.hasClients ? _scroll.offset.clamp(0.0, 24.0) : 0.0;
+    if (_topFade.value != next) _topFade.value = next;
+  }
 
   @override
   void initState() {
     super.initState();
+    _scroll.addListener(_syncTopFade);
     _retainedDetail = widget.detailKey;
     if (_retainedDetail != null) _detail.value = 1;
     _detail.addStatusListener((status) {
@@ -223,6 +230,7 @@ class _CourseDayCardsState extends State<CourseDayCards> with SingleTickerProvid
   @override
   void didUpdateWidget(CourseDayCards oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.obscuredBottom != widget.obscuredBottom) _syncTopFade();
     if (oldWidget.spans != widget.spans || oldWidget.bells != widget.bells) { _times.clear(); _dataStamp = null; _measureKey = null; }
     if (oldWidget.date != widget.date) _tick();
     if (oldWidget.detailKey == widget.detailKey) return;
@@ -238,7 +246,16 @@ class _CourseDayCardsState extends State<CourseDayCards> with SingleTickerProvid
   }
 
   @override
-  void dispose() { _clock?.removeListener(_tick); _fallbackTime.dispose(); _curve.dispose(); _detail.dispose(); _scroll.dispose(); super.dispose(); }
+  void dispose() {
+    _clock?.removeListener(_tick);
+    _scroll.removeListener(_syncTopFade);
+    _topFade.dispose();
+    _fallbackTime.dispose();
+    _curve.dispose();
+    _detail.dispose();
+    _scroll.dispose();
+    super.dispose();
+  }
 
   String _emptyName(PeriodSpan span) => span.start == 1 && span.end >= 2 ? '早八没课哦~' : '没课';
 
@@ -338,9 +355,12 @@ class _CourseDayCardsState extends State<CourseDayCards> with SingleTickerProvid
       // 底部留白（今天页的“今天”胶囊）也不参与铺满：卡片排在胶囊上方，静止时最后一节课不被盖住。
       final height = _cardHeight(context, constraints.maxWidth, constraints.maxHeight - widget.obscuredBottom - widget.bottomInset);
       if (widget.revealNow && !_scroll.hasClients) _scroll.opening = _openingOffset(moment.focus, height, constraints.maxHeight);
-      // 顶部淡出只随实际滚动出现，最多24dp；遮罩层有无只由底栏决定，滚动不重建列表。
-      return AnimatedBuilder(animation: _scroll, builder: (context, child) => ScrollEdgeFade(
-        top: widget.obscuredBottom > 0 && _scroll.hasClients ? _scroll.offset.clamp(0.0, 24.0) : 0,
+      // 顶部淡出只随实际滚动出现，最多24dp；超过24dp后不再每帧触发重建。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _syncTopFade();
+      });
+      return ValueListenableBuilder<double>(valueListenable: _topFade, builder: (context, topFade, child) => ScrollEdgeFade(
+        top: widget.obscuredBottom > 0 ? topFade : 0,
         bottom: widget.obscuredBottom, child: child!,
       ), child: GestureDetector(
         behavior: HitTestBehavior.translucent,
@@ -368,7 +388,7 @@ class _CourseDayCardsState extends State<CourseDayCards> with SingleTickerProvid
             // [人工决策-2026-10-18 14:49:51] 今天页有课卡按下整块变暗（同全应用列表行）、读屏整卡读成一句并标为按钮（用户选定）。
             final open = !selected && !span.empty && widget.onOpen != null ? () => widget.onOpen!(span) : null;
             final card = GestureDetector(
-              onTap: selected ? () => widget.onDetail?.call(null) : open == null ? () {} : null,
+              onTap: _retainedDetail != null ? () => widget.onDetail?.call(null) : null,
               onLongPress: widget.onDetail == null || span.empty && widget.onCreate == null ? null : () => widget.onDetail!(key),
               child: span.empty
                   ? _EmptySlot(key: ValueKey('course-card-$key'), span: span, time: _timeOf(span), name: _emptyName(span), minHeight: _gapHeight(span), timeWidth: _timeWidth, stacked: _stacked, reveal: selected ? _curve : const AlwaysStoppedAnimation(0.0), actions: actions)

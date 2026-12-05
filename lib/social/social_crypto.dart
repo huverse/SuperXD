@@ -61,8 +61,17 @@ Future<Uint8List> sealEnvelope({required RelayIdentity sender, required PeerKeys
   final ephemeralPublic = (await ephemeral.extractPublicKey()).bytes;
   final key = await _envelopeKey(await _x25519.sharedSecretKey(keyPair: ephemeral, remotePublicKey: SimplePublicKey(recipient.boxPublicKey, type: KeyPairType.x25519)), ephemeralPublic, recipient.boxPublicKey);
   final nonce = secureRandomBytes(12);
-  final box = await _aes.encrypt([...signature, ...compressed], secretKey: key, nonce: nonce, aad: _aad(ephemeralPublic, recipient.deviceId));
-  return Uint8List.fromList([envelopeVersion, ...ephemeralPublic, ...nonce, ...box.cipherText, ...box.mac.bytes]);
+  final plain = Uint8List(signature.length + compressed.length)
+    ..setRange(0, signature.length, signature)
+    ..setRange(signature.length, signature.length + compressed.length, compressed);
+  final box = await _aes.encrypt(plain, secretKey: key, nonce: nonce, aad: _aad(ephemeralPublic, recipient.deviceId));
+  final builder = BytesBuilder(copy: false)
+    ..addByte(envelopeVersion)
+    ..add(ephemeralPublic)
+    ..add(nonce)
+    ..add(box.cipherText)
+    ..add(box.mac.bytes);
+  return builder.takeBytes();
 }
 
 class OpenedEnvelope {
@@ -78,8 +87,7 @@ Future<OpenedEnvelope> openEnvelope({required RelayIdentity recipient, required 
   if (envelope.length < 1 + 32 + 12 + 64 + 16 + 1 || envelope[0] != envelopeVersion) throw const SocialCryptoException('信封格式不正确');
   final ephemeralPublic = envelope.sublist(1, 33), nonce = envelope.sublist(33, 45);
   final cipherText = envelope.sublist(45, envelope.length - 16), mac = envelope.sublist(envelope.length - 16);
-  final keyPair = await _x25519.newKeyPairFromSeed(recipient.boxSeed);
-  final key = await _envelopeKey(await _x25519.sharedSecretKey(keyPair: keyPair, remotePublicKey: SimplePublicKey(ephemeralPublic, type: KeyPairType.x25519)), ephemeralPublic, recipient.boxPublicKey);
+  final key = await _envelopeKey(await _x25519.sharedSecretKey(keyPair: recipient.boxKeyPair, remotePublicKey: SimplePublicKey(ephemeralPublic, type: KeyPairType.x25519)), ephemeralPublic, recipient.boxPublicKey);
   final List<int> plain;
   try {
     plain = await _aes.decrypt(SecretBox(cipherText, nonce: nonce, mac: Mac(mac)), secretKey: key, aad: _aad(ephemeralPublic, recipient.deviceId));
