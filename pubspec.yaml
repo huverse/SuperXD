@@ -51,7 +51,7 @@ dependencies:
   uuid: ^4.6.0
   morphnext: ^0.7.2
   lucide_icons_flutter: ^3.1.20
-  liquid_glass_widgets: ^1.8.1
+  liquid_glass_widgets: ^1.22.0
   background_downloader: ^9.6.6
   flutter_slidable: ^5.2.0
   path_provider: ^2.1.6
@@ -64,6 +64,7 @@ dependencies:
   image_picker_platform_interface: ^2.11.2
   flutter_local_notifications: ^22.3.1
   cryptography: ^2.9.0
+  cryptography_flutter: ^2.3.4
   pretty_qr_code: ^3.6.0
   barcode_widget: ^2.0.4
   webview_flutter: ^4.10.0
