@@ -43,6 +43,7 @@ import 'package:superxd/relay/relay_client.dart';
 import 'package:superxd/theme/campus_background.dart';
 import 'package:superxd/theme/campus_glass_probe.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
+import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
@@ -129,13 +130,38 @@ class _SuperXdAppState extends State<SuperXdApp> {
     features: widget.services.features,
   );
   late final AppShortcuts? _shortcuts = switch (widget.services.shortcuts) {
-    final port? => AppShortcuts(port: port, tools: _toolbox.modules, pixelRatio: WidgetsBinding.instance.platformDispatcher.views.first.devicePixelRatio),
+    final port? => AppShortcuts(
+      port: port,
+      tools: _toolbox.modules,
+      pixelRatio: WidgetsBinding.instance.platformDispatcher.views.first.devicePixelRatio,
+      cacheDirectory: widget.services.shortcutsCache,
+      renderIcons: !Platform.isIOS,
+    ),
     null => null,
   };
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(precacheCampusMorphIcons(context));
+      final splashGone = widget.splashGone;
+      if (splashGone != null && !splashGone.value) {
+        void warmAfterSplash() {
+          if (!splashGone.value) return;
+          splashGone.removeListener(warmAfterSplash);
+          Future<void>.delayed(const Duration(milliseconds: 900), () {
+            if (mounted && widget.services.toolbox == null) {
+              unawaited(_toolbox.initialize().catchError((Object error, StackTrace stack) {
+                campusLog('[Toolbox] action=warm errorType=${error.runtimeType}\n$stack');
+              }));
+            }
+          });
+        }
+        splashGone.addListener(warmAfterSplash);
+      }
+    });
     final shortcuts = _shortcuts;
     if (shortcuts == null) return;
     // 从快捷入口进来的这次前台不打扰（见 application/app_moments.dart）。

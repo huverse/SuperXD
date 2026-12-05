@@ -5,7 +5,7 @@
 # 文件职责
 
 - relay_crypto.dart：签名请求共用的协议 v1 密码学，与服务端 relay_crypto.ts 逐字节一致，双端共用 server/test/vectors/protocol_v1.json。
-  - 设备身份 RelayIdentity：Ed25519 签名密钥加 X25519 加密密钥；设备号是签名公钥 sha256 的前 16 字节（base64url）。应用账号的设备密钥与私信身份都是它。
+  - 设备身份 RelayIdentity：Ed25519 签名密钥加 X25519 加密密钥（内存中同时持有派生好的密钥对，避免每次签名或解封重算标量乘）；设备号是签名公钥 sha256 的前 16 字节（base64url）。应用账号的设备密钥与私信身份都是它。
   - 请求签名原文 requestCanonical、服务器给奖品信封签名的原文 rewardPrizeCanonical、「账号已注销」证明的原文 accountDeletedCanonical；decodeBase64UrlNoPad 不合格抛 RelayCryptoException。
 - relay_client.dart：
   - relayBaseUrl：中转地址只来自构建参数 SUPERXD_RELAY，不写进代码；未配置时私信、应用账号与各签名客户端都不可用。

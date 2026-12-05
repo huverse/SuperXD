@@ -30,32 +30,44 @@ abstract interface class AppAccountVault {
 }
 
 class SecureAppAccountVault implements AppAccountVault {
-  const SecureAppAccountVault([this._storage = appAccountStorage]);
+  SecureAppAccountVault([this._storage = appAccountStorage]);
   final FlutterSecureStorage _storage;
+  final _cache = <String, AppAccountKey?>{};
 
   @override
   Future<AppAccountKey?> read(String slot) async {
+    if (_cache.containsKey(slot)) return _cache[slot];
     final raw = await _storage.read(key: slot);
-    if (raw == null) return null;
+    if (raw == null) return _cache[slot] = null;
     final data = jsonDecode(raw);
     if (data is! Map || data['version'] != 1 || data['sign'] is! String || data['box'] is! String || data['accountId'] is! String || (data['username'] ?? '') is! String) {
       throw const FormatException('保存的应用账号不可用');
     }
-    return AppAccountKey(
+    final key = AppAccountKey(
       identity: await RelayIdentity.fromSeeds(decodeBase64UrlNoPad(data['sign'] as String, length: 32), decodeBase64UrlNoPad(data['box'] as String, length: 32)),
       accountId: data['accountId'] as String,
       username: (data['username'] ?? '') as String,
     );
+    if (!_cache.containsKey(slot)) _cache[slot] = key;
+    return _cache[slot] ?? key;
   }
 
   @override
-  Future<void> write(String slot, AppAccountKey key) => _storage.write(
-    key: slot,
-    value: jsonEncode({'version': 1, 'sign': base64UrlNoPad(key.identity.signSeed), 'box': base64UrlNoPad(key.identity.boxSeed), 'accountId': key.accountId, 'username': key.username}),
-  );
+  Future<void> write(String slot, AppAccountKey key) async {
+    _cache.remove(slot);
+    await _storage.write(
+      key: slot,
+      value: jsonEncode({'version': 1, 'sign': base64UrlNoPad(key.identity.signSeed), 'box': base64UrlNoPad(key.identity.boxSeed), 'accountId': key.accountId, 'username': key.username}),
+    );
+    _cache[slot] = key;
+  }
 
   @override
-  Future<void> delete(String slot) => _storage.delete(key: slot);
+  Future<void> delete(String slot) async {
+    _cache.remove(slot);
+    await _storage.delete(key: slot);
+    _cache[slot] = null;
+  }
 
   @override
   Future<List<String>> slots() async => (await _storage.readAll()).keys.toList();

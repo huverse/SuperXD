@@ -101,7 +101,7 @@ GoRouter buildRouter({required AppSession session, required AppServices services
   router = GoRouter(
     navigatorKey: rootKey,
     observers: observers,
-    initialLocation: '/boot',
+    initialLocation: session.ready ? (session.loggedIn ? '/today' : '/login') : '/boot',
     refreshListenable: session,
     redirect: (context, state) {
       final location = state.matchedLocation;

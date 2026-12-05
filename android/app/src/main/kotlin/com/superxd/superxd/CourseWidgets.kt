@@ -318,8 +318,12 @@ class CourseWidgetChannel(private val context: Context) : MethodChannel.MethodCa
             else -> return result.notImplemented()
         }
         try {
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(key, requireNotNull(call.argument<String>(key))).apply()
-            CourseWidgets.updateAll(context)
+            val value = requireNotNull(call.argument<String>(key))
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            if (prefs.getString(key, null) != value) {
+                prefs.edit().putString(key, value).apply()
+                CourseWidgets.updateAll(context)
+            }
             result.success(null)
         } catch (error: Exception) {
             Log.e("CourseWidget", "action=${call.method}", error)

@@ -33,6 +33,12 @@ class CinemaStore {
       options: OpenDatabaseOptions(
         version: 4,
         rollbackActiveTransactionOnOpen: true,
+        onConfigure: (database) async {
+          if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
+            await database.rawQuery('PRAGMA journal_mode = WAL');
+            await database.execute('PRAGMA synchronous = NORMAL');
+          }
+        },
         onUpgrade: (database, from, _) async {
           if (from < 2) await database.execute(_createSourceStat);
           if (from < 3) await database.execute(_createTitleSource);

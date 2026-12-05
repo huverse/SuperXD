@@ -127,10 +127,16 @@ class DisplaySettings extends ChangeNotifier {
   static Future<DisplaySettings> open({String? databasePath, Directory? wallpaperDirectory, double? systemTextScale, FontPackLibrary? fontPacks}) async {
     final system = systemTextScale ?? ui.PlatformDispatcher.instance.textScaleFactor;
     // 单实例并回滚遗留的事务：退出再进入时接回旧引擎留下的连接（人工决策见 account_store.dart 的 open）。
+    final targetPath = databasePath ?? path.join(await getDatabasesPath(), 'display_settings.db');
     final db = await databaseFactory.openDatabase(
-      databasePath ??
-          path.join(await getDatabasesPath(), 'display_settings.db'),
+      targetPath,
       options: OpenDatabaseOptions(version: 9, rollbackActiveTransactionOnOpen: true,
+      onConfigure: (db) async {
+        if (targetPath != inMemoryDatabasePath && !targetPath.startsWith(':memory:')) {
+          await db.rawQuery('PRAGMA journal_mode = WAL');
+          await db.execute('PRAGMA synchronous = NORMAL');
+        }
+      },
       onCreate: (db, _) async {
         await db.execute(
           "CREATE TABLE display_settings (id INTEGER PRIMARY KEY CHECK(id=1), text_scale REAL NOT NULL, palette_id TEXT NOT NULL DEFAULT '$defaultPaletteId', font_id TEXT NOT NULL DEFAULT 'maple', theme_mode TEXT NOT NULL DEFAULT 'system', glass_mode TEXT NOT NULL DEFAULT 'auto', wallpaper_file TEXT, wallpaper_tone TEXT, wallpaper_blur INTEGER NOT NULL DEFAULT $defaultWallpaperBlur, wallpaper_fade INTEGER NOT NULL DEFAULT 0, class_now_collapsed INTEGER NOT NULL DEFAULT 0)",

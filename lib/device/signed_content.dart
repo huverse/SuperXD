@@ -63,7 +63,12 @@ class SignedEnvelopeException implements Exception {
 }
 
 // 签名原文：域前缀加载荷原样的字节。
-Uint8List signedMessage(SignedContent content, List<int> payload) => Uint8List.fromList([...utf8.encode(content.domain), ...payload]);
+Uint8List signedMessage(SignedContent content, List<int> payload) {
+  final prefix = utf8.encode(content.domain);
+  return Uint8List(prefix.length + payload.length)
+    ..setRange(0, prefix.length, prefix)
+    ..setRange(prefix.length, prefix.length + payload.length, payload);
+}
 
 // 信封是外部输入：逐项校验，返回验过的载荷字节；只认 keys 里能签这类内容的公钥，不认识的 keyId 跳过。
 Future<Uint8List> openSignedEnvelope(Object? envelope, SignedContent content, {List<TrustedSigningKey> keys = trustedSigningKeys}) async {

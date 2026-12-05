@@ -20,6 +20,7 @@ class AppShortcuts(private val activity: Activity) : MethodChannel.MethodCallHan
 
     private val manager = activity.getSystemService(ShortcutManager::class.java)
     // 这次冷启动带来的入口 id，Dart 取一次就清掉。
+    @Volatile
     var pending: String? = null
 
     // 从入口打开的 Intent 里取入口 id，顺带告诉系统用过了（桌面据此排序建议）。

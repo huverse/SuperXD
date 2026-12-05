@@ -124,8 +124,7 @@ Future<Map<String, Object?>> openRewardPrize(List<int> sealed, RelayIdentity ide
   final body = sealed.sublist(0, sealed.length - _signatureLength), signature = sealed.sublist(sealed.length - _signatureLength);
   if (!await verifyRelaySignature(serverKeys, rewardPrizeCanonical(campaign, identity.deviceId, body), signature)) throw const FormatException('奖品不是服务器发的');
   final ephemeral = body.sublist(1, 33);
-  final keyPair = await _x25519.newKeyPairFromSeed(identity.boxSeed);
-  final shared = await _x25519.sharedSecretKey(keyPair: keyPair, remotePublicKey: SimplePublicKey(ephemeral, type: KeyPairType.x25519));
+  final shared = await _x25519.sharedSecretKey(keyPair: identity.boxKeyPair, remotePublicKey: SimplePublicKey(ephemeral, type: KeyPairType.x25519));
   final key = await _hkdf.deriveKey(secretKey: shared, nonce: [...ephemeral, ...identity.boxPublicKey], info: utf8.encode('SXD1-reward-prize'));
   final List<int> clear;
   try {

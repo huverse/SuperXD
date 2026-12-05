@@ -33,7 +33,7 @@ class AppDatabase {
 
   static Future<AppDatabase> open({String? databasePath}) async {
     if (databasePath == null) throw ArgumentError('必须显式指定数据库路径；账号数据库请使用 AccountStore');
-    final db = await openDatabase(databasePath, version: 9, onConfigure: _configure, onCreate: _create, onUpgrade: _upgrade);
+    final db = await openDatabase(databasePath, version: 9, onConfigure: (db) => _configure(db, databasePath), onCreate: _create, onUpgrade: _upgrade);
     return AppDatabase(db);
   }
 
@@ -41,7 +41,7 @@ class AppDatabase {
   static Future<AppDatabase> openForAccount({required String databasePath, required AccountIdentity identity, bool reclaim = false}) async {
     final db = await databaseFactory.openDatabase(databasePath, options: OpenDatabaseOptions(version: 9, singleInstance: reclaim, rollbackActiveTransactionOnOpen: reclaim,
       onConfigure: (db) async {
-        await _configure(db);
+        await _configure(db, databasePath);
         // Android 会先创建 android_metadata；它不是旧业务数据，不能阻止新账号库初始化。
         final tables = await db.rawQuery("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'android_metadata' LIMIT 1");
         if (tables.isNotEmpty) await _verifyOwner(db, identity);
@@ -178,7 +178,11 @@ CREATE TABLE IF NOT EXISTS term_bells_source (
     await db.execute('CREATE INDEX IF NOT EXISTS schedule_revision_term_created ON schedule_revision (xn, xq, created_at, id)');
   }
 
-  static Future<void> _configure(Database db) async {
+  static Future<void> _configure(Database db, String databasePath) async {
+    if (databasePath != inMemoryDatabasePath && !databasePath.startsWith(':memory:')) {
+      await db.rawQuery('PRAGMA journal_mode = WAL');
+      await db.execute('PRAGMA synchronous = NORMAL');
+    }
     await db.execute('PRAGMA foreign_keys = ON');
   }
 
@@ -406,7 +410,8 @@ ON CONFLICT(xn, xq) DO UPDATE SET
     );
   }
 
-  Future<ScheduleStore> loadTermStore(TermRef term, {String? revisionId}) => _db.transaction((transaction) => _loadTermStore(transaction, term, revisionId: revisionId));
+  // 只读不加写锁（WAL 下读操作天然拿一致性快照，不再经 _db.transaction 抢 BEGIN IMMEDIATE 写锁与多两趟通道往返）。
+  Future<ScheduleStore> loadTermStore(TermRef term, {String? revisionId}) => _loadTermStore(_db, term, revisionId: revisionId);
 
   Future<ScheduleStore> _loadTermStore(DatabaseExecutor transaction, TermRef term, {String? revisionId}) async {
       final termRows = await transaction.query('term', where: 'xn = ? AND xq = ?', whereArgs: [term.xn, term.xq], limit: 1);
@@ -561,10 +566,12 @@ ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, interval_minutes = exc
     return SyncRecord.fromRow(id: id, at: at, trigger: record.trigger.name, payload: payload);
   });
 
-  Future<List<SyncRecord>> syncRecords() async => [
-    for (final row in await _db.query('sync_record', orderBy: 'id DESC', limit: syncRecordLimit))
+  Future<List<SyncRecord>> syncRecords({int limit = syncRecordLimit}) async => [
+    for (final row in await _db.query('sync_record', orderBy: 'id DESC', limit: limit.clamp(1, syncRecordLimit)))
       SyncRecord.fromRow(id: row['id'] as int, at: row['at'] as String, trigger: row['trigger'] as String, payload: row['payload'] as String),
   ];
+
+  Future<SyncRecord?> latestSyncRecord() async => (await syncRecords(limit: 1)).firstOrNull;
 
   Future<void> recordAutoSync(AutoSyncStatus status, {required String now}) => _db.transaction((transaction) async {
     await transaction.rawInsert('INSERT INTO auto_sync (id, enabled, interval_minutes, contents_json, updated_at) VALUES (1, 0, ?, ?, ?) ON CONFLICT(id) DO NOTHING', [

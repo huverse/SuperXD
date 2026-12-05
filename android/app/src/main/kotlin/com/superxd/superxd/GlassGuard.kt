@@ -7,7 +7,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.util.Log
 import android.view.PixelCopy
 import android.view.SurfaceView
@@ -21,6 +21,27 @@ import io.flutter.plugin.common.MethodChannel
 // probe：玻璃显示自检，截 Flutter 画面里给定的一块（物理像素），返回近乎纯黑的像素占比；判定与处理在 lib/theme/campus_glass_probe.dart。
 class GlassGuard(private val context: Context) : MethodChannel.MethodCallHandler {
     private val preferences = context.getSharedPreferences("glass_guard", Context.MODE_PRIVATE)
+    private var workerThread: HandlerThread? = null
+    private var workerHandler: Handler? = null
+
+    @Synchronized
+    private fun probeHandler(): Handler {
+        var handler = workerHandler
+        if (handler == null) {
+            val thread = HandlerThread("GlassProbe").apply { start() }
+            workerThread = thread
+            handler = Handler(thread.looper)
+            workerHandler = handler
+        }
+        return handler
+    }
+
+    @Synchronized
+    fun close() {
+        workerHandler = null
+        workerThread?.quitSafely()
+        workerThread = null
+    }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
@@ -40,36 +61,40 @@ class GlassGuard(private val context: Context) : MethodChannel.MethodCallHandler
     }
 
     // Flutter 画在 SurfaceView 上，整窗截图拿不到它的内容，要对那块 Surface 截；找不到（如改成纹理视图）就截整窗。
+    // 视图树只在主线程找，截图回调与像素统计跑在独立工作线程上，不卡主线程出帧。
     private fun probe(call: MethodCall, result: MethodChannel.Result) {
         val activity = context as? Activity ?: return result.success(null)
         val left = call.argument<Int>("left") ?: return result.success(null)
         val top = call.argument<Int>("top") ?: return result.success(null)
         val width = call.argument<Int>("width") ?: return result.success(null)
         val height = call.argument<Int>("height") ?: return result.success(null)
-        val surface = surfaceOf(activity.window.decorView)
-        val bounds = Rect(0, 0, surface?.width ?: activity.window.decorView.width, surface?.height ?: activity.window.decorView.height)
-        val area = Rect(left, top, left + width, top + height)
-        if (!area.intersect(bounds) || area.isEmpty) return result.success(null)
-        val bitmap = Bitmap.createBitmap(area.width(), area.height(), Bitmap.Config.ARGB_8888)
-        val done = PixelCopy.OnPixelCopyFinishedListener { code ->
-            if (code != PixelCopy.SUCCESS) {
-                Log.w("GlassGuard", "action=probe copy=$code")
+        val handler = probeHandler()
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread result.success(null)
+            val surface = surfaceOf(activity.window.decorView)
+            val bounds = Rect(0, 0, surface?.width ?: activity.window.decorView.width, surface?.height ?: activity.window.decorView.height)
+            val area = Rect(left, top, left + width, top + height)
+            if (!area.intersect(bounds) || area.isEmpty) return@runOnUiThread result.success(null)
+            val bitmap = Bitmap.createBitmap(area.width(), area.height(), Bitmap.Config.ARGB_8888)
+            val done = PixelCopy.OnPixelCopyFinishedListener { code ->
+                if (code != PixelCopy.SUCCESS) {
+                    Log.w("GlassGuard", "action=probe copy=$code")
+                    bitmap.recycle()
+                    result.success(null)
+                    return@OnPixelCopyFinishedListener
+                }
+                val dark = darkShare(bitmap)
+                bitmap.recycle()
+                result.success(dark)
+            }
+            try {
+                if (surface != null) PixelCopy.request(surface, area, bitmap, done, handler)
+                else PixelCopy.request(activity.window, area, bitmap, done, handler)
+            } catch (error: IllegalArgumentException) {
+                Log.w("GlassGuard", "action=probe failed", error)
                 bitmap.recycle()
                 result.success(null)
-                return@OnPixelCopyFinishedListener
             }
-            val dark = darkShare(bitmap)
-            bitmap.recycle()
-            result.success(dark)
-        }
-        val handler = Handler(Looper.getMainLooper())
-        try {
-            if (surface != null) PixelCopy.request(surface, area, bitmap, done, handler)
-            else PixelCopy.request(activity.window, area, bitmap, done, handler)
-        } catch (error: IllegalArgumentException) {
-            Log.w("GlassGuard", "action=probe failed", error)
-            bitmap.recycle()
-            result.success(null)
         }
     }
 

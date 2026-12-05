@@ -25,6 +25,10 @@ class AccountStore {
     final root = path.normalize(path.absolute(directory ?? await getDatabasesPath()));
     await Directory(root).create(recursive: true);
     final index = await databaseFactory.openDatabase(path.join(root, 'account_index.db'), options: OpenDatabaseOptions(version: 4, singleInstance: reclaim, rollbackActiveTransactionOnOpen: reclaim,
+      onConfigure: (db) async {
+        await db.rawQuery('PRAGMA journal_mode = WAL');
+        await db.execute('PRAGMA synchronous = NORMAL');
+      },
       onCreate: (db, version) async {
         await db.execute('''
 CREATE TABLE account (

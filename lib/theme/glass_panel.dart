@@ -59,6 +59,13 @@ mixin CampusOverlayDepthRoute<T> on Route<T> {
   }
 }
 
+// 冷启动与重负载初始化期间暂停液态玻璃的掉帧计数，免得开屏阶段误判设备性能。
+VoidCallback holdCampusGlassMeasurement() {
+  if (campusIos) return () {};
+  final hold = liquid.GlassAdaptiveScope.holdMeasurement();
+  return hold.release;
+}
+
 Future<void> initializeCampusGlass() async {
   // iOS 只画磨砂档（见 native_glass.dart），用不到着色器，不预热。
   if (campusIos) {

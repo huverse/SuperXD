@@ -73,8 +73,30 @@ class NotificationReminders implements CourseReminderPort {
   @override
   Future<void> replace(List<PlannedReminder> reminders, {required bool exact, required bool live}) async {
     await _initialize();
-    for (final pending in await _plugin.pendingNotificationRequests()) {
-      if (pending.id >= _idBase && pending.id < _idBase + reminderLimit) await _plugin.cancel(id: pending.id);
+    final now = DateTime.now();
+    final desired = live && _ios == null
+        ? const <PlannedReminder>[]
+        : reminders.where((reminder) => reminder.fireAt.isAfter(now)).take(reminderLimit).toList();
+    String stampOf(PlannedReminder reminder) => '${reminder.fireAt.millisecondsSinceEpoch}|${exact ? 1 : 0}';
+    final pending = [
+      for (final item in await _plugin.pendingNotificationRequests())
+        if (item.id >= _idBase && item.id < _idBase + reminderLimit) item,
+    ];
+    var unchanged = pending.length == desired.length;
+    if (unchanged) {
+      final byId = {for (final item in pending) item.id: item};
+      for (var index = 0; index < desired.length; index++) {
+        final existing = byId[_idBase + index], expected = desired[index];
+        if (existing == null || existing.title != expected.title || existing.body != expected.body || existing.payload != stampOf(expected)) {
+          unchanged = false;
+          break;
+        }
+      }
+    }
+    if (!unchanged) {
+      for (final item in pending) {
+        await _plugin.cancel(id: item.id);
+      }
     }
     // 钟点在这里按校园时区写好，原生侧不算时区；上课中的正文换成下课时刻，人已在教室也留着地点方便核对。
     await _live.invokeMethod<void>('replace', {
@@ -93,16 +115,16 @@ class NotificationReminders implements CourseReminderPort {
       ]),
     });
     // iOS 的实时活动只在打开应用时出现（[人工决策] 见 ios/Runner/CourseBridge.swift），开着胶囊也照常发课前通知；已过提醒时刻、还没下课的那节只进实时活动。
-    if (live && _ios == null) return;
+    if (unchanged || live && _ios == null) return;
     final campus = tz.getLocation(campusTimeZone);
-    final now = DateTime.now();
-    for (final (index, reminder) in reminders.where((reminder) => reminder.fireAt.isAfter(now)).take(reminderLimit).indexed) {
+    for (final (index, reminder) in desired.indexed) {
       await _plugin.zonedSchedule(
         id: _idBase + index,
         title: reminder.title,
         body: reminder.body,
         scheduledDate: tz.TZDateTime.from(reminder.fireAt, campus),
         notificationDetails: _details,
+        payload: stampOf(reminder),
         androidScheduleMode: exact ? AndroidScheduleMode.exactAllowWhileIdle : AndroidScheduleMode.inexactAllowWhileIdle,
       );
     }
