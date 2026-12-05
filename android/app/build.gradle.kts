@@ -84,6 +84,14 @@ android {
     buildTypes {
         release { signingConfig = signingConfigs.getByName("release") }
     }
+
+    // [人工决策-2026-12-05 20:17:06] 应用减重计划：开启 jniLibs 压缩打包（用户确认一并开启），将包内约 50MB 的原生库由 0% STORED 改为 Deflate 压缩，
+    // 下载安装包体积与中转流量消耗减半（约 71MB 降至 35MB 左右）；代价是首次安装时系统解压原生库到 /data/app/，安装后存储多占约 22MB。
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
 }
 
 // 明文 HTTP 只对教务、中转与本机代理的回环地址放行（安卓网络安全配置，取代清单里全局的 usesCleartextTraffic），其余一律 HTTPS，以后接入的第三方误写成 http 会被系统拦下。
@@ -157,7 +165,13 @@ flutter {
 // iOS 包照旧带着（Xcode 没有对应的过滤，iOS 包不走应用内更新下载）。
 tasks.withType<Copy>().configureEach {
     if (name.startsWith("copyFlutterAssets")) {
-        exclude("**/packages/lucide_icons_flutter/assets/build_font/**", "**/packages/forge2d/lib/src/backend/wasm/**")
+        exclude(
+            "**/packages/lucide_icons_flutter/assets/build_font/**",
+            "**/packages/forge2d/lib/src/backend/wasm/**",
+            "**/packages/media_kit/assets/web/**",
+            "**/packages/wakelock_plus/assets/**",
+            "**/packages/flutter_local_notifications_web/**",
+        )
     }
 }
 
