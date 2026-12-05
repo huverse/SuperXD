@@ -482,7 +482,8 @@ void main() {
       await tester.tap(_confirm);
       await tester.pump();
       await tester.pump();
-      expect(find.text('新纪录'), findsOneWidget);
+      // 从头来过的题解开不记成绩（人工决策见 play_frame.dart 的 PlaySession，12-04）。
+      expect(find.text('这局不记成绩'), findsOneWidget);
       semantics.dispose();
     });
 

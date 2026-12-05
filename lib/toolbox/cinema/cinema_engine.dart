@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:video_player/video_player.dart';
@@ -15,7 +16,11 @@ import 'package:superxd/toolbox/cinema/cinema_playback_truth.dart';
 // 再按分片里的时间戳往后读到目标（这类片源两者差十几秒，多读好几个分片）。按此：
 // - 安卓默认系统播放器（video_player 的 ExoPlayer，回看缓冲 backBuffer），iOS 默认 mpv（系统播放器 AVPlayer 没在 iPhone 上验过）；
 // - 播放页「播放内核」可以换，记在本机（设备级，清除数据时删）；换了立即在当前位置用新内核重开；
-// - 系统播放器在出首帧之前打不开（格式不支持、初始化失败、首帧前报错）时，这一页自动退回 mpv 再开一次，不打扰用户（日志记 engine_fallback）。
+// - 系统播放器在出首帧之前打不开（格式不支持、初始化失败、首帧前报错）时，这一页自动退回 mpv 再开一次（日志记 engine_fallback）。
+// [人工决策-2026-12-04 23:10:44] 用户报「手动切到 ExoPlayer 马上又自动换回 mpv」（原来手动换内核也会自动退回、不说一声），选「手动选的不换回」：
+// - 在「播放内核」里手动选过之后，这一页不再自动换内核：系统播放器打不开就停在它、原地写打不开并给「改用 mpv」（点了同手动选 mpv、记在本机）；
+// - 按默认或本机记下的选择进页面时照旧自动退回 mpv，但弹提示条说一句。同主流做法：用户明确选的设置不被自动推翻，自动兜底要让人知道。
+// - 打不开的原因（平台异常的错误码与原话，地址打码）进错误记录，不开开发者模式也留证据（12-04 那份诊断包里只有异常类型，查不出为什么打不开）。
 // 控件、手势、本机代理、换源与续播不变，只换底下的内核；两边按同一个 CinemaEngine 接口（字段名照 media_kit，播放页与控件只换类型）。
 
 enum CinemaEngineKind {
@@ -41,7 +46,7 @@ CinemaEngine Function(CinemaEngineKind kind)? debugCinemaEngineFactory;
 
 CinemaEngine createCinemaEngine(CinemaEngineKind kind) => debugCinemaEngineFactory?.call(kind) ?? (kind == CinemaEngineKind.system ? CinemaSystemEngine() : CinemaMpvEngine());
 
-// 系统播放器打不开（播放页据此退回 mpv）。
+// 系统播放器打不开（播放页据此退回 mpv 或原地报打不开）；message 是原因，只进日志、记之前打码。
 class CinemaEngineException implements Exception {
   const CinemaEngineException(this.message);
   final String message;
@@ -292,7 +297,8 @@ class CinemaSystemEngine implements CinemaEngine {
       await _play(controller);
     } catch (error, stack) {
       campusLog('[CinemaPlayer] action=system_open errorType=${error.runtimeType}\n$stack');
-      if (identical(_controller, controller)) throw const CinemaEngineException('系统播放器打不开这个片源');
+      // 原因交给播放页打码后记（原话里可能有本机代理的口令与上游地址，见 cinemaLogSafe）。
+      if (identical(_controller, controller)) throw CinemaEngineException(error is PlatformException ? '${error.code} ${error.message}' : '${error.runtimeType}');
       return;
     }
     if (!identical(_controller, controller) || _disposed) return;

@@ -90,7 +90,7 @@ class _KnightsPageState extends State<KnightsPage> with TickerProviderStateMixin
   final _history = <(int, bool?)>[];
   // 全部定了却不成立时，话的真假和身份对不上的人；改了任何一个标记就重新算。
   var _mismatches = <int>{};
-  // 这一题判错过几次（结果里写；从头来接着算，同罚时，换题才清）。
+  // 这一题判错过几次（结果里写；同罚时，换题、从头来都清）。
   var _wrongs = 0;
   final _scroll = ScrollController();
   late final _shake = AnimationController(vsync: this, duration: const Duration(milliseconds: 420));
@@ -129,6 +129,7 @@ class _KnightsPageState extends State<KnightsPage> with TickerProviderStateMixin
 
   void _restart() => setState(() {
     _clear();
+    _wrongs = 0;
     _session.restart();
     _marks = List.filled(_puzzle.people, null);
   });

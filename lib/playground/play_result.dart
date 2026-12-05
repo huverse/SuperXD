@@ -22,9 +22,9 @@ enum PlayResultChoice { again, harder, close }
 
 Future<PlayResultChoice> showPlayResult(BuildContext context, {required PlaySession<Object?, Object?> session, required bool newBest, String? detail}) async {
   if (session.challenge != null) return _showLevelResult(context, session, detail);
-  // 看过答案的题（扫雷踩雷后揭开了全部雷）与快得不正常的不记成绩（规则见 PlaySession 上的人工决策）。11-17 设计审查：这时标题不写「解开了」、
+  // 看过答案的题（扫雷踩雷后揭开了全部雷）、从头来过的题与快得不正常的不记成绩（规则见 PlaySession 上的人工决策）。11-17 设计审查：这时标题不写「解开了」、
   // 不用成功图标与成功触感（玩家会以为记上了），单独一行正文色写不计入与原因，原因只陈述事实、不说「解得太快」（真解得快的人像被怀疑）。
-  final unrecorded = session.spoiled || session.tooFast;
+  final unrecorded = session.spoiled || session.retried || session.tooFast;
   unawaited(unrecorded ? HapticFeedback.selectionClick() : HapticFeedback.successNotification());
   final best = session.store.best(session.game.id, session.tier);
   final harder = session.tier.index + 1 < PuzzleTier.values.length ? PuzzleTier.values[session.tier.index + 1] : null;
@@ -54,7 +54,7 @@ Future<PlayResultChoice> showPlayResult(BuildContext context, {required PlaySess
         ].join(' · '), style: secondary),
         if (unrecorded) ...[
           const SizedBox(height: CampusGap.small),
-          BalancedText(session.spoiled ? '这道题看过答案' : '比这道题的预计用时快得多', style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.onSurface)),
+          BalancedText(session.spoiled ? '这道题看过答案' : session.retried ? '这道题从头来过' : '比这道题的预计用时快得多', style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.onSurface)),
         ],
         const SizedBox(height: 20),
         FilledButton.icon(style: campusProminent, onPressed: () => Navigator.pop(context, PlayResultChoice.again), icon: const CampusIcon(CampusIcons.shuffle), label: const Text('再来一局')),

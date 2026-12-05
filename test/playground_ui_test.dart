@@ -303,64 +303,67 @@ void main() {
     expect(tester.binding.hasScheduledFrame, isFalse);
   });
 
-  // 人工决策见 play_frame.dart 的 PlaySession（11-17 19:19:39）：从头来用时接着算、罚时算进成绩、看过答案的题不记成绩，换一道题才清。
-  test('从头来不清表、罚时算进成绩、揭开过答案的题不记成绩；换一道题才都清掉', () async {
+  // 人工决策见 play_frame.dart 的 PlaySession（11-17 19:19:39 的三条，第 1 条 12-04 23:10:44 改成从头来清零但不记成绩）：
+  // 罚时算进成绩、看过答案的题不记成绩；从头来用时与罚时清零、之后解开不记成绩；换一道题才照常记。
+  test('从头来清零重新计时、之后解开不记成绩；罚时算进成绩、揭开过答案的题不记成绩；换一道题才照常记', () async {
     final store = PlaygroundStore.memory();
-    // 用不按出题计时的登记项（舒尔特，按自己的「开始」），看得出从头来之后表停着、下一步才接着走。
+    // 用不按出题计时的登记项（舒尔特，按自己的「开始」），看得出从头来之后表从零起、下一步才走。
     final session = PlaySession(game: _game('schulte'), rules: const _CountingRules(), store: store, seeds: () => 3);
     expect(session.wrongPenalty, const Duration(seconds: 5), reason: '预计用时 10 秒的四分之一按 5 秒取整，至少 5 秒');
     session.moved();
     session.penalize(const Duration(seconds: 7));
     expect(session.elapsed, greaterThanOrEqualTo(const Duration(seconds: 7)));
+    expect(await session.finish(moves: 1), isTrue);
+    expect(store.best('schulte', PuzzleTier.entry)!.millis, greaterThanOrEqualTo(7000), reason: '成绩含罚时');
+    // 解开后从头来：用时与罚时清零、没动过，下一步之前表停着（切回前台也不走）。
     session.restart();
-    expect((session.running, session.started, session.penalty), (false, true, const Duration(seconds: 7)));
-    // 从头来之后、下一步之前表停着（切回前台也不走）。
-    final kept = session.elapsed;
+    expect((session.elapsed, session.penalty, session.running, session.started, session.retried, session.finished), (Duration.zero, Duration.zero, false, false, true, false));
     session
       ..pause()
       ..resume();
     await Future<void>.delayed(const Duration(milliseconds: 20));
-    expect(session.elapsed, kept);
+    expect(session.elapsed, Duration.zero);
     session.moved();
     expect(session.running, isTrue);
-    expect(await session.finish(moves: 1), isTrue);
-    expect(store.best('schulte', PuzzleTier.entry)!.millis, greaterThanOrEqualTo(7000), reason: '成绩含罚时');
-    // 解开后从头来再解一遍：用时只会更长，不刷新纪录。
-    session
-      ..restart()
-      ..moved();
+    // 照着刚才的走法飞快再走一遍：不记成绩，纪录还是含罚时的那次。
     expect(await session.finish(moves: 1), isFalse);
-    // 换一道题：表与罚时清零。踩雷那样揭开过答案的题，从头来再解开不记成绩（刚换的题用时很短，记的话就是新纪录）。
+    expect(store.best('schulte', PuzzleTier.entry)!.millis, greaterThanOrEqualTo(7000));
+    // 换一道题：从头来过清掉。
     session.next();
-    expect((session.elapsed, session.penalty, session.started, session.spoiled), (Duration.zero, Duration.zero, false, false));
+    expect((session.elapsed, session.penalty, session.started, session.spoiled, session.retried), (Duration.zero, Duration.zero, false, false, false));
+    // 踩雷那样揭开过答案的题：从头来再解开不记成绩，看过答案留着（结果写看过答案）。
     session
       ..moved()
       ..end(revealed: true)
       ..restart()
       ..moved();
     expect(await session.finish(moves: 1), isFalse);
-    expect(session.spoiled, isTrue);
-    expect(store.best('schulte', PuzzleTier.entry)!.millis, greaterThanOrEqualTo(7000));
+    expect((session.spoiled, session.retried), (true, true));
     session.next();
-    expect(session.spoiled, isFalse);
+    expect((session.spoiled, session.retried), (false, false));
+    session.moved();
+    expect(await session.finish(moves: 1), isTrue, reason: '换的新题照常记，用时很短就是新纪录');
     session.dispose();
   });
 
   // 人工决策见 playground_catalog.dart 文件头与 PlaySession（11-17 20:13:19）：看题就能推理的游戏题一出现就计时，不用等第一步；
-  // 换档前确认只看动没动过；从头来表接着走，换一道题从零重走；挑战模式不看它。
-  test('题一出现就计时：建好就走表、没动不算动过；从头来接着走，换一道题从零重走，解开才停', () async {
+  // 换档前确认只看动没动过；从头来与换一道题都从零重走（从头来 12-04 起清零）；挑战模式不看它。
+  test('题一出现就计时：建好就走表、没动不算动过；从头来、换一道题都从零重走，解开才停', () async {
     final session = PlaySession(game: _game('hanoi'), rules: const _CountingRules(), store: PlaygroundStore.memory(), seeds: () => 3);
     expect((_game('hanoi').clock, session.running, session.started), (PlayClock.sight, true, false));
     await Future<void>.delayed(const Duration(milliseconds: 30));
     expect(session.elapsed, greaterThanOrEqualTo(const Duration(milliseconds: 30)), reason: '没走一步表也在走');
     session.moved();
     expect(session.started, isTrue);
-    session.restart();
-    expect((session.running, session.started), (true, true));
     final before = session.elapsed;
+    session.restart();
+    expect((session.running, session.started), (true, false));
+    expect(session.elapsed, lessThan(before), reason: '从头来从零重走');
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    final again = session.elapsed;
     session.next();
     expect((session.running, session.started), (true, false));
-    expect(session.elapsed, lessThan(before));
+    expect(session.elapsed, lessThan(again));
     await session.finish(moves: 1);
     expect(session.running, isFalse);
     session.restart();
@@ -481,8 +484,9 @@ void main() {
     }
   });
 
-  // 作弊机器人：解开以后从头来，照着刚才的走法飞快再走一遍。以前从头来把表清零，这一遍的几秒就成了新纪录。
-  testWidgets('解开后从头来照着走一遍：用时接着算，不刷新纪录', (tester) async {
+  // 作弊机器人：解开以后从头来，照着刚才的走法飞快再走一遍。11-17 前从头来清零且照常记，这一遍的几秒就成了新纪录；
+  // 12-04 起从头来清零，但这一题不再记成绩（人工决策见 play_frame.dart 的 PlaySession）。
+  testWidgets('解开后从头来照着走一遍：用时清零重新计，结果写这局不记成绩、不刷新纪录', (tester) async {
     final store = PlaygroundStore.memory();
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: HanoiPage(game: _game('hanoi'), store: store, seeds: () => 1)));
     await tester.pumpAndSettle();
@@ -504,13 +508,14 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('这一题从头来'));
     await tester.pumpAndSettle();
-    expect(find.textContaining(RegExp(r'^0:0[1-9]')), findsOneWidget, reason: '从头来不清表');
+    expect(find.textContaining(RegExp(r'^0:00')), findsOneWidget, reason: '从头来清零');
     for (final move in moves) {
       await _hanoiTap(tester, move);
     }
     await tester.pumpAndSettle();
     expect(find.text('新纪录'), findsNothing);
-    expect(find.text('解开了'), findsOneWidget);
+    expect(find.text('这局不记成绩'), findsOneWidget);
+    expect(find.text('这道题从头来过'), findsOneWidget);
     expect(store.best('hanoi', PuzzleTier.entry)!.millis, best);
   });
 

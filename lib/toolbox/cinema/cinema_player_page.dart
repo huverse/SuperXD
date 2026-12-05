@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -76,8 +77,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
   // 播放内核（人工决策见 cinema_engine.dart 文件头）：换内核或退回 mpv 时换掉，事件订阅跟着重挂（_attach）。
   late CinemaEngine _engine;
   final _subscriptions = <StreamSubscription<Object?>>[];
-  // 系统播放器在这一页退回过 mpv（首帧前打不开），之后不再自动退。
-  var _fellBack = false;
+  // 这一页还能自动退回 mpv：按默认或本机记下的选择开的系统播放器首帧前打不开时退一次；退过、或在「播放内核」里手动选过之后不再自动换（人工决策见 cinema_engine.dart 文件头）。
+  var _mayFallBack = true;
+  // 系统播放器首帧前打不开、又不自动退回（手动选的）：画面中间的按钮换成「改用 mpv」。
+  var _engineFailed = false;
   // 这一次打开从哪里开始，与打开中见过的最早位置（首帧要等时钟越过它们，见 cinemaFirstFrame）。
   var _openStart = Duration.zero;
   Duration? _firstSeen;
@@ -167,7 +170,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
       ..add(_engine.stream.duration.listen(_compareCut))
       ..add(_engine.stream.height.listen((_) => _measure()))
       ..add(_engine.stream.error.listen((message) {
-        campusLog('[CinemaPlayer] action=error id=$_generation engine=${_engine.kind.name} message=${cinemaLogSafe(message)} current=$_currentMedia');
+        campusLog('[CinemaPlayer] action=error id=$_generation engine=${_engine.kind.name} errorType=PlayerError message=${cinemaLogSafe(message)} current=$_currentMedia');
         // 换集、重新载入时上一个视频晚到的错误不算这一次的（见 _currentMedia）。
         if (!_currentMedia) return;
         // 系统播放器首帧前就报错：这一页退回 mpv 再开一次（人工决策见 cinema_engine.dart 文件头）。
@@ -177,7 +180,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
         _slowTimer?.cancel();
         if (mounted) {
           setState(() {
-            _error = '播放出错，可以重新载入或换个源';
+            // 手动选的系统播放器首帧前就报错：不自动换，原地写打不开、给「改用 mpv」。
+            _engineFailed = _opening && _engine.kind == CinemaEngineKind.system;
+            _error = _engineFailed ? _systemCannotOpen : '播放出错，可以重新载入或换个源';
             _opening = false;
             _slow = false;
           });
@@ -228,12 +233,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
     _subscriptions.clear();
   }
 
-  bool get _canFallBack => _engine.kind == CinemaEngineKind.system && !_fellBack;
+  bool get _canFallBack => _engine.kind == CinemaEngineKind.system && _mayFallBack;
 
-  // 系统播放器在首帧前打不开：这一页退回 mpv，在同一个位置再开一次（人工决策见 cinema_engine.dart 文件头）。
+  // 系统播放器打不开这个片源（名字同「播放内核」菜单：安卓写 ExoPlayer、与汉字之间空一格，iOS 写系统播放器）。
+  static String get _systemCannotOpen => defaultTargetPlatform == TargetPlatform.iOS ? '系统播放器打不开这个片源' : 'ExoPlayer 打不开这个片源';
+
+  // 系统播放器在首帧前打不开：这一页退回 mpv，在同一个位置再开一次，并说一声（人工决策见 cinema_engine.dart 文件头）。
   Future<void> _fallBack(String reason) async {
-    _fellBack = true;
-    campusLog('[CinemaPlayer] action=engine_fallback id=$_generation from=system to=mpv reason=${cinemaLogSafe(reason)}');
+    _mayFallBack = false;
+    campusLog('[CinemaPlayer] action=engine_fallback id=$_generation from=system to=mpv errorType=EngineFallback reason=${cinemaLogSafe(reason)}');
+    if (mounted) showCampusToast(context, '$_systemCannotOpen，这次改用 ${CinemaEngineKind.mpv.label}');
     await _switchEngine(CinemaEngineKind.mpv, start: _openStart);
   }
 
@@ -249,13 +258,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
     await _open(start: start);
   }
 
-  // 「播放内核」里换了：记在本机，立即在当前位置用新内核重开。
+  // 「播放内核」里换了（或打不开时点了「改用 mpv」）：记在本机，立即在当前位置用新内核重开；之后这一页不再自动换内核。
   Future<void> _chooseEngine(CinemaEngineKind kind) async {
     if (kind == _engine.kind) return;
-    final start = _opening ? _openStart : _engine.state.position;
+    // 系统播放器没打开成时读不到位置，照这一次打开的起点重开。
+    final start = _opening || _engineFailed ? _openStart : _engine.state.position;
     unawaited(_saves.now());
     unawaited(widget.service.chooseEngine(kind.name).catchError((Object error, StackTrace stack) => campusLog('[CinemaPlayer] action=choose_engine errorType=${error.runtimeType}\n$stack')));
-    _fellBack = false;
+    _mayFallBack = false;
     await _switchEngine(kind, start: start);
   }
 
@@ -394,6 +404,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
       _opening = true;
       _slow = false;
       _error = null;
+      _engineFailed = false;
     });
     _watchSlow();
     // 交给了内核却没打开成的这一路（系统播放器打不开时先交回再退回 mpv）。
@@ -462,8 +473,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
       // 首帧前的报错事件已经让这一页退回了 mpv（见 _attach 的 error）：这是旧内核晚到的异常，不再报错。
       if (!mounted || generation != _generation || _engine.kind != CinemaEngineKind.system) return;
       if (_canFallBack) return _fallBack(error.message);
+      // 手动选的系统播放器打不开：不自动换，原地写打不开、给「改用 mpv」。
+      campusLog('[CinemaPlayer] action=engine_failed id=$generation engine=system errorType=CinemaEngineException reason=${cinemaLogSafe(error.message)}');
       _record(ok: false);
-      setState(() => _error = '播放出错，可以重新载入或换个源');
+      setState(() {
+        _engineFailed = true;
+        _error = _systemCannotOpen;
+      });
     } catch (error, stack) {
       campusLog('[CinemaPlayer] action=open errorType=${error.runtimeType}\n$stack');
       if (generation == _generation) _record(ok: false);
@@ -679,8 +695,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
               busy: (_opening || _stalled) && _error == null,
               error: _error,
               hint: _slow ? '还在缓冲，可以换个源试试' : null,
-              onReload: () => unawaited(_open(start: _engine.state.position, fresh: true)),
-              reloadLabel: _titleMode ? '重新载入' : '重新解析',
+              // 手动选的系统播放器打不开时，中间的按钮是「改用 mpv」（同在「播放内核」里选 mpv）。
+              onReload: _engineFailed ? () => unawaited(_chooseEngine(CinemaEngineKind.mpv)) : () => unawaited(_open(start: _engine.state.position, fresh: true)),
+              reloadLabel: _engineFailed ? '改用 ${CinemaEngineKind.mpv.label}' : _titleMode ? '重新载入' : '重新解析',
               fit: _fit,
               onFit: (fit) => setState(() => _fit = fit),
               onBack: _fullscreen ? () => unawaited(_setFullscreen(false)) : () => Navigator.maybePop(context),

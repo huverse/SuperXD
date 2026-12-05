@@ -2515,7 +2515,10 @@ void main() {
       await settleUntil(tester, () => created.length == 2 && created.last.opens.isNotEmpty);
       expect([for (final engine in created) engine.kind], [CinemaEngineKind.system, CinemaEngineKind.mpv], reason: '安卓默认系统播放器，打不开退回 mpv');
       expect((created.first.disposed, created.last.opens.single.$2), (true, start), reason: '在同一位置再开');
-      expect(logs.any((line) => line.contains('action=engine_fallback') && line.contains('to=mpv')), isTrue);
+      // 退回要说一声，原因进错误记录（带 errorType，不开开发者模式也记）。
+      await tester.pump();
+      expect(find.text('ExoPlayer 打不开这个片源，这次改用 mpv'), findsOneWidget);
+      expect(logs.any((line) => line.contains('action=engine_fallback') && line.contains('to=mpv') && line.contains('errorType=EngineFallback') && line.contains('reason=打不开')), isTrue);
       created.last.frame(start + const Duration(seconds: 1));
       await tester.pump();
       expect(find.text('播放内核'), findsOneWidget);
@@ -2531,6 +2534,68 @@ void main() {
       await settleUntil(tester, () => created.length == 3 && created.last.opens.isNotEmpty);
       expect((created.last.kind, created.last.opens.single.$2, created[1].disposed), (CinemaEngineKind.system, start + const Duration(seconds: 1), true));
       expect(service.enginePreference, 'system');
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 11));
+    });
+
+    // 人工决策见 cinema_engine.dart 文件头 12-04 那条：手动选的内核不自动换回（用户报手动切到 ExoPlayer 马上又跳回 mpv；附的诊断包 TMDC1MR5 里没有那一次的记录，按代码复现）。
+    testWidgets('播放页：手动选的系统播放器打不开时不自动换回 mpv，原地写打不开、点「改用 mpv」才换并记在本机；首帧前报错同样不换', (tester) async {
+      final created = <_FakeEngine>[];
+      var systemFails = true;
+      debugCinemaEngineFactory = (kind) {
+        final engine = _FakeEngine(kind, failOpen: kind == CinemaEngineKind.system && systemFails);
+        created.add(engine);
+        return engine;
+      };
+      addTearDown(() => debugCinemaEngineFactory = null);
+      final logs = captureDiagnostics();
+      final (_, service) = await openCinemaForPage(tester);
+      await tester.runAsync(service.rules);
+      await tester.runAsync(() => service.chooseEngine(CinemaEngineKind.mpv.name));
+      final title = CinemaTitle(key: 'film', name: '合成电影', year: '2026', cover: '', remarks: '')..addSource(const CinemaSourceRef(ruleId: 'alpha', source: '1', name: '合成电影', remarks: ''));
+      const roads = [CinemaRoad(name: 'mp4', episodes: [CinemaEpisode(name: '正片', url: 'https://media.example.com/1.mp4')])];
+      const start = Duration(minutes: 12), playing = Duration(minutes: 12, seconds: 1);
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: CinemaPlayerPage.title(service: service, title: title, source: title.sources.single, road: 0, episode: 0, start: start, roads: roads)));
+      await settleUntil(tester, () => created.isNotEmpty && created.last.opens.isNotEmpty);
+      expect(created.single.kind, CinemaEngineKind.mpv, reason: '本机记的是 mpv');
+      created.single.frame(playing);
+      await tester.pump();
+      Future<void> choose(String current, String label) async {
+        await tester.ensureVisible(find.text(current));
+        await tester.tap(find.text(current));
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.tap(find.text(label).last);
+        await tester.pump(const Duration(milliseconds: 500));
+      }
+
+      // 手动换成系统播放器，打不开：停在它，原地写打不开，按钮是「改用 mpv」，不再新建 mpv。
+      await choose('mpv', 'ExoPlayer（推荐）');
+      await settleUntil(tester, () => created.length == 2 && find.text('ExoPlayer 打不开这个片源').evaluate().isNotEmpty);
+      await settleUntil(tester, () => created.length > 2);
+      expect([for (final engine in created) engine.kind], [CinemaEngineKind.mpv, CinemaEngineKind.system], reason: '手动选的不自动换回');
+      expect(find.text('ExoPlayer 打不开这个片源'), findsOneWidget);
+      expect(find.textContaining('这次改用'), findsNothing);
+      expect(service.enginePreference, 'system');
+      expect(logs.any((line) => line.contains('action=engine_failed') && line.contains('errorType=CinemaEngineException') && line.contains('reason=打不开')), isTrue);
+      expect(logs.any((line) => line.contains('action=engine_fallback')), isFalse);
+      // 点「改用 mpv」：同手动选 mpv，从这次打开的起点重开、记在本机。
+      await tester.tap(find.text('改用 mpv'));
+      await settleUntil(tester, () => created.length == 3 && created.last.opens.isNotEmpty);
+      expect((created.last.kind, created.last.opens.single.$2, service.enginePreference), (CinemaEngineKind.mpv, playing, 'mpv'));
+      await tester.pump();
+      expect(find.text('ExoPlayer 打不开这个片源'), findsNothing);
+      created.last.frame(playing + const Duration(seconds: 1));
+      await tester.pump();
+      // 再手动换成系统播放器：这回打开了但首帧前报错，同样停在它、给「改用 mpv」。
+      systemFails = false;
+      await choose('mpv', 'ExoPlayer（推荐）');
+      await settleUntil(tester, () => created.length == 4 && created.last.opens.isNotEmpty);
+      created.last.fail('Source error');
+      await settleUntil(tester, () => created.length > 4);
+      expect((created.length, created.last.kind), (4, CinemaEngineKind.system), reason: '首帧前报错也不自动换回');
+      expect(find.text('ExoPlayer 打不开这个片源'), findsOneWidget);
+      expect(find.text('改用 mpv'), findsOneWidget);
+      expect(logs.any((line) => line.contains('action=error') && line.contains('errorType=PlayerError') && line.contains('message=Source error')), isTrue);
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 11));
     });
