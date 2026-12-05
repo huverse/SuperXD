@@ -57,8 +57,8 @@ liquid.LiquidGlassSettings campusGlassSettings(
             CampusGlassRole.control => 16,
             CampusGlassRole.overlay => 24,
           },
-          // 已有 frost: 14 承担雾化，关掉额外的 0.6px 预模糊与亮度加权层（高分屏上这两项让每块玻璃多跑两道整屏 BackdropFilter 拷贝，
-          // 90Hz/120Hz 下顶栏与底栏同屏极易超帧预算）；折射着色器仍从交替清晰行自算虚影，边缘高光与轮廓不变。
+          // 已有 frost: 8（含 sizeAdaptive 小控件自适应采样）承担雾化，关掉额外的 0.6px 预模糊与亮度加权层
+          // （高分屏上这两项让每块玻璃多跑整屏 BackdropFilter 拷贝，90Hz/120Hz 下同屏多块玻璃易超帧预算）；折射着色器仍从交替清晰行自算虚影，边缘高光与轮廓不变。
           blur: 0,
           frostWeight: 1,
           // 与 iOS 预设一致不加色散：小控件和整段文字边上的彩边只会显脏。

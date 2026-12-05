@@ -183,7 +183,7 @@ class CampusSwitchTile extends StatelessWidget {
 }
 
 // 滑杆：同 iOS 26 滑杆，细轨道、白色滑块，拖动时滑块化为玻璃透镜，已选段着主色；实色档沿用系统 Slider。
-// 值域 0–1。onChanged 在拖动中连续回调；onChangeEnd 只在正常松手时回调，系统取消与读屏增减不回调，调用方要自行兜底保存。
+// 值域 0–1。onChanged 在拖动中连续回调；onChangeEnd 在正常松手与玻璃/Material 滑杆读屏增减时回调，系统取消与 CupertinoSlider 读屏增减不回调，调用方仍需兜底保存。
 // marks 画在滑杆下方（推荐范围的色条与带名字的刻度），按这一种滑杆的拇指行程对齐：玻璃滑杆离两端 15（拇指半径），
 // iOS 样式 22（内边距 8 加拇指半径 14），实色档的系统滑杆 24（按压光圈半径）。
 class CampusSlider extends StatelessWidget {

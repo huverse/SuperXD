@@ -23,7 +23,10 @@ import 'dart:io';
 // （又多 180,828 字节）：同机同口径、清除旧 APK 与增量打包缓存后编出 152,053,406 字节，基数改成这个实测值，余量照旧。
 // 12-05 升级 liquid_glass_widgets 1.22.0、引入 cryptography_flutter 原生加速并做全应用流畅度升级（[人工决策-2026-12-05 14:02:06]）：
 // 同机同口径清除 build/app 后编出 152,745,522 字节（增加 692,116 字节），更新基数并保留 1MiB 工具链余量。
-const apkBudgetBytes = 152745522 + apkBudgetSlack;
+// 12-05 应用减重计划与流畅度二期（[人工决策-2026-12-05 20:17:06]）：升级 liquid_glass_widgets 1.25.2、按文件头分发学习通照片解码裁掉未引用的全套图像格式编解码器、
+// QuickJS CMake 开启 -Os 与隐藏符号及无用段裁剪、排除网页端专属 Flutter 资源，并开启 jniLibs.useLegacyPackaging 压缩原生库：
+// 同机同口径清除旧 APK 后编出 95,081,551 字节（减少 57,663,971 字节），更新棘轮基数并保留 1MiB 工具链余量。
+const apkBudgetBytes = 95081551 + apkBudgetSlack;
 const apkBudgetSlack = 1024 * 1024;
 
 void main(List<String> args) {

@@ -274,7 +274,7 @@ packages:
     source: hosted
     version: "1.0.2"
   cupertino_icons:
-    dependency: "direct main"
+    dependency: transitive
     description:
       name: cupertino_icons
       sha256: "41e005c33bd814be4d3096aff55b1908d419fde52ca656c8c47719ec745873cd"
@@ -809,10 +809,10 @@ packages:
     dependency: "direct main"
     description:
       name: liquid_glass_widgets
-      sha256: "59456545d6b079280643c54309e33f0e6c0eb27199ba49c3dbdb2da0592eb0ae"
+      sha256: d344fe1a71b405a31efd121ed42853e78fbc2d84f7dfc203c1f28034a47c9ba0
       url: "https://pub.dev"
     source: hosted
-    version: "1.22.0"
+    version: "1.25.2"
   logging:
     dependency: transitive
     description:

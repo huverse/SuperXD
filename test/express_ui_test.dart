@@ -897,21 +897,22 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  test('登录校验：只读接口明确回未登录才拦，网络与服务器错误不拦', () async {
-    Future<bool> verify(http.Response Function() respond) async {
+  test('登录校验：只读接口明确回未登录或处于安全验证才拦，网络与服务器错误不拦', () async {
+    Future<ExpressSessionCheck> verify(http.Response Function() respond) async {
       final controller = ExpressController(ExpressService(
         vault: vault,
         clientFactory: (session) => ExpressClient(session: session, http: ExpressHttp(client: MockClient((request) async => respond()))),
       ));
-      final usable = await controller.verifySession(_session);
+      final check = await controller.verifySession(_session);
       controller.dispose();
-      return usable;
+      return check;
     }
 
-    expect(await verify(() => _json({'has_binding_express_mobile': true})), isTrue);
-    expect(await verify(() => _json({'error_code': 40001})), isFalse);
-    expect(await verify(() => http.Response('', 424)), isFalse);
-    expect(await verify(() => http.Response('', 500)), isTrue);
+    expect(await verify(() => _json({'has_binding_express_mobile': true})), ExpressSessionCheck.usable);
+    expect(await verify(() => _json({'error_code': 40001})), ExpressSessionCheck.notLoggedIn);
+    expect(await verify(() => _json({'error_code': 54001, 'verify_auth_token': 'vtok'})), ExpressSessionCheck.verifyPending);
+    expect(await verify(() => http.Response('', 424)), ExpressSessionCheck.notLoggedIn);
+    expect(await verify(() => http.Response('', 500)), ExpressSessionCheck.usable);
   });
 
   // 真机反馈：账号卡只写「拼多多账号」，认不出登的是哪个账号；已绑号的账号拿不到登录手机号，改写昵称与常用取件号。

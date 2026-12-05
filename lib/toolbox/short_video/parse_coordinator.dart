@@ -33,7 +33,6 @@ class ParseCoordinator {
       selected == automatic
       ? providers.values
             .where((provider) => enabled.contains(provider.source.id))
-            .take(3)
             .toList()
       : [?providers[selected]];
 
@@ -46,11 +45,17 @@ class ParseCoordinator {
     bool refresh = false,
     void Function(String)? onAttempt,
   }) async {
-    final candidates = this.candidates(selected, enabled);
-    if (candidates.isEmpty) {
+    final enabledCandidates = this.candidates(selected, enabled);
+    if (enabledCandidates.isEmpty) {
       throw const ParseFailure(ParseFailureCode.unavailable, '请先启用一个解析来源');
     }
-    if (candidates.any((provider) => !consented.contains(provider.source.id))) {
+    final candidates = selected == automatic
+        ? enabledCandidates
+              .where((provider) => consented.contains(provider.source.id))
+              .toList()
+        : enabledCandidates;
+    if (candidates.isEmpty ||
+        candidates.any((provider) => !consented.contains(provider.source.id))) {
       throw const ParseFailure(
         ParseFailureCode.consentRequired,
         '请先同意所选来源处理作品链接',

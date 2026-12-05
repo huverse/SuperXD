@@ -203,17 +203,23 @@ class ExpressController extends ChangeNotifier {
     _identityCode = await _client!.generateIdentityCode(stationCode: stationCode);
   });
 
-  // 登录页拿到凭据后先用只读接口确认会话真的能用：明确未登录才返回 false（登录页不关、等用户走完验证），网络等其他失败不拦。
-  Future<bool> verifySession(PddSession session) async {
+  // 登录页拿到凭据后先用只读接口确认会话真的能用：明确未登录或正卡在 54001 安全验证页时不关登录页，网络等瞬时错误按人工决策不拦。
+  Future<ExpressSessionCheck> verifySession(PddSession session) async {
     final client = _service.clientFactory(session);
     try {
       await client.preCheckBindMobile();
-      return true;
+      return ExpressSessionCheck.usable;
     } on ExpressFailure catch (failure) {
-      return !failure.isNotLoggedIn;
-    } catch (error, stack) {
+      if (failure.isNotLoggedIn) return ExpressSessionCheck.notLoggedIn;
+      if (failure.code == ExpressFailureCode.verifyRequired) {
+        campusLog('[Express] action=verify_session result=verify_pending');
+        return ExpressSessionCheck.verifyPending;
+      }
+      campusLog('[Express] action=verify_session errorType=${failure.code.name}');
+      return ExpressSessionCheck.usable;
+    } on Exception catch (error, stack) {
       campusLog('[Express] action=verify_session errorType=${error.runtimeType}\n$stack');
-      return true;
+      return ExpressSessionCheck.usable;
     } finally {
       client.close();
     }

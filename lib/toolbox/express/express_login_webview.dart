@@ -16,7 +16,7 @@ import 'package:superxd/toolbox/express/express_models.dart';
 class ExpressLoginWebView extends StatefulWidget {
   const ExpressLoginWebView({super.key, required this.verify, required this.onLogin});
   // 拿到凭据后先确认会话真的能用（ExpressController.verifySession），确认了才关页。
-  final Future<bool> Function(PddSession session) verify;
+  final Future<ExpressSessionCheck> Function(PddSession session) verify;
   final ValueChanged<PddSession> onLogin;
 
   @override
@@ -29,8 +29,9 @@ class _ExpressLoginWebViewState extends State<ExpressLoginWebView> {
   Timer? _poll;
   bool _found = false;
   bool _verifying = false;
-  // 服务端说没登录的那个凭据：页面可能还在走安全验证，等出现新的凭据再确认，不对同一个反复请求。
+  // 服务端说没登录的那个凭据：等出现新的凭据再确认，不对同一个反复请求；安全验证中（54001）不拉黑同一凭据，只节流等待用户滑完验证。
   String _rejected = '';
+  DateTime? _nextVerifyAt;
   bool _loading = true;
   String? _error;
 
@@ -78,18 +79,24 @@ class _ExpressLoginWebViewState extends State<ExpressLoginWebView> {
   }
 
   // [人工决策-2026-10-21 17:49:44] 用户选「轻量校验」（10-21 审阅移交包反馈：凭据出现时 mdkd 可能还在登录或安全验证页）：
-  // 拿到 PDDAccessToken 后先调只读的绑定预检查确认，明确未登录就不关页、等新凭据；网络等其他失败不拦，照常登录。
+  // 拿到 PDDAccessToken 后先调只读的绑定预检查确认，明确未登录或正处于安全验证（54001）就不关页；网络等其他失败不拦，照常登录。
   Future<void> _checkSession() async {
     if (_found || _verifying) return;
+    final retryAt = _nextVerifyAt;
+    if (retryAt != null && DateTime.now().isBefore(retryAt)) return;
     final session = await _readSession();
     if (session == null || session.accessToken == _rejected || !mounted) return;
     _verifying = true;
-    final usable = await widget.verify(session);
+    final check = await widget.verify(session);
     _verifying = false;
     if (_found || !mounted) return;
-    if (!usable) {
+    if (check == ExpressSessionCheck.notLoggedIn) {
       _rejected = session.accessToken;
       campusLog('[Express] action=login_verify result=not_logged_in');
+      return;
+    }
+    if (check == ExpressSessionCheck.verifyPending) {
+      _nextVerifyAt = DateTime.now().add(const Duration(seconds: 3));
       return;
     }
     _found = true;

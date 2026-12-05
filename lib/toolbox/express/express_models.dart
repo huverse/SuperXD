@@ -153,6 +153,9 @@ class PddSession {
 // 快递接口失败分类：页面只按 code 分支，message 只用来展示。
 // verifyRequired 是拼多多风控要用户本人先过一次官方安全验证（错误码 54001，带 verify_auth_token），verifyToken 就是这个令牌；
 // 登录时要验证（54002、54015）另带 verifyPage：要打开的官方验证页，已带上令牌与跳回的登录页。
+// 登录页会话预检查结果：usable 可直接完成登录；notLoggedIn 明确未登录（同一 token 不重复打接口）；verifyPending 正卡在 54001 安全验证页，保持登录页等用户完成验证。
+enum ExpressSessionCheck { usable, notLoggedIn, verifyPending }
+
 enum ExpressFailureCode { notLoggedIn, verifyRequired, network, timeout, tooLarge, server, invalidResponse }
 
 class ExpressFailure implements Exception {

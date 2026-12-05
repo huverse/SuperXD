@@ -26,7 +26,7 @@ target_include_directories(quickjs PRIVATE
 )
 
 target_compile_definitions(quickjs PRIVATE
-  DUMP_LEAKS
+  $<$<CONFIG:Debug>:DUMP_LEAKS>
   QUICKJS_NG_BUILD
   _GNU_SOURCE
 )
@@ -47,11 +47,27 @@ if(MSVC)
     # https://github.com/ekibun/flutter_qjs/issues/7
     target_compile_options(quickjs PRIVATE "/Oi-")
   target_compile_options(quickjs PRIVATE "/experimental:c11atomics")
+else()
+  target_compile_options(quickjs PRIVATE
+    -Os
+    -ffunction-sections
+    -fdata-sections
+    -fno-unwind-tables
+    -fno-asynchronous-unwind-tables
+  )
+  if(APPLE)
+    target_link_options(quickjs PRIVATE "-Wl,-dead_strip")
+  elseif(UNIX)
+    target_link_options(quickjs PRIVATE "-Wl,--gc-sections" "-Wl,--exclude-libs,ALL")
+  endif()
 endif()
 
 set_target_properties(quickjs PROPERTIES
   PUBLIC_HEADER ffi.h
   OUTPUT_NAME "${SUPERXD_QJS_OUTPUT_NAME}"
+  C_VISIBILITY_PRESET hidden
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN YES
 )
 
 target_compile_definitions(quickjs PUBLIC DART_SHARED_LIB)

@@ -37,6 +37,7 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   static const limit = 2 * 1024 * 1024;
   static const concurrency = 6;
   static const _diskMaxFiles = 240;
+  static const _diskMaxBytes = 24 * 1024 * 1024;
   static final _inFlutterTest = Platform.environment.containsKey('FLUTTER_TEST');
   static final _shared = <String, CampusHttp>{};
   static final _pool = Pool(concurrency);
@@ -55,7 +56,9 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       if (root == null) return;
       final target = module == null ? root : Directory(path.join(root.path, module));
       if (await target.exists()) await target.delete(recursive: true);
-    } catch (_) {}
+    } catch (error, stack) {
+      campusLog('[ToolboxImage] action=clear_cache module=${module ?? 'all'} errorType=${error.runtimeType}\n$stack');
+    }
   }
 
   static Future<Directory?> _resolveCacheRoot() async {
@@ -66,7 +69,8 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       final root = Directory(path.join(temp.path, 'toolbox_images'));
       if (!await root.exists()) await root.create(recursive: true);
       return _resolvedCacheRoot = root;
-    } catch (_) {
+    } catch (error, stack) {
+      campusLog('[ToolboxImage] action=resolve_cache errorType=${error.runtimeType}\n$stack');
       return null;
     }
   }
@@ -83,27 +87,63 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
 
   static Future<void> _pruneIfNeeded(Directory root) async {
     if (_prunedOnce) return;
-    _prunedOnce = true;
     try {
-      final files = <File>[];
+      final dated = <(File, DateTime, int)>[];
+      var totalBytes = 0;
       await for (final entity in root.list(recursive: true, followLinks: false)) {
-        if (entity is File) files.add(entity);
-      }
-      if (files.length <= _diskMaxFiles) return;
-      final dated = <(File, DateTime)>[];
-      for (final file in files) {
+        if (entity is! File) continue;
+        if (entity.path.endsWith('.tmp')) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+          continue;
+        }
         try {
-          dated.add((file, (await file.stat()).modified));
+          final stat = await entity.stat();
+          dated.add((entity, stat.modified, stat.size));
+          totalBytes += stat.size;
         } catch (_) {}
       }
+      _prunedOnce = true;
+      if (dated.length <= _diskMaxFiles && totalBytes <= _diskMaxBytes) return;
       dated.sort((a, b) => a.$2.compareTo(b.$2));
-      final removeCount = dated.length - (_diskMaxFiles * 3 ~/ 4);
-      for (var i = 0; i < removeCount && i < dated.length; i++) {
+      final keepFiles = _diskMaxFiles * 3 ~/ 4;
+      final keepBytes = _diskMaxBytes * 3 ~/ 4;
+      var remainingFiles = dated.length;
+      var remainingBytes = totalBytes;
+      for (final (file, _, size) in dated) {
+        if (remainingFiles <= keepFiles && remainingBytes <= keepBytes) break;
         try {
-          await dated[i].$1.delete();
+          await file.delete();
+          remainingFiles--;
+          remainingBytes -= size;
         } catch (_) {}
       }
-    } catch (_) {}
+    } catch (error, stack) {
+      campusLog('[ToolboxImage] action=prune errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  static Future<void> _writeDiskCache(File diskFile, Uint8List bytes) async {
+    final tmp = File('${diskFile.path}.${DateTime.now().microsecondsSinceEpoch}.tmp');
+    try {
+      await tmp.writeAsBytes(bytes, flush: false);
+      await tmp.rename(diskFile.path);
+      final root = _resolvedCacheRoot;
+      if (root != null) await _pruneIfNeeded(root);
+    } catch (error, stack) {
+      campusLog('[ToolboxImage] action=write_cache errorType=${error.runtimeType}\n$stack');
+      try {
+        if (await tmp.exists()) await tmp.delete();
+      } catch (_) {}
+    }
+  }
+
+  static Future<ui.Codec> _decodeScaled(ToolboxRemoteImage key, Uint8List bytes, ImageDecoderCallback decode) async {
+    return decode(await ui.ImmutableBuffer.fromUint8List(bytes), getTargetSize: (width, height) {
+      final scale = math.max(key.side / width, key.side / height);
+      return scale >= 1 ? const ui.TargetImageSize() : ui.TargetImageSize(width: math.max(1, (width * scale).ceil()), height: math.max(1, (height * scale).ceil()), );
+    });
   }
 
   @override
@@ -116,36 +156,36 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
     final injected = key.client;
     final transport = injected == null ? transportFor(key.module) : CampusHttp(key.module, client: injected());
     try {
-      Uint8List? bytes;
+      Uint8List? cachedBytes;
       File? diskFile;
       if (injected == null) {
         try {
           diskFile = await _diskSlot(key.module, key.url);
           if (diskFile != null && await diskFile.exists()) {
             final cached = await diskFile.readAsBytes();
-            if (cached.isNotEmpty) bytes = cached;
+            if (cached.isNotEmpty) cachedBytes = cached;
           }
-        } catch (_) {}
-      }
-      if (bytes == null) {
-        // 播放优先（见 ToolboxImageGate）：视频在打开或卡住缓冲时先等一等，再排进同时取的上限里。
-        await ToolboxImageGate.wait();
-        final fetched = await _pool.withResource(() => _fetch(transport, key.url));
-        bytes = fetched;
-        if (injected == null && diskFile != null) {
-          unawaited(() async {
-            try {
-              await diskFile!.writeAsBytes(fetched, flush: false);
-              final root = _resolvedCacheRoot;
-              if (root != null) await _pruneIfNeeded(root);
-            } catch (_) {}
-          }());
+        } catch (error, stack) {
+          campusLog('[ToolboxImage] action=read_cache module=${key.module} errorType=${error.runtimeType}\n$stack');
         }
       }
-      return await decode(await ui.ImmutableBuffer.fromUint8List(bytes), getTargetSize: (width, height) {
-        final scale = math.max(key.side / width, key.side / height);
-        return scale >= 1 ? const ui.TargetImageSize() : ui.TargetImageSize(width: math.max(1, (width * scale).ceil()), height: math.max(1, (height * scale).ceil()));
-      });
+      if (cachedBytes != null) {
+        try {
+          return await _decodeScaled(key, cachedBytes, decode);
+        } catch (error) {
+          campusLog('[ToolboxImage] action=evict_corrupt_cache module=${key.module} errorType=${error.runtimeType}');
+          try {
+            if (diskFile != null && await diskFile.exists()) await diskFile.delete();
+          } catch (_) {}
+        }
+      }
+      // 播放优先（见 ToolboxImageGate）：视频在打开或卡住缓冲时先等一等，再排进同时取的上限里。
+      await ToolboxImageGate.wait();
+      final fetched = await _pool.withResource(() => _fetch(transport, key.url));
+      if (injected == null && diskFile != null) {
+        unawaited(_writeDiskCache(diskFile, fetched));
+      }
+      return await _decodeScaled(key, fetched, decode);
     } catch (error, stack) {
       campusLog('[ToolboxImage] action=load module=${key.module} errorType=${error.runtimeType}\n$stack');
       scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(key));

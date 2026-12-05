@@ -91,7 +91,9 @@ class EduCampusGateway implements CampusGateway, WarmCampusGateway {
         if (current != null) readSchedule(ScheduleScope.term(current)),
         if (current != null) readBells(current),
       ]);
-    } catch (_) {}
+    } catch (error, stack) {
+      campusLog('[EduGateway] action=warm_primary errorType=${error.runtimeType}\n$stack');
+    }
   }
 
   @override

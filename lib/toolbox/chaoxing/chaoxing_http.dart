@@ -100,29 +100,53 @@ class ChaoxingCookieJar {
 
   void set(String name, String value) => _chaoxing[name] = value;
 
+  static const _protectedSessionKeys = {'UID', '_uid', '_d', 'vc3', 'uf', 'fid', 'lv', '_inke'};
+
   static bool _isChaoxing(String host) => host == 'chaoxing.com' || host.endsWith('.chaoxing.com');
   static String _host(Uri url) => url.host == 'data-xxt.aichaoxing.com' ? 'mobilelearn.chaoxing.com' : url.host;
 
-  void save(Uri url, Map<String, String> cookies) {
+  static void _putCookie(Map<String, String> target, String name, String? value) {
+    target.remove(name);
+    if (value != null) target[name] = value;
+  }
+
+  static void _evictCookies(Map<String, String> target, {Set<String> protected = const {}}) {
+    while (target.length > 64) {
+      final candidate = target.keys.where((key) => !protected.contains(key)).firstOrNull ?? target.keys.first;
+      target.remove(candidate);
+    }
+  }
+
+  void save(Uri url, Map<String, String?> cookies) {
     if (cookies.isEmpty) return;
     final host = _host(url);
     if (_isChaoxing(host) && url.path == '/fanyalogin') {
-      _chaoxing
-        ..clear()
-        ..addAll(cookies);
+      _chaoxing.clear();
+      for (final entry in cookies.entries) {
+        if (entry.value != null) _chaoxing[entry.key] = entry.value!;
+      }
       _hosts.removeWhere((host, _) => _isChaoxing(host));
     } else if (_isChaoxing(host) && url.path == '/apis/login/userLogin4Uname.do') {
-      _chaoxing.addAll(cookies);
-    } else {
-      // 每个账号最多保留少量站点和 Cookie，避免外部回复令内存无限增长。
-      if (!_hosts.containsKey(host) && _hosts.length >= 32) _hosts.remove(_hosts.keys.first);
-      final saved = _hosts.putIfAbsent(host, () => {});
-      saved.addAll(cookies);
-      while (saved.length > 64) {
-        saved.remove(saved.keys.first);
+      for (final entry in cookies.entries) {
+        _putCookie(_chaoxing, entry.key, entry.value);
       }
+    } else {
+      // 每个账号最多保留少量站点和 Cookie，避免外部回复令内存无限增长；淘汰时保护核心登录会话键并按最近更新顺序淘汰。
+      if (_hosts.remove(host) case final existing?) {
+        _hosts[host] = existing;
+      } else if (_hosts.length >= 32) {
+        _hosts.remove(_hosts.keys.first);
+      }
+      final saved = _hosts.putIfAbsent(host, () => {});
+      for (final entry in cookies.entries) {
+        _putCookie(saved, entry.key, entry.value);
+        if (_isChaoxing(host) && entry.value == null && !_protectedSessionKeys.contains(entry.key)) {
+          _chaoxing.remove(entry.key);
+        }
+      }
+      _evictCookies(saved);
     }
-    while (_chaoxing.length > 64) { _chaoxing.remove(_chaoxing.keys.first); }
+    _evictCookies(_chaoxing, protected: _protectedSessionKeys);
   }
 
   Map<String, String> load(Uri url) {
@@ -130,13 +154,45 @@ class ChaoxingCookieJar {
     return {if (_isChaoxing(host)) ..._chaoxing, ...?_hosts[host]};
   }
 
-  static Map<String, String> parseSetCookie(List<String> headers) {
-    final cookies = <String, String>{};
+  // 解析 Set-Cookie：识别 Max-Age <= 0 或已过期的 Expires 删除语义（值为 null），避免把清除指令存成空串。
+  static Map<String, String?> parseSetCookie(List<String> headers, {DateTime? now}) {
+    final current = (now ?? DateTime.now()).toUtc();
+    final cookies = <String, String?>{};
     for (final header in headers) {
-      final pair = header.split(';').first;
+      final segments = header.split(';');
+      final pair = segments.first;
       final index = pair.indexOf('=');
       if (index <= 0) continue;
-      cookies[pair.substring(0, index).trim()] = pair.substring(index + 1).trim();
+      final name = pair.substring(0, index).trim();
+      if (name.isEmpty) continue;
+      final value = pair.substring(index + 1).trim();
+      var deleted = false;
+      for (final attr in segments.skip(1)) {
+        final eq = attr.indexOf('=');
+        if (eq <= 0) continue;
+        final key = attr.substring(0, eq).trim().toLowerCase();
+        final raw = attr.substring(eq + 1).trim();
+        if (key == 'max-age') {
+          final maxAge = int.tryParse(raw);
+          if (maxAge != null) {
+            deleted = maxAge <= 0;
+            break;
+          }
+        } else if (key == 'expires') {
+          DateTime? expires;
+          try {
+            expires = HttpDate.parse(raw).toUtc();
+          } on FormatException {
+            try {
+              expires = Cookie.fromSetCookieValue('k=v; Expires=$raw').expires?.toUtc();
+            } on FormatException {
+              expires = null;
+            }
+          }
+          if (expires != null && !expires.isAfter(current)) deleted = true;
+        }
+      }
+      cookies[name] = deleted ? null : value;
     }
     return cookies;
   }

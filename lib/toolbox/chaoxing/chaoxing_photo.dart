@@ -12,10 +12,26 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_models.dart';
 const chaoxingCloudTokenUri = 'https://pan-yz.chaoxing.com/api/token/uservalid';
 const chaoxingCloudUploadUri = 'https://pan-yz.chaoxing.com/upload?_from=mobilelearn&_token=';
 
-// 解码器碰到坏文件是自己抛异常（例如 PSD 头越界会 RangeError），一律当成读不出来。
+// 按文件魔数只调 JPEG/PNG/WebP/BMP 四种手机照片与验证码用到的解码器（不调通配的 decodeImage，否则 PSD/TIFF/EXR/TGA/PVR 等全量编解码器无法被 AOT 树摇剔除）；坏文件一律当成读不出来。
 picture.Image? decodeChaoxingPhoto(List<int> bytes) {
+  if (bytes.length < 8) return null;
   try {
-    return picture.decodeImage(Uint8List.fromList(bytes));
+    final data = bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
+    if (data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
+      return picture.decodeJpg(data);
+    }
+    if (data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47) {
+      return picture.decodePng(data);
+    }
+    if (data.length >= 12 &&
+        data[0] == 0x52 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x46 &&
+        data[8] == 0x57 && data[9] == 0x45 && data[10] == 0x42 && data[11] == 0x50) {
+      return picture.decodeWebP(data);
+    }
+    if (data[0] == 0x42 && data[1] == 0x4D) {
+      return picture.decodeBmp(data);
+    }
+    return null;
   } catch (error, stack) {
     campusLog('[Chaoxing] action=decode_photo errorType=${error.runtimeType}\n$stack');
     return null;

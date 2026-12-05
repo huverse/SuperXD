@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:sqflite/sqflite.dart';
 
+import 'package:superxd/domain/compact_storage.dart';
 import 'package:superxd/domain/share_card.dart';
 
 // 私信本机库（每个应用账号一份，文件见 social_spaces.dart；切换教务账号保留）：资料、好友、消息、邀请。
@@ -74,11 +75,11 @@ class SocialMessage {
   final String? error;
 
   static SocialMessage fromRow(Map<String, Object?> row) {
-    final body = row['body'] as String?;
+    final rawBody = row['body'];
     ShareCard? card;
-    if (body != null) {
+    if (rawBody != null) {
       try {
-        card = decodeShareCard(jsonDecode(body));
+        card = decodeShareCard(jsonDecode(decodeCompactText(rawBody)));
       } on Object {
         // 入库前已校验；库被改坏时按未知卡片显示，不让整页崩溃。
         card = const UnknownShare(type: 'corrupted', version: 0);
@@ -130,14 +131,18 @@ class SocialStore {
 
   // 单实例并回滚遗留的事务：退出再进入时接回旧引擎留下的连接（人工决策见 local/account_store.dart 的 open）。
   // 第 2 版（11-14 私信跟着应用账号）：profile 加 bound。第 3 版（11-18 面对面私信）：friend 加归属 owner、加并进账号的选择 owner_choice，线上私信的库用不到、留空。
-  static Future<SocialStore> open(String path) async => SocialStore._(await databaseFactory.openDatabase(path, options: OpenDatabaseOptions(version: 3, rollbackActiveTransactionOnOpen: true, onConfigure: (database) async {
+  static Future<SocialStore> open(String path) async => SocialStore._(await databaseFactory.openDatabase(path, options: OpenDatabaseOptions(version: 4, rollbackActiveTransactionOnOpen: true, onConfigure: (database) async {
     if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
-      await database.rawQuery('PRAGMA journal_mode = WAL');
-      await database.execute('PRAGMA synchronous = NORMAL');
+      await configureCompactSqlite(path: path, query: database.rawQuery, execute: database.execute);
     }
   }, onUpgrade: (database, from, _) async {
     if (from < 2) await database.execute('ALTER TABLE profile ADD COLUMN bound INTEGER NOT NULL DEFAULT 0');
     if (from < 3) await _addOwners(database);
+    if (from < 4) await _compressMessages(database);
+  }, onOpen: (database) async {
+    if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
+      await reclaimCompactSqlite(path: path, query: database.rawQuery, execute: database.execute);
+    }
   }, onCreate: (database, _) async {
     await database.execute('CREATE TABLE profile (id INTEGER PRIMARY KEY CHECK(id=1), nickname TEXT NOT NULL, registered INTEGER NOT NULL, bound INTEGER NOT NULL DEFAULT 0)');
     await database.execute(
@@ -157,6 +162,24 @@ class SocialStore {
   static Future<void> _addOwners(Database database) async {
     await database.execute('ALTER TABLE friend ADD COLUMN owner TEXT');
     await database.execute('CREATE TABLE owner_choice (account_id TEXT PRIMARY KEY, merged INTEGER NOT NULL)');
+  }
+
+  static Future<void> _compressMessages(Database database) async {
+    while (true) {
+      final rows = await database.rawQuery("SELECT id, body FROM message WHERE typeof(body) = 'text' AND length(body) >= $compactTextMinBytes LIMIT 200");
+      if (rows.isEmpty) break;
+      final batch = database.batch();
+      var changed = false;
+      for (final row in rows) {
+        final packed = encodeCompactText(row['body'] as String);
+        if (packed is! String) {
+          batch.update('message', {'body': packed}, where: 'id = ?', whereArgs: [row['id']]);
+          changed = true;
+        }
+      }
+      if (!changed) break;
+      await batch.commit(noResult: true);
+    }
   }
 
   Future<void> close() => _database.close();
@@ -254,7 +277,7 @@ class SocialStore {
           'friend_id': friendId,
           'outgoing': outgoing ? 1 : 0,
           'state': state.name,
-          'body': jsonEncode(card is UnknownShare ? {'type': card.type, 'version': card.version, 'body': const <String, Object?>{}} : encodeShareCard(card)),
+          'body': encodeCompactText(jsonEncode(card is UnknownShare ? {'type': card.type, 'version': card.version, 'body': const <String, Object?>{}} : encodeShareCard(card))),
           'create_time': now,
         }, conflictAlgorithm: ConflictAlgorithm.ignore);
         if (inserted == 0) return false;

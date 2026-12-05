@@ -70,7 +70,12 @@ class RelayEduDistribution implements EduDistributionSource {
           return (copy: null, etag: etag);
         }
         if (response.statusCode != 200) {
-          throw EduPluginInvalid('catalog', '目录服务器返回 ${response.statusCode}');
+          failure = EduPluginInvalid(
+            'catalog',
+            '目录服务器返回 ${response.statusCode}',
+          );
+          campusLog('[EduPlugins] action=refresh status=${response.statusCode}');
+          continue;
         }
         return (
           copy: await verify(response.bodyBytes),

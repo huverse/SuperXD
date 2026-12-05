@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/compact_storage.dart';
 import 'package:superxd/domain/edu_plugin.dart';
 
 class FileEduDistribution implements EduDistributionStorage {
@@ -15,11 +16,15 @@ class FileEduDistribution implements EduDistributionStorage {
 
   String _key(String id) => sha256.convert(utf8.encode(id)).toString();
   File _file(String name) => File('${directory.path}/$name.json');
-  Future<void> _write(File file, Object? value) async {
+  Future<void> _write(File file, Object? value, {bool compress = false}) async {
     await directory.create(recursive: true);
     final tmp = File('${file.path}.tmp');
     try {
-      await tmp.writeAsString(jsonEncode(value), flush: true);
+      final raw = utf8.encode(jsonEncode(value));
+      await tmp.writeAsBytes(
+        compress ? encodeCompactFileBytes(raw) : raw,
+        flush: true,
+      );
       await tmp.rename(file.path);
     } finally {
       if (await tmp.exists()) await tmp.delete();
@@ -31,7 +36,11 @@ class FileEduDistribution implements EduDistributionStorage {
     if (await file.length() > limit) {
       throw const FormatException('file too large');
     }
-    return jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+    final bytes = decodeCompactFileBytes(
+      await file.readAsBytes(),
+      maxExpandedBytes: limit,
+    );
+    return jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
   }
 
   @override
@@ -55,11 +64,15 @@ class FileEduDistribution implements EduDistributionStorage {
 
   @override
   Future<void> saveCatalog(EduCachedCatalog catalog) =>
-      _write(_file('catalog'), {
-        'bytes': catalog.bytes == null ? null : base64Encode(catalog.bytes!),
-        'etag': catalog.etag,
-        'checkedAt': catalog.checkedAt?.toUtc().toIso8601String(),
-      });
+      _write(
+        _file('catalog'),
+        {
+          'bytes': catalog.bytes == null ? null : base64Encode(catalog.bytes!),
+          'etag': catalog.etag,
+          'checkedAt': catalog.checkedAt?.toUtc().toIso8601String(),
+        },
+        compress: true,
+      );
   @override
   Future<List<EduSignedVersions>> versions(EduPluginReader read) async {
     final records = <EduSignedVersions>[];

@@ -23,8 +23,10 @@ class EduDistribution {
   EduCatalog? get catalog => _copy?.catalog;
   String? _etag;
   DateTime? lastRefresh;
+  DateTime? _retryAfter;
   String? refreshError;
   bool refreshing = false;
+  static const failureCooldown = Duration(minutes: 15);
   final retained = <String, EduCatalogSchool>{};
   Future<void> retain(EduCatalogSchool school) async {
     await storage.retainSchool(school);
@@ -94,9 +96,10 @@ class EduDistribution {
   }
 
   Future<void> refresh({bool fromPage = false}) async {
-    final now = _now().toUtc(), last = lastRefresh;
+    final now = _now().toUtc(), last = lastRefresh, retry = _retryAfter;
     if (refreshing ||
         !canRefresh() ||
+        (!fromPage && retry != null && now.isBefore(retry)) ||
         last != null &&
             (fromPage
                 ? now.difference(last) <= const Duration(hours: 1)
@@ -134,6 +137,7 @@ class EduDistribution {
         _copy = next;
         _etag = result.etag;
         lastRefresh = now;
+        _retryAfter = null;
         _candidates.removeWhere(
           (id, notice) => catalog?.current[id]?.sha256 != notice.digest,
         );
@@ -147,7 +151,15 @@ class EduDistribution {
         }
       }
     } catch (error, stack) {
-      refreshError = _owner._error('refresh', error, stack).error;
+      _retryAfter = now.add(failureCooldown);
+      if (error is EduPluginInvalid &&
+          error.field == 'catalog' &&
+          error.message.startsWith('目录服务器返回 ')) {
+        campusLog('[EduPlugins] action=refresh state=unavailable detail=${error.message}');
+        refreshError = error.message;
+      } else {
+        refreshError = _owner._error('refresh', error, stack).error;
+      }
     } finally {
       refreshing = false;
       _notify();

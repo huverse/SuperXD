@@ -182,13 +182,18 @@ jobs:
           fi
           git diff --name-only "$BASE"...HEAD > changed.txt
           ios=false
-          if grep -qE '^(ios/|packages/superxd_qjs/|pubspec\.(yaml|lock)$|\.github/workflows/ci\.yml$|lib/(main|app_[a-z_]+)\.dart$|lib/device/)' changed.txt; then
+          if grep -qE '^(ios/|packages/superxd_qjs/|pubspec\.(yaml|lock)$|\.github/workflows/ci\.yml$|lib/(main|app_[a-z_]+)\.dart$|lib/device/|lib/theme/native_glass\.dart$)' changed.txt; then
             ios=true
           else
             while IFS= read -r file; do
               case "$file" in
                 lib/*.dart)
-                  if [ -f "$file" ] && grep -qE 'MethodChannel|EventChannel|BasicMessageChannel|Platform\.isIOS|TargetPlatform\.iOS|UiKitView' "$file"; then
+                  if [ -f "$file" ]; then
+                    if grep -qE 'MethodChannel|EventChannel|BasicMessageChannel|Platform\.isIOS|TargetPlatform\.iOS|UiKitView|\bcampusIos\b|\bcampusSystemTabBar\b' "$file"; then
+                      ios=true
+                      break
+                    fi
+                  elif git show "$BASE:$file" 2>/dev/null | grep -qE 'MethodChannel|EventChannel|BasicMessageChannel|Platform\.isIOS|TargetPlatform\.iOS|UiKitView|\bcampusIos\b|\bcampusSystemTabBar\b'; then
                     ios=true
                     break
                   fi
@@ -239,7 +244,7 @@ jobs:
           set -euo pipefail
           mkdir -p build/ios-dsym
           find build/ios -maxdepth 3 -name '*.dSYM' -print0 | xargs -0 -I{} cp -R {} build/ios-dsym/
-          if [ -z "$(ls build/ios-dsym)" ]; then echo "::warning::没找到 dSYM"; exit 0; fi
+          if [ -z "$(ls build/ios-dsym)" ]; then echo "::error::Release 构建没找到 dSYM"; exit 1; fi
           cd build/ios-dsym && zip -qry ../ios-ipa/SuperXD-alpha-dSYMs.zip .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

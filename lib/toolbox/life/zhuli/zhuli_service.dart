@@ -98,16 +98,19 @@ class ZhuliService implements ToolboxService {
     }
   });
 
-  // 未使用的券加起来还剩多少（首页「券余额」）：一页 20 张，最多翻 5 页。
+  // 未使用的券加起来还剩多少（首页「券余额」）：一页 20 张，按服务端返回的真实总数翻完（安全上限 50 页即 1000 张），张数如实按服务端 total 返回。
+  static const maxCouponPages = 50;
+
   Future<({int balance, int count})> couponBalance(ZhuliSession session) async {
-    var balance = 0, count = 0;
-    for (var page = 0; page < 5; page++) {
+    var balance = 0, count = 0, reportedTotal = 0;
+    for (var page = 0; page < maxCouponPages; page++) {
       final result = await client.coupons(session, ZhuliCouponTab.unused, page: page);
+      reportedTotal = result.total;
       balance += result.coupons.fold(0, (sum, coupon) => sum + coupon.balance);
       count += result.coupons.length;
       if (result.coupons.length < ZhuliClient.couponPage || count >= result.total) break;
     }
-    return (balance: balance, count: count);
+    return (balance: balance, count: reportedTotal > count ? reportedTotal : count);
   }
 
   @override

@@ -78,10 +78,9 @@ class CinemaService implements ToolboxService {
   static const passId = 'toolbox.cinema';
   // 两次拉规则包至少隔这么久（同灰度配置）。
   static const refreshGap = Duration(hours: 1);
-  // 同时搜几个源、每个源最多取几条。各源是不同域名，一次全发（11-21 由 6 调到 16，现有 14 个源）：只有 6 路时，挂着的源要占名额到接口超时，
-  // 其余的源排在后面等（DeepSeek 实测 10 个源 6 路 3.10 秒、10 路 1.82 秒）。
+  // 同时搜几个源。各源是不同域名，一次全发（11-21 由 6 调到 16，现有 14 个源）：只有 6 路时，挂着的源要占名额到接口超时，
+  // 其余的源排在后面等（DeepSeek 实测 10 个源 6 路 3.10 秒、10 路 1.82 秒）；单源已返回的条目全数合入，不截断。
   static const searchConcurrency = 16;
-  static const hitsPerSource = 20;
   // [人工决策-2026-11-20 15:38:08] 边搜边显示、连续失败就暂停（用户选定，同 Kazumi、TVBox 类做法）：哪个源先回来先合进结果；
   // 同一个源连续失败 pauseAfter 次就暂停 pauseFor 不再去请求，列在「暂不可用」里，点重试（resume）立即恢复。暂停只记在内存（本次运行），不上传。
   // [人工决策-2026-11-21 10:46:00] 暂停由 30 分钟缩短到 2 分钟（DeepSeek 建议，用户选定；没选 5 分钟、保持 30 分钟）：搜索一次全发后坏源不再拖慢别的源，
@@ -261,7 +260,7 @@ class CinemaService implements ToolboxService {
         _strikes.remove(rule.id);
         _failedAt.remove(rule.id);
         if (hits.isNotEmpty) firstMs ??= watch.elapsedMilliseconds;
-        for (final hit in hits.take(hitsPerSource)) {
+        for (final hit in hits) {
           // 搜索回复自带的剧集挂在这条片源上（见 CinemaSourceRef.carried），点开不再请求详情；一次搜索最多带 carriedEpisodeLimit 集，超出的点开再取。
           // 取到的时刻用这份结果真正取到的时候（最近的搜索结果里拿的就是当时），地址可能带签名、按它算有效期。
           final roads = hit.roads;
@@ -329,10 +328,10 @@ class CinemaService implements ToolboxService {
       note(hits.isEmpty ? 'empty' : 'ok', hits: hits);
       return _Arrival(rule, hits, null, at);
     } on CinemaHttpException catch (error) {
-      note(error.challenge ? 'failed_challenge' : error.status == null ? 'failed_${_failureKind(error.message)}' : 'failed_http_${error.status}', stage: error.stage);
+      note(error.challenge ? 'failed_challenge' : error.status == null ? 'failed_${_httpFailureKind(error.kind)}' : 'failed_http_${error.status}', stage: error.stage);
       return _Arrival(rule, null, CinemaFailure(ruleId: rule.id, name: rule.name, message: '${rule.name}${error.message}', kind: _failureGroup(error)), null);
     } on CinemaRuleException catch (error) {
-      note('failed_${_failureKind(error.message)}');
+      note('failed_${_ruleFailureKind(error.kind)}');
       return _Arrival(rule, null, CinemaFailure(ruleId: rule.id, name: rule.name, message: '${rule.name}：${error.message}'), null);
     } on http.RequestAbortedException {
       note('cancelled');
@@ -360,19 +359,23 @@ class CinemaService implements ToolboxService {
   // 页面上分的组（CinemaFailureKind）：片源拒绝的、连接失败或超时的，其余（别的状态码、回复太大、地址不对、转发不可用）算出错。
   static CinemaFailureKind _failureGroup(CinemaHttpException error) => error.refused
       ? CinemaFailureKind.refused
-      : error.status == null && (error.message == '超时' || error.message == '连不上')
+      : error.status == null && (error.kind == CinemaHttpErrorKind.timeout || error.kind == CinemaHttpErrorKind.unreachable)
       ? CinemaFailureKind.unreachable
       : CinemaFailureKind.broken;
 
   // 失败原因的分类（日志用，页面按 _failureGroup 分组只写源名）。
-  static String _failureKind(String message) => switch (message) {
-    '超时' => 'timeout',
-    '连不上' => 'unreachable',
-    '回复太大' => 'too_large',
-    '回复里没有结果列表' => 'no_list',
-    '结果列表格式不对' => 'bad_list',
-    '返回的不是 JSON' => 'not_json',
-    _ => 'other',
+  static String _httpFailureKind(CinemaHttpErrorKind kind) => switch (kind) {
+    CinemaHttpErrorKind.timeout => 'timeout',
+    CinemaHttpErrorKind.unreachable => 'unreachable',
+    CinemaHttpErrorKind.tooLarge => 'too_large',
+    CinemaHttpErrorKind.badAddress || CinemaHttpErrorKind.tooManyRedirects || CinemaHttpErrorKind.httpStatus || CinemaHttpErrorKind.other => 'other',
+  };
+
+  static String _ruleFailureKind(CinemaRuleErrorKind kind) => switch (kind) {
+    CinemaRuleErrorKind.noList => 'no_list',
+    CinemaRuleErrorKind.badList => 'bad_list',
+    CinemaRuleErrorKind.notJson => 'not_json',
+    CinemaRuleErrorKind.other => 'other',
   };
 
   // [人工决策-2026-11-21 11:59:29] 播放页「找其他片源」（用户选「点了才搜」，同 TVBox、Kazumi 的换源；没选续播时后台自动补搜）：
