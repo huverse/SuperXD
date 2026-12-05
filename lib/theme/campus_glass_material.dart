@@ -67,6 +67,7 @@ liquid.LiquidGlassSettings campusGlassSettings(
           // 满档浅色浮层的雾化会透出弹窗遮罩而发灰，提亮比其他档多一些，接近 iOS 浅色弹窗的亮白；只会提高深色文字的对比度。
           whitenStrength: whiten > 0 ? .8 : 0,
           whitenGated: false,
+          shadowElevation: navigation && floating ? 1 : 0,
           shadow: shadow,
           platformViewFallbackColor: palette.glassFallback,
         );

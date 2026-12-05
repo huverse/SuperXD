@@ -95,4 +95,45 @@ void main() {
     await reduced.up();await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+
+  // [人工决策-2026-12-05 14:02:06] 普通快按切栏只滑胶囊与图标形变，不挂载折射玻璃透镜；按住不拖直接松手也能回落。
+  testWidgets('满档快按切栏不挂载玻璃透镜，按住升起后不拖松手照样落回', (tester) async {
+    campusGlassReady.value = true;
+    addTearDown(() => campusGlassReady.value = false);
+    var selected = 0;
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: CampusGlassScope(
+        mode: CampusGlassMode.full,
+        capped: false,
+        child: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) => Align(
+              alignment: Alignment.bottomCenter,
+              child: DragNavigationBar(selected: selected, onSelected: (index) => setState(() => selected = index)),
+            ),
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final lens = find.byType(liquid.AnimatedGlassIndicator);
+    await tester.tap(find.text('服务'));
+    await tester.pump();
+    expect(selected, 1);
+    expect(lens, findsNothing);
+    await tester.pump(const Duration(milliseconds: 90));
+    expect(lens, findsNothing);
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(_capsule).dx, closeTo(tester.getCenter(find.text('服务')).dx, .1));
+
+    final hold = await tester.startGesture(tester.getCenter(find.text('服务')));
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.pump(const Duration(milliseconds: 40));
+    expect(lens, findsOneWidget);
+    await hold.up();
+    await tester.pumpAndSettle();
+    expect(lens, findsNothing);
+    expect(tester.widget<Opacity>(find.ancestor(of: _capsule, matching: find.byType(Opacity)).first).opacity, 1);
+  });
 }

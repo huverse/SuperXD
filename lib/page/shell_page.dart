@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
@@ -183,8 +185,11 @@ class DragNavigationBar extends StatefulWidget {
 }
 
 // [人工决策-2026-09-27 16:30:11] 栏内起拖后即使离栏仍跟随横坐标；正常松手吸附最近模块且只提交一次，系统取消/后台不提交。
+// [人工决策-2026-12-05 14:02:06] 补充上一条：普通快按切栏只让选中胶囊按弹簧滑过去并驱动图标形变，不挂载折射玻璃透镜（省去快按时的
+// 着色器挂载与整屏背景采样重算，避免和分支切页抢首帧）；按住满 _lensHoldDelay 或起拖时才升起折射透镜，松手无论有没有切栏都可靠回落。
 class _DragNavigationBarState extends State<DragNavigationBar>
     with TickerProviderStateMixin, WidgetsBindingObserver {
+  static const _lensHoldDelay = Duration(milliseconds: 70);
   static const labels = ['今天', '服务', '消息', '我的'];
   int _badge(int index) => index < widget.badges.length ? widget.badges[index] : 0;
   bool _dot(int index) => _badge(index) == 0 && index < widget.dots.length && widget.dots[index];
@@ -215,6 +220,7 @@ class _DragNavigationBarState extends State<DragNavigationBar>
   );
   int? _pointer;
   bool _dragging = false;
+  Timer? _holdTimer;
   bool _rtl = false;
   bool _initialized = false;
   Offset? _lastGlobal;
@@ -250,6 +256,8 @@ class _DragNavigationBarState extends State<DragNavigationBar>
   }
 
   void _cancel() {
+    _holdTimer?.cancel();
+    _holdTimer = null;
     _pointer = null;
     _dragging = false;
     _lastGlobal = null;
@@ -257,6 +265,8 @@ class _DragNavigationBarState extends State<DragNavigationBar>
   }
 
   void _rest() {
+    _holdTimer?.cancel();
+    _holdTimer = null;
     _pointer = null;
     _dragging = false;
     _velocity = 0;
@@ -294,6 +304,8 @@ class _DragNavigationBarState extends State<DragNavigationBar>
   void didUpdateWidget(DragNavigationBar oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.selected != widget.selected) {
+      _holdTimer?.cancel();
+      _holdTimer = null;
       _pointer = null;
       _dragging = false;
       _lastGlobal = null;
@@ -308,6 +320,7 @@ class _DragNavigationBarState extends State<DragNavigationBar>
 
   @override
   void dispose() {
+    _holdTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _position.dispose();
     _lift.dispose();
@@ -392,7 +405,12 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                 _lastMove = event.timeStamp;
                 _velocity = 0;
                 _position.stop();
-                _lift.forward();
+                _holdTimer?.cancel();
+                if (!MediaQuery.disableAnimationsOf(context)) {
+                  _holdTimer = Timer(_lensHoldDelay, () {
+                    if (mounted && _pointer == event.pointer) _lift.forward();
+                  });
+                }
               },
               onPointerMove: (event) {
                 if (event.pointer != _pointer) return;
@@ -408,12 +426,18 @@ class _DragNavigationBarState extends State<DragNavigationBar>
               },
               onPointerUp: (event) {
                 if (event.pointer != _pointer) return;
+                _holdTimer?.cancel();
+                _holdTimer = null;
                 final dragging = _dragging;
                 final slot = _slotAt(event.position);
                 _pointer = null;
                 _dragging = false;
                 _lastGlobal = null;
-                if (dragging) _commit(_indexAt(slot));
+                if (dragging) {
+                  _commit(_indexAt(slot));
+                } else if (_lift.value > 0 || _lift.isAnimating) {
+                  _settle(widget.selected);
+                }
               },
               onPointerCancel: (event) {
                 if (event.pointer == _pointer) _cancel();
@@ -423,7 +447,13 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                 behavior: HitTestBehavior.opaque,
                 onPanStart: (_) {
                   if (_pointer == null) return;
+                  _holdTimer?.cancel();
+                  _holdTimer = null;
                   _dragging = true;
+                  if (!MediaQuery.disableAnimationsOf(context)) {
+                    if (_lift.value < .02) _lift.value = .02;
+                    _lift.forward();
+                  }
                   _position.value = _slotAt(_lastGlobal!);
                 },
                 onPanUpdate: (_) {},

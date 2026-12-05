@@ -308,6 +308,15 @@ class _CampusMorphIconState extends State<CampusMorphIcon>
     value: widget.selected ? 1 : 0,
   );
   bool _allowed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addStatusListener((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
   void _update({bool animate = false}) {
     final target = widget.selected ? 1.0 : 0.0;
     if (!_allowed || !animate) {
@@ -341,9 +350,11 @@ class _CampusMorphIconState extends State<CampusMorphIcon>
   }
 
   // [人工决策-2026-09-25 14:45:43] 图标仅随真实选中/展开状态形变；260ms无弹跳，减少动画或不可见时直接显示目标态。
+  // 静止时一律画轻量字体图标 CampusIcon，只在 260ms 形变进行中才挂 MorphIcon（字形已在开屏期预热），
+  // 避免推入退出二级页切换路由焦点时把底栏四个 MorphIcon 反复卸载重建。
   @override
   Widget build(BuildContext context) => RepaintBoundary(
-    child: !_allowed
+    child: !_allowed || !_controller.isAnimating
         ? CampusIcon(
             widget.selected ? widget.to : widget.from,
             size: widget.size,

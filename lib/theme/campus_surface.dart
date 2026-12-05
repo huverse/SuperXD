@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 
 import 'package:superxd/theme/campus_palette.dart';
-import 'package:superxd/theme/campus_background.dart';
 
 // 卡片底色：配色的 surface（选中时 surfaceSelected），平时 91% 不透明、透出一点背景，高对比度或读屏导航时完全不透明；
 // solid 另要求不透明（如输入框聚焦时微亮）。卡片、搜索框与快递登录的胶囊框共用这一条（以前三处各写一遍）。
@@ -12,6 +11,8 @@ Color campusSurfaceFill(BuildContext context, {bool selected = false, bool solid
   return (selected ? Color.alphaBlend(palette.selectedFill, palette.surface) : palette.surface).withValues(alpha: opaque ? 1 : .91);
 }
 
+// [人工决策-2026-12-05 14:02:06] 普通内容卡片去掉不可见的 1.6% 颗粒纹理（FrostTexture，同下方 CampusSliverCard）与默认抗锯齿裁剪：
+// 每张卡少一层 RepaintBoundary 图层纹理、一个 drawRawPoints 批次和一次圆角裁剪（圆角背景与描边由 Material 的 shape 直接画，按压水波纹由 InkWell 的 borderRadius 裁）。
 class CampusSurface extends StatelessWidget {
   const CampusSurface({
     super.key,
@@ -22,6 +23,7 @@ class CampusSurface extends StatelessWidget {
     this.onTap,
     this.onLongPress,
     this.margin = EdgeInsets.zero,
+    this.clipBehavior = Clip.none,
   });
   final Widget child;
   final EdgeInsetsGeometry padding;
@@ -31,20 +33,16 @@ class CampusSurface extends StatelessWidget {
   // 长按（带系统的长按反馈：安卓震动，同 InkWell）。
   final VoidCallback? onLongPress;
   final EdgeInsetsGeometry margin;
+  final Clip clipBehavior;
   @override
   Widget build(BuildContext context) {
-    final content = Stack(
-      children: [
-        Positioned.fill(child: FrostTexture(radius: radius)),
-        Padding(padding: padding, child: child),
-      ],
-    );
+    final content = Padding(padding: padding, child: child);
     return Padding(
       padding: margin,
       child: Material(
         color: campusSurfaceFill(context, selected: selected),
         elevation: 0,
-        clipBehavior: Clip.antiAlias,
+        clipBehavior: clipBehavior,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(radius),
           // 选中：激活色实线描边（画在里沿，卡片尺寸不变）。
