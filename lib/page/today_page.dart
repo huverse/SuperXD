@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' as liquid;
 
 import 'package:superxd/domain/period_spans.dart';
 import 'package:superxd/domain/week.dart';
@@ -37,6 +38,7 @@ import 'package:superxd/page/sync_merge_page.dart';
 import 'package:superxd/page/sync_selection_dialog.dart';
 import 'package:superxd/page/term_start_dialog.dart';
 import 'package:superxd/theme/glass_panel.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/gateway_code.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
@@ -630,40 +632,62 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
   }
 
   Widget _layout(BuildContext context, Widget date, Widget body, bool previewing) {
-    return Column(children: [
-      CampusTopBar(child: SizedBox(
-        height: _topBarHeight(context),
-        child: Padding(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4), child: Builder(builder: (context) {
-          final drawer = CampusSideDrawer.maybeOf(context);
-          // [人工决策-2026-11-23 18:29:13] 顶栏两侧玻璃圆钮、日期居中（用户 11-23 选定，同 Claude、Google 日历）：左边拉出侧栏（见 side_drawer.dart），右边同步；
-          // 去掉「今天」大字（底栏已写着今天，看别的日子时日期下面写明天、几天前）。没选两行大标题、把按钮插在「今天」前面。没有侧栏时左边空出同宽，日期仍居中。
-          return Row(children: [
-            if (drawer != null) CampusGlassCircleButton(label: '侧栏', size: 44, onPressed: drawer.open, icon: const CampusMenuGlyph()) else const SizedBox(width: 44),
-            const SizedBox(width: 8),
-            Expanded(child: date),
-            const SizedBox(width: 8),
-            CampusGlassCircleButton(label: _syncing ? '同步中' : '同步', size: 44, onPressed: _syncing || _choosing ? null : _chooseSync, icon: const CampusIcon(CampusIcons.sync, size: 20)),
-          ]);
-        })),
-      )),
-      if (_syncing) CampusLoading(label: _syncProgress.label, inline: true, network: true, animating: !_syncProgress.waitingForInput),
-      // [人工决策-2026-09-27 17:28:58] 切日只保留页面直接交接，不再叠胶囊让位与回位动画；状态胶囊、归位按钮保持。
-      Expanded(child: Stack(fit: StackFit.expand, children: [
-        Positioned.fill(child: body),
-        // [人工决策-2026-10-05 23:16:48] 回今天改为底栏上方居中的玻璃胶囊“今天”，取代右下圆形上箭头（用户选定，同 X、Telegram 的“回到最新”）：
-        // 左右对称；箭头指向今天所在方向（看之后的日子朝上、之前的日子朝下，与上下滑切日一致）；出现时自下浮起并显形；顶栏日期下注明相对天数。
-        // 胶囊贴着底栏上沿（可见间隙约 18dp，同 Telegram“回到最新”），少压内容、拇指也更近。
-        // 显示时是提示条的锚点：提示条停在胶囊上方，不盖住它。
-        Positioned(left: 0, right: 0, bottom: MediaQuery.paddingOf(context).bottom, child: Center(child: CampusToastAnchor(enabled: _day != _today || previewing, child: _TodayReturn(
-          visible: _day != _today || previewing,
-          upward: _day.compareTo(_today) >= 0,
-          onPressed: () {
-            HapticFeedback.selectionClick();
-            _selectDay(_campusDay(), recenter: true);
-          },
-        )))),
-      ])),
-    ]);
+    final topHeight = _topBarHeight(context);
+    final topBar = CampusTopBar(child: SizedBox(
+      height: topHeight,
+      child: Padding(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4), child: Builder(builder: (context) {
+        final drawer = CampusSideDrawer.maybeOf(context);
+        // [人工决策-2026-11-23 18:29:13] 顶栏两侧玻璃圆钮、日期居中（用户 11-23 选定，同 Claude、Google 日历）：左边拉出侧栏（见 side_drawer.dart），右边同步；
+        // 去掉「今天」大字（底栏已写着今天，看别的日子时日期下面写明天、几天前）。没选两行大标题、把按钮插在「今天」前面。没有侧栏时左边空出同宽，日期仍居中。
+        return Row(children: [
+          if (drawer != null) CampusGlassCircleButton(label: '侧栏', size: 44, onPressed: drawer.open, icon: const CampusMenuGlyph()) else const SizedBox(width: 44),
+          const SizedBox(width: 8),
+          Expanded(child: date),
+          const SizedBox(width: 8),
+          CampusGlassCircleButton(label: _syncing ? '同步中' : '同步', size: 44, onPressed: _syncing || _choosing ? null : _chooseSync, icon: const CampusIcon(CampusIcons.sync, size: 20)),
+        ]);
+      })),
+    ));
+    // [人工决策-2026-10-05 23:16:48] 回今天改为底栏上方居中的玻璃胶囊“今天”，取代右下圆形上箭头（用户选定，同 X、Telegram 的“回到最新”）：
+    // 左右对称；箭头指向今天所在方向（看之后的日子朝上、之前的日子朝下，与上下滑切日一致）；出现时自下浮起并显形；顶栏日期下注明相对天数。
+    // 胶囊贴着底栏上沿（可见间隙约 18dp，同 Telegram“回到最新”），少压内容、拇指也更近。
+    // 显示时是提示条的锚点：提示条停在胶囊上方，不盖住它。
+    final returnCapsule = Positioned(left: 0, right: 0, bottom: MediaQuery.paddingOf(context).bottom, child: Center(child: CampusToastAnchor(enabled: _day != _today || previewing, child: _TodayReturn(
+      visible: _day != _today || previewing,
+      upward: _day.compareTo(_today) >= 0,
+      onPressed: () {
+        HapticFeedback.selectionClick();
+        _selectDay(_campusDay(), recenter: true);
+      },
+    ))));
+    if (campusIos) {
+      return Column(children: [
+        topBar,
+        if (_syncing) CampusLoading(label: _syncProgress.label, inline: true, network: true, animating: !_syncProgress.waitingForInput),
+        // [人工决策-2026-09-27 17:28:58] 切日只保留页面直接交接，不再叠胶囊让位与回位动画；状态胶囊、归位按钮保持。
+        Expanded(child: Stack(fit: StackFit.expand, children: [
+          Positioned.fill(child: body),
+          returnCapsule,
+        ])),
+      ]);
+    }
+    // 单页内将滚动内容放在提升槽下、顶栏双圆钮与「回今天」胶囊共放 overlay（不跨底栏 Offstage 分支栈），三块玻璃共享 2 次整屏背景拷贝。
+    return liquid.GlassBackdropGroup.hoisted(
+      backdrop: Column(children: [
+        SafeArea(bottom: false, child: SizedBox(height: topHeight)),
+        if (_syncing) CampusLoading(label: _syncProgress.label, inline: true, network: true, animating: !_syncProgress.waitingForInput),
+        Expanded(child: body),
+      ]),
+      overlay: Positioned.fill(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Positioned(top: 0, left: 0, right: 0, child: topBar),
+            returnCapsule,
+          ],
+        ),
+      ),
+    );
   }
 
   @override

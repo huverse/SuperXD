@@ -303,7 +303,7 @@ void main() {
     await gesture.up();
     await tester.pump();
     expect(settings.wallpaperFade, previewed);
-    // 玻璃滑杆的读屏增减没有松手回调：停手后补存。
+    // 玻璃滑杆（liquid_glass_widgets 1.25.2+）读屏增减对齐系统 Slider，同步触发 onChangeEnd 立即落库。
     campusGlassReady.value = true;
     addTearDown(() => campusGlassReady.value = false);
     final handle = tester.ensureSemantics();
@@ -312,8 +312,6 @@ void main() {
     expect(find.byType(liquid.GlassSlider), findsNWidgets(3));
     tester.semantics.increase(find.semantics.byPredicate((node) => node.label == '模糊' && node.getSemanticsData().hasAction(SemanticsAction.increase)));
     await tester.pump();
-    expect(settings.wallpaperBlur, DisplaySettings.defaultWallpaperBlur);
-    await tester.pump(const Duration(milliseconds: 400));
     expect(settings.wallpaperBlur, greaterThan(DisplaySettings.defaultWallpaperBlur));
     handle.dispose();
     await tester.pumpAndSettle();
