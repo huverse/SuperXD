@@ -58,7 +58,8 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   bool get isOpen => _open.value > 0 || _open.isAnimating;
 
   void _syncInteraction() {
-    final active = _open.isAnimating || _expand.isAnimating || (_open.value > 0 && _open.value < 1);
+    // 侧栏只要露出来（含完全拉开浏览上下滑动期间），底层全屏云雾就停在当前相位，避免右侧被遮暗的原页面每 50ms 触发玻璃重采样抢占侧栏滚动帧预算。
+    final active = _open.isAnimating || _expand.isAnimating || _open.value > 0;
     if (active) {
       _releaseInteraction ??= campusInteractionActive.acquire();
     } else {
@@ -190,8 +191,8 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
             final width = lerpDouble(_base, _full, _expand.value)!;
             final shown = _open.value * width;
             final closed = _open.value == 0 && !_open.isAnimating;
-            // 快合上时（收尾的最后一点）压暗层就不再接点按：刚滑着合上、马上点左上角的按钮要能点到，不被几乎透明的压暗层吞掉。
-            final dimming = _open.value > .02;
+            // 快合上时（收尾的最后一点）压暗层就不再接点按，整屏展开时也忽略指针：刚滑着合上、马上点左上角的按钮要能点到，不被几乎透明的压暗层吞掉。
+            final dimming = _open.value > .02 && shown < _full - .5;
             final drawerLeft = -(1 - _open.value) * width * _parallax;
             return RawGestureDetector(
               gestures: {

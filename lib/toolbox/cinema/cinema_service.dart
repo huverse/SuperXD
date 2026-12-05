@@ -154,6 +154,7 @@ class CinemaService implements ToolboxService {
   }
 
   CinemaPackage? get package => _package;
+  List<CinemaHistory>? peekHistory() => store.peekHistory(_now());
 
   // 当前的规则包：本机没有或拉过超过 refreshGap 才去中转拉；拉不到照旧用本机的，本机也没有才报错；失败后 retryGap 内不再拉。
   // force 为真时不等间隔（页面上的「重试」）。本机有规则包时页面不必等它，见 cinema_page.dart 的 _initialize。

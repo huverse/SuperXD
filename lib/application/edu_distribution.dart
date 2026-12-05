@@ -154,8 +154,8 @@ class EduDistribution {
       _retryAfter = now.add(failureCooldown);
       if (error is EduPluginInvalid &&
           error.field == 'catalog' &&
-          error.message.startsWith('目录服务器返回 ')) {
-        campusLog('[EduPlugins] action=refresh state=unavailable detail=${error.message}');
+          error.reason.startsWith('目录服务器返回 ')) {
+        campusLog('[EduPlugins] action=refresh state=unavailable detail=${error.reason}');
         refreshError = error.message;
       } else {
         refreshError = _owner._error('refresh', error, stack).error;

@@ -38,6 +38,7 @@ import 'package:superxd/toolbox/toolbox_runtime.dart';
 // 推入应用账号页（与教务各管各的，没登录教务也能进）：游乐场的挑战、私信、账号页与节日动画后的抽奖提示共用；联网偏好与删除游乐场与积分也在这页。
 // 只在配了中转（有应用账号）时调。开发者的话与节日红包也在这页（人工决策见 page/section_pages.dart 的 MinePage 11-19 那条）。
 void pushAppAccountPage(BuildContext context, AppServices services, {Future<bool> Function(Uint8List png)? saveRewardPicture}) => unawaited(Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(
+  name: 'AppAccountPage',
   builder: (context) => AppAccountPage(appAccounts: services.appAccounts!, diagnostics: services.diagnostics, network: services.network, leisure: services.leisure, notes: services.notes, festivals: services.festivals, saveRewardPicture: saveRewardPicture),
 )));
 
@@ -74,7 +75,7 @@ GoRouter buildRouter({required AppSession session, required AppServices services
   );
   // 今天页侧栏与搜索的入口目录（人工决策见 page/side_drawer.dart）：从学业、百宝箱（含子模块与快捷入口）、游乐场的登记与几个设置页汇总，
   // 显隐同路由门禁（解锁、灰度）；不放底栏四个根页（底栏就有）。有路由的 id 就是路径，没有的写固定名字，发出后不改。
-  void push(BuildContext context, Widget page) => unawaited(Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(builder: (context) => page)));
+  void push(BuildContext context, String name, Widget page) => unawaited(Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(name: name, builder: (context) => page)));
   String sessionName() => switch (gateway.activeSession) {
     null => '',
     final account => account.name.isEmpty ? account.loginId : account.name,
@@ -92,10 +93,10 @@ GoRouter buildRouter({required AppSession session, required AppServices services
     QuickEntry(id: '/playground', title: '游乐场', icon: CampusIcons.playground, group: '游乐场', keywords: const ['游戏', '挑战', '积分'], open: (context) => context.push('/playground')),
     for (final game in playgroundCatalog)
       if (unlocks?.locked(playgroundUnlockId(game.id)) != true) QuickEntry(id: '/playground/${game.id}', title: game.name, icon: game.icon, group: '游乐场', open: (context) => context.push('/playground/${game.id}')),
-    QuickEntry(id: 'appearance', title: '界面', icon: CampusIcons.palette, group: '设置', keywords: const ['字号', '配色', '字体', '深色', '壁纸', '玻璃'], open: (context) => push(context, const AppearancePage())),
-    QuickEntry(id: 'account', title: '教务账号', icon: CampusIcons.account, group: '设置', keywords: const ['切换账号', '退出登录', '记住账号'], open: (context) => push(context, AccountPage(session: session, name: sessionName(), schools: schools))),
+    QuickEntry(id: 'appearance', title: '界面', icon: CampusIcons.palette, group: '设置', keywords: const ['字号', '配色', '字体', '深色', '壁纸', '玻璃'], open: (context) => push(context, 'AppearancePage', const AppearancePage())),
+    QuickEntry(id: 'account', title: '教务账号', icon: CampusIcons.account, group: '设置', keywords: const ['切换账号', '退出登录', '记住账号'], open: (context) => push(context, 'AccountPage', AccountPage(session: session, name: sessionName(), schools: schools))),
     if (openAccount != null) QuickEntry(id: 'app-account', title: '应用账号', icon: CampusIcons.mainAccount, group: '设置', keywords: const ['开发者的话', '红包', '联网', '恢复码'], open: openAccount),
-    QuickEntry(id: 'about', title: '关于', icon: CampusIcons.info, group: '设置', keywords: const ['检查更新', '版本', '隐私政策', '用户协议', '开屏画作'], open: (context) => push(context, AboutPage(updates: updates, health: health, developer: developer, logs: logs, paintings: paintings))),
+    QuickEntry(id: 'about', title: '关于', icon: CampusIcons.info, group: '设置', keywords: const ['检查更新', '版本', '隐私政策', '用户协议', '开屏画作'], open: (context) => push(context, 'AboutPage', AboutPage(updates: updates, health: health, developer: developer, logs: logs, paintings: paintings))),
   ];
   final quick = QuickCatalog(entries: quickEntries, defaults: _quickDefaults, changes: [?unlocks?.changes, ?features?.changes]);
   router = GoRouter(

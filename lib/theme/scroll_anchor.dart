@@ -104,7 +104,7 @@ class _AnchoredScrollPosition extends ScrollPositionWithSingleContext {
   }
 
   // 越界回弹和低速收尾阶段不开启视图级 IgnorePointer：滚到页底立刻点选项（如界面页末尾的玻璃效果分段控件）第一下就命中；
-  // 只有高速惯性飞滚时才先刹停列表、不误触滑过的行。
+  // 从页中高速飞滚冲入页底越界或减速到可看清目标（<=400px/s）时，也在同一帧即时解除视口屏蔽，绝不吞首按。
   @override
   void goBallistic(double velocity) {
     final simulation = physics.createBallisticSimulation(this, velocity);
@@ -112,7 +112,33 @@ class _AnchoredScrollPosition extends ScrollPositionWithSingleContext {
       goIdle();
       return;
     }
-    final ignore = (activity?.shouldIgnorePointer ?? false) && !outOfRange && velocity.abs() > 180;
-    beginActivity(BallisticScrollActivity(this, simulation, context.vsync, ignore));
+    final ignore = (activity?.shouldIgnorePointer ?? false) && !outOfRange && velocity.abs() > 400;
+    beginActivity(_InteractiveBallisticActivity(this, simulation, context.vsync, ignore));
+  }
+}
+
+class _InteractiveBallisticActivity extends BallisticScrollActivity {
+  _InteractiveBallisticActivity(
+    this._position,
+    Simulation simulation,
+    TickerProvider vsync,
+    bool shouldIgnorePointer,
+  ) : _ignoring = shouldIgnorePointer,
+      super(_position, simulation, vsync, shouldIgnorePointer);
+
+  final ScrollPositionWithSingleContext _position;
+  bool _ignoring;
+
+  @override
+  bool get shouldIgnorePointer => _ignoring;
+
+  @override
+  bool applyMoveTo(double value) {
+    final moved = super.applyMoveTo(value);
+    if (_ignoring && (_position.outOfRange || velocity.abs() <= 400)) {
+      _ignoring = false;
+      _position.context.setIgnorePointer(false);
+    }
+    return moved;
   }
 }

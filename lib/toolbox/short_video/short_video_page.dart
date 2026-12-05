@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
@@ -47,11 +50,41 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
   ShortVideoController? _controller;
   // 短视频的服务（解析、库与下载入口）由本工具自己打开，框架只给目录与公共能力。
   late ShortVideoService _service;
-  late Future<void> _ready = _initialize();
+  late Future<void> _ready;
   bool _prompting = false;
   int _inputVersion = 0;
   String? _message;
   List<Map<String, Object?>> _recent = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    final warmed = widget.runtime.isInitialized
+        ? widget.runtime.peekService<ShortVideoService>(ShortVideoService.serviceId)
+        : null;
+    if (warmed != null) {
+      _service = warmed;
+      final controller = ShortVideoController(warmed);
+      if (widget.initialSource case final source?
+          when warmed.coordinator.providers.containsKey(source)) {
+        controller.selected = source;
+        unawaited(warmed.store.setPreference('parse_source', source).catchError((Object error, StackTrace stack) {
+          campusLog('[ShortVideo] action=select errorType=${error.runtimeType}\n$stack');
+        }));
+      }
+      _controller = controller;
+      _recent = warmed.store.recentHistory;
+      _ready = SynchronousFuture<void>(null);
+      if (widget.autoParse && widget.initialInput.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_parse());
+        });
+      }
+    } else {
+      _ready = _initialize();
+    }
+  }
+
   // 失败交给页面上的「重试」，这里先带堆栈记一笔（FutureBuilder 只拿来显示）。
   Future<void> _initialize() async {
     try {
@@ -137,6 +170,7 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
       final again = await Navigator.push<Object?>(
         context,
         CampusPageRoute(
+          name: 'MediaResultPage',
           builder: (_) => MediaResultPage(
             runtime: widget.runtime,
             service: _service,
@@ -176,7 +210,7 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
   Future<void> _downloads() async {
     final task = await Navigator.push<ToolboxDownload>(
       context,
-      CampusPageRoute(builder: (_) => DownloadsPage(runtime: widget.runtime, toolId: ShortVideoService.serviceId, reopenLabel: '重新解析')),
+      CampusPageRoute(name: 'DownloadsPage', builder: (_) => DownloadsPage(runtime: widget.runtime, toolId: ShortVideoService.serviceId, reopenLabel: '重新解析')),
     );
     if (task != null && mounted) await _reopen(task);
   }
@@ -185,6 +219,7 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
     final row = await Navigator.push<Map<String, Object?>>(
       context,
       CampusPageRoute(
+        name: 'ParseHistoryPage',
         builder: (_) => ParseHistoryPage(
           store: _service.store,
           providers: _service.coordinator.providers,

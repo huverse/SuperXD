@@ -4,7 +4,6 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
-import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' as liquid;
 
 import 'package:superxd/domain/period_spans.dart';
 import 'package:superxd/domain/week.dart';
@@ -38,7 +37,6 @@ import 'package:superxd/page/sync_merge_page.dart';
 import 'package:superxd/page/sync_selection_dialog.dart';
 import 'package:superxd/page/term_start_dialog.dart';
 import 'package:superxd/theme/glass_panel.dart';
-import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/gateway_code.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
@@ -660,34 +658,15 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
         _selectDay(_campusDay(), recenter: true);
       },
     ))));
-    if (campusIos) {
-      return Column(children: [
-        topBar,
-        if (_syncing) CampusLoading(label: _syncProgress.label, inline: true, network: true, animating: !_syncProgress.waitingForInput),
-        // [人工决策-2026-09-27 17:28:58] 切日只保留页面直接交接，不再叠胶囊让位与回位动画；状态胶囊、归位按钮保持。
-        Expanded(child: Stack(fit: StackFit.expand, children: [
-          Positioned.fill(child: body),
-          returnCapsule,
-        ])),
-      ]);
-    }
-    // 单页内将滚动内容放在提升槽下、顶栏双圆钮与「回今天」胶囊共放 overlay（不跨底栏 Offstage 分支栈），三块玻璃共享 2 次整屏背景拷贝。
-    return liquid.GlassBackdropGroup.hoisted(
-      backdrop: Column(children: [
-        SafeArea(bottom: false, child: SizedBox(height: topHeight)),
-        if (_syncing) CampusLoading(label: _syncProgress.label, inline: true, network: true, animating: !_syncProgress.waitingForInput),
-        Expanded(child: body),
-      ]),
-      overlay: Positioned.fill(
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            Positioned(top: 0, left: 0, right: 0, child: topBar),
-            returnCapsule,
-          ],
-        ),
-      ),
-    );
+    return Column(children: [
+      topBar,
+      if (_syncing) CampusLoading(label: _syncProgress.label, inline: true, network: true, animating: !_syncProgress.waitingForInput),
+      // [人工决策-2026-09-27 17:28:58] 切日只保留页面直接交接，不再叠胶囊让位与回位动画；状态胶囊、归位按钮保持。
+      Expanded(child: Stack(fit: StackFit.expand, children: [
+        Positioned.fill(child: body),
+        returnCapsule,
+      ])),
+    ]);
   }
 
   @override

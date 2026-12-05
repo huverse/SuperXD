@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
@@ -50,7 +51,7 @@ class CinemaPage extends StatefulWidget {
 class _CinemaPageState extends State<CinemaPage> {
   late CinemaService _service;
   List<CinemaHistory> _history = const [];
-  late Future<void> _ready = _initialize();
+  late Future<void> _ready;
   String? _picked;
   final _busy = <String>{};
   StreamSubscription<void>? _passChanges;
@@ -67,6 +68,19 @@ class _CinemaPageState extends State<CinemaPage> {
   @override
   void initState() {
     super.initState();
+    final warmed = widget.runtime.isInitialized
+        ? widget.runtime.peekService<CinemaService>(CinemaService.serviceId)
+        : null;
+    final cachedHistory = warmed?.peekHistory();
+    if (warmed != null && warmed.package != null && cachedHistory != null) {
+      _service = warmed;
+      _history = cachedHistory;
+      _ready = SynchronousFuture<void>(null);
+      unawaited(widget.runtime.passes?.refresh().catchError((Object error, StackTrace stack) => campusLog('[Cinema] action=passes errorType=${error.runtimeType}\n$stack')));
+      unawaited(warmed.rules().then<void>((_) {}, onError: (Object error, StackTrace stack) => campusLog('[Cinema] action=rules_background errorType=${error.runtimeType}\n$stack')));
+    } else {
+      _ready = _initialize();
+    }
     _passChanges = widget.runtime.passes?.changes.listen((_) {
       if (mounted) setState(() {});
     });

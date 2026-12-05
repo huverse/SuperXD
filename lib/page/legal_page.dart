@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
@@ -566,14 +567,75 @@ Future<bool> showLegalUpdateNotice(BuildContext context) async => await showCamp
   ),
 ) == true;
 
-class LegalPage extends StatelessWidget {
+final class _LegalSectionData {
+  const _LegalSectionData(this.title, this.lines);
+  final String title;
+  final List<CampusProseLine> lines;
+}
+
+List<_LegalSectionData> _parseLegalSections(List<({String title, String body})> sections) => List<_LegalSectionData>.unmodifiable([
+  for (final section in sections) _LegalSectionData(section.title, CampusProse.parse(section.body)),
+]);
+
+final List<_LegalSectionData> _parsedTermsSections = _parseLegalSections(_termsSections);
+final List<_LegalSectionData> _parsedPrivacySections = _parseLegalSections(_privacySections);
+
+class LegalPage extends StatefulWidget {
   const LegalPage({super.key, required this.privacy});
   final bool privacy;
 
   @override
+  State<LegalPage> createState() => _LegalPageState();
+}
+
+class _LegalPageState extends State<LegalPage> {
+  ModalRoute<dynamic>? _route;
+  Animation<double>? _routeAnimation;
+  bool _transitionSettled = true;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of<dynamic>(context);
+    final animation = route?.animation;
+    if (route == _route && animation == _routeAnimation) return;
+    _routeAnimation?.removeStatusListener(_onRouteStatus);
+    _route = route;
+    _routeAnimation = animation;
+    // Navigator 推入新页第 0 帧先以 offstage=true 临时挂 kAlwaysCompleteAnimation 建树，次帧才切回真实进场动画；
+    // 非首屏根路由只要还在 offstage 或进场未完成就收紧预取，避免第 0 帧提前排版屏外长节。
+    final entering = route != null && !route.isFirst && (route.offstage || (animation != null && !animation.isCompleted));
+    _transitionSettled = !entering;
+    if (entering) animation?.addStatusListener(_onRouteStatus);
+  }
+
+  void _onRouteStatus(AnimationStatus status) {
+    final route = _route;
+    if (!_transitionSettled && route != null && !route.offstage && status == AnimationStatus.completed && mounted) {
+      setState(() => _transitionSettled = true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _routeAnimation?.removeStatusListener(_onRouteStatus);
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final sections = privacy ? _privacySections : _termsSections;
+    // [人工决策-2026-10-19 18:51:59] 正文按行排版：段内小标题半粗、行间留白、编号悬挂缩进，文字不变（用户从整段文字、
+    // 这一种与再分卡片三种实物中选定；分卡片后每行字数变少、折行更多）。
+    // 将各节正文在静态期预解析为 CampusProseLine，并关闭 ListView 默认的逐节 RepaintBoundary：避免附录一、附录三等超长节在触边那一帧
+    // 分配数十 MB 离屏大图（光栅飙至 67ms），由 Impeller 直接按视口裁剪绘制文字图元；滑入转场期间 cacheExtent 收至 0 只排首屏。
+    final sections = widget.privacy ? _parsedPrivacySections : _parsedTermsSections;
     final colors = CampusPalette.of(context);
+    final theme = Theme.of(context);
+    final titleStyle = theme.textTheme.titleMedium;
+    final proseBase = DefaultTextStyle.of(context).style.merge(
+      TextStyle(fontSize: 16, height: 1.6, color: colors.onSurface),
+    );
+    final proseStrong = proseBase.copyWith(fontWeight: FontWeight.w600);
     return CampusBackground(
       child: Scaffold(
         backgroundColor: Colors.transparent,
@@ -600,8 +662,8 @@ class LegalPage extends StatelessWidget {
                       const SizedBox(width: 4),
                       Expanded(
                         child: Text(
-                          privacy ? '隐私政策' : '用户协议',
-                          style: Theme.of(context).textTheme.titleLarge,
+                          widget.privacy ? '隐私政策' : '用户协议',
+                          style: theme.textTheme.titleLarge,
                         ),
                       ),
                     ],
@@ -616,37 +678,44 @@ class LegalPage extends StatelessWidget {
                 child: Center(
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 800),
-                    child: CampusScrollFade(child: ListView.builder(
-                      padding: campusScrollPadding(context, const EdgeInsets.all(20)),
-                      itemCount: sections.length + 1,
-                      itemBuilder: (context, index) => index == 0 ? Padding(
-                        padding: const EdgeInsets.only(bottom: 24),
-                        child: Text('更新日期：$legalUpdated', style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)),
-                      ) : Padding(
-                        padding: const EdgeInsets.only(bottom: 24),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              sections[index - 1].title,
-                              style: Theme.of(context).textTheme.titleMedium,
-                            ),
-                            const SizedBox(height: 10),
-                            // [人工决策-2026-10-19 18:51:59] 正文按行排版：段内小标题半粗、行间留白、编号悬挂缩进，文字不变（用户从整段文字、
-                            // 这一种与再分卡片三种实物中选定；分卡片后每行字数变少、折行更多）。
-                            CampusProse(
-                              sections[index - 1].body,
-                              gap: 10,
-                              style: TextStyle(
-                                fontSize: 16,
-                                height: 1.6,
-                                color: colors.onSurface,
+                    child: CampusScrollFade(
+                      child: ListView.builder(
+                        addRepaintBoundaries: false,
+                        scrollCacheExtent: ScrollCacheExtent.pixels(_transitionSettled ? 250 : 0),
+                        padding: campusScrollPadding(context, const EdgeInsets.all(20)),
+                        itemCount: sections.length + 1,
+                        itemBuilder: (context, index) {
+                          if (index == 0) {
+                            return Padding(
+                              padding: const EdgeInsets.only(bottom: 24),
+                              child: Text(
+                                '更新日期：$legalUpdated',
+                                style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant),
                               ),
+                            );
+                          }
+                          final section = sections[index - 1];
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 24),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Text(section.title, style: titleStyle),
+                                const SizedBox(height: 10),
+                                for (final line in section.lines)
+                                  CampusProse.buildLine(
+                                    line,
+                                    base: proseBase,
+                                    strong: proseStrong,
+                                    bottomGap: 10,
+                                    spacerHeight: 10,
+                                  ),
+                              ],
                             ),
-                          ],
-                        ),
+                          );
+                        },
                       ),
-                    )),
+                    ),
                   ),
                 ),
               ),

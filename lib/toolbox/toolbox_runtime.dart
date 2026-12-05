@@ -143,6 +143,7 @@ class ToolboxRuntime with WidgetsBindingObserver {
   // 每个工具自己负责打开、关闭与清除自己的服务：框架只提供目录与公共能力，打开函数登记在注册表，
   // 工具页面首次使用时经 service 取用（打开一次后缓存到应用退出，或清除数据时关掉）。
   final _external = <String, ToolboxService>{};
+  final _resolved = <String, ToolboxService>{};
   final _opened = <String, Future<ToolboxService>>{};
   Directory? _base;
   ToolboxStore? _store;
@@ -158,17 +159,24 @@ class ToolboxRuntime with WidgetsBindingObserver {
     if (opener == null) throw const ToolboxException('这个工具的服务还没有配置');
     if (_base == null) throw const ToolboxException('百宝箱还没有准备好，稍后再试');
     // 打开失败不留在缓存里，页面上点「重试」才能真的再打开一次。
-    return opener(ToolboxServiceContext(base: _base!, store: store, downloads: downloads, relayUrl: relayUrl)).catchError((Object error, StackTrace stack) {
+    return opener(ToolboxServiceContext(base: _base!, store: store, downloads: downloads, relayUrl: relayUrl)).then((resolved) {
+      if (_opened.containsKey(id)) _resolved[id] = resolved;
+      return resolved;
+    }, onError: (Object error, StackTrace stack) {
       _opened.remove(id);
+      _resolved.remove(id);
       Error.throwWithStackTrace(error, stack);
     });
   });
 
+  // 已打开或外部注入的服务直接同步取用（首帧直出，不等微任务）；还没打开时返回空。
+  T? peekService<T extends ToolboxService>(String id) => (_external[id] ?? _resolved[id]) as T?;
+
   // 取一个工具的服务：注册表里没登记 openService 或还没初始化完成时抛错。
-  // 测试注入的服务同步可得（SynchronousFuture）：await 它不占事件循环一轮，widget 测试里裸 await 普通 Future 会挂死。
+  // 已就绪或测试注入的服务同步可得（SynchronousFuture）：await 它不占事件循环一轮，widget 测试里裸 await 普通 Future 会挂死，页面也能首帧直出。
   Future<T> service<T extends ToolboxService>(String id) {
-    final external = _external[id];
-    if (external != null) return SynchronousFuture<T>(external as T);
+    final ready = _external[id] ?? _resolved[id];
+    if (ready != null) return SynchronousFuture<T>(ready as T);
     return _service(id).then((service) => service as T);
   }
 
@@ -185,6 +193,7 @@ class ToolboxRuntime with WidgetsBindingObserver {
     final service = await this.service<ToolboxService>(id);
     // 拿掉缓存的那份打开过程（上面刚等完），不再等它。
     unawaited(_opened.remove(id));
+    _resolved.remove(id);
     _external.remove(id);
     await service.clearData();
     await store.revokeConsent(id);
@@ -261,6 +270,7 @@ class ToolboxRuntime with WidgetsBindingObserver {
     await _downloads?.close();
     await _store?.close();
     // 只关自己打开的服务；外部注入的（测试）由注入方关闭。
+    _resolved.clear();
     for (final pending in _opened.values) {
       try {
         await (await pending).close();
