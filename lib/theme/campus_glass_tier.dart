@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' as liquid;
@@ -46,20 +48,33 @@ class CampusGlassScope extends InheritedWidget {
   final CampusGlassMode mode;
   final bool capped;
 
-  // GlassAdaptiveScope 常挂、只在自动模式下被采用：按模式增减这一层会改变树结构，切换玻璃效果时整个应用
-  // （背景相位、入场遮罩、路由页面的状态）都被重建；固定档位下它只多一个帧耗时回调。
-  // iOS 固定磨砂档（见 native_glass.dart），不按帧耗时升降档。
+  // GlassAdaptiveScope 常挂、按当前模式收紧上下界：按模式增减这一层会改变树结构，切换玻璃效果时整个应用
+  // （背景相位、入场遮罩、路由页面的状态）都被重建；而若不按模式锁住 minQuality/maxQuality，库在「完整」档也会把
+  // 显式传了 premium 的面板偷偷压回极耗时的 standard 或退成 minimal（造成栏面板降档而拖动透镜仍按满档隐去胶囊的错位），
+  // 在「关闭」「简化」档也会空转跑帧率升降。iOS 固定磨砂档（见 native_glass.dart），不挂这一层。
   static Widget wrap({
     required CampusGlassMode mode,
     required bool capped,
     required Widget child,
-  }) => campusIos ? CampusGlassScope(mode: mode, capped: capped, child: child) : liquid.GlassAdaptiveScope(
-    targetFrameMs: campusGlassBudgetMs(WidgetsBinding.instance.platformDispatcher.views.firstOrNull?.display.refreshRate ?? 60),
-    onQualityChanged: (from, to) => campusLog(
-      '[CampusGlass] action=quality from=${from.name} to=${to.name} mode=${mode.name}',
-    ),
-    child: CampusGlassScope(mode: mode, capped: capped, child: child),
-  );
+    @visibleForTesting bool? shaderSupported,
+  }) {
+    if (campusIos) return CampusGlassScope(mode: mode, capped: capped, child: child);
+    final shaderReady = shaderSupported ?? ui.ImageFilter.isShaderFilterSupported;
+    final adaptive = mode == CampusGlassMode.auto && !capped && shaderReady;
+    final fixedFull = mode == CampusGlassMode.full && !capped && shaderReady;
+    final locked = fixedFull ? liquid.GlassQuality.premium : liquid.GlassQuality.minimal;
+    return liquid.GlassAdaptiveScope(
+      minQuality: adaptive ? liquid.GlassQuality.minimal : locked,
+      maxQuality: adaptive ? liquid.GlassQuality.premium : locked,
+      initialQuality: adaptive ? null : locked,
+      allowStepUp: adaptive,
+      targetFrameMs: campusGlassBudgetMs(WidgetsBinding.instance.platformDispatcher.views.firstOrNull?.display.refreshRate ?? 60),
+      onQualityChanged: adaptive
+          ? (from, to) => campusLog('[CampusGlass] action=quality from=${from.name} to=${to.name} mode=${mode.name}')
+          : null,
+      child: CampusGlassScope(mode: mode, capped: capped, child: child),
+    );
+  }
 
   static CampusGlassTier tierOf(BuildContext context, {required bool ready}) {
     final accessible =

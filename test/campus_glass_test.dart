@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ShaderMaskLayer;
 import 'package:flutter/semantics.dart';
@@ -20,6 +21,7 @@ import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/glass_panel.dart';
+import 'package:superxd/theme/scroll_anchor.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -291,6 +293,8 @@ void main() {
         expect(full.lensModel, liquid.GlassLensModel.paraxial);
         expect(full.platformViewFallbackColor, palette.glassFallback);
         expect(full.chromaticAberration, 0);
+        expect(full.blur, 0);
+        expect(full.frostWeight, 1);
         // 预设饱和压在带色云雾上会把玻璃染艳：浅色 1.4、深色不加；底色只轻铺，不盖住雾化与高光。
         expect(full.saturation, palette.isDark ? 1 : 1.4);
         expect(full.glassColor.a, lessThanOrEqualTo(.56));
@@ -350,11 +354,20 @@ void main() {
     await pump(CampusGlassMode.auto, media: const MediaQueryData(disableAnimations: true));
     expect(tiers, [CampusGlassTier.minimal, CampusGlassTier.minimal, CampusGlassTier.solid, CampusGlassTier.solid]);
   });
-  testWidgets('切换玻璃模式不重建下面的应用：背景、入场与页面状态保留', (tester) async {
+  testWidgets('切换玻璃模式不重建下面的应用：背景、入场与页面状态保留；完整档锁死满档不暗降', (tester) async {
     var created = 0;
-    for (final mode in [CampusGlassMode.auto, CampusGlassMode.full, CampusGlassMode.reduced, CampusGlassMode.auto]) {
-      await tester.pumpWidget(CampusGlassScope.wrap(mode: mode, capped: false, child: _Mounted(() => created++)));
+    for (final mode in [CampusGlassMode.auto, CampusGlassMode.full, CampusGlassMode.reduced, CampusGlassMode.off, CampusGlassMode.auto]) {
+      await tester.pumpWidget(CampusGlassScope.wrap(mode: mode, capped: false, shaderSupported: true, child: _Mounted(() => created++)));
       expect(created, 1, reason: mode.name);
+      final adaptive = tester.widget<liquid.GlassAdaptiveScope>(find.byType(liquid.GlassAdaptiveScope));
+      switch (mode) {
+        case CampusGlassMode.full:
+          expect([adaptive.minQuality, adaptive.maxQuality, adaptive.initialQuality, adaptive.allowStepUp], [liquid.GlassQuality.premium, liquid.GlassQuality.premium, liquid.GlassQuality.premium, false]);
+        case CampusGlassMode.reduced || CampusGlassMode.off:
+          expect([adaptive.minQuality, adaptive.maxQuality, adaptive.initialQuality, adaptive.allowStepUp], [liquid.GlassQuality.minimal, liquid.GlassQuality.minimal, liquid.GlassQuality.minimal, false]);
+        case CampusGlassMode.auto:
+          expect([adaptive.minQuality, adaptive.maxQuality, adaptive.initialQuality, adaptive.allowStepUp], [liquid.GlassQuality.minimal, liquid.GlassQuality.premium, null, true]);
+      }
     }
   });
   group('浮层与控件玻璃', () {
@@ -907,6 +920,49 @@ void main() {
       await tester.pumpAndSettle();
       expect(scroll.pixels, greaterThan(0));
       expect(commits, [2]);
+    });
+
+    testWidgets('列表越界回弹尚未停稳或高分屏拇指点按带轻微纵偏时，底部末尾的分段控件首按立即命中且只提交一次', (tester) async {
+      var selected = 'auto';
+      final commits = <String>[];
+      final scroll = CampusAnchoredScrollController();
+      addTearDown(scroll.dispose);
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        scrollBehavior: const CampusScrollBehavior(),
+        home: MediaQuery(
+          data: const MediaQueryData(gestureSettings: DeviceGestureSettings(touchSlop: 8)),
+          child: Scaffold(
+            body: ListView(
+              controller: scroll,
+              children: [
+                const SizedBox(height: 1200),
+                StatefulBuilder(builder: (context, update) => CampusSegmented<String>(
+                  values: const ['auto', 'full', 'reduced', 'off'],
+                  selected: selected,
+                  label: (mode) => switch (mode) { 'full' => '完整', 'reduced' => '简化', 'off' => '关闭', _ => '自动' },
+                  onSelected: (mode) {
+                    commits.add(mode);
+                    update(() => selected = mode);
+                  },
+                )),
+              ],
+            ),
+          ),
+        ),
+      ));
+      // 甩到底并越界，趁回弹动画仍在进行（刚过 30ms）直接带 10dp 纵偏点「完整」：不被 IgnorePointer 或 8dp 纵向手势吃掉。
+      await tester.drag(find.byType(ListView), const Offset(0, -900));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 30));
+      final target = tester.getCenter(find.text('完整'));
+      final tap = await tester.startGesture(target);
+      await tap.moveBy(const Offset(0, 10));
+      await tester.pump(const Duration(milliseconds: 16));
+      await tap.up();
+      await tester.pumpAndSettle();
+      expect(commits, ['full']);
+      expect(selected, 'full');
     });
 
     test('越界用弹性回弹、不加拉伸滤镜，显式夹紧的列表仍夹紧', () {

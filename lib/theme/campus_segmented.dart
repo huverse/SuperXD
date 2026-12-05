@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -30,7 +31,12 @@ class _CampusSegmentedState<T> extends State<CampusSegmented<T>> with TickerProv
   late final _press = AnimationController(vsync: this, duration: const Duration(milliseconds: 120), reverseDuration: const Duration(milliseconds: 200));
   final _trackKey = GlobalKey();
   int? _pointer;
+  Offset? _downGlobal;
+  bool _movedTooFar = false;
+  bool _tapHandled = false;
   bool _dragging = false;
+
+  static const _tapSlop = 20.0;
 
   bool get _reduced => MediaQuery.disableAnimationsOf(context);
   int get _selectedIndex => widget.values.indexOf(widget.selected);
@@ -77,14 +83,38 @@ class _CampusSegmentedState<T> extends State<CampusSegmented<T>> with TickerProv
     return (left, _widths[index] + (_widths[next] - _widths[index]) * fraction);
   }
 
-  void _release({required bool commit}) {
+  int? _tappedIndex(Offset global) {
+    final context = _trackKey.currentContext;
+    if (context == null || _widths.isEmpty) return null;
+    final box = context.findRenderObject()! as RenderBox;
+    final local = box.globalToLocal(global);
+    if (! (Offset.zero & box.size).inflate(8).contains(local)) return null;
+    var edge = 0.0;
+    for (var index = 0; index < _widths.length - 1; index++) {
+      edge += _widths[index];
+      if (local.dx < edge) return index;
+    }
+    return _widths.length - 1;
+  }
+
+  void _release({required bool commit, Offset? upGlobal}) {
     _pointer = null;
+    _downGlobal = null;
     _press.reverse();
-    if (!_dragging) return;
-    _dragging = false;
-    final index = commit ? _position.value.round() : _selectedIndex;
-    _settle(index);
-    if (commit && index != _selectedIndex) widget.onSelected!(widget.values[index]);
+    if (_dragging) {
+      _dragging = false;
+      final index = commit ? _position.value.round() : _selectedIndex;
+      _settle(index);
+      if (commit && index != _selectedIndex) widget.onSelected!(widget.values[index]);
+      return;
+    }
+    // 嵌在纵向滚动列表底部时，高分屏拇指点按轻微纵偏（>8dp）会让外层滚动器抢赢竞技场并取消 InkWell.onTap；
+    // 只要不是真正在纵向滑列表（位移不超 _tapSlop），松手仍按落点段提交，并同 InkWell.onTap 去重。
+    if (!commit || _movedTooFar || upGlobal == null || widget.onSelected == null) return;
+    final index = _tappedIndex(upGlobal);
+    if (index == null) return;
+    _tapHandled = true;
+    widget.onSelected!(widget.values[index]);
   }
 
   @override
@@ -112,17 +142,30 @@ class _CampusSegmentedState<T> extends State<CampusSegmented<T>> with TickerProv
       _widths = _segmentWidths(context, constraints.maxWidth);
       return Listener(
         onPointerDown: (event) {
-          if (!enabled || _pointer != null) return;
+          if (!enabled) return;
           _pointer = event.pointer;
+          _downGlobal = event.position;
+          _movedTooFar = false;
+          _tapHandled = false;
+          _dragging = false;
           if (!_reduced) _press.forward();
         },
+        onPointerMove: (event) {
+          if (event.pointer != _pointer || _dragging || _downGlobal == null) return;
+          if ((event.position - _downGlobal!).distance > _tapSlop) {
+            _movedTooFar = true;
+            _press.reverse();
+          }
+        },
         onPointerUp: (event) {
-          if (event.pointer == _pointer) _release(commit: true);
+          if (event.pointer == _pointer) _release(commit: true, upGlobal: event.position);
         },
         onPointerCancel: (event) {
           if (event.pointer == _pointer) _release(commit: false);
         },
         child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          dragStartBehavior: DragStartBehavior.down,
           onHorizontalDragStart: enabled ? (details) {
             _dragging = true;
             _position.stop();
@@ -178,7 +221,13 @@ class _CampusSegmentedState<T> extends State<CampusSegmented<T>> with TickerProv
                       selected: widget.values[index] == widget.selected,
                       child: InkWell(
                         customBorder: const StadiumBorder(),
-                        onTap: enabled ? () => widget.onSelected!(widget.values[index]) : null,
+                        onTap: enabled ? () {
+                          if (_tapHandled) {
+                            _tapHandled = false;
+                            return;
+                          }
+                          widget.onSelected!(widget.values[index]);
+                        } : null,
                         child: Center(child: Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 8),
                           child: Text(

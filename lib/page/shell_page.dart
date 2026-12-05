@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:go_router/go_router.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' as liquid;
 
@@ -265,7 +268,9 @@ class DragNavigationBar extends StatefulWidget {
 // 着色器挂载与整屏背景采样重算，避免和分支切页抢首帧）；按住满 _lensHoldDelay 或起拖时才升起折射透镜，松手无论有没有切栏都可靠回落。
 class _DragNavigationBarState extends State<DragNavigationBar>
     with TickerProviderStateMixin, WidgetsBindingObserver {
-  static const _lensHoldDelay = Duration(milliseconds: 70);
+  // 普通点按时长约 80–150ms，留到 180ms 才升起按住透镜，避免常规点按在抬指瞬间闪一下透镜又立刻收起。
+  static const _lensHoldDelay = Duration(milliseconds: 180);
+  static const _velocityWindow = Duration(milliseconds: 60);
   static const labels = ['今天', '服务', '消息', '我的'];
   int _badge(int index) => index < widget.badges.length ? widget.badges[index] : 0;
   bool _dot(int index) => _badge(index) == 0 && index < widget.dots.length && widget.dots[index];
@@ -296,13 +301,20 @@ class _DragNavigationBarState extends State<DragNavigationBar>
   );
   int? _pointer;
   bool _dragging = false;
+  bool _held = false;
+  bool _tapCommitted = false;
   Timer? _holdTimer;
   bool _rtl = false;
   bool _initialized = false;
   Offset? _lastGlobal;
-  Duration? _lastMove;
-  // 拖动速度，单位为每秒多少槽；松手时作为回位弹簧的初速。
-  double _velocity = 0;
+  // 拖动速度（每秒多少槽）：用 60ms 滑动窗口加停手帧衰减驱动果冻形变，滤掉停手时高采样率触控屏的微米级抖动尖峰。
+  final _velocity = ValueNotifier<double>(0);
+  final _samples = <({Duration time, double slot})>[];
+  late final Ticker _decayTicker = createTicker(_onDecayTick);
+  int _moveGeneration = 0;
+  int _seenMoveGeneration = -1;
+  Duration _stillSince = Duration.zero;
+  Duration _lastTick = Duration.zero;
 
   double _slotFor(int index) => (_rtl ? 3 - index : index).toDouble();
   int _indexAt(double slot) => _rtl ? 3 - slot.round() : slot.round();
@@ -312,11 +324,67 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     return (x / (box.size.width / 4) - .5).clamp(0.0, 3.0);
   }
 
+  void _ensureDecay() {
+    if (_decayTicker.isActive) return;
+    _seenMoveGeneration = -1;
+    _lastTick = Duration.zero;
+    _decayTicker.start();
+  }
+
+  void _stopDecay() {
+    if (_decayTicker.isActive) _decayTicker.stop();
+    _samples.clear();
+  }
+
+  void _onDecayTick(Duration elapsed) {
+    if (!_dragging || _velocity.value.abs() < .02) {
+      _velocity.value = 0;
+      _stopDecay();
+      return;
+    }
+    final dt = ((elapsed - _lastTick).inMicroseconds / 1e6).clamp(0.0, .1);
+    _lastTick = elapsed;
+    if (_seenMoveGeneration != _moveGeneration) {
+      _seenMoveGeneration = _moveGeneration;
+      _stillSince = elapsed;
+      return;
+    }
+    if (elapsed - _stillSince < const Duration(milliseconds: 20)) return;
+    final next = _velocity.value * math.exp(-dt * 30);
+    if (next.abs() < .04) {
+      _velocity.value = 0;
+      _stopDecay();
+    } else {
+      _velocity.value = next;
+    }
+  }
+
+  void _recordMove(Duration timeStamp, double slot, double slotWidth) {
+    _samples.add((time: timeStamp, slot: slot));
+    while (_samples.length > 1 && timeStamp - _samples.first.time > _velocityWindow) {
+      _samples.removeAt(0);
+    }
+    final first = _samples.first;
+    final seconds = (timeStamp - first.time).inMicroseconds / 1e6;
+    final deltaSlot = slot - first.slot;
+    if (seconds < .012 || deltaSlot.abs() * slotWidth < 2.2) {
+      final cooled = _velocity.value * .35;
+      _velocity.value = cooled.abs() < .04 ? 0 : cooled;
+      if (_velocity.value == 0) _decayTicker.stop();
+      return;
+    }
+    final raw = (deltaSlot / seconds).clamp(-10.0, 10.0);
+    _velocity.value = _velocity.value * .55 + raw * .45;
+    _moveGeneration++;
+    if (_velocity.value.abs() > .02) _ensureDecay();
+  }
+
   void _settle(int index) {
     final target = _slotFor(index);
     final spring = mounted ? campusGlassTravelSpring(context) : null;
-    final velocity = _velocity;
-    _velocity = 0;
+    final velocity = _velocity.value;
+    _velocity.value = 0;
+    _stopDecay();
     if (spring == null) {
       _position.value = target;
       _lift.value = 0;
@@ -336,7 +404,9 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     _holdTimer = null;
     _pointer = null;
     _dragging = false;
+    _held = false;
     _lastGlobal = null;
+    _stopDecay();
     _settle(widget.selected);
   }
 
@@ -345,7 +415,9 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     _holdTimer = null;
     _pointer = null;
     _dragging = false;
-    _velocity = 0;
+    _held = false;
+    _velocity.value = 0;
+    _stopDecay();
     _position.stop();
     _position.value = _slotFor(widget.selected);
     _lift.value = 0;
@@ -384,7 +456,9 @@ class _DragNavigationBarState extends State<DragNavigationBar>
       _holdTimer = null;
       _pointer = null;
       _dragging = false;
+      _held = false;
       _lastGlobal = null;
+      _stopDecay();
       _settle(widget.selected);
     }
   }
@@ -397,6 +471,8 @@ class _DragNavigationBarState extends State<DragNavigationBar>
   @override
   void dispose() {
     _holdTimer?.cancel();
+    _decayTicker.dispose();
+    _velocity.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _position.dispose();
     _lift.dispose();
@@ -412,8 +488,13 @@ class _DragNavigationBarState extends State<DragNavigationBar>
   }
 
   // 透镜与栏是兄弟层而非栏玻璃的子节点：栏的玻璃按自身形状裁剪，透镜放在里面就被限制在栏内。
-  // 放在栏上方、不裁剪，拖动时按 iOS 底栏那样向四周鼓出、略超出栏的上下沿，同时折射底下的栏与图标。
-  static const _lensExpansion = EdgeInsets.symmetric(horizontal: 18, vertical: 10);
+  // 放在栏上方、不裁剪，上下略超出栏沿，左右与栏外沿齐平（静止胶囊离栏边 8 + 4 = 12，横向鼓出 12 正好贴边不悬空）。
+  static const _lensExpansion = EdgeInsets.symmetric(horizontal: 12, vertical: 10);
+  // 球面清透放大镜：不用 1.22 默认的近轴深色内阴影环（会在图标上方压出灰暗边带），只留柔和边缘高光与轻微凹面收束。
+  static final _lensSettings = liquid.LiquidGlassSettings.classicIndicator.copyWith(
+    refractiveIndex: 1.13,
+    rimLight: .45,
+  );
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -428,32 +509,38 @@ class _DragNavigationBarState extends State<DragNavigationBar>
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 child: AnimatedBuilder(
-                  animation: Listenable.merge([_position, _lift, campusGlassReady, campusOverlayDepth]),
+                  animation: Listenable.merge([_position, _lift, _velocity, campusGlassReady, campusOverlayDepth]),
                   builder: (context, _) => !_lensUp(context)
                       ? const SizedBox.shrink()
-                      // 指示器自带 Positioned.fill，须直接放在 Stack 里。
-                      : Stack(
-                          clipBehavior: Clip.none,
-                          children: [
-                            liquid.AnimatedGlassIndicator(
-                              velocity: (_position.isAnimating ? _position.velocity : _velocity) * 2 / 3,
-                              itemCount: labels.length,
-                              alignment: Alignment(_position.value / 3 * 2 - 1, 0),
-                              thickness: _lift.value,
-                              quality: campusGlassQuality(CampusGlassScope.tierOf(context, ready: campusGlassReady.value)),
-                              indicatorColor: CampusPalette.of(context).surfaceSelected,
-                              isBackgroundIndicator: false,
-                              paintBackground: false,
-                              paintGlass: true,
-                              // 同静止胶囊：左右各让 4，上下贴着栏。
-                              padding: const EdgeInsets.symmetric(horizontal: 4),
-                              expansion: _lensExpansion,
-                              exactOffset: _position.value * slotWidth,
-                              exactWidth: slotWidth - 8,
-                              // 鼓出后按胶囊形收圆角（库默认），有限圆角在放大后会显方。
-                              borderRadius: 1000,
-                            ),
-                          ],
+                      // 透镜叠在栏玻璃之上，须脱离外层共享背景组才能折射底下的栏与图标；指示器自带 Positioned.fill，直接放在 Stack 里。
+                      : liquid.GlassBackdropGroup(
+                          enabled: false,
+                          child: Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              liquid.AnimatedGlassIndicator(
+                                velocity: ((_position.isAnimating ? _position.velocity : _velocity.value) * .32).clamp(-2.8, 2.8),
+                                itemCount: labels.length,
+                                alignment: Alignment(_position.value / 3 * 2 - 1, 0),
+                                thickness: _lift.value,
+                                quality: campusGlassQuality(CampusGlassScope.tierOf(context, ready: campusGlassReady.value)),
+                                settings: _lensSettings,
+                                paintInnerShadow: false,
+                                pinchStrength: .35,
+                                indicatorColor: CampusPalette.of(context).surfaceSelected,
+                                isBackgroundIndicator: false,
+                                paintBackground: false,
+                                paintGlass: true,
+                                // 同静止胶囊：左右各让 4，上下贴着栏。
+                                padding: const EdgeInsets.symmetric(horizontal: 4),
+                                expansion: _lensExpansion,
+                                exactOffset: _position.value * slotWidth,
+                                exactWidth: slotWidth - 8,
+                                // 鼓出后按胶囊形收圆角（库默认），有限圆角在放大后会显方。
+                                borderRadius: 1000,
+                              ),
+                            ],
+                          ),
                         ),
                 ),
               ),
@@ -477,14 +564,24 @@ class _DragNavigationBarState extends State<DragNavigationBar>
               onPointerDown: (event) {
                 if (_pointer != null) return;
                 _pointer = event.pointer;
+                _held = false;
+                _tapCommitted = false;
                 _lastGlobal = event.position;
-                _lastMove = event.timeStamp;
-                _velocity = 0;
+                _velocity.value = 0;
+                _stopDecay();
+                _samples.add((time: event.timeStamp, slot: _slotAt(event.position)));
                 _position.stop();
                 _holdTimer?.cancel();
                 if (!MediaQuery.disableAnimationsOf(context)) {
                   _holdTimer = Timer(_lensHoldDelay, () {
-                    if (mounted && _pointer == event.pointer) _lift.forward();
+                    if (!mounted || _pointer != event.pointer) return;
+                    _held = true;
+                    final global = _lastGlobal;
+                    final spring = campusGlassTravelSpring(context);
+                    if (global != null && spring != null) {
+                      _position.animateWith(SpringSimulation(spring, _position.value, _slotAt(global), 0));
+                    }
+                    _lift.forward();
                   });
                 }
               },
@@ -493,23 +590,25 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                 _lastGlobal = event.position;
                 if (!_dragging) return;
                 final slot = _slotAt(event.position);
-                final seconds = (event.timeStamp - _lastMove!).inMicroseconds / 1e6;
-                if (seconds > 0) {
-                  _velocity = _velocity * .5 + (slot - _position.value) / seconds * .5;
+                _recordMove(event.timeStamp, slot, slotWidth);
+                if ((slot - _position.value).abs() * slotWidth >= .35 || slot == 0 || slot == 3) {
+                  _position.value = slot;
                 }
-                _lastMove = event.timeStamp;
-                _position.value = slot;
               },
               onPointerUp: (event) {
                 if (event.pointer != _pointer) return;
                 _holdTimer?.cancel();
                 _holdTimer = null;
                 final dragging = _dragging;
+                final held = _held;
                 final slot = _slotAt(event.position);
                 _pointer = null;
                 _dragging = false;
+                _held = false;
                 _lastGlobal = null;
-                if (dragging) {
+                _stopDecay();
+                if (dragging || held) {
+                  _tapCommitted = true;
                   _commit(_indexAt(slot));
                 } else if (_lift.value > 0 || _lift.isAnimating) {
                   _settle(widget.selected);
@@ -521,11 +620,13 @@ class _DragNavigationBarState extends State<DragNavigationBar>
               child: GestureDetector(
                 key: _barKey,
                 behavior: HitTestBehavior.opaque,
+                dragStartBehavior: DragStartBehavior.down,
                 onPanStart: (_) {
                   if (_pointer == null) return;
                   _holdTimer?.cancel();
                   _holdTimer = null;
                   _dragging = true;
+                  _held = false;
                   if (!MediaQuery.disableAnimationsOf(context)) {
                     if (_lift.value < .02) _lift.value = .02;
                     _lift.forward();
@@ -577,6 +678,10 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                                     // 底栏的按压反馈由玻璃透镜承担，不再叠按下变暗，否则会被透镜折射成镜内色块。
                                     highlightColor: Colors.transparent,
                                     onTap: () {
+                                      if (_tapCommitted) {
+                                        _tapCommitted = false;
+                                        return;
+                                      }
                                       if (_pointer != null || _dragging) return;
                                       if (index == widget.selected) widget.onReselected?.call(index);
                                       _commit(index);

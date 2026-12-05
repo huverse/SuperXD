@@ -142,10 +142,16 @@ void main() {
     expect(settings.paletteId, 'dusk');
     expect(settings.themeMode, ThemeMode.dark);
     await Future.wait([settings.setGlassMode('reduced'), settings.setTextSize(1.25)]);
+    // 切换玻璃档位先同步更新内存与监听通知，不等数据库队列完成，首帧即可刷新界面。
+    var notified = 0;
+    settings.addListener(() => notified++);
+    final pending = settings.setGlassMode('full');
+    expect([settings.glassMode, notified], ['full', 1]);
+    await pending;
     expect(() => settings.setGlassMode('ultra'), throwsArgumentError);
     await settings.close();
     settings = await DisplaySettings.open(databasePath: path);
-    expect(settings.glassMode, 'reduced');
+    expect(settings.glassMode, 'full');
     expect(settings.textSize, 1.25);
     expect(settings.paletteId, 'dusk');
     await settings.close();
