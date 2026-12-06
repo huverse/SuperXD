@@ -142,7 +142,7 @@ class _SuperXdAppState extends State<SuperXdApp> {
     null => null,
   };
 
-  final _accountKey = GlobalKey<_AccountAppState>();
+  BuildContext? Function()? _navigatorContext;
   Timer? _warmTimer;
 
   @override
@@ -232,7 +232,7 @@ class _SuperXdAppState extends State<SuperXdApp> {
       await _toolbox.initialize();
       final shortVideo = await _toolbox.service<ShortVideoService>(ShortVideoService.serviceId);
       if (!mounted) return;
-      final navContext = _accountKey.currentState?._router.routerDelegate.navigatorKey.currentContext;
+      final navContext = _navigatorContext?.call();
       final view = WidgetsBinding.instance.platformDispatcher.views.firstOrNull;
       final fontFamily = navContext != null && navContext.mounted
           ? Theme.of(navContext).textTheme.bodyMedium?.fontFamily
@@ -279,9 +279,16 @@ class _SuperXdAppState extends State<SuperXdApp> {
     return ListenableBuilder(
       listenable: widget.session,
       // [人工决策-2026-09-24 20:40:27] 账号切换成功才替换页面上下文；旧账号路由和内存状态不能带入新账号。
-      builder: (context, child) => KeyedSubtree(
+      builder: (context, child) => _AccountApp(
         key: ValueKey(widget.session.generation),
-        child: _AccountApp(key: _accountKey, session: widget.session, services: widget.services, toolbox: _toolbox, playground: _playground, shortcuts: _shortcuts, splashGone: widget.splashGone, backgroundPhase: widget.backgroundPhase),
+        session: widget.session,
+        services: widget.services,
+        toolbox: _toolbox,
+        playground: _playground,
+        shortcuts: _shortcuts,
+        splashGone: widget.splashGone,
+        backgroundPhase: widget.backgroundPhase,
+        onNavigator: (getter) => _navigatorContext = getter,
       ),
     );
   }
@@ -302,7 +309,7 @@ class _MomentObserver extends NavigatorObserver {
 }
 
 class _AccountApp extends StatefulWidget {
-  const _AccountApp({super.key, required this.session, required this.services, required this.toolbox, required this.playground, this.shortcuts, this.splashGone, this.backgroundPhase});
+  const _AccountApp({super.key, required this.session, required this.services, required this.toolbox, required this.playground, this.shortcuts, this.splashGone, this.backgroundPhase, this.onNavigator});
   final AppSession session;
   final AppServices services;
   final ToolboxRuntime toolbox;
@@ -310,6 +317,7 @@ class _AccountApp extends StatefulWidget {
   final AppShortcuts? shortcuts;
   final ValueListenable<bool>? splashGone;
   final double? backgroundPhase;
+  final ValueChanged<BuildContext? Function()>? onNavigator;
 
   @override
   State<_AccountApp> createState() => _AccountAppState();
@@ -327,6 +335,7 @@ class _AccountAppState extends State<_AccountApp> {
   @override
   void initState() {
     super.initState();
+    widget.onNavigator?.call(() => _router.routerDelegate.navigatorKey.currentContext);
     widget.services.updates?.addListener(_promptUpdate);
     widget.services.legal?.addListener(_onLegal);
     widget.shortcuts?.pending.addListener(_onShortcut);
