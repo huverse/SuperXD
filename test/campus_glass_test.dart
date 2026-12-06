@@ -18,6 +18,7 @@ import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_probe.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
+import 'package:superxd/theme/campus_light_glass.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/glass_panel.dart';
@@ -282,53 +283,46 @@ void main() {
       expect(tester.widget<liquid.GlassAdaptiveScope>(find.byType(liquid.GlassAdaptiveScope)).targetFrameMs, budget);
     }
   });
-  test('满档以iOS 27材质按配色轻着色、不加色散，饱和按明暗收敛，选中铺厚；磨砂档保持升级前参数', () {
+  test('鸿蒙沉浸光感材质：满档含高斯雾化、微面光与 4 段边缘流光，简化档轻量单边，八套配色合成文字对比度不低于 4.5:1', () {
+    double contrast(Color left, Color right) {
+      final a = left.computeLuminance(), b = right.computeLuminance();
+      return (a > b ? a + .05 : b + .05) / (a > b ? b + .05 : a + .05);
+    }
+
     for (final palette in [...CampusPalette.values, ...CampusPalette.darkValues]) {
       for (final role in CampusGlassRole.values) {
-        final full = campusGlassSettings(palette, role, CampusGlassTier.full);
-        final preset = palette.isDark ? liquid.LiquidGlassSettings.ios27Dark : liquid.LiquidGlassSettings.ios27Light;
-        expect(full.glassColor.withValues(alpha: 1), palette.glassTint.withValues(alpha: 1));
-        expect(full.frost, preset.frost);
-        expect(full.rimLight, preset.rimLight);
-        expect(full.lensModel, liquid.GlassLensModel.paraxial);
-        expect(full.platformViewFallbackColor, palette.glassFallback);
-        expect(full.chromaticAberration, 0);
-        expect(full.blur, 0);
-        expect(full.frostWeight, 1);
-        // 预设饱和压在带色云雾上会把玻璃染艳：浅色 1.4、深色不加；底色只轻铺，不盖住雾化与高光。
-        expect(full.saturation, palette.isDark ? 1 : 1.4);
-        expect(full.glassColor.a, lessThanOrEqualTo(.56));
-        final minimal = campusGlassSettings(palette, role, CampusGlassTier.minimal);
-        // 磨砂档不调饱和：不然库会嵌第二层 BackdropFilter，OPPO 上弹层被键盘顶起时整块变黑。
-        expect(minimal.saturation, 1);
-        expect(minimal.chromaticAberration, 0);
-        expect(minimal.frost, 0);
-        expect(minimal.glowIntensity, 0);
-        // 浮层：完全雾化不透底层清晰副本；浅色在遮罩上整块均匀提亮（取值见模拟器实测），导航与控件不提亮。
-        final overlay = role == CampusGlassRole.overlay;
-        expect(full.frostOpacity, overlay ? 1 : preset.frostOpacity);
-        for (final settings in [full, minimal]) {
-          // 满档浅色浮层的雾化透出遮罩发灰，提亮多一些；其余档沿用实测的 .65。
-          expect(settings.whitenStrength, overlay && !palette.isDark ? (settings == full ? .8 : .65) : 0, reason: '${palette.id} $role');
-          expect(settings.whitenGated, isFalse);
+        final full = campusLightGlassSpec(palette, role, CampusGlassTier.full);
+        final minimal = campusLightGlassSpec(palette, role, CampusGlassTier.minimal);
+        expect(full.blur, greaterThan(minimal.blur));
+        expect(full.sheen, isNotNull);
+        expect(full.rimFlow, isNotNull);
+        expect(full.rimSolid, isNull);
+        expect(minimal.sheen, isNull);
+        expect(minimal.rimFlow, isNull);
+        expect(minimal.rimSolid, isNotNull);
+        // 饱和度统一锁在 1，杜绝第二层 BackdropFilter。
+        expect(campusGlassSettings(palette, role, CampusGlassTier.full).saturation, 1);
+        expect(campusGlassSettings(palette, role, CampusGlassTier.minimal).saturation, 1);
+
+        // 浮层在 54% 黑遮罩之上、导航与控件在最不利背景之上，合成后正文与次要文字均不低于 4.5:1。
+        final backdrop = role == CampusGlassRole.overlay
+            ? Color.alphaBlend(Colors.black54, palette.backgroundBottom)
+            : (palette.isDark ? palette.surface : palette.backgroundBottom);
+        for (final spec in [full, minimal]) {
+          final composited = Color.alphaBlend(spec.fill, backdrop);
+          expect(contrast(palette.onSurface, composited), greaterThanOrEqualTo(4.5), reason: '${palette.id} dark=${palette.isDark} $role');
+          expect(contrast(palette.onSurfaceVariant, composited), greaterThanOrEqualTo(4.5), reason: '${palette.id} dark=${palette.isDark} $role');
         }
-        // 无遮罩的浮层（菜单、提示条）带柔和投影；其余保持原有阴影。
-        expect(full.shadow, preset.shadow);
-        for (final tier in [CampusGlassTier.full, CampusGlassTier.minimal]) {
-          final floating = campusGlassSettings(palette, role, tier, floating: true);
-          if (overlay) expect(floating.shadow, campusFloatingShadow);
-          if (!overlay && tier != CampusGlassTier.full) expect(floating.shadow, isNull);
-        }
+        final floating = campusLightGlassSpec(palette, role, CampusGlassTier.full, floating: true);
+        if (role == CampusGlassRole.overlay) expect(floating.shadows, campusFloatingShadow);
+        if (role == CampusGlassRole.navigation) expect(floating.shadows, isNotEmpty);
       }
-      final pressed = campusGlassSettings(palette, CampusGlassRole.control, CampusGlassTier.full, pressed: true);
-      expect(pressed.glassColor.withValues(alpha: 1), palette.surfaceSelected.withValues(alpha: 1));
-      // 选中、按下的控件铺厚，与未选中的透明玻璃一眼可分。
-      expect(pressed.glassColor.a, greaterThan(campusGlassSettings(palette, CampusGlassRole.control, CampusGlassTier.full).glassColor.a * 2));
+      final normal = campusLightGlassSpec(palette, CampusGlassRole.control, CampusGlassTier.full);
+      final pressed = campusLightGlassSpec(palette, CampusGlassRole.control, CampusGlassTier.full, pressed: true);
+      expect(pressed.fill.a, greaterThan(normal.fill.a));
+      final nested = campusLightGlassSpec(palette, CampusGlassRole.control, CampusGlassTier.full, nested: true);
+      expect(nested.blur, 0);
     }
-    final bar = campusGlassSettings(CampusPalette.values.first, CampusGlassRole.navigation, CampusGlassTier.minimal, floating: true);
-    expect([bar.thickness, bar.blur, bar.refractiveIndex, bar.lightIntensity, bar.shadowElevation], [16, 10, 1.15, .40, 1]);
-    final button = campusGlassSettings(CampusPalette.values.first, CampusGlassRole.control, CampusGlassTier.minimal);
-    expect([button.thickness, button.blur, button.refractiveIndex, button.lightIntensity, button.ambientStrength], [8, 6, 1.10, .35, .16]);
     expect(campusGlassQuality(CampusGlassTier.full), liquid.GlassQuality.premium);
     expect(campusGlassQuality(CampusGlassTier.minimal), liquid.GlassQuality.minimal);
     expect(campusGlassQuality(CampusGlassTier.solid), liquid.GlassQuality.minimal);
@@ -386,13 +380,13 @@ void main() {
       final confirm = showCampusConfirm(page, title: '删除记录？', message: '只移除记录。', action: '删除');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 120));
-      expectGlassUnfaded(find.descendant(of: find.byType(CampusOverlayGlass), matching: find.byType(liquid.AdaptiveGlass)));
-      expect(find.byType(liquid.GlassMaterializeTransition), findsOneWidget);
+      expectGlassUnfaded(find.descendant(of: find.byType(CampusOverlayGlass), matching: find.byWidgetPredicate((widget) => widget is CampusLightGlass && !widget.vibrancy)));
       await tester.pumpAndSettle();
       expect(find.byType(CampusGlassDialog), findsOneWidget);
-      // 面板一层玻璃；面板内的按钮只做 vibrancy，不再叠第二层。
-      expect(find.descendant(of: find.byType(CampusOverlayGlass), matching: find.byType(liquid.AdaptiveGlass)), findsOneWidget);
-      expect(find.descendant(of: find.widgetWithText(FilledButton, '删除'), matching: find.byType(liquid.AdaptiveGlass)), findsNothing);
+      // 面板一层单遍高斯模糊玻璃；面板内的按钮只做 vibrancy，不再叠第二层模糊。
+      expect(find.descendant(of: find.byType(CampusOverlayGlass), matching: find.byWidgetPredicate((widget) => widget is CampusLightGlass && !widget.vibrancy)), findsOneWidget);
+      expect(find.descendant(of: find.byType(CampusOverlayGlass), matching: find.byType(BackdropFilter)), findsOneWidget);
+      expect(find.descendant(of: find.widgetWithText(FilledButton, '删除'), matching: find.byType(BackdropFilter)), findsNothing);
       expect(panelOpaque(), isTrue);
       await tester.tap(find.text('删除'));
       await tester.pumpAndSettle();
@@ -405,7 +399,7 @@ void main() {
       // 实色面板没有玻璃，仍随路由进度淡入。
       expect(fadedOpacity(find.descendant(of: find.byType(CampusOverlayGlass), matching: find.byType(DecoratedBox)).first), inExclusiveRange(0, 1));
       await tester.pumpAndSettle();
-      expect(find.descendant(of: find.byType(CampusOverlayGlass), matching: find.byType(liquid.AdaptiveGlass)), findsNothing);
+      expect(find.descendant(of: find.byType(CampusOverlayGlass), matching: find.byType(CampusLightGlass)), findsNothing);
       await tester.tap(find.text('选项一'));
       await tester.pumpAndSettle();
       expect(find.byType(CampusGlassDialog), findsNothing);
@@ -426,7 +420,7 @@ void main() {
         return const GlassPanel(edge: GlassEdge.top, child: SizedBox(height: 56));
       }))));
       final fallback = CampusPalette.of(page).glassFallback;
-      final glass = find.descendant(of: find.byType(GlassPanel), matching: find.byType(liquid.AdaptiveGlass));
+      final glass = find.descendant(of: find.byType(GlassPanel), matching: find.byType(CampusLightGlass));
       // 栏当前的遮盖程度：玻璃上盖板的不透明度，实色为 1。
       double cover() {
         if (glass.evaluate().isEmpty) return 1;
@@ -518,10 +512,10 @@ void main() {
       await tester.pump(const Duration(milliseconds: 120));
       final toast = toastOf('已保存删除记录');
       expect(find.byType(SnackBar), findsNothing);
-      expectGlassUnfaded(find.descendant(of: toast, matching: find.byType(liquid.AdaptiveGlass)));
+      expectGlassUnfaded(find.descendant(of: toast, matching: find.byWidgetPredicate((widget) => widget is CampusLightGlass && !widget.vibrancy)));
       await tester.pumpAndSettle();
       expect(toast, findsOneWidget);
-      expect(find.descendant(of: toast, matching: find.byType(liquid.AdaptiveGlass)), findsOneWidget);
+      expect(find.descendant(of: toast, matching: find.byWidgetPredicate((widget) => widget is CampusLightGlass && !widget.vibrancy)), findsOneWidget);
       expect(tester.getSize(find.widgetWithText(TextButton, '撤销')).height, greaterThanOrEqualTo(48));
       await tester.tap(find.text('撤销'));
       await tester.pumpAndSettle();
@@ -532,7 +526,7 @@ void main() {
       await tester.pumpAndSettle();
       final solid = toastOf('删除未完成，请重试');
       expect(solid, findsOneWidget);
-      expect(find.descendant(of: solid, matching: find.byType(liquid.AdaptiveGlass)), findsNothing);
+      expect(find.descendant(of: solid, matching: find.byType(CampusLightGlass)), findsNothing);
       await tester.pump(const Duration(seconds: 4));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
@@ -770,7 +764,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('定位有点慢').hitTestable(), findsOneWidget, reason: '提示在弹层上面，没被盖住');
       expect(find.byType(SnackBar), findsNothing);
-      expectGlassUnfaded(find.ancestor(of: find.text('定位有点慢'), matching: find.byType(liquid.AdaptiveGlass)));
+      expectGlassUnfaded(find.ancestor(of: find.text('定位有点慢'), matching: find.byWidgetPredicate((widget) => widget is CampusLightGlass && !widget.vibrancy)));
       expect(tester.getSize(find.widgetWithText(TextButton, '去打开')).height, greaterThanOrEqualTo(48));
       await tester.tap(find.text('去打开'));
       await tester.pump();
@@ -806,17 +800,17 @@ void main() {
       await tester.pumpWidget(button(false));
       await tester.pumpWidget(button(true));
       await tester.pump(const Duration(milliseconds: 100));
-      expect(find.byType(liquid.GlassMaterialize), findsOneWidget);
-      expectGlassUnfaded(find.descendant(of: find.byType(CampusGlassPresence), matching: find.byType(liquid.AdaptiveGlass)));
+      expect(find.byType(CampusGlassMaterialize), findsOneWidget);
+      expectGlassUnfaded(find.descendant(of: find.byType(CampusGlassPresence), matching: find.byType(CampusLightGlass)));
       await tester.pumpAndSettle();
       campusGlassReady.value = false;
       await tester.pumpWidget(button(false));
       await tester.pump(const Duration(milliseconds: 90));
       final opacity = tester.widget<AnimatedOpacity>(find.byType(AnimatedOpacity)).opacity;
       expect(opacity, 0);
-      expect(find.byType(liquid.GlassMaterialize), findsNothing);
+      expect(find.byType(CampusGlassMaterialize), findsNothing);
     });
-    testWidgets('透明顶栏无底板、栏内按钮是玻璃；滚动区上缘只随实际滚动渐隐，遮罩层常在', (tester) async {
+    testWidgets('透明顶栏无底板、栏内按钮共享 BackdropGroup 光感玻璃；滚动区上缘只随实际滚动渐隐，遮罩层常在', (tester) async {
       campusGlassReady.value = true;
       final scroll = ScrollController();
       addTearDown(scroll.dispose);
@@ -826,8 +820,9 @@ void main() {
       ]))));
       await tester.pumpAndSettle();
       expect(find.byType(GlassPanel), findsNothing);
+      expect(find.descendant(of: find.byType(CampusTopBar), matching: find.byType(BackdropGroup)), findsOneWidget);
       expect(find.descendant(of: find.byType(CampusTopBar), matching: find.byType(DecoratedBox)).evaluate().where((element) => (element.widget as DecoratedBox).decoration is BoxDecoration && ((element.widget as DecoratedBox).decoration as BoxDecoration).color != null), isEmpty);
-      expect(find.descendant(of: find.byType(CampusTopBar), matching: find.byType(liquid.AdaptiveGlass)), findsOneWidget);
+      expect(find.descendant(of: find.byType(CampusTopBar), matching: find.byType(CampusLightGlass)), findsOneWidget);
       double top() => tester.widget<ScrollEdgeFade>(find.byType(ScrollEdgeFade)).top;
       expect(find.byType(ScrollEdgeFade), findsOneWidget);
       expect(tester.layers.whereType<ShaderMaskLayer>(), isNotEmpty);
@@ -1092,15 +1087,14 @@ void main() {
         await tester.pump(const Duration(milliseconds: 16));
         peak = math.max(peak, menuScale(tester));
         if (frame == 6) {
-          expectGlassUnfaded(find.descendant(of: find.byType(CampusOverlayGlass), matching: find.byType(liquid.AdaptiveGlass)));
-          expect(find.byType(liquid.GlassMaterializeTransition), findsOneWidget);
+          expectGlassUnfaded(find.descendant(of: find.byType(CampusOverlayGlass), matching: find.byWidgetPredicate((widget) => widget is CampusLightGlass && !widget.vibrancy)));
         }
       }
       await tester.pumpAndSettle();
       expect(peak, greaterThan(1.0));
       expect(menuScale(tester), moreOrLessEquals(1, epsilon: 1e-3));
       expect(campusOverlayDepth.value, 1);
-      expect(find.descendant(of: find.byType(CampusOverlayGlass), matching: find.byType(liquid.AdaptiveGlass)), findsOneWidget);
+      expect(find.descendant(of: find.byType(CampusOverlayGlass), matching: find.byWidgetPredicate((widget) => widget is CampusLightGlass && !widget.vibrancy)), findsOneWidget);
       final row = find.ancestor(of: find.text('删除记录'), matching: find.byType(InkWell)).first;
       expect(tester.getSize(row).height, greaterThanOrEqualTo(48));
       // 选中项只着选中色，不带对号（高对比度下才有）。
@@ -1170,11 +1164,13 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('简化档的弹层只有一层背景模糊：嵌套的饱和滤镜在 OPPO 上会让键盘顶起的弹层整块变黑', (tester) async {
+    testWidgets('完整档与简化档的弹层都只有单层背景模糊：杜绝嵌套饱和滤镜造成黑块与多遍开销', (tester) async {
       campusGlassReady.value = true;
-      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const CampusGlassScope(mode: CampusGlassMode.reduced, capped: false, child: Scaffold(body: Align(alignment: Alignment.bottomCenter, child: CampusSheetPanel(child: SizedBox(height: 300)))))));
-      await tester.pump();
-      expect(find.descendant(of: find.byType(CampusSheetPanel), matching: find.byType(BackdropFilter)), findsOneWidget);
+      for (final mode in [CampusGlassMode.full, CampusGlassMode.reduced]) {
+        await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: CampusGlassScope(mode: mode, capped: false, child: const Scaffold(body: Align(alignment: Alignment.bottomCenter, child: CampusSheetPanel(child: SizedBox(height: 300)))))));
+        await tester.pump();
+        expect(find.descendant(of: find.byType(CampusSheetPanel), matching: find.byType(BackdropFilter)), findsOneWidget, reason: mode.name);
+      }
     });
 
     testWidgets('底部弹层为悬浮玻璃面板，返回键关闭，期间栏改实色', (tester) async {
@@ -1191,7 +1187,7 @@ void main() {
       )))));
       await tester.tap(find.text('详情'));
       await tester.pumpAndSettle();
-      expect(find.descendant(of: find.byType(CampusSheetPanel), matching: find.byType(liquid.AdaptiveGlass)), findsOneWidget);
+      expect(find.descendant(of: find.byType(CampusSheetPanel), matching: find.byType(CampusLightGlass)), findsOneWidget);
       final panel = tester.getRect(find.byType(CampusOverlayGlass));
       final screen = tester.getRect(find.byType(Scaffold));
       expect([panel.left, screen.right - panel.right, screen.bottom - panel.bottom], [8, 8, 8]);
@@ -1200,6 +1196,42 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('原始成绩记录'), findsNothing);
       expect(campusOverlayDepth.value, 0);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('底部弹层长内容默认封顶在舒适半高（约 62%），轻点或上拉顶部指示条可展开至 88% 大档', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(400, 880));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      campusGlassReady.value = true;
+      await tester.pumpWidget(host(Builder(builder: (context) => Center(child: TextButton(
+        onPressed: () => showCampusSheet<void>(
+          context: context,
+          builder: (context) => CampusSheetPanel(
+            child: ListView(
+              shrinkWrap: true,
+              children: [for (var i = 0; i < 20; i++) ListTile(title: Text('长列表项 $i'))],
+            ),
+          ),
+        ),
+        child: const Text('打开长弹层'),
+      )))));
+      await tester.tap(find.text('打开长弹层'));
+      await tester.pumpAndSettle();
+      final mediumRect = tester.getRect(find.byType(CampusOverlayGlass));
+      // 默认半高约 880 * 0.62 = 545.6，上方保留近四成宿主空间。
+      expect(mediumRect.height, closeTo(880 * .62, 2));
+      expect(mediumRect.top, greaterThan(880 * .32));
+
+      // 点按顶部拖拽指示条展开至 88% 大档。
+      await tester.tapAt(Offset(mediumRect.center.dx, mediumRect.top + 7));
+      await tester.pumpAndSettle();
+      final largeRect = tester.getRect(find.byType(CampusOverlayGlass));
+      expect(largeRect.height, closeTo(880 * .88, 2));
+
+      // 向下拖动指示条收回半高档。
+      await tester.dragFrom(Offset(largeRect.center.dx, largeRect.top + 7), const Offset(0, 180));
+      await tester.pumpAndSettle();
+      expect(tester.getRect(find.byType(CampusOverlayGlass)).height, closeTo(880 * .62, 2));
       expect(tester.takeException(), isNull);
     });
   });

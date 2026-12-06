@@ -954,8 +954,10 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     return CampusSheetPanel(
+      initialMaxFraction: .78,
+      expandedMaxFraction: .90,
       child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(24, 12, 12, 20),
+        padding: const EdgeInsets.fromLTRB(24, 2, 12, 20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,

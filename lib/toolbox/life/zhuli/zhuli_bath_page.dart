@@ -551,8 +551,8 @@ class _DeviceIdSheetState extends State<_DeviceIdSheet> {
 
   @override
   Widget build(BuildContext context) => CampusSheetPanel(
-    child: Padding(
-      padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,

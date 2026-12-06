@@ -20,8 +20,8 @@ class CampusFieldTable extends StatelessWidget {
       children: [
         for (final (label, value) in rows)
           if (value.isNotEmpty) TableRow(children: [
-            Padding(padding: const EdgeInsets.fromLTRB(0, 6, 16, 6), child: Text(label, style: secondary)),
-            Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: value.contains(' · ') ? SelectionArea(child: DotSeparatedText(value, style: TextStyle(fontSize: 16, color: CampusPalette.of(context).onSurface))) : SelectableText(value, style: TextStyle(fontSize: 16, color: CampusPalette.of(context).onSurface))),
+            Padding(padding: const EdgeInsets.fromLTRB(0, 4, 16, 4), child: Text(label, style: secondary)),
+            Padding(padding: const EdgeInsets.symmetric(vertical: 4), child: value.contains(' · ') ? SelectionArea(child: DotSeparatedText(value, style: TextStyle(fontSize: 16, color: CampusPalette.of(context).onSurface))) : SelectableText(value, style: TextStyle(fontSize: 16, color: CampusPalette.of(context).onSurface))),
           ]),
       ],
     );

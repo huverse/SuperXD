@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:superxd/domain/period_spans.dart';
 import 'package:superxd/theme/campus_field_table.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -93,36 +94,47 @@ Future<void> showCourseDetail(BuildContext context, {required PeriodSpan span, r
   final time = meetingTime(bells, span.meeting!);
   return showCampusSheet<void>(context: context, builder: (context) {
     final secondary = TextStyle(fontSize: 14, color: CampusPalette.of(context).onSurfaceVariant);
-    return CampusSheetPanel(child: SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(20, 12, 8, 20),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Expanded(child: Padding(padding: const EdgeInsets.only(top: 10), child: BalancedText(course.courseName, style: Theme.of(context).textTheme.titleLarge))),
-          IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
-        ]),
-        DotSeparatedText('${periodLabel(span.start, span.end)}${time == null ? '' : ' · ${time.label}'}', style: secondary),
-        const SizedBox(height: 16),
-        Padding(padding: const EdgeInsets.only(right: 12), child: CampusFieldTable(rows: [
-          ('地点', span.meeting!.place),
-          ('教师', course.teacherName),
-          ('学分', switch (course.credit) { final credit? => creditLabel(credit), null => '' }),
-        ])),
-        const SizedBox(height: 16),
-        Text('上课时段', style: Theme.of(context).textTheme.titleMedium),
-        const SizedBox(height: 4),
-        for (final meeting in course.meetings) Padding(padding: const EdgeInsets.fromLTRB(0, 4, 12, 4), child: DotSeparatedText(meetingLabel(meeting), style: const TextStyle(fontSize: 14, height: 1.5))),
-        if (onEdit != null) ...[
-          const SizedBox(height: 16),
-          Padding(padding: const EdgeInsets.only(right: 12), child: SizedBox(width: double.infinity, child: FilledButton.icon(
-            onPressed: () {
-              Navigator.pop(context);
-              onEdit();
-            },
-            icon: const CampusIcon(CampusIcons.edit),
-            label: const Text('编辑课程'),
-          ))),
-        ],
-      ]),
+    return CampusSheetPanel(child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 2, 8, 2),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Expanded(child: Padding(padding: const EdgeInsets.only(top: 10), child: BalancedText(course.courseName, style: Theme.of(context).textTheme.titleLarge))),
+            IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
+          ]),
+        ),
+        Flexible(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+              DotSeparatedText('${periodLabel(span.start, span.end)}${time == null ? '' : ' · ${time.label}'}', style: secondary),
+              const SizedBox(height: CampusGap.medium),
+              CampusFieldTable(rows: [
+                ('地点', span.meeting!.place),
+                ('教师', course.teacherName),
+                ('学分', switch (course.credit) { final credit? => creditLabel(credit), null => '' }),
+              ]),
+              const SizedBox(height: CampusGap.medium),
+              Text('上课时段', style: Theme.of(context).textTheme.titleMedium),
+              const SizedBox(height: CampusGap.tight),
+              for (final meeting in course.meetings) Padding(padding: const EdgeInsets.symmetric(vertical: 4), child: DotSeparatedText(meetingLabel(meeting), style: const TextStyle(fontSize: CampusFontSize.secondary, height: 1.5))),
+              if (onEdit != null) ...[
+                const SizedBox(height: CampusGap.medium),
+                SizedBox(width: double.infinity, child: FilledButton.icon(
+                  onPressed: () {
+                    Navigator.pop(context);
+                    onEdit();
+                  },
+                  icon: const CampusIcon(CampusIcons.edit),
+                  label: const Text('编辑课程'),
+                )),
+              ],
+            ]),
+          ),
+        ),
+      ],
     ));
   });
 }

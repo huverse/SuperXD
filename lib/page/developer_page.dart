@@ -542,8 +542,8 @@ class _DeveloperToolsState extends State<_DeveloperTools> {
   @override
   Widget build(BuildContext context) {
     final colors = CampusPalette.of(context);
-    return Padding(
-      padding: const EdgeInsets.all(20),
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
       child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Text('开发者工具', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 4),
