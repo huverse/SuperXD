@@ -149,10 +149,15 @@ class ShortVideoController extends ChangeNotifier {
         }
       }
     } catch (failure, stack) {
+      if (_disposed ||
+          request.isCancelled ||
+          request != _request ||
+          (failure is ParseFailure && failure.code == ParseFailureCode.cancelled)) {
+        return;
+      }
       campusLog(
         '[ShortVideo] action=parse errorType=${failure.runtimeType}\n$stack',
       );
-      if (_disposed || request.isCancelled || request != _request) return;
       error = failure is ParseFailure
           ? failure.message
           : failure is ToolboxException

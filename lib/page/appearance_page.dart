@@ -358,32 +358,34 @@ class _AppearancePageState extends State<AppearancePage> {
     final pack = packs != null && packs.contains(id) ? packs.packs[id] : null;
     final status = pack == null ? null : packs!.statusOf(id);
     final downloading = status?.phase == FontPackPhase.downloading;
-    return Semantics(
-      selected: selected,
-      button: true,
-      label: label,
-      child: CampusSurface(
-        key: _fontAnchors[id],
+    return RepaintBoundary(
+      child: Semantics(
         selected: selected,
-        onTap: downloading ? null : () => _choose(settings, id),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(label, style: Theme.of(context).textTheme.titleMedium),
-                  const SizedBox(height: 8),
-                  Align(alignment: AlignmentDirectional.centerStart, child: _FontPreview(fontId: id, color: colors.onSurface)),
-                  if (pack != null && status != null) ..._packStatus(context, settings, colors, pack, status, selected),
-                ],
+        button: true,
+        label: label,
+        child: CampusSurface(
+          key: _fontAnchors[id],
+          selected: selected,
+          onTap: downloading ? null : () => _choose(settings, id),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(label, style: Theme.of(context).textTheme.titleMedium),
+                    const SizedBox(height: 8),
+                    Align(alignment: AlignmentDirectional.centerStart, child: _FontPreview(fontId: id, color: colors.onSurface)),
+                    if (pack != null && status != null) ..._packStatus(context, settings, colors, pack, status, selected),
+                  ],
+                ),
               ),
-            ),
-            // 下载的字体包可以删（人工决策见 domain/font_pack.dart）：本机有文件、没在下载时收在⋯里。
-            if (pack != null && packs!.hasFiles(id) && !downloading)
-              Builder(builder: (anchor) => IconButton(tooltip: '更多操作', onPressed: () => _packMenu(anchor, settings, pack, label), icon: const CampusIcon(CampusIcons.manage))),
-          ],
+              // 下载的字体包可以删（人工决策见 domain/font_pack.dart）：本机有文件、没在下载时收在⋯里。
+              if (pack != null && packs!.hasFiles(id) && !downloading)
+                Builder(builder: (anchor) => IconButton(tooltip: '更多操作', onPressed: () => _packMenu(anchor, settings, pack, label), icon: const CampusIcon(CampusIcons.manage))),
+            ],
+          ),
         ),
       ),
     );
@@ -477,40 +479,41 @@ class _AppearancePageState extends State<AppearancePage> {
             const SizedBox(height: 24),
             Text('配色', style: Theme.of(context).textTheme.titleLarge),
             const SizedBox(height: 16),
-            LayoutBuilder(
-              builder: (context, constraints) {
-                // 两列放不下“色点 + 名称 + 勾”时改单列，大字号下名称不折出孤字；按当前字体与字号实测最长名称。
-                final palettes = CampusPalette.forBrightness(Theme.of(context).brightness);
-                final labelWidth = palettes.map((palette) => campusTextWidth(context, palette.label, style: const TextStyle(fontSize: 16))).reduce(math.max);
-                final half = (constraints.maxWidth - 12) / 2;
-                final width = half >= 32 + 3 * 24 + 8 + labelWidth + 24 ? half : constraints.maxWidth;
-                return Wrap(
-                  spacing: 12,
-                  runSpacing: 12,
-                  children: [
-                    for (final palette in palettes)
-                      SizedBox(
-                        width: width,
-                        child: Semantics(
-                          selected: settings.paletteId == palette.id,
-                          button: true,
-                          label: palette.label,
-                          child: CampusSurface(
-                            padding: EdgeInsets.zero,
+            RepaintBoundary(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  // 两列放不下“色点 + 名称 + 勾”时改单列，大字号下名称不折出孤字；按当前字体与字号实测最长名称。
+                  final palettes = CampusPalette.forBrightness(Theme.of(context).brightness);
+                  final labelWidth = palettes.map((palette) => campusTextWidth(context, palette.label, style: const TextStyle(fontSize: 16))).reduce(math.max);
+                  final half = (constraints.maxWidth - 12) / 2;
+                  final width = half >= 32 + 3 * 24 + 8 + labelWidth + 24 ? half : constraints.maxWidth;
+                  return Wrap(
+                    spacing: 12,
+                    runSpacing: 12,
+                    children: [
+                      for (final palette in palettes)
+                        SizedBox(
+                          width: width,
+                          child: Semantics(
                             selected: settings.paletteId == palette.id,
-                            onTap: () => _save(
-                              () => settings.setPalette(palette.id),
-                            ),
-                            child: Container(
-                              padding: const EdgeInsets.all(16),
-                              decoration: BoxDecoration(
-                                gradient: LinearGradient(
-                                  colors: [
-                                    palette.backgroundTop,
-                                    palette.backgroundBottom,
-                                  ],
-                                ),
+                            button: true,
+                            label: palette.label,
+                            child: CampusSurface(
+                              padding: EdgeInsets.zero,
+                              selected: settings.paletteId == palette.id,
+                              onTap: () => _save(
+                                () => settings.setPalette(palette.id),
                               ),
+                              child: Container(
+                                padding: const EdgeInsets.all(16),
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    colors: [
+                                      palette.backgroundTop,
+                                      palette.backgroundBottom,
+                                    ],
+                                  ),
+                                ),
                               child: Row(
                                 children: [
                                   for (final color in [
@@ -549,6 +552,7 @@ class _AppearancePageState extends State<AppearancePage> {
                   ],
                 );
               },
+            ),
             ),
             if (settings.supportsWallpaper) ..._wallpaperSection(context, settings),
             const SizedBox(height: 24),

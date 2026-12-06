@@ -130,17 +130,19 @@ class _RenderBalanced extends RenderShiftedBox {
 
   double? _cachedMaxWidth;
   double? _cachedBalancedWidth;
+  bool _cachedWrapped = false;
 
   @override
   void markNeedsLayout() {
     _cachedMaxWidth = null;
     _cachedBalancedWidth = null;
+    _cachedWrapped = false;
     super.markNeedsLayout();
   }
 
-  // 折了行（一行放不下）且要占满时，自己的宽度取给的最大宽度。
+  // 折了行（一行放不下）且要占满时，自己的宽度取给的最大宽度；复用 _balancedWidth 已量过的固有宽度避免二次排版。
   Size _sizeFor(RenderBox child, Size childSize, BoxConstraints constraints) {
-    final wrapped = _expand && constraints.maxWidth.isFinite && child.getMaxIntrinsicWidth(double.infinity) > constraints.maxWidth;
+    final wrapped = _expand && constraints.maxWidth.isFinite && (_cachedMaxWidth == constraints.maxWidth ? _cachedWrapped : child.getMaxIntrinsicWidth(double.infinity) > constraints.maxWidth);
     return constraints.constrain(wrapped ? Size(constraints.maxWidth, childSize.height) : childSize);
   }
 
@@ -148,7 +150,9 @@ class _RenderBalanced extends RenderShiftedBox {
   double _balancedWidth(RenderBox child, double maxWidth) {
     if (!maxWidth.isFinite) return maxWidth;
     if (_cachedMaxWidth == maxWidth && _cachedBalancedWidth != null) return _cachedBalancedWidth!;
-    if (child.getMaxIntrinsicWidth(double.infinity) <= maxWidth) {
+    final intrinsic = child.getMaxIntrinsicWidth(double.infinity);
+    _cachedWrapped = intrinsic > maxWidth;
+    if (!_cachedWrapped) {
       _cachedMaxWidth = maxWidth;
       return _cachedBalancedWidth = maxWidth;
     }

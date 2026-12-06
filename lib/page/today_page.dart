@@ -223,7 +223,29 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
     widget.syncRequest?.addListener(_onSyncRequest);
     widget.autoSync?.addListener(_onAutoSync);
     _hydrateWarm();
-    _refresh();
+    if (_isWarmSignatureCurrent()) {
+      _updateToday();
+    } else {
+      _refresh();
+    }
+  }
+
+  bool _isWarmSignatureCurrent() {
+    if (_loading || _readError != null || _signature == null) return false;
+    final term = widget.gateway.peekTerms()?.firstOrNull;
+    if (term == null) return false;
+    final schedule = widget.gateway.peekSchedule(ScheduleScope.term(term));
+    final bells = widget.gateway.peekBells(term);
+    if (schedule == null || bells == null || schedule.revisionId == null) return false;
+    final signature = [
+      term.key,
+      schedule.revisionId,
+      schedule.termStartDate,
+      schedule.termLastPeriod,
+      for (final period in bells.periods)
+        '${period.period}/${period.dayPart}/${period.dayPartCode}/${period.start}/${period.end}',
+    ].join('\u0000');
+    return signature == _signature;
   }
 
   // 启动恢复已在首帧前把当前学期、课表与作息读进网关内存：这里同步取出，首屏第一帧就直接画出真实课程，不闪一次加载占位。
@@ -283,8 +305,16 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
     if (reactivated) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         if (!mounted) return;
+        await waitForCampusRouteSettle(context);
+        if (!mounted || _branchActive != true) return;
         _onSyncRequest();
-        if (!_syncing) await _refresh();
+        if (!_syncing) {
+          if (_isWarmSignatureCurrent()) {
+            _updateToday();
+          } else {
+            await _refresh();
+          }
+        }
         await _showPendingReport();
       });
     }

@@ -230,6 +230,9 @@ extension on ShellPage {
 // 1. 静息态去掉内层选中胶囊框，仅保留外层跑道形通透雾化玻璃底栏；当前项以鲜明激活色（palette.navAccent，八套深浅配色对比度 >= 4.5:1）直染填充图标与半粗体文字，高对比度无障碍模式下补充清晰轮廓框。
 // 2. 触控、按住与滑动全程零延迟触发鸿蒙同款光随指动：在独立 RepaintBoundary 画布上绘制连续跟随指尖的激活色体积漫射光晕（CONTENT）与跑道边缘动态流光轮廓（BORDER），
 //    零离屏折射着色器、零二次背景采样、拖动帧零子树组件重建，彻底消除底栏交互掉帧。
+// [人工决策-2026-12-06 16:24:45] 底栏补齐华为鸿蒙 HdsTabs 果冻弹性物理（interpolatingSpring / 体积守恒液态形变，取代刚性静态跑道）：
+// 1. 容器果冻充盈与二维牵引：触指瞬间整条悬浮跑道以弹簧充盈鼓起，手指上下偏移或拉过左右端帽时沿牵引方向阻尼拉伸、正交轴体积守恒微收，松手（含快按脉冲）以欠阻尼弹簧轻弹一次回位；
+// 2. 液态光滴与活跃项微弹：光随指动内层凝聚柔润水滴光核，随横向滑速与边缘牵引做体积守恒椭圆拉伸，跨槽切换与点按同步赋予当前活跃图标文字轻盈浮起回弹，静息态完全旁路矩阵零开销。
 class DragNavigationBar extends StatefulWidget {
   const DragNavigationBar({
     super.key,
@@ -297,9 +300,29 @@ class _DragNavigationBarState extends State<DragNavigationBar>
   // 点光源亮度进度：触指即刻柔和亮起，松手吸附回落时平滑消散。
   late final _lift = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 120),
+    duration: const Duration(milliseconds: 110),
     reverseDuration: const Duration(milliseconds: 240),
   );
+  // 果冻弹性三轴物理控制器：按压充盈（_jellyPress）与二维边缘阻尼牵引（_pullX、_pullY），静息归零时完全旁路矩阵层。
+  static final _jellyPressSpring = SpringDescription.withDampingRatio(mass: 1, stiffness: 1150, ratio: .95);
+  static final _jellyReleaseSpring = SpringDescription.withDampingRatio(mass: 1, stiffness: 310, ratio: .48);
+  static final _jellyPullReleaseSpring = SpringDescription.withDampingRatio(mass: 1, stiffness: 360, ratio: .54);
+  static const _jellyTolerance = Tolerance(distance: .02, velocity: .30);
+  late final _jellyPress = AnimationController.unbounded(vsync: this);
+  late final _pullX = AnimationController.unbounded(vsync: this);
+  late final _pullY = AnimationController.unbounded(vsync: this);
+  late final Listenable _jellyShellListenable = Listenable.merge([
+    _jellyPress,
+    _pullX,
+    _pullY,
+    _velocity,
+    _position,
+  ]);
+  late final Listenable _jellyRowListenable = Listenable.merge([
+    _jellyPress,
+    _pullX,
+    _pullY,
+  ]);
   // 外层跑道坐标系下的实时触点与快按落点锚定（仅驱动独立光晕画布重绘，不触发组件树 build）。
   final _pointerOuter = ValueNotifier<Offset?>(null);
   final _tapAnchorOuter = ValueNotifier<Offset?>(null);
@@ -341,6 +364,87 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     if (next == _activeTab.value) return;
     _activeTab.value = next;
     if (haptic && _dragging) HapticFeedback.selectionClick();
+  }
+
+  void _pressJelly(Offset outer, Size outerSize) {
+    if (!_lightEnabled(context)) return;
+    _pullX.stop();
+    _pullY.stop();
+    _updatePull(outer, outerSize, immediate: true);
+    _jellyPress.animateWith(
+      SpringSimulation(_jellyPressSpring, _jellyPress.value, 1, _jellyPress.velocity, tolerance: _jellyTolerance),
+    );
+  }
+
+  void _updatePull(Offset outer, Size outerSize, {bool immediate = false}) {
+    if (outerSize.isEmpty || !_lightEnabled(context)) return;
+    final innerWidth = math.max(1.0, outerSize.width - 16);
+    final slotWidth = innerWidth / 4;
+    final firstCenter = 8 + .5 * slotWidth;
+    final lastCenter = 8 + 3.5 * slotWidth;
+    final overX = outer.dx < firstCenter
+        ? outer.dx - firstCenter
+        : (outer.dx > lastCenter ? outer.dx - lastCenter : 0.0);
+    final rawX = overX / 48.0;
+    final targetX = rawX / (1 + rawX.abs());
+    final rawY = (outer.dy - outerSize.height * .5) / 52.0;
+    final targetY = rawY / (1 + rawY.abs());
+    if (immediate) {
+      _pullX.value = targetX * .55;
+      _pullY.value = targetY * .55;
+      return;
+    }
+    if ((targetX - _pullX.value).abs() >= .006 || (targetX == 0 && _pullX.value != 0)) {
+      _pullX.value = targetX == 0 && _pullX.value.abs() < .01 ? 0 : _pullX.value * .35 + targetX * .65;
+    }
+    if ((targetY - _pullY.value).abs() >= .006 || (targetY == 0 && _pullY.value != 0)) {
+      _pullY.value = targetY == 0 && _pullY.value.abs() < .01 ? 0 : _pullY.value * .35 + targetY * .65;
+    }
+  }
+
+  void _releaseJelly({bool quickTap = false}) {
+    if (!mounted || !_lightEnabled(context)) {
+      _jellyPress.value = 0;
+      _pullX.value = 0;
+      _pullY.value = 0;
+      return;
+    }
+    final pressVelocity = quickTap && _jellyPress.value < .65
+        ? math.max(_jellyPress.velocity, 3.6)
+        : _jellyPress.velocity;
+    if (_jellyPress.value.abs() > .001 || pressVelocity.abs() > .01) {
+      _jellyPress
+          .animateWith(
+            SpringSimulation(_jellyReleaseSpring, _jellyPress.value, 0, pressVelocity, tolerance: _jellyTolerance),
+          )
+          .whenCompleteOrCancel(() {
+            if (mounted && _pointer == null && !_jellyPress.isAnimating) _jellyPress.value = 0;
+          });
+    } else {
+      _jellyPress.value = 0;
+    }
+    if (_pullX.value.abs() > .001) {
+      _pullX
+          .animateWith(
+            SpringSimulation(_jellyPullReleaseSpring, _pullX.value, 0, _pullX.velocity, tolerance: _jellyTolerance),
+          )
+          .whenCompleteOrCancel(() {
+            if (mounted && _pointer == null && !_pullX.isAnimating) _pullX.value = 0;
+          });
+    } else {
+      _pullX.value = 0;
+    }
+    if (_pullY.value.abs() > .001) {
+      _pullY
+          .animateWith(
+            SpringSimulation(_jellyPullReleaseSpring, _pullY.value, 0, _pullY.velocity, tolerance: _jellyTolerance),
+          )
+          .whenCompleteOrCancel(() {
+            if (mounted && _pointer == null && !_pullY.isAnimating) _pullY.value = 0;
+          });
+    } else {
+      _pullY.value = 0;
+    }
   }
 
   void _onPositionChanged() => _syncActiveTab(haptic: true);
@@ -432,6 +536,7 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     _committedIndex = widget.selected;
     _syncActiveTab();
     _stopDecay();
+    _releaseJelly();
     _settle(widget.selected);
   }
 
@@ -449,6 +554,12 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     _position.stop();
     _position.value = _slotFor(widget.selected);
     _lift.value = 0;
+    _jellyPress.stop();
+    _jellyPress.value = 0;
+    _pullX.stop();
+    _pullX.value = 0;
+    _pullY.stop();
+    _pullY.value = 0;
     _syncActiveTab();
   }
 
@@ -519,6 +630,9 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     _stopDecay();
     _position.stop();
     _lift.stop();
+    _jellyPress.stop();
+    _pullX.stop();
+    _pullY.stop();
     super.deactivate();
   }
 
@@ -534,6 +648,9 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     WidgetsBinding.instance.removeObserver(this);
     _position.dispose();
     _lift.dispose();
+    _jellyPress.dispose();
+    _pullX.dispose();
+    _pullY.dispose();
     super.dispose();
   }
 
@@ -542,56 +659,109 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     return CampusGlassScope.tierOf(context, ready: campusGlassReady.value) != CampusGlassTier.solid;
   }
 
-  @override
-  Widget build(BuildContext context) => GlassPanel(
-    edge: GlassEdge.top,
-    floating: true,
-    child: _bar(context),
-  );
+  CampusBarJellyMetrics _computeJelly(double barWidth) {
+    final p = _jellyPress.value.clamp(-.25, 1.35);
+    final px = _pullX.value.clamp(-1.2, 1.2);
+    final py = _pullY.value.clamp(-1.2, 1.2);
+    final vel = (_position.isAnimating ? _position.velocity : _velocity.value).clamp(-10.0, 10.0);
+    if (p.abs() < .001 && px.abs() < .001 && py.abs() < .001 && vel.abs() < .01) {
+      return CampusBarJellyMetrics.identity;
+    }
+    final speed = (vel.abs() / 8.5).clamp(0.0, 1.0);
+    final baseScaleX = 1.0 + .024 * p;
+    final baseScaleY = 1.0 + .056 * p;
+    final stretch = .030 * px.abs() + .024 * speed - .028 * py.abs();
+    final scaleX = baseScaleX * (1.0 + stretch);
+    final scaleY = baseScaleY / (1.0 + stretch * .62);
+    final capAnchorShift = .36 * barWidth * (scaleX - baseScaleX) * px.sign;
+    final translateX = 5.4 * px + capAnchorShift;
+    final translateY = 5.8 * py - .85 * p;
+    return CampusBarJellyMetrics(
+      scaleX: scaleX,
+      scaleY: scaleY,
+      translateX: translateX,
+      translateY: translateY,
+      rowTranslateX: 0,
+      rowTranslateY: translateY * .72,
+    );
+  }
 
-  Widget _bar(BuildContext context) {
+  @override
+  Widget build(BuildContext context) {
     final innerHeight = DragNavigationBar.heightOf(context);
+    final outerHeight = innerHeight + 8;
     final highContrast = MediaQuery.highContrastOf(context);
     return SizedBox(
-      height: innerHeight + 8,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          // 鸿蒙 HdsTabs 光随指动层：独立重绘边界承载触点径向光晕与跑道边缘流光，滑动全程 0 子树组件重建。
-          Positioned.fill(
-            child: IgnorePointer(
-              child: RepaintBoundary(
-                child: ListenableBuilder(
-                  listenable: Listenable.merge([campusGlassReady, campusOverlayDepth]),
-                  builder: (context, _) {
-                    final palette = CampusPalette.of(context);
-                    return CustomPaint(
-                      key: const ValueKey('navigation-point-light'),
-                      painter: HarmonyBarLightPainter(
-                        position: _position,
-                        lift: _lift,
-                        pointerOuter: _pointerOuter,
-                        tapAnchorOuter: _tapAnchorOuter,
-                        velocity: _velocity,
-                        enabled: _lightEnabled(context),
-                        accent: palette.accent,
-                        isDark: palette.isDark,
-                      ),
+      height: outerHeight,
+      child: LayoutBuilder(
+        builder: (context, outerConstraints) {
+          final outerWidth = outerConstraints.maxWidth;
+          final outerSize = Size(outerWidth, outerHeight);
+          final slotWidth = math.max(1.0, (outerWidth - 16) / 4);
+          final glassShell = GlassPanel(
+            edge: GlassEdge.top,
+            floating: true,
+            child: SizedBox.expand(
+              child: IgnorePointer(
+                child: RepaintBoundary(
+                  child: ListenableBuilder(
+                    listenable: Listenable.merge([campusGlassReady, campusOverlayDepth]),
+                    builder: (context, _) {
+                      final palette = CampusPalette.of(context);
+                      return CustomPaint(
+                        key: const ValueKey('navigation-point-light'),
+                        painter: HarmonyBarLightPainter(
+                          position: _position,
+                          lift: _lift,
+                          pointerOuter: _pointerOuter,
+                          tapAnchorOuter: _tapAnchorOuter,
+                          velocity: _velocity,
+                          jellyPress: _jellyPress,
+                          pullX: _pullX,
+                          enabled: _lightEnabled(context),
+                          accent: palette.accent,
+                          isDark: palette.isDark,
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
+          );
+          return Stack(
+            fit: StackFit.expand,
+            clipBehavior: Clip.none,
+            children: [
+              // 鸿蒙果冻弹性悬浮跑道层（含点光源液态水滴与流光边）：常驻同一个 RenderTransform 节点避免按压/松手重挂载 GlassPanel，
+              // 静息态传入单位矩阵由 RenderTransform 原生零开销直通绘制（不建 TransformLayer）。
+              Positioned.fill(
+                child: AnimatedBuilder(
+                  animation: _jellyShellListenable,
+                  child: glassShell,
+                  builder: (context, child) {
+                    final jelly = _computeJelly(outerWidth);
+                    final transform = jelly.isIdentity
+                        ? Matrix4.identity()
+                        : (Matrix4.identity()
+                            ..translateByDouble(jelly.translateX, jelly.translateY, 0, 1)
+                            ..scaleByDouble(jelly.scaleX, jelly.scaleY, 1, 1));
+                    return Transform(
+                      key: const ValueKey('navigation-jelly-shell'),
+                      alignment: Alignment.center,
+                      transformHitTests: false,
+                      transform: transform,
+                      child: child,
                     );
                   },
                 ),
               ),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            // 栏里的字（名字与未读角标）最多放大到 labelMaxScale 倍，见 heightOf 上的人工决策。
-            child: MediaQuery.withClampedTextScaling(
-              maxScaleFactor: DragNavigationBar.labelMaxScale,
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final slotWidth = constraints.maxWidth / 4;
-                  return Listener(
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                // 栏里的字（名字与未读角标）最多放大到 labelMaxScale 倍，见 heightOf 上的人工决策。
+                child: MediaQuery.withClampedTextScaling(
+                  maxScaleFactor: DragNavigationBar.labelMaxScale,
+                  child: Listener(
                     onPointerDown: (event) {
                       if (_pointer != null) return;
                       _pointer = event.pointer;
@@ -608,6 +778,7 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                       _holdTimer?.cancel();
                       if (_lightEnabled(context)) {
                         _lift.forward();
+                        _pressJelly(outer, outerSize);
                       }
                       if (!MediaQuery.disableAnimationsOf(context)) {
                         _holdTimer = Timer(_holdCommitDelay, () {
@@ -629,6 +800,7 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                       final previousOuter = _pointerOuter.value;
                       if (previousOuter == null || (outer - previousOuter).distance >= 1.0) {
                         _pointerOuter.value = outer;
+                        _updatePull(outer, outerSize);
                       }
                       if (!_dragging) return;
                       final slot = _slotAt(event.position);
@@ -650,6 +822,7 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                       _lastGlobal = null;
                       _pointerOuter.value = null;
                       _stopDecay();
+                      _releaseJelly(quickTap: !dragging && !held);
                       if (dragging || held) {
                         _tapAnchorOuter.value = null;
                         _tapCommitted = true;
@@ -688,6 +861,7 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                         if (_pointer != null) _cancel();
                       },
                       child: Stack(
+                        clipBehavior: Clip.none,
                         children: [
                           // 槽位几何锚点（常规模式零绘制，不套内层胶囊框；高对比度模式绘清晰轮廓框辅助定位）。
                           AnimatedBuilder(
@@ -714,40 +888,67 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                                     key: ValueKey('navigation-capsule'),
                                   ),
                           ),
-                          ValueListenableBuilder<int>(
-                            valueListenable: _activeTab,
-                            builder: (context, active, _) {
-                              final palette = CampusPalette.of(context);
-                              final activeColor = palette.navAccent;
-                              final inactiveColor = palette.onSurfaceVariant;
-                              return Row(
-                                children: [
-                                  for (var index = 0; index < labels.length; index++)
-                                    Expanded(
-                                      child: Semantics(
-                                        button: true,
-                                        selected: index == widget.selected,
-                                        label: _badge(index) > 0
-                                            ? '${labels[index]}，${_badge(index)} 条未读'
-                                            : _dot(index)
-                                            ? '${labels[index]}，有新的'
-                                            : labels[index],
-                                        child: InkWell(
-                                          borderRadius: BorderRadius.circular(24),
-                                          // 底栏按压反馈由鸿蒙光随指动承担，不叠常规灰暗按压底块。
-                                          highlightColor: Colors.transparent,
-                                          onTap: () {
-                                            if (_tapCommitted) {
-                                              _tapCommitted = false;
-                                              return;
-                                            }
-                                            if (_pointer != null || _dragging) return;
-                                            if (index == widget.selected) widget.onReselected?.call(index);
-                                            _commit(index);
-                                          },
-                                          child: Column(
-                                            mainAxisAlignment: MainAxisAlignment.center,
-                                            children: [
+                          AnimatedBuilder(
+                            animation: _jellyRowListenable,
+                            builder: (context, child) {
+                              final jelly = _computeJelly(outerWidth);
+                              return Transform.translate(
+                                offset: jelly.rowTranslateY.abs() < .01
+                                    ? Offset.zero
+                                    : Offset(0, jelly.rowTranslateY),
+                                transformHitTests: false,
+                                child: child,
+                              );
+                            },
+                            child: ValueListenableBuilder<int>(
+                              valueListenable: _activeTab,
+                              builder: (context, active, _) {
+                                final palette = CampusPalette.of(context);
+                                final activeColor = palette.navAccent;
+                                final inactiveColor = palette.onSurfaceVariant;
+                                return Row(
+                                  children: [
+                                    for (var index = 0; index < labels.length; index++)
+                                      Expanded(
+                                        child: Semantics(
+                                          button: true,
+                                          selected: index == widget.selected,
+                                          label: _badge(index) > 0
+                                              ? '${labels[index]}，${_badge(index)} 条未读'
+                                              : _dot(index)
+                                              ? '${labels[index]}，有新的'
+                                              : labels[index],
+                                          child: InkWell(
+                                            borderRadius: BorderRadius.circular(24),
+                                            // 底栏按压反馈由鸿蒙光随指动承担，不叠常规灰暗按压底块。
+                                            highlightColor: Colors.transparent,
+                                            onTap: () {
+                                              if (_tapCommitted) {
+                                                _tapCommitted = false;
+                                                return;
+                                              }
+                                              if (_pointer != null || _dragging) return;
+                                              if (index == widget.selected) widget.onReselected?.call(index);
+                                              _commit(index);
+                                            },
+                                            child: AnimatedBuilder(
+                                              animation: _jellyPress,
+                                              builder: (context, tabChild) {
+                                                final raw = active == index ? _jellyPress.value.clamp(-.18, 1.25) : 0.0;
+                                                final p = raw.abs() < .002 ? 0.0 : raw;
+                                                return Transform.translate(
+                                                  offset: p == 0 ? Offset.zero : Offset(0, -1.5 * p),
+                                                  transformHitTests: false,
+                                                  child: Transform.scale(
+                                                    scale: p == 0 ? 1.0 : 1.0 + .068 * p,
+                                                    transformHitTests: false,
+                                                    child: tabChild,
+                                                  ),
+                                                );
+                                              },
+                                              child: Column(
+                                                mainAxisAlignment: MainAxisAlignment.center,
+                                                children: [
                                               Stack(clipBehavior: Clip.none, children: [
                                                 CampusMorphIcon(
                                                   from: icons[index],
@@ -776,15 +977,16 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                                                     child: SizedBox.square(dimension: 8, child: DecoratedBox(decoration: BoxDecoration(color: palette.dangerFill, shape: BoxShape.circle))),
                                                   ),
                                               ]),
-                                              const SizedBox(height: CampusGap.hairline),
-                                              Text(
-                                                labels[index],
-                                                style: DragNavigationBar.labelStyle.copyWith(
-                                                  color: active == index ? activeColor : inactiveColor,
-                                                  fontWeight: active == index ? FontWeight.w600 : FontWeight.w400,
+                                                const SizedBox(height: CampusGap.hairline),
+                                                Text(
+                                                  labels[index],
+                                                  style: DragNavigationBar.labelStyle.copyWith(
+                                                    color: active == index ? activeColor : inactiveColor,
+                                                    fontWeight: active == index ? FontWeight.w600 : FontWeight.w400,
+                                                  ),
                                                 ),
-                                              ),
-                                            ],
+                                              ],
+                                            ),
                                           ),
                                         ),
                                       ),
@@ -793,23 +995,59 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                               );
                             },
                           ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
-                  );
-                },
+                  ),
+                ),
               ),
             ),
-          ),
-        ],
-      ),
-    );
-  }
+          ],
+        );
+      },
+    ),
+  );
+}
 }
 
-// 华为鸿蒙 HdsTabs 光随指动绘制器（pointLight + IlluminatedType.BORDER_CONTENT）：
-// 1. CONTENT 层：指尖中心柔和扩散的激活色体积光晕，随跑道圆弧裁剪自然收束；
-// 2. BORDER 层：以指尖为圆心点亮外层跑道上下沿与两端圆弧的高光细边。
+@immutable
+class CampusBarJellyMetrics {
+  const CampusBarJellyMetrics({
+    required this.scaleX,
+    required this.scaleY,
+    required this.translateX,
+    required this.translateY,
+    required this.rowTranslateX,
+    required this.rowTranslateY,
+  });
+
+  static const identity = CampusBarJellyMetrics(
+    scaleX: 1,
+    scaleY: 1,
+    translateX: 0,
+    translateY: 0,
+    rowTranslateX: 0,
+    rowTranslateY: 0,
+  );
+
+  final double scaleX;
+  final double scaleY;
+  final double translateX;
+  final double translateY;
+  final double rowTranslateX;
+  final double rowTranslateY;
+
+  bool get isIdentity =>
+      (scaleX - 1).abs() < .001 &&
+      (scaleY - 1).abs() < .001 &&
+      translateX.abs() < .01 &&
+      translateY.abs() < .01;
+}
+
+// 华为鸿蒙 HdsTabs 光随指动 + 液态果冻水滴绘制器（pointLight + IlluminatedType.BORDER_CONTENT）：
+// 1. CONTENT 外晕层：随横向滑速与边缘牵引做体积守恒椭圆拉伸的激活色漫射光晕；
+// 2. CONTENT 水滴核：指尖中心柔润凝聚的果冻水滴高光体，滑动时沿轨迹丝滑拉长、落定回弹凝聚；
+// 3. BORDER 边缘层：以指尖为圆心点亮外层跑道上下沿与两端圆弧的高光流光细边。
 class HarmonyBarLightPainter extends CustomPainter {
   HarmonyBarLightPainter({
     required this.position,
@@ -817,16 +1055,20 @@ class HarmonyBarLightPainter extends CustomPainter {
     required this.pointerOuter,
     required this.tapAnchorOuter,
     required this.velocity,
+    required this.jellyPress,
+    required this.pullX,
     required this.enabled,
     required this.accent,
     required this.isDark,
-  }) : super(repaint: Listenable.merge([position, lift, pointerOuter, velocity]));
+  }) : super(repaint: Listenable.merge([position, lift, pointerOuter, velocity, jellyPress, pullX]));
 
   final AnimationController position;
   final Animation<double> lift;
   final ValueListenable<Offset?> pointerOuter;
   final ValueListenable<Offset?> tapAnchorOuter;
   final ValueListenable<double> velocity;
+  final Animation<double> jellyPress;
+  final Animation<double> pullX;
   final bool enabled;
   final Color accent;
   final bool isDark;
@@ -836,6 +1078,13 @@ class HarmonyBarLightPainter extends CustomPainter {
 
   double get currentVelocity =>
       position.isAnimating ? position.velocity : velocity.value;
+
+  double get jellyStretchX {
+    if (!enabled) return 1.0;
+    final v = currentVelocity.abs().clamp(0.0, 10.0);
+    final px = pullX.value.abs().clamp(0.0, 1.2);
+    return 1.0 + (v * .058).clamp(0.0, .42) + px * .14;
+  }
 
   Offset centerForSize(Size size) {
     final innerWidth = math.max(1.0, size.width - 16);
@@ -865,41 +1114,77 @@ class HarmonyBarLightPainter extends CustomPainter {
       Radius.circular(size.height / 2),
     );
 
-    final haloRadius = math.max(slotWidth * 1.18, 98.0);
-    final coreColor = Color.lerp(accent, Colors.white, isDark ? .26 : .22)!;
+    final vel = currentVelocity.clamp(-10.0, 10.0);
+    final stretchX = jellyStretchX;
+    final squashY = 1.0 / math.sqrt(stretchX);
+    final trailX = (-vel * 2.1).clamp(-11.0, 11.0);
+    final pressBoost = (1.0 + .12 * jellyPress.value.clamp(-.2, 1.2)).clamp(.85, 1.16);
+
+    final haloRadius = math.max(slotWidth * 1.16, 96.0);
+    final coreColor = Color.lerp(accent, Colors.white, isDark ? .28 : .24)!;
+    final dropletGlow = Color.lerp(Colors.white, accent, isDark ? .48 : .42)!;
+
     canvas
       ..save()
       ..clipRRect(stadium)
+      ..save()
+      ..translate(center.dx + trailX * .32, center.dy)
+      ..scale(stretchX, squashY)
       ..drawCircle(
-        center,
+        Offset.zero,
         haloRadius,
         Paint()
           ..shader = RadialGradient(
             colors: [
-              coreColor.withValues(alpha: (isDark ? .56 : .50) * alphaScale),
-              accent.withValues(alpha: (isDark ? .42 : .38) * alphaScale),
-              accent.withValues(alpha: (isDark ? .18 : .16) * alphaScale),
-              accent.withValues(alpha: (isDark ? .05 : .04) * alphaScale),
+              coreColor.withValues(alpha: ((isDark ? .52 : .46) * alphaScale * pressBoost).clamp(0.0, .68)),
+              accent.withValues(alpha: ((isDark ? .40 : .36) * alphaScale).clamp(0.0, .54)),
+              accent.withValues(alpha: ((isDark ? .17 : .15) * alphaScale).clamp(0.0, .28)),
+              accent.withValues(alpha: ((isDark ? .05 : .04) * alphaScale).clamp(0.0, .10)),
               accent.withValues(alpha: 0),
             ],
             stops: const [0, .28, .58, .84, 1],
-          ).createShader(Rect.fromCircle(center: center, radius: haloRadius)),
+          ).createShader(Rect.fromCircle(center: Offset.zero, radius: haloRadius)),
       )
       ..restore();
 
+    // 柔润果冻水滴内核：体积守恒横向拉伸，赋予光源可感知的果冻软弹凝聚体质感。
+    final dropStretchX = stretchX * 1.08;
+    final dropSquashY = 1.0 / math.sqrt(dropStretchX);
+    final dropRx = math.max(slotWidth * .46, 38.0);
+    final dropRy = size.height * .44;
+    canvas
+      ..save()
+      ..translate(center.dx + trailX * .14, center.dy)
+      ..scale(dropStretchX, dropSquashY * (dropRy / dropRx))
+      ..drawCircle(
+        Offset.zero,
+        dropRx,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              dropletGlow.withValues(alpha: ((isDark ? .30 : .34) * alphaScale * pressBoost).clamp(0.0, .46)),
+              coreColor.withValues(alpha: ((isDark ? .16 : .18) * alphaScale).clamp(0.0, .26)),
+              accent.withValues(alpha: 0),
+            ],
+            stops: const [0, .54, 1],
+          ).createShader(Rect.fromCircle(center: Offset.zero, radius: dropRx)),
+      )
+      ..restore()
+      ..restore();
+
     final rimRadius = math.max(slotWidth * 1.56, 134.0);
-    final rimBright = Color.lerp(Colors.white, accent, isDark ? .30 : .22)!;
+    final rimBright = Color.lerp(Colors.white, accent, isDark ? .28 : .20)!;
     final rimMid = Color.lerp(Colors.white, accent, .46)!;
     canvas.drawRRect(
       stadium.deflate(.68),
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.36
+        ..strokeWidth = 1.42
         ..shader = RadialGradient(
           colors: [
-            rimBright.withValues(alpha: (isDark ? .82 : .95) * alphaScale),
-            rimMid.withValues(alpha: (isDark ? .38 : .52) * alphaScale),
-            accent.withValues(alpha: (isDark ? .10 : .14) * alphaScale),
+            rimBright.withValues(alpha: ((isDark ? .86 : .96) * alphaScale * pressBoost).clamp(0.0, 1.0)),
+            rimMid.withValues(alpha: ((isDark ? .40 : .54) * alphaScale).clamp(0.0, .70)),
+            accent.withValues(alpha: ((isDark ? .11 : .15) * alphaScale).clamp(0.0, .25)),
             accent.withValues(alpha: 0),
           ],
           stops: const [0, .42, .78, 1],
@@ -916,5 +1201,7 @@ class HarmonyBarLightPainter extends CustomPainter {
       oldDelegate.lift != lift ||
       oldDelegate.pointerOuter != pointerOuter ||
       oldDelegate.tapAnchorOuter != tapAnchorOuter ||
-      oldDelegate.velocity != velocity;
+      oldDelegate.velocity != velocity ||
+      oldDelegate.jellyPress != jellyPress ||
+      oldDelegate.pullX != pullX;
 }

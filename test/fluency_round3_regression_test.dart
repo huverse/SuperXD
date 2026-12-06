@@ -32,6 +32,15 @@ import 'package:superxd/theme/campus_prose.dart';
 import 'package:superxd/theme/campus_side_drawer.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:go_router/go_router.dart';
+import 'package:superxd/app_diagnostics.dart';
+import 'package:superxd/page/side_drawer.dart';
+import 'package:superxd/toolbox/short_video/parse_coordinator.dart';
+import 'package:superxd/toolbox/short_video/parse_result.dart';
+import 'package:superxd/toolbox/short_video/parse_source.dart';
+import 'package:superxd/toolbox/short_video/short_video_controller.dart';
+import 'package:superxd/toolbox/short_video/short_video_service.dart';
+import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/short_video/short_video_page.dart';
 import 'package:superxd/toolbox/short_video/short_video_store.dart';
 import 'package:superxd/toolbox/toolbox_store.dart';
@@ -401,4 +410,189 @@ void main() {
     expect(logs.any((line) => line.contains('[EduPlugins] action=refresh state=unavailable detail=目录服务器返回 404')), isTrue);
     expect(logs.any((line) => line.contains('[EduPlugins] action=refresh errorType=')), isFalse, reason: '目录尚未发布返回 404 时不应刷异常堆栈');
   });
+
+  testWidgets('隐私政策高速惯性滑动期间按返回退出时，首帧立即刹停滚动，不与退场平移叠帧竞争光栅预算', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(411, 890));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        scrollBehavior: const CampusScrollBehavior(),
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: FilledButton(
+              onPressed: () => unawaited(
+                Navigator.push(
+                  context,
+                  CampusPageRoute<void>(
+                    name: 'LegalPrivacy',
+                    builder: (_) => const LegalPage(privacy: true),
+                  ),
+                ),
+              ),
+              child: const Text('查看隐私政策'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('查看隐私政策'));
+    await tester.pumpAndSettle();
+
+    final scrollable = find.descendant(of: find.byType(LegalPage), matching: find.byType(Scrollable));
+    final position = tester.state<ScrollableState>(scrollable).position;
+    await tester.fling(scrollable, const Offset(0, -640), 2800);
+    await tester.pump(const Duration(milliseconds: 32));
+    expect(position.isScrollingNotifier.value, isTrue, reason: '此时隐私政策仍处于高速惯性滚动中');
+
+    Navigator.of(tester.element(find.byType(LegalPage))).pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(position.isScrollingNotifier.value, isFalse, reason: '退场启动首帧立即冻结惯性滚动活动');
+    final frozenPixels = position.pixels;
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(position.pixels, frozenPixels, reason: '320ms 退场滑出全程不再继续滚出新段落');
+
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('今天页侧边栏点开常用入口推入新页面时，首帧立即关闭顶部渐进模糊', (tester) async {
+    final fixtures = pageFixtures();
+    final session = AppSession(FixtureAccounts(FixtureCampusGateway(readText: (name) async => fixtures[name]!), signedIn: true));
+    await session.restore();
+    final nav = QuickNav(memory: FileQuickNavMemory.memory(const QuickNavPrefs()));
+    final display = DisplaySettings.memory();
+    await display.setGlassMode('full');
+    await tester.pumpWidget(
+      SuperXdApp(
+        session: session,
+        backgroundPhase: .18,
+        services: AppServices(display: display, quickNav: nav),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('侧栏'));
+    await tester.pumpAndSettle();
+    CampusFogScroll drawerFog() => tester.widget<CampusFogScroll>(
+      find.descendant(of: find.byType(SideDrawerPanel), matching: find.byType(CampusFogScroll)).first,
+    );
+    expect(drawerFog().blur, isTrue);
+
+    await tester.tap(find.descendant(of: find.byType(SideDrawerPanel), matching: find.text('课表')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 32));
+    expect(drawerFog().blur, isFalse, reason: '推入子页面首帧起即摘掉双通道 ProgressiveBlur 着色器');
+
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox());
+    display.dispose();
+    session.dispose();
+  });
+
+  testWidgets('视频解析中途取消或退出时不刷异常堆栈，且命令式 push 路由完整记入诊断日志', (tester) async {
+    final logs = <String>[];
+    final previousSink = campusLog;
+    final previousDiag = campusDiagnostics;
+    campusLog = logs.add;
+    campusDiagnostics = true;
+    addTearDown(() {
+      campusLog = previousSink;
+      campusDiagnostics = previousDiag;
+    });
+
+    final fixture = ToolboxFixture();
+    await tester.runAsync(fixture.initialize);
+    addTearDown(() => tester.runAsync(fixture.close));
+
+    await tester.runAsync(() async {
+      await fixture.store.grantConsent('pending', '1');
+      final gate = Completer<ParseResult>();
+      final slowProvider = _PendingParseProvider(gate);
+      final coordinator = ParseCoordinator([slowProvider]);
+      final service = ShortVideoService(
+        store: fixture.shortVideo.store,
+        coordinator: coordinator,
+        downloads: fixture.manager,
+        consents: fixture.store,
+      );
+      final controller = ShortVideoController(service);
+      final future = controller.parse('https://v.douyin.com/abc/');
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      controller.dispose();
+      await future;
+    });
+
+    expect(
+      logs.where((line) => line.contains('[ShortVideo]') && line.contains('errorType=')),
+      isEmpty,
+      reason: '退出页面取消在途解析请求不应在主线程格式化打印异常堆栈',
+    );
+
+    final router = GoRouter(
+      initialLocation: '/today',
+      routes: [
+        GoRoute(
+          path: '/today',
+          builder: (context, _) => Scaffold(
+            body: FilledButton(
+              onPressed: () => unawaited(context.push('/toolbox/short_video')),
+              child: const Text('直推视频解析'),
+            ),
+          ),
+        ),
+        GoRoute(
+          path: '/toolbox/short_video',
+          builder: (context, _) => const Scaffold(body: Text('短视频页')),
+        ),
+      ],
+    );
+    final stopWatch = watchRoutes(router);
+    addTearDown(() {
+      stopWatch();
+      router.dispose();
+    });
+    await tester.pumpWidget(MaterialApp.router(theme: campusTheme(), routerConfig: router));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('直推视频解析'));
+    await tester.pumpAndSettle();
+    expect(logs, contains('[Route] action=change path=/toolbox/short_video'));
+    await tester.pumpWidget(const SizedBox());
+  });
+}
+
+class _PendingParseProvider implements ParseProvider {
+  _PendingParseProvider(this._gate);
+  final Completer<ParseResult> _gate;
+
+  @override
+  final ParseSource source = const ParseSource(
+    id: 'pending',
+    name: '慢源',
+    host: 'example.com',
+    version: '1',
+    consentVersion: '1',
+    interval: Duration.zero,
+  );
+
+  @override
+  bool supports(Uri uri) => true;
+
+  @override
+  Future<ParseResult> resolve(Uri uri, ToolboxCancellation cancellation) {
+    final completer = Completer<ParseResult>();
+    cancellation.signal.then((_) {
+      if (!completer.isCompleted) {
+        completer.completeError(const ParseFailure(ParseFailureCode.cancelled, '操作已取消'));
+      }
+    });
+    _gate.future.then((value) {
+      if (!completer.isCompleted) completer.complete(value);
+    });
+    return completer.future;
+  }
+
+  @override
+  void close() {}
 }

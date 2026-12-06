@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:go_router/go_router.dart';
 
 import 'package:superxd/domain/campus_gateway.dart';
@@ -46,18 +47,31 @@ class MessagePage extends StatefulWidget {
 
 class _MessagePageState extends State<MessagePage> {
   bool _visible = false;
+  Duration? _lastAutoRefreshAt;
 
   SocialService get _social => widget.social!;
 
   // 分支重新可见时拉一次信箱并核对好友列表（被对方解除的标出来）；平时的新消息由服务的前台长轮询送达。
+  // 等候切栏与返回转场落定并节流自动刷新，避免底栏快速来回拖滑时中途切过的消息分支叠发网络请求。
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final visible = TickerMode.valuesOf(context).enabled;
     // 刷新会同步通知监听者，不能在构建期间发起，放到这一帧之后。
     if (visible && !_visible && widget.social != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _refresh(reconcile: true);
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted) return;
+        await waitForCampusRouteSettle(context);
+        if (!mounted || !TickerMode.valuesOf(context).enabled) return;
+        final stamp = SchedulerBinding.instance.currentSystemFrameTimeStamp;
+        if (_lastAutoRefreshAt != null &&
+            stamp > Duration.zero &&
+            stamp >= _lastAutoRefreshAt! &&
+            stamp - _lastAutoRefreshAt! < const Duration(seconds: 3)) {
+          return;
+        }
+        _lastAutoRefreshAt = stamp;
+        await _refresh(reconcile: true);
       });
     }
     _visible = visible;

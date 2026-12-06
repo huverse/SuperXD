@@ -49,11 +49,16 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
   // 列表往上滚了多远（左上角签名换成 Newsreader 的进度跟着它）。
   final _scroll = ValueNotifier<double>(0);
   final _settled = ValueNotifier<bool>(true);
+  // 推入子页面期间立即摘掉渐进模糊，并冻结 _go 触发的最近列表重排，避免滑入首帧与侧栏重建、双通道模糊着色器抢预算。
+  final _covered = ValueNotifier<bool>(false);
   final _query = TextEditingController();
   final _focus = FocusNode();
   late final _ink = AnimationController(vsync: this, duration: const Duration(milliseconds: 1800), value: _signatureWritten ? 1 : 0);
   CampusSideDrawerState? _drawer;
+  Animation<double>? _covering;
   bool _armed = false;
+  bool _launching = false;
+  ({List<QuickEntry> entries, Map<String, QuickEntry> byId, List<QuickEntry> pinned, List<QuickEntry> recent, List<QuickEntry> searchRecent})? _snapshot;
   final _changes = <StreamSubscription<void>>[];
 
   @override
@@ -61,17 +66,31 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     super.initState();
     // 解锁、灰度变了，看得见的入口跟着变。
     for (final changes in widget.catalog.changes) {
-      _changes.add(changes.listen((_) => setState(() {})));
+      _changes.add(changes.listen((_) {
+        _snapshot = null;
+        setState(() {});
+      }));
     }
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final covering = ModalRoute.of(context)?.secondaryAnimation;
+    if (covering != _covering) {
+      _covering?.removeStatusListener(_coveringStatus);
+      _covering = covering?..addStatusListener(_coveringStatus);
+      _covered.value = covering != null && !covering.isDismissed;
+    }
     final drawer = CampusSideDrawer.maybeOf(context);
     if (drawer == _drawer) return;
     _detach();
     _drawer = drawer?..progress.addListener(_progressed)..expanded.addListener(_searchChanged)..expansion.addStatusListener(_expansionStatus);
+  }
+
+  void _coveringStatus(AnimationStatus status) {
+    if (status.isCompleted || status.isDismissed) _launching = false;
+    _covered.value = !status.isDismissed;
   }
 
   void _detach() => _drawer
@@ -81,6 +100,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
 
   @override
   void dispose() {
+    _covering?.removeStatusListener(_coveringStatus);
     _detach();
     for (final subscription in _changes) {
       unawaited(subscription.cancel());
@@ -88,6 +108,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     _pull.dispose();
     _scroll.dispose();
     _settled.dispose();
+    _covered.dispose();
     _query.dispose();
     _focus.dispose();
     _ink.dispose();
@@ -158,9 +179,11 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
 
   void _go(QuickEntry entry) {
     _focus.unfocus();
+    _launching = true;
     widget.nav.visit(entry.id);
     _drawer?.dismissWhenCovered();
     entry.open(context);
+    if (_covering == null || !_covering!.isAnimating) _launching = false;
   }
 
   void _edit() => Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(builder: (context) => QuickEditPage(catalog: widget.catalog, nav: widget.nav)));
@@ -171,16 +194,26 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     return Material(
       type: MaterialType.transparency,
       child: ListenableBuilder(
-        listenable: Listenable.merge([widget.nav, drawer.expanded, _settled]),
+        listenable: Listenable.merge([widget.nav, drawer.expanded, _settled, _covered]),
         builder: (context, _) {
           final searching = drawer.expanded.value;
-          final entries = widget.catalog.entries();
-          final byId = {for (final entry in entries) entry.id: entry};
-          final pinnedIds = widget.nav.prefs.pinned ?? widget.catalog.defaults;
-          final pinned = [for (final id in pinnedIds) ?byId[id]];
-          final recent = [for (final id in widget.nav.prefs.recent) if (!pinnedIds.contains(id)) ?byId[id]];
-          final home = RepaintBoundary(child: _home(pinned, recent, blur: !searching && _settled.value));
-          final results = RepaintBoundary(child: _Results(entries: entries, recent: [for (final id in widget.nav.prefs.recent) ?byId[id]], query: _query, onOpen: _go, blur: searching && _settled.value));
+          final data = _launching && _snapshot != null
+              ? _snapshot!
+              : (_snapshot = () {
+                  final entries = widget.catalog.entries();
+                  final byId = {for (final entry in entries) entry.id: entry};
+                  final pinnedIds = widget.nav.prefs.pinned ?? widget.catalog.defaults;
+                  return (
+                    entries: entries,
+                    byId: byId,
+                    pinned: [for (final id in pinnedIds) ?byId[id]],
+                    recent: [for (final id in widget.nav.prefs.recent) if (!pinnedIds.contains(id)) ?byId[id]],
+                    searchRecent: [for (final id in widget.nav.prefs.recent) ?byId[id]],
+                  );
+                }());
+          final allowBlur = _settled.value && !_covered.value && !_launching;
+          final home = RepaintBoundary(child: _home(data.pinned, data.recent, blur: !searching && allowBlur));
+          final results = RepaintBoundary(child: _Results(entries: data.entries, recent: data.searchRecent, query: _query, onOpen: _go, blur: searching && allowBlur));
           return AnimatedBuilder(
             animation: drawer.expansion,
             builder: (context, _) {

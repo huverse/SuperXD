@@ -32,6 +32,14 @@ class _CampusGlassPressState extends State<CampusGlassPress>
     with SingleTickerProviderStateMixin {
   late final _progress = AnimationController.unbounded(vsync: this);
   final _touch = ValueNotifier<Offset?>(null);
+  Size _lastSize = Size.zero;
+
+  void _updateTouch(Offset local) {
+    final previous = _touch.value;
+    if (previous == null || (local - previous).distance >= 1.0) {
+      _touch.value = local;
+    }
+  }
 
   @override
   void didUpdateWidget(CampusGlassPress oldWidget) {
@@ -42,12 +50,15 @@ class _CampusGlassPressState extends State<CampusGlassPress>
       _progress.value = 0;
       return;
     }
+    final velocity = !widget.pressed && _progress.value < .6
+        ? math.max(_progress.velocity, 3.2)
+        : _progress.velocity;
     _progress.animateWith(
       SpringSimulation(
         spring,
         _progress.value,
         widget.pressed ? 1 : 0,
-        _progress.velocity,
+        velocity,
       ),
     );
   }
@@ -59,34 +70,56 @@ class _CampusGlassPressState extends State<CampusGlassPress>
     super.dispose();
   }
 
+  Size _currentSize() {
+    final renderObject = context.findRenderObject();
+    return renderObject is RenderBox && renderObject.hasSize ? renderObject.size : Size.zero;
+  }
+
   @override
   Widget build(BuildContext context) => Listener(
     behavior: HitTestBehavior.translucent,
-    onPointerDown: (event) => _touch.value = event.localPosition,
-    onPointerMove: (event) => _touch.value = event.localPosition,
+    onPointerDown: (event) {
+      _lastSize = _currentSize();
+      _touch.value = event.localPosition;
+    },
+    onPointerMove: (event) => _updateTouch(event.localPosition),
     child: AnimatedBuilder(
-      animation: _progress,
+      animation: Listenable.merge([_progress, _touch]),
       builder: (context, _) {
         final progress = _progress.value;
         final swell = 1 + campusGlassSwell * progress;
+        final touch = _touch.value;
+        final size = _lastSize.isEmpty ? _currentSize() : _lastSize;
+        var pull = Offset.zero;
+        if (touch != null && !size.isEmpty && progress.abs() >= .001) {
+          final dx = (touch.dx - size.width * .5) / 36.0;
+          final dy = (touch.dy - size.height * .5) / 36.0;
+          final clamped = progress.clamp(0.0, 1.15);
+          pull = Offset(
+            2.2 * (dx / (1 + dx.abs())) * clamped,
+            2.2 * (dy / (1 + dy.abs())) * clamped,
+          );
+        }
         final glowColor = widget.glowColor;
+        final activeGlow = glowColor != null && progress > .001;
+        final body = CustomPaint(
+          foregroundPainter: !activeGlow
+              ? null
+              : _GlowPainter(
+                  touch: _touch,
+                  progress: progress.clamp(0.0, 1.0),
+                  radius: widget.radius,
+                  color: glowColor,
+                  rimAccent: widget.rimAccent,
+                ),
+          child: widget.builder(
+            context,
+            (1 + campusGlassSwell / 2 * progress) / swell,
+          ),
+        );
         return Transform.scale(
           scale: swell,
-          child: CustomPaint(
-            foregroundPainter: glowColor == null
-                ? null
-                : _GlowPainter(
-                    touch: _touch,
-                    progress: progress.clamp(0.0, 1.0),
-                    radius: widget.radius,
-                    color: glowColor,
-                    rimAccent: widget.rimAccent,
-                  ),
-            child: widget.builder(
-              context,
-              (1 + campusGlassSwell / 2 * progress) / swell,
-            ),
-          ),
+          child: pull == Offset.zero ? body : Transform.translate(offset: pull, child: body),
         );
       },
     ),
