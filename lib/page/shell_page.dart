@@ -6,15 +6,14 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
-import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' as liquid;
 
 import 'package:superxd/application/developer_notes.dart';
 import 'package:superxd/social/social_service.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_icons.dart';
-import 'package:superxd/theme/campus_glass_material.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/glass_panel.dart';
@@ -226,6 +225,11 @@ extension on ShellPage {
       : CampusStatusBarScroll.scrollToTop();
 }
 
+// [人工决策-2026-09-27 16:30:11] 栏内起拖后即使离栏仍跟随横坐标；正常松手吸附最近模块且只提交一次，系统取消/后台不提交。
+// [人工决策-2026-12-06 14:40:00] 底栏全面升级为华为鸿蒙 HdsTabs 沉浸光感 + 光随指动（pointLight / IlluminatedType.BORDER_CONTENT，取代内层选中胶囊框与折射放大镜）：
+// 1. 静息态去掉内层选中胶囊框，仅保留外层跑道形通透雾化玻璃底栏；当前项以鲜明激活色（palette.navAccent，八套深浅配色对比度 >= 4.5:1）直染填充图标与半粗体文字，高对比度无障碍模式下补充清晰轮廓框。
+// 2. 触控、按住与滑动全程零延迟触发鸿蒙同款光随指动：在独立 RepaintBoundary 画布上绘制连续跟随指尖的激活色体积漫射光晕（CONTENT）与跑道边缘动态流光轮廓（BORDER），
+//    零离屏折射着色器、零二次背景采样、拖动帧零子树组件重建，彻底消除底栏交互掉帧。
 class DragNavigationBar extends StatefulWidget {
   const DragNavigationBar({
     super.key,
@@ -263,13 +267,10 @@ class DragNavigationBar extends StatefulWidget {
   State<DragNavigationBar> createState() => _DragNavigationBarState();
 }
 
-// [人工决策-2026-09-27 16:30:11] 栏内起拖后即使离栏仍跟随横坐标；正常松手吸附最近模块且只提交一次，系统取消/后台不提交。
-// [人工决策-2026-12-05 14:02:06] 补充上一条：普通快按切栏只让选中胶囊按弹簧滑过去并驱动图标形变，不挂载折射玻璃透镜（省去快按时的
-// 着色器挂载与整屏背景采样重算，避免和分支切页抢首帧）；按住满 _lensHoldDelay 或起拖时才升起折射透镜，松手无论有没有切栏都可靠回落。
 class _DragNavigationBarState extends State<DragNavigationBar>
     with TickerProviderStateMixin, WidgetsBindingObserver {
-  // 普通点按时长约 80–150ms，留到 180ms 才升起按住透镜，避免常规点按在抬指瞬间闪一下透镜又立刻收起。
-  static const _lensHoldDelay = Duration(milliseconds: 180);
+  // 按住满 150ms 视为驻留选栏（松手直接按驻留槽位提交，同滑动松手）。
+  static const _holdCommitDelay = Duration(milliseconds: 150);
   static const _velocityWindow = Duration(milliseconds: 60);
   static const labels = ['今天', '服务', '消息', '我的'];
   int _badge(int index) => index < widget.badges.length ? widget.badges[index] : 0;
@@ -293,12 +294,17 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     upperBound: 3,
     value: widget.selected.toDouble(),
   );
-  // 透镜升起进度：按下升起为玻璃透镜，回位完成后落回静态胶囊。
+  // 点光源亮度进度：触指即刻柔和亮起，松手吸附回落时平滑消散。
   late final _lift = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 160),
-    reverseDuration: const Duration(milliseconds: 260),
+    duration: const Duration(milliseconds: 120),
+    reverseDuration: const Duration(milliseconds: 240),
   );
+  // 外层跑道坐标系下的实时触点与快按落点锚定（仅驱动独立光晕画布重绘，不触发组件树 build）。
+  final _pointerOuter = ValueNotifier<Offset?>(null);
+  final _tapAnchorOuter = ValueNotifier<Offset?>(null);
+  late int _committedIndex = widget.selected;
+  late final _activeTab = ValueNotifier<int>(widget.selected);
   int? _pointer;
   bool _dragging = false;
   bool _held = false;
@@ -306,8 +312,9 @@ class _DragNavigationBarState extends State<DragNavigationBar>
   Timer? _holdTimer;
   bool _rtl = false;
   bool _initialized = false;
+  SpringDescription? _travelSpring;
   Offset? _lastGlobal;
-  // 拖动速度（每秒多少槽）：用 60ms 滑动窗口加停手帧衰减驱动果冻形变，滤掉停手时高采样率触控屏的微米级抖动尖峰。
+  // 拖动速度（每秒多少槽）：用 60ms 滑动窗口加停手帧衰减，滤掉停手时高采样率触控屏的微米级抖动尖峰。
   final _velocity = ValueNotifier<double>(0);
   final _samples = <({Duration time, double slot})>[];
   late final Ticker _decayTicker = createTicker(_onDecayTick);
@@ -323,6 +330,20 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     final x = box.globalToLocal(global).dx;
     return (x / (box.size.width / 4) - .5).clamp(0.0, 3.0);
   }
+
+  Offset _outerAt(Offset global) {
+    final box = _barKey.currentContext!.findRenderObject()! as RenderBox;
+    return box.globalToLocal(global) + const Offset(8, 4);
+  }
+
+  void _syncActiveTab({bool haptic = false}) {
+    final next = (_dragging || _held) ? _indexAt(_position.value) : _committedIndex;
+    if (next == _activeTab.value) return;
+    _activeTab.value = next;
+    if (haptic && _dragging) HapticFeedback.selectionClick();
+  }
+
+  void _onPositionChanged() => _syncActiveTab(haptic: true);
 
   void _ensureDecay() {
     if (_decayTicker.isActive) return;
@@ -381,7 +402,7 @@ class _DragNavigationBarState extends State<DragNavigationBar>
 
   void _settle(int index) {
     final target = _slotFor(index);
-    final spring = mounted ? campusGlassTravelSpring(context) : null;
+    final spring = mounted ? _travelSpring : null;
     final velocity = _velocity.value;
     _velocity.value = 0;
     _stopDecay();
@@ -406,6 +427,10 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     _dragging = false;
     _held = false;
     _lastGlobal = null;
+    _pointerOuter.value = null;
+    _tapAnchorOuter.value = null;
+    _committedIndex = widget.selected;
+    _syncActiveTab();
     _stopDecay();
     _settle(widget.selected);
   }
@@ -416,14 +441,20 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     _pointer = null;
     _dragging = false;
     _held = false;
+    _pointerOuter.value = null;
+    _tapAnchorOuter.value = null;
+    _committedIndex = widget.selected;
     _velocity.value = 0;
     _stopDecay();
     _position.stop();
     _position.value = _slotFor(widget.selected);
     _lift.value = 0;
+    _syncActiveTab();
   }
 
   void _commit(int index) {
+    _committedIndex = index;
+    _syncActiveTab();
     _settle(index);
     if (index != widget.selected) widget.onSelected(index);
   }
@@ -432,18 +463,25 @@ class _DragNavigationBarState extends State<DragNavigationBar>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _position.addListener(_onPositionChanged);
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _travelSpring = campusGlassTravelSpring(context);
     final rtl = Directionality.of(context) == TextDirection.rtl;
     if (!_initialized || rtl != _rtl) {
       _rtl = rtl;
       _initialized = true;
       _pointer = null;
       _dragging = false;
+      _held = false;
+      _pointerOuter.value = null;
+      _tapAnchorOuter.value = null;
+      _committedIndex = widget.selected;
       _position.value = _slotFor(widget.selected);
+      _syncActiveTab();
     }
     if (!TickerMode.valuesOf(context).enabled) _rest();
   }
@@ -458,6 +496,9 @@ class _DragNavigationBarState extends State<DragNavigationBar>
       _dragging = false;
       _held = false;
       _lastGlobal = null;
+      _pointerOuter.value = null;
+      _committedIndex = widget.selected;
+      _syncActiveTab();
       _stopDecay();
       _settle(widget.selected);
     }
@@ -469,301 +510,411 @@ class _DragNavigationBarState extends State<DragNavigationBar>
   }
 
   @override
+  void deactivate() {
+    _holdTimer?.cancel();
+    _holdTimer = null;
+    _pointer = null;
+    _dragging = false;
+    _held = false;
+    _stopDecay();
+    _position.stop();
+    _lift.stop();
+    super.deactivate();
+  }
+
+  @override
   void dispose() {
     _holdTimer?.cancel();
+    _position.removeListener(_onPositionChanged);
     _decayTicker.dispose();
     _velocity.dispose();
+    _pointerOuter.dispose();
+    _tapAnchorOuter.dispose();
+    _activeTab.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _position.dispose();
     _lift.dispose();
     super.dispose();
   }
 
-  // 拖动和回位期间升起玻璃透镜（与 iOS 底栏一致），静止后落回着色胶囊；磨砂、实色档和弹窗打开（栏改实色）时不升起。
-  bool _lensUp(BuildContext context) {
-    final tier = CampusGlassScope.tierOf(context, ready: campusGlassReady.value);
-    return _lift.value > .01 &&
-        campusOverlayDepth.value == 0 &&
-        tier == CampusGlassTier.full;
+  bool _lightEnabled(BuildContext context) {
+    if (MediaQuery.disableAnimationsOf(context) || campusOverlayDepth.value > 0) return false;
+    return CampusGlassScope.tierOf(context, ready: campusGlassReady.value) != CampusGlassTier.solid;
   }
 
-  // 透镜与栏是兄弟层而非栏玻璃的子节点：栏的玻璃按自身形状裁剪，透镜放在里面就被限制在栏内。
-  // 放在栏上方、不裁剪，上下略超出栏沿，左右与栏外沿齐平（静止胶囊离栏边 8 + 4 = 12，横向鼓出 12 正好贴边不悬空）。
-  static const _lensExpansion = EdgeInsets.symmetric(horizontal: 12, vertical: 10);
-  // 球面清透放大镜：不用 1.22 默认的近轴深色内阴影环（会在图标上方压出灰暗边带），只留柔和边缘高光与轻微凹面收束。
-  static final _lensSettings = liquid.LiquidGlassSettings.classicIndicator.copyWith(
-    refractiveIndex: 1.13,
-    rimLight: .45,
-  );
-
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, constraints) {
-      final slotWidth = (constraints.maxWidth - 16) / 4;
-      return Stack(
-        clipBehavior: Clip.none,
-        children: [
-          GlassPanel(edge: GlassEdge.top, floating: true, child: _bar(context)),
-          Positioned.fill(
-            child: IgnorePointer(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                child: AnimatedBuilder(
-                  animation: Listenable.merge([_position, _lift, _velocity, campusGlassReady, campusOverlayDepth]),
-                  builder: (context, _) => !_lensUp(context)
-                      ? const SizedBox.shrink()
-                      // 透镜叠在栏玻璃之上，须脱离外层共享背景组才能折射底下的栏与图标；指示器自带 Positioned.fill，直接放在 Stack 里。
-                      : liquid.GlassBackdropGroup(
-                          enabled: false,
-                          child: Stack(
-                            clipBehavior: Clip.none,
-                            children: [
-                              liquid.AnimatedGlassIndicator(
-                                velocity: ((_position.isAnimating ? _position.velocity : _velocity.value) * .32).clamp(-2.8, 2.8),
-                                itemCount: labels.length,
-                                alignment: Alignment(_position.value / 3 * 2 - 1, 0),
-                                thickness: _lift.value,
-                                quality: campusGlassQuality(CampusGlassScope.tierOf(context, ready: campusGlassReady.value)),
-                                settings: _lensSettings,
-                                paintInnerShadow: false,
-                                pinchStrength: .35,
-                                indicatorColor: CampusPalette.of(context).surfaceSelected,
-                                isBackgroundIndicator: false,
-                                paintBackground: false,
-                                paintGlass: true,
-                                // 同静止胶囊：左右各让 4，上下贴着栏。
-                                padding: const EdgeInsets.symmetric(horizontal: 4),
-                                expansion: _lensExpansion,
-                                exactOffset: _position.value * slotWidth,
-                                exactWidth: slotWidth - 8,
-                                // 鼓出后按胶囊形收圆角（库默认），有限圆角在放大后会显方。
-                                borderRadius: 1000,
-                              ),
-                            ],
-                          ),
-                        ),
-                ),
-              ),
-            ),
-          ),
-        ],
-      );
-    },
+  Widget build(BuildContext context) => GlassPanel(
+    edge: GlassEdge.top,
+    floating: true,
+    child: _bar(context),
   );
 
   Widget _bar(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      child: SizedBox(
-        height: DragNavigationBar.heightOf(context),
-        // 栏里的字（名字与未读角标）最多放大到 labelMaxScale 倍，见 heightOf 上的人工决策。
-        child: MediaQuery.withClampedTextScaling(maxScaleFactor: DragNavigationBar.labelMaxScale, child: LayoutBuilder(
-          builder: (context, constraints) {
-            final slotWidth = constraints.maxWidth / 4;
-            return Listener(
-              onPointerDown: (event) {
-                if (_pointer != null) return;
-                _pointer = event.pointer;
-                _held = false;
-                _tapCommitted = false;
-                _lastGlobal = event.position;
-                _velocity.value = 0;
-                _stopDecay();
-                _samples.add((time: event.timeStamp, slot: _slotAt(event.position)));
-                _position.stop();
-                _holdTimer?.cancel();
-                if (!MediaQuery.disableAnimationsOf(context)) {
-                  _holdTimer = Timer(_lensHoldDelay, () {
-                    if (!mounted || _pointer != event.pointer) return;
-                    _held = true;
-                    final global = _lastGlobal;
-                    final spring = campusGlassTravelSpring(context);
-                    if (global != null && spring != null) {
-                      _position.animateWith(SpringSimulation(spring, _position.value, _slotAt(global), 0));
-                    }
-                    _lift.forward();
-                  });
-                }
-              },
-              onPointerMove: (event) {
-                if (event.pointer != _pointer) return;
-                _lastGlobal = event.position;
-                if (!_dragging) return;
-                final slot = _slotAt(event.position);
-                _recordMove(event.timeStamp, slot, slotWidth);
-                if ((slot - _position.value).abs() * slotWidth >= .35 || slot == 0 || slot == 3) {
-                  _position.value = slot;
-                }
-              },
-              onPointerUp: (event) {
-                if (event.pointer != _pointer) return;
-                _holdTimer?.cancel();
-                _holdTimer = null;
-                final dragging = _dragging;
-                final held = _held;
-                final slot = _slotAt(event.position);
-                _pointer = null;
-                _dragging = false;
-                _held = false;
-                _lastGlobal = null;
-                _stopDecay();
-                if (dragging || held) {
-                  _tapCommitted = true;
-                  _commit(_indexAt(slot));
-                } else if (_lift.value > 0 || _lift.isAnimating) {
-                  _settle(widget.selected);
-                }
-              },
-              onPointerCancel: (event) {
-                if (event.pointer == _pointer) _cancel();
-              },
-              child: GestureDetector(
-                key: _barKey,
-                behavior: HitTestBehavior.opaque,
-                dragStartBehavior: DragStartBehavior.down,
-                onPanStart: (_) {
-                  if (_pointer == null) return;
-                  _holdTimer?.cancel();
-                  _holdTimer = null;
-                  _dragging = true;
-                  _held = false;
-                  if (!MediaQuery.disableAnimationsOf(context)) {
-                    if (_lift.value < .02) _lift.value = .02;
-                    _lift.forward();
-                  }
-                  _position.value = _slotAt(_lastGlobal!);
-                },
-                onPanUpdate: (_) {},
-                // PointerUp/Cancel是提交边界，不把识别器的onEnd当成正常松手。
-                onPanCancel: () {
-                  if (_pointer != null) _cancel();
-                },
-                child: AnimatedBuilder(
-                  animation: Listenable.merge([_position, _lift, campusGlassReady, campusOverlayDepth]),
+    final innerHeight = DragNavigationBar.heightOf(context);
+    final highContrast = MediaQuery.highContrastOf(context);
+    return SizedBox(
+      height: innerHeight + 8,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          // 鸿蒙 HdsTabs 光随指动层：独立重绘边界承载触点径向光晕与跑道边缘流光，滑动全程 0 子树组件重建。
+          Positioned.fill(
+            child: IgnorePointer(
+              child: RepaintBoundary(
+                child: ListenableBuilder(
+                  listenable: Listenable.merge([campusGlassReady, campusOverlayDepth]),
                   builder: (context, _) {
-                    final preview = _indexAt(_position.value);
                     final palette = CampusPalette.of(context);
-                    final tier = CampusGlassScope.tierOf(context, ready: campusGlassReady.value);
-                    final glassyCapsule = campusGlassReady.value && campusOverlayDepth.value == 0 && tier != CampusGlassTier.solid;
-                    // 透镜升起时静止胶囊随之淡出（同库的底栏），否则透镜会把这块着色胶囊折射成镜内的色块。
-                    final rest = _lensUp(context) ? (1 - _lift.value / .15).clamp(0.0, 1.0) : 1.0;
-                    return Stack(
-                      children: [
-                        Positioned(
-                          left: _position.value * slotWidth + 4,
-                          top: 0,
-                          bottom: 0,
-                          width: slotWidth - 8,
-                          child: Opacity(
-                            opacity: rest,
-                            child: DecoratedBox(
-                            key: const ValueKey('navigation-capsule'),
-                            decoration: BoxDecoration(
-                              // 玻璃开启时选中胶囊改为鸿蒙同款半透微光内衬胶囊，透出底栏雾化光感而不糊成死板实色块；实色/无障碍保持原不透明胶囊。
-                              color: !glassyCapsule
-                                  ? palette.surfaceSelected
-                                  : palette.isDark
-                                  ? Color.lerp(palette.surfaceSelected, Colors.white, .10)!.withValues(alpha: .46)
-                                  : palette.surfaceSelected.withValues(alpha: .68),
-                              borderRadius: BorderRadius.circular(24),
-                              border: Border.all(
-                                color: !glassyCapsule
-                                    ? palette.outlineSubtle
-                                    : palette.isDark
-                                    ? Colors.white.withValues(alpha: tier == CampusGlassTier.full ? .16 : .11)
-                                    : Colors.white.withValues(alpha: tier == CampusGlassTier.full ? .68 : .45),
-                              ),
-                            ),
-                          ),
-                          ),
-                        ),
-                        Row(
-                          children: [
-                            for (var index = 0; index < labels.length; index++)
-                              Expanded(
-                                child: Semantics(
-                                  button: true,
-                                  selected: index == widget.selected,
-                                  label: _badge(index) > 0 ? '${labels[index]}，${_badge(index)} 条未读' : _dot(index) ? '${labels[index]}，有新的' : labels[index],
-                                  child: InkWell(
-                                    borderRadius: BorderRadius.circular(24),
-                                    // 底栏的按压反馈由玻璃透镜承担，不再叠按下变暗，否则会被透镜折射成镜内色块。
-                                    highlightColor: Colors.transparent,
-                                    onTap: () {
-                                      if (_tapCommitted) {
-                                        _tapCommitted = false;
-                                        return;
-                                      }
-                                      if (_pointer != null || _dragging) return;
-                                      if (index == widget.selected) widget.onReselected?.call(index);
-                                      _commit(index);
-                                    },
-                                    child: Column(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.center,
-                                      children: [
-                                        Stack(clipBehavior: Clip.none, children: [
-                                          CampusMorphIcon(
-                                            from: icons[index],
-                                            to: selectedIcons[index],
-                                            selected: widget.selected == index,
-                                            size: 24,
-                                            color: preview == index
-                                                ? CampusPalette.of(context)
-                                                      .primary
-                                                : CampusPalette.of(context)
-                                                      .onSurfaceVariant,
-                                          ),
-                                          // 未读角标：警示红底白字（同 iOS 角标），状态信息不用主色。
-                                          if (_badge(index) > 0)
-                                            PositionedDirectional(
-                                              start: 14,
-                                              top: -6,
-                                              child: ExcludeSemantics(child: Container(
-                                                padding: const EdgeInsets.symmetric(horizontal: 5),
-                                                constraints: const BoxConstraints(minWidth: 18),
-                                                decoration: BoxDecoration(color: CampusPalette.of(context).dangerFill, borderRadius: BorderRadius.circular(9)),
-                                                child: Text(_badge(index) > 99 ? '99+' : '${_badge(index)}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 14, height: 1.3, color: Colors.white)),
-                                              )),
-                                            ),
-                                          // 不计数的新内容：同色小圆点，落在角标的位置上（图标右上）。
-                                          if (_dot(index))
-                                            PositionedDirectional(
-                                              start: 20,
-                                              top: -2,
-                                              child: SizedBox.square(dimension: 8, child: DecoratedBox(decoration: BoxDecoration(color: CampusPalette.of(context).dangerFill, shape: BoxShape.circle))),
-                                            ),
-                                        ]),
-                                        const SizedBox(height: CampusGap.hairline),
-                                        Text(
-                                          labels[index],
-                                          style: DragNavigationBar.labelStyle.copyWith(
-                                            color: preview == index
-                                                ? CampusPalette.of(context)
-                                                      .primary
-                                                : CampusPalette.of(context)
-                                                      .onSurfaceVariant,
-                                            fontWeight: preview == index
-                                                ? FontWeight.w600
-                                                : FontWeight.w400,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ],
+                    return CustomPaint(
+                      key: const ValueKey('navigation-point-light'),
+                      painter: HarmonyBarLightPainter(
+                        position: _position,
+                        lift: _lift,
+                        pointerOuter: _pointerOuter,
+                        tapAnchorOuter: _tapAnchorOuter,
+                        velocity: _velocity,
+                        enabled: _lightEnabled(context),
+                        accent: palette.accent,
+                        isDark: palette.isDark,
+                      ),
                     );
                   },
                 ),
               ),
-            );
-          },
-        )),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            // 栏里的字（名字与未读角标）最多放大到 labelMaxScale 倍，见 heightOf 上的人工决策。
+            child: MediaQuery.withClampedTextScaling(
+              maxScaleFactor: DragNavigationBar.labelMaxScale,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final slotWidth = constraints.maxWidth / 4;
+                  return Listener(
+                    onPointerDown: (event) {
+                      if (_pointer != null) return;
+                      _pointer = event.pointer;
+                      _held = false;
+                      _tapCommitted = false;
+                      _lastGlobal = event.position;
+                      final outer = event.localPosition + const Offset(8, 4);
+                      _pointerOuter.value = outer;
+                      _tapAnchorOuter.value = outer;
+                      _velocity.value = 0;
+                      _stopDecay();
+                      _samples.add((time: event.timeStamp, slot: _slotAt(event.position)));
+                      _position.stop();
+                      _holdTimer?.cancel();
+                      if (_lightEnabled(context)) {
+                        _lift.forward();
+                      }
+                      if (!MediaQuery.disableAnimationsOf(context)) {
+                        _holdTimer = Timer(_holdCommitDelay, () {
+                          if (!mounted || _pointer != event.pointer) return;
+                          _held = true;
+                          _tapAnchorOuter.value = null;
+                          final global = _lastGlobal;
+                          if (global != null) {
+                            _position.value = _slotAt(global);
+                          }
+                          _syncActiveTab(haptic: true);
+                        });
+                      }
+                    },
+                    onPointerMove: (event) {
+                      if (event.pointer != _pointer) return;
+                      _lastGlobal = event.position;
+                      final outer = _outerAt(event.position);
+                      final previousOuter = _pointerOuter.value;
+                      if (previousOuter == null || (outer - previousOuter).distance >= 1.0) {
+                        _pointerOuter.value = outer;
+                      }
+                      if (!_dragging) return;
+                      final slot = _slotAt(event.position);
+                      _recordMove(event.timeStamp, slot, slotWidth);
+                      if ((slot - _position.value).abs() * slotWidth >= .35 || slot == 0 || slot == 3) {
+                        _position.value = slot;
+                      }
+                    },
+                    onPointerUp: (event) {
+                      if (event.pointer != _pointer) return;
+                      _holdTimer?.cancel();
+                      _holdTimer = null;
+                      final dragging = _dragging;
+                      final held = _held;
+                      final slot = _slotAt(event.position);
+                      _pointer = null;
+                      _dragging = false;
+                      _held = false;
+                      _lastGlobal = null;
+                      _pointerOuter.value = null;
+                      _stopDecay();
+                      if (dragging || held) {
+                        _tapAnchorOuter.value = null;
+                        _tapCommitted = true;
+                        _commit(_indexAt(slot));
+                      } else {
+                        _syncActiveTab();
+                        if (_lift.value > 0 || _lift.isAnimating) {
+                          _lift.reverse();
+                        }
+                      }
+                    },
+                    onPointerCancel: (event) {
+                      if (event.pointer == _pointer) _cancel();
+                    },
+                    child: GestureDetector(
+                      key: _barKey,
+                      behavior: HitTestBehavior.opaque,
+                      dragStartBehavior: DragStartBehavior.down,
+                      onPanStart: (_) {
+                        if (_pointer == null) return;
+                        _holdTimer?.cancel();
+                        _holdTimer = null;
+                        _dragging = true;
+                        _held = false;
+                        _tapAnchorOuter.value = null;
+                        if (_lightEnabled(context)) {
+                          if (_lift.value < .02) _lift.value = .02;
+                          _lift.forward();
+                        }
+                        _position.value = _slotAt(_lastGlobal!);
+                        _syncActiveTab();
+                      },
+                      onPanUpdate: (_) {},
+                      // PointerUp/Cancel是提交边界，不把识别器的onEnd当成正常松手。
+                      onPanCancel: () {
+                        if (_pointer != null) _cancel();
+                      },
+                      child: Stack(
+                        children: [
+                          // 槽位几何锚点（常规模式零绘制，不套内层胶囊框；高对比度模式绘清晰轮廓框辅助定位）。
+                          AnimatedBuilder(
+                            animation: _position,
+                            builder: (context, child) => Positioned(
+                              left: _position.value * slotWidth + 4,
+                              top: 0,
+                              bottom: 0,
+                              width: slotWidth - 8,
+                              child: child!,
+                            ),
+                            child: highContrast
+                                ? DecoratedBox(
+                                    key: const ValueKey('navigation-capsule'),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(24),
+                                      border: Border.all(
+                                        color: CampusPalette.of(context).primary,
+                                        width: 1.5,
+                                      ),
+                                    ),
+                                  )
+                                : const SizedBox.expand(
+                                    key: ValueKey('navigation-capsule'),
+                                  ),
+                          ),
+                          ValueListenableBuilder<int>(
+                            valueListenable: _activeTab,
+                            builder: (context, active, _) {
+                              final palette = CampusPalette.of(context);
+                              final activeColor = palette.navAccent;
+                              final inactiveColor = palette.onSurfaceVariant;
+                              return Row(
+                                children: [
+                                  for (var index = 0; index < labels.length; index++)
+                                    Expanded(
+                                      child: Semantics(
+                                        button: true,
+                                        selected: index == widget.selected,
+                                        label: _badge(index) > 0
+                                            ? '${labels[index]}，${_badge(index)} 条未读'
+                                            : _dot(index)
+                                            ? '${labels[index]}，有新的'
+                                            : labels[index],
+                                        child: InkWell(
+                                          borderRadius: BorderRadius.circular(24),
+                                          // 底栏按压反馈由鸿蒙光随指动承担，不叠常规灰暗按压底块。
+                                          highlightColor: Colors.transparent,
+                                          onTap: () {
+                                            if (_tapCommitted) {
+                                              _tapCommitted = false;
+                                              return;
+                                            }
+                                            if (_pointer != null || _dragging) return;
+                                            if (index == widget.selected) widget.onReselected?.call(index);
+                                            _commit(index);
+                                          },
+                                          child: Column(
+                                            mainAxisAlignment: MainAxisAlignment.center,
+                                            children: [
+                                              Stack(clipBehavior: Clip.none, children: [
+                                                CampusMorphIcon(
+                                                  from: icons[index],
+                                                  to: selectedIcons[index],
+                                                  selected: widget.selected == index,
+                                                  size: 24,
+                                                  color: active == index ? activeColor : inactiveColor,
+                                                ),
+                                                // 未读角标：警示红底白字（同 iOS 角标），状态信息不用主色。
+                                                if (_badge(index) > 0)
+                                                  PositionedDirectional(
+                                                    start: 14,
+                                                    top: -6,
+                                                    child: ExcludeSemantics(child: Container(
+                                                      padding: const EdgeInsets.symmetric(horizontal: 5),
+                                                      constraints: const BoxConstraints(minWidth: 18),
+                                                      decoration: BoxDecoration(color: palette.dangerFill, borderRadius: BorderRadius.circular(9)),
+                                                      child: Text(_badge(index) > 99 ? '99+' : '${_badge(index)}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 14, height: 1.3, color: Colors.white)),
+                                                    )),
+                                                  ),
+                                                // 不计数的新内容：同色小圆点，落在角标的位置上（图标右上）。
+                                                if (_dot(index))
+                                                  PositionedDirectional(
+                                                    start: 20,
+                                                    top: -2,
+                                                    child: SizedBox.square(dimension: 8, child: DecoratedBox(decoration: BoxDecoration(color: palette.dangerFill, shape: BoxShape.circle))),
+                                                  ),
+                                              ]),
+                                              const SizedBox(height: CampusGap.hairline),
+                                              Text(
+                                                labels[index],
+                                                style: DragNavigationBar.labelStyle.copyWith(
+                                                  color: active == index ? activeColor : inactiveColor,
+                                                  fontWeight: active == index ? FontWeight.w600 : FontWeight.w400,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              );
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
+}
+
+// 华为鸿蒙 HdsTabs 光随指动绘制器（pointLight + IlluminatedType.BORDER_CONTENT）：
+// 1. CONTENT 层：指尖中心柔和扩散的激活色体积光晕，随跑道圆弧裁剪自然收束；
+// 2. BORDER 层：以指尖为圆心点亮外层跑道上下沿与两端圆弧的高光细边。
+class HarmonyBarLightPainter extends CustomPainter {
+  HarmonyBarLightPainter({
+    required this.position,
+    required this.lift,
+    required this.pointerOuter,
+    required this.tapAnchorOuter,
+    required this.velocity,
+    required this.enabled,
+    required this.accent,
+    required this.isDark,
+  }) : super(repaint: Listenable.merge([position, lift, pointerOuter, velocity]));
+
+  final AnimationController position;
+  final Animation<double> lift;
+  final ValueListenable<Offset?> pointerOuter;
+  final ValueListenable<Offset?> tapAnchorOuter;
+  final ValueListenable<double> velocity;
+  final bool enabled;
+  final Color accent;
+  final bool isDark;
+
+  double get intensity =>
+      enabled ? Curves.easeOutCubic.transform(lift.value.clamp(0.0, 1.0)) : 0.0;
+
+  double get currentVelocity =>
+      position.isAnimating ? position.velocity : velocity.value;
+
+  Offset centerForSize(Size size) {
+    final innerWidth = math.max(1.0, size.width - 16);
+    final slotWidth = innerWidth / 4;
+    final slotCenter = Offset(8 + (position.value + .5) * slotWidth, size.height * .52);
+    final live = pointerOuter.value ?? tapAnchorOuter.value;
+    final rawX = live?.dx ?? slotCenter.dx;
+    final rawY = live == null
+        ? slotCenter.dy
+        : size.height * .52 + (live.dy - size.height * .52).clamp(-16.0, 16.0) * .45;
+    final endInset = math.min(size.height * .44, size.width * .25);
+    return Offset(
+      rawX.clamp(endInset, size.width - endInset),
+      rawY.clamp(size.height * .22, size.height * .80),
+    );
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final alphaScale = intensity;
+    if (alphaScale <= .002 || size.isEmpty) return;
+    final innerWidth = math.max(1.0, size.width - 16);
+    final slotWidth = innerWidth / 4;
+    final center = centerForSize(size);
+    final stadium = RRect.fromRectAndRadius(
+      Offset.zero & size,
+      Radius.circular(size.height / 2),
+    );
+
+    final haloRadius = math.max(slotWidth * 1.18, 98.0);
+    final coreColor = Color.lerp(accent, Colors.white, isDark ? .26 : .22)!;
+    canvas
+      ..save()
+      ..clipRRect(stadium)
+      ..drawCircle(
+        center,
+        haloRadius,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              coreColor.withValues(alpha: (isDark ? .56 : .50) * alphaScale),
+              accent.withValues(alpha: (isDark ? .42 : .38) * alphaScale),
+              accent.withValues(alpha: (isDark ? .18 : .16) * alphaScale),
+              accent.withValues(alpha: (isDark ? .05 : .04) * alphaScale),
+              accent.withValues(alpha: 0),
+            ],
+            stops: const [0, .28, .58, .84, 1],
+          ).createShader(Rect.fromCircle(center: center, radius: haloRadius)),
+      )
+      ..restore();
+
+    final rimRadius = math.max(slotWidth * 1.56, 134.0);
+    final rimBright = Color.lerp(Colors.white, accent, isDark ? .30 : .22)!;
+    final rimMid = Color.lerp(Colors.white, accent, .46)!;
+    canvas.drawRRect(
+      stadium.deflate(.68),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.36
+        ..shader = RadialGradient(
+          colors: [
+            rimBright.withValues(alpha: (isDark ? .82 : .95) * alphaScale),
+            rimMid.withValues(alpha: (isDark ? .38 : .52) * alphaScale),
+            accent.withValues(alpha: (isDark ? .10 : .14) * alphaScale),
+            accent.withValues(alpha: 0),
+          ],
+          stops: const [0, .42, .78, 1],
+        ).createShader(Rect.fromCircle(center: center, radius: rimRadius)),
+    );
+  }
+
+  @override
+  bool shouldRepaint(HarmonyBarLightPainter oldDelegate) =>
+      oldDelegate.enabled != enabled ||
+      oldDelegate.accent != accent ||
+      oldDelegate.isDark != isDark ||
+      oldDelegate.position != position ||
+      oldDelegate.lift != lift ||
+      oldDelegate.pointerOuter != pointerOuter ||
+      oldDelegate.tapAnchorOuter != tapAnchorOuter ||
+      oldDelegate.velocity != velocity;
 }

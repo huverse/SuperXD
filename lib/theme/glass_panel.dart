@@ -85,37 +85,23 @@ Future<void> initializeCampusGlass() async {
 
 bool _glassPipelinesWarmed = false;
 
-// 首帧后异步在 1×1 离屏画布上把底栏长按折射放大镜与侧栏顶雾渐进模糊两支片段着色器预编译进 GPU PSO：
-// 常驻栏、圆钮与浮层已切换为单遍鸿蒙光感玻璃（CampusLightGlass），不再编译和运行重型整屏折射着色器。
+// 首帧后异步在 1×1 离屏画布上把侧栏顶雾渐进模糊片段着色器预编译进 GPU PSO：
+// 常驻栏、底栏光随指动（pointLight）、圆钮与浮层均采用单遍鸿蒙光感玻璃与原生径向流光，不再编译和运行重型折射着色器。
 Future<void> warmCampusGlassPipelines() async {
   if (_glassPipelinesWarmed || campusIos || !campusGlassReady.value || !ui.ImageFilter.isShaderFilterSupported) return;
   _glassPipelinesWarmed = true;
-  final shaders = <ui.FragmentShader>[];
+  ui.FragmentShader? progressive;
   try {
-    Future<ui.FragmentShader?> load(String asset) async {
-      try {
-        return (await ui.FragmentProgram.fromAsset(asset)).fragmentShader();
-      } catch (_) {
-        return null;
-      }
-    }
-
-    final indicator = await load('packages/liquid_glass_widgets/shaders/interactive_indicator.frag');
-    final progressive = await load('packages/liquid_glass_widgets/shaders/progressive_blur.frag');
-    for (final s in [indicator, progressive]) {
-      if (s != null) shaders.add(s);
-    }
-    if (shaders.isEmpty) return;
-
+    progressive = (await ui.FragmentProgram.fromAsset(
+      'packages/liquid_glass_widgets/shaders/progressive_blur.frag',
+    )).fragmentShader();
     const unit = Rect.fromLTWH(0, 0, 1, 1);
     final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder)..drawRect(unit, Paint()..color = const Color(0x01FFFFFF));
-    for (final filterShader in shaders) {
-      canvas
-        ..saveLayer(unit, Paint()..imageFilter = ui.ImageFilter.shader(filterShader))
-        ..drawRect(unit, Paint()..color = const Color(0x01FFFFFF))
-        ..restore();
-    }
+    Canvas(recorder)
+      ..drawRect(unit, Paint()..color = const Color(0x01FFFFFF))
+      ..saveLayer(unit, Paint()..imageFilter = ui.ImageFilter.shader(progressive))
+      ..drawRect(unit, Paint()..color = const Color(0x01FFFFFF))
+      ..restore();
     final picture = recorder.endRecording();
     final out = await picture.toImage(1, 1);
     out.dispose();
@@ -123,9 +109,7 @@ Future<void> warmCampusGlassPipelines() async {
   } catch (_) {
     // 测试环境或驱动不支持时静默跳过，不影响常规回退管线。
   } finally {
-    for (final shader in shaders) {
-      shader.dispose();
-    }
+    progressive?.dispose();
   }
 }
 
@@ -173,7 +157,7 @@ class GlassPanel extends StatelessWidget {
   }
 
   Widget _surface(BuildContext context, bool ready, CampusGlassTier tier, double cover, Color fallback) {
-    final radius = floating ? 32.0 : 0.0;
+    final radius = floating ? 100.0 : 0.0;
     final opaque = tier == CampusGlassTier.solid;
     final content = Stack(
       children: [

@@ -184,8 +184,7 @@ liquid.GlassQuality campusGlassQuality(CampusGlassTier tier) => switch (tier) {
   CampusGlassTier.solid => liquid.GlassQuality.minimal,
 };
 
-// 供底栏按住拖动的折射放大镜（AnimatedGlassIndicator）及开关、滑杆使用的光学参数；
-// 饱和度统一锁在 1，杜绝任何档位派生第二层饱和度 BackdropFilter。
+// 供开关、滑杆使用的光学参数；饱和度统一锁在 1，杜绝任何档位派生第二层饱和度 BackdropFilter。
 liquid.LiquidGlassSettings campusGlassSettings(
   CampusPalette palette,
   CampusGlassRole role,

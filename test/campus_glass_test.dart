@@ -312,6 +312,12 @@ void main() {
           final composited = Color.alphaBlend(spec.fill, backdrop);
           expect(contrast(palette.onSurface, composited), greaterThanOrEqualTo(4.5), reason: '${palette.id} dark=${palette.isDark} $role');
           expect(contrast(palette.onSurfaceVariant, composited), greaterThanOrEqualTo(4.5), reason: '${palette.id} dark=${palette.isDark} $role');
+          if (role == CampusGlassRole.navigation) {
+            expect(contrast(palette.navAccent, composited), greaterThanOrEqualTo(4.5), reason: 'navAccent ${palette.id} dark=${palette.isDark}');
+          }
+        }
+        if (role == CampusGlassRole.navigation) {
+          expect(contrast(palette.navAccent, palette.glassFallback), greaterThanOrEqualTo(4.5), reason: 'navAccent fallback ${palette.id} dark=${palette.isDark}');
         }
         final floating = campusLightGlassSpec(palette, role, CampusGlassTier.full, floating: true);
         if (role == CampusGlassRole.overlay) expect(floating.shadows, campusFloatingShadow);
