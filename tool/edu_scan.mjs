@@ -188,6 +188,8 @@ const decodeHtmlEntities = (text) =>
     .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff)))
     .replace(/&nbsp;/gi, ' ');
 const isSyntheticValue = (value) => /synthetic|example|合成|示例|同学[甲乙]|教师[甲乙]/i.test(value);
+const isEncryptedPasswordValue = (value) =>
+  /^[0-9a-fA-F]{32,}$/.test(value) || /^[A-Za-z0-9+/]{64,}={0,2}$/.test(value);
 const identityKeyPattern = /^(name|teacher|className|loginId|account|password|user|username|student|studentId)$/i;
 const numberShapePattern = /(?<!\d)1[3-9]\d{9}(?!\d)|(?<!\d)\d{17}[\dXx](?!\d)/;
 const htmlStudentNumberPattern = /(?<!\d)\d{8,12}(?!\d)/;
@@ -301,7 +303,12 @@ try {
           if (numberShapePattern.test(formVal)) {
             reject(field + '<form>.' + formKey, 'samples:personal-number', '检测到号码形状，请替换为合成标识（值已隐藏）');
           }
-          if (identityKeyPattern.test(formKey) && formVal && !isSyntheticValue(formVal)) {
+          if (
+            identityKeyPattern.test(formKey) &&
+            formVal &&
+            !isSyntheticValue(formVal) &&
+            !(/^password$/i.test(formKey) && isEncryptedPasswordValue(formVal))
+          ) {
             reject(field + '<form>.' + formKey, 'samples:synthetic-identity', '该字段需包含 synthetic、example、合成或示例等标记（值已隐藏）');
           }
         }
