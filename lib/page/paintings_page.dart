@@ -330,10 +330,33 @@ class _PaintingZoom extends StatefulWidget {
 class _PaintingZoomState extends State<_PaintingZoom> {
   late final _progress = CurvedAnimation(parent: widget.animation, curve: campusSpringCurve, reverseCurve: campusSpringCurve.flipped);
   late Rect _origin = widget.route.origin;
+  late bool _settled = widget.animation.status == AnimationStatus.completed;
   final _viewer = TransformationController();
 
   @override
+  void initState() {
+    super.initState();
+    widget.animation.addStatusListener(_onStatusChanged);
+  }
+
+  @override
+  void didUpdateWidget(_PaintingZoom oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      oldWidget.animation.removeStatusListener(_onStatusChanged);
+      widget.animation.addStatusListener(_onStatusChanged);
+      _settled = widget.animation.status == AnimationStatus.completed;
+    }
+  }
+
+  void _onStatusChanged(AnimationStatus status) {
+    final settled = status == AnimationStatus.completed;
+    if (settled != _settled && mounted) setState(() => _settled = settled);
+  }
+
+  @override
   void dispose() {
+    widget.animation.removeStatusListener(_onStatusChanged);
     _progress.dispose();
     _viewer.dispose();
     super.dispose();
@@ -361,17 +384,34 @@ class _PaintingZoomState extends State<_PaintingZoom> {
     final area = Rect.fromLTRB(16, media.padding.top + 64, media.size.width - 16, media.size.height - media.padding.bottom - footerHeight);
     final scale = math.min(area.width / painting.width, area.height / painting.height);
     final target = Rect.fromCenter(center: area.center, width: painting.width * scale, height: painting.height * scale);
+    final decodeWidth = math.min(painting.width, math.max(1, (target.width * media.devicePixelRatio * 2).round()));
+    final imageProvider = ResizeImage.resizeIfNeeded(decodeWidth, null, ExactAssetImage(painting.asset));
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: const SystemUiOverlayStyle(statusBarColor: Colors.transparent, systemNavigationBarColor: Colors.transparent, statusBarIconBrightness: Brightness.light, statusBarBrightness: Brightness.dark),
       child: Material(
         type: MaterialType.transparency,
         child: AnimatedBuilder(
           animation: _progress,
-          builder: (context, _) {
+          // 停稳后才接双指缩放（飞行途中由路由进度决定大小）；点一下照样关闭。
+          child: RepaintBoundary(
+            child: GestureDetector(
+              onTap: _close,
+              child: InteractiveViewer(
+                transformationController: _viewer,
+                panEnabled: _settled,
+                scaleEnabled: _settled,
+                maxScale: 4,
+                clipBehavior: Clip.none,
+                child: SizedBox.expand(
+                  child: Image(image: imageProvider, fit: BoxFit.cover, filterQuality: FilterQuality.medium, gaplessPlayback: true),
+                ),
+              ),
+            ),
+          ),
+          builder: (context, viewer) {
             final progress = _progress.value.clamp(0.0, 1.0);
             final rect = Rect.lerp(_source(), target, progress)!;
             final chrome = Curves.easeOut.transform(((progress - .5) / .5).clamp(0.0, 1.0));
-            final settled = widget.animation.status == AnimationStatus.completed;
             return Stack(children: [
               Positioned.fill(child: GestureDetector(onTap: _close, child: ColoredBox(color: Colors.black.withValues(alpha: progress)))),
               Positioned.fromRect(
@@ -381,18 +421,7 @@ class _PaintingZoomState extends State<_PaintingZoom> {
                   image: true,
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(24 * (1 - progress)),
-                    // 停稳后才接双指缩放（飞行途中由路由进度决定大小）；点一下照样关闭。
-                    child: GestureDetector(
-                      onTap: _close,
-                      child: InteractiveViewer(
-                        transformationController: _viewer,
-                        panEnabled: settled,
-                        scaleEnabled: settled,
-                        maxScale: 4,
-                        clipBehavior: Clip.none,
-                        child: Image(image: ExactAssetImage(painting.asset), fit: BoxFit.cover, width: rect.width, height: rect.height, filterQuality: FilterQuality.medium, gaplessPlayback: true),
-                      ),
-                    ),
+                    child: viewer,
                   ),
                 ),
               ),

@@ -10,24 +10,62 @@ import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 
 List<String>? _cachedNoticeBlocks;
+Future<List<String>>? _loadingNoticeBlocks;
 
+// 全篇按自然段聚合成不超过约 1400 字的轻量块（大节标题另起一块）：既避免数千字长节单块挤占 SelectionArea 首帧光栅，
+// 又保持首屏紧凑覆盖本项目 GPL 与前几项核心内置组件说明。
 List<String> _splitNoticeBlocks(String text) {
+  const maxChunkChars = 3200;
   final blocks = <String>[];
-  final majorSections = text.split(RegExp(r'\n{2,}(?=[一二三四五六七八九十]+、)'));
-  for (final section in majorSections) {
+  for (final section in text.split(RegExp(r'\n{2,}(?=[一二三四五六七八九十]+、)'))) {
     final trimmed = section.trimRight();
     if (trimmed.isEmpty) continue;
-    // 第七节「许可证全文」占全篇逾七成篇幅（Apache 2.0、Mulan PSL v2 等英文全文），再按空行拆成小段懒加载。
     if (trimmed.startsWith('七、')) {
       for (final paragraph in trimmed.split(RegExp(r'\n{2,}'))) {
         final piece = paragraph.trimRight();
         if (piece.isNotEmpty) blocks.add(piece);
       }
-    } else {
-      blocks.add(trimmed);
+      continue;
     }
+    if (trimmed.length <= maxChunkChars) {
+      blocks.add(trimmed);
+      continue;
+    }
+    final buffer = StringBuffer();
+    for (final paragraph in trimmed.split(RegExp(r'\n{2,}'))) {
+      final piece = paragraph.trimRight();
+      if (piece.isEmpty) continue;
+      if (buffer.isNotEmpty && buffer.length + 2 + piece.length > maxChunkChars) {
+        blocks.add(buffer.toString());
+        buffer.clear();
+      }
+      if (buffer.isNotEmpty) buffer.write('\n\n');
+      buffer.write(piece);
+    }
+    if (buffer.isNotEmpty) blocks.add(buffer.toString());
   }
   return List<String>.unmodifiable(blocks);
+}
+
+Future<List<String>> _loadNoticeBlocks() {
+  if (_cachedNoticeBlocks case final cached?) {
+    return SynchronousFuture<List<String>>(cached);
+  }
+  return _loadingNoticeBlocks ??= rootBundle.loadString('assets/third_party_notices.txt').then((raw) {
+    final parsed = _splitNoticeBlocks(raw);
+    _cachedNoticeBlocks = parsed;
+    _loadingNoticeBlocks = null;
+    return parsed;
+  }, onError: (Object error, StackTrace stack) {
+    _loadingNoticeBlocks = null;
+    Error.throwWithStackTrace(error, stack);
+  });
+}
+
+Future<void> warmThirdPartyNotices() async {
+  try {
+    await _loadNoticeBlocks();
+  } catch (_) {}
 }
 
 class ThirdPartyPage extends StatefulWidget {
@@ -37,39 +75,7 @@ class ThirdPartyPage extends StatefulWidget {
 }
 
 class _ThirdPartyPageState extends State<ThirdPartyPage> {
-  late final Future<List<String>> _blocks = _cachedNoticeBlocks != null
-      ? SynchronousFuture<List<String>>(_cachedNoticeBlocks!)
-      : rootBundle.loadString('assets/third_party_notices.txt').then((raw) => _cachedNoticeBlocks = _splitNoticeBlocks(raw));
-  ModalRoute<dynamic>? _route;
-  Animation<double>? _routeAnimation;
-  bool _transitionSettled = true;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final route = ModalRoute.of<dynamic>(context);
-    final animation = route?.animation;
-    if (route == _route && animation == _routeAnimation) return;
-    _routeAnimation?.removeStatusListener(_onRouteStatus);
-    _route = route;
-    _routeAnimation = animation;
-    final entering = route != null && !route.isFirst && (route.offstage || (animation != null && !animation.isCompleted));
-    _transitionSettled = !entering;
-    if (entering) animation?.addStatusListener(_onRouteStatus);
-  }
-
-  void _onRouteStatus(AnimationStatus status) {
-    final route = _route;
-    if (!_transitionSettled && route != null && !route.offstage && status == AnimationStatus.completed && mounted) {
-      setState(() => _transitionSettled = true);
-    }
-  }
-
-  @override
-  void dispose() {
-    _routeAnimation?.removeStatusListener(_onRouteStatus);
-    super.dispose();
-  }
+  late final Future<List<String>> _blocks = _loadNoticeBlocks();
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -92,11 +98,12 @@ class _ThirdPartyPageState extends State<ThirdPartyPage> {
           if (blocks == null) {
             return const Center(child: CampusLoading(label: '正在读取开源许可'));
           }
-          // 按段落块交给 SelectionArea + ListView.builder 按需渲染轻量 Text，避免 25KB 全文塞进单个 SelectableText 造成进页与滚动光栅卡顿。
+          // 按自然段交给 SelectionArea + ListView.builder 按需渲染轻量 Text，预取恒定 96px 消除转场结束跳变尖峰。
           return SelectionArea(
             child: ListView.builder(
               addRepaintBoundaries: false,
-              scrollCacheExtent: ScrollCacheExtent.pixels(_transitionSettled ? 250 : 0),
+              addAutomaticKeepAlives: false,
+              scrollCacheExtent: const ScrollCacheExtent.pixels(250),
               padding: campusScrollPadding(context, const EdgeInsets.all(16)),
               itemCount: blocks.length + 1,
               itemBuilder: (context, index) {

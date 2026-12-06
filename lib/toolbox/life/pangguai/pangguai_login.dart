@@ -37,13 +37,14 @@ class _PangguaiLoginFormState extends State<PangguaiLoginForm> {
   var _busy = false;
   var _sending = false;
   String? _error;
-  // 发出验证码后 60 秒才能再发。
-  var _wait = 0;
+  // 发出验证码后 60 秒才能再发，只重画发送按钮。
+  final _wait = ValueNotifier<int>(0);
   Timer? _timer;
 
   @override
   void dispose() {
     _timer?.cancel();
+    _wait.dispose();
     _phone.dispose();
     _code.dispose();
     _codeFocus.dispose();
@@ -83,14 +84,14 @@ class _PangguaiLoginFormState extends State<PangguaiLoginForm> {
 
   void _countdown() {
     _timer?.cancel();
-    setState(() => _wait = 60);
+    _wait.value = 60;
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (!mounted || _wait <= 1) {
+      if (!mounted || _wait.value <= 1) {
         timer.cancel();
-        if (mounted) setState(() => _wait = 0);
+        if (mounted) _wait.value = 0;
         return;
       }
-      setState(() => _wait--);
+      _wait.value--;
     });
   }
 
@@ -162,9 +163,12 @@ class _PangguaiLoginFormState extends State<PangguaiLoginForm> {
                 ),
               ),
               const SizedBox(width: CampusGap.small),
-              OutlinedButton(
-                onPressed: _sending || _busy || _wait > 0 ? null : () => unawaited(_send()),
-                child: CampusBusyContent(busy: _sending, label: _wait > 0 ? '$_wait 秒后重发' : '获取验证码', busyLabel: '发送中', icon: const CampusIcon(CampusIcons.send)),
+              ValueListenableBuilder<int>(
+                valueListenable: _wait,
+                builder: (context, wait, _) => OutlinedButton(
+                  onPressed: _sending || _busy || wait > 0 ? null : () => unawaited(_send()),
+                  child: CampusBusyContent(busy: _sending, label: wait > 0 ? '$wait 秒后重发' : '获取验证码', busyLabel: '发送中', icon: const CampusIcon(CampusIcons.send)),
+                ),
               ),
             ],
           ),

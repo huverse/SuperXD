@@ -79,8 +79,11 @@ class _PointsPageState extends State<PointsPage> {
       _error = null;
     });
     try {
-      final summary = await widget.hub.points();
-      final page = await widget.hub.pointsEntries();
+      final summaryFuture = widget.hub.points();
+      final pageFuture = widget.hub.pointsEntries();
+      await Future.wait<Object?>([summaryFuture, pageFuture]);
+      final summary = await summaryFuture;
+      final page = await pageFuture;
       if (!mounted) return;
       setState(() {
         _summary = summary;
@@ -127,72 +130,88 @@ class _PointsPageState extends State<PointsPage> {
       ),
       body: summary == null
           ? (_error == null ? const CampusLoading(label: '正在读积分') : CampusLoadError(message: _error!, onRetry: () => unawaited(_load())))
-          : CampusScrollFade(bottom: inset, child: ListView(
-              padding: EdgeInsets.fromLTRB(16, 8, 16, 16 + inset),
-              children: [
-                CampusSurface(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Row(children: [
-                    CampusIcon(CampusIcons.points, size: 28, color: palette.primary),
-                    const SizedBox(width: 12),
-                    Text('${summary.balance}', style: TextStyle(fontSize: 36, fontWeight: FontWeight.w600, height: 1.15, color: palette.onSurface)),
-                  ]),
-                  if (summary.expiring > 0) ...[
-                    const SizedBox(height: 4),
-                    Text('30 天内 ${summary.expiring} 分到期', style: secondary),
-                  ],
-                  if (pointsLevelShown(summary)) ...[
-                    const SizedBox(height: 16),
-                    Row(crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [
-                      Text('Lv${summary.level}', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600, color: palette.onSurface)),
-                      const SizedBox(width: 12),
-                      Expanded(child: Text(switch (summary.nextLevelAt) {
-                        final next? => '离 Lv${summary.level + 1} 还差 ${next - summary.earned} 分',
-                        null => '最高等级',
-                      }, style: secondary)),
-                    ]),
-                  ],
-                ])),
-                if (widget.unlocks case final unlocks? when unlocks.purchasable.isNotEmpty) ...[
-                  const SizedBox(height: 24),
-                  Text('解锁', style: Theme.of(context).textTheme.titleMedium),
-                  const SizedBox(height: 8),
-                  CampusSurface(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8), child: Column(children: [
-                    for (final unlock in unlocks.purchasable)
-                      Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Row(children: [
-                        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                          Text(unlock.title, style: Theme.of(context).textTheme.bodyLarge),
-                          DotSeparatedText(unlockTerms(unlock), style: secondary),
+          : CampusScrollFade(bottom: inset, child: CustomScrollView(
+              slivers: [
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(16, 8, 16, 16 + inset),
+                  sliver: SliverMainAxisGroup(slivers: [
+                    SliverToBoxAdapter(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                      CampusSurface(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Row(children: [
+                          CampusIcon(CampusIcons.points, size: 28, color: palette.primary),
+                          const SizedBox(width: 12),
+                          Text('${summary.balance}', style: TextStyle(fontSize: 36, fontWeight: FontWeight.w600, height: 1.15, color: palette.onSurface)),
+                        ]),
+                        if (summary.expiring > 0) ...[
+                          const SizedBox(height: 4),
+                          Text('30 天内 ${summary.expiring} 分到期', style: secondary),
+                        ],
+                        if (pointsLevelShown(summary)) ...[
+                          const SizedBox(height: 16),
+                          Row(crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [
+                            Text('Lv${summary.level}', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600, color: palette.onSurface)),
+                            const SizedBox(width: 12),
+                            Expanded(child: Text(switch (summary.nextLevelAt) {
+                              final next? => '离 Lv${summary.level + 1} 还差 ${next - summary.earned} 分',
+                              null => '最高等级',
+                            }, style: secondary)),
+                          ]),
+                        ],
+                      ])),
+                      if (widget.unlocks case final unlocks? when unlocks.purchasable.isNotEmpty) ...[
+                        const SizedBox(height: 24),
+                        Text('解锁', style: Theme.of(context).textTheme.titleMedium),
+                        const SizedBox(height: 8),
+                        CampusSurface(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8), child: Column(children: [
+                          for (final unlock in unlocks.purchasable)
+                            Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Row(children: [
+                              Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                Text(unlock.title, style: Theme.of(context).textTheme.bodyLarge),
+                                DotSeparatedText(unlockTerms(unlock), style: secondary),
+                              ])),
+                              const SizedBox(width: 12),
+                              FilledButton.tonal(
+                                onPressed: _buying == null ? () => unawaited(_buy(unlocks, unlock)) : null,
+                                child: CampusBusyContent(busy: _buying == unlock.id, label: '解锁', busyLabel: '解锁', icon: const CampusIcon(CampusIcons.unlock)),
+                              ),
+                            ])),
                         ])),
-                        const SizedBox(width: 12),
-                        FilledButton.tonal(
-                          onPressed: _buying == null ? () => unawaited(_buy(unlocks, unlock)) : null,
-                          child: CampusBusyContent(busy: _buying == unlock.id, label: '解锁', busyLabel: '解锁', icon: const CampusIcon(CampusIcons.unlock)),
+                      ],
+                      const SizedBox(height: 24),
+                      Text('明细', style: Theme.of(context).textTheme.titleMedium),
+                      const SizedBox(height: 8),
+                      if (_entries.isEmpty)
+                        Text('暂无明细', style: secondary),
+                    ])),
+                    if (_entries.isNotEmpty)
+                      CampusSliverCard(
+                        sliver: SliverList.builder(
+                          itemCount: _entries.length,
+                          itemBuilder: (context, index) {
+                            final entry = _entries[index];
+                            return CampusCardRow(
+                              first: index == 0,
+                              last: index == _entries.length - 1,
+                              child: Padding(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8), child: Row(children: [
+                                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                  // 备注是服务器给的挑战名（「普通 · 八连环」），同样按项换行。
+                                  DotSeparatedText(entry.note.isNotEmpty ? entry.note : _kindLabel(entry.kind), style: Theme.of(context).textTheme.bodyLarge),
+                                  DotSeparatedText('${_kindLabel(entry.kind)} · ${formatCampusRelative(entry.at.toIso8601String())}', style: secondary),
+                                ])),
+                                const SizedBox(width: 12),
+                                Text(entry.amount > 0 ? '+${entry.amount}' : '${entry.amount}', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: entry.amount > 0 ? palette.onSurface : palette.onSurfaceVariant)),
+                              ])),
+                            );
+                          },
                         ),
-                      ])),
-                  ])),
-                ],
-                const SizedBox(height: 24),
-                Text('明细', style: Theme.of(context).textTheme.titleMedium),
-                const SizedBox(height: 8),
-                if (_entries.isEmpty)
-                  Text('暂无明细', style: secondary)
-                else
-                  CampusSurface(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8), child: Column(children: [
-                    for (final entry in _entries)
-                      Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Row(children: [
-                        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                          // 备注是服务器给的挑战名（「普通 · 八连环」），同样按项换行。
-                          DotSeparatedText(entry.note.isNotEmpty ? entry.note : _kindLabel(entry.kind), style: Theme.of(context).textTheme.bodyLarge),
-                          DotSeparatedText('${_kindLabel(entry.kind)} · ${formatCampusRelative(entry.at.toIso8601String())}', style: secondary),
-                        ])),
-                        const SizedBox(width: 12),
-                        Text(entry.amount > 0 ? '+${entry.amount}' : '${entry.amount}', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: entry.amount > 0 ? palette.onSurface : palette.onSurfaceVariant)),
-                      ])),
-                  ])),
-                if (_next != null) ...[
-                  const SizedBox(height: 8),
-                  Center(child: OutlinedButton.icon(onPressed: _loading ? null : () => unawaited(_more()), icon: const CampusIcon(CampusIcons.expand), label: const Text('更早的'))),
-                ],
+                      ),
+                    if (_next != null)
+                      SliverToBoxAdapter(child: Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Center(child: OutlinedButton.icon(onPressed: _loading ? null : () => unawaited(_more()), icon: const CampusIcon(CampusIcons.expand), label: const Text('更早的'))),
+                      )),
+                  ]),
+                ),
               ],
             )),
     );

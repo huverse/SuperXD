@@ -17,10 +17,12 @@ class CampusGlassPress extends StatefulWidget {
     required this.radius,
     required this.builder,
     this.glowColor,
+    this.rimAccent,
   });
   final bool pressed;
   final double radius;
   final Color? glowColor;
+  final Color? rimAccent;
   final Widget Function(BuildContext context, double contentScale) builder;
   @override
   State<CampusGlassPress> createState() => _CampusGlassPressState();
@@ -78,6 +80,7 @@ class _CampusGlassPressState extends State<CampusGlassPress>
                     progress: progress.clamp(0.0, 1.0),
                     radius: widget.radius,
                     color: glowColor,
+                    rimAccent: widget.rimAccent,
                   ),
             child: widget.builder(
               context,
@@ -96,33 +99,56 @@ class _GlowPainter extends CustomPainter {
     required this.progress,
     required this.radius,
     required this.color,
+    this.rimAccent,
   }) : super(repaint: touch);
   final ValueNotifier<Offset?> touch;
   final double progress;
   final double radius;
   final Color color;
+  final Color? rimAccent;
 
   @override
   void paint(Canvas canvas, Size size) {
     final point = touch.value;
-    if (point == null || progress <= 0) return;
-    final reach = size.shortestSide * 1.2;
-    canvas.clipRRect(
-      RRect.fromRectAndRadius(
-        Offset.zero & size,
-        Radius.circular(math.min(radius, size.shortestSide / 2)),
-      ),
-    );
-    canvas.drawCircle(
-      point,
-      reach,
+    if (point == null || progress <= 0 || size.isEmpty) return;
+    final reach = math.max(size.shortestSide * 1.45, 44.0);
+    final corner = math.min(radius, size.shortestSide / 2);
+    final shape = RRect.fromRectAndRadius(Offset.zero & size, Radius.circular(corner));
+    final accent = rimAccent;
+    final core = accent == null ? color : Color.lerp(color, accent, .42)!;
+    canvas
+      ..save()
+      ..clipRRect(shape)
+      // 鸿蒙 pointLight（IlluminatedType.BORDER_CONTENT）：触点体积漫射光斑 + 触点侧轮廓流光增亮，不申请离屏 saveLayer。
+      ..drawCircle(
+        point,
+        reach,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              core.withValues(alpha: (color.a * progress).clamp(0.0, .62)),
+              (accent ?? color).withValues(alpha: (color.a * progress * .42).clamp(0.0, .36)),
+              color.withValues(alpha: 0),
+            ],
+            stops: const [0, .52, 1],
+          ).createShader(Rect.fromCircle(center: point, radius: reach)),
+      )
+      ..restore();
+    final rimReach = math.max(size.longestSide * .82, reach);
+    final rimHighlight = accent == null ? Colors.white : Color.lerp(Colors.white, accent, .28)!;
+    canvas.drawRRect(
+      shape.deflate(.6),
       Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.25
         ..shader = RadialGradient(
           colors: [
-            color.withValues(alpha: color.a * progress),
-            color.withValues(alpha: 0),
+            rimHighlight.withValues(alpha: (color.a * 2.1 * progress).clamp(0.0, .82)),
+            rimHighlight.withValues(alpha: (color.a * .75 * progress).clamp(0.0, .30)),
+            rimHighlight.withValues(alpha: 0),
           ],
-        ).createShader(Rect.fromCircle(center: point, radius: reach)),
+          stops: const [0, .46, 1],
+        ).createShader(Rect.fromCircle(center: point, radius: rimReach)),
     );
   }
 
@@ -130,5 +156,6 @@ class _GlowPainter extends CustomPainter {
   bool shouldRepaint(_GlowPainter oldDelegate) =>
       progress != oldDelegate.progress ||
       radius != oldDelegate.radius ||
-      color != oldDelegate.color;
+      color != oldDelegate.color ||
+      rimAccent != oldDelegate.rimAccent;
 }

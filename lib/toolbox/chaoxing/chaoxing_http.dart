@@ -182,10 +182,10 @@ class ChaoxingCookieJar {
           DateTime? expires;
           try {
             expires = HttpDate.parse(raw).toUtc();
-          } on FormatException {
+          } on Object {
             try {
               expires = Cookie.fromSetCookieValue('k=v; Expires=$raw').expires?.toUtc();
-            } on FormatException {
+            } on Object {
               expires = null;
             }
           }
@@ -216,6 +216,7 @@ class ChaoxingHttp {
   String deviceModel = '';
   final ChaoxingCookieJar cookies;
   final Duration timeout;
+  bool _closed = false;
 
   // 模拟的客户端在设置里可换，换了之后已开着的会话也跟着换。
   ChaoxingClientProfile profile;
@@ -292,6 +293,7 @@ class ChaoxingHttp {
         response = await send(routed ? uri.replace(host: 'data-xxt.aichaoxing.com') : uri, budget, routed: routed);
         fallback = routed && response.statusCode == 404;
       } catch (error) {
+        if (_closed) rethrow;
         final readOnly = method == 'GET' && !uri.path.endsWith('/stuSignajax');
         fallback = routed && readOnly && (error is SocketException || error is http.ClientException || error is TlsException || error is TimeoutException);
         if (!fallback) rethrow;
@@ -332,12 +334,16 @@ class ChaoxingHttp {
     }
   }
 
-  // 只记路径不记查询串：签到参数里有 enc 与坐标。
+  // 只记路径不记查询串：签到参数里有 enc 与坐标；关闭客户端主动中断的在途请求不再刷堆栈日志（避免退出页面时并发活动请求集中格式化堆栈阻塞 UI 线程）。
   void _log(Uri uri, String errorType, Object error, StackTrace stack) {
+    if (_closed) return;
     campusLog('[Chaoxing] action=http errorType=$errorType path=${uri.path}\n$stack');
   }
 
-  void close() => _http.close();
+  void close() {
+    _closed = true;
+    _http.close();
+  }
 }
 
 // 表单体按标准表单编码：登录的密文里有 + 与 =，签到活动的 ext 是 JSON，都要编码后再拼。

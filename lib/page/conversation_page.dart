@@ -44,22 +44,49 @@ class _ConversationPageState extends State<ConversationPage> {
   int _loadVersion = 0;
   bool _preparing = false;
   String? _renderedSignature;
+  (bool, String, bool, String)? _renderedFriend;
 
   FriendMessaging get _social => widget.social;
   SocialFriend? get _friend => _social.friends.where((friend) => friend.deviceId == widget.friendId).firstOrNull;
+  static (bool, String, bool, String) _friendSnapshot(SocialFriend? friend) =>
+      (friend != null, friend?.displayName ?? '', friend?.removed ?? false, friend?.signPublicKey ?? '');
 
   @override
   void initState() {
     super.initState();
-    _social.addListener(_reload);
+    _renderedFriend = _friendSnapshot(_friend);
+    _social.addListener(_onSocialChanged);
     // 新消息由服务的前台长轮询送达并通知，这里只跟着重读本机，不另外拉取。
     _reload();
   }
 
   @override
+  void didUpdateWidget(ConversationPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.social != widget.social || oldWidget.friendId != widget.friendId) {
+      oldWidget.social.removeListener(_onSocialChanged);
+      _social.addListener(_onSocialChanged);
+      _messages = null;
+      _known = null;
+      _renderedSignature = null;
+      _renderedFriend = _friendSnapshot(_friend);
+      _reload();
+    }
+  }
+
+  @override
   void dispose() {
-    _social.removeListener(_reload);
+    _social.removeListener(_onSocialChanged);
     super.dispose();
+  }
+
+  void _onSocialChanged() {
+    final snapshot = _friendSnapshot(_friend);
+    if (snapshot != _renderedFriend) {
+      _renderedFriend = snapshot;
+      if (mounted) setState(() {});
+    }
+    _reload();
   }
 
   // 服务有变化（发送状态、新消息）时重读本会话；别的会话或轮询心跳没有改动本会话时不重建页面。看到的新消息即算已读。
@@ -70,16 +97,14 @@ class _ConversationPageState extends State<ConversationPage> {
       if (!mounted || version != _loadVersion) return;
       final friend = _friend;
       final signature = [
-        friend?.displayName ?? '',
-        friend?.removed ?? false,
-        friend?.signPublicKey ?? '',
-        for (final message in messages) '${message.id}:${message.state.name}',
+        for (final message in messages) '${message.id}:${message.state.name}:${message.error ?? ''}',
       ].join('\u0000');
       if (_messages != null && signature == _renderedSignature) {
         if ((friend?.unread ?? 0) > 0) await _social.markRead(widget.friendId);
         return;
       }
       _renderedSignature = signature;
+      _renderedFriend = _friendSnapshot(friend);
       setState(() {
         _messages = messages;
         _known ??= {for (final message in messages) message.id};
@@ -269,52 +294,50 @@ class _ConversationPageState extends State<ConversationPage> {
   @override
   Widget build(BuildContext context) {
     final colors = CampusPalette.of(context);
-    return ListenableBuilder(listenable: _social, builder: (context, _) {
-      final friend = _friend;
-      final messages = _messages;
-      return Scaffold(
-        appBar: AppBar(
-          leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
-          title: Text(friend?.displayName ?? '好友'),
-          actions: [
-            if (friend != null) Padding(
-              padding: const EdgeInsets.only(right: 12),
-              child: Builder(builder: (anchor) => CampusGlassCircleButton(label: '更多操作', size: 44, onPressed: () => _more(anchor), icon: const CampusIcon(CampusIcons.manage))),
-            ),
-          ],
-        ),
-        body: Column(children: [
-          // 卡片滚到透明顶栏下时自身渐隐（倒序列表看末端，见 theme 的 CampusScrollFade）。
-          Expanded(child: messages == null
-              ? const Center(child: CampusLoading(label: '读取会话'))
-              : CampusScrollFade(child: LayoutBuilder(builder: (context, constraints) => ListView.builder(
-                  // 最新的在最下面，打开即停在底部。
-                  reverse: true,
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                  itemCount: messages.length,
-                  // 列表倒序：index + 1 是更早的一条。
-                  itemBuilder: (context, index) => KeyedSubtree(key: ValueKey(messages[index].id), child: CampusAppear(
-                    animate: _known?.add(messages[index].id) ?? false,
-                    child: _item(messages[index], index + 1 < messages.length ? messages[index + 1] : null, colors, constraints.maxWidth * .82),
-                  )),
-                )))),
-          // 底部操作栏：实色、顶部分割线（同会话页输入栏规格），不模糊，铺满宽度；是提示条的锚点，提示条停在它上方。
-          // 11-16 起只剩分享课表（界面配置卡片删了，人工决策见 domain/share_card.dart）：没登录教务时没有可发的，不画这一栏。
-          if (friend != null && !friend.removed && widget.gateway == null) const SafeArea(top: false, child: SizedBox.shrink()) else CampusToastAnchor(child: Container(
-            width: double.infinity,
-            decoration: BoxDecoration(color: colors.surface, border: Border(top: BorderSide(color: colors.outlineSubtle))),
-            child: SafeArea(top: false, child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-              child: friend == null || friend.removed
-                  ? SizedBox(height: 48, child: Center(child: Text('对方已解除好友，无法发送', style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant))))
-                  : SizedBox(width: double.infinity, child: Builder(builder: (anchor) => FilledButton(
-                      onPressed: _preparing ? null : () => _shareSchedule(anchor),
-                      child: CampusBusyContent(busy: _preparing, label: '分享课表', busyLabel: '读取课表', icon: const CampusIcon(CampusIcons.todaySelected)),
-                    ))),
-            )),
+    final friend = _friend;
+    final messages = _messages;
+    return Scaffold(
+      appBar: AppBar(
+        leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
+        title: Text(friend?.displayName ?? '好友'),
+        actions: [
+          if (friend != null) Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: Builder(builder: (anchor) => CampusGlassCircleButton(label: '更多操作', size: 44, onPressed: () => _more(anchor), icon: const CampusIcon(CampusIcons.manage))),
+          ),
+        ],
+      ),
+      body: Column(children: [
+        // 卡片滚到透明顶栏下时自身渐隐（倒序列表看末端，见 theme 的 CampusScrollFade）。
+        Expanded(child: messages == null
+            ? const Center(child: CampusLoading(label: '读取会话'))
+            : CampusScrollFade(child: LayoutBuilder(builder: (context, constraints) => ListView.builder(
+                // 最新的在最下面，打开即停在底部。
+                reverse: true,
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                itemCount: messages.length,
+                // 列表倒序：index + 1 是更早的一条。
+                itemBuilder: (context, index) => KeyedSubtree(key: ValueKey(messages[index].id), child: CampusAppear(
+                  animate: _known?.add(messages[index].id) ?? false,
+                  child: _item(messages[index], index + 1 < messages.length ? messages[index + 1] : null, colors, constraints.maxWidth * .82),
+                )),
+              )))),
+        // 底部操作栏：实色、顶部分割线（同会话页输入栏规格），不模糊，铺满宽度；是提示条的锚点，提示条停在它上方。
+        // 11-16 起只剩分享课表（界面配置卡片删了，人工决策见 domain/share_card.dart）：没登录教务时没有可发的，不画这一栏。
+        if (friend != null && !friend.removed && widget.gateway == null) const SafeArea(top: false, child: SizedBox.shrink()) else CampusToastAnchor(child: Container(
+          width: double.infinity,
+          decoration: BoxDecoration(color: colors.surface, border: Border(top: BorderSide(color: colors.outlineSubtle))),
+          child: SafeArea(top: false, child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            child: friend == null || friend.removed
+                ? SizedBox(height: 48, child: Center(child: Text('对方已解除好友，无法发送', style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant))))
+                : SizedBox(width: double.infinity, child: Builder(builder: (anchor) => FilledButton(
+                    onPressed: _preparing ? null : () => _shareSchedule(anchor),
+                    child: CampusBusyContent(busy: _preparing, label: '分享课表', busyLabel: '读取课表', icon: const CampusIcon(CampusIcons.todaySelected)),
+                  ))),
           )),
-        ]),
-      );
-    });
+        )),
+      ]),
+    );
   }
 }

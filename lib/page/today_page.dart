@@ -726,9 +726,9 @@ class _ClassNow extends StatefulWidget {
   State<_ClassNow> createState() => _ClassNowState();
 }
 
-// 一个状态的两种样子：完整卡片 content 与收起后的一条 strip（为空是不能收：作息不全时）；jump 是单击跳到下一节那天（课上完与没课时，为空就是单击展开收起）；
-// peek 是开课前 _secondsWindow 内那一节的编号（收着时自动展开一次）。
-typedef _ClassNowView = ({String key, Widget content, Widget? strip, String spoken, VoidCallback? jump, String? peek});
+// 一个状态的两种样子：完整卡片 content 与收起后的一条 strip（按需惰性构建，避免分钟时钟刷新时同时构造未显示的那套子树；stripBuilder 为空是不能收：作息不全时）；
+// jump 是单击跳到下一节那天（课上完与没课时，为空就是单击展开收起）；peek 是开课前 _secondsWindow 内那一节的编号（收着时自动展开一次）。
+typedef _ClassNowView = ({String key, Widget Function() contentBuilder, Widget Function()? stripBuilder, String spoken, VoidCallback? jump, String? peek});
 
 class _ClassNowState extends State<_ClassNow> {
   // 开课前这么多分钟内强调倒计时。
@@ -762,22 +762,24 @@ class _ClassNowState extends State<_ClassNow> {
   Widget build(BuildContext context) {
     final clock = LiveClock.maybeOf(context);
     final listenable = clock == null || !TickerMode.valuesOf(context).enabled ? _collapsed : Listenable.merge([clock, _collapsed]);
-    return ListenableBuilder(listenable: listenable, builder: (context, _) => _card(context));
+    return RepaintBoundary(
+      child: ListenableBuilder(listenable: listenable, builder: (context, _) => _card(context)),
+    );
   }
 
   // 状态键或收起与否变了才过渡；同一状态里分钟倒计时与进度原地更新。读屏整卡一句，可点时报按钮。
   Widget _card(BuildContext context) {
     final view = _state(context);
-    final strip = view.strip;
+    final stripBuilder = view.stripBuilder;
     final peeking = view.peek != null && view.peek != _peekDismissed;
-    final collapsed = strip != null && _collapsed.value && !peeking;
+    final collapsed = stripBuilder != null && _collapsed.value && !peeking;
     // 收起：开着时记成一直收着；收着、只是开课前自动展开的，记下这一节不再展开。展开：记成一直展开。
     void collapse() {
       if (!_collapsed.value) return _setCollapsed(true);
       setState(() => _peekDismissed = view.peek);
     }
     void expand() => _setCollapsed(false);
-    final resize = strip == null ? null : collapsed ? expand : collapse;
+    final resize = stripBuilder == null ? null : collapsed ? expand : collapse;
     // 单击：有跳转的照旧跳到那天，没有的展开或收起；长按都是展开或收起。
     final tap = view.jump ?? switch (resize) {
       final resize? => () {
@@ -786,7 +788,10 @@ class _ClassNowState extends State<_ClassNow> {
       },
       null => null,
     };
-    final keyed = KeyedSubtree(key: ValueKey('${view.key}:${collapsed ? 'strip' : 'card'}'), child: collapsed ? strip : view.content);
+    final keyed = KeyedSubtree(
+      key: ValueKey('${view.key}:${collapsed ? 'strip' : 'card'}'),
+      child: collapsed ? stripBuilder() : view.contentBuilder(),
+    );
     final duration = MediaQuery.disableAnimationsOf(context) ? Duration.zero : campusEnter;
     final resizeLabel = collapsed ? '展开' : '收起成一条';
     // 自成读屏节点，不并进祖先（否则整卡一句落到外层列表上，范围和按钮都不对）；单击是跳转时，展开收起另作读屏动作。
@@ -840,7 +845,7 @@ class _ClassNowState extends State<_ClassNow> {
     if (occupied.isEmpty) return _rest(context, widget.date == widget.today ? '今天没课' : '这天没课', CampusIcons.dayOff);
     // 作息不完整时不把“第3节”当钟点比较，也不猜测下一节或已下课。
     if (occupied.any((span) => meetingTime(widget.bells, span.meeting!) == null)) {
-      return (key: 'bells', content: const Text('今日课程'), strip: null, spoken: '今日课程', jump: null, peek: null);
+      return (key: 'bells', contentBuilder: () => const Text('今日课程'), stripBuilder: null, spoken: '今日课程', jump: null, peek: null);
     }
     final instant = widget.now?.call() ?? LiveClock.maybeOf(context)?.value ?? DateTime.now();
     final moment = classMoment(widget.spans, widget.bells, widget.date, instant);
@@ -879,7 +884,7 @@ class _ClassNowState extends State<_ClassNow> {
             ]),
     );
     // 同 iOS 实时活动：课的信息在左，剩余时长在右上（数字大、单位小），起止时刻标在进度条两端。
-    final content = Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+    Widget buildContent() => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           DotSeparatedText(status, style: secondary),
@@ -913,36 +918,38 @@ class _ClassNowState extends State<_ClassNow> {
     // 放不下时整段「课名 · 教室」滚动播放（跑马灯，用户 11-27 截图「大学体育…」后选定，人工决策见 theme 的 campus_marquee.dart）。
     // 减少动画等不能动时照旧先省略课名、教室照写（去哪上课最要紧，课名看头几个字就认得）：课名至少留三个字加省略号的宽，其余给教室，
     // 教室再长也只省略它自己（模拟器上「思想道德与法治 · 综…」后改的）。
-    final titleStyle = Theme.of(context).textTheme.titleMedium;
-    // 右边「49秒 后上课」三段坐同一条基线：以前数字连单位按基线、整组却和「后上课」各自居中，大数字把整组撑高，「秒」比「后上课」低约 2dp（用户 11-26 截图指出）。
-    // 数字按单位那行 14 号字的行框排版（强制 strut），整组只有 14 号字那么高，居中后 14 号字与课名按中线对齐，大数字按基线坐在上面、不再把单位往下压。
-    final strut = StrutStyle.fromTextStyle(DefaultTextStyle.of(context).style.merge(unit), forceStrutHeight: true);
-    final strip = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Row(children: [
-        Expanded(child: CampusMarquee(
-          place.isEmpty ? course.courseName : '${course.courseName} · $place',
-          style: titleStyle,
-          child: LayoutBuilder(builder: (context, constraints) => Row(children: [
-            Flexible(child: Text(course.courseName, maxLines: 1, overflow: TextOverflow.ellipsis, style: titleStyle)),
-            if (place.isNotEmpty) ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: math.max(constraints.maxWidth / 2, constraints.maxWidth - campusTextWidth(context, '课程名…', style: titleStyle))),
-              child: Text(' · $place', maxLines: 1, overflow: TextOverflow.ellipsis, style: titleStyle),
-            ),
-          ])),
-        )),
-        const SizedBox(width: CampusGap.medium),
-        Row(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [
-          remainingOf(const TextStyle(fontSize: 20, fontWeight: FontWeight.w600, height: 1.2, fontFeatures: figures), strut: strut),
-          const SizedBox(width: CampusGap.hairline),
-          Text(suffix, style: secondary),
+    Widget buildStrip() {
+      final titleStyle = Theme.of(context).textTheme.titleMedium;
+      // 右边「49秒 后上课」三段坐同一条基线：以前数字连单位按基线、整组却和「后上课」各自居中，大数字把整组撑高，「秒」比「后上课」低约 2dp（用户 11-26 截图指出）。
+      // 数字按单位那行 14 号字的行框排版（强制 strut），整组只有 14 号字那么高，居中后 14 号字与课名按中线对齐，大数字按基线坐在上面、不再把单位往下压。
+      final strut = StrutStyle.fromTextStyle(DefaultTextStyle.of(context).style.merge(unit), forceStrutHeight: true);
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          Expanded(child: CampusMarquee(
+            place.isEmpty ? course.courseName : '${course.courseName} · $place',
+            style: titleStyle,
+            child: LayoutBuilder(builder: (context, constraints) => Row(children: [
+              Flexible(child: Text(course.courseName, maxLines: 1, overflow: TextOverflow.ellipsis, style: titleStyle)),
+              if (place.isNotEmpty) ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: math.max(constraints.maxWidth / 2, constraints.maxWidth - campusTextWidth(context, '课程名…', style: titleStyle))),
+                child: Text(' · $place', maxLines: 1, overflow: TextOverflow.ellipsis, style: titleStyle),
+              ),
+            ])),
+          )),
+          const SizedBox(width: CampusGap.medium),
+          Row(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [
+            remainingOf(const TextStyle(fontSize: 20, fontWeight: FontWeight.w600, height: 1.2, fontFeatures: figures), strut: strut),
+            const SizedBox(width: CampusGap.hairline),
+            Text(suffix, style: secondary),
+          ]),
         ]),
-      ]),
-      if (fraction != null) ...[const SizedBox(height: CampusGap.small), _TimeTrack(fraction: fraction, pulse: moment.ongoing)],
-    ]);
+        if (fraction != null) ...[const SizedBox(height: CampusGap.small), _TimeTrack(fraction: fraction, pulse: moment.ongoing)],
+      ]);
+    }
     return (
       key: '${moment.ongoing ? 'ongoing' : 'next'}:${spanIdentity(focus)}',
-      content: content,
-      strip: strip,
+      contentBuilder: buildContent,
+      stripBuilder: buildStrip,
       spoken: [status.replaceAll(' · ', '，'), course.courseName, place, course.teacherName, '$remaining$suffix'].where((part) => part.isNotEmpty).join('，'),
       jump: null,
       // 开课前 5 分钟：收着的条自动展开一次（同实时活动到点在灵动岛展开）。
@@ -971,7 +978,7 @@ class _ClassNowState extends State<_ClassNow> {
       if (when != null) ...[const SizedBox(width: CampusGap.medium), Text(when, maxLines: 1, style: secondary.copyWith(fontFeatures: const [FontFeature.tabularFigures()]))],
     ]);
     final next = widget.next;
-    if (next == null) return (key: 'rest:$status', content: headline, strip: strip(null), spoken: status, jump: null, peek: null);
+    if (next == null) return (key: 'rest:$status', contentBuilder: () => headline, stripBuilder: () => strip(null), spoken: status, jump: null, peek: null);
     final target = parseIsoDate(next.date);
     final offset = target.difference(parseIsoDate(widget.today)).inDays;
     // [人工决策-2026-10-19 17:55:48] 跨到下周的写「下周一」（用户选定）：以前按离今天几天算，周六看到「10月26日」其实就是后天周一、周五看到「周一」分不清是哪周。
@@ -981,7 +988,7 @@ class _ClassNowState extends State<_ClassNow> {
     final time = meetingTime(widget.bells, next.meeting)?.startLabel ?? periodLabel(next.meeting.periodStart, next.meeting.periodEnd);
     final when = '${early ? '明天早八' : day} $time';
     final place = next.meeting.place;
-    final content = Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+    Widget buildContent() => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       headline,
       const SizedBox(height: 10),
       DotSeparatedText('下一节 · $when', style: secondary.copyWith(fontFeatures: const [FontFeature.tabularFigures()])),
@@ -994,8 +1001,8 @@ class _ClassNowState extends State<_ClassNow> {
     ]);
     return (
       key: 'rest:$status:${next.date}:${courseKey(next.course)}:${next.meeting.periodStart}',
-      content: content,
-      strip: strip(when),
+      contentBuilder: buildContent,
+      stripBuilder: () => strip(when),
       spoken: [status, '下一节$when', next.course.courseName, place].where((part) => part.isNotEmpty).join('，'),
       jump: () => widget.onJump(next.date),
       peek: null,

@@ -363,6 +363,53 @@ void main() {
     expect(find.text('周日').hitTestable(), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('模块推入途中触发政策说明更新时，等候 360ms 推入转场落定再弹出模态框，且常规弹窗不再嵌套 IntrinsicWidth', (tester) async {
+    final navigator = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      navigatorKey: navigator,
+      home: const Scaffold(body: Text('首页')),
+    ));
+    navigator.currentState!.push(CampusPageRoute<void>(
+      builder: (_) => const _DeferredConsentProbePage(),
+    ));
+    await tester.pump();
+    // 推入滑行半途（120ms、240ms）：转场尚未完成，模态框绝不抢跑叠弹。
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.text('说明已更新'), findsNothing);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.text('说明已更新'), findsNothing);
+    // 360ms 推入滑行落定后，模态框自动平顺弹出，且常规弹窗走单遍有界排版、不含 IntrinsicWidth。
+    await tester.pumpAndSettle();
+    expect(find.text('说明已更新'), findsOneWidget);
+    expect(find.descendant(of: find.byType(CampusGlassDialog), matching: find.byType(IntrinsicWidth)), findsNothing);
+    await tester.tap(find.text('同意'));
+    await tester.pumpAndSettle();
+    expect(find.text('说明已更新'), findsNothing);
+  });
+}
+
+class _DeferredConsentProbePage extends StatefulWidget {
+  const _DeferredConsentProbePage();
+  @override
+  State<_DeferredConsentProbePage> createState() => _DeferredConsentProbePageState();
+}
+
+class _DeferredConsentProbePageState extends State<_DeferredConsentProbePage> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      await waitForCampusRouteSettle(context);
+      if (!mounted) return;
+      await showCampusConfirm(context, title: '说明已更新', message: '用于验证模块推入完成后再弹出更新框。', action: '同意');
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => const Scaffold(body: Text('目标模块页'));
 }
 
 // 玻璃在半透明 Opacity、FadeTransition 下取不到背景，转场期间内容之上不得有它们。

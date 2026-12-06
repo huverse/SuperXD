@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:mime/mime.dart';
+import 'package:pool/pool.dart';
 
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -27,8 +28,9 @@ class MediaImage extends StatefulWidget {
 
 class _MediaImageState extends State<MediaImage> {
   static final _sharedHttp = CampusHttp('short_video_image');
-  static const _cacheMaxEntries = 12;
-  static const _cacheMaxBytes = 16 * 1024 * 1024;
+  static final _fetchPool = Pool(4);
+  static const _cacheMaxEntries = 40;
+  static const _cacheMaxBytes = 24 * 1024 * 1024;
   static final _recentBytes = <Uri, Uint8List>{};
   static int _recentTotalBytes = 0;
 
@@ -54,6 +56,7 @@ class _MediaImageState extends State<MediaImage> {
   CampusHttp? _ownedHttp;
   Completer<void>? _abort;
   bool _failed = false;
+  bool _decoded = false;
   ImageProvider? _image;
   int _generation = 0;
 
@@ -74,12 +77,9 @@ class _MediaImageState extends State<MediaImage> {
     if (abort != null && !abort.isCompleted) abort.complete();
     _ownedHttp?.close();
     _ownedHttp = null;
-    _image?.evict().catchError((Object error, StackTrace stack) {
-      campusLog(
-        '[MediaImage] action=evict errorType=${error.runtimeType}\n$stack',
-      );
-      return false;
-    });
+    // 未完成解码就被卸载（如快速滑出屏幕或切图）时，ResizeImage 会在全局 ImageCache 留下异常条目；仅已解码完成的纹理保留在缓存复用。
+    if (!_decoded) _image?.evict();
+    _decoded = false;
     _image = null;
   }
 
@@ -108,12 +108,25 @@ class _MediaImageState extends State<MediaImage> {
     _abort = abort;
     setState(() => _failed = false);
     try {
-      final bytes = await _fetch(client, abort.future);
-      if (injected == null) _storeCached(widget.url, bytes);
+      final Uint8List? bytes;
+      if (injected == null) {
+        bytes = await _fetchPool.withResource(() async {
+          if (abort.isCompleted) return null;
+          final cached = _takeCached(widget.url);
+          if (cached != null) return cached;
+          final fetched = await _fetch(client, abort.future);
+          _storeCached(widget.url, fetched);
+          return fetched;
+        });
+      } else {
+        bytes = await _fetch(client, abort.future);
+      }
+      if (bytes == null) return;
+      final loaded = bytes;
       if (mounted && generation == _generation) {
         setState(
           () => _image = ResizeImage(
-            MemoryImage(bytes),
+            MemoryImage(loaded),
             width: widget.width,
             allowUpscaling: false,
           ),
@@ -203,6 +216,10 @@ class _MediaImageState extends State<MediaImage> {
           image: _image!,
           fit: BoxFit.contain,
           gaplessPlayback: true,
+          frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+            if (frame != null || wasSynchronouslyLoaded) _decoded = true;
+            return child;
+          },
           errorBuilder: (_, error, stack) {
             campusLog(
               '[MediaImage] action=decode errorType=${error.runtimeType}\n$stack',

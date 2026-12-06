@@ -222,13 +222,18 @@ class _CouponRecordsSheetState extends State<_CouponRecordsSheet> {
                 builder: (context, snapshot) {
                   if (snapshot.hasError) {
                     final error = snapshot.error;
-                    return CampusLoadError(message: error is ZhuliException ? error.message : '没读到记录', onRetry: () => setState(() {
-                      _records = _read();
-                    }));
+                    return SingleChildScrollView(
+                      child: Center(
+                        heightFactor: 1,
+                        child: CampusLoadError(message: error is ZhuliException ? error.message : '没读到记录', onRetry: () => setState(() {
+                          _records = _read();
+                        })),
+                      ),
+                    );
                   }
                   if (snapshot.connectionState != ConnectionState.done) return const CampusLoading(label: '正在读取', inline: true);
                   final records = snapshot.data!;
-                  if (records.isEmpty) return Padding(padding: const EdgeInsets.all(CampusGap.section), child: Center(child: Text('这个月没有抵扣', style: TextStyle(color: palette.onSurfaceVariant))));
+                  if (records.isEmpty) return Padding(padding: const EdgeInsets.all(CampusGap.section), child: Center(heightFactor: 1, child: Text('这个月没有抵扣', style: TextStyle(color: palette.onSurfaceVariant))));
                   return ListView.separated(
                     shrinkWrap: true,
                     itemCount: records.length,

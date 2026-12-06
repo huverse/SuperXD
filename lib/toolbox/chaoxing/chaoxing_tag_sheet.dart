@@ -90,61 +90,72 @@ class _ChaoxingTagSheetState extends State<_ChaoxingTagSheet> {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     return CampusSheetPanel(
-      child: ListenableBuilder(
-        listenable: widget.controller,
-        builder: (context, _) {
-          final tags = widget.controller.tags;
-          final full = tags.length >= ChaoxingStore.tagLimit;
-          return SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(16, 12, 12, 20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 12, 12, 8),
+            child: Row(
               children: [
-                Padding(
-                  padding: const EdgeInsets.only(left: 8),
-                  child: Row(
-                    children: [
-                      Expanded(child: Text('标签', style: Theme.of(context).textTheme.titleLarge)),
-                      IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 8),
-                if (tags.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(8, 4, 8, 12),
-                    child: Text('还没有标签', style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
-                  ),
-                for (final tag in tags)
-                  CampusSurface(
-                    key: ValueKey(tag.id),
-                    margin: const EdgeInsets.only(bottom: 8),
-                    padding: const EdgeInsets.fromLTRB(16, 4, 4, 4),
-                    radius: 16,
-                    onTap: () => _edit(tag),
-                    child: Row(
-                      children: [
-                        Expanded(child: Align(alignment: AlignmentDirectional.centerStart, child: ChaoxingTagLabel(tag: tag))),
-                        Builder(
-                          builder: (anchor) => IconButton(tooltip: '更多操作', onPressed: () => _menu(anchor, tag), icon: const CampusIcon(CampusIcons.manage)),
-                        ),
-                      ],
-                    ),
-                  ),
-                const SizedBox(height: 4),
-                Align(
-                  alignment: AlignmentDirectional.centerStart,
-                  child: OutlinedButton.icon(
-                    onPressed: full ? null : () => _edit(),
-                    icon: const CampusIcon(CampusIcons.add),
-                    label: Text(full ? '最多 ${ChaoxingStore.tagLimit} 个标签' : '新建标签'),
-                  ),
-                ),
+                Expanded(child: Text('标签', style: Theme.of(context).textTheme.titleLarge)),
+                IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
               ],
             ),
-          );
-        },
+          ),
+          Flexible(
+            child: ListenableBuilder(
+              listenable: widget.controller,
+              builder: (context, _) {
+                final tags = widget.controller.tags;
+                final full = tags.length >= ChaoxingStore.tagLimit;
+                final count = tags.isEmpty ? 2 : tags.length + 1;
+                return ListView.builder(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.fromLTRB(16, 0, 12, 20),
+                  itemCount: count,
+                  itemBuilder: (context, index) {
+                    if (index == count - 1) {
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: OutlinedButton.icon(
+                            onPressed: full ? null : () => _edit(),
+                            icon: const CampusIcon(CampusIcons.add),
+                            label: Text(full ? '最多 ${ChaoxingStore.tagLimit} 个标签' : '新建标签'),
+                          ),
+                        ),
+                      );
+                    }
+                    if (tags.isEmpty) {
+                      return Padding(
+                        padding: const EdgeInsets.fromLTRB(8, 4, 8, 12),
+                        child: Text('还没有标签', style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
+                      );
+                    }
+                    final tag = tags[index];
+                    return CampusSurface(
+                      key: ValueKey(tag.id),
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.fromLTRB(16, 4, 4, 4),
+                      radius: 16,
+                      onTap: () => _edit(tag),
+                      child: Row(
+                        children: [
+                          Expanded(child: Align(alignment: AlignmentDirectional.centerStart, child: ChaoxingTagLabel(tag: tag))),
+                          Builder(
+                            builder: (anchor) => IconButton(tooltip: '更多操作', onPressed: () => _menu(anchor, tag), icon: const CampusIcon(CampusIcons.manage)),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ],
       ),
     );
   }

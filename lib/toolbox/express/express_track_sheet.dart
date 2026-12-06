@@ -34,28 +34,35 @@ class _ExpressTrackSheet extends StatelessWidget {
             ),
           ),
           Flexible(
-            child: ListView(
+            child: ListView.builder(
               shrinkWrap: true,
               padding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
-              children: [
-                DotSeparatedText([track.shippingName, track.trackingNumber].where((part) => part.isNotEmpty).join(' · '), style: secondary),
-                if (track.forecast.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 4), child: Text(track.forecast, style: TextStyle(fontSize: 16, color: palette.onSurface))),
-                const SizedBox(height: 16),
-                if (track.traces.isEmpty)
-                  Text('暂无这个运单号的物流信息', style: secondary)
-                else
-                  for (final (index, trace) in track.traces.indexed)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          SelectableText(trace.info, style: TextStyle(fontSize: 15, height: 1.4, color: palette.onSurface, fontWeight: index == 0 ? FontWeight.w600 : FontWeight.normal)),
-                          if (trace.time.isNotEmpty) Text(trace.time, style: secondary),
-                        ],
-                      ),
-                    ),
-              ],
+              itemCount: 1 + track.traces.length,
+              itemBuilder: (context, index) {
+                if (index == 0) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      DotSeparatedText([track.shippingName, track.trackingNumber].where((part) => part.isNotEmpty).join(' · '), style: secondary),
+                      if (track.forecast.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 4), child: Text(track.forecast, style: TextStyle(fontSize: 16, color: palette.onSurface))),
+                      const SizedBox(height: 16),
+                      if (track.traces.isEmpty) Text('暂无这个运单号的物流信息', style: secondary),
+                    ],
+                  );
+                }
+                final traceIndex = index - 1;
+                final trace = track.traces[traceIndex];
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SelectableText(trace.info, style: TextStyle(fontSize: 15, height: 1.4, color: palette.onSurface, fontWeight: traceIndex == 0 ? FontWeight.w600 : FontWeight.normal)),
+                      if (trace.time.isNotEmpty) Text(trace.time, style: secondary),
+                    ],
+                  ),
+                );
+              },
             ),
           ),
         ],

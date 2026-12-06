@@ -116,7 +116,26 @@ class _ChaoxingGroupPageState extends State<ChaoxingGroupPage> {
       body: switch ((_error, chats)) {
         (final String message, null) => CampusLoadError(message: message, onRetry: () => _load()),
         (_, null) => const CampusLoading(label: '正在读取群聊…', network: true, remote: '学习通'),
-        (_, final List<ChaoxingImGroup> items) => ListenableBuilder(listenable: _query, builder: (context, _) => _list(items)),
+        (_, final List<ChaoxingImGroup> items) => SafeArea(
+          bottom: false,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                child: CampusSearchField(controller: _query, hint: '搜索群聊'),
+              ),
+              Expanded(
+                child: CampusScrollFade(
+                  child: ListenableBuilder(
+                    listenable: _query,
+                    builder: (context, _) => _list(items),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       },
     );
   }
@@ -124,55 +143,53 @@ class _ChaoxingGroupPageState extends State<ChaoxingGroupPage> {
   Widget _list(List<ChaoxingImGroup> chats) {
     final palette = CampusPalette.of(context);
     final groups = chaoxingChatGroups(chats, _pinned, query: _query.text);
-    // 群多的账号有上百个：先列出每行的构造函数，滚到哪建到哪。
-    final rows = <Widget Function()>[
-      () => Padding(
-        padding: const EdgeInsets.only(bottom: 12),
-        child: CampusSearchField(controller: _query, hint: '搜索群聊'),
-      ),
-      if (groups.isEmpty)
-        () => Padding(
-              padding: const EdgeInsets.symmetric(vertical: 24),
-              child: Text(
-                chats.isEmpty ? '没有加入的群聊' : '没有找到「${_query.text.trim()}」',
-                style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant),
-              ),
-            )
-      else
-        for (final group in groups)
-          () => CampusSurface(
-                key: ValueKey(group.name),
-                margin: const EdgeInsets.only(bottom: 12),
-                padding: const EdgeInsets.fromLTRB(16, 8, 4, 8),
-                onTap: () => _open(group),
-                child: Row(
+    if (groups.isEmpty) {
+      return ListView(
+        padding: campusScrollPadding(context, const EdgeInsets.fromLTRB(16, 0, 16, 32)),
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 24),
+            child: Text(
+              chats.isEmpty ? '没有加入的群聊' : '没有找到「${_query.text.trim()}」',
+              style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant),
+            ),
+          ),
+        ],
+      );
+    }
+    // 群多的账号有上百个：滚到哪建到哪，搜索框固定在顶上不随滚动卸载。
+    return ListView.builder(
+      padding: campusScrollPadding(context, const EdgeInsets.fromLTRB(16, 0, 16, 32)),
+      itemCount: groups.length,
+      itemBuilder: (context, index) {
+        final group = groups[index];
+        return CampusSurface(
+          key: ValueKey(group.name),
+          margin: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.fromLTRB(16, 8, 4, 8),
+          onTap: () => _open(group),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(group.name, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: palette.onSurface)),
-                          if (group.groups.length > 1)
-                            Text('${group.groups.length} 个群', style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
-                        ],
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: group.pinned ? '取消置顶' : '置顶',
-                      onPressed: () => _togglePin(group),
-                      icon: CampusIcon(group.pinned ? CampusIcons.unpin : CampusIcons.pin),
-                    ),
-                    const CampusIcon(CampusIcons.next),
+                    Text(group.name, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: palette.onSurface)),
+                    if (group.groups.length > 1)
+                      Text('${group.groups.length} 个群', style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
                   ],
                 ),
               ),
-    ];
-    return CampusScrollFade(
-      child: ListView.builder(
-        padding: campusScrollPadding(context, const EdgeInsets.fromLTRB(16, 8, 16, 32)),
-        itemCount: rows.length,
-        itemBuilder: (context, index) => rows[index](),
-      ),
+              IconButton(
+                tooltip: group.pinned ? '取消置顶' : '置顶',
+                onPressed: () => _togglePin(group),
+                icon: CampusIcon(group.pinned ? CampusIcons.unpin : CampusIcons.pin),
+              ),
+              const CampusIcon(CampusIcons.next),
+            ],
+          ),
+        );
+      },
     );
   }
 }

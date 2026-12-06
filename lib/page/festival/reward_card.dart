@@ -34,9 +34,11 @@ class RewardContainer extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final appear = Curves.easeOut.transform(content.clamp(0.0, 1.0));
-    return CustomPaint(
-      painter: _Surface(theme: theme, palette: palette, clock: clock, tilt: tilt, still: still, reveal: body.clamp(0.0, 1.0)),
-      child: Opacity(opacity: appear, child: Transform.translate(offset: Offset(0, 12 * (1 - appear)), child: child)),
+    return RepaintBoundary(
+      child: CustomPaint(
+        painter: _Surface(theme: theme, palette: palette, clock: clock, tilt: tilt, still: still, reveal: body.clamp(0.0, 1.0)),
+        child: Opacity(opacity: appear, child: Transform.translate(offset: Offset(0, 12 * (1 - appear)), child: RepaintBoundary(child: child))),
+      ),
     );
   }
 }

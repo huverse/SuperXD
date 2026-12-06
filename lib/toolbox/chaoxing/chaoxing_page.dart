@@ -146,6 +146,8 @@ class _ChaoxingPageState extends State<ChaoxingPage> {
     final store = widget.runtime.store;
     if (await store.consent(chaoxingConsentService, chaoxingConsentVersion)) return true;
     if (!mounted) return false;
+    await waitForCampusRouteSettle(context);
+    if (!mounted) return false;
     // [人工决策-2026-10-19 17:55:48] 说明的文字不变，按存在哪、发给谁、设备信息、地图与定位、读本应用课表拆成分点（用户选定）；
     // 只改排版，同意版本不升，不用重新征得同意。11-24 第 6 版起文字照上面那条重写，分点不变。
     final agreed = await showCampusDialog<bool>(
@@ -293,7 +295,7 @@ class _ChaoxingPageState extends State<ChaoxingPage> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Padding(
-                padding: const EdgeInsets.fromLTRB(24, 16, 12, 8),
+                padding: const EdgeInsets.fromLTRB(24, 4, 12, 4),
                 child: Row(
                   children: [
                     Expanded(child: Text('切换账号', style: Theme.of(context).textTheme.titleLarge)),
@@ -305,31 +307,38 @@ class _ChaoxingPageState extends State<ChaoxingPage> {
                   ],
                 ),
               ),
-              for (final item in controller.accountList)
-                ListTile(
-                  title: Text(item.displayName, style: const TextStyle(fontSize: 16)),
-                  subtitle: DotSeparatedText(
-                    [
-                      item.schoolName.isEmpty ? '学习通' : item.schoolName,
-                      chaoxingMaskedPhone(item.phoneNumber),
-                      ?controller.ownerLabelOf(item),
-                      ?item.sessionLabel,
-                      ?item.deviceCodeLabel,
-                    ].join(' · '),
-                    style: const TextStyle(fontSize: 14),
-                  ),
-                  // 当前账号这一行着选中色，不另画对号（人工决策见 theme/campus_glass_controls.dart 的 CampusGlassChip）。
-                  selected: item.phoneNumber == controller.current?.phoneNumber,
-                  selectedTileColor: CampusPalette.of(context).surfaceSelected,
-                  selectedColor: CampusPalette.of(context).onSurface,
-                  onTap: () {
-                    Navigator.pop(context);
-                    controller.select(item).catchError((Object error, StackTrace stack) {
-                      campusLog('[Chaoxing] action=select errorType=${error.runtimeType}\n$stack');
-                    });
-                  },
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.only(bottom: 12),
+                  children: [
+                    for (final item in controller.accountList)
+                      ListTile(
+                        title: Text(item.displayName, style: const TextStyle(fontSize: 16)),
+                        subtitle: DotSeparatedText(
+                          [
+                            item.schoolName.isEmpty ? '学习通' : item.schoolName,
+                            chaoxingMaskedPhone(item.phoneNumber),
+                            ?controller.ownerLabelOf(item),
+                            ?item.sessionLabel,
+                            ?item.deviceCodeLabel,
+                          ].join(' · '),
+                          style: const TextStyle(fontSize: 14),
+                        ),
+                        // 当前账号这一行着选中色，不另画对号（人工决策见 theme/campus_glass_controls.dart 的 CampusGlassChip）。
+                        selected: item.phoneNumber == controller.current?.phoneNumber,
+                        selectedTileColor: CampusPalette.of(context).surfaceSelected,
+                        selectedColor: CampusPalette.of(context).onSurface,
+                        onTap: () {
+                          Navigator.pop(context);
+                          controller.select(item).catchError((Object error, StackTrace stack) {
+                            campusLog('[Chaoxing] action=select errorType=${error.runtimeType}\n$stack');
+                          });
+                        },
+                      ),
+                  ],
                 ),
-              const SizedBox(height: 12),
+              ),
             ],
           ),
         ),
@@ -705,8 +714,8 @@ class _ChaoxingLoginFormState extends State<ChaoxingLoginForm> {
     ));
     if (widget.compact) {
       return CampusSheetPanel(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,

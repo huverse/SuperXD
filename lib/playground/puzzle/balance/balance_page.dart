@@ -493,7 +493,7 @@ class _BalancePageState extends State<BalancePage> with TickerProviderStateMixin
       final onTable = [for (var ball = 0; ball < _puzzle.total; ball++) _panOf(ball) == null];
       final cheer = _found.isEmpty ? 0.0 : _cheer.value;
       return Stack(clipBehavior: Clip.none, children: [
-        Positioned.fill(child: CustomPaint(painter: _ScenePainter(layout: layout, colors: colors, angle: angle, onTable: onTable))),
+        Positioned.fill(child: RepaintBoundary(child: CustomPaint(painter: _ScenePainter(layout: layout, colors: colors, angle: angle, onTable: onTable)))),
         Positioned(left: 0, top: 0, width: layout.width, height: layout.scaleHeight, child: Semantics(label: _scaleLabel(), child: const SizedBox.expand())),
         for (var ball = 0; ball < _puzzle.total; ball++)
           () {

@@ -198,25 +198,29 @@ class _DetailSheetState<T> extends State<_DetailSheet<T>> {
   @override
   Widget build(BuildContext context) => CampusSheetPanel(
     child: Padding(
-      padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(widget.title, style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: CampusGap.medium),
-          FutureBuilder<T>(
-            future: _value,
-            builder: (context, snapshot) {
-              if (snapshot.hasError) {
-                final error = snapshot.error;
-                return CampusLoadError(message: error is ZhuliException ? error.message : '没读到详情', onRetry: () => setState(() {
-                  _value = widget.read();
-                }));
-              }
-              if (snapshot.connectionState != ConnectionState.done) return const CampusLoading(label: '正在读取', inline: true);
-              return CampusFieldTable(rows: widget.rows(snapshot.data as T));
-            },
+          Flexible(
+            child: SingleChildScrollView(
+              child: FutureBuilder<T>(
+                future: _value,
+                builder: (context, snapshot) {
+                  if (snapshot.hasError) {
+                    final error = snapshot.error;
+                    return CampusLoadError(message: error is ZhuliException ? error.message : '没读到详情', onRetry: () => setState(() {
+                      _value = widget.read();
+                    }));
+                  }
+                  if (snapshot.connectionState != ConnectionState.done) return const CampusLoading(label: '正在读取', inline: true);
+                  return CampusFieldTable(rows: widget.rows(snapshot.data as T));
+                },
+              ),
+            ),
           ),
         ],
       ),

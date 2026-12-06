@@ -193,11 +193,13 @@ class _ExpressIdentityViewState extends State<ExpressIdentityView> {
               excludeSemantics: true,
               child: Stack(children: [
                 // 码牌照原尺寸画、糊到认不出；全屏的飞出与缩回也按它定位。
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(_inlineRadius),
-                  child: ImageFiltered(
-                    imageFilter: ui.ImageFilter.blur(sigmaX: _maskBlur, sigmaY: _maskBlur, tileMode: TileMode.clamp),
-                    child: _CodePlate(key: _plate, code: code, style: _style, size: size, padding: _inlinePadding, radius: _inlineRadius),
+                RepaintBoundary(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(_inlineRadius),
+                    child: ImageFiltered(
+                      imageFilter: ui.ImageFilter.blur(sigmaX: _maskBlur, sigmaY: _maskBlur, tileMode: TileMode.clamp),
+                      child: _CodePlate(key: _plate, code: code, style: _style, size: size, padding: _inlinePadding, radius: _inlineRadius),
+                    ),
                   ),
                 ),
                 Positioned.fill(child: _IdentityMask(onTap: _zoomIn)),
@@ -297,14 +299,42 @@ class _IdentityMaskState extends State<_IdentityMask> {
   }
 }
 
+// 条码或二维码图形本体：全屏转场时固定按最终 target 尺寸画进 RepaintBoundary，飞入与缩回只做图层缩放，不逐帧重算向量网格。
+class _CodeGraphic extends StatelessWidget {
+  const _CodeGraphic({required this.code, required this.style, required this.size});
+  final String code;
+  final _IdentityStyle style;
+  final Size size;
+
+  @override
+  Widget build(BuildContext context) => style == _IdentityStyle.qr
+      ? PrettyQrView.data(
+          data: code,
+          decoration: const PrettyQrDecoration(
+            shape: PrettyQrSmoothSymbol(color: Colors.black, roundFactor: 0),
+            background: Colors.white,
+          ),
+        )
+      : BarcodeWidget(
+          barcode: Barcode.code128(),
+          data: code,
+          width: size.width,
+          height: size.height,
+          drawText: false,
+          color: Colors.black,
+          backgroundColor: Colors.white,
+        );
+}
+
 // 码牌：白底圆角里一张条码或二维码；全屏时下面带码值与倒计时，footerFactor 从 0 到 1 展开并淡入。
 class _CodePlate extends StatelessWidget {
-  const _CodePlate({super.key, required this.code, required this.style, required this.size, required this.padding, required this.radius, this.footer, this.footerFactor = 0});
+  const _CodePlate({super.key, required this.code, required this.style, required this.size, required this.padding, required this.radius, this.graphic, this.footer, this.footerFactor = 0});
   final String code;
   final _IdentityStyle style;
   final Size size;
   final double padding;
   final double radius;
+  final Widget? graphic;
   final Widget? footer;
   final double footerFactor;
 
@@ -315,23 +345,7 @@ class _CodePlate extends StatelessWidget {
     child: Column(mainAxisSize: MainAxisSize.min, children: [
       SizedBox.fromSize(
         size: size,
-        child: style == _IdentityStyle.qr
-            ? PrettyQrView.data(
-                data: code,
-                decoration: const PrettyQrDecoration(
-                  shape: PrettyQrSmoothSymbol(color: Colors.black, roundFactor: 0),
-                  background: Colors.white,
-                ),
-              )
-            : BarcodeWidget(
-                barcode: Barcode.code128(),
-                data: code,
-                width: size.width,
-                height: size.height,
-                drawText: false,
-                color: Colors.black,
-                backgroundColor: Colors.white,
-              ),
+        child: graphic ?? _CodeGraphic(code: code, style: style, size: size),
       ),
       if (footer != null && footerFactor > 0)
         ClipRect(child: Align(alignment: Alignment.topCenter, heightFactor: footerFactor, child: Opacity(opacity: footerFactor, child: footer))),
@@ -420,59 +434,72 @@ class _IdentityZoomState extends State<_IdentityZoom> {
             behavior: HitTestBehavior.opaque,
             onTap: () => Navigator.of(context).pop(),
             child: ListenableBuilder(
-              listenable: Listenable.merge([_progress, route.express]),
+              listenable: route.express,
               builder: (context, _) {
-                final progress = _progress.value.clamp(0.0, 1.0);
                 final result = route.express.identityCode;
-                final source = _source();
-                final from = Size(source.width - 2 * _inlinePadding, source.height - 2 * _inlinePadding);
-                final center = Offset.lerp(source.center, area.center, progress)!;
-                final size = Size.lerp(from, target, progress)!;
-                final footer = result == null ? null : SizedBox(
-                  width: size.width,
-                  child: Column(children: [
-                    const SizedBox(height: 12),
-                    FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Text(result.identificationCode, maxLines: 1, style: TextStyle(fontFamily: 'monospace', fontSize: 20, fontWeight: FontWeight.w600, color: light.onSurface)),
-                    ),
-                    const SizedBox(height: 4),
-                    ValueListenableBuilder<int>(
-                      valueListenable: route.remaining,
-                      builder: (context, remaining, _) => Text(
-                        _identityStatus(route.express, remaining),
-                        style: TextStyle(fontSize: 14, color: light.attentionText),
-                      ),
-                    ),
-                  ]),
-                );
-                return Stack(children: [
-                  Positioned.fill(child: ColoredBox(color: Colors.white.withValues(alpha: progress))),
-                  if (result != null)
-                    Positioned(
-                      left: center.dx,
-                      top: center.dy,
-                      child: FractionalTranslation(
-                        translation: const Offset(-.5, -.5),
-                        // 卡片里是盖板：码牌出发时从盖板上淡入、缩回到底前淡出，不在盖板上突然闪出一块白。
-                        child: Opacity(
-                          opacity: const Interval(0, .2).transform(progress),
-                          child: Transform.rotate(
-                            angle: rotated ? progress * math.pi / 2 : 0,
-                            child: _CodePlate(
-                              code: result.identificationCode,
-                              style: route.style,
-                              size: size,
-                              padding: _inlinePadding + (_zoomPadding - _inlinePadding) * progress,
-                              radius: _inlineRadius + (_zoomRadius - _inlineRadius) * progress,
-                              footer: footer,
-                              footerFactor: const Interval(.4, 1).transform(progress),
+                final fixedGraphic = result == null
+                    ? null
+                    : SizedBox.fromSize(
+                        size: target,
+                        child: RepaintBoundary(
+                          child: _CodeGraphic(code: result.identificationCode, style: route.style, size: target),
+                        ),
+                      );
+                final footerContent = result == null
+                    ? null
+                    : Column(children: [
+                        const SizedBox(height: 12),
+                        FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(result.identificationCode, maxLines: 1, style: TextStyle(fontFamily: 'monospace', fontSize: 20, fontWeight: FontWeight.w600, color: light.onSurface)),
+                        ),
+                        const SizedBox(height: 4),
+                        ValueListenableBuilder<int>(
+                          valueListenable: route.remaining,
+                          builder: (context, remaining, _) => Text(
+                            _identityStatus(route.express, remaining),
+                            style: TextStyle(fontSize: 14, color: light.attentionText),
+                          ),
+                        ),
+                      ]);
+                return ListenableBuilder(
+                  listenable: _progress,
+                  builder: (context, _) {
+                    final progress = _progress.value.clamp(0.0, 1.0);
+                    final source = _source();
+                    final from = Size(source.width - 2 * _inlinePadding, source.height - 2 * _inlinePadding);
+                    final center = Offset.lerp(source.center, area.center, progress)!;
+                    final size = Size.lerp(from, target, progress)!;
+                    return Stack(children: [
+                      Positioned.fill(child: ColoredBox(color: Colors.white.withValues(alpha: progress))),
+                      if (result != null)
+                        Positioned(
+                          left: center.dx,
+                          top: center.dy,
+                          child: FractionalTranslation(
+                            translation: const Offset(-.5, -.5),
+                            // 卡片里是盖板：码牌出发时从盖板上淡入、缩回到底前淡出，不在盖板上突然闪出一块白。
+                            child: Opacity(
+                              opacity: const Interval(0, .2).transform(progress),
+                              child: Transform.rotate(
+                                angle: rotated ? progress * math.pi / 2 : 0,
+                                child: _CodePlate(
+                                  code: result.identificationCode,
+                                  style: route.style,
+                                  size: size,
+                                  padding: _inlinePadding + (_zoomPadding - _inlinePadding) * progress,
+                                  radius: _inlineRadius + (_zoomRadius - _inlineRadius) * progress,
+                                  graphic: FittedBox(fit: BoxFit.fill, child: fixedGraphic),
+                                  footer: SizedBox(width: size.width, child: footerContent),
+                                  footerFactor: const Interval(.4, 1).transform(progress),
+                                ),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    ),
-                ]);
+                    ]);
+                  },
+                );
               },
             ),
           ),

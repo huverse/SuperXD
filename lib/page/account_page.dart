@@ -330,22 +330,23 @@ class _AdapterSheet extends StatelessWidget {
       subtitle: DotSeparatedText(detail, style: secondary),
       onTap: entry == null ? null : () => Navigator.pop(context, entry),
     ));
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .85),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(24, 12, 12, 20),
-        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          Row(children: [
-            Expanded(child: Semantics(header: true, child: Text('换一个适配', style: Theme.of(context).textTheme.titleLarge))),
-            IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
-          ]),
-          Padding(padding: const EdgeInsets.only(right: 12, bottom: 8), child: BalancedText('换了要重新登录，本机的课表和成绩不动。', style: secondary)),
-          Flexible(child: ListView(shrinkWrap: true, padding: const EdgeInsets.only(right: 12), children: [
-            option(info.adapterName, [?system, '正在用'].join(' · '), null),
-            for (final entry in info.alternatives) option(_adapterLabel(schools, entry).$1, _adapterLabel(schools, entry).$2, entry),
-          ])),
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 12, 12, 20),
+      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          Expanded(child: Semantics(header: true, child: Text('换一个适配', style: Theme.of(context).textTheme.titleLarge))),
+          IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
         ]),
-      ),
+        Padding(padding: const EdgeInsets.only(right: 12, bottom: 8), child: BalancedText('换了要重新登录，本机的课表和成绩不动。', style: secondary)),
+        Flexible(child: SingleChildScrollView(padding: const EdgeInsets.only(right: 12), child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          option(info.adapterName, [?system, '正在用'].join(' · '), null),
+          for (final entry in info.alternatives)
+            () {
+              final (title, detail) = _adapterLabel(schools, entry);
+              return option(title, detail, entry);
+            }(),
+        ]))),
+      ]),
     );
   }
 }

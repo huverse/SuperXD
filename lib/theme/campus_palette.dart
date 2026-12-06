@@ -47,6 +47,11 @@ class CampusPalette extends ThemeExtension<CampusPalette> {
   // 激活色作大号强调文字（如快开课时的倒计时数字）：浅色就是 accent；深色的 accent 是给白字垫底的，压在深卡片上只有约 2.8:1，
   // 向正文色混 35% 后八套配色（四套各分浅深）对卡片底都不低于 4.5:1（test/dark_mode_test.dart 守护）。
   Color get accentText => isDark ? Color.lerp(accent, onSurface, .35)! : accent;
+  // 鸿蒙 HdsTabs 底栏当前项着色（图标与 14 号半粗体标签直染，不套内层胶囊框）：保留各配色鲜明色相，
+  // 浅色略压深、深色提亮，八套配色在悬浮光感玻璃、实色退路与页面底色上对比度均不低于 4.5:1。
+  Color get navAccent => isDark
+      ? Color.lerp(accent, Colors.white, .38)!
+      : Color.lerp(accent, const Color(0xFF0A121C), .22)!;
   // [人工决策-2026-11-16 13:18:05] 选中着色（用户：选择框选中后太不显眼，选「着色选中」，同淘宝、美团的筛选标签）：浅激活色底 selectedFill、
   // 激活色实线细边 selectedEdge、主色文字 primary（激活色作 14 号字压在选中底上只有 3.2–4.3:1，主色八套都在 4.9:1 以上）；
   // 仍不带对号（11-11 那条），字重不变免得选中时变宽、同行的挪位置。选择标签、选择卡片（配色、字体）与菜单选中项共用（test/dark_mode_test.dart 守护对比度）。

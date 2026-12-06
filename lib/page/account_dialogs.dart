@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
@@ -121,6 +122,7 @@ class _PasswordDialogState extends State<_PasswordDialog> {
 
   @override
   Widget build(BuildContext context) => CampusGlassDialog(
+    scrollable: true,
     title: Text(widget.title),
     content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Text(widget.message, style: const TextStyle(fontSize: 14)),
@@ -153,9 +155,25 @@ class LoginCaptchaDialog extends StatefulWidget {
 
 class _LoginCaptchaDialogState extends State<LoginCaptchaDialog> {
   late CaptchaView _captcha = widget.captcha;
+  late Uint8List _imageBytes = base64Decode(_captcha.imageBase64);
   final _code = TextEditingController();
   bool _busy = false;
   bool _refreshing = false;
+
+  void _updateCaptcha(CaptchaView next) {
+    _captcha = next;
+    _imageBytes = base64Decode(next.imageBase64);
+    _code.clear();
+  }
+
+  @override
+  void didUpdateWidget(LoginCaptchaDialog oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.captcha.imageBase64 != widget.captcha.imageBase64 && _captcha == oldWidget.captcha) {
+      _captcha = widget.captcha;
+      _imageBytes = base64Decode(_captcha.imageBase64);
+    }
+  }
 
   @override
   void dispose() {
@@ -173,10 +191,7 @@ class _LoginCaptchaDialogState extends State<LoginCaptchaDialog> {
         Navigator.pop(context, result.error?.message ?? '验证码刷新失败');
         return;
       }
-      setState(() {
-        _captcha = result.data!;
-        _code.clear();
-      });
+      setState(() => _updateCaptcha(result.data!));
     } catch (error, stack) {
       campusLog('[CaptchaDialog] action=refresh errorType=${error.runtimeType}\n$stack');
       if (mounted) Navigator.pop(context, '验证码刷新失败，请重新登录');
@@ -192,10 +207,7 @@ class _LoginCaptchaDialogState extends State<LoginCaptchaDialog> {
       final result = await widget.gateway.submitLoginCaptcha(_code.text.trim());
       if (!mounted) return;
       if (result.needsInput == 'captcha' && result.data?.captcha != null) {
-        setState(() {
-          _captcha = result.data!.captcha!;
-          _code.clear();
-        });
+        setState(() => _updateCaptcha(result.data!.captcha!));
       } else {
         // 登录成功时账号代次变化会连弹窗一起换掉；只核对密码（开启记住账号）不换代次，要自己关。
         Navigator.pop(context, result.ok ? null : result.error?.message ?? '登录未完成');
@@ -221,7 +233,7 @@ class _LoginCaptchaDialogState extends State<LoginCaptchaDialog> {
       solid: true,
       title: const Text('验证码'),
       content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-        GestureDetector(onTap: _busy ? null : _refresh, child: Image.memory(base64Decode(_captcha.imageBase64), height: 64, gaplessPlayback: true)),
+        GestureDetector(onTap: _busy ? null : _refresh, child: Image.memory(_imageBytes, height: 64, cacheHeight: (64 * MediaQuery.devicePixelRatioOf(context)).round(), gaplessPlayback: true)),
         TextButton(onPressed: _busy ? null : _refresh, child: CampusBusyContent(busy: _busy && _refreshing, label: '刷新验证码', busyLabel: '刷新中', icon: const CampusIcon(CampusIcons.sync))),
         const SizedBox(height: 8),
         Text(_captcha.hint, style: const TextStyle(fontSize: 14)),

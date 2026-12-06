@@ -167,7 +167,7 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
   // 两层包装溶解完也留着，下面的应用在树上的位置一直不变、不重建。
   @override
   Widget build(BuildContext context) => Stack(textDirection: TextDirection.ltr, children: [
-    TickerMode(enabled: !_covered, child: Offstage(offstage: _covered, child: widget.child)),
+    TickerMode(enabled: !_covered, child: Offstage(offstage: _covered, child: RepaintBoundary(child: widget.child))),
     if (!_gone)
       Positioned.fill(
         child: MediaQuery.fromView(
@@ -215,21 +215,26 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
           onTap: _leave,
           child: ExcludeSemantics(
             child: AnimatedBuilder(
-              animation: Listenable.merge([_entry, _write, _drift, _exit]),
-              builder: (context, _) {
+              animation: Listenable.merge([_entry, _drift, _exit]),
+              child: RepaintBoundary(
+                child: Stack(fit: StackFit.expand, children: [
+                  // 天空：画作顶边那条按分段色横向铺开，往上渐变到屏幕顶端的 sky 色。
+                  DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment(from, 0), end: Alignment(to, 0), colors: [for (final color in painting.horizon) Color(color)]))),
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment(0, top), colors: [sky, sky, sky.withValues(alpha: 0)], stops: const [0, .3, 1]),
+                    ),
+                  ),
+                ]),
+              ),
+              builder: (context, skyBackdrop) {
                 final rise = Curves.easeOutCubic.transform((_entry.value / .78).clamp(0.0, 1.0));
                 final leave = Curves.easeInOutCubic.transform(_exit.value);
                 final zoom = reduced ? 1.0 : 1 + .05 * (1 - rise) + .035 * _drift.value + .02 * leave;
                 return Opacity(
                   opacity: 1 - leave,
                   child: Stack(fit: StackFit.expand, children: [
-                    // 天空：画作顶边那条按分段色横向铺开，往上渐变到屏幕顶端的 sky 色。
-                    DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment(from, 0), end: Alignment(to, 0), colors: [for (final color in painting.horizon) Color(color)]))),
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment(0, top), colors: [sky, sky, sky.withValues(alpha: 0)], stops: const [0, .3, 1]),
-                      ),
-                    ),
+                    skyBackdrop!,
                     Positioned(
                       left: 0,
                       right: 0,
@@ -249,6 +254,7 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
                       ),
                     ),
                     // 应用名一笔写出，写在天空里约四成高的地方；离开时随整层淡出、略微上浮。
+                    // 单独挂在 RepaintBoundary 与 _write 监听内，2.5 秒连续笔迹期间不重绘底层画作与 ShaderMask。
                     Positioned(
                       left: 0,
                       right: 0,
@@ -256,7 +262,15 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
                       child: Center(
                         child: Transform.translate(
                           offset: Offset(0, reduced ? 0 : -8 * leave),
-                          child: CustomPaint(size: Size(signatureWidth, signatureHeight), painter: SplashSignaturePainter(progress: _write.value, ink: ink.ink)),
+                          child: RepaintBoundary(
+                            child: AnimatedBuilder(
+                              animation: _write,
+                              builder: (context, _) => CustomPaint(
+                                size: Size(signatureWidth, signatureHeight),
+                                painter: SplashSignaturePainter(progress: _write.value, ink: ink.ink),
+                              ),
+                            ),
+                          ),
                         ),
                       ),
                     ),

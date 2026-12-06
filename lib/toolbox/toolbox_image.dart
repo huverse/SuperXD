@@ -25,11 +25,24 @@ import 'package:superxd/toolbox/toolbox_url.dart';
 // 同时最多取 concurrency 张（其余排队），不和播放、搜索抢带宽。测试注入了 client 的仍是每次一份、用完关掉。
 @immutable
 class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
-  const ToolboxRemoteImage(this.url, {required this.module, required this.side, this.client});
+  const ToolboxRemoteImage(
+    this.url, {
+    required this.module,
+    int? side,
+    int? targetWidth,
+    int? targetHeight,
+    this.client,
+  }) : assert(side != null || (targetWidth != null && targetHeight != null)),
+       targetWidth = targetWidth ?? side ?? 0,
+       targetHeight = targetHeight ?? side ?? 0,
+       side = side ?? (targetHeight != null && targetWidth != null && targetHeight > targetWidth ? targetHeight : (targetWidth ?? 0));
+
   final String url;
   // 请求记录里的模块名。
   final String module;
   final int side;
+  final int targetWidth;
+  final int targetHeight;
   // 测试注入（每次取图一份、取完关掉）；为空用这个模块共用的那份（transportFor）。
   final http.Client Function()? client;
 
@@ -141,8 +154,10 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
 
   static Future<ui.Codec> _decodeScaled(ToolboxRemoteImage key, Uint8List bytes, ImageDecoderCallback decode) async {
     return decode(await ui.ImmutableBuffer.fromUint8List(bytes), getTargetSize: (width, height) {
-      final scale = math.max(key.side / width, key.side / height);
-      return scale >= 1 ? const ui.TargetImageSize() : ui.TargetImageSize(width: math.max(1, (width * scale).ceil()), height: math.max(1, (height * scale).ceil()), );
+      final scale = math.max(key.targetWidth / width, key.targetHeight / height);
+      return scale >= 1
+          ? const ui.TargetImageSize()
+          : ui.TargetImageSize(width: math.max(1, (width * scale).ceil()), height: math.max(1, (height * scale).ceil()));
     });
   }
 
@@ -213,10 +228,15 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   }
 
   @override
-  bool operator ==(Object other) => other is ToolboxRemoteImage && other.url == url && other.module == module && other.side == side;
+  bool operator ==(Object other) =>
+      other is ToolboxRemoteImage &&
+      other.url == url &&
+      other.module == module &&
+      other.targetWidth == targetWidth &&
+      other.targetHeight == targetHeight;
 
   @override
-  int get hashCode => Object.hash(url, module, side);
+  int get hashCode => Object.hash(url, module, targetWidth, targetHeight);
 }
 
 // [人工决策-2026-11-21 14:04:30] 播放优先（11-21 Codex 总交接第 7.5 节，用户说按最佳实践做）：电影院播放页在打开视频、卡住缓冲时 hold，

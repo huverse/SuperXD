@@ -66,29 +66,34 @@ class CampusGlassButtonSurface extends StatelessWidget {
     }
     return ValueListenableBuilder<bool>(
       valueListenable: campusGlassReady,
-      builder: (context, ready, _) => CampusGlassPress(
-        pressed: pressed,
-        radius: 1000,
-        glowColor: CampusGlassScope.tierOf(context, ready: ready) == CampusGlassTier.full
-            ? Colors.white.withValues(alpha: CampusPalette.of(context).isDark ? .16 : .32)
-            : null,
-        // 选中的标签在玻璃上再铺一层选中着色（浅激活色底加激活色实线细边，见 CampusPalette.selectedFill），与内容区的色调胶囊一致。
-        builder: (context, contentScale) => CampusGlassSurface(
-          round: true,
-          softOutline: !round,
-          disabled: disabled,
-          tint: tint,
+      builder: (context, ready, _) {
+        final palette = CampusPalette.of(context);
+        final tier = CampusGlassScope.tierOf(context, ready: ready);
+        return CampusGlassPress(
           pressed: pressed,
-          focused: states.contains(WidgetState.focused),
-          child: states.contains(WidgetState.selected) && !disabled
-              ? DecoratedBox(
-                  // 细边画在里沿：玻璃自己会按形状裁剪，画在外沿的部分被裁掉、只剩一圈淡灰（模拟器 11-16 看到的）；装饰的边不占布局，尺寸照样不变。
-                  decoration: ShapeDecoration(color: CampusPalette.of(context).selectedFill, shape: StadiumBorder(side: CampusPalette.of(context).selectedEdge().copyWith(strokeAlign: BorderSide.strokeAlignInside))),
-                  child: Transform.scale(scale: contentScale, child: child),
-                )
-              : Transform.scale(scale: contentScale, child: child),
-        ),
-      ),
+          radius: 1000,
+          glowColor: tier != CampusGlassTier.solid
+              ? Colors.white.withValues(alpha: palette.isDark ? .22 : .34)
+              : null,
+          rimAccent: tint == null ? palette.accent : null,
+          // 选中的标签在玻璃上再铺一层选中着色（浅激活色底加激活色实线细边，见 CampusPalette.selectedFill），与内容区的色调胶囊一致。
+          builder: (context, contentScale) => CampusGlassSurface(
+            round: true,
+            softOutline: !round,
+            disabled: disabled,
+            tint: tint,
+            pressed: pressed,
+            focused: states.contains(WidgetState.focused),
+            child: states.contains(WidgetState.selected) && !disabled
+                ? DecoratedBox(
+                    // 细边画在里沿：玻璃自己会按形状裁剪，画在外沿的部分被裁掉、只剩一圈淡灰（模拟器 11-16 看到的）；装饰的边不占布局，尺寸照样不变。
+                    decoration: ShapeDecoration(color: palette.selectedFill, shape: StadiumBorder(side: palette.selectedEdge().copyWith(strokeAlign: BorderSide.strokeAlignInside))),
+                    child: Transform.scale(scale: contentScale, child: child),
+                  )
+                : Transform.scale(scale: contentScale, child: child),
+          ),
+        );
+      },
     );
   }
 }

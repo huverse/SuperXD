@@ -149,15 +149,15 @@ class _ChaoxingAccountSheetState extends State<_ChaoxingAccountSheet> {
 
   Widget _tile(CampusPalette palette, ChaoxingAccountRecord record, {int? dragIndex}) => CampusSurface(
     key: ValueKey(record.phoneNumber),
-    margin: const EdgeInsets.only(bottom: 8),
-    padding: const EdgeInsets.fromLTRB(4, 4, 4, 4),
+    margin: const EdgeInsets.only(bottom: 6),
+    padding: const EdgeInsets.fromLTRB(4, 2, 4, 2),
     radius: 16,
     onTap: () => _rename(record),
     child: Row(
       children: [
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(8, 8, 0, 8),
+            padding: const EdgeInsets.fromLTRB(8, 6, 0, 6),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -206,7 +206,7 @@ class _ChaoxingAccountSheetState extends State<_ChaoxingAccountSheet> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(24, 12, 12, 4),
+            padding: const EdgeInsets.fromLTRB(24, 2, 12, 2),
             child: Row(
               children: [
                 Expanded(child: Text('账号管理', style: Theme.of(context).textTheme.titleLarge)),
@@ -227,7 +227,7 @@ class _ChaoxingAccountSheetState extends State<_ChaoxingAccountSheet> {
           if (_others.isNotEmpty) ...[
             if (_main != null || _others.length > 1)
               Padding(
-                padding: const EdgeInsets.fromLTRB(24, 8, 24, 8),
+                padding: const EdgeInsets.fromLTRB(24, 6, 24, 6),
                 child: DotSeparatedText([if (_main != null) '其他账号', if (_others.length > 1) '按住右侧把手拖动排序'].join(' · '), style: secondary),
               ),
             Flexible(
@@ -235,15 +235,15 @@ class _ChaoxingAccountSheetState extends State<_ChaoxingAccountSheet> {
                 shrinkWrap: true,
                 buildDefaultDragHandles: false,
                 // 拖起的卡片保持圆角：默认装饰会给整项（连卡片下边距）套一层直角投影，长按生效时卡片变成直角长方形。
-                // 投影只画在卡片本身（让出下边距 8）、同 16 圆角，随拖起进度渐显。
+                // 投影只画在卡片本身（让出下边距 6）、同 16 圆角，随拖起进度渐显。
                 proxyDecorator: (child, index, animation) => Stack(children: [
-                  Positioned.fill(bottom: 8, child: FadeTransition(
+                  Positioned.fill(bottom: 6, child: FadeTransition(
                     opacity: animation,
                     child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(16), boxShadow: campusFloatingShadow)),
                   )),
                   child,
                 ]),
-                padding: const EdgeInsets.fromLTRB(16, 0, 12, 20),
+                padding: const EdgeInsets.fromLTRB(16, 0, 12, 16),
                 itemCount: _others.length,
                 onReorderItem: (oldIndex, newIndex) {
                   setState(() => _others.insert(newIndex, _others.removeAt(oldIndex)));

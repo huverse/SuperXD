@@ -326,14 +326,17 @@ class PlayFrame extends StatefulWidget {
 }
 
 class _PlayFrameState extends State<PlayFrame> with WidgetsBindingObserver {
+  static final _digits = RegExp(r'\d+');
   // 用时按秒刷新：只在走表且在前台时，用一次性计时器对到下一次秒数变化再刷新（不逐帧出帧，棋盘不动时不画）。
   // 挑战模式改写这一局剩下的时间（服务器计时、不暂停），一直走，到点退回挑战那一页。
   Timer? _clock;
-  var _shownSeconds = 0;
+  late final _shownSeconds = ValueNotifier<int>(_seconds);
   var _timeUp = false;
   var _foreground = true;
   // 刚加的罚时：状态行末尾用警示色写「+1 秒」，停一会儿收起（连着加就合在一起、重新计时）。
-  var _seenPenalty = Duration.zero, _added = Duration.zero;
+  var _seenPenalty = Duration.zero;
+  final _added = ValueNotifier<Duration>(Duration.zero);
+  late final _statusTick = Listenable.merge([_shownSeconds, _added]);
   Timer? _addedFade;
   static const _addedShown = Duration(milliseconds: 1500);
 
@@ -357,7 +360,7 @@ class _PlayFrameState extends State<PlayFrame> with WidgetsBindingObserver {
     _clock = null;
     if (!mounted) return;
     final seconds = _seconds;
-    if (seconds != _shownSeconds) setState(() => _shownSeconds = seconds);
+    _shownSeconds.value = seconds;
     if (widget.session.challenge != null && seconds <= 0 && !_timeUp) {
       _timeUp = true;
       showCampusToast(context, '时间到了');
@@ -374,7 +377,6 @@ class _PlayFrameState extends State<PlayFrame> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     widget.session.addListener(_sessionChanged);
-    _shownSeconds = _seconds;
     _syncClock();
   }
 
@@ -384,6 +386,11 @@ class _PlayFrameState extends State<PlayFrame> with WidgetsBindingObserver {
     if (oldWidget.session != widget.session) {
       oldWidget.session.removeListener(_sessionChanged);
       widget.session.addListener(_sessionChanged);
+      _seenPenalty = widget.session.penalty;
+      _addedFade?.cancel();
+      _added.value = Duration.zero;
+      _shownSeconds.value = _seconds;
+      _syncClock(reset: true);
     }
   }
 
@@ -393,6 +400,8 @@ class _PlayFrameState extends State<PlayFrame> with WidgetsBindingObserver {
     widget.session.removeListener(_sessionChanged);
     _clock?.cancel();
     _addedFade?.cancel();
+    _shownSeconds.dispose();
+    _added.dispose();
     super.dispose();
   }
 
@@ -422,17 +431,19 @@ class _PlayFrameState extends State<PlayFrame> with WidgetsBindingObserver {
     _syncClock(reset: true);
     final penalty = widget.session.penalty;
     if (penalty > _seenPenalty) {
-      _added += penalty - _seenPenalty;
+      _added.value += penalty - _seenPenalty;
       _addedFade?.cancel();
       _addedFade = Timer(_addedShown, () {
-        if (mounted) setState(() => _added = Duration.zero);
+        if (mounted) _added.value = Duration.zero;
       });
     } else if (penalty < _seenPenalty) {
       _addedFade?.cancel();
-      _added = Duration.zero;
+      _added.value = Duration.zero;
     }
     _seenPenalty = penalty;
-    if (mounted) setState(() => _shownSeconds = _seconds);
+    if (!mounted) return;
+    _shownSeconds.value = _seconds;
+    setState(() {});
   }
 
   // 换档：这一局走了几步还没解开时先确认（换档会换一道题）。
@@ -465,8 +476,6 @@ class _PlayFrameState extends State<PlayFrame> with WidgetsBindingObserver {
     final palette = CampusPalette.of(context);
     final inset = MediaQuery.paddingOf(context).bottom;
     final challenge = session.challenge;
-    final clock = playDuration(Duration(seconds: _shownSeconds));
-    final status = [challenge == null ? clock : '还有 $clock', ?widget.status].join(' · ');
     final statusStyle = TextStyle(fontSize: CampusFontSize.secondary, color: palette.onSurfaceVariant, fontFeatures: const [FontFeature.tabularFigures()]);
     final addedStyle = statusStyle.copyWith(fontWeight: FontWeight.w600, color: palette.danger);
     // 会罚时的游戏（登记项 penalties）在自由模式下一直给「+N 秒」留着位置（按三位数量宽），平时空着，出现时不挤动状态行。
@@ -486,31 +495,39 @@ class _PlayFrameState extends State<PlayFrame> with WidgetsBindingObserver {
         // [人工决策-2026-11-17 21:24:25] 设计审查后用户选定：状态（用时、步数等）作为一整项，放得下就跟在档位后面，
         // 放不下整项换到档位下面一行，不再在档位旁边折成两三行、每行末尾挂「·」。放不放得下按数字至少两位量（步数从 9 到 10 时不来回跳）。
         // 量字用 Scaffold 里面的 context（页面自己的 context 在 Scaffold 外，默认文字样式不带应用字体）。
-        Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 0), child: Builder(builder: (context) => _StatusLine(
-          statusWidth: campusTextWidth(context, status.replaceAllMapped(RegExp(r'\d+'), (digits) => '8' * math.max(digits[0]!.length, 2)), style: statusStyle),
-          children: [
-            // 同下拉字段：名字在前、向下的箭头在后。挑战里档位是定的，只写关名与档位。
-            if (challenge == null)
-              Builder(builder: (anchor) => TextButton.icon(
-                onPressed: () => _chooseTier(anchor),
-                iconAlignment: IconAlignment.end,
-                icon: const CampusIcon(CampusIcons.expand),
-                label: Row(mainAxisSize: MainAxisSize.min, children: [PlayTierDot(session.tier), const SizedBox(width: 8), Text(session.tier.label)]),
-              ))
-            else
-              Row(mainAxisSize: MainAxisSize.min, children: [
-                PlayTierDot(session.tier),
-                const SizedBox(width: 8),
-                DotSeparatedText('${challenge.name} · ${session.tier.label}', style: Theme.of(context).textTheme.titleSmall),
-              ]),
-            DotSeparatedText(status, style: statusStyle),
-            // 刚加的罚时原地写在留好的位置（读屏随即播报），停一会儿收起；用时本身已经含罚时。
-            if (penalties)
-              SizedBox(width: campusTextWidth(context, '+888 秒', style: addedStyle), child: _added > Duration.zero
-                  ? Semantics(liveRegion: true, child: Text('+${_added.inSeconds} 秒', maxLines: 1, softWrap: false, textAlign: TextAlign.end, style: addedStyle))
-                  : null),
-          ],
-        ))),
+        Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 0), child: ListenableBuilder(
+          listenable: _statusTick,
+          builder: (context, tierChild) {
+            final clock = playDuration(Duration(seconds: _shownSeconds.value));
+            final status = [challenge == null ? clock : '还有 $clock', ?widget.status].join(' · ');
+            final added = _added.value;
+            return _StatusLine(
+              statusWidth: campusTextWidth(context, status.replaceAllMapped(_digits, (digits) => '8' * math.max(digits[0]!.length, 2)), style: statusStyle),
+              children: [
+                tierChild!,
+                DotSeparatedText(status, style: statusStyle),
+                // 刚加的罚时原地写在留好的位置（读屏随即播报），停一会儿收起；用时本身已经含罚时。
+                if (penalties)
+                  SizedBox(width: campusTextWidth(context, '+888 秒', style: addedStyle), child: added > Duration.zero
+                      ? Semantics(liveRegion: true, child: Text('+${added.inSeconds} 秒', maxLines: 1, softWrap: false, textAlign: TextAlign.end, style: addedStyle))
+                      : null),
+              ],
+            );
+          },
+          // 同下拉字段：名字在前、向下的箭头在后。挑战里档位是定的，只写关名与档位。
+          child: challenge == null
+              ? Builder(builder: (anchor) => TextButton.icon(
+                  onPressed: () => _chooseTier(anchor),
+                  iconAlignment: IconAlignment.end,
+                  icon: const CampusIcon(CampusIcons.expand),
+                  label: Row(mainAxisSize: MainAxisSize.min, children: [PlayTierDot(session.tier), const SizedBox(width: 8), Text(session.tier.label)]),
+                ))
+              : Row(mainAxisSize: MainAxisSize.min, children: [
+                  PlayTierDot(session.tier),
+                  const SizedBox(width: 8),
+                  DotSeparatedText('${challenge.name} · ${session.tier.label}', style: Theme.of(context).textTheme.titleSmall),
+                ]),
+        )),
         // 收碎片的关：写明被改写的那一处怎么算（玩家自己算）；要最少步数的写明几步内算过。
         if (challenge != null)
           for (final (icon, line) in [

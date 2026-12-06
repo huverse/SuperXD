@@ -401,6 +401,7 @@ Future<void> showRecoveryCode(BuildContext context, String code) => showCampusDi
   context: context,
   barrierDismissible: false,
   builder: (context) => PopScope(canPop: false, child: CampusGlassDialog(
+    scrollable: true,
     title: const Text('保存恢复码'),
     content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       // 三组一行、固定两行（自动折行会在组中间断开，不好抄）；复制的是一行的写法。
@@ -447,6 +448,7 @@ class _NewPasswordDialogState extends State<_NewPasswordDialog> {
 
   @override
   Widget build(BuildContext context) => CampusGlassDialog(
+    scrollable: true,
     title: const Text('修改密码'),
     content: Padding(padding: EdgeInsets.only(top: campusFieldGap(context) / 2), child: TextField(
       controller: _password, obscureText: _obscure, autofocus: true, onChanged: (_) => setState(() => _error = null),

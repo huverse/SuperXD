@@ -67,11 +67,11 @@ class _DownloadsPageState extends State<DownloadsPage> {
     ToolboxDownloadKind.resource => '资源',
     ToolboxDownloadKind.video => '视频',
   };
+  static final _orderPattern = RegExp(r'^(.*?)(\d*)$');
   // 同组按类型与资源序号自然排序，状态变化时条目位置不跳动。
   static int _order(ToolboxDownload a, ToolboxDownload b) {
-    final pattern = RegExp(r'^(.*?)(\d*)$');
-    final left = pattern.firstMatch(a.resourceId ?? a.id)!;
-    final right = pattern.firstMatch(b.resourceId ?? b.id)!;
+    final left = _orderPattern.firstMatch(a.resourceId ?? a.id)!;
+    final right = _orderPattern.firstMatch(b.resourceId ?? b.id)!;
     if (a.kind != b.kind) return a.kind.index.compareTo(b.kind.index);
     if (left[1] != right[1]) return left[1]!.compareTo(right[1]!);
     return (int.tryParse(left[2]!) ?? -1).compareTo(

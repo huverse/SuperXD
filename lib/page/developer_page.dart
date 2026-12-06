@@ -98,7 +98,10 @@ class _DeveloperPageState extends State<DeveloperPage> {
     DiagnosticReceipt? receipt;
     try {
       receipt = await widget.logs.upload(onProgress: (sent) {
-        if (mounted) setState(() => _sent = sent);
+        if (!mounted) return;
+        final prevPct = _sent == null ? -1 : (_sent!.clamp(0.0, .99) * 100).floor();
+        final nextPct = (sent.clamp(0.0, .99) * 100).floor();
+        if (nextPct != prevPct) setState(() => _sent = sent);
       });
     } on DiagnosticUploadException catch (error) {
       failure = error.message;
@@ -301,12 +304,6 @@ class _DeveloperLogPageState extends State<DeveloperLogPage> {
   });
 
   @override
-  void initState() {
-    super.initState();
-    _search.addListener(() => setState(() {}));
-  }
-
-  @override
   void dispose() {
     _search.dispose();
     super.dispose();
@@ -321,9 +318,6 @@ class _DeveloperLogPageState extends State<DeveloperLogPage> {
   @override
   Widget build(BuildContext context) {
     final colors = CampusPalette.of(context);
-    final query = _search.text.trim();
-    // 不分大小写的正则直接找：每按一个键都要把上千条（不少带堆栈）过一遍，比逐条转小写再找快一倍以上，没找到时快得更多。
-    final pattern = RegExp(RegExp.escape(query), caseSensitive: false);
     return Scaffold(
       appBar: AppBar(
         leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
@@ -349,49 +343,57 @@ class _DeveloperLogPageState extends State<DeveloperLogPage> {
           ),
         ),
         Padding(padding: const EdgeInsets.fromLTRB(16, 12, 16, 4), child: CampusSearchField(controller: _search, hint: '搜索模块或内容')),
-        Expanded(child: FutureBuilder<List<_LogEntry>>(
-          future: _records,
-          builder: (context, snapshot) {
-            if (snapshot.hasError) return CampusLoadError(message: '日志读取没完成', onRetry: _reload);
-            final records = snapshot.data;
-            if (records == null) return const Center(child: CampusLoading(label: '正在读取'));
-            final shown = query.isEmpty ? records : [for (final record in records) if (pattern.hasMatch(record.text)) record];
-            if (shown.isEmpty) return Center(child: Text(records.isEmpty ? '还没有日志' : '没有匹配的日志', style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)));
-            return CampusScrollFade(child: ListView.builder(
-              padding: campusScrollPadding(context, const EdgeInsets.fromLTRB(16, 8, 16, 16)),
-              itemCount: shown.length,
-              itemBuilder: (context, index) {
-                final record = shown[index];
-                final open = _expanded.contains(record);
-                return InkWell(
-                  onTap: () => setState(() {
-                    if (!_expanded.remove(record)) _expanded.add(record);
-                  }),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                        DotSeparatedText(record.count > 1 ? '共 ${record.count} 次 · 最近 ${_time(record.time)}' : _time(record.time), style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)),
-                        open
-                            ? SelectableText(record.text, style: TextStyle(fontSize: 14, fontFamily: 'monospace', color: colors.onSurface))
-                            : Text(record.text, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, fontFamily: 'monospace', color: colors.onSurface)),
-                      ])),
-                      if (open)
-                        IconButton(
-                          tooltip: '复制这条',
-                          onPressed: () async {
-                            await Clipboard.setData(ClipboardData(text: '${record.time.toIso8601String()} ${record.text}'));
-                            if (context.mounted) showCampusToast(context, '已复制');
-                          },
-                          icon: const CampusIcon(CampusIcons.copy),
-                        )
-                      else
-                        Padding(padding: const EdgeInsets.all(12), child: CampusIcon(CampusIcons.expand, size: 20, color: colors.onSurfaceVariant)),
-                    ]),
-                  ),
-                );
+        Expanded(child: ListenableBuilder(
+          listenable: _search,
+          builder: (context, _) {
+            final query = _search.text.trim();
+            // 不分大小写的正则直接找：每按一个键都要把上千条（不少带堆栈）过一遍，比逐条转小写再找快一倍以上，没找到时快得更多。
+            final pattern = query.isEmpty ? null : RegExp(RegExp.escape(query), caseSensitive: false);
+            return FutureBuilder<List<_LogEntry>>(
+              future: _records,
+              builder: (context, snapshot) {
+                if (snapshot.hasError) return CampusLoadError(message: '日志读取没完成', onRetry: _reload);
+                final records = snapshot.data;
+                if (records == null) return const Center(child: CampusLoading(label: '正在读取'));
+                final shown = pattern == null ? records : [for (final record in records) if (pattern.hasMatch(record.text)) record];
+                if (shown.isEmpty) return Center(child: Text(records.isEmpty ? '还没有日志' : '没有匹配的日志', style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)));
+                return CampusScrollFade(child: ListView.builder(
+                  padding: campusScrollPadding(context, const EdgeInsets.fromLTRB(16, 8, 16, 16)),
+                  itemCount: shown.length,
+                  itemBuilder: (context, index) {
+                    final record = shown[index];
+                    final open = _expanded.contains(record);
+                    return InkWell(
+                      onTap: () => setState(() {
+                        if (!_expanded.remove(record)) _expanded.add(record);
+                      }),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            DotSeparatedText(record.count > 1 ? '共 ${record.count} 次 · 最近 ${_time(record.time)}' : _time(record.time), style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)),
+                            open
+                                ? SelectableText(record.text, style: TextStyle(fontSize: 14, fontFamily: 'monospace', color: colors.onSurface))
+                                : Text(record.text, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, fontFamily: 'monospace', color: colors.onSurface)),
+                          ])),
+                          if (open)
+                            IconButton(
+                              tooltip: '复制这条',
+                              onPressed: () async {
+                                await Clipboard.setData(ClipboardData(text: '${record.time.toIso8601String()} ${record.text}'));
+                                if (context.mounted) showCampusToast(context, '已复制');
+                              },
+                              icon: const CampusIcon(CampusIcons.copy),
+                            )
+                          else
+                            Padding(padding: const EdgeInsets.all(12), child: CampusIcon(CampusIcons.expand, size: 20, color: colors.onSurfaceVariant)),
+                        ]),
+                      ),
+                    );
+                  },
+                ));
               },
-            ));
+            );
           },
         )),
       ])))),
@@ -542,26 +544,41 @@ class _DeveloperToolsState extends State<_DeveloperTools> {
   @override
   Widget build(BuildContext context) {
     final colors = CampusPalette.of(context);
-    return Padding(
-      padding: const EdgeInsets.all(20),
-      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        Text('开发者工具', style: Theme.of(context).textTheme.titleMedium),
-        const SizedBox(height: 4),
-        Text('当前页面 ${widget.path}', style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)),
-        SizedBox(height: campusFieldGap(context)),
-        TextField(controller: _note, maxLength: 100, style: const TextStyle(fontSize: 16), decoration: const InputDecoration(labelText: '说明（可不填）', counterText: '')),
-        const SizedBox(height: 12),
-        FilledButton.icon(style: campusProminent, onPressed: _mark, icon: const CampusIcon(CampusIcons.pin), label: const Text('标记这里')),
-        const SizedBox(height: 12),
-        Wrap(spacing: 8, runSpacing: 8, children: [
-          OutlinedButton.icon(onPressed: () => _push(DeveloperLogPage(logs: widget.logs)), icon: const CampusIcon(CampusIcons.logs), label: const Text('查看日志')),
-          OutlinedButton(
-            onPressed: _exporting ? null : _export,
-            child: CampusBusyContent(busy: _exporting, label: '导出日志', busyLabel: '导出中', icon: const CampusIcon(CampusIcons.exportLogs)),
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 8, 0),
+          child: Row(
+            children: [
+              Expanded(child: Text('开发者工具', style: Theme.of(context).textTheme.titleMedium)),
+              IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
+            ],
           ),
-          OutlinedButton.icon(onPressed: () => _push(DeveloperPage(developer: widget.developer, logs: widget.logs)), icon: const CampusIcon(CampusIcons.developer), label: const Text('开发者选项')),
-        ]),
-      ]),
+        ),
+        Flexible(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Text('当前页面 ${widget.path}', style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)),
+              SizedBox(height: campusFieldGap(context)),
+              TextField(controller: _note, maxLength: 100, style: const TextStyle(fontSize: 16), decoration: const InputDecoration(labelText: '说明（可不填）', counterText: '')),
+              const SizedBox(height: 12),
+              FilledButton.icon(style: campusProminent, onPressed: _mark, icon: const CampusIcon(CampusIcons.pin), label: const Text('标记这里')),
+              const SizedBox(height: 12),
+              Wrap(spacing: 8, runSpacing: 8, children: [
+                OutlinedButton.icon(onPressed: () => _push(DeveloperLogPage(logs: widget.logs)), icon: const CampusIcon(CampusIcons.logs), label: const Text('查看日志')),
+                OutlinedButton(
+                  onPressed: _exporting ? null : _export,
+                  child: CampusBusyContent(busy: _exporting, label: '导出日志', busyLabel: '导出中', icon: const CampusIcon(CampusIcons.exportLogs)),
+                ),
+                OutlinedButton.icon(onPressed: () => _push(DeveloperPage(developer: widget.developer, logs: widget.logs)), icon: const CampusIcon(CampusIcons.developer), label: const Text('开发者选项')),
+              ]),
+            ]),
+          ),
+        ),
+      ],
     );
   }
 }

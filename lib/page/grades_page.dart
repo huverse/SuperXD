@@ -5,6 +5,7 @@ import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_field_table.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -388,42 +389,53 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
       final value = _original ? course.totalScore : course.score;
       final failing = grades.gradeFailing(value);
       String text(Object? value) => grades.gradeText(value, missing: '未公布');
-      return CampusSheetPanel(child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(20, 12, 8, 20),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-          Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Expanded(child: Padding(padding: const EdgeInsets.only(top: 10), child: BalancedText(course.courseName, style: Theme.of(context).textTheme.titleLarge))),
-            IconButton(tooltip: '关闭详情', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
-          ]),
-          Row(crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [
-            Text(text(value), style: TextStyle(fontSize: 40, fontWeight: FontWeight.w600, height: 1.15, color: failing ? palette.danger : palette.onSurface, fontFeatures: const [FontFeature.tabularFigures()])),
-            const SizedBox(width: 8),
-            Flexible(child: DotSeparatedText('${_original ? '总评' : '有效成绩'}${failing ? ' · 不及格' : ''}', style: secondary)),
-          ]),
-          const SizedBox(height: 12),
-          Padding(padding: const EdgeInsets.only(right: 12), child: CampusFieldTable(rows: [
-            ('课程代码', course.courseCode.isEmpty ? '教务未提供' : course.courseCode),
-            ('学分', grades.gradeText(course.credit)),
-            if (!_original) ('已获学分', grades.gradeText(course.earnedCredit)),
-            if (!_original) ('绩点', grades.gradeText(course.gradePoint)),
-            for (final entry in course.attributes.entries) (entry.key, entry.value),
-          ])),
-          const SizedBox(height: 16),
-          Text('原始成绩', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 4),
-          if (originals.isEmpty) Padding(padding: const EdgeInsets.only(right: 12), child: Text('教务没给能按课程代码对上的原始记录', style: secondary)),
-          for (final (index, original) in originals.indexed) ...[
-            if (originals.length > 1) Padding(padding: const EdgeInsets.only(top: 8), child: Text('第 ${index + 1} 条', style: secondary)),
-            Padding(padding: const EdgeInsets.only(right: 12), child: CampusFieldTable(rows: [
-              ('平时成绩', text(original.usualScore)),
-              ('期中成绩', text(original.midtermScore)),
-              ('期末成绩', text(original.finalScore)),
-              ('技能成绩', text(original.skillScore)),
-              ('总评成绩', text(original.totalScore)),
-              for (final entry in original.attributes.entries) (entry.key, entry.value),
-            ])),
-          ],
-        ]),
+      return CampusSheetPanel(child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 2, 8, 2),
+            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Expanded(child: Padding(padding: const EdgeInsets.only(top: 10), child: BalancedText(course.courseName, style: Theme.of(context).textTheme.titleLarge))),
+              IconButton(tooltip: '关闭详情', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
+            ]),
+          ),
+          Flexible(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                Row(crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [
+                  Text(text(value), style: TextStyle(fontSize: 36, fontWeight: FontWeight.w600, height: 1.12, color: failing ? palette.danger : palette.onSurface, fontFeatures: const [FontFeature.tabularFigures()])),
+                  const SizedBox(width: CampusGap.small),
+                  Flexible(child: DotSeparatedText('${_original ? '总评' : '有效成绩'}${failing ? ' · 不及格' : ''}', style: secondary)),
+                ]),
+                const SizedBox(height: CampusGap.small),
+                CampusFieldTable(rows: [
+                  ('课程代码', course.courseCode.isEmpty ? '教务未提供' : course.courseCode),
+                  ('学分', grades.gradeText(course.credit)),
+                  if (!_original) ('已获学分', grades.gradeText(course.earnedCredit)),
+                  if (!_original) ('绩点', grades.gradeText(course.gradePoint)),
+                  for (final entry in course.attributes.entries) (entry.key, entry.value),
+                ]),
+                Divider(height: 24, color: palette.outlineSubtle.withValues(alpha: .6)),
+                Text('原始成绩', style: Theme.of(context).textTheme.titleMedium),
+                const SizedBox(height: CampusGap.tight),
+                if (originals.isEmpty) Text('教务没给能按课程代码对上的原始记录', style: secondary),
+                for (final (index, original) in originals.indexed) ...[
+                  if (originals.length > 1) Padding(padding: const EdgeInsets.only(top: 6), child: Text('第 ${index + 1} 条', style: secondary)),
+                  CampusFieldTable(rows: [
+                    ('平时成绩', text(original.usualScore)),
+                    ('期中成绩', text(original.midtermScore)),
+                    ('期末成绩', text(original.finalScore)),
+                    ('技能成绩', text(original.skillScore)),
+                    ('总评成绩', text(original.totalScore)),
+                    for (final entry in original.attributes.entries) (entry.key, entry.value),
+                  ]),
+                ],
+              ]),
+            ),
+          ),
+        ],
       ));
     });
   }
@@ -471,21 +483,31 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
       const SizedBox(height: 8),
       Wrap(spacing: 8, runSpacing: 8, children: chips),
     ]));
-    return CampusSheetPanel(child: SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(20, 12, 8, 4),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Expanded(child: Padding(padding: const EdgeInsets.only(top: 10), child: Text('筛选', style: Theme.of(context).textTheme.titleLarge))),
-          IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
-        ]),
-        const SizedBox(height: 8),
-        group('成绩', [
-          CampusGlassChip(label: '有效成绩', selected: !_original, onSelected: (_) => choose(() => _original = false)),
-          CampusGlassChip(label: '原始成绩', selected: _original, onSelected: (_) => choose(() => _original = true)),
-        ]),
-        group('显示', [for (final filter in grades.GradeFilter.values) CampusGlassChip(label: _filterLabel(filter), selected: _filter == filter, onSelected: (_) => choose(() => _filter = filter))]),
-        group('排序', [for (final sort in grades.GradeSort.values) CampusGlassChip(label: _sortLabel(sort), selected: _sort == sort, onSelected: (_) => choose(() => _sort = sort))]),
-      ]),
+    return CampusSheetPanel(child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 2, 8, 2),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Expanded(child: Padding(padding: const EdgeInsets.only(top: 10), child: Text('筛选', style: Theme.of(context).textTheme.titleLarge))),
+            IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
+          ]),
+        ),
+        Flexible(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 6, 8, 4),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+              group('成绩', [
+                CampusGlassChip(label: '有效成绩', selected: !_original, onSelected: (_) => choose(() => _original = false)),
+                CampusGlassChip(label: '原始成绩', selected: _original, onSelected: (_) => choose(() => _original = true)),
+              ]),
+              group('显示', [for (final filter in grades.GradeFilter.values) CampusGlassChip(label: _filterLabel(filter), selected: _filter == filter, onSelected: (_) => choose(() => _filter = filter))]),
+              group('排序', [for (final sort in grades.GradeSort.values) CampusGlassChip(label: _sortLabel(sort), selected: _sort == sort, onSelected: (_) => choose(() => _sort = sort))]),
+            ]),
+          ),
+        ),
+      ],
     ));
   }));
 

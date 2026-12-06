@@ -1,6 +1,14 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
+
+// 0..24dp 边缘渐隐按 2dp 步进量化：非零微滚立即进首档（2dp），避免滑入滑出首尾 24dp 期间每亚像素重建组件与渐变着色器。
+double quantizeScrollFade(double value) {
+  if (value <= 0) return 0;
+  return math.max(2.0, (value / 2).roundToDouble() * 2);
+}
 
 // 内容层在浮动玻璃栏下的柔和滚动边缘：只渐隐内容本身，露出真实动态背景，不叠纯色遮罩。
 // 遮罩把子树放进离屏层，子树内不能再有玻璃，否则玻璃取不到外层背景；高对比度时不渐隐。
@@ -37,13 +45,20 @@ class ScrollEdgeFade extends SingleChildRenderObjectWidget {
 }
 
 class _RenderScrollEdgeFade extends RenderProxyBox {
-  _RenderScrollEdgeFade(this._top, this._bottom, this._tail, this._disabled);
+  _RenderScrollEdgeFade(double top, double bottom, double tail, this._disabled)
+      : _top = quantizeScrollFade(top),
+        _bottom = bottom,
+        _tail = quantizeScrollFade(tail);
+
+  static const _maxCachedShaders = 32;
+  static final _shaderCache = <(Size, double, double, double), Shader>{};
 
   double _top;
   double get top => _top;
   set top(double value) {
-    if (_top == value) return;
-    _top = value;
+    final next = quantizeScrollFade(value);
+    if (_top == next) return;
+    _top = next;
     _invalidateShader();
     markNeedsPaint();
     markNeedsCompositingBitsUpdate();
@@ -62,8 +77,9 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
   double _tail;
   double get tail => _tail;
   set tail(double value) {
-    if (_tail == value) return;
-    _tail = value;
+    final next = quantizeScrollFade(value);
+    if (_tail == next) return;
+    _tail = next;
     _invalidateShader();
     markNeedsPaint();
     markNeedsCompositingBitsUpdate();
@@ -93,6 +109,13 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
 
   Shader _resolveShader(Size boundsSize) {
     if (_shader != null && _shaderSize == boundsSize) return _shader!;
+    final cacheKey = (boundsSize, _top, _bottom, _tail);
+    final cached = _shaderCache.remove(cacheKey);
+    if (cached != null) {
+      _shaderCache[cacheKey] = cached;
+      _shaderSize = boundsSize;
+      return _shader = cached;
+    }
     final height = boundsSize.height;
     const solid = Colors.white;
     final colors = <Color>[];
@@ -119,8 +142,13 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
       colors.add(solid);
       stops.add(1);
     }
+    final created = LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: colors, stops: stops).createShader(Offset.zero & boundsSize);
+    if (_shaderCache.length >= _maxCachedShaders) {
+      _shaderCache.remove(_shaderCache.keys.first);
+    }
+    _shaderCache[cacheKey] = created;
     _shaderSize = boundsSize;
-    return _shader = LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: colors, stops: stops).createShader(Offset.zero & boundsSize);
+    return _shader = created;
   }
 
   @override
@@ -200,8 +228,8 @@ class _CampusScrollFadeState extends State<CampusScrollFade> {
   bool _scrolled(ScrollMetrics metrics) {
     if (metrics.axis != Axis.vertical) return false;
     final reversed = metrics.axisDirection == AxisDirection.up;
-    final top = (reversed ? metrics.extentAfter : metrics.extentBefore).clamp(0.0, 24.0);
-    final tail = (reversed ? metrics.extentBefore : metrics.extentAfter).clamp(0.0, 24.0);
+    final top = quantizeScrollFade((reversed ? metrics.extentAfter : metrics.extentBefore).clamp(0.0, 24.0));
+    final tail = quantizeScrollFade((reversed ? metrics.extentBefore : metrics.extentAfter).clamp(0.0, 24.0));
     if (top == _top && tail == _tail) return false;
     void apply() {
       if (!mounted) return;

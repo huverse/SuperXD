@@ -157,6 +157,7 @@ class _CinemaPosterState extends State<CinemaPoster> {
     final candidates = [for (final url in widget.urls) if (Uri.tryParse(url)?.isScheme('https') == true) url];
     final url = _index < candidates.length ? candidates[_index] : null;
     final width = widget.width, height = widget.height;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     return ClipRRect(
       borderRadius: BorderRadius.circular(CampusGap.small),
       child: SizedBox(
@@ -165,7 +166,12 @@ class _CinemaPosterState extends State<CinemaPoster> {
         child: url != null
             ? Image(
                 key: ValueKey(url),
-                image: ToolboxRemoteImage(url, module: 'cinema', side: (height * MediaQuery.devicePixelRatioOf(context)).round()),
+                image: ToolboxRemoteImage(
+                  url,
+                  module: 'cinema',
+                  targetWidth: (width * dpr).ceil(),
+                  targetHeight: (height * dpr).ceil(),
+                ),
                 fit: BoxFit.cover,
                 gaplessPlayback: true,
                 excludeFromSemantics: true,

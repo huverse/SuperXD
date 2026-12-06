@@ -179,8 +179,8 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
           final pinnedIds = widget.nav.prefs.pinned ?? widget.catalog.defaults;
           final pinned = [for (final id in pinnedIds) ?byId[id]];
           final recent = [for (final id in widget.nav.prefs.recent) if (!pinnedIds.contains(id)) ?byId[id]];
-          final home = _home(pinned, recent, blur: !searching && _settled.value);
-          final results = _Results(entries: entries, recent: [for (final id in widget.nav.prefs.recent) ?byId[id]], query: _query, onOpen: _go, blur: searching && _settled.value);
+          final home = RepaintBoundary(child: _home(pinned, recent, blur: !searching && _settled.value));
+          final results = RepaintBoundary(child: _Results(entries: entries, recent: [for (final id in widget.nav.prefs.recent) ?byId[id]], query: _query, onOpen: _go, blur: searching && _settled.value));
           return AnimatedBuilder(
             animation: drawer.expansion,
             builder: (context, _) {

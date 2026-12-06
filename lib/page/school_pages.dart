@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'package:superxd/application/edu_schools.dart';
@@ -48,12 +49,35 @@ class _SchoolPickerPageState extends State<SchoolPickerPage> {
   final _removing = <String>{};
   // 这一页开着时每所学校第一次出现的先后与组（人工决策见文件头 12-03 22:47:01）。
   final _seen = <String, (int, EduSchoolAvailability)>{};
+  List<EduSchoolEntry>? _cachedSchools;
+  String? _cachedQuery;
+  List<EduSchoolEntry> _cachedFound = const [];
+  List<(String, List<EduSchoolEntry>)> _cachedGroups = const [];
+
+  static bool _sameEntry(EduSchoolEntry a, EduSchoolEntry b) =>
+      identical(a, b) ||
+      (a.profile == b.profile &&
+          a.availability == b.availability &&
+          a.source == b.source &&
+          a.downloadBytes == b.downloadBytes &&
+          a.downloadName == b.downloadName &&
+          a.unreviewed == b.unreviewed &&
+          a.isCustom == b.isCustom &&
+          a.directoryMaintainer == b.directoryMaintainer &&
+          listEquals(a.maintainers, b.maintainers));
+
+  static bool _sameSchools(List<EduSchoolEntry>? a, List<EduSchoolEntry> b) {
+    if (identical(a, b)) return true;
+    if (a == null || a.length != b.length) return false;
+    for (var index = 0; index < a.length; index++) {
+      if (!_sameEntry(a[index], b[index])) return false;
+    }
+    return true;
+  }
 
   @override
   void initState() {
     super.initState();
-    widget.schools.changes.addListener(_changed);
-    _query.addListener(_changed);
     // 打开时距上次超过一小时就检查目录（间隔由编排判断）；等这一帧建好再发，「开始检查」的通知不落在构建期间。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(widget.schools.plugins?.distribution?.refresh(fromPage: true));
@@ -61,14 +85,18 @@ class _SchoolPickerPageState extends State<SchoolPickerPage> {
   }
 
   @override
-  void dispose() {
-    widget.schools.changes.removeListener(_changed);
-    _query.dispose();
-    super.dispose();
+  void didUpdateWidget(SchoolPickerPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.schools != widget.schools) {
+      _cachedSchools = null;
+      _cachedQuery = null;
+    }
   }
 
-  void _changed() {
-    if (mounted) setState(() {});
+  @override
+  void dispose() {
+    _query.dispose();
+    super.dispose();
   }
 
   Future<void> _add() async {
@@ -143,21 +171,6 @@ class _SchoolPickerPageState extends State<SchoolPickerPage> {
     final schools = widget.schools;
     final plugins = schools.plugins;
     final distribution = plugins?.distribution;
-    for (final entry in schools.schools) {
-      _seen.putIfAbsent(entry.profile.id, () => (_seen.length, entry.availability));
-    }
-    final query = _query.text.trim();
-    final found = schools.search(query);
-    final grouped = {for (final availability in EduSchoolAvailability.values) availability: <EduSchoolEntry>[]};
-    for (final entry in found) {
-      grouped[_seen[entry.profile.id]!.$2]!.add(entry);
-    }
-    final groups = [
-      for (final (availability, title) in const [(EduSchoolAvailability.available, '这台手机上可用'), (EduSchoolAvailability.downloadRequired, '需要下载'), (EduSchoolAvailability.incompatible, '暂不可用')])
-        if (grouped[availability]!.isNotEmpty) (title, grouped[availability]!..sort((a, b) => _seen[a.profile.id]!.$1 - _seen[b.profile.id]!.$1)),
-    ];
-    final addable = schools.addableSystems.isNotEmpty;
-    final browse = eduPluginsVisible(plugins);
     Widget row(EduSchoolEntry entry) {
       final download = entry.availability == EduSchoolAvailability.downloadRequired;
       final id = entry.profile.adapterId;
@@ -181,45 +194,73 @@ class _SchoolPickerPageState extends State<SchoolPickerPage> {
     }
     return Scaffold(
       appBar: AppBar(leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)), title: const Text('选择学校')),
-      body: CampusScrollFade(child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: CustomScrollView(slivers: [
-        SliverPadding(
-          padding: const EdgeInsets.all(CampusGap.large),
-          sliver: SliverMainAxisGroup(slivers: [
-            SliverToBoxAdapter(child: CampusSearchField(controller: _query, hint: '搜索校名或首字母')),
-            const SliverToBoxAdapter(child: SizedBox(height: CampusGap.large)),
-            if (found.isEmpty)
-              SliverToBoxAdapter(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8), child: Text('没有找到「$query」', style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)))),
-            for (final (index, (title, entries)) in groups.indexed) ...[
-              if (index > 0) const SliverToBoxAdapter(child: SizedBox(height: CampusGap.large)),
-              // 只有一组时不写组名（没有目录与签名插件时就是 P2 的样子）。
-              if (groups.length > 1) SliverToBoxAdapter(child: EduGroupTitle(title)),
-              // 目录最多 3000 所学校：按需建，下载进度每来一块只重建看得见的几行。
-              CampusSliverCard(sliver: SliverList.builder(itemCount: entries.length, itemBuilder: (_, index) => CampusCardRow(first: index == 0, last: index == entries.length - 1, child: row(entries[index])))),
-            ],
-            if (addable || browse) ...[
-              const SliverToBoxAdapter(child: SizedBox(height: CampusGap.large)),
-              SliverToBoxAdapter(child: CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
-                if (addable) ListTile(
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 20),
-                  leading: const CampusIcon(CampusIcons.add),
-                  title: const Text('添加学校'),
-                  subtitle: Text('选教务系统，填学校的教务地址', style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)),
-                  trailing: const CampusIcon(CampusIcons.next),
-                  onTap: _add,
-                ),
-                if (browse) ListTile(
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 20),
-                  leading: const CampusIcon(CampusIcons.puzzle),
-                  title: const Text('教务插件'),
-                  trailing: const CampusIcon(CampusIcons.next),
-                  onTap: () => unawaited(Navigator.of(context).push(CampusPageRoute<void>(builder: (_) => EduPluginsPage(plugins: plugins!)))),
-                ),
-              ]))),
-            ],
-          ]),
-        ),
-        const CampusScrollTail(),
-      ])))),
+      body: CampusScrollFade(child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: ListenableBuilder(
+        listenable: Listenable.merge([schools.changes, _query]),
+        builder: (context, _) {
+          final allSchools = schools.schools;
+          final query = _query.text.trim();
+          if (query != _cachedQuery || !_sameSchools(_cachedSchools, allSchools)) {
+            for (final entry in allSchools) {
+              _seen.putIfAbsent(entry.profile.id, () => (_seen.length, entry.availability));
+            }
+            final searched = schools.search(query);
+            final grouped = {for (final availability in EduSchoolAvailability.values) availability: <EduSchoolEntry>[]};
+            for (final entry in searched) {
+              grouped[_seen[entry.profile.id]!.$2]!.add(entry);
+            }
+            _cachedSchools = allSchools;
+            _cachedQuery = query;
+            _cachedFound = searched;
+            _cachedGroups = [
+              for (final (availability, title) in const [(EduSchoolAvailability.available, '这台手机上可用'), (EduSchoolAvailability.downloadRequired, '需要下载'), (EduSchoolAvailability.incompatible, '暂不可用')])
+                if (grouped[availability]!.isNotEmpty) (title, grouped[availability]!..sort((a, b) => _seen[a.profile.id]!.$1 - _seen[b.profile.id]!.$1)),
+            ];
+          }
+          final found = _cachedFound;
+          final groups = _cachedGroups;
+          final addable = schools.addableSystems.isNotEmpty;
+          final browse = eduPluginsVisible(plugins);
+          return CustomScrollView(slivers: [
+            SliverPadding(
+              padding: const EdgeInsets.all(CampusGap.large),
+              sliver: SliverMainAxisGroup(slivers: [
+                SliverToBoxAdapter(child: CampusSearchField(controller: _query, hint: '搜索校名或首字母')),
+                const SliverToBoxAdapter(child: SizedBox(height: CampusGap.large)),
+                if (found.isEmpty)
+                  SliverToBoxAdapter(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8), child: Text('没有找到「$query」', style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)))),
+                for (final (index, (title, entries)) in groups.indexed) ...[
+                  if (index > 0) const SliverToBoxAdapter(child: SizedBox(height: CampusGap.large)),
+                  // 只有一组时不写组名（没有目录与签名插件时就是 P2 的样子）。
+                  if (groups.length > 1) SliverToBoxAdapter(child: EduGroupTitle(title)),
+                  // 目录最多 3000 所学校：按需建，下载进度每来一块只重建看得见的几行。
+                  CampusSliverCard(sliver: SliverList.builder(itemCount: entries.length, itemBuilder: (_, index) => CampusCardRow(first: index == 0, last: index == entries.length - 1, child: row(entries[index])))),
+                ],
+                if (addable || browse) ...[
+                  const SliverToBoxAdapter(child: SizedBox(height: CampusGap.large)),
+                  SliverToBoxAdapter(child: CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
+                    if (addable) ListTile(
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+                      leading: const CampusIcon(CampusIcons.add),
+                      title: const Text('添加学校'),
+                      subtitle: Text('选教务系统，填学校的教务地址', style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)),
+                      trailing: const CampusIcon(CampusIcons.next),
+                      onTap: _add,
+                    ),
+                    if (browse) ListTile(
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+                      leading: const CampusIcon(CampusIcons.puzzle),
+                      title: const Text('教务插件'),
+                      trailing: const CampusIcon(CampusIcons.next),
+                      onTap: () => unawaited(Navigator.of(context).push(CampusPageRoute<void>(builder: (_) => EduPluginsPage(plugins: plugins!)))),
+                    ),
+                  ]))),
+                ],
+              ]),
+            ),
+            const CampusScrollTail(),
+          ]);
+        },
+      )))),
     );
   }
 }

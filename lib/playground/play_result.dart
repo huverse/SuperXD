@@ -77,7 +77,7 @@ Future<PlayResultChoice> _showLevelResult(BuildContext context, PlaySession<Obje
   await showCampusSheet<void>(context: context, builder: (context) => StatefulBuilder(builder: (context, setState) {
     final palette = CampusPalette.of(context);
     final secondary = TextStyle(fontSize: 14, color: palette.onSurfaceVariant);
-    return CampusSheetPanel(child: Padding(
+    return CampusSheetPanel(child: SingleChildScrollView(
       padding: const EdgeInsets.all(20),
       child: FutureBuilder<PlayVerdict>(future: session.submission, builder: (context, snapshot) {
         final verdict = snapshot.data;

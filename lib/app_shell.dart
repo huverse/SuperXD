@@ -152,10 +152,16 @@ class _SuperXdAppState extends State<SuperXdApp> {
       unawaited(warmCampusGlassPipelines());
       final splashGone = widget.splashGone;
       if (splashGone != null && widget.services.toolbox == null) {
-        void scheduleWarm() {
+        void scheduleWarm([Duration delay = const Duration(milliseconds: 240)]) {
           _warmTimer?.cancel();
-          _warmTimer = Timer(const Duration(milliseconds: 900), () {
-            if (mounted) unawaited(_warmToolbox());
+          _warmTimer = Timer(delay, () {
+            if (!mounted) return;
+            // 页面滑入或切栏正在进行时顺延预热，不与转场峰值争抢主线程与磁盘 I/O。
+            if (campusInteractionActive.value) {
+              scheduleWarm(const Duration(milliseconds: 220));
+              return;
+            }
+            unawaited(_warmToolbox());
           });
         }
         if (splashGone.value) {
@@ -390,13 +396,23 @@ class _AccountAppState extends State<_AccountApp> {
   // 点「同意」「知道了」才记下，关掉后接着弹被搁下的更新；选了退出应用就什么也不记。
   Future<void> _promptLegal() async {
     final legal = widget.services.legal;
-    final context = _router.routerDelegate.navigatorKey.currentContext;
-    if (legal == null || context == null || !mounted) return;
-    final pending = legal.takePending();
-    if (pending == null) return;
+    if (legal == null || _legalOpen || !legal.pending || !mounted) return;
     _legalOpen = true;
-    final accepted = pending.consent ? await askLegalConsent(context) : await showLegalUpdateNotice(context);
-    _legalOpen = false;
+    ({int revision, bool consent})? pending;
+    var accepted = false;
+    try {
+      final initialContext = _router.routerDelegate.navigatorKey.currentContext;
+      if (initialContext != null && initialContext.mounted) {
+        await waitForCampusRouteSettle(initialContext);
+      }
+      final context = _router.routerDelegate.navigatorKey.currentContext;
+      if (context == null || !context.mounted || !mounted) return;
+      pending = legal.takePending();
+      if (pending == null) return;
+      accepted = pending.consent ? await askLegalConsent(context) : await showLegalUpdateNotice(context);
+    } finally {
+      _legalOpen = false;
+    }
     if (pending.consent && !accepted) return;
     if (accepted) {
       try {

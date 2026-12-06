@@ -63,6 +63,7 @@ class _FeedbackDialogState extends State<_FeedbackDialog> {
 
   @override
   Widget build(BuildContext context) => CampusGlassDialog(
+    scrollable: true,
     title: const Text('新版本反馈'),
     content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Wrap(spacing: 8, runSpacing: 8, children: [_choice(true, CampusIcons.thumbsUp, '好用'), _choice(false, CampusIcons.thumbsDown, '不好用')]),

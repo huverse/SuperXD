@@ -4,6 +4,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' as liquid;
 
 import 'package:superxd/page/shell_page.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/glass_panel.dart';
 
@@ -13,6 +14,10 @@ Future<void> _mount(WidgetTester tester, List<int> changes, {bool rtl = false}) 
   await tester.pumpAndSettle();
 }
 Finder get _capsule => find.byKey(const ValueKey('navigation-capsule'));
+Finder get _pointLight => find.byKey(const ValueKey('navigation-point-light'));
+
+HarmonyBarLightPainter _lightPainter(WidgetTester tester) =>
+    tester.widget<CustomPaint>(_pointLight).painter! as HarmonyBarLightPainter;
 
 void main() {
   testWidgets('底栏连续跟手，栏外静止不复位，栏外抬手选最近模块', (tester) async {
@@ -65,39 +70,78 @@ void main() {
     await next.moveTo(Offset(first.dx,first.dy-100));await tester.pump();await next.up();await tester.pumpAndSettle();expect(changes,[3,0]);
   });
 
-  testWidgets('满档拖动时升起玻璃透镜，回位后落回；减少动画不升起', (tester) async {
+  testWidgets('鸿蒙 HdsTabs 光随指动：常规态无内层选中胶囊框，触控与拖动即时点亮激活色径向光晕与跑道流光，松手平滑消散；减少动画与实色关闭档不发光，高对比度补轮廓框', (tester) async {
     campusGlassReady.value = true;
     addTearDown(() => campusGlassReady.value = false);
-    Future<void> mount(MediaQueryData media) => tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MediaQuery(data: media, child: CampusGlassScope(mode: CampusGlassMode.full, capped: false, child: Scaffold(body: Align(alignment: Alignment.bottomCenter, child: DragNavigationBar(selected: 0, onSelected: (_) {})))))));
+    Future<void> mount(MediaQueryData media, {CampusGlassMode mode = CampusGlassMode.full}) => tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: MediaQuery(
+          data: media,
+          child: CampusGlassScope(
+            mode: mode,
+            capped: false,
+            child: Scaffold(
+              body: Align(
+                alignment: Alignment.bottomCenter,
+                child: DragNavigationBar(selected: 0, onSelected: (_) {}),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
     await mount(const MediaQueryData());
-    final lens = find.byType(liquid.AnimatedGlassIndicator);
-    expect(lens, findsNothing);
+    await tester.pumpAndSettle();
+    // 全程不挂载重型折射着色器指示器；常规模式去掉内层选中胶囊框，当前项文字直染 navAccent。
+    expect(find.byType(liquid.AnimatedGlassIndicator), findsNothing);
+    expect(tester.widget(_capsule), isA<SizedBox>());
+    final palette = CampusPalette.values.first;
+    expect(tester.widget<Text>(find.text('今天')).style?.color, palette.navAccent);
+    expect(tester.widget<Text>(find.text('服务')).style?.color, palette.onSurfaceVariant);
+    expect(_lightPainter(tester).intensity, 0);
+
+    final panelRect = tester.getRect(find.byType(GlassPanel));
     final drag = await tester.startGesture(tester.getCenter(find.text('今天')));
-    // 动画首帧只记录起点，下一帧才推进升起进度。
-    await tester.pump();await tester.pump(const Duration(milliseconds: 80));
-    await drag.moveTo(tester.getCenter(find.text('消息')));await tester.pump();
-    expect(lens, findsOneWidget);
-    // 指示器的渲染框是整条栏，透镜按 exactOffset/exactWidth 放在其中，须与静态胶囊几何一致。
-    final indicator = tester.widget<liquid.AnimatedGlassIndicator>(lens), capsule = tester.getRect(_capsule);
-    expect(tester.getRect(lens).left + 4 + indicator.exactOffset!, closeTo(capsule.left, .1));
-    expect(indicator.exactWidth, closeTo(capsule.width, .1));
-    // 透镜是栏玻璃的兄弟层（不被栏的形状裁剪），拖动时向四周鼓出、上下超出栏沿；镜下的静止胶囊随之淡出，不在镜内留色块。
-    expect(find.ancestor(of: lens, matching: find.byType(GlassPanel)), findsNothing);
-    // 静止胶囊距栏内区 4、内区距栏外沿 4：上下鼓出超过 8 才越过栏沿。
-    expect(indicator.expansion.vertical / 2, greaterThan(8));
-    expect(tester.widget<Opacity>(find.ancestor(of: _capsule, matching: find.byType(Opacity)).first).opacity, lessThan(1));
-    await drag.up();await tester.pumpAndSettle();
-    expect(tester.widget<Opacity>(find.ancestor(of: _capsule, matching: find.byType(Opacity)).first).opacity, 1);
-    expect(lens, findsNothing);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(find.byType(liquid.AnimatedGlassIndicator), findsNothing);
+    expect(_lightPainter(tester).intensity, greaterThan(0));
+
+    final messageCenter = tester.getCenter(find.text('消息'));
+    await drag.moveTo(Offset(messageCenter.dx, messageCenter.dy - 140));
+    await tester.pump();
+    final centerOuter = _lightPainter(tester).centerForSize(panelRect.size);
+    expect(panelRect.left + centerOuter.dx, closeTo(messageCenter.dx, .5));
+    // 离栏纵向拖动时光源仍钳制在栏内跑道高度内，不飞出栏外消失。
+    expect(centerOuter.dy, inInclusiveRange(panelRect.height * .22, panelRect.height * .80));
+    expect(tester.widget<Text>(find.text('消息')).style?.color, palette.navAccent);
+
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(_lightPainter(tester).intensity, 0);
+
+    // 减少动画、关闭玻璃档不触发点光源；高对比度模式绘清晰内轮廓框。
     await mount(const MediaQueryData(disableAnimations: true));
-    final reduced = await tester.startGesture(tester.getCenter(find.text('今天')));await tester.pump(const Duration(milliseconds: 200));
-    expect(lens, findsNothing);
-    await reduced.up();await tester.pumpAndSettle();
+    final reduced = await tester.startGesture(tester.getCenter(find.text('今天')));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(_lightPainter(tester).intensity, 0);
+    await reduced.up();
+    await tester.pumpAndSettle();
+
+    await mount(const MediaQueryData(), mode: CampusGlassMode.off);
+    final solid = await tester.startGesture(tester.getCenter(find.text('今天')));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(_lightPainter(tester).intensity, 0);
+    await solid.up();
+    await tester.pumpAndSettle();
+
+    await mount(const MediaQueryData(highContrast: true));
+    expect(tester.widget(_capsule), isA<DecoratedBox>());
     expect(tester.takeException(), isNull);
   });
 
-  // [人工决策-2026-12-05 14:02:06] 普通快按切栏只滑胶囊与图标形变，不挂载折射玻璃透镜；按住不拖直接松手也能回落。
-  testWidgets('满档快按切栏不挂载玻璃透镜，按住升起后不拖松手照样落回', (tester) async {
+  testWidgets('跨槽快按切栏直接点亮目标项且不闪亮中间槽位，驻留按住不拖松手照样提交并消散光源', (tester) async {
     campusGlassReady.value = true;
     addTearDown(() => campusGlassReady.value = false);
     var selected = 0;
@@ -117,28 +161,32 @@ void main() {
       ),
     ));
     await tester.pumpAndSettle();
-    final lens = find.byType(liquid.AnimatedGlassIndicator);
-    await tester.tap(find.text('服务'));
+    final palette = CampusPalette.values.first;
+    await tester.tap(find.text('我的'));
     await tester.pump();
-    expect(selected, 1);
-    expect(lens, findsNothing);
-    await tester.pump(const Duration(milliseconds: 90));
-    expect(lens, findsNothing);
+    expect(selected, 3);
+    expect(tester.widget<Text>(find.text('我的')).style?.color, palette.navAccent);
+    for (var step = 0; step < 6; step++) {
+      await tester.pump(const Duration(milliseconds: 30));
+      expect(tester.widget<Text>(find.text('服务')).style?.color, palette.onSurfaceVariant);
+      expect(tester.widget<Text>(find.text('消息')).style?.color, palette.onSurfaceVariant);
+      expect(tester.widget<Text>(find.text('我的')).style?.color, palette.navAccent);
+    }
     await tester.pumpAndSettle();
-    expect(tester.getCenter(_capsule).dx, closeTo(tester.getCenter(find.text('服务')).dx, .1));
+    expect(tester.getCenter(_capsule).dx, closeTo(tester.getCenter(find.text('我的')).dx, .1));
 
-    final hold = await tester.startGesture(tester.getCenter(find.text('消息')));
-    await tester.pump(const Duration(milliseconds: 200));
-    await tester.pump(const Duration(milliseconds: 40));
-    expect(lens, findsOneWidget);
+    final hold = await tester.startGesture(tester.getCenter(find.text('服务')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(_lightPainter(tester).intensity, greaterThan(.8));
+    expect(tester.widget<Text>(find.text('服务')).style?.color, palette.navAccent);
     await hold.up();
     await tester.pumpAndSettle();
-    expect(selected, 2);
-    expect(lens, findsNothing);
-    expect(tester.widget<Opacity>(find.ancestor(of: _capsule, matching: find.byType(Opacity)).first).opacity, 1);
+    expect(selected, 1);
+    expect(_lightPainter(tester).intensity, 0);
   });
 
-  testWidgets('快速拖动后手指停住并伴有高频触控微抖时果冻速度迅速归零、不持续抖动排帧，透镜两端与栏边齐平', (tester) async {
+  testWidgets('快速拖动后手指停住并伴有高频触控微抖时速度迅速归零、不持续排帧，两端滑超界时光源饱满贴合圆弧端帽', (tester) async {
     campusGlassReady.value = true;
     addTearDown(() => campusGlassReady.value = false);
     await tester.pumpWidget(MaterialApp(
@@ -155,7 +203,6 @@ void main() {
       ),
     ));
     await tester.pumpAndSettle();
-    final lens = find.byType(liquid.AnimatedGlassIndicator);
     final panel = tester.getRect(find.byType(GlassPanel));
     final start = tester.getCenter(find.text('今天'));
     final stop = tester.getCenter(find.text('消息'));
@@ -166,12 +213,8 @@ void main() {
       await drag.moveTo(Offset.lerp(start, stop, step / 4)!, timeStamp: elapsed);
       await tester.pump(const Duration(milliseconds: 16));
     }
-    expect(lens, findsOneWidget);
-    final moving = tester.widget<liquid.AnimatedGlassIndicator>(lens);
-    expect(moving.velocity.abs(), greaterThan(0));
-    expect(moving.paintInnerShadow, isFalse);
-    // 静止胶囊距栏外沿 12，横向鼓出恰好 12：落到首尾槽时透镜外沿不悬出底栏之外。
-    expect(moving.expansion, const EdgeInsets.symmetric(horizontal: 12, vertical: 10));
+    expect(_lightPainter(tester).intensity, greaterThan(0));
+    expect(_lightPainter(tester).currentVelocity.abs(), greaterThan(0));
     expect(panel.width, greaterThan(0));
 
     // 模拟手指停在原处、高采样率电容屏每 4ms 产生 ±0.4dp 微抖：速度须衰减归零并停掉帧调度。
@@ -181,9 +224,15 @@ void main() {
       await drag.moveTo(Offset(stop.dx + jitter, stop.dy), timeStamp: elapsed);
       await tester.pump(const Duration(milliseconds: 4));
     }
-    await tester.pump(const Duration(milliseconds: 60));
-    expect(tester.widget<liquid.AnimatedGlassIndicator>(lens).velocity, 0);
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(_lightPainter(tester).currentVelocity, 0);
     expect(tester.binding.hasScheduledFrame, isFalse);
+
+    // 滑出左右边界时光源圆心内敛在两端圆弧帽内。
+    elapsed += const Duration(milliseconds: 16);
+    await drag.moveTo(Offset(panel.right + 120, stop.dy), timeStamp: elapsed);
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(_lightPainter(tester).centerForSize(panel.size).dx, lessThan(panel.width));
     await drag.up();
     await tester.pumpAndSettle();
   });

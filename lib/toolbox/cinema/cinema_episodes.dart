@@ -30,6 +30,8 @@ class _CinemaEpisodeGridState extends State<CinemaEpisodeGrid> {
   late var _page = _pageOf(widget.selected);
   final _currentRange = GlobalKey();
   final _ranges = ScrollController();
+  (List<CinemaEpisode>, int, int, bool, TextScaler, String?)? _widestKey;
+  var _widestValue = 0.0;
 
   int get _count => widget.episodes.length;
   int get _pages => (_count + cinemaEpisodePage - 1) ~/ cinemaEpisodePage;
@@ -119,10 +121,18 @@ class _CinemaEpisodeGridState extends State<CinemaEpisodeGrid> {
         LayoutBuilder(
           builder: (context, constraints) {
             final style = Theme.of(context).textTheme.bodyMedium?.copyWith(fontSize: CampusFontSize.secondary, fontWeight: FontWeight.w600);
-            var widest = 0.0;
-            for (var position = start; position < end; position++) {
-              final width = campusTextWidth(context, widget.episodes[_at(position)].name, style: style);
-              if (width > widest) widest = width;
+            final key = (widget.episodes, _count, _page, _reversed, MediaQuery.textScalerOf(context), style?.fontFamily);
+            final double widest;
+            if (_widestKey == key) {
+              widest = _widestValue;
+            } else {
+              var measured = 0.0;
+              for (var position = start; position < end; position++) {
+                final width = campusTextWidth(context, widget.episodes[_at(position)].name, style: style);
+                if (width > measured) measured = width;
+              }
+              _widestKey = key;
+              widest = _widestValue = measured;
             }
             // 选择标签左右各 12 的内边距（主题的 FilledButton），一格至少放得下这一段最长的集名。
             final columns = ((constraints.maxWidth + CampusGap.small) / (widest + CampusGap.section + CampusGap.small)).floor().clamp(1, 6);

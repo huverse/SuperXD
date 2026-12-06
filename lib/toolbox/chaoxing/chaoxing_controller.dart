@@ -159,8 +159,14 @@ class ChaoxingController extends ChangeNotifier {
   }
 
   Future<void> _loadTags() async {
-    tags = await accounts.store.tags();
-    accountTags = await accounts.store.accountTags();
+    late final List<ChaoxingAccountTag> loadedTags;
+    late final Map<String, Set<int>> loadedAccountTags;
+    await Future.wait([
+      accounts.store.tags().then((value) => loadedTags = value),
+      accounts.store.accountTags().then((value) => loadedAccountTags = value),
+    ]);
+    tags = loadedTags;
+    accountTags = loadedAccountTags;
   }
 
   Future<void> saveTag({int? id, required String name, required int colorIndex}) async {
@@ -186,12 +192,22 @@ class ChaoxingController extends ChangeNotifier {
     error = null;
     _notify();
     try {
-      await accounts.loadProfile();
-      lessonSource = ChaoxingLessonSource.values.asNameMap()[await accounts.store.preference(chaoxingLessonSourceKey)] ?? ChaoxingLessonSource.app;
-      accountList = await accounts.list();
-      await _loadTags();
-      locations = await accounts.store.locations();
-      quietPlaces = await accounts.store.quietPlaces();
+      late final String? sourcePref;
+      late final List<ChaoxingAccountRecord> loadedAccounts;
+      late final List<ChaoxingSavedLocation> loadedLocations;
+      late final List<ChaoxingLocation> loadedQuietPlaces;
+      await Future.wait([
+        accounts.loadProfile(),
+        accounts.store.preference(chaoxingLessonSourceKey).then((value) => sourcePref = value),
+        accounts.list().then((value) => loadedAccounts = value),
+        _loadTags(),
+        accounts.store.locations().then((value) => loadedLocations = value),
+        accounts.store.quietPlaces().then((value) => loadedQuietPlaces = value),
+      ]);
+      lessonSource = ChaoxingLessonSource.values.asNameMap()[sourcePref] ?? ChaoxingLessonSource.app;
+      accountList = loadedAccounts;
+      locations = loadedLocations;
+      quietPlaces = loadedQuietPlaces;
       if (accountList.isEmpty) {
         status = ChaoxingStatus.signedOut;
         _notify();
@@ -598,67 +614,75 @@ class ChaoxingController extends ChangeNotifier {
   Future<({List<ChaoxingActivity> activities, int failures})> chatActivities(ChaoxingChatGroup group) async {
     final client = await _imClient();
     final found = await accounts.run(client, () async => chaoxingImActivitiesOf(client, await chaoxingImConfig(client), group.groups));
-    final activities = <ChaoxingActivity>[];
     var failures = 0;
-    for (final item in found) {
-      var signType = chaoxingSignTypeOfAtypeName(item.atypeName);
-      ChaoxingActiveInfo? info;
-      if (item.legacy || signType == null) {
-        // 群附件里的类型名认不出来时要去详情里问；单条问不到就跳过这一条，不能让整页失败
-        // （与 _loadActivities 一个口径：个别活动读不到不影响其余）。
-        try {
-          final detail = await accounts.run(
-            client,
-            () => item.legacy
-                ? chaoxingLegacyInfo(
-                    client,
-                    ChaoxingActivity(
-                      activeId: item.activeId,
-                      courseId: item.courseId,
-                      classId: item.classId,
-                      title: item.title,
-                      subtitle: item.groupName,
-                      signType: signType ?? ChaoxingSignType.unknown,
-                      startTime: item.startTime,
-                      status: 1,
-                      userStatus: 0,
-                      ext: '',
-                      legacy: true,
-                      chatId: item.chatId,
-                    ),
-                  )
-                : chaoxingActiveInfo(client, item.activeId),
+    final pool = Pool(refreshConcurrency);
+    late final List<ChaoxingActivity?> resolvedItems;
+    try {
+      resolvedItems = await Future.wait(
+        found.map((item) async {
+          var signType = chaoxingSignTypeOfAtypeName(item.atypeName);
+          ChaoxingActiveInfo? info;
+          if (item.legacy || signType == null) {
+            // 群附件里的类型名认不出来时要去详情里问；单条问不到就跳过这一条，不能让整页失败
+            // （与 _loadActivities 一个口径：个别活动读不到不影响其余）。
+            try {
+              final detail = await pool.withResource(
+                () => accounts.run(
+                  client,
+                  () => item.legacy
+                      ? chaoxingLegacyInfo(
+                          client,
+                          ChaoxingActivity(
+                            activeId: item.activeId,
+                            courseId: item.courseId,
+                            classId: item.classId,
+                            title: item.title,
+                            subtitle: item.groupName,
+                            signType: signType ?? ChaoxingSignType.unknown,
+                            startTime: item.startTime,
+                            status: 1,
+                            userStatus: 0,
+                            ext: '',
+                            legacy: true,
+                            chatId: item.chatId,
+                          ),
+                        )
+                      : chaoxingActiveInfo(client, item.activeId),
+                ),
+              );
+              info = detail;
+              signType = detail.signType;
+            } catch (failure, stack) {
+              campusLog('[Chaoxing] action=group_detail errorType=${failure.runtimeType} activeId=${item.activeId}\n$stack');
+              failures++;
+              return null;
+            }
+          }
+          if (signType == null) return null;
+          final resolved = signType;
+          // 类型名认得出的不去问详情，按进行中处理（学习通客户端同样不判迟到）；问过详情的按截止时间判断。
+          return ChaoxingActivity(
+            activeId: item.activeId,
+            legacy: item.legacy,
+            chatId: item.chatId,
+            courseId: item.courseId,
+            classId: item.classId,
+            title: item.title.isEmpty ? resolved.label : item.title,
+            subtitle: item.courseName.isEmpty ? item.groupName : item.courseName,
+            signType: resolved,
+            // 发起时刻优先取消息里的，其次详情里的；都没有就是未知。
+            startTime: item.startTime ?? info?.startTime,
+            endTime: info?.endTime,
+            status: _statusOf(info?.endTime),
+            userStatus: 0,
+            ext: '',
           );
-          info = detail;
-          signType = detail.signType;
-        } catch (failure, stack) {
-          campusLog('[Chaoxing] action=group_detail errorType=${failure.runtimeType} activeId=${item.activeId}\n$stack');
-          failures++;
-          continue;
-        }
-      }
-      if (signType == null) continue;
-      final resolved = signType;
-      // 类型名认得出的不去问详情，按进行中处理（学习通客户端同样不判迟到）；问过详情的按截止时间判断。
-      activities.add(
-        ChaoxingActivity(
-          activeId: item.activeId,
-          legacy: item.legacy,
-          chatId: item.chatId,
-          courseId: item.courseId,
-          classId: item.classId,
-          title: item.title.isEmpty ? resolved.label : item.title,
-          subtitle: item.courseName.isEmpty ? item.groupName : item.courseName,
-          signType: resolved,
-          // 发起时刻优先取消息里的，其次详情里的；都没有就是未知。
-          startTime: item.startTime ?? info?.startTime,
-          endTime: info?.endTime,
-          status: _statusOf(info?.endTime),
-          userStatus: 0,
-          ext: '',
-        ),
+        }),
       );
+    } finally {
+      await pool.close();
     }
+    final activities = [for (final activity in resolvedItems) ?activity];
     // 一条都没读出来而且有失败，说明是网络或上游的问题，不能显示成「群里现在没有能签到的活动」。
     if (activities.isEmpty && failures > 0) {
       throw const ChaoxingFailure(ChaoxingFailureCode.network, '群聊里的签到没读全，请稍后重试');

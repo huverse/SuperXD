@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -620,6 +622,59 @@ class CampusDialogRoute<T> extends DialogRoute<T> with CampusOverlayDepthRoute<T
 
 Future<T?> showCampusDialog<T>({required BuildContext context, required WidgetBuilder builder, bool barrierDismissible = true, bool glassPanel = true}) => Navigator.of(context, rootNavigator: true).push<T>(CampusDialogRoute<T>(context: context, builder: builder, barrierDismissible: barrierDismissible, glassPanel: glassPanel));
 
+// [人工决策-2026-12-06 13:09:54] 模块推入途中若恰好遇到政策/协议说明更新（如学习通同意版本升级、启动法务提示、第三方来源首次确认），
+// 绝不在 360ms 页面推入动画半途叠弹模态框（真机诊断实测推入峰值叠弹遮罩、栏盖板与多段长文排版会引发剧烈掉帧）；
+// 当前已在稳态（或测试直接挂首页）时同步零延迟返回，仅在页面转场或分支滑动进行中等候动画落定后再弹出。
+Future<void> waitForCampusRouteSettle(BuildContext context) {
+  if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) {
+    return SynchronousFuture<void>(null);
+  }
+  final route = ModalRoute.of<dynamic>(context);
+  final routeMoving = route != null && !route.isFirst && (route.offstage || !(route.animation?.isCompleted ?? true));
+  if (!routeMoving && !campusInteractionActive.value) {
+    return SynchronousFuture<void>(null);
+  }
+  return _awaitRouteSettle(context);
+}
+
+Future<void> _awaitRouteSettle(BuildContext context) async {
+  const ceiling = Duration(milliseconds: 560);
+  final watch = Stopwatch()..start();
+  if (context.mounted) {
+    final initial = ModalRoute.of<dynamic>(context);
+    if (initial != null && !initial.isFirst && initial.offstage) {
+      await WidgetsBinding.instance.endOfFrame;
+    }
+  }
+  if (context.mounted) {
+    final animation = ModalRoute.of<dynamic>(context)?.animation;
+    if (animation != null && !animation.isCompleted && animation.status != AnimationStatus.dismissed) {
+      final done = Completer<void>();
+      void listener(AnimationStatus status) {
+        if (!status.isAnimating && !done.isCompleted) done.complete();
+      }
+      animation.addStatusListener(listener);
+      final remaining = ceiling - watch.elapsed;
+      if (remaining > Duration.zero) {
+        await done.future.timeout(remaining, onTimeout: () {});
+      }
+      animation.removeStatusListener(listener);
+    }
+  }
+  if (campusInteractionActive.value) {
+    final remaining = ceiling - watch.elapsed;
+    if (remaining > Duration.zero) {
+      final done = Completer<void>();
+      void listener() {
+        if (!campusInteractionActive.value && !done.isCompleted) done.complete();
+      }
+      campusInteractionActive.addListener(listener);
+      await done.future.timeout(remaining, onTimeout: () {});
+      campusInteractionActive.removeListener(listener);
+    }
+  }
+}
+
 // 统一的玻璃弹窗：版式同 AlertDialog（标题、可滚动内容、右下操作），面板为 overlay 玻璃、圆角 24。
 // options 对应 SimpleDialog 的选项行，贴边排列、整体可滚动；solid 为真时固定实色（如验证码需要稳定底色）。
 // 弹窗操作区：两个以内按钮等宽并排；三个及以上，或并排时任一个按钮的文字在自己那一半里放不下，就竖排、主操作在最上
@@ -748,6 +803,40 @@ class CampusGlassDialog extends StatelessWidget {
         : scrollable
         ? SingleChildScrollView(child: content)
         : content;
+    final compact = title == null && actions.isEmpty && options == null;
+    final contentColumn = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (title case final title?)
+          Padding(
+            padding: EdgeInsets.fromLTRB(24, 24, 24, options == null && body == null ? 20 : 0),
+            child: DefaultTextStyle(style: titleStyle, child: title),
+          ),
+        if (body != null)
+          Flexible(
+            child: Padding(
+              padding: options == null
+                  ? EdgeInsets.fromLTRB(24, title == null ? 24 : 16, 24, actions.isEmpty ? 24 : 0)
+                  : const EdgeInsets.fromLTRB(0, 12, 0, 16),
+              child: DefaultTextStyle(style: contentStyle, child: body),
+            ),
+          ),
+        // [人工决策-2026-10-04 15:29:32] 操作按钮同鸿蒙对话框、iOS 26 弹窗：一到两个等宽并排铺满（取消在左、主操作在右），
+        // 三个及以上竖排；操作区的 FilledButton 即本弹窗主操作，自动为强调按钮，TextButton 为中性胶囊。
+        // [人工决策-2026-10-19 19:22:39] 两个按钮并排时任一个的文字在半宽里放不下（窄屏、大字号），改为竖排（用户选定，同 iOS、鸿蒙放不下时的做法）：
+        // 以前硬并排，「开始同步」在 360dp、1.3 倍字号下折出单独一个「步」。竖排同三个及以上：主操作在最上。
+        // iOS 上确认与提示改用系统弹窗、按系统排布（[人工决策] 见 native_glass.dart），带自定义内容的弹窗仍按上两条。
+        if (actions.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 20, 16, 16),
+            child: FilledButtonTheme(
+              data: FilledButtonThemeData(style: campusProminent.merge(Theme.of(context).filledButtonTheme.style)),
+              child: _CampusDialogActions(stacked: actions.length > 2, children: actions),
+            ),
+          ),
+      ],
+    );
     return Dialog(
       backgroundColor: Colors.transparent,
       surfaceTintColor: Colors.transparent,
@@ -763,41 +852,14 @@ class CampusGlassDialog extends StatelessWidget {
         child: CampusOverlayGlass(
           radius: 24,
           solid: solid,
-          child: IntrinsicWidth(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (title case final title?)
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(24, 24, 24, options == null && body == null ? 20 : 0),
-                    child: DefaultTextStyle(style: titleStyle, child: title),
-                  ),
-                if (body != null)
-                  Flexible(
-                    child: Padding(
-                      padding: options == null
-                          ? EdgeInsets.fromLTRB(24, title == null ? 24 : 16, 24, actions.isEmpty ? 24 : 0)
-                          : const EdgeInsets.fromLTRB(0, 12, 0, 16),
-                      child: DefaultTextStyle(style: contentStyle, child: body),
-                    ),
-                  ),
-                // [人工决策-2026-10-04 15:29:32] 操作按钮同鸿蒙对话框、iOS 26 弹窗：一到两个等宽并排铺满（取消在左、主操作在右），
-                // 三个及以上竖排；操作区的 FilledButton 即本弹窗主操作，自动为强调按钮，TextButton 为中性胶囊。
-                // [人工决策-2026-10-19 19:22:39] 两个按钮并排时任一个的文字在半宽里放不下（窄屏、大字号），改为竖排（用户选定，同 iOS、鸿蒙放不下时的做法）：
-                // 以前硬并排，「开始同步」在 360dp、1.3 倍字号下折出单独一个「步」。竖排同三个及以上：主操作在最上。
-                // iOS 上确认与提示改用系统弹窗、按系统排布（[人工决策] 见 native_glass.dart），带自定义内容的弹窗仍按上两条。
-                if (actions.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 20, 16, 16),
-                    child: FilledButtonTheme(
-                      data: FilledButtonThemeData(style: campusProminent.merge(Theme.of(context).filledButtonTheme.style)),
-                      child: _CampusDialogActions(stacked: actions.length > 2, children: actions),
-                    ),
-                  ),
-              ],
-            ),
-          ),
+          // 仅无标题无按钮的紧凑等待框保留 IntrinsicWidth 按短标签收缩；带标题/长文/按钮的常规与协议弹窗一律走有界单遍排版，
+          // 消除 IntrinsicWidth 对多段 CampusProse/BalancedText 递归测量 4 遍导致的主线程卡顿。
+          child: compact
+              ? IntrinsicWidth(child: contentColumn)
+              : ConstrainedBox(
+                  constraints: const BoxConstraints(minWidth: 280, maxWidth: 400),
+                  child: contentColumn,
+                ),
         ),
       ),
     );
@@ -1119,20 +1181,136 @@ Future<T?> showCampusSheet<T>({required BuildContext context, required WidgetBui
   ));
 }
 
-// 弹层面板：与 iOS 26 一致，四周留 8 悬浮、圆角 24 的 overlay 玻璃，底部让出系统手势条；
-// 键盘弹出时整块浮到键盘上方（弹层里的签到码、坐标、账号输入框不被键盘盖住）。
-class CampusSheetPanel extends StatelessWidget {
-  const CampusSheetPanel({super.key, required this.child});
+// [人工决策-2026-12-06 13:09:54] 底部滑动卡片框高度与半模态交互重设（参考华为鸿蒙 bindSheet SheetSize.MEDIUM/LARGE 与苹果 UISheetPresentationController）：
+// 四周留 8 悬浮、圆角 24 的鸿蒙光感玻璃，顶部增设胶囊拖拽指示条（dragBar）；
+// 内容较少时按自身高度紧致收缩，内容增多（如多账号管理、长成绩详情）时默认封顶在舒适半高档（约 62% 屏高，窄矮横屏保底 420dp），
+// 保留上方约四成母页面视野与单手拇指触达；上拉或轻点顶部指示条可丝滑展开至 88% 大档，键盘弹出时自动解除半高封顶并整块浮到键盘上方。
+class CampusSheetPanel extends StatefulWidget {
+  const CampusSheetPanel({
+    super.key,
+    required this.child,
+    this.initialMaxFraction = .62,
+    this.expandedMaxFraction = .88,
+    this.showDragHandle = true,
+  });
   final Widget child;
+  final double initialMaxFraction;
+  final double expandedMaxFraction;
+  final bool showDragHandle;
 
   @override
-  Widget build(BuildContext context) {
-    final media = MediaQuery.of(context);
-    return Padding(
-      padding: EdgeInsets.fromLTRB(8, 0, 8, 8 + (media.viewInsets.bottom > 0 ? media.viewInsets.bottom : media.padding.bottom)),
-      child: CampusOverlayGlass(radius: 24, child: child),
-    );
+  State<CampusSheetPanel> createState() => _CampusSheetPanelState();
+}
+
+class _CampusSheetPanelState extends State<CampusSheetPanel>
+    with SingleTickerProviderStateMixin {
+  late final _detent = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 260),
+  );
+
+  @override
+  void dispose() {
+    _detent.dispose();
+    super.dispose();
   }
+
+  void _animateDetent(double target) {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _detent.value = target;
+    } else {
+      _detent.animateTo(target, curve: campusSpringCurve);
+    }
+  }
+
+  void _toggleDetent() => _animateDetent(_detent.value >= .5 ? 0 : 1);
+
+  void _dragUpdate(DragUpdateDetails details, double span) {
+    if (span <= 1) return;
+    _detent.value = (_detent.value - (details.primaryDelta ?? 0) / span).clamp(0.0, 1.0);
+  }
+
+  void _dragEnd(DragEndDetails details) {
+    final vy = details.velocity.pixelsPerSecond.dy;
+    if (vy > 900 && _detent.value <= .05) {
+      unawaited(Navigator.maybePop(context));
+      return;
+    }
+    if (vy < -320) {
+      _animateDetent(1);
+    } else if (vy > 320) {
+      _animateDetent(0);
+    } else {
+      _animateDetent(_detent.value >= .5 ? 1 : 0);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final media = MediaQuery.of(context);
+      final keyboardOpen = media.viewInsets.bottom > 0;
+      final bottomInset = keyboardOpen ? media.viewInsets.bottom : media.padding.bottom;
+      final viewportHeight = constraints.hasBoundedHeight && constraints.maxHeight.isFinite
+          ? constraints.maxHeight
+          : media.size.height;
+      final available = math.max(180.0, viewportHeight - bottomInset - 16);
+      final mediumCap = math.min(available, math.max(viewportHeight * widget.initialMaxFraction, 420.0));
+      final largeCap = math.min(available, math.max(mediumCap, viewportHeight * widget.expandedMaxFraction));
+      final span = math.max(0.0, largeCap - mediumCap);
+      final handleColor = CampusPalette.of(context).onSurfaceVariant.withValues(alpha: .28);
+      return Padding(
+        padding: EdgeInsets.fromLTRB(8, 0, 8, 8 + bottomInset),
+        child: AnimatedBuilder(
+          animation: _detent,
+          child: widget.showDragHandle
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      excludeFromSemantics: true,
+                      onTap: span > 8 ? _toggleDetent : null,
+                      onVerticalDragUpdate: span > 8 ? (details) => _dragUpdate(details, span) : null,
+                      onVerticalDragEnd: span > 8 ? _dragEnd : null,
+                      child: CustomPaint(
+                        size: const Size(double.infinity, 14),
+                        painter: _SheetGrabberPainter(handleColor),
+                      ),
+                    ),
+                    Flexible(child: widget.child),
+                  ],
+                )
+              : widget.child,
+          builder: (context, content) {
+            final cap = keyboardOpen
+                ? available
+                : ui.lerpDouble(mediumCap, largeCap, _detent.value)!;
+            return ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: cap),
+              child: CampusOverlayGlass(radius: 24, child: content!),
+            );
+          },
+        ),
+      );
+    },
+  );
+}
+
+class _SheetGrabberPainter extends CustomPainter {
+  const _SheetGrabberPainter(this.color);
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final left = (size.width - 36) / 2;
+    final rect = RRect.fromRectAndRadius(Rect.fromLTWH(left, 6, 36, 4), const Radius.circular(2));
+    canvas.drawRRect(rect, Paint()..color = color);
+  }
+
+  @override
+  bool shouldRepaint(_SheetGrabberPainter oldDelegate) => oldDelegate.color != color;
 }
 
 // 只读提示：长文本可滚动，唯一按钮“知道了”。iOS 是系统弹窗（[人工决策] 见 native_glass.dart）。

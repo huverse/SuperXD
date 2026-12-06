@@ -223,76 +223,168 @@ class CinemaService implements ToolboxService {
   Stream<CinemaSearchResult> search(String keyword, {Future<void>? cancel, bool fresh = false}) => _search(keyword, cancel: cancel, fresh: fresh);
 
   // only 为空是全部同意过的源；「找其他片源」只搜这部片还没有的、刚才没失败的源。
-  Stream<CinemaSearchResult> _search(String keyword, {Future<void>? cancel, bool fresh = false, bool Function(CinemaRule rule)? only}) async* {
-    final package = await usable();
-    final granted = await store.consents();
-    final now = _now();
-    final failures = <CinemaFailure>[];
-    final active = <CinemaRule>[];
-    for (final rule in package.rules) {
-      if (granted[cinemaRuleSubject(rule)] != rule.host || (only != null && !only(rule))) continue;
-      final until = _pausedUntil[rule.id];
-      if (until != null && now.isBefore(until)) {
-        failures.add(CinemaFailure(ruleId: rule.id, name: rule.name, message: '${rule.name}连续没连上，${formatCampusClock(until)}前先不搜', kind: _lastFailure[rule.id] ?? CinemaFailureKind.broken, paused: true));
-      } else {
-        active.add(rule);
-      }
+  // 首条带片名的结果与全部结束都立即推快照；中间各源紧挨着返回时按约两帧（32ms）合并一次，避免十几个源连珠炮回来时列表一秒重排十几次。
+  Stream<CinemaSearchResult> _search(String keyword, {Future<void>? cancel, bool fresh = false, bool Function(CinemaRule rule)? only}) {
+    late final StreamController<CinemaSearchResult> out;
+    Timer? coalesceTimer;
+    StreamSubscription<_Arrival>? subscription;
+    Pool? activePool;
+
+    Future<void> cleanup() async {
+      coalesceTimer?.cancel();
+      coalesceTimer = null;
+      await subscription?.cancel();
+      subscription = null;
+      final pool = activePool;
+      activePool = null;
+      if (pool != null) await pool.close();
     }
-    final titles = <String, CinemaTitle>{};
-    var pending = active.length;
-    CinemaSearchResult snapshot() => CinemaSearchResult(titles: [...titles.values], failures: [...failures], pending: pending);
-    campusLog('[Cinema] action=search rules=${package.version} sources=${active.length} paused=${failures.length} fresh=$fresh');
-    yield snapshot();
-    if (active.isEmpty) return;
-    // 开发者模式的诊断（11-21 Codex 总交接第 8 节）：每个源排队多久、从发出搜索到回来多久、结果分类，整轮的首条结果与全部结束；不记片名。
-    final watch = Stopwatch()..start();
-    int? firstMs;
-    final pool = Pool(searchConcurrency);
-    final arrivals = StreamController<_Arrival>();
-    for (final rule in active) {
-      final queued = watch.elapsed;
-      unawaited(pool.withResource(() => _searchOne(package, rule, keyword, cancel, fresh: fresh, waited: watch.elapsed - queued, started: watch)).then(arrivals.add));
-    }
-    var carriedEpisodes = 0;
-    await for (final arrival in arrivals.stream.take(active.length)) {
-      final rule = arrival.rule, hits = arrival.hits, failure = arrival.failure;
-      pending--;
-      if (hits != null) {
-        _strikes.remove(rule.id);
-        _failedAt.remove(rule.id);
-        if (hits.isNotEmpty) firstMs ??= watch.elapsedMilliseconds;
-        for (final hit in hits) {
-          // 搜索回复自带的剧集挂在这条片源上（见 CinemaSourceRef.carried），点开不再请求详情；一次搜索最多带 carriedEpisodeLimit 集，超出的点开再取。
-          // 取到的时刻用这份结果真正取到的时候（最近的搜索结果里拿的就是当时），地址可能带签名、按它算有效期。
-          final roads = hit.roads;
-          final episodes = roads == null ? 0 : roads.fold(0, (sum, road) => sum + road.episodes.length);
-          final carry = episodes > 0 && carriedEpisodes + episodes <= carriedEpisodeLimit;
-          if (carry) carriedEpisodes += episodes;
-          final key = cinemaTitleKey(hit.name, hit.year, category: hit.category);
-          final title = titles.putIfAbsent(key, () => CinemaTitle(key: key, name: hit.name, year: hit.year, cover: hit.cover, remarks: hit.remarks, category: hit.category));
-          title.addCover(hit.cover);
-          title.addSource(CinemaSourceRef(ruleId: hit.ruleId, source: hit.source, name: hit.name, remarks: hit.remarks, carried: carry ? (arrival.fetchedAt!, roads!) : null));
-        }
-      }
-      if (failure != null) {
-        // 页面按原因分组只写源名，具体原因（HTTP 状态、人机验证、超时、看不懂回复）记在这里；不带搜的片名。
-        campusLog('[Cinema] action=search_source rule=${rule.id} failed=${failure.message}');
-        failures.add(failure);
-        _failedAt[rule.id] = _now();
-        _lastFailure[rule.id] = failure.kind;
-        final strikes = (_strikes[rule.id] ?? 0) + 1;
-        _strikes[rule.id] = strikes;
-        if (strikes >= pauseAfter) {
-          _strikes.remove(rule.id);
-          _pausedUntil[rule.id] = _now().add(pauseFor);
-          campusLog('[Cinema] action=pause rule=${rule.id}');
-        }
-      }
-      yield snapshot();
-    }
-    await arrivals.close();
-    await pool.close();
-    campusLog('[Cinema] action=search titles=${titles.length} failures=${failures.length} firstMs=${firstMs ?? '-'} totalMs=${watch.elapsedMilliseconds}');
+
+    out = StreamController<CinemaSearchResult>(
+      onCancel: cleanup,
+      onListen: () {
+        unawaited(() async {
+          try {
+            final package = await usable();
+            final granted = await store.consents();
+            if (out.isClosed) return;
+            final now = _now();
+            final failures = <CinemaFailure>[];
+            final active = <CinemaRule>[];
+            for (final rule in package.rules) {
+              if (granted[cinemaRuleSubject(rule)] != rule.host || (only != null && !only(rule))) continue;
+              final until = _pausedUntil[rule.id];
+              if (until != null && now.isBefore(until)) {
+                failures.add(CinemaFailure(ruleId: rule.id, name: rule.name, message: '${rule.name}连续没连上，${formatCampusClock(until)}前先不搜', kind: _lastFailure[rule.id] ?? CinemaFailureKind.broken, paused: true));
+              } else {
+                active.add(rule);
+              }
+            }
+            final titles = <String, CinemaTitle>{};
+            var pending = active.length;
+            CinemaSearchResult snapshot() => CinemaSearchResult(titles: [...titles.values], failures: [...failures], pending: pending);
+            campusLog('[Cinema] action=search rules=${package.version} sources=${active.length} paused=${failures.length} fresh=$fresh');
+            if (!out.isClosed) out.add(snapshot());
+            if (active.isEmpty) {
+              if (!out.isClosed) await out.close();
+              return;
+            }
+            // 开发者模式的诊断（11-21 Codex 总交接第 8 节）：每个源排队多久、从发出搜索到回来多久、结果分类，整轮的首条结果与全部结束；不记片名。
+            final watch = Stopwatch()..start();
+            int? firstMs;
+            final pool = activePool = Pool(searchConcurrency);
+            final arrivals = StreamController<_Arrival>();
+            for (final rule in active) {
+              final queued = watch.elapsed;
+              unawaited(
+                pool
+                    .withResource(() => _searchOne(package, rule, keyword, cancel, fresh: fresh, waited: watch.elapsed - queued, started: watch))
+                    .then((arrival) {
+                      if (!arrivals.isClosed) arrivals.add(arrival);
+                    }),
+              );
+            }
+            var carriedEpisodes = 0;
+            var emittedFirstHits = false;
+            var lastEmitMs = 0;
+            var dirty = false;
+            const coalesceWindowMs = 32;
+
+            void emitNow() {
+              coalesceTimer?.cancel();
+              coalesceTimer = null;
+              dirty = false;
+              lastEmitMs = watch.elapsedMilliseconds;
+              if (!out.isClosed) out.add(snapshot());
+            }
+
+            final done = Completer<void>();
+            subscription = arrivals.stream.take(active.length).listen(
+              (arrival) {
+                final rule = arrival.rule, hits = arrival.hits, failure = arrival.failure;
+                pending--;
+                if (hits != null) {
+                  _strikes.remove(rule.id);
+                  _failedAt.remove(rule.id);
+                  if (hits.isNotEmpty) firstMs ??= watch.elapsedMilliseconds;
+                  for (final hit in hits) {
+                    // 搜索回复自带的剧集挂在这条片源上（见 CinemaSourceRef.carried），点开不再请求详情；一次搜索最多带 carriedEpisodeLimit 集，超出的点开再取。
+                    // 取到的时刻用这份结果真正取到的时候（最近的搜索结果里拿的就是当时），地址可能带签名、按它算有效期。
+                    final roads = hit.roads;
+                    final episodes = roads == null ? 0 : roads.fold(0, (sum, road) => sum + road.episodes.length);
+                    final carry = episodes > 0 && carriedEpisodes + episodes <= carriedEpisodeLimit;
+                    if (carry) carriedEpisodes += episodes;
+                    final key = cinemaTitleKey(hit.name, hit.year, category: hit.category);
+                    final title = titles.putIfAbsent(key, () => CinemaTitle(key: key, name: hit.name, year: hit.year, cover: hit.cover, remarks: hit.remarks, category: hit.category));
+                    title.addCover(hit.cover);
+                    title.addSource(CinemaSourceRef(ruleId: hit.ruleId, source: hit.source, name: hit.name, remarks: hit.remarks, carried: carry ? (arrival.fetchedAt!, roads!) : null));
+                  }
+                }
+                if (failure != null) {
+                  // 页面按原因分组只写源名，具体原因（HTTP 状态、人机验证、超时、看不懂回复）记在这里；不带搜的片名。
+                  campusLog('[Cinema] action=search_source rule=${rule.id} failed=${failure.message}');
+                  failures.add(failure);
+                  _failedAt[rule.id] = _now();
+                  _lastFailure[rule.id] = failure.kind;
+                  final strikes = (_strikes[rule.id] ?? 0) + 1;
+                  _strikes[rule.id] = strikes;
+                  if (strikes >= pauseAfter) {
+                    _strikes.remove(rule.id);
+                    _pausedUntil[rule.id] = _now().add(pauseFor);
+                    campusLog('[Cinema] action=pause rule=${rule.id}');
+                  }
+                }
+                dirty = true;
+                if (pending == 0) {
+                  emitNow();
+                  return;
+                }
+                if (!emittedFirstHits && titles.isNotEmpty) {
+                  emittedFirstHits = true;
+                  emitNow();
+                  return;
+                }
+                final elapsed = watch.elapsedMilliseconds - lastEmitMs;
+                if (elapsed >= coalesceWindowMs) {
+                  emitNow();
+                } else {
+                  coalesceTimer ??= Timer(Duration(milliseconds: coalesceWindowMs - elapsed), () {
+                    coalesceTimer = null;
+                    if (dirty && !out.isClosed) emitNow();
+                  });
+                }
+              },
+              onDone: () {
+                if (!done.isCompleted) done.complete();
+              },
+              onError: (Object error, StackTrace stack) {
+                if (!out.isClosed) out.addError(error, stack);
+                if (!done.isCompleted) done.complete();
+              },
+            );
+            await done.future;
+            coalesceTimer?.cancel();
+            coalesceTimer = null;
+            if (dirty && !out.isClosed) emitNow();
+            subscription = null;
+            await arrivals.close();
+            activePool = null;
+            await pool.close();
+            campusLog('[Cinema] action=search titles=${titles.length} failures=${failures.length} firstMs=${firstMs ?? '-'} totalMs=${watch.elapsedMilliseconds}');
+            if (!out.isClosed) await out.close();
+          } catch (error, stack) {
+            coalesceTimer?.cancel();
+            coalesceTimer = null;
+            if (!out.isClosed) {
+              out.addError(error, stack);
+              await out.close();
+            }
+          }
+        }());
+      },
+    );
+
+    return out.stream;
   }
 
   // 一个源搜一次：成功给结果，失败给原因，被取消（新的一次搜索顶掉或离开了页面）两个都为空、不算这个源失败。不抛错。

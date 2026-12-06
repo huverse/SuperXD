@@ -470,25 +470,24 @@ Future<bool> showChallengeKeypad(BuildContext context, {required String title, r
     return CampusSheetPanel(child: Padding(padding: const EdgeInsets.all(20), child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Text(title, style: Theme.of(context).textTheme.titleLarge),
       const SizedBox(height: 4),
-      Text(hint, style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
-      const SizedBox(height: 16),
-      Text(entered.isEmpty ? ' ' : entered, textAlign: TextAlign.center, style: TextStyle(fontSize: 36, fontWeight: FontWeight.w600, color: palette.onSurface, fontFeatures: const [FontFeature.tabularFigures()])),
-      SizedBox(height: 24, child: Center(child: Text(message ?? '', style: TextStyle(fontSize: 14, color: palette.danger)))),
-      const SizedBox(height: 8),
-      GridView.count(
-        crossAxisCount: 3,
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
-        mainAxisSpacing: 8,
-        crossAxisSpacing: 8,
-        childAspectRatio: 2.2,
-        children: [
-          for (final digit in ['1', '2', '3', '4', '5', '6', '7', '8', '9']) key(digit, entered.length < 8 ? () => setState(() => entered += digit) : null),
-          key('退格', entered.isEmpty ? null : () => setState(() => entered = entered.substring(0, entered.length - 1)), icon: CampusIcons.backspace),
-          key('0', entered.length < 8 && entered.isNotEmpty ? () => setState(() => entered += '0') : null),
-          key('确认', entered.isEmpty ? null : () => unawaited(confirm()), icon: CampusIcons.check),
-        ],
-      ),
+      Flexible(child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Text(hint, style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
+        const SizedBox(height: 16),
+        Text(entered.isEmpty ? ' ' : entered, textAlign: TextAlign.center, style: TextStyle(fontSize: 36, fontWeight: FontWeight.w600, color: palette.onSurface, fontFeatures: const [FontFeature.tabularFigures()])),
+        SizedBox(height: 24, child: Center(child: Text(message ?? '', style: TextStyle(fontSize: 14, color: palette.danger)))),
+        const SizedBox(height: 8),
+        GridView(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, mainAxisExtent: 56, mainAxisSpacing: 8, crossAxisSpacing: 8),
+          children: [
+            for (final digit in ['1', '2', '3', '4', '5', '6', '7', '8', '9']) key(digit, entered.length < 8 ? () => setState(() => entered += digit) : null),
+            key('退格', entered.isEmpty ? null : () => setState(() => entered = entered.substring(0, entered.length - 1)), icon: CampusIcons.backspace),
+            key('0', entered.length < 8 && entered.isNotEmpty ? () => setState(() => entered += '0') : null),
+            key('确认', entered.isEmpty ? null : () => unawaited(confirm()), icon: CampusIcons.check),
+          ],
+        ),
+      ]))),
     ])));
   }));
   return opened ?? false;

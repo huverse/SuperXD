@@ -71,6 +71,17 @@ class _TodayDateTransitionState extends State<TodayDateTransition>
   bool _paused = false;
   bool _resetAtRest = false;
   double? _boundaryReturn;
+  VoidCallback? _interactionHold;
+
+  void _syncInteractionHold() {
+    final busy = _dragging || _to != null || _boundaryReturn != null;
+    if (busy) {
+      _interactionHold ??= campusInteractionActive.acquire();
+    } else if (_interactionHold case final release?) {
+      _interactionHold = null;
+      release();
+    }
+  }
 
   bool get _motion => !_paused && CampusMotion.allowed(context);
   String _adjacent(String date, int step) =>
@@ -92,6 +103,7 @@ class _TodayDateTransitionState extends State<TodayDateTransition>
     }
     if (_to == null) {
       if (_boundaryReturn != null) setState(() { _boundaryReturn = null; _boundaryOffset = 0; });
+      _syncInteractionHold();
       return;
     }
     final forward = status == AnimationStatus.completed;
@@ -109,6 +121,7 @@ class _TodayDateTransitionState extends State<TodayDateTransition>
         _resetAtRest = false;
       }
     });
+    _syncInteractionHold();
     final pending = _pending;
     _pending = null;
     if (pending != null && pending != _from) _request(pending);
@@ -122,6 +135,7 @@ class _TodayDateTransitionState extends State<TodayDateTransition>
       _candidate = widget.frameBuilder(date);
       _boundaryOffset = 0;
     });
+    _syncInteractionHold();
   }
 
   void _animateTo(double goal) {
@@ -180,6 +194,7 @@ class _TodayDateTransitionState extends State<TodayDateTransition>
     _rawDistance = 0;
     _gestureStart = _progress.value;
     _dragging = true;
+    _syncInteractionHold();
     if (_to == null || _returning) _progress.stop();
   }
 
@@ -255,6 +270,7 @@ class _TodayDateTransitionState extends State<TodayDateTransition>
       // 外部date是已提交值；反向打断完成动画又取消，应恢复已提交的目标页。
       _animateTo(widget.date == _from ? 0 : 1);
     }
+    _syncInteractionHold();
   }
 
   void _resetToCommitted() {
@@ -270,6 +286,7 @@ class _TodayDateTransitionState extends State<TodayDateTransition>
     _boundaryReturn = null;
     _returning = false;
     _progress.value = 0;
+    _syncInteractionHold();
   }
 
   @override
@@ -315,6 +332,8 @@ class _TodayDateTransitionState extends State<TodayDateTransition>
 
   @override
   void dispose() {
+    _interactionHold?.call();
+    _interactionHold = null;
     WidgetsBinding.instance.removeObserver(this);
     _progress.removeStatusListener(_settled);
     _progress.dispose();
@@ -348,7 +367,7 @@ class _TodayDateTransitionState extends State<TodayDateTransition>
                   : _outOpacity,
               child: AnimatedBuilder(
                 animation: _progress,
-                child: header ? frame.header : frame.body,
+                child: RepaintBoundary(child: header ? frame.header : frame.body),
                 builder: (context, child) => Transform.translate(
                   key: ValueKey(
                     'today-${header ? 'date-offset' : 'offset'}-$date',

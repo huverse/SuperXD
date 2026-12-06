@@ -119,6 +119,8 @@ class _ZhuliPageState extends State<ZhuliPage> {
   Future<bool> _consent() async {
     if (await widget.runtime.store.consent(ZhuliService.serviceId, ZhuliService.consentVersion)) return true;
     if (!mounted) return false;
+    await waitForCampusRouteSettle(context);
+    if (!mounted) return false;
     final agreed = await showCampusConfirm(
       context,
       title: '使用住理生活',

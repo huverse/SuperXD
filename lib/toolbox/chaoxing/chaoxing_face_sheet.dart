@@ -120,13 +120,13 @@ class _ChaoxingFaceSheetState extends State<_ChaoxingFaceSheet> {
     final images = _images;
     final full = (images?.length ?? 0) >= ChaoxingStore.faceImageLimit;
     return CampusSheetPanel(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(24, 12, 12, 20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 12, 12, 4),
+            child: Row(
               children: [
                 Expanded(
                   child: Text(
@@ -137,8 +137,10 @@ class _ChaoxingFaceSheetState extends State<_ChaoxingFaceSheet> {
                 IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
               ],
             ),
-            Padding(
-              padding: const EdgeInsets.only(right: 12),
+          ),
+          Flexible(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -188,8 +190,8 @@ class _ChaoxingFaceSheetState extends State<_ChaoxingFaceSheet> {
                 ],
               ),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

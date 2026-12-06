@@ -35,7 +35,7 @@ class StardustLook extends RewardLook {
     final lift = Offset(0, (1 - Curves.easeOutCubic.transform(scene.enter)) * 30);
     final palette = scene.palette;
     return [
-      Positioned.fill(child: IgnorePointer(child: CustomPaint(painter: RewardDustStage(scene: scene, since: since, opacity: opacity, glow: 1 + charge * .4)))),
+      Positioned.fill(child: IgnorePointer(child: RepaintBoundary(child: CustomPaint(painter: RewardDustStage(scene: scene, since: since, opacity: opacity, glow: 1 + charge * .4))))),
       if (scene.envelope && t < .2) ...[
         Positioned(
           left: 24,
@@ -59,7 +59,7 @@ class StardustLook extends RewardLook {
         Positioned.fromRect(rect: Rect.fromCenter(center: scene.center + lift, width: radius * 2, height: radius * 1.6), child: scene.seal(const SizedBox.expand())),
       ],
       RewardDust.card(scene, since, opacity),
-      Positioned.fill(child: IgnorePointer(child: CustomPaint(painter: _DustField(scene: scene, radius: radius, charge: charge, since: since, opacity: opacity, lift: lift)))),
+      Positioned.fill(child: IgnorePointer(child: RepaintBoundary(child: CustomPaint(painter: _DustField(scene: scene, radius: radius, charge: charge, since: since, opacity: opacity, lift: lift))))),
     ];
   }
 }
@@ -180,12 +180,20 @@ abstract final class RewardDust {
       pearl(canvas, particles, scene.center, heat: 1, scale: 1 + since * 1.5, opacity: opacity * fade * fade, time: time, palette: palette);
     }
     for (final (index, mote) in motes.indexed) {
-      final color = palette.dust[index % palette.dust.length];
-      final target = mote.target(card, time, since);
       final start = (mote.edge ? .04 : .12) + .2 * mote.delay;
       final duration = mote.edge ? .55 : .7;
+      // 描边的星尘在卡边亮一会儿再随卡面长全隐去；卡里的落定后隐进卡面；卡外的留下来，慢慢淡到浮尘的程度。
+      final settle = rewardSpan(since, start + duration + (mote.edge ? .15 : 0), start + duration + .45);
+      final keep = mote.linger ? 1 - .6 * settle : 1 - settle;
+      if (keep <= .004) continue;
       double flightAt(double moment) => scene.envelope ? Curves.easeInOutCubic.transform(rewardSpan(moment, start, start + duration)) : 1.0;
+      final flight = flightAt(since);
+      final alpha = ((.6 + .4 * math.sin(math.pi * math.min(1, flight * 1.2))) * keep * opacity * (mote.linger ? mote.glow(time) : 1) * (mote.edge ? 1.15 : 1)).clamp(0.0, 1.0);
+      if (alpha <= .004) continue;
+      final color = palette.dust[index % palette.dust.length];
+      final target = mote.target(card, time, since);
       Offset at(double progress, double lag) {
+        if (progress >= 1) return target;
         final from = origin(mote, lag) - scene.center;
         if (progress <= 0) return scene.center + from;
         final along = Offset.lerp(from, target - scene.center, progress)!;
@@ -194,20 +202,16 @@ abstract final class RewardDust {
         // 路上顺着旋度噪声场走一点弯（一缕缕的气流），落定时归零。
         return scene.center + turned + rewardCurl(turned.dx / 90 + time * .2, turned.dy / 90 - time * .15) * 16 * math.sin(progress * math.pi);
       }
-      final flight = flightAt(since);
       final point = at(flight, 0);
-      final heading = point - at(flightAt(since - .03), .03);
-      // 描边的星尘在卡边亮一会儿再随卡面长全隐去；卡里的落定后隐进卡面；卡外的留下来，慢慢淡到浮尘的程度。
-      final settle = rewardSpan(since, start + duration + (mote.edge ? .15 : 0), start + duration + .45);
-      final keep = mote.linger ? 1 - .6 * settle : 1 - settle;
-      final alpha = ((.6 + .4 * math.sin(math.pi * math.min(1, flight * 1.2))) * keep * opacity * (mote.linger ? mote.glow(time) : 1) * (mote.edge ? 1.15 : 1)).clamp(0.0, 1.0);
-      if (alpha <= .004) continue;
       final trail = (1 - flight) * (1 - flight);
-      if (heading.distance > 2.5 && trail > .08 && mote.grain < .35) {
-        particles.add(RewardSprites.streak, point, math.min(30, 6 + heading.distance * 1.6) * (.4 + .6 * trail), color.withValues(alpha: alpha * .55 * (.3 + .7 * trail)), rotation: heading.direction);
-      } else {
-        particles.add(RewardSprites.dot, point, mote.size * (1 + .45 * (1 - flight)) * (mote.edge ? 1.2 : 1), color.withValues(alpha: alpha));
+      if (trail > .08 && mote.grain < .35) {
+        final heading = point - at(flightAt(since - .03), .03);
+        if (heading.distance > 2.5) {
+          particles.add(RewardSprites.streak, point, math.min(30, 6 + heading.distance * 1.6) * (.4 + .6 * trail), color.withValues(alpha: alpha * .55 * (.3 + .7 * trail)), rotation: heading.direction);
+          continue;
+        }
       }
+      particles.add(RewardSprites.dot, point, mote.size * (1 + .45 * (1 - flight)) * (mote.edge ? 1.2 : 1), color.withValues(alpha: alpha));
     }
   }
 }

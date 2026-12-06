@@ -102,36 +102,61 @@ class _ChaoxingLocationSheetState extends State<_ChaoxingLocationSheet> {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final saved = widget.controller.locations;
+    final addButton = Align(
+      alignment: AlignmentDirectional.centerStart,
+      child: OutlinedButton.icon(
+        onPressed: _working || saved.length >= ChaoxingStore.locationLimit ? null : _add,
+        icon: const CampusIcon(CampusIcons.addPlace),
+        label: Text(saved.length >= ChaoxingStore.locationLimit ? '最多 ${ChaoxingStore.locationLimit} 个收藏' : '在地图上添加'),
+      ),
+    );
     return CampusSheetPanel(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(24, 12, 12, 20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 12, 12, 4),
+            child: Row(
               children: [
                 Expanded(child: Text('收藏的位置', style: Theme.of(context).textTheme.titleLarge)),
                 IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
               ],
             ),
-            Padding(
-              padding: const EdgeInsets.only(right: 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (saved.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      child: Text(
-                        '还没有收藏位置',
-                        style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant),
-                      ),
-                    )
-                  else
-                    // 同课程管理卡片：整卡点按改名，删除收进右上⋯（警示色并确认）。
-                    for (final item in saved)
-                      CampusSurface(
+          ),
+          Flexible(
+            child: saved.isEmpty
+                ? SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          child: Text(
+                            '还没有收藏位置',
+                            style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant),
+                          ),
+                        ),
+                        if (chaoxingMapAvailable) ...[
+                          const SizedBox(height: 4),
+                          addButton,
+                        ],
+                      ],
+                    ),
+                  )
+                : ListView.builder(
+                    shrinkWrap: true,
+                    padding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
+                    itemCount: saved.length + (chaoxingMapAvailable ? 1 : 0),
+                    itemBuilder: (context, index) {
+                      if (index == saved.length) {
+                        return Padding(padding: const EdgeInsets.only(top: 4), child: addButton);
+                      }
+                      final item = saved[index];
+                      // 同课程管理卡片：整卡点按改名，删除收进右上⋯（警示色并确认）。
+                      return CampusSurface(
                         key: ValueKey(item.id),
                         margin: const EdgeInsets.only(bottom: 8),
                         padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
@@ -163,23 +188,11 @@ class _ChaoxingLocationSheetState extends State<_ChaoxingLocationSheet> {
                             ),
                           ],
                         ),
-                      ),
-                  if (chaoxingMapAvailable) ...[
-                    const SizedBox(height: 4),
-                    Align(
-                      alignment: AlignmentDirectional.centerStart,
-                      child: OutlinedButton.icon(
-                        onPressed: _working || saved.length >= ChaoxingStore.locationLimit ? null : _add,
-                        icon: const CampusIcon(CampusIcons.addPlace),
-                        label: Text(saved.length >= ChaoxingStore.locationLimit ? '最多 ${ChaoxingStore.locationLimit} 个收藏' : '在地图上添加'),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ],
-        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
       ),
     );
   }

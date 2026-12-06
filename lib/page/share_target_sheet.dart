@@ -102,75 +102,92 @@ class _ShareSheetState extends State<_ShareSheet> {
     if (mounted) setState(() => _sending = false);
   }
 
+  Widget _friendTile(SocialFriend friend, CampusPalette colors) {
+    if (!_started) {
+      return CheckboxListTile(
+        contentPadding: EdgeInsets.zero,
+        controlAffinity: ListTileControlAffinity.leading,
+        title: Text(friend.displayName),
+        value: _selected.contains(friend.deviceId),
+        onChanged: (value) => setState(() => value == true ? _selected.add(friend.deviceId) : _selected.remove(friend.deviceId)),
+      );
+    }
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(friend.displayName),
+      subtitle: switch (_results[friend.deviceId]) {
+        null => null,
+        '' => null,
+        final code => Text(socialErrorText(code), style: TextStyle(fontSize: 14, color: colors.danger)),
+      },
+      trailing: switch (_results[friend.deviceId]) {
+        null => const SizedBox(width: 24, height: 24, child: CampusLoader(size: 24)),
+        '' => Row(mainAxisSize: MainAxisSize.min, children: [
+          CampusIcon(CampusIcons.success, color: colors.onSurfaceVariant),
+          const SizedBox(width: 4),
+          Text('已发送', style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)),
+        ]),
+        _ => CampusIcon(CampusIcons.warning, color: colors.danger),
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = CampusPalette.of(context);
     final failed = [for (final entry in _results.entries) if (entry.value != null && entry.value!.isNotEmpty) entry.key];
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .75),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(24, 12, 12, 20),
-        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          Row(children: [
-            Expanded(child: Text('分享给好友', style: Theme.of(context).textTheme.titleLarge)),
-            IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
-          ]),
-          Padding(
-            padding: const EdgeInsets.only(right: 12, bottom: 8),
-            child: Text(shareCardSummary(widget.card), maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)),
-          ),
-          if (widget.nearby case final nearby? when !_started) Padding(
+    final visibleFriends = _started ? [for (final friend in _friends) if (_results.containsKey(friend.deviceId)) friend] : _friends;
+    final header = Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Text(shareCardSummary(widget.card), maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)),
+      ),
+      if (widget.nearby case final nearby? when !_started) ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: const CampusIcon(CampusIcons.nearby),
+        title: const Text('面对面发送'),
+        subtitle: Text('两人都打开面对面，经蓝牙发送', style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)),
+        trailing: const CampusIcon(CampusIcons.next),
+        onTap: () {
+          Navigator.pop(context);
+          nearby();
+        },
+      ),
+    ]);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 12, 12, 20),
+      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          Expanded(child: Text('分享给好友', style: Theme.of(context).textTheme.titleLarge)),
+          IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
+        ]),
+        if (widget.notice case final notice?)
+          Flexible(child: SingleChildScrollView(
             padding: const EdgeInsets.only(right: 12),
-            child: ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const CampusIcon(CampusIcons.nearby),
-              title: const Text('面对面发送'),
-              subtitle: Text('两人都打开面对面，经蓝牙发送', style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)),
-              trailing: const CampusIcon(CampusIcons.next),
-              onTap: () {
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              header,
+              Padding(padding: const EdgeInsets.only(top: 8), child: Text(notice.title, style: Theme.of(context).textTheme.titleMedium)),
+              if (notice.message != null) Padding(padding: const EdgeInsets.only(top: 4), child: Text(notice.message!, style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant))),
+              if (notice.action != null && notice.open != null) Padding(padding: const EdgeInsets.only(top: 12), child: FilledButton(onPressed: () {
                 Navigator.pop(context);
-                nearby();
-              },
-            ),
-          ),
-          if (widget.notice case final notice?) ...[
-            Padding(padding: const EdgeInsets.only(right: 12, top: 8), child: Text(notice.title, style: Theme.of(context).textTheme.titleMedium)),
-            if (notice.message != null) Padding(padding: const EdgeInsets.only(right: 12, top: 4), child: Text(notice.message!, style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant))),
-            if (notice.action != null && notice.open != null) Padding(padding: const EdgeInsets.only(right: 12, top: 12), child: FilledButton(onPressed: () {
-              Navigator.pop(context);
-              notice.open!();
-            }, child: Text(notice.action!))),
-          ] else ...[
-          Flexible(child: ListView(shrinkWrap: true, padding: const EdgeInsets.only(right: 12), children: [
-            for (final friend in _friends)
-              if (!_started)
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  controlAffinity: ListTileControlAffinity.leading,
-                  title: Text(friend.displayName),
-                  value: _selected.contains(friend.deviceId),
-                  onChanged: (value) => setState(() => value == true ? _selected.add(friend.deviceId) : _selected.remove(friend.deviceId)),
-                )
-              else if (_results.containsKey(friend.deviceId))
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(friend.displayName),
-                  subtitle: switch (_results[friend.deviceId]) {
-                    null => null,
-                    '' => null,
-                    final code => Text(socialErrorText(code), style: TextStyle(fontSize: 14, color: colors.danger)),
-                  },
-                  trailing: switch (_results[friend.deviceId]) {
-                    null => const SizedBox(width: 24, height: 24, child: CampusLoader(size: 24)),
-                    '' => Row(mainAxisSize: MainAxisSize.min, children: [
-                      CampusIcon(CampusIcons.success, color: colors.onSurfaceVariant),
-                      const SizedBox(width: 4),
-                      Text('已发送', style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)),
-                    ]),
-                    _ => CampusIcon(CampusIcons.warning, color: colors.danger),
-                  },
+                notice.open!();
+              }, child: Text(notice.action!))),
+            ]),
+          ))
+        else ...[
+          Flexible(child: CustomScrollView(
+            shrinkWrap: true,
+            slivers: [
+              SliverPadding(padding: const EdgeInsets.only(right: 12), sliver: SliverToBoxAdapter(child: header)),
+              SliverPadding(
+                padding: const EdgeInsets.only(right: 12),
+                sliver: SliverList.builder(
+                  itemCount: visibleFriends.length,
+                  itemBuilder: (context, index) => _friendTile(visibleFriends[index], colors),
                 ),
-          ])),
+              ),
+            ],
+          )),
           const SizedBox(height: 12),
           Padding(
             padding: const EdgeInsets.only(right: 12),
@@ -187,9 +204,8 @@ class _ShareSheetState extends State<_ShareSheet> {
                         ? FilledButton.icon(style: campusProminent, onPressed: () => _send(failed), icon: const CampusIcon(CampusIcons.sync), label: Text('重发失败的 ${failed.length} 条'))
                         : FilledButton.icon(style: campusProminent, onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.check), label: const Text('完成')),
           ),
-          ],
-        ]),
-      ),
+        ],
+      ]),
     );
   }
 }

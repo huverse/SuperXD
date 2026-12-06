@@ -277,30 +277,35 @@ class _LogicGridPageState extends State<LogicGridPage> with TickerProviderStateM
         excludeSemantics: true,
         child: CampusGlassChip(label: group.label(option), selected: selected, onSelected: (_) => onTap()),
       );
-      return CampusSheetPanel(child: SingleChildScrollView(
+      return CampusSheetPanel(child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 12, 8, 20),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
           Row(children: [
             Expanded(child: DotSeparatedText('${logicGridPeople[person]} · ${group.pool.name}', style: Theme.of(context).textTheme.titleLarge)),
             IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
           ]),
           const SizedBox(height: 8),
-          Text('是', style: caption),
-          const SizedBox(height: 8),
-          Padding(padding: const EdgeInsets.only(right: 12), child: Wrap(spacing: 8, runSpacing: 8, children: [
-            for (var option = 0; option < _puzzle.people; option++)
-              chip('是', option, value == option, () => Navigator.pop(context, value == option ? -1 : option)),
-          ])),
-          const SizedBox(height: 16),
-          Text('不是', style: caption),
-          const SizedBox(height: 8),
-          Padding(padding: const EdgeInsets.only(right: 12), child: Wrap(spacing: 8, runSpacing: 8, children: [
-            for (var option = 0; option < _puzzle.people; option++)
-              chip('不是', option, excluded >> option & 1 == 1, () {
-                _exclude(category, person, option);
-                setSheet(() {});
-              }),
-          ])),
+          Flexible(child: SingleChildScrollView(
+            padding: const EdgeInsets.only(right: 12),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+              Text('是', style: caption),
+              const SizedBox(height: 8),
+              Wrap(spacing: 8, runSpacing: 8, children: [
+                for (var option = 0; option < _puzzle.people; option++)
+                  chip('是', option, value == option, () => Navigator.pop(context, value == option ? -1 : option)),
+              ]),
+              const SizedBox(height: 16),
+              Text('不是', style: caption),
+              const SizedBox(height: 8),
+              Wrap(spacing: 8, runSpacing: 8, children: [
+                for (var option = 0; option < _puzzle.people; option++)
+                  chip('不是', option, excluded >> option & 1 == 1, () {
+                    _exclude(category, person, option);
+                    setSheet(() {});
+                  }),
+              ]),
+            ]),
+          )),
         ]),
       ));
     }));

@@ -261,63 +261,60 @@ class _ConsentSheetState extends State<_ConsentSheet> {
     );
     return PopScope(
       canPop: !_busy,
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .85),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(24, 12, 12, 20),
-          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            Row(children: [
-              Expanded(child: Semantics(header: true, child: Text('授权说明', style: Theme.of(context).textTheme.titleLarge))),
-              IconButton(tooltip: '关闭', onPressed: _busy ? null : () => Navigator.pop(context, false), icon: const CampusIcon(CampusIcons.close)),
-            ]),
-            Flexible(child: ListView(shrinkWrap: true, padding: const EdgeInsets.only(right: 12), children: [
-              Text(next?.name ?? manifest?.name ?? notice.id, style: Theme.of(context).textTheme.titleMedium),
-              const SizedBox(height: CampusGap.tight),
-              if (version != null) DotSeparatedText('${next?.systemName ?? manifest?.systemName ?? ''} · 版本 $version', style: secondary),
-              const SizedBox(height: CampusGap.hairline),
-              // 本机插件同样写维护者（12-04 审查 R3：签名与本机插件都要告诉用户由谁维护），下面再写未审核。
-              if (notice.reviewed)
-                DotSeparatedText(eduMaintainedLine(notice.maintainers), style: secondary)
-              else ...[
-                if (notice.maintainers.isNotEmpty) BalancedText('${notice.maintainers.join('、')}维护', style: secondary),
-                const EduAttention('本机安装，未审核'),
-              ],
-              const SizedBox(height: CampusGap.medium),
-              if (update && !_firstUse && added.isNotEmpty) ...[
-                Text('新版本要$added。', style: body),
-                if (widget.optional && manifest != null) Text('不同意就继续用 ${manifest.version}。', style: body),
-              ] else
-                BalancedText('登录时，学号和密码会交给这个插件，由它发到下面的地址。', style: body),
-              const SizedBox(height: CampusGap.medium),
-              Text('能连的地址', style: secondary),
-              for (final address in addresses) item(CampusIcons.web, _originLabel(address.$1), [
-                if (address.$1 == r'$school' && widget.school != null) widget.school!.origin,
-                _pathLabel(address.$2),
-              ], isNew: !_firstUse && notice.added.addresses.contains(address)),
-              if (cookies.isNotEmpty) ...[
-                const SizedBox(height: CampusGap.small),
-                Text('能读的 cookie', style: secondary),
-                for (final cookie in cookies) item(CampusIcons.key, cookie, const [], isNew: !_firstUse && notice.added.cookies.contains(cookie)),
-              ],
-            ])),
-            const SizedBox(height: CampusGap.medium),
-            // 进度比按钮高一截：按钮与进度互换时弹层平滑长高、缩回，不突然跳。
-            AnimatedSize(
-              duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 200),
-              curve: Curves.easeOutCubic,
-              child: Padding(
-                padding: const EdgeInsets.only(right: 12),
-                child: received != null
-                  ? EduDownloadProgress(received: received, total: next?.size ?? 0, onCancel: () => distribution!.cancel(notice.id))
-                  : FilledButton(
-                      style: campusProminent,
-                      onPressed: _busy ? null : () => unawaited(_agree()),
-                      child: CampusBusyContent(busy: _busy, label: widget.action ?? (update ? '同意并更新' : '同意并继续'), busyLabel: update ? '正在更新' : '正在保存', icon: const CampusIcon(CampusIcons.check)),
-                    ),
-              ),
-            ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(24, 12, 12, 20),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Row(children: [
+            Expanded(child: Semantics(header: true, child: Text('授权说明', style: Theme.of(context).textTheme.titleLarge))),
+            IconButton(tooltip: '关闭', onPressed: _busy ? null : () => Navigator.pop(context, false), icon: const CampusIcon(CampusIcons.close)),
           ]),
-        ),
+          Flexible(child: SingleChildScrollView(padding: const EdgeInsets.only(right: 12), child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Text(next?.name ?? manifest?.name ?? notice.id, style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: CampusGap.tight),
+            if (version != null) DotSeparatedText('${next?.systemName ?? manifest?.systemName ?? ''} · 版本 $version', style: secondary),
+            const SizedBox(height: CampusGap.hairline),
+            // 本机插件同样写维护者（12-04 审查 R3：签名与本机插件都要告诉用户由谁维护），下面再写未审核。
+            if (notice.reviewed)
+              DotSeparatedText(eduMaintainedLine(notice.maintainers), style: secondary)
+            else ...[
+              if (notice.maintainers.isNotEmpty) BalancedText('${notice.maintainers.join('、')}维护', style: secondary),
+              const EduAttention('本机安装，未审核'),
+            ],
+            const SizedBox(height: CampusGap.medium),
+            if (update && !_firstUse && added.isNotEmpty) ...[
+              Text('新版本要$added。', style: body),
+              if (widget.optional && manifest != null) Text('不同意就继续用 ${manifest.version}。', style: body),
+            ] else
+              BalancedText('登录时，学号和密码会交给这个插件，由它发到下面的地址。', style: body),
+            const SizedBox(height: CampusGap.medium),
+            Text('能连的地址', style: secondary),
+            for (final address in addresses) item(CampusIcons.web, _originLabel(address.$1), [
+              if (address.$1 == r'$school' && widget.school != null) widget.school!.origin,
+              _pathLabel(address.$2),
+            ], isNew: !_firstUse && notice.added.addresses.contains(address)),
+            if (cookies.isNotEmpty) ...[
+              const SizedBox(height: CampusGap.small),
+              Text('能读的 cookie', style: secondary),
+              for (final cookie in cookies) item(CampusIcons.key, cookie, const [], isNew: !_firstUse && notice.added.cookies.contains(cookie)),
+            ],
+          ]))),
+          const SizedBox(height: CampusGap.medium),
+          // 进度比按钮高一截：按钮与进度互换时弹层平滑长高、缩回，不突然跳。
+          AnimatedSize(
+            duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 200),
+            curve: Curves.easeOutCubic,
+            child: Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: received != null
+                ? EduDownloadProgress(received: received, total: next?.size ?? 0, onCancel: () => distribution!.cancel(notice.id))
+                : FilledButton(
+                    style: campusProminent,
+                    onPressed: _busy ? null : () => unawaited(_agree()),
+                    child: CampusBusyContent(busy: _busy, label: widget.action ?? (update ? '同意并更新' : '同意并继续'), busyLabel: update ? '正在更新' : '正在保存', icon: const CampusIcon(CampusIcons.check)),
+                  ),
+            ),
+          ),
+        ]),
       ),
     );
   });
@@ -848,18 +845,30 @@ class EduPluginLogsPage extends StatelessWidget {
         listenable: plugins.changes,
         builder: (context, _) {
           final logs = plugins.logs(id).reversed.toList();
-          return ListView(padding: campusScrollPadding(context, const EdgeInsets.all(16)), children: [
-            if (logs.isEmpty)
-              Padding(padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8), child: Text('还没有日志', style: _secondary(context)))
-            else
-              CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: SelectionArea(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                for (final log in logs) Padding(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  DotSeparatedText('${formatCampusClock(log.at, seconds: true)} · ${_levels[log.level] ?? log.level}', style: TextStyle(fontSize: CampusFontSize.secondary, color: log.level == 'warn' ? colors.attentionText : colors.onSurfaceVariant)),
-                  const SizedBox(height: CampusGap.hairline),
-                  BalancedText(log.message, style: TextStyle(fontSize: CampusFontSize.body, color: colors.onSurface)),
-                ])),
-              ]))),
-          ]);
+          return SelectionArea(child: CustomScrollView(slivers: [
+            SliverPadding(
+              padding: const EdgeInsets.all(16),
+              sliver: logs.isEmpty
+                  ? SliverToBoxAdapter(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8), child: Text('还没有日志', style: _secondary(context))))
+                  : CampusSliverCard(sliver: SliverList.builder(
+                      addRepaintBoundaries: false,
+                      itemCount: logs.length,
+                      itemBuilder: (context, index) {
+                        final log = logs[index];
+                        return CampusCardRow(
+                          first: index == 0,
+                          last: index == logs.length - 1,
+                          child: Padding(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            DotSeparatedText('${formatCampusClock(log.at, seconds: true)} · ${_levels[log.level] ?? log.level}', style: TextStyle(fontSize: CampusFontSize.secondary, color: log.level == 'warn' ? colors.attentionText : colors.onSurfaceVariant)),
+                            const SizedBox(height: CampusGap.hairline),
+                            BalancedText(log.message, style: TextStyle(fontSize: CampusFontSize.body, color: colors.onSurface)),
+                          ])),
+                        );
+                      },
+                    )),
+            ),
+            const CampusScrollTail(),
+          ]));
         },
       ))))),
     );

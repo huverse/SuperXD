@@ -601,55 +601,17 @@ List<_LegalRow> _flattenLegalSections(List<({String title, String body})> sectio
 final List<_LegalRow> _flattenedTermsRows = _flattenLegalSections(_termsSections);
 final List<_LegalRow> _flattenedPrivacyRows = _flattenLegalSections(_privacySections);
 
-class LegalPage extends StatefulWidget {
+class LegalPage extends StatelessWidget {
   const LegalPage({super.key, required this.privacy});
   final bool privacy;
-
-  @override
-  State<LegalPage> createState() => _LegalPageState();
-}
-
-class _LegalPageState extends State<LegalPage> {
-  ModalRoute<dynamic>? _route;
-  Animation<double>? _routeAnimation;
-  bool _transitionSettled = true;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final route = ModalRoute.of<dynamic>(context);
-    final animation = route?.animation;
-    if (route == _route && animation == _routeAnimation) return;
-    _routeAnimation?.removeStatusListener(_onRouteStatus);
-    _route = route;
-    _routeAnimation = animation;
-    // Navigator 推入新页第 0 帧先以 offstage=true 临时挂 kAlwaysCompleteAnimation 建树，次帧才切回真实进场动画；
-    // 非首屏根路由只要还在 offstage 或进场未完成就收紧预取，避免第 0 帧提前排版屏外长节。
-    final entering = route != null && !route.isFirst && (route.offstage || (animation != null && !animation.isCompleted));
-    _transitionSettled = !entering;
-    if (entering) animation?.addStatusListener(_onRouteStatus);
-  }
-
-  void _onRouteStatus(AnimationStatus status) {
-    final route = _route;
-    if (!_transitionSettled && route != null && !route.offstage && status == AnimationStatus.completed && mounted) {
-      setState(() => _transitionSettled = true);
-    }
-  }
-
-  @override
-  void dispose() {
-    _routeAnimation?.removeStatusListener(_onRouteStatus);
-    super.dispose();
-  }
 
   @override
   Widget build(BuildContext context) {
     // [人工决策-2026-10-19 18:51:59] 正文按行排版：段内小标题半粗、行间留白、编号悬挂缩进，文字不变（用户从整段文字、
     // 这一种与再分卡片三种实物中选定；分卡片后每行字数变少、折行更多）。
-    // 将各节正文在静态期预展开为段落级扁平条目并关闭逐项 RepaintBoundary：避免附录一、附录三等超长节在触边那一帧
-    // 一次性排版数十段与分配大纹理（光栅飙至 67ms）；滑入转场期间 cacheExtent 收至 0 只排首屏。
-    final rows = widget.privacy ? _flattenedPrivacyRows : _flattenedTermsRows;
+    // 将各节正文在静态期预展开为段落级扁平条目并关闭逐项 RepaintBoundary，预取恒定收在轻量 96px（约 2–3 行），
+    // 既避免首帧过量排版，又消除转场结束瞬间 setState 把预取从 0 跳到 250 引发的集中补排尖峰。
+    final rows = privacy ? _flattenedPrivacyRows : _flattenedTermsRows;
     final colors = CampusPalette.of(context);
     final theme = Theme.of(context);
     final titleStyle = theme.textTheme.titleMedium;
@@ -686,7 +648,7 @@ class _LegalPageState extends State<LegalPage> {
                           const SizedBox(width: 4),
                           Expanded(
                             child: Text(
-                              widget.privacy ? '隐私政策' : '用户协议',
+                              privacy ? '隐私政策' : '用户协议',
                               style: theme.textTheme.titleLarge,
                             ),
                           ),
@@ -705,7 +667,8 @@ class _LegalPageState extends State<LegalPage> {
                         child: CampusScrollFade(
                           child: ListView.builder(
                             addRepaintBoundaries: false,
-                            scrollCacheExtent: ScrollCacheExtent.pixels(_transitionSettled ? 250 : 0),
+                            addAutomaticKeepAlives: false,
+                            scrollCacheExtent: const ScrollCacheExtent.pixels(96),
                             padding: campusScrollPadding(bodyContext, const EdgeInsets.all(20)),
                             itemCount: rows.length,
                             itemBuilder: (context, index) => switch (rows[index]) {

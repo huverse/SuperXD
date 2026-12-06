@@ -5,10 +5,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' as liquid;
 
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
+import 'package:superxd/theme/campus_light_glass.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_press.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -200,7 +200,7 @@ void main() {
     Widget host(Widget child) => MaterialApp(theme: campusTheme(palette: palette), home: CampusGlassScope(mode: CampusGlassMode.full, capped: false, child: Scaffold(body: Center(child: child))));
     await tester.pumpWidget(host(content()));
     await tester.pumpAndSettle();
-    expect(find.byType(liquid.AdaptiveGlass), findsNothing);
+    expect(find.byType(CampusLightGlass), findsNothing);
     expect(find.byType(CampusTonalSurface), findsNWidgets(3));
     Color fill(String text) => (tester.widget<AnimatedContainer>(find.descendant(of: find.ancestor(of: find.text(text), matching: find.byType(FilledButton)), matching: find.byType(AnimatedContainer))).decoration! as ShapeDecoration).color!;
     // 操作按钮着主色浅底；标签未选为中性浅底、选中为浅激活色底加激活色实线细边（11-16 选中着色），三者一眼可分。
@@ -220,7 +220,7 @@ void main() {
     await tester.pumpWidget(host(CampusChrome(child: content())));
     await tester.pumpAndSettle();
     expect(find.byType(CampusTonalSurface), findsNothing);
-    expect(find.byType(liquid.AdaptiveGlass), findsNWidgets(3));
+    expect(find.byType(CampusLightGlass), findsNWidgets(3));
     expect(tester.takeException(), isNull);
   });
 
@@ -258,7 +258,8 @@ void main() {
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: Scaffold(body: GlassPanelScope(opaque: false, child: Center(child: FilledButton(onPressed: () {}, child: const Text('同步')))))));
     await tester.pumpAndSettle();
     expect(find.byType(BackdropFilter), findsNothing);
-    expect(find.byType(liquid.AdaptiveGlass), findsNothing);
+    expect(find.byWidgetPredicate((widget) => widget is CampusLightGlass && !widget.vibrancy), findsNothing);
+    expect(find.byWidgetPredicate((widget) => widget is CampusLightGlass && widget.vibrancy), findsOneWidget);
     expect(find.byType(CampusGlassButtonSurface), findsOneWidget);
     expect(tester.takeException(), isNull);
   });

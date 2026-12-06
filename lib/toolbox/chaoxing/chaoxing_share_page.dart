@@ -41,9 +41,14 @@ class _ChaoxingTicketPageState extends State<ChaoxingTicketPage> {
   final _attached = <String>{};
   // 当前这张码在本地算的到期时刻（同加好友二维码：倒计时 m:ss，到点盖上「已失效」）。
   DateTime? _expiresAt;
+  final _remaining = ValueNotifier<int>(0);
   Timer? _ticker;
 
-  int get _remaining => _expiresAt == null ? 0 : (_expiresAt!.difference(widget.now()).inMilliseconds / 1000).ceil();
+  int _computeRemaining() {
+    if (_expiresAt == null) return 0;
+    final left = (_expiresAt!.difference(widget.now()).inMilliseconds / 1000).ceil();
+    return left <= 0 ? 0 : left;
+  }
 
   @override
   void initState() {
@@ -55,6 +60,7 @@ class _ChaoxingTicketPageState extends State<ChaoxingTicketPage> {
   @override
   void dispose() {
     _ticker?.cancel();
+    _remaining.dispose();
     _revoke(_issued);
     super.dispose();
   }
@@ -98,16 +104,19 @@ class _ChaoxingTicketPageState extends State<ChaoxingTicketPage> {
         return;
       }
       final previous = _issued;
+      final expiresAt = issuedAt.add(chaoxingTicketLifetime);
+      _expiresAt = expiresAt;
+      _remaining.value = _computeRemaining();
       setState(() {
         _issued = issued;
-        _expiresAt = issuedAt.add(chaoxingTicketLifetime);
       });
       _ticker?.cancel();
       _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
         if (!mounted) return;
-        setState(() {});
+        final left = _computeRemaining();
+        _remaining.value = left;
         // 到点后不再每秒重画。
-        if (_remaining <= 0) _ticker?.cancel();
+        if (left <= 0) _ticker?.cancel();
       });
       _revoke(previous);
     } on ChaoxingFailure catch (failure) {
@@ -126,7 +135,6 @@ class _ChaoxingTicketPageState extends State<ChaoxingTicketPage> {
     // 二维码固定画在浅色配色的底上：深色模式下反色的二维码不少扫码器认不出。
     final light = CampusPalette.byId(colors.id);
     final ticket = _ticket;
-    final expired = ticket != null && _remaining <= 0;
     final secondary = TextStyle(fontSize: 14, color: colors.onSurfaceVariant);
     return Scaffold(
       appBar: AppBar(
@@ -163,23 +171,31 @@ class _ChaoxingTicketPageState extends State<ChaoxingTicketPage> {
                             : Stack(
                                 fit: StackFit.expand,
                                 children: [
-                                  Semantics(
-                                    label: '我的代签二维码',
-                                    image: true,
-                                    child: PrettyQrView.data(
-                                      data: ticket,
-                                      decoration: PrettyQrDecoration(
-                                        shape: PrettyQrSmoothSymbol(color: light.onSurface, roundFactor: .5),
-                                        quietZone: PrettyQrQuietZone.standard,
+                                  RepaintBoundary(
+                                    child: Semantics(
+                                      label: '我的代签二维码',
+                                      image: true,
+                                      child: PrettyQrView.data(
+                                        data: ticket,
+                                        decoration: PrettyQrDecoration(
+                                          shape: PrettyQrSmoothSymbol(color: light.onSurface, roundFactor: .5),
+                                          quietZone: PrettyQrQuietZone.standard,
+                                        ),
                                       ),
                                     ),
                                   ),
                                   // 过期的码盖住，别让人拿着失效的码给对方扫。
-                                  if (expired)
-                                    ColoredBox(
-                                      color: light.surface.withValues(alpha: .94),
-                                      child: Center(child: Text('已失效', style: TextStyle(fontSize: 16, color: light.onSurface))),
-                                    ),
+                                  ValueListenableBuilder<int>(
+                                    valueListenable: _remaining,
+                                    builder: (context, _, _) {
+                                      final expired = _computeRemaining() <= 0;
+                                      if (!expired) return const SizedBox.shrink();
+                                      return ColoredBox(
+                                        color: light.surface.withValues(alpha: .94),
+                                        child: Center(child: Text('已失效', style: TextStyle(fontSize: 16, color: light.onSurface))),
+                                      );
+                                    },
+                                  ),
                                 ],
                               ),
                       ),
@@ -187,10 +203,15 @@ class _ChaoxingTicketPageState extends State<ChaoxingTicketPage> {
                     const SizedBox(height: 12),
                     if (ticket == null)
                       Text(' ', style: secondary)
-                    else if (expired)
-                      Text('代签码已失效，请重新生成', style: secondary)
                     else
-                      DotSeparatedText('${_remaining ~/ 60}:${(_remaining % 60).toString().padLeft(2, '0')} 后失效 · 被扫走或离开本页也会失效', style: secondary),
+                      ValueListenableBuilder<int>(
+                        valueListenable: _remaining,
+                        builder: (context, _, _) {
+                          final remaining = _computeRemaining();
+                          if (remaining <= 0) return Text('代签码已失效，请重新生成', style: secondary);
+                          return DotSeparatedText('${remaining ~/ 60}:${(remaining % 60).toString().padLeft(2, '0')} 后失效 · 被扫走或离开本页也会失效', style: secondary);
+                        },
+                      ),
                     const SizedBox(height: 8),
                     FilledButton(
                       onPressed: _creating ? null : _create,

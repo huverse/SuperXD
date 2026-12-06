@@ -241,7 +241,7 @@ void main() {
     expect(titles, ['有效记录']);
   });
 
-  testWidgets('协议长文行解析缓存复用，且路由滑入期间收紧预取范围、停稳后放开', (tester) async {
+  testWidgets('协议长文行解析缓存复用，且恒定轻量预取避免首帧过排与转场收尾跳变', (tester) async {
     const sample = '一、说明：\n1. 账号：只在本机保存。\n\n普通段落。';
     final first = CampusProse.parse(sample);
     final second = CampusProse.parse(sample);
@@ -275,11 +275,11 @@ void main() {
     RenderViewport viewport() => tester.renderObject<RenderViewport>(
       find.descendant(of: find.byType(LegalPage), matching: find.byType(Viewport)),
     );
-    expect(viewport().scrollCacheExtent, const ScrollCacheExtent.pixels(0), reason: '转场滑入中途只排首屏，不预取屏外长节');
+    expect(viewport().scrollCacheExtent, const ScrollCacheExtent.pixels(96), reason: '转场滑入中途保持 96px 轻量预取，不排远端长节');
     expect(find.text('附录一 第三方 SDK 与服务'), findsNothing);
 
     await tester.pumpAndSettle();
-    expect(viewport().scrollCacheExtent, const ScrollCacheExtent.pixels(250), reason: '转场停稳后恢复标准预取保证长滚顺滑');
+    expect(viewport().scrollCacheExtent, const ScrollCacheExtent.pixels(96), reason: '转场停稳后不触发 0→250 setState 集中补排尖峰');
 
     // 协议与隐私政策正文必须在 Scaffold 的 Material 默认样式下排版，绝不能继承路由根部的黄色双下划线 / monospace / w900 兜底样式。
     void expectCleanLegalParagraphStyles() {

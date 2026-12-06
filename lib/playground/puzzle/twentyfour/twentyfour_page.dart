@@ -148,17 +148,14 @@ class _TwentyFourPageState extends State<TwentyFourPage> with TickerProviderStat
       child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Text('第 ${slot + 1} 张牌', style: Theme.of(context).textTheme.titleLarge),
         const SizedBox(height: 16),
-        GridView.count(
-          crossAxisCount: 5,
+        Flexible(child: SingleChildScrollView(child: GridView(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
-          mainAxisSpacing: 8,
-          crossAxisSpacing: 8,
-          childAspectRatio: 1.3,
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 5, mainAxisExtent: 52, mainAxisSpacing: 8, crossAxisSpacing: 8),
           children: [
             for (final value in values) FilledButton.tonal(onPressed: () => Navigator.pop(context, value), child: Text('$value', style: const TextStyle(fontSize: 18, fontFeatures: [FontFeature.tabularFigures()]))),
           ],
-        ),
+        ))),
       ]),
     )));
     if (picked == null || !mounted) return;
