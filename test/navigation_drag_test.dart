@@ -236,4 +236,81 @@ void main() {
     await drag.up();
     await tester.pumpAndSettle();
   });
+
+  testWidgets('鸿蒙果冻弹性物理：按压充盈鼓起、离栏二维阻尼牵引与液态水滴拉伸，松手欠阻尼回弹后彻底旁路矩阵零排帧', (tester) async {
+    campusGlassReady.value = true;
+    addTearDown(() => campusGlassReady.value = false);
+    var selected = 0;
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: CampusGlassScope(
+        mode: CampusGlassMode.full,
+        capped: false,
+        child: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) => Align(
+              alignment: Alignment.bottomCenter,
+              child: DragNavigationBar(
+                selected: selected,
+                onSelected: (index) => setState(() => selected = index),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    final jellyShell = find.byKey(const ValueKey('navigation-jelly-shell'));
+    Matrix4 matrix() => tester.widget<Transform>(jellyShell).transform;
+    // 静息态传入单位矩阵，RenderTransform 不创建离屏 TransformLayer。
+    expect(matrix().isIdentity(), isTrue);
+    expect(tester.renderObject(jellyShell).debugLayer, isNull);
+
+    final today = tester.getCenter(find.text('今天'));
+    final mine = tester.getCenter(find.text('我的'));
+    var elapsed = Duration.zero;
+    final gesture = await tester.startGesture(today);
+    await tester.pump();
+    for (var i = 0; i < 6; i++) {
+      elapsed += const Duration(milliseconds: 16);
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    // 按压充盈：横纵双轴均鼓起放大。
+    expect(matrix().entry(0, 0), greaterThan(1.015));
+    expect(matrix().entry(1, 1), greaterThan(1.035));
+
+    // 往上方与右端帽外侧快速牵引：跑道向上负向位移、向右弹性牵引，且水滴光源沿滑速拉长。
+    for (var step = 1; step <= 4; step++) {
+      elapsed += const Duration(milliseconds: 16);
+      await gesture.moveTo(
+        Offset(
+          today.dx + (mine.dx + 90 - today.dx) * (step / 4),
+          today.dy - 110,
+        ),
+        timeStamp: elapsed,
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(matrix().getTranslation().y, lessThan(-2.0), reason: '向上离栏牵引时整栏果冻上浮');
+    expect(matrix().getTranslation().x, greaterThan(1.5), reason: '拉出右端帽时跑道向右弹性延伸');
+    expect(_lightPainter(tester).jellyStretchX, greaterThan(1.08), reason: '高速横滑与端帽牵引下液态水滴椭圆拉长');
+
+    // 松手欠阻尼果冻回弹：回落途中经过 < 1 的微压缩再收敛归零并摘除 Transform。
+    await gesture.up();
+    var minScaleY = matrix().entry(1, 1);
+    for (var frame = 0; frame < 28; frame++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      if (jellyShell.evaluate().isNotEmpty) {
+        final sy = matrix().entry(1, 1);
+        if (sy < minScaleY) minScaleY = sy;
+      }
+    }
+    expect(minScaleY, lessThan(1.0), reason: '松手具备果冻欠阻尼轻回弹');
+    await tester.pumpAndSettle();
+    expect(selected, 3);
+    expect(matrix().isIdentity(), isTrue, reason: '回弹停稳后恢复严格单位矩阵');
+    expect(tester.renderObject(jellyShell).debugLayer, isNull, reason: '单位矩阵下零 TransformLayer 合成开销');
+    expect(tester.binding.hasScheduledFrame, isFalse);
+  });
 }

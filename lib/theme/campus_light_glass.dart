@@ -43,21 +43,21 @@ class CampusLightGlass extends StatelessWidget {
       painter: _HarmonyGlassPainter(radius: radius, spec: spec, visibility: v),
       child: inner,
     );
+    final useRoundRect = radius >= 99;
     if (vibrancy) {
-      return ClipRSuperellipse(
-        borderRadius: BorderRadius.circular(radius),
-        child: painted,
-      );
+      return useRoundRect
+          ? ClipRRect(borderRadius: BorderRadius.circular(radius), child: painted)
+          : ClipRSuperellipse(borderRadius: BorderRadius.circular(radius), child: painted);
     }
     final sigma = spec.blur * v;
-    final clipped = ClipRSuperellipse(
-      borderRadius: BorderRadius.circular(radius),
-      child: BackdropFilter.grouped(
-        enabled: sigma > .05,
-        filter: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
-        child: painted,
-      ),
+    final backdrop = BackdropFilter.grouped(
+      enabled: sigma > .05,
+      filter: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+      child: painted,
     );
+    final clipped = useRoundRect
+        ? ClipRRect(borderRadius: BorderRadius.circular(radius), child: backdrop)
+        : ClipRSuperellipse(borderRadius: BorderRadius.circular(radius), child: backdrop);
     final shadows = spec.shadows;
     if (shadows == null || shadows.isEmpty || v <= .005) return clipped;
     return DecoratedBox(
