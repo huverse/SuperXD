@@ -145,12 +145,13 @@ class ParseCoordinator {
         );
         return ParseOutcome(result, attempts: attempts);
       } catch (error, stack) {
+        if (cancellation.isCancelled ||
+            (error is ParseFailure && error.code == ParseFailureCode.cancelled)) {
+          throw const ParseFailure(ParseFailureCode.cancelled, '操作已取消');
+        }
         campusLog(
           '[ShortVideo] action=source source=${source.id} errorType=${error.runtimeType}\n$stack',
         );
-        if (cancellation.isCancelled) {
-          throw const ParseFailure(ParseFailureCode.cancelled, '操作已取消');
-        }
         lastFailure = error is ParseFailure
             ? error
             : const ParseFailure(ParseFailureCode.provider, '来源解析失败');

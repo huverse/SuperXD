@@ -10,7 +10,6 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_prose.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
-import 'package:superxd/theme/glass_panel.dart';
 
 // [人工决策-2026-10-05 01:28:53] 仓库公开、发行公开 Alpha 后，用户协议与隐私政策按公开测试重写（取代 2026-09-28 的私有内测说明）：开发者 Galaxyous 个人开发者、GPL-3.0 开源、反馈走 GitHub Issues；仍告知真实数据流与未验收边界，不冒充学校官方服务或稳定版承诺。
 // [人工决策-2026-10-06 18:30:40] 百宝箱新增学习通签到：用户确认在协议与隐私政策中披露学习通账号凭据的本机保存、签到数据提交给超星学习通，以及代签时本机会保存他人凭据。
@@ -627,7 +626,9 @@ class LegalPage extends StatelessWidget {
             final proseStrong = proseBase.copyWith(fontWeight: FontWeight.w600);
             return Column(
               children: [
-                CampusTopBar(
+                // 顶栏无玻璃圆钮，直接用 SafeArea 省掉多余 BackdropGroup 合成层。
+                SafeArea(
+                  bottom: false,
                   // 至少 56 高、标题放不下时按实际的高长，不按字号倍数放大（同 section_pages.dart 的 SectionTitleBar）。
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(minHeight: 56),
@@ -666,7 +667,8 @@ class LegalPage extends StatelessWidget {
                         constraints: const BoxConstraints(maxWidth: 800),
                         child: CampusScrollFade(
                           child: ListView.builder(
-                            addRepaintBoundaries: false,
+                            // 每段独立重绘边界：高分屏高速滑动时由 Impeller 直接复用已光栅化的段落瓦片，避免每移动 1px 重绘整屏近千字形。
+                            addRepaintBoundaries: true,
                             addAutomaticKeepAlives: false,
                             scrollCacheExtent: const ScrollCacheExtent.pixels(96),
                             padding: campusScrollPadding(bodyContext, const EdgeInsets.all(20)),

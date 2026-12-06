@@ -29,7 +29,18 @@ class DotSeparatedText extends StatelessWidget {
         items..add(match.group(1)!)..add('${match.group(2)}$tail');
       }
     }
-    return Semantics(label: text, excludeSemantics: true, child: Wrap(children: [for (final item in items) BalancedText(item, style: style, expandWhenWrapped: true)]));
+    return Semantics(
+      label: text,
+      excludeSemantics: true,
+      child: Wrap(
+        children: [
+          for (final item in items)
+            item.runes.length <= 6
+                ? Text(item, style: style)
+                : BalancedText(item, style: style, expandWhenWrapped: true),
+        ],
+      ),
+    );
   }
 }
 

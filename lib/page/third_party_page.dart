@@ -101,7 +101,7 @@ class _ThirdPartyPageState extends State<ThirdPartyPage> {
           // 按自然段交给 SelectionArea + ListView.builder 按需渲染轻量 Text，预取恒定 96px 消除转场结束跳变尖峰。
           return SelectionArea(
             child: ListView.builder(
-              addRepaintBoundaries: false,
+              addRepaintBoundaries: true,
               addAutomaticKeepAlives: false,
               scrollCacheExtent: const ScrollCacheExtent.pixels(250),
               padding: campusScrollPadding(context, const EdgeInsets.all(16)),

@@ -1178,6 +1178,7 @@ class ChaoxingController extends ChangeNotifier {
               _notify();
             })
             .catchError((Object error, StackTrace stack) {
+              if (_disposed) return;
               campusLog('[Chaoxing] action=lessons_poll errorType=${error.runtimeType}\n$stack');
             });
       });
@@ -1200,6 +1201,7 @@ class ChaoxingController extends ChangeNotifier {
       try {
         candidates.addAll(await accounts.run(client, () => chaoxingActivities(client, course)));
       } catch (failure, stack) {
+        if (_disposed) break;
         campusLog('[Chaoxing] action=lessons_poll errorType=${failure.runtimeType} classId=${course.classId}\n$stack');
       }
     }
@@ -1214,18 +1216,22 @@ class ChaoxingController extends ChangeNotifier {
   void _dropClient(String phoneNumber) => _clients.remove(phoneNumber)?.close();
 
   void _fail(String action, Object failure, StackTrace stack, String fallback) {
+    if (_disposed) return;
     _logFailure(action, failure, stack);
     error = failure is ChaoxingFailure ? failure.message : fallback;
     if (_client == null && accountList.isEmpty) status = ChaoxingStatus.signedOut;
     _notify();
   }
 
-  // 业务失败（ChaoxingFailure）只记错误码，学习通改版或会话异常时 logcat 里也有迹可查；其余带完整堆栈。
-  void _logFailure(String action, Object failure, StackTrace stack) => campusLog(
-    failure is ChaoxingFailure
-        ? '[Chaoxing] action=$action errorType=${failure.code.name}'
-        : '[Chaoxing] action=$action errorType=${failure.runtimeType}\n$stack',
-  );
+  // 业务失败（ChaoxingFailure）只记错误码，学习通改版或会话异常时 logcat 里也有迹可查；其余带完整堆栈；页面销毁关闭会话后的在途请求中断不刷日志。
+  void _logFailure(String action, Object failure, StackTrace stack) {
+    if (_disposed) return;
+    campusLog(
+      failure is ChaoxingFailure
+          ? '[Chaoxing] action=$action errorType=${failure.code.name}'
+          : '[Chaoxing] action=$action errorType=${failure.runtimeType}\n$stack',
+    );
+  }
 
   void _notify() {
     if (!_disposed) notifyListeners();

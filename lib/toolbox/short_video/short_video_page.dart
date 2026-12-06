@@ -91,7 +91,6 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
       await widget.runtime.initialize();
       _service = await widget.runtime.service<ShortVideoService>(ShortVideoService.serviceId);
       final controller = ShortVideoController(_service);
-      await controller.initialize();
       if (widget.initialSource case final source?
           when _service.coordinator.providers.containsKey(source)) {
         await controller.select(source);
@@ -101,7 +100,7 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
         return;
       }
       _controller = controller;
-      await _reloadRecent();
+      _recent = _service.store.recentHistory;
       if (widget.autoParse && widget.initialInput.isNotEmpty) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _parse();
@@ -555,19 +554,21 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
                           ),
                         ],
                       ),
-                      CampusSurface(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Column(
-                          children: [
-                            for (final row in _recent)
-                              ParseHistoryTile(
-                                row: row,
-                                providers: controller.coordinator.providers,
-                                onTap: _prompting || controller.busy
-                                    ? null
-                                    : () => _open(row['source_url'] as String, row['provider_id'] as String),
-                              ),
-                          ],
+                      RepaintBoundary(
+                        child: CampusSurface(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          child: Column(
+                            children: [
+                              for (final row in _recent)
+                                ParseHistoryTile(
+                                  row: row,
+                                  providers: controller.coordinator.providers,
+                                  onTap: _prompting || controller.busy
+                                      ? null
+                                      : () => _open(row['source_url'] as String, row['provider_id'] as String),
+                                ),
+                            ],
+                          ),
                         ),
                       ),
                     ],

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_log.dart';
@@ -138,15 +139,47 @@ class _CampusPageSlide extends StatefulWidget {
   State<_CampusPageSlide> createState() => _CampusPageSlideState();
 }
 
+List<ScrollHoldController> _holdActiveScrolls(BuildContext context) {
+  final holds = <ScrollHoldController>[];
+  void visit(Element element) {
+    if (element is StatefulElement) {
+      final state = element.state;
+      if (state is ScrollableState && state.mounted) {
+        final position = state.position;
+        if (position.hasPixels && position.isScrollingNotifier.value) {
+          holds.add(position.hold(() {}));
+        }
+      }
+    }
+    element.visitChildren(visit);
+  }
+
+  if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (context.mounted) context.visitChildElements(visit);
+    });
+  } else {
+    context.visitChildElements(visit);
+  }
+  return holds;
+}
+
 class _CampusPageSlideState extends State<_CampusPageSlide> {
   late CurvedAnimation _enter = _curved(widget.animation);
   late CurvedAnimation _leave = _curved(widget.secondaryAnimation);
   VoidCallback? _releaseInteraction;
+  bool _haltedOnExit = false;
 
   static CurvedAnimation _curved(Animation<double> parent) =>
       CurvedAnimation(parent: parent, curve: campusSpringCurve, reverseCurve: campusSpringCurve.flipped);
 
-  void _syncInteraction([AnimationStatus? _]) {
+  void _syncInteraction([AnimationStatus? status]) {
+    if (status == AnimationStatus.reverse && !_haltedOnExit && mounted) {
+      _haltedOnExit = true;
+      _holdActiveScrolls(context);
+    } else if (widget.animation.status == AnimationStatus.completed || widget.animation.status == AnimationStatus.forward) {
+      _haltedOnExit = false;
+    }
     final moving = widget.animation.isAnimating || widget.secondaryAnimation.isAnimating;
     if (moving) {
       _releaseInteraction ??= campusInteractionActive.acquire();
@@ -229,6 +262,7 @@ class _CampusBackGesture extends StatefulWidget {
 
 class _CampusBackGestureState extends State<_CampusBackGesture> with WidgetsBindingObserver {
   bool _tracking = false;
+  List<ScrollHoldController> _backHolds = const [];
 
   // 被不透明页面盖住的路由、底栏不可见的分支都处在关闭的 TickerMode 下，据此排除。
   bool get _frontmost => widget.route.isCurrent && widget.route.popGestureEnabled && TickerMode.valuesOf(context).enabled;
@@ -237,6 +271,7 @@ class _CampusBackGestureState extends State<_CampusBackGesture> with WidgetsBind
   bool handleStartBackGesture(PredictiveBackEvent backEvent) {
     if (backEvent.isButtonEvent || MediaQuery.disableAnimationsOf(context) || !_frontmost) return false;
     _tracking = true;
+    _backHolds = _holdActiveScrolls(context);
     widget.route.handleStartBackGesture(progress: 1 - backEvent.progress);
     return true;
   }
@@ -250,6 +285,11 @@ class _CampusBackGestureState extends State<_CampusBackGesture> with WidgetsBind
   void handleCancelBackGesture() {
     if (!_tracking) return;
     _tracking = false;
+    final holds = _backHolds;
+    _backHolds = const [];
+    for (final hold in holds) {
+      hold.cancel();
+    }
     widget.route.handleCancelBackGesture();
   }
 
@@ -259,6 +299,7 @@ class _CampusBackGestureState extends State<_CampusBackGesture> with WidgetsBind
   void handleCommitBackGesture() {
     if (!_tracking) return;
     _tracking = false;
+    _backHolds = const [];
     final navigator = widget.route.navigator!, animation = widget.route.animation!;
     navigator.pop();
     if (!animation.isAnimating) {
@@ -385,11 +426,29 @@ class _IosPageSlide extends StatefulWidget {
 class _IosPageSlideState extends State<_IosPageSlide> {
   late CurvedAnimation _enter = NativeTabBar.enterCurve(widget.animation);
   late CurvedAnimation _leave = NativeTabBar.leaveCurve(widget.secondaryAnimation);
+  bool _haltedOnExit = false;
+
+  void _onStatus(AnimationStatus status) {
+    if (status == AnimationStatus.reverse && !_haltedOnExit && mounted) {
+      _haltedOnExit = true;
+      _holdActiveScrolls(context);
+    } else if (status == AnimationStatus.completed || status == AnimationStatus.forward) {
+      _haltedOnExit = false;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.animation.addStatusListener(_onStatus);
+  }
 
   @override
   void didUpdateWidget(_IosPageSlide oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.animation != widget.animation) {
+      oldWidget.animation.removeStatusListener(_onStatus);
+      widget.animation.addStatusListener(_onStatus);
       _enter.dispose();
       _enter = NativeTabBar.enterCurve(widget.animation);
     }
@@ -401,6 +460,7 @@ class _IosPageSlideState extends State<_IosPageSlide> {
 
   @override
   void dispose() {
+    widget.animation.removeStatusListener(_onStatus);
     _enter.dispose();
     _leave.dispose();
     super.dispose();
@@ -631,7 +691,8 @@ Future<void> waitForCampusRouteSettle(BuildContext context) {
   }
   final route = ModalRoute.of<dynamic>(context);
   final routeMoving = route != null && !route.isFirst && (route.offstage || !(route.animation?.isCompleted ?? true));
-  if (!routeMoving && !campusInteractionActive.value) {
+  final secondaryMoving = route?.secondaryAnimation?.isAnimating ?? false;
+  if (!routeMoving && !secondaryMoving && !campusInteractionActive.value) {
     return SynchronousFuture<void>(null);
   }
   return _awaitRouteSettle(context);
@@ -646,20 +707,23 @@ Future<void> _awaitRouteSettle(BuildContext context) async {
       await WidgetsBinding.instance.endOfFrame;
     }
   }
-  if (context.mounted) {
-    final animation = ModalRoute.of<dynamic>(context)?.animation;
-    if (animation != null && !animation.isCompleted && animation.status != AnimationStatus.dismissed) {
-      final done = Completer<void>();
-      void listener(AnimationStatus status) {
-        if (!status.isAnimating && !done.isCompleted) done.complete();
-      }
-      animation.addStatusListener(listener);
-      final remaining = ceiling - watch.elapsed;
-      if (remaining > Duration.zero) {
-        await done.future.timeout(remaining, onTimeout: () {});
-      }
-      animation.removeStatusListener(listener);
+  Future<void> waitAnimation(Animation<double>? animation) async {
+    if (animation == null || !animation.isAnimating) return;
+    final done = Completer<void>();
+    void listener(AnimationStatus status) {
+      if (!status.isAnimating && !done.isCompleted) done.complete();
     }
+    animation.addStatusListener(listener);
+    final remaining = ceiling - watch.elapsed;
+    if (remaining > Duration.zero) {
+      await done.future.timeout(remaining, onTimeout: () {});
+    }
+    animation.removeStatusListener(listener);
+  }
+  if (context.mounted) {
+    final route = ModalRoute.of<dynamic>(context);
+    await waitAnimation(route?.animation);
+    await waitAnimation(route?.secondaryAnimation);
   }
   if (campusInteractionActive.value) {
     final remaining = ceiling - watch.elapsed;

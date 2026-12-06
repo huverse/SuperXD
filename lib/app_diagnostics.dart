@@ -103,8 +103,9 @@ void watchDeveloperMode(DeveloperSettings developer, DiagnosticLog logs, {requir
 VoidCallback watchRoutes(GoRouter router) {
   String? last;
   void listener() {
-    if (!campusDiagnostics) return;
-    final path = router.routerDelegate.currentConfiguration.uri.path;
+    if (!campusDiagnostics || router.routerDelegate.currentConfiguration.isEmpty) return;
+    final matched = router.state.matchedLocation;
+    final path = matched.isNotEmpty ? matched : router.routerDelegate.currentConfiguration.uri.path;
     if (path == last) return;
     last = path;
     campusLog('[Route] action=change path=$path');

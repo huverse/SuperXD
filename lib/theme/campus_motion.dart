@@ -51,11 +51,11 @@ class _FirstFrameClock {
   final _betweenTicks = Stopwatch();
   Duration _lastElapsed = Duration.zero;
   Duration _skipped = Duration.zero;
-  static const _frame = Duration(milliseconds: 17);
-  // 单拍真实耗时超过约 2.5 帧（60Hz 下 42ms、120Hz 下 5 帧）视为构建或栅格卡顿，在转场前半程持续扣掉超出部分：
-  // 既覆盖首帧（字体、着色器编译），也覆盖次帧异步本机数据返回后的整页展开，不让弹簧曲线在峰值速度段一把跳到底变成硬切；
-  // 测试的假时钟两拍之间真实耗时接近零，不会误扣。
-  static const _slow = Duration(milliseconds: 42);
+  static const _frame = Duration(milliseconds: 12);
+  // 单拍真实耗时超过 24ms（90Hz 下逾 2 帧、120Hz 下约 3 帧）视为构建或栅格卡顿，在转场前半程持续扣掉超出部分：
+  // 既覆盖高刷真机首帧（输入框挂载、着色器或字体），也覆盖次帧异步本机数据返回后的展开，不让弹簧曲线在起步峰值速度段跳帧掉帧；
+  // 测试的假时钟两拍之间真实耗时接近零（< 2ms），不会误扣。
+  static const _slow = Duration(milliseconds: 24);
   static const _guardWindow = Duration(milliseconds: 180);
 
   void tick(Duration elapsed) {
