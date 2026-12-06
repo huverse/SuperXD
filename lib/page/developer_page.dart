@@ -474,7 +474,9 @@ class _DeveloperOverlayState extends State<DeveloperOverlay> {
           dragStartBehavior: DragStartBehavior.down,
           onPanUpdate: (details) => move((current) => Offset(clampX(current.dx + details.delta.dx), clampY(current.dy + details.delta.dy))),
           onPanEnd: (_) => move((current) => Offset(current.dx + _size / 2 < constraints.maxWidth / 2 ? leftEdge : rightEdge, clampY(current.dy))),
-          child: CampusGlassCircleButton(label: '开发者工具', size: 44, onPressed: _open, icon: const CampusIcon(CampusIcons.developer)),
+          // 悬浮入口位于根 Navigator 之上的独立 Overlay：使用轻量高透磨砂实色圆钮并独立重绘边界，绝不在此处挂载无分组 BackdropFilter，
+          // 避免开启开发者模式后全应用任意页面每一帧动画都被迫额外结算一次整屏背景帧缓冲。
+          child: _DeveloperFloatingButton(onPressed: _open),
         ),
       ),
     ]);
@@ -485,6 +487,63 @@ class _DeveloperOverlayState extends State<DeveloperOverlay> {
     widget.child,
     Positioned.fill(child: Overlay(initialEntries: [_entry])),
   ]);
+}
+
+class _DeveloperFloatingButton extends StatelessWidget {
+  const _DeveloperFloatingButton({required this.onPressed});
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    final fill = palette.glassFallback.withValues(alpha: palette.isDark ? .92 : .94);
+    final border = palette.isDark
+        ? Colors.white.withValues(alpha: .16)
+        : palette.primary.withValues(alpha: .18);
+    return RepaintBoundary(
+      child: Semantics(
+        button: true,
+        label: '开发者工具',
+        child: Tooltip(
+          message: '开发者工具',
+          excludeFromSemantics: true,
+          child: SizedBox.square(
+            dimension: 48,
+            child: Center(
+              child: SizedBox.square(
+                dimension: 44,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: fill,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: border),
+                    boxShadow: const [
+                      BoxShadow(color: Color(0x1F000000), blurRadius: 12, offset: Offset(0, 4)),
+                    ],
+                  ),
+                  child: Material(
+                    type: MaterialType.transparency,
+                    shape: const CircleBorder(),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      customBorder: const CircleBorder(),
+                      onTap: onPressed,
+                      child: Center(
+                        child: IconTheme.merge(
+                          data: IconThemeData(color: palette.onSurface, size: 22),
+                          child: const CampusIcon(CampusIcons.developer),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _DeveloperTools extends StatefulWidget {

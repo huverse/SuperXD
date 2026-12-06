@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -181,12 +182,53 @@ class _LicenseDetail extends StatefulWidget {
 }
 
 class _LicenseDetailState extends State<_LicenseDetail> {
-  late final List<LicenseParagraph?> _items = [
-    for (final entry in widget.entries) ...[
-      ...entry.paragraphs,
-      null,
-    ],
-  ];
+  late final List<List<LicenseParagraph?>> _tiles = _coalesceParagraphs(widget.entries);
+
+  static List<List<LicenseParagraph?>> _coalesceParagraphs(List<LicenseEntry> entries) {
+    const maxItems = 8;
+    const maxChars = 480;
+    final tiles = <List<LicenseParagraph?>>[];
+    var current = <LicenseParagraph?>[];
+    var chars = 0;
+    void flush() {
+      if (current.isEmpty) return;
+      tiles.add(List<LicenseParagraph?>.unmodifiable(current));
+      current = <LicenseParagraph?>[];
+      chars = 0;
+    }
+
+    for (final entry in entries) {
+      for (final paragraph in entry.paragraphs) {
+        final cost = paragraph.text.length;
+        if (current.isNotEmpty && (current.length >= maxItems || chars + cost > maxChars)) {
+          flush();
+        }
+        current.add(paragraph);
+        chars += cost;
+      }
+      current.add(null);
+      flush();
+    }
+    flush();
+    return List<List<LicenseParagraph?>>.unmodifiable(tiles);
+  }
+
+  Widget _buildItem(LicenseParagraph? paragraph) {
+    if (paragraph == null) return const Divider(height: 32);
+    return Padding(
+      padding: EdgeInsets.only(
+        left: paragraph.indent > 0 ? paragraph.indent * 12.0 : 0,
+        bottom: 12,
+      ),
+      child: Text(
+        paragraph.text,
+        textAlign: paragraph.indent == LicenseParagraph.centeredIndent
+            ? TextAlign.center
+            : TextAlign.start,
+        style: const TextStyle(fontSize: 14, height: 1.65),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -202,23 +244,17 @@ class _LicenseDetailState extends State<_LicenseDetail> {
       bottom: false,
       child: SelectionArea(
         child: ListView.builder(
+          addAutomaticKeepAlives: false,
+          scrollCacheExtent: const ScrollCacheExtent.pixels(96),
           padding: campusScrollPadding(context, const EdgeInsets.all(20)),
-          itemCount: _items.length,
+          itemCount: _tiles.length,
           itemBuilder: (context, index) {
-            final paragraph = _items[index];
-            if (paragraph == null) return const Divider(height: 32);
-            return Padding(
-              padding: EdgeInsets.only(
-                left: paragraph.indent > 0 ? paragraph.indent * 12.0 : 0,
-                bottom: 12,
-              ),
-              child: Text(
-                paragraph.text,
-                textAlign: paragraph.indent == LicenseParagraph.centeredIndent
-                    ? TextAlign.center
-                    : TextAlign.start,
-                style: const TextStyle(fontSize: 14, height: 1.65),
-              ),
+            final tile = _tiles[index];
+            if (tile.length == 1) return _buildItem(tile.single);
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [for (final item in tile) _buildItem(item)],
             );
           },
         ),

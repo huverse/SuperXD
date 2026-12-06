@@ -944,7 +944,8 @@ class ChaoxingController extends ChangeNotifier {
         _notify();
       }
     } catch (failure, stack) {
-      campusLog('[Chaoxing] action=refresh_account errorType=${failure.runtimeType}\n$stack');
+      if (_disposed || generation != _generation) return;
+      _logFailure('refresh_account', failure, stack);
     }
   }
 
@@ -970,7 +971,7 @@ class ChaoxingController extends ChangeNotifier {
     loadingActivities = true;
     _notify();
     try {
-      final loaded = await _fetchActivities(client, record);
+      final loaded = await _fetchActivities(client, record, latest);
       if (!latest()) return;
       courses = loaded.courses;
       activities = [
@@ -986,9 +987,11 @@ class ChaoxingController extends ChangeNotifier {
       _lessonCourses = loaded.lessons.courses;
       activitiesLoaded = true;
       _startLessonPoll(client, latest);
-    } catch (failure, stack) {
+    } catch (failure) {
       if (latest()) rethrow;
-      campusLog('[Chaoxing] action=activities_stale errorType=${failure.runtimeType}\n$stack');
+      if (!_disposed && campusDiagnostics) {
+        campusLog('[Chaoxing] action=activities_stale dropped=true detail=${failure.runtimeType}');
+      }
     } finally {
       if (latest()) {
         loadingActivities = false;
@@ -1000,6 +1003,7 @@ class ChaoxingController extends ChangeNotifier {
   Future<({List<ChaoxingCourse> courses, List<ChaoxingActivity> collected, _LessonInference lessons})> _fetchActivities(
     ChaoxingClient client,
     ChaoxingAccountRecord record,
+    bool Function() active,
   ) async {
     final loadedCourses = await accounts.run(client, () => chaoxingCourses(client));
     var failures = 0;
@@ -1010,10 +1014,12 @@ class ChaoxingController extends ChangeNotifier {
     final results = await Future.wait(
       loadedCourses.map(
         (course) => pool.withResource(() async {
+          if (_disposed || !active()) return const <ChaoxingActivity>[];
           try {
             return await accounts.run(client, () => chaoxingActivities(client, course));
           } catch (failure, stack) {
-            campusLog('[Chaoxing] action=activities errorType=${failure.runtimeType}\n$stack');
+            if (_disposed || !active()) return const <ChaoxingActivity>[];
+            _logFailure('activities', failure, stack);
             failures++;
             return const <ChaoxingActivity>[];
           }
@@ -1021,6 +1027,17 @@ class ChaoxingController extends ChangeNotifier {
       ),
     );
     await pool.close();
+    if (_disposed || !active()) {
+      return (
+        courses: const <ChaoxingCourse>[],
+        collected: const <ChaoxingActivity>[],
+        lessons: (
+          plan: null,
+          courses: const <({ChaoxingCourse course, ChaoxingLessonSlot slot})>[],
+          activities: const <ChaoxingActivity>[],
+        ),
+      );
+    }
     for (final result in results) {
       for (final activity in result) {
         merged.putIfAbsent(activity.activeId, () => activity);
@@ -1056,8 +1073,9 @@ class ChaoxingController extends ChangeNotifier {
         try {
           extra.addAll(await accounts.run(client, () => chaoxingActivities(client, course)));
         } catch (failure, stack) {
+          if (_disposed) break;
           // 单个班读不到不影响其余（与主列表同口径）。
-          campusLog('[Chaoxing] action=lessons_extra errorType=${failure.runtimeType} classId=${course.classId}\n$stack');
+          _logFailure('lessons_extra', failure, stack);
         }
       }
       return (plan: plan, courses: lessonCourses, activities: _matchLessons([...collected, ...extra], now, lessonCourses: lessonCourses, record: record));

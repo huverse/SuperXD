@@ -202,7 +202,18 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       }
       return await _decodeScaled(key, fetched, decode);
     } catch (error, stack) {
-      campusLog('[ToolboxImage] action=load module=${key.module} errorType=${error.runtimeType}\n$stack');
+      // 常规外部图床断连、超时、非 200 等已由 CampusHttp 记录状态与耗时，此处不再二次格式化堆栈写进错误日志。
+      final expectedNetwork = error is IOException ||
+          error is TimeoutException ||
+          error is http.ClientException ||
+          error is FormatException;
+      if (expectedNetwork) {
+        if (campusDiagnostics) {
+          campusLog('[ToolboxImage] action=load module=${key.module} detail=${error.runtimeType}');
+        }
+      } else {
+        campusLog('[ToolboxImage] action=load module=${key.module} errorType=${error.runtimeType}\n$stack');
+      }
       scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(key));
       rethrow;
     } finally {

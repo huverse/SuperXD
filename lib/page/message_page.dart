@@ -67,7 +67,7 @@ class _MessagePageState extends State<MessagePage> {
         if (_lastAutoRefreshAt != null &&
             stamp > Duration.zero &&
             stamp >= _lastAutoRefreshAt! &&
-            stamp - _lastAutoRefreshAt! < const Duration(seconds: 3)) {
+            stamp - _lastAutoRefreshAt! < const Duration(seconds: 30)) {
           return;
         }
         _lastAutoRefreshAt = stamp;
