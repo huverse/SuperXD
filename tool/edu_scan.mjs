@@ -111,6 +111,20 @@ const staticText = (node, seen = new Set()) => {
   }
   return null;
 };
+const hasQueryStarted = (text) => /^(?:\/(?!\/)|\$school\/|https?:\/\/[^/?#]+\/)[^?#]*\?/.test(text);
+const staticUrl = (node, seen = new Set()) => {
+  const exact = staticText(node, seen);
+  if (exact !== null) return exact;
+  if (ts.isIdentifier(node) && !seen.has(node.text)) {
+    const init = resolveConst(node);
+    return init ? staticUrl(init, new Set([...seen, node.text])) : null;
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = staticUrl(node.left, seen);
+    if (left !== null && hasQueryStarted(left)) return left;
+  }
+  return null;
+};
 
 // [人工决策-2026-12-04 19:57:41] 路径前缀相对 $school 基础路径，并按路径段匹配。
 const matchesPrefix = (pathname, prefix) =>
@@ -231,7 +245,7 @@ try {
       const options = node.arguments[0];
       if (!options || !ts.isObjectLiteralExpression(options)) fail('network:dynamic-options');
       const fields = new Map(options.properties.filter(ts.isPropertyAssignment).map(p => [p.name.getText(source).replaceAll(/['"]/g, ''), p.initializer]));
-      const url = fields.has('url') ? staticText(fields.get('url')) : null;
+      const url = fields.has('url') ? staticUrl(fields.get('url')) : null;
       const method = fields.has('method') ? staticText(fields.get('method')) : null;
       const purpose = fields.has('purpose') ? staticText(fields.get('purpose')) : null;
       if (url === null || method === null || purpose === null || !allowed(url, method, purpose)) fail('network:request');

@@ -110,6 +110,7 @@ class ScriptRuntime {
     required ScriptHttp http,
     required ScriptCookies cookies,
     Duration wallLimit = const Duration(seconds: 60),
+    bool deterministicSamples = false,
     void Function(String level, String message)? log,
   }) async {
     final lease = await _acquireLease();
@@ -353,6 +354,7 @@ class ScriptRuntime {
         'method': method,
         'input': input,
         'session': session,
+        'deterministicSamples': deterministicSamples,
         'cookies': cookies.bridgeSnapshot(Uri.parse(school.origin).origin),
       });
       return await result.future;
@@ -401,7 +403,10 @@ Future<void> _worker(Map<String, Object?> args) async {
   var stopped = false;
   final session = Map<String, String>.from(args['session'] as Map);
   var cookieValues = Map<String, Object?>.from(args['cookies'] as Map);
-  final host = ScriptHost(session);
+  final host = ScriptHost(
+    session,
+    deterministicRsa: args['deterministicSamples'] == true,
+  );
   final manifest = args['manifest'] as EduPluginManifest,
       school = args['school'] as SchoolProfile;
   String? fatal;

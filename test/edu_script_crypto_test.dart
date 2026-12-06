@@ -138,6 +138,32 @@ void main() {
         );
       expect(decoder.process(base64Decode(encrypted)), plaintext);
     }
+    final randomSecond = host.call('crypto.rsaEncrypt', [
+      {'publicKeyPem': pem},
+      base64Encode(plaintext),
+    ]) as String;
+    final randomFirst = host.call('crypto.rsaEncrypt', [
+      {'publicKeyPem': pem},
+      base64Encode(plaintext),
+    ]) as String;
+    expect(randomFirst, isNot(equals(randomSecond)));
+    final sampleHostA = ScriptHost({}, deterministicRsa: true);
+    final sampleHostB = ScriptHost({}, deterministicRsa: true);
+    final fixedA = sampleHostA.call('crypto.rsaEncrypt', [
+      {'publicKeyPem': pem},
+      base64Encode(plaintext),
+    ]) as String;
+    final fixedB = sampleHostB.call('crypto.rsaEncrypt', [
+      {'publicKeyPem': pem},
+      base64Encode(plaintext),
+    ]) as String;
+    expect(fixedA, equals(fixedB));
+    final decoder = castle.PKCS1Encoding(castle.RSAEngine())
+      ..init(
+        false,
+        castle.PrivateKeyParameter<castle.RSAPrivateKey>(pair.privateKey),
+      );
+    expect(decoder.process(base64Decode(fixedA)), plaintext);
   });
 
   test('RSA 模数位长必须在 512–4096 之间且指数不超过模数位长', () {
