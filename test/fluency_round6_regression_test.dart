@@ -1,0 +1,579 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as path;
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'package:superxd/app_services.dart';
+import 'package:superxd/app_session.dart';
+import 'package:superxd/app_shell.dart';
+import 'package:superxd/application/quick_nav.dart';
+import 'package:superxd/domain/campus_gateway.dart';
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/quick_nav.dart';
+import 'package:superxd/domain/schedule_store.dart';
+import 'package:superxd/domain/sync_record.dart';
+import 'package:superxd/local/display_settings.dart';
+import 'package:superxd/local/quick_nav_memory.dart';
+import 'package:superxd/page/schedule_editor_page.dart';
+import 'package:superxd/page/schedule_page.dart';
+import 'package:superxd/page/side_drawer.dart';
+import 'package:superxd/page/splash_signature.dart';
+import 'package:superxd/theme/campus_animated_list.dart';
+import 'package:superxd/theme/campus_fog_scroll.dart';
+import 'package:superxd/theme/campus_motion.dart';
+import 'package:superxd/theme/campus_surface.dart';
+import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/glass_panel.dart';
+import 'package:superxd/toolbox/short_video/short_video_page.dart';
+import 'package:superxd/toolbox/short_video/short_video_store.dart';
+import 'package:superxd/toolbox/toolbox_store.dart';
+
+import 'fixture_campus_gateway.dart';
+import 'page_fixture_support.dart';
+import 'toolbox_test_support.dart';
+
+void main() {
+  testWidgets(
+    '今天页侧边栏在签名手写中途推入 GoRouter 子页面时，首帧立即停笔、关顶雾并跨建路由帧冻结最近列表',
+    (tester) async {
+      final fixtures = pageFixtures();
+      final session = AppSession(
+        FixtureAccounts(
+          FixtureCampusGateway(readText: (name) async => fixtures[name]!),
+          signedIn: true,
+        ),
+      );
+      await session.restore();
+      final nav = QuickNav(
+        memory: FileQuickNavMemory.memory(
+          const QuickNavPrefs(recent: ['/grades', '/academic']),
+        ),
+      );
+      final display = DisplaySettings.memory();
+      await display.setGlassMode('full');
+      await tester.pumpWidget(
+        SuperXdApp(
+          session: session,
+          backgroundPhase: .18,
+          services: AppServices(display: display, quickNav: nav),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 首次打开侧栏：先走 240ms 让侧栏越过 .5 进度触发 _ink.forward()，再走 500ms 停在约 30% 落笔中途。
+      await tester.tap(find.byTooltip('侧栏'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 240));
+      await tester.pump(const Duration(milliseconds: 500));
+
+      SplashSignaturePainter signaturePainter() => tester
+          .widgetList<CustomPaint>(
+            find.descendant(
+              of: find.byType(SideDrawerPanel),
+              matching: find.byType(CustomPaint),
+            ),
+          )
+          .map((paint) => paint.painter)
+          .whereType<SplashSignaturePainter>()
+          .single;
+
+      final midStrokeProgress = signaturePainter().progress;
+      expect(midStrokeProgress, greaterThan(.1));
+      expect(midStrokeProgress, lessThan(.9));
+
+      // 在「最近」区域第一项仍是「成绩」；此时点击推入声明式 GoRouter 路由「学业」。
+      final targetItem = find.descendant(
+        of: find.byType(SideDrawerPanel),
+        matching: find.text('学业'),
+      );
+      expect(targetItem, findsOneWidget);
+      final gradesBeforeTap = tester.getTopLeft(
+        find.descendant(
+          of: find.byType(SideDrawerPanel),
+          matching: find.text('成绩'),
+        ),
+      );
+
+      await tester.tap(targetItem);
+      // 第 0 帧：GoRouter 正在挂载目标页，_covering 尚未就绪，但 _launching 已锁住最近列表且停掉签名动画。
+      await tester.pump();
+      final progressAtLaunch = signaturePainter().progress;
+      final gradesFrame0 = tester.getTopLeft(
+        find.descendant(
+          of: find.byType(SideDrawerPanel),
+          matching: find.text('成绩'),
+        ),
+      );
+      expect(
+        gradesFrame0.dy,
+        gradesBeforeTap.dy,
+        reason: '推入 GoRouter 页面首帧最近列表保持冻结不重排，避免与冷进页抢占主线程',
+      );
+
+      await tester.pump(const Duration(milliseconds: 80));
+      final drawerFog = tester.widget<CampusFogScroll>(
+        find
+            .descendant(
+              of: find.byType(SideDrawerPanel),
+              matching: find.byType(CampusFogScroll),
+            )
+            .first,
+      );
+      expect(drawerFog.blur, isFalse);
+      expect(
+        signaturePainter().progress,
+        progressAtLaunch,
+        reason: '360ms 页面滑入期间左上角签名立即停笔，不再每帧提取贝塞尔子路径刷新纹理',
+      );
+
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox());
+      display.dispose();
+      session.dispose();
+    },
+  );
+
+  testWidgets(
+    '课程管理页长课表改为懒加载且旁路静止裁剪层，热缓存命中时转场中途读库完成不触发二次重绘，路由诊断记实名',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(391, 852));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final logs = <String>[];
+      final prevLog = campusLog;
+      final prevDiag = campusDiagnostics;
+      campusLog = logs.add;
+      campusDiagnostics = true;
+      addTearDown(() {
+        campusLog = prevLog;
+        campusDiagnostics = prevDiag;
+      });
+
+      final fixtures = {
+        for (final name in [
+          'schedule.json',
+          'grades.json',
+          'bells.json',
+          'grades.empty.json',
+          'bells.empty.json',
+        ])
+          name: File('assets/fixtures/$name').readAsStringSync(),
+      };
+      final manyCourses = [
+        for (var i = 0; i < 24; i++)
+          CourseRecord(
+            localId: 'course_$i',
+            courseCode: 'CS${100 + i}',
+            courseName: '合成专业课程第${(i + 1).toString().padLeft(2, '0')}门',
+            sectionId: '01',
+            teacherName: '合成教师${(i % 6) + 1}',
+            credit: 2,
+            meetings: [
+              CourseMeeting(
+                weekday: (i ~/ 4) + 1,
+                periodStart: ((i % 4) * 2) + 1,
+                periodEnd: ((i % 4) * 2) + 2,
+                weeks: const [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                place: '合成教学楼${(i % 4) + 1}0${(i % 5) + 1}',
+              ),
+            ],
+          ),
+      ];
+      final gateway = _WarmDelayedScheduleGateway(
+        readText: (name) async => fixtures[name]!,
+        courses: manyCourses,
+        readDelay: const Duration(milliseconds: 40),
+      );
+      await tester.runAsync(gateway.prime);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          locale: const Locale('zh', 'CN'),
+          supportedLocales: const [Locale('zh', 'CN')],
+          localizationsDelegates: GlobalMaterialLocalizations.delegates,
+          home: SchedulePage(gateway: gateway),
+        ),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 120)),
+      );
+      await tester.pumpAndSettle();
+
+      // 从课表页点「管理课程」推入 ScheduleEditorPage。
+      await tester.tap(find.byTooltip('管理课程'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(logs, contains('[Route] action=push page=ScheduleEditorPage'));
+
+      // 首帧依靠 peekSchedule + peekBells 同步直出，且 26 门课只按需挂载视口可见的少量卡片。
+      expect(
+        find.descendant(
+          of: find.byType(ScheduleEditorPage),
+          matching: find.text('合成专业课程第01门'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(ScheduleEditorPage),
+          matching: find.text('合成专业课程第24门'),
+        ),
+        findsNothing,
+        reason: '视口外的远端课程卡片懒加载不提前构建',
+      );
+      final sliverList = tester.renderObject<RenderSliverList>(
+        find
+            .descendant(
+              of: find.byType(ScheduleEditorPage),
+              matching: find.byType(SliverList),
+            )
+            .last,
+      );
+      var mountedCards = 0;
+      for (
+        RenderBox? child = sliverList.firstChild;
+        child != null;
+        child = sliverList.childAfter(child)
+      ) {
+        mountedCards++;
+      }
+      expect(mountedCards, lessThanOrEqualTo(9), reason: '首帧只构建屏内可见课程卡，不再一口气排完 26 张卡');
+
+      // 静止态条目不挂 SizeTransition / FadeTransition，课程卡本身不挂 ClipRRectLayer。
+      expect(
+        find.descendant(
+          of: find.byType(ScheduleEditorPage),
+          matching: find.byType(SizeTransition),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(ScheduleEditorPage),
+          matching: find.byType(FadeTransition),
+        ),
+        findsNothing,
+      );
+      final firstCardSurface = tester.widget<CampusSurface>(
+        find
+            .descendant(
+              of: find.byType(ScheduleEditorPage),
+              matching: find.byType(CampusSurface),
+            )
+            .first,
+      );
+      expect(firstCardSurface.clipBehavior, Clip.none);
+
+      // 推进到转场第 60ms（异步 readSchedule/readBells 40ms 已返回且内容与热缓存一致）：卡片子树不应被重新标脏重排。
+      final firstCardRender = tester.renderObject(
+        find.descendant(
+          of: find.byType(ScheduleEditorPage),
+          matching: find.text('合成专业课程第01门'),
+        ),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 60)),
+      );
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(gateway.readScheduleCalls, greaterThanOrEqualTo(1));
+      expect(
+        firstCardRender.debugNeedsLayout,
+        isFalse,
+        reason: '热缓存与异步读库一致时跳过转场中途冗余 setState',
+      );
+
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'CampusAnimatedColumn 与 CampusAnimatedSliverList 静止态零过渡包装层，增删时平滑展开收起并在落定后卸掉图层',
+    (tester) async {
+      var items = ['甲', '乙', '丙'];
+      late StateSetter rebuild;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: CampusMotion(
+            child: Scaffold(
+              body: StatefulBuilder(
+                builder: (context, setState) {
+                  rebuild = setState;
+                  return CustomScrollView(
+                    slivers: [
+                      SliverToBoxAdapter(
+                        child: CampusAnimatedColumn(
+                          children: [
+                            for (final item in items)
+                              SizedBox(
+                                key: ValueKey('col-$item'),
+                                height: 40,
+                                child: Text('列-$item'),
+                              ),
+                          ],
+                        ),
+                      ),
+                      CampusAnimatedSliverList<String>(
+                        items: items,
+                        keyOf: (item) => ValueKey('sliver-$item'),
+                        itemBuilder: (context, item, index, count) => SizedBox(
+                          height: 40,
+                          child: Text('片-$item'),
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(SizeTransition), findsNothing, reason: '初次静止渲染零 SizeTransition');
+      expect(find.byType(FadeTransition), findsNothing, reason: '初次静止渲染零 FadeTransition');
+
+      // 插入一项、删除一项：仅变动项临时挂载过渡层，其余未动项保持裸直出。
+      rebuild(() => items = ['甲', '丁', '丙']);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(find.byType(SizeTransition), findsWidgets);
+      expect(find.text('列-乙'), findsOneWidget, reason: '删除项在过渡期内收起淡出');
+      expect(find.text('列-丁'), findsOneWidget, reason: '新增项在过渡期内展开淡入');
+
+      await tester.pumpAndSettle();
+      expect(find.text('列-乙'), findsNothing);
+      expect(find.text('片-乙'), findsNothing);
+      expect(find.text('列-丁'), findsOneWidget);
+      expect(find.text('片-丁'), findsOneWidget);
+      expect(
+        find.byType(SizeTransition),
+        findsNothing,
+        reason: '增删动画落定后立即卸掉裁剪与透明度包装层',
+      );
+      expect(find.byType(FadeTransition), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    '90Hz 高刷屏下 CampusFirstFrameVsync 精准补偿约 20ms 的单帧超预算卡顿，且 GPU 管线与字形图集预热零异常',
+    (tester) async {
+      tester.view.display.refreshRate = 90;
+      addTearDown(tester.view.display.resetRefreshRate);
+
+      late NavigatorState navigator;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: Builder(
+            builder: (context) {
+              navigator = Navigator.of(context);
+              return const Scaffold(body: Text('首页'));
+            },
+          ),
+        ),
+      );
+
+      final vsync = CampusFirstFrameVsync(navigator);
+      final controller = AnimationController(
+        duration: const Duration(milliseconds: 360),
+        vsync: vsync,
+      );
+
+      unawaited(controller.forward());
+      await tester.pump();
+      // 首拍（t=0）就绪后，真实等待 22ms 模拟主线程构建/光栅卡顿（在 60Hz 旧阈值 24ms 下会被漏判跳过，90Hz 下应压缩为约 11.1ms 单帧步进）。
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 22)),
+      );
+      await tester.pump(const Duration(milliseconds: 22));
+      expect(
+        controller.value,
+        lessThan(14 / 360),
+        reason: '90Hz 下 22ms 慢帧被收窄为约 11.1ms 单帧步进，不直接跳过两帧滑入行程',
+      );
+
+      await tester.runAsync(() async {
+        await warmCampusGlassPipelines();
+        await warmCampusTextAtlas(
+          fontFamily: 'Maple Mono NF CN',
+          devicePixelRatio: 3.38,
+          textScaler: const TextScaler.linear(0.85),
+          samples: const ['视频解析', '最近解析', '管理课程'],
+        );
+      });
+      expect(tester.takeException(), isNull);
+      controller.dispose();
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'ShortVideoStore 冷打开未超上限且无过期项时跳过写事务，过期项仍正常清理；ShortVideoPage 最近解析走懒加载分组卡',
+    (tester) async {
+      sqfliteFfiInit();
+      databaseFactory = databaseFactoryFfi;
+      final tempDir = Directory.systemTemp.createTempSync('sv_store_r6_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final legacyPath = path.join(tempDir.path, 'toolbox.db');
+      final storePath = path.join(tempDir.path, 'short_video.db');
+
+      int? dataVersion;
+      await tester.runAsync(() async {
+        final legacy = await ToolboxStore.open(legacyPath);
+        final first = await ShortVideoStore.open(storePath, legacy: legacy);
+        for (var i = 0; i < 5; i++) {
+          await first.addHistory(
+            id: 'h_$i',
+            sourceUrl: Uri.parse('https://example.com/v/$i'),
+            providerId: 'svparse',
+            title: '近期合成作品标题 $i',
+            kind: 'video',
+          );
+        }
+        await first.close();
+
+        final probe = await databaseFactory.openDatabase(
+          storePath,
+          options: OpenDatabaseOptions(readOnly: true),
+        );
+        final before =
+            (await probe.rawQuery('PRAGMA data_version')).single['data_version']
+                as int;
+        final reopened = await ShortVideoStore.open(storePath, legacy: legacy);
+        final after =
+            (await probe.rawQuery('PRAGMA data_version')).single['data_version']
+                as int;
+        dataVersion = after - before;
+        expect(reopened.recentHistory, hasLength(5));
+        await reopened.close();
+        await probe.close();
+        await legacy.close();
+      });
+      expect(
+        dataVersion,
+        0,
+        reason: '未超 80 条且无 30 天过期记录时，冷打开零 DELETE 写事务',
+      );
+
+      final fixture = ToolboxFixture();
+      await tester.runAsync(() async {
+        await fixture.initialize();
+        for (var i = 0; i < 5; i++) {
+          await fixture.shortVideo.store.addHistory(
+            id: 'item_$i',
+            sourceUrl: Uri.parse('https://example.com/item/$i'),
+            providerId: 'svparse',
+            title: '最近解析合成条目 $i',
+            kind: 'video',
+          );
+        }
+      });
+      addTearDown(() => tester.runAsync(fixture.close));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: ShortVideoPage(runtime: fixture.runtime),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(
+          of: find.byType(ShortVideoPage),
+          matching: find.byType(CampusSliverCard),
+        ),
+        findsOneWidget,
+        reason: '最近解析列表走按需构建的 CampusSliverCard，不再包在整卡 Clip.antiAlias 的 Column 中',
+      );
+      expect(find.text('最近解析合成条目 4'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+}
+
+class _WarmDelayedScheduleGateway extends FixtureCampusGateway
+    implements WarmCampusGateway {
+  _WarmDelayedScheduleGateway({
+    required super.readText,
+    required this.courses,
+    required this.readDelay,
+  });
+
+  late TermRef term;
+  final List<CourseRecord> courses;
+  final Duration readDelay;
+  ScheduleView? _warmSchedule;
+  BellsView? _warmBells;
+  int readScheduleCalls = 0;
+
+  Future<void> prime() async {
+    await restoreSession();
+    term = (await listTerms()).data!.first;
+    await saveScheduleRevision(
+      term,
+      courses,
+      '预置26门合成课',
+      expectedRevisionId: null,
+    );
+    await setTermStart(term, '2025-09-01');
+    _warmSchedule = (await super.readSchedule(ScheduleScope.term(term))).data;
+    _warmBells = (await super.readBells(term)).data;
+  }
+
+  @override
+  List<TermRef>? peekTerms() => [term];
+
+  @override
+  ScheduleView? peekSchedule(ScheduleScope scope) =>
+      scope.kind == 'term' && scope.term.key == term.key ? _warmSchedule : null;
+
+  @override
+  BellsView? peekBells(TermRef target) =>
+      target.key == term.key ? _warmBells : null;
+
+  @override
+  ({GradesView view, String fetchedAt})? peekGrades(TermRef term) => null;
+
+  @override
+  List<GradeTermOverview>? peekGradeYear(String year) => null;
+
+  @override
+  (bool, SyncRecord?) peekLatestSyncRecord() => (false, null);
+
+  @override
+  Future<GatewayResult<SyncRecord?>> readLatestSyncRecord() async {
+    final all = await readSyncRecords();
+    return GatewayResult(
+      ok: all.ok,
+      source: all.source,
+      fetchedAt: all.fetchedAt,
+      error: all.error,
+      needsInput: all.needsInput,
+      data: all.data?.firstOrNull,
+    );
+  }
+
+  @override
+  Future<GatewayResult<ScheduleView>> readSchedule(ScheduleScope scope) async {
+    readScheduleCalls++;
+    await Future<void>.delayed(readDelay);
+    return super.readSchedule(scope);
+  }
+
+  @override
+  Future<GatewayResult<BellsView>> readBells(TermRef target) async {
+    await Future<void>.delayed(readDelay);
+    return super.readBells(target);
+  }
+}

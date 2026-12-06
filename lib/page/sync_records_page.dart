@@ -58,24 +58,31 @@ class _SyncRecordsPageState extends State<SyncRecordsPage> {
         null => const CampusLoading(label: '正在读取'),
         GatewayResult(ok: false, :final error) => CampusLoadError(message: error?.message ?? '读取失败', onRetry: _load),
         GatewayResult(:final data) when data == null || data.isEmpty => Center(child: Text('还没有同步记录', style: secondary)),
-        GatewayResult(:final data) => ListView(padding: campusScrollPadding(context, const EdgeInsets.all(16)), children: [
-          for (final record in data!)
-            CampusSurface(
-              margin: const EdgeInsets.only(bottom: 12),
-              onTap: () async {
-                await Navigator.of(context).push(CampusPageRoute<void>(builder: (context) => SyncRecordPage(gateway: widget.gateway, autoSync: widget.autoSync, record: record)));
-                if (mounted) await _load();
-              },
-              child: Row(children: [
-                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  DotSeparatedText('${record.trigger == SyncTrigger.auto ? '自动' : '手动'} · ${formatCampusRelative(record.at.toIso8601String())}', style: secondary),
-                  const SizedBox(height: 4),
-                  Text(syncRecordHeadline(record), style: TextStyle(fontSize: 16, color: palette.onSurface)),
-                ])),
-                const CampusIcon(CampusIcons.next),
-              ]),
-            ),
-        ]),
+        GatewayResult(:final data) => ListView.builder(
+          addAutomaticKeepAlives: false,
+          padding: campusScrollPadding(context, const EdgeInsets.all(16)),
+          itemCount: data!.length,
+          itemBuilder: (context, index) {
+            final record = data[index];
+            return RepaintBoundary(
+              child: CampusSurface(
+                margin: const EdgeInsets.only(bottom: 12),
+                onTap: () async {
+                  await Navigator.of(context).push(CampusPageRoute<void>(name: 'SyncRecordPage', builder: (context) => SyncRecordPage(gateway: widget.gateway, autoSync: widget.autoSync, record: record)));
+                  if (mounted) await _load();
+                },
+                child: Row(children: [
+                  Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    DotSeparatedText('${record.trigger == SyncTrigger.auto ? '自动' : '手动'} · ${formatCampusRelative(record.at.toIso8601String())}', style: secondary),
+                    const SizedBox(height: 4),
+                    Text(syncRecordHeadline(record), style: TextStyle(fontSize: 16, color: palette.onSurface)),
+                  ])),
+                  const CampusIcon(CampusIcons.next),
+                ]),
+              ),
+            );
+          },
+        ),
       })))),
     );
   }

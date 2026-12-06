@@ -95,6 +95,7 @@ class _ScheduleHistoryPageState extends State<ScheduleHistoryPage> {
     final restored = await Navigator.push<bool>(
       context,
       CampusPageRoute(
+        name: 'ScheduleRevisionPreviewPage',
         builder: (context) => _RevisionPreview(
           gateway: widget.gateway,
           term: widget.term,

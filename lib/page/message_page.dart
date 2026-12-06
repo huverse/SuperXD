@@ -85,13 +85,14 @@ class _MessagePageState extends State<MessagePage> {
   // 从会话、添加好友返回时刷新一次：期间可能有新消息或新好友。
   Future<void> _open(String friendId) async {
     await Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(
+      name: 'ConversationPage',
       builder: (_) => ConversationPage(social: _social, friendId: friendId, gateway: widget.gateway, openVideo: widget.openVideo),
     ));
     if (mounted) await _refresh();
   }
 
   Future<void> _add() async {
-    final friendId = await Navigator.of(context, rootNavigator: true).push<String>(CampusPageRoute(builder: (_) => FriendAddPage(social: _social, scan: widget.scan)));
+    final friendId = await Navigator.of(context, rootNavigator: true).push<String>(CampusPageRoute(name: 'FriendAddPage', builder: (_) => FriendAddPage(social: _social, scan: widget.scan)));
     if (!mounted) return;
     if (friendId != null) {
       await _open(friendId);
@@ -132,7 +133,7 @@ class _MessagePageState extends State<MessagePage> {
         label: '面对面',
         size: 44,
         icon: const CampusIcon(CampusIcons.nearby),
-        onPressed: () => Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(builder: (_) => NearbyPage(nearby: nearby, gateway: widget.gateway, openVideo: widget.openVideo))),
+        onPressed: () => Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(name: 'NearbyPage', builder: (_) => NearbyPage(nearby: nearby, gateway: widget.gateway, openVideo: widget.openVideo))),
       )),
       Expanded(child: social == null
           ? const _CenteredText('当前版本未配置私信服务')

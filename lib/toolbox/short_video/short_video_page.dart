@@ -376,202 +376,218 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
             builder: (context, _) => Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 800),
-                child: ListView(
-                  addAutomaticKeepAlives: false,
-                  padding: campusScrollPadding(context, const EdgeInsets.all(16)),
-                  children: [
-                    RepaintBoundary(
-                      child: CampusSurface(
-                        padding: EdgeInsets.fromLTRB(16, campusFieldGap(context), 16, 16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            CampusMenuField<String>(
-                              label: '解析来源',
-                              value: controller.selected,
-                              items: [
-                                const CampusMenuItem(
-                                  value: ParseCoordinator.automatic,
-                                  label: '自动',
-                                ),
-                                for (final provider
-                                    in controller.coordinator.providers.values)
-                                  CampusMenuItem(
-                                    value: provider.source.id,
-                                    label: provider.source.name,
-                                  ),
-                              ],
-                              onChanged: _prompting
-                                  ? null
-                                  : (value) {
-                                      _inputVersion++;
-                                      controller.select(value).catchError((
-                                        Object error,
-                                        StackTrace stack,
-                                      ) {
-                                        campusLog(
-                                          '[ShortVideo] action=select errorType=${error.runtimeType}\n$stack',
-                                        );
-                                      });
-                                    },
-                            ),
-                            SizedBox(height: campusFieldGap(context)),
-                            TextField(
-                              controller: _input,
-                              enabled: !_prompting,
-                              minLines: 2,
-                              maxLines: 5,
-                              maxLength: 8192,
-                              keyboardType: TextInputType.url,
-                              style: const TextStyle(fontSize: 16),
-                              decoration: const InputDecoration(
-                                labelText: '作品链接',
-                                hintText: '粘贴链接或分享内容',
-                                counterText: '',
-                              ),
-                              onChanged: (_) {
-                                _inputVersion++;
-                                controller.invalidate();
-                                if (_message != null) setState(() => _message = null);
-                              },
-                            ),
-                            const SizedBox(height: 12),
-                            ValueListenableBuilder<TextEditingValue>(
-                              valueListenable: _input,
-                              builder: (context, inputValue, _) => Wrap(
-                                spacing: 8,
-                                runSpacing: 8,
+                child: CustomScrollView(
+                  slivers: [
+                    SliverPadding(
+                      padding: EdgeInsets.fromLTRB(16, 16, 16, _recent.isEmpty ? 16 : 0),
+                      sliver: SliverList.list(
+                        addAutomaticKeepAlives: false,
+                        children: [
+                          RepaintBoundary(
+                            child: CampusSurface(
+                              padding: EdgeInsets.fromLTRB(16, campusFieldGap(context), 16, 16),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
-                                  OutlinedButton.icon(
-                                    onPressed: _prompting
+                                  CampusMenuField<String>(
+                                    label: '解析来源',
+                                    value: controller.selected,
+                                    items: [
+                                      const CampusMenuItem(
+                                        value: ParseCoordinator.automatic,
+                                        label: '自动',
+                                      ),
+                                      for (final provider
+                                          in controller.coordinator.providers.values)
+                                        CampusMenuItem(
+                                          value: provider.source.id,
+                                          label: provider.source.name,
+                                        ),
+                                    ],
+                                    onChanged: _prompting
                                         ? null
-                                        : () async {
-                                            try {
-                                              final value = await Clipboard.getData(
-                                                Clipboard.kTextPlain,
-                                              );
-                                              if (mounted && value?.text != null) {
-                                                _replace(value!.text!);
-                                              }
-                                            } catch (error, stack) {
+                                        : (value) {
+                                            _inputVersion++;
+                                            controller.select(value).catchError((
+                                              Object error,
+                                              StackTrace stack,
+                                            ) {
                                               campusLog(
-                                                '[ShortVideo] action=paste errorType=${error.runtimeType}\n$stack',
+                                                '[ShortVideo] action=select errorType=${error.runtimeType}\n$stack',
                                               );
-                                            }
+                                            });
                                           },
-                                    icon: const CampusIcon(CampusIcons.paste),
-                                    label: const Text('粘贴'),
                                   ),
-                                  if (inputValue.text.isNotEmpty)
-                                    TextButton.icon(
-                                      onPressed: _prompting
-                                          ? null
-                                          : () => _replace(''),
-                                      icon: const CampusIcon(CampusIcons.close),
-                                      label: const Text('清空'),
+                                  SizedBox(height: campusFieldGap(context)),
+                                  TextField(
+                                    controller: _input,
+                                    enabled: !_prompting,
+                                    minLines: 2,
+                                    maxLines: 5,
+                                    maxLength: 8192,
+                                    keyboardType: TextInputType.url,
+                                    style: const TextStyle(fontSize: 16),
+                                    decoration: const InputDecoration(
+                                      labelText: '作品链接',
+                                      hintText: '粘贴链接或分享内容',
+                                      counterText: '',
                                     ),
-                                  FilledButton(
-                                    style: campusProminent,
-                                    onPressed:
-                                        _prompting ||
-                                            controller.busy ||
-                                            inputValue.text.trim().isEmpty
-                                        ? null
-                                        : () => _parse(),
-                                    child: CampusBusyContent(
-                                      busy: controller.busy,
-                                      label: '解析',
-                                      busyLabel: '解析中',
-                                      icon: const CampusIcon(CampusIcons.parse),
+                                    onChanged: (_) {
+                                      _inputVersion++;
+                                      controller.invalidate();
+                                      if (_message != null) setState(() => _message = null);
+                                    },
+                                  ),
+                                  const SizedBox(height: 12),
+                                  ValueListenableBuilder<TextEditingValue>(
+                                    valueListenable: _input,
+                                    builder: (context, inputValue, _) => Wrap(
+                                      spacing: 8,
+                                      runSpacing: 8,
+                                      children: [
+                                        OutlinedButton.icon(
+                                          onPressed: _prompting
+                                              ? null
+                                              : () async {
+                                                  try {
+                                                    final value = await Clipboard.getData(
+                                                      Clipboard.kTextPlain,
+                                                    );
+                                                    if (mounted && value?.text != null) {
+                                                      _replace(value!.text!);
+                                                    }
+                                                  } catch (error, stack) {
+                                                    campusLog(
+                                                      '[ShortVideo] action=paste errorType=${error.runtimeType}\n$stack',
+                                                    );
+                                                  }
+                                                },
+                                          icon: const CampusIcon(CampusIcons.paste),
+                                          label: const Text('粘贴'),
+                                        ),
+                                        if (inputValue.text.isNotEmpty)
+                                          TextButton.icon(
+                                            onPressed: _prompting
+                                                ? null
+                                                : () => _replace(''),
+                                            icon: const CampusIcon(CampusIcons.close),
+                                            label: const Text('清空'),
+                                          ),
+                                        FilledButton(
+                                          style: campusProminent,
+                                          onPressed:
+                                              _prompting ||
+                                                  controller.busy ||
+                                                  inputValue.text.trim().isEmpty
+                                              ? null
+                                              : () => _parse(),
+                                          child: CampusBusyContent(
+                                            busy: controller.busy,
+                                            label: '解析',
+                                            busyLabel: '解析中',
+                                            icon: const CampusIcon(CampusIcons.parse),
+                                          ),
+                                        ),
+                                        if (controller.busy)
+                                          TextButton.icon(
+                                            onPressed: () {
+                                              _inputVersion++;
+                                              controller.cancel();
+                                            },
+                                            icon: const CampusIcon(CampusIcons.close),
+                                            label: const Text('取消'),
+                                          ),
+                                      ],
                                     ),
                                   ),
-                                  if (controller.busy)
-                                    TextButton.icon(
-                                      onPressed: () {
-                                        _inputVersion++;
-                                        controller.cancel();
-                                      },
-                                      icon: const CampusIcon(CampusIcons.close),
-                                      label: const Text('取消'),
+                                  if (controller.attempting case final id?)
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 12),
+                                      child: Text(
+                                        '正在尝试 ${controller.coordinator.providers[id]!.source.name}',
+                                      ),
+                                    ),
+                                  if (_message != null || controller.error != null)
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 12),
+                                      child: Text(
+                                        _message ?? controller.error!,
+                                        style: TextStyle(
+                                          color: CampusPalette.of(context).danger,
+                                        ),
+                                      ),
                                     ),
                                 ],
                               ),
                             ),
-                            if (controller.attempting case final id?)
-                              Padding(
-                                padding: const EdgeInsets.only(top: 12),
-                                child: Text(
-                                  '正在尝试 ${controller.coordinator.providers[id]!.source.name}',
-                                ),
-                              ),
-                            if (_message != null || controller.error != null)
-                              Padding(
-                                padding: const EdgeInsets.only(top: 12),
-                                child: Text(
-                                  _message ?? controller.error!,
-                                  style: TextStyle(
-                                    color: CampusPalette.of(context).danger,
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 4,
-                      children: [
-                        ListenableBuilder(
-                          listenable: widget.runtime.downloads,
-                          builder: (context, _) {
-                            final active = _service.downloadTasks.where((item) => !item.terminal).length;
-                            return TextButton.icon(
-                              onPressed: _downloads,
-                              icon: const CampusIcon(CampusIcons.download),
-                              label: Text(active > 0 ? '下载管理（$active）' : '下载管理'),
-                            );
-                          },
-                        ),
-                        TextButton.icon(
-                          onPressed: _settings,
-                          icon: const CampusIcon(CampusIcons.settings),
-                          label: const Text('设置'),
-                        ),
-                      ],
-                    ),
-                    if (_recent.isNotEmpty) ...[
-                      const SizedBox(height: 8),
-                      Row(
-                        children: [
-                          Expanded(child: Text('最近解析', style: Theme.of(context).textTheme.titleMedium)),
-                          TextButton.icon(
-                            onPressed: _history,
-                            iconAlignment: IconAlignment.end,
-                            icon: const CampusIcon(CampusIcons.next),
-                            label: const Text('全部'),
                           ),
+                          const SizedBox(height: 16),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 4,
+                            children: [
+                              ListenableBuilder(
+                                listenable: widget.runtime.downloads,
+                                builder: (context, _) {
+                                  final active = _service.downloadTasks.where((item) => !item.terminal).length;
+                                  return TextButton.icon(
+                                    onPressed: _downloads,
+                                    icon: const CampusIcon(CampusIcons.download),
+                                    label: Text(active > 0 ? '下载管理（$active）' : '下载管理'),
+                                  );
+                                },
+                              ),
+                              TextButton.icon(
+                                onPressed: _settings,
+                                icon: const CampusIcon(CampusIcons.settings),
+                                label: const Text('设置'),
+                              ),
+                            ],
+                          ),
+                          if (_recent.isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            Row(
+                              children: [
+                                Expanded(child: Text('最近解析', style: Theme.of(context).textTheme.titleMedium)),
+                                TextButton.icon(
+                                  onPressed: _history,
+                                  iconAlignment: IconAlignment.end,
+                                  icon: const CampusIcon(CampusIcons.next),
+                                  label: const Text('全部'),
+                                ),
+                              ],
+                            ),
+                          ],
                         ],
                       ),
-                      RepaintBoundary(
-                        child: CampusSurface(
-                          padding: const EdgeInsets.symmetric(vertical: 4),
-                          child: Column(
-                            children: [
-                              for (final row in _recent)
-                                ParseHistoryTile(
+                    ),
+                    if (_recent.isNotEmpty)
+                      SliverPadding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                        sliver: CampusSliverCard(
+                          inset: 4,
+                          sliver: SliverList.builder(
+                            addAutomaticKeepAlives: false,
+                            itemCount: _recent.length,
+                            itemBuilder: (context, index) {
+                              final row = _recent[index];
+                              return CampusCardRow(
+                                first: index == 0,
+                                last: index == _recent.length - 1,
+                                inset: 4,
+                                child: ParseHistoryTile(
                                   row: row,
                                   providers: controller.coordinator.providers,
                                   onTap: _prompting || controller.busy
                                       ? null
                                       : () => _open(row['source_url'] as String, row['provider_id'] as String),
                                 ),
-                            ],
+                              );
+                            },
                           ),
                         ),
                       ),
-                    ],
+                    const CampusScrollTail(),
                   ],
                 ),
               ),

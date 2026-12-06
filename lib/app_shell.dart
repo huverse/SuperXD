@@ -52,6 +52,7 @@ import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/status_bar_scroll.dart';
 import 'package:superxd/theme/wallpaper_tone.dart';
+import 'package:superxd/toolbox/short_video/short_video_service.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
@@ -98,12 +99,13 @@ class _SuperXdAppState extends State<SuperXdApp> {
     },
     // 课堂签到二维码、代签二维码与好友二维码共用扫码页，认不认由调用方给的 accept 决定。
     scanQrCode: (context, hint, accept, {then}) => Navigator.of(context).push<String>(
-      CampusPageRoute(builder: (_) => QrScanPage(hint: hint, accept: accept, then: then)),
+      CampusPageRoute(name: 'QrScanPage', builder: (_) => QrScanPage(hint: hint, accept: accept, then: then)),
     ),
     // 多人连签的二维码签到：取景页一直开着，签完所有人自动关。
     watchQrCode: (context, {required hint, required accept, required onCode, required until, required status}) =>
         Navigator.of(context).push<void>(
           CampusPageRoute(
+            name: 'QrScanPage',
             builder: (_) => QrScanPage(hint: hint, accept: accept, onCode: onCode, until: until, status: status),
           ),
         ),
@@ -140,8 +142,8 @@ class _SuperXdAppState extends State<SuperXdApp> {
     null => null,
   };
 
+  final _accountKey = GlobalKey<_AccountAppState>();
   Timer? _warmTimer;
-  VoidCallback? _warmSplashListener;
 
   @override
   void initState() {
@@ -152,30 +154,20 @@ class _SuperXdAppState extends State<SuperXdApp> {
       unawaited(warmCampusGlassPipelines());
       final splashGone = widget.splashGone;
       if (splashGone != null && widget.services.toolbox == null) {
-        void scheduleWarm([Duration delay = const Duration(milliseconds: 240)]) {
+        // 开屏画作遮盖期间下方应用处于 Offstage 静息态：趁开屏书写签名时提前打开百宝箱库并预热二级页字形图集，
+        // 避免推迟到开屏溶解后与用户首轮拉开侧栏、点进视频解析竞争主线程、磁盘 I/O 与 GPU 字形上传预算。
+        void scheduleWarm([Duration delay = const Duration(milliseconds: 280)]) {
           _warmTimer?.cancel();
           _warmTimer = Timer(delay, () {
             if (!mounted) return;
-            // 页面滑入或切栏正在进行时顺延预热，不与转场峰值争抢主线程与磁盘 I/O。
-            if (campusInteractionActive.value) {
+            if (splashGone.value && campusInteractionActive.value) {
               scheduleWarm(const Duration(milliseconds: 220));
               return;
             }
             unawaited(_warmToolbox());
           });
         }
-        if (splashGone.value) {
-          scheduleWarm();
-        } else {
-          void warmAfterSplash() {
-            if (!splashGone.value) return;
-            splashGone.removeListener(warmAfterSplash);
-            _warmSplashListener = null;
-            if (mounted) scheduleWarm();
-          }
-          _warmSplashListener = warmAfterSplash;
-          splashGone.addListener(warmAfterSplash);
-        }
+        scheduleWarm(splashGone.value ? const Duration(milliseconds: 200) : const Duration(milliseconds: 320));
       }
     });
     final shortcuts = _shortcuts;
@@ -194,10 +186,75 @@ class _SuperXdAppState extends State<SuperXdApp> {
     if (_shortcuts?.pending.value != null) widget.services.moments?.taskLaunch();
   }
 
+  static const _warmSamples = [
+    '视频解析',
+    '解析来源',
+    '自动',
+    '作品链接',
+    '粘贴链接或分享内容',
+    '粘贴',
+    '清空',
+    '解析',
+    '下载管理',
+    '设置',
+    '最近解析',
+    '全部',
+    '视频',
+    '图集',
+    '今天',
+    '昨天',
+    '管理课程',
+    '新增课程',
+    '历史版本',
+    '清空本学期课程',
+    '第1–16周',
+    '周一二三四五六日节',
+  ];
+
+  static const _warmIcons = [
+    CampusIcons.back,
+    CampusIcons.expand,
+    CampusIcons.paste,
+    CampusIcons.parse,
+    CampusIcons.download,
+    CampusIcons.settings,
+    CampusIcons.next,
+    CampusIcons.video,
+    CampusIcons.images,
+    CampusIcons.manage,
+    CampusIcons.history,
+    CampusIcons.add,
+    CampusIcons.delete,
+  ];
+
   Future<void> _warmToolbox() async {
     try {
       await _toolbox.initialize();
-      await _toolbox.service('short_video');
+      final shortVideo = await _toolbox.service<ShortVideoService>(ShortVideoService.serviceId);
+      if (!mounted) return;
+      final navContext = _accountKey.currentState?._router.routerDelegate.navigatorKey.currentContext;
+      final view = WidgetsBinding.instance.platformDispatcher.views.firstOrNull;
+      final fontFamily = navContext != null && navContext.mounted
+          ? Theme.of(navContext).textTheme.bodyMedium?.fontFamily
+          : (widget.services.display?.fontFamily ?? 'Maple Mono NF CN');
+      final textScaler = navContext != null && navContext.mounted
+          ? MediaQuery.textScalerOf(navContext)
+          : TextScaler.noScaling;
+      final dpr = navContext != null && navContext.mounted
+          ? MediaQuery.devicePixelRatioOf(navContext)
+          : (view?.devicePixelRatio ?? 3.0);
+      await warmCampusTextAtlas(
+        fontFamily: fontFamily,
+        textScaler: textScaler,
+        devicePixelRatio: dpr,
+        samples: [
+          ..._warmSamples,
+          for (final provider in shortVideo.coordinator.providers.values) provider.source.name,
+          for (final row in shortVideo.store.recentHistory)
+            if (row['title'] case final String title when title.isNotEmpty) title,
+        ],
+        icons: _warmIcons,
+      );
     } on MissingPluginException {
       // 纯组件测试未挂载平台目录通道时静默跳过后台预热。
     } catch (error, stack) {
@@ -208,9 +265,6 @@ class _SuperXdAppState extends State<SuperXdApp> {
   @override
   void dispose() {
     _warmTimer?.cancel();
-    if (_warmSplashListener case final listener?) {
-      widget.splashGone?.removeListener(listener);
-    }
     _shortcuts?.pending.removeListener(_onShortcutLaunch);
     _shortcuts?.dispose();
     if (widget.services.toolbox == null) {
@@ -225,7 +279,10 @@ class _SuperXdAppState extends State<SuperXdApp> {
     return ListenableBuilder(
       listenable: widget.session,
       // [人工决策-2026-09-24 20:40:27] 账号切换成功才替换页面上下文；旧账号路由和内存状态不能带入新账号。
-      builder: (context, child) => _AccountApp(key: ValueKey(widget.session.generation), session: widget.session, services: widget.services, toolbox: _toolbox, playground: _playground, shortcuts: _shortcuts, splashGone: widget.splashGone, backgroundPhase: widget.backgroundPhase),
+      builder: (context, child) => KeyedSubtree(
+        key: ValueKey(widget.session.generation),
+        child: _AccountApp(key: _accountKey, session: widget.session, services: widget.services, toolbox: _toolbox, playground: _playground, shortcuts: _shortcuts, splashGone: widget.splashGone, backgroundPhase: widget.backgroundPhase),
+      ),
     );
   }
 }
@@ -523,7 +580,7 @@ class _AccountAppState extends State<_AccountApp> {
         openAccount: widget.services.appAccounts == null ? null : (context) => pushAppAccountPage(context, widget.services, saveRewardPicture: saveRewardPicture),
         openMessages: widget.session.loggedIn ? (context) => _router.go('/message') : null,
         openNearby: switch (widget.services.nearby) {
-          final nearby? => (context, card) => unawaited(Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(builder: (_) => NearbyPage(nearby: nearby, card: card)))),
+          final nearby? => (context, card) => unawaited(Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(name: 'NearbyPage', builder: (_) => NearbyPage(nearby: nearby, card: card)))),
           null => null,
         },
         child: NoteAttachmentScope(builders: _noteAttachments, child: DisplayScope(settings: _display, child: TextSizeComfort(builder: (context, comfortable) => CampusTextScale(

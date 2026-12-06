@@ -51,29 +51,47 @@ class _FirstFrameClock {
   final _betweenTicks = Stopwatch();
   Duration _lastElapsed = Duration.zero;
   Duration _skipped = Duration.zero;
-  static const _frame = Duration(milliseconds: 12);
-  // 单拍真实耗时超过 24ms（90Hz 下逾 2 帧、120Hz 下约 3 帧）视为构建或栅格卡顿，在转场前半程持续扣掉超出部分：
-  // 既覆盖高刷真机首帧（输入框挂载、着色器或字体），也覆盖次帧异步本机数据返回后的展开，不让弹簧曲线在起步峰值速度段跳帧掉帧；
-  // 测试的假时钟两拍之间真实耗时接近零（< 2ms），不会误扣。
-  static const _slow = Duration(milliseconds: 24);
+  bool _firstStep = false;
+  static const _fallbackFrame = Duration(milliseconds: 12);
+  static const _fallbackSlow = Duration(milliseconds: 24);
   static const _guardWindow = Duration(milliseconds: 180);
+
+  // 按当前屏幕真实刷新率（90Hz 约 11.1ms、120Hz 约 8.3ms）计算单帧周期与卡顿阈值：
+  // 此前写死 24ms 时，90Hz 单次跨帧（22.2ms）与 120Hz 跨帧（16.7ms）都低于阈值而漏扣，冷启动首帧构建或栅格稍慢就会吃掉弹簧起步段；
+  // 60Hz 与组件测试（TestDisplay 恒报 60Hz）维持 12ms / 24ms 口径不变。
+  static (Duration frame, Duration slow) _budgets() {
+    final rate = WidgetsBinding.instance.platformDispatcher.views.firstOrNull?.display.refreshRate ?? 0;
+    if (rate > 65) {
+      final clamped = rate.clamp(65.0, 144.0);
+      final frameUs = (1000000 / clamped).round();
+      final frame = Duration(microseconds: frameUs);
+      return (frame, Duration(microseconds: (frameUs * 1.72).round()));
+    }
+    return (_fallbackFrame, _fallbackSlow);
+  }
 
   void tick(Duration elapsed) {
     // 每次开始（推入、返回、跟手松手后的续接）第一拍的 elapsed 都是零。
     if (elapsed == Duration.zero) {
       _skipped = Duration.zero;
       _lastElapsed = Duration.zero;
+      _firstStep = true;
       _betweenTicks..reset()..start();
       onTick(Duration.zero);
       return;
     }
     final adjustedBefore = _lastElapsed - _skipped;
     if (_betweenTicks.isRunning) {
+      final (frame, slow) = _budgets();
+      final threshold = _firstStep && frame < _fallbackFrame
+          ? Duration(microseconds: (frame.inMicroseconds * 1.45).round())
+          : slow;
+      _firstStep = false;
       final wallGap = _betweenTicks.elapsed;
       final tickGap = elapsed - _lastElapsed;
-      if (adjustedBefore < _guardWindow && wallGap > _slow && tickGap > _frame) {
-        final stall = wallGap - _frame;
-        final maxDeduct = tickGap - _frame;
+      if (adjustedBefore < _guardWindow && wallGap > threshold && tickGap > frame) {
+        final stall = wallGap - frame;
+        final maxDeduct = tickGap - frame;
         final deduct = stall < maxDeduct ? stall : maxDeduct;
         if (deduct > Duration.zero) _skipped += deduct;
       }

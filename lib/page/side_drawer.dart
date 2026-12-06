@@ -49,15 +49,15 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
   // 列表往上滚了多远（左上角签名换成 Newsreader 的进度跟着它）。
   final _scroll = ValueNotifier<double>(0);
   final _settled = ValueNotifier<bool>(true);
-  // 推入子页面期间立即摘掉渐进模糊，并冻结 _go 触发的最近列表重排，避免滑入首帧与侧栏重建、双通道模糊着色器抢预算。
+  // 推入子页面期间立即摘掉渐进模糊、停住连笔签名重绘，并冻结 _go 触发的最近列表重排，避免滑入首帧与侧栏重建、双通道模糊着色器及路径提取抢预算。
   final _covered = ValueNotifier<bool>(false);
+  final _launching = ValueNotifier<bool>(false);
   final _query = TextEditingController();
   final _focus = FocusNode();
   late final _ink = AnimationController(vsync: this, duration: const Duration(milliseconds: 1800), value: _signatureWritten ? 1 : 0);
   CampusSideDrawerState? _drawer;
   Animation<double>? _covering;
   bool _armed = false;
-  bool _launching = false;
   ({List<QuickEntry> entries, Map<String, QuickEntry> byId, List<QuickEntry> pinned, List<QuickEntry> recent, List<QuickEntry> searchRecent})? _snapshot;
   final _changes = <StreamSubscription<void>>[];
 
@@ -89,8 +89,16 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
   }
 
   void _coveringStatus(AnimationStatus status) {
-    if (status.isCompleted || status.isDismissed) _launching = false;
-    _covered.value = !status.isDismissed;
+    if (status.isCompleted || status.isDismissed) _launching.value = false;
+    final covered = !status.isDismissed;
+    _covered.value = covered;
+    if (covered && _ink.isAnimating) {
+      _ink.stop();
+    } else if (status.isCompleted && _signatureWritten && _ink.value < 1) {
+      _ink.value = 1;
+    } else if (!covered && (_drawer?.isOpen ?? false) && _signatureWritten && _ink.value < 1 && mounted && !MediaQuery.disableAnimationsOf(context)) {
+      _ink.forward();
+    }
   }
 
   void _detach() => _drawer
@@ -109,6 +117,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     _scroll.dispose();
     _settled.dispose();
     _covered.dispose();
+    _launching.dispose();
     _query.dispose();
     _focus.dispose();
     _ink.dispose();
@@ -117,8 +126,11 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
 
   void _progressed() {
     final progress = _drawer?.progress.value ?? 0;
-    // 合上了：拉到一半的下拉不作数（回弹跟着侧栏停在半路，圈会停在那里）。
-    if (progress == 0) _resetPull();
+    // 合上了：拉到一半的下拉不作数（回弹跟着侧栏停在半路，圈会停在那里）；中断在半途的连笔签名一并收尾到满格，下次打开保持静态。
+    if (progress == 0) {
+      _resetPull();
+      if (_signatureWritten && _ink.value < 1) _ink.value = 1;
+    }
     _write(progress);
   }
 
@@ -179,14 +191,24 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
 
   void _go(QuickEntry entry) {
     _focus.unfocus();
-    _launching = true;
+    _launching.value = true;
+    if (_ink.isAnimating) _ink.stop();
     widget.nav.visit(entry.id);
     _drawer?.dismissWhenCovered();
     entry.open(context);
-    if (_covering == null || !_covering!.isAnimating) _launching = false;
+    // GoRouter 声明式 push 在下一帧构建才安装新路由并推进 secondaryAnimation，不能同步清空 _launching，否则首帧仍会重排侧栏最近列表。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_covering == null || _covering!.isDismissed) {
+        _launching.value = false;
+        if ((_drawer?.isOpen ?? false) && _signatureWritten && _ink.value < 1 && !MediaQuery.disableAnimationsOf(context)) {
+          _ink.forward();
+        }
+      }
+    });
   }
 
-  void _edit() => Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(builder: (context) => QuickEditPage(catalog: widget.catalog, nav: widget.nav)));
+  void _edit() => Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(name: 'QuickEditPage', builder: (context) => QuickEditPage(catalog: widget.catalog, nav: widget.nav)));
 
   @override
   Widget build(BuildContext context) {
@@ -194,10 +216,11 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     return Material(
       type: MaterialType.transparency,
       child: ListenableBuilder(
-        listenable: Listenable.merge([widget.nav, drawer.expanded, _settled, _covered]),
+        listenable: Listenable.merge([widget.nav, drawer.expanded, _settled, _covered, _launching]),
         builder: (context, _) {
           final searching = drawer.expanded.value;
-          final data = _launching && _snapshot != null
+          final frozen = _launching.value || _covered.value;
+          final data = frozen && _snapshot != null
               ? _snapshot!
               : (_snapshot = () {
                   final entries = widget.catalog.entries();
@@ -211,7 +234,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
                     searchRecent: [for (final id in widget.nav.prefs.recent) ?byId[id]],
                   );
                 }());
-          final allowBlur = _settled.value && !_covered.value && !_launching;
+          final allowBlur = _settled.value && !frozen;
           final home = RepaintBoundary(child: _home(data.pinned, data.recent, blur: !searching && allowBlur));
           final results = RepaintBoundary(child: _Results(entries: data.entries, recent: data.searchRecent, query: _query, onOpen: _go, blur: searching && allowBlur));
           return AnimatedBuilder(

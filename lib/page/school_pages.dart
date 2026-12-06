@@ -32,7 +32,7 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 // 点要下载的学校就在那一行原地显示进度与取消，下好先弹授权说明，同意后直接选中回到登录页，不同意留在本页（插件不删，登录前还会问）；
 // 这一页开着时每所学校留在第一次出现的组里、按第一次出现的先后排，下载好那一行原地变样、不跳组。页底「教务插件」入口见 edu_plugins_page.dart 文件头。
 Future<EduSchoolEntry?> pickSchool(BuildContext context, EduSchools schools, {String? selected}) =>
-    Navigator.of(context).push(CampusPageRoute<EduSchoolEntry>(builder: (_) => SchoolPickerPage(schools: schools, selected: selected)));
+    Navigator.of(context).push(CampusPageRoute<EduSchoolEntry>(name: 'SchoolPickerPage', builder: (_) => SchoolPickerPage(schools: schools, selected: selected)));
 
 class SchoolPickerPage extends StatefulWidget {
   const SchoolPickerPage({super.key, required this.schools, this.selected});
@@ -100,7 +100,7 @@ class _SchoolPickerPageState extends State<SchoolPickerPage> {
   }
 
   Future<void> _add() async {
-    final added = await Navigator.of(context).push(CampusPageRoute<EduSchoolEntry>(builder: (_) => SchoolAddPage(schools: widget.schools)));
+    final added = await Navigator.of(context).push(CampusPageRoute<EduSchoolEntry>(name: 'SchoolAddPage', builder: (_) => SchoolAddPage(schools: widget.schools)));
     if (added != null && mounted) Navigator.pop(context, added);
   }
 
@@ -251,7 +251,7 @@ class _SchoolPickerPageState extends State<SchoolPickerPage> {
                       leading: const CampusIcon(CampusIcons.puzzle),
                       title: const Text('教务插件'),
                       trailing: const CampusIcon(CampusIcons.next),
-                      onTap: () => unawaited(Navigator.of(context).push(CampusPageRoute<void>(builder: (_) => EduPluginsPage(plugins: plugins!)))),
+                      onTap: () => unawaited(Navigator.of(context).push(CampusPageRoute<void>(name: 'EduPluginsPage', builder: (_) => EduPluginsPage(plugins: plugins!)))),
                     ),
                   ]))),
                 ],

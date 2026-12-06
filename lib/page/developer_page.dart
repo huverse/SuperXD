@@ -190,7 +190,7 @@ class _DeveloperPageState extends State<DeveloperPage> {
               Wrap(spacing: 8, runSpacing: 8, children: [
                 OutlinedButton.icon(
                   onPressed: () async {
-                    await Navigator.push(context, CampusPageRoute<void>(builder: (_) => DeveloperLogPage(logs: widget.logs)));
+                    await Navigator.push(context, CampusPageRoute<void>(name: 'DeveloperLogPage', builder: (_) => DeveloperLogPage(logs: widget.logs)));
                     if (mounted) _refreshSize();
                   },
                   icon: const CampusIcon(CampusIcons.logs),
@@ -235,7 +235,7 @@ class _DeveloperPageState extends State<DeveloperPage> {
                 title: const Text('教务插件'),
                 subtitle: Text(switch (plugins.installed.where((plugin) => plugin.unreviewed).length) { 0 => '从文件安装本机插件', final count => '本机安装 $count 个' }, style: secondary),
                 trailing: const CampusIcon(CampusIcons.next),
-                onTap: () => unawaited(Navigator.push(context, CampusPageRoute<void>(builder: (_) => EduPluginsPage(plugins: plugins)))),
+                onTap: () => unawaited(Navigator.push(context, CampusPageRoute<void>(name: 'EduPluginsPage', builder: (_) => EduPluginsPage(plugins: plugins)))),
               ))),
             ],
             const SizedBox(height: 16),
@@ -582,9 +582,9 @@ class _DeveloperToolsState extends State<_DeveloperTools> {
     if (root != null && root.mounted) showCampusToast(root, '已标记');
   }
 
-  void _push(Widget page) {
+  void _push(String name, Widget page) {
     Navigator.pop(context);
-    widget.navigator.currentState?.push(CampusPageRoute<void>(builder: (_) => page));
+    widget.navigator.currentState?.push(CampusPageRoute<void>(name: name, builder: (_) => page));
   }
 
   Future<void> _export() async {
@@ -627,12 +627,12 @@ class _DeveloperToolsState extends State<_DeveloperTools> {
               FilledButton.icon(style: campusProminent, onPressed: _mark, icon: const CampusIcon(CampusIcons.pin), label: const Text('标记这里')),
               const SizedBox(height: 12),
               Wrap(spacing: 8, runSpacing: 8, children: [
-                OutlinedButton.icon(onPressed: () => _push(DeveloperLogPage(logs: widget.logs)), icon: const CampusIcon(CampusIcons.logs), label: const Text('查看日志')),
+                OutlinedButton.icon(onPressed: () => _push('DeveloperLogPage', DeveloperLogPage(logs: widget.logs)), icon: const CampusIcon(CampusIcons.logs), label: const Text('查看日志')),
                 OutlinedButton(
                   onPressed: _exporting ? null : _export,
                   child: CampusBusyContent(busy: _exporting, label: '导出日志', busyLabel: '导出中', icon: const CampusIcon(CampusIcons.exportLogs)),
                 ),
-                OutlinedButton.icon(onPressed: () => _push(DeveloperPage(developer: widget.developer, logs: widget.logs)), icon: const CampusIcon(CampusIcons.developer), label: const Text('开发者选项')),
+                OutlinedButton.icon(onPressed: () => _push('DeveloperPage', DeveloperPage(developer: widget.developer, logs: widget.logs)), icon: const CampusIcon(CampusIcons.developer), label: const Text('开发者选项')),
               ]),
             ]),
           ),
