@@ -33,6 +33,45 @@ class GalaxyousAttribution extends StatelessWidget {
 }
 
 List<MapEntry<String, List<LicenseEntry>>>? _cachedRegistryPackages;
+Future<List<MapEntry<String, List<LicenseEntry>>>>? _loadingRegistryPackages;
+
+Future<List<MapEntry<String, List<LicenseEntry>>>> _loadRegistryPackages() {
+  if (_cachedRegistryPackages case final cached?) {
+    return SynchronousFuture<List<MapEntry<String, List<LicenseEntry>>>>(cached);
+  }
+  return _loadingRegistryPackages ??= () async {
+    final packages = <String, List<LicenseEntry>>{};
+    var processed = 0;
+    try {
+      await for (final entry in LicenseRegistry.licenses) {
+        for (final package in entry.packages) {
+          packages.putIfAbsent(package, () => []).add(entry);
+        }
+        // 分片让出事件循环，避免两百余份许可一次性挤占高刷帧预算。
+        if (++processed % 32 == 0) {
+          await Future<void>.delayed(Duration.zero);
+        }
+      }
+      final sorted = List<MapEntry<String, List<LicenseEntry>>>.unmodifiable(
+        packages.entries.toList()
+          ..sort((left, right) => left.key.toLowerCase().compareTo(right.key.toLowerCase())),
+      );
+      _cachedRegistryPackages = sorted;
+      return sorted;
+    } catch (error, stack) {
+      campusLog('[Licenses] action=load errorType=${error.runtimeType}\n$stack');
+      rethrow;
+    } finally {
+      _loadingRegistryPackages = null;
+    }
+  }();
+}
+
+Future<void> warmCampusLicenses() async {
+  try {
+    await _loadRegistryPackages();
+  } catch (_) {}
+}
 
 class CampusLicensesPage extends StatefulWidget {
   const CampusLicensesPage({super.key, this.licenses});
@@ -43,24 +82,20 @@ class CampusLicensesPage extends StatefulWidget {
 
 class _CampusLicensesPageState extends State<CampusLicensesPage> {
   late final Future<List<MapEntry<String, List<LicenseEntry>>>> _licenses =
-      widget.licenses == null && _cachedRegistryPackages != null
-          ? SynchronousFuture<List<MapEntry<String, List<LicenseEntry>>>>(_cachedRegistryPackages!)
-          : _load();
+      widget.licenses == null ? _loadRegistryPackages() : _loadCustom(widget.licenses!);
 
-  Future<List<MapEntry<String, List<LicenseEntry>>>> _load() async {
+  Future<List<MapEntry<String, List<LicenseEntry>>>> _loadCustom(Stream<LicenseEntry> stream) async {
     final packages = <String, List<LicenseEntry>>{};
     try {
-      await for (final entry in widget.licenses ?? LicenseRegistry.licenses) {
+      await for (final entry in stream) {
         for (final package in entry.packages) {
           packages.putIfAbsent(package, () => []).add(entry);
         }
       }
-      final sorted = List<MapEntry<String, List<LicenseEntry>>>.unmodifiable(
+      return List<MapEntry<String, List<LicenseEntry>>>.unmodifiable(
         packages.entries.toList()
           ..sort((left, right) => left.key.toLowerCase().compareTo(right.key.toLowerCase())),
       );
-      if (widget.licenses == null) _cachedRegistryPackages = sorted;
-      return sorted;
     } catch (error, stack) {
       campusLog('[Licenses] action=load errorType=${error.runtimeType}\n$stack');
       rethrow;

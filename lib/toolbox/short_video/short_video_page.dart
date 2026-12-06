@@ -149,6 +149,8 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
       }
       if (needed.isNotEmpty) {
         if (!mounted) return;
+        await waitForCampusRouteSettle(context);
+        if (!mounted || version != _inputVersion) return;
         final agreed = await showCampusConfirm(
           context,
           title: '第三方解析',
@@ -373,6 +375,8 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 800),
                 child: ListView(
+                  addRepaintBoundaries: false,
+                  addAutomaticKeepAlives: false,
                   padding: campusScrollPadding(context, const EdgeInsets.all(16)),
                   children: [
                     CampusSurface(

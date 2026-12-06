@@ -95,6 +95,8 @@ class _PangguaiPageState extends State<PangguaiPage> {
   Future<bool> _consent() async {
     if (await widget.runtime.store.consent(PangguaiService.serviceId, PangguaiService.consentVersion)) return true;
     if (!mounted) return false;
+    await waitForCampusRouteSettle(context);
+    if (!mounted) return false;
     final agreed = await showCampusConfirm(
       context,
       title: '使用胖乖生活',

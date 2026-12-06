@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter_slidable/flutter_slidable.dart';
@@ -36,7 +37,7 @@ class ToolboxPage extends StatefulWidget {
 }
 
 class _ToolboxPageState extends State<ToolboxPage> {
-  late Future<void> _ready = widget.runtime.initialize();
+  late Future<void> _ready = widget.runtime.isInitialized ? SynchronousFuture<void>(null) : widget.runtime.initialize();
   late final _all = widget.modules ?? widget.parent?.children ?? widget.runtime.modules;
   final _busy = <String>{};
   String? _error;
@@ -54,6 +55,17 @@ class _ToolboxPageState extends State<ToolboxPage> {
     _featureChanges = widget.features?.changes.listen((_) {
       if (mounted) setState(() {});
     });
+    if (widget.modules == null && widget.parent == null && _all.any((item) => item.id == 'short_video')) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted) return;
+        await waitForCampusRouteSettle(context);
+        if (!mounted) return;
+        try {
+          await widget.runtime.initialize();
+          await widget.runtime.service('short_video');
+        } catch (_) {}
+      });
+    }
   }
 
   @override

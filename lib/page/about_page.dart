@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -54,7 +57,22 @@ class AboutPage extends StatefulWidget {
 }
 
 class _AboutPageState extends State<AboutPage> {
-  late final Future<PackageInfo> _info = widget.packageInfo ?? PackageInfo.fromPlatform();
+  late final Future<PackageInfo> _info = widget.packageInfo ??
+      (_cachedPackageInfo != null ? SynchronousFuture<PackageInfo>(_cachedPackageInfo!) : PackageInfo.fromPlatform());
+
+  @override
+  void initState() {
+    super.initState();
+    // 只有真实运行（未注入测试 packageInfo）时在进入关于页停稳后顺手预热开源声明文本，避免单元测试假时钟留下挂起任务。
+    if (widget.packageInfo == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted) return;
+        await waitForCampusRouteSettle(context);
+        if (!mounted) return;
+        unawaited(warmThirdPartyNotices());
+      });
+    }
+  }
 
   Future<void> _open(String url) async {
     var opened = false;

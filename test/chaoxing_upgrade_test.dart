@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_accounts.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_controller.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_client.dart';
@@ -241,6 +242,36 @@ void main() {
       expect(first.http.uniqueId, isNotEmpty);
       expect(first.http.uniqueId, second.http.uniqueId);
       first.close(); second.close();
+    });
+
+    test('Cookie 异常 Expires 不抛 HttpException，且关闭客户端中断请求不二次回退或刷错误日志', () async {
+      final parsed = ChaoxingCookieJar.parseSetCookie([
+        'vc3=token_ok; Path=/; Expires=Invalid-Date-String',
+        'stale=gone; Path=/; Max-Age=0',
+      ]);
+      expect(parsed['vc3'], 'token_ok');
+      expect(parsed.containsKey('stale') && parsed['stale'] == null, isTrue);
+
+      final logs = <String>[];
+      final previousLog = campusLog;
+      campusLog = logs.add;
+      addTearDown(() => campusLog = previousLog);
+
+      var calls = 0;
+      late ChaoxingHttp transport;
+      transport = ChaoxingHttp(
+        client: MockClient((request) async {
+          calls++;
+          transport.close();
+          throw http.ClientException('closed', request.url);
+        }),
+      );
+      await expectLater(
+        transport.get(Uri.parse('https://mobilelearn.chaoxing.com/v2/apis/active/student/activelist?fid=0&courseId=1&classId=2')),
+        throwsA(isA<ChaoxingFailure>()),
+      );
+      expect(calls, 1, reason: '客户端已关闭时不再向原站发起二次回退请求');
+      expect(logs.where((line) => line.startsWith('[Chaoxing] action=http')), isEmpty);
     });
   });
 }
