@@ -35,8 +35,8 @@ class _ExpressLoginFormState extends State<ExpressLoginForm> {
   final _code = TextEditingController();
   // 同官方：这次已成功发过几次验证码，随发码请求带上。
   var _requestTimes = 0;
-  // 发出后 60 秒内不能重发（同官方），按钮上倒数；0 表示可以发。
-  var _countdown = 0;
+  // 发出后 60 秒内不能重发（同官方），按钮上倒数；0 表示可以发。单独通知发送按钮，避免每秒重建整张登录表单。
+  final _countdown = ValueNotifier<int>(0);
   Timer? _ticker;
   bool _sending = false;
   bool _submitting = false;
@@ -48,6 +48,7 @@ class _ExpressLoginFormState extends State<ExpressLoginForm> {
   @override
   void dispose() {
     _ticker?.cancel();
+    _countdown.dispose();
     _mobile.dispose();
     _code.dispose();
     super.dispose();
@@ -84,10 +85,10 @@ class _ExpressLoginFormState extends State<ExpressLoginForm> {
 
   void _startCountdown() {
     _ticker?.cancel();
-    setState(() => _countdown = 60);
+    _countdown.value = 60;
     _ticker = Timer.periodic(const Duration(seconds: 1), (timer) {
-      setState(() => _countdown--);
-      if (_countdown == 0) timer.cancel();
+      _countdown.value--;
+      if (_countdown.value <= 0) timer.cancel();
     });
   }
 
@@ -174,11 +175,14 @@ class _ExpressLoginFormState extends State<ExpressLoginForm> {
           // 按钮放在验证码框里右侧；大字号的窄屏上放不下按钮加六位验证码时，按钮挪到框下面靠右（按钮按最宽的 widest 留宽，
           // 文字 16、图标与间距 32、左右内边距各 12 同主题；胶囊左 20、右 6、按钮与文字间 8）。
           LayoutBuilder(builder: (context, constraints) {
-            final send = FilledButton(
-              onPressed: busy || _countdown > 0 ? null : () => unawaited(_send()),
-              child: _countdown > 0 && !_sending
-                  ? _Countdown(seconds: _countdown, widest: widest)
-                  : CampusBusyContent(busy: _sending, label: _sending ? widest : '获取验证码', busyLabel: _sending ? '发送中' : widest, icon: const CampusIcon(CampusIcons.send)),
+            final send = ValueListenableBuilder<int>(
+              valueListenable: _countdown,
+              builder: (context, countdown, _) => FilledButton(
+                onPressed: busy || countdown > 0 ? null : () => unawaited(_send()),
+                child: countdown > 0 && !_sending
+                    ? _Countdown(seconds: countdown, widest: widest)
+                    : CampusBusyContent(busy: _sending, label: _sending ? widest : '获取验证码', busyLabel: _sending ? '发送中' : widest, icon: const CampusIcon(CampusIcons.send)),
+              ),
             );
             final button = campusTextWidth(context, widest, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w500)).ceilToDouble() + 32 + 24;
             final inline = constraints.maxWidth - 20 - 6 - 8 - button >= campusTextWidth(context, '000000', style: const TextStyle(fontSize: 16)) + 8;

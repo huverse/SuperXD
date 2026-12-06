@@ -34,6 +34,7 @@ class ScheduleHistoryPage extends StatefulWidget {
 
 class _ScheduleHistoryPageState extends State<ScheduleHistoryPage> {
   final List<RevisionView> _rows = [];
+  final Map<String, RevisionView> _rowsById = {};
   var _filter = _Filter.all;
   bool _loading = false;
   bool _more = true;
@@ -59,9 +60,15 @@ class _ScheduleHistoryPageState extends State<ScheduleHistoryPage> {
       if (!mounted) return;
       setState(() {
         if (result.ok) {
-          if (refresh) _rows.clear();
-          final ids = _rows.map((row) => row.id).toSet();
-          _rows.addAll(result.data!.where((row) => !ids.contains(row.id)));
+          if (refresh) {
+            _rows.clear();
+            _rowsById.clear();
+          }
+          for (final row in result.data!) {
+            if (_rowsById.containsKey(row.id)) continue;
+            _rows.add(row);
+            _rowsById[row.id] = row;
+          }
           _more =
               result.data!.length == 20 && _rows.length < scheduleRevisionLimit;
         } else {
@@ -79,7 +86,7 @@ class _ScheduleHistoryPageState extends State<ScheduleHistoryPage> {
   // 恢复写恢复到哪个时刻：旧版本存的说明是「恢复版本 #序号」，被恢复的那版还在列表里就换成它的时刻。
   String _title(RevisionView row) {
     if (row.operation != 'restore') return row.summary;
-    final target = _rows.where((item) => item.id == row.restoredFromId).firstOrNull;
+    final target = _rowsById[row.restoredFromId];
     if (target != null) return '恢复到 ${formatCampusMoment(target.createdAt)} 的样子';
     return row.summary.startsWith('恢复版本 #') ? '恢复到之前的一个版本' : row.summary;
   }

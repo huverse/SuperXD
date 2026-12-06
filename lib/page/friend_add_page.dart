@@ -75,12 +75,16 @@ class _FriendAddPageState extends State<FriendAddPage> {
   bool _creating = false;
   bool _redeeming = false;
   Timer? _ticker;
+  final _remaining = ValueNotifier<int>(0);
   // 进入页面时已有的好友；必须在 initState 里取，懒初始化会在新好友到达后才取值而漏报。
   late Set<String> _known;
   final _added = <String>[];
 
   FriendMessaging get _social => widget.social;
-  int get _remaining => _code == null ? 0 : ((_code!.expiresAt - _social.serverNow) / 1000).ceil();
+  int _computeRemaining([InviteCode? code]) {
+    final target = code ?? _code;
+    return target == null ? 0 : ((target.expiresAt - _social.serverNow) / 1000).ceil();
+  }
 
   @override
   void initState() {
@@ -101,9 +105,10 @@ class _FriendAddPageState extends State<FriendAddPage> {
   void dispose() {
     _social.removeListener(_detectNew);
     _ticker?.cancel();
+    _remaining.dispose();
     _brightness(ScreenBrightness.instance.resetApplicationScreenBrightness);
     final code = _code;
-    if (code != null && _remaining > 0) unawaited(_social.revokeInvite(code.inviteId));
+    if (code != null && _computeRemaining(code) > 0) unawaited(_social.revokeInvite(code.inviteId));
     super.dispose();
   }
 
@@ -120,14 +125,24 @@ class _FriendAddPageState extends State<FriendAddPage> {
         return;
       }
       final image = inviteQrImage(code.encode());
+      final left = _computeRemaining(code);
+      _remaining.value = left;
       setState(() {
         _code = code;
         _qrImage = image;
       });
       _ticker?.cancel();
-      _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (mounted) setState(() {});
-      });
+      if (left > 0) {
+        _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+          if (!mounted) {
+            _ticker?.cancel();
+            return;
+          }
+          final next = _computeRemaining();
+          _remaining.value = next;
+          if (next <= 0) _ticker?.cancel();
+        });
+      }
     } on SocialException catch (error) {
       if (mounted) setState(() => _error = socialErrorText(error.code));
     } catch (error, stack) {
@@ -171,7 +186,6 @@ class _FriendAddPageState extends State<FriendAddPage> {
     // 二维码固定画在浅色配色的卡片底与正文色上：深色模式下反色的二维码不少扫码器认不出。
     final light = CampusPalette.byId(colors.id);
     final code = _code;
-    final expired = code != null && _remaining <= 0;
     final secondary = TextStyle(fontSize: 14, color: colors.onSurfaceVariant);
     return Scaffold(
       appBar: AppBar(
@@ -191,19 +205,32 @@ class _FriendAddPageState extends State<FriendAddPage> {
                     Semantics(
                       label: '我的好友二维码',
                       image: true,
-                      child: PrettyQrView(
-                        qrImage: _qrImage!,
-                        decoration: PrettyQrDecoration(shape: PrettyQrSmoothSymbol(color: light.onSurface, roundFactor: .5), quietZone: PrettyQrQuietZone.standard),
+                      child: RepaintBoundary(
+                        child: PrettyQrView(
+                          qrImage: _qrImage!,
+                          decoration: PrettyQrDecoration(shape: PrettyQrSmoothSymbol(color: light.onSurface, roundFactor: .5), quietZone: PrettyQrQuietZone.standard),
+                        ),
                       ),
                     ),
-                    if (expired) ColoredBox(
-                      color: light.surface.withValues(alpha: .94),
-                      child: Center(child: Text('已失效', style: TextStyle(fontSize: 16, color: light.onSurface))),
+                    ValueListenableBuilder<int>(
+                      valueListenable: _remaining,
+                      builder: (context, remaining, _) => remaining <= 0
+                          ? ColoredBox(
+                              color: light.surface.withValues(alpha: .94),
+                              child: Center(child: Text('已失效', style: TextStyle(fontSize: 16, color: light.onSurface))),
+                            )
+                          : const SizedBox.shrink(),
                     ),
                   ]),
           )),
           const SizedBox(height: 12),
-          Text(code == null ? ' ' : expired ? '二维码已失效' : '${_remaining ~/ 60}:${(_remaining % 60).toString().padLeft(2, '0')} 后失效', style: secondary),
+          ValueListenableBuilder<int>(
+            valueListenable: _remaining,
+            builder: (context, remaining, _) => Text(
+              code == null ? ' ' : remaining <= 0 ? '二维码已失效' : '${remaining ~/ 60}:${(remaining % 60).toString().padLeft(2, '0')} 后失效',
+              style: secondary,
+            ),
+          ),
           const SizedBox(height: 8),
           FilledButton(
             onPressed: _creating ? null : _create,

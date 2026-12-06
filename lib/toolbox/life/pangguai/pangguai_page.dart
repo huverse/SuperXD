@@ -78,10 +78,14 @@ class _PangguaiPageState extends State<PangguaiPage> {
       _relogin = null;
     });
     try {
-      final recent = await _service.devices.load(phone);
-      if (mounted && generation == _generation) setState(() => _recent = recent);
-      final orders = await _service.ongoing(phone);
-      if (mounted && generation == _generation) setState(() => _orders = orders);
+      await Future.wait([
+        _service.devices.load(phone).then((recent) {
+          if (mounted && generation == _generation) setState(() => _recent = recent);
+        }),
+        _service.ongoing(phone).then((orders) {
+          if (mounted && generation == _generation) setState(() => _orders = orders);
+        }),
+      ]);
     } on PangguaiException catch (error) {
       if (!mounted || generation != _generation) return;
       setState(() => error.failure == PangguaiFailure.notSignedIn ? _relogin = error.message : _error = error.message);

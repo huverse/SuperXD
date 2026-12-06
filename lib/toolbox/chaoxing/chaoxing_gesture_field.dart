@@ -97,13 +97,15 @@ class _ChaoxingGestureFieldState extends State<ChaoxingGestureField> {
               onPointerMove: (event) => _track(size, event.localPosition),
               onPointerUp: (_) => _end(),
               onPointerCancel: (_) => _end(),
-              child: CustomPaint(
-                painter: _GesturePainter(
-                  selected: List.of(_selected),
-                  dragging: _dragging,
-                  dragPosition: _dragPosition,
-                  color: color,
-                  base: palette.onSurfaceVariant,
+              child: RepaintBoundary(
+                child: CustomPaint(
+                  painter: _GesturePainter(
+                    selected: List.of(_selected),
+                    dragging: _dragging,
+                    dragPosition: _dragPosition,
+                    color: color,
+                    base: palette.onSurfaceVariant,
+                  ),
                 ),
               ),
             ),

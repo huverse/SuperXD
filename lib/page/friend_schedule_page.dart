@@ -187,24 +187,35 @@ class _WeekGrid extends StatelessWidget {
     final periods = comparison.periodCount;
     final cell = TextStyle(fontSize: 14, color: colors.onSurfaceVariant, height: 1.15);
     final blockText = TextStyle(fontSize: 14, color: colors.onSurface, height: 1.15);
+    final bellsByPeriod = <int, BellPeriod>{};
+    for (final bell in bells) {
+      bellsByPeriod.putIfAbsent(bell.period, () => bell);
+    }
+    final dayIndex = <int, int>{for (final (index, day) in days.indexed) day: index};
+    const blockRadius = BorderRadius.all(Radius.circular(8));
     return LayoutBuilder(builder: (context, constraints) {
       final columnWidth = (constraints.maxWidth - labelWidth) / days.length;
-      Widget block({required int day, required int start, required int end, required Color color, required Widget child, VoidCallback? onTap, String? semantics}) => Positioned(
-        left: labelWidth + days.indexOf(day) * columnWidth + 1.5,
-        top: rowHeight * (start - 1) + 1.5,
-        width: columnWidth - 3,
-        height: rowHeight * (end - start + 1) - 3,
-        child: Semantics(
-          label: semantics,
-          button: onTap != null,
-          child: Material(color: color, borderRadius: BorderRadius.circular(8), clipBehavior: Clip.antiAlias, child: InkWell(onTap: onTap, child: Padding(padding: const EdgeInsets.all(3), child: child))),
-        ),
-      );
+      Widget block({required int day, required int start, required int end, required Color color, required Widget child, VoidCallback? onTap, String? semantics}) {
+        final padded = Padding(padding: const EdgeInsets.all(3), child: child);
+        return Positioned(
+          left: labelWidth + dayIndex[day]! * columnWidth + 1.5,
+          top: rowHeight * (start - 1) + 1.5,
+          width: columnWidth - 3,
+          height: rowHeight * (end - start + 1) - 3,
+          child: Semantics(
+            label: semantics,
+            button: onTap != null,
+            child: onTap == null
+                ? DecoratedBox(decoration: BoxDecoration(color: color, borderRadius: blockRadius), child: padded)
+                : Material(color: color, borderRadius: blockRadius, clipBehavior: Clip.antiAlias, child: InkWell(onTap: onTap, child: padded)),
+          ),
+        );
+      }
       final blocks = <Widget>[];
       if (!common) {
         for (final course in courses) {
           for (final meeting in course.meetings) {
-            if (!meeting.weeks.contains(comparison.theirWeek) || !days.contains(meeting.weekday)) continue;
+            if (!meeting.weeks.contains(comparison.theirWeek) || !dayIndex.containsKey(meeting.weekday)) continue;
             blocks.add(block(
               day: meeting.weekday,
               start: meeting.periodStart,
@@ -244,7 +255,7 @@ class _WeekGrid extends StatelessWidget {
             // 节次与开始时刻（来自作息，没有就只显示节次）。
             child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
               Text('$period', style: TextStyle(fontSize: 14, color: colors.onSurface, height: 1.15)),
-              if (bells.where((bell) => bell.period == period).firstOrNull case final bell?) Text(bell.start, maxLines: 1, style: cell),
+              if (bellsByPeriod[period] case final bell?) Text(bell.start, maxLines: 1, style: cell),
             ]),
           ),
           ...blocks,

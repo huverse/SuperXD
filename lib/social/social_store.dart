@@ -74,24 +74,24 @@ class SocialMessage {
   // 发送失败的错误码。
   final String? error;
 
+  static ShareCard _decodeCard(Object rawBody) {
+    try {
+      return decodeShareCard(jsonDecode(decodeCompactText(rawBody)));
+    } on Object {
+      // 入库前已校验；库被改坏时按未知卡片显示，不让整页崩溃。
+      return const UnknownShare(type: 'corrupted', version: 0);
+    }
+  }
+
   static SocialMessage fromRow(Map<String, Object?> row) {
     final rawBody = row['body'];
-    ShareCard? card;
-    if (rawBody != null) {
-      try {
-        card = decodeShareCard(jsonDecode(decodeCompactText(rawBody)));
-      } on Object {
-        // 入库前已校验；库被改坏时按未知卡片显示，不让整页崩溃。
-        card = const UnknownShare(type: 'corrupted', version: 0);
-      }
-    }
     return SocialMessage(
       id: row['id'] as String,
       friendId: row['friend_id'] as String,
       outgoing: row['outgoing'] == 1,
       state: MessageState.values.byName(row['state'] as String),
       createTime: row['create_time'] as String,
-      card: card,
+      card: rawBody == null ? null : _decodeCard(rawBody),
       system: row['system'] as String?,
       error: row['error'] as String?,
     );
@@ -117,8 +117,49 @@ class FriendScope {
 
 class SocialStore {
   SocialStore._(this._database);
+  static const _cardCacheLimit = 512;
   final Database _database;
   FriendScope? _scope;
+  final _cardCache = <String, ({Object raw, ShareCard card})>{};
+
+  static bool _sameRaw(Object a, Object b) {
+    if (identical(a, b) || a == b) return true;
+    if (a is List<int> && b is List<int>) {
+      if (a.length != b.length) return false;
+      for (var index = 0; index < a.length; index++) {
+        if (a[index] != b[index]) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  SocialMessage _fromRow(Map<String, Object?> row) {
+    final id = row['id'] as String;
+    final rawBody = row['body'];
+    ShareCard? card;
+    if (rawBody != null) {
+      final cached = _cardCache.remove(id);
+      if (cached != null && _sameRaw(cached.raw, rawBody)) {
+        _cardCache[id] = cached;
+        card = cached.card;
+      } else {
+        card = SocialMessage._decodeCard(rawBody);
+        if (_cardCache.length >= _cardCacheLimit) _cardCache.remove(_cardCache.keys.first);
+        _cardCache[id] = (raw: rawBody, card: card);
+      }
+    }
+    return SocialMessage(
+      id: id,
+      friendId: row['friend_id'] as String,
+      outgoing: row['outgoing'] == 1,
+      state: MessageState.values.byName(row['state'] as String),
+      createTime: row['create_time'] as String,
+      card: card,
+      system: row['system'] as String?,
+      error: row['error'] as String?,
+    );
+  }
 
   // 只有面对面的库设范围（线上私信每个应用账号一个库，不用）：之后读好友、未读与加好友都按它。
   void scopeTo(FriendScope scope) => _scope = scope;
@@ -182,7 +223,10 @@ class SocialStore {
     }
   }
 
-  Future<void> close() => _database.close();
+  Future<void> close() {
+    _cardCache.clear();
+    return _database.close();
+  }
 
   Future<SocialProfile?> profile() async {
     final row = (await _database.query('profile', where: 'id = 1')).firstOrNull;
@@ -193,11 +237,14 @@ class SocialStore {
   Future<void> saveProfile(SocialProfile profile) => _database.insert('profile', {'id': 1, 'nickname': profile.nickname, 'registered': profile.bound ? 1 : 0, 'bound': profile.bound ? 1 : 0}, conflictAlgorithm: ConflictAlgorithm.replace);
 
   // 关闭私信：清空本机全部私信数据。
-  Future<void> clear() => _database.transaction((transaction) async {
-    for (final table in ['profile', 'friend', 'message', 'invite', 'owner_choice']) {
-      await transaction.delete(table);
-    }
-  });
+  Future<void> clear() async {
+    _cardCache.clear();
+    await _database.transaction((transaction) async {
+      for (final table in ['profile', 'friend', 'message', 'invite', 'owner_choice']) {
+        await transaction.delete(table);
+      }
+    });
+  }
 
   // 按最近活动倒序；好友最多 500 个，结果有界。
   Future<List<SocialFriend>> friends() async {
@@ -263,10 +310,13 @@ class SocialStore {
   Future<void> markRead(String deviceId) => _database.update('friend', {'unread': 0}, where: 'device_id = ? AND unread > 0', whereArgs: [deviceId]);
 
   // 删除好友连同会话。
-  Future<void> deleteFriend(String deviceId) => _database.transaction((transaction) async {
-    await transaction.delete('message', where: 'friend_id = ?', whereArgs: [deviceId]);
-    await transaction.delete('friend', where: 'device_id = ?', whereArgs: [deviceId]);
-  });
+  Future<void> deleteFriend(String deviceId) async {
+    _cardCache.clear();
+    await _database.transaction((transaction) async {
+      await transaction.delete('message', where: 'friend_id = ?', whereArgs: [deviceId]);
+      await transaction.delete('friend', where: 'device_id = ?', whereArgs: [deviceId]);
+    });
+  }
 
   // 写入一条卡片消息并更新会话摘要、未读数，再裁剪到每个好友 200 条。收到的消息按 id 幂等（中转至少投递一次）。
   // 未知卡片原样保留类型与版本，升级应用后仍显示为未知（内容未保存），提示对方重发。
@@ -297,15 +347,18 @@ class SocialStore {
 
   Future<SocialMessage?> message(String id) async {
     final row = (await _database.query('message', where: 'id = ?', whereArgs: [id])).firstOrNull;
-    return row == null ? null : SocialMessage.fromRow(row);
+    return row == null ? null : _fromRow(row);
   }
 
   // 会话按时间倒序分页（走 message_conversation 索引）；会话最多 200 条，一页取完。
   Future<List<SocialMessage>> conversation(String friendId) async => [
-    for (final row in await _database.query('message', where: 'friend_id = ?', whereArgs: [friendId], orderBy: 'create_time DESC, id DESC', limit: conversationLimit)) SocialMessage.fromRow(row),
+    for (final row in await _database.query('message', where: 'friend_id = ?', whereArgs: [friendId], orderBy: 'create_time DESC, id DESC', limit: conversationLimit)) _fromRow(row),
   ];
 
-  Future<void> deleteMessage(String id) => _database.delete('message', where: 'id = ?', whereArgs: [id]);
+  Future<void> deleteMessage(String id) {
+    _cardCache.remove(id);
+    return _database.delete('message', where: 'id = ?', whereArgs: [id]);
+  }
 
   // 应用被杀时停在“发送中”的消息，启动时改为失败，由用户点重发。
   Future<void> failInterrupted() => _database.update('message', {'state': MessageState.failed.name, 'error': 'INTERRUPTED'}, where: 'state = ?', whereArgs: [MessageState.sending.name]);
@@ -341,9 +394,12 @@ class SocialStore {
   });
 
   // 应用账号注销了：删掉并进它的好友连同会话与它的选择。
-  Future<void> forgetOwner(String account) => _database.transaction((transaction) async {
-    await transaction.rawDelete('DELETE FROM message WHERE friend_id IN (SELECT device_id FROM friend WHERE owner = ?)', [account]);
-    await transaction.delete('friend', where: 'owner = ?', whereArgs: [account]);
-    await transaction.delete('owner_choice', where: 'account_id = ?', whereArgs: [account]);
-  });
+  Future<void> forgetOwner(String account) async {
+    _cardCache.clear();
+    await _database.transaction((transaction) async {
+      await transaction.rawDelete('DELETE FROM message WHERE friend_id IN (SELECT device_id FROM friend WHERE owner = ?)', [account]);
+      await transaction.delete('friend', where: 'owner = ?', whereArgs: [account]);
+      await transaction.delete('owner_choice', where: 'account_id = ?', whereArgs: [account]);
+    });
+  }
 }

@@ -953,30 +953,38 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
+    final body = _body(palette);
     return CampusSheetPanel(
       initialMaxFraction: .78,
       expandedMaxFraction: .90,
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(24, 2, 12, 20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 2, 12, 0),
+            child: Row(
               children: [
                 Expanded(child: Text('签到', style: Theme.of(context).textTheme.titleLarge)),
                 IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
               ],
             ),
-            // 读取、出错与失败操作出现时，弹层高度平滑过渡而不是跳变（同成绩页的展开收起）。
-            AnimatedSize(
-              duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 250),
-              curve: Curves.easeInOutCubic,
-              alignment: Alignment.topCenter,
-              child: Padding(padding: const EdgeInsets.only(right: 12), child: _body(palette)),
+          ),
+          // 读取、出错与失败操作出现时，弹层高度平滑过渡而不是跳变（同成绩页的展开收起）。
+          Flexible(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
+              child: MediaQuery.disableAnimationsOf(context)
+                  ? body
+                  : AnimatedSize(
+                      duration: const Duration(milliseconds: 250),
+                      curve: Curves.easeInOutCubic,
+                      alignment: Alignment.topCenter,
+                      child: body,
+                    ),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

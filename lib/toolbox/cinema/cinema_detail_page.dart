@@ -46,10 +46,11 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
   (CinemaSourceRef, List<CinemaRoad>)? _loaded;
   // 换源、离开时这一处不再等上一次的选集（别处还在等就不中断请求）。
   Completer<void>? _cancel;
-  // 顶栏片名：正文的大标题滚出去之后才出现（人工决策见 _onScroll）。
+  // 顶栏片名：正文的大标题滚出去之后才出现（人工决策见 _onScroll）。单独通知顶栏，滚动跨阈值时不整页重建。
   final _scroll = ScrollController();
   final _heading = GlobalKey();
-  var _titleShown = false;
+  final _titleShown = ValueNotifier<bool>(false);
+  Future<CinemaHistory?>? _historyLoad;
   late final StreamSubscription<void> _sourceChanges;
 
   CinemaSourceRef get _ref => _sources[_source];
@@ -57,7 +58,7 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
   @override
   void initState() {
     super.initState();
-    unawaited(_reloadHistory());
+    _historyLoad = _reloadHistory();
     _scroll.addListener(_onScroll);
     _sourceChanges = widget.title.changes.listen((_) => _onSources());
   }
@@ -67,6 +68,7 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
     unawaited(_sourceChanges.cancel());
     _cancel?.complete();
     _scroll.dispose();
+    _titleShown.dispose();
     super.dispose();
   }
 
@@ -78,7 +80,7 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
     final heading = _heading.currentContext?.size?.height;
     if (heading == null) return;
     final shown = _scroll.offset > CampusGap.large + heading;
-    if (shown != _titleShown) setState(() => _titleShown = shown);
+    if (shown != _titleShown.value) _titleShown.value = shown;
   }
 
   Future<List<CinemaRoad>> _start() async {
@@ -91,12 +93,14 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
     return _load();
   }
 
-  Future<void> _reloadHistory() async {
+  Future<CinemaHistory?> _reloadHistory() async {
     try {
       final history = await widget.service.store.historyOf(widget.title.key, DateTime.now());
       if (mounted) setState(() => _history = history);
+      return history;
     } catch (error, stack) {
       campusLog('[Cinema] action=history errorType=${error.runtimeType}\n$stack');
+      return null;
     }
   }
 
@@ -109,8 +113,8 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
     // 源还没同意（换了接口主机或改走转发）当场问（人工决策见 cinema_consent.dart）。
     final roads = await cinemaChapters(context, widget.service, rule, ref.source, fresh: fresh, cancel: cancel.future, carried: ref.carried);
     if (mounted) setState(() => _loaded = (ref, roads));
-    // 预取接着看那一集（这个源看过且线路与集还在；看完了是下一集），没看过就第一集。
-    final history = await _historyFuture;
+    // 预取接着看那一集（这个源看过且线路与集还在；看完了是下一集），没看过就第一集。复用首次读取，不重复查库。
+    final history = await (_historyLoad ??= _reloadHistory());
     final resume = history != null && history.ruleId == ref.ruleId && history.source == ref.source && history.road < roads.length && history.episode < roads[history.road].episodes.length;
     final episode = resume ? roads[history.road].episodes[_resumeTarget(history, roads).episode] : roads.first.episodes.first;
     unawaited(widget.service.warm(episode.url, rule: rule, cancel: cancel.future));
@@ -125,11 +129,6 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
     if (history.episode + 1 < episodes.length) return (road: history.road, episode: history.episode + 1, start: Duration.zero, label: '看下一集 ${episodes[history.episode + 1].name}');
     return (road: history.road, episode: history.episode, start: Duration.zero, label: '从头看 ${history.episodeName}');
   }
-
-  late final Future<CinemaHistory?> _historyFuture = widget.service.store.historyOf(widget.title.key, DateTime.now()).catchError((Object error, StackTrace stack) {
-    campusLog('[Cinema] action=history errorType=${error.runtimeType}\n$stack');
-    return null;
-  });
 
   void _pickSource(int index) => setState(() {
     _source = index;
@@ -153,7 +152,7 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
       context,
       CampusPageRoute(builder: (_) => CinemaPlayerPage.title(service: widget.service, title: widget.title, source: ref, road: road, episode: episode, start: start, roads: roads)),
     );
-    await _reloadHistory();
+    await (_historyLoad = _reloadHistory());
   }
 
   @override
@@ -167,7 +166,15 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
     final target = history == null || resumeSource == null ? null : _resumeTarget(history, loaded != null && loaded.$1.same(resumeSource) ? loaded.$2 : resumeSource.carried?.$2);
     return Scaffold(
       appBar: AppBar(
-        title: AnimatedOpacity(opacity: _titleShown ? 1 : 0, duration: const Duration(milliseconds: 200), child: Text(title.name, maxLines: 1, overflow: TextOverflow.ellipsis)),
+        title: ValueListenableBuilder<bool>(
+          valueListenable: _titleShown,
+          child: Text(title.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+          builder: (context, shown, child) => AnimatedOpacity(
+            opacity: shown ? 1 : 0,
+            duration: const Duration(milliseconds: 200),
+            child: child,
+          ),
+        ),
         leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
       ),
       body: CampusScrollFade(

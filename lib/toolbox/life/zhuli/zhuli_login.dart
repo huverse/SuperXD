@@ -259,13 +259,14 @@ class _ZhuliResetPageState extends State<ZhuliResetPage> {
   final _again = TextEditingController();
   var _sending = false;
   var _saving = false;
-  var _wait = 0;
+  final _wait = ValueNotifier<int>(0);
   Timer? _timer;
   String? _error;
 
   @override
   void dispose() {
     _timer?.cancel();
+    _wait.dispose();
     _phone.dispose();
     _code.dispose();
     _password.dispose();
@@ -287,11 +288,20 @@ class _ZhuliResetPageState extends State<ZhuliResetPage> {
     try {
       await widget.service.client.sendResetCode(_phone.text.trim());
       if (!mounted) return;
-      setState(() => _wait = 60);
+      _timer?.cancel();
+      setState(() => _wait.value = 60);
       _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
-        if (!mounted) return timer.cancel();
-        setState(() => _wait--);
-        if (_wait <= 0) timer.cancel();
+        if (!mounted) {
+          timer.cancel();
+          return;
+        }
+        final next = _wait.value - 1;
+        if (next <= 0) {
+          timer.cancel();
+          setState(() => _wait.value = 0);
+        } else {
+          _wait.value = next;
+        }
       });
       showCampusToast(context, '验证码已发到手机');
     } on ZhuliException catch (error) {
@@ -351,7 +361,7 @@ class _ZhuliResetPageState extends State<ZhuliResetPage> {
                   children: [
                     TextField(
                       controller: _phone,
-                      enabled: !busy && _wait == 0,
+                      enabled: !busy && _wait.value == 0,
                       keyboardType: TextInputType.phone,
                       maxLength: 11,
                       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
@@ -372,10 +382,13 @@ class _ZhuliResetPageState extends State<ZhuliResetPage> {
                           ),
                         ),
                         const SizedBox(width: CampusGap.small),
-                        OutlinedButton.icon(
-                          onPressed: busy || _wait > 0 ? null : () => unawaited(_send()),
-                          icon: const CampusIcon(CampusIcons.messages),
-                          label: CampusBusyContent(busy: _sending, label: _wait > 0 ? '$_wait 秒后重发' : '获取验证码', busyLabel: '发送中'),
+                        ValueListenableBuilder<int>(
+                          valueListenable: _wait,
+                          builder: (context, wait, _) => OutlinedButton.icon(
+                            onPressed: busy || wait > 0 ? null : () => unawaited(_send()),
+                            icon: const CampusIcon(CampusIcons.messages),
+                            label: CampusBusyContent(busy: _sending, label: wait > 0 ? '$wait 秒后重发' : '获取验证码', busyLabel: '发送中'),
+                          ),
                         ),
                       ],
                     ),

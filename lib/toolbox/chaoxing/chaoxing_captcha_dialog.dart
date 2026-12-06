@@ -158,6 +158,7 @@ class _ChaoxingCaptchaDialogState extends State<ChaoxingCaptchaDialog> {
         child: Center(child: CampusLoading(label: '正在加载验证码…', inline: true)),
       );
     }
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     return GestureDetector(
       onHorizontalDragUpdate: _checking
           ? null
@@ -170,13 +171,29 @@ class _ChaoxingCaptchaDialogState extends State<ChaoxingCaptchaDialog> {
           height: _boardHeight,
           child: Stack(
             children: [
-              Positioned.fill(child: Image.memory(shade, fit: BoxFit.fill, gaplessPlayback: true)),
+              Positioned.fill(
+                child: RepaintBoundary(
+                  child: Image.memory(
+                    shade,
+                    fit: BoxFit.fill,
+                    gaplessPlayback: true,
+                    cacheWidth: (_boardWidth * dpr).ceil(),
+                  ),
+                ),
+              ),
               Positioned(
                 left: _pieceLeft,
                 top: 0,
                 width: _pieceWidth,
                 height: _boardHeight,
-                child: Image.memory(piece, fit: BoxFit.fill, gaplessPlayback: true),
+                child: RepaintBoundary(
+                  child: Image.memory(
+                    piece,
+                    fit: BoxFit.fill,
+                    gaplessPlayback: true,
+                    cacheWidth: _pieceWidth > 0 ? (_pieceWidth * dpr).ceil() : null,
+                  ),
+                ),
               ),
             ],
           ),

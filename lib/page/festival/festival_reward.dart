@@ -11,6 +11,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:superxd/domain/festival.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/page/festival/festival_catalog.dart';
 import 'package:superxd/page/festival/festival_stage.dart';
 import 'package:superxd/page/festival/reward_card.dart';
@@ -38,7 +39,7 @@ Future<void> showFestivalReward(BuildContext context, {required FestivalPrize pr
     Navigator.of(context, rootNavigator: true).push(_RewardRoute(prize: prize, title: title, envelope: envelope, saveQrCode: saveQrCode, openUri: openUri ?? (uri) => launchUrl(uri, mode: LaunchMode.externalApplication), theme: festivalRewardTheme(prize.occasion)));
 
 // 浮层路由（不是页面路由，下面的页面不跟着做转场）；进出都由揭晓自己的时间线画，路由本身不做过渡。
-class _RewardRoute extends PopupRoute<void> {
+class _RewardRoute extends PopupRoute<void> with CampusOverlayDepthRoute<void> {
   _RewardRoute({required this.prize, required this.title, required this.envelope, required this.saveQrCode, required this.openUri, required this.theme});
   final FestivalPrize prize;
   final String title;
@@ -251,7 +252,7 @@ class _RewardRevealState extends State<_RewardReveal> with TickerProviderStateMi
 
   @override
   Widget build(BuildContext context) {
-    SchedulerBinding.instance.addPostFrameCallback(_measure);
+    if (_cardSize == null) SchedulerBinding.instance.addPostFrameCallback(_measure);
     final password = widget.prize.kind == FestivalPrizeKind.password;
     return PopScope(
       canPop: false,
@@ -264,6 +265,9 @@ class _RewardRevealState extends State<_RewardReveal> with TickerProviderStateMi
         child: Material(type: MaterialType.transparency, child: LayoutBuilder(builder: (context, constraints) {
           final screen = constraints.biggest;
           final cardWidth = math.min(screen.width - 48, 340.0);
+          if (_cardSize != null && (_cardSize!.width - cardWidth).abs() > .5) {
+            SchedulerBinding.instance.addPostFrameCallback(_measure);
+          }
           // 卡片内容只建一次，各帧传同一个实例（时间线每帧重建画面时不重建卡片内容），容器按每帧的进度套在外面。
           final inner = KeyedSubtree(
             key: _cardKey,

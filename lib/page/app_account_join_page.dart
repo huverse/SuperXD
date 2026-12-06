@@ -71,8 +71,12 @@ class _AppAccountJoinPageState extends State<AppAccountJoinPage> {
   bool _creating = false;
   Timer? _ticker;
   Timer? _poll;
+  final _remaining = ValueNotifier<int>(0);
 
-  int get _remaining => _join == null ? 0 : (_join!.expiresAt.difference(DateTime.now()).inMilliseconds / 1000).ceil();
+  int _computeRemaining([AppAccountJoin? join]) {
+    final target = join ?? _join;
+    return target == null ? 0 : (target.expiresAt.difference(DateTime.now()).inMilliseconds / 1000).ceil();
+  }
 
   @override
   void initState() {
@@ -98,6 +102,7 @@ class _AppAccountJoinPageState extends State<AppAccountJoinPage> {
   void dispose() {
     _ticker?.cancel();
     _poll?.cancel();
+    _remaining.dispose();
     _cancel();
     _brightness(ScreenBrightness.instance.resetApplicationScreenBrightness);
     super.dispose();
@@ -124,10 +129,20 @@ class _AppAccountJoinPageState extends State<AppAccountJoinPage> {
           break;
       }
     });
+    final left = _computeRemaining();
+    _remaining.value = left;
     _ticker?.cancel();
-    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
+    if (_join != null && _error == null && left > 0) {
+      _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) {
+          _ticker?.cancel();
+          return;
+        }
+        final next = _computeRemaining();
+        _remaining.value = next;
+        if (next <= 0) _ticker?.cancel();
+      });
+    }
     _schedule();
   }
 
@@ -136,13 +151,14 @@ class _AppAccountJoinPageState extends State<AppAccountJoinPage> {
     final join = _join;
     if (join == null || _error != null) return;
     _poll = Timer(_pollGap, () async {
-      if (!mounted || !identical(join, _join) || _remaining <= 0) return;
+      if (!mounted || !identical(join, _join) || _computeRemaining(join) <= 0) return;
       final result = await widget.appAccounts.pollJoin(join);
       if (!mounted || !identical(join, _join)) return;
       switch (result) {
         case AppAccountDone():
           Navigator.pop(context, true);
         case AppAccountError(:final message):
+          _ticker?.cancel();
           setState(() => _error = message);
         default:
           _schedule();
@@ -156,7 +172,6 @@ class _AppAccountJoinPageState extends State<AppAccountJoinPage> {
     // 二维码固定画在浅色配色上（同好友二维码）：深色模式下反色的二维码不少扫码器认不出。
     final light = CampusPalette.byId(colors.id);
     final join = _join;
-    final expired = join != null && _remaining <= 0;
     final secondary = TextStyle(fontSize: 14, color: colors.onSurfaceVariant);
     return Scaffold(
       appBar: AppBar(
@@ -174,21 +189,34 @@ class _AppAccountJoinPageState extends State<AppAccountJoinPage> {
                     Semantics(
                       label: '应用账号登录二维码',
                       image: true,
-                      child: PrettyQrView(
-                        qrImage: _qrImage!,
-                        decoration: PrettyQrDecoration(shape: PrettyQrSmoothSymbol(color: light.onSurface, roundFactor: .5), quietZone: PrettyQrQuietZone.standard),
+                      child: RepaintBoundary(
+                        child: PrettyQrView(
+                          qrImage: _qrImage!,
+                          decoration: PrettyQrDecoration(shape: PrettyQrSmoothSymbol(color: light.onSurface, roundFactor: .5), quietZone: PrettyQrQuietZone.standard),
+                        ),
                       ),
                     ),
-                    if (expired || _error != null) ColoredBox(
-                      color: light.surface.withValues(alpha: .94),
-                      child: Center(child: Padding(padding: const EdgeInsets.all(16), child: Text(_error ?? '已失效', textAlign: TextAlign.center, style: TextStyle(fontSize: 16, color: light.onSurface)))),
+                    ValueListenableBuilder<int>(
+                      valueListenable: _remaining,
+                      builder: (context, remaining, _) => remaining <= 0 || _error != null
+                          ? ColoredBox(
+                              color: light.surface.withValues(alpha: .94),
+                              child: Center(child: Padding(padding: const EdgeInsets.all(16), child: Text(_error ?? '已失效', textAlign: TextAlign.center, style: TextStyle(fontSize: 16, color: light.onSurface)))),
+                            )
+                          : const SizedBox.shrink(),
                     ),
                   ]),
           )),
           const SizedBox(height: 12),
           if (join != null) Text('核对码 ${join.code}', style: Theme.of(context).textTheme.titleLarge),
           const SizedBox(height: 4),
-          Text(join == null || _error != null ? ' ' : expired ? '二维码已失效' : '${_remaining ~/ 60}:${(_remaining % 60).toString().padLeft(2, '0')} 后失效', style: secondary),
+          ValueListenableBuilder<int>(
+            valueListenable: _remaining,
+            builder: (context, remaining, _) => Text(
+              join == null || _error != null ? ' ' : remaining <= 0 ? '二维码已失效' : '${remaining ~/ 60}:${(remaining % 60).toString().padLeft(2, '0')} 后失效',
+              style: secondary,
+            ),
+          ),
           const SizedBox(height: 8),
           FilledButton(
             onPressed: _creating ? null : _create,

@@ -175,22 +175,24 @@ class _ChaoxingSettingsSheetState extends State<_ChaoxingSettingsSheet> {
       ],
     );
     return CampusSheetPanel(
-      child: ListenableBuilder(
-        listenable: controller,
-        builder: (context, _) => SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(24, 12, 12, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Expanded(child: Text('签到设置', style: Theme.of(context).textTheme.titleLarge)),
-                  IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
-                ],
-              ),
-              Padding(
-                padding: const EdgeInsets.only(right: 12),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 12, 12, 4),
+            child: Row(
+              children: [
+                Expanded(child: Text('签到设置', style: Theme.of(context).textTheme.titleLarge)),
+                IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
+              ],
+            ),
+          ),
+          Flexible(
+            child: ListenableBuilder(
+              listenable: controller,
+              builder: (context, _) => SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -269,9 +271,9 @@ class _ChaoxingSettingsSheetState extends State<_ChaoxingSettingsSheet> {
                   ],
                 ),
               ),
-            ],
+            ),
           ),
-        ),
+        ],
       ),
     );
   }

@@ -141,13 +141,14 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
     refreshError = null;
     status = SocialStatus.loading;
     notifyListeners();
+    var notified = false;
     try {
-      await _open(account);
+      notified = await _open(account);
     } catch (error, stack) {
       campusLog('[Social] action=open errorType=${error.runtimeType}\n$stack');
       status = SocialStatus.failed;
     } finally {
-      notifyListeners();
+      if (!notified) notifyListeners();
     }
   });
 
@@ -163,25 +164,25 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
     if (_started) await switchAccount(_account, force: true);
   }
 
-  Future<void> _open(AppAccountRef? account) async {
+  Future<bool> _open(AppAccountRef? account) async {
     if (_relay == null) {
       status = SocialStatus.unavailable;
-      return;
+      return false;
     }
     if (_offline) {
       status = SocialStatus.offline;
-      return;
+      return false;
     }
     if (account == null) {
       status = SocialStatus.signedOut;
-      return;
+      return false;
     }
     final space = await spaces.of(account.accountId);
     final session = _session = _Session(account, space, null);
     final saved = await session.store.profile();
     if (saved == null) {
       status = SocialStatus.disabled;
-      return;
+      return false;
     }
     final identity = await spaces.vault.read(space.identityKey);
     if (identity == null) {
@@ -189,7 +190,7 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
       campusLog('[Social] action=open errorType=${SocialCode.identityLost}');
       await session.store.clear();
       status = SocialStatus.disabled;
-      return;
+      return false;
     }
     session.identity = identity;
     profile = saved;
@@ -200,11 +201,11 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
         await _bind(session, takeover: false);
       } on SocialException catch (error) {
         if (!_suspend(session, error.code)) rethrow;
-        return;
+        return identical(session, _session);
       }
     }
     _becomeReady();
-    await _reload();
+    return _reload();
   }
 
   // 把私信设备挂到这个应用账号（用应用账号的设备密钥签名，没注册过的私信设备顺带登记），成功后记下 bound；返回是否从别的手机接管过来。
@@ -249,15 +250,16 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
     return true;
   }
 
-  Future<void> _reload() async {
+  Future<bool> _reload() async {
     final session = _session;
-    if (session == null) return;
+    if (session == null) return false;
     final loaded = await session.store.friends();
     final total = await session.store.unreadTotal();
-    if (!identical(session, _session)) return;
+    if (!identical(session, _session)) return false;
     friends = loaded;
     unread = total;
     notifyListeners();
+    return true;
   }
 
   void _becomeReady() {
@@ -310,8 +312,7 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
     try {
       await _bind(session, takeover: false);
     } on SocialException catch (error) {
-      _suspend(session, error.code);
-      notifyListeners();
+      if (!_suspend(session, error.code)) notifyListeners();
       rethrow;
     }
     if (!identical(session, _session)) return;
@@ -355,7 +356,7 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
     campusLog('[Social] action=disable');
   }
 
-  Future<void> _clearLocal(_Session session) async {
+  Future<void> _clearLocal(_Session session, {SocialStatus statusWhenCurrent = SocialStatus.disabled}) async {
     await session.store.clear();
     await spaces.vault.delete(session.space.identityKey);
     session.identity = null;
@@ -363,7 +364,7 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
     profile = null;
     friends = const [];
     unread = 0;
-    status = SocialStatus.disabled;
+    status = statusWhenCurrent;
     notifyListeners();
   }
 
@@ -376,11 +377,7 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
       null => null,
     };
     if (session == null) return;
-    await _clearLocal(session);
-    if (identical(session, _session)) {
-      status = SocialStatus.signedOut;
-      notifyListeners();
-    }
+    await _clearLocal(session, statusWhenCurrent: SocialStatus.signedOut);
     campusLog('[Social] action=forget_account');
   });
 
@@ -449,7 +446,6 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
     return _refreshLock.synchronized(() async {
       if (!identical(session, _session) || status != SocialStatus.ready) return;
       refreshing = true;
-      notifyListeners();
       try {
         String? after;
         var received = 0;
@@ -473,8 +469,7 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
         campusLog('[Social] action=refresh errorType=${error.runtimeType}\n$stack');
       } finally {
         refreshing = false;
-        await _reload();
-        notifyListeners();
+        if (!await _reload()) notifyListeners();
       }
     });
   }

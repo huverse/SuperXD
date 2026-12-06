@@ -97,7 +97,6 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
   // 蓝牙设备找不到或连不上时同房间的其他设备（换一台用，人工决策见 zhuli_bath.dart 的 zhuliCloudFirst）。
   List<ZhuliDevice> _mates = const [];
   var _favorite = false;
-  Timer? _ticker;
   Timer? _poll;
   // 预先连好的蓝牙（见 _warmUp）与到点放开它的计时。
   Future<ZhuliBleLink>? _warm;
@@ -113,7 +112,6 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
 
   @override
   void dispose() {
-    _ticker?.cancel();
     _poll?.cancel();
     _dropWarm();
     widget.onClose?.call();
@@ -181,10 +179,6 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
       _orderId = orderId;
       _startedAt = startedAt;
     });
-    _ticker?.cancel();
-    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
     // 云端的水开没开、用了多少看订单；蓝牙的用量要等关水时设备交回来，不查。
     if (!_device!.bluetooth) {
       _poll?.cancel();
@@ -208,7 +202,6 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
   }
 
   void _finished(ZhuliBill bill) {
-    _ticker?.cancel();
     _poll?.cancel();
     setState(() {
       _bill = bill;
@@ -486,7 +479,7 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
             children: [
               Text(waiting ? '等设备开水' : '水已开', style: Theme.of(context).textTheme.titleMedium),
               const SizedBox(height: CampusGap.tight),
-              Text(_elapsed(_now().difference(_startedAt!)), style: const TextStyle(fontSize: CampusFontSize.headline, fontWeight: FontWeight.w600, fontFeatures: [FontFeature.tabularFigures()])),
+              _BathElapsedText(startedAt: _startedAt!, now: _now),
               // 住理给了用量才写；11-22 真机上云端设备开着水时住理一直不更新、关水才回来，没有数时同蓝牙一样写「用量在关水时结算」。
               if (!bluetooth && bill != null && bill.status == 'consuming' && (bill.liters > 0 || bill.money > 0))
                 DotSeparatedText('${bill.liters.toStringAsFixed(2)} 升 · ¥${lifeYuan(bill.money)}', style: secondary)
@@ -527,6 +520,44 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
         );
     }
   }
+}
+
+// 用水计时：每秒只重画这一行数字，不带着整张洗浴页每秒重建。
+class _BathElapsedText extends StatefulWidget {
+  const _BathElapsedText({required this.startedAt, required this.now});
+  final DateTime startedAt;
+  final DateTime Function() now;
+
+  @override
+  State<_BathElapsedText> createState() => _BathElapsedTextState();
+}
+
+class _BathElapsedTextState extends State<_BathElapsedText> {
+  Timer? _ticker;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Text(
+    _elapsed(widget.now().difference(widget.startedAt)),
+    style: const TextStyle(
+      fontSize: CampusFontSize.headline,
+      fontWeight: FontWeight.w600,
+      fontFeatures: [FontFeature.tabularFigures()],
+    ),
+  );
 }
 
 class _DeviceIdSheet extends StatefulWidget {

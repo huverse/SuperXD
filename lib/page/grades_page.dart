@@ -483,21 +483,31 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
       const SizedBox(height: 8),
       Wrap(spacing: 8, runSpacing: 8, children: chips),
     ]));
-    return CampusSheetPanel(child: SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(20, 2, 8, 4),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Expanded(child: Padding(padding: const EdgeInsets.only(top: 10), child: Text('筛选', style: Theme.of(context).textTheme.titleLarge))),
-          IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
-        ]),
-        const SizedBox(height: 8),
-        group('成绩', [
-          CampusGlassChip(label: '有效成绩', selected: !_original, onSelected: (_) => choose(() => _original = false)),
-          CampusGlassChip(label: '原始成绩', selected: _original, onSelected: (_) => choose(() => _original = true)),
-        ]),
-        group('显示', [for (final filter in grades.GradeFilter.values) CampusGlassChip(label: _filterLabel(filter), selected: _filter == filter, onSelected: (_) => choose(() => _filter = filter))]),
-        group('排序', [for (final sort in grades.GradeSort.values) CampusGlassChip(label: _sortLabel(sort), selected: _sort == sort, onSelected: (_) => choose(() => _sort = sort))]),
-      ]),
+    return CampusSheetPanel(child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 2, 8, 2),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Expanded(child: Padding(padding: const EdgeInsets.only(top: 10), child: Text('筛选', style: Theme.of(context).textTheme.titleLarge))),
+            IconButton(tooltip: '关闭', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close)),
+          ]),
+        ),
+        Flexible(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 6, 8, 4),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+              group('成绩', [
+                CampusGlassChip(label: '有效成绩', selected: !_original, onSelected: (_) => choose(() => _original = false)),
+                CampusGlassChip(label: '原始成绩', selected: _original, onSelected: (_) => choose(() => _original = true)),
+              ]),
+              group('显示', [for (final filter in grades.GradeFilter.values) CampusGlassChip(label: _filterLabel(filter), selected: _filter == filter, onSelected: (_) => choose(() => _filter = filter))]),
+              group('排序', [for (final sort in grades.GradeSort.values) CampusGlassChip(label: _sortLabel(sort), selected: _sort == sort, onSelected: (_) => choose(() => _sort = sort))]),
+            ]),
+          ),
+        ),
+      ],
     ));
   }));
 

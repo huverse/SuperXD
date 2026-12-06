@@ -75,6 +75,7 @@ class _TextInputDialogState extends State<_TextInputDialog> {
 
   @override
   Widget build(BuildContext context) => CampusGlassDialog(
+    scrollable: true,
     title: Text(widget.title),
     content: Padding(
       padding: EdgeInsets.only(top: campusFieldGap(context)),

@@ -1,6 +1,6 @@
 import 'dart:async';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:synchronized/synchronized.dart';
 import 'package:uuid/uuid.dart';
@@ -60,6 +60,8 @@ class NearbyService extends ChangeNotifier implements FriendMessaging {
   ({String id, Uint8List seed})? _invite;
   Uint8List _presence = Uint8List(0);
   Map<String, Uint8List> _keys = const {};
+  Map<String, String> _notifiedPresent = const {};
+  NearbyRadioState? _notifiedRadioState;
 
   NearbyStatus status = NearbyStatus.loading;
   @override
@@ -199,10 +201,16 @@ class NearbyService extends ChangeNotifier implements FriendMessaging {
         _syncRadio();
       });
     }
-    _radioChanges ??= radio.changes.listen((_) {
-      _matchPeers();
-      notifyListeners();
-    });
+    if (_radioChanges == null) {
+      _notifiedPresent = Map.of(present);
+      _notifiedRadioState = radio.state;
+      _radioChanges = radio.changes.listen((_) {
+        _matchPeers();
+        if (!mapEquals(_notifiedPresent, present) || _notifiedRadioState != radio.state) {
+          notifyListeners();
+        }
+      });
+    }
     _syncRadio();
   }
 
@@ -215,6 +223,7 @@ class NearbyService extends ChangeNotifier implements FriendMessaging {
     _foreground = true;
     unawaited(_radioChanges?.cancel());
     _radioChanges = null;
+    _notifiedRadioState = null;
     _invite = null;
     _syncRadio();
   }
@@ -433,6 +442,13 @@ class NearbyService extends ChangeNotifier implements FriendMessaging {
     await _store!.deleteFriend(friendId);
     campusLog('[Nearby] action=remove_friend');
     await _reload();
+  }
+
+  @override
+  void notifyListeners() {
+    _notifiedPresent = Map.of(present);
+    _notifiedRadioState = radio.state;
+    super.notifyListeners();
   }
 
   @override
