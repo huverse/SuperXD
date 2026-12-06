@@ -106,13 +106,11 @@ class _GlowPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final point = touch.value;
     if (point == null || progress <= 0) return;
-    final reach = size.shortestSide * 1.2;
-    canvas.clipRRect(
-      RRect.fromRectAndRadius(
-        Offset.zero & size,
-        Radius.circular(math.min(radius, size.shortestSide / 2)),
-      ),
-    );
+    final reach = size.shortestSide * 1.35;
+    final corner = math.min(radius, size.shortestSide / 2);
+    final shape = RRect.fromRectAndRadius(Offset.zero & size, Radius.circular(corner));
+    canvas.clipRRect(shape);
+    // 鸿蒙光随指动：触点处柔和径向漫射光斑 + 触点侧内沿高光增亮，不申请离屏 saveLayer。
     canvas.drawCircle(
       point,
       reach,
@@ -120,9 +118,24 @@ class _GlowPainter extends CustomPainter {
         ..shader = RadialGradient(
           colors: [
             color.withValues(alpha: color.a * progress),
+            color.withValues(alpha: color.a * progress * .28),
             color.withValues(alpha: 0),
           ],
+          stops: const [0, .45, 1],
         ).createShader(Rect.fromCircle(center: point, radius: reach)),
+    );
+    final rimReach = math.max(size.longestSide * .7, reach);
+    canvas.drawRRect(
+      shape.deflate(.5),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2
+        ..shader = RadialGradient(
+          colors: [
+            Colors.white.withValues(alpha: (color.a * 1.6 * progress).clamp(0.0, .65)),
+            Colors.white.withValues(alpha: 0),
+          ],
+        ).createShader(Rect.fromCircle(center: point, radius: rimReach)),
     );
   }
 

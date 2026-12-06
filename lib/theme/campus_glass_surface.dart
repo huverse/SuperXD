@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
-import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' as liquid;
 
 import 'package:superxd/theme/campus_glass_blend.dart';
 import 'package:superxd/theme/campus_glass_material.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
+import 'package:superxd/theme/campus_light_glass.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/glass_panel.dart';
 
@@ -39,10 +39,8 @@ class CampusGlassSurface extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final nested = GlassPanelScope.maybeOf(context);
+    final materialize = nested == null ? CampusGlassMaterialize.maybeOf(context) : null;
     final radius = round ? 1000.0 : 12.0;
-    final shape = round
-        ? const liquid.LiquidRoundedSuperellipse(borderRadius: 1000)
-        : const liquid.LiquidRoundedSuperellipse(borderRadius: 12);
     // 实色档里选中、按下同样着 surfaceSelected，高对比度下选中态不只靠勾号区分。
     final tint = this.tint;
     final solidColor = tint != null
@@ -59,66 +57,55 @@ class CampusGlassSurface extends StatelessWidget {
         look: disabled || !ready || nested?.opaque == true || (tint != null && nested != null) ? CampusGlassTier.solid : CampusGlassScope.tierOf(context, ready: ready),
         opaque: (tier) => tier == CampusGlassTier.solid,
         builder: (context, tier, cover) {
-          final base = campusGlassSettings(
+          if (tier == CampusGlassTier.solid) {
+            return DecoratedBox(
+              decoration: BoxDecoration(
+                color: solidColor,
+                borderRadius: BorderRadius.circular(radius),
+                border: Border.all(
+                  color: focused
+                      ? palette.primary
+                      : tint != null
+                      ? Colors.white.withValues(alpha: .18)
+                      : disabled
+                      ? palette.outlineSubtle
+                      : palette.primary.withValues(alpha: softOutline ? .12 : .24),
+                  width: focused ? 2 : 1,
+                ),
+              ),
+              child: content,
+            );
+          }
+          final spec = campusLightGlassSpec(
             palette,
             CampusGlassRole.control,
             tier,
             pressed: pressed,
+            focused: focused,
+            softOutline: softOutline,
+            nested: nested != null,
+            tint: tint == null ? null : solidColor,
           );
-          final settings = tint == null ? base : base.copyWith(glassColor: solidColor.withValues(alpha: .92));
-          // 描边画在玻璃的内容里（内描边），随玻璃的 materialize 一起显隐，不在玻璃外再包一层；盖板在描边与内容之下。
-          final outlined = DecoratedBox(
-            position: DecorationPosition.foreground,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(radius),
-              border: Border.all(
-                color: focused
-                    ? palette.primary
-                    : tint != null
-                    ? Colors.white.withValues(alpha: .18)
-                    : disabled
-                    ? palette.outlineSubtle
-                    : palette.primary.withValues(alpha: softOutline ? .12 : .24),
-                width: focused ? 2 : 1,
-              ),
-            ),
-            child: tier == CampusGlassTier.solid || cover <= 0
-                ? content
-                : DecoratedBox(
-                    decoration: BoxDecoration(color: solidColor.withValues(alpha: cover), borderRadius: BorderRadius.circular(radius)),
-                    child: content,
-                  ),
-          );
-          return tier == CampusGlassTier.solid
-              ? DecoratedBox(
+          final body = cover <= 0
+              ? content!
+              : DecoratedBox(
                   decoration: BoxDecoration(
-                    color: solidColor,
+                    color: solidColor.withValues(alpha: cover),
                     borderRadius: BorderRadius.circular(radius),
                   ),
-                  child: outlined,
-                )
-              : nested != null
-              ? liquid.AdaptiveGlass.vibrancy(
-                  shape: shape,
-                  settings: settings,
-                  child: outlined,
-                )
-              : liquid.AdaptiveGlass(
-                  shape: shape,
-                  settings: settings,
-                  quality: campusGlassQuality(tier),
-                  allowElevation: false,
-                  isInteractive: true,
-                  child: outlined,
+                  child: content,
                 );
+          return nested != null
+              ? CampusLightGlass.vibrancy(radius: radius, spec: spec, child: body)
+              : CampusLightGlass(radius: radius, spec: spec, reveal: materialize, child: body);
         },
       ),
     );
   }
 }
 
-// 玻璃控件的出现与消失（AnimatedOpacity 的玻璃版）：玻璃档交给库的 materialize，由着色器自身的可见度显隐，
-// 祖先 Opacity 会让玻璃整段显示成底色、结束时才突变；实色档没有玻璃，直接改不透明度。减少动画时实色、立即到位。
+// 玻璃控件的出现与消失（AnimatedOpacity 的玻璃版）：玻璃档由 CampusGlassMaterialize 驱动内层模糊与流光显隐，
+// 避免外层祖先 Opacity 打断背景采样；实色档没有玻璃，直接改不透明度。减少动画时实色、立即到位。
 class CampusGlassPresence extends StatelessWidget {
   const CampusGlassPresence({super.key, required this.visible, required this.child});
   final bool visible;
@@ -134,12 +121,12 @@ class CampusGlassPresence extends StatelessWidget {
             duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 180),
             child: child,
           )
-        : liquid.GlassMaterialize(visible: visible, child: child!),
+        : CampusGlassMaterialize(visible: visible, child: child!),
   );
 }
 
 // 浮层路由把显隐进度交给面板。玻璃的背景采样要么整块绘制、要么不画，祖先 Opacity 会让玻璃在淡入末尾才突然出现，
-// 所以由面板自己显隐：有玻璃时用库的 materialize 驱动着色器自身的可见度，实色时改不透明度。
+// 所以由面板自己显隐：有玻璃时由 CampusLightGlass 按进度同步驱动模糊半径、底色与流光，实色时改不透明度。
 class CampusOverlayReveal extends InheritedWidget {
   const CampusOverlayReveal({super.key, required this.animation, required super.child});
   final Animation<double> animation;
@@ -151,7 +138,7 @@ class CampusOverlayReveal extends InheritedWidget {
   bool updateShouldNotify(CampusOverlayReveal oldWidget) => animation != oldWidget.animation;
 }
 
-// 浮层面板（弹窗、菜单、弹层、提示条）共用的 overlay 玻璃；实色档和未就绪时用 surface，与升级前的弹窗底色一致。
+// 浮层面板（弹窗、菜单、弹层、提示条）共用的 overlay 鸿蒙光感玻璃；实色档和未就绪时用 surface，与升级前的弹窗底色一致。
 // floating 为真表示没有遮罩、直接压在内容上（菜单、提示条），带柔和投影分层。
 class CampusOverlayGlass extends StatelessWidget {
   const CampusOverlayGlass({
@@ -198,22 +185,12 @@ class CampusOverlayGlass extends StatelessWidget {
           );
           return reveal == null ? panel : FadeTransition(opacity: reveal, child: panel);
         }
-        final glass = liquid.AdaptiveGlass(
-          shape: liquid.LiquidRoundedSuperellipse(borderRadius: radius),
-          quality: campusGlassQuality(tier),
-          allowElevation: false,
-          settings: campusGlassSettings(palette, CampusGlassRole.overlay, tier, floating: floating),
+        return CampusLightGlass(
+          radius: radius,
+          spec: campusLightGlassSpec(palette, CampusGlassRole.overlay, tier, floating: floating),
+          reveal: reveal,
           child: content,
         );
-        // 只借 materialize 的可见度，不缩放、不模糊内容；位移和缩放仍由各路由自己的转场负责。
-        return reveal == null
-            ? glass
-            : liquid.GlassMaterializeTransition(
-                animation: reveal,
-                scaleFrom: 1,
-                contentSigma: 0,
-                child: glass,
-              );
       },
     );
   }

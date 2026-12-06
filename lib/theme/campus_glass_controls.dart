@@ -166,11 +166,12 @@ class CampusSwitchTile extends StatelessWidget {
                                 palette.onSurfaceVariant.withValues(alpha: .7),
                                 palette.surface,
                               ),
-                        quality: campusGlassQuality(tier),
+                        // 开关与滑杆滑块仅占极小面积，统一走轻量光学档（minimal），静止时零着色器开销、拖动时干净托起。
+                        quality: liquid.GlassQuality.minimal,
                         settings: campusGlassSettings(
                           palette,
                           CampusGlassRole.control,
-                          tier,
+                          CampusGlassTier.minimal,
                         ),
                       ),
               ),
@@ -218,8 +219,8 @@ class CampusSlider extends StatelessWidget {
                     label: label,
                     activeColor: palette.accent,
                     inactiveColor: palette.onSurfaceVariant.withValues(alpha: .28),
-                    quality: campusGlassQuality(tier),
-                    settings: campusGlassSettings(palette, CampusGlassRole.control, tier),
+                    quality: liquid.GlassQuality.minimal,
+                    settings: campusGlassSettings(palette, CampusGlassRole.control, CampusGlassTier.minimal),
                   ),
           ),
         );

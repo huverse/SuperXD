@@ -642,6 +642,9 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                   animation: Listenable.merge([_position, _lift, campusGlassReady, campusOverlayDepth]),
                   builder: (context, _) {
                     final preview = _indexAt(_position.value);
+                    final palette = CampusPalette.of(context);
+                    final tier = CampusGlassScope.tierOf(context, ready: campusGlassReady.value);
+                    final glassyCapsule = campusGlassReady.value && campusOverlayDepth.value == 0 && tier != CampusGlassTier.solid;
                     // 透镜升起时静止胶囊随之淡出（同库的底栏），否则透镜会把这块着色胶囊折射成镜内的色块。
                     final rest = _lensUp(context) ? (1 - _lift.value / .15).clamp(0.0, 1.0) : 1.0;
                     return Stack(
@@ -656,10 +659,19 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                             child: DecoratedBox(
                             key: const ValueKey('navigation-capsule'),
                             decoration: BoxDecoration(
-                              color: CampusPalette.of(context).surfaceSelected,
+                              // 玻璃开启时选中胶囊改为鸿蒙同款半透微光内衬胶囊，透出底栏雾化光感而不糊成死板实色块；实色/无障碍保持原不透明胶囊。
+                              color: !glassyCapsule
+                                  ? palette.surfaceSelected
+                                  : palette.isDark
+                                  ? Color.lerp(palette.surfaceSelected, Colors.white, .10)!.withValues(alpha: .46)
+                                  : palette.surfaceSelected.withValues(alpha: .68),
                               borderRadius: BorderRadius.circular(24),
                               border: Border.all(
-                                color: CampusPalette.of(context).outlineSubtle,
+                                color: !glassyCapsule
+                                    ? palette.outlineSubtle
+                                    : palette.isDark
+                                    ? Colors.white.withValues(alpha: tier == CampusGlassTier.full ? .16 : .11)
+                                    : Colors.white.withValues(alpha: tier == CampusGlassTier.full ? .68 : .45),
                               ),
                             ),
                           ),
