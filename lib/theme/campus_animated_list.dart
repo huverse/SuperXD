@@ -8,10 +8,15 @@ import 'package:superxd/theme/campus_motion.dart';
 // 只用在没有玻璃的内容区列表上（淡入淡出的祖先图层下玻璃取不到背景）。
 const campusListDuration = Duration(milliseconds: 200);
 
+final _listCurve = CurveTween(curve: Curves.easeInOutCubic);
+
 // 条目照旧铺满列表宽度：SizeTransition 内部是 Align，会把宽度放松成「最多这么宽」，按内容收窄的条目（会话卡片）就被居中了。
-Widget _transition(Animation<double> animation, Widget child) {
-  final curved = CurvedAnimation(parent: animation, curve: Curves.easeInOutCubic);
-  return SizeTransition(sizeFactor: curved, alignment: Alignment.topCenter, child: FadeTransition(opacity: curved, child: SizedBox(width: double.infinity, child: child)));
+// 停稳的条目（animation 为空）直接走单层定宽盒子，省掉常驻 SizeTransition（ClipRect）与 FadeTransition 图层及 CurvedAnimation 监听驻留。
+Widget _transition(Animation<double>? animation, Widget child) {
+  final boxed = SizedBox(width: double.infinity, child: child);
+  if (animation == null) return boxed;
+  final curved = animation.drive(_listCurve);
+  return SizeTransition(sizeFactor: curved, alignment: Alignment.topCenter, child: FadeTransition(opacity: curved, child: boxed));
 }
 
 // 按 key 比对前后两次的子项：新 key 展开，消失的 key 留在原位收起后再移除。子项必须各带唯一 key。
@@ -24,15 +29,31 @@ class CampusAnimatedColumn extends StatefulWidget {
 }
 
 class _Entry {
-  _Entry(this.child, this.controller);
+  _Entry(this.child);
   Widget child;
-  final AnimationController controller;
+  AnimationController? controller;
   bool leaving = false;
   Key get key => child.key!;
 }
 
 class _CampusAnimatedColumnState extends State<CampusAnimatedColumn> with TickerProviderStateMixin {
-  late List<_Entry> _entries = [for (final child in widget.children) _Entry(child, AnimationController(vsync: this, duration: campusListDuration, value: 1))];
+  late List<_Entry> _entries = [for (final child in widget.children) _Entry(child)];
+
+  void _disposeLater(AnimationController? controller) {
+    if (controller == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
+  }
+
+  void _settle(_Entry entry, AnimationController controller) {
+    if (!identical(entry.controller, controller) || entry.leaving) return;
+    if (mounted) {
+      setState(() => entry.controller = null);
+      _disposeLater(controller);
+    } else {
+      entry.controller = null;
+      controller.dispose();
+    }
+  }
 
   @override
   void didUpdateWidget(CampusAnimatedColumn oldWidget) {
@@ -41,23 +62,29 @@ class _CampusAnimatedColumnState extends State<CampusAnimatedColumn> with Ticker
     final old = {for (final entry in _entries) entry.key: entry};
     final next = <_Entry>[];
     for (final child in widget.children) {
-      final entry = old.remove(child.key);
-      if (entry == null) {
-        next.add(_Entry(child, AnimationController(vsync: this, duration: campusListDuration, value: instant ? 1 : 0))..controller.forward());
-      } else {
-        entry
-          ..child = child
-          ..leaving = false;
-        entry.controller.forward();
-        next.add(entry);
+      final existing = old.remove(child.key);
+      final entry = existing ?? _Entry(child);
+      entry.child = child;
+      final returning = entry.leaving;
+      entry.leaving = false;
+      if (instant) {
+        final active = entry.controller;
+        entry.controller = null;
+        _disposeLater(active);
+      } else if (returning || existing == null) {
+        final controller = entry.controller ??= AnimationController(vsync: this, duration: campusListDuration, value: 0);
+        controller.forward().whenCompleteOrCancel(() => _settle(entry, controller));
       }
+      next.add(entry);
     }
     // 去掉的条目插回它原来前一个还在的条目后面，收起后再移除。
     final placed = Set<_Entry>.identity()..addAll(next);
     for (final (index, entry) in _entries.indexed) {
       if (!old.containsKey(entry.key)) continue;
       if (instant) {
-        entry.controller.dispose();
+        final active = entry.controller;
+        entry.controller = null;
+        _disposeLater(active);
         continue;
       }
       final before = _entries.take(index).lastWhere(placed.contains, orElse: () => entry);
@@ -65,10 +92,14 @@ class _CampusAnimatedColumnState extends State<CampusAnimatedColumn> with Ticker
       placed.add(entry);
       if (!entry.leaving) {
         entry.leaving = true;
-        entry.controller.reverse().whenComplete(() {
+        final controller = entry.controller ??= AnimationController(vsync: this, duration: campusListDuration, value: 1);
+        controller.reverse().whenComplete(() {
           if (!mounted || !entry.leaving) return;
-          setState(() => _entries.remove(entry));
-          entry.controller.dispose();
+          setState(() {
+            _entries.remove(entry);
+            entry.controller = null;
+          });
+          _disposeLater(controller);
         });
       }
     }
@@ -78,7 +109,8 @@ class _CampusAnimatedColumnState extends State<CampusAnimatedColumn> with Ticker
   @override
   void dispose() {
     for (final entry in _entries) {
-      entry.controller.dispose();
+      entry.controller?.dispose();
+      entry.controller = null;
     }
     super.dispose();
   }
@@ -102,17 +134,40 @@ class CampusAppear extends StatefulWidget {
 }
 
 class _CampusAppearState extends State<CampusAppear> with SingleTickerProviderStateMixin {
-  late final _controller = AnimationController(vsync: this, duration: campusListDuration, value: widget.animate ? 0 : 1)..forward();
+  AnimationController? _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.animate) {
+      final controller = _controller = AnimationController(vsync: this, duration: campusListDuration);
+      controller.forward().whenCompleteOrCancel(() {
+        if (!identical(_controller, controller)) return;
+        if (mounted) {
+          setState(() => _controller = null);
+          WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
+        } else {
+          _controller = null;
+          controller.dispose();
+        }
+      });
+    }
+  }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (MediaQuery.disableAnimationsOf(context)) _controller.value = 1;
+    if (MediaQuery.disableAnimationsOf(context) && _controller != null) {
+      final controller = _controller!;
+      _controller = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
+    }
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    _controller?.dispose();
+    _controller = null;
     super.dispose();
   }
 
@@ -142,15 +197,23 @@ class _SliverEntry<T> {
   bool leaving = false;
 }
 
-const _settled = AlwaysStoppedAnimation<double>(1);
-
 class _CampusAnimatedSliverListState<T> extends State<CampusAnimatedSliverList<T>> with TickerProviderStateMixin {
   late List<_SliverEntry<T>> _entries = [for (final item in widget.items) _SliverEntry(item, widget.keyOf(item))];
 
+  void _disposeLater(AnimationController? controller) {
+    if (controller == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
+  }
+
   void _settle(_SliverEntry<T> entry, AnimationController controller) {
     if (!identical(entry.controller, controller) || entry.leaving) return;
-    entry.controller = null;
-    controller.dispose();
+    if (mounted) {
+      setState(() => entry.controller = null);
+      _disposeLater(controller);
+    } else {
+      entry.controller = null;
+      controller.dispose();
+    }
   }
 
   @override
@@ -166,7 +229,11 @@ class _CampusAnimatedSliverListState<T> extends State<CampusAnimatedSliverList<T
       entry.item = item;
       final returning = entry.leaving;
       entry.leaving = false;
-      if (!instant && (returning || existing == null)) {
+      if (instant) {
+        final active = entry.controller;
+        entry.controller = null;
+        _disposeLater(active);
+      } else if (returning || existing == null) {
         final controller = entry.controller ??= AnimationController(vsync: this, duration: campusListDuration, value: 0);
         controller.forward().whenCompleteOrCancel(() => _settle(entry, controller));
       }
@@ -177,7 +244,9 @@ class _CampusAnimatedSliverListState<T> extends State<CampusAnimatedSliverList<T
     for (final (index, entry) in _entries.indexed) {
       if (!old.containsKey(entry.key)) continue;
       if (instant) {
-        entry.controller?.dispose();
+        final active = entry.controller;
+        entry.controller = null;
+        _disposeLater(active);
         continue;
       }
       final before = _entries.take(index).lastWhere(placed.contains, orElse: () => entry);
@@ -188,9 +257,11 @@ class _CampusAnimatedSliverListState<T> extends State<CampusAnimatedSliverList<T
         final controller = entry.controller ??= AnimationController(vsync: this, duration: campusListDuration, value: 1);
         controller.reverse().whenComplete(() {
           if (!mounted || !entry.leaving) return;
-          setState(() => _entries.remove(entry));
-          entry.controller = null;
-          controller.dispose();
+          setState(() {
+            _entries.remove(entry);
+            entry.controller = null;
+          });
+          _disposeLater(controller);
         });
       }
     }
@@ -201,6 +272,7 @@ class _CampusAnimatedSliverListState<T> extends State<CampusAnimatedSliverList<T
   void dispose() {
     for (final entry in _entries) {
       entry.controller?.dispose();
+      entry.controller = null;
     }
     super.dispose();
   }
@@ -213,7 +285,7 @@ class _CampusAnimatedSliverListState<T> extends State<CampusAnimatedSliverList<T
       findChildIndexCallback: (key) => indexOf[key],
       itemBuilder: (context, index) {
         final entry = _entries[index];
-        return KeyedSubtree(key: entry.key, child: _transition(entry.controller ?? _settled, IgnorePointer(ignoring: entry.leaving, child: widget.itemBuilder(context, entry.item, index, _entries.length))));
+        return KeyedSubtree(key: entry.key, child: _transition(entry.controller, IgnorePointer(ignoring: entry.leaving, child: widget.itemBuilder(context, entry.item, index, _entries.length))));
       },
     );
   }

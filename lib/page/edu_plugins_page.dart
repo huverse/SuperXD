@@ -392,7 +392,7 @@ class _EduPluginsPageState extends State<EduPluginsPage> {
   }
 
   Future<void> _open(String id) async {
-    final removed = await Navigator.push<bool>(context, CampusPageRoute(builder: (_) => EduPluginDetailPage(plugins: widget.plugins, id: id)));
+    final removed = await Navigator.push<bool>(context, CampusPageRoute(name: 'EduPluginDetailPage', builder: (_) => EduPluginDetailPage(plugins: widget.plugins, id: id)));
     if (removed != true || !mounted) return;
     // 删掉的签名插件回到「可下载」末尾（在详情页删的，不算原地变化）。
     setState(() => _downloadGroup.remove(id));
@@ -783,7 +783,7 @@ class _EduPluginDetailPageState extends State<EduPluginDetailPage> {
                 if (developer) ...[
                   OutlinedButton(onPressed: _checking ? null : () => unawaited(_check()), child: CampusBusyContent(busy: _checking, label: '自检', busyLabel: '自检中', icon: const CampusIcon(CampusIcons.check))),
                   OutlinedButton.icon(
-                    onPressed: () => unawaited(Navigator.push(context, CampusPageRoute<void>(builder: (_) => EduPluginLogsPage(plugins: plugins, id: widget.id)))),
+                    onPressed: () => unawaited(Navigator.push(context, CampusPageRoute<void>(name: 'EduPluginLogsPage', builder: (_) => EduPluginLogsPage(plugins: plugins, id: widget.id)))),
                     icon: const CampusIcon(CampusIcons.logs),
                     label: const Text('运行日志'),
                   ),

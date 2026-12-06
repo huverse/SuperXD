@@ -85,31 +85,125 @@ Future<void> initializeCampusGlass() async {
 
 bool _glassPipelinesWarmed = false;
 
-// 首帧后异步在 1×1 离屏画布上把侧栏顶雾渐进模糊片段着色器预编译进 GPU PSO：
-// 常驻栏、底栏光随指动（pointLight）、圆钮与浮层均采用单遍鸿蒙光感玻璃与原生径向流光，不再编译和运行重型折射着色器。
+// 首帧后异步在 16×16 离屏画布上把侧栏顶雾渐进模糊及二级页核心光栅管线（圆角与超椭圆描边、高斯模糊、滚动边缘 dstIn 渐变遮罩）预编译进 GPU PSO，
+// 避免冷启动后第一次推入二级页（如视频解析、管理课程）时在滑入首帧现场编译管线引发栅格尖峰。
 Future<void> warmCampusGlassPipelines() async {
-  if (_glassPipelinesWarmed || campusIos || !campusGlassReady.value || !ui.ImageFilter.isShaderFilterSupported) return;
+  if (_glassPipelinesWarmed || campusIos || !campusGlassReady.value) return;
   _glassPipelinesWarmed = true;
   ui.FragmentShader? progressive;
   try {
-    progressive = (await ui.FragmentProgram.fromAsset(
-      'packages/liquid_glass_widgets/shaders/progressive_blur.frag',
-    )).fragmentShader();
-    const unit = Rect.fromLTWH(0, 0, 1, 1);
+    if (ui.ImageFilter.isShaderFilterSupported) {
+      progressive = (await ui.FragmentProgram.fromAsset(
+        'packages/liquid_glass_widgets/shaders/progressive_blur.frag',
+      )).fragmentShader();
+    }
+    const bounds = Rect.fromLTWH(0, 0, 16, 16);
+    final gradient = const LinearGradient(
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      colors: [Color(0x66FFFFFF), Color(0x00FFFFFF)],
+    ).createShader(bounds);
+    final rrect = RRect.fromRectAndRadius(const Rect.fromLTWH(1, 1, 14, 14), const Radius.circular(6));
+    final superellipse = RSuperellipse.fromRectAndRadius(const Rect.fromLTWH(1, 1, 14, 14), const Radius.circular(6));
     final recorder = ui.PictureRecorder();
-    Canvas(recorder)
-      ..drawRect(unit, Paint()..color = const Color(0x01FFFFFF))
-      ..saveLayer(unit, Paint()..imageFilter = ui.ImageFilter.shader(progressive))
-      ..drawRect(unit, Paint()..color = const Color(0x01FFFFFF))
+    final canvas = Canvas(recorder)
+      ..drawRRect(rrect, Paint()..color = const Color(0x22FFFFFF))
+      ..drawRRect(rrect, Paint()..style = PaintingStyle.stroke..strokeWidth = 1..color = const Color(0x44FFFFFF))
+      ..drawRSuperellipse(superellipse, Paint()..shader = gradient)
+      ..drawRSuperellipse(superellipse, Paint()..style = PaintingStyle.stroke..strokeWidth = 1.1..shader = gradient)
+      ..saveLayer(bounds, Paint()..imageFilter = ui.ImageFilter.blur(sigmaX: 9, sigmaY: 9))
+      ..drawRect(bounds, Paint()..color = const Color(0x18FFFFFF))
+      ..restore()
+      ..saveLayer(bounds, Paint())
+      ..drawRect(bounds, Paint()..color = const Color(0x33FFFFFF))
+      ..saveLayer(bounds, Paint()..blendMode = BlendMode.dstIn)
+      ..drawRect(bounds, Paint()..shader = gradient)
+      ..restore()
       ..restore();
+    if (progressive != null) {
+      canvas
+        ..saveLayer(bounds, Paint()..imageFilter = ui.ImageFilter.shader(progressive))
+        ..drawRect(bounds, Paint()..color = const Color(0x01FFFFFF))
+        ..restore();
+    }
     final picture = recorder.endRecording();
-    final out = await picture.toImage(1, 1);
+    final out = await picture.toImage(16, 16);
     out.dispose();
     picture.dispose();
   } catch (_) {
     // 测试环境或驱动不支持时静默跳过，不影响常规回退管线。
   } finally {
     progressive?.dispose();
+  }
+}
+
+// 开屏遮盖期间按屏幕真实像素比（devicePixelRatio）把二级页高频字形与最近历史标题预先塑形并写入 Impeller 共享字形图集（Glyph Atlas）：
+// 按短切片叠绘在 256×64 物理像素（仅 64KB 临时纹理）原点处，既保证字形缩放矩阵与真机上屏完全一致、不被视口剔除，又不占显存。
+Future<void> warmCampusTextAtlas({
+  required String? fontFamily,
+  required TextScaler textScaler,
+  required double devicePixelRatio,
+  required Iterable<String> samples,
+  Iterable<IconData> icons = const [],
+}) async {
+  if (campusIos || !campusGlassReady.value) return;
+  try {
+    final seen = <int>{};
+    final unique = StringBuffer();
+    for (final sample in samples) {
+      for (final rune in sample.runes) {
+        if (rune <= 0x20 || !seen.add(rune)) continue;
+        unique.writeCharCode(rune);
+        if (seen.length >= 260) break;
+      }
+      if (seen.length >= 260) break;
+    }
+    final glyphs = unique.toString();
+    if (glyphs.isEmpty && icons.isEmpty) return;
+    final dpr = devicePixelRatio.clamp(1.0, 4.0);
+    const targetWidth = 256, targetHeight = 64;
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder)..scale(dpr, dpr);
+    if (glyphs.isNotEmpty) {
+      final runes = glyphs.runes.toList(growable: false);
+      for (final (size, weight) in const [(18.0, FontWeight.w600), (16.0, FontWeight.w600), (16.0, FontWeight.w500), (14.0, FontWeight.w500)]) {
+        final style = TextStyle(fontFamily: fontFamily, fontSize: size, fontWeight: weight, color: const Color(0x02FFFFFF));
+        for (var i = 0; i < runes.length; i += 4) {
+          final end = i + 4 < runes.length ? i + 4 : runes.length;
+          final chunk = String.fromCharCodes(runes.sublist(i, end));
+          final painter = TextPainter(
+            text: TextSpan(text: chunk, style: style),
+            textDirection: TextDirection.ltr,
+            textScaler: textScaler,
+            maxLines: 1,
+          )..layout();
+          painter.paint(canvas, Offset.zero);
+          painter.dispose();
+        }
+      }
+    }
+    for (final icon in icons) {
+      final painter = TextPainter(
+        text: TextSpan(
+          text: String.fromCharCode(icon.codePoint),
+          style: TextStyle(
+            fontFamily: icon.fontFamily,
+            package: icon.fontPackage,
+            fontSize: 24,
+            color: const Color(0x02FFFFFF),
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      painter.paint(canvas, Offset.zero);
+      painter.dispose();
+    }
+    final picture = recorder.endRecording();
+    final image = await picture.toImage(targetWidth, targetHeight);
+    image.dispose();
+    picture.dispose();
+  } catch (_) {
+    // 字体未就绪或测试环境静默跳过。
   }
 }
 

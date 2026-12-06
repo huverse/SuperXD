@@ -335,7 +335,7 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
     if (term == null || _loading) return;
     final selection = _selection;
     var editorChanged = false;
-    final popped = await Navigator.push<bool>(context, CampusPageRoute(builder: (context) => ScheduleEditorPage(
+    final popped = await Navigator.push<bool>(context, CampusPageRoute(name: 'ScheduleEditorPage', builder: (context) => ScheduleEditorPage(
       gateway: widget.gateway, term: term, courseId: course == null ? null : courseKey(course), slot: slot,
       selectedWeek: _start == null ? null : weekIndex(_start!, _selection.date),
       onChanged: () => editorChanged = true,

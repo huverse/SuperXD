@@ -54,7 +54,7 @@ GoRouter buildRouter({required AppSession session, required AppServices services
   void openVideo(BuildContext context, VideoShare video) {
     final page = toolboxTree(tools).map((tool) => tool.openShared?.call(video)).nonNulls.firstOrNull;
     if (page == null) return;
-    Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(builder: (_) => page));
+    Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(name: 'SharedVideoPage', builder: (_) => page));
   }
   final rootKey = GlobalKey<NavigatorState>();
   final generation = session.generation;
@@ -204,6 +204,7 @@ GoRouter buildRouter({required AppSession session, required AppServices services
       final location = router.state.matchedLocation;
       if (location == lastVisited) return;
       lastVisited = location;
+      if (quickNav.prefs.recent.firstOrNull == location) return;
       final ids = cachedIds ??= {for (final entry in quickEntries()) if (entry.id.startsWith('/')) entry.id};
       if (ids.contains(location)) quickNav.visit(location);
     });

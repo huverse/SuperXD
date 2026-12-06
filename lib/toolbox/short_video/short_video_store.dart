@@ -45,11 +45,23 @@ class ShortVideoStore {
       )),
     );
     await store._migrate(legacy);
-    await _pruneHistory(store._database);
     for (final row in await store._database.query('preferences')) {
       store._preferences[row['key'] as String] = row['value'] as String;
     }
-    store._recent = List<Map<String, Object?>>.unmodifiable(await store.history(limit: recentLimit));
+    // 先只读扫描一趟：未超上限且无过期记录时跳过两次 DELETE 写事务，避免每次冷启动冲刷 WAL 页。
+    final cutoff = DateTime.now().toUtc().subtract(historyLifetime).millisecondsSinceEpoch;
+    final loaded = await store._database.query(
+      'parse_history',
+      orderBy: 'created_at DESC, id DESC',
+      limit: historyLimit + 1,
+    );
+    final needsPrune = loaded.length > historyLimit || loaded.any((row) => (row['created_at'] as int) < cutoff);
+    if (needsPrune) {
+      await _pruneHistory(store._database);
+      store._recent = List<Map<String, Object?>>.unmodifiable(await store.history(limit: recentLimit));
+    } else {
+      store._recent = List<Map<String, Object?>>.unmodifiable(loaded.take(recentLimit));
+    }
     return store;
   }
 

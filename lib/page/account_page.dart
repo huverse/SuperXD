@@ -194,7 +194,7 @@ class _AccountPageState extends State<AccountPage> {
     final pending = info != null && installedVersion != null && installedVersion.toString() != info.binding.adapterVersion ? installedVersion : null;
     final keep = pending != null && previous?.toString() == info!.binding.adapterVersion;
     const rowPadding = EdgeInsets.symmetric(horizontal: 20);
-    void push(Widget page) => unawaited(Navigator.of(context).push(CampusPageRoute<void>(builder: (_) => page)));
+    void push(String name, Widget page) => unawaited(Navigator.of(context).push(CampusPageRoute<void>(name: name, builder: (_) => page)));
     return [
       if (info != null) ListTile(
         contentPadding: rowPadding,
@@ -214,14 +214,14 @@ class _AccountPageState extends State<AccountPage> {
             ]),
         trailing: plugin == null ? null : const CampusIcon(CampusIcons.next),
         enabled: !_busy,
-        onTap: plugin == null ? null : () => push(EduPluginDetailPage(plugins: plugins!, id: plugin.package.manifest.id)),
+        onTap: plugin == null ? null : () => push('EduPluginDetailPage', EduPluginDetailPage(plugins: plugins!, id: plugin.package.manifest.id)),
       ),
       if (info != null && info.alternatives.isNotEmpty)
         ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.swapDevice), trailing: const CampusIcon(CampusIcons.next), title: const Text('换一个适配'), enabled: !_busy, onTap: () => unawaited(_changeAdapter(schools, info))),
       if (info != null && previous != null)
         ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.restore), title: Text(keep ? '继续用 $previous' : eduRollbackLabel(previous, installedVersion!)), enabled: !_busy, onTap: () => unawaited(rollbackEduPlugin(context, plugins!, info.binding.adapterId, keep: keep))),
       if (eduPluginsVisible(plugins))
-        ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.puzzle), trailing: const CampusIcon(CampusIcons.next), title: const Text('教务插件'), enabled: !_busy, onTap: () => push(EduPluginsPage(plugins: plugins!))),
+        ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.puzzle), trailing: const CampusIcon(CampusIcons.next), title: const Text('教务插件'), enabled: !_busy, onTap: () => push('EduPluginsPage', EduPluginsPage(plugins: plugins!))),
     ];
   }
 

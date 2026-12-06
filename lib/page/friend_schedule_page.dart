@@ -58,15 +58,43 @@ class _FriendSchedulePageState extends State<FriendSchedulePage> {
   @override
   void initState() {
     super.initState();
+    final gateway = widget.gateway;
+    if (gateway == null || widget.outgoing) {
+      _loadingMine = false;
+      _view = _View.theirs;
+      return;
+    }
+    final warmTerms = gateway.peekTerms();
+    if (warmTerms != null) {
+      final term = warmTerms.where((item) => item.key == widget.share.term.key).firstOrNull;
+      if (term == null) {
+        _loadingMine = false;
+        _view = _View.theirs;
+      } else {
+        final warmSchedule = gateway.peekSchedule(ScheduleScope.term(term));
+        final warmBells = gateway.peekBells(term);
+        if (warmSchedule != null && warmBells != null) {
+          if (warmSchedule.revisionId != null) {
+            _myCourses = warmSchedule.courses;
+            _myStart = warmSchedule.termStartDate;
+            _myBells = warmBells.periods;
+          } else {
+            _view = _View.theirs;
+          }
+          _loadingMine = false;
+        }
+      }
+    }
     _loadMine();
   }
 
   Future<void> _loadMine() async {
     final gateway = widget.gateway;
-    if (gateway == null || widget.outgoing) {
-      setState(() => _loadingMine = false);
-      return;
-    }
+    if (gateway == null || widget.outgoing) return;
+    final hadWarm = !_loadingMine;
+    List<CourseRecord>? nextCourses;
+    String? nextStart;
+    List<BellPeriod> nextBells = const [];
     try {
       final terms = await gateway.listTerms();
       final term = terms.data?.where((term) => term.key == widget.share.term.key).firstOrNull;
@@ -74,22 +102,28 @@ class _FriendSchedulePageState extends State<FriendSchedulePage> {
         final schedule = await gateway.readSchedule(ScheduleScope.term(term));
         final bells = await gateway.readBells(term);
         if (schedule.ok && schedule.data != null && schedule.data!.revisionId != null) {
-          _myCourses = schedule.data!.courses;
-          _myStart = schedule.data!.termStartDate;
-          _myBells = bells.data?.periods ?? const [];
+          nextCourses = schedule.data!.courses;
+          nextStart = schedule.data!.termStartDate;
+          nextBells = bells.data?.periods ?? const [];
         }
       }
     } catch (error, stack) {
       campusLog('[FriendSchedule] action=load_mine errorType=${error.runtimeType}\n$stack');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _loadingMine = false;
-          // 没有可对比的课表时默认看 TA 的课；仍可切到共同空闲看说明。
-          if (_myCourses == null) _view = _View.theirs;
-        });
-      }
     }
+    if (!mounted) return;
+    final sameCourses = (_myCourses == null && nextCourses == null) ||
+        (_myCourses != null &&
+            nextCourses != null &&
+            (identical(_myCourses, nextCourses) || fingerprint(_myCourses!) == fingerprint(nextCourses)));
+    if (hadWarm && sameCourses && _myStart == nextStart && identical(_myBells, nextBells)) return;
+    setState(() {
+      _myCourses = nextCourses;
+      _myStart = nextStart;
+      _myBells = nextBells;
+      _loadingMine = false;
+      // 没有可对比的课表时默认看 TA 的课；仍可切到共同空闲看说明。
+      if (_myCourses == null) _view = _View.theirs;
+    });
   }
 
   // 第几周对应的日期范围（按对方开学日），缺开学日时不显示。
