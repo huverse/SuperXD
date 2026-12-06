@@ -12,8 +12,9 @@ import 'package:superxd/edu/script_http.dart';
 
 // 每方法一份；节点句柄、session 工作副本随 runtime 一起销毁。
 class ScriptHost {
-  ScriptHost(this.session);
+  ScriptHost(this.session, {this.deterministicRsa = false});
   final Map<String, String> session;
+  final bool deterministicRsa;
   final List<Element> _nodes = [];
   final _nodeIds = Map<Element, int>.identity();
   var _parses = 0;
@@ -274,12 +275,23 @@ class ScriptHost {
           exponent.bitLength > modulus.bitLength) {
         scriptInvalidCall();
       }
+      final keyParam = cipher.PublicKeyParameter<cipher.RSAPublicKey>(
+        cipher.RSAPublicKey(modulus, exponent),
+      );
       final engine = cipher.PKCS1Encoding(cipher.RSAEngine())
         ..init(
           true,
-          cipher.PublicKeyParameter<cipher.RSAPublicKey>(
-            cipher.RSAPublicKey(modulus, exponent),
-          ),
+          deterministicRsa
+              ? cipher.ParametersWithRandom(
+                  keyParam,
+                  cipher.FortunaRandom()
+                    ..seed(
+                      cipher.KeyParameter(
+                        Uint8List.fromList(List<int>.filled(32, 7)),
+                      ),
+                    ),
+                )
+              : keyParam,
         );
       return base64Encode(engine.process(data));
     } on EduAdapterException {

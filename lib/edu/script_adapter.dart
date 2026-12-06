@@ -19,6 +19,7 @@ class ScriptAdapter implements EduAdapter {
     http.Client? client,
     this.enabled,
     this.requiresConsent,
+    this.deterministicSamples = false,
     this.onLog,
     this.onMeasured,
   }) {
@@ -34,6 +35,7 @@ class ScriptAdapter implements EduAdapter {
   final EduPluginPackage plugin;
   final bool Function()? enabled;
   final bool Function(bool login)? requiresConsent;
+  final bool deterministicSamples;
   final void Function(String level, String message)? onLog;
   final void Function(String method, ScriptRunResult result)? onMeasured;
   final _cookies = ScriptCookies();
@@ -167,6 +169,7 @@ class ScriptAdapter implements EduAdapter {
         http: _http,
         cookies: _cookies,
         wallLimit: wall,
+        deterministicSamples: deterministicSamples,
         log: onLog,
       );
       if (enabled != null && !enabled!()) {

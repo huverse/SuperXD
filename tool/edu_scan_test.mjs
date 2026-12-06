@@ -88,9 +88,13 @@ test('扫描拦截同名常量、跨作用域引用、解构或别名访问 sxd�
     assert.equal(
       scan(
         "const p = '/api/x';\nsxd.http.request({url: sxd.school.origin + p, method: 'GET', purpose: 'query'});\n" +
+        "const q = encodeURIComponent('2026-1');\n" +
+        "sxd.http.request({url: sxd.school.origin + '/api/list?term=' + q + '&page=1', method: 'GET', purpose: 'query'});\n" +
+        "sxd.http.request({url: '/api/captcha?t=' + Date.now(), method: 'GET', purpose: 'query'});\n" +
         "sxd.http.request({url: '/auth', method: 'POST', purpose: 'auth'});\n" +
         "sxd.http.request({url: '/auth/token', method: 'POST', purpose: 'auth'});\n" +
-        "sxd.http.request({url: 'https://cas.example.edu/sso/login', method: 'GET', purpose: 'auth'});\ndefineAdapter({});",
+        "sxd.http.request({url: 'https://cas.example.edu/sso/login', method: 'GET', purpose: 'auth'});\n" +
+        "sxd.http.request({url: 'https://cas.example.edu/sso/login?service=' + q, method: 'GET', purpose: 'auth'});\ndefineAdapter({});",
       ).status,
       0,
     );
@@ -98,6 +102,9 @@ test('扫描拦截同名常量、跨作用域引用、解构或别名访问 sxd�
       "sxd.http.request({url: 'https://jw.example.edu/api/x', method: 'GET', purpose: 'query'});\ndefineAdapter({});",
       "sxd.http.request({url: '/authorize', method: 'POST', purpose: 'auth'});\ndefineAdapter({});",
       "sxd.http.request({url: 'https://cas.example.edu/sso/login2', method: 'GET', purpose: 'auth'});\ndefineAdapter({});",
+      "let dyn = 'x';\nsxd.http.request({url: sxd.school.origin + '/api/' + dyn, method: 'GET', purpose: 'query'});\ndefineAdapter({});",
+      "let dyn = 'x';\nsxd.http.request({url: sxd.school.origin + '/api/' + dyn + '?a=1', method: 'GET', purpose: 'query'});\ndefineAdapter({});",
+      "let dyn = 'x';\nsxd.http.request({url: sxd.school.origin + '?a=' + dyn, method: 'GET', purpose: 'query'});\ndefineAdapter({});",
     ]) {
       assert.equal(scan(badPath).status, 1, badPath);
     }
@@ -124,9 +131,16 @@ test('扫描拦截同名常量、跨作用域引用、解构或别名访问 sxd�
     assert.match(badHtmlName.stderr, /samples:synthetic-identity/);
     assert.doesNotMatch(badHtmlName.stderr, /某甲同学/);
 
+    const badPlainPassword = scan('defineAdapter({});', {
+      scenarios: [{requests: [{body: 'user=synthetic&password=realpassword123'}]}],
+    });
+    assert.equal(badPlainPassword.status, 1);
+    assert.match(badPlainPassword.stderr, /samples:synthetic-identity/);
+    assert.doesNotMatch(badPlainPassword.stderr, /realpassword123/);
+
     const goodFormAndHtml = scan('defineAdapter({});', {
       scenarios: [{requests: [{
-        body: 'user=synthetic&password=synthetic&btn=%B5%BC%B3%F6',
+        body: 'user=synthetic&password=FA4B3999530B7D81D210530222D74D14&btn=%B5%BC%B3%F6',
         response: {body: '<p>姓名：合成学生 学号：synthetic-01</p>'},
       }]}],
     });

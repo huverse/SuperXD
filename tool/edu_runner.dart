@@ -192,6 +192,7 @@ Future<void> _runEduSamples(
       ),
       plugin: package,
       client: client,
+      deterministicSamples: true,
       onMeasured: (method, result) {
         output = result.output['value'];
       },

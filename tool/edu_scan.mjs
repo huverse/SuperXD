@@ -111,6 +111,20 @@ const staticText = (node, seen = new Set()) => {
   }
   return null;
 };
+const hasQueryStarted = (text) => /^(?:\/(?!\/)|\$school\/|https?:\/\/[^/?#]+\/)[^?#]*\?/.test(text);
+const staticUrl = (node, seen = new Set()) => {
+  const exact = staticText(node, seen);
+  if (exact !== null) return exact;
+  if (ts.isIdentifier(node) && !seen.has(node.text)) {
+    const init = resolveConst(node);
+    return init ? staticUrl(init, new Set([...seen, node.text])) : null;
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = staticUrl(node.left, seen);
+    if (left !== null && hasQueryStarted(left)) return left;
+  }
+  return null;
+};
 
 // [人工决策-2026-12-04 19:57:41] 路径前缀相对 $school 基础路径，并按路径段匹配。
 const matchesPrefix = (pathname, prefix) =>
@@ -174,6 +188,8 @@ const decodeHtmlEntities = (text) =>
     .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff)))
     .replace(/&nbsp;/gi, ' ');
 const isSyntheticValue = (value) => /synthetic|example|合成|示例|同学[甲乙]|教师[甲乙]/i.test(value);
+const isEncryptedPasswordValue = (value) =>
+  /^[0-9a-fA-F]{32,}$/.test(value) || /^[A-Za-z0-9+/]{64,}={0,2}$/.test(value);
 const identityKeyPattern = /^(name|teacher|className|loginId|account|password|user|username|student|studentId)$/i;
 const numberShapePattern = /(?<!\d)1[3-9]\d{9}(?!\d)|(?<!\d)\d{17}[\dXx](?!\d)/;
 const htmlStudentNumberPattern = /(?<!\d)\d{8,12}(?!\d)/;
@@ -231,7 +247,7 @@ try {
       const options = node.arguments[0];
       if (!options || !ts.isObjectLiteralExpression(options)) fail('network:dynamic-options');
       const fields = new Map(options.properties.filter(ts.isPropertyAssignment).map(p => [p.name.getText(source).replaceAll(/['"]/g, ''), p.initializer]));
-      const url = fields.has('url') ? staticText(fields.get('url')) : null;
+      const url = fields.has('url') ? staticUrl(fields.get('url')) : null;
       const method = fields.has('method') ? staticText(fields.get('method')) : null;
       const purpose = fields.has('purpose') ? staticText(fields.get('purpose')) : null;
       if (url === null || method === null || purpose === null || !allowed(url, method, purpose)) fail('network:request');
@@ -287,7 +303,12 @@ try {
           if (numberShapePattern.test(formVal)) {
             reject(field + '<form>.' + formKey, 'samples:personal-number', '检测到号码形状，请替换为合成标识（值已隐藏）');
           }
-          if (identityKeyPattern.test(formKey) && formVal && !isSyntheticValue(formVal)) {
+          if (
+            identityKeyPattern.test(formKey) &&
+            formVal &&
+            !isSyntheticValue(formVal) &&
+            !(/^password$/i.test(formKey) && isEncryptedPasswordValue(formVal))
+          ) {
             reject(field + '<form>.' + formKey, 'samples:synthetic-identity', '该字段需包含 synthetic、example、合成或示例等标记（值已隐藏）');
           }
         }
