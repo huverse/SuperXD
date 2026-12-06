@@ -597,8 +597,60 @@ List<_LegalRow> _flattenLegalSections(List<({String title, String body})> sectio
   return List<_LegalRow>.unmodifiable(rows);
 }
 
-final List<_LegalRow> _flattenedTermsRows = _flattenLegalSections(_termsSections);
-final List<_LegalRow> _flattenedPrivacyRows = _flattenLegalSections(_privacySections);
+int _legalRowChars(_LegalRow row) => switch (row) {
+  _LegalDateRow() => 18,
+  _LegalTitleRow(:final title) => title.length + 12,
+  _LegalProseRow(:final line) => switch (line) {
+    CampusProseSpacer() => 0,
+    CampusProseHeading(:final text) => text.length + 10,
+    CampusProseParagraph(:final label, :final body) => (label?.length ?? 0) + body.length,
+    CampusProseNumbered(:final number, :final label, :final body) => number.length + (label?.length ?? 0) + body.length,
+  },
+};
+
+// 将扁平行聚合成适中高度（最多约 6 行或 320 字）的绘制瓦片：节标题与段内小标题始终跟随后文同片，空行吸收进片内不单独占层。
+// 这样首屏只建 3–4 块 RepaintBoundary 纹理（而非逐行近 30 块零碎离屏纹理），高速惯性滑动每数帧才跨入 1 块新纹理，同时排版像素完全一致。
+List<List<_LegalRow>> _coalesceLegalTiles(List<_LegalRow> rows) {
+  const maxRows = 6;
+  const maxChars = 320;
+  final tiles = <List<_LegalRow>>[];
+  var current = <_LegalRow>[];
+  var chars = 0;
+  var contentRows = 0;
+  void flush() {
+    if (current.isEmpty) return;
+    tiles.add(List<_LegalRow>.unmodifiable(current));
+    current = <_LegalRow>[];
+    chars = 0;
+    contentRows = 0;
+  }
+
+  for (final row in rows) {
+    final isSpacer = row is _LegalProseRow && row.line is CampusProseSpacer;
+    if (isSpacer) {
+      if (current.isNotEmpty) current.add(row);
+      continue;
+    }
+    final cost = _legalRowChars(row);
+    if (row is _LegalTitleRow) {
+      if (contentRows >= 2 || chars >= 120) flush();
+    } else if (current.isNotEmpty) {
+      final last = current.last;
+      final afterHeading = last is _LegalTitleRow || (last is _LegalProseRow && last.line is CampusProseHeading);
+      if (!afterHeading && (contentRows >= maxRows || (contentRows >= 1 && chars + cost > maxChars))) {
+        flush();
+      }
+    }
+    current.add(row);
+    chars += cost;
+    contentRows++;
+  }
+  flush();
+  return List<List<_LegalRow>>.unmodifiable(tiles);
+}
+
+final List<List<_LegalRow>> _termsTiles = _coalesceLegalTiles(_flattenLegalSections(_termsSections));
+final List<List<_LegalRow>> _privacyTiles = _coalesceLegalTiles(_flattenLegalSections(_privacySections));
 
 class LegalPage extends StatelessWidget {
   const LegalPage({super.key, required this.privacy});
@@ -610,10 +662,30 @@ class LegalPage extends StatelessWidget {
     // 这一种与再分卡片三种实物中选定；分卡片后每行字数变少、折行更多）。
     // 将各节正文在静态期预展开为段落级扁平条目并关闭逐项 RepaintBoundary，预取恒定收在轻量 96px（约 2–3 行），
     // 既避免首帧过量排版，又消除转场结束瞬间 setState 把预取从 0 跳到 250 引发的集中补排尖峰。
-    final rows = privacy ? _flattenedPrivacyRows : _flattenedTermsRows;
+    final tiles = privacy ? _privacyTiles : _termsTiles;
     final colors = CampusPalette.of(context);
     final theme = Theme.of(context);
     final titleStyle = theme.textTheme.titleMedium;
+    Widget buildRow(_LegalRow row, TextStyle proseBase, TextStyle proseStrong) => switch (row) {
+      _LegalDateRow() => Padding(
+        padding: const EdgeInsets.only(bottom: 24),
+        child: Text(
+          '更新日期：$legalUpdated',
+          style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant),
+        ),
+      ),
+      _LegalTitleRow(:final title) => Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Text(title, style: titleStyle),
+      ),
+      _LegalProseRow(:final line, :final bottomGap) => CampusProse.buildLine(
+        line,
+        base: proseBase,
+        strong: proseStrong,
+        bottomGap: bottomGap,
+        spacerHeight: 10,
+      ),
+    };
     return CampusBackground(
       child: Scaffold(
         backgroundColor: Colors.transparent,
@@ -667,31 +739,22 @@ class LegalPage extends StatelessWidget {
                         constraints: const BoxConstraints(maxWidth: 800),
                         child: CampusScrollFade(
                           child: ListView.builder(
-                            // 每段独立重绘边界：高分屏高速滑动时由 Impeller 直接复用已光栅化的段落瓦片，避免每移动 1px 重绘整屏近千字形。
+                            // 按适中聚合瓦片设独立重绘边界：首屏仅 3–4 块缓存纹理，避免逐行 30 块零碎离屏贴图与飞滚逐帧密集建层。
                             addRepaintBoundaries: true,
                             addAutomaticKeepAlives: false,
                             scrollCacheExtent: const ScrollCacheExtent.pixels(96),
                             padding: campusScrollPadding(bodyContext, const EdgeInsets.all(20)),
-                            itemCount: rows.length,
-                            itemBuilder: (context, index) => switch (rows[index]) {
-                              _LegalDateRow() => Padding(
-                                padding: const EdgeInsets.only(bottom: 24),
-                                child: Text(
-                                  '更新日期：$legalUpdated',
-                                  style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant),
-                                ),
-                              ),
-                              _LegalTitleRow(:final title) => Padding(
-                                padding: const EdgeInsets.only(bottom: 10),
-                                child: Text(title, style: titleStyle),
-                              ),
-                              _LegalProseRow(:final line, :final bottomGap) => CampusProse.buildLine(
-                                line,
-                                base: proseBase,
-                                strong: proseStrong,
-                                bottomGap: bottomGap,
-                                spacerHeight: 10,
-                              ),
+                            itemCount: tiles.length,
+                            itemBuilder: (context, index) {
+                              final tile = tiles[index];
+                              if (tile.length == 1) return buildRow(tile.single, proseBase, proseStrong);
+                              return Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  for (final row in tile) buildRow(row, proseBase, proseStrong),
+                                ],
+                              );
                             },
                           ),
                         ),

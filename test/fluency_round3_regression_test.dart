@@ -18,20 +18,28 @@ import 'package:superxd/device/edu_distribution_source.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/quick_nav.dart';
 import 'package:superxd/edu/edu_plugin_package.dart';
+import 'package:superxd/local/developer_settings.dart';
+import 'package:superxd/local/diagnostic_log.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/local/edu_distribution_storage.dart';
 import 'package:superxd/local/edu_plugin_store.dart';
 import 'package:superxd/local/quick_nav_memory.dart';
 import 'package:superxd/page/appearance_page.dart';
+import 'package:superxd/page/developer_page.dart';
 import 'package:superxd/page/legal_page.dart';
+import 'package:superxd/page/shell_page.dart';
 import 'package:superxd/page/text_size_range.dart';
+import 'package:superxd/page/today_date_transition.dart';
 import 'package:superxd/page/today_page.dart';
 import 'package:superxd/theme/campus_fog_scroll.dart';
+import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_prose.dart';
 import 'package:superxd/theme/campus_side_drawer.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/glass_panel.dart';
+import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:go_router/go_router.dart';
 import 'package:superxd/app_diagnostics.dart';
 import 'package:superxd/page/side_drawer.dart';
@@ -558,6 +566,200 @@ void main() {
     await tester.tap(find.text('直推视频解析'));
     await tester.pumpAndSettle();
     expect(logs, contains('[Route] action=change path=/toolbox/short_video'));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('CampusScrollFade 首帧就地同步下缘渐隐不引发第 1 帧二次建层，且短页面直接旁路 ShaderMaskLayer', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    // 长页面：第 0 帧即创建好 ShaderMaskLayer，第 1 帧帧后状态同步不再替换图层或重排重绘。
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          body: CampusScrollFade(
+            child: ListView.builder(
+              itemCount: 40,
+              itemBuilder: (_, index) => SizedBox(height: 56, child: Text('长列表行 $index')),
+            ),
+          ),
+        ),
+      ),
+    );
+    final frame0Masks = tester.layers.whereType<ShaderMaskLayer>().toList();
+    expect(frame0Masks, hasLength(1), reason: '首帧已完成下缘渐隐建层，不留到转场启动的第 1 帧');
+    final renderFade = tester.renderObject(find.byType(ScrollEdgeFade));
+    await tester.pump();
+    final frame1Masks = tester.layers.whereType<ShaderMaskLayer>().toList();
+    expect(frame1Masks, hasLength(1));
+    expect(identical(frame0Masks.single, frame1Masks.single), isTrue, reason: '第 1 帧对齐状态时复用同一 ShaderMaskLayer');
+    expect(renderFade.debugNeedsPaint, isFalse);
+
+    // 短页面（同服务页、我的页）：独立挂载时内容未溢出底栏留白区，首帧起即直接旁路 14MB 全屏 ShaderMaskLayer。
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          body: CampusScrollFade(
+            bottom: 98,
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 16 + 98),
+              children: const [
+                SizedBox(height: 72, child: Text('学业')),
+                SizedBox(height: 72, child: Text('百宝箱')),
+                SizedBox(height: 72, child: Text('游乐场')),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(tester.layers.whereType<ShaderMaskLayer>(), isEmpty, reason: '未溢出的短页面在静息态零 ShaderMaskLayer 离屏合成');
+    await tester.pump();
+    expect(tester.layers.whereType<ShaderMaskLayer>(), isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('隐私政策首屏聚合为少量绘制瓦片，消除逐行 30 块零碎 RepaintBoundary 离屏贴图', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(391, 852));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      MaterialApp(theme: campusTheme(), home: const LegalPage(privacy: true)),
+    );
+    await tester.pumpAndSettle();
+
+    final sliverList = tester.renderObject<RenderSliverList>(
+      find.descendant(of: find.byType(LegalPage), matching: find.byType(SliverList)),
+    );
+    var childCount = 0;
+    RenderBox? child = sliverList.firstChild;
+    while (child != null) {
+      childCount++;
+      child = sliverList.childAfter(child);
+    }
+    expect(childCount, lessThanOrEqualTo(6), reason: '首屏与 96px 预取区内只挂载少量聚合瓦片，不再逐行碎成近 30 块离屏纹理');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('开发者模式悬浮按钮不挂载顶层无分组 BackdropFilterLayer', (tester) async {
+    final tempDir = Directory.systemTemp.createTempSync('dev_overlay_perf_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+    final diagLogs = (await tester.runAsync(() async {
+      final opened = await DiagnosticLog.open(
+        directory: Directory(path.join(tempDir.path, 'logs')),
+        exports: Directory(path.join(tempDir.path, 'cache')),
+        publish: (_, _) async => true,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      return opened;
+    }))!;
+    final navigator = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        navigatorKey: navigator,
+        builder: (context, child) => DeveloperOverlay(
+          developer: DeveloperSettings.memory(enabled: true),
+          logs: diagLogs,
+          navigator: navigator,
+          location: () => '/today',
+          child: child!,
+        ),
+        home: const Scaffold(body: Center(child: Text('内容页'))),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('开发者工具'), findsOneWidget);
+    expect(tester.layers.whereType<BackdropFilterLayer>(), isEmpty, reason: '顶层悬浮调试入口不得迫使全应用每帧结算整屏背景模糊');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('底栏普通点按切栏期间槽位锚点零重排，且按压脉冲结束后不再沿切栏全程缩放玻璃核', (tester) async {
+    campusGlassReady.value = true;
+    addTearDown(() => campusGlassReady.value = false);
+    var selected = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: CampusGlassScope(
+          mode: CampusGlassMode.full,
+          capped: false,
+          child: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) => Align(
+                alignment: Alignment.bottomCenter,
+                child: DragNavigationBar(
+                  selected: selected,
+                  onSelected: (index) => setState(() => selected = index),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final capsule = find.byKey(const ValueKey('navigation-capsule'));
+    final innerStack = tester.renderObject<RenderStack>(
+      find.ancestor(of: capsule, matching: find.byType(Stack)).first,
+    );
+    final jellyShell = find.byKey(const ValueKey('navigation-jelly-shell'));
+
+    await tester.tap(find.text('我的'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 32));
+    // 槽位滑动中途：通过 Transform.translate 移动锚点，不标脏父级 RenderStack。
+    expect(innerStack.debugNeedsLayout, isFalse);
+
+    // 快按回弹脉冲收尾但 360ms 切栏平移仍在推进时（约 240ms），玻璃跑道已恢复单位矩阵。
+    await tester.pump(const Duration(milliseconds: 210));
+    expect(tester.widget<Transform>(jellyShell).transform.isIdentity(), isTrue);
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('TodayDateTransition 交接期平移在外层、FadeTransition 紧贴内层 RepaintBoundary 命中单纹理不透明度快路径', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: CampusMotion(
+          child: TodayDateTransition(
+            date: '2026-09-25',
+            revision: 0,
+            recenter: 0,
+            canSelect: (_) => true,
+            onCommit: (_) {},
+            frameBuilder: (value) => TodayDateFrame(
+              scrollable: false,
+              header: Text(value),
+              body: SizedBox.expand(child: Text('正文 $value')),
+            ),
+            builder: (context, header, body, preview) => Column(
+              children: [SizedBox(height: 60, child: header), Expanded(child: body)],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final gesture = await tester.startGesture(const Offset(200, 30));
+    await gesture.moveBy(const Offset(0, -48));
+    await tester.pump();
+
+    final offsetTransform = find.byKey(const ValueKey('today-offset-2026-09-25'));
+    final fade = find.descendant(of: offsetTransform, matching: find.byType(FadeTransition));
+    expect(fade, findsOneWidget, reason: 'FadeTransition 必须位于外层位移 Transform 之内，避免每帧失效 OpacityLayer 外框');
+    expect(
+      find.descendant(of: fade, matching: find.byType(RepaintBoundary)),
+      findsWidgets,
+    );
+    await gesture.cancel();
+    await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox());
   });
 }

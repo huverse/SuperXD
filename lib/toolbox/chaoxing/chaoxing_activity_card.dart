@@ -203,6 +203,7 @@ class _ChaoxingActivitiesPageState extends State<ChaoxingActivitiesPage> {
     } on ChaoxingFailure catch (failure) {
       _failed(failure.message);
     } catch (failure, stack) {
+      if (!mounted) return;
       campusLog('[Chaoxing] action=activities errorType=${failure.runtimeType}\n$stack');
       _failed('签到活动没读到，请稍后重试');
     } finally {

@@ -663,7 +663,9 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     final p = _jellyPress.value.clamp(-.25, 1.35);
     final px = _pullX.value.clamp(-1.2, 1.2);
     final py = _pullY.value.clamp(-1.2, 1.2);
-    final vel = (_position.isAnimating ? _position.velocity : _velocity.value).clamp(-10.0, 10.0);
+    // 只取跟手拖动时的真实指速做跑道速度拉伸：普通点按松手后不再沿 360ms 切栏平移全程非均匀缩放 BackdropFilter，
+    // 避免整屏分支并排滑入期间每帧重算底栏高斯核与外投影。
+    final vel = _velocity.value.clamp(-10.0, 10.0);
     if (p.abs() < .001 && px.abs() < .001 && py.abs() < .001 && vel.abs() < .01) {
       return CampusBarJellyMetrics.identity;
     }
@@ -863,30 +865,37 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                       child: Stack(
                         clipBehavior: Clip.none,
                         children: [
-                          // 槽位几何锚点（常规模式零绘制，不套内层胶囊框；高对比度模式绘清晰轮廓框辅助定位）。
-                          AnimatedBuilder(
-                            animation: _position,
-                            builder: (context, child) => Positioned(
-                              left: _position.value * slotWidth + 4,
-                              top: 0,
-                              bottom: 0,
-                              width: slotWidth - 8,
-                              child: child!,
-                            ),
-                            child: highContrast
-                                ? DecoratedBox(
-                                    key: const ValueKey('navigation-capsule'),
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(24),
-                                      border: Border.all(
-                                        color: CampusPalette.of(context).primary,
-                                        width: 1.5,
+                          // 槽位几何锚点：外层 Positioned 几何恒定不随滑动修改，改由 Transform.translate 驱动绘制偏移，
+                          // 彻底消除切栏与拖滑期间每帧标脏父级 RenderStack 重排全部四个页签子树。
+                          Positioned(
+                            left: 4,
+                            top: 0,
+                            bottom: 0,
+                            width: math.max(0.0, slotWidth - 8),
+                            child: IgnorePointer(
+                              child: AnimatedBuilder(
+                                animation: _position,
+                                builder: (context, child) => Transform.translate(
+                                  offset: Offset(_position.value * slotWidth, 0),
+                                  transformHitTests: false,
+                                  child: child,
+                                ),
+                                child: highContrast
+                                    ? DecoratedBox(
+                                        key: const ValueKey('navigation-capsule'),
+                                        decoration: BoxDecoration(
+                                          borderRadius: BorderRadius.circular(24),
+                                          border: Border.all(
+                                            color: CampusPalette.of(context).primary,
+                                            width: 1.5,
+                                          ),
+                                        ),
+                                      )
+                                    : const SizedBox.expand(
+                                        key: ValueKey('navigation-capsule'),
                                       ),
-                                    ),
-                                  )
-                                : const SizedBox.expand(
-                                    key: ValueKey('navigation-capsule'),
-                                  ),
+                              ),
+                            ),
                           ),
                           AnimatedBuilder(
                             animation: _jellyRowListenable,
@@ -936,14 +945,16 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                                               builder: (context, tabChild) {
                                                 final raw = active == index ? _jellyPress.value.clamp(-.18, 1.25) : 0.0;
                                                 final p = raw.abs() < .002 ? 0.0 : raw;
-                                                return Transform.translate(
-                                                  offset: p == 0 ? Offset.zero : Offset(0, -1.5 * p),
+                                                final s = 1.0 + .068 * p;
+                                                return Transform(
+                                                  alignment: Alignment.center,
                                                   transformHitTests: false,
-                                                  child: Transform.scale(
-                                                    scale: p == 0 ? 1.0 : 1.0 + .068 * p,
-                                                    transformHitTests: false,
-                                                    child: tabChild,
-                                                  ),
+                                                  transform: p == 0
+                                                      ? Matrix4.identity()
+                                                      : (Matrix4.identity()
+                                                          ..translateByDouble(0, -1.5 * p, 0, 1)
+                                                          ..scaleByDouble(s, s, 1, 1)),
+                                                  child: tabChild,
                                                 );
                                               },
                                               child: Column(

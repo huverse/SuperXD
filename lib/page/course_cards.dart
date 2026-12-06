@@ -420,10 +420,16 @@ class _CourseDayCardsState extends State<CourseDayCards> with SingleTickerProvid
                 : !span.empty && !selected && widget.onDetail != null
                     ? Semantics(label: _spoken(span, progress[key]), onLongPress: () => widget.onDetail!(key), onLongPressHint: '展开详情', excludeSemantics: true, child: card)
                     : card;
-            return AnimatedBuilder(animation: _retainedDetail == null ? const AlwaysStoppedAnimation(1.0) : _curve, child: RepaintBoundary(child: labelled), builder: (context, child) => ClipRect(child: Align(
-              alignment: Alignment.topCenter, heightFactor: _retainedDetail != null && !selected ? 1 - _curve.value : 1,
-              child: Padding(padding: EdgeInsets.only(bottom: index == widget.spans.length - 1 ? 0 : 8), child: child),
-            )));
+            return AnimatedBuilder(animation: _retainedDetail == null ? const AlwaysStoppedAnimation(1.0) : _curve, child: RepaintBoundary(child: labelled), builder: (context, child) {
+              final collapsing = _retainedDetail != null && !selected;
+              return ClipRect(
+                clipBehavior: collapsing ? Clip.hardEdge : Clip.none,
+                child: Align(
+                  alignment: Alignment.topCenter, heightFactor: collapsing ? 1 - _curve.value : 1,
+                  child: Padding(padding: EdgeInsets.only(bottom: index == widget.spans.length - 1 ? 0 : 8), child: child),
+                ),
+              );
+            });
           },
         ),
       ));

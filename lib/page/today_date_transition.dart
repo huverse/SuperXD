@@ -359,31 +359,33 @@ class _TodayDateTransitionState extends State<TodayDateTransition>
           excluding: !active,
           child: TickerMode(
             enabled: active,
-            child: FadeTransition(
-              opacity: _to == null
-                  ? const AlwaysStoppedAnimation(1.0)
-                  : entering
-                  ? _inOpacity
-                  : _outOpacity,
-              child: AnimatedBuilder(
-                animation: _progress,
+            // 平移放外层、FadeTransition 直接紧贴内层 RepaintBoundary：避免位移每帧失效 OpacityLayer 子树外框导致双层整屏 saveLayer 合成，
+            // 让 Impeller 直接走单纹理不透明度快路径。
+            child: AnimatedBuilder(
+              animation: _progress,
+              child: FadeTransition(
+                opacity: _to == null
+                    ? const AlwaysStoppedAnimation(1.0)
+                    : entering
+                    ? _inOpacity
+                    : _outOpacity,
                 child: RepaintBoundary(child: header ? frame.header : frame.body),
-                builder: (context, child) => Transform.translate(
-                  key: ValueKey(
-                    'today-${header ? 'date-offset' : 'offset'}-$date',
-                  ),
-                  offset: Offset(
-                    0,
-                    _to == null
-                        ? (_boundaryReturn == null ? _boundaryOffset : _boundaryReturn! * (1 - _progress.value))
-                        : direction *
-                              travel *
-                              (entering
-                                  ? 1 - _progress.value
-                                  : -_progress.value),
-                  ),
-                  child: child,
+              ),
+              builder: (context, child) => Transform.translate(
+                key: ValueKey(
+                  'today-${header ? 'date-offset' : 'offset'}-$date',
                 ),
+                offset: Offset(
+                  0,
+                  _to == null
+                      ? (_boundaryReturn == null ? _boundaryOffset : _boundaryReturn! * (1 - _progress.value))
+                      : direction *
+                            travel *
+                            (entering
+                                ? 1 - _progress.value
+                                : -_progress.value),
+                ),
+                child: child,
               ),
             ),
           ),
