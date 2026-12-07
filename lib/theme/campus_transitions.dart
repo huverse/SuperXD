@@ -38,10 +38,68 @@ Widget campusPageTransition(
   Animation<double> secondaryAnimation,
   Widget child, {
   bool coversPopup = false,
+  PageRoute<dynamic>? route,
 }) {
   if (campusIos) return _IosPageSlide(animation: animation, secondaryAnimation: secondaryAnimation, child: _CoverBackdrop(animation: animation, child: child));
   if (MediaQuery.disableAnimationsOf(context)) return child;
-  return _CampusPageSlide(animation: animation, secondaryAnimation: secondaryAnimation, child: coversPopup ? _CoverBackdrop(animation: animation, child: child) : child);
+  return _CampusPageSlide(
+    route: route,
+    animation: animation,
+    secondaryAnimation: secondaryAnimation,
+    child: coversPopup ? _CoverBackdrop(animation: animation, child: child) : child,
+  );
+}
+
+// 记录某个下层 PageRoute 之上所有尚在转场中的上层路由（按入栈先后排列：前部可能为处于退出尾段的已 pop 路由，末尾为最新推入路由）。
+// 解决旧二级页退出尾段（视觉已近归位但线性 controller 尚未到 0）时用户立即推入新透明页的两类叠层：
+// 1. 下层页面按所有上层路由的最大曲线进度 max(p_i) 同步退让，消除 TrainHoppingAnimation 在线性空间等交汇导致的滞后叠层；
+// 2. 已被新推入路由追上遮挡的退出尾段旧二级页在交界处精确裁剪直至完全跳过绘制，杜绝三层透明页面交叉叠画鬼影。
+class _PreviousTransitionTracker extends ChangeNotifier {
+  static final _trackers = Expando<_PreviousTransitionTracker>();
+  static _PreviousTransitionTracker? _of(PageRoute<dynamic> route) => _trackers[route];
+  static _PreviousTransitionTracker _ensure(PageRoute<dynamic> route) => _trackers[route] ??= _PreviousTransitionTracker();
+
+  final List<_CampusCoverRoute<dynamic>> _above = [];
+
+  bool get hasRoutes => _above.isNotEmpty;
+
+  void attach(_CampusCoverRoute<dynamic> route) {
+    if (_above.contains(route)) return;
+    _above.add(route);
+    route.animation?.addListener(_notify);
+    route.animation?.addStatusListener(_notifyStatus);
+    notifyListeners();
+  }
+
+  void detach(_CampusCoverRoute<dynamic> route) {
+    if (!_above.remove(route)) return;
+    route.animation?.removeListener(_notify);
+    route.animation?.removeStatusListener(_notifyStatus);
+    notifyListeners();
+  }
+
+  void _notify() => notifyListeners();
+  void _notifyStatus(AnimationStatus _) => notifyListeners();
+
+  double leaveProgress({required bool following}) {
+    var furthest = 0.0;
+    for (final route in _above) {
+      final p = route._effectiveProgress(following: following);
+      if (p > furthest) furthest = p;
+    }
+    return furthest;
+  }
+
+  double occluderFor(_CampusCoverRoute<dynamic> route, {required bool following}) {
+    final index = _above.indexOf(route);
+    if (index < 0 || index >= _above.length - 1) return 0.0;
+    var furthest = 0.0;
+    for (var i = index + 1; i < _above.length; i++) {
+      final p = _above[i]._effectiveProgress(following: following);
+      if (p > furthest) furthest = p;
+    }
+    return furthest;
+  }
 }
 
 // 页面推在弹窗、弹层之上（如协议更新提示里点开政策）：页面透明，下面的弹窗不跟着退场，进出转场时会透过新页露出来、叠成两层，
@@ -50,10 +108,50 @@ mixin _CampusCoverRoute<T> on PageRoute<T> {
   bool _coversPopup = false;
   // 路由自己的动画控制器：iOS 跟手返回松手后要按系统的收尾曲线续接（见 _IosBackSwipe）。
   AnimationController? _campusController;
+  PageRoute<dynamic>? _trackedPrevious;
+  CampusRouteCurve? _routeProgress;
+
+  double _effectiveProgress({required bool following}) {
+    final raw = animation;
+    if (raw == null) return 0.0;
+    if (following) return raw.value.clamp(0.0, 1.0);
+    return (_routeProgress ??= CampusRouteCurve(
+      parent: raw,
+      curve: campusSpringCurve,
+      reverseCurve: campusSpringCurve.flipped,
+    )).value;
+  }
+
+  void _detachPrevious() {
+    final previous = _trackedPrevious;
+    if (previous == null) return;
+    _trackedPrevious = null;
+    _PreviousTransitionTracker._of(previous)?.detach(this);
+  }
+
+  void _onOwnStatus(AnimationStatus status) {
+    if (status == AnimationStatus.dismissed && !isActive) {
+      _detachPrevious();
+    }
+  }
+
+  @override
+  void install() {
+    super.install();
+    animation?.addStatusListener(_onOwnStatus);
+  }
 
   @override
   void didChangePrevious(Route<dynamic>? previousRoute) {
     _coversPopup = previousRoute is PopupRoute;
+    final nextPrevious = previousRoute is PageRoute<dynamic> ? previousRoute : null;
+    if (!identical(nextPrevious, _trackedPrevious)) {
+      _detachPrevious();
+      if (nextPrevious != null && (isActive || (animation?.isAnimating ?? false))) {
+        _trackedPrevious = nextPrevious;
+        _PreviousTransitionTracker._ensure(nextPrevious).attach(this);
+      }
+    }
     super.didChangePrevious(previousRoute);
   }
 
@@ -63,6 +161,15 @@ mixin _CampusCoverRoute<T> on PageRoute<T> {
   TickerFuture didPush() {
     hideCampusToast();
     return super.didPush();
+  }
+
+  @override
+  void dispose() {
+    animation?.removeStatusListener(_onOwnStatus);
+    _detachPrevious();
+    _routeProgress?.dispose();
+    _routeProgress = null;
+    super.dispose();
   }
 }
 
@@ -130,7 +237,8 @@ class _CoverBackdropState extends State<_CoverBackdrop> {
 // 曲线为临界阻尼弹簧（见 campus_motion.dart），推入与返回都先快后慢；跟手返回期间（含松手后的收尾）按进度线性
 // 平移，页面严格跟着手指，收尾到端点时两种映射重合，切回曲线不跳。
 class _CampusPageSlide extends StatefulWidget {
-  const _CampusPageSlide({required this.animation, required this.secondaryAnimation, required this.child});
+  const _CampusPageSlide({required this.animation, required this.secondaryAnimation, required this.child, this.route});
+  final PageRoute<dynamic>? route;
   final Animation<double> animation;
   final Animation<double> secondaryAnimation;
   final Widget child;
@@ -165,13 +273,14 @@ List<ScrollHoldController> _holdActiveScrolls(BuildContext context) {
 }
 
 class _CampusPageSlideState extends State<_CampusPageSlide> {
-  late CurvedAnimation _enter = _curved(widget.animation);
-  late CurvedAnimation _leave = _curved(widget.secondaryAnimation);
+  late CampusRouteCurve _enter = _curved(widget.animation);
+  late CampusRouteCurve _leave = _curved(widget.secondaryAnimation);
+  _PreviousTransitionTracker? _tracker;
   VoidCallback? _releaseInteraction;
   bool _haltedOnExit = false;
 
-  static CurvedAnimation _curved(Animation<double> parent) =>
-      CurvedAnimation(parent: parent, curve: campusSpringCurve, reverseCurve: campusSpringCurve.flipped);
+  static CampusRouteCurve _curved(Animation<double> parent) =>
+      CampusRouteCurve(parent: parent, curve: campusSpringCurve, reverseCurve: campusSpringCurve.flipped);
 
   void _syncInteraction([AnimationStatus? status]) {
     if (status == AnimationStatus.reverse && !_haltedOnExit && mounted) {
@@ -192,6 +301,7 @@ class _CampusPageSlideState extends State<_CampusPageSlide> {
   @override
   void initState() {
     super.initState();
+    if (widget.route != null) _tracker = _PreviousTransitionTracker._ensure(widget.route!);
     widget.animation.addStatusListener(_syncInteraction);
     widget.secondaryAnimation.addStatusListener(_syncInteraction);
     _syncInteraction();
@@ -200,6 +310,9 @@ class _CampusPageSlideState extends State<_CampusPageSlide> {
   @override
   void didUpdateWidget(_CampusPageSlide oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.route != widget.route) {
+      _tracker = widget.route == null ? null : _PreviousTransitionTracker._ensure(widget.route!);
+    }
     if (oldWidget.animation != widget.animation) {
       oldWidget.animation.removeStatusListener(_syncInteraction);
       widget.animation.addStatusListener(_syncInteraction);
@@ -226,14 +339,63 @@ class _CampusPageSlideState extends State<_CampusPageSlide> {
     super.dispose();
   }
 
+  double _leaveValue(bool following) {
+    final tracker = _tracker;
+    if (tracker != null && tracker.hasRoutes) {
+      return tracker.leaveProgress(following: following);
+    }
+    return following ? widget.secondaryAnimation.value : _leave.value;
+  }
+
+  double _enterValue(bool following) => following ? widget.animation.value : _enter.value;
+
+  double _visibleFraction(bool following, double enter) {
+    final route = widget.route;
+    if (route is _CampusCoverRoute<dynamic>) {
+      final parent = route._trackedPrevious;
+      final parentTracker = parent == null ? null : _PreviousTransitionTracker._of(parent);
+      if (parentTracker != null) {
+        final occluder = parentTracker.occluderFor(route, following: following);
+        if (occluder > 0) return (enter - occluder).clamp(0.0, 1.0);
+      }
+    }
+    return 1.0;
+  }
+
   Widget _slide(BuildContext context, bool following) {
-    final direction = Directionality.of(context) == TextDirection.rtl ? -1.0 : 1.0;
-    return SlideTransition(
-      position: (following ? widget.secondaryAnimation : _leave).drive(Tween(begin: Offset.zero, end: Offset(-direction, 0))),
-      child: SlideTransition(
-        position: (following ? widget.animation : _enter).drive(Tween(begin: Offset(direction, 0), end: Offset.zero)),
-        child: RepaintBoundary(child: widget.child),
-      ),
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final direction = rtl ? -1.0 : 1.0;
+    final route = widget.route;
+    final parentTracker = route is _CampusCoverRoute<dynamic> && route._trackedPrevious != null
+        ? _PreviousTransitionTracker._of(route._trackedPrevious!)
+        : null;
+    final listenable = Listenable.merge([
+      widget.animation,
+      widget.secondaryAnimation,
+      _tracker,
+      parentTracker,
+    ]);
+    return AnimatedBuilder(
+      animation: listenable,
+      child: RepaintBoundary(child: widget.child),
+      builder: (context, child) {
+        final enter = _enterValue(following);
+        final leave = _leaveValue(following);
+        final moving = widget.animation.isAnimating || widget.secondaryAnimation.isAnimating || enter < 1.0 || leave > 0.0;
+        final visibleFraction = _visibleFraction(following, enter);
+        return FractionalTranslation(
+          translation: Offset(-direction * leave, 0),
+          child: FractionalTranslation(
+            translation: Offset(direction * (1 - enter), 0),
+            child: _RouteViewportClip(
+              active: moving,
+              visibleFraction: visibleFraction,
+              rtl: rtl,
+              child: child!,
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -243,6 +405,93 @@ class _CampusPageSlideState extends State<_CampusPageSlide> {
     return gesture == null
         ? _slide(context, false)
         : ValueListenableBuilder<bool>(valueListenable: gesture, builder: (context, following, _) => _slide(context, following));
+  }
+}
+
+// 转场期间将每个路由严格裁剪在自身视口内（防止页内绘制变换越界污染并排相邻页），并对被新推入页追上的退出尾段旧页精确裁除重叠带；
+// 静息态（active == false 且 visibleFraction >= 1）完全直通绘制、不建任何裁剪图层，且保持组件树深度恒定不重建子树。
+class _RouteViewportClip extends SingleChildRenderObjectWidget {
+  const _RouteViewportClip({
+    required this.active,
+    required this.visibleFraction,
+    required this.rtl,
+    required Widget super.child,
+  });
+
+  final bool active;
+  final double visibleFraction;
+  final bool rtl;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) => _RenderRouteViewportClip(active, visibleFraction, rtl);
+
+  @override
+  void updateRenderObject(BuildContext context, RenderObject renderObject) {
+    final box = renderObject as _RenderRouteViewportClip;
+    box
+      ..active = active
+      ..visibleFraction = visibleFraction
+      ..rtl = rtl;
+  }
+}
+
+class _RenderRouteViewportClip extends RenderProxyBox {
+  _RenderRouteViewportClip(this._active, this._visibleFraction, this._rtl);
+
+  bool _active;
+  set active(bool value) {
+    if (_active == value) return;
+    _active = value;
+    markNeedsPaint();
+  }
+
+  double _visibleFraction;
+  set visibleFraction(double value) {
+    if (_visibleFraction == value) return;
+    _visibleFraction = value;
+    markNeedsPaint();
+  }
+
+  bool _rtl;
+  set rtl(bool value) {
+    if (_rtl == value) return;
+    _rtl = value;
+    markNeedsPaint();
+  }
+
+  final _clipLayer = LayerHandle<ClipRectLayer>();
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final currentChild = child;
+    if (currentChild == null) return;
+    if (_visibleFraction <= 0) {
+      _clipLayer.layer = null;
+      return;
+    }
+    if (!_active && _visibleFraction >= 1.0) {
+      _clipLayer.layer = null;
+      context.paintChild(currentChild, offset);
+      return;
+    }
+    final width = size.width * _visibleFraction.clamp(0.0, 1.0);
+    final rect = _rtl
+        ? Rect.fromLTWH(size.width - width, 0, width, size.height)
+        : Rect.fromLTWH(0, 0, width, size.height);
+    _clipLayer.layer = context.pushClipRect(
+      needsCompositing,
+      offset,
+      rect,
+      super.paint,
+      clipBehavior: Clip.hardEdge,
+      oldLayer: _clipLayer.layer,
+    );
+  }
+
+  @override
+  void dispose() {
+    _clipLayer.layer = null;
+    super.dispose();
   }
 }
 
@@ -404,8 +653,8 @@ class CampusPageTransitions extends PageTransitionsBuilder {
     Animation<double> secondaryAnimation,
     Widget child,
   ) => campusIos
-      ? _IosBackSwipe(route: route, child: campusPageTransition(context, animation, secondaryAnimation, child))
-      : _CampusBackGesture(route: route, child: campusPageTransition(context, animation, secondaryAnimation, child, coversPopup: route is _CampusCoverRoute<T> && route._coversPopup));
+      ? _IosBackSwipe(route: route, child: campusPageTransition(context, animation, secondaryAnimation, child, route: route))
+      : _CampusBackGesture(route: route, child: campusPageTransition(context, animation, secondaryAnimation, child, route: route, coversPopup: route is _CampusCoverRoute<T> && route._coversPopup));
 }
 
 // [人工决策-2026-10-27 00:26:51] iOS 的页面转场同系统推入（用户选定「iOS 系统推入样式」，取代 09-25「整屏并排平移」与 360/320ms 在 iOS 上的做法，安卓照旧）：
@@ -424,8 +673,8 @@ class _IosPageSlide extends StatefulWidget {
 }
 
 class _IosPageSlideState extends State<_IosPageSlide> {
-  late CurvedAnimation _enter = NativeTabBar.enterCurve(widget.animation);
-  late CurvedAnimation _leave = NativeTabBar.leaveCurve(widget.secondaryAnimation);
+  late CampusRouteCurve _enter = NativeTabBar.enterCurve(widget.animation);
+  late CampusRouteCurve _leave = NativeTabBar.leaveCurve(widget.secondaryAnimation);
   bool _haltedOnExit = false;
 
   void _onStatus(AnimationStatus status) {

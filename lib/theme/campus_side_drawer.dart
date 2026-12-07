@@ -208,44 +208,49 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
                       ..onCancel = _dragCancel,
                   ),
               },
-              child: Stack(children: [
-                Positioned.fill(child: Transform.translate(
-                  offset: Offset(shown, 0),
-                  child: ExcludeSemantics(excluding: !closed, child: RepaintBoundary(child: widget.child)),
-                )),
-                if (!closed)
-                  Positioned(left: 0, top: 0, bottom: 0, width: _full, child: Transform.translate(
+              // 侧栏露出来时，被 Transform.translate 往右推开的壳页与压暗层绘制区域超出 [0, _full]（RenderStack 只按子项布局框判溢出，不裁剪绘制变换），
+              // 必须显式按壳宽裁剪，否则从侧栏推入透明新页面时右溢的旧页与压暗遮罩会直接叠画在新页面上；静息合拢态 Clip.none 零图层开销。
+              child: ClipRect(
+                clipBehavior: closed ? Clip.none : Clip.hardEdge,
+                child: Stack(children: [
+                  Positioned.fill(child: Transform.translate(
                     offset: Offset(shown, 0),
-                    child: IgnorePointer(ignoring: !dimming, child: Semantics(
-                      button: true,
-                      label: '关闭侧栏',
-                      onTap: close,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: close,
-                        child: ColoredBox(color: Colors.black.withValues(alpha: (dark ? .42 : .16) * _open.value)),
-                      ),
-                    )),
+                    child: ExcludeSemantics(excluding: !closed, child: RepaintBoundary(child: widget.child)),
                   )),
-                Positioned.fill(child: Offstage(
-                  offstage: closed,
-                  child: TickerMode(
-                    enabled: !closed,
-                    child: ClipRect(clipper: _LeftClip(shown), child: Stack(children: [
-                      Positioned(left: 0, top: 0, bottom: 0, width: width, child: Transform.translate(
-                        offset: Offset(drawerLeft, 0),
-                        child: Semantics(
-                          scopesRoute: true,
-                          namesRoute: true,
-                          explicitChildNodes: true,
-                          label: '侧栏',
-                          child: RepaintBoundary(child: widget.drawer),
+                  if (!closed)
+                    Positioned(left: 0, top: 0, bottom: 0, width: _full, child: Transform.translate(
+                      offset: Offset(shown, 0),
+                      child: IgnorePointer(ignoring: !dimming, child: Semantics(
+                        button: true,
+                        label: '关闭侧栏',
+                        onTap: close,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: close,
+                          child: ColoredBox(color: Colors.black.withValues(alpha: (dark ? .42 : .16) * _open.value)),
                         ),
                       )),
-                    ])),
-                  ),
-                )),
-              ]),
+                    )),
+                  Positioned.fill(child: Offstage(
+                    offstage: closed,
+                    child: TickerMode(
+                      enabled: !closed,
+                      child: ClipRect(clipper: _LeftClip(shown), child: Stack(children: [
+                        Positioned(left: 0, top: 0, bottom: 0, width: width, child: Transform.translate(
+                          offset: Offset(drawerLeft, 0),
+                          child: Semantics(
+                            scopesRoute: true,
+                            namesRoute: true,
+                            explicitChildNodes: true,
+                            label: '侧栏',
+                            child: RepaintBoundary(child: widget.drawer),
+                          ),
+                        )),
+                      ])),
+                    ),
+                  )),
+                ]),
+              ),
             );
           },
         ),

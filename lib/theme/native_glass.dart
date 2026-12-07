@@ -181,9 +181,10 @@ class NativeTabBar extends StatefulWidget {
   // 壳页被侧栏往右推了多少（theme 的 CampusSideDrawer.shift）：底栏跟着走，推开时不接点按。
   final ValueListenable<double>? shift;
 
-  // 推入页面时新页面与旧页面的曲线，同 Flutter 的 CupertinoPageTransition（campus_transitions.dart 的 iOS 转场也用这两个）。
-  static CurvedAnimation enterCurve(Animation<double> parent) => CurvedAnimation(parent: parent, curve: Curves.fastEaseInToSlowEaseOut, reverseCurve: Curves.fastEaseInToSlowEaseOut.flipped);
-  static CurvedAnimation leaveCurve(Animation<double> parent) => CurvedAnimation(parent: parent, curve: Curves.linearToEaseOut, reverseCurve: Curves.easeInToLinear);
+  // 推入页面时新页面与旧页面的曲线，同 Flutter 的 CupertinoPageTransition（campus_transitions.dart 的 iOS 转场也用这两个）；
+  // 用 CampusRouteCurve 识别 ProxyAnimation / TrainHoppingAnimation 切轨，避免旧路由返回尾段立即推入新页时被锁死在 reverseCurve。
+  static CampusRouteCurve enterCurve(Animation<double> parent) => CampusRouteCurve(parent: parent, curve: Curves.fastEaseInToSlowEaseOut, reverseCurve: Curves.fastEaseInToSlowEaseOut.flipped);
+  static CampusRouteCurve leaveCurve(Animation<double> parent) => CampusRouteCurve(parent: parent, curve: Curves.linearToEaseOut, reverseCurve: Curves.easeInToLinear);
 
   @override
   State<NativeTabBar> createState() => _NativeTabBarState();
@@ -195,7 +196,7 @@ class _NativeTabBarState extends State<NativeTabBar> {
   static _NativeTabBarState? _owner;
   ModalRoute<Object?>? _route;
   ValueListenable<bool>? _gesture;
-  CurvedAnimation? _enter, _leave;
+  CampusRouteCurve? _enter, _leave;
   bool _current = true;
   double _width = 0;
   String? _sentLook;
@@ -331,4 +332,65 @@ class _NativeTabBarState extends State<NativeTabBar> {
         ),
       ),
   ]);
+}
+
+// 感知路由代理切轨的双向曲线包装：同一条底层路由动画中途折返（如推入半途立刻 pop）保持原曲线防位置突变；
+// 当 secondaryAnimation（ProxyAnimation / TrainHoppingAnimation）从正在退出的旧路由切到新推入路由时立即重取新源方向，
+// 修复 Flutter 原生 CurvedAnimation 在 reverse → forward 不经 dismissed 直接切轨时永久锁死 reverseCurve 的缺陷。
+class CampusRouteCurve extends Animation<double> with AnimationWithParentMixin<double> {
+  CampusRouteCurve({required this.parent, required this.curve, this.reverseCurve}) {
+    _syncSource();
+    parent.addListener(_onTick);
+    parent.addStatusListener(_onStatus);
+  }
+
+  @override
+  final Animation<double> parent;
+  final Curve curve;
+  final Curve? reverseCurve;
+  Animation<double>? _source;
+  AnimationStatus? _direction;
+
+  static Animation<double> _unwrap(Animation<double> animation) {
+    var current = animation;
+    while (true) {
+      if (current is ProxyAnimation && current.parent != null) {
+        current = current.parent!;
+      } else if (current is TrainHoppingAnimation && current.currentTrain != null) {
+        current = current.currentTrain!;
+      } else {
+        return current;
+      }
+    }
+  }
+
+  void _syncSource() {
+    final next = _unwrap(parent);
+    if (!identical(next, _source)) {
+      _source = next;
+      _direction = next.status.isAnimating ? next.status : null;
+    } else if (!next.status.isAnimating) {
+      _direction = null;
+    } else {
+      _direction ??= next.status;
+    }
+  }
+
+  void _onTick() => _syncSource();
+  void _onStatus(AnimationStatus _) => _syncSource();
+
+  void dispose() {
+    parent.removeListener(_onTick);
+    parent.removeStatusListener(_onStatus);
+  }
+
+  @override
+  double get value {
+    _syncSource();
+    final source = _source ?? parent;
+    final t = source.value;
+    if (t <= 0.0 || t >= 1.0) return t.clamp(0.0, 1.0);
+    final useForward = reverseCurve == null || (_direction ?? source.status) != AnimationStatus.reverse;
+    return (useForward ? curve : reverseCurve!).transform(t);
+  }
 }

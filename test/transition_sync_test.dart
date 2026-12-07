@@ -1,8 +1,13 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/page/animated_branches.dart';
+import 'package:superxd/theme/campus_side_drawer.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -388,6 +393,162 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('说明已更新'), findsNothing);
   });
+
+  testWidgets('从拉开侧栏的首页推入透明新页面：新页视口内全程不叠露被右推的旧页与压暗遮罩', (tester) async {
+    final navigator = GlobalKey<NavigatorState>();
+    final capture = GlobalKey();
+    await tester.pumpWidget(RepaintBoundary(
+      key: capture,
+      child: MaterialApp(
+        debugShowCheckedModeBanner: false,
+        theme: campusTheme(),
+        navigatorKey: navigator,
+        builder: (context, child) => ColoredBox(color: const Color(0xFFFFFFFF), child: child!),
+        home: CampusSideDrawer(
+          drawer: const ColoredBox(color: Color(0xFF0000FF), child: SizedBox.expand(child: Text('侧栏'))),
+          child: const ColoredBox(color: Color(0xFF00AA00), child: SizedBox.expand(child: Text('首页'))),
+        ),
+      ),
+    ));
+    final width = tester.getSize(find.byType(MaterialApp)).width;
+    final height = tester.getSize(find.byType(MaterialApp)).height;
+    final drawer = tester.state<CampusSideDrawerState>(find.byType(CampusSideDrawer));
+    drawer.open();
+    await tester.pumpAndSettle();
+    expect(drawer.isOpen, isTrue);
+
+    drawer.dismissWhenCovered();
+    navigator.currentState!.push(CampusPageRoute<void>(
+      builder: (_) => const SizedBox.expand(key: ValueKey('incoming-transparent')),
+    ));
+    await tester.pump();
+    for (final step in const [60, 90, 90, 60]) {
+      await tester.pump(Duration(milliseconds: step));
+      final incomingLeft = tester.getTopLeft(find.byKey(const ValueKey('incoming-transparent'))).dx;
+      if (incomingLeft >= width - 16) continue;
+      final sampleX = ((incomingLeft + width) / 2).round().clamp(1, width.round() - 2);
+      final color = await _samplePixel(tester, capture, sampleX, (height / 2).round());
+      expect(color, const Color(0xFFFFFFFF), reason: 'incomingLeft=$incomingLeft 处新透明页内不得叠画右溢的首页或压暗遮罩');
+    }
+    await tester.pumpAndSettle();
+    expect(drawer.isOpen, isFalse);
+  });
+
+  testWidgets('底栏分支并排平移途中不越出分支容器视口', (tester) async {
+    final capture = GlobalKey();
+    var currentIndex = 0;
+    late StateSetter update;
+    await tester.pumpWidget(Directionality(
+      textDirection: TextDirection.ltr,
+      child: MediaQuery(
+        data: const MediaQueryData(),
+        child: RepaintBoundary(
+          key: capture,
+          child: ColoredBox(
+            color: const Color(0xFFFFFFFF),
+            child: StatefulBuilder(
+              builder: (context, setState) {
+                update = setState;
+                return Stack(children: [
+                  Positioned(
+                    left: 0,
+                    top: 0,
+                    width: 400,
+                    height: 300,
+                    child: AnimatedBranches(
+                      index: currentIndex,
+                      children: const [
+                        ColoredBox(color: Color(0xFFFF0000), child: SizedBox.expand()),
+                        ColoredBox(color: Color(0xFF00AA00), child: SizedBox.expand()),
+                      ],
+                    ),
+                  ),
+                ]);
+              },
+            ),
+          ),
+        ),
+      ),
+    ));
+    update(() => currentIndex = 1);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    final outside = await _samplePixel(tester, capture, 440, 150);
+    expect(outside, const Color(0xFFFFFFFF), reason: '分支平移期间不得向 400dp 容器右侧溢出像素');
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('旧路由退出尾段立即推入新透明页面：新旧页全程不反向错位叠层，被顶替的旧二级页不叠画鬼影', (tester) async {
+    final navigator = GlobalKey<NavigatorState>();
+    final capture = GlobalKey();
+    await tester.pumpWidget(RepaintBoundary(
+      key: capture,
+      child: MaterialApp(
+        debugShowCheckedModeBanner: false,
+        theme: campusTheme(),
+        navigatorKey: navigator,
+        builder: (context, child) => ColoredBox(color: const Color(0xFFFFFFFF), child: child!),
+        home: const ColoredBox(color: Color(0xFF0000FF), child: SizedBox.expand(key: ValueKey('home-blue'))),
+      ),
+    ));
+    final width = tester.getSize(find.byType(MaterialApp)).width;
+    final height = tester.getSize(find.byType(MaterialApp)).height;
+    navigator.currentState!.push(CampusPageRoute<void>(
+      builder: (_) => const ColoredBox(color: Color(0x88FF0000), child: SizedBox.expand(key: ValueKey('route-a-red'))),
+    ));
+    await tester.pumpAndSettle();
+
+    // 先触发返回，走到退出动画尾段（此时视觉上首页已近归位，但控制器仍处于 reverse 状态未到 0）。
+    navigator.currentState!.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+
+    // 在旧路由尚未完全 dismissed 前立即推入新透明二级页。
+    navigator.currentState!.push(CampusPageRoute<void>(
+      builder: (_) => const SizedBox.expand(key: ValueKey('route-b-clear')),
+    ));
+    await tester.pump();
+    for (final step in const [32, 60, 60, 60, 60]) {
+      await tester.pump(Duration(milliseconds: step));
+      final homeLeft = tester.getTopLeft(find.byKey(const ValueKey('home-blue'))).dx;
+      final nextLeft = tester.getTopLeft(find.byKey(const ValueKey('route-b-clear'))).dx;
+      expect(homeLeft + width, lessThanOrEqualTo(nextLeft + .5), reason: '首页右缘不得越过新页左缘造成叠层');
+      if (nextLeft < width - 16) {
+        final sampleX = ((nextLeft + width) / 2).round().clamp(1, width.round() - 2);
+        final color = await _samplePixel(tester, capture, sampleX, (height / 2).round());
+        expect(color, const Color(0xFFFFFFFF), reason: 'nextLeft=$nextLeft 处新透明页区域内不得叠出首页蓝底或旧二级页红底');
+      }
+    }
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('iOS 旧路由返回尾段立即推入新页面：旧页退让切回正向曲线不锁死反向', (tester) async {
+    final navigator = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      navigatorKey: navigator,
+      home: const SizedBox.expand(child: Text('旧页面')),
+    ));
+    final width = tester.getSize(find.byType(MaterialApp)).width;
+    navigator.currentState!.push(CampusPageRoute<void>(builder: (_) => const SizedBox.expand(child: Text('页面甲'))));
+    await tester.pumpAndSettle();
+
+    navigator.currentState!.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 420));
+
+    late BuildContext routeBContext;
+    navigator.currentState!.push(CampusPageRoute<void>(builder: (context) {
+      routeBContext = context;
+      return const SizedBox.expand(child: Text('页面乙'));
+    }));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 125));
+    final t = ModalRoute.of(routeBContext)!.animation!.value;
+    final expectedOldLeft = -width / 3 * Curves.linearToEaseOut.transform(t);
+    expect(tester.getTopLeft(find.text('旧页面')).dx, closeTo(expectedOldLeft, 1.0));
+    await tester.pumpAndSettle();
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 }
 
 class _DeferredConsentProbePage extends StatefulWidget {
@@ -420,4 +581,21 @@ void expectUnfaded(Finder finder) {
     if (widget is FadeTransition) expect(widget.opacity.value, 1);
     return true;
   });
+}
+
+Future<Color> _samplePixel(WidgetTester tester, GlobalKey repaintKey, int x, int y) async {
+  final boundary = repaintKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+  final data = (await tester.runAsync(() async {
+    final image = await boundary.toImage(pixelRatio: 1);
+    final bytes = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    final width = image.width;
+    image.dispose();
+    return (bytes: bytes!, width: width);
+  }))!;
+  final offset = (y * data.width + x) * 4;
+  final r = data.bytes.getUint8(offset);
+  final g = data.bytes.getUint8(offset + 1);
+  final b = data.bytes.getUint8(offset + 2);
+  final a = data.bytes.getUint8(offset + 3);
+  return Color.fromARGB(a, r, g, b);
 }
