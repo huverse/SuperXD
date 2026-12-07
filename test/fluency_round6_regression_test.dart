@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -14,11 +15,13 @@ import 'package:superxd/app_shell.dart';
 import 'package:superxd/application/quick_nav.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/painting.dart';
 import 'package:superxd/domain/quick_nav.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/sync_record.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/local/quick_nav_memory.dart';
+import 'package:superxd/page/painting_splash.dart';
 import 'package:superxd/page/schedule_editor_page.dart';
 import 'package:superxd/page/schedule_page.dart';
 import 'package:superxd/page/side_drawer.dart';
@@ -498,6 +501,82 @@ void main() {
       );
       expect(find.text('最近解析合成条目 4'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    '开屏画作书写期间（尤其首笔 S 回勾段）零预热抢占且画作入场省去第二层整屏 Opacity 图层，退场后分帧微切片收尾无残留计时器',
+    (tester) async {
+      final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      );
+      const painting = Painting(
+        id: 'test-river',
+        title: '合成河畔',
+        note: '测试画作',
+        asset: 'assets/paintings/test.jpg',
+        width: 100,
+        height: 100,
+        focus: .5,
+        sky: 0xFFD8E4EE,
+        horizon: [0xFFC8D8E6, 0xFFD4E0EA],
+      );
+      final fixtures = pageFixtures();
+      final session = AppSession(
+        FixtureAccounts(
+          FixtureCampusGateway(readText: (name) async => fixtures[name]!),
+          signedIn: true,
+        ),
+      );
+      await session.restore();
+      final splashGone = ValueNotifier(false);
+
+      await tester.pumpWidget(
+        PaintingSplash(
+          painting: painting,
+          image: MemoryImage(png),
+          ready: Future<void>.value(),
+          shown: Future<void>.value(),
+          onGone: () => splashGone.value = true,
+          child: SuperXdApp(
+            session: session,
+            backgroundPhase: .18,
+            splashGone: splashGone,
+          ),
+        ),
+      );
+      // 推进到开屏第 360ms（起笔后 260ms：正是首笔 S 底部向左上拐弯段，同时 _entry 仍在浮起 rise < 1）。
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 260));
+      expect(splashGone.value, isFalse);
+
+      // 开屏子树在入场期只保留最外层退场溶解那 1 个 Opacity（此时 opacity == 1 不建层），画作入场透明度直接乘进画笔，不再叠第二层整屏 Opacity saveLayer。
+      final splashOpacities = tester.widgetList<Opacity>(
+        find.descendant(
+          of: find.byType(PaintingSplash),
+          matching: find.byType(Opacity),
+        ),
+      );
+      expect(
+        splashOpacities,
+        hasLength(1),
+        reason: '画作入场期间不应在 ShaderMask 外再包一层整屏 Opacity saveLayer',
+      );
+
+      // 让开屏完整写完（2000ms）并溶解退场（+600ms），触发 splashGone = true。
+      await tester.pump(const Duration(milliseconds: 1700));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump();
+      expect(splashGone.value, isTrue);
+
+      // 退场后推进 400ms，让 24ms 步进的 11 拍微切片预热队列全部跑完并自然收尾，无残留 Timer。
+      for (var i = 0; i < 16; i++) {
+        await tester.pump(const Duration(milliseconds: 30));
+      }
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox());
+      session.dispose();
     },
   );
 }

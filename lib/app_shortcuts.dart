@@ -45,9 +45,14 @@ class AppShortcuts {
     pending.value = location;
   }
 
-  // 发布到长按应用图标的菜单，并接住应用在后台时点的入口；图标由组合根在首帧之后再画，不和启动抢主线程。
-  Future<void> start() async {
+  // 立即接听快捷入口流，避免开屏动画期间漏掉后台唤醒事件；图标绘制与系统发布可延后到开屏结束。
+  void listenLaunches() {
     _launches ??= port.launches.listen(open);
+  }
+
+  // 发布到长按应用图标的菜单，并接住应用在后台时点的入口；图标由组合根在开屏结束后再画，不和启动及开屏抢帧预算。
+  Future<void> start() async {
+    listenLaunches();
     await port.publish([for (final entry in _entries) await _shortcut(entry)]);
   }
 

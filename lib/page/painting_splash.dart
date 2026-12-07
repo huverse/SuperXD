@@ -94,6 +94,7 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
   bool _gone = false;
   // 开屏还完全不透明：下面的应用不画、动画不走（[人工决策] 在类上）。要溶解时先放出来画一帧。
   bool _covered = true;
+  (Rect, ui.Shader)? _fadeShader;
   // 开屏挂在应用的 MaterialApp 之外，减少动画直接读系统设置（同组合根的主题过渡）。
   final _reduced = WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations || WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.reduceMotion;
 
@@ -149,6 +150,13 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
       });
       setState(() {});
     });
+  }
+
+  ui.Shader _maskFor(Rect rect) {
+    if (_fadeShader case (final cachedRect, final shader) when cachedRect == rect) return shader;
+    final shader = _fadeMask.createShader(rect);
+    _fadeShader = (rect, shader);
+    return shader;
   }
 
   @override
@@ -240,16 +248,13 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
                       right: 0,
                       bottom: 0,
                       height: height,
-                      child: Opacity(
-                        opacity: rise,
-                        child: Transform.translate(
-                          offset: Offset(0, reduced ? 0 : 28 * (1 - rise)),
-                          // 顶边三成按缓动曲线渐隐，融进天空（见 _fadeMask）。
-                          child: ShaderMask(
-                            blendMode: BlendMode.dstIn,
-                            shaderCallback: (rect) => _fadeMask.createShader(rect),
-                            child: _ZoomedArt(image: widget.image, zoom: zoom, focus: focus),
-                          ),
+                      child: Transform.translate(
+                        offset: Offset(0, reduced ? 0 : 28 * (1 - rise)),
+                        // 顶边三成按缓动曲线渐隐，融进天空（见 _fadeMask）；入场淡入直接乘进画笔透明度，省去写 S 期间每帧第二层整屏 Opacity saveLayer。
+                        child: ShaderMask(
+                          blendMode: BlendMode.dstIn,
+                          shaderCallback: _maskFor,
+                          child: _ZoomedArt(image: widget.image, zoom: zoom, focus: focus, opacity: rise),
                         ),
                       ),
                     ),
@@ -296,10 +301,11 @@ final _fadeMask = LinearGradient(
 // 画作按 cover 铺满自己的框，推近时只缩小原图的取样区域（以横向 focus、底边为锚），画的范围始终就是这个框：
 // 不让放大的图超出框再靠裁剪去掉（Impeller 上超出的部分会在框外漏出一行像素，星月夜顶边上方一条亮线）。
 class _ZoomedArt extends StatefulWidget {
-  const _ZoomedArt({required this.image, required this.zoom, required this.focus});
+  const _ZoomedArt({required this.image, required this.zoom, required this.focus, this.opacity = 1});
   final ImageProvider image;
   final double zoom;
   final double focus;
+  final double opacity;
 
   @override
   State<_ZoomedArt> createState() => _ZoomedArtState();
@@ -343,26 +349,34 @@ class _ZoomedArtState extends State<_ZoomedArt> {
   }
 
   @override
-  Widget build(BuildContext context) => CustomPaint(size: Size.infinite, painter: _ZoomedArtPainter(image: _info?.image, zoom: widget.zoom, focus: widget.focus));
+  Widget build(BuildContext context) => CustomPaint(
+    size: Size.infinite,
+    painter: _ZoomedArtPainter(image: _info?.image, zoom: widget.zoom, focus: widget.focus, opacity: widget.opacity),
+  );
 }
 
 class _ZoomedArtPainter extends CustomPainter {
-  _ZoomedArtPainter({required this.image, required this.zoom, required this.focus});
+  _ZoomedArtPainter({required this.image, required this.zoom, required this.focus, required this.opacity});
   final ui.Image? image;
   final double zoom;
   final double focus;
+  final double opacity;
 
   @override
   void paint(Canvas canvas, Size size) {
     final image = this.image;
-    if (image == null || size.isEmpty) return;
+    final alpha = opacity.clamp(0.0, 1.0);
+    if (image == null || size.isEmpty || alpha <= 0) return;
     final whole = Offset.zero & Size(image.width.toDouble(), image.height.toDouble());
     final cover = Alignment(focus, 1).inscribe(applyBoxFit(BoxFit.cover, whole.size, size).source, whole);
     final width = cover.width / zoom, height = cover.height / zoom;
     final source = Rect.fromLTWH(cover.left + (cover.width - width) * (focus + 1) / 2, cover.bottom - height, width, height);
-    canvas.drawImageRect(image, source, Offset.zero & size, Paint()..filterQuality = FilterQuality.medium);
+    final paint = Paint()..filterQuality = FilterQuality.medium;
+    if (alpha < 1) paint.color = Color.fromRGBO(255, 255, 255, alpha);
+    canvas.drawImageRect(image, source, Offset.zero & size, paint);
   }
 
   @override
-  bool shouldRepaint(_ZoomedArtPainter oldDelegate) => oldDelegate.image != image || oldDelegate.zoom != zoom || oldDelegate.focus != focus;
+  bool shouldRepaint(_ZoomedArtPainter oldDelegate) =>
+      oldDelegate.image != image || oldDelegate.zoom != zoom || oldDelegate.focus != focus || oldDelegate.opacity != opacity;
 }

@@ -144,69 +144,92 @@ class _SuperXdAppState extends State<SuperXdApp> {
 
   BuildContext? Function()? _navigatorContext;
   Timer? _warmTimer;
+  VoidCallback? _splashListener;
+  ShortVideoService? _warmedShortVideo;
+  bool _warmStarted = false;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      unawaited(precacheCampusMorphIcons(context));
-      unawaited(warmCampusGlassPipelines());
-      final splashGone = widget.splashGone;
-      if (splashGone != null && widget.services.toolbox == null) {
-        // 开屏画作遮盖期间下方应用处于 Offstage 静息态：趁开屏书写签名时提前打开百宝箱库并预热二级页字形图集，
-        // 避免推迟到开屏溶解后与用户首轮拉开侧栏、点进视频解析竞争主线程、磁盘 I/O 与 GPU 字形上传预算。
-        void scheduleWarm([Duration delay = const Duration(milliseconds: 280)]) {
-          _warmTimer?.cancel();
-          _warmTimer = Timer(delay, () {
-            if (!mounted) return;
-            if (splashGone.value && campusInteractionActive.value) {
-              scheduleWarm(const Duration(milliseconds: 220));
-              return;
-            }
-            unawaited(_warmToolbox());
-          });
-        }
-        scheduleWarm(splashGone.value ? const Duration(milliseconds: 200) : const Duration(milliseconds: 320));
-      }
-    });
     final shortcuts = _shortcuts;
-    if (shortcuts == null) return;
-    // 从快捷入口进来的这次前台不打扰（见 application/app_moments.dart）。
-    shortcuts.pending.addListener(_onShortcutLaunch);
-    final launch = widget.launch;
-    if (launch != null) shortcuts.open(launch);
-    // 图标在首帧之后再画、再发布，不和启动抢主线程。
-    WidgetsBinding.instance.addPostFrameCallback((_) => shortcuts.start().catchError((Object error, StackTrace stack) {
+    if (shortcuts != null) {
+      // 从快捷入口进来的这次前台不打扰（见 application/app_moments.dart）；流监听立即挂好，图标渲染与发布排在开屏结束后。
+      shortcuts.pending.addListener(_onShortcutLaunch);
+      final launch = widget.launch;
+      if (launch != null) shortcuts.open(launch);
+      shortcuts.listenLaunches();
+    }
+    final splashGone = widget.splashGone;
+    if (splashGone == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(precacheCampusMorphIcons(context));
+        unawaited(warmCampusGlassPipelines());
+        _publishShortcuts();
+      });
+    } else if (splashGone.value) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _schedulePostSplashWarm());
+    } else {
+      // 开屏画作书写与溶解全程（0 ~ ~2.5s）严禁发起 GPU 着色器预编译、字形图集光栅化、形态图标解析或本机库预热，
+      // 确保开屏手写动画（尤其首笔 S 回勾段）零主线程与光栅竞争；待开屏完全退场后再按 24ms 间隔分帧完成 <2ms 微切片预热。
+      void onGone() {
+        if (!splashGone.value) return;
+        splashGone.removeListener(onGone);
+        _splashListener = null;
+        _schedulePostSplashWarm();
+      }
+      _splashListener = onGone;
+      splashGone.addListener(onGone);
+    }
+  }
+
+  void _publishShortcuts() {
+    final shortcuts = _shortcuts;
+    if (shortcuts == null || !mounted) return;
+    unawaited(shortcuts.start().catchError((Object error, StackTrace stack) {
       campusLog('[Shortcuts] action=publish errorType=${error.runtimeType}\n$stack');
     }));
+  }
+
+  void _schedulePostSplashWarm() {
+    if (!mounted || _warmStarted) return;
+    _warmStarted = true;
+    var step = 0;
+    void scheduleNext(Duration delay) {
+      _warmTimer?.cancel();
+      _warmTimer = Timer(delay, () async {
+        if (!mounted) return;
+        final more = await _runWarmSlice(step++);
+        if (mounted && more) scheduleNext(const Duration(milliseconds: 24));
+      });
+    }
+    scheduleNext(const Duration(milliseconds: 48));
   }
 
   void _onShortcutLaunch() {
     if (_shortcuts?.pending.value != null) widget.services.moments?.taskLaunch();
   }
 
-  static const _warmSamples = [
-    '视频解析',
+  static const _warmTitleSamples = ['视频解析', '管理课程', '历史版本', '下载管理'];
+
+  static const _warmRowSamples = [
+    '最近解析',
+    '清空本学期课程',
+    '新增课程',
+  ];
+
+  static const _warmControlSamples = [
     '解析来源',
     '自动',
     '作品链接',
     '粘贴链接或分享内容',
-    '粘贴',
     '清空',
-    '解析',
-    '下载管理',
     '设置',
-    '最近解析',
     '全部',
     '视频',
     '图集',
     '今天',
     '昨天',
-    '管理课程',
-    '新增课程',
-    '历史版本',
-    '清空本学期课程',
     '第1–16周',
     '周一二三四五六日节',
   ];
@@ -227,43 +250,102 @@ class _SuperXdAppState extends State<SuperXdApp> {
     CampusIcons.delete,
   ];
 
-  Future<void> _warmToolbox() async {
+  (String?, TextScaler, double) _textMetrics() {
+    final navContext = _navigatorContext?.call();
+    final view = WidgetsBinding.instance.platformDispatcher.views.firstOrNull;
+    final fontFamily = navContext != null && navContext.mounted
+        ? Theme.of(navContext).textTheme.bodyMedium?.fontFamily
+        : (widget.services.display?.fontFamily ?? 'Maple Mono NF CN');
+    final textScaler = navContext != null && navContext.mounted
+        ? MediaQuery.textScalerOf(navContext)
+        : TextScaler.noScaling;
+    final dpr = navContext != null && navContext.mounted
+        ? MediaQuery.devicePixelRatioOf(navContext)
+        : (view?.devicePixelRatio ?? 3.0);
+    return (fontFamily, textScaler, dpr);
+  }
+
+  Future<bool> _runWarmSlice(int step) async {
     try {
-      await _toolbox.initialize();
-      final shortVideo = await _toolbox.service<ShortVideoService>(ShortVideoService.serviceId);
-      if (!mounted) return;
-      final navContext = _navigatorContext?.call();
-      final view = WidgetsBinding.instance.platformDispatcher.views.firstOrNull;
-      final fontFamily = navContext != null && navContext.mounted
-          ? Theme.of(navContext).textTheme.bodyMedium?.fontFamily
-          : (widget.services.display?.fontFamily ?? 'Maple Mono NF CN');
-      final textScaler = navContext != null && navContext.mounted
-          ? MediaQuery.textScalerOf(navContext)
-          : TextScaler.noScaling;
-      final dpr = navContext != null && navContext.mounted
-          ? MediaQuery.devicePixelRatioOf(navContext)
-          : (view?.devicePixelRatio ?? 3.0);
-      await warmCampusTextAtlas(
-        fontFamily: fontFamily,
-        textScaler: textScaler,
-        devicePixelRatio: dpr,
-        samples: [
-          ..._warmSamples,
-          for (final provider in shortVideo.coordinator.providers.values) provider.source.name,
-          for (final row in shortVideo.store.recentHistory)
-            if (row['title'] case final String title when title.isNotEmpty) title,
-        ],
-        icons: _warmIcons,
-      );
+      switch (step) {
+        case 0:
+          await warmCampusGlassPipelines(stage: 0);
+          return true;
+        case 1:
+          await warmCampusGlassPipelines(stage: 1);
+          return true;
+        case 2:
+          if (widget.services.toolbox == null) {
+            await _toolbox.initialize();
+            _warmedShortVideo = await _toolbox.service<ShortVideoService>(ShortVideoService.serviceId);
+          }
+          return true;
+        case 3:
+          final (fontFamily, textScaler, dpr) = _textMetrics();
+          await warmCampusTextSlice(
+            fontFamily: fontFamily,
+            textScaler: textScaler,
+            devicePixelRatio: dpr,
+            fontSize: 18,
+            fontWeight: FontWeight.w600,
+            samples: _warmTitleSamples,
+            icons: _warmIcons,
+          );
+          return true;
+        case 4:
+          final (fontFamily, textScaler, dpr) = _textMetrics();
+          final shortVideo = _warmedShortVideo;
+          await warmCampusTextSlice(
+            fontFamily: fontFamily,
+            textScaler: textScaler,
+            devicePixelRatio: dpr,
+            fontSize: 16,
+            fontWeight: FontWeight.w500,
+            samples: [
+              ..._warmRowSamples,
+              if (shortVideo != null) ...[
+                for (final provider in shortVideo.coordinator.providers.values) provider.source.name,
+                for (final row in shortVideo.store.recentHistory)
+                  if (row['title'] case final String title when title.isNotEmpty) title,
+              ],
+            ],
+          );
+          return true;
+        case 5:
+          final (fontFamily, textScaler, dpr) = _textMetrics();
+          await warmCampusTextSlice(
+            fontFamily: fontFamily,
+            textScaler: textScaler,
+            devicePixelRatio: dpr,
+            fontSize: 14,
+            fontWeight: FontWeight.w500,
+            samples: _warmControlSamples,
+          );
+          return true;
+        case 6 || 7 || 8 || 9:
+          await precacheCampusMorphIconPair(context, step - 6);
+          return true;
+        case 10:
+          _publishShortcuts();
+          return false;
+        default:
+          return false;
+      }
     } on MissingPluginException {
-      // 纯组件测试未挂载平台目录通道时静默跳过后台预热。
+      // 纯组件测试未挂载平台目录通道时跳过本步，继续完成剩余预热步。
+      return step < 10;
     } catch (error, stack) {
-      campusLog('[Toolbox] action=warm errorType=${error.runtimeType}\n$stack');
+      campusLog('[Toolbox] action=warm step=$step errorType=${error.runtimeType}\n$stack');
+      return step < 10;
     }
   }
 
   @override
   void dispose() {
+    if (_splashListener case final listener?) {
+      widget.splashGone?.removeListener(listener);
+      _splashListener = null;
+    }
     _warmTimer?.cancel();
     _shortcuts?.pending.removeListener(_onShortcutLaunch);
     _shortcuts?.dispose();
