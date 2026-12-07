@@ -88,16 +88,17 @@ bool _glassShaderPipelinesWarmed = false;
 
 // 开屏结束后分两拍在 16×16 离屏画布上把二级页核心光栅管线（第 0 拍：圆角与超椭圆描边、滚动边缘 dstIn 渐变遮罩；第 1 拍：高斯模糊与侧栏渐进模糊）
 // 预编译进 GPU PSO，既不抢占开屏手写动画帧预算，也避免首次推入二级页时在滑入首帧现场编译管线。
-Future<void> warmCampusGlassPipelines({int? stage}) async {
+// 后台长驻或系统触发内存回收后传入 force: true 复热已被驱逐的离屏纹理与管线。
+Future<void> warmCampusGlassPipelines({int? stage, bool force = false}) async {
   if (campusIos || !campusGlassReady.value) return;
   if (stage == null) {
-    await warmCampusGlassPipelines(stage: 0);
-    await warmCampusGlassPipelines(stage: 1);
+    await warmCampusGlassPipelines(stage: 0, force: force);
+    await warmCampusGlassPipelines(stage: 1, force: force);
     return;
   }
   const bounds = Rect.fromLTWH(0, 0, 16, 16);
   if (stage == 0) {
-    if (_glassGeometryPipelinesWarmed) return;
+    if (_glassGeometryPipelinesWarmed && !force) return;
     _glassGeometryPipelinesWarmed = true;
     try {
       final gradient = const LinearGradient(
@@ -137,7 +138,7 @@ Future<void> warmCampusGlassPipelines({int? stage}) async {
     } catch (_) {}
     return;
   }
-  if (_glassShaderPipelinesWarmed) return;
+  if (_glassShaderPipelinesWarmed && !force) return;
   _glassShaderPipelinesWarmed = true;
   ui.FragmentShader? progressive;
   try {
@@ -176,7 +177,7 @@ Future<void> warmCampusTextSlice({
   required double fontSize,
   required FontWeight fontWeight,
   required Iterable<String> samples,
-  int maxGlyphs = 72,
+  int maxGlyphs = 96,
   Iterable<IconData> icons = const [],
 }) async {
   if (campusIos || !campusGlassReady.value) return;

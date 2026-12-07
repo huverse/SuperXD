@@ -53,21 +53,27 @@ class _FirstFrameClock {
   Duration _skipped = Duration.zero;
   bool _firstStep = false;
   static const _fallbackFrame = Duration(milliseconds: 12);
-  static const _fallbackSlow = Duration(milliseconds: 24);
+  static const _fallbackFirstSlow = Duration(milliseconds: 19);
+  static const _fallbackSlow = Duration(milliseconds: 22);
   static const _guardWindow = Duration(milliseconds: 180);
 
   // 按当前屏幕真实刷新率（90Hz 约 11.1ms、120Hz 约 8.3ms）计算单帧周期与卡顿阈值：
   // 此前写死 24ms 时，90Hz 单次跨帧（22.2ms）与 120Hz 跨帧（16.7ms）都低于阈值而漏扣，冷启动首帧构建或栅格稍慢就会吃掉弹簧起步段；
-  // 60Hz 与组件测试（TestDisplay 恒报 60Hz）维持 12ms / 24ms 口径不变。
-  static (Duration frame, Duration slow) _budgets() {
+  // 上报 60Hz 的容器（如鸿蒙卓易通实际 90Hz 合成但 display.refreshRate 报 60Hz）首步收紧到 19ms（高于正常 60Hz 的 16.7ms、拦截 90Hz 跨两帧 22.2ms），
+  // 假时钟组件测试的 wallGap≈0ms 仍不误扣。
+  static (Duration frame, Duration firstSlow, Duration slow) _budgets() {
     final rate = WidgetsBinding.instance.platformDispatcher.views.firstOrNull?.display.refreshRate ?? 0;
     if (rate > 65) {
       final clamped = rate.clamp(65.0, 144.0);
       final frameUs = (1000000 / clamped).round();
       final frame = Duration(microseconds: frameUs);
-      return (frame, Duration(microseconds: (frameUs * 1.72).round()));
+      return (
+        frame,
+        Duration(microseconds: (frameUs * 1.45).round()),
+        Duration(microseconds: (frameUs * 1.72).round()),
+      );
     }
-    return (_fallbackFrame, _fallbackSlow);
+    return (_fallbackFrame, _fallbackFirstSlow, _fallbackSlow);
   }
 
   void tick(Duration elapsed) {
@@ -82,10 +88,8 @@ class _FirstFrameClock {
     }
     final adjustedBefore = _lastElapsed - _skipped;
     if (_betweenTicks.isRunning) {
-      final (frame, slow) = _budgets();
-      final threshold = _firstStep && frame < _fallbackFrame
-          ? Duration(microseconds: (frame.inMicroseconds * 1.45).round())
-          : slow;
+      final (frame, firstSlow, slow) = _budgets();
+      final threshold = _firstStep ? firstSlow : slow;
       _firstStep = false;
       final wallGap = _betweenTicks.elapsed;
       final tickGap = elapsed - _lastElapsed;

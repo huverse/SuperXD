@@ -48,7 +48,7 @@ class TodayDateTransition extends StatefulWidget {
 
 class _TodayDateTransitionState extends State<TodayDateTransition>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
-  late final _progress = AnimationController(vsync: this);
+  late final _progress = AnimationController(vsync: CampusFirstFrameVsync(this));
   late final _outOpacity = _progress
       .drive(
         CurveTween(curve: const Interval(0, .52, curve: Curves.easeInOutCubic)),

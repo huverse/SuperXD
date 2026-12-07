@@ -913,6 +913,13 @@ class CampusDialogRoute<T> extends DialogRoute<T> with CampusOverlayDepthRoute<T
   final bool glassPanel;
   late final Animation<double> _reveal = animation!.drive(CurveTween(curve: Curves.easeInOutCubic));
   @override
+  AnimationController createAnimationController() => AnimationController(
+    duration: transitionDuration,
+    reverseDuration: reverseTransitionDuration,
+    debugLabel: debugLabel,
+    vsync: CampusFirstFrameVsync(navigator!),
+  );
+  @override
   Curve get barrierCurve => Curves.easeInOutCubic;
   @override
   Widget buildTransitions(BuildContext context, Animation<double> animation, Animation<double> secondaryAnimation, Widget child) {
@@ -1326,8 +1333,8 @@ class _CampusToast extends StatefulWidget {
 }
 
 class _CampusToastState extends State<_CampusToast> with TickerProviderStateMixin {
-  // 显形进度：进场上浮显形，退场原路沉下隐去（反向 200ms）。
-  late final _reveal = AnimationController(vsync: this, duration: const Duration(milliseconds: 250), reverseDuration: const Duration(milliseconds: 200));
+  // 显形进度：进场上浮显形，退场原路沉下隐去（反向 200ms），受首帧保护不硬跳。
+  late final _reveal = AnimationController(vsync: CampusFirstFrameVsync(this), duration: const Duration(milliseconds: 250), reverseDuration: const Duration(milliseconds: 200));
   // 松手后划出去或弹回原位。
   late final _settle = AnimationController(vsync: this, duration: const Duration(milliseconds: 220));
   Animation<Offset>? _settleOffset;
@@ -1478,6 +1485,12 @@ class CampusSheetRoute<T> extends ModalBottomSheetRoute<T> with CampusOverlayDep
     required super.barrierOnTapHint,
     required super.sheetAnimationStyle,
   }) : super(isScrollControlled: true, useSafeArea: true, backgroundColor: Colors.transparent, elevation: 0);
+
+  @override
+  AnimationController createAnimationController() => BottomSheet.createAnimationController(
+    CampusFirstFrameVsync(navigator!),
+    sheetAnimationStyle: sheetAnimationStyle,
+  );
 }
 
 // 同弹窗与菜单挂根导航器：遮罩盖住底栏，弹层开着时切不了分支，返回键先关弹层

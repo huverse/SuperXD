@@ -61,6 +61,7 @@ import 'package:superxd/social/social_store.dart';
 import 'package:superxd/theme/campus_glass_probe.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/third_party_licenses.dart';
@@ -204,6 +205,7 @@ void main() async {
     transport: relay?.transportFor(NetworkService.social),
     accountGone: () => unawaited(appAccounts?.check(force: true)),
     polling: true,
+    interactionBusy: campusInteractionActive,
   );
   // 面对面私信（蓝牙，人工决策见 social/nearby_service.dart）：设备级，身份在私信的安全存储命名空间（nearby 一项），库是 social 文件夹里的 nearby.db（同私信排除备份）；
   // 蓝牙插件只在面对面页打开时才创建，这里只造服务、不碰蓝牙。

@@ -23,6 +23,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/schedule_store.dart';
@@ -115,7 +116,7 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
   bool _refreshingCurrent = false;
   bool _knownSchedule = false;
   Widget? _outgoingDay;
-  late final _dayTransition = AnimationController(vsync: this, duration: const Duration(milliseconds: 250), value: 1);
+  late final _dayTransition = AnimationController(vsync: CampusFirstFrameVsync(this), duration: const Duration(milliseconds: 250), value: 1);
   late final _dayCurve = CurvedAnimation(parent: _dayTransition, curve: Curves.easeInOutCubic);
 
   @override
@@ -123,7 +124,16 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
     super.initState();
     _dayTransition.addStatusListener((status) { if (status == AnimationStatus.completed && mounted && _outgoingDay != null) setState(() => _outgoingDay = null); });
     _hydrateWarm();
-    _load();
+    if (_loading) {
+      _load();
+    } else {
+      // 热缓存已同步首帧直出：把本地 SQLite 核对延后到 360ms 推入转场落定后，避免冷推入课表途中与动画抢主线程。
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted) return;
+        await waitForCampusRouteSettle(context);
+        if (mounted) await _load();
+      });
+    }
   }
   @override
   void dispose() {
@@ -451,8 +461,13 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
             ? Center(child: Text(_term?.label ?? '课表', style: const TextStyle(fontSize: 14)))
             : DateRail(first: _first!, last: _last!, selected: _selection.date, recenterRequest: _recenterRequest, onSelect: _selectDate)),
         if (_loading && _refreshingCurrent) const CampusLoading(label: '正在更新课表', inline: true),
-        Expanded(child: _loading && !_refreshingCurrent ? const Center(child: CampusLoading(label: '正在读取课表')) : AnimatedSwitcher(duration: motion,
-          child: _selection.yearOverview ? _years() : _content(scale, motion),
+        Expanded(child: _loading && !_refreshingCurrent ? const Center(child: CampusLoading(label: '正在读取课表')) : AnimatedSwitcher(
+          duration: motion,
+          switchInCurve: Curves.easeOutCubic,
+          switchOutCurve: Curves.easeInCubic,
+          child: _selection.yearOverview
+              ? RepaintBoundary(key: const ValueKey('years'), child: _years())
+              : RepaintBoundary(key: ValueKey(_contentKey), child: _content(scale, motion)),
         )),
       ])),
     )));
@@ -474,10 +489,12 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
     });
   }
 
+  String get _contentKey => !_knownSchedule ? 'not-synced' : _start == null ? 'start' : 'calendar-body';
+
   Widget _years() {
     final years = _terms.map((term) => term.xn).toSet().toList()..sort();
     final index = years.indexOf(_selection.year);
-    return CampusScrollFade(key: const ValueKey('years'), child: ListView(padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + MediaQuery.paddingOf(context).bottom), children: [
+    return CampusScrollFade(child: ListView(padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + MediaQuery.paddingOf(context).bottom), children: [
       Row(children: [
         TextButton.icon(onPressed: index <= 0 ? null : () => setState(() => _selection = _selection.copy(year: years[index-1])), icon: const CampusIcon(CampusIcons.previous), label: const Text('上一年')),
         const Spacer(),
@@ -697,7 +714,7 @@ class _Expand extends StatefulWidget {
 }
 
 class _ExpandState extends State<_Expand> with SingleTickerProviderStateMixin {
-  late final _controller = AnimationController(vsync: this, duration: widget.duration, value: widget.open ? 1 : 0);
+  late final _controller = AnimationController(vsync: CampusFirstFrameVsync(this), duration: widget.duration, value: widget.open ? 1 : 0);
   late final _factor = CurvedAnimation(parent: _controller, curve: Curves.easeInOutCubic);
   final _content = GlobalKey();
 
@@ -791,7 +808,7 @@ class _RailSlot extends StatefulWidget {
 }
 
 class _RailSlotState extends State<_RailSlot> with SingleTickerProviderStateMixin {
-  late final _controller = AnimationController(vsync: this, duration: widget.duration, value: widget.open ? 1 : 0);
+  late final _controller = AnimationController(vsync: CampusFirstFrameVsync(this), duration: widget.duration, value: widget.open ? 1 : 0);
   late final _curve = CurvedAnimation(parent: _controller, curve: Curves.easeInOutCubic);
 
   late bool _mountedChild = widget.open;

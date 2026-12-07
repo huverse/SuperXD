@@ -39,8 +39,11 @@ const _flingVelocity = 1.2;
 const _parallax = .14;
 
 class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderStateMixin {
-  late final _open = AnimationController(vsync: this);
-  late final _expand = AnimationController(vsync: this);
+  // 冷首开或后台内存回收后首次拉开侧栏若首帧排版/光栅偏慢，由 CampusFirstFrameVsync 扣掉卡顿耗时，
+  // 让弹簧仍从低进度完整平滑滑出，不跳过前半段直接硬弹出。
+  late final _vsync = CampusFirstFrameVsync(this);
+  late final _open = AnimationController(vsync: _vsync);
+  late final _expand = AnimationController(vsync: _vsync);
   // 页面此刻往右推了多少（逻辑像素），给挂在页面外面、要跟着走的东西（iOS 的系统底栏）。
   final shift = ValueNotifier<double>(0);
   // 是否展开成整屏（侧栏里的搜索）。

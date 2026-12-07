@@ -49,6 +49,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
   // 列表往上滚了多远（左上角签名换成 Newsreader 的进度跟着它）。
   final _scroll = ValueNotifier<double>(0);
   final _settled = ValueNotifier<bool>(true);
+  final _drawerSettled = ValueNotifier<bool>(true);
   // 推入子页面期间立即摘掉渐进模糊、停住连笔签名重绘，并冻结 _go 触发的最近列表重排，避免滑入首帧与侧栏重建、双通道模糊着色器及路径提取抢预算。
   final _covered = ValueNotifier<bool>(false);
   final _launching = ValueNotifier<bool>(false);
@@ -85,7 +86,12 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     final drawer = CampusSideDrawer.maybeOf(context);
     if (drawer == _drawer) return;
     _detach();
-    _drawer = drawer?..progress.addListener(_progressed)..expanded.addListener(_searchChanged)..expansion.addStatusListener(_expansionStatus);
+    _drawer = drawer
+      ?..progress.addListener(_progressed)
+      ..progress.addStatusListener(_progressStatus)
+      ..expanded.addListener(_searchChanged)
+      ..expansion.addStatusListener(_expansionStatus);
+    _drawerSettled.value = drawer == null || drawer.progress.isCompleted || drawer.progress.isDismissed;
   }
 
   void _coveringStatus(AnimationStatus status) {
@@ -103,6 +109,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
 
   void _detach() => _drawer
     ?..progress.removeListener(_progressed)
+    ..progress.removeStatusListener(_progressStatus)
     ..expanded.removeListener(_searchChanged)
     ..expansion.removeStatusListener(_expansionStatus);
 
@@ -116,6 +123,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     _pull.dispose();
     _scroll.dispose();
     _settled.dispose();
+    _drawerSettled.dispose();
     _covered.dispose();
     _launching.dispose();
     _query.dispose();
@@ -134,12 +142,14 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     _write(progress);
   }
 
-  // 拉出过半时开始写签名（这次运行只写一遍；减少动画时直接写好）。
+  // 侧栏近到位（>=85%）后再开始写签名：避开 0.5 中段最高滑速期抢占抽屉帧预算（这次运行只写一遍；减少动画时直接写好）。
   void _write(double progress) {
-    if (_signatureWritten || progress < .5) return;
+    if (_signatureWritten || progress < .85) return;
     _signatureWritten = true;
     MediaQuery.disableAnimationsOf(context) ? _ink.value = 1 : _ink.forward(from: 0);
   }
+
+  void _progressStatus(AnimationStatus status) => _drawerSettled.value = status.isCompleted || status.isDismissed;
 
   void _expansionStatus(AnimationStatus status) => _settled.value = status.isCompleted || status.isDismissed;
 
@@ -216,7 +226,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     return Material(
       type: MaterialType.transparency,
       child: ListenableBuilder(
-        listenable: Listenable.merge([widget.nav, drawer.expanded, _settled, _covered, _launching]),
+        listenable: Listenable.merge([widget.nav, drawer.expanded, _settled, _drawerSettled, _covered, _launching]),
         builder: (context, _) {
           final searching = drawer.expanded.value;
           final frozen = _launching.value || _covered.value;
@@ -234,7 +244,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
                     searchRecent: [for (final id in widget.nav.prefs.recent) ?byId[id]],
                   );
                 }());
-          final allowBlur = _settled.value && !frozen;
+          final allowBlur = _settled.value && _drawerSettled.value && !frozen;
           final home = RepaintBoundary(child: _home(data.pinned, data.recent, blur: !searching && allowBlur));
           final results = RepaintBoundary(child: _Results(entries: data.entries, recent: data.searchRecent, query: _query, onOpen: _go, blur: searching && allowBlur));
           return AnimatedBuilder(
@@ -261,7 +271,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
                       child: arriving == 1 ? results : Opacity(opacity: arriving, child: Transform.translate(offset: Offset(0, 16 * (1 - arriving)), child: results)),
                     ),
                   ),
-                Positioned(key: const ValueKey('header'), left: 0, right: 0, top: MediaQuery.paddingOf(context).top, height: _headerHeight, child: RepaintBoundary(child: _header(t, searching))),
+                Positioned(key: const ValueKey('header'), left: 0, right: 0, top: MediaQuery.paddingOf(context).top, height: _headerHeight, child: _header(t, searching)),
               ]);
             },
           );
@@ -319,23 +329,23 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
       final field = math.max(0.0, constraints.maxWidth - CampusGap.large - side - button - gap);
       return Stack(children: [
         if (leaving < 1)
-          Positioned(key: const ValueKey('wordmark'), left: 20, top: 0, bottom: 0, child: IgnorePointer(child: Opacity(
+          Positioned(key: const ValueKey('wordmark'), left: 20, top: 0, bottom: 0, child: RepaintBoundary(child: IgnorePointer(child: Opacity(
             opacity: 1 - leaving,
             child: Transform.translate(offset: Offset(0, -10 * leaving), child: Center(child: ValueListenableBuilder<double>(
               valueListenable: _scroll,
               builder: (context, scroll, _) => _Wordmark(ink: _ink, colors: (palette.onSurface, palette.accentText), collapse: (scroll / _collapseDistance).clamp(0.0, 1.0)),
             ))),
-          ))),
+          )))),
         if (t > 0 || searching)
-          Positioned(key: const ValueKey('field'), right: side + button + gap, top: 0, bottom: 0, width: field, child: Center(child: ClipRRect(
+          Positioned(key: const ValueKey('field'), right: side + button + gap, top: 0, bottom: 0, width: field, child: RepaintBoundary(child: Center(child: ClipRRect(
             borderRadius: BorderRadius.circular(999),
             child: Align(
               alignment: Alignment.centerRight,
               widthFactor: eased,
               child: Opacity(opacity: Curves.easeIn.transform(t), child: SizedBox(width: field, child: CampusSearchField(controller: _query, focusNode: _focus, hint: '搜索页面和功能'))),
             ),
-          ))),
-        Positioned(key: const ValueKey('button'), right: side, top: 0, bottom: 0, child: Center(child: ValueListenableBuilder<double>(
+          )))),
+        Positioned(key: const ValueKey('button'), right: side, top: 0, bottom: 0, child: RepaintBoundary(child: Center(child: ValueListenableBuilder<double>(
           valueListenable: _pull,
           builder: (context, pull, _) => CampusPullButton(
             icon: searching ? CampusIcons.close : CampusIcons.search,
@@ -344,7 +354,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
             pull: searching ? 0 : pull,
             onPressed: () => _search(!searching),
           ),
-        ))),
+        )))),
       ]);
     });
   }
