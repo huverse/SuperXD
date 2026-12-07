@@ -21,11 +21,15 @@ import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/sync_record.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/local/quick_nav_memory.dart';
+import 'package:superxd/page/legal_page.dart';
 import 'package:superxd/page/painting_splash.dart';
 import 'package:superxd/page/schedule_editor_page.dart';
 import 'package:superxd/page/schedule_page.dart';
 import 'package:superxd/page/side_drawer.dart';
 import 'package:superxd/page/splash_signature.dart';
+import 'package:superxd/playground/playground_catalog.dart';
+import 'package:superxd/playground/playground_page.dart';
+import 'package:superxd/playground/playground_store.dart';
 import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_fog_scroll.dart';
 import 'package:superxd/theme/campus_motion.dart';
@@ -577,6 +581,83 @@ void main() {
       await tester.pumpAndSettle();
       await tester.pumpWidget(const SizedBox());
       session.dispose();
+    },
+  );
+
+  testWidgets(
+    '游乐场首页按需构建可见游戏卡，课表天视图不预挂载竖排月份栏，法务长文支持空闲预展开',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(391, 852));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      expect(warmLegalTiles(), greaterThan(10));
+
+      final store = PlaygroundStore.memory();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: PlaygroundPage(
+            store: store,
+            games: playgroundCatalog,
+            groups: playgroundGroups,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final renderedCards = tester
+          .widgetList<CampusSurface>(
+            find.descendant(
+              of: find.byType(PlaygroundPage),
+              matching: find.byType(CampusSurface),
+            ),
+          )
+          .length;
+      expect(
+        renderedCards,
+        lessThan(playgroundCatalog.length),
+        reason: '游乐场首页按需虚拟化渲染，不在滑入首帧全量构建并光栅化全部 17 张游戏卡',
+      );
+
+      final gateway = _WarmDelayedScheduleGateway(
+        readText: (name) async => File('assets/fixtures/$name').readAsStringSync(),
+        courses: [
+          CourseRecord(
+            localId: 'course_0',
+            courseCode: 'CS100',
+            courseName: '数据结构',
+            sectionId: '01',
+            teacherName: '教师甲',
+            credit: 2,
+            meetings: [
+              CourseMeeting(
+                weekday: 1,
+                periodStart: 1,
+                periodEnd: 2,
+                place: '教学楼101',
+                weeks: const [1, 2, 3, 4],
+              ),
+            ],
+          ),
+        ],
+        readDelay: Duration.zero,
+      );
+      await tester.runAsync(gateway.prime);
+      // 方块测试字体较宽，给足宽度命中竖排左侧栏分支（真机 391dp Maple 字体即走此分支）。
+      await tester.binding.setSurfaceSize(const Size(520, 852));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: SchedulePage(gateway: gateway),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // 391dp 默认字号天视图下不挂载竖排月份周次列表，切到学期视图才挂载并平滑展开。
+      expect(find.text('9月'), findsNothing);
+      await tester.tap(find.text('学期'));
+      await tester.pumpAndSettle();
+      expect(find.text('9月'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
     },
   );
 }

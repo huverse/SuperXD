@@ -81,8 +81,8 @@ void main() {
     expect(built, lessThan(30), reason: '500 行只建看得见的');
     expect(find.text('第0'), findsOneWidget);
     expect(find.text('第499'), findsNothing);
-    // 行自己那层裁剪（透明 Material 里另有一层不裁剪的 ShapeBorderClipper）。
-    Clip clipOf(String label) => tester.widget<ClipPath>(find.ancestor(of: find.text(label), matching: find.byWidgetPredicate((widget) => widget is ClipPath && widget.clipper is! ShapeBorderClipper)).first).clipBehavior;
+    // 行自己那层圆角裁剪（走解析式 ClipRRect，避免 ClipPath 触发路径剖分）。
+    Clip clipOf(String label) => tester.widget<ClipRRect>(find.ancestor(of: find.text(label), matching: find.byType(ClipRRect)).first).clipBehavior;
     expect(clipOf('第0'), Clip.antiAlias);
     expect(clipOf('第1'), Clip.none, reason: '中间的行不裁');
     double top(String label) => tester.getTopLeft(find.text(label)).dy;

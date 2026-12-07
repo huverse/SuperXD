@@ -652,6 +652,9 @@ List<List<_LegalRow>> _coalesceLegalTiles(List<_LegalRow> rows) {
 final List<List<_LegalRow>> _termsTiles = _coalesceLegalTiles(_flattenLegalSections(_termsSections));
 final List<List<_LegalRow>> _privacyTiles = _coalesceLegalTiles(_flattenLegalSections(_privacySections));
 
+// 开屏退场后在空闲微切片预展开协议与隐私政策瓦片，避免首次打开法务长文页在滑入首帧同步切分聚合。
+int warmLegalTiles() => _termsTiles.length + _privacyTiles.length;
+
 class LegalPage extends StatelessWidget {
   const LegalPage({super.key, required this.privacy});
   final bool privacy;

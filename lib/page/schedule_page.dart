@@ -543,16 +543,24 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
         final stripHeight = 12 + 44 * scale + 12;
         return Column(children: [
           TweenAnimationBuilder<double>(tween: Tween(end: showRail ? 1 : 0), duration: motion, curve: Curves.easeInOutCubic,
-            child: OverflowBox(alignment: Alignment.topCenter, minHeight: stripHeight, maxHeight: stripHeight, child: IgnorePointer(ignoring: !showRail, child: Padding(padding: const EdgeInsets.symmetric(vertical: 12), child: _monthStrip()))),
+            child: RepaintBoundary(child: OverflowBox(alignment: Alignment.topCenter, minHeight: stripHeight, maxHeight: stripHeight, child: IgnorePointer(ignoring: !showRail, child: Padding(padding: const EdgeInsets.symmetric(vertical: 12), child: _monthStrip())))),
             builder: (context, shown, child) => SizedBox(height: 16 + (stripHeight - 16) * shown,
               child: Align(alignment: Alignment.topCenter, child: ClipRect(child: SizedBox(height: stripHeight * shown, child: child))))),
           Expanded(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: cards)),
         ]);
       }
       return Padding(padding: const EdgeInsets.fromLTRB(16, 16, 16, 0), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        AnimatedContainer(duration: motion, curve: Curves.easeInOutCubic, width: showRail ? railWidth : 0,
-          child: ClipRect(child: OverflowBox(alignment: Alignment.topLeft, minWidth: railWidth, maxWidth: railWidth, child: IgnorePointer(ignoring: !showRail, child: CampusScrollFade(child: _months(scale, constraints.maxHeight, bottom)))))),
-        AnimatedContainer(duration: motion, width: showRail ? 12 : 0),
+        _RailSlot(
+          open: showRail,
+          duration: motion,
+          builder: (context, shown, child) => child == null
+              ? const SizedBox.shrink()
+              : Padding(
+                  padding: EdgeInsets.only(right: 12 * shown),
+                  child: SizedBox(width: railWidth * shown, child: child),
+                ),
+          childBuilder: () => ClipRect(child: OverflowBox(alignment: Alignment.topLeft, minWidth: railWidth, maxWidth: railWidth, child: IgnorePointer(ignoring: !showRail, child: RepaintBoundary(child: CampusScrollFade(child: _months(scale, constraints.maxHeight, bottom)))))),
+        ),
         Expanded(child: cards),
       ]));
     });
@@ -768,4 +776,61 @@ class _StripScrollPosition extends ScrollPositionWithSingleContext {
     controller._follow = null;
     super.jumpTo(value);
   }
+}
+
+// 天视图收着时不构建月份周次栏与额外滚动遮罩，避免首次推入课表页在首帧多排整列月份卡片；展开与收起途中保持挂载并包独立重绘边界。
+class _RailSlot extends StatefulWidget {
+  const _RailSlot({required this.open, required this.duration, required this.builder, required this.childBuilder});
+  final bool open;
+  final Duration duration;
+  final Widget Function(BuildContext context, double shown, Widget? child) builder;
+  final Widget Function() childBuilder;
+
+  @override
+  State<_RailSlot> createState() => _RailSlotState();
+}
+
+class _RailSlotState extends State<_RailSlot> with SingleTickerProviderStateMixin {
+  late final _controller = AnimationController(vsync: this, duration: widget.duration, value: widget.open ? 1 : 0);
+  late final _curve = CurvedAnimation(parent: _controller, curve: Curves.easeInOutCubic);
+
+  late bool _mountedChild = widget.open;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addStatusListener((status) {
+      final shouldMount = !status.isDismissed || widget.open;
+      if (shouldMount != _mountedChild && mounted) setState(() => _mountedChild = shouldMount);
+    });
+  }
+
+  @override
+  void didUpdateWidget(_RailSlot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _controller.duration = widget.duration;
+    if (widget.open) _mountedChild = true;
+    if (widget.open != oldWidget.open) {
+      if (widget.duration == Duration.zero) {
+        _controller.value = widget.open ? 1 : 0;
+        _mountedChild = widget.open;
+      } else {
+        widget.open ? _controller.forward() : _controller.reverse();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _curve.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: _curve,
+    child: _mountedChild ? widget.childBuilder() : null,
+    builder: (context, child) => widget.builder(context, _curve.value, child),
+  );
 }

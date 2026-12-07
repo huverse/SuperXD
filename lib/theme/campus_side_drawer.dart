@@ -214,27 +214,33 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
                   child: ExcludeSemantics(excluding: !closed, child: RepaintBoundary(child: widget.child)),
                 )),
                 if (!closed)
-                  Positioned(left: shown, top: 0, bottom: 0, width: _full, child: IgnorePointer(ignoring: !dimming, child: Semantics(
-                    button: true,
-                    label: '关闭侧栏',
-                    onTap: close,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
+                  Positioned(left: 0, top: 0, bottom: 0, width: _full, child: Transform.translate(
+                    offset: Offset(shown, 0),
+                    child: IgnorePointer(ignoring: !dimming, child: Semantics(
+                      button: true,
+                      label: '关闭侧栏',
                       onTap: close,
-                      child: ColoredBox(color: Colors.black.withValues(alpha: (dark ? .42 : .16) * _open.value)),
-                    ),
-                  ))),
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: close,
+                        child: ColoredBox(color: Colors.black.withValues(alpha: (dark ? .42 : .16) * _open.value)),
+                      ),
+                    )),
+                  )),
                 Positioned.fill(child: Offstage(
                   offstage: closed,
                   child: TickerMode(
                     enabled: !closed,
                     child: ClipRect(clipper: _LeftClip(shown), child: Stack(children: [
-                      Positioned(left: drawerLeft, top: 0, bottom: 0, width: width, child: Semantics(
-                        scopesRoute: true,
-                        namesRoute: true,
-                        explicitChildNodes: true,
-                        label: '侧栏',
-                        child: RepaintBoundary(child: widget.drawer),
+                      Positioned(left: 0, top: 0, bottom: 0, width: width, child: Transform.translate(
+                        offset: Offset(drawerLeft, 0),
+                        child: Semantics(
+                          scopesRoute: true,
+                          namesRoute: true,
+                          explicitChildNodes: true,
+                          label: '侧栏',
+                          child: RepaintBoundary(child: widget.drawer),
+                        ),
                       )),
                     ])),
                   ),

@@ -106,13 +106,24 @@ Future<void> warmCampusGlassPipelines({int? stage}) async {
         colors: [Color(0x66FFFFFF), Color(0x00FFFFFF)],
       ).createShader(bounds);
       final rrect = RRect.fromRectAndRadius(const Rect.fromLTWH(1, 1, 14, 14), const Radius.circular(6));
+      final innerRrect = RRect.fromRectAndRadius(const Rect.fromLTWH(2, 2, 12, 12), const Radius.circular(5));
       final superellipse = RSuperellipse.fromRectAndRadius(const Rect.fromLTWH(1, 1, 14, 14), const Radius.circular(6));
       final recorder = ui.PictureRecorder();
       Canvas(recorder)
         ..drawRRect(rrect, Paint()..color = const Color(0x22FFFFFF))
         ..drawRRect(rrect, Paint()..style = PaintingStyle.stroke..strokeWidth = 1..color = const Color(0x44FFFFFF))
+        ..drawDRRect(rrect, innerRrect, Paint()..color = const Color(0x33FFFFFF))
+        ..drawOval(const Rect.fromLTWH(1, 1, 14, 14), Paint()..color = const Color(0x22FFFFFF))
         ..drawRSuperellipse(superellipse, Paint()..shader = gradient)
         ..drawRSuperellipse(superellipse, Paint()..style = PaintingStyle.stroke..strokeWidth = 1.1..shader = gradient)
+        ..save()
+        ..clipRRect(rrect)
+        ..drawRect(bounds, Paint()..color = const Color(0x18FFFFFF))
+        ..restore()
+        ..save()
+        ..clipPath(Path()..addOval(const Rect.fromLTWH(2, 2, 12, 12)))
+        ..drawRect(bounds, Paint()..color = const Color(0x18FFFFFF))
+        ..restore()
         ..saveLayer(bounds, Paint())
         ..drawRect(bounds, Paint()..color = const Color(0x33FFFFFF))
         ..saveLayer(bounds, Paint()..blendMode = BlendMode.dstIn)

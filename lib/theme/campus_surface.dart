@@ -103,14 +103,14 @@ class CampusCardRow extends StatelessWidget {
   final double inset;
 
   @override
-  Widget build(BuildContext context) => ClipPath(
+  Widget build(BuildContext context) => ClipRRect(
     clipper: _CardSliceClipper(first: first, last: last, radius: radius, inset: inset),
     clipBehavior: first || last ? Clip.antiAlias : Clip.none,
     child: Material(type: MaterialType.transparency, child: child),
   );
 }
 
-class _CardSliceClipper extends CustomClipper<Path> {
+class _CardSliceClipper extends CustomClipper<RRect> {
   const _CardSliceClipper({required this.first, required this.last, required this.radius, required this.inset});
   final bool first;
   final bool last;
@@ -118,8 +118,9 @@ class _CardSliceClipper extends CustomClipper<Path> {
   final double inset;
 
   // 整张卡在这一行的坐标里：首行往上多 inset 是卡顶，尾行往下多 inset 是卡底；不是首尾的那一边伸到圆角够不着的地方。
+  // 直接走硬件解析式 ClipRRectLayer，避免 ClipPath 在首次进页时现场触发模版路径三角剖分与 PSO 编译。
   @override
-  Path getClip(Size size) => Path()..addRRect(RRect.fromLTRBR(0, first ? -inset : -2 * radius, size.width, last ? size.height + inset : size.height + 2 * radius, Radius.circular(radius)));
+  RRect getClip(Size size) => RRect.fromLTRBR(0, first ? -inset : -2 * radius, size.width, last ? size.height + inset : size.height + 2 * radius, Radius.circular(radius));
 
   @override
   bool shouldReclip(_CardSliceClipper oldClipper) => oldClipper.first != first || oldClipper.last != last || oldClipper.radius != radius || oldClipper.inset != inset;

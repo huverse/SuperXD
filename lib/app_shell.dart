@@ -210,12 +210,15 @@ class _SuperXdAppState extends State<SuperXdApp> {
     if (_shortcuts?.pending.value != null) widget.services.moments?.taskLaunch();
   }
 
-  static const _warmTitleSamples = ['视频解析', '管理课程', '历史版本', '下载管理'];
+  static const _warmTitleSamples = ['视频解析', '管理课程', '历史版本', '下载管理', '课表', '游乐场', '学业', '百宝箱', '隐私政策'];
 
   static const _warmRowSamples = [
     '最近解析',
     '清空本学期课程',
     '新增课程',
+    '逻辑推理',
+    '格子谜题',
+    '移动与规划',
   ];
 
   static const _warmControlSamples = [
@@ -232,6 +235,7 @@ class _SuperXdAppState extends State<SuperXdApp> {
     '昨天',
     '第1–16周',
     '周一二三四五六日节',
+    '学期年自由挑战',
   ];
 
   static const _warmIcons = [
@@ -326,6 +330,7 @@ class _SuperXdAppState extends State<SuperXdApp> {
           await precacheCampusMorphIconPair(context, step - 6);
           return true;
         case 10:
+          warmLegalTiles();
           _publishShortcuts();
           return false;
         default:
