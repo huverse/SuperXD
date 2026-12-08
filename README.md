@@ -373,6 +373,9 @@ SuperXD 建立在许多开源项目之上，主要有：
 - 字体 [Maple Mono NF CN](https://github.com/subframe7536/maple-font)、[Noto Serif SC](https://github.com/google/fonts/tree/main/ofl/notoserifsc)、Newsreader
 - [math-curve-loaders](https://github.com/Paidax01/math-curve-loaders)（加载动画，经作者授权）
 
+## 致谢
+感谢 [LINUX DO](https://linux.do) 社区的交流与支持。
+
 全部第三方组件与许可见 [assets/third_party_notices.txt](assets/third_party_notices.txt)，或应用里「我的 › 关于 › 开源许可」。
 
 ## 许可与声明
