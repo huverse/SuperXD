@@ -20,6 +20,8 @@ class _AnimatedBranchesState extends State<AnimatedBranches> with SingleTickerPr
   int? _previous;
   double _direction = 1;
   Animation<double>? _covering;
+  Listenable? _parentSlide;
+  late Listenable _slideMotion = _controller;
   VoidCallback? _releaseInteraction;
   @override
   void initState() {
@@ -37,6 +39,11 @@ class _AnimatedBranchesState extends State<AnimatedBranches> with SingleTickerPr
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final parentSlide = CampusSlideMotion.maybeOf(context);
+    if (parentSlide != _parentSlide) {
+      _parentSlide = parentSlide;
+      _slideMotion = parentSlide == null ? _controller : Listenable.merge([_controller, parentSlide]);
+    }
     final covering = ModalRoute.of(context)?.secondaryAnimation;
     if (covering == _covering) return;
     _covering?.removeStatusListener(_onCoveringStatus);
@@ -81,7 +88,7 @@ class _AnimatedBranchesState extends State<AnimatedBranches> with SingleTickerPr
           child: ExcludeSemantics(excluding: index != widget.index, child: IgnorePointer(ignoring: index != widget.index,
             // 分支页透明、共用背景，进出两页整屏并排平移互不重叠；不淡入淡出，否则页内玻璃转场中取不到背景、结束时突变。
             // 子树外包 RepaintBoundary：滑入滑出每帧只改平移偏移，不在主线程重录两页的绘制指令。
-            child: AnimatedBuilder(animation: index == widget.index || index == _previous ? _curve : const AlwaysStoppedAnimation(1.0), child: RepaintBoundary(child: widget.children[index]), builder: (context, child) => FractionalTranslation(translation: Offset((index == widget.index ? (1 - _curve.value) : -_curve.value) * _direction, 0), child: child)),
+            child: AnimatedBuilder(animation: index == widget.index || index == _previous ? _curve : const AlwaysStoppedAnimation(1.0), child: RepaintBoundary(child: CampusSlideMotion(listenable: _slideMotion, child: widget.children[index])), builder: (context, child) => FractionalTranslation(translation: Offset((index == widget.index ? (1 - _curve.value) : -_curve.value) * _direction, 0), child: child)),
           )),
         )),
     ]),

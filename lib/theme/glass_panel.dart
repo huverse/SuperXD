@@ -367,16 +367,26 @@ class CampusChrome extends InheritedWidget {
 
 // [人工决策-2026-10-03 17:37:24] 顶栏保留整条，静止时透明、与主体同一背景，无底板和分割线；内容滚到栏下时由内容自身渐隐露出真实背景
 // （鸿蒙 GRADIENT_BLUR、iOS 滚动边缘的轻量做法），不额外模糊背景；栏内按钮仍是玻璃胶囊。取代整宽玻璃顶栏（与主体割裂）。
-// 栏内并排的多个光感玻璃按钮经原生 BackdropGroup 共享同一次背景纹理读取。
-class CampusTopBar extends StatelessWidget {
+// 栏内并排的多个光感玻璃按钮经原生 BackdropGroup 共享同一次背景纹理读取：
+// 在 State 内持有稳定 BackdropKey，避免每次父级重建重新分配新 Key 失效 Impeller 背景缓存；
+// 同时不与跨分支的底栏共用键，确保分支平移期间底栏与新页顶栏各自采样最新帧缓冲且只模糊局部窄带。
+class CampusTopBar extends StatefulWidget {
   const CampusTopBar({super.key, required this.child});
   final Widget child;
 
   @override
+  State<CampusTopBar> createState() => _CampusTopBarState();
+}
+
+class _CampusTopBarState extends State<CampusTopBar> {
+  BackdropKey? _ownKey;
+
+  @override
   Widget build(BuildContext context) {
-    final safe = SafeArea(bottom: false, child: child);
-    return CampusChrome(
-      child: campusIos ? safe : BackdropGroup(child: safe),
-    );
+    final safe = SafeArea(bottom: false, child: widget.child);
+    final grouped = campusIos
+        ? safe
+        : BackdropGroup(backdropKey: _ownKey ??= BackdropKey(), child: safe);
+    return CampusChrome(child: grouped);
   }
 }

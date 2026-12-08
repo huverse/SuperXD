@@ -31,13 +31,15 @@ const _lookFollow = Duration(milliseconds: 160);
 // overlays 是正在显示的弹窗、弹层层数，大于 0 时云雾停在原处：弹窗的全屏模糊压在流动的云雾上时，每一帧都要重算整屏模糊
 // （模拟器上弹窗静止时每帧栅格约 80ms），停下后弹窗不动就不出帧；关掉后从原处接着流动，不跳。
 class CampusAtmosphere extends StatefulWidget {
-  const CampusAtmosphere({super.key, required this.child, this.phase, this.wallpaper, this.overlays, this.resumeGrace = Duration.zero});
+  const CampusAtmosphere({super.key, required this.child, this.phase, this.wallpaper, this.overlays, this.resumeGrace = Duration.zero, this.overlay});
   final Widget child;
   final double? phase;
   final CampusWallpaper? wallpaper;
   final ValueListenable<int>? overlays;
   // 从后台/熄屏切回前台时的静持保护窗：窗内保留缓存贴图、暂缓启动 20Hz toImageSync，避免撞上首帧恢复与用户首次点按。
   final Duration resumeGrace;
+  // 可选顶层自卸载轻节点（如后台恢复首 320ms 的 1×1 交换链唤醒点），复用现有 Stack 不在 MaterialApp 外再多包一层根栈。
+  final Widget? overlay;
   static const defaultResumeGrace = Duration(milliseconds: 650);
   // 没人操作满这么久云雾就停在原处（[人工决策] 见 _ticking 上方 11-17 那条）。
   static const idleAfter = Duration(seconds: 8);
@@ -262,19 +264,57 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
   }
 
   @override
-  Widget build(BuildContext context) => Stack(
-    fit: StackFit.expand,
-    children: [
-      Positioned.fill(child: _layer(context)),
-      CampusBackdrop(
-        layer: _layer,
-        child: NotificationListener<ScrollNotification>(
-          onNotification: _onScroll,
-          child: widget.child,
+  Widget build(BuildContext context) {
+    final highContrast = MediaQuery.highContrastOf(context);
+    final staticPhase = widget.phase != null ||
+        highContrast ||
+        MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context) ||
+        WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.reduceMotion;
+    final fogActive = !highContrast && _shown == null;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Positioned.fill(child: _layer(context)),
+        CampusFogBackdrop(
+          cache: _fogCache,
+          repaint: staticPhase ? null : _controller,
+          active: fogActive,
+          child: CampusBackdrop(
+            layer: _layer,
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _onScroll,
+              child: widget.child,
+            ),
+          ),
         ),
-      ),
-    ],
-  );
+        ?widget.overlay,
+      ],
+    );
+  }
+}
+
+// 向下共享当前云雾离屏缓存与节拍：CampusScrollFade 在云雾背景下直接用 24dp 窄带按屏幕坐标绘制同源云雾面纱，
+// 数学上与整屏 BlendMode.dstIn 逐像素等价，消除全屏 14MB ShaderMaskLayer 离屏渲染目标开销；壁纸/高对比度时自动退回 ShaderMaskLayer。
+class CampusFogBackdrop extends InheritedWidget {
+  const CampusFogBackdrop({
+    super.key,
+    required this.cache,
+    required this.repaint,
+    required this.active,
+    required super.child,
+  });
+
+  final AtmosphereCache cache;
+  final Listenable? repaint;
+  final bool active;
+
+  static CampusFogBackdrop? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<CampusFogBackdrop>();
+
+  @override
+  bool updateShouldNotify(CampusFogBackdrop oldWidget) =>
+      cache != oldWidget.cache || repaint != oldWidget.repaint || active != oldWidget.active;
 }
 
 // 向下提供与背景同相位的一份副本，只在两处临时用：入场遮罩叠在内容之上（内容淡入改为盖在上面的背景淡出，
@@ -544,6 +584,10 @@ class AtmosphereCache {
   static const maxSide = 480.0;
   ui.Image? _image;
   Object? _key;
+  double _scale = 1.0;
+
+  ui.Image? get image => _image;
+  double get scale => _scale;
 
   @visibleForTesting
   ui.Image? get debugImage => _image;
@@ -557,6 +601,7 @@ class AtmosphereCache {
       final picture = recorder.endRecording();
       _image?.dispose();
       _image = picture.toImageSync(math.max(1, (size.width * scale).ceil()), math.max(1, (size.height * scale).ceil()));
+      _scale = scale;
       picture.dispose();
       _key = key;
     }

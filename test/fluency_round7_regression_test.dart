@@ -36,7 +36,7 @@ import 'page_fixture_support.dart';
 
 void main() {
   testWidgets(
-    '60Hz 上报的高刷容器下 CampusFirstFrameVsync 仍拦截约 22ms 首帧超预算卡顿，且侧栏弹簧受首帧保护不硬跳',
+    '60Hz 上报的高刷容器下 CampusFirstFrameVsync 不误扣 22ms 常规抖动，仅拦截 ≥28ms 首帧卡顿，且侧栏弹簧受保护不硬跳',
     (tester) async {
       tester.view.display.refreshRate = 60;
       addTearDown(tester.view.display.resetRefreshRate);
@@ -62,15 +62,15 @@ void main() {
 
       unawaited(controller.forward());
       await tester.pump();
-      // 模拟 DroiTong 上报 60Hz、实际 90Hz 跨 2 帧（22.2ms）卡顿：首步应扣回单帧步进，而非吃掉 22ms 起步段。
+      // 模拟真实多帧冷构建卡顿（34ms）：首步应扣回单帧步进，而非吃掉 34ms 起步段。
       await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 22)),
+        () => Future<void>.delayed(const Duration(milliseconds: 34)),
       );
-      await tester.pump(const Duration(milliseconds: 22));
+      await tester.pump(const Duration(milliseconds: 34));
       expect(
         controller.value,
-        lessThan(15 / 360),
-        reason: '上报 60Hz 的容器上 22ms 首帧卡顿也应被压缩回单帧步进',
+        lessThan(16 / 360),
+        reason: '上报 60Hz 的容器上 ≥28ms 真实首帧卡顿应被压缩回单帧步进',
       );
       controller.dispose();
 

@@ -135,6 +135,90 @@ class CampusGlassCircleButton extends StatelessWidget {
   ));
 }
 
+// 内容区按钮的零静息控制器壳：首次挂载且未交互时不创建任何 AnimationController / Ticker / Transform，
+// 仅在按下、选中或禁用状态变化时按需懒建单控制器同步驱动缩放到 97% 与底色/描边过渡，归位即旁路 Transform。
+class _CampusButtonBox extends StatefulWidget {
+  const _CampusButtonBox({
+    required this.scale,
+    required this.decoration,
+    required this.duration,
+    required this.child,
+  });
+
+  final double scale;
+  final ShapeDecoration decoration;
+  final Duration duration;
+  final Widget child;
+
+  @override
+  State<_CampusButtonBox> createState() => _CampusButtonBoxState();
+}
+
+class _CampusButtonBoxState extends State<_CampusButtonBox> with SingleTickerProviderStateMixin {
+  AnimationController? _controller;
+  double _fromScale = 1;
+  late double _toScale = widget.scale;
+  late ShapeDecoration _fromDecoration = widget.decoration;
+  late ShapeDecoration _toDecoration = widget.decoration;
+
+  double get _currentScale {
+    final controller = _controller;
+    if (controller == null || !controller.isAnimating) return _toScale;
+    final t = Curves.easeOutCubic.transform(controller.value);
+    return _fromScale + (_toScale - _fromScale) * t;
+  }
+
+  ShapeDecoration get _currentDecoration {
+    final controller = _controller;
+    if (controller == null || !controller.isAnimating) return _toDecoration;
+    final t = Curves.easeOutCubic.transform(controller.value);
+    return ShapeDecoration.lerp(_fromDecoration, _toDecoration, t) ?? _toDecoration;
+  }
+
+  @override
+  void didUpdateWidget(_CampusButtonBox oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final changed = oldWidget.scale != widget.scale || oldWidget.decoration != widget.decoration;
+    if (!changed) return;
+    if (widget.duration == Duration.zero) {
+      _controller?.stop();
+      _fromScale = _toScale = widget.scale;
+      _fromDecoration = _toDecoration = widget.decoration;
+      return;
+    }
+    _fromScale = _currentScale;
+    _toScale = widget.scale;
+    _fromDecoration = _currentDecoration;
+    _toDecoration = widget.decoration;
+    final controller = _controller ??= AnimationController(vsync: this, duration: widget.duration);
+    controller
+      ..duration = widget.duration
+      ..forward(from: 0);
+  }
+
+  @override
+  void dispose() {
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  Widget _paint(double scale, ShapeDecoration decoration, Widget child) {
+    final box = DecoratedBox(decoration: decoration, child: child);
+    return (scale - 1.0).abs() < .001 ? box : Transform.scale(scale: scale, child: box);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = _controller;
+    if (controller == null) return _paint(_toScale, _toDecoration, widget.child);
+    return AnimatedBuilder(
+      animation: controller,
+      child: widget.child,
+      builder: (context, child) => _paint(_currentScale, _currentDecoration, child!),
+    );
+  }
+}
+
 // 内容区的强调按钮：accent 实底胶囊；按下加深一档并轻缩到 97%（同色调胶囊），禁用时底色变淡、形态不变。减少动画时不缩放。
 class CampusProminentSurface extends StatelessWidget {
   const CampusProminentSurface({super.key, required this.states, required this.color, required this.child});
@@ -148,18 +232,14 @@ class CampusProminentSurface extends StatelessWidget {
     final disabled = states.contains(WidgetState.disabled);
     final pressed = states.contains(WidgetState.pressed) && !disabled;
     final duration = MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 120);
-    return AnimatedScale(
+    return _CampusButtonBox(
       scale: pressed && duration > Duration.zero ? .97 : 1,
       duration: duration,
-      curve: Curves.easeOutCubic,
-      child: AnimatedContainer(
-        duration: duration,
-        decoration: ShapeDecoration(
-          color: campusProminentFill(color, pressed: pressed, disabled: disabled),
-          shape: StadiumBorder(side: states.contains(WidgetState.focused) ? BorderSide(color: palette.onSurface, width: 2) : BorderSide.none),
-        ),
-        child: child,
+      decoration: ShapeDecoration(
+        color: campusProminentFill(color, pressed: pressed, disabled: disabled),
+        shape: StadiumBorder(side: states.contains(WidgetState.focused) ? BorderSide(color: palette.onSurface, width: 2) : BorderSide.none),
       ),
+      child: child,
     );
   }
 }
@@ -188,25 +268,21 @@ class CampusTonalSurface extends StatelessWidget {
         ? palette.onSurface.withValues(alpha: dark ? (pressed ? .18 : .10) : (pressed ? .13 : .07))
         : palette.primary.withValues(alpha: dark ? (pressed ? .22 : .14) : (pressed ? .14 : .08));
     final duration = MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 120);
-    return AnimatedScale(
+    return _CampusButtonBox(
       scale: pressed && duration > Duration.zero ? .97 : 1,
       duration: duration,
-      curve: Curves.easeOutCubic,
-      child: AnimatedContainer(
-        duration: duration,
-        decoration: ShapeDecoration(
-          color: fill,
-          shape: StadiumBorder(
-            side: focused
-                ? BorderSide(color: palette.primary, width: 2)
-                : selected && !disabled
-                // 选中的细边画在外沿、不占内边距：占了的话选中那一下胶囊宽高各多 2，同一行的其他标签跟着挪（选中着色见 CampusPalette.selectedFill）。
-                ? palette.selectedEdge()
-                : BorderSide.none,
-          ),
+      decoration: ShapeDecoration(
+        color: fill,
+        shape: StadiumBorder(
+          side: focused
+              ? BorderSide(color: palette.primary, width: 2)
+              : selected && !disabled
+              // 选中的细边画在外沿、不占内边距：占了的话选中那一下胶囊宽高各多 2，同一行的其他标签跟着挪（选中着色见 CampusPalette.selectedFill）。
+              ? palette.selectedEdge()
+              : BorderSide.none,
         ),
-        child: child,
       ),
+      child: child,
     );
   }
 }

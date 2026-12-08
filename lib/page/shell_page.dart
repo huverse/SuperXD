@@ -57,6 +57,8 @@ class ShellPage extends StatelessWidget {
         if (!didPop) navigationShell.goBranch(0);
       },
       // 底栏是提示条的锚点（theme 的 CampusToastAnchor）：提示条停在底栏上方，不挡住它。
+      // 顶栏按钮与悬浮底栏分处分支内外、纵距横跨整屏且模糊半径不同：顶栏由 CampusTopBar 自行持有稳定 BackdropKey，
+      // 避免跨 AnimatedBranches 共享同一键导致底栏采样到切栏前旧帧缓冲或迫使引擎扩窗全屏模糊。
       child: _drawer(Scaffold(
         backgroundColor: Colors.transparent,
         body: Stack(
@@ -305,9 +307,9 @@ class _DragNavigationBarState extends State<DragNavigationBar>
   );
   // 果冻弹性三轴物理控制器：按压充盈（_jellyPress）与二维边缘阻尼牵引（_pullX、_pullY），静息归零时完全旁路矩阵层。
   static final _jellyPressSpring = SpringDescription.withDampingRatio(mass: 1, stiffness: 1150, ratio: .95);
-  static final _jellyReleaseSpring = SpringDescription.withDampingRatio(mass: 1, stiffness: 310, ratio: .48);
-  static final _jellyPullReleaseSpring = SpringDescription.withDampingRatio(mass: 1, stiffness: 360, ratio: .54);
-  static const _jellyTolerance = Tolerance(distance: .02, velocity: .30);
+  static final _jellyReleaseSpring = SpringDescription.withDampingRatio(mass: 1, stiffness: 440, ratio: .56);
+  static final _jellyPullReleaseSpring = SpringDescription.withDampingRatio(mass: 1, stiffness: 420, ratio: .58);
+  static const _jellyTolerance = Tolerance(distance: .025, velocity: .35);
   late final _jellyPress = AnimationController.unbounded(vsync: this);
   late final _pullX = AnimationController.unbounded(vsync: this);
   late final _pullY = AnimationController.unbounded(vsync: this);
@@ -666,7 +668,7 @@ class _DragNavigationBarState extends State<DragNavigationBar>
     // 只取跟手拖动时的真实指速做跑道速度拉伸：普通点按松手后不再沿 360ms 切栏平移全程非均匀缩放 BackdropFilter，
     // 避免整屏分支并排滑入期间每帧重算底栏高斯核与外投影。
     final vel = _velocity.value.clamp(-10.0, 10.0);
-    if (p.abs() < .001 && px.abs() < .001 && py.abs() < .001 && vel.abs() < .01) {
+    if (p.abs() < .004 && px.abs() < .004 && py.abs() < .004 && vel.abs() < .01) {
       return CampusBarJellyMetrics.identity;
     }
     final speed = (vel.abs() / 8.5).clamp(0.0, 1.0);

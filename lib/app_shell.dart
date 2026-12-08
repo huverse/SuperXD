@@ -693,44 +693,22 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
   }
   @override
   Widget build(BuildContext context) {
-    return Stack(
-      fit: StackFit.expand,
-      textDirection: TextDirection.ltr,
-      children: [
-        ListenableBuilder(
-          listenable: widget.session,
-          // [人工决策-2026-09-24 20:40:27] 账号切换成功才替换页面上下文；旧账号路由和内存状态不能带入新账号。
-          builder: (context, child) => _AccountApp(
-            key: ValueKey(widget.session.generation),
-            session: widget.session,
-            services: widget.services,
-            toolbox: _toolbox,
-            playground: _playground,
-            shortcuts: _shortcuts,
-            splashGone: widget.splashGone,
-            backgroundPhase: widget.backgroundPhase,
-            onNavigator: (getter) => _navigatorContext = getter,
-          ),
-        ),
-        ValueListenableBuilder<bool>(
-          valueListenable: _primingSurface,
-          builder: (context, priming, _) => priming
-              ? Positioned(
-                  left: 0,
-                  top: 0,
-                  width: 1,
-                  height: 1,
-                  child: IgnorePointer(
-                    child: ExcludeSemantics(
-                      child: RepaintBoundary(
-                        child: CustomPaint(painter: _ResumeSurfacePrimePainter(_surfacePrimer)),
-                      ),
-                    ),
-                  ),
-                )
-              : const SizedBox.shrink(),
-        ),
-      ],
+    return ListenableBuilder(
+      listenable: widget.session,
+      // [人工决策-2026-09-24 20:40:27] 账号切换成功才替换页面上下文；旧账号路由和内存状态不能带入新账号。
+      builder: (context, child) => _AccountApp(
+        key: ValueKey(widget.session.generation),
+        session: widget.session,
+        services: widget.services,
+        toolbox: _toolbox,
+        playground: _playground,
+        shortcuts: _shortcuts,
+        splashGone: widget.splashGone,
+        backgroundPhase: widget.backgroundPhase,
+        primingSurface: _primingSurface,
+        surfacePrimer: _surfacePrimer,
+        onNavigator: (getter) => _navigatorContext = getter,
+      ),
     );
   }
 }
@@ -766,7 +744,7 @@ class _MomentObserver extends NavigatorObserver {
 }
 
 class _AccountApp extends StatefulWidget {
-  const _AccountApp({super.key, required this.session, required this.services, required this.toolbox, required this.playground, this.shortcuts, this.splashGone, this.backgroundPhase, this.onNavigator});
+  const _AccountApp({super.key, required this.session, required this.services, required this.toolbox, required this.playground, this.shortcuts, this.splashGone, this.backgroundPhase, required this.primingSurface, required this.surfacePrimer, this.onNavigator});
   final AppSession session;
   final AppServices services;
   final ToolboxRuntime toolbox;
@@ -774,6 +752,8 @@ class _AccountApp extends StatefulWidget {
   final AppShortcuts? shortcuts;
   final ValueListenable<bool>? splashGone;
   final double? backgroundPhase;
+  final ValueListenable<bool> primingSurface;
+  final Animation<double> surfacePrimer;
   final ValueChanged<BuildContext? Function()>? onNavigator;
 
   @override
@@ -1052,7 +1032,24 @@ class _AccountAppState extends State<_AccountApp> {
         child: NoteAttachmentScope(builders: _noteAttachments, child: DisplayScope(settings: _display, child: TextSizeComfort(builder: (context, comfortable) => CampusTextScale(
         textSize: _display.textSize,
         followLimit: comfortable,
-        child: AnnotatedRegion<SystemUiOverlayStyle>(value: campusSystemOverlay(CampusPalette.of(context)), child: NativeAppearanceSync(child: CampusStatusBarScroll(child: CampusGlassScope.wrap(mode: CampusGlassMode.values.byName(_display.glassMode), capped: campusGlassCapped.value, child: CampusMotion(child: CampusAtmosphere(phase: widget.backgroundPhase, wallpaper: _wallpaper(), overlays: campusOverlayDepth, resumeGrace: CampusAtmosphere.defaultResumeGrace, child: CampusEntryFade(child: LiveClock(child: switch ((widget.services.developer, widget.services.logs)) {
+        child: AnnotatedRegion<SystemUiOverlayStyle>(value: campusSystemOverlay(CampusPalette.of(context)), child: NativeAppearanceSync(child: CampusStatusBarScroll(child: CampusGlassScope.wrap(mode: CampusGlassMode.values.byName(_display.glassMode), capped: campusGlassCapped.value, child: CampusMotion(child: CampusAtmosphere(phase: widget.backgroundPhase, wallpaper: _wallpaper(), overlays: campusOverlayDepth, resumeGrace: CampusAtmosphere.defaultResumeGrace, overlay: ValueListenableBuilder<bool>(
+          valueListenable: widget.primingSurface,
+          builder: (context, priming, _) => priming
+              ? Positioned(
+                  left: 0,
+                  top: 0,
+                  width: 1,
+                  height: 1,
+                  child: IgnorePointer(
+                    child: ExcludeSemantics(
+                      child: RepaintBoundary(
+                        child: CustomPaint(painter: _ResumeSurfacePrimePainter(widget.surfacePrimer)),
+                      ),
+                    ),
+                  ),
+                )
+              : const SizedBox.shrink(),
+        ), child: CampusEntryFade(child: LiveClock(child: switch ((widget.services.developer, widget.services.logs)) {
         // 开发者模式下浮在所有页面上的开发者工具按钮（见 page/developer_page.dart 的 DeveloperOverlay）；字号状态记录见 app_diagnostics.dart 的 TextSizeWatch。
         (final developer?, final logs?) => TextSizeWatch(developer: developer, logs: logs, display: _display, child: DeveloperOverlay(developer: developer, logs: logs, navigator: _router.routerDelegate.navigatorKey, location: () => _router.routerDelegate.currentConfiguration.uri.path, child: _plugins(child!))),
         _ => _plugins(child!),

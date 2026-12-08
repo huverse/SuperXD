@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/page/animated_branches.dart';
@@ -549,6 +551,64 @@ void main() {
     expect(tester.getTopLeft(find.text('旧页面')).dx, closeTo(expectedOldLeft, 1.0));
     await tester.pumpAndSettle();
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('GoRouter 与 CampusPageRoute 推入第 0 帧：旧页留在原位零空白闪屏，第 1 帧连续起步不跳变', (tester) async {
+    final capture = GlobalKey();
+    final router = GoRouter(
+      routes: [
+        GoRoute(
+          path: '/',
+          pageBuilder: (context, state) => campusPage(
+            key: state.pageKey,
+            child: const ColoredBox(color: Color(0xFF00AA00), child: SizedBox.expand(key: ValueKey('home-page'), child: Text('首页'))),
+          ),
+        ),
+        GoRoute(
+          path: '/next',
+          pageBuilder: (context, state) => campusPage(
+            key: state.pageKey,
+            child: const ColoredBox(color: Color(0xFF0000FF), child: SizedBox.expand(key: ValueKey('next-page'), child: Text('次页'))),
+          ),
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+    await tester.pumpWidget(RepaintBoundary(
+      key: capture,
+      child: MaterialApp.router(
+        debugShowCheckedModeBanner: false,
+        theme: campusTheme(),
+        routerConfig: router,
+        builder: (context, child) => ColoredBox(color: const Color(0xFFFFFFFF), child: child!),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final width = tester.getSize(find.byType(MaterialApp)).width;
+    final height = tester.getSize(find.byType(MaterialApp)).height;
+
+    unawaited(router.push('/next'));
+    await tester.pump();
+    // 第 0 帧（新路由尚在 offstage 预构建阶段）：旧页必须稳停在 0，绝不得被错读成 leave=1.0 瞬移出屏造成整屏闪白。
+    expect(tester.getTopLeft(find.byKey(const ValueKey('home-page'))).dx, closeTo(0, .5), reason: 'GoRouter 推入第 0 帧旧页不得瞬移出屏');
+    final frame0Color = await _samplePixel(tester, capture, (width / 2).round(), (height / 2).round());
+    expect(frame0Color, const Color(0xFF00AA00), reason: 'GoRouter 推入第 0 帧屏幕中央不得闪出空白背景');
+
+    await tester.pump(const Duration(milliseconds: 16));
+    final dx1 = tester.getTopLeft(find.byKey(const ValueKey('home-page'))).dx;
+    expect(dx1, inInclusiveRange(-width * .25, 0), reason: '第 1 帧应从 0 平滑起步，不大幅跳变');
+    await tester.pumpAndSettle();
+
+    // 同一契约也覆盖命令式 CampusPageRoute 推入第 0 帧。
+    final nav = Navigator.of(tester.element(find.byKey(const ValueKey('next-page'))));
+    nav.push(CampusPageRoute<void>(
+      builder: (_) => const ColoredBox(color: Color(0xFFFF0000), child: SizedBox.expand(key: ValueKey('third-page'), child: Text('三页'))),
+    ));
+    await tester.pump();
+    expect(tester.getTopLeft(find.byKey(const ValueKey('next-page'))).dx, closeTo(0, .5), reason: 'CampusPageRoute 推入第 0 帧旧页不得瞬移出屏');
+    final impFrame0 = await _samplePixel(tester, capture, (width / 2).round(), (height / 2).round());
+    expect(impFrame0, const Color(0xFF0000FF), reason: 'CampusPageRoute 推入第 0 帧屏幕中央不得闪出空白背景');
+    await tester.pumpAndSettle();
+  });
 }
 
 class _DeferredConsentProbePage extends StatefulWidget {

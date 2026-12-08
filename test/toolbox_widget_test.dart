@@ -311,7 +311,7 @@ void main() {
       find.descendant(
         of: find.ancestor(
           of: find.text('合成历史甲'),
-          matching: find.byType(ListTile),
+          matching: find.byType(ParseHistoryTile),
         ),
         matching: find.byTooltip('删除此条'),
       ),

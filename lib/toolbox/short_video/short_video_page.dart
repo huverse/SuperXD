@@ -568,6 +568,7 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
                           inset: 4,
                           sliver: SliverList.builder(
                             addAutomaticKeepAlives: false,
+                            addRepaintBoundaries: false,
                             itemCount: _recent.length,
                             itemBuilder: (context, index) {
                               final row = _recent[index];

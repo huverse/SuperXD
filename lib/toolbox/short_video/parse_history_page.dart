@@ -5,6 +5,7 @@ import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/short_video/parse_source.dart';
 import 'package:superxd/toolbox/short_video/short_video_store.dart';
@@ -29,19 +30,44 @@ class ParseHistoryTile extends StatelessWidget {
     final title = row['title'] as String;
     final gallery = row['kind'] == 'gallery';
     final providerId = row['provider_id'] as String;
-    return ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16),
-      leading: CampusIcon(gallery ? CampusIcons.images : CampusIcons.video),
-      title: Text(
-        title.isEmpty ? '作品链接' : title,
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-      ),
-      subtitle: DotSeparatedText(
-        '${gallery ? '图集' : '视频'} · ${providers[providerId]?.source.name ?? providerId} · ${formatCampusRelative(DateTime.fromMillisecondsSinceEpoch(row['created_at'] as int, isUtc: true).toIso8601String())}',
-      ),
-      trailing: trailing ?? const CampusIcon(CampusIcons.next),
+    final palette = CampusPalette.of(context);
+    final textTheme = Theme.of(context).textTheme;
+    final subtitleText =
+        '${gallery ? '图集' : '视频'} · ${providers[providerId]?.source.name ?? providerId} · ${formatCampusRelative(DateTime.fromMillisecondsSinceEpoch(row['created_at'] as int, isUtc: true).toIso8601String())}';
+    // 直接用轻量化 Row/Column 替代重型 ListTile：避免 RenderListTile 对 Wrap/DotSeparatedText 触发多遍干排版，
+    // 视频解析页 5 条最近历史可省去 ~100 个中间元素节点并保持相同间距、字号与 ≥56dp 触区。
+    return InkWell(
       onTap: onTap,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 56),
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(16, 10, trailing == null ? 16 : 8, 10),
+          child: Row(
+            children: [
+              CampusIcon(gallery ? CampusIcons.images : CampusIcons.video, color: palette.onSurfaceVariant),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title.isEmpty ? '作品链接' : title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: textTheme.bodyLarge,
+                    ),
+                    const SizedBox(height: 2),
+                    DotSeparatedText(subtitleText, style: textTheme.bodyMedium),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              trailing ?? CampusIcon(CampusIcons.next, color: palette.onSurfaceVariant),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

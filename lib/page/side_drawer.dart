@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -48,11 +49,14 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
   final _pull = ValueNotifier<double>(0);
   // 列表往上滚了多远（左上角签名换成 Newsreader 的进度跟着它）。
   final _scroll = ValueNotifier<double>(0);
-  final _settled = ValueNotifier<bool>(true);
-  final _drawerSettled = ValueNotifier<bool>(true);
-  // 推入子页面期间立即摘掉渐进模糊、停住连笔签名重绘，并冻结 _go 触发的最近列表重排，避免滑入首帧与侧栏重建、双通道模糊着色器及路径提取抢预算。
-  final _covered = ValueNotifier<bool>(false);
-  final _launching = ValueNotifier<bool>(false);
+  // 仅由叶节点 CampusFogScroll 订阅渐进模糊开关，避免侧栏开合落定或点开入口瞬间重建整棵 CustomScrollView 与 9 个列表行。
+  final _homeBlur = ValueNotifier<bool>(false);
+  final _resultsBlur = ValueNotifier<bool>(false);
+  bool _settled = true;
+  bool _drawerSettled = true;
+  bool _covered = false;
+  bool _launching = false;
+  bool _navDirty = false;
   final _query = TextEditingController();
   final _focus = FocusNode();
   late final _ink = AnimationController(vsync: this, duration: const Duration(milliseconds: 1800), value: _signatureWritten ? 1 : 0);
@@ -65,13 +69,43 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
   @override
   void initState() {
     super.initState();
+    widget.nav.addListener(_onNavChanged);
     // 解锁、灰度变了，看得见的入口跟着变。
     for (final changes in widget.catalog.changes) {
       _changes.add(changes.listen((_) {
         _snapshot = null;
-        setState(() {});
+        if (mounted) setState(() {});
       }));
     }
+  }
+
+  @override
+  void didUpdateWidget(SideDrawerPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.nav != widget.nav) {
+      oldWidget.nav.removeListener(_onNavChanged);
+      widget.nav.addListener(_onNavChanged);
+      _snapshot = null;
+    }
+  }
+
+  // 侧栏合拢（Offstage）或被二级页推入覆盖期间忽略最近列表变更通知，仅打脏标记，避免每次 GoRouter.push 重建不可见的侧栏整棵树。
+  void _onNavChanged() {
+    final open = _drawer?.isOpen ?? false;
+    if (!open || _launching || _covered) {
+      _navDirty = true;
+      return;
+    }
+    _navDirty = false;
+    _snapshot = null;
+    if (mounted) setState(() {});
+  }
+
+  void _syncBlur() {
+    final searching = _drawer?.expanded.value ?? false;
+    final allow = _settled && _drawerSettled && !_launching && !_covered;
+    _homeBlur.value = !searching && allow;
+    _resultsBlur.value = searching && allow;
   }
 
   @override
@@ -81,29 +115,41 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     if (covering != _covering) {
       _covering?.removeStatusListener(_coveringStatus);
       _covering = covering?..addStatusListener(_coveringStatus);
-      _covered.value = covering != null && !covering.isDismissed;
+      _covered = covering != null && !covering.isDismissed;
     }
     final drawer = CampusSideDrawer.maybeOf(context);
-    if (drawer == _drawer) return;
+    if (drawer == _drawer) {
+      _syncBlur();
+      return;
+    }
     _detach();
     _drawer = drawer
       ?..progress.addListener(_progressed)
       ..progress.addStatusListener(_progressStatus)
       ..expanded.addListener(_searchChanged)
       ..expansion.addStatusListener(_expansionStatus);
-    _drawerSettled.value = drawer == null || drawer.progress.isCompleted || drawer.progress.isDismissed;
+    _drawerSettled = drawer == null || drawer.progress.isCompleted || drawer.progress.isDismissed;
+    _syncBlur();
   }
 
   void _coveringStatus(AnimationStatus status) {
-    if (status.isCompleted || status.isDismissed) _launching.value = false;
+    final wasFrozen = _launching || _covered;
+    if (status.isCompleted || status.isDismissed) _launching = false;
     final covered = !status.isDismissed;
-    _covered.value = covered;
+    _covered = covered;
+    _syncBlur();
     if (covered && _ink.isAnimating) {
       _ink.stop();
     } else if (status.isCompleted && _signatureWritten && _ink.value < 1) {
       _ink.value = 1;
     } else if (!covered && (_drawer?.isOpen ?? false) && _signatureWritten && _ink.value < 1 && mounted && !MediaQuery.disableAnimationsOf(context)) {
       _ink.forward();
+    }
+    // 路由覆盖结束且之前冻结或脏化过最近列表时，回到静息态再刷新最新顺序。
+    if ((wasFrozen || _navDirty) && !(_launching || _covered) && (_drawer?.isOpen ?? false) && mounted) {
+      _navDirty = false;
+      _snapshot = null;
+      setState(() {});
     }
   }
 
@@ -115,6 +161,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
 
   @override
   void dispose() {
+    widget.nav.removeListener(_onNavChanged);
     _covering?.removeStatusListener(_coveringStatus);
     _detach();
     for (final subscription in _changes) {
@@ -122,10 +169,8 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     }
     _pull.dispose();
     _scroll.dispose();
-    _settled.dispose();
-    _drawerSettled.dispose();
-    _covered.dispose();
-    _launching.dispose();
+    _homeBlur.dispose();
+    _resultsBlur.dispose();
     _query.dispose();
     _focus.dispose();
     _ink.dispose();
@@ -138,6 +183,10 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     if (progress == 0) {
       _resetPull();
       if (_signatureWritten && _ink.value < 1) _ink.value = 1;
+    } else if (_navDirty && !(_launching || _covered) && mounted) {
+      _navDirty = false;
+      _snapshot = null;
+      setState(() {});
     }
     _write(progress);
   }
@@ -149,12 +198,19 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     MediaQuery.disableAnimationsOf(context) ? _ink.value = 1 : _ink.forward(from: 0);
   }
 
-  void _progressStatus(AnimationStatus status) => _drawerSettled.value = status.isCompleted || status.isDismissed;
+  void _progressStatus(AnimationStatus status) {
+    _drawerSettled = status.isCompleted || status.isDismissed;
+    _syncBlur();
+  }
 
-  void _expansionStatus(AnimationStatus status) => _settled.value = status.isCompleted || status.isDismissed;
+  void _expansionStatus(AnimationStatus status) {
+    _settled = status.isCompleted || status.isDismissed;
+    _syncBlur();
+  }
 
   // 进搜索弹键盘：输入框这一帧才建出来，等它建好下一帧再要焦点（对着还没接上的节点要焦点，接上后不会打开输入法，模拟器上试过）。
   void _searchChanged() {
+    _syncBlur();
     if (_drawer?.expanded.value ?? false) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && (_drawer?.expanded.value ?? false)) _focus.requestFocus();
@@ -201,7 +257,8 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
 
   void _go(QuickEntry entry) {
     _focus.unfocus();
-    _launching.value = true;
+    _launching = true;
+    _syncBlur();
     if (_ink.isAnimating) _ink.stop();
     widget.nav.visit(entry.id);
     _drawer?.dismissWhenCovered();
@@ -210,10 +267,12 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       if (_covering == null || _covering!.isDismissed) {
-        _launching.value = false;
+        _launching = false;
+        _syncBlur();
         if ((_drawer?.isOpen ?? false) && _signatureWritten && _ink.value < 1 && !MediaQuery.disableAnimationsOf(context)) {
           _ink.forward();
         }
+        setState(() {});
       }
     });
   }
@@ -226,10 +285,10 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     return Material(
       type: MaterialType.transparency,
       child: ListenableBuilder(
-        listenable: Listenable.merge([widget.nav, drawer.expanded, _settled, _drawerSettled, _covered, _launching]),
+        listenable: drawer.expanded,
         builder: (context, _) {
           final searching = drawer.expanded.value;
-          final frozen = _launching.value || _covered.value;
+          final frozen = _launching || _covered;
           final data = frozen && _snapshot != null
               ? _snapshot!
               : (_snapshot = () {
@@ -244,9 +303,8 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
                     searchRecent: [for (final id in widget.nav.prefs.recent) ?byId[id]],
                   );
                 }());
-          final allowBlur = _settled.value && _drawerSettled.value && !frozen;
-          final home = RepaintBoundary(child: _home(data.pinned, data.recent, blur: !searching && allowBlur));
-          final results = RepaintBoundary(child: _Results(entries: data.entries, recent: data.searchRecent, query: _query, onOpen: _go, blur: searching && allowBlur));
+          final home = RepaintBoundary(child: _home(data.pinned, data.recent));
+          final results = RepaintBoundary(child: _Results(entries: data.entries, recent: data.searchRecent, query: _query, onOpen: _go, blurListenable: _resultsBlur));
           return AnimatedBuilder(
             animation: drawer.expansion,
             builder: (context, _) {
@@ -280,12 +338,16 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     );
   }
 
-  Widget _home(List<QuickEntry> pinned, List<QuickEntry> recent, {required bool blur}) {
+  Widget _home(List<QuickEntry> pinned, List<QuickEntry> recent) {
     final padding = MediaQuery.paddingOf(context);
-    return CampusFogScroll(
-      header: const SizedBox.shrink(),
-      headerHeight: _headerHeight,
-      blur: blur,
+    return ValueListenableBuilder<bool>(
+      valueListenable: _homeBlur,
+      builder: (context, blur, child) => CampusFogScroll(
+        header: const SizedBox.shrink(),
+        headerHeight: _headerHeight,
+        blur: blur,
+        child: child!,
+      ),
       child: Listener(
         onPointerUp: (_) => _released(),
         onPointerCancel: (_) => _armed = false,
@@ -438,35 +500,56 @@ class _EntryRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
-    return ListTile(
+    return InkWell(
       onTap: onTap,
-      visualDensity: const VisualDensity(vertical: -2),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 20),
-      minLeadingWidth: 20,
-      horizontalTitleGap: 14,
-      leading: CampusIcon(icon, size: 20, color: palette.onSurfaceVariant),
-      title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: CampusFontSize.body, color: palette.onSurface)),
-      trailing: trailing == null ? null : Text(trailing!, style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.onSurfaceVariant)),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 48),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+          child: Row(
+            children: [
+              CampusIcon(icon, size: 20, color: palette.onSurfaceVariant),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: CampusFontSize.body, color: palette.onSurface),
+                ),
+              ),
+              if (trailing != null) ...[
+                const SizedBox(width: 12),
+                Text(trailing!, style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.onSurfaceVariant)),
+              ],
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
 
 // 搜索：空查询列最近使用与全部（按分组），有字时按名字与别名排（名字开头的最前）、每行写分组；搜不到写一行。
 class _Results extends StatelessWidget {
-  const _Results({required this.entries, required this.recent, required this.query, required this.onOpen, required this.blur});
+  const _Results({required this.entries, required this.recent, required this.query, required this.onOpen, required this.blurListenable});
   final List<QuickEntry> entries;
   final List<QuickEntry> recent;
   final TextEditingController query;
   final ValueChanged<QuickEntry> onOpen;
-  final bool blur;
+  final ValueListenable<bool> blurListenable;
 
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
-    return CampusFogScroll(
-      header: const SizedBox.shrink(),
-      headerHeight: _headerHeight,
-      blur: blur,
+    return ValueListenableBuilder<bool>(
+      valueListenable: blurListenable,
+      builder: (context, blur, child) => CampusFogScroll(
+        header: const SizedBox.shrink(),
+        headerHeight: _headerHeight,
+        blur: blur,
+        child: child!,
+      ),
       child: ListenableBuilder(
         listenable: query,
         builder: (context, _) {

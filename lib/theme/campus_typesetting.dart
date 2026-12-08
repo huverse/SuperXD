@@ -5,12 +5,25 @@ import 'package:flutter/rendering.dart';
 
 const _textMeasureCacheLimit = 256;
 final _singleLineMeasureCache = <Object, (double, double)>{};
+final _balancedWidthCache = <Object, (double, bool)>{};
 bool _listeningSystemFonts = false;
+
+@visibleForTesting
+int debugBalancedTextBinarySolves = 0;
+
+@visibleForTesting
+void debugResetBalancedTextCache() {
+  debugBalancedTextBinarySolves = 0;
+  _balancedWidthCache.clear();
+}
 
 void _ensureFontInvalidation() {
   if (_listeningSystemFonts) return;
   _listeningSystemFonts = true;
-  PaintingBinding.instance.systemFonts.addListener(_singleLineMeasureCache.clear);
+  PaintingBinding.instance.systemFonts.addListener(() {
+    _singleLineMeasureCache.clear();
+    _balancedWidthCache.clear();
+  });
 }
 
 (double, double) _measureSingleLine(BuildContext context, String text, {TextStyle? style, TextScaler? textScaler}) {
@@ -95,32 +108,59 @@ class BalancedText extends StatelessWidget {
   final bool expandWhenWrapped;
 
   @override
-  Widget build(BuildContext context) => _Balanced(
-    centered: textAlign == TextAlign.center,
-    expand: expandWhenWrapped,
-    lineHeight: campusTextHeight(context, '字', style: style),
-    child: Text(text, style: style, textAlign: textAlign),
-  );
+  Widget build(BuildContext context) {
+    _ensureFontInvalidation();
+    final defaults = DefaultTextStyle.of(context);
+    var effective = defaults.style.merge(style);
+    if (MediaQuery.boldTextOf(context)) effective = effective.merge(const TextStyle(fontWeight: FontWeight.bold));
+    final direction = Directionality.of(context);
+    final locale = Localizations.maybeLocaleOf(context);
+    final scaler = MediaQuery.textScalerOf(context);
+    final cacheBase = (
+      text,
+      effective,
+      direction,
+      locale,
+      scaler.scale(effective.fontSize ?? 14),
+      scaler.scale(100),
+      defaults.textHeightBehavior,
+    );
+    return _Balanced(
+      centered: textAlign == TextAlign.center,
+      expand: expandWhenWrapped,
+      lineHeight: campusTextHeight(context, '字', style: style),
+      cacheBase: cacheBase,
+      child: Text(text, style: style, textAlign: textAlign),
+    );
+  }
 }
 
 class _Balanced extends SingleChildRenderObjectWidget {
-  const _Balanced({required this.centered, required this.expand, required this.lineHeight, required super.child});
+  const _Balanced({
+    required this.centered,
+    required this.expand,
+    required this.lineHeight,
+    required this.cacheBase,
+    required super.child,
+  });
   final bool centered;
   final bool expand;
   final double lineHeight;
+  final Object cacheBase;
 
   @override
-  RenderObject createRenderObject(BuildContext context) => _RenderBalanced(centered, expand, lineHeight);
+  RenderObject createRenderObject(BuildContext context) => _RenderBalanced(centered, expand, lineHeight, cacheBase);
 
   @override
   void updateRenderObject(BuildContext context, _RenderBalanced renderObject) => renderObject
     ..centered = centered
     ..expand = expand
-    ..lineHeight = lineHeight;
+    ..lineHeight = lineHeight
+    ..cacheBase = cacheBase;
 }
 
 class _RenderBalanced extends RenderShiftedBox {
-  _RenderBalanced(this._centered, this._expand, this._lineHeight) : super(null);
+  _RenderBalanced(this._centered, this._expand, this._lineHeight, this._cacheBase) : super(null);
   bool _centered;
   set centered(bool value) {
     if (value == _centered) return;
@@ -142,6 +182,13 @@ class _RenderBalanced extends RenderShiftedBox {
     markNeedsLayout();
   }
 
+  Object _cacheBase;
+  set cacheBase(Object value) {
+    if (value == _cacheBase) return;
+    _cacheBase = value;
+    markNeedsLayout();
+  }
+
   double? _cachedMaxWidth;
   double? _cachedBalancedWidth;
   bool _cachedWrapped = false;
@@ -158,22 +205,32 @@ class _RenderBalanced extends RenderShiftedBox {
   Size _sizeFor(Size childSize, BoxConstraints constraints, {required bool wrapped}) =>
       constraints.constrain(_expand && wrapped && constraints.maxWidth.isFinite ? Size(constraints.maxWidth, childSize.height) : childSize);
 
-  // 单行快路径（占课程卡与说明行 95%+）：先直接按最大宽排一次；高度低于 1.45 倍缓存单行高时直接结束，
-  // 零 getMaxIntrinsicWidth / getDryLayout 二次塑形；只有确实折成 2–4 行才做二分均衡。
+  // 单行快路径（占课程卡与说明行 95%+）+ 全局有界 LRU 缓存：同文本同宽二次进页直接 O(1) 命中，零重复二分 dryLayout。
   double _solveBalancedWidth(RenderBox child, double maxWidth, double naturalHeight) {
     if (_lineHeight > 0 && naturalHeight < _lineHeight * 1.45) {
       _cachedMaxWidth = maxWidth;
       _cachedWrapped = false;
       return _cachedBalancedWidth = maxWidth;
     }
-    final line = child.getDryLayout(const BoxConstraints()).height;
-    _cachedWrapped = line > 0 && naturalHeight >= line * 1.45;
-    if (!_cachedWrapped || naturalHeight < line * 1.5 || naturalHeight > line * 4.5) {
+    final cacheKey = (_cacheBase, (maxWidth * 2).round());
+    final cached = _balancedWidthCache.remove(cacheKey);
+    if (cached != null) {
+      _balancedWidthCache[cacheKey] = cached;
       _cachedMaxWidth = maxWidth;
+      _cachedWrapped = cached.$2;
+      return _cachedBalancedWidth = cached.$1;
+    }
+    final line = child.getDryLayout(const BoxConstraints()).height;
+    final wrapped = line > 0 && naturalHeight >= line * 1.45;
+    _cachedWrapped = wrapped;
+    if (!wrapped || naturalHeight < line * 1.5 || naturalHeight > line * 4.5) {
+      _cachedMaxWidth = maxWidth;
+      _putBalancedCache(cacheKey, (maxWidth, wrapped));
       return _cachedBalancedWidth = maxWidth;
     }
+    debugBalancedTextBinarySolves++;
     var low = maxWidth * line / naturalHeight / 2, high = maxWidth;
-    for (var step = 0; step < 10 && high - low > .5; step++) {
+    for (var step = 0; step < 7 && high - low > 1.5; step++) {
       final middle = (low + high) / 2;
       if (child.getDryLayout(BoxConstraints(maxWidth: middle)).height <= naturalHeight + .5) {
         high = middle;
@@ -181,8 +238,17 @@ class _RenderBalanced extends RenderShiftedBox {
         low = middle;
       }
     }
+    final solved = high.ceilToDouble();
     _cachedMaxWidth = maxWidth;
-    return _cachedBalancedWidth = high.ceilToDouble();
+    _putBalancedCache(cacheKey, (solved, wrapped));
+    return _cachedBalancedWidth = solved;
+  }
+
+  static void _putBalancedCache(Object key, (double, bool) value) {
+    if (_balancedWidthCache.length >= _textMeasureCacheLimit) {
+      _balancedWidthCache.remove(_balancedWidthCache.keys.first);
+    }
+    _balancedWidthCache[key] = value;
   }
 
   @override

@@ -53,13 +53,12 @@ class _FirstFrameClock {
   Duration _skipped = Duration.zero;
   bool _firstStep = false;
   static const _fallbackFrame = Duration(milliseconds: 12);
-  static const _fallbackFirstSlow = Duration(milliseconds: 19);
-  static const _fallbackSlow = Duration(milliseconds: 22);
-  static const _guardWindow = Duration(milliseconds: 180);
+  static const _fallbackFirstSlow = Duration(milliseconds: 28);
+  static const _fallbackSlow = Duration(milliseconds: 34);
+  static const _guardWindow = Duration(milliseconds: 64);
 
-  // 按当前屏幕真实刷新率（90Hz 约 11.1ms、120Hz 约 8.3ms）计算单帧周期与卡顿阈值：
-  // 此前写死 24ms 时，90Hz 单次跨帧（22.2ms）与 120Hz 跨帧（16.7ms）都低于阈值而漏扣，冷启动首帧构建或栅格稍慢就会吃掉弹簧起步段；
-  // 上报 60Hz 的容器（如鸿蒙卓易通实际 90Hz 合成但 display.refreshRate 报 60Hz）首步收紧到 19ms（高于正常 60Hz 的 16.7ms、拦截 90Hz 跨两帧 22.2ms），
+  // 按当前屏幕真实刷新率（90Hz 约 11.1ms、120Hz 约 8.3ms）计算单帧周期与真卡顿阈值：
+  // 只拦截前 64ms 内真实多帧构建/着色的重度卡顿（60Hz 容器 ≥28ms、高刷屏 ≥1.95 帧周期），避免误扣常规 16.7ms/22.2ms 帧造成滑行中段停顿抽帧；
   // 假时钟组件测试的 wallGap≈0ms 仍不误扣。
   static (Duration frame, Duration firstSlow, Duration slow) _budgets() {
     final rate = WidgetsBinding.instance.platformDispatcher.views.firstOrNull?.display.refreshRate ?? 0;
@@ -69,8 +68,8 @@ class _FirstFrameClock {
       final frame = Duration(microseconds: frameUs);
       return (
         frame,
-        Duration(microseconds: (frameUs * 1.45).round()),
-        Duration(microseconds: (frameUs * 1.72).round()),
+        Duration(microseconds: (frameUs * 1.95).round()),
+        Duration(microseconds: (frameUs * 2.35).round()),
       );
     }
     return (_fallbackFrame, _fallbackFirstSlow, _fallbackSlow);
@@ -113,6 +112,19 @@ class _FirstFrameClock {
 // 页面推入返回、底栏切页、侧栏拖拉或跟手滑动正在进行时的计数：背景云雾在这期间暂停每 50ms 的离屏贴图合成（[人工决策-2026-12-05 14:02:06]），
 // 把主线程与 GPU 帧预算全部让给前景交互，停稳后从当前相位无感续走。
 final campusInteractionActive = _InteractionDepth();
+
+// 向下透传祖先水平平移动画源（页面推入/返回、底栏切栏、侧栏推开）：供 CampusScrollFade 的窄带云雾面纱在横移期间实时对齐屏幕坐标，
+// 仅重绘边缘 24dp 窄带，不触发页面组件树重建或子内容 RepaintBoundary 重绘。
+class CampusSlideMotion extends InheritedWidget {
+  const CampusSlideMotion({super.key, required this.listenable, required super.child});
+  final Listenable listenable;
+
+  static Listenable? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<CampusSlideMotion>()?.listenable;
+
+  @override
+  bool updateShouldNotify(CampusSlideMotion oldWidget) => listenable != oldWidget.listenable;
+}
 
 class _InteractionDepth extends ValueNotifier<bool> {
   _InteractionDepth() : super(false);

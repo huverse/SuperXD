@@ -62,19 +62,22 @@ class _PreviousTransitionTracker extends ChangeNotifier {
   final List<_CampusCoverRoute<dynamic>> _above = [];
 
   bool get hasRoutes => _above.isNotEmpty;
+  bool get hasMultipleRoutes => _above.length > 1;
 
   void attach(_CampusCoverRoute<dynamic> route) {
     if (_above.contains(route)) return;
     _above.add(route);
-    route.animation?.addListener(_notify);
-    route.animation?.addStatusListener(_notifyStatus);
-    notifyListeners();
+    final driver = route._progressDriver;
+    driver?.addListener(_notify);
+    driver?.addStatusListener(_notifyStatus);
+    if (_above.length > 1) notifyListeners();
   }
 
   void detach(_CampusCoverRoute<dynamic> route) {
     if (!_above.remove(route)) return;
-    route.animation?.removeListener(_notify);
-    route.animation?.removeStatusListener(_notifyStatus);
+    final driver = route._progressDriver;
+    driver?.removeListener(_notify);
+    driver?.removeStatusListener(_notifyStatus);
     notifyListeners();
   }
 
@@ -111,8 +114,14 @@ mixin _CampusCoverRoute<T> on PageRoute<T> {
   PageRoute<dynamic>? _trackedPrevious;
   CampusRouteCurve? _routeProgress;
 
+  // 直接读取路由自身控制器而非 ModalRoute._animationProxy：
+  // Flutter 在新路由第 0 帧 offstage 预构建期间会把 _animationProxy 临时绑定到 kAlwaysCompleteAnimation（1.0），
+  // 若直接读 route.animation 会把未出屏的新路由误算成 leave=1.0，把当前旧页整屏推到 -W 外造成一帧空白闪屏。
+  Animation<double>? get _progressDriver => _campusController ?? animation;
+
   double _effectiveProgress({required bool following}) {
-    final raw = animation;
+    if (offstage) return 0.0;
+    final raw = _progressDriver;
     if (raw == null) return 0.0;
     if (following) return raw.value.clamp(0.0, 1.0);
     return (_routeProgress ??= CampusRouteCurve(
@@ -276,8 +285,13 @@ class _CampusPageSlideState extends State<_CampusPageSlide> {
   late CampusRouteCurve _enter = _curved(widget.animation);
   late CampusRouteCurve _leave = _curved(widget.secondaryAnimation);
   _PreviousTransitionTracker? _tracker;
+  late Listenable _slideMotion;
   VoidCallback? _releaseInteraction;
   bool _haltedOnExit = false;
+
+  void _rebuildSlideMotion() {
+    _slideMotion = Listenable.merge([widget.animation, widget.secondaryAnimation, _tracker]);
+  }
 
   static CampusRouteCurve _curved(Animation<double> parent) =>
       CampusRouteCurve(parent: parent, curve: campusSpringCurve, reverseCurve: campusSpringCurve.flipped);
@@ -302,6 +316,7 @@ class _CampusPageSlideState extends State<_CampusPageSlide> {
   void initState() {
     super.initState();
     if (widget.route != null) _tracker = _PreviousTransitionTracker._ensure(widget.route!);
+    _rebuildSlideMotion();
     widget.animation.addStatusListener(_syncInteraction);
     widget.secondaryAnimation.addStatusListener(_syncInteraction);
     _syncInteraction();
@@ -310,21 +325,26 @@ class _CampusPageSlideState extends State<_CampusPageSlide> {
   @override
   void didUpdateWidget(_CampusPageSlide oldWidget) {
     super.didUpdateWidget(oldWidget);
+    var motionChanged = false;
     if (oldWidget.route != widget.route) {
       _tracker = widget.route == null ? null : _PreviousTransitionTracker._ensure(widget.route!);
+      motionChanged = true;
     }
     if (oldWidget.animation != widget.animation) {
       oldWidget.animation.removeStatusListener(_syncInteraction);
       widget.animation.addStatusListener(_syncInteraction);
       _enter.dispose();
       _enter = _curved(widget.animation);
+      motionChanged = true;
     }
     if (oldWidget.secondaryAnimation != widget.secondaryAnimation) {
       oldWidget.secondaryAnimation.removeStatusListener(_syncInteraction);
       widget.secondaryAnimation.addStatusListener(_syncInteraction);
       _leave.dispose();
       _leave = _curved(widget.secondaryAnimation);
+      motionChanged = true;
     }
+    if (motionChanged) _rebuildSlideMotion();
     _syncInteraction();
   }
 
@@ -340,8 +360,10 @@ class _CampusPageSlideState extends State<_CampusPageSlide> {
   }
 
   double _leaveValue(bool following) {
+    // 常规双页推入/返回（_above 仅 1 条路由）直接走 Flutter 原生 secondaryAnimation + CampusRouteCurve，零额外监听、永不与 offstage 代理错相；
+    // 仅在旧页退出尾段立即推入新页（多条上层路由同时在场）时切入 _PreviousTransitionTracker 取 max(p_i) 同步退让。
     final tracker = _tracker;
-    if (tracker != null && tracker.hasRoutes) {
+    if (tracker != null && tracker.hasMultipleRoutes) {
       return tracker.leaveProgress(following: following);
     }
     return following ? widget.secondaryAnimation.value : _leave.value;
@@ -377,18 +399,18 @@ class _CampusPageSlideState extends State<_CampusPageSlide> {
     ]);
     return AnimatedBuilder(
       animation: listenable,
-      child: RepaintBoundary(child: widget.child),
+      child: RepaintBoundary(
+        child: CampusSlideMotion(listenable: _slideMotion, child: widget.child),
+      ),
       builder: (context, child) {
         final enter = _enterValue(following);
         final leave = _leaveValue(following);
-        final moving = widget.animation.isAnimating || widget.secondaryAnimation.isAnimating || enter < 1.0 || leave > 0.0;
         final visibleFraction = _visibleFraction(following, enter);
         return FractionalTranslation(
           translation: Offset(-direction * leave, 0),
           child: FractionalTranslation(
             translation: Offset(direction * (1 - enter), 0),
             child: _RouteViewportClip(
-              active: moving,
               visibleFraction: visibleFraction,
               rtl: rtl,
               child: child!,
@@ -408,42 +430,32 @@ class _CampusPageSlideState extends State<_CampusPageSlide> {
   }
 }
 
-// 转场期间将每个路由严格裁剪在自身视口内（防止页内绘制变换越界污染并排相邻页），并对被新推入页追上的退出尾段旧页精确裁除重叠带；
-// 静息态（active == false 且 visibleFraction >= 1）完全直通绘制、不建任何裁剪图层，且保持组件树深度恒定不重建子树。
+// 仅对快速退进时被新推入页追上的退出尾段旧页精确裁除重叠带（visibleFraction < 1）；
+// 常规双页转场与静息态（visibleFraction >= 1）完全直通绘制、不建任何裁剪图层，且保持组件树深度恒定不重建子树。
 class _RouteViewportClip extends SingleChildRenderObjectWidget {
   const _RouteViewportClip({
-    required this.active,
     required this.visibleFraction,
     required this.rtl,
     required Widget super.child,
   });
 
-  final bool active;
   final double visibleFraction;
   final bool rtl;
 
   @override
-  RenderObject createRenderObject(BuildContext context) => _RenderRouteViewportClip(active, visibleFraction, rtl);
+  RenderObject createRenderObject(BuildContext context) => _RenderRouteViewportClip(visibleFraction, rtl);
 
   @override
   void updateRenderObject(BuildContext context, RenderObject renderObject) {
     final box = renderObject as _RenderRouteViewportClip;
     box
-      ..active = active
       ..visibleFraction = visibleFraction
       ..rtl = rtl;
   }
 }
 
 class _RenderRouteViewportClip extends RenderProxyBox {
-  _RenderRouteViewportClip(this._active, this._visibleFraction, this._rtl);
-
-  bool _active;
-  set active(bool value) {
-    if (_active == value) return;
-    _active = value;
-    markNeedsPaint();
-  }
+  _RenderRouteViewportClip(this._visibleFraction, this._rtl);
 
   double _visibleFraction;
   set visibleFraction(double value) {
@@ -469,7 +481,9 @@ class _RenderRouteViewportClip extends RenderProxyBox {
       _clipLayer.layer = null;
       return;
     }
-    if (!_active && _visibleFraction >= 1.0) {
+    // 仅在被新推入页追上裁除重叠带（visibleFraction < 1，即快速退进三层路由叠层场景）时才压入 ClipRectLayer；
+    // 常规双页推入/返回（visibleFraction >= 1）全程直通绘制，避免转场首尾反复重建/重挂整页裁剪层（侧栏与底栏分支已各自就近裁剪）。
+    if (_visibleFraction >= 1.0) {
       _clipLayer.layer = null;
       context.paintChild(currentChild, offset);
       return;

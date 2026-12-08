@@ -179,7 +179,7 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
                           }
                           return ListView.builder(
                             padding: EdgeInsets.fromLTRB(16, 8, 16, 16 + inset),
-                            addRepaintBoundaries: true,
+                            addRepaintBoundaries: false,
                             addAutomaticKeepAlives: false,
                             scrollCacheExtent: const ScrollCacheExtent.pixels(220),
                             itemCount: builders.length,

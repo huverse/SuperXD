@@ -54,6 +54,8 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   double _full = 0;
   bool _dismissOnCover = false;
   Animation<double>? _covering;
+  Listenable? _parentSlide;
+  late Listenable _childSlideMotion = shift;
   VoidCallback? _releaseInteraction;
 
   Animation<double> get progress => _open;
@@ -86,6 +88,11 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final parentSlide = CampusSlideMotion.maybeOf(context);
+    if (parentSlide != _parentSlide) {
+      _parentSlide = parentSlide;
+      _childSlideMotion = parentSlide == null ? shift : Listenable.merge([shift, parentSlide]);
+    }
     final covering = ModalRoute.of(context)?.secondaryAnimation;
     if (covering == _covering) return;
     _covering?.removeStatusListener(_covered);
@@ -218,7 +225,7 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
                 child: Stack(children: [
                   Positioned.fill(child: Transform.translate(
                     offset: Offset(shown, 0),
-                    child: ExcludeSemantics(excluding: !closed, child: RepaintBoundary(child: widget.child)),
+                    child: ExcludeSemantics(excluding: !closed, child: RepaintBoundary(child: CampusSlideMotion(listenable: _childSlideMotion, child: widget.child))),
                   )),
                   if (!closed)
                     Positioned(left: 0, top: 0, bottom: 0, width: _full, child: Transform.translate(
