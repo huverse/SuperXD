@@ -30,7 +30,20 @@ import 'package:superxd/theme/campus_motion.dart';
 // （云雾贴图、底栏玻璃、页面边缘渐隐）重新合成一遍，Impeller 没有遮挡剔除。要溶解时先放出来画一帧（底栏玻璃的着色器、整页第一次栅格化都落在
 // 仍然不透明的开屏下面），下一帧再开始溶解；溶解按 CampusFirstFrameVsync 计时，放出来那一帧栅格化得慢也不吃掉溶解的开头。
 class PaintingSplash extends StatefulWidget {
-  const PaintingSplash({super.key, required this.painting, required this.image, required this.ready, required this.child, this.shown, this.onGone, this.onReadyToMountChild});
+  const PaintingSplash({
+    super.key,
+    required this.painting,
+    required this.image,
+    required this.ready,
+    required this.child,
+    this.shown,
+    this.onGone,
+    this.onReadyToMountChild,
+    this.startWriteAfter = PaintingSplash.writeDelay,
+    this.minimumDelay = PaintingSplash.minimum,
+    this.settleDelay = PaintingSplash.settle,
+    this.waitForReadyOnTap = false,
+  });
   final Painting painting;
   // 组合根在 runApp 之前就开始解码的同一个图片（见 paintingSplashImage），开屏第一帧多半已经有图。
   final ImageProvider image;
@@ -41,8 +54,14 @@ class PaintingSplash extends StatefulWidget {
   final Future<void>? shown;
   // 溶解完、从树上拿掉之后：打扰时机等它（节日动画、新信不压在开屏下面），见 application/app_moments.dart。
   final VoidCallback? onGone;
-  // 冷启动零等待先出开屏时，手写签名完成（进入 0.3s 静态停顿）或用户轻点跳过时通知外层挂载就绪的主应用，既不阻塞首帧也不抢占 S 笔迹帧预算。
+  // 极少数慢设备上后台初始化晚于起笔时，等 D 最后一帧落屏后的帧后回调再通知外层挂载就绪主应用，避免在 D 落笔同一帧冻屏。
   final VoidCallback? onReadyToMountChild;
+  // 起笔延迟、最短停留与就绪后落定等待：默认沿用既定契约，两阶段预挂启动时可按天空已先在的节奏收紧尾段，减少结尾空等。
+  final Duration startWriteAfter;
+  final Duration minimumDelay;
+  final Duration settleDelay;
+  // 后台初始化尚未完成时用户提前轻点：设为真则保持开屏不透明、待 ready 完成即刻溶解，不露空占位。
+  final bool waitForReadyOnTap;
 
   static const writeDelay = Duration(milliseconds: 100);
   static const writing = Duration(milliseconds: 1600);
@@ -88,7 +107,7 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
   late final _write = AnimationController(vsync: this, duration: PaintingSplash.writing);
   // 极慢的推近（Ken Burns），整段开屏都在动，不停在一帧静止画面上。
   late final _drift = AnimationController(vsync: this, duration: const Duration(seconds: 6));
-  late final _exit = AnimationController(vsync: CampusFirstFrameVsync(this), duration: const Duration(milliseconds: 520));
+  late final _exit = AnimationController(vsync: CampusFirstFrameVsync(this, guardOnstageFrames: 4), duration: const Duration(milliseconds: 380));
   // 两个条件都到了才溶解：满 minimum，且账号恢复后又过了 settle（页面换到今天或登录页的转场走完）。
   final _timers = <Timer>[];
   bool _minimumPassed = false;
@@ -113,7 +132,11 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
   void initState() {
     super.initState();
     _write.addStatusListener((status) {
-      if (status == AnimationStatus.completed) _requestMountChild();
+      if (status != AnimationStatus.completed) return;
+      // 延到本帧末尾（D 100% 落屏之后）再回调，防止慢设备上延迟挂载主应用把最后一笔冻在 98%。
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _requestMountChild();
+      });
     });
     if (_reduced) {
       _entry.value = 1;
@@ -129,10 +152,14 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
       } else {
         _entry.forward();
         _drift.forward();
-        _timers.add(Timer(PaintingSplash.writeDelay, _write.forward));
+        if (widget.startWriteAfter <= Duration.zero) {
+          _write.forward();
+        } else {
+          _timers.add(Timer(widget.startWriteAfter, _write.forward));
+        }
       }
       _timers
-        ..add(Timer(_reduced ? PaintingSplash.reducedMinimum : PaintingSplash.minimum, () {
+        ..add(Timer(_reduced ? PaintingSplash.reducedMinimum : widget.minimumDelay, () {
           _minimumPassed = true;
           if (_settled) _leave();
         }))
@@ -146,10 +173,15 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
         _leave();
         return;
       }
-      _timers.add(Timer(PaintingSplash.settle, () {
+      if (widget.settleDelay <= Duration.zero) {
         _settled = true;
         if (_minimumPassed) _leave();
-      }));
+      } else {
+        _timers.add(Timer(widget.settleDelay, () {
+          _settled = true;
+          if (_minimumPassed) _leave();
+        }));
+      }
     }, onError: (Object error, StackTrace stack) {
       _readyDone = true;
       _pendingLeave = false;
@@ -159,7 +191,7 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
 
   void _onUserTap() {
     _requestMountChild();
-    if (widget.onReadyToMountChild != null && !_readyDone) {
+    if ((widget.waitForReadyOnTap || widget.onReadyToMountChild != null) && !_readyDone) {
       // 启动后半段初始化仍在收尾：先通知挂载，待就绪即刻溶解，避免露出空白占位。
       _pendingLeave = true;
       return;
@@ -275,7 +307,7 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
               ),
               builder: (context, skyBackdrop) {
                 final rise = Curves.easeOutCubic.transform((_entry.value / .78).clamp(0.0, 1.0));
-                final leave = Curves.easeInOutCubic.transform(_exit.value);
+                final leave = Curves.easeOutCubic.transform(_exit.value);
                 final zoom = reduced ? 1.0 : 1 + .05 * (1 - rise) + .035 * _drift.value + .02 * leave;
                 return Opacity(
                   opacity: 1 - leave,

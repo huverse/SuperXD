@@ -162,18 +162,49 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     expect(readyToMountNotified, isFalse, reason: '书写 S 笔迹途中不得提前挂载主应用抢帧');
 
-    // 写完（1600ms 书写）进入 0.3s 静态停顿期时触发 onReadyToMountChild 挂载主应用，随后平滑溶解。
+    // 写完（1600ms 书写）待 D 最后一帧落屏后的帧后回调触发 onReadyToMountChild 挂载主应用，绝不在 D 落笔同一帧冻屏。
     await tester.pump(const Duration(milliseconds: 1250));
     expect(readyToMountNotified, isTrue);
     expect(mountedChild, isTrue);
+    await tester.pump();
     expect(find.text('已就绪应用', skipOffstage: false), findsOneWidget);
 
     // 2.0s + 溶解完，主应用无缝显示。
     await tester.pump(const Duration(milliseconds: 750));
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump(const Duration(milliseconds: 420));
     await tester.pump();
     expect(find.text('已就绪应用'), findsOneWidget);
+  });
+
+  testWidgets('PaintingSplash 预挂快收尾模式：写完仅停 120ms 即起步有感溶解，不再拖长等待 450ms settle', (tester) async {
+    await tester.pumpWidget(
+      PaintingSplash(
+        painting: _splashPainting,
+        image: MemoryImage(_splashPng),
+        ready: Future<void>.value(),
+        shown: Future<void>.value(),
+        startWriteAfter: const Duration(milliseconds: 40),
+        minimumDelay: const Duration(milliseconds: 1760),
+        settleDelay: Duration.zero,
+        child: const MaterialApp(home: Scaffold(body: Text('已预挂主界面'))),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 1700));
+    expect(find.text('已预挂主界面'), findsNothing, reason: '写完前仍覆盖不提前溶解');
+
+    // 写完后仅再停 ~120ms（总 1760ms）即放出一帧并开始 380ms easeOutCubic 溶解。
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.pump();
+    // 起步 100ms 时 easeOutCubic 透明度已明显下降（< 0.45，告别 easeInOutCubic 前 130ms 几乎不动）。
+    await tester.pump(const Duration(milliseconds: 100));
+    final opacity = tester.widget<Opacity>(find.descendant(of: find.byType(PaintingSplash), matching: find.byType(Opacity)).first).opacity;
+    expect(opacity, lessThan(0.55), reason: 'easeOutCubic 溶解前 100ms 必须肉眼清晰可见退场');
+
+    await tester.pump(const Duration(milliseconds: 320));
+    await tester.pump();
+    expect(find.text('已预挂主界面'), findsOneWidget);
   });
 
   testWidgets('PaintingSplash 延迟挂载期间用户提前轻点跳过：不露空占位，待后台初始化就绪立即溶解', (tester) async {

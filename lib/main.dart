@@ -349,8 +349,9 @@ void main() async {
   hooks.afterSettled('PlaygroundWarm', () => playground.ready.then<void>((_) {}));
 }
 
-// 冷启动零等待外壳：阶段 A 取到开屏画作后立即出首帧，阶段 B 并行初始化主应用；
-// 等开屏手写签名写完进入静态停顿期（或用户主动轻点）后再把已就绪的主应用挂到离屏槽位，既缩短白屏又不抢占 S 笔迹帧预算。
+// 冷启动零等待外壳：阶段 A 取到开屏画作后立即出首帧露出天空（大幅压缩纯白屏）；
+// 在天空先在、画作与签名尚未起笔的 ~150–250ms 静默窗内把就绪主应用提前挂进离屏槽位（最长等 420ms 兜底），
+// 随后再同步启动画作浮起与 S–D 一笔手写（全程零构建抢帧），写完仅停 120ms 即以 380ms easeOutCubic 丝滑溶解。
 class _SplashBootstrap extends StatefulWidget {
   const _SplashBootstrap({
     required this.painting,
@@ -368,22 +369,62 @@ class _SplashBootstrap extends StatefulWidget {
 }
 
 class _SplashBootstrapState extends State<_SplashBootstrap> {
+  static const _premountWaitCap = Duration(milliseconds: 420);
   Widget? _app;
+  bool _firstFrameShown = false;
+  bool _animationStarted = false;
   bool _mountAllowed = false;
+  Timer? _startCapTimer;
+  final _shown = Completer<void>();
   final _ready = Completer<void>();
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.waitUntilFirstFrameRasterized.then((_) {
+      if (!mounted) return;
+      _firstFrameShown = true;
+      if (_app != null) {
+        _mountAndStartAnimation();
+      } else {
+        // 正常设备阶段 B 在首帧后 ~150ms 即完成，等它静默预挂好主应用再起笔；超时兜底防止极慢设备滞留空天空。
+        _startCapTimer = Timer(_premountWaitCap, _startAnimation);
+      }
+    });
     widget.appReady.then((app) {
       if (!mounted) return;
       _app = app;
-      if (_mountAllowed) setState(() {});
       if (!_ready.isCompleted) _ready.complete();
+      if (_firstFrameShown && !_animationStarted) {
+        // 首帧天空已上屏且尚未起笔：立即挂载到离屏槽位，待本次离屏构建落完后再起笔，彻底消除 S 与 D 尾段卡顿。
+        _mountAndStartAnimation();
+      } else if (_mountAllowed) {
+        setState(() {});
+      }
     }, onError: (Object error, StackTrace stack) {
       campusLog('[App] action=bootstrap errorType=${error.runtimeType}\n$stack');
       if (!_ready.isCompleted) _ready.completeError(error, stack);
+      _startAnimation();
     });
+  }
+
+  void _mountAndStartAnimation() {
+    if (!mounted) return;
+    _startCapTimer?.cancel();
+    _startCapTimer = null;
+    if (!_mountAllowed) {
+      setState(() => _mountAllowed = true);
+    }
+    if (_animationStarted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _startAnimation());
+  }
+
+  void _startAnimation() {
+    _startCapTimer?.cancel();
+    _startCapTimer = null;
+    if (_animationStarted || !mounted) return;
+    _animationStarted = true;
+    if (!_shown.isCompleted) _shown.complete();
   }
 
   void _onReadyToMountChild() {
@@ -392,12 +433,24 @@ class _SplashBootstrapState extends State<_SplashBootstrap> {
   }
 
   @override
+  void dispose() {
+    _startCapTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) => PaintingSplash(
     painting: widget.painting,
     image: widget.image,
     ready: _ready.future,
+    shown: _shown.future,
     onGone: widget.onGone,
     onReadyToMountChild: _onReadyToMountChild,
+    waitForReadyOnTap: true,
+    // 天空先在期间已预挂主应用，随后 40ms 起笔、1600ms 书写、仅停 120ms 即溶解（会话已在挂载前恢复，无需 450ms settle）。
+    startWriteAfter: const Duration(milliseconds: 40),
+    minimumDelay: const Duration(milliseconds: 1760),
+    settleDelay: Duration.zero,
     child: _mountAllowed && _app != null ? _app! : const SizedBox.shrink(),
   );
 }
