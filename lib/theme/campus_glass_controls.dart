@@ -142,38 +142,41 @@ class CampusSwitchTile extends StatelessWidget {
         return MergeSemantics(
           child: Semantics(
             toggled: value,
-            child: ListTile(
-              contentPadding: contentPadding,
-              leading: leading,
-              title: title,
-              subtitle: subtitle,
-              onTap: () => onChanged(!value),
-              trailing: ExcludeSemantics(
-                // iOS 是 Flutter 的 iOS 样式开关（[人工决策] 见 native_glass.dart）；读屏由整行的 toggled 报。
-                child: campusIos
-                    ? CupertinoSwitch(value: value, onChanged: onChanged, activeTrackColor: palette.accent)
-                    : tier == CampusGlassTier.solid || !ready
-                    ? Switch(value: value, onChanged: onChanged, activeTrackColor: palette.accent, activeThumbColor: Colors.white)
-                    : liquid.GlassSwitch(
-                        value: value,
-                        onChanged: onChanged,
-                        activeColor: palette.accent,
-                        // 浅色下库默认的 iOS 浅灰轨道与白色滑块只有约1.7:1，关闭态看不清；
-                        // 改为按配色压暗的不透明灰，滑块对轨道不低于3:1。深色默认值已足够。
-                        inactiveColor: palette.isDark
-                            ? null
-                            : Color.alphaBlend(
-                                palette.onSurfaceVariant.withValues(alpha: .7),
-                                palette.surface,
-                              ),
-                        // 开关与滑杆滑块仅占极小面积，统一走轻量光学档（minimal），静止时零着色器开销、拖动时干净托起。
-                        quality: liquid.GlassQuality.minimal,
-                        settings: campusGlassSettings(
-                          palette,
-                          CampusGlassRole.control,
-                          CampusGlassTier.minimal,
+            child: Material(
+              type: MaterialType.transparency,
+              child: ListTile(
+                contentPadding: contentPadding,
+                leading: leading,
+                title: title,
+                subtitle: subtitle,
+                onTap: () => onChanged(!value),
+                trailing: ExcludeSemantics(
+                  // iOS 是 Flutter 的 iOS 样式开关（[人工决策] 见 native_glass.dart）；读屏由整行的 toggled 报。
+                  child: campusIos
+                      ? CupertinoSwitch(value: value, onChanged: onChanged, activeTrackColor: palette.accent)
+                      : tier == CampusGlassTier.solid || !ready
+                      ? Switch(value: value, onChanged: onChanged, activeTrackColor: palette.accent, activeThumbColor: Colors.white)
+                      : liquid.GlassSwitch(
+                          value: value,
+                          onChanged: onChanged,
+                          activeColor: palette.accent,
+                          // 浅色下库默认的 iOS 浅灰轨道与白色滑块只有约1.7:1，关闭态看不清；
+                          // 改为按配色压暗的不透明灰，滑块对轨道不低于3:1。深色默认值已足够。
+                          inactiveColor: palette.isDark
+                              ? null
+                              : Color.alphaBlend(
+                                  palette.onSurfaceVariant.withValues(alpha: .7),
+                                  palette.surface,
+                                ),
+                          // 开关与滑杆滑块仅占极小面积，统一走轻量光学档（minimal），静止时零着色器开销、拖动时干净托起。
+                          quality: liquid.GlassQuality.minimal,
+                          settings: campusGlassSettings(
+                            palette,
+                            CampusGlassRole.control,
+                            CampusGlassTier.minimal,
+                          ),
                         ),
-                      ),
+                ),
               ),
             ),
           ),

@@ -1,10 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/semantics.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as path;
@@ -16,6 +16,7 @@ import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_accounts.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_activity_card.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_captcha_dialog.dart';
@@ -2132,6 +2133,91 @@ void main() {
     // 同一张照片重复保存：原生按文件名幂等，直接拿回同一个地址。
     final again = await tester.runAsync(() => controller.faces.saveFaceImage('face/obj:1'));
     expect(again.toString(), uri.toString());
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('切换账号弹层：选中行自带透明 Material，向上滚出视口时着色框不溢出盖住固定标题栏', (tester) async {
+    tester.view.physicalSize = const Size(400, 480);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.runAsync(() async {
+      await fixture.store.grantConsent(chaoxingConsentService, chaoxingConsentVersion);
+      final accounts = (await runtime.service<ChaoxingService>(ChaoxingService.serviceId)).accounts;
+      await accounts.signIn(phoneNumber: '13800138000', password: 'myPassword123');
+      for (var i = 1; i <= 7; i++) {
+        await fake.addUser('1380013800$i', 'myPassword123', name: '测试账号$i');
+        await accounts.signIn(phoneNumber: '1380013800$i', password: 'myPassword123');
+      }
+    });
+    final boundaryKey = GlobalKey();
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundaryKey,
+        child: MaterialApp(theme: campusTheme(), home: ChaoxingPage(runtime: runtime)),
+      ),
+    );
+    await waitUntil(tester, () => find.byTooltip('账号操作').evaluate().isNotEmpty);
+    await tester.tap(find.byTooltip('账号操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('切换账号'));
+    await tester.pumpAndSettle();
+
+    final sheetList = find.descendant(of: find.byType(CampusSheetPanel), matching: find.byType(ListView));
+    expect(sheetList, findsOneWidget);
+    final tiles = find.descendant(of: sheetList, matching: find.byType(ListTile));
+    expect(tiles, findsWidgets);
+    for (final element in tiles.evaluate()) {
+      // 每行 ListTile 在 ListView 内自带透明 Material，InkDecoration 必须画在视口裁剪之内。
+      final innerMaterial = find.ancestor(of: find.byElementPredicate((e) => e == element), matching: find.byWidgetPredicate((w) => w is Material && w.type == MaterialType.transparency));
+      expect(find.descendant(of: sheetList, matching: innerMaterial), findsAtLeastNWidgets(1));
+    }
+
+    // 采样标题栏「切换账号」上方区域的像素，确认当前选中行向上滚到标题栏背后时没有任何 surfaceSelected 蓝色溢出。
+    expect(tester.widget<ListTile>(tiles.first).selected, isTrue);
+    final headerRect = tester.getRect(find.text('切换账号'));
+    final firstTileRect = tester.getRect(tiles.first);
+    final selectedColor = CampusPalette.values.first.surfaceSelected;
+    bool matchesSelected(int r, int g, int b) =>
+        (r - (selectedColor.r * 255).round()).abs() <= 14 &&
+        (g - (selectedColor.g * 255).round()).abs() <= 14 &&
+        (b - (selectedColor.b * 255).round()).abs() <= 14;
+
+    final boundary = boundaryKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    Future<ByteData> capture() async => (await tester.runAsync(() async {
+      final image = await boundary.toImage(pixelRatio: 1);
+      final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      image.dispose();
+      return data!;
+    }))!;
+    final width = boundary.size.width.round();
+    int countSelectedRow(ByteData data, int y, int xStart, int xEnd) {
+      var hits = 0;
+      for (var x = xStart; x < xEnd; x++) {
+        final offset = (y * width + x) * 4;
+        if (matchesSelected(data.getUint8(offset), data.getUint8(offset + 1), data.getUint8(offset + 2))) hits++;
+      }
+      return hits;
+    }
+
+    // 滚动前先确认第一行本身确实绘出了 surfaceSelected 着色框（验证采样器有效，不是空通过）。
+    final beforeBytes = await capture();
+    expect(
+      countSelectedRow(beforeBytes, (firstTileRect.top + 8).round(), (firstTileRect.left + 24).round(), (firstTileRect.right - 24).round()),
+      greaterThan(20),
+      reason: '选中行自身应正常绘出 surfaceSelected 着色框',
+    );
+
+    final listWidget = tester.widget<ListView>(sheetList);
+    expect(listWidget.shrinkWrap, isTrue);
+    await tester.drag(sheetList, const Offset(0, -40));
+    await tester.pumpAndSettle();
+    final scroll = tester.state<ScrollableState>(find.descendant(of: sheetList, matching: find.byType(Scrollable))).position;
+    expect(scroll.pixels, greaterThan(15), reason: '列表已确实向上滚动使选中行进入标题栏背后');
+
+    final afterBytes = await capture();
+    // 在标题栏空白区逐像素检查，修复前整条蓝框会直接穿透视口横穿这里。
+    final bleedPixels = countSelectedRow(afterBytes, (headerRect.top + headerRect.height / 2).round(), (headerRect.left + 120).round(), (headerRect.right - 20).round());
+    expect(bleedPixels, 0, reason: '选中行的 surfaceSelected 蓝色背景不得穿透 ListView 视口盖住固定标题栏');
     await tester.pumpWidget(const SizedBox());
   });
 }

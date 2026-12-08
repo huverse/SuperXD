@@ -45,6 +45,8 @@ final _serviceUuid = UUID.fromString('0000ff12-0000-1000-8000-00805f9b34fb');
 final _writeUuid = UUID.fromString('0000ff01-0000-1000-8000-00805f9b34fb');
 final _notifyUuid = UUID.fromString('0000ff02-0000-1000-8000-00805f9b34fb');
 const _scanTimeout = Duration(seconds: 5);
+// 安卓直连在真机命中仅需 ~440ms；1.5 秒未连上即快速取消并回退扫描，避免设备刚断连重建广播时白等 3 秒。
+const _directConnectTimeout = Duration(milliseconds: 1500);
 const _connectTimeout = Duration(seconds: 6);
 const _connectAttempts = 3;
 const _connectPause = Duration(milliseconds: 1500);
@@ -82,17 +84,41 @@ class PluginZhuliBleLink implements ZhuliBleLink {
 
   // 这个进程里连上过一次（iOS 上不弹框查不了授权，连上过才说明给过）。
   static var _granted = false;
+  // 缓存安卓 API 级别，避免每次预连接与开水都重复经 PlatformChannel 读 DeviceInfo。
+  static int? _androidSdk;
+
+  static Future<int> _sdkInt() async => _androidSdk ??= (await DeviceInfoPlugin().androidInfo).version.sdkInt;
 
   @override
   Future<void> connect({required String bleName, required String bleMac, bool ask = true}) async {
-    if (!ask && !await _quietlyGranted()) throw _ble('还没给蓝牙权限');
-    await _authorize();
+    final watch = Stopwatch()..start();
+    if (!ask) {
+      if (!await _quietlyGranted()) throw _ble('还没给蓝牙权限');
+    } else {
+      await _authorize();
+    }
     final central = _central ??= CentralManager();
     await _poweredOn(central);
-    final (device, seen) = await _find(central, bleName, bleMac);
-    await _connect(central, device, attempts: seen ? _connectAttempts : 1);
+    final Peripheral device;
+    // 安卓已知设备蓝牙地址时优先直连（省去约 1 秒扫描与 200ms 停扫等待），直连未成再退回扫描重连；
+    // iOS 无法按 MAC 构造外设，照旧走扫描。
+    if (Platform.isAndroid && bleMac.isNotEmpty) {
+      final direct = await _tryDirectConnect(central, bleMac, watch);
+      if (direct != null) {
+        device = direct;
+      } else {
+        final (scanned, seen) = await _find(central, bleName, bleMac, allowAddressFallback: false);
+        await _connect(central, scanned, attempts: seen ? _connectAttempts : 1);
+        device = scanned;
+      }
+    } else {
+      final (scanned, seen) = await _find(central, bleName, bleMac);
+      await _connect(central, scanned, attempts: seen ? _connectAttempts : 1);
+      device = scanned;
+    }
     _device = device;
     if (Platform.isAndroid) await _boost();
+    final gattStart = watch.elapsedMilliseconds;
     try {
       final services = await central.discoverGATT(device).timeout(_gattTimeout);
       final service = services.where((service) => service.uuid == _serviceUuid).firstOrNull;
@@ -109,7 +135,7 @@ class PluginZhuliBleLink implements ZhuliBleLink {
       });
       _connected = true;
       _granted = true;
-      campusLog('[Zhuli] action=ble_connected');
+      campusLog('[Zhuli] action=ble_connected total_ms=${watch.elapsedMilliseconds} gatt_ms=${watch.elapsedMilliseconds - gattStart}');
     } on ZhuliException {
       await disconnect();
       rethrow;
@@ -117,6 +143,26 @@ class PluginZhuliBleLink implements ZhuliBleLink {
       campusLog('[Zhuli] action=ble_gatt errorType=${error.runtimeType}\n$stack');
       await disconnect();
       throw _ble('设备通讯失败，再试一次');
+    }
+  }
+
+  Future<Peripheral?> _tryDirectConnect(CentralManager central, String bleMac, Stopwatch watch) async {
+    Peripheral? target;
+    try {
+      target = await central.getPeripheral(bleMac.toUpperCase());
+      await central.connect(target).timeout(_directConnectTimeout);
+      campusLog('[Zhuli] action=ble_connect mode=direct result=ok ms=${watch.elapsedMilliseconds}');
+      return target;
+    } catch (error) {
+      campusLog('[Zhuli] action=ble_connect mode=direct result=failed ms=${watch.elapsedMilliseconds} reason=${error.runtimeType} detail=${error is PlatformException ? error.message : ''}');
+      if (target != null) {
+        try {
+          await central.disconnect(target).timeout(_cancelTimeout);
+        } catch (cancel) {
+          campusLog('[Zhuli] action=ble_cancel reason=${cancel.runtimeType}');
+        }
+      }
+      return null;
     }
   }
 
@@ -134,20 +180,23 @@ class PluginZhuliBleLink implements ZhuliBleLink {
   // 不弹框地看权限给了没有：安卓查状态，iOS 看这个进程里连上过没有。
   Future<bool> _quietlyGranted() async {
     if (!Platform.isAndroid) return _granted;
-    final sdk = (await DeviceInfoPlugin().androidInfo).version.sdkInt;
+    final sdk = await _sdkInt();
     if (sdk >= 31) return await Permission.bluetoothScan.isGranted && await Permission.bluetoothConnect.isGranted;
-    return await Permission.locationWhenInUse.isGranted;
+    return await Permission.locationWhenInUse.isGranted && await Permission.locationWhenInUse.serviceStatus == ServiceStatus.enabled;
   }
 
   Future<void> _authorize() async {
     if (!Platform.isAndroid) return;
-    final sdk = (await DeviceInfoPlugin().androidInfo).version.sdkInt;
+    final sdk = await _sdkInt();
     if (sdk >= 31) {
+      if (await Permission.bluetoothScan.isGranted && await Permission.bluetoothConnect.isGranted) return;
       final results = await [Permission.bluetoothScan, Permission.bluetoothConnect].request();
       if (!results.values.every((status) => status.isGranted)) throw _ble('要允许「附近的设备」才能用蓝牙开水');
       return;
     }
-    if (!(await Permission.locationWhenInUse.request()).isGranted) throw _ble('安卓 11 要允许位置才能扫描蓝牙设备');
+    if (!await Permission.locationWhenInUse.isGranted && !(await Permission.locationWhenInUse.request()).isGranted) {
+      throw _ble('安卓 11 要允许位置才能扫描蓝牙设备');
+    }
     if (await Permission.locationWhenInUse.serviceStatus != ServiceStatus.enabled) throw _ble('安卓 11 要打开定位才能扫描蓝牙设备');
   }
 
@@ -180,7 +229,7 @@ class PluginZhuliBleLink implements ZhuliBleLink {
   // 扫描结果记进日志（要找的广播名与蓝牙地址、扫到几台、看到的 XN 开头的名字，最多 5 个），真机上认不出时据此分清是名字对不上还是根本没扫到。
   // 广播名与地址是设备公开广播的标识，不是个人信息（11-23 真机诊断包里只有扫到的名字、分不出要找的是哪台，补上）。
   // 返回设备与扫没扫到：扫到的连接照原 App 最多 3 次；扫不到的按地址只试 1 次（11-22 真机：扫不到的老设备按地址一次也没连上过，3 次要白等近半分钟）。
-  Future<(Peripheral, bool)> _find(CentralManager central, String bleName, String bleMac) async {
+  Future<(Peripheral, bool)> _find(CentralManager central, String bleName, String bleMac, {bool allowAddressFallback = true}) async {
     final byAddress = Platform.isAndroid && bleMac.isNotEmpty ? UUID.fromAddress(bleMac) : null;
     final found = Completer<Peripheral>();
     final peers = <UUID>{}, names = <String>{};
@@ -198,7 +247,7 @@ class PluginZhuliBleLink implements ZhuliBleLink {
       return (device, true);
     } on TimeoutException {
       campusLog('[Zhuli] action=ble_scan result=not_found target=$bleName mac=$bleMac seen=${peers.length} names=${names.join('|')} byAddress=${byAddress != null}');
-      if (byAddress != null) return (await central.getPeripheral(bleMac), false);
+      if (allowAddressFallback && byAddress != null) return (await central.getPeripheral(bleMac), false);
       throw const ZhuliException(ZhuliFailure.unreachable, '附近没找到这台设备，靠近一点再试');
     } finally {
       await subscription.cancel();

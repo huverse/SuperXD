@@ -100,7 +100,11 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
   Timer? _poll;
   // 预先连好的蓝牙（见 _warmUp）与到点放开它的计时。
   Future<ZhuliBleLink>? _warm;
+  String? _warmName;
+  String? _warmMac;
   Timer? _warmExpiry;
+  Timer? _channelSyncTimer;
+  int? _pendingChannel;
 
   DateTime _now() => (widget.clock ?? DateTime.now)();
 
@@ -113,27 +117,71 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
   @override
   void dispose() {
     _poll?.cancel();
+    _channelSyncTimer?.cancel();
+    _channelSyncTimer = null;
+    final pendingChannel = _pendingChannel;
+    final plan = _plan;
+    _pendingChannel = null;
+    if (pendingChannel != null && plan != null) {
+      unawaited(widget.service.devices.prefer(widget.phone, plan.device.id, pendingChannel).catchError((Object error, StackTrace stack) {
+        campusLog('[Zhuli] action=prefer_channel errorType=${error.runtimeType}\n$stack');
+        return (recent: <ZhuliDeviceEntry>[], favorites: <ZhuliDeviceEntry>[]);
+      }));
+    }
     _dropWarm();
     widget.onClose?.call();
     super.dispose();
   }
 
   // 走蓝牙、能开水时先在后台连上设备（同共享单车、充电宝的做法：点下去只剩命令帧的来回）；没给过蓝牙权限不弹框、不连。
-  // 20 秒没用就断开（不一直占着设备，共用浴室里别人还能连）；点开水时没连上或已经断了照常当场连。
+  // 连上后 20 秒没用就断开（不一直占着设备，共用浴室里别人还能连）；点开水时没连上或已经断了照常当场连。
   void _warmUp() {
     final plan = _plan, device = _device;
-    if (plan == null || device == null || !device.bluetooth || plan.blocked != null || _stage != _Stage.ready || _warm != null) return;
-    final warm = _bath.link(device, ask: false);
-    unawaited(warm.then<void>((_) => campusLog('[Zhuli] action=ble_warm result=ok'), onError: (Object error) => campusLog('[Zhuli] action=ble_warm result=failed reason=${error.runtimeType}')));
+    if (plan == null || device == null || !device.bluetooth || plan.blocked != null || _stage != _Stage.ready) return;
+    if (_warm != null) {
+      if (_warmMac == device.bleMac && _warmName == device.bleName) return;
+      _dropWarm();
+    }
+    _warmUpTarget(bleName: device.bleName, bleMac: device.bleMac);
+  }
+
+  void _warmUpTarget({required String bleName, required String bleMac}) {
+    if (_warm != null || (bleName.isEmpty && bleMac.isEmpty)) return;
+    final warm = _bath.linkTarget(bleName: bleName, bleMac: bleMac, ask: false);
     _warm = warm;
-    _warmExpiry = Timer(const Duration(seconds: 20), _dropWarm);
+    _warmName = bleName;
+    _warmMac = bleMac;
+    unawaited(
+      warm.then<void>(
+        (_) {
+          campusLog('[Zhuli] action=ble_warm result=ok');
+          // 连接完成后再计 20 秒空闲释放，避免连接本身耗时扣掉预连接可用窗口。
+          if (!mounted || !identical(_warm, warm)) return;
+          _warmExpiry?.cancel();
+          _warmExpiry = Timer(const Duration(seconds: 20), _dropWarm);
+        },
+        onError: (Object error) {
+          campusLog('[Zhuli] action=ble_warm result=failed reason=${error.runtimeType}');
+          if (identical(_warm, warm)) {
+            _warm = null;
+            _warmName = null;
+            _warmMac = null;
+            _warmExpiry?.cancel();
+            _warmExpiry = null;
+          }
+        },
+      ),
+    );
   }
 
   // 交出预先连的（开水时用），不再由页面断开。
   Future<ZhuliBleLink>? _takeWarm() {
     final warm = _warm;
     _warm = null;
+    _warmName = null;
+    _warmMac = null;
     _warmExpiry?.cancel();
+    _warmExpiry = null;
     return warm;
   }
 
@@ -149,25 +197,51 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
       _loadError = null;
     });
     try {
+      // 若本机已记着常用/最近设备的蓝牙地址且偏好或仅支持蓝牙，趁查设备 6 个 HTTP 并行期间立刻发起预连接，
+      // 查完若被拦截、正在用水或切回云端则自动释放，命中时可把首开蓝牙等待直接前移约 0.5–1 秒。
+      if (widget.deviceId case final knownId?) {
+        unawaited(
+          widget.service.devices.load(widget.phone).then((lists) {
+            if (!mounted || _stage != _Stage.checking) return;
+            final cached =
+                lists.recent.where((entry) => entry.id == knownId).firstOrNull ??
+                lists.favorites.where((entry) => entry.id == knownId).firstOrNull;
+            if (cached == null) return;
+            final preferBle = cached.channel == 4 || cached.mode == '蓝牙';
+            if (preferBle && ((cached.bleMac?.isNotEmpty ?? false) || (cached.bleName?.isNotEmpty ?? false))) {
+              _warmUpTarget(bleName: cached.bleName ?? '', bleMac: cached.bleMac ?? '');
+            }
+          }).catchError((Object _) {}),
+        );
+      }
       final deviceId = widget.deviceId ?? (await widget.service.run(widget.phone, (session) => widget.service.client.deviceByMac(session, widget.mac!))).id;
       final plan = await _bath.prepare(deviceId);
       final lists = await widget.service.devices.used(widget.phone, ZhuliDeviceEntry.of(plan.device));
-      if (!mounted) return;
+      if (!mounted) {
+        _dropWarm();
+        return;
+      }
       final chosen = lists.recent.where((entry) => entry.id == plan.device.id).firstOrNull?.channel;
+      final resolved = chosen != null && plan.channels.contains(chosen) ? plan.device.using(chosen) : plan.device;
       setState(() {
         _plan = plan;
-        _device = chosen != null && plan.channels.contains(chosen) ? plan.device.using(chosen) : plan.device;
+        _device = resolved;
         _favorite = lists.favorites.any((entry) => entry.id == plan.device.id);
         _stage = _Stage.ready;
       });
       if (plan.running case final running?) {
+        _dropWarm();
         _running(running.orderId, DateTime.tryParse(zhuliMoment(running.createAt) ?? '')?.toLocal() ?? _now());
+      } else if (!resolved.bluetooth || plan.blocked != null) {
+        _dropWarm();
       } else {
         _warmUp();
       }
     } on ZhuliException catch (error) {
+      _dropWarm();
       if (mounted) setState(() => _loadError = error.message);
     } catch (error, stack) {
+      _dropWarm();
       campusLog('[Zhuli] action=bath_prepare errorType=${error.runtimeType}\n$stack');
       if (mounted) setState(() => _loadError = '没读到设备，稍后再试');
     }
@@ -213,13 +287,36 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
   // 11-22 真机上同一台两用设备强制走蓝牙三轮都通，用户要能用蓝牙；没选「默认蓝牙连不上自动改云端」与「只照学校设定不给选」。选了记进本机设备列表，下次默认用它。
   void _choose(int channel) {
     final plan = _plan!;
-    _dropWarm();
+    if (channel == _device?.channel) return;
     setState(() {
       _device = plan.device.using(channel);
       _error = null;
       _mates = const [];
     });
-    _warmUp();
+    _pendingChannel = channel;
+    _channelSyncTimer?.cancel();
+    // 等分段控件 260ms 滑动落定后再发起原生蓝牙断连/预连与写盘，避免切云端/蓝牙瞬间抢占主线程掉帧；
+    // 若用户在动画途中抢先点「开水」，_start 会立即同步落盘并接管连接。
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _applyPendingChannel();
+    } else {
+      _channelSyncTimer = Timer(const Duration(milliseconds: 280), _applyPendingChannel);
+    }
+  }
+
+  void _applyPendingChannel() {
+    _channelSyncTimer?.cancel();
+    _channelSyncTimer = null;
+    final channel = _pendingChannel;
+    final plan = _plan;
+    if (channel == null || plan == null || !mounted) return;
+    _pendingChannel = null;
+    final device = _device;
+    if (device != null && device.bluetooth) {
+      _warmUp();
+    } else {
+      _dropWarm();
+    }
     unawaited(widget.service.devices.prefer(widget.phone, plan.device.id, channel).catchError((Object error, StackTrace stack) {
       campusLog('[Zhuli] action=prefer_channel errorType=${error.runtimeType}\n$stack');
       return (recent: <ZhuliDeviceEntry>[], favorites: <ZhuliDeviceEntry>[]);
@@ -227,12 +324,23 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
   }
 
   Future<void> _start() async {
+    _channelSyncTimer?.cancel();
+    _channelSyncTimer = null;
+    final pendingChannel = _pendingChannel;
+    if (pendingChannel != null && _plan != null) {
+      _pendingChannel = null;
+      unawaited(widget.service.devices.prefer(widget.phone, _plan!.device.id, pendingChannel).catchError((Object error, StackTrace stack) {
+        campusLog('[Zhuli] action=prefer_channel errorType=${error.runtimeType}\n$stack');
+        return (recent: <ZhuliDeviceEntry>[], favorites: <ZhuliDeviceEntry>[]);
+      }));
+    }
     final plan = _plan!, device = _device!;
+    if (!device.bluetooth) _dropWarm();
     if (plan.confirm case final question?) {
       final agreed = await showCampusConfirm(context, title: '开水', message: question, action: '仍要开');
       if (!agreed || !mounted) return;
     }
-    final warm = _takeWarm();
+    final warm = device.bluetooth ? _takeWarm() : null;
     setState(() {
       _stage = _Stage.starting;
       _error = null;
