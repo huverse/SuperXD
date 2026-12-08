@@ -158,10 +158,17 @@ void main() {
     setHostState(() => pressed = false);
     await tester.pump();
     await tester.pumpAndSettle();
+    final settledTransformFinder = find.descendant(of: find.byType(CampusTonalSurface), matching: find.byType(Transform)).first;
+    final settledTransform = tester.widget<Transform>(settledTransformFinder);
     expect(
-      find.descendant(of: find.byType(CampusTonalSurface), matching: find.byType(Transform)),
-      findsNothing,
-      reason: '松手归位后应旁路 Transform 层',
+      settledTransform.transform.isIdentity(),
+      isTrue,
+      reason: '松手归位后 Transform 传单位阵，保持子树身份恒定且由 RenderTransform 自动旁路 TransformLayer',
+    );
+    expect(
+      tester.renderObject<RenderTransform>(settledTransformFinder).debugLayer,
+      isNull,
+      reason: '静息态 RenderTransform 不得推入 TransformLayer',
     );
   });
 

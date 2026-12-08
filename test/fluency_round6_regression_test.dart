@@ -346,14 +346,16 @@ void main() {
       await tester.pump();
       expect(find.byType(SizeTransition), findsNothing, reason: '初次静止渲染零 SizeTransition');
       expect(find.byType(FadeTransition), findsNothing, reason: '初次静止渲染零 FadeTransition');
+      expect(tester.layers.whereType<OpacityLayer>(), isEmpty, reason: '初次静止渲染零 OpacityLayer');
 
-      // 插入一项、删除一项：仅变动项临时挂载过渡层，其余未动项保持裸直出。
+      // 插入一项、删除一项：渲染层按进度裁剪与淡入淡出，且不破坏子树身份。
       rebuild(() => items = ['甲', '丁', '丙']);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 80));
-      expect(find.byType(SizeTransition), findsWidgets);
+      expect(tester.layers.whereType<OpacityLayer>(), isNotEmpty, reason: '增删过渡期渲染层推入 OpacityLayer');
       expect(find.text('列-乙'), findsOneWidget, reason: '删除项在过渡期内收起淡出');
       expect(find.text('列-丁'), findsOneWidget, reason: '新增项在过渡期内展开淡入');
+      expect(tester.getSize(find.ancestor(of: find.text('列-丁'), matching: find.byType(KeyedSubtree)).first).height, inExclusiveRange(0, 40));
 
       await tester.pumpAndSettle();
       expect(find.text('列-乙'), findsNothing);
@@ -361,10 +363,11 @@ void main() {
       expect(find.text('列-丁'), findsOneWidget);
       expect(find.text('片-丁'), findsOneWidget);
       expect(
-        find.byType(SizeTransition),
-        findsNothing,
-        reason: '增删动画落定后立即卸掉裁剪与透明度包装层',
+        tester.layers.whereType<OpacityLayer>(),
+        isEmpty,
+        reason: '增删动画落定后渲染层立即释掉 OpacityLayer',
       );
+      expect(find.byType(SizeTransition), findsNothing);
       expect(find.byType(FadeTransition), findsNothing);
       await tester.pumpWidget(const SizedBox());
     },

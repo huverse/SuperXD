@@ -56,7 +56,6 @@ import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/status_bar_scroll.dart';
 import 'package:superxd/theme/wallpaper_tone.dart';
-import 'package:superxd/toolbox/short_video/short_video_service.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
@@ -172,7 +171,6 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
   VoidCallback? _warmIdleListener;
   VoidCallback? _shortcutIdleListener;
   VoidCallback? _resumeIdleListener;
-  ShortVideoService? _warmedShortVideo;
   DateTime? _pausedAt;
   bool _hadMemoryPressure = false;
   bool _warmStarted = false;
@@ -513,16 +511,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     return samples;
   }
 
-  List<String> _warmShortVideoTitles() {
-    final samples = <String>[];
-    final shortVideo = _warmedShortVideo;
-    if (shortVideo != null) {
-      for (final row in shortVideo.store.recentHistory) {
-        if (row['title'] case final String title when title.isNotEmpty) samples.add(title);
-      }
-    }
-    return samples;
-  }
+  List<String> _warmToolboxSamples() => _toolbox.warmTextSamples().toList(growable: false);
 
   (String?, TextScaler, double) _textMetrics() {
     final navContext = _navigatorContext?.call();
@@ -556,7 +545,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
             devicePixelRatio: dpr,
             fontSize: CampusFontSize.body,
             fontWeight: FontWeight.w400,
-            samples: [..._warmDrawerAndBodySamples, ..._warmShortVideoTitles()],
+            samples: [..._warmDrawerAndBodySamples, ..._warmToolboxSamples()],
             icons: _warmIcons,
           );
           return true;
@@ -591,8 +580,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
           return true;
         case 2:
           if (widget.services.toolbox == null) {
-            await _toolbox.initialize();
-            _warmedShortVideo = await _toolbox.service<ShortVideoService>(ShortVideoService.serviceId);
+            await _toolbox.preparePreloadModules();
           }
           return true;
         case 3:
@@ -620,7 +608,6 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
           return true;
         case 5:
           final (fontFamily, textScaler, dpr) = _textMetrics();
-          final shortVideo = _warmedShortVideo;
           await warmCampusTextSlice(
             fontFamily: fontFamily,
             textScaler: textScaler,
@@ -629,10 +616,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
             fontWeight: FontWeight.w500,
             samples: [
               ..._warmRowSamples,
-              if (shortVideo != null) ...[
-                for (final provider in shortVideo.coordinator.providers.values) provider.source.name,
-                ..._warmShortVideoTitles(),
-              ],
+              ..._warmToolboxSamples(),
             ],
             maxGlyphs: 120,
           );

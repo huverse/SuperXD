@@ -53,23 +53,33 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   double _base = 0;
   double _full = 0;
   bool _dismissOnCover = false;
+  bool _dragging = false;
   Animation<double>? _covering;
   Listenable? _parentSlide;
   late Listenable _childSlideMotion = shift;
   VoidCallback? _releaseInteraction;
+  VoidCallback? _releaseDecorPause;
 
   Animation<double> get progress => _open;
   Animation<double> get expansion => _expand;
   bool get isOpen => _open.value > 0 || _open.isAnimating;
 
   void _syncInteraction() {
-    // 侧栏只要露出来（含完全拉开浏览上下滑动期间），底层全屏云雾就停在当前相位，避免右侧被遮暗的原页面每 50ms 触发玻璃重采样抢占侧栏滚动帧预算。
-    final active = _open.isAnimating || _expand.isAnimating || _open.value > 0;
-    if (active) {
+    // 仅在侧栏正在滑行或手指跟手拖动时持有 campusInteractionActive（让预热与后台任务避让运动峰值）；
+    // 侧栏完全打开静止浏览期间仅持有 campusDecorPaused 暂停底层云雾重绘，不再阻滞开屏后微切片预热或路由等待。
+    final moving = _open.isAnimating || _expand.isAnimating || _dragging;
+    if (moving) {
       _releaseInteraction ??= campusInteractionActive.acquire();
     } else {
       _releaseInteraction?.call();
       _releaseInteraction = null;
+    }
+    final pauseDecor = moving || _open.value > 0;
+    if (pauseDecor) {
+      _releaseDecorPause ??= campusDecorPaused.acquire();
+    } else {
+      _releaseDecorPause?.call();
+      _releaseDecorPause = null;
     }
   }
 
@@ -109,6 +119,8 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   void dispose() {
     _releaseInteraction?.call();
     _releaseInteraction = null;
+    _releaseDecorPause?.call();
+    _releaseDecorPause = null;
     _covering?.removeStatusListener(_covered);
     _open.dispose();
     _expand.dispose();
@@ -159,7 +171,11 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   // 接下来推入的页面完全盖住时合上侧栏（从侧栏打开一个页面，返回时回到原页面）。
   void dismissWhenCovered() => _dismissOnCover = true;
 
-  void _dragStart(DragStartDetails details) => _open.stop();
+  void _dragStart(DragStartDetails details) {
+    _dragging = true;
+    _open.stop();
+    _syncInteraction();
+  }
 
   void _dragUpdate(DragUpdateDetails details) {
     final width = lerpDouble(_base, _full, _expand.value)!;
@@ -167,14 +183,20 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   }
 
   void _dragEnd(DragEndDetails details) {
+    _dragging = false;
     final width = lerpDouble(_base, _full, _expand.value)!;
     final velocity = width > 0 ? (details.primaryVelocity ?? 0) / width : 0.0;
     final target = velocity.abs() > _flingVelocity ? (velocity > 0 ? 1.0 : 0.0) : (_open.value >= .5 ? 1.0 : 0.0);
     _settle(_open, target, velocity);
     if (target == 0 && expanded.value) expand(false);
+    _syncInteraction();
   }
 
-  void _dragCancel() => _settle(_open, _open.value >= .5 ? 1 : 0);
+  void _dragCancel() {
+    _dragging = false;
+    _settle(_open, _open.value >= .5 ? 1 : 0);
+    _syncInteraction();
+  }
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(builder: (context, constraints) {

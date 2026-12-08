@@ -16,7 +16,7 @@ import 'package:superxd/toolbox/toolbox_store.dart';
 // 框架不再替它组装解析器；用户选定「服务化，数据迁独立库」。
 // 短视频的服务：自己组装解析来源（BugPK 新版与 BugPK）、打开自己的库（偏好与解析历史），经框架的下载管理下载、
 // 经框架库记各来源的同意。框架（ToolboxRuntime）不认识这里的任何类型。
-class ShortVideoService implements ToolboxService {
+class ShortVideoService implements ToolboxService, ToolboxWarmable {
   ShortVideoService({required this.coordinator, required this.store, required this.downloads, required this.consents});
   final ParseCoordinator coordinator;
   final ShortVideoStore store;
@@ -65,6 +65,13 @@ class ShortVideoService implements ToolboxService {
   );
 
   List<ToolboxDownload> get downloadTasks => downloads.forTool(serviceId);
+
+  @override
+  Iterable<String> get warmTextSamples => [
+    for (final provider in coordinator.providers.values) provider.source.name,
+    for (final row in store.recentHistory)
+      if (row['title'] case final String title when title.isNotEmpty) title,
+  ];
 
   @override
   Future<void> close() async {

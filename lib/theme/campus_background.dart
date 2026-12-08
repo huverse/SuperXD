@@ -138,7 +138,7 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
     final want = _allowed && _foreground && widget.phase == null && _shown == null && (widget.overlays?.value ?? 0) == 0;
     if (want && !_wanted) _armIdle();
     _wanted = want;
-    final run = want && !_idle && !_resumeHolding && !campusInteractionActive.value && !_scrolling;
+    final run = want && !_idle && !_resumeHolding && !campusInteractionActive.value && !campusDecorPaused.value && !_scrolling;
     if (run == _ticking) return;
     _ticking = run;
     run ? campusDecorTick.addListener(_advance) : campusDecorTick.removeListener(_advance);
@@ -199,6 +199,7 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
     GestureBinding.instance.pointerRouter.addGlobalRoute(_onPointer);
     widget.overlays?.addListener(_updatePlayback);
     campusInteractionActive.addListener(_updatePlayback);
+    campusDecorPaused.addListener(_updatePlayback);
   }
 
   @override
@@ -218,6 +219,7 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
     GestureBinding.instance.pointerRouter.removeGlobalRoute(_onPointer);
     widget.overlays?.removeListener(_updatePlayback);
     campusInteractionActive.removeListener(_updatePlayback);
+    campusDecorPaused.removeListener(_updatePlayback);
     _idleTimer?.cancel();
     _scrollTimer?.cancel();
     _resumeTimer?.cancel();

@@ -342,12 +342,12 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
     return _veilShaderCache[key] = created;
   }
 
-  // 云雾背景窄带面纱快径：直接将子页面画在主帧缓冲（彻底消除 14MB 整屏 ShaderMaskLayer），
-  // 仅在顶部/底部极薄渐隐带内按实时屏幕坐标叠加同源云雾贴图（透明度 1-m(y)）：
-  // 对任意像素 (1-m)B + m(C+(1-a_C)B) == mC + (1-m*a_C)B，与整屏 BlendMode.dstIn 数学逐像素等价，GPU 填充面积缩减 33–65 倍。
-  void _paintFogVeilStrips(PaintingContext context, Offset offset, ui.Image fogImage, double fogScale) {
+  // 云雾背景窄带面纱快径：仅当祖先变换为纯二维平移（不含缩放/旋转/斜切/透视）时启用，
+  // 直接将子页面画在主帧缓冲（彻底消除 14MB 整屏 ShaderMaskLayer），仅在顶部/底部极薄渐隐带内按实时屏幕坐标叠加同源云雾贴图（透明度 1-m(y)）：
+  // 对纯平移同源云雾像素 (1-m)B + m(C+(1-a_C)B) == mC + (1-m*a_C)B，与整屏 BlendMode.dstIn 等价，GPU 填充面积缩减 33–65 倍；
+  // 遇到缩放/旋转等非平移变换或壁纸/高对比度/弹窗时自动回退至 BlendMode.dstIn。
+  void _paintFogVeilStrips(PaintingContext context, Offset offset, ui.Image fogImage, double fogScale, Offset screenOrigin) {
     final fogLogicalW = fogImage.width / fogScale;
-    final screenOrigin = MatrixUtils.transformPoint(getTransformTo(null), Offset.zero);
     final visLeft = math.max(0.0, -screenOrigin.dx);
     final visRight = math.min(size.width, fogLogicalW - screenOrigin.dx);
     if (visRight <= visLeft + .5) return;
@@ -399,6 +399,31 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
     }
   }
 
+  void _paintCanvasMaskFallback(PaintingContext context, Offset offset, RenderBox currentChild) {
+    layer = null;
+    _clipLayer.layer = null;
+    final bounds = offset & size;
+    final hidden = _effectiveBottom * .2;
+    final canvas = context.canvas;
+    canvas.saveLayer(bounds, Paint());
+    if (hidden > 0) {
+      canvas.save();
+      canvas.clipRect(Rect.fromLTWH(offset.dx, offset.dy, size.width, (size.height - hidden).clamp(0.0, size.height)));
+      context.paintChild(currentChild, offset);
+      canvas.restore();
+    } else {
+      context.paintChild(currentChild, offset);
+    }
+    final maskPaint = Paint()
+      ..blendMode = BlendMode.dstIn
+      ..shader = _resolveShader(size);
+    canvas.save();
+    canvas.translate(offset.dx, offset.dy);
+    canvas.drawRect(Offset.zero & size, maskPaint);
+    canvas.restore();
+    canvas.restore();
+  }
+
   @override
   void paint(PaintingContext context, Offset offset) {
     final currentChild = child;
@@ -411,12 +436,21 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
     }
     final fogCache = _fogCache;
     final fogImage = fogCache?.image;
-    if (fogCache != null && fogImage != null) {
-      layer = null;
-      _clipLayer.layer = null;
-      context.paintChild(currentChild, offset);
-      _paintFogVeilStrips(context, offset, fogImage, fogCache.scale);
-      return;
+    if (fogCache != null && fogImage != null && fogCache.scale > 0) {
+      final screenOrigin = MatrixUtils.getAsTranslation(getTransformTo(null));
+      if (screenOrigin != null) {
+        layer = null;
+        _clipLayer.layer = null;
+        context.paintChild(currentChild, offset);
+        _paintFogVeilStrips(context, offset, fogImage, fogCache.scale, screenOrigin);
+        return;
+      }
+      if (!needsCompositing) {
+        _paintCanvasMaskFallback(context, offset, currentChild);
+        return;
+      }
+      // 子树本身含合成边界（如 CampusScrollFade 内层 RepaintBoundary）时直接回退至 ShaderMaskLayer，
+      // 避免 canvas.saveLayer 跨 paintChild 重绘边界后句柄失效。
     }
     final hidden = _effectiveBottom * .2;
     final maskLayer = (layer as ShaderMaskLayer? ?? ShaderMaskLayer())

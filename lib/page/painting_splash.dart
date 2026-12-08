@@ -8,7 +8,9 @@ import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/painting.dart';
 import 'package:superxd/page/splash_signature.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_motion.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 
 // [人工决策-2026-10-23 16:48:13] 开屏画作（用户要求用自己以莫奈风格 AI 生成的画作做开屏背景，视觉交给助手；四项都选推荐）：
 // 每次冷启动显示，恢复好账号再溶解进应用，点任意处立即进入，从后台切回不出现；画作随安装包内置、按清单驱动（不写死，加画只加图与清单一行），
@@ -114,6 +116,7 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
   bool _settled = false;
   bool _gone = false;
   bool _readyDone = false;
+  bool _waitingLong = false;
   bool _mountChildNotified = false;
   bool _pendingLeave = false;
   // 开屏还完全不透明：下面的应用不画、动画不走（[人工决策] 在类上）。要溶解时先放出来画一帧。
@@ -122,17 +125,40 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
   // 开屏挂在应用的 MaterialApp 之外，减少动画直接读系统设置（同组合根的主题过渡）。
   final _reduced = WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations || WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.reduceMotion;
 
+  // 两阶段延后挂载（或明确要求等待就绪）时，主应用在 ready 前仅占空壳；超时与轻点都不得提前退场露出空白。
+  bool get _requiresReadyBeforeLeave => widget.waitForReadyOnTap || widget.onReadyToMountChild != null;
+
   void _requestMountChild() {
     if (_mountChildNotified) return;
     _mountChildNotified = true;
-    widget.onReadyToMountChild?.call();
+    final callback = widget.onReadyToMountChild;
+    if (callback == null) return;
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.persistentCallbacks || phase == SchedulerPhase.midFrameMicrotasks) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted) callback();
+      });
+    } else {
+      callback();
+    }
+  }
+
+  void _onLongestTimeout() {
+    if (!mounted || !_covered) return;
+    if (_requiresReadyBeforeLeave && !_readyDone) {
+      _requestMountChild();
+      _pendingLeave = true;
+      if (!_waitingLong) setState(() => _waitingLong = true);
+      return;
+    }
+    _leave();
   }
 
   @override
   void initState() {
     super.initState();
     _write.addStatusListener((status) {
-      if (status != AnimationStatus.completed) return;
+      if (_reduced || status != AnimationStatus.completed) return;
       // 延到本帧末尾（D 100% 落屏之后）再回调，防止慢设备上延迟挂载主应用把最后一笔冻在 98%。
       SchedulerBinding.instance.addPostFrameCallback((_) {
         if (mounted) _requestMountChild();
@@ -146,7 +172,7 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
     // 计时与入场动画都从开屏第一帧真正上屏之后开始：首帧要编译着色器、runApp 之后还有初始化，上屏可能比建好晚一两秒（模拟器调试包实测），
     // 从 initState 或建好那一帧起算的话，开屏一出现就已经满了 1.2 秒、紧接着溶解，入场动画也在上屏之前就走完了。
     (widget.shown ?? WidgetsBinding.instance.waitUntilFirstFrameRasterized).then((_) {
-      if (!mounted) return;
+      if (!mounted || !_covered) return;
       if (_reduced) {
         _requestMountChild();
       } else {
@@ -163,11 +189,12 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
           _minimumPassed = true;
           if (_settled) _leave();
         }))
-        ..add(Timer(PaintingSplash.longest, _leave));
+        ..add(Timer(PaintingSplash.longest, _onLongestTimeout));
     });
     widget.ready.then((_) {
       if (!mounted) return;
       _readyDone = true;
+      _waitingLong = false;
       if (_pendingLeave) {
         _pendingLeave = false;
         _leave();
@@ -183,7 +210,9 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
         }));
       }
     }, onError: (Object error, StackTrace stack) {
+      if (!mounted) return;
       _readyDone = true;
+      _waitingLong = false;
       _pendingLeave = false;
       _leave();
     });
@@ -191,7 +220,7 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
 
   void _onUserTap() {
     _requestMountChild();
-    if ((widget.waitForReadyOnTap || widget.onReadyToMountChild != null) && !_readyDone) {
+    if (_requiresReadyBeforeLeave && !_readyDone) {
       // 启动后半段初始化仍在收尾：先通知挂载，待就绪即刻溶解，避免露出空白占位。
       _pendingLeave = true;
       return;
@@ -349,6 +378,39 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
                         ),
                       ),
                     ),
+                    if (_waitingLong && !_readyDone)
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: media.padding.bottom + CampusGap.section,
+                        child: Center(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: .36),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const CampusLoader(size: CampusFontSize.body, color: Colors.white),
+                                  const SizedBox(width: CampusGap.small),
+                                  Text(
+                                    '正在准备…',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: CampusFontSize.secondary,
+                                      decoration: TextDecoration.none,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                   ]),
                 );
               },

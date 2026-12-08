@@ -213,6 +213,8 @@ class AppHooks {
     _drainDeferred();
   }
 
+  // 错峰发起队列（staggered dispatch）：按 _stagger 间隔依次发起后台对账并在前景活跃动画期让路；
+  // 故意不串行等待慢网络请求完成，避免单个超时请求阻塞后面的本机刷新，单个异步错误由 _run 独立收口记日志。
   void _drainDeferred() {
     if (_disposed || _draining || !_isSettled || _deferred.isEmpty) return;
     _draining = true;

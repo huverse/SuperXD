@@ -172,6 +172,25 @@ class ToolboxRuntime with WidgetsBindingObserver {
   // 已打开或外部注入的服务直接同步取用（首帧直出，不等微任务）；还没打开时返回空。
   T? peekService<T extends ToolboxService>(String id) => (_external[id] ?? _resolved[id]) as T?;
 
+  // 按模块注册表的可选声明（preload == true）在闲时准备服务；宿主无需认识具体工具类型。
+  Future<void> preparePreloadModules() async {
+    await initialize();
+    for (final item in toolboxTree(modules)) {
+      if (!item.preload || item.openService == null) continue;
+      await service<ToolboxService>(item.id);
+    }
+  }
+
+  // 汇总已就绪模块声明的字形预热样本（ToolboxWarmable），避免外壳直接读取模块内部数据结构。
+  Iterable<String> warmTextSamples() sync* {
+    final seen = <String>{};
+    for (final entry in [..._external.entries, ..._resolved.entries]) {
+      if (!seen.add(entry.key)) continue;
+      final value = entry.value;
+      if (value case final ToolboxWarmable warmable) yield* warmable.warmTextSamples;
+    }
+  }
+
   // 取一个工具的服务：注册表里没登记 openService 或还没初始化完成时抛错。
   // 已就绪或测试注入的服务同步可得（SynchronousFuture）：await 它不占事件循环一轮，widget 测试里裸 await 普通 Future 会挂死，页面也能首帧直出。
   Future<T> service<T extends ToolboxService>(String id) {

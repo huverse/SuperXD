@@ -135,8 +135,9 @@ class CampusGlassCircleButton extends StatelessWidget {
   ));
 }
 
-// 内容区按钮的零静息控制器壳：首次挂载且未交互时不创建任何 AnimationController / Ticker / Transform，
-// 仅在按下、选中或禁用状态变化时按需懒建单控制器同步驱动缩放到 97% 与底色/描边过渡，归位即旁路 Transform。
+// 内容区按钮的零静息控制器壳：首次挂载且未交互时不创建任何 AnimationController / Ticker；
+// 保持恒定 Transform → DecoratedBox 树深（避免按压/松手切换祖先链重建子 State），静息态传 Matrix4.identity() 由 RenderTransform 自动旁路 TransformLayer，
+// 仅在按下、选中或禁用状态变化时按需懒建单控制器同步驱动缩放到 97% 与底色/描边过渡。
 class _CampusButtonBox extends StatefulWidget {
   const _CampusButtonBox({
     required this.scale,
@@ -160,6 +161,10 @@ class _CampusButtonBoxState extends State<_CampusButtonBox> with SingleTickerPro
   late double _toScale = widget.scale;
   late ShapeDecoration _fromDecoration = widget.decoration;
   late ShapeDecoration _toDecoration = widget.decoration;
+
+  void _onTick() {
+    if (mounted) setState(() {});
+  }
 
   double get _currentScale {
     final controller = _controller;
@@ -190,7 +195,7 @@ class _CampusButtonBoxState extends State<_CampusButtonBox> with SingleTickerPro
     _toScale = widget.scale;
     _fromDecoration = _currentDecoration;
     _toDecoration = widget.decoration;
-    final controller = _controller ??= AnimationController(vsync: this, duration: widget.duration);
+    final controller = _controller ??= (AnimationController(vsync: this, duration: widget.duration)..addListener(_onTick));
     controller
       ..duration = widget.duration
       ..forward(from: 0);
@@ -198,23 +203,23 @@ class _CampusButtonBoxState extends State<_CampusButtonBox> with SingleTickerPro
 
   @override
   void dispose() {
+    _controller?.removeListener(_onTick);
     _controller?.dispose();
     super.dispose();
   }
 
-  Widget _paint(double scale, ShapeDecoration decoration, Widget child) {
-    final box = DecoratedBox(decoration: decoration, child: child);
-    return (scale - 1.0).abs() < .001 ? box : Transform.scale(scale: scale, child: box);
-  }
-
   @override
   Widget build(BuildContext context) {
-    final controller = _controller;
-    if (controller == null) return _paint(_toScale, _toDecoration, widget.child);
-    return AnimatedBuilder(
-      animation: controller,
-      child: widget.child,
-      builder: (context, child) => _paint(_currentScale, _currentDecoration, child!),
+    final scale = _currentScale;
+    return Transform(
+      transform: (scale - 1.0).abs() < .001
+          ? Matrix4.identity()
+          : Matrix4.diagonal3Values(scale, scale, 1.0),
+      alignment: Alignment.center,
+      child: DecoratedBox(
+        decoration: _currentDecoration,
+        child: widget.child,
+      ),
     );
   }
 }

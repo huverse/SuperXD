@@ -37,8 +37,17 @@ class ResumeSurfaceGuard(private val activity: FlutterActivity) {
     private var everDisplayed = false
     private var resumed = false
     private var stopped = false
-    private var capturing = false
+    private var snapshotGeneration = 0L
+    private var capturingGeneration = -1L
     private var closed = false
+
+    private val isCapturingCurrent: Boolean
+        get() = capturingGeneration == snapshotGeneration && capturingGeneration >= 0L
+
+    private fun invalidateSnapshots() {
+        snapshotGeneration++
+        capturingGeneration = -1L
+    }
 
     private val fallbackDismiss = Runnable { dismissCover() }
     private val wakeFollowUp1 = Runnable { requestWakeIfNeeded() }
@@ -69,6 +78,7 @@ class ResumeSurfaceGuard(private val activity: FlutterActivity) {
     }
 
     fun attach(flutterEngine: FlutterEngine, channel: MethodChannel) {
+        invalidateSnapshots()
         detachEngineListeners()
         engine = flutterEngine
         nativeUi = channel
@@ -90,6 +100,7 @@ class ResumeSurfaceGuard(private val activity: FlutterActivity) {
         val displaying = engine?.renderer?.isDisplayingFlutterUi == true
         if (displaying) {
             cancelPendingWakes()
+            invalidateSnapshots()
             dismissCover()
             recyclePendingSnapshot()
             return
@@ -127,13 +138,15 @@ class ResumeSurfaceGuard(private val activity: FlutterActivity) {
     }
 
     fun onConfigurationChanged() {
-        // 旋转或系统深浅色切换后旧尾帧不再匹配，直接清理避免误盖。
+        // 旋转或系统深浅色切换后递增快照代次，丢弃任何尚在途中的旧 PixelCopy 回调并清理旧尾帧，避免尺寸错配误盖。
+        invalidateSnapshots()
         dismissCover()
         recyclePendingSnapshot()
     }
 
     fun close() {
         closed = true
+        invalidateSnapshots()
         cancelPendingWakes()
         mainHandler.removeCallbacks(fallbackDismiss)
         detachEngineListeners()
@@ -205,7 +218,7 @@ class ResumeSurfaceGuard(private val activity: FlutterActivity) {
     }
 
     private fun captureSnapshot() {
-        if (closed || capturing || !everDisplayed || activity.isFinishing || activity.isDestroyed) return
+        if (closed || isCapturingCurrent || !everDisplayed || activity.isFinishing || activity.isDestroyed) return
         val currentEngine = engine ?: return
         if (!currentEngine.renderer.isDisplayingFlutterUi) return
         val decor = activity.window?.decorView ?: return
@@ -220,12 +233,13 @@ class ResumeSurfaceGuard(private val activity: FlutterActivity) {
         } catch (_: OutOfMemoryError) {
             return
         }
-        capturing = true
+        val captureGeneration = snapshotGeneration
+        capturingGeneration = captureGeneration
         try {
             PixelCopy.request(surface, bitmap, { code ->
                 mainHandler.post {
-                    capturing = false
-                    if (code != PixelCopy.SUCCESS || closed || activity.isFinishing || activity.isDestroyed || (resumed && !stopped)) {
+                    if (capturingGeneration == captureGeneration) capturingGeneration = -1L
+                    if (captureGeneration != snapshotGeneration || code != PixelCopy.SUCCESS || closed || activity.isFinishing || activity.isDestroyed || (resumed && !stopped)) {
                         bitmap.recycle()
                         return@post
                     }
@@ -234,11 +248,11 @@ class ResumeSurfaceGuard(private val activity: FlutterActivity) {
                 }
             }, handler)
         } catch (error: IllegalArgumentException) {
-            capturing = false
+            if (capturingGeneration == captureGeneration) capturingGeneration = -1L
             bitmap.recycle()
             Log.w(TAG, "action=snapshot failed", error)
         } catch (error: IllegalStateException) {
-            capturing = false
+            if (capturingGeneration == captureGeneration) capturingGeneration = -1L
             bitmap.recycle()
             Log.w(TAG, "action=snapshot failed", error)
         }
@@ -285,6 +299,7 @@ class ResumeSurfaceGuard(private val activity: FlutterActivity) {
 
     private fun dismissCover() {
         mainHandler.removeCallbacks(fallbackDismiss)
+        invalidateSnapshots()
         val view = coverView ?: return
         coverView = null
         view.setImageDrawable(null)

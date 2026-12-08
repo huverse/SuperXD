@@ -10,13 +10,155 @@ const campusListDuration = Duration(milliseconds: 200);
 
 final _listCurve = CurveTween(curve: Curves.easeInOutCubic);
 
-// 条目照旧铺满列表宽度：SizeTransition 内部是 Align，会把宽度放松成「最多这么宽」，按内容收窄的条目（会话卡片）就被居中了。
-// 停稳的条目（animation 为空）直接走单层定宽盒子，省掉常驻 SizeTransition（ClipRect）与 FadeTransition 图层及 CurvedAnimation 监听驻留。
-Widget _transition(Animation<double>? animation, Widget child) {
-  final boxed = SizedBox(width: double.infinity, child: child);
-  if (animation == null) return boxed;
-  final curved = animation.drive(_listCurve);
-  return SizeTransition(sizeFactor: curved, alignment: Alignment.topCenter, child: FadeTransition(opacity: curved, child: boxed));
+// 条目照旧铺满列表宽度：保持恒定 Element/State 树深（绝不在动画起止间替换祖先链导致子 State 销毁重建），
+// 仅在渲染层按动画进度驱动高度裁剪与透明度合成；停稳态（animation 为空或进度 1.0）零 OpacityLayer / ClipRectLayer 直通绘制。
+Widget _transition(Animation<double>? animation, Widget child) => _CampusListTransition(
+  animation: animation,
+  child: SizedBox(width: double.infinity, child: child),
+);
+
+class _CampusListTransition extends SingleChildRenderObjectWidget {
+  const _CampusListTransition({required this.animation, required super.child});
+  final Animation<double>? animation;
+
+  @override
+  _RenderCampusListTransition createRenderObject(BuildContext context) => _RenderCampusListTransition(animation);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderCampusListTransition renderObject) {
+    renderObject.animation = animation;
+  }
+}
+
+class _RenderCampusListTransition extends RenderProxyBox {
+  _RenderCampusListTransition(this._animation);
+
+  Animation<double>? _animation;
+  final _clipLayer = LayerHandle<ClipRectLayer>();
+  final _opacityLayer = LayerHandle<OpacityLayer>();
+
+  Animation<double>? get animation => _animation;
+  set animation(Animation<double>? value) {
+    if (identical(_animation, value)) return;
+    if (attached) _animation?.removeListener(_onTick);
+    _animation = value;
+    if (attached) _animation?.addListener(_onTick);
+    _onTick();
+  }
+
+  double get _factor => _animation == null ? 1.0 : _listCurve.transform(_animation!.value).clamp(0.0, 1.0);
+  bool get _animating => _animation != null && _factor < 1.0;
+
+  @override
+  bool get alwaysNeedsCompositing => _animating && _factor > 0;
+
+  void _onTick() {
+    markNeedsLayout();
+    markNeedsPaint();
+    markNeedsCompositingBitsUpdate();
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _animation?.addListener(_onTick);
+  }
+
+  @override
+  void detach() {
+    _animation?.removeListener(_onTick);
+    super.detach();
+  }
+
+  @override
+  void performLayout() {
+    final currentChild = child;
+    if (currentChild == null) {
+      size = constraints.smallest;
+      return;
+    }
+    if (!_animating) {
+      currentChild.layout(constraints, parentUsesSize: true);
+      size = currentChild.size;
+      return;
+    }
+    currentChild.layout(constraints.loosen(), parentUsesSize: true);
+    size = constraints.constrain(Size(currentChild.size.width, currentChild.size.height * _factor));
+  }
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) {
+    final currentChild = child;
+    if (currentChild == null) return constraints.smallest;
+    if (!_animating) return currentChild.getDryLayout(constraints);
+    final childSize = currentChild.getDryLayout(constraints.loosen());
+    return constraints.constrain(Size(childSize.width, childSize.height * _factor));
+  }
+
+  @override
+  double computeMinIntrinsicHeight(double width) => super.computeMinIntrinsicHeight(width) * _factor;
+
+  @override
+  double computeMaxIntrinsicHeight(double width) => super.computeMaxIntrinsicHeight(width) * _factor;
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    if (_animating && (_factor <= 0 || !size.contains(position))) return false;
+    return super.hitTestChildren(result, position: position);
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final currentChild = child;
+    if (currentChild == null) return;
+    final factor = _factor;
+    if (!_animating) {
+      _clipLayer.layer = null;
+      _opacityLayer.layer = null;
+      context.paintChild(currentChild, offset);
+      return;
+    }
+    final alpha = (factor * 255).round().clamp(0, 255);
+    if (alpha == 0 || size.isEmpty) {
+      _clipLayer.layer = null;
+      _opacityLayer.layer = null;
+      return;
+    }
+    void paintClipped(PaintingContext innerContext, Offset innerOffset) {
+      if (size.height < currentChild.size.height - .5) {
+        _clipLayer.layer = innerContext.pushClipRect(
+          needsCompositing,
+          innerOffset,
+          Offset.zero & size,
+          (clippedContext, clippedOffset) => clippedContext.paintChild(currentChild, clippedOffset),
+          clipBehavior: Clip.hardEdge,
+          oldLayer: _clipLayer.layer,
+        );
+      } else {
+        _clipLayer.layer = null;
+        innerContext.paintChild(currentChild, innerOffset);
+      }
+    }
+
+    if (alpha < 255) {
+      _opacityLayer.layer = context.pushOpacity(
+        offset,
+        alpha,
+        paintClipped,
+        oldLayer: _opacityLayer.layer,
+      );
+    } else {
+      _opacityLayer.layer = null;
+      paintClipped(context, offset);
+    }
+  }
+
+  @override
+  void dispose() {
+    _clipLayer.layer = null;
+    _opacityLayer.layer = null;
+    super.dispose();
+  }
 }
 
 // 按 key 比对前后两次的子项：新 key 展开，消失的 key 留在原位收起后再移除。子项必须各带唯一 key。
