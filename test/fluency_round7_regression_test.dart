@@ -54,7 +54,27 @@ void main() {
         ),
       );
 
-      final vsync = CampusFirstFrameVsync(navigator);
+      var fakeWallMicros = 0;
+      final vsync = CampusFirstFrameVsync(
+        navigator,
+        monotonicMicros: () => fakeWallMicros,
+      );
+      final jitterController = AnimationController(
+        duration: const Duration(milliseconds: 360),
+        vsync: vsync,
+      );
+      unawaited(jitterController.forward());
+      await tester.pump();
+      // 常规 22ms 抖动（< 28ms 首帧卡顿阈值）不得被误扣。
+      fakeWallMicros += 22000;
+      await tester.pump(const Duration(milliseconds: 22));
+      expect(
+        jitterController.value,
+        closeTo(22 / 360, 0.004),
+        reason: '上报 60Hz 的容器上 22ms 常规抖动不应被误扣',
+      );
+      jitterController.dispose();
+
       final controller = AnimationController(
         duration: const Duration(milliseconds: 360),
         vsync: vsync,
@@ -62,10 +82,8 @@ void main() {
 
       unawaited(controller.forward());
       await tester.pump();
-      // 模拟真实多帧冷构建卡顿（34ms）：首步应扣回单帧步进，而非吃掉 34ms 起步段。
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 34)),
-      );
+      // 确定性注入 34ms 多帧冷构建卡顿：首步应扣回单帧步进，而非吃掉 34ms 起步段。
+      fakeWallMicros += 34000;
       await tester.pump(const Duration(milliseconds: 34));
       expect(
         controller.value,
@@ -175,10 +193,12 @@ void main() {
       );
 
       // 推进到侧栏近到位（>= 0.90），签名开始书写。
-      for (var step = 0; step < 30 && drawer.progress.value < 0.90; step++) {
+      for (var step = 0; step < 60 && drawer.progress.value < 0.90; step++) {
         await tester.pump(const Duration(milliseconds: 16));
       }
-      await tester.pump(const Duration(milliseconds: 200));
+      for (var step = 0; step < 20 && signaturePainter().progress <= 0.05; step++) {
+        await tester.pump(const Duration(milliseconds: 24));
+      }
       expect(signaturePainter().progress, greaterThan(0.05));
 
       await tester.pumpAndSettle();

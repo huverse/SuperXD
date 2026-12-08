@@ -72,11 +72,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // 首次打开侧栏：先走 240ms 让侧栏越过 .5 进度触发 _ink.forward()，再走 500ms 停在约 30% 落笔中途。
+      // 首次打开侧栏：以小步有上限推进，直到侧栏越过 85% 起笔门槛且签名进入落笔中段（> 0.15），
+      // 不依赖固定两步时长，避免宿主调度慢导致首帧时钟补偿扣减后尚未起笔。
       await tester.tap(find.byTooltip('侧栏'));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 240));
-      await tester.pump(const Duration(milliseconds: 500));
 
       SplashSignaturePainter signaturePainter() => tester
           .widgetList<CustomPaint>(
@@ -88,6 +87,10 @@ void main() {
           .map((paint) => paint.painter)
           .whereType<SplashSignaturePainter>()
           .single;
+
+      for (var step = 0; step < 60 && signaturePainter().progress <= .15; step++) {
+        await tester.pump(const Duration(milliseconds: 24));
+      }
 
       final midStrokeProgress = signaturePainter().progress;
       expect(midStrokeProgress, greaterThan(.1));
@@ -392,7 +395,11 @@ void main() {
         ),
       );
 
-      final vsync = CampusFirstFrameVsync(navigator);
+      var fakeWallMicros = 0;
+      final vsync = CampusFirstFrameVsync(
+        navigator,
+        monotonicMicros: () => fakeWallMicros,
+      );
       final controller = AnimationController(
         duration: const Duration(milliseconds: 360),
         vsync: vsync,
@@ -400,15 +407,22 @@ void main() {
 
       unawaited(controller.forward());
       await tester.pump();
-      // 首拍（t=0）就绪后，真实等待 22ms 模拟主线程构建/光栅卡顿（在 60Hz 旧阈值 24ms 下会被漏判跳过，90Hz 下应压缩为约 11.1ms 单帧步进）。
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 22)),
-      );
+      // 首拍（t=0）就绪后，用注入的单调时钟确定性模拟 22ms 主线程构建/光栅卡顿（不依赖宿主机真实 sleep 抖动）：
+      // 90Hz 下 22ms 慢帧被压缩为约 11.1ms 单帧步进，随后正常 11ms 帧不再被误扣。
+      fakeWallMicros += 22000;
       await tester.pump(const Duration(milliseconds: 22));
+      final afterStall = controller.value;
       expect(
-        controller.value,
+        afterStall,
         lessThan(14 / 360),
         reason: '90Hz 下 22ms 慢帧被收窄为约 11.1ms 单帧步进，不直接跳过两帧滑入行程',
+      );
+      fakeWallMicros += 11000;
+      await tester.pump(const Duration(milliseconds: 11));
+      expect(
+        controller.value - afterStall,
+        closeTo(11 / 360, 0.004),
+        reason: '正常 11ms 帧不应被时钟补偿误扣',
       );
 
       await tester.runAsync(() async {

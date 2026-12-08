@@ -42,6 +42,7 @@ class CampusFirstFrameVsync implements TickerProvider {
     this.parent, {
     this.holdWhile,
     this.guardOnstageFrames = 0,
+    this.monotonicMicros,
   });
   final TickerProvider parent;
   // 返回 true 时锁定有效计时在 0（如 ModalRoute 第 0 帧 offstage 隐形预布局阶段，不消耗动画起步弧度）。
@@ -49,6 +50,8 @@ class CampusFirstFrameVsync implements TickerProvider {
   // 首次显形（offstage 结束）后的前 N 帧：遇真实卡顿（含 UI 构建与 GPU 光栅 2 帧管线回压）时，
   // 将单拍最大推进封顶为 1 帧周期，彻底消除前 40%~55% 弹簧位移在首屏光栅完成前被吃掉的过渡损失。
   final int guardOnstageFrames;
+  // 可选单调时钟（微秒）：默认读取系统 Stopwatch，供单测确定性注入真实耗时差、避免依赖宿主负载。
+  final int Function()? monotonicMicros;
 
   @override
   Ticker createTicker(TickerCallback onTick) => parent.createTicker(
@@ -56,6 +59,7 @@ class CampusFirstFrameVsync implements TickerProvider {
       onTick,
       holdWhile: holdWhile,
       guardOnstageFrames: guardOnstageFrames,
+      monotonicMicros: monotonicMicros,
     ).tick,
   );
 }
@@ -65,11 +69,15 @@ class _FirstFrameClock {
     this.onTick, {
     this.holdWhile,
     this.guardOnstageFrames = 0,
-  });
+    this.monotonicMicros,
+  }) : _betweenTicks = monotonicMicros == null ? Stopwatch() : null;
   final TickerCallback onTick;
   final bool Function()? holdWhile;
   final int guardOnstageFrames;
-  final _betweenTicks = Stopwatch();
+  final int Function()? monotonicMicros;
+  final Stopwatch? _betweenTicks;
+  int? _markMicros;
+  bool _measuring = false;
   Duration _lastElapsed = Duration.zero;
   Duration _skipped = Duration.zero;
   bool _firstStep = false;
@@ -80,6 +88,31 @@ class _FirstFrameClock {
   static const _fallbackSlow = Duration(milliseconds: 34);
   static const _fallbackOnstageGuardSlow = Duration(milliseconds: 19);
   static const _guardWindow = Duration(milliseconds: 64);
+
+  Duration _readGap() {
+    if (monotonicMicros case final read?) {
+      final start = _markMicros;
+      if (!_measuring || start == null) return Duration.zero;
+      final delta = read() - start;
+      return delta > 0 ? Duration(microseconds: delta) : Duration.zero;
+    }
+    return _betweenTicks!.elapsed;
+  }
+
+  void _startMark() {
+    _measuring = true;
+    if (monotonicMicros case final read?) {
+      _markMicros = read();
+    } else {
+      _betweenTicks!..reset()..start();
+    }
+  }
+
+  void _stopMark() {
+    _measuring = false;
+    _markMicros = null;
+    _betweenTicks?.stop();
+  }
 
   // 按当前屏幕真实刷新率（90Hz 约 11.1ms、120Hz 约 8.3ms）计算单帧周期与真卡顿阈值：
   // 常规调用（guardOnstageFrames == 0）只拦截前 64ms 内重度卡顿（60Hz 容器 ≥28ms、高刷屏 ≥1.95 帧周期）；
@@ -109,7 +142,7 @@ class _FirstFrameClock {
       _firstStep = true;
       _onstageFrames = 0;
       _wasHeld = holdWhile?.call() ?? false;
-      _betweenTicks..reset()..start();
+      _startMark();
       onTick(Duration.zero);
       return;
     }
@@ -120,11 +153,11 @@ class _FirstFrameClock {
       _lastElapsed = elapsed;
       _firstStep = true;
       _onstageFrames = 0;
-      _betweenTicks..reset()..start();
+      _startMark();
       onTick(Duration.zero);
       return;
     }
-    final wallGap = _betweenTicks.elapsed;
+    final wallGap = _readGap();
     final tickGap = elapsed - _lastElapsed;
     final (frame, firstSlow, slow, onstageSlow) = _budgets();
     if (_wasHeld) {
@@ -139,30 +172,30 @@ class _FirstFrameClock {
       }
       _onstageFrames = 1;
       _firstStep = true;
-      _betweenTicks..reset()..start();
+      _startMark();
       _lastElapsed = elapsed;
       onTick(elapsed - _skipped);
       return;
     }
     if (guardOnstageFrames > 0 && _onstageFrames < guardOnstageFrames) {
       _onstageFrames++;
-      if (_betweenTicks.isRunning && wallGap > onstageSlow && tickGap > frame) {
+      if (_measuring && wallGap > onstageSlow && tickGap > frame) {
         final stall = wallGap - frame;
         final maxDeduct = tickGap - frame;
         final deduct = stall < maxDeduct ? stall : maxDeduct;
         if (deduct > Duration.zero) _skipped += deduct;
       }
       if (_onstageFrames >= guardOnstageFrames && elapsed - _skipped >= _guardWindow) {
-        _betweenTicks.stop();
+        _stopMark();
       } else {
-        _betweenTicks..reset()..start();
+        _startMark();
       }
       _lastElapsed = elapsed;
       onTick(elapsed - _skipped);
       return;
     }
     final adjustedBefore = _lastElapsed - _skipped;
-    if (_betweenTicks.isRunning) {
+    if (_measuring) {
       final threshold = _firstStep ? firstSlow : slow;
       _firstStep = false;
       if (adjustedBefore < _guardWindow && wallGap > threshold && tickGap > frame) {
@@ -172,9 +205,9 @@ class _FirstFrameClock {
         if (deduct > Duration.zero) _skipped += deduct;
       }
       if (elapsed - _skipped >= _guardWindow) {
-        _betweenTicks.stop();
+        _stopMark();
       } else {
-        _betweenTicks..reset()..start();
+        _startMark();
       }
     }
     _lastElapsed = elapsed;

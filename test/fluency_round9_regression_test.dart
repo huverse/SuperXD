@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
@@ -42,25 +41,27 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: Scaffold()));
     final navigator = tester.state<NavigatorState>(find.byType(Navigator));
     var offstage = true;
+    var fakeWallMicros = 0;
     final vsync = CampusFirstFrameVsync(
       navigator,
       holdWhile: () => offstage,
       guardOnstageFrames: 4,
+      monotonicMicros: () => fakeWallMicros,
     );
     final reported = <Duration>[];
     final ticker = vsync.createTicker(reported.add);
 
-    // Frame 0 (offstage=true): 模拟真实 35ms 隐形预布局耗时，有效进度必须保持 0。
+    // Frame 0 (offstage=true): 注入 35ms 隐形预布局耗时，有效进度必须保持 0。
     ticker.start();
     await tester.pump();
     expect(reported.last, Duration.zero);
-    sleep(const Duration(milliseconds: 35));
+    fakeWallMicros += 35000;
     await tester.pump(const Duration(milliseconds: 35));
     expect(reported.last, Duration.zero, reason: 'offstage 隐形预布局帧不得消耗转场动画时间');
 
     // Frame 1 (offstage->false 首次显形): 即使第 0 帧耗了 35ms，首显形帧推进不得超过 1 帧周期（12ms）。
     offstage = false;
-    sleep(const Duration(milliseconds: 24));
+    fakeWallMicros += 24000;
     await tester.pump(const Duration(milliseconds: 24));
     expect(
       reported.last.inMilliseconds,
@@ -70,7 +71,7 @@ void main() {
     final f1 = reported.last;
 
     // Frame 2 (首显形帧 UI/光栅耗时 24ms，60Hz 上报容器如卓易通下也必须封顶单帧推进 <=12ms)。
-    sleep(const Duration(milliseconds: 24));
+    fakeWallMicros += 24000;
     await tester.pump(const Duration(milliseconds: 24));
     expect(
       (reported.last - f1).inMilliseconds,
@@ -80,7 +81,7 @@ void main() {
     final f2 = reported.last;
 
     // Frame 3 (GPU 管线 2 帧回压卡顿 42ms，同样封顶单帧推进 <=12ms)。
-    sleep(const Duration(milliseconds: 42));
+    fakeWallMicros += 42000;
     await tester.pump(const Duration(milliseconds: 42));
     expect(
       (reported.last - f2).inMilliseconds,
