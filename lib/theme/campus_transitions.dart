@@ -1137,9 +1137,9 @@ class CampusGlassDialog extends StatelessWidget {
     final contentStyle = dialogTheme.contentTextStyle ?? textTheme.bodyMedium!;
     final options = this.options;
     final body = options != null
-        ? SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: options))
+        ? SingleChildScrollView(child: Material(type: MaterialType.transparency, child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: options)))
         : scrollable
-        ? SingleChildScrollView(child: content)
+        ? SingleChildScrollView(child: Material(type: MaterialType.transparency, child: content))
         : content;
     final compact = title == null && actions.isEmpty && options == null;
     final contentColumn = Column(

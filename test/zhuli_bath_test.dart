@@ -73,6 +73,8 @@ class _FakeBath {
   var historySettles = false;
   // 这一路径下一次回 login_timeout（模拟洗着澡会话过期）。
   String? expireOn;
+  // 挂起 device/get_by_id 响应（验证查设备期间并行提前发起蓝牙预连接）。
+  Completer<void>? holdDeviceGet;
 
   int count(String path) => requests.where((uri) => uri.path == path).length;
   Map<String, String> lastQuery(String path) => requests.lastWhere((uri) => uri.path == path).queryParameters;
@@ -98,6 +100,9 @@ class _FakeBath {
       }
       reply = fail('login_timeout');
     } else {
+      if (request.url.path == '/webapi/v1/device/get_by_id' && holdDeviceGet != null) {
+        await holdDeviceGet!.future;
+      }
       reply = switch (request.url.path) {
         '/webapi/v1/staff/get_user_detail_by_id' => ok({
           'balance': '17.4900',
@@ -176,6 +181,8 @@ class _FakeLink implements ZhuliBleLink {
   String? receiptOnHandshake;
   // 连接挂着、等测试放行（看连接期间已经发了哪些请求）。
   Completer<void>? holdConnect;
+  // 写费率帧挂着、等测试放行（看写费率帧期间历史单命令帧是否已经并行拉取）。
+  Completer<void>? holdRate;
   final _receipts = StreamController<String>.broadcast();
 
   @override
@@ -201,6 +208,7 @@ class _FakeLink implements ZhuliBleLink {
     written.add(frame);
     final command = zhuliFrameCommand(frame)!;
     if (command == silentOn) throw const ZhuliException(ZhuliFailure.rejected, '设备没有回应，靠近一点再试');
+    if (command == 16 && holdRate != null) await holdRate!.future;
     if (command == 1 && receiptOnHandshake != null) _receipts.add(receiptOnHandshake!);
     return _frame(command, 1);
   }
@@ -794,6 +802,111 @@ void main() {
       await _settle(tester);
       expect((await tester.runAsync(() => service.devices.load(_phone)))!.favorites.map((entry) => entry.id), [101]);
       await tester.pumpWidget(const SizedBox());
+    });
+
+    test('本机设备列表持久化 bleName/bleMac 且 prefer 切换通道偏好不丢蓝牙地址', () async {
+      final raw = _device(101);
+      final device = decodeZhuliDevice(raw);
+      await service.devices.used(_phone, ZhuliDeviceEntry.of(device));
+      var lists = await service.devices.load(_phone);
+      expect(lists.recent.single.bleName, 'XN-101');
+      expect(lists.recent.single.bleMac, '40:BD:32:00:00:65');
+      await service.devices.favor(_phone, ZhuliDeviceEntry.of(device));
+      await service.devices.prefer(_phone, 101, 4);
+      lists = await service.devices.load(_phone);
+      expect(lists.recent.single.channel, 4);
+      expect(lists.recent.single.bleName, 'XN-101');
+      expect(lists.recent.single.bleMac, '40:BD:32:00:00:65');
+      expect(lists.favorites.single.channel, 4);
+      expect(lists.favorites.single.bleName, 'XN-101');
+      expect(lists.favorites.single.bleMac, '40:BD:32:00:00:65');
+    });
+
+    test('蓝牙握手带费率帧时并行拉取历史单帧，且仍严格先补传完历史单再下单（人工决策 17:45:58）', () async {
+      await service.signIn(_phone, _password);
+      final link = _FakeLink()..holdRate = Completer<void>();
+      final bath = ZhuliBath(service: service, phone: _phone, link: () => link, clock: () => _beijing(21, 0));
+      final plan = await bath.prepare(102);
+      final starting = bath.start(plan.device);
+      // 等写费率帧（命令 16）发出：此时拉取历史单命令帧应当已经并行发出，但还没发补传和下单。
+      for (var i = 0; i < 20 && !link.written.any((frame) => zhuliFrameCommand(frame) == 16); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect(link.written.any((frame) => zhuliFrameCommand(frame) == 16), isTrue);
+      expect(fake.count('/webapi/v1/device/ble/create_history_order_cmd'), 1, reason: '取历史帧与写费率帧并行');
+      expect(fake.count('/webapi/v1/consume/create_order'), 0, reason: '历史单没补传完前不得下单');
+      link.holdRate!.complete();
+      await starting;
+      int at(String path) => fake.requests.indexWhere((uri) => uri.path == path);
+      expect(at('/webapi/v1/consume/ble/end_consume_response'), lessThan(at('/webapi/v1/consume/create_order')));
+    });
+
+    testWidgets('缓存设备偏好蓝牙时：查设备期间并行提前发起蓝牙预连接；被拦下则自动释放', (tester) async {
+      await signIn(tester);
+      await tester.runAsync(() async {
+        await service.devices.used(_phone, ZhuliDeviceEntry.of(decodeZhuliDevice(_device(101))));
+        await service.devices.prefer(_phone, 101, 4);
+      });
+      final link = _FakeLink();
+      fake.holdDeviceGet = Completer<void>();
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ZhuliBathPage(service: service, phone: _phone, deviceId: 101, link: () => link, clock: () => _beijing(21, 0))));
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+      expect(link.connects, ['XN-101'], reason: '查设备 HTTP 尚未返回时就已发起蓝牙预连接');
+      expect(link.asks, [false]);
+      fake.holdDeviceGet!.complete();
+      fake.holdDeviceGet = null;
+      await _settle(tester);
+      await tester.tap(find.text('开水'));
+      await _settle(tester);
+      expect(link.connects, ['XN-101'], reason: '开水直接复用提前预连好的蓝牙连接');
+      await tester.pumpWidget(const SizedBox());
+
+      // 设备在维护（被拦截）时，查设备期间提前连上的蓝牙连接必须在查完后立即断开释放。
+      final blockedLink = _FakeLink();
+      fake.devices[101] = _device(101, status: 6);
+      fake.holdDeviceGet = Completer<void>();
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ZhuliBathPage(key: UniqueKey(), service: service, phone: _phone, deviceId: 101, link: () => blockedLink, clock: () => _beijing(21, 0))));
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+      expect(blockedLink.connects, ['XN-101']);
+      fake.holdDeviceGet!.complete();
+      fake.holdDeviceGet = null;
+      await _settle(tester);
+      expect(find.text('设备正在维护，换一台试试'), findsOneWidget);
+      expect(blockedLink.disconnects, greaterThanOrEqualTo(1), reason: '设备不可开水时必须释放提前预连');
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('云端/蓝牙切换：280ms 防抖不抢占滑动动画、重复点当前项不重连、动画中退出仍落盘偏好', (tester) async {
+      await signIn(tester);
+      final link = _FakeLink();
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ZhuliBathPage(service: service, phone: _phone, deviceId: 101, link: () => link, clock: () => _beijing(21, 0))));
+      await _settle(tester);
+      expect(link.connects, isEmpty);
+      // 切到蓝牙：滑动 50ms 内不立即调蓝牙预连，280ms 落定后才预连。
+      await tester.tap(find.text('蓝牙'));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(link.connects, isEmpty, reason: '滑动动画期间不抢占主线程发起蓝牙预连');
+      await tester.pump(const Duration(milliseconds: 260));
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+      expect(link.connects, ['XN-101']);
+      // 重复点当前已选中的「蓝牙」：不重连、不断开。
+      final disconnectsBefore = link.disconnects;
+      await tester.tap(find.text('蓝牙'));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(link.connects, ['XN-101']);
+      expect(link.disconnects, disconnectsBefore);
+      // 切回云端后 50ms 内立即离开页面：仍需把通道偏好写盘并断开预连。
+      await tester.tap(find.text('云端'));
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pumpWidget(const SizedBox());
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      expect((await tester.runAsync(() => service.devices.load(_phone)))!.recent.single.channel, isNot(4));
+      expect(link.disconnects, greaterThan(disconnectsBefore));
     });
   });
 

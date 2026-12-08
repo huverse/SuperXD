@@ -98,6 +98,7 @@ class _ZhuliCouponsPageState extends State<ZhuliCouponsPage> {
                 label: (tab) => tab.label,
                 selected: _tab,
                 onSelected: (tab) {
+                  if (tab == _tab) return;
                   setState(() => _tab = tab);
                   if (!_lists[tab]!.loaded) unawaited(_load(tab));
                 },

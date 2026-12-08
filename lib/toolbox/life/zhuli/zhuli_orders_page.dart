@@ -117,6 +117,7 @@ class _ZhuliOrdersPageState extends State<ZhuliOrdersPage> {
                 label: (tab) => tab == _OrderTab.consume ? '消费' : '充值',
                 selected: _tab,
                 onSelected: (tab) {
+                  if (tab == _tab) return;
                   setState(() => _tab = tab);
                   if (!_loaded.contains(tab)) unawaited(_load(tab));
                 },

@@ -30,27 +30,73 @@ class _CampusSegmentedState<T> extends State<CampusSegmented<T>> with TickerProv
   late final _position = AnimationController.unbounded(vsync: CampusFirstFrameVsync(this), value: widget.values.indexOf(widget.selected).toDouble());
   // 按下进度：选中块轻缩。
   late final _press = AnimationController(vsync: this, duration: const Duration(milliseconds: 120), reverseDuration: const Duration(milliseconds: 200));
+  late final _pillMotion = Listenable.merge([_position, _press]);
+  late final _preview = ValueNotifier<int>(widget.values.isEmpty ? 0 : widget.values.indexOf(widget.selected).clamp(0, widget.values.length - 1));
   final _trackKey = GlobalKey();
   int? _pointer;
   Offset? _downGlobal;
   bool _movedTooFar = false;
   bool _tapHandled = false;
   bool _dragging = false;
+  int? _settlingIndex;
+  VoidCallback? _releaseInteraction;
+  double? _cachedWidth;
+  TextScaler? _cachedScaler;
+  String? _cachedFont;
+  List<String> _cachedLabels = const [];
 
   static const _tapSlop = 20.0;
 
   bool get _reduced => MediaQuery.disableAnimationsOf(context);
   int get _selectedIndex => widget.values.indexOf(widget.selected);
 
-  void _settle(int index) {
-    if (_reduced) {
-      _position.value = index.toDouble();
-      return;
-    }
-    _position.animateTo(index.toDouble(), duration: const Duration(milliseconds: 260), curve: Curves.easeOutCubic);
+  @override
+  void initState() {
+    super.initState();
+    _position.addListener(_onPositionChanged);
+    _position.addStatusListener(_onPositionStatus);
+    _press.addStatusListener(_onPressStatus);
   }
 
-  // 各段的宽度（build 时按文字量出），拖动时按它把手指位置换成段号。
+  void _onPositionChanged() {
+    if (widget.values.isEmpty) return;
+    final next = _position.value.round().clamp(0, widget.values.length - 1);
+    if (_preview.value != next) _preview.value = next;
+  }
+
+  void _onPositionStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed || status == AnimationStatus.dismissed) {
+      _settlingIndex = null;
+    }
+    _syncInteraction();
+  }
+
+  void _onPressStatus(AnimationStatus _) => _syncInteraction();
+
+  void _syncInteraction() {
+    final active = _dragging || _position.isAnimating || _press.isAnimating;
+    if (active && _releaseInteraction == null) {
+      _releaseInteraction = campusInteractionActive.acquire();
+    } else if (!active && _releaseInteraction != null) {
+      _releaseInteraction!();
+      _releaseInteraction = null;
+    }
+  }
+
+  void _settle(int index) {
+    if (_reduced) {
+      _settlingIndex = null;
+      _position.value = index.toDouble();
+      _syncInteraction();
+      return;
+    }
+    if (_position.isAnimating && _settlingIndex == index) return;
+    _settlingIndex = index;
+    _position.animateTo(index.toDouble(), duration: const Duration(milliseconds: 260), curve: Curves.easeOutCubic);
+    _syncInteraction();
+  }
+
+  // 各段的宽度（build 时按文字量出并缓存），拖动时按它把手指位置换成段号。
   List<double> _widths = const [];
 
   // 手指落在第几段（小数）：在相邻两段中心之间按距离插值，选中块中心跟着手指走。
@@ -69,11 +115,33 @@ class _CampusSegmentedState<T> extends State<CampusSegmented<T>> with TickerProv
   // 各段宽度：等分放得下最长的文字就等分（同 iOS 分段控件）；放不下时按文字宽度分配，剩下的平分（同 apportionsSegmentWidthsByContent），
   // 大字号下「跟随系统」不再被截成「跟随系…」；连按文字分都放不下才退回等分、末尾省略。
   List<double> _segmentWidths(BuildContext context, double total) {
+    final scaler = MediaQuery.textScalerOf(context);
+    final font = Theme.of(context).textTheme.bodyMedium?.fontFamily;
+    final labels = [for (final value in widget.values) widget.label(value)];
+    if (_widths.length == labels.length &&
+        _cachedWidth == total &&
+        _cachedScaler == scaler &&
+        _cachedFont == font &&
+        _labelsMatch(labels)) {
+      return _widths;
+    }
     final count = widget.values.length;
-    final needs = [for (final value in widget.values) campusTextWidth(context, widget.label(value), style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)) + 16 + 6];
+    final needs = [for (final text in labels) campusTextWidth(context, text, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)) + 16 + 6];
     final sum = needs.reduce((a, b) => a + b);
-    if (total / count >= needs.reduce(math.max) || sum > total) return List.filled(count, total / count);
-    return [for (final need in needs) need + (total - sum) / count];
+    _cachedWidth = total;
+    _cachedScaler = scaler;
+    _cachedFont = font;
+    _cachedLabels = labels;
+    if (total / count >= needs.reduce(math.max) || sum > total) return _widths = List.filled(count, total / count);
+    return _widths = [for (final need in needs) need + (total - sum) / count];
+  }
+
+  bool _labelsMatch(List<String> labels) {
+    if (_cachedLabels.length != labels.length) return false;
+    for (var i = 0; i < labels.length; i++) {
+      if (_cachedLabels[i] != labels[i]) return false;
+    }
+    return true;
   }
 
   // 选中块在小数段号 position 处的左缘与宽度（相邻两段之间插值）。
@@ -89,7 +157,7 @@ class _CampusSegmentedState<T> extends State<CampusSegmented<T>> with TickerProv
     if (context == null || _widths.isEmpty) return null;
     final box = context.findRenderObject()! as RenderBox;
     final local = box.globalToLocal(global);
-    if (! (Offset.zero & box.size).inflate(8).contains(local)) return null;
+    if (!(Offset.zero & box.size).inflate(8).contains(local)) return null;
     var edge = 0.0;
     for (var index = 0; index < _widths.length - 1; index++) {
       edge += _widths[index];
@@ -104,13 +172,14 @@ class _CampusSegmentedState<T> extends State<CampusSegmented<T>> with TickerProv
     _press.reverse();
     if (_dragging) {
       _dragging = false;
-      final index = commit ? _position.value.round() : _selectedIndex;
+      final index = commit ? _position.value.round().clamp(0, widget.values.length - 1) : _selectedIndex;
       _settle(index);
       if (commit && index != _selectedIndex) widget.onSelected!(widget.values[index]);
       return;
     }
     // 嵌在纵向滚动列表底部时，高分屏拇指点按轻微纵偏（>8dp）会让外层滚动器抢赢竞技场并取消 InkWell.onTap；
     // 只要不是真正在纵向滑列表（位移不超 _tapSlop），松手仍按落点段提交，并同 InkWell.onTap 去重。
+    // 保留点击已选中段仍通知 onSelected 的语义（appearance_page 限档重试「完整」依赖此行为）。
     if (!commit || _movedTooFar || upGlobal == null || widget.onSelected == null) return;
     final index = _tappedIndex(upGlobal);
     if (index == null) return;
@@ -121,13 +190,28 @@ class _CampusSegmentedState<T> extends State<CampusSegmented<T>> with TickerProv
   @override
   void didUpdateWidget(CampusSegmented<T> oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.selected != widget.selected && !_dragging) _settle(_selectedIndex);
+    if (widget.values.isEmpty) return;
+    final selected = _selectedIndex.clamp(0, widget.values.length - 1);
+    if (_settlingIndex != null && _settlingIndex! >= widget.values.length) {
+      _settlingIndex = null;
+    }
+    if (oldWidget.selected != widget.selected && !_dragging) {
+      _settle(selected);
+    } else if (!_dragging && !_position.isAnimating && (_position.value - selected).abs() > 0.001) {
+      _position.value = selected.toDouble();
+    }
   }
 
   @override
   void dispose() {
+    _releaseInteraction?.call();
+    _releaseInteraction = null;
+    _position.removeListener(_onPositionChanged);
+    _position.removeStatusListener(_onPositionStatus);
+    _press.removeStatusListener(_onPressStatus);
     _position.dispose();
     _press.dispose();
+    _preview.dispose();
     super.dispose();
   }
 
@@ -136,121 +220,155 @@ class _CampusSegmentedState<T> extends State<CampusSegmented<T>> with TickerProv
     final palette = CampusPalette.of(context);
     final count = widget.values.length;
     final enabled = widget.onSelected != null;
-    return SizedBox(
-      // 标准字号下 48，字号变大时只按文字那一行多出来的高度长（campusLineGrowth），槽与选中块的边距不跟着放大；以前是 48 × 字号倍数。
-      height: 48 + campusLineGrowth(context, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-      child: LayoutBuilder(builder: (context, constraints) {
-      _widths = _segmentWidths(context, constraints.maxWidth);
-      return Listener(
-        onPointerDown: (event) {
-          if (!enabled) return;
-          _pointer = event.pointer;
-          _downGlobal = event.position;
-          _movedTooFar = false;
-          _tapHandled = false;
-          _dragging = false;
-          if (!_reduced) _press.forward();
-        },
-        onPointerMove: (event) {
-          if (event.pointer != _pointer || _dragging || _downGlobal == null) return;
-          if ((event.position - _downGlobal!).distance > _tapSlop) {
-            _movedTooFar = true;
-            _press.reverse();
-          }
-        },
-        onPointerUp: (event) {
-          if (event.pointer == _pointer) _release(commit: true, upGlobal: event.position);
-        },
-        onPointerCancel: (event) {
-          if (event.pointer == _pointer) _release(commit: false);
-        },
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          dragStartBehavior: DragStartBehavior.down,
-          onHorizontalDragStart: enabled ? (details) {
-            _dragging = true;
-            _position.stop();
-            _position.value = _slotAt(details.globalPosition);
-          } : null,
-          onHorizontalDragUpdate: enabled ? (details) {
-            final previous = _position.value.round();
-            _position.value = _slotAt(details.globalPosition);
-            if (_position.value.round() != previous) HapticFeedback.selectionClick();
-          } : null,
-          child: AnimatedBuilder(
-            animation: Listenable.merge([_position, _press]),
-            builder: (context, _) {
-              final preview = _position.value.round();
-              return Stack(children: [
-                Positioned.fill(child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: DecoratedBox(
-                    key: _trackKey,
-                    decoration: ShapeDecoration(color: palette.onSurface.withValues(alpha: palette.isDark ? .10 : .06), shape: const StadiumBorder()),
-                    child: Builder(builder: (context) {
-                      final (left, width) = _pill(_position.value);
-                      return Stack(children: [
-                        Positioned(
-                          left: left,
-                          top: 0,
-                          bottom: 0,
-                          width: width,
-                          child: Transform.scale(
-                            scale: 1 - .05 * _press.value,
-                            child: Padding(
-                              padding: const EdgeInsets.all(3),
-                              child: DecoratedBox(
-                                key: const ValueKey('segment-pill'),
-                                decoration: ShapeDecoration(
-                                  color: palette.surface,
-                                  shape: StadiumBorder(side: palette.isDark ? BorderSide(color: palette.outlineSubtle) : BorderSide.none),
-                                  shadows: palette.isDark ? null : [BoxShadow(color: palette.onSurface.withValues(alpha: .12), blurRadius: 6, offset: const Offset(0, 1))],
+    final pillChild = Padding(
+      padding: const EdgeInsets.all(3),
+      child: DecoratedBox(
+        key: const ValueKey('segment-pill'),
+        decoration: ShapeDecoration(
+          color: palette.surface,
+          shape: StadiumBorder(side: palette.isDark ? BorderSide(color: palette.outlineSubtle) : BorderSide.none),
+          shadows: palette.isDark ? null : [BoxShadow(color: palette.onSurface.withValues(alpha: .12), blurRadius: 6, offset: const Offset(0, 1))],
+        ),
+      ),
+    );
+    return RepaintBoundary(
+      child: SizedBox(
+        // 标准字号下 48，字号变大时只按文字那一行多出来的高度长（campusLineGrowth），槽与选中块的边距不跟着放大；以前是 48 × 字号倍数。
+        height: 48 + campusLineGrowth(context, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+        child: LayoutBuilder(builder: (context, constraints) {
+          final widths = _segmentWidths(context, constraints.maxWidth);
+          final equalWidths = widths.isNotEmpty && widths.every((w) => (w - widths.first).abs() < 0.01);
+          return Listener(
+            onPointerDown: (event) {
+              if (!enabled) return;
+              _pointer = event.pointer;
+              _downGlobal = event.position;
+              _movedTooFar = false;
+              _tapHandled = false;
+              _dragging = false;
+              if (!_reduced) _press.forward();
+            },
+            onPointerMove: (event) {
+              if (event.pointer != _pointer || _dragging || _downGlobal == null) return;
+              if ((event.position - _downGlobal!).distance > _tapSlop) {
+                _movedTooFar = true;
+                _press.reverse();
+              }
+            },
+            onPointerUp: (event) {
+              if (event.pointer == _pointer) _release(commit: true, upGlobal: event.position);
+            },
+            onPointerCancel: (event) {
+              if (event.pointer == _pointer) _release(commit: false);
+            },
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              dragStartBehavior: DragStartBehavior.down,
+              onHorizontalDragStart: enabled ? (details) {
+                _dragging = true;
+                _settlingIndex = null;
+                _position.stop();
+                _position.value = _slotAt(details.globalPosition);
+                _syncInteraction();
+              } : null,
+              onHorizontalDragUpdate: enabled ? (details) {
+                final previous = _position.value.round();
+                _position.value = _slotAt(details.globalPosition);
+                if (_position.value.round() != previous) HapticFeedback.selectionClick();
+              } : null,
+              child: Stack(children: [
+                Positioned.fill(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: DecoratedBox(
+                      key: _trackKey,
+                      decoration: ShapeDecoration(color: palette.onSurface.withValues(alpha: palette.isDark ? .10 : .06), shape: const StadiumBorder()),
+                      child: equalWidths
+                          // 等宽分段（绝大多数二/三段场景）：选中块全程走零布局 Transform.translate + Transform.scale，
+                          // 不触发 RenderStack 重排，也不重建文字行。
+                          ? Stack(children: [
+                              Positioned(
+                                left: 0,
+                                top: 0,
+                                bottom: 0,
+                                width: widths.first,
+                                child: AnimatedBuilder(
+                                  animation: _pillMotion,
+                                  child: pillChild,
+                                  builder: (context, child) {
+                                    final left = widths.first * _position.value.clamp(0.0, (count - 1).toDouble());
+                                    return Transform.translate(
+                                      offset: Offset(left, 0),
+                                      child: Transform.scale(scale: 1 - .05 * _press.value, child: child),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ])
+                          : AnimatedBuilder(
+                              animation: _pillMotion,
+                              child: pillChild,
+                              builder: (context, child) {
+                                final (left, width) = _pill(_position.value);
+                                return Stack(children: [
+                                  Positioned(
+                                    left: left,
+                                    top: 0,
+                                    bottom: 0,
+                                    width: width,
+                                    child: Transform.scale(scale: 1 - .05 * _press.value, child: child),
+                                  ),
+                                ]);
+                              },
+                            ),
+                    ),
+                  ),
+                ),
+                // 文字行仅在选中段跨过中点切换整数段号时刷新一次字重与前景色，滑动全程其余帧零重建。
+                ValueListenableBuilder<int>(
+                  valueListenable: _preview,
+                  builder: (context, preview, _) => Row(children: [
+                    for (var index = 0; index < count; index++)
+                      SizedBox(
+                        width: widths[index],
+                        child: Semantics(
+                          button: true,
+                          enabled: enabled,
+                          selected: widget.values[index] == widget.selected,
+                          child: InkWell(
+                            customBorder: const StadiumBorder(),
+                            onTap: enabled ? () {
+                              if (_tapHandled) {
+                                _tapHandled = false;
+                                return;
+                              }
+                              widget.onSelected!(widget.values[index]);
+                            } : null,
+                            child: Center(
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 8),
+                                child: Text(
+                                  widget.label(widget.values[index]),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: index == preview ? FontWeight.w600 : FontWeight.w500,
+                                    color: index == preview ? palette.onSurface : palette.onSurfaceVariant,
+                                  ),
                                 ),
                               ),
                             ),
                           ),
                         ),
-                      ]);
-                    }),
-                  ),
-                )),
-                Row(children: [
-                  for (var index = 0; index < count; index++)
-                    SizedBox(width: _widths[index], child: Semantics(
-                      button: true,
-                      enabled: enabled,
-                      selected: widget.values[index] == widget.selected,
-                      child: InkWell(
-                        customBorder: const StadiumBorder(),
-                        onTap: enabled ? () {
-                          if (_tapHandled) {
-                            _tapHandled = false;
-                            return;
-                          }
-                          widget.onSelected!(widget.values[index]);
-                        } : null,
-                        child: Center(child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                          child: Text(
-                            widget.label(widget.values[index]),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 15,
-                              fontWeight: index == preview ? FontWeight.w600 : FontWeight.w500,
-                              color: index == preview ? palette.onSurface : palette.onSurfaceVariant,
-                            ),
-                          ),
-                        )),
                       ),
-                    )),
-                ]),
-              ]);
-            },
-          ),
-        ),
-      );
-      }),
+                  ]),
+                ),
+              ]),
+            ),
+          );
+        }),
+      ),
     );
   }
 }

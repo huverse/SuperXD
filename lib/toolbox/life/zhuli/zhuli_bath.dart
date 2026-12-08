@@ -82,9 +82,11 @@ class ZhuliBath {
 
   // 预先连上蓝牙设备（洗浴页打开时、点关水弹确认时就连，点下去只剩命令帧的来回；11-23 真机开水 5.1 秒里扫描连接发现服务占 2.4 秒）。
   // 连好的交给 start 或 end；用不上由调用方 disconnect。ask 为假时不弹权限框（页面打开时预先连）。
-  Future<ZhuliBleLink> link(ZhuliDevice device, {bool ask = true}) async {
+  Future<ZhuliBleLink> link(ZhuliDevice device, {bool ask = true}) => linkTarget(bleName: device.bleName, bleMac: device.bleMac, ask: ask);
+
+  Future<ZhuliBleLink> linkTarget({required String bleName, required String bleMac, bool ask = true}) async {
     final link = _link();
-    await link.connect(bleName: device.bleName, bleMac: device.bleMac, ask: ask);
+    await link.connect(bleName: bleName, bleMac: bleMac, ask: ask);
     return link;
   }
 
@@ -112,6 +114,7 @@ class ZhuliBath {
         campusLog('[Zhuli] action=bath_start_frame reason=${error.failure.name}');
         throw ZhuliException(ZhuliFailure.rejected, '${error.message}（水没开，这一单的结果在订单里看）');
       }
+      campusLog('[Zhuli] action=ble_step step=start_frame ms=${watch.elapsedMilliseconds}');
       await _run((session) => _client.bleStarted(session, deviceId: device.id, orderId: order.orderId, reply: reply));
       campusLog('[Zhuli] action=ble_step step=started ms=${watch.elapsedMilliseconds}');
       return order;
@@ -191,11 +194,16 @@ class ZhuliBath {
       final hello = await helloing;
       final greeting = await link.exchange(hello, zhuliHandshakeReply);
       final handshake = await _run((session) => _client.bleHandshake(session, device.id, greeting));
+      // 补传历史单的命令帧只依赖 device.id 与 isn（只读取帧字节，不写订单也不并发结算）：
+      // 若握手带费率帧，取历史帧与写费率帧并行发出；补传历史单（end_consume_response）仍严格先于 work 下单完成。
+      final Future<String?>? historyFrame = !handshake.occupied ? _fetchHistoryFrame(device, handshake.isn) : null;
+      if (historyFrame != null) unawaited(historyFrame.then<void>((_) {}, onError: (Object _) {}));
       if (handshake.rateCommand case final rate?) await link.exchange(rate, zhuliRateReply);
       campusLog('[Zhuli] action=ble_step step=handshake ms=${watch.elapsedMilliseconds}');
       // [人工决策-2026-11-23 17:45:58] 补传历史单传完才交给 work 下单或关水（同原 App，设备被占用时不补传）：11-23 真机 AQ5PSNDF 上下单与补传一起发，
       // 补传撞在下单处理中被住理回 device_busy；补传是结算别人在设备上直接关水那一单、退回预扣的路，用户选了不靠住理没公开的并发规则，开水宁可慢约 0.25 秒。
-      if (!handshake.occupied) await _history(link, device, handshake.isn);
+      if (historyFrame != null) await _history(link, device, historyFrame);
+      campusLog('[Zhuli] action=ble_step step=history ms=${watch.elapsedMilliseconds}');
       return await work(link, handshake);
     } finally {
       await receipts.cancel();
@@ -203,10 +211,21 @@ class ZhuliBath {
     }
   }
 
-  // 补传设备里还没交给服务端的单（同原 App：失败不影响开关水；没有历史单时住理不给帧）。
-  Future<void> _history(ZhuliBleLink link, ZhuliDevice device, String isn) async {
+  Future<String?> _fetchHistoryFrame(ZhuliDevice device, String isn) async {
     try {
-      final frame = await _run((session) => _client.bleHistoryFrame(session, device.id, isn));
+      return await _run((session) => _client.bleHistoryFrame(session, device.id, isn));
+    } on ZhuliException catch (error) {
+      if (error.failure == ZhuliFailure.notSignedIn || error.failure == ZhuliFailure.captchaRequired) rethrow;
+      campusLog('[Zhuli] action=ble_history reason=${error.failure.name}');
+      return null;
+    }
+  }
+
+  // 补传设备里还没交给服务端的单（同原 App：失败不影响开关水；没有历史单时住理不给帧）。
+  Future<void> _history(ZhuliBleLink link, ZhuliDevice device, Future<String?> frameFuture) async {
+    try {
+      final frame = await frameFuture;
+      if (frame == null) return;
       final reply = await link.exchange(frame, zhuliHistoryReply);
       await _run((session) => _client.bleEnded(session, device.id, reply));
     } on ZhuliException catch (error) {

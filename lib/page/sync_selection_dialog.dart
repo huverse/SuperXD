@@ -63,7 +63,7 @@ class _SyncSelectionDialogState extends State<_SyncSelectionDialog> {
   @override
   Widget build(BuildContext context) => CampusGlassDialog(
     title: const Text('同步范围'),
-    content: SizedBox(width: 440, child: SingleChildScrollView(child: Column(
+    content: SizedBox(width: 440, child: SingleChildScrollView(child: Material(type: MaterialType.transparency, child: Column(
       mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         // 放不下一行时「刷新学年」整个换到下一行，不把「选择学年」挤成两行。
@@ -95,7 +95,7 @@ class _SyncSelectionDialogState extends State<_SyncSelectionDialog> {
           ),
         const BalancedText('覆盖所选学年已公布的学期', style: TextStyle(fontSize: 14)),
       ],
-    ))),
+    )))),
     actions: [
       TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
       FilledButton(onPressed: _loading || _contents.isEmpty || _selectedYears.isEmpty ? null : () => Navigator.pop(context, SyncSelection(years: _selectedYears, contents: _contents)), child: const Text('开始同步')),

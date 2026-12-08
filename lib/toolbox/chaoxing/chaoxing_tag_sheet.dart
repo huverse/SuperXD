@@ -259,12 +259,15 @@ class _AccountTagsDialogState extends State<_AccountTagsDialog> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 for (final tag in tags)
-                  CheckboxListTile(
-                    contentPadding: EdgeInsets.zero,
-                    controlAffinity: ListTileControlAffinity.leading,
-                    value: _selected.contains(tag.id),
-                    onChanged: (value) => setState(() => value == true ? _selected.add(tag.id) : _selected.remove(tag.id)),
-                    title: ChaoxingTagLabel(tag: tag),
+                  Material(
+                    type: MaterialType.transparency,
+                    child: CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      controlAffinity: ListTileControlAffinity.leading,
+                      value: _selected.contains(tag.id),
+                      onChanged: (value) => setState(() => value == true ? _selected.add(tag.id) : _selected.remove(tag.id)),
+                      title: ChaoxingTagLabel(tag: tag),
+                    ),
                   ),
               ],
             ),

@@ -37,7 +37,7 @@ String? zhuliMac(String text) {
 
 // 本机记着的一台设备：设备号、名字与位置（1号楼 2层 201），列表里给人认。
 class ZhuliDeviceEntry {
-  const ZhuliDeviceEntry({required this.id, required this.name, required this.place, this.mode, this.channel});
+  const ZhuliDeviceEntry({required this.id, required this.name, required this.place, this.mode, this.channel, this.bleName, this.bleMac});
   final int id;
   final String name;
   final String place;
@@ -45,15 +45,41 @@ class ZhuliDeviceEntry {
   final String? mode;
   // 两用设备上次选的通道（4 蓝牙，其余是云端的通道号），下次打开默认用它；没选过为空。
   final int? channel;
+  // 设备的蓝牙广播名与地址，下次打开洗浴页可与查设备并行提前发起蓝牙预连接。
+  final String? bleName;
+  final String? bleMac;
 
-  factory ZhuliDeviceEntry.of(ZhuliDevice device) => ZhuliDeviceEntry(id: device.id, name: device.distinctName ?? '', place: device.place, mode: device.modeLabel);
+  factory ZhuliDeviceEntry.of(ZhuliDevice device) => ZhuliDeviceEntry(
+    id: device.id,
+    name: device.distinctName ?? '',
+    place: device.place,
+    mode: device.modeLabel,
+    bleName: device.bleName.isEmpty ? null : device.bleName,
+    bleMac: device.bleMac.isEmpty ? null : device.bleMac,
+  );
 
   // 列表里的一行说明：设备号、和房间不同的设备名、有哪几路。
   String get detail => [if (name.isNotEmpty && !place.endsWith(name)) name, '设备号 $id', ?mode].join(' · ');
 
-  ZhuliDeviceEntry merged(ZhuliDeviceEntry? known) => ZhuliDeviceEntry(id: id, name: name, place: place, mode: mode ?? known?.mode, channel: channel ?? known?.channel);
+  ZhuliDeviceEntry merged(ZhuliDeviceEntry? known) => ZhuliDeviceEntry(
+    id: id,
+    name: name,
+    place: place,
+    mode: mode ?? known?.mode,
+    channel: channel ?? known?.channel,
+    bleName: bleName ?? known?.bleName,
+    bleMac: bleMac ?? known?.bleMac,
+  );
 
-  Map<String, Object> toJson() => {'id': id, 'name': name, 'place': place, 'mode': ?mode, 'channel': ?channel};
+  Map<String, Object> toJson() => {
+    'id': id,
+    'name': name,
+    'place': place,
+    'mode': ?mode,
+    'channel': ?channel,
+    'bleName': ?bleName,
+    'bleMac': ?bleMac,
+  };
 }
 
 // 一个账号的两份设备列表（用户 11-22 选「两份」）：最近使用自动记，最多 zhuliRecentLimit 台、新的在前；
@@ -114,6 +140,8 @@ class ZhuliDeviceStore {
             place: item['place'] as String,
             mode: item['mode'] is String ? item['mode'] as String : null,
             channel: item['channel'] is int ? item['channel'] as int : null,
+            bleName: item['bleName'] is String ? item['bleName'] as String : null,
+            bleMac: item['bleMac'] is String ? item['bleMac'] as String : null,
           ),
   ].take(limit).toList();
 
@@ -144,7 +172,17 @@ class ZhuliDeviceStore {
   // 两用设备选了走哪一路：最近使用与常用设备里这台都记下，下次默认用它。
   Future<ZhuliDeviceLists> prefer(String phone, int deviceId, int channel) => _lock.synchronized(() async {
     final lists = await load(phone);
-    ZhuliDeviceEntry pick(ZhuliDeviceEntry item) => item.id == deviceId ? ZhuliDeviceEntry(id: item.id, name: item.name, place: item.place, mode: item.mode, channel: channel) : item;
+    ZhuliDeviceEntry pick(ZhuliDeviceEntry item) => item.id == deviceId
+        ? ZhuliDeviceEntry(
+            id: item.id,
+            name: item.name,
+            place: item.place,
+            mode: item.mode,
+            channel: channel,
+            bleName: item.bleName,
+            bleMac: item.bleMac,
+          )
+        : item;
     return _save(phone, (recent: [for (final item in lists.recent) pick(item)], favorites: [for (final item in lists.favorites) pick(item)]));
   });
 

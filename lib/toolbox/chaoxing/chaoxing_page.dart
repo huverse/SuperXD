@@ -310,31 +310,37 @@ class _ChaoxingPageState extends State<ChaoxingPage> {
               Flexible(
                 child: ListView(
                   shrinkWrap: true,
-                  padding: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.fromLTRB(8, 0, 8, 12),
                   children: [
                     for (final item in controller.accountList)
-                      ListTile(
-                        title: Text(item.displayName, style: const TextStyle(fontSize: 16)),
-                        subtitle: DotSeparatedText(
-                          [
-                            item.schoolName.isEmpty ? '学习通' : item.schoolName,
-                            chaoxingMaskedPhone(item.phoneNumber),
-                            ?controller.ownerLabelOf(item),
-                            ?item.sessionLabel,
-                            ?item.deviceCodeLabel,
-                          ].join(' · '),
-                          style: const TextStyle(fontSize: 14),
+                      // 滚动区内每行自带透明 Material，防止选中底色与点击水波纹画到弹层外层 Material 上溢出盖住固定标题栏。
+                      Material(
+                        type: MaterialType.transparency,
+                        child: ListTile(
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                          title: Text(item.displayName, style: const TextStyle(fontSize: 16)),
+                          subtitle: DotSeparatedText(
+                            [
+                              item.schoolName.isEmpty ? '学习通' : item.schoolName,
+                              chaoxingMaskedPhone(item.phoneNumber),
+                              ?controller.ownerLabelOf(item),
+                              ?item.sessionLabel,
+                              ?item.deviceCodeLabel,
+                            ].join(' · '),
+                            style: const TextStyle(fontSize: 14),
+                          ),
+                          // 当前账号这一行着选中色，不另画对号（人工决策见 theme/campus_glass_controls.dart 的 CampusGlassChip）。
+                          selected: item.phoneNumber == controller.current?.phoneNumber,
+                          selectedTileColor: CampusPalette.of(context).surfaceSelected,
+                          selectedColor: CampusPalette.of(context).onSurface,
+                          onTap: () {
+                            Navigator.pop(context);
+                            controller.select(item).catchError((Object error, StackTrace stack) {
+                              campusLog('[Chaoxing] action=select errorType=${error.runtimeType}\n$stack');
+                            });
+                          },
                         ),
-                        // 当前账号这一行着选中色，不另画对号（人工决策见 theme/campus_glass_controls.dart 的 CampusGlassChip）。
-                        selected: item.phoneNumber == controller.current?.phoneNumber,
-                        selectedTileColor: CampusPalette.of(context).surfaceSelected,
-                        selectedColor: CampusPalette.of(context).onSurface,
-                        onTap: () {
-                          Navigator.pop(context);
-                          controller.select(item).catchError((Object error, StackTrace stack) {
-                            campusLog('[Chaoxing] action=select errorType=${error.runtimeType}\n$stack');
-                          });
-                        },
                       ),
                   ],
                 ),

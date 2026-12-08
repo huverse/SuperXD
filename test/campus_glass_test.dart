@@ -966,6 +966,60 @@ void main() {
       expect(selected, 'full');
     });
 
+    testWidgets('分段控件优化：等宽滑动零重排、滑动与拖动期暂停背景动画并保留重复点选回调', (tester) async {
+      var selected = 0;
+      final commits = <int>[];
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          body: Center(
+            child: SizedBox(
+              width: 300,
+              child: StatefulBuilder(
+                builder: (context, update) => CampusSegmented<int>(
+                  values: const [0, 1, 2],
+                  selected: selected,
+                  label: (index) => ['天', '学期', '学年'][index],
+                  onSelected: (index) {
+                    commits.add(index);
+                    update(() => selected = index);
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      ));
+      // 外层有独立 RepaintBoundary，等宽选中块通过 Transform 平移缩放（零重排）。
+      final seg = find.byType(CampusSegmented<int>);
+      expect(find.descendant(of: seg, matching: find.byType(RepaintBoundary)), findsWidgets);
+      final pill = find.byKey(const ValueKey('segment-pill'));
+      expect(find.ancestor(of: pill, matching: find.byType(Transform)), findsAtLeastNWidgets(2));
+      expect(campusInteractionActive.value, isFalse);
+
+      // 点按触发滑动动画：期间暂停背景动画，落定后释放。
+      await tester.tap(find.text('学年'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(campusInteractionActive.value, isTrue);
+      await tester.pumpAndSettle();
+      expect(campusInteractionActive.value, isFalse);
+      expect(commits, [2]);
+
+      // 重复点当前已选中段仍按契约回调（外观页限档重试「完整」依赖此行为）。
+      await tester.tap(find.text('学年'));
+      await tester.pumpAndSettle();
+      expect(commits, [2, 2]);
+
+      // 动画中途销毁不泄漏交互占位。
+      await tester.tap(find.text('天'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 30));
+      expect(campusInteractionActive.value, isTrue);
+      await tester.pumpWidget(const SizedBox());
+      expect(campusInteractionActive.value, isFalse);
+    });
+
     test('越界用弹性回弹、不加拉伸滤镜，显式夹紧的列表仍夹紧', () {
       const behavior = CampusScrollBehavior();
       final context = _FakeContext();

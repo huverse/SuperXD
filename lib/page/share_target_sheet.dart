@@ -104,31 +104,37 @@ class _ShareSheetState extends State<_ShareSheet> {
 
   Widget _friendTile(SocialFriend friend, CampusPalette colors) {
     if (!_started) {
-      return CheckboxListTile(
-        contentPadding: EdgeInsets.zero,
-        controlAffinity: ListTileControlAffinity.leading,
-        title: Text(friend.displayName),
-        value: _selected.contains(friend.deviceId),
-        onChanged: (value) => setState(() => value == true ? _selected.add(friend.deviceId) : _selected.remove(friend.deviceId)),
+      return Material(
+        type: MaterialType.transparency,
+        child: CheckboxListTile(
+          contentPadding: EdgeInsets.zero,
+          controlAffinity: ListTileControlAffinity.leading,
+          title: Text(friend.displayName),
+          value: _selected.contains(friend.deviceId),
+          onChanged: (value) => setState(() => value == true ? _selected.add(friend.deviceId) : _selected.remove(friend.deviceId)),
+        ),
       );
     }
-    return ListTile(
-      contentPadding: EdgeInsets.zero,
-      title: Text(friend.displayName),
-      subtitle: switch (_results[friend.deviceId]) {
-        null => null,
-        '' => null,
-        final code => Text(socialErrorText(code), style: TextStyle(fontSize: 14, color: colors.danger)),
-      },
-      trailing: switch (_results[friend.deviceId]) {
-        null => const SizedBox(width: 24, height: 24, child: CampusLoader(size: 24)),
-        '' => Row(mainAxisSize: MainAxisSize.min, children: [
-          CampusIcon(CampusIcons.success, color: colors.onSurfaceVariant),
-          const SizedBox(width: 4),
-          Text('已发送', style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)),
-        ]),
-        _ => CampusIcon(CampusIcons.warning, color: colors.danger),
-      },
+    return Material(
+      type: MaterialType.transparency,
+      child: ListTile(
+        contentPadding: EdgeInsets.zero,
+        title: Text(friend.displayName),
+        subtitle: switch (_results[friend.deviceId]) {
+          null => null,
+          '' => null,
+          final code => Text(socialErrorText(code), style: TextStyle(fontSize: 14, color: colors.danger)),
+        },
+        trailing: switch (_results[friend.deviceId]) {
+          null => const SizedBox(width: 24, height: 24, child: CampusLoader(size: 24)),
+          '' => Row(mainAxisSize: MainAxisSize.min, children: [
+            CampusIcon(CampusIcons.success, color: colors.onSurfaceVariant),
+            const SizedBox(width: 4),
+            Text('已发送', style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)),
+          ]),
+          _ => CampusIcon(CampusIcons.warning, color: colors.danger),
+        },
+      ),
     );
   }
 
@@ -142,16 +148,19 @@ class _ShareSheetState extends State<_ShareSheet> {
         padding: const EdgeInsets.only(bottom: 8),
         child: Text(shareCardSummary(widget.card), maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)),
       ),
-      if (widget.nearby case final nearby? when !_started) ListTile(
-        contentPadding: EdgeInsets.zero,
-        leading: const CampusIcon(CampusIcons.nearby),
-        title: const Text('面对面发送'),
-        subtitle: Text('两人都打开面对面，经蓝牙发送', style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)),
-        trailing: const CampusIcon(CampusIcons.next),
-        onTap: () {
-          Navigator.pop(context);
-          nearby();
-        },
+      if (widget.nearby case final nearby? when !_started) Material(
+        type: MaterialType.transparency,
+        child: ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const CampusIcon(CampusIcons.nearby),
+          title: const Text('面对面发送'),
+          subtitle: Text('两人都打开面对面，经蓝牙发送', style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant)),
+          trailing: const CampusIcon(CampusIcons.next),
+          onTap: () {
+            Navigator.pop(context);
+            nearby();
+          },
+        ),
       ),
     ]);
     return Padding(
