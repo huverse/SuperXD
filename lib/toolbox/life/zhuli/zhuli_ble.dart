@@ -45,7 +45,8 @@ final _serviceUuid = UUID.fromString('0000ff12-0000-1000-8000-00805f9b34fb');
 final _writeUuid = UUID.fromString('0000ff01-0000-1000-8000-00805f9b34fb');
 final _notifyUuid = UUID.fromString('0000ff02-0000-1000-8000-00805f9b34fb');
 const _scanTimeout = Duration(seconds: 5);
-const _directConnectTimeout = Duration(seconds: 3);
+// 安卓直连在真机命中仅需 ~440ms；1.5 秒未连上即快速取消并回退扫描，避免设备刚断连重建广播时白等 3 秒。
+const _directConnectTimeout = Duration(milliseconds: 1500);
 const _connectTimeout = Duration(seconds: 6);
 const _connectAttempts = 3;
 const _connectPause = Duration(milliseconds: 1500);
