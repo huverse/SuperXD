@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -135,17 +136,36 @@ class _NativeAppearanceSyncState extends State<NativeAppearanceSync> {
 
 // 低电量模式（iOS 的低电量模式、安卓的省电模式）：开着时装饰动效停下（见 campus_motion.dart 的 CampusMotion，同苹果建议低电量时减少动画）。
 // 原生在开关时发 lowPower 过来；当前状态由组合根启动时经 watchNativeLowPower 要一次（测试里不向原生要）。
-final ValueNotifier<bool> _lowPower = () {
-  final lowPower = ValueNotifier(false);
-  _nativeUi.setMethodCallHandler((call) async {
-    if (call.method == 'lowPower') lowPower.value = call.arguments == true;
-  });
-  return lowPower;
-}();
+// 锁屏解锁或从后台切回前台重建 SurfaceView 时，原生亦经同一通道发回 surfaceWake，立即请求强制帧并唤醒交换链，避免等待数秒白屏。
+final ValueNotifier<bool> _lowPower = ValueNotifier(false);
+final ValueNotifier<int> _surfaceWake = ValueNotifier(0);
+bool _nativeUiBound = false;
 
-ValueListenable<bool> get nativeLowPower => _lowPower;
+void _ensureNativeUiHandler() {
+  if (_nativeUiBound) return;
+  _nativeUiBound = true;
+  _nativeUi.setMethodCallHandler((call) async {
+    if (call.method == 'lowPower') {
+      _lowPower.value = call.arguments == true;
+    } else if (call.method == 'surfaceWake') {
+      _surfaceWake.value++;
+      SchedulerBinding.instance.scheduleForcedFrame();
+    }
+  });
+}
+
+ValueListenable<bool> get nativeLowPower {
+  _ensureNativeUiHandler();
+  return _lowPower;
+}
+
+ValueListenable<int> get nativeSurfaceWake {
+  _ensureNativeUiHandler();
+  return _surfaceWake;
+}
 
 Future<void> watchNativeLowPower() async {
+  _ensureNativeUiHandler();
   try {
     _lowPower.value = await _nativeUi.invokeMethod<bool>('lowPower') == true;
   } catch (error, stack) {

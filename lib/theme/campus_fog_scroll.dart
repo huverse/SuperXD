@@ -67,7 +67,7 @@ class _CampusFogScrollState extends State<CampusFogScroll> {
           ),
         ),
       )),
-      if (widget.blur) Positioned(left: 0, top: 0, right: 0, height: band + 16, child: RepaintBoundary(child: _FogBlur(cover: _cover))),
+      Positioned(left: 0, top: 0, right: 0, height: band + 16, child: RepaintBoundary(child: _FogBlur(cover: _cover, enabled: widget.blur))),
       Positioned(left: 0, top: padding.top, right: 0, height: widget.headerHeight, child: widget.header),
     ]);
   }
@@ -165,19 +165,23 @@ class _RenderTopFogMask extends RenderProxyBox {
 }
 
 class _FogBlur extends StatelessWidget {
-  const _FogBlur({required this.cover});
+  const _FogBlur({required this.cover, required this.enabled});
   final ValueNotifier<double> cover;
+  final bool enabled;
 
   @override
-  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
-    valueListenable: campusGlassReady,
-    builder: (context, ready, _) {
-      // 着色器由组合根初始化玻璃时预热（LiquidGlassWidgets.initialize + warmCampusGlassPipelines），完整档要等它就绪。
-      if (CampusGlassScope.tierOf(context, ready: ready) != CampusGlassTier.full || !ui.ImageFilter.isShaderFilterSupported) return const SizedBox.shrink();
-      return IgnorePointer(child: ValueListenableBuilder<double>(
-        valueListenable: cover,
-        builder: (context, cover, _) => cover <= 0 ? const SizedBox.shrink() : liquid.ProgressiveBlur(maxSigma: _fogSigma * cover, falloff: 1),
-      ));
-    },
-  );
+  Widget build(BuildContext context) {
+    if (!enabled) return const SizedBox.shrink();
+    return ValueListenableBuilder<bool>(
+      valueListenable: campusGlassReady,
+      builder: (context, ready, _) {
+        // 着色器由组合根初始化玻璃时预热（LiquidGlassWidgets.initialize + warmCampusGlassPipelines），完整档要等它就绪。
+        if (CampusGlassScope.tierOf(context, ready: ready) != CampusGlassTier.full || !ui.ImageFilter.isShaderFilterSupported) return const SizedBox.shrink();
+        return IgnorePointer(child: ValueListenableBuilder<double>(
+          valueListenable: cover,
+          builder: (context, cover, _) => cover <= 0 ? const SizedBox.shrink() : liquid.ProgressiveBlur(maxSigma: _fogSigma * cover, falloff: 1),
+        ));
+      },
+    );
+  }
 }

@@ -629,7 +629,11 @@ AnimationController _firstFrameController(PageRoute<dynamic> route) => Animation
   duration: route.transitionDuration,
   reverseDuration: route.reverseTransitionDuration,
   debugLabel: route.debugLabel,
-  vsync: CampusFirstFrameVsync(route.navigator!),
+  vsync: CampusFirstFrameVsync(
+    route.navigator!,
+    holdWhile: () => route.offstage,
+    guardOnstageFrames: 6,
+  ),
 );
 
 class _CampusPage<T> extends MaterialPage<T> {

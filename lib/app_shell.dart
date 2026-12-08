@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -185,6 +186,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    nativeSurfaceWake.addListener(_onSurfaceWake);
     _surfacePrimer.addStatusListener((status) {
       if (!status.isAnimating && _primingSurface.value) _primingSurface.value = false;
     });
@@ -337,6 +339,23 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     _hadMemoryPressure = true;
   }
 
+  void _primeSurfaceIfAllowed() {
+    final reduceMotion = WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations ||
+        WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.reduceMotion;
+    if (!reduceMotion && !nativeLowPower.value && (widget.splashGone?.value ?? true)) {
+      if (_surfacePrimer.isAnimating) return;
+      SuperXdApp.debugSurfacePrimeCount++;
+      _primingSurface.value = true;
+      unawaited(_surfacePrimer.forward(from: 0));
+    }
+  }
+
+  void _onSurfaceWake() {
+    if (!mounted) return;
+    SchedulerBinding.instance.scheduleForcedFrame();
+    _primeSurfaceIfAllowed();
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
@@ -350,6 +369,8 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
       return;
     }
     if (state != AppLifecycleState.resumed) return;
+    // 熄屏解锁或切回前台时立即下发强制帧，避免 paused→resumed 边界上的帧门控竞态把首帧推迟到系统超时。
+    SchedulerBinding.instance.scheduleForcedFrame();
     // 后台或熄屏返回首 1.5s 暂缓液态玻璃掉帧计数，避免 OS 回收后的首几帧把玻璃质量误降级。
     _releaseResumeGlassHold();
     _resumeGlassHold = holdCampusGlassMeasurement();
@@ -360,13 +381,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     final pausedFor = pausedAt == null ? Duration.zero : DateTime.now().difference(pausedAt);
     final shouldRewarm = _hadMemoryPressure || pausedFor >= _resumeRewarmAfter;
     _hadMemoryPressure = false;
-    final reduceMotion = WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations ||
-        WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.reduceMotion;
-    if (pausedAt != null && !reduceMotion && !nativeLowPower.value && (widget.splashGone?.value ?? true)) {
-      SuperXdApp.debugSurfacePrimeCount++;
-      _primingSurface.value = true;
-      unawaited(_surfacePrimer.forward(from: 0));
-    }
+    if (pausedAt != null) _primeSurfaceIfAllowed();
     if (shouldRewarm && (widget.splashGone?.value ?? true)) {
       _scheduleResumeRewarm();
     }
@@ -669,6 +684,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    nativeSurfaceWake.removeListener(_onSurfaceWake);
     if (_splashListener case final listener?) {
       widget.splashGone?.removeListener(listener);
       _splashListener = null;

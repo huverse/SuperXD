@@ -38,29 +38,54 @@ const campusSpringCurve = CampusSpringCurve();
 // 已经走完，看起来就是没有过渡的硬切。这里用真实时钟量出首帧到次帧的间隔，超出一帧的部分从计时里扣掉，
 // 转场从次帧起完整播放；首帧正常时不扣。测试的假时钟里两帧之间几乎不耗真实时间，同样不扣。
 class CampusFirstFrameVsync implements TickerProvider {
-  const CampusFirstFrameVsync(this.parent);
+  const CampusFirstFrameVsync(
+    this.parent, {
+    this.holdWhile,
+    this.guardOnstageFrames = 0,
+  });
   final TickerProvider parent;
+  // 返回 true 时锁定有效计时在 0（如 ModalRoute 第 0 帧 offstage 隐形预布局阶段，不消耗动画起步弧度）。
+  final bool Function()? holdWhile;
+  // 首次显形（offstage 结束）后的前 N 帧：遇真实卡顿（含 UI 构建与 GPU 光栅 2 帧管线回压）时，
+  // 将单拍最大推进封顶为 1 帧周期，彻底消除前 40%~55% 弹簧位移在首屏光栅完成前被吃掉的过渡损失。
+  final int guardOnstageFrames;
 
   @override
-  Ticker createTicker(TickerCallback onTick) => parent.createTicker(_FirstFrameClock(onTick).tick);
+  Ticker createTicker(TickerCallback onTick) => parent.createTicker(
+    _FirstFrameClock(
+      onTick,
+      holdWhile: holdWhile,
+      guardOnstageFrames: guardOnstageFrames,
+    ).tick,
+  );
 }
 
 class _FirstFrameClock {
-  _FirstFrameClock(this.onTick);
+  _FirstFrameClock(
+    this.onTick, {
+    this.holdWhile,
+    this.guardOnstageFrames = 0,
+  });
   final TickerCallback onTick;
+  final bool Function()? holdWhile;
+  final int guardOnstageFrames;
   final _betweenTicks = Stopwatch();
   Duration _lastElapsed = Duration.zero;
   Duration _skipped = Duration.zero;
   bool _firstStep = false;
+  bool _wasHeld = false;
+  int _onstageFrames = 0;
   static const _fallbackFrame = Duration(milliseconds: 12);
   static const _fallbackFirstSlow = Duration(milliseconds: 28);
   static const _fallbackSlow = Duration(milliseconds: 34);
+  static const _fallbackOnstageGuardSlow = Duration(milliseconds: 19);
   static const _guardWindow = Duration(milliseconds: 64);
 
   // 按当前屏幕真实刷新率（90Hz 约 11.1ms、120Hz 约 8.3ms）计算单帧周期与真卡顿阈值：
-  // 只拦截前 64ms 内真实多帧构建/着色的重度卡顿（60Hz 容器 ≥28ms、高刷屏 ≥1.95 帧周期），避免误扣常规 16.7ms/22.2ms 帧造成滑行中段停顿抽帧；
-  // 假时钟组件测试的 wallGap≈0ms 仍不误扣。
-  static (Duration frame, Duration firstSlow, Duration slow) _budgets() {
+  // 常规调用（guardOnstageFrames == 0）只拦截前 64ms 内重度卡顿（60Hz 容器 ≥28ms、高刷屏 ≥1.95 帧周期）；
+  // 页面路由（guardOnstageFrames > 0）在显形首 4 帧内，只要 wallGap 超单帧保护阈值（60Hz 上报容器 >19ms，不误伤 60Hz 16.7ms / 90Hz 11.1ms 正常帧，
+  // 但能拦截卓易通 90Hz 任意 22.2ms+ 掉帧与 GPU 管线回压），即封顶推进 1 帧周期，假时钟测试 wallGap≈0ms 不受影响。
+  static (Duration frame, Duration firstSlow, Duration slow, Duration onstageSlow) _budgets() {
     final rate = WidgetsBinding.instance.platformDispatcher.views.firstOrNull?.display.refreshRate ?? 0;
     if (rate > 65) {
       final clamped = rate.clamp(65.0, 144.0);
@@ -70,9 +95,10 @@ class _FirstFrameClock {
         frame,
         Duration(microseconds: (frameUs * 1.95).round()),
         Duration(microseconds: (frameUs * 2.35).round()),
+        Duration(microseconds: (frameUs * 1.65).round()),
       );
     }
-    return (_fallbackFrame, _fallbackFirstSlow, _fallbackSlow);
+    return (_fallbackFrame, _fallbackFirstSlow, _fallbackSlow, _fallbackOnstageGuardSlow);
   }
 
   void tick(Duration elapsed) {
@@ -81,17 +107,64 @@ class _FirstFrameClock {
       _skipped = Duration.zero;
       _lastElapsed = Duration.zero;
       _firstStep = true;
+      _onstageFrames = 0;
+      _wasHeld = holdWhile?.call() ?? false;
       _betweenTicks..reset()..start();
       onTick(Duration.zero);
       return;
     }
+    final held = holdWhile?.call() ?? false;
+    if (held) {
+      _wasHeld = true;
+      _skipped = elapsed;
+      _lastElapsed = elapsed;
+      _firstStep = true;
+      _onstageFrames = 0;
+      _betweenTicks..reset()..start();
+      onTick(Duration.zero);
+      return;
+    }
+    final wallGap = _betweenTicks.elapsed;
+    final tickGap = elapsed - _lastElapsed;
+    final (frame, firstSlow, slow, onstageSlow) = _budgets();
+    if (_wasHeld) {
+      // 从 offstage 隐形布局帧进入首个真正可见帧：即使隐形帧耗了 20~50ms，也只从 1 帧微露（约 2% 屏宽）起步，
+      // 既避开视口剔除让 GPU 立刻光栅化新页 RepaintBoundary，又保留 100% 起步过渡弧度。
+      _wasHeld = false;
+      if (wallGap > frame && tickGap > frame) {
+        final stall = wallGap - frame;
+        final maxDeduct = tickGap - frame;
+        final deduct = stall < maxDeduct ? stall : maxDeduct;
+        if (deduct > Duration.zero) _skipped += deduct;
+      }
+      _onstageFrames = 1;
+      _firstStep = true;
+      _betweenTicks..reset()..start();
+      _lastElapsed = elapsed;
+      onTick(elapsed - _skipped);
+      return;
+    }
+    if (guardOnstageFrames > 0 && _onstageFrames < guardOnstageFrames) {
+      _onstageFrames++;
+      if (_betweenTicks.isRunning && wallGap > onstageSlow && tickGap > frame) {
+        final stall = wallGap - frame;
+        final maxDeduct = tickGap - frame;
+        final deduct = stall < maxDeduct ? stall : maxDeduct;
+        if (deduct > Duration.zero) _skipped += deduct;
+      }
+      if (_onstageFrames >= guardOnstageFrames && elapsed - _skipped >= _guardWindow) {
+        _betweenTicks.stop();
+      } else {
+        _betweenTicks..reset()..start();
+      }
+      _lastElapsed = elapsed;
+      onTick(elapsed - _skipped);
+      return;
+    }
     final adjustedBefore = _lastElapsed - _skipped;
     if (_betweenTicks.isRunning) {
-      final (frame, firstSlow, slow) = _budgets();
       final threshold = _firstStep ? firstSlow : slow;
       _firstStep = false;
-      final wallGap = _betweenTicks.elapsed;
-      final tickGap = elapsed - _lastElapsed;
       if (adjustedBefore < _guardWindow && wallGap > threshold && tickGap > frame) {
         final stall = wallGap - frame;
         final maxDeduct = tickGap - frame;

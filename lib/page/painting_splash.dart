@@ -30,7 +30,7 @@ import 'package:superxd/theme/campus_motion.dart';
 // （云雾贴图、底栏玻璃、页面边缘渐隐）重新合成一遍，Impeller 没有遮挡剔除。要溶解时先放出来画一帧（底栏玻璃的着色器、整页第一次栅格化都落在
 // 仍然不透明的开屏下面），下一帧再开始溶解；溶解按 CampusFirstFrameVsync 计时，放出来那一帧栅格化得慢也不吃掉溶解的开头。
 class PaintingSplash extends StatefulWidget {
-  const PaintingSplash({super.key, required this.painting, required this.image, required this.ready, required this.child, this.shown, this.onGone});
+  const PaintingSplash({super.key, required this.painting, required this.image, required this.ready, required this.child, this.shown, this.onGone, this.onReadyToMountChild});
   final Painting painting;
   // 组合根在 runApp 之前就开始解码的同一个图片（见 paintingSplashImage），开屏第一帧多半已经有图。
   final ImageProvider image;
@@ -41,6 +41,8 @@ class PaintingSplash extends StatefulWidget {
   final Future<void>? shown;
   // 溶解完、从树上拿掉之后：打扰时机等它（节日动画、新信不压在开屏下面），见 application/app_moments.dart。
   final VoidCallback? onGone;
+  // 冷启动零等待先出开屏时，手写签名完成（进入 0.3s 静态停顿）或用户轻点跳过时通知外层挂载就绪的主应用，既不阻塞首帧也不抢占 S 笔迹帧预算。
+  final VoidCallback? onReadyToMountChild;
 
   static const writeDelay = Duration(milliseconds: 100);
   static const writing = Duration(milliseconds: 1600);
@@ -92,15 +94,27 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
   bool _minimumPassed = false;
   bool _settled = false;
   bool _gone = false;
+  bool _readyDone = false;
+  bool _mountChildNotified = false;
+  bool _pendingLeave = false;
   // 开屏还完全不透明：下面的应用不画、动画不走（[人工决策] 在类上）。要溶解时先放出来画一帧。
   bool _covered = true;
   (Rect, ui.Shader)? _fadeShader;
   // 开屏挂在应用的 MaterialApp 之外，减少动画直接读系统设置（同组合根的主题过渡）。
   final _reduced = WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations || WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.reduceMotion;
 
+  void _requestMountChild() {
+    if (_mountChildNotified) return;
+    _mountChildNotified = true;
+    widget.onReadyToMountChild?.call();
+  }
+
   @override
   void initState() {
     super.initState();
+    _write.addStatusListener((status) {
+      if (status == AnimationStatus.completed) _requestMountChild();
+    });
     if (_reduced) {
       _entry.value = 1;
       _write.value = 1;
@@ -110,7 +124,9 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
     // 从 initState 或建好那一帧起算的话，开屏一出现就已经满了 1.2 秒、紧接着溶解，入场动画也在上屏之前就走完了。
     (widget.shown ?? WidgetsBinding.instance.waitUntilFirstFrameRasterized).then((_) {
       if (!mounted) return;
-      if (!_reduced) {
+      if (_reduced) {
+        _requestMountChild();
+      } else {
         _entry.forward();
         _drift.forward();
         _timers.add(Timer(PaintingSplash.writeDelay, _write.forward));
@@ -124,16 +140,38 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
     });
     widget.ready.then((_) {
       if (!mounted) return;
+      _readyDone = true;
+      if (_pendingLeave) {
+        _pendingLeave = false;
+        _leave();
+        return;
+      }
       _timers.add(Timer(PaintingSplash.settle, () {
         _settled = true;
         if (_minimumPassed) _leave();
       }));
-    }, onError: (Object error, StackTrace stack) => _leave());
+    }, onError: (Object error, StackTrace stack) {
+      _readyDone = true;
+      _pendingLeave = false;
+      _leave();
+    });
+  }
+
+  void _onUserTap() {
+    _requestMountChild();
+    if (widget.onReadyToMountChild != null && !_readyDone) {
+      // 启动后半段初始化仍在收尾：先通知挂载，待就绪即刻溶解，避免露出空白占位。
+      _pendingLeave = true;
+      return;
+    }
+    _leave();
   }
 
   // 溶解进应用：只走一次；先把下面的应用放出来画一帧，这一帧画完再开始溶解，途中手指已能点到下面的页面。
   // 走完从树上拿掉（子树位置不变，下面的应用不重建）。
   void _leave() {
+    _pendingLeave = false;
+    _requestMountChild();
     for (final timer in _timers) {
       timer.cancel();
     }
@@ -217,10 +255,10 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
         container: true,
         button: true,
         label: '开屏画作《${painting.title}》，轻点进入应用',
-        onTap: _leave,
+        onTap: _onUserTap,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: _leave,
+          onTap: _onUserTap,
           child: ExcludeSemantics(
             child: AnimatedBuilder(
               animation: Listenable.merge([_entry, _drift, _exit]),

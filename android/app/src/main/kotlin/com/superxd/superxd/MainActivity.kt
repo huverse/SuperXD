@@ -1,6 +1,7 @@
 package com.superxd.superxd
 
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import io.flutter.embedding.android.FlutterActivity
@@ -19,13 +20,14 @@ class MainActivity : FlutterActivity() {
     private var sensitiveClipboard: SensitiveClipboard? = null
     private var pangguaiCaptcha: PangguaiCaptcha? = null
     private var ambientLight: AmbientLight? = null
+    private var resumeSurfaceGuard: ResumeSurfaceGuard? = null
 
-    // 系统启动图（Android 12 起由系统画，图标设成透明、只有底色，见 res/values-v31/styles.xml）在 Flutter 画出第一帧时淡出，露出下面的开屏画作（lib/page/painting_splash.dart），不一下切走。
+    // 系统启动图（Android 12 起由系统画，图标设成透明、只有底色，见 res/values-v31/styles.xml）在 Flutter 画出第一帧时短淡出，迅速露出下面的开屏画作（lib/page/painting_splash.dart）。
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             splashScreen.setOnExitAnimationListener { view ->
-                view.animate().alpha(0f).setDuration(220L).withEndAction { view.remove() }.start()
+                view.animate().alpha(0f).setDuration(100L).withEndAction { view.remove() }.start()
             }
         }
     }
@@ -74,9 +76,36 @@ class MainActivity : FlutterActivity() {
         // 启动时人人都调一次：查系统记录（跨进程）、读 ANR 堆栈文件，放后台线程，不占主线程（主线程卡住会推迟出帧）。
         MethodChannel(messenger, "superxd/diagnostics", StandardMethodCodec.INSTANCE, messenger.makeBackgroundTaskQueue())
             .setMethodCallHandler(ProcessExitReasons(applicationContext))
-        // 同 iOS 的系统界面通道 superxd/native_ui，安卓上只有省电模式这一项。
+        // 同 iOS 的系统界面通道 superxd/native_ui：安卓上承载省电模式同步与熄屏/后台恢复时的 Surface 唤醒信号。
         val nativeUi = MethodChannel(messenger, "superxd/native_ui")
         powerSave = PowerSaveChannel(this, nativeUi).also { nativeUi.setMethodCallHandler(it) }
+        resumeSurfaceGuard = ResumeSurfaceGuard(this).also { it.attach(flutterEngine, nativeUi) }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        resumeSurfaceGuard?.onStart()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumeSurfaceGuard?.onResume()
+    }
+
+    override fun onPause() {
+        // 须在 super.onPause() 前发起异步尾帧抓取，确保 Surface 仍存活。
+        resumeSurfaceGuard?.onPause()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        resumeSurfaceGuard?.onStop()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        resumeSurfaceGuard?.onConfigurationChanged()
     }
 
     // 应用在后台时点了快捷入口：界面不重建，把入口 id 交给 Dart 跳过去。
@@ -89,9 +118,11 @@ class MainActivity : FlutterActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) sensitiveClipboard?.clearIfDue()
+        resumeSurfaceGuard?.onWindowFocusChanged(hasFocus)
     }
 
     override fun onDestroy() {
+        resumeSurfaceGuard?.close()
         ambientLight?.close()
         sensitiveClipboard?.close()
         toolboxFiles?.close()
