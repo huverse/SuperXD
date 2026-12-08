@@ -1,20 +1,28 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
+import 'package:path/path.dart' as path;
 
+import 'package:superxd/app_diagnostics.dart';
+import 'package:superxd/app_lifecycle.dart';
 import 'package:superxd/app_services.dart';
 import 'package:superxd/app_session.dart';
 import 'package:superxd/app_shell.dart';
 import 'package:superxd/application/quick_nav.dart';
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/painting.dart';
 import 'package:superxd/domain/quick_nav.dart';
+import 'package:superxd/local/developer_settings.dart';
+import 'package:superxd/local/diagnostic_log.dart';
 import 'package:superxd/local/quick_nav_memory.dart';
-import 'package:superxd/main.dart' show SplashBootstrap;
+import 'package:superxd/main.dart' show SplashBootstrap, runBootstrapAttempt;
 import 'package:superxd/page/painting_splash.dart';
 import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_background.dart';
@@ -548,4 +556,473 @@ void main() {
       expect(tester.takeException(), isNull);
     }
   });
+
+  testWidgets('R1a: 冷路径短视频页退出动画途中服务就绪时取消待执行的下载管理与设置操作', (tester) async {
+    final fixture = ToolboxFixture();
+    await tester.runAsync(fixture.initialize);
+    addTearDown(() => tester.runAsync(fixture.close));
+
+    for (final actionLabel in ['下载管理', '设置']) {
+      final gate = Completer<void>();
+      final runtime = _DeferredRuntime(fixture, gate);
+      final nav = GlobalKey<NavigatorState>();
+      final pushed = <String?>[];
+      final observer = _RouteRecorder(pushed);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          navigatorKey: nav,
+          navigatorObservers: [observer],
+          home: const Scaffold(body: Text('首页')),
+        ),
+      );
+
+      unawaited(nav.currentState!.push(
+        CampusPageRoute<void>(name: 'Video', builder: (_) => ShortVideoPage(runtime: runtime)),
+      ));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text(actionLabel));
+      await tester.pump();
+      nav.currentState!.pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+
+      gate.complete();
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      expect(pushed, isNot(contains('DownloadsPage')), reason: '退页后不得弹出下载页 ($actionLabel)');
+      expect(find.text('解析设置'), findsNothing, reason: '退页后不得弹出设置弹层 ($actionLabel)');
+      expect(find.text('首页'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
+
+  testWidgets('R1b: 冷路径短视频页被另一页面盖住时取消待执行的下载管理导航', (tester) async {
+    final fixture = ToolboxFixture();
+    await tester.runAsync(fixture.initialize);
+    addTearDown(() => tester.runAsync(fixture.close));
+
+    final gate = Completer<void>();
+    final runtime = _DeferredRuntime(fixture, gate);
+    final nav = GlobalKey<NavigatorState>();
+    final pushed = <String?>[];
+    final observer = _RouteRecorder(pushed);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        navigatorKey: nav,
+        navigatorObservers: [observer],
+        home: const Scaffold(body: Text('首页')),
+      ),
+    );
+
+    unawaited(nav.currentState!.push(
+      CampusPageRoute<void>(name: 'Video', builder: (_) => ShortVideoPage(runtime: runtime)),
+    ));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('下载管理'));
+    await tester.pump();
+
+    // 另一路由压到短视频页之上，当前页不再是顶层可操作路由。
+    unawaited(nav.currentState!.push(
+      CampusPageRoute<void>(name: 'CoverPage', builder: (_) => const Scaffold(body: Text('覆盖页'))),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+
+    gate.complete();
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    expect(pushed, equals(['/', 'Video', 'CoverPage']));
+    expect(find.text('覆盖页'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('R1c: 冷路径短视频页取消返回手势后页面仍可正常完成初始化并响应操作', (tester) async {
+    final fixture = ToolboxFixture();
+    await tester.runAsync(fixture.initialize);
+    addTearDown(() => tester.runAsync(fixture.close));
+
+    final gate = Completer<void>();
+    final runtime = _DeferredRuntime(fixture, gate);
+    final nav = GlobalKey<NavigatorState>();
+    late ModalRoute<void> videoRoute;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        navigatorKey: nav,
+        home: const Scaffold(body: Text('首页')),
+      ),
+    );
+
+    videoRoute = CampusPageRoute<void>(name: 'Video', builder: (_) => ShortVideoPage(runtime: runtime));
+    unawaited(nav.currentState!.push(videoRoute));
+    await tester.pumpAndSettle();
+
+    // 模拟跟手返回开始又取消（userGestureInProgress 置真后复位，未真正 pop）。
+    nav.currentState!.didStartUserGesture();
+    await tester.pump();
+    nav.currentState!.didStopUserGesture();
+    await tester.pump();
+
+    gate.complete();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('解析设置'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('R1d: 快速返回再进冷路径短视频页时旧页取消导航、新页独立可用', (tester) async {
+    final fixture = ToolboxFixture();
+    await tester.runAsync(fixture.initialize);
+    addTearDown(() => tester.runAsync(fixture.close));
+
+    final gate = Completer<void>();
+    final runtime = _DeferredRuntime(fixture, gate);
+    final nav = GlobalKey<NavigatorState>();
+    final pushed = <String?>[];
+    final observer = _RouteRecorder(pushed);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        navigatorKey: nav,
+        navigatorObservers: [observer],
+        home: const Scaffold(body: Text('首页')),
+      ),
+    );
+
+    unawaited(nav.currentState!.push(
+      CampusPageRoute<void>(name: 'Video1', builder: (_) => ShortVideoPage(runtime: runtime)),
+    ));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('下载管理'));
+    await tester.pump();
+    nav.currentState!.pop();
+    await tester.pump();
+    unawaited(nav.currentState!.push(
+      CampusPageRoute<void>(name: 'Video2', builder: (_) => ShortVideoPage(runtime: runtime)),
+    ));
+    await tester.pump(const Duration(milliseconds: 16));
+
+    gate.complete();
+    await tester.pumpAndSettle();
+
+    expect(pushed, equals(['/', 'Video1', 'Video2']));
+    expect(find.text('视频解析'), findsOneWidget);
+
+    // 新页正常操作可推入下载页。
+    await tester.tap(find.text('下载管理'));
+    await tester.pumpAndSettle();
+    expect(pushed.last, 'DownloadsPage');
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('R2: CampusAppear 与 CampusAnimatedColumn 完整遵守隐藏排语义、过程裁剪与显现恢复契约', (tester) async {
+    final semantics = tester.ensureSemantics();
+    try {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: CampusAppear(
+              animate: true,
+              child: Semantics(
+                label: 'r2_appear_btn',
+                button: true,
+                onTap: () {},
+                child: const SizedBox(width: 100, height: 100),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // 首帧 alpha == 0 时不得暴露可点击读屏节点。
+      expect(find.semantics.byPredicate((n) => n.label == 'r2_appear_btn').evaluate(), isEmpty);
+
+      // 中间帧可见且带有效动画裁剪边界。
+      await tester.pump(const Duration(milliseconds: 100));
+      final renderObj = tester.allRenderObjects.firstWhere(
+        (r) => r.runtimeType.toString() == '_RenderCampusListTransition',
+      ) as RenderProxyBox;
+      final clipMid = renderObj.describeApproximatePaintClip(renderObj.child!);
+      expect(clipMid, isNotNull);
+      expect(clipMid!.height, lessThan(100));
+      expect(find.semantics.byPredicate((n) => n.label == 'r2_appear_btn').evaluate(), isNotEmpty);
+
+      // 停稳后语义完整保留、裁剪为 null 且零合成图层。
+      await tester.pumpAndSettle();
+      expect(renderObj.describeApproximatePaintClip(renderObj.child!), isNull);
+      expect(find.semantics.byPredicate((n) => n.label == 'r2_appear_btn').evaluate(), isNotEmpty);
+
+      // 列表移除项退场至 alpha == 0 后必须移除其读屏节点。
+      var showSecond = true;
+      late StateSetter setOuter;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) {
+                setOuter = setState;
+                return CampusAnimatedColumn(
+                  children: [
+                    const SizedBox(key: ValueKey('a'), height: 40, child: Text('保留')),
+                    if (showSecond)
+                      Semantics(
+                        key: const ValueKey('b'),
+                        label: 'r2_removed_btn',
+                        button: true,
+                        onTap: () {},
+                        child: const SizedBox(width: 100, height: 40),
+                      ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      expect(find.semantics.byPredicate((n) => n.label == 'r2_removed_btn').evaluate(), isNotEmpty);
+      setOuter(() => showSecond = false);
+      await tester.pump();
+      await tester.pump(campusListDuration);
+      expect(find.semantics.byPredicate((n) => n.label == 'r2_removed_btn').evaluate(), isEmpty);
+      await tester.pumpAndSettle();
+    } finally {
+      semantics.dispose();
+    }
+  });
+
+  testWidgets('R3: 启动失败经 BootstrapScope 逆序回滚与撤销 watchDeveloperMode，重试成功后无重复监听', (tester) async {
+    final tmp = await tester.runAsync(() => Directory.systemTemp.createTemp('sxd_r3_'));
+    addTearDown(() => tester.runAsync(() => tmp!.delete(recursive: true)));
+    final logsByAttempt = await tester.runAsync(() async {
+      final l1 = await DiagnosticLog.open(
+        directory: Directory(path.join(tmp!.path, 'logs_1')),
+        exports: Directory(path.join(tmp.path, 'exp_1')),
+        publish: (_, _) async => true,
+      );
+      await l1.flush(settle: true);
+      final l2 = await DiagnosticLog.open(
+        directory: Directory(path.join(tmp.path, 'logs_2')),
+        exports: Directory(path.join(tmp.path, 'exp_2')),
+        publish: (_, _) async => true,
+      );
+      await l2.flush(settle: true);
+      return [l1, l2];
+    });
+
+    final previousLog = campusLog;
+    final previousDiagnostics = campusDiagnostics;
+    final captured = <String>[];
+    campusLog = captured.add;
+    addTearDown(() {
+      campusLog = previousLog;
+      campusDiagnostics = previousDiagnostics;
+    });
+
+    final rollbackOrder = <String>[];
+    final lateCompleter = Completer<String>();
+    var attempts = 0;
+    DeveloperSettings? firstDev;
+    DeveloperSettings? secondDev;
+    VoidCallback? committedTeardown;
+
+    Future<Widget> simulatedPhaseB() => runBootstrapAttempt((scope) async {
+      final attempt = ++attempts;
+      final dev = await scope.track(
+        Future<DeveloperSettings>.value(DeveloperSettings.memory(enabled: true)),
+        (d) {
+          rollbackOrder.add('dev_$attempt');
+          d.dispose();
+        },
+      );
+      if (attempt == 1) {
+        firstDev = dev;
+      } else {
+        secondDev = dev;
+      }
+
+      final logs = await scope.track(
+        Future<DiagnosticLog>.value(logsByAttempt![attempt - 1]),
+        (l) async {
+          rollbackOrder.add('logs_$attempt');
+          await l.flush(settle: true);
+        },
+      );
+
+      final hooks = AppHooks(agreed: Completer<void>().future, policy: const _AlwaysOnlinePolicy());
+      scope.register(() {
+        rollbackOrder.add('hooks_$attempt');
+        hooks.dispose();
+      });
+
+      final stopWatch = watchDeveloperMode(dev, logs, environment: () async => const {'version': 'test'});
+      scope.register(() {
+        rollbackOrder.add('dev_watch_$attempt');
+        stopWatch();
+      });
+
+      if (attempt == 1) {
+        // 注册一个晚于失败才解析的并发 Future，验证回滚后晚到资源也会立即被释放。
+        unawaited(scope.track<String>(lateCompleter.future, (v) {
+          rollbackOrder.add('late_$v');
+        }));
+        throw const FileSystemException('simulated rollout.json write failure');
+      }
+
+      committedTeardown = () {
+        stopWatch();
+        hooks.dispose();
+        dev.dispose();
+        unawaited(logs.flush(settle: true));
+      };
+      scope.commit();
+      return const MaterialApp(home: Scaffold(body: Text('重试已恢复')));
+    });
+
+    addTearDown(() => committedTeardown?.call());
+
+    await tester.pumpWidget(
+      SplashBootstrap(
+        painting: _probePainting,
+        image: MemoryImage(_probePng),
+        appReady: simulatedPhaseB()..ignore(),
+        onRetry: simulatedPhaseB,
+        onGone: () {},
+        shown: SynchronousFuture<void>(null),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 第 1 次失败：展示恢复界面，且全部资源按依赖逆序回滚完毕。
+    expect(find.text('重试'), findsOneWidget);
+    expect(rollbackOrder, equals(['dev_watch_1', 'hooks_1', 'logs_1', 'dev_1']));
+    expect(campusDiagnostics, isFalse);
+
+    // 迟到的并发 Future 在回滚后才解析，仍会被立即释放。
+    lateCompleter.complete('sibling');
+    await tester.pump();
+    expect(rollbackOrder.last, 'late_sibling');
+
+    // 第 1 轮已释放的 AppLifecycleListener 不得再响应前后台切换；firstDev 已被 dispose。
+    captured.clear();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    expect(captured.where((line) => line.contains('action=lifecycle')), isEmpty);
+    expect(() => firstDev!.addListener(() {}), throwsFlutterError);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+
+    // 点击「重试」后第 2 次成功，仅注册一份生命周期监听（切后台只产生 1 条 hidden lifecycle 日志）。
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+    expect(find.text('重试已恢复'), findsOneWidget);
+    expect(secondDev, isNotNull);
+
+    captured.clear();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await tester.pump();
+    final lifecycleLines = captured.where((line) => line.contains('action=lifecycle state=hidden')).toList();
+    expect(lifecycleLines.length, 1, reason: '重试后 watchDeveloperMode 不得累积重复 AppLifecycleListener');
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+  });
+
+  testWidgets('CampusScrollFade 非平移变换回退至 BlendMode.dstIn 后实际像素按边缘渐隐', (tester) async {
+    final boundaryKey = GlobalKey();
+    final controller = ScrollController(initialScrollOffset: 120);
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(palette: CampusPalette.values.first),
+        home: Scaffold(
+          backgroundColor: Colors.transparent,
+          body: Center(
+            child: RepaintBoundary(
+              key: boundaryKey,
+              child: SizedBox(
+                width: 240,
+                height: 240,
+                child: Transform.scale(
+                  scale: 0.85,
+                  child: CampusScrollFade(
+                    bottom: 48,
+                    child: ListView.builder(
+                      controller: controller,
+                      itemCount: 20,
+                      itemBuilder: (_, _) => const SizedBox(
+                        height: 40,
+                        child: ColoredBox(color: Color(0xFF102030)),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    final boundary = boundaryKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    final bytes = await tester.runAsync(() async {
+      final image = await boundary.toImage();
+      final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      image.dispose();
+      return (width: image.width, height: image.height, data: data!.buffer.asUint8List());
+    });
+
+    int alphaAt(int x, int y) => bytes!.data[(y * bytes.width + x) * 4 + 3];
+    final midX = bytes!.width ~/ 2;
+    // 缩放到 0.85 后居中，内容垂直范围约占 [0.075*H .. 0.925*H]；
+    // 顶边与底边渐隐带内的 alpha 必须明显低于中段实色区（证明 dstIn 渐隐生效而非整块实色或空白）。
+    final topEdgeAlpha = alphaAt(midX, (bytes.height * 0.085).round());
+    final midAlpha = alphaAt(midX, bytes.height ~/ 2);
+    final bottomEdgeAlpha = alphaAt(midX, (bytes.height * 0.915).round());
+
+    expect(midAlpha, greaterThan(240), reason: '中段非渐隐区应保持实色');
+    expect(topEdgeAlpha, lessThan(140), reason: '非平移回退的顶边应实际渐隐透明');
+    expect(bottomEdgeAlpha, lessThan(140), reason: '非平移回退的底边应实际渐隐透明');
+  });
+}
+
+class _RouteRecorder extends NavigatorObserver {
+  _RouteRecorder(this.pushed);
+  final List<String?> pushed;
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    pushed.add(route is CampusPageRoute ? route.name : route.settings.name);
+  }
+}
+
+class _AlwaysOnlinePolicy implements NetworkPolicy {
+  const _AlwaysOnlinePolicy();
+
+  @override
+  bool allows(NetworkService service) => true;
 }

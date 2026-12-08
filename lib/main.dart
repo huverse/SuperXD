@@ -154,13 +154,17 @@ void main() async {
   Future<Duration>? firstFrame;
   var attemptCount = 0;
 
-  Future<Widget> runPhaseB() async {
+  Future<Widget> runPhaseB() => runBootstrapAttempt((scope) async {
     final attempt = attemptCount++;
-    // 阶段 B（后台全并行引导）：在开屏画作已上屏的同时，并行打开日志、账号库、安全存储会话、显示与教务配置，零串行瀑布。
+    // 阶段 B（后台全并行引导 + 事务性资源作用域）：在开屏画作已上屏的同时，并行打开日志、账号库、安全存储会话、显示与教务配置，零串行瀑布；
+    // 所有可失败的异步加载都在提交全局监听（campusLog、watchDeveloperMode、AppHooks、通知订阅）之前完成，
+    // 任一环节失败由 BootstrapScope 按依赖逆序回滚释放本轮创建的资源与监听（共享单实例 SQLite 连接由进程级所有权接管，不盲关），
+    // 确保用户点击「重试」时观察者、定时器与后台回调不重复累积。
     // iOS 上 sqflite 默认把库放在 Documents，那里开放给「文件」App 放导出的文件（会话 Cookie 在账号库里，不能露出去）：库改放应用支持目录的 databases。
     if (Platform.isIOS) await databaseFactory.setDatabasesPath(path.join(support.path, 'databases'));
     final deviceOnly = Platform.isIOS ? Directory(path.join(support.path, 'device_only')) : support;
     final databasesPath = attempt == 0 && androidDatabasesPath != null ? androidDatabasesPath : getDatabasesPath();
+    // AccountStore(reclaim: true) 为进程级单实例 SQLite 连接（人工决策见 local/account_store.dart），失败重试时不关闭共享连接，由下次 open 接管复用。
     final storeOpen = attempt == 0 && androidStoreOpen != null
         ? androidStoreOpen
         : foregroundClaim.then((_) => AccountStore.open(reclaim: true));
@@ -174,60 +178,64 @@ void main() async {
     // 签名请求的出口策略按联网偏好拒掉仅本机时不许的服务，发请求时才问它（那时联网偏好早已打开）。
     final relay = relayWiring(allows: (service) => network.allows(service));
     final diagnostics = diagnosticsOf(relay, () => appAccounts, online: networkOnline);
-    final logsOpen = externalFuture.then((external) => DiagnosticLog.open(
-      directory: Directory(path.join((external ?? deviceOnly).path, 'logs')),
-      exports: Directory(path.join(temporary.path, 'diagnostics_export')),
-      publish: publishDiagnosticArchive,
-      uploader: diagnostics,
-    ));
-    final developerOpen = DeveloperSettings.open(File(path.join(deviceOnly.path, 'developer.json')));
+    final logsOpen = scope.track(
+      externalFuture.then((external) => DiagnosticLog.open(
+        directory: Directory(path.join((external ?? deviceOnly).path, 'logs')),
+        exports: Directory(path.join(temporary.path, 'diagnostics_export')),
+        publish: publishDiagnosticArchive,
+        uploader: diagnostics,
+      )),
+      (logs) => logs.flush(settle: true),
+    );
+    final developerOpen = scope.track(
+      DeveloperSettings.open(File(path.join(deviceOnly.path, 'developer.json'))),
+      (developer) => developer.dispose(),
+    );
     final legalOpen = LegalNoticeMemory.open(File(path.join(support.path, 'legal_notice.json')));
-    final schoolsOpen = storeOpen.then((store) async {
-      final legal = await legalOpen;
-      return openEduSchools(
-        support,
-        store,
-        developer: await developerOpen,
-        distributionBase: relay?.base,
-        canDownload: () => legal.agreedRevision != null,
-        canRefresh: () => legal.agreedRevision != null && network.allows(NetworkService.eduPlugins),
-      );
-    });
+    final schoolsOpen = scope.track(
+      storeOpen.then((store) async {
+        final legal = await legalOpen;
+        return openEduSchools(
+          support,
+          store,
+          developer: await developerOpen,
+          distributionBase: relay?.base,
+          canDownload: () => legal.agreedRevision != null,
+          canRefresh: () => legal.agreedRevision != null && network.allows(NetworkService.eduPlugins),
+        );
+      }),
+      (schools) => schools.dispose(),
+    );
     // 衬线等要下载的字体（人工决策见 domain/font_pack.dart）：文件在应用支持目录的 font_packs（排除备份）；选着的在显示设置打开时核对并注册，
     // 升级上来还没下的等同意协议与政策之后自动下回来（见下面 ensureFontPack）；没配中转时下不了。
     final fontPacks = FontPackLibrary(directory: Directory(path.join(support.path, 'font_packs')), source: switch (relay) {
       final relay? => RelayFontPackSource(relay.base),
       null => null,
     });
-    final displayOpen = DisplaySettings.open(wallpaperDirectory: Directory(path.join(support.path, 'display', 'wallpaper')), fontPacks: fontPacks);
+    // DisplaySettings.dispose() 只撤销自身 Notifier 与字体包监听，不盲关进程级单实例 display_settings.db 连接，重试时可无缝接管。
+    final displayOpen = scope.track(
+      DisplaySettings.open(wallpaperDirectory: Directory(path.join(support.path, 'display', 'wallpaper')), fontPacks: fontPacks),
+      (display) => display.dispose(),
+    );
     final networkOpen = FileNetworkModeMemory.open(File(path.join(support.path, 'network_mode.json')), legacy: File(path.join(support.path, 'leisure.json')));
     // 今天页侧栏的常用与最近（人工决策见 page/side_drawer.dart）：设备级，只存本机。
     final quickOpen = FileQuickNavMemory.open(File(path.join(support.path, 'quick_nav.json')));
-    final healthOpen = appHealthOf(support, relay);
-    final notesOpen = developerNotes(support, relay);
+    final healthOpen = scope.track(appHealthOf(support, relay), (health) => health.dispose());
+    final notesOpen = scope.track(developerNotes(support, relay), (notes) => notes?.dispose());
 
     await Future.wait<Object?>([logsOpen, developerOpen, storeOpen, displayOpen, glassLoad, glassInit, databasesPath, networkOpen, legalOpen, quickOpen, schoolsOpen, healthOpen, notesOpen]);
     final logs = await logsOpen;
-    campusLog = logs.tee(console);
-    for (final line in earlyLogs) {
-      logs.record(line);
-    }
-    earlyLogs.clear();
     final developer = await developerOpen, store = await storeOpen, display = await displayOpen;
     final socialDirectory = await databasesPath, legal = await legalOpen;
     final health = await healthOpen, notes = await notesOpen;
     network = NetworkPreference(memory: await networkOpen);
+    scope.register(network.dispose);
     final quickNav = QuickNav(memory: await quickOpen);
+    scope.register(quickNav.dispose);
 
-    watchDeveloperMode(developer, logs, environment: appEnvironment);
-    unawaited(recordExitReasons(marker: File(path.join(support.path, 'last_exit_seen')), read: readExitReasons, onAbnormal: (at) => markExit(at)));
     final schools = await schoolsOpen;
     final session = AppSession(AccountGateway(store: store, credentials: SecureCredentialStore(), adaptersFactory: () => eduAdaptersOf(schools), schoolBindingGuard: schools.withSchoolBinding));
-    // 选壁纸走系统照片选择器：不申请存储权限，只拿到用户选中的那一张（API 36 起插件默认如此，更低版本须显式打开）。
-    final picker = ImagePickerPlatform.instance;
-    if (picker is ImagePickerAndroid) picker.useAndroidPhotoPicker = true;
-    // 玻璃显示自检只在安卓上截图（iOS 是系统组件与固定磨砂档），人工决策见 theme/campus_glass_tier.dart 的 11-16 那条。
-    if (!campusIos) campusGlassProbe = CampusGlassGuard.probe;
+    scope.register(session.dispose);
     final reminders = CampusReminders(gateway: session.gateway, port: NotificationReminders());
     final widgetPort = HomeWidgetPublisher();
     final widgets = CampusWidgets(gateway: session.gateway, port: widgetPort);
@@ -241,6 +249,7 @@ void main() async {
       polling: true,
       interactionBusy: campusInteractionActive,
     );
+    scope.register(social.dispose);
     // 面对面私信（蓝牙，人工决策见 social/nearby_service.dart）：设备级，身份在私信的安全存储命名空间（nearby 一项），库是 social 文件夹里的 nearby.db（同私信排除备份）；
     // 蓝牙插件只在面对面页打开时才创建，这里只造服务、不碰蓝牙。
     final nearby = NearbyService(radio: BleNearbyRadio(), vault: SecureIdentityVault(), openStore: () async {
@@ -248,6 +257,110 @@ void main() async {
       await folder.create(recursive: true);
       return SocialStore.open(path.join(folder.path, 'nearby.db'));
     });
+    scope.register(nearby.dispose);
+    appAccounts = appAccountsOf(relay, onDeleted: (account) {
+      unawaited(social.forgetAccount(account));
+      unawaited(nearby.forgetAccount(account.accountId));
+    });
+    if (appAccounts case final accounts?) scope.register(accounts.dispose);
+    // 仅本机时（联网偏好）解锁只认公开与下架、不联网，灰度与节日抽签不按等级加权、不问点名（11-16 起取代娱乐与积分的开关，见 domain/leisure.dart）。
+    final challenges = challengesOf(relay, appAccounts);
+    // 第二批：灰度配置、应用内更新、节日、时长券、前台账号库占用与本机账号会话全部并发打开（restore 只读本机 SQLite 与凭据，挂载主应用前定下账号代次）。
+    final rolloutsOpen = scope.track(
+      rolloutsOf(support, relay, appAccounts, challenges, online: networkOnline),
+      (rollouts) => rollouts.dispose(),
+    );
+    final updatesOpen = scope.track(
+      rolloutsOpen.then((rollouts) => appUpdates(support, relay, rollouts)),
+      (updates) => updates?.dispose(),
+    );
+    final festivalsOpen = scope.track(
+      festivalsOf(support, relay, appAccounts, online: networkOnline),
+      (festivals) => festivals.dispose(),
+    );
+    final passesOpen = passesOf(support, relay, appAccounts, online: networkOnline);
+    final sessionRestore = session.restore().catchError((Object error, StackTrace stack) {
+      campusLog('[AppSession] action=restore errorType=${error.runtimeType}\n$stack');
+    });
+    await Future.wait<Object?>([rolloutsOpen, updatesOpen, festivalsOpen, passesOpen, sessionRestore, foregroundClaim]);
+    final rollouts = await rolloutsOpen, updates = await updatesOpen, festivals = await festivalsOpen, passes = await passesOpen;
+    final foregroundClaimed = await foregroundClaim;
+
+    // 提交阶段（零 await）：全部本机存储与服务已就绪，一次性接通全局日志、开发者监听、生命周期钩子与后台对账。
+    final previousLog = campusLog;
+    scope.register(() => campusLog = previousLog);
+    campusLog = logs.tee(console);
+    for (final line in earlyLogs) {
+      logs.record(line);
+    }
+    final stopDeveloperWatch = watchDeveloperMode(developer, logs, environment: appEnvironment);
+    scope.register(stopDeveloperWatch);
+    // 选壁纸走系统照片选择器：不申请存储权限，只拿到用户选中的那一张（API 36 起插件默认如此，更低版本须显式打开）。
+    final picker = ImagePickerPlatform.instance;
+    if (picker is ImagePickerAndroid) picker.useAndroidPhotoPicker = true;
+    // 玻璃显示自检只在安卓上截图（iOS 是系统组件与固定磨砂档），人工决策见 theme/campus_glass_tier.dart 的 11-16 那条。
+    if (!campusIos) campusGlassProbe = CampusGlassGuard.probe;
+    final unlocks = unlocksOf(relay, rollouts, appAccounts, accountOn: networkOnline);
+    final playground = PlaygroundStore.inSupportDirectory();
+    // 删除数据清本机的游乐场记录与记着的等级（服务器上的由 Leisure 经挑战与积分先删，仅本机时只删本机）；联网偏好变了、删了数据，解锁都重新判定。
+    final leisure = Leisure(deleteRemote: challenges?.deleteData, signedIn: () => network.online && (challenges?.signedIn ?? false), clearLocal: () async {
+      await playground.clear();
+      await rollouts.forgetLevel();
+    });
+    scope.register(leisure.dispose);
+    if (unlocks != null) {
+      leisure.addListener(unlocks.reconsider);
+      network.addListener(unlocks.reconsider);
+      scope.register(() {
+        leisure.removeListener(unlocks.reconsider);
+        network.removeListener(unlocks.reconsider);
+      });
+    }
+    // 自动同步（人工决策见 domain/auto_sync.dart）：设备级，经账号门面跟着当前账号；后台任务的入口与时机在 app_background_sync.dart。
+    final autoSync = AutoSync(gateway: session.gateway, generation: () => session.generation, scheduler: WorkmanagerSyncScheduler(autoSyncDispatcher), notices: SyncNotifications());
+    // 点了同步结果通知进同步记录（人工决策见 domain/sync_record.dart）：冷启动由通知拉起时取一次，开着或在后台时点了经流交来；
+    // 都等会话恢复好、先回首页再推入（同快捷入口，见 app_shell.dart 的 _AccountAppState._onShortcut）。
+    void openNotification(String? payload) {
+      if (payload == syncRecordsPayload) notificationRoute.value = '/academic/records';
+    }
+    final notificationSubscription = campusNotificationTaps.stream.listen(openNotification);
+    scope.register(notificationSubscription.cancel);
+    // 打扰时机（人工决策见 application/app_moments.dart）：上下课的安静期按当前账号本机今天的课算，只读本地。
+    final moments = AppMoments(notes: notes, festivals: festivals, autoSync: autoSync, updates: updates, timetable: () => campusTimetableToday(session.gateway, signedIn: session.loggedIn));
+    scope.register(moments.dispose);
+    final services = AppServices(display: display, reminders: reminders, social: social, nearby: nearby, updates: updates, legal: legal, developer: developer, logs: logs, paintings: paintings, shortcuts: shortcuts, shortcutsCache: Directory(path.join(temporary.path, 'shortcuts')), notes: notes, festivals: festivals, appAccounts: appAccounts, diagnostics: diagnostics, challenges: challenges, unlocks: unlocks, playground: playground, leisure: leisure, moments: moments, autoSync: autoSync, health: health, network: network, features: rollouts, passes: passes, quickNav: quickNav, schools: schools);
+    final app = SuperXdApp(session: session, services: services, launch: launched, splashGone: splashGone);
+    // 各功能在同意协议与政策之后、回到前台时做什么，统一挂在生命周期钩子上（见 app_lifecycle.dart）。
+    final hooks = AppHooks(agreed: legal.agreed, policy: network, settled: settled);
+    scope.register(hooks.dispose);
+    // 私信跟着当前应用账号；打开失败只影响私信（状态 failed），不影响应用。已开启私信的会立即联网收取，所以等用户同意协议与政策之后再打开。
+    watchSocial(social, appAccounts, hooks, network: network);
+    watchNearby(nearby, appAccounts);
+    // 选着字体包而本机没有（升级上来原先就选着衬线的）：同意之后下回来，装好界面就换过去；失败下次启动再试。
+    hooks.afterAgreed('FontPacks', display.ensureFontPack, service: NetworkService.fontPack);
+    watchLocalSchedule(session, hooks, reminders: reminders, widgets: widgets);
+    watchWidgetTheme(display, widgetPort);
+    if (updates != null) watchAppUpdates(updates, hooks);
+    if (schools.plugins?.distribution case final distribution?) watchEduDistribution(distribution, hooks);
+    watchMoments(moments, hooks, notes: notes, festivals: festivals, appAccounts: appAccounts);
+    watchAutoSync(session, autoSync, hooks, foregroundClaimed);
+    if (appAccounts != null) watchAppAccounts(appAccounts, hooks);
+    watchRollouts(rollouts, hooks);
+    watchAppHealth(health, hooks);
+    if (unlocks != null) watchUnlocks(unlocks, hooks);
+    hooks.afterSettled('PlaygroundWarm', () => playground.ready.then<void>((_) {}));
+
+    scope.commit();
+    earlyLogs.clear();
+    for (final at in fatalBefore) {
+      unawaited(health.markFatal(at));
+    }
+    for (final at in exitsBefore) {
+      unawaited(health.markExit(at));
+    }
+    markFatal = (at) => unawaited(health.markFatal(at));
+    markExit = (at) => unawaited(health.markExit(at));
+    unawaited(recordExitReasons(marker: File(path.join(support.path, 'last_exit_seen')), read: readExitReasons, onAbnormal: (at) => markExit(at)));
     // iOS 默认把应用数据带进 iCloud 备份与换机迁移：与安卓 data_extraction_rules.xml 排除的同一批（百宝箱、下载记录、字体包、教务插件、日志与开发者设置、私信库）在这里标记排除；钥匙串见 ios/Runner/DeviceOnlyData.swift。
     // [人工决策-2026-12-04 19:57:41] 整个 edu_plugins 目录排除出备份与换机迁移，会话快照留在账号库。
     if (Platform.isIOS) {
@@ -264,54 +377,7 @@ void main() async {
         ],
       ));
     }
-    appAccounts = appAccountsOf(relay, onDeleted: (account) {
-      unawaited(social.forgetAccount(account));
-      unawaited(nearby.forgetAccount(account.accountId));
-    });
-    // 仅本机时（联网偏好）解锁只认公开与下架、不联网，灰度与节日抽签不按等级加权、不问点名（11-16 起取代娱乐与积分的开关，见 domain/leisure.dart）。
-    final challenges = challengesOf(relay, appAccounts);
-    // 第二批：灰度配置、应用内更新、节日、时长券与本机账号会话全部并发打开（restore 只读本机 SQLite 与凭据，挂载主应用前定下账号代次）。
-    final rolloutsOpen = rolloutsOf(support, relay, appAccounts, challenges, online: networkOnline);
-    final updatesOpen = rolloutsOpen.then((rollouts) => appUpdates(support, relay, rollouts));
-    final festivalsOpen = festivalsOf(support, relay, appAccounts, online: networkOnline);
-    final passesOpen = passesOf(support, relay, appAccounts, online: networkOnline);
-    final sessionRestore = session.restore().catchError((Object error, StackTrace stack) {
-      campusLog('[AppSession] action=restore errorType=${error.runtimeType}\n$stack');
-    });
-    await Future.wait<Object?>([rolloutsOpen, updatesOpen, festivalsOpen, passesOpen, sessionRestore]);
-    final rollouts = await rolloutsOpen, updates = await updatesOpen, festivals = await festivalsOpen, passes = await passesOpen;
-    final unlocks = unlocksOf(relay, rollouts, appAccounts, accountOn: networkOnline);
-    final playground = PlaygroundStore.inSupportDirectory();
-    // 删除数据清本机的游乐场记录与记着的等级（服务器上的由 Leisure 经挑战与积分先删，仅本机时只删本机）；联网偏好变了、删了数据，解锁都重新判定。
-    final leisure = Leisure(deleteRemote: challenges?.deleteData, signedIn: () => network.online && (challenges?.signedIn ?? false), clearLocal: () async {
-      await playground.clear();
-      await rollouts.forgetLevel();
-    });
-    if (unlocks != null) {
-      leisure.addListener(unlocks.reconsider);
-      network.addListener(unlocks.reconsider);
-    }
-    for (final at in fatalBefore) {
-      unawaited(health.markFatal(at));
-    }
-    for (final at in exitsBefore) {
-      unawaited(health.markExit(at));
-    }
-    markFatal = (at) => unawaited(health.markFatal(at));
-    markExit = (at) => unawaited(health.markExit(at));
-    // 自动同步（人工决策见 domain/auto_sync.dart）：设备级，经账号门面跟着当前账号；后台任务的入口与时机在 app_background_sync.dart。
-    final autoSync = AutoSync(gateway: session.gateway, generation: () => session.generation, scheduler: WorkmanagerSyncScheduler(autoSyncDispatcher), notices: SyncNotifications());
-    // 点了同步结果通知进同步记录（人工决策见 domain/sync_record.dart）：冷启动由通知拉起时取一次，开着或在后台时点了经流交来；
-    // 都等会话恢复好、先回首页再推入（同快捷入口，见 app_shell.dart 的 _AccountAppState._onShortcut）。
-    void openNotification(String? payload) {
-      if (payload == syncRecordsPayload) notificationRoute.value = '/academic/records';
-    }
-    campusNotificationTaps.stream.listen(openNotification);
     unawaited(campusNotificationLaunch().then(openNotification).catchError((Object error, StackTrace stack) => campusLog('[Notifications] action=launch errorType=${error.runtimeType}\n$stack')));
-    // 打扰时机（人工决策见 application/app_moments.dart）：上下课的安静期按当前账号本机今天的课算，只读本地。
-    final moments = AppMoments(notes: notes, festivals: festivals, autoSync: autoSync, updates: updates, timetable: () => campusTimetableToday(session.gateway, signedIn: session.loggedIn));
-    final services = AppServices(display: display, reminders: reminders, social: social, nearby: nearby, updates: updates, legal: legal, developer: developer, logs: logs, paintings: paintings, shortcuts: shortcuts, shortcutsCache: Directory(path.join(temporary.path, 'shortcuts')), notes: notes, festivals: festivals, appAccounts: appAccounts, diagnostics: diagnostics, challenges: challenges, unlocks: unlocks, playground: playground, leisure: leisure, moments: moments, autoSync: autoSync, health: health, network: network, features: rollouts, passes: passes, quickNav: quickNav, schools: schools);
-    final app = SuperXdApp(session: session, services: services, launch: launched, splashGone: splashGone);
     // 首帧上屏：健康回报的启动档按这段时长记（只记档位次数，人工决策见 domain/app_health.dart 的 11-17 那条）。
     final recordedFirstFrame = firstFrame ?? WidgetsBinding.instance.waitUntilFirstFrameRasterized.then((_) => launch.elapsed);
     unawaited(recordedFirstFrame.then((elapsed) {
@@ -320,30 +386,12 @@ void main() async {
     }));
     // 低电量（iOS）与省电模式（安卓）时装饰动效停下，先要一次当前状态（见 theme/native_glass.dart 的 nativeLowPower）。
     unawaited(watchNativeLowPower());
-    // 各功能在同意协议与政策之后、回到前台时做什么，统一挂在生命周期钩子上（见 app_lifecycle.dart）。
-    final hooks = AppHooks(agreed: legal.agreed, policy: network, settled: settled);
-    // 私信跟着当前应用账号；打开失败只影响私信（状态 failed），不影响应用。已开启私信的会立即联网收取，所以等用户同意协议与政策之后再打开。
-    watchSocial(social, appAccounts, hooks, network: network);
-    watchNearby(nearby, appAccounts);
-    // 选着字体包而本机没有（升级上来原先就选着衬线的）：同意之后下回来，装好界面就换过去；失败下次启动再试。
-    hooks.afterAgreed('FontPacks', display.ensureFontPack, service: NetworkService.fontPack);
     unawaited(checkLegalNotice(legal));
-    watchLocalSchedule(session, hooks, reminders: reminders, widgets: widgets);
-    watchWidgetTheme(display, widgetPort);
-    if (updates != null) watchAppUpdates(updates, hooks);
-    if (schools.plugins?.distribution case final distribution?) watchEduDistribution(distribution, hooks);
-    watchMoments(moments, hooks, notes: notes, festivals: festivals, appAccounts: appAccounts);
-    watchAutoSync(session, autoSync, hooks, await foregroundClaim);
-    if (appAccounts != null) watchAppAccounts(appAccounts, hooks);
-    watchRollouts(rollouts, hooks);
-    watchAppHealth(health, hooks);
-    if (unlocks != null) watchUnlocks(unlocks, hooks);
-    hooks.afterSettled('PlaygroundWarm', () => playground.ready.then<void>((_) {}));
     return app;
-  }
+  });
 
   if (splashed) {
-    final initialApp = runPhaseB();
+    final initialApp = runPhaseB()..ignore();
     runApp(SplashBootstrap(
       painting: painting,
       image: splashImage,
@@ -360,6 +408,67 @@ void main() async {
 }
 
 enum BootstrapPhase { initializing, ready, failed }
+
+// 启动尝试的事务性资源作用域：跟踪本轮打开的服务与监听；若提交前任一环节失败，按依赖逆序释放已就绪项，
+// 同时接住并发批中晚于失败才解析的 Future 立即回收，避免重试时累积重复监听、定时器或服务实例。
+class BootstrapScope {
+  final _cleanups = <Future<void> Function()>[];
+  bool _committed = false;
+  bool _rolledBack = false;
+
+  void register(FutureOr<void> Function() cleanup) {
+    if (_committed) return;
+    if (_rolledBack) {
+      unawaited(Future.sync(cleanup).catchError(_logCleanupError));
+      return;
+    }
+    _cleanups.add(() => Future.sync(cleanup));
+  }
+
+  Future<T> track<T>(Future<T> future, FutureOr<void> Function(T value) release) {
+    return future.then((value) {
+      if (_rolledBack) {
+        unawaited(Future.sync(() => release(value)).catchError(_logCleanupError));
+      } else if (!_committed) {
+        _cleanups.add(() => Future.sync(() => release(value)));
+      }
+      return value;
+    });
+  }
+
+  void commit() {
+    _committed = true;
+    _cleanups.clear();
+  }
+
+  Future<void> rollback() async {
+    if (_committed || _rolledBack) return;
+    _rolledBack = true;
+    final tasks = _cleanups.reversed.toList(growable: false);
+    _cleanups.clear();
+    for (final cleanup in tasks) {
+      try {
+        await cleanup();
+      } catch (error, stack) {
+        _logCleanupError(error, stack);
+      }
+    }
+  }
+
+  static void _logCleanupError(Object error, StackTrace stack) {
+    campusLog('[App] action=bootstrap_cleanup errorType=${error.runtimeType}\n$stack');
+  }
+}
+
+Future<T> runBootstrapAttempt<T>(Future<T> Function(BootstrapScope scope) body) async {
+  final scope = BootstrapScope();
+  try {
+    return await body(scope);
+  } catch (_) {
+    await scope.rollback();
+    rethrow;
+  }
+}
 
 // 冷启动零等待外壳：明确区分 initializing / ready / failed 三态；
 // 阶段 A 取到开屏画作后立即出首帧露出天空（大幅压缩纯白屏），在天空先在、画作与签名尚未起笔的 ~150–250ms 静默窗内把就绪主应用提前挂进离屏槽位
@@ -402,6 +511,9 @@ class _SplashBootstrapState extends State<SplashBootstrap> {
   @override
   void initState() {
     super.initState();
+    // 防止阶段 B 在首帧挂载 PaintingSplash 之前极速失败时，_ready.completeError 因尚无监听而被 Dart 视作未捕获异常；
+    // PaintingSplash 挂载后仍会经 ready.then(onError) 收到该失败并立即退场进入恢复界面。
+    _ready.future.ignore();
     (widget.shown ?? WidgetsBinding.instance.waitUntilFirstFrameRasterized).then((_) {
       if (!mounted) return;
       _firstFrameShown = true;

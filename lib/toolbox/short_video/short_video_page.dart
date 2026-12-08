@@ -52,13 +52,75 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
   // 短视频的服务（解析、库与下载入口）由本工具自己打开，框架只给目录与公共能力。
   ShortVideoService? _service;
   late Future<void> _ready;
+  ModalRoute<dynamic>? _route;
   Object? _initError;
   Completer<void>? _userDemand;
   bool _waitingReady = false;
   bool _prompting = false;
+  int _actionGeneration = 0;
   int _inputVersion = 0;
   String? _message;
   List<Map<String, Object?>> _recent = const [];
+
+  bool get _isRouteExiting {
+    final route = _route;
+    if (route == null) return false;
+    if (!route.isActive) return true;
+    final status = route.animation?.status;
+    if (status == AnimationStatus.dismissed) return true;
+    if (status == AnimationStatus.reverse &&
+        !(route.navigator?.userGestureInProgress ?? false)) {
+      return true;
+    }
+    return false;
+  }
+
+  bool get _routeOperable {
+    if (!mounted) return false;
+    final route = _route ?? ModalRoute.of(context);
+    if (route == null) return true;
+    if (!route.isActive || !route.isCurrent) return false;
+    if (route.navigator?.userGestureInProgress ?? false) return false;
+    final status = route.animation?.status;
+    return status != AnimationStatus.reverse && status != AnimationStatus.dismissed;
+  }
+
+  int _beginAction() => ++_actionGeneration;
+
+  bool _isActionValid(int token) => mounted && token == _actionGeneration && _routeOperable;
+
+  void _invalidatePendingActions() {
+    _actionGeneration++;
+    if (_waitingReady) {
+      if (mounted) {
+        setState(() => _waitingReady = false);
+      } else {
+        _waitingReady = false;
+      }
+    }
+  }
+
+  void _onRouteStatus(AnimationStatus status) {
+    final userGesture = _route?.navigator?.userGestureInProgress ?? false;
+    if (status == AnimationStatus.dismissed ||
+        (status == AnimationStatus.reverse && !userGesture)) {
+      _invalidatePendingActions();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (!identical(route, _route)) {
+      _route?.animation?.removeStatusListener(_onRouteStatus);
+      _route = route;
+      _route?.animation?.addStatusListener(_onRouteStatus);
+    }
+    if (!_routeOperable) {
+      _invalidatePendingActions();
+    }
+  }
 
   @override
   void initState() {
@@ -81,7 +143,7 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
       _ready = SynchronousFuture<void>(null);
       if (widget.autoParse && widget.initialInput.isNotEmpty) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) unawaited(_parse());
+          if (_routeOperable) unawaited(_parse());
         });
       }
     } else {
@@ -91,7 +153,7 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
 
   // 冷路径下首屏表单骨架立即以稳定身份挂载，本方法在后台完成初始化后若仍处推入动画途中，
   // 等路由转场落定（或用户抢先点按主动操作）再一次性挂载最近历史与来源列表，避免转场中途整页替换或丢帧；
-  // 若页面在初始化或转场中途已被退出，直接释放新建控制器不回写旧树。
+  // 若页面已开始退出或已销毁，直接释放新建控制器不回写旧树。
   Future<void> _initialize() async {
     try {
       await widget.runtime.initialize();
@@ -101,18 +163,18 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
           when service.coordinator.providers.containsKey(source)) {
         await controller.select(source);
       }
-      if (!mounted) {
+      if (!mounted || _isRouteExiting) {
         controller.dispose();
         return;
       }
-      if (!_waitingReady && !widget.autoParse) {
+      if (!(_waitingReady && _routeOperable) && !widget.autoParse) {
         final settle = waitForCampusRouteSettle(context);
         if (settle is! SynchronousFuture<void>) {
           final demand = _userDemand ??= Completer<void>();
           await Future.any<void>([settle, demand.future]);
         }
       }
-      if (!mounted) {
+      if (!mounted || _isRouteExiting) {
         controller.dispose();
         return;
       }
@@ -124,12 +186,12 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
       });
       if (widget.autoParse && widget.initialInput.isNotEmpty) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) unawaited(_parse());
+          if (_routeOperable) unawaited(_parse());
         });
       }
     } catch (error, stack) {
       campusLog('[ShortVideo] action=initialize errorType=${error.runtimeType}\n$stack');
-      if (mounted) {
+      if (mounted && !_isRouteExiting) {
         setState(() => _initError = error);
       }
     }
@@ -143,7 +205,8 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
     });
   }
 
-  Future<bool> _ensureReady() async {
+  Future<bool> _ensureReady(int token) async {
+    if (!_isActionValid(token)) return false;
     if (_controller != null && _service != null) return true;
     if (_initError != null) return false;
     final demand = _userDemand;
@@ -151,9 +214,11 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
     if (!_waitingReady && mounted) setState(() => _waitingReady = true);
     try {
       await _ready;
-      return mounted && _controller != null && _service != null;
+      return _isActionValid(token) && _controller != null && _service != null;
     } finally {
-      if (mounted && _waitingReady) setState(() => _waitingReady = false);
+      if (mounted && _waitingReady && token == _actionGeneration) {
+        setState(() => _waitingReady = false);
+      }
     }
   }
 
@@ -162,7 +227,7 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
     if (service == null) return;
     try {
       final rows = await service.store.history(limit: 5);
-      if (mounted) setState(() => _recent = rows);
+      if (mounted && !_isRouteExiting) setState(() => _recent = rows);
     } catch (error, stack) {
       campusLog(
         '[ShortVideo] action=recent errorType=${error.runtimeType}\n$stack',
@@ -171,7 +236,8 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
   }
 
   Future<void> _parse({bool refresh = false, String? source}) async {
-    if (!await _ensureReady()) return;
+    final token = _beginAction();
+    if (!await _ensureReady(token)) return;
     final controller = _controller!;
     final service = _service!;
     if (controller.busy || _prompting) return;
@@ -196,25 +262,25 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
         }
       }
       if (needed.isNotEmpty) {
-        if (!mounted) return;
+        if (!mounted || !_isActionValid(token) || version != _inputVersion) return;
         await waitForCampusRouteSettle(context);
-        if (!mounted || version != _inputVersion) return;
+        if (!mounted || !_isActionValid(token) || version != _inputVersion) return;
         final agreed = await showCampusConfirm(
           context,
           title: '第三方解析',
           message: '作品链接将发送至：\n${needed.map((id) => controller.coordinator.providers[id]!.source.host).join('\n')}\n\n不发送教务信息。仅处理本人或已获授权的作品。',
           action: '同意并解析',
         );
-        if (!mounted || !agreed || version != _inputVersion) return;
+        if (!mounted || !_routeOperable || !agreed || version != _inputVersion) return;
         for (final id in needed) {
           final source = controller.coordinator.providers[id]!.source;
           await service.consents.grantConsent(id, source.consentVersion);
         }
       }
-      if (!mounted || version != _inputVersion) return;
+      if (!mounted || !_routeOperable || version != _inputVersion) return;
       setState(() => _prompting = false);
       await controller.parse(uri.toString(), refresh: refresh, source: source);
-      if (!mounted || version != _inputVersion || controller.outcome == null) {
+      if (!mounted || !_routeOperable || version != _inputVersion || controller.outcome == null) {
         return;
       }
       final again = await Navigator.push<Object?>(
@@ -229,13 +295,13 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
         ),
       );
       await _reloadRecent();
-      if (again is ToolboxDownload && mounted) await _reopen(again);
-      if (again == true && mounted) await _parse(refresh: true, source: source);
+      if (again is ToolboxDownload && mounted && _routeOperable) await _reopen(again);
+      if (again == true && mounted && _routeOperable) await _parse(refresh: true, source: source);
     } catch (error, stack) {
       campusLog(
         '[ShortVideo] action=input errorType=${error.runtimeType}\n$stack',
       );
-      if (mounted) setState(() => _message = '请检查链接后重试');
+      if (mounted && !_isRouteExiting) setState(() => _message = '请检查链接后重试');
     } finally {
       if (mounted) setState(() => _prompting = false);
     }
@@ -244,7 +310,8 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
   // 历史与下载任务直达结果页：按原来源解析且不改保存的来源选择；2分钟内命中缓存直接打开，否则正常解析可取消，失败原地提示。
   Future<void> _open(String sourceUrl, String? providerId, {bool refresh = false}) async {
     _replace(sourceUrl);
-    if (!await _ensureReady()) return;
+    final token = _beginAction();
+    if (!await _ensureReady(token)) return;
     final service = _service!;
     await _parse(
       refresh: refresh,
@@ -260,18 +327,18 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
   }
 
   Future<void> _downloads() async {
-    if (!await _ensureReady()) return;
-    if (!mounted) return;
+    final token = _beginAction();
+    if (!await _ensureReady(token) || !mounted) return;
     final task = await Navigator.push<ToolboxDownload>(
       context,
       CampusPageRoute(name: 'DownloadsPage', builder: (_) => DownloadsPage(runtime: widget.runtime, toolId: ShortVideoService.serviceId, reopenLabel: '重新解析')),
     );
-    if (task != null && mounted) await _reopen(task);
+    if (task != null && mounted && _routeOperable) await _reopen(task);
   }
 
   Future<void> _history() async {
-    if (!await _ensureReady()) return;
-    if (!mounted) return;
+    final token = _beginAction();
+    if (!await _ensureReady(token) || !mounted) return;
     final service = _service!;
     final row = await Navigator.push<Map<String, Object?>>(
       context,
@@ -284,7 +351,7 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
       ),
     );
     await _reloadRecent();
-    if (row != null && mounted) {
+    if (row != null && mounted && _routeOperable) {
       await _open(row['source_url'] as String, row['provider_id'] as String);
     }
   }
@@ -300,8 +367,8 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
   // 几项开关的设置放底部弹层（同 iOS 设置类弹层、鸿蒙半模态），居中弹窗只留给简短确认：
   // 弹窗太窄，开关旁的标题与说明会把末字挤成单独一行。
   Future<void> _settings() async {
-    if (!await _ensureReady()) return;
-    if (!mounted) return;
+    final token = _beginAction();
+    if (!await _ensureReady(token) || !mounted) return;
     final controller = _controller!;
     await showCampusSheet<void>(
       context: context,
@@ -389,6 +456,10 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
 
   @override
   void dispose() {
+    _route?.animation?.removeStatusListener(_onRouteStatus);
+    _route = null;
+    _actionGeneration++;
+    _waitingReady = false;
     _inputVersion++;
     final demand = _userDemand;
     if (demand != null && !demand.isCompleted) demand.complete();

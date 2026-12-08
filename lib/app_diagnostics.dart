@@ -71,12 +71,15 @@ Future<Map<String, String>> appEnvironment() async {
 
 // 开发者模式接线：按设置切换诊断记录与卡顿统计；开着时记启动环境与前后台；切到后台时把缓冲的日志写盘（平时的错误记录也靠它及时落盘）。
 // 运行环境到开发者模式第一次开着时才读、只读一次：普通用户用不到它，不在启动时为它多调系统接口（机型信息要在主线程上收集一大份）。
-void watchDeveloperMode(DeveloperSettings developer, DiagnosticLog logs, {required Future<Map<String, String>> Function() environment}) {
+// 返回清理句柄，用于启动重试回滚或测试收尾时撤回监听、停止帧回调并释放生命周期观察者。
+VoidCallback watchDeveloperMode(DeveloperSettings developer, DiagnosticLog logs, {required Future<Map<String, String>> Function() environment}) {
+  final previousDiagnostics = campusDiagnostics;
   final frames = _FrameWatch();
   bool? enabled;
   Future<void>? reading;
+  var disposed = false;
   void apply() {
-    if (developer.enabled == enabled) return;
+    if (disposed || developer.enabled == enabled) return;
     final started = enabled == null;
     enabled = developer.enabled;
     campusDiagnostics = developer.enabled;
@@ -85,6 +88,7 @@ void watchDeveloperMode(DeveloperSettings developer, DiagnosticLog logs, {requir
     if (!started) campusLog(['[App] action=diagnostics state=${developer.enabled ? 'on' : 'off'}', if (logs.environment.isNotEmpty) _line(logs.environment)].join(' '));
     if (developer.enabled) {
       reading ??= environment().then((value) {
+        if (disposed) return;
         logs.environment = value;
         if (campusDiagnostics) campusLog('[App] action=${started ? 'start' : 'environment'} ${_line(value)}');
       });
@@ -93,10 +97,19 @@ void watchDeveloperMode(DeveloperSettings developer, DiagnosticLog logs, {requir
 
   developer.addListener(apply);
   apply();
-  AppLifecycleListener(onStateChange: (state) {
+  final lifecycle = AppLifecycleListener(onStateChange: (state) {
+    if (disposed) return;
     if (campusDiagnostics) campusLog('[App] action=lifecycle state=${state.name} rssMb=${_rssMb()}');
     if (state == AppLifecycleState.hidden || state == AppLifecycleState.paused || state == AppLifecycleState.detached) unawaited(logs.flush(settle: true));
   });
+  return () {
+    if (disposed) return;
+    disposed = true;
+    developer.removeListener(apply);
+    frames.stop();
+    lifecycle.dispose();
+    campusDiagnostics = previousDiagnostics;
+  };
 }
 
 // 页面切换：路由位置变了才记一条，只记路径（路由里只有 /legal/:kind 与工具 id 两种参数，都不带个人信息）。返回解除监听的函数。

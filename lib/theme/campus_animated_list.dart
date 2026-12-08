@@ -31,9 +31,13 @@ class _CampusListTransition extends SingleChildRenderObjectWidget {
 }
 
 class _RenderCampusListTransition extends RenderProxyBox {
-  _RenderCampusListTransition(this._animation);
+  _RenderCampusListTransition(this._animation) {
+    _syncMetrics();
+  }
 
   Animation<double>? _animation;
+  int _alpha = 255;
+  bool _wasAnimating = false;
   final _clipLayer = LayerHandle<ClipRectLayer>();
   final _opacityLayer = LayerHandle<OpacityLayer>();
 
@@ -49,19 +53,37 @@ class _RenderCampusListTransition extends RenderProxyBox {
   double get _factor => _animation == null ? 1.0 : _listCurve.transform(_animation!.value).clamp(0.0, 1.0);
   bool get _animating => _animation != null && _factor < 1.0;
 
+  void _syncMetrics() {
+    final factor = _factor;
+    _alpha = Color.getAlphaFromOpacity(factor);
+    _wasAnimating = _animation != null && factor < 1.0;
+  }
+
   @override
-  bool get alwaysNeedsCompositing => _animating && _factor > 0;
+  bool get alwaysNeedsCompositing => _animating && _alpha > 0;
 
   void _onTick() {
+    final oldAlpha = _alpha;
+    final oldAnimating = _wasAnimating;
+    _syncMetrics();
     markNeedsLayout();
     markNeedsPaint();
     markNeedsCompositingBitsUpdate();
+    if ((oldAlpha == 0) != (_alpha == 0) || oldAnimating != _wasAnimating) {
+      markNeedsSemanticsUpdate();
+    }
   }
 
   @override
   void attach(PipelineOwner owner) {
     super.attach(owner);
     _animation?.addListener(_onTick);
+    final oldAlpha = _alpha;
+    final oldAnimating = _wasAnimating;
+    _syncMetrics();
+    if ((oldAlpha == 0) != (_alpha == 0) || oldAnimating != _wasAnimating) {
+      markNeedsSemanticsUpdate();
+    }
   }
 
   @override
@@ -103,22 +125,37 @@ class _RenderCampusListTransition extends RenderProxyBox {
 
   @override
   bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
-    if (_animating && (_factor <= 0 || !size.contains(position))) return false;
+    if (_alpha == 0 || (_animating && !size.contains(position))) return false;
     return super.hitTestChildren(result, position: position);
+  }
+
+  @override
+  bool paintsChild(RenderObject child) {
+    assert(child.parent == this);
+    return _alpha > 0 && (!hasSize || !size.isEmpty);
+  }
+
+  @override
+  Rect? describeApproximatePaintClip(RenderObject child) => _animating ? Offset.zero & size : null;
+
+  @override
+  void visitChildrenForSemantics(RenderObjectVisitor visitor) {
+    if (child != null && _alpha != 0) {
+      visitor(child!);
+    }
   }
 
   @override
   void paint(PaintingContext context, Offset offset) {
     final currentChild = child;
     if (currentChild == null) return;
-    final factor = _factor;
     if (!_animating) {
       _clipLayer.layer = null;
       _opacityLayer.layer = null;
       context.paintChild(currentChild, offset);
       return;
     }
-    final alpha = (factor * 255).round().clamp(0, 255);
+    final alpha = _alpha;
     if (alpha == 0 || size.isEmpty) {
       _clipLayer.layer = null;
       _opacityLayer.layer = null;
@@ -151,6 +188,13 @@ class _RenderCampusListTransition extends RenderProxyBox {
       _opacityLayer.layer = null;
       paintClipped(context, offset);
     }
+  }
+
+  @override
+  void debugFillProperties(DiagnosticPropertiesBuilder properties) {
+    super.debugFillProperties(properties);
+    properties.add(DoubleProperty('factor', _factor));
+    properties.add(IntProperty('alpha', _alpha));
   }
 
   @override
