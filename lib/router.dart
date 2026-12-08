@@ -99,6 +99,34 @@ GoRouter buildRouter({required AppSession session, required AppServices services
     QuickEntry(id: 'about', title: '关于', icon: CampusIcons.info, group: '设置', keywords: const ['检查更新', '版本', '隐私政策', '用户协议', '开屏画作'], open: (context) => push(context, 'AboutPage', AboutPage(updates: updates, health: health, developer: developer, logs: logs, paintings: paintings))),
   ];
   final quick = QuickCatalog(entries: quickEntries, defaults: _quickDefaults, changes: [?unlocks?.changes, ?features?.changes]);
+  final drawerPanel = quickNav == null ? null : SideDrawerPanel(catalog: quick, nav: quickNav);
+  final todayPage = TodayPage(
+    gateway: gateway,
+    onSessionExpired: () => session.expire(generation),
+    isAccountCurrent: () => session.generation == generation && session.loggedIn,
+    syncRequest: todaySync,
+    autoSync: autoSync,
+  );
+  const servicePage = ServicePage();
+  final messagePage = MessagePage(
+    social: social,
+    nearby: nearby,
+    gateway: gateway,
+    openVideo: openVideo,
+    openAccount: openAccount,
+  );
+  final minePage = MinePage(
+    session: session,
+    updates: updates,
+    health: health,
+    developer: developer,
+    logs: logs,
+    paintings: paintings,
+    notes: notes,
+    appAccounts: appAccounts,
+    openAppAccount: openAccount,
+    schools: schools,
+  );
   router = GoRouter(
     navigatorKey: rootKey,
     observers: observers,
@@ -181,18 +209,19 @@ GoRouter buildRouter({required AppSession session, required AppServices services
         navigatorContainerBuilder: (context, shell, children) => AnimatedBranches(index: shell.currentIndex, children: children),
         pageBuilder: (context, state, navigationShell) => campusPage(key: state.pageKey, child: LegacyImportGate(session: session, child: ShellPage(
           navigationShell: navigationShell, social: social, notes: notes, revealed: splashGone,
-          drawer: quickNav == null ? null : SideDrawerPanel(catalog: quick, nav: quickNav),
+          drawer: drawerPanel,
         ))),
         branches: [
-          StatefulShellBranch(routes: [GoRoute(path: '/today', builder: (context, state) => TodayPage(gateway: gateway, onSessionExpired: () => session.expire(generation), isAccountCurrent: () => session.generation == generation && session.loggedIn, syncRequest: todaySync, autoSync: autoSync))]),
-          StatefulShellBranch(routes: [GoRoute(path: '/service', builder: (context, state) => const ServicePage())]),
-          StatefulShellBranch(routes: [GoRoute(path: '/message', builder: (context, state) => MessagePage(social: social, nearby: nearby, gateway: gateway, openVideo: openVideo, openAccount: openAccount))]),
-          StatefulShellBranch(routes: [GoRoute(path: '/mine', builder: (context, state) => MinePage(session: session, updates: updates, health: health, developer: developer, logs: logs, paintings: paintings, notes: notes, appAccounts: appAccounts, openAppAccount: openAccount, schools: schools))]),
+          StatefulShellBranch(routes: [GoRoute(path: '/today', builder: (context, state) => todayPage)]),
+          StatefulShellBranch(routes: [GoRoute(path: '/service', builder: (context, state) => servicePage)]),
+          StatefulShellBranch(routes: [GoRoute(path: '/message', builder: (context, state) => messagePage)]),
+          StatefulShellBranch(routes: [GoRoute(path: '/mine', builder: (context, state) => minePage)]),
         ],
       ),
     ],
   );
   // 进了目录里登记的页面（从哪里进的都算，含侧栏、服务页与快捷入口）就记进侧栏的最近；没路由的设置页由侧栏打开时自己记。
+  // 侧栏合拢或被覆盖期间 _onNavChanged 仅置脏标记不重建组件树，因此直接登记零首帧开销且不留挂起定时器。
   if (quickNav != null) {
     Set<String>? cachedIds;
     String? lastVisited;

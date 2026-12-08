@@ -8,7 +8,9 @@ import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/painting.dart';
 import 'package:superxd/page/splash_signature.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_motion.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 
 // [人工决策-2026-10-23 16:48:13] 开屏画作（用户要求用自己以莫奈风格 AI 生成的画作做开屏背景，视觉交给助手；四项都选推荐）：
 // 每次冷启动显示，恢复好账号再溶解进应用，点任意处立即进入，从后台切回不出现；画作随安装包内置、按清单驱动（不写死，加画只加图与清单一行），
@@ -30,7 +32,20 @@ import 'package:superxd/theme/campus_motion.dart';
 // （云雾贴图、底栏玻璃、页面边缘渐隐）重新合成一遍，Impeller 没有遮挡剔除。要溶解时先放出来画一帧（底栏玻璃的着色器、整页第一次栅格化都落在
 // 仍然不透明的开屏下面），下一帧再开始溶解；溶解按 CampusFirstFrameVsync 计时，放出来那一帧栅格化得慢也不吃掉溶解的开头。
 class PaintingSplash extends StatefulWidget {
-  const PaintingSplash({super.key, required this.painting, required this.image, required this.ready, required this.child, this.shown, this.onGone});
+  const PaintingSplash({
+    super.key,
+    required this.painting,
+    required this.image,
+    required this.ready,
+    required this.child,
+    this.shown,
+    this.onGone,
+    this.onReadyToMountChild,
+    this.startWriteAfter = PaintingSplash.writeDelay,
+    this.minimumDelay = PaintingSplash.minimum,
+    this.settleDelay = PaintingSplash.settle,
+    this.waitForReadyOnTap = false,
+  });
   final Painting painting;
   // 组合根在 runApp 之前就开始解码的同一个图片（见 paintingSplashImage），开屏第一帧多半已经有图。
   final ImageProvider image;
@@ -41,6 +56,14 @@ class PaintingSplash extends StatefulWidget {
   final Future<void>? shown;
   // 溶解完、从树上拿掉之后：打扰时机等它（节日动画、新信不压在开屏下面），见 application/app_moments.dart。
   final VoidCallback? onGone;
+  // 极少数慢设备上后台初始化晚于起笔时，等 D 最后一帧落屏后的帧后回调再通知外层挂载就绪主应用，避免在 D 落笔同一帧冻屏。
+  final VoidCallback? onReadyToMountChild;
+  // 起笔延迟、最短停留与就绪后落定等待：默认沿用既定契约，两阶段预挂启动时可按天空已先在的节奏收紧尾段，减少结尾空等。
+  final Duration startWriteAfter;
+  final Duration minimumDelay;
+  final Duration settleDelay;
+  // 后台初始化尚未完成时用户提前轻点：设为真则保持开屏不透明、待 ready 完成即刻溶解，不露空占位。
+  final bool waitForReadyOnTap;
 
   static const writeDelay = Duration(milliseconds: 100);
   static const writing = Duration(milliseconds: 1600);
@@ -86,20 +109,61 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
   late final _write = AnimationController(vsync: this, duration: PaintingSplash.writing);
   // 极慢的推近（Ken Burns），整段开屏都在动，不停在一帧静止画面上。
   late final _drift = AnimationController(vsync: this, duration: const Duration(seconds: 6));
-  late final _exit = AnimationController(vsync: CampusFirstFrameVsync(this), duration: const Duration(milliseconds: 520));
+  late final _exit = AnimationController(vsync: CampusFirstFrameVsync(this, guardOnstageFrames: 4), duration: const Duration(milliseconds: 380));
   // 两个条件都到了才溶解：满 minimum，且账号恢复后又过了 settle（页面换到今天或登录页的转场走完）。
   final _timers = <Timer>[];
   bool _minimumPassed = false;
   bool _settled = false;
   bool _gone = false;
+  bool _readyDone = false;
+  bool _waitingLong = false;
+  bool _mountChildNotified = false;
+  bool _pendingLeave = false;
   // 开屏还完全不透明：下面的应用不画、动画不走（[人工决策] 在类上）。要溶解时先放出来画一帧。
   bool _covered = true;
+  (Rect, ui.Shader)? _fadeShader;
   // 开屏挂在应用的 MaterialApp 之外，减少动画直接读系统设置（同组合根的主题过渡）。
   final _reduced = WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations || WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.reduceMotion;
+
+  // 两阶段延后挂载（或明确要求等待就绪）时，主应用在 ready 前仅占空壳；超时与轻点都不得提前退场露出空白。
+  bool get _requiresReadyBeforeLeave => widget.waitForReadyOnTap || widget.onReadyToMountChild != null;
+
+  void _requestMountChild() {
+    if (_mountChildNotified) return;
+    _mountChildNotified = true;
+    final callback = widget.onReadyToMountChild;
+    if (callback == null) return;
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.persistentCallbacks || phase == SchedulerPhase.midFrameMicrotasks) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted) callback();
+      });
+    } else {
+      callback();
+    }
+  }
+
+  void _onLongestTimeout() {
+    if (!mounted || !_covered) return;
+    if (_requiresReadyBeforeLeave && !_readyDone) {
+      _requestMountChild();
+      _pendingLeave = true;
+      if (!_waitingLong) setState(() => _waitingLong = true);
+      return;
+    }
+    _leave();
+  }
 
   @override
   void initState() {
     super.initState();
+    _write.addStatusListener((status) {
+      if (_reduced || status != AnimationStatus.completed) return;
+      // 延到本帧末尾（D 100% 落屏之后）再回调，防止慢设备上延迟挂载主应用把最后一笔冻在 98%。
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _requestMountChild();
+      });
+    });
     if (_reduced) {
       _entry.value = 1;
       _write.value = 1;
@@ -108,31 +172,67 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
     // 计时与入场动画都从开屏第一帧真正上屏之后开始：首帧要编译着色器、runApp 之后还有初始化，上屏可能比建好晚一两秒（模拟器调试包实测），
     // 从 initState 或建好那一帧起算的话，开屏一出现就已经满了 1.2 秒、紧接着溶解，入场动画也在上屏之前就走完了。
     (widget.shown ?? WidgetsBinding.instance.waitUntilFirstFrameRasterized).then((_) {
-      if (!mounted) return;
-      if (!_reduced) {
+      if (!mounted || !_covered) return;
+      if (_reduced) {
+        _requestMountChild();
+      } else {
         _entry.forward();
         _drift.forward();
-        _timers.add(Timer(PaintingSplash.writeDelay, _write.forward));
+        if (widget.startWriteAfter <= Duration.zero) {
+          _write.forward();
+        } else {
+          _timers.add(Timer(widget.startWriteAfter, _write.forward));
+        }
       }
       _timers
-        ..add(Timer(_reduced ? PaintingSplash.reducedMinimum : PaintingSplash.minimum, () {
+        ..add(Timer(_reduced ? PaintingSplash.reducedMinimum : widget.minimumDelay, () {
           _minimumPassed = true;
           if (_settled) _leave();
         }))
-        ..add(Timer(PaintingSplash.longest, _leave));
+        ..add(Timer(PaintingSplash.longest, _onLongestTimeout));
     });
     widget.ready.then((_) {
       if (!mounted) return;
-      _timers.add(Timer(PaintingSplash.settle, () {
+      _readyDone = true;
+      _waitingLong = false;
+      if (_pendingLeave) {
+        _pendingLeave = false;
+        _leave();
+        return;
+      }
+      if (widget.settleDelay <= Duration.zero) {
         _settled = true;
         if (_minimumPassed) _leave();
-      }));
-    }, onError: (Object error, StackTrace stack) => _leave());
+      } else {
+        _timers.add(Timer(widget.settleDelay, () {
+          _settled = true;
+          if (_minimumPassed) _leave();
+        }));
+      }
+    }, onError: (Object error, StackTrace stack) {
+      if (!mounted) return;
+      _readyDone = true;
+      _waitingLong = false;
+      _pendingLeave = false;
+      _leave();
+    });
+  }
+
+  void _onUserTap() {
+    _requestMountChild();
+    if (_requiresReadyBeforeLeave && !_readyDone) {
+      // 启动后半段初始化仍在收尾：先通知挂载，待就绪即刻溶解，避免露出空白占位。
+      _pendingLeave = true;
+      return;
+    }
+    _leave();
   }
 
   // 溶解进应用：只走一次；先把下面的应用放出来画一帧，这一帧画完再开始溶解，途中手指已能点到下面的页面。
   // 走完从树上拿掉（子树位置不变，下面的应用不重建）。
   void _leave() {
+    _pendingLeave = false;
+    _requestMountChild();
     for (final timer in _timers) {
       timer.cancel();
     }
@@ -149,6 +249,13 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
       });
       setState(() {});
     });
+  }
+
+  ui.Shader _maskFor(Rect rect) {
+    if (_fadeShader case (final cachedRect, final shader) when cachedRect == rect) return shader;
+    final shader = _fadeMask.createShader(rect);
+    _fadeShader = (rect, shader);
+    return shader;
   }
 
   @override
@@ -209,10 +316,10 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
         container: true,
         button: true,
         label: '开屏画作《${painting.title}》，轻点进入应用',
-        onTap: _leave,
+        onTap: _onUserTap,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: _leave,
+          onTap: _onUserTap,
           child: ExcludeSemantics(
             child: AnimatedBuilder(
               animation: Listenable.merge([_entry, _drift, _exit]),
@@ -229,7 +336,7 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
               ),
               builder: (context, skyBackdrop) {
                 final rise = Curves.easeOutCubic.transform((_entry.value / .78).clamp(0.0, 1.0));
-                final leave = Curves.easeInOutCubic.transform(_exit.value);
+                final leave = Curves.easeOutCubic.transform(_exit.value);
                 final zoom = reduced ? 1.0 : 1 + .05 * (1 - rise) + .035 * _drift.value + .02 * leave;
                 return Opacity(
                   opacity: 1 - leave,
@@ -240,16 +347,13 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
                       right: 0,
                       bottom: 0,
                       height: height,
-                      child: Opacity(
-                        opacity: rise,
-                        child: Transform.translate(
-                          offset: Offset(0, reduced ? 0 : 28 * (1 - rise)),
-                          // 顶边三成按缓动曲线渐隐，融进天空（见 _fadeMask）。
-                          child: ShaderMask(
-                            blendMode: BlendMode.dstIn,
-                            shaderCallback: (rect) => _fadeMask.createShader(rect),
-                            child: _ZoomedArt(image: widget.image, zoom: zoom, focus: focus),
-                          ),
+                      child: Transform.translate(
+                        offset: Offset(0, reduced ? 0 : 28 * (1 - rise)),
+                        // 顶边三成按缓动曲线渐隐，融进天空（见 _fadeMask）；入场淡入直接乘进画笔透明度，省去写 S 期间每帧第二层整屏 Opacity saveLayer。
+                        child: ShaderMask(
+                          blendMode: BlendMode.dstIn,
+                          shaderCallback: _maskFor,
+                          child: _ZoomedArt(image: widget.image, zoom: zoom, focus: focus, opacity: rise),
                         ),
                       ),
                     ),
@@ -274,6 +378,39 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
                         ),
                       ),
                     ),
+                    if (_waitingLong && !_readyDone)
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: media.padding.bottom + CampusGap.section,
+                        child: Center(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: .36),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const CampusLoader(size: CampusFontSize.body, color: Colors.white),
+                                  const SizedBox(width: CampusGap.small),
+                                  Text(
+                                    '正在准备…',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: CampusFontSize.secondary,
+                                      decoration: TextDecoration.none,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                   ]),
                 );
               },
@@ -296,10 +433,11 @@ final _fadeMask = LinearGradient(
 // 画作按 cover 铺满自己的框，推近时只缩小原图的取样区域（以横向 focus、底边为锚），画的范围始终就是这个框：
 // 不让放大的图超出框再靠裁剪去掉（Impeller 上超出的部分会在框外漏出一行像素，星月夜顶边上方一条亮线）。
 class _ZoomedArt extends StatefulWidget {
-  const _ZoomedArt({required this.image, required this.zoom, required this.focus});
+  const _ZoomedArt({required this.image, required this.zoom, required this.focus, this.opacity = 1});
   final ImageProvider image;
   final double zoom;
   final double focus;
+  final double opacity;
 
   @override
   State<_ZoomedArt> createState() => _ZoomedArtState();
@@ -343,26 +481,34 @@ class _ZoomedArtState extends State<_ZoomedArt> {
   }
 
   @override
-  Widget build(BuildContext context) => CustomPaint(size: Size.infinite, painter: _ZoomedArtPainter(image: _info?.image, zoom: widget.zoom, focus: widget.focus));
+  Widget build(BuildContext context) => CustomPaint(
+    size: Size.infinite,
+    painter: _ZoomedArtPainter(image: _info?.image, zoom: widget.zoom, focus: widget.focus, opacity: widget.opacity),
+  );
 }
 
 class _ZoomedArtPainter extends CustomPainter {
-  _ZoomedArtPainter({required this.image, required this.zoom, required this.focus});
+  _ZoomedArtPainter({required this.image, required this.zoom, required this.focus, required this.opacity});
   final ui.Image? image;
   final double zoom;
   final double focus;
+  final double opacity;
 
   @override
   void paint(Canvas canvas, Size size) {
     final image = this.image;
-    if (image == null || size.isEmpty) return;
+    final alpha = opacity.clamp(0.0, 1.0);
+    if (image == null || size.isEmpty || alpha <= 0) return;
     final whole = Offset.zero & Size(image.width.toDouble(), image.height.toDouble());
     final cover = Alignment(focus, 1).inscribe(applyBoxFit(BoxFit.cover, whole.size, size).source, whole);
     final width = cover.width / zoom, height = cover.height / zoom;
     final source = Rect.fromLTWH(cover.left + (cover.width - width) * (focus + 1) / 2, cover.bottom - height, width, height);
-    canvas.drawImageRect(image, source, Offset.zero & size, Paint()..filterQuality = FilterQuality.medium);
+    final paint = Paint()..filterQuality = FilterQuality.medium;
+    if (alpha < 1) paint.color = Color.fromRGBO(255, 255, 255, alpha);
+    canvas.drawImageRect(image, source, Offset.zero & size, paint);
   }
 
   @override
-  bool shouldRepaint(_ZoomedArtPainter oldDelegate) => oldDelegate.image != image || oldDelegate.zoom != zoom || oldDelegate.focus != focus;
+  bool shouldRepaint(_ZoomedArtPainter oldDelegate) =>
+      oldDelegate.image != image || oldDelegate.zoom != zoom || oldDelegate.focus != focus || oldDelegate.opacity != opacity;
 }

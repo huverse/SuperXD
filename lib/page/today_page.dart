@@ -339,7 +339,13 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && !_syncing) _refresh();
+    if (state != AppLifecycleState.resumed || _syncing) return;
+    // 后台切回前台时若内存热缓存签名仍一致，只刷新当天日期判定，不再在恢复首帧同步重跑 3 次 SQLite 查询。
+    if (_isWarmSignatureCurrent()) {
+      _updateToday();
+      return;
+    }
+    unawaited(_refresh());
   }
 
   void _tick() {

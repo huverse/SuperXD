@@ -205,19 +205,24 @@ abstract final class CampusIcons {
 void configureCampusIcons() =>
     MorphCache.configure(maxMorphs: 32, maxBytes: 4 * 1024 * 1024);
 
-// 开屏遮盖期间预先解析底栏四对形变图标的字形与路径计划，进入应用后第一次切栏不再现场读字体。
-Future<void> precacheCampusMorphIcons(BuildContext context) {
+const campusMorphIconPairs = <(IconData, IconData)>[
+  (CampusIcons.today, CampusIcons.todaySelected),
+  (CampusIcons.services, CampusIcons.servicesSelected),
+  (CampusIcons.messages, CampusIcons.messagesSelected),
+  (CampusIcons.account, CampusIcons.accountSelected),
+];
+
+Future<void> precacheCampusMorphIconPair(BuildContext context, int index) {
+  if (index < 0 || index >= campusMorphIconPairs.length) return Future<void>.value();
   final direction = Directionality.maybeOf(context) ?? TextDirection.ltr;
-  return Future.wait([
-    for (final (from, to) in const [
-      (CampusIcons.today, CampusIcons.todaySelected),
-      (CampusIcons.services, CampusIcons.servicesSelected),
-      (CampusIcons.messages, CampusIcons.messagesSelected),
-      (CampusIcons.account, CampusIcons.accountSelected),
-    ])
-      precacheMorph(context, from: from, to: to, bidirectional: true, textDirection: direction).catchError((Object _) {}),
-  ]);
+  final (from, to) = campusMorphIconPairs[index];
+  return precacheMorph(context, from: from, to: to, bidirectional: true, textDirection: direction).catchError((Object _) {});
 }
+
+// 开屏结束后分帧预先解析底栏四对形变图标的字形与路径计划，进入应用后第一次切栏不再现场读字体。
+Future<void> precacheCampusMorphIcons(BuildContext context) => Future.wait([
+  for (var i = 0; i < campusMorphIconPairs.length; i++) precacheCampusMorphIconPair(context, i),
+]);
 
 // 拉出侧栏的三道横线（今天页左上角，11-23 用户要求同 Claude）：上两道一样长、最下一道一半，左对齐，整组在图标框里居中，圆头；
 // Lucide 里没有这个比例（alignLeft 是长短交错），所以自己画。颜色跟按钮的图标色（IconTheme），读屏名由外面的按钮给。

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
@@ -445,6 +446,7 @@ class _ScheduleEditorPageState extends State<ScheduleEditorPage> {
         child: _loading && _view == null
             ? const Center(child: CampusLoading(label: '正在读取课程'))
             : CustomScrollView(
+                scrollCacheExtent: const ScrollCacheExtent.pixels(64),
                 slivers: [
                   SliverPadding(
                     padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),

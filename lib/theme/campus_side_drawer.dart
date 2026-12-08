@@ -39,8 +39,11 @@ const _flingVelocity = 1.2;
 const _parallax = .14;
 
 class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderStateMixin {
-  late final _open = AnimationController(vsync: this);
-  late final _expand = AnimationController(vsync: this);
+  // 冷首开或后台内存回收后首次拉开侧栏若首帧排版/光栅偏慢，由 CampusFirstFrameVsync 扣掉卡顿耗时，
+  // 让弹簧仍从低进度完整平滑滑出，不跳过前半段直接硬弹出。
+  late final _vsync = CampusFirstFrameVsync(this);
+  late final _open = AnimationController(vsync: _vsync);
+  late final _expand = AnimationController(vsync: _vsync);
   // 页面此刻往右推了多少（逻辑像素），给挂在页面外面、要跟着走的东西（iOS 的系统底栏）。
   final shift = ValueNotifier<double>(0);
   // 是否展开成整屏（侧栏里的搜索）。
@@ -50,21 +53,33 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   double _base = 0;
   double _full = 0;
   bool _dismissOnCover = false;
+  bool _dragging = false;
   Animation<double>? _covering;
+  Listenable? _parentSlide;
+  late Listenable _childSlideMotion = shift;
   VoidCallback? _releaseInteraction;
+  VoidCallback? _releaseDecorPause;
 
   Animation<double> get progress => _open;
   Animation<double> get expansion => _expand;
   bool get isOpen => _open.value > 0 || _open.isAnimating;
 
   void _syncInteraction() {
-    // 侧栏只要露出来（含完全拉开浏览上下滑动期间），底层全屏云雾就停在当前相位，避免右侧被遮暗的原页面每 50ms 触发玻璃重采样抢占侧栏滚动帧预算。
-    final active = _open.isAnimating || _expand.isAnimating || _open.value > 0;
-    if (active) {
+    // 仅在侧栏正在滑行或手指跟手拖动时持有 campusInteractionActive（让预热与后台任务避让运动峰值）；
+    // 侧栏完全打开静止浏览期间仅持有 campusDecorPaused 暂停底层云雾重绘，不再阻滞开屏后微切片预热或路由等待。
+    final moving = _open.isAnimating || _expand.isAnimating || _dragging;
+    if (moving) {
       _releaseInteraction ??= campusInteractionActive.acquire();
     } else {
       _releaseInteraction?.call();
       _releaseInteraction = null;
+    }
+    final pauseDecor = moving || _open.value > 0;
+    if (pauseDecor) {
+      _releaseDecorPause ??= campusDecorPaused.acquire();
+    } else {
+      _releaseDecorPause?.call();
+      _releaseDecorPause = null;
     }
   }
 
@@ -83,6 +98,11 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final parentSlide = CampusSlideMotion.maybeOf(context);
+    if (parentSlide != _parentSlide) {
+      _parentSlide = parentSlide;
+      _childSlideMotion = parentSlide == null ? shift : Listenable.merge([shift, parentSlide]);
+    }
     final covering = ModalRoute.of(context)?.secondaryAnimation;
     if (covering == _covering) return;
     _covering?.removeStatusListener(_covered);
@@ -99,6 +119,8 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   void dispose() {
     _releaseInteraction?.call();
     _releaseInteraction = null;
+    _releaseDecorPause?.call();
+    _releaseDecorPause = null;
     _covering?.removeStatusListener(_covered);
     _open.dispose();
     _expand.dispose();
@@ -149,7 +171,11 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   // 接下来推入的页面完全盖住时合上侧栏（从侧栏打开一个页面，返回时回到原页面）。
   void dismissWhenCovered() => _dismissOnCover = true;
 
-  void _dragStart(DragStartDetails details) => _open.stop();
+  void _dragStart(DragStartDetails details) {
+    _dragging = true;
+    _open.stop();
+    _syncInteraction();
+  }
 
   void _dragUpdate(DragUpdateDetails details) {
     final width = lerpDouble(_base, _full, _expand.value)!;
@@ -157,14 +183,20 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   }
 
   void _dragEnd(DragEndDetails details) {
+    _dragging = false;
     final width = lerpDouble(_base, _full, _expand.value)!;
     final velocity = width > 0 ? (details.primaryVelocity ?? 0) / width : 0.0;
     final target = velocity.abs() > _flingVelocity ? (velocity > 0 ? 1.0 : 0.0) : (_open.value >= .5 ? 1.0 : 0.0);
     _settle(_open, target, velocity);
     if (target == 0 && expanded.value) expand(false);
+    _syncInteraction();
   }
 
-  void _dragCancel() => _settle(_open, _open.value >= .5 ? 1 : 0);
+  void _dragCancel() {
+    _dragging = false;
+    _settle(_open, _open.value >= .5 ? 1 : 0);
+    _syncInteraction();
+  }
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(builder: (context, constraints) {
@@ -208,38 +240,49 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
                       ..onCancel = _dragCancel,
                   ),
               },
-              child: Stack(children: [
-                Positioned.fill(child: Transform.translate(
-                  offset: Offset(shown, 0),
-                  child: ExcludeSemantics(excluding: !closed, child: RepaintBoundary(child: widget.child)),
-                )),
-                if (!closed)
-                  Positioned(left: shown, top: 0, bottom: 0, width: _full, child: IgnorePointer(ignoring: !dimming, child: Semantics(
-                    button: true,
-                    label: '关闭侧栏',
-                    onTap: close,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: close,
-                      child: ColoredBox(color: Colors.black.withValues(alpha: (dark ? .42 : .16) * _open.value)),
-                    ),
-                  ))),
-                Positioned.fill(child: Offstage(
-                  offstage: closed,
-                  child: TickerMode(
-                    enabled: !closed,
-                    child: ClipRect(clipper: _LeftClip(shown), child: Stack(children: [
-                      Positioned(left: drawerLeft, top: 0, bottom: 0, width: width, child: Semantics(
-                        scopesRoute: true,
-                        namesRoute: true,
-                        explicitChildNodes: true,
-                        label: '侧栏',
-                        child: RepaintBoundary(child: widget.drawer),
+              // 侧栏露出来时，被 Transform.translate 往右推开的壳页与压暗层绘制区域超出 [0, _full]（RenderStack 只按子项布局框判溢出，不裁剪绘制变换），
+              // 必须显式按壳宽裁剪，否则从侧栏推入透明新页面时右溢的旧页与压暗遮罩会直接叠画在新页面上；静息合拢态 Clip.none 零图层开销。
+              child: ClipRect(
+                clipBehavior: closed ? Clip.none : Clip.hardEdge,
+                child: Stack(children: [
+                  Positioned.fill(child: Transform.translate(
+                    offset: Offset(shown, 0),
+                    child: ExcludeSemantics(excluding: !closed, child: RepaintBoundary(child: CampusSlideMotion(listenable: _childSlideMotion, child: widget.child))),
+                  )),
+                  if (!closed)
+                    Positioned(left: 0, top: 0, bottom: 0, width: _full, child: Transform.translate(
+                      offset: Offset(shown, 0),
+                      child: IgnorePointer(ignoring: !dimming, child: Semantics(
+                        button: true,
+                        label: '关闭侧栏',
+                        onTap: close,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: close,
+                          child: ColoredBox(color: Colors.black.withValues(alpha: (dark ? .42 : .16) * _open.value)),
+                        ),
                       )),
-                    ])),
-                  ),
-                )),
-              ]),
+                    )),
+                  Positioned.fill(child: Offstage(
+                    offstage: closed,
+                    child: TickerMode(
+                      enabled: !closed,
+                      child: ClipRect(clipper: _LeftClip(shown), child: Stack(children: [
+                        Positioned(left: 0, top: 0, bottom: 0, width: width, child: Transform.translate(
+                          offset: Offset(drawerLeft, 0),
+                          child: Semantics(
+                            scopesRoute: true,
+                            namesRoute: true,
+                            explicitChildNodes: true,
+                            label: '侧栏',
+                            child: RepaintBoundary(child: widget.drawer),
+                          ),
+                        )),
+                      ])),
+                    ),
+                  )),
+                ]),
+              ),
             );
           },
         ),

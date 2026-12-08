@@ -22,8 +22,11 @@ class _LiveClockState extends State<LiveClock> with WidgetsBindingObserver {
   void initState() { super.initState(); WidgetsBinding.instance.addObserver(this); _schedule(); }
   void _schedule() {
     _timer?.cancel();
-    _clock.value = DateTime.now();
     final now = DateTime.now();
+    final prev = _clock.value;
+    if (now.year != prev.year || now.month != prev.month || now.day != prev.day || now.hour != prev.hour || now.minute != prev.minute) {
+      _clock.value = now;
+    }
     _timer = Timer(Duration(milliseconds: 60000 - now.second * 1000 - now.millisecond), _schedule);
   }
   @override

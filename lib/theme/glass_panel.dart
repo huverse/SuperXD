@@ -83,13 +83,63 @@ Future<void> initializeCampusGlass() async {
   }
 }
 
-bool _glassPipelinesWarmed = false;
+bool _glassGeometryPipelinesWarmed = false;
+bool _glassShaderPipelinesWarmed = false;
 
-// 首帧后异步在 16×16 离屏画布上把侧栏顶雾渐进模糊及二级页核心光栅管线（圆角与超椭圆描边、高斯模糊、滚动边缘 dstIn 渐变遮罩）预编译进 GPU PSO，
-// 避免冷启动后第一次推入二级页（如视频解析、管理课程）时在滑入首帧现场编译管线引发栅格尖峰。
-Future<void> warmCampusGlassPipelines() async {
-  if (_glassPipelinesWarmed || campusIos || !campusGlassReady.value) return;
-  _glassPipelinesWarmed = true;
+// 开屏结束后分两拍在 16×16 离屏画布上把二级页核心光栅管线（第 0 拍：圆角与超椭圆描边、滚动边缘 dstIn 渐变遮罩；第 1 拍：高斯模糊与侧栏渐进模糊）
+// 预编译进 GPU PSO，既不抢占开屏手写动画帧预算，也避免首次推入二级页时在滑入首帧现场编译管线。
+// 后台长驻或系统触发内存回收后传入 force: true 复热已被驱逐的离屏纹理与管线。
+Future<void> warmCampusGlassPipelines({int? stage, bool force = false}) async {
+  if (campusIos || !campusGlassReady.value) return;
+  if (stage == null) {
+    await warmCampusGlassPipelines(stage: 0, force: force);
+    await warmCampusGlassPipelines(stage: 1, force: force);
+    return;
+  }
+  const bounds = Rect.fromLTWH(0, 0, 16, 16);
+  if (stage == 0) {
+    if (_glassGeometryPipelinesWarmed && !force) return;
+    _glassGeometryPipelinesWarmed = true;
+    try {
+      final gradient = const LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [Color(0x66FFFFFF), Color(0x00FFFFFF)],
+      ).createShader(bounds);
+      final rrect = RRect.fromRectAndRadius(const Rect.fromLTWH(1, 1, 14, 14), const Radius.circular(6));
+      final innerRrect = RRect.fromRectAndRadius(const Rect.fromLTWH(2, 2, 12, 12), const Radius.circular(5));
+      final superellipse = RSuperellipse.fromRectAndRadius(const Rect.fromLTWH(1, 1, 14, 14), const Radius.circular(6));
+      final recorder = ui.PictureRecorder();
+      Canvas(recorder)
+        ..drawRRect(rrect, Paint()..color = const Color(0x22FFFFFF))
+        ..drawRRect(rrect, Paint()..style = PaintingStyle.stroke..strokeWidth = 1..color = const Color(0x44FFFFFF))
+        ..drawDRRect(rrect, innerRrect, Paint()..color = const Color(0x33FFFFFF))
+        ..drawOval(const Rect.fromLTWH(1, 1, 14, 14), Paint()..color = const Color(0x22FFFFFF))
+        ..drawRSuperellipse(superellipse, Paint()..shader = gradient)
+        ..drawRSuperellipse(superellipse, Paint()..style = PaintingStyle.stroke..strokeWidth = 1.1..shader = gradient)
+        ..save()
+        ..clipRRect(rrect)
+        ..drawRect(bounds, Paint()..color = const Color(0x18FFFFFF))
+        ..restore()
+        ..save()
+        ..clipPath(Path()..addOval(const Rect.fromLTWH(2, 2, 12, 12)))
+        ..drawRect(bounds, Paint()..color = const Color(0x18FFFFFF))
+        ..restore()
+        ..saveLayer(bounds, Paint())
+        ..drawRect(bounds, Paint()..color = const Color(0x33FFFFFF))
+        ..saveLayer(bounds, Paint()..blendMode = BlendMode.dstIn)
+        ..drawRect(bounds, Paint()..shader = gradient)
+        ..restore()
+        ..restore();
+      final picture = recorder.endRecording();
+      final out = await picture.toImage(16, 16);
+      out.dispose();
+      picture.dispose();
+    } catch (_) {}
+    return;
+  }
+  if (_glassShaderPipelinesWarmed && !force) return;
+  _glassShaderPipelinesWarmed = true;
   ui.FragmentShader? progressive;
   try {
     if (ui.ImageFilter.isShaderFilterSupported) {
@@ -97,28 +147,10 @@ Future<void> warmCampusGlassPipelines() async {
         'packages/liquid_glass_widgets/shaders/progressive_blur.frag',
       )).fragmentShader();
     }
-    const bounds = Rect.fromLTWH(0, 0, 16, 16);
-    final gradient = const LinearGradient(
-      begin: Alignment.topLeft,
-      end: Alignment.bottomRight,
-      colors: [Color(0x66FFFFFF), Color(0x00FFFFFF)],
-    ).createShader(bounds);
-    final rrect = RRect.fromRectAndRadius(const Rect.fromLTWH(1, 1, 14, 14), const Radius.circular(6));
-    final superellipse = RSuperellipse.fromRectAndRadius(const Rect.fromLTWH(1, 1, 14, 14), const Radius.circular(6));
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder)
-      ..drawRRect(rrect, Paint()..color = const Color(0x22FFFFFF))
-      ..drawRRect(rrect, Paint()..style = PaintingStyle.stroke..strokeWidth = 1..color = const Color(0x44FFFFFF))
-      ..drawRSuperellipse(superellipse, Paint()..shader = gradient)
-      ..drawRSuperellipse(superellipse, Paint()..style = PaintingStyle.stroke..strokeWidth = 1.1..shader = gradient)
       ..saveLayer(bounds, Paint()..imageFilter = ui.ImageFilter.blur(sigmaX: 9, sigmaY: 9))
       ..drawRect(bounds, Paint()..color = const Color(0x18FFFFFF))
-      ..restore()
-      ..saveLayer(bounds, Paint())
-      ..drawRect(bounds, Paint()..color = const Color(0x33FFFFFF))
-      ..saveLayer(bounds, Paint()..blendMode = BlendMode.dstIn)
-      ..drawRect(bounds, Paint()..shader = gradient)
-      ..restore()
       ..restore();
     if (progressive != null) {
       canvas
@@ -137,8 +169,84 @@ Future<void> warmCampusGlassPipelines() async {
   }
 }
 
-// 开屏遮盖期间按屏幕真实像素比（devicePixelRatio）把二级页高频字形与最近历史标题预先塑形并写入 Impeller 共享字形图集（Glyph Atlas）：
-// 按短切片叠绘在 256×64 物理像素（仅 64KB 临时纹理）原点处，既保证字形缩放矩阵与真机上屏完全一致、不被视口剔除，又不占显存。
+// 单帧微切片字形预热：每次仅塑形少量去重字符（最多 2 次 TextPainter.layout + 192×32 物理像素 24KB 离屏光栅），单拍耗时 <2ms。
+Future<void> warmCampusTextSlice({
+  required String? fontFamily,
+  required TextScaler textScaler,
+  required double devicePixelRatio,
+  required double fontSize,
+  required FontWeight fontWeight,
+  required Iterable<String> samples,
+  int maxGlyphs = 96,
+  Iterable<IconData> icons = const [],
+}) async {
+  if (campusIos || !campusGlassReady.value) return;
+  try {
+    final seen = <int>{};
+    final unique = <int>[];
+    for (final sample in samples) {
+      for (final rune in sample.runes) {
+        if (rune <= 0x20 || !seen.add(rune)) continue;
+        unique.add(rune);
+        if (unique.length >= maxGlyphs) break;
+      }
+      if (unique.length >= maxGlyphs) break;
+    }
+    if (unique.isEmpty && icons.isEmpty) return;
+    final dpr = devicePixelRatio.clamp(1.0, 4.0);
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder)..scale(dpr, dpr);
+    if (unique.isNotEmpty) {
+      final style = TextStyle(fontFamily: fontFamily, fontSize: fontSize, fontWeight: fontWeight, color: const Color(0x02FFFFFF));
+      const chunkSize = 36;
+      for (var i = 0; i < unique.length; i += chunkSize) {
+        final end = i + chunkSize < unique.length ? i + chunkSize : unique.length;
+        final painter = TextPainter(
+          text: TextSpan(text: String.fromCharCodes(unique.sublist(i, end)), style: style),
+          textDirection: TextDirection.ltr,
+          textScaler: textScaler,
+          maxLines: 2,
+        )..layout(maxWidth: 180 / dpr * 3.0);
+        painter.paint(canvas, Offset.zero);
+        painter.dispose();
+      }
+    }
+    if (icons.isNotEmpty) {
+      IconData? first;
+      final codes = <int>[];
+      final seenIcons = <int>{};
+      for (final icon in icons) {
+        first ??= icon;
+        if (seenIcons.add(icon.codePoint)) codes.add(icon.codePoint);
+      }
+      if (first != null && codes.isNotEmpty) {
+        final painter = TextPainter(
+          text: TextSpan(
+            text: String.fromCharCodes(codes),
+            style: TextStyle(
+              fontFamily: first.fontFamily,
+              package: first.fontPackage,
+              fontSize: 24,
+              color: const Color(0x02FFFFFF),
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+          maxLines: 2,
+        )..layout(maxWidth: 180 / dpr * 3.0);
+        painter.paint(canvas, Offset.zero);
+        painter.dispose();
+      }
+    }
+    final picture = recorder.endRecording();
+    final image = await picture.toImage(192, 32);
+    image.dispose();
+    picture.dispose();
+  } catch (_) {
+    // 字体未就绪或测试环境静默跳过。
+  }
+}
+
+// 按屏幕真实像素比（devicePixelRatio）把二级页高频字形预先写入 Impeller 共享字形图集（Glyph Atlas）。
 Future<void> warmCampusTextAtlas({
   required String? fontFamily,
   required TextScaler textScaler,
@@ -146,65 +254,15 @@ Future<void> warmCampusTextAtlas({
   required Iterable<String> samples,
   Iterable<IconData> icons = const [],
 }) async {
-  if (campusIos || !campusGlassReady.value) return;
-  try {
-    final seen = <int>{};
-    final unique = StringBuffer();
-    for (final sample in samples) {
-      for (final rune in sample.runes) {
-        if (rune <= 0x20 || !seen.add(rune)) continue;
-        unique.writeCharCode(rune);
-        if (seen.length >= 260) break;
-      }
-      if (seen.length >= 260) break;
-    }
-    final glyphs = unique.toString();
-    if (glyphs.isEmpty && icons.isEmpty) return;
-    final dpr = devicePixelRatio.clamp(1.0, 4.0);
-    const targetWidth = 256, targetHeight = 64;
-    final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder)..scale(dpr, dpr);
-    if (glyphs.isNotEmpty) {
-      final runes = glyphs.runes.toList(growable: false);
-      for (final (size, weight) in const [(18.0, FontWeight.w600), (16.0, FontWeight.w600), (16.0, FontWeight.w500), (14.0, FontWeight.w500)]) {
-        final style = TextStyle(fontFamily: fontFamily, fontSize: size, fontWeight: weight, color: const Color(0x02FFFFFF));
-        for (var i = 0; i < runes.length; i += 4) {
-          final end = i + 4 < runes.length ? i + 4 : runes.length;
-          final chunk = String.fromCharCodes(runes.sublist(i, end));
-          final painter = TextPainter(
-            text: TextSpan(text: chunk, style: style),
-            textDirection: TextDirection.ltr,
-            textScaler: textScaler,
-            maxLines: 1,
-          )..layout();
-          painter.paint(canvas, Offset.zero);
-          painter.dispose();
-        }
-      }
-    }
-    for (final icon in icons) {
-      final painter = TextPainter(
-        text: TextSpan(
-          text: String.fromCharCode(icon.codePoint),
-          style: TextStyle(
-            fontFamily: icon.fontFamily,
-            package: icon.fontPackage,
-            fontSize: 24,
-            color: const Color(0x02FFFFFF),
-          ),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      painter.paint(canvas, Offset.zero);
-      painter.dispose();
-    }
-    final picture = recorder.endRecording();
-    final image = await picture.toImage(targetWidth, targetHeight);
-    image.dispose();
-    picture.dispose();
-  } catch (_) {
-    // 字体未就绪或测试环境静默跳过。
-  }
+  await warmCampusTextSlice(
+    fontFamily: fontFamily,
+    textScaler: textScaler,
+    devicePixelRatio: devicePixelRatio,
+    fontSize: 16,
+    fontWeight: FontWeight.w500,
+    samples: samples,
+    icons: icons,
+  );
 }
 
 enum GlassEdge { top, bottom }
@@ -309,16 +367,26 @@ class CampusChrome extends InheritedWidget {
 
 // [人工决策-2026-10-03 17:37:24] 顶栏保留整条，静止时透明、与主体同一背景，无底板和分割线；内容滚到栏下时由内容自身渐隐露出真实背景
 // （鸿蒙 GRADIENT_BLUR、iOS 滚动边缘的轻量做法），不额外模糊背景；栏内按钮仍是玻璃胶囊。取代整宽玻璃顶栏（与主体割裂）。
-// 栏内并排的多个光感玻璃按钮经原生 BackdropGroup 共享同一次背景纹理读取。
-class CampusTopBar extends StatelessWidget {
+// 栏内并排的多个光感玻璃按钮经原生 BackdropGroup 共享同一次背景纹理读取：
+// 在 State 内持有稳定 BackdropKey，避免每次父级重建重新分配新 Key 失效 Impeller 背景缓存；
+// 同时不与跨分支的底栏共用键，确保分支平移期间底栏与新页顶栏各自采样最新帧缓冲且只模糊局部窄带。
+class CampusTopBar extends StatefulWidget {
   const CampusTopBar({super.key, required this.child});
   final Widget child;
 
   @override
+  State<CampusTopBar> createState() => _CampusTopBarState();
+}
+
+class _CampusTopBarState extends State<CampusTopBar> {
+  BackdropKey? _ownKey;
+
+  @override
   Widget build(BuildContext context) {
-    final safe = SafeArea(bottom: false, child: child);
-    return CampusChrome(
-      child: campusIos ? safe : BackdropGroup(child: safe),
-    );
+    final safe = SafeArea(bottom: false, child: widget.child);
+    final grouped = campusIos
+        ? safe
+        : BackdropGroup(backdropKey: _ownKey ??= BackdropKey(), child: safe);
+    return CampusChrome(child: grouped);
   }
 }

@@ -29,6 +29,7 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
     resource: runtime.resourceSpecifications[ShortVideoService.serviceId],
     builder: (context) => ShortVideoPage(runtime: runtime),
     openService: ShortVideoService.open,
+    preload: true,
     clearedData: '下载记录、解析历史、来源设置与来源同意（再用要重新同意）',
     // [人工决策-2026-10-10 16:22:46] 好友分享的卡片经注册表的 openShared 找工具打开，组合根不再直接认识短视频页；用户选定「走注册表」。
     // 好友分享的作品：带着链接直接开始解析（首次使用来源仍先征得本人同意）。

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -14,15 +15,21 @@ import 'package:superxd/app_shell.dart';
 import 'package:superxd/application/quick_nav.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/painting.dart';
 import 'package:superxd/domain/quick_nav.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/sync_record.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/local/quick_nav_memory.dart';
+import 'package:superxd/page/legal_page.dart';
+import 'package:superxd/page/painting_splash.dart';
 import 'package:superxd/page/schedule_editor_page.dart';
 import 'package:superxd/page/schedule_page.dart';
 import 'package:superxd/page/side_drawer.dart';
 import 'package:superxd/page/splash_signature.dart';
+import 'package:superxd/playground/playground_catalog.dart';
+import 'package:superxd/playground/playground_page.dart';
+import 'package:superxd/playground/playground_store.dart';
 import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_fog_scroll.dart';
 import 'package:superxd/theme/campus_motion.dart';
@@ -65,11 +72,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // 首次打开侧栏：先走 240ms 让侧栏越过 .5 进度触发 _ink.forward()，再走 500ms 停在约 30% 落笔中途。
+      // 首次打开侧栏：以小步有上限推进，直到侧栏越过 85% 起笔门槛且签名进入落笔中段（> 0.15），
+      // 不依赖固定两步时长，避免宿主调度慢导致首帧时钟补偿扣减后尚未起笔。
       await tester.tap(find.byTooltip('侧栏'));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 240));
-      await tester.pump(const Duration(milliseconds: 500));
 
       SplashSignaturePainter signaturePainter() => tester
           .widgetList<CustomPaint>(
@@ -81,6 +87,10 @@ void main() {
           .map((paint) => paint.painter)
           .whereType<SplashSignaturePainter>()
           .single;
+
+      for (var step = 0; step < 60 && signaturePainter().progress <= .15; step++) {
+        await tester.pump(const Duration(milliseconds: 24));
+      }
 
       final midStrokeProgress = signaturePainter().progress;
       expect(midStrokeProgress, greaterThan(.1));
@@ -339,14 +349,16 @@ void main() {
       await tester.pump();
       expect(find.byType(SizeTransition), findsNothing, reason: '初次静止渲染零 SizeTransition');
       expect(find.byType(FadeTransition), findsNothing, reason: '初次静止渲染零 FadeTransition');
+      expect(tester.layers.whereType<OpacityLayer>(), isEmpty, reason: '初次静止渲染零 OpacityLayer');
 
-      // 插入一项、删除一项：仅变动项临时挂载过渡层，其余未动项保持裸直出。
+      // 插入一项、删除一项：渲染层按进度裁剪与淡入淡出，且不破坏子树身份。
       rebuild(() => items = ['甲', '丁', '丙']);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 80));
-      expect(find.byType(SizeTransition), findsWidgets);
+      expect(tester.layers.whereType<OpacityLayer>(), isNotEmpty, reason: '增删过渡期渲染层推入 OpacityLayer');
       expect(find.text('列-乙'), findsOneWidget, reason: '删除项在过渡期内收起淡出');
       expect(find.text('列-丁'), findsOneWidget, reason: '新增项在过渡期内展开淡入');
+      expect(tester.getSize(find.ancestor(of: find.text('列-丁'), matching: find.byType(KeyedSubtree)).first).height, inExclusiveRange(0, 40));
 
       await tester.pumpAndSettle();
       expect(find.text('列-乙'), findsNothing);
@@ -354,10 +366,11 @@ void main() {
       expect(find.text('列-丁'), findsOneWidget);
       expect(find.text('片-丁'), findsOneWidget);
       expect(
-        find.byType(SizeTransition),
-        findsNothing,
-        reason: '增删动画落定后立即卸掉裁剪与透明度包装层',
+        tester.layers.whereType<OpacityLayer>(),
+        isEmpty,
+        reason: '增删动画落定后渲染层立即释掉 OpacityLayer',
       );
+      expect(find.byType(SizeTransition), findsNothing);
       expect(find.byType(FadeTransition), findsNothing);
       await tester.pumpWidget(const SizedBox());
     },
@@ -382,7 +395,11 @@ void main() {
         ),
       );
 
-      final vsync = CampusFirstFrameVsync(navigator);
+      var fakeWallMicros = 0;
+      final vsync = CampusFirstFrameVsync(
+        navigator,
+        monotonicMicros: () => fakeWallMicros,
+      );
       final controller = AnimationController(
         duration: const Duration(milliseconds: 360),
         vsync: vsync,
@@ -390,15 +407,22 @@ void main() {
 
       unawaited(controller.forward());
       await tester.pump();
-      // 首拍（t=0）就绪后，真实等待 22ms 模拟主线程构建/光栅卡顿（在 60Hz 旧阈值 24ms 下会被漏判跳过，90Hz 下应压缩为约 11.1ms 单帧步进）。
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 22)),
-      );
+      // 首拍（t=0）就绪后，用注入的单调时钟确定性模拟 22ms 主线程构建/光栅卡顿（不依赖宿主机真实 sleep 抖动）：
+      // 90Hz 下 22ms 慢帧被压缩为约 11.1ms 单帧步进，随后正常 11ms 帧不再被误扣。
+      fakeWallMicros += 22000;
       await tester.pump(const Duration(milliseconds: 22));
+      final afterStall = controller.value;
       expect(
-        controller.value,
+        afterStall,
         lessThan(14 / 360),
         reason: '90Hz 下 22ms 慢帧被收窄为约 11.1ms 单帧步进，不直接跳过两帧滑入行程',
+      );
+      fakeWallMicros += 11000;
+      await tester.pump(const Duration(milliseconds: 11));
+      expect(
+        controller.value - afterStall,
+        closeTo(11 / 360, 0.004),
+        reason: '正常 11ms 帧不应被时钟补偿误扣',
       );
 
       await tester.runAsync(() async {
@@ -497,6 +521,159 @@ void main() {
         reason: '最近解析列表走按需构建的 CampusSliverCard，不再包在整卡 Clip.antiAlias 的 Column 中',
       );
       expect(find.text('最近解析合成条目 4'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    '开屏画作书写期间（尤其首笔 S 回勾段）零预热抢占且画作入场省去第二层整屏 Opacity 图层，退场后分帧微切片收尾无残留计时器',
+    (tester) async {
+      final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      );
+      const painting = Painting(
+        id: 'test-river',
+        title: '合成河畔',
+        note: '测试画作',
+        asset: 'assets/paintings/test.jpg',
+        width: 100,
+        height: 100,
+        focus: .5,
+        sky: 0xFFD8E4EE,
+        horizon: [0xFFC8D8E6, 0xFFD4E0EA],
+      );
+      final fixtures = pageFixtures();
+      final session = AppSession(
+        FixtureAccounts(
+          FixtureCampusGateway(readText: (name) async => fixtures[name]!),
+          signedIn: true,
+        ),
+      );
+      await session.restore();
+      final splashGone = ValueNotifier(false);
+
+      await tester.pumpWidget(
+        PaintingSplash(
+          painting: painting,
+          image: MemoryImage(png),
+          ready: Future<void>.value(),
+          shown: Future<void>.value(),
+          onGone: () => splashGone.value = true,
+          child: SuperXdApp(
+            session: session,
+            backgroundPhase: .18,
+            splashGone: splashGone,
+          ),
+        ),
+      );
+      // 推进到开屏第 360ms（起笔后 260ms：正是首笔 S 底部向左上拐弯段，同时 _entry 仍在浮起 rise < 1）。
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 260));
+      expect(splashGone.value, isFalse);
+
+      // 开屏子树在入场期只保留最外层退场溶解那 1 个 Opacity（此时 opacity == 1 不建层），画作入场透明度直接乘进画笔，不再叠第二层整屏 Opacity saveLayer。
+      final splashOpacities = tester.widgetList<Opacity>(
+        find.descendant(
+          of: find.byType(PaintingSplash),
+          matching: find.byType(Opacity),
+        ),
+      );
+      expect(
+        splashOpacities,
+        hasLength(1),
+        reason: '画作入场期间不应在 ShaderMask 外再包一层整屏 Opacity saveLayer',
+      );
+
+      // 让开屏完整写完（2000ms）并溶解退场（+600ms），触发 splashGone = true。
+      await tester.pump(const Duration(milliseconds: 1700));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump();
+      expect(splashGone.value, isTrue);
+
+      // 退场后推进 400ms，让 24ms 步进的 11 拍微切片预热队列全部跑完并自然收尾，无残留 Timer。
+      for (var i = 0; i < 16; i++) {
+        await tester.pump(const Duration(milliseconds: 30));
+      }
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox());
+      session.dispose();
+    },
+  );
+
+  testWidgets(
+    '游乐场首页按需构建可见游戏卡，课表天视图不预挂载竖排月份栏，法务长文支持空闲预展开',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(391, 852));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      expect(warmLegalTiles(), greaterThan(10));
+
+      final store = PlaygroundStore.memory();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: PlaygroundPage(
+            store: store,
+            games: playgroundCatalog,
+            groups: playgroundGroups,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final renderedCards = tester
+          .widgetList<CampusSurface>(
+            find.descendant(
+              of: find.byType(PlaygroundPage),
+              matching: find.byType(CampusSurface),
+            ),
+          )
+          .length;
+      expect(
+        renderedCards,
+        lessThan(playgroundCatalog.length),
+        reason: '游乐场首页按需虚拟化渲染，不在滑入首帧全量构建并光栅化全部 17 张游戏卡',
+      );
+
+      final gateway = _WarmDelayedScheduleGateway(
+        readText: (name) async => File('assets/fixtures/$name').readAsStringSync(),
+        courses: [
+          CourseRecord(
+            localId: 'course_0',
+            courseCode: 'CS100',
+            courseName: '数据结构',
+            sectionId: '01',
+            teacherName: '教师甲',
+            credit: 2,
+            meetings: [
+              CourseMeeting(
+                weekday: 1,
+                periodStart: 1,
+                periodEnd: 2,
+                place: '教学楼101',
+                weeks: const [1, 2, 3, 4],
+              ),
+            ],
+          ),
+        ],
+        readDelay: Duration.zero,
+      );
+      await tester.runAsync(gateway.prime);
+      // 方块测试字体较宽，给足宽度命中竖排左侧栏分支（真机 391dp Maple 字体即走此分支）。
+      await tester.binding.setSurfaceSize(const Size(520, 852));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: SchedulePage(gateway: gateway),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // 391dp 默认字号天视图下不挂载竖排月份周次列表，切到学期视图才挂载并平滑展开。
+      expect(find.text('9月'), findsNothing);
+      await tester.tap(find.text('学期'));
+      await tester.pumpAndSettle();
+      expect(find.text('9月'), findsOneWidget);
+
       await tester.pumpWidget(const SizedBox());
     },
   );

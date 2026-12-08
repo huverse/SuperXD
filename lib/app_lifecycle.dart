@@ -24,16 +24,40 @@ import 'package:superxd/local/legal_notice_memory.dart';
 import 'package:superxd/page/legal_page.dart';
 import 'package:superxd/social/nearby_service.dart';
 import 'package:superxd/social/social_service.dart';
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 
 // 组合根的生命周期钩子（[人工决策-2026-11-16 17:26:21] 组合根改应用模块加生命周期钩子，用户选定架构推荐方案）：同意协议与政策之后、
 // 回到前台（resume）、每次前台可见（show）三个时机在这里统一接，各功能只登记要做什么，不再各自建 AppLifecycleListener、各自记有没有同意。
 // 会联网的钩子写明属于哪一项联网服务，联网策略不允许时不做（domain/network_policy.dart）。一个钩子出错只记日志，不影响别的钩子。
 class AppHooks {
-  AppHooks({required Future<void> agreed, this.policy = const OnlineNetworkPolicy(), Future<void>? settled, Duration? stagger})
-      : _settled = settled,
-        _stagger = stagger ?? (settled == null ? Duration.zero : const Duration(milliseconds: 140)) {
-    AppLifecycleListener(onResume: () => _fire(_resume), onShow: () => _fire(_show), onHide: () => _fire(_hide));
+  AppHooks({
+    required Future<void> agreed,
+    this.policy = const OnlineNetworkPolicy(),
+    Future<void>? settled,
+    Duration? stagger,
+    Duration? resumeDelay,
+  }) : _settled = settled,
+       _stagger = stagger ?? (settled == null ? Duration.zero : const Duration(milliseconds: 140)),
+       _resumeDelay = resumeDelay ?? (settled == null ? Duration.zero : const Duration(milliseconds: 2000)) {
+    _lifecycle = AppLifecycleListener(
+      onResume: () {
+        _hidden = false;
+        _fire(_resume);
+      },
+      onShow: () {
+        _hidden = false;
+        _fire(_show);
+      },
+      onHide: () {
+        _hidden = true;
+        _resumeTimer?.cancel();
+        _resumeTimer = null;
+        _resumePending.clear();
+        _deferred.removeWhere((hook) => hook.fromResume);
+        _fire(_hide);
+      },
+    );
     if (settled == null) {
       _isSettled = true;
     } else {
@@ -52,16 +76,33 @@ class AppHooks {
   final NetworkPolicy policy;
   final Future<void>? _settled;
   final Duration _stagger;
+  final Duration _resumeDelay;
+  late final AppLifecycleListener _lifecycle;
   bool _agreed = false;
   bool _isSettled = false;
   bool _draining = false;
+  bool _hidden = false;
+  bool _disposed = false;
+  Timer? _resumeTimer;
   final _once = <_Hook>[], _resume = <_Hook>[], _show = <_Hook>[], _hide = <_Hook>[];
   // 同意之后该做一次、但当时联网策略不允许的钩子：策略放行时补做一次（不丢）。
   final _blocked = <_Hook>[];
-  // 非紧急的后台对账钩子：等开屏退完、首屏交互稳下来再逐个错峰跑，避免刚进应用一窝蜂抢网络、验签与本机库。
+  // 非紧急的后台对账钩子：等开屏退完、首屏交互稳下来或后台恢复保护窗过后再逐个错峰跑，避免一窝蜂抢网络、验签与本机库。
   final _deferred = <_Hook>[];
+  final _resumePending = <_Hook>[];
 
   bool get agreed => _agreed;
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _resumeTimer?.cancel();
+    _resumeTimer = null;
+    _resumePending.clear();
+    _deferred.clear();
+    _lifecycle.dispose();
+    if (policy case final Listenable changes) changes.removeListener(_retryBlocked);
+  }
 
   // 同意之后做一次（已经同意过的马上做）；background 为真时等首屏稳下来再错峰跑。
   void afterAgreed(String module, FutureOr<void> Function() action, {NetworkService? service, bool background = false}) {
@@ -79,18 +120,68 @@ class AppHooks {
     }
   }
 
-  // 每次回到前台做；agreedOnly 为真（默认）时同意之前不做。
-  void onResume(String module, FutureOr<void> Function() action, {NetworkService? service, bool agreedOnly = true}) => _resume.add(_Hook(module, action, service, agreedOnly: agreedOnly));
+  // 每次回到前台做；agreedOnly 为真（默认）时同意之前不做；background 为真时在恢复保护窗后错峰跑且避开前景交互。
+  void onResume(String module, FutureOr<void> Function() action, {NetworkService? service, bool agreedOnly = true, bool background = false}) =>
+      _resume.add(_Hook(module, action, service, agreedOnly: agreedOnly, background: background, fromResume: background));
 
-  // 每次前台可见做（含从快捷入口、通知拉起）；agreedOnly 同上。
-  void onShow(String module, FutureOr<void> Function() action, {NetworkService? service, bool agreedOnly = true}) => _show.add(_Hook(module, action, service, agreedOnly: agreedOnly));
+  // 每次前台可见做（含从快捷入口、通知拉起）；agreedOnly 与 background 同上。
+  void onShow(String module, FutureOr<void> Function() action, {NetworkService? service, bool agreedOnly = true, bool background = false}) =>
+      _show.add(_Hook(module, action, service, agreedOnly: agreedOnly, background: background, fromResume: background));
 
   // 每次切到后台（不再可见）做，只给写本机的收尾用（11-17 加，健康回报把内存里的帧数写盘）；agreedOnly 同上。
   void onHide(String module, FutureOr<void> Function() action, {bool agreedOnly = true}) => _hide.add(_Hook(module, action, null, agreedOnly: agreedOnly));
 
   void _fire(List<_Hook> hooks) {
+    var queuedResume = false;
     for (final hook in hooks) {
-      if (!hook.agreedOnly || _agreed) _run(hook);
+      if (hook.agreedOnly && !_agreed) continue;
+      if (hook.background && (_resumeDelay > Duration.zero || _stagger > Duration.zero)) {
+        if (!_resumePending.contains(hook)) _resumePending.add(hook);
+        queuedResume = true;
+      } else {
+        _run(hook);
+      }
+    }
+    if (!queuedResume) return;
+    if (_resumeDelay == Duration.zero) {
+      _flushResumeQueue();
+      return;
+    }
+    _resumeTimer?.cancel();
+    _resumeTimer = Timer(_resumeDelay, _flushResumeQueue);
+  }
+
+  void _flushResumeQueue() {
+    _resumeTimer = null;
+    if (_hidden || _resumePending.isEmpty) {
+      _resumePending.clear();
+      return;
+    }
+    for (final hook in _resumePending) {
+      if (!_deferred.contains(hook)) _deferred.add(hook);
+    }
+    _resumePending.clear();
+    if (_isSettled) _drainDeferred();
+  }
+
+  Future<void> _waitForInteractionIdle() async {
+    while (campusInteractionActive.value) {
+      final done = Completer<void>();
+      void listener() {
+        if (!campusInteractionActive.value && !done.isCompleted) {
+          campusInteractionActive.removeListener(listener);
+          done.complete();
+        }
+      }
+      campusInteractionActive.addListener(listener);
+      if (!campusInteractionActive.value) {
+        campusInteractionActive.removeListener(listener);
+        break;
+      }
+      await done.future;
+      if (_stagger > Duration.zero) {
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+      }
     }
   }
 
@@ -122,19 +213,26 @@ class AppHooks {
     _drainDeferred();
   }
 
+  // 错峰发起队列（staggered dispatch）：按 _stagger 间隔依次发起后台对账并在前景活跃动画期让路；
+  // 故意不串行等待慢网络请求完成，避免单个超时请求阻塞后面的本机刷新，单个异步错误由 _run 独立收口记日志。
   void _drainDeferred() {
-    if (_draining || !_isSettled || _deferred.isEmpty) return;
+    if (_disposed || _draining || !_isSettled || _deferred.isEmpty) return;
     _draining = true;
     unawaited(() async {
-      while (_deferred.isNotEmpty) {
+      while (!_disposed && _deferred.isNotEmpty) {
+        if (campusInteractionActive.value) {
+          await _waitForInteractionIdle();
+          if (_disposed || _deferred.isEmpty) break;
+        }
         final hook = _deferred.removeAt(0);
+        if (hook.fromResume && _hidden) continue;
         if (hook.agreedOnly && !_agreed) continue;
         if (!_allowed(hook)) {
-          _blocked.add(hook);
+          if (!hook.fromResume) _blocked.add(hook);
           continue;
         }
         _run(hook);
-        if (_stagger > Duration.zero && _deferred.isNotEmpty) {
+        if (_stagger > Duration.zero && !_disposed && _deferred.isNotEmpty) {
           await Future<void>.delayed(_stagger);
         }
       }
@@ -171,18 +269,19 @@ class AppHooks {
 }
 
 class _Hook {
-  const _Hook(this.module, this.action, this.service, {required this.agreedOnly, this.background = false});
+  const _Hook(this.module, this.action, this.service, {required this.agreedOnly, this.background = false, this.fromResume = false});
   final String module;
   final FutureOr<void> Function() action;
   final NetworkService? service;
   final bool agreedOnly;
   final bool background;
+  final bool fromResume;
 }
 
 // 同意协议与政策之后才开始问解锁（之前只按本机配置判定公开与下架），之后每次回到前台再看一眼（距上次不到一小时不联网）。
 void watchUnlocks(Unlocks unlocks, AppHooks hooks) {
   hooks.afterAgreed('Unlocks', unlocks.start, service: NetworkService.unlock, background: true);
-  hooks.onResume('Unlocks', unlocks.foreground, service: NetworkService.unlock);
+  hooks.onResume('Unlocks', unlocks.foreground, service: NetworkService.unlock, background: true);
 }
 
 // 同意协议与政策之后拉一次灰度配置，之后每次回到前台再看一眼（距上次不到一小时不联网）；请求不带任何标识。
@@ -196,19 +295,19 @@ void watchAppHealth(AppHealth health, AppHooks hooks) {
     health.countFrames(timings.length, timings.where((timing) => timing.buildDuration > budget || timing.rasterDuration > budget).length);
   });
   hooks.onHide('AppHealthFrames', health.flushFrames, agreedOnly: false);
-  hooks.onResume('AppHealth', health.markActive, agreedOnly: false);
+  hooks.onResume('AppHealth', health.markActive, agreedOnly: false, background: true);
   hooks.afterAgreed('AppHealth', health.reportDue, service: NetworkService.appHealth, background: true);
-  hooks.onResume('AppHealthReport', health.reportDue, service: NetworkService.appHealth);
+  hooks.onResume('AppHealthReport', health.reportDue, service: NetworkService.appHealth, background: true);
 }
 
 void watchEduDistribution(EduDistribution distribution,AppHooks hooks) {
   hooks.afterAgreed('EduPlugins',()=>distribution.refresh(),service:NetworkService.eduPlugins,background:true);
-  hooks.onResume('EduPlugins',()=>distribution.refresh(),service:NetworkService.eduPlugins);
+  hooks.onResume('EduPlugins',()=>distribution.refresh(),service:NetworkService.eduPlugins,background:true);
 }
 
 void watchRollouts(Rollouts rollouts, AppHooks hooks) {
   hooks.afterAgreed('Rollouts', rollouts.refresh, service: NetworkService.rollout, background: true);
-  hooks.onResume('Rollouts', rollouts.refresh, service: NetworkService.rollout);
+  hooks.onResume('Rollouts', rollouts.refresh, service: NetworkService.rollout, background: true);
 }
 
 // 应用更新：启动先清掉装好后的旧安装包，用户同意协议与政策、首屏稳下来后再自动检查（每个校园日一次，查到由账号应用弹窗）；
@@ -260,7 +359,7 @@ void watchAppAccounts(AppAccounts appAccounts, AppHooks hooks) {
   }, service: NetworkService.appAccount);
   hooks.onResume('AppAccounts', () {
     if (ready) return appAccounts.check();
-  }, service: NetworkService.appAccount);
+  }, service: NetworkService.appAccount, background: true);
 }
 
 // 开发者的话、节日与打扰时机：同意协议与政策之后拉一次信、补抽上次没抽成的签，之后每次回到前台、登录了（换了）应用账号再看一眼
@@ -277,12 +376,10 @@ void watchMoments(AppMoments moments, AppHooks hooks, {DeveloperNotes? notes, Fe
     return festivals?.refresh();
   }, service: NetworkService.festival, background: true);
   hooks.afterAgreed('DeveloperNotes', () => notes?.autoRefresh(), service: NetworkService.developerNotes, background: true);
-  hooks.onShow('AppMoments', () {
-    moments.foreground();
-    return festivals?.recordActive();
-  }, agreedOnly: false);
-  hooks.onShow('DeveloperNotes', () => notes?.autoRefresh(), service: NetworkService.developerNotes);
-  hooks.onShow('Festivals', () => festivals?.refresh(), service: NetworkService.festival);
+  hooks.onShow('AppMoments', moments.foreground, agreedOnly: false);
+  hooks.onShow('FestivalsActive', () => festivals?.recordActive(), agreedOnly: false, background: true);
+  hooks.onShow('DeveloperNotes', () => notes?.autoRefresh(), service: NetworkService.developerNotes, background: true);
+  hooks.onShow('Festivals', () => festivals?.refresh(), service: NetworkService.festival, background: true);
 }
 
 // 协议与政策的同意与更新提示：会话恢复之后再核对（没同意过的先征得同意，同意过的有实质变化时提示一次）。
@@ -296,16 +393,31 @@ Future<void> checkLegalNotice(LegalNoticeMemory legal) async {
 // 两者都只读本地数据，失败只记日志，不影响应用。
 void watchLocalSchedule(AppSession session, AppHooks hooks, {required CampusReminders reminders, required CampusWidgets widgets}) {
   Timer? pending;
+  VoidCallback? waitIdle;
+  void runReconcile() {
+    if (campusInteractionActive.value) {
+      if (waitIdle != null) return;
+      void listener() {
+        if (campusInteractionActive.value) return;
+        campusInteractionActive.removeListener(listener);
+        waitIdle = null;
+        runReconcile();
+      }
+      waitIdle = listener;
+      campusInteractionActive.addListener(listener);
+      return;
+    }
+    reminders.reconcile().then<void>((_) {}).catchError((Object error, StackTrace stack) {
+      campusLog('[Reminder] action=reconcile errorType=${error.runtimeType}\n$stack');
+    });
+    widgets.refresh(signedIn: session.loggedIn).catchError((Object error, StackTrace stack) {
+      campusLog('[Widget] action=refresh errorType=${error.runtimeType}\n$stack');
+    });
+  }
+
   void schedule() {
     pending?.cancel();
-    pending = Timer(const Duration(seconds: 1), () {
-      reminders.reconcile().then<void>((_) {}).catchError((Object error, StackTrace stack) {
-        campusLog('[Reminder] action=reconcile errorType=${error.runtimeType}\n$stack');
-      });
-      widgets.refresh(signedIn: session.loggedIn).catchError((Object error, StackTrace stack) {
-        campusLog('[Widget] action=refresh errorType=${error.runtimeType}\n$stack');
-      });
-    });
+    pending = Timer(const Duration(seconds: 1), runReconcile);
   }
 
   var generation = session.generation, loggedIn = session.loggedIn;
@@ -316,7 +428,7 @@ void watchLocalSchedule(AppSession session, AppHooks hooks, {required CampusRemi
     schedule();
   });
   session.gateway.scheduleChanges.addListener(schedule);
-  hooks.onResume('Reminder', schedule, agreedOnly: false);
+  hooks.onResume('Reminder', schedule, agreedOnly: false, background: true);
   schedule();
 }
 

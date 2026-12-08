@@ -11,12 +11,9 @@ class DateRail extends StatefulWidget {
   // 10-31 用户要上下留白短一点、「跟当时侧边栏收窄一样」：以前是 80×字号，留白跟着字号一起放大（130% 时日期格上下各空约 18）；
   // 现在同课表左侧栏收窄的做法，只按内容量、留白固定。
   static double heightOf(BuildContext context) {
-    final date = campusTextPainter(context, '12/31', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600));
-    final weekday = campusTextPainter(context, '周三', style: const TextStyle(fontSize: 14));
-    final height = date.height + 2 + weekday.height + 16 + 16;
-    date.dispose();
-    weekday.dispose();
-    return height.ceilToDouble();
+    final date = campusTextHeight(context, '12/31', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600));
+    final weekday = campusTextHeight(context, '周三', style: const TextStyle(fontSize: 14));
+    return (date + 2 + weekday + 16 + 16).ceilToDouble();
   }
 
   // 日期格宽：同样按内容量（最宽的「88/88」按选中时的加粗量，和星期取宽的），左右各 8 的内边距、格间 8；
@@ -66,7 +63,7 @@ class _DateRailState extends State<DateRail> {
     final extent = DateRail.extentOf(context);
     if (_extent != extent) { _extent = extent; _ensureVisible(); }
     if (!_scroll.hasClients) _ensureVisible();
-    return ColoredBox(color: CampusPalette.of(context).surface.withValues(alpha: .58), child: SizedBox(
+    return RepaintBoundary(child: ColoredBox(color: CampusPalette.of(context).surface.withValues(alpha: .58), child: SizedBox(
       height: DateRail.heightOf(context),
       child: ListView.builder(
         key: const ValueKey('date-rail'), controller: _scroll, scrollDirection: Axis.horizontal,
@@ -84,6 +81,6 @@ class _DateRailState extends State<DateRail> {
           ));
         },
       ),
-    ));
+    )));
   }
 }

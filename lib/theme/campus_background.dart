@@ -31,11 +31,16 @@ const _lookFollow = Duration(milliseconds: 160);
 // overlays 是正在显示的弹窗、弹层层数，大于 0 时云雾停在原处：弹窗的全屏模糊压在流动的云雾上时，每一帧都要重算整屏模糊
 // （模拟器上弹窗静止时每帧栅格约 80ms），停下后弹窗不动就不出帧；关掉后从原处接着流动，不跳。
 class CampusAtmosphere extends StatefulWidget {
-  const CampusAtmosphere({super.key, required this.child, this.phase, this.wallpaper, this.overlays});
+  const CampusAtmosphere({super.key, required this.child, this.phase, this.wallpaper, this.overlays, this.resumeGrace = Duration.zero, this.overlay});
   final Widget child;
   final double? phase;
   final CampusWallpaper? wallpaper;
   final ValueListenable<int>? overlays;
+  // 从后台/熄屏切回前台时的静持保护窗：窗内保留缓存贴图、暂缓启动 20Hz toImageSync，避免撞上首帧恢复与用户首次点按。
+  final Duration resumeGrace;
+  // 可选顶层自卸载轻节点（如后台恢复首 320ms 的 1×1 交换链唤醒点），复用现有 Stack 不在 MaterialApp 外再多包一层根栈。
+  final Widget? overlay;
+  static const defaultResumeGrace = Duration(milliseconds: 650);
   // 没人操作满这么久云雾就停在原处（[人工决策] 见 _ticking 上方 11-17 那条）。
   static const idleAfter = Duration(seconds: 8);
   @override
@@ -65,8 +70,11 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
   var _wanted = false;
   var _idle = false;
   var _scrolling = false;
+  var _wasBackgrounded = false;
+  var _resumeHolding = false;
   Timer? _idleTimer;
   Timer? _scrollTimer;
+  Timer? _resumeTimer;
   // 每一拍先画成半分辨率贴图，每帧只贴图（见 AtmosphereCache）。
   final _fogCache = AtmosphereCache();
   // 离开前台立即停：后台不出帧、不重建，等 CampusMotion 经重建传过来要到回前台，定时器会在后台一直空转。
@@ -102,7 +110,27 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _foreground = state == AppLifecycleState.resumed;
+    final foreground = state == AppLifecycleState.resumed;
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      _wasBackgrounded = true;
+      _resumeTimer?.cancel();
+      _resumeTimer = null;
+      _resumeHolding = false;
+    } else if (foreground && _wasBackgrounded && widget.resumeGrace > Duration.zero) {
+      _wasBackgrounded = false;
+      _resumeHolding = true;
+      _resumeTimer?.cancel();
+      _resumeTimer = Timer(widget.resumeGrace, () {
+        _resumeTimer = null;
+        _resumeHolding = false;
+        if (!mounted) return;
+        if (_wanted) _armIdle();
+        _updatePlayback();
+      });
+    } else if (foreground) {
+      _wasBackgrounded = false;
+    }
+    _foreground = foreground;
     _updatePlayback();
   }
 
@@ -110,7 +138,7 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
     final want = _allowed && _foreground && widget.phase == null && _shown == null && (widget.overlays?.value ?? 0) == 0;
     if (want && !_wanted) _armIdle();
     _wanted = want;
-    final run = want && !_idle && !campusInteractionActive.value && !_scrolling;
+    final run = want && !_idle && !_resumeHolding && !campusInteractionActive.value && !campusDecorPaused.value && !_scrolling;
     if (run == _ticking) return;
     _ticking = run;
     run ? campusDecorTick.addListener(_advance) : campusDecorTick.removeListener(_advance);
@@ -171,6 +199,7 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
     GestureBinding.instance.pointerRouter.addGlobalRoute(_onPointer);
     widget.overlays?.addListener(_updatePlayback);
     campusInteractionActive.addListener(_updatePlayback);
+    campusDecorPaused.addListener(_updatePlayback);
   }
 
   @override
@@ -190,8 +219,10 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
     GestureBinding.instance.pointerRouter.removeGlobalRoute(_onPointer);
     widget.overlays?.removeListener(_updatePlayback);
     campusInteractionActive.removeListener(_updatePlayback);
+    campusDecorPaused.removeListener(_updatePlayback);
     _idleTimer?.cancel();
     _scrollTimer?.cancel();
+    _resumeTimer?.cancel();
     if (_ticking) campusDecorTick.removeListener(_advance);
     _fogCache.dispose();
     _controller.dispose();
@@ -201,6 +232,11 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
   Widget _layer(BuildContext context) {
     final highContrast = MediaQuery.highContrastOf(context);
     final wallpaper = highContrast ? null : _shown;
+    final staticPhase = widget.phase != null ||
+        highContrast ||
+        MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context) ||
+        WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.reduceMotion;
     return RepaintBoundary(
       child: IgnorePointer(
         child: ExcludeSemantics(
@@ -215,9 +251,9 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
                     key: const ValueKey('fog'),
                     painter: AtmospherePainter(
                       palette: CampusPalette.of(context),
-                      progress: _allowed && widget.phase == null
-                          ? _controller
-                          : AlwaysStoppedAnimation(widget.phase ?? .18),
+                      progress: staticPhase
+                          ? AlwaysStoppedAnimation(widget.phase ?? .18)
+                          : _controller,
                       highContrast: highContrast,
                       cache: _fogCache,
                       ratio: MediaQuery.devicePixelRatioOf(context),
@@ -230,19 +266,57 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
   }
 
   @override
-  Widget build(BuildContext context) => Stack(
-    fit: StackFit.expand,
-    children: [
-      Positioned.fill(child: _layer(context)),
-      CampusBackdrop(
-        layer: _layer,
-        child: NotificationListener<ScrollNotification>(
-          onNotification: _onScroll,
-          child: widget.child,
+  Widget build(BuildContext context) {
+    final highContrast = MediaQuery.highContrastOf(context);
+    final staticPhase = widget.phase != null ||
+        highContrast ||
+        MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context) ||
+        WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.reduceMotion;
+    final fogActive = !highContrast && _shown == null;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Positioned.fill(child: _layer(context)),
+        CampusFogBackdrop(
+          cache: _fogCache,
+          repaint: staticPhase ? null : _controller,
+          active: fogActive,
+          child: CampusBackdrop(
+            layer: _layer,
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _onScroll,
+              child: widget.child,
+            ),
+          ),
         ),
-      ),
-    ],
-  );
+        ?widget.overlay,
+      ],
+    );
+  }
+}
+
+// 向下共享当前云雾离屏缓存与节拍：CampusScrollFade 在云雾背景下直接用 24dp 窄带按屏幕坐标绘制同源云雾面纱，
+// 数学上与整屏 BlendMode.dstIn 逐像素等价，消除全屏 14MB ShaderMaskLayer 离屏渲染目标开销；壁纸/高对比度时自动退回 ShaderMaskLayer。
+class CampusFogBackdrop extends InheritedWidget {
+  const CampusFogBackdrop({
+    super.key,
+    required this.cache,
+    required this.repaint,
+    required this.active,
+    required super.child,
+  });
+
+  final AtmosphereCache cache;
+  final Listenable? repaint;
+  final bool active;
+
+  static CampusFogBackdrop? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<CampusFogBackdrop>();
+
+  @override
+  bool updateShouldNotify(CampusFogBackdrop oldWidget) =>
+      cache != oldWidget.cache || repaint != oldWidget.repaint || active != oldWidget.active;
 }
 
 // 向下提供与背景同相位的一份副本，只在两处临时用：入场遮罩叠在内容之上（内容淡入改为盖在上面的背景淡出，
@@ -505,20 +579,31 @@ class AtmospherePainter extends CustomPainter {
       oldDelegate.ratio != ratio;
 }
 
-// 云雾的半分辨率贴图（[人工决策] 见 _CampusAtmosphereState 的 _ticking）：每一拍按一半设备像素画一次，之后每帧只贴这一张图。
-// Impeller 没有栅格缓存，直接画的话滑动时每帧都要重叠十层整屏大渐变；云雾是大片柔和渐变，半分辨率放大看不出差别（atmosphere_test.dart 对照）。
+// 云雾的低分辨率离屏贴图（[人工决策] 见 _CampusAtmosphereState 的 _ticking）：每一拍按一半设备像素并封顶最长边 480px 画一次，之后每帧只贴这一张图。
+// 高分屏（如 1320×2848 3.38x）原按 ratio/2 要画 660×1424 叠加 10 层整屏径向渐变（单拍光栅最高达 48ms）；云雾是大片极柔渐变，
+// 封顶 480px 后像素量降为约 1/8.8，视觉仍与直接画无肉眼差别（atmosphere_test.dart 与 fluency_round7_regression_test.dart 对照）。
 class AtmosphereCache {
+  static const maxSide = 480.0;
   ui.Image? _image;
   Object? _key;
+  double _scale = 1.0;
+
+  ui.Image? get image => _image;
+  double get scale => _scale;
+
+  @visibleForTesting
+  ui.Image? get debugImage => _image;
 
   void paint(Canvas canvas, Size size, double ratio, Object key, void Function(Canvas canvas, Size size) draw) {
-    final scale = ratio / 2;
+    final longest = math.max(1.0, size.longestSide);
+    final scale = math.min(ratio / 2, maxSide / longest);
     if (_image == null || key != _key) {
       final recorder = ui.PictureRecorder();
       draw(Canvas(recorder)..scale(scale), size);
       final picture = recorder.endRecording();
       _image?.dispose();
       _image = picture.toImageSync(math.max(1, (size.width * scale).ceil()), math.max(1, (size.height * scale).ceil()));
+      _scale = scale;
       picture.dispose();
       _key = key;
     }

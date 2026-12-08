@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -18,8 +19,10 @@ import 'package:superxd/application/campus_timetable.dart';
 import 'package:superxd/device/picture_export.dart';
 import 'package:superxd/device/relay_cinema_feed.dart';
 import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/festival.dart';
+import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/page/app_update_dialog.dart';
 import 'package:superxd/page/developer_notes_page.dart';
@@ -47,12 +50,12 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/status_bar_scroll.dart';
 import 'package:superxd/theme/wallpaper_tone.dart';
-import 'package:superxd/toolbox/short_video/short_video_service.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
@@ -86,11 +89,27 @@ class SuperXdApp extends StatefulWidget {
   // 开屏是否走完（打扰时机等它，见 application/app_moments.dart）；为空当作没有开屏。
   final ValueListenable<bool>? splashGone;
 
+  @visibleForTesting
+  static int debugPostSplashSteps = 0;
+
+  @visibleForTesting
+  static int debugResumeRewarmSlices = 0;
+
+  @visibleForTesting
+  static int debugSurfacePrimeCount = 0;
+
+  @visibleForTesting
+  static void resetDebugWarmCounters() {
+    debugPostSplashSteps = 0;
+    debugResumeRewarmSlices = 0;
+    debugSurfacePrimeCount = 0;
+  }
+
   @override
   State<SuperXdApp> createState() => _SuperXdAppState();
 }
 
-class _SuperXdAppState extends State<SuperXdApp> {
+class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   late final _playground = widget.services.playground ?? PlaygroundStore.inSupportDirectory();
   late final _toolbox = widget.services.toolbox ?? ToolboxRuntime(
     shareVideo: switch (widget.services.social) {
@@ -144,71 +163,290 @@ class _SuperXdAppState extends State<SuperXdApp> {
 
   BuildContext? Function()? _navigatorContext;
   Timer? _warmTimer;
+  Timer? _shortcutTimer;
+  Timer? _resumeWarmTimer;
+  Timer? _resumeGlassHoldTimer;
+  VoidCallback? _resumeGlassHold;
+  VoidCallback? _splashListener;
+  VoidCallback? _warmIdleListener;
+  VoidCallback? _shortcutIdleListener;
+  VoidCallback? _resumeIdleListener;
+  DateTime? _pausedAt;
+  bool _hadMemoryPressure = false;
+  bool _warmStarted = false;
+  static const _resumeRewarmAfter = Duration(seconds: 3);
+  // 后台/熄屏返回后 SurfaceView 重建且 LTPO/GPU 常退回 60Hz 省电档：以 1×1 透明独立重绘层推送约 320ms 轻帧（单帧 <1ms、不失效玻璃），
+  // 在用户伸手点按前先唤醒 Impeller 交换链、GPU 频点与 90Hz/120Hz 高刷显示，结束后自动卸载节点零常驻开销。
+  late final _surfacePrimer = AnimationController(vsync: this, duration: const Duration(milliseconds: 320));
+  final _primingSurface = ValueNotifier<bool>(false);
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      unawaited(precacheCampusMorphIcons(context));
-      unawaited(warmCampusGlassPipelines());
-      final splashGone = widget.splashGone;
-      if (splashGone != null && widget.services.toolbox == null) {
-        // 开屏画作遮盖期间下方应用处于 Offstage 静息态：趁开屏书写签名时提前打开百宝箱库并预热二级页字形图集，
-        // 避免推迟到开屏溶解后与用户首轮拉开侧栏、点进视频解析竞争主线程、磁盘 I/O 与 GPU 字形上传预算。
-        void scheduleWarm([Duration delay = const Duration(milliseconds: 280)]) {
-          _warmTimer?.cancel();
-          _warmTimer = Timer(delay, () {
-            if (!mounted) return;
-            if (splashGone.value && campusInteractionActive.value) {
-              scheduleWarm(const Duration(milliseconds: 220));
-              return;
-            }
-            unawaited(_warmToolbox());
-          });
-        }
-        scheduleWarm(splashGone.value ? const Duration(milliseconds: 200) : const Duration(milliseconds: 320));
-      }
+    WidgetsBinding.instance.addObserver(this);
+    nativeSurfaceWake.addListener(_onSurfaceWake);
+    _surfacePrimer.addStatusListener((status) {
+      if (!status.isAnimating && _primingSurface.value) _primingSurface.value = false;
     });
     final shortcuts = _shortcuts;
-    if (shortcuts == null) return;
-    // 从快捷入口进来的这次前台不打扰（见 application/app_moments.dart）。
-    shortcuts.pending.addListener(_onShortcutLaunch);
-    final launch = widget.launch;
-    if (launch != null) shortcuts.open(launch);
-    // 图标在首帧之后再画、再发布，不和启动抢主线程。
-    WidgetsBinding.instance.addPostFrameCallback((_) => shortcuts.start().catchError((Object error, StackTrace stack) {
+    if (shortcuts != null) {
+      // 从快捷入口进来的这次前台不打扰（见 application/app_moments.dart）；流监听立即挂好，图标渲染与发布排在开屏结束后。
+      shortcuts.pending.addListener(_onShortcutLaunch);
+      final launch = widget.launch;
+      if (launch != null) shortcuts.open(launch);
+      shortcuts.listenLaunches();
+    }
+    final splashGone = widget.splashGone;
+    if (splashGone == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(precacheCampusMorphIcons(context));
+        unawaited(warmCampusGlassPipelines());
+        _publishShortcuts();
+      });
+    } else if (splashGone.value) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _schedulePostSplashWarm());
+    } else {
+      // 开屏画作书写与溶解全程（0 ~ ~2.5s）严禁发起 GPU 着色器预编译、字形图集光栅化、形态图标解析或本机库预热，
+      // 确保开屏手写动画（尤其首笔 S 回勾段）零主线程与光栅竞争；待开屏完全退场后再按 24ms 间隔分帧完成 <2ms 微切片预热。
+      void onGone() {
+        if (!splashGone.value) return;
+        splashGone.removeListener(onGone);
+        _splashListener = null;
+        _schedulePostSplashWarm();
+      }
+      _splashListener = onGone;
+      splashGone.addListener(onGone);
+    }
+  }
+
+  void _publishShortcuts() {
+    final shortcuts = _shortcuts;
+    if (shortcuts == null || !mounted) return;
+    unawaited(shortcuts.start().catchError((Object error, StackTrace stack) {
       campusLog('[Shortcuts] action=publish errorType=${error.runtimeType}\n$stack');
     }));
+  }
+
+  void _clearWarmIdleListener() {
+    if (_warmIdleListener case final listener?) {
+      campusInteractionActive.removeListener(listener);
+      _warmIdleListener = null;
+    }
+  }
+
+  void _clearShortcutIdleListener() {
+    if (_shortcutIdleListener case final listener?) {
+      campusInteractionActive.removeListener(listener);
+      _shortcutIdleListener = null;
+    }
+  }
+
+  void _scheduleShortcutsPublish() {
+    if (_shortcuts == null || !mounted) return;
+    _shortcutTimer?.cancel();
+    _clearShortcutIdleListener();
+    void trigger() {
+      if (!mounted) return;
+      if (campusInteractionActive.value) {
+        void resumeWhenIdle() {
+          if (campusInteractionActive.value) return;
+          _clearShortcutIdleListener();
+          if (mounted) _scheduleShortcutsPublish();
+        }
+        _shortcutIdleListener = resumeWhenIdle;
+        campusInteractionActive.addListener(resumeWhenIdle);
+        return;
+      }
+      _publishShortcuts();
+    }
+    _shortcutTimer = Timer(const Duration(milliseconds: 1800), trigger);
+  }
+
+  void _clearResumeIdleListener() {
+    if (_resumeIdleListener case final listener?) {
+      campusInteractionActive.removeListener(listener);
+      _resumeIdleListener = null;
+    }
+  }
+
+  void _releaseResumeGlassHold() {
+    _resumeGlassHoldTimer?.cancel();
+    _resumeGlassHoldTimer = null;
+    _resumeGlassHold?.call();
+    _resumeGlassHold = null;
+  }
+
+  void _schedulePostSplashWarm() {
+    if (!mounted || _warmStarted) return;
+    _warmStarted = true;
+    var step = 0;
+    void scheduleNext(Duration delay) {
+      _warmTimer?.cancel();
+      _clearWarmIdleListener();
+      _warmTimer = Timer(delay, () async {
+        if (!mounted) return;
+        // 前景正在转场、拉侧栏或滚动时暂停预热队列，待交互结束停稳后再继续下一拍微切片。
+        if (campusInteractionActive.value) {
+          void resumeWhenIdle() {
+            if (campusInteractionActive.value) return;
+            _clearWarmIdleListener();
+            if (mounted) scheduleNext(const Duration(milliseconds: 80));
+          }
+          _warmIdleListener = resumeWhenIdle;
+          campusInteractionActive.addListener(resumeWhenIdle);
+          return;
+        }
+        final more = await _runWarmSlice(step++);
+        SuperXdApp.debugPostSplashSteps++;
+        if (mounted && more) scheduleNext(const Duration(milliseconds: 24));
+      });
+    }
+    scheduleNext(const Duration(milliseconds: 48));
+  }
+
+  void _scheduleResumeRewarm() {
+    _resumeWarmTimer?.cancel();
+    _clearResumeIdleListener();
+    var slice = 0;
+    void scheduleNext(Duration delay) {
+      _resumeWarmTimer?.cancel();
+      _clearResumeIdleListener();
+      _resumeWarmTimer = Timer(delay, () async {
+        if (!mounted) return;
+        if (campusInteractionActive.value) {
+          void resumeWhenIdle() {
+            if (campusInteractionActive.value) return;
+            _clearResumeIdleListener();
+            if (mounted) scheduleNext(const Duration(milliseconds: 80));
+          }
+          _resumeIdleListener = resumeWhenIdle;
+          campusInteractionActive.addListener(resumeWhenIdle);
+          return;
+        }
+        final more = await _runResumeRewarmSlice(slice++);
+        SuperXdApp.debugResumeRewarmSlices++;
+        if (mounted && more) scheduleNext(const Duration(milliseconds: 24));
+      });
+    }
+    scheduleNext(const Duration(milliseconds: 140));
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    _hadMemoryPressure = true;
+  }
+
+  void _primeSurfaceIfAllowed() {
+    final reduceMotion = WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations ||
+        WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.reduceMotion;
+    if (!reduceMotion && !nativeLowPower.value && (widget.splashGone?.value ?? true)) {
+      if (_surfacePrimer.isAnimating) return;
+      SuperXdApp.debugSurfacePrimeCount++;
+      _primingSurface.value = true;
+      unawaited(_surfacePrimer.forward(from: 0));
+    }
+  }
+
+  void _onSurfaceWake() {
+    if (!mounted) return;
+    SchedulerBinding.instance.scheduleForcedFrame();
+    _primeSurfaceIfAllowed();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      _pausedAt ??= DateTime.now();
+      _surfacePrimer.stop();
+      if (_primingSurface.value) _primingSurface.value = false;
+      _resumeWarmTimer?.cancel();
+      _resumeWarmTimer = null;
+      _clearResumeIdleListener();
+      _releaseResumeGlassHold();
+      return;
+    }
+    if (state != AppLifecycleState.resumed) return;
+    // 熄屏解锁或切回前台时立即下发强制帧，避免 paused→resumed 边界上的帧门控竞态把首帧推迟到系统超时。
+    SchedulerBinding.instance.scheduleForcedFrame();
+    // 后台或熄屏返回首 1.5s 暂缓液态玻璃掉帧计数，避免 OS 回收后的首几帧把玻璃质量误降级。
+    _releaseResumeGlassHold();
+    _resumeGlassHold = holdCampusGlassMeasurement();
+    _resumeGlassHoldTimer = Timer(const Duration(milliseconds: 1500), _releaseResumeGlassHold);
+
+    final pausedAt = _pausedAt;
+    _pausedAt = null;
+    final pausedFor = pausedAt == null ? Duration.zero : DateTime.now().difference(pausedAt);
+    final shouldRewarm = _hadMemoryPressure || pausedFor >= _resumeRewarmAfter;
+    _hadMemoryPressure = false;
+    if (pausedAt != null) _primeSurfaceIfAllowed();
+    if (shouldRewarm && (widget.splashGone?.value ?? true)) {
+      _scheduleResumeRewarm();
+    }
   }
 
   void _onShortcutLaunch() {
     if (_shortcuts?.pending.value != null) widget.services.moments?.taskLaunch();
   }
 
-  static const _warmSamples = [
+  static const _warmTitleSamples = ['视频解析', '管理课程', '历史版本', '下载管理', '课表', '游乐场', '学业', '百宝箱', '隐私政策'];
+
+  static const _warmDrawerAndBodySamples = [
+    '课表',
+    '成绩',
+    '学习通签到',
+    '电影院',
+    '住理生活',
+    '快递',
+    '胖乖生活',
     '视频解析',
+    '游乐场',
+    '学业',
+    '同步记录',
+    '个人开发者',
+    '协议与政策',
+    '本机保存',
+    '网络权限',
+    '开源许可',
+  ];
+
+  static const _warmRowSamples = [
+    '最近解析',
+    '清空本学期课程',
+    '新增课程',
+    '逻辑推理',
+    '格子谜题',
+    '移动与规划',
+  ];
+
+  static const _warmSecondarySamples = [
+    '常用',
+    '编辑',
+    '最近',
+    '搜索页面和功能',
+    '更新日期',
+    '星期一二三四五六日',
+    '第1234567890周节',
+    '教学楼实验室学年',
+    '上午下午晚上',
+    '·–:—/()',
+  ];
+
+  static const _warmControlSamples = [
     '解析来源',
     '自动',
     '作品链接',
     '粘贴链接或分享内容',
-    '粘贴',
     '清空',
-    '解析',
-    '下载管理',
     '设置',
-    '最近解析',
     '全部',
     '视频',
     '图集',
     '今天',
     '昨天',
-    '管理课程',
-    '新增课程',
-    '历史版本',
-    '清空本学期课程',
     '第1–16周',
     '周一二三四五六日节',
+    '学期年自由挑战',
   ];
 
   static const _warmIcons = [
@@ -225,46 +463,225 @@ class _SuperXdAppState extends State<SuperXdApp> {
     CampusIcons.history,
     CampusIcons.add,
     CampusIcons.delete,
+    CampusIcons.search,
+    CampusIcons.close,
+    CampusIcons.today,
+    CampusIcons.grades,
+    CampusIcons.academic,
+    CampusIcons.cinema,
+    CampusIcons.life,
+    CampusIcons.parcel,
+    CampusIcons.washer,
+    CampusIcons.playground,
+    CampusIcons.manageSchedule,
+    CampusIcons.jumpToday,
+    CampusIcons.privacy,
   ];
 
-  Future<void> _warmToolbox() async {
+  List<String> _warmScheduleCourseNames() {
+    final samples = <String>[];
+    final terms = widget.session.gateway.peekTerms();
+    final first = terms?.firstOrNull;
+    if (first != null) {
+      final schedule = widget.session.gateway.peekSchedule(ScheduleScope.term(first));
+      if (schedule != null) {
+        for (final course in schedule.courses.take(14)) {
+          if (course.courseName.isNotEmpty) samples.add(course.courseName);
+        }
+      }
+    }
+    return samples;
+  }
+
+  List<String> _warmScheduleDetails() {
+    final samples = <String>[];
+    final terms = widget.session.gateway.peekTerms();
+    final first = terms?.firstOrNull;
+    if (first != null) {
+      final schedule = widget.session.gateway.peekSchedule(ScheduleScope.term(first));
+      if (schedule != null) {
+        for (final course in schedule.courses.take(14)) {
+          if (course.teacherName.isNotEmpty) samples.add(course.teacherName);
+          for (final meeting in course.meetings.take(2)) {
+            if (meeting.place.isNotEmpty) samples.add(meeting.place);
+          }
+        }
+      }
+    }
+    return samples;
+  }
+
+  List<String> _warmToolboxSamples() => _toolbox.warmTextSamples().toList(growable: false);
+
+  (String?, TextScaler, double) _textMetrics() {
+    final navContext = _navigatorContext?.call();
+    final view = WidgetsBinding.instance.platformDispatcher.views.firstOrNull;
+    final fontFamily = navContext != null && navContext.mounted
+        ? Theme.of(navContext).textTheme.bodyMedium?.fontFamily
+        : (widget.services.display?.fontFamily ?? 'Maple Mono NF CN');
+    final textScaler = navContext != null && navContext.mounted
+        ? MediaQuery.textScalerOf(navContext)
+        : TextScaler.noScaling;
+    final dpr = navContext != null && navContext.mounted
+        ? MediaQuery.devicePixelRatioOf(navContext)
+        : (view?.devicePixelRatio ?? 3.0);
+    return (fontFamily, textScaler, dpr);
+  }
+
+  Future<bool> _runResumeRewarmSlice(int slice) async {
     try {
-      await _toolbox.initialize();
-      final shortVideo = await _toolbox.service<ShortVideoService>(ShortVideoService.serviceId);
-      if (!mounted) return;
-      final navContext = _navigatorContext?.call();
-      final view = WidgetsBinding.instance.platformDispatcher.views.firstOrNull;
-      final fontFamily = navContext != null && navContext.mounted
-          ? Theme.of(navContext).textTheme.bodyMedium?.fontFamily
-          : (widget.services.display?.fontFamily ?? 'Maple Mono NF CN');
-      final textScaler = navContext != null && navContext.mounted
-          ? MediaQuery.textScalerOf(navContext)
-          : TextScaler.noScaling;
-      final dpr = navContext != null && navContext.mounted
-          ? MediaQuery.devicePixelRatioOf(navContext)
-          : (view?.devicePixelRatio ?? 3.0);
-      await warmCampusTextAtlas(
-        fontFamily: fontFamily,
-        textScaler: textScaler,
-        devicePixelRatio: dpr,
-        samples: [
-          ..._warmSamples,
-          for (final provider in shortVideo.coordinator.providers.values) provider.source.name,
-          for (final row in shortVideo.store.recentHistory)
-            if (row['title'] case final String title when title.isNotEmpty) title,
-        ],
-        icons: _warmIcons,
-      );
-    } on MissingPluginException {
-      // 纯组件测试未挂载平台目录通道时静默跳过后台预热。
+      switch (slice) {
+        case 0:
+          await warmCampusGlassPipelines(stage: 0, force: true);
+          return true;
+        case 1:
+          await warmCampusGlassPipelines(stage: 1, force: true);
+          return true;
+        case 2:
+          final (fontFamily, textScaler, dpr) = _textMetrics();
+          await warmCampusTextSlice(
+            fontFamily: fontFamily,
+            textScaler: textScaler,
+            devicePixelRatio: dpr,
+            fontSize: CampusFontSize.body,
+            fontWeight: FontWeight.w400,
+            samples: [..._warmDrawerAndBodySamples, ..._warmToolboxSamples()],
+            icons: _warmIcons,
+          );
+          return true;
+        case 3:
+          final (fontFamily, textScaler, dpr) = _textMetrics();
+          await warmCampusTextSlice(
+            fontFamily: fontFamily,
+            textScaler: textScaler,
+            devicePixelRatio: dpr,
+            fontSize: CampusFontSize.secondary,
+            fontWeight: FontWeight.w500,
+            samples: [..._warmSecondarySamples, ..._warmControlSamples, ..._warmScheduleDetails()],
+          );
+          return false;
+        default:
+          return false;
+      }
     } catch (error, stack) {
-      campusLog('[Toolbox] action=warm errorType=${error.runtimeType}\n$stack');
+      campusLog('[ResumeWarm] action=rewarm slice=$slice errorType=${error.runtimeType}\n$stack');
+      return slice < 3;
+    }
+  }
+
+  Future<bool> _runWarmSlice(int step) async {
+    try {
+      switch (step) {
+        case 0:
+          await warmCampusGlassPipelines(stage: 0);
+          return true;
+        case 1:
+          await warmCampusGlassPipelines(stage: 1);
+          return true;
+        case 2:
+          if (widget.services.toolbox == null) {
+            await _toolbox.preparePreloadModules();
+          }
+          return true;
+        case 3:
+          final (fontFamily, textScaler, dpr) = _textMetrics();
+          await warmCampusTextSlice(
+            fontFamily: fontFamily,
+            textScaler: textScaler,
+            devicePixelRatio: dpr,
+            fontSize: CampusFontSize.title,
+            fontWeight: FontWeight.w600,
+            samples: _warmTitleSamples,
+            icons: _warmIcons,
+          );
+          return true;
+        case 4:
+          final (fontFamily, textScaler, dpr) = _textMetrics();
+          await warmCampusTextSlice(
+            fontFamily: fontFamily,
+            textScaler: textScaler,
+            devicePixelRatio: dpr,
+            fontSize: CampusFontSize.body,
+            fontWeight: FontWeight.w400,
+            samples: _warmDrawerAndBodySamples,
+          );
+          return true;
+        case 5:
+          final (fontFamily, textScaler, dpr) = _textMetrics();
+          await warmCampusTextSlice(
+            fontFamily: fontFamily,
+            textScaler: textScaler,
+            devicePixelRatio: dpr,
+            fontSize: CampusFontSize.body,
+            fontWeight: FontWeight.w500,
+            samples: [
+              ..._warmRowSamples,
+              ..._warmToolboxSamples(),
+            ],
+            maxGlyphs: 120,
+          );
+          return true;
+        case 6:
+          final (fontFamily, textScaler, dpr) = _textMetrics();
+          await warmCampusTextSlice(
+            fontFamily: fontFamily,
+            textScaler: textScaler,
+            devicePixelRatio: dpr,
+            fontSize: CampusFontSize.body,
+            fontWeight: FontWeight.w600,
+            samples: [..._warmTitleSamples, ..._warmScheduleCourseNames()],
+            maxGlyphs: 120,
+          );
+          return true;
+        case 7:
+          final (fontFamily, textScaler, dpr) = _textMetrics();
+          await warmCampusTextSlice(
+            fontFamily: fontFamily,
+            textScaler: textScaler,
+            devicePixelRatio: dpr,
+            fontSize: CampusFontSize.secondary,
+            fontWeight: FontWeight.w500,
+            samples: [..._warmControlSamples, ..._warmSecondarySamples, ..._warmScheduleDetails()],
+            maxGlyphs: 120,
+          );
+          return true;
+        case 8 || 9 || 10 || 11:
+          await precacheCampusMorphIconPair(context, step - 8);
+          return true;
+        case 12:
+          warmLegalTiles();
+          // 桌面长按快捷方式图标渲染与系统发布放宽到开屏后 1.8s 空闲执行，避免在 350ms 附近撞上用户首次拉开侧栏。
+          _scheduleShortcutsPublish();
+          return false;
+        default:
+          return false;
+      }
+    } on MissingPluginException {
+      // 纯组件测试未挂载平台目录通道时跳过本步，继续完成剩余预热步。
+      return step < 12;
+    } catch (error, stack) {
+      campusLog('[Toolbox] action=warm step=$step errorType=${error.runtimeType}\n$stack');
+      return step < 12;
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    nativeSurfaceWake.removeListener(_onSurfaceWake);
+    if (_splashListener case final listener?) {
+      widget.splashGone?.removeListener(listener);
+      _splashListener = null;
+    }
+    _clearWarmIdleListener();
+    _clearShortcutIdleListener();
+    _clearResumeIdleListener();
     _warmTimer?.cancel();
+    _shortcutTimer?.cancel();
+    _resumeWarmTimer?.cancel();
+    _releaseResumeGlassHold();
+    _surfacePrimer.dispose();
+    _primingSurface.dispose();
     _shortcuts?.pending.removeListener(_onShortcutLaunch);
     _shortcuts?.dispose();
     if (widget.services.toolbox == null) {
@@ -288,10 +705,28 @@ class _SuperXdAppState extends State<SuperXdApp> {
         shortcuts: _shortcuts,
         splashGone: widget.splashGone,
         backgroundPhase: widget.backgroundPhase,
+        primingSurface: _primingSurface,
+        surfacePrimer: _surfacePrimer,
         onNavigator: (getter) => _navigatorContext = getter,
       ),
     );
   }
+}
+
+class _ResumeSurfacePrimePainter extends CustomPainter {
+  _ResumeSurfacePrimePainter(this.animation) : super(repaint: animation);
+  final Animation<double> animation;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (!animation.isAnimating) return;
+    // 1×1 物理像素极微透明度点：仅在后台恢复后 320ms 内触发轻帧提交以唤醒交换链与高刷频点，视觉完全不可见。
+    final alpha = ((animation.value * 2).floor().isEven ? 1 : 2) / 255.0;
+    canvas.drawRect(const Rect.fromLTWH(0, 0, 1, 1), Paint()..color = Color.fromRGBO(0, 0, 0, alpha));
+  }
+
+  @override
+  bool shouldRepaint(_ResumeSurfacePrimePainter oldDelegate) => oldDelegate.animation != animation;
 }
 
 // 根导航器上推入、退出页面（含命令式推入的二级页，路由配置看不到它们）时提醒打扰时机重看一眼。
@@ -309,7 +744,7 @@ class _MomentObserver extends NavigatorObserver {
 }
 
 class _AccountApp extends StatefulWidget {
-  const _AccountApp({super.key, required this.session, required this.services, required this.toolbox, required this.playground, this.shortcuts, this.splashGone, this.backgroundPhase, this.onNavigator});
+  const _AccountApp({super.key, required this.session, required this.services, required this.toolbox, required this.playground, this.shortcuts, this.splashGone, this.backgroundPhase, required this.primingSurface, required this.surfacePrimer, this.onNavigator});
   final AppSession session;
   final AppServices services;
   final ToolboxRuntime toolbox;
@@ -317,6 +752,8 @@ class _AccountApp extends StatefulWidget {
   final AppShortcuts? shortcuts;
   final ValueListenable<bool>? splashGone;
   final double? backgroundPhase;
+  final ValueListenable<bool> primingSurface;
+  final Animation<double> surfacePrimer;
   final ValueChanged<BuildContext? Function()>? onNavigator;
 
   @override
@@ -595,7 +1032,24 @@ class _AccountAppState extends State<_AccountApp> {
         child: NoteAttachmentScope(builders: _noteAttachments, child: DisplayScope(settings: _display, child: TextSizeComfort(builder: (context, comfortable) => CampusTextScale(
         textSize: _display.textSize,
         followLimit: comfortable,
-        child: AnnotatedRegion<SystemUiOverlayStyle>(value: campusSystemOverlay(CampusPalette.of(context)), child: NativeAppearanceSync(child: CampusStatusBarScroll(child: CampusGlassScope.wrap(mode: CampusGlassMode.values.byName(_display.glassMode), capped: campusGlassCapped.value, child: CampusMotion(child: CampusAtmosphere(phase: widget.backgroundPhase, wallpaper: _wallpaper(), overlays: campusOverlayDepth, child: CampusEntryFade(child: LiveClock(child: switch ((widget.services.developer, widget.services.logs)) {
+        child: AnnotatedRegion<SystemUiOverlayStyle>(value: campusSystemOverlay(CampusPalette.of(context)), child: NativeAppearanceSync(child: CampusStatusBarScroll(child: CampusGlassScope.wrap(mode: CampusGlassMode.values.byName(_display.glassMode), capped: campusGlassCapped.value, child: CampusMotion(child: CampusAtmosphere(phase: widget.backgroundPhase, wallpaper: _wallpaper(), overlays: campusOverlayDepth, resumeGrace: CampusAtmosphere.defaultResumeGrace, overlay: ValueListenableBuilder<bool>(
+          valueListenable: widget.primingSurface,
+          builder: (context, priming, _) => priming
+              ? Positioned(
+                  left: 0,
+                  top: 0,
+                  width: 1,
+                  height: 1,
+                  child: IgnorePointer(
+                    child: ExcludeSemantics(
+                      child: RepaintBoundary(
+                        child: CustomPaint(painter: _ResumeSurfacePrimePainter(widget.surfacePrimer)),
+                      ),
+                    ),
+                  ),
+                )
+              : const SizedBox.shrink(),
+        ), child: CampusEntryFade(child: LiveClock(child: switch ((widget.services.developer, widget.services.logs)) {
         // 开发者模式下浮在所有页面上的开发者工具按钮（见 page/developer_page.dart 的 DeveloperOverlay）；字号状态记录见 app_diagnostics.dart 的 TextSizeWatch。
         (final developer?, final logs?) => TextSizeWatch(developer: developer, logs: logs, display: _display, child: DeveloperOverlay(developer: developer, logs: logs, navigator: _router.routerDelegate.navigatorKey, location: () => _router.routerDelegate.currentConfiguration.uri.path, child: _plugins(child!))),
         _ => _plugins(child!),

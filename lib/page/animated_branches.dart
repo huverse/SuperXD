@@ -19,6 +19,9 @@ class _AnimatedBranchesState extends State<AnimatedBranches> with SingleTickerPr
   late final _curve = CurvedAnimation(parent: _controller, curve: campusSpringCurve);
   int? _previous;
   double _direction = 1;
+  Animation<double>? _covering;
+  Listenable? _parentSlide;
+  late Listenable _slideMotion = _controller;
   VoidCallback? _releaseInteraction;
   @override
   void initState() {
@@ -32,6 +35,26 @@ class _AnimatedBranchesState extends State<AnimatedBranches> with SingleTickerPr
       }
       if (status == AnimationStatus.completed && mounted) setState(() => _previous = null);
     });
+  }
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final parentSlide = CampusSlideMotion.maybeOf(context);
+    if (parentSlide != _parentSlide) {
+      _parentSlide = parentSlide;
+      _slideMotion = parentSlide == null ? _controller : Listenable.merge([_controller, parentSlide]);
+    }
+    final covering = ModalRoute.of(context)?.secondaryAnimation;
+    if (covering == _covering) return;
+    _covering?.removeStatusListener(_onCoveringStatus);
+    _covering = covering?..addStatusListener(_onCoveringStatus);
+  }
+  void _onCoveringStatus(AnimationStatus status) {
+    // 分支切换滑动半途若顶层推入二级页盖上来，当即收束分支过渡，避免壳页外移退场与内部横向切栏双向叠加。
+    if (!status.isDismissed && _previous != null && mounted) {
+      _controller.value = 1;
+      setState(() => _previous = null);
+    }
   }
   @override
   void didUpdateWidget(AnimatedBranches oldWidget) {
@@ -48,6 +71,7 @@ class _AnimatedBranchesState extends State<AnimatedBranches> with SingleTickerPr
   }
   @override
   void dispose() {
+    _covering?.removeStatusListener(_onCoveringStatus);
     _releaseInteraction?.call();
     _releaseInteraction = null;
     _curve.dispose();
@@ -55,14 +79,18 @@ class _AnimatedBranchesState extends State<AnimatedBranches> with SingleTickerPr
     super.dispose();
   }
   @override
-  Widget build(BuildContext context) => Stack(fit: StackFit.expand, children: [
-    for (var index = 0; index < widget.children.length; index++)
-      Offstage(offstage: index != widget.index && index != _previous, child: TickerMode(enabled: index == widget.index,
-        child: ExcludeSemantics(excluding: index != widget.index, child: IgnorePointer(ignoring: index != widget.index,
-          // 分支页透明、共用背景，进出两页整屏并排平移互不重叠；不淡入淡出，否则页内玻璃转场中取不到背景、结束时突变。
-          // 子树外包 RepaintBoundary：滑入滑出每帧只改平移偏移，不在主线程重录两页的绘制指令。
-          child: AnimatedBuilder(animation: index == widget.index || index == _previous ? _curve : const AlwaysStoppedAnimation(1.0), child: RepaintBoundary(child: widget.children[index]), builder: (context, child) => FractionalTranslation(translation: Offset((index == widget.index ? (1 - _curve.value) : -_curve.value) * _direction, 0), child: child)),
+  Widget build(BuildContext context) => ClipRect(
+    // FractionalTranslation 只做绘制偏移、不触发 RenderStack 布局溢出裁剪：切栏途中显式把进出分支裁在容器视口内，静息态 Clip.none 零额外图层。
+    clipBehavior: _previous == null ? Clip.none : Clip.hardEdge,
+    child: Stack(fit: StackFit.expand, children: [
+      for (var index = 0; index < widget.children.length; index++)
+        Offstage(offstage: index != widget.index && index != _previous, child: TickerMode(enabled: index == widget.index,
+          child: ExcludeSemantics(excluding: index != widget.index, child: IgnorePointer(ignoring: index != widget.index,
+            // 分支页透明、共用背景，进出两页整屏并排平移互不重叠；不淡入淡出，否则页内玻璃转场中取不到背景、结束时突变。
+            // 子树外包 RepaintBoundary：滑入滑出每帧只改平移偏移，不在主线程重录两页的绘制指令。
+            child: AnimatedBuilder(animation: index == widget.index || index == _previous ? _curve : const AlwaysStoppedAnimation(1.0), child: RepaintBoundary(child: CampusSlideMotion(listenable: _slideMotion, child: widget.children[index])), builder: (context, child) => FractionalTranslation(translation: Offset((index == widget.index ? (1 - _curve.value) : -_curve.value) * _direction, 0), child: child)),
+          )),
         )),
-      )),
-  ]);
+    ]),
+  );
 }

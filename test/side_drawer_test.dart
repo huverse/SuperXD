@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
@@ -345,4 +346,45 @@ void main() {
     expect((_drawer(tester).isOpen, _drawer(tester).expanded.value), (false, false));
     await _done(tester, session);
   });
+
+  testWidgets('从打开的侧栏点进课表：360ms 滑入全程壳页与压暗遮罩经所有裁剪祖先求交后绝不越进课表视口', (tester) async {
+    final (_, session) = await _app(tester);
+    final screen = tester.getSize(find.byType(SuperXdApp));
+    await _open(tester);
+    expect(_drawer(tester).isOpen, isTrue);
+
+    await tester.tap(find.text('课表'));
+    await tester.pump();
+    for (final step in const [48, 72, 72, 72, 72]) {
+      await tester.pump(Duration(milliseconds: step));
+      if (find.byType(SchedulePage).evaluate().isEmpty || find.byType(TodayPage).evaluate().isEmpty) continue;
+      final scheduleLeft = tester.getTopLeft(find.byType(SchedulePage)).dx;
+      final todayClipped = _visibleClippedRect(tester, find.byType(TodayPage), screen);
+      expect(
+        todayClipped.right,
+        lessThanOrEqualTo(scheduleLeft + .5),
+        reason: 'scheduleLeft=$scheduleLeft 处，被侧栏右推的今天页绘制区经裁剪后右缘不得越进课表页',
+      );
+    }
+    await tester.pumpAndSettle();
+    expect(find.byType(SchedulePage), findsOneWidget);
+    await _done(tester, session);
+  });
+}
+
+Rect _visibleClippedRect(WidgetTester tester, Finder finder, Size viewport) {
+  final target = tester.renderObject<RenderBox>(finder);
+  var rect = target.localToGlobal(Offset.zero) & target.size;
+  rect = rect.intersect(Offset.zero & viewport);
+  RenderObject? node = target.parent;
+  while (node != null) {
+    if (node is RenderClipRect && node.clipBehavior != Clip.none && node.hasSize) {
+      final clipLocal = node.clipper?.getClip(node.size) ?? (Offset.zero & node.size);
+      final topLeft = node.localToGlobal(clipLocal.topLeft);
+      final bottomRight = node.localToGlobal(clipLocal.bottomRight);
+      rect = rect.intersect(Rect.fromPoints(topLeft, bottomRight));
+    }
+    node = node.parent;
+  }
+  return rect;
 }

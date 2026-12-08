@@ -138,7 +138,7 @@ void main() {
     session.dispose();
   });
 
-  testWidgets('今天页侧边栏拉开停留期间保持 campusInteractionActive 暂停背景云雾，关上后释放；顶部雾化在未滚动时不建离屏遮罩', (tester) async {
+  testWidgets('今天页侧边栏拉开停留期间保持 campusDecorPaused 暂停背景云雾且释放 campusInteractionActive，关上后全释放；顶部雾化在未滚动时不建离屏遮罩', (tester) async {
     final fixtures = pageFixtures();
     final session = AppSession(FixtureAccounts(FixtureCampusGateway(readText: (name) async => fixtures[name]!), signedIn: true));
     await session.restore();
@@ -154,12 +154,14 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(campusInteractionActive.value, isFalse);
+    expect(campusDecorPaused.value, isFalse);
 
     await tester.tap(find.byTooltip('侧栏'));
     await tester.pumpAndSettle();
     final drawer = tester.state<CampusSideDrawerState>(find.byType(CampusSideDrawer));
     expect(drawer.isOpen, isTrue);
-    expect(campusInteractionActive.value, isTrue, reason: '侧栏完全打开浏览与上下滑动期间保持暂停云雾重绘');
+    expect(campusDecorPaused.value, isTrue, reason: '侧栏完全打开浏览与上下滑动期间保持暂停云雾重绘');
+    expect(campusInteractionActive.value, isFalse, reason: '侧栏静止打开不代表前景动画正忙，不得阻滞预热队列');
 
     // 未滚动时，CampusFogScroll 顶部的渐隐遮罩不挂载 ShaderMaskLayer 离屏合成层。
     RenderObject? fogRender;
@@ -183,7 +185,8 @@ void main() {
 
     drawer.close();
     await tester.pumpAndSettle();
-    expect(campusInteractionActive.value, isFalse, reason: '侧栏完全合上后恢复云雾节拍');
+    expect(campusDecorPaused.value, isFalse, reason: '侧栏完全合上后恢复云雾节拍');
+    expect(campusInteractionActive.value, isFalse);
 
     await tester.pumpWidget(const SizedBox());
     display.dispose();

@@ -220,6 +220,15 @@ class SplashSignaturePainter extends CustomPainter {
   final (Color, Color) ink;
   final double weight;
 
+  static ((Color, Color), Shader)? _cachedShader;
+
+  static Shader _shaderFor((Color, Color) ink, Rect bounds) {
+    if (_cachedShader case (final cachedInk, final shader) when cachedInk == ink) return shader;
+    final shader = LinearGradient(colors: [ink.$1, ink.$2]).createShader(bounds);
+    _cachedShader = (ink, shader);
+    return shader;
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     final signature = SplashSignature.shared;
@@ -238,7 +247,7 @@ class SplashSignaturePainter extends CustomPainter {
         ..strokeCap = StrokeCap.round
         ..strokeJoin = StrokeJoin.round
         ..strokeWidth = _weight * weight
-        ..shader = LinearGradient(colors: [ink.$1, ink.$2]).createShader(bounds),
+        ..shader = _shaderFor(ink, bounds),
     );
     canvas.restore();
   }

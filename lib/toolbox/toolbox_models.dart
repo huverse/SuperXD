@@ -294,3 +294,9 @@ abstract interface class ToolboxService {
   // 清除本工具在本机保存的全部数据并关闭自己（不动已导出到公共目录的文件，也不动上游服务器上的数据）。
   Future<void> clearData();
 }
+
+// 可选预热文本样板契约：支持在空闲微切片期间向宿主声明需要预光栅化的字形文本（如来源名、最近标题），
+// 使应用外壳无需认识具体工具服务或直接读取其内部表字段。
+abstract interface class ToolboxWarmable {
+  Iterable<String> get warmTextSamples;
+}

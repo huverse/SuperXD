@@ -38,9 +38,27 @@ class CampusProse extends StatelessWidget {
   final double gap;
 
   static final _numbered = RegExp(r'^(\d+)\.\s*(.+)$');
-  static final _labelled = RegExp(r'^([^：。，；\n]{1,20})：(.+)$');
-  static final _heading = RegExp(r'^[^：。，；]+：$');
   static final _cache = <String, List<CampusProseLine>>{};
+
+  static bool _hasPunctuationBefore(String text, int end) {
+    for (var i = 0; i < end; i++) {
+      switch (text.codeUnitAt(i)) {
+        case 0xFF1A || 0x3002 || 0xFF0C || 0xFF1B: // ： 。 ， ；
+          return true;
+      }
+    }
+    return false;
+  }
+
+  static (String, String)? _splitLabelled(String text) {
+    final colon = text.indexOf('：');
+    if (colon < 1 || colon > 20 || colon >= text.length - 1) return null;
+    if (_hasPunctuationBefore(text, colon)) return null;
+    return (text.substring(0, colon), text.substring(colon + 1));
+  }
+
+  static bool _isHeading(String text) =>
+      text.length >= 2 && text.endsWith('：') && !_hasPunctuationBefore(text, text.length - 1);
 
   static List<CampusProseLine> parse(String text) {
     if (_cache[text] case final cached?) return cached;
@@ -51,18 +69,20 @@ class CampusProse extends StatelessWidget {
         lines.add(const CampusProseSpacer());
         continue;
       }
-      if (_numbered.firstMatch(line) case final match?) {
-        final content = match[2]!;
-        final labelled = _labelled.firstMatch(content);
+      final firstUnit = line.codeUnitAt(0);
+      final numbered = firstUnit >= 0x30 && firstUnit <= 0x39 ? _numbered.firstMatch(line) : null;
+      if (numbered != null) {
+        final content = numbered[2]!;
+        final labelled = _splitLabelled(content);
         lines.add(CampusProseNumbered(
-          number: match[1]!,
-          label: labelled?[1],
-          body: labelled == null ? content : labelled[2]!,
+          number: numbered[1]!,
+          label: labelled?.$1,
+          body: labelled == null ? content : labelled.$2,
         ));
-      } else if (_heading.hasMatch(line)) {
+      } else if (_isHeading(line)) {
         lines.add(CampusProseHeading(line));
-      } else if (_labelled.firstMatch(line) case final match?) {
-        lines.add(CampusProseParagraph(label: match[1], body: match[2]!));
+      } else if (_splitLabelled(line) case (final label, final body)) {
+        lines.add(CampusProseParagraph(label: label, body: body));
       } else {
         lines.add(CampusProseParagraph(body: line));
       }

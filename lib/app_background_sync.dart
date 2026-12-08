@@ -318,10 +318,10 @@ void watchAutoSync(AppSession session, AutoSync autoSync, AppHooks hooks, Foregr
       loggedIn = session.loggedIn;
       unawaited(changed(relogin: true).catchError((Object error, StackTrace stack) => campusLog('[AutoSync] action=watch errorType=${error.runtimeType}\n$stack')));
     });
+    hooks.onResume('AutoSyncPort', foreground.register, agreedOnly: false);
     hooks.onResume('AutoSync', () {
-      foreground.register();
       if (session.loggedIn) return autoSync.runIfDue(foreground: true);
-    }, service: NetworkService.eduAuto);
+    }, service: NetworkService.eduAuto, background: true);
     return changed(relogin: false);
   }, service: NetworkService.eduAuto, background: true);
 }

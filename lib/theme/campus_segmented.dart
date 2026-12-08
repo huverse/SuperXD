@@ -4,6 +4,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 
@@ -25,8 +26,8 @@ class CampusSegmented<T> extends StatefulWidget {
 }
 
 class _CampusSegmentedState<T> extends State<CampusSegmented<T>> with TickerProviderStateMixin {
-  // 选中块位置，单位为段（0 为第一段）。
-  late final _position = AnimationController.unbounded(vsync: this, value: widget.values.indexOf(widget.selected).toDouble());
+  // 选中块位置，单位为段（0 为第一段），受首帧保护不因单帧卡顿硬跳到位。
+  late final _position = AnimationController.unbounded(vsync: CampusFirstFrameVsync(this), value: widget.values.indexOf(widget.selected).toDouble());
   // 按下进度：选中块轻缩。
   late final _press = AnimationController(vsync: this, duration: const Duration(milliseconds: 120), reverseDuration: const Duration(milliseconds: 200));
   final _trackKey = GlobalKey();

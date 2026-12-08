@@ -74,14 +74,14 @@ CampusLightGlassSpec campusLightGlassSpec(
       ? 0.0
       : full
       ? switch (role) {
-          CampusGlassRole.navigation => floating ? 16.0 : 14.0,
-          CampusGlassRole.overlay => 20.0,
-          CampusGlassRole.control => 14.0,
+          CampusGlassRole.navigation => floating ? 12.0 : 10.0,
+          CampusGlassRole.overlay => 16.0,
+          CampusGlassRole.control => 10.0,
         }
       : switch (role) {
-          CampusGlassRole.navigation => floating ? 12.0 : 9.0,
-          CampusGlassRole.overlay => 10.0,
-          CampusGlassRole.control => 7.0,
+          CampusGlassRole.navigation => floating ? 9.0 : 7.0,
+          CampusGlassRole.overlay => 9.0,
+          CampusGlassRole.control => 6.0,
         };
 
   final Color fill;

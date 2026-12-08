@@ -170,7 +170,7 @@ class _ToolboxPageState extends State<ToolboxPage> {
                 for (final module in _modules)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 16),
-                    child: _tile(module),
+                    child: _tile(context, module),
                   ),
                 // 页面开着时子模块的开关被关掉，或解锁收回了。
                 if (_modules.isEmpty) Center(child: Text('暂时没有可用的功能', style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant))),
@@ -182,7 +182,7 @@ class _ToolboxPageState extends State<ToolboxPage> {
     )),
   );
 
-  Widget _tile(ToolboxModule module) {
+  Widget _tile(BuildContext context, ToolboxModule module) {
     final manager = widget.runtime.downloads;
     final installed =
         module.resource == null || manager.resources.installed(module.id);
@@ -258,23 +258,21 @@ class _ToolboxPageState extends State<ToolboxPage> {
     // 两个入口做同一件事是冗余；向左滑露出右侧的按钮，同微信会话、iOS 邮件左滑删除，也不和 Android 从左边缘右滑的返回手势抢。
     // 卡片右侧统一是「›」；按钮是与卡片同圆角的独立圆角块、和卡片留一道缝（以前是贴边的直角红块，按下还冒出一个圆斑）。
     // 读屏用户滑不了，把同一个操作挂在卡片的读屏操作菜单里。
+    final width = _SwipeAction.widthFor(context, label);
+    final availableWidth = (MediaQuery.sizeOf(context).width - MediaQuery.paddingOf(context).horizontal - 32)
+        .clamp(1.0, double.infinity);
     return MergeSemantics(
       child: Semantics(
         customSemanticsActions: busy ? null : {CustomSemanticsAction(label: label): act},
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final width = _SwipeAction.widthFor(context, label);
-            return Slidable(
-              key: ValueKey(module.id),
-              groupTag: _slideGroup,
-              endActionPane: ActionPane(
-                motion: const BehindMotion(),
-                extentRatio: (width / constraints.maxWidth).clamp(.2, .6),
-                children: [_SwipeAction(label: label, icon: CampusIcons.delete, onPressed: busy ? null : act)],
-              ),
-              child: card,
-            );
-          },
+        child: Slidable(
+          key: ValueKey(module.id),
+          groupTag: _slideGroup,
+          endActionPane: ActionPane(
+            motion: const BehindMotion(),
+            extentRatio: (width / availableWidth).clamp(.2, .6),
+            children: [_SwipeAction(label: label, icon: CampusIcons.delete, onPressed: busy ? null : act)],
+          ),
+          child: card,
         ),
       ),
     );

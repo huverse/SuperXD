@@ -5,12 +5,25 @@ import 'package:flutter/rendering.dart';
 
 const _textMeasureCacheLimit = 256;
 final _singleLineMeasureCache = <Object, (double, double)>{};
+final _balancedWidthCache = <Object, (double, bool)>{};
 bool _listeningSystemFonts = false;
+
+@visibleForTesting
+int debugBalancedTextBinarySolves = 0;
+
+@visibleForTesting
+void debugResetBalancedTextCache() {
+  debugBalancedTextBinarySolves = 0;
+  _balancedWidthCache.clear();
+}
 
 void _ensureFontInvalidation() {
   if (_listeningSystemFonts) return;
   _listeningSystemFonts = true;
-  PaintingBinding.instance.systemFonts.addListener(_singleLineMeasureCache.clear);
+  PaintingBinding.instance.systemFonts.addListener(() {
+    _singleLineMeasureCache.clear();
+    _balancedWidthCache.clear();
+  });
 }
 
 (double, double) _measureSingleLine(BuildContext context, String text, {TextStyle? style, TextScaler? textScaler}) {
@@ -95,25 +108,59 @@ class BalancedText extends StatelessWidget {
   final bool expandWhenWrapped;
 
   @override
-  Widget build(BuildContext context) => _Balanced(centered: textAlign == TextAlign.center, expand: expandWhenWrapped, child: Text(text, style: style, textAlign: textAlign));
+  Widget build(BuildContext context) {
+    _ensureFontInvalidation();
+    final defaults = DefaultTextStyle.of(context);
+    var effective = defaults.style.merge(style);
+    if (MediaQuery.boldTextOf(context)) effective = effective.merge(const TextStyle(fontWeight: FontWeight.bold));
+    final direction = Directionality.of(context);
+    final locale = Localizations.maybeLocaleOf(context);
+    final scaler = MediaQuery.textScalerOf(context);
+    final cacheBase = (
+      text,
+      effective,
+      direction,
+      locale,
+      scaler.scale(effective.fontSize ?? 14),
+      scaler.scale(100),
+      defaults.textHeightBehavior,
+    );
+    return _Balanced(
+      centered: textAlign == TextAlign.center,
+      expand: expandWhenWrapped,
+      lineHeight: campusTextHeight(context, '字', style: style),
+      cacheBase: cacheBase,
+      child: Text(text, style: style, textAlign: textAlign),
+    );
+  }
 }
 
 class _Balanced extends SingleChildRenderObjectWidget {
-  const _Balanced({required this.centered, required this.expand, required super.child});
+  const _Balanced({
+    required this.centered,
+    required this.expand,
+    required this.lineHeight,
+    required this.cacheBase,
+    required super.child,
+  });
   final bool centered;
   final bool expand;
+  final double lineHeight;
+  final Object cacheBase;
 
   @override
-  RenderObject createRenderObject(BuildContext context) => _RenderBalanced(centered, expand);
+  RenderObject createRenderObject(BuildContext context) => _RenderBalanced(centered, expand, lineHeight, cacheBase);
 
   @override
   void updateRenderObject(BuildContext context, _RenderBalanced renderObject) => renderObject
     ..centered = centered
-    ..expand = expand;
+    ..expand = expand
+    ..lineHeight = lineHeight
+    ..cacheBase = cacheBase;
 }
 
 class _RenderBalanced extends RenderShiftedBox {
-  _RenderBalanced(this._centered, this._expand) : super(null);
+  _RenderBalanced(this._centered, this._expand, this._lineHeight, this._cacheBase) : super(null);
   bool _centered;
   set centered(bool value) {
     if (value == _centered) return;
@@ -125,6 +172,20 @@ class _RenderBalanced extends RenderShiftedBox {
   set expand(bool value) {
     if (value == _expand) return;
     _expand = value;
+    markNeedsLayout();
+  }
+
+  double _lineHeight;
+  set lineHeight(double value) {
+    if (value == _lineHeight) return;
+    _lineHeight = value;
+    markNeedsLayout();
+  }
+
+  Object _cacheBase;
+  set cacheBase(Object value) {
+    if (value == _cacheBase) return;
+    _cacheBase = value;
     markNeedsLayout();
   }
 
@@ -140,58 +201,98 @@ class _RenderBalanced extends RenderShiftedBox {
     super.markNeedsLayout();
   }
 
-  // 折了行（一行放不下）且要占满时，自己的宽度取给的最大宽度；复用 _balancedWidth 已量过的固有宽度避免二次排版。
-  Size _sizeFor(RenderBox child, Size childSize, BoxConstraints constraints) {
-    final wrapped = _expand && constraints.maxWidth.isFinite && (_cachedMaxWidth == constraints.maxWidth ? _cachedWrapped : child.getMaxIntrinsicWidth(double.infinity) > constraints.maxWidth);
-    return constraints.constrain(wrapped ? Size(constraints.maxWidth, childSize.height) : childSize);
-  }
+  // 折了行（一行放不下）且要占满时，自己的宽度取给的最大宽度。
+  Size _sizeFor(Size childSize, BoxConstraints constraints, {required bool wrapped}) =>
+      constraints.constrain(_expand && wrapped && constraints.maxWidth.isFinite ? Size(constraints.maxWidth, childSize.height) : childSize);
 
-  // 行数不变的最窄宽度；一行放得下（直接走固有最大宽快路径，省下二分查找排版）或超过四行时就是给的最大宽度。
-  double _balancedWidth(RenderBox child, double maxWidth) {
-    if (!maxWidth.isFinite) return maxWidth;
-    if (_cachedMaxWidth == maxWidth && _cachedBalancedWidth != null) return _cachedBalancedWidth!;
-    final intrinsic = child.getMaxIntrinsicWidth(double.infinity);
-    _cachedWrapped = intrinsic > maxWidth;
-    if (!_cachedWrapped) {
+  // 单行快路径（占课程卡与说明行 95%+）+ 全局有界 LRU 缓存：同文本同宽二次进页直接 O(1) 命中，零重复二分 dryLayout。
+  double _solveBalancedWidth(RenderBox child, double maxWidth, double naturalHeight) {
+    if (_lineHeight > 0 && naturalHeight < _lineHeight * 1.45) {
       _cachedMaxWidth = maxWidth;
+      _cachedWrapped = false;
       return _cachedBalancedWidth = maxWidth;
     }
-    final height = child.getDryLayout(BoxConstraints(maxWidth: maxWidth)).height;
+    final cacheKey = (_cacheBase, (maxWidth * 2).round());
+    final cached = _balancedWidthCache.remove(cacheKey);
+    if (cached != null) {
+      _balancedWidthCache[cacheKey] = cached;
+      _cachedMaxWidth = maxWidth;
+      _cachedWrapped = cached.$2;
+      return _cachedBalancedWidth = cached.$1;
+    }
     final line = child.getDryLayout(const BoxConstraints()).height;
-    if (line <= 0 || height < line * 1.5 || height > line * 4.5) {
+    final wrapped = line > 0 && naturalHeight >= line * 1.45;
+    _cachedWrapped = wrapped;
+    if (!wrapped || naturalHeight < line * 1.5 || naturalHeight > line * 4.5) {
       _cachedMaxWidth = maxWidth;
+      _putBalancedCache(cacheKey, (maxWidth, wrapped));
       return _cachedBalancedWidth = maxWidth;
     }
-    var low = maxWidth * line / height / 2, high = maxWidth;
-    for (var step = 0; step < 10 && high - low > .5; step++) {
+    debugBalancedTextBinarySolves++;
+    var low = maxWidth * line / naturalHeight / 2, high = maxWidth;
+    for (var step = 0; step < 7 && high - low > 1.5; step++) {
       final middle = (low + high) / 2;
-      if (child.getDryLayout(BoxConstraints(maxWidth: middle)).height <= height + .5) {
+      if (child.getDryLayout(BoxConstraints(maxWidth: middle)).height <= naturalHeight + .5) {
         high = middle;
       } else {
         low = middle;
       }
     }
+    final solved = high.ceilToDouble();
     _cachedMaxWidth = maxWidth;
-    return _cachedBalancedWidth = high.ceilToDouble();
+    _putBalancedCache(cacheKey, (solved, wrapped));
+    return _cachedBalancedWidth = solved;
   }
 
-  BoxConstraints _childConstraints(RenderBox child, BoxConstraints constraints) {
-    final width = math.min(constraints.maxWidth, _balancedWidth(child, constraints.maxWidth));
-    return BoxConstraints(maxWidth: width, minHeight: constraints.minHeight, maxHeight: constraints.maxHeight);
+  static void _putBalancedCache(Object key, (double, bool) value) {
+    if (_balancedWidthCache.length >= _textMeasureCacheLimit) {
+      _balancedWidthCache.remove(_balancedWidthCache.keys.first);
+    }
+    _balancedWidthCache[key] = value;
   }
 
   @override
   Size computeDryLayout(BoxConstraints constraints) {
     final child = this.child;
     if (child == null) return constraints.smallest;
-    return _sizeFor(child, child.getDryLayout(_childConstraints(child, constraints)), constraints);
+    if (!constraints.maxWidth.isFinite) {
+      return _sizeFor(child.getDryLayout(constraints), constraints, wrapped: false);
+    }
+    if (_cachedMaxWidth == constraints.maxWidth && _cachedBalancedWidth != null) {
+      final width = math.min(constraints.maxWidth, _cachedBalancedWidth!);
+      final dry = child.getDryLayout(BoxConstraints(maxWidth: width, minHeight: constraints.minHeight, maxHeight: constraints.maxHeight));
+      return _sizeFor(dry, constraints, wrapped: _cachedWrapped);
+    }
+    final initial = child.getDryLayout(BoxConstraints(maxWidth: constraints.maxWidth, minHeight: constraints.minHeight, maxHeight: constraints.maxHeight));
+    final width = math.min(constraints.maxWidth, _solveBalancedWidth(child, constraints.maxWidth, initial.height));
+    final sized = width == constraints.maxWidth
+        ? initial
+        : child.getDryLayout(BoxConstraints(maxWidth: width, minHeight: constraints.minHeight, maxHeight: constraints.maxHeight));
+    return _sizeFor(sized, constraints, wrapped: _cachedWrapped);
   }
 
   @override
   void performLayout() {
     final child = this.child!;
-    child.layout(_childConstraints(child, constraints), parentUsesSize: true);
-    size = _sizeFor(child, child.size, constraints);
+    if (!constraints.maxWidth.isFinite) {
+      child.layout(constraints, parentUsesSize: true);
+      size = _sizeFor(child.size, constraints, wrapped: false);
+      (child.parentData! as BoxParentData).offset = Offset(_centered ? (size.width - child.size.width) / 2 : 0, 0);
+      return;
+    }
+    if (_cachedMaxWidth == constraints.maxWidth && _cachedBalancedWidth != null) {
+      final width = math.min(constraints.maxWidth, _cachedBalancedWidth!);
+      child.layout(BoxConstraints(maxWidth: width, minHeight: constraints.minHeight, maxHeight: constraints.maxHeight), parentUsesSize: true);
+      size = _sizeFor(child.size, constraints, wrapped: _cachedWrapped);
+      (child.parentData! as BoxParentData).offset = Offset(_centered ? (size.width - child.size.width) / 2 : 0, 0);
+      return;
+    }
+    child.layout(BoxConstraints(maxWidth: constraints.maxWidth, minHeight: constraints.minHeight, maxHeight: constraints.maxHeight), parentUsesSize: true);
+    final width = math.min(constraints.maxWidth, _solveBalancedWidth(child, constraints.maxWidth, child.size.height));
+    if (width < constraints.maxWidth) {
+      child.layout(BoxConstraints(maxWidth: width, minHeight: constraints.minHeight, maxHeight: constraints.maxHeight), parentUsesSize: true);
+    }
+    size = _sizeFor(child.size, constraints, wrapped: _cachedWrapped);
     (child.parentData! as BoxParentData).offset = Offset(_centered ? (size.width - child.size.width) / 2 : 0, 0);
   }
 

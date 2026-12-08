@@ -1,8 +1,13 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
+
+import 'package:superxd/theme/campus_background.dart';
+import 'package:superxd/theme/campus_motion.dart';
+import 'package:superxd/theme/glass_panel.dart';
 
 // 0..24dp 边缘渐隐按 2dp 步进量化：非零微滚立即进首档（2dp），避免滑入滑出首尾 24dp 期间每亚像素重建组件与渐变着色器。
 double quantizeScrollFade(double value) {
@@ -22,7 +27,10 @@ class _ScrollEdgeFadeLink {
 class ScrollEdgeFade extends SingleChildRenderObjectWidget {
   const ScrollEdgeFade({super.key, this.top = 0, required this.bottom, required super.child, this.keep = false, this.tail = 0})
       : _bottomActive = true,
-        _link = null;
+        _link = null,
+        _fogCache = null,
+        _fogRepaint = null,
+        _slideRepaint = null;
 
   const ScrollEdgeFade._({
     required this.top,
@@ -31,6 +39,9 @@ class ScrollEdgeFade extends SingleChildRenderObjectWidget {
     required this.tail,
     required this._bottomActive,
     required this._link,
+    required this._fogCache,
+    required this._fogRepaint,
+    required this._slideRepaint,
   }) : keep = true;
 
   // 内容已滚过上缘时的淡出高度，0表示未滚动不淡出。
@@ -43,6 +54,9 @@ class ScrollEdgeFade extends SingleChildRenderObjectWidget {
   final double tail;
   final bool _bottomActive;
   final _ScrollEdgeFadeLink? _link;
+  final AtmosphereCache? _fogCache;
+  final Listenable? _fogRepaint;
+  final Listenable? _slideRepaint;
 
   @override
   RenderObject createRenderObject(BuildContext context) => _RenderScrollEdgeFade(
@@ -52,6 +66,9 @@ class ScrollEdgeFade extends SingleChildRenderObjectWidget {
     _bottomActive,
     MediaQuery.highContrastOf(context),
     _link,
+    _fogCache,
+    _fogRepaint,
+    _slideRepaint,
   );
 
   @override
@@ -63,7 +80,8 @@ class ScrollEdgeFade extends SingleChildRenderObjectWidget {
       ..bottom = bottom
       ..tail = tail
       ..bottomActive = _bottomActive
-      ..disabled = MediaQuery.highContrastOf(context);
+      ..disabled = MediaQuery.highContrastOf(context)
+      ..updateFog(_fogCache, _fogRepaint, _slideRepaint);
   }
 }
 
@@ -75,6 +93,9 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
     this._bottomActive,
     this._disabled,
     _ScrollEdgeFadeLink? link,
+    this._fogCache,
+    this._fogRepaint,
+    this._slideRepaint,
   )   : _top = quantizeScrollFade(top),
         _bottom = bottom,
         _tail = quantizeScrollFade(tail),
@@ -84,6 +105,7 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
 
   static const _maxCachedShaders = 32;
   static final _shaderCache = <(Size, double, double, double), Shader>{};
+  static final _veilShaderCache = <(double, double, double, double), Shader>{};
 
   _ScrollEdgeFadeLink? _link;
   set link(_ScrollEdgeFadeLink? value) {
@@ -93,6 +115,79 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
     _link?._box = this;
   }
 
+  AtmosphereCache? _fogCache;
+  Listenable? _fogRepaint;
+  Listenable? _slideRepaint;
+  bool _listeningFog = false;
+  bool _listeningSlide = false;
+
+  void _onExternalRepaint() {
+    if (attached && _active && _fogCache != null) markNeedsPaint();
+  }
+
+  void _syncExternalListeners() {
+    final wantFog = attached && _active && _fogCache != null && _fogRepaint != null;
+    if (wantFog != _listeningFog) {
+      if (wantFog) {
+        _fogRepaint!.addListener(_onExternalRepaint);
+      } else {
+        _fogRepaint?.removeListener(_onExternalRepaint);
+      }
+      _listeningFog = wantFog;
+    }
+    final wantSlide = attached && _active && _fogCache != null && _slideRepaint != null;
+    if (wantSlide != _listeningSlide) {
+      if (wantSlide) {
+        _slideRepaint!.addListener(_onExternalRepaint);
+      } else {
+        _slideRepaint?.removeListener(_onExternalRepaint);
+      }
+      _listeningSlide = wantSlide;
+    }
+  }
+
+  void updateFog(AtmosphereCache? cache, Listenable? fogRepaint, Listenable? slideRepaint) {
+    final cacheChanged = !identical(_fogCache, cache);
+    final fogChanged = !identical(_fogRepaint, fogRepaint);
+    final slideChanged = !identical(_slideRepaint, slideRepaint);
+    if (!cacheChanged && !fogChanged && !slideChanged) return;
+    if (fogChanged && _listeningFog) {
+      _fogRepaint?.removeListener(_onExternalRepaint);
+      _listeningFog = false;
+    }
+    if (slideChanged && _listeningSlide) {
+      _slideRepaint?.removeListener(_onExternalRepaint);
+      _listeningSlide = false;
+    }
+    _fogCache = cache;
+    _fogRepaint = fogRepaint;
+    _slideRepaint = slideRepaint;
+    _syncExternalListeners();
+    if (cacheChanged) {
+      markNeedsPaint();
+      markNeedsCompositingBitsUpdate();
+    }
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _syncExternalListeners();
+  }
+
+  @override
+  void detach() {
+    if (_listeningFog) {
+      _fogRepaint?.removeListener(_onExternalRepaint);
+      _listeningFog = false;
+    }
+    if (_listeningSlide) {
+      _slideRepaint?.removeListener(_onExternalRepaint);
+      _listeningSlide = false;
+    }
+    super.detach();
+  }
+
   double _top;
   double get top => _top;
   set top(double value) {
@@ -100,6 +195,7 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
     if (_top == next) return;
     _top = next;
     _invalidateShader();
+    _syncExternalListeners();
     markNeedsPaint();
     markNeedsCompositingBitsUpdate();
   }
@@ -110,6 +206,7 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
     if (_bottom == value) return;
     _bottom = value;
     _invalidateShader();
+    _syncExternalListeners();
     markNeedsPaint();
     markNeedsCompositingBitsUpdate();
   }
@@ -121,6 +218,7 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
     if (_tail == next) return;
     _tail = next;
     _invalidateShader();
+    _syncExternalListeners();
     markNeedsPaint();
     markNeedsCompositingBitsUpdate();
   }
@@ -130,6 +228,7 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
     if (_bottomActive == value) return;
     _bottomActive = value;
     _invalidateShader();
+    _syncExternalListeners();
     markNeedsPaint();
     markNeedsCompositingBitsUpdate();
   }
@@ -138,6 +237,7 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
   set disabled(bool value) {
     if (_disabled == value) return;
     _disabled = value;
+    _syncExternalListeners();
     markNeedsPaint();
     markNeedsCompositingBitsUpdate();
   }
@@ -151,6 +251,7 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
     _tail = nextTail;
     _bottomActive = bottomActive;
     _invalidateShader();
+    _syncExternalListeners();
     markNeedsPaint();
     markNeedsCompositingBitsUpdate();
   }
@@ -160,7 +261,7 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
   bool get _active => !_disabled && (_top > 0 || _effectiveBottom > 0 || _tail > 0);
 
   @override
-  bool get alwaysNeedsCompositing => _active;
+  bool get alwaysNeedsCompositing => _active && _fogCache == null;
 
   Shader? _shader;
   Size? _shaderSize;
@@ -222,6 +323,107 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
     return _shader = created;
   }
 
+  static Shader _resolveVeilShader(double topY, double bottomY, List<Color> colors, List<double> stops, double kind) {
+    final key = (topY, bottomY, stops.length > 2 ? stops[1] : 0.0, kind);
+    final cached = _veilShaderCache.remove(key);
+    if (cached != null) {
+      _veilShaderCache[key] = cached;
+      return cached;
+    }
+    final created = LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      colors: colors,
+      stops: stops,
+    ).createShader(Rect.fromLTRB(0, topY, 1, bottomY));
+    if (_veilShaderCache.length >= _maxCachedShaders) {
+      _veilShaderCache.remove(_veilShaderCache.keys.first);
+    }
+    return _veilShaderCache[key] = created;
+  }
+
+  // 云雾背景窄带面纱快径：仅当祖先变换为纯二维平移（不含缩放/旋转/斜切/透视）时启用，
+  // 直接将子页面画在主帧缓冲（彻底消除 14MB 整屏 ShaderMaskLayer），仅在顶部/底部极薄渐隐带内按实时屏幕坐标叠加同源云雾贴图（透明度 1-m(y)）：
+  // 对纯平移同源云雾像素 (1-m)B + m(C+(1-a_C)B) == mC + (1-m*a_C)B，与整屏 BlendMode.dstIn 等价，GPU 填充面积缩减 33–65 倍；
+  // 遇到缩放/旋转等非平移变换或壁纸/高对比度/弹窗时自动回退至 BlendMode.dstIn。
+  void _paintFogVeilStrips(PaintingContext context, Offset offset, ui.Image fogImage, double fogScale, Offset screenOrigin) {
+    final fogLogicalW = fogImage.width / fogScale;
+    final visLeft = math.max(0.0, -screenOrigin.dx);
+    final visRight = math.min(size.width, fogLogicalW - screenOrigin.dx);
+    if (visRight <= visLeft + .5) return;
+
+    final canvas = context.canvas;
+    final imgPaint = Paint()..filterQuality = FilterQuality.medium;
+
+    void drawStrip(double localTop, double localBottom, List<Color> colors, List<double> stops, double kind) {
+      if (localBottom <= localTop + .5) return;
+      final dst = Rect.fromLTRB(offset.dx + visLeft, offset.dy + localTop, offset.dx + visRight, offset.dy + localBottom);
+      final src = Rect.fromLTRB(
+        (screenOrigin.dx + visLeft) * fogScale,
+        (screenOrigin.dy + localTop) * fogScale,
+        (screenOrigin.dx + visRight) * fogScale,
+        (screenOrigin.dy + localBottom) * fogScale,
+      );
+      final maskPaint = Paint()
+        ..blendMode = BlendMode.dstIn
+        ..shader = _resolveVeilShader(dst.top, dst.bottom, colors, stops, kind);
+      canvas.saveLayer(dst, Paint());
+      canvas.drawImageRect(fogImage, src, dst, imgPaint);
+      canvas.drawRect(dst, maskPaint);
+      canvas.restore();
+    }
+
+    if (_top > 0) {
+      final topEnd = math.min(_top, size.height);
+      drawStrip(0, topEnd, const [Color(0xFFFFFFFF), Color(0x00FFFFFF)], const [0.0, 1.0], 1);
+    }
+
+    final effectiveBottom = _effectiveBottom;
+    if (effectiveBottom > 0) {
+      final stripTop = (size.height - effectiveBottom - 16).clamp(_top, size.height);
+      final stripH = size.height - stripTop;
+      if (stripH > .5) {
+        final sUnder = ((size.height - effectiveBottom * .6 - stripTop) / stripH).clamp(0.0, 1.0);
+        final sClear = ((size.height - effectiveBottom * .2 - stripTop) / stripH).clamp(sUnder, 1.0);
+        drawStrip(
+          stripTop,
+          size.height,
+          const [Color(0x00FFFFFF), Color(0x73FFFFFF), Color(0xFFFFFFFF), Color(0xFFFFFFFF)],
+          [0.0, sUnder, sClear, 1.0],
+          2,
+        );
+      }
+    } else if (_tail > 0) {
+      final stripTop = (size.height - _tail).clamp(_top, size.height);
+      drawStrip(stripTop, size.height, const [Color(0x00FFFFFF), Color(0xFFFFFFFF)], const [0.0, 1.0], 3);
+    }
+  }
+
+  void _paintCanvasMaskFallback(PaintingContext context, Offset offset, RenderBox currentChild) {
+    layer = null;
+    _clipLayer.layer = null;
+    final bounds = offset & size;
+    final hidden = _effectiveBottom * .2;
+    final canvas = context.canvas;
+    canvas.saveLayer(bounds, Paint());
+    if (hidden > 0) {
+      canvas.save();
+      canvas.clipRect(Rect.fromLTWH(offset.dx, offset.dy, size.width, (size.height - hidden).clamp(0.0, size.height)));
+      context.paintChild(currentChild, offset);
+      canvas.restore();
+    } else {
+      context.paintChild(currentChild, offset);
+    }
+    final maskPaint = Paint()
+      ..blendMode = BlendMode.dstIn
+      ..shader = _resolveShader(size);
+    canvas.save();
+    canvas.translate(offset.dx, offset.dy);
+    canvas.drawRect(Offset.zero & size, maskPaint);
+    canvas.restore();
+    canvas.restore();
+  }
+
   @override
   void paint(PaintingContext context, Offset offset) {
     final currentChild = child;
@@ -231,6 +433,24 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
       _clipLayer.layer = null;
       context.paintChild(currentChild, offset);
       return;
+    }
+    final fogCache = _fogCache;
+    final fogImage = fogCache?.image;
+    if (fogCache != null && fogImage != null && fogCache.scale > 0) {
+      final screenOrigin = MatrixUtils.getAsTranslation(getTransformTo(null));
+      if (screenOrigin != null) {
+        layer = null;
+        _clipLayer.layer = null;
+        context.paintChild(currentChild, offset);
+        _paintFogVeilStrips(context, offset, fogImage, fogCache.scale, screenOrigin);
+        return;
+      }
+      if (!needsCompositing) {
+        _paintCanvasMaskFallback(context, offset, currentChild);
+        return;
+      }
+      // 子树本身含合成边界（如 CampusScrollFade 内层 RepaintBoundary）时直接回退至 ShaderMaskLayer，
+      // 避免 canvas.saveLayer 跨 paintChild 重绘边界后句柄失效。
     }
     final hidden = _effectiveBottom * .2;
     final maskLayer = (layer as ShaderMaskLayer? ?? ShaderMaskLayer())
@@ -262,6 +482,14 @@ class _RenderScrollEdgeFade extends RenderProxyBox {
 
   @override
   void dispose() {
+    if (_listeningFog) {
+      _fogRepaint?.removeListener(_onExternalRepaint);
+      _listeningFog = false;
+    }
+    if (_listeningSlide) {
+      _slideRepaint?.removeListener(_onExternalRepaint);
+      _listeningSlide = false;
+    }
     if (identical(_link?._box, this)) _link?._box = null;
     _clipLayer.layer = null;
     super.dispose();
@@ -298,10 +526,6 @@ class _CampusScrollFadeState extends State<CampusScrollFade> {
   double _tail = 0;
   bool _bottomActive = false;
   bool _synced = false;
-  bool _postFrameScheduled = false;
-  late double _pendingTop = _top;
-  late double _pendingTail = _tail;
-  late bool _pendingBottomActive = _bottomActive;
 
   @override
   void initState() {
@@ -351,29 +575,18 @@ class _CampusScrollFadeState extends State<CampusScrollFade> {
     final tail = quantizeScrollFade(after.clamp(0.0, 24.0));
     final bottomActive = after > .5;
     _link._box?._syncMetrics(top: top, tail: tail, bottomActive: bottomActive);
-    _pendingTop = top;
-    _pendingTail = tail;
-    _pendingBottomActive = bottomActive;
-    if (top == _top && tail == _tail && bottomActive == _bottomActive) return;
-    void commitState() {
-      _postFrameScheduled = false;
-      if (!mounted) return;
-      if (_pendingTop == _top && _pendingTail == _tail && _pendingBottomActive == _bottomActive) return;
-      setState(() {
-        _top = _pendingTop;
-        _tail = _pendingTail;
-        _bottomActive = _pendingBottomActive;
-      });
-    }
-
-    // 排版阶段不能当场 setState（RenderObject 已就地同步，帧后静默对齐 Widget 属性且不再触发重绘）。
+    final topChanged = _top != top;
+    _top = top;
+    _tail = tail;
+    _bottomActive = bottomActive;
+    // 普通正序页面推入时 top 恒为 0，绝不在转场第 1 帧触发组件重建；仅上缘渐隐高度真实变化（实际滚过顶缘或倒序列表）时同步组件属性。
+    if (!topChanged) return;
     if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
-      if (!_postFrameScheduled) {
-        _postFrameScheduled = true;
-        SchedulerBinding.instance.addPostFrameCallback((_) => commitState());
-      }
-    } else {
-      commitState();
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() {});
+      });
+    } else if (mounted) {
+      setState(() {});
     }
   }
 
@@ -387,18 +600,31 @@ class _CampusScrollFadeState extends State<CampusScrollFade> {
   }
 
   @override
-  Widget build(BuildContext context) => NotificationListener<ScrollMetricsNotification>(
-    onNotification: (notification) => _scrolled(notification.context, notification.metrics),
-    child: NotificationListener<ScrollNotification>(
+  Widget build(BuildContext context) {
+    final fog = CampusFogBackdrop.maybeOf(context);
+    final useFogVeil = fog != null &&
+        fog.active &&
+        GlassPanelScope.maybeOf(context) == null &&
+        ModalRoute.of(context) is! PopupRoute;
+    final slideRepaint = useFogVeil ? CampusSlideMotion.maybeOf(context) : null;
+    return NotificationListener<ScrollMetricsNotification>(
       onNotification: (notification) => _scrolled(notification.context, notification.metrics),
-      child: ScrollEdgeFade._(
-        top: _top,
-        bottom: widget.bottom,
-        tail: _tail,
-        bottomActive: _bottomActive,
-        link: _link,
-        child: widget.child,
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (notification) => _scrolled(notification.context, notification.metrics),
+        child: RepaintBoundary(
+          child: ScrollEdgeFade._(
+            top: _top,
+            bottom: widget.bottom,
+            tail: _tail,
+            bottomActive: _bottomActive,
+            link: _link,
+            fogCache: useFogVeil ? fog.cache : null,
+            fogRepaint: useFogVeil ? fog.repaint : null,
+            slideRepaint: slideRepaint,
+            child: RepaintBoundary(child: widget.child),
+          ),
+        ),
       ),
-    ),
-  );
+    );
+  }
 }

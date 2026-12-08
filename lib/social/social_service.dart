@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:synchronized/synchronized.dart';
 import 'package:uuid/uuid.dart';
@@ -83,10 +84,20 @@ class _Session {
 // 私信编排：本机库、私信身份与中转服务之间的唯一入口，页面只经它读写。
 // 联网时机：切到一个应用账号、开启、出示/扫码、发送、刷新（回到前台、进入私信、下拉），以及前台长轮询收消息。除校时重发一次、中转不认这台设备时重新挂账号后重放一次（见 _authorized）外不自动重试。
 class SocialService extends ChangeNotifier implements FriendMessaging {
-  SocialService({required this.spaces, required this.accountKeys, RelayTransport? transport, this.accountGone, DateTime Function()? clock, Random? random, this.polling = false, List<String> serverKeys = relayServerKeys})
-    : _relay = transport == null ? null : SocialRelay(transport, serverKeys: serverKeys),
-      _clock = clock ?? DateTime.now,
-      _random = random ?? Random();
+  SocialService({
+    required this.spaces,
+    required this.accountKeys,
+    RelayTransport? transport,
+    this.accountGone,
+    DateTime Function()? clock,
+    Random? random,
+    this.polling = false,
+    List<String> serverKeys = relayServerKeys,
+    this.interactionBusy,
+    this.resumeGrace = const Duration(milliseconds: 1800),
+  }) : _relay = transport == null ? null : SocialRelay(transport, serverKeys: serverKeys),
+       _clock = clock ?? DateTime.now,
+       _random = random ?? Random();
   // 就绪后是否在前台持续长轮询收消息（应用里开启；测试关闭，避免残留请求与定时器）。
   final bool polling;
   // 长轮询每次挂起时长，服务端上限 25 秒。
@@ -100,6 +111,8 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
   final DateTime Function() _clock;
   // 长轮询退避的随机抖动（见 liveRetryDelay）；测试注入固定的随机源。
   final Random _random;
+  final ValueListenable<bool>? interactionBusy;
+  final Duration resumeGrace;
   final _refreshLock = Lock();
   final _switchLock = Lock();
   final _uuid = const Uuid();
@@ -109,6 +122,8 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
   // 正在进行的重新挂账号（见 _authorized），几个请求同时遇到 UNAUTHORIZED 时共用这一次。
   Future<bool>? _rebinding;
   AppLifecycleListener? _lifecycle;
+  Timer? _resumeTimer;
+  VoidCallback? _waitIdle;
   bool _foreground = true;
   bool _living = false;
   bool _disposed = false;
@@ -662,14 +677,52 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
   // 有新消息服务端立即返回，接近实时；没有就 25 秒后空返回再挂。回到前台先拉一次并核对好友，进入后台不再发起（在途请求自然结束）。
   // 网络失败按 2、4、8…秒退避、上限 60 秒；空响应快于 5 秒（服务端满载时会立即返回）也等满 5 秒，防止空转。
   // 切换应用账号时旧账号那一轮在途请求回来后不再处理、随即让位给新账号的一轮（最多等一次挂起时长）。
+  void _cancelPendingResume() {
+    _resumeTimer?.cancel();
+    _resumeTimer = null;
+    if (_waitIdle case final listener?) {
+      interactionBusy?.removeListener(listener);
+      _waitIdle = null;
+    }
+  }
+
+  void _triggerResumeSync() {
+    if (_disposed || !_foreground) return;
+    final busy = interactionBusy;
+    if (busy != null && busy.value) {
+      if (_waitIdle != null) return;
+      void listener() {
+        if (busy.value) return;
+        busy.removeListener(listener);
+        _waitIdle = null;
+        _triggerResumeSync();
+      }
+      _waitIdle = listener;
+      busy.addListener(listener);
+      return;
+    }
+    _background(refresh(reconcile: true));
+    _live();
+  }
+
   void startPolling() {
     _lifecycle ??= AppLifecycleListener(
       onResume: () {
         _foreground = true;
-        _background(refresh(reconcile: true));
-        _live();
+        _cancelPendingResume();
+        if (resumeGrace <= Duration.zero) {
+          _triggerResumeSync();
+        } else {
+          _resumeTimer = Timer(resumeGrace, () {
+            _resumeTimer = null;
+            _triggerResumeSync();
+          });
+        }
       },
-      onPause: () => _foreground = false,
+      onPause: () {
+        _foreground = false;
+        _cancelPendingResume();
+      },
     );
     _live();
   }
@@ -748,6 +801,7 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
   @override
   void dispose() {
     _disposed = true;
+    _cancelPendingResume();
     _lifecycle?.dispose();
     super.dispose();
   }

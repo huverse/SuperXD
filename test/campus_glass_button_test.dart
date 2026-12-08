@@ -37,7 +37,7 @@ void main() {
       TextButton(style: campusLink, onPressed: () {}, child: const Text('隐私政策')),
     ]))));
     final palette = CampusPalette.values.first;
-    Color fill(String label) => (tester.widget<AnimatedContainer>(find.descendant(of: find.ancestor(of: find.text(label), matching: find.byType(FilledButton)), matching: find.byType(AnimatedContainer))).decoration! as ShapeDecoration).color!;
+    Color fill(String label) => (tester.widget<DecoratedBox>(find.descendant(of: find.ancestor(of: find.text(label), matching: find.byType(FilledButton)), matching: find.byType(DecoratedBox))).decoration as ShapeDecoration).color!;
     expect(fill('解析'), palette.accent);
     expect(fill('禁用强调'), palette.accent.withValues(alpha: .4));
     Color text(String label) => tester.widget<RichText>(find.descendant(of: find.text(label), matching: find.byType(RichText))).text.style!.color!;
@@ -202,19 +202,20 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(CampusLightGlass), findsNothing);
     expect(find.byType(CampusTonalSurface), findsNWidgets(3));
-    Color fill(String text) => (tester.widget<AnimatedContainer>(find.descendant(of: find.ancestor(of: find.text(text), matching: find.byType(FilledButton)), matching: find.byType(AnimatedContainer))).decoration! as ShapeDecoration).color!;
+    Color fill(String text) => (tester.widget<DecoratedBox>(find.descendant(of: find.ancestor(of: find.text(text), matching: find.byType(FilledButton)), matching: find.byType(DecoratedBox))).decoration as ShapeDecoration).color!;
     // 操作按钮着主色浅底；标签未选为中性浅底、选中为浅激活色底加激活色实线细边（11-16 选中着色），三者一眼可分。
     expect(fill('保存课程'), palette.primary.withValues(alpha: .08));
     expect(fill('未选'), palette.onSurface.withValues(alpha: .07));
     expect(fill('已选'), palette.selectedFill);
-    StadiumBorder edge(String text) => (tester.widget<AnimatedContainer>(find.descendant(of: find.ancestor(of: find.text(text), matching: find.byType(FilledButton)), matching: find.byType(AnimatedContainer))).decoration! as ShapeDecoration).shape as StadiumBorder;
+    StadiumBorder edge(String text) => (tester.widget<DecoratedBox>(find.descendant(of: find.ancestor(of: find.text(text), matching: find.byType(FilledButton)), matching: find.byType(DecoratedBox))).decoration as ShapeDecoration).shape as StadiumBorder;
     expect(edge('已选').side, palette.selectedEdge());
     expect(edge('保存课程').side, BorderSide.none);
     expect(edge('未选').side, BorderSide.none);
     // 按下轻缩到 97%，不鼓起。
     final gesture = await tester.startGesture(tester.getCenter(find.text('保存课程')));
+    await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
-    expect(tester.widget<AnimatedScale>(find.descendant(of: find.ancestor(of: find.text('保存课程'), matching: find.byType(FilledButton)), matching: find.byType(AnimatedScale))).scale, .97);
+    expect(tester.widget<Transform>(find.descendant(of: find.ancestor(of: find.text('保存课程'), matching: find.byType(FilledButton)), matching: find.byType(Transform))).transform.storage[0], closeTo(.97, 1e-6));
     await gesture.up();
     await tester.pumpAndSettle();
     await tester.pumpWidget(host(CampusChrome(child: content())));
