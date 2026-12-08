@@ -115,6 +115,7 @@ class ShortVideoController extends ChangeNotifier {
           consented.add(provider.source.id);
         }
       }
+      if (_disposed || request.isCancelled || request != _request) return;
       final value = await coordinator.parse(
         uri,
         selected: selected,
@@ -172,11 +173,11 @@ class ShortVideoController extends ChangeNotifier {
     }
   }
 
-  void cancel() {
+  void cancel({bool notify = true}) {
     _request?.cancel();
     busy = false;
     attempting = null;
-    if (!_disposed) notifyListeners();
+    if (notify && !_disposed) notifyListeners();
   }
 
   @override

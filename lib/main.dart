@@ -156,10 +156,10 @@ void main() async {
 
   Future<Widget> runPhaseB() => runBootstrapAttempt((scope) async {
     final attempt = attemptCount++;
-    // 阶段 B（后台全并行引导 + 事务性资源作用域）：在开屏画作已上屏的同时，并行打开日志、账号库、安全存储会话、显示与教务配置，零串行瀑布；
-    // 所有可失败的异步加载都在提交全局监听（campusLog、watchDeveloperMode、AppHooks、通知订阅）之前完成，
-    // 任一环节失败由 BootstrapScope 按依赖逆序回滚释放本轮创建的资源与监听（共享单实例 SQLite 连接由进程级所有权接管，不盲关），
-    // 确保用户点击「重试」时观察者、定时器与后台回调不重复累积。
+    // 阶段 B（后台全并行引导 + 失败清理作用域）：在开屏画作已上屏的同时，并行打开日志、账号库、安全存储会话、显示与教务配置，零串行瀑布；
+    // 主要可失败的异步加载都在挂载全局监听（campusLog、watchDeveloperMode、AppHooks、通知订阅）之前完成，
+    // 已知初始化失败路径由 BootstrapScope 按依赖逆序清理本轮已获取的资源与监听（共享单实例 SQLite 连接由进程级所有权接管，不盲关），
+    // 确保用户点击「重试」时观察者、定时器与后台回调不重复累积；成功后的进程级关闭职责仍归应用生命周期。
     // iOS 上 sqflite 默认把库放在 Documents，那里开放给「文件」App 放导出的文件（会话 Cookie 在账号库里，不能露出去）：库改放应用支持目录的 databases。
     if (Platform.isIOS) await databaseFactory.setDatabasesPath(path.join(support.path, 'databases'));
     final deviceOnly = Platform.isIOS ? Directory(path.join(support.path, 'device_only')) : support;
@@ -409,8 +409,8 @@ void main() async {
 
 enum BootstrapPhase { initializing, ready, failed }
 
-// 启动尝试的事务性资源作用域：跟踪本轮打开的服务与监听；若提交前任一环节失败，按依赖逆序释放已就绪项，
-// 同时接住并发批中晚于失败才解析的 Future 立即回收，避免重试时累积重复监听、定时器或服务实例。
+// 启动尝试的资源清理作用域（覆盖已知初始化失败与重试路径）：跟踪本轮已获取的服务与监听；
+// 若提交前失败，按依赖逆序清理已就绪项并接住并发批中晚于失败才解析的 Future，避免重试时累积重复监听、定时器或服务实例。
 class BootstrapScope {
   final _cleanups = <Future<void> Function()>[];
   bool _committed = false;

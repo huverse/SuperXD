@@ -35,8 +35,12 @@ import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/short_video/parse_coordinator.dart';
+import 'package:superxd/toolbox/short_video/parse_result.dart';
 import 'package:superxd/toolbox/short_video/short_video_page.dart';
+import 'package:superxd/toolbox/short_video/short_video_service.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
+import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 import 'fixture_campus_gateway.dart';
@@ -949,14 +953,240 @@ void main() {
     await tester.pump();
   });
 
-  testWidgets('CampusScrollFade 非平移变换回退至 BlendMode.dstIn 后实际像素按边缘渐隐', (tester) async {
+  testWidgets('ShortVideoPage 解析请求进行中被无关路由覆盖后，先返回再到响应与覆盖期间响应均不得自动推入结果页', (tester) async {
+    Future<void> runScenario({required bool respondWhileCovered}) async {
+      final fixture = ToolboxFixture();
+      await tester.runAsync(fixture.initialize);
+      final parser = _GatedVideoParser();
+      final service = ShortVideoService(
+        coordinator: ParseCoordinator([parser]),
+        store: fixture.shortVideo.store,
+        downloads: fixture.manager,
+        consents: fixture.store,
+      );
+      final runtime = ToolboxRuntime.testing(
+        catalog: toolboxCatalog,
+        store: fixture.store,
+        downloads: fixture.manager,
+        services: {ShortVideoService.serviceId: service},
+      );
+      addTearDown(() async {
+        service.coordinator.close();
+        await tester.runAsync(fixture.close);
+      });
+      await tester.runAsync(() async {
+        await fixture.store.grantConsent(parser.source.id, parser.source.consentVersion);
+        await fixture.shortVideo.store.setPreference('history_enabled', 'false');
+      });
+
+      final nav = GlobalKey<NavigatorState>();
+      final pushed = <String?>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          navigatorKey: nav,
+          navigatorObservers: [_RouteRecorder(pushed)],
+          home: const Scaffold(body: Text('home')),
+        ),
+      );
+      unawaited(
+        nav.currentState!.push(
+          CampusPageRoute<void>(
+            name: 'Video',
+            builder: (_) => ShortVideoPage(
+              runtime: runtime,
+              initialInput: 'https://example.com/work',
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('解析'));
+      for (var i = 0; i < 30 && parser.calls == 0; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+        await tester.pump();
+      }
+      expect(parser.calls, 1);
+
+      // 推入无关页面覆盖短视频页，立即作废当前解析动作。
+      unawaited(
+        nav.currentState!.push(
+          CampusPageRoute<void>(
+            name: 'Cover',
+            builder: (_) => const Scaffold(body: Text('cover')),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump();
+
+      if (respondWhileCovered) {
+        await tester.runAsync(() async {
+          parser.completers.first.complete(ToolboxFixture.video);
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        });
+        await tester.pump(const Duration(milliseconds: 80));
+        nav.currentState!.pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+      } else {
+        nav.currentState!.pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+        await tester.runAsync(() async {
+          parser.completers.first.complete(ToolboxFixture.video);
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        });
+      }
+
+      for (var i = 0; i < 8; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+        await tester.pump(const Duration(milliseconds: 80));
+      }
+      expect(
+        pushed,
+        isNot(contains('MediaResultPage')),
+        reason: respondWhileCovered
+            ? '覆盖期间到达的解析响应不得自动推入结果页'
+            : '先返回再到响应时已被覆盖作废的解析仍不得自动推入结果页',
+      );
+      expect(find.text('解析'), findsOneWidget, reason: '返回短视频页后按钮应恢复可点，不卡在解析中');
+
+      // 返回后主动重新点「解析」应正常开启新代次并推入结果页。
+      await tester.tap(find.text('解析'));
+      for (var i = 0; i < 30 && parser.calls < 2; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+        await tester.pump();
+      }
+      expect(parser.calls, 2);
+      await tester.runAsync(() async {
+        parser.completers[1].complete(ToolboxFixture.video);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      });
+      for (var i = 0; i < 12 && !pushed.contains('MediaResultPage'); i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+        await tester.pump(const Duration(milliseconds: 80));
+      }
+      expect(pushed, contains('MediaResultPage'));
+      await tester.pumpWidget(const SizedBox());
+    }
+
+    await runScenario(respondWhileCovered: false);
+    await runScenario(respondWhileCovered: true);
+  });
+
+  testWidgets('ShortVideoPage 自有授权弹窗同意后可正常完成解析，但同意后在网络等待期被覆盖仍作废', (tester) async {
+    Future<List<String?>> runConsentFlow({required bool coverAfterConsent}) async {
+      final fixture = ToolboxFixture();
+      await tester.runAsync(fixture.initialize);
+      final parser = _GatedVideoParser();
+      final service = ShortVideoService(
+        coordinator: ParseCoordinator([parser]),
+        store: fixture.shortVideo.store,
+        downloads: fixture.manager,
+        consents: fixture.store,
+      );
+      final runtime = ToolboxRuntime.testing(
+        catalog: toolboxCatalog,
+        store: fixture.store,
+        downloads: fixture.manager,
+        services: {ShortVideoService.serviceId: service},
+      );
+      addTearDown(() async {
+        service.coordinator.close();
+        await tester.runAsync(fixture.close);
+      });
+      await tester.runAsync(() => fixture.shortVideo.store.setPreference('history_enabled', 'false'));
+
+      final nav = GlobalKey<NavigatorState>();
+      final pushed = <String?>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          navigatorKey: nav,
+          navigatorObservers: [_RouteRecorder(pushed)],
+          home: const Scaffold(body: Text('home')),
+        ),
+      );
+      unawaited(
+        nav.currentState!.push(
+          CampusPageRoute<void>(
+            name: 'Video',
+            builder: (_) => ShortVideoPage(
+              runtime: runtime,
+              initialInput: 'https://example.com/work',
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('解析'));
+      for (var i = 0; i < 30 && find.text('同意并解析').evaluate().isEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+      expect(find.text('同意并解析'), findsOneWidget);
+      await tester.tap(find.text('同意并解析'));
+      for (var i = 0; i < 40 && parser.calls == 0; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+      expect(parser.calls, 1, reason: '同意自有第三方授权弹窗后应沿同一代次继续发出解析请求');
+
+      if (coverAfterConsent) {
+        unawaited(
+          nav.currentState!.push(
+            CampusPageRoute<void>(
+              name: 'Cover',
+              builder: (_) => const Scaffold(body: Text('cover')),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+        nav.currentState!.pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+      }
+
+      await tester.runAsync(() async {
+        parser.completers.first.complete(ToolboxFixture.video);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      });
+      for (var i = 0; i < 12; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+        await tester.pump(const Duration(milliseconds: 80));
+      }
+      final result = List<String?>.of(pushed);
+      await tester.pumpWidget(const SizedBox());
+      return result;
+    }
+
+    final normalRoutes = await runConsentFlow(coverAfterConsent: false);
+    expect(normalRoutes, contains('MediaResultPage'));
+
+    final coveredRoutes = await runConsentFlow(coverAfterConsent: true);
+    expect(coveredRoutes, isNot(contains('MediaResultPage')));
+  });
+
+  testWidgets('CampusScrollFade 在云雾缓存就绪时遇非平移变换回退至 BlendMode.dstIn 并按边缘渐隐', (tester) async {
     final boundaryKey = GlobalKey();
+    final fadeKey = GlobalKey();
     final controller = ScrollController(initialScrollOffset: 120);
     addTearDown(controller.dispose);
+    CampusFogBackdrop? capturedFog;
 
     await tester.pumpWidget(
       MaterialApp(
         theme: campusTheme(palette: CampusPalette.values.first),
+        builder: (context, child) => CampusAtmosphere(phase: .18, child: child!),
         home: Scaffold(
           backgroundColor: Colors.transparent,
           body: Center(
@@ -967,16 +1197,22 @@ void main() {
                 height: 240,
                 child: Transform.scale(
                   scale: 0.85,
-                  child: CampusScrollFade(
-                    bottom: 48,
-                    child: ListView.builder(
-                      controller: controller,
-                      itemCount: 20,
-                      itemBuilder: (_, _) => const SizedBox(
-                        height: 40,
-                        child: ColoredBox(color: Color(0xFF102030)),
-                      ),
-                    ),
+                  child: Builder(
+                    builder: (context) {
+                      capturedFog = CampusFogBackdrop.maybeOf(context);
+                      return CampusScrollFade(
+                        key: fadeKey,
+                        bottom: 48,
+                        child: ListView.builder(
+                          controller: controller,
+                          itemCount: 20,
+                          itemBuilder: (_, _) => const SizedBox(
+                            height: 40,
+                            child: ColoredBox(color: Color(0xFF102030)),
+                          ),
+                        ),
+                      );
+                    },
                   ),
                 ),
               ),
@@ -987,6 +1223,14 @@ void main() {
     );
     await tester.pump();
     await tester.pump();
+
+    // 确认云雾快路径前置条件与贴图缓存已真实就绪，且祖先变换确实为非平移，从而命中云雾回退分支。
+    expect(capturedFog, isNotNull);
+    expect(capturedFog!.active, isTrue);
+    expect(capturedFog!.cache.image, isNotNull);
+    expect(capturedFog!.cache.scale, greaterThan(0));
+    final fadeBox = fadeKey.currentContext!.findRenderObject()! as RenderBox;
+    expect(MatrixUtils.getAsTranslation(fadeBox.getTransformTo(null)), isNull);
 
     final boundary = boundaryKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
     final bytes = await tester.runAsync(() async {
@@ -999,7 +1243,7 @@ void main() {
     int alphaAt(int x, int y) => bytes!.data[(y * bytes.width + x) * 4 + 3];
     final midX = bytes!.width ~/ 2;
     // 缩放到 0.85 后居中，内容垂直范围约占 [0.075*H .. 0.925*H]；
-    // 顶边与底边渐隐带内的 alpha 必须明显低于中段实色区（证明 dstIn 渐隐生效而非整块实色或空白）。
+    // 顶边与底边渐隐带内的 alpha 必须明显低于中段实色区（证明 dstIn 渐隐生效，而非画出不透明云雾条或整块实色）。
     final topEdgeAlpha = alphaAt(midX, (bytes.height * 0.085).round());
     final midAlpha = alphaAt(midX, bytes.height ~/ 2);
     final bottomEdgeAlpha = alphaAt(midX, (bytes.height * 0.915).round());
@@ -1008,6 +1252,18 @@ void main() {
     expect(topEdgeAlpha, lessThan(140), reason: '非平移回退的顶边应实际渐隐透明');
     expect(bottomEdgeAlpha, lessThan(140), reason: '非平移回退的底边应实际渐隐透明');
   });
+}
+
+class _GatedVideoParser extends FakeVideoParser {
+  final completers = <Completer<ParseResult>>[];
+
+  @override
+  Future<ParseResult> resolve(Uri uri, ToolboxCancellation cancellation) {
+    calls++;
+    final completer = Completer<ParseResult>();
+    completers.add(completer);
+    return completer.future;
+  }
 }
 
 class _RouteRecorder extends NavigatorObserver {

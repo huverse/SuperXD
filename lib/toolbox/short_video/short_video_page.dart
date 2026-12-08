@@ -56,11 +56,14 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
   Object? _initError;
   Completer<void>? _userDemand;
   bool _waitingReady = false;
-  bool _prompting = false;
+  int? _promptingToken;
+  int? _ownedPromptToken;
   int _actionGeneration = 0;
   int _inputVersion = 0;
   String? _message;
   List<Map<String, Object?>> _recent = const [];
+
+  bool get _prompting => _promptingToken != null;
 
   bool get _isRouteExiting {
     final route = _route;
@@ -89,14 +92,23 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
 
   bool _isActionValid(int token) => mounted && token == _actionGeneration && _routeOperable;
 
-  void _invalidatePendingActions() {
+  void _invalidatePendingActions({bool fromDependencies = false}) {
     _actionGeneration++;
-    if (_waitingReady) {
-      if (mounted) {
-        setState(() => _waitingReady = false);
+    _ownedPromptToken = null;
+    final hadPendingUi = _waitingReady || _promptingToken != null;
+    if (hadPendingUi) {
+      if (mounted && !fromDependencies) {
+        setState(() {
+          _waitingReady = false;
+          _promptingToken = null;
+        });
       } else {
         _waitingReady = false;
+        _promptingToken = null;
       }
+    }
+    if (_controller?.busy ?? false) {
+      _controller!.cancel(notify: !fromDependencies);
     }
   }
 
@@ -117,8 +129,20 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
       _route = route;
       _route?.animation?.addStatusListener(_onRouteStatus);
     }
-    if (!_routeOperable) {
-      _invalidatePendingActions();
+    final isCovered = !(_route?.isCurrent ?? true);
+    if (_isRouteExiting || isCovered) {
+      // 仅允许非 iOS 平台本动作自己拉起的第三方授权确认弹窗暂时覆盖当前页；
+      // 只要本页已开始退场、失活或被无关路由覆盖，一律立刻作废在途动作并取消未完成的解析请求。
+      final coveredByOwnedPrompt =
+          defaultTargetPlatform != TargetPlatform.iOS &&
+          !_isRouteExiting &&
+          _ownedPromptToken != null &&
+          _ownedPromptToken == _actionGeneration &&
+          mounted &&
+          !(_route?.navigator?.userGestureInProgress ?? false);
+      if (!coveredByOwnedPrompt) {
+        _invalidatePendingActions(fromDependencies: true);
+      }
     }
   }
 
@@ -236,6 +260,7 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
   }
 
   Future<void> _parse({bool refresh = false, String? source}) async {
+    if (_prompting || (_controller?.busy ?? false)) return;
     final token = _beginAction();
     if (!await _ensureReady(token)) return;
     final controller = _controller!;
@@ -243,7 +268,7 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
     if (controller.busy || _prompting) return;
     final version = _inputVersion;
     setState(() {
-      _prompting = true;
+      _promptingToken = token;
       _message = null;
     });
     try {
@@ -261,26 +286,35 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
           needed.add(provider.source.id);
         }
       }
+      if (!mounted || !_isActionValid(token) || version != _inputVersion) return;
       if (needed.isNotEmpty) {
-        if (!mounted || !_isActionValid(token) || version != _inputVersion) return;
         await waitForCampusRouteSettle(context);
         if (!mounted || !_isActionValid(token) || version != _inputVersion) return;
-        final agreed = await showCampusConfirm(
-          context,
-          title: '第三方解析',
-          message: '作品链接将发送至：\n${needed.map((id) => controller.coordinator.providers[id]!.source.host).join('\n')}\n\n不发送教务信息。仅处理本人或已获授权的作品。',
-          action: '同意并解析',
-        );
-        if (!mounted || !_routeOperable || !agreed || version != _inputVersion) return;
+        _ownedPromptToken = token;
+        final bool agreed;
+        try {
+          agreed = await showCampusConfirm(
+            context,
+            title: '第三方解析',
+            message: '作品链接将发送至：\n${needed.map((id) => controller.coordinator.providers[id]!.source.host).join('\n')}\n\n不发送教务信息。仅处理本人或已获授权的作品。',
+            action: '同意并解析',
+          );
+        } finally {
+          if (_ownedPromptToken == token) _ownedPromptToken = null;
+        }
+        if (!mounted || !_isActionValid(token) || !agreed || version != _inputVersion) return;
         for (final id in needed) {
           final source = controller.coordinator.providers[id]!.source;
           await service.consents.grantConsent(id, source.consentVersion);
+          if (!mounted || !_isActionValid(token) || version != _inputVersion) return;
         }
       }
-      if (!mounted || !_routeOperable || version != _inputVersion) return;
-      setState(() => _prompting = false);
+      if (!mounted || !_isActionValid(token) || version != _inputVersion) return;
+      if (_promptingToken == token) {
+        setState(() => _promptingToken = null);
+      }
       await controller.parse(uri.toString(), refresh: refresh, source: source);
-      if (!mounted || !_routeOperable || version != _inputVersion || controller.outcome == null) {
+      if (!mounted || !_isActionValid(token) || version != _inputVersion || controller.outcome == null) {
         return;
       }
       final again = await Navigator.push<Object?>(
@@ -301,9 +335,15 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
       campusLog(
         '[ShortVideo] action=input errorType=${error.runtimeType}\n$stack',
       );
-      if (mounted && !_isRouteExiting) setState(() => _message = '请检查链接后重试');
+      if (mounted && _isActionValid(token)) setState(() => _message = '请检查链接后重试');
     } finally {
-      if (mounted) setState(() => _prompting = false);
+      if (_promptingToken == token) {
+        if (mounted) {
+          setState(() => _promptingToken = null);
+        } else {
+          _promptingToken = null;
+        }
+      }
     }
   }
 
@@ -459,6 +499,8 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
     _route?.animation?.removeStatusListener(_onRouteStatus);
     _route = null;
     _actionGeneration++;
+    _ownedPromptToken = null;
+    _promptingToken = null;
     _waitingReady = false;
     _inputVersion++;
     final demand = _userDemand;
