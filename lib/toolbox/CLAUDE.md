@@ -1,6 +1,6 @@
 # toolbox 百宝箱
 
-定位：设备级工具集，不需要教务登录，只依赖 domain 与 theme，不依赖教务相关的任何层，不读取教务凭据或 cookie；切换账号时下载任务不销毁。当前注册了五个工具：视频解析与下载、学习通签到、快递（拼多多身份码与快递查询）、电影院、生活（校园生活服务的子模块列表，现在有住理生活与胖乖生活；电影院、生活与住理生活 11-27 起不经功能开关，胖乖生活碰真钱、自己的开关默认关，人工决策见 domain/feature_flags.dart）。工具可以带子模块（规则见 toolbox_module.dart 的人工决策）。学习通的文件与规则在 chaoxing/CLAUDE.md，快递在 express/CLAUDE.md，电影院在 cinema/CLAUDE.md，住理生活在 life/zhuli/CLAUDE.md，胖乖生活在 life/pangguai/CLAUDE.md（生活下面的子模块同层互不依赖，test/project_structure_test.dart 守护，共用的放生活根目录），download、short_video 两个子目录与生活根目录的共用件登记在本文件。
+定位：设备级工具集，不需要教务登录，只依赖 domain 与 theme，不依赖教务相关的任何层，不读取教务凭据或 cookie；切换账号时下载任务不销毁。当前注册了六个工具：视频解析与下载、学习通签到、快递（拼多多身份码与快递查询）、电影院、生活（校园生活服务的子模块列表，现在有住理生活与胖乖生活；电影院、生活与住理生活 11-27 起不经功能开关，胖乖生活碰真钱、自己的开关默认关，人工决策见 domain/feature_flags.dart）与手写文档（Panache，灰度开关 toolbox.panache 默认关）。工具可以带子模块（规则见 toolbox_module.dart 的人工决策）。学习通的文件与规则在 chaoxing/CLAUDE.md，快递在 express/CLAUDE.md，电影院在 cinema/CLAUDE.md，住理生活在 life/zhuli/CLAUDE.md，胖乖生活在 life/pangguai/CLAUDE.md，手写文档在 panache/CLAUDE.md（生活下面的子模块同层互不依赖，test/project_structure_test.dart 守护，共用的放生活根目录），download、short_video 两个子目录与生活根目录的共用件登记在本文件。
 
 # 文件职责
 
@@ -22,7 +22,7 @@
   - toolbox_download_manager.dart：通用下载管理 ToolboxDownloadManager，不认识任何工具的数据（[人工决策] 在 enqueue）。按工具 id 与 identity 加每项 id 去重；负责入队、暂停、继续、取消、校验、导出与清理，clearTool 清除一个工具的下载数据（已导出的文件不动）。每组 1–100 项、待处理任务组最多 10 个、同时传输最多 2 个。
   - background_transfer.dart：安卓用的后台传输 BackgroundTransfer，基于 background_downloader；没有通知权限时改用普通 WorkManager 任务，避免 ANR。
   - http_transfer.dart：iOS 用的传输 HttpTransfer，在应用自己的进程里用 package:http 边收边写。自签包里系统后台下载建不了文件，所以不走它（[人工决策] 在文件头）。逐跳只认公网 https，等响应头与两块数据之间各 30 秒超时；逐块写文件、写完一块才收下一块（磁盘背压），写盘出错立即按失败结束并取消上游（11-28 审查 F08；写盘出错不当成被挂起，能续传也按失败报，11-28 复核）；暂停或中途断开时留着已下的部分，继续时按 Range 加 If-Range 续传，不能续传的不给暂停，不自动重试；只在前台下载，不发通知，状态只在内存里。
-  - channel_file_publisher.dart：经通道 superxd/toolbox_files 调原生导出：安卓 ToolboxFileExporter.kt 导出到 Download/SuperXD；iOS ToolboxFileExporter.swift 把图片与视频存进相册（只申请添加，webp 先转 JPEG；相册按文件扩展名认资源，下载临时文件是 .part，所以先在临时目录硬链接成带正确扩展名的文件名再交给相册，存完删掉；返回 ph:// 条目号，打开时进相册），其余进「文件」App 的 SuperXD（同名即算存好），日志包弹系统分享面板（[人工决策] 在文件头）。publish 是下载管理的导出（source 限定下载目录），失败时记下原生错误码与系统错误号；publishExternal 是一次性导出（source 只认应用缓存目录、只放行图片与诊断日志包 zip 的 mime（日志包由 device/diagnostic_device.dart 经同一原生通道导出）、文件名按名幂等且不得含分隔符与控制字符）。
+  - channel_file_publisher.dart：经通道 superxd/toolbox_files 调原生导出：安卓 ToolboxFileExporter.kt 导出到 Download/SuperXD；iOS ToolboxFileExporter.swift 把图片与视频存进相册（只申请添加，webp 先转 JPEG；相册按文件扩展名认资源，下载临时文件是 .part，所以先在临时目录硬链接成带正确扩展名的文件名再交给相册，存完删掉；返回 ph:// 条目号，打开时进相册），PDF 等其余文档放进「文件」App 的 SuperXD（同名即算存好），压缩包弹系统分享面板（[人工决策] 在文件头）。publish 是下载管理的导出（source 限定下载目录），失败时记下原生错误码与系统错误号；publishExternal 是一次性导出（source 只认应用缓存目录、只放行图片、PDF 与压缩包 zip 的 mime（日志包由 device/diagnostic_device.dart、手写文档成品由 panache/panache_service.dart 经同一原生通道导出）、文件名按名幂等且不得含分隔符与控制字符）。
   - downloads_page.dart：下载管理页 DownloadsPage，只列给定工具 id 的任务，按组展示，整组操作在⋯里，条目顺序稳定；给了 reopenLabel 时失败任务可交回调用方重做。
   - download_status.dart：结果页与下载页共用的状态文案、进度条 DownloadProgress 与操作按钮 downloadActions。
 - short_video 短视频：

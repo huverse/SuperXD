@@ -1,0 +1,158 @@
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+
+import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_surface.dart';
+import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/toolbox/panache/panache_models.dart';
+
+// 全屏手写页缩放预览页：双指放大查看字迹细节，支持翻页与直接触发 PNG/PDF/ZIP 导出。
+class PanachePreviewPage extends StatefulWidget {
+  const PanachePreviewPage({
+    super.key,
+    required this.pages,
+    required this.initialIndex,
+    required this.onExport,
+  });
+
+  final List<Uint8List> pages;
+  final int initialIndex;
+  final Future<void> Function(PanacheExportFormat format, int pageIndex) onExport;
+
+  @override
+  State<PanachePreviewPage> createState() => _PanachePreviewPageState();
+}
+
+class _PanachePreviewPageState extends State<PanachePreviewPage> {
+  late int _index = widget.initialIndex.clamp(0, widget.pages.length - 1);
+  bool _exporting = false;
+
+  Future<void> _triggerExport(PanacheExportFormat format) async {
+    if (_exporting) return;
+    setState(() => _exporting = true);
+    try {
+      await widget.onExport(format, _index);
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    final total = widget.pages.length;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(total > 1 ? '第 ${_index + 1} / $total 页' : '手写预览'),
+        leading: IconButton(
+          tooltip: '返回',
+          onPressed: () => Navigator.pop(context),
+          icon: const CampusIcon(CampusIcons.back),
+        ),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: CampusGap.small),
+            child: CampusGlassCircleButton(
+              label: '保存当前页图片',
+              size: 44,
+              onPressed: _exporting ? null : () => _triggerExport(PanacheExportFormat.png),
+              icon: const CampusIcon(CampusIcons.download),
+            ),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        top: true,
+        bottom: true,
+        child: Column(
+          children: [
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.all(CampusGap.medium),
+                child: CampusSurface(
+                  padding: EdgeInsets.zero,
+                  clipBehavior: Clip.antiAlias,
+                  child: InteractiveViewer(
+                    minScale: 0.8,
+                    maxScale: 4.5,
+                    child: Center(
+                      child: Image.memory(
+                        widget.pages[_index],
+                        fit: BoxFit.contain,
+                        gaplessPlayback: true,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            CampusToastAnchor(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.medium),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (total > 1) ...[
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: _index > 0 ? () => setState(() => _index--) : null,
+                            icon: const CampusIcon(CampusIcons.previous),
+                            label: const Text('上一页'),
+                          ),
+                          const SizedBox(width: CampusGap.medium),
+                          Text(
+                            '${_index + 1} / $total',
+                            style: TextStyle(
+                              fontSize: CampusFontSize.secondary,
+                              color: palette.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(width: CampusGap.medium),
+                          OutlinedButton.icon(
+                            onPressed: _index < total - 1 ? () => setState(() => _index++) : null,
+                            icon: const CampusIcon(CampusIcons.next),
+                            label: const Text('下一页'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: CampusGap.small),
+                    ],
+                    Wrap(
+                      spacing: CampusGap.small,
+                      runSpacing: CampusGap.small,
+                      alignment: WrapAlignment.center,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: _exporting ? null : () => _triggerExport(PanacheExportFormat.png),
+                          icon: const CampusIcon(CampusIcons.image),
+                          label: const Text('保存 PNG'),
+                        ),
+                        FilledButton.icon(
+                          style: campusProminent,
+                          onPressed: _exporting ? null : () => _triggerExport(PanacheExportFormat.pdf),
+                          icon: const CampusIcon(CampusIcons.terms),
+                          label: const Text('导出 PDF'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: _exporting ? null : () => _triggerExport(PanacheExportFormat.zip),
+                          icon: const CampusIcon(CampusIcons.exportLogs),
+                          label: const Text('导出 ZIP'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

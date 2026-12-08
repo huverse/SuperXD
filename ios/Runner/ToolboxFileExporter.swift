@@ -11,10 +11,10 @@ final class ToolboxFileExporter: NSObject, QLPreviewControllerDataSource {
     "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov", "video/x-matroska": "mkv", "video/x-msvideo": "avi",
     "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif",
     "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/aac": "aac", "audio/ogg": "ogg", "audio/wav": "wav",
-    "application/zip": "zip",
+    "application/pdf": "pdf", "application/zip": "zip",
   ]
-  // 一次性导出只有图片（人脸照片、驿站码等）与诊断日志包（zip），不开放视频音频。
-  private static let externalMimes: Set<String> = ["image/jpeg", "image/png", "image/webp", "application/zip"]
+  // 一次性导出只放行图片（人脸照片、驿站码、手写页）、PDF（手写文档）与压缩包（诊断日志包、手写图集），不开放视频音频。
+  private static let externalMimes: Set<String> = ["image/jpeg", "image/png", "image/webp", "application/pdf", "application/zip"]
   // 系统相册收得下的格式；webp 先转成 JPEG 再存。
   private static let photoMimes: Set<String> = ["image/jpeg", "image/png", "image/gif", "image/webp"]
   private static let videoMimes: Set<String> = ["video/mp4", "video/quicktime"]

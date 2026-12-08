@@ -52,6 +52,7 @@ void main() {
       ('十、百宝箱：生活', '手机号和短信验证码直接发给胖乖生活（userapi.qiekj.com）'),
       ('十、百宝箱：生活', '找附近门店和打开设备时读一次手机位置，下单时才发给胖乖'),
       ('十、百宝箱：生活', '水卡的充值档位从胖乖的合作方 apwork.cn 读取'),
+      ('十（续）、百宝箱：手写文档', '终态后 30 分钟自动清理'),
       ('十一、更新、开发者的话与匿名回报', '只发构建渠道和处理器架构'),
       ('十一、更新、开发者的话与匿名回报', '不带账号、设备编号和错误内容'),
       ('十二、节日活动与红包', '要登录建立满 7 天的应用账号'),
@@ -74,6 +75,7 @@ void main() {
       ('附录一 第三方 SDK 与服务', '本应用关掉了它的崩溃与日志上报'),
       ('附录一 第三方 SDK 与服务', '拼多多（pinduoduo.com、yangkeduo.com）'),
       ('附录一 第三方 SDK 与服务', '胖乖生活（qiekj.com）和它的饮水机合作方 apwork.cn'),
+      ('附录一 第三方 SDK 与服务', '手写文档服务（开发者自建的 Panache 开源服务'),
       ('附录二 系统权限', '相机：扫码（加好友、签到二维码、代签码、住理生活和胖乖生活的设备码）'),
       ('附录二 系统权限', '位置：学习通位置签到、胖乖生活找附近门店和打开设备，仅使用期间、用到时读一次'),
       ('附录二 系统权限', '安卓 11 上扫描蓝牙'),
@@ -82,6 +84,7 @@ void main() {
       ('附录三 保存期限', '开发者模式日志 7 天、20MB'),
       ('附录三 保存期限', '注销应用账号不提前删除抽签结果'),
       ('附录三 保存期限', '诊断包 30 天后删除'),
+      ('附录三 保存期限', '手写文档服务：任务元数据与渲染成品在结束后 30 分钟自动删除'),
     ]) {
       if (title != lastTitle) {
         await tester.scrollUntilVisible(find.text(title), 300, scrollable: scrollable);
@@ -117,7 +120,7 @@ void main() {
         ('一、SuperXD 是什么', ['不是学校官方应用']),
         ('二、开源许可', ['GNU GPL v3.0']),
         ('四、私信', ['开发者无法查看']),
-        ('五、百宝箱', ['开发者不提供、不存放任何影视内容', '遵守拼多多的服务条款', '遵守住理生活的服务条款']),
+        ('五、百宝箱', ['开发者不提供、不存放任何影视内容', '遵守拼多多的服务条款', '遵守住理生活的服务条款', 'Panache 开源服务渲染手写页面']),
         ('六、应用更新', ['可能要求先更新再继续使用']),
         ('七、节日活动与红包', ['不是商业抽奖', '每个应用账号每次活动只能抽一次']),
       ]) {
@@ -225,7 +228,7 @@ void main() {
       for (final file in Directory('lib').listSync(recursive: true).whereType<File>().where((file) => file.path.endsWith('.dart')))
         for (final match in RegExp(r"storageNamespace: '(\w+)'").allMatches(file.readAsStringSync())) match.group(1)!,
     };
-    expect(namespaces, containsAll(['superxd_credentials', 'superxd_social', 'superxd_chaoxing', 'superxd_pdd', 'superxd_account', 'superxd_zhuli', 'superxd_pangguai']));
+    expect(namespaces, containsAll(['superxd_credentials', 'superxd_social', 'superxd_chaoxing', 'superxd_pdd', 'superxd_account', 'superxd_zhuli', 'superxd_pangguai', 'superxd_panache']));
     final backup = File('android/app/src/main/res/xml/backup_rules.xml').readAsStringSync();
     final extraction = File('android/app/src/main/res/xml/data_extraction_rules.xml').readAsStringSync();
     for (final namespace in namespaces) {

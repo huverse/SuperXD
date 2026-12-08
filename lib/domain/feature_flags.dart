@@ -38,4 +38,10 @@ const cinemaParseFlag = FeatureFlag('toolbox.cinema.parse', fallback: false);
 // [人工决策-2026-11-30 18:08:40] 用户要求「胖乖生活全量解禁放开，然后发版」：私有灰度配置改为 100%，取代上一条分批放量；保留开关作为远程收回入口。
 const pangguaiFlag = FeatureFlag('toolbox.life.pangguai', fallback: false);
 
-const featureFlags = <FeatureFlag>[cinemaParseFlag, pangguaiFlag];
+// [人工决策-2026-12-08 23:24:52] 百宝箱新增顶层灰度工具「手写文档」（对接自建 Panache 开源手写渲染服务）：
+// 用户三项均选推荐——① 原生 SuperXD 界面调用 Panache HTTP API（不内嵌 WebView、不复制 AGPL 代码）；
+// ② 默认服务地址与令牌在构建期经 --dart-define 注入（SUPERXD_PANACHE_URL / SUPERXD_PANACHE_TOKEN，不进公开仓库），模块设置允许用户自填服务器覆盖；
+// ③ 登记默认关闭的灰度开关 toolbox.panache，合并后先在中转给开发者账号点名实测，再决定放量。
+const panacheFlag = FeatureFlag('toolbox.panache', fallback: false);
+
+const featureFlags = <FeatureFlag>[cinemaParseFlag, pangguaiFlag, panacheFlag];
