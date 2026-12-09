@@ -142,6 +142,8 @@ flutter:
 
   shaders:
     - shaders/reward_aurora.frag
+    - shaders/campus_fog.frag
+    - shaders/campus_fog_blit.frag
 
   assets:
     - LICENSE

@@ -518,6 +518,90 @@ void main() {
       }
     });
   }
+  test('单遍云雾着色器（campus_fog.frag）与原生像素抖动上屏（campus_fog_blit.frag）在 iOS/Android 深浅全套配色与 Canvas 参考逐像素一致且无放大网格', () async {
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      CampusAtmosphereShaders.resetForTest();
+    });
+    const size = Size(130, 280), ratio = 3.0;
+    Future<Uint8List> render({
+      required CampusPalette palette,
+      required double phase,
+      required bool highContrast,
+      AtmosphereCache? cache,
+    }) async {
+      final recorder = ui.PictureRecorder();
+      AtmospherePainter(
+        progress: AlwaysStoppedAnimation(phase),
+        highContrast: highContrast,
+        palette: palette,
+        cache: cache,
+        ratio: ratio,
+      ).paint(Canvas(recorder)..scale(ratio), size);
+      final picture = recorder.endRecording();
+      final image = await picture.toImage((size.width * ratio).toInt(), (size.height * ratio).toInt());
+      final bytes = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!.buffer.asUint8List();
+      image.dispose();
+      picture.dispose();
+      return bytes;
+    }
+
+    // 先在未加载着色器时录下 Canvas 渐变参考帧。
+    CampusAtmosphereShaders.resetForTest();
+    final refs = <(String, double, bool), Uint8List>{};
+    for (final palette in [...CampusPalette.values, ...CampusPalette.darkValues]) {
+      for (final phase in const [0.0, .37]) {
+        refs[(palette.id + (palette.isDark ? '_d' : '_l'), phase, false)] =
+            await render(palette: palette, phase: phase, highContrast: false);
+      }
+      refs[(palette.id + (palette.isDark ? '_d' : '_l'), .18, true)] =
+          await render(palette: palette, phase: .18, highContrast: true);
+    }
+
+    // 预热单遍与上屏着色器，分别核对直接绘制、Android 缓存与 iOS 原生抖动上屏。
+    await CampusAtmosphereShaders.warmUp();
+    expect(CampusAtmosphereShaders.fogProgram, isNotNull);
+    expect(CampusAtmosphereShaders.blitProgram, isNotNull);
+    expect(CampusAtmosphereShaders.ready.value, isTrue);
+
+    for (final platform in const [TargetPlatform.android, TargetPlatform.iOS]) {
+      debugDefaultTargetPlatformOverride = platform;
+      final cache = AtmosphereCache();
+      try {
+        for (final palette in [...CampusPalette.values, ...CampusPalette.darkValues]) {
+          final tag = palette.id + (palette.isDark ? '_d' : '_l');
+          for (final phase in const [0.0, .37]) {
+            final ref = refs[(tag, phase, false)]!;
+            final direct = await render(palette: palette, phase: phase, highContrast: false);
+            final cached = await render(palette: palette, phase: phase, highContrast: false, cache: cache);
+            for (final (mode, sample) in [('direct', direct), ('cached', cached)]) {
+              var total = 0, worst = 0;
+              for (var i = 0; i < ref.length; i++) {
+                final diff = (ref[i] - sample[i]).abs();
+                total += diff;
+                if (diff > worst) worst = diff;
+              }
+              expect(total / ref.length, lessThan(1.0), reason: '$platform $tag phase=$phase $mode');
+              expect(worst, lessThanOrEqualTo(6), reason: '$platform $tag phase=$phase $mode');
+            }
+          }
+          // 高对比度只画基底对角渐变，同样与参考一致。
+          final hcRef = refs[(tag, .18, true)]!;
+          final hcCached = await render(palette: palette, phase: .18, highContrast: true, cache: cache);
+          var hcTotal = 0, hcWorst = 0;
+          for (var i = 0; i < hcRef.length; i++) {
+            final diff = (hcRef[i] - hcCached[i]).abs();
+            hcTotal += diff;
+            if (diff > hcWorst) hcWorst = diff;
+          }
+          expect(hcTotal / hcRef.length, lessThan(1.0), reason: '$platform $tag highContrast');
+          expect(hcWorst, lessThanOrEqualTo(4), reason: '$platform $tag highContrast');
+        }
+      } finally {
+        cache.dispose();
+      }
+    }
+  });
 }
 
 // 原来的逐点画法，作对照。
