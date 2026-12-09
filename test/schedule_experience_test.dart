@@ -23,6 +23,7 @@ import 'package:superxd/page/schedule_page.dart';
 import 'package:superxd/page/shell_page.dart';
 import 'package:superxd/page/term_start_dialog.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
@@ -881,6 +882,93 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('月'), findsWidgets, reason: '再次进入仍停在学期视图');
   });
+
+  // [人工决策-2026-12-09 23:09:51] 从学年总览点击学期进入学期视图时，分段控件必须同步切回「学期」，不再停在「学年」。
+  testWidgets('学年总览点进同一学期、另一学期或点今天后，分段控件同步切回学期并展开月周栏', (tester) async {
+    final memory = ScheduleViewMemory();
+    await tester.pumpWidget(app(SchedulePage(gateway: _TwoTermGateway(), memory: memory)));
+    await tester.pumpAndSettle();
+    ScheduleRange selectedRange() => tester.widget<CampusSegmented<ScheduleRange>>(find.byType(CampusSegmented<ScheduleRange>)).selected;
+
+    await tester.tap(find.text('学年'));
+    await tester.pumpAndSettle();
+    expect(selectedRange(), ScheduleRange.year);
+    expect(findDotted('2026-2027学年第一学期'), findsOneWidget);
+    expect(findDotted('2026-2027学年第二学期'), findsOneWidget);
+
+    // 点进当前已在看的同一学期：分段控件立即同步到「学期」，且月周栏已自动展开。
+    await tester.tap(findDotted('2026-2027学年第一学期'));
+    await tester.pumpAndSettle();
+    expect(selectedRange(), ScheduleRange.term);
+    expect(memory.selection?.range, ScheduleRange.term);
+    expect(find.textContaining(RegExp(r'^第\d+周\n')), findsWidgets, reason: '同一学期重进也展开月周栏');
+
+    // 再回学年，点进另一个学期：分段控件同步到「学期」，加载并显示新学期课表。
+    await tester.tap(find.text('学年'));
+    await tester.pumpAndSettle();
+    expect(selectedRange(), ScheduleRange.year);
+    await tester.tap(findDotted('2026-2027学年第二学期'));
+    await tester.pumpAndSettle();
+    expect(selectedRange(), ScheduleRange.term);
+    expect(memory.termKey, '2026-1');
+    expect(find.text('春季课程'), findsOneWidget);
+
+    // 在学年总览里直接点「今天」：同样离开学年总览并把分段控件切回「学期」。
+    await tester.tap(find.text('学年'));
+    await tester.pumpAndSettle();
+    expect(selectedRange(), ScheduleRange.year);
+    await tester.tap(find.text('今天'));
+    await tester.pumpAndSettle();
+    expect(selectedRange(), ScheduleRange.term);
+    expect(memory.termKey, '2026-0');
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _TwoTermGateway extends FixtureCampusGateway {
+  _TwoTermGateway() : super(readText: (name) => File('assets/fixtures/$name').readAsString());
+  static const _fall = TermRef(xn: '2026', xq: '0', label: '2026-2027学年第一学期');
+  static const _spring = TermRef(xn: '2026', xq: '1', label: '2026-2027学年第二学期');
+
+  String _fallStart() {
+    final today = parseIsoDate(campusToday());
+    return formatIsoDate(today.subtract(Duration(days: today.weekday - 1 + 14)));
+  }
+
+  @override
+  Future<GatewayResult<List<TermRef>>> listTerms() async => const GatewayResult(ok: true, source: 'local', fetchedAt: 'stamp', data: [_fall, _spring]);
+
+  @override
+  Future<GatewayResult<ScheduleView>> readSchedule(ScheduleScope scope) async {
+    final isSpring = scope.term.xq == '1';
+    return GatewayResult(
+      ok: true,
+      source: 'local',
+      fetchedAt: 'stamp',
+      data: ScheduleView(
+        term: isSpring ? _spring : _fall,
+        student: const SessionView(loginId: 'test', name: '', className: ''),
+        termStartDate: isSpring ? '2027-03-01' : _fallStart(),
+        revisionId: isSpring ? 'rev-spring' : 'rev-fall',
+        courses: [
+          CourseRecord(
+            courseCode: isSpring ? 'SP1' : 'FA1',
+            courseName: isSpring ? '春季课程' : '秋季课程',
+            sectionId: 'S1',
+            credit: 2,
+            teacherName: '合成老师',
+            meetings: [
+              for (var weekday = 1; weekday <= 7; weekday++)
+                CourseMeeting(weekday: weekday, periodStart: 3, periodEnd: 4, place: '教学楼101', weeks: [for (var w = 1; w <= 18; w++) w]),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Future<GatewayResult<BellsView>> readBells(TermRef term) async => GatewayResult(ok: true, source: 'local', fetchedAt: 'stamp', data: BellsView(empty: false, message: '', term: term, periods: bells));
 }
 
 class _CountingEveryDayGateway extends _EveryDayGateway {
