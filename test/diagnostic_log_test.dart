@@ -373,15 +373,27 @@ void main() {
     expect((await logs.recent(errorsOnly: false)).first.text, '[Route] action=change path=/newest');
   });
 
-  test('落盘前掩去带 +86 或分隔符的手机号、不带协议的链接', () async {
+  test('落盘前掩去带 +86 或分隔符的手机号、不带协议的链接与 IPv4/IPv6 地址，不误伤时间戳和版本号', () async {
     final logs = await open();
     logs.developer = true;
-    logs.record('[Mark] action=mark note=+8613800138000 8613800138000 138 0013 8000 138-0013-8000 www.example.com/a?token=1 jw.example.edu.cn/jwweb/x?id=1');
+    logs.record('[Mark] action=mark note=+8613800138000 8613800138000 138 0013 8000 138-0013-8000 www.example.com/a?token=1 jw.example.edu.cn/jwweb/x?id=1 api.workers.dev/v1');
+    logs.record('[Net] action=err version=1.0.0-alpha.45 peer=203.0.113.10:8443 bare=198.51.100.7 v6=[2001:db8::1]:8443 v6b=2001:db8::2 at=2026-10-21T04:00:00.000Z file.dart:10:5');
     await logs.flush();
     final text = log('diagnostics-2026-10-21.log').readAsStringSync();
     expect('<手机号>'.allMatches(text).length, 4);
-    expect('<链接>'.allMatches(text).length, 2);
-    expect(text, isNot(anyOf(contains('0013'), contains('example'), contains('token'))));
+    expect('<链接>'.allMatches(text).length, 3);
+    expect('<IP>'.allMatches(text).length, 4);
+    expect(text, contains('version=1.0.0-alpha.45'));
+    expect(text, contains('at=2026-10-21T04:00:00.000Z'));
+    expect(text, contains('file.dart:10:5'));
+    expect(text, isNot(anyOf(contains('0013'), contains('example'), contains('token'), contains('workers.dev'), contains('203.0.113.10'), contains('198.51.100.7'), contains('2001:db8'))));
+    expect(scrubDiagnosticText('connect 203.0.113.10:8443'), 'connect <IP>');
+    final scrubbedConsole = <String>[];
+    final releaseSink = logs.tee(scrubbedConsole.add, scrubConsole: true);
+    releaseSink('[Net] action=err peer=203.0.113.10:8443 url=https://203.0.113.10:8443/api');
+    expect(scrubbedConsole.single, isNot(contains('203.0.113.10')));
+    expect(scrubbedConsole.single, contains('<IP>'));
+    expect(scrubbedConsole.single, contains('<链接>'));
   });
 
   test('很长的一串字母数字照样很快掩完（耗时不随长度平方涨），后面跟的链接照样掩掉', () async {

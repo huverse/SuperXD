@@ -44,14 +44,16 @@ void main() {
     expect(updates.every((update) => update.id == 'd1'), isTrue);
   });
 
-  test('失败原因进日志：HTTP 错误只记状态码不记正文，其余异常的描述压成一行，404 单独记一条', () async {
+  test('失败原因进日志：HTTP 错误只记状态码不记正文，其余异常的描述压成一行并掩去网址与 IP，404 单独记一条', () async {
     transfer.onStatus(background.TaskStatusUpdate(task, background.TaskStatus.failed, background.TaskHttpException('<html>拒绝访问</html>', 403)));
     transfer.onStatus(background.TaskStatusUpdate(task, background.TaskStatus.failed, background.TaskConnectionException('连接\n   被重置')));
+    transfer.onStatus(background.TaskStatusUpdate(task, background.TaskStatus.failed, background.TaskConnectionException('connect https://203.0.113.10:8443/a failed (198.51.100.7:443)')));
     transfer.onStatus(background.TaskStatusUpdate(task, background.TaskStatus.notFound, null, null, null, 404));
     transfer.onStatus(background.TaskStatusUpdate(task, background.TaskStatus.running));
     expect(logs, [
       '[ToolboxDownload] action=transfer errorType=TaskHttpException http=403',
       '[ToolboxDownload] action=transfer errorType=TaskConnectionException message=连接 被重置',
+      '[ToolboxDownload] action=transfer errorType=TaskConnectionException message=connect <地址> failed (<地址>)',
       '[ToolboxDownload] action=transfer errorType=NotFound http=404',
     ]);
   });

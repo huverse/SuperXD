@@ -81,10 +81,12 @@ class DiagnosticLog {
   }
 
   // campusLog 的出口：照旧交给控制台（logcat），再记进文件。写盘出错只报到控制台，不再经 campusLog 绕回来。
-  void Function(String message) tee(void Function(String message) console) {
-    _console = console;
+  // scrubConsole 为真（正式包）时，发往控制台前同样脱敏链接、IP 与手机号，避免原始地址进 logcat。
+  void Function(String message) tee(void Function(String message) console, {bool scrubConsole = false}) {
+    final target = scrubConsole ? (String message) => console(_scrub(message)) : console;
+    _console = target;
     return (message) {
-      console(message);
+      target(message);
       record(message);
     };
   }
@@ -450,10 +452,25 @@ final _frameLine = RegExp(r'\n\s*#\d');
 final _frameLocation = RegExp(r'^\s*#\d+\s+(?:abs [0-9a-f]+ )?(.+)$', multiLine: true);
 final _identifier = RegExp(r'(?<![A-Za-z0-9_-])(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{8,}');
 final _digits = RegExp(r'\d+');
-// 链接：带协议或 www. 开头的，以及不带协议但有域名加路径的（如 jw.example.edu.cn/xx）。
+// 链接：带协议或 www. 开头的，以及不带协议但有域名加路径的（如 jw.example.edu.cn/xx、api.workers.dev/x）。
 // 不带协议的只从一串字母数字的开头起匹配（结果不变）：从串中间每一位起头都要扫到串尾，耗时随长度平方涨，4000 字的一串要约 0.2 秒，记日志在主线程上。
-final _link = RegExp(r'(?:https?://|www\.)\S+|(?<![A-Za-z0-9-])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|cn|net|org)/\S*');
+final _link = RegExp(
+  r'(?:https?://|www\.)\S+|(?<![A-Za-z0-9-])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|cn|net|org|dev|io|app|xyz|top|me|cc|edu|gov|tv|co|uk|jp|hk|tw|site|online|vip|cloud|info|biz)/\S*',
+);
+// IPv4 与 IPv6 字面量（可带端口）：避免底层网络/TLS 异常原话在日志或 logcat 里暴露服务端 IP 地址。
+final _ipv4 = RegExp(r'(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?::\d{1,5})?(?![\d.])');
+final _ipv6 = RegExp(
+  r'\[[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:]*\](?::\d{1,5})?|'
+  r'(?<![A-Za-z0-9_:])(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}(?![A-Za-z0-9_:])|'
+  r'(?<![A-Za-z0-9_:])(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?::(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?(?![A-Za-z0-9_:])',
+);
 // 手机号：可带 +86 或 86 前缀，号码中间可用空格或短横分成 3-4-4。
 final _phone = RegExp(r'(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d(?:[\s-]?\d{4}){2}(?!\d)');
 
-String _scrub(String message) => message.replaceAll(_link, '<链接>').replaceAll(_phone, '<手机号>');
+String scrubDiagnosticText(String message) => _scrub(message);
+
+String _scrub(String message) => message
+    .replaceAll(_link, '<链接>')
+    .replaceAll(_ipv4, '<IP>')
+    .replaceAll(_ipv6, '<IP>')
+    .replaceAll(_phone, '<手机号>');

@@ -332,16 +332,38 @@ class PanacheClient {
       throw const PanacheException(PanacheFailure.timeout, '连接服务超时，请稍后重试');
     } on CampusHttpTooLarge {
       throw const PanacheException(PanacheFailure.limitExceeded, '返回结果过大，请减少页数后重试');
-    } on HandshakeException catch (error, stack) {
+    } on TlsException catch (error, stack) {
       campusLog('[Panache] action=tls_error errorType=${error.runtimeType}\n$stack');
       throw const PanacheException(PanacheFailure.network, 'HTTPS 证书校验失败');
     } on SocketException catch (error, stack) {
       campusLog('[Panache] action=network_error errorType=${error.runtimeType}\n$stack');
       throw const PanacheException(PanacheFailure.network, '无法连接手写服务，请检查网络或服务地址');
+    } on IOException catch (error, stack) {
+      campusLog('[Panache] action=io_error errorType=${error.runtimeType}\n$stack');
+      throw const PanacheException(PanacheFailure.network, '连接意外中断，请重试');
     } on http.ClientException catch (error, stack) {
       campusLog('[Panache] action=client_error errorType=${error.runtimeType}\n$stack');
       throw const PanacheException(PanacheFailure.network, '网络请求未完成，请重试');
     }
+  }
+
+  static final _sensitiveUrl = RegExp(r'[a-z][a-z0-9+.-]*://\S+', caseSensitive: false);
+  static final _sensitiveIpv4 = RegExp(
+    r'(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?::\d{1,5})?(?![\d.])',
+  );
+  static final _sensitiveIpv6 = RegExp(r'\[[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:]*\](?::\d{1,5})?');
+
+  // 服务端/反向代理返回文案进入界面前剥离网址与 IP 并截断，绝不把后端地址暴露给用户。
+  static String _sanitizeMessage(String? raw, String fallback) {
+    if (raw == null) return fallback;
+    final cleaned = raw
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .replaceAll(_sensitiveUrl, '')
+        .replaceAll(_sensitiveIpv4, '')
+        .replaceAll(_sensitiveIpv6, '')
+        .trim();
+    if (cleaned.isEmpty) return fallback;
+    return cleaned.length > 80 ? '${cleaned.substring(0, 80)}…' : cleaned;
   }
 
   static PanacheException _mapHttpError(http.Response response) {
@@ -363,29 +385,41 @@ class PanacheClient {
       return const PanacheException(PanacheFailure.forbidden, '服务拒绝了本次访问来源', code: 'foreign_origin');
     }
     if (response.statusCode == 413) {
-      return PanacheException(PanacheFailure.limitExceeded, message ?? '输入内容或文件超出服务上限', code: errorCode);
+      return PanacheException(
+        PanacheFailure.limitExceeded,
+        '输入内容或文件超出服务上限',
+        code: errorCode ?? 'upload_limit',
+      );
     }
     if (response.statusCode == 429) {
       return const PanacheException(PanacheFailure.queueFull, '请求过于频繁，请稍后再试', code: 'rate_limited');
     }
     if (response.statusCode == 503 || errorCode == 'queue_full') {
-      return PanacheException(PanacheFailure.queueFull, message ?? '渲染队列已满，请稍后再试', code: 'queue_full');
+      return const PanacheException(PanacheFailure.queueFull, '渲染队列已满，请稍后再试', code: 'queue_full');
     }
-    return _mapErrorCode(errorCode, message ?? '服务返回异常（${response.statusCode}）');
+    return _mapErrorCode(errorCode, _sanitizeMessage(message, '服务返回异常（${response.statusCode}）'));
   }
 
   static PanacheException _mapErrorCode(String? code, String fallback) {
-    final text = fallback.isEmpty ? '生成失败，请重试' : fallback;
+    final text = _sanitizeMessage(fallback, '生成失败，请重试');
     return switch (code) {
       'unauthorized' => const PanacheException(PanacheFailure.unauthorized, '访问令牌无效，请在服务设置中检查', code: 'unauthorized'),
       'foreign_origin' => const PanacheException(PanacheFailure.forbidden, '服务拒绝了本次访问来源', code: 'foreign_origin'),
-      'queue_full' => PanacheException(PanacheFailure.queueFull, text, code: code),
-      'upload_limit' || 'archive_limit' || 'image_limit' || 'text_limit' || 'page_limit' =>
-        PanacheException(PanacheFailure.limitExceeded, text, code: code),
+      'queue_full' => const PanacheException(PanacheFailure.queueFull, '渲染队列已满，请稍后再试', code: 'queue_full'),
+      'upload_limit' => const PanacheException(PanacheFailure.limitExceeded, '上传文件超出服务上限', code: 'upload_limit'),
+      'archive_limit' => const PanacheException(PanacheFailure.limitExceeded, '文档内部体积超出上限', code: 'archive_limit'),
+      'image_limit' => const PanacheException(PanacheFailure.limitExceeded, '图片尺寸超出服务上限', code: 'image_limit'),
+      'text_limit' => const PanacheException(PanacheFailure.limitExceeded, '正文长度超出服务上限', code: 'text_limit'),
+      'page_limit' => const PanacheException(PanacheFailure.limitExceeded, '生成页数超出服务上限', code: 'page_limit'),
       'identification_unreliable' =>
-        PanacheException(PanacheFailure.identificationUnreliable, '未能可靠识别横线，请手动调整行距与边距', code: code),
+        const PanacheException(PanacheFailure.identificationUnreliable, '未能可靠识别横线，请手动调整行距与边距', code: 'identification_unreliable'),
       'cancelled' => const PanacheException(PanacheFailure.cancelled, '已取消生成', code: 'cancelled'),
-      'invalid_parameter' || 'invalid_font' || 'invalid_upload' || 'invalid_image' || 'missing_background' =>
+      'unsupported_document' =>
+        const PanacheException(PanacheFailure.invalidParameter, '不支持该文档格式，请改用 TXT、MD、DOCX、PDF 或 RTF', code: 'unsupported_document'),
+      'invalid_font' => const PanacheException(PanacheFailure.invalidParameter, '字体文件无效或不受支持', code: 'invalid_font'),
+      'invalid_image' => const PanacheException(PanacheFailure.invalidParameter, '图片无法读取，请更换一张照片', code: 'invalid_image'),
+      'missing_background' => const PanacheException(PanacheFailure.invalidParameter, '缺少纸张背景图，请重新选纸', code: 'missing_background'),
+      'invalid_parameter' || 'invalid_upload' =>
         PanacheException(PanacheFailure.invalidParameter, text, code: code),
       _ => PanacheException(PanacheFailure.server, text, code: code),
     };

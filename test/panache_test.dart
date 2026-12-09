@@ -14,6 +14,7 @@ import 'package:superxd/toolbox/lab/panache/panache_models.dart';
 import 'package:superxd/toolbox/lab/panache/panache_page.dart';
 import 'package:superxd/toolbox/lab/panache/panache_service.dart';
 import 'package:superxd/toolbox/lab/panache/panache_store.dart';
+import 'package:superxd/toolbox/lab/panache/panache_text_prep.dart';
 import 'package:superxd/toolbox/lab/panache/panache_vault.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
@@ -142,6 +143,96 @@ void main() {
       expect(photoFields.containsKey('width'), isFalse);
       expect(photoFields['background_ruled'], 'true');
       expect(photoFields['pdf_save'], 'true');
+      expect(photoFields['grid_layout'], 'false');
+
+      final tuned = base
+          .copyWith(
+            latinFont: PanacheLatinFont.kalam,
+            latinDigits: true,
+            inkThickness: 0.44,
+            inkSoftness: 1.26,
+            exportBlurPx: 0.76,
+            monospaced: true,
+            gridLayout: true,
+            autoFormat: false,
+          )
+          .toFormFields(
+            text: '方格纸',
+            preview: true,
+            fullPreview: false,
+            pdfSave: false,
+            hasPhotoBackground: false,
+          );
+      expect(tuned['latin_font_option'], 'kalam');
+      expect(tuned['digit_font'], 'latin');
+      expect(tuned['ink_thickness'], '0.4');
+      expect(tuned['ink_softness'], '1.3');
+      expect(tuned['export_blur_px'], '0.8');
+      expect(tuned['monospaced'], 'true');
+      expect(tuned['grid_layout'], 'true');
+
+      final restored = PanacheSettings.fromJson(
+        base
+            .copyWith(
+              latinFont: PanacheLatinFont.handlee,
+              latinDigits: true,
+              inkThickness: -0.5,
+              inkSoftness: 0.6,
+              exportBlurPx: 0.4,
+              monospaced: true,
+              gridLayout: true,
+              autoFormat: false,
+            )
+            .toJson(),
+      );
+      expect(restored.latinFont, PanacheLatinFont.handlee);
+      expect(restored.latinDigits, isTrue);
+      expect(restored.inkThickness, -0.5);
+      expect(restored.inkSoftness, 0.6);
+      expect(restored.exportBlurPx, 0.4);
+      expect(restored.monospaced, isTrue);
+      expect(restored.gridLayout, isTrue);
+      expect(restored.autoFormat, isFalse);
+    });
+
+    test('preparePanacheText 正确转换 Markdown 与 LaTeX 公式并原样保留 Panache 原生指令', () {
+      const sample = '''
+# 实验报告
+
+- 质能方程：\$E = mc^2\$，求根公式：\$\$x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\$\$
+- 积分：\$\\int_0^\\infty e^{-x}\\,dx = 1\$，角度 \$90^\\circ\$，向量 \$\\vec{F} = m\\vec{a}\$，实数集 \$x \\in \\mathbb{R}\$
+- **重点**：价格 \\\$50 不误伤，`raw_code^2` 保留原样
+
+| 变量 | 取值 |
+| --- | :---: |
+| \$\\alpha\$ | \$\\frac{1}{2}\$ |
+
+---
+>>> 2026年12月9日
+⟦boxed|保留节点⟧
+\\begin{circuitikz}
+\\draw (0,0) to[R] (2,0);
+\\end{circuitikz}
+![图](data:image/png;base64,AAAA)
+''';
+      final out = preparePanacheText(sample);
+      expect(out, contains('实验报告'));
+      expect(out, isNot(contains('# 实验报告')));
+      expect(out, contains('• 质能方程：E = mc^(2)'));
+      expect(out, contains('x = (-b ± √(b^(2) - 4ac))/2a'));
+      expect(out, contains('∫_(0)^(∞) e^(-x) dx = 1'));
+      expect(out, contains('90°'));
+      expect(out, contains('F\u{20d7} = ma\u{20d7}'));
+      expect(out, contains('x ∈ ℝ'));
+      expect(out, contains('重点：价格 \$50 不误伤，raw_code^2 保留原样'));
+      expect(out, contains('变量    取值'));
+      expect(out, contains('α    1/2'));
+      expect(out, isNot(contains('| --- |')));
+      expect(out, contains('\n---\n'));
+      expect(out, contains('>>> 2026年12月9日'));
+      expect(out, contains('⟦boxed|保留节点⟧'));
+      expect(out, contains(r'\begin{circuitikz}'));
+      expect(out, contains('![图](data:image/png;base64,AAAA)'));
     });
   });
 
@@ -316,6 +407,40 @@ void main() {
       expect(cancelCalled, isTrue);
     });
 
+    test('服务端错误文案剥离网址与 IP，且 TlsException/HttpException 统一收口为网络错误', () async {
+      final mock = MockClient((request) async {
+        if (request.url.path == '/api/health') {
+          return _jsonResponse({
+            'error_code': 'server_error',
+            'message': 'upstream https://203.0.113.10:8443/x failed at 198.51.100.7:5006',
+          }, 500);
+        }
+        if (request.url.path == '/api/fonts_info') {
+          throw const TlsException('handshake failed for 203.0.113.10');
+        }
+        throw const HttpException('connection closed at 203.0.113.10:8443');
+      });
+      final client = PanacheClient(client: mock, pollInterval: const Duration(milliseconds: 1));
+      addTearDown(client.close);
+
+      await expectLater(
+        () => client.health(_testEndpoint),
+        throwsA(
+          isA<PanacheException>()
+              .having((e) => e.message, 'message', isNot(contains('203.0.113.10')))
+              .having((e) => e.message, 'message', isNot(contains('198.51.100.7'))),
+        ),
+      );
+      await expectLater(
+        () => client.fonts(_testEndpoint),
+        throwsA(isA<PanacheException>().having((e) => e.failure, 'failure', PanacheFailure.network)),
+      );
+      await expectLater(
+        () => client.extractTextFile(_testEndpoint, filename: 'a.docx', bytes: Uint8List(4)),
+        throwsA(isA<PanacheException>().having((e) => e.failure, 'failure', PanacheFailure.network)),
+      );
+    });
+
     test('PanacheService 导出 PDF 经缓存落盘并清理临时文件，clearData 清空令牌与状态', () async {
       final cache = await Directory.systemTemp.createTemp('panache_cache');
       addTearDown(() => cache.delete(recursive: true));
@@ -431,6 +556,43 @@ void main() {
       await _waitUntil(tester, () => find.text('服务设置').evaluate().isEmpty);
 
       expect(find.text('尚未配置手写服务'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('内置默认服务在服务设置弹层中绝不暴露服务器 IP 或默认地址', (tester) async {
+      final ipEndpoint = PanacheEndpoint(
+        origin: Uri.parse('https://203.0.113.10:8443'),
+        token: _testToken,
+        custom: false,
+      );
+      final service = PanacheService(
+        vault: MemoryPanacheVault(),
+        store: MemoryPanacheStore(),
+        client: PanacheClient(client: MockClient((_) async => _jsonResponse({'status': 'ok'}))),
+        publisher: _FakePublisher(),
+        defaultEndpoint: ipEndpoint,
+        cacheDirectory: () async => cacheDir,
+      );
+      addTearDown(service.close);
+
+      final runtime = ToolboxRuntime.testing(
+        catalog: toolboxCatalog,
+        store: fixture.store,
+        downloads: fixture.manager,
+        services: {PanacheService.serviceId: service},
+      );
+
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: PanachePage(runtime: runtime)));
+      await _waitUntil(tester, () => find.text('正文与公式').evaluate().isNotEmpty);
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsLabel('服务设置'));
+      await _waitUntil(tester, () => find.text('当前：内置默认服务').evaluate().isNotEmpty);
+      await tester.pumpAndSettle();
+
+      expect(find.text('当前：内置默认服务'), findsOneWidget);
+      expect(find.textContaining('203.0.113.10'), findsNothing);
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
       await tester.pumpWidget(const SizedBox());
     });
 

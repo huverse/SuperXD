@@ -10,6 +10,7 @@ import 'package:superxd/toolbox/download/channel_file_publisher.dart';
 import 'package:superxd/toolbox/lab/panache/panache_client.dart';
 import 'package:superxd/toolbox/lab/panache/panache_models.dart';
 import 'package:superxd/toolbox/lab/panache/panache_store.dart';
+import 'package:superxd/toolbox/lab/panache/panache_text_prep.dart';
 import 'package:superxd/toolbox/lab/panache/panache_vault.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
@@ -42,7 +43,6 @@ class PanacheService implements ToolboxService {
   final Future<Directory> Function() _cacheDirectory;
 
   bool get hasDefaultEndpoint => _defaultEndpoint != null;
-  String? get defaultHost => _defaultEndpoint?.originHeader;
 
   static Future<PanacheService> open(ToolboxServiceContext context) async => PanacheService(
     vault: SecurePanacheVault(),
@@ -125,8 +125,9 @@ class PanacheService implements ToolboxService {
     void Function(PanacheTaskState state)? onProgress,
   }) async {
     final endpoint = await requireEndpoint();
+    final preparedText = settings.autoFormat ? preparePanacheText(text) : text;
     final fields = settings.toFormFields(
-      text: text,
+      text: preparedText,
       preview: true,
       fullPreview: fullPreview,
       pdfSave: false,
@@ -164,8 +165,9 @@ class PanacheService implements ToolboxService {
       bytes = currentPngBytes;
     } else {
       final endpoint = await requireEndpoint();
+      final preparedText = settings.autoFormat ? preparePanacheText(text) : text;
       final fields = settings.toFormFields(
-        text: text,
+        text: preparedText,
         preview: format == PanacheExportFormat.png,
         fullPreview: false,
         pdfSave: format == PanacheExportFormat.pdf,

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker_android/image_picker_android.dart';
@@ -73,8 +74,9 @@ import 'package:superxd/theme/third_party_licenses.dart';
 // 互不依赖的本机文件与系统调用同时发出、一起等（[人工决策-2026-11-16 17:26:21] 启动并行，用户选定架构推荐方案）；用 Future.wait 等，出错时原样带出那一个的堆栈。
 void main() async {
   final launch = Stopwatch()..start();
-  // 日志出口注入debugPrint，Android上才进入logcat，见campus_log.dart；本机日志打开前先暂存，打开后补记不丢首帧前错误。
-  final console = debugPrint;
+  // 日志出口注入debugPrint，Android上才进入logcat，见campus_log.dart；正式包先经脱敏再进控制台，避免原始链接或服务端 IP 进 logcat；本机日志打开前先暂存，打开后补记不丢首帧前错误。
+  final rawConsole = debugPrint;
+  void console(String message) => rawConsole(kReleaseMode ? scrubDiagnosticText(message) : message);
   final earlyLogs = <String>[];
   campusLog = (message) {
     earlyLogs.add(message);
@@ -91,11 +93,11 @@ void main() async {
     markFatal(DateTime.now());
     return true;
   };
-  // 框架报的错（构建、布局、绘制）同样带堆栈走 campusLog、进本机错误记录；控制台照旧打印详情。
+  // 框架报的错（构建、布局、绘制）同样带堆栈走 campusLog、进本机错误记录；调试包照旧在控制台打印原始异常详情，正式包不打原始异常字符串以防泄露地址。
   FlutterError.onError = (details) {
     campusLog('[App] action=flutter_error errorType=${details.exception.runtimeType}\n${details.stack ?? StackTrace.current}');
     markFatal(DateTime.now());
-    FlutterError.presentError(details);
+    if (!kReleaseMode) FlutterError.presentError(details);
   };
 
   // 阶段 A（极速开屏前置）：互不依赖的目录、快捷入口、系统栏与基础服务同时发出；取到开屏画作后立刻 runApp 出首帧，
@@ -289,7 +291,7 @@ void main() async {
     // 提交阶段（零 await）：全部本机存储与服务已就绪，一次性接通全局日志、开发者监听、生命周期钩子与后台对账。
     final previousLog = campusLog;
     scope.register(() => campusLog = previousLog);
-    campusLog = logs.tee(console);
+    campusLog = logs.tee(rawConsole, scrubConsole: kReleaseMode);
     for (final line in earlyLogs) {
       logs.record(line);
     }

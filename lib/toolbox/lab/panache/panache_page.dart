@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
@@ -270,8 +271,6 @@ class _PanachePageState extends State<PanachePage> {
 
   Future<void> _importDocument() async {
     if (_busy) return;
-    if (!await _ensureReadyAndConsented()) return;
-    if (!mounted) return;
     const typeGroup = XTypeGroup(
       label: '文档',
       extensions: ['txt', 'md', 'docx', 'pdf', 'rtf'],
@@ -291,6 +290,22 @@ class _PanachePageState extends State<PanachePage> {
       showCampusToast(context, '文件超过 20MB 上限');
       return;
     }
+    final lowerName = picked.name.toLowerCase();
+    // 纯文本（.txt / .md）直接在本机 UTF-8 解码，无需上传，且避免服务端拒收 .md 扩展名。
+    if (lowerName.endsWith('.txt') || lowerName.endsWith('.md')) {
+      final decoded = utf8
+          .decode(bytes, allowMalformed: true)
+          .replaceFirst('\u{FEFF}', '')
+          .replaceAll('\r\n', '\n')
+          .replaceAll('\r', '\n');
+      _text.text = decoded.length > panacheMaxTextChars ? decoded.substring(0, panacheMaxTextChars) : decoded;
+      setState(() => _error = null);
+      _scheduleSave();
+      showCampusToast(context, '已导入正文（${_text.text.length} 字）');
+      return;
+    }
+    if (!await _ensureReadyAndConsented()) return;
+    if (!mounted) return;
     final cancel = Completer<void>();
     _activeCancel = cancel;
     setState(() {
@@ -673,7 +688,7 @@ class _PanachePageState extends State<PanachePage> {
                     style: const TextStyle(fontSize: CampusFontSize.body),
                     decoration: const InputDecoration(
                       labelText: '正文与公式',
-                      hintText: '输入文字、\$公式\$ 或导入 TXT / DOCX / PDF',
+                      hintText: '输入文字、Markdown、\$公式\$ 或导入文档',
                       counterText: '',
                     ),
                     onChanged: (_) {

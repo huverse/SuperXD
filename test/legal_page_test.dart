@@ -304,6 +304,7 @@ void main() {
     expect(gradle, contains('xml/network_security_config.xml'));
     expect(gradle, contains('val superxdLoopbackHost = "127.0.0.1"'), reason: '系统播放器经电影院的本机代理取清单（只监听回环地址）');
     expect(gradle, contains('listOfNotNull(superxdEduHost, superxdRelayHost, superxdLoopbackHost)'));
+    expect(gradle, contains('variant.buildType == "release"'), reason: '正式包禁止将公网明文 IP 写入网络安全配置');
     expect(Directory('android/app/src/main/res/xml').listSync().map((file) => file.uri.pathSegments.last), isNot(contains('network_security_config.xml')), reason: '只用生成的那份');
   });
 

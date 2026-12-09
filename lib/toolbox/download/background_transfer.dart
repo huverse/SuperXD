@@ -62,7 +62,7 @@ class BackgroundTransfer implements ToolboxTransfer {
     // HTTP 错误的描述是响应正文（可能是网页），只记状态码；404 插件不给异常，单独记一条。
     if (update.exception case final exception?) {
       campusLog(
-        '[ToolboxDownload] action=transfer errorType=${exception.runtimeType} ${exception is background.TaskHttpException ? 'http=${exception.httpResponseCode}' : 'message=${exception.description.replaceAll(RegExp(r'\s+'), ' ')}'}',
+        '[ToolboxDownload] action=transfer errorType=${exception.runtimeType} ${exception is background.TaskHttpException ? 'http=${exception.httpResponseCode}' : 'message=${_sanitizeTransferMessage(exception.description)}'}',
       );
     } else if (update.status == background.TaskStatus.notFound) {
       campusLog(
@@ -244,3 +244,17 @@ class BackgroundTransfer implements ToolboxTransfer {
     await _updates.close();
   }
 }
+
+final _transferUrl = RegExp(r'[a-z][a-z0-9+.-]*://\S+', caseSensitive: false);
+final _transferIpv4 = RegExp(
+  r'(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?::\d{1,5})?(?![\d.])',
+);
+final _transferIpv6 = RegExp(r'\[[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:]*\](?::\d{1,5})?');
+
+// 后台下载插件报错原话进日志前压缩空白并掩去网址与 IP，防止服务端或源站地址进日志。
+String _sanitizeTransferMessage(String raw) => raw
+    .replaceAll(RegExp(r'\s+'), ' ')
+    .replaceAll(_transferUrl, '<地址>')
+    .replaceAll(_transferIpv4, '<地址>')
+    .replaceAll(_transferIpv6, '<地址>')
+    .trim();

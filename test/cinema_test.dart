@@ -434,8 +434,9 @@ void main() {
       expect(cinemaTitleKey('流浪地球', '2019', category: '幕后花絮'), '流浪地球|2019|花絮');
     });
 
-    test('播放器报错的原话进日志前去掉网址（本机代理的口令、上游的签名地址），主机名留着，截到 120 字', () {
+    test('播放器报错的原话进日志前去掉网址与 IP（本机代理的口令、上游的签名地址），主机名留着，截到 120 字', () {
       expect(cinemaLogSafe('Failed to open http://127.0.0.1:44129/W9Rvh/p?s=0&u=https%3A%2F%2Fmedia.example.com%2F86.m3u8.'), 'Failed to open <地址>');
+      expect(cinemaLogSafe('connect 203.0.113.10:8443 or [2001:db8::1]:8443 failed'), 'connect <地址> or <地址> failed');
       expect(cinemaLogSafe('tcp: Failed to resolve hostname seg.invalid'), 'tcp: Failed to resolve hostname seg.invalid');
       expect(cinemaLogSafe('x' * 200), hasLength(120));
     });

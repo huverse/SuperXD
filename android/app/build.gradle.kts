@@ -140,6 +140,11 @@ abstract class NetworkSecurityConfigTask : DefaultTask() {
 
 androidComponents {
     onVariants { variant ->
+        if (variant.buildType == "release") {
+            check(superxdRelayHost == null || superxdRelayHost in setOf("127.0.0.1", "localhost", "10.0.2.2")) {
+                "Release builds must use HTTPS for SUPERXD_RELAY so public server IPs are never baked into network_security_config.xml"
+            }
+        }
         val task = tasks.register<NetworkSecurityConfigTask>("superxdNetworkSecurityConfig${variant.name.replaceFirstChar { it.uppercase() }}") {
             cleartextHosts.set(listOfNotNull(superxdEduHost, superxdRelayHost, superxdLoopbackHost).distinct())
         }
