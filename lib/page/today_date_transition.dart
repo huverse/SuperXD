@@ -26,6 +26,7 @@ class TodayDateTransition extends StatefulWidget {
     required this.frameBuilder,
     required this.onCommit,
     required this.builder,
+    this.adjacentDate,
     this.bodyInset = 24,
   });
   final String date;
@@ -33,6 +34,8 @@ class TodayDateTransition extends StatefulWidget {
   final int recenter;
   final double bodyInset;
   final bool Function(String date) canSelect;
+  // 相邻目标日期计算（默认 ±1 天；周课表模式下传 ±1 周）。
+  final String Function(String date, int direction)? adjacentDate;
   final TodayDateFrame Function(String date) frameBuilder;
   final ValueChanged<String> onCommit;
   final Widget Function(
@@ -85,6 +88,7 @@ class _TodayDateTransitionState extends State<TodayDateTransition>
 
   bool get _motion => !_paused && CampusMotion.allowed(context);
   String _adjacent(String date, int step) =>
+      widget.adjacentDate?.call(date, step) ??
       formatIsoDate(parseIsoDate(date).add(Duration(days: step)));
 
   @override

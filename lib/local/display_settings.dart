@@ -36,6 +36,7 @@ class DisplaySettings extends ChangeNotifier {
     this._wallpaperBlur,
     this._wallpaperFade,
     this._classNowCollapsed,
+    this._todayScheduleMode,
   ) {
     _persisted = _snapshot();
     _watchFontPacks();
@@ -55,9 +56,13 @@ class DisplaySettings extends ChangeNotifier {
   int _wallpaperBlur = defaultWallpaperBlur;
   int _wallpaperFade = 0;
   bool _classNowCollapsed = false;
+  String _todayScheduleMode = defaultTodayScheduleMode;
   // 今天页的此刻卡收成一条（用户收起后一直保持，[人工决策] 在 page/today_page.dart 的 _ClassNow）：只是这一块的样子，
   // 改它不通知整个应用重建（同 wallpaperLook），页面单独听；落库同在保存锁里的整份快照。
   late final classNowCollapsed = ValueNotifier<bool>(_classNowCollapsed);
+  // [人工决策-2026-12-09 23:09:51] 今天页展示模式（'daily' 日程卡片 / 'week' 垂直周课表）按设备持久保存，
+  // 只由今天页单独监听、不触发全应用重建，同 classNowCollapsed 在保存锁内合并整份快照。
+  late final todayScheduleMode = ValueNotifier<String>(_todayScheduleMode);
   // 壁纸模糊与淡化的当前外观。拖动滑杆时 previewWallpaper 只改它、不落库，背景单独监听它实时重画，
   // 不重建整个应用；落库后同步为已保存的值。
   late final wallpaperLook = ValueNotifier<({int blur, int fade})>((blur: _wallpaperBlur, fade: _wallpaperFade));
@@ -105,6 +110,8 @@ class DisplaySettings extends ChangeNotifier {
   static const defaultPaletteId = 'mist';
   // off 关闭（实色）：11-16 加，人工决策见 theme/campus_glass_tier.dart。
   static const glassModes = ['auto', 'full', 'reduced', 'off'];
+  static const todayScheduleModes = ['daily', 'week'];
+  static const defaultTodayScheduleMode = 'daily';
   // 壁纸模糊与淡化为 0–100 的连续量（v6 起；此前是三档下标，升级时按原效果换算）；默认轻度模糊、不额外淡化。
   static const wallpaperMax = 100;
   static const defaultWallpaperBlur = 27;
@@ -132,7 +139,7 @@ class DisplaySettings extends ChangeNotifier {
     final targetPath = databasePath ?? path.join(await getDatabasesPath(), 'display_settings.db');
     final db = await databaseFactory.openDatabase(
       targetPath,
-      options: OpenDatabaseOptions(version: 9, rollbackActiveTransactionOnOpen: true,
+      options: OpenDatabaseOptions(version: 10, rollbackActiveTransactionOnOpen: true,
       onConfigure: (db) async {
         if (targetPath != inMemoryDatabasePath && !targetPath.startsWith(':memory:')) {
           await db.rawQuery('PRAGMA journal_mode = WAL');
@@ -141,7 +148,7 @@ class DisplaySettings extends ChangeNotifier {
       },
       onCreate: (db, _) async {
         await db.execute(
-          "CREATE TABLE display_settings (id INTEGER PRIMARY KEY CHECK(id=1), text_scale REAL NOT NULL, palette_id TEXT NOT NULL DEFAULT '$defaultPaletteId', font_id TEXT NOT NULL DEFAULT 'maple', theme_mode TEXT NOT NULL DEFAULT 'system', glass_mode TEXT NOT NULL DEFAULT 'auto', wallpaper_file TEXT, wallpaper_tone TEXT, wallpaper_blur INTEGER NOT NULL DEFAULT $defaultWallpaperBlur, wallpaper_fade INTEGER NOT NULL DEFAULT 0, class_now_collapsed INTEGER NOT NULL DEFAULT 0)",
+          "CREATE TABLE display_settings (id INTEGER PRIMARY KEY CHECK(id=1), text_scale REAL NOT NULL, palette_id TEXT NOT NULL DEFAULT '$defaultPaletteId', font_id TEXT NOT NULL DEFAULT 'maple', theme_mode TEXT NOT NULL DEFAULT 'system', glass_mode TEXT NOT NULL DEFAULT 'auto', wallpaper_file TEXT, wallpaper_tone TEXT, wallpaper_blur INTEGER NOT NULL DEFAULT $defaultWallpaperBlur, wallpaper_fade INTEGER NOT NULL DEFAULT 0, class_now_collapsed INTEGER NOT NULL DEFAULT 0, today_schedule_mode TEXT NOT NULL DEFAULT '$defaultTodayScheduleMode')",
         );
       },
       onUpgrade: (db, oldVersion, _) async {
@@ -188,6 +195,9 @@ class DisplaySettings extends ChangeNotifier {
         if (oldVersion < 9) {
           await db.execute('ALTER TABLE display_settings ADD COLUMN class_now_collapsed INTEGER NOT NULL DEFAULT 0');
         }
+        if (oldVersion < 10) {
+          await db.execute("ALTER TABLE display_settings ADD COLUMN today_schedule_mode TEXT NOT NULL DEFAULT '$defaultTodayScheduleMode'");
+        }
       },
     ));
     final rows = await db.query('display_settings', where: 'id = 1', limit: 1);
@@ -199,7 +209,7 @@ class DisplaySettings extends ChangeNotifier {
     final glass = row?['glass_mode'];
     final wallpaper = wallpaperDirectory == null ? null : WallpaperStore(wallpaperDirectory);
     final file = row?['wallpaper_file'], tone = row?['wallpaper_tone'];
-    final blur = row?['wallpaper_blur'], fade = row?['wallpaper_fade'], collapsed = row?['class_now_collapsed'];
+    final blur = row?['wallpaper_blur'], fade = row?['wallpaper_fade'], collapsed = row?['class_now_collapsed'], scheduleMode = row?['today_schedule_mode'];
     // 文件被外部删除、或缺少色调网格时按未设置处理，落库并清掉残留文件。
     final hasWallpaper = wallpaper != null && file is String && tone is String && await wallpaper.file(file).exists();
     final fontId = font is String && knownFont(font) ? font : defaultFontId;
@@ -219,6 +229,7 @@ class DisplaySettings extends ChangeNotifier {
       blur is int && blur >= 0 && blur <= wallpaperMax ? blur : defaultWallpaperBlur,
       fade is int && fade >= 0 && fade <= wallpaperMax ? fade : 0,
       collapsed == 1,
+      scheduleMode is String && todayScheduleModes.contains(scheduleMode) ? scheduleMode : defaultTodayScheduleMode,
     );
     if (file != null && !hasWallpaper) {
       await db.update('display_settings', {'wallpaper_file': null, 'wallpaper_tone': null}, where: 'id = 1');
@@ -330,6 +341,14 @@ class DisplaySettings extends ChangeNotifier {
     return _saveLock.synchronized(_persist);
   }
 
+  // 今天页课表展示模式（'daily' / 'week'）：外观立即更新，落库在保存锁内排队（见 todayScheduleMode）。
+  Future<void> setTodayScheduleMode(String value) {
+    if (!todayScheduleModes.contains(value)) throw ArgumentError.value(value, 'todayScheduleMode');
+    todayScheduleMode.value = value;
+    _apply(todayScheduleMode: value);
+    return _saveLock.synchronized(_persist);
+  }
+
   void _checkLook(({int blur, int fade}) look) {
     if (look.blur < 0 || look.blur > wallpaperMax || look.fade < 0 || look.fade > wallpaperMax) throw ArgumentError.value(look, 'look');
   }
@@ -365,6 +384,7 @@ class DisplaySettings extends ChangeNotifier {
     int wallpaperBlur,
     int wallpaperFade,
     bool classNowCollapsed,
+    String todayScheduleMode,
   }) _persisted;
 
   ({
@@ -378,6 +398,7 @@ class DisplaySettings extends ChangeNotifier {
     int wallpaperBlur,
     int wallpaperFade,
     bool classNowCollapsed,
+    String todayScheduleMode,
   }) _snapshot() => (
     textSize: _textSize,
     paletteId: _paletteId,
@@ -389,6 +410,7 @@ class DisplaySettings extends ChangeNotifier {
     wallpaperBlur: _wallpaperBlur,
     wallpaperFade: _wallpaperFade,
     classNowCollapsed: _classNowCollapsed,
+    todayScheduleMode: _todayScheduleMode,
   );
 
   // [人工决策-2026-09-25 17:43:48] 配色/字体/字号属于设备，切账号保留；锁内合并完整快照，防快速切换覆盖其他设置。
@@ -425,6 +447,7 @@ class DisplaySettings extends ChangeNotifier {
     int? wallpaperBlur,
     int? wallpaperFade,
     bool? classNowCollapsed,
+    String? todayScheduleMode,
     bool clearWallpaper = false,
   }) {
     final nextTextSize = textSize ?? _textSize,
@@ -436,8 +459,9 @@ class DisplaySettings extends ChangeNotifier {
         nextTone = clearWallpaper ? null : wallpaperTone ?? _wallpaperTone,
         nextBlur = wallpaperBlur ?? _wallpaperBlur,
         nextFade = wallpaperFade ?? _wallpaperFade,
-        nextCollapsed = classNowCollapsed ?? _classNowCollapsed;
-    // 只有此刻卡收起与否变了时只落库、不通知整个应用（见 classNowCollapsed）。
+        nextCollapsed = classNowCollapsed ?? _classNowCollapsed,
+        nextScheduleMode = todayScheduleMode ?? _todayScheduleMode;
+    // 只有今天页局部偏好变了时只落库、不通知整个应用（见 classNowCollapsed、todayScheduleMode）。
     final appearance = nextTextSize != _textSize ||
         nextPalette != _paletteId ||
         nextFont != _fontId ||
@@ -447,7 +471,7 @@ class DisplaySettings extends ChangeNotifier {
         nextTone != _wallpaperTone ||
         nextBlur != _wallpaperBlur ||
         nextFade != _wallpaperFade;
-    if (!appearance && nextCollapsed == _classNowCollapsed) return;
+    if (!appearance && nextCollapsed == _classNowCollapsed && nextScheduleMode == _todayScheduleMode) return;
     _textSize = nextTextSize;
     _paletteId = nextPalette;
     _fontId = nextFont;
@@ -458,6 +482,7 @@ class DisplaySettings extends ChangeNotifier {
     _wallpaperBlur = nextBlur;
     _wallpaperFade = nextFade;
     _classNowCollapsed = nextCollapsed;
+    _todayScheduleMode = nextScheduleMode;
     if (!appearance) return;
     _shownFont = fontInUse;
     notifyListeners();
@@ -480,6 +505,7 @@ class DisplaySettings extends ChangeNotifier {
         'wallpaper_blur': target.wallpaperBlur,
         'wallpaper_fade': target.wallpaperFade,
         'class_now_collapsed': target.classNowCollapsed ? 1 : 0,
+        'today_schedule_mode': target.todayScheduleMode,
       }, conflictAlgorithm: ConflictAlgorithm.replace);
       _persisted = target;
     } catch (_) {
@@ -494,7 +520,9 @@ class DisplaySettings extends ChangeNotifier {
         _wallpaperBlur = _persisted.wallpaperBlur;
         _wallpaperFade = _persisted.wallpaperFade;
         _classNowCollapsed = _persisted.classNowCollapsed;
+        _todayScheduleMode = _persisted.todayScheduleMode;
         classNowCollapsed.value = _persisted.classNowCollapsed;
+        todayScheduleMode.value = _persisted.todayScheduleMode;
         wallpaperLook.value = (blur: _persisted.wallpaperBlur, fade: _persisted.wallpaperFade);
         _shownFont = fontInUse;
         notifyListeners();
@@ -512,6 +540,7 @@ class DisplaySettings extends ChangeNotifier {
     fontPacks?.removeListener(_onFontPacks);
     wallpaperLook.dispose();
     classNowCollapsed.dispose();
+    todayScheduleMode.dispose();
     super.dispose();
   }
 }
