@@ -62,6 +62,8 @@ abstract final class CampusIcons {
   // 住理生活的充值与买券（用支付宝付）。
   static const wallet = LucideIcons.wallet;
   static const shop = LucideIcons.shoppingBag;
+  // 百宝箱「手写文档」（Panache）：羽毛笔图标。
+  static const handwriting = LucideIcons.feather;
   static const image = LucideIcons.image;
   static const images = LucideIcons.images;
   static const camera = LucideIcons.camera;

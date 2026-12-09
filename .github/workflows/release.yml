@@ -215,10 +215,13 @@ jobs:
           SUPERXD_AMAP_WEB_KEY: ${{ secrets.AMAP_WEB_KEY }}
           SUPERXD_AMAP_WEB_SECRET: ${{ secrets.AMAP_WEB_SECRET }}
           SUPERXD_SVPARSE_KEY: ${{ secrets.SVPARSE_KEY }}
+          SUPERXD_PANACHE_URL: ${{ secrets.PANACHE_URL }}
+          SUPERXD_PANACHE_TOKEN: ${{ secrets.PANACHE_TOKEN }}
         run: |
           bash tool/ci_native_retry.sh flutter build apk --release --flavor alpha --split-per-abi --obfuscate --split-debug-info=build/release_symbols \
             --dart-define=SUPERXD_RELAY="$SUPERXD_RELAY" --dart-define=SUPERXD_AMAP_WEB_KEY="$SUPERXD_AMAP_WEB_KEY" \
-            --dart-define=SUPERXD_AMAP_WEB_SECRET="$SUPERXD_AMAP_WEB_SECRET" --dart-define=SUPERXD_SVPARSE_KEY="$SUPERXD_SVPARSE_KEY"
+            --dart-define=SUPERXD_AMAP_WEB_SECRET="$SUPERXD_AMAP_WEB_SECRET" --dart-define=SUPERXD_SVPARSE_KEY="$SUPERXD_SVPARSE_KEY" \
+            --dart-define=SUPERXD_PANACHE_URL="$SUPERXD_PANACHE_URL" --dart-define=SUPERXD_PANACHE_TOKEN="$SUPERXD_PANACHE_TOKEN"
       - name: 删除签名配置
         if: always()
         run: rm -rf "$RUNNER_TEMP/signing"
@@ -303,9 +306,12 @@ jobs:
           SUPERXD_AMAP_WEB_KEY: ${{ secrets.AMAP_WEB_KEY }}
           SUPERXD_AMAP_WEB_SECRET: ${{ secrets.AMAP_WEB_SECRET }}
           SUPERXD_SVPARSE_KEY: ${{ secrets.SVPARSE_KEY }}
+          SUPERXD_PANACHE_URL: ${{ secrets.PANACHE_URL }}
+          SUPERXD_PANACHE_TOKEN: ${{ secrets.PANACHE_TOKEN }}
         run: |
           bash tool/ci_native_retry.sh flutter build ios --release --no-codesign --flavor alpha --obfuscate --split-debug-info=build/ios_release_symbols --dart-define=SUPERXD_RELAY="$SUPERXD_RELAY" \
-            --dart-define=SUPERXD_AMAP_WEB_KEY="$SUPERXD_AMAP_WEB_KEY" --dart-define=SUPERXD_AMAP_WEB_SECRET="$SUPERXD_AMAP_WEB_SECRET" --dart-define=SUPERXD_SVPARSE_KEY="$SUPERXD_SVPARSE_KEY"
+            --dart-define=SUPERXD_AMAP_WEB_KEY="$SUPERXD_AMAP_WEB_KEY" --dart-define=SUPERXD_AMAP_WEB_SECRET="$SUPERXD_AMAP_WEB_SECRET" --dart-define=SUPERXD_SVPARSE_KEY="$SUPERXD_SVPARSE_KEY" \
+            --dart-define=SUPERXD_PANACHE_URL="$SUPERXD_PANACHE_URL" --dart-define=SUPERXD_PANACHE_TOKEN="$SUPERXD_PANACHE_TOKEN"
       - name: 核对与打包
         run: |
           set -euo pipefail

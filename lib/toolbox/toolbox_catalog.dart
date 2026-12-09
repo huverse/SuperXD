@@ -13,6 +13,8 @@ import 'package:superxd/toolbox/life/pangguai/pangguai_page.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_service.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_page.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_service.dart';
+import 'package:superxd/toolbox/panache/panache_page.dart';
+import 'package:superxd/toolbox/panache/panache_service.dart';
 import 'package:superxd/toolbox/short_video/short_video_page.dart';
 import 'package:superxd/toolbox/short_video/short_video_service.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
@@ -108,5 +110,15 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
         flag: pangguaiFlag,
       ),
     ],
+  ),
+  // 手写文档（Panache，人工决策见 domain/feature_flags.dart 与 toolbox/panache/panache_service.dart；默认关，先点名给开发者实测）。
+  ToolboxModule(
+    id: PanacheService.serviceId,
+    name: '手写文档',
+    icon: CampusIcons.handwriting,
+    builder: (context) => PanachePage(runtime: runtime),
+    openService: PanacheService.open,
+    clearedData: '自定义服务配置、令牌、草稿、参数预设与授权同意（再用要重新同意）',
+    flag: panacheFlag,
   ),
 ];

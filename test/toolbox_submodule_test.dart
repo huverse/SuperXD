@@ -129,6 +129,10 @@ void main() {
       final life = roots.singleWhere((module) => module.id == 'life');
       expect((life.name, life.flag, life.builder), ('生活', null, null));
       expect(toolboxVisible(life), isTrue);
+      final panache = roots.singleWhere((module) => module.id == 'panache');
+      expect((panache.name, panache.flag, toolboxVisible(panache)), ('手写文档', panacheFlag, false));
+      expect(toolboxVisible(panache, features: _Gate({panacheFlag.id})), isTrue);
+      expect(featureFlags.map((flag) => flag.id), contains(panacheFlag.id));
       expect(featureFlags.map((flag) => flag.id), isNot(anyOf(contains('toolbox.cinema'), contains('toolbox.life'), contains('toolbox.life.zhuli'))));
     });
 
