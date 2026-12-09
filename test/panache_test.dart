@@ -9,12 +9,12 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 import 'package:superxd/theme/campus_theme.dart';
-import 'package:superxd/toolbox/panache/panache_client.dart';
-import 'package:superxd/toolbox/panache/panache_models.dart';
-import 'package:superxd/toolbox/panache/panache_page.dart';
-import 'package:superxd/toolbox/panache/panache_service.dart';
-import 'package:superxd/toolbox/panache/panache_store.dart';
-import 'package:superxd/toolbox/panache/panache_vault.dart';
+import 'package:superxd/toolbox/lab/panache/panache_client.dart';
+import 'package:superxd/toolbox/lab/panache/panache_models.dart';
+import 'package:superxd/toolbox/lab/panache/panache_page.dart';
+import 'package:superxd/toolbox/lab/panache/panache_service.dart';
+import 'package:superxd/toolbox/lab/panache/panache_store.dart';
+import 'package:superxd/toolbox/lab/panache/panache_vault.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
@@ -80,6 +80,7 @@ class _FakePublisher implements ToolboxFilePublisher {
 void main() {
   group('Panache 地址校验与参数序列化', () {
     test('parsePanacheOrigin 只认公网 HTTPS 与本机回环，拒绝内网、明文公网、凭据与路径', () {
+      expect(PanacheService.serviceId, 'lab.panache');
       expect(parsePanacheOrigin('https://203.0.113.10:8443/').toString(), 'https://203.0.113.10:8443');
       expect(parsePanacheOrigin('https://write.example.com').toString(), 'https://write.example.com');
       expect(parsePanacheOrigin('http://127.0.0.1:5006').toString(), 'http://127.0.0.1:5006');

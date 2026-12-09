@@ -8,8 +8,8 @@ import 'package:uuid/uuid.dart';
 
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
-import 'package:superxd/toolbox/panache/panache_models.dart';
-import 'package:superxd/toolbox/panache/panache_vault.dart';
+import 'package:superxd/toolbox/lab/panache/panache_models.dart';
+import 'package:superxd/toolbox/lab/panache/panache_vault.dart';
 
 // 对接 Panache 独立 Rust 服务（crates/handwriting-server）的 HTTP 客户端：
 // 所有请求一律经共用内核 CampusHttp 发出，带显式超时、响应上限、取消中断与开发者请求日志，不写凭据或正文进日志。

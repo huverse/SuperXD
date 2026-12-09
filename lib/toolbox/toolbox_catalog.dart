@@ -13,8 +13,8 @@ import 'package:superxd/toolbox/life/pangguai/pangguai_page.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_service.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_page.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_service.dart';
-import 'package:superxd/toolbox/panache/panache_page.dart';
-import 'package:superxd/toolbox/panache/panache_service.dart';
+import 'package:superxd/toolbox/lab/panache/panache_page.dart';
+import 'package:superxd/toolbox/lab/panache/panache_service.dart';
 import 'package:superxd/toolbox/short_video/short_video_page.dart';
 import 'package:superxd/toolbox/short_video/short_video_service.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
@@ -111,14 +111,24 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
       ),
     ],
   ),
-  // 手写文档（Panache，人工决策见 domain/feature_flags.dart 与 toolbox/panache/panache_service.dart；默认关，先点名给开发者实测）。
+  // 实验室（[人工决策-2026-12-09 16:42:00] 见 domain/feature_flags.dart）：专门收纳百宝箱测试性功能的子模块列表，页面由框架列出（规则见 toolbox_module.dart）；
+  // 本身不设开关，一个看得见的实验子模块都没有时自动隐藏。子模块在 lib/toolbox/lab 下，同层互不依赖，各自登记在这里的 children。
   ToolboxModule(
-    id: PanacheService.serviceId,
-    name: '手写文档',
-    icon: CampusIcons.handwriting,
-    builder: (context) => PanachePage(runtime: runtime),
-    openService: PanacheService.open,
-    clearedData: '自定义服务配置、令牌、草稿、参数预设与授权同意（再用要重新同意）',
-    flag: panacheFlag,
+    id: 'lab',
+    name: '实验室',
+    icon: CampusIcons.lab,
+    notice: '实验功能仍在打磨中，可能随时调整或下线。',
+    children: [
+      // 手写文档（Panache，人工决策见 domain/feature_flags.dart 与 toolbox/lab/panache/panache_service.dart；默认关，先点名给开发者实测）。
+      ToolboxModule(
+        id: PanacheService.serviceId,
+        name: '手写文档',
+        icon: CampusIcons.handwriting,
+        builder: (context) => PanachePage(runtime: runtime),
+        openService: PanacheService.open,
+        clearedData: '自定义服务配置、令牌、草稿、参数预设与授权同意（再用要重新同意）',
+        flag: panacheFlag,
+      ),
+    ],
   ),
 ];

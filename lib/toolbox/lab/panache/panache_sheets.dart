@@ -12,9 +12,9 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
-import 'package:superxd/toolbox/panache/panache_models.dart';
-import 'package:superxd/toolbox/panache/panache_service.dart';
-import 'package:superxd/toolbox/panache/panache_vault.dart';
+import 'package:superxd/toolbox/lab/panache/panache_models.dart';
+import 'package:superxd/toolbox/lab/panache/panache_service.dart';
+import 'package:superxd/toolbox/lab/panache/panache_vault.dart';
 
 // 弹层顶部固定标题行，下面滚动区放表单或列表，避免半模态下内容超出视口。
 Widget _sheetFrame(
@@ -71,7 +71,7 @@ Future<bool> showPanacheConsentSheet(
           const SizedBox(height: CampusGap.small),
           // 长文案：说明服务端临时产物保留期限与本机数据清理边界。
           Text(
-            '服务端仅在渲染与下载期间临时保留结果，30 分钟后自动清理；草稿、预设与自定义令牌只存在本机，随时可在百宝箱左滑「清除数据」删除并撤回同意。',
+            '服务端仅在渲染与下载期间临时保留结果，30 分钟后自动清理；草稿、预设与自定义令牌只存在本机，随时可在实验室左滑「清除数据」删除并撤回同意。',
             style: TextStyle(
               fontSize: CampusFontSize.secondary,
               color: CampusPalette.of(context).onSurfaceVariant,

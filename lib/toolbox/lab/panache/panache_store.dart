@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:superxd/domain/campus_log.dart';
-import 'package:superxd/toolbox/panache/panache_models.dart';
+import 'package:superxd/toolbox/lab/panache/panache_models.dart';
 
 class PanacheWorkspaceState {
   const PanacheWorkspaceState({

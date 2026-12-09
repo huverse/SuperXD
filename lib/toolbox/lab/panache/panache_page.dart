@@ -19,12 +19,12 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
-import 'package:superxd/toolbox/panache/panache_models.dart';
-import 'package:superxd/toolbox/panache/panache_preview_page.dart';
-import 'package:superxd/toolbox/panache/panache_service.dart';
-import 'package:superxd/toolbox/panache/panache_sheets.dart';
-import 'package:superxd/toolbox/panache/panache_store.dart';
-import 'package:superxd/toolbox/panache/panache_vault.dart';
+import 'package:superxd/toolbox/lab/panache/panache_models.dart';
+import 'package:superxd/toolbox/lab/panache/panache_preview_page.dart';
+import 'package:superxd/toolbox/lab/panache/panache_service.dart';
+import 'package:superxd/toolbox/lab/panache/panache_sheets.dart';
+import 'package:superxd/toolbox/lab/panache/panache_store.dart';
+import 'package:superxd/toolbox/lab/panache/panache_vault.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 // 百宝箱「手写文档」（Panache）原生工作台页面：

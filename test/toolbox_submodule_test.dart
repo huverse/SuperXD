@@ -121,7 +121,7 @@ void main() {
       expect(all.where((module) => module.openService != null && module.clearedData.isEmpty), isEmpty, reason: '有本机数据的都写明清除会删什么');
     });
 
-    test('电影院的找片与解析是登记的两段，解析在开关 toolbox.cinema.parse 后面；电影院与生活不经开关（11-27 删掉），生活由框架列出子模块', () {
+    test('电影院的找片与解析是登记的两段，解析在开关 toolbox.cinema.parse 后面；电影院与生活不经开关（11-27 删掉），生活与实验室由框架列出子模块', () {
       final roots = toolboxCatalog(fixture.runtime);
       final cinema = roots.singleWhere((module) => module.id == CinemaService.serviceId);
       expect((cinema.flag, toolboxVisible(cinema)), (null, true));
@@ -129,11 +129,20 @@ void main() {
       final life = roots.singleWhere((module) => module.id == 'life');
       expect((life.name, life.flag, life.builder), ('生活', null, null));
       expect(toolboxVisible(life), isTrue);
-      final panache = roots.singleWhere((module) => module.id == 'panache');
-      expect((panache.name, panache.flag, toolboxVisible(panache)), ('手写文档', panacheFlag, false));
-      expect(toolboxVisible(panache, features: _Gate({panacheFlag.id})), isTrue);
+      final lab = roots.singleWhere((module) => module.id == 'lab');
+      expect((lab.name, lab.flag, lab.builder, lab.notice != null), ('实验室', null, null, true));
+      // 实验室本身不挂开关，但唯一实验子模块默认关，所以普通用户看不到实验室。
+      expect(toolboxVisible(lab), isFalse);
+      final panache = lab.children.singleWhere((module) => module.id == 'lab.panache');
+      expect((panache.name, panache.flag, toolboxPath(panache), toolboxVisible(panache)), ('手写文档', panacheFlag, '/toolbox/lab/panache', false));
+      final panacheOn = _Gate({panacheFlag.id});
+      expect((toolboxVisible(lab, features: panacheOn), toolboxVisible(panache, features: panacheOn)), (true, true));
+      expect(toolboxRedirect(roots, '/toolbox/lab'), '/toolbox');
+      expect(toolboxRedirect(roots, '/toolbox/lab/panache'), '/toolbox');
+      expect(toolboxRedirect(roots, '/toolbox/lab', features: panacheOn), isNull);
+      expect(toolboxRedirect(roots, '/toolbox/lab/panache', features: panacheOn), isNull);
       expect(featureFlags.map((flag) => flag.id), contains(panacheFlag.id));
-      expect(featureFlags.map((flag) => flag.id), isNot(anyOf(contains('toolbox.cinema'), contains('toolbox.life'), contains('toolbox.life.zhuli'))));
+      expect(featureFlags.map((flag) => flag.id), isNot(anyOf(contains('toolbox.cinema'), contains('toolbox.life'), contains('toolbox.life.zhuli'), contains('toolbox.lab'))));
     });
 
     test('路径按 id 的点分层；有自己路由的只有顶层工具与框架列出的子模块；清除数据的内容按子模块写', () {
@@ -236,6 +245,17 @@ void main() {
       expect(find.textContaining('电费的电表与账号；水费的水表'), findsOneWidget);
       await tester.tap(find.text('取消'));
       await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('实验室页面显示顶部实验提示与开启的测试子模块', (tester) async {
+      final runtime = ToolboxRuntime.testing(catalog: toolboxCatalog, store: fixture.store, downloads: fixture.manager);
+      final lab = runtime.module('lab')!;
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ToolboxPage(runtime: runtime, parent: lab, features: _Gate({panacheFlag.id}))));
+      await tester.pumpAndSettle();
+      expect(find.text('实验室'), findsOneWidget);
+      expect(find.text(lab.notice!), findsOneWidget);
+      expect(find.text('手写文档'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
   });

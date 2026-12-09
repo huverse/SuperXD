@@ -7,10 +7,10 @@ import 'package:path_provider/path_provider.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/toolbox/download/channel_file_publisher.dart';
-import 'package:superxd/toolbox/panache/panache_client.dart';
-import 'package:superxd/toolbox/panache/panache_models.dart';
-import 'package:superxd/toolbox/panache/panache_store.dart';
-import 'package:superxd/toolbox/panache/panache_vault.dart';
+import 'package:superxd/toolbox/lab/panache/panache_client.dart';
+import 'package:superxd/toolbox/lab/panache/panache_models.dart';
+import 'package:superxd/toolbox/lab/panache/panache_store.dart';
+import 'package:superxd/toolbox/lab/panache/panache_vault.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 
@@ -31,7 +31,7 @@ class PanacheService implements ToolboxService {
        _defaultEndpoint = defaultEndpoint ?? buildDefaultPanacheEndpoint(),
        _cacheDirectory = cacheDirectory ?? getTemporaryDirectory;
 
-  static const serviceId = 'panache';
+  static const serviceId = 'lab.panache';
   static const consentVersion = 'panache-1';
 
   final PanacheVault vault;

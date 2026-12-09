@@ -31,6 +31,8 @@ const _siblingFamilies = {
   'toolbox': {'download'},
   // 生活下面的各个子模块（住理生活……）同样互不依赖（子模块框架见 lib/toolbox/toolbox_module.dart）。
   'toolbox/life': <String>{},
+  // 实验室下面的各个测试性子模块（手写文档……）同样互不依赖，避免实验功能之间耦合。
+  'toolbox/lab': <String>{},
   'playground/puzzle': <String>{},
 };
 

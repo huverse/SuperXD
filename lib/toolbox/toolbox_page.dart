@@ -11,6 +11,7 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
@@ -159,6 +160,14 @@ class _ToolboxPageState extends State<ToolboxPage> {
             builder: (context, _) => SlidableAutoCloseBehavior(child: ListView(
               padding: campusScrollPadding(context, const EdgeInsets.all(16)),
               children: [
+                if (widget.parent?.notice case final notice?)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(CampusGap.tight, 0, CampusGap.tight, CampusGap.medium),
+                    child: Text(
+                      notice,
+                      style: TextStyle(fontSize: CampusFontSize.secondary, color: CampusPalette.of(context).onSurfaceVariant),
+                    ),
+                  ),
                 if (_error != null)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 16),
