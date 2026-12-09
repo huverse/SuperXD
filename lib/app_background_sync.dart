@@ -3,7 +3,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:ui';
 
-import 'package:flutter/widgets.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
@@ -143,7 +143,7 @@ Future<void> _runHeadless(DateTime deadline) async {
     exports: Directory(path.join((await getTemporaryDirectory()).path, 'diagnostics_export')),
     publish: publishDiagnosticArchive,
   );
-  campusLog = logs.tee(debugPrint);
+  campusLog = logs.tee(debugPrint, scrubConsole: kReleaseMode);
   final claim = HeadlessClaim();
   try {
     // 记住了账号的，会话过期时照常用存着的密码重新登录一次再重放（用户 11-09 允许后台自动重登，隐私政策第二节写明）。

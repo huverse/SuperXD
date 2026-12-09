@@ -110,6 +110,12 @@ class HttpRelayTransport implements RelayTransport {
     } on SocketException catch (error, stack) {
       if (!background) _log(route, RelayCode.network, error, stack);
       throw const RelayException(RelayCode.network);
+    } on TlsException catch (error, stack) {
+      if (!background) _log(route, RelayCode.network, error, stack);
+      throw const RelayException(RelayCode.network);
+    } on IOException catch (error, stack) {
+      if (!background) _log(route, RelayCode.network, error, stack);
+      throw const RelayException(RelayCode.network);
     } on http.ClientException catch (error, stack) {
       if (!background) _log(route, RelayCode.network, error, stack);
       throw const RelayException(RelayCode.network);

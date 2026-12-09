@@ -877,10 +877,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
   }
 }
 
-// 播放器报错的原话进日志前去掉网址（11-21 模拟器上看到 mpv 的原话里有本机代理的口令与上游的完整地址，签名地址会原样进日志）：
-// 网址一律换成「<地址>」，主机名留着（解析不了域名时有用），截到 120 字。
+// 播放器报错的原话进日志前去掉网址与 IP（11-21 模拟器上看到 mpv 的原话里有本机代理的口令与上游的完整地址，签名地址会原样进日志）：
+// 网址与 IP 一律换成「<地址>」，主机名留着（解析不了域名时有用），截到 120 字。
 String cinemaLogSafe(String message) {
-  final text = message.replaceAll(RegExp(r'[a-z][a-z0-9+.-]*://\S+', caseSensitive: false), '<地址>');
+  final text = message
+      .replaceAll(RegExp(r'[a-z][a-z0-9+.-]*://\S+', caseSensitive: false), '<地址>')
+      .replaceAll(
+        RegExp(r'(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?::\d{1,5})?(?![\d.])'),
+        '<地址>',
+      )
+      .replaceAll(RegExp(r'\[[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:]*\](?::\d{1,5})?'), '<地址>');
   return text.length > 120 ? text.substring(0, 120) : text;
 }
 

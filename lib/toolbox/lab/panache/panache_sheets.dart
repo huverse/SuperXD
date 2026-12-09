@@ -176,14 +176,11 @@ class _PanacheServerSheetState extends State<_PanacheServerSheet> {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final hasCustom = widget.initial != null;
-    final statusParts = <String>[
-      hasCustom
-          ? '当前：自定义服务'
-          : widget.service.hasDefaultEndpoint
-          ? '当前：内置默认服务'
-          : '当前：未配置',
-      if (!hasCustom && widget.service.defaultHost != null) widget.service.defaultHost!,
-    ];
+    final statusText = hasCustom
+        ? '当前：自定义服务'
+        : widget.service.hasDefaultEndpoint
+        ? '当前：内置默认服务'
+        : '当前：未配置';
     return _sheetFrame(
       context,
       title: '服务设置',
@@ -191,8 +188,8 @@ class _PanacheServerSheetState extends State<_PanacheServerSheet> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          DotSeparatedText(
-            statusParts.join(' · '),
+          Text(
+            statusText,
             style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.onSurfaceVariant),
           ),
           SizedBox(height: campusFieldGap(context)),
@@ -449,6 +446,28 @@ class _PanacheStyleSheetState extends State<_PanacheStyleSheet> {
                 ),
             ],
           ),
+          const SizedBox(height: CampusGap.medium),
+          Text('英文手写字体', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: CampusGap.small),
+          Wrap(
+            spacing: CampusGap.small,
+            runSpacing: CampusGap.small,
+            children: [
+              for (final latin in PanacheLatinFont.values)
+                CampusGlassChip(
+                  label: latin.label,
+                  selected: _settings.latinFont == latin,
+                  onSelected: (_) => _update(_settings.copyWith(latinFont: latin)),
+                ),
+            ],
+          ),
+          if (_settings.latinFont != PanacheLatinFont.none)
+            CampusSwitchTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('数字跟随英文字体'),
+              value: _settings.latinDigits,
+              onChanged: (v) => _update(_settings.copyWith(latinDigits: v)),
+            ),
           const SizedBox(height: CampusGap.large),
           if (_settings.paper != PanachePaperPreset.photo) ...[
             Text('纸张尺寸', style: Theme.of(context).textTheme.titleMedium),
@@ -539,6 +558,32 @@ class _PanacheStyleSheetState extends State<_PanacheStyleSheet> {
             onChanged: (v) => _update(_settings.copyWith(inkOpacity: v.round())),
           ),
           _sliderRow(
+            title: '笔画粗细',
+            valueText: _settings.inkThickness == 0
+                ? '默认'
+                : '${_settings.inkThickness > 0 ? '+' : ''}${_settings.inkThickness.toStringAsFixed(1)}',
+            value: _settings.inkThickness,
+            min: -2,
+            max: 2,
+            onChanged: (v) => _update(_settings.copyWith(inkThickness: v)),
+          ),
+          _sliderRow(
+            title: '笔迹柔化',
+            valueText: _settings.inkSoftness == 0 ? '关闭' : _settings.inkSoftness.toStringAsFixed(1),
+            value: _settings.inkSoftness,
+            min: 0,
+            max: 2,
+            onChanged: (v) => _update(_settings.copyWith(inkSoftness: v)),
+          ),
+          _sliderRow(
+            title: '成品轻柔焦',
+            valueText: _settings.exportBlurPx == 0 ? '关闭' : '${_settings.exportBlurPx.toStringAsFixed(1)} px',
+            value: _settings.exportBlurPx,
+            min: 0,
+            max: 2,
+            onChanged: (v) => _update(_settings.copyWith(exportBlurPx: v)),
+          ),
+          _sliderRow(
             title: '手写自然度',
             valueText: '${(_settings.naturalness * 100).round()}%',
             value: _settings.naturalness,
@@ -547,6 +592,12 @@ class _PanacheStyleSheetState extends State<_PanacheStyleSheet> {
             onChanged: (v) => _update(_settings.copyWith(naturalness: v)),
           ),
           const SizedBox(height: CampusGap.small),
+          CampusSwitchTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('自动整理 Markdown 与公式'),
+            value: _settings.autoFormat,
+            onChanged: (v) => _update(_settings.copyWith(autoFormat: v)),
+          ),
           CampusSwitchTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('自然涂改痕迹'),
@@ -565,6 +616,19 @@ class _PanacheStyleSheetState extends State<_PanacheStyleSheet> {
             value: _settings.englishSpacing,
             onChanged: (v) => _update(_settings.copyWith(englishSpacing: v)),
           ),
+          CampusSwitchTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('等宽字符排版'),
+            value: _settings.monospaced,
+            onChanged: (v) => _update(_settings.copyWith(monospaced: v)),
+          ),
+          if (_settings.paper == PanachePaperPreset.grid)
+            CampusSwitchTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('方格逐字对齐'),
+              value: _settings.gridLayout,
+              onChanged: (v) => _update(_settings.copyWith(gridLayout: v)),
+            ),
           CampusSwitchTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('作业排版风格'),

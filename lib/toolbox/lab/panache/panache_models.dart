@@ -90,6 +90,22 @@ enum PanacheMathStyle {
       values.where((item) => item.id == value).firstOrNull ?? neat;
 }
 
+enum PanacheLatinFont {
+  none('', '跟随主字体'),
+  handlee('handlee', 'Handlee'),
+  patrickHand('patrick_hand', 'Patrick Hand'),
+  indieFlower('indie_flower', 'Indie Flower'),
+  kalam('kalam', 'Kalam'),
+  shadowsIntoLight('shadows_into_light', 'Shadows');
+
+  const PanacheLatinFont(this.id, this.label);
+  final String id;
+  final String label;
+
+  static PanacheLatinFont parse(Object? value) =>
+      values.where((item) => item.id == value).firstOrNull ?? none;
+}
+
 class PanacheInkSwatch {
   const PanacheInkSwatch(this.id, this.label, this.r, this.g, this.b);
   final String id;
@@ -125,6 +141,8 @@ enum PanacheExportFormat {
 class PanacheSettings {
   const PanacheSettings({
     this.fontOption,
+    this.latinFont = PanacheLatinFont.none,
+    this.latinDigits = false,
     this.paper = PanachePaperPreset.lined,
     this.size = PanacheSizePreset.a4,
     this.fontSize = 108,
@@ -136,16 +154,24 @@ class PanacheSettings {
     this.bottomMargin = 140,
     this.inkId = 'carbon',
     this.inkOpacity = 96,
+    this.inkThickness = 0,
+    this.inkSoftness = 0,
+    this.exportBlurPx = 0,
     this.naturalness = 0.5,
     this.strikethrough = false,
     this.firstLineIndent = false,
     this.englishSpacing = true,
+    this.monospaced = false,
+    this.gridLayout = false,
     this.guidedRows = false,
+    this.autoFormat = true,
     this.layoutStyle = PanacheLayoutStyle.standard,
     this.mathStyle = PanacheMathStyle.neat,
   });
 
   final String? fontOption;
+  final PanacheLatinFont latinFont;
+  final bool latinDigits;
   final PanachePaperPreset paper;
   final PanacheSizePreset size;
   final double fontSize;
@@ -157,21 +183,32 @@ class PanacheSettings {
   final double bottomMargin;
   final String inkId;
   final int inkOpacity;
+  final double inkThickness;
+  final double inkSoftness;
+  final double exportBlurPx;
   // 0.0–1.0 一键控制位移、字号、字距、倾角与墨深随机扰动，避免在手机上堆十几个独立滑杆。
   final double naturalness;
   final bool strikethrough;
   final bool firstLineIndent;
   final bool englishSpacing;
+  final bool monospaced;
+  final bool gridLayout;
   final bool guidedRows;
+  final bool autoFormat;
   final PanacheLayoutStyle layoutStyle;
   final PanacheMathStyle mathStyle;
 
   PanacheInkSwatch get ink =>
       panacheInkSwatches.where((item) => item.id == inkId).firstOrNull ?? panacheInkSwatches.first;
 
+  static double _stepTenth(double value, double min, double max) =>
+      ((value.clamp(min, max) * 10).round()) / 10.0;
+
   PanacheSettings copyWith({
     String? fontOption,
     bool clearFontOption = false,
+    PanacheLatinFont? latinFont,
+    bool? latinDigits,
     PanachePaperPreset? paper,
     PanacheSizePreset? size,
     double? fontSize,
@@ -183,15 +220,23 @@ class PanacheSettings {
     double? bottomMargin,
     String? inkId,
     int? inkOpacity,
+    double? inkThickness,
+    double? inkSoftness,
+    double? exportBlurPx,
     double? naturalness,
     bool? strikethrough,
     bool? firstLineIndent,
     bool? englishSpacing,
+    bool? monospaced,
+    bool? gridLayout,
     bool? guidedRows,
+    bool? autoFormat,
     PanacheLayoutStyle? layoutStyle,
     PanacheMathStyle? mathStyle,
   }) => PanacheSettings(
     fontOption: clearFontOption ? null : (fontOption ?? this.fontOption),
+    latinFont: latinFont ?? this.latinFont,
+    latinDigits: latinDigits ?? this.latinDigits,
     paper: paper ?? this.paper,
     size: size ?? this.size,
     fontSize: (fontSize ?? this.fontSize).clamp(24, 200),
@@ -203,11 +248,17 @@ class PanacheSettings {
     bottomMargin: (bottomMargin ?? this.bottomMargin).clamp(0, 800),
     inkId: inkId ?? this.inkId,
     inkOpacity: (inkOpacity ?? this.inkOpacity).clamp(20, 100),
+    inkThickness: _stepTenth(inkThickness ?? this.inkThickness, -2, 2),
+    inkSoftness: _stepTenth(inkSoftness ?? this.inkSoftness, 0, 2),
+    exportBlurPx: _stepTenth(exportBlurPx ?? this.exportBlurPx, 0, 2),
     naturalness: (naturalness ?? this.naturalness).clamp(0, 1),
     strikethrough: strikethrough ?? this.strikethrough,
     firstLineIndent: firstLineIndent ?? this.firstLineIndent,
     englishSpacing: englishSpacing ?? this.englishSpacing,
+    monospaced: monospaced ?? this.monospaced,
+    gridLayout: gridLayout ?? this.gridLayout,
     guidedRows: guidedRows ?? this.guidedRows,
+    autoFormat: autoFormat ?? this.autoFormat,
     layoutStyle: layoutStyle ?? this.layoutStyle,
     mathStyle: mathStyle ?? this.mathStyle,
   );
@@ -225,6 +276,9 @@ class PanacheSettings {
     final level = naturalness.clamp(0.0, 1.0);
     final effectiveFont = fontOption ?? fallbackFont;
     final safeLineSpacing = lineSpacing < fontSize + 8 ? fontSize + 8 : lineSpacing;
+    final safeThickness = _stepTenth(inkThickness, -2, 2);
+    final safeSoftness = _stepTenth(inkSoftness, 0, 2);
+    final safeBlur = _stepTenth(exportBlurPx, 0, 2);
     final fields = <String, String>{
       'text': text,
       'font_size': fontSize.round().toString(),
@@ -244,16 +298,27 @@ class PanacheSettings {
       'strikethrough_probability': strikethrough ? '0.005' : '0',
       'fill': ink.formFill,
       'ink_opacity': inkOpacity.toString(),
+      'ink_thickness': safeThickness.toStringAsFixed(1),
+      'ink_softness': safeSoftness.toStringAsFixed(1),
       'layout_style': layoutStyle.id,
       'math_writing_style': mathStyle.id,
       'first_line_indent': firstLineIndent.toString(),
       'enableEnglishSpacing': englishSpacing.toString(),
+      'monospaced': monospaced.toString(),
+      'grid_layout': (paper == PanachePaperPreset.grid && gridLayout).toString(),
       'preview': preview.toString(),
       'full_preview': fullPreview.toString(),
       'pdf_save': pdfSave.toString(),
     };
     if (effectiveFont != null && effectiveFont.isNotEmpty) {
       fields['font_option'] = effectiveFont;
+    }
+    if (latinFont != PanacheLatinFont.none) {
+      fields['latin_font_option'] = latinFont.id;
+      fields['digit_font'] = latinDigits ? 'latin' : 'primary';
+    }
+    if (safeBlur > 0) {
+      fields['export_blur_px'] = safeBlur.toStringAsFixed(1);
     }
     if (previewPage != null && preview && fullPreview && !pdfSave) {
       fields['preview_page'] = previewPage.toString();
@@ -282,6 +347,8 @@ class PanacheSettings {
 
   Map<String, Object?> toJson() => {
     'fontOption': fontOption,
+    'latinFont': latinFont.id,
+    'latinDigits': latinDigits,
     'paper': paper.id,
     'size': size.id,
     'fontSize': fontSize,
@@ -293,11 +360,17 @@ class PanacheSettings {
     'bottomMargin': bottomMargin,
     'inkId': inkId,
     'inkOpacity': inkOpacity,
+    'inkThickness': inkThickness,
+    'inkSoftness': inkSoftness,
+    'exportBlurPx': exportBlurPx,
     'naturalness': naturalness,
     'strikethrough': strikethrough,
     'firstLineIndent': firstLineIndent,
     'englishSpacing': englishSpacing,
+    'monospaced': monospaced,
+    'gridLayout': gridLayout,
     'guidedRows': guidedRows,
+    'autoFormat': autoFormat,
     'layoutStyle': layoutStyle.id,
     'mathStyle': mathStyle.id,
   };
@@ -310,6 +383,8 @@ class PanacheSettings {
       fontOption: raw['fontOption'] is String && (raw['fontOption'] as String).isNotEmpty
           ? raw['fontOption'] as String
           : null,
+      latinFont: PanacheLatinFont.parse(raw['latinFont']),
+      latinDigits: boolOr('latinDigits', false),
       paper: PanachePaperPreset.parse(raw['paper']),
       size: PanacheSizePreset.parse(raw['size']),
       fontSize: numOr('fontSize', 108),
@@ -321,11 +396,17 @@ class PanacheSettings {
       bottomMargin: numOr('bottomMargin', 140),
       inkId: raw['inkId'] is String ? raw['inkId'] as String : 'carbon',
       inkOpacity: (raw['inkOpacity'] as num?)?.round() ?? 96,
+      inkThickness: numOr('inkThickness', 0),
+      inkSoftness: numOr('inkSoftness', 0),
+      exportBlurPx: numOr('exportBlurPx', 0),
       naturalness: numOr('naturalness', 0.5),
       strikethrough: boolOr('strikethrough', false),
       firstLineIndent: boolOr('firstLineIndent', false),
       englishSpacing: boolOr('englishSpacing', true),
+      monospaced: boolOr('monospaced', false),
+      gridLayout: boolOr('gridLayout', false),
       guidedRows: boolOr('guidedRows', false),
+      autoFormat: boolOr('autoFormat', true),
       layoutStyle: PanacheLayoutStyle.parse(raw['layoutStyle']),
       mathStyle: PanacheMathStyle.parse(raw['mathStyle']),
     );

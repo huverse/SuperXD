@@ -105,6 +105,7 @@ class CinemaHttp {
         headers: {...cinemaHeaders(userAgent, referer), ...cinemaApiHeaders, ...request.headers},
         body: request.body,
         cancel: cancel,
+        logUri: forward == null ? null : Uri(path: '/forward'),
       );
     } on TimeoutException catch (error) {
       throw CinemaHttpException('超时', kind: CinemaHttpErrorKind.timeout, stage: error is CampusHttpTimeout ? error.stage : null);
