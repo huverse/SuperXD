@@ -8,7 +8,7 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
-import 'package:superxd/toolbox/panache/panache_models.dart';
+import 'package:superxd/toolbox/lab/panache/panache_models.dart';
 
 // 全屏手写页缩放预览页：双指放大查看字迹细节，支持翻页与直接触发 PNG/PDF/ZIP 导出。
 class PanachePreviewPage extends StatefulWidget {

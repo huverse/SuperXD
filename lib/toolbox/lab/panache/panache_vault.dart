@@ -5,7 +5,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
-import 'package:superxd/toolbox/panache/panache_models.dart';
+import 'package:superxd/toolbox/lab/panache/panache_models.dart';
 
 // 默认的开发者自建 Panache 服务地址与令牌只在构建期经 --dart-define 注入（发版流水线取 release 环境机密），
 // 不进公开仓库；未注入的开源自编译包可在模块「服务设置」里填入自己的 Panache 地址与令牌使用。

@@ -251,4 +251,6 @@ const _quickAliases = {
   'express': ['取件', '驿站', '拼多多'],
   'cinema': ['电影', '看片', '影视'],
   'life.zhuli': ['洗澡', '洗浴', '热水', '水控', '充值'],
+  'lab': ['实验', '测试'],
+  'lab.panache': ['手写', 'Panache', '作业', '纸张'],
 };

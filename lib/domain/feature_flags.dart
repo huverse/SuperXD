@@ -38,10 +38,13 @@ const cinemaParseFlag = FeatureFlag('toolbox.cinema.parse', fallback: false);
 // [人工决策-2026-11-30 18:08:40] 用户要求「胖乖生活全量解禁放开，然后发版」：私有灰度配置改为 100%，取代上一条分批放量；保留开关作为远程收回入口。
 const pangguaiFlag = FeatureFlag('toolbox.life.pangguai', fallback: false);
 
-// [人工决策-2026-12-08 23:24:52] 百宝箱新增顶层灰度工具「手写文档」（对接自建 Panache 开源手写渲染服务）：
+// [人工决策-2026-12-08 23:24:52] 百宝箱新增灰度工具「手写文档」（对接自建 Panache 开源手写渲染服务）：
 // 用户三项均选推荐——① 原生 SuperXD 界面调用 Panache HTTP API（不内嵌 WebView、不复制 AGPL 代码）；
 // ② 默认服务地址与令牌在构建期经 --dart-define 注入（SUPERXD_PANACHE_URL / SUPERXD_PANACHE_TOKEN，不进公开仓库），模块设置允许用户自填服务器覆盖；
-// ③ 登记默认关闭的灰度开关 toolbox.panache，合并后先在中转给开发者账号点名实测，再决定放量。
-const panacheFlag = FeatureFlag('toolbox.panache', fallback: false);
+// ③ 登记默认关闭的灰度开关，合并后先在中转给开发者账号点名实测，再决定放量。
+// [人工决策-2026-12-09 16:42:00] 百宝箱新增「实验室」（id lab）父模块专门收纳测试性功能，并将「手写文档」迁入其子模块（lab.panache，路由 /toolbox/lab/panache）：
+// 照「生活」父模块最佳实践，实验室本身不挂独立开关（由框架 toolboxVisible 自动判定：至少有一个可见实验子模块才显示，普通用户完全不可见），
+// 实验子模块各自登记默认关闭的开关（手写文档由未发布的 toolbox.panache 统一为 toolbox.lab.panache，与子模块 id 及 toolboxUnlockId 口径一致）。
+const panacheFlag = FeatureFlag('toolbox.lab.panache', fallback: false);
 
 const featureFlags = <FeatureFlag>[cinemaParseFlag, pangguaiFlag, panacheFlag];

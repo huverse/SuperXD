@@ -49,6 +49,7 @@ class ToolboxModule {
     this.openShared,
     this.shortcuts = const [],
     this.flag,
+    this.notice,
     this.children = const [],
   });
   final String id;
@@ -67,6 +68,8 @@ class ToolboxModule {
   final List<ToolboxShortcut> shortcuts;
   // 灰度中的工具：登记了开关的只在开关开着时显示入口、能进路由（domain/feature_flags.dart 登记，规则见 toolbox_page.dart 的 toolboxVisible）。
   final FeatureFlag? flag;
+  // 由框架列出子模块的父模块（如「实验室」）可选在列表顶部显示的一句简短提示；普通工具与无提示的父模块留空。
+  final String? notice;
   final List<ToolboxModule> children;
 }
 

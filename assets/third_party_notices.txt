@@ -130,7 +130,7 @@ ChaoxingSignFaker（https://github.com/aquamarine5/ChaoxingSignFaker，最初参
 
 Panache（https://github.com/SXP-Simon/Panache，对照服务端版本 v1.25.0，提交 222e873b9a24e267aece1f2d83e4efea89b7bd38）
 许可：GNU Affero General Public License v3.0（AGPL-3.0-only）
-用途：百宝箱「手写文档」（lib/toolbox/panache）仅作为独立 HTTP 客户端，按 Panache 独立 Rust 服务公开的 HTTP 接口与表单字段语义连接开发者自建或用户自行配置的 Panache 服务端进行文档提取、纸张横线识别与手写渲染。本应用未复制任何 Panache 源码或字体资产；Panache 服务端本身按其 AGPL-3.0-only 许可独立部署与运行。
+用途：百宝箱「实验室 › 手写文档」（lib/toolbox/lab/panache）仅作为独立 HTTP 客户端，按 Panache 独立 Rust 服务公开的 HTTP 接口与表单字段语义连接开发者自建或用户自行配置的 Panache 服务端进行文档提取、纸张横线识别与手写渲染。本应用未复制任何 Panache 源码或字体资产；Panache 服务端本身按其 AGPL-3.0-only 许可独立部署与运行。
 
 
 四、经授权改编
