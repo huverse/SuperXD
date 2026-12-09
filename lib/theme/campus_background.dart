@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/wallpaper_tone.dart';
 
 // 自定义壁纸：静态图替代云雾（云雾仍是默认），按色调网格逐格淡化，直接压在背景上的文字和状态栏图标照旧可读。
@@ -192,6 +193,10 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
 
   void _advance() => _controller.value = (_controller.value + campusDecorStep.inMicroseconds / _controller.duration!.inMicroseconds) % 1;
 
+  void _onShaderReady() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void initState() {
     super.initState();
@@ -200,6 +205,7 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
     widget.overlays?.addListener(_updatePlayback);
     campusInteractionActive.addListener(_updatePlayback);
     campusDecorPaused.addListener(_updatePlayback);
+    CampusAtmosphereShaders.ready.addListener(_onShaderReady);
   }
 
   @override
@@ -220,6 +226,7 @@ class _CampusAtmosphereState extends State<CampusAtmosphere>
     widget.overlays?.removeListener(_updatePlayback);
     campusInteractionActive.removeListener(_updatePlayback);
     campusDecorPaused.removeListener(_updatePlayback);
+    CampusAtmosphereShaders.ready.removeListener(_onShaderReady);
     _idleTimer?.cancel();
     _scrollTimer?.cancel();
     _resumeTimer?.cancel();
@@ -445,6 +452,45 @@ class _VeilPainter extends CustomPainter {
   bool shouldRepaint(_VeilPainter oldDelegate) => oldDelegate.tone != tone || oldDelegate.floor != floor || oldDelegate.fade != fade || oldDelegate.color != color;
 }
 
+// 云雾单遍与上屏着色器缓存（加载一次，全应用共用；由 initializeCampusGlass 在启动阶段预加载，加载前自动退回 Canvas 渐变）：
+// Flutter Impeller 的 SSBO 渐变着色器对每层叠加 kDitherRate=1/64 的 8×8 Bayer 矩阵且在预乘后直接加到 RGB，
+// 10 层叠加并经 480px 离屏贴图放大后在 iOS 深色 OLED 上呈现明显网格与竖条纹；单遍 highp float 着色器从根源绕开该缺陷，
+// 同时将离屏贴图从 10 遍叠绘降为 1 遍。iOS 物理机默认 10-bit BGRA10_XR 离屏贴图无需烘焙噪点，上屏时再按原生屏幕物理像素叠加 ±0.5/255 蓝噪式抖动消除 8-bit 色带。
+abstract final class CampusAtmosphereShaders {
+  static const fogAsset = 'shaders/campus_fog.frag';
+  static const blitAsset = 'shaders/campus_fog_blit.frag';
+  static ui.FragmentProgram? _fogProgram;
+  static ui.FragmentProgram? _blitProgram;
+  static Future<void>? _loading;
+  static final ready = ValueNotifier(false);
+
+  static ui.FragmentProgram? get fogProgram => _fogProgram;
+  static ui.FragmentProgram? get blitProgram => _blitProgram;
+
+  static Future<void> warmUp() => _loading ??= Future.wait<void>([
+    ui.FragmentProgram.fromAsset(fogAsset).then<void>(
+      (program) => _fogProgram = program,
+      onError: (Object error, StackTrace stack) =>
+          campusLog('[Atmosphere] action=loadShader asset=$fogAsset errorType=${error.runtimeType}\n$stack'),
+    ),
+    ui.FragmentProgram.fromAsset(blitAsset).then<void>(
+      (program) => _blitProgram = program,
+      onError: (Object error, StackTrace stack) =>
+          campusLog('[Atmosphere] action=loadShader asset=$blitAsset errorType=${error.runtimeType}\n$stack'),
+    ),
+  ]).then((_) {
+    ready.value = _fogProgram != null;
+  });
+
+  @visibleForTesting
+  static void resetForTest() {
+    _fogProgram = null;
+    _blitProgram = null;
+    _loading = null;
+    ready.value = false;
+  }
+}
+
 class AtmospherePainter extends CustomPainter {
   AtmospherePainter({
     required this.progress,
@@ -452,13 +498,15 @@ class AtmospherePainter extends CustomPainter {
     required this.palette,
     this.cache,
     this.ratio = 1,
-  }) : super(repaint: progress);
+  })  : _shaderReady = CampusAtmosphereShaders.fogProgram != null,
+        super(repaint: progress);
   final Animation<double> progress;
   final bool highContrast;
   final CampusPalette palette;
-  // 给了就先画进半分辨率贴图再整屏贴上（见 AtmosphereCache）；ratio 是设备像素密度。
+  // 给了就先画进低分辨率贴图再整屏贴上（见 AtmosphereCache）；ratio 是设备像素密度。
   final AtmosphereCache? cache;
   final double ratio;
+  final bool _shaderReady;
   final _paint = Paint();
   static const _unitBounds = Rect.fromLTRB(-1, -1, 1, 1);
   static const _clouds = [
@@ -471,6 +519,9 @@ class AtmospherePainter extends CustomPainter {
     palette.fogSage,
     palette.fogChampagne,
     palette.fogPearl,
+  ];
+  late final _pearls = [
+    for (final color in _colors) Color.lerp(color, palette.surface, .34)!,
   ];
   late final _wideShaders = [
     for (final color in _colors)
@@ -503,11 +554,60 @@ class AtmospherePainter extends CustomPainter {
     );
   }
 
+  void _configureFogShader(ui.FragmentShader shader, Size logicalSize, double dither) {
+    final p0 = _pearls[0], p1 = _pearls[1], p2 = _pearls[2];
+    shader
+      ..setFloat(0, logicalSize.width)
+      ..setFloat(1, logicalSize.height)
+      ..setFloat(2, progress.value * math.pi * 2)
+      ..setFloat(3, highContrast ? 1.0 : 0.0)
+      ..setFloat(4, dither)
+      ..setFloat(5, palette.backgroundTop.r)
+      ..setFloat(6, palette.backgroundTop.g)
+      ..setFloat(7, palette.backgroundTop.b)
+      ..setFloat(8, palette.backgroundBottom.r)
+      ..setFloat(9, palette.backgroundBottom.g)
+      ..setFloat(10, palette.backgroundBottom.b)
+      ..setFloat(11, palette.surface.r)
+      ..setFloat(12, palette.surface.g)
+      ..setFloat(13, palette.surface.b)
+      ..setFloat(14, p0.r)
+      ..setFloat(15, p0.g)
+      ..setFloat(16, p0.b)
+      ..setFloat(17, p1.r)
+      ..setFloat(18, p1.g)
+      ..setFloat(19, p1.b)
+      ..setFloat(20, p2.r)
+      ..setFloat(21, p2.g)
+      ..setFloat(22, p2.b);
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     final cache = this.cache;
-    if (cache == null) return _paintFog(canvas, size);
-    cache.paint(canvas, size, ratio, (progress.value, size, palette, highContrast, ratio), _paintFog);
+    final fogProgram = CampusAtmosphereShaders.fogProgram;
+    if (cache == null) {
+      if (fogProgram != null) {
+        final shader = fogProgram.fragmentShader();
+        _configureFogShader(shader, size, 0.0);
+        canvas.drawRect(Offset.zero & size, Paint()..shader = shader);
+        shader.dispose();
+        return;
+      }
+      return _paintFog(canvas, size);
+    }
+    final useIosBlit = campusIos && CampusAtmosphereShaders.blitProgram != null;
+    cache.paint(
+      canvas,
+      size,
+      ratio,
+      (progress.value, size, palette, highContrast, ratio, fogProgram != null, useIosBlit),
+      _paintFog,
+      configureShader: fogProgram == null
+          ? null
+          : (shader, scaledSize) => _configureFogShader(shader, scaledSize, useIosBlit ? 0.0 : 1.0 / 255.0),
+      useNativeDitherBlit: useIosBlit,
+    );
   }
 
   void _paintFog(Canvas canvas, Size size) {
@@ -576,17 +676,22 @@ class AtmospherePainter extends CustomPainter {
       oldDelegate.highContrast != highContrast ||
       oldDelegate.palette != palette ||
       oldDelegate.cache != cache ||
-      oldDelegate.ratio != ratio;
+      oldDelegate.ratio != ratio ||
+      oldDelegate._shaderReady != _shaderReady;
 }
 
 // 云雾的低分辨率离屏贴图（[人工决策] 见 _CampusAtmosphereState 的 _ticking）：每一拍按一半设备像素并封顶最长边 480px 画一次，之后每帧只贴这一张图。
-// 高分屏（如 1320×2848 3.38x）原按 ratio/2 要画 660×1424 叠加 10 层整屏径向渐变（单拍光栅最高达 48ms）；云雾是大片极柔渐变，
-// 封顶 480px 后像素量降为约 1/8.8，视觉仍与直接画无肉眼差别（atmosphere_test.dart 与 fluency_round7_regression_test.dart 对照）。
+// 着色器就绪时以单遍 highp float（shaders/campus_fog.frag）渲染离屏贴图，彻底避开 Impeller 多层 SSBO 渐变叠加 1/64 8×8 Bayer 矩阵并在放大后出现明显网格的缺陷；
+// iOS 上离屏贴图为 10-bit BGRA10_XR（不烘焙噪点），上屏时经 shaders/campus_fog_blit.frag 按原生屏幕物理像素叠加 ±0.5/255 蓝噪式微抖动消除 8-bit 屏幕/截图色带。
 class AtmosphereCache {
   static const maxSide = 480.0;
   ui.Image? _image;
   Object? _key;
   double _scale = 1.0;
+  ui.FragmentProgram? _fogProgramRef;
+  ui.FragmentShader? _fogShader;
+  ui.FragmentProgram? _blitProgramRef;
+  ui.FragmentShader? _blitShader;
 
   ui.Image? get image => _image;
   double get scale => _scale;
@@ -594,24 +699,75 @@ class AtmosphereCache {
   @visibleForTesting
   ui.Image? get debugImage => _image;
 
-  void paint(Canvas canvas, Size size, double ratio, Object key, void Function(Canvas canvas, Size size) draw) {
+  ui.FragmentShader _fogShaderFor(ui.FragmentProgram program) {
+    if (!identical(_fogProgramRef, program) || _fogShader == null) {
+      _fogShader?.dispose();
+      _fogProgramRef = program;
+      _fogShader = program.fragmentShader();
+    }
+    return _fogShader!;
+  }
+
+  ui.FragmentShader _blitShaderFor(ui.FragmentProgram program) {
+    if (!identical(_blitProgramRef, program) || _blitShader == null) {
+      _blitShader?.dispose();
+      _blitProgramRef = program;
+      _blitShader = program.fragmentShader();
+    }
+    return _blitShader!;
+  }
+
+  void paint(
+    Canvas canvas,
+    Size size,
+    double ratio,
+    Object key,
+    void Function(Canvas canvas, Size size) draw, {
+    void Function(ui.FragmentShader shader, Size scaledSize)? configureShader,
+    bool useNativeDitherBlit = false,
+  }) {
     final longest = math.max(1.0, size.longestSide);
     final scale = math.min(ratio / 2, maxSide / longest);
     if (_image == null || key != _key) {
+      final pixelW = math.max(1, (size.width * scale).ceil());
+      final pixelH = math.max(1, (size.height * scale).ceil());
       final recorder = ui.PictureRecorder();
-      draw(Canvas(recorder)..scale(scale), size);
+      final fogProgram = configureShader == null ? null : CampusAtmosphereShaders.fogProgram;
+      if (fogProgram != null && configureShader != null) {
+        final shader = _fogShaderFor(fogProgram);
+        configureShader(shader, Size(size.width * scale, size.height * scale));
+        Canvas(recorder).drawRect(
+          Rect.fromLTWH(0, 0, pixelW.toDouble(), pixelH.toDouble()),
+          Paint()..shader = shader,
+        );
+      } else {
+        draw(Canvas(recorder)..scale(scale), size);
+      }
       final picture = recorder.endRecording();
       _image?.dispose();
-      _image = picture.toImageSync(math.max(1, (size.width * scale).ceil()), math.max(1, (size.height * scale).ceil()));
+      _image = picture.toImageSync(pixelW, pixelH);
       _scale = scale;
       picture.dispose();
       _key = key;
     }
     final image = _image!;
+    final dstSize = Size(image.width / scale, image.height / scale);
+    final blitProgram = useNativeDitherBlit ? CampusAtmosphereShaders.blitProgram : null;
+    if (blitProgram != null) {
+      final blit = _blitShaderFor(blitProgram);
+      blit
+        ..setFloat(0, dstSize.width)
+        ..setFloat(1, dstSize.height)
+        ..setFloat(2, ratio)
+        ..setFloat(3, 1.0 / 255.0)
+        ..setImageSampler(0, image, filterQuality: FilterQuality.low);
+      canvas.drawRect(Offset.zero & dstSize, Paint()..shader = blit);
+      return;
+    }
     canvas.drawImageRect(
       image,
       Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble()),
-      Rect.fromLTWH(0, 0, image.width / scale, image.height / scale),
+      Offset.zero & dstSize,
       Paint()..filterQuality = FilterQuality.medium,
     );
   }
@@ -619,6 +775,12 @@ class AtmosphereCache {
   void dispose() {
     _image?.dispose();
     _image = null;
+    _fogShader?.dispose();
+    _fogShader = null;
+    _fogProgramRef = null;
+    _blitShader?.dispose();
+    _blitShader = null;
+    _blitProgramRef = null;
   }
 }
 

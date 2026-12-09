@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' as liquid;
 
+import 'package:superxd/theme/campus_background.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_glass_blend.dart';
 import 'package:superxd/theme/campus_glass_material.dart';
@@ -67,13 +68,18 @@ VoidCallback holdCampusGlassMeasurement() {
 }
 
 Future<void> initializeCampusGlass() async {
-  // iOS 只画磨砂档（见 native_glass.dart），用不到着色器，不预热。
+  final fogLoad = CampusAtmosphereShaders.warmUp();
+  // iOS 只画磨砂档（见 native_glass.dart），不预热液态玻璃库，但仍预加载云雾单遍与上屏着色器以消除 Impeller 渐变抖动网格。
   if (campusIos) {
+    await fogLoad;
     campusGlassReady.value = true;
     return;
   }
   try {
-    await liquid.LiquidGlassWidgets.initialize(enablePerformanceMonitor: false);
+    await Future.wait([
+      fogLoad,
+      liquid.LiquidGlassWidgets.initialize(enablePerformanceMonitor: false),
+    ]);
     campusGlassReady.value = true;
     campusLog(
       '[CampusGlass] ready=true shaderFilter=${ui.ImageFilter.isShaderFilterSupported}',
