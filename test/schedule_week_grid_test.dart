@@ -171,6 +171,46 @@ void main() {
     expect(resolveAdaptivePeriodCount(blocks: morningOnly, bells: _bells, fixedPeriodCount: 12), 12);
   });
 
+  test('resolveAdaptiveRowHeight 兼顾 4–12 节一屏尽览与卡片比例上限，buildWeekCourseTones 同组课程不撞色', () {
+    // 标准手机可视网格高度约 588dp：4–8 节封顶 62dp 避免课程块纵向过长，10–12 节自动贴合可视区一屏看完无须上滑。
+    for (final periods in [4, 6, 8, 9, 10, 11, 12]) {
+      final rowH = resolveAdaptiveRowHeight(
+        periods: periods,
+        minRowHeight: 48,
+        maxRowHeight: 62,
+        availableHeight: 588,
+      );
+      expect(rowH, inInclusiveRange(48, 62), reason: '$periods 节行高落在舒适区间');
+      expect(rowH * periods, lessThanOrEqualTo(588), reason: '$periods 节在标准屏可一屏尽览');
+    }
+    // 6 节与 8 节不再被拉到 80–92dp 导致两节卡过高。
+    expect(resolveAdaptiveRowHeight(periods: 6, minRowHeight: 48, maxRowHeight: 62, availableHeight: 640), 62);
+    expect(resolveAdaptiveRowHeight(periods: 8, minRowHeight: 48, maxRowHeight: 62, availableHeight: 640), 62);
+    // 超矮屏不低于最小可读行高（自然回退滚动）。
+    expect(resolveAdaptiveRowHeight(periods: 12, minRowHeight: 48, maxRowHeight: 62, availableHeight: 420), 48);
+
+    // 同组 8 门不同课程在深浅模式下均分配互异底色且对比度全部 ≥ 4.5:1。
+    final distinctCourses = [
+      for (var i = 0; i < 8; i++)
+        CourseRecord(
+          courseCode: 'K$i',
+          courseName: '合成课程$i',
+          sectionId: 'S$i',
+          credit: 2,
+          teacherName: '教师$i',
+          meetings: const [],
+        ),
+    ];
+    for (final isDark in [false, true]) {
+      final tones = buildWeekCourseTones(distinctCourses, isDark: isDark);
+      expect(tones.values.map((t) => t.fill).toSet(), hasLength(8), reason: 'dark=$isDark 8 门课互不撞色');
+      for (final tone in tones.values) {
+        expect(_contrast(tone.title, tone.fill), greaterThanOrEqualTo(4.5));
+        expect(_contrast(tone.subtitle, tone.fill), greaterThanOrEqualTo(4.5));
+      }
+    }
+  });
+
   test('罗盘人机布局、赤道滞回与顶栏水平防断触选周', () {
     // 1. 屏幕中段布局与上方无遮挡 HUD 间距检查（竖屏标准、紧凑与横屏）。
     for (final (size, padding, anchor) in [

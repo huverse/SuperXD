@@ -25,31 +25,36 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 // 午/晚分段细线与当日实时时间线。
 // [人工决策-2026-12-10 13:10:00] 周课表节数与行高自适应（用户实测反馈固定 10 节导致下方空行难看）：
 // 不再按学校作息表最大节数强行撑满，改为按本周实际课程的最大节次动态确定行数（至少 4 节保留上午骨架；整周无课时
-// 退回非本周或 4–8 节紧凑网格），且仅渲染落在该范围内的非本周课以防已结课晚课撑出空排；今天页按可视区高度自适应
-// 伸展行高（夹紧至舒适上下限），让 6–8 节周自然填满一屏、无底端空排与多余留白。
+// 退回非本周或 4–8 节紧凑网格），且仅渲染落在该范围内的非本周课以防已结课晚课撑出空排。
+// [人工决策-2026-12-10 18:10:00] 周课表一屏尽览与黄金卡高比（用户反馈课程块纵向偏高，要求遵循「尽量无须额外滑动
+// 即可看全当页」原则并结合人机工程与主流课表最佳实践优化）：
+// 1）单节行高采用紧凑可读下限（约 48dp）与视觉均衡上限（约 62dp，两节连排卡高 ~121dp、宽高比 ~2.4:1，消除拉长感
+//    与卡内大块留白），常规手机上 4–12 节均可一屏完整展示无须上滑（仅超小屏或特大字号自动回退滚动）；
+// 2）学期课程按名称稳定排序后依次分配 10 组高分离度 OKLCH 色相，杜绝相邻课程撞成同色青蓝，整学期同课色不变；
+// 3）适度收紧卡片内边距与字号比例减少五字课名孤字换行，当日实时时间线改柔透实线 + 左端圆点不压正文笔画。
 
 // 周课表是 7 列高密度时间网格，内部字号按网格紧凑口径（相对标准 14px 下探并随系统缩放柔和夹紧），点开详情仍用全应用正文尺寸。
 const _kHeaderWeekdaySize = CampusFontSize.secondary - 2;
 const _kHeaderDaySize = CampusFontSize.secondary - 1;
-const _kAxisPeriodSize = CampusFontSize.secondary - 1;
+const _kAxisPeriodSize = CampusFontSize.secondary - 1.5;
 const _kAxisTimeSize = CampusFontSize.secondary - 4;
-const _kBlockTitleSize = CampusFontSize.secondary - 2;
-const _kBlockMetaSize = CampusFontSize.secondary - 3;
+const _kBlockTitleSize = CampusFontSize.secondary - 2.5;
+const _kBlockMetaSize = CampusFontSize.secondary - 3.5;
 const _kBadgeSize = CampusFontSize.secondary - 4;
 
-// 10 组均匀分布的 OKLCH 色相角（天蓝、薄荷、薰衣草、暖杏、青翠、钴紫、珊瑚粉、琥珀黄、湖青、梅紫），
-// 同一门课在整学期各周保持固定色彩，辨识度高且深浅模式明度均匀。
+// 10 组高分离度 OKLCH 色相角（天蓝、暖杏、薄荷绿、薰衣草、珊瑚粉、湖青、琥珀黄、钴紫、青翠、玫瑰橙），
+// 按最大视觉跨度交错排布，避免相邻课程落在相近冷色调，深浅模式明度均匀且对比度均 ≥ 4.5:1。
 const _courseHues = <double>[
-  225,
-  165,
+  220,
+  34,
+  158,
   292,
-  36,
-  142,
-  258,
   350,
-  78,
-  196,
-  322,
+  192,
+  76,
+  258,
+  132,
+  14,
 ];
 
 class WeekCourseTone {
@@ -77,11 +82,7 @@ int _stableCourseHash(String text) {
   return hash;
 }
 
-// 按课程名稳定取 OKLCH 同色系色组（fill / accent / title / subtitle / border）。
-// 浅色 L=0.935 配深字 L=0.30/0.40（对比度 > 6:1）；深色 L=0.28 配亮字 L=0.92/0.82（对比度 > 7:1）。
-WeekCourseTone weekCourseTone(String seed, {required bool isDark}) {
-  final normalized = seed.trim();
-  final hue = _courseHues[_stableCourseHash(normalized) % _courseHues.length];
+WeekCourseTone _weekCourseToneForHue(double hue, {required bool isDark}) {
   final tone = CampusTone.degrees(hue);
   if (isDark) {
     final accent = tone.pick(.68, .125);
@@ -101,6 +102,30 @@ WeekCourseTone weekCourseTone(String seed, {required bool isDark}) {
     subtitle: tone.pick(.40, .075),
     border: accent.withValues(alpha: .28),
   );
+}
+
+// 按课程名稳定取 OKLCH 同色系色组（fill / accent / title / subtitle / border）。
+// 浅色 L=0.935 配深字 L=0.30/0.40（对比度 > 6:1）；深色 L=0.28 配亮字 L=0.92/0.82（对比度 > 7:1）。
+WeekCourseTone weekCourseTone(String seed, {required bool isDark}) {
+  final normalized = seed.trim();
+  final hue = _courseHues[_stableCourseHash(normalized) % _courseHues.length];
+  return _weekCourseToneForHue(hue, isDark: isDark);
+}
+
+// 为整学期课程分配互不撞色的稳定色组：对课程名去重排序后按高分离度色相表轮转分配，
+// 10 门以内每门课必得独立色相、且跨周颜色始终一致。
+Map<String, WeekCourseTone> buildWeekCourseTones(
+  List<CourseRecord> courses, {
+  required bool isDark,
+}) {
+  final names = {
+    for (final course in courses) course.courseName.trim(),
+  }.toList()
+    ..sort();
+  return {
+    for (final (index, name) in names.indexed)
+      name: _weekCourseToneForHue(_courseHues[index % _courseHues.length], isDark: isDark),
+  };
 }
 
 class WeekCourseEntry {
@@ -245,6 +270,22 @@ int resolveAdaptivePeriodCount({
   }
   if (bellMax > 0) return bellMax.clamp(minPeriods, 8);
   return 8;
+}
+
+// 计算单节自适应行高：
+// - 节数较多（10–12 节）时在可读下限之上自动贴合可视区，尽量一屏完整展示无须上滑；
+// - 节数较少（4–8 节）时封顶在视觉黄金比例上限（~62dp，两节卡高 ~121dp），避免课程块被过度拉高出现大块空底。
+double resolveAdaptiveRowHeight({
+  required int periods,
+  required double minRowHeight,
+  required double maxRowHeight,
+  double? availableHeight,
+}) {
+  if (availableHeight == null || !availableHeight.isFinite || periods <= 0) {
+    return minRowHeight;
+  }
+  final fitted = availableHeight / periods;
+  return fitted.clamp(minRowHeight, math.max(minRowHeight, maxRowHeight)).floorToDouble();
 }
 
 // 窄网格内的课名均衡换行：纯汉字按字数均分（避免「数据结/构」孤字）；仅在每行至少 2 字时主动分行，避免 7 字在 2 字宽下强拆出孤字。
@@ -462,7 +503,7 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
     return parsed.last.$1.toDouble();
   }
 
-  void _handleBlockTap(WeekGridBlock block) {
+  void _handleBlockTap(WeekGridBlock block, Map<String, WeekCourseTone> toneMap) {
     final open = widget.onOpenCourse;
     if (open == null) return;
     HapticFeedback.selectionClick();
@@ -471,12 +512,13 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
       open(entry.course, entry.meeting);
       return;
     }
-    _showOverlapSheet(block, open);
+    _showOverlapSheet(block, open, toneMap);
   }
 
   Future<void> _showOverlapSheet(
     WeekGridBlock block,
     void Function(CourseRecord course, CourseMeeting meeting) open,
+    Map<String, WeekCourseTone> toneMap,
   ) {
     return showCampusSheet<void>(
       context: context,
@@ -512,7 +554,8 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
                   separatorBuilder: (_, _) => const SizedBox(height: CampusGap.small),
                   itemBuilder: (context, index) {
                     final entry = block.entries[index];
-                    final tone = weekCourseTone(entry.course.courseName, isDark: palette.isDark);
+                    final tone = toneMap[entry.course.courseName.trim()] ??
+                        weekCourseTone(entry.course.courseName, isDark: palette.isDark);
                     final place = entry.meeting.place;
                     final meta = [
                       periodLabel(entry.meeting.periodStart, entry.meeting.periodEnd),
@@ -573,37 +616,39 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
     final days = widget.weekdays;
     final dayIndex = <int, int>{for (final (index, day) in days.indexed) day: index};
     final sectionBreaks = _sectionBreaks(bellsByPeriod, periods);
+    final toneMap = buildWeekCourseTones(widget.courses, isDark: palette.isDark);
 
     const tabular = [FontFeature.tabularFigures()];
     final axisTimeStyle = TextStyle(
       fontSize: _kAxisTimeSize,
-      height: 1.15,
+      height: 1.08,
       color: palette.onSurfaceVariant,
       fontFeatures: tabular,
     );
     final axisPeriodStyle = TextStyle(
       fontSize: _kAxisPeriodSize,
       fontWeight: FontWeight.w600,
-      height: 1.15,
+      height: 1.1,
       color: palette.onSurface,
       fontFeatures: tabular,
     );
 
     final measuredTimeWidth = campusTextWidth(context, '00:00', style: axisTimeStyle, textScaler: gridScaler);
-    final axisWidth = (measuredTimeWidth + 8).clamp(34.0, 52.0).ceilToDouble();
+    final axisWidth = (measuredTimeWidth + 6).clamp(32.0, 48.0).ceilToDouble();
     final periodTextHeight = campusTextHeight(context, '12', style: axisPeriodStyle, textScaler: gridScaler);
     final timeTextHeight = campusTextHeight(context, '08:00', style: axisTimeStyle, textScaler: gridScaler);
-    final minRowHeight = math.max(
-      widget.embedded ? 54.0 : 58.0,
-      periodTextHeight + (bellsByPeriod.isNotEmpty ? timeTextHeight * 2 + 4 : 0) + 10,
-    ).ceilToDouble();
+    final axisTextStack = periodTextHeight + (bellsByPeriod.isNotEmpty ? timeTextHeight * 2 + 2 : 0);
+    // 紧凑可读下限（常规字号约 48dp）保证 10–12 节也能一屏看完无须上滑；
+    // 均衡上限（常规字号约 62dp，两节连排卡约 121dp）避免 6–8 节时卡片纵向拉得过高。
+    final minRowHeight = math.max(widget.embedded ? 46.0 : 48.0, axisTextStack + 6.0).ceilToDouble();
+    final maxRowHeight = math.max(62.0, (minRowHeight * 1.28).ceilToDouble());
     final headerWeekdayStyle = TextStyle(fontSize: _kHeaderWeekdaySize, fontWeight: FontWeight.w500, height: 1.15);
     final headerDayStyle = TextStyle(fontSize: _kHeaderDaySize, fontWeight: FontWeight.w600, height: 1.15);
     final estimatedHeaderHeight = campusTextHeight(context, '周三', style: headerWeekdayStyle, textScaler: gridScaler) +
         (dateMap.isNotEmpty
             ? math.max(22.0, campusTextHeight(context, '31', style: headerDayStyle, textScaler: gridScaler) + 4.0) + CampusGap.hairline + 4.0
             : 0.0) +
-        16.0;
+        14.0;
     // 只绘制落在自适应节数范围内的课程块（已结课且超出本周末节的非本周课不溢到底部）。
     final visibleBlocks = [
       for (final block in _blocks)
@@ -634,15 +679,20 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
       child: LayoutBuilder(builder: (context, constraints) {
         final totalWidth = constraints.maxWidth;
         final columnWidth = math.max(24.0, (totalWidth - axisWidth) / days.length);
-        // 今天页非嵌入模式下按可视区高度自适应行高：不扣临时出现的「回今天」胶囊高度，切周时行高稳定不跳动；
-        // 6–9 节自然填满可视高度，4 节封顶防过度拉长，10–12 节保持最小可读行高并可顺滑滚动。
-        var rowHeight = minRowHeight;
-        if (!widget.embedded && constraints.maxHeight.isFinite && periods > 0) {
-          final availableBody = (constraints.maxHeight - estimatedHeaderHeight - widget.obscuredBottom - CampusGap.medium - 2.0)
-              .clamp(0.0, double.infinity);
-          final maxRowHeight = math.max(92.0, (minRowHeight * 1.5).ceilToDouble());
-          rowHeight = (availableBody / periods).clamp(minRowHeight, maxRowHeight).floorToDouble();
-        }
+        // 今天页非嵌入模式：尽量让整周 4–12 节一屏尽览无须上滑，同时将单节行高封顶在舒适比例上限，
+        // 不扣临时「回今天」胶囊高以保持切周行高稳定。
+        final availableBody = !widget.embedded && constraints.maxHeight.isFinite
+            ? (constraints.maxHeight - estimatedHeaderHeight - widget.obscuredBottom - CampusGap.medium - 2.0)
+                .clamp(0.0, double.infinity)
+            : null;
+        final rowHeight = widget.embedded
+            ? math.max(52.0, minRowHeight)
+            : resolveAdaptiveRowHeight(
+                periods: periods,
+                minRowHeight: minRowHeight,
+                maxRowHeight: maxRowHeight,
+                availableHeight: availableBody,
+              );
 
         final header = _WeekHeader(
           axisWidth: axisWidth,
@@ -707,6 +757,7 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
                     rowHeight: rowHeight,
                     gridScaler: gridScaler,
                     palette: palette,
+                    toneMap: toneMap,
                     ongoing: false,
                     finished: false,
                   ),
@@ -720,6 +771,7 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
                     rowHeight: rowHeight,
                     gridScaler: gridScaler,
                     palette: palette,
+                    toneMap: toneMap,
                     ongoing: todayOngoing?.ongoing.contains(block) ?? false,
                     finished: todayOngoing?.finished.contains(block) ?? false,
                   ),
@@ -857,16 +909,17 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
     required double rowHeight,
     required TextScaler gridScaler,
     required CampusPalette palette,
+    required Map<String, WeekCourseTone> toneMap,
     required bool ongoing,
     required bool finished,
   }) {
-    const gap = 1.5;
+    const gap = 1.25;
     final blockWidth = math.max(16.0, columnWidth - gap * 2);
     final blockHeight = math.max(24.0, rowHeight * (block.end - block.start + 1) - gap * 2);
     final entry = block.primary;
     final course = entry.course;
     final place = entry.meeting.place;
-    final tone = weekCourseTone(course.courseName, isDark: palette.isDark);
+    final tone = toneMap[course.courseName.trim()] ?? weekCourseTone(course.courseName, isDark: palette.isDark);
     final isCurrent = block.inCurrentWeek;
 
     final fillColor = isCurrent
@@ -883,17 +936,17 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
     final titleStyle = TextStyle(
       fontSize: _kBlockTitleSize,
       fontWeight: FontWeight.w600,
-      height: 1.2,
+      height: 1.18,
       color: titleColor,
     );
     final metaStyle = TextStyle(
       fontSize: _kBlockMetaSize,
       fontWeight: FontWeight.w500,
-      height: 1.18,
+      height: 1.15,
       color: metaColor,
     );
 
-    final innerWidth = math.max(10.0, blockWidth - 6);
+    final innerWidth = math.max(10.0, blockWidth - 5);
     final balancedTitle = balanceWeekCourseName(
       context,
       course.courseName,
@@ -951,7 +1004,7 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
             ),
             Expanded(
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(3, 3, 3, 3),
+                padding: const EdgeInsets.fromLTRB(2.5, 2.5, 2.5, 2.5),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -1031,7 +1084,7 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
         child: widget.onOpenCourse == null
             ? cardContent
             : InkWell(
-                onTap: () => _handleBlockTap(block),
+                onTap: () => _handleBlockTap(block, toneMap),
                 borderRadius: radius,
                 child: cardContent,
               ),
@@ -1205,7 +1258,7 @@ class _PeriodAxisCell extends StatelessWidget {
       children: [
         Text('$period', maxLines: 1, style: periodStyle),
         if (bell != null) ...[
-          const SizedBox(height: CampusGap.hairline),
+          const SizedBox(height: 1),
           Text(bell.start, maxLines: 1, softWrap: false, style: timeStyle),
           Text(bell.end, maxLines: 1, softWrap: false, style: timeStyle),
         ],
@@ -1337,23 +1390,23 @@ class _WeekNowLinePainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final left = axisWidth + todayColumn * columnWidth;
     final right = left + columnWidth;
-    // 全行轻指引线 + 当日列高亮实线与圆点。
+    // 全行极轻指引线 + 当日列半透柔线与左端实心定位点（不压住上课中卡片的汉字笔画）。
     canvas.drawLine(
       Offset(axisWidth, y),
       Offset(size.width, y),
       Paint()
-        ..color = accent.withValues(alpha: .22)
+        ..color = accent.withValues(alpha: .16)
         ..strokeWidth = 1,
     );
     canvas.drawLine(
-      Offset(left, y),
+      Offset(left + 3, y),
       Offset(right, y),
       Paint()
-        ..color = accent
-        ..strokeWidth = 2,
+        ..color = accent.withValues(alpha: .62)
+        ..strokeWidth = 1.5,
     );
-    canvas.drawCircle(Offset(left, y), 4.0, Paint()..color = accent);
-    canvas.drawCircle(Offset(left, y), 1.8, Paint()..color = surface);
+    canvas.drawCircle(Offset(left, y), 3.6, Paint()..color = accent);
+    canvas.drawCircle(Offset(left, y), 1.5, Paint()..color = surface);
   }
 
   @override

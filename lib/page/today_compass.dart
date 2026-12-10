@@ -79,7 +79,8 @@ CompassLayout computeCompassLayout({
       .clamp(168.0, 268.0);
   final minDialTop = safeTop + hudHeight + hudGap;
   final maxDialTop = math.max(minDialTop, safeBottom - diameter);
-  final desiredDialTop = overlaySize.height * .52 - diameter / 2;
+  // 贴合单手握持拇指自然扇区（约 56% 屏高），上下半圆均落在拇指舒适可达区内，同时彻底远离顶部边缘并给上方 HUD 留足视线空间。
+  final desiredDialTop = overlaySize.height * .56 - diameter / 2;
   final dialTop = desiredDialTop.clamp(minDialTop, maxDialTop);
   final dialLeft = (overlaySize.width - diameter) / 2;
   final dialRect = Rect.fromLTWH(dialLeft, dialTop, diameter, diameter);
@@ -533,7 +534,14 @@ class TodayCompassController {
       CompassZone.lowerMode => prev.zone != CompassZone.lowerMode || prev.selectedMode != resolved.mode,
       CompassZone.neutral => false,
     };
-    if (haptic) HapticFeedback.selectionClick();
+    if (haptic) {
+      // 拨过「本周」时给予区别于普通周次的轻微顿挫手感，单手盲操也能凭触感定位本周。
+      if (resolved.zone == CompassZone.upperWeek && resolved.week == prev.todayWeek) {
+        HapticFeedback.lightImpact();
+      } else {
+        HapticFeedback.selectionClick();
+      }
+    }
     notifier.value = prev.copyWith(
       zone: resolved.zone,
       selectedWeek: resolved.week,
@@ -1192,11 +1200,21 @@ class _TodayCompassOverlayState extends State<_TodayCompassOverlay>
       );
     }
 
-    final endLabelStyle = DefaultTextStyle.of(context).style.copyWith(
+    final endLabelStyle = TextStyle(
       fontSize: _kCompassMicroSize - 2,
       fontWeight: FontWeight.w600,
+      height: 1.0,
       color: palette.onSurfaceVariant.withValues(alpha: .72),
       fontFeatures: tabular,
+    );
+    final labelR = radius - 34.0;
+    final startLabelPos = Offset(
+      radius + math.cos(_kUpperStartRad) * labelR,
+      radius + math.sin(_kUpperStartRad) * labelR,
+    );
+    final endLabelPos = Offset(
+      radius + math.cos(_kUpperEndRad) * labelR,
+      radius + math.sin(_kUpperEndRad) * labelR,
     );
 
     return RepaintBoundary(
@@ -1206,7 +1224,6 @@ class _TodayCompassOverlayState extends State<_TodayCompassOverlay>
           CustomPaint(
             painter: _CompassDialPainter(
               palette: palette,
-              endLabelStyle: endLabelStyle,
               weekCount: current.weekCount,
               currentWeek: current.currentWeek,
               todayWeek: current.todayWeek,
@@ -1217,6 +1234,26 @@ class _TodayCompassOverlayState extends State<_TodayCompassOverlay>
               pointerAngle: current.pointerAngle,
             ),
           ),
+          if (current.weekCount > 1) ...[
+            Positioned(
+              left: startLabelPos.dx - 12,
+              top: startLabelPos.dy - 8,
+              width: 24,
+              height: 16,
+              child: ExcludeSemantics(
+                child: Center(child: Text('1', maxLines: 1, style: endLabelStyle)),
+              ),
+            ),
+            Positioned(
+              left: endLabelPos.dx - 14,
+              top: endLabelPos.dy - 8,
+              width: 28,
+              height: 16,
+              child: ExcludeSemantics(
+                child: Center(child: Text('${current.weekCount}', maxLines: 1, style: endLabelStyle)),
+              ),
+            ),
+          ],
           // 上半圆「周次」轻量提示。
           Positioned(
             top: radius * .26,
@@ -1313,7 +1350,6 @@ class _TodayCompassOverlayState extends State<_TodayCompassOverlay>
 class _CompassDialPainter extends CustomPainter {
   const _CompassDialPainter({
     required this.palette,
-    required this.endLabelStyle,
     required this.weekCount,
     required this.currentWeek,
     required this.todayWeek,
@@ -1325,7 +1361,6 @@ class _CompassDialPainter extends CustomPainter {
   });
 
   final CampusPalette palette;
-  final TextStyle endLabelStyle;
   final int weekCount;
   final int currentWeek;
   final int? todayWeek;
@@ -1485,26 +1520,6 @@ class _CompassDialPainter extends CustomPainter {
       canvas.drawCircle(dotCenter, 3.0, Paint()..color = palette.navAccent);
     }
 
-    // 上半圆两端周次标号（1 与 末周），帮助直观判断滑动方向与跨度。
-    if (weekCount > 1) {
-      void drawEndLabel(String label, double angle) {
-        final painter = TextPainter(
-          text: TextSpan(text: label, style: endLabelStyle),
-          textDirection: TextDirection.ltr,
-        )..layout();
-        final labelR = tickInner - 12.0;
-        final pos = Offset(
-          center.dx + math.cos(angle) * labelR - painter.width / 2,
-          center.dy + math.sin(angle) * labelR - painter.height / 2,
-        );
-        painter
-          ..paint(canvas, pos)
-          ..dispose();
-      }
-      drawEndLabel('1', _kUpperStartRad);
-      drawEndLabel('$weekCount', _kUpperEndRad);
-    }
-
     // 当前/目标周次的加粗主刻度与罗盘指针尖。
     final activeColor = zone == CompassZone.upperWeek ? palette.accent : palette.primary;
     canvas.drawLine(
@@ -1551,7 +1566,6 @@ class _CompassDialPainter extends CustomPainter {
   @override
   bool shouldRepaint(_CompassDialPainter oldDelegate) =>
       oldDelegate.palette != palette ||
-      oldDelegate.endLabelStyle != endLabelStyle ||
       oldDelegate.weekCount != weekCount ||
       oldDelegate.currentWeek != currentWeek ||
       oldDelegate.todayWeek != todayWeek ||
