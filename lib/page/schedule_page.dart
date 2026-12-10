@@ -19,6 +19,7 @@ import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -60,20 +61,19 @@ bool scheduleTitleFits(BuildContext context, double width, {String title = '课�
     width - 160 - (campusTextWidth(context, '今天', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w500), textScaler: textScaler) + 60) >= campusTextWidth(context, title, style: Theme.of(context).textTheme.titleLarge, textScaler: textScaler);
 
 class ScheduleSelection {
-  const ScheduleSelection({required this.range, required this.year, required this.date, this.month, this.week, this.inYearTerm = false, this.detailKey});
+  const ScheduleSelection({required this.range, required this.year, required this.date, this.month, this.week, this.detailKey});
   final ScheduleRange range;
   final String year;
   final String date;
   final int? month;
   final int? week;
-  final bool inYearTerm;
   final String? detailKey;
-  bool get yearOverview => range == ScheduleRange.year && !inYearTerm;
-  bool get showRail => range != ScheduleRange.day && !yearOverview;
-  ScheduleSelection copy({ScheduleRange? range, String? year, String? date, int? month, int? week, bool? inYearTerm, String? detailKey, bool clearDetail = false, bool clearDrill = false}) => ScheduleSelection(
+  bool get yearOverview => range == ScheduleRange.year;
+  bool get showRail => range == ScheduleRange.term;
+  ScheduleSelection copy({ScheduleRange? range, String? year, String? date, int? month, int? week, String? detailKey, bool clearDetail = false, bool clearDrill = false}) => ScheduleSelection(
     range: range ?? this.range, year: year ?? this.year, date: date ?? this.date,
     month: clearDrill ? null : month ?? this.month, week: clearDrill ? null : week ?? this.week,
-    inYearTerm: inYearTerm ?? this.inYearTerm, detailKey: clearDetail ? null : detailKey ?? this.detailKey,
+    detailKey: clearDetail ? null : detailKey ?? this.detailKey,
   );
 }
 
@@ -220,6 +220,9 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
           identical(_courses, full.data!.courses) &&
           identical(_bells, bells.data?.periods);
       if (sameData) {
+        if (_selection.showRail && _selection.month == null) {
+          setState(() => _selection = _drilled(_selection));
+        }
         _remember();
         if (!bells.ok) await _notice(bells.error?.message ?? '作息读取失败');
         return;
@@ -296,21 +299,32 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
 
   void _selectRange(ScheduleRange range) {
     if (range == _selection.range) return;
-    setState(() => _selection = _drilled(_selection.copy(range: range, inYearTerm: false, clearDetail: true, clearDrill: true)));
+    setState(() => _selection = _drilled(_selection.copy(
+      range: range,
+      year: range == ScheduleRange.year && _selection.year.isEmpty ? (_term?.xn ?? '') : null,
+      clearDetail: true,
+      clearDrill: true,
+    )));
     _remember();
   }
 
   // [人工决策-2026-10-19 17:55:48] 学期视图一打开就展开所看日期的月份、选中那一周，本周的周次卡写「本周」；天视图标题旁写第几周（用户选定，
   // 同超级课表、WakeUp 把周次放在最显眼处）。自动展开的这一层不算钻取：返回键照常离开，不先收起它。
   int _monthOf(String date) => parseIsoDate(mondayOf(date)).month;
-  ScheduleSelection _drilled(ScheduleSelection selection) => selection.range == ScheduleRange.day || selection.yearOverview || _start == null
+  ScheduleSelection _drilled(ScheduleSelection selection) => selection.range != ScheduleRange.term || _start == null
       ? selection
       : selection.copy(month: _monthOf(selection.date), week: weekIndex(_start!, selection.date));
   bool get _atHomeDrill => _start != null && _selection.month == _monthOf(_selection.date) && (_selection.week == null || _selection.week == weekIndex(_start!, _selection.date));
   int? get _shownWeek => _start == null || _first == null || _selection.date.compareTo(_first!) < 0 || _selection.date.compareTo(_last!) > 0 ? null : weekIndex(_start!, _selection.date);
 
+  // [人工决策-2026-12-09 23:09:51] 从学年总览点进某个学期后，分段控件同步切换到「学期」与实际展示视图一致，不再停在「学年」。
   Future<void> _openTerm(TermRef term) async {
-    setState(() => _selection = _selection.copy(inYearTerm: true, year: term.xn, clearDrill: true, clearDetail: true));
+    final sameTerm = _term?.key == term.key;
+    setState(() {
+      final next = _selection.copy(range: ScheduleRange.term, year: term.xn, clearDrill: true, clearDetail: true);
+      _selection = sameTerm ? _drilled(next) : next;
+    });
+    _remember();
     await _loadTerm(term);
   }
 
@@ -322,7 +336,9 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
     final date = campusToday();
     if (date.compareTo(_first!) < 0 || date.compareTo(_last!) > 0) { await _notice('今天不在课表的教学日期内'); return; }
     setState(() {
-      _selection = _selection.copy(inYearTerm: _selection.range == ScheduleRange.year);
+      if (_selection.range == ScheduleRange.year) {
+        _selection = _selection.copy(range: ScheduleRange.term, clearDetail: true);
+      }
       _recenterRequest++;
     });
     _selectDate(date);
@@ -371,11 +387,10 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
     if (mounted && chosen != null) await _manage(course: chosen, slot: _slot(date, span));
   }
 
-  bool get _canPop => _selection.detailKey == null && (_selection.range == ScheduleRange.day || _selection.month == null || _atHomeDrill) && !_selection.inYearTerm;
+  bool get _canPop => _selection.detailKey == null && (_selection.range != ScheduleRange.term || _selection.month == null || _atHomeDrill);
   void _back() {
     if (_selection.detailKey != null) { setState(() => _selection = _selection.copy(clearDetail: true)); return; }
-    if (_selection.range != ScheduleRange.day && _selection.month != null && !_atHomeDrill) { setState(() => _selection = _drilled(_selection.copy(clearDrill: true))); return; }
-    if (_selection.inYearTerm) { setState(() => _selection = _selection.copy(inYearTerm: false)); return; }
+    if (_selection.range == ScheduleRange.term && _selection.month != null && !_atHomeDrill) { setState(() => _selection = _drilled(_selection.copy(clearDrill: true))); return; }
     context.pop();
   }
 
@@ -502,14 +517,19 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
         TextButton.icon(iconAlignment: IconAlignment.end, onPressed: index < 0 || index >= years.length-1 ? null : () => setState(() => _selection = _selection.copy(year: years[index+1])), icon: const CampusIcon(CampusIcons.next), label: const Text('下一年')),
       ]),
       const SizedBox(height: 4),
-      // 学期卡同服务页入口：正文色加右箭头，一眼看出可点进去。
-      for (final term in _terms.where((term) => term.xn == _selection.year)) Padding(padding: const EdgeInsets.only(bottom: 12), child: CampusSurface(
-        onTap: () => _openTerm(term), padding: const EdgeInsets.all(20),
-        child: Row(children: [
-          Expanded(child: DotSeparatedText(term.label.isEmpty ? term.key : term.label, style: TextStyle(fontSize: 16, color: CampusPalette.of(context).onSurface))),
-          CampusIcon(CampusIcons.next, color: CampusPalette.of(context).onSurfaceVariant),
-        ]),
-      )),
+      // 学期卡同服务页入口：当前在看的学期高亮，正文色加右箭头，一眼看出可点进去。
+      for (final term in _terms.where((term) => term.xn == _selection.year)) Padding(padding: const EdgeInsets.only(bottom: CampusGap.medium), child: Builder(builder: (context) {
+        final active = term.key == _term?.key;
+        final palette = CampusPalette.of(context);
+        return CampusSurface(
+          selected: active,
+          onTap: () => _openTerm(term), padding: const EdgeInsets.all(20),
+          child: Row(children: [
+            Expanded(child: DotSeparatedText(term.label.isEmpty ? term.key : term.label, style: TextStyle(fontSize: CampusFontSize.body, color: active ? palette.primary : palette.onSurface))),
+            CampusIcon(CampusIcons.next, color: active ? palette.primary : palette.onSurfaceVariant),
+          ]),
+        );
+      })),
     ]));
   }
 

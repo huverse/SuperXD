@@ -90,6 +90,31 @@ void main() {
     await directory.delete(recursive: true);
   });
 
+  // 人工决策见 local/display_settings.dart 的 todayScheduleMode（12-09：今天页日程/周课表展示模式按设备持久化）。
+  test('今天页课表模式记在显示设置里：v9 升上来默认 daily、切换不通知整个应用重建、重开保留且拒绝非法值', () async {
+    final directory = await Directory.systemTemp.createTemp('appearance-');
+    final path = '${directory.path}/display.db';
+    final old = await openDatabase(path, version: 9, onCreate: (db, _) => db.execute(
+      "CREATE TABLE display_settings (id INTEGER PRIMARY KEY CHECK(id=1), text_scale REAL NOT NULL, palette_id TEXT NOT NULL DEFAULT 'mist', font_id TEXT NOT NULL DEFAULT 'maple', theme_mode TEXT NOT NULL DEFAULT 'system', glass_mode TEXT NOT NULL DEFAULT 'auto', wallpaper_file TEXT, wallpaper_tone TEXT, wallpaper_blur INTEGER NOT NULL DEFAULT 27, wallpaper_fade INTEGER NOT NULL DEFAULT 0, class_now_collapsed INTEGER NOT NULL DEFAULT 0)",
+    ));
+    await old.insert('display_settings', {'id': 1, 'text_scale': 1.15, 'palette_id': 'rose', 'class_now_collapsed': 1});
+    await old.close();
+    var settings = await DisplaySettings.open(databasePath: path);
+    expect((settings.todayScheduleMode.value, settings.classNowCollapsed.value, settings.paletteId), ('daily', true, 'rose'));
+    var notified = 0;
+    settings.addListener(() => notified++);
+    await settings.setTodayScheduleMode('week');
+    expect((settings.todayScheduleMode.value, notified), ('week', 0), reason: '局部偏好变化不通知全应用重建');
+    expect(() => settings.setTodayScheduleMode('invalid'), throwsArgumentError);
+    await settings.setPalette('dusk');
+    expect(notified, 1);
+    await settings.close();
+    settings = await DisplaySettings.open(databasePath: path);
+    expect((settings.todayScheduleMode.value, settings.classNowCollapsed.value, settings.paletteId, settings.textSize), ('week', true, 'dusk', 1.15));
+    await settings.close();
+    await directory.delete(recursive: true);
+  });
+
   // 用户要求默认配色改为雾蓝：只改默认值，存过显示设置的保持原样；启动窗口底色跟着默认配色，冷启动不闪别的颜色。
   test('默认配色是雾蓝：新装与没存过显示设置的都是雾蓝，存过的保持原值；启动窗口浅深底色同默认配色', () async {
     expect(DisplaySettings.defaultPaletteId, 'mist');

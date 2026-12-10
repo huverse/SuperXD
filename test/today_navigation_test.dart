@@ -12,6 +12,7 @@ import 'package:superxd/domain/week.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/page/course_cards.dart';
 import 'package:superxd/page/live_clock.dart';
+import 'package:superxd/page/schedule_week_grid.dart';
 import 'package:superxd/page/today_date_transition.dart';
 import 'package:superxd/page/today_page.dart';
 import 'package:superxd/theme/campus_marquee.dart';
@@ -260,11 +261,11 @@ void main() {
     // 正文包滚动边缘渐隐（同另外三个根页），「今天」玻璃胶囊不在遮罩里（遮罩下玻璃取不到背景）。
     expect(find.ancestor(of: find.text('星期6的课'), matching: find.byType(ScrollEdgeFade)), findsOneWidget);
     expect(find.ancestor(of: find.byKey(const ValueKey('today-reset')), matching: find.byType(ScrollEdgeFade)), findsNothing);
-    expect(find.text('明天'), findsOneWidget);
+    expect(find.text('第4周 · 明天'), findsOneWidget);
     expect(tester.widget<AnimatedRotation>(find.descendant(of: find.byKey(const ValueKey('today-reset')), matching: find.byType(AnimatedRotation))).turns, 0);
     await _swipeDate(tester, '2026-09-26', 100);
     expect(_date('2026-09-27'), findsOneWidget);
-    expect(find.text('后天'), findsOneWidget);
+    expect(find.text('第4周 · 后天'), findsOneWidget);
     await _swipeDate(tester, '2026-09-27', -100);
     expect(_date('2026-09-26'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('today-reset')));
@@ -272,7 +273,7 @@ void main() {
     await _swipeDate(tester, '2026-09-25', -100);
     await _swipeDate(tester, '2026-09-24', -100);
     await _swipeDate(tester, '2026-09-23', -100);
-    expect(find.text('3天前'), findsOneWidget);
+    expect(find.text('第4周 · 3天前'), findsOneWidget);
     expect(tester.widget<AnimatedRotation>(find.descendant(of: find.byKey(const ValueKey('today-reset')), matching: find.byType(AnimatedRotation))).turns, .5);
     await tester.tap(find.byKey(const ValueKey('today-reset')));
     await tester.pumpAndSettle();
@@ -611,17 +612,18 @@ void main() {
   testWidgets('窄屏大字号下顶栏日期放不下一行时星期换到第二行，不截字', (tester) async {
     // 11-23 起顶栏去掉了「今天」大字、日期居中（两侧各一个圆钮），1.6 倍时一行放得下，换成 2.0 倍才放不下。
     await _mount(tester, _Gateway(), size: const Size(360, 740), scale: 2.0);
-    // 一行放不下「9月25日 周五」：日期一行、星期一行，两行都完整。
+    // 一行放不下「9月25日 周五」：日期一行、星期与周次一行，两行都完整。
     expect(find.text('9月25日'), findsOneWidget);
-    expect(find.text('周五'), findsOneWidget);
+    expect(find.text('周五 · 第4周'), findsOneWidget);
     expect(find.text('9月25日 周五'), findsNothing);
     await _swipeDate(tester, '2026-09-25', 100);
-    expect(find.text('周六 · 明天'), findsOneWidget);
+    expect(find.text('周六 · 第4周 · 明天'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
-    // 放得下时照旧一行，离今天多远另起一行。
+    // 放得下时照旧一行，周次另起一行。
     await _mount(tester, _Gateway());
     expect(find.text('9月25日 周五'), findsOneWidget);
+    expect(find.text('第4周'), findsOneWidget);
   });
 
   // 人工决策见 shell_page.dart 底栏 11-25 那条：顶栏不再按 56 × 字号倍数放大（两侧圆钮固定 44，放大只多出留白）。
@@ -1051,4 +1053,174 @@ void main() {
       expect(gateway.network, 0);
     });
   }
+
+  // [人工决策-2026-12-09 23:09:51] 今天页顶栏显示周次，长按激活罗盘：下半圆滑转切换日程/周课表，上半圆滑转切换周次。
+  testWidgets('长按顶栏激活罗盘：单指下滑右转切周课表并持久化、上滑旋转切周次、死区松手留驻交互与取消', (tester) async {
+    final display = DisplaySettings.memory();
+    addTearDown(display.dispose);
+    await _mountWithClock(tester, _initial, display: display);
+    expect(find.text('9月25日 周五'), findsOneWidget);
+    expect(find.text('第4周'), findsOneWidget);
+    expect(find.byType(CourseDayCards), findsOneWidget);
+    expect(find.byType(ScheduleWeekGrid), findsNothing);
+
+    // 1. 单指长按激活罗盘：上方悬浮读数 HUD 位于罗盘之上不挡视线，罗盘居中远离顶边；直接向下右划切到垂直周课表并持久化。
+    final origin = tester.getCenter(_date('2026-09-25'));
+    var gesture = await tester.startGesture(origin);
+    await tester.pump(const Duration(milliseconds: 420));
+    expect(find.byKey(const ValueKey('today-compass-dial')), findsOneWidget);
+    expect(find.byKey(const ValueKey('today-compass-hud')), findsOneWidget);
+    final hudRect = tester.getRect(find.byKey(const ValueKey('today-compass-hud')));
+    final initialDialRect = tester.getRect(find.byKey(const ValueKey('today-compass-dial')));
+    expect(hudRect.bottom, lessThan(initialDialRect.top), reason: '悬浮读数 HUD 固定在罗盘上方，不与手指操作区重叠');
+    expect(initialDialRect.top, greaterThan(origin.dy + 120), reason: '罗盘处于屏幕中段，远离顶部状态栏防断触');
+    expect(campusOverlayDepth.value, 1);
+    await gesture.moveTo(origin + const Offset(48, 72));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('today-compass-title')), findsOneWidget);
+    expect(tester.widget<Text>(find.byKey(const ValueKey('today-compass-title'))).data, '周课表');
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('today-compass-dial')), findsNothing);
+    expect(campusOverlayDepth.value, 0);
+    expect(display.todayScheduleMode.value, 'week');
+    expect(find.byType(ScheduleWeekGrid), findsOneWidget);
+    expect(find.byType(CourseDayCards), findsNothing);
+
+    // 周课表里点击一门课弹出只读详情（无编辑入口）。
+    await tester.tap(find.textContaining('星期5的课').first);
+    await tester.pumpAndSettle();
+    expect(find.text('上课时段'), findsOneWidget);
+    expect(find.text('编辑课程'), findsNothing);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+
+    // 2. 长按顶栏水平向左划（无需向上顶到顶部边缘）→ 切到第 1 周，松手生效并出现回今天胶囊。
+    final origin2 = tester.getCenter(_date('2026-09-25'));
+    gesture = await tester.startGesture(origin2);
+    await tester.pump(const Duration(milliseconds: 420));
+    await gesture.moveTo(origin2 + const Offset(-90, 4));
+    await tester.pump();
+    expect(tester.widget<Text>(find.byKey(const ValueKey('today-compass-title'))).data, '第1周');
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('第1周'), findsWidgets);
+    expect(find.byKey(const ValueKey('today-reset')), findsOneWidget);
+
+    // 点回今天回到第 4 周的今天。
+    await tester.tap(find.byKey(const ValueKey('today-reset')));
+    await tester.pumpAndSettle();
+    expect(_date('2026-09-25'), findsOneWidget);
+    expect(find.text('第4周'), findsOneWidget);
+
+    // 3. 周课表下点星期表头切到同周另一天（周二 9月22日）。
+    await tester.tap(find.text('22'));
+    await tester.pumpAndSettle();
+    expect(_date('2026-09-22'), findsOneWidget);
+
+    // 4. 长按后系统边缘触发 PointerCancel（模拟断触）：罗盘不卡死、自动切入居中留驻态，可继续旋转滑出圆环选周并生效。
+    final originCancel = tester.getCenter(_date('2026-09-22'));
+    gesture = await tester.startGesture(originCancel);
+    await tester.pump(const Duration(milliseconds: 420));
+    await gesture.cancel();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('today-compass-dial')), findsOneWidget);
+    final liveDialRect = tester.getRect(find.byKey(const ValueKey('today-compass-dial')));
+    // 从罗盘上半圆起手并滑出圆环外（大半径细腻控周）仍不断触，切到第 1 周。
+    final pan = await tester.startGesture(liveDialRect.center + Offset(0, -liveDialRect.height * .32));
+    await pan.moveTo(liveDialRect.center + Offset(-liveDialRect.width * .68, -20));
+    await tester.pump();
+    expect(tester.widget<Text>(find.byKey(const ValueKey('today-compass-title'))).data, '第1周');
+    await pan.up();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('today-compass-dial')), findsNothing);
+    expect(find.textContaining('第1周'), findsWidgets);
+
+    // 5. 长按后在中心死区直接松手 → 罗盘留驻打开，再在下半圆左扇区点选切回日程卡片。
+    final origin3 = tester.getCenter(_date('2026-09-01'));
+    gesture = await tester.startGesture(origin3);
+    await tester.pump(const Duration(milliseconds: 420));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('today-compass-dial')), findsOneWidget);
+    final dialRect = tester.getRect(find.byKey(const ValueKey('today-compass-dial')));
+    await tester.tapAt(dialRect.center + Offset(-dialRect.width * .26, dialRect.height * .26));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('today-compass-dial')), findsNothing);
+    expect(display.todayScheduleMode.value, 'daily');
+    expect(find.byType(CourseDayCards), findsOneWidget);
+
+    // 6. 长按划出又退回中心死区松手 → 取消关闭、不改模式和周次。
+    final origin4 = tester.getCenter(_date('2026-09-01'));
+    gesture = await tester.startGesture(origin4);
+    await tester.pump(const Duration(milliseconds: 420));
+    await gesture.moveTo(origin4 + const Offset(50, 70));
+    await tester.pump();
+    await gesture.moveTo(origin4);
+    await tester.pump();
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('today-compass-dial')), findsNothing);
+    expect(display.todayScheduleMode.value, 'daily');
+    expect(_date('2026-09-01'), findsOneWidget);
+
+    // 7. 罗盘打开状态下页面被卸载（模拟切账号/重建路由）：deactivate 不在 build 期触发通知异常，且遮罩层计数归零。
+    final origin5 = tester.getCenter(_date('2026-09-01'));
+    gesture = await tester.startGesture(origin5);
+    await tester.pump(const Duration(milliseconds: 420));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('today-compass-dial')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+    expect(campusOverlayDepth.value, 0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('读屏自定义动作可不依赖手势切换周课表与上下周', (tester) async {
+    final display = DisplaySettings.memory();
+    addTearDown(display.dispose);
+    await _mountWithClock(tester, _initial, display: display);
+    final semantics = tester.widget<Semantics>(_date('2026-09-25'));
+    final actions = semantics.properties.customSemanticsActions!;
+    final switchAction = actions.entries.firstWhere((e) => e.key.label == '切换到周课表').value;
+    switchAction();
+    await tester.pumpAndSettle();
+    expect(display.todayScheduleMode.value, 'week');
+    expect(find.byType(ScheduleWeekGrid), findsOneWidget);
+    final nextWeek = tester.widget<Semantics>(_date('2026-09-25')).properties.customSemanticsActions!.entries.firstWhere((e) => e.key.label == '下一周').value;
+    nextWeek();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('第5周'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('P2-2 开学日非周一时，第一周日期栏展示开学日前日期但不可点击，不会切入范围外空白页', (tester) async {
+    final display = DisplaySettings.memory();
+    addTearDown(display.dispose);
+    await display.setTodayScheduleMode('week');
+    // _Gateway 默认开学日 2026-09-01 为周二，第 1 周网格周一为 2026-08-31（早于开学日）。
+    final week1Tuesday = DateTime.utc(2026, 9, 1, 2, 0);
+    await _mountWithClock(
+      tester,
+      week1Tuesday,
+      display: display,
+    );
+    expect(find.byType(ScheduleWeekGrid), findsOneWidget);
+    expect(find.text('31'), findsOneWidget);
+
+    // 点击开学日前的周一 31：保持在第 1 周周课表，不进入「这天不在已知课表范围内」空白页。
+    await tester.tap(find.text('31'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ScheduleWeekGrid), findsOneWidget);
+    expect(find.text('这天不在已知课表范围内'), findsNothing);
+    expect(_date('2026-09-01'), findsOneWidget);
+
+    // 点击范围内的周三 2026-09-02：正常切换选中日期。
+    await tester.tap(find.bySemanticsLabel('2026-09-02 周三'));
+    await tester.pumpAndSettle();
+    expect(_date('2026-09-02'), findsOneWidget);
+    expect(find.byType(ScheduleWeekGrid), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }

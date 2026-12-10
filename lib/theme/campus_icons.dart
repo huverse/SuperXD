@@ -8,6 +8,9 @@ import 'package:superxd/theme/campus_motion.dart';
 abstract final class CampusIcons {
   static const today = LucideIcons.calendar;
   static const todaySelected = LucideIcons.calendarDays;
+  // 今天页视图切换罗盘：日程卡片与垂直周课表。
+  static const dailySchedule = LucideIcons.layoutList;
+  static const weekGrid = LucideIcons.table2;
   static const services = LucideIcons.layoutGrid;
   static const servicesSelected = LucideIcons.layoutDashboard;
   static const messages = LucideIcons.messageSquare;

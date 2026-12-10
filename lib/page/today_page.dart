@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
@@ -9,6 +10,8 @@ import 'package:superxd/domain/period_spans.dart';
 import 'package:superxd/domain/week.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/page/schedule_calendar.dart';
+import 'package:superxd/page/schedule_week_grid.dart';
+import 'package:superxd/page/today_compass.dart';
 import 'package:superxd/page/today_date_transition.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
@@ -112,6 +115,138 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
   CampusSyncReport? _pendingReport;
   int _nextRevision = -1;
   final Map<String, ({String date, CourseRecord course, CourseMeeting meeting})?> _nexts = {};
+  final _headerKey = GlobalKey();
+  final TodayCompassController _compass = TodayCompassController();
+  // 没有显示设置（孤立测试）时在内存里记当前展示模式；接上 DisplaySettings 时同步持久化。
+  final _fallbackViewMode = ValueNotifier<String>(DisplaySettings.defaultTodayScheduleMode);
+  ValueNotifier<String>? _watchedViewMode;
+  TodayViewMode _viewMode = TodayViewMode.daily;
+
+  bool get _canOpenCompass =>
+      !_loading &&
+      _readError == null &&
+      _knownSchedule &&
+      !_needsStart &&
+      _first != null &&
+      _last != null &&
+      _weekCount > 0;
+  int get _weekCount => _first == null ? 0 : maxCourseWeek(_schedule?.courses ?? const []);
+  int? _weekOf(String day) {
+    final start = _first;
+    if (start == null || !_covered(day)) return null;
+    return weekIndex(start, day);
+  }
+
+  void _onViewModeChanged() {
+    final next = TodayViewModeStorage.fromStorage(_watchedViewMode?.value ?? _fallbackViewMode.value);
+    if (next == _viewMode) return;
+    setState(() {
+      _viewMode = next;
+      _contentRevision++;
+    });
+  }
+
+  void _setViewMode(TodayViewMode mode) {
+    if (_viewMode == mode) return;
+    campusLog('[TodayPage] action=set_view_mode mode=${mode.storageKey}');
+    final settings = DisplayScope.read(context);
+    if (settings == null) {
+      _fallbackViewMode.value = mode.storageKey;
+    } else {
+      unawaited(settings.setTodayScheduleMode(mode.storageKey).catchError(
+        (Object error, StackTrace stack) => campusLog('[Today] action=view_mode errorType=${error.runtimeType}\n$stack'),
+      ));
+    }
+    if (_viewMode != mode) {
+      setState(() {
+        _viewMode = mode;
+        _contentRevision++;
+      });
+    }
+  }
+
+  String _dayForWeek(int week) {
+    final start = _first!;
+    final clampedWeek = math.max(1, math.min(week, math.max(1, _weekCount)));
+    final todayWeek = _covered(_today) ? weekIndex(start, _today) : null;
+    if (todayWeek == clampedWeek) return _today;
+    final range = weekRange(start, clampedWeek);
+    final target = formatIsoDate(parseIsoDate(range.start).add(Duration(days: weekdayOf(_day) - 1)));
+    if (target.compareTo(_first!) < 0) return _first!;
+    if (target.compareTo(_last!) > 0) return _last!;
+    return target;
+  }
+
+  void _selectWeek(int week) {
+    if (!_canOpenCompass) return;
+    _selectDay(_dayForWeek(week));
+  }
+
+  String _adjacentDate(String date, int direction) {
+    if (_viewMode != TodayViewMode.week || _first == null || _last == null) {
+      return formatIsoDate(parseIsoDate(date).add(Duration(days: direction)));
+    }
+    final targetWeek = weekIndex(_first!, date) + direction;
+    if (targetWeek < 1) {
+      return formatIsoDate(parseIsoDate(_first!).subtract(const Duration(days: 1)));
+    }
+    if (targetWeek > _weekCount) {
+      return formatIsoDate(parseIsoDate(_last!).add(const Duration(days: 1)));
+    }
+    if (_covered(_today) && weekIndex(_first!, _today) == targetWeek) return _today;
+    final range = weekRange(_first!, targetWeek);
+    final candidate = formatIsoDate(parseIsoDate(range.start).add(Duration(days: weekdayOf(date) - 1)));
+    if (candidate.compareTo(_first!) < 0) return _first!;
+    if (candidate.compareTo(_last!) > 0) return _last!;
+    return candidate;
+  }
+
+  Rect _headerAnchorRect() {
+    final box = _headerKey.currentContext?.findRenderObject();
+    if (box is RenderBox && box.hasSize) {
+      return box.localToGlobal(Offset.zero) & box.size;
+    }
+    final size = MediaQuery.sizeOf(context);
+    final top = MediaQuery.paddingOf(context).top;
+    return Rect.fromLTWH(size.width * .2, top, size.width * .6, _topBarHeight(context));
+  }
+
+  void _beginCompassHold(Offset globalPosition) {
+    if (!_canOpenCompass) return;
+    final start = _first!;
+    final currentWeek = (_weekOf(_day) ?? weekIndex(start, _day)).clamp(1, _weekCount);
+    final todayWeek = _covered(_today) ? weekIndex(start, _today) : null;
+    _compass.beginHold(
+      context: context,
+      origin: globalPosition,
+      anchorRect: _headerAnchorRect(),
+      currentWeek: currentWeek,
+      todayWeek: todayWeek,
+      weekCount: _weekCount,
+      termStartDate: start,
+      currentMode: _viewMode,
+      onCommitWeek: _selectWeek,
+      onCommitMode: _setViewMode,
+    );
+  }
+
+  void _openCompassInteractive() {
+    if (!_canOpenCompass) return;
+    final start = _first!;
+    final currentWeek = (_weekOf(_day) ?? weekIndex(start, _day)).clamp(1, _weekCount);
+    final todayWeek = _covered(_today) ? weekIndex(start, _today) : null;
+    _compass.openInteractive(
+      context: context,
+      anchorRect: _headerAnchorRect(),
+      currentWeek: currentWeek,
+      todayWeek: todayWeek,
+      weekCount: _weekCount,
+      termStartDate: start,
+      currentMode: _viewMode,
+      onCommitWeek: _selectWeek,
+      onCommitMode: _setViewMode,
+    );
+  }
 
   DateTime _instant() => widget.now?.call() ?? _clock?.value ?? DateTime.now();
   String _campusDay() => formatCampusDate(campusInstant(_instant()));
@@ -293,6 +428,17 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final modeNotifier = DisplayScope.read(context)?.todayScheduleMode ?? _fallbackViewMode;
+    if (modeNotifier != _watchedViewMode) {
+      _watchedViewMode?.removeListener(_onViewModeChanged);
+      _watchedViewMode = modeNotifier;
+      _watchedViewMode!.addListener(_onViewModeChanged);
+      final resolved = TodayViewModeStorage.fromStorage(modeNotifier.value);
+      if (resolved != _viewMode) {
+        _viewMode = resolved;
+        _contentRevision++;
+      }
+    }
     final clock = LiveClock.maybeOf(context);
     if (clock != _clock) {
       _clock?.removeListener(_tick);
@@ -302,6 +448,14 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
     final active = TickerMode.valuesOf(context).enabled;
     final reactivated = _branchActive == false && active;
     _branchActive = active;
+    if (!active && _compass.isOpen) {
+      _compass.dismiss(immediate: true, notify: false);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_compass.isOpen && _compass.open.value) {
+          _compass.open.value = false;
+        }
+      });
+    }
     if (reactivated) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         if (!mounted) return;
@@ -322,6 +476,9 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
 
   @override
   void deactivate() {
+    _compass.dismiss(immediate: true, notify: false);
+    _watchedViewMode?.removeListener(_onViewModeChanged);
+    _watchedViewMode = null;
     _clock?.removeListener(_tick);
     _clock = null;
     _branchActive = false;
@@ -330,6 +487,9 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _compass.dispose();
+    _watchedViewMode?.removeListener(_onViewModeChanged);
+    _fallbackViewMode.dispose();
     _clock?.removeListener(_tick);
     widget.syncRequest?.removeListener(_onSyncRequest);
     widget.autoSync?.removeListener(_onAutoSync);
@@ -339,6 +499,9 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed && _compass.isOpen) {
+      _compass.dismiss(immediate: true);
+    }
     if (state != AppLifecycleState.resumed || _syncing) return;
     // 后台切回前台时若内存热缓存签名仍一致，只刷新当天日期判定，不再在恢复首帧同步重跑 3 次 SQLite 查询。
     if (_isWarmSignatureCurrent()) {
@@ -581,6 +744,35 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
           ],
         ),
       );
+    } else if (_viewMode == TodayViewMode.week) {
+      inset = 0;
+      final week = weekIndex(_first!, day);
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: CampusGap.small),
+        child: ScheduleWeekGrid(
+          key: ValueKey('today-week-$week-$_recenter'),
+          courses: _schedule!.courses,
+          bells: _bells,
+          week: week,
+          termStartDate: _first,
+          today: _today,
+          selectedDate: day,
+          canSelectDate: _covered,
+          showNonCurrentWeek: true,
+          physics: const ClampingScrollPhysics(
+            parent: AlwaysScrollableScrollPhysics(),
+          ),
+          bottomInset: day == _today ? 0 : CampusGap.small + _returnHeight(context),
+          obscuredBottom: obscured,
+          now: widget.now,
+          onSelectDate: (iso) {
+            if (_covered(iso)) _selectDay(iso);
+          },
+          onOpenCourse: (course, meeting) => _openCourse(
+            PeriodSpan(start: meeting.periodStart, end: meeting.periodEnd, course: course, meeting: meeting),
+          ),
+        ),
+      );
     } else {
       inset = 0;
       content = CourseDayCards(
@@ -623,27 +815,42 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
     final date = parseIsoDate(day);
     final weekday = const ['周一', '周二', '周三', '周四', '周五', '周六', '周日'][date.weekday - 1];
     final year = date.year == parseIsoDate(_today).year ? '' : '${date.year}年';
+    // [人工决策-2026-12-09 23:09:51] 今天页顶栏在日期与星期外补充当前周次「第X周」（看别的日子时与相对天数同行），
+    // 长按该区域激活罗盘切换周次与日程/周课表模式，读屏另提供对应自定义动作。
+    final week = _weekOf(day);
+    final weekText = week == null ? null : '第$week周';
     // 看别的日子时在日期下注明离今天多远，和底部“今天”胶囊的箭头方向一起说明今天在哪边。
     final offset = date.difference(parseIsoDate(_today)).inDays;
     final relative = switch (offset) { 0 => null, 1 => '明天', -1 => '昨天', 2 => '后天', -2 => '前天', > 0 => '$offset天后', _ => '${-offset}天前' };
+    final spoken = [day, weekday, ?weekText, ?relative].join(' ');
     return Semantics(
-        key: ValueKey('today-date-$day'), label: '$day $weekday${relative == null ? '' : ' $relative'}', liveRegion: true,
+        key: ValueKey('today-date-$day'),
+        label: spoken,
+        liveRegion: true,
+        onLongPress: _canOpenCompass ? _openCompassInteractive : null,
+        onLongPressHint: _canOpenCompass ? '打开罗盘切换视图或周次' : null,
         customSemanticsActions: {
-          if (_covered(formatIsoDate(date.subtract(const Duration(days: 1))))) const CustomSemanticsAction(label: '前一天') : () => _step(-1),
-          if (_covered(formatIsoDate(date.add(const Duration(days: 1))))) const CustomSemanticsAction(label: '下一天') : () => _step(1),
+          if (_viewMode == TodayViewMode.daily && _covered(formatIsoDate(date.subtract(const Duration(days: 1))))) const CustomSemanticsAction(label: '前一天') : () => _step(-1),
+          if (_viewMode == TodayViewMode.daily && _covered(formatIsoDate(date.add(const Duration(days: 1))))) const CustomSemanticsAction(label: '下一天') : () => _step(1),
+          if (_canOpenCompass && week != null && week > 1) const CustomSemanticsAction(label: '上一周') : () => _selectWeek(week - 1),
+          if (_canOpenCompass && week != null && week < _weekCount) const CustomSemanticsAction(label: '下一周') : () => _selectWeek(week + 1),
+          if (_canOpenCompass)
+            CustomSemanticsAction(label: _viewMode == TodayViewMode.daily ? '切换到周课表' : '切换到日程') :
+                () => _setViewMode(_viewMode == TodayViewMode.daily ? TodayViewMode.week : TodayViewMode.daily),
         },
         // 日期快照保留布局状态，但颜色订阅当前主题，不能把创建快照时的明暗色固化。
-        // 窄屏、大字号下「10月19日 周一」一行放不下时（以前被截成「周」），星期换到第二行、和离今天多远写在一起（「周二 · 明天」），最多两行。
+        // 窄屏、大字号下「10月19日 周一」一行放不下时（以前被截成「周」），星期换到第二行、和周次、离今天多远写在一起，最多两行。
         child: ExcludeSemantics(child: Center(child: LayoutBuilder(builder: (context, constraints) {
-          // 日期就是这页的标题（顶栏去掉了「今天」大字），一号标题字半粗；离今天多远写在下面一行。
+          // 日期就是这页的标题（顶栏去掉了「今天」大字），一号标题字半粗；周次与离今天多远写在下面一行。
           final primary = _datePrimary.copyWith(color: CampusPalette.of(context).onSurface);
           final secondary = _dateSecondary.copyWith(color: CampusPalette.of(context).onSurfaceVariant);
           final full = '$year${date.month}月${date.day}日 $weekday';
           final fits = campusTextWidth(context, full, style: primary) <= constraints.maxWidth;
-          final second = fits ? relative : [weekday, ?relative].join(' · ');
+          final parts = [if (!fits) weekday, ?weekText, ?relative];
+          final second = parts.isEmpty ? null : parts.join(' · ');
           return Column(mainAxisSize: MainAxisSize.min, children: [
             Text(fits ? full : '$year${date.month}月${date.day}日', textAlign: TextAlign.center, maxLines: 1, style: primary),
-            if (second != null) Text(second, textAlign: TextAlign.center, maxLines: 1, style: secondary),
+            if (second != null) Text(second, textAlign: TextAlign.center, maxLines: 1, overflow: TextOverflow.ellipsis, style: secondary),
           ]);
         }))),
     );
@@ -676,7 +883,32 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
         return Row(children: [
           if (drawer != null) CampusGlassCircleButton(label: '侧栏', size: 44, onPressed: drawer.open, icon: const CampusMenuGlyph()) else const SizedBox(width: 44),
           const SizedBox(width: 8),
-          Expanded(child: date),
+          Expanded(
+            child: Listener(
+              behavior: HitTestBehavior.translucent,
+              // 长按已激活后若系统边缘触发 PointerCancelEvent，转入居中留驻态继续操作，不丢罗盘也不卡死。
+              onPointerCancel: (_) => _compass.handleHoldPointerCancel(),
+              child: RawGestureDetector(
+                key: _headerKey,
+                behavior: HitTestBehavior.translucent,
+                gestures: {
+                  if (_canOpenCompass)
+                    LongPressGestureRecognizer: GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+                      () => LongPressGestureRecognizer(
+                        duration: const Duration(milliseconds: 380),
+                        debugOwner: this,
+                      ),
+                      (recognizer) => recognizer
+                        ..onLongPressStart = ((details) => _beginCompassHold(details.globalPosition))
+                        ..onLongPressMoveUpdate = ((details) => _compass.updateHold(details.globalPosition))
+                        ..onLongPressEnd = ((_) => _compass.endHold())
+                        ..onLongPressCancel = (() => _compass.handleHoldPointerCancel()),
+                    ),
+                },
+                child: date,
+              ),
+            ),
+          ),
           const SizedBox(width: 8),
           CampusGlassCircleButton(label: _syncing ? '同步中' : '同步', size: 44, onPressed: _syncing || _choosing ? null : _chooseSync, icon: const CampusIcon(CampusIcons.sync, size: 20)),
         ]);
@@ -699,24 +931,42 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
       if (_syncing) CampusLoading(label: _syncProgress.label, inline: true, network: true, animating: !_syncProgress.waitingForInput),
       // [人工决策-2026-09-27 17:28:58] 切日只保留页面直接交接，不再叠胶囊让位与回位动画；状态胶囊、归位按钮保持。
       Expanded(child: Stack(fit: StackFit.expand, children: [
-        Positioned.fill(child: body),
+        Positioned.fill(
+          child: AnimatedSwitcher(
+            duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : campusEnter,
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeInCubic,
+            child: KeyedSubtree(key: ValueKey(_viewMode), child: body),
+          ),
+        ),
         returnCapsule,
       ])),
     ]);
   }
 
   @override
-  Widget build(BuildContext context) => TodayDateTransition(
-    date: _day, revision: _contentRevision, recenter: _recenter,
-    bodyInset: _bodyInset(context),
-    canSelect: (date) => !_loading && _readError == null && _covered(date),
-    onCommit: _selectDay,
-    frameBuilder: (date) => TodayDateFrame(
-      header: _dateHeader(date),
-      body: _loading ? Padding(padding: EdgeInsets.only(bottom: _obscured(context)), child: const Center(child: CampusLoading(label: '正在读取课表'))) : _dayContent(date),
-      scrollable: !_loading && _readError == null && _covered(date) && _spans(date).isNotEmpty,
+  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
+    valueListenable: _compass.open,
+    builder: (context, compassOpen, child) => PopScope(
+      canPop: !compassOpen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _compass.isOpen) _compass.dismiss();
+      },
+      child: child!,
     ),
-    builder: _layout,
+    child: TodayDateTransition(
+      date: _day, revision: _contentRevision, recenter: _recenter,
+      bodyInset: _viewMode == TodayViewMode.week ? CampusGap.small : _bodyInset(context),
+      adjacentDate: _adjacentDate,
+      canSelect: (date) => !_loading && _readError == null && _covered(date),
+      onCommit: _selectDay,
+      frameBuilder: (date) => TodayDateFrame(
+        header: _dateHeader(date),
+        body: _loading ? Padding(padding: EdgeInsets.only(bottom: _obscured(context)), child: const Center(child: CampusLoading(label: '正在读取课表'))) : _dayContent(date),
+        scrollable: !_loading && _readError == null && _covered(date) && (_viewMode == TodayViewMode.week || _spans(date).isNotEmpty),
+      ),
+      builder: _layout,
+    ),
   );
 
 }
