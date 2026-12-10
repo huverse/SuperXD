@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:superxd/application/campus_reminders.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/course_occurrence.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/week.dart';
@@ -118,7 +119,7 @@ class _ReminderDialogState extends State<_ReminderDialog> {
                       const SizedBox(height: 8),
                       CampusSwitchTile(
                         contentPadding: EdgeInsets.zero,
-                        title: Text(_ios ? '实时活动' : '状态栏胶囊'),
+                        title: Text(campusIsOhos ? '实况窗' : _ios ? '实时活动' : '状态栏胶囊'),
                         subtitle: const Text('开课前到下课显示倒计时'),
                         value: status.setting.live,
                         onChanged: _busy ? (_) {} : (value) => _save(term, ReminderSetting(enabled: true, leadMinutes: status.setting.leadMinutes, live: value)),
@@ -166,12 +167,12 @@ class _ReminderDialogState extends State<_ReminderDialog> {
         // 用户在系统里关了本应用的实时更新：照常提醒，只是不进胶囊。
         if (status.setting.live && status.capability.live && !status.capability.liveAllowed) ...[
           const SizedBox(height: 8),
-          Text(_ios ? '系统未允许实时活动，只发普通通知。' : '系统未允许状态栏胶囊，只显示为普通通知。', style: note),
+          Text(campusIsOhos ? '系统未允许实况窗，只发普通通知。' : _ios ? '系统未允许实时活动，只发普通通知。' : '系统未允许状态栏胶囊，只显示为普通通知。', style: note),
           const SizedBox(height: 8),
           FilledButton.icon(
             onPressed: _busy ? null : () => widget.reminders.port.requestLive(),
             icon: const CampusIcon(CampusIcons.settings),
-            label: Text(_ios ? '开启实时活动' : '开启胶囊'),
+            label: Text(campusIsOhos ? '开启实况窗' : _ios ? '开启实时活动' : '开启胶囊'),
           ),
         ],
       ],

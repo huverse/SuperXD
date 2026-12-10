@@ -321,3 +321,19 @@ class _CampusKnockShareScopeState extends State<CampusKnockShareScope> {
   @override
   Widget build(BuildContext context) => widget.child;
 }
+
+// 鸿蒙 FormKit 卡片管理器入口（API 18+）：一键拉起系统加桌预览页，将「今日课表」卡片添加到桌面。
+class CampusOhosWidget {
+  CampusOhosWidget._();
+  static const _channel = MethodChannel('superxd/course_widget');
+
+  static Future<bool> openFormManager() async {
+    if (!campusOhos) return false;
+    try {
+      return await _channel.invokeMethod<bool>('openFormManager') ?? false;
+    } catch (error, stack) {
+      campusLog('[OhosWidget] action=openFormManager errorType=${error.runtimeType}\n$stack');
+      return false;
+    }
+  }
+}

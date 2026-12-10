@@ -3,21 +3,26 @@ import { window } from '@kit.ArkUI';
 import { FlutterAbility, FlutterEngine } from '@ohos/flutter_ohos';
 import { GeneratedPluginRegistrant } from '../plugins/GeneratedPluginRegistrant';
 import { SuperXdAntiPeepPlugin } from '../plugins/SuperXdAntiPeepPlugin';
+import { SuperXdBackgroundSyncPlugin } from '../plugins/SuperXdBackgroundSyncPlugin';
 import { SuperXdBackupPlugin } from '../plugins/SuperXdBackupPlugin';
 import { SuperXdCalendarExportPlugin } from '../plugins/SuperXdCalendarExportPlugin';
 import { SuperXdChaoxingDevicePlugin } from '../plugins/SuperXdChaoxingDevicePlugin';
 import { SuperXdDiagnosticsPlugin } from '../plugins/SuperXdDiagnosticsPlugin';
 import { SuperXdGlassGuardPlugin } from '../plugins/SuperXdGlassGuardPlugin';
 import { SuperXdHostState } from '../plugins/SuperXdHostState';
+import { SuperXdLiveViewPlugin } from '../plugins/SuperXdLiveViewPlugin';
 import { SuperXdLocationPlugin } from '../plugins/SuperXdLocationPlugin';
 import { SuperXdNativeUiPlugin } from '../plugins/SuperXdNativeUiPlugin';
 import { SuperXdReminderPlugin } from '../plugins/SuperXdReminderPlugin';
 import { SuperXdScanKitPlugin } from '../plugins/SuperXdScanKitPlugin';
 import { SuperXdSensitiveClipboardPlugin } from '../plugins/SuperXdSensitiveClipboardPlugin';
 import { SuperXdSharePlugin } from '../plugins/SuperXdSharePlugin';
+import { SuperXdShortcutsPlugin } from '../plugins/SuperXdShortcutsPlugin';
 import { SuperXdSmartReachPlugin } from '../plugins/SuperXdSmartReachPlugin';
 import { SuperXdTabBarPlugin } from '../plugins/SuperXdTabBarPlugin';
 import { SuperXdToolboxFilesPlugin } from '../plugins/SuperXdToolboxFilesPlugin';
+import { SuperXdWidgetPlugin } from '../plugins/SuperXdWidgetPlugin';
+import { SuperXdZhuliBlePlugin } from '../plugins/SuperXdZhuliBlePlugin';
 
 export default class EntryAbility extends FlutterAbility {
   private nativeUiPlugin: SuperXdNativeUiPlugin | null = null;
@@ -25,7 +30,13 @@ export default class EntryAbility extends FlutterAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     SuperXdHostState.getInstance().setAbilityContext(this.context);
     SuperXdDiagnosticsPlugin.installWatcher(this.context);
+    SuperXdShortcutsPlugin.handleIncomingWant(want, false);
     super.onCreate(want, launchParam);
+  }
+
+  onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    super.onNewWant(want, launchParam);
+    SuperXdShortcutsPlugin.handleIncomingWant(want, true);
   }
 
   configureFlutterEngine(flutterEngine: FlutterEngine): void {
@@ -49,6 +60,11 @@ export default class EntryAbility extends FlutterAbility {
       plugins.add(new SuperXdChaoxingDevicePlugin());
       plugins.add(new SuperXdAntiPeepPlugin());
       plugins.add(new SuperXdReminderPlugin());
+      plugins.add(new SuperXdWidgetPlugin());
+      plugins.add(new SuperXdShortcutsPlugin());
+      plugins.add(new SuperXdLiveViewPlugin());
+      plugins.add(new SuperXdBackgroundSyncPlugin());
+      plugins.add(new SuperXdZhuliBlePlugin());
     }
   }
 

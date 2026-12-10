@@ -1,0 +1,114 @@
+import { workScheduler } from '@kit.BackgroundTasksKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import {
+  FlutterPlugin,
+  FlutterPluginBinding,
+  MethodCall,
+  MethodCallHandler,
+  MethodChannel,
+  MethodResult,
+} from '@ohos/flutter_ohos';
+
+const TAG = 'SuperXdBgSync';
+const CHANNEL_NAME = 'superxd/background_sync';
+const AUTO_SYNC_WORK_ID = 610100;
+const MIN_REPEAT_CYCLE_MINUTES = 20;
+
+/**
+ * HarmonyOS BackgroundTasksKit WorkScheduler bridge (`superxd/background_sync`):
+ * Schedules and cancels persistent deferred background tasks backed by
+ * `SuperXdSyncWorkAbility` (`WorkSchedulerExtensionAbility`).
+ */
+export class SuperXdBackgroundSyncPlugin implements FlutterPlugin, MethodCallHandler {
+  private channel: MethodChannel | null = null;
+
+  getUniqueClassName(): string {
+    return TAG;
+  }
+
+  onAttachedToEngine(binding: FlutterPluginBinding): void {
+    this.channel = new MethodChannel(binding.getBinaryMessenger(), CHANNEL_NAME);
+    this.channel.setMethodCallHandler(this);
+  }
+
+  onDetachedFromEngine(_binding: FlutterPluginBinding): void {
+    this.channel?.setMethodCallHandler(null);
+    this.channel = null;
+  }
+
+  onMethodCall(call: MethodCall, result: MethodResult): void {
+    switch (call.method) {
+      case 'schedule': {
+        const rawInterval = call.argument('intervalMinutes') as number | null;
+        const intervalMin = Math.max(MIN_REPEAT_CYCLE_MINUTES, rawInterval ?? 120);
+        this.scheduleWork(intervalMin, result);
+        break;
+      }
+      case 'cancel':
+        this.cancelWork(result);
+        break;
+      case 'status':
+        this.queryStatus(result);
+        break;
+      default:
+        result.notImplemented();
+        break;
+    }
+  }
+
+  private buildWorkInfo(repeatMinutes: number): workScheduler.WorkInfo {
+    return {
+      workId: AUTO_SYNC_WORK_ID,
+      bundleName: 'com.superxd.superxd',
+      abilityName: 'SuperXdSyncWorkAbility',
+      networkType: workScheduler.NetworkType.NETWORK_TYPE_ANY,
+      isRepeat: true,
+      repeatCycleTime: repeatMinutes * 60 * 1000,
+      isPersisted: true,
+    };
+  }
+
+  private scheduleWork(intervalMin: number, result: MethodResult): void {
+    const info = this.buildWorkInfo(intervalMin);
+    try {
+      try {
+        workScheduler.stopWork(info, true);
+      } catch (_) {
+      }
+      workScheduler.startWork(info);
+      hilog.info(0x0000, TAG, 'scheduled workId=%{public}d cycleMin=%{public}d', AUTO_SYNC_WORK_ID, intervalMin);
+      result.success(null);
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.warn(0x0000, TAG, 'startWork failed code=%{public}d msg=%{public}s', e.code ?? -1, e.message ?? '');
+      result.success(null);
+    }
+  }
+
+  private cancelWork(result: MethodResult): void {
+    const info = this.buildWorkInfo(MIN_REPEAT_CYCLE_MINUTES);
+    try {
+      workScheduler.stopWork(info, true);
+      hilog.info(0x0000, TAG, 'cancelled workId=%{public}d', AUTO_SYNC_WORK_ID);
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.debug(0x0000, TAG, 'stopWork ignored code=%{public}d', e.code ?? -1);
+    }
+    result.success(null);
+  }
+
+  private queryStatus(result: MethodResult): void {
+    workScheduler.getWorkStatus(AUTO_SYNC_WORK_ID).then((info: workScheduler.WorkInfo) => {
+      const out = new Map<string, Object>();
+      out.set('scheduled', true);
+      out.set('workId', info.workId);
+      out.set('repeatCycleTime', info.repeatCycleTime ?? 0);
+      result.success(out);
+    }).catch(() => {
+      const out = new Map<string, Object>();
+      out.set('scheduled', false);
+      result.success(out);
+    });
+  }
+}

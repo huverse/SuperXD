@@ -288,14 +288,28 @@ class _DeveloperPageState extends State<DeveloperPage> {
             ])),
             if (campusIsOhos) ...[
               const SizedBox(height: 16),
-              CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: ListTile(
-                contentPadding: const EdgeInsets.symmetric(horizontal: 20),
-                leading: const CampusIcon(CampusIcons.palette),
-                title: const Text('鸿蒙底栏对比'),
-                subtitle: const Text('HdsTabs 原生沉浸光感 vs 自绘果冻底栏'),
-                trailing: const CampusIcon(CampusIcons.next),
-                onTap: () => unawaited(Navigator.push(context, CampusPageRoute<void>(name: 'OhosTabBarComparePage', builder: (_) => const _OhosTabBarComparePage()))),
-              )),
+              CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(mainAxisSize: MainAxisSize.min, children: [
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+                  leading: const CampusIcon(CampusIcons.palette),
+                  title: const Text('鸿蒙底栏对比'),
+                  subtitle: const Text('HdsTabs 原生沉浸光感 vs 自绘果冻底栏'),
+                  trailing: const CampusIcon(CampusIcons.next),
+                  onTap: () => unawaited(Navigator.push(context, CampusPageRoute<void>(name: 'OhosTabBarComparePage', builder: (_) => const _OhosTabBarComparePage()))),
+                ),
+                const Divider(height: 1, indent: 20, endIndent: 20),
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+                  leading: const CampusIcon(CampusIcons.today),
+                  title: const Text('添加课表桌面卡片'),
+                  subtitle: const Text('拉起系统卡片加桌页'),
+                  trailing: const CampusIcon(CampusIcons.next),
+                  onTap: () async {
+                    final ok = await CampusOhosWidget.openFormManager();
+                    if (!ok && context.mounted) showCampusToast(context, '请长按桌面图标添加今日课表卡片');
+                  },
+                ),
+              ])),
             ],
           ],
         ),

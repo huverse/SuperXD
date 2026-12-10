@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/device/app_shortcuts.dart';
+import 'package:superxd/device/background_sync.dart';
+import 'package:superxd/device/ble_nearby_radio.dart';
 import 'package:superxd/device/diagnostic_device.dart';
 import 'package:superxd/device/home_widget_publisher.dart';
 import 'package:superxd/device/notification_reminders.dart';
@@ -10,12 +12,14 @@ import 'package:superxd/domain/app_shortcut.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/compact_storage.dart';
 import 'package:superxd/domain/course_widget.dart';
+import 'package:superxd/domain/nearby_radio.dart';
 import 'package:superxd/domain/rollout.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/page/developer_page.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
+import 'package:superxd/toolbox/life/zhuli/zhuli_ble.dart';
 
 void main() {
   tearDown(() {
@@ -123,9 +127,10 @@ void main() {
     expect(statements, isEmpty);
   });
 
-  test('原生鸿蒙日志拉取命令输出 hdc file recv，且未接入的 Phase 2/3 系统通道静默跳过', () async {
+  test('原生鸿蒙日志拉取命令输出 hdc file recv，且全部 Phase 2/3 原生通道正常调度', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     debugCampusOsOverride = CampusOs.ohos;
+    debugCampusOhosOverride = true;
     expect(
       developerPullLogsCommand('/data/storage/el2/base/files/device_only/logs'),
       'hdc file recv /data/app/el2/100/base/com.superxd.superxd/files/device_only/logs .',
@@ -134,28 +139,67 @@ void main() {
       developerPullLogsCommand('/storage/emulated/0/Android/data/com.superxd/logs', isOhos: false),
       'adb pull /storage/emulated/0/Android/data/com.superxd/logs',
     );
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     final reminderCalls = <String>[];
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
-      const MethodChannel('superxd/course_reminder'),
-      (call) async {
-        reminderCalls.add(call.method);
-        if (call.method == 'capability') return {'notifications': true, 'exact': true, 'live': false, 'liveAllowed': false, 'limit': 28};
-        if (call.method == 'requestNotifications') return true;
-        return null;
-      },
-    );
-    addTearDown(() => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('superxd/course_reminder'), null));
+    final liveCalls = <String>[];
+    final widgetCalls = <String>[];
+    final shortcutCalls = <String>[];
+    final bgSyncCalls = <String>[];
+    final bleCalls = <String>[];
+    messenger.setMockMethodCallHandler(const MethodChannel('superxd/course_reminder'), (call) async {
+      reminderCalls.add(call.method);
+      if (call.method == 'capability') return {'notifications': true, 'exact': true, 'live': false, 'liveAllowed': false, 'limit': 28};
+      if (call.method == 'requestNotifications') return true;
+      return null;
+    });
+    messenger.setMockMethodCallHandler(const MethodChannel('superxd/course_live'), (call) async {
+      liveCalls.add(call.method);
+      if (call.method == 'capability') return {'live': true, 'allowed': true};
+      return null;
+    });
+    messenger.setMockMethodCallHandler(const MethodChannel('superxd/course_widget'), (call) async {
+      widgetCalls.add(call.method);
+      if (call.method == 'openFormManager') return true;
+      return null;
+    });
+    messenger.setMockMethodCallHandler(const MethodChannel('superxd/app_shortcuts'), (call) async {
+      shortcutCalls.add(call.method);
+      if (call.method == 'takeLaunch') return 'express.identity';
+      if (call.method == 'pin') return false;
+      return null;
+    });
+    messenger.setMockMethodCallHandler(const MethodChannel('superxd/background_sync'), (call) async {
+      bgSyncCalls.add(call.method);
+      return null;
+    });
+    messenger.setMockMethodCallHandler(const MethodChannel('superxd/ohos_zhuli_ble'), (call) async {
+      bleCalls.add(call.method);
+      if (call.method == 'checkPermission') return true;
+      if (call.method == 'state') return 'off';
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(const MethodChannel('superxd/course_reminder'), null);
+      messenger.setMockMethodCallHandler(const MethodChannel('superxd/course_live'), null);
+      messenger.setMockMethodCallHandler(const MethodChannel('superxd/course_widget'), null);
+      messenger.setMockMethodCallHandler(const MethodChannel('superxd/app_shortcuts'), null);
+      messenger.setMockMethodCallHandler(const MethodChannel('superxd/background_sync'), null);
+      messenger.setMockMethodCallHandler(const MethodChannel('superxd/ohos_zhuli_ble'), null);
+    });
 
     final reminders = NotificationReminders();
     final cap = await reminders.capability();
     expect(cap.notifications, isTrue);
     expect(cap.exact, isTrue);
+    expect(cap.live, isTrue);
+    expect(cap.liveAllowed, isTrue);
     expect(cap.limit, 28);
     expect(await reminders.requestNotifications(), isTrue);
     await reminders.requestExact();
     await reminders.requestLive();
-    await reminders.replace(const [], exact: true, live: false);
+    await reminders.replace(const [], exact: true, live: true);
     expect(reminderCalls, ['capability', 'requestNotifications', 'replace']);
+    expect(liveCalls, ['capability', 'openSettings', 'replace']);
 
     expect(parseSmartReachHand('left'), SmartReachHand.left);
     expect(parseSmartReachHand('right'), SmartReachHand.right);
@@ -169,11 +213,28 @@ void main() {
       light: WidgetPalette(background: 0xFFFFFFFF, text: 0xFF000000, secondary: 0xFF666666),
       dark: WidgetPalette(background: 0xFF000000, text: 0xFFFFFFFF, secondary: 0xFF999999),
     ));
+    expect(await CampusOhosWidget.openFormManager(), isTrue);
+    expect(widgetCalls, ['publish', 'theme', 'openFormManager']);
 
     final shortcuts = ChannelAppShortcuts();
-    expect(await shortcuts.takeLaunch(), isNull);
+    expect(await shortcuts.takeLaunch(), 'express.identity');
     await shortcuts.publish(const []);
     expect(await shortcuts.pin(AppShortcut(id: 'demo', label: '示例', icon: Uint8List(0))), isFalse);
+    expect(shortcutCalls, ['takeLaunch', 'publish', 'pin']);
+
+    final scheduler = WorkmanagerSyncScheduler(() {});
+    await scheduler.schedule(const Duration(hours: 2), delay: const Duration(minutes: 15));
+    await scheduler.cancel();
+    expect(bgSyncCalls, ['schedule', 'cancel']);
+
+    final bleLink = createZhuliBleLink();
+    expect(bleLink, isA<OhosZhuliBleLink>());
+    await expectLater(bleLink.connect(bleName: 'XN001', bleMac: 'AA:BB:CC:DD:EE:FF'), throwsA(isA<Object>()));
+    expect(bleCalls, ['checkPermission', 'state']);
+
+    final nearby = BleNearbyRadio();
+    await nearby.start(presence: () => Uint8List(0), onPayload: (_) async => false);
+    expect(nearby.state, NearbyRadioState.unsupported);
   });
 
   test('原生鸿蒙 API 23+ 启用系统 HdsTabs 底栏，API 17–22 自动回退自绘果冻栏', () {

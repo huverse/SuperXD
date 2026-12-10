@@ -44,6 +44,12 @@
               "action.system.home"
             ]
           }
+        ],
+        "metadata": [
+          {
+            "name": "ohos.ability.shortcuts",
+            "resource": "$profile:shortcuts_config"
+          }
         ]
       }
     ],
@@ -59,6 +65,26 @@
             "resource": "$profile:backup_config"
           }
         ]
+      },
+      {
+        "name": "SuperXdFormAbility",
+        "srcEntry": "./ets/widget/SuperXdFormAbility.ets",
+        "label": "$string:widget_course_name",
+        "description": "$string:widget_course_desc",
+        "type": "form",
+        "exported": true,
+        "metadata": [
+          {
+            "name": "ohos.extension.form",
+            "resource": "$profile:form_config"
+          }
+        ]
+      },
+      {
+        "name": "SuperXdSyncWorkAbility",
+        "srcEntry": "./ets/work/SuperXdSyncWorkAbility.ets",
+        "type": "workScheduler",
+        "exported": false
       }
     ],
     "requestPermissions": [
@@ -103,6 +129,16 @@
       {
         "name": "ohos.permission.APP_TRACKING_CONSENT",
         "reason": "$string:perm_oaid_reason",
+        "usedScene": {
+          "abilities": [
+            "EntryAbility"
+          ],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.ACCESS_BLUETOOTH",
+        "reason": "$string:perm_bluetooth_reason",
         "usedScene": {
           "abilities": [
             "EntryAbility"

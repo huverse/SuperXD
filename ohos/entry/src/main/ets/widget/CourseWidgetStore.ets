@@ -1,0 +1,352 @@
+import { common } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+
+const TAG = 'CourseWidgetStore';
+const PREFS_NAME = 'superxd_course_widget';
+const KEY_SNAPSHOT = 'snapshot_json';
+const KEY_THEME = 'theme_json';
+const KEY_FORM_IDS = 'form_ids';
+
+export interface WidgetCourseItem {
+  start: number;
+  end: number;
+  date: string;
+  startText: string;
+  endText: string;
+  name: string;
+  place: string;
+}
+
+interface WidgetSnapshotJson {
+  status?: string;
+  until?: number | null;
+  items?: Array<WidgetCourseItem>;
+}
+
+interface WidgetPaletteJson {
+  background?: number;
+  text?: number;
+  secondary?: number;
+}
+
+interface WidgetThemeJson {
+  mode?: string;
+  light?: WidgetPaletteJson;
+  dark?: WidgetPaletteJson;
+}
+
+export interface CourseCardRow {
+  time: string;
+  name: string;
+  place: string;
+  ongoing: boolean;
+}
+
+export interface CourseCardBindData {
+  dimension: number;
+  header: string;
+  emptyHint: string;
+  hasCourse: boolean;
+  primaryBadge: string;
+  primaryName: string;
+  primaryTime: string;
+  primaryPlace: string;
+  secondaryName: string;
+  secondaryTime: string;
+  secondaryPlace: string;
+  hasSecondary: boolean;
+  rowsJson: string;
+  bgHex: string;
+  textHex: string;
+  subHex: string;
+  accentHex: string;
+  updatedAt: string;
+}
+
+function argbToHex(argb: number | undefined, fallback: string): string {
+  if (typeof argb !== 'number') {
+    return fallback;
+  }
+  const rgb = (argb & 0x00FFFFFF) >>> 0;
+  return `#${rgb.toString(16).padStart(6, '0').toUpperCase()}`;
+}
+
+function campusTodayDate(nowMs: number): string {
+  const cst = new Date(nowMs + 8 * 3600 * 1000);
+  const y = cst.getUTCFullYear().toString().padStart(4, '0');
+  const m = (cst.getUTCMonth() + 1).toString().padStart(2, '0');
+  const d = cst.getUTCDate().toString().padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function campusClockText(nowMs: number): string {
+  const cst = new Date(nowMs + 8 * 3600 * 1000);
+  const hh = cst.getUTCHours().toString().padStart(2, '0');
+  const mm = cst.getUTCMinutes().toString().padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function openPrefs(context: common.Context): preferences.Preferences | null {
+  try {
+    // Use ApplicationContext so EntryAbility, FormExtensionAbility, and
+    // WorkSchedulerExtensionAbility all share the exact same preferences file.
+    return preferences.getPreferencesSync(context.getApplicationContext(), { name: PREFS_NAME });
+  } catch (err) {
+    hilog.warn(0x0000, TAG, 'openPrefs failed: %{public}s', JSON.stringify(err));
+    return null;
+  }
+}
+
+export class CourseWidgetStore {
+  static saveSnapshot(context: common.Context, json: string): void {
+    const store = openPrefs(context);
+    if (store === null) {
+      return;
+    }
+    try {
+      store.putSync(KEY_SNAPSHOT, json);
+      store.flush();
+    } catch (_) {
+    }
+  }
+
+  static saveTheme(context: common.Context, json: string): void {
+    const store = openPrefs(context);
+    if (store === null) {
+      return;
+    }
+    try {
+      store.putSync(KEY_THEME, json);
+      store.flush();
+    } catch (_) {
+    }
+  }
+
+  static addFormId(context: common.Context, formId: string): void {
+    const ids = CourseWidgetStore.getFormIds(context);
+    if (ids.indexOf(formId) >= 0) {
+      return;
+    }
+    ids.push(formId);
+    CourseWidgetStore.saveFormIds(context, ids);
+  }
+
+  static removeFormId(context: common.Context, formId: string): void {
+    const ids = CourseWidgetStore.getFormIds(context);
+    const next: Array<string> = [];
+    for (let i = 0; i < ids.length; i++) {
+      if (ids[i] !== formId) {
+        next.push(ids[i]);
+      }
+    }
+    CourseWidgetStore.saveFormIds(context, next);
+  }
+
+  static getFormIds(context: common.Context): Array<string> {
+    const store = openPrefs(context);
+    if (store === null) {
+      return [];
+    }
+    try {
+      const raw = store.getSync(KEY_FORM_IDS, '') as string;
+      if (raw.length === 0) {
+        return [];
+      }
+      const parts = raw.split(',');
+      const ids: Array<string> = [];
+      for (let i = 0; i < parts.length; i++) {
+        if (parts[i].length > 0) {
+          ids.push(parts[i]);
+        }
+      }
+      return ids;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  private static saveFormIds(context: common.Context, ids: Array<string>): void {
+    const store = openPrefs(context);
+    if (store === null) {
+      return;
+    }
+    try {
+      store.putSync(KEY_FORM_IDS, ids.join(','));
+      store.flush();
+    } catch (_) {
+    }
+  }
+
+  static saveFormDimension(context: common.Context, formId: string, dimension: number): void {
+    const store = openPrefs(context);
+    if (store === null || formId.length === 0) {
+      return;
+    }
+    try {
+      store.putSync(`form_dim_${formId}`, dimension);
+      store.flush();
+    } catch (_) {
+    }
+  }
+
+  static getFormDimension(context: common.Context, formId: string): number {
+    const store = openPrefs(context);
+    if (store === null || formId.length === 0) {
+      return 3;
+    }
+    try {
+      const val = store.getSync(`form_dim_${formId}`, 3) as number;
+      return typeof val === 'number' && val >= 2 && val <= 4 ? val : 3;
+    } catch (_) {
+      return 3;
+    }
+  }
+
+  static buildBindData(context: common.Context, dimension: number = 3): CourseCardBindData {
+    const nowMs = Date.now();
+    const today = campusTodayDate(nowMs);
+    const updatedAt = campusClockText(nowMs);
+    const store = openPrefs(context);
+    let snapshotRaw = '';
+    let themeRaw = '';
+    if (store !== null) {
+      try {
+        snapshotRaw = store.getSync(KEY_SNAPSHOT, '') as string;
+        themeRaw = store.getSync(KEY_THEME, '') as string;
+      } catch (_) {
+      }
+    }
+
+    let bgHex = '#141B24';
+    let textHex = '#F1F5F9';
+    let subHex = '#94A3B8';
+    const accentHex = '#4C8DF6';
+    if (themeRaw.length > 0) {
+      try {
+        const theme = JSON.parse(themeRaw) as WidgetThemeJson;
+        const palette = theme.mode === 'light' ? theme.light : theme.dark;
+        if (palette) {
+          bgHex = argbToHex(palette.background, bgHex);
+          textHex = argbToHex(palette.text, textHex);
+          subHex = argbToHex(palette.secondary, subHex);
+        }
+      } catch (_) {
+      }
+    }
+
+    const fallback: CourseCardBindData = {
+      dimension: dimension,
+      header: '今日课表',
+      emptyHint: '打开 SuperXD 同步课表',
+      hasCourse: false,
+      primaryBadge: '',
+      primaryName: '',
+      primaryTime: '',
+      primaryPlace: '',
+      secondaryName: '',
+      secondaryTime: '',
+      secondaryPlace: '',
+      hasSecondary: false,
+      rowsJson: '[]',
+      bgHex: bgHex,
+      textHex: textHex,
+      subHex: subHex,
+      accentHex: accentHex,
+      updatedAt: updatedAt,
+    };
+
+    if (snapshotRaw.length === 0) {
+      return fallback;
+    }
+
+    try {
+      const snap = JSON.parse(snapshotRaw) as WidgetSnapshotJson;
+      const status = snap.status ?? 'ready';
+      if (status === 'signedOut') {
+        fallback.emptyHint = '打开 SuperXD 登录教务';
+        return fallback;
+      }
+      if (status === 'noTermStart') {
+        fallback.emptyHint = '请先设置开学日';
+        return fallback;
+      }
+      if (status === 'noBells') {
+        fallback.emptyHint = '缺少作息时间';
+        return fallback;
+      }
+      if (typeof snap.until === 'number' && nowMs > snap.until) {
+        fallback.emptyHint = '课表已过期，点此刷新';
+        return fallback;
+      }
+      const allItems = Array.isArray(snap.items) ? snap.items : [];
+      const todayItems: Array<WidgetCourseItem> = [];
+      const upcoming: Array<WidgetCourseItem> = [];
+      for (let i = 0; i < allItems.length; i++) {
+        const it = allItems[i];
+        if (it.date === today) {
+          todayItems.push(it);
+        }
+        if (it.end > nowMs) {
+          upcoming.push(it);
+        }
+      }
+
+      if (upcoming.length === 0) {
+        fallback.emptyHint = todayItems.length > 0 ? '今天课程已全部结束' : '今天没有课';
+        return fallback;
+      }
+
+      const first = upcoming[0];
+      const targetDate = first.date;
+      const ongoing = first.start <= nowMs && first.end > nowMs;
+      const targetDayItems: Array<WidgetCourseItem> = [];
+      for (let i = 0; i < upcoming.length; i++) {
+        if (upcoming[i].date === targetDate) {
+          targetDayItems.push(upcoming[i]);
+        }
+      }
+
+      const rows: Array<CourseCardRow> = [];
+      const maxRows = Math.min(targetDayItems.length, 6);
+      for (let i = 0; i < maxRows; i++) {
+        const r = targetDayItems[i];
+        rows.push({
+          time: `${r.startText}-${r.endText}`,
+          name: r.name,
+          place: r.place,
+          ongoing: r.start <= nowMs && r.end > nowMs,
+        });
+      }
+
+      const hasSec = targetDayItems.length > 1;
+      const sec = hasSec ? targetDayItems[1] : null;
+      const header = targetDate === today
+        ? `今日课表 · 剩余${targetDayItems.length}节`
+        : `${targetDate.substring(5)} 课表 · 共${targetDayItems.length}节`;
+      return {
+        dimension: dimension,
+        header: header,
+        emptyHint: '',
+        hasCourse: true,
+        primaryBadge: ongoing ? '上课中' : (targetDate === today ? '下一节' : targetDate.substring(5)),
+        primaryName: first.name,
+        primaryTime: `${first.startText} - ${first.endText}`,
+        primaryPlace: first.place.length > 0 ? first.place : '未标注地点',
+        secondaryName: sec !== null ? sec.name : '',
+        secondaryTime: sec !== null ? `${sec.startText} - ${sec.endText}` : '',
+        secondaryPlace: sec !== null ? (sec.place.length > 0 ? sec.place : '未标注地点') : '',
+        hasSecondary: hasSec,
+        rowsJson: JSON.stringify(rows),
+        bgHex: bgHex,
+        textHex: textHex,
+        subHex: subHex,
+        accentHex: accentHex,
+        updatedAt: updatedAt,
+      };
+    } catch (err) {
+      hilog.warn(0x0000, TAG, 'buildBindData parse failed: %{public}s', JSON.stringify(err));
+      return fallback;
+    }
+  }
+}

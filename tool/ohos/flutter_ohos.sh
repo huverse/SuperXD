@@ -146,6 +146,13 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 cp "$OVERRIDES_SRC" "$OVERRIDES_DST"
+OVERRIDES_HASH_FILE=".dart_tool/ohos_overrides.sha256"
+CUR_HASH="$(sha256sum "$OVERRIDES_SRC" | awk '{print $1}')"
+PREV_HASH="$(cat "$OVERRIDES_HASH_FILE" 2>/dev/null || true)"
+if [[ "$CUR_HASH" != "$PREV_HASH" ]]; then
+  rm -f "$OHOS_LOCK_CACHE" .dart_tool/package_config.json
+  printf '%s\n' "$CUR_HASH" > "$OVERRIDES_HASH_FILE"
+fi
 if [[ -f "$OHOS_LOCK_CACHE" ]]; then
   cp -p "$OHOS_LOCK_CACHE" pubspec.lock
 fi

@@ -45,11 +45,16 @@ class NotificationReminders implements CourseReminderPort {
   Future<ReminderCapability> capability() async {
     if (campusIsOhos) {
       final raw = await _ohosReminder.invokeMapMethod<String, Object?>('capability');
+      Map<String, Object?>? live;
+      try {
+        live = await _live.invokeMapMethod<String, Object?>('capability');
+      } catch (_) {
+      }
       return ReminderCapability(
         notifications: raw?['notifications'] == true,
         exact: raw?['exact'] != false,
-        live: raw?['live'] == true,
-        liveAllowed: raw?['liveAllowed'] == true,
+        live: live?['live'] == true || raw?['live'] == true,
+        liveAllowed: live?['allowed'] == true || raw?['liveAllowed'] == true,
         limit: raw?['limit'] is int ? raw!['limit']! as int : 28,
       );
     }
@@ -82,7 +87,7 @@ class NotificationReminders implements CourseReminderPort {
   }
 
   @override
-  Future<void> requestLive() => campusIsOhos ? Future<void>.value() : _live.invokeMethod<void>('openSettings');
+  Future<void> requestLive() => _live.invokeMethod<void>('openSettings');
 
   @override
   Future<void> replace(List<PlannedReminder> reminders, {required bool exact, required bool live}) async {
@@ -106,6 +111,24 @@ class NotificationReminders implements CourseReminderPort {
       ];
       final signature = jsonEncode(encoded);
       await _ohosReminder.invokeMethod<void>('replace', {'items': encoded, 'signature': signature});
+      try {
+        await _live.invokeMethod<void>('replace', {
+          'items': jsonEncode([
+            if (live)
+              for (final reminder in reminders.take(28))
+                {
+                  'key': reminder.occurrence.key,
+                  'fireAt': reminder.fireAt.millisecondsSinceEpoch,
+                  'start': reminder.occurrence.start.millisecondsSinceEpoch,
+                  'end': reminder.occurrence.end.millisecondsSinceEpoch,
+                  'title': reminder.title,
+                  'before': reminder.body,
+                  'during': ['上课中 · 至${formatCampusClock(reminder.occurrence.end)}', if (reminder.occurrence.meeting.place.isNotEmpty) reminder.occurrence.meeting.place].join(' · '),
+                },
+          ]),
+        });
+      } catch (_) {
+      }
       return;
     }
     await _initialize();

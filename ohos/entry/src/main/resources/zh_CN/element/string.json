@@ -19,6 +19,26 @@
     {
       "name": "perm_oaid_reason",
       "value": "用于学习通签到生成稳定的设备标识，拒绝后将改用本机随机码"
+    },
+    {
+      "name": "perm_bluetooth_reason",
+      "value": "用于在百宝箱中连接水控机等校园低功耗蓝牙设备"
+    },
+    {
+      "name": "widget_course_name",
+      "value": "今日课表"
+    },
+    {
+      "name": "widget_course_desc",
+      "value": "在桌面查看当前与下一节课的时间和教室"
+    },
+    {
+      "name": "shortcut_express_identity",
+      "value": "取件身份码"
+    },
+    {
+      "name": "shortcut_zhuli_scan",
+      "value": "扫码洗浴"
     }
   ]
 }
