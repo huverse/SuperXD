@@ -52,7 +52,18 @@ List<CourseRecord> _sampleCourses() => [
       CourseMeeting(weekday: 1, periodStart: 1, periodEnd: 2, place: '博学楼210', weeks: [2]),
     ],
   ),
-  // 非本周课程（仅第 3 周有课，第 2 周应淡显在空闲格）。
+  // 第 2 周有效课程，使本周自适应节数落到第 6 节（而非作息表的 10 节）。
+  CourseRecord(
+    courseCode: 'CS204',
+    courseName: '计算机网络',
+    sectionId: 'S5',
+    credit: 3,
+    teacherName: '赵老师',
+    meetings: [
+      CourseMeeting(weekday: 4, periodStart: 5, periodEnd: 6, place: '知行楼408', weeks: [2]),
+    ],
+  ),
+  // 非本周课程（落在 1–6 节范围内，第 2 周应淡显在空闲格）。
   CourseRecord(
     courseCode: 'MA202',
     courseName: '概率论与数理统计',
@@ -61,6 +72,17 @@ List<CourseRecord> _sampleCourses() => [
     teacherName: '周老师',
     meetings: [
       CourseMeeting(weekday: 2, periodStart: 5, periodEnd: 6, place: '致远楼506', weeks: [3]),
+    ],
+  ),
+  // 非本周晚课（第 9–10 节）：第 2 周本周无晚课，不应把第 2 周撑出空排 7–10 节。
+  CourseRecord(
+    courseCode: 'GE301',
+    courseName: '科技史导论',
+    sectionId: 'S6',
+    credit: 1,
+    teacherName: '孙老师',
+    meetings: [
+      CourseMeeting(weekday: 5, periodStart: 9, periodEnd: 10, place: '阶梯教室101', weeks: [3]),
     ],
   ),
   // 非本周课程但与本周课冲突：不应覆盖本周课。
@@ -109,6 +131,127 @@ void main() {
     expect(wednesday, hasLength(1));
     expect(wednesday.single.inCurrentWeek, isTrue);
     expect(wednesday.single.primary.course.courseName, '数据结构');
+  });
+
+  test('resolveAdaptivePeriodCount 按本周实际节数自适应，不被作息表 10 节或非本周晚课撑空排', () {
+    // 第 2 周本周最高到第 6 节（尽管作息表有 10 节、且第 3 周有 9–10 节非本周课）：只展示 6 节。
+    final week2Blocks = layoutWeekBlocks(
+      courses: _sampleCourses(),
+      week: 2,
+      weekdays: const [1, 2, 3, 4, 5, 6, 7],
+    );
+    expect(resolveAdaptivePeriodCount(blocks: week2Blocks, bells: _bells), 6);
+
+    // 第 3 周实际有第 9–10 节晚课：自动扩展到 10 节。
+    final week3Blocks = layoutWeekBlocks(
+      courses: _sampleCourses(),
+      week: 3,
+      weekdays: const [1, 2, 3, 4, 5, 6, 7],
+    );
+    expect(resolveAdaptivePeriodCount(blocks: week3Blocks, bells: _bells), 10);
+
+    // 仅第 1–2 节有课时保留 4 节上午骨架；完全空课周按作息夹紧至 8 节。
+    final morningOnly = [
+      WeekGridBlock(
+        weekday: 1,
+        start: 1,
+        end: 2,
+        inCurrentWeek: true,
+        entries: [
+          WeekCourseEntry(
+            course: _sampleCourses().first,
+            meeting: _sampleCourses().first.meetings.first,
+            inCurrentWeek: true,
+          ),
+        ],
+      ),
+    ];
+    expect(resolveAdaptivePeriodCount(blocks: morningOnly, bells: _bells), 4);
+    expect(resolveAdaptivePeriodCount(blocks: const [], bells: _bells), 8);
+    expect(resolveAdaptivePeriodCount(blocks: morningOnly, bells: _bells, fixedPeriodCount: 12), 12);
+  });
+
+  test('罗盘人机布局、赤道滞回与顶栏水平防断触选周', () {
+    // 1. 屏幕中段布局与上方无遮挡 HUD 间距检查（竖屏标准、紧凑与横屏）。
+    for (final (size, padding, anchor) in [
+      (const Size(390, 844), const EdgeInsets.only(top: 48, bottom: 34), const Rect.fromLTWH(64, 48, 262, 56)),
+      (const Size(360, 640), EdgeInsets.zero, const Rect.fromLTWH(56, 4, 248, 56)),
+      (const Size(740, 420), EdgeInsets.zero, const Rect.fromLTWH(120, 4, 500, 56)),
+    ]) {
+      final layout = computeCompassLayout(overlaySize: size, safePadding: padding, anchorRect: anchor);
+      expect(layout.hudRect.bottom, lessThanOrEqualTo(layout.dialRect.top - 10), reason: 'HUD 固定在罗盘上方不重叠 $size');
+      expect(layout.dialRect.top, greaterThanOrEqualTo(anchor.bottom + 80), reason: '罗盘远离顶部状态栏与顶栏 $size');
+      expect(layout.dialRect.bottom, lessThanOrEqualTo(size.height - padding.bottom), reason: '罗盘不超出底部安全区 $size');
+    }
+
+    // 2. 赤道滞回：在上半圆滑至左端第 1 周或右端末周略向下偏（dy=+18），仍稳定锁定选周，不误跳视图切换。
+    final edgeLeftDip = resolveCompassVector(
+      delta: const Offset(-100, 18),
+      deadzone: 18,
+      weekCount: 18,
+      currentWeek: 10,
+      currentMode: TodayViewMode.daily,
+      previousZone: CompassZone.upperWeek,
+      previousMode: TodayViewMode.daily,
+    );
+    final edgeRightDip = resolveCompassVector(
+      delta: const Offset(100, 18),
+      deadzone: 18,
+      weekCount: 18,
+      currentWeek: 10,
+      currentMode: TodayViewMode.daily,
+      previousZone: CompassZone.upperWeek,
+      previousMode: TodayViewMode.daily,
+    );
+    expect((edgeLeftDip.zone, edgeLeftDip.week), (CompassZone.upperWeek, 1));
+    expect((edgeRightDip.zone, edgeRightDip.week), (CompassZone.upperWeek, 18));
+
+    // 明显滑入下半圆扇区后，正常切换至视图模式。
+    final deepLower = resolveCompassVector(
+      delta: const Offset(48, 64),
+      deadzone: 18,
+      weekCount: 18,
+      currentWeek: 10,
+      currentMode: TodayViewMode.daily,
+      previousZone: CompassZone.upperWeek,
+      previousMode: TodayViewMode.daily,
+    );
+    expect((deepLower.zone, deepLower.mode), (CompassZone.lowerMode, TodayViewMode.week));
+
+    // 3. 顶栏连续长按水平左右滑即可选周（dy=0 或轻微下偏 +10，无需向上顶入状态栏）。
+    final layout = computeCompassLayout(
+      overlaySize: const Size(390, 844),
+      safePadding: const EdgeInsets.only(top: 48, bottom: 34),
+      anchorRect: const Rect.fromLTWH(64, 48, 262, 56),
+    );
+    const origin = Offset(195, 76);
+    final horizRight = resolveHoldCompassVector(
+      origin: origin,
+      globalPosition: origin + const Offset(54, 6),
+      layout: layout,
+      capturedByDial: false,
+      weekCount: 20,
+      currentWeek: 12,
+      currentMode: TodayViewMode.daily,
+      previousZone: CompassZone.neutral,
+      previousMode: TodayViewMode.daily,
+    );
+    expect(horizRight.zone, CompassZone.upperWeek);
+    expect(horizRight.week, greaterThan(12));
+
+    // 4. 手指直接滑入居中罗盘上半圆时，1:1 按视觉圆心映射周次。
+    final onDialUpper = resolveHoldCompassVector(
+      origin: origin,
+      globalPosition: layout.dialCenter + const Offset(-88, -24),
+      layout: layout,
+      capturedByDial: true,
+      weekCount: 20,
+      currentWeek: 12,
+      currentMode: TodayViewMode.daily,
+      previousZone: CompassZone.neutral,
+      previousMode: TodayViewMode.daily,
+    );
+    expect((onDialUpper.zone, onDialUpper.week), (CompassZone.upperWeek, 1));
   });
 
   test('罗盘向量解析：死区、上半圆单调选周、下半圆切换与单周兜底', () {
@@ -232,6 +375,9 @@ void main() {
       expect(tester.takeException(), isNull, reason: '${palette.id} ${palette.brightness} ×$scale');
       expect(find.text('非本周'), findsOneWidget);
       expect(find.text('2'), findsWidgets);
+      // 第 2 周本周课程只到第 6 节：时间轴自适应为 6 节，不再画出空排 9–10 节与超出范围的非本周晚课。
+      expect(find.text('19:00'), findsNothing);
+      expect(find.text('科技史导论'), findsNothing);
     }
 
     // 点重叠槽位（周一第 1–2 节）弹出课程列表，选「学术写作指导」回调正确。

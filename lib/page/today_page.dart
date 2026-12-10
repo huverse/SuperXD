@@ -448,7 +448,14 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
     final active = TickerMode.valuesOf(context).enabled;
     final reactivated = _branchActive == false && active;
     _branchActive = active;
-    if (!active && _compass.isOpen) _compass.dismiss(immediate: true);
+    if (!active && _compass.isOpen) {
+      _compass.dismiss(immediate: true, notify: false);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_compass.isOpen && _compass.open.value) {
+          _compass.open.value = false;
+        }
+      });
+    }
     if (reactivated) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         if (!mounted) return;
@@ -469,7 +476,7 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
 
   @override
   void deactivate() {
-    _compass.dismiss(immediate: true);
+    _compass.dismiss(immediate: true, notify: false);
     _watchedViewMode?.removeListener(_onViewModeChanged);
     _watchedViewMode = null;
     _clock?.removeListener(_tick);
@@ -874,24 +881,29 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
           if (drawer != null) CampusGlassCircleButton(label: '侧栏', size: 44, onPressed: drawer.open, icon: const CampusMenuGlyph()) else const SizedBox(width: 44),
           const SizedBox(width: 8),
           Expanded(
-            child: RawGestureDetector(
-              key: _headerKey,
+            child: Listener(
               behavior: HitTestBehavior.translucent,
-              gestures: {
-                if (_canOpenCompass)
-                  LongPressGestureRecognizer: GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
-                    () => LongPressGestureRecognizer(
-                      duration: const Duration(milliseconds: 380),
-                      debugOwner: this,
+              // 长按已激活后若系统边缘触发 PointerCancelEvent，转入居中留驻态继续操作，不丢罗盘也不卡死。
+              onPointerCancel: (_) => _compass.handleHoldPointerCancel(),
+              child: RawGestureDetector(
+                key: _headerKey,
+                behavior: HitTestBehavior.translucent,
+                gestures: {
+                  if (_canOpenCompass)
+                    LongPressGestureRecognizer: GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+                      () => LongPressGestureRecognizer(
+                        duration: const Duration(milliseconds: 380),
+                        debugOwner: this,
+                      ),
+                      (recognizer) => recognizer
+                        ..onLongPressStart = ((details) => _beginCompassHold(details.globalPosition))
+                        ..onLongPressMoveUpdate = ((details) => _compass.updateHold(details.globalPosition))
+                        ..onLongPressEnd = ((_) => _compass.endHold())
+                        ..onLongPressCancel = (() => _compass.handleHoldPointerCancel()),
                     ),
-                    (recognizer) => recognizer
-                      ..onLongPressStart = ((details) => _beginCompassHold(details.globalPosition))
-                      ..onLongPressMoveUpdate = ((details) => _compass.updateHold(details.globalPosition))
-                      ..onLongPressEnd = ((_) => _compass.endHold())
-                      ..onLongPressCancel = (() => _compass.dismiss()),
-                  ),
-              },
-              child: date,
+                },
+                child: date,
+              ),
             ),
           ),
           const SizedBox(width: 8),

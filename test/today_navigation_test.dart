@@ -1064,11 +1064,16 @@ void main() {
     expect(find.byType(CourseDayCards), findsOneWidget);
     expect(find.byType(ScheduleWeekGrid), findsNothing);
 
-    // 1. 单指长按激活罗盘并直接向下右划 → 切换到垂直周课表并持久化。
+    // 1. 单指长按激活罗盘：上方悬浮读数 HUD 位于罗盘之上不挡视线，罗盘居中远离顶边；直接向下右划切到垂直周课表并持久化。
     final origin = tester.getCenter(_date('2026-09-25'));
     var gesture = await tester.startGesture(origin);
     await tester.pump(const Duration(milliseconds: 420));
     expect(find.byKey(const ValueKey('today-compass-dial')), findsOneWidget);
+    expect(find.byKey(const ValueKey('today-compass-hud')), findsOneWidget);
+    final hudRect = tester.getRect(find.byKey(const ValueKey('today-compass-hud')));
+    final initialDialRect = tester.getRect(find.byKey(const ValueKey('today-compass-dial')));
+    expect(hudRect.bottom, lessThan(initialDialRect.top), reason: '悬浮读数 HUD 固定在罗盘上方，不与手指操作区重叠');
+    expect(initialDialRect.top, greaterThan(origin.dy + 120), reason: '罗盘处于屏幕中段，远离顶部状态栏防断触');
     expect(campusOverlayDepth.value, 1);
     await gesture.moveTo(origin + const Offset(48, 72));
     await tester.pump();
@@ -1090,11 +1095,11 @@ void main() {
     await tester.tap(find.byTooltip('关闭'));
     await tester.pumpAndSettle();
 
-    // 2. 长按顶栏向上左划旋转 → 切到第 1 周，松手生效并出现回今天胶囊。
+    // 2. 长按顶栏水平向左划（无需向上顶到顶部边缘）→ 切到第 1 周，松手生效并出现回今天胶囊。
     final origin2 = tester.getCenter(_date('2026-09-25'));
     gesture = await tester.startGesture(origin2);
     await tester.pump(const Duration(milliseconds: 420));
-    await gesture.moveTo(origin2 + const Offset(-90, -28));
+    await gesture.moveTo(origin2 + const Offset(-90, 4));
     await tester.pump();
     expect(tester.widget<Text>(find.byKey(const ValueKey('today-compass-title'))).data, '第1周');
     await gesture.up();
@@ -1113,8 +1118,26 @@ void main() {
     await tester.pumpAndSettle();
     expect(_date('2026-09-22'), findsOneWidget);
 
-    // 4. 长按后在中心死区直接松手 → 罗盘留驻打开，再在下半圆左扇区点选切回日程卡片。
-    final origin3 = tester.getCenter(_date('2026-09-22'));
+    // 4. 长按后系统边缘触发 PointerCancel（模拟断触）：罗盘不卡死、自动切入居中留驻态，可继续旋转滑出圆环选周并生效。
+    final originCancel = tester.getCenter(_date('2026-09-22'));
+    gesture = await tester.startGesture(originCancel);
+    await tester.pump(const Duration(milliseconds: 420));
+    await gesture.cancel();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('today-compass-dial')), findsOneWidget);
+    final liveDialRect = tester.getRect(find.byKey(const ValueKey('today-compass-dial')));
+    // 从罗盘上半圆起手并滑出圆环外（大半径细腻控周）仍不断触，切到第 1 周。
+    final pan = await tester.startGesture(liveDialRect.center + Offset(0, -liveDialRect.height * .32));
+    await pan.moveTo(liveDialRect.center + Offset(-liveDialRect.width * .68, -20));
+    await tester.pump();
+    expect(tester.widget<Text>(find.byKey(const ValueKey('today-compass-title'))).data, '第1周');
+    await pan.up();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('today-compass-dial')), findsNothing);
+    expect(find.textContaining('第1周'), findsWidgets);
+
+    // 5. 长按后在中心死区直接松手 → 罗盘留驻打开，再在下半圆左扇区点选切回日程卡片。
+    final origin3 = tester.getCenter(_date('2026-09-01'));
     gesture = await tester.startGesture(origin3);
     await tester.pump(const Duration(milliseconds: 420));
     await gesture.up();
@@ -1127,8 +1150,8 @@ void main() {
     expect(display.todayScheduleMode.value, 'daily');
     expect(find.byType(CourseDayCards), findsOneWidget);
 
-    // 5. 长按划出又退回中心死区松手 → 取消关闭、不改模式和周次。
-    final origin4 = tester.getCenter(_date('2026-09-22'));
+    // 6. 长按划出又退回中心死区松手 → 取消关闭、不改模式和周次。
+    final origin4 = tester.getCenter(_date('2026-09-01'));
     gesture = await tester.startGesture(origin4);
     await tester.pump(const Duration(milliseconds: 420));
     await gesture.moveTo(origin4 + const Offset(50, 70));
@@ -1139,7 +1162,18 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('today-compass-dial')), findsNothing);
     expect(display.todayScheduleMode.value, 'daily');
-    expect(_date('2026-09-22'), findsOneWidget);
+    expect(_date('2026-09-01'), findsOneWidget);
+
+    // 7. 罗盘打开状态下页面被卸载（模拟切账号/重建路由）：deactivate 不在 build 期触发通知异常，且遮罩层计数归零。
+    final origin5 = tester.getCenter(_date('2026-09-01'));
+    gesture = await tester.startGesture(origin5);
+    await tester.pump(const Duration(milliseconds: 420));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('today-compass-dial')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+    expect(campusOverlayDepth.value, 0);
     expect(tester.takeException(), isNull);
   });
 

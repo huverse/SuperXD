@@ -23,6 +23,10 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 // 借鉴 WakeUp 与主流日历周视图，采用固定顶部月/星期/日期栏 + 左侧节次作息时间轴 + OKLCH 感知等亮课程色块
 // （顶部色条 + 柔和底色 + 高对比同色系文字，深浅四套配色均 ≥ 4.5:1），支持非本周淡显、重叠课角标与选择弹层、
 // 午/晚分段细线与当日实时时间线。
+// [人工决策-2026-12-10 13:10:00] 周课表节数与行高自适应（用户实测反馈固定 10 节导致下方空行难看）：
+// 不再按学校作息表最大节数强行撑满，改为按本周实际课程的最大节次动态确定行数（至少 4 节保留上午骨架；整周无课时
+// 退回非本周或 4–8 节紧凑网格），且仅渲染落在该范围内的非本周课以防已结课晚课撑出空排；今天页按可视区高度自适应
+// 伸展行高（夹紧至舒适上下限），让 6–8 节周自然填满一屏、无底端空排与多余留白。
 
 // 周课表是 7 列高密度时间网格，内部字号按网格紧凑口径（相对标准 14px 下探并随系统缩放柔和夹紧），点开详情仍用全应用正文尺寸。
 const _kHeaderWeekdaySize = CampusFontSize.secondary - 2;
@@ -219,6 +223,30 @@ bool _overlapsBusy(int start, int end, Set<int> busy) {
   return false;
 }
 
+// 按本周实际有课的最大节次自适应行数，避免被作息表 10/12 节或已结课的非本周晚课撑出下方空排。
+int resolveAdaptivePeriodCount({
+  required List<WeekGridBlock> blocks,
+  required List<BellPeriod> bells,
+  int? fixedPeriodCount,
+  int minPeriods = 4,
+}) {
+  if (fixedPeriodCount != null && fixedPeriodCount > 0) return fixedPeriodCount;
+  var activeMax = 0;
+  var anyMax = 0;
+  for (final block in blocks) {
+    if (block.end > anyMax) anyMax = block.end;
+    if (block.inCurrentWeek && block.end > activeMax) activeMax = block.end;
+  }
+  if (activeMax > 0) return math.max(activeMax, minPeriods);
+  if (anyMax > 0) return math.max(anyMax, minPeriods);
+  var bellMax = 0;
+  for (final bell in bells) {
+    if (bell.period > bellMax) bellMax = bell.period;
+  }
+  if (bellMax > 0) return bellMax.clamp(minPeriods, 8);
+  return 8;
+}
+
 // 窄网格内的课名均衡换行：纯汉字按字数均分（避免「数据结/构」孤字）；仅在每行至少 2 字时主动分行，避免 7 字在 2 字宽下强拆出孤字。
 final _hanOnly = RegExp(r'^[\u3400-\u9fff]+$');
 String balanceWeekCourseName(BuildContext context, String name, TextStyle style, double width, {TextScaler? textScaler}) {
@@ -366,17 +394,11 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
     super.dispose();
   }
 
-  int _resolvePeriodCount() {
-    if (widget.periodCount != null && widget.periodCount! > 0) return widget.periodCount!;
-    var last = 0;
-    for (final bell in widget.bells) {
-      if (bell.period > last) last = bell.period;
-    }
-    for (final block in _blocks) {
-      if (block.end > last) last = block.end;
-    }
-    return math.max(last, 8);
-  }
+  int _resolvePeriodCount() => resolveAdaptivePeriodCount(
+    blocks: _blocks,
+    bells: widget.bells,
+    fixedPeriodCount: widget.periodCount,
+  );
 
   // 计算第 week 周各星期的 ISO 日期（有开学日时）；缺开学日返回空列表。
   Map<int, String> _weekDateMap() {
@@ -571,10 +593,22 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
     final axisWidth = (measuredTimeWidth + 8).clamp(34.0, 52.0).ceilToDouble();
     final periodTextHeight = campusTextHeight(context, '12', style: axisPeriodStyle, textScaler: gridScaler);
     final timeTextHeight = campusTextHeight(context, '08:00', style: axisTimeStyle, textScaler: gridScaler);
-    final rowHeight = math.max(
-      widget.embedded ? 54.0 : 62.0,
-      periodTextHeight + (bellsByPeriod.isNotEmpty ? timeTextHeight * 2 + 4 : 0) + 12,
+    final minRowHeight = math.max(
+      widget.embedded ? 54.0 : 58.0,
+      periodTextHeight + (bellsByPeriod.isNotEmpty ? timeTextHeight * 2 + 4 : 0) + 10,
     ).ceilToDouble();
+    final headerWeekdayStyle = TextStyle(fontSize: _kHeaderWeekdaySize, fontWeight: FontWeight.w500, height: 1.15);
+    final headerDayStyle = TextStyle(fontSize: _kHeaderDaySize, fontWeight: FontWeight.w600, height: 1.15);
+    final estimatedHeaderHeight = campusTextHeight(context, '周三', style: headerWeekdayStyle, textScaler: gridScaler) +
+        (dateMap.isNotEmpty
+            ? math.max(22.0, campusTextHeight(context, '31', style: headerDayStyle, textScaler: gridScaler) + 4.0) + CampusGap.hairline + 4.0
+            : 0.0) +
+        16.0;
+    // 只绘制落在自适应节数范围内的课程块（已结课且超出本周末节的非本周课不溢到底部）。
+    final visibleBlocks = [
+      for (final block in _blocks)
+        if (block.inCurrentWeek || block.end <= periods) block,
+    ];
 
     // 左上角月份标签：优先取所选日（或周一）的月份。
     String? monthLabel;
@@ -600,6 +634,15 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
       child: LayoutBuilder(builder: (context, constraints) {
         final totalWidth = constraints.maxWidth;
         final columnWidth = math.max(24.0, (totalWidth - axisWidth) / days.length);
+        // 今天页非嵌入模式下按可视区高度自适应行高：不扣临时出现的「回今天」胶囊高度，切周时行高稳定不跳动；
+        // 6–9 节自然填满可视高度，4 节封顶防过度拉长，10–12 节保持最小可读行高并可顺滑滚动。
+        var rowHeight = minRowHeight;
+        if (!widget.embedded && constraints.maxHeight.isFinite && periods > 0) {
+          final availableBody = (constraints.maxHeight - estimatedHeaderHeight - widget.obscuredBottom - CampusGap.medium - 2.0)
+              .clamp(0.0, double.infinity);
+          final maxRowHeight = math.max(92.0, (minRowHeight * 1.5).ceilToDouble());
+          rowHeight = (availableBody / periods).clamp(minRowHeight, maxRowHeight).floorToDouble();
+        }
 
         final header = _WeekHeader(
           axisWidth: axisWidth,
@@ -654,7 +697,7 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
                     ),
                   ),
                 // 课程色块（先画非本周、再画本周，确保当前周课程视觉层级始终优先）。
-                for (final block in _blocks.where((item) => !item.inCurrentWeek))
+                for (final block in visibleBlocks.where((item) => !item.inCurrentWeek))
                   _positionedBlock(
                     context,
                     block: block,
@@ -667,7 +710,7 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
                     ongoing: false,
                     finished: false,
                   ),
-                for (final block in _blocks.where((item) => item.inCurrentWeek))
+                for (final block in visibleBlocks.where((item) => item.inCurrentWeek))
                   _positionedBlock(
                     context,
                     block: block,

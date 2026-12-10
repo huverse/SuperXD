@@ -198,7 +198,6 @@ class _FriendSchedulePageState extends State<FriendSchedulePage> {
                   week: _week,
                   termStartDate: widget.share.termStartDate,
                   weekdays: comparison.weekdays,
-                  periodCount: comparison.periodCount,
                   today: campusToday(),
                   showNonCurrentWeek: false,
                   embedded: true,
