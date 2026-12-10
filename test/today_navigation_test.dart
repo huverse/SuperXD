@@ -1194,4 +1194,33 @@ void main() {
     expect(find.textContaining('第5周'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('P2-2 开学日非周一时，第一周日期栏展示开学日前日期但不可点击，不会切入范围外空白页', (tester) async {
+    final display = DisplaySettings.memory();
+    addTearDown(display.dispose);
+    await display.setTodayScheduleMode('week');
+    // _Gateway 默认开学日 2026-09-01 为周二，第 1 周网格周一为 2026-08-31（早于开学日）。
+    final week1Tuesday = DateTime.utc(2026, 9, 1, 2, 0);
+    await _mountWithClock(
+      tester,
+      week1Tuesday,
+      display: display,
+    );
+    expect(find.byType(ScheduleWeekGrid), findsOneWidget);
+    expect(find.text('31'), findsOneWidget);
+
+    // 点击开学日前的周一 31：保持在第 1 周周课表，不进入「这天不在已知课表范围内」空白页。
+    await tester.tap(find.text('31'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ScheduleWeekGrid), findsOneWidget);
+    expect(find.text('这天不在已知课表范围内'), findsNothing);
+    expect(_date('2026-09-01'), findsOneWidget);
+
+    // 点击范围内的周三 2026-09-02：正常切换选中日期。
+    await tester.tap(find.bySemanticsLabel('2026-09-02 周三'));
+    await tester.pumpAndSettle();
+    expect(_date('2026-09-02'), findsOneWidget);
+    expect(find.byType(ScheduleWeekGrid), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }

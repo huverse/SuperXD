@@ -757,6 +757,7 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
           termStartDate: _first,
           today: _today,
           selectedDate: day,
+          canSelectDate: _covered,
           showNonCurrentWeek: true,
           physics: const ClampingScrollPhysics(
             parent: AlwaysScrollableScrollPhysics(),
@@ -764,7 +765,9 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
           bottomInset: day == _today ? 0 : CampusGap.small + _returnHeight(context),
           obscuredBottom: obscured,
           now: widget.now,
-          onSelectDate: _selectDay,
+          onSelectDate: (iso) {
+            if (_covered(iso)) _selectDay(iso);
+          },
           onOpenCourse: (course, meeting) => _openCourse(
             PeriodSpan(start: meeting.periodStart, end: meeting.periodEnd, course: course, meeting: meeting),
           ),

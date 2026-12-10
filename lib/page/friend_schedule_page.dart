@@ -10,6 +10,7 @@ import 'package:superxd/domain/schedule_edit.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/domain/week.dart';
+import 'package:superxd/page/live_clock.dart';
 import 'package:superxd/page/schedule_import.dart';
 import 'package:superxd/page/schedule_week_grid.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
@@ -43,17 +44,30 @@ class FriendSchedulePage extends StatefulWidget {
 class _FriendSchedulePageState extends State<FriendSchedulePage> {
   late _View _view = widget.outgoing ? _View.theirs : _View.common;
   late final int _weekCount = math.max(termWeekCount(widget.share.courses), 1);
-  late int _week = _initialWeek();
+  late int _week = _initialWeekFor(campusToday());
+  bool _weekSyncedFromClock = false;
   bool _loadingMine = true;
   List<CourseRecord>? _myCourses;
   String? _myStart;
   List<BellPeriod> _myBells = const [];
 
   // 默认看对方学期里“今天”所在的周，超出范围时取第 1 周或最后一周。
-  int _initialWeek() {
+  int _initialWeekFor(String todayIso) {
     final start = widget.share.termStartDate;
     if (start == null) return 1;
-    return weekIndex(start, campusToday()).clamp(1, _weekCount);
+    return weekIndex(start, todayIso).clamp(1, _weekCount);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_weekSyncedFromClock) {
+      _weekSyncedFromClock = true;
+      final clock = LiveClock.maybeOf(context);
+      if (clock != null) {
+        _week = _initialWeekFor(formatCampusDate(campusInstant(clock.value)));
+      }
+    }
   }
 
   @override
@@ -198,7 +212,6 @@ class _FriendSchedulePageState extends State<FriendSchedulePage> {
                   week: _week,
                   termStartDate: widget.share.termStartDate,
                   weekdays: comparison.weekdays,
-                  today: campusToday(),
                   showNonCurrentWeek: false,
                   embedded: true,
                   onOpenCourse: _showCourse,

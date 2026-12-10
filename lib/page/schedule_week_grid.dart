@@ -28,10 +28,14 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 // 退回非本周或 4–8 节紧凑网格），且仅渲染落在该范围内的非本周课以防已结课晚课撑出空排。
 // [人工决策-2026-12-10 18:10:00] 周课表一屏尽览与黄金卡高比（用户反馈课程块纵向偏高，要求遵循「尽量无须额外滑动
 // 即可看全当页」原则并结合人机工程与主流课表最佳实践优化）：
-// 1）单节行高采用紧凑可读下限（约 48dp）与视觉均衡上限（约 62dp，两节连排卡高 ~121dp、宽高比 ~2.4:1，消除拉长感
-//    与卡内大块留白），常规手机上 4–12 节均可一屏完整展示无须上滑（仅超小屏或特大字号自动回退滚动）；
+// 1）单节行高按当前字体族与字号缩放比例联动（gridScale 放宽至 0.80–1.32×），结合左轴与本周实际课程卡片换行后
+//    的真实所需高度动态计算可读下限，并设按字号缩放的黄金上限（标准 1.0× 约 48–62dp、两节卡 ~121dp）：标准字号下
+//    常规手机 4–12 节尽量一屏尽览无须上滑且单卡不过度拉长；调大或切换更宽字体时外框与行高同步自适应长高、保持每格
+//    课名与教室完整并在超出屏高时自然滚动；
 // 2）学期课程按名称稳定排序后依次分配 10 组高分离度 OKLCH 色相，杜绝相邻课程撞成同色青蓝，整学期同课色不变；
-// 3）适度收紧卡片内边距与字号比例减少五字课名孤字换行，当日实时时间线改柔透实线 + 左端圆点不压正文笔画。
+// 3）适度收紧卡片内边距与字号比例，当日实时时间线改柔透实线 + 左端圆点不压正文笔画；
+// 4）读屏课程格与日期格统一挂接与触摸一致的 onTap 语义动作，非教学范围内日期仅展示不可选，今日高亮/时间线/上课中
+//    统一由同一校园时区时钟（LiveClock + 前台恢复）驱动，跨午夜同步更新。
 
 // 周课表是 7 列高密度时间网格，内部字号按网格紧凑口径（相对标准 14px 下探并随系统缩放柔和夹紧），点开详情仍用全应用正文尺寸。
 const _kHeaderWeekdaySize = CampusFontSize.secondary - 2;
@@ -322,6 +326,7 @@ class ScheduleWeekGrid extends StatefulWidget {
     this.periodCount,
     this.today,
     this.selectedDate,
+    this.canSelectDate,
     this.showNonCurrentWeek = true,
     this.embedded = false,
     this.physics,
@@ -338,8 +343,11 @@ class ScheduleWeekGrid extends StatefulWidget {
   final String? termStartDate;
   final List<int> weekdays;
   final int? periodCount;
+  // 显式指定「今天」ISO 日期；未传时从当前校园时区实时时钟自动计算并在跨午夜或回前台时同步刷新。
   final String? today;
   final String? selectedDate;
+  // 可选日期校验（如开学日非周一时屏蔽第一周中早于开学日的日期，保留显示但不可点选）。
+  final bool Function(String isoDate)? canSelectDate;
   final bool showNonCurrentWeek;
   // 为真时作为非滚动整块嵌入外层滚动列表（如好友课表页）；为假时顶部星期行吸顶、主体独立纵向滚动并带渐隐边缘（如今天页）。
   final bool embedded;
@@ -354,10 +362,10 @@ class ScheduleWeekGrid extends StatefulWidget {
   State<ScheduleWeekGrid> createState() => _ScheduleWeekGridState();
 }
 
-class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
+class _ScheduleWeekGridState extends State<ScheduleWeekGrid> with WidgetsBindingObserver {
   final _scroll = ScrollController();
   final _topFade = ValueNotifier<double>(0);
-  final _fallbackTime = ValueNotifier<DateTime>(DateTime.now());
+  late final _fallbackTime = ValueNotifier<DateTime>(widget.now?.call() ?? DateTime.now());
   ValueNotifier<DateTime>? _clock;
   bool _active = true;
   late List<WeekGridBlock> _blocks = _computeBlocks();
@@ -379,7 +387,13 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _scroll.addListener(_syncTopFade);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _tick();
   }
 
   @override
@@ -398,7 +412,8 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
 
   void _tick() {
     if (!_active) return;
-    _fallbackTime.value = widget.now?.call() ?? _clock?.value ?? DateTime.now();
+    final next = widget.now?.call() ?? _clock?.value ?? DateTime.now();
+    if (_fallbackTime.value != next) _fallbackTime.value = next;
   }
 
   @override
@@ -427,6 +442,7 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _clock?.removeListener(_tick);
     _scroll.removeListener(_syncTopFade);
     _topFade.dispose();
@@ -605,8 +621,8 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final rawScale = MediaQuery.textScalerOf(context).scale(CampusFontSize.secondary) / CampusFontSize.secondary;
-    // 周课表是 7 列密集排版：随系统适度放大同时封顶在 1.12×，保证 360dp 窄屏每列仍可排下约 3 个汉字不致碎行。
-    final gridScale = rawScale.clamp(.85, 1.12);
+    // 周课表是 7 列密集排版：完整响应外观字号调节（0.80–1.32×），同时配合下方内容高度自适应保证大字下信息不被截断。
+    final gridScale = rawScale.clamp(.80, 1.32);
     final gridScaler = TextScaler.linear(gridScale);
     final periods = _resolvePeriodCount();
     final bellsByPeriod = <int, BellPeriod>{
@@ -634,14 +650,30 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
     );
 
     final measuredTimeWidth = campusTextWidth(context, '00:00', style: axisTimeStyle, textScaler: gridScaler);
-    final axisWidth = (measuredTimeWidth + 6).clamp(32.0, 48.0).ceilToDouble();
+    final axisWidth = (measuredTimeWidth + 6).clamp(32.0, 56.0).ceilToDouble();
     final periodTextHeight = campusTextHeight(context, '12', style: axisPeriodStyle, textScaler: gridScaler);
     final timeTextHeight = campusTextHeight(context, '08:00', style: axisTimeStyle, textScaler: gridScaler);
     final axisTextStack = periodTextHeight + (bellsByPeriod.isNotEmpty ? timeTextHeight * 2 + 2 : 0);
-    // 紧凑可读下限（常规字号约 48dp）保证 10–12 节也能一屏看完无须上滑；
-    // 均衡上限（常规字号约 62dp，两节连排卡约 121dp）避免 6–8 节时卡片纵向拉得过高。
-    final minRowHeight = math.max(widget.embedded ? 46.0 : 48.0, axisTextStack + 6.0).ceilToDouble();
-    final maxRowHeight = math.max(62.0, (minRowHeight * 1.28).ceilToDouble());
+    final baseTextStyle = DefaultTextStyle.of(context).style;
+    final baseTitleStyle = baseTextStyle.merge(const TextStyle(
+      fontSize: _kBlockTitleSize,
+      fontWeight: FontWeight.w600,
+      height: 1.18,
+    ));
+    final baseMetaStyle = baseTextStyle.merge(const TextStyle(
+      fontSize: _kBlockMetaSize,
+      fontWeight: FontWeight.w500,
+      height: 1.15,
+    ));
+    final titleLineH = campusTextHeight(context, '课', style: baseTitleStyle, textScaler: gridScaler);
+    final metaLineH = campusTextHeight(context, '@楼', style: baseMetaStyle, textScaler: gridScaler);
+    final nonWeekBadgeH = campusTextHeight(
+      context,
+      '非本周',
+      style: baseTextStyle.merge(const TextStyle(fontSize: _kBadgeSize, fontWeight: FontWeight.w600, height: 1.05)),
+      textScaler: gridScaler,
+    ) + 5.0;
+
     final headerWeekdayStyle = TextStyle(fontSize: _kHeaderWeekdaySize, fontWeight: FontWeight.w500, height: 1.15);
     final headerDayStyle = TextStyle(fontSize: _kHeaderDaySize, fontWeight: FontWeight.w600, height: 1.15);
     final estimatedHeaderHeight = campusTextHeight(context, '周三', style: headerWeekdayStyle, textScaler: gridScaler) +
@@ -664,48 +696,104 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
       monthLabel = '${parseIsoDate(anchorIso).month}月';
     }
 
-    int? todayColumn;
-    int? selectedColumn;
-    if (dateMap.isNotEmpty) {
-      for (final (index, day) in days.indexed) {
-        final iso = dateMap[day];
-        if (iso == widget.today) todayColumn = index;
-        if (iso == widget.selectedDate && iso != widget.today) selectedColumn = index;
-      }
-    }
-
     return MediaQuery(
       data: MediaQuery.of(context).copyWith(textScaler: gridScaler),
       child: LayoutBuilder(builder: (context, constraints) {
         final totalWidth = constraints.maxWidth;
         final columnWidth = math.max(24.0, (totalWidth - axisWidth) / days.length);
-        // 今天页非嵌入模式：尽量让整周 4–12 节一屏尽览无须上滑，同时将单节行高封顶在舒适比例上限，
-        // 不扣临时「回今天」胶囊高以保持切周行高稳定。
+        const blockGap = 1.25;
+        final innerWidth = math.max(10.0, math.max(16.0, columnWidth - blockGap * 2) - 5.0);
+
+        // 按当前字体族与字号实测本周各课程块完整显示课名与教室所需的单节行高：
+        // 调大字体或换更宽字体时外框与行高同步长高以保信息完整（必要时可滚），标准字号下仍保持紧凑一屏尽览。
+        final blockLayouts = <WeekGridBlock, ({String balancedTitle, int neededTitleLines})>{};
+        var contentMinRow = 0.0;
+        final singlePeriodCap = (68.0 * gridScale).ceilToDouble();
+        final multiPeriodCap = (94.0 * gridScale).ceilToDouble();
+        for (final block in visibleBlocks) {
+          final entry = block.primary;
+          final balanced = balanceWeekCourseName(
+            context,
+            entry.course.courseName,
+            baseTitleStyle,
+            innerWidth,
+            textScaler: gridScaler,
+          );
+          final titlePainter = campusTextPainter(
+            context,
+            balanced,
+            style: baseTitleStyle,
+            textScaler: gridScaler,
+            maxWidth: innerWidth,
+          );
+          final neededTitleLines = math.max(1, titlePainter.computeLineMetrics().length);
+          titlePainter.dispose();
+          var neededPlaceLines = 0;
+          final place = entry.meeting.place;
+          if (place.isNotEmpty) {
+            final placePainter = campusTextPainter(
+              context,
+              '@$place',
+              style: baseMetaStyle,
+              textScaler: gridScaler,
+              maxWidth: innerWidth,
+            );
+            neededPlaceLines = math.max(1, placePainter.computeLineMetrics().length);
+            placePainter.dispose();
+          }
+          blockLayouts[block] = (balancedTitle: balanced, neededTitleLines: neededTitleLines);
+          final wantTitleLines = neededTitleLines.clamp(1, 5);
+          final wantPlaceLines = neededPlaceLines.clamp(0, 3);
+          final badgeH = block.inCurrentWeek ? 0.0 : nonWeekBadgeH;
+          final overlapH = block.overlapCount > 1 ? 6.0 : 0.0;
+          final neededBlockH = 16.5 + badgeH + wantTitleLines * titleLineH + (wantPlaceLines > 0 ? 2.0 + wantPlaceLines * metaLineH : 0.0) + overlapH;
+          final span = math.max(1, block.end - block.start + 1);
+          final perPeriod = (neededBlockH / span).clamp(0.0, span == 1 ? singlePeriodCap : multiPeriodCap);
+          if (perPeriod > contentMinRow) contentMinRow = perPeriod;
+        }
+
+        final scaledBaseMin = ((widget.embedded ? 46.0 : 48.0) * gridScale).ceilToDouble();
+        final scaledBaseMax = (62.0 * gridScale).ceilToDouble();
+        final axisMinRow = (axisTextStack + 6.0).ceilToDouble();
+        final effectiveMinRow = math.max(math.max(scaledBaseMin, axisMinRow), contentMinRow.ceilToDouble());
+        final effectiveMaxRow = math.max(scaledBaseMax, effectiveMinRow);
         final availableBody = !widget.embedded && constraints.maxHeight.isFinite
             ? (constraints.maxHeight - estimatedHeaderHeight - widget.obscuredBottom - CampusGap.medium - 2.0)
                 .clamp(0.0, double.infinity)
             : null;
         final rowHeight = widget.embedded
-            ? math.max(52.0, minRowHeight)
+            ? math.max((50.0 * gridScale).ceilToDouble(), effectiveMinRow)
             : resolveAdaptiveRowHeight(
                 periods: periods,
-                minRowHeight: minRowHeight,
-                maxRowHeight: maxRowHeight,
+                minRowHeight: effectiveMinRow,
+                maxRowHeight: effectiveMaxRow,
                 availableHeight: availableBody,
               );
 
-        final header = _WeekHeader(
+        // 将「今天」日期判定、日期栏高亮、今日列着色、上课中状态与实时时间线统一收进同一份时钟监听，
+        // 保证好友课表与今天页跨午夜或后台恢复时不会出现日期与时间线错列。
+        Widget buildHeader(String effectiveToday) => _WeekHeader(
           axisWidth: axisWidth,
           columnWidth: columnWidth,
           monthLabel: monthLabel,
           days: days,
           dateMap: dateMap,
-          today: widget.today,
+          today: effectiveToday,
           selectedDate: widget.selectedDate,
+          canSelectDate: widget.canSelectDate,
           onSelectDate: widget.onSelectDate,
         );
 
-        Widget buildGridCanvas(DateTime instant) {
+        Widget buildGridCanvas(DateTime instant, String effectiveToday) {
+          int? todayColumn;
+          int? selectedColumn;
+          if (dateMap.isNotEmpty) {
+            for (final (index, day) in days.indexed) {
+              final iso = dateMap[day];
+              if (iso == effectiveToday) todayColumn = index;
+              if (iso == widget.selectedDate && iso != effectiveToday) selectedColumn = index;
+            }
+          }
           final nowRow = todayColumn == null ? null : _nowRowPosition(instant, bellsByPeriod, periods);
           final todayOngoing = todayColumn == null ? null : _ongoingBlocks(instant, bellsByPeriod, days[todayColumn]);
           final gridHeight = rowHeight * periods;
@@ -751,11 +839,14 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
                   _positionedBlock(
                     context,
                     block: block,
+                    layout: blockLayouts[block]!,
                     columnIndex: dayIndex[block.weekday]!,
                     axisWidth: axisWidth,
                     columnWidth: columnWidth,
                     rowHeight: rowHeight,
-                    gridScaler: gridScaler,
+                    titleLineH: titleLineH,
+                    metaLineH: metaLineH,
+                    nonWeekBadgeH: nonWeekBadgeH,
                     palette: palette,
                     toneMap: toneMap,
                     ongoing: false,
@@ -765,11 +856,14 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
                   _positionedBlock(
                     context,
                     block: block,
+                    layout: blockLayouts[block]!,
                     columnIndex: dayIndex[block.weekday]!,
                     axisWidth: axisWidth,
                     columnWidth: columnWidth,
                     rowHeight: rowHeight,
-                    gridScaler: gridScaler,
+                    titleLineH: titleLineH,
+                    metaLineH: metaLineH,
+                    nonWeekBadgeH: nonWeekBadgeH,
                     palette: palette,
                     toneMap: toneMap,
                     ongoing: todayOngoing?.ongoing.contains(block) ?? false,
@@ -797,19 +891,20 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
           );
         }
 
-        final liveGrid = ValueListenableBuilder<DateTime>(
-          valueListenable: _fallbackTime,
-          builder: (context, instant, _) => buildGridCanvas(instant),
-        );
-
         if (widget.embedded) {
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              header,
-              const SizedBox(height: CampusGap.tight),
-              liveGrid,
-            ],
+          return ValueListenableBuilder<DateTime>(
+            valueListenable: _fallbackTime,
+            builder: (context, instant, _) {
+              final effectiveToday = widget.today ?? formatCampusDate(campusInstant(instant));
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  buildHeader(effectiveToday),
+                  const SizedBox(height: CampusGap.tight),
+                  buildGridCanvas(instant, effectiveToday),
+                ],
+              );
+            },
           );
         }
 
@@ -832,7 +927,13 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
                 children: [
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 6),
-                    child: header,
+                    child: ValueListenableBuilder<DateTime>(
+                      valueListenable: _fallbackTime,
+                      builder: (context, instant, _) {
+                        final effectiveToday = widget.today ?? formatCampusDate(campusInstant(instant));
+                        return buildHeader(effectiveToday);
+                      },
+                    ),
                   ),
                   Divider(
                     height: 1,
@@ -862,7 +963,13 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
                     ),
                     child: ClipRRect(
                       borderRadius: const BorderRadius.vertical(bottom: Radius.circular(20)),
-                      child: liveGrid,
+                      child: ValueListenableBuilder<DateTime>(
+                        valueListenable: _fallbackTime,
+                        builder: (context, instant, _) {
+                          final effectiveToday = widget.today ?? formatCampusDate(campusInstant(instant));
+                          return buildGridCanvas(instant, effectiveToday);
+                        },
+                      ),
                     ),
                   ),
                 ),
@@ -903,11 +1010,14 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
   Widget _positionedBlock(
     BuildContext context, {
     required WeekGridBlock block,
+    required ({String balancedTitle, int neededTitleLines}) layout,
     required int columnIndex,
     required double axisWidth,
     required double columnWidth,
     required double rowHeight,
-    required TextScaler gridScaler,
+    required double titleLineH,
+    required double metaLineH,
+    required double nonWeekBadgeH,
     required CampusPalette palette,
     required Map<String, WeekCourseTone> toneMap,
     required bool ongoing,
@@ -946,14 +1056,8 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
       color: metaColor,
     );
 
-    final innerWidth = math.max(10.0, blockWidth - 5);
-    final balancedTitle = balanceWeekCourseName(
-      context,
-      course.courseName,
-      DefaultTextStyle.of(context).style.merge(titleStyle),
-      innerWidth,
-      textScaler: gridScaler,
-    );
+    final balancedTitle = layout.balancedTitle;
+    final neededTitleLines = layout.neededTitleLines;
 
     final spoken = [
       '周${weekdayLabel(block.weekday)}',
@@ -965,15 +1069,8 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
     ].join('，');
 
     const radius = BorderRadius.all(Radius.circular(10));
-    final nonWeekBadgeH = isCurrent ? 0.0 : 16.0;
-    final usableHeight = math.max(14.0, blockHeight - 3 - 6 - nonWeekBadgeH);
-    final mergedTitleStyle = DefaultTextStyle.of(context).style.merge(titleStyle);
-    final mergedMetaStyle = DefaultTextStyle.of(context).style.merge(metaStyle);
-    final titleLineH = campusTextHeight(context, '课', style: mergedTitleStyle, textScaler: gridScaler);
-    final metaLineH = campusTextHeight(context, '@楼', style: mergedMetaStyle, textScaler: gridScaler);
-    final titlePainter = campusTextPainter(context, balancedTitle, style: mergedTitleStyle, textScaler: gridScaler, maxWidth: innerWidth);
-    final neededTitleLines = math.max(1, titlePainter.computeLineMetrics().length);
-    titlePainter.dispose();
+    final badgeReserve = isCurrent ? 0.0 : nonWeekBadgeH;
+    final usableHeight = math.max(14.0, blockHeight - 3 - 5 - badgeReserve);
 
     final maxTitleOnlyLines = math.max(1, (usableHeight / titleLineH).floor());
     final reserveForPlace = place.isNotEmpty && usableHeight >= titleLineH + metaLineH + 2;
@@ -1072,6 +1169,8 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
       ],
     );
 
+    final handleTap = widget.onOpenCourse == null ? null : () => _handleBlockTap(block, toneMap);
+
     final body = Opacity(
       opacity: finished ? .72 : 1.0,
       child: Material(
@@ -1081,10 +1180,10 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
           side: BorderSide(color: borderColor, width: ongoing ? 1.5 : .75),
         ),
         clipBehavior: Clip.antiAlias,
-        child: widget.onOpenCourse == null
+        child: handleTap == null
             ? cardContent
             : InkWell(
-                onTap: () => _handleBlockTap(block, toneMap),
+                onTap: handleTap,
                 borderRadius: radius,
                 child: cardContent,
               ),
@@ -1099,7 +1198,8 @@ class _ScheduleWeekGridState extends State<ScheduleWeekGrid> {
       child: Semantics(
         key: ValueKey('week-block-${block.weekday}-${block.start}-${courseKey(course)}-${isCurrent ? 'cur' : 'other'}'),
         label: spoken,
-        button: widget.onOpenCourse != null,
+        button: handleTap != null,
+        onTap: handleTap,
         excludeSemantics: true,
         child: body,
       ),
@@ -1116,6 +1216,7 @@ class _WeekHeader extends StatelessWidget {
     required this.dateMap,
     required this.today,
     required this.selectedDate,
+    required this.canSelectDate,
     required this.onSelectDate,
   });
 
@@ -1126,6 +1227,7 @@ class _WeekHeader extends StatelessWidget {
   final Map<int, String> dateMap;
   final String? today;
   final String? selectedDate;
+  final bool Function(String isoDate)? canSelectDate;
   final ValueChanged<String>? onSelectDate;
 
   @override
@@ -1141,15 +1243,21 @@ class _WeekHeader extends StatelessWidget {
           width: axisWidth,
           child: monthLabel == null
               ? null
-              : Text(
-                  monthLabel!,
-                  textAlign: TextAlign.center,
-                  maxLines: 1,
-                  style: TextStyle(
-                    fontSize: _kHeaderWeekdaySize,
-                    fontWeight: FontWeight.w600,
-                    color: palette.onSurfaceVariant,
-                    fontFeatures: tabular,
+              : Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 2),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      monthLabel!,
+                      textAlign: TextAlign.center,
+                      maxLines: 1,
+                      style: TextStyle(
+                        fontSize: _kHeaderWeekdaySize,
+                        fontWeight: FontWeight.w600,
+                        color: palette.onSurfaceVariant,
+                        fontFeatures: tabular,
+                      ),
+                    ),
                   ),
                 ),
         ),
@@ -1172,6 +1280,9 @@ class _WeekHeader extends StatelessWidget {
     final iso = dateMap[day];
     final isToday = iso != null && iso == today;
     final isSelected = iso != null && iso == selectedDate && !isToday;
+    final inRange = iso == null || (canSelectDate?.call(iso) ?? true);
+    final selectable = iso != null && onSelectDate != null && inRange;
+    final muted = !inRange && onSelectDate != null;
     final parsed = iso == null ? null : parseIsoDate(iso);
     final dayLabel = parsed == null ? null : (parsed.day == 1 ? '${parsed.month}/1' : '${parsed.day}');
 
@@ -1185,6 +1296,8 @@ class _WeekHeader extends StatelessWidget {
               ? weekdayStyle.copyWith(color: palette.navAccent, fontWeight: FontWeight.w700)
               : isSelected
               ? weekdayStyle.copyWith(color: palette.primary, fontWeight: FontWeight.w600)
+              : muted
+              ? weekdayStyle.copyWith(color: palette.onSurfaceVariant.withValues(alpha: .42))
               : weekdayStyle,
         ),
         if (dayLabel != null) ...[
@@ -1202,32 +1315,57 @@ class _WeekHeader extends StatelessWidget {
                     border: Border.all(color: palette.accentText.withValues(alpha: .45)),
                   )
                 : null,
-            child: Text(
-              dayLabel,
-              maxLines: 1,
-              style: isToday
-                  ? dayStyle.copyWith(color: Colors.white, fontWeight: FontWeight.w700)
-                  : isSelected
-                  ? dayStyle.copyWith(color: palette.primary)
-                  : dayStyle.copyWith(color: palette.onSurfaceVariant),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                dayLabel,
+                maxLines: 1,
+                style: isToday
+                    ? dayStyle.copyWith(color: Colors.white, fontWeight: FontWeight.w700)
+                    : isSelected
+                    ? dayStyle.copyWith(color: palette.primary)
+                    : muted
+                    ? dayStyle.copyWith(color: palette.onSurfaceVariant.withValues(alpha: .42))
+                    : dayStyle.copyWith(color: palette.onSurfaceVariant),
+              ),
             ),
           ),
         ],
       ],
     );
 
-    if (iso == null || onSelectDate == null) return Center(child: content);
+    if (iso == null || onSelectDate == null) {
+      return Semantics(
+        container: true,
+        label: iso == null ? '周${weekdayLabel(day)}' : '$iso 周${weekdayLabel(day)}${isToday ? ' 今天' : ''}',
+        excludeSemantics: true,
+        child: Center(child: content),
+      );
+    }
+    if (!selectable) {
+      return Semantics(
+        container: true,
+        label: '$iso 周${weekdayLabel(day)}${isToday ? ' 今天' : ''} 不在课表范围内',
+        excludeSemantics: true,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Center(child: content),
+        ),
+      );
+    }
+    void handleTap() {
+      HapticFeedback.selectionClick();
+      onSelectDate!(iso);
+    }
     return Semantics(
       button: true,
       selected: isToday || isSelected,
       label: '$iso 周${weekdayLabel(day)}${isToday ? ' 今天' : ''}',
+      onTap: handleTap,
       excludeSemantics: true,
       child: InkWell(
         borderRadius: BorderRadius.circular(10),
-        onTap: () {
-          HapticFeedback.selectionClick();
-          onSelectDate!(iso);
-        },
+        onTap: handleTap,
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 2),
           child: Center(child: content),

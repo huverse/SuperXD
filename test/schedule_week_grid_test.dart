@@ -1,10 +1,14 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/schedule_store.dart';
+import 'package:superxd/domain/share_card.dart';
+import 'package:superxd/page/friend_schedule_page.dart';
+import 'package:superxd/page/live_clock.dart';
 import 'package:superxd/page/schedule_week_grid.dart';
 import 'package:superxd/page/today_compass.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -433,6 +437,163 @@ void main() {
     await tester.tap(find.bySemanticsLabel(RegExp('周二，第5–6节.*非本周')));
     await tester.pumpAndSettle();
     expect(opened.last, '概率论与数理统计');
+    await tester.binding.setSurfaceSize(null);
+  });
+
+  testWidgets('P2-1 读屏语义：周课表课程块与可选日期格均具备可执行 SemanticsAction.tap，不可选日期无点击语义', (tester) async {
+    final handle = tester.ensureSemantics();
+    final opened = <String>[];
+    final selectedDates = <String>[];
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(
+        body: ScheduleWeekGrid(
+          courses: _sampleCourses(),
+          bells: _bells,
+          week: 1,
+          // 开学日周二 2026-09-01：周一 2026-08-31 不在教学范围内。
+          termStartDate: '2026-09-01',
+          today: '2026-09-02',
+          selectedDate: '2026-09-02',
+          canSelectDate: (iso) => iso.compareTo('2026-09-01') >= 0,
+          onSelectDate: selectedDates.add,
+          onOpenCourse: (course, _) => opened.add(course.courseName),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    // 1. 课程块节点具有 SemanticsAction.tap，且直接通过读屏动作可触发回调。
+    final courseNode = tester.getSemantics(find.bySemanticsLabel(RegExp('周一，第1–2节，数据结构')));
+    expect(courseNode.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+    tester.semantics.tap(find.semantics.byLabel(RegExp('周一，第1–2节，数据结构')));
+    await tester.pumpAndSettle();
+    expect(opened, ['数据结构']);
+
+    // 2. 合法日期格（周三 2026-09-02）具有 SemanticsAction.tap，读屏点击可回调选中日期。
+    final validDateNode = tester.getSemantics(find.bySemanticsLabel(RegExp('2026-09-02 周三')));
+    expect(validDateNode.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+    tester.semantics.tap(find.semantics.byLabel(RegExp('2026-09-02 周三')));
+    await tester.pumpAndSettle();
+    expect(selectedDates, ['2026-09-02']);
+
+    // 3. 开学日前的周一（2026-08-31）保留展示但无 tap 语义，点击不会触发回调。
+    final outOfRangeFinder = find.bySemanticsLabel(RegExp('2026-08-31 周一'));
+    final outOfRangeNode = tester.getSemantics(outOfRangeFinder);
+    expect(outOfRangeNode.getSemanticsData().hasAction(SemanticsAction.tap), isFalse);
+    await tester.tap(find.text('31'));
+    await tester.pumpAndSettle();
+    expect(selectedDates, ['2026-09-02']);
+    handle.dispose();
+  });
+
+  testWidgets('P2-3 好友课表跨午夜后今日列高亮、实时时间线与上课中状态同步切换到新一天', (tester) async {
+    final handle = tester.ensureSemantics();
+    // 校园时间周四 2026-09-10 08:20（UTC 00:20）→ 推进到周五 2026-09-11 08:20（UTC 00:20）。
+    final clock = ValueNotifier<DateTime>(DateTime.utc(2026, 9, 10, 0, 20));
+    addTearDown(clock.dispose);
+    await tester.binding.setSurfaceSize(const Size(390, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final share = ScheduleShare(
+      term: const TermRef(xn: '2026', xq: '0', label: '2026-2027 第一学期'),
+      termStartDate: '2026-09-07',
+      bells: _bells,
+      courses: [
+        CourseRecord(
+          courseCode: 'THU1',
+          courseName: '周四早课',
+          sectionId: '1',
+          credit: 2,
+          teacherName: '教师甲',
+          meetings: [
+            CourseMeeting(weekday: 4, periodStart: 1, periodEnd: 2, place: '教学楼101', weeks: [1, 2]),
+          ],
+        ),
+        CourseRecord(
+          courseCode: 'FRI1',
+          courseName: '周五早课',
+          sectionId: '2',
+          credit: 2,
+          teacherName: '教师乙',
+          meetings: [
+            CourseMeeting(weekday: 5, periodStart: 1, periodEnd: 2, place: '教学楼202', weeks: [1, 2]),
+          ],
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: LiveClock.fixed(
+        clock,
+        child: FriendSchedulePage(
+          friendName: '同学甲',
+          share: share,
+          sharedAt: '2026-09-09T08:00:00.000Z',
+          outgoing: true,
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    double borderWidthOf(String courseName) {
+      final block = find.bySemanticsLabel(RegExp(courseName));
+      final material = tester.widget<Material>(find.descendant(of: block, matching: find.byType(Material)).first);
+      return (material.shape! as RoundedRectangleBorder).side.width;
+    }
+
+    // 初始为周四（2026-09-10 08:20）：日期栏「今天」落在周四，且周四早课高亮为上课中（1.5px 边框）、周五早课为普通边框（0.75px）。
+    expect(find.bySemanticsLabel('2026-09-10 周四 今天'), findsOneWidget);
+    expect(find.bySemanticsLabel('2026-09-11 周五 今天'), findsNothing);
+    expect(borderWidthOf('周四早课'), closeTo(1.5, 1e-6));
+    expect(borderWidthOf('周五早课'), closeTo(.75, 1e-6));
+
+    // 时钟跨午夜推进到周五上午 08:20：无需父页重建，今日列与上课中状态同步切到周五。
+    clock.value = DateTime.utc(2026, 9, 11, 0, 20);
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('2026-09-10 周四 今天'), findsNothing);
+    expect(find.bySemanticsLabel('2026-09-11 周五 今天'), findsOneWidget);
+    expect(borderWidthOf('周四早课'), closeTo(.75, 1e-6));
+    expect(borderWidthOf('周五早课'), closeTo(1.5, 1e-6));
+    expect(tester.takeException(), isNull);
+    handle.dispose();
+  });
+
+  testWidgets('调大字号时周课表网格外框高度随之自适应长高，保障课程块信息完整不挤裁', (tester) async {
+    Future<double> measureGridHeight(double textScale) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: MediaQuery(
+          data: MediaQueryData(size: const Size(390, 844), textScaler: TextScaler.linear(textScale)),
+          child: Scaffold(
+            body: ScheduleWeekGrid(
+              courses: _sampleCourses(),
+              bells: _bells,
+              week: 2,
+              termStartDate: '2026-09-07',
+              today: '2026-09-16',
+              selectedDate: '2026-09-16',
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull, reason: 'scale=$textScale');
+      final scroll = find.byType(SingleChildScrollView);
+      final decorated = find.descendant(of: scroll, matching: find.byType(ClipRRect)).first;
+      return tester.getSize(decorated).height;
+    }
+
+    final smallH = await measureGridHeight(0.85);
+    final normalH = await measureGridHeight(1.0);
+    final largeH = await measureGridHeight(1.3);
+    expect(normalH, greaterThan(smallH), reason: '1.0× 外框应高于 0.85×');
+    expect(largeH, greaterThan(normalH + 40), reason: '调大至 1.3× 时周课表外框应明显长高以容纳大号课名与地点');
     await tester.binding.setSurfaceSize(null);
   });
 }
