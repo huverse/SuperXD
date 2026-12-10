@@ -1,0 +1,11 @@
+{
+  "modelVersion": "6.0.0",
+  "name": "superxd",
+  "version": "1.0.0",
+  "description": "SuperXD native HarmonyOS host",
+  "main": "",
+  "author": "huverse",
+  "license": "GPL-3.0",
+  "dependencies": {},
+  "devDependencies": {}
+}

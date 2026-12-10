@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:superxd/domain/campus_platform.dart';
+
 // [人工决策-2026-12-05 20:17:06] 运行期本机数据透明压缩与 SQLite 空间回收（参考 Chrome SessionStorage、Telegram 与微信 WCDB 做法）：
 // - 大段重复度高的 JSON（课表 100 版历史、成绩缓存、作息、同步记录、学习通课表缓存、私信分享卡片）超过阈值才压，
 //   直接以 4 字节魔数头 `SXZ\x01` + zlib 二进制字节存进 SQLite（利用 SQLite 动态类型，免去 Base64 额外 33% 膨胀）；
@@ -131,12 +133,13 @@ bool _isMemorySqlitePath(String path) =>
     path == ':memory:' || path.startsWith(':memory:') || path.contains('in_memory');
 
 // 新建空库在启用 WAL 前打开 `auto_vacuum = INCREMENTAL`，随后统一开启 WAL 与 NORMAL 同步。
+// HarmonyOS @kit.ArkData relationalStore 系统级默认启用 WAL 且禁止客户端执行此类 SQLite 调优 PRAGMA（实测 Mate 80 Pro Max 报 syntax error），直接跳过。
 Future<void> configureCompactSqlite({
   required String path,
   required Future<List<Map<String, Object?>>> Function(String sql) query,
   required Future<void> Function(String sql) execute,
 }) async {
-  if (_isMemorySqlitePath(path)) return;
+  if (_isMemorySqlitePath(path) || campusIsOhos) return;
   final pages = _firstSqliteInt(await query('PRAGMA page_count'));
   if (pages == 0) {
     await execute('PRAGMA auto_vacuum = INCREMENTAL');
@@ -153,7 +156,7 @@ Future<void> reclaimCompactSqlite({
   required Future<List<Map<String, Object?>>> Function(String sql) query,
   required Future<void> Function(String sql) execute,
 }) async {
-  if (_isMemorySqlitePath(path)) return;
+  if (_isMemorySqlitePath(path) || campusIsOhos) return;
   final freePages = _firstSqliteInt(await query('PRAGMA freelist_count'));
   if (freePages < 16) return;
   final mode = _firstSqliteInt(await query('PRAGMA auto_vacuum'));

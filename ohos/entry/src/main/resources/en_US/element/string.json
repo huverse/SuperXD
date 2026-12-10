@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "SuperXD campus assistant HarmonyOS entry module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "SuperXD main entry"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "SuperXD"
+    }
+  ]
+}

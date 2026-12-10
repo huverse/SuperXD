@@ -1,15 +1,25 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:superxd/device/app_shortcuts.dart';
 import 'package:superxd/device/diagnostic_device.dart';
+import 'package:superxd/device/home_widget_publisher.dart';
+import 'package:superxd/device/notification_reminders.dart';
+import 'package:superxd/domain/app_shortcut.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/compact_storage.dart';
+import 'package:superxd/domain/course_widget.dart';
 import 'package:superxd/domain/rollout.dart';
 import 'package:superxd/local/display_settings.dart';
+import 'package:superxd/page/developer_page.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 
 void main() {
   tearDown(() {
     debugCampusOsOverride = null;
+    debugCampusOhosOverride = null;
+    debugCampusOhosApiVersion = null;
     debugDefaultTargetPlatformOverride = null;
   });
 
@@ -87,5 +97,77 @@ void main() {
       {'os': 'HarmonyOS', 'device': 'HarmonyOS'},
     );
     expect(formatOhosDeviceModel(const {}), 'HarmonyOS');
+  });
+
+  test('原生鸿蒙跳过 RdbStore 不支持的 SQLite 调优 PRAGMA', () async {
+    debugCampusOsOverride = CampusOs.ohos;
+    final statements = <String>[];
+    await configureCompactSqlite(
+      path: '/data/storage/el2/base/haps/entry/database/rdb/accounts.db',
+      query: (sql) async {
+        statements.add(sql);
+        return const [];
+      },
+      execute: (sql) async => statements.add(sql),
+    );
+    await reclaimCompactSqlite(
+      path: '/data/storage/el2/base/haps/entry/database/rdb/accounts.db',
+      query: (sql) async {
+        statements.add(sql);
+        return const [];
+      },
+      execute: (sql) async => statements.add(sql),
+    );
+    expect(statements, isEmpty);
+  });
+
+  test('原生鸿蒙日志拉取命令输出 hdc file recv，且未接入的 Phase 2/3 系统通道静默跳过', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    debugCampusOsOverride = CampusOs.ohos;
+    expect(
+      developerPullLogsCommand('/data/storage/el2/base/files/device_only/logs'),
+      'hdc file recv /data/app/el2/100/base/com.superxd.superxd/files/device_only/logs .',
+    );
+    expect(
+      developerPullLogsCommand('/storage/emulated/0/Android/data/com.superxd/logs', isOhos: false),
+      'adb pull /storage/emulated/0/Android/data/com.superxd/logs',
+    );
+    final reminders = NotificationReminders();
+    final cap = await reminders.capability();
+    expect(cap.notifications, isFalse);
+    expect(cap.exact, isFalse);
+    expect(await reminders.requestNotifications(), isFalse);
+    await reminders.requestExact();
+    await reminders.requestLive();
+    await reminders.replace(const [], exact: false, live: false);
+
+    final widgets = HomeWidgetPublisher();
+    await widgets.publish(const WidgetSnapshot(status: WidgetStatus.ready, items: []));
+    await widgets.applyTheme(const WidgetTheme(
+      mode: 'dark',
+      light: WidgetPalette(background: 0xFFFFFFFF, text: 0xFF000000, secondary: 0xFF666666),
+      dark: WidgetPalette(background: 0xFF000000, text: 0xFFFFFFFF, secondary: 0xFF999999),
+    ));
+
+    final shortcuts = ChannelAppShortcuts();
+    expect(await shortcuts.takeLaunch(), isNull);
+    await shortcuts.publish(const []);
+    expect(await shortcuts.pin(AppShortcut(id: 'demo', label: '示例', icon: Uint8List(0))), isFalse);
+  });
+
+  test('原生鸿蒙 API 23+ 启用系统 HdsTabs 底栏，API 17–22 自动回退自绘果冻栏', () {
+    debugCampusOhosOverride = true;
+    debugCampusOhosApiVersion = 26;
+    expect(campusNativeOverlay, isTrue);
+    expect(campusSystemTabBar, isTrue);
+
+    debugCampusOhosApiVersion = 23;
+    expect(campusSystemTabBar, isTrue);
+
+    debugCampusOhosApiVersion = 22;
+    expect(campusSystemTabBar, isFalse);
+
+    debugCampusOhosApiVersion = 17;
+    expect(campusSystemTabBar, isFalse);
   });
 }

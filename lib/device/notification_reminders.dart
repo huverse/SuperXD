@@ -6,6 +6,7 @@ import 'package:timezone/timezone.dart' as tz;
 
 import 'package:superxd/device/campus_notifications.dart';
 import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/course_reminder.dart';
 
 // 课前提醒的系统实现：flutter_local_notifications 定时通知，开机后由插件的接收器重新排定。
@@ -41,6 +42,8 @@ class NotificationReminders implements CourseReminderPort {
 
   @override
   Future<ReminderCapability> capability() async {
+    // 鸿蒙端待 Phase 2 接入 @kit.BackgroundTasksKit reminderAgentManager 前跳过 flutter_local_notifications（无 OHOS 实现）。
+    if (campusIsOhos) return const ReminderCapability(notifications: false, exact: false);
     await _initialize();
     final android = _android, ios = _ios;
     if (android == null && ios == null) return const ReminderCapability(notifications: false, exact: false);
@@ -57,21 +60,24 @@ class NotificationReminders implements CourseReminderPort {
 
   @override
   Future<bool> requestNotifications() async {
+    if (campusIsOhos) return false;
     await _initialize();
     return await (_android?.requestNotificationsPermission() ?? _ios?.requestPermissions(alert: true, sound: true)) ?? false;
   }
 
   @override
   Future<void> requestExact() async {
+    if (campusIsOhos) return;
     await _initialize();
     await _android?.requestExactAlarmsPermission();
   }
 
   @override
-  Future<void> requestLive() => _live.invokeMethod<void>('openSettings');
+  Future<void> requestLive() => campusIsOhos ? Future<void>.value() : _live.invokeMethod<void>('openSettings');
 
   @override
   Future<void> replace(List<PlannedReminder> reminders, {required bool exact, required bool live}) async {
+    if (campusIsOhos) return;
     await _initialize();
     final now = DateTime.now();
     final desired = live && _ios == null

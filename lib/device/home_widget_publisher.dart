@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/course_widget.dart';
 
 // 桌面小组件的系统实现：快照与配色交给原生侧保存（CourseWidgets.kt），原生小组件按系统时间挑当前与下一节，在课程边界自行刷新。
@@ -11,7 +12,10 @@ class HomeWidgetPublisher implements CourseWidgetPort {
   static const _channel = MethodChannel('superxd/course_widget');
 
   @override
-  Future<void> publish(WidgetSnapshot snapshot) => _channel.invokeMethod<void>('publish', {
+  Future<void> publish(WidgetSnapshot snapshot) {
+    // 鸿蒙端待 Phase 3 FormKit 卡片通道接入前跳过，避免启动期刷 MissingPluginException。
+    if (campusIsOhos) return Future<void>.value();
+    return _channel.invokeMethod<void>('publish', {
     'snapshot': jsonEncode({
       'status': snapshot.status.name,
       'timeZone': campusTimeZone,
@@ -29,14 +33,18 @@ class HomeWidgetPublisher implements CourseWidgetPort {
           },
       ],
     }),
-  });
+    });
+  }
 
   @override
-  Future<void> applyTheme(WidgetTheme theme) => _channel.invokeMethod<void>('theme', {
-    'theme': jsonEncode({
-      'mode': theme.mode,
-      for (final (name, palette) in [('light', theme.light), ('dark', theme.dark)])
-        name: {'background': palette.background, 'text': palette.text, 'secondary': palette.secondary},
-    }),
-  });
+  Future<void> applyTheme(WidgetTheme theme) {
+    if (campusIsOhos) return Future<void>.value();
+    return _channel.invokeMethod<void>('theme', {
+      'theme': jsonEncode({
+        'mode': theme.mode,
+        for (final (name, palette) in [('light', theme.light), ('dark', theme.dark)])
+          name: {'background': palette.background, 'text': palette.text, 'secondary': palette.secondary},
+      }),
+    });
+  }
 }

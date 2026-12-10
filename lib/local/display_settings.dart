@@ -142,7 +142,7 @@ class DisplaySettings extends ChangeNotifier {
       targetPath,
       options: OpenDatabaseOptions(version: 10, rollbackActiveTransactionOnOpen: true,
       onConfigure: (db) async {
-        if (targetPath != inMemoryDatabasePath && !targetPath.startsWith(':memory:')) {
+        if (!campusIsOhos && targetPath != inMemoryDatabasePath && !targetPath.startsWith(':memory:')) {
           await db.rawQuery('PRAGMA journal_mode = WAL');
           await db.execute('PRAGMA synchronous = NORMAL');
         }

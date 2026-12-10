@@ -133,8 +133,8 @@ class ShellPage extends StatelessWidget {
                                       navigationShell.goBranch(index);
                                     }
                                   },
-                                  // iOS 16–18 用的也是这条自绘底栏，照旧保留 iOS 的再点当前项；安卓不变。
-                                  onReselected: campusIos ? _reselect : null,
+                                  // iOS 16–18 与鸿蒙 API 17–22 用的也是这条自绘底栏，保留再点当前项回首页或滚回顶部；安卓不变。
+                                  onReselected: campusIos || campusOhos ? _reselect : null,
                                 ),
                               ),
                             ),

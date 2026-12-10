@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-- 原生鸿蒙（HarmonyOS NEXT）适配阶段 0 底座：新增纯 Dart 跨三端平台判别 `lib/domain/campus_platform.dart`（不依赖官方 Flutter 3.47.2 未定义的 `TargetPlatform.ohos`，零侵扰 Android/iOS 主线锁文件），补齐中转健康回报/灰度放行 `ohos`、鸿蒙端应用内更新走发布页跳转、百宝箱进程内纯 Dart 下载、系统字体与系统播放器默认口径及诊断机型/运行环境读取。
+- 原生鸿蒙（HarmonyOS NEXT / API 26）适配阶段 0–1 核心底座：
+  - 新增纯 Dart 跨三端平台判别 `lib/domain/campus_platform.dart`（不依赖官方 Flutter 3.47.2 未定义的 `TargetPlatform.ohos`，主 `pubspec.yaml` / `pubspec.lock` 零改动），补齐中转健康回报/灰度放行 `ohos`、应用内更新跳转发布页、百宝箱进程内下载、系统字体与系统播放器默认口径及诊断机型/运行环境读取。
+  - 新增 `ohos/` 原生 API 26 宿主工程（`compatibleSdkVersion: 5.0.5(17)`、`targetSdkVersion: 26.0.1`、`ohos.arkui.UIMaterial.state = enable` 原生沉浸光感与自由多窗）、独立隔离构建包装器 `tool/ohos/flutter_ohos.sh` 与覆写层 `tool/ohos/pubspec_overrides.ohos.yaml`（接入 14 个鸿蒙联邦插件，`packages/superxd_qjs` 与 `forge2d` 均交叉编译为纯 `aarch64-linux-ohos` musl `.so`）。
+  - 实现阶段 1 全部 ArkTS 原生通道桥接：`SuperXdNativeUiPlugin`（省电模式同步、深浅色与状态栏同步、API 26 原生沉浸光感弹窗/确认框/`showActionMenu`/日期选择、防截屏隐私模式）、`SuperXdTabBarPlugin` + `Index.ets`（`@kit.UIDesignKit` API 23+ 原生 `HdsTabs` 悬浮沉浸光感底栏与智感握姿左右跟手）、`SuperXdGlassGuardPlugin`（满档玻璃崩溃限档与窗口像素自检）、`SuperXdSensitiveClipboardPlugin`（仅本机剪贴板防超级中转站泄露与定时清除）、`SuperXdToolboxFilesPlugin`（沙箱校验 + `DocumentPickerMode.DOWNLOAD` 无权限导出 + `@kit.PreviewKit` 原位预览）、`SuperXdDiagnosticsPlugin`（`HiAppEvent` 崩溃/冻帧/终止记录）、`SuperXdBackupExtension` + `backup_config.json`（排除敏感数据出云备份）及 `SuperXdSmartReachPlugin`（`@kit.MultimodalAwarenessKit` 智感握姿通道）；同步跳过鸿蒙 `RdbStore` 不支持的 SQLite 调优 PRAGMA、静默保护阶段 2/3 未接线通道并将开发者选项日志拉取命令适配为 `hdc file recv`，已在华为 Mate 80 Pro Max（API 26 Release）完成冷启动零报错、120Hz 云雾、QuickJS/Box2D 双原生库与原生 `HdsTabs` 真机实测。
 - 优化课表学年切换与今天页课表浏览体验：
   - 修复课表页从「学年」总览点进学期（或在学年总览点「今天」）后，顶部「天 / 学期 / 学年」分段控件仍停留在「学年」的问题，同步切回「学期」并自动展开月周栏，同时在学年列表高亮当前在看学期。
   - 新增垂直周课表展示模式（`ScheduleWeekGrid`，今天页周课表模式与私信好友课表共用）：吸顶月/星期/日期栏（今日胶囊高亮与点击切日，非学期教学范围日期仅展示不可选）、左侧节次与作息时间轴、按本周实际有课节数自适应行数并结合当前字体族/字号缩放与卡片实测换行高度动态调整行高与外框总高（标准字号常规屏 4–12 节尽量一屏完整呈现无须上滑且单卡不过长，调大字体时同步长高保障课名与地点完整）、上午/下午/晚上作息分段线、高分离度 10 色相 OKLCH 课程色块（同课跨周固定且邻课不撞色，深浅四套配色均 ≥ 4.5:1）、非本周空位淡显、重叠课角标与选择弹层、完整读屏可点击语义，以及跨午夜与前台恢复统一由校园时钟同步刷新的今日高亮与柔透实时时间线。

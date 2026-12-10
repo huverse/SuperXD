@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "SuperXD 校园助手原生鸿蒙入口模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "SuperXD 主入口"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "SuperXD"
+    }
+  ]
+}

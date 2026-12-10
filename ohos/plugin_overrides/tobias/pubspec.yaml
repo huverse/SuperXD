@@ -1,0 +1,7 @@
+name: tobias
+description: Phase 1-2 HarmonyOS stub for tobias (avoids remote @cashier_alipay/cashiersdk ohpm fetch until Phase 3).
+publish_to: none
+version: 6.0.0
+
+environment:
+  sdk: ^3.13.2

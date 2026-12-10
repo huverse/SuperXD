@@ -1,0 +1,31 @@
+# 鸿蒙构建专用依赖覆写（由 tool/ohos/flutter_ohos.sh 临时挂到根目录 pubspec_overrides.yaml）
+# 主仓 pubspec.yaml / pubspec.lock 对官方 Flutter 3.47.2（Android/iOS CI 与 Dependabot）保持零改动。
+dependency_overrides:
+  # Flutter 3.47+ 拆出的 material_ui / cupertino_ui 须使用 CPF-Flutter oh-3.47.7-dev 适配 TargetPlatform.ohos。
+  # 由 tool/ohos/flutter_ohos.sh 以 sparse-checkout（仅 ~4MB）拉至 .dart_tool/ohos_vendor/，避免 dart pub mirror 拉整仓 >1GB。
+  material_ui:
+    path: .dart_tool/ohos_vendor/flutter_packages/packages/material_ui
+  cupertino_ui:
+    path: .dart_tool/ohos_vendor/flutter_packages/packages/cupertino_ui
+  # 为 native_toolchain_c 补齐 openharmony/native/llvm 的 --target/--sysroot（hooks_runner 会清空外部环境变量），
+  # 确保 forge2d（Box2D）产出纯 aarch64-linux-ohos musl 动态库而非宿主 x86_64 glibc 动态库。
+  native_toolchain_c:
+    path: .dart_tool/ohos_vendor/native_toolchain_c
+  # chewie 1.18.1 的 AdaptiveControls 缺少 TargetPlatform.ohos 分支；改用 CPF-Flutter 适配分支并锁定 pub.dev 新版 video_player / wakelock_plus。
+  chewie:
+    git:
+      url: https://gitcode.com/CPF-Flutter/fluttertpc_chewie.git
+      ref: br_v1.16.0_ohos_dev
+  video_player: ^2.14.1
+  wakelock_plus: ^1.8.0
+  # 鸿蒙扫码使用原生 @kit.ScanKit，屏蔽 wxscan（Rust/TFLite）与 flutter_zxing（C++ JNI/缺 TargetPlatform.ohos），并由 wxscan 空桩拉入鸿蒙联邦插件集合。
+  wxscan:
+    path: ohos/plugin_overrides/wxscan
+  flutter_zxing:
+    path: ohos/plugin_overrides/flutter_zxing
+  # sqlite3 仅为 dev_dependencies（sqflite_common_ffi 主机单测），屏蔽其 build hook 避免把无用的 glibc libsqlite3.so 打进 HAP。
+  sqlite3:
+    path: ohos/plugin_overrides/sqlite3
+  # 阶段 1-2 暂屏蔽 tobias 的远程 @cashier_alipay/cashiersdk ohpm 依赖，阶段 3 接入正式支付宝收银台 SDK。
+  tobias:
+    path: ohos/plugin_overrides/tobias

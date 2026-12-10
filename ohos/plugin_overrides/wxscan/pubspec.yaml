@@ -1,0 +1,11 @@
+name: wxscan
+description: No-op HarmonyOS stub for wxscan; QR scanning on HarmonyOS uses native @kit.ScanKit.
+publish_to: none
+version: 0.1.7
+
+environment:
+  sdk: ^3.13.2
+
+dependencies:
+  superxd_ohos_federated:
+    path: ../superxd_ohos_federated

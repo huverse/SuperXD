@@ -1657,9 +1657,9 @@ class _SheetGrabberPainter extends CustomPainter {
   bool shouldRepaint(_SheetGrabberPainter oldDelegate) => oldDelegate.color != color;
 }
 
-// 只读提示：长文本可滚动，唯一按钮“知道了”。iOS 是系统弹窗（[人工决策] 见 native_glass.dart）。
+// 只读提示：长文本可滚动，唯一按钮“知道了”。iOS 与 HarmonyOS 走系统弹窗（[人工决策] 见 native_glass.dart）。
 Future<void> showCampusNotice(BuildContext context, String message, {String? title}) async {
-  if (campusIos) {
+  if (campusNativeOverlay) {
     await showNativeAlert(title: title, message: message, actions: const [NativeAlertAction('知道了', preferred: true)]);
     return;
   }
@@ -1675,8 +1675,8 @@ Future<void> showCampusNotice(BuildContext context, String message, {String? tit
 
 // 二次确认：仅点确认按钮返回true，取消、点遮罩或系统返回都视为不确认。
 // destructive 为真时主按钮是警示红（删除、清空、退出、覆盖、放弃修改等不可撤销的操作）。
-// iOS 是系统弹窗：取消在系统给的位置，确认按钮是主操作（警示时为系统警示红）；系统弹窗点空白关不掉。
-Future<bool> showCampusConfirm(BuildContext context, {required String title, required String message, required String action, String cancel = '取消', bool barrierDismissible = true, bool destructive = false}) async => campusIos
+// iOS 与 HarmonyOS 走系统弹窗：取消在系统给的位置，确认按钮是主操作（警示时为系统警示红）；系统弹窗点空白关不掉。
+Future<bool> showCampusConfirm(BuildContext context, {required String title, required String message, required String action, String cancel = '取消', bool barrierDismissible = true, bool destructive = false}) async => campusNativeOverlay
     ? await showNativeAlert(title: title, message: message, actions: [NativeAlertAction(cancel, cancel: true), NativeAlertAction(action, destructive: destructive, preferred: !destructive)]) == 1
     : await showCampusDialog<bool>(
   context: context,
