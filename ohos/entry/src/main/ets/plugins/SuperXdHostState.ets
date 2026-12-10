@@ -11,6 +11,7 @@ export class SuperXdHostState {
   private mainWindow: window.Window | null = null;
   private foreground: boolean = true;
   private foregroundListeners: Array<() => void> = [];
+  private backgroundListeners: Array<() => void> = [];
 
   static getInstance(): SuperXdHostState {
     return SuperXdHostState.instance;
@@ -38,10 +39,9 @@ export class SuperXdHostState {
 
   setForeground(active: boolean): void {
     this.foreground = active;
-    if (active) {
-      for (let i = 0; i < this.foregroundListeners.length; i++) {
-        this.foregroundListeners[i]();
-      }
+    const listeners = active ? this.foregroundListeners : this.backgroundListeners;
+    for (let i = 0; i < listeners.length; i++) {
+      listeners[i]();
     }
   }
 
@@ -53,6 +53,17 @@ export class SuperXdHostState {
     const idx = this.foregroundListeners.indexOf(listener);
     if (idx >= 0) {
       this.foregroundListeners.splice(idx, 1);
+    }
+  }
+
+  addBackgroundListener(listener: () => void): void {
+    this.backgroundListeners.push(listener);
+  }
+
+  removeBackgroundListener(listener: () => void): void {
+    const idx = this.backgroundListeners.indexOf(listener);
+    if (idx >= 0) {
+      this.backgroundListeners.splice(idx, 1);
     }
   }
 }

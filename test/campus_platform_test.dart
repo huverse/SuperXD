@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/device/app_shortcuts.dart';
@@ -12,6 +13,7 @@ import 'package:superxd/domain/course_widget.dart';
 import 'package:superxd/domain/rollout.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/page/developer_page.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 
@@ -132,14 +134,33 @@ void main() {
       developerPullLogsCommand('/storage/emulated/0/Android/data/com.superxd/logs', isOhos: false),
       'adb pull /storage/emulated/0/Android/data/com.superxd/logs',
     );
+    final reminderCalls = <String>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('superxd/course_reminder'),
+      (call) async {
+        reminderCalls.add(call.method);
+        if (call.method == 'capability') return {'notifications': true, 'exact': true, 'live': false, 'liveAllowed': false, 'limit': 28};
+        if (call.method == 'requestNotifications') return true;
+        return null;
+      },
+    );
+    addTearDown(() => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('superxd/course_reminder'), null));
+
     final reminders = NotificationReminders();
     final cap = await reminders.capability();
-    expect(cap.notifications, isFalse);
-    expect(cap.exact, isFalse);
-    expect(await reminders.requestNotifications(), isFalse);
+    expect(cap.notifications, isTrue);
+    expect(cap.exact, isTrue);
+    expect(cap.limit, 28);
+    expect(await reminders.requestNotifications(), isTrue);
     await reminders.requestExact();
     await reminders.requestLive();
-    await reminders.replace(const [], exact: false, live: false);
+    await reminders.replace(const [], exact: true, live: false);
+    expect(reminderCalls, ['capability', 'requestNotifications', 'replace']);
+
+    expect(parseSmartReachHand('left'), SmartReachHand.left);
+    expect(parseSmartReachHand('right'), SmartReachHand.right);
+    expect(parseSmartReachHand('both'), SmartReachHand.both);
+    expect(parseSmartReachHand(null), SmartReachHand.unknown);
 
     final widgets = HomeWidgetPublisher();
     await widgets.publish(const WidgetSnapshot(status: WidgetStatus.ready, items: []));

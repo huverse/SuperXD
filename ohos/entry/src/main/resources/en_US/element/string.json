@@ -11,6 +11,14 @@
     {
       "name": "EntryAbility_label",
       "value": "SuperXD"
+    },
+    {
+      "name": "perm_location_reason",
+      "value": "Used in Toolbox to find nearby stores and verify device proximity"
+    },
+    {
+      "name": "perm_oaid_reason",
+      "value": "Used by Chaoxing check-in to derive a stable device identifier; falls back to a random ID if denied"
     }
   ]
 }

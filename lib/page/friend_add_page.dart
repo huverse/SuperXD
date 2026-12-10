@@ -14,6 +14,7 @@ import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
@@ -106,6 +107,7 @@ class _FriendAddPageState extends State<FriendAddPage> {
     _social.removeListener(_detectNew);
     _ticker?.cancel();
     _remaining.dispose();
+    unawaited(CampusOhosShare.clearKnock());
     _brightness(ScreenBrightness.instance.resetApplicationScreenBrightness);
     final code = _code;
     if (code != null && _computeRemaining(code) > 0) unawaited(_social.revokeInvite(code.inviteId));
@@ -124,13 +126,19 @@ class _FriendAddPageState extends State<FriendAddPage> {
         unawaited(_social.revokeInvite(code.inviteId));
         return;
       }
-      final image = inviteQrImage(code.encode());
+      final encoded = code.encode();
+      final image = inviteQrImage(encoded);
       final left = _computeRemaining(code);
       _remaining.value = left;
       setState(() {
         _code = code;
         _qrImage = image;
       });
+      unawaited(CampusOhosShare.setKnockText(
+        title: '添加 SuperXD 好友',
+        text: encoded,
+        description: _social.profile?.nickname ?? '碰一碰即可添加好友',
+      ));
       _ticker?.cancel();
       if (left > 0) {
         _ticker = Timer.periodic(const Duration(seconds: 1), (_) {

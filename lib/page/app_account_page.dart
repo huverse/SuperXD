@@ -22,6 +22,7 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_segmented.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
@@ -400,7 +401,7 @@ class _DangerRow extends StatelessWidget {
 Future<void> showRecoveryCode(BuildContext context, String code) => showCampusDialog<void>(
   context: context,
   barrierDismissible: false,
-  builder: (context) => PopScope(canPop: false, child: CampusGlassDialog(
+  builder: (context) => PopScope(canPop: false, child: CampusPrivacyGuard(child: CampusGlassDialog(
     scrollable: true,
     title: const Text('保存恢复码'),
     content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -419,7 +420,7 @@ Future<void> showRecoveryCode(BuildContext context, String code) => showCampusDi
       ),
       FilledButton(onPressed: () => Navigator.pop(context), child: const Text('我已保存')),
     ],
-  )),
+  ))),
 );
 
 // 登录着改密码：输一次新密码（看得见的切换在框里），不合格原地说明。

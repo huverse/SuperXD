@@ -11,6 +11,14 @@
     {
       "name": "EntryAbility_label",
       "value": "SuperXD"
+    },
+    {
+      "name": "perm_location_reason",
+      "value": "用于在百宝箱中查找附近门店与校验设备位置"
+    },
+    {
+      "name": "perm_oaid_reason",
+      "value": "用于学习通签到生成稳定的设备标识，拒绝后将改用本机随机码"
     }
   ]
 }

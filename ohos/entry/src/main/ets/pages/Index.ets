@@ -162,12 +162,15 @@ struct Index {
           .width('100%')
           .height('100%')
           .translate({ x: this.tabShift })
+          .enabled(this.tabVisible && this.tabInteractive)
         }
         .width(this.tabCover < 99999 ? Math.max(0, this.tabCover) : '100%')
         .height(FLOATING_BAR_HOST_HEIGHT)
         .alignItems(HorizontalAlign.Start)
         .clip(true)
         .opacity(this.tabVisible ? 1 : 0)
+        .visibility(this.tabVisible ? Visibility.Visible : Visibility.None)
+        .enabled(this.tabVisible && this.tabInteractive)
         .animation({ duration: 180, curve: Curve.EaseOut })
         .hitTestBehavior(this.tabVisible && this.tabInteractive ? HitTestMode.Default : HitTestMode.None)
         .onAreaChange((_oldArea: Area, newArea: Area) => {

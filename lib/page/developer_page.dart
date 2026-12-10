@@ -16,6 +16,7 @@ import 'package:superxd/page/festival/festival_catalog.dart';
 import 'package:superxd/page/festival/festival_reward.dart';
 import 'package:superxd/page/festival/festival_stage.dart';
 import 'package:superxd/page/edu_plugins_page.dart';
+import 'package:superxd/page/qr_scan_page.dart';
 import 'package:superxd/page/shell_page.dart';
 import 'package:superxd/theme/campus_field_table.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
@@ -26,6 +27,7 @@ import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_segmented.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -682,97 +684,175 @@ class _OhosTabBarComparePageState extends State<_OhosTabBarComparePage> {
   static const _selectedIcons = [CampusIcons.todaySelected, CampusIcons.servicesSelected, CampusIcons.messagesSelected, CampusIcons.accountSelected];
 
   bool _useNativeHds = true;
+  bool _privacyOn = false;
   int _selected = 0;
   double _nativeHeight = 96;
+  String? _probeStatus;
+
+  @override
+  void initState() {
+    super.initState();
+    CampusSmartReach.retain();
+    unawaited(CampusOhosShare.setKnockText(title: 'SuperXD 原生鸿蒙', text: 'https://github.com/huverse/SuperXD', description: '碰一碰或隔空传送分享 SuperXD'));
+  }
+
+  @override
+  void dispose() {
+    CampusSmartReach.release();
+    unawaited(CampusOhosShare.clearKnock());
+    super.dispose();
+  }
+
+  Future<void> _testScanKit() async {
+    final code = await Navigator.push<String>(
+      context,
+      CampusPageRoute<String>(name: 'QrScanPage', builder: (_) => QrScanPage(hint: '对准任意二维码测试原生 ScanKit', accept: (_) => null)),
+    );
+    if (!mounted) return;
+    setState(() => _probeStatus = code == null ? 'ScanKit 已取消' : 'ScanKit 识别成功（${code.length} 字符）');
+  }
+
+  Future<void> _testShareKit() async {
+    final ok = await CampusOhosShare.shareText(title: 'SuperXD 原生鸿蒙', text: 'https://github.com/huverse/SuperXD', description: 'ShareKit 原生分享测试');
+    if (mounted) setState(() => _probeStatus = ok ? 'ShareKit 面板已拉起' : 'ShareKit 分享未完成');
+  }
+
+  String _handLabel(SmartReachHand hand) => switch (hand) {
+    SmartReachHand.left => '左手握持',
+    SmartReachHand.right => '右手握持',
+    SmartReachHand.both => '双手握持',
+    SmartReachHand.unknown => '等待感知',
+  };
 
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final bottomPad = MediaQuery.paddingOf(context).bottom;
-    return Scaffold(
-      appBar: AppBar(
-        leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
-        title: const Text('鸿蒙底栏对比'),
-      ),
-      body: Stack(
-        children: [
-          Positioned.fill(
-            child: CampusScrollFade(
-              child: ListView(
-                padding: EdgeInsets.fromLTRB(16, 12, 16, (_useNativeHds ? _nativeHeight : DragNavigationBar.heightOf(context) + bottomPad + 24) + 24),
-                children: [
-                  CampusSegmented<bool>(
-                    values: const [true, false],
-                    label: (value) => value ? '原生 HdsTabs' : '自绘果冻栏',
-                    selected: _useNativeHds,
-                    onSelected: (value) => setState(() => _useNativeHds = value),
-                  ),
-                  const SizedBox(height: 16),
-                  for (var i = 0; i < 8; i++) ...[
+    return CampusPrivacyGuard(
+      enabled: _privacyOn,
+      child: Scaffold(
+        appBar: AppBar(
+          leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
+          title: const Text('鸿蒙原生能力验证'),
+        ),
+        body: Stack(
+          children: [
+            Positioned.fill(
+              child: CampusScrollFade(
+                child: ListView(
+                  padding: EdgeInsets.fromLTRB(16, 12, 16, (_useNativeHds ? _nativeHeight : DragNavigationBar.heightOf(context) + bottomPad + 24) + 24),
+                  children: [
+                    CampusSegmented<bool>(
+                      values: const [true, false],
+                      label: (value) => value ? '原生 HdsTabs' : '自绘果冻栏',
+                      selected: _useNativeHds,
+                      onSelected: (value) => setState(() => _useNativeHds = value),
+                    ),
+                    const SizedBox(height: 16),
                     CampusSurface(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          DotSeparatedText('${_labels[_selected]} · 卡片 ${i + 1}', style: Theme.of(context).textTheme.titleMedium),
-                          const SizedBox(height: 6),
-                          Text(
-                            _useNativeHds ? '原生沉浸光感与左右跟手，滚屏验透底模糊' : '自绘果冻弹性与流光，滚屏对比手感',
-                            style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant),
+                          Text('原生套件联调', style: Theme.of(context).textTheme.titleMedium),
+                          const SizedBox(height: 8),
+                          ValueListenableBuilder<SmartReachHand>(
+                            valueListenable: CampusSmartReach.hand,
+                            builder: (context, hand, _) => DotSeparatedText(
+                              '智感握姿 · ${_handLabel(hand)}',
+                              style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant),
+                            ),
+                          ),
+                          if (_probeStatus case final status?) ...[
+                            const SizedBox(height: 6),
+                            Text(status, style: TextStyle(fontSize: 14, color: palette.primary)),
+                          ],
+                          const SizedBox(height: 12),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              OutlinedButton.icon(onPressed: _testScanKit, icon: const CampusIcon(CampusIcons.scan), label: const Text('ScanKit 扫码')),
+                              OutlinedButton.icon(onPressed: _testShareKit, icon: const CampusIcon(CampusIcons.share), label: const Text('ShareKit 分享')),
+                              OutlinedButton.icon(
+                                onPressed: () => setState(() {
+                                  _privacyOn = !_privacyOn;
+                                  _probeStatus = _privacyOn ? '已开防截屏隐私窗' : '已关防截屏隐私窗';
+                                }),
+                                icon: const CampusIcon(CampusIcons.privacy),
+                                label: Text(_privacyOn ? '关防截屏' : '开防截屏'),
+                              ),
+                            ],
                           ),
                         ],
                       ),
                     ),
                     const SizedBox(height: 12),
+                    for (var i = 0; i < 6; i++) ...[
+                      CampusSurface(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            DotSeparatedText('${_labels[_selected]} · 卡片 ${i + 1}', style: Theme.of(context).textTheme.titleMedium),
+                            const SizedBox(height: 6),
+                            Text(
+                              _useNativeHds ? '原生沉浸光感与左右跟手，滚屏验透底模糊' : '自绘果冻弹性与流光，滚屏对比手感',
+                              style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
                   ],
-                ],
-              ),
-            ),
-          ),
-          if (_useNativeHds)
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              height: _nativeHeight,
-              child: NativeTabBar(
-                selected: _selected,
-                tint: palette.primary,
-                items: [
-                  for (var i = 0; i < _labels.length; i++)
-                    NativeTabItem(
-                      title: _labels[i],
-                      icon: _icons[i],
-                      selectedIcon: _selectedIcons[i],
-                      badge: i == 2 ? 3 : 0,
-                      dot: i == 3,
-                    ),
-                ],
-                onSelected: (index) => setState(() => _selected = index),
-                onHeight: (height) {
-                  if (mounted && (height - _nativeHeight).abs() > 0.5) {
-                    setState(() => _nativeHeight = height);
-                  }
-                },
-              ),
-            )
-          else
-            Positioned(
-              left: 16,
-              right: 16,
-              bottom: bottomPad + 12,
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 620),
-                  child: DragNavigationBar(
-                    selected: _selected,
-                    badges: const [0, 0, 3, 0],
-                    dots: const [false, false, false, true],
-                    onSelected: (index) => setState(() => _selected = index),
-                  ),
                 ),
               ),
             ),
-        ],
+            if (_useNativeHds)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                height: _nativeHeight,
+                child: NativeTabBar(
+                  selected: _selected,
+                  tint: palette.primary,
+                  items: [
+                    for (var i = 0; i < _labels.length; i++)
+                      NativeTabItem(
+                        title: _labels[i],
+                        icon: _icons[i],
+                        selectedIcon: _selectedIcons[i],
+                        badge: i == 2 ? 3 : 0,
+                        dot: i == 3,
+                      ),
+                  ],
+                  onSelected: (index) => setState(() => _selected = index),
+                  onHeight: (height) {
+                    if (mounted && (height - _nativeHeight).abs() > 0.5) {
+                      setState(() => _nativeHeight = height);
+                    }
+                  },
+                ),
+              )
+            else
+              Positioned(
+                left: 16,
+                right: 16,
+                bottom: bottomPad + 12,
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 620),
+                    child: DragNavigationBar(
+                      selected: _selected,
+                      badges: const [0, 0, 3, 0],
+                      dots: const [false, false, false, true],
+                      onSelected: (index) => setState(() => _selected = index),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }

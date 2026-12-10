@@ -251,8 +251,9 @@ class NativeTabBar extends StatefulWidget {
 
 class _NativeTabBarState extends State<NativeTabBar> {
   static const _channel = MethodChannel('superxd/tab_bar');
-  // 同一时刻只有一个底栏壳拥有原生底栏：切换账号时新壳先建、旧壳后拆，旧壳不能把新壳的底栏收起。
-  static _NativeTabBarState? _owner;
+  // 同一时刻栈顶底栏壳拥有原生底栏：切换账号时新壳先建、旧壳后拆不误收起；推入嵌套对比页退出后前壳自动恢复接管。
+  static final List<_NativeTabBarState> _owners = [];
+  static _NativeTabBarState? get _owner => _owners.isEmpty ? null : _owners.last;
   ModalRoute<Object?>? _route;
   ValueListenable<bool>? _gesture;
   CampusRouteCurve? _enter, _leave;
@@ -262,15 +263,30 @@ class _NativeTabBarState extends State<NativeTabBar> {
   double? _sentShift, _sentCover;
   bool? _sentVisible, _sentInteractive;
 
-  @override
-  void initState() {
-    super.initState();
-    _owner = this;
+  void _bindChannel() {
     _channel.setMethodCallHandler((call) async {
       if (!mounted || _owner != this) return;
       if (call.method == 'select') widget.onSelected(call.arguments as int);
       if (call.method == 'height') widget.onHeight((call.arguments as num).toDouble());
     });
+  }
+
+  void _restoreOwnership() {
+    _sentLook = null;
+    _sentShift = null;
+    _sentCover = null;
+    _sentVisible = null;
+    _sentInteractive = null;
+    _bindChannel();
+    _show();
+    _sync();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _owners.add(this);
+    _bindChannel();
     widget.revealed?.addListener(_sync);
     widget.shift?.addListener(_sync);
   }
@@ -327,10 +343,16 @@ class _NativeTabBarState extends State<NativeTabBar> {
     _unbind();
     widget.revealed?.removeListener(_sync);
     widget.shift?.removeListener(_sync);
-    if (_owner == this) {
-      _owner = null;
-      _channel.setMethodCallHandler(null);
-      _invoke('hide');
+    final wasTop = _owner == this;
+    _owners.remove(this);
+    if (wasTop) {
+      final prev = _owner;
+      if (prev != null && prev.mounted) {
+        prev._restoreOwnership();
+      } else {
+        _channel.setMethodCallHandler(null);
+        _invoke('hide');
+      }
     }
     super.dispose();
   }

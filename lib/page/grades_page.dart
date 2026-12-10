@@ -11,6 +11,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_search_field.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/application/campus_sync.dart';
 import 'package:superxd/domain/auto_sync.dart';
 import 'package:superxd/domain/campus_gateway.dart';
@@ -819,7 +820,7 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
   ];
 
   @override
-  Widget build(BuildContext context) => CampusBackground(
+  Widget build(BuildContext context) => CampusPrivacyGuard(child: CampusBackground(
     child: Scaffold(
       backgroundColor: Colors.transparent,
       body: SafeArea(
@@ -921,5 +922,5 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
         ),
       ),
     ),
-  );
+  ));
 }

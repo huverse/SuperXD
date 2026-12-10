@@ -16,6 +16,7 @@ class NotificationReminders implements CourseReminderPort {
   NotificationReminders({FlutterLocalNotificationsPlugin? plugin}) : _plugin = plugin ?? FlutterLocalNotificationsPlugin();
   final FlutterLocalNotificationsPlugin _plugin;
   static const _live = MethodChannel('superxd/course_live');
+  static const _ohosReminder = MethodChannel('superxd/course_reminder');
   static const _idBase = 610000;
   static const _details = NotificationDetails(
     android: AndroidNotificationDetails(
@@ -42,8 +43,16 @@ class NotificationReminders implements CourseReminderPort {
 
   @override
   Future<ReminderCapability> capability() async {
-    // 鸿蒙端待 Phase 2 接入 @kit.BackgroundTasksKit reminderAgentManager 前跳过 flutter_local_notifications（无 OHOS 实现）。
-    if (campusIsOhos) return const ReminderCapability(notifications: false, exact: false);
+    if (campusIsOhos) {
+      final raw = await _ohosReminder.invokeMapMethod<String, Object?>('capability');
+      return ReminderCapability(
+        notifications: raw?['notifications'] == true,
+        exact: raw?['exact'] != false,
+        live: raw?['live'] == true,
+        liveAllowed: raw?['liveAllowed'] == true,
+        limit: raw?['limit'] is int ? raw!['limit']! as int : 28,
+      );
+    }
     await _initialize();
     final android = _android, ios = _ios;
     if (android == null && ios == null) return const ReminderCapability(notifications: false, exact: false);
@@ -60,7 +69,7 @@ class NotificationReminders implements CourseReminderPort {
 
   @override
   Future<bool> requestNotifications() async {
-    if (campusIsOhos) return false;
+    if (campusIsOhos) return await _ohosReminder.invokeMethod<bool>('requestNotifications') ?? false;
     await _initialize();
     return await (_android?.requestNotificationsPermission() ?? _ios?.requestPermissions(alert: true, sound: true)) ?? false;
   }
@@ -77,7 +86,28 @@ class NotificationReminders implements CourseReminderPort {
 
   @override
   Future<void> replace(List<PlannedReminder> reminders, {required bool exact, required bool live}) async {
-    if (campusIsOhos) return;
+    if (campusIsOhos) {
+      final now = DateTime.now();
+      final desired = reminders.where((reminder) => reminder.fireAt.isAfter(now)).take(28).toList();
+      final encoded = [
+        for (final reminder in desired)
+          () {
+            final local = campusInstant(reminder.fireAt);
+            return <String, Object>{
+              'title': reminder.title,
+              'body': reminder.body,
+              'year': local.year,
+              'month': local.month,
+              'day': local.day,
+              'hour': local.hour,
+              'minute': local.minute,
+            };
+          }(),
+      ];
+      final signature = jsonEncode(encoded);
+      await _ohosReminder.invokeMethod<void>('replace', {'items': encoded, 'signature': signature});
+      return;
+    }
     await _initialize();
     final now = DateTime.now();
     final desired = live && _ios == null
