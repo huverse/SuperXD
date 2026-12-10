@@ -68,8 +68,9 @@ describe('健康回报', () => {
     const channel = channelOf();
     for (const fatal of [false, true, false]) expect((await report({ channel, platform: 'android', versionCode: 30, day: daysAgo(1), fatal })).status).toBe(204);
     expect((await report({ channel, platform: 'ios', versionCode: 30, day: daysAgo(2), fatal: true })).status).toBe(204);
+    expect((await report({ channel, platform: 'ohos', versionCode: 30, day: daysAgo(3), fatal: false })).status).toBe(204);
     for (const day of [today(), daysAgo(-1), daysAgo(8)]) expect((await report({ channel, platform: 'android', versionCode: 30, day, fatal: true })).status).toBe(204);
-    expect(await counts(channel)).toEqual([{ versionCode: 30, reports: '4', fatal: '2' }]);
+    expect(await counts(channel)).toEqual([{ versionCode: 30, reports: '5', fatal: '2' }]);
     for (const bad of [
       { channel, platform: 'web', versionCode: 30, day: daysAgo(1), fatal: true },
       { channel, platform: 'android', versionCode: 0, day: daysAgo(1), fatal: true },
@@ -155,10 +156,11 @@ describe('意见反馈', () => {
     const send = (body: Record<string, unknown>) => request(server).post('/v1/app/feedback').send(body);
     expect((await send({ channel, platform: 'android', versionCode: 30, good: true, text: '  更流畅了 ' })).status).toBe(204);
     expect((await send({ channel, platform: 'ios', versionCode: 30, good: false, text: '' })).status).toBe(204);
+    expect((await send({ channel, platform: 'ohos', versionCode: 30, good: true, text: '鸿蒙顺滑' })).status).toBe(204);
     expect((await send({ channel, platform: 'android', versionCode: 30, good: false, text: '字'.repeat(201) })).body.code).toBe('INVALID_REQUEST');
     expect((await send({ channel, platform: 'android', versionCode: 30, good: false, text: 'x', account: 'a' })).body.code).toBe('INVALID_REQUEST');
     const summary = await runHealthAdmin(admin, ['feedback', channel, '30']);
-    expect(summary).toContain('好 1 条，不好 1 条');
+    expect(summary).toContain('好 2 条，不好 1 条');
     expect(summary).toContain('好\t更流畅了');
     await expect(runHealthAdmin(admin, ['feedback', channel, 'x'])).rejects.toThrow(/版本号/);
   });

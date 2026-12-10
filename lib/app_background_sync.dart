@@ -18,6 +18,7 @@ import 'package:superxd/device/diagnostic_device.dart';
 import 'package:superxd/device/sync_notifications.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/account_gateway.dart';
 import 'package:superxd/local/account_store.dart';
@@ -45,7 +46,8 @@ const _releaseWait = Duration(seconds: 5);
 
 // 系统给一次后台任务的时间：iOS 的后台刷新大约 30 秒（超时系统会终止应用、以后少给机会），安卓 WorkManager 单次 10 分钟；都留出收尾的余量。
 // 到点了这一轮在下一检查点停下（同步按检查点逐项来，停下的部分下次再同步），交给前台跑时同样按它等、也按它停。
-Duration get _budget => Platform.isIOS ? const Duration(seconds: 25) : const Duration(minutes: 8);
+// 系统给一次后台任务的时间：iOS 后台刷新约 30 秒、鸿蒙延迟任务约 2 分钟、安卓 WorkManager 10 分钟；均留出收尾余量。
+Duration get _budget => campusIsIos ? const Duration(seconds: 25) : campusIsOhos ? const Duration(minutes: 2) : const Duration(minutes: 8);
 
 // 安卓系统把正在跑的任务叫停（取消、超时、被抢占）：这一轮在下一检查点停下。
 var _stopped = false;
@@ -136,10 +138,10 @@ Future<bool> forwardAutoSync(DateTime deadline, {Duration ackWait = _ackWait}) a
 // 跑着跑着用户打开了应用（前台登记了端口）就在下一检查点让给前台，不让两份引擎同时动一个账号库、抢同一个教务会话。
 Future<void> _runHeadless(DateTime deadline) async {
   final support = await getApplicationSupportDirectory();
-  if (Platform.isIOS) await databaseFactory.setDatabasesPath(path.join(support.path, 'databases'));
-  final external = Platform.isAndroid ? await getExternalStorageDirectory() : null;
+  if (campusIsIos) await databaseFactory.setDatabasesPath(path.join(support.path, 'databases'));
+  final external = campusIsAndroid ? await getExternalStorageDirectory() : null;
   final logs = await DiagnosticLog.open(
-    directory: Directory(path.join((external ?? (Platform.isIOS ? Directory(path.join(support.path, 'device_only')) : support)).path, 'logs')),
+    directory: Directory(path.join((external ?? (campusIsIos ? Directory(path.join(support.path, 'device_only')) : support)).path, 'logs')),
     exports: Directory(path.join((await getTemporaryDirectory()).path, 'diagnostics_export')),
     publish: publishDiagnosticArchive,
   );
@@ -150,7 +152,7 @@ Future<void> _runHeadless(DateTime deadline) async {
     await headlessAutoSync(deadline, support: support, claim: claim, openGateway: () async {
       final store = await AccountStore.open();
       _release = store.release;
-      final developer = await DeveloperSettings.open(File(path.join(Platform.isIOS ? path.join(support.path, 'device_only') : support.path, 'developer.json')));
+      final developer = await DeveloperSettings.open(File(path.join(campusIsIos ? path.join(support.path, 'device_only') : support.path, 'developer.json')));
       campusDiagnostics = developer.enabled;
       final schools = await openEduSchools(support, store, developer: developer, headless: true);
       return AccountGateway(store: store, credentials: SecureCredentialStore(), adaptersFactory: () => eduAdaptersOf(schools, deadline: deadline), schoolBindingGuard: schools.withSchoolBinding);

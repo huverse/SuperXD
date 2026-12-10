@@ -8,6 +8,7 @@ import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/course_occurrence.dart';
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/pass.dart';
@@ -248,8 +249,8 @@ class ToolboxRuntime with WidgetsBindingObserver {
     final directory = Directory(path.join(base.path, 'downloads'));
     final downloads = ToolboxDownloadManager(
       store: store,
-      // iOS 自签包里系统后台下载建不了文件，改在进程内下载（人工决策见 http_transfer.dart）。
-      transfer: Platform.isIOS ? HttpTransfer(directory.path) : BackgroundTransfer(directory.path),
+      // iOS 自签包与原生鸿蒙统一走应用进程内纯 Dart 下载（人工决策见 http_transfer.dart 与 domain/campus_platform.dart）。
+      transfer: campusUsesInProcessDownload ? HttpTransfer(directory.path) : BackgroundTransfer(directory.path),
       publisher: ChannelFilePublisher(),
       directory: directory,
       resources: resources,

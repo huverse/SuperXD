@@ -8,6 +8,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:video_player/video_player.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/toolbox/cinema/cinema_playback_truth.dart';
 
 // [人工决策-2026-11-21 19:50:59] 电影院的播放内核（用户选「安卓默认改用 ExoPlayer」并加「允许用户自己切换播放内核」，说按最佳实践做）：
@@ -27,15 +28,15 @@ enum CinemaEngineKind {
   system,
   mpv;
 
-  // 菜单里写的名字：安卓上系统播放器就是 ExoPlayer。
+  // 菜单里写的名字：安卓上系统播放器就是 ExoPlayer，iOS 与鸿蒙均写系统播放器。
   String get label => switch (this) {
-    CinemaEngineKind.system => defaultTargetPlatform == TargetPlatform.iOS ? '系统播放器' : 'ExoPlayer',
+    CinemaEngineKind.system => defaultTargetPlatform == TargetPlatform.iOS || campusIsOhos ? '系统播放器' : 'ExoPlayer',
     CinemaEngineKind.mpv => 'mpv',
   };
 }
 
-// 没选过时用哪个：安卓系统播放器，其余 mpv。
-CinemaEngineKind get cinemaDefaultEngine => defaultTargetPlatform == TargetPlatform.android ? CinemaEngineKind.system : CinemaEngineKind.mpv;
+// 没选过时用哪个：安卓与原生鸿蒙默认系统播放器，其余 mpv。
+CinemaEngineKind get cinemaDefaultEngine => defaultTargetPlatform == TargetPlatform.android || campusIsOhos ? CinemaEngineKind.system : CinemaEngineKind.mpv;
 
 // 本机记下的选择（CinemaService.enginePreference）→ 内核；没记过或认不出用默认。
 CinemaEngineKind cinemaEngineOf(String? saved) => CinemaEngineKind.values.where((kind) => kind.name == saved).firstOrNull ?? cinemaDefaultEngine;
@@ -429,7 +430,7 @@ class CinemaSystemEngine implements CinemaEngine {
   void resetSeeks() => _pending?.finish('cancelled');
 
   @override
-  Future<String> describe() async => 'engine=${defaultTargetPlatform == TargetPlatform.iOS ? 'avplayer' : 'exoplayer'} backBufferMs=${backBuffer.inMilliseconds}';
+  Future<String> describe() async => 'engine=${defaultTargetPlatform == TargetPlatform.iOS ? 'avplayer' : campusIsOhos ? 'ohos_avplayer' : 'exoplayer'} backBufferMs=${backBuffer.inMilliseconds}';
 
   @override
   Future<void> dispose() async {

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/diagnostic_upload.dart';
 import 'package:superxd/local/developer_settings.dart';
 import 'package:superxd/domain/festival.dart';
@@ -31,8 +32,8 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 
-// 导出日志包的结果：安卓存进 Download/SuperXD，iOS 弹系统分享面板（取消也算没完成）。
-String _exportedText(String? filename) => filename == null ? '导出没完成，请重试' : defaultTargetPlatform == TargetPlatform.iOS ? '已导出：$filename' : '已保存到 Download/SuperXD：$filename';
+// 导出日志包的结果：安卓存进 Download/SuperXD，iOS 与原生鸿蒙经系统面板/文件选择器导出（取消也算没完成）。
+String _exportedText(String? filename) => filename == null ? '导出没完成，请重试' : defaultTargetPlatform == TargetPlatform.iOS || campusIsOhos ? '已导出：$filename' : '已保存到 Download/SuperXD：$filename';
 
 // 上传诊断包前的确认（人工决策见 domain/diagnostic_upload.dart）：每次都问，写明传什么、传到哪、保留多久、会不会记到应用账号下、怎么提前删。
 // 长文案：诊断包每次上传前的确认（人工决策见 domain/diagnostic_upload.dart）。

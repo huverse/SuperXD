@@ -256,7 +256,7 @@ DateTime _instant(String text, String what) {
 // 条件与参数的上限：参数最多 rolloutParamLimit 项、字符串最长 rolloutParamTextMax 字；平台只有 android、ios；渠道同开关编号的写法。
 const rolloutParamLimit = 20;
 const rolloutParamTextMax = 200;
-const rolloutPlatforms = {'android', 'ios'};
+const rolloutPlatforms = {'android', 'ios', 'ohos'};
 final _paramKey = RegExp(r'^[a-z][a-zA-Z0-9_]{0,31}$');
 const _flagKeys = {'id', 'percent', 'stages', 'from', 'until', 'platforms', 'channels', 'minVersion', 'maxVersion', 'minLevel', 'minAccountDays', 'params'};
 

@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -259,8 +260,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
 
   bool get _canFallBack => _engine.kind == CinemaEngineKind.system && _mayFallBack;
 
-  // 系统播放器打不开这个片源（名字同「播放内核」菜单：安卓写 ExoPlayer、与汉字之间空一格，iOS 写系统播放器）。
-  static String get _systemCannotOpen => defaultTargetPlatform == TargetPlatform.iOS ? '系统播放器打不开这个片源' : 'ExoPlayer 打不开这个片源';
+  // 系统播放器打不开这个片源（名字同「播放内核」菜单：安卓写 ExoPlayer、与汉字之间空一格，iOS 与鸿蒙写系统播放器）。
+  static String get _systemCannotOpen => defaultTargetPlatform == TargetPlatform.iOS || campusIsOhos ? '系统播放器打不开这个片源' : 'ExoPlayer 打不开这个片源';
 
   // 系统播放器在首帧前打不开：这一页退回 mpv，在同一个位置再开一次，并说一声（人工决策见 cinema_engine.dart 文件头）。
   Future<void> _fallBack(String reason) async {
