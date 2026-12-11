@@ -419,27 +419,34 @@ class _KnightsAvatar extends CustomPainter {
       false => (palette.primary, palette.surface),
     };
     final circle = Rect.fromLTWH(0, 0, side, side);
-    // 剪影只画在底色圆上（srcATop，在 48 见方的小图层里合成）：裁剪的话圆边上两层抗锯齿会叠出一道底色的毛边。
-    canvas.saveLayer(circle, Paint());
+    final innerOval = Path()..addOval(circle.deflate(side * .05));
+    final center = side / 2;
+    final headCenter = Offset(center, side * .42), head = side * .165;
+    // 底圆在全部主题色板下均不透明且剪影裁剪圆向内缩进 5%（2.4dp），完全落在实底圆内、不与外圆边缘重叠抗锯齿；
+    // 直接使用轻量的 save + clipPath + srcOver，省去每个头像一次离屏 saveLayer 与 srcATop 管线现场编译（首开 41ms 尖峰）。
+    // 仅在极端半透明底色时回退 saveLayer + srcATop。
+    final needsLayer = background.a < 1.0;
+    if (needsLayer) {
+      canvas.saveLayer(circle, Paint());
+    } else {
+      canvas.save();
+    }
     canvas.drawOval(circle, Paint()..color = background);
     // 肩膀离圆边留一圈底色：剪影和卡片几乎同色，贴着圆边就把圆的下沿吃掉了。
-    canvas.clipPath(Path()..addOval(circle.deflate(side * .05)));
-    final center = side / 2;
-    final paint = Paint()
-      ..color = figure
-      ..blendMode = BlendMode.srcATop;
+    canvas.clipPath(innerOval);
+    final paint = Paint()..color = figure;
+    if (needsLayer) paint.blendMode = BlendMode.srcATop;
     // 肩膀：下半个椭圆，被圆裁掉底；头与肩之间留一道缝（同系统联系人头像）。头盔、眼罩是布尔运算出来的路径，各画各的（并进别的路径会丢掉挖空）。
     canvas.drawOval(Rect.fromLTRB(side * .17, side * .69, side * .83, side * 1.28), paint);
-    final headCenter = Offset(center, side * .42), head = side * .165;
     if (mark == true) {
       canvas.drawPath(_helmet(side), paint);
     } else {
       canvas.drawCircle(headCenter, head, paint);
     }
     if (mark == false) {
-      canvas.drawPath(_mask(headCenter, head), Paint()
-        ..color = palette.onSurface
-        ..blendMode = BlendMode.srcATop);
+      final maskPaint = Paint()..color = palette.onSurface;
+      if (needsLayer) maskPaint.blendMode = BlendMode.srcATop;
+      canvas.drawPath(_mask(headCenter, head), maskPaint);
     }
     canvas.restore();
     if (mismatch) _badge(canvas, side);

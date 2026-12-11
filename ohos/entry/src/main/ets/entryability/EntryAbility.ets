@@ -55,7 +55,7 @@ export default class EntryAbility extends FlutterAbility {
       plugins.add(new SuperXdToolboxFilesPlugin());
       plugins.add(new SuperXdBackupPlugin());
       plugins.add(new SuperXdSmartReachPlugin());
-      plugins.add(new SuperXdTabBarPlugin());
+      plugins.add(new SuperXdTabBarPlugin(flutterEngine));
       plugins.add(new SuperXdScanKitPlugin());
       plugins.add(new SuperXdSharePlugin());
       plugins.add(new SuperXdCalendarExportPlugin());

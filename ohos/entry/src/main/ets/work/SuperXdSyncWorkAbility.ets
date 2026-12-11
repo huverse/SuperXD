@@ -15,6 +15,7 @@ import {
 import { GeneratedPluginRegistrant } from '../plugins/GeneratedPluginRegistrant';
 import { SuperXdBackgroundSyncPlugin } from '../plugins/SuperXdBackgroundSyncPlugin';
 import { SuperXdDiagnosticsPlugin } from '../plugins/SuperXdDiagnosticsPlugin';
+import { SuperXdLiveViewPlugin } from '../plugins/SuperXdLiveViewPlugin';
 import { SuperXdReminderPlugin } from '../plugins/SuperXdReminderPlugin';
 import { SuperXdSecureStoragePlugin } from '../plugins/SuperXdSecureStoragePlugin';
 import { SuperXdWidgetPlugin } from '../plugins/SuperXdWidgetPlugin';
@@ -33,16 +34,19 @@ const STOP_GRACE_MS = 3500;
  * HarmonyOS BackgroundTasksKit deferred task extension (`workScheduler`):
  * - When the foreground `FlutterEngine` is already running in this process,
  *   delegates directly to the foreground `AutoSync` owner (`runSync`) so SQLite
- *   and edu sessions stay single-owner.
+ *   and edu sessions stay single-owner, and propagates `onWorkStop` cancellation
+ *   (`stopSync`) to interrupt any in-flight forwarded foreground sync.
  * - When the app is closed, boots a headless `FlutterEngine`, registers plugins
- *   including `SuperXdSecureStoragePlugin`, executes `ohosAutoSyncEntrypoint`,
- *   handles `onWorkStop` cancellation gracefully, refreshes pinned FormKit
- *   course widgets with updated schedule data, and destroys the engine cleanly.
+ *   including `SuperXdSecureStoragePlugin` and `SuperXdLiveViewPlugin`, executes
+ *   `ohosAutoSyncEntrypoint`, handles `onWorkStop` cancellation gracefully,
+ *   refreshes pinned FormKit course widgets, reconciles persisted course LiveView
+ *   state, and destroys the engine cleanly.
  */
 export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbility {
   private headlessEngine: FlutterEngine | null = null;
   private headlessChannel: MethodChannel | null = null;
   private finishHeadless: ((reason: string) => void) | null = null;
+  private forwardedToForeground: boolean = false;
   private running: boolean = false;
 
   onWorkStart(work: workScheduler.WorkInfo): void {
@@ -62,6 +66,9 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
 
   onWorkStop(work: workScheduler.WorkInfo): void {
     hilog.info(0x0000, TAG, 'onWorkStop workId=%{public}d', work.workId);
+    if (this.forwardedToForeground) {
+      SuperXdBackgroundSyncPlugin.cancelForegroundSync('work_stopped');
+    }
     const ch = this.headlessChannel;
     if (ch === null) {
       return;
@@ -90,7 +97,12 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
     try {
       if (SuperXdBackgroundSyncPlugin.hasActiveForegroundEngine()) {
         hilog.info(0x0000, TAG, 'forwarding work to active foreground engine');
-        await SuperXdBackgroundSyncPlugin.runForegroundSync(Date.now() + FOREGROUND_BUDGET_MS);
+        this.forwardedToForeground = true;
+        try {
+          await SuperXdBackgroundSyncPlugin.runForegroundSync(Date.now() + FOREGROUND_BUDGET_MS);
+        } finally {
+          this.forwardedToForeground = false;
+        }
       } else {
         hilog.info(0x0000, TAG, 'starting headless FlutterEngine for edu auto-sync');
         await this.runHeadlessSync(appCtx);
@@ -99,6 +111,15 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
       hilog.warn(0x0000, TAG, 'executeWork failed: %{public}s', JSON.stringify(err));
     } finally {
       this.refreshWidgets(appCtx);
+      await this.reconcileLiveView(appCtx);
+    }
+  }
+
+  private async reconcileLiveView(appCtx: common.Context): Promise<void> {
+    try {
+      await SuperXdLiveViewPlugin.reconcileWithContext(appCtx);
+    } catch (err) {
+      hilog.debug(0x0000, TAG, 'liveView background reconcile skipped: %{public}s', JSON.stringify(err));
     }
   }
 
@@ -144,6 +165,7 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
           plugins.add(new SuperXdSecureStoragePlugin());
           plugins.add(new SuperXdDiagnosticsPlugin());
           plugins.add(new SuperXdReminderPlugin());
+          plugins.add(new SuperXdLiveViewPlugin());
           plugins.add(new SuperXdWidgetPlugin());
         }
 

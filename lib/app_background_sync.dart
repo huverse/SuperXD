@@ -323,6 +323,9 @@ class ForegroundSync {
 
   final _port = ReceivePort();
   AutoSync? _autoSync;
+  int? _activeOhosRunId;
+  bool _activeOhosCancelled = false;
+  VoidCallback? _activeCancelScripts;
 
   void attach(AutoSync autoSync) => _autoSync = autoSync;
 
@@ -333,7 +336,7 @@ class ForegroundSync {
     IsolateNameServer.registerPortWithName(_port.sendPort, _portName);
   }
 
-  Future<bool> _runForwarded(DateTime until) async {
+  Future<bool> _runForwarded(DateTime until, {int? ohosRunId}) async {
     final autoSync = _autoSync;
     if (autoSync == null) {
       campusLog('[AutoSync] action=background skipped=foreground_not_ready');
@@ -341,29 +344,76 @@ class ForegroundSync {
     }
     final gateway = autoSync.gateway;
     final generation = gateway is AccountGateway ? gateway.generation : null;
-    final remaining = until.difference(DateTime.now());
-    // 转交前台也遵守后台墙钟：原生脚本或 HTTP 未返回时不等下一同步检查点。
-    final stop = Timer(remaining.isNegative ? Duration.zero : remaining, () {
+    void cancelInFlight() {
       if (gateway is AccountGateway && gateway.generation == generation) gateway.cancelScriptRequests();
-    });
+    }
+    if (ohosRunId != null) {
+      _activeOhosRunId = ohosRunId;
+      _activeOhosCancelled = false;
+      _activeCancelScripts = cancelInFlight;
+    }
+    final remaining = until.difference(DateTime.now());
+    // 转交前台也遵守后台墙钟与系统 onWorkStop 取消信号：原生脚本或 HTTP 未返回时不等下一同步检查点。
+    final stop = Timer(remaining.isNegative ? Duration.zero : remaining, cancelInFlight);
+    bool keepGoing() {
+      if (ohosRunId != null && (_activeOhosCancelled || _activeOhosRunId != ohosRunId)) return false;
+      return DateTime.now().isBefore(until);
+    }
     try {
-      await autoSync.runIfDue(keepGoing: () => DateTime.now().isBefore(until));
+      await autoSync.runIfDue(keepGoing: keepGoing);
     } catch (error, stack) {
-      campusLog('[AutoSync] action=forwarded errorType=${error.runtimeType}\n$stack');
+      if (ohosRunId != null && _activeOhosCancelled) {
+        campusLog('[AutoSync] action=forwarded result=stopped after=${error.runtimeType}');
+      } else {
+        campusLog('[AutoSync] action=forwarded errorType=${error.runtimeType}\n$stack');
+      }
     } finally {
       stop.cancel();
+      if (ohosRunId != null && _activeOhosRunId == ohosRunId) {
+        _activeOhosRunId = null;
+        _activeOhosCancelled = false;
+        _activeCancelScripts = null;
+      }
     }
     return true;
   }
 
+  @visibleForTesting
+  Future<Object?> handleOhosWorkCall(MethodCall call) => _onOhosWorkCall(call);
+
   Future<Object?> _onOhosWorkCall(MethodCall call) async {
+    if (call.method == 'stopSync') {
+      final args = call.arguments as Map<Object?, Object?>?;
+      final rawRunId = args?['runId'];
+      final runId = rawRunId is int ? rawRunId : null;
+      final reason = args?['reason'] as String? ?? 'work_stopped';
+      if (_activeOhosRunId != null && (runId == null || runId == _activeOhosRunId)) {
+        _activeOhosCancelled = true;
+        _activeCancelScripts?.call();
+        campusLog('[AutoSync] action=forwarded stopped=$reason runId=$_activeOhosRunId');
+      }
+      return true;
+    }
     if (call.method != 'runSync') return null;
     final args = call.arguments as Map<Object?, Object?>?;
     final rawDeadline = args?['deadlineMs'];
+    final rawRunId = args?['runId'];
+    final runId = rawRunId is int ? rawRunId : DateTime.now().microsecondsSinceEpoch;
     final until = rawDeadline is int
         ? DateTime.fromMillisecondsSinceEpoch(rawDeadline)
         : DateTime.now().add(_budget);
-    return _runForwarded(until);
+    return _runForwarded(until, ohosRunId: runId);
+  }
+
+  @visibleForTesting
+  void disposeForTest() {
+    _activeOhosRunId = null;
+    _activeOhosCancelled = false;
+    _activeCancelScripts = null;
+    if (IsolateNameServer.lookupPortByName(_portName) == _port.sendPort) {
+      IsolateNameServer.removePortNameMapping(_portName);
+    }
+    _port.close();
   }
 
   void _receive(Object? message) {

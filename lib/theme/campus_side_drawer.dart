@@ -59,6 +59,7 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   late Listenable _childSlideMotion = shift;
   VoidCallback? _releaseInteraction;
   VoidCallback? _releaseDecorPause;
+  final _ohosVelocity = OhosTranslateVelocityTracker();
 
   Animation<double> get progress => _open;
   Animation<double> get expansion => _expand;
@@ -71,6 +72,7 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
     if (moving) {
       _releaseInteraction ??= campusInteractionActive.acquire();
     } else {
+      _ohosVelocity.reset();
       _releaseInteraction?.call();
       _releaseInteraction = null;
     }
@@ -131,7 +133,11 @@ class CampusSideDrawerState extends State<CampusSideDrawer> with TickerProviderS
   }
 
   void _shift() {
-    shift.value = _open.value * (lerpDouble(_base, _full, _expand.value) ?? 0);
+    final next = _open.value * (lerpDouble(_base, _full, _expand.value) ?? 0);
+    shift.value = next;
+    if ((_open.isAnimating || _expand.isAnimating) && _full > 0) {
+      _ohosVelocity.sample(next / _full, spanLogicalPx: _full);
+    }
     _syncInteraction();
   }
 

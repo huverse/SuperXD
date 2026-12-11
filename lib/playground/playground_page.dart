@@ -17,6 +17,7 @@ import 'package:superxd/playground/playground_game.dart';
 import 'package:superxd/playground/playground_store.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_surface.dart';
@@ -48,17 +49,87 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
   var _challenge = false;
   var _challengeMounted = false;
   StreamSubscription<void>? _unlockChanges;
+  final _storeVersion = ValueNotifier<int>(0);
+  Animation<double>? _covering;
+  var _storeDirty = false;
+  var _unlockDirty = false;
+  double? _cachedColumnsWidth;
+  TextScaler? _cachedColumnsScaler;
+  int _cachedColumns = 1;
 
   @override
   void initState() {
     super.initState();
+    widget.store.addListener(_onStoreChanged);
     _unlockChanges = widget.unlocks?.changes.listen((_) {
-      if (mounted) setState(() {});
+      if (!mounted) return;
+      if (_isCovered) {
+        _unlockDirty = true;
+        return;
+      }
+      setState(() {});
     });
+  }
+
+  bool get _isCovered => !(_covering?.isDismissed ?? true);
+
+  void _attachCovering(Animation<double>? covering) {
+    if (identical(covering, _covering)) return;
+    _covering?.removeStatusListener(_onCoveringStatus);
+    _covering = covering?..addStatusListener(_onCoveringStatus);
+  }
+
+  int _resolveColumns(BuildContext context, double maxWidth) {
+    final scaler = MediaQuery.textScalerOf(context);
+    if (_cachedColumnsWidth == maxWidth && _cachedColumnsScaler == scaler) {
+      return _cachedColumns;
+    }
+    final innerWidth = math.max(0.0, maxWidth - 32);
+    final least = campusTextWidth(context, '把一叠盘子挪到目标柱', style: const TextStyle(fontSize: 14)) + 20 + 28 + 20 + 12 + 24 + 20;
+    _cachedColumnsWidth = maxWidth;
+    _cachedColumnsScaler = scaler;
+    return _cachedColumns = innerWidth >= 2 * least + 12 ? 2 : 1;
+  }
+
+  @override
+  void didUpdateWidget(PlaygroundPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.store != widget.store) {
+      oldWidget.store.removeListener(_onStoreChanged);
+      widget.store.addListener(_onStoreChanged);
+    }
+  }
+
+  void _onStoreChanged() {
+    if (!mounted) return;
+    // 子游戏页覆盖或正在滑回途中延后刷新货架（避免返回第 0 帧触发布局重算与全列表重绘，
+    // 复刻今天页/侧栏的退场静默策略）；待返回转场落定后再一次性更新「最近玩过」与最佳纪录。
+    if (_isCovered) {
+      _storeDirty = true;
+      return;
+    }
+    _storeVersion.value++;
+  }
+
+  void _onCoveringStatus(AnimationStatus status) {
+    if (!status.isDismissed || !mounted) return;
+    if (_unlockDirty) {
+      _unlockDirty = false;
+      _storeDirty = false;
+      setState(() {});
+      return;
+    }
+    if (_storeDirty) {
+      _storeDirty = false;
+      _storeVersion.value++;
+    }
   }
 
   @override
   void dispose() {
+    widget.store.removeListener(_onStoreChanged);
+    _covering?.removeStatusListener(_onCoveringStatus);
+    _storeVersion.dispose();
     unawaited(_unlockChanges?.cancel());
     super.dispose();
   }
@@ -95,6 +166,7 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
         title: const Text('游乐场'),
       ),
       body: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        CampusRouteCoverObserver(onSecondaryChanged: _attachCovering),
         if (hub != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
@@ -117,76 +189,79 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
                 future: widget.store.ready,
                 builder: (context, snapshot) => !widget.store.isReady && snapshot.connectionState != ConnectionState.done
                     ? const CampusLoading(label: '正在准备游乐场')
-                    : ListenableBuilder(listenable: widget.store, builder: (context, _) => LayoutBuilder(
+                    // LayoutBuilder 放在 store 监听外层：游戏纪录变更只刷新列表内容，不重复触发 campusTextWidth 列数重算。
+                    : LayoutBuilder(
                         builder: (context, constraints) {
                           // 一张卡要放得下一句十个字的玩法不折行：按真实字体量，手机上与大字号下自然是一列（扣除列表左右各 16 内边距）。
-                          final innerWidth = math.max(0.0, constraints.maxWidth - 32);
-                          final least = campusTextWidth(context, '把一叠盘子挪到目标柱', style: const TextStyle(fontSize: 14)) + 20 + 28 + 20 + 12 + 24 + 20;
-                          final columns = innerWidth >= 2 * least + 12 ? 2 : 1;
-                          final recent = _recent;
-                          final shown = _shown;
-                          void handleOpen(PlaygroundGame game) => switch (_locked(game) ? _offer(game) : null) {
-                            final offer? => unawaited(_openLocked(game, offer)),
-                            null => _open(context, game),
-                          };
-                          final builders = <Widget Function(BuildContext)>[];
-                          if (recent.isNotEmpty) {
-                            builders.add((context) => Padding(
-                              padding: const EdgeInsets.only(bottom: 24),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  Text('最近玩过', style: Theme.of(context).textTheme.titleMedium),
-                                  const SizedBox(height: 8),
-                                  Wrap(spacing: 8, runSpacing: 8, children: [
-                                    for (final game in recent) OutlinedButton.icon(onPressed: () => _open(context, game), icon: CampusIcon(game.icon), label: Text(game.name)),
-                                  ]),
-                                ],
-                              ),
-                            ));
-                          }
-                          for (final group in widget.groups) {
-                            final members = [for (final game in shown) if (game.group.id == group.id) game];
-                            if (members.isEmpty) continue;
-                            builders.add((context) => Padding(
-                              padding: const EdgeInsets.only(bottom: 8),
-                              child: Text(group.name, style: Theme.of(context).textTheme.titleMedium),
-                            ));
-                            for (var start = 0; start < members.length; start += columns) {
-                              final lastInGroup = start + columns >= members.length;
-                              final bottomGap = lastInGroup ? 24.0 : 12.0;
-                              if (columns == 1) {
-                                final game = members[start];
-                                builders.add((_) => Padding(
-                                  padding: EdgeInsets.only(bottom: bottomGap),
-                                  child: _GameCard(game: game, store: widget.store, offer: _locked(game) ? _offer(game) : null, onOpen: handleOpen),
-                                ));
-                              } else {
-                                final slice = members.sublist(start, math.min(start + columns, members.length));
-                                builders.add((_) => Padding(
-                                  padding: EdgeInsets.only(bottom: bottomGap),
-                                  child: IntrinsicHeight(child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                                    for (var index = 0; index < columns; index++) ...[
-                                      if (index > 0) const SizedBox(width: 12),
-                                      Expanded(child: index < slice.length
-                                          ? _GameCard(game: slice[index], store: widget.store, offer: _locked(slice[index]) ? _offer(slice[index]) : null, onOpen: handleOpen)
-                                          : const SizedBox.shrink()),
+                          final columns = _resolveColumns(context, constraints.maxWidth);
+                          return ListenableBuilder(
+                            listenable: _storeVersion,
+                            builder: (context, _) {
+                              final recent = _recent;
+                              final shown = _shown;
+                              void handleOpen(PlaygroundGame game) => switch (_locked(game) ? _offer(game) : null) {
+                                final offer? => unawaited(_openLocked(game, offer)),
+                                null => _open(context, game),
+                              };
+                              final builders = <Widget Function(BuildContext)>[];
+                              if (recent.isNotEmpty) {
+                                builders.add((context) => Padding(
+                                  padding: const EdgeInsets.only(bottom: 24),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                                    children: [
+                                      Text('最近玩过', style: Theme.of(context).textTheme.titleMedium),
+                                      const SizedBox(height: 8),
+                                      Wrap(spacing: 8, runSpacing: 8, children: [
+                                        for (final game in recent) OutlinedButton.icon(onPressed: () => _open(context, game), icon: CampusIcon(game.icon), label: Text(game.name)),
+                                      ]),
                                     ],
-                                  ])),
+                                  ),
                                 ));
                               }
-                            }
-                          }
-                          return ListView.builder(
-                            padding: EdgeInsets.fromLTRB(16, 8, 16, 16 + inset),
-                            addRepaintBoundaries: false,
-                            addAutomaticKeepAlives: false,
-                            scrollCacheExtent: const ScrollCacheExtent.pixels(220),
-                            itemCount: builders.length,
-                            itemBuilder: (context, index) => builders[index](context),
+                              for (final group in widget.groups) {
+                                final members = [for (final game in shown) if (game.group.id == group.id) game];
+                                if (members.isEmpty) continue;
+                                builders.add((context) => Padding(
+                                  padding: const EdgeInsets.only(bottom: 8),
+                                  child: Text(group.name, style: Theme.of(context).textTheme.titleMedium),
+                                ));
+                                for (var start = 0; start < members.length; start += columns) {
+                                  final lastInGroup = start + columns >= members.length;
+                                  final bottomGap = lastInGroup ? 24.0 : 12.0;
+                                  if (columns == 1) {
+                                    final game = members[start];
+                                    builders.add((_) => Padding(
+                                      padding: EdgeInsets.only(bottom: bottomGap),
+                                      child: _GameCard(game: game, store: widget.store, offer: _locked(game) ? _offer(game) : null, onOpen: handleOpen),
+                                    ));
+                                  } else {
+                                    final slice = members.sublist(start, math.min(start + columns, members.length));
+                                    builders.add((_) => Padding(
+                                      padding: EdgeInsets.only(bottom: bottomGap),
+                                      child: IntrinsicHeight(child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                                        for (var index = 0; index < columns; index++) ...[
+                                          if (index > 0) const SizedBox(width: 12),
+                                          Expanded(child: index < slice.length
+                                              ? _GameCard(game: slice[index], store: widget.store, offer: _locked(slice[index]) ? _offer(slice[index]) : null, onOpen: handleOpen)
+                                              : const SizedBox.shrink()),
+                                        ],
+                                      ])),
+                                    ));
+                                  }
+                                }
+                              }
+                              return ListView.builder(
+                                padding: EdgeInsets.fromLTRB(16, 8, 16, 16 + inset),
+                                addAutomaticKeepAlives: false,
+                                scrollCacheExtent: const ScrollCacheExtent.pixels(220),
+                                itemCount: builders.length,
+                                itemBuilder: (context, index) => builders[index](context),
+                              );
+                            },
                           );
                         },
-                      )),
+                      ),
               ),
             ),
             TickerMode(

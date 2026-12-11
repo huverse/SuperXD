@@ -23,10 +23,59 @@ const PLAINTEXT_SENTINEL = 'p:';
 const NONCE_BYTES = 12;
 const AE_TAG_BYTES = 16;
 
+// Legacy upstream `flutter_secure_storage_ohos` storage constants (pre-HUKS migration).
+const LEGACY_DATA_PREFS = 'FlutterSecureStorage';
+const LEGACY_KEY_PREFS = 'FlutterSecureKeyStorage';
+const LEGACY_RSA_PREFS = 'FlutterSecureRSAKeyStorage';
+const LEGACY_KEY_PREFIX = 'VGhpcyBpcyB0aGUgcHJlZml4IGZvciBhIHNlY3VyZSBzdG9yYWdlCg';
+const LEGACY_PREFIX_WITH_SEP = `${LEGACY_KEY_PREFIX}_`;
+const LEGACY_ALG_KEY_MARKER = 'FlutterSecureSAlgorithmKey';
+const LEGACY_ALG_STORAGE_MARKER = 'FlutterSecureSAlgorithmStorage';
+const LEGACY_RSA_PUB_KEY = 'e8cM5mqNRf85XYNjoJiFAj7B9ZBU1co7nsz1Wt3R0wV7ovlwcpkzCRq';
+const LEGACY_RSA_PRI_KEY =
+  'Mcem8fwdn4IhqqCmHCc+5vnRjoWlYvTSGNl1/5UN2hLo5uJdb60A4Eo+P8J8pvAfG9ibI2pUeazCaPjk0Dg7r1FI4jv8tF4bgQqKOe7h0BKfN';
+const LEGACY_AES_GCM_SLOT = 'VGhpcyBpcyB0aGUga2V5IGZvcihBIHNlY3XyZZBzdG9yYWdlIEFFUyBLZXkK';
+const LEGACY_AES_CBC_SLOT = 'VGhpcyBpcyB0aGUga2V5IGZvciBhIHNlY3VyZSBzdG9yYWdlIEFFUyBLZXkK';
+const LEGACY_KEY_ALG_OAEP = 'RSA_ECB_OAEPwithSHA_256andMGF1Padding';
+const LEGACY_KEY_ALG_PKCS1 = 'RSA_ECB_PKCS1Padding';
+const LEGACY_STORAGE_ALG_GCM = 'AES_GCM_NoPadding';
+const LEGACY_STORAGE_ALG_CBC = 'AES_CBC_PKCS7Padding';
+const LEGACY_GCM_IV_BYTES = 12;
+const LEGACY_GCM_TAG_BYTES = 16;
+const LEGACY_CBC_IV_BYTES = 16;
+
+const META_PREFS = 'superxd_secure_storage_meta';
+const META_MIGRATION_DONE = 'legacy_migration_v1_done';
+const META_UNMIGRATED_KEYS = 'legacy_unmigrated_keys';
+const META_DISCARDED_PREFIX = 'discarded_count_';
+
 interface ResolvedScope {
   namespace: string;
   keyPrefix: string;
   resetOnError: boolean;
+}
+
+interface LegacyEntry {
+  storedKey: string;
+  rawKey: string;
+  encodedValue: string;
+}
+
+interface LegacyCipherPair {
+  keyAlg: string;
+  storageAlg: string;
+  symKey: cryptoFramework.SymKey;
+}
+
+interface LegacyCipherResolution {
+  pair: LegacyCipherPair | null;
+  errorReason: string;
+  details: string;
+}
+
+export interface LegacyClassification {
+  targetNamespace: string | null;
+  ambiguous: boolean;
 }
 
 /**
@@ -38,14 +87,23 @@ interface ResolvedScope {
  * with:
  * - Dedicated Preferences file per namespace (`superxd_credentials`,
  *   `superxd_zhuli`, `superxd_pangguai`, `superxd_social`, `superxd_account`,
- *   etc.) under ApplicationContext.
+ *   `superxd_chaoxing`, `superxd_pdd`, `superxd_panache`, etc.) under
+ *   ApplicationContext.
  * - Dedicated hardware-backed HUKS AES-256-GCM key per namespace (bound to this
  *   device, never exported outside HUKS).
  * - Strict `startsWith(prefix + '_')` key scoping and AAD binding to
  *   `namespace:prefixedKey` so concurrent vaults can never overwrite or wipe
  *   each other.
+ * - Automatic, crash-safe one-shot upgrade migration from legacy upstream
+ *   `FlutterSecureStorage` (RSA-OAEP/PKCS1 + AES-GCM/CBC) into each target
+ *   HUKS namespace, with deterministic JSON schema discrimination for collided
+ *   keys (`state`: `superxd_zhuli` vs `superxd_pangguai`) and honest read-only
+ *   `checkUpgradeStatus` reporting aligned with `SecureStorageUpgradeStatus`.
  */
 export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHandler {
+  private static migrationPromise: Promise<void> | null = null;
+  private static migrationChecked: boolean = false;
+
   private channel: MethodChannel | null = null;
   private appContext: common.Context | null = null;
   private readonly base64: util.Base64Helper = new util.Base64Helper();
@@ -53,6 +111,62 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
   private readonly decoder: util.TextDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
   private readonly keyInitLocks: Map<string, Promise<void>> = new Map();
   private random: cryptoFramework.Random | null = null;
+
+  /**
+   * Classifies a decrypted legacy entry `(rawKey, plaintext)` into its owning
+   * isolated HUKS namespace.
+   *
+   * - Collided key `state` is discriminated deterministically by payload schema:
+   *   `superxd_zhuli` stores `{ device: string, active, accounts }`, whereas
+   *   `superxd_pangguai` stores `{ active, accounts }` without `device`.
+   * - If `state` does not match either schema, returns `{ targetNamespace: null, ambiguous: true }`
+   *   so it is never silently assigned to the wrong vault or dropped.
+   * - Unknown non-collided keys fall back to `DEFAULT_NAMESPACE` under HUKS so
+   *   default-option callers never lose data either.
+   */
+  static classifyLegacyEntry(rawKey: string, plaintext: string): LegacyClassification {
+    if (rawKey.startsWith('remembered_')) {
+      return { targetNamespace: 'superxd_credentials', ambiguous: false };
+    }
+    if (rawKey.startsWith('password_') || rawKey.startsWith('cookies_')) {
+      return { targetNamespace: 'superxd_chaoxing', ambiguous: false };
+    }
+    if (rawKey === 'session' || rawKey === 'station_linked' || rawKey === 'owner_tails') {
+      return { targetNamespace: 'superxd_pdd', ambiguous: false };
+    }
+    if (rawKey === 'custom_server') {
+      return { targetNamespace: 'superxd_panache', ambiguous: false };
+    }
+    if (rawKey === 'app_account' || rawKey.startsWith('account.')) {
+      return { targetNamespace: 'superxd_account', ambiguous: false };
+    }
+    if (
+      rawKey === 'legacyOwner' ||
+      rawKey === 'identity' ||
+      rawKey.startsWith('identity.') ||
+      rawKey === 'nearby'
+    ) {
+      return { targetNamespace: 'superxd_social', ambiguous: false };
+    }
+    if (rawKey === 'state') {
+      try {
+        const parsed = JSON.parse(plaintext) as Record<string, Object> | null;
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const hasDevice = typeof parsed['device'] === 'string';
+          const hasAccounts = Array.isArray(parsed['accounts']);
+          if (hasDevice) {
+            return { targetNamespace: 'superxd_zhuli', ambiguous: false };
+          }
+          if (hasAccounts) {
+            return { targetNamespace: 'superxd_pangguai', ambiguous: false };
+          }
+        }
+      } catch (_) {
+      }
+      return { targetNamespace: null, ambiguous: true };
+    }
+    return { targetNamespace: DEFAULT_NAMESPACE, ambiguous: false };
+  }
 
   getUniqueClassName(): string {
     return TAG;
@@ -123,12 +237,11 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
           result.success(false);
           return;
         }
-        try {
-          const store = this.openStore(ctx, scope.namespace);
-          result.success(store.hasSync(this.prefixedKey(scope, rawKey)));
-        } catch (err) {
-          this.replyError(ctx, scope, result, 'CONTAINS_KEY_ERROR', err as Error);
-        }
+        this.containsKeyValue(ctx, scope, rawKey).then((present: boolean) => {
+          result.success(present);
+        }).catch((err: Error) => {
+          this.replyError(ctx, scope, result, 'CONTAINS_KEY_ERROR', err);
+        });
         break;
       }
       case 'readAll': {
@@ -161,10 +274,17 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
         break;
       }
       case 'checkUpgradeStatus': {
-        const status = new Map<string, Object>();
-        status.set('state', 'noMigrationNeeded');
-        status.set('reason', 'freshInstall');
-        result.success(status);
+        this.checkUpgradeStatus(ctx, scope).then((status: Map<string, Object>) => {
+          result.success(status);
+        }).catch((err: Error) => {
+          result.success(this.buildUpgradeStatus(
+            'unknown',
+            'none',
+            0,
+            false,
+            `Upgrade status could not be determined: ${err?.message ?? String(err)}`,
+          ));
+        });
         break;
       }
       default:
@@ -203,9 +323,13 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
       }
     }
     if (keyPrefix.length === 0) {
-      keyPrefix = `sxd_ns_${namespace}`;
+      keyPrefix = this.defaultPrefixFor(namespace);
     }
     return { namespace, keyPrefix, resetOnError };
+  }
+
+  private defaultPrefixFor(namespace: string): string {
+    return `sxd_ns_${namespace}`;
   }
 
   private sanitizeToken(raw: string, fallback: string): string {
@@ -240,6 +364,553 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
   private keyAliasFor(namespace: string): string {
     return `com.superxd.superxd.vault.${namespace}`;
   }
+
+  // ==================== Legacy Upgrade Migration ====================
+
+  private async ensureLegacyMigrated(ctx: common.Context): Promise<void> {
+    if (SuperXdSecureStoragePlugin.migrationChecked) {
+      return;
+    }
+    if (SuperXdSecureStoragePlugin.migrationPromise !== null) {
+      await SuperXdSecureStoragePlugin.migrationPromise;
+      return;
+    }
+    const task = this.runLegacyMigration(ctx);
+    SuperXdSecureStoragePlugin.migrationPromise = task;
+    try {
+      await task;
+    } finally {
+      if (SuperXdSecureStoragePlugin.migrationPromise === task) {
+        SuperXdSecureStoragePlugin.migrationPromise = null;
+      }
+    }
+  }
+
+  private collectLegacyEntries(ctx: common.Context): Array<LegacyEntry> {
+    const out: Array<LegacyEntry> = [];
+    try {
+      const legacyStore = this.openStore(ctx, LEGACY_DATA_PREFS);
+      const allObj = legacyStore.getAllSync() as Record<string, Object>;
+      const keys = Object.keys(allObj);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (!k.startsWith(LEGACY_PREFIX_WITH_SEP)) {
+          continue;
+        }
+        const val = allObj[k];
+        if (typeof val !== 'string') {
+          continue;
+        }
+        const rawKey = k.substring(LEGACY_PREFIX_WITH_SEP.length);
+        if (rawKey.length === 0) {
+          continue;
+        }
+        out.push({ storedKey: k, rawKey, encodedValue: val });
+      }
+    } catch (err) {
+      hilog.warn(0x0000, TAG, 'collectLegacyEntries failed: %{public}s', JSON.stringify(err));
+    }
+    return out;
+  }
+
+  private isKnownLegacyKeyAlg(alg: string): boolean {
+    return alg === LEGACY_KEY_ALG_OAEP || alg === LEGACY_KEY_ALG_PKCS1;
+  }
+
+  private isKnownLegacyStorageAlg(alg: string): boolean {
+    return alg === LEGACY_STORAGE_ALG_GCM || alg === LEGACY_STORAGE_ALG_CBC;
+  }
+
+  private rsaCipherSpecFor(keyAlg: string): string {
+    return keyAlg === LEGACY_KEY_ALG_PKCS1
+      ? 'RSA2048|PKCS1'
+      : 'RSA2048|PKCS1_OAEP|SHA256|MGF1_SHA1';
+  }
+
+  private wrappedAesSlotFor(storageAlg: string): string {
+    return storageAlg === LEGACY_STORAGE_ALG_CBC ? LEGACY_AES_CBC_SLOT : LEGACY_AES_GCM_SLOT;
+  }
+
+  /**
+   * Read-only lookup and unwrap of legacy RSA+AES key material.
+   * Never generates or writes keys to Preferences.
+   */
+  private resolveLegacyCipher(ctx: common.Context): LegacyCipherResolution {
+    const legacyStore = this.openStore(ctx, LEGACY_DATA_PREFS);
+    const savedKeyMarker = legacyStore.getSync(LEGACY_ALG_KEY_MARKER, '');
+    const savedStorageMarker = legacyStore.getSync(LEGACY_ALG_STORAGE_MARKER, '');
+    const hasKeyMarker = typeof savedKeyMarker === 'string' && savedKeyMarker.length > 0;
+    const hasStorageMarker = typeof savedStorageMarker === 'string' && savedStorageMarker.length > 0;
+
+    if (hasKeyMarker && !this.isKnownLegacyKeyAlg(savedKeyMarker as string)) {
+      return {
+        pair: null,
+        errorReason: 'removedCipher',
+        details: `Unrecognised legacy key algorithm marker: ${savedKeyMarker as string}`,
+      };
+    }
+    if (hasStorageMarker && !this.isKnownLegacyStorageAlg(savedStorageMarker as string)) {
+      return {
+        pair: null,
+        errorReason: 'removedCipher',
+        details: `Unrecognised legacy storage algorithm marker: ${savedStorageMarker as string}`,
+      };
+    }
+
+    const rsaPrefs = this.openStore(ctx, LEGACY_RSA_PREFS);
+    const rawPri = rsaPrefs.getSync(LEGACY_RSA_PRI_KEY, '');
+    if (typeof rawPri !== 'string' || rawPri.length === 0) {
+      return {
+        pair: null,
+        errorReason: 'missingKeyMaterial',
+        details: 'Legacy RSA private key is missing from FlutterSecureRSAKeyStorage.',
+      };
+    }
+
+    let priKey: cryptoFramework.PriKey;
+    try {
+      const priBytes = this.base64.decodeSync(rawPri);
+      const asyGen = cryptoFramework.createAsyKeyGenerator('RSA2048');
+      const keyPair = asyGen.convertKeySync(null, { data: priBytes });
+      priKey = keyPair.priKey;
+    } catch (err) {
+      return {
+        pair: null,
+        errorReason: 'decryptFailed',
+        details: `Failed to load legacy RSA private key: ${(err as Error)?.message ?? String(err)}`,
+      };
+    }
+
+    const candidates: Array<Array<string>> = [];
+    if (hasKeyMarker && hasStorageMarker) {
+      candidates.push([savedKeyMarker as string, savedStorageMarker as string]);
+    } else if (hasKeyMarker) {
+      candidates.push([savedKeyMarker as string, LEGACY_STORAGE_ALG_GCM]);
+      candidates.push([savedKeyMarker as string, LEGACY_STORAGE_ALG_CBC]);
+    } else if (hasStorageMarker) {
+      candidates.push([LEGACY_KEY_ALG_OAEP, savedStorageMarker as string]);
+      candidates.push([LEGACY_KEY_ALG_PKCS1, savedStorageMarker as string]);
+    } else {
+      // Upstream flutter_secure_storage_ohos defaults to OAEP+GCM on v11 and PKCS1+CBC on older builds
+      // without always writing algorithm markers before the first re-encryption/deleteAll.
+      candidates.push([LEGACY_KEY_ALG_OAEP, LEGACY_STORAGE_ALG_GCM]);
+      candidates.push([LEGACY_KEY_ALG_PKCS1, LEGACY_STORAGE_ALG_CBC]);
+      candidates.push([LEGACY_KEY_ALG_OAEP, LEGACY_STORAGE_ALG_CBC]);
+      candidates.push([LEGACY_KEY_ALG_PKCS1, LEGACY_STORAGE_ALG_GCM]);
+    }
+
+    const keyPrefs = this.openStore(ctx, LEGACY_KEY_PREFS);
+    let sawWrappedSlot = false;
+    let lastErr = '';
+    for (let i = 0; i < candidates.length; i++) {
+      const keyAlg = candidates[i][0];
+      const storageAlg = candidates[i][1];
+      const slot = this.wrappedAesSlotFor(storageAlg);
+      const rawWrapped = keyPrefs.getSync(slot, '');
+      if (typeof rawWrapped !== 'string' || rawWrapped.length === 0) {
+        continue;
+      }
+      sawWrappedSlot = true;
+      try {
+        const wrappedBytes = this.base64.decodeSync(rawWrapped);
+        const rsaCipher = cryptoFramework.createCipher(this.rsaCipherSpecFor(keyAlg));
+        rsaCipher.initSync(cryptoFramework.CryptoMode.DECRYPT_MODE, priKey, null);
+        const unwrappedBlob = rsaCipher.doFinalSync({ data: wrappedBytes });
+        const symGen = cryptoFramework.createSymKeyGenerator('AES128');
+        const symKey = symGen.convertKeySync(unwrappedBlob);
+        return {
+          pair: { keyAlg, storageAlg, symKey },
+          errorReason: 'none',
+          details: `Resolved legacy cipher ${keyAlg}/${storageAlg}.`,
+        };
+      } catch (err) {
+        lastErr = (err as Error)?.message ?? String(err);
+      }
+    }
+
+    if (!sawWrappedSlot) {
+      return {
+        pair: null,
+        errorReason: 'missingKeyMaterial',
+        details: 'Legacy wrapped AES key slot is missing from FlutterSecureKeyStorage.',
+      };
+    }
+    return {
+      pair: null,
+      errorReason: 'decryptFailed',
+      details: `Failed to unwrap legacy AES key: ${lastErr}`,
+    };
+  }
+
+  private decryptLegacyEntry(pair: LegacyCipherPair, encodedValue: string): string {
+    if (encodedValue.length === 0) {
+      return '';
+    }
+    const bytes = this.base64.decodeSync(encodedValue);
+    if (pair.storageAlg === LEGACY_STORAGE_ALG_GCM) {
+      if (bytes.length < LEGACY_GCM_TAG_BYTES + LEGACY_GCM_IV_BYTES) {
+        throw new Error('Legacy GCM ciphertext too short');
+      }
+      const authTag = bytes.slice(0, LEGACY_GCM_TAG_BYTES);
+      const ivEnd = LEGACY_GCM_TAG_BYTES + LEGACY_GCM_IV_BYTES;
+      const iv = bytes.slice(LEGACY_GCM_TAG_BYTES, ivEnd);
+      const cipherData = bytes.slice(ivEnd);
+      const gcmSpec: cryptoFramework.GcmParamsSpec = {
+        algName: 'GcmParamsSpec',
+        iv: { data: iv },
+        aad: { data: new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0]) },
+        authTag: { data: authTag },
+      };
+      const cipher = cryptoFramework.createCipher('AES128|GCM|NoPadding');
+      cipher.initSync(cryptoFramework.CryptoMode.DECRYPT_MODE, pair.symKey, gcmSpec);
+      const plainBytes = cipherData.length > 0
+        ? cipher.updateSync({ data: cipherData }).data
+        : new Uint8Array(0);
+      cipher.doFinalSync(null);
+      return plainBytes.length > 0 ? this.decodeUtf8(plainBytes) : '';
+    }
+
+    if (bytes.length <= LEGACY_CBC_IV_BYTES) {
+      throw new Error('Legacy CBC ciphertext too short');
+    }
+    const iv = bytes.slice(0, LEGACY_CBC_IV_BYTES);
+    const cipherData = bytes.slice(LEGACY_CBC_IV_BYTES);
+    const ivSpec: cryptoFramework.IvParamsSpec = {
+      algName: 'IvParamsSpec',
+      iv: { data: iv },
+    };
+    const cipher = cryptoFramework.createCipher('AES128|CBC|PKCS7');
+    cipher.initSync(cryptoFramework.CryptoMode.DECRYPT_MODE, pair.symKey, ivSpec);
+    const plainBlob = cipher.doFinalSync({ data: cipherData });
+    return plainBlob.data.length > 0 ? this.decodeUtf8(plainBlob.data) : '';
+  }
+
+  private async runLegacyMigration(ctx: common.Context): Promise<void> {
+    const meta = this.openStore(ctx, META_PREFS);
+    const entries = this.collectLegacyEntries(ctx);
+    if (entries.length === 0) {
+      if (meta.getSync(META_MIGRATION_DONE, false) !== true) {
+        meta.putSync(META_MIGRATION_DONE, true);
+        meta.deleteSync(META_UNMIGRATED_KEYS);
+        await meta.flush();
+      }
+      SuperXdSecureStoragePlugin.migrationChecked = true;
+      return;
+    }
+
+    const resolved = this.resolveLegacyCipher(ctx);
+    if (resolved.pair === null) {
+      hilog.warn(
+        0x0000,
+        TAG,
+        'legacy migration deferred entries=%{public}d reason=%{public}s details=%{public}s',
+        entries.length,
+        resolved.errorReason,
+        resolved.details,
+      );
+      meta.putSync(META_UNMIGRATED_KEYS, JSON.stringify(entries.map((e: LegacyEntry) => e.rawKey)));
+      await meta.flush();
+      // Keep migrationChecked=false only? Setting true avoids looping on every single read
+      // when key material is genuinely absent; checkUpgradeStatus still reads disk directly.
+      SuperXdSecureStoragePlugin.migrationChecked = true;
+      return;
+    }
+
+    const legacyStore = this.openStore(ctx, LEGACY_DATA_PREFS);
+    const unmigrated: Array<string> = [];
+    let migratedCount = 0;
+    let skippedExistingCount = 0;
+    let legacyDirty = false;
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      let plaintext: string;
+      try {
+        plaintext = this.decryptLegacyEntry(resolved.pair, entry.encodedValue);
+      } catch (err) {
+        hilog.warn(
+          0x0000,
+          TAG,
+          'legacy decrypt failed key=%{public}s err=%{public}s',
+          entry.rawKey,
+          (err as Error)?.message ?? String(err),
+        );
+        unmigrated.push(entry.rawKey);
+        continue;
+      }
+
+      const classification = SuperXdSecureStoragePlugin.classifyLegacyEntry(entry.rawKey, plaintext);
+      if (classification.ambiguous || classification.targetNamespace === null) {
+        hilog.warn(0x0000, TAG, 'legacy entry ambiguous key=%{public}s kept untouched', entry.rawKey);
+        unmigrated.push(entry.rawKey);
+        continue;
+      }
+
+      const targetNs = classification.targetNamespace;
+      const targetScope: ResolvedScope = {
+        namespace: targetNs,
+        keyPrefix: this.defaultPrefixFor(targetNs),
+        resetOnError: false,
+      };
+      const targetStoredKey = this.prefixedKey(targetScope, entry.rawKey);
+      const targetStore = this.openStore(ctx, targetNs);
+
+      try {
+        if (targetStore.hasSync(targetStoredKey)) {
+          // Newer HUKS value already exists in target namespace: preserve newer value
+          // and remove the stale legacy copy.
+          skippedExistingCount += 1;
+        } else {
+          const encrypted = await this.encrypt(targetNs, targetStoredKey, plaintext);
+          await targetStore.put(targetStoredKey, encrypted);
+          await targetStore.flush();
+          migratedCount += 1;
+        }
+        legacyStore.deleteSync(entry.storedKey);
+        legacyDirty = true;
+      } catch (err) {
+        hilog.warn(
+          0x0000,
+          TAG,
+          'legacy write failed key=%{public}s target=%{public}s err=%{public}s',
+          entry.rawKey,
+          targetNs,
+          (err as Error)?.message ?? String(err),
+        );
+        unmigrated.push(entry.rawKey);
+      }
+    }
+
+    if (legacyDirty) {
+      if (unmigrated.length === 0) {
+        legacyStore.deleteSync(LEGACY_ALG_KEY_MARKER);
+        legacyStore.deleteSync(LEGACY_ALG_STORAGE_MARKER);
+      }
+      await legacyStore.flush();
+    }
+
+    if (unmigrated.length === 0) {
+      meta.putSync(META_MIGRATION_DONE, true);
+      meta.deleteSync(META_UNMIGRATED_KEYS);
+      await meta.flush();
+      await this.cleanupLegacyKeyMaterial(ctx);
+      hilog.info(
+        0x0000,
+        TAG,
+        'legacy migration completed migrated=%{public}d preservedNewer=%{public}d',
+        migratedCount,
+        skippedExistingCount,
+      );
+    } else {
+      meta.putSync(META_MIGRATION_DONE, false);
+      meta.putSync(META_UNMIGRATED_KEYS, JSON.stringify(unmigrated));
+      await meta.flush();
+      hilog.warn(
+        0x0000,
+        TAG,
+        'legacy migration partial migrated=%{public}d preservedNewer=%{public}d remaining=%{public}d',
+        migratedCount,
+        skippedExistingCount,
+        unmigrated.length,
+      );
+    }
+    SuperXdSecureStoragePlugin.migrationChecked = true;
+  }
+
+  private async cleanupLegacyKeyMaterial(ctx: common.Context): Promise<void> {
+    try {
+      const keyPrefs = this.openStore(ctx, LEGACY_KEY_PREFS);
+      let keyDirty = false;
+      if (keyPrefs.hasSync(LEGACY_AES_GCM_SLOT)) {
+        keyPrefs.deleteSync(LEGACY_AES_GCM_SLOT);
+        keyDirty = true;
+      }
+      if (keyPrefs.hasSync(LEGACY_AES_CBC_SLOT)) {
+        keyPrefs.deleteSync(LEGACY_AES_CBC_SLOT);
+        keyDirty = true;
+      }
+      if (keyDirty) {
+        await keyPrefs.flush();
+      }
+    } catch (_) {
+    }
+    try {
+      const rsaPrefs = this.openStore(ctx, LEGACY_RSA_PREFS);
+      let rsaDirty = false;
+      if (rsaPrefs.hasSync(LEGACY_RSA_PUB_KEY)) {
+        rsaPrefs.deleteSync(LEGACY_RSA_PUB_KEY);
+        rsaDirty = true;
+      }
+      if (rsaPrefs.hasSync(LEGACY_RSA_PRI_KEY)) {
+        rsaPrefs.deleteSync(LEGACY_RSA_PRI_KEY);
+        rsaDirty = true;
+      }
+      if (rsaDirty) {
+        await rsaPrefs.flush();
+      }
+    } catch (_) {
+    }
+  }
+
+  /**
+   * Strictly read-only upgrade status check aligned with
+   * `SecureStorageUpgradeStatus.fromMap` in `flutter_secure_storage_platform_interface`.
+   * Never writes, migrates, generates keys, or deletes entries.
+   */
+  private async checkUpgradeStatus(ctx: common.Context, scope: ResolvedScope): Promise<Map<string, Object>> {
+    const legacyEntries = this.collectLegacyEntries(ctx);
+    if (legacyEntries.length > 0) {
+      const resolved = this.resolveLegacyCipher(ctx);
+      if (resolved.pair === null) {
+        return this.buildUpgradeStatus(
+          'legacyDataUnreadable',
+          resolved.errorReason,
+          legacyEntries.length,
+          false,
+          resolved.details,
+        );
+      }
+
+      let decryptFailCount = 0;
+      let ambiguousCount = 0;
+      let matchingScopeCount = 0;
+      for (let i = 0; i < legacyEntries.length; i++) {
+        const entry = legacyEntries[i];
+        try {
+          const plaintext = this.decryptLegacyEntry(resolved.pair, entry.encodedValue);
+          const cls = SuperXdSecureStoragePlugin.classifyLegacyEntry(entry.rawKey, plaintext);
+          if (cls.ambiguous || cls.targetNamespace === null) {
+            ambiguousCount += 1;
+          } else if (cls.targetNamespace === scope.namespace) {
+            matchingScopeCount += 1;
+          }
+        } catch (_) {
+          decryptFailCount += 1;
+        }
+      }
+
+      if (decryptFailCount > 0) {
+        return this.buildUpgradeStatus(
+          'legacyDataUnreadable',
+          'decryptFailed',
+          decryptFailCount,
+          false,
+          `${decryptFailCount} legacy entry(s) failed to decrypt and remain unmigrated.`,
+        );
+      }
+      if (ambiguousCount > 0) {
+        return this.buildUpgradeStatus(
+          'unknown',
+          'none',
+          ambiguousCount,
+          false,
+          `${ambiguousCount} legacy collided entry(s) could not be unambiguously mapped to a vault.`,
+        );
+      }
+      const pendingCount = matchingScopeCount > 0 ? matchingScopeCount : legacyEntries.length;
+      if (matchingScopeCount > 0 || scope.namespace === DEFAULT_NAMESPACE) {
+        return this.buildUpgradeStatus(
+          'ok',
+          'pendingNamespaceRecovery',
+          pendingCount,
+          false,
+          `${legacyEntries.length} readable legacy entry(s) pending automatic HUKS namespace migration.`,
+        );
+      }
+    }
+
+    const store = this.openStore(ctx, scope.namespace);
+    const allObj = store.getAllSync() as Record<string, Object>;
+    const prefixWithSep = `${scope.keyPrefix}_`;
+    const keys = Object.keys(allObj);
+    let entryCount = 0;
+    let sampleKey: string | null = null;
+    let sampleVal: string | null = null;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (!k.startsWith(prefixWithSep)) {
+        continue;
+      }
+      const raw = allObj[k];
+      if (typeof raw === 'string' && raw.length > 0) {
+        entryCount += 1;
+        if (sampleKey === null) {
+          sampleKey = k;
+          sampleVal = raw;
+        }
+      }
+    }
+
+    if (entryCount === 0) {
+      try {
+        const meta = this.openStore(ctx, META_PREFS);
+        const discardedKey = `${META_DISCARDED_PREFIX}${scope.namespace}`;
+        const discarded = meta.getSync(discardedKey, 0);
+        if (typeof discarded === 'number' && discarded > 0) {
+          return this.buildUpgradeStatus(
+            'legacyDataDiscarded',
+            'decryptFailed',
+            discarded,
+            false,
+            `${discarded} unreadable entry(s) in ${scope.namespace} were previously discarded via resetOnError.`,
+          );
+        }
+      } catch (_) {
+      }
+      return this.buildUpgradeStatus('ok', 'none', 0, false, 'No stored data.');
+    }
+
+    const alias = this.keyAliasFor(scope.namespace);
+    let keyExists = false;
+    try {
+      keyExists = await huks.isKeyItemExist(alias, { properties: [] });
+    } catch (_) {
+      keyExists = false;
+    }
+    if (!keyExists) {
+      return this.buildUpgradeStatus(
+        'legacyDataUnreadable',
+        'missingKeyMaterial',
+        entryCount,
+        scope.resetOnError,
+        `HUKS key alias ${alias} is missing for ${entryCount} stored entry(s).`,
+      );
+    }
+
+    if (sampleKey !== null && sampleVal !== null) {
+      try {
+        await this.decrypt(scope.namespace, sampleKey, sampleVal);
+      } catch (err) {
+        return this.buildUpgradeStatus(
+          'legacyDataUnreadable',
+          'decryptFailed',
+          entryCount,
+          scope.resetOnError,
+          `Sample entry failed HUKS decryption: ${(err as Error)?.message ?? String(err)}`,
+        );
+      }
+    }
+
+    return this.buildUpgradeStatus('ok', 'none', entryCount, false, 'Stored data is readable.');
+  }
+
+  private buildUpgradeStatus(
+    state: string,
+    reason: string,
+    entryCount: number,
+    willDiscardOnNextAccess: boolean,
+    details: string,
+  ): Map<string, Object> {
+    const status = new Map<string, Object>();
+    status.set('state', state);
+    status.set('reason', reason);
+    status.set('entryCount', entryCount);
+    status.set('willDiscardOnNextAccess', willDiscardOnNextAccess);
+    status.set('details', details);
+    return status;
+  }
+
+  // ==================== HUKS AES-256-GCM Storage ====================
 
   private async ensureKey(alias: string): Promise<void> {
     const existingLock = this.keyInitLocks.get(alias);
@@ -379,14 +1050,17 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
   }
 
   private async writeValue(ctx: common.Context, scope: ResolvedScope, rawKey: string, value: string): Promise<void> {
+    await this.ensureLegacyMigrated(ctx);
     const storedKey = this.prefixedKey(scope, rawKey);
     const encrypted = await this.encrypt(scope.namespace, storedKey, value);
     const store = this.openStore(ctx, scope.namespace);
     await store.put(storedKey, encrypted);
     await store.flush();
+    this.clearDiscardedMarker(ctx, scope.namespace);
   }
 
   private async readValue(ctx: common.Context, scope: ResolvedScope, rawKey: string): Promise<string | null> {
+    await this.ensureLegacyMigrated(ctx);
     const storedKey = this.prefixedKey(scope, rawKey);
     const store = this.openStore(ctx, scope.namespace);
     if (!store.hasSync(storedKey)) {
@@ -399,7 +1073,14 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
     return await this.decrypt(scope.namespace, storedKey, raw);
   }
 
+  private async containsKeyValue(ctx: common.Context, scope: ResolvedScope, rawKey: string): Promise<boolean> {
+    await this.ensureLegacyMigrated(ctx);
+    const store = this.openStore(ctx, scope.namespace);
+    return store.hasSync(this.prefixedKey(scope, rawKey));
+  }
+
   private async readAllValues(ctx: common.Context, scope: ResolvedScope): Promise<Map<string, string>> {
+    await this.ensureLegacyMigrated(ctx);
     const out = new Map<string, string>();
     const store = this.openStore(ctx, scope.namespace);
     const allObj = store.getAllSync() as Record<string, Object>;
@@ -422,6 +1103,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
   }
 
   private async deleteValue(ctx: common.Context, scope: ResolvedScope, rawKey: string): Promise<void> {
+    await this.ensureLegacyMigrated(ctx);
     const storedKey = this.prefixedKey(scope, rawKey);
     const store = this.openStore(ctx, scope.namespace);
     if (store.hasSync(storedKey)) {
@@ -430,21 +1112,35 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
     }
   }
 
-  private async deleteAllValues(ctx: common.Context, scope: ResolvedScope): Promise<void> {
+  private async deleteAllValues(ctx: common.Context, scope: ResolvedScope): Promise<number> {
+    await this.ensureLegacyMigrated(ctx);
     const store = this.openStore(ctx, scope.namespace);
     const allObj = store.getAllSync() as Record<string, Object>;
     const prefixWithSep = `${scope.keyPrefix}_`;
     const keys = Object.keys(allObj);
-    let deleted = false;
+    let deletedCount = 0;
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
       if (k.startsWith(prefixWithSep)) {
         store.deleteSync(k);
-        deleted = true;
+        deletedCount += 1;
       }
     }
-    if (deleted) {
+    if (deletedCount > 0) {
       await store.flush();
+    }
+    return deletedCount;
+  }
+
+  private clearDiscardedMarker(ctx: common.Context, namespace: string): void {
+    try {
+      const meta = this.openStore(ctx, META_PREFS);
+      const key = `${META_DISCARDED_PREFIX}${namespace}`;
+      if (meta.hasSync(key)) {
+        meta.deleteSync(key);
+        meta.flush();
+      }
+    } catch (_) {
     }
   }
 
@@ -457,7 +1153,15 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
   ): void {
     hilog.warn(0x0000, TAG, '%{public}s ns=%{public}s msg=%{public}s', code, scope.namespace, err?.message ?? String(err));
     if (scope.resetOnError) {
-      this.deleteAllValues(ctx, scope).then(() => {
+      this.deleteAllValues(ctx, scope).then((deletedCount: number) => {
+        if (deletedCount > 0) {
+          try {
+            const meta = this.openStore(ctx, META_PREFS);
+            meta.putSync(`${META_DISCARDED_PREFIX}${scope.namespace}`, deletedCount);
+            meta.flush();
+          } catch (_) {
+          }
+        }
         result.success('Data has been reset');
       }).catch((resetErr: Error) => {
         result.error('RESET_ERROR', `resetOnError deleteAll failed: ${resetErr?.message ?? String(resetErr)}`, null);

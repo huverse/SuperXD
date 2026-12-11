@@ -44,23 +44,49 @@ interface BackupResultPayload {
 /**
  * HarmonyOS BackupExtensionAbility paired with application-level
  * `resources/base/profile/backup_config.json` and `SuperXdBackupPlugin`:
- * - Enforces declarative exclusion of ApplicationContext files, preferences,
- *   and device-only RDB stores.
- * - Consumes dynamic exclusion paths recorded via `superxd/backup` (`exclude`)
- *   and purges any device-only artifacts during restore so credentials, logs,
- *   private keys, downloaded fonts, and edu plugins never migrate across devices.
+ * - Pack-time exclusion is enforced declaratively by `backup_config.json`
+ *   (HarmonyOS `onBackupEx` cannot dynamically append archive exclude filters).
+ * - `onBackupEx` audits dynamically recorded `superxd/backup` exclusion paths
+ *   against the static `backup_config.json` coverage list and logs a warning if
+ *   any new Dart path ever falls outside static pack-time rules.
+ * - `onRestoreEx` performs defense-in-depth cleanup, purging both static and
+ *   dynamically recorded device-only paths and sensitive preferences so
+ *   credentials, logs, private keys, downloaded fonts, and edu plugins never
+ *   survive cross-device restores even from older archives.
  */
 export default class SuperXdBackupExtension extends BackupExtensionAbility {
   async onBackupEx(_backupInfo: string): Promise<string> {
     const dynamicPaths = this.loadDynamicExclusions();
+    let uncovered = 0;
+    for (let i = 0; i < dynamicPaths.length; i++) {
+      if (!this.isCoveredByStaticExcludes(dynamicPaths[i])) {
+        uncovered += 1;
+        hilog.warn(0x0000, TAG, 'dynamic exclusion not covered by backup_config.json: %{public}s', dynamicPaths[i]);
+      }
+    }
     hilog.info(
       0x0000,
       TAG,
-      'onBackupEx ready static=%{public}d dynamic=%{public}d',
+      'onBackupEx ready static=%{public}d dynamic=%{public}d uncovered=%{public}d',
       DEVICE_ONLY_STATIC_PATHS.length,
       dynamicPaths.length,
+      uncovered,
     );
     return this.okResult();
+  }
+
+  private isCoveredByStaticExcludes(candidate: string): boolean {
+    const normalized = candidate.endsWith('/') ? candidate.substring(0, candidate.length - 1) : candidate;
+    for (let i = 0; i < DEVICE_ONLY_STATIC_PATHS.length; i++) {
+      const rule = DEVICE_ONLY_STATIC_PATHS[i];
+      if (normalized === rule || normalized.startsWith(`${rule}/`)) {
+        return true;
+      }
+    }
+    return normalized.startsWith('/data/storage/el2/base/cache')
+      || normalized.startsWith('/data/storage/el2/base/preferences')
+      || normalized.startsWith('/data/storage/el2/base/haps/entry/cache')
+      || normalized.startsWith('/data/storage/el2/base/haps/entry/preferences');
   }
 
   async onRestoreEx(bundleVersion: BundleVersion, _restoreInfo: string): Promise<string> {

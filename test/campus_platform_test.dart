@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,6 +19,8 @@ import 'package:superxd/domain/nearby_radio.dart';
 import 'package:superxd/domain/rollout.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/page/developer_page.dart';
+import 'package:superxd/theme/campus_glass_tier.dart';
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
@@ -251,5 +256,143 @@ void main() {
 
     debugCampusOhosApiVersion = 17;
     expect(campusSystemTabBar, isFalse);
+  });
+
+  test('CampusGlassGuard.probe 兼容鸿蒙 StandardMessageCodec 返回的 int 0/1 与 double', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const channel = MethodChannel('superxd/glass');
+    Object? nextReply;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'probe') return nextReply;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    const area = Rect.fromLTWH(0, 0, 100, 100);
+    nextReply = 0;
+    expect(await CampusGlassGuard.probe(area), 0.0);
+    nextReply = 1;
+    expect(await CampusGlassGuard.probe(area), 1.0);
+    nextReply = 0.25;
+    expect(await CampusGlassGuard.probe(area), 0.25);
+    nextReply = null;
+    expect(await CampusGlassGuard.probe(area), isNull);
+  });
+
+  test('HarmonyOS 组件级平移 LTPO 速度投票按需上报且非鸿蒙零调用', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    resetOhosTranslateVelocityStateForTest();
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const channel = MethodChannel('flutter/nativevsync');
+    final calls = <MethodCall>[];
+    var ltpoStatus = 1;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'checkLTPOSwitchStatus') return ltpoStatus;
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      resetOhosTranslateVelocityStateForTest();
+    });
+
+    // 非鸿蒙平台零通道调用。
+    debugCampusOhosOverride = false;
+    reportOhosTranslateVelocity(1200);
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, isEmpty);
+
+    // 鸿蒙开启 LTPO 时：只查一次开关，并上报 translate 速度。
+    debugCampusOhosOverride = true;
+    reportOhosTranslateVelocity(1200);
+    await Future<void>.delayed(Duration.zero);
+    expect(calls.map((c) => c.method), ['checkLTPOSwitchStatus', 'sendVelocity']);
+    expect(calls.last.arguments, {'type': 'translate', 'velocity': 1200.0});
+
+    // 后续上报复用已缓存开关状态，不再重复查 checkLTPOSwitchStatus。
+    reportOhosTranslateVelocity(1800);
+    await Future<void>.delayed(Duration.zero);
+    expect(calls.where((c) => c.method == 'checkLTPOSwitchStatus').length, 1);
+    expect(calls.last.arguments, {'type': 'translate', 'velocity': 1800.0});
+
+    // LTPO 关闭时不发 sendVelocity。
+    calls.clear();
+    resetOhosTranslateVelocityStateForTest();
+    ltpoStatus = 0;
+    reportOhosTranslateVelocity(1500);
+    await Future<void>.delayed(Duration.zero);
+    expect(calls.map((c) => c.method), ['checkLTPOSwitchStatus']);
+  });
+
+  test('HarmonyOS 备份排除规则覆盖 main.dart 全部本机专用目录，且关键原生插件契约完备', () {
+    final backupJson = jsonDecode(
+      File('ohos/entry/src/main/resources/base/profile/backup_config.json').readAsStringSync(),
+    ) as Map<String, Object?>;
+    final excludes = (backupJson['excludes'] as List<Object?>).cast<String>();
+
+    // 与 lib/main.dart 中 excludeFromBackup 保持 1:1 覆盖（ApplicationContext 路径）。
+    for (final folder in const [
+      'toolbox',
+      'backgroundDownloaderTaskRecords',
+      'backgroundDownloaderResumeData',
+      'backgroundDownloaderDatabase',
+      'font_packs',
+      'edu_plugins',
+      'device_only',
+    ]) {
+      expect(excludes, contains('/data/storage/el2/base/files/$folder/'));
+    }
+    expect(excludes, contains('/data/storage/el2/base/preferences/'));
+    expect(excludes, contains('/data/storage/el2/database/rdb/social/'));
+    expect(excludes, contains('/data/storage/el2/database/rdb/social.db'));
+    expect(excludes, contains('/data/storage/el2/database/rdb/social.db-wal'));
+    expect(excludes, contains('/data/storage/el2/database/rdb/social.db-shm'));
+
+    // 安全存储迁移与诚实 checkUpgradeStatus 契约检查。
+    final storageSource = File('ohos/entry/src/main/ets/plugins/SuperXdSecureStoragePlugin.ets').readAsStringSync();
+    expect(storageSource, isNot(contains("'noMigrationNeeded'")));
+    expect(storageSource, isNot(contains("'freshInstall'")));
+    expect(
+      storageSource,
+      allOf([
+        contains('classifyLegacyEntry'),
+        contains('FlutterSecureKeyStorage'),
+        contains('FlutterSecureRSAKeyStorage'),
+        contains('superxd_zhuli'),
+        contains('superxd_pangguai'),
+        contains('superxd_credentials'),
+        contains('superxd_chaoxing'),
+        contains('superxd_pdd'),
+        contains('superxd_panache'),
+        contains('superxd_account'),
+        contains('superxd_social'),
+        contains('pendingNamespaceRecovery'),
+        contains('legacyDataUnreadable'),
+      ]),
+    );
+
+    // 实况窗系统倒计时接管与后台兜底检查。
+    final liveViewSource = File('ohos/entry/src/main/ets/plugins/SuperXdLiveViewPlugin.ets').readAsStringSync();
+    expect(
+      liveViewSource,
+      allOf(
+        contains('countdownPreset'),
+        contains('capsuleCountdownPreset'),
+        contains('LAYOUT_TYPE_PICKUP'),
+        contains('reconcileWithContext'),
+        contains('addBackgroundListener'),
+      ),
+    );
+
+    // 原生 HdsTabs 恒定 100% 宽度 + GPU clipShape 裁剪 + 稳定 ForEach 键 + LTPO 高刷唤醒检查。
+    final indexSource = File('ohos/entry/src/main/ets/pages/Index.ets').readAsStringSync();
+    expect(indexSource, contains('RectShape'));
+    expect(indexSource, contains('.clipShape('));
+    expect(indexSource, isNot(contains('.width(this.tabCover')));
+    expect(indexSource, isNot(contains('.animation({ duration: 180')));
+    expect(indexSource, isNot(contains('this.tabSelected === index}`')));
+    final tabPluginSource = File('ohos/entry/src/main/ets/plugins/SuperXdTabBarPlugin.ets').readAsStringSync();
+    expect(tabPluginSource, contains('LTPODispatchHighFrameRate'));
   });
 }

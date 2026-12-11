@@ -1,4 +1,4 @@
-import { wantAgent, WantAgent } from '@kit.AbilityKit';
+import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { liveViewManager } from '@kit.LiveViewKit';
@@ -17,6 +17,9 @@ const TAG = 'SuperXdLiveView';
 const CHANNEL_NAME = 'superxd/course_live';
 const PREFS_NAME = 'superxd_course_live';
 const KEY_PLAN = 'plan_json';
+const KEY_ACTIVE_KEY = 'active_key';
+const KEY_ACTIVE_PHASE = 'active_phase';
+const KEY_SEQUENCE = 'sequence';
 const COURSE_LIVE_VIEW_ID = 610001;
 const MAX_TIMER_DELAY_MS = 24 * 60 * 60 * 1000;
 const TRANSITION_CUSHION_MS = 250;
@@ -31,57 +34,83 @@ interface LiveCourseItem {
   during: string;
 }
 
+interface ReconcileOutcome {
+  nextBoundaryMs: number | null;
+}
+
 /**
  * HarmonyOS LiveViewKit bridge (`superxd/course_live`):
- * - Persists the full sorted upcoming course plan and schedules wall-clock
- *   boundary transitions (`fireAt` -> start, `start` -> in-class update,
- *   `end` -> stop and advance to next active course), plus foreground resume
- *   reconciliation.
- * - Populates both `LiveView.timer` (`${placeholder.timer}`) and `TimerCapsule`
- *   (`CapsuleType.CAPSULE_TYPE_TIMER`) with live countdown durations.
- * - Dynamically probes `liveViewManager.isLiveViewEnabled()` so personal debug
- *   builds without AGC commercial LiveView entitlement degrade cleanly.
+ * - Uses OS-managed LiveViewKit lifecycle primitives so transitions survive
+ *   background freeze or process exit once a course enters its LiveView window:
+ *   1. `LiveViewTimer.countdownPreset` + `PickupLayout` (`${placeholder.timer}`)
+ *      and `LiveViewTimer.capsuleCountdownPreset` (`CAPSULE_TYPE_TIMER`) so the
+ *      system LiveView service automatically flips pre-class -> in-class copy
+ *      when the countdown reaches 0 without needing the app awake.
+ *   2. Exact `PrimaryData.aliveTime` (`ceil((end - now) / 1000)`, clamped to
+ *      `[15, 28800]`) so the system LiveView service automatically terminates
+ *      the window at class end even when the app is frozen or killed.
+ * - Reconciles from persisted `superxd_course_live` on foreground resume AND on
+ *   background `SuperXdSyncWorkAbility` wakeups (`reconcileWithContext`), while
+ *   `SuperXdReminderPlugin` (`reminderAgentManager`) guarantees OS-daemon
+ *   delivery of future pre-class reminders when the app is closed.
+ * - In-process `setTimeout` is strictly an active-foreground precision helper:
+ *   it is paused/cleared on `onBackground` and immediately reconciled on
+ *   `onForeground`.
  */
 export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
+  private static activeInstance: SuperXdLiveViewPlugin | null = null;
+  private static reconcileLock: Promise<void> | null = null;
+
   private channel: MethodChannel | null = null;
-  private store: preferences.Preferences | null = null;
-  private plannedItems: Array<LiveCourseItem> = [];
-  private activeKey: string | null = null;
-  private activePhase: string = '';
-  private sequence: number = 1;
+  private appContext: common.Context | null = null;
   private nextTickTimer: number | null = null;
-  private reconciling: boolean = false;
   private reconcileQueued: boolean = false;
   private readonly onForegroundCallback = (): void => {
     this.triggerReconcile();
   };
+  private readonly onBackgroundCallback = (): void => {
+    this.clearScheduledTick();
+  };
+
+  /**
+   * Reconciles the LiveView directly from persisted `superxd_course_live`
+   * using ApplicationContext (safe from `WorkSchedulerExtensionAbility` or
+   * cold-start background wakeups when no foreground plugin instance exists).
+   */
+  static async reconcileWithContext(appCtx: common.Context): Promise<void> {
+    if (SuperXdLiveViewPlugin.activeInstance !== null) {
+      await SuperXdLiveViewPlugin.activeInstance.reconcileNow();
+      return;
+    }
+    await SuperXdLiveViewPlugin.runSerializedReconcile(appCtx);
+  }
 
   getUniqueClassName(): string {
     return TAG;
   }
 
   onAttachedToEngine(binding: FlutterPluginBinding): void {
+    this.appContext = binding.getApplicationContext();
     this.channel = new MethodChannel(binding.getBinaryMessenger(), CHANNEL_NAME);
     this.channel.setMethodCallHandler(this);
-    try {
-      this.store = preferences.getPreferencesSync(binding.getApplicationContext(), { name: PREFS_NAME });
-      const saved = this.store.getSync(KEY_PLAN, '[]') as string;
-      this.plannedItems = this.parseItems(saved);
-    } catch (err) {
-      hilog.warn(0x0000, TAG, 'preferences init failed: %{public}s', JSON.stringify(err));
-    }
+    SuperXdLiveViewPlugin.activeInstance = this;
     SuperXdHostState.getInstance().addForegroundListener(this.onForegroundCallback);
-    if (this.plannedItems.length > 0) {
+    SuperXdHostState.getInstance().addBackgroundListener(this.onBackgroundCallback);
+    if (SuperXdLiveViewPlugin.loadPersistedItems(this.appContext).length > 0) {
       this.triggerReconcile();
     }
   }
 
   onDetachedFromEngine(_binding: FlutterPluginBinding): void {
     SuperXdHostState.getInstance().removeForegroundListener(this.onForegroundCallback);
+    SuperXdHostState.getInstance().removeBackgroundListener(this.onBackgroundCallback);
     this.clearScheduledTick();
+    if (SuperXdLiveViewPlugin.activeInstance === this) {
+      SuperXdLiveViewPlugin.activeInstance = null;
+    }
     this.channel?.setMethodCallHandler(null);
     this.channel = null;
-    this.store = null;
+    this.appContext = null;
   }
 
   onMethodCall(call: MethodCall, result: MethodResult): void {
@@ -146,14 +175,16 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
 
   private async replaceLiveView(call: MethodCall, result: MethodResult): Promise<void> {
     const raw = (call.argument('items') as string | null) ?? '[]';
-    this.plannedItems = this.parseItems(raw);
-    this.persistPlan(raw);
-    await this.reconcileNow();
+    const ctx = this.appContext;
+    if (ctx !== null) {
+      SuperXdLiveViewPlugin.persistPlan(ctx, raw);
+      await this.reconcileNow();
+    }
     result.success(null);
   }
 
   private triggerReconcile(): void {
-    if (this.reconciling) {
+    if (SuperXdLiveViewPlugin.reconcileLock !== null) {
       this.reconcileQueued = true;
       return;
     }
@@ -163,132 +194,169 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
   }
 
   private async reconcileNow(): Promise<void> {
-    if (this.reconciling) {
-      this.reconcileQueued = true;
+    const ctx = this.appContext;
+    if (ctx === null) {
       return;
     }
-    this.reconciling = true;
+    this.clearScheduledTick();
+    const outcome = await SuperXdLiveViewPlugin.runSerializedReconcile(ctx);
+    if (outcome.nextBoundaryMs !== null && SuperXdHostState.getInstance().isForeground()) {
+      this.scheduleNextBoundary(outcome.nextBoundaryMs);
+    }
+    if (this.reconcileQueued) {
+      this.reconcileQueued = false;
+      this.triggerReconcile();
+    }
+  }
+
+  private static async runSerializedReconcile(ctx: common.Context): Promise<ReconcileOutcome> {
+    if (SuperXdLiveViewPlugin.reconcileLock !== null) {
+      await SuperXdLiveViewPlugin.reconcileLock;
+    }
+    let outcome: ReconcileOutcome = { nextBoundaryMs: null };
+    const task = (async (): Promise<void> => {
+      outcome = await SuperXdLiveViewPlugin.performReconcile(ctx);
+    })();
+    SuperXdLiveViewPlugin.reconcileLock = task;
     try {
-      this.clearScheduledTick();
-      if (!canIUse('SystemCapability.LiveView.LiveViewService')) {
-        return;
-      }
-      let enabled = false;
-      try {
-        enabled = await liveViewManager.isLiveViewEnabled();
-      } catch (_) {
-        enabled = false;
-      }
-      if (!enabled) {
-        this.activeKey = null;
-        this.activePhase = '';
-        return;
-      }
-
-      const now = Date.now();
-      const remaining: Array<LiveCourseItem> = [];
-      for (let i = 0; i < this.plannedItems.length; i++) {
-        if (this.plannedItems[i].end > now) {
-          remaining.push(this.plannedItems[i]);
-        }
-      }
-      this.plannedItems = remaining;
-
-      let current: LiveCourseItem | null = null;
-      let nextUpcoming: LiveCourseItem | null = null;
-      for (let i = 0; i < this.plannedItems.length; i++) {
-        const item = this.plannedItems[i];
-        if (item.fireAt <= now && now < item.end) {
-          current = item;
-          break;
-        }
-        if (item.fireAt > now && (nextUpcoming === null || item.fireAt < nextUpcoming.fireAt)) {
-          nextUpcoming = item;
-        }
-      }
-
-      if (current === null) {
-        if (this.activeKey !== null) {
-          await this.stopActive();
-        }
-        if (nextUpcoming !== null) {
-          this.scheduleNextBoundary(nextUpcoming.fireAt);
-        }
-        return;
-      }
-
-      const inClass = now >= current.start;
-      const phase = inClass ? 'during' : 'before';
-      const boundaryMs = inClass ? current.end : current.start;
-      const remainingMs = Math.max(1000, boundaryMs - now);
-      const subtitle = inClass ? current.during : current.before;
-      const timerPrefix = inClass ? `${subtitle} · 距下课 ` : `${subtitle} · 距上课 `;
-      const capsuleLabel = inClass ? '上课中' : '即将上课';
-      const clickAction = await this.buildClickAction();
-      const aliveSeconds = Math.max(15, Math.min(28800, Math.ceil((current.end - now) / 1000) + 60));
-      this.sequence += 1;
-
-      const timerSpec: liveViewManager.LiveViewTimer = {
-        time: remainingMs,
-        isCountdown: true,
-        isPaused: false,
-      };
-      const timerCapsule: liveViewManager.TimerCapsule = {
-        type: liveViewManager.CapsuleType.CAPSULE_TYPE_TIMER,
-        status: 1,
-        content: capsuleLabel,
-        time: remainingMs,
-        isCountdown: true,
-        isPaused: false,
-        backgroundColor: '#FF2D6A4F',
-      };
-
-      const liveView: liveViewManager.LiveView = {
-        id: COURSE_LIVE_VIEW_ID,
-        event: 'TIMER',
-        sequence: this.sequence,
-        isMute: true,
-        timer: timerSpec,
-        liveViewData: {
-          primary: {
-            title: current.title,
-            content: [
-              { text: timerPrefix },
-              { text: '${placeholder.timer}' },
-            ],
-            keepTime: 0,
-            aliveTime: aliveSeconds,
-            clickAction: clickAction ?? undefined,
-          },
-          capsule: timerCapsule,
-        },
-      };
-
-      try {
-        if (this.activeKey === current.key) {
-          await liveViewManager.updateLiveView(liveView);
-        } else {
-          if (this.activeKey !== null) {
-            await this.stopActive();
-          }
-          await liveViewManager.startLiveView(liveView);
-          this.activeKey = current.key;
-        }
-        this.activePhase = phase;
-        this.scheduleNextBoundary(boundaryMs);
-      } catch (err) {
-        const e = err as BusinessError;
-        // 1003500005 = LiveView right not enabled in AGC profile; degrade silently.
-        hilog.info(0x0000, TAG, 'liveView sync skipped code=%{public}d msg=%{public}s', e.code ?? -1, e.message ?? '');
-        this.activeKey = null;
-        this.activePhase = '';
-      }
+      await task;
     } finally {
-      this.reconciling = false;
-      if (this.reconcileQueued) {
-        this.reconcileQueued = false;
-        this.triggerReconcile();
+      if (SuperXdLiveViewPlugin.reconcileLock === task) {
+        SuperXdLiveViewPlugin.reconcileLock = null;
       }
+    }
+    return outcome;
+  }
+
+  private static async performReconcile(ctx: common.Context): Promise<ReconcileOutcome> {
+    if (!canIUse('SystemCapability.LiveView.LiveViewService')) {
+      return { nextBoundaryMs: null };
+    }
+    let enabled = false;
+    try {
+      enabled = await liveViewManager.isLiveViewEnabled();
+    } catch (_) {
+      enabled = false;
+    }
+    const store = SuperXdLiveViewPlugin.openStore(ctx);
+    if (!enabled) {
+      SuperXdLiveViewPlugin.saveActiveState(store, null, '');
+      return { nextBoundaryMs: null };
+    }
+
+    const now = Date.now();
+    const allItems = SuperXdLiveViewPlugin.loadPersistedItems(ctx);
+    const remaining: Array<LiveCourseItem> = [];
+    for (let i = 0; i < allItems.length; i++) {
+      if (allItems[i].end > now) {
+        remaining.push(allItems[i]);
+      }
+    }
+
+    let current: LiveCourseItem | null = null;
+    let nextUpcoming: LiveCourseItem | null = null;
+    for (let i = 0; i < remaining.length; i++) {
+      const item = remaining[i];
+      if (item.fireAt <= now && now < item.end) {
+        current = item;
+        break;
+      }
+      if (item.fireAt > now && (nextUpcoming === null || item.fireAt < nextUpcoming.fireAt)) {
+        nextUpcoming = item;
+      }
+    }
+
+    const activeKey = SuperXdLiveViewPlugin.loadActiveKey(store);
+    if (current === null) {
+      if (activeKey !== null) {
+        await SuperXdLiveViewPlugin.stopActive(store);
+      }
+      return { nextBoundaryMs: nextUpcoming !== null ? nextUpcoming.fireAt : null };
+    }
+
+    const inClass = now >= current.start;
+    const phase = inClass ? 'during' : 'before';
+    const boundaryMs = inClass ? current.end : current.start;
+    const remainingMs = Math.max(1000, boundaryMs - now);
+    const subtitle = inClass ? current.during : current.before;
+    const duringCopy = current.during.length > 0 ? current.during : '正在上课';
+    const timerPrefix = inClass ? `${subtitle} · 距下课 ` : `${subtitle} · 距上课 `;
+    const capsuleLabel = inClass ? '上课中' : '即将上课';
+    const clickAction = await SuperXdLiveViewPlugin.buildClickAction();
+    // Exact class-end lifetime (no artificial +60s tail) so the OS LiveView daemon
+    // terminates the LiveView right at class end even if the app is background-frozen.
+    const aliveSeconds = Math.max(15, Math.min(28800, Math.ceil((current.end - now) / 1000)));
+    const sequence = SuperXdLiveViewPlugin.nextSequence(store);
+
+    const timerSpec: liveViewManager.LiveViewTimer = {
+      time: remainingMs,
+      isCountdown: true,
+      isPaused: false,
+      // OS-managed countdown presets flip both the PickupLayout extension area and
+      // the TimerCapsule automatically when countdown reaches 0 in background/killed states.
+      countdownPreset: {
+        presetTitle: inClass ? '课程已结束' : '上课中',
+        presetContent: inClass ? '下课啦' : duringCopy,
+      },
+      capsuleCountdownPreset: {
+        presetTitle: inClass ? '已下课' : '上课中',
+        presetContent: inClass ? '下课啦' : duringCopy,
+      },
+    };
+    const pickupLayout: liveViewManager.PickupLayout = {
+      layoutType: liveViewManager.LayoutType.LAYOUT_TYPE_PICKUP,
+      title: inClass ? '距下课' : '距上课',
+      content: '${placeholder.timer}',
+    };
+    const timerCapsule: liveViewManager.TimerCapsule = {
+      type: liveViewManager.CapsuleType.CAPSULE_TYPE_TIMER,
+      status: 1,
+      content: capsuleLabel,
+      time: remainingMs,
+      isCountdown: true,
+      isPaused: false,
+      backgroundColor: '#FF2D6A4F',
+    };
+
+    const liveView: liveViewManager.LiveView = {
+      id: COURSE_LIVE_VIEW_ID,
+      event: 'TIMER',
+      sequence: sequence,
+      isMute: true,
+      timer: timerSpec,
+      liveViewData: {
+        primary: {
+          title: current.title,
+          content: [
+            { text: timerPrefix },
+            { text: '${placeholder.timer}' },
+          ],
+          keepTime: 0,
+          aliveTime: aliveSeconds,
+          clickAction: clickAction ?? undefined,
+          layoutData: pickupLayout,
+        },
+        capsule: timerCapsule,
+      },
+    };
+
+    try {
+      if (activeKey === current.key) {
+        await liveViewManager.updateLiveView(liveView);
+      } else {
+        if (activeKey !== null) {
+          await SuperXdLiveViewPlugin.stopActive(store);
+        }
+        await liveViewManager.startLiveView(liveView);
+      }
+      SuperXdLiveViewPlugin.saveActiveState(store, current.key, phase);
+      return { nextBoundaryMs: boundaryMs };
+    } catch (err) {
+      const e = err as BusinessError;
+      // 1003500005 = LiveView right not enabled in AGC profile; degrade silently.
+      hilog.info(0x0000, TAG, 'liveView sync skipped code=%{public}d msg=%{public}s', e.code ?? -1, e.message ?? '');
+      SuperXdLiveViewPlugin.saveActiveState(store, null, '');
+      return { nextBoundaryMs: null };
     }
   }
 
@@ -309,12 +377,12 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
     }
   }
 
-  private async stopActive(): Promise<void> {
-    this.sequence += 1;
+  private static async stopActive(store: preferences.Preferences | null): Promise<void> {
+    const sequence = SuperXdLiveViewPlugin.nextSequence(store);
     const stopView: liveViewManager.LiveView = {
       id: COURSE_LIVE_VIEW_ID,
       event: 'TIMER',
-      sequence: this.sequence,
+      sequence: sequence,
       liveViewData: {
         primary: {
           title: '课程已结束',
@@ -332,12 +400,11 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
       await liveViewManager.stopLiveView(stopView);
     } catch (_) {
     } finally {
-      this.activeKey = null;
-      this.activePhase = '';
+      SuperXdLiveViewPlugin.saveActiveState(store, null, '');
     }
   }
 
-  private async buildClickAction(): Promise<WantAgent | null> {
+  private static async buildClickAction(): Promise<WantAgent | null> {
     try {
       return await wantAgent.getWantAgent({
         wants: [
@@ -358,17 +425,72 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
     }
   }
 
-  private persistPlan(raw: string): void {
+  private static openStore(ctx: common.Context): preferences.Preferences | null {
     try {
-      if (this.store !== null) {
-        this.store.putSync(KEY_PLAN, raw);
-        this.store.flush();
-      }
+      return preferences.getPreferencesSync(ctx, { name: PREFS_NAME });
+    } catch (err) {
+      hilog.warn(0x0000, TAG, 'preferences init failed: %{public}s', JSON.stringify(err));
+      return null;
+    }
+  }
+
+  private static loadPersistedItems(ctx: common.Context): Array<LiveCourseItem> {
+    const store = SuperXdLiveViewPlugin.openStore(ctx);
+    if (store === null) {
+      return [];
+    }
+    const saved = store.getSync(KEY_PLAN, '[]') as string;
+    return SuperXdLiveViewPlugin.parseItems(saved);
+  }
+
+  private static loadActiveKey(store: preferences.Preferences | null): string | null {
+    if (store === null) {
+      return null;
+    }
+    const val = store.getSync(KEY_ACTIVE_KEY, '');
+    return typeof val === 'string' && val.length > 0 ? val : null;
+  }
+
+  private static saveActiveState(store: preferences.Preferences | null, key: string | null, phase: string): void {
+    if (store === null) {
+      return;
+    }
+    try {
+      store.putSync(KEY_ACTIVE_KEY, key ?? '');
+      store.putSync(KEY_ACTIVE_PHASE, phase);
+      store.flush();
     } catch (_) {
     }
   }
 
-  private parseItems(raw: string): Array<LiveCourseItem> {
+  private static nextSequence(store: preferences.Preferences | null): number {
+    if (store === null) {
+      return Math.floor(Date.now() / 1000);
+    }
+    try {
+      const current = store.getSync(KEY_SEQUENCE, 1);
+      const next = (typeof current === 'number' && current >= 1 ? current : 1) + 1;
+      store.putSync(KEY_SEQUENCE, next);
+      store.flush();
+      return next;
+    } catch (_) {
+      return Math.floor(Date.now() / 1000);
+    }
+  }
+
+  private static persistPlan(ctx: common.Context, raw: string): void {
+    const store = SuperXdLiveViewPlugin.openStore(ctx);
+    if (store === null) {
+      return;
+    }
+    try {
+      store.putSync(KEY_PLAN, raw);
+      store.flush();
+    } catch (_) {
+    }
+  }
+
+  private static parseItems(raw: string): Array<LiveCourseItem> {
     const out: Array<LiveCourseItem> = [];
     try {
       const parsed = JSON.parse(raw) as Array<Record<string, Object>>;

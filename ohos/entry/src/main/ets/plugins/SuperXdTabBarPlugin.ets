@@ -1,6 +1,7 @@
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
+  FlutterEngine,
   FlutterPlugin,
   FlutterPluginBinding,
   MethodCall,
@@ -172,6 +173,11 @@ export class SuperXdTabBarCoordinator {
  */
 export class SuperXdTabBarPlugin implements FlutterPlugin, MethodCallHandler {
   private channel: MethodChannel | null = null;
+  private flutterEngine: FlutterEngine | null = null;
+
+  constructor(flutterEngine: FlutterEngine | null = null) {
+    this.flutterEngine = flutterEngine;
+  }
 
   getUniqueClassName(): string {
     return TAG;
@@ -182,6 +188,15 @@ export class SuperXdTabBarPlugin implements FlutterPlugin, MethodCallHandler {
     this.channel.setMethodCallHandler(this);
     SuperXdTabBarCoordinator.getInstance().setCallbacks(
       (index: number) => {
+        // Native HdsTabs intercepts touches above FlutterPage, so OhosTouchProcessor
+        // never sees the tap and OhosVsyncVotingMgr would short-circuit to 60Hz.
+        // Dispatch the standard LTPO touch-up high-frame-rate signal (auto-expires
+        // in 3s, identical to FlutterView.onBackPressCallback) so the 300ms branch
+        // slide runs at 120Hz while idle still drops back to power-saving rates.
+        try {
+          this.flutterEngine?.getFlutterNapi()?.LTPODispatchHighFrameRate();
+        } catch (_) {
+        }
         this.channel?.invokeMethod('select', index);
       },
       (heightVp: number) => {
@@ -195,6 +210,7 @@ export class SuperXdTabBarPlugin implements FlutterPlugin, MethodCallHandler {
     SuperXdTabBarCoordinator.getInstance().applyHide();
     this.channel?.setMethodCallHandler(null);
     this.channel = null;
+    this.flutterEngine = null;
   }
 
   onMethodCall(call: MethodCall, result: MethodResult): void {

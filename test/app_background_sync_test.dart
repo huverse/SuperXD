@@ -307,7 +307,53 @@ void main() {
       expect(reminderCalls.map((call) => call.method), ['requestNotifications', 'showSyncNotice']);
 
       final workSource = File('ohos/entry/src/main/ets/work/SuperXdSyncWorkAbility.ets').readAsStringSync();
-      expect(workSource, allOf(contains('runForegroundSync'), contains('ohosAutoSyncEntrypoint'), contains('executeDartCallback'), contains('onWorkStop')));
+      expect(
+        workSource,
+        allOf(
+          contains('runForegroundSync'),
+          contains('cancelForegroundSync'),
+          contains('ohosAutoSyncEntrypoint'),
+          contains('executeDartCallback'),
+          contains('onWorkStop'),
+          contains('SuperXdLiveViewPlugin.reconcileWithContext'),
+        ),
+      );
+      foreground.disposeForTest();
+    });
+
+    test('转交前台执行的同步在收到 onWorkStop stopSync 信号后立即在检查点停下', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      debugCampusOsOverride = CampusOs.ohos;
+      addTearDown(() => debugCampusOsOverride = null);
+
+      final foreground = await claimAccountStore();
+      addTearDown(foreground.disposeForTest);
+      final autoSync = _RecordingAutoSync();
+      foreground.attach(autoSync);
+
+      final runFuture = foreground.handleOhosWorkCall(MethodCall('runSync', {
+        'deadlineMs': DateTime.now().add(const Duration(minutes: 2)).millisecondsSinceEpoch,
+        'runId': 42,
+      }));
+      await autoSync.started.future;
+      expect(autoSync.keepGoing!(), isTrue);
+
+      // 不匹配的 runId 不应误伤当前同步。
+      await foreground.handleOhosWorkCall(const MethodCall('stopSync', {
+        'runId': 99,
+        'reason': 'stale_work',
+      }));
+      expect(autoSync.keepGoing!(), isTrue);
+
+      // 匹配的 runId 立即令 keepGoing() 返回 false。
+      await foreground.handleOhosWorkCall(const MethodCall('stopSync', {
+        'runId': 42,
+        'reason': 'work_stopped',
+      }));
+      expect(autoSync.keepGoing!(), isFalse);
+
+      autoSync.gate.complete();
+      expect(await runFuture, isTrue);
     });
   });
 }
