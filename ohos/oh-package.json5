@@ -7,5 +7,11 @@
   "author": "huverse",
   "license": "GPL-3.0",
   "dependencies": {},
-  "devDependencies": {}
+  "devDependencies": {},
+  // Pin @cashier_alipay/cashiersdk to 15.8.44: 15.8.46 (2026-12-09) bundled a
+  // broken blueshieldsdk-1.0.30.har statically importing unpublished internal
+  // @alipay/mpaas_netsdkextdepend/src/main/ets/utils/LogCatUtil, crashing EntryAbility on cold start.
+  "overrides": {
+    "@cashier_alipay/cashiersdk": "15.8.44"
+  }
 }

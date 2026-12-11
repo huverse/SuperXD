@@ -12,6 +12,12 @@
     "deliveryWithInstall": true,
     "installationFree": false,
     "pages": "$profile:main_pages",
+    "querySchemes": [
+      "https",
+      "alipays",
+      "alipayhk",
+      "weixin"
+    ],
     "metadata": [
       {
         "name": "ohos.arkui.UIMaterial.state",

@@ -26,9 +26,6 @@ dependency_overrides:
   # sqlite3 仅为 dev_dependencies（sqflite_common_ffi 主机单测），屏蔽其 build hook 避免把无用的 glibc libsqlite3.so 打进 HAP。
   sqlite3:
     path: ohos/plugin_overrides/sqlite3
-  # 阶段 1-2 暂屏蔽 tobias 的远程 @cashier_alipay/cashiersdk ohpm 依赖，阶段 3 接入正式支付宝收银台 SDK。
-  tobias:
-    path: ohos/plugin_overrides/tobias
   # 上游 flutter_secure_storage 11.2.0 的 _selectOptions 未识别 ohos 平台会抛 UnsupportedError；
   # 重导出 flutter_secure_storage_ohos（已带 OhosOptions 与 Platform.operatingSystem == 'ohos' 分支），全应用加密凭证库无缝可用。
   flutter_secure_storage:
