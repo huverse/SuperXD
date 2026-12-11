@@ -12,12 +12,13 @@ import {
 
 const TAG = 'SuperXdBackup';
 const CHANNEL_NAME = 'superxd/backup';
-const PREFS_NAME = 'superxd_backup_exclusions';
-const KEY_PATHS = 'excluded_paths';
+export const BACKUP_EXCLUSION_PREFS = 'superxd_backup_exclusions';
+export const BACKUP_EXCLUSION_KEY = 'excluded_paths';
 
 /**
- * Records device-only directories/files requested via `superxd/backup` to
- * complement the declarative `backup_config.json` exclusion rules.
+ * Records device-only directories/files requested via `superxd/backup` under
+ * ApplicationContext so `SuperXdBackupExtension` consumes the same exclusion
+ * registry alongside `backup_config.json`.
  */
 export class SuperXdBackupPlugin implements FlutterPlugin, MethodCallHandler {
   private channel: MethodChannel | null = null;
@@ -47,8 +48,15 @@ export class SuperXdBackupPlugin implements FlutterPlugin, MethodCallHandler {
     try {
       const paths = call.args as Array<string> | null;
       if (this.context !== null && Array.isArray(paths)) {
-        const store = preferences.getPreferencesSync(this.context, { name: PREFS_NAME });
-        store.putSync(KEY_PATHS, JSON.stringify(paths));
+        const cleaned: Array<string> = [];
+        for (let i = 0; i < paths.length; i++) {
+          const item = paths[i];
+          if (typeof item === 'string' && item.length > 0 && !cleaned.includes(item)) {
+            cleaned.push(item);
+          }
+        }
+        const store = preferences.getPreferencesSync(this.context, { name: BACKUP_EXCLUSION_PREFS });
+        store.putSync(BACKUP_EXCLUSION_KEY, JSON.stringify(cleaned));
         store.flushSync();
       }
       result.success(null);

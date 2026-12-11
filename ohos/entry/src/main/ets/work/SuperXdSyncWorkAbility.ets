@@ -1,50 +1,208 @@
+import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { workScheduler, WorkSchedulerExtensionAbility } from '@kit.BackgroundTasksKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { formBindingData, formProvider } from '@kit.FormKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import {
+  DartCallback,
+  FlutterCallbackInformation,
+  FlutterEngine,
+  MethodCall,
+  MethodChannel,
+  MethodResult,
+} from '@ohos/flutter_ohos';
+import { GeneratedPluginRegistrant } from '../plugins/GeneratedPluginRegistrant';
+import { SuperXdBackgroundSyncPlugin } from '../plugins/SuperXdBackgroundSyncPlugin';
+import { SuperXdDiagnosticsPlugin } from '../plugins/SuperXdDiagnosticsPlugin';
+import { SuperXdReminderPlugin } from '../plugins/SuperXdReminderPlugin';
+import { SuperXdSecureStoragePlugin } from '../plugins/SuperXdSecureStoragePlugin';
+import { SuperXdWidgetPlugin } from '../plugins/SuperXdWidgetPlugin';
 import { CourseWidgetStore } from '../widget/CourseWidgetStore';
 
 const TAG = 'SuperXdSyncWork';
 const SYNC_PREFS = 'superxd_bg_sync';
+const CHANNEL_NAME = 'superxd/background_sync';
+const ENTRYPOINT_FUNCTION = 'ohosAutoSyncEntrypoint';
+const ENTRYPOINT_LIBRARY = 'package:superxd/app_background_sync.dart';
+const FOREGROUND_BUDGET_MS = 2 * 60 * 1000;
+const HEADLESS_SAFETY_TIMEOUT_MS = 135 * 1000;
+const STOP_GRACE_MS = 3500;
 
 /**
- * HarmonyOS BackgroundTasksKit deferred task extension (`workScheduler`).
- * Periodically woken by the OS when network conditions allow: refreshes all
- * pinned FormKit course widgets to keep the desktop timeline up to date and
- * records the wake timestamp for diagnostics.
+ * HarmonyOS BackgroundTasksKit deferred task extension (`workScheduler`):
+ * - When the foreground `FlutterEngine` is already running in this process,
+ *   delegates directly to the foreground `AutoSync` owner (`runSync`) so SQLite
+ *   and edu sessions stay single-owner.
+ * - When the app is closed, boots a headless `FlutterEngine`, registers plugins
+ *   including `SuperXdSecureStoragePlugin`, executes `ohosAutoSyncEntrypoint`,
+ *   handles `onWorkStop` cancellation gracefully, refreshes pinned FormKit
+ *   course widgets with updated schedule data, and destroys the engine cleanly.
  */
 export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbility {
+  private headlessEngine: FlutterEngine | null = null;
+  private headlessChannel: MethodChannel | null = null;
+  private finishHeadless: ((reason: string) => void) | null = null;
+  private running: boolean = false;
+
   onWorkStart(work: workScheduler.WorkInfo): void {
     hilog.info(0x0000, TAG, 'onWorkStart workId=%{public}d', work.workId);
-    try {
-      const store = preferences.getPreferencesSync(this.context, { name: SYNC_PREFS });
-      store.putSync('last_work_start_ms', Date.now());
-      store.flushSync();
-    } catch (_) {
+    const appCtx = this.context.getApplicationContext();
+    this.recordMetric(appCtx, 'last_work_start_ms', Date.now());
+    if (this.running) {
+      hilog.info(0x0000, TAG, 'sync already in flight, skipping duplicate workStart');
+      return;
     }
+    this.running = true;
+    this.executeWork(appCtx).finally(() => {
+      this.running = false;
+      this.recordMetric(appCtx, 'last_work_finish_ms', Date.now());
+    });
+  }
 
+  onWorkStop(work: workScheduler.WorkInfo): void {
+    hilog.info(0x0000, TAG, 'onWorkStop workId=%{public}d', work.workId);
+    const ch = this.headlessChannel;
+    if (ch === null) {
+      return;
+    }
     try {
-      const formIds = CourseWidgetStore.getFormIds(this.context);
-      if (formIds.length > 0) {
-        for (let i = 0; i < formIds.length; i++) {
-          const id = formIds[i];
-          const dim = CourseWidgetStore.getFormDimension(this.context, id);
-          const bind = formBindingData.createFormBindingData(CourseWidgetStore.buildBindData(this.context, dim));
-          formProvider.updateForm(id, bind).catch((err: BusinessError) => {
-            hilog.debug(0x0000, TAG, 'work widget update id=%{public}s code=%{public}d', id, err.code);
-            if (err.code === 16501001) {
-              CourseWidgetStore.removeFormId(this.context, id);
-            }
-          });
+      ch.invokeMethod('stop', null, {
+        success: (): void => {
+          this.finishHeadless?.('stopped');
+        },
+        error: (): void => {
+          this.finishHeadless?.('stop_error');
+        },
+        notImplemented: (): void => {
+          this.finishHeadless?.('stop_not_implemented');
+        },
+      });
+    } catch (_) {
+      this.finishHeadless?.('stop_exception');
+    }
+    setTimeout(() => {
+      this.finishHeadless?.('stop_grace_timeout');
+    }, STOP_GRACE_MS);
+  }
+
+  private async executeWork(appCtx: common.Context): Promise<void> {
+    try {
+      if (SuperXdBackgroundSyncPlugin.hasActiveForegroundEngine()) {
+        hilog.info(0x0000, TAG, 'forwarding work to active foreground engine');
+        await SuperXdBackgroundSyncPlugin.runForegroundSync(Date.now() + FOREGROUND_BUDGET_MS);
+      } else {
+        hilog.info(0x0000, TAG, 'starting headless FlutterEngine for edu auto-sync');
+        await this.runHeadlessSync(appCtx);
+      }
+    } catch (err) {
+      hilog.warn(0x0000, TAG, 'executeWork failed: %{public}s', JSON.stringify(err));
+    } finally {
+      this.refreshWidgets(appCtx);
+    }
+  }
+
+  private runHeadlessSync(appCtx: common.Context): Promise<void> {
+    return new Promise<void>((resolve: () => void) => {
+      let settled = false;
+      let safetyTimer: number | null = null;
+      const cleanup = (reason: string): void => {
+        if (settled) {
+          return;
         }
+        settled = true;
+        if (safetyTimer !== null) {
+          clearTimeout(safetyTimer);
+          safetyTimer = null;
+        }
+        this.finishHeadless = null;
+        this.headlessChannel?.setMethodCallHandler(null);
+        this.headlessChannel = null;
+        const engine = this.headlessEngine;
+        this.headlessEngine = null;
+        if (engine !== null) {
+          try {
+            engine.destroy();
+          } catch (err) {
+            hilog.warn(0x0000, TAG, 'headless engine destroy failed: %{public}s', JSON.stringify(err));
+          }
+        }
+        hilog.info(0x0000, TAG, 'headless sync finished reason=%{public}s', reason);
+        resolve();
+      };
+
+      this.finishHeadless = cleanup;
+      safetyTimer = setTimeout(() => cleanup('timeout'), HEADLESS_SAFETY_TIMEOUT_MS);
+
+      try {
+        const engine = new FlutterEngine(appCtx, null, null, null);
+        this.headlessEngine = engine;
+        engine.init(appCtx, null, false);
+        GeneratedPluginRegistrant.registerWith(engine);
+        const plugins = engine.getPlugins();
+        if (plugins !== null) {
+          plugins.add(new SuperXdSecureStoragePlugin());
+          plugins.add(new SuperXdDiagnosticsPlugin());
+          plugins.add(new SuperXdReminderPlugin());
+          plugins.add(new SuperXdWidgetPlugin());
+        }
+
+        const channel = new MethodChannel(engine.getDartExecutor().getBinaryMessenger(), CHANNEL_NAME);
+        this.headlessChannel = channel;
+        channel.setMethodCallHandler({
+          onMethodCall: (call: MethodCall, result: MethodResult): void => {
+            if (call.method === 'complete') {
+              result.success(null);
+              cleanup('dart_complete');
+              return;
+            }
+            result.notImplemented();
+          },
+        });
+
+        const bundlePath = engine.getFlutterLoader().findAppBundlePath();
+        const callbackInfo = new FlutterCallbackInformation(
+          ENTRYPOINT_FUNCTION,
+          '',
+          ENTRYPOINT_LIBRARY,
+        );
+        const dartCallback = new DartCallback(appCtx.resourceManager, bundlePath, callbackInfo);
+        engine.getDartExecutor().executeDartCallback(dartCallback);
+      } catch (err) {
+        hilog.warn(0x0000, TAG, 'headless engine launch failed: %{public}s', JSON.stringify(err));
+        cleanup('launch_failed');
+      }
+    });
+  }
+
+  private refreshWidgets(appCtx: common.Context): void {
+    try {
+      const formIds = CourseWidgetStore.getFormIds(appCtx);
+      if (formIds.length === 0) {
+        return;
+      }
+      for (let i = 0; i < formIds.length; i++) {
+        const id = formIds[i];
+        const dim = CourseWidgetStore.getFormDimension(appCtx, id);
+        const bind = formBindingData.createFormBindingData(CourseWidgetStore.buildBindData(appCtx, dim));
+        formProvider.updateForm(id, bind).catch((err: BusinessError) => {
+          hilog.debug(0x0000, TAG, 'work widget update id=%{public}s code=%{public}d', id, err.code);
+          if (err.code === 16501001) {
+            CourseWidgetStore.removeFormId(appCtx, id);
+          }
+        });
       }
     } catch (err) {
       hilog.warn(0x0000, TAG, 'widget refresh failed: %{public}s', JSON.stringify(err));
     }
   }
 
-  onWorkStop(work: workScheduler.WorkInfo): void {
-    hilog.info(0x0000, TAG, 'onWorkStop workId=%{public}d', work.workId);
+  private recordMetric(appCtx: common.Context, key: string, value: number): void {
+    try {
+      const store = preferences.getPreferencesSync(appCtx, { name: SYNC_PREFS });
+      store.putSync(key, value);
+      store.flushSync();
+    } catch (_) {
+    }
   }
 }

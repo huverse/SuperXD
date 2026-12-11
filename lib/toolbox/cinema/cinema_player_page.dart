@@ -205,8 +205,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
         _slowTimer?.cancel();
         if (mounted) {
           setState(() {
-            // 手动选的系统播放器首帧前就报错：不自动换，原地写打不开、给「改用 mpv」。
-            _engineFailed = _opening && _engine.kind == CinemaEngineKind.system;
+            // 手动选的系统播放器首帧前就报错：支持 mpv 的平台原地写打不开、给「改用 mpv」；鸿蒙仅系统播放器，保留重新载入。
+            _engineFailed = cinemaSupportsMpv && _opening && _engine.kind == CinemaEngineKind.system;
             _error = _engineFailed ? _systemCannotOpen : '播放出错，可以重新载入或换个源';
             _opening = false;
             _slow = false;
@@ -258,7 +258,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
     _subscriptions.clear();
   }
 
-  bool get _canFallBack => _engine.kind == CinemaEngineKind.system && _mayFallBack;
+  bool get _canFallBack => cinemaSupportsMpv && _engine.kind == CinemaEngineKind.system && _mayFallBack;
 
   // 系统播放器打不开这个片源（名字同「播放内核」菜单：安卓写 ExoPlayer、与汉字之间空一格，iOS 与鸿蒙写系统播放器）。
   static String get _systemCannotOpen => defaultTargetPlatform == TargetPlatform.iOS || campusIsOhos ? '系统播放器打不开这个片源' : 'ExoPlayer 打不开这个片源';
@@ -285,7 +285,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
 
   // 「播放内核」里换了（或打不开时点了「改用 mpv」）：记在本机，立即在当前位置用新内核重开；之后这一页不再自动换内核。
   Future<void> _chooseEngine(CinemaEngineKind kind) async {
-    if (kind == _engine.kind) return;
+    if (!cinemaAvailableEngines.contains(kind) || kind == _engine.kind) return;
     // 系统播放器没打开成时读不到位置，照这一次打开的起点重开。
     final start = _opening || _engineFailed ? _openStart : _engine.state.position;
     unawaited(_saves.now());
@@ -502,7 +502,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
       campusLog('[CinemaPlayer] action=engine_failed id=$generation engine=system errorType=CinemaEngineException reason=${cinemaLogSafe(error.message)}');
       _record(ok: false);
       setState(() {
-        _engineFailed = true;
+        _engineFailed = cinemaSupportsMpv;
         _error = _systemCannotOpen;
       });
     } catch (error, stack) {
@@ -820,29 +820,33 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
           ),
           const SizedBox(height: CampusGap.large),
           // 片源与播放内核收在一张设置卡片里，一项一行（同主流视频 App 的设置列表；原来两个大下拉框各占一张卡，11-21 用户嫌不协调）。
-          CampusSurface(
-            padding: EdgeInsets.zero,
-            child: Column(
-              children: [
-                if (title != null && _sources.length > 1) ...[
-                  CinemaSettingRow<CinemaSourceRef>(
-                    label: '片源',
-                    selected: _source!,
-                    items: [for (final ref in _sources) CampusMenuItem(value: ref, label: cinemaSourceLabel(widget.service, ref))],
-                    onChanged: _opening ? null : (ref) => unawaited(_pickSource(ref)),
-                  ),
-                  Divider(height: 1, indent: CampusGap.large, endIndent: CampusGap.large, color: palette.surfaceBorder),
+          // 鸿蒙仅支持系统播放器，只有一个内核时不显示「播放内核」切换行，避免用户选中不可用的 mpv。
+          if ((title != null && _sources.length > 1) || cinemaAvailableEngines.length > 1)
+            CampusSurface(
+              padding: EdgeInsets.zero,
+              child: Column(
+                children: [
+                  if (title != null && _sources.length > 1) ...[
+                    CinemaSettingRow<CinemaSourceRef>(
+                      label: '片源',
+                      selected: _source!,
+                      items: [for (final ref in _sources) CampusMenuItem(value: ref, label: cinemaSourceLabel(widget.service, ref))],
+                      onChanged: _opening ? null : (ref) => unawaited(_pickSource(ref)),
+                    ),
+                    if (cinemaAvailableEngines.length > 1)
+                      Divider(height: 1, indent: CampusGap.large, endIndent: CampusGap.large, color: palette.surfaceBorder),
+                  ],
+                  // 播放内核（人工决策见 cinema_engine.dart 文件头）：写正在用的（退回过 mpv 时就是 mpv），换了记在本机。
+                  if (cinemaAvailableEngines.length > 1)
+                    CinemaSettingRow<CinemaEngineKind>(
+                      label: '播放内核',
+                      selected: _engine.kind,
+                      items: [for (final kind in cinemaAvailableEngines) CampusMenuItem(value: kind, label: kind == cinemaDefaultEngine ? '${kind.label}（推荐）' : kind.label)],
+                      onChanged: _opening ? null : (kind) => unawaited(_chooseEngine(kind)),
+                    ),
                 ],
-                // 播放内核（人工决策见 cinema_engine.dart 文件头）：写正在用的（退回过 mpv 时就是 mpv），换了记在本机。
-                CinemaSettingRow<CinemaEngineKind>(
-                  label: '播放内核',
-                  selected: _engine.kind,
-                  items: [for (final kind in CinemaEngineKind.values) CampusMenuItem(value: kind, label: kind == cinemaDefaultEngine ? '${kind.label}（推荐）' : kind.label)],
-                  onChanged: _opening ? null : (kind) => unawaited(_chooseEngine(kind)),
-                ),
-              ],
+              ),
             ),
-          ),
           if (roads != null) ...[
             const SizedBox(height: CampusGap.large),
             if (roads.length > 1 && roads.length <= 3) ...[

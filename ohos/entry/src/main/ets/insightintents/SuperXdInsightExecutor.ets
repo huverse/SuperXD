@@ -25,6 +25,8 @@ export default class SuperXdInsightExecutor extends InsightIntentExecutor {
         SuperXdShortcutsPlugin.dispatchShortcut('life.zhuli.scan', true);
         break;
       case 'ViewTodaySchedule':
+        SuperXdShortcutsPlugin.dispatchShortcut(SuperXdShortcutsPlugin.NAV_TODAY_ID, true);
+        break;
       default:
         break;
     }

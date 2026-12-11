@@ -13,21 +13,81 @@ const TAG = 'SuperXdShortcuts';
 const CHANNEL_NAME = 'superxd/app_shortcuts';
 
 /**
- * HarmonyOS desktop long-press shortcuts bridge (`superxd/app_shortcuts`):
- * Delivers static `shortcuts_config.json` & InsightIntent launch targets
- * (cold-start `takeLaunch` and warm-start `launch` push) to Dart `AppShortcuts`.
+ * HarmonyOS desktop long-press shortcuts, FormKit card router & Xiaoyi intent
+ * bridge (`superxd/app_shortcuts`):
+ * Delivers cold-start (`takeLaunch`) and warm-start (`launch` push) navigation
+ * targets from `shortcuts_config.json`, FormKit `postCardAction` (`params.route`),
+ * Want `route`, notifications, and `SuperXdInsightExecutor` to Dart `AppShortcuts`.
  */
 export class SuperXdShortcutsPlugin implements FlutterPlugin, MethodCallHandler {
+  static readonly NAV_TODAY_ID = 'nav.today';
+  static readonly NAV_SYNC_RECORDS_ID = 'nav.sync_records';
+
   private static pendingShortcutId: string | null = null;
   private static activeChannel: MethodChannel | null = null;
   private channel: MethodChannel | null = null;
 
   static handleIncomingWant(want: Want | null | undefined, warm: boolean): void {
-    const raw = want?.parameters?.['shortcutId'];
-    if (typeof raw !== 'string' || raw.length === 0) {
+    const target = SuperXdShortcutsPlugin.extractTargetFromWant(want);
+    if (target.length === 0) {
       return;
     }
-    SuperXdShortcutsPlugin.dispatchShortcut(raw, warm);
+    SuperXdShortcutsPlugin.dispatchShortcut(target, warm);
+  }
+
+  private static extractTargetFromWant(want: Want | null | undefined): string {
+    const params = want?.parameters;
+    if (params === undefined || params === null) {
+      return '';
+    }
+    const rawShortcut = params['shortcutId'];
+    if (typeof rawShortcut === 'string' && rawShortcut.length > 0) {
+      return rawShortcut;
+    }
+    const directRoute = params['route'];
+    if (typeof directRoute === 'string' && directRoute.length > 0) {
+      return SuperXdShortcutsPlugin.routeToShortcutId(directRoute);
+    }
+    // FormKit `postCardAction({ action: 'router', params: { route: '/today' } })`
+    // delivers the nested payload under `want.parameters['params']` as a JSON string
+    // (or Record in some OS versions).
+    const cardParams = params['params'];
+    if (typeof cardParams === 'string' && cardParams.length > 0) {
+      try {
+        const decoded = JSON.parse(cardParams) as Record<string, Object>;
+        const nestedShortcut = decoded['shortcutId'];
+        if (typeof nestedShortcut === 'string' && nestedShortcut.length > 0) {
+          return nestedShortcut;
+        }
+        const nestedRoute = decoded['route'];
+        if (typeof nestedRoute === 'string' && nestedRoute.length > 0) {
+          return SuperXdShortcutsPlugin.routeToShortcutId(nestedRoute);
+        }
+      } catch (_) {
+      }
+    } else if (typeof cardParams === 'object' && cardParams !== null) {
+      const record = cardParams as Record<string, Object>;
+      const nestedShortcut = record['shortcutId'];
+      if (typeof nestedShortcut === 'string' && nestedShortcut.length > 0) {
+        return nestedShortcut;
+      }
+      const nestedRoute = record['route'];
+      if (typeof nestedRoute === 'string' && nestedRoute.length > 0) {
+        return SuperXdShortcutsPlugin.routeToShortcutId(nestedRoute);
+      }
+    }
+    return '';
+  }
+
+  private static routeToShortcutId(route: string): string {
+    switch (route) {
+      case '/today':
+        return SuperXdShortcutsPlugin.NAV_TODAY_ID;
+      case '/academic/records':
+        return SuperXdShortcutsPlugin.NAV_SYNC_RECORDS_ID;
+      default:
+        return route;
+    }
   }
 
   static dispatchShortcut(shortcutId: string, warm: boolean): void {

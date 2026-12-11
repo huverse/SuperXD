@@ -1,3 +1,4 @@
+import { wantAgent, WantAgent } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { reminderAgentManager } from '@kit.BackgroundTasksKit';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -19,10 +20,12 @@ const PREFS_NAME = 'superxd_course_reminders';
 const KEY_IDS = 'published_ids';
 const KEY_SIGNATURE = 'published_signature';
 const MAX_OHOS_REMINDERS = 28;
+const SYNC_NOTICE_ID = 620000;
 
 interface ReminderItemInput {
   title: string;
   body: string;
+  fireAtMs: number;
   year: number;
   month: number;
   day: number;
@@ -31,9 +34,13 @@ interface ReminderItemInput {
 }
 
 /**
- * HarmonyOS BackgroundTasksKit local course reminder bridge (`superxd/course_reminder`):
- * Publishes and reconciles system-managed calendar reminders (`reminderAgentManager`)
- * using `ohos.permission.PUBLISH_AGENT_REMINDER` and `notificationManager`.
+ * HarmonyOS BackgroundTasksKit local course reminder & sync notice bridge (`superxd/course_reminder`):
+ * - Converts absolute UTC trigger timestamps (`fireAtMs`) into device-local calendar wall-clock
+ *   fields for `reminderAgentManager.ReminderRequestCalendar`.
+ * - Persists the cached plan signature ONLY when every valid future reminder publishes cleanly;
+ *   on permission denial or partial/total publish failure, retains published IDs for cleanup,
+ *   clears the signature, and returns an error so subsequent reconciles retry automatically.
+ * - Also delivers background edu auto-sync change notices via `@kit.NotificationKit`.
  */
 export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
   private channel: MethodChannel | null = null;
@@ -69,6 +76,9 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
         break;
       case 'replace':
         this.replaceReminders(call, result);
+        break;
+      case 'showSyncNotice':
+        this.showSyncNotice(call, result);
         break;
       default:
         result.notImplemented();
@@ -111,6 +121,68 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
     });
   }
 
+  private async showSyncNotice(call: MethodCall, result: MethodResult): Promise<void> {
+    const title = (call.argument('title') as string | null) ?? '';
+    const body = (call.argument('body') as string | null) ?? '';
+    if (title.length === 0 || body.length === 0) {
+      result.success(false);
+      return;
+    }
+    let enabled = false;
+    try {
+      enabled = await notificationManager.isNotificationEnabled();
+    } catch (_) {
+      enabled = false;
+    }
+    if (!enabled) {
+      result.success(false);
+      return;
+    }
+    try {
+      const agent = await this.buildSyncRecordsWantAgent();
+      const request: notificationManager.NotificationRequest = {
+        id: SYNC_NOTICE_ID,
+        notificationSlotType: notificationManager.SlotType.SOCIAL_COMMUNICATION,
+        tapDismissed: true,
+        wantAgent: agent ?? undefined,
+        content: {
+          notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+          normal: {
+            title: title,
+            text: body,
+          },
+        },
+      };
+      await notificationManager.publish(request);
+      result.success(true);
+    } catch (err) {
+      const be = err as BusinessError;
+      hilog.warn(0x0000, TAG, 'showSyncNotice failed code=%{public}d', be.code ?? -1);
+      result.success(false);
+    }
+  }
+
+  private async buildSyncRecordsWantAgent(): Promise<WantAgent | null> {
+    try {
+      return await wantAgent.getWantAgent({
+        wants: [
+          {
+            bundleName: 'com.superxd.superxd',
+            abilityName: 'EntryAbility',
+            parameters: {
+              route: '/academic/records',
+            },
+          },
+        ],
+        actionType: wantAgent.OperationType.START_ABILITY,
+        requestCode: SYNC_NOTICE_ID,
+        actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG],
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
   private async replaceReminders(call: MethodCall, result: MethodResult): Promise<void> {
     const rawItems = call.argument('items') as Array<Map<string, Object>> | null;
     const signature = (call.argument('signature') as string | null) ?? '';
@@ -122,6 +194,7 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
         items.push({
           title: (entry.get('title') as string | undefined) ?? '',
           body: (entry.get('body') as string | undefined) ?? '',
+          fireAtMs: (entry.get('fireAtMs') as number | undefined) ?? 0,
           year: (entry.get('year') as number | undefined) ?? 0,
           month: (entry.get('month') as number | undefined) ?? 0,
           day: (entry.get('day') as number | undefined) ?? 0,
@@ -146,49 +219,99 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
       }
     }
 
+    if (items.length === 0) {
+      this.saveState([], signature);
+      result.success(null);
+      return;
+    }
+
+    let enabled = false;
+    try {
+      enabled = await notificationManager.isNotificationEnabled();
+    } catch (_) {
+      enabled = false;
+    }
+    if (!enabled) {
+      // Do NOT cache signature when notifications are disabled; allow retry once granted.
+      this.saveState([], '');
+      result.error('NOTIFICATIONS_DISABLED', '通知权限未开启，无法发布课前提醒', null);
+      return;
+    }
+
+    const now = Date.now();
     const newIds: Array<number> = [];
-    if (items.length > 0) {
-      let enabled = false;
-      try {
-        enabled = await notificationManager.isNotificationEnabled();
-      } catch (_) {
-        enabled = false;
+    let expectedCount = 0;
+    let failedCount = 0;
+    let lastErrorCode = 0;
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      let year = item.year;
+      let month = item.month;
+      let day = item.day;
+      let hour = item.hour;
+      let minute = item.minute;
+      if (item.fireAtMs > 0) {
+        if (item.fireAtMs <= now) {
+          continue;
+        }
+        // Convert absolute UTC instant to device-local wall clock required by ReminderRequestCalendar.
+        const dt = new Date(item.fireAtMs);
+        year = dt.getFullYear();
+        month = dt.getMonth() + 1;
+        day = dt.getDate();
+        hour = dt.getHours();
+        minute = dt.getMinutes();
       }
-      if (enabled) {
-        for (let i = 0; i < items.length; i++) {
-          const item = items[i];
-          if (item.year <= 0 || item.month <= 0 || item.day <= 0) {
-            continue;
-          }
-          const req: reminderAgentManager.ReminderRequestCalendar = {
-            reminderType: reminderAgentManager.ReminderType.REMINDER_TYPE_CALENDAR,
-            dateTime: {
-              year: item.year,
-              month: item.month,
-              day: item.day,
-              hour: item.hour,
-              minute: item.minute,
-            },
-            title: item.title,
-            content: item.body,
-            slotType: notificationManager.SlotType.SOCIAL_COMMUNICATION,
-            wantAgent: {
-              pkgName: 'com.superxd.superxd',
-              abilityName: 'EntryAbility',
-            },
-          };
-          try {
-            const reminderId = await reminderAgentManager.publishReminder(req);
-            newIds.push(reminderId);
-          } catch (err) {
-            const be = err as BusinessError;
-            hilog.warn(0x0000, TAG, 'publishReminder failed code=%{public}d', be.code ?? -1);
-            if (be.code === 1700001 || be.code === 1700002) {
-              break;
-            }
-          }
+      if (year <= 0 || month <= 0 || day <= 0) {
+        continue;
+      }
+
+      expectedCount += 1;
+      const req: reminderAgentManager.ReminderRequestCalendar = {
+        reminderType: reminderAgentManager.ReminderType.REMINDER_TYPE_CALENDAR,
+        dateTime: {
+          year: year,
+          month: month,
+          day: day,
+          hour: hour,
+          minute: minute,
+        },
+        title: item.title,
+        content: item.body,
+        slotType: notificationManager.SlotType.SOCIAL_COMMUNICATION,
+        wantAgent: {
+          pkgName: 'com.superxd.superxd',
+          abilityName: 'EntryAbility',
+          parameters: {
+            route: '/today',
+          },
+        },
+      };
+      try {
+        const reminderId = await reminderAgentManager.publishReminder(req);
+        newIds.push(reminderId);
+      } catch (err) {
+        const be = err as BusinessError;
+        failedCount += 1;
+        lastErrorCode = be.code ?? -1;
+        hilog.warn(0x0000, TAG, 'publishReminder failed code=%{public}d', lastErrorCode);
+        if (be.code === 1700001 || be.code === 1700002) {
+          break;
         }
       }
+    }
+
+    if (failedCount > 0 || newIds.length < expectedCount) {
+      // Keep any partially published IDs so the next reconcile cancels them cleanly,
+      // but clear the signature so the next call does not skip retrying.
+      this.saveState(newIds, '');
+      result.error(
+        'REMINDER_PUBLISH_INCOMPLETE',
+        `课前提醒未完整排定（已排 ${newIds.length}/${expectedCount}，错误码 ${lastErrorCode}）`,
+        null,
+      );
+      return;
     }
 
     this.saveState(newIds, signature);

@@ -15,6 +15,7 @@ import { SuperXdLocationPlugin } from '../plugins/SuperXdLocationPlugin';
 import { SuperXdNativeUiPlugin } from '../plugins/SuperXdNativeUiPlugin';
 import { SuperXdReminderPlugin } from '../plugins/SuperXdReminderPlugin';
 import { SuperXdScanKitPlugin } from '../plugins/SuperXdScanKitPlugin';
+import { SuperXdSecureStoragePlugin } from '../plugins/SuperXdSecureStoragePlugin';
 import { SuperXdSensitiveClipboardPlugin } from '../plugins/SuperXdSensitiveClipboardPlugin';
 import { SuperXdSharePlugin } from '../plugins/SuperXdSharePlugin';
 import { SuperXdShortcutsPlugin } from '../plugins/SuperXdShortcutsPlugin';
@@ -44,6 +45,8 @@ export default class EntryAbility extends FlutterAbility {
     GeneratedPluginRegistrant.registerWith(flutterEngine);
     const plugins = flutterEngine.getPlugins();
     if (plugins !== null) {
+      // Override upstream flutter_secure_storage_ohos with per-namespace HUKS vault isolation.
+      plugins.add(new SuperXdSecureStoragePlugin());
       this.nativeUiPlugin = new SuperXdNativeUiPlugin();
       plugins.add(this.nativeUiPlugin);
       plugins.add(new SuperXdDiagnosticsPlugin());

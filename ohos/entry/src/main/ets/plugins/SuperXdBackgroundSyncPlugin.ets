@@ -17,11 +17,64 @@ const MIN_REPEAT_CYCLE_MINUTES = 20;
 
 /**
  * HarmonyOS BackgroundTasksKit WorkScheduler bridge (`superxd/background_sync`):
- * Schedules and cancels persistent deferred background tasks backed by
- * `SuperXdSyncWorkAbility` (`WorkSchedulerExtensionAbility`).
+ * - Schedules and cancels persistent deferred tasks backed by `SuperXdSyncWorkAbility`.
+ * - Tracks the active foreground `FlutterEngine` channel so when `WorkScheduler`
+ *   fires while the app process is already alive, sync runs on the single
+ *   foreground `AutoSync` owner without opening a competing SQLite connection.
  */
 export class SuperXdBackgroundSyncPlugin implements FlutterPlugin, MethodCallHandler {
+  private static activeForegroundChannel: MethodChannel | null = null;
   private channel: MethodChannel | null = null;
+
+  static hasActiveForegroundEngine(): boolean {
+    return SuperXdBackgroundSyncPlugin.activeForegroundChannel !== null;
+  }
+
+  static runForegroundSync(deadlineMs: number): Promise<boolean> {
+    const ch = SuperXdBackgroundSyncPlugin.activeForegroundChannel;
+    if (ch === null) {
+      return Promise.resolve(false);
+    }
+    const timeoutMs = Math.max(5000, deadlineMs - Date.now() + 5000);
+    return new Promise<boolean>((resolve: (value: boolean) => void) => {
+      let settled = false;
+      const done = (ok: boolean): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => {
+        hilog.warn(0x0000, TAG, 'foreground sync handoff timed out');
+        done(false);
+      }, timeoutMs);
+
+      const args = new Map<string, Object>();
+      args.set('deadlineMs', deadlineMs);
+      const callback: MethodResult = {
+        success: (res: Object): void => {
+          hilog.info(0x0000, TAG, 'foreground sync handoff completed ok=%{public}s', String(res));
+          done(res === true);
+        },
+        error: (code: string, message: string, _details: Object): void => {
+          hilog.warn(0x0000, TAG, 'foreground sync handoff error code=%{public}s msg=%{public}s', code, message);
+          done(false);
+        },
+        notImplemented: (): void => {
+          hilog.warn(0x0000, TAG, 'foreground sync handoff not implemented');
+          done(false);
+        },
+      };
+      try {
+        ch.invokeMethod('runSync', args, callback);
+      } catch (err) {
+        hilog.warn(0x0000, TAG, 'foreground sync invoke threw: %{public}s', JSON.stringify(err));
+        done(false);
+      }
+    });
+  }
 
   getUniqueClassName(): string {
     return TAG;
@@ -30,9 +83,13 @@ export class SuperXdBackgroundSyncPlugin implements FlutterPlugin, MethodCallHan
   onAttachedToEngine(binding: FlutterPluginBinding): void {
     this.channel = new MethodChannel(binding.getBinaryMessenger(), CHANNEL_NAME);
     this.channel.setMethodCallHandler(this);
+    SuperXdBackgroundSyncPlugin.activeForegroundChannel = this.channel;
   }
 
   onDetachedFromEngine(_binding: FlutterPluginBinding): void {
+    if (SuperXdBackgroundSyncPlugin.activeForegroundChannel === this.channel) {
+      SuperXdBackgroundSyncPlugin.activeForegroundChannel = null;
+    }
     this.channel?.setMethodCallHandler(null);
     this.channel = null;
   }

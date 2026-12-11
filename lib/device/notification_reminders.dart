@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:timezone/timezone.dart' as tz;
@@ -89,27 +90,48 @@ class NotificationReminders implements CourseReminderPort {
   @override
   Future<void> requestLive() => _live.invokeMethod<void>('openSettings');
 
+  // HarmonyOS reminderAgentManager.ReminderRequestCalendar.dateTime 使用设备本地时区：
+  // 必须将绝对触发时刻（fireAt UTC）转换为设备本地时间（toLocal()）并同步传绝对时间戳 fireAtMs，
+  // 签名一并纳入设备本地时区偏移，确保切换时区后自动重排。
+  @visibleForTesting
+  static List<Map<String, Object>> buildOhosReminderItems(
+    List<PlannedReminder> reminders, {
+    DateTime? now,
+    int limit = 28,
+    DateTime Function(DateTime utc)? toDeviceLocal,
+  }) {
+    final reference = (now ?? DateTime.now()).toUtc();
+    final convert = toDeviceLocal ?? (DateTime dt) => dt.toLocal();
+    final desired = reminders.where((reminder) => reminder.fireAt.toUtc().isAfter(reference)).take(limit);
+    return [
+      for (final reminder in desired)
+        () {
+          final local = convert(reminder.fireAt.toUtc());
+          return <String, Object>{
+            'title': reminder.title,
+            'body': reminder.body,
+            'fireAtMs': reminder.fireAt.toUtc().millisecondsSinceEpoch,
+            'year': local.year,
+            'month': local.month,
+            'day': local.day,
+            'hour': local.hour,
+            'minute': local.minute,
+          };
+        }(),
+    ];
+  }
+
+  @visibleForTesting
+  static String buildOhosReminderSignature(List<Map<String, Object>> items, {Duration? localOffset}) => jsonEncode({
+    'tzOffsetMin': (localOffset ?? DateTime.now().timeZoneOffset).inMinutes,
+    'items': items,
+  });
+
   @override
   Future<void> replace(List<PlannedReminder> reminders, {required bool exact, required bool live}) async {
     if (campusIsOhos) {
-      final now = DateTime.now();
-      final desired = reminders.where((reminder) => reminder.fireAt.isAfter(now)).take(28).toList();
-      final encoded = [
-        for (final reminder in desired)
-          () {
-            final local = campusInstant(reminder.fireAt);
-            return <String, Object>{
-              'title': reminder.title,
-              'body': reminder.body,
-              'year': local.year,
-              'month': local.month,
-              'day': local.day,
-              'hour': local.hour,
-              'minute': local.minute,
-            };
-          }(),
-      ];
-      final signature = jsonEncode(encoded);
+      final encoded = buildOhosReminderItems(reminders);
+      final signature = buildOhosReminderSignature(encoded);
       await _ohosReminder.invokeMethod<void>('replace', {'items': encoded, 'signature': signature});
       try {
         await _live.invokeMethod<void>('replace', {
