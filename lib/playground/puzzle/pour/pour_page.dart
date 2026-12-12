@@ -19,7 +19,8 @@ import 'package:superxd/theme/campus_transitions.dart';
 // 点「放球」后按固定步长逐帧推进同一份物理模拟，全部球进杯停稳就解开，没进提示再试一次，可以撤销上一笔或整个重画。
 // 墨水条上标着 3 星与 2 星的位置（用墨越省星越多，pourStars），用过了那颗就暗下去；进杯后棋盘上方亮出这一局的星，结果弹层也写几星。
 class PourPage extends StatefulWidget {
-  const PourPage({super.key, required this.game, required this.store, this.seeds});
+  const PourPage({super.key, required this.game, required this.store, this.seeds, this.first});
+  final PlayFirst? first;
   final PlaygroundGame game;
   final PlaygroundStore store;
   // 测试用：固定出题种子。
@@ -30,7 +31,7 @@ class PourPage extends StatefulWidget {
 }
 
 class _PourPageState extends State<PourPage> with TickerProviderStateMixin, WidgetsBindingObserver {
-  late final _session = PlaySession<PourPuzzle, List<List<int>>>(game: widget.game, rules: const PourRules(), store: widget.store, seeds: widget.seeds);
+  late final _session = PlaySession<PourPuzzle, List<List<int>>>(game: widget.game, rules: const PourRules(), store: widget.store, seeds: widget.seeds, first: widget.first);
   // 画好的线（每笔一串点，单位坐标）与正在画的这一笔；这一笔被墨水或球挡住后不再加点，松手才算画完。
   final _strokes = <List<int>>[];
   List<int>? _drawing;

@@ -51,8 +51,8 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
   StreamSubscription<void>? _unlockChanges;
   final _recentVersion = ValueNotifier<int>(0);
   final _bestVersion = ValueNotifier<int>(0);
-  late int _seenRecentRevision = widget.store.recentRevision;
-  late int _seenBestRevision = widget.store.bestRevision;
+  late int _seenRecentRevision;
+  late int _seenBestRevision;
   Animation<double>? _covering;
   var _recentDirty = false;
   var _bestDirty = false;
@@ -61,7 +61,7 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
   @override
   void initState() {
     super.initState();
-    widget.store.addListener(_onStoreChanged);
+    _watchStore();
     _unlockChanges = widget.unlocks?.changes.listen((_) {
       if (!mounted) return;
       if (_isCovered) {
@@ -73,6 +73,12 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
   }
 
   bool get _isCovered => !(_covering?.isDismissed ?? true);
+
+  void _watchStore() {
+    _seenRecentRevision = widget.store.recentRevision;
+    _seenBestRevision = widget.store.bestRevision;
+    widget.store.addListener(_onStoreChanged);
+  }
 
   void _attachCovering(Animation<double>? covering) {
     if (identical(covering, _covering)) return;
@@ -91,9 +97,7 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.store != widget.store) {
       oldWidget.store.removeListener(_onStoreChanged);
-      widget.store.addListener(_onStoreChanged);
-      _seenRecentRevision = widget.store.recentRevision;
-      _seenBestRevision = widget.store.bestRevision;
+      _watchStore();
     }
   }
 
@@ -104,9 +108,8 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
     if (!recentChanged && !bestChanged) return;
     _seenRecentRevision = widget.store.recentRevision;
     _seenBestRevision = widget.store.bestRevision;
-    // 子游戏页覆盖或正在滑回途中延后刷新货架（避免返回第 0 帧触发布局重算与全列表重绘，
-    // 复刻今天页/侧栏的退场静默策略）；待返回转场落定后再按实际变化局部更新「最近玩过」或最佳纪录。
-    if (_isCovered) {
+    // 转场途中不挪动列表。对局已完全盖住首页时局部更新，避免返回末帧同时重排和卸载棋盘。
+    if (_covering?.isAnimating ?? false) {
       if (recentChanged) _recentDirty = true;
       if (bestChanged) _bestDirty = true;
       return;
@@ -116,8 +119,8 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
   }
 
   void _onCoveringStatus(AnimationStatus status) {
-    if (!status.isDismissed || !mounted) return;
-    if (_unlockDirty) {
+    if (status.isAnimating || !mounted) return;
+    if (_unlockDirty && status.isDismissed) {
       _unlockDirty = false;
       _recentDirty = false;
       _bestDirty = false;
@@ -351,7 +354,7 @@ class _GameCard extends StatelessWidget {
 // 对局页的外壳：等本机记录读好再建对局页（对局页按记录取上次的档），打开时记进最近玩过。
 // [人工决策-2026-11-15 19:18:31] 用户选「外壳读本机记录时顺便在后台把第一道题出好」（推荐）：专家档出一道题几十到上百毫秒，
 // 以前在建对局页的那一帧里出，第一次打开会卡一下；现在读好记录就在另一个 isolate 里出第一道题，出好了交给对局页，界面不变。
-// 只给能进挑战的游戏备（规则是纯 Dart，见 challenge_rules.dart 的 challengeRules）：画线入杯的 forge2d 不是线程安全的、舒尔特出题瞬间完成，都由对局页当场出。
+// 只有纯 Dart 规则走 isolate。画线入杯的 forge2d 不是线程安全的，在当前线程分帧准备；舒尔特出题瞬间完成，由对局页当场出。
 // 后台最多等 firstPatience，isolate 起不来或慢得反常时不让人干等，照旧由对局页当场出。
 class PlaygroundGameHost extends StatefulWidget {
   const PlaygroundGameHost({super.key, required this.game, required this.store});
@@ -419,14 +422,32 @@ class _PlaygroundGameHostState extends State<PlaygroundGameHost> {
 
   Future<PlayFirst?> _prepare() async {
     await widget.store.ready;
+    if (!mounted) return null;
+    final steps = widget.game.drawSteps;
     final rules = challengeRules[widget.game.id];
-    if (rules == null) return null;
+    if (steps == null && rules == null) return null;
     final tier = widget.store.tierOf(widget.game.id), seed = math.Random().nextInt(1 << 32);
+    if (steps != null) {
+      final frame = WidgetsBinding.instance;
+      final route = peekCampusModalRoute(context);
+      await frame.endOfFrame;
+      if (!mounted || route?.isActive == false) return null;
+      final budget = Stopwatch()..start();
+      for (final result in steps(seed, tier)) {
+        if (result != null) return (seed: seed, tier: tier, draw: result);
+        if (budget.elapsedMicroseconds >= 1400) {
+          await frame.endOfFrame;
+          if (!mounted || route?.isActive == false) return null;
+          budget.reset();
+        }
+      }
+      return null;
+    }
     final first = Completer<PlayFirst?>();
     _patience = Timer(PlaygroundGameHost.firstPatience, () {
       if (!first.isCompleted) first.complete(null);
     });
-    unawaited(playGenerateApart(rules, seed, tier).then((draw) {
+    unawaited(playGenerateApart(rules!, seed, tier).then((draw) {
       if (!first.isCompleted) first.complete((seed: seed, tier: tier, draw: draw));
     }, onError: (Object error, StackTrace stack) {
       campusLog('[Playground] action=first_draw errorType=${error.runtimeType}\n$stack');

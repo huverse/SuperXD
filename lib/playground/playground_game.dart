@@ -45,6 +45,7 @@ class PlaygroundGame {
     required this.icon,
     required this.group,
     required this.builder,
+    this.drawSteps,
     this.challengeable = true,
     this.timeInTenths = false,
     this.clock = PlayClock.sight,
@@ -60,8 +61,10 @@ class PlaygroundGame {
   final bool timeInTenths;
   final PlayClock clock;
   final bool penalties;
+  // 有原生线程约束的题目在同一 isolate 分帧准备，null 表示可安全暂停。
+  final Iterable<PuzzleDraw<Object?, Object?>?> Function(int seed, PuzzleTier tier)? drawSteps;
   // 对局页：拿到自己的登记项（名字、玩法说明）与本机记录；挑战里的一关另给 challenge（题面是服务器给的，不出题、不记本机成绩）；
-  // 自由模式从外壳进来时另给 first（外壳在后台出好的第一道题，画线入杯与舒尔特不备、为空）。
+  // 自由模式从外壳进来时另给 first（外壳备好的第一道题，舒尔特当场出）。
   final Widget Function(BuildContext context, PlaygroundGame game, PlaygroundStore store, PlayChallenge? challenge, PlayFirst? first) builder;
 }
 
