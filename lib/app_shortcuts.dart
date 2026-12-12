@@ -12,9 +12,14 @@ import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 
+// 顶层路由快捷入口 ID（小艺意图 ViewTodaySchedule、桌面课程卡片与同步结果通知直达）：
+const todayShortcutId = 'nav.today';
+const syncRecordsShortcutId = 'nav.sync_records';
+
 // 快捷入口的接线（人工决策见 toolbox/express/express_page.dart 的 _openIdentity）：百宝箱注册表里登记的入口（ToolboxShortcut）
 // 画好图标交给系统（长按应用图标的菜单、添加到桌面）；点了入口要去的页面先记在 pending，由账号应用等会话恢复好再推入（openShortcut）。
 // 入口 id 是「工具 id.入口 id」，页面是 /toolbox/工具 id/入口 id；子模块的入口同理（life.zhuli.scan，/toolbox/life/zhuli/scan）。
+// 顶层导航入口（nav.today / nav.sync_records）也走同一套冷热启动分发，热启动切回首页并清掉上方叠着的二级页。
 class AppShortcuts {
   AppShortcuts({required this.port, required this.tools, required this.pixelRatio, this.cacheDirectory, this.renderIcons = true});
   final AppShortcutPort port;
@@ -37,7 +42,11 @@ class AppShortcuts {
 
   // 点了入口：记下要去的页面。认不出的 id（以后删掉了的入口还留在桌面上）照常打开应用。
   void open(String id) {
-    final location = _entries.where((entry) => entry.id == id).firstOrNull?.location;
+    final location = switch (id) {
+      todayShortcutId || '/today' => '/today',
+      syncRecordsShortcutId || '/academic/records' => '/academic/records',
+      _ => _entries.where((entry) => entry.id == id).firstOrNull?.location,
+    };
     if (location == null) {
       campusLog('[Shortcuts] action=launch errorType=unknown_shortcut');
       return;
@@ -118,9 +127,19 @@ Future<Uint8List> shortcutIcon(IconData icon, double pixelRatio) async {
 // 不先退回首页、等它退完再推（两段转场，11-23 全应用切换走查；go 的门禁是同步的，同一帧里接着 push 就推在首页上）。
 void openShortcut(GoRouter router, ValueNotifier<String?> pending, {required String home}) {
   final location = pending.value;
-  final path = router.routerDelegate.currentConfiguration.uri.path;
+  final config = router.routerDelegate.currentConfiguration;
+  final path = config.isEmpty ? '' : config.last.matchedLocation;
   if (location == null || path == '/boot' || path.isEmpty) return;
   pending.value = null;
-  if (path != home) router.go(home);
+  // 先清掉命令式推在根导航器上的二级页/弹窗（路由配置看不到它们），再切回目标路由。
+  router.routerDelegate.navigatorKey.currentState?.popUntil((route) => route.settings is Page);
+  // 注意：router.push(...) 在 go_router 中产生 ImperativeRouteMatch，currentConfiguration.uri.path
+  // 仍停留在底层首页，因此必须按 last.matchedLocation / matches.length 判断并调 router.go(home) 清栈。
+  final needsReset = path != home || config.matches.length > 1;
+  if (location == '/today' || location == home) {
+    if (needsReset) router.go(home);
+    return;
+  }
+  if (needsReset) router.go(home);
   router.push(location);
 }

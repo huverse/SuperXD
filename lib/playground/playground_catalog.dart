@@ -12,6 +12,7 @@ import 'package:superxd/playground/puzzle/loop/loop_page.dart';
 import 'package:superxd/playground/puzzle/logicgrid/logicgrid_page.dart';
 import 'package:superxd/playground/puzzle/nonogram/nonogram_page.dart';
 import 'package:superxd/playground/puzzle/pour/pour_page.dart';
+import 'package:superxd/playground/puzzle/pour/pour_rules.dart';
 import 'package:superxd/playground/puzzle/queens/queens_page.dart';
 import 'package:superxd/playground/puzzle/river/river_page.dart';
 import 'package:superxd/playground/puzzle/twentyfour/twentyfour_page.dart';
@@ -206,6 +207,7 @@ final playgroundCatalog = <PlaygroundGame>[
     icon: CampusIcons.pour,
     group: physicsGroup,
     challengeable: false,
-    builder: (context, game, store, _, _) => PourPage(game: game, store: store),
+    drawSteps: (seed, tier) => const PourRules().generateSteps(seed, tier),
+    builder: (context, game, store, _, first) => PourPage(game: game, store: store, first: first),
   ),
 ];

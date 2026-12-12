@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/services.dart';
 
+import 'package:superxd/domain/campus_platform.dart';
+
 // 诊断日志用到的系统能力，由组合根交给 local/diagnostic_log.dart 与 app_diagnostics.dart：
 // 读系统版本与机型，写进日志包的运行环境（readDeviceModel 另给扫码登录用）；打好的日志包经原生一次性导出（ToolboxFileExporter.kt，与百宝箱共用，只认缓存目录里的文件）存进 Download/SuperXD；
 // 读系统记下的上次进程退出原因（ProcessExitReasons.kt）。
@@ -29,18 +31,49 @@ Future<List<ProcessExit>> readExitReasons(int since) async {
   ];
 }
 
+String? _ohosField(Map<String, dynamic> data, List<String> keys) {
+  for (final key in keys) {
+    final value = data[key];
+    if (value == null) continue;
+    final text = '$value'.trim();
+    if (text.isNotEmpty) return text;
+  }
+  return null;
+}
+
+Map<String, String> formatOhosEnvironment(Map<String, dynamic> data) {
+  final os = _ohosField(data, const ['osFullName', 'distributionOSName', 'displayVersion']) ?? 'HarmonyOS';
+  final sdk = _ohosField(data, const ['sdkApiVersion']);
+  final brand = _ohosField(data, const ['brand', 'manufacture']) ?? '';
+  final model = _ohosField(data, const ['marketName', 'productModel']) ?? 'HarmonyOS';
+  final device = brand.isNotEmpty && !model.toLowerCase().startsWith(brand.toLowerCase()) ? '$brand $model' : model;
+  return {'os': os, 'sdk': ?sdk, 'device': device};
+}
+
+String formatOhosDeviceModel(Map<String, dynamic> data) {
+  final model = _ohosField(data, const ['marketName', 'productModel']);
+  final brand = _ohosField(data, const ['brand', 'manufacture']);
+  if (model != null && brand != null && !model.toLowerCase().startsWith(brand.toLowerCase())) return '$brand $model';
+  return model ?? brand ?? 'HarmonyOS';
+}
+
 Future<Map<String, String>> readDeviceEnvironment() async {
-  if (Platform.isIOS) {
+  if (campusIsIos) {
     final info = await DeviceInfoPlugin().iosInfo;
     return {'os': '${info.systemName} ${info.systemVersion}', 'device': 'Apple ${info.utsname.machine}'};
+  }
+  if (campusIsOhos) {
+    final info = await DeviceInfoPlugin().deviceInfo;
+    return formatOhosEnvironment(info.data);
   }
   final info = await DeviceInfoPlugin().androidInfo;
   return {'os': 'Android ${info.version.release}', 'sdk': '${info.version.sdkInt}', 'device': '${info.manufacturer} ${info.model}'};
 }
 
-// 给人看的机型（扫码登录出示二维码时带上，批准方核对是哪台手机，人工决策见 domain/app_account.dart 的 19:18:31 那条）：安卓厂商加型号，iOS 机型名（如 iPhone 14 Pro Max）。
+// 给人看的机型（扫码登录出示二维码时带上，批准方核对是哪台手机，人工决策见 domain/app_account.dart 的 19:18:31 那条）：安卓厂商加型号，iOS 机型名（如 iPhone 14 Pro Max），鸿蒙品牌加机型。
 Future<String> readDeviceModel() async {
-  if (Platform.isIOS) return (await DeviceInfoPlugin().iosInfo).modelName;
+  if (campusIsIos) return (await DeviceInfoPlugin().iosInfo).modelName;
+  if (campusIsOhos) return formatOhosDeviceModel((await DeviceInfoPlugin().deviceInfo).data);
   final info = await DeviceInfoPlugin().androidInfo;
   return '${info.manufacturer} ${info.model}';
 }

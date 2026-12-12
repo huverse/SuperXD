@@ -1,5 +1,6 @@
 import 'package:sqflite/sqflite.dart';
 
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/toolbox/toolbox_store.dart';
 
 // 短视频自己的本机库 short_video.db：偏好（解析来源、参与自动解析的来源、历史开关）与解析历史。
@@ -30,7 +31,7 @@ class ShortVideoStore {
         path,
         options: OpenDatabaseOptions(version: 1, rollbackActiveTransactionOnOpen: true,
         onConfigure: (database) async {
-          if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
+          if (!campusIsOhos && path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
             await database.rawQuery('PRAGMA journal_mode = WAL');
             await database.execute('PRAGMA synchronous = NORMAL');
           }

@@ -602,10 +602,12 @@ class _CampusScrollFadeState extends State<CampusScrollFade> {
   @override
   Widget build(BuildContext context) {
     final fog = CampusFogBackdrop.maybeOf(context);
+    // 用 ModalRoute.opaqueOf（按 opaque 切面订阅，PageRoute 恒 true、PopupRoute 恒 false，路由生命周期内不变）
+    // 取代 ModalRoute.of，避免下层页面上所有 CampusScrollFade 在二级页推入/返回首帧被 isCurrent 变更误触发重建。
     final useFogVeil = fog != null &&
         fog.active &&
         GlassPanelScope.maybeOf(context) == null &&
-        ModalRoute.of(context) is! PopupRoute;
+        (ModalRoute.opaqueOf(context) ?? true);
     final slideRepaint = useFogVeil ? CampusSlideMotion.maybeOf(context) : null;
     return NotificationListener<ScrollMetricsNotification>(
       onNotification: (notification) => _scrolled(notification.context, notification.metrics),

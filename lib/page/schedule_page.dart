@@ -16,6 +16,8 @@ import 'package:superxd/social/social_service.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/campus_segmented.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
@@ -115,6 +117,7 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
   bool _loading = true;
   bool _refreshingCurrent = false;
   bool _knownSchedule = false;
+  String? _revisionId;
   Widget? _outgoingDay;
   late final _dayTransition = AnimationController(vsync: CampusFirstFrameVsync(this), duration: const Duration(milliseconds: 250), value: 1);
   late final _dayCurve = CurvedAnimation(parent: _dayTransition, curve: Curves.easeInOutCubic);
@@ -164,6 +167,7 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
     _term = term;
     _courses = schedule.courses;
     _knownSchedule = schedule.revisionId != null;
+    _revisionId = schedule.revisionId;
     _start = schedule.termStartDate;
     _bells = bells.periods;
     final saved = widget.memory?.selection;
@@ -214,11 +218,13 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
       final bells = await widget.gateway.readBells(term);
       if (!mounted || request != _request) return;
       if (!full.ok || full.data == null) { setState(() => _loading = false); await _notice(full.error?.message ?? '课表读取失败'); return; }
+      final nextBells = bells.data?.periods ?? const <BellPeriod>[];
       final sameData = hadHydrated &&
           _knownSchedule == (full.data!.revisionId != null) &&
+          _revisionId == full.data!.revisionId &&
           _start == full.data!.termStartDate &&
-          identical(_courses, full.data!.courses) &&
-          identical(_bells, bells.data?.periods);
+          _sameCourses(_courses, full.data!.courses) &&
+          _sameBells(_bells, nextBells);
       if (sameData) {
         if (_selection.showRail && _selection.month == null) {
           setState(() => _selection = _drilled(_selection));
@@ -230,8 +236,9 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
       _term = term;
       _courses = full.data!.courses;
       _knownSchedule = full.data!.revisionId != null;
+      _revisionId = full.data!.revisionId;
       _start = full.data!.termStartDate;
-      _bells = bells.data?.periods ?? [];
+      _bells = nextBells;
       if (restored != null) {
         _selection = restored.copy(year: restored.year.isEmpty ? term.xn : restored.year, date: date ?? restored.date, clearDetail: true);
         _rebuildCalendar();
@@ -412,6 +419,8 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
     final action = await showCampusMenu<String>(anchor, items: [
       if (_term != null) const CampusMenuItem(value: 'start', label: '开学日', icon: CampusIcons.termStart),
       if (widget.reminders != null) const CampusMenuItem(value: 'reminder', label: '课前提醒', icon: CampusIcons.reminder),
+      if (campusOhos && campusOhosApiVersion >= 18)
+        const CampusMenuItem(value: 'widget', label: '添加课表桌面卡片', icon: CampusIcons.today),
       if (_term != null) const CampusMenuItem(value: 'export', label: '导出到日历', icon: CampusIcons.exportCalendar),
       if (_term != null && widget.social != null) const CampusMenuItem(value: 'share', label: '分享给好友', icon: CampusIcons.share),
     ]);
@@ -421,6 +430,9 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
         await _editStart();
       case 'reminder':
         await showReminderSettings(context, gateway: widget.gateway, reminders: widget.reminders!);
+      case 'widget':
+        final opened = await CampusOhosWidget.openFormManager();
+        if (!opened && mounted) showCampusToast(context, '请长按桌面图标添加今日课表卡片');
       case 'export' when !_knownSchedule:
         await _offerSync('这个学期还没有同步', year: _term?.xn);
       case 'export':
@@ -549,7 +561,7 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
     return LayoutBuilder(key: const ValueKey('calendar-body'), builder: (context, constraints) {
       // 左侧栏多宽、放不放得下见 semesterRailWidth 与 semesterRailFits（两条 [人工决策] 在那里）；用横条还是左侧栏只看屏宽与字号。
       final railWidth = semesterRailWidth(context, constraints.maxWidth);
-      final strip = !semesterRailFits(context, constraints.maxWidth);
+      final strip = !courseCardColumnsFit(context, constraints.maxWidth - 32 - railWidth - 12);
       final cards = CampusScrollFade(child: Stack(children: [
           FadeTransition(opacity: _dayCurve, child: PageView.builder(
           key: ValueKey('days-${_term!.key}-$_start'), controller: _pager,
@@ -870,4 +882,52 @@ class _RailSlotState extends State<_RailSlot> with SingleTickerProviderStateMixi
     child: _mountedChild ? widget.childBuilder() : null,
     builder: (context, child) => widget.builder(context, _curve.value, child),
   );
+}
+
+bool _sameBells(List<BellPeriod> a, List<BellPeriod> b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    final left = a[i], right = b[i];
+    if (left.period != right.period ||
+        left.dayPart != right.dayPart ||
+        left.dayPartCode != right.dayPartCode ||
+        left.start != right.start ||
+        left.end != right.end) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool _sameCourses(List<CourseRecord> a, List<CourseRecord> b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    final left = a[i], right = b[i];
+    if (left.courseCode != right.courseCode ||
+        left.sectionId != right.sectionId ||
+        left.courseName != right.courseName ||
+        left.teacherName != right.teacherName ||
+        left.credit != right.credit ||
+        left.localId != right.localId ||
+        left.meetings.length != right.meetings.length) {
+      return false;
+    }
+    for (var j = 0; j < left.meetings.length; j++) {
+      final lm = left.meetings[j], rm = right.meetings[j];
+      if (lm.weekday != rm.weekday ||
+          lm.periodStart != rm.periodStart ||
+          lm.periodEnd != rm.periodEnd ||
+          lm.place != rm.place ||
+          lm.parity != rm.parity ||
+          lm.weeks.length != rm.weeks.length) {
+        return false;
+      }
+      for (var k = 0; k < lm.weeks.length; k++) {
+        if (lm.weeks[k] != rm.weeks[k]) return false;
+      }
+    }
+  }
+  return true;
 }

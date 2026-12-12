@@ -36,9 +36,15 @@ class ShellPage extends StatelessWidget {
   final Widget? drawer;
   // iOS 26 起用系统底栏，更早的 iOS 与安卓用自绘的悬浮玻璃底栏（[人工决策] 见 theme/native_glass.dart 的 campusSystemTabBar）。
   @override
-  Widget build(BuildContext context) => campusSystemTabBar
-      ? ValueListenableBuilder(valueListenable: _nativeBarHeight, builder: (context, height, _) => _layout(context, nativeHeight: height ?? 49 + MediaQuery.paddingOf(context).bottom))
-      : _layout(context);
+  Widget build(BuildContext context) {
+    if (!campusOhos && !campusSystemTabBar) return _layout(context);
+    return ListenableBuilder(
+      listenable: campusOhos ? Listenable.merge([campusOhosApiChanges, _nativeBarHeight]) : _nativeBarHeight,
+      builder: (context, _) => _layout(context, nativeHeight: campusSystemTabBar
+          ? (_nativeBarHeight.value ?? 49 + MediaQuery.paddingOf(context).bottom)
+          : null),
+    );
+  }
 
   Widget _layout(BuildContext context, {double? nativeHeight}) {
     final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
@@ -133,8 +139,8 @@ class ShellPage extends StatelessWidget {
                                       navigationShell.goBranch(index);
                                     }
                                   },
-                                  // iOS 16–18 用的也是这条自绘底栏，照旧保留 iOS 的再点当前项；安卓不变。
-                                  onReselected: campusIos ? _reselect : null,
+                                  // iOS 16–18 与鸿蒙 API 17–22 用的也是这条自绘底栏，保留再点当前项回首页或滚回顶部；安卓不变。
+                                  onReselected: campusIos || campusOhos ? _reselect : null,
                                 ),
                               ),
                             ),
@@ -991,13 +997,13 @@ class _DragNavigationBarState extends State<DragNavigationBar>
                                                   ),
                                               ]),
                                                 const SizedBox(height: CampusGap.hairline),
-                                                Text(
+                                                ExcludeSemantics(child: Text(
                                                   labels[index],
                                                   style: DragNavigationBar.labelStyle.copyWith(
                                                     color: active == index ? activeColor : inactiveColor,
                                                     fontWeight: active == index ? FontWeight.w600 : FontWeight.w400,
                                                   ),
-                                                ),
+                                                )),
                                               ],
                                             ),
                                           ),

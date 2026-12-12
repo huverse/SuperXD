@@ -45,6 +45,7 @@ import 'package:superxd/domain/app_account.dart';
 import 'package:superxd/domain/app_shortcut.dart';
 import 'package:superxd/domain/challenge.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/painting.dart';
@@ -164,7 +165,7 @@ Future<EduSchools> openEduSchools(
   final settings =
       developer ??
       await DeveloperSettings.open(
-        File(path.join(Platform.isIOS ? path.join(support.path, 'device_only') : support.path, 'developer.json')),
+        File(path.join(campusIsIos ? path.join(support.path, 'device_only') : support.path, 'developer.json')),
       );
   final lock = Lock();
   final build = appBuild ?? int.parse((await PackageInfo.fromPlatform()).buildNumber);
@@ -303,12 +304,12 @@ RelayWiring? relayWiring({required bool Function(NetworkService service) allows}
 // [人工决策-2026-10-26 22:08:25] iOS 不能在应用里安装（用户选定「检查新版后去下载页」）：按 arm64 取同一份清单，只看版本与更新说明、不要安装包，
 // 弹窗里给「去发布页下载」，由用户下载未签名包后自己重新签名安装。
 Future<AppUpdates?> appUpdates(Directory support, RelayWiring? relay, Rollouts rollouts) async {
-  final base = relay?.base, channel = appFlavor, abi = Platform.isIOS ? 'arm64-v8a' : appAbiName(Abi.current());
+  final base = relay?.base, channel = appFlavor, abi = campusSupportsInAppPackageInstall ? appAbiName(Abi.current()) : 'arm64-v8a';
   if (base == null || channel == null || abi == null) return null;
   final installed = int.tryParse((await PackageInfo.fromPlatform()).buildNumber);
   if (installed == null) return null;
   return AppUpdates(
-    feed: RelayReleaseFeed(base, channel: channel, abi: abi, packages: !Platform.isIOS),
+    feed: RelayReleaseFeed(base, channel: channel, abi: abi, packages: campusSupportsInAppPackageInstall),
     files: CacheAppPackageFiles(),
     installer: ChannelAppInstaller(),
     memory: await FileAppUpdateMemory.open(File(path.join(support.path, 'app_update.json'))),
@@ -324,7 +325,7 @@ Future<AppUpdates?> appUpdates(Directory support, RelayWiring? relay, Rollouts r
 Future<AppHealth> appHealthOf(Directory support, RelayWiring? relay) async => AppHealth(
   memory: await FileAppHealthMemory.open(File(path.join(support.path, 'health.json'))),
   channel: appFlavor ?? 'development',
-  platform: Platform.isIOS ? 'ios' : 'android',
+  platform: campusRelayPlatform,
   versionCode: int.tryParse((await PackageInfo.fromPlatform()).buildNumber) ?? 0,
   client: switch (relay) {
     final relay? => RelayAppHealthClient(relay.base),
@@ -340,7 +341,7 @@ Future<Rollouts> rolloutsOf(Directory support, RelayWiring? relay, AppAccounts? 
   return Rollouts(
   memory: await FileRolloutMemory.open(File(path.join(support.path, 'rollout.json'))),
   channel: appFlavor ?? 'development',
-  platform: Platform.isIOS ? 'ios' : 'android',
+  platform: campusRelayPlatform,
   versionCode: int.tryParse((await PackageInfo.fromPlatform()).buildNumber) ?? 0,
   targets: switch ((targets, appAccounts)) {
     (final client?, final accounts?) => (etag) async => switch (online() ? accounts.current : null) {

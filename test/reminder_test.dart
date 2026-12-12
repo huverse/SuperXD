@@ -12,6 +12,7 @@ import 'package:superxd/application/campus_reminders.dart';
 import 'package:superxd/device/notification_reminders.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_gateway.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/course_occurrence.dart';
 import 'package:superxd/domain/course_reminder.dart';
 import 'package:superxd/domain/schedule_store.dart';
@@ -410,5 +411,74 @@ void main() {
     await NotificationReminders().replace(planReminders([occurrence], leadMinutes: 10, now: DateTime.utc(2026, 9, 13)), exact: true, live: true);
     final scheduled = plugin.singleWhere((call) => call.method == 'zonedSchedule').arguments as Map;
     expect((scheduled['platformSpecifics'] as Map)['interruptionLevel'], InterruptionLevel.timeSensitive.index);
+  });
+
+  test('HarmonyOS 课前提醒：按设备本地时区换算触发时刻（含绝对毫秒与时区签名），发布失败不缓存可重试；实况窗支持定时切换与倒计时', () async {
+    ensureCampusClock();
+    final course = _courses.first;
+    // 北京时间 2099-09-07 09:00 上课（UTC 01:00），提前 0 分钟在 UTC 01:00 触发。
+    final occurrence = CourseOccurrence(
+      date: '2099-09-07',
+      start: DateTime.utc(2099, 9, 7, 1, 0),
+      end: DateTime.utc(2099, 9, 7, 2, 40),
+      course: course,
+      meeting: course.meetings.first,
+    );
+    final planned = planReminders([occurrence], leadMinutes: 0, now: DateTime.utc(2026, 9, 13));
+
+    // 设备处于 UTC（偏移 0）时，必须换算为 01:00 而非校园时间 09:00。
+    final utcItems = NotificationReminders.buildOhosReminderItems(
+      planned,
+      now: DateTime.utc(2026, 9, 13),
+      toDeviceLocal: (utc) => utc,
+    );
+    expect(utcItems, hasLength(1));
+    expect(utcItems.single['fireAtMs'], DateTime.utc(2099, 9, 7, 1, 0).millisecondsSinceEpoch);
+    expect([utcItems.single['year'], utcItems.single['month'], utcItems.single['day'], utcItems.single['hour'], utcItems.single['minute']], [2099, 9, 7, 1, 0]);
+
+    // 设备处于东八区（偏移 +8h）时，同一绝对时刻换算为 09:00，且签名随设备时区变化而失效重排。
+    final bjItems = NotificationReminders.buildOhosReminderItems(
+      planned,
+      now: DateTime.utc(2026, 9, 13),
+      toDeviceLocal: (utc) => utc.add(const Duration(hours: 8)),
+    );
+    expect([bjItems.single['hour'], bjItems.single['minute']], [9, 0]);
+    expect(
+      NotificationReminders.buildOhosReminderSignature(utcItems, localOffset: Duration.zero),
+      isNot(NotificationReminders.buildOhosReminderSignature(bjItems, localOffset: const Duration(hours: 8))),
+    );
+
+    // 模拟原生发布失败（抛出 PlatformException）：CampusReminders 不能把失败计划缓存为已排定，下一次 reconcile 必须重试。
+    debugCampusOsOverride = CampusOs.ohos;
+    addTearDown(() => debugCampusOsOverride = null);
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const reminderChannel = MethodChannel('superxd/course_reminder'), liveChannel = MethodChannel('superxd/course_live');
+    var replaceAttempts = 0;
+    messenger.setMockMethodCallHandler(reminderChannel, (call) async {
+      if (call.method == 'capability') return {'notifications': true, 'exact': true, 'live': false, 'liveAllowed': false, 'limit': 28};
+      if (call.method == 'replace') {
+        replaceAttempts++;
+        if (replaceAttempts == 1) throw PlatformException(code: 'REMINDER_PUBLISH_INCOMPLETE', message: 'mock fail');
+      }
+      return null;
+    });
+    messenger.setMockMethodCallHandler(liveChannel, (call) async => call.method == 'capability' ? {'live': false, 'allowed': false} : null);
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(reminderChannel, null);
+      messenger.setMockMethodCallHandler(liveChannel, null);
+    });
+
+    final gateway = _Gateway()..setting = const ReminderSetting(enabled: true, leadMinutes: 10, live: false);
+    final reminders = CampusReminders(gateway: gateway, port: NotificationReminders(), clock: () => DateTime.utc(2026, 9, 13, 4));
+    await expectLater(reminders.reconcile(), throwsA(isA<PlatformException>()));
+    expect(replaceAttempts, 1);
+    await reminders.reconcile();
+    expect(replaceAttempts, 2, reason: '前一次原生发布失败未缓存签名，重试必须重新下发');
+
+    // 核对原生提醒与实况窗插件源码的关键不变量。
+    final reminderPlugin = File('ohos/entry/src/main/ets/plugins/SuperXdReminderPlugin.ets').readAsStringSync();
+    expect(reminderPlugin, allOf(contains('new Date(item.fireAtMs)'), contains('REMINDER_PUBLISH_INCOMPLETE'), contains("this.saveState(newIds, '')")));
+    final livePlugin = File('ohos/entry/src/main/ets/plugins/SuperXdLiveViewPlugin.ets').readAsStringSync();
+    expect(livePlugin, allOf(contains('scheduleNextBoundary'), contains('addForegroundListener'), contains('CAPSULE_TYPE_TIMER'), contains('isCountdown: true'), contains(r'${placeholder.timer}')));
   });
 }

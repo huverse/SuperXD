@@ -16,6 +16,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
@@ -2597,6 +2598,46 @@ void main() {
       expect(find.text('ExoPlayer 打不开这个片源'), findsOneWidget);
       expect(find.text('改用 mpv'), findsOneWidget);
       expect(logs.any((line) => line.contains('action=error') && line.contains('errorType=PlayerError') && line.contains('message=Source error')), isTrue);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 11));
+    });
+
+    testWidgets('HarmonyOS 仅允许系统播放器：不返回/不创建 mpv、隐藏内核切换且打不开时不自动回退或提示改用 mpv', (tester) async {
+      debugCampusOsOverride = CampusOs.ohos;
+      addTearDown(() => debugCampusOsOverride = null);
+      expect(cinemaSupportsMpv, isFalse);
+      expect(cinemaAvailableEngines, [CinemaEngineKind.system]);
+      expect(cinemaDefaultEngine, CinemaEngineKind.system);
+      expect(cinemaEngineOf('mpv'), CinemaEngineKind.system);
+      expect(cinemaEngineOf(null), CinemaEngineKind.system);
+
+      final created = <_FakeEngine>[];
+      debugCinemaEngineFactory = (kind) {
+        final engine = _FakeEngine(kind, failOpen: true);
+        created.add(engine);
+        return engine;
+      };
+      addTearDown(() => debugCinemaEngineFactory = null);
+
+      // 即使调用方强传 mpv，createCinemaEngine 在鸿蒙上也会收敛到系统播放器。
+      final clamped = createCinemaEngine(CinemaEngineKind.mpv);
+      expect(clamped.kind, CinemaEngineKind.system);
+      await clamped.dispose();
+      created.clear();
+
+      final (_, service) = await openCinemaForPage(tester);
+      await tester.runAsync(service.rules);
+      // 模拟历史/迁移偏好残留 mpv：进入播放页仍必须使用系统播放器，且打开失败后不回退 mpv、不出现内核菜单与「改用 mpv」。
+      await tester.runAsync(() => service.chooseEngine(CinemaEngineKind.mpv.name));
+      final title = CinemaTitle(key: 'film', name: '合成电影', year: '2026', cover: '', remarks: '')..addSource(const CinemaSourceRef(ruleId: 'alpha', source: '1', name: '合成电影', remarks: ''));
+      const roads = [CinemaRoad(name: 'mp4', episodes: [CinemaEpisode(name: '正片', url: 'https://media.example.com/1.mp4')])];
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: CinemaPlayerPage.title(service: service, title: title, source: title.sources.single, road: 0, episode: 0, roads: roads)));
+      await settleUntil(tester, () => created.isNotEmpty && find.text('系统播放器打不开这个片源').evaluate().isNotEmpty);
+      await settleUntil(tester, () => created.length > 1);
+      expect([for (final engine in created) engine.kind], [CinemaEngineKind.system]);
+      expect(find.text('播放内核'), findsNothing);
+      expect(find.text('改用 mpv'), findsNothing);
+      expect(find.text('重新载入'), findsWidgets);
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 11));
     });

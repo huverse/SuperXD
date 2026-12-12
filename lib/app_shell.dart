@@ -21,6 +21,7 @@ import 'package:superxd/device/relay_cinema_feed.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/festival.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/local/display_settings.dart';
@@ -138,8 +139,8 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     // 学习通签到按课表推断正在上的课：默认用当前教务账号本机的课表（只读本地、不联网），百宝箱不依赖教务相关的层。
     campusTimetable: () => campusTimetableToday(widget.session.gateway, signedIn: widget.session.loggedIn),
     // 工具页的「添加到桌面」：入口登记在注册表里，图标与名字由快捷入口接线统一给。
-    // iOS 没有「添加到桌面」的接口，不给入口。
-    pinShortcut: widget.services.shortcuts == null || Platform.isIOS ? null : (toolId, shortcutId) => _shortcuts!.pin(toolId, shortcutId),
+    // iOS 没有「添加到桌面」的接口，原生鸿蒙暂未接入桌面固定快捷方式，均不给入口。
+    pinShortcut: widget.services.shortcuts == null || campusIsIos || campusIsOhos ? null : (toolId, shortcutId) => _shortcuts!.pin(toolId, shortcutId),
     // 电影院的片源规则包：同一个自建中转下发、在 device 层验签（人工决策见 toolbox/cinema/cinema_service.dart 文件头）；没配中转时只用本机缓存。
     cinemaRules: switch (relayBase()) {
       final base? => RelayCinemaFeed(base).fetch,
@@ -156,7 +157,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
       tools: _toolbox.modules,
       pixelRatio: WidgetsBinding.instance.platformDispatcher.views.first.devicePixelRatio,
       cacheDirectory: widget.services.shortcutsCache,
-      renderIcons: !Platform.isIOS,
+      renderIcons: !campusIsIos && !campusIsOhos,
     ),
     null => null,
   };
@@ -1032,7 +1033,7 @@ class _AccountAppState extends State<_AccountApp> {
         child: NoteAttachmentScope(builders: _noteAttachments, child: DisplayScope(settings: _display, child: TextSizeComfort(builder: (context, comfortable) => CampusTextScale(
         textSize: _display.textSize,
         followLimit: comfortable,
-        child: AnnotatedRegion<SystemUiOverlayStyle>(value: campusSystemOverlay(CampusPalette.of(context)), child: NativeAppearanceSync(child: CampusStatusBarScroll(child: CampusGlassScope.wrap(mode: CampusGlassMode.values.byName(_display.glassMode), capped: campusGlassCapped.value, child: CampusMotion(child: CampusAtmosphere(phase: widget.backgroundPhase, wallpaper: _wallpaper(), overlays: campusOverlayDepth, resumeGrace: CampusAtmosphere.defaultResumeGrace, overlay: ValueListenableBuilder<bool>(
+        child: AnnotatedRegion<SystemUiOverlayStyle>(value: campusSystemOverlay(CampusPalette.of(context)), child: NativeAppearanceSync(themeMode: _display.themeMode, child: CampusStatusBarScroll(child: CampusGlassScope.wrap(mode: CampusGlassMode.values.byName(_display.glassMode), capped: campusGlassCapped.value, child: CampusMotion(child: CampusAtmosphere(phase: widget.backgroundPhase, wallpaper: _wallpaper(), overlays: campusOverlayDepth, resumeGrace: CampusAtmosphere.defaultResumeGrace, overlay: ValueListenableBuilder<bool>(
           valueListenable: widget.primingSurface,
           builder: (context, priming, _) => priming
               ? Positioned(

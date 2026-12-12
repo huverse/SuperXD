@@ -32,6 +32,19 @@ const campusOverlay = AnimationStyle(
   reverseCurve: Curves.easeInOutCubic,
 );
 
+// 非订阅式路由句柄：供异步回调（如 waitForCampusRouteSettle）用 getInheritedWidgetOfExactType 读取所在路由，
+// 避免页面 State 永久订阅 ModalRoute._ModalScopeStatus 而在子路由推入/返回第 0 帧整页重建。
+class _CampusRouteScope extends InheritedWidget {
+  const _CampusRouteScope({required this.route, required super.child});
+  final PageRoute<dynamic> route;
+
+  static PageRoute<dynamic>? peekOf(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<_CampusRouteScope>()?.route;
+
+  @override
+  bool updateShouldNotify(_CampusRouteScope oldWidget) => route != oldWidget.route;
+}
+
 Widget campusPageTransition(
   BuildContext context,
   Animation<double> animation,
@@ -40,14 +53,20 @@ Widget campusPageTransition(
   bool coversPopup = false,
   PageRoute<dynamic>? route,
 }) {
-  if (campusIos) return _IosPageSlide(animation: animation, secondaryAnimation: secondaryAnimation, child: _CoverBackdrop(animation: animation, child: child));
-  if (MediaQuery.disableAnimationsOf(context)) return child;
-  return _CampusPageSlide(
-    route: route,
-    animation: animation,
-    secondaryAnimation: secondaryAnimation,
-    child: coversPopup ? _CoverBackdrop(animation: animation, child: child) : child,
-  );
+  final Widget transition;
+  if (campusIos) {
+    transition = _IosPageSlide(animation: animation, secondaryAnimation: secondaryAnimation, child: _CoverBackdrop(animation: animation, child: child));
+  } else if (MediaQuery.disableAnimationsOf(context)) {
+    transition = child;
+  } else {
+    transition = _CampusPageSlide(
+      route: route,
+      animation: animation,
+      secondaryAnimation: secondaryAnimation,
+      child: coversPopup ? _CoverBackdrop(animation: animation, child: child) : child,
+    );
+  }
+  return route == null ? transition : _CampusRouteScope(route: route, child: transition);
 }
 
 // 记录某个下层 PageRoute 之上所有尚在转场中的上层路由（按入栈先后排列：前部可能为处于退出尾段的已 pop 路由，末尾为最新推入路由）。
@@ -606,11 +625,15 @@ class CampusPageRoute<T> extends MaterialPageRoute<T> with _CampusCoverRoute<T> 
   // 开发者模式下记一笔命令式推入与返回的页面（go_router 的页面按路径另记，见 app_diagnostics.dart 的 watchRoutes），
   // 卡顿统计才对得上是哪个页面（10-27 iPhone 日志里卡得最重的两段落在这类页面上，看不出是哪页）。
   String? _page;
+  // 缓存页面根组件实例：GoRouter 响应系统返回键重绘 Navigator 时会向栈内路由派发 changedExternalState()
+  // 并清空 ModalRoute._page；若每次重调 builder(context) 会新建含新闭包的页面实例，导致正在退出的
+  // 命令式页面（如 ScheduleEditorPage）在返回第 0 帧整页重建（600+ 节点、13ms+ BUILD）。
+  Widget? _cachedContent;
   @override
   AnimationController createAnimationController() => _campusController = _firstFrameController(this);
   @override
   Widget buildContent(BuildContext context) {
-    final page = super.buildContent(context);
+    final page = _cachedContent ??= super.buildContent(context);
     if (_page == null) {
       _page = name ?? settings.name ?? page.runtimeType.toString();
       if (campusDiagnostics) campusLog('[Route] action=push page=$_page');
@@ -622,6 +645,12 @@ class CampusPageRoute<T> extends MaterialPageRoute<T> with _CampusCoverRoute<T> 
   bool didPop(T? result) {
     if (campusDiagnostics && _page != null) campusLog('[Route] action=pop page=$_page');
     return super.didPop(result);
+  }
+
+  @override
+  void dispose() {
+    _cachedContent = null;
+    super.dispose();
   }
 }
 
@@ -959,11 +988,14 @@ Future<T?> showCampusDialog<T>({required BuildContext context, required WidgetBu
 // [人工决策-2026-12-06 13:09:54] 模块推入途中若恰好遇到政策/协议说明更新（如学习通同意版本升级、启动法务提示、第三方来源首次确认），
 // 绝不在 360ms 页面推入动画半途叠弹模态框（真机诊断实测推入峰值叠弹遮罩、栏盖板与多段长文排版会引发剧烈掉帧）；
 // 当前已在稳态（或测试直接挂首页）时同步零延迟返回，仅在页面转场或分支滑动进行中等候动画落定后再弹出。
+ModalRoute<dynamic>? peekCampusModalRoute(BuildContext context) =>
+    _CampusRouteScope.peekOf(context) ?? ModalRoute.of<dynamic>(context);
+
 Future<void> waitForCampusRouteSettle(BuildContext context) {
   if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) {
     return SynchronousFuture<void>(null);
   }
-  final route = ModalRoute.of<dynamic>(context);
+  final route = peekCampusModalRoute(context);
   final routeMoving = route != null && !route.isFirst && (route.offstage || !(route.animation?.isCompleted ?? true));
   final secondaryMoving = route?.secondaryAnimation?.isAnimating ?? false;
   if (!routeMoving && !secondaryMoving && !campusInteractionActive.value) {
@@ -976,7 +1008,7 @@ Future<void> _awaitRouteSettle(BuildContext context) async {
   const ceiling = Duration(milliseconds: 560);
   final watch = Stopwatch()..start();
   if (context.mounted) {
-    final initial = ModalRoute.of<dynamic>(context);
+    final initial = peekCampusModalRoute(context);
     if (initial != null && !initial.isFirst && initial.offstage) {
       await WidgetsBinding.instance.endOfFrame;
     }
@@ -995,7 +1027,7 @@ Future<void> _awaitRouteSettle(BuildContext context) async {
     animation.removeStatusListener(listener);
   }
   if (context.mounted) {
-    final route = ModalRoute.of<dynamic>(context);
+    final route = peekCampusModalRoute(context);
     await waitAnimation(route?.animation);
     await waitAnimation(route?.secondaryAnimation);
   }
@@ -1657,9 +1689,9 @@ class _SheetGrabberPainter extends CustomPainter {
   bool shouldRepaint(_SheetGrabberPainter oldDelegate) => oldDelegate.color != color;
 }
 
-// 只读提示：长文本可滚动，唯一按钮“知道了”。iOS 是系统弹窗（[人工决策] 见 native_glass.dart）。
+// 只读提示：长文本可滚动，唯一按钮“知道了”。iOS 与 HarmonyOS 走系统弹窗（[人工决策] 见 native_glass.dart）。
 Future<void> showCampusNotice(BuildContext context, String message, {String? title}) async {
-  if (campusIos) {
+  if (campusNativeOverlay) {
     await showNativeAlert(title: title, message: message, actions: const [NativeAlertAction('知道了', preferred: true)]);
     return;
   }
@@ -1675,8 +1707,8 @@ Future<void> showCampusNotice(BuildContext context, String message, {String? tit
 
 // 二次确认：仅点确认按钮返回true，取消、点遮罩或系统返回都视为不确认。
 // destructive 为真时主按钮是警示红（删除、清空、退出、覆盖、放弃修改等不可撤销的操作）。
-// iOS 是系统弹窗：取消在系统给的位置，确认按钮是主操作（警示时为系统警示红）；系统弹窗点空白关不掉。
-Future<bool> showCampusConfirm(BuildContext context, {required String title, required String message, required String action, String cancel = '取消', bool barrierDismissible = true, bool destructive = false}) async => campusIos
+// iOS 与 HarmonyOS 走系统弹窗：取消在系统给的位置，确认按钮是主操作（警示时为系统警示红）；系统弹窗点空白关不掉。
+Future<bool> showCampusConfirm(BuildContext context, {required String title, required String message, required String action, String cancel = '取消', bool barrierDismissible = true, bool destructive = false}) async => campusNativeOverlay
     ? await showNativeAlert(title: title, message: message, actions: [NativeAlertAction(cancel, cancel: true), NativeAlertAction(action, destructive: destructive, preferred: !destructive)]) == 1
     : await showCampusDialog<bool>(
   context: context,

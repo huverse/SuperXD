@@ -4,7 +4,7 @@ import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/app_shortcut.dart';
 
-// 快捷入口的系统实现：经通道 superxd/app_shortcuts 交给原生 AppShortcuts.kt（ShortcutManager 的动态快捷方式与桌面快捷方式）。
+// 快捷入口的系统实现：经通道 superxd/app_shortcuts 交给原生侧（安卓 AppShortcuts.kt / iOS AppShortcuts.swift / 鸿蒙 SuperXdShortcutsPlugin.ets）。
 // 应用在后台时点了入口，原生侧调 launch 带回入口 id。
 class ChannelAppShortcuts implements AppShortcutPort {
   ChannelAppShortcuts() {

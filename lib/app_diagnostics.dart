@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:developer' show Timeline;
 import 'dart:ffi';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show kProfileMode;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -11,10 +13,12 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:superxd/device/diagnostic_device.dart';
 import 'package:superxd/device/relay_release_feed.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/local/developer_settings.dart';
 import 'package:superxd/local/diagnostic_log.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/page/text_size_range.dart';
+import 'package:superxd/theme/campus_motion.dart';
 
 // [人工决策-2026-10-21 23:04:08] 开发者模式（用户四项选定）：日志写进应用专属外部目录、连电脑 adb pull，另可一键导出 zip 到 Download/SuperXD；
 // 开着时凡是有利于排查与优化的都记（现有日志、启动环境、页面切换、前后台、每个对外请求的接口路径状态耗时与字节数、卡顿与内存），
@@ -97,6 +101,9 @@ VoidCallback watchDeveloperMode(DeveloperSettings developer, DiagnosticLog logs,
 
   developer.addListener(apply);
   apply();
+  // 真机走查按实际动画起止截取时间线，保留转场中所有慢帧。标记不带路由或页面内容。
+  void markMotion() => Timeline.instantSync(campusInteractionActive.value ? 'SuperXD.motion.start' : 'SuperXD.motion.end');
+  if (kProfileMode && campusIsOhos) campusInteractionActive.addListener(markMotion);
   final lifecycle = AppLifecycleListener(onStateChange: (state) {
     if (disposed) return;
     if (campusDiagnostics) campusLog('[App] action=lifecycle state=${state.name} rssMb=${_rssMb()}');
@@ -106,6 +113,7 @@ VoidCallback watchDeveloperMode(DeveloperSettings developer, DiagnosticLog logs,
     if (disposed) return;
     disposed = true;
     developer.removeListener(apply);
+    if (kProfileMode && campusIsOhos) campusInteractionActive.removeListener(markMotion);
     frames.stop();
     lifecycle.dispose();
     campusDiagnostics = previousDiagnostics;

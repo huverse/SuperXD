@@ -14,6 +14,7 @@ analyzer:
     - build/**
     - android/**
     - ios/**
+    - ohos/**
   # 原始类型（List、Future 不带类型参数）与推断不出类型的地方一律报出来，免得悄悄变成 dynamic。
   # strict-casts 没开：现有告警集中在 JSON 解码一类的外部输入边界，逐处加显式转换收益小、改动面大。
   language:

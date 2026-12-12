@@ -1,0 +1,66 @@
+{
+  "insightIntents": [
+    {
+      "domain": "EducationDomain",
+      "intentName": "ViewTodaySchedule",
+      "intentVersion": "1.0.0",
+      "srcEntry": "./ets/insightintents/SuperXdInsightExecutor.ets",
+      "displayName": "查看今日课表",
+      "displayDescription": "打开 SuperXD 查看今天的课程与教室",
+      "keywords": [
+        "课表",
+        "今日课表",
+        "下一节课",
+        "上课"
+      ],
+      "uiAbility": {
+        "ability": "EntryAbility",
+        "executeMode": [
+          "foreground"
+        ]
+      },
+      "form": {
+        "ability": "SuperXdFormAbility",
+        "formName": "course_card"
+      }
+    },
+    {
+      "domain": "LifeServiceDomain",
+      "intentName": "OpenParcelIdentity",
+      "intentVersion": "1.0.0",
+      "srcEntry": "./ets/insightintents/SuperXdInsightExecutor.ets",
+      "displayName": "打开取件身份码",
+      "displayDescription": "快捷打开 SuperXD 驿站取件身份码",
+      "keywords": [
+        "取件码",
+        "取件身份码",
+        "快递"
+      ],
+      "uiAbility": {
+        "ability": "EntryAbility",
+        "executeMode": [
+          "foreground"
+        ]
+      }
+    },
+    {
+      "domain": "LifeServiceDomain",
+      "intentName": "ScanShowerCode",
+      "intentVersion": "1.0.0",
+      "srcEntry": "./ets/insightintents/SuperXdInsightExecutor.ets",
+      "displayName": "扫码洗浴",
+      "displayDescription": "打开 SuperXD 住理扫码洗浴",
+      "keywords": [
+        "洗浴",
+        "扫码洗浴",
+        "洗澡"
+      ],
+      "uiAbility": {
+        "ability": "EntryAbility",
+        "executeMode": [
+          "foreground"
+        ]
+      }
+    }
+  ]
+}

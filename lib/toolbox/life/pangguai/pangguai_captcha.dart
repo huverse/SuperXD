@@ -19,6 +19,9 @@ class ChannelPangguaiCaptcha implements PangguaiCaptcha {
     try {
       final validate = await _channel.invokeMethod<String>('verify', {'captchaId': pangguaiCaptchaId, 'dark': dark});
       return validate == null || validate.isEmpty ? null : validate;
+    } on MissingPluginException catch (error, stack) {
+      campusLog('[Pangguai] action=captcha errorType=${error.runtimeType}\n$stack');
+      throw const PangguaiException(PangguaiFailure.rejected, '当前系统暂未接入人机验证，请稍后再试', code: 'captcha_unimplemented');
     } on PlatformException catch (error, stack) {
       campusLog('[Pangguai] action=captcha errorType=${error.code}\n$stack');
       throw const PangguaiException(PangguaiFailure.rejected, '人机验证没加载出来，稍后再试', code: 'captcha');

@@ -10,6 +10,7 @@ import 'package:sqflite/sqflite.dart';
 import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/local/font_packs.dart';
 import 'package:superxd/local/wallpaper_store.dart';
 
@@ -127,7 +128,7 @@ class DisplaySettings extends ChangeNotifier {
   // [人工决策-2026-11-11 13:04:38] 安卓也开放「系统字体」（用户 2026-11-10 追加的决定，取代 10-26 那条里「安卓没有这一项」的半句；iOS 部分与 10-27 默认 Maple 不变）：
   // 默认仍是 Maple；安卓的系统字体是系统设置里的默认字体（国产系统多是厂商字体），好友分享的界面配置里是系统字体时安卓也认。
   static const systemFont = 'system';
-  static bool get supportsSystemFont => defaultTargetPlatform == TargetPlatform.iOS || defaultTargetPlatform == TargetPlatform.android;
+  static bool get supportsSystemFont => defaultTargetPlatform == TargetPlatform.iOS || defaultTargetPlatform == TargetPlatform.android || campusIsOhos;
   static const defaultFontId = 'maple';
   static bool knownFont(String id) => fontFamilies.containsKey(id) || id == systemFont && supportsSystemFont;
 
@@ -141,7 +142,7 @@ class DisplaySettings extends ChangeNotifier {
       targetPath,
       options: OpenDatabaseOptions(version: 10, rollbackActiveTransactionOnOpen: true,
       onConfigure: (db) async {
-        if (targetPath != inMemoryDatabasePath && !targetPath.startsWith(':memory:')) {
+        if (!campusIsOhos && targetPath != inMemoryDatabasePath && !targetPath.startsWith(':memory:')) {
           await db.rawQuery('PRAGMA journal_mode = WAL');
           await db.execute('PRAGMA synchronous = NORMAL');
         }

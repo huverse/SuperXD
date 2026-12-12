@@ -8,9 +8,11 @@ import 'package:camera/camera.dart' show CameraException, FlashMode;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_zxing/flutter_zxing.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/page/appearance_page.dart';
 import 'package:superxd/page/qr_camera.dart';
 import 'package:superxd/page/qr_decode.dart';
@@ -45,6 +47,9 @@ class QrScanPage extends StatefulWidget {
   State<QrScanPage> createState() => _QrScanPageState();
 }
 
+// 鸿蒙原生 ScanKit 通道（@kit.ScanKit：免权限系统扫码 UI + 远距自动拉近 + 相册识图，不在鸿蒙移植 wxscan/TFLite）。
+const _ohosScanChannel = MethodChannel('superxd/scan_kit');
+
 // 相册里的照片缩到这么大再找码：投影上的签到码从后排拍，整张缩到 768 像素还能解、640 就不行了，留足余量。
 const _galleryMaxSide = 2048;
 // 快捷拉近档：点了直接到这个倍数，超出这台相机的最大倍数的不显示。
@@ -59,7 +64,7 @@ class _QrScanPageState extends State<QrScanPage> {
   String? _cameraError;
   double _zoom = 1, _minZoom = 1, _maxZoom = 1, _pinchFrom = 1;
   bool _torch = false, _torchUsable = true, _dark = false;
-  bool _waiting = false, _readingImage = false;
+  bool _waiting = false, _readingImage = false, _ohosScanning = false;
   Timer? _waitHint;
   final _view = GlobalKey<QrCameraViewState>();
 
@@ -75,6 +80,34 @@ class _QrScanPageState extends State<QrScanPage> {
         Navigator.pop(context);
       }
     });
+    if (campusIsOhos) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_done) unawaited(_launchOhosScan(closeOnCancel: true));
+      });
+    }
+  }
+
+  Future<void> _launchOhosScan({required bool closeOnCancel}) async {
+    if (_ohosScanning || _done || !mounted) return;
+    setState(() => _ohosScanning = true);
+    try {
+      final raw = await _ohosScanChannel.invokeMethod<String>('scan', const {'qrOnly': true, 'enableAlbum': true});
+      if (!mounted || _done) return;
+      if (raw == null || raw.isEmpty) {
+        if (closeOnCancel) {
+          _done = true;
+          Navigator.pop(context);
+        }
+        return;
+      }
+      _last = null;
+      _accept(raw);
+    } catch (error, stack) {
+      campusLog('[QrScan] action=ohosScan errorType=${error.runtimeType}\n$stack');
+      if (mounted) setState(() => _cameraError = '无法打开系统扫码，可从相册选择二维码截图');
+    } finally {
+      if (mounted) setState(() => _ohosScanning = false);
+    }
   }
 
   @override
@@ -190,6 +223,7 @@ class _QrScanPageState extends State<QrScanPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (campusIsOhos) return _buildOhosHost(context);
     // 相机画面上的文字与取景框固定用白色（文字衬半透明深色底），与系统相机一致；不跟随配色，否则在亮处看不清。
     const onCamera = Colors.white;
     final screen = MediaQuery.sizeOf(context);
@@ -295,11 +329,84 @@ class _QrScanPageState extends State<QrScanPage> {
       ]),
     );
   }
+
+  // 鸿蒙原生 ScanKit 扫码宿主页：首次打开直唤系统扫码，连续扫码或识别被拒时留原地承接继续扫码与相册识图。
+  Widget _buildOhosHost(BuildContext context) {
+    const onCamera = Colors.white;
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          Center(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 32),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const CampusIcon(CampusIcons.scan, size: 48, color: onCamera),
+                  const SizedBox(height: 16),
+                  ValueListenableBuilder<String?>(
+                    valueListenable: widget.status ?? _noStatus,
+                    builder: (context, status, _) => Text(
+                      _readingImage ? '正在识别图片' : _ohosScanning ? '正在打开系统扫码' : _cameraError ?? _hint ?? status ?? widget.hint ?? '点击下方按钮开始扫码',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(fontSize: 16, color: onCamera),
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  if (!_ohosScanning)
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 12,
+                      alignment: WrapAlignment.center,
+                      children: [
+                        FilledButton.icon(
+                          onPressed: () => unawaited(_launchOhosScan(closeOnCancel: false)),
+                          icon: const CampusIcon(CampusIcons.scan),
+                          label: Text(widget.onCode != null ? '继续扫码' : '重新扫码'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: _fromGallery,
+                          style: OutlinedButton.styleFrom(foregroundColor: onCamera, side: const BorderSide(color: Colors.white54)),
+                          icon: const CampusIcon(CampusIcons.scanImage, color: onCamera),
+                          label: const Text('从相册识别'),
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+            ),
+          ),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                child: Row(
+                  children: [
+                    _CameraButton(tooltip: '返回', icon: CampusIcons.back, onPressed: () => Navigator.pop(context)),
+                    const Spacer(),
+                    _CameraButton(tooltip: '从相册识别', icon: CampusIcons.scanImage, onPressed: _fromGallery),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
-// 相册里的一张图：系统解码器边解边缩到 _galleryMaxSide（快，认得 HEIC），取出 RGBA 像素交给 zxing 在后台线程解，主线程不卡。
+// 相册里的一张图：鸿蒙端直走原生 ScanKit detectBarcode.decode；其余端由系统解码器边解边缩到 _galleryMaxSide，取出 RGBA 像素交给 zxing 在后台线程解，主线程不卡。
 // 找不到码时返回 null。
 Future<String?> _decodeFile(String path) async {
+  if (campusIsOhos) {
+    return _ohosScanChannel.invokeMethod<String>('decodeFile', {'path': path});
+  }
   final buffer = await ui.ImmutableBuffer.fromUint8List(await File(path).readAsBytes());
   final descriptor = await ui.ImageDescriptor.encoded(buffer);
   final scale = math.min(1.0, _galleryMaxSide / math.max(descriptor.width, descriptor.height));

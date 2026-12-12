@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -276,6 +277,43 @@ void main() {
       expect(RegExp(r'domain="(?:database|sharedpref)" path="[^"]*/').hasMatch(rules), isFalse);
     }
     expect(File('ios/Runner/AppDelegate.swift').readAsStringSync(), contains('DeviceOnlyData.claimKeychain()'));
+  });
+
+  // HarmonyOS 应用级沙箱目录（ApplicationContext）：插件与 sqflite/preferences 均落在 /data/storage/el2/base 与 /data/storage/el2/database，
+  // 而非模块级 haps/entry；backup_config.json 与 SuperXdBackupExtension 必须覆盖全部应用级敏感路径并消费动态 exclude 列表；
+  // 安全存储覆写层与原生 HUKS 插件必须按命名空间隔离凭据与密钥，杜绝跨模块覆盖与 deleteAll 误清。
+  test('HarmonyOS 排除应用级敏感路径、消费动态排除列表，并按命名空间隔离安全存储', () {
+    final backupConfig = jsonDecode(File('ohos/entry/src/main/resources/base/profile/backup_config.json').readAsStringSync()) as Map<String, Object?>;
+    expect(backupConfig['allowToBackupRestore'], isTrue);
+    final excludes = (backupConfig['excludes'] as List<Object?>).cast<String>();
+    for (final requiredPath in const [
+      '/data/storage/el2/base/files/toolbox/',
+      '/data/storage/el2/base/files/backgroundDownloaderTaskRecords/',
+      '/data/storage/el2/base/files/backgroundDownloaderResumeData/',
+      '/data/storage/el2/base/files/backgroundDownloaderDatabase/',
+      '/data/storage/el2/base/files/font_packs/',
+      '/data/storage/el2/base/files/edu_plugins/',
+      '/data/storage/el2/base/files/device_only/',
+      '/data/storage/el2/base/files/logs/',
+      '/data/storage/el2/base/files/developer.json',
+      '/data/storage/el2/base/preferences/',
+      '/data/storage/el2/database/rdb/social/',
+      '/data/storage/el2/database/rdb/social.db',
+      '/data/storage/el2/database/rdb/toolbox/',
+    ]) {
+      expect(excludes, contains(requiredPath), reason: 'backup_config.json 漏排应用级路径 $requiredPath');
+    }
+
+    final backupExt = File('ohos/entry/src/main/ets/backup/SuperXdBackupExtension.ets').readAsStringSync();
+    expect(backupExt, allOf(contains('onBackupEx'), contains('onRestoreEx'), contains('BACKUP_EXCLUSION_PREFS'), contains('BACKUP_EXCLUSION_KEY')));
+
+    final secureOverride = File('ohos/plugin_overrides/flutter_secure_storage/lib/flutter_secure_storage.dart').readAsStringSync();
+    expect(secureOverride, allOf(contains('deriveOhosSecureStorageOptions'), contains('storageNamespace'), contains('sharedPreferencesName'), contains('preferencesKeyPrefix'), contains('resetOnError')));
+
+    final securePlugin = File('ohos/entry/src/main/ets/plugins/SuperXdSecureStoragePlugin.ets').readAsStringSync();
+    expect(securePlugin, allOf(contains('HUKS_MODE_GCM'), contains('HUKS_TAG_ASSOCIATED_DATA'), contains('k.startsWith(prefixWithSep)')));
+    expect(File('ohos/entry/src/main/ets/entryability/EntryAbility.ets').readAsStringSync(), contains('new SuperXdSecureStoragePlugin()'));
+    expect(File('ohos/entry/src/main/ets/work/SuperXdSyncWorkAbility.ets').readAsStringSync(), contains('new SuperXdSecureStoragePlugin()'));
   });
 
   // release 才开 R8，CI 不打 release 包；高德原生 jar 不带混淆规则，删改类名后一开地图就崩（#57）。

@@ -122,4 +122,60 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('今天'), findsOneWidget);
   });
+
+  testWidgets('今日课表直达（nav.today / /today）：从其他标签、推入子页或命令式二级页热启动都能准确回到今天页且不重复压栈', (tester) async {
+    final port = _FakePort();
+    final shortcuts = AppShortcuts(port: port, tools: _tools, pixelRatio: 1);
+    addTearDown(shortcuts.dispose);
+    shortcuts.open(todayShortcutId);
+    expect(shortcuts.pending.value, '/today');
+    shortcuts.pending.value = null;
+    shortcuts.open('/today');
+    expect(shortcuts.pending.value, '/today');
+
+    Widget page(String text) => Scaffold(body: Text(text));
+    final router = GoRouter(initialLocation: '/today', routes: [
+      GoRoute(path: '/today', builder: (context, state) => page('今天')),
+      GoRoute(path: '/other', builder: (context, state) => page('别的页')),
+      GoRoute(path: '/toolbox/demo/quick', builder: (context, state) => page('入口页')),
+    ]);
+    addTearDown(router.dispose);
+    final pending = ValueNotifier<String?>(null);
+    addTearDown(pending.dispose);
+    await tester.pumpWidget(MaterialApp.router(routerConfig: router));
+    await tester.pumpAndSettle();
+
+    // 场景 1：停在别的根页 /other -> 切回 /today。
+    router.go('/other');
+    await tester.pumpAndSettle();
+    expect(find.text('别的页'), findsOneWidget);
+    pending.value = '/today';
+    openShortcut(router, pending, home: '/today');
+    await tester.pumpAndSettle();
+    expect(find.text('今天'), findsOneWidget);
+    expect(router.canPop(), isFalse, reason: '回到今天页不应重复 push /today');
+
+    // 场景 2：在 /today 上通过 router.push 推入了子页 -> 清栈回到 /today。
+    unawaited(router.push('/toolbox/demo/quick'));
+    await tester.pumpAndSettle();
+    expect(find.text('入口页'), findsOneWidget);
+    pending.value = '/today';
+    openShortcut(router, pending, home: '/today');
+    await tester.pumpAndSettle();
+    expect(find.text('今天'), findsOneWidget);
+    expect(find.text('入口页'), findsNothing);
+    expect(router.canPop(), isFalse);
+
+    // 场景 3：根导航器上命令式推入了二级页 -> 先退掉二级页并停在 /today。
+    Navigator.of(router.routerDelegate.navigatorKey.currentContext!).push<void>(
+      MaterialPageRoute<void>(builder: (_) => page('命令式设置页')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('命令式设置页'), findsOneWidget);
+    pending.value = '/today';
+    openShortcut(router, pending, home: '/today');
+    await tester.pumpAndSettle();
+    expect(find.text('今天'), findsOneWidget);
+    expect(find.text('命令式设置页'), findsNothing);
+  });
 }

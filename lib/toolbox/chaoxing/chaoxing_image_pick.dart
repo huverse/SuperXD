@@ -5,6 +5,7 @@ import 'package:image_cropper/image_cropper.dart';
 import 'package:image_picker/image_picker.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 // 取图本身由组合根注入（ToolboxImagePick，与壁纸共用、缓存副本用完即删）；人脸属于生物特征，
@@ -15,6 +16,8 @@ Future<Uint8List?> pickChaoxingFacePhoto(ToolboxImagePick? pickImage, {required 
   final picked = await _pick(pickImage, source);
   if (picked == null) return null;
   try {
+    // 鸿蒙端暂未提供原生 uCrop 通道，直接返回相册/拍摄得到的 JPEG 字节并在 finally 立即删除副本。
+    if (campusIsOhos) return await File(picked.path).readAsBytes();
     final cropped = await ImageCropper().cropImage(
       sourcePath: picked.path,
       aspectRatio: const CropAspectRatio(ratioX: 3, ratioY: 4),

@@ -38,6 +38,7 @@ import 'package:superxd/device/relay_font_pack_source.dart';
 import 'package:superxd/device/sync_notifications.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/painting.dart';
 import 'package:superxd/gateway/account_gateway.dart';
@@ -164,7 +165,7 @@ void main() async {
     // 确保用户点击「重试」时观察者、定时器与后台回调不重复累积；成功后的进程级关闭职责仍归应用生命周期。
     // iOS 上 sqflite 默认把库放在 Documents，那里开放给「文件」App 放导出的文件（会话 Cookie 在账号库里，不能露出去）：库改放应用支持目录的 databases。
     if (Platform.isIOS) await databaseFactory.setDatabasesPath(path.join(support.path, 'databases'));
-    final deviceOnly = Platform.isIOS ? Directory(path.join(support.path, 'device_only')) : support;
+    final deviceOnly = (campusIsIos || campusIsOhos) ? Directory(path.join(support.path, 'device_only')) : support;
     final databasesPath = attempt == 0 && androidDatabasesPath != null ? androidDatabasesPath : getDatabasesPath();
     // AccountStore(reclaim: true) 为进程级单实例 SQLite 连接（人工决策见 local/account_store.dart），失败重试时不关闭共享连接，由下次 open 接管复用。
     final storeOpen = attempt == 0 && androidStoreOpen != null
@@ -363,9 +364,9 @@ void main() async {
     markFatal = (at) => unawaited(health.markFatal(at));
     markExit = (at) => unawaited(health.markExit(at));
     unawaited(recordExitReasons(marker: File(path.join(support.path, 'last_exit_seen')), read: readExitReasons, onAbnormal: (at) => markExit(at)));
-    // iOS 默认把应用数据带进 iCloud 备份与换机迁移：与安卓 data_extraction_rules.xml 排除的同一批（百宝箱、下载记录、字体包、教务插件、日志与开发者设置、私信库）在这里标记排除；钥匙串见 ios/Runner/DeviceOnlyData.swift。
+    // iOS 与 HarmonyOS 默认把应用数据带进云备份与换机迁移：与安卓 data_extraction_rules.xml 排除的同一批在这里标记排除；iOS 钥匙串见 DeviceOnlyData.swift，鸿蒙备份规则见 ohos/.../backup_config.json。
     // [人工决策-2026-12-04 19:57:41] 整个 edu_plugins 目录排除出备份与换机迁移，会话快照留在账号库。
-    if (Platform.isIOS) {
+    if (campusIsIos || campusIsOhos) {
       unawaited(excludeFromBackup(
         folders: [
           for (final folder in ['toolbox', 'backgroundDownloaderTaskRecords', 'backgroundDownloaderResumeData', 'backgroundDownloaderDatabase', 'font_packs', 'edu_plugins']) Directory(path.join(support.path, folder)),

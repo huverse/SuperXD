@@ -8,6 +8,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:video_player/video_player.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/toolbox/cinema/cinema_playback_truth.dart';
 
 // [人工决策-2026-11-21 19:50:59] 电影院的播放内核（用户选「安卓默认改用 ExoPlayer」并加「允许用户自己切换播放内核」，说按最佳实践做）：
@@ -27,24 +28,34 @@ enum CinemaEngineKind {
   system,
   mpv;
 
-  // 菜单里写的名字：安卓上系统播放器就是 ExoPlayer。
+  // 菜单里写的名字：安卓上系统播放器就是 ExoPlayer，iOS 与鸿蒙均写系统播放器。
   String get label => switch (this) {
-    CinemaEngineKind.system => defaultTargetPlatform == TargetPlatform.iOS ? '系统播放器' : 'ExoPlayer',
+    CinemaEngineKind.system => defaultTargetPlatform == TargetPlatform.iOS || campusIsOhos ? '系统播放器' : 'ExoPlayer',
     CinemaEngineKind.mpv => 'mpv',
   };
 }
 
-// 没选过时用哪个：安卓系统播放器，其余 mpv。
-CinemaEngineKind get cinemaDefaultEngine => defaultTargetPlatform == TargetPlatform.android ? CinemaEngineKind.system : CinemaEngineKind.mpv;
+// 当前平台是否支持 libmpv（media_kit 原生加载器暂不支持 HarmonyOS）。
+bool get cinemaSupportsMpv => !campusIsOhos;
 
-// 本机记下的选择（CinemaService.enginePreference）→ 内核；没记过或认不出用默认。
-CinemaEngineKind cinemaEngineOf(String? saved) => CinemaEngineKind.values.where((kind) => kind.name == saved).firstOrNull ?? cinemaDefaultEngine;
+// 当前平台可选的播放内核列表：HarmonyOS 仅提供系统播放器，其余平台支持系统播放器与 mpv。
+List<CinemaEngineKind> get cinemaAvailableEngines =>
+    cinemaSupportsMpv ? CinemaEngineKind.values : const [CinemaEngineKind.system];
+
+// 没选过时用哪个：安卓与原生鸿蒙默认系统播放器，其余 mpv。
+CinemaEngineKind get cinemaDefaultEngine => defaultTargetPlatform == TargetPlatform.android || campusIsOhos ? CinemaEngineKind.system : CinemaEngineKind.mpv;
+
+// 本机记下的选择（CinemaService.enginePreference）→ 内核；没记过、认不出或当前平台不支持时用默认。
+CinemaEngineKind cinemaEngineOf(String? saved) => cinemaAvailableEngines.where((kind) => kind.name == saved).firstOrNull ?? cinemaDefaultEngine;
 
 // 测试用：换掉真的内核（真的要 libmpv 或系统播放器的原生实现），同 Flutter 的 debugDefaultTargetPlatformOverride。
 @visibleForTesting
 CinemaEngine Function(CinemaEngineKind kind)? debugCinemaEngineFactory;
 
-CinemaEngine createCinemaEngine(CinemaEngineKind kind) => debugCinemaEngineFactory?.call(kind) ?? (kind == CinemaEngineKind.system ? CinemaSystemEngine() : CinemaMpvEngine());
+CinemaEngine createCinemaEngine(CinemaEngineKind kind) {
+  final effective = cinemaAvailableEngines.contains(kind) ? kind : cinemaDefaultEngine;
+  return debugCinemaEngineFactory?.call(effective) ?? (effective == CinemaEngineKind.system ? CinemaSystemEngine() : CinemaMpvEngine());
+}
 
 // 系统播放器打不开（播放页据此退回 mpv 或原地报打不开）；message 是原因，只进日志、记之前打码。
 class CinemaEngineException implements Exception {
@@ -429,7 +440,7 @@ class CinemaSystemEngine implements CinemaEngine {
   void resetSeeks() => _pending?.finish('cancelled');
 
   @override
-  Future<String> describe() async => 'engine=${defaultTargetPlatform == TargetPlatform.iOS ? 'avplayer' : 'exoplayer'} backBufferMs=${backBuffer.inMilliseconds}';
+  Future<String> describe() async => 'engine=${defaultTargetPlatform == TargetPlatform.iOS ? 'avplayer' : campusIsOhos ? 'ohos_avplayer' : 'exoplayer'} backBufferMs=${backBuffer.inMilliseconds}';
 
   @override
   Future<void> dispose() async {

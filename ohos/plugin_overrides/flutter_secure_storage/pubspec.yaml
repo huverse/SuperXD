@@ -1,0 +1,16 @@
+name: flutter_secure_storage
+description: HarmonyOS override re-exporting flutter_secure_storage_ohos so FlutterSecureStorage._selectOptions supports Platform.operatingSystem == 'ohos'.
+publish_to: none
+version: 11.2.0
+
+environment:
+  sdk: ^3.13.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_secure_storage_ohos:
+    git:
+      url: https://gitcode.com/CPF-Flutter/fluttertpc_flutter_secure_storage.git
+      ref: br_v11.2.0_ohos_dev
+      path: flutter_secure_storage_ohos

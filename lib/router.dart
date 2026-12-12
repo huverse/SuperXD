@@ -127,6 +127,15 @@ GoRouter buildRouter({required AppSession session, required AppServices services
     openAppAccount: openAccount,
     schools: schools,
   );
+  // GoRouter 在任意子路由推入/返回时会重跑栈内所有 GoRoute.pageBuilder；
+  // 同一个 state.pageKey 复用同一个子组件实例，让 Flutter Element.updateChild 直接短路，
+  // 消除二级页返回第 0 帧下层页面（游乐场/百宝箱/课表/学业）千级节点误重建与布局尖峰。
+  final pageCache = <String, (LocalKey, Widget)>{};
+  MaterialPage<void> stablePage(String slot, GoRouterState state, Widget Function() build) {
+    final cached = pageCache[slot];
+    final child = cached != null && cached.$1 == state.pageKey ? cached.$2 : (pageCache[slot] = (state.pageKey, build())).$2;
+    return campusPage(key: state.pageKey, child: child);
+  }
   router = GoRouter(
     navigatorKey: rootKey,
     observers: observers,
@@ -173,37 +182,42 @@ GoRouter buildRouter({required AppSession session, required AppServices services
         pageBuilder: (context, state) => campusPage(key: state.pageKey, child: LegalPage(privacy: state.pathParameters['kind'] == 'privacy')),
       ),
       GoRoute(path: '/toolbox', parentNavigatorKey: rootKey,
-        pageBuilder: (context, state) => campusPage(key: state.pageKey, child: ToolboxPage(runtime: toolbox, unlocks: unlocks, features: features))),
+        pageBuilder: (context, state) => stablePage('/toolbox', state, () => ToolboxPage(runtime: toolbox, unlocks: unlocks, features: features))),
       // 父模块没给页面的（生活）由框架列出子模块。
       for (final tool in pages) GoRoute(path: toolboxPath(tool), parentNavigatorKey: rootKey,
-        pageBuilder: (context, state) => campusPage(key: state.pageKey, child: tool.builder?.call(context) ?? ToolboxPage(runtime: toolbox, parent: tool, unlocks: unlocks, features: features))),
+        pageBuilder: (context, state) => stablePage(toolboxPath(tool), state, () => tool.builder?.call(context) ?? ToolboxPage(runtime: toolbox, parent: tool, unlocks: unlocks, features: features))),
       for (final tool in pages)
         for (final shortcut in tool.shortcuts) GoRoute(path: '${toolboxPath(tool)}/${shortcut.id}', parentNavigatorKey: rootKey,
-          pageBuilder: (context, state) => campusPage(key: state.pageKey, child: shortcut.builder(context))),
+          pageBuilder: (context, state) => stablePage('${toolboxPath(tool)}/${shortcut.id}', state, () => shortcut.builder(context))),
       GoRoute(path: '/playground', parentNavigatorKey: rootKey,
         // 仅本机时没有挑战分段（人工决策见 domain/network_policy.dart 的 11-16 22:24:59 那条），自由模式照常。
-        pageBuilder: (context, state) => campusPage(key: state.pageKey, child: ListenableBuilder(listenable: Listenable.merge([?network]), builder: (context, _) => PlaygroundPage(
-          store: playground,
-          games: playgroundCatalog,
-          groups: playgroundGroups,
-          challenges: network?.online == false ? null : challenges,
-          unlocks: unlocks,
-          // 挑战要应用账号：推入应用账号页。
-          openAccount: openAccount,
-        )))),
+        pageBuilder: (context, state) => stablePage('/playground', state, () {
+          Widget buildPlayground() => PlaygroundPage(
+            store: playground,
+            games: playgroundCatalog,
+            groups: playgroundGroups,
+            challenges: network?.online == false ? null : challenges,
+            unlocks: unlocks,
+            // 挑战要应用账号：推入应用账号页。
+            openAccount: openAccount,
+          );
+          return network == null
+              ? buildPlayground()
+              : ListenableBuilder(listenable: network, builder: (context, _) => buildPlayground());
+        })),
       for (final game in playgroundCatalog) GoRoute(path: '/playground/${game.id}', parentNavigatorKey: rootKey,
-        pageBuilder: (context, state) => campusPage(key: state.pageKey, child: PlaygroundGameHost(game: game, store: playground))),
+        pageBuilder: (context, state) => stablePage('/playground/${game.id}', state, () => PlaygroundGameHost(game: game, store: playground))),
       // 学业里各项数据的页面（课表、成绩）从学业功能登记生成（page/academic_catalog.dart）。
       for (final feature in academicFeatures) GoRoute(path: feature.path, parentNavigatorKey: rootKey,
-        pageBuilder: (context, state) => campusPage(key: state.pageKey, child: feature.builder(context, academic))),
+        pageBuilder: (context, state) => stablePage(feature.path, state, () => feature.builder(context, academic))),
       // 学业（人工决策见 page/academic_page.dart）：课表、成绩与同步的入口；同步记录也从系统通知「新出了几门成绩」点进来。
       GoRoute(
         path: '/academic', parentNavigatorKey: rootKey,
-        pageBuilder: (context, state) => campusPage(key: state.pageKey, child: AcademicPage(gateway: gateway, autoSync: autoSync, onSessionExpired: () => session.expire(generation), isAccountCurrent: () => session.generation == generation && session.loggedIn)),
+        pageBuilder: (context, state) => stablePage('/academic', state, () => AcademicPage(gateway: gateway, autoSync: autoSync, onSessionExpired: () => session.expire(generation), isAccountCurrent: () => session.generation == generation && session.loggedIn)),
       ),
       GoRoute(
         path: '/academic/records', parentNavigatorKey: rootKey,
-        pageBuilder: (context, state) => campusPage(key: state.pageKey, child: SyncRecordsPage(gateway: gateway, autoSync: autoSync, isAccountCurrent: () => session.generation == generation && session.loggedIn)),
+        pageBuilder: (context, state) => stablePage('/academic/records', state, () => SyncRecordsPage(gateway: gateway, autoSync: autoSync, isAccountCurrent: () => session.generation == generation && session.loggedIn)),
       ),
       StatefulShellRoute(
         navigatorContainerBuilder: (context, shell, children) => AnimatedBranches(index: shell.currentIndex, children: children),

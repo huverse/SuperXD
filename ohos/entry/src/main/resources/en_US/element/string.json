@@ -1,0 +1,44 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "SuperXD campus assistant HarmonyOS entry module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "SuperXD main entry"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "SuperXD"
+    },
+    {
+      "name": "perm_location_reason",
+      "value": "Used in Toolbox to find nearby stores and verify device proximity"
+    },
+    {
+      "name": "perm_oaid_reason",
+      "value": "Used by Chaoxing check-in to derive a stable device identifier; falls back to a random ID if denied"
+    },
+    {
+      "name": "perm_bluetooth_reason",
+      "value": "Used in Toolbox to connect campus BLE devices such as shower controllers"
+    },
+    {
+      "name": "widget_course_name",
+      "value": "Today's Schedule"
+    },
+    {
+      "name": "widget_course_desc",
+      "value": "View current and next classes on your Home screen"
+    },
+    {
+      "name": "shortcut_express_identity",
+      "value": "Parcel ID Code"
+    },
+    {
+      "name": "shortcut_zhuli_scan",
+      "value": "Scan to Shower"
+    }
+  ]
+}

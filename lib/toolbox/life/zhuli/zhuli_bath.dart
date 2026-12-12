@@ -42,7 +42,7 @@ bool zhuliInSupply(List<ZhuliSupply> supply, DateTime now) {
 // 握手（拿 isn）→ 有设费率帧先写 → 补传设备里的历史单 → 下单拿开始帧 → 写给设备 → 回帧交服务端；关水同样先握手再写结束帧、回帧交服务端结算。
 // 只在开水与关水时连蓝牙，做完就断开（设备空闲 25 秒左右会断，原 App 关水时也要重连再握手）。每一步请求各自经 run（会话过期重登后只重放那一步）。
 class ZhuliBath {
-  ZhuliBath({required this.service, required this.phone, ZhuliBleLink Function()? link, DateTime Function()? clock}) : _link = link ?? PluginZhuliBleLink.new, _clock = clock ?? DateTime.now;
+  ZhuliBath({required this.service, required this.phone, ZhuliBleLink Function()? link, DateTime Function()? clock}) : _link = link ?? createZhuliBleLink, _clock = clock ?? DateTime.now;
   final ZhuliService service;
   final String phone;
   final ZhuliBleLink Function() _link;

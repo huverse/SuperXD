@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_models.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_protocol.dart';
 
@@ -333,6 +334,129 @@ class PluginZhuliBleLink implements ZhuliBleLink {
       await central.disconnect(device).timeout(_connectTimeout);
     } catch (error) {
       campusLog('[Zhuli] action=ble_disconnect reason=${error.runtimeType}');
+    }
+  }
+}
+
+// 平台默认蓝牙连接构造：原生鸿蒙走 ConnectivityKit（superxd/ohos_zhuli_ble），安卓与 iOS 走 bluetooth_low_energy。
+ZhuliBleLink createZhuliBleLink() => campusIsOhos ? OhosZhuliBleLink() : PluginZhuliBleLink();
+
+// 鸿蒙端住理蓝牙实现：经 superxd/ohos_zhuli_ble 与 superxd/ohos_zhuli_ble_events 对接 @kit.ConnectivityKit（access + ble）。
+class OhosZhuliBleLink implements ZhuliBleLink {
+  static const _method = MethodChannel('superxd/ohos_zhuli_ble');
+  static const _events = EventChannel('superxd/ohos_zhuli_ble_events');
+
+  StreamSubscription<Object?>? _sub;
+  var _connected = false;
+  var _writeWithResponse = true;
+  final _receipts = StreamController<String>.broadcast();
+  Completer<String>? _waiting;
+  Set<int> _expect = const {};
+
+  @override
+  Stream<String> get receipts => _receipts.stream;
+
+  @override
+  bool get connected => _connected;
+
+  @override
+  Future<void> connect({required String bleName, required String bleMac, bool ask = true}) async {
+    final watch = Stopwatch()..start();
+    final granted = await _method.invokeMethod<bool>('checkPermission', {'ask': ask}) ?? false;
+    if (!granted) {
+      throw _ble(ask ? '要允许本应用使用蓝牙' : '还没给蓝牙权限');
+    }
+    final state = await _method.invokeMethod<String>('state') ?? 'unknown';
+    switch (state) {
+      case 'on':
+        break;
+      case 'off':
+        throw _ble('先打开手机蓝牙');
+      case 'unauthorized':
+        throw _ble('要允许本应用使用蓝牙');
+      case 'unsupported':
+        throw _ble('这台手机不支持蓝牙低功耗');
+      default:
+        throw _ble('蓝牙还没准备好，再试一次');
+    }
+
+    await _sub?.cancel();
+    _sub = _events.receiveBroadcastStream().listen((event) {
+      if (event is! Map) return;
+      final type = event['type'];
+      if (type == 'frame' && event['hex'] is String) {
+        _onFrame(event['hex'] as String);
+      } else if (type == 'disconnected') {
+        _connected = false;
+      }
+    });
+
+    final reply = await _method.invokeMapMethod<String, Object?>('scanAndConnect', {
+      'bleName': bleName,
+      'bleMac': bleMac,
+      'timeoutMs': _scanTimeout.inMilliseconds,
+    });
+    if (reply?['ok'] != true) {
+      await _sub?.cancel();
+      _sub = null;
+      final code = reply?['code'] as String? ?? 'connect_failed';
+      campusLog('[Zhuli] action=ohos_ble_connect result=failed code=$code seen=${reply?['seen'] ?? 0} ms=${watch.elapsedMilliseconds}');
+      throw switch (code) {
+        'not_found' => const ZhuliException(ZhuliFailure.unreachable, '附近没找到这台设备，靠近一点再试'),
+        'unknown_device' => _ble('这台设备不认得，换一台试试'),
+        _ => const ZhuliException(ZhuliFailure.unreachable, '连不上这台设备，靠近一点再试'),
+      };
+    }
+    _writeWithResponse = reply?['writeWithResponse'] != false;
+    _connected = true;
+    campusLog('[Zhuli] action=ohos_ble_connected total_ms=${watch.elapsedMilliseconds} seen=${reply?['seen'] ?? 0}');
+  }
+
+  void _onFrame(String frame) {
+    final command = zhuliFrameCommand(frame);
+    if (command == null) return;
+    final waiting = _waiting;
+    if (command == _crcError) {
+      if (waiting != null && !waiting.isCompleted) waiting.completeError(_ble('设备校验没通过，再试一次'));
+    } else if (_expect.contains(command)) {
+      if (waiting != null && !waiting.isCompleted) waiting.complete(frame.substring(0, zhuliFrameLength * 2));
+    } else if (zhuliReceipt.contains(command)) {
+      _receipts.add(frame.substring(0, zhuliFrameLength * 2));
+    }
+  }
+
+  @override
+  Future<String> exchange(String frame, Set<int> expect) async {
+    if (!_connected) throw _ble('设备已断开，再试一次');
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final waiting = _waiting = Completer<String>();
+      _expect = expect;
+      try {
+        await _method.invokeMethod<void>('write', {'hex': frame, 'withResponse': _writeWithResponse}).timeout(_gattTimeout);
+        return await waiting.future.timeout(_replyTimeout);
+      } on TimeoutException {
+        campusLog('[Zhuli] action=ohos_ble_exchange reason=timeout attempt=$attempt');
+      } on ZhuliException {
+        rethrow;
+      } catch (error) {
+        campusLog('[Zhuli] action=ohos_ble_exchange reason=${error.runtimeType} attempt=$attempt');
+      } finally {
+        _waiting = null;
+        _expect = const {};
+      }
+    }
+    throw _ble('设备没有回应，靠近一点再试');
+  }
+
+  @override
+  Future<void> disconnect() async {
+    _connected = false;
+    await _sub?.cancel();
+    _sub = null;
+    try {
+      await _method.invokeMethod<void>('disconnect').timeout(_connectTimeout);
+    } catch (error) {
+      campusLog('[Zhuli] action=ohos_ble_disconnect reason=${error.runtimeType}');
     }
   }
 }

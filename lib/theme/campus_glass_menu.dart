@@ -32,10 +32,10 @@ const _minMenuWidth = 200.0;
 // 从 anchor 所在控件弹出玻璃菜单，返回点选的值；点空白或按返回键关闭时为 null。
 // 用路由而不是库的 GlassMenu：GlassMenu 直接插 OverlayEntry，返回键会退出底下的页面，读屏也不是模态。
 // matchWidth 为真时菜单与触发控件等宽（下拉字段），否则至少 200 并按内容伸展。
-// iOS 弹系统菜单（从同一个控件弹出，选中项带勾，见 native_glass.dart）。
+// iOS 与 HarmonyOS 弹系统菜单（见 native_glass.dart）。
 Future<T?> showCampusMenu<T>(BuildContext anchor, {required List<CampusMenuItem<T>> items, T? selected, bool matchWidth = false}) async {
   final box = anchor.findRenderObject()! as RenderBox;
-  if (campusIos) {
+  if (campusNativeOverlay) {
     final index = await showNativeMenu(box.localToGlobal(Offset.zero) & box.size, [
       for (final item in items) NativeMenuEntry(item.label, icon: item.icon, destructive: item.destructive, checked: selected != null && item.value == selected),
     ]);

@@ -318,11 +318,16 @@ class PourRules extends PuzzleRules<PourPuzzle, List<List<int>>> {
   // 「画了参考线放球能进杯」、参考线整体上下挪 6 单位也照样进（不是卡在刀刃上的题）、「什么都不画放球进不了杯」，
   // 再过这一类自己的检查（多笔的题少画哪一笔都不进、绕障与风车照直画一条坡不进），才用。
   @override
-  PuzzleDraw<PourPuzzle, List<List<int>>> generate(int seed, PuzzleTier tier) {
+  PuzzleDraw<PourPuzzle, List<List<int>>> generate(int seed, PuzzleTier tier) =>
+      generateSteps(seed, tier).whereType<PuzzleDraw<PourPuzzle, List<List<int>>>>().first;
+
+  // 只有在物理世界已销毁时让出执行权，放弃迭代也不持有 Box2D 的原生资源。
+  Iterable<PuzzleDraw<PourPuzzle, List<List<int>>>?> generateSteps(int seed, PuzzleTier tier) sync* {
     final random = PuzzleRandom(seed);
     final recipe = random.pick(_tiers[tier]!);
     final floor = tier.index * 2 + 1;
     while (true) {
+      yield null;
       final layout = _sketch(random, recipe);
       if (layout == null || !_placeBlocks(random, layout, recipe.blocks)) continue;
       final par = pourInkUsed(layout.strokes).ceil();
@@ -331,11 +336,35 @@ class PourRules extends PuzzleRules<PourPuzzle, List<List<int>>> {
       final score = complexity(puzzle);
       if (score < floor || score > floor + 1 || !pourAnswerValid(puzzle, layout.strokes)) continue;
       // 先查「不该进的进不了」（常常不过、而且很快出结果），再查参考线与它的几种变体。
-      if (pourSimulate(puzzle, const []) == PourOutcome.won || layout.misses.any((miss) => pourSimulate(puzzle, miss) == PourOutcome.won)) continue;
-      if (pourSimulate(puzzle, layout.strokes) != PourOutcome.won) continue;
-      if (pourSimulate(puzzle, _shift(layout.strokes, -6)) != PourOutcome.won || pourSimulate(puzzle, _shift(layout.strokes, 6)) != PourOutcome.won) continue;
-      if ([pourMinSegment, pourMinSegment ~/ 2].any((first) => pourSimulate(puzzle, [for (final stroke in layout.strokes) _traced(stroke, first)]) != PourOutcome.won)) continue;
-      return PuzzleDraw(puzzle, layout.strokes);
+      var valid = true;
+      for (final miss in <List<List<int>>>[const [], ...layout.misses]) {
+        yield null;
+        if (pourSimulate(puzzle, miss) == PourOutcome.won) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid) continue;
+      for (final solution in _solutions(layout.strokes)) {
+        yield null;
+        if (pourSimulate(puzzle, solution) != PourOutcome.won) {
+          valid = false;
+          break;
+        }
+      }
+      if (valid) {
+        yield PuzzleDraw(puzzle, layout.strokes);
+        return;
+      }
+    }
+  }
+
+  Iterable<List<List<int>>> _solutions(List<List<int>> strokes) sync* {
+    yield strokes;
+    yield _shift(strokes, -6);
+    yield _shift(strokes, 6);
+    for (final first in [pourMinSegment, pourMinSegment ~/ 2]) {
+      yield [for (final stroke in strokes) _traced(stroke, first)];
     }
   }
 

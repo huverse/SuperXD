@@ -1,7 +1,9 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 import 'package:superxd/device/campus_notifications.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/sync_record.dart';
 
 // 自动同步发现变化时的系统通知（实现 domain 的 SyncNotices，人工决策见 domain/sync_record.dart）：单独一个通知渠道「同步结果」，
@@ -12,6 +14,7 @@ const syncRecordsPayload = 'sync_records';
 class SyncNotifications implements SyncNotices {
   SyncNotifications([FlutterLocalNotificationsPlugin? plugin]) : _plugin = plugin ?? FlutterLocalNotificationsPlugin();
   final FlutterLocalNotificationsPlugin _plugin;
+  static const _ohosReminder = MethodChannel('superxd/course_reminder');
   // 课前提醒用 610000 起的一段，这里另取一个。
   static const _id = 620000;
   static const _details = NotificationDetails(
@@ -27,6 +30,19 @@ class SyncNotifications implements SyncNotices {
   Future<void> show(SyncRecord record) async {
     final notice = syncRecordNotice(record);
     if (notice == null) return;
+    if (campusIsOhos) {
+      try {
+        final shown = await _ohosReminder.invokeMethod<bool>('showSyncNotice', {
+          'title': notice.title,
+          'body': notice.body,
+          'payload': syncRecordsPayload,
+        });
+        campusLog(shown == true ? '[SyncNotices] action=show changes=${record.changes.length}' : '[SyncNotices] action=show skipped=permission');
+      } catch (error, stack) {
+        campusLog('[SyncNotices] action=show errorType=${error.runtimeType}\n$stack');
+      }
+      return;
+    }
     await initializeCampusNotifications(_plugin);
     final allowed = switch ((_android, _ios)) {
       (final android?, _) => await android.areNotificationsEnabled() ?? false,
@@ -44,6 +60,9 @@ class SyncNotifications implements SyncNotices {
   // 打开自动同步时顺带申请通知权限（同课前提醒，只在用户打开时问）；给了返回真。
   @override
   Future<bool> request() async {
+    if (campusIsOhos) {
+      return await _ohosReminder.invokeMethod<bool>('requestNotifications') ?? false;
+    }
     await initializeCampusNotifications(_plugin);
     return await (_android?.requestNotificationsPermission() ?? _ios?.requestPermissions(alert: true, sound: true)) ?? false;
   }

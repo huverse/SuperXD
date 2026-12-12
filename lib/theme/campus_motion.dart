@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 
 import 'package:superxd/theme/native_glass.dart';
 
@@ -80,6 +81,8 @@ class _FirstFrameClock {
   bool _measuring = false;
   Duration _lastElapsed = Duration.zero;
   Duration _skipped = Duration.zero;
+  Duration? _lastFrameTs;
+  Duration? _lastStartTime;
   bool _firstStep = false;
   bool _wasHeld = false;
   int _onstageFrames = 0;
@@ -134,16 +137,38 @@ class _FirstFrameClock {
     return (_fallbackFrame, _fallbackFirstSlow, _fallbackSlow, _fallbackOnstageGuardSlow);
   }
 
+  void _emit(Duration elapsed) {
+    final adjusted = elapsed > _skipped ? elapsed - _skipped : Duration.zero;
+    onTick(adjusted);
+  }
+
   void tick(Duration elapsed) {
-    // 每次开始（推入、返回、跟手松手后的续接）第一拍的 elapsed 都是零。
-    if (elapsed == Duration.zero) {
+    // 识别新一轮动画启动（含在 persistentCallbacks/build 期调 Ticker.start 导致首拍 elapsed > 0 的场景，
+    // 此时 Ticker._startTime 已立即锁定为当帧时间戳，绝不可沿用上一轮残留的 _skipped 造成负 elapsed 断言崩溃）。
+    final frameTs = SchedulerBinding.instance.currentFrameTimeStamp;
+    final startTime = frameTs - elapsed;
+    final frameAdvanced = _lastFrameTs != null && frameTs != _lastFrameTs;
+    final isNewRun = elapsed == Duration.zero ||
+        _lastStartTime == null ||
+        elapsed < _lastElapsed ||
+        (frameAdvanced && startTime != _lastStartTime);
+    _lastFrameTs = frameTs;
+    if (isNewRun) {
+      _lastStartTime = startTime;
       _skipped = Duration.zero;
       _lastElapsed = Duration.zero;
       _firstStep = true;
       _onstageFrames = 0;
       _wasHeld = holdWhile?.call() ?? false;
       _startMark();
-      onTick(Duration.zero);
+      if (elapsed == Duration.zero || _wasHeld) {
+        _skipped = elapsed;
+        _lastElapsed = elapsed;
+        onTick(Duration.zero);
+        return;
+      }
+      _lastElapsed = elapsed;
+      onTick(elapsed);
       return;
     }
     final held = holdWhile?.call() ?? false;
@@ -174,7 +199,7 @@ class _FirstFrameClock {
       _firstStep = true;
       _startMark();
       _lastElapsed = elapsed;
-      onTick(elapsed - _skipped);
+      _emit(elapsed);
       return;
     }
     if (guardOnstageFrames > 0 && _onstageFrames < guardOnstageFrames) {
@@ -191,7 +216,7 @@ class _FirstFrameClock {
         _startMark();
       }
       _lastElapsed = elapsed;
-      onTick(elapsed - _skipped);
+      _emit(elapsed);
       return;
     }
     final adjustedBefore = _lastElapsed - _skipped;
@@ -211,7 +236,7 @@ class _FirstFrameClock {
       }
     }
     _lastElapsed = elapsed;
-    onTick(elapsed - _skipped);
+    _emit(elapsed);
   }
 }
 
@@ -266,7 +291,7 @@ class CampusMotion extends StatefulWidget {
         TickerMode.valuesOf(context).enabled &&
         (scope?.foreground ?? true) &&
         !(scope?.lowPower ?? false) &&
-        (ModalRoute.of(context)?.isCurrent ?? true);
+        (ModalRoute.isCurrentOf(context) ?? true);
   }
   @override
   State<CampusMotion> createState() => _CampusMotionState();
@@ -344,4 +369,158 @@ class _DecorTick extends ChangeNotifier {
     _timer?.cancel();
     _timer = null;
   }
+}
+
+// HarmonyOS LTPO 高刷动态投票桥：CPF Flutter SDK 的 recordTranslateVelocity 仅覆盖 PageRoute 与 Scroll，
+// 组件级水平滑动（如底栏 AnimatedBranches 切栏与侧栏 CampusSideDrawer 展开/收起）未向原生 flutter/nativevsync
+// 上报平移速度，导致 LTPO 屏停在 60Hz（16.7ms）。这里通过标准 MethodChannel('flutter/nativevsync') 在动画进行期间
+// 按帧合并上报真实逻辑像素速度（vp/s），动画结束即停止上报，不锁死高刷，且不依赖任何 OHOS 分支专用 Dart API。
+const _ohosNativeVsyncChannel = MethodChannel('flutter/nativevsync');
+const _ohosLtpoOn = 1;
+
+enum _OhosLtpoState { unknown, checking, enabled, disabled }
+
+_OhosLtpoState _ohosLtpoState = _OhosLtpoState.unknown;
+double _ohosPendingVelocity = 0;
+bool _ohosFlushScheduled = false;
+
+@visibleForTesting
+void resetOhosTranslateVelocityStateForTest() {
+  _ohosLtpoState = _OhosLtpoState.unknown;
+  _ohosPendingVelocity = 0;
+  _ohosFlushScheduled = false;
+}
+
+void _flushOhosTranslateVelocity() {
+  _ohosFlushScheduled = false;
+  final velocity = _ohosPendingVelocity;
+  _ohosPendingVelocity = 0;
+  if (velocity <= 0 || _ohosLtpoState != _OhosLtpoState.enabled) return;
+  unawaited(
+    _ohosNativeVsyncChannel
+        .invokeMethod<void>('sendVelocity', <String, Object>{
+          'type': 'translate',
+          'velocity': velocity,
+        })
+        .catchError((Object _) {}),
+  );
+}
+
+void _scheduleOhosVelocityFlush() {
+  if (_ohosFlushScheduled) return;
+  if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.idle) {
+    _flushOhosTranslateVelocity();
+    return;
+  }
+  _ohosFlushScheduled = true;
+  SchedulerBinding.instance.addPostFrameCallback((_) => _flushOhosTranslateVelocity());
+}
+
+void reportOhosTranslateVelocity(double logicalPxPerSec) {
+  if (!campusOhos || !logicalPxPerSec.isFinite || logicalPxPerSec <= 0) return;
+  if (_ohosLtpoState == _OhosLtpoState.disabled) return;
+  if (logicalPxPerSec > _ohosPendingVelocity) {
+    _ohosPendingVelocity = logicalPxPerSec;
+  }
+  if (_ohosLtpoState == _OhosLtpoState.enabled) {
+    _scheduleOhosVelocityFlush();
+    return;
+  }
+  if (_ohosLtpoState == _OhosLtpoState.checking) return;
+  _ohosLtpoState = _OhosLtpoState.checking;
+  unawaited(
+    _ohosNativeVsyncChannel.invokeMethod<num>('checkLTPOSwitchStatus').then(
+      (status) {
+        if (status?.toInt() == _ohosLtpoOn) {
+          _ohosLtpoState = _OhosLtpoState.enabled;
+          if (_ohosPendingVelocity > 0) _scheduleOhosVelocityFlush();
+        } else {
+          _ohosLtpoState = _OhosLtpoState.disabled;
+          _ohosPendingVelocity = 0;
+        }
+      },
+      onError: (Object _) {
+        _ohosLtpoState = _OhosLtpoState.disabled;
+        _ohosPendingVelocity = 0;
+      },
+    ),
+  );
+}
+
+double _ohosViewportLogicalWidth() {
+  final view = WidgetsBinding.instance.platformDispatcher.views.firstOrNull;
+  if (view == null || view.devicePixelRatio <= 0) return 390.0;
+  final width = view.physicalSize.width / view.devicePixelRatio;
+  return width > 0 ? width : 390.0;
+}
+
+class OhosTranslateVelocityTracker {
+  double? _lastProgress;
+  Duration? _lastStamp;
+
+  void reset() {
+    _lastProgress = null;
+    _lastStamp = null;
+  }
+
+  /// 在动画起跑首拍先给一次基于位移和时长的初速投票，让首帧之后的次拍即可切入 120Hz。
+  void start({
+    double initialProgress = 0,
+    double? spanLogicalPx,
+    Duration duration = const Duration(milliseconds: 300),
+  }) {
+    if (!campusOhos) return;
+    _lastProgress = initialProgress;
+    _lastStamp = SchedulerBinding.instance.currentFrameTimeStamp;
+    final span = spanLogicalPx ?? _ohosViewportLogicalWidth();
+    final seconds = duration.inMicroseconds / 1000000.0;
+    if (span > 0 && seconds > 0) {
+      reportOhosTranslateVelocity(span / seconds);
+    }
+  }
+
+  /// 在动画每一帧上报真实瞬时平移速度（vp/s）。
+  void sample(double progress, {double? spanLogicalPx}) {
+    if (!campusOhos) return;
+    final now = SchedulerBinding.instance.currentFrameTimeStamp;
+    final prevProgress = _lastProgress;
+    final prevStamp = _lastStamp;
+    _lastProgress = progress;
+    _lastStamp = now;
+    if (prevProgress == null || prevStamp == null) return;
+    final dtMicros = (now - prevStamp).inMicroseconds;
+    if (dtMicros <= 0) return;
+    final span = spanLogicalPx ?? _ohosViewportLogicalWidth();
+    final deltaPx = (progress - prevProgress).abs() * span;
+    if (deltaPx <= 0) return;
+    reportOhosTranslateVelocity(deltaPx * 1000000.0 / dtMicros);
+  }
+}
+
+// 零开销叶子监听节点：仅负责读取 ModalRoute.of(context)?.secondaryAnimation 并在变化时回调给父状态，
+// 避免父级页面状态直接订阅 ModalRoute.of 而在子路由推入/返回第 0 帧整页重建与重跑 LayoutBuilder。
+class CampusRouteCoverObserver extends StatefulWidget {
+  const CampusRouteCoverObserver({super.key, required this.onSecondaryChanged});
+  final ValueChanged<Animation<double>?> onSecondaryChanged;
+
+  @override
+  State<CampusRouteCoverObserver> createState() => _CampusRouteCoverObserverState();
+}
+
+class _CampusRouteCoverObserverState extends State<CampusRouteCoverObserver> {
+  Animation<double>? _last;
+  bool _reported = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = ModalRoute.of(context)?.secondaryAnimation;
+    if (_reported && identical(next, _last)) return;
+    _reported = true;
+    _last = next;
+    widget.onSecondaryChanged(next);
+  }
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
 }

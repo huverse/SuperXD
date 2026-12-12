@@ -3,16 +3,20 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:ui';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as path;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/app_background_sync.dart';
 import 'package:superxd/application/auto_sync.dart';
+import 'package:superxd/device/sync_notifications.dart';
 import 'package:superxd/domain/auto_sync.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/schedule_store.dart';
+import 'package:superxd/domain/sync_record.dart';
 import 'package:superxd/edu/kingo_client.dart';
 import 'package:superxd/edu/parse_schedule.dart';
 import 'package:superxd/edu/parse_terms.dart';
@@ -197,6 +201,7 @@ void main() {
     Future<void> signInWithAutoSync() async {
       final gateway = await open();
       expect((await gateway.login('A', 'secret')).ok, isTrue);
+      client.cancels = 0;
       expect((await gateway.saveAutoSyncSetting(const AutoSyncSetting(enabled: true, years: {'2026'}, contents: {SyncContent.schedule}))).ok, isTrue);
       await gateway.close();
     }
@@ -252,11 +257,159 @@ void main() {
       expect((await status()).lastAttemptAt, isNull);
     });
   });
+
+  group('HarmonyOS 后台自动同步', () {
+    test('无界面同步日志/开发者目录与前台一致落在 device_only，且 WorkAbility 支持转交前台与无界面拉起', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      debugCampusOsOverride = CampusOs.ohos;
+      addTearDown(() => debugCampusOsOverride = null);
+
+      final support = Directory('/data/storage/el2/base/files');
+      expect(backgroundDeviceOnlyDirectory(support).path, path.join(support.path, 'device_only'));
+
+      final foreground = await claimAccountStore();
+      const channel = MethodChannel('superxd/background_sync');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+      // 尚未 attach AutoSync 时返回 false（前台未就绪），不挂起。
+      final codec = const StandardMethodCodec();
+      Future<Object?> invokeFromNative(String method, Object? args) async {
+        final completer = Completer<Object?>();
+        await messenger.handlePlatformMessage(
+          channel.name,
+          codec.encodeMethodCall(MethodCall(method, args)),
+          (ByteData? reply) => completer.complete(reply == null ? null : codec.decodeEnvelope(reply)),
+        );
+        return completer.future;
+      }
+
+      expect(await invokeFromNative('runSync', {'deadlineMs': DateTime.now().add(const Duration(minutes: 1)).millisecondsSinceEpoch}), isFalse);
+
+      final autoSync = _RecordingAutoSync()..gate.complete();
+      foreground.attach(autoSync);
+      expect(await invokeFromNative('runSync', {'deadlineMs': DateTime.now().add(const Duration(minutes: 1)).millisecondsSinceEpoch}), isTrue);
+      expect(autoSync.started.isCompleted, isTrue);
+
+      // SyncNotifications 在鸿蒙上经 superxd/course_reminder 原生通知发送，不触碰 flutter_local_notifications。
+      final reminderCalls = <MethodCall>[];
+      const reminderChannel = MethodChannel('superxd/course_reminder');
+      messenger.setMockMethodCallHandler(reminderChannel, (call) async {
+        reminderCalls.add(call);
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(reminderChannel, null));
+
+      expect(await SyncNotifications().request(), isTrue);
+      await SyncNotifications().show(SyncRecord(
+        at: DateTime.utc(2026, 9, 14, 8),
+        trigger: SyncTrigger.auto,
+        changes: const [GradeSyncChange(termKey: '2026-0', termLabel: '合成学期', added: ['高等数学 95'], counts: (1, 0))],
+      ));
+      expect(reminderCalls.map((call) => call.method), ['requestNotifications', 'showSyncNotice']);
+
+      final workSource = File('ohos/entry/src/main/ets/work/SuperXdSyncWorkAbility.ets').readAsStringSync();
+      expect(
+        workSource,
+        allOf(
+          contains('runForegroundSync'),
+          contains('cancelForegroundSync'),
+          contains('ohosAutoSyncEntrypoint'),
+          contains('executeDartCallback'),
+          contains('onWorkStop'),
+          contains('SuperXdLiveViewPlugin.reconcileWithContext'),
+        ),
+      );
+      foreground.disposeForTest();
+    });
+
+    test('转交前台执行的同步在收到 onWorkStop stopSync 信号后立即在检查点停下', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      debugCampusOsOverride = CampusOs.ohos;
+      addTearDown(() => debugCampusOsOverride = null);
+
+      final foreground = await claimAccountStore();
+      addTearDown(foreground.disposeForTest);
+      final autoSync = _RecordingAutoSync();
+      foreground.attach(autoSync);
+
+      final runFuture = foreground.handleOhosWorkCall(MethodCall('runSync', {
+        'deadlineMs': DateTime.now().add(const Duration(minutes: 2)).millisecondsSinceEpoch,
+        'runId': 42,
+      }));
+      await autoSync.started.future;
+      expect(autoSync.keepGoing!(), isTrue);
+
+      // 不匹配的 runId 不应误伤当前同步。
+      await foreground.handleOhosWorkCall(const MethodCall('stopSync', {
+        'runId': 99,
+        'reason': 'stale_work',
+      }));
+      expect(autoSync.keepGoing!(), isTrue);
+
+      // 匹配的 runId 立即令 keepGoing() 返回 false。
+      await foreground.handleOhosWorkCall(const MethodCall('stopSync', {
+        'runId': 42,
+        'reason': 'work_stopped',
+      }));
+      expect(autoSync.keepGoing!(), isFalse);
+
+      autoSync.gate.complete();
+      expect(await runFuture, isTrue);
+    });
+
+    test('转交前台的内置青果同步在收到匹配 runId 的 stopSync 时立即中断在途 HTTP', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      debugCampusOsOverride = CampusOs.ohos;
+      addTearDown(() => debugCampusOsOverride = null);
+
+      final dir = await Directory.systemTemp.createTemp('ohos-kingo-cancel-');
+      addTearDown(() => dir.delete(recursive: true));
+      final client = _Client();
+      final gateway = AccountGateway(
+        store: await AccountStore.open(directory: path.join(dir.path, 'databases')),
+        clientFactory: () => client,
+      );
+      addTearDown(gateway.close);
+      expect((await gateway.login('A', 'secret')).ok, isTrue);
+      client.cancels = 0;
+
+      final foreground = await claimAccountStore();
+      addTearDown(foreground.disposeForTest);
+      final autoSync = _RecordingAutoSync(gateway: gateway);
+      foreground.attach(autoSync);
+
+      final runFuture = foreground.handleOhosWorkCall(MethodCall('runSync', {
+        'deadlineMs': DateTime.now().add(const Duration(minutes: 2)).millisecondsSinceEpoch,
+        'runId': 77,
+      }));
+      await autoSync.started.future;
+      expect(client.cancels, 0);
+
+      // 不匹配的 runId 不中断青果在途请求。
+      await foreground.handleOhosWorkCall(const MethodCall('stopSync', {
+        'runId': 88,
+        'reason': 'stale',
+      }));
+      expect(autoSync.keepGoing!(), isTrue);
+      expect(client.cancels, 0);
+
+      // 匹配的 runId 立即中断内置青果在途请求并令检查点停止。
+      await foreground.handleOhosWorkCall(const MethodCall('stopSync', {
+        'runId': 77,
+        'reason': 'work_stopped',
+      }));
+      expect(autoSync.keepGoing!(), isFalse);
+      expect(client.cancels, 1);
+
+      autoSync.gate.complete();
+      expect(await runFuture, isTrue);
+    });
+  });
 }
 
 // 只记下前台那一轮被怎么调用，等测试放行才结束。
 class _RecordingAutoSync extends AutoSync {
-  _RecordingAutoSync() : super(gateway: _UnusedGateway());
+  _RecordingAutoSync({CampusGateway? gateway}) : super(gateway: gateway ?? _UnusedGateway());
   final started = Completer<void>();
   final gate = Completer<void>();
   Object? failure;
@@ -279,6 +432,13 @@ class _Client extends KingoClient {
   _Client() : super(base: 'https://school.example/edu');
   int logins = 0;
   int reads = 0;
+  int cancels = 0;
+
+  @override
+  void cancelRequests() {
+    cancels++;
+    super.cancelRequests();
+  }
 
   @override
   Future<KingoProfile> fetchProfile() async => KingoProfile(userCode: 'internal-A', xn: _term.xn, xq: _term.xq, loginId: 'A');

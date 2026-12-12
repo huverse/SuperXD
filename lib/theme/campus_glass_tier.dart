@@ -123,9 +123,11 @@ class CampusGlassGuard {
   }
 
   // 显示自检：截 Flutter 画面里的一块（物理像素），返回近乎纯黑的像素占比；没有实现或截不到为空。
+  // HarmonyOS 的 StandardMessageCodec 会把整数值 0.0 / 1.0 编成 int，按 num 解再转 double 避免 _TypeError。
   static Future<double?> probe(Rect area) async {
     try {
-      return await _channel.invokeMethod<double>('probe', {'left': area.left.round(), 'top': area.top.round(), 'width': area.width.round(), 'height': area.height.round()});
+      final ratio = await _channel.invokeMethod<num>('probe', {'left': area.left.round(), 'top': area.top.round(), 'width': area.width.round(), 'height': area.height.round()});
+      return ratio?.toDouble();
     } catch (error, stack) {
       campusLog('[CampusGlass] action=probe errorType=${error.runtimeType}\n$stack');
       return null;

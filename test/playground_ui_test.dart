@@ -18,6 +18,8 @@ import 'package:superxd/playground/puzzle/hanoi/hanoi_rules.dart';
 import 'package:superxd/playground/puzzle/mines/mines_page.dart';
 import 'package:superxd/playground/puzzle/nonogram/nonogram_page.dart';
 import 'package:superxd/playground/puzzle/nonogram/nonogram_rules.dart';
+import 'package:superxd/playground/puzzle/pour/pour_page.dart';
+import 'package:superxd/playground/puzzle/pour/pour_rules.dart';
 import 'package:superxd/playground/puzzle_rules.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
@@ -57,6 +59,28 @@ Future<void> _hanoiTap(WidgetTester tester, HanoiMove move) async {
 }
 
 void main() {
+  for (final firstBest in [false, true]) {
+    testWidgets('游乐场列表保持可见时接收首次${firstBest ? '最佳成绩' : '最近玩过'}更新', (tester) async {
+      final store = PlaygroundStore.memory();
+      addTearDown(store.dispose);
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: PlaygroundPage(store: store, games: [_game('hanoi')], groups: playgroundGroups),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text('最近玩过'), findsNothing);
+      if (firstBest) {
+        await store.finish('hanoi', PuzzleTier.entry, millis: 65000, at: DateTime.utc(2026));
+        await tester.pumpAndSettle();
+        expect(find.textContaining(playDuration(const Duration(seconds: 65))), findsOneWidget);
+      } else {
+        await store.opened('hanoi');
+        await tester.pumpAndSettle();
+        expect(find.widgetWithText(OutlinedButton, '汉诺塔'), findsOneWidget);
+      }
+    });
+  }
+
   testWidgets('首页按子类分组、只列已登记的游戏，点卡片进对局页，最近玩过记下来', (tester) async {
     final store = PlaygroundStore.memory();
     final router = GoRouter(initialLocation: '/playground', routes: [
@@ -559,7 +583,7 @@ void main() {
     skipped.dispose();
   });
 
-  testWidgets('外壳读好本机记录就在后台出第一道题交给对局页（等的时候已有顶栏）；后台迟迟没出好就由对局页当场出；画线入杯不备', (tester) async {
+  testWidgets('外壳读好本机记录就在后台出第一道题交给对局页（等的时候已有顶栏）；后台迟迟没出好就由对局页当场出', (tester) async {
     final store = PlaygroundStore.memory();
     Widget host(String id) => MaterialApp(theme: campusTheme(), home: PlaygroundGameHost(key: ValueKey(id), game: _game(id), store: store));
     await tester.pumpWidget(host('hanoi'));
@@ -582,9 +606,25 @@ void main() {
     await tester.pump();
     expect(tester.widget<NonogramPage>(find.byType(NonogramPage)).first, isNull);
 
-    await tester.pumpWidget(host('pour'));
-    await tester.pump();
+    await tester.pumpWidget(host('schulte'));
+    await tester.pumpAndSettle();
     expect(find.text('正在准备'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('画线入杯在主线程分帧出题，准备时可返回，首题与种子吻合', (tester) async {
+    final store = PlaygroundStore.memory();
+    addTearDown(store.dispose);
+    final host = PlaygroundGameHost(game: _game('pour'), store: store);
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: host));
+    expect(find.byTooltip('返回'), findsOneWidget);
+    for (var i = 0; i < 200 && find.byType(PourPage).evaluate().isEmpty; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    final first = tester.widget<PourPage>(find.byType(PourPage)).first!;
+    final expected = const PourRules().generate(first.seed, first.tier);
+    expect(const PourRules().encodePuzzle(first.draw.puzzle! as PourPuzzle), const PourRules().encodePuzzle(expected.puzzle));
+    expect(first.draw.solution, expected.solution);
     await tester.pumpWidget(const SizedBox());
   });
 

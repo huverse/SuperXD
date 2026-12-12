@@ -9,6 +9,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/nearby_radio.dart';
 
 // 面对面私信的蓝牙低功耗传输（人工决策见 social/nearby_service.dart）：插件 bluetooth_low_energy（中心与外围两种角色，安卓与 iOS）。
@@ -138,6 +139,10 @@ class BleNearbyRadio implements NearbyRadio {
   Future<void> start({required Uint8List Function() presence, required Future<bool> Function(Uint8List payload) onPayload}) async {
     _presenceOf = presence;
     _onPayload = onPayload;
+    if (campusIsOhos) {
+      _set(NearbyRadioState.unsupported);
+      return;
+    }
     if (_state == NearbyRadioState.ready || _state == NearbyRadioState.starting) return;
     final generation = ++_generation;
     _set(NearbyRadioState.starting);

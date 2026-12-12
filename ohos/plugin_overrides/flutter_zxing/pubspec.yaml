@@ -1,0 +1,10 @@
+name: flutter_zxing
+description: HarmonyOS no-op stub for flutter_zxing; QR scanning on HarmonyOS uses native @kit.ScanKit.
+publish_to: none
+version: 3.1.1
+
+environment:
+  sdk: ^3.13.2
+
+dependencies:
+  camera: ^0.12.2

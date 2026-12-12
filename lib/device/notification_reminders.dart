@@ -1,11 +1,13 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:timezone/timezone.dart' as tz;
 
 import 'package:superxd/device/campus_notifications.dart';
 import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/course_reminder.dart';
 
 // 课前提醒的系统实现：flutter_local_notifications 定时通知，开机后由插件的接收器重新排定。
@@ -15,6 +17,7 @@ class NotificationReminders implements CourseReminderPort {
   NotificationReminders({FlutterLocalNotificationsPlugin? plugin}) : _plugin = plugin ?? FlutterLocalNotificationsPlugin();
   final FlutterLocalNotificationsPlugin _plugin;
   static const _live = MethodChannel('superxd/course_live');
+  static const _ohosReminder = MethodChannel('superxd/course_reminder');
   static const _idBase = 610000;
   static const _details = NotificationDetails(
     android: AndroidNotificationDetails(
@@ -41,6 +44,21 @@ class NotificationReminders implements CourseReminderPort {
 
   @override
   Future<ReminderCapability> capability() async {
+    if (campusIsOhos) {
+      final raw = await _ohosReminder.invokeMapMethod<String, Object?>('capability');
+      Map<String, Object?>? live;
+      try {
+        live = await _live.invokeMapMethod<String, Object?>('capability');
+      } catch (_) {
+      }
+      return ReminderCapability(
+        notifications: raw?['notifications'] == true,
+        exact: raw?['exact'] != false,
+        live: live?['live'] == true || raw?['live'] == true,
+        liveAllowed: live?['allowed'] == true || raw?['liveAllowed'] == true,
+        limit: raw?['limit'] is int ? raw!['limit']! as int : 28,
+      );
+    }
     await _initialize();
     final android = _android, ios = _ios;
     if (android == null && ios == null) return const ReminderCapability(notifications: false, exact: false);
@@ -57,12 +75,14 @@ class NotificationReminders implements CourseReminderPort {
 
   @override
   Future<bool> requestNotifications() async {
+    if (campusIsOhos) return await _ohosReminder.invokeMethod<bool>('requestNotifications') ?? false;
     await _initialize();
     return await (_android?.requestNotificationsPermission() ?? _ios?.requestPermissions(alert: true, sound: true)) ?? false;
   }
 
   @override
   Future<void> requestExact() async {
+    if (campusIsOhos) return;
     await _initialize();
     await _android?.requestExactAlarmsPermission();
   }
@@ -70,8 +90,69 @@ class NotificationReminders implements CourseReminderPort {
   @override
   Future<void> requestLive() => _live.invokeMethod<void>('openSettings');
 
+  // HarmonyOS reminderAgentManager.ReminderRequestCalendar.dateTime 使用设备本地时区：
+  // 必须将绝对触发时刻（fireAt UTC）转换为设备本地时间（toLocal()）并同步传绝对时间戳 fireAtMs，
+  // 签名一并纳入设备本地时区偏移，确保切换时区后自动重排。
+  @visibleForTesting
+  static List<Map<String, Object>> buildOhosReminderItems(
+    List<PlannedReminder> reminders, {
+    DateTime? now,
+    int limit = 28,
+    DateTime Function(DateTime utc)? toDeviceLocal,
+  }) {
+    final reference = (now ?? DateTime.now()).toUtc();
+    final convert = toDeviceLocal ?? (DateTime dt) => dt.toLocal();
+    final desired = reminders.where((reminder) => reminder.fireAt.toUtc().isAfter(reference)).take(limit);
+    return [
+      for (final reminder in desired)
+        () {
+          final local = convert(reminder.fireAt.toUtc());
+          return <String, Object>{
+            'title': reminder.title,
+            'body': reminder.body,
+            'fireAtMs': reminder.fireAt.toUtc().millisecondsSinceEpoch,
+            'year': local.year,
+            'month': local.month,
+            'day': local.day,
+            'hour': local.hour,
+            'minute': local.minute,
+          };
+        }(),
+    ];
+  }
+
+  @visibleForTesting
+  static String buildOhosReminderSignature(List<Map<String, Object>> items, {Duration? localOffset}) => jsonEncode({
+    'tzOffsetMin': (localOffset ?? DateTime.now().timeZoneOffset).inMinutes,
+    'items': items,
+  });
+
   @override
   Future<void> replace(List<PlannedReminder> reminders, {required bool exact, required bool live}) async {
+    if (campusIsOhos) {
+      final encoded = buildOhosReminderItems(reminders);
+      final signature = buildOhosReminderSignature(encoded);
+      await _ohosReminder.invokeMethod<void>('replace', {'items': encoded, 'signature': signature});
+      try {
+        await _live.invokeMethod<void>('replace', {
+          'items': jsonEncode([
+            if (live)
+              for (final reminder in reminders.take(28))
+                {
+                  'key': reminder.occurrence.key,
+                  'fireAt': reminder.fireAt.millisecondsSinceEpoch,
+                  'start': reminder.occurrence.start.millisecondsSinceEpoch,
+                  'end': reminder.occurrence.end.millisecondsSinceEpoch,
+                  'title': reminder.title,
+                  'before': reminder.body,
+                  'during': ['上课中 · 至${formatCampusClock(reminder.occurrence.end)}', if (reminder.occurrence.meeting.place.isNotEmpty) reminder.occurrence.meeting.place].join(' · '),
+                },
+          ]),
+        });
+      } catch (_) {
+      }
+      return;
+    }
     await _initialize();
     final now = DateTime.now();
     final desired = live && _ios == null

@@ -1,0 +1,33 @@
+name: superxd_ohos_federated
+description: Isolated HarmonyOS federated plugin bundle for SuperXD OHOS builds.
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: ^3.13.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  connectivity_plus_harmonyos: ^7.3.2
+  device_info_plus_harmonyos: ^13.3.0
+  file_selector_ohos:
+    path: ../../../.dart_tool/ohos_vendor/flutter_packages/packages/file_selector/file_selector_ohos
+  flutter_secure_storage_ohos:
+    git:
+      url: https://gitcode.com/CPF-Flutter/fluttertpc_flutter_secure_storage.git
+      ref: br_v11.2.0_ohos_dev
+      path: flutter_secure_storage_ohos
+  image_picker_harmonyos: ^1.2.4
+  package_info_plus_harmonyos: ^10.2.2
+  path_provider_harmonyos: ^2.1.6
+  permission_handler_harmonyos: ^13.0.2
+  sqflite_ohos:
+    git:
+      url: https://gitcode.com/CPF-Flutter/flutter_sqflite.git
+      ref: br_v2.4.2_ohos_dev
+      path: sqflite_ohos
+  url_launcher_harmonyos: ^6.3.3
+  video_player_harmonyos: ^2.14.1
+  wakelock_plus_harmonyos: ^1.8.2
+  webview_flutter_harmonyos: ^4.14.1

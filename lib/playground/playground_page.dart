@@ -17,6 +17,7 @@ import 'package:superxd/playground/playground_game.dart';
 import 'package:superxd/playground/playground_store.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_surface.dart';
@@ -48,17 +49,100 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
   var _challenge = false;
   var _challengeMounted = false;
   StreamSubscription<void>? _unlockChanges;
+  final _recentVersion = ValueNotifier<int>(0);
+  final _bestVersion = ValueNotifier<int>(0);
+  late int _seenRecentRevision;
+  late int _seenBestRevision;
+  Animation<double>? _covering;
+  var _recentDirty = false;
+  var _bestDirty = false;
+  var _unlockDirty = false;
 
   @override
   void initState() {
     super.initState();
+    _watchStore();
     _unlockChanges = widget.unlocks?.changes.listen((_) {
-      if (mounted) setState(() {});
+      if (!mounted) return;
+      if (_isCovered) {
+        _unlockDirty = true;
+        return;
+      }
+      setState(() {});
     });
+  }
+
+  bool get _isCovered => !(_covering?.isDismissed ?? true);
+
+  void _watchStore() {
+    _seenRecentRevision = widget.store.recentRevision;
+    _seenBestRevision = widget.store.bestRevision;
+    widget.store.addListener(_onStoreChanged);
+  }
+
+  void _attachCovering(Animation<double>? covering) {
+    if (identical(covering, _covering)) return;
+    _covering?.removeStatusListener(_onCoveringStatus);
+    _covering = covering?..addStatusListener(_onCoveringStatus);
+  }
+
+  int _resolveColumns(BuildContext context, double maxWidth) {
+    final innerWidth = math.max(0.0, maxWidth - 32);
+    final least = campusTextWidth(context, '把一叠盘子挪到目标柱', style: const TextStyle(fontSize: 14)) + 20 + 28 + 20 + 12 + 24 + 20;
+    return innerWidth >= 2 * least + 12 ? 2 : 1;
+  }
+
+  @override
+  void didUpdateWidget(PlaygroundPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.store != widget.store) {
+      oldWidget.store.removeListener(_onStoreChanged);
+      _watchStore();
+    }
+  }
+
+  void _onStoreChanged() {
+    if (!mounted) return;
+    final recentChanged = widget.store.recentRevision != _seenRecentRevision;
+    final bestChanged = widget.store.bestRevision != _seenBestRevision;
+    if (!recentChanged && !bestChanged) return;
+    _seenRecentRevision = widget.store.recentRevision;
+    _seenBestRevision = widget.store.bestRevision;
+    // 转场途中不挪动列表。对局已完全盖住首页时局部更新，避免返回末帧同时重排和卸载棋盘。
+    if (_covering?.isAnimating ?? false) {
+      if (recentChanged) _recentDirty = true;
+      if (bestChanged) _bestDirty = true;
+      return;
+    }
+    if (recentChanged) _recentVersion.value++;
+    if (bestChanged) _bestVersion.value++;
+  }
+
+  void _onCoveringStatus(AnimationStatus status) {
+    if (status.isAnimating || !mounted) return;
+    if (_unlockDirty && status.isDismissed) {
+      _unlockDirty = false;
+      _recentDirty = false;
+      _bestDirty = false;
+      setState(() {});
+      return;
+    }
+    if (_recentDirty) {
+      _recentDirty = false;
+      _recentVersion.value++;
+    }
+    if (_bestDirty) {
+      _bestDirty = false;
+      _bestVersion.value++;
+    }
   }
 
   @override
   void dispose() {
+    widget.store.removeListener(_onStoreChanged);
+    _covering?.removeStatusListener(_onCoveringStatus);
+    _recentVersion.dispose();
+    _bestVersion.dispose();
     unawaited(_unlockChanges?.cancel());
     super.dispose();
   }
@@ -95,6 +179,7 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
         title: const Text('游乐场'),
       ),
       body: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        CampusRouteCoverObserver(onSecondaryChanged: _attachCovering),
         if (hub != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
@@ -117,34 +202,38 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
                 future: widget.store.ready,
                 builder: (context, snapshot) => !widget.store.isReady && snapshot.connectionState != ConnectionState.done
                     ? const CampusLoading(label: '正在准备游乐场')
-                    : ListenableBuilder(listenable: widget.store, builder: (context, _) => LayoutBuilder(
+                    // LayoutBuilder 放在 store 监听外层：游戏纪录变更只刷新列表内容，不重复触发 campusTextWidth 列数重算。
+                    : LayoutBuilder(
                         builder: (context, constraints) {
                           // 一张卡要放得下一句十个字的玩法不折行：按真实字体量，手机上与大字号下自然是一列（扣除列表左右各 16 内边距）。
-                          final innerWidth = math.max(0.0, constraints.maxWidth - 32);
-                          final least = campusTextWidth(context, '把一叠盘子挪到目标柱', style: const TextStyle(fontSize: 14)) + 20 + 28 + 20 + 12 + 24 + 20;
-                          final columns = innerWidth >= 2 * least + 12 ? 2 : 1;
-                          final recent = _recent;
+                          final columns = _resolveColumns(context, constraints.maxWidth);
                           final shown = _shown;
                           void handleOpen(PlaygroundGame game) => switch (_locked(game) ? _offer(game) : null) {
                             final offer? => unawaited(_openLocked(game, offer)),
                             null => _open(context, game),
                           };
-                          final builders = <Widget Function(BuildContext)>[];
-                          if (recent.isNotEmpty) {
-                            builders.add((context) => Padding(
-                              padding: const EdgeInsets.only(bottom: 24),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  Text('最近玩过', style: Theme.of(context).textTheme.titleMedium),
-                                  const SizedBox(height: 8),
-                                  Wrap(spacing: 8, runSpacing: 8, children: [
-                                    for (final game in recent) OutlinedButton.icon(onPressed: () => _open(context, game), icon: CampusIcon(game.icon), label: Text(game.name)),
-                                  ]),
-                                ],
-                              ),
-                            ));
-                          }
+                          final builders = <Widget Function(BuildContext)>[
+                            (_) => ListenableBuilder(
+                              listenable: _recentVersion,
+                              builder: (context, _) {
+                                final recent = _recent;
+                                if (recent.isEmpty) return const SizedBox.shrink();
+                                return Padding(
+                                  padding: const EdgeInsets.only(bottom: 24),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                                    children: [
+                                      Text('最近玩过', style: Theme.of(context).textTheme.titleMedium),
+                                      const SizedBox(height: 8),
+                                      Wrap(spacing: 8, runSpacing: 8, children: [
+                                        for (final game in recent) OutlinedButton.icon(onPressed: () => _open(context, game), icon: CampusIcon(game.icon), label: Text(game.name)),
+                                      ]),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                          ];
                           for (final group in widget.groups) {
                             final members = [for (final game in shown) if (game.group.id == group.id) game];
                             if (members.isEmpty) continue;
@@ -159,7 +248,7 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
                                 final game = members[start];
                                 builders.add((_) => Padding(
                                   padding: EdgeInsets.only(bottom: bottomGap),
-                                  child: _GameCard(game: game, store: widget.store, offer: _locked(game) ? _offer(game) : null, onOpen: handleOpen),
+                                  child: _GameCard(game: game, store: widget.store, bestVersion: _bestVersion, offer: _locked(game) ? _offer(game) : null, onOpen: handleOpen),
                                 ));
                               } else {
                                 final slice = members.sublist(start, math.min(start + columns, members.length));
@@ -169,7 +258,7 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
                                     for (var index = 0; index < columns; index++) ...[
                                       if (index > 0) const SizedBox(width: 12),
                                       Expanded(child: index < slice.length
-                                          ? _GameCard(game: slice[index], store: widget.store, offer: _locked(slice[index]) ? _offer(slice[index]) : null, onOpen: handleOpen)
+                                          ? _GameCard(game: slice[index], store: widget.store, bestVersion: _bestVersion, offer: _locked(slice[index]) ? _offer(slice[index]) : null, onOpen: handleOpen)
                                           : const SizedBox.shrink()),
                                     ],
                                   ])),
@@ -179,14 +268,13 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
                           }
                           return ListView.builder(
                             padding: EdgeInsets.fromLTRB(16, 8, 16, 16 + inset),
-                            addRepaintBoundaries: false,
                             addAutomaticKeepAlives: false,
                             scrollCacheExtent: const ScrollCacheExtent.pixels(220),
                             itemCount: builders.length,
                             itemBuilder: (context, index) => builders[index](context),
                           );
                         },
-                      )),
+                      ),
               ),
             ),
             TickerMode(
@@ -209,9 +297,10 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
 }
 
 class _GameCard extends StatelessWidget {
-  const _GameCard({required this.game, required this.store, required this.offer, required this.onOpen});
+  const _GameCard({required this.game, required this.store, required this.bestVersion, required this.offer, required this.onOpen});
   final PlaygroundGame game;
   final PlaygroundStore store;
+  final Listenable bestVersion;
   final RolloutUnlock? offer;
   final ValueChanged<PlaygroundGame> onOpen;
 
@@ -219,7 +308,6 @@ class _GameCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final secondary = TextStyle(fontSize: 14, color: palette.onSurfaceVariant);
-    final top = store.topBest(game.id);
     // 同百宝箱入口卡的规格：内边距 20、图标 28、图标与文字间距 20、右侧「›」。
     return CampusSurface(
       onTap: () => onOpen(game),
@@ -239,14 +327,22 @@ class _GameCard extends StatelessWidget {
               const SizedBox(width: 6),
               Expanded(child: DotSeparatedText(unlockTerms(offer), style: secondary)),
             ]),
-          ] else if (top != null) ...[
-            const SizedBox(height: 6),
-            Row(children: [
-              CampusIcon(CampusIcons.trophy, size: 16, color: palette.onSurfaceVariant),
-              const SizedBox(width: 6),
-              Flexible(child: Text('${top.tier.label} ${playDuration(Duration(milliseconds: top.best.millis), tenths: game.timeInTenths)}', style: secondary)),
-            ]),
-          ],
+          ] else
+            ListenableBuilder(
+              listenable: bestVersion,
+              builder: (context, _) {
+                final top = store.topBest(game.id);
+                if (top == null) return const SizedBox.shrink();
+                return Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Row(children: [
+                    CampusIcon(CampusIcons.trophy, size: 16, color: palette.onSurfaceVariant),
+                    const SizedBox(width: 6),
+                    Flexible(child: Text('${top.tier.label} ${playDuration(Duration(milliseconds: top.best.millis), tenths: game.timeInTenths)}', style: secondary)),
+                  ]),
+                );
+              },
+            ),
         ])),
         const SizedBox(width: 12),
         CampusIcon(CampusIcons.next, color: palette.onSurfaceVariant),
@@ -258,7 +354,7 @@ class _GameCard extends StatelessWidget {
 // 对局页的外壳：等本机记录读好再建对局页（对局页按记录取上次的档），打开时记进最近玩过。
 // [人工决策-2026-11-15 19:18:31] 用户选「外壳读本机记录时顺便在后台把第一道题出好」（推荐）：专家档出一道题几十到上百毫秒，
 // 以前在建对局页的那一帧里出，第一次打开会卡一下；现在读好记录就在另一个 isolate 里出第一道题，出好了交给对局页，界面不变。
-// 只给能进挑战的游戏备（规则是纯 Dart，见 challenge_rules.dart 的 challengeRules）：画线入杯的 forge2d 不是线程安全的、舒尔特出题瞬间完成，都由对局页当场出。
+// 只有纯 Dart 规则走 isolate。画线入杯的 forge2d 不是线程安全的，在当前线程分帧准备；舒尔特出题瞬间完成，由对局页当场出。
 // 后台最多等 firstPatience，isolate 起不来或慢得反常时不让人干等，照旧由对局页当场出。
 class PlaygroundGameHost extends StatefulWidget {
   const PlaygroundGameHost({super.key, required this.game, required this.store});
@@ -295,7 +391,8 @@ class _PlaygroundGameHostState extends State<PlaygroundGameHost> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (_recordedOpen || _routeAnimation != null) return;
-    final animation = ModalRoute.of(context)?.animation;
+    // 用非订阅式路由句柄读取 animation，避免 PlaygroundGameHost 在退场第 0 帧因 ModalRoute.isCurrent 变化整页重建对局棋盘。
+    final animation = peekCampusModalRoute(context)?.animation;
     if (animation == null || animation.isCompleted || MediaQuery.disableAnimationsOf(context)) {
       _scheduleRecordOpened();
       return;
@@ -325,14 +422,32 @@ class _PlaygroundGameHostState extends State<PlaygroundGameHost> {
 
   Future<PlayFirst?> _prepare() async {
     await widget.store.ready;
+    if (!mounted) return null;
+    final steps = widget.game.drawSteps;
     final rules = challengeRules[widget.game.id];
-    if (rules == null) return null;
+    if (steps == null && rules == null) return null;
     final tier = widget.store.tierOf(widget.game.id), seed = math.Random().nextInt(1 << 32);
+    if (steps != null) {
+      final frame = WidgetsBinding.instance;
+      final route = peekCampusModalRoute(context);
+      await frame.endOfFrame;
+      if (!mounted || route?.isActive == false) return null;
+      final budget = Stopwatch()..start();
+      for (final result in steps(seed, tier)) {
+        if (result != null) return (seed: seed, tier: tier, draw: result);
+        if (budget.elapsedMicroseconds >= 1400) {
+          await frame.endOfFrame;
+          if (!mounted || route?.isActive == false) return null;
+          budget.reset();
+        }
+      }
+      return null;
+    }
     final first = Completer<PlayFirst?>();
     _patience = Timer(PlaygroundGameHost.firstPatience, () {
       if (!first.isCompleted) first.complete(null);
     });
-    unawaited(playGenerateApart(rules, seed, tier).then((draw) {
+    unawaited(playGenerateApart(rules!, seed, tier).then((draw) {
       if (!first.isCompleted) first.complete((seed: seed, tier: tier, draw: draw));
     }, onError: (Object error, StackTrace stack) {
       campusLog('[Playground] action=first_draw errorType=${error.runtimeType}\n$stack');

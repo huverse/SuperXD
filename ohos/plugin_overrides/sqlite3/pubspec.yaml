@@ -1,0 +1,7 @@
+name: sqlite3
+description: No-op HarmonyOS stub for dev-only sqlite3 build hook; HarmonyOS runtime uses sqflite_ohos (@kit.ArkData).
+publish_to: none
+version: 3.6.0
+
+environment:
+  sdk: ^3.13.2

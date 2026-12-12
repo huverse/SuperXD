@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:sqflite/sqflite.dart';
 
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 
 class ToolboxStore {
@@ -14,7 +15,7 @@ class ToolboxStore {
       path,
       options: OpenDatabaseOptions(version: 2, rollbackActiveTransactionOnOpen: true,
       onConfigure: (database) async {
-        if (path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
+        if (!campusIsOhos && path != inMemoryDatabasePath && !path.startsWith(':memory:')) {
           await database.rawQuery('PRAGMA journal_mode = WAL');
           await database.execute('PRAGMA synchronous = NORMAL');
         }

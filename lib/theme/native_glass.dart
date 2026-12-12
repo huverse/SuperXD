@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -20,10 +21,41 @@ import 'package:superxd/theme/campus_symbols.dart';
 // 测试默认按安卓跑；要测 iOS 分支时设 debugDefaultTargetPlatformOverride。
 bool get campusIos => defaultTargetPlatform == TargetPlatform.iOS;
 
+// [人工决策-2026-12-10 21:00:00] 鸿蒙原生沉浸光感采用混合最优解：弹窗、菜单、日期选择走 API 26 系统原生沉浸光感
+// （targetSdkVersion >= 26.0.0 + module.json5 ohos.arkui.UIMaterial.state=enable，原生侧在 ohos/entry/.../SuperXdNativeUiPlugin.ets），
+// 共享 Dart 代码按 Platform.operatingSystem == 'ohos' 判别（官方 Flutter 3.47.2 无 TargetPlatform.ohos）。
+bool get campusOhos => debugCampusOhosOverride ?? Platform.operatingSystem == 'ohos';
+@visibleForTesting
+bool? debugCampusOhosOverride;
+
+// 弹窗、菜单与日期选择走原生系统浮层的平台（iOS Liquid Glass 与 HarmonyOS 26 原生沉浸光感）。
+bool get campusNativeOverlay => campusIos || campusOhos;
+
 // [人工决策-2026-11-09 20:07:11] 系统底栏只在 iOS 26 起用（Liquid Glass 悬浮底栏）；iOS 16–18 改用应用自绘的悬浮玻璃底栏（同安卓的 DragNavigationBar，
 // 用户选定，没选「仍用系统底栏只改外观」）：旧系统的 UITabBar 是贴底整条的白底加分割线，同应用里的悬浮玻璃对不上（11-09 iOS 18 截图），
 // 而 iOS 26 以前系统本来就没有玻璃底栏。自绘底栏照旧保留 iOS 习惯：点栏直接切、再点当前项回这一栏首页或滚回顶部。上一条的「底栏真玻璃」只在 iOS 26 起成立。
-bool get campusSystemTabBar => campusIos && campusIosVersion >= 26;
+// [人工决策-2026-12-10 22:45:00] 原生鸿蒙基于 HUAWEI Mate 80 Pro Max（API 26 Release）同屏真机 A/B 实测，用户选定 API 23+ 启用外挂原生 HdsTabs
+// （悬浮沉浸光感真玻璃折射 + 智感握姿左右跟手 + 温控自动降级，原生侧在 ohos/entry/.../SuperXdTabBarPlugin.ets 与 Index.ets），
+// API 17–22 自动回退自绘果冻 DragNavigationBar，与 iOS 26 / 16–18 架构完全对称。
+bool get campusSystemTabBar => (campusIos && campusIosVersion >= 26) || (campusOhos && campusOhosApiVersion >= 23);
+
+// 鸿蒙 SDK API 级别：启动时由 watchNativeLowPower 经 superxd/native_ui 的 materialInfo 写入精确的 deviceInfo.sdkApiVersion；
+// 在通道返回前按 Platform.operatingSystemVersion（如 OpenHarmony-7.0.0.130 → 26、6.1.x → 23）做同步兜底。
+int get campusOhosApiVersion => debugCampusOhosApiVersion ?? _ohosApiVersion.value;
+ValueListenable<int> get campusOhosApiChanges => _ohosApiVersion;
+@visibleForTesting
+int? debugCampusOhosApiVersion;
+final _ohosApiVersion = ValueNotifier<int>(_parseOhosApiFallback(Platform.operatingSystem == 'ohos' ? Platform.operatingSystemVersion : ''));
+
+int _parseOhosApiFallback(String osVersion) {
+  final match = RegExp(r'(\d+)\.(\d+)').firstMatch(osVersion);
+  if (match == null) return 0;
+  final major = int.tryParse(match.group(1) ?? '') ?? 0;
+  final minor = int.tryParse(match.group(2) ?? '') ?? 0;
+  if (major >= 7) return 26;
+  if (major == 6 && minor >= 1) return 23;
+  return 0;
+}
 
 // iOS 主版本号，只在真跑在 iOS 上时读系统（Platform.operatingSystemVersion 形如「Version 18.4.1 (Build 22E252)」）；
 // 测试与安卓上模拟 iOS 时当作最新系统，测试要模拟旧系统时设 debugCampusIosVersion。
@@ -107,7 +139,8 @@ Future<DateTime?> showNativeDatePicker({required String title, required String c
 // 让系统组件（弹窗、菜单、玻璃、分享面板）跟应用的深浅色与控件激活色走，而不是跟系统：应用可以固定浅色或深色。
 // 组合根套在 MaterialApp.builder 里，配色或深浅色一变就同步一次。
 class NativeAppearanceSync extends StatefulWidget {
-  const NativeAppearanceSync({super.key, required this.child});
+  const NativeAppearanceSync({super.key, required this.themeMode, required this.child});
+  final ThemeMode themeMode;
   final Widget child;
 
   @override
@@ -115,17 +148,41 @@ class NativeAppearanceSync extends StatefulWidget {
 }
 
 class _NativeAppearanceSyncState extends State<NativeAppearanceSync> {
-  (bool, int)? _sent;
+  (ThemeMode?, bool, int)? _sent;
+
+  @override
+  void didUpdateWidget(NativeAppearanceSync oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (campusOhos && oldWidget.themeMode != widget.themeMode) _sync();
+  }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!campusIos) return;
-    final palette = CampusPalette.of(context);
-    final look = (palette.isDark, palette.accent.toARGB32());
+    if (campusNativeOverlay) _sync();
+  }
+
+  void _sync() {
+    var palette = CampusPalette.of(context);
+    final mode = campusOhos ? widget.themeMode : null;
+    if (mode != null) {
+      // 鸿蒙会把应用覆盖色回传给 Flutter。即便颜色相同，也必须单独同步是否跟随系统。
+      final brightness = switch (mode) {
+        ThemeMode.system => MediaQuery.platformBrightnessOf(context),
+        ThemeMode.light => Brightness.light,
+        ThemeMode.dark => Brightness.dark,
+      };
+      palette = CampusPalette.byId(palette.id, brightness: brightness);
+    }
+    final look = (mode, palette.isDark, palette.accent.toARGB32());
     if (look == _sent) return;
     _sent = look;
-    _nativeUi.invokeMethod<void>('appearance', {'dark': look.$1, 'tint': look.$2}).catchError((Object error, StackTrace stack) {
+    _nativeUi.invokeMethod<void>('appearance', {
+      if (mode != null) 'mode': mode.name,
+      'dark': look.$2,
+      'tint': look.$3,
+    }).catchError((Object error, StackTrace stack) {
+      if (_sent == look) _sent = null;
       campusLog('[NativeUi] action=appearance errorType=${error.runtimeType}\n$stack');
     });
   }
@@ -171,6 +228,15 @@ Future<void> watchNativeLowPower() async {
   } catch (error, stack) {
     campusLog('[NativeUi] action=lowPower errorType=${error.runtimeType}\n$stack');
   }
+  if (campusOhos) {
+    try {
+      final info = await _nativeUi.invokeMapMethod<String, Object?>('materialInfo');
+      final api = info?['sdkApiVersion'];
+      if (api is num && api > 0) _ohosApiVersion.value = api.toInt();
+    } catch (error, stack) {
+      campusLog('[NativeUi] action=materialInfo errorType=${error.runtimeType}\n$stack');
+    }
+  }
 }
 
 // 系统底栏的一项。
@@ -212,8 +278,9 @@ class NativeTabBar extends StatefulWidget {
 
 class _NativeTabBarState extends State<NativeTabBar> {
   static const _channel = MethodChannel('superxd/tab_bar');
-  // 同一时刻只有一个底栏壳拥有原生底栏：切换账号时新壳先建、旧壳后拆，旧壳不能把新壳的底栏收起。
-  static _NativeTabBarState? _owner;
+  // 同一时刻栈顶底栏壳拥有原生底栏：切换账号时新壳先建、旧壳后拆不误收起；推入嵌套对比页退出后前壳自动恢复接管。
+  static final List<_NativeTabBarState> _owners = [];
+  static _NativeTabBarState? get _owner => _owners.isEmpty ? null : _owners.last;
   ModalRoute<Object?>? _route;
   ValueListenable<bool>? _gesture;
   CampusRouteCurve? _enter, _leave;
@@ -223,15 +290,30 @@ class _NativeTabBarState extends State<NativeTabBar> {
   double? _sentShift, _sentCover;
   bool? _sentVisible, _sentInteractive;
 
-  @override
-  void initState() {
-    super.initState();
-    _owner = this;
+  void _bindChannel() {
     _channel.setMethodCallHandler((call) async {
       if (!mounted || _owner != this) return;
       if (call.method == 'select') widget.onSelected(call.arguments as int);
       if (call.method == 'height') widget.onHeight((call.arguments as num).toDouble());
     });
+  }
+
+  void _restoreOwnership() {
+    _sentLook = null;
+    _sentShift = null;
+    _sentCover = null;
+    _sentVisible = null;
+    _sentInteractive = null;
+    _bindChannel();
+    _show();
+    _sync();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _owners.add(this);
+    _bindChannel();
     widget.revealed?.addListener(_sync);
     widget.shift?.addListener(_sync);
   }
@@ -288,10 +370,16 @@ class _NativeTabBarState extends State<NativeTabBar> {
     _unbind();
     widget.revealed?.removeListener(_sync);
     widget.shift?.removeListener(_sync);
-    if (_owner == this) {
-      _owner = null;
-      _channel.setMethodCallHandler(null);
-      _invoke('hide');
+    final wasTop = _owner == this;
+    _owners.remove(this);
+    if (wasTop) {
+      final prev = _owner;
+      if (prev != null && prev.mounted) {
+        prev._restoreOwnership();
+      } else {
+        _channel.setMethodCallHandler(null);
+        _invoke('hide');
+      }
     }
     super.dispose();
   }

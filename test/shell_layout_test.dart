@@ -49,6 +49,33 @@ GoRouter _router() => GoRouter(initialLocation: '/0', routes: [
 void main() {
   setUp(() { _Probe.created = 0; _Probe.inset = -1; });
 
+  testWidgets('鸿蒙晚收到 API 版本时无需点按即可启用原生底栏，保留已挂载分支', (tester) async {
+    debugCampusOhosOverride = true;
+    addTearDown(() => debugCampusOhosOverride = null);
+    const channel = MethodChannel('superxd/native_ui');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async => switch (call.method) {
+      'materialInfo' => {'sdkApiVersion': 26},
+      'lowPower' => false,
+      _ => null,
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final router = _router();
+    addTearDown(router.dispose);
+    await tester.pumpWidget(MaterialApp.router(theme: campusTheme(), routerConfig: router));
+    await tester.pumpAndSettle();
+    expect(find.byType(DragNavigationBar), findsOneWidget);
+    expect(find.bySemanticsLabel('服务'), findsOneWidget);
+    expect(find.bySemanticsLabel('服务\n服务'), findsNothing);
+    expect(_Probe.created, 1);
+    await watchNativeLowPower();
+    await tester.pumpAndSettle();
+    expect(find.byType(NativeTabBar), findsOneWidget);
+    expect(find.byType(DragNavigationBar), findsNothing);
+    expect(_Probe.created, 1);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('内容层铺到屏幕底部并以底栏占位作为底部安全区', (tester) async {
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));

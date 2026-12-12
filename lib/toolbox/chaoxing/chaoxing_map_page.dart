@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -7,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -18,9 +18,9 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_location.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_map_view.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_web_map.dart';
 
-// 地图是网页版高德（[人工决策-2026-11-10 13:09:42] 见 chaoxing_web_map.dart），只在安卓与 iOS 的内嵌网页里跑；
+// 地图是网页版高德（[人工决策-2026-11-10 13:09:42] 见 chaoxing_web_map.dart），只在安卓、iOS 与原生鸿蒙的内嵌网页里跑；
 // key 与安全密钥走构建参数，没带时地图不可用，位置仍可收藏或手输。
-bool get _webViewPlatform => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+bool get _webViewPlatform => !kIsWeb && (campusIsAndroid || campusIsIos || campusIsOhos);
 
 bool get chaoxingMapAvailable => chaoxingAmapWebKey.isNotEmpty && chaoxingAmapWebSecret.isNotEmpty && _webViewPlatform;
 

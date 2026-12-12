@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/diagnostic_upload.dart';
 import 'package:superxd/local/developer_settings.dart';
 import 'package:superxd/domain/festival.dart';
@@ -15,6 +16,8 @@ import 'package:superxd/page/festival/festival_catalog.dart';
 import 'package:superxd/page/festival/festival_reward.dart';
 import 'package:superxd/page/festival/festival_stage.dart';
 import 'package:superxd/page/edu_plugins_page.dart';
+import 'package:superxd/page/qr_scan_page.dart';
+import 'package:superxd/page/shell_page.dart';
 import 'package:superxd/theme/campus_field_table.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
@@ -24,15 +27,17 @@ import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_segmented.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/native_glass.dart';
 
-// 导出日志包的结果：安卓存进 Download/SuperXD，iOS 弹系统分享面板（取消也算没完成）。
-String _exportedText(String? filename) => filename == null ? '导出没完成，请重试' : defaultTargetPlatform == TargetPlatform.iOS ? '已导出：$filename' : '已保存到 Download/SuperXD：$filename';
+// 导出日志包的结果：安卓存进 Download/SuperXD，iOS 与原生鸿蒙经系统面板/文件选择器导出（取消也算没完成）。
+String _exportedText(String? filename) => filename == null ? '导出没完成，请重试' : defaultTargetPlatform == TargetPlatform.iOS || campusIsOhos ? '已导出：$filename' : '已保存到 Download/SuperXD：$filename';
 
 // 上传诊断包前的确认（人工决策见 domain/diagnostic_upload.dart）：每次都问，写明传什么、传到哪、保留多久、会不会记到应用账号下、怎么提前删。
 // 长文案：诊断包每次上传前的确认（人工决策见 domain/diagnostic_upload.dart）。
@@ -43,6 +48,18 @@ const _uploadNotice = '把与「导出日志」相同的日志包（本机日志
 const _environmentLabels = {'version': '版本', 'build': '构建号', 'flavor': '渠道', 'os': '系统', 'sdk': 'API 级别', 'device': '机型', 'abi': '处理器架构'};
 
 // 开发者选项：只在开发者模式开着时从「关于」进来。日志的查看、导出与清除，性能浮层，运行环境；关掉开发者模式即删开发者模式日志。
+// 电脑端拷出本机日志目录的命令：Android 用 adb pull，鸿蒙调试版把沙箱路径映射成 hdc file recv 的外部路径。
+String developerPullLogsCommand(String path, {bool? isOhos}) {
+  if (isOhos ?? campusIsOhos) {
+    const sandboxPrefix = '/data/storage/el2/base/';
+    final externalPath = path.startsWith(sandboxPrefix)
+        ? '/data/app/el2/100/base/com.superxd.superxd/${path.substring(sandboxPrefix.length)}'
+        : path;
+    return 'hdc file recv $externalPath .';
+  }
+  return 'adb pull $path';
+}
+
 class DeveloperPage extends StatefulWidget {
   const DeveloperPage({super.key, required this.developer, required this.logs});
   final DeveloperSettings developer;
@@ -151,7 +168,7 @@ class _DeveloperPageState extends State<DeveloperPage> {
   Widget build(BuildContext context) {
     final colors = CampusPalette.of(context);
     final secondary = TextStyle(fontSize: 14, color: colors.onSurfaceVariant);
-    final command = 'adb pull ${widget.logs.directory.path}';
+    final command = developerPullLogsCommand(widget.logs.directory.path);
     final environment = [for (final MapEntry(:key, :value) in widget.logs.environment.entries) (_environmentLabels[key] ?? key, value)];
     return Scaffold(
       appBar: AppBar(
@@ -269,6 +286,31 @@ class _DeveloperPageState extends State<DeveloperPage> {
                   ),
               ]),
             ])),
+            if (campusIsOhos) ...[
+              const SizedBox(height: 16),
+              CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(mainAxisSize: MainAxisSize.min, children: [
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+                  leading: const CampusIcon(CampusIcons.palette),
+                  title: const Text('鸿蒙底栏对比'),
+                  subtitle: const Text('HdsTabs 原生沉浸光感 vs 自绘果冻底栏'),
+                  trailing: const CampusIcon(CampusIcons.next),
+                  onTap: () => unawaited(Navigator.push(context, CampusPageRoute<void>(name: 'OhosTabBarComparePage', builder: (_) => const _OhosTabBarComparePage()))),
+                ),
+                const Divider(height: 1, indent: 20, endIndent: 20),
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+                  leading: const CampusIcon(CampusIcons.today),
+                  title: const Text('添加课表桌面卡片'),
+                  subtitle: const Text('拉起系统卡片加桌页'),
+                  trailing: const CampusIcon(CampusIcons.next),
+                  onTap: () async {
+                    final ok = await CampusOhosWidget.openFormManager();
+                    if (!ok && context.mounted) showCampusToast(context, '请长按桌面图标添加今日课表卡片');
+                  },
+                ),
+              ])),
+            ],
           ],
         ),
       ))))),
@@ -638,6 +680,194 @@ class _DeveloperToolsState extends State<_DeveloperTools> {
           ),
         ),
       ],
+    );
+  }
+}
+
+// 鸿蒙 26 真机底栏 A/B 对比页（开发者选项内，仅鸿蒙可见）：同屏同背景对比外挂原生 HdsTabs 与自绘 DragNavigationBar。
+class _OhosTabBarComparePage extends StatefulWidget {
+  const _OhosTabBarComparePage();
+
+  @override
+  State<_OhosTabBarComparePage> createState() => _OhosTabBarComparePageState();
+}
+
+class _OhosTabBarComparePageState extends State<_OhosTabBarComparePage> {
+  static const _labels = ['今天', '服务', '消息', '我的'];
+  static const _icons = [CampusIcons.today, CampusIcons.services, CampusIcons.messages, CampusIcons.account];
+  static const _selectedIcons = [CampusIcons.todaySelected, CampusIcons.servicesSelected, CampusIcons.messagesSelected, CampusIcons.accountSelected];
+
+  bool _useNativeHds = true;
+  bool _privacyOn = false;
+  int _selected = 0;
+  double _nativeHeight = 96;
+  String? _probeStatus;
+
+  @override
+  void initState() {
+    super.initState();
+    CampusSmartReach.retain();
+    unawaited(CampusOhosShare.setKnockText(title: 'SuperXD 原生鸿蒙', text: 'https://github.com/huverse/SuperXD', description: '碰一碰或隔空传送分享 SuperXD'));
+  }
+
+  @override
+  void dispose() {
+    CampusSmartReach.release();
+    unawaited(CampusOhosShare.clearKnock());
+    super.dispose();
+  }
+
+  Future<void> _testScanKit() async {
+    final code = await Navigator.push<String>(
+      context,
+      CampusPageRoute<String>(name: 'QrScanPage', builder: (_) => QrScanPage(hint: '对准任意二维码测试原生 ScanKit', accept: (_) => null)),
+    );
+    if (!mounted) return;
+    setState(() => _probeStatus = code == null ? 'ScanKit 已取消' : 'ScanKit 识别成功（${code.length} 字符）');
+  }
+
+  Future<void> _testShareKit() async {
+    final ok = await CampusOhosShare.shareText(title: 'SuperXD 原生鸿蒙', text: 'https://github.com/huverse/SuperXD', description: 'ShareKit 原生分享测试');
+    if (mounted) setState(() => _probeStatus = ok ? 'ShareKit 面板已拉起' : 'ShareKit 分享未完成');
+  }
+
+  String _handLabel(SmartReachHand hand) => switch (hand) {
+    SmartReachHand.left => '左手握持',
+    SmartReachHand.right => '右手握持',
+    SmartReachHand.both => '双手握持',
+    SmartReachHand.unknown => '等待感知',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    final bottomPad = MediaQuery.paddingOf(context).bottom;
+    return CampusPrivacyGuard(
+      enabled: _privacyOn,
+      child: Scaffold(
+        appBar: AppBar(
+          leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
+          title: const Text('鸿蒙原生能力验证'),
+        ),
+        body: Stack(
+          children: [
+            Positioned.fill(
+              child: CampusScrollFade(
+                child: ListView(
+                  padding: EdgeInsets.fromLTRB(16, 12, 16, (_useNativeHds ? _nativeHeight : DragNavigationBar.heightOf(context) + bottomPad + 24) + 24),
+                  children: [
+                    CampusSegmented<bool>(
+                      values: const [true, false],
+                      label: (value) => value ? '原生 HdsTabs' : '自绘果冻栏',
+                      selected: _useNativeHds,
+                      onSelected: (value) => setState(() => _useNativeHds = value),
+                    ),
+                    const SizedBox(height: 16),
+                    CampusSurface(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('原生套件联调', style: Theme.of(context).textTheme.titleMedium),
+                          const SizedBox(height: 8),
+                          ValueListenableBuilder<SmartReachHand>(
+                            valueListenable: CampusSmartReach.hand,
+                            builder: (context, hand, _) => DotSeparatedText(
+                              '智感握姿 · ${_handLabel(hand)}',
+                              style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant),
+                            ),
+                          ),
+                          if (_probeStatus case final status?) ...[
+                            const SizedBox(height: 6),
+                            Text(status, style: TextStyle(fontSize: 14, color: palette.primary)),
+                          ],
+                          const SizedBox(height: 12),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              OutlinedButton.icon(onPressed: _testScanKit, icon: const CampusIcon(CampusIcons.scan), label: const Text('ScanKit 扫码')),
+                              OutlinedButton.icon(onPressed: _testShareKit, icon: const CampusIcon(CampusIcons.share), label: const Text('ShareKit 分享')),
+                              OutlinedButton.icon(
+                                onPressed: () => setState(() {
+                                  _privacyOn = !_privacyOn;
+                                  _probeStatus = _privacyOn ? '已开防截屏隐私窗' : '已关防截屏隐私窗';
+                                }),
+                                icon: const CampusIcon(CampusIcons.privacy),
+                                label: Text(_privacyOn ? '关防截屏' : '开防截屏'),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    for (var i = 0; i < 6; i++) ...[
+                      CampusSurface(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            DotSeparatedText('${_labels[_selected]} · 卡片 ${i + 1}', style: Theme.of(context).textTheme.titleMedium),
+                            const SizedBox(height: 6),
+                            Text(
+                              _useNativeHds ? '原生沉浸光感与左右跟手，滚屏验透底模糊' : '自绘果冻弹性与流光，滚屏对比手感',
+                              style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            if (_useNativeHds)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                height: _nativeHeight,
+                child: NativeTabBar(
+                  selected: _selected,
+                  tint: palette.primary,
+                  items: [
+                    for (var i = 0; i < _labels.length; i++)
+                      NativeTabItem(
+                        title: _labels[i],
+                        icon: _icons[i],
+                        selectedIcon: _selectedIcons[i],
+                        badge: i == 2 ? 3 : 0,
+                        dot: i == 3,
+                      ),
+                  ],
+                  onSelected: (index) => setState(() => _selected = index),
+                  onHeight: (height) {
+                    if (mounted && (height - _nativeHeight).abs() > 0.5) {
+                      setState(() => _nativeHeight = height);
+                    }
+                  },
+                ),
+              )
+            else
+              Positioned(
+                left: 16,
+                right: 16,
+                bottom: bottomPad + 12,
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 620),
+                    child: DragNavigationBar(
+                      selected: _selected,
+                      badges: const [0, 0, 3, 0],
+                      dots: const [false, false, false, true],
+                      onSelected: (index) => setState(() => _selected = index),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
     );
   }
 }
