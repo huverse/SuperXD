@@ -35,6 +35,7 @@ import 'package:superxd/theme/campus_fog_scroll.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/toolbox/short_video/short_video_page.dart';
 import 'package:superxd/toolbox/short_video/short_video_store.dart';
@@ -677,6 +678,313 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets(
+    '样式或字体参数变化而宽度与 TextScaler 不变时，课表顶栏/月周栏与游乐场列数与新建页完全一致',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(391, 852));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final fixtures = {
+        for (final name in [
+          'schedule.json',
+          'grades.json',
+          'bells.json',
+          'grades.empty.json',
+          'bells.empty.json',
+        ])
+          name: File('assets/fixtures/$name').readAsStringSync(),
+      };
+      final gateway = _WarmDelayedScheduleGateway(
+        readText: (name) async => fixtures[name]!,
+        courses: [
+          CourseRecord(
+            localId: 'course_style_1',
+            courseCode: 'CS101',
+            courseName: '样式失效回归课',
+            sectionId: '01',
+            teacherName: '教师',
+            credit: 2,
+            meetings: [
+              CourseMeeting(
+                weekday: 1,
+                periodStart: 1,
+                periodEnd: 2,
+                weeks: const [1, 2, 3, 4],
+                place: '101',
+              ),
+            ],
+          ),
+        ],
+        readDelay: Duration.zero,
+      );
+      await tester.runAsync(gateway.prime);
+
+      final titleSpacing = ValueNotifier<double>(0.0);
+      addTearDown(titleSpacing.dispose);
+      Widget buildScheduleApp(Key key) => ValueListenableBuilder<double>(
+        valueListenable: titleSpacing,
+        builder: (context, spacing, _) {
+          final base = campusTheme();
+          return MaterialApp(
+            theme: base.copyWith(
+              textTheme: base.textTheme.copyWith(
+                titleLarge: base.textTheme.titleLarge?.copyWith(letterSpacing: spacing),
+              ),
+            ),
+            home: SchedulePage(key: key, gateway: gateway),
+          );
+        },
+      );
+
+      await tester.pumpWidget(buildScheduleApp(const ValueKey('warm-schedule')));
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(TextButton, '今天'), findsOneWidget);
+
+      // 保持屏宽与 TextScaler 恒定，仅放大有效标题字距跨越折叠阈值：已挂载课表页应立即切为图标按钮，与新建页一致。
+      titleSpacing.value = 60.0;
+      await tester.pumpAndSettle();
+      final warmedTodayLabels = find.text('今天').evaluate().length;
+      await tester.pumpWidget(buildScheduleApp(const ValueKey('fresh-schedule')));
+      await tester.pumpAndSettle();
+      final freshTodayLabels = find.text('今天').evaluate().length;
+      expect(warmedTodayLabels, freshTodayLabels);
+      expect(warmedTodayLabels, 0);
+
+      // 游乐场在恒定宽度（900dp）与恒定 TextScaler 下，仅改变有效 DefaultTextStyle 字距也应从双列立即切回单列。
+      await tester.binding.setSurfaceSize(const Size(900, 852));
+      final bodySpacing = ValueNotifier<double>(0.0);
+      addTearDown(bodySpacing.dispose);
+      final store = PlaygroundStore.memory();
+      Widget buildPlaygroundApp(Key key) => ValueListenableBuilder<double>(
+        valueListenable: bodySpacing,
+        builder: (context, spacing, _) {
+          final base = campusTheme();
+          return MaterialApp(
+            theme: base.copyWith(
+              textTheme: base.textTheme.copyWith(
+                bodyMedium: base.textTheme.bodyMedium?.copyWith(letterSpacing: spacing),
+              ),
+            ),
+            home: PlaygroundPage(
+              key: key,
+              store: store,
+              games: playgroundCatalog,
+              groups: playgroundGroups,
+            ),
+          );
+        },
+      );
+      await tester.pumpWidget(buildPlaygroundApp(const ValueKey('warm-play')));
+      await tester.pumpAndSettle();
+      expect(find.byType(IntrinsicHeight), findsWidgets, reason: '900dp 标准字距应排双列');
+
+      bodySpacing.value = 30.0;
+      await tester.pumpAndSettle();
+      final warmedTwoCol = find.byType(IntrinsicHeight).evaluate().length;
+      await tester.pumpWidget(buildPlaygroundApp(const ValueKey('fresh-play')));
+      await tester.pumpAndSettle();
+      final freshTwoCol = find.byType(IntrinsicHeight).evaluate().length;
+      expect(warmedTwoCol, freshTwoCol);
+      expect(warmedTwoCol, 0, reason: '放大字距后已挂载游乐场页应与新建页一致切为单列');
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'CampusFirstFrameVsync 在前向累计扣时后于构建期反向启动不会传入负 elapsed',
+    (tester) async {
+      var nowMicros = 0;
+      late AnimationController controller;
+      final recorded = <Duration>[];
+      var reverseInBuild = false;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (context, setState) => _VsyncHost(
+              monotonicMicros: () => nowMicros,
+              onController: (c) => controller = c,
+              triggerReverseInBuild: reverseInBuild,
+              onTickValue: (d) => recorded.add(d),
+            ),
+          ),
+        ),
+      );
+
+      // 模拟 forward 首帧遭遇真实 150ms 卡顿，使 _FirstFrameClock 累计大额 _skipped。
+      unawaited(controller.forward());
+      await tester.pump();
+      nowMicros += 150000;
+      await tester.pump(const Duration(milliseconds: 200));
+      nowMicros += 16000;
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(controller.isCompleted, isTrue);
+
+      // 模拟 Navigator.didUpdateWidget 在 persistentCallbacks 构建期调用 reverse()：
+      // Ticker._startTime 立即锁定当帧时间戳，次帧回调 elapsed > 0 时必须识别为新轮次、不出现负 elapsed。
+      reverseInBuild = true;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: _VsyncHost(
+            monotonicMicros: () => nowMicros,
+            onController: (c) => controller = c,
+            triggerReverseInBuild: true,
+            onTickValue: (d) => recorded.add(d),
+          ),
+        ),
+      );
+      nowMicros += 16000;
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(controller.isDismissed, isTrue);
+      expect(recorded.every((d) => !d.isNegative), isTrue);
+    },
+  );
+
+  testWidgets(
+    '课表页热直出后异步读回同内容拷贝不销毁 PageController，且管理课程返回第 0 帧不触发课表页整页重建',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(391, 852));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final fixtures = {
+        for (final name in [
+          'schedule.json',
+          'grades.json',
+          'bells.json',
+          'grades.empty.json',
+          'bells.empty.json',
+        ])
+          name: File('assets/fixtures/$name').readAsStringSync(),
+      };
+      final gateway = _WarmDelayedScheduleGateway(
+        readText: (name) async => fixtures[name]!,
+        courses: [
+          CourseRecord(
+            localId: 'course_pop_1',
+            courseCode: 'CS201',
+            courseName: '热直出回归课',
+            sectionId: '01',
+            teacherName: '教师甲',
+            credit: 2,
+            meetings: [
+              CourseMeeting(
+                weekday: 1,
+                periodStart: 1,
+                periodEnd: 2,
+                weeks: const [1, 2, 3, 4, 5, 6, 7, 8],
+                place: '教学楼A101',
+              ),
+            ],
+          ),
+        ],
+        readDelay: Duration.zero,
+      );
+      await tester.runAsync(gateway.prime);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          locale: const Locale('zh', 'CN'),
+          supportedLocales: const [Locale('zh', 'CN')],
+          localizationsDelegates: GlobalMaterialLocalizations.delegates,
+          home: const Scaffold(body: Text('root')),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final nav = tester.state<NavigatorState>(find.byType(Navigator));
+      unawaited(nav.push(CampusPageRoute<void>(name: 'SchedulePage', builder: (_) => SchedulePage(gateway: gateway))));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      final pageViewBefore = tester.widget<PageView>(find.byType(PageView));
+      final controllerBefore = pageViewBefore.controller;
+
+      // 推入落定后 _load() 异步读库返回新 List 拷贝，因内容与版本一致不得替换 PageController。
+      await tester.pumpAndSettle();
+      final pageViewAfter = tester.widget<PageView>(find.byType(PageView));
+      expect(identical(pageViewAfter.controller, controllerBefore), isTrue);
+
+      // 打开「管理课程」后触发 changedExternalState（模拟 GoRouter 系统返回重绘 Navigator）再返回：
+      // 第 0 帧不得触发下层 SchedulePage 或正在退出的命令式 ScheduleEditorPage 整页重建。
+      await tester.tap(find.byTooltip('管理课程'));
+      await tester.pumpAndSettle();
+
+      final editorRoute = peekCampusModalRoute(tester.element(find.byType(ScheduleEditorPage)))!;
+      var scheduleRebuiltOnPop = false;
+      var editorRebuiltOnPop = false;
+      final prevRebuild = debugOnRebuildDirtyWidget;
+      debugOnRebuildDirtyWidget = (Element element, bool builtOnce) {
+        if (element.widget is SchedulePage) scheduleRebuiltOnPop = true;
+        if (element.widget is ScheduleEditorPage) editorRebuiltOnPop = true;
+      };
+      addTearDown(() => debugOnRebuildDirtyWidget = prevRebuild);
+      editorRoute.changedExternalState();
+      nav.pop();
+      await tester.pump();
+      debugOnRebuildDirtyWidget = prevRebuild;
+
+      expect(scheduleRebuiltOnPop, isFalse, reason: 'waitForCampusRouteSettle 不应把 SchedulePage 永久绑定到 ModalRoute');
+      expect(editorRebuiltOnPop, isFalse, reason: 'CampusPageRoute 缓存根组件后 changedExternalState + pop 不应重建退出页');
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+}
+
+class _VsyncHost extends StatefulWidget {
+  const _VsyncHost({
+    required this.monotonicMicros,
+    required this.onController,
+    required this.triggerReverseInBuild,
+    required this.onTickValue,
+  });
+  final int Function() monotonicMicros;
+  final ValueChanged<AnimationController> onController;
+  final bool triggerReverseInBuild;
+  final ValueChanged<Duration> onTickValue;
+
+  @override
+  State<_VsyncHost> createState() => _VsyncHostState();
+}
+
+class _VsyncHostState extends State<_VsyncHost> with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: CampusFirstFrameVsync(
+      this,
+      guardOnstageFrames: 6,
+      monotonicMicros: widget.monotonicMicros,
+    ),
+    duration: const Duration(milliseconds: 300),
+  )..addListener(() {
+      final elapsed = _controller.lastElapsedDuration;
+      if (elapsed != null) widget.onTickValue(elapsed);
+    });
+  bool _reversed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.onController(_controller);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.triggerReverseInBuild && !_reversed) {
+      _reversed = true;
+      unawaited(_controller.reverse());
+    }
+    return const SizedBox.shrink();
+  }
 }
 
 class _WarmDelayedScheduleGateway extends FixtureCampusGateway

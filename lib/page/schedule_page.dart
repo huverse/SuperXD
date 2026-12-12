@@ -115,27 +115,10 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
   bool _loading = true;
   bool _refreshingCurrent = false;
   bool _knownSchedule = false;
+  String? _revisionId;
   Widget? _outgoingDay;
   late final _dayTransition = AnimationController(vsync: CampusFirstFrameVsync(this), duration: const Duration(milliseconds: 250), value: 1);
   late final _dayCurve = CurvedAnimation(parent: _dayTransition, curve: Curves.easeInOutCubic);
-  (double, String, TextScaler)? _titleFitKey;
-  bool _titleFitValue = true;
-  (double, TextScaler)? _railMetricsKey;
-  (double, bool) _railMetricsValue = (96.0, false);
-
-  bool _cachedScheduleTitleFits(BuildContext context, double width, String title) {
-    final key = (width, title, MediaQuery.textScalerOf(context));
-    if (_titleFitKey == key) return _titleFitValue;
-    _titleFitKey = key;
-    return _titleFitValue = scheduleTitleFits(context, width, title: title);
-  }
-
-  (double, bool) _cachedRailMetrics(BuildContext context, double width) {
-    final key = (width, MediaQuery.textScalerOf(context));
-    if (_railMetricsKey == key) return _railMetricsValue;
-    _railMetricsKey = key;
-    return _railMetricsValue = (semesterRailWidth(context, width), !semesterRailFits(context, width));
-  }
 
   @override
   void initState() {
@@ -182,6 +165,7 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
     _term = term;
     _courses = schedule.courses;
     _knownSchedule = schedule.revisionId != null;
+    _revisionId = schedule.revisionId;
     _start = schedule.termStartDate;
     _bells = bells.periods;
     final saved = widget.memory?.selection;
@@ -232,11 +216,13 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
       final bells = await widget.gateway.readBells(term);
       if (!mounted || request != _request) return;
       if (!full.ok || full.data == null) { setState(() => _loading = false); await _notice(full.error?.message ?? '课表读取失败'); return; }
+      final nextBells = bells.data?.periods ?? const <BellPeriod>[];
       final sameData = hadHydrated &&
           _knownSchedule == (full.data!.revisionId != null) &&
+          _revisionId == full.data!.revisionId &&
           _start == full.data!.termStartDate &&
-          identical(_courses, full.data!.courses) &&
-          identical(_bells, bells.data?.periods);
+          _sameCourses(_courses, full.data!.courses) &&
+          _sameBells(_bells, nextBells);
       if (sameData) {
         if (_selection.showRail && _selection.month == null) {
           setState(() => _selection = _drilled(_selection));
@@ -248,8 +234,9 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
       _term = term;
       _courses = full.data!.courses;
       _knownSchedule = full.data!.revisionId != null;
+      _revisionId = full.data!.revisionId;
       _start = full.data!.termStartDate;
-      _bells = bells.data?.periods ?? [];
+      _bells = nextBells;
       if (restored != null) {
         _selection = restored.copy(year: restored.year.isEmpty ? term.xn : restored.year, date: date ?? restored.date, clearDetail: true);
         _rebuildCalendar();
@@ -465,7 +452,7 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
           final years = _selection.yearOverview && _selection.year.isNotEmpty ? '${_selection.year}–${int.parse(_selection.year)+1}' : null;
           final titleStyle = Theme.of(context).textTheme.titleLarge;
           // 窄屏、大字号下标题放不下时「今天」只留图标（同右边两个圆钮），不把「课表」挤折行、不截掉第几周。
-          final compact = !_cachedScheduleTitleFits(context, constraints.maxWidth, years ?? '课表');
+          final compact = !scheduleTitleFits(context, constraints.maxWidth, title: years ?? '课表');
           return Padding(padding: const EdgeInsets.symmetric(vertical: 4), child: Row(children: [
           const SizedBox(width: 4),
           IconButton(tooltip: '返回', onPressed: _back, icon: const CampusIcon(CampusIcons.back)),
@@ -566,7 +553,8 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
     final bottom = 16 + MediaQuery.paddingOf(context).bottom;
     return LayoutBuilder(key: const ValueKey('calendar-body'), builder: (context, constraints) {
       // 左侧栏多宽、放不放得下见 semesterRailWidth 与 semesterRailFits（两条 [人工决策] 在那里）；用横条还是左侧栏只看屏宽与字号。
-      final (railWidth, strip) = _cachedRailMetrics(context, constraints.maxWidth);
+      final railWidth = semesterRailWidth(context, constraints.maxWidth);
+      final strip = !courseCardColumnsFit(context, constraints.maxWidth - 32 - railWidth - 12);
       final cards = CampusScrollFade(child: Stack(children: [
           FadeTransition(opacity: _dayCurve, child: PageView.builder(
           key: ValueKey('days-${_term!.key}-$_start'), controller: _pager,
@@ -887,4 +875,52 @@ class _RailSlotState extends State<_RailSlot> with SingleTickerProviderStateMixi
     child: _mountedChild ? widget.childBuilder() : null,
     builder: (context, child) => widget.builder(context, _curve.value, child),
   );
+}
+
+bool _sameBells(List<BellPeriod> a, List<BellPeriod> b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    final left = a[i], right = b[i];
+    if (left.period != right.period ||
+        left.dayPart != right.dayPart ||
+        left.dayPartCode != right.dayPartCode ||
+        left.start != right.start ||
+        left.end != right.end) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool _sameCourses(List<CourseRecord> a, List<CourseRecord> b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    final left = a[i], right = b[i];
+    if (left.courseCode != right.courseCode ||
+        left.sectionId != right.sectionId ||
+        left.courseName != right.courseName ||
+        left.teacherName != right.teacherName ||
+        left.credit != right.credit ||
+        left.localId != right.localId ||
+        left.meetings.length != right.meetings.length) {
+      return false;
+    }
+    for (var j = 0; j < left.meetings.length; j++) {
+      final lm = left.meetings[j], rm = right.meetings[j];
+      if (lm.weekday != rm.weekday ||
+          lm.periodStart != rm.periodStart ||
+          lm.periodEnd != rm.periodEnd ||
+          lm.place != rm.place ||
+          lm.parity != rm.parity ||
+          lm.weeks.length != rm.weeks.length) {
+        return false;
+      }
+      for (var k = 0; k < lm.weeks.length; k++) {
+        if (lm.weeks[k] != rm.weeks[k]) return false;
+      }
+    }
+  }
+  return true;
 }

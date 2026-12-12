@@ -81,6 +81,8 @@ class _FirstFrameClock {
   bool _measuring = false;
   Duration _lastElapsed = Duration.zero;
   Duration _skipped = Duration.zero;
+  Duration? _lastFrameTs;
+  Duration? _lastStartTime;
   bool _firstStep = false;
   bool _wasHeld = false;
   int _onstageFrames = 0;
@@ -135,16 +137,38 @@ class _FirstFrameClock {
     return (_fallbackFrame, _fallbackFirstSlow, _fallbackSlow, _fallbackOnstageGuardSlow);
   }
 
+  void _emit(Duration elapsed) {
+    final adjusted = elapsed > _skipped ? elapsed - _skipped : Duration.zero;
+    onTick(adjusted);
+  }
+
   void tick(Duration elapsed) {
-    // 每次开始（推入、返回、跟手松手后的续接）第一拍的 elapsed 都是零。
-    if (elapsed == Duration.zero) {
+    // 识别新一轮动画启动（含在 persistentCallbacks/build 期调 Ticker.start 导致首拍 elapsed > 0 的场景，
+    // 此时 Ticker._startTime 已立即锁定为当帧时间戳，绝不可沿用上一轮残留的 _skipped 造成负 elapsed 断言崩溃）。
+    final frameTs = SchedulerBinding.instance.currentFrameTimeStamp;
+    final startTime = frameTs - elapsed;
+    final frameAdvanced = _lastFrameTs != null && frameTs != _lastFrameTs;
+    final isNewRun = elapsed == Duration.zero ||
+        _lastStartTime == null ||
+        elapsed < _lastElapsed ||
+        (frameAdvanced && startTime != _lastStartTime);
+    _lastFrameTs = frameTs;
+    if (isNewRun) {
+      _lastStartTime = startTime;
       _skipped = Duration.zero;
       _lastElapsed = Duration.zero;
       _firstStep = true;
       _onstageFrames = 0;
       _wasHeld = holdWhile?.call() ?? false;
       _startMark();
-      onTick(Duration.zero);
+      if (elapsed == Duration.zero || _wasHeld) {
+        _skipped = elapsed;
+        _lastElapsed = elapsed;
+        onTick(Duration.zero);
+        return;
+      }
+      _lastElapsed = elapsed;
+      onTick(elapsed);
       return;
     }
     final held = holdWhile?.call() ?? false;
@@ -175,7 +199,7 @@ class _FirstFrameClock {
       _firstStep = true;
       _startMark();
       _lastElapsed = elapsed;
-      onTick(elapsed - _skipped);
+      _emit(elapsed);
       return;
     }
     if (guardOnstageFrames > 0 && _onstageFrames < guardOnstageFrames) {
@@ -192,7 +216,7 @@ class _FirstFrameClock {
         _startMark();
       }
       _lastElapsed = elapsed;
-      onTick(elapsed - _skipped);
+      _emit(elapsed);
       return;
     }
     final adjustedBefore = _lastElapsed - _skipped;
@@ -212,7 +236,7 @@ class _FirstFrameClock {
       }
     }
     _lastElapsed = elapsed;
-    onTick(elapsed - _skipped);
+    _emit(elapsed);
   }
 }
 

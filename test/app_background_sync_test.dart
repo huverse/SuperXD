@@ -201,6 +201,7 @@ void main() {
     Future<void> signInWithAutoSync() async {
       final gateway = await open();
       expect((await gateway.login('A', 'secret')).ok, isTrue);
+      client.cancels = 0;
       expect((await gateway.saveAutoSyncSetting(const AutoSyncSetting(enabled: true, years: {'2026'}, contents: {SyncContent.schedule}))).ok, isTrue);
       await gateway.close();
     }
@@ -355,12 +356,60 @@ void main() {
       autoSync.gate.complete();
       expect(await runFuture, isTrue);
     });
+
+    test('转交前台的内置青果同步在收到匹配 runId 的 stopSync 时立即中断在途 HTTP', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      debugCampusOsOverride = CampusOs.ohos;
+      addTearDown(() => debugCampusOsOverride = null);
+
+      final dir = await Directory.systemTemp.createTemp('ohos-kingo-cancel-');
+      addTearDown(() => dir.delete(recursive: true));
+      final client = _Client();
+      final gateway = AccountGateway(
+        store: await AccountStore.open(directory: path.join(dir.path, 'databases')),
+        clientFactory: () => client,
+      );
+      addTearDown(gateway.close);
+      expect((await gateway.login('A', 'secret')).ok, isTrue);
+      client.cancels = 0;
+
+      final foreground = await claimAccountStore();
+      addTearDown(foreground.disposeForTest);
+      final autoSync = _RecordingAutoSync(gateway: gateway);
+      foreground.attach(autoSync);
+
+      final runFuture = foreground.handleOhosWorkCall(MethodCall('runSync', {
+        'deadlineMs': DateTime.now().add(const Duration(minutes: 2)).millisecondsSinceEpoch,
+        'runId': 77,
+      }));
+      await autoSync.started.future;
+      expect(client.cancels, 0);
+
+      // 不匹配的 runId 不中断青果在途请求。
+      await foreground.handleOhosWorkCall(const MethodCall('stopSync', {
+        'runId': 88,
+        'reason': 'stale',
+      }));
+      expect(autoSync.keepGoing!(), isTrue);
+      expect(client.cancels, 0);
+
+      // 匹配的 runId 立即中断内置青果在途请求并令检查点停止。
+      await foreground.handleOhosWorkCall(const MethodCall('stopSync', {
+        'runId': 77,
+        'reason': 'work_stopped',
+      }));
+      expect(autoSync.keepGoing!(), isFalse);
+      expect(client.cancels, 1);
+
+      autoSync.gate.complete();
+      expect(await runFuture, isTrue);
+    });
   });
 }
 
 // 只记下前台那一轮被怎么调用，等测试放行才结束。
 class _RecordingAutoSync extends AutoSync {
-  _RecordingAutoSync() : super(gateway: _UnusedGateway());
+  _RecordingAutoSync({CampusGateway? gateway}) : super(gateway: gateway ?? _UnusedGateway());
   final started = Completer<void>();
   final gate = Completer<void>();
   Object? failure;
@@ -383,6 +432,13 @@ class _Client extends KingoClient {
   _Client() : super(base: 'https://school.example/edu');
   int logins = 0;
   int reads = 0;
+  int cancels = 0;
+
+  @override
+  void cancelRequests() {
+    cancels++;
+    super.cancelRequests();
+  }
 
   @override
   Future<KingoProfile> fetchProfile() async => KingoProfile(userCode: 'internal-A', xn: _term.xn, xq: _term.xq, loginId: 'A');

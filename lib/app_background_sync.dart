@@ -60,7 +60,7 @@ var _stopped = false;
 Future<void>? _headless;
 // 这份引擎自己开的账号库连接：叫停后等不到检查点就直接收回（人工决策见 local/account_store.dart 的 release）。
 Future<void> Function()? _release;
-void Function()? _cancelScripts;
+void Function()? _cancelRequests;
 // 叫停后等这一轮自己停在检查点、关好账号库的时间；等不到（教务请求还在路上，最长 25 秒）就收回连接再交还引擎。
 const _stopGrace = Duration(seconds: 3);
 
@@ -84,7 +84,7 @@ Future<void> _executeBackgroundSync({DateTime? deadline}) async {
 
 Future<void> _stopRunningBackgroundTask(String reason) async {
   _stopped = true;
-  _cancelScripts?.call();
+  _cancelRequests?.call();
   campusLog('[AutoSync] action=background stopped=$reason');
   final headless = _headless;
   if (headless == null) return;
@@ -221,7 +221,7 @@ Future<void> headlessAutoSync(DateTime deadline, {required Directory support, re
     campusLog('[AutoSync] action=background skipped=handed_over');
     return;
   }
-  _cancelScripts=gateway.cancelScriptRequests;
+  _cancelRequests = gateway.cancelActiveRequests;
   try {
     if (!(await gateway.restoreLocalSession()).ok) {
       campusLog('[AutoSync] action=background skipped=no_session');
@@ -239,7 +239,7 @@ Future<void> headlessAutoSync(DateTime deadline, {required Directory support, re
       }
     }
   } finally {
-    _cancelScripts=null;
+    _cancelRequests = null;
     await gateway.close();
   }
 }
@@ -325,7 +325,7 @@ class ForegroundSync {
   AutoSync? _autoSync;
   int? _activeOhosRunId;
   bool _activeOhosCancelled = false;
-  VoidCallback? _activeCancelScripts;
+  VoidCallback? _activeCancelRequests;
 
   void attach(AutoSync autoSync) => _autoSync = autoSync;
 
@@ -345,15 +345,15 @@ class ForegroundSync {
     final gateway = autoSync.gateway;
     final generation = gateway is AccountGateway ? gateway.generation : null;
     void cancelInFlight() {
-      if (gateway is AccountGateway && gateway.generation == generation) gateway.cancelScriptRequests();
+      if (gateway is AccountGateway && gateway.generation == generation) gateway.cancelActiveRequests();
     }
     if (ohosRunId != null) {
       _activeOhosRunId = ohosRunId;
       _activeOhosCancelled = false;
-      _activeCancelScripts = cancelInFlight;
+      _activeCancelRequests = cancelInFlight;
     }
     final remaining = until.difference(DateTime.now());
-    // 转交前台也遵守后台墙钟与系统 onWorkStop 取消信号：原生脚本或 HTTP 未返回时不等下一同步检查点。
+    // 转交前台也遵守后台墙钟与系统 onWorkStop 取消信号：内置青果 HTTP 与脚本在途请求均立即中断。
     final stop = Timer(remaining.isNegative ? Duration.zero : remaining, cancelInFlight);
     bool keepGoing() {
       if (ohosRunId != null && (_activeOhosCancelled || _activeOhosRunId != ohosRunId)) return false;
@@ -372,7 +372,7 @@ class ForegroundSync {
       if (ohosRunId != null && _activeOhosRunId == ohosRunId) {
         _activeOhosRunId = null;
         _activeOhosCancelled = false;
-        _activeCancelScripts = null;
+        _activeCancelRequests = null;
       }
     }
     return true;
@@ -389,7 +389,7 @@ class ForegroundSync {
       final reason = args?['reason'] as String? ?? 'work_stopped';
       if (_activeOhosRunId != null && (runId == null || runId == _activeOhosRunId)) {
         _activeOhosCancelled = true;
-        _activeCancelScripts?.call();
+        _activeCancelRequests?.call();
         campusLog('[AutoSync] action=forwarded stopped=$reason runId=$_activeOhosRunId');
       }
       return true;
@@ -409,7 +409,7 @@ class ForegroundSync {
   void disposeForTest() {
     _activeOhosRunId = null;
     _activeOhosCancelled = false;
-    _activeCancelScripts = null;
+    _activeCancelRequests = null;
     if (IsolateNameServer.lookupPortByName(_portName) == _port.sendPort) {
       IsolateNameServer.removePortNameMapping(_portName);
     }

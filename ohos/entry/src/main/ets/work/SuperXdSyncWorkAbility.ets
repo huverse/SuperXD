@@ -15,7 +15,7 @@ import {
 import { GeneratedPluginRegistrant } from '../plugins/GeneratedPluginRegistrant';
 import { SuperXdBackgroundSyncPlugin } from '../plugins/SuperXdBackgroundSyncPlugin';
 import { SuperXdDiagnosticsPlugin } from '../plugins/SuperXdDiagnosticsPlugin';
-import { SuperXdLiveViewPlugin } from '../plugins/SuperXdLiveViewPlugin';
+import { LIVE_VIEW_WORK_ID, SuperXdLiveViewPlugin } from '../plugins/SuperXdLiveViewPlugin';
 import { SuperXdReminderPlugin } from '../plugins/SuperXdReminderPlugin';
 import { SuperXdSecureStoragePlugin } from '../plugins/SuperXdSecureStoragePlugin';
 import { SuperXdWidgetPlugin } from '../plugins/SuperXdWidgetPlugin';
@@ -52,6 +52,11 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
   onWorkStart(work: workScheduler.WorkInfo): void {
     hilog.info(0x0000, TAG, 'onWorkStart workId=%{public}d', work.workId);
     const appCtx = this.context.getApplicationContext();
+    if (work.workId === LIVE_VIEW_WORK_ID) {
+      this.refreshWidgets(appCtx);
+      this.reconcileLiveView(appCtx);
+      return;
+    }
     this.recordMetric(appCtx, 'last_work_start_ms', Date.now());
     if (this.running) {
       hilog.info(0x0000, TAG, 'sync already in flight, skipping duplicate workStart');
@@ -66,6 +71,9 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
 
   onWorkStop(work: workScheduler.WorkInfo): void {
     hilog.info(0x0000, TAG, 'onWorkStop workId=%{public}d', work.workId);
+    if (work.workId === LIVE_VIEW_WORK_ID) {
+      return;
+    }
     if (this.forwardedToForeground) {
       SuperXdBackgroundSyncPlugin.cancelForegroundSync('work_stopped');
     }

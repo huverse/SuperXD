@@ -37,6 +37,8 @@ class PlaygroundStore extends ChangeNotifier {
   final _best = <String, Map<PuzzleTier, PlaygroundBest>>{};
   final _tiers = <String, PuzzleTier>{};
   final _recent = <String>[];
+  int _recentRevision = 0;
+  int _bestRevision = 0;
   ({String runId, String text})? _notes;
   final _saveLock = Lock();
   late final Future<void> ready = _isReady ? SynchronousFuture<void>(null) : _load();
@@ -47,6 +49,8 @@ class PlaygroundStore extends ChangeNotifier {
   // 这一局的笔记（换了一局就是空的）。
   String notesOf(String runId) => _notes?.runId == runId ? _notes!.text : '';
 
+  int get recentRevision => _recentRevision;
+  int get bestRevision => _bestRevision;
   List<String> get recent => List.unmodifiable(_recent);
   PlaygroundBest? best(String gameId, PuzzleTier tier) => _best[gameId]?[tier];
   PuzzleTier tierOf(String gameId) => _tiers[gameId] ?? PuzzleTier.entry;
@@ -94,13 +98,15 @@ class PlaygroundStore extends ChangeNotifier {
     }
   }
 
-  // 打开一个游戏：排到最近玩过的最前面。
+  // 打开一个游戏：排到最近玩过的最前面；已在首位时跳过无变化通知与写盘。
   Future<void> opened(String gameId) async {
     await ready;
+    if (_recent.isNotEmpty && _recent.first == gameId) return;
     _recent
       ..remove(gameId)
       ..insert(0, gameId);
     if (_recent.length > playgroundRecentLimit) _recent.removeRange(playgroundRecentLimit, _recent.length);
+    _recentRevision++;
     notifyListeners();
     await _write();
   }
@@ -125,6 +131,7 @@ class PlaygroundStore extends ChangeNotifier {
     final previous = best(gameId, tier);
     if (previous != null && previous.millis <= millis) return false;
     (_best[gameId] ??= {})[tier] = PlaygroundBest(millis: millis, moves: moves, at: at.toUtc());
+    _bestRevision++;
     notifyListeners();
     await _write();
     return true;
@@ -137,6 +144,8 @@ class PlaygroundStore extends ChangeNotifier {
     _tiers.clear();
     _recent.clear();
     _notes = null;
+    _recentRevision++;
+    _bestRevision++;
     notifyListeners();
     await _saveLock.synchronized(() async {
       final file = _file;

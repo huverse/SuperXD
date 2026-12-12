@@ -47,6 +47,8 @@ const LEGACY_CBC_IV_BYTES = 16;
 const META_PREFS = 'superxd_secure_storage_meta';
 const META_MIGRATION_DONE = 'legacy_migration_v1_done';
 const META_UNMIGRATED_KEYS = 'legacy_unmigrated_keys';
+const META_UNMIGRATED_COUNT = 'legacy_unmigrated_count';
+const META_LEGACY_DELETED_STATE_NS = 'legacy_deleted_state_namespaces';
 const META_DISCARDED_PREFIX = 'discarded_count_';
 
 interface ResolvedScope {
@@ -113,18 +115,10 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
   private random: cryptoFramework.Random | null = null;
 
   /**
-   * Classifies a decrypted legacy entry `(rawKey, plaintext)` into its owning
-   * isolated HUKS namespace.
-   *
-   * - Collided key `state` is discriminated deterministically by payload schema:
-   *   `superxd_zhuli` stores `{ device: string, active, accounts }`, whereas
-   *   `superxd_pangguai` stores `{ active, accounts }` without `device`.
-   * - If `state` does not match either schema, returns `{ targetNamespace: null, ambiguous: true }`
-   *   so it is never silently assigned to the wrong vault or dropped.
-   * - Unknown non-collided keys fall back to `DEFAULT_NAMESPACE` under HUKS so
-   *   default-option callers never lose data either.
+   * Classifies a legacy key strictly by key name when ownership does not
+   * require inspecting plaintext (every vault key except the collided `state`).
    */
-  static classifyLegacyEntry(rawKey: string, plaintext: string): LegacyClassification {
+  static classifyLegacyKeyByName(rawKey: string): LegacyClassification {
     if (rawKey.startsWith('remembered_')) {
       return { targetNamespace: 'superxd_credentials', ambiguous: false };
     }
@@ -147,6 +141,66 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
       rawKey === 'nearby'
     ) {
       return { targetNamespace: 'superxd_social', ambiguous: false };
+    }
+    if (rawKey === 'state') {
+      return { targetNamespace: null, ambiguous: true };
+    }
+    return { targetNamespace: DEFAULT_NAMESPACE, ambiguous: false };
+  }
+
+  /**
+   * Returns a privacy-safe category label for diagnostics; never returns the
+   * raw key (which may embed user phone numbers such as `password_<phone>`).
+   */
+  static keyCategoryOf(rawKey: string): string {
+    if (rawKey.startsWith('remembered_')) {
+      return 'remembered';
+    }
+    if (rawKey.startsWith('password_')) {
+      return 'chaoxing_password';
+    }
+    if (rawKey.startsWith('cookies_')) {
+      return 'chaoxing_cookies';
+    }
+    if (rawKey === 'session' || rawKey === 'station_linked' || rawKey === 'owner_tails') {
+      return 'pdd';
+    }
+    if (rawKey === 'custom_server') {
+      return 'panache';
+    }
+    if (rawKey === 'app_account' || rawKey.startsWith('account.')) {
+      return 'account';
+    }
+    if (
+      rawKey === 'legacyOwner' ||
+      rawKey === 'identity' ||
+      rawKey.startsWith('identity.') ||
+      rawKey === 'nearby'
+    ) {
+      return 'social';
+    }
+    if (rawKey === 'state') {
+      return 'state';
+    }
+    return 'other';
+  }
+
+  /**
+   * Classifies a decrypted legacy entry `(rawKey, plaintext)` into its owning
+   * isolated HUKS namespace.
+   *
+   * - Collided key `state` is discriminated deterministically by payload schema:
+   *   `superxd_zhuli` stores `{ device: string, active, accounts }`, whereas
+   *   `superxd_pangguai` stores `{ active, accounts }` without `device`.
+   * - If `state` does not match either schema, returns `{ targetNamespace: null, ambiguous: true }`
+   *   so it is never silently assigned to the wrong vault or dropped.
+   * - Unknown non-collided keys fall back to `DEFAULT_NAMESPACE` under HUKS so
+   *   default-option callers never lose data either.
+   */
+  static classifyLegacyEntry(rawKey: string, plaintext: string): LegacyClassification {
+    const byName = SuperXdSecureStoragePlugin.classifyLegacyKeyByName(rawKey);
+    if (!byName.ambiguous) {
+      return byName;
     }
     if (rawKey === 'state') {
       try {
@@ -408,7 +462,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
         out.push({ storedKey: k, rawKey, encodedValue: val });
       }
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'collectLegacyEntries failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'collectLegacyEntries failed errType=%{public}s', this.errorKind(err as Object));
     }
     return out;
   }
@@ -585,13 +639,245 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
     return plainBlob.data.length > 0 ? this.decodeUtf8(plainBlob.data) : '';
   }
 
+  private errorKind(err: Object | null | undefined): string {
+    if (err === null || err === undefined) {
+      return 'unknown';
+    }
+    const record = err as Record<string, Object>;
+    const code = record['code'];
+    const name = record['name'];
+    if (typeof code === 'number' || typeof code === 'string') {
+      return `code_${String(code)}`;
+    }
+    if (typeof name === 'string' && name.length > 0) {
+      return name;
+    }
+    return 'Error';
+  }
+
+  private readDeletedStateNamespaces(meta: preferences.Preferences): Array<string> {
+    const out: Array<string> = [];
+    try {
+      const raw = meta.getSync(META_LEGACY_DELETED_STATE_NS, '[]');
+      if (typeof raw !== 'string' || raw.length === 0) {
+        return out;
+      }
+      const parsed = JSON.parse(raw) as Array<Object>;
+      if (Array.isArray(parsed)) {
+        for (let i = 0; i < parsed.length; i++) {
+          const item = parsed[i];
+          if (typeof item === 'string' && item.length > 0 && !out.includes(item)) {
+            out.push(item);
+          }
+        }
+      }
+    } catch (_) {
+    }
+    return out;
+  }
+
+  private async saveDeletedStateNamespaces(meta: preferences.Preferences, namespaces: Array<string>): Promise<void> {
+    if (namespaces.length === 0) {
+      meta.deleteSync(META_LEGACY_DELETED_STATE_NS);
+    } else {
+      meta.putSync(META_LEGACY_DELETED_STATE_NS, JSON.stringify(namespaces));
+    }
+    await meta.flush();
+  }
+
+  private isStateCollidedNamespace(namespace: string): boolean {
+    return namespace === 'superxd_zhuli' || namespace === 'superxd_pangguai';
+  }
+
+  private async recordDeletedStateTombstone(ctx: common.Context, namespace: string): Promise<void> {
+    if (!this.isStateCollidedNamespace(namespace)) {
+      return;
+    }
+    const meta = this.openStore(ctx, META_PREFS);
+    const list = this.readDeletedStateNamespaces(meta);
+    if (!list.includes(namespace)) {
+      list.push(namespace);
+      await this.saveDeletedStateNamespaces(meta, list);
+    }
+  }
+
+  private async clearDeletedStateTombstone(ctx: common.Context, namespace: string): Promise<void> {
+    if (!this.isStateCollidedNamespace(namespace)) {
+      return;
+    }
+    const meta = this.openStore(ctx, META_PREFS);
+    const list = this.readDeletedStateNamespaces(meta);
+    const next: Array<string> = [];
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] !== namespace) {
+        next.push(list[i]);
+      }
+    }
+    if (next.length !== list.length) {
+      await this.saveDeletedStateNamespaces(meta, next);
+    }
+  }
+
+  private async finalizeLegacyCleanupIfEmpty(ctx: common.Context, legacyStore: preferences.Preferences): Promise<void> {
+    const remaining = this.collectLegacyEntries(ctx);
+    const meta = this.openStore(ctx, META_PREFS);
+    if (meta.hasSync(META_UNMIGRATED_KEYS)) {
+      meta.deleteSync(META_UNMIGRATED_KEYS);
+    }
+    if (remaining.length === 0) {
+      legacyStore.deleteSync(LEGACY_ALG_KEY_MARKER);
+      legacyStore.deleteSync(LEGACY_ALG_STORAGE_MARKER);
+      await legacyStore.flush();
+      meta.putSync(META_MIGRATION_DONE, true);
+      meta.deleteSync(META_UNMIGRATED_COUNT);
+      meta.deleteSync(META_LEGACY_DELETED_STATE_NS);
+      await meta.flush();
+      await this.cleanupLegacyKeyMaterial(ctx);
+    } else {
+      meta.putSync(META_MIGRATION_DONE, false);
+      meta.putSync(META_UNMIGRATED_COUNT, remaining.length);
+      await meta.flush();
+    }
+  }
+
+  /**
+   * Purges any unmigrated legacy copy belonging to `(scope.namespace, rawKey)`
+   * so explicit deletion or overwrite can never resurrect stale credentials on
+   * a subsequent restart after a transient migration failure.
+   */
+  private async purgeLegacyKeyForScope(
+    ctx: common.Context,
+    scope: ResolvedScope,
+    rawKey: string,
+    recordTombstoneIfUnreadable: boolean,
+  ): Promise<boolean> {
+    const legacyStore = this.openStore(ctx, LEGACY_DATA_PREFS);
+    const legacyStoredKey = `${LEGACY_PREFIX_WITH_SEP}${rawKey}`;
+    if (!legacyStore.hasSync(legacyStoredKey)) {
+      return false;
+    }
+
+    const byName = SuperXdSecureStoragePlugin.classifyLegacyKeyByName(rawKey);
+    let ownedByScope = false;
+    let shouldTombstoneState = false;
+
+    if (!byName.ambiguous) {
+      ownedByScope = byName.targetNamespace === scope.namespace;
+    } else if (rawKey === 'state' && this.isStateCollidedNamespace(scope.namespace)) {
+      const encoded = legacyStore.getSync(legacyStoredKey, '');
+      const resolved = this.resolveLegacyCipher(ctx);
+      if (resolved.pair !== null && typeof encoded === 'string') {
+        try {
+          const plaintext = this.decryptLegacyEntry(resolved.pair, encoded);
+          const cls = SuperXdSecureStoragePlugin.classifyLegacyEntry(rawKey, plaintext);
+          if (!cls.ambiguous && cls.targetNamespace === scope.namespace) {
+            ownedByScope = true;
+          } else if (cls.ambiguous) {
+            shouldTombstoneState = recordTombstoneIfUnreadable;
+          }
+        } catch (_) {
+          shouldTombstoneState = recordTombstoneIfUnreadable;
+        }
+      } else {
+        shouldTombstoneState = recordTombstoneIfUnreadable;
+      }
+    }
+
+    if (shouldTombstoneState) {
+      await this.recordDeletedStateTombstone(ctx, scope.namespace);
+      const meta = this.openStore(ctx, META_PREFS);
+      const deletedStateNs = this.readDeletedStateNamespaces(meta);
+      if (deletedStateNs.includes('superxd_zhuli') && deletedStateNs.includes('superxd_pangguai')) {
+        ownedByScope = true;
+      }
+    }
+
+    if (!ownedByScope) {
+      return false;
+    }
+
+    legacyStore.deleteSync(legacyStoredKey);
+    await legacyStore.flush();
+    await this.finalizeLegacyCleanupIfEmpty(ctx, legacyStore);
+    return true;
+  }
+
+  /**
+   * Purges all unmigrated legacy copies owned by `scope.namespace` during `deleteAll`.
+   */
+  private async purgeLegacyEntriesForScope(ctx: common.Context, scope: ResolvedScope): Promise<number> {
+    const entries = this.collectLegacyEntries(ctx);
+    if (entries.length === 0) {
+      return 0;
+    }
+    const legacyStore = this.openStore(ctx, LEGACY_DATA_PREFS);
+    let resolvedCache: LegacyCipherResolution | null = null;
+    let removed = 0;
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const byName = SuperXdSecureStoragePlugin.classifyLegacyKeyByName(entry.rawKey);
+      let ownedByScope = false;
+      let shouldTombstoneState = false;
+
+      if (!byName.ambiguous) {
+        ownedByScope = byName.targetNamespace === scope.namespace;
+      } else if (entry.rawKey === 'state' && this.isStateCollidedNamespace(scope.namespace)) {
+        if (resolvedCache === null) {
+          resolvedCache = this.resolveLegacyCipher(ctx);
+        }
+        if (resolvedCache.pair !== null) {
+          try {
+            const plaintext = this.decryptLegacyEntry(resolvedCache.pair, entry.encodedValue);
+            const cls = SuperXdSecureStoragePlugin.classifyLegacyEntry(entry.rawKey, plaintext);
+            if (!cls.ambiguous && cls.targetNamespace === scope.namespace) {
+              ownedByScope = true;
+            } else if (cls.ambiguous) {
+              shouldTombstoneState = true;
+            }
+          } catch (_) {
+            shouldTombstoneState = true;
+          }
+        } else {
+          shouldTombstoneState = true;
+        }
+      }
+
+      if (shouldTombstoneState) {
+        await this.recordDeletedStateTombstone(ctx, scope.namespace);
+        const meta = this.openStore(ctx, META_PREFS);
+        const deletedStateNs = this.readDeletedStateNamespaces(meta);
+        if (deletedStateNs.includes('superxd_zhuli') && deletedStateNs.includes('superxd_pangguai')) {
+          ownedByScope = true;
+        }
+      }
+
+      if (ownedByScope) {
+        legacyStore.deleteSync(entry.storedKey);
+        removed += 1;
+      }
+    }
+
+    if (removed > 0) {
+      await legacyStore.flush();
+      await this.finalizeLegacyCleanupIfEmpty(ctx, legacyStore);
+    }
+    return removed;
+  }
+
   private async runLegacyMigration(ctx: common.Context): Promise<void> {
     const meta = this.openStore(ctx, META_PREFS);
     const entries = this.collectLegacyEntries(ctx);
     if (entries.length === 0) {
-      if (meta.getSync(META_MIGRATION_DONE, false) !== true) {
+      if (
+        meta.getSync(META_MIGRATION_DONE, false) !== true ||
+        meta.hasSync(META_UNMIGRATED_KEYS) ||
+        meta.hasSync(META_UNMIGRATED_COUNT)
+      ) {
         meta.putSync(META_MIGRATION_DONE, true);
         meta.deleteSync(META_UNMIGRATED_KEYS);
+        meta.deleteSync(META_UNMIGRATED_COUNT);
+        meta.deleteSync(META_LEGACY_DELETED_STATE_NS);
         await meta.flush();
       }
       SuperXdSecureStoragePlugin.migrationChecked = true;
@@ -603,27 +889,34 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
       hilog.warn(
         0x0000,
         TAG,
-        'legacy migration deferred entries=%{public}d reason=%{public}s details=%{public}s',
+        'legacy migration deferred entries=%{public}d reason=%{public}s',
         entries.length,
         resolved.errorReason,
-        resolved.details,
       );
-      meta.putSync(META_UNMIGRATED_KEYS, JSON.stringify(entries.map((e: LegacyEntry) => e.rawKey)));
+      meta.putSync(META_MIGRATION_DONE, false);
+      meta.deleteSync(META_UNMIGRATED_KEYS);
+      meta.putSync(META_UNMIGRATED_COUNT, entries.length);
       await meta.flush();
-      // Keep migrationChecked=false only? Setting true avoids looping on every single read
+      // Keep migrationChecked=true for this process to avoid looping on every read
       // when key material is genuinely absent; checkUpgradeStatus still reads disk directly.
       SuperXdSecureStoragePlugin.migrationChecked = true;
       return;
     }
 
     const legacyStore = this.openStore(ctx, LEGACY_DATA_PREFS);
-    const unmigrated: Array<string> = [];
+    const deletedStateNs = this.readDeletedStateNamespaces(meta);
+    let remainingCount = 0;
     let migratedCount = 0;
     let skippedExistingCount = 0;
+    let purgedDeletedCount = 0;
+    let decryptFailedCount = 0;
+    let ambiguousCount = 0;
+    let writeFailedCount = 0;
     let legacyDirty = false;
 
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
+      const category = SuperXdSecureStoragePlugin.keyCategoryOf(entry.rawKey);
       let plaintext: string;
       try {
         plaintext = this.decryptLegacyEntry(resolved.pair, entry.encodedValue);
@@ -631,22 +924,33 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
         hilog.warn(
           0x0000,
           TAG,
-          'legacy decrypt failed key=%{public}s err=%{public}s',
-          entry.rawKey,
-          (err as Error)?.message ?? String(err),
+          'legacy decrypt failed category=%{public}s errType=%{public}s',
+          category,
+          this.errorKind(err as Object),
         );
-        unmigrated.push(entry.rawKey);
+        decryptFailedCount += 1;
+        remainingCount += 1;
         continue;
       }
 
       const classification = SuperXdSecureStoragePlugin.classifyLegacyEntry(entry.rawKey, plaintext);
       if (classification.ambiguous || classification.targetNamespace === null) {
-        hilog.warn(0x0000, TAG, 'legacy entry ambiguous key=%{public}s kept untouched', entry.rawKey);
-        unmigrated.push(entry.rawKey);
+        hilog.warn(0x0000, TAG, 'legacy entry ambiguous category=%{public}s kept untouched', category);
+        ambiguousCount += 1;
+        remainingCount += 1;
         continue;
       }
 
       const targetNs = classification.targetNamespace;
+      if (entry.rawKey === 'state' && deletedStateNs.includes(targetNs)) {
+        // Explicit delete was recorded while legacy `state` was previously unreadable:
+        // drop the stale legacy copy instead of resurrecting it.
+        legacyStore.deleteSync(entry.storedKey);
+        legacyDirty = true;
+        purgedDeletedCount += 1;
+        continue;
+      }
+
       const targetScope: ResolvedScope = {
         namespace: targetNs,
         keyPrefix: this.defaultPrefixFor(targetNs),
@@ -672,46 +976,54 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
         hilog.warn(
           0x0000,
           TAG,
-          'legacy write failed key=%{public}s target=%{public}s err=%{public}s',
-          entry.rawKey,
+          'legacy write failed category=%{public}s target=%{public}s errType=%{public}s',
+          category,
           targetNs,
-          (err as Error)?.message ?? String(err),
+          this.errorKind(err as Object),
         );
-        unmigrated.push(entry.rawKey);
+        writeFailedCount += 1;
+        remainingCount += 1;
       }
     }
 
     if (legacyDirty) {
-      if (unmigrated.length === 0) {
+      if (remainingCount === 0) {
         legacyStore.deleteSync(LEGACY_ALG_KEY_MARKER);
         legacyStore.deleteSync(LEGACY_ALG_STORAGE_MARKER);
       }
       await legacyStore.flush();
     }
 
-    if (unmigrated.length === 0) {
+    meta.deleteSync(META_UNMIGRATED_KEYS);
+    if (remainingCount === 0) {
       meta.putSync(META_MIGRATION_DONE, true);
-      meta.deleteSync(META_UNMIGRATED_KEYS);
+      meta.deleteSync(META_UNMIGRATED_COUNT);
+      meta.deleteSync(META_LEGACY_DELETED_STATE_NS);
       await meta.flush();
       await this.cleanupLegacyKeyMaterial(ctx);
       hilog.info(
         0x0000,
         TAG,
-        'legacy migration completed migrated=%{public}d preservedNewer=%{public}d',
+        'legacy migration completed migrated=%{public}d preservedNewer=%{public}d purgedDeleted=%{public}d',
         migratedCount,
         skippedExistingCount,
+        purgedDeletedCount,
       );
     } else {
       meta.putSync(META_MIGRATION_DONE, false);
-      meta.putSync(META_UNMIGRATED_KEYS, JSON.stringify(unmigrated));
+      meta.putSync(META_UNMIGRATED_COUNT, remainingCount);
       await meta.flush();
       hilog.warn(
         0x0000,
         TAG,
-        'legacy migration partial migrated=%{public}d preservedNewer=%{public}d remaining=%{public}d',
+        'legacy migration partial migrated=%{public}d preservedNewer=%{public}d purgedDeleted=%{public}d remaining=%{public}d decryptFailed=%{public}d ambiguous=%{public}d writeFailed=%{public}d',
         migratedCount,
         skippedExistingCount,
-        unmigrated.length,
+        purgedDeletedCount,
+        remainingCount,
+        decryptFailedCount,
+        ambiguousCount,
+        writeFailedCount,
       );
     }
     SuperXdSecureStoragePlugin.migrationChecked = true;
@@ -771,9 +1083,12 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
         );
       }
 
+      const meta = this.openStore(ctx, META_PREFS);
+      const deletedStateNs = this.readDeletedStateNamespaces(meta);
       let decryptFailCount = 0;
       let ambiguousCount = 0;
       let matchingScopeCount = 0;
+      let activeLegacyCount = 0;
       for (let i = 0; i < legacyEntries.length; i++) {
         const entry = legacyEntries[i];
         try {
@@ -781,8 +1096,14 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
           const cls = SuperXdSecureStoragePlugin.classifyLegacyEntry(entry.rawKey, plaintext);
           if (cls.ambiguous || cls.targetNamespace === null) {
             ambiguousCount += 1;
-          } else if (cls.targetNamespace === scope.namespace) {
-            matchingScopeCount += 1;
+          } else if (entry.rawKey === 'state' && deletedStateNs.includes(cls.targetNamespace)) {
+            // Tombstoned state entry awaiting cleanup; do not report as pending recovery.
+            continue;
+          } else {
+            activeLegacyCount += 1;
+            if (cls.targetNamespace === scope.namespace) {
+              matchingScopeCount += 1;
+            }
           }
         } catch (_) {
           decryptFailCount += 1;
@@ -807,14 +1128,14 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
           `${ambiguousCount} legacy collided entry(s) could not be unambiguously mapped to a vault.`,
         );
       }
-      const pendingCount = matchingScopeCount > 0 ? matchingScopeCount : legacyEntries.length;
-      if (matchingScopeCount > 0 || scope.namespace === DEFAULT_NAMESPACE) {
+      const pendingCount = matchingScopeCount > 0 ? matchingScopeCount : activeLegacyCount;
+      if (matchingScopeCount > 0 || (scope.namespace === DEFAULT_NAMESPACE && activeLegacyCount > 0)) {
         return this.buildUpgradeStatus(
           'ok',
           'pendingNamespaceRecovery',
           pendingCount,
           false,
-          `${legacyEntries.length} readable legacy entry(s) pending automatic HUKS namespace migration.`,
+          `${activeLegacyCount} readable legacy entry(s) pending automatic HUKS namespace migration.`,
         );
       }
     }
@@ -1056,6 +1377,14 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
     const store = this.openStore(ctx, scope.namespace);
     await store.put(storedKey, encrypted);
     await store.flush();
+    if (rawKey === 'state') {
+      await this.clearDeletedStateTombstone(ctx, scope.namespace);
+    }
+    try {
+      await this.purgeLegacyKeyForScope(ctx, scope, rawKey, false);
+    } catch (err) {
+      hilog.warn(0x0000, TAG, 'legacy purge after write skipped ns=%{public}s errType=%{public}s', scope.namespace, this.errorKind(err as Object));
+    }
     this.clearDiscardedMarker(ctx, scope.namespace);
   }
 
@@ -1110,6 +1439,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
       await store.delete(storedKey);
       await store.flush();
     }
+    await this.purgeLegacyKeyForScope(ctx, scope, rawKey, true);
   }
 
   private async deleteAllValues(ctx: common.Context, scope: ResolvedScope): Promise<number> {
@@ -1129,7 +1459,8 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
     if (deletedCount > 0) {
       await store.flush();
     }
-    return deletedCount;
+    const purgedLegacy = await this.purgeLegacyEntriesForScope(ctx, scope);
+    return deletedCount + purgedLegacy;
   }
 
   private clearDiscardedMarker(ctx: common.Context, namespace: string): void {
@@ -1151,7 +1482,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
     code: string,
     err: Error,
   ): void {
-    hilog.warn(0x0000, TAG, '%{public}s ns=%{public}s msg=%{public}s', code, scope.namespace, err?.message ?? String(err));
+    hilog.warn(0x0000, TAG, '%{public}s ns=%{public}s errType=%{public}s', code, scope.namespace, this.errorKind(err));
     if (scope.resetOnError) {
       this.deleteAllValues(ctx, scope).then((deletedCount: number) => {
         if (deletedCount > 0) {

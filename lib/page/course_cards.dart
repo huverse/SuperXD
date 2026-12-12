@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 
 import 'package:superxd/domain/period_spans.dart';
 import 'package:superxd/theme/campus_field_table.dart';
@@ -172,9 +173,10 @@ class _OpeningScrollController extends ScrollController {
 
 class _CourseDayCardsState extends State<CourseDayCards> with SingleTickerProviderStateMixin {
   final _fallbackTime = ValueNotifier(DateTime.now());
-  late ValueNotifier<DateTime> _time;
+  late final ValueNotifier<DateTime> _time = _fallbackTime;
   ValueNotifier<DateTime>? _clock;
   bool _active = true;
+  bool _clockBound = false;
   String? _lastClockDay;
   final Map<String, MeetingTime?> _times = {};
   String? _dataStamp;
@@ -183,7 +185,7 @@ class _CourseDayCardsState extends State<CourseDayCards> with SingleTickerProvid
   final _scroll = _OpeningScrollController();
   String? _retainedDetail;
   double _restoreOffset = 0;
-  String? _measureKey;
+  Object? _measureKey;
   double _height = 140;
   double _rowHeight = 48;
   // 左侧时间列宽：按当前字体与字号量“00:00”，各卡对齐。
@@ -213,27 +215,35 @@ class _CourseDayCardsState extends State<CourseDayCards> with SingleTickerProvid
     });
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final clock = LiveClock.maybeOf(context);
-    final active = TickerMode.valuesOf(context).enabled;
-    if (clock != _clock || active != _active) {
-      _clock?.removeListener(_tick);
-      _clock = clock;
-      _active = active;
-      if (_active) _clock?.addListener(_tick);
+  void _syncClockSource(ValueNotifier<DateTime>? clock, bool active) {
+    final firstBind = !_clockBound;
+    _clockBound = true;
+    if (!firstBind && identical(clock, _clock) && active == _active) return;
+    _clock?.removeListener(_tick);
+    _clock = clock;
+    _active = active;
+    if (_active) {
+      _clock?.addListener(_tick);
+      _tick(deferIfBuilding: !firstBind);
     }
-    _time = _fallbackTime;
-    if (_active) _tick();
   }
 
-  void _tick() {
-    final instant = _clock?.value ?? DateTime.now();
+  void _tick({bool deferIfBuilding = false}) {
+    final instant = _clock?.value ?? _fallbackTime.value;
     final day = formatCampusDate(campusInstant(instant));
     // 非今天不更新分钟倒计时；午夜仍刷新一次日期归属。隐藏分支不挂时钟监听。
-    if (_active && (widget.date == day || _lastClockDay != day)) _fallbackTime.value = instant;
+    final shouldUpdate = _active && (widget.date == day || _lastClockDay != day) && _fallbackTime.value != instant;
     _lastClockDay = day;
+    if (!shouldUpdate) return;
+    if (deferIfBuilding && SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_active) return;
+        final latest = _clock?.value ?? instant;
+        if (_fallbackTime.value != latest) _fallbackTime.value = latest;
+      });
+      return;
+    }
+    _fallbackTime.value = instant;
   }
 
   @override
@@ -302,9 +312,23 @@ class _CourseDayCardsState extends State<CourseDayCards> with SingleTickerProvid
 
   double _cardHeight(BuildContext context, double width, double available) {
     final scaler = MediaQuery.textScalerOf(context);
-    final base = DefaultTextStyle.of(context).style;
+    final defaults = DefaultTextStyle.of(context);
+    final base = defaults.style;
     _dataStamp ??= widget.spans.map((span) => '${span.key}:${span.course?.courseName}:${span.meeting?.place}:${span.course?.teacherName}:${_timeOf(span)?.label}').join('|');
-    final stamp = '${base.fontFamily}:${base.letterSpacing}:${MediaQuery.boldTextOf(context)}:${Localizations.localeOf(context)}:${Directionality.of(context)}:$width:$available:${scaler.scale(14)}:${scaler.scale(16)}:$_dataStamp';
+    final stamp = (
+      base,
+      defaults.textHeightBehavior,
+      MediaQuery.boldTextOf(context),
+      Localizations.maybeLocaleOf(context),
+      Directionality.of(context),
+      width,
+      available,
+      scaler.scale(14),
+      scaler.scale(16),
+      scaler.scale(20),
+      campusFontRevision,
+      _dataStamp,
+    );
     if (_measureKey == stamp) return _height;
     _measureKey = stamp;
     // 与卡片里的 Text 同一口径（默认样式的字距、系统粗体文本），见 theme/campus_typesetting.dart。
@@ -353,6 +377,7 @@ class _CourseDayCardsState extends State<CourseDayCards> with SingleTickerProvid
     // 没课只说一次：今天页由顶部卡片说，课表页没有顶部卡片才在中间写。
     if (widget.spans.isEmpty) {
       return Column(children: [
+      _CourseClockObserver(onChanged: _syncClockSource),
       if (widget.header != null) widget.header!,
       Expanded(child: widget.header != null ? const SizedBox.expand() : Padding(padding: EdgeInsets.only(bottom: widget.obscuredBottom), child: const Center(child: Padding(padding: EdgeInsets.all(24),
         child: Text('这天没课', textAlign: TextAlign.center, style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
@@ -360,6 +385,7 @@ class _CourseDayCardsState extends State<CourseDayCards> with SingleTickerProvid
       ]);
     }
     return Column(children: [
+      _CourseClockObserver(onChanged: _syncClockSource),
       if (widget.header != null) widget.header!,
       Expanded(child: ValueListenableBuilder(valueListenable: _time, builder: (context, instant, _) => LayoutBuilder(builder: (context, constraints) {
       final moment = classMoment(widget.spans, widget.bells, widget.date, instant, timeOf: _timeOf);
@@ -712,4 +738,24 @@ class _StripeFillPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_StripeFillPainter oldDelegate) => oldDelegate.value != value || oldDelegate.color != color;
+}
+
+// 零开销叶子监听节点：仅订阅 LiveClock 与 TickerMode，避免 CourseDayCards 在子路由返回首帧因 TickerMode 变化整列重建全部课程卡。
+class _CourseClockObserver extends StatefulWidget {
+  const _CourseClockObserver({required this.onChanged});
+  final void Function(ValueNotifier<DateTime>? clock, bool active) onChanged;
+
+  @override
+  State<_CourseClockObserver> createState() => _CourseClockObserverState();
+}
+
+class _CourseClockObserverState extends State<_CourseClockObserver> {
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    widget.onChanged(LiveClock.maybeOf(context), TickerMode.valuesOf(context).enabled);
+  }
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
 }

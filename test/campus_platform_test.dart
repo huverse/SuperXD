@@ -349,7 +349,7 @@ void main() {
     expect(excludes, contains('/data/storage/el2/database/rdb/social.db-wal'));
     expect(excludes, contains('/data/storage/el2/database/rdb/social.db-shm'));
 
-    // 安全存储迁移与诚实 checkUpgradeStatus 契约检查。
+    // 安全存储迁移、防删除复活、脱敏日志与诚实 checkUpgradeStatus 契约检查。
     final storageSource = File('ohos/entry/src/main/ets/plugins/SuperXdSecureStoragePlugin.ets').readAsStringSync();
     expect(storageSource, isNot(contains("'noMigrationNeeded'")));
     expect(storageSource, isNot(contains("'freshInstall'")));
@@ -357,6 +357,10 @@ void main() {
       storageSource,
       allOf([
         contains('classifyLegacyEntry'),
+        contains('classifyLegacyKeyByName'),
+        contains('keyCategoryOf'),
+        contains('purgeLegacyKeyForScope'),
+        contains('purgeLegacyEntriesForScope'),
         contains('FlutterSecureKeyStorage'),
         contains('FlutterSecureRSAKeyStorage'),
         contains('superxd_zhuli'),
@@ -371,19 +375,32 @@ void main() {
         contains('legacyDataUnreadable'),
       ]),
     );
+    // 禁止任何迁移日志将原始键（如 password_<手机号>）写入 hilog。
+    for (final line in storageSource.split('\n')) {
+      if (line.contains('hilog.')) {
+        expect(line, isNot(contains('entry.rawKey')));
+      }
+    }
+    expect(storageSource, isNot(contains('key=%{public}s')));
 
-    // 实况窗系统倒计时接管与后台兜底检查。
+    // 实况窗 FIFO 串行锁、错误恢复、文案洁净与独立延迟对账检查。
     final liveViewSource = File('ohos/entry/src/main/ets/plugins/SuperXdLiveViewPlugin.ets').readAsStringSync();
     expect(
       liveViewSource,
-      allOf(
+      allOf([
         contains('countdownPreset'),
         contains('capsuleCountdownPreset'),
         contains('LAYOUT_TYPE_PICKUP'),
         contains('reconcileWithContext'),
         contains('addBackgroundListener'),
-      ),
+        contains('reconcileTail'),
+        contains('LIVE_VIEW_WORK_ID'),
+        contains('ERR_LIVE_VIEW_ALREADY_EXISTS'),
+        contains('syncBackgroundWakeup'),
+      ]),
     );
+    // primary.content 不再携带“距上课”占位计时，避免冻结期归零后残留“距上课 00:00”。
+    expect(liveViewSource, isNot(contains('· 距上课 ')));
 
     // 原生 HdsTabs 恒定 100% 宽度 + GPU clipShape 裁剪 + 稳定 ForEach 键 + LTPO 高刷唤醒检查。
     final indexSource = File('ohos/entry/src/main/ets/pages/Index.ets').readAsStringSync();

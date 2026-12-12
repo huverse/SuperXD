@@ -101,6 +101,12 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
     return adapter == null ? null : AccountAdapterBinding(schoolId: adapter.school.id, adapterId: adapter.school.adapterId, adapterVersion: adapter.version);
   }
 
+  void cancelActiveRequests() {
+    _active?.gateway.adapter.cancelRequests();
+    _pending?.auth.adapter.cancelRequests();
+    _recoveryClient?.cancelRequests();
+  }
+
   void cancelScriptRequests() {
     final adapter=_active?.gateway.adapter;
     if(adapter is ScriptAdapter)adapter.cancelRequests();

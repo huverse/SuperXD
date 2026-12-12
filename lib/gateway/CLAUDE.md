@@ -80,7 +80,7 @@
 
 - edu_distribution_binding_test.dart：签名安装、同意、同步轮次固定版本（含失效自动重登）、跨主版本回滚与换适配的旧代次保护。
 
-- edu_plugin_upgrade_test.dart、edu_plugin_background_test.dart：脚本升级、模式开关、后台入口按绑定造适配；cancelScriptRequests 只取消脚本在途任务，系统后台叫停时立即调用。
+- edu_plugin_upgrade_test.dart、edu_plugin_background_test.dart：脚本升级、模式开关、后台入口按绑定造适配；cancelActiveRequests 统一取消内置青果与脚本适配在途任务（cancelScriptRequests 保留仅脚本取消），系统后台叫停时立即调用。
 - edu_school_binding_race_test.dart：先删除则晚到登录不写索引、账号库或凭据，先绑定则删除等待后报占用，取消与文件写入失败释放锁。
 - edu_school_account_test.dart：自填学校登录、同学号跨校独立库、自动重登与重启、学校缺失本机读取、后台同步按绑定造适配。
 

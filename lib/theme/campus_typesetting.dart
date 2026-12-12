@@ -7,6 +7,12 @@ const _textMeasureCacheLimit = 256;
 final _singleLineMeasureCache = <Object, (double, double)>{};
 final _balancedWidthCache = <Object, (double, bool)>{};
 bool _listeningSystemFonts = false;
+int _fontRevision = 0;
+
+int get campusFontRevision {
+  _ensureFontInvalidation();
+  return _fontRevision;
+}
 
 @visibleForTesting
 int debugBalancedTextBinarySolves = 0;
@@ -21,6 +27,7 @@ void _ensureFontInvalidation() {
   if (_listeningSystemFonts) return;
   _listeningSystemFonts = true;
   PaintingBinding.instance.systemFonts.addListener(() {
+    _fontRevision++;
     _singleLineMeasureCache.clear();
     _balancedWidthCache.clear();
   });
