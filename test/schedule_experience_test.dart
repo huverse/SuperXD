@@ -25,6 +25,7 @@ import 'package:superxd/page/term_start_dialog.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 
@@ -46,6 +47,59 @@ const _pastTermStart = '2025-08-25';
 Widget app(Widget child) => MaterialApp(theme: campusTheme(), locale: const Locale('zh', 'CN'), supportedLocales: const [Locale('zh', 'CN')], localizationsDelegates: GlobalMaterialLocalizations.delegates, home: Scaffold(body: child));
 
 void main() {
+  testWidgets('鸿蒙课表菜单按系统版本显示桌面卡片入口，取消不打开，失败保留当前页并给出替代入口', (tester) async {
+    debugCampusOhosOverride = true;
+    debugCampusOhosApiVersion = 17;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const nativeUi = MethodChannel('superxd/native_ui');
+    const widgetChannel = MethodChannel('superxd/course_widget');
+    const title = '添加课表桌面卡片';
+    final menu = <String>[];
+    var select = false;
+    var opened = 0;
+    messenger.setMockMethodCallHandler(nativeUi, (call) async {
+      if (call.method != 'menu') return null;
+      menu..clear()..addAll([for (final item in (call.arguments as Map)['items'] as List) (item as Map)['title'] as String]);
+      return select ? menu.indexOf(title) : null;
+    });
+    messenger.setMockMethodCallHandler(widgetChannel, (call) async {
+      expect(call.method, 'openFormManager');
+      opened++;
+      return opened == 1;
+    });
+    addTearDown(() {
+      debugCampusOhosOverride = null;
+      debugCampusOhosApiVersion = null;
+      messenger.setMockMethodCallHandler(nativeUi, null);
+      messenger.setMockMethodCallHandler(widgetChannel, null);
+    });
+    await tester.pumpWidget(app(SchedulePage(gateway: _EveryDayGateway())));
+    await tester.pumpAndSettle();
+    final state = tester.state(find.byType(SchedulePage));
+    Future<void> more() async {
+      await tester.tap(find.byTooltip('更多操作'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+    }
+    await more();
+    expect(menu, contains('开学日'));
+    expect(menu, isNot(contains(title)));
+    debugCampusOhosApiVersion = 18;
+    await more();
+    expect(menu, contains(title));
+    expect(opened, 0);
+    select = true;
+    await more();
+    expect(opened, 1);
+    expect(find.textContaining('长按桌面图标'), findsNothing);
+    await more();
+    expect(opened, 2);
+    expect(find.textContaining('长按桌面图标'), findsOneWidget);
+    expect(tester.state(find.byType(SchedulePage)), same(state));
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+  });
+
   test('12课程13教学班完整保留，不再用行数判定失败', () {
     String row(int code, int section) => '<tr>${['S$section', '班', '[C$code]课程$code', '32', '1', '初修', '[T]老师', '选中', '否', '是', '1-18周 一[1-2] 教室', ''].map((value) => '<td>$value</td>').join()}</tr>';
     final html = '<h1>学生个人课表</h1><p>课程门数：12</p><table><thead><tr><th>上课时间地点</th></tr></thead><tbody>${List.generate(12, (i) => row(i, i)).join()}${row(9, 13)}</tbody></table>';

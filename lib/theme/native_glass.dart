@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -40,10 +41,11 @@ bool get campusSystemTabBar => (campusIos && campusIosVersion >= 26) || (campusO
 
 // 鸿蒙 SDK API 级别：启动时由 watchNativeLowPower 经 superxd/native_ui 的 materialInfo 写入精确的 deviceInfo.sdkApiVersion；
 // 在通道返回前按 Platform.operatingSystemVersion（如 OpenHarmony-7.0.0.130 → 26、6.1.x → 23）做同步兜底。
-int get campusOhosApiVersion => debugCampusOhosApiVersion ?? _ohosApiVersion;
+int get campusOhosApiVersion => debugCampusOhosApiVersion ?? _ohosApiVersion.value;
+ValueListenable<int> get campusOhosApiChanges => _ohosApiVersion;
 @visibleForTesting
 int? debugCampusOhosApiVersion;
-int _ohosApiVersion = _parseOhosApiFallback(Platform.operatingSystem == 'ohos' ? Platform.operatingSystemVersion : '');
+final _ohosApiVersion = ValueNotifier<int>(_parseOhosApiFallback(Platform.operatingSystem == 'ohos' ? Platform.operatingSystemVersion : ''));
 
 int _parseOhosApiFallback(String osVersion) {
   final match = RegExp(r'(\d+)\.(\d+)').firstMatch(osVersion);
@@ -137,7 +139,8 @@ Future<DateTime?> showNativeDatePicker({required String title, required String c
 // 让系统组件（弹窗、菜单、玻璃、分享面板）跟应用的深浅色与控件激活色走，而不是跟系统：应用可以固定浅色或深色。
 // 组合根套在 MaterialApp.builder 里，配色或深浅色一变就同步一次。
 class NativeAppearanceSync extends StatefulWidget {
-  const NativeAppearanceSync({super.key, required this.child});
+  const NativeAppearanceSync({super.key, required this.themeMode, required this.child});
+  final ThemeMode themeMode;
   final Widget child;
 
   @override
@@ -145,17 +148,41 @@ class NativeAppearanceSync extends StatefulWidget {
 }
 
 class _NativeAppearanceSyncState extends State<NativeAppearanceSync> {
-  (bool, int)? _sent;
+  (ThemeMode?, bool, int)? _sent;
+
+  @override
+  void didUpdateWidget(NativeAppearanceSync oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (campusOhos && oldWidget.themeMode != widget.themeMode) _sync();
+  }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!campusNativeOverlay) return;
-    final palette = CampusPalette.of(context);
-    final look = (palette.isDark, palette.accent.toARGB32());
+    if (campusNativeOverlay) _sync();
+  }
+
+  void _sync() {
+    var palette = CampusPalette.of(context);
+    final mode = campusOhos ? widget.themeMode : null;
+    if (mode != null) {
+      // 鸿蒙会把应用覆盖色回传给 Flutter。即便颜色相同，也必须单独同步是否跟随系统。
+      final brightness = switch (mode) {
+        ThemeMode.system => MediaQuery.platformBrightnessOf(context),
+        ThemeMode.light => Brightness.light,
+        ThemeMode.dark => Brightness.dark,
+      };
+      palette = CampusPalette.byId(palette.id, brightness: brightness);
+    }
+    final look = (mode, palette.isDark, palette.accent.toARGB32());
     if (look == _sent) return;
     _sent = look;
-    _nativeUi.invokeMethod<void>('appearance', {'dark': look.$1, 'tint': look.$2}).catchError((Object error, StackTrace stack) {
+    _nativeUi.invokeMethod<void>('appearance', {
+      if (mode != null) 'mode': mode.name,
+      'dark': look.$2,
+      'tint': look.$3,
+    }).catchError((Object error, StackTrace stack) {
+      if (_sent == look) _sent = null;
       campusLog('[NativeUi] action=appearance errorType=${error.runtimeType}\n$stack');
     });
   }
@@ -205,7 +232,7 @@ Future<void> watchNativeLowPower() async {
     try {
       final info = await _nativeUi.invokeMapMethod<String, Object?>('materialInfo');
       final api = info?['sdkApiVersion'];
-      if (api is num && api > 0) _ohosApiVersion = api.toInt();
+      if (api is num && api > 0) _ohosApiVersion.value = api.toInt();
     } catch (error, stack) {
       campusLog('[NativeUi] action=materialInfo errorType=${error.runtimeType}\n$stack');
     }

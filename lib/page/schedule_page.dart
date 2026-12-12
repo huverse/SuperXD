@@ -16,6 +16,8 @@ import 'package:superxd/social/social_service.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/campus_segmented.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
@@ -417,6 +419,8 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
     final action = await showCampusMenu<String>(anchor, items: [
       if (_term != null) const CampusMenuItem(value: 'start', label: '开学日', icon: CampusIcons.termStart),
       if (widget.reminders != null) const CampusMenuItem(value: 'reminder', label: '课前提醒', icon: CampusIcons.reminder),
+      if (campusOhos && campusOhosApiVersion >= 18)
+        const CampusMenuItem(value: 'widget', label: '添加课表桌面卡片', icon: CampusIcons.today),
       if (_term != null) const CampusMenuItem(value: 'export', label: '导出到日历', icon: CampusIcons.exportCalendar),
       if (_term != null && widget.social != null) const CampusMenuItem(value: 'share', label: '分享给好友', icon: CampusIcons.share),
     ]);
@@ -426,6 +430,9 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
         await _editStart();
       case 'reminder':
         await showReminderSettings(context, gateway: widget.gateway, reminders: widget.reminders!);
+      case 'widget':
+        final opened = await CampusOhosWidget.openFormManager();
+        if (!opened && mounted) showCampusToast(context, '请长按桌面图标添加今日课表卡片');
       case 'export' when !_knownSchedule:
         await _offerSync('这个学期还没有同步', year: _term?.xn);
       case 'export':

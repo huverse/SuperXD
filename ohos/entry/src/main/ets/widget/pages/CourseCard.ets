@@ -96,7 +96,7 @@ struct CourseCard {
               Text(this.primaryBadge)
                 .fontSize(10)
                 .fontWeight(FontWeight.Medium)
-                .fontColor(Color.White)
+                .fontColor(this.bgHex)
                 .backgroundColor(this.accentHex)
                 .borderRadius(6)
                 .padding({ left: 6, right: 6, top: 2, bottom: 2 })
@@ -122,7 +122,7 @@ struct CourseCard {
         .alignItems(HorizontalAlign.Start)
 
         if (this.hasSecondary) {
-          Divider().color('#22FFFFFF').strokeWidth(0.5)
+          Divider().color(this.subHex).opacity(0.26).strokeWidth(0.5)
           Row({ space: 6 }) {
             Text(this.secondaryTime)
               .fontSize(11)
@@ -161,7 +161,7 @@ struct CourseCard {
                 }
               }
               .width('100%')
-            }, (row: CardRowItem, idx: number) => `${idx}:${row.time}:${row.name}`)
+            }, (row: CardRowItem, idx: number) => `${idx}:${JSON.stringify(row)}`)
           }
           .width('100%')
           .margin({ top: 4 })

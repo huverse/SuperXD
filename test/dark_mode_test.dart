@@ -3,9 +3,13 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:superxd/app_services.dart';
+import 'package:superxd/app_session.dart';
+import 'package:superxd/app_shell.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/page/appearance_page.dart';
 import 'package:superxd/page/text_size_range.dart';
@@ -13,6 +17,10 @@ import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_background.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/native_glass.dart';
+
+import 'fixture_campus_gateway.dart';
+import 'page_fixture_support.dart';
 
 void main() {
   setUpAll(() {sqfliteFfiInit();databaseFactory=databaseFactoryFfi;});
@@ -52,6 +60,55 @@ void main() {
     expect(identical(element,tester.element(find.byType(AppearancePage))),isTrue);
     await tester.pumpWidget(const SizedBox());settings.dispose();
   });
+
+  for (final system in Brightness.values) {
+    testWidgets('鸿蒙 $system 手动模式与系统同色也要发送模式，取消覆盖后恢复系统亮度', (tester) async {
+      debugCampusOhosOverride = true;
+      addTearDown(() => debugCampusOhosOverride = null);
+      final dispatcher = tester.platformDispatcher;
+      dispatcher.platformBrightnessTestValue = system;
+      addTearDown(dispatcher.clearPlatformBrightnessTestValue);
+      const ui = MethodChannel('superxd/native_ui');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      addTearDown(() => messenger.setMockMethodCallHandler(ui, null));
+      final modes = <Object?>[];
+      messenger.setMockMethodCallHandler(ui, (call) async {
+        if (call.method != 'appearance') return null;
+        final args = call.arguments as Map;
+        final mode = args['mode'];
+        modes.add(mode);
+        // FlutterAbility 会把应用覆盖后的 colorMode 当作 platformBrightness 送回。
+        final brightness = switch (mode) {
+          'system' => system,
+          'dark' => Brightness.dark,
+          'light' => Brightness.light,
+          _ => args['dark'] == true ? Brightness.dark : Brightness.light,
+        };
+        if (dispatcher.platformBrightness != brightness) {
+          tester.binding.addPostFrameCallback((_) => dispatcher.platformBrightnessTestValue = brightness);
+        }
+        return null;
+      });
+      final settings = DisplaySettings.memory();
+      final session = AppSession(FixtureAccounts(FixtureCampusGateway(readText: (name) async => pageFixtures()[name]!), signedIn: false));
+      await session.restore();
+      await tester.pumpWidget(SuperXdApp(session: session, backgroundPhase: .18, services: AppServices(display: settings)));
+      await tester.pumpAndSettle();
+      final same = system == Brightness.dark ? ThemeMode.dark : ThemeMode.light;
+      final opposite = system == Brightness.dark ? ThemeMode.light : ThemeMode.dark;
+      for (final mode in [same, ThemeMode.system, opposite, ThemeMode.system]) {
+        await settings.setThemeMode(mode);
+        await tester.pumpAndSettle();
+        expect(Theme.of(tester.element(find.byType(NativeAppearanceSync))).brightness,
+            mode == opposite ? (system == Brightness.light ? Brightness.dark : Brightness.light) : system);
+      }
+      expect(modes, ['system', same.name, 'system', opposite.name, 'system', 'system'],
+          reason: '解除异色覆盖后，鸿蒙回传系统亮度再校准一次控件颜色');
+      await tester.pumpWidget(const SizedBox());
+      settings.dispose();
+      session.dispose();
+    });
+  }
 
   for(final palette in CampusPalette.darkValues) {
     test('${palette.label}暗色色板与多相位雾光玻璃合成保持可读，不是亮色反转', () async {

@@ -70,6 +70,7 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
   private appContext: common.Context | null = null;
   private subscriber: commonEventManager.CommonEventSubscriber | null = null;
   private isDark: boolean = false;
+  private appliedMode: ConfigurationConstant.ColorMode | null = null;
   private accentHex: string = DEFAULT_ACCENT_HEX;
   private readonly onForegroundCallback = (): void => {
     this.channel?.invokeMethod('lowPower', isPowerSaveMode());
@@ -159,6 +160,10 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
   }
 
   private applyAppearance(call: MethodCall): void {
+    const mode = call.argument('mode') as string | null;
+    const colorMode = mode === 'dark' ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK :
+      mode === 'light' ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT :
+        ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET;
     const dark = call.argument('dark') === true;
     const tint = call.argument('tint') as number | null;
     this.isDark = dark;
@@ -167,10 +172,9 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
     }
     try {
       const ctx = this.appContext;
-      if (ctx !== null) {
-        ctx.getApplicationContext().setColorMode(
-          dark ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT
-        );
+      if (ctx !== null && colorMode !== this.appliedMode) {
+        ctx.getApplicationContext().setColorMode(colorMode);
+        this.appliedMode = colorMode;
       }
     } catch (err) {
       hilog.warn(0x0000, TAG, 'setColorMode failed: %{public}s', JSON.stringify(err));

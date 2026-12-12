@@ -59,10 +59,18 @@ void main() {
     await tester.tap(find.text('开源许可')); await tester.pumpAndSettle();
     expect(find.byType(ThirdPartyPage), findsOneWidget);
     expect(find.textContaining('GNU General Public License v3.0'), findsOneWidget);
-    expect(find.textContaining('Maple Mono NF CN'), findsOneWidget);
     expect(find.textContaining('math-curve-loaders'), findsOneWidget);
     // 不点进去：依赖许可页在假时钟里读 LicenseRegistry 不会结束，会拖住后面的用例；该页由 campus_glass_test 注入许可流单独测。
     expect(find.text('全部依赖许可'), findsOneWidget);
+    final visibleBlocks = tester.widgetList<Text>(find.descendant(
+      of: find.byType(ThirdPartyPage), matching: find.byType(Text),
+    )).map((text) => text.data?.length ?? 0);
+    expect(visibleBlocks.fold(0, (sum, size) => sum + size), lessThan(1600),
+        reason: '首屏不排版整节第三方声明');
+    await tester.scrollUntilVisible(find.textContaining('Maple Mono NF CN'), 300,
+        scrollable: find.descendant(of: find.byType(ThirdPartyPage), matching: find.byType(Scrollable)).first);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Maple Mono NF CN'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

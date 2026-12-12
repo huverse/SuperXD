@@ -12,10 +12,9 @@ import 'package:superxd/theme/campus_transitions.dart';
 List<String>? _cachedNoticeBlocks;
 Future<List<String>>? _loadingNoticeBlocks;
 
-// 全篇按自然段聚合成不超过约 1400 字的轻量块（大节标题另起一块）：既避免数千字长节单块挤占 SelectionArea 首帧光栅，
-// 又保持首屏紧凑覆盖本项目 GPL 与前几项核心内置组件说明。
+// 以自然段为界，避免短标题下的第一项把整节声明带进首屏排版。保留长段落的连续选择。
 List<String> _splitNoticeBlocks(String text) {
-  const maxChunkChars = 3200;
+  const maxChunkChars = 480;
   final blocks = <String>[];
   for (final section in text.split(RegExp(r'\n{2,}(?=[一二三四五六七八九十]+、)'))) {
     final trimmed = section.trimRight();
@@ -103,7 +102,7 @@ class _ThirdPartyPageState extends State<ThirdPartyPage> {
             child: ListView.builder(
               addRepaintBoundaries: true,
               addAutomaticKeepAlives: false,
-              scrollCacheExtent: const ScrollCacheExtent.pixels(250),
+              scrollCacheExtent: const ScrollCacheExtent.pixels(96),
               padding: campusScrollPadding(context, const EdgeInsets.all(16)),
               itemCount: blocks.length + 1,
               itemBuilder: (context, index) {

@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
+import { resourceManager } from '@kit.LocalizationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const TAG = 'CourseWidgetStore';
@@ -218,22 +219,26 @@ export class CourseWidgetStore {
       }
     }
 
-    let bgHex = '#141B24';
-    let textHex = '#F1F5F9';
-    let subHex = '#94A3B8';
-    const accentHex = '#4C8DF6';
+    let theme: WidgetThemeJson = {};
     if (themeRaw.length > 0) {
       try {
-        const theme = JSON.parse(themeRaw) as WidgetThemeJson;
-        const palette = theme.mode === 'light' ? theme.light : theme.dark;
-        if (palette) {
-          bgHex = argbToHex(palette.background, bgHex);
-          textHex = argbToHex(palette.text, textHex);
-          subHex = argbToHex(palette.secondary, subHex);
-        }
+        theme = JSON.parse(themeRaw) as WidgetThemeJson;
       } catch (_) {
       }
     }
+    let dark = theme?.mode === 'dark';
+    if (!dark && theme?.mode !== 'light') {
+      try {
+        dark = context.resourceManager.getConfigurationSync().colorMode === resourceManager.ColorMode.DARK;
+      } catch (_) {
+        // A form host can request a preview before an application window exists.
+      }
+    }
+    const palette = dark ? theme?.dark : theme?.light;
+    const bgHex = argbToHex(palette?.background, dark ? '#141B24' : '#EFF3F5');
+    const textHex = argbToHex(palette?.text, dark ? '#F1F5F9' : '#1F2937');
+    const subHex = argbToHex(palette?.secondary, dark ? '#94A3B8' : '#475569');
+    const accentHex = dark ? '#99C8FF' : '#24598E';
 
     const fallback: CourseCardBindData = {
       dimension: dimension,
