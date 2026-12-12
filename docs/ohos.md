@@ -1,0 +1,54 @@
+# SuperXD 原生鸿蒙开发与验收
+
+鸿蒙版本沿用 Flutter 主工程和独立的 ArkTS 宿主。目前通过开发者签名在真机上验证，尚无公开分发的 HAP。现有 Android 和 iOS 的构建方式不变。
+
+## 构建
+
+在 Linux 上准备与本项目同代的 [鸿蒙 Flutter SDK](https://gitcode.com/CPF-Flutter/flutter_flutter)、[华为命令行工具](https://developer.huawei.com/consumer/cn/download/)、JDK 17、Git、Bash、Python 3 和 flock。默认目录为 `~/development/flutter-ohos` 和 `~/.local/share/harmonyos-clt/command-line-tools`，可用 `FLUTTER_OHOS_DIR`、`OHOS_CLT_DIR` 指定。首次构建会从 GitCode、pub.dev 和鸿蒙包仓库下载依赖。
+
+```bash
+PUB_HOSTED_URL=https://pub.dev flutter pub get
+PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh build hap --profile --no-codesign
+```
+
+产物在 `build/ohos/hap/entry-default-unsigned.hap`。构建用 `tool/ohos/pubspec_overrides.ohos.yaml` 选择鸿蒙插件，结束时恢复原先的覆写、锁文件和 Flutter 依赖配置。一次只用一套 SDK 操作同一工作目录。若进程被强杀，请先检查本地覆写和锁文件，再用官方 Flutter 重新取依赖。
+
+测试应用账号等联网功能时，将自己的配置放在仓库外的 JSON 文件中，构建时追加 `--dart-define-from-file=文件路径`。变量名见 [从源码构建](../README.md)。未配置中转时，应用账号、联网挑战和片源规则等功能不可用。请勿上传含配置的构建日志、调试包或签名文件。
+
+安装前用自己的调试证书和包含测试设备的描述文件签名。已有本机签名目录的维护者可用 `./tool/ohos/flutter_ohos.sh sign`。同签名可用 `hdc install -r` 覆盖安装。遇到签名不匹配时先核对应用来源，卸载会删除用户数据。
+
+## 真机走查
+
+用普通 Profile 包，连接一台已解锁、已登录教务的测试手机，启动到「今天」。先让系统弹窗和通知收起。测试时保持亮屏，暂停手动操作。开始前确认没有正在编辑、播放、下载或付款的内容。服务地址与 VM 连接信息只留在本机。
+
+```bash
+python3 -B -m unittest discover -s tool/ohos
+python3 -B tool/ohos/device_walk.py tabs academic settings tools games --output /tmp/superxd-walk.jsonl
+python3 -B tool/ohos/walk_report.py /tmp/superxd-walk.jsonl > /tmp/superxd-walk.csv
+```
+
+Release 包追加 `--smoke` 仅验证到达和返回，免连 VM 服务，帧耗时列留空。请分开汇总两种构建模式。
+
+可以只传一个组，或用 `--rounds 3` 重复。输出文件必须是新文件。走查器会用官方 Flutter 执行 `ohos_walk_catalog_test.dart` 获取本次注册表，检查前台进程和目标窗口，使用应用的读屏节点定位。采样前请关闭其他时间线录制工具。如果启动日志已经轮转，重新启动测试包后再测。遇到非目标窗口或意外页面时停止操作，已写入的记录可单独汇总。
+
+- `tabs` 循环四个主分支。学业、工具和游戏组分别从「服务」进入，设置组从「我的」进入。
+- `academic` 打开学业、课表、管理课程、成绩和同步记录。不会点同步、编辑或恢复。
+- `settings` 检查应用账号入口、界面、关于、用户协议、隐私政策和开源许可。不会修改账号或显示设置。
+- `tools` 打开当前可见工具和子模块。页面正常初始化可能联网刷新已登录的账户信息。不会填写表单、同意新授权、扫码、签到、生成取件码、开阀或下单。
+- `games` 进入自由模式，检查标题和玩法按钮，再用系统返回。会更新本机「最近玩过」，不提交解答或消费积分。
+- 正常访问会更新侧栏最近使用、开发者日志和应用缓存。工具不导出账号名、业务值、截图、页面结构原文、日志或 VM 服务地址。
+
+## 判读结果
+
+`visited` 表示目标控件可见。内容栏的 `title`、`controls`、`login`、`retry_visible`、`unverified` 分别表示标题校验、功能控件校验、登录提示、重试提示和内容未确认。未运行、当前看不到或意外中断的路径保留在报告中。法务路由展开为协议和隐私两项，内嵌分段和桌面快捷入口需另行核对。测试覆盖登录门禁不代表真机完成了对应流程。
+
+在鸿蒙 Profile 包中，应用为交互起止写入不含页面内容的 Timeline 标记。工具用同一设备的单调时钟，汇总 Flutter UI、光栅和 RenderService 图层上屏时间。构建、布局和卸载各自可能嵌套在 UI 帧中，不可相加。命令前后的整段采样包含按压、过渡和落定，动画窗口内单独保留每个上屏间隔，以及结束后第一帧的间隔。首个上屏可能包含转场前排队的内容。缺起止标记、只有一帧或缺少渲染数据的操作不计入完整测量。超过 12.5 ms 或 25 ms 的计数只是调查线索，需结合实际刷新率、触摸时机和画面解读。
+
+比较时保持同一手机、显示设置、构建模式与数据，分开冷启动、首次进入、热开、前后台恢复和录屏样本。对异常路径复测并查看时间线，另做视觉取样。请参照华为的[应用深浅色适配](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/ui-dark-light-color-adaptation/)、[卡片交互](https://developer.huawei.com/consumer/cn/doc/harmonyos-Guides/arkts-ui-widget-interaction-overview/)和[单页优化实践](https://developer.huawei.com/consumer/cn/blog/topic/03205500797417122)。
+
+## 人工验证
+
+- 在「服务 › 学业 › 课表」选另一天，点 ⋯ 中的「添加课表桌面卡片」。在系统页查看预览并取消，核对课表日期保持不变。API 18 起提供该入口。
+- 「界面」先选与系统相反的深浅色，再切回「跟随系统」。同色切换也要检查。切换系统外观，检查前后台、冷启动、原生菜单和桌面卡片，最后恢复原偏好。
+- 课前代理提醒与实况窗分开验证。个人调试签名缺少商用权益时不能据此验证实况窗。没有云端推送时，后台本地启动和第二段倒计时受系统限制。
+- 登录、短信、人机验证、付款、设备控制、双机分享和旧加密存储迁移均需单独安排。使用专用测试账号或隔离设备，不清除在用手机的数据。

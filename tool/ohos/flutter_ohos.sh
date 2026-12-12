@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Isolated HarmonyOS Flutter build/dev wrapper for SuperXD.
 # - Keeps root pubspec.yaml / pubspec.lock untouched for official Flutter 3.47.2 CI.
-# - Injects tool/ohos/pubspec_overrides.ohos.yaml temporarily and restores pubspec.lock on exit.
+# - Restores the caller's dependency files and SDK resolution on exit.
 # - Cross-compiles third-party native_toolchain_c hooks (e.g. forge2d / Box2D) for OHOS musl via
 #   CCC_OVERRIDE_OPTIONS without modifying upstream packages.
 
@@ -67,7 +67,8 @@ fi
 cd "$REPO_ROOT"
 
 mkdir -p .dart_tool
-OFFICIAL_LOCK_BAK=".dart_tool/pubspec.lock.official.bak"
+exec 9>.dart_tool/ohos.lock
+flock -n 9 || { printf 'Another HarmonyOS build is running.\n' >&2; exit 1; }
 OHOS_LOCK_CACHE=".dart_tool/pubspec.lock.ohos"
 OVERRIDES_SRC="$REPO_ROOT/tool/ohos/pubspec_overrides.ohos.yaml"
 OVERRIDES_DST="$REPO_ROOT/pubspec_overrides.yaml"
@@ -127,32 +128,46 @@ PYEOF
   touch "$NTC_MARKER"
 fi
 
-# Preserve official pubspec.lock (do not clobber an existing backup from an interrupted run).
-if [[ ! -f "$OFFICIAL_LOCK_BAK" && -f "pubspec.lock" ]]; then
-  cp -p pubspec.lock "$OFFICIAL_LOCK_BAK"
-fi
-
+snapshot="$(mktemp -d "${TMPDIR:-/tmp}/superxd-pub.XXXXXXXX")"
+files=(pubspec.lock pubspec_overrides.yaml .flutter-plugins-dependencies
+  .dart_tool/package_config.json .dart_tool/package_graph.json .dart_tool/version)
+mkdir -p "$snapshot/.dart_tool"
+for file in "${files[@]}"; do
+  if [[ -e "$file" || -L "$file" ]]; then
+    cp -a "$file" "$snapshot/$file"
+  fi
+done
 cleanup() {
-  local exit_code=$?
-  if [[ -f "pubspec.lock" && -f "$OVERRIDES_DST" ]]; then
+  local exit_code=$? file
+  trap - EXIT INT TERM HUP
+  mkdir -p .dart_tool
+  if [[ "$exit_code" == 0 && -f pubspec.lock && -f "$OVERRIDES_DST" ]]; then
     cp -p pubspec.lock "$OHOS_LOCK_CACHE" || true
   fi
-  rm -f "$OVERRIDES_DST"
-  if [[ -f "$OFFICIAL_LOCK_BAK" ]]; then
-    mv -f "$OFFICIAL_LOCK_BAK" pubspec.lock
-  fi
+  for file in "${files[@]}"; do
+    rm -f "$file"
+    if [[ -e "$snapshot/$file" || -L "$snapshot/$file" ]]; then
+      cp -a "$snapshot/$file" "$file"
+    fi
+  done
+  rm -rf "$snapshot"
   exit "$exit_code"
 }
-trap cleanup EXIT INT TERM
-
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+rm -f "$OVERRIDES_DST"
 cp "$OVERRIDES_SRC" "$OVERRIDES_DST"
 OVERRIDES_HASH_FILE=".dart_tool/ohos_overrides.sha256"
 CUR_HASH="$(sha256sum "$OVERRIDES_SRC" | awk '{print $1}')"
 PREV_HASH="$(cat "$OVERRIDES_HASH_FILE" 2>/dev/null || true)"
 if [[ "$CUR_HASH" != "$PREV_HASH" ]]; then
-  rm -f "$OHOS_LOCK_CACHE" .dart_tool/package_config.json
+  rm -f "$OHOS_LOCK_CACHE"
   printf '%s\n' "$CUR_HASH" > "$OVERRIDES_HASH_FILE"
 fi
+# Force pub to resolve against the OHOS SDK, even with a warm official cache.
+rm -f .dart_tool/package_config.json
 if [[ -f "$OHOS_LOCK_CACHE" ]]; then
   cp -p "$OHOS_LOCK_CACHE" pubspec.lock
 fi

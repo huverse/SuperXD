@@ -4,15 +4,13 @@ import hilog from '@ohos.hilog';
 import { Hypium } from '@ohos/hypium';
 import testsuite from '../test/List.test';
 import window from '@ohos.window';
- import { AbilityConstant, Want } from '@kit.Abilitykit';
+import { AbilityConstant, Want } from '@kit.AbilityKit';
 
 export default class TestAbility extends UIAbility {
     onCreate(want: Want, launchParam: AbilityConstant.LaunchParam) {
         hilog.info(0x0000, 'testTag', '%{public}s', 'TestAbility onCreate');
-        hilog.info(0x0000, 'testTag', '%{public}s', 'want param:' + JSON.stringify(want) ?? '');
-        hilog.info(0x0000, 'testTag', '%{public}s', 'launchParam:'+ JSON.stringify(launchParam) ?? '');
         let abilityDelegator = AbilityDelegatorRegistry.getAbilityDelegator();
- 	  	let abilityDelegatorArguments = AbilityDelegatorRegistry.getArguments();
+        let abilityDelegatorArguments = AbilityDelegatorRegistry.getArguments();
         hilog.info(0x0000, 'testTag', '%{public}s', 'start run testcase!!!');
         Hypium.hypiumTest(abilityDelegator, abilityDelegatorArguments, testsuite)
     }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 鸿蒙课表的更多菜单可以直接打开系统卡片预览。修复鸿蒙手动切换深浅色后无法恢复「跟随系统」、课表卡片跟随失效与冷启动底栏偶尔回退。修复游乐场首次记录不刷新，分帧验证画线入杯首题，减少开源许可页首屏排版。新增按实际路由核对的鸿蒙真机走查及转场测量工具。
 - 原生鸿蒙（HarmonyOS NEXT / API 26）全量深度适配（阶段 0–3）：
   - 新增纯 Dart 跨三端平台判别 `lib/domain/campus_platform.dart`（不依赖官方 Flutter 3.47.2 未定义的 `TargetPlatform.ohos`，主 `pubspec.yaml` / `pubspec.lock` 零改动），补齐中转健康回报/灰度放行 `ohos`、应用内更新跳转发布页、百宝箱进程内下载、系统字体与系统播放器默认口径及诊断机型/运行环境读取。
   - 新增 `ohos/` 原生 API 26 宿主工程（`compatibleSdkVersion: 5.0.5(17)`、`targetSdkVersion: 26.0.1`、`ohos.arkui.UIMaterial.state = enable` 原生沉浸光感、`useNormalizedOHMUrl: true`、`querySchemes` 与自由多窗）、独立隔离构建包装器 `tool/ohos/flutter_ohos.sh`（自动按覆写哈希刷新缓存）与覆写层 `tool/ohos/pubspec_overrides.ohos.yaml`（接入 14 个鸿蒙联邦插件、正式支付宝 `tobias` / `@cashier_alipay/cashiersdk@15.8.44` 并在 `ohos/oh-package.json5` 锁版规避 `15.8.46` 上游缺包崩溃，以及 `flutter_secure_storage` OHOS 命名空间隔离覆写层将 Android/iOS `storageNamespace`/`accountName`/`resetOnError` 精确映射至独立 `OhosOptions`；`packages/superxd_qjs` 与 `forge2d` 均交叉编译为纯 `aarch64-linux-ohos` musl `.so`），以及零影响现有流水的独立 `.github/workflows/ohos.yml`。
