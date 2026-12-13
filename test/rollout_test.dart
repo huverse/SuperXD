@@ -532,13 +532,56 @@ void main() {
       expect((legacyJson['flags']! as List).single, {'id': 'plain', 'percent': 10});
     });
 
-    test('条件的外部输入：时刻不带时区、窗口倒置、平台不认识、版本区间倒置、等级越界、参数名或值不合法、多出来的字段都不认', () {
+    test('未来平台不影响其他开关，未知平台单独出现仍受限，缓存往返不丢条件', () {
+      final config = decodeRolloutConfig({
+        'version': 2,
+        'flags': [
+          {'id': 'mixed', 'percent': 100, 'platforms': ['ios', 'future']},
+          {'id': 'other', 'percent': 100, 'platforms': ['future']},
+          {'id': 'all', 'percent': 100},
+        ],
+      });
+      for (final value in [config, decodeRolloutConfig(encodeRolloutConfig(config))]) {
+        bool matches(String id, String os) => value.rules[id]!.applies(platform: os, channel: 'alpha', versionCode: 52, level: 0, now: _day1);
+        expect(matches('mixed', 'ios'), isTrue);
+        expect(matches('mixed', 'future'), isFalse);
+        for (final os in rolloutPlatforms) {
+          expect(matches('other', os), isFalse);
+          expect(matches('all', os), isTrue);
+        }
+        expect(value.legacy.rules.keys, ['all']);
+      }
+    });
+
+    test('签发端拦截旧版读不懂的平台，开关自带最低版本也不能绕开整份解析', () async {
+      final signing = await TestSigning.create();
+      final temp = await Directory.systemTemp.createTemp('rollout-source-');
+      addTearDown(() => temp.delete(recursive: true));
+      final source = File('${temp.path}/flags.json');
+      for (final name in ['ohos', 'future']) {
+        final payload = {
+          'flags': [
+            {'id': 'plain', 'percent': 100},
+            {'id': 'mixed', 'percent': 20, 'platforms': ['android', name], 'minVersion': 999},
+          ],
+        };
+        await source.writeAsString(jsonEncode(payload));
+        final failure = isA<FormatException>().having((e) => e.message, 'message', contains(name));
+        await expectLater(readRolloutConfig(source), throwsA(failure));
+        await expectLater(encodeFlagsFile(decodeRolloutConfig(payload), [signing.rollout]), throwsA(failure));
+      }
+    });
+
+    test('条件的外部输入：时刻不带时区、窗口倒置、平台名格式错误、版本区间倒置、等级越界、参数名或值不合法、多出来的字段都不认', () {
       Map<String, Object?> flag(Map<String, Object?> extra) => {'flags': [{'id': 'x', 'percent': 1, ...extra}]};
       for (final bad in [
         flag({'from': '2026-11-14T00:00:00'}),
         flag({'from': '2026-11-15T00:00:00Z', 'until': '2026-11-14T00:00:00Z'}),
         flag({'until': 5}),
-        flag({'platforms': ['windows']}),
+        flag({'platforms': ['bad name']}),
+        flag({'platforms': ['']}),
+        flag({'platforms': [false]}),
+        flag({'platforms': ['x' * 65]}),
         flag({'platforms': <String>[]}),
         flag({'channels': ['Bad Channel']}),
         flag({'minVersion': 40, 'maxVersion': 29}),

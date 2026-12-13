@@ -44,7 +44,7 @@ class RolloutRule {
   final List<RolloutStage> stages;
   // 时间窗（UTC）：from 之前、until 之后都关。
   final DateTime? from, until;
-  // 平台（android、ios）与渠道（构建渠道，如 alpha）：为空不限。
+  // 平台与渠道（构建渠道，如 alpha）：为空不限。
   final Set<String> platforms, channels;
   // 安装的版本号（构建号）区间，含两端；为空不限。
   final int? minVersion, maxVersion;
@@ -62,7 +62,7 @@ class RolloutRule {
   bool applies({required DateTime now, required String platform, required String channel, required int versionCode, required int level, int? accountDays}) =>
       (from == null || !now.isBefore(from!)) &&
       (until == null || now.isBefore(until!)) &&
-      (platforms.isEmpty || platforms.contains(platform)) &&
+      (platforms.isEmpty || (rolloutPlatforms.contains(platform) && platforms.contains(platform))) &&
       (channels.isEmpty || channels.contains(channel)) &&
       (minVersion == null || versionCode >= minVersion!) &&
       (maxVersion == null || versionCode <= maxVersion!) &&
@@ -253,7 +253,7 @@ DateTime _instant(String text, String what) {
   return at.toUtc();
 }
 
-// 条件与参数的上限：参数最多 rolloutParamLimit 项、字符串最长 rolloutParamTextMax 字；平台只有 android、ios；渠道同开关编号的写法。
+// 条件与参数的上限：参数最多 rolloutParamLimit 项、字符串最长 rolloutParamTextMax 字；平台和渠道同开关编号的写法。
 const rolloutParamLimit = 20;
 const rolloutParamTextMax = 200;
 const rolloutPlatforms = {'android', 'ios', 'ohos'};
@@ -296,7 +296,8 @@ RolloutRule _rule(Object? flag) {
       stages: flag.containsKey('stages') ? decodeRolloutStages(flag['stages']) : const [],
       from: from,
       until: until,
-      platforms: _names(flag['platforms'], rolloutPlatforms.contains, 'platforms'),
+      // 保留新平台名，避免整份配置失效，也避免只含新平台的限制退化为全平台。
+      platforms: _names(flag['platforms'], rolloutIdPattern.hasMatch, 'platforms'),
       channels: _names(flag['channels'], rolloutIdPattern.hasMatch, 'channels'),
       minVersion: minVersion,
       maxVersion: maxVersion,
