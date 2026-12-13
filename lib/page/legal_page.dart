@@ -10,6 +10,8 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_prose.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/native_glass.dart';
 
 // [人工决策-2026-10-05 01:28:53] 仓库公开、发行公开 Alpha 后，用户协议与隐私政策按公开测试重写（取代 2026-09-28 的私有内测说明）：开发者 Galaxyous 个人开发者、GPL-3.0 开源、反馈走 GitHub Issues；仍告知真实数据流与未验收边界，不冒充学校官方服务或稳定版承诺。
 // [人工决策-2026-10-06 18:30:40] 百宝箱新增学习通签到：用户确认在协议与隐私政策中披露学习通账号凭据的本机保存、签到数据提交给超星学习通，以及代签时本机会保存他人凭据。
@@ -667,6 +669,8 @@ List<List<_LegalRow>> _coalesceLegalTiles(List<_LegalRow> rows) {
 
 final List<List<_LegalRow>> _termsTiles = _coalesceLegalTiles(_flattenLegalSections(_termsSections));
 final List<List<_LegalRow>> _privacyTiles = _coalesceLegalTiles(_flattenLegalSections(_privacySections));
+// 数字和单位之间保留空白但不换行，读屏和更新弹窗仍用原文。
+final _displayDate = legalUpdated.replaceAll(RegExp(r' (?=[年月日])'), '\u00a0');
 
 // 开屏退场后在空闲微切片预展开协议与隐私政策瓦片，避免首次打开法务长文页在滑入首帧同步切分聚合。
 int warmLegalTiles() => _termsTiles.length + _privacyTiles.length;
@@ -679,18 +683,23 @@ class LegalPage extends StatelessWidget {
   Widget build(BuildContext context) {
     // [人工决策-2026-10-19 18:51:59] 正文按行排版：段内小标题半粗、行间留白、编号悬挂缩进，文字不变（用户从整段文字、
     // 这一种与再分卡片三种实物中选定；分卡片后每行字数变少、折行更多）。
-    // 将各节正文在静态期预展开为段落级扁平条目并关闭逐项 RepaintBoundary，预取恒定收在轻量 96px（约 2–3 行），
-    // 既避免首帧过量排版，又消除转场结束瞬间 setState 把预取从 0 跳到 250 引发的集中补排尖峰。
+    // [人工决策-2026-12-13 13:17:49] 沿用上面的排版和原文，优化进场绘制，更新日期放不下时均衡折行。
     final tiles = privacy ? _privacyTiles : _termsTiles;
     final colors = CampusPalette.of(context);
     final theme = Theme.of(context);
     final titleStyle = theme.textTheme.titleMedium;
+    // 只在懒建条目时读取进场状态。落定不重排首屏，之后滚动加载的正文仍用整段绘制。
+    final route = campusOhos && !MediaQuery.disableAnimationsOf(context) ? peekCampusModalRoute(context) : null;
     Widget buildRow(_LegalRow row, TextStyle proseBase, TextStyle proseStrong) => switch (row) {
       _LegalDateRow() => Padding(
         padding: const EdgeInsets.only(bottom: 24),
-        child: Text(
-          '更新日期：$legalUpdated',
-          style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant),
+        child: Semantics(
+          label: '更新日期：$legalUpdated',
+          excludeSemantics: true,
+          child: BalancedText(
+            '更新日期：$_displayDate',
+            style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant),
+          ),
         ),
       ),
       _LegalTitleRow(:final title) => Padding(
@@ -703,6 +712,7 @@ class LegalPage extends StatelessWidget {
         strong: proseStrong,
         bottomGap: bottomGap,
         spacerHeight: 10,
+        splitForSlide: route != null && (route.offstage || route.animation?.status == AnimationStatus.forward),
       ),
     };
     return CampusBackground(

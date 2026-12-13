@@ -121,7 +121,7 @@
 
 # 测试
 
-- 原生鸿蒙开发与走查见 docs/ohos.md。tool/ohos 的 flutter_ohos.sh 在退出时恢复主工程依赖配置，使用独立 SDK 和覆写。ohos_walk_catalog_test.dart 校验路由和门禁，device_walk.py 通过 hdc 检查前台并走查，frame_metrics.py 统计 Flutter 与上屏时间，walk_report.py 输出逐路径报告。test_device_walk.py 和 test_flutter_ohos.py 由鸿蒙工作流运行。
+- 原生鸿蒙开发与走查见 docs/ohos.md。前台宿主 EntryAbility.ets 为 Impeller 开启并行字形光栅化，按引擎的批量门槛调度。tool/ohos 的 flutter_ohos.sh 在退出时恢复主工程依赖配置，使用独立 SDK 和覆写。ohos_walk_catalog_test.dart 校验路由和门禁，device_walk.py 通过 hdc 检查前台并走查，frame_metrics.py 统计 Flutter 与上屏时间，walk_report.py 输出逐路径报告。test_device_walk.py 和 test_flutter_ohos.py 由鸿蒙工作流运行。
 - release_cleanup_test.dart：在临时目录执行发版工作流的 rsync 清理命令，核对教务发布目录、当前安装包与字体保留，过期文件删除；需要本机有 bash 和 rsync。
 - 改哪个模块先跑该模块 CLAUDE.md「测试」一节；全局规范测试 project_structure_test.dart（分层（含 export、不许相对导入）、同层工具与游戏互不依赖、日志、请求记录、索引登记）与 code_conventions_test.dart（setState、IconButton tooltip、路由、lib/theme 以外不用 Material 的筹码加载圆环与下拉刷新、页面滚动区渐隐与不包 SafeArea 底边、顶栏玻璃圆钮、toImageSync 只用于云雾贴图、内嵌网页拖动归网页、界面文案长度、界面文案引号用「」、「甲 · 乙」说明行按项换行、字号与间距字面量只许减少），每次都跑。改发版工具或 CHANGELOG 版本节时跑 release_changelog_test.dart。
 - 基准图 golden_test.dart：登录、服务、我的、界面、成绩、百宝箱（含左滑露出的按钮）深浅两套，只在 Linux 上比、容差万分之一；改了样子是有意的，看过 test/failures 的差异图（CI 失败时是产物 golden-failures）再 flutter test --update-goldens test/golden_test.dart 重生成一起提交。界面库升级与主题改动都靠它把关。

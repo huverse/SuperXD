@@ -1,6 +1,6 @@
 import { AbilityConstant, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
-import { FlutterAbility, FlutterEngine } from '@ohos/flutter_ohos';
+import { FlutterAbility, FlutterEngine, FlutterShellArgs } from '@ohos/flutter_ohos';
 import { GeneratedPluginRegistrant } from '../plugins/GeneratedPluginRegistrant';
 import { SuperXdAntiPeepPlugin } from '../plugins/SuperXdAntiPeepPlugin';
 import { SuperXdBackgroundSyncPlugin } from '../plugins/SuperXdBackgroundSyncPlugin';
@@ -27,6 +27,13 @@ import { SuperXdZhuliBlePlugin } from '../plugins/SuperXdZhuliBlePlugin';
 
 export default class EntryAbility extends FlutterAbility {
   private nativeUiPlugin: SuperXdNativeUiPlugin | null = null;
+
+  // 长文首次入场会一次上传大量中文字形。由鸿蒙 Impeller 按批量决定是否并行光栅化。
+  getFlutterShellArgs(): FlutterShellArgs {
+    const args = super.getFlutterShellArgs();
+    args.add('--enable-glyph-raster-parallelization');
+    return args;
+  }
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     SuperXdHostState.getInstance().setAbilityContext(this.context);

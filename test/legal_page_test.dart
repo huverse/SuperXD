@@ -3,16 +3,71 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
 import 'package:superxd/edu/builtin_schools.dart';
 import 'package:superxd/local/legal_notice_memory.dart';
 import 'package:superxd/page/legal_page.dart';
-import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/social/social_spaces.dart';
+import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/native_glass.dart';
+
+import 'form_layout_support.dart';
+import 'text_fit_support.dart';
 
 void main() {
+  testWidgets('窄屏大字号下两份协议的更新日期不留孤字', (tester) async {
+    await loadCampusFonts(tester);
+    await tester.binding.setSurfaceSize(const Size(360, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    for (final privacy in [false, true]) {
+      for (final scale in [1.0, 1.3, 1.35, 1.5, 2.0]) {
+        await tester.pumpWidget(MaterialApp(
+          theme: campusTheme(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
+            child: child!,
+          ),
+          home: LegalPage(privacy: privacy),
+        ));
+        await tester.pumpAndSettle();
+        const expected = '更新日期：$legalUpdated';
+        final date = tester.renderObject<RenderParagraph>(find.textContaining('更新日期'));
+        expect(date.text.toPlainText().replaceAll('\u00a0', ' '), expected);
+        expect(find.bySemanticsLabel(RegExp(RegExp.escape(expected))), findsOneWidget);
+        for (final unit in RegExp(r'\d+ [年月日]').allMatches(expected)) {
+          final boxes = date.getBoxesForSelection(TextSelection(baseOffset: unit.start, extentOffset: unit.end));
+          expect(boxes.map((box) => box.top).toSet(), hasLength(1), reason: '${unit[0]}，字号 $scale');
+        }
+        expect(scanTexts(tester).where((issue) => issue.text.startsWith('更新日期')), isEmpty, reason: '字号 $scale');
+      }
+    }
+  });
+
+  testWidgets('鸿蒙长文只在进场时拆分绘制，滚动新段沿用整段且不重排首屏', (tester) async {
+    debugCampusOhosOverride = true;
+    addTearDown(() => debugCampusOhosOverride = null);
+    final nav = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), navigatorKey: nav, home: const SizedBox()));
+    unawaited(nav.currentState!.push(CampusPageRoute<void>(builder: (_) => const LegalPage(privacy: false))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 60));
+    final intro = find.textContaining('本协议是你');
+    final first = tester.widget<Text>(intro);
+    expect((first.textSpan! as TextSpan).children!.length, greaterThan(2));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(intro), same(first));
+    final later = find.textContaining('用完记得关水');
+    expect(later, findsNothing);
+    await tester.scrollUntilVisible(later, 320, scrollable: find.byType(Scrollable).first);
+    await tester.pumpAndSettle();
+    final paragraph = tester.widget<Text>(later);
+    expect((paragraph.textSpan as TextSpan?)?.children?.length ?? 1, lessThanOrEqualTo(2));
+  });
+
   testWidgets('隐私政策先摘要再分节，末尾三份清单；覆盖教务明文、私信服务器数据、第三方 SDK、权限与用户权利，长文能滚到底', (tester) async {
     await tester.pumpWidget(
       MaterialApp(theme: campusTheme(), home: const LegalPage(privacy: true)),

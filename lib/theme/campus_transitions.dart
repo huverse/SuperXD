@@ -390,22 +390,30 @@ class _CampusPageSlideState extends State<_CampusPageSlide> {
 
   double _enterValue(bool following) => following ? widget.animation.value : _enter.value;
 
-  double _visibleFraction(bool following, double enter) {
+  double _visibleFraction(bool following, double enter, double widthPx) {
     final route = widget.route;
     if (route is _CampusCoverRoute<dynamic>) {
       final parent = route._trackedPrevious;
       final parentTracker = parent == null ? null : _PreviousTransitionTracker._of(parent);
       if (parentTracker != null) {
         final occluder = parentTracker.occluderFor(route, following: following);
-        if (occluder > 0) return (enter - occluder).clamp(0.0, 1.0);
+        if (occluder > 0) return (enter - _alignProgress(occluder, widthPx)).clamp(0.0, 1.0);
       }
     }
     return 1.0;
   }
 
+  // 鸿蒙 Impeller 按亚像素位置缓存字形。整页横移时对齐物理像素，让同一段文字沿用首帧字形。
+  // 新旧页和快速退进时的裁剪边共用同一进度取整，半像素处也不会各自舍入而留缝。
+  static double _alignProgress(double progress, double widthPx) =>
+      widthPx > 0 ? (progress * widthPx).roundToDouble() / widthPx : progress;
+
   Widget _slide(BuildContext context, bool following) {
     final rtl = Directionality.of(context) == TextDirection.rtl;
     final direction = rtl ? -1.0 : 1.0;
+    final widthPx = campusOhos && !following
+        ? (MediaQuery.sizeOf(context).width * MediaQuery.devicePixelRatioOf(context)).roundToDouble()
+        : 0.0;
     final route = widget.route;
     final parentTracker = route is _CampusCoverRoute<dynamic> && route._trackedPrevious != null
         ? _PreviousTransitionTracker._of(route._trackedPrevious!)
@@ -422,9 +430,9 @@ class _CampusPageSlideState extends State<_CampusPageSlide> {
         child: CampusSlideMotion(listenable: _slideMotion, child: widget.child),
       ),
       builder: (context, child) {
-        final enter = _enterValue(following);
-        final leave = _leaveValue(following);
-        final visibleFraction = _visibleFraction(following, enter);
+        final enter = _alignProgress(_enterValue(following), widthPx);
+        final leave = _alignProgress(_leaveValue(following), widthPx);
+        final visibleFraction = _visibleFraction(following, enter, widthPx);
         return FractionalTranslation(
           translation: Offset(-direction * leave, 0),
           child: FractionalTranslation(

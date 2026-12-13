@@ -96,6 +96,7 @@ class CampusProse extends StatelessWidget {
     required TextStyle strong,
     required double bottomGap,
     required double spacerHeight,
+    bool splitForSlide = false,
   }) => switch (line) {
     CampusProseSpacer() => SizedBox(height: spacerHeight),
     CampusProseHeading(:final text) => Padding(
@@ -104,7 +105,7 @@ class CampusProse extends StatelessWidget {
     ),
     CampusProseParagraph(:final label, :final body) => Padding(
       padding: EdgeInsets.only(bottom: bottomGap),
-      child: _inline(label, body, base, strong),
+      child: _inline(label, body, base, strong, splitForSlide),
     ),
     CampusProseNumbered(:final number, :final label, :final body) => Padding(
       padding: EdgeInsets.only(bottom: bottomGap),
@@ -112,18 +113,30 @@ class CampusProse extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text('$number. ', style: base),
-          Expanded(child: _inline(label, body, base, strong)),
+          Expanded(child: _inline(label, body, base, strong, splitForSlide)),
         ],
       ),
     ),
   };
 
-  static Widget _inline(String? label, String body, TextStyle base, TextStyle strong) => label == null
-      ? Text(body, style: base)
-      : Text.rich(
-          TextSpan(children: [TextSpan(text: '$label：', style: strong), TextSpan(text: body)]),
-          style: base,
-        );
+  static Widget _inline(String? label, String body, TextStyle base, TextStyle strong, bool splitForSlide) {
+    final split = splitForSlide && body.length > 12;
+    if (!split && label == null) return Text(body, style: base);
+    final parts = <TextSpan>[if (label != null) TextSpan(text: '$label：', style: strong)];
+    if (split) {
+      // 鸿蒙 Impeller 会为一整段绘制指令收集字形。显式空样式让引擎按短片段剔除还在屏外的文字，
+      // 仍由一个段落负责换行和读屏。先取一个完整字符再扩展，末组不足时也要保留。
+      const runLength = 4;
+      final cursor = body.characters.iterator;
+      while (cursor.moveNext()) {
+        cursor.expandNext(runLength - 1);
+        parts.add(TextSpan(text: cursor.current, style: const TextStyle()));
+      }
+    } else {
+      parts.add(TextSpan(text: body));
+    }
+    return Text.rich(TextSpan(children: parts), style: base);
+  }
 
   @override
   Widget build(BuildContext context) {
