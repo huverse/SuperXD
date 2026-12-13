@@ -43,5 +43,5 @@ bool get campusSupportsInAppPackageInstall => !campusIsIos && !campusIsOhos;
 // [人工决策-2026-12-13 16:08:06] 沿用原包名，鸿蒙独立检查更新。没有该渠道的发布清单时按尚未发布处理，绝不回退到 APK 渠道。
 String? campusReleaseChannel(String? flavor) => flavor == null || !campusIsOhos ? flavor : 'ohos';
 
-// 百宝箱大文件下载是否改用进程内纯 Dart HttpTransfer：iOS 自签受限，原生鸿蒙同样复用纯 Dart 传输免移植后台下载插件。
-bool get campusUsesInProcessDownload => campusIsIos || campusIsOhos;
+// 百宝箱大文件下载是否改用进程内纯 Dart HttpTransfer：仅 iOS 自签包需要，鸿蒙使用系统后台传输。
+bool get campusUsesInProcessDownload => campusIsIos;

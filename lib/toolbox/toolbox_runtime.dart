@@ -16,6 +16,7 @@ import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/toolbox/download/channel_file_publisher.dart';
 import 'package:superxd/toolbox/download/background_transfer.dart';
 import 'package:superxd/toolbox/download/http_transfer.dart';
+import 'package:superxd/toolbox/download/ohos_transfer.dart';
 import 'package:superxd/toolbox/download/toolbox_download_manager.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
@@ -249,8 +250,8 @@ class ToolboxRuntime with WidgetsBindingObserver {
     final directory = Directory(path.join(base.path, 'downloads'));
     final downloads = ToolboxDownloadManager(
       store: store,
-      // iOS 自签包与原生鸿蒙统一走应用进程内纯 Dart 下载（人工决策见 http_transfer.dart 与 domain/campus_platform.dart）。
-      transfer: campusUsesInProcessDownload ? HttpTransfer(directory.path) : BackgroundTransfer(directory.path),
+      // 鸿蒙任务交给系统，只有 iOS 自签包在本进程下载。
+      transfer: campusIsOhos ? OhosTransfer() : campusUsesInProcessDownload ? HttpTransfer(directory.path) : BackgroundTransfer(directory.path),
       publisher: ChannelFilePublisher(),
       directory: directory,
       resources: resources,
