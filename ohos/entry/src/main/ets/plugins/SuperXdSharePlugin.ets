@@ -18,6 +18,7 @@ const TAG = 'SuperXdShare';
 const CHANNEL_NAME = 'superxd/share_kit';
 
 interface SharePayload {
+  expiresAt: number;
   kind: string;
   title: string;
   description: string;
@@ -93,11 +94,23 @@ function buildSharedData(payload: SharePayload): systemShare.SharedData | null {
 export class SuperXdSharePlugin implements FlutterPlugin, MethodCallHandler {
   private channel: MethodChannel | null = null;
   private activePayload: SharePayload | null = null;
-  private listening: boolean = false;
+  private knock: boolean = false;
+  private gesture: boolean = false;
+  private trigger: ((target: harmonyShare.SharableTarget) => void) | null = null;
+
+  private currentPayload(): SharePayload | null {
+    const payload = this.activePayload;
+    if (payload && payload.expiresAt > 0 && Date.now() >= payload.expiresAt) {
+      this.activePayload = null;
+      this.unregisterHarmonyShare();
+      return null;
+    }
+    return payload;
+  }
 
   private readonly onShareTriggered = (target: harmonyShare.SharableTarget): void => {
-    const payload = this.activePayload;
-    if (payload === null) {
+    const payload = this.currentPayload();
+    if (!SuperXdHostState.getInstance().isForeground() || payload === null) {
       return;
     }
     const data = buildSharedData(payload);
@@ -114,7 +127,7 @@ export class SuperXdSharePlugin implements FlutterPlugin, MethodCallHandler {
   };
 
   private readonly onForeground = (): void => {
-    if (this.activePayload !== null) {
+    if (this.currentPayload() !== null) {
       this.registerHarmonyShare();
     }
   };
@@ -149,11 +162,12 @@ export class SuperXdSharePlugin implements FlutterPlugin, MethodCallHandler {
         result.success(this.isHarmonyShareSupported());
         break;
       case 'setKnockPayload':
+        this.unregisterHarmonyShare();
         this.activePayload = this.extractPayload(call);
         if (SuperXdHostState.getInstance().isForeground()) {
           this.registerHarmonyShare();
         }
-        result.success(this.listening);
+        result.success(this.knock || this.gesture);
         break;
       case 'clearKnockPayload':
         this.activePayload = null;
@@ -179,6 +193,7 @@ export class SuperXdSharePlugin implements FlutterPlugin, MethodCallHandler {
 
   private extractPayload(call: MethodCall): SharePayload {
     return {
+      expiresAt: (call.argument('expiresAt') as number | null) ?? 0,
       kind: (call.argument('kind') as string | null) ?? 'text',
       title: (call.argument('title') as string | null) ?? '',
       description: (call.argument('description') as string | null) ?? '',
@@ -190,35 +205,42 @@ export class SuperXdSharePlugin implements FlutterPlugin, MethodCallHandler {
   }
 
   private registerHarmonyShare(): void {
-    if (this.listening || !this.isHarmonyShareSupported()) {
+    if (this.knock || this.gesture || !this.currentPayload() || !this.isHarmonyShareSupported()) {
       return;
     }
+    // 旧注册的回调不能发送刷新后的邀请。
+    const trigger = (target: harmonyShare.SharableTarget): void => {
+      if (this.trigger === trigger) this.onShareTriggered(target);
+    };
+    this.trigger = trigger;
     try {
-      harmonyShare.on('knockShare', this.onShareTriggered);
-      this.listening = true;
+      harmonyShare.on('knockShare', trigger);
+      this.knock = true;
     } catch (err) {
       hilog.warn(0x0000, TAG, 'knockShare register failed code=%{public}d', nativeErrorCode(err));
     }
     try {
-      harmonyShare.on('gesturesShare', this.onShareTriggered);
+      harmonyShare.on('gesturesShare', trigger);
+      this.gesture = true;
     } catch (err) {
       hilog.debug(0x0000, TAG, 'gesturesShare register skipped code=%{public}d', nativeErrorCode(err));
     }
   }
 
   private unregisterHarmonyShare(): void {
-    if (!this.listening) {
-      return;
-    }
-    this.listening = false;
+    const trigger = this.trigger;
+    this.trigger = null;
+    if (trigger === null) return;
     try {
-      harmonyShare.off('knockShare', this.onShareTriggered);
+      if (this.knock) harmonyShare.off('knockShare', trigger);
     } catch (_) {
     }
     try {
-      harmonyShare.off('gesturesShare', this.onShareTriggered);
+      if (this.gesture) harmonyShare.off('gesturesShare', trigger);
     } catch (_) {
     }
+    this.knock = false;
+    this.gesture = false;
   }
 
   private openSystemShare(payload: SharePayload, result: MethodResult): void {

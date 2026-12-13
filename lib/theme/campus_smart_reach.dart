@@ -237,10 +237,11 @@ class CampusOhosShare {
     }
   }
 
-  static Future<bool> setKnockText({required String title, required String text, String description = ''}) async {
+  static Future<bool> setKnockText({required String title, required String text, String description = '', int? expiresAt}) async {
     if (!campusOhos) return false;
     try {
       return await _channel.invokeMethod<bool>('setKnockPayload', {
+            'expiresAt': ?expiresAt,
             'kind': 'text',
             'title': title,
             'description': description,
