@@ -210,7 +210,7 @@ Future<void> _runHeadless(DateTime deadline) async {
 @visibleForTesting
 Future<void> headlessAutoSync(DateTime deadline, {required Directory support, required Future<AccountGateway> Function() openGateway, HeadlessClaim? claim}) async {
   final legal = await LegalNoticeMemory.open(File(path.join(support.path, 'legal_notice.json')));
-  if (legal.agreedRevision == null) return;
+  if (legal.agreedRevision == null || _stopped || !deadline.isAfter(DateTime.now())) return;
   ensureCampusClock();
   if (IsolateNameServer.lookupPortByName(_portName) != null) {
     campusLog('[AutoSync] action=background skipped=foreground');
@@ -387,7 +387,7 @@ class ForegroundSync {
       final rawRunId = args?['runId'];
       final runId = rawRunId is int ? rawRunId : null;
       final reason = args?['reason'] as String? ?? 'work_stopped';
-      if (_activeOhosRunId != null && (runId == null || runId == _activeOhosRunId)) {
+      if (!_activeOhosCancelled && _activeOhosRunId != null && runId == _activeOhosRunId) {
         _activeOhosCancelled = true;
         _activeCancelRequests?.call();
         campusLog('[AutoSync] action=forwarded stopped=$reason runId=$_activeOhosRunId');
@@ -402,6 +402,8 @@ class ForegroundSync {
     final until = rawDeadline is int
         ? DateTime.fromMillisecondsSinceEpoch(rawDeadline)
         : DateTime.now().add(_budget);
+    // 一轮在途时，重复的原生回调不能覆盖这轮的取消句柄。到期的任务也不再碰教务。
+    if (_activeOhosRunId != null || !until.isAfter(DateTime.now())) return false;
     return _runForwarded(until, ohosRunId: runId);
   }
 
@@ -439,8 +441,9 @@ void watchAutoSync(AppSession session, AutoSync autoSync, AppHooks hooks, Foregr
     if (session.loggedIn) await autoSync.runIfDue(foreground: true);
   }
 
-  // 端口立即接上，后台任务转发进来时不扑空；启动到期补跑放到首屏交互稳下来以后，避免刚进应用就拉教务抢主线程与本机库。
-  foreground.attach(autoSync);
+  // [人工决策-2026-12-13 17:45:59] 「仅本机」时教务自动同步仍由自己的开关控制。
+  // 前台端口已登记，同意前只回「未就绪」。同意后立即允许转交，启动补跑仍等首屏稳定。
+  hooks.afterAgreed('AutoSyncAttach', () => foreground.attach(autoSync), service: NetworkService.eduAuto);
   hooks.afterAgreed('AutoSync', () {
     var generation = session.generation, loggedIn = session.loggedIn;
     session.addListener(() {

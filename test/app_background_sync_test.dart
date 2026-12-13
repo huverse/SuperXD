@@ -9,6 +9,11 @@ import 'package:path/path.dart' as path;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/app_background_sync.dart';
+import 'package:superxd/app_lifecycle.dart';
+import 'package:superxd/app_session.dart';
+import 'package:superxd/application/network_preference.dart';
+import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/local/network_mode_memory.dart';
 import 'package:superxd/application/auto_sync.dart';
 import 'package:superxd/device/sync_notifications.dart';
 import 'package:superxd/domain/auto_sync.dart';
@@ -22,6 +27,9 @@ import 'package:superxd/edu/parse_schedule.dart';
 import 'package:superxd/edu/parse_terms.dart';
 import 'package:superxd/gateway/account_gateway.dart';
 import 'package:superxd/local/account_store.dart';
+
+import 'fixture_campus_gateway.dart';
+import 'page_fixture_support.dart';
 
 // 前台登记的端口名（已发布的后台任务按它找前台，钉住线上取值）。
 const _portName = 'superxd_auto_sync';
@@ -259,6 +267,53 @@ void main() {
   });
 
   group('HarmonyOS 后台自动同步', () {
+    test('用户同意之前不能转交，之后仅本机模式仍服从教务自己的自动同步开关', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      debugCampusOsOverride = CampusOs.ohos;
+      addTearDown(() => debugCampusOsOverride = null);
+      final foreground = await claimAccountStore();
+      addTearDown(foreground.disposeForTest);
+      final agreed = Completer<void>();
+      final policy = NetworkPreference(memory: FileNetworkModeMemory.memory(mode: NetworkMode.local));
+      final hooks = AppHooks(agreed: agreed.future, policy: policy);
+      addTearDown(hooks.dispose);
+      final session = AppSession(FixtureAccounts(FixtureCampusGateway(readText: (_) async => throw StateError('unexpected')), signedIn: false));
+      addTearDown(session.dispose);
+      final sync = _RecordingAutoSync()..gate.complete();
+      watchAutoSync(session, sync, hooks, foreground);
+      const run = MethodCall('runSync', {'runId': 1});
+      expect(await foreground.handleOhosWorkCall(run), isFalse);
+      expect(sync.started.isCompleted, isFalse);
+      agreed.complete();
+      await pumpEventQueue();
+      expect(await foreground.handleOhosWorkCall(run), isTrue);
+      expect(sync.started.isCompleted, isTrue);
+    });
+
+    test('忽略过期的后台任务，重叠的转交不能抢走第一轮的取消标记', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      debugCampusOsOverride = CampusOs.ohos;
+      addTearDown(() => debugCampusOsOverride = null);
+      final foreground = await claimAccountStore();
+      addTearDown(foreground.disposeForTest);
+      final sync = _RecordingAutoSync()..gate.complete();
+      foreground.attach(sync);
+      expect(await foreground.handleOhosWorkCall(const MethodCall('runSync', {'runId': 1, 'deadlineMs': 1})), isFalse);
+      expect(sync.started.isCompleted, isFalse);
+      final pending = _RecordingAutoSync();
+      foreground.attach(pending);
+      final run = foreground.handleOhosWorkCall(const MethodCall('runSync', {'runId': 2}));
+      await pending.started.future;
+      final other = foreground.handleOhosWorkCall(const MethodCall('runSync', {'runId': 3}));
+      await foreground.handleOhosWorkCall(const MethodCall('stopSync', {'runId': 2}));
+      final stopped = !pending.keepGoing!();
+      pending.gate.complete();
+      expect(await run, isTrue);
+      expect(await other, isFalse);
+      expect(stopped, isTrue);
+    });
+
+
     test('无界面同步日志/开发者目录与前台一致落在 device_only，且 WorkAbility 支持转交前台与无界面拉起', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       debugCampusOsOverride = CampusOs.ohos;
@@ -393,12 +448,17 @@ void main() {
       expect(autoSync.keepGoing!(), isTrue);
       expect(client.cancels, 0);
 
+      await foreground.handleOhosWorkCall(const MethodCall('stopSync'));
+      expect(client.cancels, 0);
+
       // 匹配的 runId 立即中断内置青果在途请求并令检查点停止。
       await foreground.handleOhosWorkCall(const MethodCall('stopSync', {
         'runId': 77,
         'reason': 'work_stopped',
       }));
       expect(autoSync.keepGoing!(), isFalse);
+      expect(client.cancels, 1);
+      await foreground.handleOhosWorkCall(const MethodCall('stopSync', {'runId': 77}));
       expect(client.cancels, 1);
 
       autoSync.gate.complete();

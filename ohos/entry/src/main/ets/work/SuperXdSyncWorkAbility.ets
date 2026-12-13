@@ -79,26 +79,29 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
       SuperXdBackgroundSyncPlugin.cancelForegroundSync('work_stopped');
     }
     const ch = this.headlessChannel;
-    if (ch === null) {
+    // Capture this run's idempotent cleanup. A delayed reply or grace timer must
+    // never dereference a newer run's finishHeadless after this engine exits.
+    const finish = this.finishHeadless;
+    if (ch === null || finish === null) {
       return;
     }
     try {
       ch.invokeMethod('stop', null, {
         success: (): void => {
-          this.finishHeadless?.('stopped');
+          finish('stopped');
         },
         error: (): void => {
-          this.finishHeadless?.('stop_error');
+          finish('stop_error');
         },
         notImplemented: (): void => {
-          this.finishHeadless?.('stop_not_implemented');
+          finish('stop_not_implemented');
         },
       });
     } catch (_) {
-      this.finishHeadless?.('stop_exception');
+      finish('stop_exception');
     }
     setTimeout(() => {
-      this.finishHeadless?.('stop_grace_timeout');
+      finish('stop_grace_timeout');
     }, STOP_GRACE_MS);
   }
 
