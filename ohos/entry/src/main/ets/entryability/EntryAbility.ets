@@ -25,6 +25,7 @@ import { SuperXdTabBarPlugin } from '../plugins/SuperXdTabBarPlugin';
 import { SuperXdToolboxFilesPlugin } from '../plugins/SuperXdToolboxFilesPlugin';
 import { SuperXdWidgetPlugin } from '../plugins/SuperXdWidgetPlugin';
 import { SuperXdZhuliBlePlugin } from '../plugins/SuperXdZhuliBlePlugin';
+import { SuperXdNearbyPlugin } from '../plugins/SuperXdNearbyPlugin';
 
 export default class EntryAbility extends FlutterAbility {
   private readonly orientation: WindowOrientation = new WindowOrientation();
@@ -77,6 +78,7 @@ export default class EntryAbility extends FlutterAbility {
       plugins.add(new SuperXdLiveViewPlugin());
       plugins.add(new SuperXdBackgroundSyncPlugin());
       plugins.add(new SuperXdZhuliBlePlugin());
+      plugins.add(new SuperXdNearbyPlugin());
     }
   }
 
