@@ -24,13 +24,25 @@ class BuildIsolationTest(unittest.TestCase):
                 native = vendor / "native_toolchain_c"
                 native.mkdir()
                 (native / ".ohos_patched_0.19.5").touch()
+                (root / "ohos/entry").mkdir(parents=True)
+                (root / "ohos/locks").mkdir()
+                (root / "ohos/pubspec.lock").write_text("ohos")
+                (root / "ohos/locks/oh-package-lock.json5").write_text("registry")
+                (root / "ohos/entry/oh-package-lock.json5").write_text("local")
+                subprocess.run(["git", "init", "-q", folder], check=True)
+                subprocess.run(["git", "-C", folder, "-c", "user.name=fixture", "-c",
+                                "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "fixture"], check=True)
+                head = subprocess.check_output(["git", "-C", folder, "rev-parse", "HEAD"], text=True).strip()
+                (tool / "revisions.env").write_text(f"FLUTTER_OHOS_REVISION={head}\nFLUTTER_PACKAGES_REVISION={head}\n")
                 (root / "sdk").mkdir()
                 (root / "bin").mkdir()
                 flutter = root / "bin/flutter"
                 flutter.write_text("""#!/bin/bash
 set -e
 test "$(cat pubspec_overrides.yaml)" = ohos
-printf 'ohos' > pubspec.lock
+test "$(cat pubspec.lock)" = ohos
+test "$(cat ohos/entry/oh-package-lock.json5)" = registry
+printf 'changed' > ohos/entry/oh-package-lock.json5
 printf 'ohos' > .dart_tool/package_config.json
 printf 'ohos' > .dart_tool/package_graph.json
 printf 'ohos' > .flutter-plugins-dependencies
@@ -53,5 +65,6 @@ esac
                 self.assertEqual((root / ".dart_tool/package_config.json").read_text(), "official")
                 self.assertFalse((root / ".dart_tool/package_graph.json").exists())
                 self.assertFalse((root / ".flutter-plugins-dependencies").exists())
+                self.assertEqual((root / "ohos/entry/oh-package-lock.json5").read_text(), "local")
                 self.assertTrue(override.is_symlink())
                 self.assertEqual(override.read_text(), "local")

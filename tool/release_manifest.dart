@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:superxd/device/signed_content.dart';
 import 'package:superxd/domain/rollout.dart';
@@ -52,9 +53,41 @@ List<Map<String, Object?>> rolloutStagesOf(String spec, DateTime publishedAt) {
   return [for (var index = 0; index < percents.length; index++) {'from': publishedAt.toUtc().add(Duration(days: index)).toIso8601String(), 'percent': percents[index]}];
 }
 
+// 鸿蒙指定设备的安装资格由发布端核对。清单公开可读，不携带下载令牌。
+void _checkOhosPage(Object? value) {
+  final uri = value is String ? Uri.tryParse(value) : null;
+  if (uri == null || !uri.isScheme('https') || uri.host.isEmpty || uri.userInfo.isNotEmpty || uri.hasQuery || uri.hasFragment ||
+      uri.toString() != value || uri.toString().length > 500 || uri.path.toLowerCase().endsWith('.apk') ||
+      (uri.host == 'github.com' && uri.path.toLowerCase().startsWith('/huverse/superxd/releases'))) {
+    throw const FormatException('鸿蒙需要独立的 HTTPS 测试页面，不能包含账号、查询参数或片段');
+  }
+}
+
+Future<String> ohosReleaseVersion(File hap, int versionCode) async {
+  final input = InputFileStream(hap.path);
+  try {
+    final file = ZipDecoder().decodeStream(input).findFile('module.json');
+    if (file == null || file.size > 1024 * 1024) throw const FormatException('缺少有效的鸿蒙包信息');
+    final data = jsonDecode(utf8.decode(file.content));
+    if (data case {
+      'app': {'bundleName': 'com.superxd.superxd', 'debug': false, 'versionCode': final int code, 'versionName': final String name},
+      'module': {'name': 'entry'},
+    } when code == versionCode && code > 0 && name.isNotEmpty && name.length <= 64) {
+      return name;
+    }
+    throw const FormatException('需要与 pubspec 构建号一致的鸿蒙 Release 主包');
+  } finally {
+    await input.close();
+  }
+}
+
 // 明文清单加每个架构各一份信封；没有这个架构的安装包时载荷里 apk 为空（客户端改用发布页）。
 Future<Map<String, Object?>> signReleaseManifest(Map<String, Object?> manifest, {required String channel, required List<SigningKey> signers, List<Map<String, Object?>>? rollout}) async {
   final apks = (manifest['apks']! as List).cast<Map<String, Object?>>();
+  if (channel == 'ohos') {
+    if (apks.isNotEmpty) throw const FormatException('鸿蒙渠道不能包含安卓安装包');
+    _checkOhosPage(manifest['releasePage']);
+  }
   return {
     ...manifest,
     'envelopes': {
@@ -88,8 +121,11 @@ Future<void> main(List<String> args) async {
   final apks = options['apks'], notesFile = options['notes'], out = options['out'];
   final channel = options['channel'] ?? 'alpha';
   final minSupported = int.tryParse(options['min-supported'] ?? '0');
-  if (apks == null || notesFile == null || out == null || signingKeys.isEmpty || minSupported == null || minSupported < 0) {
-    _fail('usage: dart run tool/release_manifest.dart --apks <dir> --notes <file> --out <dir> --signing-key <pem> [--signing-key <pem>] [--channel alpha] [--min-supported 0] [--rollout 20,50,100]');
+  final ohos = channel == 'ohos';
+  final hap = options['hap'], testPage = options['test-page'];
+  if (!RegExp(r'^[a-z][a-z0-9_-]{0,31}$').hasMatch(channel) || args.length.isOdd ||
+      (ohos ? hap == null || testPage == null || apks != null : apks == null || hap != null || testPage != null) || notesFile == null || out == null || signingKeys.isEmpty || minSupported == null || minSupported < 0) {
+    _fail('usage: dart run tool/release_manifest.dart (--apks <dir> | --channel ohos --hap <file> --test-page <https-url>) --notes <file> --out <dir> --signing-key <pem> [--signing-key <pem>] [--channel alpha] [--min-supported 0] [--rollout 20,50,100]');
     return;
   }
   final version = RegExp(r'^version:\s*(\S+)\+(\d+)\s*$', multiLine: true).firstMatch(await File('pubspec.yaml').readAsString());
@@ -97,26 +133,30 @@ Future<void> main(List<String> args) async {
     _fail('pubspec.yaml 里没有「版本名+构建号」格式的 version');
     return;
   }
-  final versionName = version[1]!, versionCode = int.parse(version[2]!);
+  final versionCode = int.parse(version[2]!);
+  final versionName = ohos ? await ohosReleaseVersion(File(hap!), versionCode) : version[1]!;
+  if (ohos) _checkOhosPage(testPage);
   final notes = (await File(notesFile).readAsString()).trim();
   if (notes.isEmpty || notes.length > 4000) {
     _fail('更新说明要有内容且不超过 4000 字，现在 ${notes.length} 字');
     return;
   }
   final packages = <Map<String, Object>>[];
-  for (final abi in releaseAbis) {
-    final file = File('$apks/SuperXD-$versionName-$abi.apk');
-    if (!await file.exists()) {
-      stdout.writeln('[ReleaseManifest] skip abi=$abi reason=missing file=${file.path}');
-      continue;
+  if (!ohos) {
+    for (final abi in releaseAbis) {
+      final file = File('$apks/SuperXD-$versionName-$abi.apk');
+      if (!await file.exists()) {
+        stdout.writeln('[ReleaseManifest] skip abi=$abi reason=missing file=${file.path}');
+        continue;
+      }
+      final digest = await sha256.bind(file.openRead()).first;
+      packages.add({'abi': abi, 'file': file.uri.pathSegments.last, 'size': await file.length(), 'sha256': digest.toString()});
+      stdout.writeln('[ReleaseManifest] abi=$abi size=${await file.length()} sha256=$digest');
     }
-    final digest = await sha256.bind(file.openRead()).first;
-    packages.add({'abi': abi, 'file': file.uri.pathSegments.last, 'size': await file.length(), 'sha256': digest.toString()});
-    stdout.writeln('[ReleaseManifest] abi=$abi size=${await file.length()} sha256=$digest');
-  }
-  if (packages.isEmpty) {
-    _fail('目录里一个安装包都没有');
-    return;
+    if (packages.isEmpty) {
+      _fail('目录里一个安装包都没有');
+      return;
+    }
   }
   final manifest = {
     'versionCode': versionCode,
@@ -124,7 +164,7 @@ Future<void> main(List<String> args) async {
     'publishedAt': DateTime.now().toUtc().toIso8601String().replaceFirst(RegExp(r'\.\d+Z$'), 'Z'),
     'minSupportedVersionCode': minSupported,
     'notes': notes,
-    'releasePage': 'https://github.com/huverse/SuperXD/releases/tag/v$versionName',
+    'releasePage': ohos ? testPage! : 'https://github.com/huverse/SuperXD/releases/tag/v$versionName',
     'apks': packages,
   };
   final String json;

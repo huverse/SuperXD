@@ -8,12 +8,18 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
+# arm64, unsigned, no obfuscation. Baseline 77.6 MB before removing unused QR models.
+RELEASE_LIMIT = 75 * 1024 * 1024
 HTTP_LITERAL = re.compile(rb'http://(?:[^\s/@?#"\x00]{1,256}@)?(\[[0-9a-f:.]+\]|(?:[0-9]{1,3}\.){3}[0-9]{1,3})(?![0-9.])', re.I)
 
 
 def check_hap(path, school):
+    if path.stat().st_size > RELEASE_LIMIT:
+        raise ValueError(f'Release HAP 超过 {RELEASE_LIMIT} 字节，请先检查新增资源和依赖')
     with zipfile.ZipFile(path) as archive:
         for item in archive.infolist():
+            if item.filename.endswith(('/assets/qr_models/detect.tflite', '/assets/qr_models/sr.tflite')):
+                raise ValueError('鸿蒙使用系统扫码，Release 不应包含未使用的扫码模型')
             # The application binary contains the built-in school's cleartext origin.
             # Network settings, libraries and bundled Flutter resources are all scanned.
             with archive.open(item) as source:

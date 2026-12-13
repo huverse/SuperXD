@@ -31,7 +31,8 @@ export PUB_HOSTED_URL="${SUPERXD_OHOS_PUB_HOSTED_URL:-https://pub.dev}"
 export FLUTTER_OHOS_STORAGE_BASE_URL="${FLUTTER_OHOS_STORAGE_BASE_URL:-https://flutter-ohos.obs.cn-south-1.myhuaweicloud.com}"
 
 # Helper subcommand: sign an unsigned HAP using local AGC debug cert/profile.
-if [[ "${1:-}" == "sign" ]]; then
+if [[ "${1:-}" == "sign" || "${1:-}" == "sign-sandbox" ]]; then
+  operation="$1"
   shift
   INPUT_HAP="${1:-$REPO_ROOT/ohos/entry/build/default/outputs/default/entry-default-unsigned.hap}"
   OUTPUT_HAP="${2:-$REPO_ROOT/ohos/entry/build/default/outputs/default/entry-default-signed.hap}"
@@ -39,28 +40,54 @@ if [[ "${1:-}" == "sign" ]]; then
   P12="$SIGNING_DIR/superxd_debug.p12"
   CER="$SIGNING_DIR/superxd_debug.cer"
   P7B="$SIGNING_DIR/superxd_debug.p7b"
+  if [[ "$operation" == "sign-sandbox" ]]; then
+    sandbox_dir="$REPO_ROOT/build/ohos/sandbox"
+    P7B="$SIGNING_DIR/sandbox.p7b"
+    python3 -B "$SCRIPT_DIR/sandbox.py" verify "$sandbox_dir/entry-default-unsigned.hap" entry
+    python3 -B "$SCRIPT_DIR/sandbox.py" verify "$sandbox_dir/entry-ohosTest-unsigned.hap" entry_test
+  fi
   PWD_FILE="$SIGNING_DIR/keystore_password"
   ALIAS="${SUPERXD_OHOS_KEY_ALIAS:-superxd-ohos-debug}"
 
-  for f in "$INPUT_HAP" "$SIGN_JAR" "$P12" "$CER" "$P7B" "$PWD_FILE"; do
-    if [[ ! -f "$f" ]]; then
-      echo "Error: missing required signing input: $f" >&2
-      exit 1
-    fi
-  done
-  KEY_PWD="$(tr -d '\r\n' < "$PWD_FILE")"
-  java -jar "$SIGN_JAR" sign-app \
-    -keyAlias "$ALIAS" \
-    -signAlg SHA256withECDSA \
-    -mode localSign \
-    -appCertFile "$CER" \
-    -profileFile "$P7B" \
-    -inFile "$INPUT_HAP" \
-    -keystoreFile "$P12" \
-    -outFile "$OUTPUT_HAP" \
-    -keyPwd "$KEY_PWD" \
-    -keystorePwd "$KEY_PWD"
-  echo "Signed HAP written to: $OUTPUT_HAP"
+  sign_hap() {
+    local INPUT_HAP="$1" OUTPUT_HAP="$2"
+    for f in "$INPUT_HAP" "$SIGN_JAR" "$P12" "$CER" "$P7B" "$PWD_FILE"; do
+      if [[ ! -f "$f" ]]; then
+        echo "Error: missing required signing input: $f" >&2
+        exit 1
+      fi
+    done
+    # Java expands a single @file before launching the jar. Keep the passwords out of argv.
+    python3 - "$PWD_FILE" "$SIGN_JAR" sign-app \
+      -keyAlias "$ALIAS" \
+      -signAlg SHA256withECDSA \
+      -mode localSign \
+      -appCertFile "$CER" \
+      -profileFile "$P7B" \
+      -inFile "$INPUT_HAP" \
+      -keystoreFile "$P12" \
+      -outFile "$OUTPUT_HAP" <<'PY_SIGN'
+import os, subprocess, sys
+from pathlib import Path
+
+password = Path(sys.argv[1]).read_text().rstrip('\r\n')
+args = ['-jar', *sys.argv[2:], '-keyPwd', password, '-keystorePwd', password]
+with os.fdopen(os.memfd_create('hap-sign'), 'w+') as stream:
+    for arg in args:
+        stream.write('"' + arg.replace('\\', '\\\\').replace('"', '\\"') + '"\n')
+    stream.seek(0)
+    sys.exit(subprocess.run(['java', '@/proc/self/fd/' + str(stream.fileno())],
+                            pass_fds=(stream.fileno(),)).returncode)
+PY_SIGN
+    echo "Signed HAP written to: $OUTPUT_HAP"
+  }
+  if [[ "$operation" == "sign-sandbox" ]]; then
+    for module in entry-default entry-ohosTest; do
+      sign_hap "$sandbox_dir/$module-unsigned.hap" "$sandbox_dir/$module-signed.hap"
+    done
+  else
+    sign_hap "$INPUT_HAP" "$OUTPUT_HAP"
+  fi
   exit 0
 fi
 
@@ -69,23 +96,31 @@ cd "$REPO_ROOT"
 mkdir -p .dart_tool
 exec 9>.dart_tool/ohos.lock
 flock -n 9 || { printf 'Another HarmonyOS build is running.\n' >&2; exit 1; }
-OHOS_LOCK_CACHE=".dart_tool/pubspec.lock.ohos"
+source "$SCRIPT_DIR/revisions.env"
+if [[ "$(git -C "$FLUTTER_OHOS_DIR" rev-parse HEAD)" != "$FLUTTER_OHOS_REVISION" ]]; then
+  printf '请使用 tool/ohos/revisions.env 指定的鸿蒙 Flutter SDK。\n' >&2
+  exit 1
+fi
 OVERRIDES_SRC="$REPO_ROOT/tool/ohos/pubspec_overrides.ohos.yaml"
 OVERRIDES_DST="$REPO_ROOT/pubspec_overrides.yaml"
 
 # Sparse-checkout only material_ui, cupertino_ui, and file_selector_ohos (~4MB vs >1GB mirror).
 FLUTTER_PKGS_DIR="$REPO_ROOT/.dart_tool/ohos_vendor/flutter_packages"
-FLUTTER_PKGS_REF="${SUPERXD_OHOS_FLUTTER_PKGS_REF:-oh-3.47.7-dev}"
-if [[ ! -f "$FLUTTER_PKGS_DIR/packages/material_ui/pubspec.yaml" || ! -f "$FLUTTER_PKGS_DIR/packages/cupertino_ui/pubspec.yaml" || ! -f "$FLUTTER_PKGS_DIR/packages/file_selector/file_selector_ohos/pubspec.yaml" ]]; then
-  echo "Fetching OHOS UI & file_selector packages via sparse-checkout ($FLUTTER_PKGS_REF)..."
-  rm -rf "$FLUTTER_PKGS_DIR"
+if [[ ! -e "$FLUTTER_PKGS_DIR" ]]; then
   mkdir -p "$(dirname "$FLUTTER_PKGS_DIR")"
-  git clone --depth 1 --filter=blob:none --sparse -b "$FLUTTER_PKGS_REF" \
-    https://gitcode.com/CPF-Flutter/flutter_packages.git "$FLUTTER_PKGS_DIR"
-  git -C "$FLUTTER_PKGS_DIR" sparse-checkout set \
-    packages/material_ui \
-    packages/cupertino_ui \
-    packages/file_selector/file_selector_ohos
+  vendor_stage="$(mktemp -d "${FLUTTER_PKGS_DIR}.XXXXXXXX")"
+  git -C "$vendor_stage" init -q
+  git -C "$vendor_stage" remote add origin https://gitcode.com/CPF-Flutter/flutter_packages.git
+  git -C "$vendor_stage" config remote.origin.promisor true
+  git -C "$vendor_stage" config remote.origin.partialclonefilter blob:none
+  git -C "$vendor_stage" sparse-checkout set packages/material_ui packages/cupertino_ui packages/file_selector/file_selector_ohos
+  git -C "$vendor_stage" fetch --depth 1 --filter=blob:none origin "$FLUTTER_PACKAGES_REVISION"
+  git -C "$vendor_stage" checkout -q --detach "$FLUTTER_PACKAGES_REVISION"
+  mv "$vendor_stage" "$FLUTTER_PKGS_DIR"
+fi
+if [[ "$(git -C "$FLUTTER_PKGS_DIR" rev-parse HEAD)" != "$FLUTTER_PACKAGES_REVISION" ]]; then
+  printf '鸿蒙 UI 包缓存版本不符，请移开 .dart_tool/ohos_vendor/flutter_packages 后重试。\n' >&2
+  exit 1
 fi
 
 # Prepare OHOS-aware native_toolchain_c so third-party C hooks (e.g. forge2d / Box2D) pass
@@ -102,7 +137,11 @@ if [[ ! -f "$NTC_MARKER" ]]; then
   if [[ -d "$CACHED_NTC" ]]; then
     cp -a "$CACHED_NTC/." "$NTC_DIR/"
   else
-    curl -fsSL "https://pub.dev/api/archives/native_toolchain_c-$NTC_VER.tar.gz" | tar -xz -C "$NTC_DIR"
+    archive="$(mktemp "$REPO_ROOT/.dart_tool/ntc.XXXXXXXX")"
+    curl -fsSL --max-time 90 "https://pub.dev/api/archives/native_toolchain_c-$NTC_VER.tar.gz" -o "$archive"
+    echo "90eaad8059ebc2004a63810a4696ea9acdb02473e47ed3b6b3bafb100ac77e31  $archive" | sha256sum -c -
+    tar -xzf "$archive" -C "$NTC_DIR"
+    rm -- "$archive"
   fi
   python3 - "$NTC_DIR/lib/src/cbuilder/run_cbuilder.dart" << 'PYEOF'
 import sys, pathlib
@@ -128,53 +167,9 @@ PYEOF
   touch "$NTC_MARKER"
 fi
 
-snapshot="$(mktemp -d "${TMPDIR:-/tmp}/superxd-pub.XXXXXXXX")"
-files=(pubspec.lock pubspec_overrides.yaml .flutter-plugins-dependencies
-  .dart_tool/package_config.json .dart_tool/package_graph.json .dart_tool/version)
-mkdir -p "$snapshot/.dart_tool"
-for file in "${files[@]}"; do
-  if [[ -e "$file" || -L "$file" ]]; then
-    cp -a "$file" "$snapshot/$file"
-  fi
-done
-cleanup() {
-  local exit_code=$? file
-  trap - EXIT INT TERM HUP
-  mkdir -p .dart_tool
-  if [[ "$exit_code" == 0 && -f pubspec.lock && -f "$OVERRIDES_DST" ]]; then
-    cp -p pubspec.lock "$OHOS_LOCK_CACHE" || true
-  fi
-  for file in "${files[@]}"; do
-    rm -f "$file"
-    if [[ -e "$snapshot/$file" || -L "$snapshot/$file" ]]; then
-      cp -a "$snapshot/$file" "$file"
-    fi
-  done
-  rm -rf "$snapshot"
-  exit "$exit_code"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
-rm -f "$OVERRIDES_DST"
-cp "$OVERRIDES_SRC" "$OVERRIDES_DST"
-OVERRIDES_HASH_FILE=".dart_tool/ohos_overrides.sha256"
-CUR_HASH="$(sha256sum "$OVERRIDES_SRC" | awk '{print $1}')"
-PREV_HASH="$(cat "$OVERRIDES_HASH_FILE" 2>/dev/null || true)"
-if [[ "$CUR_HASH" != "$PREV_HASH" ]]; then
-  rm -f "$OHOS_LOCK_CACHE"
-  printf '%s\n' "$CUR_HASH" > "$OVERRIDES_HASH_FILE"
-fi
-# Force pub to resolve against the OHOS SDK, even with a warm official cache.
-rm -f .dart_tool/package_config.json
-if [[ -f "$OHOS_LOCK_CACHE" ]]; then
-  cp -p "$OHOS_LOCK_CACHE" pubspec.lock
-fi
-
 # Determine OHOS target triple for third-party C build hooks (e.g. forge2d / Box2D).
 SUBCMD="${1:-}"
-if [[ "$SUBCMD" == "build" || "$SUBCMD" == "run" ]]; then
+if [[ "$SUBCMD" == "build" || "$SUBCMD" == "run" || "$SUBCMD" == "storage-test" ]]; then
   TARGET_ARCH="ohos-arm64"
   for ((i=1; i<=$#; i++)); do
     arg="${!i}"
@@ -200,8 +195,73 @@ if [[ "$SUBCMD" == "build" || "$SUBCMD" == "run" ]]; then
   export CCC_OVERRIDE_OPTIONS="#+--target=$TRIPLE +--sysroot=$OHOS_NATIVE/sysroot"
 fi
 
+if [[ "${1:-}" == "storage-test" ]]; then
+  # [人工决策-2026-12-13 16:13:37] 独立测试包，不改日常版的标识、签名与数据。测试包不注入联网配置。
+  mkdir -p build/ohos/sandbox
+  sandbox="$(mktemp -d "${TMPDIR:-/tmp}/superxd-test.XXXXXXXX")"
+  trap 'rm -rf -- "$sandbox"' EXIT
+  git ls-files -z | rsync -a --from0 --files-from=- ./ "$sandbox/"
+  mkdir -p "$sandbox/.dart_tool"
+  cp -a .dart_tool/ohos_vendor "$sandbox/.dart_tool/"
+  python3 -B "$SCRIPT_DIR/sandbox.py" prepare "$sandbox" "$DEVECO_SDK_HOME"
+  (
+    cd "$sandbox"
+    cp tool/ohos/pubspec_overrides.ohos.yaml pubspec_overrides.yaml
+    cp ohos/pubspec.lock pubspec.lock
+    cp ohos/locks/oh-package-lock.json5 ohos/entry/oh-package-lock.json5
+    "$FLUTTER_OHOS_DIR/bin/flutter" build hap --debug --no-codesign
+    entry=build/ohos/hap/entry-default-unsigned.hap
+    python3 -B "$SCRIPT_DIR/sandbox.py" verify "$entry" entry
+    # FlutterTask writes a second debug kernel for ohosTest. Only the entry HAP runs Dart.
+    # Avoid packaging duplicate assets or reusing stale CRCs from the previous build.
+    sed -i 's/"ignoreResourcePattern": \[/"ignoreResourcePattern": ["flutter_assets", /' ohos/entry/build-profile.json5
+    (cd ohos && hvigorw --mode module -p module=entry@ohosTest -p product=default -p buildMode=debug -p TARGET_PLATFORM=ohos-arm64 assembleHap --no-daemon)
+    output=ohos/entry/build/default/outputs/ohosTest/entry-ohosTest-unsigned.hap
+    python3 -B "$SCRIPT_DIR/sandbox.py" verify "$output"
+    cp "$entry" "$output" "$REPO_ROOT/build/ohos/sandbox/"
+    python3 -B "$SCRIPT_DIR/sandbox.py" verify "$REPO_ROOT/build/ohos/sandbox/entry-default-unsigned.hap" entry
+    python3 -B "$SCRIPT_DIR/sandbox.py" verify "$REPO_ROOT/build/ohos/sandbox/entry-ohosTest-unsigned.hap" entry_test
+  )
+  exit 0
+fi
+
+snapshot="$(mktemp -d "${TMPDIR:-/tmp}/superxd-pub.XXXXXXXX")"
+files=(ohos/entry/oh-package-lock.json5 pubspec.lock pubspec_overrides.yaml .flutter-plugins-dependencies
+  .dart_tool/package_config.json .dart_tool/package_graph.json .dart_tool/version)
+mkdir -p "$snapshot/.dart_tool" "$snapshot/ohos/entry"
+for file in "${files[@]}"; do
+  if [[ -e "$file" || -L "$file" ]]; then
+    cp -a "$file" "$snapshot/$file"
+  fi
+done
+cleanup() {
+  local exit_code=$? file
+  trap - EXIT INT TERM HUP
+  mkdir -p .dart_tool
+  for file in "${files[@]}"; do
+    rm -f "$file"
+    if [[ -e "$snapshot/$file" || -L "$snapshot/$file" ]]; then
+      cp -a "$snapshot/$file" "$file"
+    fi
+  done
+  rm -rf "$snapshot"
+  exit "$exit_code"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+rm -f "$OVERRIDES_DST"
+cp "$OVERRIDES_SRC" "$OVERRIDES_DST"
+# Copy only the registry subset of OHPM's lock. Local paths depend on the SDK and build mode.
+rm -f .dart_tool/package_config.json pubspec.lock ohos/entry/oh-package-lock.json5
+cp ohos/pubspec.lock pubspec.lock
+cp ohos/locks/oh-package-lock.json5 ohos/entry/oh-package-lock.json5
+
 "$FLUTTER_OHOS_DIR/bin/flutter" "$@"
 if [[ "$SUBCMD" == build && "${2:-}" == hap ]]; then
+  cmp -s pubspec.lock ohos/pubspec.lock || { echo '鸿蒙 Dart 依赖偏离锁文件' >&2; exit 1; }
+  python3 -B "$SCRIPT_DIR/check_lock.py"
   # flutter build hap defaults to Release unless a debug or profile mode was requested.
   case " $* " in
     *" --debug "*|*" --profile "*) ;;

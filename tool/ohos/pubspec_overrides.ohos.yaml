@@ -15,9 +15,9 @@ dependency_overrides:
   chewie:
     git:
       url: https://gitcode.com/CPF-Flutter/fluttertpc_chewie.git
-      ref: br_v1.16.0_ohos_dev
-  video_player: ^2.14.1
-  wakelock_plus: ^1.8.0
+      ref: d820b402a6426aeca4a33ecdc6a43011a709d4ba
+  video_player: 2.14.1
+  wakelock_plus: 1.8.0
   # 鸿蒙扫码使用原生 @kit.ScanKit，屏蔽 wxscan（Rust/TFLite）与 flutter_zxing（C++ JNI/缺 TargetPlatform.ohos），并由 wxscan 空桩拉入鸿蒙联邦插件集合。
   wxscan:
     path: ohos/plugin_overrides/wxscan

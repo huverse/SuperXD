@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -111,7 +112,8 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
   private readonly base64: util.Base64Helper = new util.Base64Helper();
   private readonly encoder: util.TextEncoder = new util.TextEncoder();
   private readonly decoder: util.TextDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
-  private readonly keyInitLocks: Map<string, Promise<void>> = new Map();
+  // 前台和无界面引擎各有插件实例。首写必须共用初始化任务，任一实例解绑都不能撤掉另一份的锁。
+  private static readonly keyInitLocks: Map<string, Promise<void>> = new Map();
   private random: cryptoFramework.Random | null = null;
 
   /**
@@ -236,7 +238,6 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
     this.channel?.setMethodCallHandler(null);
     this.channel = null;
     this.appContext = null;
-    this.keyInitLocks.clear();
     this.random = null;
   }
 
@@ -426,8 +427,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
       return;
     }
     if (SuperXdSecureStoragePlugin.migrationPromise !== null) {
-      await SuperXdSecureStoragePlugin.migrationPromise;
-      return;
+      return SuperXdSecureStoragePlugin.migrationPromise;
     }
     const task = this.runLegacyMigration(ctx);
     SuperXdSecureStoragePlugin.migrationPromise = task;
@@ -462,7 +462,9 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
         out.push({ storedKey: k, rawKey, encodedValue: val });
       }
     } catch (err) {
+      // 读取失败不能作为迁移完成的证据，尤其不能因此清掉已删除标记。
       hilog.warn(0x0000, TAG, 'collectLegacyEntries failed errType=%{public}s', this.errorKind(err as Object));
+      throw err as Error;
     }
     return out;
   }
@@ -1177,13 +1179,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
     }
 
     const alias = this.keyAliasFor(scope.namespace);
-    let keyExists = false;
-    try {
-      keyExists = await huks.isKeyItemExist(alias, { properties: [] });
-    } catch (_) {
-      keyExists = false;
-    }
-    if (!keyExists) {
+    if (!await huks.isKeyItemExist(alias, { properties: [] })) {
       return this.buildUpgradeStatus(
         'legacyDataUnreadable',
         'missingKeyMaterial',
@@ -1229,31 +1225,25 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
   // ==================== HUKS AES-256-GCM Storage ====================
 
   private async ensureKey(alias: string): Promise<void> {
-    const existingLock = this.keyInitLocks.get(alias);
+    const existingLock = SuperXdSecureStoragePlugin.keyInitLocks.get(alias);
     if (existingLock !== undefined) {
-      await existingLock;
-      return;
+      return existingLock;
     }
     const promise = this.ensureKeyInternal(alias);
-    this.keyInitLocks.set(alias, promise);
+    SuperXdSecureStoragePlugin.keyInitLocks.set(alias, promise);
     try {
       await promise;
     } finally {
-      if (this.keyInitLocks.get(alias) === promise) {
-        this.keyInitLocks.delete(alias);
+      if (SuperXdSecureStoragePlugin.keyInitLocks.get(alias) === promise) {
+        SuperXdSecureStoragePlugin.keyInitLocks.delete(alias);
       }
     }
   }
 
   private async ensureKeyInternal(alias: string): Promise<void> {
     const emptyOpts: huks.HuksOptions = { properties: [] };
-    let exists = false;
-    try {
-      exists = await huks.isKeyItemExist(alias, emptyOpts);
-    } catch (_) {
-      exists = false;
-    }
-    if (exists) {
+    // 查询失败时不能推断系统里没有密钥。只有明确返回 false 才允许创建。
+    if (await huks.isKeyItemExist(alias, emptyOpts)) {
       return;
     }
     const genProperties: Array<huks.HuksParam> = [
@@ -1266,6 +1256,10 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
       { tag: huks.HuksTag.HUKS_TAG_BLOCK_MODE, value: huks.HuksCipherMode.HUKS_MODE_GCM },
       { tag: huks.HuksTag.HUKS_TAG_PADDING, value: huks.HuksKeyPadding.HUKS_PADDING_NONE },
     ];
+    // API 20 起由 HUKS 同时保护其他运行时与进程，避免首次写入覆盖已有密钥。
+    if (deviceInfo.sdkApiVersion >= 20) {
+      genProperties.push({ tag: huks.HuksTag.HUKS_TAG_KEY_OVERRIDE, value: false });
+    }
     await huks.generateKeyItem(alias, { properties: genProperties });
   }
 

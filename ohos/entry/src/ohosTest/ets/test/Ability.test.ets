@@ -1,35 +1,113 @@
-import hilog from '@ohos.hilog';
-import { describe, beforeAll, beforeEach, afterEach, afterAll, it, expect } from '@ohos/hypium'
+import { abilityDelegatorRegistry } from '@kit.TestKit';
+import { huks } from '@kit.UniversalKeystoreKit';
+import { beforeAll, afterAll, describe, expect, it } from '@ohos/hypium';
+import { FlutterEngine, MethodCall, MethodCallHandler, MethodResult } from '@ohos/flutter_ohos';
+import LegacyStorage from 'flutter_secure_storage_ohos';
+import { SuperXdSecureStoragePlugin } from '../../../main/ets/plugins/SuperXdSecureStoragePlugin';
 
-export default function abilityTest() {
-  describe('ActsAbilityTest', () => {
-    // Defines a test suite. Two parameters are supported: test suite name and test suite function.
+const SANDBOX = 'com.superxd.superxd.sandbox';
+const vaults: string[] = [
+  'superxd_credentials', 'superxd_social', 'superxd_account', 'superxd_chaoxing',
+  'superxd_pdd', 'superxd_zhuli', 'superxd_pangguai', 'superxd_panache'
+];
+
+function checkSandbox(): void {
+  const context = abilityDelegatorRegistry.getAbilityDelegator().getAppContext();
+  if (context.applicationInfo.name !== SANDBOX || abilityDelegatorRegistry.getArguments().bundleName !== SANDBOX) {
+    throw new Error('Run storage tests only with the independent sandbox profile');
+  }
+}
+
+function invoke(plugin: MethodCallHandler, name: string, method: string, key: string = 'same',
+  value: string = '', reset: boolean = false): Promise<Object | null> {
+  checkSandbox();
+  const options = new Map<string, string>();
+  if (name !== '') {
+    options.set('sharedPreferencesName', name);
+  }
+  options.set('resetOnError', String(reset));
+  const args = new Map<string, Object>();
+  args.set('options', options);
+  args.set('key', key);
+  args.set('value', value);
+  return new Promise<Object | null>((resolve, reject) => {
+    const reply: MethodResult = {
+      success: (data: Object | null): void => resolve(data),
+      error: (code: string): void => reject(new Error(code)),
+      notImplemented: (): void => reject(new Error('Unimplemented storage method'))
+    };
+    plugin.onMethodCall(new MethodCall(method, args), reply);
+  });
+}
+
+export default function abilityTest(): void {
+  describe('SuperXdVault', () => {
+    const current = new SuperXdSecureStoragePlugin();
+    let engine: FlutterEngine | null = null;
     beforeAll(() => {
-      // Presets an action, which is performed only once before all test cases of the test suite start.
-      // This API supports only one parameter: preset action function.
-    })
-    beforeEach(() => {
-      // Presets an action, which is performed before each unit test case starts.
-      // The number of execution times is the same as the number of test cases defined by **it**.
-      // This API supports only one parameter: preset action function.
-    })
-    afterEach(() => {
-      // Presets a clear action, which is performed after each unit test case ends.
-      // The number of execution times is the same as the number of test cases defined by **it**.
-      // This API supports only one parameter: clear action function.
-    })
+      checkSandbox();
+      const context = abilityDelegatorRegistry.getAbilityDelegator().getAppContext();
+      engine = new FlutterEngine(context, null, null, null);
+      engine.init(context, null, false);
+      engine.getPlugins()?.add(current);
+    });
     afterAll(() => {
-      // Presets a clear action, which is performed after all test cases of the test suite end.
-      // This API supports only one parameter: clear action function.
-    })
-    it('assertContain',0, () => {
-      // Defines a test case. This API supports three parameters: test case name, filter parameter, and test case function.
-      hilog.info(0x0000, 'testTag', '%{public}s', 'it begin');
-      let a = 'abc';
-      let b = 'b';
-      // Defines a variety of assertion methods, which are used to declare expected boolean conditions.
-      expect(a).assertContain(b);
-      expect(a).assertEqual(a);
-    })
-  })
+      engine?.destroy();
+    });
+
+    it('stateOwner', 0, () => {
+      expect(SuperXdSecureStoragePlugin.classifyLegacyEntry('state', '{"device":"a","accounts":[]}').targetNamespace)
+        .assertEqual('superxd_zhuli');
+      expect(SuperXdSecureStoragePlugin.classifyLegacyEntry('state', '{"accounts":[]}').targetNamespace)
+        .assertEqual('superxd_pangguai');
+      expect(SuperXdSecureStoragePlugin.classifyLegacyEntry('state', '{}').ambiguous).assertTrue();
+    });
+
+    it('legacyImport', 0, async () => {
+      // 在本测试进程第一次触发新插件前，以旧上游实现写入合成条目。
+      const old = new LegacyStorage();
+      engine?.getPlugins()?.add(old);
+      await invoke(old, '', 'write', 'remembered_fixture', 'fixture');
+      const status = await invoke(current, vaults[0], 'checkUpgradeStatus') as Map<string, Object>;
+      expect(status.get('reason')).assertEqual('pendingNamespaceRecovery');
+      expect(await invoke(current, vaults[0], 'read', 'remembered_fixture')).assertEqual('fixture');
+      await invoke(current, vaults[0], 'delete', 'remembered_fixture');
+      expect(await invoke(current, vaults[0], 'containsKey', 'remembered_fixture')).assertFalse();
+    });
+
+    it('isolatedConcurrentWrites', 0, async () => {
+      await Promise.all(vaults.map((name: string) => invoke(current, name, 'write', 'same', name)));
+      await invoke(current, vaults[5], 'deleteAll');
+      for (const name of vaults) {
+        const all = await invoke(current, name, 'readAll') as Map<string, string>;
+        if (name === vaults[5]) {
+          expect(all.has('same')).assertFalse();
+        } else {
+          expect(all.get('same')).assertEqual(name);
+        }
+      }
+    });
+
+    it('lostKeyAndScopedReset', 0, async () => {
+      const name = vaults[7];
+      await invoke(current, name, 'write', 'same', 'fixture');
+      await invoke(current, vaults[0], 'write', 'same', 'kept');
+      checkSandbox();
+      await huks.deleteKeyItem(`com.superxd.superxd.vault.${name}`, { properties: [] });
+      const status = await invoke(current, name, 'checkUpgradeStatus') as Map<string, Object>;
+      expect(status.get('reason')).assertEqual('missingKeyMaterial');
+      expect(status.get('willDiscardOnNextAccess')).assertFalse();
+      let failed = false;
+      try {
+        await invoke(current, name, 'read');
+      } catch (_) {
+        failed = true;
+      }
+      expect(failed).assertTrue();
+      expect(await invoke(current, name, 'containsKey')).assertTrue();
+      await invoke(current, name, 'read', 'same', '', true);
+      expect(await invoke(current, name, 'containsKey')).assertFalse();
+      expect(await invoke(current, vaults[0], 'read')).assertEqual('kept');
+    });
+  });
 }

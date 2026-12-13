@@ -27,6 +27,7 @@ void main() {
       'font-current.ttf': 'current font',
       'font-older-supported.ttf': 'older supported font',
       'alpha.json': 'release manifest',
+      'ohos.json': 'independent signed release manifest',
       'developer_notes.json': 'developer notes',
       'challenge/bank/synthetic.json': 'challenge bank',
       'edu/catalog.json': 'signed catalog',
