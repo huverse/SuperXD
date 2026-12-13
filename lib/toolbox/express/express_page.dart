@@ -7,6 +7,7 @@ import 'package:path/path.dart' as path;
 import 'package:pretty_qr_code/pretty_qr_code.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
@@ -202,9 +203,9 @@ class _ExpressPageState extends State<ExpressPage> {
     if (!mounted) return;
     final go = await showCampusConfirm(
       context,
-      title: saved ? '驿站码已存到相册' : '去微信取件',
+      title: saved ? (campusIsOhos ? '驿站码已存到下载目录' : '驿站码已存到相册') : '去微信取件',
       // 按步骤分行写：整句在窄弹窗里会把「扫一扫」拆到两行。
-      message: saved ? '打开微信，点右上角＋\n→「扫一扫」→ 相册\n选这张驿站码查询取件。' : '打开微信，点右上角＋\n→「扫一扫」\n扫驿站的二维码查询取件。',
+      message: saved && campusIsOhos ? '可在「文件管理」中找到驿站码，或用微信扫一扫直接扫驿站的二维码。' : saved ? '打开微信，点右上角＋\n→「扫一扫」→ 相册\n选这张驿站码查询取件。' : '打开微信，点右上角＋\n→「扫一扫」\n扫驿站的二维码查询取件。',
       action: '打开微信',
     );
     if (!go || !mounted) return;
