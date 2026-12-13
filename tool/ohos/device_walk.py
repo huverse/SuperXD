@@ -262,10 +262,19 @@ class Walk:
         self.visit(route, ("click", *point), lambda screen: selected_tab(screen, title))
 
     def games(self):
+        self._play(self.entries["games"])
+
+    def cipher(self):
+        self._play(("/playground/cipher",))
+
+    def _play(self, routes):
+        games = self.entries["games"]
+        if any(route not in games for route in routes):
+            raise StopWalk("game missing from catalog")
         self.tab("/service")
         self.enter("/playground", "游乐场")
-        for route, title in self.entries["games"].items():
-            self.game(route, title)
+        for route in routes:
+            self.game(route, games[route])
         self.back("/playground", lambda screen: selected_tab(screen, "服务"))
 
     def game(self, route, title):
@@ -291,7 +300,6 @@ class Walk:
         self.save(step=route, status="not_visible")
         raise StopWalk("game missing or locked: " + route)
 
-
     def tabs(self):
         for route in ("/message", "/mine", "/today", "/service"):
             self.tab(route)
@@ -316,8 +324,18 @@ class Walk:
             self.back("account", lambda screen: selected_tab(screen, "我的"))
         self.enter("appearance", "界面", lambda screen: has_title(screen, "外观模式"))
         self.back("appearance", lambda screen: selected_tab(screen, "我的"))
+        self._about(include_all=True)
+
+    def terms(self):
+        self.tab("/mine")
+        self._about(include_all=False)
+
+    def _about(self, include_all):
         self.enter("about", "关于")
-        for path, title in [("/legal/service", "用户协议"), ("/legal/privacy", "隐私政策"), ("licenses", "开源许可")]:
+        pages = [("/legal/service", "用户协议")]
+        if include_all:
+            pages.extend([("/legal/privacy", "隐私政策"), ("licenses", "开源许可")])
+        for path, title in pages:
             self.enter(path, title)
             self.back(path, lambda screen: has_title(screen, "关于"))
         self.back("about", lambda screen: selected_tab(screen, "我的"))
@@ -341,7 +359,7 @@ class Walk:
 
 
 def main():
-    groups = ("tabs", "academic", "settings", "games", "tools")
+    groups = ("tabs", "academic", "settings", "games", "tools", "terms", "cipher")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("groups", choices=groups, nargs="+")
     parser.add_argument("--output", required=True, type=Path, help="new local JSONL file")

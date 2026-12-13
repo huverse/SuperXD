@@ -13,6 +13,7 @@ import 'package:superxd/theme/campus_side_drawer.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/page/date_rail.dart';
 
 void main() {
@@ -122,6 +123,41 @@ void main() {
     expectUnfaded(find.text('新页面'));
     await tester.pumpAndSettle();
     expect(find.text('新页面'), findsNothing);
+  });
+  testWidgets('鸿蒙推入与返回在同一物理像素交接，保持曲线与首尾位置', (tester) async {
+    debugCampusOhosOverride = true;
+    addTearDown(() => debugCampusOhosOverride = null);
+    const pixels = 1321.0;
+    const dpr = 3.375;
+    tester.view
+      ..devicePixelRatio = dpr
+      ..physicalSize = const Size(pixels, 2848);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final progress = AnimationController(vsync: tester);
+    addTearDown(progress.dispose);
+    await tester.pumpWidget(MaterialApp(
+      home: Builder(builder: (context) => Stack(fit: StackFit.expand, children: [
+        campusPageTransition(context, kAlwaysCompleteAnimation, progress, const Text('旧页面')),
+        campusPageTransition(context, progress, kAlwaysDismissedAnimation, const Text('新页面')),
+      ])),
+    ));
+    for (final forward in [true, false]) {
+      final duration = forward ? campusEnter : campusExit;
+      unawaited(forward ? progress.animateTo(1, duration: duration) : progress.animateBack(0, duration: duration));
+      await tester.pump();
+      for (var i = 0; i <= 8; i++) {
+        if (i > 0) await tester.pump(duration ~/ 8);
+        final edge = tester.getTopLeft(find.text('新页面')).dx * dpr;
+        final oldRight = tester.getTopRight(find.text('旧页面')).dx * dpr;
+        final curve = forward ? campusSpringCurve : campusSpringCurve.flipped;
+        expect(edge, closeTo(edge.round(), .0001));
+        expect(edge, closeTo(oldRight, .0001));
+        expect(edge, closeTo(pixels * (1 - curve.transform(progress.value)), .5001));
+      }
+      await tester.pumpAndSettle();
+      expect(progress.status, forward ? AnimationStatus.completed : AnimationStatus.dismissed);
+    }
   });
   // 首帧慢（首次加载字体、编译着色器、慢机型）时转场不能被首帧吃掉：计时从首帧画完后开始，新页仍从屏外完整滑入。
   // 真实首帧耗时用忙等模拟（真实时钟），并让假时钟同样跨过这段时间，等同真机上次帧的时间戳。

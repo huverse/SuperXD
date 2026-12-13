@@ -43,6 +43,36 @@ void main() {
     expect(tester.widget<Text>(find.text('点「同意」即表示同意。')).style!.fontWeight, isNot(FontWeight.w600));
   });
 
+  testWidgets('鸿蒙长文分段绘制仍是一个可读段落，保留组合字符、末尾短句和小标题', (tester) async {
+    const body = '甲乙丙👩🏽‍💻丁戊己e\u0301换行后的文字也要完整保留。';
+    const text = '说明：$body';
+    final line = CampusProse.parse(text).single;
+    Future<Rect> showLine(bool split) async {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(body: SizedBox(width: 180, child: CampusProse.buildLine(
+          line,
+          base: const TextStyle(fontSize: 16),
+          strong: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+          bottomGap: 10,
+          spacerHeight: 10,
+          splitForSlide: split,
+        ))),
+      ));
+      expect(find.text(text), findsOneWidget);
+      expect(find.bySemanticsLabel(text), findsOneWidget);
+      return tester.getRect(find.text(text));
+    }
+
+    final original = await showLine(false);
+    expect(await showLine(true), original);
+    final parts = (tester.widget<Text>(find.text(text)).textSpan! as TextSpan).children!;
+    expect(parts.first.style!.fontWeight, FontWeight.w600);
+    expect(parts.length, greaterThan(2));
+    expect(parts.skip(1).expand((part) => part.toPlainText().characters), body.characters);
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: CampusProse(text))));
+    expect((tester.widget<Text>(find.text(text)).textSpan! as TextSpan).children!, hasLength(2));
+  });
+
   testWidgets('列表增删：第一次不动画，新条目展开，去掉的条目原地收起后才移除', (tester) async {
     Widget list(List<String> items) => MaterialApp(home: Scaffold(body: CampusAnimatedColumn(children: [for (final item in items) SizedBox(key: ValueKey(item), height: 40, child: Text(item))])));
     await tester.pumpWidget(list(['甲', '乙']));

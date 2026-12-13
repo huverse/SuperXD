@@ -7,6 +7,7 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/page/licenses_page.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_prose.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 
 List<String>? _cachedNoticeBlocks;
@@ -121,9 +122,12 @@ class _ThirdPartyPageState extends State<ThirdPartyPage> {
                 }
                 return Padding(
                   padding: const EdgeInsets.only(bottom: 14),
-                  child: Text(
+                  child: CampusProse.paragraph(
                     blocks[index - 1],
                     style: const TextStyle(fontSize: 14, height: 1.6),
+                    splitForSlide: CampusProse.splitOnEntry(context),
+                    // 许可页混排较多英文和链接，片段稍长可减少排版开销。
+                    runLength: 8,
                   ),
                 );
               },

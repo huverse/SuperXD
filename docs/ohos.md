@@ -36,15 +36,26 @@ Release 包追加 `--smoke` 仅验证到达和返回，免连 VM 服务，帧耗
 - `settings` 检查应用账号入口、界面、关于、用户协议、隐私政策和开源许可。不会修改账号或显示设置。
 - `tools` 打开当前可见工具和子模块。页面正常初始化可能联网刷新已登录的账户信息。不会填写表单、同意新授权、扫码、签到、生成取件码、开阀或下单。
 - `games` 进入自由模式，检查标题和玩法按钮，再用系统返回。会更新本机「最近玩过」，不提交解答或消费积分。
+- `terms` 只走「我的 → 关于 → 用户协议」和返回。`cipher` 只走「服务 → 游乐场 → 密码破译」和返回，沿用自由模式的检查。
 - 正常访问会更新侧栏最近使用、开发者日志和应用缓存。工具不导出账号名、业务值、截图、页面结构原文、日志或 VM 服务地址。
+
+比较长文首次进入和再次打开时，冷启动到「今天」，先执行下面的命令。第一轮和第二轮分别保存在同一个 JSONL 的前后两段，CSV 会把同一路径的多次访问合并。下一次冷启动换新文件，保持显示模式、字体、字号、启动后等待时间和路径顺序一致。也可以单独测一组，避免先前页面的字体缓存影响结果。
+
+```bash
+python3 -B tool/ohos/device_walk.py terms cipher --rounds 2 --output /tmp/superxd-focus.jsonl
+```
 
 ## 判读结果
 
 `visited` 表示目标控件可见。内容栏的 `title`、`controls`、`login`、`retry_visible`、`unverified` 分别表示标题校验、功能控件校验、登录提示、重试提示和内容未确认。未运行、当前看不到或意外中断的路径保留在报告中。法务路由展开为协议和隐私两项，内嵌分段和桌面快捷入口需另行核对。测试覆盖登录门禁不代表真机完成了对应流程。
 
-在鸿蒙 Profile 包中，应用为交互起止写入不含页面内容的 Timeline 标记。工具用同一设备的单调时钟，汇总 Flutter UI、光栅和 RenderService 图层上屏时间。构建、布局和卸载各自可能嵌套在 UI 帧中，不可相加。命令前后的整段采样包含按压、过渡和落定，动画窗口内单独保留每个上屏间隔，以及结束后第一帧的间隔。首个上屏可能包含转场前排队的内容。缺起止标记、只有一帧或缺少渲染数据的操作不计入完整测量。超过 12.5 ms 或 25 ms 的计数只是调查线索，需结合实际刷新率、触摸时机和画面解读。
+在鸿蒙 Profile 包中，应用为交互起止写入不含页面内容的 Timeline 标记。工具用同一设备的单调时钟，汇总 Flutter UI、光栅和 RenderService 图层上屏时间。命令前后的整段采样包含按压、过渡和落定。动画窗口内保留每个上屏间隔，含跨过结束标记的最后一个间隔。缺起止标记、窗口内不到两帧、找不到结束后的上屏，或窗口内没有相交的 UI 帧或光栅帧时，保留原始数据但不计入完整测量。
 
-比较时保持同一手机、显示设置、构建模式与数据，分开冷启动、首次进入、热开、前后台恢复和录屏样本。对异常路径复测并查看时间线，另做视觉取样。请参照华为的[应用深浅色适配](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/ui-dark-light-color-adaptation/)、[卡片交互](https://developer.huawei.com/consumer/cn/doc/harmonyos-Guides/arkts-ui-widget-interaction-overview/)和[单页优化实践](https://developer.huawei.com/consumer/cn/blog/topic/03205500797417122)。
+- [RenderService 的图层记录](https://github.com/openharmony/graphic_graphic_2d/blob/ecb0a15ee4bc5696e83ddff2259a5929ef96c23e/rosen/modules/render_service_base/src/gfx/fps_info/rs_surface_fps.cpp#L21-L41)按提交、上屏的顺序给出两个时间。JSONL 的 `flushed_us` 和 `presented_us` 按位置配对，单位为相对本次采样开始的微秒。提交时间缺失、倒序或冲突时记为空，保留上屏。动画的 `first_flush_ms` 以转场开始标记为零，负值表示第一帧在标记前已提交。
+- CSV 的 `first_gap_max_ms` 与 `later_gap_max_ms` 分列首间隔和后续间隔的最大值，完整统计仍包含两者。`first_flush_known` 是首帧提交时间可核对的次数，其中 `flushed_before_start` 次在转场开始前已提交。旧 JSONL 缺少提交时间。先前排队的帧和开始滑动前的等待需要结合实际位移判断，不能从首间隔直接推断页面卡住的时长。
+- JSONL 的 `starts_us` 与 `durations_us` 按阶段和下标配对。构建、布局、绘制和卸载可能嵌套在 UI 帧里，字形图集更新可能嵌套在光栅帧里，不可相加。可对照 `paint`、`atlas`、`atlas_bulk` 和垃圾回收时间。`glyph_batches` 只记引擎增量上传的相对时间和字形数，不含整张图集的上传。`parallel_batches` 是引擎使用并行路径的批次数。鸿蒙前台引擎经 EntryAbility 的 `getFlutterShellArgs` 启用并行字形光栅化，具体批次由引擎调度。升级 SDK 时用 Profile 包复测。
+
+超过 12.5 ms 或 25 ms 的计数只是调查线索。保持同一手机、构建模式与数据，分开冷启动、首次进入、热开、前后台恢复和录屏样本。结合实际刷新率和触摸时机复测异常路径，另做视觉取样。参照华为的[性能测试指标](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/performance-testing/)、[Flutter 丢帧分析案例](https://developer.huawei.com/consumer/cn/blog/topic/03210263098561250)、[应用深浅色适配](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/ui-dark-light-color-adaptation/)、[卡片交互](https://developer.huawei.com/consumer/cn/doc/harmonyos-Guides/arkts-ui-widget-interaction-overview/)和[单页优化实践](https://developer.huawei.com/consumer/cn/blog/topic/03205500797417122)。
 
 ## 人工验证
 
