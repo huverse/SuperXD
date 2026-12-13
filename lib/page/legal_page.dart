@@ -11,7 +11,6 @@ import 'package:superxd/theme/campus_prose.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
-import 'package:superxd/theme/native_glass.dart';
 
 // [人工决策-2026-10-05 01:28:53] 仓库公开、发行公开 Alpha 后，用户协议与隐私政策按公开测试重写（取代 2026-09-28 的私有内测说明）：开发者 Galaxyous 个人开发者、GPL-3.0 开源、反馈走 GitHub Issues；仍告知真实数据流与未验收边界，不冒充学校官方服务或稳定版承诺。
 // [人工决策-2026-10-06 18:30:40] 百宝箱新增学习通签到：用户确认在协议与隐私政策中披露学习通账号凭据的本机保存、签到数据提交给超星学习通，以及代签时本机会保存他人凭据。
@@ -688,9 +687,7 @@ class LegalPage extends StatelessWidget {
     final colors = CampusPalette.of(context);
     final theme = Theme.of(context);
     final titleStyle = theme.textTheme.titleMedium;
-    // 只在懒建条目时读取进场状态。落定不重排首屏，之后滚动加载的正文仍用整段绘制。
-    final route = campusOhos && !MediaQuery.disableAnimationsOf(context) ? peekCampusModalRoute(context) : null;
-    Widget buildRow(_LegalRow row, TextStyle proseBase, TextStyle proseStrong) => switch (row) {
+    Widget buildRow(_LegalRow row, TextStyle proseBase, TextStyle proseStrong, bool splitForSlide) => switch (row) {
       _LegalDateRow() => Padding(
         padding: const EdgeInsets.only(bottom: 24),
         child: Semantics(
@@ -712,7 +709,7 @@ class LegalPage extends StatelessWidget {
         strong: proseStrong,
         bottomGap: bottomGap,
         spacerHeight: 10,
-        splitForSlide: route != null && (route.offstage || route.animation?.status == AnimationStatus.forward),
+        splitForSlide: splitForSlide,
       ),
     };
     return CampusBackground(
@@ -776,12 +773,13 @@ class LegalPage extends StatelessWidget {
                             itemCount: tiles.length,
                             itemBuilder: (context, index) {
                               final tile = tiles[index];
-                              if (tile.length == 1) return buildRow(tile.single, proseBase, proseStrong);
+                              final split = CampusProse.splitOnEntry(context);
+                              if (tile.length == 1) return buildRow(tile.single, proseBase, proseStrong, split);
                               return Column(
                                 mainAxisSize: MainAxisSize.min,
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
-                                  for (final row in tile) buildRow(row, proseBase, proseStrong),
+                                  for (final row in tile) buildRow(row, proseBase, proseStrong, split),
                                 ],
                               );
                             },

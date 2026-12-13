@@ -1,5 +1,8 @@
 import 'package:flutter/widgets.dart';
 
+import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/native_glass.dart';
+
 // 预解析后的单行说明结构，供长文档（协议、隐私政策）按段虚拟化按需构建与弹窗复用，避免每次构建反复切分字符串与跑正则。
 sealed class CampusProseLine {
   const CampusProseLine();
@@ -119,14 +122,29 @@ class CampusProse extends StatelessWidget {
     ),
   };
 
-  static Widget _inline(String? label, String body, TextStyle base, TextStyle strong, bool splitForSlide) {
+  // 只在懒建条目时读取进场状态，不在落定时重排首屏，后续滚动加载的正文仍用整段。
+  static bool splitOnEntry(BuildContext context) {
+    if (!campusOhos || MediaQuery.disableAnimationsOf(context)) return false;
+    final route = peekCampusModalRoute(context);
+    return route != null && (route.offstage || route.animation?.status == AnimationStatus.forward);
+  }
+
+  static Text _inline(String? label, String body, TextStyle base, TextStyle strong, bool splitForSlide) =>
+      paragraph(body, style: base, prefix: label == null ? null : TextSpan(text: '$label：', style: strong), splitForSlide: splitForSlide);
+
+  static Text paragraph(String body, {
+    required TextStyle style,
+    TextSpan? prefix,
+    bool splitForSlide = false,
+    int runLength = 4,
+  }) {
+    assert(runLength > 0);
     final split = splitForSlide && body.length > 12;
-    if (!split && label == null) return Text(body, style: base);
-    final parts = <TextSpan>[if (label != null) TextSpan(text: '$label：', style: strong)];
+    if (!split && prefix == null) return Text(body, style: style);
+    final parts = <TextSpan>[?prefix];
     if (split) {
       // 鸿蒙 Impeller 会为一整段绘制指令收集字形。显式空样式让引擎按短片段剔除还在屏外的文字，
       // 仍由一个段落负责换行和读屏。先取一个完整字符再扩展，末组不足时也要保留。
-      const runLength = 4;
       final cursor = body.characters.iterator;
       while (cursor.moveNext()) {
         cursor.expandNext(runLength - 1);
@@ -135,7 +153,7 @@ class CampusProse extends StatelessWidget {
     } else {
       parts.add(TextSpan(text: body));
     }
-    return Text.rich(TextSpan(children: parts), style: base);
+    return Text.rich(TextSpan(children: parts), style: style);
   }
 
   @override

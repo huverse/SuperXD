@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -9,6 +11,7 @@ import 'package:superxd/page/about_page.dart';
 import 'package:superxd/page/legal_page.dart';
 import 'package:superxd/page/third_party_page.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/third_party_licenses.dart';
 
 void main() {
@@ -64,7 +67,7 @@ void main() {
     expect(find.text('全部依赖许可'), findsOneWidget);
     final visibleBlocks = tester.widgetList<Text>(find.descendant(
       of: find.byType(ThirdPartyPage), matching: find.byType(Text),
-    )).map((text) => text.data?.length ?? 0);
+    )).map((text) => text.data?.length ?? text.textSpan!.toPlainText().length);
     expect(visibleBlocks.fold(0, (sum, size) => sum + size), lessThan(1600),
         reason: '首屏不排版整节第三方声明');
     await tester.scrollUntilVisible(find.textContaining('Maple Mono NF CN'), 300,
@@ -72,6 +75,30 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('Maple Mono NF CN'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('鸿蒙开源许可进场时按短片段绘制，保留完整可选的声明段落', (tester) async {
+    debugCampusOhosOverride = true;
+    addTearDown(() => debugCampusOhosOverride = null);
+    await pumpAbout(tester);
+    await tester.tap(find.text('开源许可'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 60));
+    // 独立读取原文，避免等待其他用例的假时钟里缓存的资源 Future。
+    final source = File('assets/third_party_notices.txt').readAsStringSync();
+    final intro = find.textContaining('本文件说明');
+    final text = tester.widget<Text>(intro);
+    final runs = (text.textSpan! as TextSpan).children!;
+    expect(runs.length, greaterThan(1));
+    expect(runs.first.toPlainText().characters.length, 8);
+    expect(text.textSpan!.toPlainText(), source.split('一、本项目').first.trimRight());
+    await tester.pumpAndSettle();
+    expect(find.ancestor(of: intro, matching: find.byType(SelectionArea)), findsOneWidget);
+    expect(tester.widget<Text>(intro).textSpan!.toPlainText(), text.textSpan!.toPlainText());
+    await tester.scrollUntilVisible(find.textContaining('Maple Mono NF CN'), 320,
+        scrollable: find.descendant(of: find.byType(ThirdPartyPage), matching: find.byType(Scrollable)).first);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(find.textContaining('Maple Mono NF CN')).data, isNotNull);
   });
 
   testWidgets('许可登记包含本项目 GPL 全文与两套字体许可', (tester) async {
