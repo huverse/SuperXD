@@ -163,3 +163,18 @@ python3 -B tool/ohos/device_walk.py terms cipher --rounds 2 --output /tmp/superx
 - 百宝箱视频下载属于 videoParse。仅在用户主动下载时交给[系统传输服务](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-request/)，关闭自动重试和自动跳转。通过应用校验 HTTPS 跳转，最多四次。应用不在时若需新跳转可能失败，需要用户重新解析。系统只写沙箱中的临时文件，导出仍由应用核验和执行。系统限制可能推迟通知或传输。实机验证包括断网、不支持续传、退出后重接、取消不复活及前台导出。
 - 课前提醒按[代理提醒接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-reminderagentmanager/)核对本应用的有效编号。每轮只安排最近 28 条，下一次对账继续补排。自动同步每次排程前先查本应用的任务，保留相同的周期，变更失败向上层报告。系统根据网络和资源决定实际执行时间。
 - 本机运行 node --test tool/ohos/test_*.mjs，覆盖系统调用的正常、迟到和失败路径。只有实体设备能验证系统的实际唤醒、分享投递与后台传输。
+
+### 独立应用覆盖升级
+
+在尚未安装过独立包的测试设备，依次构建两组调试模块。版本号只在临时副本中使用，日常应用的包名、版本和签名材料保持不变。两组均禁止注册正式的 SuperXD 分享类型，通知和快捷方式只指向独立包。
+
+```bash
+PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh storage-test legacy
+PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh storage-test upgrade
+PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh sign-sandbox legacy
+PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh sign-sandbox upgrade
+```
+
+1. 在 build/ohos/sandbox/legacy 中同时安装两份签名 HAP，运行上文的 aa test 命令。确认 seedUpstream 由旧上游实现写入并读回合成值，结束测试进程。
+2. 保留数据，从 build/ohos/sandbox/upgrade 同签覆盖两份 HAP，运行同一命令。migrateAfterInstall 必须先查到待恢复，再核对合成凭据、冲突键的归属、迁移后状态和删除。未通过上一阶段不得把空库结果作为升级成功。
+3. 两组测试只检查存储实现跨安装的迁移，不等同于整份历史发行包、系统备份或跨设备恢复。在用手机上禁止卸载日常版或清除其数据。不具备独立描述文件时只核对未签名产物。

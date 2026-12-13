@@ -30,6 +30,17 @@ export PATH="$OHOS_CLT_DIR/bin:$OHOS_CLT_DIR/tool/node/bin:$OHOS_CLT_DIR/sdk/def
 export PUB_HOSTED_URL="${SUPERXD_OHOS_PUB_HOSTED_URL:-https://pub.dev}"
 export FLUTTER_OHOS_STORAGE_BASE_URL="${FLUTTER_OHOS_STORAGE_BASE_URL:-https://flutter-ohos.obs.cn-south-1.myhuaweicloud.com}"
 
+sandbox_stage=suite
+sandbox_dir="$REPO_ROOT/build/ohos/sandbox"
+if [[ "${1:-}" == storage-test || "${1:-}" == sign-sandbox ]]; then
+  sandbox_stage="${2:-suite}"
+  case "$sandbox_stage" in
+    legacy|upgrade) sandbox_dir="$sandbox_dir/$sandbox_stage" ;;
+    suite) ;;
+    *) echo "Unknown storage test stage" >&2; exit 1 ;;
+  esac
+fi
+
 # Helper subcommand: sign an unsigned HAP using local AGC debug cert/profile.
 if [[ "${1:-}" == "sign" || "${1:-}" == "sign-sandbox" ]]; then
   operation="$1"
@@ -41,10 +52,8 @@ if [[ "${1:-}" == "sign" || "${1:-}" == "sign-sandbox" ]]; then
   CER="$SIGNING_DIR/superxd_debug.cer"
   P7B="$SIGNING_DIR/superxd_debug.p7b"
   if [[ "$operation" == "sign-sandbox" ]]; then
-    sandbox_dir="$REPO_ROOT/build/ohos/sandbox"
     P7B="$SIGNING_DIR/sandbox.p7b"
-    python3 -B "$SCRIPT_DIR/sandbox.py" verify "$sandbox_dir/entry-default-unsigned.hap" entry
-    python3 -B "$SCRIPT_DIR/sandbox.py" verify "$sandbox_dir/entry-ohosTest-unsigned.hap" entry_test
+    python3 -B "$SCRIPT_DIR/sandbox.py" check-pair "$sandbox_dir" "$sandbox_stage"
   fi
   PWD_FILE="$SIGNING_DIR/keystore_password"
   ALIAS="${SUPERXD_OHOS_KEY_ALIAS:-superxd-ohos-debug}"
@@ -197,13 +206,13 @@ fi
 
 if [[ "${1:-}" == "storage-test" ]]; then
   # [人工决策-2026-12-13 16:13:37] 独立测试包，不改日常版的标识、签名与数据。测试包不注入联网配置。
-  mkdir -p build/ohos/sandbox
+  mkdir -p "$sandbox_dir"
   sandbox="$(mktemp -d "${TMPDIR:-/tmp}/superxd-test.XXXXXXXX")"
   trap 'rm -rf -- "$sandbox"' EXIT
   git ls-files -z | rsync -a --from0 --files-from=- ./ "$sandbox/"
   mkdir -p "$sandbox/.dart_tool"
   cp -a .dart_tool/ohos_vendor "$sandbox/.dart_tool/"
-  python3 -B "$SCRIPT_DIR/sandbox.py" prepare "$sandbox" "$DEVECO_SDK_HOME"
+  python3 -B "$SCRIPT_DIR/sandbox.py" prepare "$sandbox" "$DEVECO_SDK_HOME" "$sandbox_stage"
   (
     cd "$sandbox"
     cp tool/ohos/pubspec_overrides.ohos.yaml pubspec_overrides.yaml
@@ -218,9 +227,8 @@ if [[ "${1:-}" == "storage-test" ]]; then
     (cd ohos && hvigorw --mode module -p module=entry@ohosTest -p product=default -p buildMode=debug -p TARGET_PLATFORM=ohos-arm64 assembleHap --no-daemon)
     output=ohos/entry/build/default/outputs/ohosTest/entry-ohosTest-unsigned.hap
     python3 -B "$SCRIPT_DIR/sandbox.py" verify "$output"
-    cp "$entry" "$output" "$REPO_ROOT/build/ohos/sandbox/"
-    python3 -B "$SCRIPT_DIR/sandbox.py" verify "$REPO_ROOT/build/ohos/sandbox/entry-default-unsigned.hap" entry
-    python3 -B "$SCRIPT_DIR/sandbox.py" verify "$REPO_ROOT/build/ohos/sandbox/entry-ohosTest-unsigned.hap" entry_test
+    cp "$entry" "$output" "$sandbox_dir/"
+    python3 -B "$SCRIPT_DIR/sandbox.py" check-pair "$sandbox_dir" "$sandbox_stage"
   )
   exit 0
 fi
