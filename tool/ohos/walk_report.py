@@ -25,8 +25,11 @@ def summarize(rows):
     for step in [*entries, *(s for s in by_step if s not in entries)]:
         samples = by_step[step]
         visits = [r for r in samples if r["status"] == "visited"]
-        complete = [r["metrics"] for r in visits if r["metrics"].get("animation")]
-        intervals = [gap for m in complete for gap in m["animation"]["gaps_us"]]
+        animations = [r["metrics"]["animation"] for r in visits if r["metrics"].get("animation")]
+        first = [a["gaps_us"][0] for a in animations]
+        later = [gap for a in animations for gap in a["gaps_us"][1:]]
+        flushes = [a["first_flush_ms"] for a in animations if a.get("first_flush_ms") is not None]
+        intervals = first + later
         gaps = distribution(intervals) or {}
         stats = {
             "step": step,
@@ -34,14 +37,19 @@ def summarize(rows):
             "results": " ".join(sorted({r["status"] for r in samples})) or "not_run",
             "content": " ".join(sorted({r.get("content", "") for r in visits})),
             "visits": len(visits),
-            "measured": len(complete),
+            "measured": len(animations),
             "intervals": len(intervals),
             "over_12_5_ms": sum(gap > 12500 for gap in intervals),
             "over_25_ms": sum(gap > 25000 for gap in intervals),
+            "first_gap_max_ms": max(first) / 1000 if first else None,
+            "later_gap_max_ms": max(later) / 1000 if later else None,
+            "first_flush_known": len(flushes),
+            "flushed_before_start": sum(flush < 0 for flush in flushes),
         }
         for key in ("median_ms", "p95_ms", "max_ms"):
             stats["gap_" + key] = gaps.get(key)
-        for part in ("ui", "raster", "build", "layout", "finalize"):
+        for part in ("ui", "raster", "build", "layout", "paint", "finalize",
+                     "atlas", "atlas_bulk", "gc_new", "gc_old"):
             costs = [duration for r in visits for duration in r["metrics"].get("durations_us", {}).get(part, [])]
             result = distribution(costs) or {}
             stats[part + "_max_ms"] = result.get("max_ms")
