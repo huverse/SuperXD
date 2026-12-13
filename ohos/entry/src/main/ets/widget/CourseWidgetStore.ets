@@ -108,7 +108,7 @@ export class CourseWidgetStore {
     }
     try {
       store.putSync(KEY_SNAPSHOT, json);
-      store.flush();
+      store.flushSync();
     } catch (_) {
     }
   }
@@ -120,7 +120,7 @@ export class CourseWidgetStore {
     }
     try {
       store.putSync(KEY_THEME, json);
-      store.flush();
+      store.flushSync();
     } catch (_) {
     }
   }
@@ -143,6 +143,11 @@ export class CourseWidgetStore {
       }
     }
     CourseWidgetStore.saveFormIds(context, next);
+    const store = openPrefs(context);
+    if (store) {
+      store.deleteSync(`form_dim_${formId}`);
+      store.flushSync();
+    }
   }
 
   static getFormIds(context: common.Context): Array<string> {
@@ -175,7 +180,7 @@ export class CourseWidgetStore {
     }
     try {
       store.putSync(KEY_FORM_IDS, ids.join(','));
-      store.flush();
+      store.flushSync();
     } catch (_) {
     }
   }
@@ -187,7 +192,7 @@ export class CourseWidgetStore {
     }
     try {
       store.putSync(`form_dim_${formId}`, dimension);
-      store.flush();
+      store.flushSync();
     } catch (_) {
     }
   }
@@ -273,6 +278,10 @@ export class CourseWidgetStore {
         fallback.emptyHint = '打开 SuperXD 登录教务';
         return fallback;
       }
+      if (status === 'noTerm') {
+        fallback.emptyHint = '请先选择学期';
+        return fallback;
+      }
       if (status === 'noTermStart') {
         fallback.emptyHint = '请先设置开学日';
         return fallback;
@@ -281,7 +290,7 @@ export class CourseWidgetStore {
         fallback.emptyHint = '缺少作息时间';
         return fallback;
       }
-      if (typeof snap.until === 'number' && nowMs > snap.until) {
+      if (typeof snap.until === 'number' && nowMs >= snap.until) {
         fallback.emptyHint = '课表已过期，点此刷新';
         return fallback;
       }

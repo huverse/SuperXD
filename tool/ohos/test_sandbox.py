@@ -34,3 +34,18 @@ class SandboxTest(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         verify(path, 'entry')
+
+    def test_upgrade_rejects_mixed_builds(self):
+        from sandbox import check_pair
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, module, code in [('default', 'entry', 1), ('ohosTest', 'entry_test', 2)]:
+                with zipfile.ZipFile(root / f'entry-{name}-unsigned.hap', 'w') as archive:
+                    archive.writestr('module.json', json.dumps({
+                        'app': {'bundleName': SANDBOX, 'debug': True, 'versionCode': code},
+                        'module': {'name': module},
+                    }))
+            with self.assertRaises(ValueError):
+                check_pair(root, 'legacy')
+            with self.assertRaises(ValueError):
+                check_pair(root, 'upgrade')

@@ -50,7 +50,7 @@ void main() {
     expect(campusIsIos, isFalse);
     expect(campusRelayPlatform, 'ohos');
     expect(campusSupportsInAppPackageInstall, isFalse);
-    expect(campusUsesInProcessDownload, isTrue);
+    expect(campusUsesInProcessDownload, isFalse);
 
     debugCampusOsOverride = CampusOs.ios;
     expect(campusRelayPlatform, 'ios');

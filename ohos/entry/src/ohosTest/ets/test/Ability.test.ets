@@ -5,6 +5,7 @@ import { FlutterEngine, MethodCall, MethodCallHandler, MethodResult } from '@oho
 import LegacyStorage from 'flutter_secure_storage_ohos';
 import { SuperXdSecureStoragePlugin } from '../../../main/ets/plugins/SuperXdSecureStoragePlugin';
 
+const phase: string = 'suite';
 const SANDBOX = 'com.superxd.superxd.sandbox';
 const vaults: string[] = [
   'superxd_credentials', 'superxd_social', 'superxd_account', 'superxd_chaoxing',
@@ -49,11 +50,37 @@ export default function abilityTest(): void {
       const context = abilityDelegatorRegistry.getAbilityDelegator().getAppContext();
       engine = new FlutterEngine(context, null, null, null);
       engine.init(context, null, false);
-      engine.getPlugins()?.add(current);
+      if (phase !== 'legacy') engine.getPlugins()?.add(current);
     });
     afterAll(() => {
       engine?.destroy();
     });
+
+    if (phase === 'legacy') {
+      it('seedUpstream', 0, async () => {
+        const old = new LegacyStorage();
+        engine?.getPlugins()?.add(old);
+        await invoke(old, '', 'write', 'remembered_fixture', 'fixture');
+        await invoke(old, '', 'write', 'state', '{"accounts":[]}');
+        expect(await invoke(old, '', 'read', 'remembered_fixture')).assertEqual('fixture');
+      });
+      return;
+    }
+
+    if (phase === 'upgrade') {
+      it('migrateAfterInstall', 0, async () => {
+        const before = await invoke(current, vaults[0], 'checkUpgradeStatus') as Map<string, Object>;
+        expect(before.get('reason')).assertEqual('pendingNamespaceRecovery');
+        expect(await invoke(current, vaults[0], 'read', 'remembered_fixture')).assertEqual('fixture');
+        expect(await invoke(current, vaults[5], 'containsKey', 'state')).assertFalse();
+        expect(await invoke(current, vaults[6], 'read', 'state')).assertEqual('{"accounts":[]}');
+        const after = await invoke(current, vaults[0], 'checkUpgradeStatus') as Map<string, Object>;
+        expect(after.get('reason')).assertEqual('none');
+        await invoke(current, vaults[0], 'delete', 'remembered_fixture');
+        expect(await invoke(current, vaults[0], 'containsKey', 'remembered_fixture')).assertFalse();
+      });
+      return;
+    }
 
     it('stateOwner', 0, () => {
       expect(SuperXdSecureStoragePlugin.classifyLegacyEntry('state', '{"device":"a","accounts":[]}').targetNamespace)

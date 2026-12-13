@@ -144,11 +144,11 @@ export class SuperXdBackgroundSyncPlugin implements FlutterPlugin, MethodCallHan
       case 'schedule': {
         const rawInterval = call.argument('intervalMinutes') as number | null;
         const intervalMin = Math.max(MIN_REPEAT_CYCLE_MINUTES, rawInterval ?? 120);
-        this.scheduleWork(intervalMin, result);
+        this.changeWork(this.buildWorkInfo(intervalMin), result);
         break;
       }
       case 'cancel':
-        this.cancelWork(result);
+        this.changeWork(null, result);
         break;
       case 'status':
         this.queryStatus(result);
@@ -171,33 +171,26 @@ export class SuperXdBackgroundSyncPlugin implements FlutterPlugin, MethodCallHan
     };
   }
 
-  private scheduleWork(intervalMin: number, result: MethodResult): void {
-    const info = this.buildWorkInfo(intervalMin);
-    try {
-      try {
-        workScheduler.stopWork(info, true);
-      } catch (_) {
-      }
-      workScheduler.startWork(info);
-      hilog.info(0x0000, TAG, 'scheduled workId=%{public}d cycleMin=%{public}d', AUTO_SYNC_WORK_ID, intervalMin);
-      result.success(null);
-    } catch (err) {
-      const e = err as BusinessError;
-      hilog.warn(0x0000, TAG, 'startWork failed code=%{public}d', e.code ?? -1);
-      result.success(null);
-    }
-  }
+  // 前后台切换与账号变更可能连续到达，按提交顺序处理，不能每次都重置系统周期。
+  private pending: Promise<void> = Promise.resolve();
 
-  private cancelWork(result: MethodResult): void {
-    const info = this.buildWorkInfo(MIN_REPEAT_CYCLE_MINUTES);
-    try {
-      workScheduler.stopWork(info, true);
-      hilog.info(0x0000, TAG, 'cancelled workId=%{public}d', AUTO_SYNC_WORK_ID);
-    } catch (err) {
-      const e = err as BusinessError;
-      hilog.debug(0x0000, TAG, 'stopWork ignored code=%{public}d', e.code ?? -1);
-    }
-    result.success(null);
+  private changeWork(next: workScheduler.WorkInfo | null, result: MethodResult): void {
+    this.pending = this.pending.then(async () => {
+      const works = await workScheduler.obtainAllWorks();
+      const existing = works.find((work: workScheduler.WorkInfo) => work.workId === AUTO_SYNC_WORK_ID);
+      if (existing && next && existing.repeatCycleTime === next.repeatCycleTime &&
+        existing.abilityName === next.abilityName && existing.isRepeat && existing.isPersisted &&
+        existing.networkType === next.networkType) {
+        result.success(null);
+        return;
+      }
+      if (existing) workScheduler.stopWork(existing, true);
+      if (next) workScheduler.startWork(next);
+      result.success(null);
+    }).catch((error: BusinessError) => {
+      hilog.warn(0x0000, TAG, 'schedule change failed code=%{public}d', nativeErrorCode(error));
+      result.error('SCHEDULE_FAILED', '系统未能更新后台任务', null);
+    });
   }
 
   private queryStatus(result: MethodResult): void {

@@ -1,6 +1,7 @@
 import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/course_occurrence.dart';
 import 'package:superxd/domain/course_reminder.dart';
@@ -82,7 +83,8 @@ class CampusReminders {
       live,
       for (final reminder in planned) '${reminder.fireAt.toIso8601String()}|${reminder.occurrence.end.toIso8601String()}|${reminder.title}|${reminder.body}',
     ].join('\n');
-    if (signature == _applied) return;
+    // 鸿蒙的系统代理可能独立清理任务。相同计划也交给原生核对有效编号和设备时区。
+    if (!campusIsOhos && signature == _applied) return;
     await port.replace(planned, exact: capability.exact, live: live);
     _applied = signature;
   }

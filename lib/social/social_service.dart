@@ -572,6 +572,60 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
     }
   }
 
+  // [人工决策-2026-12-13 21:00:21] 系统分享可传加密卡片。指定一个在线私信好友，不走中转，不改变面对面 BLE 传输。
+  static const systemCardPrefix = 'SXD1C:';
+  static const _systemCardLimit = 90 * 1024;
+  static const _systemCardLife = Duration(minutes: 5);
+
+  Future<String> exportSystemCard(String friendId, ShareCard card) async {
+    final session = _ready();
+    final friend = await session.store.friend(friendId);
+    if (friend == null || friend.removed) throw const SocialException(SocialCode.friendRemoved);
+    final identity = session.identity!;
+    final envelope = await sealEnvelope(
+      sender: identity,
+      recipient: PeerKeys(decodeBase64UrlNoPad(friend.signPublicKey, length: 32), decodeBase64UrlNoPad(friend.boxPublicKey, length: 32)),
+      message: {
+        ...cardMessage(id: _uuid.v4(), from: identity.deviceId, to: friend.deviceId, sentAt: serverNow, card: card),
+        'kind': 'systemCard',
+      },
+    );
+    if (!identical(_ready(), session)) throw const SocialException(SocialCode.notReady);
+    final encoded = systemCardPrefix + base64UrlNoPad(envelope);
+    if (encoded.length > _systemCardLimit) throw const ShareCardException('卡片超过系统分享上限');
+    return encoded;
+  }
+
+  // 先解密、按本机好友验签，再展示确认。确认回来重新核对账号、时限和好友状态。
+  Future<bool> receiveSystemCard(String text, Future<bool> Function(String sender, String summary) confirm) async {
+    if (!text.startsWith(systemCardPrefix) || text.length > _systemCardLimit) return false;
+    final session = _ready();
+    final identity = session.identity!;
+    final opened = await openEnvelope(recipient: identity, envelope: decodeBase64UrlNoPad(text.substring(systemCardPrefix.length)));
+    final msg = opened.message;
+    final id = msg['id'], from = msg['from'], sent = msg['sentAt'];
+    if (msg['v'] != 1 || msg['kind'] != 'systemCard' || msg['to'] != identity.deviceId ||
+        id is! String || !RegExp(r'^[0-9a-f-]{36}$').hasMatch(id) || from is! String || sent is! int) {
+      return false;
+    }
+    bool fresh() => serverNow >= sent - 30000 && serverNow < sent + _systemCardLife.inMilliseconds;
+    if (!fresh()) return false;
+    final friend = await session.store.friend(from);
+    if (friend == null || friend.removed || !await verifyOpened(opened, decodeBase64UrlNoPad(friend.signPublicKey, length: 32))) return false;
+    final card = decodeShareCard(msg['card']);
+    if (card is! VideoShare && card is! ScheduleShare) return false;
+    if (await session.store.message(id) != null || !identical(_ready(), session)) return false;
+    if (!await confirm(friend.displayName, shareCardSummary(card))) return false;
+    return _switchLock.synchronized(() async {
+      if (!identical(_session, session) || status != SocialStatus.ready) return false;
+      final current = await session.store.friend(from);
+      if (!fresh() || current == null || current.removed || current.signPublicKey != friend.signPublicKey) return false;
+      final added = await session.store.addCard(id: id, friendId: from, outgoing: false, state: MessageState.received, card: card, now: _now());
+      if (added) await _reload();
+      return added;
+    });
+  }
+
   // 发送卡片：先在本机记为“发送中”（界面原地显示），再加密投递；失败记错误码，由用户点重发（同一消息号，服务端幂等）。
   @override
   Future<SocialMessage> send(String friendId, ShareCard card) async {

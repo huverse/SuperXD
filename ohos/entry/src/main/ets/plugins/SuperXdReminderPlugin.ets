@@ -44,6 +44,7 @@ interface ReminderItemInput {
  * - Also delivers background edu auto-sync change notices via `@kit.NotificationKit`.
  */
 export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
+  private pending: Promise<void> = Promise.resolve();
   private channel: MethodChannel | null = null;
   private store: preferences.Preferences | null = null;
 
@@ -76,7 +77,10 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
         this.requestNotifications(result);
         break;
       case 'replace':
-        this.replaceReminders(call, result);
+        this.pending = this.pending.then(() => this.replaceReminders(call, result)).catch((error: Error) => {
+          hilog.warn(0x0000, TAG, 'replace failed code=%{public}d', nativeErrorCode(error));
+          result.error('REMINDER_RECONCILE_FAILED', '系统未能更新课前提醒', null);
+        });
         break;
       case 'showSyncNotice':
         this.showSyncNotice(call, result);
@@ -205,36 +209,35 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
       }
     }
 
-    const previousSignature = this.readString(KEY_SIGNATURE);
-    if (signature.length > 0 && signature === previousSignature) {
-      result.success(null);
-      return;
-    }
-
-    // Cancel previously published SuperXD course reminders without touching unrelated agent reminders.
+    if (!this.store) throw new Error('reminder preferences unavailable');
     const previousIds = this.readIds();
-    for (let i = 0; i < previousIds.length; i++) {
-      try {
-        await reminderAgentManager.cancelReminder(previousIds[i]);
-      } catch (_) {
+    const enabled = items.length === 0 || await notificationManager.isNotificationEnabled();
+    if (enabled && signature.length > 0 && signature === this.readString(KEY_SIGNATURE) &&
+      previousIds.length === items.length) {
+      const valid = await reminderAgentManager.getAllValidReminders();
+      const active = new Set<number>(valid.map((info: reminderAgentManager.ReminderInfo) => info.reminderId));
+      if (previousIds.every((id: number) => active.has(id))) {
+        result.success(null);
+        return;
       }
     }
-
+    // 只撤回自己登记的编号。已自然到期的任务不再存在，其余失败保留到下一次对账。
+    const retained: number[] = [];
+    for (const id of previousIds) {
+      try {
+        await reminderAgentManager.cancelReminder(id);
+      } catch (error) {
+        if (nativeErrorCode(error) !== 1700003) retained.push(id);
+      }
+    }
+    this.saveState(retained, '');
+    if (retained.length > 0) throw new Error('cancel incomplete');
     if (items.length === 0) {
       this.saveState([], signature);
       result.success(null);
       return;
     }
-
-    let enabled = false;
-    try {
-      enabled = await notificationManager.isNotificationEnabled();
-    } catch (_) {
-      enabled = false;
-    }
     if (!enabled) {
-      // Do NOT cache signature when notifications are disabled; allow retry once granted.
-      this.saveState([], '');
       result.error('NOTIFICATIONS_DISABLED', '通知权限未开启，无法发布课前提醒', null);
       return;
     }
@@ -292,6 +295,7 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
       try {
         const reminderId = await reminderAgentManager.publishReminder(req);
         newIds.push(reminderId);
+        this.store?.putSync(KEY_IDS, newIds.join(','));
       } catch (err) {
         const be = err as BusinessError;
         failedCount += 1;
@@ -320,13 +324,8 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
   }
 
   private readString(key: string): string {
-    try {
-      if (this.store !== null) {
-        return this.store.getSync(key, '') as string;
-      }
-    } catch (_) {
-    }
-    return '';
+    if (!this.store) throw new Error('reminder preferences unavailable');
+    return this.store.getSync(key, '') as string;
   }
 
   private readIds(): Array<number> {
@@ -346,13 +345,9 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
   }
 
   private saveState(ids: Array<number>, signature: string): void {
-    try {
-      if (this.store !== null) {
-        this.store.putSync(KEY_IDS, ids.join(','));
-        this.store.putSync(KEY_SIGNATURE, signature);
-        this.store.flush();
-      }
-    } catch (_) {
-    }
+    if (!this.store) throw new Error('reminder preferences unavailable');
+    this.store.putSync(KEY_IDS, ids.join(','));
+    this.store.putSync(KEY_SIGNATURE, signature);
+    this.store.flushSync();
   }
 }

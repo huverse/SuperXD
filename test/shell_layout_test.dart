@@ -77,6 +77,38 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  for (final api in [17, 22, 23, 26]) {
+    testWidgets('鸿蒙 API $api 窗口缩放、粗体和减少动画保留分支与底部安全区', (tester) async {
+      debugCampusOhosOverride = true;
+      debugCampusOhosApiVersion = api;
+      addTearDown(() async {
+        debugCampusOhosOverride = null;
+        debugCampusOhosApiVersion = null;
+        await tester.binding.setSurfaceSize(null);
+      });
+      final router = _router();
+      addTearDown(router.dispose);
+      await tester.pumpWidget(MaterialApp.router(
+        theme: campusTheme(), routerConfig: router,
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(boldText: true, disableAnimations: true, textScaler: const TextScaler.linear(1.5)),
+          child: child!,
+        ),
+      ));
+      for (final size in [const Size(320, 620), const Size(700, 450), const Size(1280, 800), const Size(390, 840)]) {
+        await tester.binding.setSurfaceSize(size);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.byType(api >= 23 ? NativeTabBar : DragNavigationBar), findsOneWidget);
+        expect(_Probe.created, 1);
+        expect(_Probe.inset, greaterThan(0));
+        expect(tester.getSize(find.byKey(const ValueKey('probe'))).width, size.width);
+        if (api < 23) expect(find.bySemanticsLabel('服务'), findsOneWidget);
+      }
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
   testWidgets('内容层铺到屏幕底部并以底栏占位作为底部安全区', (tester) async {
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));

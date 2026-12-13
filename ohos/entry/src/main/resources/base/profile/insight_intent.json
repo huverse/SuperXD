@@ -10,7 +10,6 @@
       "keywords": [
         "课表",
         "今日课表",
-        "下一节课",
         "上课"
       ],
       "uiAbility": {
@@ -54,6 +53,24 @@
         "洗浴",
         "扫码洗浴",
         "洗澡"
+      ],
+      "uiAbility": {
+        "ability": "EntryAbility",
+        "executeMode": [
+          "foreground"
+        ]
+      }
+    },
+    {
+      "domain": "EducationDomain",
+      "intentName": "QueryNextCourse",
+      "intentVersion": "1.0.0",
+      "srcEntry": "./ets/insightintents/SuperXdInsightExecutor.ets",
+      "displayName": "查询下一节课",
+      "displayDescription": "本人确认后查询下一节课的课名、时间与地点",
+      "keywords": [
+        "下一节课是什么",
+        "查询下一节课"
       ],
       "uiAbility": {
         "ability": "EntryAbility",
