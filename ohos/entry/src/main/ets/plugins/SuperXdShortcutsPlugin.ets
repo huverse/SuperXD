@@ -94,7 +94,7 @@ export class SuperXdShortcutsPlugin implements FlutterPlugin, MethodCallHandler 
     if (shortcutId.length === 0) {
       return;
     }
-    hilog.info(0x0000, TAG, 'dispatch shortcutId=%{public}s warm=%{public}s', shortcutId, String(warm));
+    hilog.info(0x0000, TAG, 'dispatch shortcut warm=%{public}s', String(warm));
     if (warm && SuperXdShortcutsPlugin.activeChannel !== null) {
       SuperXdShortcutsPlugin.activeChannel.invokeMethod('launch', shortcutId);
     } else {

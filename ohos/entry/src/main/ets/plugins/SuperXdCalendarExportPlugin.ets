@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { Want, wantConstant } from '@kit.AbilityKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -89,7 +90,7 @@ export class SuperXdCalendarExportPlugin implements FlutterPlugin, MethodCallHan
         result.error('OPEN_FAILED', '无法打开日历', null);
       });
     } catch (err) {
-      hilog.error(0x0000, TAG, 'fallbackToShare threw: %{public}s', JSON.stringify(err));
+      hilog.error(0x0000, TAG, 'fallbackToShare threw code=%{public}d', nativeErrorCode(err));
       result.error('OPEN_FAILED', '无法打开日历', null);
     }
   }

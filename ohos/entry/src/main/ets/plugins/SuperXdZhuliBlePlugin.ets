@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { abilityAccessCtrl, bundleManager, Permissions } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { access, ble, constant } from '@kit.ConnectivityKit';
@@ -126,7 +127,7 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
       const req = await atManager.requestPermissionsFromUser(context, [PERM_BLUETOOTH]);
       result.success(req.authResults.length > 0 && req.authResults[0] === 0);
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'checkPermission failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'checkPermission failed code=%{public}d', nativeErrorCode(err));
       result.success(false);
     }
   }
@@ -170,7 +171,7 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
       deviceId = scanOutcome.deviceId;
       seenCount = scanOutcome.seen;
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'scan error: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'scan error code=%{public}d', nativeErrorCode(err));
     }
 
     if (deviceId === null && targetMac.length > 0) {
@@ -264,7 +265,7 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
         ble.startBLEScan([], options);
         timerId = setTimeout(() => finish(null), timeoutMs);
       } catch (err) {
-        hilog.warn(0x0000, TAG, 'startBLEScan failed: %{public}s', JSON.stringify(err));
+        hilog.warn(0x0000, TAG, 'startBLEScan failed code=%{public}d', nativeErrorCode(err));
         finish(null);
       }
     });

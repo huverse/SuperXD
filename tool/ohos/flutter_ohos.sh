@@ -201,3 +201,10 @@ if [[ "$SUBCMD" == "build" || "$SUBCMD" == "run" ]]; then
 fi
 
 "$FLUTTER_OHOS_DIR/bin/flutter" "$@"
+if [[ "$SUBCMD" == build && "${2:-}" == hap ]]; then
+  # flutter build hap defaults to Release unless a debug or profile mode was requested.
+  case " $* " in
+    *" --debug "*|*" --profile "*) ;;
+    *) python3 -B "$SCRIPT_DIR/check_hap.py" "$REPO_ROOT/build/ohos/hap/entry-default-unsigned.hap" ;;
+  esac
+fi

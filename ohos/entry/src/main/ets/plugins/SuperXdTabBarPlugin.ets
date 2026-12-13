@@ -253,7 +253,7 @@ export class SuperXdTabBarPlugin implements FlutterPlugin, MethodCallHandler {
         result.success(null);
         break;
       default:
-        hilog.debug(0x0000, TAG, 'unhandled method: %{public}s', call.method);
+        hilog.debug(0x0000, TAG, 'unhandled method');
         result.notImplemented();
         break;
     }

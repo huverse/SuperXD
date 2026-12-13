@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -61,7 +62,7 @@ export class SuperXdBackupPlugin implements FlutterPlugin, MethodCallHandler {
       }
       result.success(null);
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'exclude failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'exclude failed code=%{public}d', nativeErrorCode(err));
       result.error('EXCLUDE_FAILED', '保存排除列表失败', null);
     }
   }
