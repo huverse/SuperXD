@@ -1,3 +1,4 @@
+import { WindowOrientation } from './WindowOrientation';
 import { nativeErrorCode } from './NativeError';
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
@@ -67,6 +68,12 @@ function formatIsoDay(date: Date): string {
  *   (`materialInfo`)
  */
 export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
+  private readonly orientation: WindowOrientation;
+
+  constructor(orientation: WindowOrientation) {
+    this.orientation = orientation;
+  }
+
   private channel: MethodChannel | null = null;
   private appContext: common.Context | null = null;
   private subscriber: commonEventManager.CommonEventSubscriber | null = null;
@@ -103,6 +110,9 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
 
   onMethodCall(call: MethodCall, result: MethodResult): void {
     switch (call.method) {
+      case 'cinemaLandscape':
+        this.orientation.setCinemaLandscape(call.argument('landscape') === true).then(() => result.success(null));
+        break;
       case 'lowPower':
         result.success(isPowerSaveMode());
         break;

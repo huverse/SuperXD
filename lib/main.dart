@@ -114,7 +114,8 @@ void main() async {
   // Android 10–14默认不绘制到导航栏后，透明导航栏会露出原生窗口底色（浅色为白条）；15+系统已强制全面屏。
   final edgeToEdge = SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   // 平时只竖屏：iOS 的 Info.plist 为电影院全屏列了横向，这里锁回竖屏（安卓清单本来就写竖屏；人工决策见两处）。
-  final portrait = SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
+  // 鸿蒙主窗口根据手机、折叠和多窗口状态管理方向，不能在这里覆盖它。
+  final portrait = campusIsOhos ? Future<void>.value() : SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
   final glassLoad = CampusGlassGuard.load();
   final glassInit = initializeCampusGlass();
   unawaited(warmPackageInfo());

@@ -66,6 +66,10 @@ final _iosVersion = Platform.isIOS ? int.tryParse(RegExp(r'\d+').firstMatch(Plat
 
 const _nativeUi = MethodChannel('superxd/native_ui');
 
+// 鸿蒙只传播放器的意图。设备折叠和窗口切换时由同一份原生策略重新计算。
+Future<void> setOhosCinemaLandscape(bool landscape) =>
+    _nativeUi.invokeMethod<void>('cinemaLandscape', {'landscape': landscape});
+
 // 系统弹窗的一个按钮：cancel 是取消（系统放在固定位置），destructive 是警示红，preferred 是主操作（加粗）。
 class NativeAlertAction {
   const NativeAlertAction(this.title, {this.cancel = false, this.destructive = false, this.preferred = false});

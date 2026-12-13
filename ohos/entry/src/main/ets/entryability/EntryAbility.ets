@@ -1,5 +1,6 @@
 import { AbilityConstant, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
+import { WindowOrientation } from '../plugins/WindowOrientation';
 import { FlutterAbility, FlutterEngine, FlutterShellArgs } from '@ohos/flutter_ohos';
 import { GeneratedPluginRegistrant } from '../plugins/GeneratedPluginRegistrant';
 import { SuperXdAntiPeepPlugin } from '../plugins/SuperXdAntiPeepPlugin';
@@ -26,6 +27,7 @@ import { SuperXdWidgetPlugin } from '../plugins/SuperXdWidgetPlugin';
 import { SuperXdZhuliBlePlugin } from '../plugins/SuperXdZhuliBlePlugin';
 
 export default class EntryAbility extends FlutterAbility {
+  private readonly orientation: WindowOrientation = new WindowOrientation();
   private nativeUiPlugin: SuperXdNativeUiPlugin | null = null;
 
   // 长文首次入场会一次上传大量中文字形。由鸿蒙 Impeller 按批量决定是否并行光栅化。
@@ -54,7 +56,7 @@ export default class EntryAbility extends FlutterAbility {
     if (plugins !== null) {
       // Override upstream flutter_secure_storage_ohos with per-namespace HUKS vault isolation.
       plugins.add(new SuperXdSecureStoragePlugin());
-      this.nativeUiPlugin = new SuperXdNativeUiPlugin();
+      this.nativeUiPlugin = new SuperXdNativeUiPlugin(this.orientation);
       plugins.add(this.nativeUiPlugin);
       plugins.add(new SuperXdDiagnosticsPlugin());
       plugins.add(new SuperXdGlassGuardPlugin());
@@ -81,12 +83,15 @@ export default class EntryAbility extends FlutterAbility {
   onWindowStageCreate(windowStage: window.WindowStage): void {
     super.onWindowStageCreate(windowStage);
     try {
-      SuperXdHostState.getInstance().setMainWindow(windowStage.getMainWindowSync());
+      const main = windowStage.getMainWindowSync();
+      SuperXdHostState.getInstance().setMainWindow(main);
+      this.orientation.attach(main);
     } catch (_) {
     }
   }
 
   onWindowStageDestroy(): void {
+    this.orientation.attach(null);
     SuperXdHostState.getInstance().setMainWindow(null);
     super.onWindowStageDestroy();
   }
@@ -103,6 +108,7 @@ export default class EntryAbility extends FlutterAbility {
   }
 
   onDestroy(): void {
+    this.orientation.attach(null);
     SuperXdHostState.getInstance().setMainWindow(null);
     SuperXdHostState.getInstance().setAbilityContext(null);
     super.onDestroy();

@@ -81,8 +81,8 @@ jobs:
         with:
           node-version: 24
 
-      - name: Test WorkScheduler stop callbacks
-        run: node --test tool/ohos/test_work.mjs
+      - name: Test WorkScheduler and window changes
+        run: node --test tool/ohos/test_*.mjs
 
       - name: Test build isolation and device walk metrics
         run: python3 -B -m unittest discover -s tool/ohos
