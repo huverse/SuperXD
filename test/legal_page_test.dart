@@ -398,6 +398,25 @@ void main() {
     expect(File('android/app/src/main/AndroidManifest.xml').readAsStringSync().contains('com.amap.api.location.APSService'), native);
   });
 
+  test('鸿蒙原生明文只允许内置教务与影院本机代理，不允许组件扩大范围', () {
+    final network = File('ohos/entry/src/main/resources/base/profile/network_config.json');
+    final origin = Uri.parse(builtinKingoSchool.origin);
+    expect(jsonDecode(network.readAsStringSync()), {
+      'network-security-config': {
+        'base-config': {'cleartextTrafficPermitted': false},
+        'domain-config': [
+          {
+            'domains': [
+              if (origin.scheme == 'http') {'name': origin.host, 'include-subdomains': false},
+              {'name': '127.0.0.1', 'include-subdomains': false},
+            ],
+            'cleartextTrafficPermitted': true,
+          },
+        ],
+      },
+    });
+  });
+
   // 明文 HTTP 只对教务与中转放行（P2-10）：清单不再全局允许明文，网络安全配置由 android/app/build.gradle.kts 在构建时生成
   // （教务地址写在脚本里，中转地址取构建参数 SUPERXD_RELAY）。CI 不打安卓包，这里只核对清单与脚本里的那几处；生成结果在本机构建时核过。
   test('安卓只对教务与中转放行明文：清单引用生成的网络安全配置，脚本里的教务地址同内置学校配置', () {

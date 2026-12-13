@@ -89,6 +89,7 @@ VoidCallback watchDeveloperMode(DeveloperSettings developer, DiagnosticLog logs,
     campusDiagnostics = developer.enabled;
     logs.developer = developer.enabled;
     developer.enabled ? frames.start() : frames.stop();
+    if (!started || developer.enabled) unawaited(watchOhosJank(developer.enabled));
     if (!started) campusLog(['[App] action=diagnostics state=${developer.enabled ? 'on' : 'off'}', if (logs.environment.isNotEmpty) _line(logs.environment)].join(' '));
     if (developer.enabled) {
       reading ??= environment().then((value) {
@@ -115,6 +116,7 @@ VoidCallback watchDeveloperMode(DeveloperSettings developer, DiagnosticLog logs,
     developer.removeListener(apply);
     if (kProfileMode && campusIsOhos) campusInteractionActive.removeListener(markMotion);
     frames.stop();
+    if (enabled == true) unawaited(watchOhosJank(false));
     lifecycle.dispose();
     campusDiagnostics = previousDiagnostics;
   };

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/services.dart';
 
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 
 // 诊断日志用到的系统能力，由组合根交给 local/diagnostic_log.dart 与 app_diagnostics.dart：
@@ -10,6 +11,24 @@ import 'package:superxd/domain/campus_platform.dart';
 // 读系统记下的上次进程退出原因（ProcessExitReasons.kt）。
 const _files = MethodChannel('superxd/toolbox_files');
 const _diagnostics = MethodChannel('superxd/diagnostics');
+
+// 只在鸿蒙开发者诊断开启时接收计数。系统卡顿不走进程退出与健康回报链路。
+Future<void> watchOhosJank(bool enabled) async {
+  if (!campusIsOhos) return;
+  try {
+    _diagnostics.setMethodCallHandler(enabled ? _recordOhosJank : null);
+    await _diagnostics.invokeMethod<void>('watchJank', {'enabled': enabled}).timeout(const Duration(seconds: 3));
+  } catch (error, stack) {
+    campusLog('[Diagnostics] action=jank_watch errorType=${error.runtimeType}\n$stack');
+  }
+}
+
+Future<void> _recordOhosJank(MethodCall call) async {
+  if (!campusDiagnostics || call.method != 'jank') return;
+  if (call.arguments case {'main': final int main, 'scroll': final int scroll} when main >= 0 && scroll >= 0 && main + scroll > 0) {
+    campusLog('[Frame] action=ohos_jank main=$main scroll=$scroll');
+  }
+}
 
 // 上次进程为什么结束：时刻（毫秒）、原因名（CRASH、ANR、LOW_MEMORY 等）、状态码、内存与系统说明，ANR 附线程堆栈摘要。只要 since 之后的。
 typedef ProcessExit = ({int timestamp, String reason, int status, int importance, int pssKb, int rssKb, String description, String trace});

@@ -116,6 +116,8 @@ class _FriendAddPageState extends State<FriendAddPage> {
 
   Future<void> _create() async {
     final previous = _code;
+    _ticker?.cancel();
+    if (previous != null) unawaited(CampusOhosShare.clearKnock());
     setState(() {
       _creating = true;
       _error = null;
@@ -134,13 +136,14 @@ class _FriendAddPageState extends State<FriendAddPage> {
         _code = code;
         _qrImage = image;
       });
-      unawaited(CampusOhosShare.setKnockText(
-        title: '添加 SuperXD 好友',
-        text: encoded,
-        description: _social.profile?.nickname ?? '碰一碰即可添加好友',
-      ));
-      _ticker?.cancel();
-      if (left > 0) {
+      final remainingMs = code.expiresAt - _social.serverNow;
+      if (remainingMs > 0) {
+        unawaited(CampusOhosShare.setKnockText(
+          title: '添加 SuperXD 好友',
+          text: encoded,
+          description: _social.profile?.nickname ?? '碰一碰即可添加好友',
+          expiresAt: DateTime.now().millisecondsSinceEpoch + remainingMs,
+        ));
         _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
           if (!mounted) {
             _ticker?.cancel();
@@ -148,7 +151,10 @@ class _FriendAddPageState extends State<FriendAddPage> {
           }
           final next = _computeRemaining();
           _remaining.value = next;
-          if (next <= 0) _ticker?.cancel();
+          if (next <= 0) {
+            _ticker?.cancel();
+            unawaited(CampusOhosShare.clearKnock());
+          }
         });
       }
     } on SocialException catch (error) {

@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:bluetooth_low_energy/bluetooth_low_energy.dart';
 import 'package:device_info_plus/device_info_plus.dart';
+import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:synchronized/synchronized.dart';
 
@@ -38,7 +39,7 @@ const _frameTimeout = Duration(seconds: 10);
 const _assemblyTimeout = Duration(seconds: 30);
 
 // 日志里只写连接标识的末 4 位（安卓上是会轮换的蓝牙地址，前面一截都是 0）。
-String _tail(String id) => id.length <= 4 ? id : id.substring(id.length - 4);
+String _tail(String id) => campusIsOhos ? 'nearby' : id.length <= 4 ? id : id.substring(id.length - 4);
 
 // 帧：第一帧 0x01 | 总长(4，大端) | 数据，之后每帧 0x02 | 数据。写入都要回应，顺序与流控由 GATT 保证；最后一帧的回应即对方收没收下。
 List<Uint8List> nearbyFrames(Uint8List payload, int frameSize) {
@@ -139,13 +140,10 @@ class BleNearbyRadio implements NearbyRadio {
   Future<void> start({required Uint8List Function() presence, required Future<bool> Function(Uint8List payload) onPayload}) async {
     _presenceOf = presence;
     _onPayload = onPayload;
-    if (campusIsOhos) {
-      _set(NearbyRadioState.unsupported);
-      return;
-    }
     if (_state == NearbyRadioState.ready || _state == NearbyRadioState.starting) return;
     final generation = ++_generation;
     _set(NearbyRadioState.starting);
+    if (campusIsOhos) return _startOhos(generation);
     try {
       final allowed = await _authorize();
       if (generation != _generation) return;
@@ -169,6 +167,134 @@ class BleNearbyRadio implements NearbyRadio {
       }
     }
   }
+
+  // 鸿蒙仅将 GATT 操作交给系统。出现标记、分帧、拼帧和末帧验收与其他平台共用。
+  static const _ohos = MethodChannel('superxd/ohos_nearby');
+  final _incoming = <String, DateTime>{};
+
+  Future<void> _startOhos(int generation) async {
+    _ohos.setMethodCallHandler(_event);
+    try {
+      final result = await _ohos.invokeMethod<String>('start', {
+        'session': generation,
+        'service': nearbyServiceUuid.toString(),
+        'presence': _presenceUuid.toString(),
+        'inbox': _inboxUuid.toString(),
+      }).timeout(const Duration(seconds: 60));
+      if (generation != _generation) return;
+      if (result == 'ready') {
+        _sweep = Timer.periodic(const Duration(seconds: 1), (_) => _expire());
+        _set(NearbyRadioState.ready);
+        return;
+      }
+      await _stopOhos(switch (result) {
+        'bluetoothOff' => NearbyRadioState.bluetoothOff,
+        'denied' => NearbyRadioState.denied,
+        'unsupported' => NearbyRadioState.unsupported,
+        _ => NearbyRadioState.failed,
+      });
+    } on MissingPluginException {
+      if (generation == _generation) await _stopOhos(NearbyRadioState.unsupported);
+    } catch (error, stack) {
+      campusLog('[Nearby] action=start errorType=${error.runtimeType}\n$stack');
+      if (generation == _generation) await _stopOhos(NearbyRadioState.failed);
+    }
+  }
+
+  Future<void> _stopOhos(NearbyRadioState state) async {
+    final session = _generation++;
+    _ohos.setMethodCallHandler(null);
+    _sweep?.cancel();
+    _sweep = null;
+    _incoming.clear();
+    _presenceOf = null;
+    _onPayload = null;
+    _clearPeers();
+    _set(state);
+    try {
+      await _ohos.invokeMethod<void>('stop', {'session': session}).timeout(_gattTimeout);
+    } on MissingPluginException {
+      return;
+    } catch (error, stack) {
+      campusLog('[Nearby] action=stop errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  Future<Object?> _event(MethodCall call) async {
+    final args = call.arguments;
+    if (args is! Map || args['session'] != _generation) return null;
+    if (call.method == 'bluetoothOff' || call.method == 'hidden') {
+      unawaited(_stopOhos(call.method == 'hidden' ? NearbyRadioState.off : NearbyRadioState.bluetoothOff));
+      return null;
+    }
+    if (call.method == 'presence') return _presenceOf?.call();
+    final peer = args['peer'];
+    if (peer is! String || peer.isEmpty) return null;
+    switch (call.method) {
+      case 'seen':
+        if (_seen.length < 64 || _seen.containsKey(peer)) _seenPeer(peer);
+      case 'disconnected':
+        _incoming.remove(peer);
+        _assemblers.remove(peer);
+      case 'frame':
+        final frame = args['bytes'];
+        if (frame is! Uint8List || frame.isEmpty || frame.length > _frameMax || (_incoming.length >= 8 && !_incoming.containsKey(peer))) return false;
+        try {
+          final payload = (_assemblers[peer] ??= NearbyAssembler()).add(frame);
+          if (payload == null) {
+            _incoming[peer] = DateTime.now();
+            return true;
+          }
+          _assemblers.remove(peer);
+          _incoming.remove(peer);
+          return await _onPayload?.call(payload) ?? false;
+        } catch (error, stack) {
+          _assemblers.remove(peer);
+          _incoming.remove(peer);
+          if (error is! FormatException) campusLog('[Nearby] action=receive errorType=${error.runtimeType}\n$stack');
+          return false;
+        }
+    }
+    return null;
+  }
+
+  Future<T> _withOhosPeer<T>(String id, int session, Future<T> Function(int writable) work, {bool writing = false}) async {
+    final args = {'session': session, 'peer': id, 'writing': writing};
+    try {
+      final writable = await _ohos.invokeMethod<int>('connect', args).timeout(_connectTimeout + _gattTimeout);
+      if (writable == null || writable < 8 || session != _generation) throw StateError('connection lost');
+      return await work(min(writable, _frameMax));
+    } finally {
+      try {
+        await _ohos.invokeMethod<void>('disconnect', args).timeout(_connectTimeout);
+      } catch (error, stack) {
+        campusLog('[Nearby] action=disconnect errorType=${error.runtimeType}\n$stack');
+      }
+    }
+  }
+
+  Future<void> _sendOhos(String id, Uint8List payload, int session) => _centralLock.synchronized(() async {
+    if (session != _generation || !_seen.containsKey(id)) throw const NearbyRadioException(rejected: false, message: '对方不在附近');
+    try {
+      await _withOhosPeer(id, session, (writable) async {
+        final frames = nearbyFrames(payload, writable);
+        for (var i = 0; i < frames.length; i++) {
+          if (session != _generation) throw StateError('session ended');
+          try {
+            await _ohos.invokeMethod<void>('write', {'session': session, 'peer': id, 'bytes': frames[i]}).timeout(_frameTimeout);
+          } on PlatformException catch (error) {
+            if (i == frames.length - 1 && error.code == 'rejected') throw const NearbyRadioException(rejected: true, message: '对方没有收下');
+            rethrow;
+          }
+        }
+      }, writing: true);
+    } on NearbyRadioException {
+      rethrow;
+    } catch (error, stack) {
+      campusLog('[Nearby] action=send errorType=${error.runtimeType}\n$stack');
+      throw const NearbyRadioException(rejected: false, message: '没送到');
+    }
+  });
 
   // 权限：返回挡住的状态，都给了为空。
   Future<NearbyRadioState?> _authorize() async {
@@ -237,9 +363,10 @@ class BleNearbyRadio implements NearbyRadio {
 
   @override
   Future<void> stop() async {
-    _generation++;
     _presenceOf = null;
     _onPayload = null;
+    if (campusIsOhos) return _stopOhos(NearbyRadioState.off);
+    _generation++;
     await _end();
     _set(NearbyRadioState.off);
   }
@@ -262,6 +389,10 @@ class BleNearbyRadio implements NearbyRadio {
       campusLog('[Nearby] action=end errorType=${error.runtimeType}\n$stack');
     }
     _service = null;
+    _clearPeers();
+  }
+
+  void _clearPeers() {
     final hadPeers = _presence.isNotEmpty;
     _devices.clear();
     _seen.clear();
@@ -277,18 +408,32 @@ class BleNearbyRadio implements NearbyRadio {
   void _onDiscovered(DiscoveredEventArgs event) {
     final id = event.peripheral.uuid.toString();
     _devices[id] = event.peripheral;
+    _seenPeer(id);
+  }
+
+  void _seenPeer(String id) {
     _seen[id] = DateTime.now();
     final failed = _failedAt[id];
     if (_presence.containsKey(id) || _reading.contains(id) || (failed != null && DateTime.now().difference(failed) < _readRetry)) return;
     _reading.add(id);
     final generation = _generation;
-    unawaited(_readPresence(id, event.peripheral, generation));
+    unawaited(_readPresence(id, generation));
   }
 
-  Future<void> _readPresence(String id, Peripheral device, int generation) => _centralLock.synchronized(() async {
+  Future<void> _readPresence(String id, int generation) => _centralLock.synchronized(() async {
     try {
-      if (generation != _generation) return;
-      final value = await _connected(device, (inbox, presence) async => await _central!.readCharacteristic(device, presence).timeout(_gattTimeout));
+      if (generation != _generation || !_seen.containsKey(id)) return;
+      final Uint8List value;
+      if (campusIsOhos) {
+        value = await _withOhosPeer(id, generation, (_) async {
+          final marker = await _ohos.invokeMethod<Uint8List>('read', {'session': generation, 'peer': id}).timeout(_gattTimeout);
+          if (marker == null || marker.isEmpty || marker.length > _frameMax) throw const FormatException('出现标记不合法');
+          return marker;
+        });
+      } else {
+        final device = _devices[id]!;
+        value = await _connected(device, (inbox, presence) async => await _central!.readCharacteristic(device, presence).timeout(_gattTimeout));
+      }
       if (generation != _generation || !_seen.containsKey(id)) return;
       _presence[id] = value;
       _failedAt.remove(id);
@@ -296,10 +441,11 @@ class BleNearbyRadio implements NearbyRadio {
       campusLog('[Nearby] action=presence peer=${_tail(id)} bytes=${value.length}');
     } catch (error) {
       // 走开了、对方正忙或不是这一版：隔一会儿再试，不算错误。
+      if (generation != _generation || !_seen.containsKey(id)) return;
       _failedAt[id] = DateTime.now();
       campusLog('[Nearby] action=presence_retry peer=${_tail(id)} reason=${error.runtimeType}');
     } finally {
-      _reading.remove(id);
+      if (generation == _generation) _reading.remove(id);
     }
   });
 
@@ -325,6 +471,11 @@ class BleNearbyRadio implements NearbyRadio {
 
   void _expire() {
     final now = DateTime.now();
+    _incoming.removeWhere((id, last) {
+      if (now.difference(last) <= _assemblyTimeout) return false;
+      _assemblers.remove(id);
+      return true;
+    });
     final gone = [for (final entry in _seen.entries) if (now.difference(entry.value) > _peerExpiry) entry.key];
     if (gone.isEmpty) return;
     var changed = false;
@@ -342,10 +493,9 @@ class BleNearbyRadio implements NearbyRadio {
     _presence.clear();
     _failedAt.clear();
     _changes.add(null);
-    for (final entry in _devices.entries.toList()) {
-      if (_reading.contains(entry.key)) continue;
-      _reading.add(entry.key);
-      unawaited(_readPresence(entry.key, entry.value, _generation));
+    for (final id in _seen.keys.toList()) {
+      if (!_reading.add(id)) continue;
+      unawaited(_readPresence(id, _generation));
     }
   }
 
@@ -354,6 +504,7 @@ class BleNearbyRadio implements NearbyRadio {
   @override
   Future<void> send(String peerId, Uint8List payload) {
     if (payload.length > nearbyPayloadLimit) throw ArgumentError.value(payload.length, 'payload');
+    if (campusIsOhos) return _sendOhos(peerId, payload, _generation);
     final device = _devices[peerId];
     if (device == null || _state != NearbyRadioState.ready) throw const NearbyRadioException(rejected: false, message: '对方不在附近');
     return _centralLock.synchronized(() async {

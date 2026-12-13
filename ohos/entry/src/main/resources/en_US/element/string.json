@@ -22,7 +22,7 @@
     },
     {
       "name": "perm_bluetooth_reason",
-      "value": "Used in Toolbox to connect campus BLE devices such as shower controllers"
+      "value": "Find nearby friends, exchange cards and connect to campus shower controllers"
     },
     {
       "name": "widget_course_name",

@@ -37,13 +37,13 @@ export class SuperXdDiagnosticsPlugin implements FlutterPlugin, MethodCallHandle
   private static watcherInstalled: boolean = false;
   private static appContext: common.Context | null = null;
   private channel: MethodChannel | null = null;
+  private static jankChannel: MethodChannel | null = null;
 
   static installWatcher(context: common.Context): void {
     SuperXdDiagnosticsPlugin.appContext = context.getApplicationContext();
     if (SuperXdDiagnosticsPlugin.watcherInstalled) {
       return;
     }
-    SuperXdDiagnosticsPlugin.watcherInstalled = true;
     try {
       hiAppEvent.addWatcher({
         name: 'superxd_exit_watcher',
@@ -54,6 +54,8 @@ export class SuperXdDiagnosticsPlugin implements FlutterPlugin, MethodCallHandle
               hiAppEvent.event.APP_CRASH,
               hiAppEvent.event.APP_FREEZE,
               hiAppEvent.event.APP_KILLED,
+              hiAppEvent.event.MAIN_THREAD_JANK,
+              hiAppEvent.event.SCROLL_JANK,
             ],
           },
         ],
@@ -61,6 +63,7 @@ export class SuperXdDiagnosticsPlugin implements FlutterPlugin, MethodCallHandle
           SuperXdDiagnosticsPlugin.handleEventGroups(appEventGroups);
         },
       });
+      SuperXdDiagnosticsPlugin.watcherInstalled = true;
     } catch (err) {
       hilog.warn(0x0000, TAG, 'installWatcher failed code=%{public}d', nativeErrorCode(err));
     }
@@ -85,10 +88,20 @@ export class SuperXdDiagnosticsPlugin implements FlutterPlugin, MethodCallHandle
     if (ctx === null) {
       return;
     }
+    let main = 0;
+    let scroll = 0;
     const incoming: Array<ExitRecord> = [];
     let latestAbnormal = 0;
     for (let i = 0; i < groups.length; i++) {
       const group = groups[i];
+      if (group.name === hiAppEvent.event.MAIN_THREAD_JANK) {
+        main += group.appEventInfos.length;
+        continue;
+      }
+      if (group.name === hiAppEvent.event.SCROLL_JANK) {
+        scroll += group.appEventInfos.length;
+        continue;
+      }
       for (let j = 0; j < group.appEventInfos.length; j++) {
         const info = group.appEventInfos[j];
         const record = SuperXdDiagnosticsPlugin.toExitRecord(group.name, info);
@@ -98,6 +111,17 @@ export class SuperXdDiagnosticsPlugin implements FlutterPlugin, MethodCallHandle
             latestAbnormal = record.timestamp;
           }
         }
+      }
+    }
+    // 卡顿只按批次发送计数。原始线程、堆栈、请求、设备与页面参数均不转发。
+    if ((main > 0 || scroll > 0) && SuperXdDiagnosticsPlugin.jankChannel !== null) {
+      const counts = new Map<string, Object>();
+      counts.set('main', main);
+      counts.set('scroll', scroll);
+      try {
+        SuperXdDiagnosticsPlugin.jankChannel.invokeMethod('jank', counts);
+      } catch (error) {
+        hilog.warn(0x0000, TAG, 'jank signal failed code=%{public}d', nativeErrorCode(error));
       }
     }
     if (incoming.length === 0) {
@@ -125,10 +149,6 @@ export class SuperXdDiagnosticsPlugin implements FlutterPlugin, MethodCallHandle
     const rawTime = SuperXdDiagnosticsPlugin.readNumber(params, 'time', Date.now());
     const foreground = SuperXdDiagnosticsPlugin.readBool(params, 'foreground', true);
     const rawReason = SuperXdDiagnosticsPlugin.readString(params, 'reason', '');
-    const exceptionText = SuperXdDiagnosticsPlugin.readString(params, 'exception', '');
-    const threadsText = SuperXdDiagnosticsPlugin.readString(params, 'threads', '');
-    const detailText = SuperXdDiagnosticsPlugin.readString(params, 'last_exit_detail_info', '');
-
     let mappedReason = 'OTHER';
     if (eventName === hiAppEvent.event.APP_CRASH) {
       const crashType = SuperXdDiagnosticsPlugin.readString(params, 'crash_type', '');
@@ -155,16 +175,6 @@ export class SuperXdDiagnosticsPlugin implements FlutterPlugin, MethodCallHandle
       rssKb = SuperXdDiagnosticsPlugin.readNumber(memRec, 'rss', 0);
     }
 
-    const descParts: Array<string> = [];
-    if (rawReason.length > 0) {
-      descParts.push(rawReason);
-    }
-    if (exceptionText.length > 0) {
-      descParts.push(exceptionText.slice(0, 512));
-    } else if (detailText.length > 0) {
-      descParts.push(detailText.slice(0, 512));
-    }
-
     return {
       timestamp: rawTime,
       reason: mappedReason,
@@ -172,8 +182,8 @@ export class SuperXdDiagnosticsPlugin implements FlutterPlugin, MethodCallHandle
       importance: foreground ? 100 : 300,
       pssKb: pssKb,
       rssKb: rssKb,
-      description: descParts.join(' | ').slice(0, 1024),
-      trace: threadsText.slice(0, 8 * 1024),
+      description: '',
+      trace: '',
     };
   }
 
@@ -215,7 +225,13 @@ export class SuperXdDiagnosticsPlugin implements FlutterPlugin, MethodCallHandle
     const raw = store.getSync(KEY_RECORDS, '[]') as string;
     try {
       const parsed = JSON.parse(raw) as Array<ExitRecord>;
-      return Array.isArray(parsed) ? parsed : [];
+      if (!Array.isArray(parsed)) return [];
+      // 兼容旧记录，原始描述与线程信息不进入本机日志，也不随下次合并再次保存。
+      for (const item of parsed) {
+        item.description = '';
+        item.trace = '';
+      }
+      return parsed;
     } catch (_) {
       return [];
     }
@@ -249,11 +265,21 @@ export class SuperXdDiagnosticsPlugin implements FlutterPlugin, MethodCallHandle
   }
 
   onDetachedFromEngine(_binding: FlutterPluginBinding): void {
+    if (SuperXdDiagnosticsPlugin.jankChannel === this.channel) SuperXdDiagnosticsPlugin.jankChannel = null;
     this.channel?.setMethodCallHandler(null);
     this.channel = null;
   }
 
   onMethodCall(call: MethodCall, result: MethodResult): void {
+    if (call.method === 'watchJank') {
+      if (call.argument('enabled') === true) {
+        SuperXdDiagnosticsPlugin.jankChannel = this.channel;
+      } else if (SuperXdDiagnosticsPlugin.jankChannel === this.channel) {
+        SuperXdDiagnosticsPlugin.jankChannel = null;
+      }
+      result.success(null);
+      return;
+    }
     if (call.method !== 'exitReasons') {
       result.notImplemented();
       return;
