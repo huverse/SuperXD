@@ -112,5 +112,6 @@ void main() {
     expect(textOf('Maple Mono NF CN'), contains('SIL Open Font License'));
     expect(textOf('Noto Serif SC'), contains('SIL OPEN FONT LICENSE'));
     expect(textOf('SuperXD 第三方组件与改编来源'), contains('liquid_glass_widgets 1.25.2'));
+    expect(textOf('SuperXD 第三方组件与改编来源'), allOf(contains('@yidun/captcha'), contains('Microsoft Corporation')));
   });
 }
