@@ -59,6 +59,7 @@ jobs:
               'ohos/entry/src/main/resources/base/profile/shortcuts_config.json',
               'ohos/entry/src/main/resources/base/profile/insight_intent.json',
               'ohos/entry/src/main/resources/base/profile/backup_config.json',
+              'ohos/entry/src/main/resources/base/profile/network_config.json',
               'ohos/entry/src/main/resources/base/element/string.json',
               'ohos/entry/src/main/resources/zh_CN/element/string.json',
               'ohos/entry/src/main/resources/en_US/element/string.json',
