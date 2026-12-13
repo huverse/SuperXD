@@ -1,3 +1,4 @@
+import { SHARE_TYPE } from './SuperXdRequestsPlugin';
 import { nativeErrorCode } from './NativeError';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -32,6 +33,7 @@ function resolveUtd(payload: SharePayload): string {
   if (payload.kind === 'link') {
     return utd.UniformDataType.HYPERLINK;
   }
+  if (payload.kind === 'text' && /^SXD1[CFN]:/.test(payload.content)) return SHARE_TYPE;
   if (payload.kind === 'text') {
     return utd.UniformDataType.PLAIN_TEXT;
   }

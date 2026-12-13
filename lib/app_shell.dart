@@ -23,6 +23,7 @@ import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/festival.dart';
+import 'package:superxd/domain/nearby_radio.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/page/app_update_dialog.dart';
@@ -43,6 +44,9 @@ import 'package:superxd/page/sync_merge_page.dart';
 import 'package:superxd/page/text_size_range.dart';
 import 'package:superxd/playground/playground_store.dart';
 import 'package:superxd/router.dart';
+import 'package:superxd/social/invite_code.dart';
+import 'package:superxd/social/nearby_service.dart';
+import 'package:superxd/social/social_service.dart';
 import 'package:superxd/relay/relay_client.dart';
 import 'package:superxd/theme/campus_background.dart';
 import 'package:superxd/theme/campus_glass_probe.dart';
@@ -766,6 +770,120 @@ class _AccountAppState extends State<_AccountApp> {
   late final VoidCallback _unwatchRoutes;
   late final _display = widget.services.display ?? DisplaySettings.memory();
 
+  static const _requests = MethodChannel('superxd/ohos_requests');
+  bool _handlingRequest = false;
+  AppLifecycleListener? _requestsLifecycle;
+  int _requestEpoch = 0;
+
+  Future<void> _connectRequests(bool active) async {
+    if (!campusIsOhos) return;
+    _requestsLifecycle?.dispose();
+    _requestEpoch++;
+    if (active) {
+      _requestsLifecycle = AppLifecycleListener(onHide: () => _requestEpoch++);
+    }
+    _requests.setMethodCallHandler(active ? _handleRequest : null);
+    try {
+      await _requests.invokeMethod<void>(active ? 'ready' : 'detach').timeout(const Duration(seconds: 3));
+    } catch (error, stack) {
+      campusLog('[Requests] action=connect errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  Future<String?> _handleRequest(MethodCall call) async {
+    if (_handlingRequest || call.method != 'receive') return null;
+    final args = call.arguments;
+    if (args is! Map || args['value'] is! String || args['expires'] is! int) return null;
+    final value = args['value'] as String, expires = args['expires'] as int;
+    final epoch = _requestEpoch, generation = widget.session.generation;
+    final account = widget.services.appAccounts?.current;
+    final legal = widget.services.legal;
+    bool current() => mounted && epoch == _requestEpoch && generation == widget.session.generation && account == widget.services.appAccounts?.current &&
+        DateTime.now().millisecondsSinceEpoch < expires && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    if (value.length > 90 * 1024 || expires > DateTime.now().millisecondsSinceEpoch + 31000) return null;
+    _handlingRequest = true;
+    try {
+      while (mounted && epoch == _requestEpoch && DateTime.now().millisecondsSinceEpoch < expires &&
+          (_legalOpen || !(widget.splashGone?.value ?? true) || legal?.pending == true || _router.routerDelegate.navigatorKey.currentContext == null ||
+              WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed)) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      if (!current() || legal?.agreedRevision == null || legal?.seenRevision != legalRevision || _momentOpen || campusOverlayDepth.value > 0) return null;
+      final context = _router.routerDelegate.navigatorKey.currentContext;
+      if (context == null || !context.mounted) return null;
+      if (value == 'course') {
+        // [人工决策-2026-12-13 21:00:21] 小艺每次查询均须本人确认，取消、超时和换账号不交付。
+        if (!widget.session.loggedIn) return null;
+        final ok = await showCampusConfirm(context, title: '允许小艺查询下一节课？', message: '仅本次提供课名、时间和地点。', action: '允许本次');
+        if (!ok || !current()) return null;
+        final reply = await nextCourseAnswer(widget.session.gateway, signedIn: widget.session.loggedIn);
+        return current() ? reply : null;
+      }
+      final social = widget.services.social;
+      if (value.startsWith(SocialService.systemCardPrefix)) {
+        if (social == null || social.status != SocialStatus.ready) {
+          showCampusToast(context, '请先开启私信，再接收卡片');
+          return null;
+        }
+        var declined = false;
+        final added = await social.receiveSystemCard(value, (name, summary) async {
+          if (!current() || !context.mounted) return false;
+          final ok = await showCampusConfirm(context, title: '接收「$name」的卡片？', message: summary, action: '接收');
+          declined = !ok;
+          return ok && current();
+        });
+        if (!declined && current() && context.mounted) showCampusToast(context, added ? '已收到，请在消息中查看' : '卡片重复或已失效');
+        return null;
+      }
+      final local = value.startsWith(nearbyInvitePrefix);
+      final code = InviteCode.decode(value, prefix: local ? nearbyInvitePrefix : invitePrefix);
+      if (code == null) return null;
+      final nearby = widget.services.nearby;
+      final recipient = social?.deviceId;
+      if (!local && (recipient == null || social?.status != SocialStatus.ready)) {
+        showCampusToast(context, '请先开启私信，再添加好友');
+        return null;
+      }
+      if (code.expiresAt <= (local ? DateTime.now().millisecondsSinceEpoch : social!.serverNow)) {
+        showCampusToast(context, '好友码已过期');
+        return null;
+      }
+      final ok = await showCampusConfirm(context, title: local ? '添加面对面好友？' : '添加私信好友？', message: '请核对对方昵称「${code.nickname}」', action: '添加');
+      if (!ok || !current() || !context.mounted) return null;
+      if (code.expiresAt <= (local ? DateTime.now().millisecondsSinceEpoch : social!.serverNow)) return null;
+      if (local) {
+        if (nearby == null) return null;
+        await nearby.open();
+        if (!current() || !context.mounted) return null;
+        if (nearby.status != NearbyStatus.ready) {
+          showCampusToast(context, '请先在面对面页设置昵称');
+          return null;
+        }
+        nearby.acquire();
+        try {
+          if (nearby.radioState == NearbyRadioState.starting) {
+            await nearby.radio.changes.firstWhere((_) => nearby.radioState != NearbyRadioState.starting).timeout(const Duration(seconds: 15));
+          }
+          if (current()) await nearby.redeem(code);
+        } finally {
+          nearby.release();
+        }
+      } else if (recipient == social?.deviceId) {
+        await social!.redeem(code);
+      } else {
+        return null;
+      }
+      if (current() && context.mounted) showCampusToast(context, '已添加好友');
+    } catch (error, stack) {
+      campusLog('[Requests] action=receive errorType=${error.runtimeType}\n$stack');
+      final context = mounted ? _router.routerDelegate.navigatorKey.currentContext : null;
+      if (value != 'course' && current() && context != null && context.mounted) showCampusToast(context, '分享未完成，请核对好友和有效期');
+    } finally {
+      _handlingRequest = false;
+    }
+    return null;
+  }
+
   // 协议与政策的更新提示开着时，更新弹窗先等它关掉再弹，不叠两层。
   bool _legalOpen = false;
   late final StreamSubscription<CampusGlassTier> _glassBroken;
@@ -773,6 +891,7 @@ class _AccountAppState extends State<_AccountApp> {
   @override
   void initState() {
     super.initState();
+    unawaited(_connectRequests(true));
     widget.onNavigator?.call(() => _router.routerDelegate.navigatorKey.currentContext);
     widget.services.updates?.addListener(_promptUpdate);
     widget.services.legal?.addListener(_onLegal);
@@ -810,7 +929,7 @@ class _AccountAppState extends State<_AccountApp> {
 
   bool get _momentIdle {
     final legal = widget.services.legal, lifecycle = WidgetsBinding.instance.lifecycleState;
-    return mounted && !_legalOpen && !_momentOpen && campusOverlayDepth.value == 0 && (widget.splashGone?.value ?? true) &&
+    return mounted && !_handlingRequest && !_legalOpen && !_momentOpen && campusOverlayDepth.value == 0 && (widget.splashGone?.value ?? true) &&
         (legal == null || legal.agreedRevision != null && !legal.pending) &&
         (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
         _homes.contains(_router.routerDelegate.currentConfiguration.uri.path) && !(_router.routerDelegate.navigatorKey.currentState?.canPop() ?? true);
@@ -940,6 +1059,7 @@ class _AccountAppState extends State<_AccountApp> {
 
   @override
   void dispose() {
+    unawaited(_connectRequests(false));
     widget.services.updates?.removeListener(_promptUpdate);
     widget.services.legal?.removeListener(_onLegal);
     widget.shortcuts?.pending.removeListener(_onShortcut);

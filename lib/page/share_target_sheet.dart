@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/page/social_dialogs.dart';
 import 'package:superxd/social/social_service.dart';
@@ -9,6 +12,7 @@ import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 
@@ -77,7 +81,77 @@ class _ShareSheetState extends State<_ShareSheet> {
   bool _sending = false;
   bool get _started => _results.isNotEmpty;
 
+  String? _armed;
+  String? _owner;
+
+  @override
+  void initState() {
+    super.initState();
+    if (campusIsOhos) widget.social.addListener(_checkOwner);
+  }
+
+  void _checkOwner() {
+    if (_armed != null && (_owner != widget.social.deviceId || widget.social.status != SocialStatus.ready ||
+        !widget.social.friends.any((f) => f.deviceId == _armed && !f.removed))) {
+      setState(_clearSystemCard);
+    }
+  }
+
+  Timer? _expiry;
+  bool _preparing = false;
+
+  void _clearSystemCard() {
+    _expiry?.cancel();
+    if (_armed != null) unawaited(CampusOhosShare.clearKnock());
+    _armed = null;
+    _owner = null;
+  }
+
+  @override
+  void dispose() {
+    if (campusIsOhos) widget.social.removeListener(_checkOwner);
+    _clearSystemCard();
+    super.dispose();
+  }
+
+  // [人工决策-2026-12-13 21:02:25] 保留原发送方式，单选一位好友时另可分享加密卡片。
+  Future<void> _systemCard() async {
+    if (_preparing || _selected.length != 1) return;
+    final id = _selected.single;
+    final sender = widget.social.deviceId;
+    final friend = _friends.singleWhere((friend) => friend.deviceId == id);
+    if (!await showCampusConfirm(context, title: '系统分享加密卡片', message: '仅「${friend.displayName}」可解密，五分钟内有效。', action: '准备分享')) return;
+    if (!mounted || sender != widget.social.deviceId) return;
+    setState(() { _preparing = true; });
+    try {
+      final text = await widget.social.exportSystemCard(id, widget.card);
+      if (!mounted || sender != widget.social.deviceId || !_selected.contains(id)) return;
+      const title = 'SuperXD 加密卡片';
+      final expires = DateTime.now().add(const Duration(minutes: 5)).millisecondsSinceEpoch;
+      _armed = id;
+      _owner = sender;
+      _expiry = Timer(const Duration(minutes: 5), () {
+        if (mounted) setState(_clearSystemCard);
+      });
+      final ready = await CampusOhosShare.setKnockText(title: title, text: text, expiresAt: expires);
+      if (!mounted || _armed != id || sender != widget.social.deviceId) return;
+      if (ready) {
+        setState(() {});
+      } else {
+        _clearSystemCard();
+        if (!await CampusOhosShare.shareText(title: title, text: text) && mounted) showCampusToast(context, '系统分享未完成');
+      }
+    } catch (error, stack) {
+      _clearSystemCard();
+      campusLog('[ShareSheet] action=system_card errorType=${error.runtimeType}\n$stack');
+      if (mounted) showCampusToast(context, error is ShareCardException ? '卡片过大，请使用原发送方式' : '暂时无法分享');
+    } finally {
+      if (mounted) setState(() { _preparing = false; });
+    }
+  }
+
   Future<void> _send(Iterable<String> friendIds) async {
+    _clearSystemCard();
     setState(() {
       _sending = true;
       for (final id in friendIds) {
@@ -111,7 +185,10 @@ class _ShareSheetState extends State<_ShareSheet> {
           controlAffinity: ListTileControlAffinity.leading,
           title: Text(friend.displayName),
           value: _selected.contains(friend.deviceId),
-          onChanged: (value) => setState(() => value == true ? _selected.add(friend.deviceId) : _selected.remove(friend.deviceId)),
+          onChanged: _preparing ? null : (value) => setState(() {
+            _clearSystemCard();
+            value == true ? _selected.add(friend.deviceId) : _selected.remove(friend.deviceId);
+          }),
         ),
       );
     }
@@ -197,13 +274,22 @@ class _ShareSheetState extends State<_ShareSheet> {
               ),
             ],
           )),
+          if (campusIsOhos && !_started && _selected.length == 1)
+            Padding(
+              padding: const EdgeInsets.only(right: 12, top: 8),
+              child: OutlinedButton.icon(
+                onPressed: _preparing ? null : _armed == null ? _systemCard : () => setState(_clearSystemCard),
+                icon: CampusIcon(_armed == null ? CampusIcons.share : CampusIcons.close),
+                label: Text(_preparing ? '正在加密…' : _armed == null ? '系统分享加密卡片' : '取消碰一碰与隔空传送'),
+              ),
+            ),
           const SizedBox(height: 12),
           Padding(
             padding: const EdgeInsets.only(right: 12),
             child: !_started
                 ? FilledButton.icon(
                     style: campusProminent,
-                    onPressed: _selected.isEmpty ? null : () => _send(_friends.map((friend) => friend.deviceId).where(_selected.contains).toList()),
+                    onPressed: _preparing || _selected.isEmpty ? null : () => _send(_friends.map((friend) => friend.deviceId).where(_selected.contains).toList()),
                     icon: const CampusIcon(CampusIcons.send),
                     label: Text(_selected.isEmpty ? '发送' : '发送给 ${_selected.length} 位好友'),
                   )

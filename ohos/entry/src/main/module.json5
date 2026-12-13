@@ -49,6 +49,18 @@
             "actions": [
               "action.system.home"
             ]
+          },
+          {
+            "actions": [
+              "ohos.want.action.sendData"
+            ],
+            "uris": [
+              {
+                "scheme": "file",
+                "utd": "com.superxd.superxd.exchange",
+                "maxFileSupported": 1
+              }
+            ]
           }
         ],
         "metadata": [

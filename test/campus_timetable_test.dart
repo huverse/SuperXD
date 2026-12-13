@@ -34,6 +34,16 @@ class _Gateway extends FixtureCampusGateway {
 }
 
 void main() {
+  test('下一节课只读本机，排除已开始的课及教师和账号', () async {
+    final gateway = _Gateway();
+    final start = DateTime.utc(2026, 9, 8);
+    expect(await nextCourseAnswer(gateway, signedIn: false, now: start), isNull);
+    expect(await nextCourseAnswer(gateway, signedIn: true, now: start.subtract(const Duration(days: 1))), '高等数学，9月8日 08:00');
+    expect(await nextCourseAnswer(gateway, signedIn: true, now: start), '未来七天没有待上课程');
+    gateway.bells = [];
+    expect(await nextCourseAnswer(gateway, signedIn: true, now: start), isNull);
+  });
+
   test('本应用课表今天的课：按校园日只展开今天，用不了时给原因', () async {
     final gateway = _Gateway();
     // 2026-09-08 周二 07:00（校园时间），当天的课还没开始。

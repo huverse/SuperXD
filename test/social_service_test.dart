@@ -138,6 +138,35 @@ void main() {
     expect(relay.mailbox, isEmpty);
   });
 
+  test('鸿蒙系统分享只给指定好友，验签确认后入库，拒绝、篡改和重复收件不写入', () async {
+    final relay = FakeRelay();
+    final (alice, bob) = await friendsPair(relay);
+    final text = await bob.exportSystemCard(alice.deviceId!, sampleSchedule());
+    expect(text, startsWith('SXD1C:'));
+    expect(relay.mailbox, isEmpty);
+    expect(await alice.receiveSystemCard(text, (_, _) async => false), isFalse);
+    expect(alice.unread, 0);
+    var asks = 0;
+    Future<bool> confirm(String nickname, String summary) async {
+      asks++;
+      expect(nickname, bob.profile!.nickname);
+      expect(summary, contains('课表'));
+      return true;
+    }
+    await expectLater(bob.receiveSystemCard(text, confirm), throwsA(isA<Exception>()));
+    await expectLater(alice.receiveSystemCard(text.substring(0, text.length - 4), confirm), throwsA(isA<Exception>()));
+    expect(asks, 0);
+    expect(await alice.receiveSystemCard(text, confirm), isTrue);
+    expect(await alice.receiveSystemCard(text, confirm), isFalse);
+    expect(asks, 1);
+    expect(alice.unread, 1);
+    final next = await bob.exportSystemCard(alice.deviceId!, sampleSchedule());
+    expect(await alice.receiveSystemCard(next, (_, _) async {
+      await alice.switchAccount(null);
+      return true;
+    }), isFalse);
+  });
+
   test('发送课表：发送方原地显示已发送，接收方收到、未读加一、预览更新，读后清零', () async {
     final relay = FakeRelay();
     final (alice, bob) = await friendsPair(relay);

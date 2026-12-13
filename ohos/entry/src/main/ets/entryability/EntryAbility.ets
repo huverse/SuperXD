@@ -1,3 +1,5 @@
+import { SuperXdDownloadPlugin } from '../plugins/SuperXdDownloadPlugin';
+import { SuperXdRequestsPlugin } from '../plugins/SuperXdRequestsPlugin';
 import { AbilityConstant, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { WindowOrientation } from '../plugins/WindowOrientation';
@@ -41,12 +43,14 @@ export default class EntryAbility extends FlutterAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     SuperXdHostState.getInstance().setAbilityContext(this.context);
     SuperXdDiagnosticsPlugin.installWatcher(this.context);
+    SuperXdRequestsPlugin.incoming(want);
     SuperXdShortcutsPlugin.handleIncomingWant(want, false);
     super.onCreate(want, launchParam);
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     super.onNewWant(want, launchParam);
+    SuperXdRequestsPlugin.incoming(want);
     SuperXdShortcutsPlugin.handleIncomingWant(want, true);
   }
 
@@ -68,6 +72,8 @@ export default class EntryAbility extends FlutterAbility {
       plugins.add(new SuperXdTabBarPlugin(flutterEngine));
       plugins.add(new SuperXdScanKitPlugin());
       plugins.add(new SuperXdSharePlugin());
+      plugins.add(new SuperXdRequestsPlugin());
+      plugins.add(new SuperXdDownloadPlugin());
       plugins.add(new SuperXdCalendarExportPlugin());
       plugins.add(new SuperXdLocationPlugin());
       plugins.add(new SuperXdChaoxingDevicePlugin());

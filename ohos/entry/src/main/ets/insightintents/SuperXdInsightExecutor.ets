@@ -1,3 +1,4 @@
+import { SuperXdRequestsPlugin } from '../plugins/SuperXdRequestsPlugin';
 import { insightIntent, InsightIntentExecutor } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -18,6 +19,12 @@ export default class SuperXdInsightExecutor extends InsightIntentExecutor {
   ): Promise<insightIntent.ExecuteResult> {
     hilog.info(0x0000, TAG, 'execute intent');
     switch (intentName) {
+      case 'QueryNextCourse': {
+        const answer = await SuperXdRequestsPlugin.queryCourse();
+        if (!answer) return { code: 1 };
+        const data: Record<string, Object> = { 'answer': answer };
+        return { code: 0, result: data };
+      }
       case 'OpenParcelIdentity':
         SuperXdShortcutsPlugin.dispatchShortcut('express.identity', true);
         break;
