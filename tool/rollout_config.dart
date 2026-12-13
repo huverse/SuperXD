@@ -25,7 +25,25 @@ const rolloutFileMaxBytes = 64 * 1024;
 
 String defaultRolloutSource() => '${Platform.environment['HOME']}/.local/share/superxd-rollout/rollout.json';
 
-Future<RolloutConfig> readRolloutConfig(File file) async => decodeRolloutConfig(jsonDecode(await file.readAsString()));
+// alpha.52 及更早版本先解析整份配置，再匹配规则。即使 minVersion 很高，陌生平台名也会让所有开关失效。
+// 只有线上最低可用版本已经支持新平台后，才可扩大签发范围。仓库内尚未发布的版本号不能用作依据。
+void _checkPublishedPlatforms(RolloutConfig config) {
+  const compatible = {'android', 'ios'};
+  for (final rule in config.rules.values) {
+    for (final platform in rule.platforms) {
+      if (!rolloutPlatforms.contains(platform)) throw FormatException('开关 ${rule.id} 的平台 $platform 未登记');
+      if (!compatible.contains(platform)) {
+        throw FormatException('开关 ${rule.id} 不能签发平台 $platform，仍受支持的旧版会拒收整份灰度配置');
+      }
+    }
+  }
+}
+
+Future<RolloutConfig> readRolloutConfig(File file) async {
+  final config = decodeRolloutConfig(jsonDecode(await file.readAsString()));
+  _checkPublishedPlatforms(config);
+  return config;
+}
 
 String _bounded(Map<String, Object?> json) {
   final text = jsonEncode(json);
@@ -43,6 +61,7 @@ Future<String> encodeRolloutFile(RolloutConfig config, List<SigningKey> signers)
 
 // 第 2 版（/v1/app/flags）：只有签名信封，载荷是整份配置。
 Future<String> encodeFlagsFile(RolloutConfig config, List<SigningKey> signers) async {
+  _checkPublishedPlatforms(config);
   final envelope = await sealSignedEnvelope(utf8.encode(jsonEncode({'version': 2, ...encodeRolloutConfig(config)})), SignedContent.rollout, signers);
   return _bounded({'version': 2, 'envelope': envelope});
 }
