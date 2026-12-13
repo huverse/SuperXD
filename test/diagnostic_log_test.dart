@@ -4,12 +4,14 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
+import 'package:flutter/services.dart' show MethodCall, MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as path;
 
 import 'package:superxd/app_diagnostics.dart';
 import 'package:superxd/device/diagnostic_device.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/diagnostic_upload.dart';
 import 'package:superxd/local/developer_settings.dart';
 import 'package:superxd/local/diagnostic_log.dart';
@@ -28,6 +30,41 @@ void main() {
   );
   File log(String name) => File(path.join(temp.path, 'logs', name));
   List<String> names() => log('x').parent.listSync().map((entity) => path.basename(entity.path)).toList()..sort();
+
+  testWidgets('鸿蒙开发者诊断只记主线程与滚动计数，关掉后迟到的消息不再写入', (tester) async {
+    final previous = campusLog, diagnostics = campusDiagnostics, os = debugCampusOsOverride;
+    const channel = MethodChannel('superxd/diagnostics');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final toggles = <bool>[], lines = <String>[];
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      debugCampusOsOverride = os;
+      campusLog = previous;
+      campusDiagnostics = diagnostics;
+    });
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'watchJank');
+      toggles.add((call.arguments as Map)['enabled'] as bool);
+      return null;
+    });
+    debugCampusOsOverride = CampusOs.ohos;
+    campusLog = lines.add;
+    campusDiagnostics = true;
+    await watchOhosJank(true);
+    Future<void> emit(int count) async {
+      final event = MethodCall('jank', {'main': count, 'scroll': 3, 'detail': 'fixture-private'});
+      await messenger.handlePlatformMessage(channel.name, channel.codec.encodeMethodCall(event), (_) {});
+    }
+    await emit(2);
+    await emit(-1);
+    campusDiagnostics = false;
+    await emit(9);
+    await watchOhosJank(false);
+    debugCampusOsOverride = CampusOs.android;
+    await watchOhosJank(true);
+    expect(toggles, [true, false]);
+    expect(lines, ['[Frame] action=ohos_jank main=2 scroll=3']);
+  });
 
   test('平时只记错误（带 errorType 或堆栈），开发者模式记全部；控制台照旧，落盘前掩去链接与手机号', () async {
     final logs = await open();

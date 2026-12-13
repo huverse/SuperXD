@@ -147,3 +147,7 @@ python3 -B tool/ohos/device_walk.py terms cipher --rounds 2 --output /tmp/superx
 按华为[HTTP 数据请求说明](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/http-request/)，从 API 18 起可以在 network_config.json 设置应用和域名级明文策略。当前清单默认关闭明文，只放行内置教务主机及影院本机代理 127.0.0.1，均不含子域。正式包中转使用 HTTPS。没有为整个组件放宽权限。API 17 和不同组件的支持范围有差异，Dart 自建套接字也不依赖这份配置。
 
 检查 Release 包里的实际配置后，仍需用真机确认原生播放器能通过本机代理播放、拖动、恢复，外部明文请求被拒。不能据此推断所有组件都执行同一策略。
+
+## 本机诊断
+
+开发者模式开启时，系统上报的主线程与滚动卡顿按批次计数，沿用本机诊断日志的保留策略。卡顿不进入异常退出与健康回报统计。系统冻结仍沿用既有 ANR 分类。退出记录最多十条，原始异常、线程和系统描述不写入新记录，历史记录读出时也过滤这些字段。系统事件的实际到达时间和频率需在对应机型验证。
