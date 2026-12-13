@@ -7,6 +7,7 @@ import 'package:timezone/timezone.dart' as tz;
 
 import 'package:superxd/device/campus_notifications.dart';
 import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/course_reminder.dart';
 
@@ -49,13 +50,15 @@ class NotificationReminders implements CourseReminderPort {
       Map<String, Object?>? live;
       try {
         live = await _live.invokeMapMethod<String, Object?>('capability');
-      } catch (_) {
+      } catch (error, stack) {
+        campusLog('[Reminder] action=live_capability errorType=${error.runtimeType}\n$stack');
       }
       return ReminderCapability(
         notifications: raw?['notifications'] == true,
         exact: raw?['exact'] != false,
-        live: live?['live'] == true || raw?['live'] == true,
-        liveAllowed: live?['allowed'] == true || raw?['liveAllowed'] == true,
+        live: live?['live'] == true,
+        liveAllowed: live?['allowed'] == true,
+        liveUnentitled: live?['supported'] == true && live?['entitled'] == false,
         limit: raw?['limit'] is int ? raw!['limit']! as int : 28,
       );
     }

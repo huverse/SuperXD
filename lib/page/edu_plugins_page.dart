@@ -2,12 +2,15 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'package:superxd/application/edu_plugins.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/ohos_selector_copy.dart';
 import 'package:superxd/domain/edu_plugin.dart';
 import 'package:superxd/domain/school_profile.dart';
 import 'package:superxd/theme/campus_field_table.dart';
@@ -57,22 +60,31 @@ typedef PluginFilePicker = Future<PickedPluginFile?> Function();
 
 // .sxdedu 是自己的扩展名，系统认不出类型，按类型过滤反而选不到；不过滤，是不是插件包由编排读包时核对。
 // 安卓的 file_selector 把选中的文件复制进本应用缓存（扩展名按类型改，.sxdedu 会变成 .bin），iOS 复制进临时目录：
-// 两端的副本都是我们的，用完就删，不然每选一次缓存里多一份；别的平台给的是用户的原文件，不删。
+// 鸿蒙选中的文件也会在临时目录留下副本。三端的副本都是我们的，用完就删，不然每选一次缓存里多一份；别的平台给的是用户的原文件，不删。
 Future<PickedPluginFile?> pickPluginFile() async {
   final file = await openFile();
   if (file == null) return null;
   Future<void> discard() async {
-    if (!Platform.isAndroid && !Platform.isIOS) return;
+    if (campusIsOhos) {
+      if (file.path.isNotEmpty) await discardOhosSelectorCopy(file.path, await getTemporaryDirectory());
+      return;
+    }
+    if (!campusIsAndroid && !campusIsIos) return;
     try {
       final copy = File(file.path);
       await copy.delete();
       // 安卓每份副本单放一个缓存目录：删完文件把这个空目录也删掉（不递归，非空就不动）。
-      if (Platform.isAndroid) await copy.parent.delete();
+      if (campusIsAndroid) await copy.parent.delete();
     } catch (error, stack) {
       campusLog('[EduPlugins] action=discard errorType=${error.runtimeType}\n$stack');
     }
   }
-  return (name: file.name, length: await file.length(), read: file.readAsBytes, discard: discard);
+  try {
+    return (name: file.name, length: await file.length(), read: file.readAsBytes, discard: discard);
+  } catch (_) {
+    await discard();
+    rethrow;
+  }
 }
 
 TextStyle _secondary(BuildContext context) => TextStyle(fontSize: CampusFontSize.secondary, color: CampusPalette.of(context).onSurfaceVariant);

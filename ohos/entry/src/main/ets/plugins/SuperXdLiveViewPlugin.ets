@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { workScheduler } from '@kit.BackgroundTasksKit';
@@ -26,6 +27,9 @@ export const LIVE_VIEW_WORK_ID = 610101;
 const MAX_TIMER_DELAY_MS = 24 * 60 * 60 * 1000;
 const TRANSITION_CUSHION_MS = 250;
 const MIN_WORK_EARLIEST_MS = 5000;
+// [人工决策-2026-12-13 16:09:22] 目前不申请实况窗权益。设备有能力不代表签名获准，
+// SDK 的 isLiveViewEnabled 只返回应用开关，不可据此推断已获场景权益。
+const COURSE_LIVE_ENTITLED: boolean = false;
 const ERR_LIVE_VIEW_DISABLED = 1003500004;
 const ERR_LIVE_VIEW_NO_RIGHT = 1003500005;
 const ERR_LIVE_VIEW_ALREADY_EXISTS = 1003500006;
@@ -148,21 +152,24 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
 
   private async checkCapability(result: MethodResult): Promise<void> {
     const cap = new Map<string, Object>();
-    if (!canIUse('SystemCapability.LiveView.LiveViewService')) {
-      cap.set('live', false);
+    const supported = canIUse('SystemCapability.LiveView.LiveViewService');
+    cap.set('supported', supported);
+    cap.set('entitled', COURSE_LIVE_ENTITLED);
+    cap.set('live', supported && COURSE_LIVE_ENTITLED);
+    if (!supported || !COURSE_LIVE_ENTITLED) {
       cap.set('allowed', false);
       result.success(cap);
       return;
     }
     try {
       const enabled = await liveViewManager.isLiveViewEnabled();
-      cap.set('live', enabled);
       cap.set('allowed', enabled);
       result.success(cap);
     } catch (err) {
       const e = err as BusinessError;
       hilog.info(0x0000, TAG, 'isLiveViewEnabled unavailable code=%{public}d', e.code ?? -1);
       cap.set('live', false);
+      cap.set('unavailable', true);
       cap.set('allowed', false);
       result.success(cap);
     }
@@ -205,7 +212,7 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
       return;
     }
     this.reconcileNow().catch((err: Error) => {
-      hilog.debug(0x0000, TAG, 'reconcileNow skipped: %{public}s', err?.message ?? String(err));
+      hilog.debug(0x0000, TAG, 'reconcileNow skipped code=%{public}d', nativeErrorCode(err));
     });
   }
 
@@ -366,7 +373,7 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
   }
 
   private static async performReconcile(ctx: common.Context): Promise<ReconcileOutcome> {
-    if (!canIUse('SystemCapability.LiveView.LiveViewService')) {
+    if (!COURSE_LIVE_ENTITLED || !canIUse('SystemCapability.LiveView.LiveViewService')) {
       SuperXdLiveViewPlugin.syncBackgroundWakeup(null);
       return { nextBoundaryMs: null };
     }
@@ -479,7 +486,7 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
       const e = err as BusinessError;
       const code = e.code ?? -1;
       // 1003500005 = LiveView right not enabled in AGC profile; degrade silently.
-      hilog.info(0x0000, TAG, 'liveView sync skipped code=%{public}d msg=%{public}s', code, e.message ?? '');
+      hilog.info(0x0000, TAG, 'liveView sync skipped code=%{public}d', code);
       if (
         code === ERR_LIVE_VIEW_DISABLED ||
         code === ERR_LIVE_VIEW_NO_RIGHT ||
@@ -568,7 +575,7 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
     try {
       return preferences.getPreferencesSync(ctx, { name: PREFS_NAME });
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'preferences init failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'preferences init failed code=%{public}d', nativeErrorCode(err));
       return null;
     }
   }

@@ -304,7 +304,7 @@ RelayWiring? relayWiring({required bool Function(NetworkService service) allows}
 // [人工决策-2026-10-26 22:08:25] iOS 不能在应用里安装（用户选定「检查新版后去下载页」）：按 arm64 取同一份清单，只看版本与更新说明、不要安装包，
 // 弹窗里给「去发布页下载」，由用户下载未签名包后自己重新签名安装。
 Future<AppUpdates?> appUpdates(Directory support, RelayWiring? relay, Rollouts rollouts) async {
-  final base = relay?.base, channel = appFlavor, abi = campusSupportsInAppPackageInstall ? appAbiName(Abi.current()) : 'arm64-v8a';
+  final base = relay?.base, channel = campusReleaseChannel(appFlavor), abi = campusSupportsInAppPackageInstall ? appAbiName(Abi.current()) : 'arm64-v8a';
   if (base == null || channel == null || abi == null) return null;
   final installed = int.tryParse((await PackageInfo.fromPlatform()).buildNumber);
   if (installed == null) return null;

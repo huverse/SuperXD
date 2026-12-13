@@ -115,6 +115,10 @@ class _ReminderDialogState extends State<_ReminderDialog> {
                         ),
                     ]),
                     // 系统有实时更新（Android 16 起）才给开关；OPPO 上显示为流体云。iOS 是锁屏与灵动岛的实时活动，打开应用时才出现、课前通知照发。
+                    if (status.capability.liveUnentitled) ...[
+                      const SizedBox(height: 8),
+                      Text('当前版本未开通实况窗，课前使用普通通知。', style: note),
+                    ],
                     if (status.capability.live) ...[
                       const SizedBox(height: 8),
                       CampusSwitchTile(

@@ -10,7 +10,7 @@
 - panache_store.dart：本机工作台状态 `PanacheWorkspaceState`（草稿、当前参数与最多 20 组命名预设）：`FilePanacheStore` 原子写入 `toolbox/panache_state.json`，坏文件当空状态；测试用 `MemoryPanacheStore`。
 - panache_client.dart：Panache HTTP 客户端 `PanacheClient`：全部请求一律经共用内核 `domain/campus_http.dart`（`CampusHttp('panache')`）发出，带 `Authorization: Bearer` 与 `Origin` 头、显式超时与响应上限、取消中断与开发者请求日志（任务号脱敏为 `:id`，不记令牌与正文）；捕获 `TlsException` / `IOException` 等底层异常并对服务端错误文案剥离网址与 IP 后再交给界面；支持健康与版本检查、字体列表、文档提取（`/api/textfileprocess`）、纸张横线识别（`/api/imagefileprocess`）、提交生成与轮询取消（`/api/generate_handwriting` 及 `/task/{id}`）和结果解码（单页 PNG / 多页 JSON base64 / PDF / ZIP）。
 - panache_service.dart：百宝箱服务实现 `PanacheService`（`serviceId = 'lab.panache'`、`consentVersion = 'panache-1'`）：组合 `PanacheVault`、`PanacheStore`、`PanacheClient` 与 `ChannelFilePublisher`；负责默认/自定义服务解析与验证保存（不向界面暴露内置默认服务地址）、渲染前按 `autoFormat` 预处理正文、预览与成品生成、经缓存目录与原生一次性导出 `publishExternal` 落盘 PNG / PDF / ZIP（用完即删临时文件）并支持打开；`clearData` 清除自定义令牌与本机草稿/预设，框架同步撤回同意记录，已导出文件保留。
-- panache_page.dart：原生工作台页 `PanachePage`：冷热路径首帧均挂载稳定表单骨架（正文与公式输入、`.txt`/`.md` 本机直读与 `.docx`/`.pdf`/`.rtf` 服务端提取、纸张模板与拍纸横线识别、预览范围分段、生成/导出/取消与预览结果卡），首次发请求前征得同意，草稿与参数节流落盘。
+- panache_page.dart：导入文档与字体先核对大小，鸿蒙读完清理选择器副本。原生工作台页 `PanachePage`：冷热路径首帧均挂载稳定表单骨架（正文与公式输入、`.txt`/`.md` 本机直读与 `.docx`/`.pdf`/`.rtf` 服务端提取、纸张模板与拍纸横线识别、预览范围分段、生成/导出/取消与预览结果卡），首次发请求前征得同意，草稿与参数节流落盘。
 - panache_sheets.dart：底部弹层集合：首次使用授权说明 `showPanacheConsentSheet`、服务设置与校验保存 `showPanacheServerSheet`（内置默认服务只写「当前：内置默认服务」，绝不展示默认服务器地址或 IP）、排版参数与命名预设管理 `showPanacheStyleSheet`（滚动区 `ListTile` 均自带透明 `Material` 防溢出）。
 - panache_preview_page.dart：全屏缩放预览页 `PanachePreviewPage`（经 `CampusPageRoute` 推入）：`InteractiveViewer` 双指放大查看手写细节、多页翻页与直接导出 PNG / PDF / ZIP。
 
