@@ -2,6 +2,10 @@
 {
   "apiType": 'stageMode',
   "buildOption": {
+    // 鸿蒙扫码走系统 Scan Kit，安卓和 iOS 的识别模型不参与打包。
+    "resOptions": {
+      "ignoreResourcePattern": ["**/.DS_Store", "detect.tflite", "sr.tflite"]
+    }
   },
   "targets": [
     {

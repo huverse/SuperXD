@@ -5,7 +5,7 @@ import tempfile
 import unittest
 import zipfile
 
-from check_hap import check_hap, ROOT
+from check_hap import check_hap, ROOT, RELEASE_LIMIT
 
 
 class OhosPrivacyTest(unittest.TestCase):
@@ -23,6 +23,23 @@ class OhosPrivacyTest(unittest.TestCase):
                     check_hap(path, school)
                 self.assertNotIn('192.0', str(caught.exception))
                 self.assertNotIn('2001:', str(caught.exception))
+
+    def test_budget_before_unzip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'oversized.hap'
+            with path.open('wb') as stream:
+                stream.truncate(RELEASE_LIMIT + 1)
+            with self.assertRaisesRegex(ValueError, '超过'):
+                check_hap(path, None)
+
+    def test_unused_native_models_are_not_packaged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'entry.hap'
+            for name in ['detect', 'sr']:
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr(f'resources/rawfile/flutter_assets/assets/qr_models/{name}.tflite', b'model')
+                with self.assertRaisesRegex(ValueError, '扫码模型'):
+                    check_hap(path, None)
 
     def test_native_logs_do_not_dump_objects_or_paths(self):
         sources = (ROOT / 'ohos/entry/src/main/ets').rglob('*.ets')
