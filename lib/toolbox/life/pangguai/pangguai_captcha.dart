@@ -10,7 +10,7 @@ abstract interface class PangguaiCaptcha {
 }
 
 // 易盾的原生 SDK 经通道 superxd/pangguai_captcha（安卓 PangguaiCaptcha.kt 用 io.github.yidun:captcha，iOS PangguaiCaptcha.swift 用 NTESVerifyCode；
-// 用户 11-27 选了接原生 SDK，人工决策见 pangguai_service.dart 文件头）。两边都关掉 SDK 的上报（disableReport），不装它的崩溃收集。
+// 鸿蒙 SuperXdCaptchaPlugin.ets 用 @yidun/captcha，关闭原生统计与调试。安卓和 iOS 设置 disableReport。人工决策见 pangguai_service.dart。
 class ChannelPangguaiCaptcha implements PangguaiCaptcha {
   static const _channel = MethodChannel('superxd/pangguai_captcha');
 
