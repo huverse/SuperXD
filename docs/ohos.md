@@ -19,6 +19,27 @@
 
 系统文件选择器会为教务插件、手写文档和自定义字体创建临时副本。只删除本次选中的缓存副本和空目录。导出文件放到系统下载目录，使用「文件管理」查找。
 
+### 分发准备
+
+按华为的[测试方式对照](https://developer.huawei.com/consumer/cn/doc/app/agc-help-invite-test-overview-0000002287701773?docScope=all)和[指定设备发布说明](https://developer.huawei.com/consumer/cn/doc/App/agc-help-internal-test-overview-0000002253054942/)，三种方案都使用在开发者中心登记的应用标识与匹配的发布证书。以下上限适用于中国大陆，提交前以控制台为准。
+
+| 方式 | 参与范围 | 签名和审核 |
+|---|---|---|
+| 指定设备发布（当前准备） | 已登记的设备，最多 100 台 | 使用指定设备发布 Profile，绑定选定设备，无需商店测试审核 |
+| 邀请测试 | AppGallery 上限 1 万人。AppTest 内部上限 100 人、外部上限 1 万人 | 使用发布 Profile。AppGallery 需审核，AppTest 内部可快速审核，外部首次全面审核，后续构建可快速审核 |
+| 公开测试 | 面向公众，下载安装人数上限 1000 万 | 使用发布 Profile，提交公开测试审核 |
+
+1. 维护者在开发者中心为 com.superxd.superxd 确认发布证书，[登记获准参与的设备](https://developer.huawei.com/consumer/cn/doc/app/agc-help-add-device-0000002283189937/)，再[申请指定设备发布 Profile](https://developer.huawei.com/consumer/cn/doc/app/agc-help-internaltest-profile-0000002283260129)。设备标识、证书和描述文件均放在仓库外。
+2. 构建 Release，复核包名、构建号、设备范围、申请的权限和签名身份。下文的本机 sign 命令使用调试描述文件，不能用于指定设备发布。先在独立测试设备核对覆盖升级，签名不兼容时保留原安装与数据。
+3. 鸿蒙更新页仅供获准测试者使用。未准备好专用页面与签名清单时不发布更新，避免引导用户下载其他平台安装包。日常测试包与独立存储测试包分开管理。
+
+构建号采用 pubspec.yaml 的加号后整数。当前 Flutter 鸿蒙工具会将版本名转成数字段，实际名称从 Release HAP 的 module.json 读取。准备独立更新清单时，先人工确认指定设备签名和专用测试页可用，随后在本机执行以下命令。清单会公开测试页地址，页面不得包含凭据或设备标识。命令只在本机生成和核验清单，不上传、不发布。
+
+```bash
+dart run tool/release_manifest.dart --channel ohos --hap "$OHOS_HAP" --test-page "$OHOS_TEST_PAGE" --notes "$NOTES" --out dist --signing-key "$SIGNING_KEY"
+dart run tool/content_signing.dart check-release dist/ohos.json --channel ohos
+```
+
 ## 构建
 
 在 Linux 上准备与本项目同代的 [鸿蒙 Flutter SDK](https://gitcode.com/CPF-Flutter/flutter_flutter)、[华为命令行工具](https://developer.huawei.com/consumer/cn/download/)、JDK 17、Git、Bash、Python 3 和 flock。默认目录为 `~/development/flutter-ohos` 和 `~/.local/share/harmonyos-clt/command-line-tools`，可用 `FLUTTER_OHOS_DIR`、`OHOS_CLT_DIR` 指定。首次构建会从 GitCode、pub.dev 和鸿蒙包仓库下载依赖。
@@ -43,6 +64,21 @@ PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh build hap --profile -
 - 需要升级时在独立副本中用鸿蒙 SDK 重新解析。确认依赖变更和许可后，把新的 Dart 锁文件写到 ohos/pubspec.lock，在有完整 entry 锁文件的副本中执行 python3 -B tool/ohos/check_lock.py --update。切勿在普通工作区用鸿蒙锁文件覆盖主仓锁文件。
 - CI 在仓库变量 OHOS_CLT_SHA256 配置后开启原生构建。公开下载地址使用仓库变量 OHOS_CLT_URL，需保密时使用同名 Secret，不在外部贡献者的 PR 中传递。下载限定 HTTPS 并核对 SHA-256。缺少配置时仍运行隔离检查和工具测试，不视为已编译。
 - 在 ohos 目录运行 codelinter -e error -f json -o /tmp/superxd-ohos-lint.json entry/src/main/ets，检查报告中的 error。部分工具版本写出错误仍返回成功，工作流另行检查 JSON。
+
+### 包体与密钥
+
+鸿蒙版从系统 Scan Kit 取扫码结果。entry 的 resOptions 过滤两个未用的识别模型，保留许可文件。构建结束、签名前，check_hap.py 检查 Release 安装包是否超过 RELEASE_LIMIT，并检查明文 HTTP 地址。正式包使用 Linux 内存文件把口令交给 Java 签名工具，文件描述符只传给这一次子进程。
+
+### 存储测试
+
+先在仓库根目录执行 `node --test tool/ohos/test_*.mjs`。用模拟系统接口执行 ArkTS 的旧版迁移、删除后重启、查询失败和不同引擎并发初始化。模拟测试不使用真实密钥。
+
+真机测试只针对独立包 com.superxd.superxd.sandbox。测试会删除一个合成测试密钥，不能在日常应用内运行。使用独立包名的调试描述文件 sandbox.p7b，和调试证书放在同一个签名目录。
+
+1. 在已安装工具链的 Linux 主机运行 `PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh storage-test`。脚本将受 Git 跟踪的源码复制到临时目录，只在副本加入随 SDK 提供的 Hypium。独立入口模块和测试模块分别构建。测试不使用线上配置。
+2. 运行 `PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh sign-sandbox`。包名、模块或调试标记不符会拒绝签名。输出在 build/ohos/sandbox。确认使用专用测试设备或已交还的测试窗口后，进入输出目录，用 `hdc install -r entry-default-signed.hap entry-ohosTest-signed.hap` 一起安装两份独立包。
+3. 在已安装独立测试包的设备上运行 `hdc shell aa test -b com.superxd.superxd.sandbox -m entry_test -s unittest OpenHarmonyTestRunner -w 60000`。记录用例结果、平台版本和设备类型。测试通过测试框架直接执行，不从桌面启动。
+4. 核对旧上游插件写入的合成条目、不同用途的读写隔离和丢失密钥后的行为。真实历史版本覆盖升级、系统备份和换机恢复应分开验证，不能用同进程写入的结果推断。
 
 ## 真机走查
 

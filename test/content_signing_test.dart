@@ -1,4 +1,7 @@
 import 'dart:convert';
+import 'dart:io';
+
+import 'package:archive/archive.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 
@@ -82,6 +85,40 @@ void main() {
         for (final abi in ['arm64-v8a', 'armeabi-v7a']) {'abi': abi, 'file': 'SuperXD-1.0.0-alpha.16-$abi.apk', 'size': 1024, 'sha256': 'a' * 64},
       ],
     };
+
+    test('鸿蒙只接受构建号匹配的 Release 入口包，取实际版本名', () async {
+      final dir = await Directory.systemTemp.createTemp('ohos-manifest-');
+      addTearDown(() => dir.delete(recursive: true));
+      final hap = File('${dir.path}/test.hap');
+      Future<void> build({bool debug = false, String bundle = 'com.superxd.superxd', String module = 'entry'}) async {
+        final raw = utf8.encode(jsonEncode({
+          'app': {'bundleName': bundle, 'debug': debug, 'versionCode': 27, 'versionName': '1.0.0.27'},
+          'module': {'name': module},
+        }));
+        final archive = Archive()..addFile(ArchiveFile('module.json', raw.length, raw));
+        await hap.writeAsBytes(ZipEncoder().encode(archive));
+      }
+      await build();
+      expect(await ohosReleaseVersion(hap, 27), '1.0.0.27');
+      await expectLater(ohosReleaseVersion(hap, 28), throwsFormatException);
+      await build(debug: true);
+      await expectLater(ohosReleaseVersion(hap, 27), throwsFormatException);
+      await build(bundle: 'com.superxd.superxd.sandbox');
+      await expectLater(ohosReleaseVersion(hap, 27), throwsFormatException);
+      await build(module: 'entry_test');
+      await expectLater(ohosReleaseVersion(hap, 27), throwsFormatException);
+    });
+
+    test('鸿蒙不能签出安卓包或回退到原来的安卓发布页', () async {
+      await expectLater(signReleaseManifest(manifest, channel: 'ohos', signers: [signing.release]), throwsFormatException);
+      final pages = {...manifest, 'apks': <Map<String, Object?>>[]};
+      for (final url in [manifest['releasePage'], 'https://user:pass@example.test/', 'https://example.test/?token=private', 'http://example.test/']) {
+        await expectLater(signReleaseManifest({...pages, 'releasePage': url}, channel: 'ohos', signers: [signing.release]), throwsFormatException);
+      }
+      final signed = await signReleaseManifest({...pages, 'releasePage': 'https://example.test/ohos'}, channel: 'ohos', signers: [signing.release]);
+      await checkReleaseManifest(signed, channel: 'ohos', keys: signing.keys);
+      await expectLater(checkReleaseManifest(signed, channel: 'alpha', keys: signing.keys), throwsFormatException);
+    });
 
     test('每个架构各签一份：客户端按自己的架构验得过、拿到自己的安装包；明文字段原样留给旧客户端', () async {
       final signed = await signReleaseManifest(manifest, channel: 'alpha', signers: [signing.release]);

@@ -145,7 +145,7 @@ jobs:
         run: |
           clt="$HOME/.local/share/harmonyos-clt/command-line-tools"
           export PATH="$clt/bin:$clt/tool/node/bin:$PATH"
-          codelinter -e error -f json -o "$RUNNER_TEMP/ohos-lint.json" entry/src/main/ets
+          codelinter -e error -f json -o "$RUNNER_TEMP/ohos-lint.json" entry/src/main/ets entry/src/ohosTest/ets
           python3 - "$RUNNER_TEMP/ohos-lint.json" <<'PYTHON'
           import json, pathlib, sys
           issues = json.loads(pathlib.Path(sys.argv[1]).read_text())
