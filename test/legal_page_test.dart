@@ -364,6 +364,17 @@ void main() {
       expect(excludes, contains(requiredPath), reason: 'backup_config.json 漏排应用级路径 $requiredPath');
     }
 
+    final android = File('android/app/src/main/res/xml/data_extraction_rules.xml').readAsStringSync();
+    for (final match in RegExp(r'<exclude domain="file" path="(\w+/)"').allMatches(android)) {
+      expect(excludes, contains('/data/storage/el2/base/files/${match[1]}'), reason: '鸿蒙漏排安卓已排除的目录');
+    }
+    final testSource = File('ohos/entry/src/ohosTest/ets/test/Ability.test.ets').readAsStringSync();
+    final vaultList = RegExp(r'const vaults: string\[\] = \[([\s\S]*?)\];').firstMatch(testSource)!.group(1)!;
+    final actual = {
+      for (final file in Directory('lib').listSync(recursive: true).whereType<File>().where((file) => file.path.endsWith('.dart')))
+        for (final match in RegExp(r"storageNamespace: '(\w+)'").allMatches(file.readAsStringSync())) match.group(1)!,
+    };
+    expect(RegExp(r"'(superxd_\w+)'").allMatches(vaultList).map((m) => m.group(1)), unorderedEquals(actual));
     final backupExt = File('ohos/entry/src/main/ets/backup/SuperXdBackupExtension.ets').readAsStringSync();
     expect(backupExt, allOf(contains('onBackupEx'), contains('onRestoreEx'), contains('BACKUP_EXCLUSION_PREFS'), contains('BACKUP_EXCLUSION_KEY')));
 

@@ -49,6 +49,7 @@
   - 表结构只通过 onCreate、onUpgrade 按版本号创建和迁移。
 - credential_store.dart：
   - CredentialStore：记住账号的凭据存取接口。
+  - 鸿蒙 SuperXdSecureStoragePlugin.ets 在前后台共享密钥初始化任务，查询异常不按缺失处理，独立测试包见 docs/ohos.md。
   - SecureCredentialStore：基于系统安全存储的实现，按账号键保存带版本号的 JSON。
 - display_settings.dart：设备级显示设置。
   - DisplaySettings 存在 display_settings.db，包括字号（text_scale：0 是跟随系统，否则是字号条上选的实际显示大小 80%–200%、5% 一档，跟随系统时也不小于 80%、最多到组合根量的推荐上限，[人工决策] 在 textSizeMin 处）、配色（四套，默认 defaultPaletteId 雾蓝；改任何一项都先同步更新内存并通知界面刷新，完整快照在 _saveLock 内串行合并落库、失败回滚，存过的保持原值，[人工决策] 在常量处）、字体（默认 Maple；安卓与 iOS 都多一项系统字体 systemFont，fontFamily 为空即系统字体，[人工决策] 在 systemFont 处；衬线是下载的字体包）、深浅色、玻璃效果（auto、full、reduced、off，默认 auto；off 是 11-16 加的「关闭」实色档），以及自定义壁纸（文件名、色调网格、模糊与淡化 0–100）与今天页此刻卡收起与否（classNowCollapsed，v9 加的列）及今天页展示模式（todayScheduleMode，'daily' / 'week'，v10 加的列；改这两项都不通知整个应用重建，页面单独听，同 wallpaperLook；DisplayScope.read 只取不依赖）。v6 把旧的三档下标按原效果换算成连续量；v7 把删掉的苔灰换成雾蓝、iOS 存着的系统字体一次性换成 Maple；v8 把字号从系统字号上的倍数换成实际大小（原来的标准跟随系统，较大及以上换成当时的系统字号 × 倍数）。
