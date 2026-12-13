@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:path/path.dart' as path;
@@ -59,6 +60,54 @@ Future<void> _hanoiTap(WidgetTester tester, HanoiMove move) async {
 }
 
 void main() {
+  testWidgets('密码破译系统返回时，卡片背景需要重画也不重画未变化的文字', (tester) async {
+    final store = PlaygroundStore.memory();
+    addTearDown(store.dispose);
+    await store.opened('cipher');
+    final home = PlaygroundPage(store: store, games: playgroundCatalog, groups: playgroundGroups);
+    final router = GoRouter(initialLocation: '/playground', routes: [
+      GoRoute(path: '/playground', pageBuilder: (context, state) => campusPage(key: state.pageKey, child: home)),
+      GoRoute(path: '/playground/cipher', pageBuilder: (context, state) => campusPage(key: state.pageKey, child: const Scaffold(body: Text('对局页')))),
+    ]);
+    addTearDown(router.dispose);
+    await tester.pumpWidget(MaterialApp.router(theme: campusTheme(), routerConfig: router));
+    await tester.pumpAndSettle();
+    final game = _game('cipher');
+    final card = find.text(game.summary);
+    await tester.scrollUntilVisible(card, 200, scrollable: find.byType(Scrollable).first);
+    await tester.pumpAndSettle();
+    final surfaces = tester.renderObjectList<RenderPhysicalShape>(
+      find.ancestor(of: card, matching: find.byType(PhysicalShape)),
+    ).toList();
+    expect(surfaces, isNotEmpty);
+    await tester.tap(card);
+    await tester.pumpAndSettle();
+    expect(find.text('对局页'), findsOneWidget);
+    // 在首页被盖住时使卡片底层失效，确保返回第 0 帧确实需要重画这张卡。
+    for (final surface in surfaces) {
+      surface.markNeedsPaint();
+    }
+    await tester.pump();
+    var repainted = false;
+    final painted = <String>[];
+    final previous = debugOnProfilePaint;
+    debugOnProfilePaint = (object) {
+      if (surfaces.contains(object)) repainted = true;
+      if (object is RenderParagraph && object.text.toPlainText() == game.summary) painted.add(game.summary);
+    };
+    try {
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 10));
+    } finally {
+      debugOnProfilePaint = previous;
+    }
+    expect(repainted, isTrue);
+    expect(painted, isEmpty);
+    await tester.pumpAndSettle();
+    expect(card, findsOneWidget);
+  });
+
   for (final firstBest in [false, true]) {
     testWidgets('游乐场列表保持可见时接收首次${firstBest ? '最佳成绩' : '最近玩过'}更新', (tester) async {
       final store = PlaygroundStore.memory();

@@ -312,7 +312,8 @@ class _GameCard extends StatelessWidget {
     return CampusSurface(
       onTap: () => onOpen(game),
       padding: const EdgeInsets.all(20),
-      child: Row(children: [
+      // 卡片表面在对局返回时会重画。文字和图标独立保留，成绩发生变化时仍由下面的监听更新。
+      child: RepaintBoundary(child: Row(children: [
         CampusIcon(game.icon, size: 28, color: palette.primary),
         const SizedBox(width: 20),
         Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -346,7 +347,7 @@ class _GameCard extends StatelessWidget {
         ])),
         const SizedBox(width: 12),
         CampusIcon(CampusIcons.next, color: palette.onSurfaceVariant),
-      ]),
+      ])),
     );
   }
 }
