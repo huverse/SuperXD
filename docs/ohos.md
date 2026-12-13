@@ -74,6 +74,13 @@ python3 -B tool/ohos/device_walk.py terms cipher --rounds 2 --output /tmp/superx
 
 超过 12.5 ms 或 25 ms 的计数只是调查线索。保持同一手机、构建模式与数据，分开冷启动、首次进入、热开、前后台恢复和录屏样本。结合实际刷新率和触摸时机复测异常路径，另做视觉取样。参照华为的[性能测试指标](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/performance-testing/)、[Flutter 丢帧分析案例](https://developer.huawei.com/consumer/cn/blog/topic/03210263098561250)、[应用深浅色适配](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/ui-dark-light-color-adaptation/)、[卡片交互](https://developer.huawei.com/consumer/cn/doc/harmonyos-Guides/arkts-ui-widget-interaction-overview/)和[单页优化实践](https://developer.huawei.com/consumer/cn/blog/topic/03205500797417122)。
 
+## 后台同步验证
+
+- 教务自动同步由用户单独开启。「仅本机」沿用这项选择。首次同意协议和隐私政策以前，前台只登记端口，不接手后台请求。已过时限或与进行中的鸿蒙任务重叠的转交会跳过。
+- 在仓库根目录执行 `node --test tool/ohos/test_work.mjs`（Node 24），用模拟的 Flutter 回包和定时器运行实际的 onWorkStop 逻辑。另用 `PUB_HOSTED_URL=https://pub.dev flutter test test/app_background_sync_test.dart` 验证前台接管、合成账号的取消与归属。两种测试都无法证明系统实际唤醒过应用。
+- 真机用隔离测试应用和合成教务。分别记录前台已启动时收到任务、无界面任务打开库后启动前台、系统中途叫停，再进入下一次任务。按任务编号核对开始、转交、取消和结束的先后。检查没有重复写入、卡住、误关下一轮连接或覆盖自定义课表。记录时只保留时间、步骤和结果。
+- 当前 sqflite_ohos 的 SqflitePlugin 每次挂接会创建自己的 ThreadWorker。DatabaseHelper 按库名在工作线程内查找连接。单个线程中的复用无法保证不同引擎不会同时开库，因此仍需前台与无界面任务显式交接。
+
 ## 人工验证
 
 - 在「服务 › 学业 › 课表」选另一天，点 ⋯ 中的「添加课表桌面卡片」。在系统页查看预览并取消，核对课表日期保持不变。API 18 起提供该入口。
