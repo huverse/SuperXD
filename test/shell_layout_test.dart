@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -288,6 +289,13 @@ void main() {
   // [人工决策] 见 android/app/src/main/AndroidManifest.xml 的 MainActivity：横屏下悬浮底栏盖住约三分之一内容，安卓手机锁竖屏，同 iOS 只竖屏；
   // 例外只有电影院播放器的全屏转真横屏（同处 11-20 那条）：iOS 的 Info.plist 竖屏打头、另列两种横向，启动时由 main.dart 锁回竖屏。
   test('安卓主界面与 iOS 平时都只竖屏，只有电影院全屏转横屏', () {
+    final ohos = jsonDecode(File('ohos/entry/src/main/module.json5').readAsStringSync()) as Map<String, dynamic>;
+    final module = ohos['module'] as Map<String, dynamic>;
+    final entry = (module['abilities'] as List).singleWhere((a) => a['name'] == 'EntryAbility');
+    expect(entry['orientation'], 'auto_rotation_restricted');
+    expect(entry['supportWindowMode'], containsAll(['fullscreen', 'floating', 'split']));
+    expect(module['deviceTypes'], containsAll(['phone', 'tablet', '2in1']));
+    expect(File('lib/main.dart').readAsStringSync(), contains('campusIsOhos ? Future<void>.value() : SystemChrome.setPreferredOrientations'));
     final manifest = File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
     final activity = RegExp(r'<activity\s[^>]*android:name="\.MainActivity"[^>]*>').firstMatch(manifest)!.group(0)!;
     expect(activity, contains('android:screenOrientation="portrait"'));

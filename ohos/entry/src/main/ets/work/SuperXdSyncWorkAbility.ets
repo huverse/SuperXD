@@ -1,3 +1,4 @@
+import { nativeErrorCode } from '../plugins/NativeError';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { workScheduler, WorkSchedulerExtensionAbility } from '@kit.BackgroundTasksKit';
@@ -78,26 +79,29 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
       SuperXdBackgroundSyncPlugin.cancelForegroundSync('work_stopped');
     }
     const ch = this.headlessChannel;
-    if (ch === null) {
+    // Capture this run's idempotent cleanup. A delayed reply or grace timer must
+    // never dereference a newer run's finishHeadless after this engine exits.
+    const finish = this.finishHeadless;
+    if (ch === null || finish === null) {
       return;
     }
     try {
       ch.invokeMethod('stop', null, {
         success: (): void => {
-          this.finishHeadless?.('stopped');
+          finish('stopped');
         },
         error: (): void => {
-          this.finishHeadless?.('stop_error');
+          finish('stop_error');
         },
         notImplemented: (): void => {
-          this.finishHeadless?.('stop_not_implemented');
+          finish('stop_not_implemented');
         },
       });
     } catch (_) {
-      this.finishHeadless?.('stop_exception');
+      finish('stop_exception');
     }
     setTimeout(() => {
-      this.finishHeadless?.('stop_grace_timeout');
+      finish('stop_grace_timeout');
     }, STOP_GRACE_MS);
   }
 
@@ -116,7 +120,7 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
         await this.runHeadlessSync(appCtx);
       }
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'executeWork failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'executeWork failed code=%{public}d', nativeErrorCode(err));
     } finally {
       this.refreshWidgets(appCtx);
       await this.reconcileLiveView(appCtx);
@@ -127,7 +131,7 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
     try {
       await SuperXdLiveViewPlugin.reconcileWithContext(appCtx);
     } catch (err) {
-      hilog.debug(0x0000, TAG, 'liveView background reconcile skipped: %{public}s', JSON.stringify(err));
+      hilog.debug(0x0000, TAG, 'liveView background reconcile skipped code=%{public}d', nativeErrorCode(err));
     }
   }
 
@@ -153,7 +157,7 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
           try {
             engine.destroy();
           } catch (err) {
-            hilog.warn(0x0000, TAG, 'headless engine destroy failed: %{public}s', JSON.stringify(err));
+            hilog.warn(0x0000, TAG, 'headless engine destroy failed code=%{public}d', nativeErrorCode(err));
           }
         }
         hilog.info(0x0000, TAG, 'headless sync finished reason=%{public}s', reason);
@@ -199,7 +203,7 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
         const dartCallback = new DartCallback(appCtx.resourceManager, bundlePath, callbackInfo);
         engine.getDartExecutor().executeDartCallback(dartCallback);
       } catch (err) {
-        hilog.warn(0x0000, TAG, 'headless engine launch failed: %{public}s', JSON.stringify(err));
+        hilog.warn(0x0000, TAG, 'headless engine launch failed code=%{public}d', nativeErrorCode(err));
         cleanup('launch_failed');
       }
     });
@@ -216,14 +220,14 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
         const dim = CourseWidgetStore.getFormDimension(appCtx, id);
         const bind = formBindingData.createFormBindingData(CourseWidgetStore.buildBindData(appCtx, dim));
         formProvider.updateForm(id, bind).catch((err: BusinessError) => {
-          hilog.debug(0x0000, TAG, 'work widget update id=%{public}s code=%{public}d', id, err.code);
+          hilog.debug(0x0000, TAG, 'work widget update code=%{public}d', err.code);
           if (err.code === 16501001) {
             CourseWidgetStore.removeFormId(appCtx, id);
           }
         });
       }
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'widget refresh failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'widget refresh failed code=%{public}d', nativeErrorCode(err));
     }
   }
 

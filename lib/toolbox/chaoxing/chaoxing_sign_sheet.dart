@@ -611,7 +611,7 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
       }
     }
     try {
-      final bytes = await pickChaoxingFacePhoto(widget.pickImage, source: ImageSource.camera);
+      final bytes = await pickChaoxingFacePhoto(context, widget.pickImage, source: ImageSource.camera);
       if (bytes == null || !mounted) return false;
       // 现拍的先只上传给这次签到用，签好后再问存不存（_offerSaveFaces），免得挤掉已经存着的照片。
       final objectId = await widget.controller.faces.uploadFaceImage(target.record, bytes, remember: false);

@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { workScheduler } from '@kit.BackgroundTasksKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -71,11 +72,11 @@ export class SuperXdBackgroundSyncPlugin implements FlutterPlugin, MethodCallHan
       args.set('runId', runId);
       const callback: MethodResult = {
         success: (res: Object): void => {
-          hilog.info(0x0000, TAG, 'foreground sync handoff completed runId=%{public}d ok=%{public}s', runId, String(res));
+          hilog.info(0x0000, TAG, 'foreground sync handoff completed runId=%{public}d ok=%{public}s', runId, String(res === true));
           done(res === true);
         },
         error: (code: string, message: string, _details: Object): void => {
-          hilog.warn(0x0000, TAG, 'foreground sync handoff error runId=%{public}d code=%{public}s msg=%{public}s', runId, code, message);
+          hilog.warn(0x0000, TAG, 'foreground sync handoff error runId=%{public}d', runId);
           done(false);
         },
         notImplemented: (): void => {
@@ -86,7 +87,7 @@ export class SuperXdBackgroundSyncPlugin implements FlutterPlugin, MethodCallHan
       try {
         ch.invokeMethod('runSync', args, callback);
       } catch (err) {
-        hilog.warn(0x0000, TAG, 'foreground sync invoke threw: %{public}s', JSON.stringify(err));
+        hilog.warn(0x0000, TAG, 'foreground sync invoke threw code=%{public}d', nativeErrorCode(err));
         done(false);
       }
     });
@@ -108,14 +109,14 @@ export class SuperXdBackgroundSyncPlugin implements FlutterPlugin, MethodCallHan
           hilog.info(0x0000, TAG, 'forwarded foreground sync acknowledged stop runId=%{public}d', runId);
         },
         error: (code: string, message: string, _details: Object): void => {
-          hilog.warn(0x0000, TAG, 'stopSync error runId=%{public}d code=%{public}s msg=%{public}s', runId, code, message);
+          hilog.warn(0x0000, TAG, 'stopSync error runId=%{public}d', runId);
         },
         notImplemented: (): void => {
           hilog.debug(0x0000, TAG, 'stopSync not implemented runId=%{public}d', runId);
         },
       });
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'stopSync invoke threw: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'stopSync invoke threw code=%{public}d', nativeErrorCode(err));
     }
   }
 
@@ -182,7 +183,7 @@ export class SuperXdBackgroundSyncPlugin implements FlutterPlugin, MethodCallHan
       result.success(null);
     } catch (err) {
       const e = err as BusinessError;
-      hilog.warn(0x0000, TAG, 'startWork failed code=%{public}d msg=%{public}s', e.code ?? -1, e.message ?? '');
+      hilog.warn(0x0000, TAG, 'startWork failed code=%{public}d', e.code ?? -1);
       result.success(null);
     }
   }

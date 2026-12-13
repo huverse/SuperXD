@@ -33,7 +33,7 @@ List<PlannedReminder> planReminders(List<CourseOccurrence> occurrences, {require
 }
 
 class ReminderCapability {
-  const ReminderCapability({required this.notifications, required this.exact, this.live = false, this.liveAllowed = false, this.limit = reminderLimit});
+  const ReminderCapability({required this.notifications, required this.exact, this.live = false, this.liveAllowed = false, this.liveUnentitled = false, this.limit = reminderLimit});
   // 系统是否允许本应用发通知。
   final bool notifications;
   // 是否允许精确闹钟；不允许时提醒可能延迟几分钟。
@@ -42,6 +42,8 @@ class ReminderCapability {
   final bool live;
   // 用户是否在系统设置里允许本应用的实时更新；不允许时照常发，只显示为普通通知。
   final bool liveAllowed;
+  // 设备支持实况窗、当前应用尚无场景权益。用户无法从系统设置开启。
+  final bool liveUnentitled;
   // 系统最多能挂多少条待发的提醒：iOS 每个应用 64 条，多排的系统直接丢掉，安排时就只排这么多，状态行写的「至哪天」才对得上。
   final int limit;
 }

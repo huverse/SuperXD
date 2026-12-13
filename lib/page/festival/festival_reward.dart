@@ -8,6 +8,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/festival.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -193,7 +194,7 @@ class _RewardRevealState extends State<_RewardReveal> with TickerProviderStateMi
     final data = await image.toByteData(format: ui.ImageByteFormat.png);
     image.dispose();
     final saved = data != null && await save(data.buffer.asUint8List());
-    if (mounted) showCampusToast(context, saved ? '二维码已存到相册（Download/SuperXD）' : '保存失败，请重试');
+    if (mounted) showCampusToast(context, saved ? (campusIsOhos ? '二维码已存到下载目录' : '二维码已存到相册（Download/SuperXD）') : '保存失败，请重试');
   }
 
   // 卡片排好版后量一次大小（还在 Offstage 里也照常排版），等点的那件东西和拆开的动作按它对齐。

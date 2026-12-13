@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { hiAppEvent, hilog } from '@kit.PerformanceAnalysisKit';
@@ -61,7 +62,7 @@ export class SuperXdDiagnosticsPlugin implements FlutterPlugin, MethodCallHandle
         },
       });
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'installWatcher failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'installWatcher failed code=%{public}d', nativeErrorCode(err));
     }
   }
 
@@ -115,7 +116,7 @@ export class SuperXdDiagnosticsPlugin implements FlutterPlugin, MethodCallHandle
       }
       store.flushSync();
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'persist hiAppEvent failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'persist hiAppEvent failed code=%{public}d', nativeErrorCode(err));
     }
   }
 
@@ -286,7 +287,7 @@ export class SuperXdDiagnosticsPlugin implements FlutterPlugin, MethodCallHandle
       }
       result.success(out);
     } catch (err) {
-      hilog.error(0x0000, TAG, 'exitReasons failed: %{public}s', JSON.stringify(err));
+      hilog.error(0x0000, TAG, 'exitReasons failed code=%{public}d', nativeErrorCode(err));
       result.error('EXIT_REASONS', '读不到上次的退出原因', null);
     }
   }

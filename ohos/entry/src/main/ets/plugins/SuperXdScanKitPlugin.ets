@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileUri } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -75,7 +76,7 @@ export class SuperXdScanKitPlugin implements FlutterPlugin, MethodCallHandler {
           result.success(null);
           return;
         }
-        hilog.warn(0x0000, TAG, 'startScanForResult failed code=%{public}d msg=%{public}s', err.code, err.message);
+        hilog.warn(0x0000, TAG, 'startScanForResult failed code=%{public}d', err.code);
         result.error('SCAN_FAILED', err.message ?? '扫码未完成', null);
       });
     } catch (err) {
@@ -84,7 +85,7 @@ export class SuperXdScanKitPlugin implements FlutterPlugin, MethodCallHandler {
         result.success(null);
         return;
       }
-      hilog.error(0x0000, TAG, 'startScanForResult threw: %{public}s', JSON.stringify(err));
+      hilog.error(0x0000, TAG, 'startScanForResult threw code=%{public}d', nativeErrorCode(err));
       result.error('SCAN_FAILED', '无法启动系统扫码', null);
     }
   }
@@ -120,7 +121,7 @@ export class SuperXdScanKitPlugin implements FlutterPlugin, MethodCallHandler {
         result.success(null);
       });
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'decodeFile threw: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'decodeFile threw code=%{public}d', nativeErrorCode(err));
       result.success(null);
     }
   }

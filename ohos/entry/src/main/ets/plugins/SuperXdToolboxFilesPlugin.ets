@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { common, Want } from '@kit.AbilityKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -205,7 +206,7 @@ export class SuperXdToolboxFilesPlugin implements FlutterPlugin, MethodCallHandl
       }
       result.success(targetUri);
     }).catch((err: Object) => {
-      hilog.error(0x0000, TAG, 'exportToDownloadDir failed: %{public}s', JSON.stringify(err));
+      hilog.error(0x0000, TAG, 'exportToDownloadDir failed code=%{public}d', nativeErrorCode(err));
       result.error('SAVE_FAILED', '保存失败，请重试', null);
     });
   }
@@ -239,7 +240,7 @@ export class SuperXdToolboxFilesPlugin implements FlutterPlugin, MethodCallHandl
     }).then(() => {
       result.success(null);
     }).catch((err: Object) => {
-      hilog.error(0x0000, TAG, 'open failed: %{public}s', JSON.stringify(err));
+      hilog.error(0x0000, TAG, 'open failed code=%{public}d', nativeErrorCode(err));
       result.error('FILE_OPERATION', '文件打开失败', null);
     });
   }

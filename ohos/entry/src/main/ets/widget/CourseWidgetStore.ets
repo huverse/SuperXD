@@ -1,3 +1,4 @@
+import { nativeErrorCode } from '../plugins/NativeError';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { resourceManager } from '@kit.LocalizationKit';
@@ -94,7 +95,7 @@ function openPrefs(context: common.Context): preferences.Preferences | null {
     // WorkSchedulerExtensionAbility all share the exact same preferences file.
     return preferences.getPreferencesSync(context.getApplicationContext(), { name: PREFS_NAME });
   } catch (err) {
-    hilog.warn(0x0000, TAG, 'openPrefs failed: %{public}s', JSON.stringify(err));
+    hilog.warn(0x0000, TAG, 'openPrefs failed code=%{public}d', nativeErrorCode(err));
     return null;
   }
 }
@@ -350,7 +351,7 @@ export class CourseWidgetStore {
         updatedAt: updatedAt,
       };
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'buildBindData parse failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'buildBindData parse failed code=%{public}d', nativeErrorCode(err));
       return fallback;
     }
   }

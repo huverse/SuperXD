@@ -16,7 +16,7 @@ export default class SuperXdInsightExecutor extends InsightIntentExecutor {
     _params: Record<string, Object>,
     _windowStage: window.WindowStage,
   ): Promise<insightIntent.ExecuteResult> {
-    hilog.info(0x0000, TAG, 'execute intent=%{public}s', intentName);
+    hilog.info(0x0000, TAG, 'execute intent');
     switch (intentName) {
       case 'OpenParcelIdentity':
         SuperXdShortcutsPlugin.dispatchShortcut('express.identity', true);

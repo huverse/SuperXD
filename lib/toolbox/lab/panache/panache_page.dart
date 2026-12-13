@@ -2,12 +2,15 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:file_selector/file_selector.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/ohos_selector_copy.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -269,6 +272,23 @@ class _PanachePageState extends State<PanachePage> {
     }
   }
 
+  Future<Uint8List?> _readPickedFile(XFile picked) async {
+    try {
+      if (!mounted) return null;
+      if (await picked.length() <= panacheMaxUploadBytes) {
+        final bytes = await picked.readAsBytes();
+        if (bytes.length <= panacheMaxUploadBytes) return bytes;
+      }
+      if (mounted) showCampusToast(context, '文件超过 20MB 上限');
+    } catch (error, stack) {
+      campusLog('[Panache] action=read_file errorType=${error.runtimeType}\n$stack');
+      if (mounted) showCampusToast(context, '读取文件失败，请重试');
+    } finally {
+      if (campusIsOhos && picked.path.isNotEmpty) await discardOhosSelectorCopy(picked.path, await getTemporaryDirectory());
+    }
+    return null;
+  }
+
   Future<void> _importDocument() async {
     if (_busy) return;
     const typeGroup = XTypeGroup(
@@ -283,13 +303,9 @@ class _PanachePageState extends State<PanachePage> {
       if (mounted) showCampusToast(context, '未能打开文件选择器');
       return;
     }
-    if (picked == null || !mounted) return;
-    final bytes = await picked.readAsBytes();
-    if (!mounted) return;
-    if (bytes.length > panacheMaxUploadBytes) {
-      showCampusToast(context, '文件超过 20MB 上限');
-      return;
-    }
+    if (picked == null) return;
+    final bytes = await _readPickedFile(picked);
+    if (!mounted || bytes == null) return;
     final lowerName = picked.name.toLowerCase();
     // 纯文本（.txt / .md）直接在本机 UTF-8 解码，无需上传，且避免服务端拒收 .md 扩展名。
     if (lowerName.endsWith('.txt') || lowerName.endsWith('.md')) {
@@ -342,12 +358,9 @@ class _PanachePageState extends State<PanachePage> {
       if (mounted) showCampusToast(context, '未能打开字体选择器');
       return null;
     }
-    if (picked == null || !mounted) return null;
-    final bytes = await picked.readAsBytes();
-    if (bytes.length > panacheMaxUploadBytes) {
-      if (mounted) showCampusToast(context, '字体文件超过 20MB 上限');
-      return null;
-    }
+    if (picked == null) return null;
+    final bytes = await _readPickedFile(picked);
+    if (!mounted || bytes == null) return null;
     setState(() {
       _customFontBytes = bytes;
       _customFontName = picked!.name;

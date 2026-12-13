@@ -40,5 +40,8 @@ String get campusRelayPlatform => switch (campusOs) {
 // 原生鸿蒙同 iOS，不支持应用内静默安装任意安装包，统一按 arm64-v8a 拉取签名清单提示新版并跳转发布页/邀测页。
 bool get campusSupportsInAppPackageInstall => !campusIsIos && !campusIsOhos;
 
+// [人工决策-2026-12-13 16:08:06] 沿用原包名，鸿蒙独立检查更新。没有该渠道的发布清单时按尚未发布处理，绝不回退到 APK 渠道。
+String? campusReleaseChannel(String? flavor) => flavor == null || !campusIsOhos ? flavor : 'ohos';
+
 // 百宝箱大文件下载是否改用进程内纯 Dart HttpTransfer：iOS 自签受限，原生鸿蒙同样复用纯 Dart 传输免移植后台下载插件。
 bool get campusUsesInProcessDownload => campusIsIos || campusIsOhos;

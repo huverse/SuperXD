@@ -2,6 +2,23 @@
 
 鸿蒙版本沿用 Flutter 主工程和独立的 ArkTS 宿主。目前通过开发者签名在真机上验证，尚无公开分发的 HAP。现有 Android 和 iOS 的构建方式不变。
 
+## 从卓易通迁移
+
+原生鸿蒙版与卓易通里的安卓版各有一份应用数据。使用原生版前先保留旧版，确认新版本中的内容齐全后再决定是否删除旧版。
+
+1. 在旧版保存重要文件，记录自定义课表、作息和需要保留的设置。应用内的日历导出可供查阅，不能用来还原全部编辑历史。
+2. 在原生版重新选择学校、安装所需插件并登录教务。同步可以取回学校当前提供的课表和成绩，本机修改、历史版本与同步记录不会自动转入。
+3. 需要私信时先保管好应用账号和恢复码。用同一个应用账号登录并确认接管，核对好友名单。旧设备上的本机私信记录和面对面身份不会随账号迁移。避免在两个版本间反复接管。
+4. 百宝箱的第三方账号需要分别登录。下载任务、收藏、手写草稿、本机游戏记录和显示设置不会自动转入。重新检查课前提醒、桌面卡片和自动同步，避免两边重复提醒。
+
+## 测试渠道与系统限制
+
+测试包沿用原生鸿蒙包名，准备按指定设备方式分发。当前没有面向公众的安装包。客户端仅检查独立的 ohos 渠道。没有该渠道的签名清单时不提示更新，不使用安卓清单。版本以构建产物的 module.json 和系统返回的构建号为准。
+
+课前提醒走系统代理。当前签名未申请课程实况窗权益，设备支持不代表应用已获权益，系统开关也不能替代申请。未获权益时保留普通提醒。用户可以在系统通知设置中管理通知权限。
+
+系统文件选择器会为教务插件、手写文档和自定义字体创建临时副本。只删除本次选中的缓存副本和空目录。导出文件放到系统下载目录，使用「文件管理」查找。
+
 ## 构建
 
 在 Linux 上准备与本项目同代的 [鸿蒙 Flutter SDK](https://gitcode.com/CPF-Flutter/flutter_flutter)、[华为命令行工具](https://developer.huawei.com/consumer/cn/download/)、JDK 17、Git、Bash、Python 3 和 flock。默认目录为 `~/development/flutter-ohos` 和 `~/.local/share/harmonyos-clt/command-line-tools`，可用 `FLUTTER_OHOS_DIR`、`OHOS_CLT_DIR` 指定。首次构建会从 GitCode、pub.dev 和鸿蒙包仓库下载依赖。
@@ -56,6 +73,13 @@ python3 -B tool/ohos/device_walk.py terms cipher --rounds 2 --output /tmp/superx
 - JSONL 的 `starts_us` 与 `durations_us` 按阶段和下标配对。构建、布局、绘制和卸载可能嵌套在 UI 帧里，字形图集更新可能嵌套在光栅帧里，不可相加。可对照 `paint`、`atlas`、`atlas_bulk` 和垃圾回收时间。`glyph_batches` 只记引擎增量上传的相对时间和字形数，不含整张图集的上传。`parallel_batches` 是引擎使用并行路径的批次数。鸿蒙前台引擎经 EntryAbility 的 `getFlutterShellArgs` 启用并行字形光栅化，具体批次由引擎调度。升级 SDK 时用 Profile 包复测。
 
 超过 12.5 ms 或 25 ms 的计数只是调查线索。保持同一手机、构建模式与数据，分开冷启动、首次进入、热开、前后台恢复和录屏样本。结合实际刷新率和触摸时机复测异常路径，另做视觉取样。参照华为的[性能测试指标](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/performance-testing/)、[Flutter 丢帧分析案例](https://developer.huawei.com/consumer/cn/blog/topic/03210263098561250)、[应用深浅色适配](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/ui-dark-light-color-adaptation/)、[卡片交互](https://developer.huawei.com/consumer/cn/doc/harmonyos-Guides/arkts-ui-widget-interaction-overview/)和[单页优化实践](https://developer.huawei.com/consumer/cn/blog/topic/03205500797417122)。
+
+## 后台同步验证
+
+- 教务自动同步由用户单独开启。「仅本机」沿用这项选择。首次同意协议和隐私政策以前，前台只登记端口，不接手后台请求。已过时限或与进行中的鸿蒙任务重叠的转交会跳过。
+- 在仓库根目录执行 `node --test tool/ohos/test_work.mjs`（Node 24），用模拟的 Flutter 回包和定时器运行实际的 onWorkStop 逻辑。另用 `PUB_HOSTED_URL=https://pub.dev flutter test test/app_background_sync_test.dart` 验证前台接管、合成账号的取消与归属。两种测试都无法证明系统实际唤醒过应用。
+- 真机用隔离测试应用和合成教务。分别记录前台已启动时收到任务、无界面任务打开库后启动前台、系统中途叫停，再进入下一次任务。按任务编号核对开始、转交、取消和结束的先后。检查没有重复写入、卡住、误关下一轮连接或覆盖自定义课表。记录时只保留时间、步骤和结果。
+- 当前 sqflite_ohos 的 SqflitePlugin 每次挂接会创建自己的 ThreadWorker。DatabaseHelper 按库名在工作线程内查找连接。单个线程中的复用无法保证不同引擎不会同时开库，因此仍需前台与无界面任务显式交接。
 
 ## 人工验证
 

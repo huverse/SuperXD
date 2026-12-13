@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { identifier } from '@kit.AdsKit';
 import { preferences } from '@kit.ArkData';
 import { display } from '@kit.ArkUI';
@@ -39,7 +40,7 @@ export class SuperXdChaoxingDevicePlugin implements FlutterPlugin, MethodCallHan
     try {
       this.store = preferences.getPreferencesSync(binding.getApplicationContext(), { name: PREFS_NAME });
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'preferences init failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'preferences init failed code=%{public}d', nativeErrorCode(err));
     }
   }
 

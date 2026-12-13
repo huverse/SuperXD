@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { Want } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { geoLocationManager } from '@kit.LocationKit';
@@ -69,7 +70,7 @@ export class SuperXdLocationPlugin implements FlutterPlugin {
         return;
       }
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'isLocationEnabled failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'isLocationEnabled failed code=%{public}d', nativeErrorCode(err));
     }
 
     const rawTimeout = (call.argument('timeoutMs') as number | null) ?? 10000;

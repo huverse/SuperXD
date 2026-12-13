@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { common, Want } from '@kit.AbilityKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { formBindingData, formProvider } from '@kit.FormKit';
@@ -86,7 +87,7 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
       const data = CourseWidgetStore.buildBindData(ctx, dim);
       const binding = formBindingData.createFormBindingData(data);
       formProvider.updateForm(id, binding).catch((err: BusinessError) => {
-        hilog.debug(0x0000, TAG, 'updateForm id=%{public}s failed code=%{public}d', id, err.code);
+        hilog.debug(0x0000, TAG, 'updateForm failed code=%{public}d', err.code);
         if (err.code === 16501001) {
           CourseWidgetStore.removeFormId(ctx, id);
         }
@@ -112,7 +113,7 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
       formProvider.openFormManager(want);
       result.success(true);
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'openFormManager failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'openFormManager failed code=%{public}d', nativeErrorCode(err));
       result.success(false);
     }
   }

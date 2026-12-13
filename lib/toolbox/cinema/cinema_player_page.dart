@@ -19,6 +19,7 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
 import 'package:superxd/toolbox/cinema/cinema_cloud_parse.dart';
 import 'package:superxd/toolbox/cinema/cinema_consent.dart';
@@ -670,6 +671,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
   }
 
   static Future<void> _applyOrientation({required bool on, required bool landscape}) async {
+    if (campusIsOhos) {
+      await Future.wait<void>([
+        setOhosCinemaLandscape(on && landscape),
+        SystemChrome.setEnabledSystemUIMode(on ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge),
+      ]);
+      return;
+    }
     await SystemChrome.setEnabledSystemUIMode(on ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge);
     await SystemChrome.setPreferredOrientations(on && landscape ? const [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight] : const [DeviceOrientation.portraitUp]);
   }

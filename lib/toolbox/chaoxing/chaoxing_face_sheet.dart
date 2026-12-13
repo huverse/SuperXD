@@ -90,7 +90,7 @@ class _ChaoxingFaceSheetState extends State<_ChaoxingFaceSheet> {
 
   Future<void> _upload(ImageSource source) => _run(() async {
     // 相册或现场拍摄都进 3:4 裁剪页（可旋转翻转，对齐参考项目）再上传。
-    final bytes = await pickChaoxingFacePhoto(widget.pickImage, source: source);
+    final bytes = await pickChaoxingFacePhoto(context, widget.pickImage, source: source);
     if (bytes == null || !mounted) return;
     await widget.controller.faces.uploadFaceImage(widget.record, bytes);
   }, '人脸照片上传失败，请重试', source: source.name);

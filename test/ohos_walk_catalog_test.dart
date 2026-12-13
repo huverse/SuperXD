@@ -111,6 +111,19 @@ void main() {
     expect(routes.toSet(), hasLength(routes.length));
     expect(entries.values.expand((group) => group.keys), unorderedEquals(routes));
     expect(entries['games'], hasLength(playgroundCatalog.length));
+    final config = jsonDecode(File('ohos/entry/src/main/resources/base/profile/shortcuts_config.json').readAsStringSync()) as Map;
+    final shortcuts = (config['shortcuts'] as List).cast<Map<String, dynamic>>();
+    expect(shortcuts.map((s) => s['shortcutId']), unorderedEquals([
+      for (final tool in tools)
+        for (final shortcut in tool.shortcuts) '${tool.id}.${shortcut.id}',
+    ]));
+    final app = jsonDecode(File('ohos/AppScope/app.json5').readAsStringSync()) as Map;
+    for (final shortcut in shortcuts) {
+      final want = (shortcut['wants'] as List).single as Map;
+      expect(want['bundleName'], app['app']['bundleName']);
+      expect(want['abilityName'], 'EntryAbility');
+      expect(want['parameters']['shortcutId'], shortcut['shortcutId']);
+    }
     entries['sections'] = {for (final tool in toolboxTree(toolbox.modules)) if (!tools.contains(tool)) tool.id: tool.name};
     if (const bool.fromEnvironment('SUPERXD_WALK_CATALOG')) {
       stdout.writeln('SUPERXD_CATALOG=${jsonEncode(entries)}');

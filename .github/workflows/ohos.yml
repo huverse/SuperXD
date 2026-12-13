@@ -77,6 +77,13 @@ jobs:
       - name: Check bash syntax of OHOS build wrapper
         run: bash -n tool/ohos/flutter_ohos.sh
 
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+
+      - name: Test WorkScheduler and window changes
+        run: node --test tool/ohos/test_*.mjs
+
       - name: Test build isolation and device walk metrics
         run: python3 -B -m unittest discover -s tool/ohos
 

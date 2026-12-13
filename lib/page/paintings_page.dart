@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/painting.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
@@ -277,7 +278,7 @@ class _SaveButton extends StatelessWidget {
     final saved = state.saved.contains(painting.id), saving = state.saving.contains(painting.id);
     final content = CampusBusyContent(
       busy: saving,
-      label: saved ? '已保存' : '保存到相册',
+      label: saved ? '已保存' : campusIsOhos ? '保存到下载目录' : '保存到相册',
       busyLabel: '保存中',
       icon: CampusIcon(saved ? CampusIcons.check : CampusIcons.download),
       color: onDark ? Colors.white : null,

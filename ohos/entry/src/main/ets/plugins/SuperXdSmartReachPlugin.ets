@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { motion } from '@kit.MultimodalAwarenessKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -115,14 +116,14 @@ export class SuperXdSmartReachPlugin implements FlutterPlugin, MethodCallHandler
         this.listeningHolding = true;
         return;
       } catch (err) {
-        hilog.warn(0x0000, TAG, 'holdingHandChanged unavailable: %{public}s', JSON.stringify(err));
+        hilog.warn(0x0000, TAG, 'holdingHandChanged unavailable code=%{public}d', nativeErrorCode(err));
       }
     }
     try {
       motion.on('operatingHandChanged', this.onOperatingChanged);
       this.listeningOperating = true;
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'operatingHandChanged unavailable: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'operatingHandChanged unavailable code=%{public}d', nativeErrorCode(err));
     }
   }
 

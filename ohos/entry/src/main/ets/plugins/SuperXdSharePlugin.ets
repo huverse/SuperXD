@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileUri } from '@kit.CoreFileKit';
@@ -108,7 +109,7 @@ export class SuperXdSharePlugin implements FlutterPlugin, MethodCallHandler {
         hilog.warn(0x0000, TAG, 'harmonyShare target.share failed code=%{public}d', err.code);
       });
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'harmonyShare target.share threw: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'harmonyShare target.share threw code=%{public}d', nativeErrorCode(err));
     }
   };
 
@@ -196,12 +197,12 @@ export class SuperXdSharePlugin implements FlutterPlugin, MethodCallHandler {
       harmonyShare.on('knockShare', this.onShareTriggered);
       this.listening = true;
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'knockShare register failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'knockShare register failed code=%{public}d', nativeErrorCode(err));
     }
     try {
       harmonyShare.on('gesturesShare', this.onShareTriggered);
     } catch (err) {
-      hilog.debug(0x0000, TAG, 'gesturesShare register skipped: %{public}s', JSON.stringify(err));
+      hilog.debug(0x0000, TAG, 'gesturesShare register skipped code=%{public}d', nativeErrorCode(err));
     }
   }
 
@@ -244,7 +245,7 @@ export class SuperXdSharePlugin implements FlutterPlugin, MethodCallHandler {
         result.success(false);
       });
     } catch (err) {
-      hilog.error(0x0000, TAG, 'openSystemShare threw: %{public}s', JSON.stringify(err));
+      hilog.error(0x0000, TAG, 'openSystemShare threw code=%{public}d', nativeErrorCode(err));
       result.success(false);
     }
   }

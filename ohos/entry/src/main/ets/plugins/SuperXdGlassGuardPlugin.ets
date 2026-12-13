@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { bundleManager, common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { image } from '@kit.ImageKit';
@@ -95,7 +96,7 @@ export class SuperXdGlassGuardPlugin implements FlutterPlugin, MethodCallHandler
       const cappedVersion = store.getSync(KEY_CAPPED_VERSION, -1) as number;
       return cappedVersion === version;
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'guard check failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'guard check failed code=%{public}d', nativeErrorCode(err));
       return false;
     }
   }
@@ -177,7 +178,7 @@ export class SuperXdGlassGuardPlugin implements FlutterPlugin, MethodCallHandler
         }
         result.success(total === 0 ? 0.0 : dark / total);
       } catch (err) {
-        hilog.warn(0x0000, TAG, 'probe read failed: %{public}s', JSON.stringify(err));
+        hilog.warn(0x0000, TAG, 'probe read failed code=%{public}d', nativeErrorCode(err));
         try {
           pixelMap.release();
         } catch (_) {
@@ -185,7 +186,7 @@ export class SuperXdGlassGuardPlugin implements FlutterPlugin, MethodCallHandler
         result.success(null);
       }
     }).catch((err: Object) => {
-      hilog.warn(0x0000, TAG, 'probe snapshot failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'probe snapshot failed code=%{public}d', nativeErrorCode(err));
       result.success(null);
     });
   }

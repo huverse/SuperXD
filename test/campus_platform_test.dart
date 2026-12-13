@@ -16,6 +16,7 @@ import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/compact_storage.dart';
 import 'package:superxd/domain/course_widget.dart';
 import 'package:superxd/domain/nearby_radio.dart';
+import 'package:superxd/domain/ohos_selector_copy.dart';
 import 'package:superxd/domain/rollout.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/page/developer_page.dart';
@@ -60,6 +61,36 @@ void main() {
     expect(campusRelayPlatform, 'android');
     expect(campusSupportsInAppPackageInstall, isTrue);
     expect(campusUsesInProcessDownload, isFalse);
+  });
+
+  test('鸿蒙只查独立渠道，普通 APK 与 iOS 构建渠道不变', () {
+    for (final os in [CampusOs.android, CampusOs.ios, CampusOs.ohos]) {
+      debugCampusOsOverride = os;
+      expect(campusReleaseChannel(null), isNull);
+      for (final channel in ['production', 'alpha']) {
+        expect(campusReleaseChannel(channel), os == CampusOs.ohos ? 'ohos' : channel);
+      }
+    }
+  });
+
+  test('鸿蒙只移除文件选择器的临时副本和空目录，不跟随链接或触碰原件', () async {
+    debugCampusOsOverride = CampusOs.ohos;
+    final root = await Directory.systemTemp.createTemp('ohos-picker-');
+    addTearDown(() => root.delete(recursive: true));
+    final cache = await Directory('${root.path}/cache').create();
+    final original = await File('${root.path}/file_selector-123456/data').create(recursive: true);
+    final link = await Link('${cache.path}/file_selector-abcdef').create(original.parent.path);
+    for (final path in [original.path, '${link.path}/data', '', '${cache.path}/file_selector-123456/../../file_selector-123456/data']) {
+      await discardOhosSelectorCopy(path, cache);
+      expect(await original.exists(), isTrue);
+    }
+    final copy = await File('${cache.path}/file_selector-A1b2C3/data').create(recursive: true);
+    final extra = await File('${copy.parent.path}/another').create();
+    await discardOhosSelectorCopy(copy.path, cache);
+    expect(await extra.exists(), isTrue);
+    expect(await copy.exists(), isFalse);
+    await discardOhosSelectorCopy(extra.path, cache);
+    expect(await extra.parent.exists(), isFalse);
   });
 
   test('灰度配置放行 ohos 平台并支持按平台精准筛选', () {
@@ -130,6 +161,30 @@ void main() {
       execute: (sql) async => statements.add(sql),
     );
     expect(statements, isEmpty);
+  });
+
+  test('实况窗分别处理设备不支持、应用未获权益、系统开关关闭及开启，普通通知独立', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    debugCampusOsOverride = CampusOs.ohos;
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const reminder = MethodChannel('superxd/course_reminder');
+    const live = MethodChannel('superxd/course_live');
+    messenger.setMockMethodCallHandler(reminder, (_) async => {'notifications': true, 'limit': 28});
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(live, null);
+      messenger.setMockMethodCallHandler(reminder, null);
+    });
+    for (final (supported, entitled, enabled) in [(false, false, false), (true, false, false), (true, true, false), (true, true, true)]) {
+      messenger.setMockMethodCallHandler(live, (_) async => {
+        'supported': supported, 'entitled': entitled, 'live': supported && entitled, 'allowed': enabled,
+      });
+      final result = await NotificationReminders().capability();
+      expect(result.liveUnentitled, supported && !entitled);
+      expect(result.live, supported && entitled);
+      expect(result.liveAllowed, enabled);
+      expect(result.notifications, isTrue);
+      expect(result.limit, 28);
+    }
   });
 
   test('原生鸿蒙日志拉取命令输出 hdc file recv，且全部 Phase 2/3 原生通道正常调度', () async {

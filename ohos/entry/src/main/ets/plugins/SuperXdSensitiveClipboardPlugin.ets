@@ -1,3 +1,4 @@
+import { nativeErrorCode } from './NativeError';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
@@ -73,7 +74,7 @@ export class SuperXdSensitiveClipboardPlugin implements FlutterPlugin, MethodCal
       }, clearAfterMs);
       result.success(null);
     } catch (err) {
-      hilog.error(0x0000, TAG, 'copy failed: %{public}s', JSON.stringify(err));
+      hilog.error(0x0000, TAG, 'copy failed code=%{public}d', nativeErrorCode(err));
       result.error('SENSITIVE_CLIPBOARD', '复制没有完成', null);
     }
   }
@@ -97,7 +98,7 @@ export class SuperXdSensitiveClipboardPlugin implements FlutterPlugin, MethodCal
         board.clearDataSync();
       }
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'clearIfDue skipped: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'clearIfDue skipped code=%{public}d', nativeErrorCode(err));
     }
   }
 

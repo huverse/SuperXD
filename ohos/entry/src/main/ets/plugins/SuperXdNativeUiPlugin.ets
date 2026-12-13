@@ -1,3 +1,5 @@
+import { WindowOrientation } from './WindowOrientation';
+import { nativeErrorCode } from './NativeError';
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
 import { commonEventManager, deviceInfo, power } from '@kit.BasicServicesKit';
@@ -66,6 +68,12 @@ function formatIsoDay(date: Date): string {
  *   (`materialInfo`)
  */
 export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
+  private readonly orientation: WindowOrientation;
+
+  constructor(orientation: WindowOrientation) {
+    this.orientation = orientation;
+  }
+
   private channel: MethodChannel | null = null;
   private appContext: common.Context | null = null;
   private subscriber: commonEventManager.CommonEventSubscriber | null = null;
@@ -102,6 +110,9 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
 
   onMethodCall(call: MethodCall, result: MethodResult): void {
     switch (call.method) {
+      case 'cinemaLandscape':
+        this.orientation.setCinemaLandscape(call.argument('landscape') === true).then(() => result.success(null));
+        break;
       case 'lowPower':
         result.success(isPowerSaveMode());
         break;
@@ -138,13 +149,13 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
       this.subscriber = sub;
       commonEventManager.subscribe(sub, (err, _data) => {
         if (err) {
-          hilog.warn(0x0000, TAG, 'power mode event error: %{public}s', JSON.stringify(err));
+          hilog.warn(0x0000, TAG, 'power mode event error code=%{public}d', nativeErrorCode(err));
           return;
         }
         this.channel?.invokeMethod('lowPower', isPowerSaveMode());
       });
     }).catch((err: Object) => {
-      hilog.warn(0x0000, TAG, 'createSubscriber failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'createSubscriber failed code=%{public}d', nativeErrorCode(err));
     });
   }
 
@@ -177,7 +188,7 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
         this.appliedMode = colorMode;
       }
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'setColorMode failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'setColorMode failed code=%{public}d', nativeErrorCode(err));
     }
     const win = SuperXdHostState.getInstance().getMainWindow();
     if (win !== null) {
@@ -190,7 +201,7 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
           navigationBarContentColor: barContent,
         });
       } catch (err) {
-        hilog.warn(0x0000, TAG, 'setWindowSystemBarProperties failed: %{public}s', JSON.stringify(err));
+        hilog.warn(0x0000, TAG, 'setWindowSystemBarProperties failed code=%{public}d', nativeErrorCode(err));
       }
     }
   }
@@ -232,7 +243,7 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
         result.success(null);
       });
     } catch (err) {
-      hilog.error(0x0000, TAG, 'showAlert failed: %{public}s', JSON.stringify(err));
+      hilog.error(0x0000, TAG, 'showAlert failed code=%{public}d', nativeErrorCode(err));
       result.error('ALERT_FAILED', '对话框弹出失败', null);
     }
   }
@@ -288,7 +299,7 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
           finish(null);
         });
       } catch (err) {
-        hilog.error(0x0000, TAG, 'showActionMenu failed: %{public}s', JSON.stringify(err));
+        hilog.error(0x0000, TAG, 'showActionMenu failed code=%{public}d', nativeErrorCode(err));
         finish(null);
       }
       return;
@@ -324,7 +335,7 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
         },
       });
     } catch (err) {
-      hilog.error(0x0000, TAG, 'showMenu failed: %{public}s', JSON.stringify(err));
+      hilog.error(0x0000, TAG, 'showMenu failed code=%{public}d', nativeErrorCode(err));
       finish(null);
     }
   }
@@ -369,7 +380,7 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
         },
       });
     } catch (err) {
-      hilog.error(0x0000, TAG, 'showDatePicker failed: %{public}s', JSON.stringify(err));
+      hilog.error(0x0000, TAG, 'showDatePicker failed code=%{public}d', nativeErrorCode(err));
       finish(null);
     }
   }
@@ -384,7 +395,7 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
     win.setWindowPrivacyMode(enabled).then(() => {
       result.success(true);
     }).catch((err: Object) => {
-      hilog.warn(0x0000, TAG, 'setWindowPrivacyMode failed: %{public}s', JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'setWindowPrivacyMode failed code=%{public}d', nativeErrorCode(err));
       result.success(false);
     });
   }

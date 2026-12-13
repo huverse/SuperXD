@@ -1,3 +1,4 @@
+import { nativeErrorCode } from '../plugins/NativeError';
 import { preferences } from '@kit.ArkData';
 import { BackupExtensionAbility, BundleVersion, fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -61,7 +62,7 @@ export default class SuperXdBackupExtension extends BackupExtensionAbility {
     for (let i = 0; i < dynamicPaths.length; i++) {
       if (!this.isCoveredByStaticExcludes(dynamicPaths[i])) {
         uncovered += 1;
-        hilog.warn(0x0000, TAG, 'dynamic exclusion not covered by backup_config.json: %{public}s', dynamicPaths[i]);
+        hilog.warn(0x0000, TAG, 'dynamic exclusion not covered by backup_config.json');
       }
     }
     hilog.info(
@@ -138,7 +139,7 @@ export default class SuperXdBackupExtension extends BackupExtensionAbility {
         }
       }
     } catch (err) {
-      hilog.debug(0x0000, TAG, 'loadDynamicExclusions skipped: %{public}s', JSON.stringify(err));
+      hilog.debug(0x0000, TAG, 'loadDynamicExclusions skipped code=%{public}d', nativeErrorCode(err));
     }
     return out;
   }
@@ -220,7 +221,7 @@ export default class SuperXdBackupExtension extends BackupExtensionAbility {
       }
       return true;
     } catch (err) {
-      hilog.warn(0x0000, TAG, 'removePath failed path=%{public}s err=%{public}s', targetPath, JSON.stringify(err));
+      hilog.warn(0x0000, TAG, 'removePath failed code=%{public}d', nativeErrorCode(err));
       return false;
     }
   }

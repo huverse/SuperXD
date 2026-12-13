@@ -336,7 +336,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
             'none',
             0,
             false,
-            `Upgrade status could not be determined: ${err?.message ?? String(err)}`,
+            'Upgrade status could not be determined',
           ));
         });
         break;
@@ -643,14 +643,9 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
     if (err === null || err === undefined) {
       return 'unknown';
     }
-    const record = err as Record<string, Object>;
-    const code = record['code'];
-    const name = record['name'];
-    if (typeof code === 'number' || typeof code === 'string') {
-      return `code_${String(code)}`;
-    }
-    if (typeof name === 'string' && name.length > 0) {
-      return name;
+    const code = (err as Record<string, Object>)['code'];
+    if (typeof code === 'number' && Number.isSafeInteger(code)) {
+      return `code_${code}`;
     }
     return 'Error';
   }
@@ -1495,10 +1490,10 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
         }
         result.success('Data has been reset');
       }).catch((resetErr: Error) => {
-        result.error('RESET_ERROR', `resetOnError deleteAll failed: ${resetErr?.message ?? String(resetErr)}`, null);
+        result.error('RESET_ERROR', 'resetOnError deleteAll failed', null);
       });
       return;
     }
-    result.error(code, err?.message ?? String(err), err?.stack ?? null);
+    result.error(code, this.errorKind(err), null);
   }
 }
