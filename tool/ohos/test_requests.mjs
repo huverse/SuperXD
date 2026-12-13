@@ -56,3 +56,29 @@ test('只接受专用类型单条载荷，不把普通分享或未知内容交�
   assert.equal(f.events.length,1);
   assert.equal(f.events[0].args.get('value'),record.content);
 });
+
+test('小艺等待用户授权期间必须让 Ability 进入前台，授权后只答复原实例',async()=>{
+  const file = new URL('../../ohos/entry/src/main/ets/insightintents/SuperXdInsightExecutor.ets', import.meta.url);
+  const code = stripTypeScriptTypes(readFileSync(file,'utf8').replace(/^import [^;]+;/gm,'').replace('export default class','class'));
+  let respond,mode;
+  const sent=[];
+  const Executor=runInNewContext(code+'\nSuperXdInsightExecutor',{
+    InsightIntentExecutor:class {},deviceInfo:{sdkApiVersion:26},hilog:{info(){},warn(){}},
+    insightIntent:{ReturnMode:{FUNCTION:1}},
+    insightIntentProvider:{async sendExecuteResult(id,r){sent.push([id,r.code,r.result?.answer]);}},
+    SuperXdRequestsPlugin:{queryCourse:()=>new Promise(resolve=>respond=resolve)},
+  });
+  const instance=new Executor();
+  instance.context={instanceId:77,setReturnModeForUIAbilityForeground:m=>mode=m};
+  let free=false;
+  const callback=instance.onExecuteInUIAbilityForegroundMode('QueryNextCourse',{},{}).then(()=>free=true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(free,true);
+  assert.equal(mode,1);
+  assert.equal(sent.length,0);
+  instance.context.instanceId=88;
+  respond('fixture');
+  await callback;
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(sent,[[77,0,'fixture']]);
+});
