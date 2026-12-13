@@ -69,23 +69,31 @@ cd "$REPO_ROOT"
 mkdir -p .dart_tool
 exec 9>.dart_tool/ohos.lock
 flock -n 9 || { printf 'Another HarmonyOS build is running.\n' >&2; exit 1; }
-OHOS_LOCK_CACHE=".dart_tool/pubspec.lock.ohos"
+source "$SCRIPT_DIR/revisions.env"
+if [[ "$(git -C "$FLUTTER_OHOS_DIR" rev-parse HEAD)" != "$FLUTTER_OHOS_REVISION" ]]; then
+  printf '请使用 tool/ohos/revisions.env 指定的鸿蒙 Flutter SDK。\n' >&2
+  exit 1
+fi
 OVERRIDES_SRC="$REPO_ROOT/tool/ohos/pubspec_overrides.ohos.yaml"
 OVERRIDES_DST="$REPO_ROOT/pubspec_overrides.yaml"
 
 # Sparse-checkout only material_ui, cupertino_ui, and file_selector_ohos (~4MB vs >1GB mirror).
 FLUTTER_PKGS_DIR="$REPO_ROOT/.dart_tool/ohos_vendor/flutter_packages"
-FLUTTER_PKGS_REF="${SUPERXD_OHOS_FLUTTER_PKGS_REF:-oh-3.47.7-dev}"
-if [[ ! -f "$FLUTTER_PKGS_DIR/packages/material_ui/pubspec.yaml" || ! -f "$FLUTTER_PKGS_DIR/packages/cupertino_ui/pubspec.yaml" || ! -f "$FLUTTER_PKGS_DIR/packages/file_selector/file_selector_ohos/pubspec.yaml" ]]; then
-  echo "Fetching OHOS UI & file_selector packages via sparse-checkout ($FLUTTER_PKGS_REF)..."
-  rm -rf "$FLUTTER_PKGS_DIR"
+if [[ ! -e "$FLUTTER_PKGS_DIR" ]]; then
   mkdir -p "$(dirname "$FLUTTER_PKGS_DIR")"
-  git clone --depth 1 --filter=blob:none --sparse -b "$FLUTTER_PKGS_REF" \
-    https://gitcode.com/CPF-Flutter/flutter_packages.git "$FLUTTER_PKGS_DIR"
-  git -C "$FLUTTER_PKGS_DIR" sparse-checkout set \
-    packages/material_ui \
-    packages/cupertino_ui \
-    packages/file_selector/file_selector_ohos
+  vendor_stage="$(mktemp -d "${FLUTTER_PKGS_DIR}.XXXXXXXX")"
+  git -C "$vendor_stage" init -q
+  git -C "$vendor_stage" remote add origin https://gitcode.com/CPF-Flutter/flutter_packages.git
+  git -C "$vendor_stage" config remote.origin.promisor true
+  git -C "$vendor_stage" config remote.origin.partialclonefilter blob:none
+  git -C "$vendor_stage" sparse-checkout set packages/material_ui packages/cupertino_ui packages/file_selector/file_selector_ohos
+  git -C "$vendor_stage" fetch --depth 1 --filter=blob:none origin "$FLUTTER_PACKAGES_REVISION"
+  git -C "$vendor_stage" checkout -q --detach "$FLUTTER_PACKAGES_REVISION"
+  mv "$vendor_stage" "$FLUTTER_PKGS_DIR"
+fi
+if [[ "$(git -C "$FLUTTER_PKGS_DIR" rev-parse HEAD)" != "$FLUTTER_PACKAGES_REVISION" ]]; then
+  printf '鸿蒙 UI 包缓存版本不符，请移开 .dart_tool/ohos_vendor/flutter_packages 后重试。\n' >&2
+  exit 1
 fi
 
 # Prepare OHOS-aware native_toolchain_c so third-party C hooks (e.g. forge2d / Box2D) pass
@@ -102,7 +110,11 @@ if [[ ! -f "$NTC_MARKER" ]]; then
   if [[ -d "$CACHED_NTC" ]]; then
     cp -a "$CACHED_NTC/." "$NTC_DIR/"
   else
-    curl -fsSL "https://pub.dev/api/archives/native_toolchain_c-$NTC_VER.tar.gz" | tar -xz -C "$NTC_DIR"
+    archive="$(mktemp "$REPO_ROOT/.dart_tool/ntc.XXXXXXXX")"
+    curl -fsSL --max-time 90 "https://pub.dev/api/archives/native_toolchain_c-$NTC_VER.tar.gz" -o "$archive"
+    echo "90eaad8059ebc2004a63810a4696ea9acdb02473e47ed3b6b3bafb100ac77e31  $archive" | sha256sum -c -
+    tar -xzf "$archive" -C "$NTC_DIR"
+    rm -- "$archive"
   fi
   python3 - "$NTC_DIR/lib/src/cbuilder/run_cbuilder.dart" << 'PYEOF'
 import sys, pathlib
@@ -129,9 +141,9 @@ PYEOF
 fi
 
 snapshot="$(mktemp -d "${TMPDIR:-/tmp}/superxd-pub.XXXXXXXX")"
-files=(pubspec.lock pubspec_overrides.yaml .flutter-plugins-dependencies
+files=(ohos/entry/oh-package-lock.json5 pubspec.lock pubspec_overrides.yaml .flutter-plugins-dependencies
   .dart_tool/package_config.json .dart_tool/package_graph.json .dart_tool/version)
-mkdir -p "$snapshot/.dart_tool"
+mkdir -p "$snapshot/.dart_tool" "$snapshot/ohos/entry"
 for file in "${files[@]}"; do
   if [[ -e "$file" || -L "$file" ]]; then
     cp -a "$file" "$snapshot/$file"
@@ -141,9 +153,6 @@ cleanup() {
   local exit_code=$? file
   trap - EXIT INT TERM HUP
   mkdir -p .dart_tool
-  if [[ "$exit_code" == 0 && -f pubspec.lock && -f "$OVERRIDES_DST" ]]; then
-    cp -p pubspec.lock "$OHOS_LOCK_CACHE" || true
-  fi
   for file in "${files[@]}"; do
     rm -f "$file"
     if [[ -e "$snapshot/$file" || -L "$snapshot/$file" ]]; then
@@ -159,18 +168,10 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 rm -f "$OVERRIDES_DST"
 cp "$OVERRIDES_SRC" "$OVERRIDES_DST"
-OVERRIDES_HASH_FILE=".dart_tool/ohos_overrides.sha256"
-CUR_HASH="$(sha256sum "$OVERRIDES_SRC" | awk '{print $1}')"
-PREV_HASH="$(cat "$OVERRIDES_HASH_FILE" 2>/dev/null || true)"
-if [[ "$CUR_HASH" != "$PREV_HASH" ]]; then
-  rm -f "$OHOS_LOCK_CACHE"
-  printf '%s\n' "$CUR_HASH" > "$OVERRIDES_HASH_FILE"
-fi
-# Force pub to resolve against the OHOS SDK, even with a warm official cache.
-rm -f .dart_tool/package_config.json
-if [[ -f "$OHOS_LOCK_CACHE" ]]; then
-  cp -p "$OHOS_LOCK_CACHE" pubspec.lock
-fi
+# Copy only the registry subset of OHPM's lock. Local paths depend on the SDK and build mode.
+rm -f .dart_tool/package_config.json pubspec.lock ohos/entry/oh-package-lock.json5
+cp ohos/pubspec.lock pubspec.lock
+cp ohos/locks/oh-package-lock.json5 ohos/entry/oh-package-lock.json5
 
 # Determine OHOS target triple for third-party C build hooks (e.g. forge2d / Box2D).
 SUBCMD="${1:-}"
@@ -202,6 +203,8 @@ fi
 
 "$FLUTTER_OHOS_DIR/bin/flutter" "$@"
 if [[ "$SUBCMD" == build && "${2:-}" == hap ]]; then
+  cmp -s pubspec.lock ohos/pubspec.lock || { echo '鸿蒙 Dart 依赖偏离锁文件' >&2; exit 1; }
+  python3 -B "$SCRIPT_DIR/check_lock.py"
   # flutter build hap defaults to Release unless a debug or profile mode was requested.
   case " $* " in
     *" --debug "*|*" --profile "*) ;;

@@ -426,8 +426,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
       return;
     }
     if (SuperXdSecureStoragePlugin.migrationPromise !== null) {
-      await SuperXdSecureStoragePlugin.migrationPromise;
-      return;
+      return SuperXdSecureStoragePlugin.migrationPromise;
     }
     const task = this.runLegacyMigration(ctx);
     SuperXdSecureStoragePlugin.migrationPromise = task;
@@ -1231,8 +1230,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
   private async ensureKey(alias: string): Promise<void> {
     const existingLock = this.keyInitLocks.get(alias);
     if (existingLock !== undefined) {
-      await existingLock;
-      return;
+      return existingLock;
     }
     const promise = this.ensureKeyInternal(alias);
     this.keyInitLocks.set(alias, promise);

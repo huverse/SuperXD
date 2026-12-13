@@ -34,6 +34,16 @@ PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh build hap --profile -
 
 安装前用自己的调试证书和包含测试设备的描述文件签名。已有本机签名目录的维护者可用 `./tool/ohos/flutter_ohos.sh sign`。同签名可用 `hdc install -r` 覆盖安装。遇到签名不匹配时先核对应用来源，卸载会删除用户数据。
 
+### 依赖与原生检查
+
+本机构建与鸿蒙工作流使用 tool/ohos/revisions.env 中的 Flutter 和界面库提交。SDK 如已安装，先核对 git rev-parse HEAD。升级时在独立工作目录核对提交，更新两个引用与对应锁文件，保留主仓的 pubspec.yaml 和 pubspec.lock。
+
+- ohos/pubspec.lock 固定 Dart 包。三份 Git 依赖使用完整提交号。构建若重新解析出其他版本会失败。
+- ohos/locks/oh-package-lock.json5 只保存由 OHPM 下载的包，包含来源和完整性值。SDK 引擎与本地插件使用相对路径，随构建模式和工作目录变化，不写入此清单。构建时挂到 entry 模块，完成后核对，退出时还原本机原件。
+- 需要升级时在独立副本中用鸿蒙 SDK 重新解析。确认依赖变更和许可后，把新的 Dart 锁文件写到 ohos/pubspec.lock，在有完整 entry 锁文件的副本中执行 python3 -B tool/ohos/check_lock.py --update。切勿在普通工作区用鸿蒙锁文件覆盖主仓锁文件。
+- CI 在仓库变量 OHOS_CLT_SHA256 配置后开启原生构建。公开下载地址使用仓库变量 OHOS_CLT_URL，需保密时使用同名 Secret，不在外部贡献者的 PR 中传递。下载限定 HTTPS 并核对 SHA-256。缺少配置时仍运行隔离检查和工具测试，不视为已编译。
+- 在 ohos 目录运行 codelinter -e error -f json -o /tmp/superxd-ohos-lint.json entry/src/main/ets，检查报告中的 error。部分工具版本写出错误仍返回成功，工作流另行检查 JSON。
+
 ## 真机走查
 
 用普通 Profile 包，连接一台已解锁、已登录教务的测试手机，启动到「今天」。先让系统弹窗和通知收起。测试时保持亮屏，暂停手动操作。开始前确认没有正在编辑、播放、下载或付款的内容。服务地址与 VM 连接信息只留在本机。
