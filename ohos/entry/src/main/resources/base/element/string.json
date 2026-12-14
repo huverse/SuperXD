@@ -25,6 +25,10 @@
       "value": "用于面对面私信发现附近好友和收发卡片，以及连接住理生活水控设备"
     },
     {
+      "name": "perm_calendar_reason",
+      "value": "用于在系统日历的专属「SuperXD 课表」账户中写入、更新和清理课程日程"
+    },
+    {
       "name": "widget_course_name",
       "value": "今日课表"
     },
