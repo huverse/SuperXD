@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm';
 
 function load(file, name, api) {
   const src = readFileSync(new URL('../../ohos/entry/src/main/ets/' + file + '.ets', import.meta.url), 'utf8');
-  const script = stripTypeScriptTypes(src.replace(/^import [^;]+;/gm, '').replace(/^export /gm, ''));
+  const script = stripTypeScriptTypes(src.replace(/^import [^;]+;/gm, '').replace(/^export (?:default )?/gm, ''));
   return runInNewContext(script + '\n' + name, {
     hilog: {warn(){}, info(){}, debug(){}}, nativeErrorCode:e=>e.code ?? -1, ...api,
   });
@@ -265,4 +265,67 @@ test('系统额度不足单独回报已排条数，保留部分编号但不能�
     await f.replace('off', 0);
     assert.equal(f.active.size, 0);
   }
+});
+
+test('实例独立切换明日全部课，刷新保持，跨校园午夜失效，移除清理', () => {
+  const f = prefs();
+  let now = Date.UTC(2026, 11, 31, 15, 59);
+  class Clock extends Date { static now() { return now; } }
+  const store = load('widget/CourseWidgetStore', 'CourseWidgetStore', {...f, Date: Clock});
+  const sent = [];
+  const Form = load('widget/SuperXdFormAbility', 'SuperXdFormAbility', {
+    CourseWidgetStore: store, FormExtensionAbility: class {},
+    formInfo: {FormParam:{NAME_KEY:'name', IDENTITY_KEY:'id', DIMENSION_KEY:'dim'}},
+    formProvider: {async updateForm(id, data) { sent.push({id, data}); }},
+    formBindingData: {createFormBindingData: data => data},
+  });
+  const form = new Form();
+  const ctx = form.context = {getApplicationContext: () => ctx};
+  for (const id of ['1','2']) form.onAddForm({parameters:{name:'course_card', id, dim:4}});
+  const card = form.onAddForm({parameters:{name:'toolbox_card', id:'3', dim:2}});
+  assert.equal(card.dimension, 2);
+  assert.equal('header' in card, false);
+  assert.deepEqual([...store.getFormIds(ctx)], ['1','2']);
+  const item = {date:'2027-01-01',start:now+120000,end:now+180000,name:'示例',place:'',startText:'00:01',endText:'00:02'};
+  store.saveSnapshot(ctx, JSON.stringify({items:[{...item,date:'2026-12-31'}, ...Array(7).fill(item), {...item,date:'2027-01-02'}]}));
+  const toggle = () => form.onFormEvent('1','{"action":"toggleDay"}');
+  toggle();
+  assert.equal(sent.at(-1).data.header, '明日课表 · 共7节');
+  assert.equal(JSON.parse(sent.at(-1).data.rowsJson).length, 7);
+  form.onFormEvent('1','invalid');
+  assert.equal(sent.at(-1).data.dayOffset, 1);
+  assert.equal(store.getDayOffset(ctx, '2'), 0);
+  toggle();
+  assert.equal(sent.at(-1).data.dayOffset, 0);
+  store.saveSnapshot(ctx, JSON.stringify({items:[{...item,date:'2027-01-02'}]}));
+  toggle();
+  assert.equal(sent.at(-1).data.emptyHint, '明天没有课');
+  now += 60000;
+  form.onUpdateForm('1');
+  assert.equal(sent.at(-1).data.dayOffset, 0);
+  form.onUpdateForm('3');
+  assert.equal('rowsJson' in sent.at(-1).data, false);
+  toggle();
+  form.onRemoveForm('1');
+  form.onRemoveForm('3');
+  assert.equal(f.values.has('form_day_1'), false);
+  assert.equal(store.getFormIds(ctx,true).length, 0);
+});
+
+test('发布只更新课表，主题更新同时刷新工具卡且不附带课程', async () => {
+  const f = cards();
+  f.CourseWidgetStore.addFormId(f.ctx, 'tools', true);
+  f.CourseWidgetStore.toggleDay(f.ctx, '123');
+  await invoke(f.plugin, 'publish', {snapshot: '{"items":[]}'});
+  assert.deepEqual(f.sent.map(entry => entry.id), ['123']);
+  assert.equal(f.sent[0].binding.dayOffset, 1);
+  // 模拟偏好仍读到旧配色，工具卡应立即使用本次下发的主题。
+  const previous = JSON.stringify({mode:'dark',dark:{accent:0xff445566}});
+  const getSync = f.store.getSync;
+  f.store.getSync = (key, fallback) => key === 'theme_json' ? previous : getSync(key, fallback);
+  await invoke(f.plugin, 'theme', {theme: JSON.stringify({mode:'dark',dark:{accent:0xff112233}})});
+  assert.equal(f.sent.at(-1).id, 'tools');
+  assert.equal(f.sent.at(-1).binding.accentHex, '#112233');
+  assert.equal('primaryName' in f.sent.at(-1).binding, false);
+  assert.equal(f.CourseWidgetStore.buildToolboxBindData(f.ctx, 2).accentHex, '#445566');
 });

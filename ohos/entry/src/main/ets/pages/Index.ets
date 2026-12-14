@@ -1,3 +1,5 @@
+import { uniformTypeDescriptor } from '@kit.ArkData';
+import { SuperXdDropPlugin } from '../plugins/SuperXdDropPlugin';
 import common from '@ohos.app.ability.common';
 import { RectShape } from '@kit.ArkUI';
 import { HdsTabs, HdsTabsController, hdsMaterial } from '@kit.UIDesignKit';
@@ -212,6 +214,15 @@ struct Index {
     }
     .width('100%')
     .height('100%')
+    .allowDrop([
+      uniformTypeDescriptor.UniformDataType.PLAIN_TEXT,
+      uniformTypeDescriptor.UniformDataType.HYPERLINK,
+      uniformTypeDescriptor.UniformDataType.FILE_URI,
+      uniformTypeDescriptor.UniformDataType.FILE,
+      uniformTypeDescriptor.UniformDataType.IMAGE,
+      uniformTypeDescriptor.UniformDataType.PDF,
+    ])
+    .onDrop((event: DragEvent) => SuperXdDropPlugin.handleDropEvent(this.context, event))
   }
 
   onBackPress(): boolean {

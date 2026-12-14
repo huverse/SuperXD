@@ -19,7 +19,7 @@ const syncRecordsShortcutId = 'nav.sync_records';
 // 快捷入口的接线（人工决策见 toolbox/express/express_page.dart 的 _openIdentity）：百宝箱注册表里登记的入口（ToolboxShortcut）
 // 画好图标交给系统（长按应用图标的菜单、添加到桌面）；点了入口要去的页面先记在 pending，由账号应用等会话恢复好再推入（openShortcut）。
 // 入口 id 是「工具 id.入口 id」，页面是 /toolbox/工具 id/入口 id；子模块的入口同理（life.zhuli.scan，/toolbox/life/zhuli/scan）。
-// 顶层导航入口（nav.today / nav.sync_records）也走同一套冷热启动分发，热启动切回首页并清掉上方叠着的二级页。
+// 顶层导航入口（nav.*）也走同一套冷热启动分发，热启动切回首页并清掉上方叠着的二级页。
 class AppShortcuts {
   AppShortcuts({required this.port, required this.tools, required this.pixelRatio, this.cacheDirectory, this.renderIcons = true});
   final AppShortcutPort port;
@@ -45,6 +45,10 @@ class AppShortcuts {
     final location = switch (id) {
       todayShortcutId || '/today' => '/today',
       syncRecordsShortcutId || '/academic/records' => '/academic/records',
+      'nav.schedule' => '/schedule',
+      'nav.grades' => '/grades',
+      'nav.video_parse' => '/toolbox/short_video',
+      'nav.chaoxing' => '/toolbox/chaoxing',
       _ => _entries.where((entry) => entry.id == id).firstOrNull?.location,
     };
     if (location == null) {

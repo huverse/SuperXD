@@ -24,12 +24,13 @@ WidgetSnapshot widgetSnapshot(CourseOccurrences occurrences, {required DateTime 
   null => WidgetSnapshot(status: WidgetStatus.ready, until: until, items: occurrences.items.take(widgetItemLimit).toList()),
 };
 
-// 小组件配色（ARGB）：衬底、正文、次要文字。
+// 小组件配色（ARGB）：衬底、正文、次要文字和强调色。
 class WidgetPalette {
-  const WidgetPalette({required this.background, required this.text, required this.secondary});
+  const WidgetPalette({required this.background, required this.text, required this.secondary, this.accent});
   final int background;
   final int text;
   final int secondary;
+  final int? accent;
 }
 
 // 浅色、深色各一套；mode 为 system 时由小组件按系统深浅色挑选。

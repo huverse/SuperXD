@@ -8,6 +8,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
+import 'package:superxd/app_services.dart';
+import 'package:superxd/app_session.dart';
+import 'package:superxd/app_shell.dart';
+import 'package:superxd/application/quick_nav.dart';
+import 'package:superxd/local/quick_nav_memory.dart';
+import 'package:superxd/page/side_drawer.dart';
+import 'package:superxd/theme/campus_side_drawer.dart';
 import 'package:superxd/page/animated_branches.dart';
 import 'package:superxd/page/section_pages.dart';
 import 'package:superxd/page/shell_page.dart';
@@ -17,6 +24,8 @@ import 'package:superxd/theme/status_bar_scroll.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/native_glass.dart';
+import 'fixture_campus_gateway.dart';
+import 'page_fixture_support.dart';
 
 class _Probe extends StatefulWidget {
   const _Probe();
@@ -48,6 +57,47 @@ GoRouter _router() => GoRouter(initialLocation: '/0', routes: [
 ]);
 
 void main() {
+  testWidgets('鸿蒙在 840dp 切换常驻侧栏与右侧底栏，今天页仅窄屏提供侧栏按钮', (tester) async {
+    debugCampusOhosOverride = true;
+    debugCampusOhosApiVersion = 26;
+    addTearDown(() async {
+      debugCampusOhosOverride = null;
+      debugCampusOhosApiVersion = null;
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+    final fixtures = pageFixtures();
+    final session = AppSession(FixtureAccounts(FixtureCampusGateway(readText: (name) async => fixtures[name]!), signedIn: true));
+    await session.restore();
+    final nav = QuickNav(memory: FileQuickNavMemory.memory());
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(839, 800);
+    await tester.pumpWidget(SuperXdApp(session: session, backgroundPhase: .18, services: AppServices(quickNav: nav)));
+    await tester.pumpAndSettle();
+    for (final width in [839.0, 840.0, 1280.0, 390.0]) {
+      tester.view.physicalSize = Size(width, 800);
+      await tester.pumpAndSettle();
+      final wide = width >= 840;
+      expect(find.byType(CampusSideDrawer), wide ? findsNothing : findsOneWidget);
+      expect(find.byTooltip('侧栏'), wide ? findsNothing : findsOneWidget);
+      expect(find.byType(NativeTabBar), wide ? findsNothing : findsOneWidget);
+      if (wide) {
+        final panel = find.byType(SideDrawerPanel);
+        expect(tester.getSize(panel).width, 280);
+        expect(tester.getTopLeft(find.byType(DragNavigationBar)).dx, greaterThan(280));
+        await tester.tap(find.descendant(of: panel, matching: find.byTooltip('搜索')));
+        await tester.pumpAndSettle();
+        expect(find.text('搜索页面和功能'), findsOneWidget);
+        await tester.tap(find.byTooltip('关闭搜索'));
+        await tester.pumpAndSettle();
+      }
+      expect(tester.takeException(), isNull);
+    }
+    await tester.pumpWidget(const SizedBox());
+    session.dispose();
+    nav.dispose();
+  });
+
   setUp(() { _Probe.created = 0; _Probe.inset = -1; });
 
   testWidgets('鸿蒙晚收到 API 版本时无需点按即可启用原生底栏，保留已挂载分支', (tester) async {

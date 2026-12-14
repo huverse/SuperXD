@@ -91,11 +91,13 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
 
   private async refreshAllForms(ctx: common.Context, snapshot?: string, theme?: string): Promise<void> {
     const formIds = CourseWidgetStore.getFormIds(ctx);
+    const toolboxIds: Array<string> = theme === undefined ? [] : CourseWidgetStore.getFormIds(ctx, true);
     let incomplete = false;
-    for (const id of formIds) {
+    for (const id of formIds.concat(toolboxIds)) {
       try {
         const dim = CourseWidgetStore.getFormDimension(ctx, id);
-        const data = CourseWidgetStore.buildBindData(ctx, dim, snapshot, theme);
+        const data = toolboxIds.includes(id) ? CourseWidgetStore.buildToolboxBindData(ctx, dim, theme)
+          : CourseWidgetStore.buildBindData(ctx, dim, snapshot, theme, CourseWidgetStore.getDayOffset(ctx, id));
         await formProvider.updateForm(id, formBindingData.createFormBindingData(data));
       } catch (error) {
         const code = nativeErrorCode(error);

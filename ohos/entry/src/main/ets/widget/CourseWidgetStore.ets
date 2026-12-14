@@ -8,6 +8,7 @@ const TAG = 'CourseWidgetStore';
 const PREFS_NAME = 'superxd_course_widget';
 const KEY_SNAPSHOT = 'snapshot_json';
 const KEY_THEME = 'theme_json';
+const KEY_TOOLBOX_IDS = 'toolbox_form_ids';
 const KEY_FORM_IDS = 'form_ids';
 
 export interface WidgetCourseItem {
@@ -30,6 +31,7 @@ interface WidgetPaletteJson {
   background?: number;
   text?: number;
   secondary?: number;
+  accent?: number;
 }
 
 interface WidgetThemeJson {
@@ -45,8 +47,19 @@ export interface CourseCardRow {
   ongoing: boolean;
 }
 
-export interface CourseCardBindData {
+interface WidgetColors {
+  bgHex: string;
+  textHex: string;
+  subHex: string;
+  accentHex: string;
+}
+
+export interface ToolboxBindData extends WidgetColors {
   dimension: number;
+}
+
+export interface CourseCardBindData extends ToolboxBindData {
+  dayOffset: number;
   header: string;
   emptyHint: string;
   hasCourse: boolean;
@@ -59,10 +72,6 @@ export interface CourseCardBindData {
   secondaryPlace: string;
   hasSecondary: boolean;
   rowsJson: string;
-  bgHex: string;
-  textHex: string;
-  subHex: string;
-  accentHex: string;
   updatedAt: string;
 }
 
@@ -100,6 +109,34 @@ function openPrefs(context: common.Context): preferences.Preferences | null {
   }
 }
 
+function campusDateOffset(nowMs: number, days: number): string {
+  return campusTodayDate(nowMs + days * 86400000);
+}
+
+function widgetColors(context: common.Context, themeRaw: string): WidgetColors {
+  let theme: WidgetThemeJson = {};
+  if (themeRaw.length > 0) {
+    try {
+      theme = JSON.parse(themeRaw) as WidgetThemeJson;
+    } catch (_) {
+    }
+  }
+  let dark = theme?.mode === 'dark';
+  if (!dark && theme?.mode !== 'light') {
+    try {
+      dark = context.resourceManager.getConfigurationSync().colorMode === resourceManager.ColorMode.DARK;
+    } catch (_) {
+      // A form host can request a preview before an application window exists.
+    }
+  }
+  const palette = dark ? theme?.dark : theme?.light;
+  const bgHex = argbToHex(palette?.background, dark ? '#141B24' : '#EFF3F5');
+  const textHex = argbToHex(palette?.text, dark ? '#F1F5F9' : '#1F2937');
+  const subHex = argbToHex(palette?.secondary, dark ? '#94A3B8' : '#475569');
+  const accentHex = argbToHex(palette?.accent, dark ? '#99C8FF' : '#24598E');
+  return { bgHex: bgHex, textHex: textHex, subHex: subHex, accentHex: accentHex };
+}
+
 export class CourseWidgetStore {
   // 账号切换时即使持久化失败，也不能在下次刷新时重新读出旧账号的课。
   private static snapshotInvalid: boolean = false;
@@ -127,16 +164,22 @@ export class CourseWidgetStore {
     store.flushSync();
   }
 
-  static addFormId(context: common.Context, formId: string): void {
+  static addFormId(context: common.Context, formId: string, toolbox: boolean = false): void {
     try {
-      const ids = CourseWidgetStore.getFormIds(context);
-      if (ids.indexOf(formId) < 0) {
-        ids.push(formId);
-        const store = openPrefs(context);
-        if (!store) throw new Error('widget preferences unavailable');
-        store.putSync(KEY_FORM_IDS, ids.join(','));
-        store.flushSync();
+      const ids = CourseWidgetStore.getFormIds(context, toolbox);
+      const others = CourseWidgetStore.getFormIds(context, !toolbox);
+      const store = openPrefs(context);
+      if (!store) throw new Error('widget preferences unavailable');
+      // 系统复用已删除实例的编号时，先撤掉可能残存的旧类型登记。
+      if (others.includes(formId)) {
+        store.putSync(toolbox ? KEY_FORM_IDS : KEY_TOOLBOX_IDS, others.filter((id: string) => id !== formId).join(','));
+        store.deleteSync(`form_day_${formId}`);
       }
+      if (!ids.includes(formId)) {
+        ids.push(formId);
+        store.putSync(toolbox ? KEY_TOOLBOX_IDS : KEY_FORM_IDS, ids.join(','));
+      }
+      store.flushSync();
     } catch (err) {
       hilog.warn(0x0000, TAG, 'add form failed code=%{public}d', nativeErrorCode(err));
     }
@@ -144,13 +187,15 @@ export class CourseWidgetStore {
 
   static removeFormId(context: common.Context, formId: string): boolean {
     try {
-      const ids = CourseWidgetStore.getFormIds(context);
+      const toolbox = CourseWidgetStore.getFormIds(context, true).includes(formId);
+      const ids = CourseWidgetStore.getFormIds(context, toolbox);
       const next = ids.filter((id: string) => id !== formId);
       const store = openPrefs(context);
       if (!store) throw new Error('widget preferences unavailable');
       // 先清尺寸，失败时保留登记，下一轮仍能重试。
       store.deleteSync(`form_dim_${formId}`);
-      store.putSync(KEY_FORM_IDS, next.join(','));
+      store.deleteSync(`form_day_${formId}`);
+      store.putSync(toolbox ? KEY_TOOLBOX_IDS : KEY_FORM_IDS, next.join(','));
       store.flushSync();
       return true;
     } catch (err) {
@@ -159,11 +204,11 @@ export class CourseWidgetStore {
     }
   }
 
-  static getFormIds(context: common.Context): Array<string> {
+  static getFormIds(context: common.Context, toolbox: boolean = false): Array<string> {
     const store = openPrefs(context);
     // 读取失败时不能用空列表覆盖其他卡片，也不能向调用方报告已全部更新。
     if (!store) throw new Error('widget preferences unavailable');
-    const raw = store.getSync(KEY_FORM_IDS, '') as string;
+    const raw = store.getSync(toolbox ? KEY_TOOLBOX_IDS : KEY_FORM_IDS, '') as string;
     return raw.split(',').filter((id: string) => id.length > 0);
   }
 
@@ -192,7 +237,49 @@ export class CourseWidgetStore {
     }
   }
 
-  static buildBindData(context: common.Context, dimension: number = 3, snapshot?: string, paletteJson?: string): CourseCardBindData {
+  // 只记选择明日时的校园日期。跨日后自然回到默认视图。
+  static getDayOffset(context: common.Context, formId: string): number {
+    try {
+      return openPrefs(context)?.getSync(`form_day_${formId}`, '') === campusTodayDate(Date.now()) ? 1 : 0;
+    } catch (error) {
+      hilog.warn(0x0000, TAG, 'read day failed code=%{public}d', nativeErrorCode(error));
+      return 0;
+    }
+  }
+
+  static toggleDay(context: common.Context, formId: string): void {
+    const store = openPrefs(context);
+    if (!store) return;
+    const key = `form_day_${formId}`;
+    const today = campusTodayDate(Date.now());
+    if (store.getSync(key, '') === today) {
+      store.deleteSync(key);
+    } else {
+      store.putSync(key, today);
+    }
+    store.flushSync();
+  }
+
+  static buildToolboxBindData(context: common.Context, dimension: number, paletteJson?: string): ToolboxBindData {
+    let theme = paletteJson ?? '';
+    if (paletteJson === undefined) {
+      try {
+        theme = (openPrefs(context)?.getSync(KEY_THEME, '') as string) ?? '';
+      } catch (error) {
+        hilog.warn(0x0000, TAG, 'read theme failed code=%{public}d', nativeErrorCode(error));
+      }
+    }
+    const colors = widgetColors(context, theme);
+    return {
+      dimension: dimension,
+      bgHex: colors.bgHex,
+      textHex: colors.textHex,
+      subHex: colors.subHex,
+      accentHex: colors.accentHex,
+    };
+  }
+
+  static buildBindData(context: common.Context, dimension: number = 3, snapshot?: string, paletteJson?: string, dayOffset: number = 0): CourseCardBindData {
     const nowMs = Date.now();
     const today = campusTodayDate(nowMs);
     const updatedAt = campusClockText(nowMs);
@@ -213,30 +300,13 @@ export class CourseWidgetStore {
       throw new Error('widget preferences unavailable');
     }
 
-    let theme: WidgetThemeJson = {};
-    if (themeRaw.length > 0) {
-      try {
-        theme = JSON.parse(themeRaw) as WidgetThemeJson;
-      } catch (_) {
-      }
-    }
-    let dark = theme?.mode === 'dark';
-    if (!dark && theme?.mode !== 'light') {
-      try {
-        dark = context.resourceManager.getConfigurationSync().colorMode === resourceManager.ColorMode.DARK;
-      } catch (_) {
-        // A form host can request a preview before an application window exists.
-      }
-    }
-    const palette = dark ? theme?.dark : theme?.light;
-    const bgHex = argbToHex(palette?.background, dark ? '#141B24' : '#EFF3F5');
-    const textHex = argbToHex(palette?.text, dark ? '#F1F5F9' : '#1F2937');
-    const subHex = argbToHex(palette?.secondary, dark ? '#94A3B8' : '#475569');
-    const accentHex = dark ? '#99C8FF' : '#24598E';
-
+    const colors = widgetColors(context, themeRaw);
+    const tomorrow = dayOffset === 1;
+    const nextDate = campusDateOffset(nowMs, 1);
     const fallback: CourseCardBindData = {
       dimension: dimension,
-      header: '今日课表',
+      dayOffset: tomorrow ? 1 : 0,
+      header: tomorrow ? '明日课表' : '今日课表',
       emptyHint: '打开 SuperXD 同步课表',
       hasCourse: false,
       primaryBadge: '',
@@ -248,10 +318,10 @@ export class CourseWidgetStore {
       secondaryPlace: '',
       hasSecondary: false,
       rowsJson: '[]',
-      bgHex: bgHex,
-      textHex: textHex,
-      subHex: subHex,
-      accentHex: accentHex,
+      bgHex: colors.bgHex,
+      textHex: colors.textHex,
+      subHex: colors.subHex,
+      accentHex: colors.accentHex,
       updatedAt: updatedAt,
     };
 
@@ -290,13 +360,13 @@ export class CourseWidgetStore {
         if (it.date === today) {
           todayItems.push(it);
         }
-        if (it.end > nowMs) {
+        if (tomorrow ? it.date === nextDate : it.end > nowMs) {
           upcoming.push(it);
         }
       }
 
       if (upcoming.length === 0) {
-        fallback.emptyHint = todayItems.length > 0 ? '今天课程已全部结束' : '今天没有课';
+        fallback.emptyHint = tomorrow ? '明天没有课' : todayItems.length > 0 ? '今天课程已全部结束' : '今天没有课';
         return fallback;
       }
 
@@ -311,7 +381,7 @@ export class CourseWidgetStore {
       }
 
       const rows: Array<CourseCardRow> = [];
-      const maxRows = Math.min(targetDayItems.length, 6);
+      const maxRows = tomorrow ? targetDayItems.length : Math.min(targetDayItems.length, 6);
       for (let i = 0; i < maxRows; i++) {
         const r = targetDayItems[i];
         rows.push({
@@ -324,11 +394,12 @@ export class CourseWidgetStore {
 
       const hasSec = targetDayItems.length > 1;
       const sec = hasSec ? targetDayItems[1] : null;
-      const header = targetDate === today
+      const header = tomorrow ? `明日课表 · 共${targetDayItems.length}节` : targetDate === today
         ? `今日课表 · 剩余${targetDayItems.length}节`
         : `${targetDate.substring(5)} 课表 · 共${targetDayItems.length}节`;
       return {
         dimension: dimension,
+        dayOffset: tomorrow ? 1 : 0,
         header: header,
         emptyHint: '',
         hasCourse: true,
@@ -341,10 +412,10 @@ export class CourseWidgetStore {
         secondaryPlace: sec !== null ? (sec.place.length > 0 ? sec.place : '未标注地点') : '',
         hasSecondary: hasSec,
         rowsJson: JSON.stringify(rows),
-        bgHex: bgHex,
-        textHex: textHex,
-        subHex: subHex,
-        accentHex: accentHex,
+        bgHex: colors.bgHex,
+        textHex: colors.textHex,
+        subHex: colors.subHex,
+        accentHex: colors.accentHex,
         updatedAt: updatedAt,
       };
     } catch (err) {

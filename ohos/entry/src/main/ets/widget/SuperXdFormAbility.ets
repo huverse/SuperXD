@@ -1,3 +1,4 @@
+import { nativeErrorCode } from '../plugins/NativeError';
 import { Want } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { FormExtensionAbility, formBindingData, formInfo, formProvider } from '@kit.FormKit';
@@ -15,24 +16,45 @@ export default class SuperXdFormAbility extends FormExtensionAbility {
     const formId = want.parameters?.[formInfo.FormParam.IDENTITY_KEY] as string | undefined;
     const rawDim = want.parameters?.[formInfo.FormParam.DIMENSION_KEY] as number | undefined;
     const dim = typeof rawDim === 'number' && rawDim >= 2 && rawDim <= 4 ? rawDim : 3;
+    const toolbox = want.parameters?.[formInfo.FormParam.NAME_KEY] === 'toolbox_card';
     if (formId && formId.length > 0) {
-      CourseWidgetStore.addFormId(this.context, formId);
+      CourseWidgetStore.addFormId(this.context, formId, toolbox);
       CourseWidgetStore.saveFormDimension(this.context, formId, dim);
     }
-    const data = CourseWidgetStore.buildBindData(this.context, dim);
+    const data = toolbox ? CourseWidgetStore.buildToolboxBindData(this.context, dim)
+      : CourseWidgetStore.buildBindData(this.context, dim, undefined, undefined,
+        formId ? CourseWidgetStore.getDayOffset(this.context, formId) : 0);
     return formBindingData.createFormBindingData(data);
   }
 
   onUpdateForm(formId: string): void {
+    let toolbox: boolean;
+    try {
+      toolbox = CourseWidgetStore.getFormIds(this.context, true).includes(formId);
+      if (!toolbox && !CourseWidgetStore.getFormIds(this.context).includes(formId)) return;
+    } catch (error) {
+      hilog.warn(0x0000, TAG, 'read form failed code=%{public}d', nativeErrorCode(error));
+      return;
+    }
     const dim = CourseWidgetStore.getFormDimension(this.context, formId);
-    const data = CourseWidgetStore.buildBindData(this.context, dim);
+    const data = toolbox ? CourseWidgetStore.buildToolboxBindData(this.context, dim)
+      : CourseWidgetStore.buildBindData(this.context, dim, undefined, undefined,
+        formId ? CourseWidgetStore.getDayOffset(this.context, formId) : 0);
     const binding = formBindingData.createFormBindingData(data);
     formProvider.updateForm(formId, binding).catch((err: BusinessError) => {
       hilog.warn(0x0000, TAG, 'onUpdateForm failed code=%{public}d', err.code);
     });
   }
 
-  onFormEvent(formId: string, _message: string): void {
+  onFormEvent(formId: string, message: string): void {
+    try {
+      const params = JSON.parse(message) as Record<string, Object>;
+      if (params?.['action'] === 'toggleDay' && CourseWidgetStore.getFormIds(this.context).includes(formId)) {
+        CourseWidgetStore.toggleDay(this.context, formId);
+      }
+    } catch (error) {
+      hilog.warn(0x0000, TAG, 'form event failed code=%{public}d', nativeErrorCode(error));
+    }
     this.onUpdateForm(formId);
   }
 
