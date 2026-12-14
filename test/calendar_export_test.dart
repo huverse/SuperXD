@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -9,7 +10,9 @@ import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/course_occurrence.dart';
 import 'package:superxd/domain/ical.dart';
 import 'package:superxd/domain/schedule_store.dart';
+import 'package:superxd/page/calendar_export.dart';
 import 'package:superxd/page/schedule_page.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/campus_theme.dart';
 
 import 'fixture_campus_gateway.dart';
@@ -81,6 +84,134 @@ void main() {
     expect(() => buildIcal(term: _term, occurrences: List.filled(icalEventLimit + 1, occurrence), stamp: DateTime.utc(2026)), throwsArgumentError);
   });
 
+  group('鸿蒙系统日历', () {
+    Future<BuildContext> host(WidgetTester tester) async {
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold(body: SizedBox())));
+      return tester.element(find.byType(Scaffold));
+    }
+
+    testWidgets('课表菜单保留导出与分享，直写按校园日期换算毫秒并显示提醒', (tester) async {
+      debugCampusOhosOverride = true;
+      const channel = MethodChannel('superxd/calendar_export');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return {'ok': true, 'written': 2, 'removed': 1};
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(channel, null);
+        debugCampusOhosOverride = null;
+      });
+      final gateway = _Gateway(courses: [_course('实验课', weeks: [1, 3], teacher: '教师甲', place: '实验室')]);
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: SchedulePage(gateway: gateway)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('更多操作'));
+      await tester.pumpAndSettle();
+      // 鸿蒙端锚定玻璃菜单直接渲染，校验三项按序可见后点选「写入系统日历」。
+      final syncItem = find.text('写入系统日历');
+      final exportItem = find.text('导出到日历');
+      final shareItem = find.text('分享日历文件');
+      expect(syncItem, findsOneWidget);
+      expect(exportItem, findsOneWidget);
+      expect(shareItem, findsOneWidget);
+      expect(tester.getTopLeft(syncItem).dy, lessThan(tester.getTopLeft(exportItem).dy));
+      expect(tester.getTopLeft(exportItem).dy, lessThan(tester.getTopLeft(shareItem).dy));
+      await tester.tap(syncItem);
+      await tester.pumpAndSettle();
+      expect(calls.single.method, 'syncTerm');
+      final args = calls.single.arguments as Map;
+      expect(args['termKey'], '2026-0');
+      expect(args['termLabel'], _term.label);
+      expect(args['reminderMinutes'], 15);
+      final events = args['events'] as List;
+      expect(events, hasLength(2));
+      expect(events.first, {
+        'title': '实验课',
+        'location': '实验室',
+        'description': '教师：教师甲 · 第1周 · 第1–2节',
+        'startTime': DateTime.utc(2026, 9, 7).millisecondsSinceEpoch,
+        'endTime': DateTime.utc(2026, 9, 7, 1, 40).millisecondsSinceEpoch,
+      });
+      expect(events.last['startTime'], DateTime.utc(2026, 9, 21).millisecondsSinceEpoch);
+      expect(events.last['description'], contains('第3周'));
+      expect(find.text('已写入系统日历（2 节，课前 15 分钟提醒）'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('拒权与通道失败均由用户决定是否改用 .ics', (tester) async {
+      final context = await host(tester);
+      final open = _Open(null);
+      for (final denied in [true, false]) {
+        final pending = syncTermToOhosCalendar(context, term: _term, termStartDate: '2026-09-07',
+          bells: _bells, courses: [_course('实验课')], fallbackOpen: open.call,
+          sync: (_) async {
+            if (!denied) throw PlatformException(code: 'calendar_error');
+            return const OhosCalendarSyncResult(ok: false, permissionDenied: true);
+          });
+        await tester.pumpAndSettle();
+        expect(find.text(denied ? '未获日历权限' : '写入系统日历未完成'), findsOneWidget);
+        expect(open.calls, hasLength(denied ? 0 : 1));
+        expect(find.text('导出 .ics 文件'), findsOneWidget);
+        await tester.tap(find.text(denied ? '导出 .ics 文件' : '取消'));
+        await tester.pumpAndSettle();
+        await pending;
+      }
+      expect(open.calls.single.fileName, endsWith('.ics'));
+      expect(open.calls.single.content, contains('SUMMARY:实验课'));
+    });
+
+    testWidgets('缺开学日、空课表、缺作息、超限均在请求权限前拦截', (tester) async {
+      final context = await host(tester);
+      final course = _course('实验课');
+      var count = 0;
+      for (final (start, courses, bells, message) in [
+        (null, [course], _bells, '请先设置开学日。'),
+        ('2026-09-07', <CourseRecord>[], _bells, '这个学期没有课程。'),
+        ('2026-09-07', [course], <BellPeriod>[], '缺少作息时间，同步作息后才能写入。'),
+        ('2026-09-07', [_course('晚课', start: 9, end: 10)], _bells, '课程节次都不在作息时间里，无法写入。'),
+        ('2026-09-07', List.filled(icalEventLimit + 1, course), _bells, '上课次数超过 $icalEventLimit 次，无法写入。'),
+      ]) {
+        final pending = syncTermToOhosCalendar(context, term: _term, termStartDate: start, courses: courses, bells: bells,
+          sync: (_) async {
+            count++;
+            return const OhosCalendarSyncResult(ok: true);
+          });
+        await tester.pumpAndSettle();
+        expect(find.text(message), findsOneWidget);
+        await tester.tap(find.text('知道了'));
+        await tester.pumpAndSettle();
+        await pending;
+      }
+      expect(count, 0);
+    });
+
+    testWidgets('部分时段无法解析时先确认，继续后只写可解析时段，可不设提醒', (tester) async {
+      final context = await host(tester);
+      final calls = <Map<String, Object>>[];
+      for (final proceed in [false, true]) {
+        final pending = syncTermToOhosCalendar(context, term: _term, termStartDate: '2026-09-07',
+          bells: _bells, courses: [_course('实验课'), _course('晚课', start: 9, end: 10)], reminderMinutes: 0,
+          sync: (args) async {
+            calls.add(args);
+            return const OhosCalendarSyncResult(ok: true, written: 1);
+          });
+        await tester.pumpAndSettle();
+        expect(calls, isEmpty);
+        expect(find.textContaining('有 1 个时段'), findsOneWidget);
+        await tester.tap(find.text(proceed ? '继续写入' : '取消'));
+        await tester.pumpAndSettle();
+        await pending;
+      }
+      expect((calls.single['events'] as List).single['title'], '实验课');
+      expect(calls.single['reminderMinutes'], 0);
+      expect(find.text('已写入系统日历（1 节）'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+    });
+  });
+
   group('课表页导出', () {
     Future<_Open> open(WidgetTester tester, _Gateway gateway, {Object? failure}) async {
       final calendar = _Open(failure);
@@ -90,6 +221,7 @@ void main() {
       await tester.tap(find.byTooltip('更多操作'));
       await tester.pumpAndSettle();
       expect(find.text('课前提醒'), findsNothing);
+      expect(find.text('写入系统日历'), findsNothing);
       await tester.tap(find.text('导出到日历'));
       await tester.pumpAndSettle();
       return calendar;

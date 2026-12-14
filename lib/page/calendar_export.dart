@@ -13,6 +13,7 @@ import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/week.dart';
 import 'package:superxd/page/schedule_calendar.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -77,11 +78,19 @@ Future<void> exportTermCalendar(BuildContext context, {
   required List<CourseRecord> courses,
   required CalendarOpener open,
 }) async {
-  Future<void> notice(String text) async {
+  final result = await _prepareCalendar(context, termStartDate, bells, courses);
+  if (result == null || !context.mounted) return;
+  await _openIcal(context, term, result, open);
+}
+
+Future<CourseOccurrences?> _prepareCalendar(BuildContext context, String? termStartDate,
+    List<BellPeriod> bells, List<CourseRecord> courses, {bool writing = false}) async {
+  Future<CourseOccurrences?> notice(String text) async {
     if (context.mounted) await showCampusNotice(context, text);
+    return null;
   }
 
-  if (termStartDate == null) return notice('请先设置开学日。');
+  if (termStartDate == null || termStartDate.isEmpty) return notice('请先设置开学日。');
   if (courses.isEmpty) return notice('这个学期没有课程。');
   final result = courseOccurrences(
     courses: courses,
@@ -90,20 +99,101 @@ Future<void> exportTermCalendar(BuildContext context, {
     from: weekRange(termStartDate, 1).start,
     to: weekRange(termStartDate, maxCourseWeek(courses)).end,
   );
-  if (result.gap == OccurrenceGap.bells) return notice('缺少作息时间，同步作息后才能导出。');
-  if (result.items.isEmpty) return notice('课程节次都不在作息时间里，无法导出。');
-  if (result.items.length > icalEventLimit) return notice('上课次数超过 $icalEventLimit 次，无法导出。');
-  if (result.unresolved > 0) {
-    final proceed = await showCampusConfirm(context, title: '部分时段不会导出', message: '有 ${result.unresolved} 个时段的节次不在作息时间里，无法确定上课时间。', action: '继续导出');
-    if (!proceed || !context.mounted) return;
+  final action = writing ? '写入' : '导出';
+  // 全部节次都匹配不上也会返回 bells。写入时区分这两种情况，文件导出沿用原提示。
+  if (result.gap == OccurrenceGap.bells && (!writing || bells.isEmpty)) {
+    return notice('缺少作息时间，同步作息后才能$action。');
   }
+  if (result.items.isEmpty) return notice('课程节次都不在作息时间里，无法$action。');
+  if (result.items.length > icalEventLimit) return notice('上课次数超过 $icalEventLimit 次，无法$action。');
+  if (result.unresolved > 0) {
+    final proceed = await showCampusConfirm(context, title: '部分时段不会$action', message: '有 ${result.unresolved} 个时段的节次不在作息时间里，无法确定上课时间。', action: '继续$action');
+    if (!proceed || !context.mounted) return null;
+  }
+  return result;
+}
+
+Future<void> _openIcal(BuildContext context, TermRef term, CourseOccurrences result, CalendarOpener open) async {
   final label = term.label.isEmpty ? term.key : term.label;
   final fileName = 'SuperXD_课表_${label.replaceAll(RegExp(r'[\\/:*?"<>|\s]+'), '_')}.ics';
   try {
     await open(fileName, buildIcal(term: term, occurrences: result.items, stamp: DateTime.now()));
   } catch (error, stack) {
     campusLog('[CalendarExport] action=open errorType=${error.runtimeType}\n$stack');
-    return notice('无法打开日历，请稍后再试。');
+    if (context.mounted) await showCampusNotice(context, '无法打开日历，请稍后再试。');
+    return;
   }
   campusLog('[CalendarExport] action=export events=${result.items.length} unresolved=${result.unresolved}');
+}
+
+class OhosCalendarSyncResult {
+  const OhosCalendarSyncResult({required this.ok, this.written = 0, this.removed = 0, this.permissionDenied = false});
+
+  final bool ok;
+  final int written;
+  final int removed;
+  final bool permissionDenied;
+}
+
+typedef OhosCalendarSyncer = Future<OhosCalendarSyncResult> Function(Map<String, Object> arguments);
+
+Future<OhosCalendarSyncResult> _syncCalendar(Map<String, Object> arguments) async {
+  final reply = await _channel.invokeMapMethod<String, Object?>('syncTerm', arguments);
+  return OhosCalendarSyncResult(
+    ok: reply?['ok'] == true,
+    written: reply?['written'] as int? ?? 0,
+    removed: reply?['removed'] as int? ?? 0,
+    permissionDenied: reply?['reason'] == 'permission_denied',
+  );
+}
+
+Future<void> syncTermToOhosCalendar(BuildContext context, {
+  required TermRef term,
+  required String? termStartDate,
+  required List<BellPeriod> bells,
+  required List<CourseRecord> courses,
+  int reminderMinutes = 15,
+  OhosCalendarSyncer? sync,
+  CalendarOpener? fallbackOpen,
+}) async {
+  final result = await _prepareCalendar(context, termStartDate, bells, courses, writing: true);
+  if (result == null || !context.mounted || termStartDate == null) return;
+  final events = [
+    for (final item in result.items) {
+      'title': item.course.courseName,
+      'location': item.meeting.place,
+      'description': [
+        if (item.course.teacherName.isNotEmpty) '教师：${item.course.teacherName}',
+        '第${weekIndex(termStartDate, item.date)}周',
+        item.periods,
+      ].join(' · '),
+      // courseOccurrences 已经用 campusMoment 按校园时区换算成 UTC 绝对时刻。
+      'startTime': item.start.millisecondsSinceEpoch,
+      'endTime': item.end.millisecondsSinceEpoch,
+    },
+  ];
+  OhosCalendarSyncResult response;
+  try {
+    response = await showCampusWaiting(context, label: '正在写入系统日历', operation: () => (sync ?? _syncCalendar)({
+      'termKey': term.key,
+      'termLabel': term.label,
+      'reminderMinutes': reminderMinutes,
+      'events': events,
+    }));
+  } catch (error, stack) {
+    campusLog('[CalendarExport] action=sync errorType=${error.runtimeType}\n$stack');
+    response = const OhosCalendarSyncResult(ok: false);
+  }
+  if (!context.mounted) return;
+  if (response.ok) {
+    final reminder = reminderMinutes > 0 ? '，课前 $reminderMinutes 分钟提醒' : '';
+    showCampusToast(context, '已写入系统日历（${response.written} 节$reminder）');
+    return;
+  }
+  final export = await showCampusConfirm(context,
+    title: response.permissionDenied ? '未获日历权限' : '写入系统日历未完成',
+    message: response.permissionDenied ? '可以导出日历文件，手动导入课程。' : '日程可能不完整。请重新写入，或导出日历文件。',
+    action: '导出 .ics 文件',
+  );
+  if (export && context.mounted) await _openIcal(context, term, result, fallbackOpen ?? openCalendarFile);
 }

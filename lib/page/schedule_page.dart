@@ -421,6 +421,7 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
       if (widget.reminders != null) const CampusMenuItem(value: 'reminder', label: '课前提醒', icon: CampusIcons.reminder),
       if (campusOhos && campusOhosApiVersion >= 18)
         const CampusMenuItem(value: 'widget', label: '添加课表桌面卡片', icon: CampusIcons.today),
+      if (campusOhos && _term != null) const CampusMenuItem(value: 'syncCalendar', label: '写入系统日历', icon: CampusIcons.reminder),
       if (_term != null) const CampusMenuItem(value: 'export', label: '导出到日历', icon: CampusIcons.exportCalendar),
       if (campusOhos && _term != null) const CampusMenuItem(value: 'shareCalendar', label: '分享日历文件', icon: CampusIcons.share),
       if (_term != null && widget.social != null) const CampusMenuItem(value: 'share', label: '分享给好友', icon: CampusIcons.share),
@@ -434,8 +435,11 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
       case 'widget':
         final opened = await CampusOhosWidget.openFormManager();
         if (!opened && mounted) showCampusToast(context, '请长按桌面图标添加今日课表卡片');
-      case 'export' || 'shareCalendar' when !_knownSchedule:
+      case 'syncCalendar' || 'export' || 'shareCalendar' when !_knownSchedule:
         await _offerSync('这个学期还没有同步', year: _term?.xn);
+      case 'syncCalendar':
+        await syncTermToOhosCalendar(context, term: _term!, termStartDate: _start, bells: _bells, courses: _courses,
+          fallbackOpen: widget.openCalendar);
       case 'export' || 'shareCalendar':
         await exportTermCalendar(context, term: _term!, termStartDate: _start, bells: _bells, courses: _courses,
           open: action == 'shareCalendar' ? (name, content) => shareCalendarFile(context, name, content) : widget.openCalendar);
