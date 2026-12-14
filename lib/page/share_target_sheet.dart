@@ -81,6 +81,7 @@ class _ShareSheetState extends State<_ShareSheet> {
   bool _sending = false;
   bool get _started => _results.isNotEmpty;
 
+  Future<void> Function()? _shareCard;
   String? _armed;
   String? _owner;
 
@@ -102,7 +103,7 @@ class _ShareSheetState extends State<_ShareSheet> {
 
   void _clearSystemCard() {
     _expiry?.cancel();
-    if (_armed != null) unawaited(CampusOhosShare.clearKnock());
+    _shareCard = null;
     _armed = null;
     _owner = null;
   }
@@ -133,14 +134,13 @@ class _ShareSheetState extends State<_ShareSheet> {
       _expiry = Timer(const Duration(minutes: 5), () {
         if (mounted) setState(_clearSystemCard);
       });
-      final ready = await CampusOhosShare.setKnockText(title: title, text: text, expiresAt: expires);
-      if (!mounted || _armed != id || sender != widget.social.deviceId) return;
-      if (ready) {
-        setState(() {});
-      } else {
-        _clearSystemCard();
+      _shareCard = () async {
+        final ready = await CampusOhosShare.setKnockText(title: title, text: text, expiresAt: expires);
+        if (ready || !mounted || _armed != id || sender != widget.social.deviceId) return;
+        setState(_clearSystemCard);
+        if (ModalRoute.of(context)?.isCurrent != true || DateTime.now().millisecondsSinceEpoch >= expires) return;
         if (!await CampusOhosShare.shareText(title: title, text: text) && mounted) showCampusToast(context, '系统分享未完成');
-      }
+      };
     } catch (error, stack) {
       _clearSystemCard();
       campusLog('[ShareSheet] action=system_card errorType=${error.runtimeType}\n$stack');
@@ -216,7 +216,13 @@ class _ShareSheetState extends State<_ShareSheet> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => CampusKnockShareScope(
+    enabled: _shareCard != null,
+    onActivate: _shareCard ?? () async {},
+    child: _content(context),
+  );
+
+  Widget _content(BuildContext context) {
     final colors = CampusPalette.of(context);
     final failed = [for (final entry in _results.entries) if (entry.value != null && entry.value!.isNotEmpty) entry.key];
     final visibleFriends = _started ? [for (final friend in _friends) if (_results.containsKey(friend.deviceId)) friend] : _friends;

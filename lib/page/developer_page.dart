@@ -707,13 +707,11 @@ class _OhosTabBarComparePageState extends State<_OhosTabBarComparePage> {
   void initState() {
     super.initState();
     CampusSmartReach.retain();
-    unawaited(CampusOhosShare.setKnockText(title: 'SuperXD 原生鸿蒙', text: 'https://github.com/huverse/SuperXD', description: '碰一碰或隔空传送分享 SuperXD'));
   }
 
   @override
   void dispose() {
     CampusSmartReach.release();
-    unawaited(CampusOhosShare.clearKnock());
     super.dispose();
   }
 
@@ -738,8 +736,16 @@ class _OhosTabBarComparePageState extends State<_OhosTabBarComparePage> {
     SmartReachHand.unknown => '等待感知',
   };
 
+  static Future<void> _shareDemo() => CampusOhosShare.setKnockText(
+    title: 'SuperXD 原生鸿蒙',
+    text: 'https://github.com/huverse/SuperXD',
+    description: '碰一碰或隔空传送分享 SuperXD',
+  );
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => CampusKnockShareScope(onActivate: _shareDemo, child: _content(context));
+
+  Widget _content(BuildContext context) {
     final palette = CampusPalette.of(context);
     final bottomPad = MediaQuery.paddingOf(context).bottom;
     return CampusPrivacyGuard(

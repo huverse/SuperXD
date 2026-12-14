@@ -18,6 +18,7 @@ import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -470,8 +471,19 @@ class _EduPluginsPageState extends State<EduPluginsPage> {
     }
   }
 
+  // 只交给系统固定的公开教程，不拼学校、安装状态、权限或本机插件数据。
+  static Future<void> _shareTutorial() => CampusOhosShare.setKnockLink(
+    title: 'SuperXD 教务插件适配教程',
+    url: eduPluginTutorialUrl,
+  );
+
   @override
-  Widget build(BuildContext context) => ListenableBuilder(listenable: widget.plugins.changes, builder: (context, _) {
+  Widget build(BuildContext context) => CampusKnockShareScope(
+    onActivate: _shareTutorial,
+    child: _list(),
+  );
+
+  Widget _list() => ListenableBuilder(listenable: widget.plugins.changes, builder: (context, _) {
     final plugins = widget.plugins;
     final distribution = plugins.distribution;
     final developer = plugins.enabled;

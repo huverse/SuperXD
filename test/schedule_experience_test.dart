@@ -26,6 +26,7 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/native_glass.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 
@@ -47,6 +48,39 @@ const _pastTermStart = '2025-08-25';
 Widget app(Widget child) => MaterialApp(theme: campusTheme(), locale: const Locale('zh', 'CN'), supportedLocales: const [Locale('zh', 'CN')], localizationsDelegates: GlobalMaterialLocalizations.delegates, home: Scaffold(body: child));
 
 void main() {
+  testWidgets('鸿蒙课表偏离今天才显示跟手入口，切边不改变高度，点按回到今天并退订', (tester) async {
+    debugCampusOhosOverride = true;
+    const events = MethodChannel('superxd/smart_reach_events');
+    final calls = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(events, (call) async {
+      calls.add(call.method);
+      return null;
+    });
+    addTearDown(() {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(events, null);
+      CampusSmartReach.resetForTest();
+      debugCampusOhosOverride = null;
+    });
+    final today = campusToday();
+    await tester.pumpWidget(app(SchedulePage(gateway: _EveryDayGateway(start: mondayOf(today)))));
+    await tester.pumpAndSettle();
+    final back = find.text('回到今天');
+    expect(back, findsNothing);
+    tester.widget<DateRail>(find.byType(DateRail)).onSelect(formatIsoDate(parseIsoDate(today).add(const Duration(days: 1))));
+    await tester.pumpAndSettle();
+    final right = tester.getCenter(back);
+    CampusSmartReach.hand.value = SmartReachHand.left;
+    await tester.pumpAndSettle();
+    final left = tester.getCenter(back);
+    expect(left.dx, lessThan(right.dx));
+    expect(left.dy, right.dy);
+    await tester.tap(back);
+    await tester.pumpAndSettle();
+    expect(back, findsNothing);
+    expect(tester.widget<DateRail>(find.byType(DateRail)).selected, today);
+    expect(calls, ['listen', 'cancel']);
+  });
+
   testWidgets('鸿蒙课表菜单按系统版本显示桌面卡片入口，取消不打开，失败保留当前页并给出替代入口', (tester) async {
     debugCampusOhosOverride = true;
     debugCampusOhosApiVersion = 17;

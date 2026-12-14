@@ -6,6 +6,9 @@ import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show MethodChannel;
+import 'package:superxd/theme/campus_smart_reach.dart';
+import 'package:superxd/theme/native_glass.dart' show debugCampusOhosOverride;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -1999,6 +2002,34 @@ void main() {
       expect(cinemaCachedSpans(null, duration: hour, position: const Duration(minutes: 30), bufferEnd: const Duration(minutes: 36)), [(0.5, 0.6)]);
       expect(cinemaCachedSpans(null, duration: hour, position: const Duration(minutes: 30), bufferEnd: const Duration(minutes: 30)), isEmpty);
       expect(cinemaCachedSpans([(Duration.zero, const Duration(minutes: 6))], duration: Duration.zero, position: Duration.zero, bufferEnd: Duration.zero), isEmpty);
+    });
+
+    testWidgets('鸿蒙全屏锁定与解锁跟手，双手恢复左侧', (tester) async {
+      debugCampusOhosOverride = true;
+      const events = MethodChannel('superxd/smart_reach_events');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(events, (_) async => null);
+      addTearDown(() {
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(events, null);
+        CampusSmartReach.resetForTest();
+        debugCampusOhosOverride = null;
+      });
+      final player = Player(platformPlayer: _SeekRecorder()..state = PlayerState(duration: const Duration(minutes: 95)));
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: Scaffold(body: CinemaPlayerControls(
+        player: CinemaMpvEngine.wrap(player), title: '合成', subtitle: '', fullscreen: true, busy: false,
+        fit: CinemaFit.automatic, onFit: (_) {}, onBack: () {}, onFullscreen: () {},
+      ))));
+      final lock = find.byTooltip('锁定');
+      final left = tester.getCenter(lock);
+      CampusSmartReach.hand.value = SmartReachHand.right;
+      await tester.pumpAndSettle();
+      expect(tester.getCenter(lock).dx, greaterThan(left.dx));
+      await tester.tap(lock);
+      await tester.pump();
+      CampusSmartReach.hand.value = SmartReachHand.both;
+      await tester.pumpAndSettle();
+      expect(tester.getCenter(find.byTooltip('解锁')), left);
+      await tester.pumpWidget(const SizedBox());
+      await player.dispose();
     });
 
     // 人工决策见 cinema_player_controls.dart 文件头 11-21 那条（用户要求直接删除跳过片头）。

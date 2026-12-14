@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart' show SpringSimulation;
 import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/week.dart';
@@ -9,6 +10,8 @@ import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/glass_panel.dart';
 
@@ -55,6 +58,15 @@ class CompassLayout {
   final Size overlaySize;
   final Rect dialRect;
   final Rect hudRect;
+
+  // 读数和盘面共用安全边界与水平偏移，命中检测也使用平移后的圆心。
+  CompassLayout biased(double side, EdgeInsets safe) {
+    final room = side < 0
+        ? math.min(dialRect.left, hudRect.left) - safe.left
+        : overlaySize.width - math.max(dialRect.right, hudRect.right) - safe.right;
+    final shift = Offset(side * (room - CampusGap.large).clamp(0.0, radius * .36), 0);
+    return CompassLayout(overlaySize: overlaySize, dialRect: dialRect.shift(shift), hudRect: hudRect.shift(shift));
+  }
 
   double get diameter => dialRect.width;
   double get radius => dialRect.width / 2;
@@ -413,7 +425,9 @@ class TodayCompassController {
       builder: (_) => _TodayCompassOverlay(
         key: key,
         state: notifier,
-        onLayoutChanged: (layout) => _layout = layout,
+        onLayoutChanged: (layout) {
+          if (_state == notifier) _layout = layout;
+        },
         onUpdateVector: _applyVector,
         onResetNeutral: _resetToNeutral,
         onCommitCurrent: _commitAndClose,
@@ -441,7 +455,10 @@ class TodayCompassController {
     final layout = _layout;
     if (origin == null || notifier == null || layout == null || notifier.value.interactive) return;
     final deltaFromOrigin = globalPosition - origin;
-    if (deltaFromOrigin.distance >= 18.0) _holdMovedOut = true;
+    if (!_holdMovedOut && deltaFromOrigin.distance >= 18.0) {
+      _holdMovedOut = true;
+      _viewKey?.currentState?.freezeGrip();
+    }
     if (!_holdOnDial && globalPosition.dy >= layout.dialRect.top - 24.0) {
       _holdOnDial = true;
     }
@@ -487,6 +504,7 @@ class TodayCompassController {
     _holdOrigin = null;
     _holdOnDial = false;
     _holdMovedOut = false;
+    _viewKey?.currentState?.resumeGrip();
     notifier.value = notifier.value.copyWith(
       zone: CompassZone.neutral,
       selectedWeek: notifier.value.currentWeek,
@@ -656,7 +674,43 @@ class _TodayCompassOverlay extends StatefulWidget {
 }
 
 class _TodayCompassOverlayState extends State<_TodayCompassOverlay>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
+  AnimationController? _grip;
+  bool _frozen = false;
+
+  double get _side => switch (CampusSmartReach.hand.value) {
+    SmartReachHand.left => -1,
+    SmartReachHand.right => 1,
+    _ => 0,
+  };
+
+  void freezeGrip() {
+    _frozen = true;
+    _grip?.stop();
+  }
+
+  void resumeGrip() {
+    _frozen = false;
+    _moveGrip();
+  }
+
+  void _moveGrip() {
+    final grip = _grip;
+    if (grip == null || _closing || _frozen) return;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      grip.value = _side;
+    } else {
+      grip.animateWith(SpringSimulation(campusSmartReachSwapSpring, grip.value, _side, grip.velocity, snapToEnd: true));
+    }
+  }
+
+  void _releaseGrip() {
+    if (_grip == null) return;
+    CampusSmartReach.hand.removeListener(_moveGrip);
+    CampusSmartReach.release();
+    _grip!.stop();
+  }
+
   late final _controller = AnimationController(
     vsync: CampusFirstFrameVsync(this),
     duration: const Duration(milliseconds: 220),
@@ -678,6 +732,11 @@ class _TodayCompassOverlayState extends State<_TodayCompassOverlay>
   @override
   void initState() {
     super.initState();
+    if (campusOhos) {
+      CampusSmartReach.retain();
+      _grip = AnimationController.unbounded(vsync: this, value: _side);
+      CampusSmartReach.hand.addListener(_moveGrip);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _closing) return;
       if (MediaQuery.disableAnimationsOf(context)) {
@@ -691,6 +750,7 @@ class _TodayCompassOverlayState extends State<_TodayCompassOverlay>
   Future<void> close() async {
     if (_closing) return;
     _closing = true;
+    _releaseGrip();
     if (!mounted || MediaQuery.disableAnimationsOf(context)) {
       _controller.value = 0;
       return;
@@ -700,6 +760,8 @@ class _TodayCompassOverlayState extends State<_TodayCompassOverlay>
 
   @override
   void dispose() {
+    if (!_closing) _releaseGrip();
+    _grip?.dispose();
     _scale.dispose();
     _reveal.dispose();
     _controller.dispose();
@@ -733,7 +795,7 @@ class _TodayCompassOverlayState extends State<_TodayCompassOverlay>
               safePadding: media.padding,
               anchorRect: current.anchorRect,
             );
-            widget.onLayoutChanged(layout);
+            var activeLayout = layout;
             final radius = layout.radius;
             final hubDeadzone = radius * .30;
 
@@ -750,19 +812,19 @@ class _TodayCompassOverlayState extends State<_TodayCompassOverlay>
               palette: palette,
             );
 
-            final content = Stack(
-              children: [
-                // 轻压暗遮罩（无整屏逐帧模糊，遵守弹窗遮罩人工决策）。
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: AnimatedBuilder(
-                      animation: _reveal,
-                      builder: (context, _) => ColoredBox(
-                        color: Colors.black.withValues(alpha: (palette.isDark ? .42 : .20) * _reveal.value),
-                      ),
-                    ),
+            // 轻压暗遮罩（无整屏逐帧模糊）。
+            final backdrop = Positioned.fill(
+              child: IgnorePointer(
+                child: AnimatedBuilder(
+                  animation: _reveal,
+                  builder: (context, _) => ColoredBox(
+                    color: Colors.black.withValues(alpha: (palette.isDark ? .42 : .20) * _reveal.value),
                   ),
                 ),
+              ),
+            );
+            final content = Stack(
+              children: [
                 // 独立悬浮读数 HUD：固定在罗盘上方，无论拇指在罗盘上如何旋转或顶栏如何横滑都绝不挡住视线。
                 Positioned(
                   left: layout.hudRect.left,
@@ -820,22 +882,39 @@ class _TodayCompassOverlayState extends State<_TodayCompassOverlay>
               ],
             );
 
-            if (!current.interactive) return content;
+            // 弹簧帧只平移盘面与读数，遮罩保持原位，拖动期间冻结视觉与命中圆心。
+            Widget positioned = content;
+            if (_grip case final grip?) {
+              positioned = AnimatedBuilder(
+                animation: grip,
+                child: content,
+                builder: (_, child) {
+                  activeLayout = layout.biased(grip.value.clamp(-1.0, 1.0), media.padding);
+                  widget.onLayoutChanged(activeLayout);
+                  return Transform.translate(offset: activeLayout.dialCenter - layout.dialCenter, child: child);
+                },
+              );
+            } else {
+              widget.onLayoutChanged(layout);
+            }
+            final overlay = Stack(children: [backdrop, positioned]);
+            if (!current.interactive) return overlay;
 
             // 留驻交互态由整屏统一接管手势：起手位于罗盘或外围缓冲环内即开始旋转追踪，
             // 拖动过程中即使手指滑出圆环也能继续顺滑控周（半径越大角度越细腻）、绝不断触；点圆盘外或圆心关闭。
             return GestureDetector(
               behavior: HitTestBehavior.opaque,
               onPanStart: (details) {
-                final delta = details.localPosition - layout.dialCenter;
+                final delta = details.localPosition - activeLayout.dialCenter;
                 if (delta.distance <= radius + 72.0) {
+                  freezeGrip();
                   _panning = true;
                   widget.onUpdateVector(delta, deadzone: hubDeadzone);
                 }
               },
               onPanUpdate: (details) {
                 if (!_panning) return;
-                widget.onUpdateVector(details.localPosition - layout.dialCenter, deadzone: hubDeadzone);
+                widget.onUpdateVector(details.localPosition - activeLayout.dialCenter, deadzone: hubDeadzone);
               },
               onPanEnd: (_) {
                 if (!_panning) return;
@@ -849,10 +928,11 @@ class _TodayCompassOverlayState extends State<_TodayCompassOverlay>
               onPanCancel: () {
                 if (!_panning) return;
                 _panning = false;
+                resumeGrip();
                 widget.onResetNeutral();
               },
               onTapUp: (details) {
-                final delta = details.localPosition - layout.dialCenter;
+                final delta = details.localPosition - activeLayout.dialCenter;
                 if (delta.distance > radius + 24.0 || delta.distance < hubDeadzone) {
                   widget.onCancel();
                   return;
@@ -864,7 +944,7 @@ class _TodayCompassOverlayState extends State<_TodayCompassOverlay>
                   widget.onCommitCurrent();
                 }
               },
-              child: content,
+              child: overlay,
             );
           },
         ),
