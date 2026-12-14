@@ -1,3 +1,4 @@
+import { SuperXdCaptchaPlugin } from '../plugins/SuperXdCaptchaPlugin';
 import { SuperXdDownloadPlugin } from '../plugins/SuperXdDownloadPlugin';
 import { SuperXdRequestsPlugin } from '../plugins/SuperXdRequestsPlugin';
 import { AbilityConstant, Want } from '@kit.AbilityKit';
@@ -74,6 +75,7 @@ export default class EntryAbility extends FlutterAbility {
       plugins.add(new SuperXdSharePlugin());
       plugins.add(new SuperXdRequestsPlugin());
       plugins.add(new SuperXdDownloadPlugin());
+      plugins.add(new SuperXdCaptchaPlugin());
       plugins.add(new SuperXdCalendarExportPlugin());
       plugins.add(new SuperXdLocationPlugin());
       plugins.add(new SuperXdChaoxingDevicePlugin());

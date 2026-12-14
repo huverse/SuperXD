@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
@@ -101,11 +102,13 @@ class _PangguaiPageState extends State<PangguaiPage> {
     if (!mounted) return false;
     await waitForCampusRouteSettle(context);
     if (!mounted) return false;
+    // 长文案：首次使用易盾前明确披露验证用途和信息类别。
+    final verification = campusIsOhos ? '验证会用到网络类型、连接状态、IP 地址和运营商信息，也可能使用设备品牌、名称、型号与系统配置。' : '';
     final agreed = await showCampusConfirm(
       context,
       title: '使用胖乖生活',
       // 长文案：第三方账号的同意说明，写清发给谁、存什么、用到什么权限。
-      message: '手机号和短信验证码直接发给胖乖生活（qiekj.com），登录凭据存在本机的系统安全存储。胖乖要人机验证时，由网易易盾的验证组件弹出。\n\n'
+      message: '手机号和短信验证码直接发给胖乖生活（qiekj.com），登录凭据存在本机的系统安全存储。胖乖要人机验证时，由网易易盾的验证组件弹出。$verification\n\n'
           '找附近门店和打开设备时读一次手机位置，下单时才发给胖乖。饮水机的水卡由胖乖的合作方 apwork.cn 提供，充值在支付宝小程序里完成。订单和余额不在本机保存。\n\n'
           '胖乖生活是第三方服务，与本应用无关。只用本人的账号，并遵守它的服务条款。',
       action: '同意并继续',

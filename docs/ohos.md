@@ -178,3 +178,9 @@ PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh sign-sandbox upgrade
 1. 在 build/ohos/sandbox/legacy 中同时安装两份签名 HAP，运行上文的 aa test 命令。确认 seedUpstream 由旧上游实现写入并读回合成值，结束测试进程。
 2. 保留数据，从 build/ohos/sandbox/upgrade 同签覆盖两份 HAP，运行同一命令。migrateAfterInstall 必须先查到待恢复，再核对合成凭据、冲突键的归属、迁移后状态和删除。未通过上一阶段不得把空库结果作为升级成功。
 3. 两组测试只检查存储实现跨安装的迁移，不等同于整份历史发行包、系统备份或跨设备恢复。在用手机上禁止卸载日常版或清除其数据。不具备独立描述文件时只核对未签名产物。
+
+## 胖乖生活人机验证
+
+- 使用[网易易盾鸿蒙 SDK](https://support.dun.163.com/documents/15588062143475712?docId=976931619432841216)。依赖版本与完整性值见 ohos/locks/oh-package-lock.json5，来源为[华为云 OHPM 镜像](https://repo.huaweicloud.com/ohpm/@yidun%2fcaptcha)。仅胖乖要求人机验证时初始化。关闭原生异常统计和调试日志，按[易盾隐私合规指引](https://support.dun.163.com/documents/15588062143475712?docId=852266392155979776)说明必要的网络信息。
+- 验证窗口载入上限 15 秒，显示后等待操作最多 120 秒。主动关闭、退后台或解绑取消当前请求。成功结果只交给本次登录流程，异常与超时只回传错误码。未获取通过结果时不继续本次短信或登录。
+- 运行 `node --test tool/ohos/test_captcha.mjs` 模拟回调顺序。真机核对免验证、需验证、用户取消、超时与失败，需用户本人在手机上输入，期间停止采集和操作。实际业务 ID 和 2in1 的支持范围尚待现场核实。

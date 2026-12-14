@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/toolbox/life/life_alipay.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_captcha.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_client.dart';
@@ -42,7 +43,8 @@ class PangguaiService implements ToolboxService {
   static const serviceId = 'life.pangguai';
   // 第一次发验证码前的同意说明的版本，说明有实质变化就加一档。
   // pangguai-2（11-28）：写明打开设备时先读一次位置、下单时才发给胖乖。
-  static const consentVersion = 'pangguai-2';
+  // 原生鸿蒙启用易盾时，先明确说明验证会用到的网络与设备信息。
+  static String get consentVersion => campusIsOhos ? 'pangguai-ohos-3' : 'pangguai-2';
 
   static Future<PangguaiService> open(ToolboxServiceContext context) async =>
       PangguaiService(vault: SecurePangguaiVault(), devices: PangguaiDeviceStore.file(File('${context.base.path}/pangguai_devices.json')));
