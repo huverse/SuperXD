@@ -107,7 +107,6 @@ class _FriendAddPageState extends State<FriendAddPage> {
     _social.removeListener(_detectNew);
     _ticker?.cancel();
     _remaining.dispose();
-    unawaited(CampusOhosShare.clearKnock());
     _brightness(ScreenBrightness.instance.resetApplicationScreenBrightness);
     final code = _code;
     if (code != null && _computeRemaining(code) > 0) unawaited(_social.revokeInvite(code.inviteId));
@@ -117,7 +116,7 @@ class _FriendAddPageState extends State<FriendAddPage> {
   Future<void> _create() async {
     final previous = _code;
     _ticker?.cancel();
-    if (previous != null) unawaited(CampusOhosShare.clearKnock());
+    _inviteShare = null;
     setState(() {
       _creating = true;
       _error = null;
@@ -138,12 +137,13 @@ class _FriendAddPageState extends State<FriendAddPage> {
       });
       final remainingMs = code.expiresAt - _social.serverNow;
       if (remainingMs > 0) {
-        unawaited(CampusOhosShare.setKnockText(
+        final expires = DateTime.now().millisecondsSinceEpoch + remainingMs;
+        _inviteShare = () => CampusOhosShare.setKnockText(
           title: '添加 SuperXD 好友',
           text: encoded,
           description: _social.profile?.nickname ?? '碰一碰即可添加好友',
-          expiresAt: DateTime.now().millisecondsSinceEpoch + remainingMs,
-        ));
+          expiresAt: expires,
+        );
         _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
           if (!mounted) {
             _ticker?.cancel();
@@ -153,7 +153,7 @@ class _FriendAddPageState extends State<FriendAddPage> {
           _remaining.value = next;
           if (next <= 0) {
             _ticker?.cancel();
-            unawaited(CampusOhosShare.clearKnock());
+            setState(() => _inviteShare = null);
           }
         });
       }
@@ -194,8 +194,16 @@ class _FriendAddPageState extends State<FriendAddPage> {
     }
   }
 
+  Future<void> Function()? _inviteShare;
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => CampusKnockShareScope(
+    enabled: _inviteShare != null,
+    onActivate: _inviteShare ?? () async {},
+    child: _content(context),
+  );
+
+  Widget _content(BuildContext context) {
     final colors = CampusPalette.of(context);
     // 二维码固定画在浅色配色的卡片底与正文色上：深色模式下反色的二维码不少扫码器认不出。
     final light = CampusPalette.byId(colors.id);

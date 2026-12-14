@@ -1,6 +1,13 @@
+import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
+import 'package:superxd/theme/native_glass.dart';
 
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -31,6 +38,72 @@ class _PanachePreviewPageState extends State<PanachePreviewPage> {
   late int _index = widget.initialIndex.clamp(0, widget.pages.length - 1);
   bool _exporting = false;
 
+  File? _preview;
+  int _generation = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    if (campusOhos) unawaited(_preparePage());
+  }
+
+  @override
+  void didUpdateWidget(PanachePreviewPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.pages != widget.pages) {
+      _index = _index.clamp(0, widget.pages.length - 1);
+      if (campusOhos) unawaited(_preparePage());
+    }
+  }
+
+  void _turn(int delta) {
+    setState(() => _index += delta);
+    if (campusOhos) unawaited(_preparePage());
+  }
+
+  // 导出暂存文件交付后即删。仅为正在看的那一页另建私有临时副本，旧写入不能覆盖新页。
+  Future<void> _preparePage() async {
+    final generation = ++_generation;
+    final bytes = widget.pages[_index];
+    final previous = _preview;
+    _preview = null;
+    if (previous != null) unawaited(_remove(previous.parent));
+    const png = [137, 80, 78, 71, 13, 10, 26, 10];
+    if (bytes.length <= png.length || bytes.length > panacheMaxResultBytes) return;
+    for (var i = 0; i < png.length; i++) {
+      if (bytes[i] != png[i]) return;
+    }
+    Directory? folder;
+    try {
+      final cache = await getTemporaryDirectory();
+      if (!mounted || generation != _generation) return;
+      folder = await cache.createTemp('panache_share_');
+      final file = File('${folder.path}/preview.png');
+      await file.writeAsBytes(bytes, flush: true);
+      if (!mounted || generation != _generation) return;
+      setState(() => _preview = file);
+      folder = null;
+    } catch (error, stack) {
+      campusLog('[Panache] action=preview_share errorType=${error.runtimeType}\n$stack');
+    } finally {
+      if (folder != null) await _remove(folder);
+    }
+  }
+
+  Future<void> _remove(Directory folder) async {
+    try {
+      await folder.delete(recursive: true);
+    } on FileSystemException catch (error, stack) {
+      campusLog('[Panache] action=preview_cleanup errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_preview case final file?) unawaited(_remove(file.parent));
+    super.dispose();
+  }
+
   Future<void> _triggerExport(PanacheExportFormat format) async {
     if (_exporting) return;
     setState(() => _exporting = true);
@@ -43,6 +116,16 @@ class _PanachePreviewPageState extends State<PanachePreviewPage> {
 
   @override
   Widget build(BuildContext context) {
+    final file = _preview;
+    return CampusKnockShareScope(
+      enabled: file != null,
+      payloadKey: file?.path,
+      onActivate: () => CampusOhosShare.setKnockFile(title: '手写文档', path: file!.path, mimeType: 'image/png'),
+      child: _content(context),
+    );
+  }
+
+  Widget _content(BuildContext context) {
     final palette = CampusPalette.of(context);
     final total = widget.pages.length;
     return Scaffold(
@@ -101,7 +184,7 @@ class _PanachePreviewPageState extends State<PanachePreviewPage> {
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           OutlinedButton.icon(
-                            onPressed: _index > 0 ? () => setState(() => _index--) : null,
+                            onPressed: _index > 0 ? () => _turn(-1) : null,
                             icon: const CampusIcon(CampusIcons.previous),
                             label: const Text('上一页'),
                           ),
@@ -115,7 +198,7 @@ class _PanachePreviewPageState extends State<PanachePreviewPage> {
                           ),
                           const SizedBox(width: CampusGap.medium),
                           OutlinedButton.icon(
-                            onPressed: _index < total - 1 ? () => setState(() => _index++) : null,
+                            onPressed: _index < total - 1 ? () => _turn(1) : null,
                             icon: const CampusIcon(CampusIcons.next),
                             label: const Text('下一页'),
                           ),

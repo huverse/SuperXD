@@ -12,6 +12,9 @@ import 'package:superxd/domain/ical.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/week.dart';
 import 'package:superxd/page/schedule_calendar.dart';
+import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 
 // 把一份日历文件交给日历应用；测试注入假实现。
@@ -21,14 +24,48 @@ const _channel = MethodChannel('superxd/calendar_export');
 
 // 写进缓存下的固定文件夹，由原生侧以“打开”交给日历应用导入（日历的导入入口不接分享），没有可导入的应用时退回系统分享。
 // 对方在启动后才读取文件，不能交出即删：每次导出前清空文件夹，本机只留最近一份。
-Future<void> openCalendarFile(String fileName, String content) async {
+Future<File> _writeCalendarFile(String fileName, String content) async {
   final folder = Directory(path.join((await getTemporaryDirectory()).path, 'calendar_export'));
   if (await folder.exists()) await folder.delete(recursive: true);
   await folder.create(recursive: true);
   final file = File(path.join(folder.path, fileName));
   await file.writeAsString(content, flush: true);
+  return file;
+}
+
+Future<void> openCalendarFile(String fileName, String content) async {
+  final file = await _writeCalendarFile(fileName, content);
   final target = await _channel.invokeMethod<String>('open', {'path': file.path});
   campusLog('[CalendarExport] action=open target=$target');
+}
+
+// 只在用户主动选「分享日历文件」之后挂载，普通日历导入不注册。
+Future<void> shareCalendarFile(BuildContext context, String fileName, String content) async {
+  final file = await _writeCalendarFile(fileName, content);
+  if (!context.mounted || ModalRoute.of(context)?.isCurrent == false) return;
+  const mime = 'text/calendar';
+  const title = 'SuperXD 课表';
+  await showCampusSheet<void>(
+    context: context,
+    builder: (context) => CampusKnockShareScope(
+      payloadKey: file.path,
+      onActivate: () => CampusOhosShare.setKnockFile(title: title, path: file.path, mimeType: mime),
+      child: CampusSheetPanel(child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Text(fileName, style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: CampusGap.medium),
+        const Text('文件含课程、教师和上课地点。支持碰一碰或隔空传送。'),
+        const SizedBox(height: CampusGap.large),
+        FilledButton.icon(
+          icon: const CampusIcon(CampusIcons.share),
+          label: const Text('系统分享'),
+          onPressed: () async {
+            final ok = await CampusOhosShare.shareFile(title: title, path: file.path, mimeType: mime);
+            if (!ok && context.mounted) showCampusToast(context, '系统分享未完成');
+          },
+        ),
+      ])),
+    ),
+  );
 }
 
 // 导出一个学期的全部上课时段为 .ics 并交给日历。缺开学日、缺作息或没有可导出的时段时说明原因，不导出。

@@ -422,6 +422,7 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
       if (campusOhos && campusOhosApiVersion >= 18)
         const CampusMenuItem(value: 'widget', label: '添加课表桌面卡片', icon: CampusIcons.today),
       if (_term != null) const CampusMenuItem(value: 'export', label: '导出到日历', icon: CampusIcons.exportCalendar),
+      if (campusOhos && _term != null) const CampusMenuItem(value: 'shareCalendar', label: '分享日历文件', icon: CampusIcons.share),
       if (_term != null && widget.social != null) const CampusMenuItem(value: 'share', label: '分享给好友', icon: CampusIcons.share),
     ]);
     if (!mounted) return;
@@ -433,16 +434,42 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
       case 'widget':
         final opened = await CampusOhosWidget.openFormManager();
         if (!opened && mounted) showCampusToast(context, '请长按桌面图标添加今日课表卡片');
-      case 'export' when !_knownSchedule:
+      case 'export' || 'shareCalendar' when !_knownSchedule:
         await _offerSync('这个学期还没有同步', year: _term?.xn);
-      case 'export':
-        await exportTermCalendar(context, term: _term!, termStartDate: _start, bells: _bells, courses: _courses, open: widget.openCalendar);
+      case 'export' || 'shareCalendar':
+        await exportTermCalendar(context, term: _term!, termStartDate: _start, bells: _bells, courses: _courses,
+          open: action == 'shareCalendar' ? (name, content) => shareCalendarFile(context, name, content) : widget.openCalendar);
       case 'share' when !_knownSchedule:
         await _offerSync('这个学期还没有同步', year: _term?.xn);
       // 分享当前所看学期的课表快照（含开学日与作息）：好友可查看、对比，确认后也能导入自己的课表（见 schedule_import.dart）。
       case 'share':
         await showShareSheet(context, social: widget.social!, card: ScheduleShare(term: _term!, termStartDate: _start, courses: _courses, bells: _bells));
     }
+  }
+
+  // 顶栏入口始终可用。鸿蒙仅在离开今天后额外提供单手入口。
+  bool get _showReturn {
+    if (!campusOhos || _terms.isEmpty || _selection.yearOverview || _first == null || _last == null) return false;
+    final today = campusToday();
+    return _selection.date != today &&
+        (_term?.key != _terms.first.key || (today.compareTo(_first!) >= 0 && today.compareTo(_last!) <= 0));
+  }
+
+  Widget _withReturnButton(Widget content) {
+    if (!campusOhos) return content;
+    return Stack(fit: StackFit.expand, children: [
+      content,
+      if (_showReturn) Padding(
+        padding: EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, MediaQuery.paddingOf(context).bottom + CampusGap.large),
+        child: CampusSmartReachAnchor(
+          child: CampusToastAnchor(child: CampusChrome(child: TextButton.icon(
+            onPressed: _loading ? null : _today,
+            icon: const CampusIcon(CampusIcons.jumpToday),
+            label: const Text('回到今天'),
+          ))),
+        ),
+      ),
+    ]);
   }
 
   @override
@@ -488,14 +515,14 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
             ? Center(child: Text(_term?.label ?? '课表', style: const TextStyle(fontSize: 14)))
             : DateRail(first: _first!, last: _last!, selected: _selection.date, recenterRequest: _recenterRequest, onSelect: _selectDate)),
         if (_loading && _refreshingCurrent) const CampusLoading(label: '正在更新课表', inline: true),
-        Expanded(child: _loading && !_refreshingCurrent ? const Center(child: CampusLoading(label: '正在读取课表')) : AnimatedSwitcher(
+        Expanded(child: _withReturnButton(_loading && !_refreshingCurrent ? const Center(child: CampusLoading(label: '正在读取课表')) : AnimatedSwitcher(
           duration: motion,
           switchInCurve: Curves.easeOutCubic,
           switchOutCurve: Curves.easeInCubic,
           child: _selection.yearOverview
               ? RepaintBoundary(key: const ValueKey('years'), child: _years())
               : RepaintBoundary(key: ValueKey(_contentKey), child: _content(scale, motion)),
-        )),
+        ))),
       ])),
     )));
   }
@@ -557,7 +584,8 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
     if (_start == null) return Center(key: const ValueKey('start'), child: FilledButton.icon(style: campusProminent, onPressed: _editStart, icon: const CampusIcon(CampusIcons.termStart), label: const Text('设置开学日')));
     final showRail = _selection.showRail;
     // 各列表末尾留出底部安全区与 16 的边距：列表铺到屏幕底边，最后一项能滚到 Home 指示条上方。
-    final bottom = 16 + MediaQuery.paddingOf(context).bottom;
+    final bottom = CampusGap.large + MediaQuery.paddingOf(context).bottom +
+        (_showReturn ? math.max(kMinInteractiveDimension, scale * kMinInteractiveDimension) + CampusGap.small : 0);
     return LayoutBuilder(key: const ValueKey('calendar-body'), builder: (context, constraints) {
       // 左侧栏多宽、放不放得下见 semesterRailWidth 与 semesterRailFits（两条 [人工决策] 在那里）；用横条还是左侧栏只看屏宽与字号。
       final railWidth = semesterRailWidth(context, constraints.maxWidth);

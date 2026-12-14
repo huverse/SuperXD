@@ -12,7 +12,7 @@
 - panache_service.dart：百宝箱服务实现 `PanacheService`（`serviceId = 'lab.panache'`、`consentVersion = 'panache-1'`）：组合 `PanacheVault`、`PanacheStore`、`PanacheClient` 与 `ChannelFilePublisher`；负责默认/自定义服务解析与验证保存（不向界面暴露内置默认服务地址）、渲染前按 `autoFormat` 预处理正文、预览与成品生成、经缓存目录与原生一次性导出 `publishExternal` 落盘 PNG / PDF / ZIP（用完即删临时文件）并支持打开；`clearData` 清除自定义令牌与本机草稿/预设，框架同步撤回同意记录，已导出文件保留。
 - panache_page.dart：导入文档与字体先核对大小，鸿蒙读完清理选择器副本。原生工作台页 `PanachePage`：冷热路径首帧均挂载稳定表单骨架（正文与公式输入、`.txt`/`.md` 本机直读与 `.docx`/`.pdf`/`.rtf` 服务端提取、纸张模板与拍纸横线识别、预览范围分段、生成/导出/取消与预览结果卡），首次发请求前征得同意，草稿与参数节流落盘。
 - panache_sheets.dart：底部弹层集合：首次使用授权说明 `showPanacheConsentSheet`、服务设置与校验保存 `showPanacheServerSheet`（内置默认服务只写「当前：内置默认服务」，绝不展示默认服务器地址或 IP）、排版参数与命名预设管理 `showPanacheStyleSheet`（滚动区 `ListTile` 均自带透明 `Material` 防溢出）。
-- panache_preview_page.dart：全屏缩放预览页 `PanachePreviewPage`（经 `CampusPageRoute` 推入）：`InteractiveViewer` 双指放大查看手写细节、多页翻页与直接导出 PNG / PDF / ZIP。
+- panache_preview_page.dart：鸿蒙只为当前页创建受 panacheMaxResultBytes 限制的 PNG 缓存副本，写完才注册分享，换页、过期写入和退出都清理。全屏缩放预览页 `PanachePreviewPage`（经 `CampusPageRoute` 推入）：`InteractiveViewer` 双指放大查看手写细节、多页翻页与直接导出 PNG / PDF / ZIP。
 
 # 关键规则
 

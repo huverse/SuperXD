@@ -6,6 +6,7 @@ import 'package:screen_brightness/screen_brightness.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
@@ -441,10 +442,12 @@ class _CinemaPlayerControlsState extends State<CinemaPlayerControls> {
             _fade(shown, Align(alignment: Alignment.topCenter, child: _topBar(context))),
             _fade(shown, Align(alignment: Alignment.bottomCenter, child: _bottomBar(context))),
             if (widget.fullscreen && (_visible || _locked))
-              Align(
-                alignment: Alignment.centerLeft,
+              CampusSmartReachAnchor(
+                defaultAlignment: Alignment.centerLeft,
+                leftAlignment: Alignment.centerLeft,
+                rightAlignment: Alignment.centerRight,
                 child: Padding(
-                  padding: const EdgeInsets.only(left: CampusGap.section),
+                  padding: const EdgeInsets.symmetric(horizontal: CampusGap.section),
                   child: _RoundButton(
                     icon: _locked ? CampusIcons.lock : CampusIcons.unlock,
                     tooltip: _locked ? '解锁' : '锁定',

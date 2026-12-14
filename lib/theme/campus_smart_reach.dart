@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart' show SpringSimulation;
 import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_log.dart';
@@ -32,6 +33,16 @@ class CampusSmartReach {
   static final ValueNotifier<SmartReachHand> hand = ValueNotifier(SmartReachHand.unknown);
   static StreamSubscription<Object?>? _sub;
   static int _refs = 0;
+  static int _generation = 0;
+
+  @visibleForTesting
+  static void resetForTest() {
+    _refs = 0;
+    _generation++;
+    unawaited(_sub?.cancel());
+    _sub = null;
+    hand.value = SmartReachHand.unknown;
+  }
 
   static Future<bool> isSupported() async {
     if (!campusOhos) return false;
@@ -46,10 +57,13 @@ class CampusSmartReach {
     if (!campusOhos) return;
     _refs++;
     if (_refs > 1) return;
-    unawaited(_syncInitial());
+    unawaited(_syncInitial(++_generation));
     _sub = _events.receiveBroadcastStream().listen(
       (event) {
-        if (event is String) hand.value = parseSmartReachHand(event);
+        if (event is String) {
+          _generation++; // 实时事件优先于迟到的初始值。
+          hand.value = parseSmartReachHand(event);
+        }
       },
       onError: (Object error, StackTrace stack) {
         campusLog('[SmartReach] action=stream errorType=${error.runtimeType}\n$stack');
@@ -58,21 +72,112 @@ class CampusSmartReach {
   }
 
   static void release() {
-    if (!campusOhos || _refs == 0) return;
+    if (_refs == 0) return;
     _refs--;
     if (_refs == 0) {
+      _generation++;
       unawaited(_sub?.cancel());
       _sub = null;
     }
   }
 
-  static Future<void> _syncInitial() async {
+  static Future<void> _syncInitial(int generation) async {
     try {
       final raw = await _method.invokeMethod<String>('currentHand');
-      hand.value = parseSmartReachHand(raw);
+      if (generation == _generation && raw != null) hand.value = parseSmartReachHand(raw);
     } catch (_) {
     }
   }
+}
+
+// 只包单颗悬浮控件。其他平台连 ticker 和握姿监听都不创建。
+class CampusSmartReachAnchor extends StatelessWidget {
+  const CampusSmartReachAnchor({
+    super.key,
+    required this.child,
+    this.defaultAlignment = Alignment.bottomRight,
+    this.leftAlignment = Alignment.bottomLeft,
+    this.rightAlignment = Alignment.bottomRight,
+  });
+
+  final Widget child;
+  final Alignment defaultAlignment;
+  final Alignment leftAlignment;
+  final Alignment rightAlignment;
+
+  @override
+  Widget build(BuildContext context) => campusOhos
+      ? _GripAlignment(this)
+      : Align(alignment: defaultAlignment, child: child);
+}
+
+class _GripAlignment extends StatefulWidget {
+  const _GripAlignment(this.anchor);
+  final CampusSmartReachAnchor anchor;
+
+  @override
+  State<_GripAlignment> createState() => _GripAlignmentState();
+}
+
+class _GripAlignmentState extends State<_GripAlignment> with SingleTickerProviderStateMixin {
+  late final AnimationController _x;
+  late Alignment _target;
+  bool _reduce = false;
+
+  Alignment get _alignment => switch (CampusSmartReach.hand.value) {
+    SmartReachHand.left => widget.anchor.leftAlignment,
+    SmartReachHand.right => widget.anchor.rightAlignment,
+    _ => widget.anchor.defaultAlignment,
+  };
+
+  @override
+  void initState() {
+    super.initState();
+    CampusSmartReach.retain();
+    _target = _alignment;
+    _x = AnimationController.unbounded(vsync: this, value: _target.x);
+    CampusSmartReach.hand.addListener(_update);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduce = MediaQuery.disableAnimationsOf(context);
+    if (_reduce) _x.value = _target.x;
+  }
+
+  @override
+  void didUpdateWidget(_GripAlignment oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _update();
+  }
+
+  void _update() {
+    final next = _alignment;
+    if (next == _target) return;
+    _target = next;
+    if (_reduce) {
+      _x.value = next.x;
+    } else {
+      _x.animateWith(SpringSimulation(campusSmartReachSwapSpring, _x.value, next.x, _x.velocity, snapToEnd: true));
+    }
+  }
+
+  @override
+  void dispose() {
+    CampusSmartReach.hand.removeListener(_update);
+    CampusSmartReach.release();
+    _x.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: _x,
+    child: widget.anchor.child,
+    // 弹簧过冲也不能把点击区推到屏幕外。
+    builder: (_, child) => Align(alignment: Alignment(_x.value.clamp(-1.0, 1.0), _target.y), child: child),
+  );
 }
 
 // 鸿蒙防截屏隐私窗口与防窥保护（@kit.DeviceSecurityKit dlpAntiPeep + setWindowPrivacyMode）。
@@ -298,7 +403,11 @@ class CampusOhosShare {
 
 // 绑定到可分享页面生命周期的碰一碰 / 隔空传送作用域：进入页面自动注册，离开自动撤销，避免后台误触发。
 class CampusKnockShareScope extends StatefulWidget {
-  const CampusKnockShareScope({super.key, required this.onActivate, required this.child});
+  const CampusKnockShareScope({super.key, required this.onActivate, required this.child, this.enabled = true, this.payloadKey});
+  // 同一份载荷可能因页面刷新而重新创建闭包。提供标识时只按载荷变化重注册。
+  final Object? payloadKey;
+  final bool enabled;
+  // 载荷提前准备好，回调直接提交给通道。数据变化时传入新的回调。
   final Future<void> Function() onActivate;
   final Widget child;
 
@@ -307,15 +416,59 @@ class CampusKnockShareScope extends StatefulWidget {
 }
 
 class _CampusKnockShareScopeState extends State<CampusKnockShareScope> {
+  // 保留未就绪页面的原始顺序，避免父页异步完成时抢走子页的载荷。
+  static final _owners = <_CampusKnockShareScopeState>[];
+  static _CampusKnockShareScopeState? _active;
+  bool _visible = false;
+  bool _changed = false;
+
+  // 一帧内路由可见性、数据和子树挂卸可能同时改变，只提交最终的栈顶。
+  static bool _pending = false;
+  static void _schedule() {
+    if (_pending) return;
+    _pending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pending = false;
+      final next = _owners.reversed.where((s) => s.mounted && s._visible && s.widget.enabled).firstOrNull;
+      if (next == _active && next?._changed != true) return;
+      _active = next;
+      if (next == null) {
+        unawaited(CampusOhosShare.clearKnock());
+      } else {
+        next._changed = false;
+        unawaited(next.widget.onActivate());
+      }
+    });
+  }
+
   @override
   void initState() {
     super.initState();
-    if (campusOhos) unawaited(widget.onActivate());
+    if (campusOhos) _owners.add(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!campusOhos) return;
+    _visible = ModalRoute.isCurrentOf(context) ?? true;
+    _schedule();
+  }
+
+  @override
+  void didUpdateWidget(CampusKnockShareScope oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!campusOhos) return;
+    if (widget.payloadKey != oldWidget.payloadKey ||
+        (widget.payloadKey == null && widget.onActivate != oldWidget.onActivate)) {
+      _changed = true;
+    }
+    if (_changed || widget.enabled != oldWidget.enabled) _schedule();
   }
 
   @override
   void dispose() {
-    if (campusOhos) unawaited(CampusOhosShare.clearKnock());
+    if (_owners.remove(this)) _schedule();
     super.dispose();
   }
 

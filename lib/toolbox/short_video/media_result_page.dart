@@ -2,10 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/share_card.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/download/download_status.dart';
@@ -324,8 +326,38 @@ class _MediaResultPageState extends State<MediaResultPage> {
     },
   );
 
+  // 只允许公开作品路径，丢掉跟踪参数和片段。标题、作者及解析出来的带签名直链都不交给系统。
+  static String? _publicWork(Uri uri) {
+    if (uri.scheme != 'https' || uri.userInfo.isNotEmpty || uri.hasPort) return null;
+    final pattern = switch (uri.host) {
+      'v.douyin.com' || 'b23.tv' || 'xhslink.com' => r'^/(?:a/)?[a-zA-Z0-9_-]{4,24}/?$',
+      'v.kuaishou.com' => r'^/[a-zA-Z0-9_-]{4,24}/?$',
+      'douyin.com' || 'www.douyin.com' => r'^/(video|note)/[0-9]{16,20}/?$',
+      'www.bilibili.com' || 'm.bilibili.com' => r'^/video/(BV[a-zA-Z0-9]{10}|av[0-9]{1,10})/?$',
+      'www.xiaohongshu.com' => r'^/explore/[a-f0-9]{24}/?$',
+      'www.kuaishou.com' => r'^/short-video/[a-zA-Z0-9_-]{6,24}/?$',
+      _ => null,
+    };
+    if (pattern == null || !RegExp(pattern).hasMatch(uri.path) ||
+        RegExp(r'(^|/)1[3-9][0-9]{9}/?$').hasMatch(uri.path)) {
+      return null;
+    }
+    return 'https://${uri.host}${uri.path}';
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (!campusOhos) return _content(context);
+    final url = _publicWork(result.sourceUrl);
+    return CampusKnockShareScope(
+      enabled: url != null,
+      payloadKey: url,
+      onActivate: () => CampusOhosShare.setKnockLink(title: '短视频作品', url: url!),
+      child: _content(context),
+    );
+  }
+
+  Widget _content(BuildContext context) {
     final images = result.images.toList();
     final videos = result.videos.toList();
     return Scaffold(
