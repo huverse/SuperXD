@@ -5,6 +5,7 @@ import 'package:sqflite/sqflite.dart' show DatabaseException;
 import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/gateway/edu_auth.dart';
+import 'package:superxd/gateway/edu_errors.dart';
 import 'package:superxd/edu/kingo_client.dart';
 import 'package:superxd/gateway/account_access.dart';
 import 'package:superxd/domain/account.dart';
@@ -67,7 +68,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
   }
 
   @override
-  Future<void> forgetCredential() async {
+  Future<void> forgetCredential() => _transition.synchronized(() async {
     final active = _active;
     final identity = active?.identity;
     _cancelRecovery();
@@ -76,7 +77,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
       await credentials?.delete(store.keyOf(identity));
       if (identical(_active, active)) active?.remembered = false;
     }
-  }
+  });
   final KingoClient Function()? clientFactory;
   final DateTime Function() _now;
   final Lock _transition = Lock();
@@ -104,6 +105,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
   void cancelActiveRequests() {
     _active?.gateway.adapter.cancelRequests();
     _pending?.auth.adapter.cancelRequests();
+    _passwordChange?.adapter.cancelRequests();
     _recoveryClient?.cancelRequests();
   }
 
@@ -290,6 +292,131 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
     });
   });
 
+  @override
+  bool get canChangePassword => _active?.gateway.adapter is EduPasswordAdapter;
+  @override
+  PasswordPolicy get passwordChangePolicy => switch (_active?.gateway.adapter) {
+    final EduPasswordAdapter p => p.defaultPasswordPolicy,
+    _ => PasswordPolicy.kingoDefault,
+  };
+
+  @override
+  Future<GatewayResult<LoginView>> submitLoginPasswordChange(String newPassword) => _guard(() async {
+    final pending = _pending;
+    if (pending == null || _closed) return _fail(GatewayCode.loginFailed, '请重新登录');
+    final result = await pending.auth.submitLoginPasswordChange(newPassword);
+    if (!_isPending(pending)) return _changed();
+    if (result.error?.code == GatewayCode.passwordPolicyInvalid) return result;
+    final credential = pending.credential;
+    if (result.ok && credential != null) {
+      pending.credential = RememberedCredential(account: credential.account, password: newPassword);
+    }
+    return _finishLogin(pending, result);
+  });
+
+  _PendingPasswordChange? _passwordChange;
+
+  void _discardChange() {
+    final pending = _passwordChange;
+    _passwordChange = null;
+    if (pending == null) return;
+    pending.newPassword = '';
+    pending.passwords.cancelPasswordChange();
+    pending.adapter.dispose();
+  }
+
+  @override
+  Future<void> cancelPasswordChange() => _transition.synchronized(_discardChange);
+
+  @override
+  Future<GatewayResult<PasswordChangeView?>> changeEduPassword({
+    required String oldPassword, required String newPassword, required int expectedGeneration,
+  }) => _guard(() async {
+    final pending = await _transition.synchronized(() {
+      final active = _active;
+      if (_closed || active == null || generation != expectedGeneration || !active.accepting) return null;
+      if (_passwordChange != null || !canChangePassword) return null;
+      final adapter = _newClient(source: active.identity.source, binding: activeAdapterBinding);
+      if (adapter is! EduPasswordAdapter || adapter.school.origin != active.identity.source) {
+        adapter.dispose();
+        return null;
+      }
+      try {
+        if (adapter is KingoAdapter && adapter.client.casLoginUrl == null) {
+          adapter.restoreSession(active.gateway.adapter.exportSession());
+        }
+        return _passwordChange = _PendingPasswordChange(active, generation, adapter, newPassword);
+      } catch (_) {
+        adapter.dispose();
+        rethrow;
+      }
+    });
+    if (pending == null) {
+      if (_closed || generation != expectedGeneration || _active == null) return _changed();
+      if (_passwordChange != null) return _fail(GatewayCode.loginBusy, '正在修改密码，请稍候');
+      return _fail(GatewayCode.adapterUnsupported, '当前教务适配不支持修改密码');
+    }
+    return _passwordStep(pending, (p) => p.startPasswordChange(
+      account: pending.context.identity.loginId, oldPassword: oldPassword, newPassword: newPassword,
+    ));
+  });
+
+  @override
+  Future<GatewayResult<PasswordChangeView?>> submitPasswordChangeCaptcha(String code) =>
+      _passwordStep(_passwordChange, (p) => p.submitPasswordChangeCaptcha(code));
+
+  @override
+  Future<GatewayResult<CaptchaView>> refreshPasswordChangeCaptcha() =>
+      _passwordStep(_passwordChange, (p) => p.refreshPasswordChangeCaptcha());
+
+  // 网络等待不占切换锁。仅当原账号、代次和本次改密操作都还有效时才写凭据。
+  Future<GatewayResult<T>> _passwordStep<T>(_PendingPasswordChange? pending, Future<T> Function(EduPasswordAdapter) action) => _guard(() async {
+    if (_closed || pending == null || pending != _passwordChange ||
+        pending.context != _active || pending.generation != generation) {
+      return _changed();
+    }
+    if (pending.busy) return _fail(GatewayCode.loginBusy, '正在修改密码，请稍候');
+    pending.busy = true;
+    try {
+      final value = await action(pending.passwords);
+      return await _transition.synchronized(() async {
+        final context = pending.context;
+        if (_closed || pending != _passwordChange || context != _active || generation != pending.generation) return _changed<T>();
+        if (value == null) {
+          _cancelRecovery();
+          context.recoveryBlocked = false;
+          context.passwordRequired = false;
+          final key = store.keyOf(context.identity);
+          try {
+            if (await credentials?.read(key) != null) {
+              await credentials!.write(key, RememberedCredential(account: context.identity.loginId, password: pending.newPassword));
+            }
+          } catch (error, stack) {
+            campusLog('[AccountGateway] action=update_credential errorType=${error.runtimeType}\n$stack');
+            _accountNotice = '教务密码已修改，但记住账号凭据未能更新，请重新开启';
+            context.recoveryBlocked = true;
+          } finally {
+            _discardChange();
+          }
+        }
+        return GatewayResult<T>(ok: true, source: 'edu', fetchedAt: _stamp(), data: value,
+            needsInput: value is PasswordChangeView ? 'captcha' : null);
+      });
+    } catch (error, stack) {
+      if (pending != _passwordChange) return _changed();
+      _discardChange();
+      campusLog('[AccountGateway] action=change_password errorType=${error.runtimeType}\n$stack');
+      if (error is EduAdapterException) {
+        return _fail(error.failure == EduFailure.failed ? GatewayCode.operationFailed : eduGatewayCode(error.failure), error.message);
+      }
+      if (error is TimeoutException) return _fail(GatewayCode.networkTimeout, eduTimeoutMessage);
+      if (error is FormatException) return _fail(GatewayCode.upstreamFormat, '教务返回的数据格式异常');
+      return _fail(GatewayCode.operationFailed, '修改密码未完成，请重试');
+    } finally {
+      pending.busy = false;
+    }
+  });
+
   bool _isPending(_PendingLogin pending) => !_closed && identical(_pending, pending) && pending.epoch == _attemptEpoch;
 
   Future<GatewayResult<LoginView>> _finishLogin(_PendingLogin pending, GatewayResult<LoginView> result) => _transition.synchronized(() async {
@@ -308,6 +435,8 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
         if (active == null || store.keyOf(active.identity) != store.keyOf(identity)) return _changed();
         await credentials!.write(store.keyOf(identity), pending.credential!);
         active.remembered = true;
+        active.passwordRequired = false;
+        active.recoveryBlocked = false;
         return result;
       } catch (error, stack) {
         campusLog('[AccountGateway] action=remember_verified errorType=${error.runtimeType}\n$stack');
@@ -334,6 +463,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
 
   // 调用方已持有账号切换锁；有学校注册表时，同时持有学校变更锁直至提交或回滚完成。
   Future<GatewayResult<LoginView>> _activateLogin(_PendingLogin pending, GatewayResult<LoginView> result, AccountIdentity identity) async {
+    _discardChange();
     final old = _active;
     final sameAccount = old != null && store.keyOf(old.identity) == store.keyOf(identity);
     AppDatabase? database;
@@ -481,6 +611,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
   Future<void> _logout({required bool forget}) => _transition.synchronized(() async {
     if (_closed) return;
     _cancelPending();
+    _discardChange();
     _changing = true;
     final old = _active;
     try {
@@ -521,6 +652,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
     return _guard(() => _transition.synchronized(() async {
       if (_closed || context == null) return _loginRequired();
       if (!identical(context, _active) || expectedGeneration != generation) return _changed();
+      _discardChange();
       var imported = false;
       _changing = true;
       try {
@@ -551,6 +683,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
     _closed = true;
     _cancelRecovery();
     _cancelPending();
+    _discardChange();
     final old = _active;
     await _pause(old);
     _active = null;
@@ -620,7 +753,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
     } finally {
       await _transition.synchronized(() async {
         if (_closed || !identical(context, _active) || !context.accepting) return;
-        context.recoveryBlocked = blocked;
+        if (!context.passwordRequired) context.recoveryBlocked = blocked;
         final current = await store.currentIdentity();
         if (current == null || store.keyOf(current) != store.keyOf(context.identity)) return;
         await context.gateway.restoreSessionIfCleared(saved);
@@ -747,6 +880,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
 
   Future<GatewayResult<bool>> _recover(_AccountContext context) {
     if (context.recovery != null) return context.recovery!;
+    if (context.passwordRequired) return Future.value(_fail(GatewayCode.passwordChangeRequired, '教务要求先修改密码，请重新登录修改'));
     if (context.recoveryBlocked) return Future.value(_fail(GatewayCode.sessionExpired, '自动登录未完成，请手动登录'));
     final future = Future<GatewayResult<bool>>.microtask(() => _recoverOnce(context));
     context.recovery = future;
@@ -779,6 +913,11 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
       if (!active()) return _changed();
       // 教务连不上不算登录失效（人工决策见 restoreSession）：报原错误、页面不转登录，也不挡用户下次同步再自动重登。
       final code = login.error?.code;
+      if (login.needsInput == 'passwordChange') {
+        context.recoveryBlocked = true;
+        context.passwordRequired = true;
+        return _fail(GatewayCode.passwordChangeRequired, '教务要求先修改密码，请重新登录修改');
+      }
       if (login.needsInput == null && _unreachable.contains(code)) return _fail(code!, login.error!.message);
       if (!login.ok || login.needsInput != null) {
         context.recoveryBlocked = true;
@@ -901,6 +1040,16 @@ class _CancelledAccountSwitch implements Exception {
   const _CancelledAccountSwitch();
 }
 
+class _PendingPasswordChange {
+  _PendingPasswordChange(this.context, this.generation, this.adapter, this.newPassword);
+  final _AccountContext context;
+  final int generation;
+  final EduAdapter adapter;
+  EduPasswordAdapter get passwords => adapter as EduPasswordAdapter;
+  String newPassword;
+  bool busy = false;
+}
+
 class _PendingLogin {
   _PendingLogin({required this.epoch, required this.auth, this.remember, this.credential, this.expected, this.verifyOnly = false});
   final int epoch;
@@ -921,6 +1070,7 @@ class _AccountContext {
   bool? remembered;
   Future<GatewayResult<bool>>? recovery;
   bool recoveryBlocked = false;
+  bool passwordRequired = false;
   int sessionRevision = 0;
   int inflight = 0;
   bool accepting = true;

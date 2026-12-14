@@ -11,7 +11,7 @@ import 'package:superxd/edu/login_rules.dart';
 import 'package:superxd/edu/parse_grades.dart';
 
 // 青果协议的语义边界；原客户端里的网络顺序和解析 isolate 保持不变。
-class KingoAdapter implements EduAdapter {
+class KingoAdapter implements EduAdapter, EduPasswordAdapter {
   KingoAdapter({SchoolProfile school = builtinKingoSchool, KingoClient? client})
       : client = client ?? KingoClient(school: school), school = client == null ? school : school.withOrigin(client.base);
   final KingoClient client;
@@ -23,7 +23,7 @@ class KingoAdapter implements EduAdapter {
   Set<EduCapability> get capabilities => EduCapability.values.toSet();
   String _userCode = '';
   @override
-  bool get canRefreshCaptcha => client.pageSession.isNotEmpty;
+  bool get canRefreshCaptcha => client.canRefreshCaptcha;
   @override
   String exportSession() => jsonEncode({'cookies': client.jar, 'pageSession': client.pageSession, 'userCode': _userCode});
   @override
@@ -37,7 +37,7 @@ class KingoAdapter implements EduAdapter {
     _userCode = map['userCode'] as String? ?? '';
   }
   @override
-  void clearSession() { client.jar.clear(); client.pageSession = ''; _userCode = ''; }
+  void clearSession() { client.clearSession(); _userCode = ''; }
   @override
   void cancelRequests() => client.cancelRequests();
   @override
@@ -53,8 +53,11 @@ class KingoAdapter implements EduAdapter {
     return RegExp('^${stored.xn}-${int.parse(stored.xn) + 1}学年$semester学期\$').hasMatch(normalized);
   }
   @override
-  Future<EduLogin> login(String account, String password, {String captcha = ''}) => _call(() async {
-    final result = await client.login(account, password, captcha: captcha);
+  Future<EduLogin> login(String account, String password, {String captcha = ''}) =>
+      _call(() async => _loginResult(await client.login(account, password, captcha: captcha)));
+
+  EduLogin _loginResult(KingoLoginResult result) {
+    if (result.passwordChange != null) return EduLogin(passwordChange: result.passwordChange);
     if (result.needsCaptcha && result.captcha != null) return EduLogin(captcha: _captcha(result.captcha!));
     if (!result.ok) throw _failure(result.failure ?? const LoginFailure(code: GatewayCode.loginFailed, message: '登录失败'));
     if ((result.loginId?.trim() ?? '').isEmpty || result.userCode.trim().isEmpty) throw const EduAdapterException(EduFailure.pageChanged, '教务未返回有效账号身份，未切换账号');
@@ -63,7 +66,22 @@ class KingoAdapter implements EduAdapter {
     final current = result.currentXn.isEmpty ? null : _term(result.currentXn, result.currentXq, '');
     if (terms.isEmpty && current != null) terms.add(current);
     return EduLogin(loginId: result.loginId, terms: terms, current: current);
-  });
+  }
+
+  @override
+  PasswordPolicy get defaultPasswordPolicy => client.casLoginUrl == null ? PasswordPolicy.kingoDefault : PasswordPolicy.casDefault;
+  @override
+  Future<EduLogin> submitForcedPasswordChange(String newPassword) =>
+      _call(() async => _loginResult(await client.completeForcedPasswordChange(newPassword)));
+  @override
+  Future<PasswordChangeView?> startPasswordChange({required String account, required String oldPassword, required String newPassword}) =>
+      _call(() => client.changePassword(account: account, oldPassword: oldPassword, newPassword: newPassword));
+  @override
+  Future<PasswordChangeView?> submitPasswordChangeCaptcha(String code) => _call(() => client.submitPasswordChangeCaptcha(code));
+  @override
+  Future<CaptchaView> refreshPasswordChangeCaptcha() => _call(client.refreshPasswordChangeCaptcha);
+  @override
+  void cancelPasswordChange() => client.cancelPasswordChange();
   @override
   Future<CaptchaView> refreshCaptcha() => _call(() async => _captcha(await client.fetchCaptcha()));
   CaptchaView _captcha(CaptchaViewData value) => CaptchaView(prompt: value.prompt, hint: value.hint, contentType: value.contentType, imageBase64: value.imageBase64);
@@ -105,6 +123,9 @@ class KingoAdapter implements EduAdapter {
     try { return await action(); } on KingoCallException catch (error) { throw _failure(error.failure, cause: error); }
   }
   EduAdapterException _failure(LoginFailure failure, {Object? cause}) => EduAdapterException(switch (failure.code) {
+    GatewayCode.passwordPolicyInvalid => EduFailure.passwordPolicyInvalid,
+    GatewayCode.passwordChangeRequired => EduFailure.passwordChangeRequired,
+    GatewayCode.operationFailed => EduFailure.failed,
     GatewayCode.passwordWrong => EduFailure.invalidCredentials,
     GatewayCode.passwordWrongCount => EduFailure.passwordWrongCount,
     GatewayCode.accountLocked => EduFailure.accountLocked,

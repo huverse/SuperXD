@@ -71,10 +71,12 @@
   const login=async({account,password,captcha:code=''})=>{
     state.delete('gradeForm');state.delete('timetableOpened');let pageSession=state.get('pageSession');
     if(!state.get('loginPageLoaded')){const page=await get('/cas/login.action',undefined,'auth');pageSession=capture(page,/_ssessionid\s*=\s*"([^"]+)"/);if(pageSession)state.set('pageSession',pageSession);state.set('loginPageLoaded','1');}if(!pageSession)pageSession=sxd.cookies.get('JSESSIONID')??'';if(!pageSession)format();
-    const random=Date.now();await get('/custom/js/GetKingoEncypt.jsp?random='+random,'/cas/login.action','auth');await get('/custom/js/SetKingoEncypt.jsp?random='+random,'/cas/login.action','auth');
+    const random=Date.now();await get('/custom/js/GetKingoEncypt.jsp?random='+random,'/cas/login.action','auth');const script=await get('/custom/js/SetKingoEncypt.jsp?random='+random,'/cas/login.action','auth');
+    const salt=script.includes('getEncParams_salt')?(await get('/frame/homepage?method=getTempSalt','/cas/login.action','auth')).trim():'';
     const key=(await get('/frame/homepage?method=getTempDeskey','/cas/login.action','auth')).trim(),timestamp=(await get('/frame/homepage?method=getTempNowtime','/cas/login.action','auth')).trim();if(!key||!timestamp)format();
     const plain=loginPlain(account,password,pageSession,code);
-    const raw=await post('/cas/logon.action',`params=${encrypt(plain,key)}&token=${md5(md5(plain)+md5(timestamp))}&timestamp=${timestamp}&deskey=&ssessionid=${pageSession}`,'/cas/login.action','auth');
+    const classic=md5(md5(plain)+md5(timestamp));
+    const raw=await post('/cas/logon.action',`params=${encrypt(plain,key)}&token=${salt?md5(classic+md5(salt)):classic}&timestamp=${timestamp}&deskey=&ssessionid=${pageSession}`,'/cas/login.action','auth');
     const result=parseJson(raw);if(!result||typeof result!=='object'||Array.isArray(result))format();
     const status=String(result.status),message=String(result.message??''),text=message.split('|')[0],count=Number(message.split('|')[1]);
     if(status!=='200'){

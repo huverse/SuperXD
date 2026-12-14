@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show IOException;
 import 'dart:isolate';
 
+import 'package:html/dom.dart';
+import 'package:html/parser.dart' as html;
 import 'package:enough_convert/enough_convert.dart';
 import 'package:http/http.dart' as http;
 
@@ -14,9 +17,12 @@ import 'package:superxd/edu/parse_grades.dart';
 import 'package:superxd/domain/grades.dart';
 import 'package:superxd/edu/parse_schedule.dart';
 import 'package:superxd/edu/parse_terms.dart';
+import 'package:superxd/domain/campus_gateway.dart' show PasswordChangeView, PasswordPolicy, CaptchaView;
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/gateway_code.dart';
+
+part 'package:superxd/edu/kingo_password.dart';
 
 // 保留协议工具的旧入口；配置的唯一权威定义在 builtin_schools.dart。
 const kingoBase = builtinKingoOrigin;
@@ -25,6 +31,8 @@ const kingoUserAgent = builtinKingoUserAgent;
 class KingoClient {
   KingoClient({http.Client? client, SchoolProfile school = builtinKingoSchool, String? base, String? userAgent, this.requestTimeout = const Duration(seconds: 25), this.idleTimeout = const Duration(seconds: 10), int? dataQuota, Duration? dataWindow, this.elapsed, this.waitForPacing})
       : base = base ?? school.origin,
+        casLoginUrl = school.options['casLoginUrl'] as String?,
+        casSafeBase = school.options['casSafeBase'] as String?,
         userAgent = userAgent ?? school.options['userAgent'] as String? ?? kingoUserAgent,
         bellsSchoolName = school.options['bellsSchoolName'] as String? ?? school.name,
         dataQuota = dataQuota ?? school.options['dataQuota'] as int? ?? 6,
@@ -51,6 +59,34 @@ class KingoClient {
 
   final CampusHttp _http;
   final String base;
+  final String? casLoginUrl, casSafeBase;
+  late final String baseOrigin = Uri.parse(base).origin;
+  late final String? casOrigin = casLoginUrl == null ? null : Uri.parse(casLoginUrl!).origin;
+  final _casCookies = <({String path, String name}), String>{};
+  _CasForm? _captchaForm;
+  _ForcedChange? _forced;
+  _SafeChange? _safe;
+  bool get canRefreshCaptcha => pageSession.isNotEmpty || _captchaForm != null;
+
+  void clearSession() {
+    cancelPasswordChange();
+    _captchaForm = null;
+    jar.clear();
+    pageSession = '';
+  }
+
+  void cancelPasswordChange() {
+    _forced = null;
+    _safe = null;
+    _casCookies.clear();
+  }
+
+  Future<KingoLoginResult> completeForcedPasswordChange(String newPassword) => _completeForced(newPassword);
+  Future<PasswordChangeView?> changePassword({required String account, required String oldPassword, required String newPassword}) =>
+      _changePassword(account, oldPassword, newPassword);
+  Future<PasswordChangeView?> submitPasswordChangeCaptcha(String code) => _submitSafe(code);
+  Future<CaptchaView> refreshPasswordChangeCaptcha() => _safeImage();
+
   final Map<String, String> jar = {};
   String pageSession = '';
   final Set<Completer<void>> _requests = {};
@@ -72,8 +108,7 @@ class KingoClient {
     _disposed = true;
     cancelRequests();
     _http.close();
-    jar.clear();
-    pageSession = '';
+    clearSession();
     _gradeForm = null;
     _timetableOpened = false;
   }
@@ -81,19 +116,38 @@ class KingoClient {
   Future<KingoLoginResult> login(String username, String password, {String captcha = ''}) async {
     _gradeForm = null;
     _timetableOpened = false;
+    if (captcha.isEmpty) clearSession();
+    if (casLoginUrl != null && (captcha.isEmpty || _captchaForm != null)) {
+      final result = await _loginCas(username, password, captcha);
+      if (result != null) return result;
+      clearSession();
+    }
+    return _loginDirect(username, password, captcha: captcha);
+  }
+
+  Future<({String deskey, String timestamp, String salt})> _keys(String referer, {bool login = false}) async {
+    final rand = '${DateTime.now().microsecondsSinceEpoch}';
+    await _get('/custom/js/GetKingoEncypt.jsp?random=$rand', referer: referer);
+    final script = await _get('/custom/js/SetKingoEncypt.jsp?random=$rand', referer: referer);
+    final salt = login && script.body.contains('getEncParams_salt')
+        ? (await _get('/frame/homepage?method=getTempSalt', referer: referer)).body.trim()
+        : '';
+    final deskey = (await _get('/frame/homepage?method=getTempDeskey', referer: referer)).body.trim();
+    final timestamp = (await _get('/frame/homepage?method=getTempNowtime', referer: referer)).body.trim();
+    if (deskey.isEmpty || timestamp.isEmpty) throw StateError('临时密钥或时间戳为空');
+    return (deskey: deskey, timestamp: timestamp, salt: salt);
+  }
+
+  Future<KingoLoginResult> _loginDirect(String username, String password, {required String captcha}) async {
     if (pageSession.isEmpty) {
       final page = await _get('/cas/login.action');
       pageSession = RegExp(r'_ssessionid\s*=\s*"([^"]+)"').firstMatch(page.body)?.group(1) ?? jar['JSESSIONID'] ?? '';
       if (pageSession.isEmpty) throw StateError('login.action 没有会话');
     }
-    final rand = '${DateTime.now().microsecondsSinceEpoch}';
-    await _get('/custom/js/GetKingoEncypt.jsp?random=$rand', referer: '/cas/login.action');
-    await _get('/custom/js/SetKingoEncypt.jsp?random=$rand', referer: '/cas/login.action');
-    final deskey = (await _get('/frame/homepage?method=getTempDeskey', referer: '/cas/login.action')).body.trim();
-    final timestamp = (await _get('/frame/homepage?method=getTempNowtime', referer: '/cas/login.action')).body.trim();
-    if (deskey.isEmpty || timestamp.isEmpty) throw StateError('临时密钥或时间戳为空');
+    final (:deskey, :timestamp, :salt) = await _keys('/cas/login.action', login: true);
     final plain = buildLoginPlain(username, password, pageSession, captcha);
-    final body = 'params=${encryptLoginParams(plain, deskey)}&token=${loginToken(plain, timestamp)}&timestamp=$timestamp&deskey=&ssessionid=$pageSession';
+    final token = salt.isEmpty ? loginToken(plain, timestamp) : saltedLoginToken(plain, timestamp, salt);
+    final body = 'params=${encryptLoginParams(plain, deskey)}&token=$token&timestamp=$timestamp&deskey=&ssessionid=$pageSession';
     final posted = await _post('/cas/logon.action', body, referer: '/cas/login.action');
     Map<String, Object?>? data;
     try {
@@ -115,10 +169,6 @@ class KingoClient {
         imageBase64: base64Encode(image.bodyBytes),
       );
     }
-    String? loginId;
-    String userCode = '';
-    String currentXn = '';
-    String currentXq = '';
     if (data != null && '$status' == '200' && data['result'] != null) {
       var location = '${data['result']}';
       if (!location.startsWith('http')) {
@@ -127,32 +177,36 @@ class KingoClient {
             : '$base/$location';
       }
       await _get(location, referer: '/cas/login.action');
-      final info = await _get('/frame/home/js/SetMainInfo.jsp', referer: location);
-      final profile = _profileOf(info.body);
-      loginId = profile.loginId;
-      userCode = profile.userCode;
-      currentXn = profile.xn;
-      currentXq = profile.xq;
-    }
-    final terms = <({String xn, String xq, String label})>[];
-    if (data != null && '$status' == '200') {
-      final listed = await listTerms();
-      terms.addAll(listed.terms.map((term) => (xn: term.xn, xq: term.xq, label: term.label)));
+      return _finishKingo(location, password);
     }
     return KingoLoginResult(
-      ok: data != null && '$status' == '200',
-      needsCaptcha: needsCaptcha,
+      ok: false, needsCaptcha: needsCaptcha, captcha: captchaView,
       failure: needsCaptcha ? null : explainLogin(status, message, posted.body),
-      captcha: captchaView,
-      loginId: loginId,
-      userCode: userCode,
-      currentXn: currentXn,
-      currentXq: currentXq,
-      terms: terms,
+    );
+  }
+
+  Future<KingoLoginResult> _finishKingo(String location, String password, {bool changed = false}) async {
+    final info = await _get('/frame/home/js/SetMainInfo.jsp', referer: location);
+    _throwIfExpired(info.body);
+    final profile = _profileOf(info.body);
+    final flag = RegExp(r"_isPasswordPolicy\s*=\s*'([^']*)'").firstMatch(info.body)?.group(1);
+    if (!changed && (flag == '0' || flag == '2')) {
+      final fields = await _kingoFields(forced: true);
+      if (profile.loginId.isNotEmpty && fields['loginId'] != profile.loginId) {
+        throw const FormatException('教务改密账号不一致');
+      }
+      return _challenge(_ForcedChange(password, PasswordPolicy.kingoDefault, kingo: fields));
+    }
+    final listed = await listTerms();
+    return KingoLoginResult(
+      ok: true, needsCaptcha: false, loginId: profile.loginId, userCode: profile.userCode,
+      currentXn: profile.xn, currentXq: profile.xq,
+      terms: listed.terms.map((term) => (xn: term.xn, xq: term.xq, label: term.label)).toList(),
     );
   }
 
   Future<CaptchaViewData> fetchCaptcha() async {
+    if (_captchaForm case final form?) return _casImage(form);
     final image = await _getBytes('/cas/genValidateCode?v=${DateTime.now().millisecondsSinceEpoch % 100 + 1}', accept: 'image/jpeg,image/*');
     return CaptchaViewData(
       prompt: '请输入图中的验证码',
@@ -293,10 +347,12 @@ class KingoClient {
     return _send('POST', path, body, referer: referer, accept: accept, data: data);
   }
 
-  Future<KingoResponse> _send(String method, String path, String? body, {String? referer, required String accept, bool data = false}) async {
+  Future<KingoResponse> _send(String method, String path, String? body, {String? referer, required String accept, bool data = false, bool redirects = false}) async {
     final uri = Uri.parse(path.startsWith('http') ? path : '$base$path');
     if (_disposed) throw http.RequestAbortedException(uri);
-    if (uri.origin != Uri.parse(base).origin) throw const FormatException('教务返回了非同源地址');
+    final cas = uri.scheme == 'https' && uri.origin == casOrigin && uri.origin != baseOrigin;
+    if (!cas && uri.origin != baseOrigin) throw const FormatException('教务返回了非同源地址');
+    final cookie = cas ? _casCookieHeader(uri) : jar.entries.map((e) => '${e.key}=${e.value}').join('; ');
     final epoch = _requestEpoch;
     final abort = Completer<void>();
     _requests.add(abort);
@@ -320,13 +376,14 @@ class KingoClient {
       response = await _http.send(
         method,
         uri,
+        logUri: uri.path.contains(';') ? uri.replace(path: uri.path.split(';').first) : null,
         timeout: requestTimeout,
         idleTimeout: idleTimeout,
         limit: grades ? gradePayloadLimit : pageLimit,
         headers: {
           'User-Agent': userAgent,
           'Accept': accept,
-          if (jar.isNotEmpty) 'Cookie': jar.entries.map((entry) => '${entry.key}=${entry.value}').join('; '),
+          if (cookie.isNotEmpty) 'Cookie': cookie,
           if (referer != null) 'Referer': referer.startsWith('http') ? referer : '$base$referer',
           if (body != null) 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
         },
@@ -344,6 +401,13 @@ class KingoClient {
     }
     // 即使测试传输或平台未响应 abort，取消后的迟到响应也不能改写 cookie。
     if (_disposed || epoch != _requestEpoch) throw http.RequestAbortedException(uri);
+    if (redirects && response.statusCode >= 300 && response.statusCode < 400 && response.headers['location'] != null) {
+      final target = uri.resolve(response.headers['location']!);
+      if ((target.scheme != 'http' && target.scheme != 'https') ||
+          (target.origin != baseOrigin && !(target.scheme == 'https' && target.origin == casOrigin))) {
+        throw const FormatException('教务返回了非同源地址');
+      }
+    }
     if (response.statusCode >= 300 && response.statusCode < 400 && (response.headers['location'] ?? '').contains('/cas/login')) {
       throw KingoCallException(const LoginFailure(code: GatewayCode.sessionExpired, message: '教务登录已失效，需要重新登录'));
     }
@@ -351,10 +415,11 @@ class KingoClient {
     if (response.statusCode >= 300 && response.statusCode < 400 && (response.headers['location'] ?? '').contains('/frame/errors/406')) {
       throw KingoCallException(const LoginFailure(code: GatewayCode.rateLimited, message: '教务提示请求太过频繁，请约1分钟后再同步'));
     }
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw KingoCallException(LoginFailure(code: GatewayCode.upstreamHttp, message: '教务请求失败（HTTP ${response.statusCode}）'));
+    final redirect = redirects && const {301, 302, 303, 307, 308}.contains(response.statusCode);
+    if (!redirect && (response.statusCode < 200 || response.statusCode >= 300)) {
+      throw KingoCallException(LoginFailure(code: GatewayCode.upstreamHttp, message: '教务请求失败（HTTP ${response.statusCode}）'), status: response.statusCode);
     }
-    _mergeCookie(response);
+    _mergeCookie(response, cas ? uri : null);
     return KingoResponse(response.statusCode, accept.startsWith('image/') ? '' : _decode(response.bodyBytes, response.headers['content-type']), response.headers, response.bodyBytes);
   }
 
@@ -370,13 +435,28 @@ class KingoClient {
     return bytes;
   }
 
-  void _mergeCookie(http.Response response) {
+  void _mergeCookie(http.Response response, Uri? cas) {
     final raw = response.headers['set-cookie'];
     if (raw == null || raw.isEmpty) return;
-    for (final part in raw.split(RegExp(r', (?=[^ ;,]+=)'))) {
+    for (final part in raw.split(RegExp(r',\s*(?=[^ ;,]+=)'))) {
       final pair = part.split(';').first.trim();
       final index = pair.indexOf('=');
-      if (index > 0) jar[pair.substring(0, index)] = pair.substring(index + 1);
+      if (index <= 0) continue;
+      final name = pair.substring(0, index);
+      final value = pair.substring(index + 1);
+      if (cas == null) {
+        jar[name] = value;
+      } else {
+        final dir = cas.path.substring(0, cas.path.lastIndexOf('/'));
+        final rawPath = RegExp(r';\s*path=(/[^;]*)', caseSensitive: false).firstMatch(part)?.group(1)?.trim() ?? (dir.isEmpty ? '/' : dir);
+        final path = rawPath.length > 1 && rawPath.endsWith('/') ? rawPath.substring(0, rawPath.length - 1) : rawPath;
+        final key = (path: path, name: name);
+        if (value.isEmpty || RegExp(r';\s*max-age=0\b', caseSensitive: false).hasMatch(part)) {
+          _casCookies.remove(key);
+        } else {
+          _casCookies[key] = value;
+        }
+      }
     }
   }
 
@@ -418,7 +498,8 @@ class KingoProfile {
 }
 
 class KingoCallException implements Exception {
-  KingoCallException(this.failure);
+  KingoCallException(this.failure, {this.status});
+  final int? status;
   final LoginFailure failure;
 }
 
@@ -426,9 +507,10 @@ class KingoLoginResult {
   const KingoLoginResult({
     required this.ok,
     required this.needsCaptcha,
-    required this.failure,
-    required this.captcha,
-    required this.loginId,
+    this.failure,
+    this.captcha,
+    this.loginId,
+    this.passwordChange,
     this.userCode = '',
     this.currentXn = '',
     this.currentXq = '',
@@ -436,6 +518,8 @@ class KingoLoginResult {
   });
   final bool ok;
   final bool needsCaptcha;
+  final PasswordChangeView? passwordChange;
+  bool get needsPasswordChange => passwordChange != null;
   final LoginFailure? failure;
   final CaptchaViewData? captcha;
   final String? loginId;

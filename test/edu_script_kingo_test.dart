@@ -27,6 +27,7 @@ Future<EduPluginPackage> kingoPackage() async => EduPluginPackage(
 );
 
 class SyntheticKingo {
+  String? salt;
   bool captcha = false;
   bool cookieOnly = false;
   String? error;
@@ -37,6 +38,8 @@ class SyntheticKingo {
     requests.add(request);
     String body = '';
     final path = request.url.path;
+    if (salt != null && path.endsWith('/SetKingoEncypt.jsp')) body = 'getEncParams_salt';
+    if (request.url.queryParameters['method'] == 'getTempSalt') body = salt!;
     if (path.endsWith('/cas/login.action')) {
       return http.Response(
         cookieOnly ? '<html>合成登录</html>' : 'var _ssessionid="S";',
@@ -124,6 +127,21 @@ const _school = SchoolProfile(
   origin: 'https://synthetic.example',
 );
 void main() {
+  for (final salt in [null, '', ' salt ']) {
+    test('脚本与内置签名一致，盐为 $salt', () async {
+      final native = SyntheticKingo()..salt = salt;
+      final js = SyntheticKingo()..salt = salt;
+      final builtin = KingoClient(school: _school, client: native.client());
+      final script = ScriptAdapter(school: _school, plugin: await kingoPackage(), client: js.client());
+      addTearDown(builtin.dispose);
+      addTearDown(script.dispose);
+      await builtin.login('A', 'synthetic');
+      await script.login('A', 'synthetic');
+      String body(SyntheticKingo server) => server.requests.singleWhere((r) => r.url.path.endsWith('logon.action')).body;
+      expect(body(js), body(native));
+      expect(js.requests.where((r) => r.url.queryParameters['method'] == 'getTempSalt'), hasLength(salt == null ? 0 : 1));
+    });
+  }
   for (final cookieOnly in [false, true]) {
     test('同一合成页面对拍登录、验证码、学期、空课表、成绩两份、作息、错误（Cookie回退=$cookieOnly）', () async {
       final native = SyntheticKingo()..cookieOnly = cookieOnly,

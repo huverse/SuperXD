@@ -6,7 +6,8 @@
 
 - edu_errors.dart：适配失败到网关码的统一映射；内置兼容码的人工决策在文件头。
 
-- account_access.dart：账号生命周期接口 AccountAccess。
+- account_access.dart：账号生命周期接口 AccountAccess。教务改密默认不支持。
+- 强制改密复用 edu_auth.dart 登录暂态，策略不符可续交。主动改密由 account_gateway.dart 单独创建适配，取消或切换即释放，成功时在切换锁下仅更新已保存的凭据。静默重登遇到强制改密暂停，不删凭据。回归见 edu_password_gateway_test.dart。
   - 继承 ChangeNotifier，并实现 CampusGateway。
   - 提供代次 generation、当前会话与身份、记住账号（含已登录时输密码重新开启 rememberWithPassword）、登出与会话过期、旧库导入状态。
   - 页面和 AppSession 只依赖这个接口；login 与 loginRemembered 可传 schoolId，省略仍用内置学校；activeSchool 与 activeAdapterBinding 给账号页读当前学校与绑定。

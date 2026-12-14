@@ -58,12 +58,14 @@ class CampusSyncReport {
   final bool cancelled;
   // 提前结束时尚未处理的同步项，按原执行顺序排列。
   final List<String> unfinished;
+  bool get passwordChangeRequired => items.any((item) => item.code == GatewayCode.passwordChangeRequired);
+  bool get needsLogin => sessionExpired || passwordChangeRequired;
   bool get sessionExpired => items.any((item) => item.code == GatewayCode.sessionExpired);
   bool get rateLimited => items.any((item) => item.code == GatewayCode.rateLimited);
 }
 
 // [人工决策-2026-09-30 15:18:51] 教务限流与会话失效一样立即停止本轮剩余请求并列出未处理项；限流不转登录、不自动重试，由用户稍后重新同步。
-const _stopCodes = {GatewayCode.sessionExpired, GatewayCode.rateLimited};
+const _stopCodes = {GatewayCode.passwordChangeRequired, GatewayCode.sessionExpired, GatewayCode.rateLimited};
 
 class CampusSyncProgress {
   const CampusSyncProgress(this.label, {this.waitingForInput = false});

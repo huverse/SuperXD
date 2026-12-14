@@ -3,6 +3,8 @@ import 'package:superxd/domain/gateway_code.dart';
 
 // [人工决策-2026-12-02 16:57:16] 内置青果保留原有细分错误，公开脚本错误白名单不扩展。
 String eduGatewayCode(EduFailure failure) => switch (failure) {
+  EduFailure.passwordChangeRequired => GatewayCode.passwordChangeRequired,
+  EduFailure.passwordPolicyInvalid => GatewayCode.passwordPolicyInvalid,
   EduFailure.invalidCredentials => GatewayCode.passwordWrong,
   EduFailure.accountLocked => GatewayCode.accountLocked,
   EduFailure.captchaRequired || EduFailure.captchaWrong => GatewayCode.captchaRequired,

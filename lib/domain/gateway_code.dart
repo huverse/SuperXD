@@ -6,6 +6,8 @@ abstract final class GatewayCode {
   static const empty = 'EMPTY';
   // 教务会话失效：清除会话后自动恢复一次，仍失效则转人工登录
   static const sessionExpired = 'SESSION_EXPIRED';
+  static const passwordChangeRequired = 'PASSWORD_CHANGE_REQUIRED';
+  static const passwordPolicyInvalid = 'PASSWORD_POLICY_INVALID';
   // 登录失败的兜底原因
   static const loginFailed = 'LOGIN_FAILED';
   // 同一次登录仍在处理，拒绝并发提交
