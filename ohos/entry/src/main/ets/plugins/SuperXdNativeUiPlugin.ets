@@ -1,7 +1,6 @@
 import { WindowOrientation } from './WindowOrientation';
 import { nativeErrorCode } from './NativeError';
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
-import { promptAction } from '@kit.ArkUI';
 import { commonEventManager, deviceInfo, power } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
@@ -16,7 +15,6 @@ import { SuperXdHostState } from './SuperXdHostState';
 
 const TAG = 'SuperXdNativeUi';
 const CHANNEL_NAME = 'superxd/native_ui';
-const DESTRUCTIVE_HEX = '#D93025';
 const CANCEL_HEX_LIGHT = '#5F6B7A';
 const CANCEL_HEX_DARK = '#9AA5B4';
 const DEFAULT_ACCENT_HEX = '#1E7E6C';
@@ -62,8 +60,7 @@ function formatIsoDay(date: Date): string {
  * HarmonyOS 26 Native UI bridge (`superxd/native_ui`):
  * - Power-save state pull & real-time broadcast push (`lowPower`)
  * - In-app dark/light + accent appearance synchronization (`appearance`)
- * - Native Immersive Light Sense dialogs, action sheets, and date pickers
- *   (`alert`, `menu`, `date`) when targetSdkVersion >= 26.0.0
+ * - System date picker (`date`). Flutter owns anchored menus and alerts.
  * - Window anti-screenshot privacy toggle (`privacyMode`) and material probe
  *   (`materialInfo`)
  */
@@ -119,12 +116,6 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
       case 'appearance':
         this.applyAppearance(call);
         result.success(null);
-        break;
-      case 'alert':
-        this.showAlert(call, result);
-        break;
-      case 'menu':
-        this.showMenu(call, result);
         break;
       case 'date':
         this.showDatePicker(call, result);
@@ -206,140 +197,6 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
     }
   }
 
-  private showAlert(call: MethodCall, result: MethodResult): void {
-    const win = SuperXdHostState.getInstance().getMainWindow();
-    const rawActions = call.argument('actions') as Array<Map<string, Object>> | null;
-    if (win === null || rawActions === null || !Array.isArray(rawActions) || rawActions.length === 0) {
-      result.error('NO_WINDOW', '无法弹出系统对话框', null);
-      return;
-    }
-    const title = (call.argument('title') as string | null) ?? '';
-    const message = (call.argument('message') as string | null) ?? '';
-    const buttons: Array<promptAction.Button> = [];
-    for (let i = 0; i < rawActions.length; i++) {
-      const actionMap = rawActions[i];
-      const text = (actionMap.get('title') as string | undefined) ?? '';
-      const style = (actionMap.get('style') as string | undefined) ?? 'default';
-      const preferred = actionMap.get('preferred') === true;
-      let color = this.isDark ? '#E5E7EB' : '#1F2937';
-      if (style === 'destructive') {
-        color = DESTRUCTIVE_HEX;
-      } else if (style === 'cancel') {
-        color = this.isDark ? CANCEL_HEX_DARK : CANCEL_HEX_LIGHT;
-      } else if (preferred) {
-        color = this.accentHex;
-      }
-      buttons.push({ text: text, color: color });
-    }
-    try {
-      const uiContext = win.getUIContext();
-      uiContext.getPromptAction().showDialog({
-        title: title.length > 0 ? title : undefined,
-        message: message.length > 0 ? message : undefined,
-        buttons: buttons,
-      }).then((resp: promptAction.ShowDialogSuccessResponse) => {
-        result.success(resp.index);
-      }).catch((_err: Object) => {
-        result.success(null);
-      });
-    } catch (err) {
-      hilog.error(0x0000, TAG, 'showAlert failed code=%{public}d', nativeErrorCode(err));
-      result.error('ALERT_FAILED', '对话框弹出失败', null);
-    }
-  }
-
-  private showMenu(call: MethodCall, result: MethodResult): void {
-    const win = SuperXdHostState.getInstance().getMainWindow();
-    const rawItems = call.argument('items') as Array<Map<string, Object>> | null;
-    if (win === null || rawItems === null || !Array.isArray(rawItems) || rawItems.length === 0) {
-      result.error('NO_WINDOW', '无法弹出系统菜单', null);
-      return;
-    }
-    let answered = false;
-    const finish = (index: number | null): void => {
-      if (answered) {
-        return;
-      }
-      answered = true;
-      result.success(index);
-    };
-    const uiContext = win.getUIContext();
-    // 6 项及以内优先使用 HarmonyOS 原生 showActionMenu（支持沉浸光感、破坏性红字、选中主色与紧凑行距）；
-    // 超过 6 项（如多学期/学校长列表）走带标题与取消按钮的 ActionSheet，避免空标题导致首行贴边。
-    if (rawItems.length <= 6) {
-      const buttons: Array<promptAction.Button> = [];
-      for (let i = 0; i < rawItems.length; i++) {
-        const itemMap = rawItems[i];
-        const rawTitle = (itemMap.get('title') as string | undefined) ?? '';
-        const checked = itemMap.get('checked') === true;
-        const destructive = itemMap.get('destructive') === true;
-        const label = checked ? `✓ ${rawTitle}` : rawTitle;
-        let color = this.isDark ? '#E5E7EB' : '#1F2937';
-        if (destructive) {
-          color = DESTRUCTIVE_HEX;
-        } else if (checked) {
-          color = this.accentHex;
-        }
-        buttons.push({ text: label, color: color });
-      }
-      const menuButtons = buttons as [
-        promptAction.Button,
-        promptAction.Button?,
-        promptAction.Button?,
-        promptAction.Button?,
-        promptAction.Button?,
-        promptAction.Button?,
-      ];
-      try {
-        uiContext.getPromptAction().showActionMenu({
-          buttons: menuButtons,
-        }).then((resp: promptAction.ActionMenuSuccessResponse) => {
-          finish(resp.index);
-        }).catch((_err: Object) => {
-          finish(null);
-        });
-      } catch (err) {
-        hilog.error(0x0000, TAG, 'showActionMenu failed code=%{public}d', nativeErrorCode(err));
-        finish(null);
-      }
-      return;
-    }
-    const sheets: Array<SheetInfo> = [];
-    for (let i = 0; i < rawItems.length; i++) {
-      const idx = i;
-      const itemMap = rawItems[i];
-      const rawTitle = (itemMap.get('title') as string | undefined) ?? '';
-      const checked = itemMap.get('checked') === true;
-      const label = checked ? `✓ ${rawTitle}` : rawTitle;
-      sheets.push({
-        title: label,
-        action: () => {
-          finish(idx);
-        },
-      });
-    }
-    try {
-      uiContext.showActionSheet({
-        title: '请选择',
-        message: '',
-        autoCancel: true,
-        confirm: {
-          value: '取消',
-          action: () => {
-            finish(null);
-          },
-        },
-        sheets: sheets,
-        cancel: () => {
-          finish(null);
-        },
-      });
-    } catch (err) {
-      hilog.error(0x0000, TAG, 'showMenu failed code=%{public}d', nativeErrorCode(err));
-      finish(null);
-    }
-  }
-
   private showDatePicker(call: MethodCall, result: MethodResult): void {
     const win = SuperXdHostState.getInstance().getMainWindow();
     const initialStr = call.argument('initial') as string | null;
@@ -372,6 +229,9 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
         selected: initial,
         lunar: false,
         lunarSwitch: false,
+        acceptButtonStyle: { fontColor: this.accentHex },
+        cancelButtonStyle: { fontColor: this.isDark ? CANCEL_HEX_DARK : CANCEL_HEX_LIGHT },
+        selectedTextStyle: { color: this.accentHex },
         onDateAccept: (picked: Date) => {
           finish(formatIsoDay(picked));
         },
