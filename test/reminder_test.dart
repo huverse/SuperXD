@@ -81,7 +81,11 @@ class _Port implements CourseReminderPort {
   bool grantOnRequest = true;
 
   @override
-  Future<ReminderCapability> capability() async => current;
+  Future<ReminderCapability> capability() async {
+    if (unavailable) throw StateError('unavailable');
+    return current;
+  }
+  bool unavailable = false;
   @override
   Future<bool> requestNotifications() async {
     notificationRequests++;
@@ -204,6 +208,77 @@ void main() {
     await database.close();
     await directory.delete(recursive: true);
   });
+
+  testWidgets('首次查询系统提醒失败时结束加载，关闭对话框后可重试', (tester) async {
+    final gateway = _Gateway(), port = _Port()..unavailable = true;
+    final reminders = CampusReminders(gateway: gateway, port: port);
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(body: Builder(builder: (context) => TextButton(
+        onPressed: () => showReminderSettings(context, gateway: gateway, reminders: reminders),
+        child: const Text('打开'),
+      ))),
+    ));
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle(const Duration(milliseconds: 100), EnginePhase.sendSemanticsUpdate, const Duration(seconds: 3));
+    expect(find.text('提醒设置未完成，请重试'), findsOneWidget);
+    expect(find.text('读取中'), findsNothing);
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    port.unavailable = false;
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    expect(find.text('上课前提醒我'), findsOneWidget);
+  });
+
+  for (final count in [0, 1]) {
+    testWidgets('鸿蒙提醒额度不足时显示实际结果，仍能关闭并清理，已排 $count 次', (tester) async {
+      debugCampusOsOverride = CampusOs.ohos;
+      final start = DateTime.now().toUtc().add(const Duration(days: 1));
+      final monday = start.add(Duration(days: (DateTime.monday - start.weekday) % 7));
+      final gateway = _Gateway()
+        ..termStart = formatCampusDate(campusInstant(monday))
+        ..setting = const ReminderSetting(enabled: true, leadMinutes: 10, live: false);
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const channel = MethodChannel('superxd/course_reminder'), live = MethodChannel('superxd/course_live');
+      var cleared = false;
+      messenger.setMockMethodCallHandler(live, (call) async => call.method == 'capability' ? {'supported': true, 'entitled': false} : null);
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'capability') return {'notifications': true, 'exact': true, 'limit': 28};
+        if (call.method == 'replace') {
+          if (gateway.setting.enabled) throw PlatformException(code: 'REMINDER_LIMIT', details: count);
+          cleared = (call.arguments['items'] as List).isEmpty;
+        }
+        return null;
+      });
+      addTearDown(() {
+        debugCampusOsOverride = null;
+        messenger.setMockMethodCallHandler(channel, null);
+        messenger.setMockMethodCallHandler(live, null);
+      });
+      final reminders = CampusReminders(gateway: gateway, port: NotificationReminders(), clock: () => monday.subtract(const Duration(days: 1)));
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(body: Builder(builder: (context) => TextButton(
+          onPressed: () => showReminderSettings(context, gateway: gateway, reminders: reminders),
+          child: const Text('打开'),
+        ))),
+      ));
+      await tester.tap(find.text('打开'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text(count == 0 ? '系统提醒额度不足，本次未安排提醒。' : '系统提醒额度不足，本次只安排了1次。'), findsOneWidget);
+      expect(find.text('未来两周没有课。'), findsNothing);
+      expect(find.textContaining('普通通知'), findsNothing);
+      expect(find.text('开启通知'), findsNothing);
+      await tester.tap(find.text('上课前提醒我'));
+      await tester.pumpAndSettle();
+      expect(cleared, isTrue);
+      expect(gateway.setting.enabled, isFalse);
+      expect(find.textContaining('额度不足'), findsNothing);
+    });
+  }
 
   testWidgets('提醒设置：开启时申请通知并保存，状态如实显示条数、截止日与可能延迟，可去开启准时提醒；缺作息时说明原因', (tester) async {
     final gateway = _Gateway(), port = _Port()

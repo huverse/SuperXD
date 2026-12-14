@@ -6,7 +6,7 @@
 
 - 鸿蒙原生插件共用 NativeError.ets 提取数值错误码，hilog 不能输出异常对象、用户路径或外部传入的意图参数。
 
-- notification_reminders.dart：NotificationReminders 实现课前提醒端口 CourseReminderPort。
+- notification_reminders.dart：NotificationReminders 实现课前提醒端口 CourseReminderPort。鸿蒙代理提醒错误 1700002 单独转换成额度不足，已安排数量由原生回传。
   - 用 flutter_local_notifications 按校园时区定时通知；开机后由插件的接收器重新排定（清单里的 ScheduledNotificationBootReceiver）。
   - 只管理自己 id 段内的提醒（最多 reminderLimit 条），不调用 cancelAll，避免撤掉下载进度等其他通知；待发提醒与本次规划一致时跳过重复撤排。
   - 有精确闹钟权限时准时调度，没有时改用可能延迟的普通调度；通知渠道 course_reminder，状态栏图标 ic_stat_reminder。

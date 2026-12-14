@@ -250,3 +250,19 @@ test('系统查询失败时不撤销相同计划，不重复排程，退出时�
   await assert.rejects(f.replace('off', 0));
   assert.equal(f.active.size, 0);
 });
+
+test('系统额度不足单独回报已排条数，保留部分编号但不能缓存成功签名', async () => {
+  for (const scheduled of [0, 1]) {
+    const f = reminders();
+    const publish = f.service.publishReminder;
+    f.service.publishReminder = async req => {
+      if (f.active.size === scheduled) throw {code:1700002};
+      return publish(req);
+    };
+    await assert.rejects(f.replace('a', 2), /REMINDER_LIMIT/);
+    assert.equal(f.values.get('published_ids'), scheduled ? '1' : '');
+    assert.equal(f.values.get('published_signature'), '');
+    await f.replace('off', 0);
+    assert.equal(f.active.size, 0);
+  }
+});

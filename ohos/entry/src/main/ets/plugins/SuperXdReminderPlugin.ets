@@ -335,6 +335,11 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
       // Keep any partially published IDs so the next reconcile cancels them cleanly,
       // but clear the signature so the next call does not skip retrying.
       this.saveState(newIds, '');
+      // 系统未给应用分配代理提醒额度时，首条也会返回 1700002。通知开关独立于此限制。
+      if (lastErrorCode === 1700002) {
+        result.error('REMINDER_LIMIT', '系统提醒额度不足', newIds.length);
+        return;
+      }
       result.error(
         'REMINDER_PUBLISH_INCOMPLETE',
         `课前提醒未完整排定（已排 ${newIds.length}/${expectedCount}，错误码 ${lastErrorCode}）`,
