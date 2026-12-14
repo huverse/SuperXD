@@ -129,7 +129,7 @@ python3 -B tool/ohos/device_walk.py terms cipher --rounds 2 --output /tmp/superx
 
 ## 人工验证
 
-- 在「服务 › 学业 › 课表」选另一天，点 ⋯ 中的「添加课表桌面卡片」。在系统页查看预览并取消，核对课表日期保持不变。API 18 起提供该入口。
+- 在「服务 › 学业 › 课表」选另一天，点 ⋯ 中的「添加课表桌面卡片」。在系统页查看预览并取消，核对课表日期保持不变。API 18 起提供该入口。预览、成功添加和按时刷新分别记录。系统查询报错时保留错误码，不能据此判断卡片数量。若部分卡片更新失败，下一次课表对账重新发布。
 - 「界面」先选与系统相反的深浅色，再切回「跟随系统」。同色切换也要检查。切换系统外观，检查前后台、冷启动、原生菜单和桌面卡片，最后恢复原偏好。
 - 课前代理提醒与实况窗分开验证。个人调试签名缺少商用权益时不能据此验证实况窗。没有云端推送时，后台本地启动和第二段倒计时受系统限制。
 - 登录、短信、人机验证、付款、设备控制、双机分享和旧加密存储迁移均需单独安排。使用专用测试账号或隔离设备，不清除在用手机的数据。
@@ -160,8 +160,8 @@ python3 -B tool/ohos/device_walk.py terms cipher --rounds 2 --output /tmp/superx
 
 - 小艺查询仅在前台执行。进入应用后先核对协议状态和教务登录，逐次征得用户确认，再读取本机未来七天的课表，选择尚未开始的第一节课。取消、超时、退后台、切换账号或无可用本机课表时不返回课程数据。只返回课名、时间与非空地点。查询不触发同步。API 23 起使用[延迟返回](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-references/js-apis-app-ability-insightintentprovider/)，允许应用先进入前台，旧版本等待前台超时则不给出课程。入口见[华为意图配置](https://developer.huawei.com/consumer/cn/doc/harmonyos-Guides/insight-intent-config-development/)。平台端还需完成测试组配置和语音调用验证。
 - 通过[自定义数据类型](https://developer.huawei.com/consumer/en/doc/harmonyos-guides/uniform-data-type-descriptors/)限制接收范围。系统只处理一条 SuperXD 邀请或加密卡片。每次只等一个请求，最长三十秒。好友邀请沿用扫码的有效期与证明，面对面邀请仍需双方在附近并使用蓝牙。卡片只加密给选定的一个私信好友，验签后由接收方确认，成功才进入本机会话。编码后上限 90 KiB，超过上限使用原私信方式。系统开始分享不代表送达，跨机测试须核对接收端。
-- 百宝箱视频下载属于 videoParse。仅在用户主动下载时交给[系统传输服务](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-request/)，关闭自动重试和自动跳转。通过应用校验 HTTPS 跳转，最多四次。应用不在时若需新跳转可能失败，需要用户重新解析。系统只写沙箱中的临时文件，导出仍由应用核验和执行。系统限制可能推迟通知或传输。实机验证包括断网、不支持续传、退出后重接、取消不复活及前台导出。
-- 课前提醒按[代理提醒接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-reminderagentmanager/)核对本应用的有效编号。每轮只安排最近 28 条，下一次对账继续补排。自动同步每次排程前先查本应用的任务，保留相同的周期，变更失败向上层报告。系统根据网络和资源决定实际执行时间。
+- 百宝箱视频下载属于 videoParse。仅在用户主动下载时交给[系统传输服务](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-request/)，关闭自动重试和自动跳转。通过应用校验 HTTPS 跳转，最多四次。应用不在时若需新跳转可能失败，需要用户重新解析。系统只写沙箱中的临时文件，导出仍由应用核验和执行。恢复时仅对已登记但尚未启动的原任务补启动一次。暂时查不到系统状态时保留文件，回前台再查，已暂停或取消的任务不会因此重新启动。系统限制可能推迟通知或传输。实机验证包括断网、不支持续传、退出后重接、取消不复活及前台导出。
+- 课前提醒按[代理提醒接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-reminderagentmanager/)核对本应用的有效编号。每轮只安排最近 28 条，每条使用独立的通知编号。升级后首次对账替换旧计划，之后按有效编号补排。若发布途中进程退出，下次核对系统中本应用专用编号区间的日历提醒，避免漏撤。自动同步每次排程前先查本应用的任务，保留相同的周期，变更失败向上层报告。系统根据网络和资源决定实际执行时间。
 - 本机运行 node --test tool/ohos/test_*.mjs，覆盖系统调用的正常、迟到和失败路径。只有实体设备能验证系统的实际唤醒、分享投递与后台传输。
 
 ### 独立应用覆盖升级
