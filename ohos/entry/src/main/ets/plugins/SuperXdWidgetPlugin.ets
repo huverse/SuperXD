@@ -1,6 +1,6 @@
 import { nativeErrorCode } from './NativeError';
 import { common, Want } from '@kit.AbilityKit';
-import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { formBindingData, formProvider } from '@kit.FormKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
@@ -22,6 +22,7 @@ const CHANNEL_NAME = 'superxd/course_widget';
  * desktop / standby cards immediately; supports API 18+ `openFormManager`.
  */
 export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
+  private pending: Promise<void> = Promise.resolve();
   private channel: MethodChannel | null = null;
   private appContext: common.Context | null = null;
 
@@ -44,26 +45,38 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
   onMethodCall(call: MethodCall, result: MethodResult): void {
     const ctx = this.appContext;
     if (ctx === null) {
-      result.success(null);
+      result.error('WIDGET_UNAVAILABLE', '卡片服务未连接', null);
       return;
     }
     switch (call.method) {
-      case 'publish': {
-        const snapshot = call.argument('snapshot') as string | null;
-        if (snapshot !== null) {
-          CourseWidgetStore.saveSnapshot(ctx, snapshot);
-          this.refreshAllForms(ctx);
-        }
-        result.success(null);
-        break;
-      }
+      case 'publish':
       case 'theme': {
-        const theme = call.argument('theme') as string | null;
-        if (theme !== null) {
-          CourseWidgetStore.saveTheme(ctx, theme);
-          this.refreshAllForms(ctx);
+        const publish = call.method === 'publish';
+        const value = call.argument(publish ? 'snapshot' : 'theme') as string | null;
+        if (typeof value !== 'string' || !value) {
+          result.error('WIDGET_ARGUMENT', '卡片数据不完整', null);
+          return;
         }
-        result.success(null);
+        // 主题与快照共享队列，旧的系统更新不能晚于新账号的更新提交。
+        this.pending = this.pending.then(async () => {
+          if (publish) {
+            let saved = false;
+            try {
+              CourseWidgetStore.saveSnapshot(ctx, value);
+              saved = true;
+            } finally {
+              // 使用本次数据，避免回读失败把有效课程变成空卡片。写失败则撤下旧内容。
+              await this.refreshAllForms(ctx, saved ? value : '');
+            }
+          } else {
+            CourseWidgetStore.saveTheme(ctx, value);
+            await this.refreshAllForms(ctx, undefined, value);
+          }
+          result.success(null);
+        }).catch((error: Error) => {
+          hilog.warn(0x0000, TAG, 'widget update failed code=%{public}d', nativeErrorCode(error));
+          result.error('WIDGET_UPDATE_FAILED', '未能更新全部课表卡片', null);
+        });
         break;
       }
       case 'openFormManager': {
@@ -76,23 +89,25 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
     }
   }
 
-  private refreshAllForms(ctx: common.Context): void {
+  private async refreshAllForms(ctx: common.Context, snapshot?: string, theme?: string): Promise<void> {
     const formIds = CourseWidgetStore.getFormIds(ctx);
-    if (formIds.length === 0) {
-      return;
-    }
-    for (let i = 0; i < formIds.length; i++) {
-      const id = formIds[i];
-      const dim = CourseWidgetStore.getFormDimension(ctx, id);
-      const data = CourseWidgetStore.buildBindData(ctx, dim);
-      const binding = formBindingData.createFormBindingData(data);
-      formProvider.updateForm(id, binding).catch((err: BusinessError) => {
-        hilog.debug(0x0000, TAG, 'updateForm failed code=%{public}d', err.code);
-        if (err.code === 16501001) {
-          CourseWidgetStore.removeFormId(ctx, id);
+    let incomplete = false;
+    for (const id of formIds) {
+      try {
+        const dim = CourseWidgetStore.getFormDimension(ctx, id);
+        const data = CourseWidgetStore.buildBindData(ctx, dim, snapshot, theme);
+        await formProvider.updateForm(id, formBindingData.createFormBindingData(data));
+      } catch (error) {
+        const code = nativeErrorCode(error);
+        if (code === 16501001) {
+          if (!CourseWidgetStore.removeFormId(ctx, id)) incomplete = true;
+        } else {
+          incomplete = true;
+          hilog.warn(0x0000, TAG, 'updateForm failed code=%{public}d', code);
         }
-      });
+      }
     }
+    if (incomplete) throw new Error('incomplete widget refresh');
   }
 
   private openFormManager(result: MethodResult): void {

@@ -101,88 +101,70 @@ function openPrefs(context: common.Context): preferences.Preferences | null {
 }
 
 export class CourseWidgetStore {
+  // 账号切换时即使持久化失败，也不能在下次刷新时重新读出旧账号的课。
+  private static snapshotInvalid: boolean = false;
+
   static saveSnapshot(context: common.Context, json: string): void {
+    CourseWidgetStore.snapshotInvalid = true;
     const store = openPrefs(context);
-    if (store === null) {
-      return;
-    }
+    if (!store) throw new Error('widget preferences unavailable');
     try {
       store.putSync(KEY_SNAPSHOT, json);
       store.flushSync();
-    } catch (_) {
+      CourseWidgetStore.snapshotInvalid = false;
+    } catch (error) {
+      // 写入失败时优先移除旧快照。删除失败仍由调用方发布空状态并报告失败。
+      store.deleteSync(KEY_SNAPSHOT);
+      store.flushSync();
+      throw error as Error;
     }
   }
 
   static saveTheme(context: common.Context, json: string): void {
     const store = openPrefs(context);
-    if (store === null) {
-      return;
-    }
-    try {
-      store.putSync(KEY_THEME, json);
-      store.flushSync();
-    } catch (_) {
-    }
+    if (!store) throw new Error('widget preferences unavailable');
+    store.putSync(KEY_THEME, json);
+    store.flushSync();
   }
 
   static addFormId(context: common.Context, formId: string): void {
-    const ids = CourseWidgetStore.getFormIds(context);
-    if (ids.indexOf(formId) >= 0) {
-      return;
+    try {
+      const ids = CourseWidgetStore.getFormIds(context);
+      if (ids.indexOf(formId) < 0) {
+        ids.push(formId);
+        const store = openPrefs(context);
+        if (!store) throw new Error('widget preferences unavailable');
+        store.putSync(KEY_FORM_IDS, ids.join(','));
+        store.flushSync();
+      }
+    } catch (err) {
+      hilog.warn(0x0000, TAG, 'add form failed code=%{public}d', nativeErrorCode(err));
     }
-    ids.push(formId);
-    CourseWidgetStore.saveFormIds(context, ids);
   }
 
-  static removeFormId(context: common.Context, formId: string): void {
-    const ids = CourseWidgetStore.getFormIds(context);
-    const next: Array<string> = [];
-    for (let i = 0; i < ids.length; i++) {
-      if (ids[i] !== formId) {
-        next.push(ids[i]);
-      }
-    }
-    CourseWidgetStore.saveFormIds(context, next);
-    const store = openPrefs(context);
-    if (store) {
+  static removeFormId(context: common.Context, formId: string): boolean {
+    try {
+      const ids = CourseWidgetStore.getFormIds(context);
+      const next = ids.filter((id: string) => id !== formId);
+      const store = openPrefs(context);
+      if (!store) throw new Error('widget preferences unavailable');
+      // 先清尺寸，失败时保留登记，下一轮仍能重试。
       store.deleteSync(`form_dim_${formId}`);
+      store.putSync(KEY_FORM_IDS, next.join(','));
       store.flushSync();
+      return true;
+    } catch (err) {
+      hilog.warn(0x0000, TAG, 'remove form failed code=%{public}d', nativeErrorCode(err));
+      return false;
     }
   }
 
   static getFormIds(context: common.Context): Array<string> {
     const store = openPrefs(context);
-    if (store === null) {
-      return [];
-    }
-    try {
-      const raw = store.getSync(KEY_FORM_IDS, '') as string;
-      if (raw.length === 0) {
-        return [];
-      }
-      const parts = raw.split(',');
-      const ids: Array<string> = [];
-      for (let i = 0; i < parts.length; i++) {
-        if (parts[i].length > 0) {
-          ids.push(parts[i]);
-        }
-      }
-      return ids;
-    } catch (_) {
-      return [];
-    }
-  }
-
-  private static saveFormIds(context: common.Context, ids: Array<string>): void {
-    const store = openPrefs(context);
-    if (store === null) {
-      return;
-    }
-    try {
-      store.putSync(KEY_FORM_IDS, ids.join(','));
-      store.flushSync();
-    } catch (_) {
-    }
+    // 读取失败时不能用空列表覆盖其他卡片，也不能向调用方报告已全部更新。
+    if (!store) throw new Error('widget preferences unavailable');
+    const raw = store.getSync(KEY_FORM_IDS, '') as string;
+    return raw.split(',').filter((id: string) => id.length > 0);
   }
 
   static saveFormDimension(context: common.Context, formId: string, dimension: number): void {
@@ -210,19 +192,25 @@ export class CourseWidgetStore {
     }
   }
 
-  static buildBindData(context: common.Context, dimension: number = 3): CourseCardBindData {
+  static buildBindData(context: common.Context, dimension: number = 3, snapshot?: string, paletteJson?: string): CourseCardBindData {
     const nowMs = Date.now();
     const today = campusTodayDate(nowMs);
     const updatedAt = campusClockText(nowMs);
     const store = openPrefs(context);
-    let snapshotRaw = '';
-    let themeRaw = '';
+    let snapshotRaw = snapshot ?? '';
+    let themeRaw = paletteJson ?? '';
     if (store !== null) {
       try {
-        snapshotRaw = store.getSync(KEY_SNAPSHOT, '') as string;
-        themeRaw = store.getSync(KEY_THEME, '') as string;
-      } catch (_) {
+        if (snapshot === undefined && !CourseWidgetStore.snapshotInvalid) {
+          snapshotRaw = store.getSync(KEY_SNAPSHOT, '') as string;
+        }
+        if (paletteJson === undefined) themeRaw = store.getSync(KEY_THEME, '') as string;
+      } catch (error) {
+        // 仅改配色时不能因快照读取失败而清空已有卡片。扩展预览仍有空状态兜底。
+        if (paletteJson !== undefined) throw error as Error;
       }
+    } else if (paletteJson !== undefined) {
+      throw new Error('widget preferences unavailable');
     }
 
     let theme: WidgetThemeJson = {};

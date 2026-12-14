@@ -447,11 +447,14 @@ WidgetTheme widgetThemeOf(DisplaySettings display) {
 // 只在配色或深浅色变化时重发，字号、字体、壁纸等变化不影响小组件。
 void watchWidgetTheme(DisplaySettings display, CourseWidgetPort port) {
   String? applied;
+  var generation = 0;
   void apply() {
     final signature = '${display.paletteId}|${display.themeMode.name}';
     if (signature == applied) return;
     applied = signature;
+    final request = ++generation;
     port.applyTheme(widgetThemeOf(display)).catchError((Object error, StackTrace stack) {
+      if (generation == request) applied = null;
       campusLog('[Widget] action=theme errorType=${error.runtimeType}\n$stack');
     });
   }
