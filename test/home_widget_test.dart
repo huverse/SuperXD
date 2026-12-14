@@ -47,10 +47,18 @@ class _Gateway extends FixtureCampusGateway {
 class _Port implements CourseWidgetPort {
   final published = <WidgetSnapshot>[];
   final themes = <WidgetTheme>[];
+  bool failPublish = false;
+  bool failTheme = false;
   @override
-  Future<void> publish(WidgetSnapshot snapshot) async => published.add(snapshot);
+  Future<void> publish(WidgetSnapshot snapshot) async {
+    published.add(snapshot);
+    if (failPublish) throw StateError('incomplete');
+  }
   @override
-  Future<void> applyTheme(WidgetTheme theme) async => themes.add(theme);
+  Future<void> applyTheme(WidgetTheme theme) async {
+    themes.add(theme);
+    if (failTheme) throw StateError('incomplete');
+  }
 }
 
 double _contrast(Color left, Color right) {
@@ -99,6 +107,29 @@ void main() {
     expect(port.published, hasLength(count));
     await widgets.refresh(signedIn: false);
     expect(port.published.last.items, isEmpty);
+  });
+
+  test('退出时仅部分卡片更新成功，再登录相同账号也重新发布，成功后才去重', () async {
+    final port = _Port();
+    final gateway = _Gateway()..courses = [_course('示例课', 2)];
+    final widgets = CampusWidgets(gateway: gateway, port: port, clock: () => DateTime.utc(2026, 9, 8, 4));
+    await widgets.refresh(signedIn: true);
+    port.failPublish = true;
+    await expectLater(widgets.refresh(signedIn: false), throwsStateError);
+    port.failPublish = false;
+    await widgets.refresh(signedIn: true);
+    await widgets.refresh(signedIn: true);
+    expect(port.published.map((s) => s.status), [WidgetStatus.ready, WidgetStatus.signedOut, WidgetStatus.ready]);
+  });
+
+  test('卡片配色失败后下次变化会补发，成功后才去重', () async {
+    final display = DisplaySettings.memory(), port = _Port()..failTheme = true;
+    watchWidgetTheme(display, port);
+    await Future<void>.delayed(Duration.zero);
+    port.failTheme = false;
+    await display.setTextSize(1.25);
+    await display.setTextSize(1.5);
+    expect(port.themes, hasLength(2));
   });
 
   test('适配器：钟点与日期按校园时区算好再交给原生侧，配色为 ARGB 整数', () async {

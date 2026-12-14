@@ -42,6 +42,8 @@ class CampusWidgets {
       for (final item in snapshot.items) '${item.key}|${item.start.toIso8601String()}|${item.end.toIso8601String()}|${item.course.courseName}|${item.meeting.place}',
     ].join('\n');
     if (signature == _published) return;
+    // 只有部分卡片更新时，原来的快照也不再代表所有卡片。
+    _published = null;
     await port.publish(snapshot);
     _published = signature;
   }

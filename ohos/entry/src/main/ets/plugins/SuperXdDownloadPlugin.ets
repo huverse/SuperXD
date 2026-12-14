@@ -11,6 +11,8 @@ class DownloadJob {
   status: number = 0;
   lastProgress: number = 0;
   finishing: boolean = false;
+  startRequested: boolean = false;
+  startFailed: boolean = false;
 
   constructor(task: request.agent.Task, hops: number) {
     this.task = task;
@@ -73,15 +75,37 @@ export class SuperXdDownloadPlugin implements FlutterPlugin, MethodCallHandler {
     }
     try {
       if (call.method === 'lookup') {
-        const info = await request.agent.show(tid);
+        let info = await request.agent.show(tid);
         const state = this.state(info.progress);
-        if (state === 'running' || state === 'waiting' || state === 'paused') {
-          if (!this.jobs.has(id)) {
-            const task = await request.agent.getTask(this.context, tid);
-            this.watch(id, new DownloadJob(task, Number(handle.split(':')[1]) || 0));
+        if (!this.jobs.has(id) && (state === 'running' || state === 'waiting' || state === 'paused')) {
+          const task = await request.agent.getTask(this.context, tid);
+          if (!this.channel) throw new Error('detached');
+          const job = new DownloadJob(task, Number(handle.split(':')[1]) || 0);
+          try {
+            this.watch(id, job);
+          } catch (error) {
+            // 部分注册失败不能让后续对账误以为监听齐全。保留系统任务和已下载文件。
+            this.jobs.delete(id);
+            this.detach(job);
+            throw error as Error;
           }
-          // The task could have finished between show() and registering its listeners.
-          return this.update(id, (await request.agent.show(tid)).progress);
+          // 监听注册期间状态可能已变，不能沿用第一次查询结果。
+          info = await request.agent.show(tid);
+        }
+        const attached = this.jobs.get(id);
+        // 进程可能在保存 tid 后、首次 start 之前退出。只启动原任务一次，不创建新任务或恢复已暂停任务。
+        if (info.progress.state === request.agent.State.INITIALIZED && attached && !attached.startRequested && !attached.finishing) {
+          attached.startRequested = true;
+          try {
+            await attached.task.start();
+          } catch (_) {
+            // 此时任务可能已暂停或已在运行。复查也失败时保留标记，下次仍以系统状态为准。
+            attached.startFailed = true;
+          }
+          info = await request.agent.show(tid);
+        }
+        if (info.progress.state === request.agent.State.INITIALIZED && attached?.startFailed) {
+          return this.update(id, info.progress, 'failed');
         }
         return this.update(id, info.progress);
       }
@@ -119,7 +143,9 @@ export class SuperXdDownloadPlugin implements FlutterPlugin, MethodCallHandler {
       if (!this.store || !this.channel) throw new Error('detached');
       this.store.putSync(id, task.tid + ':' + hops);
       this.store.flushSync();
-      this.watch(id, new DownloadJob(task, hops));
+      const job = new DownloadJob(task, hops);
+      this.watch(id, job);
+      job.startRequested = true;
       await task.start();
     } catch (error) {
       await this.remove(id, task.tid);

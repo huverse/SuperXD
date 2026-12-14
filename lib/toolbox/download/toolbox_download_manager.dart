@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show MissingPluginException, PlatformException;
 import 'package:mime/mime.dart';
 import 'package:path/path.dart' as path;
 import 'package:synchronized/synchronized.dart';
@@ -12,6 +13,7 @@ import 'package:superxd/toolbox/toolbox_resource_manager.dart';
 import 'package:superxd/toolbox/toolbox_store.dart';
 import 'package:superxd/toolbox/toolbox_url.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 
 // mime 2.1.0 的文件头表只认 avc1/iso2/isom/mp41/mp42 五种 ftyp 品牌和 ID3、FF FB 开头的 mp3；
 // m4a（M4A ）、QuickTime（qt  ）、iso5/iso6/M4V 等 MP4 与无 ID3 且帧头不是 FF FB 的 mp3 都识别不出，默认表查不到时再查这里。
@@ -49,6 +51,7 @@ class ToolboxDownloadManager extends ChangeNotifier {
   final _publishing = Lock();
   final _buffer = <String, ToolboxTransferUpdate>{};
   final _stoppingJobs = <String>{};
+  final _pendingLookups = <String>{};
   final _pendingOperations = <Future<void>>{};
   StreamSubscription<ToolboxTransferUpdate>? _subscription;
   bool _closed = false;
@@ -106,14 +109,9 @@ class ToolboxDownloadManager extends ChangeNotifier {
         await _clean(item);
         continue;
       }
-      if (item.createdAt.isBefore(
-        DateTime.now().toUtc().subtract(const Duration(hours: 24)),
-      )) {
-        await cancel(item.id);
-        continue;
-      }
-      if (item.state == ToolboxDownloadState.cancelling) {
-        await cancel(item.id);
+      if (item.state == ToolboxDownloadState.cancelling ||
+          item.createdAt.isBefore(DateTime.now().toUtc().subtract(const Duration(hours: 24)))) {
+        await _cancelOnRecovery(item);
         continue;
       }
       if ((item.state == ToolboxDownloadState.queued ||
@@ -124,20 +122,7 @@ class ToolboxDownloadManager extends ChangeNotifier {
       if (item.transferring ||
           item.state == ToolboxDownloadState.paused ||
           item.state == ToolboxDownloadState.pausing) {
-        final update =
-            _buffer.remove(item.id) ?? await transfer.lookup(item.id);
-        if (update != null) {
-          await _onUpdate(update);
-        } else {
-          await _save(
-            item.change(
-              state: ToolboxDownloadState.failed,
-              error: '下载已中断，请重新解析后下载',
-              clearUrl: true,
-            ),
-          );
-          await _clean(item);
-        }
+        await _restoreTransfer(item);
       } else {
         await _save(item.change(state: ToolboxDownloadState.verifying));
         await _onUpdate(
@@ -162,6 +147,39 @@ class ToolboxDownloadManager extends ChangeNotifier {
     await _prune();
     await _pump();
     _notify();
+  }
+
+  bool _serviceError(Object error) =>
+      campusIsOhos && (error is PlatformException || error is TimeoutException || error is MissingPluginException);
+
+  Future<void> _cancelOnRecovery(ToolboxDownload item) async {
+    try {
+      await cancel(item.id);
+    } catch (error) {
+      // cancel 已记下失败原因和取消中状态。鸿蒙系统服务暂不可用时，允许用户稍后手动取消。
+      if (!_serviceError(error) || _downloads[item.id]?.state != ToolboxDownloadState.cancelling) rethrow;
+    }
+  }
+
+  Future<void> _restoreTransfer(ToolboxDownload item) async {
+    ToolboxTransferUpdate? update;
+    try {
+      final buffered = _buffer.remove(item.id);
+      // 进程中断时，暂停指令与落库可能只完成一步。普通进度回调不能代替系统当前状态。
+      final checkPause = campusIsOhos && !item.transferring;
+      update = checkPause ? await transfer.lookup(item.id) : buffered ?? await transfer.lookup(item.id);
+    } catch (error, stack) {
+      if (!_serviceError(error)) rethrow;
+      // 只有系统明确确认丢失时才能清理临时文件。回前台时补查本机状态，不重发下载请求。
+      if (!_closed && identical(_downloads[item.id], item)) _pendingLookups.add(item.id);
+      campusLog('[ToolboxDownload] action=lookup errorType=${error.runtimeType}\n$stack');
+      return;
+    }
+    if (_closed || !identical(_downloads[item.id], item)) return;
+    await _onUpdate(
+      update ?? ToolboxTransferUpdate(item.id, ToolboxDownloadState.failed, error: '下载已中断，请重新解析后下载'),
+      restoring: campusIsOhos ? item : null,
+    );
   }
 
   // [人工决策-2026-10-10 16:22:46] 下载管理是百宝箱的通用能力，不认识任何工具的数据（以前写死短视频与它的媒体模型）；用户选定「通用化」。
@@ -328,10 +346,11 @@ class ToolboxDownloadManager extends ChangeNotifier {
     }
   });
 
-  Future<void> _onUpdate(ToolboxTransferUpdate update) async {
+  Future<void> _onUpdate(ToolboxTransferUpdate update, {ToolboxDownload? restoring}) async {
     if (!_downloads.containsKey(update.id)) return;
     await _lock(update.id).synchronized(() async {
       final previous = _downloads[update.id];
+      if (restoring != null && !identical(previous, restoring)) return;
       if (previous == null ||
           previous.terminal ||
           previous.state == ToolboxDownloadState.cancelling) {
@@ -339,15 +358,22 @@ class ToolboxDownloadManager extends ChangeNotifier {
       }
       if (update.state == ToolboxDownloadState.queued ||
           update.state == ToolboxDownloadState.downloading) {
-        if (!previous.transferring) return;
-        _downloads[update.id] = previous.change(
+        if (!previous.transferring && restoring == null) return;
+        _pendingLookups.remove(update.id);
+        final active = previous.change(
           state: update.state,
           progress: update.progress,
           totalBytes: update.totalBytes,
         );
-        _notify();
+        if (previous.transferring) {
+          _downloads[update.id] = active;
+          _notify();
+        } else {
+          await _save(active);
+        }
         return;
       }
+      _pendingLookups.remove(update.id);
       if (update.state == ToolboxDownloadState.paused) {
         if (previous.transferring ||
             previous.state == ToolboxDownloadState.pausing) {
@@ -549,11 +575,16 @@ class ToolboxDownloadManager extends ChangeNotifier {
   Future<void> resume() async {
     foreground = true;
     for (final item in List<ToolboxDownload>.of(_downloads.values)) {
+      if (campusIsOhos && item.state == ToolboxDownloadState.cancelling) continue;
       if (!item.terminal &&
           item.createdAt.isBefore(
             DateTime.now().toUtc().subtract(const Duration(hours: 24)),
           )) {
-        await cancel(item.id);
+        await _cancelOnRecovery(item);
+        continue;
+      }
+      if (_pendingLookups.remove(item.id)) {
+        if (identical(_downloads[item.id], item)) await _restoreTransfer(item);
         continue;
       }
       if (item.state == ToolboxDownloadState.awaitingSave) await save(item.id);
@@ -607,6 +638,7 @@ class ToolboxDownloadManager extends ChangeNotifier {
     await _lock(id).synchronized(() async {
       final item = _downloads[id];
       if (item == null || item.terminal) return;
+      _pendingLookups.remove(item.id);
       await _save(item.change(state: ToolboxDownloadState.cancelling));
       try {
         if (item.submitted) await transfer.cancel(id);

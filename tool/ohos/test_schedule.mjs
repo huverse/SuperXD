@@ -116,3 +116,137 @@ test('卡片跨日、过期、换色、退出与删除后尺寸清理',()=>{
   store.removeFormId(ctx,'1');
   assert.equal(values.has('form_dim_1'),false);
 });
+
+test('旧版计划即使缓存命中也要换成独立通知编号，随后对账不重复发布', async () => {
+  const f = reminders();
+  f.active.add(91);
+  f.active.add(92);
+  f.values.set('published_ids', '91,92');
+  f.values.set('published_signature', 'a');
+  const published = [];
+  const publish = f.service.publishReminder;
+  f.service.publishReminder = async req => {
+    published.push(req.notificationId ?? 0);
+    return publish(req);
+  };
+  await f.replace('a', 2);
+  assert.equal(published.length, 2);
+  assert.equal(new Set(published).size, 2);
+  await f.replace('a', 2);
+  assert.equal(published.length, 2);
+  published.length = 0;
+  await f.replace('next', 28);
+  assert.equal(new Set(published).size, 28);
+  assert.ok(published.every(id => id > 0 && id !== 620000));
+});
+
+function cards() {
+  const f = prefs();
+  const ctx = {getApplicationContext: () => ctx};
+  const CourseWidgetStore = load('widget/CourseWidgetStore','CourseWidgetStore',f);
+  const sent = [];
+  const formProvider = {async updateForm(id, binding) { sent.push({id, binding}); }};
+  const Widget = load('plugins/SuperXdWidgetPlugin', 'SuperXdWidgetPlugin', {
+    CourseWidgetStore, formProvider, formBindingData:{createFormBindingData: data => data},
+  });
+  const plugin = new Widget();
+  plugin.appContext = ctx;
+  CourseWidgetStore.addFormId(ctx, '123');
+  CourseWidgetStore.saveSnapshot(ctx, JSON.stringify({status:'ready', items:[
+    {start:Date.now()+60000,end:Date.now()+120000,name:'示例课',date:'2026-12-14',place:'示例',startText:'01:00',endText:'01:01'}
+  ]}));
+  return {...f, ctx, CourseWidgetStore, sent, formProvider, plugin};
+}
+
+test('卡片存储写失败时不重发旧课表，撤下旧内容并告知调用方', async () => {
+  const f = cards();
+  f.store.putSync = () => { throw new Error('full'); };
+  await assert.rejects(invoke(f.plugin, 'publish', {snapshot:'{"status":"signedOut"}'}), /WIDGET/);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].binding.hasCourse, false);
+  assert.equal(f.CourseWidgetStore.buildBindData(f.ctx).hasCourse, false);
+});
+
+test('逐张等待卡片回包，临时失败仍刷新其他实例，只有已删除的实例移除', async () => {
+  const f = cards();
+  for (const id of ['456', '789']) f.CourseWidgetStore.addFormId(f.ctx, id);
+  f.formProvider.updateForm = async id => {
+    if (id === '123') throw {code:16500050};
+    if (id === '456') throw {code:16501001};
+    f.sent.push(id);
+  };
+  await assert.rejects(invoke(f.plugin, 'publish', {snapshot:'{"status":"signedOut"}'}), /WIDGET/);
+  assert.deepEqual(f.sent, ['789']);
+  assert.deepEqual([...f.CourseWidgetStore.getFormIds(f.ctx)], ['123','789']);
+  f.formProvider.updateForm = async id => { f.sent.push(id); };
+  await invoke(f.plugin, 'theme', {theme:'{"mode":"dark"}'});
+  assert.deepEqual(f.sent, ['789','123','789']);
+});
+
+test('卡片列表读取失败不等于没有卡片，下一次对账可重发', async () => {
+  const f = cards();
+  const get = f.store.getSync;
+  f.store.getSync = () => { throw new Error('read'); };
+  await assert.rejects(invoke(f.plugin, 'publish', {snapshot:'{"status":"signedOut"}'}), /WIDGET/);
+  f.store.getSync = get;
+  await invoke(f.plugin, 'publish', {snapshot:'{"status":"signedOut"}'});
+  assert.equal(f.sent.length, 1);
+});
+
+test('无效卡片清理失败仍尝试更新后面的卡片', async () => {
+  const f = cards();
+  f.CourseWidgetStore.addFormId(f.ctx, '456');
+  f.formProvider.updateForm = async id => {
+    if (id === '123') throw {code:16501001};
+    f.sent.push(id);
+  };
+  f.CourseWidgetStore.saveFormDimension(f.ctx, '123', 4);
+  const del = f.store.deleteSync;
+  f.store.deleteSync = () => { throw new Error('write'); };
+  await assert.rejects(invoke(f.plugin, 'publish', {snapshot:'{"status":"signedOut"}'}), /WIDGET/);
+  assert.deepEqual(f.sent, ['456']);
+  f.store.deleteSync = del;
+  await invoke(f.plugin, 'publish', {snapshot:'{"status":"signedOut"}'});
+  assert.equal(f.values.has('form_dim_123'), false);
+  assert.deepEqual([...f.CourseWidgetStore.getFormIds(f.ctx)], ['456']);
+});
+
+test('主动发布用本次快照，存储回读暂时失败也不会把已有课表渲染成空', async () => {
+  const f = cards();
+  const get = f.store.getSync;
+  f.store.getSync = (key, fallback) => {
+    if (key === 'snapshot_json') throw new Error('read');
+    return get(key, fallback);
+  };
+  const now = Date.now();
+  const snapshot = JSON.stringify({status:'ready',until:now+3600000,items:[{
+    date:new Date(now+8*3600000).toISOString().slice(0,10), start:now+60000, end:now+120000,
+    startText:'01:00', endText:'01:01', name:'示例课', place:'示例地点'
+  }]});
+  await invoke(f.plugin, 'publish', {snapshot});
+  assert.equal(f.sent[0].binding.primaryName, '示例课');
+});
+
+test('排程中断后找回系统已收但本机未写盘的课前提醒，只撤销本应用专用的日历通知', async () => {
+  const f = reminders();
+  f.service.getAllValidReminders = async () => [
+    {reminderId:12, reminderReq:{reminderType:1, notificationId:610000}},
+    {reminderId:13, reminderReq:{reminderType:1, notificationId:610027}},
+    {reminderId:14, reminderReq:{reminderType:1, notificationId:610028}},
+    {reminderId:15, reminderReq:{reminderType:0, notificationId:610000}},
+    {reminderId:16, reminderReq:{reminderType:1}},
+  ];
+  for (const id of [12,13,14,15,16]) f.active.add(id);
+  await f.replace('off', 0);
+  assert.deepEqual([...f.active], [14,15,16]);
+});
+
+test('系统查询失败时不撤销相同计划，不重复排程，退出时仍清理记录内的课程', async () => {
+  const f = reminders();
+  await f.replace('a');
+  f.service.getAllValidReminders = async () => { throw new Error('temporary'); };
+  await assert.rejects(f.replace('a'));
+  assert.deepEqual([...f.active], [1]);
+  await assert.rejects(f.replace('off', 0));
+  assert.equal(f.active.size, 0);
+});

@@ -27,7 +27,7 @@ function setup() {
   const store={getSync:(k,v)=>values.get(k)??v, putSync:(k,v)=>values.set(k,v), deleteSync:k=>values.delete(k),flushSync(){}};
   const Plugin=runInNewContext(code+'\nSuperXdDownloadPlugin',{
     preferences:{getPreferencesSync:()=>store}, request:{agent},deviceInfo:{sdkApiVersion:26},
-    setTimeout,clearTimeout,nativeErrorCode:()=>0,
+    setTimeout,clearTimeout,nativeErrorCode:error=>error.code ?? -1,
     MethodChannel:class {
       setMethodCallHandler(){}
       invokeMethod(type,data,reply) {
@@ -42,7 +42,7 @@ function setup() {
   const invoke=(method,url='https://example.org/a')=>new Promise((resolve,reject)=>{
     plugin.onMethodCall({method,argument:k=>({id,url})[k]},{success:resolve,error:reject});
   });
-  return {plugin,invoke,tasks,values,updates,attach};
+  return {plugin,invoke,tasks,values,updates,attach,agent,State};
 }
 
 test('系统下载重启重接，暂停与取消只操作原任务，迟到回调失效',async()=>{
@@ -79,5 +79,89 @@ test('跳转须经 Dart 逐跳批准，未批准不启动后续传输',async()=>
     assert.equal(f.tasks.length,location==='/target'?2:1);
     assert.equal(task.removed,true);
     if(location!=='/target')assert.equal(f.updates[0].state,'failed');
+  }
+});
+
+test('创建后未启动就退出，再次进入只启动原任务一次',async()=>{
+  const f=setup();
+  const task=await f.agent.create({}, {url:'https://example.org/a'});
+  f.values.set(id,task.tid+':0');
+  let starts=0;
+  task.start=async()=>{
+    assert.ok(task.events.has('completed'));
+    starts++;
+    task.progress.state=f.State.RUNNING;
+  };
+  assert.equal((await f.invoke('lookup')).get('state'),'running');
+  assert.equal((await f.invoke('lookup')).get('state'),'running');
+  assert.equal(starts,1);
+  assert.equal(f.tasks.length,1);
+  assert.equal(task.removed,undefined);
+});
+
+test('进程重启时运行中、等待中和失败的任务都不重新启动',async()=>{
+  for(const name of ['RUNNING','WAITING','PAUSED','FAILED','COMPLETED']){
+    const f=setup();
+    const task=await f.agent.create({}, {url:'https://example.org/a'});
+    f.values.set(id,task.tid+':0');
+    task.progress.state=f.State[name];
+    task.start=async()=>assert.fail('unexpected start');
+    await f.invoke('lookup');
+    assert.equal(f.tasks.length,1);
+    assert.equal(task.removed,undefined);
+  }
+});
+
+test('重接时部分事件注册失败，保留原任务且下次可以重新注册',async()=>{
+  const f=setup();
+  const task=await f.agent.create({}, {url:'https://example.org/a'});
+  f.values.set(id,task.tid+':0');
+  task.progress.state=f.State.RUNNING;
+  const on=task.on;
+  task.on=(name,fn)=>{
+    if(name==='completed')throw {code:13400003};
+    on(name,fn);
+  };
+  await assert.rejects(f.invoke('lookup'));
+  assert.equal(task.removed,undefined);
+  assert.equal(f.values.size,1);
+  task.on=on;
+  assert.equal((await f.invoke('lookup')).get('state'),'running');
+  assert.ok(task.events.has('completed'));
+});
+
+test('重新挂接后系统复查一度中断，下一轮仍能启动未开始的旧任务',async()=>{
+  const f=setup();
+  const task=await f.agent.create({}, {url:'https://example.org/a'});
+  f.values.set(id,task.tid+':0');
+  const show=f.agent.show;
+  let count=0;
+  f.agent.show=async tid=>{
+    if(++count===2)throw {code:13400003};
+    return show(tid);
+  };
+  await assert.rejects(f.invoke('lookup'));
+  assert.equal((await f.invoke('lookup')).get('state'),'running');
+  assert.equal(f.tasks.length,1);
+  assert.equal(task.removed,undefined);
+});
+
+test('补启动和紧随的查询都失败时，下一次按系统真实状态收尾，不无限等待或重启', async () => {
+  for (const actual of ['INITIALIZED', 'RUNNING']) {
+    const f = setup();
+    const task = await f.agent.create({}, {url:'https://example.org/a'});
+    f.values.set(id, task.tid + ':0');
+    const show = f.agent.show;
+    let queries = 0, starts = 0;
+    task.start = async () => { starts++; throw {code:13400003}; };
+    f.agent.show = async tid => {
+      if (++queries === 3) throw {code:13400003};
+      return show(tid);
+    };
+    await assert.rejects(f.invoke('lookup'));
+    task.progress.state = f.State[actual];
+    assert.equal((await f.invoke('lookup')).get('state'), actual === 'INITIALIZED' ? 'failed' : 'running');
+    assert.equal(starts, 1);
+    assert.equal(f.tasks.length, 1);
   }
 });

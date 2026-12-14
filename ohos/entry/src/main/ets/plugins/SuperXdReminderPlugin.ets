@@ -21,6 +21,8 @@ const PREFS_NAME = 'superxd_course_reminders';
 const KEY_IDS = 'published_ids';
 const KEY_SIGNATURE = 'published_signature';
 const MAX_OHOS_REMINDERS = 28;
+// 代理任务编号与展示通知编号互相独立。相同 notificationId 会覆盖通知栏里的上一条。
+const COURSE_NOTIFICATION_BASE = 610000;
 const SYNC_NOTICE_ID = 620000;
 
 interface ReminderItemInput {
@@ -190,7 +192,9 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
 
   private async replaceReminders(call: MethodCall, result: MethodResult): Promise<void> {
     const rawItems = call.argument('items') as Array<Map<string, Object>> | null;
-    const signature = (call.argument('signature') as string | null) ?? '';
+    const rawSignature = (call.argument('signature') as string | null) ?? '';
+    // 升级时重排一次旧版本未显式分配通知编号的计划。
+    const signature = rawSignature ? 'distinct-id:' + rawSignature : '';
     const items: Array<ReminderItemInput> = [];
     if (rawItems !== null && Array.isArray(rawItems)) {
       const limit = Math.min(rawItems.length, MAX_OHOS_REMINDERS);
@@ -210,18 +214,37 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
     }
 
     if (!this.store) throw new Error('reminder preferences unavailable');
-    const previousIds = this.readIds();
+    const previousIds = new Set<number>(this.readIds());
     const enabled = items.length === 0 || await notificationManager.isNotificationEnabled();
-    if (enabled && signature.length > 0 && signature === this.readString(KEY_SIGNATURE) &&
-      previousIds.length === items.length) {
+    const active = new Set<number>();
+    let verified = false;
+    let recovered = false;
+    try {
+      // 发布成功与写入偏好之间进程可能退出。仅找回本应用课前提醒专用区间的日历任务。
       const valid = await reminderAgentManager.getAllValidReminders();
-      const active = new Set<number>(valid.map((info: reminderAgentManager.ReminderInfo) => info.reminderId));
-      if (previousIds.every((id: number) => active.has(id))) {
-        result.success(null);
-        return;
+      for (const info of valid) {
+        active.add(info.reminderId);
+        const req = info.reminderReq;
+        const id = req?.notificationId ?? -1;
+        if (req?.reminderType === reminderAgentManager.ReminderType.REMINDER_TYPE_CALENDAR &&
+          id >= COURSE_NOTIFICATION_BASE && id < COURSE_NOTIFICATION_BASE + MAX_OHOS_REMINDERS &&
+          !previousIds.has(info.reminderId)) {
+          previousIds.add(info.reminderId);
+          recovered = true;
+        }
       }
+      verified = true;
+    } catch (error) {
+      hilog.warn(0x0000, TAG, 'query reminders failed code=%{public}d', nativeErrorCode(error));
     }
-    // 只撤回自己登记的编号。已自然到期的任务不再存在，其余失败保留到下一次对账。
+    const matches = enabled && signature.length > 0 && signature === this.readString(KEY_SIGNATURE) &&
+      previousIds.size === items.length;
+    if (verified && !recovered && matches && Array.from(previousIds).every((id: number) => active.has(id))) {
+      result.success(null);
+      return;
+    }
+    // 查询失败时保留仍需显示的计划。退出、关闭或换计划仍尝试清理本机登记的旧编号。
+    if (!verified && matches && items.length > 0) throw new Error('reminder query failed');
     const retained: number[] = [];
     for (const id of previousIds) {
       try {
@@ -231,7 +254,7 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
       }
     }
     this.saveState(retained, '');
-    if (retained.length > 0) throw new Error('cancel incomplete');
+    if (retained.length > 0 || !verified) throw new Error('cancel incomplete');
     if (items.length === 0) {
       this.saveState([], signature);
       result.success(null);
@@ -274,6 +297,7 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
       expectedCount += 1;
       const req: reminderAgentManager.ReminderRequestCalendar = {
         reminderType: reminderAgentManager.ReminderType.REMINDER_TYPE_CALENDAR,
+        notificationId: COURSE_NOTIFICATION_BASE + i,
         dateTime: {
           year: year,
           month: month,
