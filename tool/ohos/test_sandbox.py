@@ -52,6 +52,18 @@ class SandboxTest(unittest.TestCase):
 
 
 class DeviceTest(unittest.TestCase):
+    def test_suite_requires_background_handoff(self):
+        from run_sandbox import CASES, passed_cases
+        names = CASES['suite']
+        self.assertIn('backgroundHandoff', names)
+        report = ''.join(f'OHOS_REPORT_STATUS: test={name}\n' for name in names)
+        report += (f'OHOS_REPORT_RESULT: stream=Tests run: {len(names)}, Failure: 0, Error: 0, '
+                   f'Pass: {len(names)}, Ignore: 0\nOHOS_REPORT_CODE: 0\n')
+        self.assertEqual(passed_cases('suite', report), names)
+        with self.assertRaises(ValueError):
+            passed_cases('suite', report.replace('test=backgroundHandoff', 'test=other'))
+
+
     def test_install_modules_together_and_require_same_installation(self):
         from run_sandbox import validate_install
         before = {'name': SANDBOX, 'versionCode': 1, 'installTime': 100, 'updateTime': 100}

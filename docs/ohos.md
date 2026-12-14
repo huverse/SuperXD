@@ -128,6 +128,22 @@ python3 -B tool/ohos/device_walk.py terms cipher --rounds 2 --output /tmp/superx
 - 真机用隔离测试应用和合成教务。分别记录前台已启动时收到任务、无界面任务打开库后启动前台、系统中途叫停，再进入下一次任务。按任务编号核对开始、转交、取消和结束的先后。检查没有重复写入、卡住、误关下一轮连接或覆盖自定义课表。记录时只保留时间、步骤和结果。
 - 当前 sqflite_ohos 的 SqflitePlugin 每次挂接会创建自己的 ThreadWorker。DatabaseHelper 按库名在工作线程内查找连接。单个线程中的复用无法保证不同引擎不会同时开库，因此仍需前台与无界面任务显式交接。
 
+### 交接和取消
+
+- 仓库固定的 CPF-Flutter 源码中，`engine/src/flutter/runtime/dart_vm_lifecycle.cc` 的 DartVMRef::Create 复用进程内存活的 VM，创建 VM 时建立 IsolateNameServer。两个引擎共用同一 VM 才能依靠这一登记。华为[延迟任务指南](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/work-scheduler/)还说明了独立扩展进程的情况。不同进程不能共享端口或 ArkTS 静态变量。
+- 前台开库前并行请求端口交接和 `claimHeadless`。同进程的后台引擎收到停止请求，若还没装好 Dart 处理器，原生在 `ready` 时拒绝本轮。已开库时中断请求，等待关库。Dart 给检查点 3 秒，原生停止宽限 3.5 秒。停止投递错误仍等完成或宽限到期。已允许开库却等不到关库确认时，强制销毁后仍持锁 6.5 秒，覆盖当前 sqflite_ohos 的 6 秒工作线程终止定时器。此时前台交接失败，可重试。工作线程实际释放 RdbStore 的时序要单独核实。
+- 跨进程使用应用 filesDir 内两个固定空文件。前台申请期间持有意图锁，后台每 200 毫秒探测一次。账号库独占锁贯穿后台引擎或前台插件的使用期。实机核实 CoreFileKit `File.tryLock(true)` 遇到锁冲突时抛出 `13900010`（EAGAIN），代码同时兼容文档所列 `13900034`（EWOULDBLOCK）。扩展发现前台已持锁会跳过本轮。原生未确认取得锁或通道等待超过 5 秒，前台保留启动重试入口，不打开账号库。
+- 独立包的 Hypium `suite` 增加 `backgroundHandoff`，依次验证双文件描述符 `auto_sync_foreground.lock` / `auto_sync_owner.lock` 竞争（实机 `13900010` 冲突识别）、同进程交接与解绑释放，以及直接调用 `SuperXdSyncWorkAbility` 启动真实无界面 `FlutterEngine` 执行 `ohosAutoSyncEntrypoint` 的正常结束、`onWorkStop` 取消和前台 `claimHeadless` 抢占放锁，不调度系统任务。重建两个测试模块后再跑。旧版写入与覆盖升级阶段不执行此例。
+
+### Mate 80 Pro Max 实测与待验
+
+在 HarmonyOS 6 API 26 零售系统上使用独立包 `com.superxd.superxd.sandbox` 与本机合成青果教务核实了以下行为：
+
+1. 系统将 `SuperXdSyncWorkAbility` 托管于独立扩展进程 `com.superxd.superxd.sandbox:workScheduler`（`bm dump` 与 `ps -ef` 同框核实与主进程分离）。首次 `workScheduler.startWork` 后系统在约 200 ms 内唤醒 `:workScheduler` 执行 `onWorkStart(workId=610100)`；主进程持锁期间跨进程 `file.tryLock(true)` 实机返回 `13900010`（已修并补双错误码回归）。
+2. 零售系统上 `hidumper -s 1904` 及 `hidumper -s 1904 -a '-t com.superxd.superxd.sandbox SuperXdSyncWorkAbility'` 仅输出服务头、不提供强制触发或强制停止；活跃分组下同一周期任务受系统 2 小时最小间隔限制，重复 `stopWork` / `startWork` 不会立即二次唤醒。
+3. 独立包 `run_sandbox.py suite` 6/6 全过，实机 `hilog` 证实无界面 `SuperXdSyncWorkAbility` 启动 `FlutterEngine`、注册插件并执行 `ohosAutoSyncEntrypoint` 完成合成教务同步（`items=2 unfinished=0`）后销毁引擎放锁，以及 `onWorkStop` 取消与前台 `claimHeadless` 接管后释放锁。
+4. 仍待后续自然条件验证的边界：零售省电策略下满 2 小时及熄屏休眠后的自然系统唤醒、系统在独立 `:workScheduler` 进程请求中途下发 `onWorkStop`、跨进程开库中途启动前台及启动页重试、以及 `onWorkStop` 跨轮对象复用顺序。全程不记录账号、路径或课程内容。
+
 ## 人工验证
 
 - 在「服务 › 学业 › 课表」选另一天，点 ⋯ 中的「添加课表桌面卡片」。在系统页查看预览并取消，核对课表日期保持不变。API 18 起提供该入口。预览、成功添加和按时刷新分别记录。系统查询报错时保留错误码，不能据此判断卡片数量。若部分卡片更新失败，下一次课表对账重新发布。

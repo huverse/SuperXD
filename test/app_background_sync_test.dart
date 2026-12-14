@@ -224,6 +224,142 @@ void main() {
       }
     }
 
+    group('鸿蒙交接', () {
+      const channel = MethodChannel('superxd/background_sync');
+      late TestDefaultBinaryMessenger messenger;
+      setUp(() {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        debugCampusOsOverride = CampusOs.ohos;
+        messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        const widget = MethodChannel('superxd/course_widget');
+        messenger.setMockMethodCallHandler(widget, (_) async => null);
+        addTearDown(() => messenger.setMockMethodCallHandler(widget, null));
+        addTearDown(() {
+          messenger.setMockMethodCallHandler(channel, null);
+          debugCampusOsOverride = null;
+        });
+      });
+
+      test('没有后台端口时也等原生确认交还', () async {
+        final released = Completer<bool>();
+        final calls = <String>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls.add(call.method);
+          return released.future;
+        });
+        var done = false;
+        final pending = claimAccountStore().whenComplete(() => done = true);
+        await pumpEventQueue();
+        expect(done, isFalse);
+        released.complete(true);
+        (await pending).disposeForTest();
+        expect(calls, ['claimHeadless']);
+      });
+
+      test('通道超时仍执行端口交接，不能把未获原生锁当作已交还', () async {
+        final claim = HeadlessClaim();
+        addTearDown(claim.close);
+        final never = Completer<bool>();
+        messenger.setMockMethodCallHandler(channel, (call) => never.future);
+        await expectLater(claimAccountStore(releaseWait: const Duration(milliseconds: 60)), throwsA(isA<TimeoutException>()));
+        expect(claim.released, isTrue);
+        expect(IsolateNameServer.lookupPortByName(_portName), isNull);
+      });
+
+      test('后台注册处理器后先问 ready，早停只发一次 complete，下一轮独立', () async {
+        final calls = <String>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls.add(call.method == 'complete' ? 'complete ${(call.arguments as Map)['stopped']}' : call.method);
+          return false;
+        });
+        await ohosAutoSyncEntrypoint();
+        await ohosAutoSyncEntrypoint();
+        expect(calls, ['ready', 'complete true', 'ready', 'complete true']);
+      });
+
+      test('ready 回包前的 stop 不被启动重置，重入不能覆盖处理器', () async {
+        final ready = Completer<bool>();
+        final calls = <String>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls.add(call.method);
+          if (call.method == 'ready') return ready.future;
+          if (call.method == 'complete') calls.add('${(call.arguments as Map)['stopped']}');
+          return null;
+        });
+        final entry = ohosAutoSyncEntrypoint();
+        await pumpEventQueue();
+        final duplicate = ohosAutoSyncEntrypoint();
+        const codec = StandardMethodCodec();
+        await messenger.handlePlatformMessage(channel.name, codec.encodeMethodCall(const MethodCall('stop')), (_) {});
+        ready.complete(true);
+        await Future.wait([entry, duplicate]);
+        expect(calls, ['ready', 'complete', 'true']);
+      });
+
+      test('原生 stop 在请求中途到达，关闭库后才发 complete，下一轮能重新进库', () async {
+        await signInWithAutoSync();
+        agree();
+        client.request = Completer<void>();
+        final calls = <String>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'ready') return true;
+          calls.add('complete ${(call.arguments as Map)['stopped']}');
+          return null;
+        });
+        Future<void> run() => runOhosHeadless((until) async {
+          await headlessAutoSync(until, support: support, openGateway: open);
+          calls.add('closed');
+        });
+        final entry = run();
+        await client.started.future.timeout(const Duration(seconds: 3));
+        final before = client.cancels;
+        const codec = StandardMethodCodec();
+        final reply = Completer<void>();
+        await messenger.handlePlatformMessage(channel.name, codec.encodeMethodCall(const MethodCall('stop')), (data) {
+          expect(codec.decodeEnvelope(data!), true);
+          reply.complete();
+        });
+        await Future.wait([entry, reply.future]).timeout(const Duration(seconds: 3));
+        expect(client.cancels, greaterThan(before));
+        await run();
+        expect(calls, ['closed', 'complete true', 'closed', 'complete false']);
+        expect(client.reads, 1);
+      });
+
+      test('交接中断在途请求，保留自定义版本且重复唤醒不重复写入', () async {
+        await signInWithAutoSync();
+        agree();
+        final gateway = await open();
+        expect((await gateway.restoreLocalSession()).ok, isTrue);
+        final base = (await gateway.commitScheduleSync(_term, [], confirm: false)).data!;
+        final mine = (await gateway.saveScheduleRevision(_term, [
+          CourseRecord(courseCode: 'C', courseName: '合成课程', sectionId: 'S', credit: 1, teacherName: '', meetings: [
+            CourseMeeting(weekday: 1, periodStart: 1, periodEnd: 2, place: '合成教室', weeks: [1]),
+          ]),
+        ], '自定义', expectedRevisionId: base.id)).data!;
+        await gateway.close();
+        client.request = Completer<void>();
+        final claim = HeadlessClaim();
+        addTearDown(claim.close);
+        Future<void> run() => headlessAutoSync(DateTime.now().add(const Duration(minutes: 1)), support: support, openGateway: open, claim: claim);
+        final pending = run();
+        await client.started.future.timeout(const Duration(seconds: 3));
+        final before = client.cancels;
+        final foreground = await claimAccountStore(releaseWait: const Duration(milliseconds: 200));
+        final interrupted = client.cancels > before;
+        if (!client.request!.isCompleted) client.request!.complete();
+        await pending;
+        foreground.disposeForTest();
+        expect(interrupted, isTrue);
+        await headlessAutoSync(DateTime.now().add(const Duration(minutes: 1)), support: support, openGateway: open);
+        expect(client.reads, 1);
+        final check = await open();
+        addTearDown(check.close);
+        expect((await check.restoreLocalSession()).ok, isTrue);
+        expect((await check.listScheduleRevisions(_term)).data!.map((r) => r.id), [mine.id, base.id]);
+      });
+    });
+
     test('没同意协议与政策：不开账号库、不联网', () async {
       var opened = false;
       await headlessAutoSync(DateTime.now().add(const Duration(minutes: 1)), support: support, openGateway: () async {
@@ -493,10 +629,13 @@ class _Client extends KingoClient {
   int logins = 0;
   int reads = 0;
   int cancels = 0;
+  final started = Completer<void>();
+  Completer<void>? request;
 
   @override
   void cancelRequests() {
     cancels++;
+    if (started.isCompleted && request?.isCompleted == false) request!.complete();
     super.cancelRequests();
   }
 
@@ -514,6 +653,8 @@ class _Client extends KingoClient {
   @override
   Future<ParsedSchedule> fetchSchedule({required String xn, required String xq, required String userCode}) async {
     reads++;
+    if (!started.isCompleted) started.complete();
+    if (request != null) await request!.future;
     return ParsedSchedule(termLabel: '', loginId: 'A', name: '', className: '', courses: const []);
   }
 }

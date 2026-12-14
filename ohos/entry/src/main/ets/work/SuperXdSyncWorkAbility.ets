@@ -30,6 +30,9 @@ const ENTRYPOINT_LIBRARY = 'package:superxd/app_background_sync.dart';
 const FOREGROUND_BUDGET_MS = 2 * 60 * 1000;
 const HEADLESS_SAFETY_TIMEOUT_MS = 135 * 1000;
 const STOP_GRACE_MS = 3500;
+// sqflite_ohos 的 disposeWorker 异步清库，WORKER_DISPOSE_TIMEOUT_MS 到期才强制终止。
+// 未得到 Dart 关库确认时，等该定时器之后再放开文件锁。升级插件时复核。
+const WORKER_DRAIN_MS = 6500;
 
 /**
  * HarmonyOS BackgroundTasksKit deferred task extension (`workScheduler`):
@@ -44,10 +47,11 @@ const STOP_GRACE_MS = 3500;
  *   state, and destroys the engine cleanly.
  */
 export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbility {
-  private headlessEngine: FlutterEngine | null = null;
-  private headlessChannel: MethodChannel | null = null;
-  private finishHeadless: ((reason: string) => void) | null = null;
-  private forwardedToForeground: boolean = false;
+  private stopHeadless: ((reason: string) => void) | null = null;
+  private cancelForegroundSync: (() => void) | null = null;
+  private activeWork: workScheduler.WorkInfo | null = null;
+  // 周期调度只给 workId，无逐轮序号。额外忽略系统重新投递的同一个旧对象。
+  private retired = new WeakSet<workScheduler.WorkInfo>();
   private running: boolean = false;
 
   onWorkStart(work: workScheduler.WorkInfo): void {
@@ -60,11 +64,16 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
     }
     this.recordMetric(appCtx, 'last_work_start_ms', Date.now());
     if (this.running) {
+      if (work !== this.activeWork) this.retired.add(work);
       hilog.info(0x0000, TAG, 'sync already in flight, skipping duplicate workStart');
       return;
     }
     this.running = true;
+    this.activeWork = work;
+    this.retired.delete(work);
     this.executeWork(appCtx).finally(() => {
+      this.retired.add(work);
+      this.activeWork = null;
       this.running = false;
       this.recordMetric(appCtx, 'last_work_finish_ms', Date.now());
     });
@@ -75,45 +84,21 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
     if (work.workId === LIVE_VIEW_WORK_ID) {
       return;
     }
-    if (this.forwardedToForeground) {
-      SuperXdBackgroundSyncPlugin.cancelForegroundSync('work_stopped');
-    }
-    const ch = this.headlessChannel;
-    // Capture this run's idempotent cleanup. A delayed reply or grace timer must
-    // never dereference a newer run's finishHeadless after this engine exits.
-    const finish = this.finishHeadless;
-    if (ch === null || finish === null) {
-      return;
-    }
-    try {
-      ch.invokeMethod('stop', null, {
-        success: (): void => {
-          finish('stopped');
-        },
-        error: (): void => {
-          finish('stop_error');
-        },
-        notImplemented: (): void => {
-          finish('stop_not_implemented');
-        },
-      });
-    } catch (_) {
-      finish('stop_exception');
-    }
-    setTimeout(() => {
-      finish('stop_grace_timeout');
-    }, STOP_GRACE_MS);
+    if (this.activeWork?.workId !== work.workId || this.retired.has(work)) return;
+    this.retired.add(work);
+    this.cancelForegroundSync?.();
+    this.stopHeadless?.('work_stopped');
   }
 
   private async executeWork(appCtx: common.Context): Promise<void> {
     try {
       if (SuperXdBackgroundSyncPlugin.hasActiveForegroundEngine()) {
         hilog.info(0x0000, TAG, 'forwarding work to active foreground engine');
-        this.forwardedToForeground = true;
         try {
-          await SuperXdBackgroundSyncPlugin.runForegroundSync(Date.now() + FOREGROUND_BUDGET_MS);
+          await SuperXdBackgroundSyncPlugin.runForegroundSync(Date.now() + FOREGROUND_BUDGET_MS,
+            (cancel: () => void) => { this.cancelForegroundSync = cancel; });
         } finally {
-          this.forwardedToForeground = false;
+          this.cancelForegroundSync = null;
         }
       } else {
         hilog.info(0x0000, TAG, 'starting headless FlutterEngine for edu auto-sync');
@@ -138,38 +123,86 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
   private runHeadlessSync(appCtx: common.Context): Promise<void> {
     return new Promise<void>((resolve: () => void) => {
       let settled = false;
+      let ready = false;
+      let pendingStopReason: string | null = null;
+      let engine: FlutterEngine | null = null;
+      let channel: MethodChannel | null = null;
+      let stopTimer: number | null = null;
       let safetyTimer: number | null = null;
+      let pollTimer: number | null = null;
+      let released: () => void = () => {};
+      const finished = new Promise<void>((done: () => void) => { released = done; });
+      const claim = (): Promise<void> => {
+        stop('foreground');
+        return finished;
+      };
       const cleanup = (reason: string): void => {
-        if (settled) {
-          return;
-        }
+        if (settled) return;
         settled = true;
-        if (safetyTimer !== null) {
-          clearTimeout(safetyTimer);
-          safetyTimer = null;
+        if (stopTimer !== null) clearTimeout(stopTimer);
+        if (safetyTimer !== null) clearTimeout(safetyTimer);
+        if (pollTimer !== null) clearTimeout(pollTimer);
+        this.stopHeadless = null;
+        try {
+          channel?.setMethodCallHandler(null);
+        } catch (_) {
         }
-        this.finishHeadless = null;
-        this.headlessChannel?.setMethodCallHandler(null);
-        this.headlessChannel = null;
-        const engine = this.headlessEngine;
-        this.headlessEngine = null;
-        if (engine !== null) {
-          try {
-            engine.destroy();
-          } catch (err) {
-            hilog.warn(0x0000, TAG, 'headless engine destroy failed code=%{public}d', nativeErrorCode(err));
+        try {
+          engine?.destroy();
+          if (ready && reason === 'stop_grace_timeout') {
+            setTimeout(() => SuperXdBackgroundSyncPlugin.endHeadless(claim), WORKER_DRAIN_MS);
+          } else {
+            SuperXdBackgroundSyncPlugin.endHeadless(claim);
           }
+        } catch (err) {
+          // 销毁失败时保留锁，不能让前台带着另一份存活的引擎开库。
+          hilog.warn(0x0000, TAG, 'headless engine destroy failed code=%{public}d', nativeErrorCode(err));
         }
         hilog.info(0x0000, TAG, 'headless sync finished reason=%{public}s', reason);
+        released();
         resolve();
       };
-
-      this.finishHeadless = cleanup;
-      safetyTimer = setTimeout(() => cleanup('timeout'), HEADLESS_SAFETY_TIMEOUT_MS);
+      const stop = (reason: string): void => {
+        if (settled || pendingStopReason !== null) return;
+        pendingStopReason = reason;
+        stopTimer = setTimeout(() => cleanup('stop_grace_timeout'), STOP_GRACE_MS);
+        // ready 前不能投递，Dart 注册好处理器之后由 ready 回包直接否决本轮。
+        if (!ready || !channel) return;
+        try {
+          channel.invokeMethod('stop', reason, {
+            success: (ok: Object): void => {
+              if (ok === true) cleanup('stopped');
+            },
+            error: (): void => {},
+            notImplemented: (): void => {},
+          });
+        } catch (_) {
+          // 投递失败仍等 complete 或宽限期结束。
+        }
+      };
+      const poll = (): void => {
+        if (settled || pendingStopReason !== null) return;
+        try {
+          if (SuperXdBackgroundSyncPlugin.foregroundRequested(appCtx.filesDir)) {
+            stop('foreground');
+            return;
+          }
+          pollTimer = setTimeout(poll, 200);
+        } catch (_) {
+          stop('lock_error');
+        }
+      };
+      if (!SuperXdBackgroundSyncPlugin.beginHeadless(appCtx.filesDir, claim)) {
+        hilog.info(0x0000, TAG, 'headless sync skipped: account store lock busy');
+        resolve();
+        return;
+      }
+      this.stopHeadless = stop;
+      safetyTimer = setTimeout(() => stop('timeout'), HEADLESS_SAFETY_TIMEOUT_MS);
+      pollTimer = setTimeout(poll, 200);
 
       try {
-        const engine = new FlutterEngine(appCtx, null, null, null);
-        this.headlessEngine = engine;
+        engine = new FlutterEngine(appCtx, null, null, null);
         engine.init(appCtx, null, false);
         GeneratedPluginRegistrant.registerWith(engine);
         const plugins = engine.getPlugins();
@@ -181,10 +214,15 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
           plugins.add(new SuperXdWidgetPlugin());
         }
 
-        const channel = new MethodChannel(engine.getDartExecutor().getBinaryMessenger(), CHANNEL_NAME);
-        this.headlessChannel = channel;
+        channel = new MethodChannel(engine.getDartExecutor().getBinaryMessenger(), CHANNEL_NAME);
         channel.setMethodCallHandler({
           onMethodCall: (call: MethodCall, result: MethodResult): void => {
+            if (call.method === 'ready') {
+              const allowed = !settled && pendingStopReason === null;
+              if (allowed) ready = true;
+              result.success(allowed);
+              return;
+            }
             if (call.method === 'complete') {
               result.success(null);
               cleanup('dart_complete');

@@ -1,12 +1,15 @@
+import { workScheduler, WorkSchedulerExtensionContext } from '@kit.BackgroundTasksKit';
 import { BackupExtensionContext, fileIo as fs } from '@kit.CoreFileKit';
 import { preferences } from '@kit.ArkData';
 import SuperXdBackupExtension from '../../../main/ets/backup/SuperXdBackupExtension';
+import SuperXdSyncWorkAbility from '../../../main/ets/work/SuperXdSyncWorkAbility';
 import { BACKUP_EXCLUSION_PREFS, BACKUP_EXCLUSION_KEY } from '../../../main/ets/plugins/SuperXdBackupPlugin';
 import { abilityDelegatorRegistry } from '@kit.TestKit';
 import { huks } from '@kit.UniversalKeystoreKit';
 import { beforeAll, afterAll, describe, expect, it } from '@ohos/hypium';
 import { FlutterEngine, MethodCall, MethodCallHandler, MethodResult } from '@ohos/flutter_ohos';
 import LegacyStorage from 'flutter_secure_storage_ohos';
+import { SuperXdBackgroundSyncPlugin } from '../../../main/ets/plugins/SuperXdBackgroundSyncPlugin';
 import { SuperXdSecureStoragePlugin } from '../../../main/ets/plugins/SuperXdSecureStoragePlugin';
 
 const phase: string = 'suite';
@@ -86,6 +89,114 @@ export default function abilityTest(): void {
       return;
     }
 
+    it('backgroundHandoff', 0, async () => {
+      checkSandbox();
+      const ctx = abilityDelegatorRegistry.getAbilityDelegator().getAppContext();
+      const app = ctx.getApplicationContext();
+      const dir = app.filesDir;
+      const plugin = new SuperXdBackgroundSyncPlugin();
+      let stopped = false;
+      let release: () => void = () => {};
+      const finished = new Promise<void>((resolve: () => void) => { release = resolve; });
+      const stop = (): Promise<void> => {
+        stopped = true;
+        return finished;
+      };
+      // 真实双文件描述符竞争：验证 HarmonyOS 实机 tryLock 冲突错误码(13900010/13900034)被识别为已占用而非抛异常。
+      const signal = fs.openSync(dir + '/auto_sync_foreground.lock', fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
+      try {
+        signal.tryLock(true);
+        expect(SuperXdBackgroundSyncPlugin.foregroundRequested(dir)).assertTrue();
+        expect(SuperXdBackgroundSyncPlugin.beginHeadless(dir, stop)).assertFalse();
+      } finally {
+        fs.closeSync(signal);
+      }
+      expect(SuperXdBackgroundSyncPlugin.foregroundRequested(dir)).assertFalse();
+      const externalOwner = fs.openSync(dir + '/auto_sync_owner.lock', fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
+      try {
+        externalOwner.tryLock(true);
+        expect(SuperXdBackgroundSyncPlugin.beginHeadless(dir, stop)).assertFalse();
+      } finally {
+        fs.closeSync(externalOwner);
+      }
+      expect(SuperXdBackgroundSyncPlugin.beginHeadless(dir, stop)).assertTrue();
+      try {
+        expect(SuperXdBackgroundSyncPlugin.beginHeadless(dir, stop)).assertFalse();
+        engine?.getPlugins()?.add(plugin);
+        const pending = invoke(plugin, '', 'claimHeadless');
+        expect(stopped).assertTrue();
+        SuperXdBackgroundSyncPlugin.endHeadless(stop);
+        release();
+        expect(await pending).assertEqual(true);
+        expect(SuperXdBackgroundSyncPlugin.beginHeadless(dir, stop)).assertFalse();
+      } finally {
+        SuperXdBackgroundSyncPlugin.endHeadless(stop);
+        release();
+        engine?.getPlugins()?.remove(plugin.getUniqueClassName());
+      }
+      expect(SuperXdBackgroundSyncPlugin.hasActiveForegroundEngine()).assertFalse();
+
+      // 真实无界面 SuperXdSyncWorkAbility：验证完整启动→Dart 回调→销毁放锁、onWorkStop 取消与前台 claimHeadless 抢占交接。
+      const prefs = preferences.getPreferencesSync(app, { name: 'superxd_bg_sync' });
+      const work = new SuperXdSyncWorkAbility();
+      work.context = ctx as WorkSchedulerExtensionContext;
+      const waitFinish = async (prev: number): Promise<number> => {
+        let current = prev;
+        for (let i = 0; i < 200; i++) {
+          await new Promise<void>((resolve: () => void) => setTimeout(resolve, 50));
+          current = Number(prefs.getSync('last_work_finish_ms', 0));
+          if (current > prev) return current;
+        }
+        return current;
+      };
+      const makeJob = (): workScheduler.WorkInfo => ({
+        workId: 610100,
+        bundleName: SANDBOX,
+        abilityName: 'SuperXdSyncWorkAbility',
+        networkType: workScheduler.NetworkType.NETWORK_TYPE_ANY,
+      });
+
+      // 1) 无界面正常完成 ohosAutoSyncEntrypoint 并释放锁
+      const finish0 = Number(prefs.getSync('last_work_finish_ms', 0));
+      work.onWorkStart(makeJob());
+      const finish1 = await waitFinish(finish0);
+      expect(finish1 > finish0).assertTrue();
+      const probe1 = fs.openSync(dir + '/auto_sync_owner.lock', fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
+      try {
+        probe1.tryLock(true);
+      } finally {
+        fs.closeSync(probe1);
+      }
+
+      // 2) 无界面启动途中收到系统 onWorkStop 取消并释放锁
+      await new Promise<void>((resolve: () => void) => setTimeout(resolve, 10));
+      const stopJob = makeJob();
+      work.onWorkStart(stopJob);
+      work.onWorkStop(stopJob);
+      const finish2 = await waitFinish(finish1);
+      expect(finish2 > finish1).assertTrue();
+
+      // 3) 无界面运行中前台挂载并调用 claimHeadless 接管锁，解绑后再释放
+      await new Promise<void>((resolve: () => void) => setTimeout(resolve, 10));
+      const claimJob = makeJob();
+      work.onWorkStart(claimJob);
+      engine?.getPlugins()?.add(plugin);
+      try {
+        expect(await invoke(plugin, '', 'claimHeadless')).assertEqual(true);
+        const finish3 = await waitFinish(finish2);
+        expect(finish3 > finish2).assertTrue();
+        expect(SuperXdBackgroundSyncPlugin.beginHeadless(dir, stop)).assertFalse();
+      } finally {
+        engine?.getPlugins()?.remove(plugin.getUniqueClassName());
+      }
+      const probe3 = fs.openSync(dir + '/auto_sync_owner.lock', fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
+      try {
+        probe3.tryLock(true);
+      } finally {
+        fs.closeSync(probe3);
+      }
+    });
+
     it('stateOwner', 0, () => {
       expect(SuperXdSecureStoragePlugin.classifyLegacyEntry('state', '{"device":"a","accounts":[]}').targetNamespace)
         .assertEqual('superxd_zhuli');
@@ -153,8 +264,8 @@ export default function abilityTest(): void {
       const registry = preferences.getPreferencesSync(app, { name: BACKUP_EXCLUSION_PREFS });
       const vault = preferences.getPreferencesSync(app, { name: 'superxd_test_fixture' });
       const testFile = app.preferencesDir + '/superxd_test_fixture';
-      fs.mkdirSync(folder, true);
-      fs.mkdirSync(social, true);
+      if (!fs.accessSync(folder)) fs.mkdirSync(folder, true);
+      if (!fs.accessSync(social)) fs.mkdirSync(social, true);
       for (const path of [keep, folder + '/sample', social + '/nearby.db']) {
         const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
         fs.closeSync(file);
