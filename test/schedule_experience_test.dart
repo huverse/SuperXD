@@ -51,17 +51,9 @@ void main() {
     debugCampusOhosOverride = true;
     debugCampusOhosApiVersion = 17;
     final messenger = tester.binding.defaultBinaryMessenger;
-    const nativeUi = MethodChannel('superxd/native_ui');
     const widgetChannel = MethodChannel('superxd/course_widget');
     const title = '添加课表桌面卡片';
-    final menu = <String>[];
-    var select = false;
     var opened = 0;
-    messenger.setMockMethodCallHandler(nativeUi, (call) async {
-      if (call.method != 'menu') return null;
-      menu..clear()..addAll([for (final item in (call.arguments as Map)['items'] as List) (item as Map)['title'] as String]);
-      return select ? menu.indexOf(title) : null;
-    });
     messenger.setMockMethodCallHandler(widgetChannel, (call) async {
       expect(call.method, 'openFormManager');
       opened++;
@@ -70,7 +62,6 @@ void main() {
     addTearDown(() {
       debugCampusOhosOverride = null;
       debugCampusOhosApiVersion = null;
-      messenger.setMockMethodCallHandler(nativeUi, null);
       messenger.setMockMethodCallHandler(widgetChannel, null);
     });
     await tester.pumpWidget(app(SchedulePage(gateway: _EveryDayGateway())));
@@ -78,21 +69,29 @@ void main() {
     final state = tester.state(find.byType(SchedulePage));
     Future<void> more() async {
       await tester.tap(find.byTooltip('更多操作'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pumpAndSettle();
     }
     await more();
-    expect(menu, contains('开学日'));
-    expect(menu, isNot(contains(title)));
+    expect(find.text('开学日'), findsOneWidget);
+    expect(find.text(title), findsNothing);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
     debugCampusOhosApiVersion = 18;
     await more();
-    expect(menu, contains(title));
+    expect(find.text(title), findsOneWidget);
+    await tester.tapAt(Offset.zero);
+    await tester.pumpAndSettle();
     expect(opened, 0);
-    select = true;
-    await more();
+    Future<void> addWidget() async {
+      await more();
+      await tester.ensureVisible(find.text(title));
+      await tester.tap(find.text(title));
+      await tester.pumpAndSettle();
+    }
+    await addWidget();
     expect(opened, 1);
     expect(find.textContaining('长按桌面图标'), findsNothing);
-    await more();
+    await addWidget();
     expect(opened, 2);
     expect(find.textContaining('长按桌面图标'), findsOneWidget);
     expect(tester.state(find.byType(SchedulePage)), same(state));

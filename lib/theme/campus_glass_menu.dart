@@ -7,7 +7,10 @@ import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
@@ -25,17 +28,17 @@ const _itemExtent = 48.0;
 const _panelRadius = 20.0;
 // 选中底色与面板同心：圆角 = 面板圆角 - 内边距。
 const _panelInset = 6.0;
-const _screenMargin = 12.0;
-const _anchorGap = 4.0;
+const _screenMargin = CampusGap.medium;
+const _anchorGap = CampusGap.tight;
 const _minMenuWidth = 200.0;
 
 // 从 anchor 所在控件弹出玻璃菜单，返回点选的值；点空白或按返回键关闭时为 null。
 // 用路由而不是库的 GlassMenu：GlassMenu 直接插 OverlayEntry，返回键会退出底下的页面，读屏也不是模态。
 // matchWidth 为真时菜单与触发控件等宽（下拉字段），否则至少 200 并按内容伸展。
-// iOS 与 HarmonyOS 弹系统菜单（见 native_glass.dart）。
+// 仅 iOS 弹系统菜单（见 native_glass.dart）。
 Future<T?> showCampusMenu<T>(BuildContext anchor, {required List<CampusMenuItem<T>> items, T? selected, bool matchWidth = false}) async {
   final box = anchor.findRenderObject()! as RenderBox;
-  if (campusNativeOverlay) {
+  if (campusNativeMenu) {
     final index = await showNativeMenu(box.localToGlobal(Offset.zero) & box.size, [
       for (final item in items) NativeMenuEntry(item.label, icon: item.icon, destructive: item.destructive, checked: selected != null && item.value == selected),
     ]);
@@ -112,7 +115,8 @@ class _CampusMenuState<T> extends State<_CampusMenu<T>> with SingleTickerProvide
     } else {
       _bloom.animateWith(SpringSimulation(spring, 0, 1, 0));
     }
-    // 选中项可能在长列表下方，首帧后滚到中间可见。
+    // 面板显形前按真实行高居中，避免从第一行扫过整张长列表。
+    if (widget.route.selected == null) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final selected = _selectedKey.currentContext;
       if (selected != null && mounted) Scrollable.ensureVisible(selected, alignment: .5);
@@ -139,8 +143,14 @@ class _CampusMenuState<T> extends State<_CampusMenu<T>> with SingleTickerProvide
     final anchor = route.anchor;
     final spaceBelow = bounds.bottom - anchor.bottom - _anchorGap;
     final spaceAbove = anchor.top - _anchorGap - bounds.top;
-    final estimated = route.items.length * media.textScaler.scale(_itemExtent) + _panelInset * 2;
-    final below = spaceBelow >= estimated || spaceBelow >= spaceAbove;
+    final rowHeight = math.max(_itemExtent, campusTextHeight(context, '字', style: Theme.of(context).textTheme.bodyLarge) + CampusGap.small * 2);
+    final cap = math.min(math.max(0.0, bounds.height), size.height * .56);
+    final wanted = math.min(cap, route.items.length * rowHeight + _panelInset * 2);
+    // 下方能放下或上方只多出不到半行时留在下方。两侧都很窄时允许压住锚点，优先保留一行。
+    final minimum = rowHeight + _panelInset * 2;
+    final below = spaceBelow >= wanted || spaceBelow >= spaceAbove ||
+        (spaceBelow >= minimum && spaceAbove - spaceBelow < rowHeight / 2);
+    final maxHeight = math.min(cap, math.max(minimum, below ? spaceBelow : spaceAbove));
     // 触发控件在屏幕右半时菜单右缘对齐控件右缘，向左展开，与系统菜单一致。
     final alignEnd = !route.matchWidth && anchor.center.dx > size.width / 2;
     final origin = route.matchWidth
@@ -150,7 +160,7 @@ class _CampusMenuState<T> extends State<_CampusMenu<T>> with SingleTickerProvide
         : (alignEnd ? Alignment.bottomRight : Alignment.bottomLeft);
     final reveal = route.reveal;
     return CustomSingleChildLayout(
-      delegate: _MenuLayout(anchor: anchor, bounds: bounds, below: below, alignEnd: alignEnd, matchWidth: route.matchWidth),
+      delegate: _MenuLayout(anchor: anchor, bounds: bounds, maxHeight: maxHeight, below: below, alignEnd: alignEnd, matchWidth: route.matchWidth),
       // 显隐交给面板（CampusOverlayReveal），这里只管从触发处展开的缩放。
       child: CampusOverlayReveal(
         animation: reveal,
@@ -170,20 +180,35 @@ class _CampusMenuState<T> extends State<_CampusMenu<T>> with SingleTickerProvide
               radius: _panelRadius,
               floating: true,
               child: IntrinsicWidth(
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.all(_panelInset),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      for (final (index, item) in route.items.indexed)
-                        _MenuRow(
-                          key: item.value == route.selected ? _selectedKey : null,
-                          item: item,
-                          selected: item.value == route.selected,
-                          autofocus: route.selected == null ? index == 0 : item.value == route.selected,
-                        ),
-                    ],
+                child: CampusScrollFade(
+                  child: SingleChildScrollView(
+                    primary: false,
+                    padding: const EdgeInsets.all(_panelInset),
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          for (final (index, item) in route.items.indexed) ...[
+                            if (item.destructive && index > 0 && !route.items[index - 1].destructive)
+                              Divider(
+                                height: 1,
+                                thickness: 1,
+                                indent: CampusGap.medium,
+                                endIndent: CampusGap.medium,
+                                color: Theme.of(context).colorScheme.outlineVariant.withValues(alpha: .55),
+                              ),
+                            _MenuRow(
+                              key: item.value == route.selected ? _selectedKey : null,
+                              item: item,
+                              selected: item.value == route.selected,
+                              autofocus: route.selected == null ? index == 0 : item.value == route.selected,
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -196,9 +221,10 @@ class _CampusMenuState<T> extends State<_CampusMenu<T>> with SingleTickerProvide
 }
 
 class _MenuLayout extends SingleChildLayoutDelegate {
-  _MenuLayout({required this.anchor, required this.bounds, required this.below, required this.alignEnd, required this.matchWidth});
+  _MenuLayout({required this.anchor, required this.bounds, required this.maxHeight, required this.below, required this.alignEnd, required this.matchWidth});
   final Rect anchor;
   final Rect bounds;
+  final double maxHeight;
   final bool below;
   final bool alignEnd;
   final bool matchWidth;
@@ -206,11 +232,10 @@ class _MenuLayout extends SingleChildLayoutDelegate {
   @override
   BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
     final width = math.min(anchor.width, bounds.width);
-    final height = below ? bounds.bottom - anchor.bottom - _anchorGap : anchor.top - _anchorGap - bounds.top;
     return BoxConstraints(
       minWidth: matchWidth ? width : math.min(_minMenuWidth, bounds.width),
       maxWidth: matchWidth ? width : bounds.width,
-      maxHeight: math.max(height, _itemExtent + _panelInset * 2),
+      maxHeight: maxHeight,
     );
   }
 
@@ -226,7 +251,7 @@ class _MenuLayout extends SingleChildLayoutDelegate {
 
   @override
   bool shouldRelayout(_MenuLayout oldDelegate) =>
-      anchor != oldDelegate.anchor || bounds != oldDelegate.bounds || below != oldDelegate.below || alignEnd != oldDelegate.alignEnd || matchWidth != oldDelegate.matchWidth;
+      anchor != oldDelegate.anchor || bounds != oldDelegate.bounds || maxHeight != oldDelegate.maxHeight || below != oldDelegate.below || alignEnd != oldDelegate.alignEnd || matchWidth != oldDelegate.matchWidth;
 }
 
 class _MenuRow<T> extends StatelessWidget {
@@ -239,6 +264,9 @@ class _MenuRow<T> extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final radius = BorderRadius.circular(_panelRadius - _panelInset);
+    final style = Theme.of(context).textTheme.bodyLarge?.copyWith(
+      color: item.destructive ? palette.danger : selected ? palette.primary : palette.onSurface,
+    );
     return Semantics(
       selected: selected,
       button: true,
@@ -251,16 +279,16 @@ class _MenuRow<T> extends StatelessWidget {
           child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: _itemExtent),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: CampusGap.small),
               child: Row(children: [
                 if (item.icon case final icon?) ...[
                   CampusIcon(icon, size: 20, color: item.destructive ? palette.danger : palette.primary),
-                  const SizedBox(width: 12),
+                  const SizedBox(width: CampusGap.medium),
                 ],
-                Expanded(child: campusDottedText(item.label, style: Theme.of(context).textTheme.bodyLarge?.copyWith(color: item.destructive ? palette.danger : selected ? palette.primary : palette.onSurface), plain: (line) => Text(line, style: Theme.of(context).textTheme.bodyLarge?.copyWith(color: item.destructive ? palette.danger : selected ? palette.primary : palette.onSurface)))),
+                Expanded(child: campusDottedText(item.label, style: style, plain: (line) => Text(line, style: style))),
                 // 选中项只着选中色（浅激活色底、主色文字，见 CampusPalette.selectedFill）；对号只在高对比度下画（人工决策见 campus_glass_controls.dart 的 CampusGlassChip）。
                 if (selected && MediaQuery.highContrastOf(context)) ...[
-                  const SizedBox(width: 12),
+                  const SizedBox(width: CampusGap.medium),
                   CampusIcon(CampusIcons.check, size: 20, color: palette.primary),
                 ],
               ]),
@@ -272,7 +300,7 @@ class _MenuRow<T> extends StatelessWidget {
   }
 }
 
-// 下拉字段：外观沿用带浮动标签的输入框，点按弹出与字段等宽的玻璃菜单，选中项带勾。
+// 下拉字段：外观沿用带浮动标签的输入框，点按弹出与字段等宽的玻璃菜单。
 // onChanged 为 null 时禁用；只在选了不同的值时回调。
 class CampusMenuField<T> extends StatefulWidget {
   const CampusMenuField({
@@ -296,6 +324,7 @@ class _CampusMenuFieldState<T> extends State<CampusMenuField<T>> {
   bool _open = false;
 
   Future<void> _pick() async {
+    if (_open) return;
     setState(() => _open = true);
     final value = await showCampusMenu<T>(context, items: widget.items, selected: widget.value, matchWidth: true);
     if (!mounted) return;
@@ -305,26 +334,48 @@ class _CampusMenuFieldState<T> extends State<CampusMenuField<T>> {
 
   @override
   Widget build(BuildContext context) {
-    final enabled = widget.onChanged != null;
+    final enabled = widget.onChanged != null && widget.items.isNotEmpty;
     final current = widget.items.where((item) => item.value == widget.value).firstOrNull;
+    final theme = Theme.of(context);
+    final palette = CampusPalette.of(context);
+    final border = theme.inputDecorationTheme.border;
+    final radius = border is OutlineInputBorder ? border.borderRadius : BorderRadius.circular(CampusGap.medium);
     return Semantics(
       button: true,
-      child: InkWell(
-        onTap: enabled ? _pick : null,
-        onFocusChange: (focused) => setState(() => _focused = focused),
-        child: InputDecorator(
-          isFocused: _focused || _open,
-          isEmpty: current == null,
-          decoration: InputDecoration(
-            labelText: widget.label,
-            enabled: enabled,
-            suffixIcon: const CampusIcon(CampusIcons.expand),
-          ),
-          child: Text(
-            current?.label ?? '',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: Theme.of(context).textTheme.titleMedium,
+      enabled: enabled,
+      expanded: _open,
+      label: widget.label,
+      value: current?.label ?? '',
+      excludeSemantics: true,
+      onTap: enabled ? _pick : null,
+      // 由 Material 铺底，水波纹沿输入框圆角裁剪，浮动标签仍可伸出边框。
+      child: Material(
+        color: _open ? Color.alphaBlend(palette.selectedFill, palette.surface) : theme.inputDecorationTheme.fillColor ?? palette.surface,
+        borderRadius: radius,
+        child: InkWell(
+          borderRadius: radius,
+          onTap: enabled ? _pick : null,
+          onFocusChange: (focused) => setState(() => _focused = focused),
+          child: InputDecorator(
+            isFocused: _focused || _open,
+            isEmpty: current == null,
+            decoration: InputDecoration(
+              labelText: widget.label,
+              enabled: enabled,
+              filled: false,
+              suffixIcon: AnimatedRotation(
+                turns: _open ? .5 : 0,
+                duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : campusOverlay.duration!,
+                curve: Curves.easeInOutCubic,
+                child: CampusIcon(CampusIcons.expand, color: _open ? palette.primary : null),
+              ),
+            ),
+            child: Text(
+              current?.label ?? '',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.titleMedium,
+            ),
           ),
         ),
       ),

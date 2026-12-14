@@ -6,12 +6,17 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
+import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/native_glass.dart';
@@ -58,6 +63,73 @@ void main() {
     }))));
     return page;
   }
+
+  group('鸿蒙浮层按能力分流', () {
+    setUp(() => debugCampusOhosOverride = true);
+    tearDown(() => debugCampusOhosOverride = null);
+
+    testWidgets('更多菜单与下拉框都保留 Flutter 锚点', (tester) async {
+      const items = [CampusMenuItem(value: 1, label: '第一学期'), CampusMenuItem(value: 2, label: '第二学期')];
+      int? changed;
+      await pumpPage(tester, Center(child: SizedBox(
+        width: 240,
+        child: CampusMenuField(label: '学期', value: 1, items: items, onChanged: (value) => changed = value),
+      )));
+      final field = find.byType(CampusMenuField<int>);
+      final rect = tester.getRect(field);
+      final picked = showCampusMenu(tester.element(field), items: items);
+      await tester.pumpAndSettle();
+      final panel = find.byType(CampusOverlayGlass);
+      expect(tester.getTopLeft(panel).dy, closeTo(rect.bottom + 4, .1));
+      await tester.tap(find.text('第二学期'));
+      await tester.pumpAndSettle();
+      expect(await picked, 2);
+      await tester.tap(field);
+      await tester.pumpAndSettle();
+      expect(tester.getSize(panel).width, rect.width);
+      await tester.tap(find.text('第二学期'));
+      await tester.pumpAndSettle();
+      expect(changed, 2);
+      expect(calls.where((call) => call.method == 'menu'), isEmpty);
+    });
+
+    testWidgets('确认遵循禁止点遮罩关闭和警示红，提示沿用玻璃弹窗排版', (tester) async {
+      final page = await pumpPage(tester);
+      final confirmed = showCampusConfirm(page, title: '删除课程？', message: '可以在历史版本恢复。', action: '删除', destructive: true, barrierDismissible: false);
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+      expect(find.byType(CampusGlassDialog), findsOneWidget);
+      expect(find.byType(BalancedText), findsWidgets);
+      final button = find.widgetWithText(FilledButton, '删除');
+      final surface = find.descendant(of: button, matching: find.byType(CampusGlassButtonSurface));
+      expect(tester.widget<CampusGlassButtonSurface>(surface).tint, CampusPalette.of(page).dangerFill);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(await confirmed, isTrue);
+
+      final notice = showCampusNotice(page, '第一学期 · 共三门课');
+      await tester.pumpAndSettle();
+      expect(find.byType(CampusGlassDialog), findsOneWidget);
+      expect(find.byType(DotSeparatedText), findsOneWidget);
+      await tester.tap(find.text('知道了'));
+      await tester.pumpAndSettle();
+      await notice;
+      expect(calls.where((call) => call.method == 'alert'), isEmpty);
+    });
+
+    testWidgets('原生日期与深浅色、强调色同步保留', (tester) async {
+      expect(campusNativeDatePicker, isTrue);
+      final page = await pumpPage(tester, const NativeAppearanceSync(themeMode: ThemeMode.light, child: SizedBox()));
+      expect(calls.single.method, 'appearance');
+      expect(calls.single.arguments, {'mode': 'light', 'dark': false, 'tint': CampusPalette.of(page).accent.toARGB32()});
+      reply = '2026-09-02';
+      final date = await showNativeDatePicker(title: '开学日', confirm: '保存', initial: DateTime(2026, 9), first: DateTime(2000), last: DateTime(2100), timeZone: campusTimeZone);
+      expect(date, DateTime(2026, 9, 2));
+      expect(calls.last.method, 'date');
+      expect((calls.last.arguments as Map)['initial'], '2026-09-01');
+    });
+  });
 
   testWidgets('确认与提示是系统弹窗：取消在系统位置，破坏性的确认为警示红，点第二个才算确认', (tester) async {
     final page = await pumpPage(tester);

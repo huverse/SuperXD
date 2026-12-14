@@ -21,14 +21,19 @@ import 'package:superxd/theme/campus_symbols.dart';
 // 测试默认按安卓跑；要测 iOS 分支时设 debugDefaultTargetPlatformOverride。
 bool get campusIos => defaultTargetPlatform == TargetPlatform.iOS;
 
-// [人工决策-2026-12-10 21:00:00] 鸿蒙原生沉浸光感采用混合最优解：弹窗、菜单、日期选择走 API 26 系统原生沉浸光感
-// （targetSdkVersion >= 26.0.0 + module.json5 ohos.arkui.UIMaterial.state=enable，原生侧在 ohos/entry/.../SuperXdNativeUiPlugin.ets），
-// 共享 Dart 代码按 Platform.operatingSystem == 'ohos' 判别（官方 Flutter 3.47.2 无 TargetPlatform.ohos）。
+// [人工决策-2026-12-14 20:50:49] 取代 12-10 的鸿蒙浮层选择。系统菜单忽略锚点、长列表丢失图标和警示色，
+// 系统提示与自定义弹窗风格不一，确认也无法沿用遮罩关闭策略。鸿蒙用 Flutter 锚定菜单与玻璃弹窗，
+// 保留系统日期滚轮、外观同步与下述 HdsTabs。iOS 的系统组件选择不变。
+// 官方 Flutter 无 TargetPlatform.ohos，按运行系统判别。
 bool get campusOhos => debugCampusOhosOverride ?? Platform.operatingSystem == 'ohos';
 @visibleForTesting
 bool? debugCampusOhosOverride;
 
-// 弹窗、菜单与日期选择走原生系统浮层的平台（iOS Liquid Glass 与 HarmonyOS 26 原生沉浸光感）。
+bool get campusNativeMenu => campusIos;
+bool get campusNativeAlert => campusIos;
+bool get campusNativeDatePicker => campusIos || campusOhos;
+
+// 兼容原有引用，表示有原生浮层需要同步外观。具体控件分别判断上面的能力。
 bool get campusNativeOverlay => campusIos || campusOhos;
 
 // [人工决策-2026-11-09 20:07:11] 系统底栏只在 iOS 26 起用（Liquid Glass 悬浮底栏）；iOS 16–18 改用应用自绘的悬浮玻璃底栏（同安卓的 DragNavigationBar，
@@ -121,8 +126,8 @@ Future<int?> showNativeMenu(Rect rect, List<NativeMenuEntry> entries) async {
 
 String _isoDay(DateTime day) => '${day.year.toString().padLeft(4, '0')}-${day.month.toString().padLeft(2, '0')}-${day.day.toString().padLeft(2, '0')}';
 
-// 系统日期选择：从底部弹出的系统面板里是系统日历（UIDatePicker 的 inline 样式），导航栏左边「取消」、右边 confirm。
-// 只取年月日：按 timeZone（IANA 名）的公历换算，日历里标的「今天」也按它；返回选中那天（本地零点，同 Material 日期选择），取消为空。
+// 鸿蒙滚轮直接传递年月日。iOS 底部面板使用 UIDatePicker 的 inline 样式，导航栏左边「取消」、右边 confirm。
+// iOS 只取年月日：按 timeZone（IANA 名）的公历换算，日历里标的「今天」也按它；返回选中那天（本地零点，同 Material 日期选择），取消为空。
 Future<DateTime?> showNativeDatePicker({required String title, required String confirm, required DateTime initial, required DateTime first, required DateTime last, required String timeZone}) async {
   try {
     final picked = await _nativeUi.invokeMethod<String>('date', {
