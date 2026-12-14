@@ -7,6 +7,9 @@ import 'package:image/image.dart' as img;
 
 import 'package:superxd/app_shortcuts.dart';
 import 'package:superxd/domain/app_shortcut.dart';
+import 'package:superxd/page/academic_catalog.dart';
+import 'package:superxd/toolbox/toolbox_catalog.dart';
+import 'package:superxd/toolbox/toolbox_runtime.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 
 class _FakePort implements AppShortcutPort {
@@ -43,6 +46,30 @@ final _tools = [
 ];
 
 void main() {
+  test('小艺与桌面卡片只允许登记的直达目标，路径与真实目录一致', () {
+    final tools = ToolboxRuntime(catalog: toolboxCatalog).modules;
+    final shortcuts = AppShortcuts(port: _FakePort(), tools: tools, pixelRatio: 1);
+    addTearDown(shortcuts.dispose);
+    final routes = {
+      for (final feature in academicFeatures) feature.path,
+      for (final tool in toolboxRoutable(tools)) toolboxPath(tool),
+    };
+    for (final entry in const {
+      'nav.schedule': '/schedule',
+      'nav.grades': '/grades',
+      'nav.video_parse': '/toolbox/short_video',
+      'nav.chaoxing': '/toolbox/chaoxing',
+    }.entries) {
+      shortcuts.open(entry.key);
+      expect(shortcuts.pending.value, entry.value);
+      expect(routes, contains(entry.value));
+      shortcuts.pending.value = null;
+    }
+    shortcuts.open('nav.unknown');
+    shortcuts.open('/grades');
+    expect(shortcuts.pending.value, isNull);
+  });
+
   testWidgets('注册表里登记的入口都发布出去（id 是工具 id.入口 id，图标是自适应图标规格的 PNG）；添加到桌面用同一份；后台点了入口记下要去的页面，认不出的 id 不记', (tester) async {
     final port = _FakePort();
     final shortcuts = AppShortcuts(port: port, tools: _tools, pixelRatio: 2);

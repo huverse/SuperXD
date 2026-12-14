@@ -82,3 +82,47 @@ test('小艺等待用户授权期间必须让 Ability 进入前台，授权后�
   await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(sent,[[77,0,'fixture']]);
 });
+
+test('小艺四项纯跳转不请求业务数据，冷热启动与工具卡沿用同一快捷入口', async () => {
+  const root = new URL('../../ohos/entry/src/main/', import.meta.url);
+  const read = path => readFileSync(new URL(path, root), 'utf8');
+  const load = (file, name, mocks) => runInNewContext(stripTypeScriptTypes(
+    read('ets/' + file + '.ets').replace(/^import [^;]+;/gm,'').replace(/^export (?:default )?/gm,'')
+  ) + '\n' + name, {hilog:{info(){}}, ...mocks});
+  const events = [];
+  const Shortcuts = load('plugins/SuperXdShortcutsPlugin','SuperXdShortcutsPlugin',{
+    MethodChannel:class {setMethodCallHandler(){} invokeMethod(...args){events.push(args);}},
+  });
+  const Executor = load('insightintents/SuperXdInsightExecutor','SuperXdInsightExecutor',{
+    InsightIntentExecutor:class {}, SuperXdShortcutsPlugin:Shortcuts,
+  });
+  const plugin = new Shortcuts();
+  const targets = {OpenSchedule:'nav.schedule', OpenGrades:'nav.grades',
+    OpenShortVideoParser:'nav.video_parse', OpenChaoxingCheckIn:'nav.chaoxing'};
+  const intents = JSON.parse(read('resources/base/profile/insight_intent.json')).insightIntents;
+  const run = async name => {
+    const result = await new Executor().onExecuteInUIAbilityForegroundMode(name,{},{});
+    assert.equal(JSON.stringify(result), '{"code":0}');
+  };
+  await run('OpenSchedule');
+  plugin.onAttachedToEngine({getBinaryMessenger(){}});
+  let pending;
+  const take = () => plugin.onMethodCall({method:'takeLaunch'},{success:value=>pending=value});
+  take();
+  assert.equal(pending, 'nav.schedule');
+  take();
+  assert.equal(pending, null);
+  for (const [name,id] of Object.entries(targets)) {
+    assert.deepEqual(intents.find(i=>i.intentName===name).uiAbility.executeMode, ['foreground']);
+    await run(name);
+    assert.deepEqual(events.pop(), ['launch',id]);
+  }
+  const card = read('ets/widget/pages/ToolboxCard.ets');
+  for (const shortcutId of ['express.identity','life.zhuli.scan','nav.video_parse','nav.schedule']) {
+    assert.ok(card.includes("'" + shortcutId + "'"));
+    for (const params of [{shortcutId}, JSON.stringify({shortcutId})]) {
+      Shortcuts.handleIncomingWant({parameters:{params}},true);
+      assert.deepEqual(events.pop(), ['launch',shortcutId]);
+    }
+  }
+});

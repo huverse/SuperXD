@@ -47,6 +47,8 @@ class ShellPage extends StatelessWidget {
   }
 
   Widget _layout(BuildContext context, {double? nativeHeight}) {
+    final permanent = campusOhos && drawer != null && MediaQuery.sizeOf(context).width >= 840;
+    if (permanent) nativeHeight = null;
     final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
     final barHeight = DragNavigationBar.heightOf(context) + 8;
     final bottom = MediaQuery.paddingOf(context).bottom + 12;
@@ -65,7 +67,7 @@ class ShellPage extends StatelessWidget {
       // 底栏是提示条的锚点（theme 的 CampusToastAnchor）：提示条停在底栏上方，不挡住它。
       // 顶栏按钮与悬浮底栏分处分支内外、纵距横跨整屏且模糊半径不同：顶栏由 CampusTopBar 自行持有稳定 BackdropKey，
       // 避免跨 AnimatedBranches 共享同一键导致底栏采样到切栏前旧帧缓冲或迫使引擎扩窗全屏模糊。
-      child: _drawer(Scaffold(
+      child: _drawer(context, permanent, Scaffold(
         backgroundColor: Colors.transparent,
         body: Stack(
           children: [
@@ -157,7 +159,15 @@ class ShellPage extends StatelessWidget {
     );
   }
 
-  Widget _drawer(Widget shell) => switch (drawer) {
+  Widget _drawer(BuildContext context, bool permanent, Widget shell) => switch (drawer) {
+    final drawer? when permanent => Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      SizedBox(width: 280, child: drawer),
+      VerticalDivider(width: 1, thickness: 1, color: Theme.of(context).colorScheme.outlineVariant),
+      Expanded(child: LayoutBuilder(builder: (context, constraints) {
+        final media = MediaQuery.of(context);
+        return MediaQuery(data: media.copyWith(size: constraints.biggest), child: shell);
+      })),
+    ]),
     final drawer? => CampusSideDrawer(enabled: navigationShell.currentIndex == 0, drawer: drawer, child: shell),
     null => shell,
   };

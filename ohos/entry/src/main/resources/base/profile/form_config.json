@@ -22,6 +22,26 @@
         "2*4",
         "4*4"
       ]
+    },
+    {
+      "name": "toolbox_card",
+      "displayName": "$string:widget_toolbox_name",
+      "description": "$string:widget_toolbox_desc",
+      "src": "./ets/widget/pages/ToolboxCard.ets",
+      "uiSyntax": "arkts",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "colorMode": "auto",
+      "isDynamic": true,
+      "isDefault": false,
+      "updateEnabled": false,
+      "defaultDimension": "2*4",
+      "supportDimensions": [
+        "2*2",
+        "2*4"
+      ]
     }
   ]
 }

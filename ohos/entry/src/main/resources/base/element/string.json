@@ -39,6 +39,14 @@
     {
       "name": "shortcut_zhuli_scan",
       "value": "扫码洗浴"
+    },
+    {
+      "name": "widget_toolbox_name",
+      "value": "快捷工具"
+    },
+    {
+      "name": "widget_toolbox_desc",
+      "value": "在桌面一键直达常用校园工具"
     }
   ]
 }

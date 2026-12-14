@@ -61,6 +61,10 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
   final _focus = FocusNode();
   late final _ink = AnimationController(vsync: this, duration: const Duration(milliseconds: 1800), value: _signatureWritten ? 1 : 0);
   CampusSideDrawerState? _drawer;
+  // 常驻分栏在原宽度内搜索，无需滑出容器的展开动画。
+  final _panelSearch = ValueNotifier(false);
+  ValueNotifier<bool> get _expanded => _drawer?.expanded ?? _panelSearch;
+  bool get _visible => _drawer?.isOpen ?? true;
   Animation<double>? _covering;
   bool _armed = false;
   ({List<QuickEntry> entries, Map<String, QuickEntry> byId, List<QuickEntry> pinned, List<QuickEntry> recent, List<QuickEntry> searchRecent})? _snapshot;
@@ -91,7 +95,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
 
   // 侧栏合拢（Offstage）或被二级页推入覆盖期间忽略最近列表变更通知，仅打脏标记，避免每次 GoRouter.push 重建不可见的侧栏整棵树。
   void _onNavChanged() {
-    final open = _drawer?.isOpen ?? false;
+    final open = _visible;
     if (!open || _launching || _covered) {
       _navDirty = true;
       return;
@@ -102,7 +106,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
   }
 
   void _syncBlur() {
-    final searching = _drawer?.expanded.value ?? false;
+    final searching = _expanded.value;
     final allow = _settled && _drawerSettled && !_launching && !_covered;
     _homeBlur.value = !searching && allow;
     _resultsBlur.value = searching && allow;
@@ -118,6 +122,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
       _covered = covering != null && !covering.isDismissed;
     }
     final drawer = CampusSideDrawer.maybeOf(context);
+    if (drawer == null) _write(1);
     if (drawer == _drawer) {
       _syncBlur();
       return;
@@ -142,11 +147,11 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
       _ink.stop();
     } else if (status.isCompleted && _signatureWritten && _ink.value < 1) {
       _ink.value = 1;
-    } else if (!covered && (_drawer?.isOpen ?? false) && _signatureWritten && _ink.value < 1 && mounted && !MediaQuery.disableAnimationsOf(context)) {
+    } else if (!covered && _visible && _signatureWritten && _ink.value < 1 && mounted && !MediaQuery.disableAnimationsOf(context)) {
       _ink.forward();
     }
     // 路由覆盖结束且之前冻结或脏化过最近列表时，回到静息态再刷新最新顺序。
-    if ((wasFrozen || _navDirty) && !(_launching || _covered) && (_drawer?.isOpen ?? false) && mounted) {
+    if ((wasFrozen || _navDirty) && !(_launching || _covered) && _visible && mounted) {
       _navDirty = false;
       _snapshot = null;
       setState(() {});
@@ -167,6 +172,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
     for (final subscription in _changes) {
       unawaited(subscription.cancel());
     }
+    _panelSearch.dispose();
     _pull.dispose();
     _scroll.dispose();
     _homeBlur.dispose();
@@ -211,9 +217,9 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
   // 进搜索弹键盘：输入框这一帧才建出来，等它建好下一帧再要焦点（对着还没接上的节点要焦点，接上后不会打开输入法，模拟器上试过）。
   void _searchChanged() {
     _syncBlur();
-    if (_drawer?.expanded.value ?? false) {
+    if (_expanded.value) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && (_drawer?.expanded.value ?? false)) _focus.requestFocus();
+        if (mounted && _expanded.value) _focus.requestFocus();
       });
     } else {
       _focus.unfocus();
@@ -231,13 +237,18 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
 
   void _search(bool value) {
     _resetPull();
-    _drawer?.expand(value);
+    if (_drawer == null) {
+      _panelSearch.value = value;
+      _searchChanged();
+    } else {
+      _drawer?.expand(value);
+    }
   }
 
   // 列表顶上往下拉：手指拖着时按拉了多远描圈，到位轻震一下；拉回去不到位就取消。松手回弹时圈跟着退。
   // 进了搜索就不再跟（列表淡出时还在回弹，跟着会把圈停在半路）；往上滚了多远交给左上角的字样。
   bool _scrolled(ScrollNotification notification) {
-    if (notification.depth != 0 || (_drawer?.expanded.value ?? false)) return false;
+    if (notification.depth != 0 || _expanded.value) return false;
     // 左上角签名在滚过 _collapseDistance 后已完全切换为静态字标，夹住上限避免深滚时每帧无效重建字标与 ShaderMask。
     _scroll.value = (notification.metrics.pixels - notification.metrics.minScrollExtent).clamp(0.0, _collapseDistance);
     final over = notification.metrics.minScrollExtent - notification.metrics.pixels;
@@ -269,7 +280,7 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
       if (_covering == null || _covering!.isDismissed) {
         _launching = false;
         _syncBlur();
-        if ((_drawer?.isOpen ?? false) && _signatureWritten && _ink.value < 1 && !MediaQuery.disableAnimationsOf(context)) {
+        if (_visible && _signatureWritten && _ink.value < 1 && !MediaQuery.disableAnimationsOf(context)) {
           _ink.forward();
         }
         setState(() {});
@@ -281,13 +292,13 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
 
   @override
   Widget build(BuildContext context) {
-    final drawer = _drawer!;
     return Material(
       type: MaterialType.transparency,
       child: ListenableBuilder(
-        listenable: drawer.expanded,
+        listenable: _expanded,
         builder: (context, _) {
-          final searching = drawer.expanded.value;
+          final searching = _expanded.value;
+          final expansion = _drawer?.expansion ?? (searching ? kAlwaysCompleteAnimation : kAlwaysDismissedAnimation);
           final frozen = _launching || _covered;
           final data = frozen && _snapshot != null
               ? _snapshot!
@@ -306,9 +317,9 @@ class _SideDrawerPanelState extends State<SideDrawerPanel> with SingleTickerProv
           final home = RepaintBoundary(child: _home(data.pinned, data.recent));
           final results = RepaintBoundary(child: _Results(entries: data.entries, recent: data.searchRecent, query: _query, onOpen: _go, blurListenable: _resultsBlur));
           return AnimatedBuilder(
-            animation: drawer.expansion,
+            animation: expansion,
             builder: (context, _) {
-              final t = drawer.expansion.value.clamp(0.0, 1.0);
+              final t = expansion.value.clamp(0.0, 1.0);
               // 列表与搜索结果先淡出再淡入（fade through，同 Material 的同级切换），不同时半透明叠出重影：前四成列表淡完，后六成结果淡入。
               final leaving = Curves.easeOut.transform((t / .4).clamp(0.0, 1.0)), arriving = Curves.easeOut.transform(((t - .4) / .6).clamp(0.0, 1.0));
               return Stack(children: [

@@ -17,12 +17,14 @@
   - HarmonyOS：设备能力、场景权益与用户设置分别判定，未获权益只排普通提醒。经通道 `superxd/course_reminder` 交给原生 `SuperXdReminderPlugin.ets`（`@kit.BackgroundTasksKit` `reminderAgentManager` + `@kit.NotificationKit` `notificationManager`，上限 28 条日历代理提醒；Dart 传绝对时间戳 `fireAtMs` 与设备本地时区偏移签名，原生 `new Date(fireAtMs)` 转为设备本地 `LocalDateTime`；未完整排定或通知未开时清签名并报错，确保下次对账可补排），并经通道 `superxd/course_live` 接入 `SuperXdLiveViewPlugin.ets`（`@kit.LiveViewKit` 实况窗接入系统托管的 `LiveViewTimer.countdownPreset` + `PickupLayout`、`capsuleCountdownPreset` 与精确下课 `aliveTime`，且 `primary.content` 不放 `${placeholder.timer}` 避免归零后残留“距上课 00:00”，以严格 FIFO 串行队列防并发对账冲突并处理 `1003500006`/`1003500009` 恢复、不因瞬时错误清空 `active_key`，同时登记独立于自动同步的轻量 `LIVE_VIEW_WORK_ID` 延迟对账任务；在未接云端 Push Kit 的本地模式下，受鸿蒙系统限制无法保证后台定时本地创建实况窗或冻结期自动续接第二段下课倒计时——退后台归零时翻牌为静态「上课中」状态并由 `aliveTime` 到下课自毁，回到前台或延迟任务唤醒时切为下课倒计时；同时课前代理提醒始终保持开启，同 iOS 实时活动兜底口径；个人调试签名无 AGC 商业权益时静默降级）。
 - campus_notifications.dart：本应用系统通知的共用初始化 initializeCampusNotifications（插件在一个进程里只认最后一次 initialize 的点按回调，课前提醒与同步结果共用这一份）、点了通知的 payload 流 campusNotificationTaps 与冷启动由通知拉起时取一次的 campusNotificationLaunch（组合根接到同步记录页）；HarmonyOS 课前提醒直接走 `superxd/course_reminder` 代理提醒，不经 `flutter_local_notifications`。
 - sync_notifications.dart：SyncNotifications 实现 domain 的 SyncNotices（人工决策见 domain/sync_record.dart）：渠道 sync_result「同步结果」，固定编号 620000（新的盖掉旧的），点开带 syncRecordsPayload 进学业页的同步记录；没有通知权限时不发只记日志；request 在打开自动同步时申请通知权限；后台同步那份引擎里同样能发；HarmonyOS 经 `superxd/course_reminder` 的 `showSyncNotice`/`requestNotifications` 走原生 `@kit.NotificationKit` 通知（不触碰 `flutter_local_notifications`）。
+- ohos_drop.dart：经 SuperXdDropPlugin.ets 接收鸿蒙中转站拖入，冷启动只留最后一条，文本最多 4096 字符，文件最多 20 MiB，私有缓存 ohos_drop 在下次拖入时清理。仅本机分类，用户点复制才写剪贴板。测试见 ohos_drop_test.dart 与 test_drop.mjs。
 - home_widget_publisher.dart：HomeWidgetPublisher 实现桌面小组件端口 CourseWidgetPort。
   - 经通道 superxd/course_widget 把快照与配色（JSON）交给原生侧 CourseWidgets.kt，存进私有的 superxd_course_widget 偏好（已排除系统备份）。
   - 钟点、日期在这里按校园时区算好；原生侧只用快照带的 campusTimeZone 判断“今天”，按系统时间挑当前与下一节。
   - 原生侧在上下课时刻与校园日界用非精确闹钟（不需要权限，系统可能推迟最多约 10 分钟）刷新；改系统时间或时区时也重画；桌面上没有小组件时撤销闹钟。
   - 没用 home_widget 插件：它强制引入 Glance 与 Compose 运行时，而这里只需保存快照与刷新 RemoteViews。
   - iOS：CourseBridge.swift 把同一份快照与配色写进 App Group 共享容器的 widget 目录（排除 iCloud 备份，同安卓不备份小组件数据；不用共享的 UserDefaults，那份会进备份）再让系统重排时间线；小组件在扩展 ios/CourseWidgets（WidgetKit，最低 iOS 16.2）：下一节（小号与锁屏）、接下来两节（中号）、今日课程（大号），规则与提示文案同安卓（home_widget_test.dart 守护文案一致），时间线排到 24 小时内的上下课、校园日界与快照过期时刻。App Group 名不写死，由 ios/Shared/SharedGroup.swift 从安装包的描述文件读（自签证书各人不同）。
+  - 鸿蒙 CourseWidgetStore.ets 按实例保存明日视图至校园日结束，删除时一并清理。ToolboxCard.ets 单独登记，只随主题刷新。test_schedule.mjs 检查隔离与翻日。
   - HarmonyOS：SuperXdWidgetPlugin.ets 把快照与配色经 ApplicationContext 存进 `superxd_course_widget` 偏好（与 FormExtensionAbility 和 WorkScheduler 共享同一文件），并立即刷新全部已添加的 `SuperXdFormAbility`（`form_config.json` 2×2 / 2×4 / 4×4 `CourseCard.ets`）；支持 API 18+ `formProvider.openFormManager` 一键拉起系统卡片加桌预览页。 CourseWidgetStore.ets 按设备资源配置或手动模式选色，CourseCard.ets 在地点或上课状态改变时更新行内容。
 
 - 应用内更新的三个适配器，由 application/app_updates.dart 编排：

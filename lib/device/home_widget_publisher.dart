@@ -36,7 +36,7 @@ class HomeWidgetPublisher implements CourseWidgetPort {
     'theme': jsonEncode({
       'mode': theme.mode,
       for (final (name, palette) in [('light', theme.light), ('dark', theme.dark)])
-        name: {'background': palette.background, 'text': palette.text, 'secondary': palette.secondary},
+        name: {'background': palette.background, 'text': palette.text, 'secondary': palette.secondary, 'accent': ?palette.accent},
     }),
   });
 }

@@ -16,6 +16,7 @@ import 'package:superxd/app_session.dart';
 import 'package:superxd/app_shortcuts.dart';
 import 'package:superxd/application/app_moments.dart';
 import 'package:superxd/application/campus_timetable.dart';
+import 'package:superxd/device/ohos_drop.dart';
 import 'package:superxd/device/picture_export.dart';
 import 'package:superxd/device/relay_cinema_feed.dart';
 import 'package:superxd/domain/campus_clock.dart';
@@ -770,6 +771,40 @@ class _AccountAppState extends State<_AccountApp> {
   late final VoidCallback _unwatchRoutes;
   late final _display = widget.services.display ?? DisplaySettings.memory();
 
+  StreamSubscription<OhosDropPayload>? _drops;
+
+  Future<void> _listenDrops() async {
+    final bridge = OhosDropBridge();
+    _drops = bridge.drops.listen(_showDrop);
+    final pending = await bridge.takePending();
+    if (mounted && pending != null) _showDrop(pending);
+  }
+
+  void _showDrop(OhosDropPayload payload) {
+    if (!mounted) return;
+    final legal = widget.services.legal;
+    if (legal?.agreedRevision == null || legal?.seenRevision != legalRevision || _legalOpen || legal?.pending == true) return;
+    final context = _router.routerDelegate.navigatorKey.currentContext;
+    if (context == null || !context.mounted) return;
+    final message = switch (classifyOhosDrop(payload)) {
+      OhosDropTarget.shortVideo => '已接收链接，可复制后粘贴到视频解析',
+      OhosDropTarget.document => '已接收文档，可在手写文档中选择原文件导入',
+      OhosDropTarget.image => '已接收图片',
+      OhosDropTarget.text => '已接收拖入文本',
+      OhosDropTarget.file => '已接收文件',
+    };
+    final text = payload.text;
+    showCampusToast(context, message, action: text == null ? null : '复制', onAction: text == null ? null : () async {
+      if (!mounted) return;
+      try {
+        await Clipboard.setData(ClipboardData(text: text));
+        if (context.mounted) showCampusToast(context, '已复制');
+      } catch (_) {
+        if (context.mounted) showCampusToast(context, '复制失败');
+      }
+    });
+  }
+
   static const _requests = MethodChannel('superxd/ohos_requests');
   bool _handlingRequest = false;
   AppLifecycleListener? _requestsLifecycle;
@@ -892,6 +927,11 @@ class _AccountAppState extends State<_AccountApp> {
   void initState() {
     super.initState();
     unawaited(_connectRequests(true));
+    if (campusIsOhos) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_listenDrops());
+      });
+    }
     widget.onNavigator?.call(() => _router.routerDelegate.navigatorKey.currentContext);
     widget.services.updates?.addListener(_promptUpdate);
     widget.services.legal?.addListener(_onLegal);
@@ -1059,6 +1099,7 @@ class _AccountAppState extends State<_AccountApp> {
 
   @override
   void dispose() {
+    unawaited(_drops?.cancel());
     unawaited(_connectRequests(false));
     widget.services.updates?.removeListener(_promptUpdate);
     widget.services.legal?.removeListener(_onLegal);

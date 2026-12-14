@@ -46,6 +46,18 @@ export default class SuperXdInsightExecutor extends InsightIntentExecutor {
         const data: Record<string, Object> = { 'answer': answer };
         return { code: 0, result: data };
       }
+      case 'OpenSchedule':
+        SuperXdShortcutsPlugin.dispatchShortcut('nav.schedule', true);
+        break;
+      case 'OpenGrades':
+        SuperXdShortcutsPlugin.dispatchShortcut('nav.grades', true);
+        break;
+      case 'OpenShortVideoParser':
+        SuperXdShortcutsPlugin.dispatchShortcut('nav.video_parse', true);
+        break;
+      case 'OpenChaoxingCheckIn':
+        SuperXdShortcutsPlugin.dispatchShortcut('nav.chaoxing', true);
+        break;
       case 'OpenParcelIdentity':
         SuperXdShortcutsPlugin.dispatchShortcut('express.identity', true);
         break;

@@ -11,6 +11,7 @@ interface CardRowItem {
 @Component
 struct CourseCard {
   @LocalStorageProp('dimension') dimension: number = 3;
+  @LocalStorageProp('dayOffset') dayOffset: number = 0;
   @LocalStorageProp('header') header: string = '今日课表';
   @LocalStorageProp('emptyHint') emptyHint: string = '打开 SuperXD 同步课表';
   @LocalStorageProp('hasCourse') hasCourse: boolean = false;
@@ -63,6 +64,13 @@ struct CourseCard {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
+        Text(this.dayOffset === 1 ? '今日' : '明日')
+          .fontSize(12)
+          .fontColor(this.accentHex)
+          .padding(4)
+          .onClick(() => {
+            postCardAction(this, { action: 'message', params: { action: 'toggleDay' } });
+          })
         Text('刷新')
           .fontSize(11)
           .fontColor(this.accentHex)
@@ -89,6 +97,30 @@ struct CourseCard {
         .layoutWeight(1)
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Start)
+      } else if (this.dayOffset === 1) {
+        List({ space: 6 }) {
+          ForEach(this.parseRows(), (row: CardRowItem) => {
+            ListItem() {
+              Column({ space: 2 }) {
+                Text(row.name)
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.textHex)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(row.place ? row.time + '  ' + row.place : row.time)
+                  .fontSize(12)
+                  .fontColor(this.subHex)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+            }
+          }, (row: CardRowItem, index: number) => `${index}:${JSON.stringify(row)}`)
+        }
+        .width('100%')
+        .layoutWeight(1)
       } else {
         Column({ space: 4 }) {
           Row({ space: 6 }) {
@@ -170,7 +202,7 @@ struct CourseCard {
     }
     .width('100%')
     .height('100%')
-    .padding(14)
+    .padding(this.dimension === 2 ? 10 : 14)
     .backgroundColor(this.bgHex)
     .onClick(() => this.openApp())
   }

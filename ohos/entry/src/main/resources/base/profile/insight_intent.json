@@ -78,6 +78,78 @@
           "foreground"
         ]
       }
+    },
+    {
+      "domain": "EducationDomain",
+      "intentName": "OpenSchedule",
+      "intentVersion": "1.0.0",
+      "srcEntry": "./ets/insightintents/SuperXdInsightExecutor.ets",
+      "displayName": "查看完整课表",
+      "displayDescription": "打开 SuperXD 的完整课表页面",
+      "keywords": [
+        "完整课表",
+        "查看完整课表"
+      ],
+      "uiAbility": {
+        "ability": "EntryAbility",
+        "executeMode": [
+          "foreground"
+        ]
+      }
+    },
+    {
+      "domain": "EducationDomain",
+      "intentName": "OpenGrades",
+      "intentVersion": "1.0.0",
+      "srcEntry": "./ets/insightintents/SuperXdInsightExecutor.ets",
+      "displayName": "查看成绩单",
+      "displayDescription": "打开 SuperXD 的成绩单页面",
+      "keywords": [
+        "成绩单",
+        "查看成绩单"
+      ],
+      "uiAbility": {
+        "ability": "EntryAbility",
+        "executeMode": [
+          "foreground"
+        ]
+      }
+    },
+    {
+      "domain": "LifeServiceDomain",
+      "intentName": "OpenShortVideoParser",
+      "intentVersion": "1.0.0",
+      "srcEntry": "./ets/insightintents/SuperXdInsightExecutor.ets",
+      "displayName": "打开短视频解析",
+      "displayDescription": "打开 SuperXD 的视频解析页面",
+      "keywords": [
+        "视频解析",
+        "打开短视频解析"
+      ],
+      "uiAbility": {
+        "ability": "EntryAbility",
+        "executeMode": [
+          "foreground"
+        ]
+      }
+    },
+    {
+      "domain": "EducationDomain",
+      "intentName": "OpenChaoxingCheckIn",
+      "intentVersion": "1.0.0",
+      "srcEntry": "./ets/insightintents/SuperXdInsightExecutor.ets",
+      "displayName": "打开学习通签到",
+      "displayDescription": "打开 SuperXD 的学习通签到页面",
+      "keywords": [
+        "学习通签到",
+        "打开学习通签到"
+      ],
+      "uiAbility": {
+        "ability": "EntryAbility",
+        "executeMode": [
+          "foreground"
+        ]
+      }
     }
   ]
 }

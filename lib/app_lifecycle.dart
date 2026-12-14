@@ -439,7 +439,7 @@ const widgetBackgroundAlpha = .92;
 WidgetTheme widgetThemeOf(DisplaySettings display) {
   WidgetPalette colors(Brightness brightness) {
     final palette = CampusPalette.byId(display.paletteId, brightness: brightness);
-    return WidgetPalette(background: palette.surface.withValues(alpha: widgetBackgroundAlpha).toARGB32(), text: palette.onSurface.toARGB32(), secondary: palette.onSurfaceVariant.toARGB32());
+    return WidgetPalette(background: palette.surface.withValues(alpha: widgetBackgroundAlpha).toARGB32(), text: palette.onSurface.toARGB32(), secondary: palette.onSurfaceVariant.toARGB32(), accent: palette.accent.toARGB32());
   }
   return WidgetTheme(light: colors(Brightness.light), dark: colors(Brightness.dark), mode: display.themeMode.name);
 }
