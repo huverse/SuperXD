@@ -49,3 +49,30 @@ class SandboxTest(unittest.TestCase):
                 check_pair(root, 'legacy')
             with self.assertRaises(ValueError):
                 check_pair(root, 'upgrade')
+
+
+class DeviceTest(unittest.TestCase):
+    def test_install_modules_together_and_require_same_installation(self):
+        from run_sandbox import validate_install
+        before = {'name': SANDBOX, 'versionCode': 1, 'installTime': 100, 'updateTime': 100}
+        after = dict(before, versionCode=2, updateTime=200, hapModuleInfos=[
+            {'moduleName': 'entry', 'versionCode': 2}, {'moduleName': 'entry_test', 'versionCode': 2},
+        ])
+        validate_install(before, after, 2)
+        for change in ({'name': 'com.superxd.superxd'}, {'versionCode': 1}, {'updateTime': 100},
+                       {'installTime': 200}, {'hapModuleInfos': after['hapModuleInfos'][:1]},
+                       {'hapModuleInfos': [after['hapModuleInfos'][0], {'moduleName': 'entry_test', 'versionCode': 1}]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_install(before, dict(after, **change), 2)
+
+    def test_hypium_failure_ignored_or_missing_cases_are_not_passes(self):
+        from run_sandbox import passed_cases
+        report = ('OHOS_REPORT_STATUS: test=migrateAfterInstall\n'
+                  'OHOS_REPORT_RESULT: stream=Tests run: 1, Failure: 0, Error: 0, Pass: 1, Ignore: 0\n'
+                  'OHOS_REPORT_CODE: 0\n')
+        self.assertEqual(passed_cases('upgrade', report), ['migrateAfterInstall'])
+        for broken in (report.replace('migrateAfterInstall', 'seedUpstream'), report.replace('Failure: 0', 'Failure: 1'),
+                       report.replace('Pass: 1', 'Pass: 0'), report.replace('Ignore: 0', 'Ignore: 1'), report[:60],
+                       report.replace('CODE: 0', 'CODE: -1'), report + report):
+            with self.subTest(broken=broken), self.assertRaises(ValueError):
+                passed_cases('upgrade', broken)

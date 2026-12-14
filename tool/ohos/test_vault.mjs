@@ -32,7 +32,9 @@ function fixture() {
     return stores.get(name);
   }
   const huks = {
-    isKeyItemExist: async () => false,
+    // SDK 的 isKeyItemExist 在别名缺失时抛 12000011，hasKeyItem 才返回 false。
+    isKeyItemExist: async () => { throw {code: 12000011}; },
+    hasKeyItem: async () => false,
     generateKeyItem: async () => {},
     HuksTag: {HUKS_TAG_KEY_OVERRIDE: 520}, HuksKeyAlg: {}, HuksKeySize: {}, HuksKeyPurpose: {}, HuksCipherMode: {}, HuksKeyPadding: {},
   };
@@ -79,11 +81,11 @@ test('两个引擎首次使用同一命名空间只初始化一次', async () =>
 test('系统查询失败不创建或覆盖密钥，恢复后可重试', async () => {
   const { instance, huks } = fixture();
   let count = 0;
-  huks.isKeyItemExist = async () => { throw new Error('unavailable'); };
+  huks.hasKeyItem = async () => { throw new Error('unavailable'); };
   huks.generateKeyItem = async () => count++;
   await assert.rejects(instance.ensureKey('example'), /unavailable/);
   assert.equal(count, 0);
-  huks.isKeyItemExist = async () => true;
+  huks.hasKeyItem = async () => true;
   await instance.ensureKey('example');
   assert.equal(count, 0);
 });
@@ -142,7 +144,7 @@ for (const [owner, text] of [[zhuli, '{"device":"synthetic","accounts":[]}'], [p
 test('系统密钥状态暂不可查时不能误报丢失或建议丢弃', async () => {
   const { call, huks } = fixture();
   await call(credentials, 'write', 'example', 'synthetic');
-  huks.isKeyItemExist = async () => { throw new Error('temporary'); };
+  huks.hasKeyItem = async () => { throw new Error('temporary'); };
   const status = await call(credentials, 'checkUpgradeStatus', 'example', null, true);
   assert.equal(status.get('state'), 'unknown');
   assert.equal(status.get('willDiscardOnNextAccess'), false);
@@ -174,4 +176,46 @@ test('丢失密钥时默认保留密文，显式重置只清除对应空间', as
   assert.equal(await call(zhuli, 'containsKey', 'state'), false);
   instance.decrypt = decrypt;
   assert.equal(await call(pangguai, 'read', 'state'), 'b');
+});
+
+test('短暂写入失败时不把旧凭据当成不存在，下次读取可恢复', async () => {
+  const { instance, call, open, prefix } = fixture();
+  const old = open(legacyName);
+  old.putSync(prefix + 'remembered_a', 'fixture');
+  const encrypt = instance.encrypt;
+  instance.encrypt = async () => { throw new Error('unavailable'); };
+  await assert.rejects(call(credentials, 'read', 'remembered_a'), /READ_ERROR/);
+  assert.equal(old.hasSync(prefix + 'remembered_a'), true);
+  instance.encrypt = encrypt;
+  assert.equal(await call(credentials, 'read', 'remembered_a'), 'fixture');
+  assert.equal(old.hasSync(prefix + 'remembered_a'), false);
+});
+
+test('旧密文写入新空间未落盘时，下一次查询保留原副本直到落盘成功', async () => {
+  const { call, open, prefix } = fixture();
+  const old = open(legacyName);
+  const store = open(credentials);
+  old.putSync(prefix + 'remembered_a', 'fixture');
+  const saved = store.flush;
+  store.flush = async () => { throw new Error('disk'); };
+  await assert.rejects(call(credentials, 'containsKey', 'remembered_a'), /CONTAINS_KEY_ERROR/);
+  await assert.rejects(call(credentials, 'readAll'), /READ_ALL_ERROR/);
+  assert.equal(old.hasSync(prefix + 'remembered_a'), true);
+  store.flush = saved;
+  assert.equal(await call(credentials, 'read', 'remembered_a'), 'fixture');
+  assert.equal(old.hasSync(prefix + 'remembered_a'), false);
+});
+
+test('显式重置也不得因迁移暂时写失败删掉仍可恢复的凭据', async () => {
+  const { instance, call, open, prefix } = fixture();
+  const old = open(legacyName);
+  old.putSync(prefix + 'remembered_a', 'fixture');
+  const encrypt = instance.encrypt;
+  instance.encrypt = async () => { throw new Error('temporary'); };
+  await assert.rejects(call(credentials, 'read', 'remembered_a', null, true), /READ_ERROR/);
+  assert.equal(old.hasSync(prefix + 'remembered_a'), true);
+  await call(credentials, 'delete', 'remembered_a');
+  instance.encrypt = encrypt;
+  assert.equal(await call(credentials, 'read', 'remembered_a'), null);
+  assert.equal(old.hasSync(prefix + 'remembered_a'), false);
 });

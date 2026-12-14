@@ -1,3 +1,7 @@
+import { BackupExtensionContext, fileIo as fs } from '@kit.CoreFileKit';
+import { preferences } from '@kit.ArkData';
+import SuperXdBackupExtension from '../../../main/ets/backup/SuperXdBackupExtension';
+import { BACKUP_EXCLUSION_PREFS, BACKUP_EXCLUSION_KEY } from '../../../main/ets/plugins/SuperXdBackupPlugin';
 import { abilityDelegatorRegistry } from '@kit.TestKit';
 import { huks } from '@kit.UniversalKeystoreKit';
 import { beforeAll, afterAll, describe, expect, it } from '@ohos/hypium';
@@ -136,5 +140,49 @@ export default function abilityTest(): void {
       expect(await invoke(current, name, 'containsKey')).assertFalse();
       expect(await invoke(current, vaults[0], 'read')).assertEqual('kept');
     });
+
+    it('backupAndRestoreBoundaries', 0, async () => {
+      checkSandbox();
+      const ctx = abilityDelegatorRegistry.getAbilityDelegator().getAppContext();
+      const app = ctx.getApplicationContext();
+      const extension = new SuperXdBackupExtension();
+      extension.context = ctx as BackupExtensionContext;
+      const keep = app.filesDir + '/schools_fixture.json';
+      const folder = app.filesDir + '/device_only/logs';
+      const social = app.databaseDir + '/rdb/social';
+      const registry = preferences.getPreferencesSync(app, { name: BACKUP_EXCLUSION_PREFS });
+      const vault = preferences.getPreferencesSync(app, { name: 'superxd_test_fixture' });
+      const testFile = app.preferencesDir + '/superxd_test_fixture';
+      fs.mkdirSync(folder, true);
+      fs.mkdirSync(social, true);
+      for (const path of [keep, folder + '/sample', social + '/nearby.db']) {
+        const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
+        fs.closeSync(file);
+      }
+      registry.putSync(BACKUP_EXCLUSION_KEY, JSON.stringify([folder, social]));
+      await registry.flush();
+      vault.putSync('test', 'fixture');
+      await vault.flush();
+      expect(fs.accessSync(testFile)).assertTrue();
+      try {
+        const before = JSON.parse(await extension.onBackupEx('')) as Record<string, Object>;
+        expect(before['errorCode']).assertEqual(0);
+        // 仅在独立测试包模拟旧归档中错误登记了学校配置文件。
+        registry.putSync(BACKUP_EXCLUSION_KEY, JSON.stringify([keep]));
+        await registry.flush();
+        const invalid = JSON.parse(await extension.onBackupEx('')) as Record<string, Object>;
+        expect(invalid['errorCode']).assertEqual(1);
+        checkSandbox();
+        const after = JSON.parse(await extension.onRestoreEx({ code: 1, name: 'fixture' }, '')) as Record<string, Object>;
+        expect(after['errorCode']).assertEqual(0);
+        expect(fs.accessSync(folder)).assertFalse();
+        expect(fs.accessSync(social)).assertFalse();
+        expect(fs.accessSync(testFile)).assertFalse();
+        expect(fs.accessSync(keep)).assertTrue();
+      } finally {
+        if (fs.accessSync(keep)) fs.unlinkSync(keep);
+      }
+    });
+
   });
 }

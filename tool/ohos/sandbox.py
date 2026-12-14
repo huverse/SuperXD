@@ -94,12 +94,14 @@ def verify(hap, module='entry_test'):
     return manifest['app'].get('versionCode')
 
 
-def check_pair(directory, stage):
-    first = verify(directory / 'entry-default-unsigned.hap', 'entry')
-    second = verify(directory / 'entry-ohosTest-unsigned.hap', 'entry_test')
-    if (stage not in ('suite', *VERSIONS) or not isinstance(first, int) or first != second
+def check_pair(directory, stage, *, signed=False):
+    suffix = 'signed' if signed else 'unsigned'
+    first = verify(directory / f'entry-default-{suffix}.hap', 'entry')
+    second = verify(directory / f'entry-ohosTest-{suffix}.hap', 'entry_test')
+    if (stage not in ('suite', *VERSIONS) or type(first) is not int or type(second) is not int or first != second
             or (stage in VERSIONS and first != VERSIONS[stage])):
         raise ValueError('拒绝混用不同阶段的入口包与测试包')
+    return first
 
 
 if __name__ == '__main__':

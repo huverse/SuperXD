@@ -76,9 +76,10 @@ PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh build hap --profile -
 真机测试只针对独立包 com.superxd.superxd.sandbox。测试会删除一个合成测试密钥，不能在日常应用内运行。使用独立包名的调试描述文件 sandbox.p7b，和调试证书放在同一个签名目录。
 
 1. 在已安装工具链的 Linux 主机运行 `PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh storage-test`。脚本将受 Git 跟踪的源码复制到临时目录，只在副本加入随 SDK 提供的 Hypium。独立入口模块和测试模块分别构建。测试不使用线上配置。
-2. 运行 `PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh sign-sandbox`。包名、模块或调试标记不符会拒绝签名。输出在 build/ohos/sandbox。确认使用专用测试设备或已交还的测试窗口后，进入输出目录，用 `hdc install -r entry-default-signed.hap entry-ohosTest-signed.hap` 一起安装两份独立包。
-3. 在已安装独立测试包的设备上运行 `hdc shell aa test -b com.superxd.superxd.sandbox -m entry_test -s unittest OpenHarmonyTestRunner -w 60000`。记录用例结果、平台版本和设备类型。测试通过测试框架直接执行，不从桌面启动。
-4. 核对旧上游插件写入的合成条目、不同用途的读写隔离和丢失密钥后的行为。真实历史版本覆盖升级、系统备份和换机恢复应分开验证，不能用同进程写入的结果推断。
+2. 运行 `PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh sign-sandbox`。包名、模块或调试标记不符会拒绝签名。首次联测先按下文「独立应用覆盖升级」从低版本开始，再装这一组。
+3. 在已交还的测试设备上停在桌面或 SuperXD 首页，执行 `python3 -B tool/ohos/run_sandbox.py suite`。工具通过 [bm install](https://developer.huawei.com/consumer/cn/doc/harmonyOS-guides/bm-tool/) 一次安装两个签名模块，再核对安装时间、模块版本和 Hypium 用例结果。逐个更新可能只留下入口模块。测试不依赖日常账号。
+4. 独立包会读写合成凭据，测试密钥丢失与重置，直接调用[备份和恢复回调](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-application-backupextensionability/)清理合成数据。设备级目录同时覆盖应用和入口模块。恢复时只按静态清单和敏感偏好前缀清理，历史动态登记只用于核查。直接调用回调无法证明系统已经触发云备份或换机恢复。
+5. [HUKS](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-huks/) 的 isKeyItemExist 对缺失的别名抛出 12000011。这里用 hasKeyItem 区分缺失与暂时不可查。目标空间落盘失败时原密文留存，受影响的读取报错，下次访问重试迁移。
 
 ## 真机走查
 
@@ -140,7 +141,7 @@ python3 -B tool/ohos/device_walk.py terms cipher --rounds 2 --output /tmp/superx
 
 - 模拟回归用 `node --test tool/ohos/test_nearby.mjs` 和 `PUB_HOSTED_URL=https://pub.dev flutter test test/ohos_nearby_test.dart test/nearby_test.dart`。
 - 双机分别用鸿蒙、安卓、iPhone 与鸿蒙配对，记录平台组合、权限、方向和是否送达。测试双方只用合成昵称和卡片，不记录地址、二维码、出现标记和卡片内容。
-- 分别检查蓝牙关闭、拒绝授权、再授权、扫码互加、双向分享、走开后从附近消失、重发及去重。退后台、离页和中途断连要停止收发，回来后确认重新发现。尚未取得双机实测证据。
+- 分别检查蓝牙关闭、拒绝授权、再授权、扫码互加、双向分享、走开后从附近消失、重发及去重。退后台、离页和中途断连要停止收发，回来后确认重新发现。鸿蒙与 iPhone 已完成互加和卡片双向传输。鸿蒙发送使用临时测试副本生成合成卡片，复用实际蓝牙通道。安卓与鸿蒙、两台鸿蒙组合仍待验证。
 
 ## 明文网络边界
 
@@ -175,9 +176,9 @@ PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh sign-sandbox legacy
 PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh sign-sandbox upgrade
 ```
 
-1. 在 build/ohos/sandbox/legacy 中同时安装两份签名 HAP，运行上文的 aa test 命令。确认 seedUpstream 由旧上游实现写入并读回合成值，结束测试进程。
-2. 保留数据，从 build/ohos/sandbox/upgrade 同签覆盖两份 HAP，运行同一命令。migrateAfterInstall 必须先查到待恢复，再核对合成凭据、冲突键的归属、迁移后状态和删除。未通过上一阶段不得把空库结果作为升级成功。
-3. 两组测试只检查存储实现跨安装的迁移，不等同于整份历史发行包、系统备份或跨设备恢复。在用手机上禁止卸载日常版或清除其数据。不具备独立描述文件时只核对未签名产物。
+1. 设备尚未安装独立包时运行 `python3 -B tool/ohos/run_sandbox.py legacy`。确认 seedUpstream 用上游插件写入并读回合成值，测试进程已结束。
+2. 不卸载、不清数据，运行 `python3 -B tool/ohos/run_sandbox.py upgrade`。migrateAfterInstall 必须先查到待恢复，再核对合成凭据、冲突键的归属、迁移后状态和删除。
+3. 独立包验证存储实现的跨安装迁移。历史发行包、系统备份和跨设备恢复各自另测。工具不会自动卸载或清空已有安装。
 
 ## 胖乖生活人机验证
 
