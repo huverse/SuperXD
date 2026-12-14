@@ -58,6 +58,9 @@ interface ResolvedScope {
   resetOnError: boolean;
 }
 
+// A failed destination write is recoverable. It must not trigger resetOnError.
+class PendingMigrationError extends Error {}
+
 interface LegacyEntry {
   storedKey: string;
   rawKey: string;
@@ -104,7 +107,7 @@ export interface LegacyClassification {
  *   `checkUpgradeStatus` reporting aligned with `SecureStorageUpgradeStatus`.
  */
 export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHandler {
-  private static migrationPromise: Promise<void> | null = null;
+  private static migrationPromise: Promise<Set<string>> | null = null;
   private static migrationChecked: boolean = false;
 
   private channel: MethodChannel | null = null;
@@ -422,17 +425,21 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
 
   // ==================== Legacy Upgrade Migration ====================
 
-  private async ensureLegacyMigrated(ctx: common.Context): Promise<void> {
-    if (SuperXdSecureStoragePlugin.migrationChecked) {
-      return;
-    }
-    if (SuperXdSecureStoragePlugin.migrationPromise !== null) {
-      return SuperXdSecureStoragePlugin.migrationPromise;
-    }
-    const task = this.runLegacyMigration(ctx);
+  private async ensureLegacyMigrated(ctx: common.Context, scope?: ResolvedScope, rawKey?: string): Promise<void> {
+    if (SuperXdSecureStoragePlugin.migrationChecked) return;
+    const task = SuperXdSecureStoragePlugin.migrationPromise ?? this.runLegacyMigration(ctx);
     SuperXdSecureStoragePlugin.migrationPromise = task;
     try {
-      await task;
+      const pending = await task;
+      // 只拦截本轮未落盘的条目，仍允许删除或以新凭据覆盖。
+      if (scope && pending.size > 0) {
+        const prefix = scope.namespace + ':';
+        for (const key of pending) {
+          if (rawKey === undefined ? key.startsWith(prefix) : key === prefix + rawKey) {
+            throw new PendingMigrationError('legacy migration pending');
+          }
+        }
+      }
     } finally {
       if (SuperXdSecureStoragePlugin.migrationPromise === task) {
         SuperXdSecureStoragePlugin.migrationPromise = null;
@@ -862,7 +869,8 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
     return removed;
   }
 
-  private async runLegacyMigration(ctx: common.Context): Promise<void> {
+  private async runLegacyMigration(ctx: common.Context): Promise<Set<string>> {
+    const pending = new Set<string>();
     const meta = this.openStore(ctx, META_PREFS);
     const entries = this.collectLegacyEntries(ctx);
     if (entries.length === 0) {
@@ -878,7 +886,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
         await meta.flush();
       }
       SuperXdSecureStoragePlugin.migrationChecked = true;
-      return;
+      return pending;
     }
 
     const resolved = this.resolveLegacyCipher(ctx);
@@ -897,7 +905,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
       // Keep migrationChecked=true for this process to avoid looping on every read
       // when key material is genuinely absent; checkUpgradeStatus still reads disk directly.
       SuperXdSecureStoragePlugin.migrationChecked = true;
-      return;
+      return pending;
     }
 
     const legacyStore = this.openStore(ctx, LEGACY_DATA_PREFS);
@@ -960,6 +968,8 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
         if (targetStore.hasSync(targetStoredKey)) {
           // Newer HUKS value already exists in target namespace: preserve newer value
           // and remove the stale legacy copy.
+          // 上一轮 put 成功但 flush 失败时，内存可见不等于磁盘可恢复。
+          await targetStore.flush();
           skippedExistingCount += 1;
         } else {
           const encrypted = await this.encrypt(targetNs, targetStoredKey, plaintext);
@@ -978,6 +988,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
           targetNs,
           this.errorKind(err as Object),
         );
+        pending.add(targetNs + ':' + entry.rawKey);
         writeFailedCount += 1;
         remainingCount += 1;
       }
@@ -1023,7 +1034,8 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
         writeFailedCount,
       );
     }
-    SuperXdSecureStoragePlugin.migrationChecked = true;
+    SuperXdSecureStoragePlugin.migrationChecked = pending.size === 0;
+    return pending;
   }
 
   private async cleanupLegacyKeyMaterial(ctx: common.Context): Promise<void> {
@@ -1179,7 +1191,8 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
     }
 
     const alias = this.keyAliasFor(scope.namespace);
-    if (!await huks.isKeyItemExist(alias, { properties: [] })) {
+    // isKeyItemExist 对不存在的别名抛出 12000011，hasKeyItem 才能区分不存在和查询异常。
+    if (!await huks.hasKeyItem(alias, { properties: [] })) {
       return this.buildUpgradeStatus(
         'legacyDataUnreadable',
         'missingKeyMaterial',
@@ -1243,7 +1256,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
   private async ensureKeyInternal(alias: string): Promise<void> {
     const emptyOpts: huks.HuksOptions = { properties: [] };
     // 查询失败时不能推断系统里没有密钥。只有明确返回 false 才允许创建。
-    if (await huks.isKeyItemExist(alias, emptyOpts)) {
+    if (await huks.hasKeyItem(alias, emptyOpts)) {
       return;
     }
     const genProperties: Array<huks.HuksParam> = [
@@ -1378,7 +1391,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
   }
 
   private async readValue(ctx: common.Context, scope: ResolvedScope, rawKey: string): Promise<string | null> {
-    await this.ensureLegacyMigrated(ctx);
+    await this.ensureLegacyMigrated(ctx, scope, rawKey);
     const storedKey = this.prefixedKey(scope, rawKey);
     const store = this.openStore(ctx, scope.namespace);
     if (!store.hasSync(storedKey)) {
@@ -1392,13 +1405,13 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
   }
 
   private async containsKeyValue(ctx: common.Context, scope: ResolvedScope, rawKey: string): Promise<boolean> {
-    await this.ensureLegacyMigrated(ctx);
+    await this.ensureLegacyMigrated(ctx, scope, rawKey);
     const store = this.openStore(ctx, scope.namespace);
     return store.hasSync(this.prefixedKey(scope, rawKey));
   }
 
   private async readAllValues(ctx: common.Context, scope: ResolvedScope): Promise<Map<string, string>> {
-    await this.ensureLegacyMigrated(ctx);
+    await this.ensureLegacyMigrated(ctx, scope);
     const out = new Map<string, string>();
     const store = this.openStore(ctx, scope.namespace);
     const allObj = store.getAllSync() as Record<string, Object>;
@@ -1472,7 +1485,7 @@ export class SuperXdSecureStoragePlugin implements FlutterPlugin, MethodCallHand
     err: Error,
   ): void {
     hilog.warn(0x0000, TAG, '%{public}s ns=%{public}s errType=%{public}s', code, scope.namespace, this.errorKind(err));
-    if (scope.resetOnError) {
+    if (scope.resetOnError && !(err instanceof PendingMigrationError)) {
       this.deleteAllValues(ctx, scope).then((deletedCount: number) => {
         if (deletedCount > 0) {
           try {
