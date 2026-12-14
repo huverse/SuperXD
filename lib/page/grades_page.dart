@@ -360,7 +360,7 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
         onProgress: (progress) { if (_active) setState(() => _syncProgress = progress); },
       );
       if (!_active) return;
-      _needsLogin = report.sessionExpired;
+      _needsLogin = report.needsLogin;
       await _loadTerms();
       if (!mounted || !_active || report.cancelled) return;
       if (report.busy) {
@@ -368,7 +368,7 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
         return;
       }
       await showCampusSyncReport(context, report);
-      if (_active && report.sessionExpired) widget.onLoginRequired?.call();
+      if (_active && report.needsLogin) widget.onLoginRequired?.call();
     } catch (error, stack) {
       campusLog(
         '[GradesPage] action=sync errorType=${error.runtimeType}\n$stack',

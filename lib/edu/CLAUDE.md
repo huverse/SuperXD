@@ -18,6 +18,7 @@
 - builtin_schools.dart：内置学校地址、名称、UA、查询配额与作息标题配置。
 - edu_adapters.dart：按账号绑定创建适配；缺失或版本不兼容时返回只允许本地恢复的不可用适配（经 knownSchools 保留本机存着的校名）。create 可接学校 id；已绑定账号按学校 id、适配 id 和版本匹配，未知学校不回退默认。
 
+- kingo_password.dart：KingoClient 的统一认证、受限跳转、强制与主动改密。统一认证 Cookie 按路径只留在内存，青果独立保管，会话快照只含青果数据。改密验证码只展示学校图片，用户手填。kingo_password_test.dart 用合成响应核对两条路径、改密规则、签名与隔离。
 - kingo_client.dart：HTTP 客户端 KingoClient。
   - 教务地址与请求参数来自 SchoolProfile，kingoBase 是兼容工具的默认入口。统一设置请求头，维护 cookie 罐（jar、pageSession）。
   - 每次请求 25 秒超时，另有 10 秒无进展超时（idleTimeout：连不上、没回应、响应体中途停住都算）；只允许与 base 同源的地址，不跟随重定向。
@@ -32,12 +33,12 @@
   - 解码：content-type 或页面前 1000 字节声明 GB 系字符集时用 GBK，否则用 UTF-8；UTF-8 解码失败时回退 GBK。
   - 课表、作息与成绩页的解析（建整棵 DOM）放在后台 isolate 里（_offMain，Isolate.run），不占主线程的帧；进出只有页面字符串与纯数据结果，解析抛的 FormatException 原样带回。
   - 登录流程：
-    1. 获取登录页会话。
-    2. 获取临时 DES 密钥和时间戳，加密参数后提交。
+    1. 配置统一认证的学校先走 HTTPS 单点登录，未提供表单、服务不可用或账号密码错误时回退青果直连。锁定时停止。直连先获取登录页会话。
+    2. 直连按脚本标记获取临时盐，再取临时 DES 密钥和时间戳。缺标记或空盐用经典签名。
     3. 需要验证码时拉取验证码图片。
-    4. 成功后读取身份信息和学期列表。
+    4. 教务要求先改密时保留暂态，改密完成后才交付身份和学期。
   - 取数：个人信息、学期列表（含公开页标注的当前学期；学期下拉要登录着的会话，回「凭证已失效」按会话失效抛出，11-18 修）、课表、成绩表单、有效成绩与原始成绩两份、作息。
-- kingo_codec.dart：登录加密与签名。登录参数先经 DES 加密，再转码并做 Base64；签名是双重 MD5；另提供课表查询参数用的 Base64。
+- kingo_codec.dart：登录加密与签名。登录参数先经 DES 加密，再转码并做 Base64；签名按协议选择经典或加盐 MD5，另含统一认证 RSA 分块与两种改密编码；另提供课表查询参数用的 Base64。
 - kingo_des.dart：移植自教务前端的 DES 实现。strEnc 用于登录，strDec 只在测试中使用。
 - login_rules.dart：登录与页面结果判定。
   - explainLogin 把教务状态码和提示映射为 LoginFailure（带 GatewayCode）。

@@ -9,6 +9,8 @@ const builtinKingoSchool = SchoolProfile(
   adapterId: 'builtin.kingo',
   origin: builtinKingoOrigin,
   options: {
+    'casLoginUrl': 'https://cas.sdxd.edu.cn:8081/lyuapServer/login',
+    'casSafeBase': 'https://cas.sdxd.edu.cn:8081/safe',
     'userAgent': builtinKingoUserAgent,
     'dataQuota': 6,
     'dataWindowMs': 10000,

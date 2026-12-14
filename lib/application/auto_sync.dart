@@ -166,6 +166,7 @@ class AutoSync extends ChangeNotifier {
 
   AutoSyncStatus _statusOf(CampusSyncReport report, DateTime started, AutoSyncStatus previous) {
     AutoSyncStatus failed(AutoSyncState state, String message) => AutoSyncStatus(lastAttemptAt: started, state: state, message: message);
+    if (report.passwordChangeRequired) return failed(AutoSyncState.paused, '教务要求修改密码，自动同步已暂停，改密后继续');
     if (report.sessionExpired) return failed(AutoSyncState.paused, '登录已过期，自动同步已暂停，重新登录后继续');
     if (report.rateLimited) return failed(AutoSyncState.limited, '教务提示请求太频繁，到下次再同步');
     // 给手动同步让路、或被系统叫停：这轮没做完，不算成功也不算失败，上次的结果照旧（这次尝试已经记下，按间隔再来）。

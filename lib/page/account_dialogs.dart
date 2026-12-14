@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -11,6 +12,8 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/gateway_code.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 
 Future<void> showLegacyImport(BuildContext context, AppSession session, {bool automatic = false}) async {
   final accounts = session.gateway;
@@ -159,6 +162,7 @@ class _LoginCaptchaDialogState extends State<LoginCaptchaDialog> {
   final _code = TextEditingController();
   bool _busy = false;
   bool _refreshing = false;
+  bool _continued = false;
 
   void _updateCaptcha(CaptchaView next) {
     _captcha = next;
@@ -208,6 +212,10 @@ class _LoginCaptchaDialogState extends State<LoginCaptchaDialog> {
       if (!mounted) return;
       if (result.needsInput == 'captcha' && result.data?.captcha != null) {
         setState(() => _updateCaptcha(result.data!.captcha!));
+      } else if (result.needsInput == 'passwordChange') {
+        _continued = true;
+        final error = await handleLoginChallenge(context, widget.gateway, result);
+        if (mounted) Navigator.pop(context, error);
       } else {
         // 登录成功时账号代次变化会连弹窗一起换掉；只核对密码（开启记住账号）不换代次，要自己关。
         Navigator.pop(context, result.ok ? null : result.error?.message ?? '登录未完成');
@@ -223,7 +231,7 @@ class _LoginCaptchaDialogState extends State<LoginCaptchaDialog> {
   @override
   Widget build(BuildContext context) => PopScope<String>(
     onPopInvokedWithResult: (didPop, result) {
-      if (didPop) {
+      if (didPop && !_continued) {
         widget.gateway.cancelLogin().catchError((Object error, StackTrace stack) {
           campusLog('[CaptchaDialog] action=cancel errorType=${error.runtimeType}\n$stack');
         });
@@ -243,6 +251,216 @@ class _LoginCaptchaDialogState extends State<LoginCaptchaDialog> {
       actions: [
         TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
         FilledButton(onPressed: _busy || _code.text.trim().isEmpty ? null : _submit, child: CampusBusyContent(busy: _busy && !_refreshing, label: '确定', busyLabel: '验证中')),
+      ],
+    ),
+  );
+}
+
+Future<String?> handleLoginChallenge(BuildContext context, AccountAccess gateway, GatewayResult<LoginView> result) async {
+  final view = result.data;
+  final dialog = switch (result.needsInput) {
+    'captcha' when view?.captcha != null => LoginCaptchaDialog(gateway: gateway, captcha: view!.captcha!),
+    'passwordChange' when view?.passwordChange != null => ForcePasswordChangeDialog(gateway: gateway, view: view!.passwordChange!),
+    _ => null,
+  };
+  if (dialog == null) {
+    await gateway.cancelLogin();
+    return '登录未完成，请重新登录';
+  }
+  return showCampusDialog<String>(context: context, barrierDismissible: false, builder: (_) => dialog);
+}
+
+class ForcePasswordChangeDialog extends StatelessWidget {
+  const ForcePasswordChangeDialog({super.key, required this.gateway, required this.view});
+  final AccountAccess gateway;
+  final PasswordChangeView view;
+
+  @override
+  Widget build(BuildContext context) => _ChangeForm(gateway: gateway, forced: view, generation: gateway.generation);
+}
+
+class ChangeEduPasswordDialog extends StatelessWidget {
+  const ChangeEduPasswordDialog({super.key, required this.gateway, required this.generation});
+  final AccountAccess gateway;
+  final int generation;
+
+  @override
+  Widget build(BuildContext context) => _ChangeForm(gateway: gateway, generation: generation);
+}
+
+class _ChangeForm extends StatefulWidget {
+  const _ChangeForm({required this.gateway, required this.generation, this.forced});
+  final AccountAccess gateway;
+  final int generation;
+  final PasswordChangeView? forced;
+
+  @override
+  State<_ChangeForm> createState() => _ChangeFormState();
+}
+
+class _ChangeFormState extends State<_ChangeForm> {
+  final _old = TextEditingController();
+  final _password = TextEditingController();
+  final _confirm = TextEditingController();
+  final _code = TextEditingController();
+  final _visible = <TextEditingController>{};
+  bool _busy = false, _refreshing = false, _finished = false;
+  Uint8List? _image;
+  String? _error, _prompt;
+
+  bool get _forced => widget.forced != null;
+  PasswordPolicy get _policy => widget.forced?.policy ?? widget.gateway.passwordChangePolicy;
+  String? get _validation {
+    if (_image != null) return null;
+    if (_password.text.isEmpty) return null;
+    final reason = _policy.validate(_password.text, oldPassword: _forced ? null : _old.text);
+    if (reason != null) return reason;
+    if (_confirm.text.isNotEmpty && _confirm.text != _password.text) return '两次输入的新密码不一致';
+    return null;
+  }
+
+  bool get _valid => _image != null ? _code.text.trim().isNotEmpty :
+      (_forced || _old.text.isNotEmpty) && _password.text.isNotEmpty && _confirm.text.isNotEmpty && _validation == null;
+
+  @override
+  void dispose() {
+    for (final controller in [_old, _password, _confirm, _code]) { controller.dispose(); }
+    super.dispose();
+  }
+
+  void _updateImage(CaptchaView image) {
+    _image = base64Decode(image.imageBase64);
+    _code.clear();
+  }
+
+  Future<void> _refresh() async {
+    if (_busy) return;
+    setState(() { _busy = _refreshing = true; });
+    try {
+      final result = await widget.gateway.refreshPasswordChangeCaptcha();
+      if (!mounted || _finished) return;
+      setState(() {
+        if (result.ok && result.data != null) {
+          _updateImage(result.data!);
+        } else {
+          _image = null;
+          _error = result.error?.message ?? '验证码刷新失败，请重试';
+        }
+      });
+    } catch (error, stack) {
+      campusLog('[ChangePasswordDialog] action=refresh errorType=${error.runtimeType}\n$stack');
+      if (mounted && !_finished) {
+        setState(() {
+          _image = null;
+          _error = '验证码刷新失败，请重试';
+        });
+      }
+    } finally {
+      if (mounted) setState(() { _busy = _refreshing = false; });
+    }
+  }
+
+  Future<void> _submit() async {
+    if (!_valid || _busy) return;
+    final gateway = widget.gateway;
+    setState(() { _busy = true; _error = null; });
+    try {
+      if (_forced) {
+        final result = await gateway.submitLoginPasswordChange(_password.text);
+        if (!mounted || _finished) return;
+        if (result.error?.code == GatewayCode.passwordPolicyInvalid) {
+          setState(() => _error = result.error!.message);
+          return;
+        }
+        if (result.needsInput != null) {
+          final error = await handleLoginChallenge(context, gateway, result);
+          if (!mounted || _finished) return;
+          _finished = true;
+          Navigator.pop(context, error);
+          return;
+        }
+        _finished = true;
+        Navigator.pop(context, result.ok ? null : result.error?.message ?? '登录未完成');
+        return;
+      }
+      final result = _image == null
+          ? await gateway.changeEduPassword(oldPassword: _old.text, newPassword: _password.text, expectedGeneration: widget.generation)
+          : await gateway.submitPasswordChangeCaptcha(_code.text.trim());
+      if (!mounted || _finished) return;
+      if (result.ok && result.needsInput == null) {
+        _finished = true;
+        Navigator.pop(context, true);
+        return;
+      }
+      setState(() {
+        final captcha = result.data?.captcha;
+        if (result.needsInput == 'captcha' && captcha != null) {
+          _prompt = result.data!.prompt;
+          _updateImage(captcha);
+        } else {
+          _image = null;
+          _error = result.error?.message ?? '教务密码修改失败';
+        }
+      });
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Widget _field(TextEditingController controller, String label) {
+    final visible = _visible.contains(controller);
+    return Padding(
+      padding: EdgeInsets.only(top: campusFieldGap(context)),
+      child: TextField(
+        controller: controller, enabled: !_busy, obscureText: !visible,
+        autocorrect: false, enableSuggestions: false,
+        onChanged: (_) => setState(() => _error = null),
+        decoration: InputDecoration(labelText: label, suffixIcon: IconButton(
+          tooltip: visible ? '隐藏密码' : '显示密码',
+          icon: CampusIcon(visible ? CampusIcons.eyeClosed : CampusIcons.eye),
+          onPressed: () => setState(() {
+            if (visible) { _visible.remove(controller); } else { _visible.add(controller); }
+          }),
+        )),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope<Object?>(
+    onPopInvokedWithResult: (didPop, result) {
+      if (didPop && !_finished && widget.gateway.generation == widget.generation) {
+        _finished = true;
+        unawaited(_forced ? widget.gateway.cancelLogin() : widget.gateway.cancelPasswordChange());
+      }
+    },
+    child: CampusGlassDialog(
+      solid: true, scrollable: true, title: const Text('修改教务密码'),
+      content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        if (_image case final bytes?) ...[
+          Text(_prompt!),
+          GestureDetector(onTap: _busy ? null : _refresh, child: Image.memory(bytes, height: 64, gaplessPlayback: true)),
+          TextButton(onPressed: _busy ? null : _refresh, child: CampusBusyContent(
+            busy: _refreshing, label: '刷新验证码', busyLabel: '刷新中', icon: const CampusIcon(CampusIcons.sync))),
+          SizedBox(height: campusFieldGap(context)),
+          TextField(controller: _code, enabled: !_busy, onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(labelText: '验证码'), onSubmitted: (_) => _submit()),
+        ] else ...[
+          if (widget.forced case final view?) Text(view.prompt),
+          Text(_policy.summary, style: const TextStyle(fontSize: CampusFontSize.secondary)),
+          if (!_forced) _field(_old, '原密码'),
+          _field(_password, '新密码'),
+          _field(_confirm, '确认新密码'),
+        ],
+        if ((_error ?? _validation) case final message?) ...[
+          const SizedBox(height: CampusGap.small),
+          Text(message, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+        ],
+      ]),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+        FilledButton(onPressed: _busy || !_valid ? null : _submit, child: CampusBusyContent(
+          busy: _busy && !_refreshing, label: _forced ? '确定并登录' : '确认修改', busyLabel: '修改中')),
       ],
     ),
   );

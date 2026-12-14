@@ -199,12 +199,8 @@ class _LoginPageState extends State<LoginPage> {
       if (result.ok && result.needsInput == null) TextInput.finishAutofillContext();
       _password.clear();
       setState(() => _busy = false);
-      if (result.needsInput == 'captcha' && result.data?.captcha != null) {
-        final error = await showCampusDialog<String>(
-          context: context,
-          barrierDismissible: false,
-          builder: (context) => LoginCaptchaDialog(gateway: widget.gateway, captcha: result.data!.captcha!),
-        );
+      if (result.needsInput != null) {
+        final error = await handleLoginChallenge(context, widget.gateway, result);
         if (!mounted) return;
         if (error != null) await _notice(error);
       } else if (!result.ok && !declined) {

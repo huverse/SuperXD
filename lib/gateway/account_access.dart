@@ -8,6 +8,19 @@ import 'package:superxd/domain/sync_record.dart';
 
 // 账号生命周期属于应用层；页面不感知 SQLite 路径、教务客户端或 cookie。
 abstract class AccountAccess extends ChangeNotifier implements CampusGateway {
+  bool get canChangePassword => false;
+  PasswordPolicy get passwordChangePolicy => PasswordPolicy.kingoDefault;
+  Future<GatewayResult<T>> _unsupported<T>() async => GatewayResult<T>(
+    ok: false, source: 'local', fetchedAt: '',
+    error: const GatewayError(code: GatewayCode.adapterUnsupported, message: '当前教务适配不支持修改密码'),
+  );
+  Future<GatewayResult<LoginView>> submitLoginPasswordChange(String newPassword) => _unsupported();
+  Future<GatewayResult<PasswordChangeView?>> changeEduPassword({
+    required String oldPassword, required String newPassword, required int expectedGeneration,
+  }) => _unsupported();
+  Future<GatewayResult<PasswordChangeView?>> submitPasswordChangeCaptcha(String code) => _unsupported();
+  Future<GatewayResult<CaptchaView>> refreshPasswordChangeCaptcha() => _unsupported();
+  Future<void> cancelPasswordChange() async {}
   int get generation;
   SessionView? get activeSession;
   AccountIdentity? get activeIdentity;

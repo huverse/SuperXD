@@ -14,7 +14,7 @@ Future<bool> showCampusSyncReport(
   BuildContext context,
   CampusSyncReport report,
 ) async {
-  final interrupted = !report.sessionExpired && report.unfinished.isNotEmpty;
+  final interrupted = !report.needsLogin && report.unfinished.isNotEmpty;
   // 每项两层：“完成 · 课表 · 2026-2027学年第一学期”按“ · ”分项换行（学期名整项不拆），说明降为次要色；读屏读整句。
   // 颜色取弹窗自己的 context，弹窗开着时切深浅色也跟随。
   // 有说明时整行读“标题\n说明”；没有说明时由 DotSeparatedText 自己读整句，不重复包一层。
@@ -35,7 +35,7 @@ Future<bool> showCampusSyncReport(
   return await showCampusDialog<bool>(
     context: context,
     builder: (context) => CampusGlassDialog(
-      title: Text(report.sessionExpired ? '同步中止，请重新登录' : interrupted ? '同步已中止' : '同步结果'),
+      title: Text(report.passwordChangeRequired ? '教务要求先修改密码' : report.needsLogin ? '同步中止，请重新登录' : interrupted ? '同步已中止' : '同步结果'),
       content: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -57,7 +57,7 @@ Future<bool> showCampusSyncReport(
       actions: [
         TextButton(
           onPressed: () => Navigator.pop(context, false),
-          child: Text(report.sessionExpired ? '重新登录' : '知道了'),
+          child: Text(report.needsLogin ? '重新登录' : '知道了'),
         ),
         // 限流后应先等一会儿，不提供立即重新同步。
         if (interrupted && !report.rateLimited) FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('重新同步')),

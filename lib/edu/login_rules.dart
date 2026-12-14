@@ -1,6 +1,8 @@
 import 'package:superxd/edu/kingo_codec.dart';
 import 'package:superxd/domain/gateway_code.dart';
 
+export 'package:superxd/edu/kingo_codec.dart' show charBits;
+
 class LoginFailure {
   const LoginFailure({required this.code, required this.message, this.detail, this.failCount});
   final String code;
@@ -81,22 +83,6 @@ String captchaHint(Object? status, Object? message) {
   if (code == '401' || text.contains('验证码')) return '验证码不正确，请重新输入';
   if (text.isNotEmpty) return text;
   return '请输入图中的验证码';
-}
-
-String charBits(String password) {
-  var result = 0;
-  for (final code in password.codeUnits) {
-    if (code >= 48 && code <= 57) {
-      result |= 8;
-    } else if (code >= 97 && code <= 122) {
-      result |= 4;
-    } else if (code >= 65 && code <= 90) {
-      result |= 2;
-    } else {
-      result |= 1;
-    }
-  }
-  return '$result';
 }
 
 // 固定向量 server/test/vectors/kingo_login_v1.json 钉住它（contract_test.dart）。

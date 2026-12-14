@@ -6,7 +6,7 @@ import 'package:superxd/domain/school_profile.dart';
 enum EduCapability { password, captcha, profile, terms, schedule, bells, grades }
 
 // 前九项对应公开脚本契约；其余是内置适配保留现有行为所需的宿主分类。
-enum EduFailure { invalidCredentials, accountLocked, captchaRequired, captchaWrong, sessionExpired, rateLimited, pageChanged, notAvailable, unsupported, unavailable, failed, passwordWrongCount, smsRequired, accountState, loginFailed, upstreamHttp, networkTimeout, networkFailed, consentRequired }
+enum EduFailure { invalidCredentials, accountLocked, captchaRequired, captchaWrong, sessionExpired, rateLimited, pageChanged, notAvailable, unsupported, unavailable, failed, passwordWrongCount, smsRequired, accountState, loginFailed, upstreamHttp, networkTimeout, networkFailed, consentRequired, passwordChangeRequired, passwordPolicyInvalid }
 
 class EduAdapterException implements Exception {
   const EduAdapterException(this.failure, this.message, {this.cause});
@@ -36,9 +36,10 @@ class EduProfile {
 }
 
 class EduLogin {
-  const EduLogin({this.loginId, this.captcha, this.terms = const [], this.current});
+  const EduLogin({this.loginId, this.captcha, this.passwordChange, this.terms = const [], this.current});
   final String? loginId;
   final CaptchaView? captcha;
+  final PasswordChangeView? passwordChange;
   final List<EduTerm> terms;
   final EduTerm? current;
 }
@@ -104,4 +105,14 @@ abstract interface class EduAdapter {
 
 void requireEduCapability(EduAdapter adapter, EduCapability capability) {
   if (!adapter.capabilities.contains(capability)) throw const EduAdapterException(EduFailure.unsupported, '此教务适配不支持这项功能');
+}
+
+// 仅供支持教务改密的适配实现，不扩展公开脚本契约。
+abstract interface class EduPasswordAdapter {
+  PasswordPolicy get defaultPasswordPolicy;
+  Future<EduLogin> submitForcedPasswordChange(String newPassword);
+  Future<PasswordChangeView?> startPasswordChange({required String account, required String oldPassword, required String newPassword});
+  Future<PasswordChangeView?> submitPasswordChangeCaptcha(String code);
+  Future<CaptchaView> refreshPasswordChangeCaptcha();
+  void cancelPasswordChange();
 }

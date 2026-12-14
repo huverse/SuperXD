@@ -81,6 +81,21 @@ class _AccountPageState extends State<AccountPage> {
     }
   }
 
+  Future<void> _changePassword() async {
+    final gateway = widget.session.gateway;
+    final generation = gateway.generation;
+    final changed = await showCampusDialog<bool>(
+      context: context,
+      builder: (_) => ChangeEduPasswordDialog(gateway: gateway, generation: generation),
+    );
+    if (!mounted || generation != gateway.generation || changed != true) return;
+    showCampusToast(context, '教务密码已修改');
+    if (gateway.takeAccountNotice() case final notice?) {
+      await showCampusNotice(context, notice);
+      if (mounted) await _load();
+    }
+  }
+
   Future<void> _forget() async {
     final confirmed = await showCampusConfirm(context, title: '关闭记住账号？', message: '将删除此账号保存的自动登录凭据。课表和历史数据保持不变。', action: '关闭并清除', destructive: true);
     if (!mounted || !confirmed) return;
@@ -121,8 +136,8 @@ class _AccountPageState extends State<AccountPage> {
         if (retry == true) result = await check();
         if (!mounted) return;
       }
-      if (result.needsInput == 'captcha' && result.data?.captcha != null) {
-        final error = await showCampusDialog<String>(context: context, barrierDismissible: false, builder: (context) => LoginCaptchaDialog(gateway: gateway, captcha: result.data!.captcha!));
+      if (result.needsInput != null) {
+        final error = await handleLoginChallenge(context, gateway, result);
         if (!mounted) return;
         if (error != null) return await showCampusNotice(context, error);
       } else if (!result.ok) {
@@ -161,8 +176,8 @@ class _AccountPageState extends State<AccountPage> {
         if (retry == true) result = await change();
         if (!mounted) return;
       }
-      if (result.needsInput == 'captcha' && result.data?.captcha != null) {
-        final error = await showCampusDialog<String>(context: context, barrierDismissible: false, builder: (context) => LoginCaptchaDialog(gateway: gateway, captcha: result.data!.captcha!));
+      if (result.needsInput != null) {
+        final error = await handleLoginChallenge(context, gateway, result);
         if (mounted && error != null) await showCampusNotice(context, error);
       } else if (!result.ok) {
         await showCampusNotice(context, result.error?.message ?? '没能换成这个适配，请重试');
@@ -270,6 +285,12 @@ class _AccountPageState extends State<AccountPage> {
               ]),
               enabled: !_busy, onTap: switch (remembered) { null => null, true => _forget, false => _remember },
             ),
+            if (widget.session.gateway.canChangePassword)
+              ListTile(
+                contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.lock),
+                trailing: const CampusIcon(CampusIcons.next), title: const Text('修改教务密码'),
+                enabled: !_busy, onTap: _changePassword,
+              ),
             ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.switchAccount), trailing: const CampusIcon(CampusIcons.next), title: const Text('切换账号'), enabled: !_busy, onTap: () => context.push('/switch-account')),
             // 读到有旧数据才展开这一行，导入后收起（不在到达时突然把下面的内容顶下去）。
             AnimatedSize(

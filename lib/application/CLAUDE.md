@@ -8,7 +8,7 @@
 
 - edu_schools.dart：设备级学校注册表 EduSchools（人工决策在类上）：本机加载、稳定排序、搜索、逐字段校验、自填增删和最近选校（自填学校所属插件停用、不兼容、下架或已删除时仍列在暂不可用并允许删除，loginSchool 只选可用学校）；删除前经注入回调查询账号占用，变更排队且保存成功后才通知；withSchoolBinding 在同一锁内核对学校并执行登录落库，人工决策在方法上。
 
-- campus_sync.dart：显式同步的唯一编排入口 CampusSync。
+- campus_sync.dart：显式同步的唯一编排入口 CampusSync。遇到教务要求改密立即停止，手动提示重新登录，auto_sync.dart 记为暂停。
   - 先刷新学期列表，再按所选学年依次处理：先同步全部学期的课表，再逐学期同步作息和成绩；每个实例内按顺序逐项请求。
   - 同步流水线（[人工决策] 在 CampusSyncStep 上）：每类数据一个步骤（ScheduleSyncStep、BellsSyncStep、GradesSyncStep，各自只用对应的窄端口），登记在 campusSyncSteps，登记顺序即执行顺序、leading 的先做完全部学期；CampusSync 只管学期、待办、离开与该停就停，步骤返回这一项做没做完（没做完的留在未处理里）；加一类数据只加一个步骤。
   - 页面离开、会话失效或教务限流时，在下一检查点停止；报告带出已完成项、停下前已发生的失败与未处理项。

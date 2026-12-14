@@ -64,11 +64,21 @@ class EduAuth {
     return _run(() async { requireEduCapability(adapter, EduCapability.captcha); return GatewayResult(ok: true, source: 'edu', fetchedAt: _stamp(), data: await adapter.refreshCaptcha()); });
   }
 
-  Future<GatewayResult<LoginView>> _attempt(Future<EduLogin> Function() request) {
+  Future<GatewayResult<LoginView>> submitLoginPasswordChange(String newPassword) {
+    if (_busy) return Future.value(_fail(GatewayCode.loginBusy, '登录处理中，请稍候'));
+    if (adapter is! EduPasswordAdapter) return Future.value(_fail(GatewayCode.adapterUnsupported, '当前教务适配不支持修改密码'));
+    if (_account == null || _password == null) return Future.value(_fail(GatewayCode.loginFailed, '请重新登录'));
+    return _attempt(() => (adapter as EduPasswordAdapter).submitForcedPasswordChange(newPassword), keepOnPolicyError: true);
+  }
+
+  Future<GatewayResult<LoginView>> _attempt(Future<EduLogin> Function() request, {bool keepOnPolicyError = false}) {
     final epoch = _epoch;
     return _run(() async {
       final result = await request();
       if (epoch != _epoch) return _fail(GatewayCode.accountChanged, '登录操作已取消或被替换');
+      if (result.passwordChange != null) {
+        return GatewayResult(ok: true, needsInput: 'passwordChange', source: 'edu', fetchedAt: _stamp(), data: LoginView(passwordChange: result.passwordChange));
+      }
       if (result.captcha != null) {
         return GatewayResult(ok: true, needsInput: 'captcha', source: 'edu', fetchedAt: _stamp(), data: LoginView(captcha: result.captcha!));
       }
@@ -87,7 +97,7 @@ class EduAuth {
         savedAt: _stamp(),
       );
       return GatewayResult(ok: true, source: 'edu', fetchedAt: _session!.savedAt, data: LoginView(session: SessionView(loginId: loginId, name: '', className: '')));
-    });
+    }, keepOnPolicyError: keepOnPolicyError);
   }
 
   // 固定账号网关和账号切换门面共用同一份会话、学期落库规则。
@@ -101,7 +111,7 @@ class EduAuth {
     if (terms.isNotEmpty) await database.saveTerms(terms, currentXn: result.current?.storage.xn, currentXq: result.current?.storage.xq);
   }
 
-  Future<GatewayResult<T>> _run<T>(Future<GatewayResult<T>> Function() request) async {
+  Future<GatewayResult<T>> _run<T>(Future<GatewayResult<T>> Function() request, {bool keepOnPolicyError = false}) async {
     final epoch = _epoch;
     _busy = true;
     GatewayResult<T> result;
@@ -128,7 +138,7 @@ class EduAuth {
     }
     if (epoch != _epoch) return _fail(GatewayCode.accountChanged, '登录操作已取消或被替换');
     _busy = false;
-    if (!result.ok) cancel();
+    if (!result.ok && !(keepOnPolicyError && result.error?.code == GatewayCode.passwordPolicyInvalid)) cancel();
     return result;
   }
 

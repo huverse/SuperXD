@@ -670,7 +670,7 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
     _pendingReport = null;
     final again = await showCampusSyncReport(context, report);
     if (!mounted) return;
-    if (report.sessionExpired) {
+    if (report.needsLogin) {
       await widget.onSessionExpired?.call();
     } else if (again) {
       await _chooseSync();

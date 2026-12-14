@@ -48,10 +48,54 @@ class CaptchaView {
   final String imageBase64;
 }
 
+class PasswordPolicy {
+  const PasswordPolicy({
+    this.minLength = 6, this.maxLength = 20, this.minDigits = 0,
+    this.minLetters = 0, this.minSpecialChars = 0, this.forbidSameAsOld = true,
+    this.forbidSpaces = true, this.asciiSafeOnly = false,
+  });
+  static const casDefault = PasswordPolicy(minLength: 8, minDigits: 2, minLetters: 1, asciiSafeOnly: true);
+  static const kingoDefault = PasswordPolicy();
+  final int minLength, maxLength, minDigits, minLetters, minSpecialChars;
+  final bool forbidSameAsOld, forbidSpaces, asciiSafeOnly;
+  static final _safe = RegExp(r'''^[.~!@#$%^+*&\\/?|:{}()';="<>a-zA-Z0-9]+$''');
+
+  String get summary => [
+    '$minLength 至 $maxLength 位',
+    if (minDigits > 0) '至少 $minDigits 个数字',
+    if (minLetters > 0) '至少 $minLetters 个字母',
+    if (minSpecialChars > 0) '至少 $minSpecialChars 个特殊字符',
+    if (forbidSpaces) '不能含空格',
+    if (forbidSameAsOld) '不能与原密码相同',
+  ].join('，');
+
+  String? validate(String newPassword, {String? oldPassword, String? username}) {
+    if (newPassword.length < minLength || newPassword.length > maxLength) return '新密码应为 $minLength 至 $maxLength 位';
+    if (forbidSameAsOld && newPassword == oldPassword) return '新密码不能与原密码相同';
+    if (forbidSpaces && RegExp(r'\s').hasMatch(newPassword)) return '新密码不能包含空格';
+    if (asciiSafeOnly && !_safe.hasMatch(newPassword)) return '新密码含有不支持的字符';
+    final digits = RegExp('[0-9]').allMatches(newPassword).length;
+    final letters = RegExp('[a-zA-Z]').allMatches(newPassword).length;
+    if (digits < minDigits) return '新密码至少需要 $minDigits 个数字';
+    if (letters < minLetters) return '新密码至少需要 $minLetters 个字母';
+    if (newPassword.length - digits - letters < minSpecialChars) return '新密码至少需要 $minSpecialChars 个特殊字符';
+    return null;
+  }
+}
+
+class PasswordChangeView {
+  const PasswordChangeView({required this.forced, required this.prompt, required this.policy, this.captcha});
+  final bool forced;
+  final String prompt;
+  final PasswordPolicy policy;
+  final CaptchaView? captcha;
+}
+
 class LoginView {
-  const LoginView({this.session, this.captcha});
+  const LoginView({this.session, this.captcha, this.passwordChange});
   final SessionView? session;
   final CaptchaView? captcha;
+  final PasswordChangeView? passwordChange;
 }
 
 class ScheduleView {
