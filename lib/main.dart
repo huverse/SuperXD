@@ -120,10 +120,12 @@ void main() async {
   final glassInit = initializeCampusGlass();
   unawaited(warmPackageInfo());
   // 先登记前台、让正在后台自己跑的自动同步停下交还账号库（同一时刻只有一份引擎用账号库，人工决策见 app_background_sync.dart 文件头 11-19 那条）。
-  final foregroundClaim = claimAccountStore();
+  var foregroundClaim = claimAccountStore();
   // Android 上可与阶段 A 并行取库路径与开账号库；iOS 需等 support 目录后先把数据库目录迁到应用支持目录再开库。
   final Future<String>? androidDatabasesPath = Platform.isIOS ? null : getDatabasesPath();
   final Future<AccountStore>? androidStoreOpen = Platform.isIOS ? null : foregroundClaim.then((_) => AccountStore.open(reclaim: true));
+  // 鸿蒙锁冲突可能早于阶段 B 返回。先接住错误，阶段 B 仍等原 Future 并显示重试。
+  if (campusIsOhos) androidStoreOpen?.ignore();
   ensureCampusClock();
   configureCampusIcons();
   registerCampusLicenses();
@@ -160,6 +162,9 @@ void main() async {
 
   Future<Widget> runPhaseB() => runBootstrapAttempt((scope) async {
     final attempt = attemptCount++;
+    if (campusIsOhos && attempt > 0) {
+      foregroundClaim = foregroundClaim.onError((_, _) => claimAccountStore());
+    }
     // 阶段 B（后台全并行引导 + 失败清理作用域）：在开屏画作已上屏的同时，并行打开日志、账号库、安全存储会话、显示与教务配置，零串行瀑布；
     // 主要可失败的异步加载都在挂载全局监听（campusLog、watchDeveloperMode、AppHooks、通知订阅）之前完成，
     // 已知初始化失败路径由 BootstrapScope 按依赖逆序清理本轮已获取的资源与监听（共享单实例 SQLite 连接由进程级所有权接管，不盲关），

@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2] / 'build/ohos/sandbox'
 CASES = {
     'legacy': ['seedUpstream'],
     'upgrade': ['migrateAfterInstall'],
-    'suite': ['stateOwner', 'legacyImport', 'isolatedConcurrentWrites', 'lostKeyAndScopedReset',
+    'suite': ['backgroundHandoff', 'stateOwner', 'legacyImport', 'isolatedConcurrentWrites', 'lostKeyAndScopedReset',
               'backupAndRestoreBoundaries'],
 }
 

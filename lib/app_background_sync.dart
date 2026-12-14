@@ -64,12 +64,14 @@ void Function()? _cancelRequests;
 // 叫停后等这一轮自己停在检查点、关好账号库的时间；等不到（教务请求还在路上，最长 25 秒）就收回连接再交还引擎。
 const _stopGrace = Duration(seconds: 3);
 
-Future<void> _executeBackgroundSync({DateTime? deadline}) async {
+Future<void> _executeBackgroundSync({DateTime? deadline, Future<void> Function(DateTime)? ohosRun}) async {
   campusLog = debugPrint;
-  _stopped = false;
+  if (ohosRun == null) _stopped = false;
   final until = deadline ?? DateTime.now().add(_budget);
   try {
-    if (!await forwardAutoSync(until)) await (_headless = _runHeadless(until));
+    if (ohosRun != null || !await forwardAutoSync(until)) {
+      await (_headless = (ohosRun ?? _runHeadless)(until));
+    }
   } catch (error, stack) {
     // 叫停后收回了连接，这一轮再碰库报的「已关闭」是正常停下，不进错误记录。
     if (_stopped) {
@@ -88,7 +90,17 @@ Future<void> _stopRunningBackgroundTask(String reason) async {
   campusLog('[AutoSync] action=background stopped=$reason');
   final headless = _headless;
   if (headless == null) return;
-  await stopHeadless(headless, _release ?? () async {});
+  if (_ohosRunning) {
+    // 开库途中收到 stop 时还没有 release。等到宽限期末再取句柄，不能把空操作当作关库成功。
+    await stopHeadless(headless, () async {
+      final release = _release;
+      if (release == null) return;
+      await release();
+      _ohosReleased = true;
+    });
+  } else {
+    await stopHeadless(headless, _release ?? () async {});
+  }
 }
 
 @pragma('vm:entry-point')
@@ -105,24 +117,50 @@ void autoSyncDispatcher() {
 }
 
 // HarmonyOS WorkSchedulerExtensionAbility（SuperXdSyncWorkAbility）在应用关闭时拉起的无界面 Dart 入口：
-// 走与 Android/iOS 完全相同的并发防冲突与教务同步流程，完成后主动通知原生侧刷新桌面卡片并安全销毁引擎。
+// 先由原生确认所有权，再复用教务同步流程，完成后通知原生侧刷新桌面卡片并销毁引擎。
+var _ohosRunning = false;
+var _ohosReleased = false;
+
 @pragma('vm:entry-point')
 Future<void> ohosAutoSyncEntrypoint() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await runOhosHeadless(_runHeadless);
+}
+
+// 只允许本轮接收 stop。处理器装好之前的停止由原生暂存，ready 回包前的停止也不能被重置。
+@visibleForTesting
+Future<void> runOhosHeadless(Future<void> Function(DateTime) run) async {
+  if (_ohosRunning) return;
+  _ohosRunning = true;
+  _ohosReleased = false;
+  _stopped = false;
+  Future<void>? stopping;
+  final deadline = DateTime.now().add(_budget);
+  Future<void> stop(String reason) => stopping ??= _stopRunningBackgroundTask(reason);
+  final timer = Timer(_budget, () => unawaited(stop('timeout')));
   _ohosBgSyncChannel.setMethodCallHandler((call) async {
-    if (call.method == 'stop') {
-      await _stopRunningBackgroundTask('work_stopped');
-      return true;
-    }
-    return null;
+    if (call.method != 'stop') return null;
+    await stop('work_stopped');
+    return _headless == null || _ohosReleased;
   });
   try {
-    await _executeBackgroundSync();
+    final allowed = await _ohosBgSyncChannel.invokeMethod<bool>('ready');
+    if (allowed != true || _stopped) {
+      _stopped = true;
+      return;
+    }
+    // 鸿蒙已由原生决定转交还是自己跑。前台中途出现时让出库，不再经端口启动另一轮。
+    await _executeBackgroundSync(deadline: deadline, ohosRun: run);
   } finally {
+    timer.cancel();
     _ohosBgSyncChannel.setMethodCallHandler(null);
     try {
+      await stopping;
       await _ohosBgSyncChannel.invokeMethod<void>('complete', {'stopped': _stopped});
     } catch (_) {
+    } finally {
+      _ohosRunning = false;
+      _stopped = false;
     }
   }
 }
@@ -193,10 +231,15 @@ Future<void> _runHeadless(DateTime deadline) async {
     await headlessAutoSync(deadline, support: support, claim: claim, openGateway: () async {
       final store = await AccountStore.open();
       _release = store.release;
-      final developer = await DeveloperSettings.open(File(path.join(deviceOnly.path, 'developer.json')));
-      campusDiagnostics = developer.enabled;
-      final schools = await openEduSchools(support, store, developer: developer, headless: true);
-      return AccountGateway(store: store, credentials: SecureCredentialStore(), adaptersFactory: () => eduAdaptersOf(schools, deadline: deadline), schoolBindingGuard: schools.withSchoolBinding);
+      try {
+        final developer = await DeveloperSettings.open(File(path.join(deviceOnly.path, 'developer.json')));
+        campusDiagnostics = developer.enabled;
+        final schools = await openEduSchools(support, store, developer: developer, headless: true);
+        return AccountGateway(store: store, credentials: SecureCredentialStore(), adaptersFactory: () => eduAdaptersOf(schools, deadline: deadline), schoolBindingGuard: schools.withSchoolBinding);
+      } catch (_) {
+        await store.release();
+        rethrow;
+      }
     });
   } finally {
     claim.close();
@@ -223,6 +266,7 @@ Future<void> headlessAutoSync(DateTime deadline, {required Directory support, re
   }
   _cancelRequests = gateway.cancelActiveRequests;
   try {
+    if (_stopped || (claim?.released ?? false) || !deadline.isAfter(DateTime.now())) return;
     if (!(await gateway.restoreLocalSession()).ok) {
       campusLog('[AutoSync] action=background skipped=no_session');
       return;
@@ -294,8 +338,31 @@ class HeadlessClaim {
 // 回话了（或等不到：那份引擎已经没了、登记还在，撤掉这条登记）才返回。
 Future<ForegroundSync> claimAccountStore({Duration releaseWait = _releaseWait}) async {
   final foreground = ForegroundSync._();
+  try {
+    await Future.wait([
+      _claimByPort(releaseWait),
+      if (campusIsOhos) _claimByChannel(releaseWait),
+    ]);
+    return foreground;
+  } catch (_) {
+    foreground._dispose();
+    rethrow;
+  }
+}
+
+Future<void> _claimByChannel(Duration releaseWait) async {
+  try {
+    final acquired = await _ohosBgSyncChannel.invokeMethod<bool>('claimHeadless').timeout(releaseWait);
+    if (acquired != true) throw StateError('后台账号库尚未交还');
+  } on MissingPluginException {
+    // 无原生插件的单元测试仍走端口交接。真实锁冲突或超时交给启动页重试。
+    if (debugCampusOsOverride != CampusOs.ohos) rethrow;
+  }
+}
+
+Future<void> _claimByPort(Duration releaseWait) async {
   final headless = IsolateNameServer.lookupPortByName(_headlessName);
-  if (headless == null) return foreground;
+  if (headless == null) return;
   final reply = ReceivePort();
   try {
     headless.send(reply.sendPort);
@@ -305,7 +372,6 @@ Future<ForegroundSync> claimAccountStore({Duration releaseWait = _releaseWait}) 
   } finally {
     reply.close();
   }
-  return foreground;
 }
 
 // 前台的登记：后台任务来了交给前台跑（到后台任务的时限为止），先回一声收到、跑完再回一声；同意协议与政策、自动同步接上之前回「这次不跑」。
@@ -344,7 +410,10 @@ class ForegroundSync {
     }
     final gateway = autoSync.gateway;
     final generation = gateway is AccountGateway ? gateway.generation : null;
+    var cancelled = false;
     void cancelInFlight() {
+      if (cancelled) return;
+      cancelled = true;
       if (gateway is AccountGateway && gateway.generation == generation) gateway.cancelActiveRequests();
     }
     if (ohosRunId != null) {
@@ -356,6 +425,7 @@ class ForegroundSync {
     // 转交前台也遵守后台墙钟与系统 onWorkStop 取消信号：内置青果 HTTP 与脚本在途请求均立即中断。
     final stop = Timer(remaining.isNegative ? Duration.zero : remaining, cancelInFlight);
     bool keepGoing() {
+      if (cancelled) return false;
       if (ohosRunId != null && (_activeOhosCancelled || _activeOhosRunId != ohosRunId)) return false;
       return DateTime.now().isBefore(until);
     }
@@ -408,7 +478,12 @@ class ForegroundSync {
   }
 
   @visibleForTesting
-  void disposeForTest() {
+  void disposeForTest() => _dispose();
+
+  void _dispose() {
+    if (campusIsOhos && IsolateNameServer.lookupPortByName(_portName) == _port.sendPort) {
+      _ohosBgSyncChannel.setMethodCallHandler(null);
+    }
     _activeOhosRunId = null;
     _activeOhosCancelled = false;
     _activeCancelRequests = null;
