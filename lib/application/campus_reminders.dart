@@ -15,6 +15,7 @@ class ReminderStatus {
     required this.setting,
     required this.capability,
     this.scheduled = 0,
+    this.quotaLimited = false,
     this.lastDate,
     this.gap,
   });
@@ -22,6 +23,7 @@ class ReminderStatus {
   final ReminderSetting setting;
   final ReminderCapability capability;
   final int scheduled;
+  final bool quotaLimited;
   final String? lastDate;
   final OccurrenceGap? gap;
 }
@@ -66,7 +68,12 @@ class CampusReminders {
     );
     final live = setting.live && capability.live;
     final planned = planReminders(occurrences.items, leadMinutes: setting.leadMinutes, now: now, live: live, limit: capability.limit);
-    await _apply(planned, capability, live: live);
+    try {
+      await _apply(planned, capability, live: live);
+    } on ReminderQuotaExceeded catch (error) {
+      // 不能从条数推断哪些课排上了，保留用户设置和实际条数，不给出截止日期。
+      return ReminderStatus(term: term, setting: setting, capability: capability, scheduled: error.scheduled, quotaLimited: true);
+    }
     return ReminderStatus(
       term: term,
       setting: setting,

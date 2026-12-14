@@ -32,6 +32,12 @@ List<PlannedReminder> planReminders(List<CourseOccurrence> occurrences, {require
   return planned;
 }
 
+// 代理提醒达到系统限额时，已成功发布的部分仍然有效，下次对账重新核对。
+class ReminderQuotaExceeded implements Exception {
+  const ReminderQuotaExceeded(this.scheduled);
+  final int scheduled;
+}
+
 class ReminderCapability {
   const ReminderCapability({required this.notifications, required this.exact, this.live = false, this.liveAllowed = false, this.liveUnentitled = false, this.limit = reminderLimit});
   // 系统是否允许本应用发通知。

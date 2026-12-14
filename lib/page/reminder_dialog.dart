@@ -88,7 +88,9 @@ class _ReminderDialogState extends State<_ReminderDialog> {
       content: SizedBox(
         width: 400,
         child: status == null
-            ? const CampusLoading(label: '读取中', inline: true)
+            ? _error == null
+                ? const CampusLoading(label: '读取中', inline: true)
+                : Text(_error!, style: TextStyle(color: palette.danger, fontSize: 14))
             : term == null
             ? Text('还没有学期，同步课表后再设置。', style: note)
             : Column(
@@ -115,7 +117,7 @@ class _ReminderDialogState extends State<_ReminderDialog> {
                         ),
                     ]),
                     // 系统有实时更新（Android 16 起）才给开关；OPPO 上显示为流体云。iOS 是锁屏与灵动岛的实时活动，打开应用时才出现、课前通知照发。
-                    if (status.capability.liveUnentitled) ...[
+                    if (status.capability.liveUnentitled && !status.quotaLimited && status.capability.notifications) ...[
                       const SizedBox(height: 8),
                       Text('当前版本未开通实况窗，课前使用普通通知。', style: note),
                     ],
@@ -153,6 +155,9 @@ class _ReminderDialogState extends State<_ReminderDialog> {
           label: const Text('开启通知'),
         ),
       ];
+    }
+    if (status.quotaLimited) {
+      return [Text(status.scheduled == 0 ? '系统提醒额度不足，本次未安排提醒。' : '系统提醒额度不足，本次只安排了${status.scheduled}次。', style: note)];
     }
     return switch (status.gap) {
       OccurrenceGap.termStart => [Text('还没设置开学日，设置后才能安排提醒。', style: note)],

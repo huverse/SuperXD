@@ -135,7 +135,13 @@ class NotificationReminders implements CourseReminderPort {
     if (campusIsOhos) {
       final encoded = buildOhosReminderItems(reminders);
       final signature = buildOhosReminderSignature(encoded);
-      await _ohosReminder.invokeMethod<void>('replace', {'items': encoded, 'signature': signature});
+      try {
+        await _ohosReminder.invokeMethod<void>('replace', {'items': encoded, 'signature': signature});
+      } on PlatformException catch (error) {
+        final count = error.details;
+        if (error.code != 'REMINDER_LIMIT' || count is! int || count < 0 || count > encoded.length) rethrow;
+        throw ReminderQuotaExceeded(count);
+      }
       try {
         await _live.invokeMethod<void>('replace', {
           'items': jsonEncode([
