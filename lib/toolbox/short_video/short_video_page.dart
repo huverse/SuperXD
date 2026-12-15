@@ -2,10 +2,10 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
 import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_paste_button.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -600,25 +600,9 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
                                   spacing: 8,
                                   runSpacing: 8,
                                   children: [
-                                    OutlinedButton.icon(
-                                      onPressed: locked
-                                          ? null
-                                          : () async {
-                                              try {
-                                                final value = await Clipboard.getData(
-                                                  Clipboard.kTextPlain,
-                                                );
-                                                if (mounted && value?.text != null) {
-                                                  _replace(value!.text!);
-                                                }
-                                              } catch (error, stack) {
-                                                campusLog(
-                                                  '[ShortVideo] action=paste errorType=${error.runtimeType}\n$stack',
-                                                );
-                                              }
-                                            },
-                                      icon: const CampusIcon(CampusIcons.paste),
-                                      label: const Text('粘贴'),
+                                    CampusPasteButton(
+                                      enabled: !locked,
+                                      onPasted: _replace,
                                     ),
                                     if (inputValue.text.isNotEmpty)
                                       TextButton.icon(

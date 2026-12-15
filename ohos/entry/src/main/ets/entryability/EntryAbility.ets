@@ -26,6 +26,7 @@ import { SuperXdSharePlugin } from '../plugins/SuperXdSharePlugin';
 import { SuperXdShortcutsPlugin } from '../plugins/SuperXdShortcutsPlugin';
 import { SuperXdSmartReachPlugin } from '../plugins/SuperXdSmartReachPlugin';
 import { SuperXdTabBarPlugin } from '../plugins/SuperXdTabBarPlugin';
+import { SuperXdPasteButtonPlugin } from '../plugins/SuperXdPasteButtonPlugin';
 import { SuperXdToolboxFilesPlugin } from '../plugins/SuperXdToolboxFilesPlugin';
 import { SuperXdWidgetPlugin } from '../plugins/SuperXdWidgetPlugin';
 import { SuperXdZhuliBlePlugin } from '../plugins/SuperXdZhuliBlePlugin';
@@ -72,6 +73,7 @@ export default class EntryAbility extends FlutterAbility {
       plugins.add(new SuperXdBackupPlugin());
       plugins.add(new SuperXdSmartReachPlugin());
       plugins.add(new SuperXdTabBarPlugin(flutterEngine));
+      plugins.add(new SuperXdPasteButtonPlugin());
       plugins.add(new SuperXdScanKitPlugin());
       plugins.add(new SuperXdSharePlugin());
       plugins.add(new SuperXdRequestsPlugin());

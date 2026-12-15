@@ -470,5 +470,13 @@ void main() {
     final tabPluginSource = File('ohos/entry/src/main/ets/plugins/SuperXdTabBarPlugin.ets').readAsStringSync();
     expect(tabPluginSource, contains('LTPODispatchHighFrameRate'));
     expect(tabPluginSource, contains("call.argument('opacity')"));
+
+    // 原生鸿蒙免受限 ACL 粘贴安全控件契约检查：Index 挂载 PasteButton、EntryAbility 注册插件、module.json5 绝不声明 READ_PASTEBOARD。
+    expect(indexSource, contains('PasteButton('));
+    expect(indexSource, contains('SuperXdPasteButtonCoordinator'));
+    final entryAbilitySource = File('ohos/entry/src/main/ets/entryability/EntryAbility.ets').readAsStringSync();
+    expect(entryAbilitySource, contains('new SuperXdPasteButtonPlugin()'));
+    final moduleJson = File('ohos/entry/src/main/module.json5').readAsStringSync();
+    expect(moduleJson, isNot(contains('ohos.permission.READ_PASTEBOARD')));
   });
 }
