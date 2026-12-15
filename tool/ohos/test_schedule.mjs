@@ -36,8 +36,8 @@ test('重复打开应用不推迟相同排程，更新失败向 Dart 返回错�
   await assert.rejects(invoke(plugin,'schedule',{intervalMinutes:60}),/SCHEDULE/);
 });
 
-function reminders() {
-  const {store,values}=prefs();
+function reminders(api = {}) {
+  const {store,values,preferences}=prefs();
   const active=new Set();
   let seq=0;
   const service={ReminderType:{REMINDER_TYPE_CALENDAR:1},
@@ -46,15 +46,83 @@ function reminders() {
     async cancelReminder(id){active.delete(id);}
   };
   const notificationManager={SlotType:{SOCIAL_COMMUNICATION:1},async isNotificationEnabled(){return true;}};
-  const Plugin=load('plugins/SuperXdReminderPlugin','SuperXdReminderPlugin',{reminderAgentManager:service,notificationManager});
+  const Plugin=load('plugins/SuperXdReminderPlugin','SuperXdReminderPlugin',{
+    reminderAgentManager:service,notificationManager,preferences,...api,
+  });
   const plugin=new Plugin();
   plugin.store=store;
   function replace(signature,count=1){
     const items=Array.from({length:count},(_,i)=>new Map([['fireAtMs',Date.now()+3600000+i*60000],['title','fixture'],['body','fixture']]));
     return invoke(plugin,'replace',{items,signature});
   }
-  return {active,service,replace,values,notificationManager};
+  return {active,service,replace,values,notificationManager,plugin};
 }
+
+for (const name of ['org.example.selfsigned', '']) {
+  const expected = name || 'com.superxd.superxd';
+  const ctx = {applicationInfo: {name}, getApplicationContext: () => ctx};
+  const binding = {getApplicationContext: () => ctx, getBinaryMessenger: () => ({})};
+  const MethodChannel = class { setMethodCallHandler() {} };
+  const wantAgent = {
+    OperationType: {START_ABILITY: 1}, WantAgentFlags: {UPDATE_PRESENT_FLAG: 1},
+    async getWantAgent(info) { return info.wants[0]; },
+  };
+
+  test(`卡片预览和后台同步使用安装包名 ${expected}`, async () => {
+    const card = cards();
+    card.ctx.applicationInfo = ctx.applicationInfo;
+    let preview, work;
+    card.formProvider.openFormManager = want => { preview = want; };
+    assert.equal(await invoke(card.plugin, 'openFormManager'), true);
+    assert.equal(preview.bundleName, expected);
+
+    const workScheduler = {
+      NetworkType: {NETWORK_TYPE_ANY: 0}, async obtainAllWorks() { return []; },
+      startWork(info) { work = info; },
+    };
+    const Sync = load('plugins/SuperXdBackgroundSyncPlugin', 'SuperXdBackgroundSyncPlugin', {workScheduler, MethodChannel});
+    const plugin = new Sync();
+    plugin.onAttachedToEngine(binding);
+    await invoke(plugin, 'schedule');
+    assert.equal(work.bundleName, expected);
+  });
+
+  test(`没有前台页面时课前提醒和同步通知使用安装包名 ${expected}`, async () => {
+    const f = reminders({MethodChannel, wantAgent});
+    f.plugin.onAttachedToEngine(binding);
+    let reminder, notice;
+    f.service.publishReminder = async req => { reminder = req; return 1; };
+    await f.replace('plan');
+    assert.equal(reminder.wantAgent.pkgName, expected);
+    f.notificationManager.ContentType = {NOTIFICATION_CONTENT_BASIC_TEXT: 1};
+    f.notificationManager.publish = async req => { notice = req; };
+    assert.equal(await invoke(f.plugin, 'showSyncNotice', {title: '同步', body: '完成'}), true);
+    assert.equal(notice.wantAgent.bundleName, expected);
+  });
+
+  test(`实况窗设置、后台唤醒和点击跳转使用安装包名 ${expected}`, async () => {
+    let settings, stopped, started;
+    const ability = {...ctx, async startAbility(want) { settings = want; }};
+    const Live = load('plugins/SuperXdLiveViewPlugin', 'SuperXdLiveViewPlugin', {
+      SuperXdHostState: {getInstance: () => ({getAbilityContext: () => ability})},
+      workScheduler: {
+        NetworkType: {NETWORK_TYPE_ANY: 0},
+        stopWork(info) { stopped = info; }, startWork(info) { started = info; },
+      },
+      wantAgent,
+    });
+    await invoke(new Live(), 'openSettings');
+    assert.equal(settings.bundleName, 'com.huawei.hmos.settings');
+    assert.equal(settings.parameters.pushParams, expected);
+    await Live.reconcileWithContext(ctx);
+    assert.equal(stopped.bundleName, expected);
+    // 当前未申请实况窗权益，单独验证排程和点击参数。
+    Live.syncBackgroundWakeup(ctx, Date.now() + 60000);
+    assert.equal(started.bundleName, expected);
+    assert.equal((await Live.buildClickAction(ctx)).bundleName, expected);
+  });
+}
+
 test('同一计划对账系统撤销，保留其他提醒，滚动限制 28 条',async()=>{
   const f=reminders();
   f.active.add(101);
@@ -147,7 +215,7 @@ function cards() {
   const sent = [];
   const formProvider = {async updateForm(id, binding) { sent.push({id, binding}); }};
   const Widget = load('plugins/SuperXdWidgetPlugin', 'SuperXdWidgetPlugin', {
-    CourseWidgetStore, formProvider, formBindingData:{createFormBindingData: data => data},
+    CourseWidgetStore, formProvider, deviceInfo: {sdkApiVersion: 26}, formBindingData:{createFormBindingData: data => data},
   });
   const plugin = new Widget();
   plugin.appContext = ctx;

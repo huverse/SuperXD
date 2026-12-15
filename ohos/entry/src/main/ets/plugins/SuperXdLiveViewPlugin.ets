@@ -186,7 +186,7 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
       abilityName: 'com.huawei.hmos.settings.MainAbility',
       uri: 'application_info_entry',
       parameters: {
-        pushParams: 'com.superxd.superxd',
+        pushParams: context.applicationInfo?.name || 'com.superxd.superxd',
       },
     }).then(() => {
       result.success(null);
@@ -257,10 +257,10 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
     });
   }
 
-  private static syncBackgroundWakeup(nextBoundaryMs: number | null): void {
+  private static syncBackgroundWakeup(ctx: common.Context, nextBoundaryMs: number | null): void {
     const baseInfo: workScheduler.WorkInfo = {
       workId: LIVE_VIEW_WORK_ID,
-      bundleName: 'com.superxd.superxd',
+      bundleName: ctx.applicationInfo?.name || 'com.superxd.superxd',
       abilityName: 'SuperXdSyncWorkAbility',
       networkType: workScheduler.NetworkType.NETWORK_TYPE_ANY,
       isRepeat: false,
@@ -276,7 +276,7 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
     const delayMs = Math.max(MIN_WORK_EARLIEST_MS, nextBoundaryMs - Date.now() + TRANSITION_CUSHION_MS);
     const workInfo: workScheduler.WorkInfo = {
       workId: LIVE_VIEW_WORK_ID,
-      bundleName: 'com.superxd.superxd',
+      bundleName: baseInfo.bundleName,
       abilityName: 'SuperXdSyncWorkAbility',
       networkType: workScheduler.NetworkType.NETWORK_TYPE_ANY,
       earliestStartTime: delayMs,
@@ -374,7 +374,7 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
 
   private static async performReconcile(ctx: common.Context): Promise<ReconcileOutcome> {
     if (!COURSE_LIVE_ENTITLED || !canIUse('SystemCapability.LiveView.LiveViewService')) {
-      SuperXdLiveViewPlugin.syncBackgroundWakeup(null);
+      SuperXdLiveViewPlugin.syncBackgroundWakeup(ctx, null);
       return { nextBoundaryMs: null };
     }
     let enabled = false;
@@ -386,7 +386,7 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
     const store = SuperXdLiveViewPlugin.openStore(ctx);
     if (!enabled) {
       SuperXdLiveViewPlugin.saveActiveState(store, null, '');
-      SuperXdLiveViewPlugin.syncBackgroundWakeup(null);
+      SuperXdLiveViewPlugin.syncBackgroundWakeup(ctx, null);
       return { nextBoundaryMs: null };
     }
 
@@ -418,7 +418,7 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
         await SuperXdLiveViewPlugin.stopActive(store);
       }
       const nextBoundary = nextUpcoming !== null ? nextUpcoming.fireAt : null;
-      SuperXdLiveViewPlugin.syncBackgroundWakeup(nextBoundary);
+      SuperXdLiveViewPlugin.syncBackgroundWakeup(ctx, nextBoundary);
       return { nextBoundaryMs: nextBoundary };
     }
 
@@ -426,7 +426,7 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
     const phase = inClass ? 'during' : 'before';
     const boundaryMs = inClass ? current.end : current.start;
     const remainingMs = Math.max(1000, boundaryMs - now);
-    const clickAction = await SuperXdLiveViewPlugin.buildClickAction();
+    const clickAction = await SuperXdLiveViewPlugin.buildClickAction(ctx);
     const liveView = SuperXdLiveViewPlugin.buildLiveViewPayload(
       current,
       inClass,
@@ -480,7 +480,7 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
         }
       }
       SuperXdLiveViewPlugin.saveActiveState(store, current.key, phase);
-      SuperXdLiveViewPlugin.syncBackgroundWakeup(boundaryMs);
+      SuperXdLiveViewPlugin.syncBackgroundWakeup(ctx, boundaryMs);
       return { nextBoundaryMs: boundaryMs };
     } catch (err) {
       const e = err as BusinessError;
@@ -495,13 +495,13 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
       ) {
         SuperXdLiveViewPlugin.saveActiveState(store, null, '');
         if (code === ERR_LIVE_VIEW_DISABLED || code === ERR_LIVE_VIEW_NO_RIGHT) {
-          SuperXdLiveViewPlugin.syncBackgroundWakeup(null);
+          SuperXdLiveViewPlugin.syncBackgroundWakeup(ctx, null);
           return { nextBoundaryMs: null };
         }
       }
       // Preserve existing activeKey on transient failures (e.g. rate limit / IPC)
       // and keep next boundary armed for retry.
-      SuperXdLiveViewPlugin.syncBackgroundWakeup(boundaryMs);
+      SuperXdLiveViewPlugin.syncBackgroundWakeup(ctx, boundaryMs);
       return { nextBoundaryMs: boundaryMs };
     }
   }
@@ -550,12 +550,12 @@ export class SuperXdLiveViewPlugin implements FlutterPlugin, MethodCallHandler {
     }
   }
 
-  private static async buildClickAction(): Promise<WantAgent | null> {
+  private static async buildClickAction(ctx: common.Context): Promise<WantAgent | null> {
     try {
       return await wantAgent.getWantAgent({
         wants: [
           {
-            bundleName: 'com.superxd.superxd',
+            bundleName: ctx.applicationInfo?.name || 'com.superxd.superxd',
             abilityName: 'EntryAbility',
             parameters: {
               route: '/today',

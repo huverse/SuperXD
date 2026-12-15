@@ -119,7 +119,7 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
     }
     try {
       const want: Want = {
-        bundleName: 'com.superxd.superxd',
+        bundleName: this.appContext?.applicationInfo?.name || 'com.superxd.superxd',
         abilityName: 'SuperXdFormAbility',
         parameters: {
           'ohos.extra.param.key.form_dimension': 2,

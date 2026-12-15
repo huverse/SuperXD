@@ -2,7 +2,7 @@ import { nativeErrorCode } from './NativeError';
 import { abilityAccessCtrl, common, Permissions, Want, wantConstant } from '@kit.AbilityKit';
 import { calendarManager } from '@kit.CalendarKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { fileUri } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { systemShare } from '@kit.ShareKit';
@@ -91,9 +91,9 @@ function courseEvents(call: MethodCall, prefix: string): calendarManager.Event[]
       description: description,
       startTime: start,
       endTime: end,
-      reminderTime: minutes > 0 ? [minutes] : [],
       identifier: prefix + start + ':' + index,
     };
+    if (minutes > 0) event.reminderTime = [minutes];
     if (place.trim().length > 0) event.location = { location: place };
     return event;
   });
@@ -116,8 +116,11 @@ async function replaceTerm(call: MethodCall): Promise<Map<string, Object>> {
   const calendar = await scheduleCalendar(context, sync);
   const ids: number[] = [];
   if (calendar) {
-    // 调课可能跨出本次日期范围。只查专属账户，API 20 前须显式索取 identifier。
-    const previous = await calendar.getEvents(undefined, ['id', 'identifier']);
+    // 传参时 NAPI 要求首参是 EventFilter。API 20 起无参查询已返回 identifier。
+    const previous = deviceInfo.sdkApiVersion >= 20
+      ? await calendar.getEvents()
+      : await calendar.getEvents(calendarManager.EventFilter.filterByTime(1000000000000, 4102444800000),
+        ['id', 'identifier']);
     for (const event of previous) {
       if (!event.identifier?.startsWith(prefix)) continue;
       if (event.id === undefined || !Number.isSafeInteger(event.id) || event.id <= 0) {
@@ -168,10 +171,12 @@ export class SuperXdCalendarExportPlugin implements FlutterPlugin, MethodCallHan
         try {
           result.success(await replaceTerm(call));
         } catch (error) {
+          const code = nativeErrorCode(error);
+          hilog.warn(0x0000, TAG, 'replaceTerm failed code=%{public}d', code);
           const reply = new Map<string, Object>();
           reply.set('ok', false);
           reply.set('reason', 'calendar_error');
-          reply.set('code', nativeErrorCode(error));
+          reply.set('code', code);
           result.success(reply);
         }
       });
