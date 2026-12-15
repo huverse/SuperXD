@@ -6,7 +6,9 @@ import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/limited_splash.dart';
 import 'package:superxd/domain/painting.dart';
+import 'package:superxd/page/dynamic_splash.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_material.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -14,6 +16,7 @@ import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/glass_panel.dart';
@@ -93,11 +96,17 @@ class _PaintingsPageState extends State<PaintingsPage> {
     await popped;
   }
 
+  Future<void> _replayLimited(LimitedSplash splash) async {
+    await Navigator.of(context).push(DynamicSplashReplayRoute(splash: splash));
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final secondary = TextStyle(fontSize: 14, color: palette.onSurfaceVariant);
     final current = widget.gallery.current?.id;
+    final now = debugLimitedSplashNowOverride ?? DateTime.now();
+    final limited = activeLimitedSplash(now);
     return Scaffold(
       appBar: AppBar(
         leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
@@ -117,6 +126,84 @@ class _PaintingsPageState extends State<PaintingsPage> {
         builder: (context, _) => ListView(
           padding: campusScrollPadding(context, const EdgeInsets.all(16)),
           children: [
+            if (limited != null)
+              CampusSurface(
+                margin: const EdgeInsets.only(bottom: CampusGap.large),
+                padding: EdgeInsets.zero,
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Semantics(
+                    button: true,
+                    label: '重温限时开屏《${limited.title}》',
+                    child: GestureDetector(
+                      onTap: () => _replayLimited(limited),
+                      child: AspectRatio(
+                        aspectRatio: limited.aspect,
+                        child: Stack(fit: StackFit.expand, children: [
+                          LayoutBuilder(
+                            builder: (context, constraints) => Image.asset(
+                              limited.posterAsset,
+                              fit: BoxFit.cover,
+                              cacheWidth: math.min(limited.width, (constraints.maxWidth * MediaQuery.devicePixelRatioOf(context)).round()),
+                              filterQuality: FilterQuality.medium,
+                              excludeFromSemantics: true,
+                            ),
+                          ),
+                          Positioned(
+                            top: CampusGap.medium,
+                            left: CampusGap.medium,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF141A22).withValues(alpha: .68),
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(color: Colors.white.withValues(alpha: .22)),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.small),
+                                child: Text(
+                                  '限时 7 天 · 剩余 ${limited.remainingDaysAt(now)} 天',
+                                  maxLines: 1,
+                                  style: const TextStyle(color: Colors.white, fontSize: CampusFontSize.secondary, fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Center(
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF141A22).withValues(alpha: .54),
+                                shape: BoxShape.circle,
+                                border: Border.all(color: Colors.white.withValues(alpha: .36)),
+                              ),
+                              child: const Padding(
+                                padding: EdgeInsets.all(CampusGap.medium),
+                                child: CampusIcon(CampusIcons.resume, color: Colors.white),
+                              ),
+                            ),
+                          ),
+                        ]),
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.medium, CampusGap.medium, CampusGap.medium),
+                    child: Row(children: [
+                      Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text('《${limited.title}》', style: TextStyle(fontSize: CampusFontSize.body, fontWeight: FontWeight.w600, color: palette.onSurface)),
+                        const SizedBox(height: CampusGap.hairline),
+                        DotSeparatedText(
+                          [limited.note, if (current == null) '这次开屏', '剩余 ${limited.remainingDaysAt(now)} 天'].join(' · '),
+                          style: secondary,
+                        ),
+                      ])),
+                      OutlinedButton.icon(
+                        onPressed: () => _replayLimited(limited),
+                        icon: const CampusIcon(CampusIcons.resume),
+                        label: const Text('重温'),
+                      ),
+                    ]),
+                  ),
+                ]),
+              ),
             for (final painting in widget.gallery.arranged)
               CampusSurface(
                 margin: const EdgeInsets.only(bottom: 16),

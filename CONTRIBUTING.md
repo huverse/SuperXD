@@ -29,7 +29,7 @@ tool/verify_toolbox.dart为手动Android原生下载验证入口，不进入正�
 - 更新清单与开发者的话的签名（[人工决策]见lib/device/signed_content.dart）：当初中转是明文HTTP，两者由流水线用Ed25519签名，客户端只认验签通过的内容（明文字段留给1.0.0-alpha.15及以前的旧客户端）；11-18起中转走HTTPS，签名照旧保留。三把私钥都是openssl生成的PKCS#8 PEM，放在仓库外：发版钥与开发者的话钥各在上面的机密里，离线备用钥（两类都能签）只留维护者本机；公钥与各自能签的内容内置在lib/device/signed_content.dart的trustedSigningKeys，流水线签完用这张表再验一遍，私钥与源码对不上就停。签名挡不住冻结与回滚：路上的人冻结由HTTPS挡（8080明文入口上的旧客户端仍挡不住），中转自己回放旧清单签名挡不住；不加过期时间。
   - 上线顺序：先部署中转服务（能透传签名信封的版本，见server/README.md），再发带验签的客户端；发版与Notes流水线上传前会先确认中转返回里有envelope字段，没有就停。旧客户端照常更新，不受影响。
   - 换钥（线上钥丢失或泄露）：openssl genpkey -algorithm ed25519生成新钥，dart run tool/content_signing.dart public-key 新钥.pem取公钥，在trustedSigningKeys里加新编号（泄露的那把同时删掉），用新钥更新机密；换钥这一版发布后，在本机用离线备用钥加新钥（--signing-key可给多把）重签清单或开发者的话，由维护者自己传到中转的releases目录覆盖，让手上旧版客户端也验得过。跳过了换钥版本的旧客户端要到发布页手动下载一次。
-- Alpha包名com.superxd.superxd.alpha、显示SuperXD Alpha，与开发包并装、数据不共享。默认flutter run/build是production flavor（开发包名）；只有显式--flavor alpha才构建Alpha。不要向同一设备安装debug签名的alphaDebug。
+- 发行版（原 Alpha 渠道，保留包名 com.superxd.superxd.alpha 与更新渠道 alpha 供老用户无损升级）显示名为 SuperXD Spring，与开发包并装、数据不共享；2.0.0-spring.xx 起构建号从 20001 起递增，GitHub Release 以正式发行版发布（仅 -alpha/-beta/-rc 标 --prerelease）。默认 flutter run/build 是 production flavor（开发包名）；只有显式 --flavor alpha 才构建发行包。不要向同一设备安装 debug 签名的 alphaDebug。
 
 本机构建（排查问题或流水线不可用时；按架构分包，符号离线保存）：
 

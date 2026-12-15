@@ -39,6 +39,7 @@ import 'package:superxd/device/sync_notifications.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/limited_splash.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/painting.dart';
 import 'package:superxd/gateway/account_gateway.dart';
@@ -53,6 +54,7 @@ import 'package:superxd/local/legal_notice_memory.dart';
 import 'package:superxd/local/painting_library.dart';
 import 'package:superxd/local/quick_nav_memory.dart';
 import 'package:superxd/page/about_page.dart' show warmPackageInfo;
+import 'package:superxd/page/dynamic_splash.dart';
 import 'package:superxd/page/painting_splash.dart';
 import 'package:superxd/playground/playground_store.dart';
 import 'package:superxd/social/identity_vault.dart';
@@ -140,9 +142,15 @@ void main() async {
     temporary: Directory(path.join(temporary.path, 'paintings')),
     publish: publishPicture,
   );
-  final painting = launched == null ? paintings.next() : null;
+  final limitedSplash = launched == null ? activeLimitedSplash() : null;
+  final painting = launched == null && limitedSplash == null ? paintings.next() : null;
   final view = WidgetsBinding.instance.platformDispatcher.views.first;
-  final splashImage = painting == null ? null : paintingSplashImage(painting, view.physicalSize / view.devicePixelRatio, view.devicePixelRatio);
+  final splashScreenSize = view.physicalSize / view.devicePixelRatio;
+  final splashImage = limitedSplash != null
+      ? dynamicSplashPosterImage(limitedSplash, splashScreenSize, view.devicePixelRatio)
+      : painting == null
+          ? null
+          : paintingSplashImage(painting, splashScreenSize, view.devicePixelRatio);
   if (splashImage != null) {
     final stream = splashImage.resolve(ImageConfiguration.empty);
     late final ImageStreamListener decoded;
@@ -152,7 +160,7 @@ void main() async {
     });
     stream.addListener(decoded);
   }
-  final splashed = painting != null && splashImage != null;
+  final splashed = (limitedSplash != null || painting != null) && splashImage != null;
   final splashGone = ValueNotifier(!splashed);
   final splashReveal = ValueNotifier<double>(splashed ? 0.0 : 1.0);
   final releaseGlassHold = holdCampusGlassMeasurement();
@@ -404,6 +412,7 @@ void main() async {
     final initialApp = runPhaseB()..ignore();
     runApp(SplashBootstrap(
       painting: painting,
+      limitedSplash: limitedSplash,
       image: splashImage,
       appReady: initialApp,
       onRetry: runPhaseB,
@@ -491,15 +500,17 @@ Future<T> runBootstrapAttempt<T>(Future<T> Function(BootstrapScope scope) body) 
 class SplashBootstrap extends StatefulWidget {
   const SplashBootstrap({
     super.key,
-    required this.painting,
+    this.painting,
+    this.limitedSplash,
     required this.image,
     required this.appReady,
     required this.onGone,
     this.onRevealProgress,
     this.onRetry,
     this.shown,
-  });
-  final Painting painting;
+  }) : assert(painting != null || limitedSplash != null);
+  final Painting? painting;
+  final LimitedSplash? limitedSplash;
   final ImageProvider image;
   final Future<Widget> appReady;
   final VoidCallback onGone;
@@ -620,21 +631,37 @@ class _SplashBootstrapState extends State<SplashBootstrap> {
   };
 
   @override
-  Widget build(BuildContext context) => PaintingSplash(
-    painting: widget.painting,
-    image: widget.image,
-    ready: _ready.future,
-    shown: _shown.future,
-    onGone: _handleGone,
-    onRevealProgress: widget.onRevealProgress,
-    onReadyToMountChild: _onReadyToMountChild,
-    waitForReadyOnTap: true,
-    // 天空先在期间已预挂主应用，随后 40ms 起笔、1600ms 书写、仅停 120ms 即溶解（会话已在挂载前恢复，无需 450ms settle）。
-    startWriteAfter: const Duration(milliseconds: 40),
-    minimumDelay: const Duration(milliseconds: 1760),
-    settleDelay: Duration.zero,
-    child: _buildChild(),
-  );
+  Widget build(BuildContext context) {
+    if (widget.limitedSplash case final limited?) {
+      return DynamicSplash(
+        splash: limited,
+        poster: widget.image,
+        ready: _ready.future,
+        shown: _shown.future,
+        onGone: _handleGone,
+        onRevealProgress: widget.onRevealProgress,
+        onReadyToMountChild: _onReadyToMountChild,
+        waitForReadyOnTap: true,
+        startWriteAfter: const Duration(milliseconds: 120),
+        child: _buildChild(),
+      );
+    }
+    return PaintingSplash(
+      painting: widget.painting!,
+      image: widget.image,
+      ready: _ready.future,
+      shown: _shown.future,
+      onGone: _handleGone,
+      onRevealProgress: widget.onRevealProgress,
+      onReadyToMountChild: _onReadyToMountChild,
+      waitForReadyOnTap: true,
+      // 天空先在期间已预挂主应用，随后 40ms 起笔、1600ms 书写、仅停 120ms 即溶解（会话已在挂载前恢复，无需 450ms settle）。
+      startWriteAfter: const Duration(milliseconds: 40),
+      minimumDelay: const Duration(milliseconds: 1760),
+      settleDelay: Duration.zero,
+      child: _buildChild(),
+    );
+  }
 }
 
 class _DirectBootstrap extends StatefulWidget {

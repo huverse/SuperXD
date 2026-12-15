@@ -86,6 +86,9 @@ env:
   # 包含 alpha.51 后累计的 #403–#427（多学校与签名教务插件、全应用流畅度与鸿蒙光感玻璃/果冻底栏/半模态重构、包体减重与数据压缩、
   # 住理蓝牙开水提速与学习通弹层修复、电影院内核与游乐场重置修复、隐私政策修订 19–23、百宝箱「实验室」与灰度手写文档、全仓零服务器 IP 泄露加固）；
   # 手写文档维持实验室默认关闭灰度（仅点名测试，无可见实验子模块时实验室自动隐藏），未对普通用户解禁。
+  # [人工决策-2026-12-15 23:16:00] 正式切入 SuperXD Spring（2.0.0-spring.1，构建号 20001）：用户选定保留原包名与更新通道保障 alpha.52 用户无损覆盖升级，
+  # 并将 GitHub Release 从预发行转为正式发行版（仅 -alpha/-beta/-rc 标 --prerelease）；全量、非强制发布，最低可用构建号保持 32；
+  # 包含 alpha.52 后累计的原生鸿蒙全量深度适配与云端未签名 .hap 流水线、周课表与单手罗盘、单遍高精云雾着色器、首个 7 天限时动态开屏（2026-12-16 至 12-23，无音轨）。
   RELEASE_ROLLOUT: ''
 
 jobs:
@@ -526,8 +529,10 @@ jobs:
             sed -i '1,/^## 本版变更$/ { /^- 鸿蒙（HarmonyOS 5+）/d; s/iPhone 与鸿蒙未签名包/iPhone 包/; }' dist/release_body.md
           fi
           prerelease=()
-          if [[ "$VERSION" == *-* ]]; then prerelease=(--prerelease); fi
-          gh release create "v$VERSION" --target "$GITHUB_SHA" "${prerelease[@]}" --title "SuperXD $VERSION · 公开测试版" \
+          if [[ "$VERSION" =~ -(alpha|beta|rc)(\.|$) ]]; then prerelease=(--prerelease); fi
+          release_title="SuperXD Spring $VERSION"
+          if [[ ${#prerelease[@]} -gt 0 ]]; then release_title="SuperXD $VERSION · 公开测试版"; fi
+          gh release create "v$VERSION" --target "$GITHUB_SHA" "${prerelease[@]}" --title "$release_title" \
             --notes-file dist/release_body.md dist/SuperXD-*.apk dist/SuperXD-*.ipa "${hap[@]}" dist/SHA256SUMS
       - name: 下载回来校验
         run: |
