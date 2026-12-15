@@ -43,7 +43,7 @@ void pushAppAccountPage(BuildContext context, AppServices services, {Future<bool
 )));
 
 // 路由表（组合根）：设备级服务都在 services 里（见 app_services.dart），百宝箱运行时与游乐场记录由外壳给好。
-GoRouter buildRouter({required AppSession session, required AppServices services, required ToolboxRuntime toolbox, required PlaygroundStore playground, ValueListenable<bool>? splashGone, Future<bool> Function(Uint8List png)? saveRewardPicture, List<NavigatorObserver>? observers}) {
+GoRouter buildRouter({required AppSession session, required AppServices services, required ToolboxRuntime toolbox, required PlaygroundStore playground, ValueListenable<bool>? splashGone, ValueListenable<double>? splashReveal, Future<bool> Function(Uint8List png)? saveRewardPicture, List<NavigatorObserver>? observers}) {
   final AppServices(:reminders, :social, :nearby, :updates, :developer, :logs, :paintings, :notes, :festivals, :appAccounts, :challenges, :unlocks, :autoSync, :health, :network, :features, :quickNav, :schools) = services;
   final void Function(BuildContext context)? openAccount = appAccounts == null ? null : (context) => pushAppAccountPage(context, services, saveRewardPicture: saveRewardPicture);
   final gateway = session.gateway;
@@ -222,7 +222,7 @@ GoRouter buildRouter({required AppSession session, required AppServices services
       StatefulShellRoute(
         navigatorContainerBuilder: (context, shell, children) => AnimatedBranches(index: shell.currentIndex, children: children),
         pageBuilder: (context, state, navigationShell) => campusPage(key: state.pageKey, child: LegacyImportGate(session: session, child: ShellPage(
-          navigationShell: navigationShell, social: social, notes: notes, revealed: splashGone,
+          navigationShell: navigationShell, social: social, notes: notes, revealed: splashGone, reveal: splashReveal,
           drawer: drawerPanel,
         ))),
         branches: [

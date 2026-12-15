@@ -244,10 +244,39 @@ void main() {
     await tester.pump(PaintingSplash.longest);
   });
 
-  test('系统启动图（Android 12 起）不画应用图标，浅深色两份启动主题都是透明图标、只剩底色', () {
+  testWidgets('开屏溶解时逐帧上报显形进度（0→1），在 onGone 之前即开始同步显现原生底栏', (tester) async {
+    final progress = <double>[];
+    var gone = false;
+    await tester.pumpWidget(PaintingSplash(
+      painting: _painting,
+      image: MemoryImage(_png),
+      ready: Future<void>.value(),
+      shown: Future<void>.value(),
+      onRevealProgress: (value) {
+        if (!gone) progress.add(value);
+      },
+      onGone: () => gone = true,
+      child: const SizedBox.expand(),
+    ));
+    await tester.tap(signature);
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(gone, isFalse);
+    expect(progress.any((value) => value > 0 && value < 1), isTrue);
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
+    expect(gone, isTrue);
+    expect(progress.last, 1.0);
+    await tester.pump(PaintingSplash.longest);
+  });
+
+  test('系统启动图（Android 12 起与鸿蒙）不画应用图标，仅保留透明启动图标与底色', () {
     for (final folder in ['values-v31', 'values-night-v31']) {
       expect(File('android/app/src/main/res/$folder/styles.xml').readAsStringSync(), contains('<item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>'), reason: folder);
     }
+    expect(File('ohos/entry/src/main/module.json5').readAsStringSync(), contains(r'"startWindowIcon": "$media:start_window_transparent"'));
+    expect(File('ohos/entry/src/main/resources/base/media/start_window_transparent.png').existsSync(), isTrue);
   });
 
   test('窗口主题默认关掉导航栏对比度遮罩：开屏的系统栏样式不写这一项，靠窗口默认值才不在画作底部垫白条', () {

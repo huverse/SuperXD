@@ -461,10 +461,14 @@ void main() {
     final indexSource = File('ohos/entry/src/main/ets/pages/Index.ets').readAsStringSync();
     expect(indexSource, contains('RectShape'));
     expect(indexSource, contains('.clipShape('));
+    expect(indexSource, contains('Visibility.Hidden'));
+    expect(indexSource, isNot(contains('Visibility.None')));
+    expect(indexSource, contains('this.tabOpacity'));
     expect(indexSource, isNot(contains('.width(this.tabCover')));
     expect(indexSource, isNot(contains('.animation({ duration: 180')));
     expect(indexSource, isNot(contains('this.tabSelected === index}`')));
     final tabPluginSource = File('ohos/entry/src/main/ets/plugins/SuperXdTabBarPlugin.ets').readAsStringSync();
     expect(tabPluginSource, contains('LTPODispatchHighFrameRate'));
+    expect(tabPluginSource, contains("call.argument('opacity')"));
   });
 }

@@ -84,7 +84,7 @@ Future<bool> saveRewardPicture(Uint8List png) async {
 final notificationRoute = ValueNotifier<String?>(null);
 
 class SuperXdApp extends StatefulWidget {
-  const SuperXdApp({super.key, required this.session, this.services = const AppServices(), this.backgroundPhase, this.launch, this.splashGone});
+  const SuperXdApp({super.key, required this.session, this.services = const AppServices(), this.backgroundPhase, this.launch, this.splashGone, this.splashReveal});
   final AppSession session;
   // 组合根造好的设备级服务（见 app_services.dart）。
   final AppServices services;
@@ -94,6 +94,8 @@ class SuperXdApp extends StatefulWidget {
   final String? launch;
   // 开屏是否走完（打扰时机等它，见 application/app_moments.dart）；为空当作没有开屏。
   final ValueListenable<bool>? splashGone;
+  // 开屏溶解进度（0–1，供原生底栏随开屏同步淡入）；为空则沿用 splashGone。
+  final ValueListenable<double>? splashReveal;
 
   @visibleForTesting
   static int debugPostSplashSteps = 0;
@@ -710,6 +712,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
         playground: _playground,
         shortcuts: _shortcuts,
         splashGone: widget.splashGone,
+        splashReveal: widget.splashReveal,
         backgroundPhase: widget.backgroundPhase,
         primingSurface: _primingSurface,
         surfacePrimer: _surfacePrimer,
@@ -750,13 +753,14 @@ class _MomentObserver extends NavigatorObserver {
 }
 
 class _AccountApp extends StatefulWidget {
-  const _AccountApp({super.key, required this.session, required this.services, required this.toolbox, required this.playground, this.shortcuts, this.splashGone, this.backgroundPhase, required this.primingSurface, required this.surfacePrimer, this.onNavigator});
+  const _AccountApp({super.key, required this.session, required this.services, required this.toolbox, required this.playground, this.shortcuts, this.splashGone, this.splashReveal, this.backgroundPhase, required this.primingSurface, required this.surfacePrimer, this.onNavigator});
   final AppSession session;
   final AppServices services;
   final ToolboxRuntime toolbox;
   final PlaygroundStore playground;
   final AppShortcuts? shortcuts;
   final ValueListenable<bool>? splashGone;
+  final ValueListenable<double>? splashReveal;
   final double? backgroundPhase;
   final ValueListenable<bool> primingSurface;
   final Animation<double> surfacePrimer;
@@ -767,7 +771,7 @@ class _AccountApp extends StatefulWidget {
 }
 
 class _AccountAppState extends State<_AccountApp> {
-  late final _router = buildRouter(session: widget.session, services: widget.services, toolbox: widget.toolbox, playground: widget.playground, splashGone: widget.splashGone, saveRewardPicture: saveRewardPicture, observers: [_MomentObserver(_onMoment)]);
+  late final _router = buildRouter(session: widget.session, services: widget.services, toolbox: widget.toolbox, playground: widget.playground, splashGone: widget.splashGone, splashReveal: widget.splashReveal, saveRewardPicture: saveRewardPicture, observers: [_MomentObserver(_onMoment)]);
   late final VoidCallback _unwatchRoutes;
   late final _display = widget.services.display ?? DisplaySettings.memory();
 

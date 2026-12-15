@@ -40,6 +40,7 @@ class PaintingSplash extends StatefulWidget {
     required this.child,
     this.shown,
     this.onGone,
+    this.onRevealProgress,
     this.onReadyToMountChild,
     this.startWriteAfter = PaintingSplash.writeDelay,
     this.minimumDelay = PaintingSplash.minimum,
@@ -56,6 +57,8 @@ class PaintingSplash extends StatefulWidget {
   final Future<void>? shown;
   // 溶解完、从树上拿掉之后：打扰时机等它（节日动画、新信不压在开屏下面），见 application/app_moments.dart。
   final VoidCallback? onGone;
+  // 溶解进度（0–1，与开屏淡出同曲线）：供原生底栏（位于 Flutter 视图之上）在开屏溶解期间同步淡入，避免退场后才延迟跳出。
+  final ValueChanged<double>? onRevealProgress;
   // 极少数慢设备上后台初始化晚于起笔时，等 D 最后一帧落屏后的帧后回调再通知外层挂载就绪主应用，避免在 D 落笔同一帧冻屏。
   final VoidCallback? onReadyToMountChild;
   // 起笔延迟、最短停留与就绪后落定等待：默认沿用既定契约，两阶段预挂启动时可按天空已先在的节奏收紧尾段，减少结尾空等。
@@ -121,6 +124,7 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
   bool _pendingLeave = false;
   // 开屏还完全不透明：下面的应用不画、动画不走（[人工决策] 在类上）。要溶解时先放出来画一帧。
   bool _covered = true;
+  double _lastReveal = 0.0;
   (Rect, ui.Shader)? _fadeShader;
   // 开屏挂在应用的 MaterialApp 之外，减少动画直接读系统设置（同组合根的主题过渡）。
   final _reduced = WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations || WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.reduceMotion;
@@ -154,9 +158,18 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
     _leave();
   }
 
+  void _notifyReveal() {
+    final progress = Curves.easeOutCubic.transform(_exit.value);
+    if (progress != _lastReveal) {
+      _lastReveal = progress;
+      widget.onRevealProgress?.call(progress);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    _exit.addListener(_notifyReveal);
     _write.addStatusListener((status) {
       if (_reduced || status != AnimationStatus.completed) return;
       // 延到本帧末尾（D 100% 落屏之后）再回调，防止慢设备上延迟挂载主应用把最后一笔冻在 98%。
@@ -245,6 +258,10 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
           _drift.stop();
           setState(() => _gone = true);
         }
+        if (_lastReveal < 1.0) {
+          _lastReveal = 1.0;
+          widget.onRevealProgress?.call(1.0);
+        }
         widget.onGone?.call();
       });
       setState(() {});
@@ -266,6 +283,7 @@ class _PaintingSplashState extends State<PaintingSplash> with TickerProviderStat
     _entry.dispose();
     _write.dispose();
     _drift.dispose();
+    _exit.removeListener(_notifyReveal);
     _exit.dispose();
     super.dispose();
   }

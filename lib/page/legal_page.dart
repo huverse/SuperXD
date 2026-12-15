@@ -322,7 +322,7 @@ const _privacySections = [
   ),
   (
     title: '六、百宝箱：视频解析',
-    body: '解析：你同意某个来源后，点解析时把作品链接发给它（BugPK 新版 api-new.ifphp.com、BugPK api.bugpk.com，同一运营方），不附带教务信息。\n'
+    body: '解析：你同意某个来源后，点解析时把作品链接发给它（BugPK 新版 api-new.ifphp.com），不附带教务信息。\n'
         '预览与下载：直接连接解析结果里的媒体服务器。下载的文件存到 Download/SuperXD，卸载应用也不删。\n'
         '解析历史：默认开启，只在本机存链接、标题、类型和来源，可以关掉或清空。\n'
         '分享给好友：只发原链接、标题和作者，经私信加密转交。',
@@ -433,7 +433,7 @@ const _privacySections = [
         '3. 开发者在 Cloudflare 上的境外转发（Cloudflare, Inc.，服务器在境外），见第九节。隐私政策：https://www.cloudflare.com/privacypolicy/\n'
         '4. 开发者在 GitHub Pages 上的插件目录镜像（huverse.github.io，GitHub, Inc.，服务器在境外），只在中转连不上时用，见第二节。隐私政策：https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement\n'
         '5. 超星学习通（chaoxing.com、data-xxt.aichaoxing.com、cldisk.com）和环信（Easemob），见第七节。\n'
-        '6. 解析来源 api-new.ifphp.com、api.bugpk.com 和解析结果里的媒体服务器，见第六节。\n'
+        '6. 解析来源 api-new.ifphp.com 和解析结果里的媒体服务器，见第六节。\n'
         '7. 拼多多（pinduoduo.com、yangkeduo.com），见第八节。\n'
         '8. 电影院的片源站、云解析服务和视频与海报服务器（片源规则列出，同意时写明名字），见第九节。\n'
         '9. 住理生活（whxinna.com），见第十节。\n'

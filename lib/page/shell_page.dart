@@ -24,14 +24,16 @@ import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/status_bar_scroll.dart';
 
 class ShellPage extends StatelessWidget {
-  const ShellPage({super.key, required this.navigationShell, this.social, this.notes, this.revealed, this.drawer});
+  const ShellPage({super.key, required this.navigationShell, this.social, this.notes, this.revealed, this.reveal, this.drawer});
   final StatefulNavigationShell navigationShell;
   // 私信未读数显示在“消息”上；为空时不显示。
   final SocialService? social;
   // 开发者的话有没读的信时“我的”上一个小圆点（人工决策见 domain/developer_note.dart）。
   final DeveloperNotes? notes;
-  // 开屏是否走完（iOS 的系统底栏在 Flutter 之上，开屏没走完时不出现）；为空当作没有开屏。
+  // 开屏是否走完（系统底栏在 Flutter 之上，开屏未开始溶解时不出现）；为空当作没有开屏。
   final ValueListenable<bool>? revealed;
+  // 开屏溶解进度（0–1）：供原生底栏随开屏淡出同步显形；为空时沿用 revealed。
+  final ValueListenable<double>? reveal;
   // 今天页的侧栏（人工决策见 side_drawer.dart）：只在今天这一栏能拉出，整个壳（含底栏）跟着往右推；为空没有侧栏。
   final Widget? drawer;
   // iOS 26 起用系统底栏，更早的 iOS 与安卓用自绘的悬浮玻璃底栏（[人工决策] 见 theme/native_glass.dart 的 campusSystemTabBar）。
@@ -107,6 +109,7 @@ class ShellPage extends StatelessWidget {
                     onSelected: (index) => index != navigationShell.currentIndex ? navigationShell.goBranch(index) : _reselect(index),
                     onHeight: (height) => _nativeBarHeight.value = height,
                     revealed: revealed,
+                    reveal: reveal,
                     shift: CampusSideDrawer.maybeOf(context)?.shift,
                   ),
                 )),

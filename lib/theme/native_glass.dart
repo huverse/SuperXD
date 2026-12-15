@@ -266,13 +266,15 @@ class NativeTabItem {
 // 本组件放在底栏壳的底部、高度同系统底栏：不画东西，只给读屏一排同样的按钮（系统底栏对读屏隐藏，免得读两遍）。
 // 选中由 Dart 决定（点了先回 onSelected，切分支后 selected 跟着变）；onHeight 报系统排好的底栏总高（含底部安全区）。
 class NativeTabBar extends StatefulWidget {
-  const NativeTabBar({super.key, required this.items, required this.selected, required this.onSelected, required this.onHeight, this.tint, this.revealed, this.shift});
+  const NativeTabBar({super.key, required this.items, required this.selected, required this.onSelected, required this.onHeight, this.tint, this.revealed, this.reveal, this.shift});
   final List<NativeTabItem> items;
   final int selected;
   final ValueChanged<int> onSelected;
   final ValueChanged<double> onHeight;
   final Color? tint;
   final ValueListenable<bool>? revealed;
+  // 连续显形进度（0–1，优先于 revealed）：开屏溶解时逐帧同步给原生底栏，避免开屏退完才延迟跳出。
+  final ValueListenable<double>? reveal;
   // 壳页被侧栏往右推了多少（theme 的 CampusSideDrawer.shift）：底栏跟着走，推开时不接点按。
   final ValueListenable<double>? shift;
 
@@ -296,7 +298,7 @@ class _NativeTabBarState extends State<NativeTabBar> {
   bool _current = true;
   double _width = 0;
   String? _sentLook;
-  double? _sentShift, _sentCover;
+  double? _sentShift, _sentCover, _sentOpacity;
   bool? _sentVisible, _sentInteractive;
 
   void _bindChannel() {
@@ -311,6 +313,7 @@ class _NativeTabBarState extends State<NativeTabBar> {
     _sentLook = null;
     _sentShift = null;
     _sentCover = null;
+    _sentOpacity = null;
     _sentVisible = null;
     _sentInteractive = null;
     _bindChannel();
@@ -324,6 +327,7 @@ class _NativeTabBarState extends State<NativeTabBar> {
     _owners.add(this);
     _bindChannel();
     widget.revealed?.addListener(_sync);
+    widget.reveal?.addListener(_sync);
     widget.shift?.addListener(_sync);
   }
 
@@ -357,6 +361,10 @@ class _NativeTabBarState extends State<NativeTabBar> {
       oldWidget.revealed?.removeListener(_sync);
       widget.revealed?.addListener(_sync);
     }
+    if (oldWidget.reveal != widget.reveal) {
+      oldWidget.reveal?.removeListener(_sync);
+      widget.reveal?.addListener(_sync);
+    }
     if (oldWidget.shift != widget.shift) {
       oldWidget.shift?.removeListener(_sync);
       widget.shift?.addListener(_sync);
@@ -378,6 +386,7 @@ class _NativeTabBarState extends State<NativeTabBar> {
   void dispose() {
     _unbind();
     widget.revealed?.removeListener(_sync);
+    widget.reveal?.removeListener(_sync);
     widget.shift?.removeListener(_sync);
     final wasTop = _owner == this;
     _owners.remove(this);
@@ -422,17 +431,27 @@ class _NativeTabBarState extends State<NativeTabBar> {
     final following = _gesture?.value ?? false;
     final enter = !pushed ? 0.0 : following ? secondary.value : _enter!.value;
     final leave = !pushed ? 0.0 : following ? secondary.value : _leave!.value;
-    final visible = (widget.revealed?.value ?? true) && (_current || pushed);
+    final reveal = (widget.reveal?.value ?? ((widget.revealed?.value ?? true) ? 1.0 : 0.0)).clamp(0.0, 1.0);
+    final routeVisible = _current || pushed;
+    final visible = reveal > 0.0 && routeVisible;
+    final opacity = routeVisible ? reveal : 0.0;
     final drawer = widget.shift?.value ?? 0;
     final shift = drawer - _width * leave / 3;
     final cover = _width * (1 - enter);
     final interactive = !pushed && _current && drawer == 0;
-    if (shift == _sentShift && cover == _sentCover && visible == _sentVisible && interactive == _sentInteractive) return;
+    if (shift == _sentShift && cover == _sentCover && visible == _sentVisible && interactive == _sentInteractive && opacity == _sentOpacity) return;
     _sentShift = shift;
     _sentCover = cover;
     _sentVisible = visible;
     _sentInteractive = interactive;
-    _invoke('geometry', <String, Object>{'shift': shift, 'cover': cover, 'visible': visible, 'interactive': interactive});
+    _sentOpacity = opacity;
+    _invoke('geometry', <String, Object>{
+      'shift': shift,
+      'cover': cover,
+      'visible': visible,
+      'interactive': interactive,
+      if (visible && opacity < 1.0) 'opacity': opacity,
+    });
   }
 
   @override

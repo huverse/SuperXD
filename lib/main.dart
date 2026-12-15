@@ -154,6 +154,7 @@ void main() async {
   }
   final splashed = painting != null && splashImage != null;
   final splashGone = ValueNotifier(!splashed);
+  final splashReveal = ValueNotifier<double>(splashed ? 0.0 : 1.0);
   final releaseGlassHold = holdCampusGlassMeasurement();
   final settled = _waitForInteractiveSettle(splashGone);
   unawaited(settled.whenComplete(releaseGlassHold));
@@ -338,7 +339,7 @@ void main() async {
     final moments = AppMoments(notes: notes, festivals: festivals, autoSync: autoSync, updates: updates, timetable: () => campusTimetableToday(session.gateway, signedIn: session.loggedIn));
     scope.register(moments.dispose);
     final services = AppServices(display: display, reminders: reminders, social: social, nearby: nearby, updates: updates, legal: legal, developer: developer, logs: logs, paintings: paintings, shortcuts: shortcuts, shortcutsCache: Directory(path.join(temporary.path, 'shortcuts')), notes: notes, festivals: festivals, appAccounts: appAccounts, diagnostics: diagnostics, challenges: challenges, unlocks: unlocks, playground: playground, leisure: leisure, moments: moments, autoSync: autoSync, health: health, network: network, features: rollouts, passes: passes, quickNav: quickNav, schools: schools);
-    final app = SuperXdApp(session: session, services: services, launch: launched, splashGone: splashGone);
+    final app = SuperXdApp(session: session, services: services, launch: launched, splashGone: splashGone, splashReveal: splashReveal);
     // 各功能在同意协议与政策之后、回到前台时做什么，统一挂在生命周期钩子上（见 app_lifecycle.dart）。
     final hooks = AppHooks(agreed: legal.agreed, policy: network, settled: settled);
     scope.register(hooks.dispose);
@@ -406,7 +407,11 @@ void main() async {
       image: splashImage,
       appReady: initialApp,
       onRetry: runPhaseB,
-      onGone: () => splashGone.value = true,
+      onRevealProgress: (value) => splashReveal.value = value,
+      onGone: () {
+        splashReveal.value = 1.0;
+        splashGone.value = true;
+      },
     ));
     firstFrame = WidgetsBinding.instance.waitUntilFirstFrameRasterized.then((_) => launch.elapsed);
   } else {
@@ -490,6 +495,7 @@ class SplashBootstrap extends StatefulWidget {
     required this.image,
     required this.appReady,
     required this.onGone,
+    this.onRevealProgress,
     this.onRetry,
     this.shown,
   });
@@ -497,6 +503,7 @@ class SplashBootstrap extends StatefulWidget {
   final ImageProvider image;
   final Future<Widget> appReady;
   final VoidCallback onGone;
+  final ValueChanged<double>? onRevealProgress;
   final Future<Widget> Function()? onRetry;
   final Future<void>? shown;
 
@@ -619,6 +626,7 @@ class _SplashBootstrapState extends State<SplashBootstrap> {
     ready: _ready.future,
     shown: _shown.future,
     onGone: _handleGone,
+    onRevealProgress: widget.onRevealProgress,
     onReadyToMountChild: _onReadyToMountChild,
     waitForReadyOnTap: true,
     // 天空先在期间已预挂主应用，随后 40ms 起笔、1600ms 书写、仅停 120ms 即溶解（会话已在挂载前恢复，无需 450ms settle）。

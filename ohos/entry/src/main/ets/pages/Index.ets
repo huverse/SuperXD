@@ -30,11 +30,17 @@ struct Index {
   @State tabCover: number = 100000;
   @State tabVisible: boolean = false;
   @State tabInteractive: boolean = false;
+  @State tabOpacity: number = 0;
+  @State tabShown: boolean = false;
   @State supportsFloatingHds: boolean = true;
 
   aboutToAppear(): void {
     SuperXdTabBarCoordinator.getInstance().setObserver((snapshot: SuperXdTabBarSnapshot) => {
       const selectedChanged = snapshot.selected !== this.tabSelected;
+      const prevOpacity = this.tabOpacity;
+      const targetOpacity = snapshot.opacity;
+      const isDiscreteToggle = !snapshot.explicitOpacity &&
+        ((prevOpacity === 0 && targetOpacity === 1) || (prevOpacity === 1 && targetOpacity === 0));
       this.tabMounted = snapshot.mounted;
       this.tabSelected = snapshot.selected;
       this.tabTintHex = snapshot.tintHex;
@@ -44,6 +50,33 @@ struct Index {
       this.tabVisible = snapshot.visible;
       this.tabInteractive = snapshot.interactive;
       this.supportsFloatingHds = snapshot.supportsFloatingHds;
+      if (!snapshot.mounted) {
+        this.tabOpacity = 0;
+        this.tabShown = false;
+      } else if (isDiscreteToggle) {
+        if (targetOpacity > 0) {
+          this.tabShown = true;
+        }
+        try {
+          this.getUIContext().animateTo({
+            duration: 160,
+            curve: Curve.EaseOut,
+            onFinish: () => {
+              if (this.tabOpacity <= 0) {
+                this.tabShown = false;
+              }
+            },
+          }, () => {
+            this.tabOpacity = targetOpacity;
+          });
+        } catch (_) {
+          this.tabOpacity = targetOpacity;
+          this.tabShown = targetOpacity > 0;
+        }
+      } else {
+        this.tabOpacity = targetOpacity;
+        this.tabShown = targetOpacity > 0;
+      }
       if (snapshot.mounted && selectedChanged) {
         try {
           this.tabsController.changeIndex(snapshot.selected);
@@ -183,7 +216,7 @@ struct Index {
             },
           })
           .onTabBarClick((index: number) => {
-            if (!this.tabVisible || !this.tabInteractive) {
+            if (!this.tabVisible || this.tabOpacity < 0.5 || !this.tabInteractive) {
               return;
             }
             this.tabSelected = index;
@@ -192,7 +225,7 @@ struct Index {
           .width('100%')
           .height('100%')
           .translate({ x: this.tabShift })
-          .enabled(this.tabVisible && this.tabInteractive)
+          .enabled(this.tabVisible && this.tabOpacity >= 0.5 && this.tabInteractive)
         }
         .width('100%')
         .height(FLOATING_BAR_HOST_HEIGHT)
@@ -202,10 +235,10 @@ struct Index {
             ? new RectShape({ width: Math.max(0, this.tabCover), height: FLOATING_BAR_HOST_HEIGHT })
             : new RectShape({ width: '100%', height: '100%' })
         )
-        .opacity(this.tabVisible ? 1 : 0)
-        .visibility(this.tabVisible ? Visibility.Visible : Visibility.None)
-        .enabled(this.tabVisible && this.tabInteractive)
-        .hitTestBehavior(this.tabVisible && this.tabInteractive ? HitTestMode.Default : HitTestMode.None)
+        .opacity(this.tabOpacity)
+        .visibility(this.tabShown ? Visibility.Visible : Visibility.Hidden)
+        .enabled(this.tabVisible && this.tabOpacity >= 0.5 && this.tabInteractive)
+        .hitTestBehavior(this.tabVisible && this.tabOpacity >= 0.5 && this.tabInteractive ? HitTestMode.Default : HitTestMode.None)
         .onAreaChange((_oldArea: Area, newArea: Area) => {
           const h = typeof newArea.height === 'number' ? newArea.height : FLOATING_BAR_HOST_HEIGHT;
           SuperXdTabBarCoordinator.getInstance().dispatchHeight(h);
