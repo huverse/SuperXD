@@ -42,6 +42,7 @@ set -e
 test "$(cat pubspec_overrides.yaml)" = ohos
 test "$(cat pubspec.lock)" = ohos
 test "$(cat ohos/entry/oh-package-lock.json5)" = registry
+test "$GIT_LFS_SKIP_SMUDGE" = 1
 printf 'changed' > ohos/entry/oh-package-lock.json5
 printf 'ohos' > .dart_tool/package_config.json
 printf 'ohos' > .dart_tool/package_graph.json

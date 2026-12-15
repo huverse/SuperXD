@@ -29,6 +29,9 @@ export PATH="$OHOS_CLT_DIR/bin:$OHOS_CLT_DIR/tool/node/bin:$OHOS_CLT_DIR/sdk/def
 # so recently published *_harmonyos federated plugins resolve reliably.
 export PUB_HOSTED_URL="${SUPERXD_OHOS_PUB_HOSTED_URL:-https://pub.dev}"
 export FLUTTER_OHOS_STORAGE_BASE_URL="${FLUTTER_OHOS_STORAGE_BASE_URL:-https://flutter-ohos.obs.cn-south-1.myhuaweicloud.com}"
+# GitCode rejects anonymous git-lfs smudge downloads (e.g. unused example/ assets in
+# fluttertpc_chewie); skip LFS smudge so CI/Linux hosts with git-lfs check out cleanly.
+export GIT_LFS_SKIP_SMUDGE=1
 
 sandbox_stage=suite
 sandbox_dir="$REPO_ROOT/build/ohos/sandbox"

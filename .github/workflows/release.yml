@@ -392,6 +392,9 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+
       - name: Install Huawei Command Line Tools
         env:
           OHOS_CLT_URL: ${{ vars.OHOS_CLT_URL || secrets.OHOS_CLT_URL }}
