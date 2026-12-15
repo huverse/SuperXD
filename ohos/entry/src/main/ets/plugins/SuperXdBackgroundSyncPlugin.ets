@@ -257,7 +257,7 @@ export class SuperXdBackgroundSyncPlugin implements FlutterPlugin, MethodCallHan
   private buildWorkInfo(repeatMinutes: number): workScheduler.WorkInfo {
     return {
       workId: AUTO_SYNC_WORK_ID,
-      bundleName: 'com.superxd.superxd',
+      bundleName: this.binding?.getApplicationContext().applicationInfo?.name || 'com.superxd.superxd',
       abilityName: 'SuperXdSyncWorkAbility',
       networkType: workScheduler.NetworkType.NETWORK_TYPE_ANY,
       isRepeat: true,

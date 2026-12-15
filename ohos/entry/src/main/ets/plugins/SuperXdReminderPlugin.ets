@@ -17,6 +17,7 @@ import { SuperXdHostState } from './SuperXdHostState';
 
 const TAG = 'SuperXdReminder';
 const CHANNEL_NAME = 'superxd/course_reminder';
+const DEFAULT_BUNDLE_NAME = 'com.superxd.superxd';
 const PREFS_NAME = 'superxd_course_reminders';
 const KEY_IDS = 'published_ids';
 const KEY_SIGNATURE = 'published_signature';
@@ -48,6 +49,7 @@ interface ReminderItemInput {
 export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
   private pending: Promise<void> = Promise.resolve();
   private channel: MethodChannel | null = null;
+  private bundleName: string = DEFAULT_BUNDLE_NAME;
   private store: preferences.Preferences | null = null;
 
   getUniqueClassName(): string {
@@ -55,10 +57,12 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
   }
 
   onAttachedToEngine(binding: FlutterPluginBinding): void {
+    const context = binding.getApplicationContext();
+    this.bundleName = context.applicationInfo?.name || DEFAULT_BUNDLE_NAME;
     this.channel = new MethodChannel(binding.getBinaryMessenger(), CHANNEL_NAME);
     this.channel.setMethodCallHandler(this);
     try {
-      this.store = preferences.getPreferencesSync(binding.getApplicationContext(), { name: PREFS_NAME });
+      this.store = preferences.getPreferencesSync(context, { name: PREFS_NAME });
     } catch (err) {
       hilog.warn(0x0000, TAG, 'preferences init failed code=%{public}d', nativeErrorCode(err));
     }
@@ -174,7 +178,7 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
       return await wantAgent.getWantAgent({
         wants: [
           {
-            bundleName: 'com.superxd.superxd',
+            bundleName: this.bundleName,
             abilityName: 'EntryAbility',
             parameters: {
               route: '/academic/records',
@@ -309,7 +313,7 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
         content: item.body,
         slotType: notificationManager.SlotType.SOCIAL_COMMUNICATION,
         wantAgent: {
-          pkgName: 'com.superxd.superxd',
+          pkgName: this.bundleName,
           abilityName: 'EntryAbility',
           parameters: {
             route: '/today',

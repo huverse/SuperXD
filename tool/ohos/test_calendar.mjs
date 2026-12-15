@@ -17,10 +17,16 @@ function event(title = '实验课', start = Date.UTC(2026, 8, 7)) {
   }));
 }
 
-function setup() {
+class EventFilter {
+  static filterByTime(start, end) {
+    return Object.assign(new EventFilter(), { start, end });
+  }
+}
+
+function setup(sdkApiVersion = 26) {
   const state = {
     granted: [], answers: [0, 0], requests: [], operations: [], events: [], account,
-    exists: false, config: undefined, shared: [], logs: [], managers: 0,
+    exists: false, config: undefined, shared: [], logs: [], managers: 0, queries: [],
   };
   let next = 1;
   const calendar = state.calendar = {
@@ -37,11 +43,13 @@ function setup() {
       if (state.failConfig === 'set') throw { code: 42, message: '实验课' };
       state.config = { ...config };
     },
-    async getEvents(filter, keys) {
-      assert.equal(filter, undefined);
-      assert.deepEqual([...keys], ['id', 'identifier']);
+    getEvents(...args) {
+      state.queries.push(args);
+      if (args.length && !(args[0] instanceof EventFilter)) {
+        throw new TypeError('test (type == napi_object) failed: type error!');
+      }
       state.operations.push('query');
-      return state.events.map(({id, identifier}) => ({id, identifier}));
+      return Promise.resolve(state.events.map(({id, identifier}) => ({id, identifier})));
     },
     async addEvents(batch) {
       state.operations.push('add ' + batch.length);
@@ -97,7 +105,9 @@ function setup() {
         },
       }),
     },
+    deviceInfo: { sdkApiVersion },
     calendarManager: {
+      EventFilter,
       CalendarType: { LOCAL: 'local' }, EventType: { NORMAL: 0 },
       getCalendarManager() { state.managers++; return manager; },
     },
@@ -136,6 +146,24 @@ test('任一权限被拒不访问日历，清理不主动索权', async () => {
   assert.equal(f.managers, 0);
 });
 
+for (const version of [19, 20, 26]) {
+  test(`API ${version} 同步和清理按系统版本查询日程标识`, async () => {
+    const f = setup(version);
+    assert.deepEqual(await f.sync(), { ok: true, written: 1, removed: 0 });
+    assert.deepEqual(await f.clear(), { ok: true, removed: 1 });
+    assert.equal(f.queries.length, 2);
+    for (const args of f.queries) {
+      if (version >= 20) {
+        assert.deepEqual(args, []);
+      } else {
+        assert.equal(args.length, 2);
+        assert.deepEqual(args[0], EventFilter.filterByTime(1000000000000, 4102444800000));
+        assert.deepEqual([...args[1]], ['id', 'identifier']);
+      }
+    }
+  });
+}
+
 test('首次只创建本机专属账户，课前提醒默认 15 分钟，可自定或关闭', async () => {
   const f = setup();
   assert.deepEqual(await f.sync(), { ok: true, written: 1, removed: 0 });
@@ -148,9 +176,10 @@ test('首次只创建本机专属账户，课前提醒默认 15 分钟，可自�
   assert.equal(first.type, 0);
   assert.deepEqual([...first.reminderTime], [15]);
   for (const minutes of [5, 0, -1]) {
-    await f.sync({ reminderMinutes: minutes });
+    assert.equal((await f.sync({ reminderMinutes: minutes })).ok, true);
     assert.equal(f.events[0].identifier, first.identifier);
-    assert.deepEqual([...f.events[0].reminderTime], minutes > 0 ? [minutes] : []);
+    if (minutes > 0) assert.deepEqual([...f.events[0].reminderTime], [minutes]);
+    else assert.equal(Object.hasOwn(f.events[0], 'reminderTime'), false);
   }
   assert.deepEqual(f.requests, [permissions]);
 });
@@ -198,7 +227,7 @@ test('分批失败只返回错误码，重新同步清掉残留，批量清理�
   const events = Array.from({ length: 203 }, () => event());
   f.failBatch = 3;
   assert.deepEqual(await f.sync({ events }), { ok: false, reason: 'calendar_error', code: 23900004 });
-  assert.deepEqual(f.logs, []);
+  assert.deepEqual(f.logs, [[0, 'SuperXdCalendarExport', 'replaceTerm failed code=%{public}d', 23900004]]);
   f.failBatch = null;
   f.operations.length = 0;
   assert.deepEqual(await f.sync({ events }), { ok: true, written: 203, removed: 200 });
@@ -213,8 +242,10 @@ test('只有默认和其他账户时清理不创建，枚举异常不能当作�
   f.granted = [...permissions];
   assert.deepEqual(await f.clear(), { ok: true, removed: 0 });
   f.lookupError = 23900003;
+  assert.deepEqual(await f.clear(), { ok: false, reason: 'calendar_error', code: 23900003 });
+  assert.deepEqual(f.logs, [[0, 'SuperXdCalendarExport', 'replaceTerm failed code=%{public}d', 23900003]]);
   assert.deepEqual(await f.sync(), { ok: false, reason: 'calendar_error', code: 23900003 });
-  assert.deepEqual(f.operations, ['list', 'list']);
+  assert.deepEqual(f.operations, ['list', 'list', 'list']);
 });
 
 test('已有或新建日历的 ID 无效、创建返回错误账户时均不配置或读写日程', async () => {

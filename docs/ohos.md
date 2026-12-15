@@ -1,6 +1,6 @@
 # SuperXD 原生鸿蒙开发与验收
 
-鸿蒙版本沿用 Flutter 主工程和独立的 ArkTS 宿主。目前通过开发者签名在真机上验证，尚无公开分发的 HAP。现有 Android 和 iOS 的构建方式不变。
+鸿蒙版本沿用 Flutter 主工程和独立的 ArkTS 宿主。目前通过开发者签名在真机上验证。现有 Android 和 iOS 的构建方式不变。
 
 ## 从卓易通迁移
 
@@ -13,7 +13,9 @@
 
 ## 测试渠道与系统限制
 
-测试包沿用原生鸿蒙包名，准备按指定设备方式分发。当前没有面向公众的安装包。客户端仅检查独立的 ohos 渠道。没有该渠道的签名清单时不提示更新，不使用安卓清单。版本以构建产物的 module.json 和系统返回的构建号为准。
+[人工决策-2026-12-15 09:59:41] 鸿蒙版不公开发布。与 iOS 一样，项目仅提供未签名的 Release 安装包，用户自行签名安装。鸿蒙安装包的格式为 `.hap`。
+
+客户端仅检查独立的 `ohos` 渠道。没有该渠道的签名清单时不提示更新，不使用安卓清单。版本以构建产物的 module.json 和系统返回的构建号为准。
 
 课表菜单中的「课前提醒」走系统代理。通知开关、代理提醒使用权限和实况窗权益需分开核对。当前签名未申请课程实况窗权益。普通课前提醒仍需要系统提供代理提醒额度。测试设备已开启通知，首条合成提醒返回 [1700002](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-references/errorcode-reminderagentmanager/)，没有送达。系统总量、单应用额度或代理提醒权限均可能导致该错误。没有使用权限时额度为零，反复切换通知开关无法解决。应用只显示系统实际接受的数量，支持保留设置或关闭提醒。
 
@@ -29,19 +31,11 @@
 
 ### 分发准备
 
-按华为的[测试方式对照](https://developer.huawei.com/consumer/cn/doc/app/agc-help-invite-test-overview-0000002287701773?docScope=all)和[指定设备发布说明](https://developer.huawei.com/consumer/cn/doc/App/agc-help-internal-test-overview-0000002253054942/)，三种方案都使用在开发者中心登记的应用标识与匹配的发布证书。以下上限适用于中国大陆，提交前以控制台为准。
+维护者提供未签名的 Release `.hap`，不再为用户登记设备或申请 AGC 指定设备发布 Profile。日常测试包与独立存储测试包分开管理。
 
-| 方式 | 参与范围 | 签名和审核 |
-|---|---|---|
-| 指定设备发布（当前准备） | 已登记的设备，最多 100 台 | 使用指定设备发布 Profile，绑定选定设备，无需商店测试审核 |
-| 邀请测试 | AppGallery 上限 1 万人。AppTest 内部上限 100 人、外部上限 1 万人 | 使用发布 Profile。AppGallery 需审核，AppTest 内部可快速审核，外部首次全面审核，后续构建可快速审核 |
-| 公开测试 | 面向公众，下载安装人数上限 1000 万 | 使用发布 Profile，提交公开测试审核 |
+用户可用自己的调试证书或个人证书，配合与包名和设备匹配的描述文件签名安装。证书、私钥和描述文件保存在仓库外。后续更新也要自行签名，建议沿用原包名和签名。更换包名后，系统会隔离新旧应用的数据。更换签名可能无法覆盖安装，请先保留原安装并备份重要数据。
 
-1. 维护者在开发者中心为 com.superxd.superxd 确认发布证书，[登记获准参与的设备](https://developer.huawei.com/consumer/cn/doc/app/agc-help-add-device-0000002283189937/)，再[申请指定设备发布 Profile](https://developer.huawei.com/consumer/cn/doc/app/agc-help-internaltest-profile-0000002283260129)。设备标识、证书和描述文件均放在仓库外。
-2. 构建 Release，复核包名、构建号、设备范围、申请的权限和签名身份。下文的本机 sign 命令使用调试描述文件，不能用于指定设备发布。先在独立测试设备核对覆盖升级，签名不兼容时保留原安装与数据。
-3. 鸿蒙更新页仅供获准测试者使用。未准备好专用页面与签名清单时不发布更新，避免引导用户下载其他平台安装包。日常测试包与独立存储测试包分开管理。
-
-构建号采用 pubspec.yaml 的加号后整数。当前 Flutter 鸿蒙工具会将版本名转成数字段，实际名称从 Release HAP 的 module.json 读取。准备独立更新清单时，先人工确认指定设备签名和专用测试页可用，随后在本机执行以下命令。清单会公开测试页地址，页面不得包含凭据或设备标识。命令只在本机生成和核验清单，不上传、不发布。
+构建号采用 pubspec.yaml 的加号后整数。当前 Flutter 鸿蒙工具会将版本名转成数字段，实际名称从 Release HAP 的 module.json 读取。生成独立更新清单前，先核对原包名 `com.superxd.superxd` 的未签名 Release HAP 和鸿蒙专用测试页。清单签名只用于校验更新信息，安装包仍需用户签名。清单会公开测试页地址，页面不得包含凭据或设备标识。以下命令只在本机生成和核验清单，不上传、不发布。
 
 ```bash
 dart run tool/release_manifest.dart --channel ohos --hap "$OHOS_HAP" --test-page "$OHOS_TEST_PAGE" --notes "$NOTES" --out dist --signing-key "$SIGNING_KEY"
@@ -57,7 +51,7 @@ PUB_HOSTED_URL=https://pub.dev flutter pub get
 PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh build hap --profile --no-codesign
 ```
 
-产物在 `build/ohos/hap/entry-default-unsigned.hap`。构建用 `tool/ohos/pubspec_overrides.ohos.yaml` 选择鸿蒙插件，结束时恢复原先的覆写、锁文件和 Flutter 依赖配置。一次只用一套 SDK 操作同一工作目录。若进程被强杀，请先检查本地覆写和锁文件，再用官方 Flutter 重新取依赖。
+构建供自签的 Release 包时，将上面的 `--profile` 换成 `--release`，保留 `--no-codesign`。产物在 `build/ohos/hap/entry-default-unsigned.hap`。构建用 `tool/ohos/pubspec_overrides.ohos.yaml` 选择鸿蒙插件，结束时恢复原先的覆写、锁文件和 Flutter 依赖配置。一次只用一套 SDK 操作同一工作目录。若进程被强杀，请先检查本地覆写和锁文件，再用官方 Flutter 重新取依赖。
 
 测试应用账号等联网功能时，将自己的配置放在仓库外的 JSON 文件中，构建时追加 `--dart-define-from-file=文件路径`。变量名见 [从源码构建](../README.md)。未配置中转时，应用账号、联网挑战和片源规则等功能不可用。请勿上传含配置的构建日志、调试包或签名文件。
 
@@ -75,7 +69,7 @@ PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh build hap --profile -
 
 ### 包体与密钥
 
-鸿蒙版从系统 Scan Kit 取扫码结果。entry 的 resOptions 过滤两个未用的识别模型，保留许可文件。构建结束、签名前，check_hap.py 检查 Release 安装包是否超过 RELEASE_LIMIT，并检查明文 HTTP 地址。正式包使用 Linux 内存文件把口令交给 Java 签名工具，文件描述符只传给这一次子进程。
+鸿蒙版从系统 Scan Kit 取扫码结果。entry 的 resOptions 过滤两个未用的识别模型，保留许可文件。构建结束、签名前，check_hap.py 检查 Release 安装包是否超过 RELEASE_LIMIT，并检查明文 HTTP 地址。本机开发签名使用 Linux 内存文件把口令交给 Java 签名工具，文件描述符只传给这一次子进程。
 
 ### 存储测试
 
