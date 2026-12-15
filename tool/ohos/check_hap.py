@@ -8,8 +8,9 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
-# arm64, unsigned, no obfuscation. Baseline 77.6 MB before removing unused QR models.
-RELEASE_LIMIT = 75 * 1024 * 1024
+# arm64, unsigned, no obfuscation. Baseline 77.6 MB before removing unused QR models;
+# +1.37 MB for 2.0.0-spring.1 7-day limited dynamic splash video & poster (78.7 MB un-obfuscated in CI).
+RELEASE_LIMIT = 77 * 1024 * 1024
 HTTP_LITERAL = re.compile(rb'http://(?:[^\s/@?#"\x00]{1,256}@)?(\[[0-9a-f:.]+\]|(?:[0-9]{1,3}\.){3}[0-9]{1,3})(?![0-9.])', re.I)
 
 
