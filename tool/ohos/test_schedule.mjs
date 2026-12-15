@@ -356,9 +356,19 @@ test('实例独立切换明日全部课，刷新保持，跨校园午夜失效�
   assert.deepEqual([...store.getFormIds(ctx)], ['1','2']);
   const item = {date:'2027-01-01',start:now+120000,end:now+180000,name:'示例',place:'',startText:'00:01',endText:'00:02'};
   store.saveSnapshot(ctx, JSON.stringify({items:[{...item,date:'2026-12-31'}, ...Array(7).fill(item), {...item,date:'2027-01-02'}]}));
-  const toggle = () => form.onFormEvent('1','{"action":"toggleDay"}');
+  const cardSrc = readFileSync(new URL('../../ohos/entry/src/main/ets/widget/pages/CourseCard.ets', import.meta.url), 'utf8');
+  const messagePayloads = [...cardSrc.matchAll(/postCardAction\s*\(\s*this\s*,\s*(\{[\s\S]*?\})\s*\)/g)]
+    .map(match => runInNewContext('(' + match[1] + ')'))
+    .filter(entry => entry.action === 'message')
+    .map(entry => entry.params);
+  assert.ok(messagePayloads.length >= 2);
+  const toggleParams = messagePayloads.find(params => Object.values(params).includes('toggleDay'));
+  assert.ok(toggleParams);
+  // 模拟 OpenHarmony FormManagerDelegate::ParseAction 覆写 params.action = 'message'
+  const toggle = () => form.onFormEvent('1', JSON.stringify({...toggleParams, action: 'message'}));
   toggle();
   assert.equal(sent.at(-1).data.header, '明日课表 · 共7节');
+  for (const params of messagePayloads) assert.equal('action' in params, false);
   assert.equal(JSON.parse(sent.at(-1).data.rowsJson).length, 7);
   form.onFormEvent('1','invalid');
   assert.equal(sent.at(-1).data.dayOffset, 1);

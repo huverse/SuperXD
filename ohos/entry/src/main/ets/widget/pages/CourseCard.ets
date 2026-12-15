@@ -41,7 +41,7 @@ struct CourseCard {
   private requestRefresh(): void {
     postCardAction(this, {
       action: 'message',
-      params: { action: 'refresh' },
+      params: { command: 'refresh' },
     });
   }
 
@@ -69,7 +69,7 @@ struct CourseCard {
           .fontColor(this.accentHex)
           .padding(4)
           .onClick(() => {
-            postCardAction(this, { action: 'message', params: { action: 'toggleDay' } });
+            postCardAction(this, { action: 'message', params: { command: 'toggleDay' } });
           })
         Text('刷新')
           .fontSize(11)

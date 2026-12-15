@@ -49,7 +49,9 @@ export default class SuperXdFormAbility extends FormExtensionAbility {
   onFormEvent(formId: string, message: string): void {
     try {
       const params = JSON.parse(message) as Record<string, Object>;
-      if (params?.['action'] === 'toggleDay' && CourseWidgetStore.getFormIds(this.context).includes(formId)) {
+      // FormKit `action: 'message'` overwrites `params.action` with `"message"`,
+      // so card commands are carried under `params.command`.
+      if (params?.['command'] === 'toggleDay' && CourseWidgetStore.getFormIds(this.context).includes(formId)) {
         CourseWidgetStore.toggleDay(this.context, formId);
       }
     } catch (error) {
