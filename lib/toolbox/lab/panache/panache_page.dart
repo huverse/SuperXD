@@ -1,10 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 
@@ -16,6 +16,7 @@ import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_paste_button.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
@@ -256,20 +257,10 @@ class _PanachePageState extends State<PanachePage> {
     );
   }
 
-  Future<void> _pasteClipboard() async {
-    try {
-      final data = await Clipboard.getData(Clipboard.kTextPlain);
-      final incoming = data?.text;
-      if (!mounted || incoming == null || incoming.isEmpty) {
-        if (mounted) showCampusToast(context, '剪贴板里没有文字');
-        return;
-      }
-      _text.text = incoming.length > panacheMaxTextChars ? incoming.substring(0, panacheMaxTextChars) : incoming;
-      setState(() => _error = null);
-      _scheduleSave();
-    } catch (error, stack) {
-      campusLog('[Panache] action=paste errorType=${error.runtimeType}\n$stack');
-    }
+  void _applyPasted(String incoming) {
+    _text.text = incoming.length > panacheMaxTextChars ? incoming.substring(0, panacheMaxTextChars) : incoming;
+    setState(() => _error = null);
+    _scheduleSave();
   }
 
   Future<Uint8List?> _readPickedFile(XFile picked) async {
@@ -716,10 +707,9 @@ class _PanachePageState extends State<PanachePage> {
                       spacing: CampusGap.small,
                       runSpacing: CampusGap.small,
                       children: [
-                        OutlinedButton.icon(
-                          onPressed: _busy ? null : _pasteClipboard,
-                          icon: const CampusIcon(CampusIcons.paste),
-                          label: const Text('粘贴'),
+                        CampusPasteButton(
+                          enabled: !_busy,
+                          onPasted: _applyPasted,
                         ),
                         OutlinedButton(
                           onPressed: _busy ? null : _importDocument,

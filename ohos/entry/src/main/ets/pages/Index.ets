@@ -1,9 +1,14 @@
+import { BusinessError } from '@kit.BasicServicesKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { SuperXdDropPlugin } from '../plugins/SuperXdDropPlugin';
 import common from '@ohos.app.ability.common';
 import { RectShape } from '@kit.ArkUI';
 import { HdsTabs, HdsTabsController, hdsMaterial } from '@kit.UIDesignKit';
 import { FlutterPage } from '@ohos/flutter_ohos';
+import {
+  SuperXdPasteButtonCoordinator,
+  SuperXdPasteButtonSnapshot,
+} from '../plugins/SuperXdPasteButtonPlugin';
 import {
   resolveTabSymbol,
   SuperXdTabBarCoordinator,
@@ -33,6 +38,18 @@ struct Index {
   @State tabOpacity: number = 0;
   @State tabShown: boolean = false;
   @State supportsFloatingHds: boolean = true;
+
+  @State pasteBtnId: string = '';
+  @State pasteBtnMounted: boolean = false;
+  @State pasteBtnVisible: boolean = false;
+  @State pasteBtnX: number = 0;
+  @State pasteBtnY: number = 0;
+  @State pasteBtnWidth: number = 80;
+  @State pasteBtnHeight: number = 38;
+  @State pasteBtnFontSize: number = 15;
+  @State pasteBtnIconSize: number = 16;
+  @State pasteBtnFontColor: string = '#FF2563EB';
+  @State pasteBtnBgColor: string = '#FFE3E8EE';
 
   aboutToAppear(): void {
     SuperXdTabBarCoordinator.getInstance().setObserver((snapshot: SuperXdTabBarSnapshot) => {
@@ -87,10 +104,24 @@ struct Index {
         SuperXdTabBarCoordinator.getInstance().dispatchHeight(84);
       }
     });
+    SuperXdPasteButtonCoordinator.getInstance().setObserver((snapshot: SuperXdPasteButtonSnapshot) => {
+      this.pasteBtnId = snapshot.id;
+      this.pasteBtnMounted = snapshot.mounted;
+      this.pasteBtnVisible = snapshot.visible;
+      this.pasteBtnX = snapshot.x;
+      this.pasteBtnY = snapshot.y;
+      this.pasteBtnWidth = snapshot.width;
+      this.pasteBtnHeight = snapshot.height;
+      this.pasteBtnFontSize = snapshot.fontSize;
+      this.pasteBtnIconSize = snapshot.iconSize;
+      this.pasteBtnFontColor = snapshot.fontColorHex;
+      this.pasteBtnBgColor = snapshot.bgColorHex;
+    });
   }
 
   aboutToDisappear(): void {
     SuperXdTabBarCoordinator.getInstance().setObserver(null);
+    SuperXdPasteButtonCoordinator.getInstance().setObserver(null);
   }
 
   /**
@@ -243,6 +274,32 @@ struct Index {
           const h = typeof newArea.height === 'number' ? newArea.height : FLOATING_BAR_HOST_HEIGHT;
           SuperXdTabBarCoordinator.getInstance().dispatchHeight(h);
         })
+      }
+
+      if (this.pasteBtnMounted && this.pasteBtnVisible) {
+        PasteButton({
+          icon: PasteIconStyle.LINES,
+          text: PasteDescription.PASTE,
+          buttonType: ButtonType.Capsule,
+        })
+          .position({ x: this.pasteBtnX, y: this.pasteBtnY })
+          .width(this.pasteBtnWidth)
+          .height(this.pasteBtnHeight)
+          .fontSize(this.pasteBtnFontSize)
+          .fontWeight(FontWeight.Medium)
+          .iconSize(this.pasteBtnIconSize)
+          .textIconSpace(6)
+          .fontColor(this.pasteBtnFontColor)
+          .iconColor(this.pasteBtnFontColor)
+          .backgroundColor(this.pasteBtnBgColor)
+          .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+          .onClick((_event: ClickEvent, result: PasteButtonOnClickResult, error?: BusinessError<void>) => {
+            SuperXdPasteButtonCoordinator.getInstance().handlePasteClick(
+              this.pasteBtnId,
+              result === PasteButtonOnClickResult.SUCCESS,
+              error?.code
+            );
+          })
       }
     }
     .width('100%')

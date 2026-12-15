@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_paste_button.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
@@ -86,17 +86,14 @@ class _CinemaParseSectionState extends State<CinemaParseSection> {
     }
   }
 
-  Future<void> _paste() async {
-    try {
-      final value = await Clipboard.getData(Clipboard.kTextPlain);
-      final text = value?.text?.trim();
-      if (text != null && text.isNotEmpty && mounted) {
-        _link.text = text;
-        setState(() => _message = null);
-      }
-    } catch (error, stack) {
-      campusLog('[Cinema] action=paste errorType=${error.runtimeType}\n$stack');
+  void _applyPasted(String raw) {
+    final text = raw.trim();
+    if (text.isEmpty) {
+      showCampusToast(context, '剪贴板里没有文字');
+      return;
     }
+    _link.text = text;
+    setState(() => _message = null);
   }
 
   @override
@@ -132,7 +129,7 @@ class _CinemaParseSectionState extends State<CinemaParseSection> {
                   spacing: CampusGap.small,
                   runSpacing: CampusGap.small,
                   children: [
-                    OutlinedButton.icon(onPressed: _parsing ? null : _paste, icon: const CampusIcon(CampusIcons.paste), label: const Text('粘贴')),
+                    CampusPasteButton(enabled: !_parsing, onPasted: _applyPasted),
                     FilledButton(
                       style: campusProminent,
                       onPressed: _parsing || _link.text.trim().isEmpty ? null : _parse,

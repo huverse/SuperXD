@@ -51,6 +51,7 @@
   - campus_glass_blend.dart：玻璃换档的过渡 CampusGlassBlend：玻璃内容层最底下铺同形状实色盖板，渐显到不透明后才换档、再渐隐。
   - campus_glass_surface.dart：按钮与手势反馈共用的玻璃材质 CampusGlassSurface、浮层面板 CampusOverlayGlass、浮层显隐 CampusOverlayReveal 与控件出现消失 CampusGlassPresence（AnimatedOpacity 的玻璃版）。
   - campus_glass_button.dart 的 CampusGlassButtonSurface 视觉约 38dp、触区至少 48dp。导航用玻璃，内容用 CampusTonalSurface 或 CampusProminentSurface。_CampusButtonBox 保持子状态和树深，静息不挂控制器。CampusGlassCircleButton 限顶栏与悬浮。每屏或弹窗一个主操作，四级为强调、警示、普通、中性。句中用 campusLink。色调底文字至少 4.5:1。
+  - campus_paste_button.dart：跨端「粘贴」按钮 CampusPasteButton。安卓与 iOS 走标准 Clipboard.getData 并在空剪贴板给轻提示；鸿蒙（campusOhos）遵循免受限 ACL 路线，在路由落定、无浮层遮挡且按钮完全位于安全视口内时，将按钮精确视觉胶囊坐标与不透明实底色同步至 superxd/paste_button（原生侧 SuperXdPasteButtonPlugin.ets 与 Index.ets）原位叠加系统 PasteButton 安全控件一步直粘，滚出视口、转场或浮层覆盖时自动撤下叠加并露出 Flutter 占位按钮。
   - campus_pull_button.dart：下拉触发的顶栏按钮 CampusPullButton（侧栏右上角的搜索）：平时是顶栏玻璃圆钮，往下拉时沿圆周描一圈激活色，到位铺满激活色、展开成带名字的胶囊；换图标时原地转过去；激活色画在玻璃上面一层，不给玻璃套半透明祖先；减少动画时不展开、不描圈。
   - campus_glass_press.dart：玻璃控件的按压物理 CampusGlassPress（按下鼓起、微小跟手果冻偏移、快按速度脉冲与松手过冲回位，减少动画时不形变；玻璃档位下叠绘鸿蒙 pointLight 触点体积漫射光斑与边缘流光增亮，静息态零画布提交）。
   - campus_glass_controls.dart 的 CampusGlassChip 选中用 selectedFill、激活细边和主色文字，高对比度才加勾。选中与按钮合成一个语义节点。减少动画时避开零时长 AnimatedSize。unavailable 用空心虚线，禁点且名称写原因。
