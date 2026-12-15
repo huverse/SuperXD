@@ -37,6 +37,8 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
   private eventChannel: EventChannel | null = null;
   private sink: EventSink | null = null;
 
+  private attempt: number = 0;
+  private cancelPending: (() => void) | null = null;
   private client: ble.GattClientDevice | null = null;
   private writeChar: ble.BLECharacteristic | null = null;
   private notifyChar: ble.BLECharacteristic | null = null;
@@ -56,7 +58,7 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
   }
 
   onDetachedFromEngine(_binding: FlutterPluginBinding): void {
-    this.cleanupClient();
+    this.disconnect();
     this.methodChannel?.setMethodCallHandler(null);
     this.methodChannel = null;
     this.eventChannel?.setStreamHandler(null);
@@ -96,7 +98,7 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
         break;
       }
       case 'disconnect':
-        this.cleanupClient();
+        this.disconnect();
         result.success(null);
         break;
       default:
@@ -160,50 +162,76 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
   }
 
   private async scanAndConnect(bleName: string, bleMac: string, timeoutMs: number, result: MethodResult): Promise<void> {
-    this.cleanupClient();
+    this.disconnect();
+    const attempt = this.attempt;
     const targetMac = bleMac.trim().toUpperCase();
     const targetName = bleName.trim();
-    let deviceId: string | null = null;
     let seenCount = 0;
 
-    try {
-      const scanOutcome = await this.scanForTarget(targetName, targetMac, Math.max(1500, timeoutMs));
-      deviceId = scanOutcome.deviceId;
-      seenCount = scanOutcome.seen;
-    } catch (err) {
-      hilog.warn(0x0000, TAG, 'scan error code=%{public}d', nativeErrorCode(err));
-    }
-
-    if (deviceId === null && targetMac.length > 0) {
-      deviceId = targetMac;
-    }
-    if (deviceId === null) {
-      const out = new Map<string, Object>();
-      out.set('ok', false);
-      out.set('code', 'not_found');
-      out.set('seen', seenCount);
-      result.success(out);
-      return;
-    }
-
-    // Small settle delay after stopping scan before opening GATT link.
-    await this.delay(200);
-
-    try {
-      const writeWithResponse = await this.openGatt(deviceId);
-      const out = new Map<string, Object>();
-      out.set('ok', true);
-      out.set('writeWithResponse', writeWithResponse);
-      out.set('seen', seenCount);
-      result.success(out);
-    } catch (err) {
-      const code = err instanceof Error ? err.message : 'connect_failed';
-      this.cleanupClient();
+    const fail = (code: string): void => {
       const out = new Map<string, Object>();
       out.set('ok', false);
       out.set('code', code);
       out.set('seen', seenCount);
       result.success(out);
+    };
+    const succeed = (writeWithResponse: boolean): void => {
+      if (attempt !== this.attempt) {
+        fail('connect_failed');
+        return;
+      }
+      const out = new Map<string, Object>();
+      out.set('ok', true);
+      out.set('writeWithResponse', writeWithResponse);
+      out.set('seen', seenCount);
+      result.success(out);
+    };
+
+    if (targetName.length === 0 && targetMac.length === 0) {
+      fail('not_found');
+      return;
+    }
+    if (targetMac.length > 0) {
+      try {
+        succeed(await this.openGatt(targetMac, 2000));
+        return;
+      } catch (_) {
+        if (attempt !== this.attempt) {
+          fail('connect_failed');
+          return;
+        }
+        this.cleanupClient();
+      }
+    }
+
+    let match: ScanMatchResult;
+    try {
+      match = await this.scanForTarget(targetName, targetMac, Math.max(1500, timeoutMs));
+    } catch (err) {
+      hilog.warn(0x0000, TAG, 'scan error code=%{public}d', nativeErrorCode(err));
+      fail('not_found');
+      return;
+    }
+    seenCount = match.seen;
+    const deviceId = match.deviceId;
+    if (deviceId === null || attempt !== this.attempt) {
+      fail('not_found');
+      return;
+    }
+
+    // Allow the radio to settle only after a scan.
+    await this.delay(200);
+    if (attempt !== this.attempt) {
+      fail('connect_failed');
+      return;
+    }
+    try {
+      succeed(await this.openGatt(deviceId, 6000));
+    } catch (err) {
+      if (attempt === this.attempt) {
+        this.cleanupClient();
+      }
+      fail(err instanceof Error ? err.message : 'connect_failed');
     }
   }
 
@@ -212,83 +240,111 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
     targetMac: string,
     timeoutMs: number,
   ): Promise<ScanMatchResult> {
+    // HarmonyOS 6 rejects empty filters. The service filter admits rotated addresses
+    // and shortened local names, but a service alone never identifies the target.
+    const filters: Array<ble.ScanFilter> = [];
+    if (targetName.length > 0) {
+      filters.push({ name: targetName });
+    }
+    if (targetMac.length > 0) {
+      filters.push({ deviceId: targetMac });
+    }
+    filters.push({ serviceUuid: SERVICE_UUID });
+    const options: ble.ScanOptions = {
+      interval: 0,
+      dutyMode: ble.ScanDuty.SCAN_MODE_LOW_LATENCY,
+      matchMode: ble.MatchMode.MATCH_MODE_AGGRESSIVE,
+    };
+    const scanner = ble.createBleScanner();
     return new Promise<ScanMatchResult>((resolve) => {
-      let finished = false;
       const seen = new Set<string>();
-      let timerId = -1;
-
+      let finished = false;
+      let starting = true;
+      const stop = async (): Promise<void> => {
+        try {
+          await scanner.stopScan();
+        } catch (err) {
+          hilog.warn(0x0000, TAG, 'stopScan failed code=%{public}d', nativeErrorCode(err));
+        }
+      };
       const finish = (deviceId: string | null): void => {
         if (finished) {
           return;
         }
         finished = true;
-        if (timerId >= 0) {
-          clearTimeout(timerId);
-          timerId = -1;
-        }
+        this.cancelPending = null;
+        clearTimeout(timerId);
         try {
-          ble.off('BLEDeviceFind', onDeviceFind);
+          scanner.off('BLEDeviceFind', onDeviceFind);
         } catch (_) {
         }
-        try {
-          ble.stopBLEScan();
-        } catch (_) {
+        if (!starting) {
+          stop();
         }
         resolve({ deviceId, seen: seen.size });
       };
-
-      const onDeviceFind = (results: Array<ble.ScanResult>): void => {
-        for (let i = 0; i < results.length; i++) {
-          const item = results[i];
+      const onDeviceFind = (report: ble.ScanReport): void => {
+        if (finished) {
+          return;
+        }
+        for (const item of report.scanResult) {
           seen.add(item.deviceId);
-          const name = item.deviceName && item.deviceName.length > 0
-            ? item.deviceName
-            : this.parseAdvLocalName(item.data);
-          const idUpper = item.deviceId.toUpperCase();
-          if (
-            (targetName.length > 0 && name === targetName) ||
-            (targetMac.length > 0 && idUpper === targetMac)
-          ) {
+          if ((targetMac.length > 0 && item.deviceId.toUpperCase() === targetMac) ||
+            (targetName.length > 0 &&
+              (item.deviceName === targetName || this.parseAdvLocalName(item.data) === targetName))) {
             finish(item.deviceId);
             return;
           }
         }
       };
 
-      try {
-        ble.on('BLEDeviceFind', onDeviceFind);
-        const options: ble.ScanOptions = {
-          interval: 0,
-          dutyMode: ble.ScanDuty.SCAN_MODE_LOW_LATENCY,
-          matchMode: ble.MatchMode.MATCH_MODE_AGGRESSIVE,
-        };
-        ble.startBLEScan([], options);
-        timerId = setTimeout(() => finish(null), timeoutMs);
-      } catch (err) {
-        hilog.warn(0x0000, TAG, 'startBLEScan failed code=%{public}d', nativeErrorCode(err));
-        finish(null);
-      }
+      const start = async (): Promise<void> => {
+        try {
+          scanner.on('BLEDeviceFind', onDeviceFind);
+          await scanner.startScan(filters, options);
+        } catch (err) {
+          hilog.warn(0x0000, TAG, 'startScan failed code=%{public}d', nativeErrorCode(err));
+          finish(null);
+        } finally {
+          starting = false;
+          // A report or cancellation can arrive before startScan resolves.
+          if (finished) {
+            stop();
+          }
+        }
+      };
+      const timerId = setTimeout(() => finish(null), timeoutMs);
+      this.cancelPending = () => finish(null);
+      start();
     });
   }
 
-  private async openGatt(deviceId: string): Promise<boolean> {
+  private async openGatt(deviceId: string, timeoutMs: number): Promise<boolean> {
     const client = ble.createGattClientDevice(deviceId);
     this.client = client;
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
-      const timerId = setTimeout(() => {
+      const fail = (code: string): void => {
         if (!settled) {
           settled = true;
-          reject(new Error('connect_timeout'));
+          this.cancelPending = null;
+          clearTimeout(timerId);
+          reject(new Error(code));
         }
-      }, 6000);
+      };
+      const timerId = setTimeout(() => fail('connect_timeout'), timeoutMs);
+      this.cancelPending = () => fail('connect_failed');
 
       const onState = (change: ble.BLEConnectionChangeState): void => {
+        if (this.client !== client) {
+          return;
+        }
         if (change.state === constant.ProfileConnectionState.STATE_CONNECTED) {
           this.connected = true;
           if (!settled) {
             settled = true;
+            this.cancelPending = null;
             clearTimeout(timerId);
             resolve();
           }
@@ -296,9 +352,7 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
           const wasConnected = this.connected;
           this.connected = false;
           if (!settled) {
-            settled = true;
-            clearTimeout(timerId);
-            reject(new Error('connect_failed'));
+            fail('connect_failed');
           } else if (wasConnected) {
             const event = new Map<string, Object>();
             event.set('type', 'disconnected');
@@ -308,19 +362,18 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
       };
 
       this.stateCallback = onState;
-      client.on('BLEConnectionStateChange', onState);
       try {
+        client.on('BLEConnectionStateChange', onState);
         client.connect();
-      } catch (err) {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timerId);
-          reject(new Error('connect_failed'));
-        }
+      } catch (_) {
+        fail('connect_failed');
       }
     });
 
     const services = await client.getServices();
+    if (this.client !== client || !this.connected) {
+      throw new Error('connect_failed');
+    }
     let writeChar: ble.BLECharacteristic | null = null;
     let notifyChar: ble.BLECharacteristic | null = null;
     for (let i = 0; i < services.length; i++) {
@@ -346,7 +399,7 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
     this.notifyChar = notifyChar;
 
     const onCharChange = (ch: ble.BLECharacteristic): void => {
-      if (ch.characteristicUuid.toLowerCase() !== NOTIFY_UUID) {
+      if (this.client !== client || ch.characteristicUuid.toLowerCase() !== NOTIFY_UUID) {
         return;
       }
       const hex = this.bufferToHex(ch.characteristicValue);
@@ -359,6 +412,9 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
     client.on('BLECharacteristicChange', onCharChange);
     await client.setCharacteristicChangeNotification(notifyChar, true);
 
+    if (this.client !== client || !this.connected) {
+      throw new Error('connect_failed');
+    }
     return writeChar.properties?.write !== false;
   }
 
@@ -374,7 +430,7 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
         serviceUuid: writeChar.serviceUuid,
         characteristicUuid: writeChar.characteristicUuid,
         characteristicValue: this.hexToBuffer(hex),
-        descriptors: writeChar.descriptors,
+        descriptors: [],
       };
       const writeType = withResponse ? ble.GattWriteType.WRITE : ble.GattWriteType.WRITE_NO_RESPONSE;
       await client.writeCharacteristicValue(payload, writeType);
@@ -383,6 +439,12 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
       const e = err as BusinessError;
       result.error('WRITE_FAILED', e.message ?? 'write failed', null);
     }
+  }
+
+  private disconnect(): void {
+    this.attempt++;
+    this.cancelPending?.();
+    this.cleanupClient();
   }
 
   private cleanupClient(): void {
@@ -420,7 +482,13 @@ export class SuperXdZhuliBlePlugin implements FlutterPlugin, MethodCallHandler, 
 
   private delay(ms: number): Promise<void> {
     return new Promise<void>((resolve) => {
-      setTimeout(() => resolve(), ms);
+      const finish = (): void => {
+        clearTimeout(timerId);
+        this.cancelPending = null;
+        resolve();
+      };
+      const timerId = setTimeout(finish, ms);
+      this.cancelPending = finish;
     });
   }
 
