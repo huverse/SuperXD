@@ -23,7 +23,7 @@
 - Flutter、Dart 版本看 CI 和 pubspec.yaml。所有 Flutter 命令加 PUB_HOSTED_URL=https://pub.dev 前缀，防止本机镜像改写 pubspec.lock。常用 flutter analyze、flutter test test/<文件>.dart。
 - flutter run 默认 production 开发包，和 Alpha 并装且数据独立。按需用 --dart-define 注入 SUPERXD_RELAY、SUPERXD_AMAP_WEB_KEY、SUPERXD_AMAP_WEB_SECRET、SUPERXD_SVPARSE_KEY、SUPERXD_PANACHE_URL 和 SUPERXD_PANACHE_TOKEN。发版走 release 环境机密，不写进源码。
 - 服务端在 server 运行 docker compose -f docker-compose.test.yml up -d --wait，再运行 npm test 和 npm run typecheck，覆盖境外转发。部署见 server/edge/deploy.sh。改 server/sql 跑 scripts/schema_drift_check.sh，线上升级只用 scripts/migrate_db.sh 和表结构台账。
-- 每轮一条 PR，按主题分提交。只有用户明确要求发版才在最后一次提交升版本。带新版本号合并到 main 会由 .github/workflows/release.yml 自动构建并发布安卓各架构和 iOS 未签名包。
+- 每轮一条 PR，按主题分提交。只有用户明确要求发版才在最后一次提交升版本。带新版本号合并到 main 会由 .github/workflows/release.yml 自动构建并发布安卓各架构和 iOS 未签名包，配置 OHOS_CLT_SHA256 时另发鸿蒙未签名 HAP。
 - 本机跑分析、所涉模块和两项全局测试，全量由 CI 运行。跳过 CI 合并前本机跑全量。必需检查为分析测试、中转、Android 和 iOS 构建，PR 的 iOS 路径例外见 ci.yml 的人工决策。
 - .github/dependabot.yml 管依赖更新。JitPack、华为和荣耀依赖升级后重生成校验文件，范围见 android/build.gradle.kts。iOS 锁文件、来源证明和供应链检查见 CONTRIBUTING.md。
 
@@ -127,7 +127,7 @@
 - sandbox.py、run_sandbox.py、OpenHarmonyTestRunner.ets 仅在独立包验证迁移和后台交接。check_lock.py 查 OHPM 外部包，check_hap.py 查 Release 体积、模型与明文地址。对应 test_sandbox.py、test_check_lock.py、test_check_hap.py、test_device_walk.py、test_flutter_ohos.py。存储、方向与交接见 test_vault.mjs、test_orientation.mjs、test_work.mjs。
 - 教务对拍与配额见 edu_script_kingo_test.dart、edu_script_pacing_test.dart。edu_runner.dart 用合成样本离线验证，见 edu_runner_test.dart。edu_types.dart 从 platform.md 生成 types/edu_plugin.d.ts，edu_plugin_pack.dart 确定性打包。投稿和分发见 edu_repository.dart、edu_scan.mjs、edu_scan_test.mjs、edu_stage.dart。
 - 仅在授权环境用授权账号运行 verify_edu.dart、verify_grades.dart、verify_chaoxing.dart。verify_social.dart、verify_chaoxing_pack.dart 经真实中转且只用合成数据。verify_toolbox.dart、verify_chaoxing_map.dart、motion_release_test.dart 验设备，android_smoke.sh 需真显卡。open_diagnostic.dart 只处理本机文件。
-- release_changelog.dart 用 release_body.md 生成发布说明。release_manifest.dart 签清单，鸿蒙渠道仅签验过 Release HAP 的测试页。content_signing.dart 签名并按内置公钥复验，见 signed_content.dart。开发者的话见 developer_notes.dart。灰度见 rollout.dart、rollout_config.dart、rollout_publish.sh。私钥、灰度配置和影院规则包都在仓库外。
+- release_changelog.dart 用 release_body.md 生成发布说明。release_manifest.dart 签清单，鸿蒙渠道核验 Release HAP 后独立签发 ohos.json，默认指向 pubspec 版本对应的 GitHub Release 页，中转不传 HAP。content_signing.dart 签名并按内置公钥复验，见 signed_content.dart。开发者的话见 developer_notes.dart。灰度见 rollout.dart、rollout_config.dart、rollout_publish.sh。私钥、灰度配置和影院规则包都在仓库外。
 - cinema_rules.dart 和 cinema_publish.sh 签发 cinema.json 并核对。挑战改判定时用 challenge_vectors.dart 重生成 challenge_judge_v1.json。challenge.yml 用 challenge_bank.dart 和 CHALLENGE_BANK_SEED 生成题库，连同 challenge/config.json 分发。
 - qr_night_sim.py 评估夜间扫码。画作、演示和字体见 painting_colors.dart、readme_demo.dart、font_previews.dart、font_subset.py、font_charset.txt。预览见 schedule_smoke.dart、glass_preview.dart、motion_preview.dart。
 

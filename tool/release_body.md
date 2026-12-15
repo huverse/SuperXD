@@ -7,10 +7,11 @@ SuperXD 是开源、非官方的校园课表与成绩客户端，登录前选择
 - 大多数手机：`SuperXD-{{version}}-arm64-v8a.apk`
 - 较老的 32 位手机：`armeabi-v7a`；`x86_64` 用于模拟器
 - 需要 Android 11 及以上。安装前可用 `SHA256SUMS` 校验：`sha256sum -c SHA256SUMS`
-- 想确认安装包确实出自本仓库的发版流水线：装好 [GitHub CLI](https://cli.github.com/) 后对下载的文件（iPhone 包在重新签名之前）运行 `gh attestation verify <文件名> -R huverse/SuperXD`，显示 Verification succeeded 即通过。
+- 想确认安装包确实出自本仓库的发版流水线：装好 [GitHub CLI](https://cli.github.com/) 后对下载的文件（iPhone 与鸿蒙未签名包在重新签名之前）运行 `gh attestation verify <文件名> -R huverse/SuperXD`，显示 Verification succeeded 即通过。
 - iPhone：`SuperXD-{{version}}-ios-unsigned.ipa`，需要 iOS 16 及以上。没有上架 App Store，包未签名，要用你自己的证书签名后安装（例如全能签）；有新版本时应用会提示，去这里下载后重新签名安装。证书只绑一个固定应用 ID 时签不了小组件与实时活动的扩展，在签名工具里去掉插件再装即可。
-- 签名与 1.0.0-alpha.2 起各版相同，可直接覆盖升级，本机数据保留；已装 1.0.0-alpha.4 及以上的也可以在「我的 › 关于 › 检查更新」应用内升级。
-- 证书 SHA-256：`{{certificate}}`
+- 鸿蒙（HarmonyOS 5+）：`SuperXD-{{version}}-ohos-unsigned.hap`（arm64）。没有上架应用市场，包未签名，要用你自己的调试或个人证书签名后安装；后续更新也要重新签名，建议保持原包名与签名以保留本机数据（有新版本时应用会提示前往这里下载）。
+- 安卓签名与 1.0.0-alpha.2 起各版相同，可直接覆盖升级，本机数据保留；已装 1.0.0-alpha.4 及以上的也可以在「我的 › 关于 › 检查更新」应用内升级。
+- 安卓证书 SHA-256：`{{certificate}}`
 
 ## 本版变更
 

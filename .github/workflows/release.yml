@@ -365,10 +365,111 @@ jobs:
             build/ios_release_symbols/
           retention-days: 90
 
+  # [人工决策-2026-12-15 09:59:41] 鸿蒙未签名 Release HAP 随 GitHub Release 提供给用户自签，中转只发独立签名清单。
+  ohos:
+    name: 构建鸿蒙未签名包
+    needs: plan
+    if: ${{ needs.plan.outputs.build == 'true' && vars.OHOS_CLT_SHA256 != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: release
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      CODE: ${{ needs.plan.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *native-key
+      - *native-cache
+      - *native-hooks
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.47.2'
+          channel: stable
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Huawei Command Line Tools
+        env:
+          OHOS_CLT_URL: ${{ vars.OHOS_CLT_URL || secrets.OHOS_CLT_URL }}
+          OHOS_CLT_AUTH_HEADER: ${{ secrets.OHOS_CLT_AUTH_HEADER }}
+          OHOS_CLT_SHA256: ${{ vars.OHOS_CLT_SHA256 }}
+        run: |
+          mkdir -p "$HOME/.local/share/harmonyos-clt"
+          test -n "$OHOS_CLT_URL"
+          [[ "$OHOS_CLT_SHA256" =~ ^[a-fA-F0-9]{64}$ ]]
+          auth=()
+          if [[ -n "$OHOS_CLT_AUTH_HEADER" ]]; then auth=(--header "$OHOS_CLT_AUTH_HEADER"); fi
+          curl -fsL "${auth[@]}" --proto '=https' --proto-redir '=https' --max-time 600 -o /tmp/harmonyos-clt.zip --url "$OHOS_CLT_URL" || { echo "::error::CLT download failed"; exit 1; }
+          echo "$OHOS_CLT_SHA256  /tmp/harmonyos-clt.zip" | sha256sum -c -
+          unzip -q /tmp/harmonyos-clt.zip -d "$HOME/.local/share/harmonyos-clt"
+          rm -f /tmp/harmonyos-clt.zip
+          clt="$HOME/.local/share/harmonyos-clt/command-line-tools"
+          grep -Fx '# Version: 26.0.1.450' "$clt/version.txt"
+          echo "DEVECO_SDK_HOME=$clt/sdk" >> "$GITHUB_ENV"
+
+      - name: Install OpenHarmony Flutter SDK (oh-3.47.9-dev)
+        run: |
+          export PUB_HOSTED_URL=https://pub.dev
+          source tool/ohos/revisions.env
+          sdk="$HOME/development/flutter-ohos"
+          git init -q "$sdk"
+          git -C "$sdk" fetch --depth 1 https://gitcode.com/CPF-Flutter/flutter_flutter.git "$FLUTTER_OHOS_REVISION"
+          git -C "$sdk" checkout --detach "$FLUTTER_OHOS_REVISION"
+          git -C "$HOME/development/flutter-ohos" tag -f 3.47.9 HEAD
+          "$HOME/development/flutter-ohos/bin/flutter" config --enable-ohos --enable-native-assets
+          "$HOME/development/flutter-ohos/bin/flutter" --version
+      - name: 构建
+        env:
+          PUB_HOSTED_URL: https://pub.dev
+          SUPERXD_RELAY: ${{ secrets.RELAY_URL }}
+          SUPERXD_AMAP_WEB_KEY: ${{ secrets.AMAP_WEB_KEY }}
+          SUPERXD_AMAP_WEB_SECRET: ${{ secrets.AMAP_WEB_SECRET }}
+          SUPERXD_SVPARSE_KEY: ${{ secrets.SVPARSE_KEY }}
+          SUPERXD_PANACHE_URL: ${{ secrets.PANACHE_URL }}
+          SUPERXD_PANACHE_TOKEN: ${{ secrets.PANACHE_TOKEN }}
+        run: |
+          bash tool/ci_native_retry.sh ./tool/ohos/flutter_ohos.sh build hap --release --no-codesign --flavor alpha --obfuscate --split-debug-info=build/ohos_release_symbols --dart-define=SUPERXD_RELAY="$SUPERXD_RELAY" \
+            --dart-define=SUPERXD_AMAP_WEB_KEY="$SUPERXD_AMAP_WEB_KEY" --dart-define=SUPERXD_AMAP_WEB_SECRET="$SUPERXD_AMAP_WEB_SECRET" --dart-define=SUPERXD_SVPARSE_KEY="$SUPERXD_SVPARSE_KEY" \
+            --dart-define=SUPERXD_PANACHE_URL="$SUPERXD_PANACHE_URL" --dart-define=SUPERXD_PANACHE_TOKEN="$SUPERXD_PANACHE_TOKEN"
+      - name: 核对与打包
+        run: |
+          set -euo pipefail
+          git diff --exit-code pubspec.yaml pubspec.lock ohos/pubspec.lock ohos/locks
+          mkdir -p dist
+          hap="dist/SuperXD-$VERSION-ohos-unsigned.hap"
+          cp build/ohos/hap/entry-default-unsigned.hap "$hap"
+          test -s "$hap"
+          echo "[Release] action=verify platform=ohos size=$(stat -c %s "$hap")"
+      - name: 生成并核验鸿蒙更新清单
+        env:
+          MANIFEST_SIGNING_KEY: ${{ secrets.MANIFEST_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          bash tool/ci_native_retry.sh dart run tool/release_changelog.dart --version "$VERSION" --commit "$GITHUB_SHA" --certificate "$RELEASE_CERT_SHA256" --notes-out "$RUNNER_TEMP/notes.txt" --body-out "$RUNNER_TEMP/body.md"
+          key="$RUNNER_TEMP/manifest_signing_key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$MANIFEST_SIGNING_KEY" > "$key")
+          dart run tool/release_manifest.dart --channel ohos --hap "dist/SuperXD-$VERSION-ohos-unsigned.hap" --notes "$RUNNER_TEMP/notes.txt" --out dist --min-supported "$RELEASE_MIN_SUPPORTED" --rollout "$RELEASE_ROLLOUT" --signing-key "$key"
+          dart run tool/content_signing.dart check-release dist/ohos.json --channel ohos
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-ohos
+          path: dist/
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-ohos-symbols
+          path: build/ohos_release_symbols/
+          retention-days: 90
+
   github:
     name: 发布 GitHub Release
-    needs: [plan, build, ios]
-    if: needs.plan.outputs.publish == 'true'
+    needs: [plan, build, ios, ohos]
+    if: ${{ !cancelled() && needs.plan.outputs.publish == 'true' && needs.build.result == 'success' && needs.ios.result == 'success' && (needs.ohos.result == 'success' || needs.ohos.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -380,6 +481,7 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      OHOS_BUILT: ${{ needs.ohos.result == 'success' }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -389,6 +491,11 @@ jobs:
         with:
           name: release-ios
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: needs.ohos.result == 'success'
+        with:
+          name: release-ohos
+          path: dist
       # [人工决策-2026-11-10 12:58:48] 发布来源证明（用户同意按最佳实践处理）：发 Release 之前给三个安装包与 iOS 未签名包生成 SLSA 构建来源证明
       # （Sigstore 签名、存在本仓库），下载的人用 gh attestation verify 核对文件出自本仓库的这条流水线（做法见 CONTRIBUTING.md「供应链」与 Release 正文）。
       # 只加在这个不碰签名密钥的作业里；用 actions/attest，没用 attest-build-provenance（它从 v4 起只是 actions/attest 的包装，官方建议新接入直接用 actions/attest）。
@@ -397,26 +504,40 @@ jobs:
           subject-path: |
             dist/SuperXD-*.apk
             dist/SuperXD-*.ipa
-      # 重跑时已有这个 Release 就不再建；标签打在触发这次发版的提交上。iOS 包的校验和接在 SHA256SUMS 后面。
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        if: needs.ohos.result == 'success'
+        with:
+          subject-path: dist/SuperXD-*.hap
+      # 重跑时已有这个 Release 就不再建；标签打在触发这次发版的提交上。未签名包的校验和接在 SHA256SUMS 后面。
       - name: 建 Release 并上传安装包
         run: |
           set -euo pipefail
           if gh release view "v$VERSION" > /dev/null 2>&1; then echo "[Release] action=github skip=exists version=$VERSION"; exit 0; fi
           (cd dist && sha256sum SuperXD-*.ipa >> SHA256SUMS)
+          hap=()
+          if [[ "$OHOS_BUILT" == 'true' ]]; then
+            (cd dist && sha256sum SuperXD-*.hap >> SHA256SUMS)
+            hap=(dist/SuperXD-*.hap)
+          else
+            # 未配置鸿蒙工具链时只调整下载说明，保留本版变更原文。
+            sed -i '1,/^## 本版变更$/ { /^- 鸿蒙（HarmonyOS 5+）/d; s/iPhone 与鸿蒙未签名包/iPhone 包/; }' dist/release_body.md
+          fi
           prerelease=()
           if [[ "$VERSION" == *-* ]]; then prerelease=(--prerelease); fi
           gh release create "v$VERSION" --target "$GITHUB_SHA" "${prerelease[@]}" --title "SuperXD $VERSION · 公开测试版" \
-            --notes-file dist/release_body.md dist/SuperXD-*.apk dist/SuperXD-*.ipa dist/SHA256SUMS
+            --notes-file dist/release_body.md dist/SuperXD-*.apk dist/SuperXD-*.ipa "${hap[@]}" dist/SHA256SUMS
       - name: 下载回来校验
         run: |
           set -euo pipefail
-          gh release download "v$VERSION" --dir check --pattern 'SuperXD-*.apk' --pattern 'SuperXD-*.ipa' --pattern SHA256SUMS
+          hap=()
+          if [[ "$OHOS_BUILT" == 'true' ]]; then hap=(--pattern 'SuperXD-*.hap'); fi
+          gh release download "v$VERSION" --dir check "${hap[@]}" --pattern 'SuperXD-*.apk' --pattern 'SuperXD-*.ipa' --pattern SHA256SUMS
           (cd check && sha256sum -c SHA256SUMS)
 
   relay:
     name: 上传中转
-    needs: [plan, build, github]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.plan.outputs.publish != 'true' || needs.github.result == 'success') }}
+    needs: [plan, build, ohos, github]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.ohos.result == 'success' || needs.ohos.result == 'skipped') && (needs.plan.outputs.publish != 'true' || needs.github.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: relay
@@ -430,6 +551,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: release
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: needs.ohos.result == 'success'
+        with:
+          name: release-ohos
           path: dist
       # 中转上的账号只能经 rrsync 读写发布目录（server/README.md 部署第 6 步），主机指纹事先固定。
       - name: 准备连接
@@ -472,6 +598,10 @@ jobs:
           rsync -t --chmod=F644 dist/alpha.json "$RELAY_TARGET:"
           mkdir keep
           cp dist/SuperXD-*.apk dist/alpha.json source/font_packs/*.ttf keep/
+          if [ -f dist/ohos.json ]; then
+            rsync -t --chmod=F644 dist/ohos.json "$RELAY_TARGET:"
+            cp dist/ohos.json keep/
+          fi
           # JSON 配置各自发布；edu/ 整棵树由适配仓库发布与清理，包和发布中的临时文件都要保留。
           rsync -r --delete --existing --ignore-existing --filter='P *.json' --filter='P /edu/***' keep/ "$RELAY_TARGET:"
           rsync --list-only "$RELAY_TARGET:"
@@ -495,6 +625,18 @@ jobs:
             if [ "$status" != 206 ]; then echo "::error::$abi 安装包断点下载返回 $status"; exit 1; fi
             echo "[Release] action=relay_check abi=$abi versionCode=$code"
           done
+          if [ -f dist/ohos.json ]; then
+            manifest=$(curl -fsS --max-time 30 "$RELAY_URL/v1/app/releases/ohos?abi=arm64-v8a")
+            python3 -I - "$manifest" "$CODE" <<'PY'
+          import json, sys
+          served = json.loads(sys.argv[1])
+          with open("dist/ohos.json", encoding="utf-8") as source:
+              built = json.load(source)
+          if served["versionCode"] != int(sys.argv[2]) or served["apk"] is not None or served["envelope"] != built["envelopes"]["arm64-v8a"]:
+              sys.exit("::error::鸿蒙中转清单与签好的不一致")
+          PY
+            echo "[Release] action=relay_check platform=ohos versionCode=$CODE"
+          fi
       - name: 删除连接凭据
         if: always()
         run: rm -f ~/.ssh/relay
