@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 鸿蒙云端构建支持在 GitHub Releases 提供未签名的 Release `.hap`，独立签名清单 `ohos.json` 引导用户下载新版并自行签名安装。
+
 - 修复鸿蒙系统日历写入在真机调用 `calendar.getEvents` 传 `undefined` 触发 NAPI 类型错误的问题，并对齐未签名 `.hap` 用户自签分发说明及卡片/提醒/后台同步/实况窗动态包名读取。
 
 - 精简启动、页面、主题和游乐场索引，保留文件与测试入口，按任务指引查阅记忆和核对人工决策，并清理 `lib/theme/CLAUDE.md` 合并标记。

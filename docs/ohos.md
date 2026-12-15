@@ -13,7 +13,7 @@
 
 ## 测试渠道与系统限制
 
-[人工决策-2026-12-15 09:59:41] 鸿蒙版不公开发布。与 iOS 一样，项目仅提供未签名的 Release 安装包，用户自行签名安装。鸿蒙安装包的格式为 `.hap`。
+[人工决策-2026-12-15 09:59:41] 鸿蒙版不上架应用市场，也不通过 AGC 指定设备分发。与 iOS 一样，项目在 GitHub Releases 提供未签名的 Release 包，用户自行签名安装。
 
 客户端仅检查独立的 `ohos` 渠道。没有该渠道的签名清单时不提示更新，不使用安卓清单。版本以构建产物的 module.json 和系统返回的构建号为准。
 
@@ -31,14 +31,16 @@
 
 ### 分发准备
 
-维护者提供未签名的 Release `.hap`，不再为用户登记设备或申请 AGC 指定设备发布 Profile。日常测试包与独立存储测试包分开管理。
+从 [GitHub Releases](https://github.com/huverse/SuperXD/releases) 下载 `SuperXD-<版本>-ohos-unsigned.hap`（HarmonyOS 5+，arm64）。签名前可按发布页说明核对 SHA256SUMS 和来源证明。
 
 用户可用自己的调试证书或个人证书，配合与包名和设备匹配的描述文件签名安装。证书、私钥和描述文件保存在仓库外。后续更新也要自行签名，建议沿用原包名和签名。更换包名后，系统会隔离新旧应用的数据。更换签名可能无法覆盖安装，请先保留原安装并备份重要数据。
 
-构建号采用 pubspec.yaml 的加号后整数。当前 Flutter 鸿蒙工具会将版本名转成数字段，实际名称从 Release HAP 的 module.json 读取。生成独立更新清单前，先核对原包名 `com.superxd.superxd` 的未签名 Release HAP 和鸿蒙专用测试页。清单签名只用于校验更新信息，安装包仍需用户签名。清单会公开测试页地址，页面不得包含凭据或设备标识。以下命令只在本机生成和核验清单，不上传、不发布。
+生成独立清单 `ohos.json` 时，工具核对 Release HAP 的原包名 `com.superxd.superxd`、入口模块 `entry`、调试标记和 pubspec.yaml 加号后的构建号。清单中的版本名取自 module.json 的数字段，默认发布页指向 GitHub Release 标签 `v<pubspec 版本名>`，保留预发布后缀。清单签名只验证更新信息。
+
+可用 `--release-page <https-url>` 指定其他公开页面，兼容旧参数 `--test-page`，两者不能同时用。地址不能含账号、查询参数、片段或设备标识，也不能指向 APK。以下命令只在本机生成和核验清单。
 
 ```bash
-dart run tool/release_manifest.dart --channel ohos --hap "$OHOS_HAP" --test-page "$OHOS_TEST_PAGE" --notes "$NOTES" --out dist --signing-key "$SIGNING_KEY"
+dart run tool/release_manifest.dart --channel ohos --hap "$OHOS_HAP" --notes "$NOTES" --out dist --signing-key "$SIGNING_KEY"
 dart run tool/content_signing.dart check-release dist/ohos.json --channel ohos
 ```
 
@@ -51,7 +53,7 @@ PUB_HOSTED_URL=https://pub.dev flutter pub get
 PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh build hap --profile --no-codesign
 ```
 
-构建供自签的 Release 包时，将上面的 `--profile` 换成 `--release`，保留 `--no-codesign`。产物在 `build/ohos/hap/entry-default-unsigned.hap`。构建用 `tool/ohos/pubspec_overrides.ohos.yaml` 选择鸿蒙插件，结束时恢复原先的覆写、锁文件和 Flutter 依赖配置。一次只用一套 SDK 操作同一工作目录。若进程被强杀，请先检查本地覆写和锁文件，再用官方 Flutter 重新取依赖。
+构建供自签的 Release 包时，将上面的 `--profile` 换成 `--release --flavor alpha`，保留 `--no-codesign`。产物在 `build/ohos/hap/entry-default-unsigned.hap`。构建用 `tool/ohos/pubspec_overrides.ohos.yaml` 选择鸿蒙插件，结束时恢复原先的覆写、锁文件和 Flutter 依赖配置。一次只用一套 SDK 操作同一工作目录。若进程被强杀，请先检查本地覆写和锁文件，再用官方 Flutter 重新取依赖。
 
 测试应用账号等联网功能时，将自己的配置放在仓库外的 JSON 文件中，构建时追加 `--dart-define-from-file=文件路径`。变量名见 [从源码构建](../README.md)。未配置中转时，应用账号、联网挑战和片源规则等功能不可用。请勿上传含配置的构建日志、调试包或签名文件。
 
@@ -64,7 +66,9 @@ PUB_HOSTED_URL=https://pub.dev ./tool/ohos/flutter_ohos.sh build hap --profile -
 - ohos/pubspec.lock 固定 Dart 包。三份 Git 依赖使用完整提交号。构建若重新解析出其他版本会失败。
 - ohos/locks/oh-package-lock.json5 只保存由 OHPM 下载的包，包含来源和完整性值。SDK 引擎与本地插件使用相对路径，随构建模式和工作目录变化，不写入此清单。构建时挂到 entry 模块，完成后核对，退出时还原本机原件。
 - 需要升级时在独立副本中用鸿蒙 SDK 重新解析。确认依赖变更和许可后，把新的 Dart 锁文件写到 ohos/pubspec.lock，在有完整 entry 锁文件的副本中执行 python3 -B tool/ohos/check_lock.py --update。切勿在普通工作区用鸿蒙锁文件覆盖主仓锁文件。
-- CI 在仓库变量 OHOS_CLT_SHA256 配置后开启原生构建。公开下载地址使用仓库变量 OHOS_CLT_URL，需保密时使用同名 Secret，不在外部贡献者的 PR 中传递。下载限定 HTTPS 并核对 SHA-256，解压后再核对 version.txt 中的工具版本，当前与本机验证的 Linux x64 26.0.1.450 一致。缺少配置时仍运行隔离检查和工具测试，不视为已编译。
+- 仓库变量 `OHOS_CLT_SHA256` 启用云端鸿蒙构建。公开下载地址放仓库变量 `OHOS_CLT_URL`，私有地址放同名 Secret，需鉴权时另设 Secret `OHOS_CLT_AUTH_HEADER`（完整请求头）。外部 PR 拿不到机密。下载和重定向限定 HTTPS，核对 SHA-256 和 version.txt 中的 Linux x64 工具版本 26.0.1.450。
+- `ohos.yml` 构建未签名 Debug 和 Alpha Release 包，后者以 `ohos-unsigned-hap` 产物保存，文件名为 `SuperXD-alpha-ohos-unsigned.hap`。未配置校验值时仍运行隔离检查和工具测试。
+- `release.yml` 的可选 `ohos` 作业构建带生产配置的未签名 Alpha Release 包，核验独立清单，两者存入 `release-ohos`，符号另存。鸿蒙安装包随 GitHub Release 发布，提供校验和与来源证明。鸿蒙渠道只向中转上传 `ohos.json`。
 - 在 ohos 目录运行 codelinter -e error -f json -o /tmp/superxd-ohos-lint.json entry/src/main/ets，检查报告中的 error。部分工具版本写出错误仍返回成功，工作流另行检查 JSON。
 
 ### 包体与密钥

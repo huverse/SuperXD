@@ -63,10 +63,11 @@ void main() {
     expect(await reason({...envelope, 'signatures': [{...signature, 'keyId': 'nobody'}, signature]}), 'ok');
   });
 
+  const prefix = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+  String pem(List<int> der) => '-----BEGIN PRIVATE KEY-----\n${base64.encode(der)}\n-----END PRIVATE KEY-----\n';
+
   test('私钥文件：只认 openssl 生成的 Ed25519 PKCS#8 PEM，报错不带私钥内容', () {
     final seed = List.generate(32, (index) => index);
-    const prefix = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
-    String pem(List<int> der) => '-----BEGIN PRIVATE KEY-----\n${base64.encode(der)}\n-----END PRIVATE KEY-----\n';
     expect(seedFromPem(pem([...prefix, ...seed])), seed);
     for (final broken in [pem([...prefix, ...seed.take(31)]), pem([0x31, ...prefix.skip(1), ...seed]), 'not a key']) {
       expect(() => seedFromPem(broken), throwsA(isA<FormatException>().having((error) => error.message, 'message', isNot(contains(base64.encode(seed))))));
@@ -86,38 +87,75 @@ void main() {
       ],
     };
 
+    Future<void> buildHap(File hap, {int code = 27, bool debug = false, String bundle = 'com.superxd.superxd', String module = 'entry'}) async {
+      final raw = utf8.encode(jsonEncode({
+        'app': {'bundleName': bundle, 'debug': debug, 'versionCode': code, 'versionName': '1.0.0.27'},
+        'module': {'name': module},
+      }));
+      final archive = Archive()..addFile(ArchiveFile('module.json', raw.length, raw));
+      await hap.writeAsBytes(ZipEncoder().encode(archive));
+    }
+
     test('鸿蒙只接受构建号匹配的 Release 入口包，取实际版本名', () async {
       final dir = await Directory.systemTemp.createTemp('ohos-manifest-');
       addTearDown(() => dir.delete(recursive: true));
       final hap = File('${dir.path}/test.hap');
-      Future<void> build({bool debug = false, String bundle = 'com.superxd.superxd', String module = 'entry'}) async {
-        final raw = utf8.encode(jsonEncode({
-          'app': {'bundleName': bundle, 'debug': debug, 'versionCode': 27, 'versionName': '1.0.0.27'},
-          'module': {'name': module},
-        }));
-        final archive = Archive()..addFile(ArchiveFile('module.json', raw.length, raw));
-        await hap.writeAsBytes(ZipEncoder().encode(archive));
-      }
-      await build();
+      await buildHap(hap);
       expect(await ohosReleaseVersion(hap, 27), '1.0.0.27');
       await expectLater(ohosReleaseVersion(hap, 28), throwsFormatException);
-      await build(debug: true);
+      await buildHap(hap, debug: true);
       await expectLater(ohosReleaseVersion(hap, 27), throwsFormatException);
-      await build(bundle: 'com.superxd.superxd.sandbox');
+      await buildHap(hap, bundle: 'com.superxd.superxd.sandbox');
       await expectLater(ohosReleaseVersion(hap, 27), throwsFormatException);
-      await build(module: 'entry_test');
+      await buildHap(hap, module: 'entry_test');
       await expectLater(ohosReleaseVersion(hap, 27), throwsFormatException);
     });
 
-    test('鸿蒙不能签出安卓包或回退到原来的安卓发布页', () async {
+    test('鸿蒙清单只签 HTTPS 发布页，支持 GitHub Release 和自定义页面，不能跨渠道验签', () async {
       await expectLater(signReleaseManifest(manifest, channel: 'ohos', signers: [signing.release]), throwsFormatException);
       final pages = {...manifest, 'apks': <Map<String, Object?>>[]};
-      for (final url in [manifest['releasePage'], 'https://user:pass@example.test/', 'https://example.test/?token=private', 'http://example.test/']) {
-        await expectLater(signReleaseManifest({...pages, 'releasePage': url}, channel: 'ohos', signers: [signing.release]), throwsFormatException);
+      for (final url in [
+        'http://example.test/', 'https:///ohos', 'https://user@example.test/', 'https://example.test/?query', 'https://example.test/#fragment',
+        'https://example.test/app.apk', 'https://example.test/app.APK', 'https://EXAMPLE.test/', 'https://example.test/${'a' * 500}',
+      ]) {
+        await expectLater(signReleaseManifest({...pages, 'releasePage': url}, channel: 'ohos', signers: [signing.release]), throwsFormatException, reason: url);
       }
-      final signed = await signReleaseManifest({...pages, 'releasePage': 'https://example.test/ohos'}, channel: 'ohos', signers: [signing.release]);
-      await checkReleaseManifest(signed, channel: 'ohos', keys: signing.keys);
-      await expectLater(checkReleaseManifest(signed, channel: 'alpha', keys: signing.keys), throwsFormatException);
+      for (final url in [manifest['releasePage'], 'https://example.test/ohos']) {
+        final signed = await signReleaseManifest({...pages, 'releasePage': url}, channel: 'ohos', signers: [signing.release]);
+        await checkReleaseManifest(signed, channel: 'ohos', keys: signing.keys);
+        await expectLater(checkReleaseManifest(signed, channel: 'alpha', keys: signing.keys), throwsFormatException);
+      }
+    });
+
+    test('鸿蒙命令行按 pubspec 版本定位标签，允许单独指定发布页或旧参数，拒绝混用平台参数', () async {
+      final dir = await Directory.systemTemp.createTemp('ohos-cli-');
+      addTearDown(() => dir.delete(recursive: true));
+      final version = RegExp(r'^version: (\S+)\+(\d+)$', multiLine: true).firstMatch(await File('pubspec.yaml').readAsString())!;
+      final hap = File('${dir.path}/test.hap');
+      await buildHap(hap, code: int.parse(version[2]!));
+      final notes = await File('${dir.path}/notes.txt').writeAsString('更新说明');
+      final key = await File('${dir.path}/test.pem').writeAsString(pem([...prefix, ...List.filled(32, 1)]));
+      Future<void> run(List<String> args) => generateReleaseManifest([...args, '--notes', notes.path, '--out', dir.path, '--signing-key', key.path], keys: signing.keys);
+      final ohos = ['--channel', 'ohos', '--hap', hap.path];
+      final android = ['--apks', dir.path];
+      const page = 'https://example.test/ohos';
+      for (final flag in [null, '--release-page', '--test-page']) {
+        await run([...ohos, if (flag != null) ...[flag, page]]);
+        final signed = jsonDecode(await File('${dir.path}/ohos.json').readAsString()) as Map<String, Object?>;
+        expect(signed['versionName'], '1.0.0.27');
+        expect(signed['releasePage'], flag == null ? 'https://github.com/huverse/SuperXD/releases/tag/v${version[1]}' : page);
+        await checkReleaseManifest(signed, channel: 'ohos', keys: signing.keys);
+      }
+      for (final args in [
+        ['--channel', 'ohos'],
+        [...ohos, ...android],
+        [...ohos, '--release-page', page, '--test-page', page],
+        [...android, '--hap', hap.path],
+        [...android, '--release-page', page],
+        [...android, '--test-page', page],
+      ]) {
+        await expectLater(run(args), throwsA(isA<FormatException>().having((error) => error.message, 'message', startsWith('usage:'))));
+      }
     });
 
     test('每个架构各签一份：客户端按自己的架构验得过、拿到自己的安装包；明文字段原样留给旧客户端', () async {
