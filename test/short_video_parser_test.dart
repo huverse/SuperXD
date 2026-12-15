@@ -8,7 +8,6 @@ import 'package:http/testing.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/toolbox/short_video/media_json.dart';
 import 'package:superxd/toolbox/short_video/media_resource.dart';
-import 'package:superxd/toolbox/short_video/bugpk_video_parser.dart';
 import 'package:superxd/toolbox/short_video/svparse_video_parser.dart';
 import 'package:superxd/toolbox/short_video/parse_coordinator.dart';
 import 'package:superxd/toolbox/short_video/parse_http.dart';
@@ -41,34 +40,8 @@ void main() {
       expect(() => shortVideoInput(value), throwsA(isA<ToolboxException>()));
     }
   });
-  test('同服务抖音接口及聚合路由只由适配器决定，无教务Cookie', () async {
-    final paths = <String>[];
-    final parser = BugpkVideoParser(
-      client: MockClient((request) async {
-        paths.add(request.url.path);
-        expect(request.headers.containsKey('cookie'), isFalse);
-        expect(request.followRedirects, isFalse);
-        return http.Response(
-          jsonEncode({
-            'code': 200,
-            'data': {'url': 'https://cdn.example.com/video.mp4'},
-          }),
-          200,
-        );
-      }),
-    );
-    final result = await parser.resolve(input, ToolboxCancellation());
-    await parser.resolve(
-      Uri.parse('https://example.com/work'),
-      ToolboxCancellation(),
-    );
-    expect(paths, ['/api/douyin', '/api/short_videos']);
-    expect(result.resources.single.kind, MediaKind.video);
-    parser.close();
-  });
   test('图集、作者对象、实况配对与音乐契约归一化', () {
-    final parser = BugpkVideoParser();
-    final result = parser.normalize({
+    final result = normalizeMediaJson({
       'type': 'live',
       'author': {'name': '测试'},
       'images': ['https://cdn.example.com/a.jpg'],
@@ -80,16 +53,14 @@ void main() {
       ],
       'music': {'url': 'https://cdn.example.com/music.mp3'},
       'time': 1780000000,
-    }, input);
+    }, input, 'svparse');
     expect(result.author, '测试');
     expect(result.images, hasLength(1));
     expect(result.videos.single.pairedImageId, result.images.single.id);
     expect(result.audio, hasLength(1));
-    parser.close();
   });
   test('主视频带上来源给的原画、大小、时长与分辨率，越界或类型不对的当没给', () {
-    final parser = BugpkVideoParser();
-    final result = parser.normalize({
+    final result = normalizeMediaJson({
       'type': 'video',
       'url': 'https://cdn.example.com/a.mp4',
       'video_backup': ['https://cdn.example.com/b.mp4'],
@@ -98,11 +69,11 @@ void main() {
       'duration': 12.736,
       'width': 1080,
       'height': 1920,
-    }, input);
+    }, input, 'svparse');
     final [main, backup] = result.videos.toList();
     expect((main.quality, main.bytes, main.duration, main.width, main.height), ('原画', 1238455, const Duration(milliseconds: 12736), 1080, 1920));
     expect((backup.quality, backup.bytes, backup.duration, backup.width), (null, null, null, null), reason: '顶层字段只说主视频');
-    final odd = parser.normalize({
+    final odd = normalizeMediaJson({
       'type': 'video',
       'url': 'https://cdn.example.com/a.mp4',
       'quality': 'normal_720_0',
@@ -110,9 +81,8 @@ void main() {
       'duration': '12',
       'width': 0,
       'height': 99999,
-    }, input).videos.single;
+    }, input, 'svparse').videos.single;
     expect((odd.quality, odd.bytes, odd.duration, odd.width, odd.height), (null, null, null, null, null));
-    parser.close();
   });
   test('备用视频各带自己的画质、大小与宽高；画质只认原画、1080p 这类与 2K/4K', () {
     final result = normalizeMediaJson({
@@ -172,12 +142,12 @@ void main() {
     expect(logs, ['[Svparse] action=resolve errorType=BusinessCode code=429', '[Svparse] action=resolve errorType=BusinessCode code=404']);
     expect(logs.join(), isNot(contains('test-key')));
   });
-  test('来源按顺序登记：带密钥时 BugPK 新版在前，没带只有 BugPK', () {
+  test('仅保留 BugPK 新版来源：带密钥时登记 svparse，没带时不登记', () {
     final withKey = ShortVideoService.providers('test-key');
     final withoutKey = ShortVideoService.providers('');
-    expect([for (final provider in withKey) provider.source.id], ['svparse', 'bugpk']);
-    expect([for (final provider in withoutKey) provider.source.id], ['bugpk']);
-    for (final provider in [...withKey, ...withoutKey]) {
+    expect([for (final provider in withKey) provider.source.id], ['svparse']);
+    expect(withoutKey, isEmpty);
+    for (final provider in withKey) {
       provider.close();
     }
   });
@@ -196,7 +166,8 @@ void main() {
           'data': {'url': url},
         }),
     ]) {
-      final parser = BugpkVideoParser(
+      final parser = SvparseVideoParser(
+        key: 'test-key',
         client: MockClient((_) async => http.Response(body, 200)),
       );
       await expectLater(
@@ -211,7 +182,8 @@ void main() {
       http.Response('', 429, headers: {'retry-after': '99999'}),
       http.Response('x' * (ParseHttp.payloadLimit + 1), 200),
     ]) {
-      final parser = BugpkVideoParser(
+      final parser = SvparseVideoParser(
+        key: 'test-key',
         client: MockClient((_) async => response),
       );
       await expectLater(
@@ -224,7 +196,8 @@ void main() {
   test('超时覆盖响应体并abort，取消无需等超时', () async {
     for (final cancel in [false, true]) {
       final transport = _StalledClient();
-      final parser = BugpkVideoParser(
+      final parser = SvparseVideoParser(
+        key: 'test-key',
         client: transport,
         timeout: const Duration(milliseconds: 30),
       );

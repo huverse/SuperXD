@@ -17,7 +17,7 @@ String? _quality(Object? value) => switch (value) {
 // 外部输入：只认范围内的正数，不对就当没给。
 num? _positive(Object? value, num max) => value is num && value > 0 && value <= max ? value : null;
 
-// BugPK 两个接口（api.bugpk.com 的抖音接口与 api-new.ifphp.com 的 svparse）共用的「统一 JSON 格式」归一化：
+// BugPK 新版（api-new.ifphp.com 的 svparse）统一 JSON 格式归一化：
 // 顶层 type/title/desc/author/cover/url/quality/duration/size/width/height 说的是主视频，video_backup 每项带自己的
 // url/quality/size/width/height，另有 images、live_photo（图与视频配对）与 music。媒体地址只认公网 https，流媒体清单不收。
 ParseResult normalizeMediaJson(Map<String, dynamic> data, Uri sourceUrl, String providerId) {

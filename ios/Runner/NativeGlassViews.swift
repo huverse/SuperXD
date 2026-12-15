@@ -78,15 +78,24 @@ final class NativeTabBar: NSObject, UITabBarDelegate {
     let shift = CGFloat(arguments["shift"] as? Double ?? 0)
     let cover = CGFloat(arguments["cover"] as? Double ?? .greatestFiniteMagnitude)
     let visible = arguments["visible"] as? Bool != false
+    let rawOpacity = arguments["opacity"] as? Double
+    let alpha = CGFloat(rawOpacity.map { min(max($0, 0), 1) } ?? (visible ? 1 : 0))
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     bar.transform = CGAffineTransform(translationX: shift, y: 0)
     host.cover = cover
     CATransaction.commit()
-    bar.isUserInteractionEnabled = visible && arguments["interactive"] as? Bool == true
-    let alpha: CGFloat = visible ? 1 : 0
-    if host.alpha != alpha {
-      UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) { self.host.alpha = alpha }
+    bar.isUserInteractionEnabled = visible && alpha >= 0.5 && arguments["interactive"] as? Bool == true
+    if rawOpacity != nil {
+      host.layer.removeAnimation(forKey: "opacity")
+      host.alpha = alpha
+    } else if host.alpha != alpha {
+      if host.alpha > 0 && host.alpha < 1 {
+        host.layer.removeAnimation(forKey: "opacity")
+        host.alpha = alpha
+      } else {
+        UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) { self.host.alpha = alpha }
+      }
     }
   }
 

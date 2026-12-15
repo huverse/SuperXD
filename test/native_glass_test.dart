@@ -274,6 +274,44 @@ void main() {
     expect(calls.last.method, 'hide');
   }, variant: _ios);
 
+  testWidgets('系统底栏支持连续显形进度：开屏溶解期间逐帧透传 opacity，完成后恢复常态', (tester) async {
+    final calls = <MethodCall>[];
+    const tabBar = MethodChannel('superxd/tab_bar');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(tabBar, (call) async {
+      calls.add(call);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(tabBar, null));
+    Map<Object?, Object?> geometry() => calls.lastWhere((call) => call.method == 'geometry').arguments as Map;
+    final reveal = ValueNotifier<double>(0.0);
+    addTearDown(reveal.dispose);
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(body: Align(
+        alignment: Alignment.bottomCenter,
+        child: SizedBox(height: 84, child: NativeTabBar(
+          selected: 0,
+          reveal: reveal,
+          items: const [NativeTabItem(title: '今天', icon: CampusIcons.today, selectedIcon: CampusIcons.todaySelected)],
+          onSelected: (_) {},
+          onHeight: (_) {},
+        )),
+      )),
+    ));
+    expect(geometry()['visible'], isFalse);
+    expect(geometry().containsKey('opacity'), isFalse);
+    reveal.value = 0.45;
+    await tester.pump();
+    expect(geometry()['visible'], isTrue);
+    expect(geometry()['opacity'], closeTo(0.45, 1e-6));
+    reveal.value = 1.0;
+    await tester.pump();
+    expect(geometry()['visible'], isTrue);
+    expect(geometry().containsKey('opacity'), isFalse);
+    await tester.pumpWidget(const SizedBox());
+  }, variant: _ios);
+
   // [人工决策] 见 local/display_settings.dart 的 systemFont（10-27 起 iOS 默认改回 Maple）。
   // 安卓 11-10 起也有系统字体（人工决策见 display_settings.dart 的 systemFont），手机以外的平台没有。
   test('系统字体：iOS 与安卓新装默认 Maple、都可选系统字体，别的平台没有这一项', () async {

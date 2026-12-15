@@ -31,6 +31,8 @@ export interface SuperXdTabBarSnapshot {
   cover: number;
   visible: boolean;
   interactive: boolean;
+  opacity: number;
+  explicitOpacity: boolean;
   supportsFloatingHds: boolean;
 }
 
@@ -84,6 +86,8 @@ export class SuperXdTabBarCoordinator {
     cover: 100000,
     visible: false,
     interactive: false,
+    opacity: 0,
+    explicitOpacity: false,
     supportsFloatingHds: deviceInfo.sdkApiVersion >= 23,
   };
 
@@ -104,6 +108,8 @@ export class SuperXdTabBarCoordinator {
       cover: this.state.cover,
       visible: this.state.visible,
       interactive: this.state.interactive,
+      opacity: this.state.opacity,
+      explicitOpacity: this.state.explicitOpacity,
       supportsFloatingHds: this.state.supportsFloatingHds,
     };
   }
@@ -133,11 +139,20 @@ export class SuperXdTabBarCoordinator {
     this.emit();
   }
 
-  applyGeometry(shift: number, cover: number, visible: boolean, interactive: boolean): void {
+  applyGeometry(
+    shift: number,
+    cover: number,
+    visible: boolean,
+    interactive: boolean,
+    opacity: number = visible ? 1 : 0,
+    explicitOpacity: boolean = false
+  ): void {
     this.state.shift = shift;
     this.state.cover = cover;
     this.state.visible = visible;
     this.state.interactive = interactive;
+    this.state.opacity = Math.max(0, Math.min(1, opacity));
+    this.state.explicitOpacity = explicitOpacity;
     this.emit();
   }
 
@@ -145,6 +160,8 @@ export class SuperXdTabBarCoordinator {
     this.state.mounted = false;
     this.state.visible = false;
     this.state.interactive = false;
+    this.state.opacity = 0;
+    this.state.explicitOpacity = false;
     this.state.items = [];
     this.lastReportedHeight = 0;
     this.emit();
@@ -244,7 +261,10 @@ export class SuperXdTabBarPlugin implements FlutterPlugin, MethodCallHandler {
         const cover = (call.argument('cover') as number | null) ?? 100000;
         const visible = call.argument('visible') !== false;
         const interactive = call.argument('interactive') === true;
-        coordinator.applyGeometry(shift, cover, visible, interactive);
+        const rawOpacity = call.argument('opacity') as number | null;
+        const hasExplicitOpacity = typeof rawOpacity === 'number' && !Number.isNaN(rawOpacity);
+        const opacity = hasExplicitOpacity ? Math.max(0, Math.min(1, rawOpacity)) : (visible ? 1 : 0);
+        coordinator.applyGeometry(shift, cover, visible, interactive, opacity, hasExplicitOpacity);
         result.success(null);
         break;
       }

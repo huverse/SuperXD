@@ -128,7 +128,7 @@ SuperXD 一开始只是看课表和成绩的客户端，现在是一个校园全
 
 - 粘贴作品的分享文案或链接，解析出视频或图集（支持 30 多个平台），写出来源给的画质、大小、时长和分辨率；预览后下载，进度原地显示，可暂停、继续。
 - 下载的文件存到 Download/SuperXD（iOS 存进相册），归你所有，卸载应用也不删。
-- 解析依赖第三方服务 BugPK（新版与旧版两个接口），每个来源第一次用之前单独征得同意；自动模式按顺序试已同意的来源。
+- 解析依赖第三方服务 BugPK 新版（`api-new.ifphp.com`），第一次使用前单独征得同意。
 - 解析历史只存本机（最多 80 条、30 天，可以关掉）；可以把作品分享给私信好友，只发原链接和标题，对方在自己的手机上重新解析。
 - 请只处理本人或已获授权的作品。
 
@@ -352,7 +352,7 @@ flutter run
 | :-- | :-- |
 | `--dart-define=SUPERXD_RELAY=https://地址:端口` | 自建中转：私信、学习通代签、应用账号、应用内更新、电影院片源规则等 |
 | `--dart-define=SUPERXD_AMAP_WEB_KEY=<key>` 与 `--dart-define=SUPERXD_AMAP_WEB_SECRET=<安全密钥>` | 学习通位置签到的地图（高德开放平台「Web 端（JS API）」类型的 key，两个一起传） |
-| `--dart-define=SUPERXD_SVPARSE_KEY=<key>` | 视频解析的 BugPK 新版来源，不传时只有 BugPK 一个来源 |
+| `--dart-define=SUPERXD_SVPARSE_KEY=<key>` | 视频解析的 BugPK 新版来源，不传时不登记视频解析来源 |
 
 中转服务的开发、测试与部署见 [server/README.md](server/README.md)；签名、版本与发版流程见 [CONTRIBUTING.md](CONTRIBUTING.md)；截图入口是 [tool/readme_demo.dart](tool/readme_demo.dart)。
 
