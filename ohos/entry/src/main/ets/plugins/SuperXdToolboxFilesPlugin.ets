@@ -1,5 +1,5 @@
 import { nativeErrorCode } from './NativeError';
-import { common, Want } from '@kit.AbilityKit';
+import { common, Want, wantConstant } from '@kit.AbilityKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { filePreview } from '@kit.PreviewKit';
@@ -211,7 +211,7 @@ export class SuperXdToolboxFilesPlugin implements FlutterPlugin, MethodCallHandl
     });
   }
 
-  private handleOpen(call: MethodCall, result: MethodResult): void {
+  private async handleOpen(call: MethodCall, result: MethodResult): Promise<void> {
     const abilityCtx = SuperXdHostState.getInstance().getAbilityContext();
     const rawUri = call.argument('uri') as string | null;
     const mimeType = (call.argument('mimeType') as string | null) ?? '*/*';
@@ -220,28 +220,34 @@ export class SuperXdToolboxFilesPlugin implements FlutterPlugin, MethodCallHandl
       return;
     }
     const targetUri = rawUri.startsWith('file://') ? rawUri : fileUri.getUriFromPath(rawUri);
-    const title = decodeURIComponent(targetUri.slice(targetUri.lastIndexOf('/') + 1));
-
-    filePreview.canPreview(abilityCtx, targetUri).then((supported: boolean) => {
-      if (supported) {
+    try {
+      if (await filePreview.canPreview(abilityCtx, targetUri)) {
         const previewInfo: filePreview.PreviewInfo = {
-          title: title,
+          title: decodeURIComponent(targetUri.slice(targetUri.lastIndexOf('/') + 1)),
           uri: targetUri,
           mimeType: mimeType,
         };
-        return filePreview.openPreview(abilityCtx, previewInfo);
+        await filePreview.openPreview(abilityCtx, previewInfo);
+        result.success(null);
+        return;
       }
+      hilog.warn(0x0000, TAG, 'PreviewKit unsupported, falling back to viewData');
+    } catch (err) {
+      hilog.warn(0x0000, TAG, 'PreviewKit failed code=%{public}d, falling back to viewData', nativeErrorCode(err));
+    }
+
+    try {
       const want: Want = {
         action: 'ohos.want.action.viewData',
         uri: targetUri,
         type: mimeType,
+        flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
       };
-      return abilityCtx.startAbility(want);
-    }).then(() => {
+      await abilityCtx.startAbility(want);
       result.success(null);
-    }).catch((err: Object) => {
+    } catch (err) {
       hilog.error(0x0000, TAG, 'open failed code=%{public}d', nativeErrorCode(err));
       result.error('FILE_OPERATION', '文件打开失败', null);
-    });
+    }
   }
 }
