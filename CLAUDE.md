@@ -123,6 +123,7 @@
 
 # 平台与工具入口
 
+- 鸿蒙下载与导出文件的预览、系统打开和只读授权由 test_toolbox_files.mjs 守护。
 - 鸿蒙未签名包自签安装与验收见 docs/ohos.md 和 tool/ohos。日历读写与自签包名由 test_calendar.mjs、test_schedule.mjs 守护。revisions.env 锁 SDK，flutter_ohos.sh 隔离并恢复依赖。EntryAbility.ets 设置字形光栅化。ohos_walk_catalog_test.dart 查入口，device_walk.py、frame_metrics.py、walk_report.py 查前台、帧时序和逐路径上屏。
 - sandbox.py、run_sandbox.py、OpenHarmonyTestRunner.ets 仅在独立包验证迁移和后台交接。check_lock.py 查 OHPM 外部包，check_hap.py 查 Release 体积、模型与明文地址。对应 test_sandbox.py、test_check_lock.py、test_check_hap.py、test_device_walk.py、test_flutter_ohos.py。存储、方向与交接见 test_vault.mjs、test_orientation.mjs、test_work.mjs。
 - 教务对拍与配额见 edu_script_kingo_test.dart、edu_script_pacing_test.dart。edu_runner.dart 用合成样本离线验证，见 edu_runner_test.dart。edu_types.dart 从 platform.md 生成 types/edu_plugin.d.ts，edu_plugin_pack.dart 确定性打包。投稿和分发见 edu_repository.dart、edu_scan.mjs、edu_scan_test.mjs、edu_stage.dart。

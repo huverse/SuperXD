@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 修复鸿蒙打开下载或导出文件时的「预览失败」问题。PreviewKit 不支持或预览失败时，改用系统打开并授予文件只读权限（`FLAG_AUTH_READ_URI_PERMISSION`）。
 - 鸿蒙云端构建支持在 GitHub Releases 提供未签名的 Release `.hap`，独立签名清单 `ohos.json` 引导用户下载新版并自行签名安装。
 
 - 修复鸿蒙系统日历写入在真机调用 `calendar.getEvents` 传 `undefined` 触发 NAPI 类型错误的问题，并对齐未签名 `.hap` 用户自签分发说明及卡片/提醒/后台同步/实况窗动态包名读取。
