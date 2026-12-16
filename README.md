@@ -219,7 +219,7 @@ SuperXD 一开始只是看课表和成绩的客户端，现在是一个校园全
 
 以下记录当前实现与实际验证范围。
 
-- **阶段**：个人开发的 Alpha 公开测试版，2026-10 起公开。验证以安卓模拟器为主，只在少数真机上走过部分功能；没有 Mac，iOS 只在 CI 里编译、在模拟器上冒烟，iOS 上的结论只靠测试者的 iPhone 回报。
+- **阶段**：个人开发的 Spring 正式发行版（自 2.0.0-spring.1 起，由 2026-10 公开的 Alpha 测试版平滑演进，保留同包名与签名供老用户无损升级）。验证覆盖安卓、原生鸿蒙真机（Mate 80 Pro Max）与 iOS CI 编译/模拟器冒烟，iOS 真机结论来自测试者回报。
 - **学校适配范围**：内置青果适配支持自己添加同协议学校。开发者模式还可从文件安装本机脚本适配，操作见[常见问题](docs/faq.md)。仅山东现代学院有真实教务验证，其他学校的协议版本可能不同，自填地址不等于已验证可用。签名目录、下载和更新机制已接入，目前尚未上架学校或插件。内置学校统一身份认证使用 HTTPS，青果教务仍使用 HTTP 明文，自己添加的按所填地址使用 HTTP 或 HTTPS；请只填学校官方地址，在可信网络登录。
 - **住理生活**：只在一所学校实测过，云端和蓝牙都有的设备两路都开关过水，真实充值也到账了。抽样里大多数设备只有蓝牙，这类设备还没在真机上开过水；iOS 上支付宝付完跳回应用也还没验过。
 - **胖乖生活**：百宝箱「生活」里的第二个子模块（共享洗衣机、吹风机扫码或按附近门店找到后下单、用支付宝付款，饮水机锁机取水与水卡充值），碰真钱，已全量开放；真机上登录与饮水机锁机走过，人机验证（网易易盾）、附近门店的定位、支付宝付款与付完开机、取水扣费还没在真机上走过，iOS 上没验过。
@@ -346,7 +346,7 @@ flutter test
 flutter run
 ```
 
-默认构建开发包（包名 `com.superxd.superxd`），可以和 Releases 里的 SuperXD Alpha 同时安装，数据不共享。下面几个构建参数不传时，对应功能不可用，其余照常：
+默认构建开发包（包名 `com.superxd.superxd`），可以和 Releases 里的 SuperXD Spring（包名 `com.superxd.superxd.alpha`）同时安装，数据不共享。下面几个构建参数不传时，对应功能不可用，其余照常：
 
 | 参数 | 用途 |
 | :-- | :-- |
@@ -393,7 +393,8 @@ SuperXD 以 [GNU GPL v3.0](LICENSE) 开源，版权所有 (C) 2026 Galaxyous。�
 - `lib/theme/curve_geometry.dart` 中的曲线加载动画改编自 [Paidax01/math-curve-loaders](https://github.com/Paidax01/math-curve-loaders)，上游未附开源许可，本项目已获作者授权使用。再分发本项目或其修改版时，请自行取得授权，或移除、替换这部分代码。
 - 字体 Maple Mono NF CN（随安装包）与 Noto Serif SC（选用时从中转下载）按 SIL Open Font License 1.1 分发，都已裁剪到常用汉字与界面符号；侧栏左上角的 Newsreader 斜体同为 OFL，只留「SuperXD」七个字母（见 tool/font_subset.py 与 assets/third_party_notices.txt）。
 - 测试期临时图标（android/app/src/main/res 下的 ic_launcher 与 ic_launcher_background，以及「关于」页用的 assets/app_icon.webp）使用动画《Charlotte》角色画面，版权归原权利人所有（©VisualArt's/Key/Charlotte Project），仅供测试期间临时使用，正式版前替换为原创图标。
-- 开屏画作（assets/paintings 下的图片）由本项目作者用 AI 生成（仿莫奈、梵高风格），版权所有 (C) 2026 Galaxyous，保留所有权利，仅随本应用分发，可以在应用里存作个人壁纸；再分发本项目或其修改版时，请移除或替换这些画作。画中如出现第三方作品的角色形象，其权利归原权利人所有，权利人要求时立即移除。README 截图里的海报与视频封面就是这些画作。
+- 开屏画作（assets/paintings 下的静态画作）由本项目作者用 AI 生成（仿莫奈、梵高风格），版权所有 (C) 2026 Galaxyous，保留所有权利，仅随本应用分发，可以在应用里存作个人壁纸；再分发本项目或其修改版时，请移除或替换这些画作。画中如出现第三方作品的角色形象，其权利归原权利人所有，权利人要求时立即移除。README 截图里的海报与视频封面就是这些画作。
+- 限时动态开屏（assets/paintings/spring_2026_world.mp4 及对应预览静帧）取自第三方宣传影像片段，画面版权归原权利人所有，仅作 7 天限时非商用展示，不随本项目以 GPL 授权；再分发本项目或其修改版时请移除或替换，权利人要求时立即移除。
 - 支付宝 SDK、安卓与 iOS 的网易易盾行为式验证码、华为与荣耀的广告标识 SDK 及高德地图 JS API 按各自厂商条款使用。鸿蒙易盾 HAR 标注 Apache-2.0，在线验证服务仍按易盾条款使用。
 - 其他第三方组件按各自许可使用，清单见 [assets/third_party_notices.txt](assets/third_party_notices.txt)。
 

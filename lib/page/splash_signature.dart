@@ -215,10 +215,12 @@ class SplashSignature {
 // 把签名按比例放进给定大小、居中，线宽随签名缩放。墨色沿书写方向（从左到右）从 ink.$1 渐变到 ink.$2。
 // weight 是线宽倍数：画得小时（侧栏顶上高 34）按比例缩下来笔画只剩一像素多，要相对加粗才不发虚（同字体的光学尺寸）；开屏是 1。
 class SplashSignaturePainter extends CustomPainter {
-  const SplashSignaturePainter({required this.progress, required this.ink, this.weight = 1});
+  const SplashSignaturePainter({required this.progress, required this.ink, this.weight = 1, this.glow = false});
   final double progress;
   final (Color, Color) ink;
   final double weight;
+  // 深色夜空动态开屏下叠一层极轻的宽笔触柔和微光（无 MaskFilter 离屏模糊，保持 120fps）。
+  final bool glow;
 
   static ((Color, Color), Shader)? _cachedShader;
 
@@ -239,6 +241,18 @@ class SplashSignaturePainter extends CustomPainter {
       ..translate((size.width - bounds.width * scale) / 2, (size.height - bounds.height * scale) / 2)
       ..scale(scale)
       ..translate(-bounds.left, -bounds.top);
+    if (glow) {
+      signature.paint(
+        canvas,
+        progress,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round
+          ..strokeWidth = _weight * weight * 2.2
+          ..color = ink.$1.withValues(alpha: .16),
+      );
+    }
     signature.paint(
       canvas,
       progress,
@@ -253,5 +267,6 @@ class SplashSignaturePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(SplashSignaturePainter oldDelegate) => oldDelegate.progress != progress || oldDelegate.ink != ink || oldDelegate.weight != weight;
+  bool shouldRepaint(SplashSignaturePainter oldDelegate) =>
+      oldDelegate.progress != progress || oldDelegate.ink != ink || oldDelegate.weight != weight || oldDelegate.glow != glow;
 }

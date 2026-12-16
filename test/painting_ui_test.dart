@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 
+import 'package:superxd/domain/limited_splash.dart';
 import 'package:superxd/domain/painting.dart';
 import 'package:superxd/local/painting_library.dart';
 import 'package:superxd/page/about_page.dart';
@@ -70,6 +71,10 @@ class _TickingState extends State<_Ticking> with SingleTickerProviderStateMixin 
 }
 
 void main() {
+  // 固定时间在限时动态开屏档期之外，避免常规开屏画作画廊与全屏缩放测试随系统日期波动。
+  setUp(() => debugLimitedSplashNowOverride = DateTime.utc(2026, 12, 10));
+  tearDown(() => debugLimitedSplashNowOverride = null);
+
   Widget splash(Future<void> ready, GlobalKey appKey) => PaintingSplash(
     painting: _painting,
     image: MemoryImage(_png),

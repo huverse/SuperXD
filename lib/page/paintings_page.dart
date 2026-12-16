@@ -6,14 +6,18 @@ import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/limited_splash.dart';
 import 'package:superxd/domain/painting.dart';
+import 'package:superxd/page/dynamic_splash.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_material.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/glass_panel.dart';
@@ -93,11 +97,27 @@ class _PaintingsPageState extends State<PaintingsPage> {
     await popped;
   }
 
+  Future<void> _replayLimited(LimitedSplash splash) async {
+    await Navigator.of(context).push(DynamicSplashReplayRoute(splash: splash));
+  }
+
+  Future<void> _toggleLimited(bool enabled) async {
+    try {
+      await widget.gallery.setLimitedSplashEnabled(enabled);
+      if (mounted) setState(() {});
+    } catch (error, stack) {
+      campusLog('[Painting] action=limited_splash errorType=${error.runtimeType}\n$stack');
+      if (mounted) showCampusToast(context, '保存失败，请重试');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final secondary = TextStyle(fontSize: 14, color: palette.onSurfaceVariant);
     final current = widget.gallery.current?.id;
+    final now = debugLimitedSplashNowOverride ?? DateTime.now();
+    final limited = activeLimitedSplash(now);
     return Scaffold(
       appBar: AppBar(
         leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
@@ -117,6 +137,99 @@ class _PaintingsPageState extends State<PaintingsPage> {
         builder: (context, _) => ListView(
           padding: campusScrollPadding(context, const EdgeInsets.all(16)),
           children: [
+            if (limited != null)
+              CampusSurface(
+                margin: const EdgeInsets.only(bottom: CampusGap.large),
+                padding: EdgeInsets.zero,
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Semantics(
+                    button: true,
+                    label: '重温限时开屏《${limited.title}》',
+                    child: GestureDetector(
+                      onTap: () => _replayLimited(limited),
+                      child: AspectRatio(
+                        aspectRatio: limited.aspect,
+                        child: Stack(fit: StackFit.expand, children: [
+                          LayoutBuilder(
+                            builder: (context, constraints) => Image.asset(
+                              limited.posterAsset,
+                              fit: BoxFit.cover,
+                              cacheWidth: math.min(limited.width, (constraints.maxWidth * MediaQuery.devicePixelRatioOf(context)).round()),
+                              filterQuality: FilterQuality.medium,
+                              excludeFromSemantics: true,
+                            ),
+                          ),
+                          Positioned(
+                            top: CampusGap.medium,
+                            left: CampusGap.medium,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF141A22).withValues(alpha: .68),
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(color: Colors.white.withValues(alpha: .22)),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.small),
+                                child: Text(
+                                  '限时 7 天 · 剩余 ${limited.remainingDaysAt(now)} 天',
+                                  maxLines: 1,
+                                  style: const TextStyle(color: Colors.white, fontSize: CampusFontSize.secondary, fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Center(
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF141A22).withValues(alpha: .54),
+                                shape: BoxShape.circle,
+                                border: Border.all(color: Colors.white.withValues(alpha: .36)),
+                              ),
+                              child: const Padding(
+                                padding: EdgeInsets.all(CampusGap.medium),
+                                child: CampusIcon(CampusIcons.resume, color: Colors.white),
+                              ),
+                            ),
+                          ),
+                        ]),
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.medium, CampusGap.medium, CampusGap.medium),
+                    child: Row(children: [
+                      Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text('《${limited.title}》', style: TextStyle(fontSize: CampusFontSize.body, fontWeight: FontWeight.w600, color: palette.onSurface)),
+                        const SizedBox(height: CampusGap.hairline),
+                        DotSeparatedText(
+                          [
+                            limited.note,
+                            if (current == null && widget.gallery.limitedSplashEnabled) '这次开屏',
+                            if (!widget.gallery.limitedSplashEnabled) '不在开屏播放',
+                            '剩余 ${limited.remainingDaysAt(now)} 天',
+                          ].join(' · '),
+                          style: secondary,
+                        ),
+                      ])),
+                      OutlinedButton.icon(
+                        onPressed: () => _replayLimited(limited),
+                        icon: const CampusIcon(CampusIcons.resume),
+                        label: const Text('重温'),
+                      ),
+                    ]),
+                  ),
+                  Divider(height: 1, indent: CampusGap.large, endIndent: CampusGap.large, color: palette.outline.withValues(alpha: .35)),
+                  CampusSwitchTile(
+                    title: const Text('冷启动时播放'),
+                    subtitle: Text(
+                      widget.gallery.limitedSplashEnabled ? '档期内优先展示，关闭后恢复下方画作轮换' : '已关闭，冷启动按下方静态画作轮换',
+                      style: secondary,
+                    ),
+                    value: widget.gallery.limitedSplashEnabled,
+                    onChanged: _toggleLimited,
+                  ),
+                ]),
+              ),
             for (final painting in widget.gallery.arranged)
               CampusSurface(
                 margin: const EdgeInsets.only(bottom: 16),
@@ -198,26 +311,56 @@ class _PaintingOrderPageState extends State<PaintingOrderPage> {
     unawaited(_save());
   }
 
+  Future<void> _toggleLimited(bool enabled) async {
+    try {
+      await widget.gallery.setLimitedSplashEnabled(enabled);
+      if (mounted) setState(() {});
+    } catch (error, stack) {
+      campusLog('[Painting] action=limited_splash errorType=${error.runtimeType}\n$stack');
+      if (mounted) showCampusToast(context, '保存失败，请重试');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
+    final limited = activeLimitedSplash();
     return Scaffold(
       appBar: AppBar(
         leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
         title: const Text('播放顺序'),
       ),
-      body: CampusScrollFade(child: SafeArea(bottom: false, child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: ReorderableListView.builder(
-        buildDefaultDragHandles: false,
-        padding: campusScrollPadding(context, const EdgeInsets.all(16)),
-        // 拖起的卡片保持圆角，投影只画在卡片本身（让出下边距），同学习通账号排序。
-        proxyDecorator: (child, index, animation) => Stack(children: [
-          Positioned.fill(bottom: 8, child: FadeTransition(
-            opacity: animation,
-            child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(24), boxShadow: campusFloatingShadow)),
-          )),
-          child,
-        ]),
-        itemCount: _order.length,
+      body: CampusScrollFade(child: SafeArea(bottom: false, child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: Column(
+        children: [
+          if (limited != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.large, CampusGap.large, 0),
+              child: CampusSurface(
+                padding: EdgeInsets.zero,
+                child: CampusSwitchTile(
+                  title: Text('《${limited.title}》'),
+                  subtitle: DotSeparatedText(
+                    '限时 7 天动态开屏 · ${widget.gallery.limitedSplashEnabled ? '优先于下方轮换' : '已关闭'}',
+                    style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.onSurfaceVariant),
+                  ),
+                  value: widget.gallery.limitedSplashEnabled,
+                  onChanged: _toggleLimited,
+                ),
+              ),
+            ),
+          Expanded(
+            child: ReorderableListView.builder(
+              buildDefaultDragHandles: false,
+              padding: campusScrollPadding(context, const EdgeInsets.all(16)),
+              // 拖起的卡片保持圆角，投影只画在卡片本身（让出下边距），同学习通账号排序。
+              proxyDecorator: (child, index, animation) => Stack(children: [
+                Positioned.fill(bottom: 8, child: FadeTransition(
+                  opacity: animation,
+                  child: DecoratedBox(decoration: BoxDecoration(borderRadius: BorderRadius.circular(24), boxShadow: campusFloatingShadow)),
+                )),
+                child,
+              ]),
+              itemCount: _order.length,
         onReorderItem: (oldIndex, newIndex) {
           setState(() => _order.insert(newIndex, _order.removeAt(oldIndex)));
           unawaited(_save());
@@ -259,6 +402,9 @@ class _PaintingOrderPageState extends State<PaintingOrderPage> {
             ),
           );
         },
+            ),
+          ),
+        ],
       ))))),
     );
   }

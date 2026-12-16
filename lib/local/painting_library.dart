@@ -15,8 +15,17 @@ typedef PaintingPublish = Future<bool> Function(File picture, String filename);
 // 记上次开屏用的哪一幅、用户排的顺序与不播的几幅（设备级，切换账号保留；只记清单里有的 id，大小随清单封顶）；
 // 先写临时文件再改名、一次写完一份，读到坏文件当没有记录（按清单顺序、全都播，从第一幅开始）。
 class PaintingLibrary implements PaintingGallery {
-  PaintingLibrary._(this.paintings, this._bundle, this._memory, this._temporary, this._publish, this._last, List<String> order, Set<String> muted)
-    : _order = order, _muted = muted;
+  PaintingLibrary._(
+    this.paintings,
+    this._bundle,
+    this._memory,
+    this._temporary,
+    this._publish,
+    this._last,
+    List<String> order,
+    Set<String> muted,
+    this._limitedEnabled,
+  ) : _order = order, _muted = muted;
   @override
   final List<Painting> paintings;
   final AssetBundle _bundle;
@@ -26,6 +35,7 @@ class PaintingLibrary implements PaintingGallery {
   String? _last;
   List<String> _order;
   Set<String> _muted;
+  bool _limitedEnabled;
   Painting? _current;
   Future<void> _writing = Future.value();
 
@@ -39,6 +49,7 @@ class PaintingLibrary implements PaintingGallery {
     String? last;
     var order = const <String>[];
     var muted = const <String>{};
+    var limitedEnabled = true;
     try {
       if (await memory.exists()) {
         final json = jsonDecode(await memory.readAsString());
@@ -47,6 +58,7 @@ class PaintingLibrary implements PaintingGallery {
           final known = {for (final painting in paintings) painting.id};
           if (json['order'] case final List<Object?> list) order = [...{for (final id in list) if (id is String && known.contains(id)) id}];
           if (json['muted'] case final List<Object?> list) muted = {for (final id in list) if (id is String && known.contains(id)) id};
+          if (json['limitedEnabled'] is bool) limitedEnabled = json['limitedEnabled'] as bool;
         }
       }
     } catch (error, stack) {
@@ -54,12 +66,20 @@ class PaintingLibrary implements PaintingGallery {
     }
     // 记录里一幅都不播（坏记录或清单变了）时当全都播。
     if (paintings.every((painting) => muted.contains(painting.id))) muted = const {};
-    return PaintingLibrary._(paintings, bundle, memory, temporary, publish, last, order, muted);
+    return PaintingLibrary._(paintings, bundle, memory, temporary, publish, last, order, muted, limitedEnabled);
   }
 
   // 测试用：轮换记录只在内存里；不给 publish 时不存图。
-  PaintingLibrary.memory(List<Painting> paintings, {String? last, List<String> order = const [], Set<String> muted = const {}, AssetBundle? bundle, Directory? temporary, PaintingPublish? publish})
-    : this._(paintings, bundle ?? rootBundle, null, temporary, publish, last, order, muted);
+  PaintingLibrary.memory(
+    List<Painting> paintings, {
+    String? last,
+    List<String> order = const [],
+    Set<String> muted = const {},
+    bool limitedEnabled = true,
+    AssetBundle? bundle,
+    Directory? temporary,
+    PaintingPublish? publish,
+  }) : this._(paintings, bundle ?? rootBundle, null, temporary, publish, last, order, muted, limitedEnabled);
 
   // 用户排的顺序在前，清单里新加的（没排过的）按清单顺序接在后面。
   @override
@@ -80,6 +100,17 @@ class PaintingLibrary implements PaintingGallery {
     _order = ordered;
     _muted = kept;
     campusLog('[Painting] action=arrange order=${ordered.length} muted=${kept.length}');
+    await _write();
+  }
+
+  @override
+  bool get limitedSplashEnabled => _limitedEnabled;
+
+  @override
+  Future<void> setLimitedSplashEnabled(bool enabled) async {
+    if (_limitedEnabled == enabled) return;
+    _limitedEnabled = enabled;
+    campusLog('[Painting] action=limited_splash enabled=$enabled');
     await _write();
   }
 
@@ -108,7 +139,10 @@ class PaintingLibrary implements PaintingGallery {
     if (file == null) return;
     await file.parent.create(recursive: true);
     final pending = File('${file.path}.tmp');
-    await pending.writeAsString(jsonEncode({'last': ?_last, 'order': _order, 'muted': _muted.toList()}), flush: true);
+    await pending.writeAsString(
+      jsonEncode({'last': ?_last, 'order': _order, 'muted': _muted.toList(), 'limitedEnabled': _limitedEnabled}),
+      flush: true,
+    );
     await pending.rename(file.path);
   });
 

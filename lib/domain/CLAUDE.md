@@ -66,6 +66,7 @@
   - decodeShareCard 是外部输入的边界：结构、长度、范围逐项校验，课表再走 validateSchedule，失败抛 ShareCardException。shareCardSummary 给列表预览。
   - 新增卡片类型：这里加子类与编解码，页面 share_card_view.dart 加渲染。
 - painting.dart：开屏画作 Painting（标题、说明、图片路径、尺寸、裁切焦点、顶边分段色与天空色）与来源端口 PaintingGallery（全部画作、这次开屏的那幅、存原图）；decodePaintings 逐项校验清单 assets/paintings/paintings.json（画作不写死在代码里，清单顺序即轮换顺序）。实现在 local/painting_library.dart，人工决策在 page/painting_splash.dart。
+- limited_splash.dart：限时动态开屏 LimitedSplash（视频/海报路径、采样顶底六段天幕色、冰金签名渐变与 UTC 绝对起止档期）及当前档期判别 activeLimitedSplash（含 debugLimitedSplashNowOverride 供测试），首个 7 天限定为 Spring 2.0《她所眷爱的世界》（北京时间 2026-12-16 00:00 至 2026-12-23 00:00）。
 - app_update.dart：应用内更新的类型、规则与端口。
   - 类型：AppRelease（版本号、版本名、发布时刻、最低可用版本号、更新说明、发布页、这个架构的安装包 AppReleaseApk、分批放量表 rollout）、AppPackageIdentity、AppUpdateException、AppUpdateCancelled。
   - 规则：appUpdateUrgency（有更新版本才算，已装低于最低可用版本为必须更新）、appUpdateCheckDue（自动检查每个校园日一次，待必须更新时不限）、appUpdatePromptDue（跳过的版本不自动弹，必须更新不认跳过）。人工决策见文件内。

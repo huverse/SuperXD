@@ -133,6 +133,28 @@ void main() {
       await written('a');
     });
 
+    test('限时动态开屏开关：默认开启，关闭与重开持久化且与排序轮换互不覆盖，坏记录回退默认开启', () async {
+      final first = await open();
+      expect(first.limitedSplashEnabled, isTrue);
+      await first.setLimitedSplashEnabled(false);
+      expect(first.limitedSplashEnabled, isFalse);
+      // 接着排顺序、轮换一次，开关状态必须一并保留。
+      await first.arrange(['b', 'c', 'a'], const {});
+      expect(first.next()!.id, 'b');
+      await written('b');
+
+      final reopened = await open();
+      expect(reopened.limitedSplashEnabled, isFalse);
+      expect([for (final painting in reopened.arranged) painting.id], ['b', 'c', 'a']);
+
+      await reopened.setLimitedSplashEnabled(true);
+      final restored = await open();
+      expect(restored.limitedSplashEnabled, isTrue);
+
+      File('${temp.path}/splash_painting.json').writeAsStringSync('{坏的');
+      expect((await open()).limitedSplashEnabled, isTrue);
+    });
+
     test('保存：原图拷到缓存交给导出，文件名写画作名，临时文件用完即删；没存上返回 false', () async {
       String? name;
       List<int>? bytes;

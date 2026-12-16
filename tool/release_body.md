@@ -1,4 +1,4 @@
-# SuperXD {{version}} · 公开测试版
+# SuperXD Spring {{version}}
 
 SuperXD 是开源、非官方的校园课表与成绩客户端，登录前选择学校（内置山东现代学院的 Kingo 教务，同协议学校可自填官方地址，其他教务系统可从插件目录下载签名发布的教务插件）；另附免教务登录的百宝箱（驿站取件、学习通签到、视频解析、电影院、住理生活、胖乖生活）。功能和数据可能出错，课表与成绩请以学校系统为准。
 
@@ -34,6 +34,6 @@ SuperXD 是开源、非官方的校园课表与成绩客户端，登录前选择
 
 问题反馈：[Issues](https://github.com/huverse/SuperXD/issues)（公开可见，请勿附密码、学号、手机号、真实课表成绩）。安全问题请用[私密漏洞报告](https://github.com/huverse/SuperXD/security/advisories/new)。个人信息相关请求请私下联系：QQ 209320162，邮箱 vbhcchhvvvhh@gmail.com。
 
-应用图标为测试期临时图标，画面版权归原权利人所有（©VisualArt's/Key/Charlotte Project），不随本项目 GPL 授权，正式版前替换。
+应用图标为测试期临时图标，画面版权归原权利人所有（©VisualArt's/Key/Charlotte Project），不随本项目 GPL 授权，正式版前替换。限时动态开屏画面版权归原权利人所有，仅作限时非商用致敬展示，不随本项目 GPL 授权。
 
 源码提交：`{{commit}}`，以 GPL-3.0 开源。
