@@ -154,12 +154,13 @@ void main() {
     expect(gone, isFalse);
     expect(find.text('主应用内容'), findsNothing);
 
-    // ready 完成后立刻放出主应用并平滑溶解
+    // ready 完成后立刻放出主应用并平滑溶解（点跳过走 480ms easeInOutCubic）
     ready.complete();
     await tester.pump();
     expect(find.text('主应用内容'), findsOneWidget);
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 220));
+    await tester.pump(const Duration(milliseconds: 240));
+    expect(gone, isFalse);
     expect(reveals.where((v) => v > 0 && v < 1), isNotEmpty);
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pump();
@@ -209,14 +210,55 @@ void main() {
     await tester.pump(const Duration(milliseconds: 900));
     expect(ticks, 0, reason: '不透明期关闭下层 TickerMode');
 
-    // 等签名写完（120ms + 1600ms）后浮现 SPRING 副标，再播完 2200ms 自动退场
+    // 等签名写完（120ms + 1600ms）后浮现 SPRING 副标，再在末尾自然溶解退场（760ms easeInOutCubic）
     await tester.pump(const Duration(milliseconds: 1400));
     expect(find.text('SPRING'), findsOneWidget);
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(gone, isFalse, reason: '自然退场 760ms 中途保持平滑过渡，不硬切');
+    await tester.pump(const Duration(milliseconds: 450));
     await tester.pump();
     expect(gone, isTrue);
     expect(ticks, greaterThan(0));
+    await tester.pump(DynamicSplash.longest);
+  });
+
+  testWidgets('DynamicSplash：长视频提前 1.2s 在画面仍明亮时启动 760ms 跨层溶解并轻盈浮现主应用', (tester) async {
+    _ChildProbe.created = 0;
+    final reveals = <double>[];
+    var gone = false;
+
+    await tester.pumpWidget(
+      DynamicSplash(
+        splash: spring2026LimitedSplash,
+        poster: MemoryImage(_posterBytes),
+        ready: Future<void>.value(),
+        shown: Future<void>.value(),
+        videoBuilder: _throwingVideo,
+        onRevealProgress: reveals.add,
+        onGone: () => gone = true,
+        child: const _ChildProbe(),
+      ),
+    );
+    await tester.pump();
+    // 5.2s 时仍处于正常播放期，不提前退场
+    await tester.pump(const Duration(milliseconds: 5200));
+    expect(gone, isFalse);
+    expect(find.text('主应用内容'), findsNothing);
+
+    // 约 5.67s（6867ms - 1200ms）提前启动 760ms 跨层溶解，让明亮画面与主应用平滑融合
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.text('主应用内容'), findsOneWidget, reason: '先放主应用出来画一帧');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 380));
+    expect(gone, isFalse, reason: '760ms 溶解中途仍平滑交叉过渡');
+    expect(reveals.where((v) => v > 0 && v < 1), isNotEmpty);
+
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pump();
+    expect(gone, isTrue);
+    expect(reveals.last, 1.0);
+    expect(_ChildProbe.created, 1);
     await tester.pump(DynamicSplash.longest);
   });
 
@@ -234,28 +276,61 @@ void main() {
     await tester.pump();
     expect(find.byType(DynamicSplash), findsOneWidget);
     expect(find.byType(PaintingSplash), findsNothing);
-    // 轻点跳过直接进入主应用
+    // 轻点跳过直接进入主应用（480ms 平滑溶解）
     await tester.tap(find.byType(DynamicSplash));
     await tester.pump();
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 560));
     await tester.pump();
     expect(gone, isTrue);
     expect(find.text('已进入首页'), findsOneWidget);
     await tester.pump(DynamicSplash.longest);
   });
 
-  testWidgets('关于 › 开屏画作：7 天档期内展示限时卡片与重温浮层，期满自动隐藏', (tester) async {
-    final gallery = PaintingLibrary.memory([_samplePainting]);
+  testWidgets('关于 › 开屏画作与播放顺序：7 天档期内展示限时卡片、重温浮层及冷启动开关，期满自动隐藏', (tester) async {
+    const secondPainting = Painting(
+      id: 'b',
+      title: '合成第二幅',
+      note: '测试说明',
+      asset: 'assets/paintings/riverside_tree.jpg',
+      width: 16,
+      height: 16,
+      focus: .5,
+      horizon: [0xFF8899AA],
+      sky: 0xFFCCCCDD,
+    );
+    final gallery = PaintingLibrary.memory([_samplePainting, secondPainting]);
+    await tester.binding.setSurfaceSize(const Size(400, 1400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
 
-    // 档期内展示限时卡片并可点击重温
+    // 档期内展示限时卡片、冷启动开关与重温按钮
     debugLimitedSplashNowOverride = DateTime.utc(2026, 12, 16, 2, 0, 0);
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: PaintingsPage(gallery: gallery)));
     await tester.pumpAndSettle();
 
     expect(find.text('《她所眷爱的世界》'), findsOneWidget);
     expect(find.text('限时 7 天 · 剩余 7 天'), findsOneWidget);
+    expect(find.text('冷启动时播放'), findsOneWidget);
     expect(find.text('重温'), findsOneWidget);
+    expect(gallery.limitedSplashEnabled, isTrue);
+
+    // 关闭「冷启动时播放」：持久化并立即显示关闭提示
+    await tester.tap(find.text('冷启动时播放'));
+    await tester.pumpAndSettle();
+    expect(gallery.limitedSplashEnabled, isFalse);
+    expect(find.text('已关闭，冷启动按下方静态画作轮换'), findsOneWidget);
+
+    // 进「播放顺序」同样能看到限时动态开屏开关并重新打开
+    await tester.tap(find.byTooltip('播放顺序'));
+    await tester.pumpAndSettle();
+    expect(find.byType(PaintingOrderPage), findsOneWidget);
+    expect(find.text('《她所眷爱的世界》'), findsOneWidget);
+    await tester.tap(find.text('《她所眷爱的世界》'));
+    await tester.pumpAndSettle();
+    expect(gallery.limitedSplashEnabled, isTrue);
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(find.text('档期内优先展示，关闭后恢复下方画作轮换'), findsOneWidget);
 
     await tester.tap(find.text('重温'));
     await tester.pump();
@@ -267,15 +342,16 @@ void main() {
     await tester.tap(find.text('关闭'));
     await tester.pump();
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 560));
     await tester.pumpAndSettle();
     expect(campusOverlayDepth.value, 0);
 
-    // 档期结束后自动隐藏限时卡片
+    // 档期结束后自动隐藏限时卡片与排序页顶部开关
     debugLimitedSplashNowOverride = DateTime.utc(2026, 12, 23, 0, 0, 0);
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: PaintingsPage(gallery: gallery)));
     await tester.pumpAndSettle();
     expect(find.text('《她所眷爱的世界》'), findsNothing);
+    expect(find.text('冷启动时播放'), findsNothing);
     expect(find.text('重温'), findsNothing);
   });
 

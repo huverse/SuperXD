@@ -62,7 +62,11 @@ class DynamicSplash extends StatefulWidget {
   final DynamicSplashVideoBuilder? videoBuilder;
 
   static const reducedDuration = Duration(milliseconds: 1800);
-  static const exitDuration = Duration(milliseconds: 420);
+  // 自然播完走 760ms 电影级双向缓动溶解，点跳过走 480ms 利落过渡。
+  static const exitDuration = Duration(milliseconds: 760);
+  static const quickExitDuration = Duration(milliseconds: 480);
+  // 在视频进入末尾纯黑前 1.2s 画面仍明亮时启动跨层溶解，消除先黑屏再硬切的无过渡感。
+  static const naturalExitLead = Duration(milliseconds: 1200);
   static const fallbackTimeout = Duration(milliseconds: 1400);
   static const longest = Duration(seconds: 9);
 
@@ -85,6 +89,8 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
     vsync: CampusFirstFrameVsync(this, guardOnstageFrames: 4),
     duration: DynamicSplash.exitDuration,
   );
+  late final _exitCurve = CurvedAnimation(parent: _exit, curve: Curves.easeInOutCubic);
+  late final _exitOpacity = Tween<double>(begin: 1.0, end: 0.0).animate(_exitCurve);
 
   final _timers = <Timer>[];
   VideoPlayerController? _video;
@@ -96,6 +102,7 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
   bool _waitingLong = false;
   bool _mountChildNotified = false;
   bool _pendingLeave = false;
+  bool _pendingQuick = false;
   bool _covered = true;
   bool _gone = false;
   double _lastReveal = 0.0;
@@ -122,10 +129,30 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
   }
 
   void _notifyReveal() {
-    final progress = Curves.easeOutCubic.transform(_exit.value);
+    final progress = Curves.easeInOutCubic.transform(_exit.value);
     if (progress != _lastReveal) {
       _lastReveal = progress;
       widget.onRevealProgress?.call(progress);
+    }
+  }
+
+  Duration _exitLeadFor(Duration total) {
+    if (total <= const Duration(milliseconds: 2600)) return const Duration(milliseconds: 120);
+    return DynamicSplash.naturalExitLead;
+  }
+
+  double _triggerFraction() {
+    final total = widget.splash.duration;
+    if (total <= Duration.zero) return 1.0;
+    return ((total - _exitLeadFor(total)).inMilliseconds / total.inMilliseconds).clamp(.55, 1.0);
+  }
+
+  void _onTimelineTick() {
+    if (!mounted || !_covered || _durationPassed) return;
+    if (widget.splash.duration <= Duration.zero) return;
+    if (_timeline.value >= _triggerFraction()) {
+      _durationPassed = true;
+      if (_readyDone || widget.replayMode) _leave();
     }
   }
 
@@ -133,6 +160,7 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
   void initState() {
     super.initState();
     _exit.addListener(_notifyReveal);
+    _timeline.addListener(_onTimelineTick);
     _write.addStatusListener((status) {
       if (_reduced || status != AnimationStatus.completed) return;
       _badge.forward();
@@ -204,8 +232,10 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
         _readyDone = true;
         _waitingLong = false;
         if (_pendingLeave || _durationPassed) {
+          final quick = _pendingQuick;
           _pendingLeave = false;
-          _leave();
+          _pendingQuick = false;
+          _leave(quick: quick);
         }
       }, onError: (Object error, StackTrace stack) {
         if (!mounted) return;
@@ -281,7 +311,7 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
       return;
     }
     final duration = value.duration;
-    if (duration > Duration.zero && value.position >= duration - const Duration(milliseconds: 90)) {
+    if (duration > Duration.zero && value.position >= duration - _exitLeadFor(duration)) {
       _durationPassed = true;
       if (_readyDone || widget.replayMode) _leave();
     }
@@ -302,9 +332,10 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
     _requestMountChild();
     if (_requiresReadyBeforeLeave && !_readyDone) {
       _pendingLeave = true;
+      _pendingQuick = true;
       return;
     }
-    _leave();
+    _leave(quick: true);
   }
 
   void _releaseVideo() {
@@ -316,14 +347,17 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
     }
   }
 
-  void _leave() {
+  void _leave({bool quick = false}) {
     _pendingLeave = false;
     _requestMountChild();
     for (final timer in _timers) {
       timer.cancel();
     }
     if (!mounted || !_covered) return;
-    unawaited(_video?.pause());
+    // 退场期间不立刻暂停视频，让视频尾段自然淡出与开屏跨层溶解同步融合，彻底消除先静止/黑屏再突兀切换的断层感。
+    _exit.duration = _reduced
+        ? const Duration(milliseconds: 240)
+        : (quick ? DynamicSplash.quickExitDuration : DynamicSplash.exitDuration);
     setState(() => _covered = false);
     SchedulerBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -356,12 +390,14 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
       timer.cancel();
     }
     _releaseVideo();
+    _timeline.removeListener(_onTimelineTick);
     _timeline.dispose();
     _mediaReveal.dispose();
     _write.dispose();
     _badge.dispose();
     _skipReveal.dispose();
     _exit.removeListener(_notifyReveal);
+    _exitCurve.dispose();
     _exit.dispose();
     super.dispose();
   }
@@ -369,7 +405,29 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
   @override
   Widget build(BuildContext context) => Stack(textDirection: TextDirection.ltr, children: [
     if (!widget.replayMode)
-      TickerMode(enabled: !_covered, child: Offstage(offstage: _covered, child: RepaintBoundary(child: widget.child))),
+      TickerMode(
+        enabled: !_covered,
+        child: Offstage(
+          offstage: _covered,
+          child: RepaintBoundary(
+            child: AnimatedBuilder(
+              animation: _exit,
+              child: widget.child,
+              builder: (context, child) {
+                // 主应用随开屏溶解从 0.972 轻盈浮现至 1.000；常驻 Transform 在退场完成后回单位阵零额外图层且绝不重建子树。
+                final scale = _reduced || _gone || _covered || _exit.value >= 1
+                    ? 1.0
+                    : .972 + .028 * Curves.easeOutCubic.transform(_exit.value);
+                return Transform(
+                  alignment: Alignment.center,
+                  transform: scale == 1.0 ? Matrix4.identity() : Matrix4.diagonal3Values(scale, scale, 1.0),
+                  child: child,
+                );
+              },
+            ),
+          ),
+        ),
+      ),
     if (!_gone)
       Positioned.fill(
         child: MediaQuery.fromView(
@@ -430,12 +488,8 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
           behavior: HitTestBehavior.opaque,
           onTap: _onUserTap,
           child: ExcludeSemantics(
-            child: AnimatedBuilder(
-              animation: _exit,
-              builder: (context, stageContent) {
-                final leave = Curves.easeOutCubic.transform(_exit.value);
-                return Opacity(opacity: 1 - leave, child: stageContent);
-              },
+            child: FadeTransition(
+              opacity: _exitOpacity,
               child: Stack(fit: StackFit.expand, children: [
                 // 层 0：全屏极夜冰蓝与深海雪境无缝天幕（静态预绘，进出不重绘）。
                 RepaintBoundary(
@@ -453,14 +507,14 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
                 if (!_reduced)
                   RepaintBoundary(
                     child: AnimatedBuilder(
-                      animation: Listenable.merge([_mediaReveal, _timeline]),
+                      animation: Listenable.merge([_mediaReveal, _timeline, _exit]),
                       builder: (context, _) {
                         final burstIn = Curves.easeOutCubic.transform(_mediaReveal.value);
                         final t = _timeline.value;
-                        // 开场 0–16% 柔和极光闪耀，中段轻盈呼吸，尾段 82–100% 随视频淡出收束。
+                        final leave = Curves.easeInOutCubic.transform(_exit.value);
+                        // 开场 0–22% 柔和极光闪耀，中段轻盈呼吸，随跨层溶解柔和收束。
                         final openingFlash = t < .22 ? math.sin((t / .22) * math.pi) * .36 : 0.0;
-                        final outroFade = t > .80 ? (1 - (t - .80) / .20).clamp(0.0, 1.0) : 1.0;
-                        final breath = (.14 + .04 * math.sin(t * math.pi * 2)) * outroFade;
+                        final breath = (.14 + .04 * math.sin(t * math.pi * 2)) * (1 - leave);
                         final intensity = (burstIn * (breath + openingFlash)).clamp(0.0, .55);
                         if (intensity <= .005) return const SizedBox.shrink();
                         return CustomPaint(
@@ -475,42 +529,48 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
                       },
                     ),
                   ),
-                // 层 1：居中羽化宽幅动态视窗（顶边 16% + 底边 93–100% 三次缓动羽化，彻底无黑边、不裁书法字）。
+                // 层 1：居中羽化宽幅动态视窗（退场时柔和推近 1.00 → 1.065 营造穿幕步入主应用的空间感）。
                 Positioned(
                   left: (screen.width - stageWidth) / 2,
                   top: stageTop,
                   width: stageWidth,
                   height: stageHeight,
                   child: AnimatedBuilder(
-                    animation: Listenable.merge([_mediaReveal, _timeline]),
+                    animation: Listenable.merge([_mediaReveal, _timeline, _exit]),
                     builder: (context, _) {
                       final reveal = Curves.easeOutCubic.transform(_mediaReveal.value);
+                      final leave = Curves.easeInOutCubic.transform(_exit.value);
                       final driftScale = _reduced ? 1.0 : 1.0 + .025 * _timeline.value;
+                      final exitZoom = _reduced ? 1.0 : 1.0 + .065 * leave;
                       return Opacity(
                         opacity: reveal,
-                        child: ShaderMask(
-                          blendMode: BlendMode.dstIn,
-                          shaderCallback: _featherMaskFor,
-                          child: _buildMediaContent(stageWidth, stageHeight, driftScale),
+                        child: Transform(
+                          alignment: Alignment.center,
+                          transform: exitZoom == 1.0 ? Matrix4.identity() : Matrix4.diagonal3Values(exitZoom, exitZoom, 1.0),
+                          child: ShaderMask(
+                            blendMode: BlendMode.dstIn,
+                            shaderCallback: _featherMaskFor,
+                            child: _buildMediaContent(stageWidth, stageHeight, driftScale),
+                          ),
                         ),
                       );
                     },
                   ),
                 ),
-                // 层 2：全屏 120fps 实时漂浮冰晶与暖金光尘（将 30fps 视频与整块高刷竖屏缝合为同一世界）。
+                // 层 2：全屏 120fps 实时漂浮冰晶与暖金光尘（随跨层溶解留驻最后一缕星芒轻拂进入主页）。
                 if (!_reduced)
                   RepaintBoundary(
                     child: AnimatedBuilder(
-                      animation: Listenable.merge([_mediaReveal, _timeline]),
+                      animation: Listenable.merge([_mediaReveal, _timeline, _exit]),
                       builder: (context, _) {
                         final t = _timeline.value;
+                        final leave = Curves.easeInOutCubic.transform(_exit.value);
                         final fadeIn = Curves.easeOut.transform(_mediaReveal.value);
-                        final fadeOut = t > .84 ? (1 - (t - .84) / .16).clamp(0.0, 1.0) : 1.0;
                         return CustomPaint(
                           size: screen,
                           painter: _FrostParticlesPainter(
                             progress: t,
-                            opacity: fadeIn * fadeOut,
+                            opacity: fadeIn * (1 - leave * .85),
                             iceColor: Color(splash.inkStart),
                             goldColor: Color(splash.inkEnd),
                           ),
@@ -518,36 +578,49 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
                       },
                     ),
                   ),
-                // 层 3：极夜天幕中的 SuperXD 冰金签名与 S P R I N G 副标。
+                // 层 3：极夜天幕中的 SuperXD 冰金签名与 S P R I N G 副标（退场时轻盈上浮 -18dp 并先行淡出）。
                 Positioned(
                   left: 0,
                   right: 0,
                   top: signatureTop,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      RepaintBoundary(
-                        child: AnimatedBuilder(
-                          animation: _write,
-                          builder: (context, _) => CustomPaint(
-                            size: Size(signatureWidth, signatureHeight),
-                            painter: SplashSignaturePainter(progress: _write.value, ink: ink, glow: true),
+                  child: AnimatedBuilder(
+                    animation: _exit,
+                    builder: (context, child) {
+                      final leave = Curves.easeInOutCubic.transform(_exit.value);
+                      return Opacity(
+                        opacity: (1 - leave * 1.25).clamp(0.0, 1.0),
+                        child: Transform.translate(
+                          offset: Offset(0, _reduced ? 0 : -18 * leave),
+                          child: child,
+                        ),
+                      );
+                    },
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        RepaintBoundary(
+                          child: AnimatedBuilder(
+                            animation: _write,
+                            builder: (context, _) => CustomPaint(
+                              size: Size(signatureWidth, signatureHeight),
+                              painter: SplashSignaturePainter(progress: _write.value, ink: ink, glow: true),
+                            ),
                           ),
                         ),
-                      ),
-                      const SizedBox(height: CampusGap.small),
-                      AnimatedBuilder(
-                        animation: _badge,
-                        builder: (context, child) {
-                          final v = Curves.easeOutCubic.transform(_badge.value);
-                          return Opacity(
-                            opacity: v,
-                            child: Transform.translate(offset: Offset(0, _reduced ? 0 : 6 * (1 - v)), child: child),
-                          );
-                        },
-                        child: _SpringSubtitle(label: splash.badgeLabel, ink: ink),
-                      ),
-                    ],
+                        const SizedBox(height: CampusGap.small),
+                        AnimatedBuilder(
+                          animation: _badge,
+                          builder: (context, child) {
+                            final v = Curves.easeOutCubic.transform(_badge.value);
+                            return Opacity(
+                              opacity: v,
+                              child: Transform.translate(offset: Offset(0, _reduced ? 0 : 6 * (1 - v)), child: child),
+                            );
+                          },
+                          child: _SpringSubtitle(label: splash.badgeLabel, ink: ink),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
                 // 层 4：右上角毛玻璃环形进度「跳过 / 关闭」胶囊（≥48dp 舒适触区）。
@@ -563,7 +636,7 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
                         opacity: shownOpacity,
                         child: _SkipPill(
                           label: widget.replayMode ? '关闭' : '跳过',
-                          progress: _reduced ? 1.0 : _timeline.value,
+                          progress: _reduced ? 1.0 : (_timeline.value / _triggerFraction()).clamp(0.0, 1.0),
                           accent: Color(splash.inkStart),
                           onTap: _onUserTap,
                         ),

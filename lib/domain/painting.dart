@@ -37,6 +37,9 @@ abstract class PaintingGallery {
   List<Painting> get arranged;
   bool plays(Painting painting);
   Future<void> arrange(List<String> order, Set<String> muted);
+  // 限时动态开屏是否在冷启动时优先播放（默认开启，用户可随时关闭恢复常规静态画作轮换）。
+  bool get limitedSplashEnabled;
+  Future<void> setLimitedSplashEnabled(bool enabled);
   Painting? get current;
   // 存好返回 true；同名的已经存过时直接算存好，不重复存。
   Future<bool> save(Painting painting);

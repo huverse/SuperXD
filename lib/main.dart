@@ -142,7 +142,7 @@ void main() async {
     temporary: Directory(path.join(temporary.path, 'paintings')),
     publish: publishPicture,
   );
-  final limitedSplash = launched == null ? activeLimitedSplash() : null;
+  final limitedSplash = launched == null && paintings.limitedSplashEnabled ? activeLimitedSplash() : null;
   final painting = launched == null && limitedSplash == null ? paintings.next() : null;
   final view = WidgetsBinding.instance.platformDispatcher.views.first;
   final splashScreenSize = view.physicalSize / view.devicePixelRatio;
