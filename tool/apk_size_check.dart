@@ -28,7 +28,10 @@ import 'dart:io';
 // 同机同口径清除旧 APK 后编出 95,081,551 字节（减少 57,663,971 字节），更新棘轮基数并保留 1MiB 工具链余量。
 // 12-16 SuperXD Spring 2.0.0-spring.1 新增首个 7 天限时动态开屏（assets/paintings/spring_2026_world.mp4 1.21MB + 静帧预览 157KB）：
 // CI 同口径实测 97,001,674 字节，按实测值更新基数并保留 1MiB 工具链余量。
-const apkBudgetBytes = 97001674 + apkBudgetSlack;
+// 12-18 漫画原生引擎 superxd_manga_native（[人工决策-2026-12-18 17:20:23] 6C，16 个 GPL-3.0 兼容归档与多格式解码库，-Os 与无用段裁剪）：
+// 清除 build/app 同口径实测 98,389,992 字节（较上轮 PR #458 CI 基线 97,023,506 字节增加 1,366,486 字节 / 1.30 MiB；
+// 其中 arm64 libsuperxd_manga_native.so 原始 2,549,176 字节、APK 内 Deflate 压缩 1,359,897 字节），更新基数并保留 1MiB 工具链余量。
+const apkBudgetBytes = 98389992 + apkBudgetSlack;
 const apkBudgetSlack = 1024 * 1024;
 
 void main(List<String> args) {
