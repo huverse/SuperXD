@@ -41,6 +41,8 @@ dependencies:
   synchronized: ^3.6.1+1
   superxd_qjs:
     path: packages/superxd_qjs
+  superxd_manga_native:
+    path: packages/superxd_manga_native
   html: ^0.15.7
   flutter_localizations:
     sdk: flutter

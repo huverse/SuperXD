@@ -10,6 +10,7 @@ on:
       - 'ohos/**'
       - 'tool/ohos/**'
       - 'packages/superxd_qjs/**'
+      - 'packages/superxd_manga_native/**'
       - '.github/workflows/ohos.yml'
   pull_request:
     paths:
@@ -19,6 +20,7 @@ on:
       - 'ohos/**'
       - 'tool/ohos/**'
       - 'packages/superxd_qjs/**'
+      - 'packages/superxd_manga_native/**'
       - '.github/workflows/ohos.yml'
 
 concurrency:

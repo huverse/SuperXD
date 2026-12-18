@@ -9,8 +9,10 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 # arm64, unsigned, no obfuscation. Baseline 77.6 MB before removing unused QR models;
-# +1.37 MB for 2.0.0-spring.1 7-day limited dynamic splash video & poster (78.7 MB un-obfuscated in CI).
-RELEASE_LIMIT = 77 * 1024 * 1024
+# +1.37 MB for 2.0.0-spring.1 7-day limited dynamic splash video & poster (78.7 MB un-obfuscated in CI);
+# +2.43 MiB raw for superxd_manga_native ([人工决策-2026-12-18 17:20:23] 6C, libsuperxd_manga_native.so
+# 2,550,752 B uncompressed in HAP -> measured 81,325,015 B / 77.56 MiB).
+RELEASE_LIMIT = 80 * 1024 * 1024
 HTTP_LITERAL = re.compile(rb'http://(?:[^\s/@?#"\x00]{1,256}@)?(\[[0-9a-f:.]+\]|(?:[0-9]{1,3}\.){3}[0-9]{1,3})(?![0-9.])', re.I)
 
 
