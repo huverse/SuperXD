@@ -12,6 +12,7 @@ import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/course_occurrence.dart';
 import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/feature_flags.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/pass.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/toolbox/download/channel_file_publisher.dart';
@@ -86,6 +87,7 @@ class ToolboxRuntime with WidgetsBindingObserver {
     this.pinShortcut,
     this.cinemaRules,
     this.displayOrientation,
+    this.openMangaWorkspace,
     this.versionCode,
     this.passes,
     this.features,
@@ -103,6 +105,7 @@ class ToolboxRuntime with WidgetsBindingObserver {
     this.pinShortcut,
     this.cinemaRules,
     this.displayOrientation,
+    this.openMangaWorkspace,
     this.versionCode,
     this.passes,
     this.features,
@@ -130,6 +133,7 @@ class ToolboxRuntime with WidgetsBindingObserver {
   final ToolboxShortcutPin? pinShortcut;
   final ToolboxSignedFetch? cinemaRules;
   final DisplayOrientationPort? displayOrientation;
+  final MangaWorkspaceFactory? openMangaWorkspace;
   // 本机安装的构建号（规则包的最低客户端按它比）；为空（测试）当 0。
   final Future<int> Function()? versionCode;
   // 积分时长券（人工决策见 domain/pass.dart）：要用积分换时长的工具（电影院）按它拦；为空（没配中转、测试）都不拦。

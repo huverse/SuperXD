@@ -15,6 +15,8 @@ import 'package:superxd/toolbox/life/zhuli/zhuli_page.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_service.dart';
 import 'package:superxd/toolbox/lab/panache/panache_page.dart';
 import 'package:superxd/toolbox/lab/panache/panache_service.dart';
+import 'package:superxd/toolbox/manga/manga_page.dart';
+import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/short_video/short_video_page.dart';
 import 'package:superxd/toolbox/short_video/short_video_service.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
@@ -79,6 +81,15 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
       ToolboxModule(id: CinemaSearchSection.sectionId, name: '找片', icon: CampusIcons.search, builder: (context) => const CinemaSearchSection()),
       ToolboxModule(id: CinemaParseSection.sectionId, name: '解析', icon: CampusIcons.parse, builder: (context) => const CinemaParseSection(), flag: cinemaParseFlag),
     ],
+  ),
+  ToolboxModule(
+    id: MangaService.serviceId,
+    name: '漫画',
+    icon: CampusIcons.manga,
+    flag: mangaFlag,
+    builder: (context) => MangaPage(runtime: runtime),
+    openService: (context) => MangaService.open(context, runtime.openMangaWorkspace),
+    clearedData: '漫画文件副本、封面、书架、分类、笔记、阅读与追踪记录、待审项目和设置',
   ),
   // 生活（11-22 两层灰度、11-27 删掉开关，人工决策见 domain/feature_flags.dart）：校园生活服务的子模块列表，页面由框架列出（规则见 toolbox_module.dart）；
   // 一个看得见的子模块都没有时不出现。子模块在 lib/toolbox/life 下，各自登记在这里的 children。

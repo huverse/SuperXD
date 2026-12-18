@@ -69,3 +69,31 @@ test('viewData 失败时只启动一次并返回文件错误', async () => {
   await assert.rejects(f.open(), error => error === 'FILE_OPERATION');
   assert.equal(f.wants.length, 1);
 });
+
+test('漫画备份只放行缓存内、扩展名与 MIME 匹配的 .tachibk 导出', async () => {
+  const Plugin = runInNewContext(script + '\nSuperXdToolboxFilesPlugin');
+  const plugin = new Plugin();
+  plugin.appContext = { cacheDir: '/cache' };
+  const exports = [];
+  plugin.exportToDownloadDir = (source, filename, result) => {
+    exports.push({ source, filename });
+    result.success(null);
+  };
+  const source = '/cache/manga/backup.tachibk';
+  const filename = 'SuperXD_漫画.tachibk';
+  const publish = overrides => new Promise((resolve, reject) => {
+    const options = { source, filename, mimeType: 'application/x-tachibk', ...overrides };
+    plugin.onMethodCall({ method: 'publishExternal', argument: key => options[key] },
+      { success: resolve, error: reject, notImplemented: reject });
+  });
+  await publish({});
+  for (const invalid of [
+    { filename: 'SuperXD_漫画.zip' },
+    { mimeType: 'application/zip' },
+    { source: '/cache/../files/backup.tachibk' },
+    { filename: '../backup.tachibk' },
+  ]) {
+    await assert.rejects(publish(invalid), error => error === 'FILE_OPERATION');
+  }
+  assert.deepEqual(exports, [{ source, filename }]);
+});

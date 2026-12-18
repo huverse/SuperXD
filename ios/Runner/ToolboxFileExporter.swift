@@ -3,7 +3,7 @@ import Photos
 import QuickLook
 import UIKit
 
-// 百宝箱下载的导出、一次性导出（图片与诊断日志包）与打开，对应安卓 ToolboxFileExporter.kt（通道 superxd/toolbox_files）。
+// 百宝箱下载的导出、一次性导出与打开，对应安卓 ToolboxFileExporter.kt（通道 superxd/toolbox_files）。
 // [人工决策-2026-10-26 20:27:41] iOS 没有公共的 Download 文件夹（用户选定）：图片与视频存进系统相册，只申请「添加到相册」；
 // 相册收不下的（音频、webm 等视频格式）放进「文件」App › 我的 iPhone › SuperXD（应用的 Documents，数据库不在这里，见 main.dart）；诊断日志包弹系统分享面板。
 final class ToolboxFileExporter: NSObject, QLPreviewControllerDataSource {
@@ -11,10 +11,10 @@ final class ToolboxFileExporter: NSObject, QLPreviewControllerDataSource {
     "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov", "video/x-matroska": "mkv", "video/x-msvideo": "avi",
     "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif",
     "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/aac": "aac", "audio/ogg": "ogg", "audio/wav": "wav",
-    "application/pdf": "pdf", "application/zip": "zip",
+    "application/pdf": "pdf", "application/zip": "zip", "application/x-tachibk": "tachibk",
   ]
-  // 一次性导出只放行图片（人脸照片、驿站码、手写页）、PDF（手写文档）与压缩包（诊断日志包、手写图集），不开放视频音频。
-  private static let externalMimes: Set<String> = ["image/jpeg", "image/png", "image/webp", "application/pdf", "application/zip"]
+  // 一次性导出只放行图片、PDF、压缩包与漫画备份。漫画备份和 PDF 一样存到「文件」。
+  private static let externalMimes: Set<String> = ["image/jpeg", "image/png", "image/webp", "application/pdf", "application/zip", "application/x-tachibk"]
   // 系统相册收得下的格式；webp 先转成 JPEG 再存。
   private static let photoMimes: Set<String> = ["image/jpeg", "image/png", "image/gif", "image/webp"]
   private static let videoMimes: Set<String> = ["video/mp4", "video/quicktime"]
@@ -137,8 +137,9 @@ final class ToolboxFileExporter: NSObject, QLPreviewControllerDataSource {
     let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     let target = documents.appendingPathComponent(filename)
     if FileManager.default.fileExists(atPath: target.path) { return target }
-    let partial = documents.appendingPathComponent(".\(filename).partial")
-    try? FileManager.default.removeItem(at: partial)
+    // 备份每次导出都换文件名，复制或移动失败时不能等下一次同名导出才清理。
+    let partial = documents.appendingPathComponent(".\(UUID().uuidString).partial")
+    defer { try? FileManager.default.removeItem(at: partial) }
     try FileManager.default.copyItem(at: source, to: partial)
     try FileManager.default.moveItem(at: partial, to: target)
     return target

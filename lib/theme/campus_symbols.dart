@@ -40,6 +40,8 @@ final Map<IconData, String> _symbols = {
   CampusIcons.download: 'arrow.down.circle',
   CampusIcons.toolbox: 'shippingbox',
   CampusIcons.video: 'video',
+  CampusIcons.manga: 'books.vertical',
+  CampusIcons.bookmark: 'bookmark',
   CampusIcons.image: 'photo',
   CampusIcons.images: 'photo.on.rectangle',
   CampusIcons.camera: 'camera',

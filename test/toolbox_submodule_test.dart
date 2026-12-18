@@ -8,6 +8,7 @@ import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/rollout.dart';
 import 'package:superxd/domain/unlock.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_symbols.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/cinema_parse_section.dart';
 import 'package:superxd/toolbox/cinema/cinema_search_section.dart';
@@ -119,6 +120,21 @@ void main() {
       expect(paths.toSet(), hasLength(paths.length));
       expect(paths, isNot(contains('/toolbox/cinema/search')), reason: '电影院的段落没有自己的路由');
       expect(all.where((module) => module.openService != null && module.clearedData.isEmpty), isEmpty, reason: '有本机数据的都写明清除会删什么');
+    });
+
+    test('漫画是独立顶层工具，默认隐藏且不预载，灰度放行后入口与路由同时可用', () {
+      final roots = toolboxCatalog(fixture.runtime);
+      final manga = roots.singleWhere((module) => module.id == 'manga');
+      expect((manga.name, manga.icon, manga.flag, manga.preload), ('漫画', CampusIcons.manga, mangaFlag, false));
+      expect(campusSymbol(manga.icon), 'books.vertical');
+      expect(campusSymbol(CampusIcons.bookmark), 'bookmark');
+      expect(toolboxPath(manga), '/toolbox/manga');
+      expect(toolboxClearable(manga), [manga]);
+      expect(toolboxVisible(manga), isFalse);
+      expect(toolboxRedirect(roots, '/toolbox/manga'), '/toolbox');
+      final gate = _Gate({mangaFlag.id});
+      expect(toolboxVisible(manga, features: gate), isTrue);
+      expect(toolboxRedirect(roots, '/toolbox/manga', features: gate), isNull);
     });
 
     test('电影院的找片与解析是登记的两段，解析在开关 toolbox.cinema.parse 后面；电影院与生活不经开关（11-27 删掉），生活与实验室由框架列出子模块', () {
