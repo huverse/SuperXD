@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 
 /// baseDirectory 是设备独立的 toolbox/manga 目录。
 typedef MangaWorkspaceFactory = Future<MangaWorkspacePort> Function(
@@ -10,7 +11,38 @@ typedef MangaWorkspaceFactory = Future<MangaWorkspacePort> Function(
   Directory? cacheDirectory,
 });
 
-abstract interface class MangaWorkspacePort {
+abstract interface class MangaRemoteWorkspacePort {
+  Future<List<MangaRemoteServerSummary>> remoteServers();
+  Future<MangaRemoteServerConfig?> editRemoteServer(String instanceId);
+  Future<void> saveRemoteServer(MangaRemoteServerConfig config);
+  Future<void> testRemoteServer(MangaRemoteServerConfig config);
+  Future<void> removeRemoteServer(String instanceId);
+  Future<MangaRemoteCatalogPage> browseRemote(
+    String instanceId, {
+    String query = '',
+    String? cursor,
+  });
+  Future<int> syncRemoteManga(String instanceId, MangaRemoteMangaItem item, {bool favorite = true});
+  Future<void> refreshRemoteManga(int mangaId, {bool automatic = false});
+
+  Future<MangaDownloadPreferences> downloadPreferences();
+  Future<void> saveDownloadPreferences(MangaDownloadPreferences preferences);
+  Future<MangaDownloadQuotaUsage> downloadQuota();
+  Future<List<MangaDownloadTask>> downloads();
+  Stream<List<MangaDownloadTask>> watchDownloads();
+  Future<void> enqueueDownloads(Iterable<int> chapterIds);
+  Future<void> pauseDownload(int chapterId);
+  Future<void> resumeDownload(int chapterId);
+  Future<void> cancelDownload(int chapterId);
+  Future<void> retryDownload(int chapterId);
+  Future<void> moveDownload(int chapterId, int delta);
+  Future<void> clearFinishedDownloads();
+  Future<void> deleteOfflineChapter(int chapterId);
+  Future<void> deleteOfflineManga(int mangaId);
+  Future<Set<int>> offlineChapterIds(int mangaId);
+}
+
+abstract interface class MangaWorkspacePort implements MangaRemoteWorkspacePort {
   Future<MangaReaderPreferences> readerPreferences();
   Future<void> saveReaderPreferences(MangaReaderPreferences preferences);
   Future<MangaBookReaderSettings> bookReaderSettings(int mangaId);
@@ -23,6 +55,8 @@ abstract interface class MangaWorkspacePort {
     MangaChapterFilter filter = const MangaChapterFilter(
       sort: MangaChapterSort.number,
     ),
+    bool prefetch = false,
+    bool incognito = false,
     Future<void>? cancel,
   });
   Future<MangaReaderPageHandle> openReaderPage(

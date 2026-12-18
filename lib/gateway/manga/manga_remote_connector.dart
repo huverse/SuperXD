@@ -1,0 +1,47 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
+
+// 每次授权独享一个连接器，所有操作保留原始联网用途，页地址仅在内存中传递。
+abstract interface class MangaRemoteConnector {
+  Future<MangaRemoteCatalogPage> browse({
+    String query = '',
+    String? cursor,
+    MangaPurpose purpose = MangaPurpose.browse,
+    Future<void>? cancel,
+  });
+
+  Future<List<MangaRemoteChapterItem>> chapters(
+    String mangaKey, {
+    MangaPurpose purpose = MangaPurpose.browse,
+    Future<void>? cancel,
+  });
+
+  Future<List<MangaRemotePageItem>> pages(
+    String mangaKey,
+    String chapterKey, {
+    MangaPurpose purpose = MangaPurpose.read,
+    Future<void>? cancel,
+  });
+
+  Future<Uint8List> page(MangaRemotePageItem page, {MangaPurpose purpose = MangaPurpose.read, Future<void>? cancel});
+
+  Future<void> close();
+}
+
+// 标题和章节名可能被服务端填成完整地址或认证信息。它们会进书库，不能原样信任。
+String mangaRemoteLabel(MangaRemoteServerConfig config, String raw) {
+  final text = raw.trim();
+  return config.safeLabel(text) ? text : '未命名';
+}
+
+// 元数据按字节限长后，再给 JSON 容器与分隔符的总数设上限，避免大量空对象撑大内存。
+Object? decodeMangaRemoteJson(String text) {
+  if (RegExp(r'[\[{,]').allMatches(text).skip(131072).isNotEmpty) {
+    throw const MangaRemoteException('图源返回的数据过多', code: MangaErrorCode.budgetExceeded);
+  }
+  return jsonDecode(text);
+}

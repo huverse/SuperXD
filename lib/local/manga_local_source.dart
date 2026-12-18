@@ -26,9 +26,24 @@ String _name(FileSystemEntity entry) => p.basename(entry.path);
 
 /// 物理位置只留在工作区。归档条目按版本和索引寻址，页名仅供展示。
 final class MangaLocalPage {
-  const MangaLocalPage({required this.file, required this.name, required this.revision, this.entryId});
+  const MangaLocalPage({
+    required File this._file,
+    required this.name,
+    required this.revision,
+    this.entryId,
+    this.release,
+  }) : resolve = null;
 
-  final File file;
+  /// 在线清单仅保存解析器。每个开页任务独占一份文件租约，关闭时归还。
+  const MangaLocalPage.deferred({required this.name, required this.revision, required this.resolve})
+    : _file = null,
+      entryId = null,
+      release = null;
+
+  final Future<MangaLocalPage> Function(MangaRequest request)? resolve;
+  final Future<void> Function()? release;
+  final File? _file;
+  File get file => _file ?? (throw StateError('漫画页尚未解析'));
   final String name;
   final String revision;
   final String? entryId;
@@ -92,7 +107,7 @@ final class MangaLocalSource {
       }
     } else if (type == FileSystemEntityType.file && isLocalArchive(name)) {
       final file = File(path);
-      final archive = await _archive(file, name, _cache, request ?? mangaLocalRequest(MangaPurpose.read));
+      final archive = await openMangaLocalArchive(file, name, _cache, request ?? mangaLocalRequest(MangaPurpose.read));
       for (final item in archive.pages) {
         pages.add(
           MangaLocalPage(file: file, name: item.displayName, revision: archive.revision, entryId: item.entryId),
@@ -258,9 +273,9 @@ typedef _Chapter = ({
 });
 
 const _coverAttempts = 5;
-const _archiveHandle = 'chapter';
+const mangaLocalArchiveHandle = 'chapter';
 
-typedef _Archive = ({
+typedef MangaLocalArchive = ({
   MangaNativeArchiveAdapter adapter,
   String revision,
   List<MangaArchiveEntry> entries,
@@ -281,10 +296,10 @@ int _compareArchiveEntries(MangaArchiveEntry a, MangaArchiveEntry b) {
 }
 
 /// 导入暂存时文件尚未改名，格式由已校验的目标章节名称决定。
-Future<_Archive> _archive(File file, String name, Directory cache, MangaRequest request) async {
+Future<MangaLocalArchive> openMangaLocalArchive(File file, String name, Directory cache, MangaRequest request) async {
   await checkLocalFile(file, mangaLocalImportLimit);
   final adapter = MangaNativeArchiveAdapter(resolveArchive: (_, _) => file, temporaryDirectory: cache);
-  final batch = await adapter.list(request, _archiveHandle);
+  final batch = await adapter.list(request, mangaLocalArchiveHandle);
   final entries = await _sorted(
     batch.items
         .where((item) => !item.displayName.split('/').any((part) => part.startsWith('.') || part == '__MACOSX'))
@@ -295,7 +310,7 @@ Future<_Archive> _archive(File file, String name, Directory cache, MangaRequest 
   final epub =
       p.extension(name).toLowerCase() == '.epub' || entries.any((entry) => entry.displayName == mangaEpubContainer);
   final pages = epub
-      ? await mangaEpubPages(adapter, request, _archiveHandle, entries)
+      ? await mangaEpubPages(adapter, request, mangaLocalArchiveHandle, entries)
       : entries.where((item) => isLocalImage(item.displayName)).toList();
   return (adapter: adapter, revision: batch.revision, entries: entries, pages: pages);
 }
@@ -483,13 +498,13 @@ final class _Scan {
       }
     } else {
       final request = mangaLocalRequest(MangaPurpose.browse);
-      final archive = await _archive(entry as File, name, cache, request);
+      final archive = await openMangaLocalArchive(entry as File, name, cache, request);
       for (final item in archive.entries) {
         if (p.posix.basename(item.displayName).toLowerCase() != 'comicinfo.xml') continue;
         info = await _optional(() async {
           final bytes = await archive.adapter.readEntry(
             request,
-            _archiveHandle,
+            mangaLocalArchiveHandle,
             item.entryId,
             maxBytes: MangaLocalMetadata.maxBytes,
           );
@@ -500,7 +515,7 @@ final class _Scan {
       for (final item in archive.pages) {
         await addPage(
           item.displayName,
-          () => archive.adapter.readEntry(request, _archiveHandle, item.entryId, maxBytes: mangaCoverLimit),
+          () => archive.adapter.readEntry(request, mangaLocalArchiveHandle, item.entryId, maxBytes: mangaCoverLimit),
           size: item.size,
         );
       }

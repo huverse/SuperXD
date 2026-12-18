@@ -307,6 +307,7 @@ final class MangaReaderChapterSession {
     this.next,
     this.missingBefore = 0,
     this.missingAfter = 0,
+    this.onClose,
   });
 
   final MangaChapterRecord chapter;
@@ -317,6 +318,9 @@ final class MangaReaderChapterSession {
   final MangaChapterRecord? next;
   final int missingBefore;
   final int missingAfter;
+
+  /// 本章页面句柄全部归还后释放阅读租约，预读但未进入的章节也要释放。
+  final Future<void> Function()? onClose;
 }
 
 final class MangaReaderProgressCommit {

@@ -21,11 +21,15 @@ final class MangaReaderCodec {
   final _active = <_ReaderPage>{};
   Future<void>? _closing;
 
-  Future<MangaReaderPageHandle> open(MangaLocalPage page, MangaRequest request) => _open(page, request);
+  Future<MangaReaderPageHandle> open(MangaLocalPage page, MangaRequest request, {Future<void> Function()? onClose}) =>
+      _open(page, request, onClose);
 
-  Future<_ReaderPage> _open(MangaLocalPage page, MangaRequest request) async {
-    if (_closing != null) throw _cancelled;
-    final handle = _ReaderPage(this, page, request.sessionGeneration, request.authorizationGeneration);
+  Future<_ReaderPage> _open(MangaLocalPage page, MangaRequest request, Future<void> Function()? onClose) async {
+    if (_closing != null) {
+      await onClose?.call();
+      throw _cancelled;
+    }
+    final handle = _ReaderPage(this, page, request.sessionGeneration, request.authorizationGeneration, onClose);
     _active.add(handle);
     _watch(request.cancel, WeakReference(handle));
     try {
@@ -54,13 +58,14 @@ final class MangaReaderCodec {
   Future<T> withPageFile<T>(
     MangaLocalPage page,
     MangaRequest request,
-    Future<T> Function(File file, String extension, MangaReaderPageProbe probe) action,
-  ) async {
-    final handle = await _open(page, request);
+    Future<T> Function(File file, String extension, MangaReaderPageProbe probe) action, {
+    Future<void> Function()? onClose,
+  }) async {
+    final handle = await _open(page, request, onClose);
     try {
       return await handle._run(request, (job) async {
         final lease = handle._lease;
-        final file = lease == null ? page.file : handle._archive.resolvePage(job, lease);
+        final file = lease == null ? handle._page.file : handle._archive.resolvePage(job, lease);
         return action(file, handle._extension, handle.probe);
       });
     } finally {
@@ -91,10 +96,12 @@ final class _Task {
 }
 
 final class _ReaderPage implements MangaReaderPageHandle {
-  _ReaderPage(this._owner, this._page, this._session, this._authorization);
+  _ReaderPage(this._owner, this._page, this._session, this._authorization, this._onClose);
+
+  final Future<void> Function()? _onClose;
 
   final MangaReaderCodec _owner;
-  final MangaLocalPage _page;
+  MangaLocalPage _page;
   final int _session;
   final int _authorization;
   final _tasks = <_Task>{};
@@ -112,6 +119,10 @@ final class _ReaderPage implements MangaReaderPageHandle {
 
   Future<void> _prepare(MangaRequest request) async {
     final info = await _run(request, (job) async {
+      if (_page.resolve case final resolve?) {
+        _page = await resolve(job);
+        if (_closing != null) throw _cancelled;
+      }
       await _page.check();
       final entry = _page.entryId;
       if (entry != null) {
@@ -151,6 +162,7 @@ final class _ReaderPage implements MangaReaderPageHandle {
       authorizationGeneration: _authorization,
       purpose: request.purpose,
       userInitiated: request.userInitiated,
+      incognito: request.incognito,
       timeout: request.remaining,
       cancel: task.cancel.future,
     );
@@ -201,7 +213,12 @@ final class _ReaderPage implements MangaReaderPageHandle {
       await Future.wait([for (final task in _tasks) task.done.future]);
       await _lease?.close();
     } finally {
-      _owner._active.remove(this);
+      try {
+        await _page.release?.call();
+      } finally {
+        _owner._active.remove(this);
+        await _onClose?.call();
+      }
     }
   }
 }

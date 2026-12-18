@@ -1,8 +1,21 @@
 # gateway 网关
 
-定位：把教务协议（edu）和本地存储（local）组合成 domain 端口 CampusGateway 的实现，并管理账号生命周期。依赖 domain、edu、local。对上层一律返回 GatewayResult；内部异常都在这一层按类型转换成 GatewayCode。
+- 教务网关组合 edu 和 local，实现 domain 端口 CampusGateway 并管理账号生命周期。对上层返回 GatewayResult，按类型把异常转为 GatewayCode。漫画工作区独立于教务账号，见下文。
 
-# 文件职责
+# 漫画工作区 manga
+
+- manga_gateway_workspace.dart 的 openMangaGatewayWorkspace 组合本地工作区、安全存储、连接器和章节下载队列。先读本地源或已发布的离线章节，再按需访问远端。清除数据同时清理凭据和工作区文件。
+- manga_remote_http.dart 经 CampusHttp 逐跳校验地址，公网默认用 publicOnly。目录、搜索和翻页逐跳同源，图片和归档跨源移除认证头。日志用脱敏 logUri。响应限额见 metadataLimit 和 pageLimit，失败由用户重试。429 按主机共享冷却，时限与主机数上限见 _rateLimited。
+- 手动浏览、搜索和读图检查 mangaBrowse 与 mangaRemote，手动下载检查 mangaDownload 与 mangaRemote。预取和自动刷新受 mangaAuto 限制，策略见 domain/network_policy.dart。
+- manga_remote_connector.dart 定义按授权实例使用的浏览、章节和读页接口，过滤可能含地址或凭据的标题。页地址只在内存中传递。
+- manga_remote_connectors.dart 适配 Suwayomi GraphQL 与手选 REST、Komga、Kavita 并接入 OPDS。Kavita 的并发认证共用同一请求，密钥和令牌不得进入日志。
+- manga_opds.dart 读取 Atom 与 JSON 目录、同源 OpenSearch、归档和图片。XML 按事件解析，拒绝文档类型和外部实体。OPDS 归档按租约清理，整包同样受 pageLimit 限制。只保留最近一页，游标和待选目录引用各不超过 _maxItems 的两倍。
+- manga_download_queue.dart 按章节调度，优先保障阅读。队列上限见 MangaDownloadPreferences.maxTasks，并发见 MangaRemoteHttp 的 globalLimit 与 perSourceLimit。启动时核对任务与文件，暂停保留已核验页，取消清除暂存。重启后由用户继续。
+- 下载配额含已发布、暂存、在途页和打包副本，预留 MangaDownloadPreferences.headroomBytes。读后删除默认关闭，保护书签、已固定章节和在读租约。
+- manga_remote_connectors_test.dart 覆盖连接器协议、地址和凭据边界、联网策略与冷却。manga_download_queue_test.dart 覆盖旧库迁移、并发、断点、配额、原子发布、隐身与断网阅读。
+- manga_gateway_workspace_test.dart 核对授权与书库绑定、换凭据与删除、仅本机策略、清除时在途请求和 OPDS 临时归档回收。
+
+# 教务网关文件职责
 
 - edu_errors.dart：适配失败到网关码的统一映射；内置兼容码的人工决策在文件头。
 
@@ -64,7 +77,7 @@
     - 数据库异常 → LOCAL_STORAGE_FAILED
     - 其他异常 → OPERATION_FAILED
 
-# 关键规则
+# 教务网关关键规则
 
 - 账号换适配用 changeAdapter，在同源学校之间重新登录；该账号已开启记住账号时一并更新已存凭据（[人工决策] 在方法上）。同步轮次由 withSyncAdapter 固定适配，脚本自动重登也复用该版本与配额；切账号后旧轮次返回 ACCOUNT_CHANGED。
 

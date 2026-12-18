@@ -1,0 +1,455 @@
+part of 'package:superxd/local/manga_database.dart';
+
+// 本机授权和下载状态只随主库复制到影子库。相同的 Mihon 源编号不能赋予备份内的书章联网能力。
+const _remoteSchema = [
+  '''CREATE TABLE IF NOT EXISTS remote_source(
+    instance_id TEXT PRIMARY KEY NOT NULL, source_id TEXT UNIQUE NOT NULL CHECK(source_id<>'0'),
+    kind TEXT NOT NULL, display_name TEXT NOT NULL, consent_version INTEGER NOT NULL
+  )''',
+  // chapter_id=0 表示书籍本身（服务器可返回空章节列表）。绑定只在明确同步时创建。
+  '''CREATE TABLE IF NOT EXISTS remote_binding(
+    manga_id INTEGER NOT NULL, chapter_id INTEGER NOT NULL, PRIMARY KEY(manga_id, chapter_id)
+  )''',
+  '''CREATE TABLE IF NOT EXISTS download_task(
+    chapter_id INTEGER PRIMARY KEY, instance_id TEXT NOT NULL, status TEXT NOT NULL,
+    position INTEGER NOT NULL, completed_pages INTEGER NOT NULL CHECK(completed_pages>=0),
+    total_pages INTEGER NOT NULL CHECK(total_pages>=0), bytes INTEGER NOT NULL CHECK(bytes>=0),
+    error TEXT, updated_at TEXT NOT NULL
+  )''',
+  'CREATE INDEX IF NOT EXISTS download_order ON download_task(position,chapter_id)',
+  '''CREATE TABLE IF NOT EXISTS offline_chapter(
+    chapter_id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL,
+    page_count INTEGER NOT NULL CHECK(page_count>0), bytes INTEGER NOT NULL CHECK(bytes>0),
+    as_cbz INTEGER NOT NULL, pinned INTEGER NOT NULL, published_at TEXT NOT NULL, revision TEXT NOT NULL DEFAULT ''
+  )''',
+  'CREATE INDEX IF NOT EXISTS offline_book ON offline_chapter(manga_id,chapter_id)',
+  '''CREATE TABLE IF NOT EXISTS manga_download_pref(
+    id INTEGER PRIMARY KEY CHECK(id=1), quota_bytes INTEGER NOT NULL CHECK(quota_bytes>0),
+    save_as_cbz INTEGER NOT NULL, delete_after_read INTEGER NOT NULL
+  )''',
+];
+
+typedef MangaRemoteChapterLocation = ({
+  int chapterId,
+  int mangaId,
+  String instanceId,
+  String mangaTitle,
+  String chapterName,
+  String mangaKey,
+  String chapterKey,
+  bool bookmark,
+  bool read,
+});
+
+extension MangaRemoteDatabase on MangaDatabase {
+  Future<List<MangaRemoteServerSummary>> remoteServers() async {
+    final rows = await raw.query('remote_source', orderBy: 'rowid');
+    return rows.map(_remoteServer).toList();
+  }
+
+  Future<MangaRemoteServerSummary?> remoteServer(String instanceId) async {
+    final rows = await raw.query('remote_source', where: 'instance_id=?', whereArgs: [instanceId]);
+    return rows.isEmpty ? null : _remoteServer(rows.single);
+  }
+
+  Future<void> saveRemoteServer(MangaRemoteServerSummary summary) => raw.transaction((tx) async {
+    final sourceId = summary.sourceId.decimal;
+    final instanceId = summary.instanceId;
+    final name = summary.displayName;
+    if (!validMangaInstanceId(instanceId)) throw const FormatException('图源标识无效');
+    _checkRemoteText(name);
+    checkMangaName(name);
+    final previous = await tx.query('remote_source', where: 'instance_id=?', whereArgs: [instanceId]);
+    if (previous.isNotEmpty) {
+      if (previous.single['kind'] != summary.kind.name || previous.single['source_id'] != sourceId) {
+        throw StateError('图源类型已变化，请新增图源');
+      }
+    } else {
+      final used = await tx.rawQuery(
+        '''
+        SELECT 1 FROM manga m JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=0
+        WHERE m.source_id=? LIMIT 1''',
+        [sourceId],
+      );
+      if (used.isNotEmpty) throw StateError('图源编号已停用');
+    }
+    await tx.execute(
+      '''
+      INSERT INTO remote_source(instance_id,source_id,kind,display_name,consent_version)
+      VALUES(?,?,?,?,?) ON CONFLICT(instance_id) DO UPDATE SET
+        display_name=excluded.display_name,consent_version=excluded.consent_version''',
+      [instanceId, sourceId, summary.kind.name, name, summary.consentVersion],
+    );
+    await tx.execute(
+      '''
+      INSERT INTO source(id,name,search_name) VALUES(?,?,?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name,search_name=excluded.search_name''',
+      [sourceId, name, name.toLowerCase()],
+    );
+  });
+
+  Future<void> removeRemoteServer(String instanceId) => raw.transaction((tx) async {
+    // 未收录书目的实例无需保留占位。已有书目仍可按原编号查看进度、管理离线章节。
+    await tx.execute(
+      '''
+      DELETE FROM source WHERE id=(SELECT source_id FROM remote_source WHERE instance_id=?)
+        AND NOT EXISTS (SELECT 1 FROM manga WHERE manga.source_id=source.id)''',
+      [instanceId],
+    );
+    await tx.execute(
+      '''
+      UPDATE source SET name=?, search_name=NULL
+      WHERE id=(SELECT source_id FROM remote_source WHERE instance_id=?)''',
+      ['已移除图源', instanceId],
+    );
+    await tx.delete('remote_source', where: 'instance_id=?', whereArgs: [instanceId]);
+  });
+
+  Future<({String instanceId, MangaRemoteMangaItem manga})> remoteManga(int mangaId) async {
+    final rows = await raw.rawQuery(
+      '''
+      SELECT r.instance_id,m.remote_url,m.title FROM manga m
+      JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=0
+      JOIN remote_source r ON r.source_id=m.source_id WHERE m.id=?''',
+      [mangaId],
+    );
+    if (rows.isEmpty) throw StateError('漫画未关联图源');
+    final row = rows.single;
+    return (
+      instanceId: row['instance_id'] as String,
+      manga: MangaRemoteMangaItem(id: row['remote_url'] as String, title: row['title'] as String),
+    );
+  }
+
+  Future<MangaRemoteChapterLocation> remoteChapter(int chapterId) async {
+    final chapters = await remoteChapters([chapterId]);
+    return chapters[chapterId] ?? (throw StateError('章节未关联图源'));
+  }
+
+  Future<Map<int, MangaRemoteChapterLocation>> remoteChapters(Iterable<int> chapterIds) async {
+    final result = <int, MangaRemoteChapterLocation>{};
+    for (final ids in mangaChunks(chapterIds)) {
+      final rows = await raw.rawQuery('''
+        SELECT c.id,c.manga_id,c.remote_url,c.name,c.bookmark,c.is_read,m.title,
+               m.remote_url AS manga_url,r.instance_id
+        FROM chapter c JOIN manga m ON m.id=c.manga_id
+        JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=c.id
+        JOIN remote_source r ON r.source_id=m.source_id
+        WHERE c.id IN (${mangaSlots(ids.length)}) AND c.content_access IN (0,1)''', ids);
+      for (final row in rows) {
+        final id = row['id'] as int;
+        result[id] = (
+          chapterId: id,
+          mangaId: row['manga_id'] as int,
+          instanceId: row['instance_id'] as String,
+          mangaTitle: row['title'] as String,
+          chapterName: row['name'] as String,
+          mangaKey: row['manga_url'] as String,
+          chapterKey: row['remote_url'] as String,
+          bookmark: row['bookmark'] == 1,
+          read: row['is_read'] == 1,
+        );
+      }
+    }
+    return result;
+  }
+
+  /// 远端只能更新它提供的展示字段和章序。缺章不删除，刷新不撤销收藏，也不覆盖本机阅读状态。
+  Future<int> syncRemoteManga(
+    String instanceId,
+    MangaRemoteMangaItem manga,
+    List<MangaRemoteChapterItem> chapters, {
+    bool favorite = true,
+  }) => raw.transaction((tx) async {
+    final server = await tx.query('remote_source', where: 'instance_id=?', whereArgs: [instanceId]);
+    if (server.isEmpty) throw StateError('图源不存在');
+    final source = server.single['source_id'] as String;
+    _checkRemoteKey(manga.id);
+    _checkRemoteText(manga.title);
+    final now = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final previous = (await tx.query(
+      'manga',
+      where: 'source_id=? AND remote_url=?',
+      whereArgs: [source, manga.id],
+    )).firstOrNull;
+    final fields = <String, Object?>{
+      'title': manga.title,
+      'search_title': mangaSearchTitle(
+        manga.title,
+        previous == null ? const [] : mangaRowStrings(previous['alt_titles']),
+      ),
+      'initialized': 1,
+      if (favorite && previous?['favorite'] != 1) ...{
+        'favorite': 1,
+        'favorite_at': now,
+        'favorite_modified_at': now ~/ 1000,
+      },
+    };
+    final int mangaId;
+    if (previous == null) {
+      mangaId = await tx.insert('manga', {
+        'source_id': source,
+        'remote_url': manga.id,
+        'favorite': 0,
+        ...fields,
+        'last_updated': now,
+      });
+    } else {
+      mangaId = previous['id'] as int;
+      fields.removeWhere((k, v) => previous[k] == v);
+      checkMangaRow({...previous, ...fields}, book: true);
+    }
+    await tx.execute('INSERT OR IGNORE INTO remote_binding VALUES(?,0)', [mangaId]);
+    var changed = false;
+    final seen = <String>{};
+    for (final page in mangaChunks(chapters.indexed)) {
+      for (final (_, chapter) in page) {
+        _checkRemoteKey(chapter.id);
+        _checkRemoteText(chapter.name);
+        if (!seen.add(chapter.id) || !chapter.number.isFinite) {
+          throw const FormatException('远端章节数据无效');
+        }
+      }
+      final where = 'manga_id=? AND remote_url IN (${mangaSlots(page.length)})';
+      final args = [mangaId, for (final (_, chapter) in page) chapter.id];
+      final old = <String, Map<String, Object?>>{};
+      if (previous != null) {
+        for (final row in await tx.query(
+          'chapter',
+          columns: ['id', 'name', 'remote_url', 'chapter_number', 'source_order', 'page_count'],
+          where: where,
+          whereArgs: args,
+        )) {
+          old[row['remote_url'] as String] = row;
+        }
+      }
+      final batch = tx.batch();
+      for (final (index, chapter) in page) {
+        final saved = old[chapter.id];
+        final data = <String, Object?>{
+          'name': chapter.name,
+          'chapter_number': chapter.number,
+          'source_order': index,
+          if (chapter.pageCount != null) 'page_count': chapter.pageCount,
+        };
+        if (saved == null) {
+          batch.insert('chapter', {'manga_id': mangaId, 'remote_url': chapter.id, 'date_fetch': now, ...data});
+          batch.execute(
+            '''
+            INSERT INTO chapter_scanlator(chapter_id,scanlator)
+            SELECT id,'' FROM chapter WHERE manga_id=? AND remote_url=?''',
+            [mangaId, chapter.id],
+          );
+        } else {
+          data.removeWhere((k, v) => saved[k] == v);
+          if (data.isNotEmpty) batch.update('chapter', data, where: 'id=?', whereArgs: [saved['id']]);
+        }
+      }
+      if (batch.length > 0) changed = true;
+      batch.execute('''
+        INSERT OR IGNORE INTO remote_binding(manga_id,chapter_id)
+        SELECT manga_id,id FROM chapter WHERE $where''', args);
+      await batch.commit(noResult: true);
+    }
+    if (previous != null && (changed || fields.isNotEmpty)) {
+      await tx.update('manga', {...fields, 'last_updated': now}, where: 'id=?', whereArgs: [mangaId]);
+    }
+    if (previous == null || changed) await MangaDatabase.recompute(tx, mangaId);
+    return mangaId;
+  });
+
+  Future<MangaDownloadPreferences> downloadPreferences() async {
+    final rows = await raw.query('manga_download_pref', where: 'id=1');
+    if (rows.isEmpty) return const MangaDownloadPreferences();
+    final row = rows.single;
+    return MangaDownloadPreferences(
+      quotaBytes: row['quota_bytes'] as int,
+      saveAsCbz: row['save_as_cbz'] == 1,
+      deleteAfterRead: row['delete_after_read'] == 1,
+    );
+  }
+
+  Future<void> saveDownloadPreferences(MangaDownloadPreferences preferences) async {
+    RangeError.checkValueInInterval(preferences.quotaBytes, 1, 8 << 30, 'quotaBytes');
+    await raw.insert('manga_download_pref', {
+      'id': 1,
+      'quota_bytes': preferences.quotaBytes,
+      'save_as_cbz': preferences.saveAsCbz ? 1 : 0,
+      'delete_after_read': preferences.deleteAfterRead ? 1 : 0,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<List<MangaDownloadTask>> downloads() async {
+    final rows = await raw.rawQuery('''
+      SELECT t.*, c.manga_id,m.title,c.name FROM download_task t
+      JOIN chapter c ON c.id=t.chapter_id JOIN manga m ON m.id=c.manga_id
+      ORDER BY t.position,t.chapter_id''');
+    return [
+      for (final row in rows)
+        MangaDownloadTask(
+          chapterId: row['chapter_id'] as int,
+          instanceId: row['instance_id'] as String,
+          mangaId: row['manga_id'] as int,
+          title: row['title'] as String,
+          chapterName: row['name'] as String,
+          position: row['position'] as int,
+          completedPages: row['completed_pages'] as int,
+          totalPages: row['total_pages'] as int,
+          status: MangaDownloadStatus.values.byName(row['status'] as String),
+          bytes: row['bytes'] as int,
+          error: row['error'] as String?,
+          updatedAt: DateTime.parse(row['updated_at'] as String).toUtc(),
+        ),
+    ];
+  }
+
+  Future<void> saveDownloadTasks(List<MangaDownloadTask> tasks) => raw.transaction((tx) async {
+    for (final chunk in mangaChunks(tasks)) {
+      final batch = tx.batch();
+      for (final task in chunk) {
+        batch.insert('download_task', _taskRow(task), conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      await batch.commit(noResult: true);
+    }
+  });
+
+  Future<void> clearFinishedDownloads() async {
+    await raw.delete(
+      'download_task',
+      where: 'status IN (?,?)',
+      whereArgs: [MangaDownloadStatus.published.name, MangaDownloadStatus.cancelled.name],
+    );
+  }
+
+  /// 文件完成原子改名后再提交离线索引和任务终态。二者不能分别生效。
+  Future<void> publishOfflineChapter(MangaOfflineChapter chapter, MangaDownloadTask task) =>
+      raw.transaction((tx) async {
+        if (chapter.chapterId != task.chapterId ||
+            chapter.mangaId != task.mangaId ||
+            task.status != MangaDownloadStatus.published) {
+          throw StateError('离线章节与任务不匹配');
+        }
+        await tx.insert('offline_chapter', {
+          'chapter_id': chapter.chapterId,
+          'manga_id': chapter.mangaId,
+          'page_count': chapter.pageCount,
+          'bytes': chapter.bytes,
+          'as_cbz': chapter.asCbz ? 1 : 0,
+          'pinned': chapter.pinned ? 1 : 0,
+          'revision': chapter.revision,
+          'published_at': chapter.publishedAt.toUtc().toIso8601String(),
+        });
+        await tx.insert('download_task', _taskRow(task), conflictAlgorithm: ConflictAlgorithm.replace);
+      });
+
+  Future<MangaOfflineChapter?> offlineChapter(int chapterId) async {
+    final rows = await raw.query('offline_chapter', where: 'chapter_id=?', whereArgs: [chapterId]);
+    return rows.isEmpty ? null : _offlineChapter(rows.single);
+  }
+
+  Future<List<MangaOfflineChapter>> offlineChapters({int? mangaId}) async {
+    final result = <MangaOfflineChapter>[];
+    var after = 0;
+    const size = 500;
+    while (true) {
+      final rows = await raw.query(
+        'offline_chapter',
+        where: mangaId == null ? 'chapter_id>?' : 'manga_id=? AND chapter_id>?',
+        whereArgs: [?mangaId, after],
+        orderBy: 'chapter_id',
+        limit: size,
+      );
+      result.addAll(rows.map(_offlineChapter));
+      if (rows.length < size) return result;
+      after = result.last.chapterId;
+    }
+  }
+
+  Future<Set<int>> existingOfflineChapterIds(Iterable<int> chapterIds) async {
+    final result = <int>{};
+    for (final ids in mangaChunks(chapterIds)) {
+      final rows = await raw.query(
+        'offline_chapter',
+        columns: ['chapter_id'],
+        where: 'chapter_id IN (${mangaSlots(ids.length)})',
+        whereArgs: ids,
+      );
+      result.addAll(rows.map((row) => row['chapter_id'] as int));
+    }
+    return result;
+  }
+
+  Future<Set<int>> offlineChapterIds(int mangaId) async {
+    final rows = await raw.query('offline_chapter', columns: ['chapter_id'], where: 'manga_id=?', whereArgs: [mangaId]);
+    return {for (final row in rows) row['chapter_id'] as int};
+  }
+
+  Future<void> deleteOfflineChapter(int chapterId) => deleteOfflineChapters([chapterId]);
+
+  Future<void> deleteOfflineChapters(Iterable<int> chapterIds) => raw.transaction((tx) async {
+    for (final ids in mangaChunks(chapterIds)) {
+      final where = 'chapter_id IN (${mangaSlots(ids.length)})';
+      final batch = tx.batch();
+      batch.delete(
+        'download_task',
+        where: '$where AND status=?',
+        whereArgs: [...ids, MangaDownloadStatus.published.name],
+      );
+      batch.delete('offline_chapter', where: where, whereArgs: ids);
+      await batch.commit(noResult: true);
+    }
+  });
+}
+
+MangaRemoteServerSummary _remoteServer(Map<String, Object?> row) {
+  final summary = MangaRemoteServerSummary(
+    instanceId: row['instance_id'] as String,
+    displayName: row['display_name'] as String,
+    kind: MangaRemoteKind.values.byName(row['kind'] as String),
+    consentVersion: row['consent_version'] as int,
+  );
+  if (!validMangaInstanceId(summary.instanceId) || summary.sourceId.decimal != row['source_id']) {
+    throw const FormatException('漫画图源身份异常');
+  }
+  _checkRemoteText(summary.displayName);
+  return summary;
+}
+
+MangaOfflineChapter _offlineChapter(Map<String, Object?> row) => MangaOfflineChapter(
+  chapterId: row['chapter_id'] as int,
+  mangaId: row['manga_id'] as int,
+  pageCount: row['page_count'] as int,
+  bytes: row['bytes'] as int,
+  asCbz: row['as_cbz'] == 1,
+  pinned: row['pinned'] == 1,
+  revision: row['revision'] as String,
+  publishedAt: DateTime.parse(row['published_at'] as String).toUtc(),
+);
+
+Map<String, Object?> _taskRow(MangaDownloadTask task) {
+  if (!validMangaInstanceId(task.instanceId)) throw const FormatException('图源标识无效');
+  if (task.error != null) _checkRemoteText(task.error!);
+  return {
+    'chapter_id': task.chapterId,
+    'instance_id': task.instanceId,
+    'status': task.status.name,
+    'position': task.position,
+    'completed_pages': task.completedPages,
+    'total_pages': task.totalPages,
+    'bytes': task.bytes,
+    'error': task.error,
+    'updated_at': task.updatedAt.toUtc().toIso8601String(),
+  };
+}
+
+final _keyFormat = RegExp(r'^[a-zA-Z0-9_:.~-]{1,512}$');
+
+void _checkRemoteKey(String key) {
+  if (!_keyFormat.hasMatch(key)) throw const FormatException('图源内容标识无效');
+}
+
+void _checkRemoteText(String text) {
+  if (!safeMangaRemoteText(text)) {
+    throw const FormatException('图源内容无效');
+  }
+}

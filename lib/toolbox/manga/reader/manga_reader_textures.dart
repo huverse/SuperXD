@@ -23,7 +23,9 @@ final class MangaReaderTextures {
     required this._workspace,
     required this._chapterId,
     required this.lowMemory,
+    this.incognito = false,
     required this._onChanged,
+    required this._onOpenError,
   }) : _cache = _Cache(
          maxBytes: lowMemory ? MangaByteLruCache.lowMemoryBytes : MangaByteLruCache.standardBytes,
          onEvict: (image) => image.dispose(),
@@ -32,7 +34,9 @@ final class MangaReaderTextures {
   final MangaWorkspacePort _workspace;
   final int _chapterId;
   final bool lowMemory;
+  bool incognito;
   final void Function() _onChanged;
+  final void Function(Object error) _onOpenError;
   final _Cache _cache;
   final _pages = <int, _Page>{};
   final _probes = <int, MangaReaderPageProbe>{};
@@ -171,6 +175,7 @@ final class MangaReaderTextures {
     authorizationGeneration: 0,
     purpose: visible ? MangaPurpose.read : MangaPurpose.prefetch,
     userInitiated: visible,
+    incognito: incognito,
     timeout: const Duration(seconds: 30),
     cancel: token.future,
   );
@@ -203,7 +208,7 @@ final class MangaReaderTextures {
     }
     for (final index in _wanted) {
       if (_jobs > 0) return;
-      if (!_visible.contains(index)) _ensureOpen(index);
+      if (!_visible.contains(index) && !_skipPrefetch.contains(index)) _ensureOpen(index);
     }
   }
 
@@ -226,12 +231,9 @@ final class MangaReaderTextures {
   }
 
   Future<void> _open(int index, _Page page) async {
+    final visible = _visible.contains(index);
     try {
-      final handle = await _workspace.openReaderPage(
-        _chapterId,
-        index,
-        _request(page.cancel, visible: _visible.contains(index)),
-      );
+      final handle = await _workspace.openReaderPage(_chapterId, index, _request(page.cancel, visible: visible));
       if (page.cancel.isCompleted) {
         await _closeHandle(handle);
         return;
@@ -240,7 +242,15 @@ final class MangaReaderTextures {
       _probes[index] = handle.probe;
       _onChanged();
     } catch (error, stack) {
-      if (!page.cancel.isCompleted) _fail(index, error, stack);
+      if (page.cancel.isCompleted) return;
+      if (!visible) {
+        // 仅本机时邻页预取被拒，翻到该页才按手动读图请求。
+        _skipPrefetch.add(index);
+        _release(index);
+        return;
+      }
+      _onOpenError(error);
+      _fail(index, error, stack);
     }
   }
 
@@ -397,6 +407,17 @@ final class MangaReaderTextures {
     } catch (error, stack) {
       campusLog('[MangaReader] action=release errorType=${error.runtimeType}\n$stack');
     }
+  }
+
+  /// 已探测的尺寸和可见纹理仍有效，重建整份视口会丢失长图的原图锚点。
+  /// 只撤回在途开页，后续请求立即按新的隐身状态分配缓存。
+  void setIncognito(bool value) {
+    if (value == incognito) return;
+    incognito = value;
+    for (final entry in _pages.entries.toList()) {
+      if (entry.value.handle == null) _release(entry.key);
+    }
+    _schedule();
   }
 
   void suspend() {

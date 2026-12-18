@@ -167,6 +167,8 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     int chapterId, {
     MangaChapterFilter filter = const MangaChapterFilter(sort: MangaChapterSort.number),
     Future<void>? cancel,
+    bool incognito = false,
+    bool prefetch = false,
   }) async => MangaReaderChapterSession(
     chapter: _chapter(chapterId),
     pages: List.generate(_pages, (i) => MangaReaderPageDescriptor(pageIndex: i, name: '$i.png')),

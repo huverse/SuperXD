@@ -1,0 +1,369 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/campus_http.dart';
+import 'package:superxd/domain/manga_models.dart';
+
+const mangaRemoteConsentVersion = 1;
+
+final _instancePattern = RegExp(r'^[A-Za-z0-9_-]{1,80}$');
+final _unsafeText = RegExp(r'[\x00-\x1f\x7f]');
+final _hostLabel = RegExp(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$');
+final _numericLabel = RegExp(r'^(?:[0-9]+|0x[0-9a-f]+)$');
+final _authority = RegExp(r'^https?://(?:[a-z0-9.-]+|\[[a-f0-9.:]+\])(?::\d{1,5})?(?:/|$)', caseSensitive: false);
+final _unsafeUrl = RegExp(r'[\s\\\x00-\x1f\x7f]|%(?![\da-f]{2})|%(?:0[\da-f]|1[\da-f]|7f|5c|2f)', caseSensitive: false);
+final _unsafeLabel = RegExp(
+  r'[\x00-\x1f\x7f]|://|https?%3a|(?:api[_-]?key|token|password)\s*[=:]|\b(?:Basic|Bearer)\s+\S+',
+  caseSensitive: false,
+);
+
+bool validMangaInstanceId(String id) => _instancePattern.hasMatch(id);
+
+bool safeMangaRemoteText(String value) =>
+    value.length <= 512 && value.trim().isNotEmpty && !_unsafeLabel.hasMatch(value);
+
+/// 保留反代前缀和 OPDS 目录路径。解析不查 DNS，连接时还要用 CampusHttp.publicOnly 核对对端。
+Uri parseMangaRemoteOrigin(String raw, {required bool allowPrivateNetwork, bool preserveDirectory = false}) {
+  const invalid = MangaRemoteException('请填写有效的 HTTPS 图源地址', code: MangaErrorCode.restricted);
+  final text = raw.trim();
+  // Uri 对端口延迟解析，预先限制位数，避免 FormatException 携带用户输入。
+  if (text.length > 2048 || _unsafeUrl.hasMatch(text) || !_authority.hasMatch(text)) throw invalid;
+  final uri = Uri.tryParse(text);
+  if (uri == null || !uri.hasAuthority || uri.hasQuery || uri.hasFragment || uri.port < 1 || uri.port > 65535) {
+    throw invalid;
+  }
+  final host = uri.host.replaceFirst(RegExp(r'\.$'), '');
+  final loopback = host == '127.0.0.1' || host == 'localhost';
+  if (host.isEmpty || host.length > 253 || uri.scheme != 'https' && !loopback) throw invalid;
+  final address = InternetAddress.tryParse(host);
+  if (address == null) {
+    final labels = host.split('.');
+    // 拒绝不同系统可另解为 IP 的简写、混合进制和无效地址。
+    if (!labels.every(_hostLabel.hasMatch) || labels.every(_numericLabel.hasMatch)) throw invalid;
+  }
+  if (!loopback &&
+      !allowPrivateNetwork &&
+      (address != null
+          ? !campusPublicAddress(address)
+          : !host.contains('.') ||
+                host.endsWith('.localhost') ||
+                host.endsWith('.local') ||
+                host.endsWith('.internal'))) {
+    throw const MangaRemoteException('使用私网 HTTPS 前请先确认允许局域网访问', code: MangaErrorCode.restricted);
+  }
+  // OPDS 的相对链接依赖目录末尾的斜线。其余连接器追加固定 API 路径。
+  final path = uri.path.replaceFirst(RegExp(r'/+$'), '');
+  return uri.replace(host: host, path: preserveDirectory && path.isNotEmpty ? uri.path : path);
+}
+
+// 队列错误可能隔日查看，保留冷却截止的完整日期与秒数。
+String mangaRetryMessage(DateTime until) =>
+    '图源限流，请在${formatCampusDate(campusInstant(until))} ${formatCampusClock(until, seconds: true)} 后重试';
+
+enum MangaRemoteKind {
+  suwayomi('Suwayomi'),
+  komga('Komga'),
+  kavita('Kavita'),
+  opds('OPDS');
+
+  const MangaRemoteKind(this.label);
+  final String label;
+}
+
+enum MangaRemoteAuthKind { none, basic, bearer, apiKey }
+
+final class MangaRemoteException implements Exception {
+  const MangaRemoteException(this.message, {this.code = MangaErrorCode.network, this.retryAt, this.statusCode});
+
+  final String message;
+  final MangaErrorCode code;
+  final DateTime? retryAt;
+  final int? statusCode;
+  @override
+  String toString() => message;
+}
+
+/// 只在系统安全存储和当前进程保留。书架绑定不含地址或凭据的 instanceId。
+final class MangaRemoteServerConfig {
+  MangaRemoteServerConfig({
+    required this.instanceId,
+    required this.kind,
+    required this.displayName,
+    required this.origin,
+    this.authKind = MangaRemoteAuthKind.none,
+    this.username = '',
+    this.secret = '',
+    this.allowPrivateNetwork = false,
+    this.consentVersion = mangaRemoteConsentVersion,
+    this.useRest = false,
+    this.cacheId = '',
+  });
+
+  final String instanceId;
+  final MangaRemoteKind kind;
+  final String displayName;
+  final Uri origin;
+  final MangaRemoteAuthKind authKind;
+  final String username;
+  final String secret;
+  final bool allowPrivateNetwork;
+  final int consentVersion;
+  final bool useRest;
+  final String cacheId;
+
+  // 只在内存中计算一次，同时用于 Basic 请求头和识别服务端回显。
+  late final String basicToken = base64Encode(utf8.encode('$username:$secret'));
+  late final String _basicUnpadded = basicToken.replaceFirst(RegExp(r'=+$'), '');
+  late final String _basicUrl = _basicUnpadded.replaceAll('+', '-').replaceAll('/', '_');
+  late final RegExp _shortSecret = RegExp('(?:^|[^a-zA-Z0-9])${RegExp.escape(secret)}(?:[^a-zA-Z0-9]|\$)');
+
+  MangaRemoteServerConfig copyWith({String? cacheId}) => MangaRemoteServerConfig(
+    instanceId: instanceId,
+    kind: kind,
+    displayName: displayName,
+    origin: origin,
+    authKind: authKind,
+    username: username,
+    secret: secret,
+    allowPrivateNetwork: allowPrivateNetwork,
+    consentVersion: consentVersion,
+    useRest: useRest,
+    cacheId: cacheId ?? this.cacheId,
+  );
+
+  MangaRemoteServerSummary get summary => MangaRemoteServerSummary(
+    instanceId: instanceId,
+    kind: kind,
+    displayName: displayName,
+    consentVersion: consentVersion,
+  );
+
+  bool safeLabel(String value) {
+    if (!safeMangaRemoteText(value) || value.trim() == username) return false;
+    if (secret.isEmpty) return true;
+    // 短密码按独立字段识别，避免把每个包含同一个数字的章节编号都当作凭据。
+    if (secret.length < 4 ? _shortSecret.hasMatch(value) : value.contains(secret)) return false;
+    if (authKind != MangaRemoteAuthKind.basic) return true;
+    return !value.contains(_basicUnpadded) && !value.contains(_basicUrl);
+  }
+
+  void validate() {
+    validateStoredFields();
+    if (consentVersion != mangaRemoteConsentVersion) {
+      throw const MangaRemoteException('请重新确认图源联网授权', code: MangaErrorCode.restricted);
+    }
+  }
+
+  /// 旧版本授权可在编辑页重新确认。新保存或发起请求仍须校验当前同意版本。
+  void validateStoredFields() {
+    parseMangaRemoteOrigin(origin.toString(), allowPrivateNetwork: allowPrivateNetwork);
+    if (username.length > 256 ||
+        secret.length > 8192 ||
+        _unsafeText.hasMatch(username) ||
+        _unsafeText.hasMatch(secret) ||
+        !validMangaInstanceId(instanceId) ||
+        !safeLabel(instanceId) ||
+        cacheId.isNotEmpty && !validMangaInstanceId(cacheId) ||
+        displayName.length > 80 ||
+        !safeLabel(displayName)) {
+      throw const MangaRemoteException('请检查图源名称和认证信息', code: MangaErrorCode.restricted);
+    }
+    if (authKind == MangaRemoteAuthKind.basic && (username.trim().isEmpty || username.contains(':')) ||
+        authKind != MangaRemoteAuthKind.none && secret.isEmpty) {
+      throw const MangaRemoteException('请填写完整的认证信息', code: MangaErrorCode.unauthorized);
+    }
+  }
+}
+
+final class MangaRemoteServerSummary {
+  const MangaRemoteServerSummary({
+    required this.instanceId,
+    required this.kind,
+    required this.displayName,
+    this.consentVersion = mangaRemoteConsentVersion,
+  });
+
+  final String instanceId;
+  final MangaRemoteKind kind;
+  final String displayName;
+  final int consentVersion;
+  MihonSourceId get sourceId => MihonSourceId.computeDefaultId('superxd.remote.$instanceId', 'all', 1);
+}
+
+final class MangaRemoteCatalogPage {
+  const MangaRemoteCatalogPage({required this.items, this.nextCursor});
+  final List<MangaRemoteMangaItem> items;
+  final String? nextCursor;
+}
+
+final class MangaRemoteMangaItem {
+  const MangaRemoteMangaItem({required this.id, required this.title, this.navigationCursor});
+  final String id;
+  final String title;
+  final String? navigationCursor;
+}
+
+final class MangaRemoteChapterItem {
+  const MangaRemoteChapterItem({required this.id, required this.name, this.number = -1, this.pageCount});
+  final String id;
+  final String name;
+  final double number;
+  final int? pageCount;
+}
+
+final class MangaRemotePageItem {
+  const MangaRemotePageItem({
+    required this.uri,
+    this.archive = false,
+    this.archiveEntryId,
+    this.archiveHandle,
+    this.releaseArchive,
+  });
+  final Uri uri;
+  final bool archive;
+  final String? archiveEntryId;
+  final Object? archiveHandle;
+  final Future<void> Function()? releaseArchive;
+}
+
+abstract interface class MangaRemoteVaultPort {
+  Future<List<MangaRemoteServerSummary>> list();
+  Future<MangaRemoteServerConfig?> read(String instanceId);
+  Future<void> save(MangaRemoteServerConfig config);
+  Future<void> remove(String instanceId);
+  Future<void> deleteAll();
+}
+
+/// OPDS 完整链接可能含有签名或密钥，只能以不透明键引用。
+abstract interface class MangaRemoteLinkVaultPort {
+  Future<void> saveLink(String instanceId, String key, Uri uri, {String cacheId = ''});
+  Future<Uri?> readLink(String instanceId, String key, {String cacheId = ''});
+}
+
+enum MangaDownloadStatus {
+  queued,
+  resolving,
+  downloading,
+  verifying,
+  archiving,
+  published,
+  paused,
+  authRequired,
+  failed,
+  cancelled,
+}
+
+final class MangaDownloadTask {
+  const MangaDownloadTask({
+    required this.chapterId,
+    required this.mangaId,
+    required this.instanceId,
+    required this.title,
+    required this.chapterName,
+    required this.updatedAt,
+    this.status = MangaDownloadStatus.queued,
+    this.position = 0,
+    this.completedPages = 0,
+    this.totalPages = 0,
+    this.bytes = 0,
+    this.error,
+  });
+
+  final int chapterId;
+  final int mangaId;
+  final String instanceId;
+  final String title;
+  final String chapterName;
+  final DateTime updatedAt;
+  final MangaDownloadStatus status;
+  final int position;
+  final int completedPages;
+  final int totalPages;
+  final int bytes;
+  final String? error;
+
+  MangaDownloadTask copyWith({
+    MangaDownloadStatus? status,
+    int? position,
+    int? completedPages,
+    int? totalPages,
+    int? bytes,
+    String? error,
+    bool clearError = false,
+    DateTime? updatedAt,
+  }) => MangaDownloadTask(
+    chapterId: chapterId,
+    mangaId: mangaId,
+    instanceId: instanceId,
+    title: title,
+    chapterName: chapterName,
+    status: status ?? this.status,
+    position: position ?? this.position,
+    completedPages: completedPages ?? this.completedPages,
+    totalPages: totalPages ?? this.totalPages,
+    bytes: bytes ?? this.bytes,
+    error: clearError ? null : error ?? this.error,
+    updatedAt: updatedAt ?? this.updatedAt,
+  );
+}
+
+/// 同一页序的在线清单和离线副本共用锚点。只保存摘要，短时签名参数不参与修订判断。
+String mangaRemoteRevision(String instanceId, String mangaKey, String chapterKey, List<MangaRemotePageItem> pages) =>
+    sha256
+        .convert(utf8.encode(jsonEncode([instanceId, mangaKey, chapterKey, for (final page in pages) page.uri.path])))
+        .toString();
+
+final class MangaOfflineChapter {
+  const MangaOfflineChapter({
+    required this.chapterId,
+    required this.mangaId,
+    required this.pageCount,
+    required this.bytes,
+    required this.asCbz,
+    required this.publishedAt,
+    this.pinned = false,
+    this.revision = '',
+  });
+  final int chapterId;
+  final int mangaId;
+  final int pageCount;
+  final int bytes;
+  final bool asCbz;
+  final DateTime publishedAt;
+  final bool pinned;
+  final String revision;
+}
+
+final class MangaDownloadPreferences {
+  const MangaDownloadPreferences({this.quotaBytes = 2 << 30, this.saveAsCbz = true, this.deleteAfterRead = false});
+
+  static const maxTasks = 1000;
+  static const headroomBytes = 256 << 20;
+  final int quotaBytes;
+  final bool saveAsCbz;
+  final bool deleteAfterRead;
+
+  MangaDownloadPreferences copyWith({int? quotaBytes, bool? saveAsCbz, bool? deleteAfterRead}) =>
+      MangaDownloadPreferences(
+        quotaBytes: quotaBytes ?? this.quotaBytes,
+        saveAsCbz: saveAsCbz ?? this.saveAsCbz,
+        deleteAfterRead: deleteAfterRead ?? this.deleteAfterRead,
+      );
+}
+
+final class MangaDownloadQuotaUsage {
+  const MangaDownloadQuotaUsage({
+    required this.quotaBytes,
+    required this.usedBytes,
+    this.reservedBytes = 0,
+    this.stagingBytes = 0,
+    this.cacheBytes = 0,
+  });
+  final int quotaBytes;
+  final int usedBytes;
+  final int reservedBytes;
+  final int stagingBytes;
+  final int cacheBytes;
+}

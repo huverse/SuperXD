@@ -11,6 +11,7 @@ final class MangaRequest {
     required this.authorizationGeneration,
     required this.purpose,
     required this.userInitiated,
+    this.incognito = false,
     required this._timeout,
     required this.cancel,
   });
@@ -20,6 +21,7 @@ final class MangaRequest {
   final int authorizationGeneration;
   final MangaPurpose purpose;
   final bool userInitiated;
+  final bool incognito;
   final Future<void> cancel;
   final Duration _timeout;
   final _elapsed = Stopwatch()..start();

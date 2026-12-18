@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
@@ -8,6 +9,7 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
@@ -24,6 +26,7 @@ import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_category_picker.dart';
+import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
@@ -40,9 +43,9 @@ class MangaDetailPage extends StatefulWidget {
   State<MangaDetailPage> createState() => _MangaDetailPageState();
 }
 
-enum _BookAction { cover, resetCover, remove }
+enum _BookAction { downloadUnread, deleteOffline, cover, resetCover, remove }
 
-enum _ChapterAction { read, bookmark, previous }
+enum _ChapterAction { read, bookmark, previous, deleteOffline }
 
 class _MangaDetailPageState extends State<MangaDetailPage> {
   static const _pageSize = 50;
@@ -58,6 +61,12 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   bool _busy = false;
   bool _failed = false;
   bool _expanded = false;
+  bool _refreshing = false;
+  StreamSubscription<List<MangaDownloadTask>>? _watch;
+  Map<int, MangaDownloadStatus> _tasks = const {};
+  Set<int> _offline = {};
+  final _enqueuing = <int>{};
+  bool get _connected => _book?.remoteInstanceId?.isNotEmpty == true;
   MangaChapterFilter _filter = const MangaChapterFilter(sort: MangaChapterSort.number);
 
   @override
@@ -68,6 +77,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
 
   @override
   void dispose() {
+    unawaited(_watch?.cancel());
     _scroll.dispose();
     super.dispose();
   }
@@ -86,6 +96,22 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       if (book == null) {
         setState(() => _book = null);
         return;
+      }
+      if (refreshBook && book.remoteInstanceId != null) {
+        _offline = {...await _workspace.offlineChapterIds(book.id)};
+        if (!mounted) return;
+        _watch ??= widget.service.watchDownloads().listen(
+          _updateTasks,
+          onError: (Object error, StackTrace stack) {
+            if (mounted) showMangaError(context, error, stack, message: '下载状态更新失败');
+          },
+        );
+      } else if (book.remoteInstanceId == null && _watch != null) {
+        await _watch!.cancel();
+        if (!mounted) return;
+        _watch = null;
+        _offline = {};
+        _tasks = const {};
       }
       // 前后各多取一章。上一章用于跨页缺章提示，下一章只判断是否还有下一页。
       Future<List<MangaChapterRecord>> page() => _workspace.chapters(
@@ -151,7 +177,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       await write();
       service.refresh();
     } catch (error, stack) {
-      if (mounted) showMangaError(context, error, stack);
+      if (mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '操作失败，请重试'));
       return;
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -161,12 +187,121 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     await _load(offset: resetPage ? 0 : null, filter: filter, refreshBook: refreshBook);
   }
 
+  void _updateTasks(List<MangaDownloadTask> tasks) {
+    if (!mounted) return;
+    final current = {
+      for (final task in tasks)
+        if (task.mangaId == widget.mangaId && task.status != MangaDownloadStatus.cancelled) task.chapterId: task.status,
+    };
+    // 详情只显示章节状态，不随每一页的下载进度重建。
+    if (mapEquals(current, _tasks)) return;
+    setState(() {
+      _tasks = current;
+      // 清空已结束的队列记录仍保留离线副本。删除或读后清理离开子页时重新查库。
+      for (final entry in current.entries) {
+        if (entry.value == MangaDownloadStatus.published) _offline.add(entry.key);
+      }
+    });
+  }
+
+  Future<void> _refresh(MangaRecord book) async {
+    setState(() => _refreshing = true);
+    try {
+      await _save(() => _workspace.refreshRemoteManga(book.id), '章节已刷新', resetPage: true);
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
+  Future<void> _downloads() async {
+    await Navigator.push(
+      context,
+      CampusPageRoute<void>(
+        builder: (_) => MangaDownloadsPage(service: widget.service, runtime: widget.runtime),
+      ),
+    );
+    if (mounted) await _load();
+  }
+
+  Future<void> _enqueue(int? chapterId) async {
+    if (_busy) return;
+    final batch = chapterId == null;
+    if (!batch && _enqueuing.contains(chapterId)) return;
+    setState(() {
+      if (batch) {
+        _busy = true;
+      } else {
+        _enqueuing.add(chapterId);
+      }
+    });
+    try {
+      final ids = <int>{?chapterId};
+      if (batch) {
+        final available = MangaDownloadPreferences.maxTasks - (await _workspace.downloads()).length;
+        var offset = 0;
+        while (mounted && ids.length < available) {
+          final page = await _workspace.chapters(
+            widget.mangaId,
+            offset: offset,
+            limit: _pageSize,
+            filter: const MangaChapterFilter(sort: MangaChapterSort.number, unread: MangaFilter.include),
+          );
+          for (final chapter in page) {
+            if (!_offline.contains(chapter.id) && !_tasks.containsKey(chapter.id)) ids.add(chapter.id);
+            if (ids.length == available) break;
+          }
+          if (page.length < _pageSize) break;
+          offset += page.length;
+        }
+        if (!mounted || ModalRoute.isCurrentOf(context) != true) return;
+        if (ids.isEmpty) {
+          showCampusToast(context, available <= 0 ? '队列已满，请先清空已结束的下载' : '没有待下载的未读章节');
+          return;
+        }
+        final ok = await showCampusConfirm(context, title: '下载未读章节？', message: '按话号顺序下载 ${ids.length} 章。', action: '下载');
+        if (!mounted || !ok) return;
+      }
+      await _workspace.enqueueDownloads(ids);
+      if (mounted) showCampusToast(context, '已加入下载队列');
+    } catch (error, stack) {
+      if (mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '加入下载队列失败'));
+    } finally {
+      if (mounted) {
+        setState(() {
+          if (batch) {
+            _busy = false;
+          } else {
+            _enqueuing.remove(chapterId);
+          }
+        });
+      }
+    }
+  }
+
+  Future<void> _deleteOffline({int? chapterId}) async {
+    final ok = await showCampusConfirm(
+      context,
+      title: chapterId == null ? '删除全书离线？' : '删除离线章节？',
+      message: chapterId == null ? '删除这本漫画的所有离线副本，保留阅读记录。' : '删除本章离线副本，保留阅读记录。',
+      action: '删除',
+      destructive: true,
+    );
+    if (!mounted || !ok) return;
+    await _save(
+      () => chapterId == null ? _workspace.deleteOfflineManga(widget.mangaId) : _workspace.deleteOfflineChapter(chapterId),
+      '已删除离线副本',
+    );
+  }
+
   Future<void> _menu(BuildContext anchor, MangaRecord book) async {
     final pick = widget.runtime.pickImage;
     final action = await showCampusMenu<_BookAction>(
       anchor,
       items: [
+        if (_connected) const CampusMenuItem(value: _BookAction.downloadUnread, label: '下载未读章节', icon: CampusIcons.download),
         if (pick != null) const CampusMenuItem(value: _BookAction.cover, label: '自定义封面', icon: CampusIcons.image),
+        if (_offline.isNotEmpty)
+          const CampusMenuItem(value: _BookAction.deleteOffline, label: '删除全书离线', icon: CampusIcons.delete, destructive: true),
         if (book.customCover)
           const CampusMenuItem(value: _BookAction.resetCover, label: '重置封面', icon: CampusIcons.restore, destructive: true),
         if (book.favorite)
@@ -175,6 +310,10 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     );
     if (!mounted || action == null) return;
     switch (action) {
+      case _BookAction.downloadUnread:
+        await _enqueue(null);
+      case _BookAction.deleteOffline:
+        await _deleteOffline();
       case _BookAction.cover:
         if (pick == null) return;
         try {
@@ -307,7 +446,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   Future<void> _preview(MangaChapterRecord chapter) async {
     final action = await showCampusSheet<_ChapterAction>(
       context: context,
-      builder: (_) => _ChapterPreview(chapter: chapter),
+      builder: (_) => _ChapterPreview(chapter: chapter, offline: _offline.contains(chapter.id)),
     );
     if (!mounted || action == null) return;
     switch (action) {
@@ -336,6 +475,8 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       case _ChapterAction.previous:
         final ok = await showCampusConfirm(context, title: '标记此前已读', message: '按话号和图源顺序标记此前章节，跳过已排除的汉化组。', action: '标记已读');
         if (mounted && ok) await _save(() => _workspace.markPreviousRead(chapter.id), '已标记此前章节', resetPage: true, refreshBook: false);
+      case _ChapterAction.deleteOffline:
+        await _deleteOffline(chapterId: chapter.id);
     }
   }
 
@@ -347,7 +488,16 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         title: const Text('漫画详情'),
         leading: IconButton(tooltip: '返回', icon: const CampusIcon(CampusIcons.back), onPressed: () => Navigator.pop(context)),
         actions: [
-          if (!_failed && book != null && (_busy || book.favorite || book.customCover || widget.runtime.pickImage != null))
+          if (!_failed && book?.remoteInstanceId != null)
+            CampusGlassCircleButton(
+              label: '离线下载',
+              size: 44,
+              onPressed: _busy ? null : _downloads,
+              icon: const CampusIcon(CampusIcons.download),
+            ),
+          if (!_failed &&
+              book != null &&
+              (_busy || book.favorite || book.customCover || _connected || _offline.isNotEmpty || widget.runtime.pickImage != null))
             Builder(
               builder: (anchor) => CampusGlassCircleButton(
                 size: 44,
@@ -416,6 +566,8 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                 );
               }
               final chapter = _chapters[index];
+              final task = _tasks[chapter.id];
+              final offline = _offline.contains(chapter.id);
               final previous = index > 0 ? _chapters[index - 1] : _previous;
               final group = _scanlators(chapter);
               final gap = !filtered && _filter.sort == MangaChapterSort.number && previous != null
@@ -459,10 +611,24 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(color: palette.onSurfaceVariant),
                                 ),
+                              if (offline || task != null)
+                                Text(offline ? '已离线' : mangaDownloadLabel(task!), style: TextStyle(color: palette.onSurfaceVariant)),
                             ],
                           ),
                         ),
                         if (chapter.bookmark) const CampusIcon(CampusIcons.bookmark, semanticLabel: '已加书签'),
+                        if (_connected && !offline)
+                          IconButton(
+                            tooltip: task == null ? '下载' : '管理下载',
+                            onPressed: _busy || _enqueuing.contains(chapter.id)
+                                ? null
+                                : task == null
+                                ? () => _enqueue(chapter.id)
+                                : _downloads,
+                            icon: _enqueuing.contains(chapter.id)
+                                ? const CampusLoader(size: 20)
+                                : CampusIcon(task == null ? CampusIcons.download : CampusIcons.orders),
+                          ),
                         IconButton(
                           tooltip: '章节操作',
                           onPressed: _busy ? null : () => _preview(chapter),
@@ -579,6 +745,11 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
               icon: const CampusIcon(CampusIcons.edit),
               label: const Text('笔记'),
             ),
+            if (_connected)
+              FilledButton(
+                onPressed: _busy ? null : () => _refresh(book),
+                child: CampusBusyContent(busy: _refreshing, label: '刷新章节', busyLabel: '刷新中', icon: const CampusIcon(CampusIcons.sync)),
+              ),
           ],
         ),
         const SizedBox(height: CampusGap.large),
@@ -615,9 +786,10 @@ String _scanlators(MangaChapterRecord chapter) =>
     chapter.data.scanlators.isNotEmpty ? chapter.data.scanlators.join('、') : chapter.data.scanlator ?? '';
 
 class _ChapterPreview extends StatelessWidget {
-  const _ChapterPreview({required this.chapter});
+  const _ChapterPreview({required this.chapter, required this.offline});
 
   final MangaChapterRecord chapter;
+  final bool offline;
 
   @override
   Widget build(BuildContext context) {
@@ -669,6 +841,12 @@ class _ChapterPreview extends StatelessWidget {
                 icon: const CampusIcon(CampusIcons.history),
                 label: const Text('标记此前已读'),
               ),
+              if (offline)
+                OutlinedButton.icon(
+                  onPressed: () => Navigator.pop(context, _ChapterAction.deleteOffline),
+                  icon: const CampusIcon(CampusIcons.delete),
+                  label: const Text('删除离线'),
+                ),
             ],
           ),
         ],

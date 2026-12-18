@@ -11,13 +11,18 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/local/manga_library_query.dart';
 import 'package:superxd/local/manga_rows.dart';
+
+part 'package:superxd/local/manga_remote_database.dart';
 
 const _defaultCategoryName = '默认';
 const _localSourceName = '本地';
 
 typedef MangaReaderLocation = ({
+  int chapterId,
+  String? instanceId,
   int mangaId,
   String mangaUrl,
   String chapterUrl,
@@ -127,18 +132,19 @@ const _schema = [
     bookmarked TEXT NOT NULL, completed TEXT NOT NULL, random_seed INTEGER NOT NULL
   )''',
   ..._readerSchema,
+  ..._remoteSchema,
 ];
 
 // 每台设备一组全局设置，每书一组覆盖项，每章只保留最后一个原图锚点。
 const _readerSchema = [
-  '''CREATE TABLE manga_reader_pref (
+  '''CREATE TABLE IF NOT EXISTS manga_reader_pref (
     id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL
   )''',
-  '''CREATE TABLE manga_book_reader_pref (
+  '''CREATE TABLE IF NOT EXISTS manga_book_reader_pref (
     manga_id INTEGER PRIMARY KEY, double_page_shift INTEGER NOT NULL DEFAULT 0,
     auto_scroll_seconds INTEGER
   )''',
-  '''CREATE TABLE chapter_anchor (
+  '''CREATE TABLE IF NOT EXISTS chapter_anchor (
     chapter_id INTEGER PRIMARY KEY, page_index INTEGER NOT NULL,
     x REAL NOT NULL, y REAL NOT NULL, half TEXT,
     revision TEXT NOT NULL, sequence INTEGER NOT NULL
@@ -203,7 +209,7 @@ final class MangaDatabase {
     _database ??= await databaseFactory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 2,
+        version: 3,
         rollbackActiveTransactionOnOpen: true,
         onConfigure: (database) async {
           await database.execute('PRAGMA foreign_keys = ON');
@@ -218,6 +224,7 @@ final class MangaDatabase {
         },
         onUpgrade: (database, from, to) async {
           if (from < 2) await _install(database, _readerSchema);
+          if (from < 3) await _install(database, _remoteSchema);
         },
       ),
     );
@@ -381,6 +388,9 @@ final class MangaDatabase {
     final rows = await raw.rawQuery(
       '''
       SELECT m.*, COALESCE(NULLIF(s.name,''),m.source_id) AS source_name,
+        CASE WHEN r.instance_id IS NOT NULL THEN r.instance_id
+             WHEN EXISTS (SELECT 1 FROM offline_chapter o WHERE o.manga_id=m.id) THEN ''
+        END AS remote_instance_id,
         CASE WHEN NOT EXISTS (SELECT 1 FROM excluded_scanlator WHERE manga_id=m.id)
              THEN summary.recent_chapter_id
              ELSE (SELECT chapter.id FROM chapter CROSS JOIN history h ON h.chapter_id=chapter.id
@@ -388,6 +398,8 @@ final class MangaDatabase {
                ORDER BY h.read_at DESC, chapter.id DESC LIMIT 1)
         END AS recent_chapter_id
       FROM manga m LEFT JOIN source s ON m.source_id=s.id
+      LEFT JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=0
+      LEFT JOIN remote_source r ON r.source_id=m.source_id AND b.manga_id IS NOT NULL
       LEFT JOIN manga_library_summary summary ON summary.manga_id=m.id WHERE m.id=?''',
       [mangaId],
     );
@@ -421,6 +433,7 @@ final class MangaDatabase {
         excludedScanlators: excluded.map((r) => r['scanlator'] as String),
       ),
       sourceName: row['source_name'] as String,
+      remoteInstanceId: row['remote_instance_id'] as String?,
       coverPath: await mangaCoverPath(baseDirectory, row),
       customCover: row['custom_cover_path'] != null,
       recentChapterId: row['recent_chapter_id'] as int?,
@@ -456,14 +469,19 @@ final class MangaDatabase {
   Future<MangaReaderLocation> readerLocation(int chapterId) async {
     final rows = await raw.rawQuery(
       '''
-      SELECT c.manga_id,m.source_id,m.remote_url AS manga_url,c.remote_url,c.page_names,c.content_access
-      FROM chapter c JOIN manga m ON m.id=c.manga_id WHERE c.id=?''',
+      SELECT c.manga_id,m.source_id,m.remote_url AS manga_url,c.remote_url,c.page_names,c.content_access,
+             r.instance_id, o.chapter_id AS offline
+      FROM chapter c JOIN manga m ON m.id=c.manga_id
+      LEFT JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=c.id
+      LEFT JOIN remote_source r ON r.source_id=m.source_id AND b.manga_id IS NOT NULL
+      LEFT JOIN offline_chapter o ON o.chapter_id=c.id WHERE c.id=?''',
       [chapterId],
     );
     if (rows.isEmpty) throw StateError('章节不存在');
     final row = rows.single;
-    if (row['source_id'] != MihonSourceId.local.decimal) {
-      throw StateError('仅支持阅读本地漫画');
+    final local = row['source_id'] == MihonSourceId.local.decimal;
+    if (!local && row['instance_id'] == null && row['offline'] == null) {
+      throw StateError('章节未关联图源');
     }
     final access = ChapterAccessState.fromCode(row['content_access'] as int);
     if (access != ChapterAccessState.open &&
@@ -471,6 +489,8 @@ final class MangaDatabase {
       throw StateError('章节尚未解锁');
     }
     return (
+      chapterId: chapterId,
+      instanceId: local ? null : row['instance_id'] as String? ?? '',
       mangaId: row['manga_id'] as int,
       mangaUrl: row['manga_url'] as String,
       chapterUrl: row['remote_url'] as String,
@@ -482,6 +502,7 @@ final class MangaDatabase {
     int chapterId, {
     required List<MangaReaderPageDescriptor> pages,
     required String revision,
+    Future<void> Function()? onClose,
     MangaChapterFilter filter = const MangaChapterFilter(
       sort: MangaChapterSort.number,
     ),
@@ -520,6 +541,7 @@ final class MangaDatabase {
         row['filtered'] == 0;
     return MangaReaderChapterSession(
       chapter: chapter,
+      onClose: onClose,
       pages: pages,
       revision: revision,
       anchor: _readerAnchor(row, revision, pages.length),

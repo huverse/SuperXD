@@ -1,0 +1,599 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/gateway/manga/manga_remote_connector.dart';
+import 'package:superxd/gateway/manga/manga_remote_http.dart';
+import 'package:superxd/local/manga_database.dart';
+import 'package:superxd/local/manga_local_files.dart';
+import 'package:superxd/local/manga_offline_store.dart';
+import 'package:superxd/local/manga_workspace.dart';
+import 'package:synchronized/synchronized.dart';
+
+/// 每个工作区独占一份章节队列。启动只对账，进程退出时在途任务转暂停，须由用户继续。
+/// 网络和归档不持有数据库锁。每次状态变更先持久化，成功后再向订阅者发布。
+final class MangaDownloadQueue {
+  MangaDownloadQueue({
+    required MangaDatabase database,
+    required this._gate,
+    required this._store,
+    required this._connector,
+    required this._host,
+    required this._isReading,
+  }) : _db = database;
+
+  static const _capacityError = MangaRemoteException('队列已满，请先清空已结束的任务', code: MangaErrorCode.budgetExceeded);
+  static const _noSpace = MangaRemoteException('离线空间不足，请清理或调高配额', code: MangaErrorCode.noSpace);
+  final MangaDatabase _db;
+  // 下载表、离线索引和偏好不参与 .tachibk。仍经 gate 与影子替换串行，但不使预检失效。
+  final MangaStorageGate _gate;
+  final MangaOfflineStore _store;
+  final Future<MangaRemoteConnector> Function(String) _connector;
+  final Future<String> Function(String) _host;
+  final bool Function(int) _isReading;
+
+  final _tasks = <int, MangaDownloadTask>{};
+  final _active = <int, _Run>{};
+  final _events = StreamController<List<MangaDownloadTask>>.broadcast();
+  late MangaDownloadPreferences _preferences;
+  Future<void>? _closing;
+  int _reserved = 0;
+
+  // 同时串行用户指令与多个工作协程的状态写回，防止调序、取消被晚到的页进度覆盖。
+  final _serial = Lock();
+
+  static bool _finished(MangaDownloadTask task) =>
+      task.status == MangaDownloadStatus.published || task.status == MangaDownloadStatus.cancelled;
+
+  static bool _running(MangaDownloadTask task) => switch (task.status) {
+    MangaDownloadStatus.queued ||
+    MangaDownloadStatus.resolving ||
+    MangaDownloadStatus.downloading ||
+    MangaDownloadStatus.verifying ||
+    MangaDownloadStatus.archiving => true,
+    _ => false,
+  };
+
+  Future<void> start() async {
+    _preferences = await _gate(_db.downloadPreferences);
+    final downloads = await _gate(_db.downloads);
+    final published = await _gate(() => _db.offlineChapters());
+    final valid = await _store.initialize(
+      keepStaging: {
+        for (final task in downloads)
+          if (_running(task) || task.status == MangaDownloadStatus.paused) task.chapterId,
+      },
+      published: published,
+    );
+    final missing = {
+      for (final item in published)
+        if (!valid.contains(item.chapterId)) item.chapterId,
+    };
+    final changes = <MangaDownloadTask>[];
+    for (final task in downloads) {
+      if (task.status == MangaDownloadStatus.published && !valid.contains(task.chapterId)) {
+        missing.add(task.chapterId);
+        continue;
+      }
+      _tasks[task.chapterId] = task;
+      if (_running(task)) {
+        changes.add(task.copyWith(status: MangaDownloadStatus.paused, updatedAt: DateTime.now().toUtc()));
+      }
+    }
+    if (missing.isNotEmpty) await _gate(() => _db.deleteOfflineChapters(missing));
+    await _save(changes);
+    campusLog('[MangaQueue] action=start tasks=${_tasks.length} chapters=${valid.length}');
+  }
+
+  List<MangaDownloadTask> _snapshot() => List.unmodifiable(_tasks.values);
+
+  Future<List<MangaDownloadTask>> downloads() async => _snapshot();
+
+  Stream<List<MangaDownloadTask>> watchDownloads() => Stream.multi((sink) {
+    final subscription = _events.stream.listen(sink.add, onError: sink.addError, onDone: sink.close);
+    sink.onCancel = subscription.cancel;
+    sink.add(_snapshot());
+  });
+
+  void _notify() {
+    if (_events.hasListener) _events.add(_snapshot());
+  }
+
+  Future<void> _save(List<MangaDownloadTask> changes, {bool reorder = false}) async {
+    if (changes.isEmpty) return;
+    final updates = reorder
+        ? changes.where((task) => task.position != _tasks[task.chapterId]!.position).toList()
+        : changes;
+    await _gate(() => _db.saveDownloadTasks(updates));
+    if (reorder) _tasks.clear();
+    for (final task in changes) {
+      _tasks[task.chapterId] = task;
+    }
+    _notify();
+  }
+
+  Future<MangaDownloadPreferences> downloadPreferences() async => _preferences;
+
+  Future<void> saveDownloadPreferences(MangaDownloadPreferences preferences) => _serial.synchronized(() async {
+    await _gate(() => _db.saveDownloadPreferences(preferences));
+    _preferences = preferences;
+    _notify();
+  });
+
+  Future<MangaDownloadQuotaUsage> downloadQuota() async => MangaDownloadQuotaUsage(
+    quotaBytes: _preferences.quotaBytes,
+    usedBytes: _store.usedBytes,
+    reservedBytes: _reserved,
+    stagingBytes: _store.stagingBytes,
+    cacheBytes: _store.cacheBytes,
+  );
+
+  Future<void> enqueueDownloads(Iterable<int> chapterIds) {
+    final ids = <int>{};
+    for (final id in chapterIds) {
+      ids.add(id);
+      if (ids.length > MangaDownloadPreferences.maxTasks) {
+        return Future.error(_capacityError);
+      }
+    }
+    return _serial.synchronized(() async {
+      ids.removeWhere((id) => _tasks[id] != null && _tasks[id]!.status != MangaDownloadStatus.cancelled);
+      if (ids.isEmpty) return;
+      final chapters = await _gate(() async {
+        ids.removeAll(await _db.existingOfflineChapterIds(ids));
+        return _db.remoteChapters(ids);
+      });
+      if (ids.length != chapters.length) {
+        throw const MangaRemoteException('部分章节不可下载，请先刷新图源', code: MangaErrorCode.sourceMissing);
+      }
+      if (_tasks.length + ids.where((id) => !_tasks.containsKey(id)).length > MangaDownloadPreferences.maxTasks) {
+        throw _capacityError;
+      }
+      var position = _tasks.isEmpty ? 0 : _tasks.values.last.position + 1;
+      final now = DateTime.now().toUtc();
+      await _save([
+        for (final id in ids)
+          MangaDownloadTask(
+            chapterId: id,
+            mangaId: chapters[id]!.mangaId,
+            title: chapters[id]!.mangaTitle,
+            chapterName: chapters[id]!.chapterName,
+            instanceId: chapters[id]!.instanceId,
+            position: _tasks[id]?.position ?? position++,
+            updatedAt: now,
+          ),
+      ]);
+      await _schedule();
+    });
+  }
+
+  Future<void> moveDownload(int chapterId, int delta) => _serial.synchronized(() async {
+    final ordered = _tasks.values.toList();
+    final from = ordered.indexWhere((task) => task.chapterId == chapterId);
+    if (from < 0) return;
+    final to = (from + delta).clamp(0, ordered.length - 1);
+    if (from == to) return;
+    final positions = ordered.map((task) => task.position).toList();
+    ordered.insert(to, ordered.removeAt(from));
+    await _save([
+      for (final (index, task) in ordered.indexed) task.copyWith(position: positions[index]),
+    ], reorder: true);
+  });
+
+  Future<void> clearFinishedDownloads() => _serial.synchronized(() async {
+    await _gate(_db.clearFinishedDownloads);
+    _tasks.removeWhere((_, task) => _finished(task));
+    _notify();
+  });
+
+  Future<void> resumeDownload(int chapterId) => _resume(chapterId, {MangaDownloadStatus.paused});
+
+  Future<void> retryDownload(int chapterId) =>
+      _resume(chapterId, {MangaDownloadStatus.authRequired, MangaDownloadStatus.failed});
+
+  Future<void> _resume(int chapterId, Set<MangaDownloadStatus> allowed) => _serial.synchronized(() async {
+    final task = _tasks[chapterId];
+    if (task == null || !allowed.contains(task.status)) return;
+    await _save([
+      task.copyWith(status: MangaDownloadStatus.queued, updatedAt: DateTime.now().toUtc(), clearError: true),
+    ]);
+    await _schedule();
+  });
+
+  Future<void> pauseDownload(int chapterId) => _stop((t) => t.chapterId == chapterId);
+  Future<void> cancelDownload(int chapterId) => _stop((t) => t.chapterId == chapterId, cancel: true);
+  Future<void> pauseServer(String instanceId) => _stop((t) => t.instanceId == instanceId);
+  Future<void> cancelServer(String instanceId, {bool keepFailures = false}) => _stop(
+    (t) => t.instanceId == instanceId && (!keepFailures || _running(t) || t.status == MangaDownloadStatus.paused),
+    cancel: true,
+  );
+
+  Future<void> _stop(bool Function(MangaDownloadTask) matches, {bool cancel = false}) async {
+    final active = <Future<void>>[];
+    try {
+      await _serial.synchronized(() async {
+        final changes = <MangaDownloadTask>[];
+        for (final task in _tasks.values) {
+          if (!matches(task) || _finished(task) || !cancel && !_running(task)) {
+            continue;
+          }
+          final job = _active[task.chapterId];
+          if (job != null) {
+            job.stop(cancel: cancel);
+            active.add(job.done.future);
+          } else {
+            changes.add(_stoppedTask(task, cancel));
+          }
+        }
+        if (cancel) {
+          for (final task in changes) {
+            if (_store.stagedBytes(task.chapterId) > 0) await _store.clearStaging(task.chapterId);
+          }
+        }
+        await _save(changes);
+      });
+    } finally {
+      // 即使排队项状态写错，也要先释放指令锁并等待所有在途工作协程收尾。
+      await Future.wait(active);
+    }
+  }
+
+  static MangaDownloadTask _stoppedTask(MangaDownloadTask task, bool cancel) => task.copyWith(
+    status: cancel ? MangaDownloadStatus.cancelled : MangaDownloadStatus.paused,
+    completedPages: cancel ? 0 : task.completedPages,
+    bytes: cancel ? 0 : task.bytes,
+    updatedAt: DateTime.now().toUtc(),
+    clearError: true,
+  );
+
+  // 调度时先按实例、原始主机选章，避免同主机的多个实例占完所有工作槽。
+  // 逐跳限流与在读请求优先级由共享的 MangaRemoteHttp 按实际目标检查。
+  Future<void> _schedule() async {
+    if (_closing != null || _active.length >= MangaRemoteHttp.globalLimit) {
+      return;
+    }
+    final hosts = <String, String>{};
+    final unavailable = <String, Object>{};
+    final failed = <MangaDownloadTask>[];
+    for (final task in _tasks.values.toList()) {
+      final id = task.chapterId;
+      if (_closing != null || _active.length >= MangaRemoteHttp.globalLimit) {
+        break;
+      }
+      if (task.status != MangaDownloadStatus.queued || _active.containsKey(id)) {
+        continue;
+      }
+      final instance = task.instanceId;
+      final jobs = _active.values;
+      if (jobs.where((j) => j.instance == instance).length >= MangaRemoteHttp.perSourceLimit) {
+        continue;
+      }
+      if (unavailable[instance] case final error?) {
+        failed.add(_failed(task, error));
+        continue;
+      }
+      String host;
+      try {
+        host = hosts[instance] ??= await _host(instance);
+      } catch (error, stack) {
+        _logError('host', error, stack);
+        unavailable[instance] = error;
+        failed.add(_failed(task, error));
+        continue;
+      }
+      if (jobs.where((j) => j.host == host).length >= MangaRemoteHttp.perSourceLimit) {
+        continue;
+      }
+      final job = _Run(id, instance, host);
+      _active[id] = job;
+      unawaited(_work(job));
+    }
+    try {
+      await _save(failed);
+    } catch (_) {
+      for (final task in failed) {
+        _markUnsaved(task);
+      }
+      _notify();
+      rethrow;
+    }
+  }
+
+  // 发生磁盘写错时仍结束工作协程。禁止因保留旧 queued 而静默重试，重开时以数据库对账为准。
+  void _markUnsaved(MangaDownloadTask task) {
+    _tasks[task.chapterId] = task.copyWith(
+      status: MangaDownloadStatus.failed,
+      error: '无法保存任务状态，请检查存储空间',
+      updatedAt: DateTime.now().toUtc(),
+    );
+  }
+
+  Future<void> _work(_Run job) async {
+    Object? failure;
+    try {
+      await _transfer(job);
+    } catch (error, stack) {
+      if (!job.stopped) _logError('transfer', error, stack);
+      failure = error;
+    }
+    try {
+      await _serial.synchronized(() async {
+        final id = job.id;
+        final task = _tasks[id];
+        try {
+          if (task != null && failure != null) {
+            if (job.cancelled || !job.stopped) await _store.clearStaging(id);
+            await _save([job.stopped ? _stoppedTask(task, job.cancelled) : _failed(task, failure!)]);
+          }
+          job.done.complete();
+        } catch (error, stack) {
+          _logError('finish', error, stack);
+          if (task != null) _markUnsaved(task);
+          _notify();
+          job.done.completeError(error, stack);
+        } finally {
+          _store.releaseStaging(id);
+          _active.remove(id);
+        }
+        await _schedule();
+      });
+    } catch (error, stack) {
+      _logError('schedule', error, stack);
+    }
+  }
+
+  static void _logError(String action, Object error, StackTrace stack) {
+    campusLog('[MangaQueue] action=$action errorType=${error.runtimeType}\n$stack');
+  }
+
+  // 任务错误会入库，只从错误码重建固定文案，不持久化异常正文或服务器响应。
+  static MangaDownloadTask _failed(MangaDownloadTask task, Object error) {
+    final code = error is MangaRemoteException ? error.code : null;
+    final retry = error is MangaRemoteException ? error.retryAt : null;
+    final text = switch (code) {
+      MangaErrorCode.unauthorized => '请更新图源认证信息后重试',
+      MangaErrorCode.noSpace => _noSpace.message,
+      MangaErrorCode.rateLimited when retry != null => mangaRetryMessage(retry),
+      MangaErrorCode.rateLimited => '图源限流，请稍后重试',
+      MangaErrorCode.challengeRequired => '图源要求验证',
+      MangaErrorCode.timeout => '下载超时',
+      MangaErrorCode.restricted => '图源访问受限',
+      MangaErrorCode.corrupt => '下载内容不完整或格式异常',
+      _ => '下载失败，请检查图源和剩余空间',
+    };
+    return task.copyWith(
+      status: code == MangaErrorCode.unauthorized ? MangaDownloadStatus.authRequired : MangaDownloadStatus.failed,
+      error: text,
+      bytes: 0,
+      completedPages: 0,
+      updatedAt: DateTime.now().toUtc(),
+    );
+  }
+
+  Future<void> _progress(_Run job, MangaDownloadStatus status, {int? completed, int? total}) =>
+      _serial.synchronized(() async {
+        job.check();
+        final task = _tasks[job.id]!;
+        await _save([
+          task.copyWith(
+            status: status,
+            bytes: _store.stagedBytes(job.id),
+            completedPages: completed,
+            totalPages: total,
+            updatedAt: DateTime.now().toUtc(),
+          ),
+        ]);
+        if (campusDiagnostics && task.status != status) {
+          campusLog('[MangaQueue] action=${status.name}');
+        }
+      });
+
+  // 同一 isolate 内同步预扣，任何 await 之前其他章都能看到本次预留。
+  // 读图 LRU 有独立上限。私有配额同时覆盖已发布、暂存、写入中的副本和保护余量。
+  void _claim(int bytes) {
+    if (_store.usedBytes + _store.stagingBytes + _reserved + bytes + MangaDownloadPreferences.headroomBytes >
+        _preferences.quotaBytes) {
+      throw _noSpace;
+    }
+    _reserved += bytes;
+  }
+
+  Future<T> _reserve<T>(int bytes, Future<T> Function() action) async {
+    _claim(bytes);
+    try {
+      return await action();
+    } finally {
+      _reserved -= bytes;
+    }
+  }
+
+  Future<void> _transfer(_Run job) async {
+    final id = job.id;
+    await _progress(job, MangaDownloadStatus.resolving);
+    final chapter = await _gate(() => _db.remoteChapter(id));
+    if (chapter.instanceId != job.instance) {
+      throw const MangaRemoteException('图源授权已变化');
+    }
+    final source = await _connector(job.instance);
+    job.check();
+    // OPDS 可能一次取回整本临时归档，直到释放其租约才归还预留。
+    var archiveBytes = MangaRemoteHttp.pageLimit;
+    _claim(archiveBytes);
+    List<MangaRemotePageItem> pages = const [];
+    try {
+      pages = await source.pages(
+        chapter.mangaKey,
+        chapter.chapterKey,
+        purpose: MangaPurpose.download,
+        cancel: job.signal.future,
+      );
+      if (pages.firstOrNull?.releaseArchive == null) {
+        _reserved -= archiveBytes;
+        archiveBytes = 0;
+      }
+      job.check();
+      if (pages.isEmpty || pages.length >= mangaLocalEntries) {
+        throw const MangaRemoteException('章节页数异常', code: MangaErrorCode.corrupt);
+      }
+      // 页序或地址变化时从头开始。私服地址本身不会进入暂存清单。
+      final revision =
+          (await sha256.bind(Stream.fromIterable(pages.map((page) => utf8.encode('${page.uri}\n')))).single)
+              .toString();
+      final count = await _store.resumePages(id, revision, cancel: job.signal.future);
+      if (count > pages.length) throw const FormatException('续传页数异常');
+      await _progress(job, MangaDownloadStatus.downloading, completed: count, total: pages.length);
+      for (var index = count; index < pages.length; index++) {
+        job.check();
+        await _reserve(MangaRemoteHttp.pageLimit + 2048, () async {
+          final bytes = await source.page(
+            pages[index],
+            purpose: MangaPurpose.download,
+            cancel: job.signal.future,
+          );
+          job.check();
+          await _store.stagePage(id, index, bytes, cancel: job.signal.future);
+        });
+        await _progress(job, MangaDownloadStatus.downloading, completed: index + 1);
+      }
+    } finally {
+      try {
+        await pages.firstOrNull?.releaseArchive?.call();
+      } finally {
+        _reserved -= archiveBytes;
+      }
+    }
+    await _progress(job, MangaDownloadStatus.verifying);
+    final asCbz = _preferences.saveAsCbz;
+    if (asCbz) await _progress(job, MangaDownloadStatus.archiving);
+    job.check();
+    final estimate = _store.stagedBytes(id) + (pages.length + 1) * 1024 + 16384;
+    final offline = await _reserve(
+      estimate,
+      () => _store.publish(
+        chapterId: id,
+        mangaId: chapter.mangaId,
+        pageCount: pages.length,
+        asCbz: asCbz,
+        revision: mangaRemoteRevision(job.instance, chapter.mangaKey, chapter.chapterKey, pages),
+        keepStaging: true,
+        cancel: job.signal.future,
+      ),
+    );
+    await _commit(job, offline);
+  }
+
+  Future<void> _commit(_Run job, MangaOfflineChapter offline) => _serial.synchronized(() async {
+    final id = job.id;
+    final task = _tasks[id]!.copyWith(
+      status: MangaDownloadStatus.published,
+      bytes: offline.bytes,
+      updatedAt: DateTime.now().toUtc(),
+    );
+    try {
+      job.check();
+      if (_store.usedBytes + _store.stagingBytes + MangaDownloadPreferences.headroomBytes >
+          _preferences.quotaBytes) {
+        throw _noSpace;
+      }
+      await _gate(() => _db.publishOfflineChapter(offline, task));
+    } catch (error, stack) {
+      // SQLite 返回写错时先核实事务结果，确认未生效才清除刚才发布的文件。
+      final current = await _gate(() => _db.offlineChapter(id));
+      if (current == null) {
+        await _store.deletePublished(offline);
+        rethrow;
+      }
+      _logError('publish_confirmed', error, stack);
+    }
+    // 改名后、提交前的暂停仍保有已核验分片。事务确认以后只清理暂存，失败交给下次启动回收。
+    try {
+      await _store.clearStaging(id);
+    } catch (error, stack) {
+      _logError('cleanup', error, stack);
+    }
+    _tasks[id] = task;
+    _notify();
+    campusLog('[MangaQueue] action=published pages=${offline.pageCount} bytes=${offline.bytes}');
+  });
+
+  Future<Set<int>> offlineChapterIds(int mangaId) => _gate(() => _db.offlineChapterIds(mangaId));
+
+  Future<void> deleteOfflineChapter(int chapterId) => _delete(chapterId: chapterId);
+  Future<void> deleteOfflineManga(int mangaId) => _delete(mangaId: mangaId);
+  Future<void> deleteAfterRead(int chapterId) => _delete(chapterId: chapterId, automatic: true);
+
+  Future<void> _delete({int? chapterId, int? mangaId, bool automatic = false}) => _serial.synchronized(() async {
+    if (automatic && !_preferences.deleteAfterRead) return;
+    final removed = await _gate(() async {
+      final chapters = chapterId == null
+          ? await _db.offlineChapters(mangaId: mangaId)
+          : [?await _db.offlineChapter(chapterId)];
+      if (chapters.isEmpty) return chapters;
+      if (chapters.any((chapter) => _isReading(chapter.chapterId))) {
+        if (automatic) return const <MangaOfflineChapter>[];
+        throw const MangaRemoteException('请退出阅读后再删除离线章节', code: MangaErrorCode.conflict);
+      }
+      if (automatic) {
+        final chapter = chapters.single;
+        final location = (await _db.remoteChapters([chapter.chapterId]))[chapter.chapterId];
+        if (chapter.pinned || location == null || !location.read || location.bookmark) {
+          return const <MangaOfflineChapter>[];
+        }
+      }
+      // 在同一次 gate 内核对在读租约并移除索引。随后新读者不会再取得待删除的文件。
+      await _db.deleteOfflineChapters(chapters.map((chapter) => chapter.chapterId));
+      return chapters;
+    });
+    if (removed.isEmpty) return;
+    for (final chapter in removed) {
+      _tasks.remove(chapter.chapterId);
+    }
+    try {
+      for (final chapter in removed) {
+        await _store.deletePublished(chapter);
+      }
+    } finally {
+      _notify();
+    }
+  });
+
+  Future<void> close() => _closing ??= _shutdown();
+
+  Future<void> _shutdown() async {
+    try {
+      await _stop((_) => true);
+    } finally {
+      await _events.close();
+    }
+  }
+}
+
+final class _Run {
+  _Run(this.id, this.instance, this.host) {
+    // 启动的是独立工作协程；仅暂停、取消和停机时才有外部等待者。
+    done.future.ignore();
+  }
+
+  final int id;
+  final String instance;
+  final String host;
+  final signal = Completer<void>();
+  final done = Completer<void>();
+  bool cancelled = false;
+  bool get stopped => signal.isCompleted;
+
+  void stop({required bool cancel}) {
+    cancelled |= cancel;
+    if (!stopped) signal.complete();
+  }
+
+  void check() {
+    if (stopped) {
+      throw const MangaRemoteException('下载已中断', code: MangaErrorCode.cancelled);
+    }
+  }
+}

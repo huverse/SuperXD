@@ -9,6 +9,7 @@ import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_query.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_rows.dart';
 import 'package:superxd/local/manga_workspace.dart';
@@ -240,6 +241,136 @@ void main() {
 
     Future<MangaLibraryEntry> summary(int id) async =>
         (await db.library()).singleWhere((book) => book.id == id);
+
+    const remote = MangaRemoteServerSummary(
+      instanceId: 'library',
+      kind: MangaRemoteKind.komga,
+      displayName: '样本库',
+    );
+
+    test('未入库的图源被移除后不留来源占位', () async {
+      await db.saveRemoteServer(remote);
+      final saved = await db.remoteServer(remote.instanceId);
+      expect(saved!.sourceId, remote.sourceId);
+      await db.removeRemoteServer(remote.instanceId);
+      expect(await db.remoteServer(remote.instanceId), isNull);
+      expect((await db.raw.query('source')).single['id'], '0');
+    });
+
+    test('在线读不收藏，入架和跨批刷新保留已读、书签、笔记和分类', () async {
+      await db.saveRemoteServer(remote);
+      const item = MangaRemoteMangaItem(id: 'series', title: '远端漫画');
+      final chapters = [
+        for (var i = 0; i < 210; i++)
+          MangaRemoteChapterItem(
+            id: 'book$i',
+            name: '章$i',
+            number: i.toDouble(),
+          ),
+      ];
+      Future<int> sync(bool favorite) => db.syncRemoteManga(
+        remote.instanceId,
+        item,
+        chapters,
+        favorite: favorite,
+      );
+      final id = await sync(false);
+      expect(await db.library(), isEmpty);
+      expect(await sync(true), id);
+      final first = (await db.chapters(id)).first;
+      await db.setChapter(first.id, read: true, bookmark: true);
+      await db.setNotes(id, '自填笔记');
+      final category = await db.createCategory('星空');
+      await db.assignCategories({id}, add: {category});
+      chapters[0] = const MangaRemoteChapterItem(
+        id: 'book0',
+        name: '序章',
+        number: 0,
+      );
+      expect(await sync(false), id);
+      final updated = (await summary(id)).lastUpdated;
+      expect(await sync(false), id);
+      final entry = await summary(id);
+      expect(entry.lastUpdated, updated);
+      expect(entry.totalCount, 210);
+      expect(entry.unreadCount, 209);
+      expect(entry.bookmarkCount, 1);
+      expect(entry.categoryIds, {category});
+      expect(entry.notes, '自填笔记');
+      final row = await db.remoteChapter(first.id);
+      expect(row.instanceId, remote.instanceId);
+      expect(row.chapterName, '序章');
+      expect(row.read && row.bookmark, isTrue);
+      expect((await db.readerLocation(first.id)).chapterUrl, 'book0');
+      expect((await db.remoteManga(id)).manga.id, item.id);
+      await db.raw.execute('''
+        INSERT INTO offline_chapter(chapter_id,manga_id,page_count,bytes,as_cbz,pinned,published_at)
+        SELECT id,manga_id,1,100,1,0,'2026-01-01T00:00:00Z' FROM chapter''');
+      final ids = await db.offlineChapterIds(id);
+      expect(ids, hasLength(chapters.length));
+      await db.deleteOfflineChapters(ids.skip(1));
+      expect(await db.offlineChapterIds(id), {ids.first});
+      // 最后一批坏数据不能影响已入库的书章。
+      chapters[0] = const MangaRemoteChapterItem(id: 'book0', name: '错误更新');
+      chapters.add(
+        const MangaRemoteChapterItem(id: 'https://invalid.example', name: '无效'),
+      );
+      await expectLater(sync(true), throwsFormatException);
+      expect((await db.remoteChapter(first.id)).chapterName, '序章');
+    });
+
+    test('删除图源保留离线书，未下章节不可联网，也不能复用已移除的实例编号', () async {
+      await db.saveRemoteServer(remote);
+      final id = await db.syncRemoteManga(
+        remote.instanceId,
+        const MangaRemoteMangaItem(id: 's', title: '星海'),
+        const [
+          MangaRemoteChapterItem(id: 'a', name: '甲'),
+          MangaRemoteChapterItem(id: 'b', name: '乙'),
+        ],
+      );
+      final chapters = await db.chapters(id);
+      final first = chapters.first.id;
+      final now = DateTime.utc(2026);
+      final task = MangaDownloadTask(
+        chapterId: first,
+        mangaId: id,
+        instanceId: remote.instanceId,
+        title: '星海',
+        chapterName: '甲',
+        updatedAt: now,
+        status: MangaDownloadStatus.published,
+      );
+      final offline = MangaOfflineChapter(
+        chapterId: first,
+        mangaId: id,
+        pageCount: 2,
+        bytes: 1024,
+        asCbz: true,
+        publishedAt: now,
+        pinned: true,
+      );
+      // 拒收可能泄密的原始错误文本。任务写入失败时离线索引也必须回滚。
+      await expectLater(
+        db.publishOfflineChapter(
+          offline,
+          task.copyWith(error: 'https://invalid.example'),
+        ),
+        throwsFormatException,
+      );
+      expect(await db.offlineChapterIds(id), isEmpty);
+      await db.publishOfflineChapter(offline, task);
+      await db.removeRemoteServer(remote.instanceId);
+      expect(await db.remoteServers(), isEmpty);
+      expect((await db.manga(id))!.remoteInstanceId, '');
+      expect((await db.readerLocation(first)).instanceId, '');
+      await expectLater(db.readerLocation(chapters.last.id), throwsStateError);
+      await expectLater(db.saveRemoteServer(remote), throwsStateError);
+      expect((await db.offlineChapter(first))!.pinned, isTrue);
+      await db.deleteOfflineChapter(first);
+      expect((await db.manga(id))!.remoteInstanceId, isNull);
+      expect(await db.downloads(), isEmpty);
+    });
 
     test('磁盘连接配置及系统分类在写端和 SQLite 层均受保护', () async {
       Future<Object?> pragma(String key) async =>

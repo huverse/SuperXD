@@ -16,13 +16,15 @@ import 'package:uuid/uuid.dart';
 MangaRequest mangaLocalRequest(
   MangaPurpose purpose, {
   Future<void>? cancel,
+  bool incognito = false,
   Duration timeout = const Duration(seconds: 30),
 }) => MangaRequest(
   requestId: const Uuid().v4(),
   sessionGeneration: 0,
   authorizationGeneration: 0,
   purpose: purpose,
-  userInitiated: true,
+  userInitiated: purpose != MangaPurpose.prefetch,
+  incognito: incognito,
   timeout: timeout,
   cancel: cancel ?? Completer<void>().future,
 );
