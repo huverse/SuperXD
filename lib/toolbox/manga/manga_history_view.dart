@@ -13,6 +13,7 @@ import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 /// 清空还会删除已经重置、仅保留阅读时长的记录。
@@ -145,6 +146,20 @@ class MangaHistoryView extends StatelessWidget {
                   style: secondary,
                 ),
                 Text(formatCampusClock(instant), style: secondary),
+                TextButton.icon(
+                  onPressed: () => Navigator.push(
+                    context,
+                    CampusPageRoute<void>(
+                      builder: (_) => MangaReaderPage(
+                        runtime: runtime,
+                        service: service,
+                        chapterId: row.chapterId,
+                      ),
+                    ),
+                  ),
+                  icon: const CampusIcon(CampusIcons.course),
+                  label: const Text('继续阅读'),
+                ),
               ],
             ),
           ),

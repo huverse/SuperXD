@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -14,14 +15,17 @@ import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/local/manga_tachibk_codec.dart';
 import 'package:superxd/local/manga_workspace.dart';
 import 'package:superxd/playground/playground_store.dart';
 import 'package:superxd/router.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/download/toolbox_download_manager.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_viewport.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_page.dart';
 import 'package:superxd/toolbox/toolbox_resource_manager.dart';
@@ -396,13 +400,13 @@ void _integration() {
     await _tap(tester, find.byTooltip('漫画操作'));
     await _tap(tester, find.text('自定义封面'));
     await _until(tester, () => discarded, '封面设置结束后释放系统图片副本');
-    await _tap(tester, find.text(_part));
-    await _see(tester, find.text('完整阅读器将在下一阶段接入'));
+    await _tap(tester, detail.chapterActions(_part));
+    await _see(tester, find.text('章节预览'));
     await _tap(tester, find.text('标记已读'));
     await _see(tester, find.text('已标记已读'));
     // 提示条早于列表回读，等顶栏操作按钮恢复再点下一次，避免命中禁用的旧行。
     await _see(tester, find.byTooltip('漫画操作'));
-    await _tap(tester, find.text(_part));
+    await _tap(tester, detail.chapterActions(_part));
     await _see(tester, find.text('标记未读'));
     await _tap(tester, find.text('添加书签'));
     await _see(tester, find.text('已添加书签'));
@@ -410,7 +414,7 @@ void _integration() {
     await _tap(tester, find.byTooltip('返回'));
     await _see(tester, find.byTooltip('书架设置'));
     await _tap(tester, find.text(_title));
-    await _tap(tester, find.text(_part));
+    await _tap(tester, detail.chapterActions(_part));
     await _see(tester, find.text('取消书签'));
     expect(find.text('标记未读'), findsOneWidget);
     final books = await _resolve(tester, service().workspace.library(query: _title));
@@ -577,9 +581,63 @@ void _integration() {
     await _see(tester, find.text('共 1 本，2 章'));
     await _tap(tester, find.text('书架'));
     await _tap(tester, find.text('星海'));
-    await _tap(tester, find.text('第1话'));
-    await _see(tester, find.text('完整阅读器将在下一阶段接入'));
+    await _tap(tester, detail.chapterActions('第1话'));
+    await _see(tester, find.text('章节预览'));
     expect(findDotted('1 页', containing: true), findsOneWidget);
+  });
+
+  checkPage('真实归档阅读器连续进出 30 次，每轮都释放原生临时副本和瓦片纹理', (tester) async {
+    gate.enabled = true;
+    final current = await _resolve(tester, runtime.service<MangaService>('manga'));
+    final workspace = current.workspace;
+    await _resolve(tester, workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false)));
+    await _resolve(
+      tester,
+      workspace.importArchive(File('test/fixtures/manga_native/page.zip'), title: '星海', fileName: '第一话.zip'),
+    );
+    final book = (await _resolve(tester, workspace.library())).single;
+    final chapter = (await _resolve(tester, workspace.chapters(book.id))).single;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: MangaDetailPage(runtime: runtime, service: current, mangaId: book.id),
+      ),
+    );
+    const spec = MangaReaderTileSpec(source: (x: 0, y: 0, width: 32, height: 24));
+    final viewport = find.byType(MangaReaderViewport);
+    for (var i = 0; i < 30; i++) {
+      // 退场完成的微任务才让详情进入加载状态，先推进该帧再等操作恢复。
+      await tester.pump();
+      await _until(
+        tester,
+        () => find.byTooltip('漫画操作').evaluate().isNotEmpty && find.text(chapter.name).hitTestable().evaluate().isNotEmpty,
+        '第 ${i + 1} 次等详情读取完成',
+      );
+      await _tap(tester, find.text(chapter.name));
+      ui.Image? tile;
+      await _until(tester, () {
+        if (viewport.evaluate().isEmpty) return false;
+        tile = tester.widget<MangaReaderViewport>(viewport).controller.image(0, spec);
+        return tile != null;
+      }, '第 ${i + 1} 次归档解码并生成纹理');
+      expect(tile!.debugDisposed, isFalse);
+      if (i == 0) {
+        await _see(tester, viewport);
+        await tester.longPressAt(tester.getCenter(viewport));
+        await _tap(tester, find.text('保存图片'));
+        await _see(tester, find.text('图片已保存'));
+        expect(publisher.data, File('test/fixtures/manga_native/page.png').readAsBytesSync());
+        expect(File(publisher.externalSource!).existsSync(), isFalse);
+      }
+      final reader = tester.widget<MangaReaderViewport>(viewport).controller;
+      await _tap(tester, find.byTooltip('返回'));
+      await _until(
+        tester,
+        () => viewport.evaluate().isEmpty && reader.session == null && tile!.debugDisposed && cache.listSync(recursive: true).whereType<File>().isEmpty,
+        '第 ${i + 1} 次退页回收纹理与临时副本',
+      );
+    }
+    expect((await _resolve(tester, workspace.history())).single.chapterId, chapter.id);
   });
 
   test('清除数据时先等发布读取完成，避免删掉原生仍在使用的文件', () async {
@@ -621,6 +679,32 @@ void _integration() {
     expect(backup.existsSync(), isTrue);
     final books = await _resolve(tester, service().workspace.library());
     expect(books.map((book) => book.title), unorderedEquals([_title, _other]));
+  });
+
+  test('单页以原格式发布，成功、取消与失败均清理临时文件', () async {
+    addTearDown(runtime.close);
+    final current = await runtime.service<MangaService>('manga');
+    final workspace = current.workspace;
+    for (final (extension, mime) in [('png', 'image/png'), ('jpg', 'image/jpeg'), ('webp', 'image/webp')]) {
+      final sample = File('test/fixtures/manga_native/page.$extension');
+      await workspace.importImages([sample], title: '星图', chapterName: extension);
+      final book = (await workspace.library()).single;
+      final chapter = (await workspace.chapters(book.id)).singleWhere((row) => row.name == extension);
+      expect(await current.exportReaderPage(chapter.id, 0), isNotNull);
+      expect(publisher.mime, mime);
+      expect(publisher.externalFilename, endsWith('.$extension'));
+      expect(publisher.data, sample.readAsBytesSync());
+      expect(p.isWithin(cache.path, publisher.externalSource!), isTrue);
+      expect(File(publisher.externalSource!).existsSync(), isFalse);
+    }
+    final book = (await workspace.library()).single;
+    final chapter = (await workspace.chapters(book.id)).first;
+    publisher.cancel = true;
+    expect(await current.exportReaderPage(chapter.id, 0), isNull);
+    expect(File(publisher.externalSource!).existsSync(), isFalse);
+    publisher.fail = true;
+    await expectLater(current.exportReaderPage(chapter.id, 0), throwsException);
+    expect(File(publisher.externalSource!).existsSync(), isFalse);
   });
 
   test('导出遇到系统取消或发布失败，临时备份都能回收', () async {

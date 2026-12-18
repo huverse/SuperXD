@@ -1,8 +1,11 @@
 // 对照 Mihon e4329370（Apache-2.0）LocalSource 的书目、章节身份和元数据优先级独立实现。
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_backup.dart';
@@ -12,6 +15,7 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_local_cover.dart';
+import 'package:superxd/local/manga_local_epub.dart';
 import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_local_metadata.dart';
 import 'package:superxd/local/manga_local_store.dart';
@@ -19,6 +23,22 @@ import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd_manga_native/superxd_manga_native.dart';
 
 String _name(FileSystemEntity entry) => p.basename(entry.path);
+
+/// 物理位置只留在工作区。归档条目按版本和索引寻址，页名仅供展示。
+final class MangaLocalPage {
+  const MangaLocalPage({required this.file, required this.name, required this.revision, this.entryId});
+
+  final File file;
+  final String name;
+  final String revision;
+  final String? entryId;
+
+  /// 缓存清单后目录或文件仍可能被换成链接。开页与导出前分别复核。
+  Future<void> check() async {
+    await checkMangaSelection(file);
+    await checkLocalFile(file, entryId == null ? const MangaArchiveLimits().maxEntryBytes : mangaLocalImportLimit);
+  }
+}
 
 /// 每次至多保留一本的章节描述和每章前十个页名。归档路径只由本机枚举或私有暂存产生。
 final class MangaLocalSource {
@@ -41,6 +61,53 @@ final class MangaLocalSource {
   Future<void> _checkRoot() async {
     await checkLocalDirectory(_local.parent);
     await checkLocalDirectory(_local);
+  }
+
+  /// 备份 URL 不受信任。仅接受本地源的「书名/章节」身份，重新枚举有序页。
+  Future<List<MangaLocalPage>> readerPages(
+    String mangaUrl,
+    String chapterUrl, {
+    MangaRequest? request,
+    String? firstPageName,
+  }) async {
+    checkLocalName(mangaUrl);
+    if (!chapterUrl.startsWith('$mangaUrl/')) throw const FormatException('章节不属于当前漫画');
+    final name = chapterUrl.substring(mangaUrl.length + 1);
+    checkLocalName(name);
+    await _checkRoot();
+    final book = Directory(p.join(_local.path, mangaUrl));
+    await checkLocalDirectory(book);
+    final path = p.join(book.path, name);
+    final type = await localType(path);
+    final pages = <MangaLocalPage>[];
+    if (type == FileSystemEntityType.directory) {
+      final directory = Directory(path);
+      final modified = (await directory.stat()).modified.toUtc().microsecondsSinceEpoch;
+      final files = (await _Scan(
+        _cache,
+      )._entries(directory, request: request)).whereType<File>().where((file) => isLocalImage(file.path));
+      final revision = sha256.convert(utf8.encode('$chapterUrl\x00$modified')).toString();
+      for (final file in files) {
+        pages.add(MangaLocalPage(file: file, name: _name(file), revision: revision));
+      }
+    } else if (type == FileSystemEntityType.file && isLocalArchive(name)) {
+      final file = File(path);
+      final archive = await _archive(file, name, _cache, request ?? mangaLocalRequest(MangaPurpose.read));
+      for (final item in archive.pages) {
+        pages.add(
+          MangaLocalPage(file: file, name: item.displayName, revision: archive.revision, entryId: item.entryId),
+        );
+      }
+    } else {
+      throw const FileSystemException('未找到本地章节');
+    }
+    if (pages.isEmpty) throw const FormatException('未找到支持的漫画页');
+    // 扫描封面时最多跳过前五个冒充图片的条目。沿用已记录的首页，不为开章再次提取封面。
+    if (firstPageName != null) {
+      final start = pages.indexWhere((page) => page.name == firstPageName);
+      if (start > 0 && start <= _coverAttempts) pages.removeRange(0, start);
+    }
+    return List.unmodifiable(pages);
   }
 
   Future<MangaImportResult> scanLocal() async {
@@ -190,6 +257,49 @@ typedef _Chapter = ({
   MangaCoverCandidate? cover,
 });
 
+const _coverAttempts = 5;
+const _archiveHandle = 'chapter';
+
+typedef _Archive = ({
+  MangaNativeArchiveAdapter adapter,
+  String revision,
+  List<MangaArchiveEntry> entries,
+  List<MangaArchiveEntry> pages,
+});
+
+// 上万条目的自然排序会占用多个渲染帧，单独传递清单，避免捕获工作区和数据库连接。
+Future<List<T>> _sorted<T>(List<T> entries, int Function(T, T) compare) async {
+  if (entries.length < 512) return entries..sort(compare);
+  return Isolate.run(() => entries..sort(compare));
+}
+
+int _compareFiles(FileSystemEntity a, FileSystemEntity b) => compareNatural(_name(a), _name(b));
+
+int _compareArchiveEntries(MangaArchiveEntry a, MangaArchiveEntry b) {
+  final order = compareNatural(a.displayName, b.displayName);
+  return order != 0 ? order : compareNatural(a.entryId, b.entryId);
+}
+
+/// 导入暂存时文件尚未改名，格式由已校验的目标章节名称决定。
+Future<_Archive> _archive(File file, String name, Directory cache, MangaRequest request) async {
+  await checkLocalFile(file, mangaLocalImportLimit);
+  final adapter = MangaNativeArchiveAdapter(resolveArchive: (_, _) => file, temporaryDirectory: cache);
+  final batch = await adapter.list(request, _archiveHandle);
+  final entries = await _sorted(
+    batch.items
+        .where((item) => !item.displayName.split('/').any((part) => part.startsWith('.') || part == '__MACOSX'))
+        .toList(),
+    _compareArchiveEntries,
+  );
+  // 系统选择器可能把 EPUB 后缀改成 .bin，导入器按 ZIP 文件头补成 .cbz。
+  final epub =
+      p.extension(name).toLowerCase() == '.epub' || entries.any((entry) => entry.displayName == mangaEpubContainer);
+  final pages = epub
+      ? await mangaEpubPages(adapter, request, _archiveHandle, entries)
+      : entries.where((item) => isLocalImage(item.displayName)).toList();
+  return (adapter: adapter, revision: batch.revision, entries: entries, pages: pages);
+}
+
 final class _Scan {
   _Scan(this.cache);
   final Directory cache;
@@ -209,10 +319,21 @@ final class _Scan {
     }
   }
 
-  Future<List<FileSystemEntity>> _entries(Directory directory) async {
+  Future<List<FileSystemEntity>> _entries(Directory directory, {MangaRequest? request}) async {
+    var cancelled = false;
+    if (request != null) {
+      void stop(Object? _) => cancelled = true;
+      unawaited(request.cancel.then<void>(stop, onError: stop));
+    }
+    void checkRequest() {
+      if (cancelled) throw const MangaNativeException(MangaNativeStatus.cancelled);
+      if (request?.remaining == Duration.zero) throw TimeoutException('漫画目录读取超时');
+    }
+
     await checkLocalDirectory(directory);
     final entries = <FileSystemEntity>[];
     await for (final item in directory.list(followLinks: false)) {
+      checkRequest();
       if (_name(item).startsWith('.')) continue;
       if (item is Link) {
         skipped++;
@@ -226,8 +347,9 @@ final class _Scan {
       }
       if (entries.length > mangaLocalEntries) throw const FormatException('漫画目录条目过多');
     }
-    entries.sort((a, b) => compareNatural(_name(a), _name(b)));
-    return entries;
+    final sorted = await _sorted(entries, _compareFiles);
+    checkRequest();
+    return sorted;
   }
 
   Future<_Book> book(Directory directory, {_Chapter? imported}) async {
@@ -239,7 +361,11 @@ final class _Scan {
     MangaCoverCandidate? cover;
     for (final file in files) {
       if (p.basenameWithoutExtension(file.path).toLowerCase() != 'cover') continue;
-      cover = await _optional(() async => MangaCoverCandidate.probe(await readLocalFile(file, mangaCoverLimit)));
+      try {
+        cover = await _optional(() async => MangaCoverCandidate.probe(await readLocalFile(file, mangaCoverLimit)));
+      } on UnsupportedError catch (error, stack) {
+        skip(error, stack);
+      }
       if (cover != null) break;
     }
     final chapters = <_Chapter>[];
@@ -331,10 +457,16 @@ final class _Scan {
     // 首图可能只有图片后缀。坏图不作封面，继续找下一页。限制候选数，避免反复解压整包。
     var attempts = 0;
     Future<void> addPage(String path, Future<Uint8List> Function() read, {int? size}) async {
-      if (needCover && cover == null && attempts < 5 && (size == null || size <= mangaCoverLimit)) {
+      if (needCover && cover == null && attempts < _coverAttempts && (size == null || size <= mangaCoverLimit)) {
         attempts++;
-        cover = await _optional(() async => MangaCoverCandidate.probe(await read()));
-        if (cover == null) return;
+        try {
+          cover = await _optional(() async => MangaCoverCandidate.probe(await read()));
+          // 只剔除开头的伪图，保留首张有效页之后的原始页序。
+          if (cover == null && pages.isEmpty) return;
+        } on UnsupportedError catch (error, stack) {
+          // 超出封面预算的长图仍须交给瓦片阅读器。
+          _log('cover', error, stack);
+        }
       }
       pages.add(path);
     }
@@ -350,40 +482,27 @@ final class _Scan {
         );
       }
     } else {
-      final file = entry as File;
-      await checkLocalFile(file, mangaLocalImportLimit);
-      final adapter = MangaNativeArchiveAdapter(resolveArchive: (_, _) => file, temporaryDirectory: cache);
-      final request = MangaRequest(
-        requestId: 'local',
-        sessionGeneration: 0,
-        authorizationGeneration: 0,
-        purpose: MangaPurpose.browse,
-        userInitiated: true,
-        timeout: const Duration(seconds: 30),
-        cancel: Completer<void>().future,
-      );
-      final items = (await adapter.list(request, 'chapter')).items.toList()
-        ..sort((a, b) => compareNatural(a.displayName, b.displayName));
-      for (final item in items) {
-        final path = item.displayName;
-        if (path.split('/').any((part) => part.startsWith('.') || part == '__MACOSX')) continue;
-        if (p.posix.basename(path).toLowerCase() == 'comicinfo.xml' && info == null) {
-          info = await _optional(() async {
-            final bytes = await adapter.readEntry(
-              request,
-              'chapter',
-              item.entryId,
-              maxBytes: MangaLocalMetadata.maxBytes,
-            );
-            return MangaLocalMetadata.comicInfo(bytes);
-          });
-        } else if (isLocalImage(path)) {
-          await addPage(
-            path,
-            () => adapter.readEntry(request, 'chapter', item.entryId, maxBytes: mangaCoverLimit),
-            size: item.size,
+      final request = mangaLocalRequest(MangaPurpose.browse);
+      final archive = await _archive(entry as File, name, cache, request);
+      for (final item in archive.entries) {
+        if (p.posix.basename(item.displayName).toLowerCase() != 'comicinfo.xml') continue;
+        info = await _optional(() async {
+          final bytes = await archive.adapter.readEntry(
+            request,
+            _archiveHandle,
+            item.entryId,
+            maxBytes: MangaLocalMetadata.maxBytes,
           );
-        }
+          return MangaLocalMetadata.comicInfo(bytes);
+        });
+        if (info != null) break;
+      }
+      for (final item in archive.pages) {
+        await addPage(
+          item.displayName,
+          () => archive.adapter.readEntry(request, _archiveHandle, item.entryId, maxBytes: mangaCoverLimit),
+          size: item.size,
+        );
       }
     }
     if (pages.isEmpty) throw const FormatException('未找到支持的漫画页');

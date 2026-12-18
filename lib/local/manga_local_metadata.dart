@@ -50,7 +50,7 @@ final class MangaLocalMetadata {
     }
     final XmlDocument document;
     try {
-      document = XmlDocument.parse(xml, entityMapping: const _ComicEntities());
+      document = XmlDocument.parse(xml, entityMapping: mangaXmlEntities);
     } on XmlException {
       throw const FormatException('ComicInfo.xml 格式错误');
     }
@@ -156,6 +156,9 @@ final class MangaLocalMetadata {
     return campusMoment('$y-$m-$d', 0);
   }
 }
+
+/// 本地源各类 XML 统一只允许标准实体和有效的字符引用。
+const XmlDefaultEntityMapping mangaXmlEntities = _ComicEntities();
 
 // 默认映射遇到连续无效的 & 会重复向后查找同一分号，先过滤非标准实体。
 final class _ComicEntities extends XmlDefaultEntityMapping {

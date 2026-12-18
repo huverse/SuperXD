@@ -13,6 +13,7 @@ const mangaArchiveExtensions = {
   '.cb7',
   '.tar',
   '.cbt',
+  '.epub',
 };
 
 final class MangaExportOptions {
@@ -250,6 +251,7 @@ final class MangaRecord {
     this.sourceName = '本地',
     this.coverPath,
     this.customCover = false,
+    this.recentChapterId,
     this.categoryIds = const {},
     this.scanlators = const {},
     this.tracks = const [],
@@ -262,6 +264,9 @@ final class MangaRecord {
   final String sourceName;
   final String? coverPath;
   final bool customCover;
+
+  /// 最近阅读的可见章节，可能不在详情页当前加载的范围内。
+  final int? recentChapterId;
   final Set<int> categoryIds;
   final Set<String> scanlators;
   final List<MangaTrackRecord> tracks;

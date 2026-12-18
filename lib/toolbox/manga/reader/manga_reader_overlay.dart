@@ -1,0 +1,352 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_glass_menu.dart';
+import 'package:superxd/theme/campus_glass_surface.dart';
+import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
+import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_layout.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_settings_sheet.dart';
+
+class MangaReaderOverlay extends StatefulWidget {
+  const MangaReaderOverlay({super.key, required this.controller, required this.onBack, required this.onSettings});
+
+  final MangaReaderController controller;
+  final VoidCallback onBack;
+  final VoidCallback onSettings;
+
+  @override
+  State<MangaReaderOverlay> createState() => _MangaReaderOverlayState();
+}
+
+class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
+  MangaReaderController get _reader => widget.controller;
+  double? _preview;
+  int? _pointer;
+
+  // 瓦片解码也会通知，工具栏只在可见状态变化时重建。
+  Record get _controls => (
+    _reader.session,
+    _reader.loading,
+    _reader.preferences,
+    _reader.book,
+    _reader.incognito,
+    _reader.bookmark,
+    _reader.autoScrolling,
+    _reader.pageIndex,
+  );
+  late Record _last;
+  MangaReaderChapterSession? _session;
+
+  @override
+  void initState() {
+    super.initState();
+    _listen();
+  }
+
+  void _listen() {
+    _last = _controls;
+    _session = _reader.session;
+    _reader.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(MangaReaderOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != _reader) {
+      oldWidget.controller.removeListener(_changed);
+      _preview = _pointer = null;
+      _listen();
+    }
+  }
+
+  void _changed() {
+    final next = _controls;
+    if (_last == next) return;
+    setState(() {
+      _last = next;
+      if (_session != _reader.session) {
+        _session = _reader.session;
+        _preview = _pointer = null;
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _reader.removeListener(_changed);
+    super.dispose();
+  }
+
+  int _pageAt(double fraction) => (fraction * (_reader.pageCount - 1)).round();
+
+  void _commit(double value) {
+    if (_preview == null) return;
+    setState(() => _preview = null);
+    final target = _pageAt(value);
+    if (target != _reader.pageIndex) _reader.jumpToPage(target);
+  }
+
+  void _finishPreview() {
+    // Cupertino 读屏调整不触发 onChangeEnd，普通拖动先让控件交回最终值。
+    scheduleMicrotask(() {
+      if (mounted && _pointer == null && _preview != null) _commit(_preview!);
+    });
+  }
+
+  Widget _slider({required bool vertical}) {
+    final count = _reader.pageCount;
+    final available = count > 1 && !_reader.loading;
+    final slider = Listener(
+      onPointerDown: (event) {
+        _pointer ??= event.pointer;
+        _reader.pauseAutoScroll();
+      },
+      onPointerCancel: (event) {
+        if (event.pointer != _pointer) return;
+        _pointer = null;
+        setState(() => _preview = null);
+      },
+      onPointerUp: (event) {
+        if (event.pointer != _pointer) return;
+        _pointer = null;
+        _finishPreview();
+      },
+      child: Directionality(
+        textDirection: !vertical && _reader.mode == MangaReadingMode.rtl ? TextDirection.rtl : TextDirection.ltr,
+        child: CampusSlider(
+          key: const ValueKey('manga-reader-progress'),
+          value: _preview ?? (count > 1 ? _reader.pageIndex / (count - 1) : 0),
+          label: '阅读进度',
+          onChanged: !available
+              ? null
+              : (value) {
+                  setState(() => _preview = value);
+                  if (_pointer == null) _finishPreview();
+                },
+          onChangeEnd: available ? _commit : null,
+        ),
+      ),
+    );
+    return vertical ? RotatedBox(quarterTurns: 1, child: slider) : slider;
+  }
+
+  Widget _header(BuildContext context, String counter) {
+    final palette = CampusPalette.of(context);
+    return CampusOverlayGlass(
+      radius: CampusGap.section,
+      floating: true,
+      child: Row(
+        children: [
+          CampusGlassCircleButton(label: '返回', icon: const CampusIcon(CampusIcons.back), size: 44, onPressed: widget.onBack),
+          if (_reader.incognito)
+            Padding(
+              padding: const EdgeInsets.only(right: CampusGap.tight),
+              child: CampusIcon(CampusIcons.eyeClosed, semanticLabel: '隐身阅读', color: palette.onSurfaceVariant),
+            ),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, bounds) {
+                final theme = Theme.of(context).textTheme;
+                final title = Text(
+                  _reader.session?.chapter.name ?? '',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.titleMedium,
+                );
+                if (counter.isEmpty) return title;
+                final pages = Text(counter, style: theme.bodyMedium);
+                final width = campusTextWidth(context, counter, style: theme.bodyMedium);
+                if (width + CampusGap.section * 2 > bounds.maxWidth) {
+                  return Column(mainAxisSize: MainAxisSize.min, children: [title, pages]);
+                }
+                return Row(
+                  spacing: CampusGap.tight,
+                  children: [
+                    Expanded(child: title),
+                    pages,
+                  ],
+                );
+              },
+            ),
+          ),
+          CampusGlassCircleButton(
+            label: _reader.bookmark ? '取消书签' : '添加书签',
+            icon: CampusIcon(CampusIcons.bookmark, color: _reader.bookmark ? palette.primary : palette.onSurfaceVariant),
+            size: 44,
+            onPressed: _reader.loading || _reader.session == null
+                ? null
+                : () async {
+                    _reader.pauseAutoScroll();
+                    final previous = _reader.bookmark;
+                    final session = _reader.session;
+                    await _reader.toggleBookmark();
+                    if (context.mounted && session == _reader.session && previous != _reader.bookmark) {
+                      showCampusToast(context, _reader.bookmark ? '已添加书签' : '已取消书签');
+                    }
+                  },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _menu<T>({
+    required String label,
+    required IconData icon,
+    required List<CampusMenuItem<T>> items,
+    required T selected,
+    required Future<void> Function(T) save,
+  }) => Builder(
+    builder: (anchor) => IconButton(
+      tooltip: label,
+      icon: CampusIcon(icon),
+      onPressed: () async {
+        _reader.pauseAutoScroll();
+        final choice = await showCampusMenu(anchor, items: items, selected: selected);
+        if (anchor.mounted && choice != null && choice != selected) await save(choice);
+      },
+    ),
+  );
+
+  Widget _chapter({required bool right}) {
+    final forward = right != (_reader.mode == MangaReadingMode.rtl);
+    final target = forward ? _reader.session?.next : _reader.session?.previous;
+    return IconButton(
+      tooltip: forward ? '下一章' : '上一章',
+      icon: CampusIcon(right ? CampusIcons.next : CampusIcons.previous),
+      onPressed: _reader.loading || target == null
+          ? null
+          : () {
+              _reader.pauseAutoScroll();
+              _reader.changeChapter(forward);
+            },
+    );
+  }
+
+  Widget _actions(BuildContext context) {
+    final shifted = _reader.book.doublePageShift;
+    final active = MangaReaderLayout.usesDoublePages(_reader, MediaQuery.sizeOf(context));
+    return Wrap(
+      alignment: WrapAlignment.spaceEvenly,
+      runSpacing: CampusGap.tight,
+      children: [
+        _menu(
+          label: '阅读模式',
+          icon: CampusIcons.course,
+          items: mangaReaderModeItems,
+          selected: _reader.book.mode,
+          save: (choice) => _reader.updateBook(_reader.book.copyWith(mode: choice)),
+        ),
+        _menu(
+          label: '屏幕方向',
+          icon: CampusIcons.phone,
+          items: mangaReaderOrientationItems,
+          selected: _reader.book.orientation,
+          save: (choice) => _reader.updateBook(_reader.book.copyWith(orientation: choice)),
+        ),
+        Semantics(
+          toggled: shifted,
+          child: IconButton(
+            tooltip: '双页纠偏',
+            icon: CampusIcon(CampusIcons.images, color: active && shifted ? CampusPalette.of(context).primary : null),
+            onPressed: !active
+                ? null
+                : () {
+                    _reader.pauseAutoScroll();
+                    _reader.updateBook(_reader.book.copyWith(doublePageShift: !shifted));
+                  },
+          ),
+        ),
+        IconButton(
+          tooltip: _reader.autoScrolling ? '暂停自动滚动' : '自动滚动',
+          icon: CampusIcon(_reader.autoScrolling ? CampusIcons.pause : CampusIcons.resume),
+          onPressed: _reader.loading ? null : _reader.toggleAutoScroll,
+        ),
+        IconButton(tooltip: '阅读设置', icon: const CampusIcon(CampusIcons.settings), onPressed: widget.onSettings),
+      ],
+    );
+  }
+
+  Widget _footer(bool vertical, String counter) => LayoutBuilder(
+    builder: (context, bounds) {
+      // 宽屏把章节、进度与快捷项排成一行，给横屏的画布和竖向滑杆留空间。
+      final singleRow = bounds.maxWidth >= 520;
+      final progress = Row(
+        children: [
+          _chapter(right: false),
+          Expanded(
+            child: vertical
+                ? Text(counter, maxLines: 1, textAlign: TextAlign.center, overflow: TextOverflow.ellipsis)
+                : _slider(vertical: false),
+          ),
+          _chapter(right: true),
+        ],
+      );
+      return CampusSmartReachAnchor(
+        defaultAlignment: Alignment.bottomCenter,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: singleRow ? 640 : 360),
+          child: CampusToastAnchor(
+            child: CampusOverlayGlass(
+              radius: CampusGap.section,
+              floating: true,
+              child: singleRow
+                  ? Row(
+                      children: [
+                        Expanded(child: progress),
+                        Expanded(child: _actions(context)),
+                      ],
+                    )
+                  : Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [progress, _actions(context)],
+                    ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final position = _reader.preferences.progressPosition;
+    final vertical = position != MangaProgressPosition.horizontal;
+    final page = _preview == null ? _reader.pageIndex : _pageAt(_preview!);
+    final counter = _reader.pageCount == 0 ? '' : '${page + 1} / ${_reader.pageCount}';
+    final safe = MediaQuery.viewPaddingOf(context);
+    final gesture = MediaQuery.systemGestureInsetsOf(context);
+    return Padding(
+      padding: safe + const EdgeInsets.all(CampusGap.small),
+      child: Column(
+        children: [
+          _header(context, vertical ? '' : counter),
+          Expanded(
+            child: !vertical
+                ? const SizedBox.shrink()
+                : Align(
+                    alignment: position == MangaProgressPosition.verticalLeft ? Alignment.centerLeft : Alignment.centerRight,
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(gesture.left, CampusGap.small, gesture.right, CampusGap.small),
+                      child: CampusOverlayGlass(radius: CampusGap.section, floating: true, child: _slider(vertical: true)),
+                    ),
+                  ),
+          ),
+          _footer(vertical, counter),
+        ],
+      ),
+    );
+  }
+}

@@ -285,6 +285,10 @@ final class MangaBackupMerge {
         update.remove(key);
       }
     }
+    // 先扫描再恢复时，本地图书可能还没有阅读设置。显式选择「跟随默认」也会写入 0，应保留。
+    if (book.source.isLocal && old['viewer_flags'] == null && old['viewer'] == 0) {
+      update.addAll({'viewer': book.viewer, 'viewer_flags': book.viewerFlags});
+    }
     update.addAll({
       'favorite': earliest == null ? 0 : 1,
       'favorite_at': earliest,
@@ -357,6 +361,10 @@ final class MangaBackupMerge {
             'memo': _mergeMemo(chapter.memo, old),
           };
           checkMangaRow({...old, ...update});
+          // 标准包只有页码。远端页码更靠后时，本机原图锚点已不对应合并结果。
+          if (progress.page > (old['last_page_read'] as int)) {
+            batch.delete('chapter_anchor', where: 'chapter_id=?', whereArgs: [old['id']]);
+          }
           batch.update('chapter', update, where: 'id=?', whereArgs: [old['id']]);
         }
       }

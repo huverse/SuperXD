@@ -17,7 +17,7 @@
 - 改功能、数据流或隐私时核对 README.md 的功能分档、限制、数据去向和 docs/toolbox.md、docs/faq.md。分档决策见 README.md 顶部，docs/images 用 tool/readme_demo.dart 合成样本。
 - 教务插件规范见 docs/edu_plugins/platform.md。参考适配在 edu_plugins/kingo，投稿仓库 huverse/superxd-edu-plugins 共用 tool/edu_*。学校及安装见 application/edu_schools.dart、application/edu_plugins.dart、local/edu_school_memory.dart、local/edu_plugin_store.dart。自填学校最多备份 20 所，插件排除规则见下。
 - packages/superxd_qjs 的来源、补丁、许可、哈希和升级见包内 README.md，分析见包内 CLAUDE.md。引擎冒烟、预算、内存和收尾分别由 edu_engine_smoke_test.dart、edu_engine_budget_test.dart、edu_engine_memory_test.dart、edu_engine_lifecycle_test.dart 守护。
-- packages/superxd_manga_native 管漫画归档和图像解码，源码清单、离线构建和升级见包内 README.md。应用侧接入与测试见 lib/local/CLAUDE.md。
+- packages/superxd_manga_native 管漫画归档和图像解码，源码清单、离线构建和升级见包内 README.md。阅读器的几何和契约见 lib/domain/CLAUDE.md，解码与存储见 lib/local/CLAUDE.md，界面与交互见 lib/toolbox/manga/CLAUDE.md。
 
 # 常用命令
 

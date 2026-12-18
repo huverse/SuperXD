@@ -1,8 +1,10 @@
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
@@ -87,11 +89,10 @@ class MangaCover extends StatelessWidget {
                 final scale = MediaQuery.devicePixelRatioOf(context);
                 // 同时限制宽和高，避免长图作为封面时解码完整页。
                 return Image(
-                  image: ResizeImage(
+                  image: _BoundedCoverImage(
                     FileImage(File(file)),
                     width: (bounds.maxWidth * scale).clamp(1, 1024).ceil(),
                     height: (bounds.maxHeight * scale).clamp(1, 1536).ceil(),
-                    policy: ResizeImagePolicy.fit,
                   ),
                   width: double.infinity,
                   height: double.infinity,
@@ -103,4 +104,36 @@ class MangaCover extends StatelessWidget {
             ),
     );
   }
+}
+
+// 旧库可能保有超预算原图。先检查编码尺寸，不能靠 ResizeImage 的输出尺寸约束解码器临时内存。
+class _BoundedCoverImage extends ResizeImage {
+  const _BoundedCoverImage(
+    super.imageProvider, {
+    required super.width,
+    required super.height,
+  }) : super(policy: ResizeImagePolicy.fit);
+
+  @override
+  ImageStreamCompleter loadImage(
+    ResizeImageKey key,
+    ImageDecoderCallback decode,
+  ) => super.loadImage(key, (
+    ui.ImmutableBuffer buffer, {
+    ui.TargetImageSizeCallback? getTargetSize,
+  }) {
+    return decode(
+      buffer,
+      getTargetSize: (width, height) {
+        if (MangaReaderPageProbe(width: width, height: height).giant) {
+          throw const FormatException('请重新生成漫画封面');
+        }
+        final size = getTargetSize!(width, height);
+        return ui.TargetImageSize(
+          width: size.width == 0 ? 1 : size.width,
+          height: size.height == 0 ? 1 : size.height,
+        );
+      },
+    );
+  });
 }
