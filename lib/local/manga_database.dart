@@ -1,16 +1,28 @@
 // 依 Mihon e4329370 (Apache-2.0) 的书库语义独立实现。
+import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/local/manga_library_query.dart';
 import 'package:superxd/local/manga_rows.dart';
 
 const _defaultCategoryName = '默认';
 const _localSourceName = '本地';
+
+typedef MangaReaderLocation = ({
+  int mangaId,
+  String mangaUrl,
+  String chapterUrl,
+  String? firstPageName,
+});
 
 const _schema = [
   '''CREATE TABLE source (
@@ -114,6 +126,23 @@ const _schema = [
     descending INTEGER NOT NULL, unread TEXT NOT NULL, started TEXT NOT NULL,
     bookmarked TEXT NOT NULL, completed TEXT NOT NULL, random_seed INTEGER NOT NULL
   )''',
+  ..._readerSchema,
+];
+
+// 每台设备一组全局设置，每书一组覆盖项，每章只保留最后一个原图锚点。
+const _readerSchema = [
+  '''CREATE TABLE manga_reader_pref (
+    id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL
+  )''',
+  '''CREATE TABLE manga_book_reader_pref (
+    manga_id INTEGER PRIMARY KEY, double_page_shift INTEGER NOT NULL DEFAULT 0,
+    auto_scroll_seconds INTEGER
+  )''',
+  '''CREATE TABLE chapter_anchor (
+    chapter_id INTEGER PRIMARY KEY, page_index INTEGER NOT NULL,
+    x REAL NOT NULL, y REAL NOT NULL, half TEXT,
+    revision TEXT NOT NULL, sequence INTEGER NOT NULL
+  )''',
 ];
 
 // 联合汉化只要有一个未被排除的组即保留。空名单用单个空串关联。
@@ -174,7 +203,7 @@ final class MangaDatabase {
     _database ??= await databaseFactory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 1,
+        version: 2,
         rollbackActiveTransactionOnOpen: true,
         onConfigure: (database) async {
           await database.execute('PRAGMA foreign_keys = ON');
@@ -185,14 +214,21 @@ final class MangaDatabase {
         },
         onCreate: (database, version) async {
           if (mustExist) throw StateError('漫画库未初始化');
-          final batch = database.batch();
-          for (final sql in _schema) {
-            batch.execute(sql);
-          }
-          await batch.commit(noResult: true);
+          await _install(database, _schema);
+        },
+        onUpgrade: (database, from, to) async {
+          if (from < 2) await _install(database, _readerSchema);
         },
       ),
     );
+  }
+
+  static Future<void> _install(Database db, List<String> schema) async {
+    final batch = db.batch();
+    for (final sql in schema) {
+      batch.execute(sql);
+    }
+    await batch.commit(noResult: true);
   }
 
   Future<void> close() async {
@@ -260,6 +296,66 @@ final class MangaDatabase {
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
+  Future<MangaReaderPreferences> readerPreferences() async {
+    final rows = await raw.query('manga_reader_pref', where: 'id=1');
+    if (rows.isEmpty) return const MangaReaderPreferences();
+    // 避免损坏的整份设置静默降级为非隐身阅读，也不带出原始 JSON。
+    try {
+      final settings = jsonDecode(rows.single['settings'] as String);
+      if (settings is Map<String, Object?>) {
+        return MangaReaderPreferences.fromJson(settings);
+      }
+    } on FormatException {
+      throw const FormatException('阅读偏好损坏');
+    }
+    throw const FormatException('阅读偏好损坏');
+  }
+
+  Future<void> saveReaderPreferences(MangaReaderPreferences preferences) async {
+    await raw.insert('manga_reader_pref', {
+      'id': 1,
+      'settings': jsonEncode(preferences.toJson()),
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<MangaBookReaderSettings> bookReaderSettings(int mangaId) async {
+    final rows = await raw.rawQuery(
+      '''
+      SELECT COALESCE(m.viewer_flags, m.viewer) AS flags, p.double_page_shift, p.auto_scroll_seconds
+      FROM manga m LEFT JOIN manga_book_reader_pref p ON p.manga_id=m.id WHERE m.id=?''',
+      [mangaId],
+    );
+    if (rows.isEmpty) throw StateError('漫画不存在');
+    final row = rows.single;
+    return MangaBookReaderSettings(
+      viewerFlags: row['flags'] as int,
+      doublePageShift: row['double_page_shift'] == 1,
+      autoScrollSeconds: switch (row['auto_scroll_seconds']) {
+        int seconds when seconds >= 1 && seconds <= 120 => seconds,
+        _ => null,
+      },
+    );
+  }
+
+  Future<void> saveBookReaderSettings(
+    int mangaId,
+    MangaBookReaderSettings settings,
+  ) => raw.transaction((tx) async {
+    // 仅覆盖模式和窗口方向。旧包仅有 viewer，沿用其余位，含 int32 符号位。
+    final changed = await tx.rawUpdate(
+      '''
+          UPDATE manga SET viewer_flags=(COALESCE(viewer_flags,viewer) & ~63) | ?
+          WHERE id=?''',
+      [settings.viewerFlags & 0x3f, mangaId],
+    );
+    if (changed != 1) throw StateError('漫画不存在');
+    await tx.insert('manga_book_reader_pref', {
+      'manga_id': mangaId,
+      'double_page_shift': settings.doublePageShift ? 1 : 0,
+      'auto_scroll_seconds': settings.autoScrollSeconds,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  });
+
   Future<List<MangaLibraryEntry>> library({
     MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
     String query = '',
@@ -284,8 +380,15 @@ final class MangaDatabase {
   Future<MangaRecord?> manga(int mangaId) async {
     final rows = await raw.rawQuery(
       '''
-      SELECT m.*, COALESCE(NULLIF(s.name,''),m.source_id) AS source_name
-      FROM manga m LEFT JOIN source s ON m.source_id=s.id WHERE m.id=?''',
+      SELECT m.*, COALESCE(NULLIF(s.name,''),m.source_id) AS source_name,
+        CASE WHEN NOT EXISTS (SELECT 1 FROM excluded_scanlator WHERE manga_id=m.id)
+             THEN summary.recent_chapter_id
+             ELSE (SELECT chapter.id FROM chapter CROSS JOIN history h ON h.chapter_id=chapter.id
+               WHERE chapter.manga_id=m.id AND h.read_at>0 AND $_visible
+               ORDER BY h.read_at DESC, chapter.id DESC LIMIT 1)
+        END AS recent_chapter_id
+      FROM manga m LEFT JOIN source s ON m.source_id=s.id
+      LEFT JOIN manga_library_summary summary ON summary.manga_id=m.id WHERE m.id=?''',
       [mangaId],
     );
     if (rows.isEmpty) return null;
@@ -320,6 +423,7 @@ final class MangaDatabase {
       sourceName: row['source_name'] as String,
       coverPath: await mangaCoverPath(baseDirectory, row),
       customCover: row['custom_cover_path'] != null,
+      recentChapterId: row['recent_chapter_id'] as int?,
       categoryIds: {for (final r in categories) r['category_id'] as int},
       scanlators: {for (final r in groups) r['scanlator'] as String},
       tracks: [
@@ -336,39 +440,194 @@ final class MangaDatabase {
     int limit = 100,
   }) async {
     _checkPage(offset, limit);
-    final where = [
-      'manga_id=?',
-      _visible,
-      if (filter.unread != MangaFilter.any)
-        filter.unread == MangaFilter.include ? 'is_read=0' : 'is_read=1',
-      if (filter.bookmarked != MangaFilter.any)
-        filter.bookmarked == MangaFilter.include ? 'bookmark=1' : 'bookmark=0',
-    ];
-    final sort = switch (filter.sort) {
-      MangaChapterSort.sourceOrder => 'source_order',
-      MangaChapterSort.number => 'chapter_number',
-      MangaChapterSort.uploadDate => 'date_upload',
-      MangaChapterSort.fetchDate => 'date_fetch',
-    };
+    final sort = _chapterSort(filter);
     final direction = filter.descending ? 'DESC' : 'ASC';
     final rows = await raw.query(
       'chapter',
-      where: where.join(' AND '),
+      where: _chapterFilter(filter),
       whereArgs: [mangaId],
       orderBy: '$sort $direction, id $direction',
       limit: limit,
       offset: offset,
     );
-    return [
-      for (final row in rows)
-        MangaChapterRecord(
-          id: row['id'] as int,
-          mangaId: mangaId,
-          data: chapterFromRow(row),
-          pageCount: row['page_count'] as int?,
-          pageNames: mangaRowStrings(row['page_names']),
-        ),
-    ];
+    return rows.map(_chapterRecord).toList();
+  }
+
+  Future<MangaReaderLocation> readerLocation(int chapterId) async {
+    final rows = await raw.rawQuery(
+      '''
+      SELECT c.manga_id,m.source_id,m.remote_url AS manga_url,c.remote_url,c.page_names,c.content_access
+      FROM chapter c JOIN manga m ON m.id=c.manga_id WHERE c.id=?''',
+      [chapterId],
+    );
+    if (rows.isEmpty) throw StateError('章节不存在');
+    final row = rows.single;
+    if (row['source_id'] != MihonSourceId.local.decimal) {
+      throw StateError('仅支持阅读本地漫画');
+    }
+    final access = ChapterAccessState.fromCode(row['content_access'] as int);
+    if (access != ChapterAccessState.open &&
+        access != ChapterAccessState.unlocked) {
+      throw StateError('章节尚未解锁');
+    }
+    return (
+      mangaId: row['manga_id'] as int,
+      mangaUrl: row['manga_url'] as String,
+      chapterUrl: row['remote_url'] as String,
+      firstPageName: mangaRowStrings(row['page_names']).firstOrNull,
+    );
+  }
+
+  Future<MangaReaderChapterSession> openChapter(
+    int chapterId, {
+    required List<MangaReaderPageDescriptor> pages,
+    required String revision,
+    MangaChapterFilter filter = const MangaChapterFilter(
+      sort: MangaChapterSort.number,
+    ),
+  }) async {
+    if (pages.isEmpty) throw StateError('章节没有可读图片');
+    final rows = await raw.rawQuery(
+      '''
+      SELECT chapter.*, a.page_index,a.x,a.y,a.half,a.revision,a.sequence,
+             EXISTS(SELECT 1 FROM excluded_scanlator e WHERE e.manga_id=chapter.manga_id) AS filtered
+      FROM chapter LEFT JOIN chapter_anchor a ON a.chapter_id=chapter.id WHERE chapter.id=?''',
+      [chapterId],
+    );
+    if (rows.isEmpty) throw StateError('章节不存在');
+    final row = rows.single;
+    final chapter = _chapterRecord(row);
+    // 当前章可能刚标为已读而不再符合筛选。以其排序键和主键为游标，各方向仅取一章。
+    final sort = _chapterSort(filter);
+    Future<MangaChapterRecord?> neighbor(bool descending) async {
+      final direction = descending ? 'DESC' : 'ASC';
+      final comparison = descending ? '<' : '>';
+      final result = await raw.query(
+        'chapter',
+        where: '${_chapterFilter(filter)} AND ($sort,id) $comparison (?,?)',
+        whereArgs: [chapter.mangaId, row[sort], chapterId],
+        orderBy: '$sort $direction, id $direction',
+        limit: 1,
+      );
+      return result.isEmpty ? null : _chapterRecord(result.single);
+    }
+
+    final before = await neighbor(!filter.descending);
+    final after = await neighbor(filter.descending);
+    final checkGaps =
+        filter.unread == MangaFilter.any &&
+        filter.bookmarked == MangaFilter.any &&
+        row['filtered'] == 0;
+    return MangaReaderChapterSession(
+      chapter: chapter,
+      pages: pages,
+      revision: revision,
+      anchor: _readerAnchor(row, revision, pages.length),
+      previous: before,
+      next: after,
+      missingBefore: checkGaps && before != null
+          ? mangaMissingChapters(before, chapter)
+          : 0,
+      missingAfter: checkGaps && after != null
+          ? mangaMissingChapters(chapter, after)
+          : 0,
+    );
+  }
+
+  Future<MangaWriteOutcome> commitReadingProgress(
+    MangaReaderProgressCommit commit,
+  ) async {
+    if (commit.incognito) return MangaWriteOutcome.applied;
+    final anchor = commit.anchor;
+    if (anchor.pageIndex < 0 ||
+        anchor.pageIndex > 0x7fffffff ||
+        anchor.sequence < 0 ||
+        anchor.revision.isEmpty ||
+        !(anchor.x >= 0 && anchor.x <= 1 && anchor.y >= 0 && anchor.y <= 1) ||
+        commit.readDuration < 0 ||
+        commit.readAt < 0 ||
+        commit.readAt > 99999999 * Duration.millisecondsPerDay) {
+      return MangaWriteOutcome.rejected;
+    }
+    final chapterId = commit.chapterId;
+    return raw.transaction((tx) async {
+      final rows = await tx.rawQuery(
+        '''
+        SELECT chapter.manga_id,chapter.is_read, $_visible AS visible,
+               a.sequence,h.read_at,h.read_duration,s.recent_read_at,s.recent_chapter_id
+        FROM chapter LEFT JOIN chapter_anchor a ON a.chapter_id=chapter.id
+        LEFT JOIN history h ON h.chapter_id=chapter.id
+        LEFT JOIN manga_library_summary s ON s.manga_id=chapter.manga_id
+        WHERE chapter.id=?''',
+        [chapterId],
+      );
+      if (rows.isEmpty) return MangaWriteOutcome.rejected;
+      final old = rows.single;
+      if ((old['sequence'] as int? ?? -1) >= anchor.sequence) {
+        return MangaWriteOutcome.rejected;
+      }
+      final mangaId = old['manga_id'] as int;
+      final readAt = max(old['read_at'] as int? ?? 0, commit.readAt);
+      final duration =
+          (old['read_duration'] as int? ?? 0) + commit.readDuration;
+      if (duration < 0) return MangaWriteOutcome.rejected;
+      final batch = tx.batch();
+      batch.update(
+        'chapter',
+        {
+          'last_page_read': anchor.pageIndex,
+          if (commit.completed) 'is_read': 1,
+        },
+        where: 'id=?',
+        whereArgs: [chapterId],
+      );
+      batch.insert('chapter_anchor', {
+        'chapter_id': chapterId,
+        'page_index': anchor.pageIndex,
+        'x': anchor.x,
+        'y': anchor.y,
+        'half': anchor.half?.name,
+        'revision': anchor.revision,
+        'sequence': anchor.sequence,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      batch.insert('history', {
+        'chapter_id': chapterId,
+        'read_at': readAt,
+        'read_duration': duration,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+      // 进度高频提交只会增加已读数或推进时间，按 _summarySql 的可见性和同刻顺序
+      // 直接重算受影响字段，避免为每次定位重新遍历一本书的全部章节。
+      final previous = old['recent_read_at'] as int?;
+      if (previous != null) {
+        final visible = old['visible'] == 1;
+        final newlyRead = visible && commit.completed && old['is_read'] == 0
+            ? 1
+            : 0;
+        final latest =
+            readAt > previous ||
+            (readAt > 0 &&
+                readAt == previous &&
+                chapterId > (old['recent_chapter_id'] as int? ?? 0));
+        batch.rawUpdate(
+          '''
+          UPDATE manga_library_summary SET read_count=read_count+?, unread_count=unread_count-?,
+            last_read=MAX(last_read,?), recent_read_at=MAX(recent_read_at,?),
+            recent_chapter_id=? WHERE manga_id=?''',
+          [
+            newlyRead,
+            newlyRead,
+            visible ? readAt : 0,
+            readAt,
+            latest ? chapterId : old['recent_chapter_id'],
+            mangaId,
+          ],
+        );
+      }
+      await batch.commit(noResult: true);
+      if (previous == null) await recompute(tx, mangaId);
+      return MangaWriteOutcome.applied;
+    });
   }
 
   Future<void> setFavorite(Set<int> mangaIds, bool favorite) =>
@@ -439,6 +698,13 @@ final class MangaDatabase {
     if (read == null && bookmark == null) return;
     await raw.transaction((tx) async {
       final chapter = await _chapter(tx, chapterId);
+      if (read == false) {
+        await tx.delete(
+          'chapter_anchor',
+          where: 'chapter_id=?',
+          whereArgs: [chapterId],
+        );
+      }
       await tx.update(
         'chapter',
         {
@@ -474,6 +740,12 @@ final class MangaDatabase {
       raw.transaction((tx) async {
         for (final ids in mangaChunks(mangaIds)) {
           await _requireIds(tx, 'manga', ids);
+          if (!read) {
+            await tx.execute('''
+              DELETE FROM chapter_anchor WHERE chapter_id IN (
+                SELECT id FROM chapter WHERE manga_id IN (${mangaSlots(ids.length)}) AND $_visible
+              )''', ids);
+          }
           await tx.update(
             'chapter',
             {'is_read': read ? 1 : 0, if (!read) 'last_page_read': 0},
@@ -716,6 +988,61 @@ final class MangaDatabase {
       whereArgs: id == null ? null : [id],
     );
   }
+}
+
+String _chapterFilter(MangaChapterFilter filter) => [
+  'manga_id=?',
+  _visible,
+  if (filter.unread != MangaFilter.any)
+    filter.unread == MangaFilter.include ? 'is_read=0' : 'is_read=1',
+  if (filter.bookmarked != MangaFilter.any)
+    filter.bookmarked == MangaFilter.include ? 'bookmark=1' : 'bookmark=0',
+].join(' AND ');
+
+String _chapterSort(MangaChapterFilter filter) => switch (filter.sort) {
+  MangaChapterSort.sourceOrder => 'source_order',
+  MangaChapterSort.number => 'chapter_number',
+  MangaChapterSort.uploadDate => 'date_upload',
+  MangaChapterSort.fetchDate => 'date_fetch',
+};
+
+MangaChapterRecord _chapterRecord(Map<String, Object?> row) =>
+    MangaChapterRecord(
+      id: row['id'] as int,
+      mangaId: row['manga_id'] as int,
+      data: chapterFromRow(row),
+      pageCount: row['page_count'] as int?,
+      pageNames: mangaRowStrings(row['page_names']),
+    );
+
+MangaChapterAnchor? _readerAnchor(
+  Map<String, Object?> row,
+  String revision,
+  int pageCount,
+) {
+  final sequence = row['sequence'] as int?;
+  if (sequence == null) return null;
+  final page = row['page_index'] as int;
+  final x = row['x'] as num, y = row['y'] as num;
+  // 清单发生变化或坐标损坏时只恢复页码，保留序号以免旧写入覆盖新会话。
+  if (revision != row['revision'] ||
+      page < 0 ||
+      page >= pageCount ||
+      !(x >= 0 && x <= 1 && y >= 0 && y <= 1)) {
+    return MangaChapterAnchor(
+      pageIndex: (row['last_page_read'] as int).clamp(0, pageCount - 1),
+      revision: revision,
+      sequence: sequence,
+    );
+  }
+  return MangaChapterAnchor(
+    pageIndex: page,
+    x: x.toDouble(),
+    y: y.toDouble(),
+    half: PageHalf.values.where((half) => half.name == row['half']).firstOrNull,
+    revision: revision,
+    sequence: sequence,
+  );
 }
 
 void _checkPage(int offset, int limit) {

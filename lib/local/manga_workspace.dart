@@ -5,13 +5,20 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
+import 'package:superxd_manga_native/superxd_manga_native.dart';
 
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/local/manga_backup_service.dart';
 import 'package:superxd/local/manga_database.dart';
+import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_local_source.dart';
+import 'package:superxd/local/manga_native_adapter.dart';
+import 'package:superxd/local/manga_reader_codec.dart';
 
 // 百宝箱只在前台打开。独占从恢复上次中断的替换开始，到关闭或清除完成才结束。
 final _activeDatabases = <String>{};
@@ -79,6 +86,11 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   final MangaDatabase _db;
   final MangaBackupService _backup;
   final MangaLocalSource _source;
+  late final _codec = MangaReaderCodec(_cache);
+  // 物理页清单仅附着于本次会话，工作区不延长其寿命。重开章节时重新核对本机清单。
+  final _pages = Expando<List<MangaLocalPage>>();
+  final _sessions = <int, WeakReference<MangaReaderChapterSession>>{};
+  final _opening = <Completer<void>, Completer<void>>{};
   Future<void> _tail = Future.value();
   Future<void>? _closing;
   Future<void>? _clearing;
@@ -103,6 +115,172 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   }
 
   Future<T> _write<T>(Future<T> Function() action) => _run(action, write: true);
+
+  @override
+  Future<MangaReaderPreferences> readerPreferences() => _run(_db.readerPreferences);
+
+  @override
+  Future<void> saveReaderPreferences(MangaReaderPreferences preferences) =>
+      _write(() => _db.saveReaderPreferences(preferences));
+
+  @override
+  Future<MangaBookReaderSettings> bookReaderSettings(int mangaId) => _run(() => _db.bookReaderSettings(mangaId));
+
+  @override
+  Future<void> saveBookReaderSettings(int mangaId, MangaBookReaderSettings settings) =>
+      _write(() => _db.saveBookReaderSettings(mangaId, settings));
+
+  @override
+  Future<MangaWriteOutcome> commitReadingProgress(MangaReaderProgressCommit commit) {
+    if (commit.incognito) return Future.value(MangaWriteOutcome.applied);
+    return _write(() async {
+      final pages = await _sessionPages(commit.chapterId);
+      final anchor = commit.anchor;
+      if (pages.first.revision != anchor.revision || anchor.pageIndex < 0 || anchor.pageIndex >= pages.length) {
+        return MangaWriteOutcome.rejected;
+      }
+      return _db.commitReadingProgress(commit);
+    });
+  }
+
+  Future<List<MangaLocalPage>> _listPages(MangaReaderLocation location, MangaRequest? request) =>
+      _source.readerPages(
+        location.mangaUrl,
+        location.chapterUrl,
+        firstPageName: location.firstPageName,
+        request: request,
+      );
+
+  void _invalidateSessions() {
+    _sessions.clear();
+    for (final cancel in _opening.keys) {
+      if (!cancel.isCompleted) cancel.complete();
+    }
+  }
+
+  // 外部信号可能跨章节共用，不让已经结束的开章任务随信号常驻。
+  static void _forwardCancel(Future<void> cancel, WeakReference<Completer<void>> signal) {
+    void stop(Object? _) {
+      final current = signal.target;
+      if (current != null && !current.isCompleted) current.complete();
+    }
+    unawaited(cancel.then<void>(stop, onError: stop));
+  }
+
+  @override
+  Future<MangaReaderChapterSession> openChapter(
+    int chapterId, {
+    MangaChapterFilter filter = const MangaChapterFilter(sort: MangaChapterSort.number),
+    Future<void>? cancel,
+  }) async {
+    // 相邻章 EPUB 的枚举和 XML 提取可能较慢，数据库只排队查位置和生成会话。
+    // 在这两步之间重扫、恢复或关库时让旧清单失效，晚到的结果不能进入新会话。
+    final signal = Completer<void>();
+    if (cancel != null) _forwardCancel(cancel, WeakReference(signal));
+    final done = Completer<void>();
+    final request = mangaLocalRequest(MangaPurpose.read, cancel: signal.future);
+    void checkActive() {
+      if (_closing != null || signal.isCompleted) throw const MangaNativeException(MangaNativeStatus.cancelled);
+      if (request.remaining == Duration.zero) throw TimeoutException('漫画开章超时');
+    }
+    final location = await _run(() async {
+      checkActive();
+      final current = await _db.readerLocation(chapterId);
+      _opening[signal] = done;
+      return current;
+    });
+    try {
+      checkActive();
+      final pages = await _listPages(location, request);
+      checkActive();
+      final descriptors = List<MangaReaderPageDescriptor>.unmodifiable([
+        for (final (index, page) in pages.indexed) MangaReaderPageDescriptor(pageIndex: index, name: page.name),
+      ]);
+      return await _run(() async {
+        checkActive();
+        final session = await _db.openChapter(
+          chapterId,
+          filter: filter,
+          revision: pages.first.revision,
+          pages: descriptors,
+        );
+        checkActive();
+        _pages[session] = pages;
+        _sessions.remove(chapterId);
+        _sessions[chapterId] = WeakReference(session);
+        if (_sessions.length > 3) _sessions.remove(_sessions.keys.first);
+        return session;
+      });
+    } finally {
+      _opening.remove(signal);
+      done.complete();
+    }
+  }
+
+  List<MangaLocalPage>? _cachedPages(int chapterId, {int? mangaId}) {
+    final reference = _sessions.remove(chapterId);
+    final session = reference?.target;
+    if (session == null) return null;
+    _sessions[chapterId] = reference!;
+    if (mangaId != null && session.chapter.mangaId != mangaId) throw StateError('章节不属于这本漫画');
+    return _pages[session];
+  }
+
+  Future<List<MangaLocalPage>> _sessionPages(int chapterId, {int? mangaId, MangaRequest? request}) async {
+    final cached = _cachedPages(chapterId, mangaId: mangaId);
+    if (cached != null) return cached;
+    final location = await _db.readerLocation(chapterId);
+    if (mangaId != null && location.mangaId != mangaId) throw StateError('章节不属于这本漫画');
+    return _listPages(location, request);
+  }
+
+  @override
+  Future<MangaReaderPageHandle> openReaderPage(int chapterId, int pageIndex, MangaRequest request) async {
+    final pages = await _run(() => _sessionPages(chapterId, request: request));
+    return _codec.open(pages[pageIndex], request);
+  }
+
+  @override
+  Future<void> setCoverFromPage(int mangaId, int chapterId, int pageIndex) => _write(() async {
+    final request = mangaLocalRequest(MangaPurpose.read);
+    final pages = await _sessionPages(chapterId, mangaId: mangaId, request: request);
+    await _codec.withPageFile(pages[pageIndex], request, (file, _, _) => _source.setCover(mangaId, file));
+  });
+
+  @override
+  Future<File> stageReaderPageForExport(int chapterId, int pageIndex) => _run(() async {
+    final request = mangaLocalRequest(MangaPurpose.read);
+    final pages = await _sessionPages(chapterId, request: request);
+    File? staged;
+    try {
+      return await _codec.withPageFile(pages[pageIndex], request, (file, extension, probe) async {
+        if (!const {'jpg', 'png', 'webp'}.contains(extension)) {
+          throw const FormatException('只支持保存 JPG、PNG 和 WebP 图片');
+        }
+        // iOS 原生发布时会把 WebP 整图转码为 JPEG。
+        if (campusIsIos && extension == 'webp' && probe.giant) {
+          throw const FormatException('此 WebP 图片过大，无法安全保存');
+        }
+        final size = await checkLocalFile(file, const MangaArchiveLimits().maxEntryBytes);
+        await checkLocalDirectory(_cache);
+        final copy = File(p.join(_cache.path, 'page_${request.requestId}.$extension'));
+        await copy.create(exclusive: true);
+        staged = copy;
+        await file.openRead(0, size).pipe(copy.openWrite());
+        if (await copy.length() != size || await file.length() != size) {
+          throw const FileSystemException('保存时漫画页已变化');
+        }
+        return copy;
+      });
+    } catch (_) {
+      try {
+        await staged?.delete();
+      } catch (error, stack) {
+        campusLog('[MangaReader] action=cleanup_export errorType=${error.runtimeType}\n$stack');
+      }
+      rethrow;
+    }
+  });
 
   @override
   Future<MangaLibraryPreferences> preferences() => _run(_db.preferences);
@@ -205,7 +383,10 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   Future<void> clearHistory() => _write(_db.clearHistory);
 
   @override
-  Future<MangaImportResult> scanLocal() => _write(_source.scanLocal);
+  Future<MangaImportResult> scanLocal() => _write(() {
+    _invalidateSessions();
+    return _source.scanLocal();
+  });
 
   @override
   Future<MangaImportResult> importArchive(File file, {required String title, required String fileName}) =>
@@ -225,7 +406,10 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   Future<MangaBackupPlan> inspectBackup(File file) => _run(() => _backup.inspectBackup(file));
 
   @override
-  Future<MangaRestoreSummary> restoreBackup(MangaBackupPlan plan) => _run(() => _backup.restoreBackup(plan));
+  Future<MangaRestoreSummary> restoreBackup(MangaBackupPlan plan) => _run(() {
+    _invalidateSessions();
+    return _backup.restoreBackup(plan);
+  });
 
   @override
   Future<void> discardBackup(MangaBackupPlan plan) => _run(() => _backup.discardBackup(plan));
@@ -254,7 +438,13 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   Future<void> _shutdown({required bool clear}) async {
     await _tail;
     try {
-      await Future.wait([_backup.close(), _db.close()]);
+      _invalidateSessions();
+      await Future.wait([
+        _codec.close(),
+        _backup.close(),
+        _db.close(),
+        for (final done in _opening.values) done.future,
+      ]);
       if (await _cache.exists()) await _cache.delete(recursive: true);
       final stage = Directory(p.join(_base.path, 'local_import'));
       if (await stage.exists()) await stage.delete(recursive: true);

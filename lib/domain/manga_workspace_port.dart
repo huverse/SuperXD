@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 
 /// baseDirectory 是设备独立的 toolbox/manga 目录。
 typedef MangaWorkspaceFactory = Future<MangaWorkspacePort> Function(
@@ -9,6 +11,33 @@ typedef MangaWorkspaceFactory = Future<MangaWorkspacePort> Function(
 });
 
 abstract interface class MangaWorkspacePort {
+  Future<MangaReaderPreferences> readerPreferences();
+  Future<void> saveReaderPreferences(MangaReaderPreferences preferences);
+  Future<MangaBookReaderSettings> bookReaderSettings(int mangaId);
+  Future<void> saveBookReaderSettings(
+    int mangaId,
+    MangaBookReaderSettings settings,
+  );
+  Future<MangaReaderChapterSession> openChapter(
+    int chapterId, {
+    MangaChapterFilter filter = const MangaChapterFilter(
+      sort: MangaChapterSort.number,
+    ),
+    Future<void>? cancel,
+  });
+  Future<MangaReaderPageHandle> openReaderPage(
+    int chapterId,
+    int pageIndex,
+    MangaRequest request,
+  );
+  Future<MangaWriteOutcome> commitReadingProgress(
+    MangaReaderProgressCommit commit,
+  );
+  Future<void> setCoverFromPage(int mangaId, int chapterId, int pageIndex);
+
+  /// 返回供发布的临时副本，用完后由调用方负责删除。
+  Future<File> stageReaderPageForExport(int chapterId, int pageIndex);
+
   Future<MangaLibraryPreferences> preferences();
   Future<void> savePreferences(MangaLibraryPreferences preferences);
   Future<List<MangaLibraryEntry>> library({

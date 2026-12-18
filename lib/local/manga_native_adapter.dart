@@ -12,11 +12,27 @@ import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd_manga_native/superxd_manga_native.dart';
 import 'package:uuid/uuid.dart';
 
+/// 用户发起的本地文件操作，排队与原生任务共享同一时限和取消信号。
+MangaRequest mangaLocalRequest(
+  MangaPurpose purpose, {
+  Future<void>? cancel,
+  Duration timeout = const Duration(seconds: 30),
+}) => MangaRequest(
+  requestId: const Uuid().v4(),
+  sessionGeneration: 0,
+  authorizationGeneration: 0,
+  purpose: purpose,
+  userInitiated: true,
+  timeout: timeout,
+  cancel: cancel ?? Completer<void>().future,
+);
+
 const _cancelled = MangaNativeException(MangaNativeStatus.cancelled);
 const _notFound = MangaNativeException(MangaNativeStatus.notFound);
 
-// 归档与解码共享上限。排队期间取消立即返回，已进入 C 的操作等 worker 退出再释放资源。
+// 普通解码与归档共用两个槽，巨图解码单独串行，避免占满常规页的预取队列。
 final _slots = Pool(2);
+final _giantSlots = Pool(1);
 
 final class _Job {
   final _worker = MangaNativeWorker();
@@ -37,13 +53,14 @@ final class _Job {
     }
   }
 
-  Future<T> run<T>(MangaRequest request, FutureOr<T> Function(MangaNativeBridge) work) async {
+  Future<T> run<T>(MangaRequest request, FutureOr<T> Function(MangaNativeBridge) work, {bool giant = false}) async {
     final timeout = TimeoutException('漫画原生任务超时');
     final remaining = request.remaining;
     if (remaining == Duration.zero) throw timeout;
     final timer = Timer(remaining, () => _stop(timeout));
     _watchCancellation(request.cancel, WeakReference(this));
-    unawaited(_slots.request().then(_acquired, onError: _ready.completeError));
+    final pool = giant ? _giantSlots : _slots;
+    unawaited(pool.request().then(_acquired, onError: _ready.completeError));
     PoolResource? slot;
     try {
       slot = await _ready.future;
@@ -79,18 +96,28 @@ final class MangaNativeArchiveAdapter implements MangaArchivePort {
   final File Function(MangaRequest request, String archiveHandle) _resolveArchive;
   final Directory _temporaryDirectory;
   final MangaArchiveLimits limits;
-  final _active = <String, ({PageLease lease, int session, File file, String archiveHandle, String archivePath})>{};
+  final _active = <String, _ActivePage>{};
 
-  late final images = MangaNativeImageService(resolvePage: _resolvePage);
+  late final images = MangaNativeImageService(resolvePage: resolvePage);
 
-  File _resolvePage(MangaRequest request, PageLease page) {
+  _ActivePage _resolve(MangaRequest request, PageLease page) {
     final item = _active[page.opaqueHandle];
-    if (item == null || !identical(page, item.lease) || item.session != request.sessionGeneration) {
+    if (item == null ||
+        page.generation != request.authorizationGeneration ||
+        !identical(page, item.lease) ||
+        item.session != request.sessionGeneration) {
       throw _notFound;
     }
     _checkArchive(request, item.archiveHandle, item.archivePath);
-    return item.file;
+    return item;
   }
+
+  /// 仅供工作区在租约内导出或设封面，路径不可交给界面。
+  File resolvePage(MangaRequest request, PageLease page) => _resolve(request, page).file;
+
+  /// 提取时已为 MIME 探图。只读的租约内无需再次启动工作 isolate 探测。
+  MangaNativeImageInfo imageInfo(MangaRequest request, PageLease page) =>
+      _resolve(request, page).image ?? (throw const MangaNativeException(MangaNativeStatus.unsupported));
 
   void _checkArchive(MangaRequest request, String handle, String expectedPath) {
     if (_resolveArchive(request, handle).path != expectedPath) throw _notFound;
@@ -129,7 +156,7 @@ final class MangaNativeArchiveAdapter implements MangaArchivePort {
       final handle = const Uuid().v4();
       final lease = PageLease(
         opaqueHandle: handle,
-        mime: info.mime,
+        mime: _pageMime(info.image?.format),
         length: info.length,
         digest: info.digest,
         generation: request.authorizationGeneration,
@@ -142,6 +169,7 @@ final class MangaNativeArchiveAdapter implements MangaArchivePort {
         lease: lease,
         session: request.sessionGeneration,
         file: file,
+        image: info.image,
         archiveHandle: archiveHandle,
         archivePath: path,
       );
@@ -166,8 +194,8 @@ final class MangaNativeArchiveAdapter implements MangaArchivePort {
   }) async {
     final lease = await open(request, archiveHandle, entryId, maxBytes: maxBytes);
     try {
-      final bytes = await _resolvePage(request, lease).readAsBytes();
-      _resolvePage(request, lease);
+      final bytes = await resolvePage(request, lease).readAsBytes();
+      resolvePage(request, lease);
       if (request.remaining == Duration.zero) throw TimeoutException('漫画原生任务超时');
       return bytes;
     } finally {
@@ -210,7 +238,16 @@ String _revision(String path) {
       .toString();
 }
 
-typedef _PageInfo = ({String mime, String digest, int length});
+typedef _ActivePage = ({
+  PageLease lease,
+  int session,
+  File file,
+  MangaNativeImageInfo? image,
+  String archiveHandle,
+  String archivePath,
+});
+
+typedef _PageInfo = ({MangaNativeImageInfo? image, String digest, int length});
 
 Future<_PageInfo> _extract(
   MangaRequest request,
@@ -237,27 +274,29 @@ Future<_PageInfo> _extract(
         }),
       )
       .first;
-  final mime = length == 0 ? 'application/octet-stream' : _pageMime(bridge, destination);
-  return (length: length, digest: digest.toString(), mime: mime);
+  final image = length == 0 ? null : _pageImage(bridge, destination);
+  return (length: length, digest: digest.toString(), image: image);
 });
 
 // 归档可含 ComicInfo.xml 等元数据。只有魔数未识别时交付通用类型，损坏图像仍报错。
-String _pageMime(MangaNativeBridge bridge, String destination) {
+MangaNativeImageInfo? _pageImage(MangaNativeBridge bridge, String destination) {
   try {
-    return switch (bridge.probeFile(destination).format) {
-      MangaNativeFormat.jpeg => 'image/jpeg',
-      MangaNativeFormat.png => 'image/png',
-      MangaNativeFormat.webp => 'image/webp',
-      MangaNativeFormat.jp2 => 'image/jp2',
-      MangaNativeFormat.avif => 'image/avif',
-      MangaNativeFormat.jxl => 'image/jxl',
-      _ => throw const MangaNativeException(MangaNativeStatus.unsupported),
-    };
+    return bridge.probeFile(destination);
   } on MangaNativeException catch (error) {
     if (error.status != MangaNativeStatus.unsupported) rethrow;
-    return 'application/octet-stream';
+    return null;
   }
 }
+
+String _pageMime(MangaNativeFormat? format) => switch (format) {
+  MangaNativeFormat.jpeg => 'image/jpeg',
+  MangaNativeFormat.png => 'image/png',
+  MangaNativeFormat.webp => 'image/webp',
+  MangaNativeFormat.jp2 => 'image/jp2',
+  MangaNativeFormat.avif => 'image/avif',
+  MangaNativeFormat.jxl => 'image/jxl',
+  _ => 'application/octet-stream',
+};
 
 /// M2 上传纹理前的只读页面解码服务，输出由 Dart 持有的 RGBA8888 瓦片。
 final class MangaNativeImageService {
@@ -265,16 +304,49 @@ final class MangaNativeImageService {
 
   final File Function(MangaRequest request, PageLease page) _resolvePage;
 
+  /// 本机封面与阅读器共用队列和取消协议。闭包只可捕获能送入工作 isolate 的值。
+  static Future<T> run<T>(MangaRequest request, FutureOr<T> Function(MangaNativeBridge) work, {bool giant = false}) =>
+      _Job().run(request, work, giant: giant);
+
+  static Future<MangaNativeImageInfo> probeFile(MangaRequest request, String path) =>
+      run(request, (bridge) => bridge.probeFile(path));
+
+  /// 目录图片不复制。记录探测时版本，在 worker 获得槽位后再核对，防止排队时换图绕过预算。
+  static Future<({MangaNativeImageInfo info, String revision})> probeLocalFile(MangaRequest request, String path) =>
+      run(request, (bridge) {
+        final revision = _revision(path);
+        final info = bridge.probeFile(path);
+        if (_revision(path) != revision) throw _notFound;
+        return (info: info, revision: revision);
+      });
+
+  static Future<MangaDecodedTile> decodeTileFile(
+    MangaRequest request,
+    String path,
+    MangaTileRequest tile, {
+    bool giant = false,
+    String? revision,
+  }) => run(request, (bridge) {
+    if (revision != null && _revision(path) != revision) throw _notFound;
+    final decoded = bridge.decodeTileFile(path, tile);
+    if (revision != null && _revision(path) != revision) throw _notFound;
+    return decoded;
+  }, giant: giant);
+
   Future<MangaNativeImageInfo> probe(MangaRequest request, PageLease page) =>
-      _read(request, page, (bridge, path) => bridge.probeFile(path));
+      _read(request, page, (path) => probeFile(request, path));
 
-  Future<MangaDecodedTile> decodeTile(MangaRequest request, PageLease page, MangaTileRequest tile) =>
-      _read(request, page, (bridge, path) => bridge.decodeTileFile(path, tile));
+  Future<MangaDecodedTile> decodeTile(
+    MangaRequest request,
+    PageLease page,
+    MangaTileRequest tile, {
+    bool giant = false,
+  }) => _read(request, page, (path) => decodeTileFile(request, path, tile, giant: giant));
 
-  Future<T> _read<T>(MangaRequest request, PageLease page, T Function(MangaNativeBridge, String) read) async {
+  Future<T> _read<T>(MangaRequest request, PageLease page, Future<T> Function(String) read) async {
     if (page.generation != request.authorizationGeneration) throw _notFound;
     final path = _resolvePage(request, page).path;
-    final value = await _Job().run(request, (bridge) => read(bridge, path));
+    final value = await read(path);
     if (_resolvePage(request, page).path != path) throw _notFound;
     return value;
   }
