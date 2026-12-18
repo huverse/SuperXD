@@ -12,6 +12,35 @@ final NativeFinalizer _hostSlotFinalizer = NativeFinalizer(
 final NativeFinalizer _hostWorkerFinalizer = NativeFinalizer(
   jsDisposeHostWorkerFinalizerPtr(),
 );
+final NativeFinalizer _waitFinalizer = NativeFinalizer(
+  jsEndPriorityWaitFinalizerPtr(),
+);
+
+// [人工决策-2026-12-18 17:20:23] 2A+C 漫画与教务共用进程单槽，教务等候时优先中断漫画计算。
+enum HostPriority {
+  manga(0),
+  edu(1);
+
+  const HostPriority(this.value);
+  final int value;
+}
+
+/// Released in a finally block, or by the VM if the waiting isolate is killed.
+final class HostPriorityWait implements Finalizable {
+  HostPriorityWait._(this._priority) {
+    final token = jsBeginPriorityWait(_priority.value);
+    if (token != nullptr) _waitFinalizer.attach(this, token, detach: this);
+  }
+  final HostPriority _priority;
+  bool _ended = false;
+
+  void end() {
+    if (_ended) return;
+    _ended = true;
+    _waitFinalizer.detach(this);
+    jsEndPriorityWait(_priority.value);
+  }
+}
 
 final class HostWorkerToken implements Finalizable {
   HostWorkerToken._(this._ptr, this.id) {
@@ -38,6 +67,10 @@ final class HostExecutionLease implements Finalizable {
   final int id;
   bool _released = false;
 
+  void interrupt() {
+    jsInterruptHostSlot(id);
+  }
+
   void armWorker(int workerId) {
     if (_released || workerId <= 0) return;
     jsArmHostSlotWorker(id, workerId);
@@ -60,10 +93,15 @@ final class HostExecutionLease implements Finalizable {
 /// Quickjs engine for flutter.
 class FlutterQjs {
   static int get abandonedHostExecutions => jsAbandonedHostExecution();
-  static HostExecutionLease? acquireHostLease() {
+  static HostPriorityWait beginPriorityWait(HostPriority priority) =>
+      HostPriorityWait._(priority);
+
+  static HostExecutionLease? acquireHostLease({
+    HostPriority priority = HostPriority.edu,
+  }) {
     final out = calloc<Int64>();
     try {
-      final ptr = jsAcquireHostSlot(out);
+      final ptr = jsAcquireHostSlotWithPriority(priority.value, out);
       return ptr == nullptr ? null : HostExecutionLease._(ptr, out.value);
     } finally {
       calloc.free(out);
@@ -120,10 +158,13 @@ class FlutterQjs {
   final int maxJobsPerBatch;
   final Duration executionBudget;
   final Duration callBudget;
+  /// Pass the supervisor lease id to workers. Standalone engines have no slot.
+  final int? hostSlotId;
   int _generation = 0;
   bool _batchScheduled = false;
 
   FlutterQjs({
+    this.hostSlotId,
     this.moduleHandler,
     this.stackSize,
     this.timeout,
@@ -216,6 +257,7 @@ class FlutterQjs {
       },
       timeout ?? 0,
       port,
+      hostSlotId ?? 0,
     );
     final stackSize = this.stackSize ?? 0;
     if (stackSize > 0) jsSetMaxStackSize(rt, stackSize);
