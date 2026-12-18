@@ -33,6 +33,7 @@ const EXTENSIONS: Record<string, string> = {
   'audio/wav': 'wav',
   'application/pdf': 'pdf',
   'application/zip': 'zip',
+  'application/x-tachibk': 'tachibk',
 };
 
 const EXTERNAL_MIMES = new Set<string>([
@@ -41,6 +42,7 @@ const EXTERNAL_MIMES = new Set<string>([
   'image/webp',
   'application/pdf',
   'application/zip',
+  'application/x-tachibk',
 ]);
 
 const UUID_REGEX = /^[a-f0-9-]{36}$/;
