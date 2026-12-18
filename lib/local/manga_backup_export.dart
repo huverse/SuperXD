@@ -36,11 +36,13 @@ Future<Backup> exportMetadata(DatabaseExecutor db, MangaExportOptions options) a
 
   final rows = await db.rawQuery(
     '''
-    SELECT used.source_id, s.name, s.language FROM (
+    SELECT used.source_id, CASE WHEN r.source_id IS NULL THEN s.name ELSE '' END AS name,
+           s.language FROM (
       SELECT DISTINCT source_id FROM manga
       ${options.includeNonFavorites ? '' : 'WHERE favorite=1'}
       ORDER BY source_id LIMIT ?
     ) used LEFT JOIN source s ON s.id=used.source_id
+    LEFT JOIN remote_source r ON r.source_id=used.source_id
     ''',
     [_limits.maxDistinctIds + 1],
   );

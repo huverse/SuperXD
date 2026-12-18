@@ -249,6 +249,7 @@ final class MangaRecord {
     required this.id,
     required this.data,
     this.sourceName = '本地',
+    this.remoteInstanceId,
     this.coverPath,
     this.customCover = false,
     this.recentChapterId,
@@ -262,6 +263,9 @@ final class MangaRecord {
   /// 只含漫画自身字段与排除列表。章节和历史另行分页查询。
   final BackupManga data;
   final String sourceName;
+
+  /// 本机同步后才有实例。空串表示图源已移除、仍有离线章，null 表示本地书或未绑定的备份。
+  final String? remoteInstanceId;
   final String? coverPath;
   final bool customCover;
 

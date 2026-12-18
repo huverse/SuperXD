@@ -16,7 +16,7 @@ const phase: string = 'suite';
 const SANDBOX = 'com.superxd.superxd.sandbox';
 const vaults: string[] = [
   'superxd_credentials', 'superxd_social', 'superxd_account', 'superxd_chaoxing',
-  'superxd_pdd', 'superxd_zhuli', 'superxd_pangguai', 'superxd_panache'
+  'superxd_pdd', 'superxd_zhuli', 'superxd_pangguai', 'superxd_panache', 'superxd_manga_remote'
 ];
 
 function checkSandbox(): void {

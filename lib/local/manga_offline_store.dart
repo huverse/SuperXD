@@ -1,0 +1,562 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:archive/archive_io.dart' show ArchiveFile, ZipFileEncoder;
+import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as p;
+import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_reader_geometry.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/local/manga_local_cover.dart';
+import 'package:superxd/local/manga_local_files.dart';
+import 'package:superxd/local/manga_local_source.dart';
+import 'package:superxd/local/manga_native_adapter.dart';
+import 'package:superxd_manga_native/superxd_manga_native.dart';
+import 'package:synchronized/synchronized.dart';
+import 'package:uuid/uuid.dart';
+
+const _pageLimit = 32 << 20;
+const _nativeCbzBytes = 64 << 20;
+const _maxCacheEntries = 4096;
+const _corrupt = FormatException('漫画页不完整或内容损坏');
+const _cancelled = MangaNativeException(MangaNativeStatus.cancelled);
+const _metadataName = 'ComicInfo.xml';
+final _partName = RegExp(r'^(\d{4}\.(?:jpg|png|webp|jp2|avif|jxl))\.([0-9a-f]{64})\.([0-9a-f]{64})\.part$');
+final _cacheName = RegExp(r'^[0-9a-f]{64}$');
+String _hash(String text) => sha256.convert(utf8.encode(text)).toString();
+String _number(int index) => (index + 1).toString().padLeft(4, '0');
+
+typedef _Part = ({String name, String path, int size, String digest});
+typedef MangaCachedPageLease = ({File file, Future<void> Function() release});
+
+/// 工作区独占三个目录。队列串行修改同一章节，读图缓存与下载配额各自计量。
+/// 所有落盘身份均由本机主键或摘要派生，页名和 ComicInfo 不接收服务端文本。
+final class MangaOfflineStore {
+  MangaOfflineStore(Directory baseDirectory, {int cacheLimit = pageCacheLimit, int nativeCbzBytes = _nativeCbzBytes})
+    : _offline = Directory(p.join(baseDirectory.path, 'offline')),
+      _staging = Directory(p.join(baseDirectory.path, 'staging')),
+      _cache = Directory(p.join(baseDirectory.path, 'cache', 'pages')),
+      _nativeLimit = nativeCbzBytes.clamp(0, _nativeCbzBytes),
+      _cacheLimit = cacheLimit.clamp(0, pageCacheLimit);
+
+  static const pageCacheLimit = 256 << 20;
+  final Directory _offline;
+  final Directory _staging;
+  final Directory _cache;
+  final int _nativeLimit;
+  final int _cacheLimit;
+  final _packing = Lock();
+  final _cacheLock = Lock();
+  final _evicted = <File>[];
+  late final _lru = MangaByteLruCache<String, File>(maxBytes: _cacheLimit, onEvict: _evicted.add);
+  final _pins = <String, int>{};
+  final _parts = <int, List<_Part>>{};
+  final _revisions = <int, String>{};
+  final _staged = <int, int>{};
+  int _used = 0;
+  int _stagingBytes = 0;
+
+  int get usedBytes => _used;
+  int get stagingBytes => _stagingBytes;
+  int get cacheBytes => _lru.usedBytes;
+  int stagedBytes(int chapterId) => _staged[chapterId] ?? 0;
+
+  void _setStaged(int id, int bytes) {
+    _stagingBytes += bytes - (_staged.remove(id) ?? 0);
+    if (bytes > 0) _staged[id] = bytes;
+  }
+
+  Directory _stage(int id) => Directory(p.join(_staging.path, '$id'));
+  String _path(int id, bool cbz) => p.join(_offline.path, cbz ? '$id.cbz' : '$id');
+
+  /// 对账以库内已发布的章节为准。崩溃在改名后、落库前时回收无主成品。
+  Future<Set<int>> initialize({required Set<int> keepStaging, required Iterable<MangaOfflineChapter> published}) async {
+    await checkLocalDirectory(_offline.parent);
+    for (final directory in [_offline, _staging, _cache.parent, _cache]) {
+      if (await localType(directory.path) == FileSystemEntityType.notFound) {
+        await directory.create();
+      }
+      await checkLocalDirectory(directory);
+    }
+    final expected = {for (final item in published) _path(item.chapterId, item.asCbz): item};
+    _used = 0;
+    final valid = <int>{};
+    await for (final entry in _offline.list(followLinks: false)) {
+      final item = expected[entry.path];
+      if (item == null || !await hasPublished(item)) {
+        await entry.delete(recursive: true);
+      } else {
+        _used += item.bytes;
+        valid.add(item.chapterId);
+      }
+    }
+    _revisions.clear();
+    _parts.clear();
+    _staged.clear();
+    _stagingBytes = 0;
+    await for (final entry in _staging.list(followLinks: false)) {
+      final id = int.tryParse(p.basename(entry.path));
+      if (entry is! Directory || id == null || !keepStaging.contains(id) || entry.path != _stage(id).path) {
+        await entry.delete(recursive: true);
+        continue;
+      }
+      var bytes = 0;
+      await for (final page in entry.list(followLinks: false)) {
+        if (page is File && _partName.hasMatch(p.basename(page.path))) {
+          final size = await page.length();
+          if (size > 0 && size <= _pageLimit && bytes + size <= mangaLocalImportLimit) {
+            bytes += size;
+            continue;
+          }
+        }
+        await page.delete(recursive: true);
+      }
+      _setStaged(id, bytes);
+    }
+    await _loadCache();
+    return valid;
+  }
+
+  Future<bool> hasPublished(MangaOfflineChapter offline) async {
+    await checkLocalDirectory(_offline);
+    final path = _path(offline.chapterId, offline.asCbz);
+    if (offline.asCbz) {
+      return await localType(path) == FileSystemEntityType.file && await File(path).length() == offline.bytes;
+    }
+    if (await localType(path) != FileSystemEntityType.directory) return false;
+    var bytes = 0;
+    var pages = 0;
+    await for (final item in Directory(path).list(followLinks: false)) {
+      if (item is! File || !isLocalImage(item.path) || ++pages > offline.pageCount) {
+        return false;
+      }
+      bytes += await item.length();
+    }
+    return bytes == offline.bytes && pages == offline.pageCount;
+  }
+
+  Future<void> deletePublished(MangaOfflineChapter offline) async {
+    await checkLocalDirectory(_offline);
+    final path = _path(offline.chapterId, offline.asCbz);
+    if (await localType(path) == FileSystemEntityType.notFound) return;
+    await _delete(path);
+    _used = (_used - offline.bytes).clamp(0, _used);
+  }
+
+  Future<void> clearStaging(int chapterId) async {
+    await checkLocalDirectory(_staging);
+    await _delete(_stage(chapterId).path);
+    _setStaged(chapterId, 0);
+    releaseStaging(chapterId);
+  }
+
+  /// 暂停不长期持有整章目录。继续时使用磁盘上的摘要重新建表。
+  void releaseStaging(int chapterId) {
+    _parts.remove(chapterId);
+    _revisions.remove(chapterId);
+  }
+
+  /// 页清单变化或任一页摘要不符时，只复用从首页起连续核验成功的部分。
+  Future<int> resumePages(int chapterId, String revision, {Future<void>? cancel}) async {
+    await checkLocalDirectory(_staging);
+    final stage = _stage(chapterId);
+    if (await localType(stage.path) == FileSystemEntityType.notFound) {
+      await stage.create();
+    }
+    await checkLocalDirectory(stage);
+    final digest = _hash(revision);
+    final parts = await _resume(stage.path, digest, cancel);
+    _revisions[chapterId] = digest;
+    _parts[chapterId] = parts;
+    _setStaged(chapterId, parts.fold(0, (sum, page) => sum + page.size));
+    return parts.length;
+  }
+
+  Future<void> stagePage(int chapterId, int index, Uint8List bytes, {Future<void>? cancel}) async {
+    final parts = _parts[chapterId];
+    if (parts == null || index != parts.length) throw StateError('暂存页序不连续');
+    final size = stagedBytes(chapterId) + bytes.length;
+    if (index >= mangaLocalEntries - 1 || size > mangaLocalImportLimit) {
+      throw const MangaNativeException(MangaNativeStatus.limitExceeded);
+    }
+    await checkLocalDirectory(_staging);
+    final stage = _stage(chapterId);
+    await checkLocalDirectory(stage);
+    final temp = await _temporaryPage(stage, bytes);
+    try {
+      final image = await _verify(temp.path, cancel);
+      final name = '${_number(index)}.${image.extension}';
+      final path = p.join(stage.path, '$name.${_revisions[chapterId]}.${image.digest}.part');
+      await temp.rename(path);
+      parts.add((name: name, path: path, size: bytes.length, digest: image.digest));
+      _setStaged(chapterId, size);
+    } finally {
+      await _delete(temp.path);
+    }
+  }
+
+  /// 临时成品与最终章节同盘。队列用 keepStaging 在数据库确认后才清理已核验的 .part，
+  /// 以便改名成功、落库前的暂停或进程退出仍能从完整的暂存页恢复。
+  Future<MangaOfflineChapter> publish({
+    required int chapterId,
+    required int mangaId,
+    required int pageCount,
+    required bool asCbz,
+    String revision = '',
+    bool keepStaging = false,
+    Future<void>? cancel,
+  }) => _packing.synchronized(() async {
+    final parts = _parts[chapterId];
+    if (pageCount <= 0 || parts == null || parts.length != pageCount) {
+      throw _corrupt;
+    }
+    await checkLocalDirectory(_offline);
+    await checkLocalDirectory(_staging);
+    await checkLocalDirectory(_stage(chapterId));
+    final path = _path(chapterId, asCbz);
+    if (await localType(path) != FileSystemEntityType.notFound) {
+      throw StateError('此章节已离线');
+    }
+    final temp = '$path.tmp';
+    final request = mangaLocalRequest(MangaPurpose.download, cancel: cancel, timeout: const Duration(minutes: 5));
+    await _delete(temp);
+    var renamed = false;
+    try {
+      final native = stagedBytes(chapterId) <= _nativeLimit;
+      await _pack(request, temp, parts, asCbz, native);
+      final int size;
+      if (asCbz) {
+        final file = File(temp);
+        size = await checkLocalFile(file, mangaLocalImportLimit);
+        final entries = await _list(file, request);
+        if (entries.items.length != pageCount + 1 ||
+            entries.items.last.displayName != _metadataName ||
+            entries.items.last.size != _metadata(pageCount).length) {
+          throw _corrupt;
+        }
+        for (final (index, page) in parts.indexed) {
+          final item = entries.items[index];
+          if (item.displayName != page.name || item.size != page.size) {
+            throw _corrupt;
+          }
+        }
+        await file.rename(path);
+      } else {
+        size = stagedBytes(chapterId);
+        await Directory(temp).rename(path);
+      }
+      renamed = true;
+      if (!keepStaging) await clearStaging(chapterId);
+      _used += size;
+      return MangaOfflineChapter(
+        chapterId: chapterId,
+        mangaId: mangaId,
+        pageCount: pageCount,
+        revision: revision,
+        bytes: size,
+        asCbz: asCbz,
+        publishedAt: DateTime.now().toUtc(),
+      );
+    } catch (_) {
+      await _delete(renamed ? path : temp);
+      rethrow;
+    }
+  });
+
+  Future<MangaBatch<MangaArchiveEntry>> _list(File file, MangaRequest request) =>
+      MangaNativeArchiveAdapter(resolveArchive: (_, _) => file, temporaryDirectory: _staging).list(request, 'chapter');
+
+  Future<List<MangaLocalPage>> readerPages(MangaOfflineChapter offline, {MangaRequest? request}) async {
+    await checkLocalDirectory(_offline);
+    final path = _path(offline.chapterId, offline.asCbz);
+    final pages = <MangaLocalPage>[];
+    if (offline.asCbz) {
+      final file = File(path);
+      if (await checkLocalFile(file, mangaLocalImportLimit) != offline.bytes) {
+        throw _corrupt;
+      }
+      final list = await _list(file, request ?? mangaLocalRequest(MangaPurpose.read));
+      final revision = offline.revision.isNotEmpty ? offline.revision : list.revision;
+      for (final item in list.items) {
+        if (item.displayName == _metadataName) continue;
+        pages.add(MangaLocalPage(file: file, name: item.displayName, revision: revision, entryId: item.entryId));
+      }
+    } else {
+      final dir = Directory(path);
+      await checkLocalDirectory(dir);
+      final revision = offline.revision.isNotEmpty
+          ? offline.revision
+          : _hash('${offline.chapterId}/${offline.publishedAt.microsecondsSinceEpoch}');
+      await for (final file in dir.list(followLinks: false)) {
+        if (file is! File || pages.length >= offline.pageCount) throw _corrupt;
+        pages.add(MangaLocalPage(file: file, name: p.basename(file.path), revision: revision));
+      }
+      pages.sort((a, b) => a.name.compareTo(b.name));
+    }
+    if (pages.isEmpty || pages.length != offline.pageCount) throw _corrupt;
+    for (final (index, page) in pages.indexed) {
+      if (!isLocalImage(page.name) || p.withoutExtension(page.name) != _number(index)) {
+        throw _corrupt;
+      }
+    }
+    return List.unmodifiable(pages);
+  }
+
+  Future<void> _loadCache() async {
+    _lru.clear();
+    _evicted.clear();
+    _pins.clear();
+    final items = <({File file, int size, DateTime time})>[];
+    await for (final entry in _cache.list(followLinks: false)) {
+      if (entry is File && _cacheName.hasMatch(p.basename(entry.path)) && items.length < _maxCacheEntries) {
+        final stat = await entry.stat();
+        if (stat.size > 0 && stat.size <= _pageLimit) {
+          items.add((file: entry, size: stat.size, time: stat.modified));
+          continue;
+        }
+      }
+      await entry.delete(recursive: true);
+    }
+    items.sort((a, b) => a.time.compareTo(b.time));
+    for (final item in items) {
+      if (!_lru.put(p.basename(item.file.path), item.file, item.size)) {
+        _evicted.add(item.file);
+      }
+    }
+    await _flushEvictions();
+  }
+
+  Future<void> _flushEvictions() async {
+    while (_evicted.isNotEmpty) {
+      await _delete(_evicted.last.path);
+      _evicted.removeLast();
+    }
+  }
+
+  MangaCachedPageLease _pin(String key, File file) {
+    _lru.pin(key);
+    _pins.update(key, (count) => count + 1, ifAbsent: () => 1);
+    var released = false;
+    return (
+      file: file,
+      release: () async {
+        if (released) return;
+        released = true;
+        _lru.unpin(key);
+        if (_pins.update(key, (count) => count - 1) == 0) _pins.remove(key);
+      },
+    );
+  }
+
+  Future<MangaCachedPageLease?> _hit(String key) async {
+    final file = _lru[key];
+    if (file == null) return null;
+    await checkLocalDirectory(_cache.parent);
+    await checkLocalDirectory(_cache);
+    if (await localType(file.path) == FileSystemEntityType.file) {
+      if (!_pins.containsKey(key)) await file.setLastModified(DateTime.now().toUtc());
+      return _pin(key, file);
+    }
+    _lru.remove(key);
+    await _flushEvictions();
+    return null;
+  }
+
+  /// 传输与探图不占缓存锁。隐身既不访问磁盘缓存也不更新 LRU，最后一块瓦片用完即删除副本。
+  Future<MangaCachedPageLease> acquirePage(
+    String key,
+    Future<Uint8List> Function() fetch, {
+    required bool incognito,
+    Future<void>? cancel,
+  }) async {
+    final id = _hash(key);
+    if (!incognito) {
+      final hit = await _cacheLock.synchronized(() => _hit(id));
+      if (hit != null) return hit;
+    }
+    final bytes = await fetch();
+    await checkLocalDirectory(_staging);
+    final temp = await _temporaryPage(_staging, bytes);
+    try {
+      await _verify(temp.path, cancel, download: false);
+      if (!incognito && bytes.length <= _cacheLimit) {
+        final cached = await _cacheLock.synchronized(() async {
+          final hit = await _hit(id);
+          if (hit != null) {
+            await _delete(temp.path);
+            return hit;
+          }
+          await checkLocalDirectory(_cache.parent);
+          await checkLocalDirectory(_cache);
+          if (_lru.length >= _maxCacheEntries) {
+            final oldest = _lru.keys.where((k) => !_pins.containsKey(k)).firstOrNull;
+            if (oldest == null) return null;
+            _lru.remove(oldest);
+          }
+          if (!_lru.reserve(id, bytes.length)) return null;
+          try {
+            await _flushEvictions();
+            final file = await temp.rename(p.join(_cache.path, id));
+            _lru.put(id, file, bytes.length);
+            return _pin(id, file);
+          } catch (_) {
+            _lru.remove(id);
+            rethrow;
+          }
+        });
+        if (cached != null) return cached;
+      }
+      return (file: temp, release: () => _delete(temp.path));
+    } catch (_) {
+      await _delete(temp.path);
+      rethrow;
+    }
+  }
+}
+
+Future<void> _delete(String path) async {
+  if (await localType(path) != FileSystemEntityType.notFound) {
+    await File(path).delete(recursive: true);
+  }
+}
+
+Future<File> _temporaryPage(Directory dir, Uint8List bytes) async {
+  if (bytes.isEmpty || bytes.length > _pageLimit) throw _corrupt;
+  final file = File(p.join(dir.path, '${const Uuid().v4()}.tmp'));
+  await file.create(exclusive: true);
+  try {
+    await file.writeAsBytes(bytes, flush: true);
+    if (await file.length() != bytes.length) throw _corrupt;
+    return file;
+  } catch (_) {
+    await _delete(file.path);
+    rethrow;
+  }
+}
+
+Future<({String extension, String digest})> _verify(String path, Future<void>? cancel, {bool download = true}) =>
+    MangaNativeImageService.run(
+      mangaLocalRequest(download ? MangaPurpose.download : MangaPurpose.read, cancel: cancel),
+      (bridge) async {
+        final file = File(path);
+        final size = await checkLocalFile(file, _pageLimit);
+        final image = bridge.probeFile(path);
+        final format = image.format;
+        // 原生探图可以仅读文件头。位置和尺寸正常也不能接收传输中截断的常见格式。
+        if (size < 12) throw _corrupt;
+        final input = await file.open();
+        final ByteData data;
+        try {
+          if (format != MangaNativeFormat.webp) await input.setPosition(size - 12);
+          final bytes = await input.read(12);
+          if (bytes.length != 12) throw _corrupt;
+          data = ByteData.sublistView(bytes);
+        } finally {
+          await input.close();
+        }
+        final complete = switch (format) {
+          MangaNativeFormat.png =>
+            data.getUint32(0) == 0 && data.getUint32(4) == 0x49454e44 && data.getUint32(8) == 0xae426082,
+          MangaNativeFormat.jpeg => data.getUint16(10) == 0xffd9,
+          MangaNativeFormat.webp => data.getUint32(4, Endian.little) + 8 == size,
+          _ => true,
+        };
+        if (!complete) throw _corrupt;
+        // JXL、AVIF、JPEG 2000 等截断时仍可能通过探图。只解码最后一个像素，
+        // 让解码器实际消费图像数据，内存上限与阅读器一致，巨图不展开整帧。
+        final giant = MangaReaderPageProbe(width: image.width, height: image.height).giant;
+        if (giant && image.mode == MangaNativeDecodeMode.boundedFull) {
+          throw const MangaNativeException(MangaNativeStatus.limitExceeded);
+        }
+        bridge.decodeTileFile(
+          path,
+          MangaTileRequest(
+            x: image.width - 1,
+            y: image.height - 1,
+            width: 1,
+            height: 1,
+            maxOutputBytes: 4,
+            maxWorkingBytes: giant ? 8 << 20 : 32 << 20,
+          ),
+        );
+        final digest = download ? (await sha256.bind(file.openRead()).first).toString() : '';
+        return (extension: mangaImageExtension(format), digest: digest);
+      },
+      giant: true,
+    );
+
+Future<List<_Part>> _resume(String path, String revision, Future<void>? cancel) => MangaNativeImageService.run(
+  mangaLocalRequest(MangaPurpose.download, cancel: cancel, timeout: const Duration(minutes: 5)),
+  (bridge) async {
+    final stage = Directory(path);
+    final files = <File>[];
+    await for (final file in stage.list(followLinks: false)) {
+      if (file is File && files.length < mangaLocalEntries && _partName.hasMatch(p.basename(file.path))) {
+        files.add(file);
+      } else {
+        await file.delete(recursive: true);
+      }
+    }
+    files.sort((a, b) => a.path.compareTo(b.path));
+    final parts = <_Part>[];
+    for (final file in files) {
+      if (bridge.isCancelled) throw _cancelled;
+      final match = _partName.firstMatch(p.basename(file.path))!;
+      final name = match[1]!;
+      final digest = match[3]!;
+      final size = await file.length();
+      if (match[2] == revision &&
+          name.startsWith('${_number(parts.length)}.') &&
+          size > 0 &&
+          size <= _pageLimit &&
+          (await sha256.bind(file.openRead()).first).toString() == digest) {
+        parts.add((name: name, path: file.path, size: size, digest: digest));
+      } else {
+        await file.delete();
+      }
+    }
+    return parts;
+  },
+);
+
+Uint8List _metadata(int pages) =>
+    utf8.encode('<?xml version="1.0" encoding="UTF-8"?><ComicInfo><PageCount>$pages</PageCount></ComicInfo>');
+
+/// 原生 writeCbz 的 FFI 桥在写入前复制所有条目。大章逐页流式写 ZIP Store，
+/// 避免同时持有两份整章，仍统一交给原生归档读取器复查页序、名称和长度。
+Future<void> _pack(MangaRequest request, String path, List<_Part> parts, bool cbz, bool native) =>
+    MangaNativeImageService.run(request, (bridge) async {
+      final entries = <MangaCbzEntry>[];
+      final stream = cbz && !native ? (ZipFileEncoder()..create(path, level: ZipFileEncoder.store)) : null;
+      if (!cbz) await Directory(path).create();
+      try {
+        for (final part in parts) {
+          if (bridge.isCancelled) throw _cancelled;
+          final source = File(part.path);
+          final bytes = await readLocalFile(source, _pageLimit);
+          if (bytes.length != part.size || sha256.convert(bytes).toString() != part.digest) {
+            throw _corrupt;
+          }
+          if (!cbz) {
+            await File(p.join(path, part.name)).writeAsBytes(bytes, flush: true);
+          } else if (stream != null) {
+            stream.addArchiveFile(ArchiveFile.bytes(part.name, bytes));
+          } else {
+            entries.add((name: part.name, data: bytes));
+          }
+        }
+        if (!cbz) return;
+        final info = _metadata(parts.length);
+        if (stream != null) {
+          stream.addArchiveFile(ArchiveFile.bytes(_metadataName, info));
+        } else {
+          entries.add((name: _metadataName, data: info));
+          bridge.writeCbz(path, entries);
+        }
+      } finally {
+        await stream?.close();
+      }
+    });
