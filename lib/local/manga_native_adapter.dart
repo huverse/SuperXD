@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
@@ -153,6 +154,24 @@ final class MangaNativeArchiveAdapter implements MangaArchivePort {
         campusLog('[MangaNative] action=cleanup errorType=${error.runtimeType}\n$stack');
       }
       rethrow;
+    }
+  }
+
+  /// 仅供本机导入器读取有界的 ComicInfo 和封面，租约和文件路径都不外传。
+  Future<Uint8List> readEntry(
+    MangaRequest request,
+    String archiveHandle,
+    String entryId, {
+    required int maxBytes,
+  }) async {
+    final lease = await open(request, archiveHandle, entryId, maxBytes: maxBytes);
+    try {
+      final bytes = await _resolvePage(request, lease).readAsBytes();
+      _resolvePage(request, lease);
+      if (request.remaining == Duration.zero) throw TimeoutException('漫画原生任务超时');
+      return bytes;
+    } finally {
+      await lease.close();
     }
   }
 
