@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -40,6 +41,43 @@ class CampusHttpTooLarge implements Exception {
   String toString() => 'CampusHttpTooLarge($limit)';
 }
 
+final class CampusHttpStreamHead {
+  CampusHttpStreamHead._(http.StreamedResponse response)
+      : statusCode = response.statusCode,
+        headers = UnmodifiableMapView(response.headers),
+        contentLength = response.contentLength;
+  final int statusCode;
+  final Map<String, String> headers;
+  final int? contentLength;
+}
+
+enum CampusHttpStreamDecision { accept, reject }
+
+final class CampusHttpStreamResult {
+  const CampusHttpStreamResult._(this.head, this.decision, this.receivedBytes);
+  final CampusHttpStreamHead head;
+  final CampusHttpStreamDecision decision;
+  final int receivedBytes;
+}
+
+// IOClient 收到 abortTrigger 后才开始监听会直接报取消，拿不到原始连接的订阅。
+// 验头期间被中止或主动拒收时，须先订阅并取消，再发 abortTrigger。所有出口等同一次清理。
+final class _StreamBody {
+  _StreamBody(this._stream);
+  final Stream<List<int>> _stream;
+  StreamIterator<List<int>>? _iterator;
+  StreamIterator<List<int>> start() => _iterator = StreamIterator(_stream);
+  late final Future<void> stopped = _stop();
+
+  Future<void> _stop() async {
+    if (_iterator case final reader?) {
+      await reader.cancel();
+    } else {
+      await _stream.listen(null).cancel();
+    }
+  }
+}
+
 // [人工决策-2026-11-10 13:08:45] 对外请求共用这一个有界内核（用户确认 W7 工作包方向）：超时、响应上限、取消与请求记录只在这里实现一遍，
 // 各模块的封装（教务、私信中转、视频解析、学习通、代签中转、快递）只管自己的请求头、会话、错误码映射与日志文案。没选「各封装各自补齐」：
 // 原来约十套手写封装超时、上限、请求记录各写一遍且不一致（私信与教务页面没有响应上限，有的超时后不中断连接），同一能力全项目只认一个实现。
@@ -49,7 +87,7 @@ class CampusHttpTooLarge implements Exception {
 //   给大文件上传这类整次耗时说不准的请求用，整次仍受 timeout 封顶。
 // - cancel 完成即中断底层连接，抛 http.RequestAbortedException（与超时分得开）。
 // - 响应体边读边数：声明的长度或读到的字节超过 limit 就停止读取、中断连接，抛 CampusHttpTooLarge。
-// - 底层传输不理会中断信号时（测试替身等）也按时返回：结果与中断信号竞速，输了的那一路被丢弃。
+// - 传输不理会中断信号时也按时返回。sendStream 收到响应头后会等待已开始的回调与清理结束，调用方可安全收回文件。
 // - 断网、TLS、http.ClientException、读响应体时的错误原样抛出（带原堆栈），由调用方映射。
 // - 每个请求按 campusRequestLog 记一条（开发者模式才记，只记路径）：读完的记状态与字节数，
 //   没读完的记 error=timeout、cancelled、too_large 或异常类型（收到响应头的照样带状态码）。
@@ -120,18 +158,123 @@ class CampusHttp {
     Future<void>? cancel,
     Uri? logUri,
     Future<List<int>> Function(Stream<List<int>> stream, int limit)? collect,
+  }) => _send(
+    method, uri, timeout: timeout, headers: headers, body: body, bodyBytes: bodyBytes, multipart: multipart, bodyStream: bodyStream,
+    idleTimeout: idleTimeout, followRedirects: followRedirects, cancel: cancel, logUri: logUri,
+    receive: (response, count, _, _, _) async {
+      if ((response.contentLength ?? 0) > limit) {
+        await response.stream.listen(null).cancel();
+        throw CampusHttpTooLarge(limit);
+      }
+      final bytes = await (collect ?? _collect)(response.stream.map((chunk) {
+        count(chunk.length);
+        return chunk;
+      }), limit);
+      return http.Response.bytes(
+        bytes,
+        response.statusCode,
+        request: response.request,
+        headers: response.headers,
+        isRedirect: response.isRedirect,
+        persistentConnection: response.persistentConnection,
+        reasonPhrase: response.reasonPhrase,
+      );
+    },
+  );
+
+  // 由调用方按状态、范围、强验证器和类型选择目标或拒收。拒收返回头部与零字节，不访问正文。
+  // 回调须等待写盘，文件由调用方在 finally 关闭。取消会立即中断传输，已进入的回调结束前不返回。
+  Future<CampusHttpStreamResult> sendStream(
+    String method,
+    Uri uri, {
+    required Duration timeout,
+    required int limit,
+    required FutureOr<CampusHttpStreamDecision> Function(CampusHttpStreamHead head) onHeaders,
+    required FutureOr<void> Function(List<int> chunk) onChunk,
+    Map<String, String> headers = const {},
+    String? body,
+    List<int>? bodyBytes,
+    Duration? idleTimeout,
+    bool followRedirects = false,
+    Future<void>? cancel,
+    Uri? logUri,
+  }) => _send(
+    method, uri, timeout: timeout, headers: headers, body: body, bodyBytes: bodyBytes,
+    idleTimeout: idleTimeout, followRedirects: followRedirects, cancel: cancel, logUri: logUri,
+    streaming: true,
+    receive: (response, count, trigger, checkTime, stream) async {
+      final head = CampusHttpStreamHead._(response);
+      try {
+        if (trigger.isCompleted) throw http.RequestAbortedException(uri);
+        final decision = await onHeaders(head);
+        checkTime();
+        if (decision == CampusHttpStreamDecision.reject || trigger.isCompleted) {
+          return CampusHttpStreamResult._(head, decision, 0);
+        }
+        if ((head.contentLength ?? 0) > limit) throw CampusHttpTooLarge(limit);
+        final it = stream!.start();
+        var received = 0;
+        while (!trigger.isCompleted && await it.moveNext()) {
+          if (trigger.isCompleted) break;
+          final chunk = it.current;
+          received += chunk.length;
+          count(chunk.length);
+          if (received > limit) throw CampusHttpTooLarge(limit);
+          if (!trigger.isCompleted) {
+            await onChunk(chunk);
+            checkTime();
+          }
+        }
+        checkTime();
+        return CampusHttpStreamResult._(head, decision, received);
+      } finally {
+        final cleanup = stream!.stopped;
+        if (!trigger.isCompleted) trigger.complete();
+        await cleanup;
+      }
+    },
+  );
+
+  Future<T> _send<T>(
+    String method,
+    Uri uri, {
+    required Duration timeout,
+    required Map<String, String> headers,
+    required bool followRedirects,
+    required Future<T> Function(http.StreamedResponse, void Function(int), Completer<void>, void Function(), _StreamBody?) receive,
+    bool streaming = false,
+    String? body,
+    List<int>? bodyBytes,
+    ({Map<String, String> fields, List<http.MultipartFile> files})? multipart,
+    ({Stream<List<int>> stream, int length})? bodyStream,
+    Duration? idleTimeout,
+    Future<void>? cancel,
+    Uri? logUri,
   }) async {
     final trigger = Completer<void>();
+    _StreamBody? stream;
     String? aborted;
     void abort(String reason) {
       if (trigger.isCompleted) return;
       aborted = reason;
+      // 唤醒挂起的 moveNext，异步清理错误在 receive 的 finally 等待并传递。
+      stream?.stopped.ignore();
       trigger.complete();
     }
 
     Timer? idle;
+    final watch = Stopwatch();
+    var lastActive = Duration.zero;
+    // 连续微任务和同步回调可能推迟计时器执行。不能把这种延时算成有效进展。
+    void checkTime() {
+      final now = watch.elapsed;
+      if (now >= timeout || (idleTimeout != null && now - lastActive >= idleTimeout)) abort(_timeout);
+    }
     void active() {
+      if (trigger.isCompleted) return;
+      if (streaming) checkTime();
       if (idleTimeout == null) return;
+      lastActive = watch.elapsed;
       idle?.cancel();
       idle = Timer(idleTimeout, () => abort(_timeout));
     }
@@ -154,25 +297,45 @@ class CampusHttp {
       request = plain;
     }
     request.followRedirects = followRedirects;
+    watch.start();
     final timer = Timer(timeout, () => abort(_timeout));
     active();
     if (cancel != null) unawaited(cancel.then((_) => abort(_cancelled), onError: (Object _) => abort(_cancelled)));
-    final watch = Stopwatch()..start();
     final before = _trace?.of(uri.host);
     int? status;
+    var bytes = 0;
+    Future<T> exchange() async {
+      final response = await _client.send(request);
+      if (trigger.isCompleted) {
+        await response.stream.listen(null).cancel();
+        throw http.RequestAbortedException(uri);
+      }
+      status = response.statusCode;
+      if (streaming) stream = _StreamBody(response.stream);
+      active();
+      return receive(response, (length) {
+        bytes += length;
+        active();
+      }, trigger, checkTime, stream);
+    }
+
     try {
-      final response = await Future.any([
-        _exchange(request, limit, collect, (code) {
-          status = code;
-          active();
-        }, active),
-        trigger.future.then<http.Response>((_) => throw http.RequestAbortedException(uri)),
+      final pending = exchange();
+      final response = await Future.any<T>([
+        pending,
+        trigger.future.then<T>((_) {
+          // 收到流式响应头之后，所有出口都要等同一条消费链。头部没到时仍可中止失联请求。
+          if (streaming && status != null) return pending;
+          throw http.RequestAbortedException(uri);
+        }),
       ]);
-      campusRequestLog(module, method, logUri ?? uri, status: response.statusCode, elapsed: watch.elapsed, bytes: response.bodyBytes.length);
+      if (streaming && aborted != null) throw http.RequestAbortedException(uri);
+      campusRequestLog(module, method, logUri ?? uri, status: status, elapsed: watch.elapsed, bytes: bytes);
       return response;
     } catch (error, stack) {
       final reason = aborted;
-      campusRequestLog(module, method, logUri ?? uri, status: status, elapsed: watch.elapsed, error: reason ?? (error is CampusHttpTooLarge ? 'too_large' : '${error.runtimeType}'));
+      campusRequestLog(module, method, logUri ?? uri, status: status, elapsed: watch.elapsed, bytes: streaming ? bytes : null,
+          error: reason ?? (error is CampusHttpTooLarge ? 'too_large' : '${error.runtimeType}'));
       // 在这里抛（不沿用计时器里的堆栈），堆栈才带得上调用方的那一串 await。
       if (reason == _timeout) {
         final trace = _trace;
@@ -187,34 +350,6 @@ class CampusHttp {
       // 不论成败都发一次中断：没读完的连接立即关掉，读完的什么也不发生。
       if (!trigger.isCompleted) trigger.complete();
     }
-  }
-
-  Future<http.Response> _exchange(
-    http.BaseRequest request,
-    int limit,
-    Future<List<int>> Function(Stream<List<int>>, int)? collect,
-    void Function(int) onStatus,
-    void Function() onChunk,
-  ) async {
-    final response = await _client.send(request);
-    onStatus(response.statusCode);
-    if ((response.contentLength ?? 0) > limit) {
-      await response.stream.listen(null).cancel();
-      throw CampusHttpTooLarge(limit);
-    }
-    final bytes = await (collect ?? _collect)(response.stream.map((chunk) {
-      onChunk();
-      return chunk;
-    }), limit);
-    return http.Response.bytes(
-      bytes,
-      response.statusCode,
-      request: response.request,
-      headers: response.headers,
-      isRedirect: response.isRedirect,
-      persistentConnection: response.persistentConnection,
-      reasonPhrase: response.reasonPhrase,
-    );
   }
 
   static Future<List<int>> _collect(Stream<List<int>> stream, int limit) async {

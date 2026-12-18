@@ -78,8 +78,23 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler(ProcessExitReasons(applicationContext))
         // 同 iOS 的系统界面通道 superxd/native_ui：安卓上承载省电模式同步与熄屏/后台恢复时的 Surface 唤醒信号。
         val nativeUi = MethodChannel(messenger, "superxd/native_ui")
-        powerSave = PowerSaveChannel(this, nativeUi).also { nativeUi.setMethodCallHandler(it) }
-        resumeSurfaceGuard = ResumeSurfaceGuard(this).also { it.attach(flutterEngine, nativeUi) }
+        val power = PowerSaveChannel(this, nativeUi)
+        powerSave = power
+        val guard = ResumeSurfaceGuard(this).also { it.attach(flutterEngine, nativeUi) }
+        resumeSurfaceGuard = guard
+        nativeUi.setMethodCallHandler { call, result ->
+            if (call.method == "setPrivacyMode") {
+                val enabled = (call.arguments as? Map<*, *>)?.get("enabled") as? Boolean
+                if (enabled == null) {
+                    result.error("INVALID_ARGUMENT", "enabled", null)
+                } else {
+                    guard.setPrivacyMode(enabled)
+                    result.success(null)
+                }
+            } else {
+                power.onMethodCall(call, result)
+            }
+        }
     }
 
     override fun onStart() {

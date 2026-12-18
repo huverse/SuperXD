@@ -4,6 +4,8 @@
 
 # 文件职责
 
+- display_orientation_device.dart 的 DeviceDisplayOrientation 串行应用方向与系统栏租约，鸿蒙复用主窗口策略。安卓隐身状态经 MainActivity.kt 交给 ResumeSurfaceGuard.kt 使尾帧失效并保护窗口。
+
 - 鸿蒙原生插件共用 NativeError.ets 提取数值错误码，hilog 不能输出异常对象、用户路径或外部传入的意图参数。
 
 - notification_reminders.dart：NotificationReminders 实现课前提醒端口 CourseReminderPort。鸿蒙代理提醒错误 1700002 单独转换成额度不足，已安排数量由原生回传。
@@ -36,7 +38,7 @@
 - background_sync.dart：WorkmanagerSyncScheduler 实现自动同步的后台任务端口 BackgroundSyncScheduler（人工决策见 domain/auto_sync.dart）：workmanager 插件，安卓是 WorkManager 周期任务、只在联网时跑（改间隔用 UPDATE，不重排时间），iOS 是后台刷新（标识 autoSyncTaskId 同时登记在 ios/Runner/Info.plist 与 AppDelegate.swift，时机由系统定），HarmonyOS 经 `superxd/background_sync` 接入 `SuperXdBackgroundSyncPlugin.ets` 与 `SuperXdSyncWorkAbility.ets`（`@kit.BackgroundTasksKit` `WorkSchedulerExtensionAbility`，持久化周期 ≥ 20 分钟；唤醒时若前台引擎存活则经 `runSync` 转交前台单库同步，并将 `onWorkStop` 经 `stopSync` + `runId` 透传至前台同步检查点与在途脚本取消；应用未运行时启动无界面 `FlutterEngine` 执行 `ohosAutoSyncEntrypoint` 并在结束后刷新桌面卡片与复核实况窗）；入口 dispatcher 由组合根传入。系统唤醒只有设备实测。
 - relay_note_feed.dart：RelayNoteFeed 实现开发者的话的拉取端口 DeveloperNoteFeed：GET 自建中转的 /v1/app/notes（请求免设备签名、不带任何标识），经共用请求内核 CampusHttp：单次 15 秒超时、响应上限 1MB、不重试；decodeSignedDeveloperNotes 只认 envelope 验签通过的载荷（明文 notes 留给旧客户端），载荷交给 domain 的 decodeDeveloperNotes 校验；唯一例外是中转还没放过信时的「空列表不带信封」按没有信处理（与扣下内容等效）。
 - edu_distribution_source.dart：来源表固定中转优先、GitHub Pages 其次，未配中转也用 Pages（huverse.github.io）。教务目录与插件按来源顺序经 CampusHttp 获取，目录 15 秒、eduCatalogEnvelopeLimit，包 1 分钟、目录声明大小且最大 1MiB。目录按 eduPlugin 域验签，包按声明的大小与哈希核对，下载可取消；多来源失败保留原字段错误，避免重复目录前缀。
-- signed_content.dart：更新清单、开发者的话、灰度配置与电影院片源规则包的签名校验（[人工决策] 在文件头）：信封 {signed: 载荷字节的 base64url, signatures: [{keyId, sig}]}，Ed25519，签名原文 = 内容类型的域前缀（SXD1-release、SXD1-notes、SXD1-rollout、SXD1-cinema、SXD1-eduplugin）+ 载荷字节；trustedSigningKeys 内置教务插件专用公钥及其它公钥及各自能签的内容（发版钥签清单，开发者的话钥签开发者的话、灰度配置与片源规则包，离线备用钥都能签），任一验过即可；openSignedEnvelope 是外部输入边界。签名与流水线核对在 tool/content_signing.dart（读这张表，私钥对不上就停）；换钥步骤见 CONTRIBUTING.md。签名挡不住冻结与回滚，不加过期时间。
+- signed_content.dart：更新清单、开发者的话、灰度配置、电影院片源规则包及教务与漫画插件的签名校验（[人工决策] 在文件头）：信封 {signed: 载荷字节的 base64url, signatures: [{keyId, sig}]}，Ed25519，签名原文 = 内容类型的域前缀（SXD1-release、SXD1-notes、SXD1-rollout、SXD1-cinema、SXD1-eduplugin、SXD1-mangaplugin）+ 载荷字节；trustedSigningKeys 内置教务插件专用公钥及其它公钥及各自能签的内容（发版钥签清单，开发者的话钥签开发者的话、灰度配置与片源规则包，离线备用钥都能签，漫画插件当前只认这把钥），任一验过即可；openSignedEnvelope 是外部输入边界。签名与流水线核对在 tool/content_signing.dart（读这张表，私钥对不上就停）；换钥步骤见 CONTRIBUTING.md。签名挡不住冻结与回滚，不加过期时间。
 - relay_app_health.dart：RelayAppHealthClient 实现健康回报与新版本反馈的端口 AppHealthClient（人工决策见 domain/app_health.dart）：POST /v1/app/health（另带启动档 launch 与慢帧档 frames，只有档位、没有的不带）与 /v1/app/feedback，免签名、不带任何标识，经 CampusHttp 发，单次 15 秒超时、回复上限 4KB、不重试；204 成功，429 是限流，其余 4xx 记成服务器拒收（健康回报不再重发）。
 - relay_rollout_feed.dart：RelayRolloutFeed 实现灰度配置的拉取端口 RolloutFeed（人工决策见 domain/rollout.dart）：先 GET 自建中转的第 2 版 /v1/app/flags（只有签名信封，开关带条件与参数），中转还没放第 2 版（信封为空）或旧中转回 404 时退回第 1 版 /v1/app/rollout（都免签名、不带任何标识）；第 2 版回复里不签名的 paused（健康回报自动暂停的分批更新）经 decodeRolloutPaused 带进配置，只少提示，经共用请求内核 CampusHttp：单次 15 秒超时、响应上限 64KB、不重试；decodeSignedRolloutConfig 只认 rollout 类信封验签通过的载荷（明文 flags 一律不用），中转还没放过配置时的「空列表不带信封」按空配置处理。11-20 起第 2 版带上次的版本号发条件请求（If-None-Match），304 给出没变，全量回复记下 ETag（人工决策见 domain/rollout.dart 的 RolloutSignals）。
 - relay_cinema_feed.dart：RelayCinemaFeed 取电影院的片源规则包（人工决策见 toolbox/cinema/cinema_service.dart 文件头）：GET 自建中转的 /v1/app/cinema（免签名、不带任何标识），经共用请求内核 CampusHttp（模块 cinema）：单次 15 秒超时、响应上限 512KB、不重试；只认 cinema 类信封验签通过的载荷，中转还没放规则包（信封为空）按拿不到处理；载荷的解析与校验在电影院自己那边。组合根经百宝箱运行时的 cinemaRules 交给电影院。
@@ -57,6 +59,8 @@
 - 权限只在用户操作时申请（打开提醒、点“开启通知”或“准时提醒”），启动时不弹权限。
 
 # 测试
+
+- display_orientation_test.dart 验证窗口租约仲裁、异常回滚与隐身计数。方向调用范围见 shell_layout_test.dart，安卓实际截屏需设备验证。
 
 - reminder_test.dart（课前提醒）、home_widget_test.dart（小组件）、app_update_test.dart（清单验签与解析、安装包文件与清理）、content_signing_test.dart（内置公钥表、信封与域前缀、私钥文件、发版清单工具的签名与核对、体积上限）、rollout_test.dart（灰度配置的验签与拉取、发版清单的放量表）、developer_notes_test.dart（开发者的话的验签与签名工具）、font_pack_test.dart（字体包下载：路径、进度、各种失败的说明、取消）、diagnostic_upload_test.dart（诊断包信封与上传：只有对应私钥解得开、请求形状、各种失败的说明、没有进展时中止）；测试用的签名钥在 content_signing_support.dart。
 - 原生侧（CourseWidgets.kt、CourseLive.kt、AppUpdateInstaller.kt）只有设备实测，单测里的替身证明不了原生比对写对了；ColorOS 流体云要在 OPPO 真机上看。

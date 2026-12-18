@@ -17,6 +17,7 @@ import 'package:superxd/local/network_mode_memory.dart';
 import 'package:superxd/application/auto_sync.dart';
 import 'package:superxd/device/sync_notifications.dart';
 import 'package:superxd/domain/auto_sync.dart';
+import 'package:superxd/domain/background_task.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
@@ -55,6 +56,70 @@ void main() {
     });
   });
 
+  group('多消费者共用一个周期任务', () {
+    const edu = BackgroundDemand(
+      consumer: BackgroundConsumerId.eduAutoSync, enabled: true,
+      interval: Duration(hours: 1), delay: Duration(minutes: 30), requiresNetwork: true,
+    );
+    const manga = BackgroundDemand(
+      consumer: BackgroundConsumerId.mangaMaintenance, enabled: true,
+      interval: Duration(hours: 2), delay: Duration(minutes: 10), requiresNetwork: false,
+    );
+
+    test('首次按最早到期，后续按最短周期，两者来自不同消费者', () {
+      for (final demands in [[edu, manga], [manga, edu]]) {
+        final plan = BackgroundSchedulePlan.merge(demands)!;
+        expect(plan.interval, edu.interval);
+        expect(plan.delay, manga.delay);
+        expect(plan.requiresNetwork, isFalse);
+      }
+      expect(BackgroundSchedulePlan.merge([edu])!.requiresNetwork, isTrue);
+      expect(BackgroundSchedulePlan.merge([]), isNull);
+    });
+
+    test('登出教务仍保留漫画唤醒，同时关闭才撤系统任务', () async {
+      final system = _SystemScheduler();
+      final scheduler = BackgroundTaskScheduler(system);
+      final autoSync = AutoSync(gateway: _UnusedGateway(), scheduler: scheduler);
+      addTearDown(autoSync.dispose);
+      await Future.wait([
+        scheduler.schedule(edu.interval, delay: edu.delay),
+        scheduler.update(manga),
+      ]);
+      expect(system.pending, edu.interval);
+      expect(system.delay, lessThanOrEqualTo(manga.delay));
+      expect(system.delay, greaterThan(const Duration(minutes: 9)));
+      await autoSync.accountChanged(signedIn: false);
+      expect(system.pending, manga.interval);
+      expect(system.cancels, 0);
+      await scheduler.remove(BackgroundConsumerId.mangaMaintenance);
+      expect(system.pending, isNull);
+      expect(system.cancels, 1);
+      await scheduler.update(edu);
+      await scheduler.update(manga);
+      await scheduler.remove(BackgroundConsumerId.mangaMaintenance);
+      expect(system.pending, edu.interval);
+      expect(system.cancels, 1);
+    });
+
+    test('前台接管后教务先跑，教务失败也能执行设备级任务，仅本机只跑教务', () async {
+      final app = await claimAccountStore();
+      addTearDown(app.disposeForTest);
+      final autoSync = _RecordingAutoSync()..failure = StateError('合成失败');
+      final runner = _MangaRunner((ownership, keepGoing) async {
+        expect(autoSync.started.isCompleted, isTrue);
+        expect(keepGoing(), isTrue);
+      });
+      app.registerRunner(runner);
+      app.attach(autoSync);
+      expect(await forwardAutoSync(DateTime.now().add(const Duration(seconds: 20))), isTrue);
+      expect(runner.runs, 1);
+      app.attach(autoSync, policy: NetworkPreference(memory: FileNetworkModeMemory.memory(mode: NetworkMode.local)));
+      expect(await forwardAutoSync(DateTime.now().add(const Duration(seconds: 20))), isTrue);
+      expect(runner.runs, 1);
+    });
+  });
+
   group('交给前台那份', () {
     test('前台没登记：交不出去，自己跑', () async {
       expect(await forwardAutoSync(DateTime.now().add(const Duration(minutes: 1))), isFalse);
@@ -62,7 +127,9 @@ void main() {
 
     test('前台登记了：先回一声收到，按后台任务的时限跑完再回一声，交出去了', () async {
       final autoSync = _RecordingAutoSync();
-      (await claimAccountStore()).attach(autoSync);
+      final foreground = await claimAccountStore();
+      addTearDown(foreground.disposeForTest);
+      foreground.attach(autoSync);
       final deadline = DateTime.now().add(const Duration(minutes: 1));
       var returned = false;
       final forwarded = forwardAutoSync(deadline).then((value) {
@@ -80,16 +147,66 @@ void main() {
 
     test('交过去的那轮按后台任务的时限停：到点 keepGoing 就是假', () async {
       final autoSync = _RecordingAutoSync()..gate.complete();
-      (await claimAccountStore()).attach(autoSync);
+      final foreground = await claimAccountStore();
+      addTearDown(foreground.disposeForTest);
+      foreground.attach(autoSync);
       final deadline = DateTime.now().add(const Duration(milliseconds: 200));
       expect(await forwardAutoSync(deadline).timeout(const Duration(seconds: 5)), isTrue);
       await Future<void>.delayed(const Duration(milliseconds: 250));
       expect(autoSync.keepGoing!(), isFalse);
     });
 
+    test('转交后的停止端口只取消本轮漫画，关库后才回复，晚到的停止不影响下一轮', () async {
+      final app = await claimAccountStore();
+      addTearDown(app.disposeForTest);
+      final sync = _RecordingAutoSync()..gate.complete();
+      app.attach(sync);
+      final releaseGate = Completer<void>();
+      final owner = _Handle(onRelease: () => releaseGate.future);
+      final started = Completer<void>();
+      final cancelled = Completer<void>();
+      final runner = _MangaRunner((ownership, keepGoing) async {
+        await ownership.openResource(() async => owner);
+        started.complete();
+        await cancelled.future;
+      }, onCancel: cancelled.complete);
+      app.registerRunner(runner);
+      final reply = ReceivePort();
+      addTearDown(reply.close);
+      final events = StreamIterator<Object?>(reply);
+      addTearDown(events.cancel);
+      final until = DateTime.now().add(const Duration(minutes: 1));
+      IsolateNameServer.lookupPortByName(_portName)!.send([reply.sendPort, until.millisecondsSinceEpoch]);
+      expect(await events.moveNext(), isTrue);
+      final stop = events.current as SendPort;
+      await started.future;
+      var replied = false;
+      final done = events.moveNext().then((value) => replied = value);
+      stop.send(true);
+      await cancelled.future;
+      await pumpEventQueue();
+      expect(replied, isFalse);
+      expect(owner.releases, 1);
+      expect(runner.cancels, 1);
+      releaseGate.complete();
+      expect(await done, isTrue);
+      expect(events.current, isTrue);
+      final next = _MangaRunner((ownership, keepGoing) async {
+        stop.send(true);
+        await pumpEventQueue();
+        expect(keepGoing(), isTrue);
+      });
+      app.registerRunner(next);
+      expect(await forwardAutoSync(until), isTrue);
+      expect(next.runs, 1);
+      expect(next.cancels, 0);
+    });
+
     test('前台那份出错也照常回声，后台任务不挂住', () async {
       final autoSync = _RecordingAutoSync()..failure = StateError('前台坏了');
-      (await claimAccountStore()).attach(autoSync);
+      final foreground = await claimAccountStore();
+      addTearDown(foreground.disposeForTest);
+      foreground.attach(autoSync);
       expect(await forwardAutoSync(DateTime.now().add(const Duration(minutes: 1))).timeout(const Duration(seconds: 5)), isTrue);
       expect(logs.any((log) => log.startsWith('[AutoSync] action=forwarded errorType=StateError')), isTrue);
     });
@@ -102,6 +219,7 @@ void main() {
       expect(IsolateNameServer.lookupPortByName(_portName), isNull);
 
       final foreground = await claimAccountStore();
+      addTearDown(foreground.disposeForTest);
       final mine = IsolateNameServer.lookupPortByName(_portName);
       expect(mine, isNotNull);
       IsolateNameServer.removePortNameMapping(_portName);
@@ -111,7 +229,7 @@ void main() {
 
     // 人工决策见 app_background_sync.dart 文件头 11-19 那条：前台一启动就登记，还没同意协议与政策、自动同步没接上时回「这次不跑」，后台那份也不自己开库。
     test('前台在、还没准备好：这一轮不跑，也不算交不出去（后台不开库）', () async {
-      await claimAccountStore();
+      addTearDown((await claimAccountStore()).disposeForTest);
       expect(await forwardAutoSync(DateTime.now().add(const Duration(minutes: 1))).timeout(const Duration(seconds: 5)), isTrue);
       expect(logs, contains('[AutoSync] action=background skipped=foreground_not_ready'));
     });
@@ -128,7 +246,7 @@ void main() {
       final claim = HeadlessClaim();
       final gateway = (await claim.open(open))! as _CountingGateway;
       expect(claim.released, isFalse);
-      await claimAccountStore().timeout(const Duration(seconds: 5));
+      addTearDown((await claimAccountStore().timeout(const Duration(seconds: 5))).disposeForTest);
       expect(gateway.closes, 1, reason: '前台返回之前后台那份已经关好库');
       expect(claim.released, isTrue, reason: '这一轮在下一检查点停下');
       expect(logs, containsAll(['[AutoSync] action=background handed_over=true', '[AutoSync] action=claim handed_over=true']));
@@ -136,9 +254,39 @@ void main() {
       expect(IsolateNameServer.lookupPortByName(_headlessName), isNull);
     });
 
+    test('有回应但关闭失败不能误报已交还，其它句柄继续收回', () async {
+      final claim = HeadlessClaim();
+      addTearDown(claim.close);
+      final first = _Handle();
+      final second = _Handle(onRelease: () async => throw StateError('合成失败'));
+      await claim.openResource(() async => first);
+      await claim.openResource(() async => second);
+      await expectLater(claimAccountStore(), throwsStateError);
+      expect([first.cancels, second.cancels, first.releases, second.releases], [1, 1, 1, 1]);
+      expect(IsolateNameServer.lookupPortByName(_portName), isNull);
+      expect(IsolateNameServer.lookupPortByName(_headlessName), isNotNull);
+    });
+
+    test('已收到索回但释放超时，不移除活跃登记、不再打开句柄', () async {
+      final claim = HeadlessClaim();
+      addTearDown(claim.close);
+      final gate = Completer<void>();
+      final owner = _Handle(onRelease: () => gate.future);
+      await claim.openResource(() async => owner);
+      final duplicate = HeadlessClaim();
+      addTearDown(duplicate.close);
+      expect(duplicate.released, isTrue);
+      await expectLater(claimAccountStore(releaseWait: const Duration(milliseconds: 80)), throwsA(isA<TimeoutException>()));
+      expect(IsolateNameServer.lookupPortByName(_headlessName), isNotNull);
+      expect(await claim.openResource(() => throw StateError('不应再打开')), isNull);
+      gate.complete();
+      await claim.release();
+      expect(owner.releases, 1);
+    });
+
     test('还没开库就被要回去：之后不再开库；开到一半的开完马上关', () async {
       final early = HeadlessClaim();
-      await claimAccountStore();
+      addTearDown((await claimAccountStore()).disposeForTest);
       var opened = 0;
       expect(await early.open(() async { opened++; return open(); }), isNull);
       expect(opened, 0);
@@ -152,7 +300,7 @@ void main() {
       final gateway = await open();
       opening.complete(gateway);
       expect(await result, isNull);
-      await claimed.timeout(const Duration(seconds: 5));
+      addTearDown((await claimed.timeout(const Duration(seconds: 5))).disposeForTest);
       expect(gateway.closes, greaterThan(0));
       midway.close();
     });
@@ -161,7 +309,9 @@ void main() {
       final stale = ReceivePort();
       addTearDown(stale.close);
       IsolateNameServer.registerPortWithName(stale.sendPort, _headlessName);
-      await claimAccountStore(releaseWait: const Duration(milliseconds: 50));
+      final foreground = await claimAccountStore(releaseWait: const Duration(milliseconds: 50));
+      addTearDown(foreground.disposeForTest);
+      expect(foreground.resourcesConfirmed, isFalse);
       expect(IsolateNameServer.lookupPortByName(_headlessName), isNull);
       expect(logs, contains('[AutoSync] action=claim handed_over=false'));
     });
@@ -374,6 +524,117 @@ void main() {
       await headlessAutoSync(DateTime.now().add(const Duration(minutes: 1)), support: support, openGateway: open);
       expect(logs, contains('[AutoSync] action=background skipped=no_session'));
       expect((client.logins, client.reads), (0, 0));
+    });
+
+    test('无教务登录时独立跑漫画，跳过教务时完全不开账号库，开库失败也不阻断漫画', () async {
+      final owner = _Handle();
+      final runner = _MangaRunner((ownership, keepGoing) async {
+        expect(keepGoing(), isTrue);
+        await ownership.openResource(() async => owner);
+      });
+      var educationOpens = 0;
+      Future<void> run({bool education = true, bool fail = false}) => headlessAutoSync(
+        DateTime.now().add(const Duration(minutes: 1)), support: support, runners: [runner], runEducation: education,
+        openGateway: () async {
+          educationOpens++;
+          if (fail) throw StateError('合成失败');
+          return open();
+        },
+      );
+      await run();
+      expect(runner.runs, 0);
+      agree();
+      await run();
+      expect(logs, contains('[AutoSync] action=background skipped=no_session'));
+      expect(owner.releases, 1);
+      expect(educationOpens, 1);
+      await run(education: false);
+      expect(educationOpens, 1);
+      await run(fail: true);
+      expect(educationOpens, 2);
+      expect(runner.runs, 3);
+      expect(owner.releases, 3);
+      expect(owner.cancels, 0);
+      expect(client.logins, 0);
+    });
+
+    test('预留 3 秒收尾，剩余不足最小执行单元或仅本机时不开漫画库', () async {
+      agree();
+      final runner = _MangaRunner((_, _) async => fail('不能执行'), minimumBudget: const Duration(seconds: 2));
+      Future<void> run(int seconds) => headlessAutoSync(
+        DateTime.now().add(Duration(seconds: seconds)), support: support, openGateway: open, runners: [runner],
+      );
+      await run(4);
+      expect(logs.any((log) => log.contains('skipped=budget')), isTrue);
+      await File(path.join(support.path, 'network_mode.json')).writeAsString('{"mode":"local"}');
+      await run(60);
+      expect(runner.runs, 0);
+    });
+
+    test('100 轮后台、前台索回与停止并发，只交还已关闭资源，旧轮无写入', () async {
+      agree();
+      var active = 0, peak = 0, staleWrites = 0;
+      for (var generation = 0; generation < 100; generation++) {
+        final claim = HeadlessClaim();
+        final started = Completer<void>();
+        final resume = Completer<void>();
+        final owner = _Handle(onRelease: () async {
+          await Future<void>.delayed(Duration.zero);
+          active--;
+        });
+        final runner = _MangaRunner((ownership, keepGoing) async {
+          await ownership.openResource(() async {
+            active++;
+            if (active > peak) peak = active;
+            return owner;
+          });
+          started.complete();
+          await resume.future;
+          if (keepGoing()) staleWrites++;
+        }, onCancel: resume.complete);
+        final pending = headlessAutoSync(
+          DateTime.now().add(const Duration(minutes: 1)), support: support, openGateway: open,
+          claim: claim, runners: [runner], runEducation: false,
+        );
+        await started.future.timeout(const Duration(seconds: 2));
+        final requested = claimAccountStore();
+        if (generation.isOdd) await Future<void>.delayed(Duration.zero);
+        final stopping = claim.release();
+        final foreground = await requested;
+        active++;
+        if (active > peak) peak = active;
+        expect(foreground.resourcesConfirmed, isTrue);
+        expect(owner.releases, 1);
+        expect(owner.cancels, 1);
+        expect(runner.cancels, 1);
+        await Future.wait([pending, stopping]);
+        active--;
+        foreground.disposeForTest();
+        claim.close();
+        expect(active, 0);
+      }
+      expect(peak, 1);
+      expect(staleWrites, 0);
+    });
+
+    test('不响应取消的任务到期后强制收回连接，晚到的回调失去写入资格', () async {
+      agree();
+      final owner = _Handle();
+      final late = Completer<void>();
+      final finished = Completer<bool>();
+      final runner = _MangaRunner((ownership, keepGoing) async {
+        await ownership.openResource(() async => owner);
+        await late.future;
+        finished.complete(keepGoing());
+      });
+      await headlessAutoSync(
+        DateTime.now().add(const Duration(milliseconds: 3500)), support: support,
+        openGateway: open, runEducation: false, runners: [runner],
+      ).timeout(const Duration(seconds: 6));
+      expect(owner.releases, 1);
+      expect(runner.cancels, 1);
+      late.complete();
+      expect(await finished.future, isFalse);
     });
 
     test('到期就用本机会话同步一轮并记下结果', () async {
@@ -667,5 +928,68 @@ class _CountingGateway extends AccountGateway {
   Future<void> close() {
     closes++;
     return super.close();
+  }
+}
+
+class _SystemScheduler implements BackgroundSyncScheduler {
+  Duration? pending;
+  Duration? delay;
+  int cancels = 0;
+
+  @override
+  Future<void> cancel() async {
+    cancels++;
+    pending = null;
+  }
+
+  @override
+  Future<void> schedule(Duration interval, {required Duration delay}) async {
+    pending = interval;
+    this.delay = delay;
+  }
+}
+
+class _Handle implements BackgroundResourceOwner {
+  _Handle({this.onRelease});
+  final Future<void> Function()? onRelease;
+  int cancels = 0;
+  int releases = 0;
+
+  @override
+  void cancel() => cancels++;
+
+  @override
+  Future<void> release() async {
+    releases++;
+    await onRelease?.call();
+  }
+}
+
+class _MangaRunner implements BackgroundTaskRunner {
+  _MangaRunner(this.run, {this.minimumBudget = Duration.zero, this.onCancel});
+  final Future<void> Function(BackgroundOwnershipCoordinator, bool Function()) run;
+  final void Function()? onCancel;
+  int runs = 0;
+  int cancels = 0;
+
+  @override
+  BackgroundConsumerId get consumer => BackgroundConsumerId.mangaMaintenance;
+  @override
+  final Duration minimumBudget;
+
+  @override
+  void cancel() {
+    cancels++;
+    onCancel?.call();
+  }
+
+  @override
+  Future<void> runIfDue({
+    required DateTime deadline,
+    required bool Function() keepGoing,
+    required BackgroundOwnershipCoordinator ownership,
+  }) {
+    runs++;
+    return run(ownership, keepGoing);
   }
 }

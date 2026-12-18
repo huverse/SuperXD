@@ -15,16 +15,22 @@ static std::atomic<int64_t> value_cells{0};
 
 struct RuntimeOpaque;
 
+static constexpr int32_t kMangaPriority = 0;
+static constexpr int32_t kEduPriority = 1;
+
 struct HostRegistry {
   std::mutex mutex;
   uint64_t next_id{1};
   std::unordered_set<uint64_t> live_workers;
   uint64_t current_slot_id{0};
+  int32_t priority{kEduPriority};
+  uint64_t edu_waiters{0};
+  bool slot_interrupted{false};
   bool supervisor_held{false};
   bool abandoned{false};
   bool job_running{false};
   uint64_t slot_worker_id{0};
-  std::mutex runtime_mutex;
+  // A slot comparison and the interrupt must be atomic with lease turnover.
   RuntimeOpaque *active_runtime{nullptr};
 };
 
@@ -101,12 +107,19 @@ extern "C"
     return reinterpret_cast<void *>(&jsDisposeHostWorker);
   }
   DLLEXPORT void *jsAcquireHostSlot(int64_t *outId) {
+    return jsAcquireHostSlotWithPriority(kEduPriority, outId);
+  }
+  DLLEXPORT void *jsAcquireHostSlotWithPriority(int32_t priority, int64_t *outId) {
+    if (priority != kMangaPriority && priority != kEduPriority) return nullptr;
     auto &r = host_registry();
     std::lock_guard<std::mutex> lock(r.mutex);
     prune_current_slot_locked(r);
     if (r.current_slot_id != 0) return nullptr;
+    if (priority == kMangaPriority && r.edu_waiters != 0) return nullptr;
     const uint64_t id = r.next_id++;
     r.current_slot_id = id;
+    r.priority = priority;
+    r.slot_interrupted = false;
     r.supervisor_held = true;
     r.abandoned = false;
     r.job_running = false;
@@ -190,12 +203,52 @@ extern "C"
       std::atomic<bool> interrupted;
       int64_t execution_budget;
       int64_t elapsed;
+      uint64_t slot_id;
   };
+
+  static void interrupt_slot_locked(HostRegistry &r) {
+    // Also cover preemption before the worker starts or between JS calls.
+    r.slot_interrupted = true;
+    if (r.active_runtime && r.active_runtime->slot_id == r.current_slot_id)
+      r.active_runtime->interrupted.store(true);
+  }
+
+  DLLEXPORT void jsInterruptHostSlot(int64_t slotId) {
+    if (slotId <= 0) return;
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    if (r.current_slot_id == static_cast<uint64_t>(slotId))
+      interrupt_slot_locked(r);
+  }
+
+  DLLEXPORT void *jsBeginPriorityWait(int32_t priority) {
+    if (priority != kEduPriority) return nullptr;
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    ++r.edu_waiters;
+    if (r.current_slot_id && r.priority == kMangaPriority)
+      interrupt_slot_locked(r);
+    // Stable opaque token for NativeFinalizer if the waiting isolate exits.
+    return &r.edu_waiters;
+  }
+
+  DLLEXPORT void jsEndPriorityWait(int32_t priority) {
+    if (priority != kEduPriority) return;
+    auto &r = host_registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    if (r.edu_waiters) --r.edu_waiters;
+  }
+
+  static void finish_priority_wait(void *) { jsEndPriorityWait(kEduPriority); }
+  DLLEXPORT void *jsEndPriorityWaitFinalizerPtr() {
+    return reinterpret_cast<void *>(&finish_priority_wait);
+  }
 
   DLLEXPORT void jsInterruptHostExecution() {
     auto &r = host_registry();
-    std::lock_guard<std::mutex> lock(r.runtime_mutex);
-    if (r.active_runtime != nullptr) {
+    std::lock_guard<std::mutex> lock(r.mutex);
+    // Legacy API for standalone engines only. Leases require their own id.
+    if (r.active_runtime && !r.active_runtime->slot_id) {
       r.active_runtime->interrupted.store(true);
     }
   }
@@ -278,8 +331,14 @@ extern "C"
 
   DLLEXPORT JSRuntime *jsNewRuntime(JSChannel channel, int64_t timeout)
   {
+    return jsNewRuntimeForSlot(channel, timeout, 0);
+  }
+
+  DLLEXPORT JSRuntime *jsNewRuntimeForSlot(JSChannel channel, int64_t timeout, int64_t slotId)
+  {
     JSRuntime *rt = JS_NewRuntime();
-    RuntimeOpaque *opaque = new RuntimeOpaque{channel, timeout, 0, 0, {false}, 0, 0};
+    RuntimeOpaque *opaque = new RuntimeOpaque{
+        channel, timeout, 0, 0, {false}, 0, 0, static_cast<uint64_t>(slotId)};
     JS_SetRuntimeOpaque(rt, opaque);
     JS_SetHostPromiseRejectionTracker(rt, js_promise_rejection_tracker, opaque);
     JS_SetModuleLoaderFunc(rt, nullptr, js_module_loader, opaque);
@@ -345,7 +404,7 @@ extern "C"
     RuntimeOpaque *opauqe = (RuntimeOpaque *)JS_GetRuntimeOpaque(rt);
     {
       auto &r = host_registry();
-      std::lock_guard<std::mutex> lock(r.runtime_mutex);
+      std::lock_guard<std::mutex> lock(r.mutex);
       if (r.active_runtime == opauqe) r.active_runtime = nullptr;
     }
     if (opauqe)
@@ -387,8 +446,13 @@ extern "C"
     if (opaque && opaque->depth++ == 0) {
       opaque->start = monotonic_us();
       auto &r = host_registry();
-      std::lock_guard<std::mutex> lock(r.runtime_mutex);
-      r.active_runtime = opaque;
+      std::lock_guard<std::mutex> lock(r.mutex);
+      if (r.current_slot_id == opaque->slot_id) {
+        r.active_runtime = opaque;
+        if (opaque->slot_id && r.slot_interrupted) opaque->interrupted.store(true);
+      } else if (opaque->slot_id) {
+        opaque->interrupted.store(true);
+      }
     }
   }
 
@@ -397,7 +461,7 @@ extern "C"
     if (opaque && --opaque->depth == 0) {
       opaque->elapsed += monotonic_us() - opaque->start;
       auto &r = host_registry();
-      std::lock_guard<std::mutex> lock(r.runtime_mutex);
+      std::lock_guard<std::mutex> lock(r.mutex);
       if (r.active_runtime == opaque) r.active_runtime = nullptr;
     }
   }

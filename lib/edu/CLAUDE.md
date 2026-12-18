@@ -7,7 +7,7 @@
 - script_adapter.dart：脚本实现 EduAdapter，会话快照、能力检查、错误映射、跨全来源 Cookie 与长 session 值的文案掩码及方法调用；跨主版本需重登时报 SESSION_EXPIRED（[人工决策] 在 requiresLogin 拦截处）。
 - script_data.dart：脚本协议结果逐类校验，只接收明确空结果与有效数据，学期 id 对应本机键，作息 dayPart 允许空串；成绩的 termId 用于归属核对，termName 用于展示。
 
-- script_runtime.dart：worker 复用但每方法新引擎、监督墙钟、协作取消收尾宽限与原生终结器守护的名额回收；HTTP 在持有适配的 isolate 执行，同步能力在 worker 执行。
+- script_runtime.dart：worker 复用但每方法新引擎、取槽时登记教务优先等待，取消只中断本次租约。监督墙钟、协作取消收尾宽限与原生终结器守护的名额回收；HTTP 在持有适配的 isolate 执行，同步能力在 worker 执行。
 - script_bootstrap.dart：脚本入口、能力检查与动态执行加固，宿主桥留在闭包内。
 
 - script_http.dart：脚本的受限 HTTP 出口（$school 去基础路径、按路径段匹配，[人工决策] 在 matchesEduPathPrefix）、请求预算、取消、跨方法的多路径共用滑动窗口配额（多项命中同时记账）与按来源的 Cookie（引号内逗号不切分）；请求记录由 CampusHttp 在持有适配的 isolate 发出。
@@ -67,6 +67,8 @@
 - 性能观察项：成绩响应分块累加，没有真机 profile 证据前不要改。
 
 # 测试
+
+- manga_qjs_arbiter_test.dart 验证并发漫画分步脚本让位教务与旧槽中断隔离。
 
 - edu_runner_test.dart：运行器复用 ScriptAdapter 的合成青果全能力、请求差异、输出契约与预算。
 

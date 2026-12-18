@@ -369,8 +369,8 @@ void main() {
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   // [人工决策] 见 android/app/src/main/AndroidManifest.xml 的 MainActivity：横屏下悬浮底栏盖住约三分之一内容，安卓手机锁竖屏，同 iOS 只竖屏；
-  // 例外只有电影院播放器的全屏转真横屏（同处 11-20 那条）：iOS 的 Info.plist 竖屏打头、另列两种横向，启动时由 main.dart 锁回竖屏。
-  test('安卓主界面与 iOS 平时都只竖屏，只有电影院全屏转横屏', () {
+  // [人工决策-2026-12-18 17:20:23] 5A 启动由 main.dart 锁竖屏，影院与漫画只通过设备方向租约申请例外。
+  test('安卓主界面与 iOS 默认竖屏，窗口方向只经启动和设备协调器切换', () {
     final ohos = jsonDecode(File('ohos/entry/src/main/module.json5').readAsStringSync()) as Map<String, dynamic>;
     final module = ohos['module'] as Map<String, dynamic>;
     final entry = (module['abilities'] as List).singleWhere((a) => a['name'] == 'EntryAbility');
@@ -390,7 +390,7 @@ void main() {
       for (final file in Directory('lib').listSync(recursive: true).whereType<File>().where((file) => file.path.endsWith('.dart')))
         if (file.readAsStringSync().contains('setPreferredOrientations')) file.path.replaceAll(r'\', '/'),
     ]..sort();
-    expect(orientationCallers, ['lib/main.dart', 'lib/toolbox/cinema/cinema_player_page.dart']);
+    expect(orientationCallers, ['lib/device/display_orientation_device.dart', 'lib/main.dart']);
   });
 
   // [人工决策] 见 lib/page/animated_branches.dart：iOS 上切分支直接到位，安卓照旧两页并排滑动。

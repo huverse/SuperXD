@@ -17,7 +17,7 @@ void main() {
   late TestSigning signing;
   setUpAll(() async => signing = await TestSigning.create());
 
-  test('内置的受信公钥：四把、编号不重复、都是 32 字节；两类内容各有线上钥，离线备用钥两类都能签', () {
+  test('内置的受信公钥：四把、编号不重复、都是 32 字节；漫画只认离线备用钥', () {
     expect(trustedSigningKeys, hasLength(4));
     expect({for (final key in trustedSigningKeys) key.keyId}, hasLength(4));
     expect({for (final key in trustedSigningKeys) key.publicKey}, hasLength(4));
@@ -31,6 +31,20 @@ void main() {
     expect(contentsOf('notes-'), {SignedContent.notes, SignedContent.rollout, SignedContent.cinema});
     expect(contentsOf('eduplugin-'), {SignedContent.eduPlugin});
     expect(contentsOf('offline-'), SignedContent.values.toSet());
+  });
+
+  test('同一离线钥签发的漫画插件与所有旧域双向隔离', () async {
+    const manga = SignedContent.mangaPlugin;
+    final payload = utf8.encode('{}');
+    final signed = await sealSignedEnvelope(payload, manga, [signing.offline]);
+    expect(utf8.decode(signedMessage(manga, payload)), 'SXD1-mangaplugin\n{}');
+    expect(await openSignedEnvelope(signed, manga, keys: signing.keys), payload);
+    final unverified = throwsA(isA<SignedEnvelopeException>().having((error) => error.reason, 'reason', 'unverified'));
+    for (final old in SignedContent.values.where((content) => content != manga)) {
+      final legacy = await sealSignedEnvelope(payload, old, [signing.offline]);
+      await expectLater(openSignedEnvelope(legacy, manga, keys: signing.keys), unverified);
+      await expectLater(openSignedEnvelope(signed, old, keys: signing.keys), unverified);
+    }
   });
 
   test('签名原文带域前缀：同一份载荷签成开发者的话，不能当更新清单用', () async {

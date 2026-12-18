@@ -44,6 +44,14 @@ enum NetworkService {
   appHealth,
   // 新版本的匿名意见反馈（用户点了提交才发）。
   appFeedback,
+  // [人工决策-2026-12-18 17:20:23] 3A 仅本机保留用户明确发起的公网 HTTPS 访问。
+  mangaBrowse, // 浏览、搜索和读图
+  mangaDownload, // 手动下载章节
+  mangaRemote, // 手动读取指定的自托管书库
+  mangaExtensions, // 自动刷新签名扩展仓库
+  mangaTracker, // 自动上报追踪
+  mangaAuto, // 自动更新、下载和后台预取
+  mangaSync, // WebDAV 同步
 }
 
 // 联网策略：这项服务现在能不能联网。
@@ -67,7 +75,10 @@ class OnlineNetworkPolicy implements NetworkPolicy {
 // 界面、提示、隐私政策与文档一起改，规则与修订号都不变；代码里的名字照旧（online 即联网、local 即仅本机），注释里旧的「本地化」就是仅本机。
 enum NetworkMode { online, local }
 
-const localModeDenied = {NetworkService.appAccount, NetworkService.social, NetworkService.challenge, NetworkService.unlock, NetworkService.festival, NetworkService.appHealth, NetworkService.eduPlugins};
+const localModeDenied = {
+  NetworkService.appAccount, NetworkService.social, NetworkService.challenge, NetworkService.unlock, NetworkService.festival, NetworkService.appHealth, NetworkService.eduPlugins,
+  NetworkService.mangaExtensions, NetworkService.mangaTracker, NetworkService.mangaAuto, NetworkService.mangaSync,
+};
 
 bool networkModeAllows(NetworkMode mode, NetworkService service) => mode == NetworkMode.online || !localModeDenied.contains(service);
 

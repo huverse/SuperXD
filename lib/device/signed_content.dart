@@ -21,7 +21,9 @@ enum SignedContent {
   notes('SXD1-notes\n'),
   rollout('SXD1-rollout\n'),
   cinema('SXD1-cinema\n'),
-  eduPlugin('SXD1-eduplugin\n');
+  eduPlugin('SXD1-eduplugin\n'),
+  // [人工决策-2026-12-18 17:20:23] 2C 漫画脚本独立签名域，专用钥签发前只认离线备用钥。
+  mangaPlugin('SXD1-mangaplugin\n');
 
   const SignedContent(this.domain);
   final String domain;
@@ -46,7 +48,9 @@ const trustedSigningKeys = [
   TrustedSigningKey('notes-2026-11', 'SKpm-cUy-FYmrldyyjRZE-mIdU6Jt4ODG6ULf1XZEwk', {SignedContent.notes, SignedContent.rollout, SignedContent.cinema}),
   // [人工决策-2026-12-03 20:46:23] 教务插件由独立钥匙或离线备用钥签名。
   TrustedSigningKey('eduplugin-2026-12', 'qR6Smg7_bq8cVuDt39L0izPDaWLI85SqozVkxP3tk0g', {SignedContent.eduPlugin}),
-  TrustedSigningKey('offline-2026-11', 'tab0o-Uwvm8JQs6WwxnuBKN3fVu4y2txxU-f9eKzs6o', {SignedContent.release, SignedContent.notes, SignedContent.rollout, SignedContent.cinema, SignedContent.eduPlugin}),
+  TrustedSigningKey('offline-2026-11', 'tab0o-Uwvm8JQs6WwxnuBKN3fVu4y2txxU-f9eKzs6o', {
+    SignedContent.release, SignedContent.notes, SignedContent.rollout, SignedContent.cinema, SignedContent.eduPlugin, SignedContent.mangaPlugin,
+  }),
 ];
 
 // 一个信封最多几个签名（换钥时新旧两把各签一份，留余量）；中转按同一上限校验（server/src/modules/app_release/app_release.dto.ts）。

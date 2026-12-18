@@ -9,6 +9,7 @@ import 'package:flutter/widgets.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
+import 'package:synchronized/synchronized.dart';
 import 'package:workmanager/workmanager.dart';
 
 import 'package:superxd/app_lifecycle.dart';
@@ -20,6 +21,8 @@ import 'package:superxd/application/campus_widgets.dart';
 import 'package:superxd/device/diagnostic_device.dart';
 import 'package:superxd/device/home_widget_publisher.dart';
 import 'package:superxd/device/sync_notifications.dart';
+import 'package:superxd/domain/auto_sync.dart';
+import 'package:superxd/domain/background_task.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
@@ -29,6 +32,7 @@ import 'package:superxd/local/account_store.dart';
 import 'package:superxd/local/credential_store.dart';
 import 'package:superxd/local/diagnostic_log.dart';
 import 'package:superxd/local/legal_notice_memory.dart';
+import 'package:superxd/local/network_mode_memory.dart';
 
 // 自动同步的组合根接线（人工决策见 domain/auto_sync.dart）。系统后台任务每次都另起一份 Flutter 引擎跑 autoSyncDispatcher
 // （HarmonyOS 由 SuperXdSyncWorkAbility 优先转交前台引擎，应用未运行时启动无界面引擎跑 ohosAutoSyncEntrypoint）：
@@ -40,6 +44,48 @@ import 'package:superxd/local/legal_notice_memory.dart';
 // 模拟器上复现为永久卡死——后台任务那份与前台各开一条连接连同一个库，sqflite 整个进程只有一条原生工作线程，一边拿着写锁等下一句、另一边在同一条线程上等锁，
 // 谁也走不了。做法：前台启动一开始、开账号库之前就登记（claimAccountStore），后台任务来了一律交给前台（前台还没准备好就这次不跑），前台在时后台那份不开库；
 // 后台那份自己跑着时用户打开了应用，前台先让它停下、关好账号库（在途的教务请求当场中断，HeadlessClaim）再开库。
+
+// [人工决策-2026-12-18 17:20:23] 7C 一个系统任务按各消费者最早到期时间和最小周期调度。
+// 原有 schedule 和 cancel 只更新教务需求。跨次更新以单调时钟扣掉经过的时间，不把另一方的到期时刻向后推。
+class BackgroundTaskScheduler implements BackgroundSyncScheduler {
+  BackgroundTaskScheduler(this._system);
+  final BackgroundSyncScheduler _system;
+  final _lock = Lock();
+  final _elapsed = Stopwatch()..start();
+  final _demands = <BackgroundConsumerId, ({BackgroundDemand demand, Duration due})>{};
+
+  @override
+  Future<void> schedule(Duration interval, {required Duration delay}) => update(BackgroundDemand(
+    consumer: BackgroundConsumerId.eduAutoSync, enabled: true, interval: interval, delay: delay, requiresNetwork: true,
+  ));
+
+  @override
+  Future<void> cancel() => remove(BackgroundConsumerId.eduAutoSync);
+
+  Future<void> remove(BackgroundConsumerId consumer) => _lock.synchronized(() async {
+    _demands.remove(consumer);
+    await _apply();
+  });
+
+  Future<void> update(BackgroundDemand demand) {
+    if (!demand.enabled) return remove(demand.consumer);
+    if (demand.interval <= Duration.zero) throw ArgumentError.value(demand.interval, 'interval');
+    final due = _elapsed.elapsed + demand.delay;
+    return _lock.synchronized(() async {
+      _demands[demand.consumer] = (demand: demand, due: due);
+      await _apply();
+    });
+  }
+
+  Future<void> _apply() {
+    final now = _elapsed.elapsed;
+    final plan = BackgroundSchedulePlan.merge(_demands.values.map((item) => BackgroundDemand(
+      consumer: item.demand.consumer, enabled: true, interval: item.demand.interval,
+      delay: item.due - now, requiresNetwork: item.demand.requiresNetwork,
+    )));
+    return plan == null ? _system.cancel() : _system.schedule(plan.interval, delay: plan.delay);
+  }
+}
 
 const _portName = 'superxd_auto_sync';
 // 后台那份自己跑一轮期间登记的端口：前台起来时经它要回账号库。
@@ -61,6 +107,7 @@ Future<void>? _headless;
 // 这份引擎自己开的账号库连接：叫停后等不到检查点就直接收回（人工决策见 local/account_store.dart 的 release）。
 Future<void> Function()? _release;
 void Function()? _cancelRequests;
+HeadlessClaim? _activeClaim;
 // 叫停后等这一轮自己停在检查点、关好账号库的时间；等不到（教务请求还在路上，最长 25 秒）就收回连接再交还引擎。
 const _stopGrace = Duration(seconds: 3);
 
@@ -68,9 +115,15 @@ Future<void> _executeBackgroundSync({DateTime? deadline, Future<void> Function(D
   campusLog = debugPrint;
   if (ohosRun == null) _stopped = false;
   final until = deadline ?? DateTime.now().add(_budget);
+  Future<void>? stopping;
+  final timer = ohosRun == null ? Timer(until.difference(DateTime.now()), () {
+    stopping = _stopRunningBackgroundTask('timeout');
+  }) : null;
   try {
-    if (ohosRun != null || !await forwardAutoSync(until)) {
-      await (_headless = (ohosRun ?? _runHeadless)(until));
+    var confirmed = true;
+    if (ohosRun == null && await forwardAutoSync(until, onUnconfirmed: () => confirmed = false)) return;
+    if (!_stopped) {
+      await (_headless = ohosRun != null ? ohosRun(until) : _runHeadless(until, confirmed: confirmed));
     }
   } catch (error, stack) {
     // 叫停后收回了连接，这一轮再碰库报的「已关闭」是正常停下，不进错误记录。
@@ -80,7 +133,9 @@ Future<void> _executeBackgroundSync({DateTime? deadline, Future<void> Function(D
       campusLog('[AutoSync] action=background errorType=${error.runtimeType}\n$stack');
     }
   } finally {
+    timer?.cancel();
     _headless = null;
+    await stopping;
   }
 }
 
@@ -90,12 +145,18 @@ Future<void> _stopRunningBackgroundTask(String reason) async {
   campusLog('[AutoSync] action=background stopped=$reason');
   final headless = _headless;
   if (headless == null) return;
-  if (_ohosRunning) {
+  final claim = _activeClaim;
+  if (_ohosRunning || claim != null) {
     // 开库途中收到 stop 时还没有 release。等到宽限期末再取句柄，不能把空操作当作关库成功。
     await stopHeadless(headless, () async {
+      if (_headless != headless) return;
       final release = _release;
-      if (release == null) return;
-      await release();
+      if (release == null && claim == null) return;
+      if (claim != null) {
+        await claim.release();
+      } else {
+        await release!();
+      }
       _ohosReleased = true;
     });
   } else {
@@ -181,7 +242,7 @@ Future<bool> stopHeadless(Future<void> headless, Future<void> Function() release
 
 // 交给前台那份跑，等它跑完；返回交没交出去。ackWait 只有测试改短。
 @visibleForTesting
-Future<bool> forwardAutoSync(DateTime deadline, {Duration ackWait = _ackWait}) async {
+Future<bool> forwardAutoSync(DateTime deadline, {Duration ackWait = _ackWait, VoidCallback? onUnconfirmed}) async {
   final app = IsolateNameServer.lookupPortByName(_portName);
   if (app == null) return false;
   final reply = ReceivePort();
@@ -189,16 +250,27 @@ Future<bool> forwardAutoSync(DateTime deadline, {Duration ackWait = _ackWait}) a
   try {
     app.send([reply.sendPort, deadline.millisecondsSinceEpoch]);
     if (!await replies.moveNext().timeout(ackWait, onTimeout: () => false)) {
-      // 登记还在、前台已经没了：撤掉过期的登记（只撤这一个，期间前台重新登记的不动），自己跑。
+      // 撤过期登记仅允许教务沿用现有流程，本轮无所有权证明，不运行漫画消费者。
+      onUnconfirmed?.call();
       if (IsolateNameServer.lookupPortByName(_portName) == app) IsolateNameServer.removePortNameMapping(_portName);
       return false;
     }
     // 前台在、还没准备好（没同意协议与政策、自动同步还没接上）：这一轮不跑，也不自己开账号库，前台准备好后按到期补跑。
-    if (replies.current != true) {
+    final ack = replies.current;
+    if (ack != true && ack is! SendPort) {
       campusLog('[AutoSync] action=background skipped=foreground_not_ready');
       return true;
     }
-    await replies.moveNext().timeout(deadline.difference(DateTime.now()), onTimeout: () => false);
+    // 原生停止也要传给代跑的前台。回复端口只属于本轮，不会误停下一轮。
+    if (ack is SendPort) {
+      _cancelRequests = () => ack.send(true);
+      if (_stopped) _cancelRequests!();
+    }
+    try {
+      await replies.moveNext().timeout(deadline.difference(DateTime.now()), onTimeout: () => false);
+    } finally {
+      _cancelRequests = null;
+    }
     campusLog('[AutoSync] action=background forwarded=true');
     return true;
   } finally {
@@ -214,7 +286,10 @@ Directory backgroundDeviceOnlyDirectory(Directory support) =>
 
 // 应用不在时自己跑一轮：路径与前台一致（iOS 的库在应用支持目录，iOS/鸿蒙日志与开发者设置在 device_only），没同意协议与政策时不联网；错误照样进本机错误记录。
 // 跑着跑着用户打开了应用（前台登记了端口）就在下一检查点让给前台，不让两份引擎同时动一个账号库、抢同一个教务会话。
-Future<void> _runHeadless(DateTime deadline) async {
+// 每个无界面引擎独立实例化消费者，不能引用前台 isolate 的资源。具体漫画维护任务接入前不注册工厂。
+const _headlessRunnerFactories = <BackgroundTaskRunner Function(Directory support)>[];
+
+Future<void> _runHeadless(DateTime deadline, {bool confirmed = true}) async {
   final support = await getApplicationSupportDirectory();
   if (campusIsIos) await databaseFactory.setDatabasesPath(path.join(support.path, 'databases'));
   final external = campusIsAndroid ? await getExternalStorageDirectory() : null;
@@ -228,7 +303,8 @@ Future<void> _runHeadless(DateTime deadline) async {
   final claim = HeadlessClaim();
   try {
     // 记住了账号的，会话过期时照常用存着的密码重新登录一次再重放（用户 11-09 允许后台自动重登，隐私政策第二节写明）。
-    await headlessAutoSync(deadline, support: support, claim: claim, openGateway: () async {
+    final runners = confirmed ? _headlessRunnerFactories.map((create) => create(support)) : const <BackgroundTaskRunner>[];
+    await headlessAutoSync(deadline, support: support, claim: claim, runners: runners, openGateway: () async {
       final store = await AccountStore.open();
       _release = store.release;
       try {
@@ -248,10 +324,16 @@ Future<void> _runHeadless(DateTime deadline) async {
   }
 }
 
-// 应用不在时那一轮里不碰平台的部分（拆出来让测试注入应用支持目录与账号门面）：没同意协议与政策不联网，只用本机会话恢复，
-// 恢复不了就算了；前台此刻已经在了就不开库（交给前台时它还没登记）；到时限、系统叫停、前台登记了端口或要回了账号库就在下一检查点停下；账号门面用完关掉。
+// 仅在确认前台不在、用户已同意后才接入本轮消费者。没有漫画任务时不额外读取设备偏好。
 @visibleForTesting
-Future<void> headlessAutoSync(DateTime deadline, {required Directory support, required Future<AccountGateway> Function() openGateway, HeadlessClaim? claim}) async {
+Future<void> headlessAutoSync(
+  DateTime deadline, {
+  required Directory support,
+  required Future<AccountGateway> Function() openGateway,
+  HeadlessClaim? claim,
+  Iterable<BackgroundTaskRunner> runners = const [],
+  bool runEducation = true,
+}) async {
   final legal = await LegalNoticeMemory.open(File(path.join(support.path, 'legal_notice.json')));
   if (legal.agreedRevision == null || _stopped || !deadline.isAfter(DateTime.now())) return;
   ensureCampusClock();
@@ -259,72 +341,230 @@ Future<void> headlessAutoSync(DateTime deadline, {required Directory support, re
     campusLog('[AutoSync] action=background skipped=foreground');
     return;
   }
-  final gateway = claim == null ? await openGateway() : await claim.open(openGateway);
-  if (gateway == null) {
+  final ownership = claim ?? HeadlessClaim();
+  if (ownership.released) {
+    if (claim == null) ownership.close();
     campusLog('[AutoSync] action=background skipped=handed_over');
     return;
   }
-  _cancelRequests = gateway.cancelActiveRequests;
+  _activeClaim = ownership;
+  _cancelRequests = ownership.stop;
+  final timer = Timer(deadline.difference(DateTime.now()), ownership.stop);
+  bool keepGoing() => !_stopped && !ownership.released && DateTime.now().isBefore(deadline) && IsolateNameServer.lookupPortByName(_portName) == null;
   try {
-    if (_stopped || (claim?.released ?? false) || !deadline.isAfter(DateTime.now())) return;
-    if (!(await gateway.restoreLocalSession()).ok) {
-      campusLog('[AutoSync] action=background skipped=no_session');
-      return;
-    }
-    // 后台这份引擎里也发同步结果通知（插件在后台引擎里同样注册），点开进同步记录。
-    await AutoSync(gateway: gateway, generation: () => gateway.generation, notices: SyncNotifications()).runIfDue(
-      keepGoing: () => !_stopped && !(claim?.released ?? false) && DateTime.now().isBefore(deadline) && IsolateNameServer.lookupPortByName(_portName) == null,
-    );
-    if (campusIsOhos && !_stopped && !(claim?.released ?? false)) {
+    if (runEducation && keepGoing()) {
       try {
-        await CampusWidgets(gateway: gateway, port: HomeWidgetPublisher()).refresh(signedIn: true);
+        final gateway = await ownership.open(openGateway);
+        if (gateway != null && keepGoing()) {
+          await ownership.track(() => _runEducation(gateway, keepGoing));
+        }
       } catch (error, stack) {
-        campusLog('[Widget] action=background_refresh errorType=${error.runtimeType}\n$stack');
+        campusLog('[AutoSync] action=education errorType=${error.runtimeType}\n$stack');
+      }
+    }
+    if (keepGoing() && runners.isNotEmpty) {
+      final network = await FileNetworkModeMemory.open(File(path.join(support.path, 'network_mode.json')));
+      if (networkModeAllows(network.mode, NetworkService.mangaAuto)) {
+        await ownership.runAdditional(runners, deadline, keepGoing);
       }
     }
   } finally {
-    _cancelRequests = null;
-    await gateway.close();
+    timer.cancel();
+    try {
+      await ownership._finish();
+    } finally {
+      _activeClaim = null;
+      _cancelRequests = null;
+      if (claim == null) ownership.close();
+    }
   }
 }
 
-// 后台那份自己跑一轮期间登记的端口（人工决策见文件头 11-19 那条）：前台起来时发来回话端口，这里马上关掉账号门面
-// （在途的教务请求当场中断、没提交的事务回滚）再回话；要回去以后不再开库，开到一半的开完马上关。同一时刻只有一份后台任务（WorkManager 的唯一任务）。
-@visibleForTesting
-class HeadlessClaim {
+Future<void> _runEducation(AccountGateway gateway, bool Function() keepGoing) async {
+  if (!(await gateway.restoreLocalSession()).ok) {
+    campusLog('[AutoSync] action=background skipped=no_session');
+    return;
+  }
+  if (!keepGoing()) return;
+  // 后台这份引擎里也发同步结果通知（插件在后台引擎里同样注册），点开进同步记录。
+  await AutoSync(gateway: gateway, generation: () => gateway.generation, notices: SyncNotifications()).runIfDue(keepGoing: keepGoing);
+  if (campusIsOhos && keepGoing()) {
+    try {
+      await CampusWidgets(gateway: gateway, port: HomeWidgetPublisher()).refresh(signedIn: true);
+    } catch (error, stack) {
+      campusLog('[Widget] action=background_refresh errorType=${error.runtimeType}\n$stack');
+    }
+  }
+}
+
+class _GatewayOwner implements BackgroundResourceOwner {
+  _GatewayOwner(this.gateway);
+  final AccountGateway gateway;
+
+  @override
+  void cancel() => gateway.cancelActiveRequests();
+
+  @override
+  Future<void> release() => gateway.close();
+}
+
+// 资源归本轮所有，不跨轮复用。开始打开前就登记，停止时先使代次失效，再按打开的逆序关闭。
+// 即使某个连接关闭失败，也要等其余的收回。始终用同一个 Future 回应并发的停止、前台索回和正常退出。
+class _ResourceScope implements BackgroundOwnershipCoordinator {
+  final _opening = <Completer<BackgroundResourceOwner?>>[];
+  final _opened = <BackgroundResourceOwner>[];
+  bool _stopped = false;
+  Future<void>? _releasing;
+  BackgroundTaskRunner? _running;
+  Completer<void>? _settled;
+  final _cancelled = Completer<void>();
+
+  @override
+  bool get released => _stopped;
+
+  @override
+  Future<T?> openResource<T extends BackgroundResourceOwner>(Future<T> Function() open) async {
+    if (released) return null;
+    final pending = Completer<BackgroundResourceOwner?>();
+    _opening.add(pending);
+    T? owner;
+    try {
+      owner = await open();
+      _opened.add(owner);
+      if (released) {
+        _cancel(owner.cancel);
+        return null;
+      }
+      return owner;
+    } finally {
+      pending.complete(owner);
+    }
+  }
+
+  // 在宽限期内优先让消费者自行收尾。旧代次再晚返回，也不能清空下一轮的请求句柄。
+  Future<void> track(Future<void> Function() run) async {
+    if (released) return;
+    final done = _settled = Completer<void>();
+    final work = Future.sync(run).whenComplete(() {
+      _running = null;
+      _settled = null;
+      done.complete();
+    });
+    await Future.any([work, _cancelled.future]);
+  }
+
+  Future<void> runAdditional(Iterable<BackgroundTaskRunner> runners, DateTime deadline, bool Function() keepGoing) async {
+    final until = deadline.subtract(_stopGrace);
+    for (final runner in runners) {
+      if (runner.consumer == BackgroundConsumerId.eduAutoSync) continue;
+      if (released || !keepGoing()) break;
+      final remaining = until.difference(DateTime.now());
+      if (remaining <= Duration.zero || remaining < runner.minimumBudget) {
+        campusLog('[AutoSync] action=background consumer=${runner.consumer.name} skipped=budget');
+        continue;
+      }
+      _running = runner;
+      final timeout = Timer(remaining, stop);
+      try {
+        await track(() => runner.runIfDue(
+          deadline: until, keepGoing: () => !released && keepGoing() && DateTime.now().isBefore(until), ownership: this,
+        ));
+      } catch (_) {
+        stop();
+        rethrow;
+      } finally {
+        timeout.cancel();
+      }
+    }
+  }
+
+  void _cancel(void Function() cancel) {
+    try {
+      cancel();
+    } catch (error, stack) {
+      campusLog('[AutoSync] action=cancel errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  void stop() {
+    if (_stopped) return;
+    _stopped = true;
+    if (_running case final runner?) _cancel(runner.cancel);
+    for (final owner in _opened) {
+      _cancel(owner.cancel);
+    }
+    _cancelled.complete();
+  }
+
+  @override
+  Future<void> release() {
+    stop();
+    return _finish();
+  }
+
+  // 正常完成时只封住后续认领并关库，不向已完成的任务发送取消。
+  Future<void> _finish() {
+    _stopped = true;
+    return _releasing ??= _drain();
+  }
+
+  Future<void> _drain() async {
+    var expired = false;
+    if (_settled case final settled?) {
+      await settled.future.timeout(_stopGrace, onTimeout: () => expired = true);
+    }
+    Object? failure;
+    StackTrace? trace;
+    for (final pending in _opening.reversed) {
+      try {
+        final owner = await pending.future;
+        if (expired && _running == null && owner is _GatewayOwner) {
+          await owner.gateway.store.release();
+        } else {
+          await owner?.release();
+        }
+      } catch (error, stack) {
+        failure ??= error;
+        trace ??= stack;
+        campusLog('[AutoSync] action=release errorType=${error.runtimeType}\n$stack');
+      }
+    }
+    _opened.clear();
+    _opening.clear();
+    if (failure != null) Error.throwWithStackTrace(failure, trace!);
+  }
+}
+
+// [人工决策-2026-12-18 17:20:23] 7C 同一个端口交还后台打开的账号库、漫画库和任务句柄。
+// 先通知前台已收到索回，完整释放后再确认。并发唤醒不能替换还在使用的登记。
+class HeadlessClaim extends _ResourceScope {
   HeadlessClaim() {
-    IsolateNameServer.removePortNameMapping(_headlessName);
-    IsolateNameServer.registerPortWithName(_port.sendPort, _headlessName);
+    if (!IsolateNameServer.registerPortWithName(_port.sendPort, _headlessName)) {
+      stop();
+      _port.close();
+      return;
+    }
     _port.listen((message) {
       if (message is SendPort) unawaited(_handOver(message));
     });
   }
 
   final _port = ReceivePort();
-  bool _released = false;
-  Future<AccountGateway?>? _opening;
 
-  // 前台要回了账号库：这一轮在下一检查点停下。
-  bool get released => _released;
-
-  Future<AccountGateway?> open(Future<AccountGateway> Function() opener) {
-    if (_released) return Future.value(null);
-    return _opening = opener().then((gateway) async {
-      if (!_released) return gateway;
-      await gateway.close();
-      return null;
-    });
+  Future<AccountGateway?> open(Future<AccountGateway> Function() opener) async {
+    final owner = await openResource(() async => _GatewayOwner(await opener()));
+    return owner?.gateway;
   }
 
   Future<void> _handOver(SendPort reply) async {
-    _released = true;
+    reply.send('closing');
     try {
-      await (await _opening)?.close();
-    } catch (error, stack) {
-      campusLog('[AutoSync] action=hand_over errorType=${error.runtimeType}\n$stack');
-    } finally {
+      await release();
       campusLog('[AutoSync] action=background handed_over=true');
       reply.send(true);
+    } catch (error, stack) {
+      campusLog('[AutoSync] action=hand_over errorType=${error.runtimeType}\n$stack');
+      reply.send(false);
     }
   }
 
@@ -340,7 +580,7 @@ Future<ForegroundSync> claimAccountStore({Duration releaseWait = _releaseWait}) 
   final foreground = ForegroundSync._();
   try {
     await Future.wait([
-      _claimByPort(releaseWait),
+      _claimByPort(releaseWait).then((confirmed) { foreground._resourcesConfirmed = confirmed; }),
       if (campusIsOhos) _claimByChannel(releaseWait),
     ]);
     return foreground;
@@ -360,16 +600,29 @@ Future<void> _claimByChannel(Duration releaseWait) async {
   }
 }
 
-Future<void> _claimByPort(Duration releaseWait) async {
+Future<bool> _claimByPort(Duration releaseWait) async {
   final headless = IsolateNameServer.lookupPortByName(_headlessName);
-  if (headless == null) return;
+  if (headless == null) return true;
   final reply = ReceivePort();
+  final replies = StreamIterator<Object?>(reply);
+  final elapsed = Stopwatch()..start();
   try {
     headless.send(reply.sendPort);
-    final handed = await reply.first.timeout(releaseWait, onTimeout: () => false);
+    if (!await replies.moveNext().timeout(releaseWait, onTimeout: () => false)) {
+      // 沿用教务旧版对无回应端口的处理。无法证明旧引擎已经退出，不能据此打开漫画资源。
+      if (IsolateNameServer.lookupPortByName(_headlessName) == headless) IsolateNameServer.removePortNameMapping(_headlessName);
+      campusLog('[AutoSync] action=claim handed_over=false');
+      return false;
+    }
+    if (replies.current == 'closing') {
+      if (!await replies.moveNext().timeout(releaseWait - elapsed.elapsed)) throw StateError('后台资源尚未交还');
+    }
+    final handed = replies.current == true;
     campusLog('[AutoSync] action=claim handed_over=$handed');
-    if (handed != true && IsolateNameServer.lookupPortByName(_headlessName) == headless) IsolateNameServer.removePortNameMapping(_headlessName);
+    if (!handed) throw StateError('后台资源交还失败');
+    return true;
   } finally {
+    await replies.cancel();
     reply.close();
   }
 }
@@ -393,7 +646,21 @@ class ForegroundSync {
   bool _activeOhosCancelled = false;
   VoidCallback? _activeCancelRequests;
 
-  void attach(AutoSync autoSync) => _autoSync = autoSync;
+  bool _resourcesConfirmed = false;
+  final _runners = <BackgroundConsumerId, BackgroundTaskRunner>{};
+  NetworkPolicy _policy = const OnlineNetworkPolicy();
+
+  bool get resourcesConfirmed => _resourcesConfirmed;
+
+  void attach(AutoSync autoSync, {NetworkPolicy policy = const OnlineNetworkPolicy()}) {
+    _autoSync = autoSync;
+    _policy = policy;
+  }
+
+  void registerRunner(BackgroundTaskRunner runner) {
+    if (runner.consumer == BackgroundConsumerId.eduAutoSync) throw ArgumentError.value(runner.consumer, 'consumer');
+    _runners[runner.consumer] = runner;
+  }
 
   // 前台卡过一阵、被后台任务当成不在而撤掉了登记时，回到前台再登一次。热重启后旧登记可能还在，先撤再登。
   void register() {
@@ -402,7 +669,8 @@ class ForegroundSync {
     IsolateNameServer.registerPortWithName(_port.sendPort, _portName);
   }
 
-  Future<bool> _runForwarded(DateTime until, {int? ohosRunId}) async {
+  Future<bool> _runForwarded(DateTime until, {int? ohosRunId, ReceivePort? cancellation}) async {
+    if (_activeCancelRequests != null || !DateTime.now().isBefore(until)) return false;
     final autoSync = _autoSync;
     if (autoSync == null) {
       campusLog('[AutoSync] action=background skipped=foreground_not_ready');
@@ -410,17 +678,19 @@ class ForegroundSync {
     }
     final gateway = autoSync.gateway;
     final generation = gateway is AccountGateway ? gateway.generation : null;
+    final resources = _ResourceScope();
+    var inEducation = true;
     var cancelled = false;
     void cancelInFlight() {
       if (cancelled) return;
       cancelled = true;
-      if (gateway is AccountGateway && gateway.generation == generation) gateway.cancelActiveRequests();
+      resources.stop();
+      if (inEducation && gateway is AccountGateway && gateway.generation == generation) gateway.cancelActiveRequests();
     }
-    if (ohosRunId != null) {
-      _activeOhosRunId = ohosRunId;
-      _activeOhosCancelled = false;
-      _activeCancelRequests = cancelInFlight;
-    }
+    _activeOhosRunId = ohosRunId;
+    _activeOhosCancelled = false;
+    _activeCancelRequests = cancelInFlight;
+    cancellation?.listen((_) => cancelInFlight());
     final remaining = until.difference(DateTime.now());
     // 转交前台也遵守后台墙钟与系统 onWorkStop 取消信号：内置青果 HTTP 与脚本在途请求均立即中断。
     final stop = Timer(remaining.isNegative ? Duration.zero : remaining, cancelInFlight);
@@ -430,7 +700,15 @@ class ForegroundSync {
       return DateTime.now().isBefore(until);
     }
     try {
-      await autoSync.runIfDue(keepGoing: keepGoing);
+      try {
+        await resources.track(() => autoSync.runIfDue(keepGoing: keepGoing));
+      } catch (error, stack) {
+        campusLog('[AutoSync] action=forwarded errorType=${error.runtimeType}\n$stack');
+      }
+      inEducation = false;
+      if (_resourcesConfirmed && _policy.allows(NetworkService.mangaAuto)) {
+        await resources.runAdditional(_runners.values.toList(), until, () => keepGoing() && _policy.allows(NetworkService.mangaAuto));
+      }
     } catch (error, stack) {
       if (ohosRunId != null && _activeOhosCancelled) {
         campusLog('[AutoSync] action=forwarded result=stopped after=${error.runtimeType}');
@@ -439,7 +717,13 @@ class ForegroundSync {
       }
     } finally {
       stop.cancel();
-      if (ohosRunId != null && _activeOhosRunId == ohosRunId) {
+      try {
+        await resources._finish();
+      } catch (error, stack) {
+        _resourcesConfirmed = false;
+        campusLog('[AutoSync] action=forwarded_release errorType=${error.runtimeType}\n$stack');
+      }
+      if (_activeOhosRunId == ohosRunId) {
         _activeOhosRunId = null;
         _activeOhosCancelled = false;
         _activeCancelRequests = null;
@@ -484,6 +768,7 @@ class ForegroundSync {
     if (campusIsOhos && IsolateNameServer.lookupPortByName(_portName) == _port.sendPort) {
       _ohosBgSyncChannel.setMethodCallHandler(null);
     }
+    _activeCancelRequests?.call();
     _activeOhosRunId = null;
     _activeOhosCancelled = false;
     _activeCancelRequests = null;
@@ -500,9 +785,13 @@ class ForegroundSync {
         reply.send(false);
         return;
       }
-      reply.send(true);
+      final cancellation = ReceivePort();
+      reply.send(cancellation.sendPort);
       final until = DateTime.fromMillisecondsSinceEpoch(deadline);
-      unawaited(_runForwarded(until).whenComplete(() => reply.send(true)));
+      unawaited(_runForwarded(until, cancellation: cancellation).whenComplete(() {
+        cancellation.close();
+        reply.send(true);
+      }));
     }
   }
 }
@@ -518,7 +807,7 @@ void watchAutoSync(AppSession session, AutoSync autoSync, AppHooks hooks, Foregr
 
   // [人工决策-2026-12-13 17:45:59] 「仅本机」时教务自动同步仍由自己的开关控制。
   // 前台端口已登记，同意前只回「未就绪」。同意后立即允许转交，启动补跑仍等首屏稳定。
-  hooks.afterAgreed('AutoSyncAttach', () => foreground.attach(autoSync), service: NetworkService.eduAuto);
+  hooks.afterAgreed('AutoSyncAttach', () => foreground.attach(autoSync, policy: hooks.policy), service: NetworkService.eduAuto);
   hooks.afterAgreed('AutoSync', () {
     var generation = session.generation, loggedIn = session.loggedIn;
     session.addListener(() {

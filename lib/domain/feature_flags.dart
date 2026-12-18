@@ -47,4 +47,7 @@ const pangguaiFlag = FeatureFlag('toolbox.life.pangguai', fallback: false);
 // 实验子模块各自登记默认关闭的开关（手写文档由未发布的 toolbox.panache 统一为 toolbox.lab.panache，与子模块 id 及 toolboxUnlockId 口径一致）。
 const panacheFlag = FeatureFlag('toolbox.lab.panache', fallback: false);
 
-const featureFlags = <FeatureFlag>[cinemaParseFlag, pangguaiFlag, panacheFlag];
+// [人工决策-2026-12-18 17:20:23] 1A 漫画是百宝箱的设备级独立工具，免教务登录，默认关闭。
+const mangaFlag = FeatureFlag('toolbox.manga', fallback: false);
+
+const featureFlags = <FeatureFlag>[cinemaParseFlag, pangguaiFlag, panacheFlag, mangaFlag];

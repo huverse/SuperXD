@@ -207,13 +207,13 @@ typedef _JSChannelNative =
       Pointer<JSValue> argv,
     );
 
-/// JSRuntime *jsNewRuntime(JSChannel channel)
 @Native<
-  Pointer<JSRuntime> Function(Pointer<NativeFunction<_JSChannelNative>>, Int64)
->(assetId: _qjsAssetId, symbol: 'jsNewRuntime')
+  Pointer<JSRuntime> Function(Pointer<NativeFunction<_JSChannelNative>>, Int64, Int64)
+>(assetId: _qjsAssetId, symbol: 'jsNewRuntimeForSlot')
 external Pointer<JSRuntime> _jsNewRuntime(
   Pointer<NativeFunction<_JSChannelNative>> channel,
   int timeout,
+  int slotId,
 );
 
 class JSRuntimeOpaque {
@@ -265,10 +265,12 @@ Pointer<JSRuntime> jsNewRuntime(
   JSChannel callback,
   int timeout,
   ReceivePort port,
+  int slotId,
 ) {
   final rt = _jsNewRuntime(
     Pointer.fromFunction<_JSChannelNative>(channelDispacher),
     timeout,
+    slotId,
   );
   runtimeOpaques[rt] = JSRuntimeOpaque(callback, port);
   return rt;
@@ -933,6 +935,36 @@ external Pointer<NativeFinalizerFunction> jsDisposeHostWorkerFinalizerPtr();
   symbol: 'jsAcquireHostSlot',
 )
 external Pointer<Void> jsAcquireHostSlot(Pointer<Int64> outId);
+
+@Native<Pointer<Void> Function(Int32, Pointer<Int64>)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsAcquireHostSlotWithPriority',
+)
+external Pointer<Void> jsAcquireHostSlotWithPriority(int priority, Pointer<Int64> outId);
+
+@Native<Pointer<Void> Function(Int32)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsBeginPriorityWait',
+)
+external Pointer<Void> jsBeginPriorityWait(int priority);
+
+@Native<Void Function(Int32)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsEndPriorityWait',
+)
+external void jsEndPriorityWait(int priority);
+
+@Native<Pointer<NativeFinalizerFunction> Function()>(
+  assetId: _qjsAssetId,
+  symbol: 'jsEndPriorityWaitFinalizerPtr',
+)
+external Pointer<NativeFinalizerFunction> jsEndPriorityWaitFinalizerPtr();
+
+@Native<Void Function(Int64)>(
+  assetId: _qjsAssetId,
+  symbol: 'jsInterruptHostSlot',
+)
+external void jsInterruptHostSlot(int slotId);
 
 @Native<Void Function(Int64, Int64)>(
   assetId: _qjsAssetId,

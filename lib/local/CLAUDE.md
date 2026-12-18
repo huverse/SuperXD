@@ -4,6 +4,9 @@
 
 # 文件职责
 
+- manga_tachibk_codec.dart 实现 Gzip 与裸 Protobuf 逐本读写。BackupLimits 限制输入、解压量、单条、元数据、字段数与深度。readMetadata 只作投影，完整预检用 inspect 或 decode。
+- 漫画备份解码回调只可写隔离区，整包校验通过前不得应用。偏好、仓库与签名键均待审，预检不会授权联网、调度或安装。
+
 - edu_plugin_store.dart：设备级本机插件文件（位于应用支持目录 edu_plugins 下，整目录排除出系统备份与换机迁移），最多 eduPluginInstallLimit 个，每插件只留当前一份，安装原子替换、删除即删；坏文件逐项丢弃，包大小与读取上限受限。
 
 - edu_school_memory.dart：FileEduSchoolMemory 保存 edu_schools.json（配置保留在备份中），最多 customSchoolLimit 所学校和一个最近选校 id；文件上限 eduSchoolFileLimit，逐项重验并去重、坏项丢弃记日志、未知版本或坏文件按空处理。写入排队、临时文件改名，成功后才发布新快照；删除即清理。
@@ -103,6 +106,8 @@
 - AppDatabase 的 revisionSummaries、termStartDate、gradesPayload、insertRevision、openMemory 只有测试或工具在用，删除前先改测试。
 
 # 测试
+
+- manga_tachibk_codec_test.dart 验证流式互操作、历史字段与默认值、损坏和超限输入。有 protoc 时交叉核对线格式。
 
 - edu_schools_test.dart：学校配置文件的读写、版本、字段校验、数量与文件大小上限；edu_school_account_test.dart：账号跨学校隔离、删除占用和后台重新加载。
 

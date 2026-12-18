@@ -42,16 +42,18 @@ class ScriptRuntime {
 
   Future<HostExecutionLease> _acquireLease() async {
     if (_closed) scriptResourceLimit();
-    final immediate = FlutterQjs.acquireHostLease();
-    if (immediate != null) return immediate;
     final clock = Stopwatch()..start();
-    while (!_closed && clock.elapsed < _acquireWait) {
-      await Future<void>.delayed(const Duration(milliseconds: 5));
-      if (_closed) break;
-      final lease = FlutterQjs.acquireHostLease();
-      if (lease != null) return lease;
+    final wait = FlutterQjs.beginPriorityWait(HostPriority.edu);
+    try {
+      while (!_closed && clock.elapsed < _acquireWait) {
+        final lease = FlutterQjs.acquireHostLease(priority: HostPriority.edu);
+        if (lease != null) return lease;
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      scriptResourceLimit();
+    } finally {
+      wait.end();
     }
-    scriptResourceLimit();
   }
 
   Future<void> _ensureWorker() => _starting ??= () async {
@@ -155,7 +157,7 @@ class ScriptRuntime {
       if (settled) return;
       pendingError ??= (error, stack);
       http.cancel();
-      FlutterQjs.interruptHostExecution();
+      lease.interrupt();
       command?.send({'cancel': true});
       if (stopping) return;
       stopping = true;
@@ -411,6 +413,7 @@ Future<void> _worker(Map<String, Object?> args) async {
       school = args['school'] as SchoolProfile;
   String? fatal;
   final engine = FlutterQjs(
+    hostSlotId: slotId,
     timeout: 2000,
     memoryLimit: 64 * 1024 * 1024,
     stackSize: 1024 * 1024,

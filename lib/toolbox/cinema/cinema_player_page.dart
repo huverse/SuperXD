@@ -9,6 +9,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -19,7 +20,6 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
-import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
 import 'package:superxd/toolbox/cinema/cinema_cloud_parse.dart';
 import 'package:superxd/toolbox/cinema/cinema_consent.dart';
@@ -42,11 +42,11 @@ import 'package:superxd/toolbox/cinema/cinema_service.dart';
 // 一集剩最后 2 分钟时预取下一集（CinemaService.warm）。换集、换源、离开时取消还在等的请求，并把上一路交回本机代理。
 // 片源菜单：打开以后又来的源接在末尾；「找其他片源」点了才按片名补搜（人工决策见 CinemaService.findMoreSources）；换源按 cinemaMatchEpisode 找同一集。
 class CinemaPlayerPage extends StatefulWidget {
-  const CinemaPlayerPage.title({super.key, required this.service, required CinemaTitle this.title, required CinemaSourceRef this.source, required this.road, required this.episode, this.start = Duration.zero, this.roads})
+  const CinemaPlayerPage.title({super.key, required this.service, this.displayOrientation, required CinemaTitle this.title, required CinemaSourceRef this.source, required this.road, required this.episode, this.start = Duration.zero, this.roads})
     : parser = null,
       target = null,
       parsed = null;
-  const CinemaPlayerPage.parsed({super.key, required this.service, required this.parser, required String this.target, required CinemaParsed this.parsed})
+  const CinemaPlayerPage.parsed({super.key, required this.service, this.displayOrientation, required this.parser, required String this.target, required CinemaParsed this.parsed})
     : title = null,
       source = null,
       road = 0,
@@ -54,6 +54,7 @@ class CinemaPlayerPage extends StatefulWidget {
       start = Duration.zero,
       roads = null;
   final CinemaService service;
+  final DisplayOrientationPort? displayOrientation;
   final CinemaTitle? title;
   final CinemaSourceRef? source;
   final int road;
@@ -112,6 +113,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
   // 只认最近一次打开：换集、换源快速连点时旧的结果不再写界面。
   var _generation = 0;
   var _fullscreen = false;
+  DisplayLease? _displayLease;
   var _fit = CinemaFit.automatic;
   // 片子的宽高比（取到画面尺寸之前为空，按 16:9 排）。
   double? _aspect;
@@ -659,27 +661,27 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
     }
   }
 
-  // 进出全屏：横片转真横屏（左右两种都行），竖片与比例未知时按横片；退出回到竖屏并恢复系统栏。
+  // [人工决策-2026-12-18 17:20:23] 5A 只在全屏持有窗口租约。横片和比例未知时横屏，竖片保持竖屏。
   Future<void> _setFullscreen(bool on) async {
     if (on == _fullscreen) return;
     setState(() => _fullscreen = on);
     try {
-      await _applyOrientation(on: on, landscape: (_aspect ?? 16 / 9) >= 1);
+      if (on) {
+        final landscape = (_aspect ?? 16 / 9) >= 1;
+        _displayLease = widget.displayOrientation?.acquire(
+          this,
+          landscape ? DisplayOrientationRequest.landscape : DisplayOrientationRequest.portraitLocked,
+          DisplayUiChrome.immersiveSticky,
+        );
+        await _displayLease?.ready;
+      } else {
+        final lease = _displayLease;
+        _displayLease = null;
+        await lease?.release();
+      }
     } catch (error, stack) {
       campusLog('[CinemaPlayer] action=fullscreen errorType=${error.runtimeType}\n$stack');
     }
-  }
-
-  static Future<void> _applyOrientation({required bool on, required bool landscape}) async {
-    if (campusIsOhos) {
-      await Future.wait<void>([
-        setOhosCinemaLandscape(on && landscape),
-        SystemChrome.setEnabledSystemUIMode(on ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge),
-      ]);
-      return;
-    }
-    await SystemChrome.setEnabledSystemUIMode(on ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge);
-    await SystemChrome.setPreferredOrientations(on && landscape ? const [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight] : const [DeviceOrientation.portraitUp]);
   }
 
   @override
@@ -698,8 +700,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
     _cancel?.complete();
     _warmCancel.complete();
     if (_playable case final playable?) widget.service.release(playable);
-    if (_fullscreen) {
-      unawaited(_applyOrientation(on: false, landscape: false).catchError((Object error, StackTrace stack) => campusLog('[CinemaPlayer] action=fullscreen_exit errorType=${error.runtimeType}\n$stack')));
+    if (_displayLease case final lease?) {
+      unawaited(lease.release().catchError((Object error, StackTrace stack) => campusLog('[CinemaPlayer] action=fullscreen_exit errorType=${error.runtimeType}\n$stack')));
     }
     _saves.dispose();
     _lifecycle.dispose();

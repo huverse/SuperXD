@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- 新增百宝箱漫画模块 M0 地基（默认关闭灰度 `toolbox.manga`）：补齐 64 位源标识与模型/端口、本地模式 7 项漫画网络策略、`SXD1-mangaplugin` 签名域、`CampusHttp.sendStream` 流式下载与 QuickJS 教务优先/槽位级取消仲裁；独立实现 Mihon `v0.21.3+` `.tachibk` 零依赖流式双向编解码与安全预检隔离；将后台同步与 `HeadlessClaim` 升级为教务优先的多消费者统一调度框架，把手机横屏例外统一至跨端方向协调器并迁入影院，同时在 Android `ResumeSurfaceGuard` 补齐防截屏隐私窗模式。
 
 ## 2.0.0-spring.1 - 2026-12-16
 

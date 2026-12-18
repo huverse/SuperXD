@@ -26,6 +26,7 @@ extern "C"
   DLLEXPORT JSValue *jsNULL();
 
   DLLEXPORT JSRuntime *jsNewRuntime(JSChannel channel, int64_t timeout);
+  DLLEXPORT JSRuntime *jsNewRuntimeForSlot(JSChannel channel, int64_t timeout, int64_t slotId);
 
   DLLEXPORT uint32_t jsNewClass(JSContext *ctx, const char *name);
 
@@ -142,6 +143,11 @@ extern "C"
   DLLEXPORT void jsDisposeHostWorker(void *token);
   DLLEXPORT void *jsDisposeHostWorkerFinalizerPtr();
   DLLEXPORT void *jsAcquireHostSlot(int64_t *outId);
+  DLLEXPORT void *jsAcquireHostSlotWithPriority(int32_t priority, int64_t *outId);
+  DLLEXPORT void *jsBeginPriorityWait(int32_t priority);
+  DLLEXPORT void jsEndPriorityWait(int32_t priority);
+  DLLEXPORT void *jsEndPriorityWaitFinalizerPtr();
+  DLLEXPORT void jsInterruptHostSlot(int64_t slotId);
   DLLEXPORT void jsArmHostSlotWorker(int64_t slotId, int64_t workerId);
   DLLEXPORT void jsFinishHostSlotJob(int64_t slotId);
   DLLEXPORT void jsAbandonHostSlot(int64_t slotId);
