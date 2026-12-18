@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- 百宝箱漫画 M1 新增本机书架、分类、笔记和历史，可导入图片与漫画归档、查看章节信息并标记阅读进度。支持导出和恢复 Mihon `.tachibk`，确认后在影子库合并并校验，仓库和偏好隔离待审。入口仍默认关闭，完整阅读器尚未接入。
 - 接入漫画原生引擎 `superxd_manga_native`，支持读取 ZIP、TAR、RAR、RAR5、7Z 和写入 CBZ。JPEG、PNG、WebP、JPEG 2000、AVIF 与 JPEG XL 可按文件内容探测、按预算解码瓦片。解包副本通过只读租约交给阅读器，漫画入口仍默认关闭。
 - 新增百宝箱漫画模块 M0 地基（默认关闭灰度 `toolbox.manga`）：补齐 64 位源标识与模型/端口、本地模式 7 项漫画网络策略、`SXD1-mangaplugin` 签名域、`CampusHttp.sendStream` 流式下载与 QuickJS 教务优先/槽位级取消仲裁；独立实现 Mihon `v0.21.3+` `.tachibk` 零依赖流式双向编解码与安全预检隔离；将后台同步与 `HeadlessClaim` 升级为教务优先的多消费者统一调度框架，把手机横屏例外统一至跨端方向协调器并迁入影院，同时在 Android `ResumeSurfaceGuard` 补齐防截屏隐私窗模式。
 

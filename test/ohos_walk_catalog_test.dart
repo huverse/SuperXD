@@ -65,6 +65,7 @@ void main() {
       await session.restore();
       expect(await redirect('/toolbox/lab'), '/toolbox');
       expect(await redirect('/toolbox/lab/panache'), '/toolbox');
+      expect(await redirect('/toolbox/manga'), '/toolbox');
       expect(await redirect('/toolbox/life/pangguai'), '/toolbox/life');
       gate.enabled = true;
       for (final path in paths) {

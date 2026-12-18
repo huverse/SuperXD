@@ -214,6 +214,7 @@ Panache（https://github.com/SXP-Simon/Panache，对照服务端版本 v1.25.0�
 Mihon（https://github.com/mihonapp/mihon，参考版本 v0.21.3+，提交 e432937015fd6a8ba91f9cfec4e1692e6a265c3c）
 许可：Apache License 2.0（全文见第七节）
 用途：百宝箱漫画模块（M0 地基：`lib/domain/manga_models.dart`、`lib/domain/manga_backup.dart` 与 `lib/local/manga_tachibk_codec.dart`）参照其公开的 64 位源标识算法与 `.tachibk` 备份协议字段号及流式编码规范，用 Dart 独立实现双向兼容的数据模型与无外部依赖的流式编解码器；未复制其 Kotlin 源码，亦不加载第三方 Android APK/DEX 扩展，第三方图源内容与服务授权不随代码许可授予。
+漫画模块 M1 参照同一版本的章节号识别、书架搜索、本地源目录结构和备份恢复合并规则，以 Dart 独立实现。
 
 
 四、经授权改编

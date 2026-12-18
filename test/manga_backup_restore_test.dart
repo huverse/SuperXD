@@ -1,0 +1,730 @@
+// 依 Mihon e4329370 的合并语义构造合成数据，通过真实 SQLite 文件验证恢复与回读。
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_backup.dart';
+import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/local/manga_backup_service.dart';
+import 'package:superxd/local/manga_database.dart';
+import 'package:superxd/local/manga_tachibk_codec.dart';
+import 'package:superxd/local/manga_workspace.dart';
+
+const _codec = MangaTachibkCodec();
+const _source = MihonSourceId(-3100117499901280806);
+const _book = '/a';
+const _chapter = '/a/1';
+
+Backup _original() => Backup(
+  backupSources: const [BackupSource(sourceId: _source, name: '原图源', language: 'zh')],
+  backupCategories: const [
+    BackupCategory(name: '伪默认', id: 0, order: 1),
+    BackupCategory(name: '收藏集', id: 50, order: 41),
+    BackupCategory(name: '连载', order: 78),
+  ],
+  backupManga: [
+    BackupManga(
+      source: _source,
+      url: _book,
+      title: '甲',
+      initialized: true,
+      author: '作者甲',
+      genre: ['校园'],
+      altTitles: ['甲集'],
+      notes: '原笔记',
+      chapterFlags: -2147483648,
+      viewer: 3,
+      viewerFlags: 1028,
+      dateAdded: 1700000000001,
+      categories: [1, 41, 78, 99],
+      memo: utf8.encode('{"key":"local","onlyLocal":1}'),
+      excludedScanlators: ['甲组'],
+      chapters: [
+        BackupChapter(
+          url: _chapter,
+          name: '序',
+          lastPageRead: 17,
+          dateFetch: 1600000000001,
+          dateUpload: 1500000000001,
+          sourceOrder: -9,
+          chapterNumber: 1.25,
+          volume: '2',
+          number: '1.25a',
+          note: '原章节附注',
+          memo: utf8.encode('{"key":"ch-local"}'),
+          scanlators: ['甲组', '乙组'],
+        ),
+      ],
+      history: const [BackupHistory(url: _chapter, lastRead: 5000, readDuration: 80)],
+      tracking: [
+        for (var id = 1; id <= 12; id++)
+          BackupTracking(syncId: id, libraryId: 9007199254740993 + id, mediaId: id * 10, lastChapterRead: 2.5, score: 8.75, private: true),
+      ],
+    ),
+  ],
+);
+
+Backup _incoming() => Backup(
+  backupManga: [
+    BackupManga(
+      source: _source,
+      url: _book,
+      title: '甲新版',
+      initialized: true,
+      author: '作者乙',
+      notes: '外部笔记',
+      viewerFlags: 3,
+      chapterFlags: 2,
+      favoriteModifiedAt: 1600000000,
+      categories: [98],
+      memo: utf8.encode('{"key":"remote","onlyRemote":2}'),
+      excludedScanlators: ['甲组', '丙组'],
+      chapters: [
+        BackupChapter(
+          url: _chapter,
+          name: '外部',
+          read: true,
+          lastPageRead: 4,
+          dateFetch: 1700000000002,
+          sourceOrder: 9,
+          memo: utf8.encode('{"key":"ch-remote","page":4}'),
+        ),
+        BackupChapter(url: _chapter, name: '重复', bookmark: true, lastPageRead: 32),
+        BackupChapter(url: '/a/2', name: '次章', scanlators: ['丙组']),
+      ],
+      history: const [
+        BackupHistory(url: _chapter, lastRead: 6000, readDuration: 50),
+        BackupHistory(url: _chapter, lastRead: 4000, readDuration: 70),
+        BackupHistory(url: '/missing', lastRead: 9000, readDuration: 10),
+      ],
+      tracking: const [
+        BackupTracking(syncId: 2, libraryId: 9, mediaId: 88, lastChapterRead: 6.5),
+        BackupTracking(syncId: 3, libraryId: 10, mediaIdInt: 30, lastChapterRead: 1),
+      ],
+    ),
+  ],
+);
+
+Backup _untrusted() => Backup(
+  backupExtensionStores: const [
+    BackupExtensionStore(
+      indexUrl: 'https://example.invalid/index',
+      name: '未授权仓库',
+      contactWebsite: 'https://example.invalid',
+      signingKey: 'synthetic-untrusted-key',
+    ),
+  ],
+  backupPreferences: const [
+    BackupPreference(key: 'view', value: StringPreferenceValue('coverOnly')),
+    BackupPreference(key: '__PRIVATE_demo', value: StringPreferenceValue('synthetic-private-value')),
+  ],
+  backupSourcePreferences: [
+    BackupSourcePreferences(
+      sourceKey: 'source_${_source.decimal}',
+      prefs: const [BackupPreference(key: '__APP_STATE_trust', value: BooleanPreferenceValue(true))],
+    ),
+  ],
+);
+
+void main() {
+  late Directory root;
+  late Directory base;
+  late Directory cache;
+  late File mainFile;
+  late File rollback;
+  late File input;
+  late List<String> log;
+
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+  });
+  setUp(() async {
+    final previousLog = campusLog;
+    log = [];
+    campusLog = log.add;
+    addTearDown(() {
+      campusLog = previousLog;
+    });
+    root = await Directory.systemTemp.createTemp('manga-restore-');
+    addTearDown(() => root.delete(recursive: true));
+    base = await Directory(p.join(root.path, 'manga')).create();
+    cache = await Directory(p.join(root.path, 'cache')).create();
+    mainFile = File(p.join(base.path, 'manga.db'));
+    rollback = File('${mainFile.path}.bak');
+    input = File(p.join(root.path, 'input.tachibk'));
+  });
+
+  Future<File> write(Backup backup, {bool compressed = true}) async {
+    await _codec.encode(backup, compressed: compressed).pipe(input.openWrite());
+    return input;
+  }
+
+  Future<void> expectClean() async {
+    expect(await rollback.exists(), isFalse);
+    expect(await base.list(recursive: true).where((e) => p.basename(e.path).startsWith('manga_shadow_')).toList(), isEmpty);
+    expect(await cache.list(recursive: true).where((e) => e is File).toList(), isEmpty);
+  }
+
+  group('工作区', () {
+    late MangaWorkspacePort workspace;
+    setUp(() async {
+      workspace = await openLocalMangaWorkspace(base, cacheDirectory: cache);
+      addTearDown(workspace.close);
+    });
+
+    Future<MangaRestoreSummary> restore(Backup backup, {int conflicts = 0}) async {
+      final plan = await workspace.inspectBackup(await write(backup));
+      try {
+        expect(plan.conflicts, conflicts);
+        final summary = await workspace.restoreBackup(plan);
+        expect(summary.conflicts, conflicts);
+        return summary;
+      } finally {
+        await workspace.discardBackup(plan);
+      }
+    }
+
+    Future<({List<BackupManga> books, Backup metadata})> export([MangaExportOptions options = const MangaExportOptions()]) async {
+      final output = await workspace.exportBackup(options);
+      try {
+        expect(p.isWithin(cache.path, output.path), isTrue);
+        expect(p.extension(output.path), '.tachibk');
+        final books = <BackupManga>[];
+        final report = await _codec.decode(output.openRead(), onManga: books.add);
+        expect(report.isGzip, isTrue);
+        return (books: books, metadata: report.metadata);
+      } finally {
+        await output.delete();
+      }
+    }
+
+    test('裸包预检无写入，确认只读暂存快照，分类按顺位经名称重映射', () async {
+      final localId = await workspace.createCategory('收藏集');
+      final plan = await workspace.inspectBackup(await write(_original(), compressed: false));
+      expect(plan.report.isGzip, isFalse);
+      expect(plan.report.mangaCount, 1);
+      expect(plan.report.chapterCount, 1);
+      expect(plan.report.trackerIds, hasLength(12));
+      expect(await workspace.library(), isEmpty);
+      expect(await workspace.categories(), hasLength(2));
+      await input.writeAsString('外部文件已被替换');
+      final summary = await workspace.restoreBackup(plan);
+      await workspace.discardBackup(plan);
+      expect(summary.trackingCount, 12);
+      final categories = await workspace.categories();
+      expect(categories.where((c) => !c.isDefault).map((c) => c.name), unorderedEquals(['收藏集', '连载']));
+      final newId = categories.singleWhere((c) => c.name == '连载').id;
+      final entry = (await workspace.library()).single;
+      expect(entry.categoryIds, {localId, newId});
+      expect(entry.source, _source);
+      expect(entry.sourceName, '原图源');
+      expect(entry.favoriteAt, 1700000000001);
+      await expectClean();
+    });
+
+    test('按来源与地址合并，已初始化资料、笔记、标志和同名 memo 取本地', () async {
+      await restore(_original());
+      final before = (await workspace.library()).single;
+      await workspace.setNotes(before.id, '修改过的笔记');
+      await restore(_incoming(), conflicts: 1);
+      final entry = (await workspace.library()).single;
+      expect(entry.id, before.id);
+      expect(entry.title, '甲');
+      expect(entry.author, '作者甲');
+      expect(entry.categoryIds, before.categoryIds);
+      expect(entry.favoriteAt, 1600000000000);
+      final book = (await workspace.manga(entry.id))!.data;
+      expect(book.notes, '修改过的笔记');
+      expect(book.effectiveViewerFlags, 1028);
+      expect(book.chapterFlags, -2147483648);
+      expect(jsonDecode(utf8.decode(book.memo)), {'key': 'local', 'onlyLocal': 1, 'onlyRemote': 2});
+
+      await restore(
+        Backup(
+          backupCategories: const [BackupCategory(name: '新集', id: 55, order: 66)],
+          backupManga: [
+            BackupManga(source: _source, url: _book, favorite: false, categories: [66]),
+            BackupManga(source: const MihonSourceId(2), url: _book, title: '异源'),
+          ],
+        ),
+      );
+      final id = (await workspace.categories()).singleWhere((c) => c.name == '新集').id;
+      final entries = await workspace.library();
+      expect(entries, hasLength(2));
+      final merged = entries.singleWhere((e) => e.id == before.id);
+      expect(merged.categoryIds, {id});
+      expect(merged.favoriteAt, 1600000000000);
+    });
+
+    test('未初始化的本地记录可补入新资料，保留原笔记与旧阅读设置', () async {
+      await restore(
+        Backup(
+          backupManga: [BackupManga(source: _source, url: _book, title: '占位', viewer: 2, notes: '早期笔记')],
+        ),
+      );
+      await restore(_original());
+      final entry = (await workspace.library()).single;
+      expect(entry.title, '甲');
+      expect(entry.favoriteAt, 1700000000001);
+      final detail = (await workspace.manga(entry.id))!;
+      expect(detail.data.initialized, isTrue);
+      expect(detail.data.effectiveViewerFlags, 2);
+      expect(detail.notes, '早期笔记');
+      expect((await workspace.library(query: 'author:作者甲')).single.id, entry.id);
+    });
+
+    test('先折叠重复章再并本地，历史包内求和、跨包取大，重放不增加时长', () async {
+      await restore(_original());
+      for (var pass = 0; pass < 2; pass++) {
+        final summary = await restore(_incoming(), conflicts: 1);
+        expect(summary.skippedHistory, 1);
+        final entry = (await workspace.library()).single;
+        expect(entry.totalCount, 1);
+        expect(entry.readCount, 1);
+        expect(entry.unreadCount, 0);
+        expect(entry.bookmarkCount, 1);
+        expect(entry.lastRead, 6000);
+        final detail = (await workspace.manga(entry.id))!;
+        expect(detail.excludedScanlators, unorderedEquals(['甲组', '丙组']));
+        final chapter = (await workspace.chapters(entry.id)).single.data;
+        expect(chapter.read, isTrue);
+        expect(chapter.bookmark, isTrue);
+        expect(chapter.lastPageRead, 32);
+        expect(chapter.dateFetch, 1600000000001);
+        expect(chapter.sourceOrder, -9);
+        expect(jsonDecode(utf8.decode(chapter.memo)), {'key': 'ch-local', 'page': 4});
+        final history = (await workspace.history()).single;
+        expect(history.readAt, 6000);
+        expect(history.readDuration, 120);
+      }
+      await restore(_original());
+      final history = (await workspace.history()).single;
+      expect(history.readAt, 6000);
+      expect(history.readDuration, 120);
+    });
+
+    test('追踪远端冲突保留旧身份和较高进度，十二家均可再导出并回读', () async {
+      await restore(_original());
+      await restore(_incoming(), conflicts: 1);
+      final output = await export();
+      final book = output.books.single;
+      expect(book.source, _source);
+      expect(book.url, _book);
+      expect(book.history.single.readDuration, 120);
+      expect(book.altTitles, ['甲集']);
+      expect(book.chapters, hasLength(2));
+      final chapter = book.chapters.singleWhere((c) => c.url == _chapter);
+      expect(chapter.chapterNumber, 1.25);
+      expect(chapter.volume, '2');
+      expect(chapter.number, '1.25a');
+      expect(chapter.note, '原章节附注');
+      expect(chapter.scanlators, unorderedEquals(['甲组', '乙组']));
+      expect(book.tracking.map((e) => e.syncId), unorderedEquals([for (var i = 1; i <= 12; i++) i]));
+      for (final track in book.tracking) {
+        expect(track.libraryId, 9007199254740993 + track.syncId);
+        expect(track.effectiveMediaId, track.syncId * 10);
+        expect(track.lastChapterRead, track.syncId == 2 ? 6.5 : 2.5);
+        expect(track.private, isTrue);
+        expect(track.score, 8.75);
+      }
+      final byOrder = {for (final c in output.metadata.backupCategories) c.order: c.name};
+      expect(book.categories.map((i) => byOrder[i]), unorderedEquals(['连载', '收藏集']));
+      final next = await openLocalMangaWorkspace(
+        Directory(p.join(root.path, 'other')),
+        cacheDirectory: Directory(p.join(root.path, 'other-cache')),
+      );
+      addTearDown(next.close);
+      final file = await workspace.exportBackup(const MangaExportOptions());
+      final plan = await next.inspectBackup(file);
+      await file.delete();
+      await next.restoreBackup(plan);
+      await next.discardBackup(plan);
+      final entry = (await next.library()).single;
+      expect(entry.categoryIds, hasLength(2));
+      expect((await next.manga(entry.id))!.tracks, hasLength(12));
+      expect((await next.history()).single.readDuration, 120);
+      await expectClean();
+    });
+
+    test('同包分两次出现的同一本书，预检也能标出跨记录追踪冲突', () async {
+      final backup = Backup(
+        backupManga: [
+          for (final id in [12, 23])
+            BackupManga(
+              source: _source,
+              url: _book,
+              title: '同书',
+              tracking: [BackupTracking(syncId: 1, libraryId: 2, mediaId: id, lastChapterRead: id.toDouble())],
+            ),
+        ],
+      );
+      await restore(backup, conflicts: 1);
+      final book = (await export()).books.single;
+      expect(book.tracking.single.effectiveMediaId, 12);
+      expect(book.tracking.single.lastChapterRead, 23);
+      await expectClean();
+    });
+
+    test('范围裁剪不夹带关系或笔记，非收藏已读按明确选项导出', () async {
+      await restore(_original());
+      final output = await export(
+        const MangaExportOptions(categories: false, chapters: false, history: false, tracking: false, notes: false),
+      );
+      final book = output.books.single;
+      expect(book.categories, isEmpty);
+      expect(output.metadata.backupCategories, isEmpty);
+      expect(book.chapters, isEmpty);
+      expect(book.history, isEmpty);
+      expect(book.tracking, isEmpty);
+      expect(book.notes, isEmpty);
+      final withoutNotes = await export(const MangaExportOptions(notes: false));
+      expect(withoutNotes.books.single.chapters.single.note, isNull);
+      await workspace.setFavorite({(await workspace.library()).single.id}, false);
+      expect((await export()).books, isEmpty);
+      final all = await export(const MangaExportOptions(includeNonFavorites: true));
+      expect(all.books.single.favorite, isFalse);
+      expect(all.books.single.notes, '原笔记');
+      await expectClean();
+    });
+
+    test('跨批导出精确关联同名章节的历史，单独导出历史时仍保留对应地址', () async {
+      const count = 105;
+      await restore(
+        Backup(
+          backupManga: [
+            for (var index = 1; index <= count; index++)
+              BackupManga(
+                source: _source,
+                url: '/book/$index',
+                title: '第$index册',
+                chapters: [
+                  if (index == count)
+                    for (var i = 1; i <= 221; i++) BackupChapter(url: '/chapter/$i', name: '第$i话'),
+                  BackupChapter(url: '/shared', name: '第一章'),
+                ],
+                history: [BackupHistory(url: '/shared', lastRead: 1000 + index, readDuration: index)],
+              ),
+          ],
+        ),
+      );
+      final output = await export(const MangaExportOptions(chapters: false));
+      expect(output.books, hasLength(count));
+      expect(output.books.map((b) => b.url).toSet(), hasLength(count));
+      for (final book in output.books) {
+        expect(book.chapters, isEmpty);
+        final history = book.history.single;
+        expect(history.url, '/shared');
+        expect(book.url, '/book/${history.readDuration}');
+        expect(history.lastRead, 1000 + history.readDuration);
+      }
+      final books = (await export()).books;
+      final large = books.singleWhere((b) => b.url == '/book/$count');
+      expect(large.chapters.map((c) => c.url).toSet(), hasLength(222));
+      expect(large.history.single.url, '/shared');
+      await expectClean();
+    });
+
+    test('仓库与两类偏好仅隔离展示，重复不累加，逐条或全量清理且不随包导出', () async {
+      await workspace.savePreferences(const MangaLibraryPreferences(view: MangaViewMode.list));
+      final plan = await workspace.inspectBackup(await write(_untrusted()));
+      expect(plan.report.pendingStoreCount, 1);
+      expect(plan.report.pendingPreferenceCount, 3);
+      expect(plan.report.sensitivePreferenceCount, 2);
+      expect(await workspace.reviewItems(), isEmpty);
+      final summary = await workspace.restoreBackup(plan);
+      await workspace.discardBackup(plan);
+      expect(summary.reviewCount, 4);
+      await restore(_untrusted());
+      final items = await workspace.reviewItems();
+      expect(
+        items.map((e) => e.kind),
+        unorderedEquals([MangaReviewKind.store, MangaReviewKind.preference, MangaReviewKind.preference, MangaReviewKind.sourcePreference]),
+      );
+      expect(items.where((e) => e.sensitive), hasLength(2));
+      expect(items.map((e) => e.label).join(), isNot(contains('synthetic-')));
+      expect(log.join(), isNot(contains('synthetic-')));
+      expect(log.join(), isNot(contains('example.invalid')));
+      expect((await workspace.preferences()).view, MangaViewMode.list);
+      final metadata = (await export()).metadata;
+      expect(metadata.backupExtensionStores, isEmpty);
+      expect(metadata.backupPreferences, isEmpty);
+      expect(metadata.backupSourcePreferences, isEmpty);
+      await workspace.clearReviewItems(id: items.first.id);
+      expect(await workspace.reviewItems(), hasLength(3));
+      await workspace.clearReviewItems();
+      expect(await workspace.reviewItems(), isEmpty);
+      await expectClean();
+    });
+
+    test('预检拒绝非法 memo、空字节与超大 SQLite 行，清除暂存', () async {
+      for (final invalid in [
+        BackupManga(source: _source, url: _book, memo: utf8.encode('[1,2,3]')),
+        BackupManga(source: _source, url: _book, memo: [0xff]),
+        BackupManga(source: _source, url: _book, memo: utf8.encode('{"bad":1e999}')),
+        BackupManga(source: _source, url: _book, memo: utf8.encode('{"bad":[[[[[[[[[1]]]]]]]]]}')),
+        BackupManga(
+          source: _source,
+          url: _book,
+          history: const [BackupHistory(url: _chapter, lastRead: 0x7fffffffffffffff)],
+        ),
+        BackupManga(source: _source, url: _book, title: 'a' * (3 << 20)),
+        BackupManga(source: _source, url: _book, title: 'a\x00b'),
+        BackupManga(
+          source: _source,
+          url: _book,
+          chapters: [
+            BackupChapter(url: _chapter, name: '序', memo: [0xff]),
+          ],
+        ),
+      ]) {
+        final file = await write(Backup(backupManga: [invalid]));
+        await expectLater(workspace.inspectBackup(file), throwsFormatException);
+        await expectClean();
+      }
+    });
+
+    test('两份合规 memo 合并超出单行预算时回滚，原 memo 不变', () async {
+      Backup bundle(String key) => Backup(
+        backupCategories: [BackupCategory(name: key, id: 42, order: 17)],
+        backupManga: [
+          BackupManga(source: _source, url: _book, title: '备忘录', memo: utf8.encode(jsonEncode({key: 'a' * (300 << 10)})), categories: [17]),
+        ],
+      );
+      await restore(bundle('first'));
+      final plan = await workspace.inspectBackup(await write(bundle('second')));
+      await expectLater(workspace.restoreBackup(plan), throwsFormatException);
+      expect((await workspace.categories()).where((c) => !c.isDefault).single.name, 'first');
+      final book = (await export()).books.single;
+      final memo = jsonDecode(utf8.decode(book.memo)) as Map<String, Object?>;
+      expect(memo.keys, ['first']);
+      expect(memo['first'], hasLength(300 << 10));
+      await expectClean();
+    });
+
+    test('拒绝截断包、已取消及本地变化前的计划，临时副本不残留', () async {
+      await input.writeAsBytes([31, 139]);
+      await expectLater(workspace.inspectBackup(input), throwsFormatException);
+      await expectClean();
+      final cancelled = await workspace.inspectBackup(await write(_original()));
+      await workspace.discardBackup(cancelled);
+      await expectLater(workspace.restoreBackup(cancelled), throwsStateError);
+      final stale = await workspace.inspectBackup(input);
+      await workspace.createCategory('本地变动');
+      await expectLater(workspace.restoreBackup(stale), throwsStateError);
+      await workspace.discardBackup(stale);
+      expect((await workspace.categories()).map((c) => c.name), contains('本地变动'));
+      expect(await workspace.library(), isEmpty);
+      await expectClean();
+    });
+
+    test('预检拒绝经过父目录链接的备份，原件与主库不变', () async {
+      await write(_original());
+      final link = await Link(p.join(base.path, 'linked')).create(input.parent.path);
+      final linked = File(p.join(link.path, p.basename(input.path)));
+      await expectLater(workspace.inspectBackup(linked), throwsA(isA<FileSystemException>()));
+      expect(await workspace.library(), isEmpty);
+      expect((await _codec.inspect(input.openRead())).mangaCount, 1);
+      await expectClean();
+    });
+
+    test('即使暂存文件被换成另一份完整备份，也拒绝按原预检计划应用', () async {
+      final plan = await workspace.inspectBackup(await write(_original()));
+      final copy = await cache.list(recursive: true).where((e) => e is File && e.path.endsWith('.tachibk')).single;
+      await _codec.encode(_untrusted()).pipe(File(copy.path).openWrite());
+      await expectLater(workspace.restoreBackup(plan), throwsStateError);
+      expect(await workspace.reviewItems(), isEmpty);
+      expect(await workspace.library(), isEmpty);
+      await expectClean();
+    });
+  });
+
+  group('影子库', () {
+    late MangaDatabase db;
+    setUp(() async {
+      db = MangaDatabase(mainFile.path);
+      await db.open();
+      addTearDown(db.close);
+      await db.createCategory('原分类');
+    });
+
+    Future<MangaRestoreSummary> apply(MangaBackupService service, Backup backup) async {
+      final plan = await service.inspectBackup(await write(backup));
+      try {
+        return await service.restoreBackup(plan);
+      } finally {
+        await service.discardBackup(plan);
+      }
+    }
+
+    Future<void> expectOriginal() async {
+      expect((await db.categories()).where((c) => !c.isDefault).map((c) => c.name), ['原分类']);
+      expect(await db.library(), isEmpty);
+      expect((await db.raw.rawQuery('PRAGMA integrity_check')).single.values.single, 'ok');
+      await expectClean();
+    }
+
+    test('两次合并在不同文件名的影子库写入，重开保留原 WAL 及恢复内容', () async {
+      // 在真实写事务内记录所连接的库，避免仅比较计划中的文件名。
+      await db.raw.execute('CREATE TABLE probe(file TEXT NOT NULL)');
+      await db.raw.execute('''
+        CREATE TRIGGER record_file AFTER INSERT ON manga BEGIN
+          INSERT INTO probe SELECT file FROM pragma_database_list WHERE name='main';
+        END
+      ''');
+      final service = MangaBackupService(db, base, cache);
+      await apply(service, _original());
+      await apply(
+        service,
+        Backup(
+          backupManga: [BackupManga(source: _source, url: '/b', title: '乙')],
+        ),
+      );
+      await db.close();
+      await db.open();
+      expect((await db.categories()).map((c) => c.name), contains('原分类'));
+      expect((await db.library()).map((e) => e.title), unorderedEquals(['甲', '乙']));
+      final files = (await db.raw.query('probe')).map((e) => p.basename(e['file']! as String)).toSet();
+      expect(files, hasLength(2));
+      expect(files, everyElement(matches(r'^manga_shadow_.+\.db$')));
+      await expectClean();
+    });
+
+    test('影子事务写到第二本时失败，分类和第一本一起回滚', () async {
+      await db.raw.execute('''
+        CREATE TRIGGER reject_second BEFORE INSERT ON manga
+        WHEN NEW.remote_url='/stop' BEGIN SELECT RAISE(ABORT, 'reject'); END
+      ''');
+      final service = MangaBackupService(db, base, cache);
+      final original = _original();
+      final bundle = Backup(
+        backupCategories: original.backupCategories,
+        backupManga: [
+          ...original.backupManga,
+          BackupManga(source: _source, url: '/stop', title: '乙'),
+        ],
+      );
+      await expectLater(apply(service, bundle), throwsA(isA<DatabaseException>()));
+      await expectOriginal();
+    });
+
+    test('影子库完整性检查发现损坏时，在替换主库之前终止', () async {
+      // 构造 SQLite integrity_check 可检测的持久异常，确保核验没有被省略或推迟。
+      await db.raw.execute('CREATE TABLE damaged(v INTEGER NOT NULL CHECK(v>0))');
+      await db.raw.execute('PRAGMA ignore_check_constraints = ON');
+      await db.raw.execute('INSERT INTO damaged VALUES(-1)');
+      await db.raw.execute('PRAGMA ignore_check_constraints = OFF');
+      var replaced = false;
+      final service = MangaBackupService(
+        db,
+        base,
+        cache,
+        afterReplace: () async {
+          replaced = true;
+        },
+      );
+      await expectLater(apply(service, _original()), throwsStateError);
+      expect(replaced, isFalse);
+      expect((await db.raw.query('damaged')).single['v'], -1);
+      await db.raw.execute('DROP TABLE damaged');
+      await expectOriginal();
+    });
+
+    test('外部连接在预检后提交变更，确认时拒绝覆盖新内容', () async {
+      final service = MangaBackupService(db, base, cache);
+      final plan = await service.inspectBackup(await write(_original()));
+      final external = await openDatabase(mainFile.path, singleInstance: false);
+      try {
+        await external.update('category', {'name': '新分类'}, where: 'name=?', whereArgs: ['原分类']);
+      } finally {
+        await external.close();
+      }
+      await expectLater(service.restoreBackup(plan), throwsStateError);
+      expect((await db.categories()).map((c) => c.name), contains('新分类'));
+      expect(await db.library(), isEmpty);
+      await expectClean();
+    });
+
+    test('审查区持久化仅留标识，仓库签名和偏好原值不落主库', () async {
+      await apply(MangaBackupService(db, base, cache), _untrusted());
+      expect(await db.raw.query('backup_review_item'), hasLength(4));
+      await db.checkpoint();
+      final bytes = latin1.decode(await mainFile.readAsBytes());
+      expect(bytes, isNot(contains('synthetic-private-value')));
+      expect(bytes, isNot(contains('synthetic-untrusted-key')));
+      await expectClean();
+    });
+
+    test('主库替换后重开前失败，由 .bak 回滚且可继续正常恢复', () async {
+      final error = StateError('模拟替换后故障');
+      final service = MangaBackupService(
+        db,
+        base,
+        cache,
+        afterReplace: () async {
+          expect(await rollback.exists(), isTrue);
+          expect(await mainFile.exists(), isTrue);
+          expect(await mainFile.readAsBytes(), isNot(await rollback.readAsBytes()));
+          throw error;
+        },
+      );
+      await expectLater(apply(service, _original()), throwsA(same(error)));
+      await expectOriginal();
+      await apply(MangaBackupService(db, base, cache), _original());
+      expect((await db.library()).single.title, '甲');
+      await expectClean();
+    });
+
+    for (final missing in [false, true]) {
+      test('替换后主库${missing ? "丢失" : "被截断"}，拒绝用自动新建的空库提交', () async {
+        var interrupted = false;
+        final service = MangaBackupService(
+          db,
+          base,
+          cache,
+          afterReplace: () async {
+            if (missing) {
+              await mainFile.delete();
+            } else {
+              await mainFile.writeAsBytes([]);
+            }
+            interrupted = true;
+          },
+        );
+        await expectLater(apply(service, _original()), throwsA(anyOf(isA<StateError>(), isA<FileSystemException>())));
+        expect(interrupted, isTrue);
+        await expectOriginal();
+      });
+    }
+
+    test('导出中途遇到损坏的字段，不留下未复检的临时包', () async {
+      final service = MangaBackupService(db, base, cache);
+      await apply(service, _original());
+      await db.raw.update('chapter', {'scanlators': 'not-json'});
+      await expectLater(service.exportBackup(const MangaExportOptions()), throwsFormatException);
+      await expectClean();
+    });
+
+    test('替换期间进程退出，下次启动先恢复 .bak 和其 WAL 再开主库', () async {
+      await db.checkpoint();
+      await mainFile.copy(rollback.path);
+      await db.createCategory('仅在日志中');
+      final wal = File('${mainFile.path}-wal');
+      final oldWal = await wal.copy('${rollback.path}-wal');
+      expect(await oldWal.length(), greaterThan(0));
+      await db.close();
+      await mainFile.writeAsString('中断的替换');
+      await wal.writeAsString('无效日志');
+      await MangaBackupService(db, base, cache).recover();
+      await db.open();
+      expect((await db.categories()).where((c) => !c.isDefault).map((c) => c.name), ['原分类', '仅在日志中']);
+      expect(await oldWal.exists(), isFalse);
+      await expectClean();
+    });
+  });
+}
