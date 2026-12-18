@@ -4,6 +4,8 @@
 
 # 文件职责
 
+- manga_native_adapter.dart 的 MangaNativeArchiveAdapter 从注入的句柄解析器读取本机归档，提取到临时目录，PageLease 只读且随取消或释放清理。MangaNativeImageService 按租约探测和解码瓦片。
+- 两者在工作 isolate 调用 superxd_manga_native，排队和执行共用 MangaRequest 时限，取消传到原生标记。预算、格式与内存边界见包内 README.md。
 - manga_tachibk_codec.dart 实现 Gzip 与裸 Protobuf 逐本读写。BackupLimits 限制输入、解压量、单条、元数据、字段数与深度。readMetadata 只作投影，完整预检用 inspect 或 decode。
 - 漫画备份解码回调只可写隔离区，整包校验通过前不得应用。偏好、仓库与签名键均待审，预检不会授权联网、调度或安装。
 
@@ -107,6 +109,7 @@
 
 # 测试
 
+- manga_native_test.dart 用真实小归档和图像验证原生桥、格式探测、瓦片输出、预算、取消与临时副本清理。
 - manga_tachibk_codec_test.dart 验证流式互操作、历史字段与默认值、损坏和超限输入。有 protoc 时交叉核对线格式。
 
 - edu_schools_test.dart：学校配置文件的读写、版本、字段校验、数量与文件大小上限；edu_school_account_test.dart：账号跨学校隔离、删除占用和后台重新加载。

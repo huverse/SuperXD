@@ -17,6 +17,7 @@
 - 改功能、数据流或隐私时核对 README.md 的功能分档、限制、数据去向和 docs/toolbox.md、docs/faq.md。分档决策见 README.md 顶部，docs/images 用 tool/readme_demo.dart 合成样本。
 - 教务插件规范见 docs/edu_plugins/platform.md。参考适配在 edu_plugins/kingo，投稿仓库 huverse/superxd-edu-plugins 共用 tool/edu_*。学校及安装见 application/edu_schools.dart、application/edu_plugins.dart、local/edu_school_memory.dart、local/edu_plugin_store.dart。自填学校最多备份 20 所，插件排除规则见下。
 - packages/superxd_qjs 的来源、补丁、许可、哈希和升级见包内 README.md，分析见包内 CLAUDE.md。引擎冒烟、预算、内存和收尾分别由 edu_engine_smoke_test.dart、edu_engine_budget_test.dart、edu_engine_memory_test.dart、edu_engine_lifecycle_test.dart 守护。
+- packages/superxd_manga_native 管漫画归档和图像解码，源码清单、离线构建和升级见包内 README.md。应用侧接入与测试见 lib/local/CLAUDE.md。
 
 # 常用命令
 
@@ -120,7 +121,7 @@
 - 每次跑 project_structure_test.dart 和 code_conventions_test.dart。前者检查分层、索引、日志与请求，后者检查路由、文案、无障碍和组件用法。改发版工具或版本节跑 release_changelog_test.dart。release_cleanup_test.dart 用 bash、rsync 验证发布清理。
 - golden_test.dart 在 Linux 比较深浅色，容差万分之一。先看 test/failures 或 CI 的 golden-failures，确认有意变化才用 flutter test --update-goldens test/golden_test.dart 并提交。
 - 测试入口 flutter_test_config.dart。合成网关、页面、百宝箱和排版支撑见 fixture_campus_gateway.dart、page_fixture_support.dart、toolbox_test_support.dart、form_layout_support.dart、text_fit_support.dart。更新、签名、中转和学习通替身见 app_update_fakes.dart、content_signing_support.dart、fake_relay.dart、chaoxing_fake_server.dart、chaoxing_fake_hub.dart。
-- CI 按文件分片，tool/coverage_check.dart 查合并覆盖率。服务端 npm run coverage 只出报告。tool/ci_native_retry.sh 只在 sqlite3、wxscan 的 TFLite 或 libmpv 下载失败时整条重跑，最多三次。tool/apk_size_check.dart 查 arm64 profile 体积，有意增长在同一 PR 调预算并说明理由。
+- CI 按文件分片，tool/coverage_check.dart 查合并覆盖率。服务端 npm run coverage 只出报告。tool/ci_native_retry.sh 只在 sqlite3、wxscan 的 TFLite、libmpv 或漫画源码包下载与校验报错时整条重跑，最多三次。tool/apk_size_check.dart 查 arm64 profile 体积，有意增长在同一 PR 调预算并说明理由。
 
 # 平台与工具入口
 

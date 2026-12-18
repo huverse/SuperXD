@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -58,6 +59,8 @@ void main() {
   });
 
   testWidgets('开源许可页列出本项目 GPL、第三方组件，并可进入全部依赖许可', (tester) async {
+    // 漫画许可使声明超过 50 KiB，Flutter 在 isolate 解码，假时钟无法等待它返回。
+    await tester.runAsync(warmThirdPartyNotices);
     await pumpAbout(tester);
     await tester.tap(find.text('开源许可')); await tester.pumpAndSettle();
     expect(find.byType(ThirdPartyPage), findsOneWidget);
@@ -80,11 +83,12 @@ void main() {
   testWidgets('鸿蒙开源许可进场时按短片段绘制，保留完整可选的声明段落', (tester) async {
     debugCampusOhosOverride = true;
     addTearDown(() => debugCampusOhosOverride = null);
+    await tester.runAsync(warmThirdPartyNotices);
     await pumpAbout(tester);
     await tester.tap(find.text('开源许可'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 60));
-    // 独立读取原文，避免等待其他用例的假时钟里缓存的资源 Future。
+    // 独立读取原文，对照分片后的可选文本。
     final source = File('assets/third_party_notices.txt').readAsStringSync();
     final intro = find.textContaining('本文件说明');
     final text = tester.widget<Text>(intro);
@@ -101,8 +105,8 @@ void main() {
     expect(tester.widget<Text>(find.textContaining('Maple Mono NF CN')).data, isNotNull);
   });
 
-  testWidgets('许可登记包含本项目 GPL 全文与两套字体许可', (tester) async {
-    // 前面的用例在假时钟里读过声明文件，rootBundle 缓存的 Future 属于假时钟区，在真实异步区里等不到，先清缓存。
+  testWidgets('许可登记包含本项目 GPL 全文、字体与漫画原生组件', (tester) async {
+    // 独立验证 LicenseRegistry 读取完整资源。
     rootBundle.clear();
     registerCampusLicenses();
     // 大于 50KB 的资源经 compute 读取，要在真实异步区里等。
@@ -111,7 +115,15 @@ void main() {
     expect(textOf('SuperXD'), contains('GNU GENERAL PUBLIC LICENSE'));
     expect(textOf('Maple Mono NF CN'), contains('SIL Open Font License'));
     expect(textOf('Noto Serif SC'), contains('SIL OPEN FONT LICENSE'));
-    expect(textOf('SuperXD 第三方组件与改编来源'), contains('liquid_glass_widgets 1.25.2'));
-    expect(textOf('SuperXD 第三方组件与改编来源'), allOf(contains('@yidun/captcha'), contains('Microsoft Corporation')));
+    final notices = textOf('SuperXD 第三方组件与改编来源');
+    expect(notices, contains('liquid_glass_widgets 1.25.2'));
+    expect(notices, allOf(contains('@yidun/captcha'), contains('Microsoft Corporation')));
+    final manifest = jsonDecode(File('packages/superxd_manga_native/SOURCES_UPSTREAM.json').readAsStringSync()) as Map<String, dynamic>;
+    final sources = (manifest['sources'] as List<dynamic>).cast<Map<String, dynamic>>();
+    expect(notices, contains('superxd_manga_native'));
+    for (final source in sources) {
+      expect(notices, contains("${source['name']} ${source['version']}"));
+    }
+    expect(notices, contains('This software is based in part on the work of the Independent JPEG Group.'));
   });
 }
