@@ -1,0 +1,932 @@
+import 'dart:async';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
+import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
+
+import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/display_orientation.dart';
+import 'package:superxd/domain/manga_backup.dart';
+import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
+import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/native_glass.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
+import 'package:superxd/toolbox/manga/manga_history_view.dart';
+import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_viewport.dart';
+import 'package:superxd/toolbox/toolbox_runtime.dart';
+
+import 'toolbox_test_support.dart';
+
+class _Lease implements DisplayLease {
+  _Lease(this.owner, this.orientation, this.chrome);
+
+  final Object owner;
+  final DisplayOrientationRequest orientation;
+  final DisplayUiChrome chrome;
+  bool released = false;
+
+  @override
+  Future<void> get ready async {}
+
+  @override
+  Future<void> release() async => released = true;
+}
+
+class _Display implements DisplayOrientationPort {
+  final leases = <_Lease>[];
+  final privacy = <(Object, bool)>[];
+  Completer<void>? guard;
+
+  @override
+  DisplayLease acquire(Object owner, DisplayOrientationRequest orientation, DisplayUiChrome chrome) {
+    final lease = _Lease(owner, orientation, chrome);
+    leases.add(lease);
+    return lease;
+  }
+
+  @override
+  Future<void> setPrivacyCaptureSuppressed(Object owner, bool suppressed) async {
+    privacy.add((owner, suppressed));
+    if (suppressed) await guard?.future;
+  }
+}
+
+class _Awake extends WakelockPlusPlatformInterface {
+  bool on = false;
+
+  @override
+  Future<bool> get enabled async => on;
+
+  @override
+  Future<void> toggle({required bool enable}) async => on = enable;
+}
+
+// 按页索引交替红绿，宽图左红右蓝。由真实的纹理转换和画笔画到屏幕，核对双页顺序和滤镜。
+class _Page implements MangaReaderPageHandle {
+  _Page(this.index, this.probe);
+
+  final int index;
+  @override
+  final MangaReaderPageProbe probe;
+  final specs = <MangaReaderTileSpec>[];
+  bool closed = false;
+
+  @override
+  Future<MangaReaderTilePixels> decodeTile(MangaReaderTileSpec spec, MangaRequest request) async {
+    if (closed) throw StateError('关页后请求瓦片');
+    specs.add(spec);
+    final bytes = Uint8List(spec.byteLength);
+    for (var i = 0; i < bytes.length; i += 4) {
+      final x = spec.source.x + (i ~/ 4 % spec.outputWidth) * spec.sampleSize;
+      final channel = probe.width > probe.height ? (x < probe.width ~/ 2 ? 0 : 2) : index % 2;
+      bytes[i + channel] = 255;
+      bytes[i + 3] = 255;
+    }
+    return MangaReaderTilePixels(pixels: bytes, width: spec.outputWidth, height: spec.outputHeight, stride: spec.outputWidth * 4);
+  }
+
+  @override
+  Future<void> close() async => closed = true;
+}
+
+const _pages = 7;
+
+MangaChapterRecord _chapter(int id) => MangaChapterRecord(
+  id: id,
+  mangaId: 11,
+  data: BackupChapter(url: 'book/$id', name: '合成第$id话', chapterNumber: id.toDouble()),
+  pageCount: _pages,
+);
+
+class _Workspace extends Fake implements MangaWorkspacePort {
+  var prefs = const MangaReaderPreferences(mode: MangaReadingMode.ltr);
+  var book = const MangaBookReaderSettings();
+  var probe = const MangaReaderPageProbe(width: 256, height: 416);
+  MangaChapterAnchor? anchor;
+  int? recent;
+  int missingAfter = 0;
+  bool failPage = false;
+  final handles = <_Page>[];
+  final commits = <MangaReaderProgressCommit>[];
+  final bookmarks = <(int, bool?)>[];
+  final covers = <(int, int, int)>[];
+
+  @override
+  Future<MangaReaderPreferences> readerPreferences() async => prefs;
+
+  @override
+  Future<void> saveReaderPreferences(MangaReaderPreferences value) async => prefs = value;
+
+  @override
+  Future<MangaBookReaderSettings> bookReaderSettings(int mangaId) async => book;
+
+  @override
+  Future<void> saveBookReaderSettings(int mangaId, MangaBookReaderSettings value) async => book = value;
+
+  @override
+  Future<MangaRecord> manga(int mangaId) async => MangaRecord(
+    id: mangaId,
+    recentChapterId: recent,
+    data: BackupManga(source: MihonSourceId.local, title: '星海', url: 'book'),
+  );
+
+  @override
+  Future<List<MangaChapterRecord>> chapters(
+    int mangaId, {
+    MangaChapterFilter filter = const MangaChapterFilter(),
+    int offset = 0,
+    int limit = 100,
+  }) async => [_chapter(1), _chapter(2)];
+
+  @override
+  Future<List<MangaHistoryRecord>> history({String query = '', int offset = 0, int limit = 100}) async => [
+    MangaHistoryRecord(
+      chapterId: recent ?? 2,
+      mangaId: 11,
+      title: '星海',
+      chapterName: _chapter(recent ?? 2).name,
+      readAt: 1700000000000,
+      readDuration: 4000,
+    ),
+  ];
+
+  @override
+  Future<MangaReaderChapterSession> openChapter(
+    int chapterId, {
+    MangaChapterFilter filter = const MangaChapterFilter(sort: MangaChapterSort.number),
+    Future<void>? cancel,
+  }) async => MangaReaderChapterSession(
+    chapter: _chapter(chapterId),
+    pages: List.generate(_pages, (i) => MangaReaderPageDescriptor(pageIndex: i, name: '$i.png')),
+    revision: 'revision-$chapterId',
+    anchor: anchor,
+    missingAfter: missingAfter,
+    next: chapterId == 1 ? _chapter(2) : null,
+    previous: chapterId == 2 ? _chapter(1) : null,
+  );
+
+  @override
+  Future<MangaReaderPageHandle> openReaderPage(int chapterId, int pageIndex, MangaRequest request) async {
+    if (pageIndex == 0 && failPage) throw const FormatException('损坏的测试页');
+    final handle = _Page(pageIndex, probe);
+    handles.add(handle);
+    return handle;
+  }
+
+  @override
+  Future<MangaWriteOutcome> commitReadingProgress(MangaReaderProgressCommit commit) async {
+    recent = commit.chapterId;
+    commits.add(commit);
+    return MangaWriteOutcome.applied;
+  }
+
+  @override
+  Future<void> setChapter(int chapterId, {bool? read, bool? bookmark}) async => bookmarks.add((chapterId, bookmark));
+
+  @override
+  Future<void> setCoverFromPage(int mangaId, int chapterId, int pageIndex) async => covers.add((mangaId, chapterId, pageIndex));
+}
+
+final _viewport = find.byType(MangaReaderViewport);
+final _progress = find.byKey(const ValueKey('manga-reader-progress'));
+const _capture = ValueKey('reader-sample');
+
+MangaReaderController _reader(WidgetTester tester) => tester.widget<MangaReaderViewport>(_viewport).controller;
+
+// 纹理上传需要引擎回调。只推进假时钟会让加载动画一直占用帧。
+Future<void> _settle(WidgetTester tester) async {
+  for (var i = 0; i < 200; i++) {
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 3)));
+    await tester.pump(const Duration(milliseconds: 32));
+    if (!tester.binding.hasScheduledFrame) return;
+  }
+  fail('等待界面与瓦片收尾超时');
+}
+
+// 退页先停原生工作，等纹理转换收尾和控制器释放章节后再销毁服务。
+Future<void> _waitForClose(WidgetTester tester, MangaReaderController reader) async {
+  for (var i = 0; i < 300 && reader.session != null; i++) {
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 3)));
+    await tester.pump();
+  }
+  expect(reader.session, isNull);
+  await tester.pump();
+}
+
+Future<void> _tap(WidgetTester tester, Finder target) async {
+  if (target.hitTestable().evaluate().isEmpty) {
+    await tester.ensureVisible(target);
+    await _settle(tester);
+  }
+  await tester.tap(target);
+  await _settle(tester);
+}
+
+// 手势识别器需等双击窗口走完才派发单击。
+Future<void> _tapCanvas(WidgetTester tester, Offset point) async {
+  await tester.tapAt(point);
+  await tester.pump(const Duration(milliseconds: 400));
+  await _settle(tester);
+}
+
+// 等引擎异步生成真正的 ui.Image。测试时钟只推进一小步，避免跨过进度防抖窗口。
+Future<ui.Image> _tile(WidgetTester tester, _Workspace workspace, int index) async {
+  for (var i = 0; i < 300; i++) {
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 3)));
+    await tester.pump(const Duration(milliseconds: 1));
+    if (_viewport.evaluate().isEmpty) continue;
+    final reader = _reader(tester);
+    for (final page in workspace.handles.where((handle) => handle.index == index)) {
+      for (final spec in page.specs) {
+        final image = reader.image(index, spec);
+        if (image != null) {
+          await tester.pump();
+          return image;
+        }
+      }
+    }
+  }
+  fail('第 ${index + 1} 页未生成纹理');
+}
+
+Future<(int, int, int)> _pixel(WidgetTester tester, {double x = 0.5, double y = 0.5}) async {
+  final boundary = tester.renderObject<RenderRepaintBoundary>(find.byKey(_capture));
+  return (await tester.runAsync(() async {
+    final image = await boundary.toImage();
+    try {
+      final data = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+      final i = ((image.height * y).floor() * image.width + (image.width * x).floor()) * 4;
+      return (data.getUint8(i), data.getUint8(i + 1), data.getUint8(i + 2));
+    } finally {
+      image.dispose();
+    }
+  }))!;
+}
+
+void main() {
+  late _Workspace workspace;
+  late _Display display;
+  late _Awake awake;
+  late MangaService service;
+  late ToolboxRuntime runtime;
+  final messenger = TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+  const brightness = MethodChannel('github.com/aaassseee/screen_brightness');
+  final brightnessCalls = <MethodCall>[];
+
+  setUp(() {
+    workspace = _Workspace();
+    display = _Display();
+    runtime = ToolboxRuntime(catalog: (_) => const [], displayOrientation: display);
+    service = MangaService(workspace: workspace, publisher: FakePublisher());
+    final original = wakelockPlusPlatformInstance;
+    awake = _Awake();
+    wakelockPlusPlatformInstance = awake;
+    brightnessCalls.clear();
+    messenger.setMockMethodCallHandler(brightness, (call) async {
+      brightnessCalls.add(call);
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(brightness, null);
+      wakelockPlusPlatformInstance = original;
+      service.dispose();
+    });
+  });
+
+  Future<void> open(WidgetTester tester, {Widget? home, bool narrow = false}) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = narrow ? const Size(360, 730) : const Size(412, 820);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(narrow ? 1.3 : 1)),
+          child: RepaintBoundary(key: _capture, child: child),
+        ),
+        home: home ?? MangaReaderPage(runtime: runtime, service: service, chapterId: 1),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+  }
+
+  Future<void> close(WidgetTester tester) async {
+    final reader = _viewport.evaluate().isNotEmpty ? _reader(tester) : null;
+    await tester.pumpWidget(const SizedBox());
+    if (reader != null) await _waitForClose(tester, reader);
+    expect(display.leases.where((lease) => !lease.released), isEmpty);
+    expect(workspace.handles.where((handle) => !handle.closed), isEmpty);
+    expect(awake.on, isFalse);
+  }
+
+  for (final (mode, drag) in [
+    (MangaReadingMode.ltr, const Offset(-220, 0)),
+    (MangaReadingMode.rtl, const Offset(220, 0)),
+    (MangaReadingMode.vertical, const Offset(0, -410)),
+    (MangaReadingMode.webtoon, const Offset(0, -600)),
+    (MangaReadingMode.continuousVertical, const Offset(0, -600)),
+  ]) {
+    testWidgets('${mode.name} 按阅读方向滑动，绘出下一页并释放纹理', (tester) async {
+      workspace.prefs = workspace.prefs.copyWith(mode: mode);
+      await open(tester);
+      final reader = _reader(tester);
+      final first = await _tile(tester, workspace, 0);
+      expect(reader.mode, mode);
+      expect(reader.pageIndex, 0);
+      expect(await _pixel(tester), (255, 0, 0));
+      final center = tester.getCenter(_viewport);
+      await tester.timedDragFrom(center - drag / 2, drag, const Duration(milliseconds: 800));
+      await _settle(tester);
+      final second = await _tile(tester, workspace, 1);
+      expect(reader.pageIndex, 1);
+      expect(await _pixel(tester), (0, 255, 0));
+      await close(tester);
+      expect(first.debugDisposed, isTrue);
+      expect(second.debugDisposed, isTrue);
+    });
+  }
+
+  testWidgets('中间收放工具栏，两侧热区与键盘、音量键按方向翻页', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(volumeKeys: true);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final center = tester.getCenter(_viewport);
+    expect(find.byTooltip('返回'), findsOneWidget);
+    expect(find.byTooltip('阅读模式'), findsOneWidget);
+    await _tapCanvas(tester, center);
+    expect(find.byTooltip('返回').hitTestable(), findsNothing);
+    expect(find.byTooltip('阅读模式').hitTestable(), findsNothing);
+    await _tapCanvas(tester, center + const Offset(170, 0));
+    expect(_reader(tester).pageIndex, 1);
+    await _tapCanvas(tester, center - const Offset(170, 0));
+    expect(_reader(tester).pageIndex, 0);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await _settle(tester);
+    expect(_reader(tester).pageIndex, 1);
+    await tester.sendKeyEvent(LogicalKeyboardKey.audioVolumeDown);
+    await _tile(tester, workspace, 2);
+    expect(_reader(tester).pageIndex, 2);
+    await _tapCanvas(tester, center);
+    await _tap(tester, find.byTooltip('添加书签'));
+    expect(workspace.bookmarks, [(1, true)]);
+    expect(find.byTooltip('取消书签'), findsOneWidget);
+    await close(tester);
+  });
+
+  for (final gesture in ['双击', '双指']) {
+    testWidgets('$gesture放大后左右平移不误触翻页，再次双击恢复翻页', (tester) async {
+      await open(tester);
+      await _tile(tester, workspace, 0);
+      final center = tester.getCenter(_viewport);
+      Future<void> doubleTap() async {
+        await tester.tapAt(center);
+        await tester.pump(const Duration(milliseconds: 80));
+        await tester.tapAt(center);
+        await _settle(tester);
+      }
+
+      if (gesture == '双指') {
+        final left = await tester.startGesture(center - const Offset(40, 0), pointer: 1);
+        final right = await tester.startGesture(center + const Offset(40, 0), pointer: 2);
+        for (var i = 0; i < 5; i++) {
+          await left.moveBy(const Offset(-20, 0));
+          await right.moveBy(const Offset(20, 0));
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        await left.up();
+        await right.up();
+        await _settle(tester);
+      } else {
+        await doubleTap();
+      }
+      await tester.dragFrom(center, const Offset(-160, 0));
+      await _settle(tester);
+      expect(_reader(tester).pageIndex, 0);
+      await doubleTap();
+      await tester.dragFrom(center, const Offset(-160, 0));
+      await _settle(tester);
+      expect(_reader(tester).pageIndex, 1);
+      await close(tester);
+    });
+  }
+
+  for (final position in MangaProgressPosition.values) {
+    testWidgets('${position.name} 进度条按住只预览，松手才跳页', (tester) async {
+      workspace.prefs = workspace.prefs.copyWith(progressPosition: position);
+      await open(tester);
+      await _tile(tester, workspace, 0);
+      final center = tester.getCenter(_progress);
+      if (position == MangaProgressPosition.verticalLeft) expect(center.dx, lessThan(100));
+      if (position == MangaProgressPosition.verticalRight) expect(center.dx, greaterThan(300));
+      final drag = await tester.startGesture(center);
+      await tester.pump();
+      expect(find.text('4 / 7'), findsOneWidget);
+      expect(_reader(tester).pageIndex, 0);
+      await drag.up();
+      await _tile(tester, workspace, 3);
+      await _settle(tester);
+      expect(_reader(tester).pageIndex, 3);
+      expect(find.text('4 / 7'), findsOneWidget);
+      final cancel = await tester.startGesture(center);
+      await cancel.moveBy(position == MangaProgressPosition.horizontal ? const Offset(45, 0) : const Offset(0, 90));
+      await tester.pump();
+      expect(find.text('4 / 7'), findsNothing);
+      await cancel.cancel();
+      await _settle(tester);
+      expect(_reader(tester).pageIndex, 3);
+      expect(find.text('4 / 7'), findsOneWidget);
+      await close(tester);
+    });
+  }
+
+  testWidgets('双页按 RTL 右起，长按左侧仅设置左页为封面，纠偏改为单独首页', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.rtl, doublePageMode: MangaDoublePageMode.always);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    await _tile(tester, workspace, 1);
+    expect(await _pixel(tester, x: .75), (255, 0, 0));
+    expect(await _pixel(tester, x: .25), (0, 255, 0));
+    expect(_reader(tester).pageIndex, 1);
+    await tester.longPressAt(tester.getCenter(_viewport) - const Offset(100, 0));
+    await _settle(tester);
+    await _tap(tester, find.text('设为封面'));
+    expect(workspace.covers, isEmpty);
+    await _tap(tester, find.text('设置'));
+    expect(workspace.covers, [(11, 1, 1)]);
+    await _tap(tester, find.byTooltip('双页纠偏'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(workspace.book.doublePageShift, isTrue);
+    expect(_reader(tester).pageIndex, 0);
+    expect(await _pixel(tester, x: .25), (255, 0, 0));
+    await close(tester);
+  });
+
+  testWidgets('奇数宽图拆分按半页上报，旋转使用原图左右两侧', (tester) async {
+    workspace.probe = const MangaReaderPageProbe(width: 511, height: 300);
+    workspace.prefs = workspace.prefs.copyWith(widePageMode: MangaWidePageMode.split);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    expect(await _pixel(tester), (255, 0, 0));
+    reader.step(true);
+    await _settle(tester);
+    expect(await _pixel(tester), (0, 0, 255));
+    await reader.flushProgress();
+    expect(workspace.commits.last.anchor.half, PageHalf.right);
+    expect(workspace.commits.last.anchor.x, greaterThan(0.5));
+    expect(workspace.commits.last.anchor.pageIndex, 0);
+    await reader.updatePreferences(reader.preferences.copyWith(widePageMode: MangaWidePageMode.rotateCw));
+    await _settle(tester);
+    expect(await _pixel(tester, y: .25), (255, 0, 0));
+    expect(await _pixel(tester, y: .75), (0, 0, 255));
+    await close(tester);
+  });
+
+  testWidgets('章末过渡显示缺章，可退回或确认继续下一章', (tester) async {
+    workspace.missingAfter = 3;
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    reader.jumpToPage(_pages - 1);
+    await _tile(tester, workspace, _pages - 1);
+    reader.step(true);
+    await _settle(tester);
+    expect(find.text('中间缺少 3 章'), findsOneWidget);
+    expect(find.textContaining('合成第2话'), findsOneWidget);
+    await _tapCanvas(tester, tester.getCenter(find.text('返回本章')));
+    expect(find.text('中间缺少 3 章'), findsNothing);
+    expect(reader.session!.chapter.id, 1);
+    expect(reader.pageIndex, _pages - 1);
+    reader.step(true);
+    await _settle(tester);
+    await _tapCanvas(tester, tester.getCenter(find.text('进入下一章')));
+    await _tile(tester, workspace, 0);
+    expect(reader.session!.chapter.id, 2);
+    expect(reader.pageIndex, 0);
+    await close(tester);
+  });
+
+  testWidgets('自动翻页触屏立即暂停，松开后不自行恢复', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(autoScrollSeconds: 2);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    await _tap(tester, find.byTooltip('自动滚动'));
+    final reader = _reader(tester);
+    expect(reader.autoScrolling, isTrue);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(reader.pageIndex, 1);
+    final touch = await tester.startGesture(tester.getCenter(_viewport));
+    await tester.pump();
+    expect(reader.autoScrolling, isFalse);
+    await touch.up();
+    await tester.pump(const Duration(seconds: 5));
+    expect(reader.pageIndex, 1);
+    await close(tester);
+  });
+
+  testWidgets('滤镜叠在瓦片上，灰阶、反色、负亮度均改变画面像素，退出重置亮度', (tester) async {
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    expect(await _pixel(tester), (255, 0, 0));
+    final reader = _reader(tester);
+    await reader.updatePreferences(reader.preferences.copyWith(grayscale: true));
+    await _settle(tester);
+    final gray = await _pixel(tester);
+    expect(gray.$1, inExclusiveRange(5, 120));
+    expect(gray.$1, gray.$2);
+    expect(gray.$2, gray.$3);
+    await reader.updatePreferences(reader.preferences.copyWith(grayscale: false, invertColors: true));
+    await _settle(tester);
+    expect(await _pixel(tester), (0, 255, 255));
+    await reader.updatePreferences(reader.preferences.copyWith(customBrightness: true, brightness: -0.5));
+    await _settle(tester);
+    final dim = await _pixel(tester);
+    expect(dim.$1, 0);
+    expect(dim.$2, inExclusiveRange(0, 240));
+    expect(dim.$3, dim.$2);
+    await reader.updatePreferences(reader.preferences.copyWith(brightness: 0.75));
+    await _settle(tester);
+    expect(brightnessCalls.last.method, 'setApplicationScreenBrightness');
+    expect(brightnessCalls.last.arguments, {'brightness': 0.75});
+    await close(tester);
+    expect(brightnessCalls.last.method, 'resetApplicationScreenBrightness');
+  });
+
+  testWidgets('读不到原图时不记进度，手动重载恢复后再写入', (tester) async {
+    workspace.failPage = true;
+    await open(tester);
+    await _settle(tester);
+    expect(find.text('重新加载'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+    expect(workspace.commits, isEmpty);
+    workspace.failPage = false;
+    await _tap(tester, find.text('重新加载'));
+    await _tile(tester, workspace, 0);
+    expect(await _pixel(tester), (255, 0, 0));
+    await close(tester);
+    expect(workspace.commits.last.anchor.pageIndex, 0);
+  });
+
+  testWidgets('墨水屏刷新仅在翻页时闪白，设置半透明叠色后实际像素混合', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(eInk: true, filterColor: 0x800000ff);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final mixed = await _pixel(tester);
+    expect(mixed.$1, closeTo(127, 1));
+    expect(mixed.$2, 0);
+    expect(mixed.$3, closeTo(128, 1));
+    final reader = _reader(tester);
+    reader.step(true);
+    await _tile(tester, workspace, 1);
+    await tester.pump();
+    expect(await _pixel(tester), (255, 255, 255));
+    await tester.pump(const Duration(milliseconds: 200));
+    final restored = await _pixel(tester);
+    expect(restored.$1, 0);
+    expect(restored.$2, closeTo(127, 1));
+    expect(restored.$3, closeTo(128, 1));
+    await close(tester);
+  });
+
+  testWidgets('单漫快捷切换阅读模式和横屏，旧租约释放，离页退出沉浸', (tester) async {
+    await open(tester, narrow: true);
+    await _tile(tester, workspace, 0);
+    await _tap(tester, find.byTooltip('阅读模式'));
+    await _tap(tester, find.text('从右到左'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(workspace.book.mode, MangaReadingMode.rtl);
+    expect(_reader(tester).mode, MangaReadingMode.rtl);
+    await _tap(tester, find.byTooltip('屏幕方向'));
+    await _tap(tester, find.text('横屏'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(workspace.book.orientation, MangaReaderOrientation.landscape);
+    final active = display.leases.where((lease) => !lease.released).single;
+    expect(active.orientation, DisplayOrientationRequest.landscape);
+    expect(active.chrome, DisplayUiChrome.immersiveSticky);
+    tester.view.physicalSize = const Size(730, 360);
+    await _settle(tester);
+    expect(find.byTooltip('阅读设置').hitTestable(), findsOneWidget);
+    await close(tester);
+  });
+
+  testWidgets('隐身先等待安卓禁采，再显示内容，翻页、退后台和退出均不写进度', (tester) async {
+    debugCampusOsOverride = CampusOs.android;
+    addTearDown(() => debugCampusOsOverride = null);
+    workspace.prefs = workspace.prefs.copyWith(incognito: true);
+    final guard = display.guard = Completer<void>();
+    await open(tester);
+    expect(display.privacy.single.$2, isTrue);
+    expect(_viewport, findsNothing);
+    expect(find.text('合成第1话'), findsNothing);
+    guard.complete();
+    await tester.pump();
+    await tester.pump();
+    await _tile(tester, workspace, 0);
+    expect(tester.widget<CampusPrivacyGuard>(find.byType(CampusPrivacyGuard)).enabled, isTrue);
+    _reader(tester).jumpToPage(4);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 3));
+    expect(_reader(tester).pageIndex, 4);
+    await pauseAndResume(tester);
+    await close(tester);
+    expect(display.privacy.last, (display.privacy.first.$1, false));
+    expect(workspace.commits, isEmpty);
+  });
+
+  testWidgets('安卓隐身保护失败时保留遮挡，重试通过后才呈现内容', (tester) async {
+    debugCampusOsOverride = CampusOs.android;
+    addTearDown(() => debugCampusOsOverride = null);
+    workspace.prefs = workspace.prefs.copyWith(incognito: true);
+    display.guard = Completer<void>();
+    await open(tester);
+    display.guard!.completeError(StateError('未取得防截屏权限'));
+    await tester.pump();
+    await tester.pump();
+    expect(_viewport, findsNothing);
+    expect(find.text('合成第1话'), findsNothing);
+    display.guard = null;
+    await _tap(tester, find.text('重试'));
+    await _tile(tester, workspace, 0);
+    expect(display.privacy.where((entry) => entry.$2), hasLength(2));
+    await close(tester);
+    expect(display.privacy.last.$2, isFalse);
+    expect(workspace.commits, isEmpty);
+  });
+
+  testWidgets('鸿蒙隐身使用防窥窗口，退出销毁遮罩，顺手控件取消订阅', (tester) async {
+    debugCampusOsOverride = CampusOs.ohos;
+    debugCampusOhosOverride = true;
+    final events = <String>[];
+    const channels = [
+      MethodChannel('superxd/anti_peep'),
+      MethodChannel('superxd/anti_peep_events'),
+      MethodChannel('superxd/smart_reach'),
+      MethodChannel('superxd/smart_reach_events'),
+    ];
+    for (final channel in channels) {
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        events.add('${channel.name}/${call.method}');
+        return null;
+      });
+    }
+    addTearDown(() {
+      CampusSmartReach.resetForTest();
+      for (final channel in channels) {
+        messenger.setMockMethodCallHandler(channel, null);
+      }
+      debugCampusOsOverride = null;
+      debugCampusOhosOverride = null;
+    });
+    workspace.prefs = workspace.prefs.copyWith(incognito: true);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    expect(events, contains('superxd/anti_peep/pushPrivacy'));
+    expect(events, contains('superxd/smart_reach_events/listen'));
+    await messenger.handlePlatformMessage('superxd/anti_peep_events', const StandardMethodCodec().encodeSuccessEnvelope('hide'), (_) {});
+    await tester.pump();
+    expect(find.text('已开启防窥遮罩'), findsOneWidget);
+    await close(tester);
+    expect(events, contains('superxd/anti_peep/popPrivacy'));
+    expect(events, contains('superxd/smart_reach_events/cancel'));
+    expect(workspace.commits, isEmpty);
+  });
+
+  testWidgets('设置三页签窄屏大字可用，隐身开关与窗口同步，滤镜立即生效', (tester) async {
+    debugCampusOsOverride = CampusOs.android;
+    addTearDown(() => debugCampusOsOverride = null);
+    await open(tester, narrow: true);
+    await _tile(tester, workspace, 0);
+    await _tap(tester, find.byTooltip('阅读设置'));
+    expect(find.text('模式'), findsOneWidget);
+    await _tap(tester, find.text('通用'));
+    await _tap(tester, find.text('隐身阅读'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(display.privacy.last.$2, isTrue);
+    expect(workspace.prefs.incognito, isTrue);
+    await _tap(tester, find.text('隐身阅读'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(display.privacy.last.$2, isFalse);
+    expect(workspace.prefs.incognito, isFalse);
+    await _tap(tester, find.text('滤镜与显示'));
+    await _tap(tester, find.text('灰阶'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(workspace.prefs.grayscale, isTrue);
+    await _tap(tester, find.byTooltip('关闭'));
+    expect(find.text('灰阶'), findsNothing);
+    await close(tester);
+  });
+
+  testWidgets('翻页防抖，后台与换章立即写锚点，恢复前台后可继续读，末页即时标记', (tester) async {
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    expect(awake.on, isTrue);
+    reader.jumpToPage(1);
+    await _tile(tester, workspace, 1);
+    await tester.pump(const Duration(seconds: 1));
+    reader.jumpToPage(2);
+    await _tile(tester, workspace, 2);
+    await tester.pump(const Duration(milliseconds: 1500));
+    expect(workspace.commits, isEmpty);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(workspace.commits.single.anchor.pageIndex, 2);
+    reader.jumpToPage(3);
+    await _tile(tester, workspace, 3);
+    await pauseAndResume(
+      tester,
+      paused: () {
+        expect(workspace.commits.last.anchor.pageIndex, 3);
+        expect(awake.on, isFalse);
+      },
+    );
+    reader.jumpToPage(4);
+    await _tile(tester, workspace, 4);
+    await _tap(tester, find.byTooltip('下一章'));
+    await _tile(tester, workspace, 0);
+    expect(workspace.commits.last.chapterId, 1);
+    expect(workspace.commits.last.anchor.pageIndex, 4);
+    expect(reader.session!.chapter.id, 2);
+    reader.jumpToPage(_pages - 1);
+    await _tile(tester, workspace, _pages - 1);
+    await tester.pump();
+    expect(workspace.commits.last.chapterId, 2);
+    expect(workspace.commits.last.completed, isTrue);
+    await close(tester);
+  });
+
+  testWidgets('音量反向与 RTL 翻页，关闭硬件接管后不吞按键，打开设置时不能继续翻页', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(volumeKeys: true, invertVolume: true, mode: MangaReadingMode.rtl);
+    await open(tester);
+    final reader = _reader(tester);
+    await _tile(tester, workspace, 0);
+    await tester.sendKeyEvent(LogicalKeyboardKey.audioVolumeUp);
+    await _settle(tester);
+    expect(reader.pageIndex, 1);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await _tile(tester, workspace, 2);
+    expect(reader.pageIndex, 2);
+    await tester.sendKeyEvent(LogicalKeyboardKey.audioVolumeDown);
+    await _settle(tester);
+    expect(reader.pageIndex, 1);
+    await _tap(tester, find.byTooltip('阅读设置'));
+    await tester.sendKeyEvent(LogicalKeyboardKey.audioVolumeDown);
+    await _settle(tester);
+    expect(reader.pageIndex, 1);
+    await _tap(tester, find.byTooltip('关闭'));
+    await reader.updatePreferences(reader.preferences.copyWith(volumeKeys: false));
+    expect(await tester.sendKeyEvent(LogicalKeyboardKey.audioVolumeUp), isFalse);
+    await _settle(tester);
+    expect(reader.pageIndex, 1);
+    await close(tester);
+  });
+
+  testWidgets('真横屏、反向竖屏和普通系统栏快速切换，最终只保留最新租约', (tester) async {
+    await open(tester);
+    final reader = _reader(tester);
+    await _tile(tester, workspace, 0);
+    for (final mode in [...MangaReaderOrientation.values, ...MangaReaderOrientation.values]) {
+      unawaited(reader.updateBook(reader.book.copyWith(orientation: mode)));
+    }
+    await reader.updatePreferences(reader.preferences.copyWith(fullscreen: false));
+    await _settle(tester);
+    final lease = display.leases.where((l) => !l.released).single;
+    expect(lease.orientation, DisplayOrientationRequest.reversePortrait);
+    expect(lease.chrome, DisplayUiChrome.edgeToEdge);
+    await close(tester);
+  });
+
+  testWidgets('用户还在等待保护时退页，后续回包不能重新上屏', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(incognito: true);
+    display.guard = Completer<void>();
+    await open(tester);
+    expect(_viewport, findsNothing);
+    await close(tester);
+    expect(display.privacy.last.$2, isFalse);
+    display.guard!.complete();
+    await tester.pump();
+    expect(display.privacy.last.$2, isFalse);
+    expect(workspace.handles, isEmpty);
+  });
+
+  testWidgets('iOS 页面横向右滑优先 RTL 翻页', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.rtl);
+    await open(
+      tester,
+      home: MangaDetailPage(runtime: runtime, service: service, mangaId: 11),
+    );
+    await _tap(tester, find.text('开始阅读'));
+    await _tile(tester, workspace, 0);
+    final center = tester.getCenter(_viewport);
+    await tester.timedDragFrom(center - const Offset(140, 0), const Offset(280, 0), const Duration(milliseconds: 900));
+    await _settle(tester);
+    expect(_viewport, findsOneWidget);
+    expect(_reader(tester).pageIndex, 1);
+    await close(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('超长条漫从原图锚点恢复，向下滚动只解新增瓦片，离页保存新坐标', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.webtoon);
+    workspace.probe = const MangaReaderPageProbe(width: 412, height: 100000);
+    workspace.anchor = const MangaChapterAnchor(pageIndex: 2, revision: 'revision-1', sequence: 10, y: 0.6);
+    await open(tester);
+    await _tile(tester, workspace, 2);
+    final reader = _reader(tester);
+    expect(reader.pageIndex, 2);
+    List<MangaReaderTileSpec> tiles() => workspace.handles.where((h) => h.index == 2).expand((h) => h.specs).toList();
+    expect(tiles().any((spec) => (spec.core.y - 60000).abs() < 1024), isTrue);
+    await tester.timedDragFrom(const Offset(206, 670), const Offset(0, -500), const Duration(milliseconds: 500));
+    await _settle(tester);
+    final prior = tester.state(_viewport);
+    display.guard = Completer<void>();
+    reader.setIncognito(true);
+    await tester.pump();
+    expect(_viewport, findsNothing);
+    expect(find.text('合成第1话'), findsNothing);
+    display.guard!.complete();
+    await _settle(tester);
+    expect(tester.state(_viewport), same(prior));
+    final before = workspace.commits.last.anchor;
+    expect(before.y, greaterThan(.6));
+    expect(display.privacy.last.$2, isTrue);
+    reader.setIncognito(false);
+    await _settle(tester);
+    expect(display.privacy.last.$2, isFalse);
+    await close(tester);
+    expect(workspace.commits.last.anchor.sequence, greaterThan(before.sequence));
+    expect(workspace.commits.last.anchor.y, closeTo(before.y, .0001));
+    expect(tiles().length, lessThan(16), reason: '不应解出约两百块的整页');
+    expect(tiles().every((spec) => spec.outputWidth <= 514 && spec.outputHeight <= 514), isTrue);
+    expect(workspace.commits.last.anchor.pageIndex, 2);
+    expect(workspace.commits.last.anchor.y, greaterThan(.6));
+    expect(workspace.commits.last.anchor.sequence, greaterThan(10));
+  });
+
+  for (final (source, label, chapter) in [('首次详情', '开始阅读', 1), ('最近详情', '继续阅读', 2), ('章节行', '合成第2话', 2), ('历史', '继续阅读', 2)]) {
+    testWidgets('$source 直达对应章节，返回时释放方向租约并保存进度', (tester) async {
+      workspace.recent = source == '最近详情' ? 2 : null;
+      await open(
+        tester,
+        home: source == '历史'
+            ? Scaffold(
+                body: MangaHistoryView(runtime: runtime, service: service),
+              )
+            : MangaDetailPage(runtime: runtime, service: service, mangaId: 11),
+      );
+      await _tap(tester, find.text(label));
+      await _tile(tester, workspace, 0);
+      expect(_reader(tester).session!.chapter.id, chapter);
+      expect(display.leases.last.released, isFalse);
+      if (source == '历史') {
+        await _tap(tester, find.byTooltip('上一章'));
+        await _tile(tester, workspace, 0);
+        expect(_reader(tester).session!.chapter.id, 1);
+      }
+      _reader(tester).jumpToPage(2);
+      await _tile(tester, workspace, 2);
+      final current = _reader(tester);
+      await _tap(tester, find.byTooltip('返回'));
+      await _waitForClose(tester, current);
+      await _settle(tester);
+      expect(_viewport, findsNothing);
+      expect(find.text('继续阅读'), findsOneWidget);
+      if (source == '历史') {
+        expect(find.text('合成第1话'), findsOneWidget);
+        expect(find.text('合成第2话'), findsNothing);
+      }
+      expect(workspace.commits.last.chapterId, source == '历史' ? 1 : chapter);
+      expect(workspace.commits.last.anchor.pageIndex, 2);
+      expect(display.leases.last.released, isTrue);
+      await close(tester);
+    });
+  }
+}
+
+Future<void> pauseAndResume(WidgetTester tester, {VoidCallback? paused}) async {
+  void change(AppLifecycleState state) => tester.binding.handleAppLifecycleStateChanged(state);
+  change(AppLifecycleState.inactive);
+  change(AppLifecycleState.hidden);
+  change(AppLifecycleState.paused);
+  try {
+    await tester.pump();
+    paused?.call();
+  } finally {
+    change(AppLifecycleState.hidden);
+    change(AppLifecycleState.inactive);
+    change(AppLifecycleState.resumed);
+    await tester.pump();
+  }
+}

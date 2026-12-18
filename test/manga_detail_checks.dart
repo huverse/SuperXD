@@ -6,6 +6,7 @@ import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -75,6 +76,11 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   Future<void> markPreviousRead(int chapterId) async => previous = chapterId;
 }
 
+Finder chapterActions(String title) => find.descendant(
+  of: find.ancestor(of: find.text(title), matching: find.byType(CampusSurface)),
+  matching: find.byTooltip('章节操作'),
+);
+
 void main() {
   late _Workspace workspace;
   Future<void> open(WidgetTester tester) async {
@@ -100,8 +106,8 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  Future<void> tap(WidgetTester tester, String label) async {
-    final target = find.text(label);
+  Future<void> tap(WidgetTester tester, String label, {bool preview = false}) async {
+    final target = preview ? chapterActions(label) : find.text(label);
     if (target.hitTestable().evaluate().isEmpty) {
       await tester.ensureVisible(target);
       await tester.pumpAndSettle();
@@ -117,7 +123,7 @@ void main() {
     expect(workspace.offsets, [0, 49]);
     expect(find.text('可能缺少 3 话').hitTestable(), findsOneWidget);
     expect(find.text('章节 50').hitTestable(), findsOneWidget);
-    await tap(tester, '章节 50');
+    await tap(tester, '章节 50', preview: true);
     expect(find.textContaining('p1.png'), findsOneWidget);
     await tap(tester, '标记此前已读');
     expect(workspace.previous, isNull);
@@ -144,16 +150,16 @@ void main() {
 
   testWidgets('标记未读前仅在有阅读页码时确认，取消不写入', (tester) async {
     await open(tester);
-    await tap(tester, '章节 1');
+    await tap(tester, '章节 1', preview: true);
     await tap(tester, '标记未读');
     expect(find.text('将重置本章阅读页码，保留历史和书签。'), findsOneWidget);
     await tap(tester, '取消');
     expect(workspace.readChanges, isEmpty);
-    await tap(tester, '章节 1');
+    await tap(tester, '章节 1', preview: true);
     await tap(tester, '标记未读');
     await tap(tester, '标记未读');
     expect(workspace.readChanges, [(1, false)]);
-    await tap(tester, '章节 2');
+    await tap(tester, '章节 2', preview: true);
     await tap(tester, '标记未读');
     expect(workspace.readChanges, [(1, false), (2, false)]);
   });

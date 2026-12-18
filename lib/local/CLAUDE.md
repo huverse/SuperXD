@@ -5,24 +5,31 @@
 # 文件职责
 
 - manga_native_adapter.dart 的 MangaNativeArchiveAdapter 从注入的句柄解析器读取本机归档，提取到临时目录，PageLease 只读且随取消或释放清理。MangaNativeImageService 按租约探测和解码瓦片。
-- 两者在工作 isolate 调用 superxd_manga_native，排队和执行共用 MangaRequest 时限，取消传到原生标记。预算、格式与内存边界见包内 README.md。
+- 两者在工作 isolate 调用 superxd_manga_native，排队和执行共用 MangaRequest 时限，取消传到原生标记。常规任务与巨图解码分别由 _slots 和 _giantSlots 限并发。原生内存边界见包内 README.md。
+- manga_reader_codec.dart 持有阅读页句柄。目录图片直读，归档页用只读租约。瓦片预算见 _tileRequest，巨图拒绝整帧解码。关闭时取消任务并回收租约。
 - manga_tachibk_codec.dart 实现 Gzip 与裸 Protobuf 逐本读写。BackupLimits 限制输入、解压量、单条、元数据、字段数与深度。readMetadata 只作投影，完整预检用 inspect 或 decode。
 - 漫画备份解码回调只可写隔离区，整包校验通过前不得应用。偏好、仓库与签名键均待审，预检不会授权联网、调度或安装。
-- manga_workspace.dart 用 openLocalMangaWorkspace 组合本地源、数据库与备份服务，串行处理工作区操作。工作区位于应用支持目录的 toolbox/manga，鸿蒙物理库位于系统数据库目录的同名子目录。两处都随工具清除，不进系统备份或换机迁移。
+- manga_workspace.dart 用 openLocalMangaWorkspace 组合本地源、阅读页、数据库与备份服务，提供章节会话、设封面和单页导出暂存。工作区位于应用支持目录的 toolbox/manga，鸿蒙物理库位于系统数据库目录的同名子目录。两处都随工具清除，不进系统备份或换机迁移。
+- openChapter 仅排队查询位置与建立会话。每次开章重新枚举，重扫、恢复或关库会取消枚举。最近三章以弱引用复用会话页清单。
+- 单页导出按探测格式暂存 JPEG、PNG 或 WebP。iOS 保存 WebP 要转 JPEG，巨图在暂存前拒绝。
 - 工作区启动与关闭时收回导入暂存及专属缓存。开库时 SQLite 报损坏则读写报错，仍允许用户在百宝箱确认清除，见 manga_database_test.dart。
 - manga_database.dart 管 manga.db。source 存图源，manga 按源与地址识别，chapter 按书与地址识别。category 的默认分类由触发器保护，manga_category 保存用户分类。
 - history 按章保存，可重置阅读时间或清空历史。manga_track 按书与追踪器保存，显示均分时将 AniList、MangaBaka、Kitsu 评分换算为十分制，备份保留原值。manga_pref 只存一行本机偏好。
+- manga_reader_pref 保留一份全局阅读偏好，manga_book_reader_pref 按书保存双页纠偏与自动滚动间隔，chapter_anchor 每章只保留最后一次有效的原图锚点。
+- 普通阅读按序号在同一事务更新进度、锚点、历史时刻和增量时长，按章节可见性和时间顺序增量更新单本摘要。标未读时清除对应锚点。隐身阅读跳过进度写入。
 - chapter_scanlator 用空串表示无汉化组，配合 excluded_scanlator 过滤。写入事务只重算受影响书目的 manga_library_summary，书架查询无需遍历章节。
 - manga_rows.dart 在交换模型与单行字段之间转换，归一化收藏时间、汉化组与检索字段。设备文件路径不参与交换。
 - checkMangaRow 拒绝含空字符的文本，单行 UTF-8 与二进制合计上限见漫画的 mangaBookByteLimit、章节与追踪的 mangaRowByteLimit。分类与图源名称由 checkMangaName 按 mangaNameByteLimit 限制。
 - manga_library_query.dart 生成分页前筛选和排序的书架查询，限制可展示的设备封面路径。
-- manga_local_source.dart 按书扫描 local 下的目录和归档章节。导入时先在 local_import 校验，再同盘改名，不覆盖已有章节。暂存目录随工作区开关清理，导入的副本保留到清除工具数据。
+- manga_local_source.dart 按书扫描 local 下的目录和归档章节，阅读时按原页序解析文件或归档条目。导入时先在 local_import 校验，再同盘改名，不覆盖已有章节。暂存目录随工作区开关清理，导入的副本保留到清除工具数据。
+- manga_local_epub.dart 以 container.xml 定位 OPF，按 spine 解析图片与 XHTML、SVG 引用，无可用页时按图片名自然排序。拒绝越界路径，累计 XML 和页数上限见 _maxXmlBytes 与 mangaLocalEntries。
 - manga_local_files.dart 拒绝符号链接和路径穿越，导入字节与条目上限见 mangaLocalImportLimit 和 mangaLocalEntries。单书扫描保留的元数据和页名摘要受 mangaScanTextLimit 限制，超限保留原库记录。
-- manga_local_cover.dart 按文件头识别封面，读写上限见 mangaCoverLimit。更换后清理旧图，每书只留探测和自定义封面各一张。
+- manga_local_cover.dart 按文件头识别封面，原件保留上限见 mangaCoverLimit。巨图或过大文件取起始区域生成有界 PNG 缩略图。更换后清理旧图，每书只留探测和自定义封面各一张。
 - manga_local_metadata.dart 解析 ComicInfo.xml 与 details.json，大小上限见 MangaLocalMetadata.maxBytes，拒绝文档类型声明与外部实体。归档内文件由 MangaNativeArchiveAdapter.readEntry 在租约内读取。
 - manga_local_store.dart 按书名目录和章节相对路径更新本地源、汉化组与摘要。重扫保留缺失章节、进度、笔记和分类。
 - manga_backup_service.dart 暂存并预检备份，核对文件摘要与书库代次。影子库用唯一文件名，避免鸿蒙复用主库连接。影子事务完成合并和完整性检查后关库替换，保留 .bak 供失败或中断后回滚。
-- manga_backup_merge.dart 按分类名称映射，合并进度、历史与追踪记录。同包内同章的历史时长先合计，再与本机取较大值，缺章跳过。
+- manga_backup_merge.dart 按分类名称映射，合并进度、历史与追踪记录。影子恢复保留本机阅读偏好，已扫描的本地图书可补入缺失的阅读设置。备份页码领先时丢弃过期锚点。
+- 同包内同章的历史时长先合计，再与本机取较大值，缺章跳过。
 - 预检按书核对同一追踪器的远端作品编号冲突，暂存身份数上限见 _trackerLimit，语言标签长度限制见 _language。
 - 仓库和偏好隔离到 backup_review_item，按摘要去重，可单独清除。只存标识摘要、类型、展示标签与敏感标记，不存偏好值或签名键。
 - manga_backup_export.dart 按主键分批读取，逐本汇集章节、历史、分类与追踪，不导出待审项。由备份服务经 encodeStream 写入缓存并用 inspect 复检。
@@ -128,6 +135,8 @@
 # 测试
 
 - manga_native_test.dart 用真实小归档和图像验证原生桥、格式探测、瓦片输出、预算、取消与临时副本清理。
+- manga_reader_codec_test.dart 运行时生成长图，验证原生瓦片解码、图片 EPUB、取消和重复开关时的资源回收。
+- manga_reader_persistence_test.dart 验证旧库升级、备份中的 viewer_flags、锚点与时长、隐身零写入及从原页设封面。
 - manga_tachibk_codec_test.dart 验证流式互操作、历史字段与默认值、损坏和超限输入。有 protoc 时交叉核对线格式。
 - manga_database_test.dart 验证默认分类保护、摘要重算、汉化组过滤、偏好与历史。
 - manga_local_source_test.dart 用真实归档与图片夹具验证导入、元数据、封面、安全边界和重扫保留进度。

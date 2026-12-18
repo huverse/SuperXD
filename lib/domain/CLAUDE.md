@@ -8,7 +8,9 @@
 - manga_ports.dart 定义图源、页面资源、阅读解码、书架、追踪、备份、归档与脚本仲裁端口。每步脚本交还槽位后才等待外部操作。
 - manga_backup.dart 定义冻结基线的备份模型、字段存在性、预检报告、BackupLimits 与独立加密侧车元数据。
 - manga_library_models.dart 定义书架摘要、漫画、分类、章节、历史与追踪记录，界面偏好和筛选条件，以及导入、导出、恢复与审查模型。
-- manga_workspace_port.dart 定义 MangaWorkspacePort 与 MangaWorkspaceFactory，供百宝箱按设备打开工作区、分页读写书架、导入本地文件和管理备份。
+- manga_workspace_port.dart 定义 MangaWorkspacePort 与 MangaWorkspaceFactory，供百宝箱按设备访问书架、本地源、阅读器与备份。阅读器通过页面句柄探测和取瓦片。
+- manga_reader_models.dart 定义阅读偏好、单漫设置、章节会话、原图锚点、进度提交和瓦片契约。写 viewer_flags 只替换模式或方向对应的位。
+- manga_reader_geometry.dart 管 EXIF 坐标变换、采样与瓦片规划、拆页和双页配对、裁边、翻页热区与预取窗口。MangaByteLruCache 按字节预留、修正和淘汰，绘制中的条目可锁定。缓存上限见 standardBytes 与 lowMemoryBytes。
 - manga_chapter_recognition.dart 从标题识别章节号，提供自然排序 compareNatural。
 - manga_query.dart 解析并求值书架搜索表达式。支持短语、逻辑组合、字段与数值条件，非法或超过 MangaQuery.parse 限额的表达式按原文关键词匹配。
 - background_task.dart 定义消费者、周期合并、执行预算与资源交接契约。组合根见 app_background_sync.dart。
@@ -130,6 +132,7 @@
 # 测试
 
 - manga_domain_test.dart 守护漫画源编号、阅读锚点和章节访问状态。备份互操作见 local 的 manga_tachibk_codec_test.dart。
+- manga_reader_geometry_test.dart 覆盖阅读方向与坐标换算、超长图瓦片边界、奇数宽拆页、双页纠偏、裁边、热区、字节预算与预取。
 - manga_query_test.dart 覆盖章节号识别、自然排序、搜索条件组合与非法输入。
 - app_background_sync_test.dart 守护多消费者调度与交接，display_orientation_test.dart 守护窗口租约。
 
