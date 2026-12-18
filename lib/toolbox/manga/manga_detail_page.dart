@@ -7,6 +7,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
@@ -25,6 +26,7 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_category_picker.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 class MangaDetailPage extends StatefulWidget {
@@ -48,6 +50,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   final _scroll = ScrollController();
   MangaWorkspacePort get _workspace => widget.service.workspace;
   MangaRecord? _book;
+  MangaChapterRecord? _firstChapter;
   List<MangaChapterRecord> _chapters = const [];
   MangaChapterRecord? _previous;
   int _offset = 0;
@@ -102,10 +105,18 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         }
       }
       if (!mounted) return;
+      // 从后续分页进入阅读器也能跨章改动首页的已读和书签状态。
+      final filtered = selected.unread != MangaFilter.any || selected.bookmarked != MangaFilter.any;
+      var first = start == 0 ? rows.firstOrNull : _firstChapter;
+      if (start > 0 && refreshBook && filtered) {
+        first = (await _workspace.chapters(book.id, limit: 1, filter: selected)).firstOrNull;
+        if (!mounted) return;
+      }
       setState(() {
         _book = book;
         _filter = selected;
         _offset = start;
+        _firstChapter = first;
         _previous = start == 0 ? null : rows.first;
         final current = rows.skip(start == 0 ? 0 : 1);
         _hasNext = current.length > _pageSize;
@@ -274,6 +285,25 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     }
   }
 
+  void _read(int chapterId) {
+    if (_busy || ModalRoute.isCurrentOf(context) != true) return;
+    Navigator.push(
+      context,
+      CampusPageRoute<void>(
+        builder: (_) => MangaReaderPage(
+          runtime: widget.runtime,
+          service: widget.service,
+          chapterId: chapterId,
+          filter: _filter,
+          // 系统返回时进度写入可能晚于转场，等控制器收尾再回读当前分页。
+          onClosed: () async {
+            if (mounted) await _load();
+          },
+        ),
+      ),
+    );
+  }
+
   Future<void> _preview(MangaChapterRecord chapter) async {
     final action = await showCampusSheet<_ChapterAction>(
       context: context,
@@ -388,7 +418,9 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
               final chapter = _chapters[index];
               final previous = index > 0 ? _chapters[index - 1] : _previous;
               final group = _scanlators(chapter);
-              final gap = !filtered && _filter.sort == MangaChapterSort.number && previous != null ? _missing(previous, chapter) : 0;
+              final gap = !filtered && _filter.sort == MangaChapterSort.number && previous != null
+                  ? mangaMissingChapters(previous, chapter)
+                  : 0;
               final palette = CampusPalette.of(context);
               return Column(
                 key: ValueKey(chapter.id),
@@ -400,7 +432,8 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                     ),
                   CampusSurface(
                     margin: const EdgeInsets.only(bottom: CampusGap.small),
-                    onTap: _busy ? null : () => _preview(chapter),
+                    padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.small, CampusGap.tight, CampusGap.small),
+                    onTap: _busy ? null : () => _read(chapter.id),
                     child: Row(
                       children: [
                         CampusIcon(
@@ -430,7 +463,11 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                           ),
                         ),
                         if (chapter.bookmark) const CampusIcon(CampusIcons.bookmark, semanticLabel: '已加书签'),
-                        const CampusIcon(CampusIcons.next),
+                        IconButton(
+                          tooltip: '章节操作',
+                          onPressed: _busy ? null : () => _preview(chapter),
+                          icon: const CampusIcon(CampusIcons.manage),
+                        ),
                       ],
                     ),
                   ),
@@ -446,6 +483,9 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
 
   Widget _header(MangaRecord book, bool filtered) {
     final data = book.data;
+    final recent = _filter.unread == MangaFilter.any && _filter.bookmarked == MangaFilter.any ? book.recentChapterId : null;
+    final start = recent ?? _firstChapter?.id;
+    final resume = recent != null || (_firstChapter?.data.lastPageRead ?? 0) > 0;
     final text = Theme.of(context).textTheme;
     final status = data.status < 0 ? null : MangaStatus.values.elementAtOrNull(data.status);
     final description = data.description ?? '';
@@ -516,9 +556,15 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
           spacing: CampusGap.small,
           runSpacing: CampusGap.small,
           children: [
-            if (!book.favorite)
+            if (start != null)
               FilledButton.icon(
                 style: campusProminent,
+                onPressed: _busy ? null : () => _read(start),
+                icon: const CampusIcon(CampusIcons.course),
+                label: Text(resume ? '继续阅读' : '开始阅读'),
+              ),
+            if (!book.favorite)
+              FilledButton.icon(
                 onPressed: _busy ? null : () => _save(() => _workspace.setFavorite({book.id}, true), '已加入书架'),
                 icon: const CampusIcon(CampusIcons.favorite),
                 label: const Text('加入书架'),
@@ -568,13 +614,6 @@ String _statusLabel(MangaStatus status) => switch (status) {
 String _scanlators(MangaChapterRecord chapter) =>
     chapter.data.scanlators.isNotEmpty ? chapter.data.scanlators.join('、') : chapter.data.scanlator ?? '';
 
-int _missing(MangaChapterRecord a, MangaChapterRecord b) {
-  final x = a.chapterNumber;
-  final y = b.chapterNumber;
-  if (a.data.volume != b.data.volume || !x.isFinite || !y.isFinite || x <= 0 || y <= 0) return 0;
-  return (x.floor() - y.floor()).abs() - 1;
-}
-
 class _ChapterPreview extends StatelessWidget {
   const _ChapterPreview({required this.chapter});
 
@@ -610,8 +649,6 @@ class _ChapterPreview extends StatelessWidget {
           ),
           if (group.isNotEmpty) Text('汉化组 $group'),
           if (chapter.pageNames.isNotEmpty) Text(chapter.pageNames.take(3).join('、'), maxLines: 2, overflow: TextOverflow.ellipsis),
-          const SizedBox(height: CampusGap.small),
-          Text('完整阅读器将在下一阶段接入', style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant)),
           const SizedBox(height: CampusGap.medium),
           Wrap(
             spacing: CampusGap.small,

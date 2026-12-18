@@ -1,0 +1,471 @@
+// 依 Mihon e4329370 (Apache-2.0) 的阅读模式语义独立实现。
+import 'dart:collection';
+import 'dart:math' as math;
+import 'dart:ui';
+
+import 'package:flutter/widgets.dart' show Matrix4, MatrixUtils;
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_reader_geometry.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
+
+Rect _rect(MangaRect r) => Rect.fromLTWH(r.x.toDouble(), r.y.toDouble(), r.width.toDouble(), r.height.toDouble());
+
+/// 一块原页可以是单页、半张宽图或一组双页中的一页。
+/// 用同一矩阵绘制瓦片和反查锚点，所有 EXIF 镜像与用户旋转都在裁边前确定。
+class ReaderPagePlacement {
+  ReaderPagePlacement(this.index, this.bounds, this.transform, this.probe, this.half)
+    : _inverse = Matrix4.inverted(transform);
+
+  final int index;
+  final Rect bounds;
+  final Matrix4 transform;
+  final Matrix4 _inverse;
+  final MangaReaderPageProbe? probe;
+  final PageHalf? half;
+  List<MangaReaderTileSpec> tiles = const [];
+
+  Offset project(MangaChapterAnchor anchor) =>
+      MatrixUtils.transformPoint(transform, Offset(anchor.x * probe!.width, anchor.y * probe!.height));
+
+  MangaChapterAnchor anchor(String revision, Offset center) {
+    final point = MatrixUtils.transformPoint(_inverse, center);
+    return MangaChapterAnchor(
+      pageIndex: index,
+      revision: revision,
+      sequence: 0,
+      x: (point.dx / probe!.width).clamp(0.0, 1.0),
+      y: (point.dy / probe!.height).clamp(0.0, 1.0),
+      half: half,
+    );
+  }
+
+  void plan(Rect viewport, double pixelRatio) {
+    final p = probe;
+    final clip = viewport.intersect(bounds);
+    if (p == null || clip.isEmpty) return;
+    final visible = MatrixUtils.transformRect(_inverse, clip);
+    final x = visible.left.floor();
+    final y = visible.top.floor();
+    tiles = planReaderTiles(
+      width: p.width,
+      height: p.height,
+      visible: (x: x, y: y, width: visible.right.ceil() - x, height: visible.bottom.ceil() - y),
+      physicalScale: pixelRatio == 0
+          ? .125
+          : pixelRatio *
+                math.max(
+                  transform.storage[0].abs() + transform.storage[1].abs(),
+                  transform.storage[4].abs() + transform.storage[5].abs(),
+                ),
+    );
+  }
+}
+
+class _Slice {
+  _Slice(this.index, this.probe, this.half, this.orientation, this.crop, this.size);
+
+  final int index;
+  final MangaReaderPageProbe? probe;
+  final PageHalf? half;
+  final int orientation;
+  final Rect crop;
+  final Size size;
+
+  ReaderPagePlacement place(Rect bounds) {
+    // 按 EXIF 变换三个基准点，得到从原图像素直接映射到视口的仿射矩阵。
+    final p = probe;
+    final w = p?.width ?? 1;
+    final h = p?.height ?? 1;
+    final display = exifDisplaySize(orientation, w, h);
+    Offset point(double x, double y) {
+      final a = exifToDisplay(orientation, x, y);
+      return Offset(
+        bounds.left + (a.x * display.width - crop.left) * bounds.width / crop.width,
+        bounds.top + (a.y * display.height - crop.top) * bounds.height / crop.height,
+      );
+    }
+
+    final origin = point(0, 0);
+    final dx = (point(1, 0) - origin) / w.toDouble();
+    final dy = (point(0, 1) - origin) / h.toDouble();
+    final matrix = Matrix4(dx.dx, dx.dy, 0, 0, dy.dx, dy.dy, 0, 0, 0, 0, 1, 0, origin.dx, origin.dy, 0, 1);
+    return ReaderPagePlacement(index, bounds, matrix, p, half);
+  }
+}
+
+class MangaReaderLayout {
+  MangaReaderLayout(this.reader);
+
+  final MangaReaderController reader;
+  MangaReaderPreferences get _prefs => reader.preferences;
+  bool get rtl => reader.mode == MangaReadingMode.rtl;
+  bool get continuous => reader.mode == MangaReadingMode.webtoon || reader.mode == MangaReadingMode.continuousVertical;
+  bool get vertical => reader.mode == MangaReadingMode.vertical || continuous;
+  bool get _paired => usesDoublePages(reader, size);
+  static bool usesDoublePages(MangaReaderController reader, Size size) =>
+      reader.mode != MangaReadingMode.webtoon &&
+      reader.mode != MangaReadingMode.continuousVertical &&
+      switch (reader.preferences.doublePageMode) {
+        MangaDoublePageMode.never => false,
+        MangaDoublePageMode.always => true,
+        MangaDoublePageMode.wide => size.width > size.height,
+      };
+  double get _gap => reader.mode == MangaReadingMode.continuousVertical ? CampusGap.small : 0.0;
+  final _wide = SplayTreeMap<int, bool>();
+  int _firstPair = 0;
+  bool _wasContinuous = false;
+  int _generation = -1;
+  int? _chapter;
+  Record? _settings;
+  Size size = Size.zero;
+  int _index = 0;
+  PageHalf? _half;
+  bool _backward = false;
+  MangaChapterAnchor? _restore;
+  double _pixelRatio = 1;
+  double zoom = 1;
+  Offset? _offset;
+  Rect _content = Rect.zero;
+  List<ReaderPagePlacement> pages = const [];
+  late ReaderPagePlacement focus;
+
+  bool get wideContent => _content.width > size.width + .01;
+  bool get tallContent => _content.height > size.height + .01;
+  bool get atLeft => _content.left >= -.01;
+  bool get atRight => _content.right <= size.width + .01;
+  bool get atTop => _content.top >= -.01;
+  bool get atBottom => _content.bottom <= size.height + .01;
+  bool get atStart => pages.isNotEmpty && pages.first.index == 0 && pages.first.half != _secondHalf && atTop;
+  bool get atEnd =>
+      pages.isNotEmpty && pages.last.index == reader.pageCount - 1 && pages.last.half != _firstHalf && atBottom;
+  bool get completed =>
+      focus.index == reader.pageCount - 1 &&
+      (continuous ? atEnd : (_half == null || _half != _firstHalf) && _content.bottom <= size.height + .01);
+  int get _first => pages.map((page) => page.index).reduce(math.min);
+  int get _last => pages.map((page) => page.index).reduce(math.max);
+  String get label => _first == _last ? '第 ${_first + 1} 页' : '第 ${_first + 1} 至 ${_last + 1} 页';
+  bool get _split =>
+      _prefs.widePageMode == MangaWidePageMode.split || _prefs.widePageMode == MangaWidePageMode.splitReverse;
+  PageHalf get _firstHalf => _prefs.widePageMode == MangaWidePageMode.split ? PageHalf.left : PageHalf.right;
+  PageHalf get _secondHalf => _firstHalf == PageHalf.left ? PageHalf.right : PageHalf.left;
+
+  bool _isWide(int index) {
+    final p = reader.probe(index);
+    if (p == null) return false;
+    final dim = exifDisplaySize(p.exifOrientation, p.width, p.height);
+    return dim.width > dim.height * 1.2;
+  }
+
+  // 未探测的页暂按窄页排。宽页重置后续奇偶，只搜索邻近已知宽页，不逐帧扫描整章。
+  MangaSpread _spread() {
+    if (!_paired) return (left: _index, right: null, progress: _index);
+    for (var i = math.max(0, _index - 2); i <= math.min(_index + 2, reader.pageCount - 1); i++) {
+      if (_isWide(i)) _wide[i] = true;
+    }
+    final run = (_wide.lastKeyBefore(_index) ?? -1) + 1;
+    // 纠偏只作用于首个能配对的窄页段。前面可能已有落单窄页，之后的宽页也可能先探测到。
+    // 已确认的宽页只增不减，游标在一章内最多前进 pageCount 次。
+    while (_wide.containsKey(_firstPair) || _wide.containsKey(_firstPair + 1)) {
+      _firstPair++;
+    }
+    final shift = reader.book.doublePageShift && run == _firstPair;
+    final base = run + (shift && _index > run ? 1 : 0);
+    final start = _index - (_index - base) % 2;
+    final spreads = planDoublePageSpreads(
+      [for (var i = start; i < math.min(reader.pageCount, start + 2); i++) _wide.containsKey(i) ? 2 : 1],
+      rtl: rtl,
+      doublePageShift: shift && start == run,
+    );
+    final pair = spreads.firstWhere((s) => s.progress >= _index - start);
+    return (
+      left: pair.left + start,
+      right: pair.right == null ? null : pair.right! + start,
+      progress: pair.progress + start,
+    );
+  }
+
+  _Slice _slice(int index, {PageHalf? half}) {
+    final p = reader.probe(index);
+    if (p == null) return _Slice(index, null, half, 1, const Rect.fromLTWH(0, 0, 1, 1), size);
+    var exif = p.exifOrientation >= 1 && p.exifOrientation <= 8 ? p.exifOrientation : 1;
+    if (_isWide(index)) {
+      // 顺时针、逆时针旋转分别组合到 8 种 EXIF 的显示方向。
+      exif = switch (_prefs.widePageMode) {
+        MangaWidePageMode.rotateCw => const [0, 6, 7, 8, 5, 2, 3, 4, 1][exif],
+        MangaWidePageMode.rotateCcw => const [0, 8, 5, 6, 7, 4, 1, 2, 3][exif],
+        _ => exif,
+      };
+    }
+    final dim = exifDisplaySize(exif, p.width, p.height);
+    final raw = reader.crop(index);
+    Offset orient(Offset point) {
+      final a = exifToDisplay(exif, point.dx / p.width, point.dy / p.height);
+      return Offset(a.x * dim.width, a.y * dim.height);
+    }
+
+    var crop = raw == null
+        ? Rect.fromLTWH(0, 0, dim.width.toDouble(), dim.height.toDouble())
+        : Rect.fromPoints(orient(raw.topLeft), orient(raw.bottomRight));
+    if (half != null) {
+      final parts = splitReaderPage(dim.width, dim.height);
+      crop = crop.intersect(_rect(half == PageHalf.left ? parts.left : parts.right));
+    }
+    return _Slice(index, p, half, exif, crop, crop.size);
+  }
+
+  Size _fit(_Slice slice, int columns) {
+    final image = slice.size;
+    final w = size.width / columns / image.width;
+    final h = size.height / image.height;
+    final mode = continuous ? MangaScaleMode.fitWidth : _prefs.scaleMode;
+    final scale = switch (mode) {
+      MangaScaleMode.fitWidth => w,
+      MangaScaleMode.fitHeight => h,
+      MangaScaleMode.original => 1 / _pixelRatio,
+      MangaScaleMode.smartFit => image.height >= image.width ? w : h,
+      _ => math.min(w, h),
+    };
+    // 原生最高 8 倍降采样。极大幅面即使在该档仍超预算，限制最小倍率，剩余部分允许平移。
+    final sx = mode == MangaScaleMode.stretch ? w : scale;
+    final sy = mode == MangaScaleMode.stretch ? h : scale;
+    final visible = math.min(image.width, size.width / sx + 8192) * math.min(image.height, size.height / sy + 8192);
+    // 连续视口至多 8 页，每页两行两列。分页视口至多 2 页，每页三行三列。
+    final minimum = continuous
+        ? (image.width > 4096 || size.height / sx > 8192 ? size.longestSide / 4096 : 0.0)
+        : (visible > (240 << 20) / columns ? size.longestSide / 8192 : 0.0);
+    return Size(image.width * math.max(sx, minimum), image.height * math.max(sy, minimum)) * zoom;
+  }
+
+  double _start(double width) => width <= size.width
+      ? (size.width - width) / 2
+      : switch (_prefs.zoomStart) {
+          MangaZoomStart.center => (size.width - width) / 2,
+          MangaZoomStart.left => 0,
+          MangaZoomStart.right => size.width - width,
+          MangaZoomStart.automatic => rtl ? size.width - width : 0,
+        };
+
+  double _bound(double desired, double view, double content) =>
+      view >= content ? (view - content) / 2 : desired.clamp(view - content, 0.0);
+
+  void _reset([MangaChapterAnchor? restore]) {
+    _offset = null;
+    _restore = restore;
+    zoom = 1;
+  }
+
+  void layout(Size viewport, double pixelRatio) {
+    final session = reader.session!;
+    final settings = (
+      viewport,
+      pixelRatio,
+      reader.mode,
+      _prefs.scaleMode,
+      _prefs.zoomStart,
+      _prefs.doublePageMode,
+      _prefs.widePageMode,
+      reader.book.doublePageShift,
+      _prefs.cropBorders,
+    );
+    if (_chapter != session.chapter.id) {
+      _wide.clear();
+      _firstPair = 0;
+      _chapter = session.chapter.id;
+    }
+    if (_generation != reader.jumpGeneration) {
+      _generation = reader.jumpGeneration;
+      _index = reader.pageIndex;
+      _half = reader.initialAnchor?.half;
+      _backward = false;
+      _reset(reader.initialAnchor);
+    } else if (settings != _settings) {
+      // 同一张图重排时保留原图焦点，双页纠偏以阅读顺序首张定位。
+      if (pages.isNotEmpty && _wasContinuous) {
+        _index = focus.index;
+        _half = focus.half;
+      }
+      final anchor = pages.isNotEmpty && focus.probe != null && focus.index == _index
+          ? focus.anchor(session.revision, size.center(Offset.zero))
+          : _restore;
+      _reset(anchor);
+    }
+    _wasContinuous = continuous;
+    _settings = settings;
+    size = viewport;
+    _pixelRatio = pixelRatio;
+    if (continuous) {
+      _strip();
+    } else {
+      _paged();
+    }
+    // 先按物理屏幕取样，必要时降一档。为两路在途 RGBA、上传和预取保留额外空间。
+    final budget = _prefs.lowMemory ? 36 << 20 : 72 << 20;
+    var ratio = pixelRatio;
+    for (var pass = 0; pass <= 4; pass++) {
+      if (pass == 4) ratio = 0; // 原生采样上限，_fit 已限制最坏可见面积。
+      var total = 0;
+      for (final page in pages) {
+        page.plan(Offset.zero & size, ratio);
+        for (final tile in page.tiles) {
+          total += tile.byteLength;
+          if (ratio != 0 && total > budget) break;
+        }
+        if (ratio != 0 && total > budget) break;
+      }
+      if (total <= budget) break;
+      ratio *= .5;
+    }
+  }
+
+  void _paged() {
+    final spread = _spread();
+    if (reader.probe(_index) != null) {
+      _half = _split && _isWide(_index) ? _half ?? (_backward ? _secondHalf : _firstHalf) : null;
+    }
+    final slices = [
+      _slice(spread.left, half: spread.right == null ? _half : null),
+      if (spread.right case final right?) _slice(right),
+    ];
+    final sizes = [for (final s in slices) _fit(s, slices.length)];
+    final width = sizes.fold<double>(0, (width, image) => width + image.width);
+    final height = sizes.map((s) => s.height).reduce(math.max);
+    var origin = _offset ?? Offset(_start(width), 0);
+    final offsets = [
+      Offset(0, (height - sizes.first.height) / 2),
+      if (sizes.length == 2) Offset(sizes.first.width, (height - sizes.last.height) / 2),
+    ];
+    if (_restore case final target?) {
+      final i = slices.indexWhere((s) => s.index == target.pageIndex && s.probe != null);
+      if (i != -1) {
+        origin = size.center(Offset.zero) - slices[i].place(offsets[i] & sizes[i]).project(target);
+        _restore = null;
+      }
+    }
+    origin = Offset(_bound(origin.dx, size.width, width), _bound(origin.dy, size.height, height));
+    _content = origin & Size(width, height);
+    if (slices.every((s) => s.probe != null)) _offset = origin;
+    pages = [for (var i = 0; i < slices.length; i++) slices[i].place((origin + offsets[i]) & sizes[i])];
+    focus = pages.firstWhere((page) => page.index == spread.progress);
+  }
+
+  _Slice _stripSlice(int index, {PageHalf? half, bool fromEnd = false}) {
+    if (reader.probe(index) != null) {
+      half = _split && _isWide(index) ? half ?? (fromEnd ? _secondHalf : _firstHalf) : null;
+    }
+    return _slice(index, half: half);
+  }
+
+  _Slice? _neighbor(_Slice slice, bool forward) {
+    if (slice.half == (forward ? _firstHalf : _secondHalf)) {
+      return _slice(slice.index, half: forward ? _secondHalf : _firstHalf);
+    }
+    final index = slice.index + (forward ? 1 : -1);
+    if (index < 0 || index >= reader.pageCount) return null;
+    return _stripSlice(index, fromEnd: !forward);
+  }
+
+  void _strip() {
+    var slice = _stripSlice(_index, half: _half);
+    var extent = _fit(slice, 1);
+    var origin = _offset ?? Offset(_start(extent.width), 0);
+    if (_restore != null && slice.probe != null) {
+      origin = size.center(Offset.zero) - slice.place(Offset.zero & extent).project(_restore!);
+      _restore = null;
+    }
+    // 以最上方可见页为坐标原点。向上跨过待探测页时，仍按本页顶边定位，
+    // 探测完成再用上一张的真实高度换算，避免跳到上一张长图的开头。
+    var top = origin.dy;
+    var keepOrigin = false;
+    for (var n = 0; n < 8 && slice.probe != null; n++) {
+      final forward = top + extent.height + _gap <= 0;
+      if (!forward && top <= _gap) break;
+      final next = _neighbor(slice, forward);
+      if (next == null) break;
+      final nextExtent = _fit(next, 1);
+      if (!forward && next.probe == null) {
+        keepOrigin = true;
+        _offset = Offset(origin.dx, top);
+        _index = slice.index;
+        _half = slice.half;
+      }
+      top += forward ? extent.height + _gap : -nextExtent.height - _gap;
+      slice = next;
+      extent = nextExtent;
+    }
+    final last = slice.index == reader.pageCount - 1 && slice.half != _firstHalf;
+    final first = slice.index == 0 && slice.half != _secondHalf;
+    final floor = last ? math.min(0.0, size.height - extent.height) : -extent.height;
+    top = top.clamp(floor, first ? 0.0 : math.min(_gap, size.height / 2));
+    final visible = <ReaderPagePlacement>[];
+    final x = _bound(origin.dx, size.width, extent.width);
+    if (!keepOrigin) {
+      _index = slice.index;
+      _half = slice.half;
+      if (slice.probe != null || _restore == null) _offset = Offset(x, top);
+    }
+    var y = top;
+    while (true) {
+      final left = _bound(x, size.width, extent.width);
+      visible.add(slice.place(Offset(left, y) & extent));
+      y += extent.height + _gap;
+      if (visible.length >= 8 || y >= size.height) break;
+      final next = _neighbor(slice, true);
+      if (next == null) break;
+      slice = next;
+      extent = _fit(slice, 1);
+    }
+    final bottom = y - _gap;
+    _content = Rect.fromLTRB(x, top, x + visible.first.bounds.width, bottom);
+    pages = visible;
+    focus = atEnd
+        ? pages.last
+        : pages.firstWhere((page) => page.bounds.bottom >= size.height / 2, orElse: () => pages.last);
+  }
+
+  void move(Offset change, {double? scale, Offset? focalPoint}) {
+    if (pages.isEmpty) return;
+    var origin = (_offset ?? _content.topLeft) + change;
+    if (scale != null && focalPoint != null) {
+      final value = scale.clamp(1.0, 8.0);
+      origin = focalPoint + (origin - focalPoint) * (value / zoom);
+      zoom = value;
+    }
+    if (continuous && scale == null) {
+      if (_index == 0 && _half != _secondHalf) origin = Offset(origin.dx, math.min(0, origin.dy));
+      if (pages.last.index == reader.pageCount - 1 && pages.last.half != _firstHalf) {
+        origin = Offset(origin.dx, math.max(origin.dy, _content.top + math.min(0, size.height - _content.bottom)));
+      }
+    }
+    _offset = origin;
+    _restore = null;
+  }
+
+  /// 返回 false 时才需要显示章节过渡页。
+  bool step(bool forward) {
+    if (pages.isEmpty) return true;
+    if (continuous) {
+      if (forward ? atEnd : atStart) return false;
+      move(Offset(0, (forward ? -.9 : .9) * size.height));
+      return true;
+    }
+    // 分页模式下的超长原图先读完当前屏，再翻到下一张。
+    if (zoom == 1 && (forward ? _content.bottom > size.height + .01 : _content.top < -.01)) {
+      move(Offset(0, (forward ? -.9 : .9) * size.height));
+      return true;
+    }
+    if (_half == (forward ? _firstHalf : _secondHalf)) {
+      _half = forward ? _secondHalf : _firstHalf;
+    } else {
+      final next = forward ? _last + 1 : _first - 1;
+      if (next < 0 || next >= reader.pageCount) return false;
+      _index = next;
+      _half = null;
+      _backward = !forward;
+    }
+    _reset();
+    return true;
+  }
+}

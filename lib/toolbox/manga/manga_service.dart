@@ -43,21 +43,42 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     if (_shutdown == null) notifyListeners();
   }
 
-  Future<Uri?> exportBackup(MangaExportOptions options) async {
+  Future<Uri?> exportBackup(MangaExportOptions options) =>
+      _publish(() => workspace.exportBackup(options), backup: true);
+
+  Future<Uri?> exportReaderPage(int chapterId, int pageIndex) => _publish(
+    () => workspace.stageReaderPageForExport(chapterId, pageIndex),
+    backup: false,
+  );
+
+  Future<Uri?> _publish(
+    Future<File> Function() stage, {
+    required bool backup,
+  }) async {
     if (_shutdown != null) throw const ToolboxException('漫画服务已关闭');
-    if (_publishing != null) throw const ToolboxException('已有备份正在导出');
+    if (_publishing != null) throw const ToolboxException('已有文件正在导出');
     final pending = _publishing = Completer<void>();
     try {
-      final file = await workspace.exportBackup(options);
+      final file = await stage();
       try {
-        // 原生按文件名判重。即使用户回调了系统时间，也不能把旧备份当成本次导出。
+        // 页图后缀由工作区探测原始内容后生成，不沿用归档里的文件名。
+        final extension = backup ? '.tachibk' : path.extension(file.path);
+        final mime = backup
+            ? 'application/x-tachibk'
+            : switch (extension) {
+                '.jpg' => 'image/jpeg',
+                '.png' => 'image/png',
+                '.webp' => 'image/webp',
+                _ => throw const ToolboxException('不支持导出此图片格式'),
+              };
+        // 原生按文件名判重。即使用户回调了系统时间，也不能把旧文件当成本次导出。
         final utc = DateTime.now().toUtc().toIso8601String();
         final stamp = utc.split('.').first.replaceAll(':', '');
         final suffix = const Uuid().v4().substring(0, 8);
         return await _publisher.publishExternal(
           source: file.path,
-          filename: 'SuperXD-${stamp}Z-$suffix.tachibk',
-          mimeType: 'application/x-tachibk',
+          filename: 'SuperXD-${stamp}Z-$suffix$extension',
+          mimeType: mime,
         );
       } finally {
         try {

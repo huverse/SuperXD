@@ -1,0 +1,455 @@
+import 'dart:async';
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart';
+
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_textures.dart';
+
+/// 一个阅读路由持有一份会话。邻章仅预读清单，页租约和纹理只属于当前章。
+class MangaReaderController extends ChangeNotifier {
+  MangaReaderController({
+    required this._service,
+    required int chapterId,
+    this._filter = const MangaChapterFilter(sort: MangaChapterSort.number),
+    bool? incognito,
+    this._onError,
+  }) : _target = chapterId,
+       _initialIncognito = incognito,
+       preferences = MangaReaderPreferences(incognito: incognito ?? false);
+
+  final MangaService _service;
+  final MangaChapterFilter _filter;
+  final bool? _initialIncognito;
+  final void Function(String message)? _onError;
+  MangaWorkspacePort get _workspace => _service.workspace;
+  int _target;
+  final _neighbors = <int, Future<MangaReaderChapterSession?>>{};
+  MangaReaderTextures? _textures;
+  MangaReaderChapterSession? session;
+  MangaReaderPreferences preferences;
+  MangaBookReaderSettings book = const MangaBookReaderSettings();
+  bool loading = true;
+  bool failed = false;
+  bool bookmark = false;
+  bool overlayVisible = true;
+  bool _foreground = true;
+  bool _changingBookmark = false;
+  bool _closed = false;
+  bool get incognito => preferences.incognito;
+  int get pageCount => session?.pages.length ?? 0;
+  int pageIndex = 0;
+  int jumpGeneration = 0;
+  MangaChapterAnchor? initialAnchor;
+  MangaReadingMode get mode => book.mode == MangaReadingMode.followDefault ? preferences.mode : book.mode;
+  MangaReaderOrientation get orientation =>
+      book.orientation == MangaReaderOrientation.followDefault ? preferences.orientation : book.orientation;
+
+  Future<void>? _opening;
+  Completer<void>? _cancelOpen;
+  Completer<void>? _cancelNeighbor;
+  int? _prefetchId;
+  Future<void>? _closing;
+  Future<void> _writes = Future.value();
+  Timer? _saveTimer;
+  Timer? _settingsTimer;
+  Timer? _prefetchTimer;
+  Future<void>? _prefetching;
+  Future<void>? _resetting;
+  bool _preferencesChanged = false;
+  bool _bookChanged = false;
+  final _readingTime = Stopwatch();
+  MangaChapterAnchor? _anchor;
+  int _sequence = 0;
+  bool _completed = false;
+  bool _progressChanged = false;
+
+  void Function(bool forward)? onStep;
+  void Function(double fraction)? onScrollBy;
+  Timer? _scrollTimer;
+  bool get autoScrolling => _scrollTimer != null;
+
+  void _changed() {
+    if (!_closed) notifyListeners();
+  }
+
+  void _error(String action, Object error, StackTrace stack, [String? message]) {
+    campusLog('[MangaReader] action=$action errorType=${error.runtimeType}\n$stack');
+    if (!_closed && message != null) _onError?.call(message);
+  }
+
+  Future<void> load() {
+    if (_closed) return Future.value();
+    return _opening ??= _open().whenComplete(() => _opening = null);
+  }
+
+  Future<void> _open() async {
+    loading = true;
+    failed = false;
+    _changed();
+    try {
+      if (session == null) {
+        final saved = await _workspace.readerPreferences();
+        if (_closed) return;
+        preferences = saved.copyWith(incognito: _initialIncognito);
+        _changed();
+      }
+      final prefetched = _neighbors.remove(_target);
+      _neighbors.clear();
+      var next = await prefetched;
+      if (_closed) return;
+      if (next == null) {
+        final cancel = _cancelOpen = Completer<void>();
+        next = await _workspace.openChapter(_target, filter: _filter, cancel: cancel.future);
+      }
+      if (_closed) return;
+      if (next.pages.isEmpty) throw const FormatException('本章没有可阅读的图片');
+      if (session == null) {
+        book = await _workspace.bookReaderSettings(next.chapter.mangaId);
+        if (_closed) return;
+      }
+      await _resetting;
+      await _textures?.close();
+      if (_closed) return;
+      session = next;
+      bookmark = next.chapter.bookmark;
+      _textures = _newTextures(next.chapter.id);
+      _anchor = null;
+      _completed = false;
+      _progressChanged = false;
+      _readingTime.reset();
+      initialAnchor = next.anchor;
+      _sequence = next.anchor?.sequence ?? 0;
+      pageIndex = (next.anchor?.pageIndex ?? next.chapter.data.lastPageRead).clamp(0, pageCount - 1);
+      jumpGeneration++;
+    } catch (error, stack) {
+      if (_closed) return;
+      failed = true;
+      _error('open', error, stack);
+    } finally {
+      _cancelOpen = null;
+      loading = false;
+      _changed();
+    }
+  }
+
+  MangaReaderTextures _newTextures(int chapterId) => MangaReaderTextures(
+    workspace: _workspace,
+    chapterId: chapterId,
+    lowMemory: preferences.lowMemory,
+    onChanged: _changed,
+  );
+
+  // 先让首屏纹理上屏，空闲时再串行读取相邻章节清单，退后台或离章不再续提。
+  void _scheduleNeighbors() {
+    final current = session;
+    if (current == null || _prefetchTimer != null || _prefetching != null) return;
+    final ids = [?current.next?.id, ?current.previous?.id].where((id) => !_neighbors.containsKey(id));
+    if (ids.isEmpty) return;
+    final id = ids.first;
+    _prefetchTimer = Timer(const Duration(milliseconds: 500), () {
+      _prefetchTimer = null;
+      if (_closed || loading || failed || !_foreground || session != current) return;
+      _prefetchId = id;
+      final cancel = _cancelNeighbor = Completer<void>();
+      final opening = _neighbors[id] = _openNeighbor(id, cancel);
+      _prefetching = opening.then((_) {
+        _prefetchId = null;
+        _cancelNeighbor = null;
+        _prefetching = null;
+        if (!_closed && _foreground && !loading && !failed && session == current) _scheduleNeighbors();
+      });
+    });
+  }
+
+  Future<MangaReaderChapterSession?> _openNeighbor(int id, Completer<void> cancel) async {
+    try {
+      return await _workspace.openChapter(id, filter: _filter, cancel: cancel.future);
+    } catch (error, stack) {
+      // 预读不影响当前章；用户主动换章时才显示该章的错误。
+      if (!cancel.isCompleted) _error('prefetch_chapter', error, stack);
+      return null;
+    }
+  }
+
+  void _stopPrefetch({int? keep}) {
+    _prefetchTimer?.cancel();
+    _prefetchTimer = null;
+    final cancel = _cancelNeighbor;
+    if (cancel != null && !cancel.isCompleted && _prefetchId != keep) {
+      _neighbors.remove(_prefetchId);
+      cancel.complete();
+    }
+  }
+
+  Future<void> changeChapter(bool forward) async {
+    final chapter = forward ? session?.next : session?.previous;
+    if (_closed || loading || chapter == null) return;
+    pauseAutoScroll();
+    loading = true;
+    _stopPrefetch(keep: chapter.id);
+    _textures?.suspend();
+    _readingTime.stop();
+    _target = chapter.id;
+    _changed();
+    await flushProgress();
+    if (!_closed) await load();
+  }
+
+  void jumpToPage(int index) {
+    if (_closed || loading || index < 0 || index >= pageCount) return;
+    pageIndex = index;
+    initialAnchor = null;
+    jumpGeneration++;
+    _changed();
+  }
+
+  void step(bool forward) {
+    if (_closed || loading || failed || !_foreground) return;
+    onStep?.call(forward);
+  }
+
+  void toggleOverlay() {
+    overlayVisible = !overlayVisible;
+    if (overlayVisible) pauseAutoScroll();
+    _changed();
+  }
+
+  void toggleAutoScroll() {
+    if (autoScrolling) return pauseAutoScroll();
+    if (_closed || loading || failed || !_foreground) return;
+    overlayVisible = false;
+    final seconds = book.autoScrollSeconds ?? preferences.autoScrollSeconds;
+    final continuous = mode == MangaReadingMode.webtoon || mode == MangaReadingMode.continuousVertical;
+    final interval = continuous ? const Duration(milliseconds: 16) : Duration(seconds: seconds);
+    _scrollTimer = Timer.periodic(interval, (_) {
+      if (continuous) {
+        onScrollBy?.call(interval.inMilliseconds / (1000 * seconds));
+      } else {
+        step(true);
+      }
+    });
+    _changed();
+  }
+
+  void pauseAutoScroll() {
+    if (!autoScrolling) return;
+    _scrollTimer?.cancel();
+    _scrollTimer = null;
+    _changed();
+  }
+
+  MangaReaderPageProbe? probe(int index) => _textures?.probe(index);
+  ui.Rect? crop(int index) => preferences.cropBorders ? _textures?.crop(index) : null;
+  bool pageFailed(int index) => _textures?.pageFailed(index) ?? false;
+  void retryPage(int index) => _textures?.retryPage(index);
+  ui.Image? image(int index, MangaReaderTileSpec spec) => _textures?.image(index, spec);
+
+  void requestTiles(Map<int, List<MangaReaderTileSpec>> pages, {double velocity = 0}) {
+    if (_closed || !_foreground || loading || failed) return;
+    _textures?.request(
+      pages,
+      count: pageCount,
+      velocity: velocity,
+      cropBorders: preferences.cropBorders,
+      webtoon: mode == MangaReadingMode.webtoon,
+    );
+  }
+
+  // 请求中即可刷新页码，进度仍以实际显示出来的图片为准。
+  void showPage(int index) {
+    if (_closed || !_foreground || loading || failed || pageIndex == index) return;
+    pageIndex = index;
+    _changed();
+  }
+
+  // 只在已有图片显示时接收视口锚点，避免单纯打开损坏页或拖动预览就记为已读。
+  void reportAnchor(MangaChapterAnchor anchor, {bool completed = false}) {
+    if (_closed || !_foreground || loading || failed || session?.revision != anchor.revision) {
+      return;
+    }
+    _scheduleNeighbors();
+    showPage(anchor.pageIndex);
+    if (incognito) return;
+    final previous = _anchor;
+    final finished = completed && !_completed && pageIndex == pageCount - 1;
+    if (!finished &&
+        previous?.pageIndex == pageIndex &&
+        previous?.x == anchor.x &&
+        previous?.y == anchor.y &&
+        previous?.half == anchor.half) {
+      return;
+    }
+    _anchor = anchor;
+    _readingTime.start();
+    _progressChanged = true;
+    _saveTimer?.cancel();
+    if (finished) {
+      _completed = true;
+      unawaited(flushProgress());
+    } else {
+      _saveTimer = Timer(const Duration(seconds: 2), () => unawaited(flushProgress()));
+    }
+  }
+
+  Future<void> flushProgress() {
+    _saveTimer?.cancel();
+    final current = session;
+    final anchor = _anchor;
+    final duration = _readingTime.elapsedMilliseconds;
+    if (incognito || current == null || anchor == null || (!_progressChanged && duration == 0)) {
+      return _writes;
+    }
+    // 先截取本次时长，等待 SQLite 期间的阅读计入下一笔。结果未知时不重放同一增量。
+    _readingTime.reset();
+    _progressChanged = false;
+    final commit = MangaReaderProgressCommit(
+      chapterId: current.chapter.id,
+      anchor: MangaChapterAnchor(
+        pageIndex: anchor.pageIndex,
+        revision: current.revision,
+        sequence: ++_sequence,
+        x: anchor.x,
+        y: anchor.y,
+        half: anchor.half,
+      ),
+      readAt: DateTime.now().toUtc().millisecondsSinceEpoch,
+      readDuration: duration,
+      completed: _completed,
+    );
+    return _save('progress', '阅读进度保存失败', () async {
+      final outcome = await _workspace.commitReadingProgress(commit);
+      if (outcome != MangaWriteOutcome.applied) throw StateError(outcome.name);
+    });
+  }
+
+  Future<void> _save(String action, String message, Future<void> Function() write) {
+    return _writes = _writes.then((_) async {
+      try {
+        await write();
+      } catch (error, stack) {
+        _error(action, error, stack, message);
+      }
+    });
+  }
+
+  Future<void> toggleBookmark() async {
+    final current = session;
+    if (current == null || _changingBookmark || loading || _closed) return;
+    _changingBookmark = true;
+    final value = !bookmark;
+    await _save('bookmark', '章节书签保存失败', () async {
+      await _workspace.setChapter(current.chapter.id, bookmark: value);
+      if (session == current) bookmark = value;
+    });
+    _changingBookmark = false;
+    _changed();
+  }
+
+  Future<void> setCover(int index) => _workspace.setCoverFromPage(session!.chapter.mangaId, session!.chapter.id, index);
+
+  Future<Uri?> savePage(int index) => _service.exportReaderPage(session!.chapter.id, index);
+
+  void setIncognito(bool value) => unawaited(updatePreferences(preferences.copyWith(incognito: value)));
+
+  Future<void> updatePreferences(MangaReaderPreferences value) async {
+    if (_closed) return;
+    if (value.incognito != incognito) {
+      // 在切入隐身前截取正常会话末次可见锚点，后续隐身期间不再产生进度。
+      if (!incognito) unawaited(flushProgress());
+      _anchor = null;
+      _completed = false;
+      _progressChanged = false;
+      _readingTime
+        ..stop()
+        ..reset();
+    }
+    final resetTextures = value.lowMemory != preferences.lowMemory;
+    preferences = value;
+    _preferencesChanged = true;
+    _scheduleSettings();
+    _changed();
+    if (resetTextures) {
+      await (_resetting ??= _resetTextures().whenComplete(() => _resetting = null));
+    }
+  }
+
+  Future<void> _resetTextures() async {
+    final previous = _textures;
+    _textures = null;
+    await previous?.close();
+    if (!_closed && _textures == null && session != null) {
+      _textures = _newTextures(session!.chapter.id);
+      _changed();
+    }
+  }
+
+  Future<void> updateBook(MangaBookReaderSettings value) async {
+    if (_closed) return;
+    book = value;
+    _bookChanged = true;
+    _scheduleSettings();
+    _changed();
+  }
+
+  void _scheduleSettings() {
+    _settingsTimer?.cancel();
+    _settingsTimer = Timer(const Duration(milliseconds: 240), _flushSettings);
+  }
+
+  void _flushSettings() {
+    _settingsTimer?.cancel();
+    final id = session?.chapter.mangaId;
+    if (_preferencesChanged) {
+      _preferencesChanged = false;
+      final value = preferences;
+      unawaited(_save('preferences', '阅读偏好保存失败', () => _workspace.saveReaderPreferences(value)));
+    }
+    if (_bookChanged && id != null) {
+      _bookChanged = false;
+      final value = book;
+      unawaited(_save('book', '漫画设置保存失败', () => _workspace.saveBookReaderSettings(id, value)));
+    }
+  }
+
+  void setForeground(bool active, {bool keepTextures = false}) {
+    if (_closed || _foreground == active) return;
+    _foreground = active;
+    if (!active) {
+      pauseAutoScroll();
+      _stopPrefetch(keep: loading ? _target : null);
+      _readingTime.stop();
+      _flushSettings();
+      unawaited(flushProgress());
+      if (!keepTextures) _textures?.suspend();
+    } else {
+      if (!incognito && _anchor != null && !loading && !failed) {
+        _readingTime.start();
+      }
+      _changed();
+    }
+  }
+
+  Future<void> close() => _closing ??= _finish();
+
+  Future<void> _finish() async {
+    _closed = true;
+    _cancelOpen?.complete();
+    _stopPrefetch();
+    pauseAutoScroll();
+    _readingTime.stop();
+    _flushSettings();
+    await Future.wait<void>([flushProgress(), ?_opening, ?_textures?.close(), ?_prefetching, ?_resetting]);
+    _neighbors.clear();
+    session = null;
+    _textures = null;
+    _service.refresh();
+    super.dispose();
+  }
+}
