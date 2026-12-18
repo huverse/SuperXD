@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -28,8 +29,9 @@ import 'package:superxd/toolbox/cinema/cinema_service.dart';
 // 片源按这台手机上最近能不能播排（rankCinemaSources，进页面时排一次、之后不跳动），默认选最前面的，名字后标「上次能播」「上次没播成」；
 // 取到选集后预取接着看那一集（没看过就第一集）的播放清单，点播放时把已取到的选集交给播放页，不再请求一次（人工决策见 cinema_service.dart 的 warm 与 sourceStats）。
 class CinemaDetailPage extends StatefulWidget {
-  const CinemaDetailPage({super.key, required this.service, required this.title});
+  const CinemaDetailPage({super.key, required this.service, this.displayOrientation, required this.title});
   final CinemaService service;
+  final DisplayOrientationPort? displayOrientation;
   final CinemaTitle title;
   @override
   State<CinemaDetailPage> createState() => _CinemaDetailPageState();
@@ -150,7 +152,7 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
     if (!mounted) return;
     await Navigator.push<void>(
       context,
-      CampusPageRoute(builder: (_) => CinemaPlayerPage.title(service: widget.service, title: widget.title, source: ref, road: road, episode: episode, start: start, roads: roads)),
+      CampusPageRoute(builder: (_) => CinemaPlayerPage.title(service: widget.service, displayOrientation: widget.displayOrientation, title: widget.title, source: ref, road: road, episode: episode, start: start, roads: roads)),
     );
     await (_historyLoad = _reloadHistory());
   }

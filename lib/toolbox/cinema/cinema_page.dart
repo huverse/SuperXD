@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/pass.dart';
+import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -26,8 +27,9 @@ import 'package:superxd/toolbox/toolbox_runtime.dart';
 // 电影院各段共用的接线：段落经它取服务，开始忙（搜索中、解析中）与忙完时报上来，忙着时不能切到别的段（同改成子模块之前）。
 // 段落在页面里一直挂着（切走只是不显示），输入的字、搜到的结果切回来都还在。
 class CinemaScope extends InheritedWidget {
-  const CinemaScope({super.key, required this.service, required this.history, required this.busy, required super.child});
+  const CinemaScope({super.key, required this.service, this.displayOrientation, required this.history, required this.busy, required super.child});
   final CinemaService service;
+  final DisplayOrientationPort? displayOrientation;
   // 准备页面时一起读好的「看过的」：页面一出来就带着，不先空着再跳出一行。
   final List<CinemaHistory> history;
   final void Function(String section, bool busy) busy;
@@ -173,6 +175,7 @@ class _CinemaPageState extends State<CinemaPage> {
             final until = passes?.until(CinemaService.passId);
             return CinemaScope(
               service: _service,
+              displayOrientation: widget.runtime.displayOrientation,
               history: _history,
               busy: _onBusy,
               child: Center(

@@ -335,7 +335,8 @@ void main() async {
       });
     }
     // 自动同步（人工决策见 domain/auto_sync.dart）：设备级，经账号门面跟着当前账号；后台任务的入口与时机在 app_background_sync.dart。
-    final autoSync = AutoSync(gateway: session.gateway, generation: () => session.generation, scheduler: WorkmanagerSyncScheduler(autoSyncDispatcher), notices: SyncNotifications());
+    final backgroundTasks = BackgroundTaskScheduler(WorkmanagerSyncScheduler(autoSyncDispatcher));
+    final autoSync = AutoSync(gateway: session.gateway, generation: () => session.generation, scheduler: backgroundTasks, notices: SyncNotifications());
     // 点了同步结果通知进同步记录（人工决策见 domain/sync_record.dart）：冷启动由通知拉起时取一次，开着或在后台时点了经流交来；
     // 都等会话恢复好、先回首页再推入（同快捷入口，见 app_shell.dart 的 _AccountAppState._onShortcut）。
     void openNotification(String? payload) {

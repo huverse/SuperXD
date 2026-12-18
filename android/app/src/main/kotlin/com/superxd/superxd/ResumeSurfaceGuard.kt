@@ -10,6 +10,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import io.flutter.embedding.android.FlutterActivity
@@ -40,6 +41,8 @@ class ResumeSurfaceGuard(private val activity: FlutterActivity) {
     private var snapshotGeneration = 0L
     private var capturingGeneration = -1L
     private var closed = false
+    private var privacyMode = false
+    private var addedSecureFlag = false
 
     private val isCapturingCurrent: Boolean
         get() = capturingGeneration == snapshotGeneration && capturingGeneration >= 0L
@@ -124,10 +127,27 @@ class ResumeSurfaceGuard(private val activity: FlutterActivity) {
         }
     }
 
+    // [人工决策-2026-12-18 17:20:23] 5A 隐身页显示前丢弃旧尾帧。dismissCover 同时使在途的 PixelCopy 回调过期。
+    fun setPrivacyMode(enabled: Boolean) {
+        if (privacyMode == enabled) return
+        val secure = WindowManager.LayoutParams.FLAG_SECURE
+        val window = activity.window
+        if (enabled) {
+            dismissCover()
+            recyclePendingSnapshot()
+            addedSecureFlag = window.attributes.flags and secure == 0
+            if (addedSecureFlag) window.addFlags(secure)
+        } else if (addedSecureFlag) {
+            window.clearFlags(secure)
+            addedSecureFlag = false
+        }
+        privacyMode = enabled
+    }
+
     fun onPause() {
         resumed = false
         cancelPendingWakes()
-        captureSnapshot()
+        if (!privacyMode) captureSnapshot()
     }
 
     fun onStop() {
@@ -239,7 +259,7 @@ class ResumeSurfaceGuard(private val activity: FlutterActivity) {
             PixelCopy.request(surface, bitmap, { code ->
                 mainHandler.post {
                     if (capturingGeneration == captureGeneration) capturingGeneration = -1L
-                    if (captureGeneration != snapshotGeneration || code != PixelCopy.SUCCESS || closed || activity.isFinishing || activity.isDestroyed || (resumed && !stopped)) {
+                    if (privacyMode || captureGeneration != snapshotGeneration || code != PixelCopy.SUCCESS || closed || activity.isFinishing || activity.isDestroyed || (resumed && !stopped)) {
                         bitmap.recycle()
                         return@post
                     }

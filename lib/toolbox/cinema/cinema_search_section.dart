@@ -34,6 +34,7 @@ class CinemaSearchSection extends StatefulWidget {
 
 class _CinemaSearchSectionState extends State<CinemaSearchSection> {
   late final CinemaService _service = CinemaScope.of(context).service;
+  late final _displayOrientation = CinemaScope.of(context).displayOrientation;
   final _query = TextEditingController();
   // 先用首页准备时读好的，看完回来再重读。
   late List<CinemaHistory> _history = CinemaScope.of(context).history;
@@ -130,7 +131,7 @@ class _CinemaSearchSectionState extends State<CinemaSearchSection> {
   // [人工决策-2026-11-21 11:59:29] 搜索结果点开一律进选集页（用户选「保持选集页」，没选单集电影点卡片直接播）：直接播等于替用户选了源，
   // 不合「由用户选源」；选集页已预取接着看那一集的播放列表，点一集就快。
   Future<void> _openTitle(CinemaTitle title) async {
-    await Navigator.push<void>(context, CampusPageRoute(builder: (_) => CinemaDetailPage(service: _service, title: title)));
+    await Navigator.push<void>(context, CampusPageRoute(builder: (_) => CinemaDetailPage(service: _service, displayOrientation: _displayOrientation, title: title)));
     await _reloadHistory();
   }
 
@@ -154,7 +155,7 @@ class _CinemaSearchSectionState extends State<CinemaSearchSection> {
     await Navigator.push<void>(
       context,
       CampusPageRoute(
-        builder: (_) => CinemaPlayerPage.title(service: _service, title: title, source: source, road: entry.road, episode: finished ? entry.episode + 1 : entry.episode, start: finished ? Duration.zero : entry.position),
+        builder: (_) => CinemaPlayerPage.title(service: _service, displayOrientation: _displayOrientation, title: title, source: source, road: entry.road, episode: finished ? entry.episode + 1 : entry.episode, start: finished ? Duration.zero : entry.position),
       ),
     );
     await _reloadHistory();

@@ -30,6 +30,7 @@ class CinemaParseSection extends StatefulWidget {
 
 class _CinemaParseSectionState extends State<CinemaParseSection> {
   late final CinemaService _service = CinemaScope.of(context).service;
+  late final _displayOrientation = CinemaScope.of(context).displayOrientation;
   final _link = TextEditingController();
   var _parsing = false;
   String? _message;
@@ -71,7 +72,7 @@ class _CinemaParseSectionState extends State<CinemaParseSection> {
       }
       final parsed = parser == null ? CinemaParsed(title: target.pathSegments.lastOrNull ?? '直链', type: 'direct', url: target.toString(), direct: true) : await _service.cloud.parse(parser, target.toString());
       if (!mounted) return;
-      await Navigator.push<void>(context, CampusPageRoute(builder: (_) => CinemaPlayerPage.parsed(service: _service, parser: parser, target: target.toString(), parsed: parsed)));
+      await Navigator.push<void>(context, CampusPageRoute(builder: (_) => CinemaPlayerPage.parsed(service: _service, displayOrientation: _displayOrientation, parser: parser, target: target.toString(), parsed: parsed)));
     } on CinemaParseException catch (error) {
       if (mounted) setState(() => _message = error.message);
     } on CinemaHttpException catch (error) {
