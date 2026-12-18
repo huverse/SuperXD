@@ -52,7 +52,8 @@
 - router.dart 恢复前停在 /boot。未登录只放行 /login、/legal、/toolbox、/playground 和已注册的公开入口，应用账号可独立登录。锁定游戏和隐藏工具退回各自首页，见 unlock_rules.ts。登录后 /login 回 /today。底栏四分支包 LegacyImportGate，侧栏、搜索与最近入口同门禁，见 side_drawer.dart。
 - app_diagnostics.dart：鸿蒙开发者模式额外记录系统卡顿计数，独立于异常退出。鸿蒙 Profile 构建记录无页面内容的转场起止标记，供 device_walk.py 对齐上屏时间。开发者模式的接线（[人工决策] 在文件头）：运行环境 appEnvironment（开发者模式第一次开着时才读）、按设置切换 campusDiagnostics 与卡顿内存统计（每 10 秒汇总、有慢帧才记）、前后台与页面切换记录（watchDeveloperMode 返回清理句柄供启动失败回滚撤回监听与生命周期观察者；watchRoutes 只记 go_router 的路径；命令式推入的页面由 theme 的 CampusPageRoute 按页面类名记推入与返回），切到后台时把日志写盘；recordExitReasons 每次启动记系统给的上次退出原因（异常的平时也进错误记录，异常的时刻另交给健康回报）；TextSizeWatch 在开发者模式下记字号状态（屏宽、像素密度、系统与应用字号、粗体、字体、推荐上限与会改排处），开着记一条、变了停 1 秒再记，当前这组进诊断摘要（[人工决策] 在类上，为优化字号推荐）。悬浮开发者工具由 app_shell.dart 的账号应用外壳套上（page/developer_page.dart 的 DeveloperOverlay）。开发者模式只多记日志、多给调试工具，不改任何业务行为。
 - app_shortcuts.dart：鸿蒙工具卡与小艺经 nav.* 白名单直达课表、成绩、视频解析和学习通签到，纯跳转不返回业务数据。app_shell.dart 在协议同意后提示拖入内容。常用功能快捷入口的接线（人工决策在 toolbox/express/express_page.dart 的 _openIdentity）：把百宝箱注册表里登记的入口（ToolboxShortcut）画成自适应图标，经 device/app_shortcuts.dart 交给系统（长按应用图标的菜单、添加到桌面）；点了入口要去的页面记在 pending，账号应用等会话恢复好、回首页（今天或登录页）并推入（不在首页时两步在同一帧里做，只走一次转场，11-23），返回就回到首页。入口 id 是「工具 id.入口 id」、页面是 /toolbox/工具 id/入口 id，已发布的 id 不要改（桌面上的快捷方式按它找回页面）。测试在 app_shortcuts_test.dart（发布、后台点入口、添加到桌面、回首页与推入一帧做完）与 account_lifecycle_test.dart（冷启动直达与门禁）；原生 AppShortcuts.kt 只有设备实测。
-- app_background_sync.dart：鸿蒙开库前并行等原生 claimHeadless 与端口交接，未取到锁时 main.dart 的启动重试重新申请，后台入口先问 ready 再同步。自动同步的接线（人工决策在 domain/auto_sync.dart；同一时刻只有一份引擎用账号库的人工决策在文件头 11-19 那条：sqflite 全进程只有一条原生线程，两份引擎各开连接互等锁会永久卡死）：前台一启动、开账号库之前就登记（同意协议与政策之前只登记，不接同步转交），后台那份自己跑着时前台先让它停下、关好账号库再开（HeadlessClaim）；系统后台任务每次另起一份 Flutter 引擎跑入口 autoSyncDispatcher，应用开着时经 IsolateNameServer 登记的端口交给前台那份同步（不让两份引擎同时动账号库、抢教务会话），应用不在时自己开账号库跑一轮（启动时只用本机会话恢复 restoreLocalSession，恢复不了就算了、不清活动账号；同步中遇到登录过期，记住了账号的照常自动重登一次再重放，用户 11-09 允许，隐私政策第二节写明），用户打开应用（前台登记了端口）就在下一检查点让给前台；每次任务有时限（iOS 25 秒、安卓 8 分钟，安卓被系统叫停也停），到点停在检查点；安卓叫停后等 3 秒，这一轮还没停下就收回它开的账号库连接（进行中的事务回滚，人工决策在 local/account_store.dart 的 release）再交还引擎；任务结果一律报成功，不交给系统的失败重试。watchAutoSync 决定时机：同意协议与政策之后，恢复会话、切换账号或退出时重读设置并排好或撤掉后台任务，回到前台时到期就补跑。后台那份只写账号库，课前提醒与小组件等下次打开应用时再对账（两者的原生通道只注册在前台引擎）。交给前台与自己跑一轮的逻辑测试在 app_background_sync_test.dart（前台没准备好时这次不跑、前台要回账号库与过期登记、交出去、过期登记撤掉重登、没同意不联网、恢复不了会话就跳过、到期跑一轮记结果、前台登记或过时限就让、叫停后收回连接），WorkManager 调度与原生只有设备实测。
+- app_background_sync.dart 合并教务与可选漫画维护的系统周期需求。经 main.dart 注入 BackgroundTaskScheduler，关闭教务只撤教务需求。前台登记后先完成 HeadlessClaim 交接再开库，鸿蒙同时等原生锁并在后台先问 ready。未确认释放时不运行漫画维护。
+- 教务先跑，未登录或本机会话恢复失败不影响后续消费者。系统停止、前台索回或超预算时中断请求并收回本轮资源，系统任务仍报成功。自动重登与重放见 domain/auto_sync.dart，交接、预算与竞争测试见 app_background_sync_test.dart。
 - 页面从路由拿到 isAccountCurrent 与 onSessionExpired：异步结果回来后先确认仍属当前账号，再写界面。
 - 编排（CampusSync、CampusReminders、CampusWidgets、AppUpdates）见 lib/application/CLAUDE.md。
 
@@ -136,7 +137,7 @@
 # 已知约束
 
 - Android 最低 11，系统 SQLite 最低 3.28，见 android/app/build.gradle.kts。重进可换引擎而保留进程，本机库单实例打开，后台被叫停收回连接，见 account_store_test.dart。模拟器以 API 36 和 34 为主，证据与真机结果分开。
-- 安卓主界面和 iOS 竖屏，Android 16 大屏可能忽略锁定。鸿蒙手机全屏默认竖向，横片除外，平板、展开折叠屏和多窗口交系统。见 MainActivity.kt 和 shell_layout_test.dart。
+- 安卓主界面和 iOS 竖屏，Android 16 大屏可能忽略锁定。影院和漫画通过 display_orientation.dart 申请方向租约。鸿蒙手机全屏默认竖向，平板、展开折叠屏和多窗口交系统。见 MainActivity.kt 和 shell_layout_test.dart。
 - iOS 最低版本见 ios/Podfile。宿主 ios/Runner/AppDelegate.swift，扩展 ios/CourseWidgets，共用代码 ios/Shared。Linux 本机不验证 iOS，CI 编译和 ios_engine_smoke.dart 启动冒烟不代表用户 iPhone 实测。未签名 ipa 用个人证书安装，单应用 ID 签不了扩展时可去掉插件。
 - iOS 新增需说明理由的接口要更新 PrivacyInfo.xcprivacy。Info.plist 的 ATS 仅放开本机网络。鸿蒙 network_config.json 仅放行内置教务和影院回环。安卓原生明文仅放行教务、构建参数指定的 HTTP 中转和 127.0.0.1 回环，Dart 请求另行约束。
 - 文件只经 CalendarFileProvider 和 AppUpdateFileProvider 开放，分别限 calendar_export 与 app_update 缓存，更新声明 REQUEST_INSTALL_PACKAGES。接入原生 SDK 核对 R8、android/app/proguard-rules.pro 与清单，见 legal_page_test.dart。正式包和 R8 由发版工作流验证。
