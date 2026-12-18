@@ -74,9 +74,11 @@ Future<void> _discardCopies(List<File> files) async {
 }
 
 class MangaBackupPage extends StatefulWidget {
-  const MangaBackupPage({super.key, required this.service, this.active = true});
+  const MangaBackupPage({super.key, required this.service, required this.onSources, required this.onDownloads, this.active = true});
 
   final MangaService service;
+  final VoidCallback onSources;
+  final VoidCallback onDownloads;
   final bool active;
 
   @override
@@ -283,6 +285,18 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
     ),
   );
 
+  Widget _entry(IconData icon, String title, VoidCallback onTap) => CampusSurface(
+    onTap: _busy == null ? onTap : null,
+    child: Row(
+      children: [
+        CampusIcon(icon),
+        const SizedBox(width: CampusGap.medium),
+        Expanded(child: Text(title, style: Theme.of(context).textTheme.titleMedium)),
+        const CampusIcon(CampusIcons.next),
+      ],
+    ),
+  );
+
   @override
   Widget build(BuildContext context) => CampusScrollFade(
     child: ListView(
@@ -303,6 +317,10 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
         ]),
         const SizedBox(height: CampusGap.medium),
         _card('Mihon 备份 .tachibk', _backupResult, [_action(_Action.backup), _action(_Action.export)]),
+        const SizedBox(height: CampusGap.medium),
+        _entry(CampusIcons.web, '远端自托管图源', widget.onSources),
+        const SizedBox(height: CampusGap.medium),
+        _entry(CampusIcons.download, '离线下载管理', widget.onDownloads),
         const SizedBox(height: CampusGap.medium),
         _ReviewCard(key: ValueKey(_reviewRevision), service: widget.service, enabled: _busy == null),
       ],

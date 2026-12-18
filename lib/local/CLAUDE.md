@@ -6,14 +6,19 @@
 
 - manga_native_adapter.dart 的 MangaNativeArchiveAdapter 从注入的句柄解析器读取本机归档，提取到临时目录，PageLease 只读且随取消或释放清理。MangaNativeImageService 按租约探测和解码瓦片。
 - 两者在工作 isolate 调用 superxd_manga_native，排队和执行共用 MangaRequest 时限，取消传到原生标记。常规任务与巨图解码分别由 _slots 和 _giantSlots 限并发。原生内存边界见包内 README.md。
-- manga_reader_codec.dart 持有阅读页句柄。目录图片直读，归档页用只读租约。瓦片预算见 _tileRequest，巨图拒绝整帧解码。关闭时取消任务并回收租约。
+- manga_reader_codec.dart 持有阅读页句柄。目录图片直读，归档页用只读租约，在线页通过注入的解析器取得。瓦片预算见 _tileRequest，巨图拒绝整帧解码。关闭时取消任务并回收租约。
 - manga_tachibk_codec.dart 实现 Gzip 与裸 Protobuf 逐本读写。BackupLimits 限制输入、解压量、单条、元数据、字段数与深度。readMetadata 只作投影，完整预检用 inspect 或 decode。
 - 漫画备份解码回调只可写隔离区，整包校验通过前不得应用。偏好、仓库与签名键均待审，预检不会授权联网、调度或安装。
-- manga_workspace.dart 用 openLocalMangaWorkspace 组合本地源、阅读页、数据库与备份服务，提供章节会话、设封面和单页导出暂存。工作区位于应用支持目录的 toolbox/manga，鸿蒙物理库位于系统数据库目录的同名子目录。两处都随工具清除，不进系统备份或换机迁移。
-- openChapter 仅排队查询位置与建立会话。每次开章重新枚举，重扫、恢复或关库会取消枚举。最近三章以弱引用复用会话页清单。
+- manga_workspace.dart 用 openLocalMangaWorkspace 组合本地源、阅读页、数据库与备份服务，通过注入的端口接入远端和离线章节。工作区位于应用支持目录的 toolbox/manga，鸿蒙物理库位于系统数据库目录的同名子目录。两处都随工具清除，不进系统备份或换机迁移。
+- manga_remote_vault.dart 通过 superxd_manga_remote 保存服务地址、凭据与 OPDS 完整链接，读取失败保留原数据，不回退到明文。删除实例清对应配置，清除工具数据时调用 deleteAll。
+- manga_offline_store.dart 管 staging 暂存、offline 已发布章节和 cache/pages 读图缓存。续传复核页摘要，开库回收孤立文件。缓存上限见 pageCacheLimit 和 _maxCacheEntries，隐身只用随租约释放的暂存。
+- CBZ 用 writeCbz，超过 _nativeCbzBytes 时流式写入，避免整章常驻内存。ComicInfo.xml 只含页数，原生复检归档后同盘改名。关闭 CBZ 后按私有目录发布。
+- openChapter 仅排队查询位置与建立会话。每次开章重新枚举，重扫、恢复或关库会取消枚举。最近三章以弱引用复用会话页清单，最后一个阅读租约释放后才能清理章节。
 - 单页导出按探测格式暂存 JPEG、PNG 或 WebP。iOS 保存 WebP 要转 JPEG，巨图在暂存前拒绝。
-- 工作区启动与关闭时收回导入暂存及专属缓存。开库时 SQLite 报损坏则读写报错，仍允许用户在百宝箱确认清除，见 manga_database_test.dart。
+- 工作区启动与关闭时收回导入暂存及专属缓存。开库时 SQLite 报损坏则读写报错，仍允许用户在百宝箱确认清除。远端队列对账失败保留本地书架和清除能力，见 manga_database_test.dart 与 manga_download_queue_test.dart。
 - manga_database.dart 管 manga.db。source 存图源，manga 按源与地址识别，chapter 按书与地址识别。category 的默认分类由触发器保护，manga_category 保存用户分类。
+- manga_remote_database.dart 管远端书目与章节幂等同步。remote_source 只存实例和图源标识、类型、显示名与同意版本。remote_binding 只登记本机同步的书和章，恢复的同编号书目不能据此自动联网。
+- download_task 和 offline_chapter 各按章保留一条，分别通过清空终态和删除离线回收。manga_download_pref 只存一行。离线章保存页序摘要，与在线阅读共用原图锚点。下载进度不使书架预检失效。
 - history 按章保存，可重置阅读时间或清空历史。manga_track 按书与追踪器保存，显示均分时将 AniList、MangaBaka、Kitsu 评分换算为十分制，备份保留原值。manga_pref 只存一行本机偏好。
 - manga_reader_pref 保留一份全局阅读偏好，manga_book_reader_pref 按书保存双页纠偏与自动滚动间隔，chapter_anchor 每章只保留最后一次有效的原图锚点。
 - 普通阅读按序号在同一事务更新进度、锚点、历史时刻和增量时长，按章节可见性和时间顺序增量更新单本摘要。标未读时清除对应锚点。隐身阅读跳过进度写入。
@@ -32,7 +37,7 @@
 - 同包内同章的历史时长先合计，再与本机取较大值，缺章跳过。
 - 预检按书核对同一追踪器的远端作品编号冲突，暂存身份数上限见 _trackerLimit，语言标签长度限制见 _language。
 - 仓库和偏好隔离到 backup_review_item，按摘要去重，可单独清除。只存标识摘要、类型、展示标签与敏感标记，不存偏好值或签名键。
-- manga_backup_export.dart 按主键分批读取，逐本汇集章节、历史、分类与追踪，不导出待审项。由备份服务经 encodeStream 写入缓存并用 inspect 复检。
+- manga_backup_export.dart 按主键分批读取，逐本汇集章节、历史、分类与追踪，不导出待审项、远端连接配置、下载任务与离线文件。由备份服务经 encodeStream 写入缓存并用 inspect 复检。
 
 - edu_plugin_store.dart：设备级本机插件文件（位于应用支持目录 edu_plugins 下，整目录排除出系统备份与换机迁移），最多 eduPluginInstallLimit 个，每插件只留当前一份，安装原子替换、删除即删；坏文件逐项丢弃，包大小与读取上限受限。
 

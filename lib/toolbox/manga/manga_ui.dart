@@ -4,11 +4,33 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+
+String mangaRemoteError(Object? error, String fallback) {
+  if (error is! MangaRemoteException) return fallback;
+  final retryAt = error.retryAt;
+  if (retryAt != null) return mangaRetryMessage(retryAt);
+  return switch (error.code) {
+    MangaErrorCode.unauthorized => '认证失败，请检查凭据',
+    MangaErrorCode.restricted => '请检查联网设置与图源权限',
+    MangaErrorCode.sourceMissing => '请重新配置图源',
+    MangaErrorCode.unsupported => '图源不支持此操作',
+    MangaErrorCode.timeout => '连接超时，请重试',
+    MangaErrorCode.rateLimited => '请求过多，请稍后重试',
+    MangaErrorCode.noSpace => '离线配额或设备空间不足',
+    MangaErrorCode.budgetExceeded => '已超出大小或数量限制',
+    MangaErrorCode.challengeRequired => '图源要求额外验证',
+    MangaErrorCode.writeUnknown => '保存结果未知，请先核对图源配置',
+    MangaErrorCode.corrupt => '图源内容不完整或格式异常',
+    _ => fallback,
+  };
+}
 
 void showMangaError(
   BuildContext context,

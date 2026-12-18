@@ -65,12 +65,12 @@ void main() {
     }
   }
 
-  test('v1 磁盘库原位升级到 v2，保留书架偏好、阅读记录和 viewer_flags', () async {
+  test('v1 磁盘库原位升级到 v3，保留书架偏好、阅读记录和 viewer_flags', () async {
     final chapter = await seed();
     await workspace.savePreferences(const MangaLibraryPreferences(view: MangaViewMode.list));
     await workspace.close();
 
-    // M1 与 M2 共用其余表。移去全部新增表，按旧版字段填充历史和页码。
+    // 仅移去阅读器的表，保留其余表验证重复升级，按旧版字段填充历史和页码。
     final db = MangaDatabase(p.join(base.path, 'manga.db'));
     await db.open();
     addTearDown(db.close);
@@ -85,7 +85,7 @@ void main() {
     await db.close();
 
     await db.open(mustExist: true);
-    expect(await db.raw.getVersion(), 2);
+    expect(await db.raw.getVersion(), 3);
     for (final table in _readerTables) {
       expect(await db.raw.query(table), isEmpty);
     }

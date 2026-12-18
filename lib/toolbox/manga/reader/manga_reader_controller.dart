@@ -8,8 +8,10 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_textures.dart';
 
 /// 一个阅读路由持有一份会话。邻章仅预读清单，页租约和纹理只属于当前章。
@@ -84,6 +86,12 @@ class MangaReaderController extends ChangeNotifier {
     if (!_closed && message != null) _onError?.call(message);
   }
 
+  void _remoteError(Object error) {
+    if (!_closed && _foreground && error is MangaRemoteException && error.code != MangaErrorCode.cancelled) {
+      _onError?.call(mangaRemoteError(error, '图源访问失败'));
+    }
+  }
+
   Future<void> load() {
     if (_closed) return Future.value();
     return _opening ??= _open().whenComplete(() => _opening = null);
@@ -92,6 +100,7 @@ class MangaReaderController extends ChangeNotifier {
   Future<void> _open() async {
     loading = true;
     failed = false;
+    MangaReaderChapterSession? next;
     _changed();
     try {
       if (session == null) {
@@ -101,12 +110,12 @@ class MangaReaderController extends ChangeNotifier {
         _changed();
       }
       final prefetched = _neighbors.remove(_target);
-      _neighbors.clear();
-      var next = await prefetched;
+      await _releaseNeighbors();
+      next = await prefetched;
       if (_closed) return;
       if (next == null) {
         final cancel = _cancelOpen = Completer<void>();
-        next = await _workspace.openChapter(_target, filter: _filter, cancel: cancel.future);
+        next = await _workspace.openChapter(_target, filter: _filter, cancel: cancel.future, incognito: incognito);
       }
       if (_closed) return;
       if (next.pages.isEmpty) throw const FormatException('本章没有可阅读的图片');
@@ -116,6 +125,8 @@ class MangaReaderController extends ChangeNotifier {
       }
       await _resetting;
       await _textures?.close();
+      if (_closed) return;
+      await _release(session);
       if (_closed) return;
       session = next;
       bookmark = next.chapter.bookmark;
@@ -132,10 +143,28 @@ class MangaReaderController extends ChangeNotifier {
       if (_closed) return;
       failed = true;
       _error('open', error, stack);
+      _remoteError(error);
     } finally {
+      if (!identical(session, next)) await _release(next);
       _cancelOpen = null;
       loading = false;
       _changed();
+    }
+  }
+
+  Future<void> _release(MangaReaderChapterSession? chapter) async {
+    try {
+      await chapter?.onClose?.call();
+    } catch (error, stack) {
+      _error('release_chapter', error, stack, '章节资源清理失败');
+    }
+  }
+
+  Future<void> _releaseNeighbors() async {
+    final pending = _neighbors.values.toList();
+    _neighbors.clear();
+    for (final item in pending) {
+      await _release(await item);
     }
   }
 
@@ -143,7 +172,9 @@ class MangaReaderController extends ChangeNotifier {
     workspace: _workspace,
     chapterId: chapterId,
     lowMemory: preferences.lowMemory,
+    incognito: incognito,
     onChanged: _changed,
+    onOpenError: _remoteError,
   );
 
   // 先让首屏纹理上屏，空闲时再串行读取相邻章节清单，退后台或离章不再续提。
@@ -170,7 +201,18 @@ class MangaReaderController extends ChangeNotifier {
 
   Future<MangaReaderChapterSession?> _openNeighbor(int id, Completer<void> cancel) async {
     try {
-      return await _workspace.openChapter(id, filter: _filter, cancel: cancel.future);
+      final result = await _workspace.openChapter(
+        id,
+        filter: _filter,
+        cancel: cancel.future,
+        prefetch: true,
+        incognito: incognito,
+      );
+      if (cancel.isCompleted) {
+        await _release(result);
+        return null;
+      }
+      return result;
     } catch (error, stack) {
       // 预读不影响当前章；用户主动换章时才显示该章的错误。
       if (!cancel.isCompleted) _error('prefetch_chapter', error, stack);
@@ -183,7 +225,6 @@ class MangaReaderController extends ChangeNotifier {
     _prefetchTimer = null;
     final cancel = _cancelNeighbor;
     if (cancel != null && !cancel.isCompleted && _prefetchId != keep) {
-      _neighbors.remove(_prefetchId);
       cancel.complete();
     }
   }
@@ -363,6 +404,8 @@ class MangaReaderController extends ChangeNotifier {
     if (value.incognito != incognito) {
       // 在切入隐身前截取正常会话末次可见锚点，后续隐身期间不再产生进度。
       if (!incognito) unawaited(flushProgress());
+      _textures?.setIncognito(value.incognito);
+      _stopPrefetch();
       _anchor = null;
       _completed = false;
       _progressChanged = false;
@@ -446,7 +489,8 @@ class MangaReaderController extends ChangeNotifier {
     _readingTime.stop();
     _flushSettings();
     await Future.wait<void>([flushProgress(), ?_opening, ?_textures?.close(), ?_prefetching, ?_resetting]);
-    _neighbors.clear();
+    await _releaseNeighbors();
+    await _release(session);
     session = null;
     _textures = null;
     _service.refresh();

@@ -9,10 +9,13 @@ import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_categories_page.dart';
+import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_library_view.dart';
+import 'package:superxd/toolbox/manga/manga_remote_sources_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
@@ -34,7 +37,7 @@ enum _Section {
   final String label;
 }
 
-enum _Action { categories, backup, clearHistory }
+enum _Action { sources, downloads, categories, backup, clearHistory }
 
 class _MangaPageState extends State<MangaPage> {
   late Future<MangaService> _ready = _open();
@@ -71,6 +74,22 @@ class _MangaPageState extends State<MangaPage> {
 
   void _import() => _select(_Section.manage);
 
+  void _sources(MangaService service) => Navigator.push(
+    context,
+    CampusPageRoute<void>(
+      builder: (_) =>
+          MangaRemoteSourcesPage(runtime: widget.runtime, service: service),
+    ),
+  );
+
+  void _downloads(MangaService service) => Navigator.push(
+    context,
+    CampusPageRoute<void>(
+      builder: (_) =>
+          MangaDownloadsPage(runtime: widget.runtime, service: service),
+    ),
+  );
+
   void _toggleSearch() {
     if (_searching) FocusScope.of(context).unfocus();
     setState(() => _searching = !_searching);
@@ -90,6 +109,16 @@ class _MangaPageState extends State<MangaPage> {
     final action = await showCampusMenu<_Action>(
       anchor,
       items: [
+        const CampusMenuItem(
+          value: _Action.sources,
+          icon: CampusIcons.web,
+          label: '远端图源',
+        ),
+        const CampusMenuItem(
+          value: _Action.downloads,
+          icon: CampusIcons.download,
+          label: '离线下载',
+        ),
         const CampusMenuItem(
           value: _Action.categories,
           icon: CampusIcons.tags,
@@ -111,6 +140,10 @@ class _MangaPageState extends State<MangaPage> {
     );
     if (!mounted || action == null) return;
     switch (action) {
+      case _Action.sources:
+        _sources(service);
+      case _Action.downloads:
+        _downloads(service);
       case _Action.categories:
         await Navigator.push(
           context,
@@ -142,7 +175,12 @@ class _MangaPageState extends State<MangaPage> {
           service: service,
           searching: active && _searching,
         ),
-        _Section.manage => MangaBackupPage(service: service, active: active),
+        _Section.manage => MangaBackupPage(
+          service: service,
+          active: active,
+          onSources: () => _sources(service),
+          onDownloads: () => _downloads(service),
+        ),
       },
     );
   }
@@ -191,6 +229,16 @@ class _MangaPageState extends State<MangaPage> {
       final service = snapshot.connectionState == ConnectionState.done
           ? snapshot.data
           : null;
+      final available =
+          MediaQuery.sizeOf(context).width -
+          MediaQuery.paddingOf(context).horizontal -
+          kToolbarHeight -
+          CampusGap.small -
+          campusTextWidth(
+            context,
+            '漫画',
+            style: Theme.of(context).textTheme.titleLarge,
+          );
       return PopScope(
         canPop: !_searching,
         onPopInvokedWithResult: (popped, result) {
@@ -220,6 +268,20 @@ class _MangaPageState extends State<MangaPage> {
                   onPressed: _import,
                   icon: const CampusIcon(CampusIcons.installFile),
                 ),
+                if (available >= 5 * kMinInteractiveDimension)
+                  CampusGlassCircleButton(
+                    label: '远端图源',
+                    size: 44,
+                    onPressed: () => _sources(service),
+                    icon: const CampusIcon(CampusIcons.web),
+                  ),
+                if (available >= 4 * kMinInteractiveDimension)
+                  CampusGlassCircleButton(
+                    label: '离线下载',
+                    size: 44,
+                    onPressed: () => _downloads(service),
+                    icon: const CampusIcon(CampusIcons.download),
+                  ),
                 Padding(
                   padding: const EdgeInsets.only(right: CampusGap.small),
                   child: Builder(

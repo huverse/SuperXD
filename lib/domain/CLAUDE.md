@@ -5,11 +5,12 @@
 # 文件职责
 
 - manga_models.dart 区分内部漫画源身份与 MihonSourceId，跨脚本与平台传十进制字符串。页引用、只读租约与阅读锚点均按原始页序定位。
-- manga_ports.dart 定义图源、页面资源、阅读解码、书架、追踪、备份、归档与脚本仲裁端口。每步脚本交还槽位后才等待外部操作。
+- manga_ports.dart 定义图源、页面资源、阅读解码、书架、追踪、备份、归档与脚本仲裁端口。MangaRequest 区分手动读图、预取和隐身。每步脚本交还槽位后才等待外部操作。
 - manga_backup.dart 定义冻结基线的备份模型、字段存在性、预检报告、BackupLimits 与独立加密侧车元数据。
-- manga_library_models.dart 定义书架摘要、漫画、分类、章节、历史与追踪记录，界面偏好和筛选条件，以及导入、导出、恢复与审查模型。
-- manga_workspace_port.dart 定义 MangaWorkspacePort 与 MangaWorkspaceFactory，供百宝箱按设备访问书架、本地源、阅读器与备份。阅读器通过页面句柄探测和取瓦片。
-- manga_reader_models.dart 定义阅读偏好、单漫设置、章节会话、原图锚点、进度提交和瓦片契约。写 viewer_flags 只替换模式或方向对应的位。
+- manga_library_models.dart 定义书架摘要、漫画、分类、章节、历史与追踪记录，界面偏好和筛选条件，以及导入、导出、恢复与审查模型。remoteInstanceId 区分远端、移除源后的离线书与未绑定书目。
+- manga_workspace_port.dart 定义 MangaWorkspacePort 与工厂，供百宝箱按设备访问书架、阅读器与备份。MangaRemoteWorkspacePort 提供远端图源和离线队列能力。
+- manga_remote_models.dart 定义自托管配置与无凭据摘要、目录和页引用、配置与 OPDS 链接存储端口、章节下载状态、离线记录与配额。parseMangaRemoteOrigin 限定 HTTPS 和本机回环例外。
+- manga_reader_models.dart 定义阅读偏好、单漫设置、章节会话、原图锚点、进度提交和瓦片契约。会话的 onClose 在页面句柄归还后释放阅读租约。写 viewer_flags 只替换模式或方向对应的位。
 - manga_reader_geometry.dart 管 EXIF 坐标变换、采样与瓦片规划、拆页和双页配对、裁边、翻页热区与预取窗口。MangaByteLruCache 按字节预留、修正和淘汰，绘制中的条目可锁定。缓存上限见 standardBytes 与 lowMemoryBytes。
 - manga_chapter_recognition.dart 从标题识别章节号，提供自然排序 compareNatural。
 - manga_query.dart 解析并求值书架搜索表达式。支持短语、逻辑组合、字段与数值条件，非法或超过 MangaQuery.parse 限额的表达式按原文关键词匹配。

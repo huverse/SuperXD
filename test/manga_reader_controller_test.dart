@@ -8,6 +8,7 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_geometry.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
@@ -23,6 +24,11 @@ MangaChapterRecord _chapter(int id) => MangaChapterRecord(
 
 class _Workspace extends Fake implements MangaWorkspacePort {
   final opened = <int>[];
+  final prefetched = <int>[];
+  final released = <int>[];
+  final requested = <(int, MangaPurpose, bool)>[];
+  MangaRemoteException? pageError;
+  bool blockAuto = false;
   final writes = <MangaReaderProgressCommit>[];
   final savedPreferences = <MangaReaderPreferences>[];
   final handles = <_Page>[];
@@ -50,8 +56,11 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     int chapterId, {
     MangaChapterFilter filter = const MangaChapterFilter(),
     Future<void>? cancel,
+    bool incognito = false,
+    bool prefetch = false,
   }) async {
     opened.add(chapterId);
+    if (prefetch) prefetched.add(chapterId);
     if (blockedChapter == chapterId) {
       await cancel;
       canceledChapter = chapterId;
@@ -59,6 +68,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     }
     return MangaReaderChapterSession(
       chapter: _chapter(chapterId),
+      onClose: () async => released.add(chapterId),
       pages: List.generate(12, (i) => MangaReaderPageDescriptor(pageIndex: i)),
       revision: 'r$chapterId',
       anchor: chapterId == 2 ? _anchor(3) : null,
@@ -69,6 +79,11 @@ class _Workspace extends Fake implements MangaWorkspacePort {
 
   @override
   Future<MangaReaderPageHandle> openReaderPage(int chapterId, int pageIndex, MangaRequest request) async {
+    requested.add((pageIndex, request.purpose, request.incognito));
+    if (blockAuto && !request.userInitiated) {
+      throw const MangaRemoteException('禁止预取', code: MangaErrorCode.restricted);
+    }
+    if (pageError case final error?) throw error;
     final handle = _Page(pageIndex, blocked, failPrefetch);
     handles.add(handle);
     return handle;
@@ -167,8 +182,31 @@ void main() {
     expect(reader.pageIndex, 2);
     reader.reportAnchor(_anchor(5));
     await reader.close();
+    expect(workspace.prefetched, [3, 1]);
+    expect(workspace.released, unorderedEquals([2, 3, 1]));
     expect(workspace.writes, hasLength(1), reason: '换章后旧 revision 不得覆盖新章');
     expect(reader.session, isNull);
+  });
+
+  testWidgets('手动读页传递隐身状态，限流提示截止时间，失败只在主动重试后再发', (tester) async {
+    setupReader();
+    await reader.load();
+    reader.setIncognito(true);
+    final until = DateTime.utc(2026, 12, 1, 9, 15, 26);
+    workspace.pageError = MangaRemoteException('限流', code: MangaErrorCode.rateLimited, retryAt: until);
+    reader.requestTiles({3: []});
+    await tester.pump();
+    expect(workspace.requested.single, (3, MangaPurpose.read, true));
+    expect(reader.pageFailed(3), isTrue);
+    expect(errors.single, mangaRetryMessage(until));
+    await tester.pump(const Duration(minutes: 1));
+    expect(workspace.requested, hasLength(1));
+    workspace.pageError = null;
+    reader.retryPage(3);
+    await tester.pump();
+    expect(reader.probe(3), isNotNull);
+    expect(workspace.requested, hasLength(2));
+    await reader.close();
   });
 
   testWidgets('两秒防抖只交末次可见坐标，末页不等防抖，后台不续提预取', (tester) async {
@@ -295,6 +333,29 @@ void main() {
     expect(rect.right, 480);
     expect(rect.top, 0);
     expect(rect.bottom, 60000);
+    await reader.close();
+  });
+
+  test('自动读页被拒后不重复预取，用户翻到该页按手动请求打开', () async {
+    setupReader();
+    workspace.blockAuto = true;
+    await reader.load();
+    final tiles = planReaderTiles(width: 512, height: 60000);
+    reader.requestTiles({
+      3: [tiles.first],
+    });
+    for (var i = 0; i < 500 && !workspace.requested.any((r) => r.$1 == 4); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    expect(workspace.requested.where((r) => r.$1 == 4).single.$2, MangaPurpose.prefetch);
+    expect(reader.pageFailed(4), isFalse);
+    reader.requestTiles({4: []});
+    for (var i = 0; i < 500 && reader.probe(4) == null; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    expect(reader.probe(4), isNotNull);
+    expect(workspace.requested.where((r) => r.$1 == 4).last.$2, MangaPurpose.read);
+    expect(errors, isEmpty);
     await reader.close();
   });
 

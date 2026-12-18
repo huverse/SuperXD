@@ -216,6 +216,7 @@ Mihon（https://github.com/mihonapp/mihon，参考版本 v0.21.3+，提交 e4329
 用途：百宝箱漫画模块（M0 地基：`lib/domain/manga_models.dart`、`lib/domain/manga_backup.dart` 与 `lib/local/manga_tachibk_codec.dart`）参照其公开的 64 位源标识算法与 `.tachibk` 备份协议字段号及流式编码规范，用 Dart 独立实现双向兼容的数据模型与无外部依赖的流式编解码器；未复制其 Kotlin 源码，亦不加载第三方 Android APK/DEX 扩展，第三方图源内容与服务授权不随代码许可授予。
 漫画模块 M1 参照同一版本的章节号识别、书架搜索、本地源目录结构和备份恢复合并规则，以 Dart 独立实现。
 漫画模块 M2 参照同一版本的阅读模式、翻页热区、双页配对及 viewer_flags 中的阅读模式和方向字段。阅读器、瓦片调度和本机进度管理由本项目用 Dart 与 Flutter 独立实现。
+漫画模块 M3 的章节下载队列、CBZ 打包与离线阅读由本项目独立实现。SuperXD 作为客户端连接用户配置的 Suwayomi-Server、Komga、Kavita 和 OPDS 书库，不随应用分发这些服务端或第三方图源扩展。请仅访问和下载获授权的内容。
 
 
 四、经授权改编

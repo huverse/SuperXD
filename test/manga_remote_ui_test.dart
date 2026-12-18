@@ -1,0 +1,535 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:path/path.dart' as p;
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+import 'package:superxd/local/manga_remote_vault.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/download/toolbox_download_manager.dart';
+import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_viewport.dart';
+import 'package:superxd/toolbox/toolbox_catalog.dart';
+import 'package:superxd/toolbox/toolbox_resource_manager.dart';
+import 'package:superxd/toolbox/toolbox_runtime.dart';
+import 'package:superxd/toolbox/toolbox_store.dart';
+
+import 'text_fit_support.dart';
+import 'toolbox_test_support.dart';
+
+const _name = '合成书库';
+const _title = '远端星图';
+const _origin = 'https://books.example.org';
+const _key = 'synthetic-key';
+
+http.Response _json(Object value) =>
+    http.Response.bytes(utf8.encode(jsonEncode(value)), 200, headers: {'content-type': 'application/json'});
+
+// 只有服务端和平台凭据库用替身。页面经过真实工作区、SQLite、调度器及原生解码。
+class _Komga {
+  final page = File('test/fixtures/manga_native/page.png').readAsBytesSync();
+  final requests = <http.Request>[];
+  String chapterName = '第一话 起航';
+  int chapters = 1;
+  bool failPage = false;
+  Completer<void>? holdPage;
+  int images = 0;
+
+  Future<http.Response> handle(http.Request request) async {
+    requests.add(request);
+    if (request.method != 'GET' || request.headers['X-API-Key'] != _key) return http.Response('', 401);
+    switch (request.url.path) {
+      case '/api/v1/series':
+        return _json({
+          'content': [
+            {'id': 's1', 'name': _title},
+          ],
+          'last': true,
+        });
+      case '/api/v1/series/s1/books':
+        return _json({
+          'content': [
+            for (var index = 1; index <= chapters; index++)
+              {
+                'id': 'b$index',
+                'name': index == 1 ? chapterName : '第$index话',
+                'number': index,
+                'media': {'pagesCount': 1},
+              },
+          ],
+          'last': true,
+        });
+      case '/api/v1/books/b1/pages':
+      case '/api/v1/books/b2/pages':
+        return _json([
+          {'number': 1},
+        ]);
+      case '/api/v1/books/b1/pages/1':
+      case '/api/v1/books/b2/pages/1':
+        images++;
+        await holdPage?.future;
+        if (failPage) return http.Response('', 503);
+        return http.Response.bytes(page, 200, headers: {'content-type': 'image/png'});
+      default:
+        return http.Response('', 404);
+    }
+  }
+
+  void release() {
+    holdPage?.complete();
+    holdPage = null;
+  }
+}
+
+// 文件和原生任务走真实时钟，组件动画和工作区的后续微任务走测试时钟。
+extension on WidgetTester {
+  Future<void> until(bool Function() ready, String reason) async {
+    for (var i = 0; !ready() && i < 750; i++) {
+      await runAsync(() => Future<void>.delayed(const Duration(milliseconds: 4)));
+      await pump(const Duration(milliseconds: 24));
+    }
+    expect(ready(), isTrue, reason: reason);
+  }
+
+  Future<T> resolve<T>(Future<T> operation) async {
+    late T result;
+    var done = false;
+    (Object, StackTrace)? failure;
+    unawaited(
+      operation.then<void>(
+        (value) {
+          result = value;
+          done = true;
+        },
+        onError: (Object error, StackTrace stack) {
+          done = true;
+          failure = (error, stack);
+        },
+      ),
+    );
+    await until(() => done, '等待工作区完成');
+    if (failure case (final error, final stack)) Error.throwWithStackTrace(error, stack);
+    return result;
+  }
+
+  Future<void> see(Finder target) async {
+    await until(() => target.evaluate().length == 1, '等待 $target');
+    await pump();
+    await pump(const Duration(milliseconds: 500));
+    await pump();
+    expect(target, findsOneWidget);
+  }
+
+  Future<void> tapWhenReady(Finder target) async {
+    await see(target);
+    if (target.hitTestable().evaluate().isEmpty) {
+      await ensureVisible(target);
+      await pump();
+    }
+    await tap(target);
+    await pump();
+  }
+
+  bool selected(String label) =>
+      widget<CampusSwitchTile>(find.ancestor(of: find.text(label), matching: find.byType(CampusSwitchTile))).value;
+
+  Future<void> enter(String label, String value) async {
+    final field = find.byWidgetPredicate(
+      (widget) =>
+          widget is TextField && (widget.decoration?.labelText == label || widget.decoration?.hintText == label),
+    );
+    await see(field);
+    await ensureVisible(field);
+    await enterText(field, value);
+    await pump();
+  }
+}
+
+void main() {
+  final messenger = TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+  const paths = MethodChannel('plugins.flutter.io/path_provider');
+  late Directory root;
+  late Directory manga;
+  late ToolboxRuntime runtime;
+  late MemoryMangaRemoteVault vault;
+  late _Komga server;
+  late FakeTransfer transfer;
+  late MangaWorkspacePort workspace;
+
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfiNoIsolate;
+  });
+
+  setUp(() async {
+    root = await Directory.systemTemp.createTemp('manga-remote-ui-');
+    addTearDown(() => root.delete(recursive: true));
+    final cache = await Directory(p.join(root.path, 'cache')).create();
+    messenger.setMockMethodCallHandler(paths, (_) async => cache.path);
+    addTearDown(() => messenger.setMockMethodCallHandler(paths, null));
+    final base = await Directory(p.join(root.path, 'toolbox')).create();
+    manga = Directory(p.join(base.path, 'manga'));
+    final store = await ToolboxStore.open(p.join(base.path, 'toolbox.db'));
+    transfer = FakeTransfer();
+    final downloads = ToolboxDownloadManager(
+      store: store,
+      transfer: transfer,
+      publisher: FakePublisher(),
+      directory: Directory(p.join(base.path, 'downloads')),
+      resources: ToolboxResourceManager(
+        directory: Directory(p.join(base.path, 'resources')),
+        store: store,
+        specifications: const {},
+      ),
+    );
+    await downloads.initialize();
+    server = _Komga();
+    vault = MemoryMangaRemoteVault();
+    runtime = ToolboxRuntime.testing(
+      catalog: toolboxCatalog,
+      store: store,
+      downloads: downloads,
+      base: base,
+      openMangaWorkspace: (base, {cacheDirectory}) => openMangaGatewayWorkspace(
+        base,
+        cacheDirectory: cacheDirectory,
+        vault: vault,
+        client: MockClient(server.handle),
+        network: const OnlineNetworkPolicy(),
+      ),
+    );
+    workspace = (await runtime.service<MangaService>('manga')).workspace;
+  });
+
+  void checkPage(String description, WidgetTesterCallback check) {
+    testWidgets(description, (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.reset);
+      try {
+        await check(tester);
+      } finally {
+        server.release();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.resolve(runtime.close());
+      }
+    });
+  }
+
+  Future<void> open(WidgetTester tester, {bool largeText = false}) => tester.pumpWidget(
+    MaterialApp(
+      theme: campusTheme(),
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(largeText ? 1.3 : 1)),
+        child: child!,
+      ),
+      home: Builder(builder: runtime.module('manga')!.builder!),
+    ),
+  );
+
+  Future<void> addSource(WidgetTester tester) async {
+    await tester.tapWhenReady(find.byTooltip('更多'));
+    await tester.tapWhenReady(find.text('远端图源'));
+    await tester.see(find.text('暂无远端图源'));
+    await tester.tapWhenReady(find.byTooltip('添加图源'));
+    await tester.tapWhenReady(find.text('Suwayomi'));
+    await tester.tapWhenReady(find.text('Komga'));
+    await tester.enter('显示名称', _name);
+    await tester.enter('服务地址', _origin);
+    await tester.tapWhenReady(find.text('无需认证'));
+    await tester.tapWhenReady(find.text('API Key'));
+    await tester.enter('API Key', _key);
+  }
+
+  checkPage('远端图源取消同意不外发、不保存，确认后能搜索、加入书架并同步章节', (tester) async {
+    await open(tester);
+    await addSource(tester);
+    await tester.tapWhenReady(find.text('测试连接'));
+    await tester.tapWhenReady(find.text('取消'));
+    await tester.see(find.text('保存'));
+    expect(server.requests, isEmpty);
+    expect(await tester.resolve(vault.list()), isEmpty);
+    await tester.tapWhenReady(find.text('保存'));
+    await tester.tapWhenReady(find.text('同意连接'));
+    await tester.see(find.text(_name));
+    final instanceId = (await tester.resolve(vault.list())).single.instanceId;
+    final config = (await tester.resolve(vault.read(instanceId)))!;
+    expect(config.allowPrivateNetwork, isFalse);
+    expect(config.secret, _key);
+    expect(find.textContaining(_origin), findsNothing);
+    expect(find.textContaining(_key), findsNothing);
+    await tester.tapWhenReady(find.text(_name));
+    await tester.see(find.text(_title));
+    await tester.enter('搜索漫画', '星图');
+    await tester.tapWhenReady(find.byTooltip('搜索'));
+    await tester.until(() => server.requests.last.url.queryParameters['search'] == '星图', '目录按关键词请求');
+    await tester.tapWhenReady(find.text('加入书架'));
+    await tester.see(find.text(server.chapterName));
+    final book = (await tester.resolve(workspace.library())).single;
+    expect(book.title, _title);
+    expect((await tester.resolve(workspace.chapters(book.id))).single.name, server.chapterName);
+    expect(server.images, 0);
+  });
+
+  checkPage('窄屏大字确认私网权限，连接测试不代保存，编辑保留凭据，删除须确认', (tester) async {
+    tester.view.physicalSize = const Size(360, 730);
+    await open(tester, largeText: true);
+    await addSource(tester);
+    await tester.enter('服务地址', 'https://192.168.1.20');
+    final allowPrivate = find.text('允许局域网/私有网络 HTTPS');
+    await tester.tapWhenReady(allowPrivate);
+    await tester.tapWhenReady(find.text('取消'));
+    await tester.tapWhenReady(find.text('测试连接'));
+    await tester.see(allowPrivate);
+    expect(tester.selected('允许局域网/私有网络 HTTPS'), isFalse);
+    expect(find.text('同意连接'), findsNothing);
+    expect(server.requests, isEmpty);
+    await tester.tapWhenReady(allowPrivate);
+    await tester.tapWhenReady(find.text('允许'));
+    await tester.tapWhenReady(find.text('测试连接'));
+    await tester.tapWhenReady(find.text('同意连接'));
+    await tester.see(find.text('连接成功'));
+    expect(server.requests.single.url.host, '192.168.1.20');
+    expect(await tester.resolve(vault.list()), isEmpty);
+    await tester.tapWhenReady(find.text('保存'));
+    await tester.see(find.text(_name));
+    final id = (await tester.resolve(vault.list())).single.instanceId;
+    expect((await tester.resolve(vault.read(id)))!.allowPrivateNetwork, isTrue);
+    await tester.tapWhenReady(find.byTooltip('图源操作'));
+    await tester.tapWhenReady(find.text('编辑图源'));
+    await tester.enter('显示名称', '私有书库');
+    expect(tester.widget<TextField>(find.byType(TextField).last).obscureText, isTrue);
+    await tester.tapWhenReady(find.text('保存'));
+    await tester.tapWhenReady(find.text('同意连接'));
+    await tester.see(find.text('私有书库'));
+    expect((await tester.resolve(vault.read(id)))!.secret, _key);
+    await tester.tapWhenReady(find.byTooltip('图源操作'));
+    await tester.tapWhenReady(find.text('删除图源'));
+    await tester.tapWhenReady(find.text('取消'));
+    expect(await tester.resolve(vault.read(id)), isNotNull);
+    await tester.tapWhenReady(find.byTooltip('图源操作'));
+    await tester.tapWhenReady(find.text('删除图源'));
+    await tester.tapWhenReady(find.text('删除'));
+    await tester.see(find.text('暂无远端图源'));
+    expect(await tester.resolve(vault.read(id)), isNull);
+    expect(await tester.resolve(workspace.remoteServers()), isEmpty);
+  });
+
+  Future<void> register() async {
+    const instance = 'synthetic-komga';
+    await workspace.saveRemoteServer(
+      MangaRemoteServerConfig(
+        instanceId: instance,
+        kind: MangaRemoteKind.komga,
+        displayName: _name,
+        origin: Uri.parse(_origin),
+        authKind: MangaRemoteAuthKind.apiKey,
+        secret: _key,
+      ),
+    );
+  }
+
+  Future<int> seed() async {
+    await register();
+    final instance = (await workspace.remoteServers()).single.instanceId;
+    final catalog = await workspace.browseRemote(instance);
+    return workspace.syncRemoteManga(instance, catalog.items.single);
+  }
+
+  checkPage('详情刷新章节保留章节身份，下载自动更新标识，确认前后核对离线文件', (tester) async {
+    final book = await tester.resolve(seed());
+    final id = (await tester.resolve(workspace.chapters(book))).single.id;
+    await open(tester);
+    await tester.tapWhenReady(find.text(_title));
+    await tester.see(find.text(server.chapterName));
+    server.chapterName = '第一话 归航';
+    await tester.tapWhenReady(find.text('刷新章节'));
+    await tester.see(find.text(server.chapterName));
+    expect((await tester.resolve(workspace.chapters(book))).single.id, id);
+    await tester.tapWhenReady(find.byTooltip('下载'));
+    await tester.see(find.text('已离线'));
+    expect(await tester.resolve(workspace.offlineChapterIds(book)), {id});
+    expect(transfer.enqueueCount, 0);
+    expect(server.images, 1);
+    final cbz = Directory(p.join(manga.path, 'offline')).listSync(recursive: true).whereType<File>().single;
+    expect(cbz.path, endsWith('.cbz'));
+    await tester.tapWhenReady(find.byTooltip('章节操作'));
+    await tester.tapWhenReady(find.text('删除离线'));
+    await tester.tapWhenReady(find.text('取消'));
+    expect(cbz.existsSync(), isTrue);
+    await tester.tapWhenReady(find.byTooltip('章节操作'));
+    await tester.tapWhenReady(find.text('删除离线'));
+    await tester.tapWhenReady(find.text('删除'));
+    await tester.see(find.byTooltip('下载'));
+    expect(await tester.resolve(workspace.offlineChapterIds(book)), isEmpty);
+    expect(cbz.existsSync(), isFalse);
+    expect((await tester.resolve(workspace.chapters(book))).single.id, id);
+  });
+
+  checkPage('下载页暂停、继续、手动重试与清空已结束，离线文件仍可打开', (tester) async {
+    final book = await tester.resolve(seed());
+    final id = (await tester.resolve(workspace.chapters(book))).single.id;
+    await open(tester);
+    await tester.tapWhenReady(find.byTooltip('离线下载'));
+    await tester.see(find.text('暂无下载任务'));
+    server.holdPage = Completer<void>();
+    await tester.resolve(workspace.enqueueDownloads([id]));
+    await tester.until(() => server.images == 1, '开始下载页图');
+    await tester.see(findDotted('下载中 · 0/1 页'));
+    await tester.tapWhenReady(find.text('暂停'));
+    await tester.see(find.text('继续'));
+    expect((await tester.resolve(workspace.downloads())).single.status, MangaDownloadStatus.paused);
+    server.release();
+    server.failPage = true;
+    await tester.tapWhenReady(find.text('继续'));
+    await tester.see(find.text('重试'));
+    expect(server.images, 2);
+    expect(await tester.resolve(workspace.offlineChapterIds(book)), isEmpty);
+    server.failPage = false;
+    await tester.tapWhenReady(find.text('重试'));
+    await tester.see(findDotted('已离线 · 1/1 页'));
+    expect(server.images, 3);
+    await tester.tapWhenReady(find.byTooltip('下载操作'));
+    await tester.tapWhenReady(find.text('清空已结束'));
+    await tester.tapWhenReady(find.text('清空'));
+    await tester.see(find.text('暂无下载任务'));
+    expect(await tester.resolve(workspace.downloads()), isEmpty);
+    expect(await tester.resolve(workspace.offlineChapterIds(book)), {id});
+    final chapter = await tester.resolve(workspace.openChapter(id));
+    expect(chapter.pages, hasLength(1));
+    if (chapter.onClose case final close?) await tester.resolve(close());
+    expect(server.images, 3);
+  });
+
+  checkPage('批量下载排除已读章节，任务能调序和取消', (tester) async {
+    server.chapters = 3;
+    final book = await tester.resolve(seed());
+    final chapters = await tester.resolve(workspace.chapters(book));
+    await tester.resolve(workspace.setChapter(chapters.singleWhere((c) => c.name == '第3话').id, read: true));
+    server.failPage = true;
+    await open(tester);
+    await tester.tapWhenReady(find.text(_title));
+    await tester.tapWhenReady(find.byTooltip('漫画操作'));
+    await tester.tapWhenReady(find.text('下载未读章节'));
+    await tester.see(find.textContaining('下载 2 章'));
+    await tester.tapWhenReady(find.text('下载'));
+    await tester.until(() => find.text('下载失败').evaluate().length == 2, '两章下载失败后等待手动重试');
+    await tester.tapWhenReady(find.byTooltip('离线下载'));
+    await tester.see(find.text('第2话'));
+    expect(find.text('第3话'), findsNothing);
+    await tester.tapWhenReady(find.byTooltip('任务操作').first);
+    await tester.tapWhenReady(find.text('下移'));
+    await tester.until(
+      () => tester.getTopLeft(find.text('第2话')).dy < tester.getTopLeft(find.text(server.chapterName)).dy,
+      '等待队列顺序改变',
+    );
+    await tester.tapWhenReady(find.byTooltip('任务操作').first);
+    await tester.tapWhenReady(find.text('取消下载'));
+    await tester.see(find.text('取消下载？'));
+    await tester.tapWhenReady(find.text('取消下载'));
+    await tester.see(findDotted('已取消', containing: true));
+    final tasks = await tester.resolve(workspace.downloads());
+    expect(tasks, hasLength(2));
+    expect(tasks.singleWhere((task) => task.status == MangaDownloadStatus.cancelled).chapterName, '第2话');
+    expect(server.images, 2);
+    expect(transfer.enqueueCount, 0);
+  });
+
+  checkPage('管理页进入下载设置，调整配额和 CBZ，读后删除仅在确认后开启', (tester) async {
+    await open(tester);
+    await tester.tapWhenReady(find.text('管理'));
+    await tester.see(find.text('远端自托管图源'));
+    await tester.tapWhenReady(find.text('离线下载管理'));
+    await tester.tapWhenReady(find.text('2 GiB'));
+    await tester.see(find.text('512 MiB'));
+    for (final label in ['512 MiB', '1 GiB', '4 GiB', '8 GiB']) {
+      expect(find.text(label), findsOneWidget);
+    }
+    await tester.tapWhenReady(find.text('512 MiB'));
+    await tester.until(() => find.text('2 GiB').evaluate().isEmpty, '等待配额写入完成');
+    expect(tester.selected('保存为 CBZ'), isTrue);
+    expect(tester.selected('读后删除'), isFalse);
+    await tester.tapWhenReady(find.text('保存为 CBZ'));
+    await tester.until(() => !tester.selected('保存为 CBZ'), '保存方式已更新');
+    await tester.tapWhenReady(find.text('读后删除'));
+    await tester.tapWhenReady(find.text('取消'));
+    final prefs = await tester.resolve(workspace.downloadPreferences());
+    expect(prefs.quotaBytes, 512 << 20);
+    expect(prefs.saveAsCbz, isFalse);
+    expect(prefs.deleteAfterRead, isFalse);
+    await tester.tapWhenReady(find.text('读后删除'));
+    await tester.tapWhenReady(find.text('开启'));
+    await tester.until(() => tester.selected('读后删除'), '用户确认后才开启读后删除');
+    expect((await tester.resolve(workspace.downloadPreferences())).deleteAfterRead, isTrue);
+    expect(server.requests, isEmpty);
+  });
+
+  checkPage('不入架直接在线阅读，清除数据同时清凭据、离线库、暂存和读图缓存', (tester) async {
+    await tester.resolve(register());
+    await tester.resolve(workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false)));
+    await open(tester);
+    await tester.tapWhenReady(find.text('管理'));
+    await tester.tapWhenReady(find.text('远端自托管图源'));
+    await tester.tapWhenReady(find.text(_name));
+    await tester.tapWhenReady(find.text('在线阅读'));
+    final viewport = find.byType(MangaReaderViewport);
+    const tile = MangaReaderTileSpec(source: (x: 0, y: 0, width: 32, height: 24));
+    await tester.until(
+      () =>
+          viewport.evaluate().isNotEmpty &&
+          tester.widget<MangaReaderViewport>(viewport).controller.image(0, tile) != null,
+      '在线页生成纹理',
+    );
+    await tester.tapWhenReady(find.byTooltip('返回'));
+    await tester.see(find.text('在线阅读'));
+    expect(await tester.resolve(workspace.library()), isEmpty);
+    final pages = Directory(p.join(manga.path, 'cache', 'pages'));
+    expect(pages.listSync(recursive: true).whereType<File>(), isNotEmpty);
+    final book = (await tester.resolve(workspace.library(favorite: false))).single;
+    final chapter = (await tester.resolve(workspace.chapters(book.id))).single;
+    await tester.resolve(workspace.enqueueDownloads([chapter.id]));
+    final offline = Directory(p.join(manga.path, 'offline'));
+    await tester.until(
+      () => offline.existsSync() && offline.listSync(recursive: true).any((f) => f.path.endsWith('.cbz')),
+      '离线 CBZ 发布',
+    );
+    final publication = await tester.resolve(
+      workspace.watchDownloads().firstWhere(
+        (tasks) => tasks.any((task) => task.chapterId == chapter.id && task.status == MangaDownloadStatus.published),
+      ),
+    );
+    expect(publication.single.bytes, greaterThan(0));
+    final staging = File(p.join(manga.path, 'staging', 'interrupted.part'));
+    staging.createSync(recursive: true);
+    expect(await tester.resolve(vault.list()), hasLength(1));
+    // 安全存储中可能有尚未绑定书目的签名链接，逐个删除实例并不能保证清空。
+    final linkId = 'a' * 64;
+    final link = Uri.parse('$_origin/opds?key=$_key');
+    await tester.resolve(vault.saveLink('pending', linkId, link));
+    expect(await tester.resolve(vault.readLink('pending', linkId)), link);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.resolve(runtime.clearData('manga'));
+    expect(await tester.resolve(vault.list()), isEmpty);
+    expect(await tester.resolve(vault.readLink('pending', linkId)), isNull);
+    expect(manga.existsSync(), isFalse);
+    expect(pages.existsSync(), isFalse);
+    expect(offline.existsSync(), isFalse);
+    expect(staging.existsSync(), isFalse);
+    final reopened = (await tester.resolve(runtime.service<MangaService>('manga'))).workspace;
+    expect(await tester.resolve(reopened.remoteServers()), isEmpty);
+    expect(await tester.resolve(reopened.downloads()), isEmpty);
+    expect(await tester.resolve(reopened.library(favorite: false)), isEmpty);
+  });
+}

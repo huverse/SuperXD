@@ -9,6 +9,7 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/local/manga_backup_service.dart';
 import 'package:superxd/local/manga_database.dart';
@@ -568,6 +569,51 @@ void main() {
       expect((await db.raw.rawQuery('PRAGMA integrity_check')).single.values.single, 'ok');
       await expectClean();
     }
+
+    test('影子恢复保留本机下载偏好和授权，外来同源书章不继承授权', () async {
+      final service = MangaBackupService(db, base, cache);
+      const server = MangaRemoteServerSummary(instanceId: 'library', displayName: '自定义库名', kind: MangaRemoteKind.opds);
+      await db.saveRemoteServer(server);
+      await db.saveDownloadPreferences(const MangaDownloadPreferences(quotaBytes: 1 << 30));
+      final id = await db.syncRemoteManga(server.instanceId, const MangaRemoteMangaItem(id: 's1', title: '星海'), const [
+        MangaRemoteChapterItem(id: 'c1', name: '甲'),
+      ]);
+      final first = (await db.chapters(id)).single.id;
+      final file = await service.exportBackup(const MangaExportOptions());
+      try {
+        final report = await _codec.inspect(file.openRead());
+        expect(report.metadata.backupSources.single.name, isEmpty);
+        expect(report.metadata.backupPreferences, isEmpty);
+        expect(report.mangaCount, 1);
+        expect(report.chapterCount, 1);
+      } finally {
+        await file.delete();
+      }
+
+      await apply(
+        service,
+        Backup(
+          backupManga: [
+            for (final key in ['s1', 's2'])
+              BackupManga(
+                source: server.sourceId,
+                url: key,
+                title: '待导入',
+                chapters: [BackupChapter(url: 'c2', name: '乙')],
+              ),
+          ],
+        ),
+      );
+      expect((await db.downloadPreferences()).quotaBytes, 1 << 30);
+      expect((await db.remoteServers()).single.displayName, server.displayName);
+      expect((await db.remoteChapter(first)).instanceId, server.instanceId);
+      final second = (await db.chapters(id)).singleWhere((c) => c.id != first);
+      await expectLater(db.readerLocation(second.id), throwsStateError);
+      await expectLater(db.remoteChapter(second.id), throwsStateError);
+      final restored = (await db.library()).singleWhere((entry) => entry.id != id);
+      expect((await db.manga(restored.id))!.remoteInstanceId, isNull);
+      await expectLater(db.remoteManga(restored.id), throwsStateError);
+    });
 
     test('两次合并在不同文件名的影子库写入，重开保留原 WAL 及恢复内容', () async {
       // 在真实写事务内记录所连接的库，避免仅比较计划中的文件名。

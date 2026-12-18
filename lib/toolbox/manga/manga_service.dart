@@ -8,6 +8,7 @@ import 'package:uuid/uuid.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
@@ -42,6 +43,24 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   void refresh() {
     if (_shutdown == null) notifyListeners();
   }
+
+  Future<int> syncRemoteManga(
+    String instanceId,
+    MangaRemoteMangaItem item, {
+    required bool favorite,
+  }) async {
+    final id = await workspace.syncRemoteManga(
+      instanceId,
+      item,
+      favorite: favorite,
+    );
+    refresh();
+    return id;
+  }
+
+  // 阅读详情与下载管理各自订阅。页进度不使书架、历史重复查询。
+  Stream<List<MangaDownloadTask>> watchDownloads() =>
+      workspace.watchDownloads();
 
   Future<Uri?> exportBackup(MangaExportOptions options) =>
       _publish(() => workspace.exportBackup(options), backup: true);
