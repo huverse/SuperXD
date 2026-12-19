@@ -1,0 +1,443 @@
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+
+import 'package:superxd/theme/campus_animated_list.dart';
+import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_surface.dart';
+import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
+
+AppBar mangaAppBar(
+  BuildContext context,
+  String title, {
+  required VoidCallback onBack,
+  required bool incognito,
+  List<Widget> actions = const [],
+  bool closing = false,
+  int count = 0,
+}) {
+  final palette = CampusPalette.of(context);
+  final text = Theme.of(context).textTheme;
+  return AppBar(
+    centerTitle: false,
+    titleSpacing: 0,
+    leading: IconButton(
+      tooltip: closing ? '关闭' : '返回',
+      onPressed: onBack,
+      icon: CampusIcon(closing ? CampusIcons.close : CampusIcons.back),
+    ),
+    title: Row(
+      spacing: CampusGap.tight + CampusGap.hairline,
+      children: [
+        if (closing)
+          Flexible(child: Text(title, style: text.titleLarge, maxLines: 1, overflow: TextOverflow.ellipsis))
+        else
+          Text(title, style: text.titleLarge, maxLines: 1),
+        if (incognito)
+          CampusIcon(CampusIcons.hatGlasses, size: 18, color: palette.attentionText, semanticLabel: '无痕模式已开启'),
+        if (count > 0)
+          Flexible(
+            child: Text('$count', maxLines: 1, overflow: TextOverflow.ellipsis, style: text.bodyMedium),
+          ),
+      ],
+    ),
+    actions: [
+      for (final action in actions)
+        SizedBox.square(dimension: kMinInteractiveDimension, child: Center(child: action)),
+      if (actions.isNotEmpty) const SizedBox(width: CampusGap.small),
+    ],
+  );
+}
+
+class MangaDateHeader extends StatelessWidget {
+  const MangaDateHeader(this.label, {super.key});
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    header: true,
+    child: Padding(
+      padding: const EdgeInsets.only(top: CampusGap.section, bottom: CampusGap.small),
+      child: Text(label, style: Theme.of(context).textTheme.titleMedium),
+    ),
+  );
+}
+
+class MangaSettingRow extends StatelessWidget {
+  const MangaSettingRow({
+    super.key,
+    required this.icon,
+    required this.label,
+    this.summary,
+    this.attention = false,
+    this.onTap,
+    this.trailing,
+  });
+
+  final IconData icon;
+  final String label;
+  final String? summary;
+  final bool attention;
+  final VoidCallback? onTap;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    final text = Theme.of(context).textTheme;
+    return Semantics(
+      button: onTap == null ? null : true,
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 56),
+          padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.tight),
+          child: Row(
+            children: [
+              CampusIcon(icon, color: palette.primary),
+              const SizedBox(width: CampusGap.medium),
+              Expanded(
+                child: LayoutBuilder(builder: (context, box) {
+                  final name = BalancedText(label, style: text.bodyLarge);
+                  final status = summary;
+                  if (status == null) return name;
+                  final remaining = box.maxWidth - campusTextWidth(context, label, style: text.bodyLarge) - CampusGap.tight;
+                  final maxStatus = math.max(remaining, math.min(68.0, box.maxWidth / 2));
+                  return Row(
+                    spacing: CampusGap.tight,
+                    children: [
+                      Expanded(child: name),
+                      ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: maxStatus),
+                        child: Text(
+                          status,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: text.bodyMedium?.copyWith(color: attention ? palette.attentionText : palette.onSurfaceVariant),
+                        ),
+                      ),
+                    ],
+                  );
+                }),
+              ),
+              if (trailing != null || onTap != null) ...[
+                const SizedBox(width: CampusGap.tight),
+                trailing ?? CampusIcon(CampusIcons.next, size: 20, color: palette.onSurfaceVariant),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class MangaProgressRing extends StatelessWidget {
+  const MangaProgressRing({super.key, required this.progress, required this.child});
+  final double progress;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    value: '${(progress * 100).round()}%',
+    child: SizedBox.square(
+      dimension: 32,
+      child: CustomPaint(
+        painter: _RingPainter(CampusPalette.of(context), progress),
+        child: Center(child: child),
+      ),
+    ),
+  );
+}
+
+class _RingPainter extends CustomPainter {
+  const _RingPainter(this.palette, this.progress);
+  final CampusPalette palette;
+  final double progress;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = (Offset.zero & size).deflate(1);
+    final brush = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2
+      ..strokeCap = StrokeCap.round
+      ..color = palette.outlineSubtle;
+    canvas.drawOval(rect, brush);
+    canvas.drawArc(rect, -math.pi / 2, 2 * math.pi * progress, false, brush..color = palette.accentText);
+  }
+
+  @override
+  bool shouldRepaint(_RingPainter oldDelegate) => progress != oldDelegate.progress || palette != oldDelegate.palette;
+}
+
+/// 分类可横向滚动，浏览的三项等分。下划线按选中态字宽画，触区延伸到下一行前。
+class MangaTabs extends StatelessWidget {
+  const MangaTabs({
+    super.key,
+    required this.labels,
+    required this.selected,
+    required this.onSelected,
+    this.equal = false,
+  });
+
+  final List<String> labels;
+  final int selected;
+  final ValueChanged<int> onSelected;
+  final bool equal;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    final idle = Theme.of(context).textTheme.bodyMedium!;
+    final active = idle.copyWith(color: palette.onSurface, fontWeight: FontWeight.w600);
+    final height = math.max(kMinInteractiveDimension, campusTextHeight(context, '字', style: active) + CampusGap.large);
+    final duration = MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 260);
+    final names = [
+      for (final label in labels)
+        label.characters.length > 12 ? '${label.characters.take(11)}…' : label,
+    ];
+    return SizedBox(
+      height: height,
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          final widths = [for (final name in names) campusTextWidth(context, name, style: active)];
+          final slots = [
+            for (final width in widths)
+              equal ? bounds.maxWidth / names.length : math.max(kMinInteractiveDimension, width + CampusGap.section),
+          ];
+          final line = math.min(slots[selected], widths[selected]);
+          final start = slots.take(selected).fold(0.0, (sum, width) => sum + width) + (slots[selected] - line) / 2;
+          final strip = Stack(
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (var i = 0; i < names.length; i++)
+                    SizedBox(
+                      width: slots[i],
+                      height: height,
+                      child: Semantics(
+                        selected: selected == i,
+                        button: true,
+                        child: Builder(
+                          builder: (tab) => InkWell(
+                            enableFeedback: false,
+                            onTap: () {
+                              if (!equal) {
+                                Scrollable.ensureVisible(tab, duration: duration, curve: Curves.easeOutCubic, alignment: .5);
+                              }
+                              onSelected(i);
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.only(bottom: CampusGap.medium),
+                              child: Center(
+                                child: Text(
+                                  names[i],
+                                  semanticsLabel: labels[i],
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: i == selected ? active : idle,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              AnimatedPositionedDirectional(
+                duration: duration,
+                curve: Curves.easeOutCubic,
+                start: start,
+                width: line,
+                bottom: CampusGap.medium,
+                height: CampusGap.hairline,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: ShapeDecoration(color: palette.accentText, shape: const StadiumBorder()),
+                  ),
+                ),
+              ),
+            ],
+          );
+          if (equal) return strip;
+          return SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: CampusGap.tight),
+            child: strip,
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// 插画中心落在可视区 42%，矮屏先保证下方的操作完整可见，剩余高度不足时由外层列表滚动。
+class _EmptyPosition extends SingleChildRenderObjectWidget {
+  const _EmptyPosition({required super.child});
+
+  @override
+  RenderPositionedBox createRenderObject(BuildContext context) => _EmptyPositionBox();
+}
+
+class _EmptyPositionBox extends RenderPositionedBox {
+  @override
+  void alignChild() {
+    final content = child!;
+    final top = (size.height * .42 - 66).clamp(0.0, size.height - content.size.height);
+    (content.parentData! as BoxParentData).offset = Offset((size.width - content.size.width) / 2, top);
+  }
+}
+
+class MangaLibraryEmpty extends StatelessWidget {
+  const MangaLibraryEmpty({super.key, required this.onImport, required this.onBrowse});
+  final VoidCallback onImport;
+  final VoidCallback onBrowse;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    final text = Theme.of(context).textTheme;
+    Widget book(Color color, {bool center = false}) => Container(
+      width: 72,
+      height: 108,
+      decoration: BoxDecoration(
+        color: color,
+        border: center ? Border.all(color: palette.outlineSubtle) : null,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: center ? CampusIcon(CampusIcons.manga, size: 28, color: palette.onSurfaceVariant) : null,
+    );
+
+    Widget action(IconData icon, String label, String summary, VoidCallback onTap) => CampusSurface(
+      onTap: onTap,
+      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 56),
+        child: Row(
+          spacing: CampusGap.medium,
+          children: [
+            CampusIcon(icon, size: 28, color: palette.primary),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(label, style: text.titleMedium),
+                  BalancedText(summary, style: text.bodyMedium),
+                ],
+              ),
+            ),
+            CampusIcon(CampusIcons.next, size: 20, color: palette.onSurfaceVariant),
+          ],
+        ),
+      ),
+    );
+
+    final local = action(CampusIcons.folder, '导入本地漫画', 'CBZ、ZIP、EPUB 或图片', onImport);
+    final browse = action(CampusIcons.compass, '接入图源', '自托管服务或扩展', onBrowse);
+    return _EmptyPosition(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: 168,
+              height: 132,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  for (final sign in [-1, 1])
+                    Transform.translate(
+                      offset: Offset(38.0 * sign, CampusGap.tight),
+                      child: Transform.rotate(
+                        angle: sign * math.pi / 18,
+                        child: book(Color.lerp(palette.surface, sign < 0 ? palette.fogSage : palette.fogChampagne, .55)!),
+                      ),
+                    ),
+                  book(palette.surface, center: true),
+                ],
+              ),
+            ),
+            const SizedBox(height: CampusGap.large),
+            Text('书架还是空的', style: text.titleLarge),
+            const SizedBox(height: CampusGap.section),
+            if (MediaQuery.sizeOf(context).width >= 600)
+              IntrinsicHeight(
+                child: Row(
+                  spacing: CampusGap.medium,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [Expanded(child: local), Expanded(child: browse)],
+                ),
+              )
+            else
+              Column(spacing: CampusGap.medium, children: [local, browse]),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 三个浏览子栏共用按需构建的分组卡片。
+class MangaBrowseSection<T> extends StatelessWidget {
+  const MangaBrowseSection({
+    super.key,
+    this.title,
+    required this.items,
+    required this.keyOf,
+    required this.row,
+    this.indent = 68,
+  });
+
+  final String? title;
+  final List<T> items;
+  final Key Function(T) keyOf;
+  final Widget Function(T) row;
+  final double indent;
+
+  @override
+  Widget build(BuildContext context) {
+    if (items.isEmpty) return const SliverToBoxAdapter();
+    return SliverPadding(
+      padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.medium, CampusGap.large, 0),
+      sliver: SliverMainAxisGroup(
+        slivers: [
+          if (title case final label?)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: CampusGap.small),
+                child: Semantics(header: true, child: Text(label, style: Theme.of(context).textTheme.titleMedium)),
+              ),
+            ),
+          CampusSliverCard(
+            inset: 0,
+            sliver: CampusAnimatedSliverList<T>(
+              items: items,
+              keyOf: keyOf,
+              itemBuilder: (context, item, index, count) => CampusCardRow(
+                first: index == 0,
+                last: index + 1 == count,
+                inset: 0,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (index != 0)
+                      Divider(height: 1, thickness: 1, indent: indent, color: CampusPalette.of(context).outlineSubtle),
+                    row(item),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

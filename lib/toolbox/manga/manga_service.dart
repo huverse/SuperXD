@@ -71,6 +71,17 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   int _restoreRevision = 0;
   int get restoreRevision => _restoreRevision;
 
+  // 只记最近收到验证要求的图源编号。重试时重新取请求，不留验证地址、凭据或脚本句柄。
+  final _needsVerification = <String>{};
+  bool needsVerification(String id) => _needsVerification.contains(id);
+
+  void setNeedsVerification(String id, bool required) {
+    _needsVerification.remove(id);
+    if (!required) return;
+    if (_needsVerification.length >= 64) _needsVerification.remove(_needsVerification.first);
+    _needsVerification.add(id);
+  }
+
   void refresh({bool restored = false}) {
     if (restored) _restoreRevision++;
     if (_shutdown == null) notifyListeners();
@@ -115,8 +126,18 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     }
   }
 
-  Future<Uri?> exportBackup(MangaExportOptions options) =>
-      _publish(() => workspace.exportBackup(options), extension: '.tachibk');
+  Future<Uri?> exportBackup(MangaExportOptions options) async {
+    final uri = await _publish(() => workspace.exportBackup(options), extension: '.tachibk');
+    if (uri != null && _shutdown == null) {
+      try {
+        await workspace.recordBackupExport();
+      } catch (error, stack) {
+        // 文件已交付，摘要记录失败不能让用户误以为需要再导出一次。
+        campusLog('[Manga] action=recordBackupExport errorType=${error.runtimeType}\n$stack');
+      }
+    }
+    return uri;
+  }
 
   Future<Uri?> exportSidecar(
     File standardBackupFile, {

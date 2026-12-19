@@ -7,6 +7,7 @@ import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
@@ -156,57 +157,78 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
     ),
   );
 
-  Widget _settings(MangaMaintenancePreferences p) => CampusSurface(
-    child: AbsorbPointer(
-      absorbing: _busy != null,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _toggle(
-            '自动更新书架',
-            p.autoUpdate,
-            (v) => _save(
-              p.copyWith(autoUpdate: v, autoDownloadNewChapters: v && p.autoDownloadNewChapters),
-              consent: v ? '按设定间隔向已授权图源查询书架作品的章节列表。' : null,
-            ),
+  Widget _settings(MangaMaintenancePreferences p) => AbsorbPointer(
+    absorbing: _busy != null,
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        CampusSurface(
+          padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _toggle(
+                '自动更新书架',
+                p.autoUpdate,
+                (v) => _save(
+                  p.copyWith(autoUpdate: v, autoDownloadNewChapters: v && p.autoDownloadNewChapters),
+                  consent: v ? '按设定间隔向已授权图源查询书架作品的章节列表。' : null,
+                ),
+              ),
+              if (p.autoUpdate) ...[
+                _choice(
+                  '更新间隔',
+                  p.updateIntervalHours,
+                  MangaMaintenancePreferences.updateIntervals,
+                  (v) => _save(p.copyWith(updateIntervalHours: v)),
+                ),
+                _toggle(
+                  '新章自动加入下载',
+                  p.autoDownloadNewChapters,
+                  (v) => _save(p.copyWith(autoDownloadNewChapters: v), consent: v ? '从已授权图源下载新章，将使用网络流量和离线配额。' : null),
+                ),
+              ],
+              _toggle(
+                '自动同步追踪进度',
+                p.autoTrack,
+                (v) => _save(
+                  p.copyWith(autoTrack: v),
+                  // 长文案：用户开启后会向第三方发送绑定书目的进度。
+                  consent: v ? '读完章节后，向已授权的 Bangumi 或 MangaBaka 同步绑定书目的编号和进度。不会自动创建远端记录。' : null,
+                ),
+              ),
+              _toggle('仅 Wi-Fi', p.wifiOnly, (v) => _save(p.copyWith(wifiOnly: v))),
+              if (p.wifiOnly)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: CampusGap.small),
+                  child: Text(
+                    '仅在启动时检查 Wi-Fi，网络切换后可能使用移动数据。',
+                    style: TextStyle(fontSize: CampusFontSize.secondary, color: CampusPalette.of(context).onSurfaceVariant),
+                  ),
+                ),
+            ],
           ),
-          if (p.autoUpdate) ...[
-            _choice(
-              '更新间隔',
-              p.updateIntervalHours,
-              MangaMaintenancePreferences.updateIntervals,
-              (v) => _save(p.copyWith(updateIntervalHours: v)),
-            ),
-            _toggle(
-              '新章自动加入下载',
-              p.autoDownloadNewChapters,
-              (v) => _save(p.copyWith(autoDownloadNewChapters: v), consent: v ? '从已授权图源下载新章，将使用网络流量和离线配额。' : null),
-            ),
-          ],
-          _toggle(
-            '自动同步追踪进度',
-            p.autoTrack,
-            (v) => _save(
-              p.copyWith(autoTrack: v),
-              // 长文案：用户开启后会向第三方发送绑定书目的进度。
-              consent: v ? '读完章节后，向已授权的 Bangumi 或 MangaBaka 同步绑定书目的编号和进度。不会自动创建远端记录。' : null,
-            ),
+        ),
+        const SizedBox(height: CampusGap.medium),
+        CampusSurface(
+          padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _toggle('自动私有备份', p.autoBackup, (v) => _save(p.copyWith(autoBackup: v))),
+              if (p.autoBackup)
+                _choice(
+                  '备份间隔',
+                  p.backupIntervalHours,
+                  MangaMaintenancePreferences.backupIntervals,
+                  (v) => _save(p.copyWith(backupIntervalHours: v)),
+                ),
+              _choice('保留最近备份', p.backupKeepCount, const [2, 4, 6, 8], (v) => _save(p.copyWith(backupKeepCount: v)), unit: '份'),
+            ],
           ),
-          _toggle('仅 Wi-Fi', p.wifiOnly, (v) => _save(p.copyWith(wifiOnly: v))),
-          const Text('系统决定运行时间。仅 Wi-Fi 按可用接口判断，网络切换时可能使用移动数据。'),
-          _toggle('自动私有备份', p.autoBackup, (v) => _save(p.copyWith(autoBackup: v))),
-          if (p.autoBackup)
-            _choice(
-              '备份间隔',
-              p.backupIntervalHours,
-              MangaMaintenancePreferences.backupIntervals,
-              (v) => _save(p.copyWith(backupIntervalHours: v)),
-            ),
-          _choice('保留最近备份', p.backupKeepCount, const [2, 4, 6, 8], (v) => _save(p.copyWith(backupKeepCount: v)), unit: '份'),
-          const Text('私有备份仅存本机。新备份验证通过后，超出数量的旧备份会删除。'),
-          if (_busy == _Action.save) const CampusLoading(label: '保存中', inline: true),
-        ],
-      ),
+        ),
+        if (_busy == _Action.save) const CampusLoading(label: '保存中', inline: true),
+      ],
     ),
   );
 
@@ -280,6 +302,7 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
   @override
   Widget build(BuildContext context) => MangaToolPage(
     title: '后台维护与自动备份',
+    maxWidth: 620,
     future: _data ??= _read(),
     saving: _busy != null,
     retry: () => setState(() {

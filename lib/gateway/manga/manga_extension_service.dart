@@ -273,6 +273,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
       result.add(
         MangaInstalledPluginSummary(
           manifest: current,
+          repoId: id == _builtinId ? null : state.repoId,
           enabled: state.enabled,
           bundled: id == _builtinId,
           revoked: state.revoked,

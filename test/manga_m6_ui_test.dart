@@ -21,6 +21,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_share_sheet.dart';
+import 'package:superxd/toolbox/manga/manga_shared_list_page.dart';
 import 'package:superxd/toolbox/manga/manga_sync_page.dart';
 import 'package:superxd/toolbox/manga/manga_trackers_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
@@ -51,6 +52,7 @@ class _Publisher extends Fake implements ToolboxFilePublisher {}
 
 class _Library extends Fake implements MangaWorkspacePort {
   final resolutions = <MangaSyncResolution?>[];
+  final directions = <(bool, bool)>[];
   MangaWebDavConfig? saved;
 
   @override
@@ -89,6 +91,7 @@ class _Library extends Fake implements MangaWorkspacePort {
     MangaSyncConflict? confirmedConflict,
   }) async {
     resolutions.add(resolution);
+    directions.add((pushOnly, pullOnly));
     if (resolution != null) return const MangaSyncOutcome(status: MangaSyncStatus.downloaded);
     return MangaSyncOutcome(
       status: MangaSyncStatus.conflict,
@@ -109,6 +112,8 @@ class _Library extends Fake implements MangaWorkspacePort {
     MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
     String query = '',
     bool favorite = true,
+    bool downloadedOnly = false,
+    MihonSourceId? sourceId,
     int? categoryId,
     int offset = 0,
     int limit = 100,
@@ -283,7 +288,13 @@ void main() {
     await tap(tester, '打开');
     expect(display.guards, [true]);
     expect(find.byType(CampusPrivacyGuard), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+    expect(find.textContaining('0123456789abcdef'), findsNothing);
+    expect(find.text('推送'), findsNothing);
+    expect(find.text('拉取'), findsNothing);
+    await tap(tester, '密钥管理');
     expect(find.textContaining('0123456789abcdef'), findsOneWidget);
+    await tap(tester, '服务器配置');
     expect(tester.widget<TextField>(find.byType(TextField).last).obscureText, isTrue);
     await tap(tester, '立即同步');
     expect(find.text('快照冲突'), findsOneWidget);
@@ -298,8 +309,27 @@ void main() {
     expect(display.guards, [true, false]);
   });
 
+  testWidgets('单向推送和拉取收进同步操作，拉取先确认，冲突仍由用户处理', (tester) async {
+    await open(tester, MangaSyncPage(service: service, runtime: runtime));
+    await tester.tap(find.byTooltip('同步操作'));
+    await tester.pumpAndSettle();
+    await tap(tester, '拉取');
+    expect(library.resolutions, isEmpty);
+    await tap(tester, '确认合并');
+    expect(library.directions.single, (false, true));
+    await tap(tester, '取消');
+    expect(library.resolutions.last, MangaSyncResolution.cancel);
+    await tester.tap(find.byTooltip('同步操作'));
+    await tester.pumpAndSettle();
+    await tap(tester, '推送');
+    expect(library.directions.last, (true, false));
+    await tap(tester, '取消');
+    expect(library.resolutions.last, MangaSyncResolution.cancel);
+  });
+
   testWidgets('兼容开关明确提示并发风险，切换服务器后撤销同意', (tester) async {
     await open(tester, MangaSyncPage(service: service, runtime: runtime));
+    await tap(tester, '服务器配置');
     await tap(tester, '兼容弱 ETag 网盘');
     expect(find.textContaining('同时写入'), findsOneWidget);
     await tap(tester, '开启兼容');
@@ -324,6 +354,7 @@ void main() {
 
   testWidgets('已有密钥时先确认，恢复码只显示一次，切换服务器后清空密码', (tester) async {
     await open(tester, MangaSyncPage(service: service, runtime: runtime));
+    await tap(tester, '密钥管理');
     await tap(tester, '生成密钥');
     expect(library.generated, 0);
     await tap(tester, '确认替换');
@@ -337,6 +368,7 @@ void main() {
     await tester.enterText(find.byType(TextField).last, 'SXDM-SYNTHETIC');
     await tap(tester, '导入');
     expect(library.imported, 'SXDM-SYNTHETIC');
+    await tap(tester, '服务器配置');
     await tester.enterText(find.byType(TextField).last, 'synthetic-password');
     await tester.enterText(find.byType(TextField).first, 'https://other.example.org');
     expect(tester.widget<TextField>(find.byType(TextField).last).controller!.text, isEmpty);
@@ -344,6 +376,7 @@ void main() {
 
   testWidgets('仅本机模式即时阻止同步，私网、自动同步均需明确同意', (tester) async {
     await open(tester, MangaSyncPage(service: service, runtime: runtime));
+    await tap(tester, '服务器配置');
     await tap(tester, '允许私有网络');
     expect(find.text('允许访问私有网络？'), findsOneWidget);
     await tap(tester, '取消');
@@ -390,6 +423,32 @@ void main() {
     expect(shared!.items, hasLength(20));
   });
 
+  testWidgets('详情分享只预览本书，不提供再次选书的入口', (tester) async {
+    await open(
+      tester,
+      Scaffold(
+        body: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => showCampusSheet<void>(
+              context: context,
+              builder: (_) => MangaShareListSheet(runtime: runtime, service: service, mangaId: 7),
+            ),
+            child: const Text('分享'),
+          ),
+        ),
+      ),
+    );
+    await tap(tester, '分享');
+    expect(find.text('分享本书'), findsOneWidget);
+    expect(find.textContaining('合成书 7'), findsOneWidget);
+    expect(find.text('合成书 1'), findsNothing);
+    expect(find.textContaining('已选'), findsNothing);
+    expect(find.textContaining('私密笔记'), findsNothing);
+    expect(find.textContaining('localhost'), findsNothing);
+    await tap(tester, '面对面蓝牙 / 好友分享');
+    expect(shared!.items.single.title, '合成书 7');
+  });
+
   testWidgets('收到的书单只显示公开字段，不自动加载图片或访问图源', (tester) async {
     await open(tester, MangaSharedListPage(runtime: runtime, card: await library.buildPublicReadingList([1])));
     expect(find.text('合成书 1'), findsOneWidget);
@@ -399,9 +458,9 @@ void main() {
 
   testWidgets('十二家追踪服务按实际能力分组', (tester) async {
     await open(tester, MangaTrackersPage(runtime: runtime, service: service));
-    expect(find.text('直连追踪服务（6 家）'), findsOneWidget);
-    expect(find.text('自托管增强同步（3 家）'), findsOneWidget);
-    expect(find.text('迁移记录保留（3 家）'), findsOneWidget);
+    expect(find.text('直连追踪服务'), findsOneWidget);
+    expect(find.text('自托管增强同步'), findsOneWidget);
+    expect(find.text('迁移记录保留'), findsOneWidget);
     expect(find.text('连接账号'), findsNWidgets(6));
     for (final provider in MangaTrackerProvider.values) {
       expect(find.text(provider.displayName), findsOneWidget);
@@ -414,14 +473,7 @@ void main() {
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(selector, (_) async => ['synthetic']);
     addTearDown(() => messenger.setMockMethodCallHandler(selector, null));
-    await open(
-      tester,
-      Scaffold(
-        body: MangaBackupPage(runtime: runtime, service: service, onSources: () {}, onDownloads: () {}, onDiscover: (_) {}),
-      ),
-    );
-    await tester.drag(find.byType(ListView), const Offset(0, -650));
-    await tester.pumpAndSettle();
+    await open(tester, MangaBackupPage(runtime: runtime, service: service));
     await tap(tester, '恢复侧车');
     expect(display.guards, [true]);
     expect(tester.widget<TextField>(find.byType(TextField)).obscureText, isTrue);

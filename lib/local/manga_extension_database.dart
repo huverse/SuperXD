@@ -6,7 +6,7 @@ const _boundSources = '''(
   UNION ALL SELECT source_id,instance_id FROM manga_plugin_source WHERE enabled=1 AND revoked=0
 )''';
 
-const _extensionSchema = [
+final _extensionSchema = [
   '''CREATE TABLE IF NOT EXISTS manga_search_overflow(
     ref TEXT NOT NULL, part INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY(ref,part)
   )''',
@@ -27,11 +27,12 @@ const _extensionSchema = [
   '''CREATE TABLE IF NOT EXISTS manga_update_pref(
     id INTEGER PRIMARY KEY CHECK(id=1), max_content_rating INTEGER NOT NULL DEFAULT 1,
     smart_update INTEGER NOT NULL DEFAULT 1, skip_completed INTEGER NOT NULL DEFAULT 1,
-    skip_unread INTEGER NOT NULL DEFAULT 0, excluded_categories TEXT NOT NULL DEFAULT '[]'
+    skip_unread INTEGER NOT NULL DEFAULT 0, excluded_categories TEXT NOT NULL DEFAULT '[]',
+    ${_shelfColumns['manga_update_pref']!.join(',')}
   )''',
   '''CREATE TABLE IF NOT EXISTS manga_migration_log(
     id INTEGER PRIMARY KEY AUTOINCREMENT, original_id INTEGER NOT NULL, target_id INTEGER NOT NULL,
-    snapshot TEXT NOT NULL, previous_cover TEXT
+    snapshot TEXT NOT NULL, previous_cover TEXT, ${_shelfColumns['manga_migration_log']!.join(',')}
   )''',
   '''CREATE TABLE IF NOT EXISTS manga_migration_chapter(
     migration_id INTEGER NOT NULL, chapter_id INTEGER NOT NULL,
@@ -254,11 +255,13 @@ extension MangaExtensionDatabase on MangaDatabase {
   Future<void> _detachSources(Transaction tx, String pluginId, {List<String> keep = const []}) async {
     final where = 'plugin_id=?${keep.isEmpty ? '' : ' AND source_id NOT IN (${mangaSlots(keep.length)})'}';
     final args = [pluginId, ...keep];
-    await tx.delete(
-      'manga_plugin_pref',
-      where: 'instance_id IN (SELECT instance_id FROM manga_plugin_source WHERE $where)',
-      whereArgs: args,
-    );
+    for (final table in ['manga_plugin_pref', 'manga_source_state']) {
+      await tx.delete(
+        table,
+        where: 'instance_id IN (SELECT instance_id FROM manga_plugin_source WHERE $where)',
+        whereArgs: args,
+      );
+    }
     await tx.execute('''
       DELETE FROM source WHERE id IN (SELECT source_id FROM manga_plugin_source WHERE $where)
       AND NOT EXISTS (SELECT 1 FROM manga WHERE source_id=source.id)''', args);
@@ -344,7 +347,13 @@ extension MangaExtensionDatabase on MangaDatabase {
       'excluded_categories': jsonEncode(value.excludedCategoryIds.toList()..sort()),
     };
     checkMangaRow(row);
-    await raw.insert('manga_update_pref', row, conflictAlgorithm: ConflictAlgorithm.replace);
+    // 只修改筛选字段，保留独立维护的上次检查和手动备份时刻。
+    final assignments = row.keys.where((name) => name != 'id').map((name) => '$name=excluded.$name');
+    await raw.execute(
+      'INSERT INTO manga_update_pref(${row.keys.join(',')}) VALUES(${mangaSlots(row.length)}) '
+      'ON CONFLICT(id) DO UPDATE SET ${assignments.join(',')}',
+      row.values.toList(),
+    );
   }
 
   Future<List<MangaUpdateCandidate>> updateCandidates({int afterId = 0, int limit = 100}) async {
@@ -486,6 +495,7 @@ extension MangaExtensionDatabase on MangaDatabase {
       final id = await tx.insert('manga_migration_log', {
         'original_id': from,
         'target_id': to,
+        'migrated_at': now,
         'snapshot': snapshot,
         if (options.cover && original['custom_cover_path'] != null) 'previous_cover': target['custom_cover_path'],
       });

@@ -10,11 +10,11 @@
 - manga_webdav_sync.dart 经 CampusHttp 访问同源 HTTPS 目录，只保留一份 SXDW1 加密快照与公开计数清单。限制见 _snapshotLimit，优先强 ETag 和条件写入。显式兼容模式预检密文，条件头被拒后仅允许手动再次比对再降级，写后逐字节回读。见 manga_webdav_sync_test.dart。
 - manga_background_runner.dart 先读维护快照，启用且到期才经所有权协调器开库。前台借用工作区，交还时只打断本轮。停机和交接见 manga_background_sync_test.dart。
 - manga_maintenance.dart 在本轮预算内依次处理书架、追踪、私有备份和可选的加密同步。自动同步按追踪周期检查，版本冲突时停写。仅本机允许到期的本地备份。书架以游标轮转，每轮最多更新 20 本、自动入队 20 章，自动下载逐跳检查 mangaAuto，iOS 入队前复核前台状态。
-- manga_extension_service.dart 校验签名目录、版本、撤回、构建号、许可证与包摘要。权限扩大只暂存，确认后生效。损坏包单独隔离。敏感偏好不进脚本。更改授权后撤销在途任务，已发布的离线章仍可读。
+- manga_extension_service.dart 校验签名目录、版本、撤回、构建号、许可证与包摘要，已安装扩展按来源仓库匹配升级。权限扩大只暂存，确认后生效。损坏包单独隔离。敏感偏好不进脚本。更改授权后撤销在途任务，已发布的离线章仍可读。
 - manga_script_arbiter.dart 每次只持有一个纯计算步骤的漫画优先级租约，交还后由 MangaScriptExecutor 与 manga_remote_http.dart 共用请求队列和主机冷却。扩展逐跳核对清单、频率与联网用途，限额见实现。
 - manga_remote_http.dart 识别图源验证页。manga_script_arbiter.dart 按授权规则生成 NeedInteraction 入口，后台和下载不生成入口。pages 兼容 getPageList，页重组声明参与缓存和续传摘要。
 - manga_bundled_plugins.dart 内置默认停用的 JSON 目录参考源，用户填写路径并启用后才能请求。数据格式见 docs/toolbox.md。
-- manga_search_migration.dart 按图源独立搜索，迁源只对唯一章号匹配，执行前重验预览。前台手动更新检查 mangaBrowse，到期检查 mangaAuto，扩展目录与安装检查 mangaExtensions。
+- manga_search_migration.dart 合并图源置顶状态，按源独立搜索，迁源只对唯一章号匹配，执行前重验预览。前台手动更新检查 mangaBrowse，到期检查 mangaAuto，未取消时记录最近检查。扩展目录与安装检查 mangaExtensions。
 - manga_script_runtime_test.dart 覆盖真实脚本、教务优先和请求边界。manga_extension_catalog_test.dart 守护签名域、吊销、权限复审和回滚。manga_search_migration_update_test.dart 覆盖搜索、迁源、日历与离线阅读。
 - manga_remote_http.dart 经 CampusHttp 逐跳校验地址，公网默认用 publicOnly。目录、搜索和翻页逐跳同源，图片和归档跨源移除认证头。日志用脱敏 logUri。响应限额见 metadataLimit 和 pageLimit，失败由用户重试。429 按主机共享冷却，时限与主机数上限见 _rateLimited。
 - 手动浏览、搜索和读图检查 mangaBrowse 与 mangaRemote，手动下载检查 mangaDownload 与 mangaRemote。预取和自动刷新受 mangaAuto 限制，策略见 domain/network_policy.dart。

@@ -323,6 +323,9 @@ void main() {
       await workspace.installPlugin(repo, _id);
       await workspace.setPluginEnabled(_id, true);
       final source = (await state()).manifest.sources.single.instanceId;
+      expect((await state()).repoId, repo);
+      await workspace.setSourcePinned(source, true);
+      await workspace.touchSource(source);
       await workspace.browseSource(source);
       const other = 'org.example.other';
       await publish(2, '1.0.0', overrides: {'id': other});
@@ -339,6 +342,9 @@ void main() {
       expect((await workspace.aggregateSearch('漫画')).single.source.kind, MangaRuntimeKind.local);
       await expectLater(workspace.browseSource(source), throwsA(isA<MangaRemoteException>()));
       await workspace.uninstallPlugin(_id);
+      final overview = await workspace.overview();
+      expect(overview.pinnedSourceIds, isEmpty);
+      expect(overview.recentSourceIds, isEmpty);
       expect(await MangaPluginStore(root).read(_id), isNull);
     });
 
@@ -348,6 +354,8 @@ void main() {
       await workspace.setPluginEnabled(_id, true);
       final v1 = (await state()).manifest;
       final source = v1.sources.single.instanceId;
+      await workspace.setSourcePinned(source, true);
+      await workspace.touchSource(source);
       await workspace.saveSourcePreferences(source, {'token': 'synthetic-secret', 'label': '旧标记'});
       final schema = _manifest('2.0.0');
       final spec = (schema['sources'] as List<Object?>).single as Map<String, Object?>;
@@ -372,6 +380,9 @@ void main() {
       expect((await workspace.browseSource(source)).items.single.title, '新标记');
       await workspace.saveSourcePreferences(source, {'label': 'secret-v2'});
       await workspace.rollbackPlugin(_id);
+      final overview = await workspace.overview();
+      expect(overview.pinnedSourceIds, {source});
+      expect(overview.recentSourceIds, [source]);
       expect(await vault.read(source), isEmpty);
       expect((await workspace.browseSource(source)).items.single.title, '初始值');
     });
@@ -389,6 +400,7 @@ void main() {
       await workspace.refreshExtensionRepo(id);
       await workspace.installPlugin(id, _id);
       final pending = await state();
+      expect(pending.repoId, id);
       expect(pending.pendingExpandedScope!.entries.single, contains('https://books.example.org/'));
       expect(pending.manifest.version.toString(), '1.0.0');
       expect((await workspace.browseSource(source)).items.single.title, '普通偏好');

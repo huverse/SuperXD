@@ -20,13 +20,14 @@ mixin _SearchMigration on _ExtensionService {
     final prefs = await updatePreferences();
     final servers = await _gate(_db.remoteServers);
     final plugins = await installedPlugins();
+    final pinned = await _gate(_db.pinnedSources);
     return [
-      const MangaSourceDescriptor(
+      MangaSourceDescriptor(
         instanceId: 'local',
         sourceId: MihonSourceId.local,
         name: '本地',
         kind: MangaRuntimeKind.local,
-        pinned: true,
+        pinned: pinned.contains('local'),
       ),
       for (final server in servers)
         if (server.consentVersion == mangaRemoteConsentVersion)
@@ -35,6 +36,7 @@ mixin _SearchMigration on _ExtensionService {
             sourceId: server.sourceId,
             name: server.displayName,
             kind: MangaRuntimeKind.https,
+            pinned: pinned.contains(server.instanceId),
           ),
       for (final plugin in plugins)
         if (plugin.enabled && !plugin.revoked)
@@ -45,6 +47,7 @@ mixin _SearchMigration on _ExtensionService {
                 sourceId: source.sourceId,
                 name: source.name,
                 kind: MangaRuntimeKind.javascript,
+                pinned: pinned.contains(source.instanceId),
                 language: source.language,
                 rating: source.rating,
                 pluginId: plugin.id,
@@ -67,7 +70,7 @@ mixin _SearchMigration on _ExtensionService {
     if (instanceId == 'local') {
       final offset = cursor == null ? 0 : int.tryParse(cursor);
       if (offset == null || offset < 0) throw _invalid;
-      final local = await _gate(() => _db.library(localOnly: true, query: query, offset: offset, limit: 101));
+      final local = await _gate(() => _db.library(sourceId: MihonSourceId.local, query: query, offset: offset, limit: 101));
       return MangaRemoteCatalogPage(
         items: [for (final item in local.take(100)) MangaRemoteMangaItem(id: item.id.toString(), title: item.title)],
         nextCursor: local.length > 100 ? '${offset + 100}' : null,
@@ -381,6 +384,7 @@ mixin _SearchMigration on _ExtensionService {
         });
         if (bounded) break;
       }
+      if (!_closed && !stop.isCompleted) await _gate(_db.recordLibraryCheck);
       return MangaLibraryUpdateResult(
         updated: updated,
         skipped: skipped,

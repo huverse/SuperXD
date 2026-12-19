@@ -244,7 +244,7 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
           ),
           actions: [
             Padding(
-              padding: const EdgeInsets.only(right: CampusGap.medium),
+              padding: const EdgeInsets.only(right: CampusGap.small),
               child: CampusGlassCircleButton(
                 label: '新建分类',
                 size: 44,
@@ -268,13 +268,15 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
                   )
                 : rows == null
                 ? const CampusLoading(label: '读取分类')
-                : ListView.builder(
-                    padding: campusScrollPadding(
-                      context,
-                      const EdgeInsets.all(CampusGap.large),
+                : Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 720),
+                      child: ListView.builder(
+                        padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
+                        itemCount: rows.length,
+                        itemBuilder: (context, index) => _row(rows, index, enabled),
+                      ),
                     ),
-                    itemCount: rows.length,
-                    itemBuilder: (context, index) => _row(rows, index, enabled),
                   ),
           ),
         ),

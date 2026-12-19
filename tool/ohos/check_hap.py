@@ -11,14 +11,16 @@ ROOT = Path(__file__).resolve().parents[2]
 # arm64, unsigned, no obfuscation. Baseline 77.6 MB before removing unused QR models;
 # +1.37 MB for 2.0.0-spring.1 7-day limited dynamic splash video & poster (78.7 MB un-obfuscated in CI);
 # +2.43 MiB raw for superxd_manga_native ([人工决策-2026-12-18 17:20:23] 6C, libsuperxd_manga_native.so
-# 2,550,752 B uncompressed in HAP -> measured 81,325,015 B / 77.56 MiB).
-RELEASE_LIMIT = 80 * 1024 * 1024
+# 2,550,752 B uncompressed in HAP -> measured 81,325,015 B / 77.56 MiB);
+# +2.67 MB cumulative Dart AOT across manga M1-M7-2 (PR #470 M7-1: 83.8 MB -> PR #471 M7-2: 84.0 MB, zero new deps/assets).
+RELEASE_LIMIT = 82 * 1024 * 1024
 HTTP_LITERAL = re.compile(rb'http://(?:[^\s/@?#"\x00]{1,256}@)?(\[[0-9a-f:.]+\]|(?:[0-9]{1,3}\.){3}[0-9]{1,3})(?![0-9.])', re.I)
 
 
 def check_hap(path, school):
-    if path.stat().st_size > RELEASE_LIMIT:
-        raise ValueError(f'Release HAP 超过 {RELEASE_LIMIT} 字节，请先检查新增资源和依赖')
+    size = path.stat().st_size
+    if size > RELEASE_LIMIT:
+        raise ValueError(f'Release HAP 实际 {size} 字节，超过 {RELEASE_LIMIT} 字节，请先检查新增资源和依赖')
     with zipfile.ZipFile(path) as archive:
         for item in archive.infolist():
             if item.filename.endswith(('/assets/qr_models/detect.tflite', '/assets/qr_models/sr.tflite')):

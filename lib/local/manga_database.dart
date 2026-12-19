@@ -31,6 +31,7 @@ part 'package:superxd/local/manga_extension_database.dart';
 part 'package:superxd/local/manga_m5_database.dart';
 part 'package:superxd/local/manga_m6_database.dart';
 part 'package:superxd/local/manga_remote_database.dart';
+part 'package:superxd/local/manga_shelf_insights.dart';
 
 const _defaultCategoryName = '默认';
 const _localSourceName = '本地';
@@ -144,13 +145,15 @@ final _schema = [
   '''CREATE TABLE manga_pref (
     id INTEGER PRIMARY KEY CHECK(id=1), view_mode TEXT NOT NULL, sorting TEXT NOT NULL,
     descending INTEGER NOT NULL, unread TEXT NOT NULL, started TEXT NOT NULL,
-    bookmarked TEXT NOT NULL, completed TEXT NOT NULL, random_seed INTEGER NOT NULL
+    bookmarked TEXT NOT NULL, completed TEXT NOT NULL, random_seed INTEGER NOT NULL,
+    ${_shelfColumns['manga_pref']!.join(',')}
   )''',
   ..._readerSchema,
   ..._remoteSchema,
   ..._extensionSchema,
   ..._m5Schema,
   ..._m6Schema,
+  _sourceStateSchema,
 ];
 
 // 每台设备一组全局设置，每书一组覆盖项，每章只保留最后一个原图锚点。
@@ -227,7 +230,7 @@ final class MangaDatabase {
     _database ??= await databaseFactory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 7,
+        version: 8,
         rollbackActiveTransactionOnOpen: true,
         onConfigure: (database) async {
           await database.execute('PRAGMA foreign_keys = ON');
@@ -258,6 +261,10 @@ final class MangaDatabase {
           }
           if (from < 6) await _install(database, _m6Schema);
           if (from < 7) await _upgradeSyncValidators(database);
+          if (from < 8) {
+            await database.execute(_sourceStateSchema);
+            await _addShelfColumns(database);
+          }
         },
       ),
     );
@@ -303,13 +310,14 @@ final class MangaDatabase {
     final rows = await raw.query('manga_pref', where: 'id=1');
     if (rows.isEmpty) return const MangaLibraryPreferences();
     final row = rows.single;
-    return MangaLibraryPreferences.fromJson(row);
+    return MangaLibraryPreferences.fromJson(row).copyWith(downloadedOnly: row['downloaded_only'] == 1);
   }
 
   Future<void> savePreferences(MangaLibraryPreferences preferences) async {
     await raw.insert('manga_pref', {
       'id': 1,
       ...preferences.toJson(),
+      'downloaded_only': preferences.downloadedOnly ? 1 : 0,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
@@ -377,7 +385,8 @@ final class MangaDatabase {
     MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
     String query = '',
     bool favorite = true,
-    bool localOnly = false,
+    bool downloadedOnly = false,
+    MihonSourceId? sourceId,
     int? categoryId,
     int offset = 0,
     int limit = 100,
@@ -389,7 +398,8 @@ final class MangaDatabase {
       preferences: preferences,
       query: query,
       favorite: favorite,
-      localOnly: localOnly,
+      downloadedOnly: downloadedOnly,
+      sourceId: sourceId,
       categoryId: categoryId,
       offset: offset,
       limit: limit,
@@ -403,16 +413,19 @@ final class MangaDatabase {
         CASE WHEN r.instance_id IS NOT NULL THEN r.instance_id
              WHEN EXISTS (SELECT 1 FROM offline_chapter o WHERE o.manga_id=m.id) THEN ''
         END AS remote_instance_id,
-        CASE WHEN NOT EXISTS (SELECT 1 FROM excluded_scanlator WHERE manga_id=m.id)
-             THEN summary.recent_chapter_id
-             ELSE (SELECT chapter.id FROM chapter CROSS JOIN history h ON h.chapter_id=chapter.id
-               WHERE chapter.manga_id=m.id AND h.read_at>0 AND $_visible
-               ORDER BY h.read_at DESC, chapter.id DESC LIMIT 1)
-        END AS recent_chapter_id
+        summary.total_count, summary.unread_count, recent.id AS recent_chapter_id,
+        recent.name AS recent_chapter_name, recent.chapter_number AS recent_chapter_number
       FROM manga m LEFT JOIN source s ON m.source_id=s.id
       LEFT JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=0
       LEFT JOIN $_boundSources r ON r.source_id=m.source_id AND b.manga_id IS NOT NULL
-      LEFT JOIN manga_library_summary summary ON summary.manga_id=m.id WHERE m.id=?''',
+      LEFT JOIN manga_library_summary summary ON summary.manga_id=m.id
+      LEFT JOIN chapter recent ON recent.id=CASE
+        WHEN NOT EXISTS (SELECT 1 FROM excluded_scanlator WHERE manga_id=m.id) THEN summary.recent_chapter_id
+        ELSE (SELECT chapter.id FROM chapter CROSS JOIN history h ON h.chapter_id=chapter.id
+          WHERE chapter.manga_id=m.id AND h.read_at>0 AND $_visible
+          ORDER BY h.read_at DESC, chapter.id DESC LIMIT 1)
+        END
+      WHERE m.id=?''',
       [mangaId],
     );
     if (rows.isEmpty) return null;
@@ -449,6 +462,10 @@ final class MangaDatabase {
       coverPath: await mangaCoverPath(baseDirectory, row),
       customCover: row['custom_cover_path'] != null,
       recentChapterId: row['recent_chapter_id'] as int?,
+      recentChapterName: row['recent_chapter_name'] as String?,
+      recentChapterNumber: (row['recent_chapter_number'] as num?)?.toDouble(),
+      totalCount: row['total_count'] as int? ?? 0,
+      unreadCount: row['unread_count'] as int? ?? 0,
       categoryIds: {for (final r in categories) r['category_id'] as int},
       scanlators: {for (final r in groups) r['scanlator'] as String},
       tracks: [

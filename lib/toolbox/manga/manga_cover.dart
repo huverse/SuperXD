@@ -1,0 +1,370 @@
+import 'dart:async';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/wallpaper_tone.dart';
+import 'package:superxd/toolbox/manga/manga_ui.dart';
+
+const _inset = CampusGap.tight + CampusGap.hairline;
+
+/// 网格、章节缩略图和详情共用同一套本机封面读取与边框。仅紧凑模式把书名放在图内。
+class MangaCoverTile extends StatelessWidget {
+  const MangaCoverTile({
+    super.key,
+    required this.path,
+    this.title,
+    this.fallbackTitle,
+    this.unread = 0,
+    this.offline = 0,
+    this.local = false,
+    this.selected,
+    this.thumbnail = false,
+    this.onTap,
+    this.onLongPress,
+    this.semanticLabel,
+  });
+
+  final String? path;
+  final String? title;
+  final String? fallbackTitle;
+  final int unread;
+  final int offline;
+  final bool local;
+  final bool? selected;
+  final bool thumbnail;
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+  final String? semanticLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    final border = BorderRadius.circular(thumbnail ? CampusGap.small : CampusGap.medium);
+    final checked = selected == true;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final text = Theme.of(context).textTheme.bodyMedium!.copyWith(color: Colors.white, fontWeight: FontWeight.w600);
+    final fallback = fallbackTitle == null ? null : Center(
+      child: Padding(
+        padding: const EdgeInsets.all(CampusGap.small),
+        child: Text(
+          fallbackTitle!,
+          maxLines: 3,
+          textAlign: TextAlign.center,
+          overflow: TextOverflow.ellipsis,
+          style: text.copyWith(color: palette.onSurface),
+        ),
+      ),
+    );
+    final overlay = Stack(
+      fit: StackFit.expand,
+      children: [
+        if (path == null && fallback != null) fallback,
+        if (title case final name?)
+          Positioned(
+            bottom: 0,
+            left: 0,
+            right: 0,
+            child: CustomPaint(
+              painter: _TitleShade(highContrast),
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  CampusGap.small, highContrast ? CampusGap.small : _TitleShade.fade,
+                  CampusGap.small, CampusGap.small,
+                ),
+                child: Text(name, style: text, maxLines: 2, overflow: TextOverflow.ellipsis),
+              ),
+            ),
+          ),
+        if (unread > 0 || offline > 0 || local)
+          PositionedDirectional(
+            start: _inset,
+            end: selected == null ? _inset : _inset + CampusGap.section + CampusGap.tight,
+            top: _inset,
+            child: Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: Container(
+                constraints: const BoxConstraints(minWidth: 22, minHeight: 22),
+                decoration: ShapeDecoration(
+                  color: Colors.black.withValues(alpha: .62),
+                  shape: const StadiumBorder(),
+                ),
+                padding: const EdgeInsets.symmetric(horizontal: _inset),
+                child: Center(
+                  widthFactor: 1,
+                  heightFactor: 1,
+                  child: Wrap(
+                    spacing: CampusGap.hairline,
+                    alignment: WrapAlignment.center,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      if (unread > 0) Text(unread > 999 ? '999+' : '$unread', style: text, maxLines: 1),
+                      if (offline > 0) const CampusIcon(CampusIcons.download, size: 14, color: Colors.white),
+                      if (local) const CampusIcon(CampusIcons.folder, size: 14, color: Colors.white),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        if (selected != null)
+          PositionedDirectional(
+            end: _inset,
+            top: _inset,
+            child: Container(
+              width: 24,
+              height: 24,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: checked ? palette.accent : Colors.black.withValues(alpha: .35),
+                border: checked ? null : Border.all(color: Colors.white, width: 1.5),
+              ),
+              child: checked ? const CampusIcon(CampusIcons.check, color: Colors.white, size: 18) : null,
+            ),
+          ),
+        IgnorePointer(
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: border,
+              border: checked
+                  ? Border.all(color: palette.accentText, width: 2.5)
+                  : Border.all(color: palette.onSurface.withValues(alpha: .12)),
+            ),
+          ),
+        ),
+      ],
+    );
+    final content = AspectRatio(
+      aspectRatio: 2 / 3,
+      child: ClipRRect(
+        borderRadius: border,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            MangaCover(path: path, fallback: path == null && fallback != null ? const SizedBox.shrink() : fallback),
+            if (onTap != null || onLongPress != null)
+              Material(
+                type: MaterialType.transparency,
+                child: InkWell(enableFeedback: false, onTap: onTap, onLongPress: onLongPress, child: overlay),
+              )
+            else
+              overlay,
+          ],
+        ),
+      ),
+    );
+    return semanticLabel == null ? content : Semantics(
+      button: onTap != null,
+      selected: selected,
+      label: semanticLabel,
+      excludeSemantics: true,
+      onTap: onTap,
+      onLongPress: onLongPress,
+      child: content,
+    );
+  }
+}
+
+/// 直接按文本排版高度取渐变停点，单行和双行都从第一行顶部往上多铺 28dp。
+class _TitleShade extends CustomPainter {
+  const _TitleShade(this.highContrast);
+  final bool highContrast;
+  static const fade = 28.0;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    final paint = Paint();
+    if (highContrast) {
+      paint.color = Colors.black.withValues(alpha: .88);
+    } else {
+      paint.shader = ui.Gradient.linear(
+        Offset.zero,
+        rect.bottomLeft,
+        [Colors.transparent, Colors.black.withValues(alpha: .60), Colors.black.withValues(alpha: .78)],
+        [0, fade / size.height, 1],
+      );
+    }
+    canvas.drawRect(rect, paint);
+  }
+
+  @override
+  bool shouldRepaint(_TitleShade oldDelegate) => highContrast != oldDelegate.highContrast;
+}
+
+/// 整张头图视作壁纸的一格。通道取整仍可能让临界色掉到 4.8 以下，按上传后的实际颜色再核对。
+double mangaHeroVeil(Color extreme, CampusPalette palette) {
+  final rgb = Uint8List.fromList([(extreme.r * 255).round(), (extreme.g * 255).round(), (extreme.b * 255).round()]);
+  final tone = WallpaperTone(width: 1, height: 1, columns: 1, rows: 1, darkest: rgb, brightest: rgb);
+  final floor = wallpaperVeilAlphas(tone, palette).single;
+  final ink = [palette.onSurface, palette.onSurfaceVariant, palette.primary].map((c) => c.computeLuminance() + .05).toList();
+  for (var level = (floor * 255).ceil(); level < 255; level++) {
+    final veil = palette.backgroundTop.withValues(alpha: level / 255);
+    final bg = Color(Color.alphaBlend(veil, extreme).toARGB32()).computeLuminance() + .05;
+    if (ink.every((text) => math.max(text, bg) / math.min(text, bg) >= 4.8)) return level / 255;
+  }
+  return 1;
+}
+
+class MangaHeroBackdrop extends StatelessWidget {
+  const MangaHeroBackdrop({super.key, required this.path});
+  final String? path;
+
+  @override
+  Widget build(BuildContext context) {
+    final file = path;
+    if (file == null || MediaQuery.highContrastOf(context)) return const SizedBox.shrink();
+    // 系统深浅色切换会逐帧插值。每种配色只生成一次，不把过渡中间色留作最终头图。
+    final current = CampusPalette.of(context);
+    final palette = CampusPalette.byId(current.id, brightness: current.brightness);
+    return LayoutBuilder(builder: (context, box) {
+      final key = (file, palette.id, palette.brightness, box.maxHeight.round());
+      return _HeroImage(key: ValueKey(key), path: file, palette: palette, height: box.maxHeight);
+    });
+  }
+}
+
+class _HeroImage extends StatefulWidget {
+  const _HeroImage({super.key, required this.path, required this.palette, required this.height});
+  final String path;
+  final CampusPalette palette;
+  final double height;
+
+  @override
+  State<_HeroImage> createState() => _HeroImageState();
+}
+
+class _HeroImageState extends State<_HeroImage> with SingleTickerProviderStateMixin {
+  late final _fade = AnimationController(vsync: this, duration: const Duration(milliseconds: 200));
+  ui.Image? _image;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    try {
+      final image = await _heroImage(widget.path, widget.palette, widget.height);
+      if (!mounted) {
+        image.dispose();
+        return;
+      }
+      setState(() => _image = image);
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _fade.value = 1;
+      } else {
+        _fade.forward();
+      }
+    } catch (error, stack) {
+      campusLog('[MangaCover] action=backdrop errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  @override
+  void dispose() {
+    _fade.dispose();
+    _image?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => RawImage(
+    image: _image,
+    opacity: _fade,
+    fit: BoxFit.fill,
+    filterQuality: FilterQuality.low,
+  );
+}
+
+const _width = 48, _height = 72;
+
+Future<ui.Image> _heroImage(String path, CampusPalette palette, double height) async {
+  final buffer = await ui.ImmutableBuffer.fromFilePath(path);
+  ui.ImageDescriptor? descriptor;
+  ui.Codec? codec;
+  ui.Image? source;
+  late Uint8List pixels;
+  try {
+    descriptor = await ui.ImageDescriptor.encoded(buffer);
+    if (MangaReaderPageProbe(width: descriptor.width, height: descriptor.height).giant) {
+      throw const FormatException('请重新生成漫画封面');
+    }
+    codec = await descriptor.instantiateCodec(targetWidth: _width, targetHeight: _height);
+    source = (await codec.getNextFrame()).image;
+    final data = (await source.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+    pixels = Uint8List.sublistView(data);
+  } finally {
+    source?.dispose();
+    codec?.dispose();
+    descriptor?.dispose();
+    buffer.dispose();
+  }
+
+  final base = palette.backgroundTop;
+  final channels = [base.r * 255, base.g * 255, base.b * 255];
+  for (var i = 0; i < pixels.length; i += 4) {
+    final gray = .2126 * pixels[i] + .7152 * pixels[i + 1] + .0722 * pixels[i + 2];
+    final uncovered = 1 - pixels[i + 3] / 255;
+    for (var c = 0; c < 3; c++) {
+      pixels[i + c] = (.7 * pixels[i + c] + .3 * gray + uncovered * channels[c]).round();
+    }
+  }
+
+  final scratch = Uint8List(pixels.length);
+  for (var pass = 0; pass < 3; pass++) {
+    _blur(pixels, scratch, _width, _height);
+    _blur(scratch, pixels, _height, _width);
+  }
+
+  final extreme = List.filled(3, palette.isDark ? 0 : 255);
+  for (var i = 0; i < pixels.length; i += 4) {
+    for (var c = 0; c < 3; c++) {
+      final value = pixels[i + c];
+      if (palette.isDark ? value > extreme[c] : value < extreme[c]) extreme[c] = value;
+    }
+  }
+  final veil = mangaHeroVeil(Color.fromARGB(255, extreme[0], extreme[1], extreme[2]), palette);
+
+  // rgba8888 使用预乘色。末段退到完全透明，让真实云雾透出来。
+  for (var y = 0; y < _height; y++) {
+    final t = ((1 - y / (_height - 1)) * height / 96).clamp(0.0, 1.0);
+    final alpha = (t * t * (3 - 2 * t) * 255).round();
+    for (var x = 0; x < _width; x++) {
+      final i = (y * _width + x) * 4;
+      for (var c = 0; c < 3; c++) {
+        pixels[i + c] = ((channels[c] * veil + pixels[i + c] * (1 - veil)) * alpha / 255).round();
+      }
+      pixels[i + 3] = alpha;
+    }
+  }
+  final result = Completer<ui.Image>();
+  ui.decodeImageFromPixels(pixels, _width, _height, ui.PixelFormat.rgba8888, result.complete);
+  return result.future;
+}
+
+/// 沿行滑动求和，写出时顺带转置，两遍即一次二维盒式模糊。
+void _blur(Uint8List input, Uint8List output, int columns, int rows) {
+  const radius = 4, length = radius * 2 + 1;
+  for (var y = 0; y < rows; y++) {
+    for (var c = 0; c < 3; c++) {
+      final row = y * columns * 4 + c;
+      var sum = input[row] * (radius + 1);
+      for (var x = 1; x <= radius; x++) {
+        sum += input[row + x * 4];
+      }
+      for (var x = 0; x < columns; x++) {
+        output[(x * rows + y) * 4 + c] = (sum + radius) ~/ length;
+        sum += input[row + math.min(columns - 1, x + radius + 1) * 4] - input[row + math.max(0, x - radius) * 4];
+      }
+    }
+  }
+}

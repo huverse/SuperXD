@@ -886,10 +886,34 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   Future<void> savePreferences(MangaLibraryPreferences preferences) => _write(() => _db.savePreferences(preferences));
 
   @override
+  Future<MangaModuleOverview> overview() => _run(_db.overview);
+
+  @override
+  Future<List<MangaUpdateEntry>> recentUpdates({int days = 30, int offset = 0, int limit = 60}) =>
+      _run(() => _db.recentUpdates(days: days, offset: offset, limit: limit));
+
+  @override
+  Future<List<MangaSourceGroup>> librarySources() => _run(_db.librarySources);
+
+  @override
+  Future<List<MangaMigrationRecord>> migrationHistory() => _run(_db.migrationHistory);
+
+  @override
+  Future<void> setSourcePinned(String instanceId, bool pinned) => _run(() => _db.setSourcePinned(instanceId, pinned));
+
+  @override
+  Future<void> touchSource(String instanceId) => _run(() => _db.touchSource(instanceId));
+
+  @override
+  Future<void> recordBackupExport() => _run(_db.recordBackupExport);
+
+  @override
   Future<List<MangaLibraryEntry>> library({
     MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
     String query = '',
     bool favorite = true,
+    bool downloadedOnly = false,
+    MihonSourceId? sourceId,
     int? categoryId,
     int offset = 0,
     int limit = 100,
@@ -898,6 +922,8 @@ final class _LocalWorkspace implements MangaWorkspacePort {
       preferences: preferences,
       query: query,
       favorite: favorite,
+      downloadedOnly: downloadedOnly,
+      sourceId: sourceId,
       categoryId: categoryId,
       offset: offset,
       limit: limit,

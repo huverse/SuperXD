@@ -126,7 +126,8 @@ void main() {
           ),
         ),
       );
-      await tester.tap(find.text(book.title));
+      expect(find.text(book.title), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey(8)));
       await tester.pumpAndSettle();
       expect(tapped, same(book));
       expect(tester.takeException(), isNull);

@@ -151,7 +151,6 @@ class _ReaderSettingsState extends State<_ReaderSettings> {
       });
 
   List<Widget> _general() => [
-    _toggle('隐身阅读', CampusIcons.eyeClosed, _reader.incognito, _reader.setIncognito),
     _options('进度条位置', _prefs.progressPosition, CampusIcons.filter, const {
       MangaProgressPosition.horizontal: '底部',
       MangaProgressPosition.verticalLeft: '左侧',

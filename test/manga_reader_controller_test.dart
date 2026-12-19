@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/manga_backup.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
@@ -153,13 +154,26 @@ void main() {
   late MangaReaderController reader;
   late List<String> errors;
 
-  void setupReader() {
+  void setupReader({bool restart = false}) {
     workspace = _Workspace();
     errors = [];
     service = MangaService(workspace: workspace, publisher: _Publisher());
-    reader = MangaReaderController(service: service, chapterId: 2, onError: errors.add);
+    reader = MangaReaderController(service: service, chapterId: 2, restart: restart, onError: errors.add);
     addTearDown(service.dispose);
   }
+
+  testWidgets('重读从第一页开始，沿用原进度序号，换章仍恢复上次位置', (tester) async {
+    setupReader(restart: true);
+    await reader.load();
+    expect(reader.initialAnchor, isNull);
+    expect(reader.pageIndex, 0);
+    reader.reportAnchor(_anchor(0));
+    await reader.changeChapter(true);
+    expect(workspace.writes.single.anchor.sequence, 41);
+    expect(workspace.writes.single.anchor.pageIndex, 0);
+    expect(reader.pageIndex, 2);
+    await reader.close();
+  });
 
   testWidgets('首屏之前不预取章节，首锚后串行预热，切章复用并刷新进度', (tester) async {
     setupReader();
@@ -186,6 +200,24 @@ void main() {
     expect(workspace.released, unorderedEquals([2, 3, 1]));
     expect(workspace.writes, hasLength(1), reason: '换章后旧 revision 不得覆盖新章');
     expect(reader.session, isNull);
+  });
+
+  testWidgets('可见页需要验证时同步图源状态，不自动打开验证窗口', (tester) async {
+    setupReader();
+    await reader.load();
+    final request = MangaChallengeRequest(
+      sourceId: 'example',
+      sourceName: '合成图源',
+      targetUrl: Uri.https('books.example.org', '/'),
+      reason: MangaChallengeReason.protectedPage,
+    );
+    workspace.pageError = MangaRemoteException('需要验证', code: MangaErrorCode.challengeRequired, challenge: request);
+    reader.requestTiles({3: []});
+    await tester.pump();
+    expect(reader.pageChallenge(3), same(request));
+    expect(service.needsVerification('example'), isTrue);
+    expect(workspace.requested, hasLength(1));
+    await reader.close();
   });
 
   testWidgets('手动读页传递隐身状态，限流提示截止时间，失败只在主动重试后再发', (tester) async {

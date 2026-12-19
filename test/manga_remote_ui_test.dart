@@ -11,6 +11,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/device/manga_challenge_bridge.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
@@ -20,6 +21,7 @@ import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/download/toolbox_download_manager.dart';
+import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_viewport.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
@@ -244,11 +246,9 @@ void main() {
   );
 
   Future<void> addSource(WidgetTester tester) async {
-    await tester.tapWhenReady(find.byTooltip('更多'));
-    await tester.tapWhenReady(find.text('远端图源'));
-    await tester.see(find.text('暂无远端图源'));
-    await tester.tapWhenReady(find.byTooltip('添加图源'));
-    await tester.tapWhenReady(find.text('Suwayomi'));
+    await tester.tapWhenReady(find.text('浏览'));
+    await tester.tapWhenReady(find.text('添加自托管服务'));
+    await tester.see(find.text('Suwayomi'));
     await tester.tapWhenReady(find.text('Komga'));
     await tester.enter('显示名称', _name);
     await tester.enter('服务地址', _origin);
@@ -260,13 +260,14 @@ void main() {
   checkPage('远端图源取消同意不外发、不保存，确认后能搜索、加入书架并同步章节', (tester) async {
     await open(tester);
     await addSource(tester);
-    await tester.tapWhenReady(find.text('测试连接'));
+    await tester.tapWhenReady(find.text('连接并保存'));
     await tester.tapWhenReady(find.text('取消'));
-    await tester.see(find.text('保存'));
+    await tester.see(find.text('连接并保存'));
     expect(server.requests, isEmpty);
     expect(await tester.resolve(vault.list()), isEmpty);
-    await tester.tapWhenReady(find.text('保存'));
+    await tester.tapWhenReady(find.text('连接并保存'));
     await tester.tapWhenReady(find.text('同意连接'));
+    await tester.see(find.byTooltip('图源操作'));
     await tester.see(find.text(_name));
     final instanceId = (await tester.resolve(vault.list())).single.instanceId;
     final config = (await tester.resolve(vault.read(instanceId)))!;
@@ -280,14 +281,14 @@ void main() {
     await tester.tapWhenReady(find.byTooltip('搜索'));
     await tester.until(() => server.requests.last.url.queryParameters['search'] == '星图', '目录按关键词请求');
     await tester.tapWhenReady(find.text('加入书架'));
-    await tester.see(find.text(server.chapterName));
+    await tester.see(find.text('已加入书架'));
     final book = (await tester.resolve(workspace.library())).single;
     expect(book.title, _title);
     expect((await tester.resolve(workspace.chapters(book.id))).single.name, server.chapterName);
     expect(server.images, 0);
   });
 
-  checkPage('窄屏大字确认私网权限，连接测试不代保存，编辑保留凭据，删除须确认', (tester) async {
+  checkPage('窄屏大字确认私网权限，确认后连接并保存，编辑保留凭据，删除须确认', (tester) async {
     tester.view.physicalSize = const Size(360, 730);
     await open(tester, largeText: true);
     await addSource(tester);
@@ -295,28 +296,27 @@ void main() {
     final allowPrivate = find.text('允许局域网/私有网络 HTTPS');
     await tester.tapWhenReady(allowPrivate);
     await tester.tapWhenReady(find.text('取消'));
-    await tester.tapWhenReady(find.text('测试连接'));
+    await tester.tapWhenReady(find.text('连接并保存'));
     await tester.see(allowPrivate);
     expect(tester.selected('允许局域网/私有网络 HTTPS'), isFalse);
     expect(find.text('同意连接'), findsNothing);
     expect(server.requests, isEmpty);
     await tester.tapWhenReady(allowPrivate);
     await tester.tapWhenReady(find.text('允许'));
-    await tester.tapWhenReady(find.text('测试连接'));
+    await tester.tapWhenReady(find.text('连接并保存'));
     await tester.tapWhenReady(find.text('同意连接'));
-    await tester.see(find.text('连接成功'));
-    expect(server.requests.single.url.host, '192.168.1.20');
-    expect(await tester.resolve(vault.list()), isEmpty);
-    await tester.tapWhenReady(find.text('保存'));
+    await tester.see(find.byTooltip('图源操作'));
     await tester.see(find.text(_name));
+    expect(server.requests.single.url.host, '192.168.1.20');
     final id = (await tester.resolve(vault.list())).single.instanceId;
     expect((await tester.resolve(vault.read(id)))!.allowPrivateNetwork, isTrue);
     await tester.tapWhenReady(find.byTooltip('图源操作'));
     await tester.tapWhenReady(find.text('编辑图源'));
     await tester.enter('显示名称', '私有书库');
     expect(tester.widget<TextField>(find.byType(TextField).last).obscureText, isTrue);
-    await tester.tapWhenReady(find.text('保存'));
+    await tester.tapWhenReady(find.text('连接并保存'));
     await tester.tapWhenReady(find.text('同意连接'));
+    await tester.see(find.byTooltip('图源操作'));
     await tester.see(find.text('私有书库'));
     expect((await tester.resolve(vault.read(id)))!.secret, _key);
     await tester.tapWhenReady(find.byTooltip('图源操作'));
@@ -326,7 +326,7 @@ void main() {
     await tester.tapWhenReady(find.byTooltip('图源操作'));
     await tester.tapWhenReady(find.text('删除图源'));
     await tester.tapWhenReady(find.text('删除'));
-    await tester.see(find.text('暂无远端图源'));
+    await tester.until(() => find.text('私有书库').evaluate().isEmpty, '等待图源删除');
     expect(await tester.resolve(vault.read(id)), isNull);
     expect(await tester.resolve(workspace.remoteServers()), isEmpty);
   });
@@ -356,24 +356,24 @@ void main() {
     final book = await tester.resolve(seed());
     final id = (await tester.resolve(workspace.chapters(book))).single.id;
     await open(tester);
-    await tester.tapWhenReady(find.text(_title));
+    await tester.tapWhenReady(find.byType(MangaCoverTile));
     await tester.see(find.text(server.chapterName));
     server.chapterName = '第一话 归航';
-    await tester.tapWhenReady(find.text('刷新章节'));
+    await tester.tapWhenReady(find.byTooltip('刷新章节'));
     await tester.see(find.text(server.chapterName));
     expect((await tester.resolve(workspace.chapters(book))).single.id, id);
     await tester.tapWhenReady(find.byTooltip('下载'));
-    await tester.see(find.text('已离线'));
+    await tester.see(find.byTooltip('已离线'));
     expect(await tester.resolve(workspace.offlineChapterIds(book)), {id});
     expect(transfer.enqueueCount, 0);
     expect(server.images, 1);
     final cbz = Directory(p.join(manga.path, 'offline')).listSync(recursive: true).whereType<File>().single;
     expect(cbz.path, endsWith('.cbz'));
-    await tester.tapWhenReady(find.byTooltip('章节操作'));
+    await tester.tapWhenReady(find.byTooltip('已离线'));
     await tester.tapWhenReady(find.text('删除离线'));
     await tester.tapWhenReady(find.text('取消'));
     expect(cbz.existsSync(), isTrue);
-    await tester.tapWhenReady(find.byTooltip('章节操作'));
+    await tester.tapWhenReady(find.byTooltip('已离线'));
     await tester.tapWhenReady(find.text('删除离线'));
     await tester.tapWhenReady(find.text('删除'));
     await tester.see(find.byTooltip('下载'));
@@ -386,7 +386,8 @@ void main() {
     final book = await tester.resolve(seed());
     final id = (await tester.resolve(workspace.chapters(book))).single.id;
     await open(tester);
-    await tester.tapWhenReady(find.byTooltip('离线下载'));
+    await tester.tapWhenReady(find.text('更多'));
+    await tester.tapWhenReady(find.text('下载队列'));
     await tester.see(find.text('暂无下载任务'));
     server.holdPage = Completer<void>();
     await tester.resolve(workspace.enqueueDownloads([id]));
@@ -424,13 +425,14 @@ void main() {
     await tester.resolve(workspace.setChapter(chapters.singleWhere((c) => c.name == '第3话').id, read: true));
     server.failPage = true;
     await open(tester);
-    await tester.tapWhenReady(find.text(_title));
-    await tester.tapWhenReady(find.byTooltip('漫画操作'));
-    await tester.tapWhenReady(find.text('下载未读章节'));
+    await tester.tapWhenReady(find.byType(MangaCoverTile));
+    await tester.tapWhenReady(find.byTooltip('下载未读章节'));
     await tester.see(find.textContaining('下载 2 章'));
     await tester.tapWhenReady(find.text('下载'));
-    await tester.until(() => find.text('下载失败').evaluate().length == 2, '两章下载失败后等待手动重试');
-    await tester.tapWhenReady(find.byTooltip('离线下载'));
+    await tester.until(() => find.byTooltip('重试下载').evaluate().length == 2, '两章下载失败后等待手动重试');
+    await tester.tapWhenReady(find.byTooltip('返回'));
+    await tester.tapWhenReady(find.text('更多'));
+    await tester.tapWhenReady(find.text('下载队列'));
     await tester.see(find.text('第2话'));
     expect(find.text('第3话'), findsNothing);
     await tester.tapWhenReady(find.byTooltip('任务操作').first);
@@ -451,11 +453,12 @@ void main() {
     expect(transfer.enqueueCount, 0);
   });
 
-  checkPage('管理页进入下载设置，调整配额和 CBZ，读后删除仅在确认后开启', (tester) async {
+  checkPage('更多页进入下载设置，调整配额和 CBZ，读后删除仅在确认后开启', (tester) async {
     await open(tester);
-    await tester.tapWhenReady(find.text('管理'));
-    await tester.see(find.text('远端自托管图源'));
-    await tester.tapWhenReady(find.text('离线下载管理'));
+    await tester.tapWhenReady(find.text('更多'));
+    await tester.tapWhenReady(find.text('下载队列'));
+    await tester.tapWhenReady(find.byTooltip('下载操作'));
+    await tester.tapWhenReady(find.text('下载设置'));
     await tester.tapWhenReady(find.text('2 GiB'));
     await tester.see(find.text('512 MiB'));
     for (final label in ['512 MiB', '1 GiB', '4 GiB', '8 GiB']) {
@@ -480,6 +483,95 @@ void main() {
     expect(server.requests, isEmpty);
   });
 
+  checkPage('全局搜源遇验证可先取消，同意后只重放要求验证的图源', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    const channel = MethodChannel('superxd/manga_challenge');
+    var opens = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      opens++;
+      server.verifyPath = null;
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.resolve(register());
+    await open(tester);
+    await tester.tapWhenReady(find.text('浏览'));
+    await tester.tapWhenReady(find.byTooltip('全局搜源'));
+    await tester.enter('搜索漫画', '星图');
+    server.verifyPath = '/api/v1/series';
+    await tester.tapWhenReady(find.byTooltip('搜索'));
+    await tester.tapWhenReady(find.text('进行验证'));
+    await tester.tapWhenReady(find.text('取消'));
+    expect(opens, 0);
+    expect(server.requests, hasLength(1));
+    await tester.tapWhenReady(find.text('进行验证'));
+    await tester.see(find.text('图源需要验证'));
+    await tester.tapWhenReady(find.text('进行验证').last);
+    await tester.see(find.text(_title));
+    expect(opens, 1);
+    expect(server.requests, hasLength(2));
+    expect(server.requests.last.url, server.requests.first.url);
+    expect(find.text('未找到漫画'), findsOneWidget);
+    expect(await tester.resolve(workspace.library()), isEmpty);
+  });
+
+  checkPage('详情刷新只在本人确认后重放，复用验证会话且仅发送给允许的主机', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    const channel = MethodChannel('superxd/manga_challenge');
+    var opens = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      opens++;
+      expect(call.arguments, {'targetUrl': _origin, 'allowedHosts': ['books.example.org']});
+      server.verifyPath = null;
+      return {
+        'completed': true,
+        'cookies': {'books.example.org': 'token=sample', 'other.invalid': 'token=ignored'},
+      };
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.resolve(seed());
+    await open(tester);
+    await tester.tapWhenReady(find.byType(MangaCoverTile));
+    await tester.see(find.byTooltip('刷新章节'));
+    server.requests.clear();
+    server.verifyPath = '/api/v1/series/s1/books';
+    server.chapterName = '第一话 云间';
+    await tester.tapWhenReady(find.byTooltip('刷新章节'));
+    await tester.see(find.text('图源需要验证'));
+    expect(opens, 0);
+    expect(server.requests, hasLength(1));
+    await tester.tapWhenReady(find.text('进行验证'));
+    await tester.see(find.text(server.chapterName));
+    expect(opens, 1);
+    expect(await tester.resolve(workspace.hasSourceSession('synthetic-komga')), isTrue);
+    expect(server.requests, hasLength(2));
+    expect(server.requests.first.headers['cookie'], isNull);
+    expect(server.requests.last.headers['cookie'], 'token=sample');
+  });
+
+  checkPage('图源验证会话可见，取消保留，确认仅清理本图源', (tester) async {
+    await tester.resolve(register());
+    const id = 'synthetic-komga';
+    final session = MangaChallengeSession.sanitize(
+      allowedHosts: {'books.example.org'},
+      rawCookies: {'books.example.org': 'token=synthetic'},
+    )!;
+    await tester.resolve(workspace.saveSourceSession(id, session));
+    await open(tester);
+    await tester.tapWhenReady(find.text('浏览'));
+    await tester.tapWhenReady(find.byTooltip('图源操作'));
+    await tester.tapWhenReady(find.text('清除验证会话'));
+    await tester.tapWhenReady(find.text('取消'));
+    expect(await tester.resolve(workspace.hasSourceSession(id)), isTrue);
+    await tester.tapWhenReady(find.byTooltip('图源操作'));
+    await tester.tapWhenReady(find.text('清除验证会话'));
+    await tester.tapWhenReady(find.text('清除'));
+    await tester.see(find.text('验证会话已清除'));
+    expect(await tester.resolve(workspace.hasSourceSession(id)), isFalse);
+    expect(await tester.resolve(vault.read(id)), isNotNull);
+    expect(server.requests, isEmpty);
+  });
+
   checkPage('目录、章节和可见页均需本人确认，回到前台后只重试原请求', (tester) async {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     const channel = MethodChannel('superxd/manga_challenge');
@@ -496,8 +588,7 @@ void main() {
     await tester.resolve(register());
     await tester.resolve(workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false)));
     await open(tester);
-    await tester.tapWhenReady(find.text('管理'));
-    await tester.tapWhenReady(find.text('远端自托管图源'));
+    await tester.tapWhenReady(find.text('浏览'));
     Future<void> verify(String path) async {
       await tester.tapWhenReady(find.text('进行验证'));
       await tester.see(find.text('图源需要验证'));
@@ -510,20 +601,21 @@ void main() {
     server.verifyPath = '/api/v1/series';
     await tester.tapWhenReady(find.text(_name));
     await verify('/api/v1/series');
-    await tester.see(find.text('在线阅读'));
+    await tester.tapWhenReady(find.text(_title));
     server.verifyPath = '/api/v1/books/b1/pages';
-    await tester.tapWhenReady(find.text('在线阅读'));
+    await tester.tapWhenReady(find.text('开始阅读'));
     await verify('/api/v1/books/b1/pages');
     final viewport = find.byType(MangaReaderViewport);
     await tester.see(viewport);
+    const tile = MangaReaderTileSpec(source: (x: 0, y: 0, width: 32, height: 24));
+    await tester.until(() => tester.widget<MangaReaderViewport>(viewport).controller.image(0, tile) != null, '验证后完整读完单页章节');
     expect(calls, hasLength(2));
     await tester.tapWhenReady(find.byTooltip('返回'));
-    await tester.see(find.text('在线阅读'));
+    await tester.see(find.text('重读'));
     await tester.resolve(workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false, incognito: true)));
     server.verifyPath = '/api/v1/books/b1/pages/1';
-    await tester.tapWhenReady(find.text('在线阅读'));
+    await tester.tapWhenReady(find.text('重读'));
     await verify('/api/v1/books/b1/pages/1');
-    const tile = MangaReaderTileSpec(source: (x: 0, y: 0, width: 32, height: 24));
     await tester.until(() => tester.widget<MangaReaderViewport>(viewport).controller.image(0, tile) != null, '重试后生成可见纹理');
     expect(calls, hasLength(3));
     expect(server.requests.every((r) => !r.headers.containsKey('cookie')), isTrue);
@@ -533,10 +625,10 @@ void main() {
     await tester.resolve(register());
     await tester.resolve(workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false)));
     await open(tester);
-    await tester.tapWhenReady(find.text('管理'));
-    await tester.tapWhenReady(find.text('远端自托管图源'));
+    await tester.tapWhenReady(find.text('浏览'));
     await tester.tapWhenReady(find.text(_name));
-    await tester.tapWhenReady(find.text('在线阅读'));
+    await tester.tapWhenReady(find.text(_title));
+    await tester.tapWhenReady(find.text('开始阅读'));
     final viewport = find.byType(MangaReaderViewport);
     const tile = MangaReaderTileSpec(source: (x: 0, y: 0, width: 32, height: 24));
     await tester.until(
@@ -546,7 +638,7 @@ void main() {
       '在线页生成纹理',
     );
     await tester.tapWhenReady(find.byTooltip('返回'));
-    await tester.see(find.text('在线阅读'));
+    await tester.see(find.text('重读'));
     expect(await tester.resolve(workspace.library()), isEmpty);
     final pages = Directory(p.join(manga.path, 'cache', 'pages'));
     expect(pages.listSync(recursive: true).whereType<File>(), isNotEmpty);

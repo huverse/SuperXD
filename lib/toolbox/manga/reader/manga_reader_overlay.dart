@@ -152,7 +152,7 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
           if (_reader.incognito)
             Padding(
               padding: const EdgeInsets.only(right: CampusGap.tight),
-              child: CampusIcon(CampusIcons.eyeClosed, semanticLabel: '隐身阅读', color: palette.onSurfaceVariant),
+              child: CampusIcon(CampusIcons.hatGlasses, semanticLabel: '无痕模式', size: 18, color: palette.attentionText),
             ),
           Expanded(
             child: LayoutBuilder(

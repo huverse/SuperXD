@@ -139,6 +139,9 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   Future<MangaRecord> manga(int mangaId) async => MangaRecord(
     id: mangaId,
     recentChapterId: recent,
+    recentChapterName: recent == null ? null : _chapter(recent!).name,
+    totalCount: 2,
+    unreadCount: 2,
     data: BackupManga(source: MihonSourceId.local, title: '星海', url: 'book'),
   );
 
@@ -731,7 +734,7 @@ void main() {
     expect(workspace.commits, isEmpty);
   });
 
-  testWidgets('设置三页签窄屏大字可用，隐身开关与窗口同步，滤镜立即生效', (tester) async {
+  testWidgets('设置三页签窄屏大字可用，无痕仅从更多页切换，滤镜立即生效', (tester) async {
     debugCampusOsOverride = CampusOs.android;
     addTearDown(() => debugCampusOsOverride = null);
     await open(tester, narrow: true);
@@ -739,13 +742,8 @@ void main() {
     await _tap(tester, find.byTooltip('阅读设置'));
     expect(find.text('模式'), findsOneWidget);
     await _tap(tester, find.text('通用'));
-    await _tap(tester, find.text('隐身阅读'));
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(display.privacy.last.$2, isTrue);
-    expect(workspace.prefs.incognito, isTrue);
-    await _tap(tester, find.text('隐身阅读'));
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(display.privacy.last.$2, isFalse);
+    expect(find.text('隐身阅读'), findsNothing);
+    expect(find.text('无痕模式'), findsNothing);
     expect(workspace.prefs.incognito, isFalse);
     await _tap(tester, find.text('滤镜与显示'));
     await _tap(tester, find.text('灰阶'));
@@ -901,7 +899,7 @@ void main() {
     expect(workspace.commits.last.anchor.sequence, greaterThan(10));
   });
 
-  for (final (source, label, chapter) in [('首次详情', '开始阅读', 1), ('最近详情', '继续阅读', 2), ('章节行', '合成第2话', 2), ('历史', '继续阅读', 2)]) {
+  for (final (source, label, chapter) in [('首次详情', '开始阅读', 1), ('最近详情', '继续阅读', 2), ('章节行', '合成第2话', 2), ('历史', '合成第2话', 2)]) {
     testWidgets('$source 直达对应章节，返回时释放方向租约并保存进度', (tester) async {
       workspace.recent = source == '最近详情' ? 2 : null;
       await open(
@@ -912,7 +910,7 @@ void main() {
               )
             : MangaDetailPage(runtime: runtime, service: service, mangaId: 11),
       );
-      await _tap(tester, find.text(label));
+      await _tap(tester, find.textContaining(label).first);
       await _tile(tester, workspace, 0);
       expect(_reader(tester).session!.chapter.id, chapter);
       expect(display.leases.last.released, isFalse);
@@ -928,7 +926,7 @@ void main() {
       await _waitForClose(tester, current);
       await _settle(tester);
       expect(_viewport, findsNothing);
-      expect(find.text('继续阅读'), findsOneWidget);
+      if (source != '历史') expect(find.textContaining('继续阅读'), findsOneWidget);
       if (source == '历史') {
         expect(find.text('合成第1话'), findsOneWidget);
         expect(find.text('合成第2话'), findsNothing);

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
@@ -54,7 +55,6 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
   MangaDownloadPreferences? _preferences;
   MangaDownloadQuotaUsage? _usage;
   bool _failed = false;
-  bool _saving = false;
   bool _clearing = false;
   final _busy = <int>{};
   bool _readingQuota = false;
@@ -68,7 +68,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
 
   @override
   void dispose() {
-    unawaited(_watch?.cancel());
+    unawaited(_watch?.cancel().catchError(_error));
     super.dispose();
   }
 
@@ -113,35 +113,28 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
     }
   }
 
-  Future<void> _save(MangaDownloadPreferences next) async {
-    if (_saving) return;
-    if (next.deleteAfterRead && !_preferences!.deleteAfterRead) {
-      final agreed = await showCampusConfirm(
-        context,
-        title: '开启读后删除？',
-        message: '读完后自动删除离线副本，保留有书签、已固定和正在阅读的章节。',
-        action: '开启',
-        destructive: true,
-      );
-      if (!mounted || !agreed) return;
-    }
-    setState(() => _saving = true);
-    try {
-      await _workspace.saveDownloadPreferences(next);
-      if (mounted) setState(() => _preferences = next);
-    } catch (error, stack) {
-      if (mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '下载设置未保存'));
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
-  }
-
   Future<void> _menu(BuildContext anchor) async {
     final action = await showCampusMenu<bool>(
       anchor,
-      items: const [CampusMenuItem(value: true, label: '清空已结束', icon: CampusIcons.delete, destructive: true)],
+      items: const [
+        CampusMenuItem(value: false, label: '下载设置', icon: CampusIcons.settings),
+        CampusMenuItem(value: true, label: '清空已结束', icon: CampusIcons.delete, destructive: true),
+      ],
     );
-    if (action != true || !mounted) return;
+    if (action == null || !mounted) return;
+    if (!action) {
+      await showCampusSheet<void>(
+        context: context,
+        builder: (_) => _DownloadSettings(
+          initial: _preferences!,
+          save: (prefs) async {
+            await _workspace.saveDownloadPreferences(prefs);
+            if (mounted) setState(() => _preferences = prefs);
+          },
+        ),
+      );
+      return;
+    }
     final ok = await showCampusConfirm(
       context,
       title: '清空已结束的下载记录？',
@@ -201,11 +194,19 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
           destructive: true,
         );
         if (!mounted || !ok) return;
-        await _run(id, () => published ? _workspace.deleteOfflineChapter(id) : _workspace.cancelDownload(id));
+        await _run(id, () async {
+          if (published) {
+            final service = widget.service;
+            await _workspace.deleteOfflineChapter(id);
+            service.refresh();
+          } else {
+            await _workspace.cancelDownload(id);
+          }
+        });
     }
   }
 
-  Widget _settings(MangaDownloadPreferences prefs, MangaDownloadQuotaUsage usage) {
+  Widget _quota(MangaDownloadPreferences prefs, MangaDownloadQuotaUsage usage) {
     final bytes = usage.usedBytes + usage.stagingBytes;
     String size(int bytes) => (bytes / (1 << 20)).toStringAsFixed(1);
     return CampusSurface(
@@ -213,12 +214,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              Expanded(child: Text('已用 ${size(bytes)} MiB', style: Theme.of(context).textTheme.titleMedium)),
-              if (_saving) const CampusLoader(size: 20),
-            ],
-          ),
+          Text('已用 ${size(bytes)} / ${prefs.quotaBytes >> 20} MiB', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: CampusGap.small),
           LinearProgressIndicator(
             value: (bytes / prefs.quotaBytes).clamp(0, 1),
@@ -232,28 +228,6 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
               '保留余量 ${MangaDownloadPreferences.headroomBytes >> 20} MiB',
             ].join(' · '),
             style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant),
-          ),
-          SizedBox(height: campusFieldGap(context)),
-          CampusMenuField<int>(
-            label: '离线配额',
-            value: prefs.quotaBytes,
-            items: [
-              const CampusMenuItem(value: 512 << 20, label: '512 MiB', icon: CampusIcons.download),
-              for (final gib in const [1, 2, 4, 8]) CampusMenuItem(value: gib << 30, label: '$gib GiB', icon: CampusIcons.download),
-            ],
-            onChanged: _saving ? null : (value) => _save(prefs.copyWith(quotaBytes: value)),
-          ),
-          CampusSwitchTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('保存为 CBZ'),
-            value: prefs.saveAsCbz,
-            onChanged: (value) => _save(prefs.copyWith(saveAsCbz: value)),
-          ),
-          CampusSwitchTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('读后删除'),
-            value: prefs.deleteAfterRead,
-            onChanged: (value) => _save(prefs.copyWith(deleteAfterRead: value)),
           ),
         ],
       ),
@@ -291,51 +265,39 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
     final total = task.totalPages;
     final count = task.completedPages;
     final active = task.status != MangaDownloadStatus.cancelled;
-    return CampusSurface(
-      key: ValueKey(task.chapterId),
-      margin: const EdgeInsets.only(bottom: CampusGap.small),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.small, CampusGap.tight, CampusGap.small),
+      child: Row(
         children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  task.title,
-                  style: Theme.of(context).textTheme.titleMedium,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              if (active)
-                Builder(
-                  builder: (anchor) => IconButton(
-                    tooltip: '任务操作',
-                    onPressed: busy ? null : () => _actions(anchor, task, index),
-                    icon: const CampusIcon(CampusIcons.manage),
-                  ),
-                ),
-            ],
-          ),
-          Text(task.chapterName, maxLines: 2, overflow: TextOverflow.ellipsis),
-          const SizedBox(height: CampusGap.small),
-          if (active && total > 0 && count < total) ...[
-            LinearProgressIndicator(value: (count / total).clamp(0, 1), borderRadius: BorderRadius.circular(CampusGap.tight)),
-            const SizedBox(height: CampusGap.small),
-          ],
-          Row(
-            children: [
-              Expanded(
-                child: DotSeparatedText(
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(task.title, style: Theme.of(context).textTheme.titleMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
+                Text(task.chapterName, maxLines: 1, overflow: TextOverflow.ellipsis),
+                DotSeparatedText(
                   [mangaDownloadLabel(task.status), if (total > 0) '$count/$total 页'].join(' · '),
-                  style: TextStyle(color: palette.onSurfaceVariant),
+                  style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.onSurfaceVariant),
                 ),
-              ),
-              const SizedBox(width: CampusGap.small),
-              if (busy) const CampusLoader(size: 20) else ?_button(task),
-            ],
+                if (active && total > 0 && count < total)
+                  Padding(
+                    padding: const EdgeInsets.only(top: CampusGap.tight),
+                    child: LinearProgressIndicator(value: (count / total).clamp(0, 1), borderRadius: BorderRadius.circular(CampusGap.tight)),
+                  ),
+                if (task.error case final error?) Text(error, style: TextStyle(color: palette.danger)),
+              ],
+            ),
           ),
-          if (task.error case final error?) Text(error, style: TextStyle(color: palette.danger)),
+          const SizedBox(width: CampusGap.small),
+          if (busy) const CampusLoader(size: 20) else ?_button(task),
+          if (active)
+            Builder(
+              builder: (anchor) => IconButton(
+                tooltip: '任务操作',
+                onPressed: busy ? null : () => _actions(anchor, task, index),
+                icon: const CampusIcon(CampusIcons.manage),
+              ),
+            ),
         ],
       ),
     );
@@ -346,22 +308,45 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
     final tasks = _tasks;
     final prefs = _preferences;
     final usage = _usage;
-    if (tasks == null || prefs == null || usage == null) return const CampusLoading(label: '加载离线下载');
-    return ListView.builder(
-      padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
-      itemCount: tasks.isEmpty ? 2 : tasks.length + 1,
-      itemBuilder: (context, index) {
-        if (index == 0) return _settings(prefs, usage);
-        if (tasks.isEmpty) return const Center(child: Text('暂无下载任务'));
-        return _task(tasks[index - 1], index - 1);
-      },
+    if (tasks == null || prefs == null || usage == null) return const CampusLoading(label: '加载下载队列');
+    return CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.medium, CampusGap.large, 0),
+          sliver: SliverToBoxAdapter(child: _quota(prefs, usage)),
+        ),
+        if (tasks.isEmpty)
+          const SliverToBoxAdapter(child: Center(child: Text('暂无下载任务')))
+        else
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+            sliver: CampusSliverCard(
+              sliver: CampusAnimatedSliverList<MangaDownloadTask>(
+                items: tasks,
+                keyOf: (task) => ValueKey(task.chapterId),
+                itemBuilder: (context, task, index, count) => CampusCardRow(
+                  first: index == 0,
+                  last: index + 1 == count,
+                  child: Column(
+                    children: [
+                      if (index > 0) Divider(indent: CampusGap.large, height: 1, color: CampusPalette.of(context).outlineSubtle),
+                      _task(task, index),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        const SliverToBoxAdapter(child: SizedBox(height: CampusGap.large)),
+        const CampusScrollTail(),
+      ],
     );
   }
 
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
-      title: const Text('离线下载'),
+      title: const Text('下载队列'),
       leading: IconButton(tooltip: '返回', icon: const CampusIcon(CampusIcons.back), onPressed: () => Navigator.pop(context)),
       actions: [
         Builder(
@@ -369,18 +354,97 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
             size: 44,
             label: '下载操作',
             icon: _clearing ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.manage),
-            onPressed: _clearing || _failed ? null : () => _menu(anchor),
+            onPressed: _clearing || _failed || _preferences == null ? null : () => _menu(anchor),
           ),
         ),
+        const SizedBox(width: CampusGap.small),
       ],
     ),
     body: CampusScrollFade(
       child: SafeArea(
         bottom: false,
         child: Center(
-          child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 800), child: _body()),
+          child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 720), child: _body()),
         ),
       ),
     ),
   );
+}
+
+class _DownloadSettings extends StatefulWidget {
+  const _DownloadSettings({required this.initial, required this.save});
+
+  final MangaDownloadPreferences initial;
+  final Future<void> Function(MangaDownloadPreferences prefs) save;
+
+  @override
+  State<_DownloadSettings> createState() => _DownloadSettingsState();
+}
+
+class _DownloadSettingsState extends State<_DownloadSettings> {
+  late MangaDownloadPreferences _preferences = widget.initial;
+  bool _saving = false;
+
+  Future<void> _save(MangaDownloadPreferences next) async {
+    if (_saving) return;
+    if (next.deleteAfterRead && !_preferences.deleteAfterRead) {
+      final agreed = await showCampusConfirm(
+        context,
+        title: '开启读后删除？',
+        message: '读完后自动删除离线副本，保留有书签、已固定和正在阅读的章节。',
+        action: '开启',
+        destructive: true,
+      );
+      if (!mounted || !agreed) return;
+    }
+    setState(() => _saving = true);
+    try {
+      await widget.save(next);
+      if (mounted) setState(() => _preferences = next);
+    } catch (error, stack) {
+      if (mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '下载设置未保存'));
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final prefs = _preferences;
+    return PopScope(
+      canPop: !_saving,
+      child: MangaSheet(
+        title: '下载设置',
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+          children: [
+            SizedBox(height: campusFieldGap(context)),
+            CampusMenuField<int>(
+              label: '离线配额',
+              value: prefs.quotaBytes,
+              items: [
+                const CampusMenuItem(value: 512 << 20, label: '512 MiB', icon: CampusIcons.download),
+                for (final gib in const [1, 2, 4, 8]) CampusMenuItem(value: gib << 30, label: '$gib GiB', icon: CampusIcons.download),
+              ],
+              onChanged: _saving ? null : (value) => _save(prefs.copyWith(quotaBytes: value)),
+            ),
+            CampusSwitchTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('保存为 CBZ'),
+              value: prefs.saveAsCbz,
+              onChanged: (value) => _save(prefs.copyWith(saveAsCbz: value)),
+            ),
+            CampusSwitchTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('读后删除'),
+              value: prefs.deleteAfterRead,
+              onChanged: (value) => _save(prefs.copyWith(deleteAfterRead: value)),
+            ),
+            if (_saving) const CampusLoading(label: '保存中', inline: true),
+          ],
+        ),
+      ),
+    );
+  }
 }

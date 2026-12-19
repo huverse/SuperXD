@@ -15,7 +15,7 @@ import 'package:superxd/application/quick_nav.dart';
 import 'package:superxd/local/quick_nav_memory.dart';
 import 'package:superxd/page/side_drawer.dart';
 import 'package:superxd/theme/campus_side_drawer.dart';
-import 'package:superxd/page/animated_branches.dart';
+import 'package:superxd/theme/animated_branches.dart';
 import 'package:superxd/page/section_pages.dart';
 import 'package:superxd/page/shell_page.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -393,7 +393,7 @@ void main() {
     expect(orientationCallers, ['lib/device/display_orientation_device.dart', 'lib/main.dart']);
   });
 
-  // [人工决策] 见 lib/page/animated_branches.dart：iOS 上切分支直接到位，安卓照旧两页并排滑动。
+  // [人工决策] 见 lib/theme/animated_branches.dart：iOS 上切分支直接到位，安卓照旧两页并排滑动。
   testWidgets('切分支：iOS 直接到位，安卓并排滑动', (tester) async {
     Widget branches(int index) => MaterialApp(home: AnimatedBranches(index: index, children: const [Text('第一栏'), Text('第二栏')]));
     await tester.pumpWidget(branches(0));

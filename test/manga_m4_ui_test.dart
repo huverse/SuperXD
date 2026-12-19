@@ -5,9 +5,11 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/manga_backup.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_theme.dart';
@@ -17,6 +19,7 @@ import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_upcoming_page.dart';
 import 'package:superxd/toolbox/manga/manga_updates_page.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
@@ -81,6 +84,22 @@ MangaPluginManifest _manifest(int version) => MangaPluginManifest.decode({
   ],
 });
 
+class _Bridge implements MangaChallengeBridgePort {
+  int opens = 0;
+
+  @override
+  Future<MangaChallengeOutcome> open(MangaChallengeRequest request) async {
+    opens++;
+    return MangaChallengeOutcome(
+      completed: true,
+      session: MangaChallengeSession.sanitize(
+        rawCookies: const {'a.example.org': 'synthetic'},
+        allowedHosts: request.allowedHosts,
+      ),
+    );
+  }
+}
+
 class _Workspace extends Fake implements MangaWorkspacePort {
   MangaUpdatePreferences settings = const MangaUpdatePreferences();
   bool enabled = false;
@@ -90,7 +109,60 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   bool pending = false;
   Map<String, String> saved = {};
   final repos = <Uri>[];
+  String installedRepo = 'catalog';
   int refreshed = 0;
+  bool completeUpdate = false;
+  MihonSourceId? queriedSource;
+  String? challengeSource;
+  int challengeRequests = 0;
+  final sessions = <String>{};
+  final pinned = <String>{};
+  final updates = <MangaUpdateEntry>[];
+
+  @override
+  Future<MangaModuleOverview> overview() async => MangaModuleOverview(totalCount: 1, pinnedSourceIds: {...pinned});
+  @override
+  Future<void> setSourcePinned(String instanceId, bool value) async {
+    if (value) {
+      pinned.add(instanceId);
+    } else {
+      pinned.remove(instanceId);
+    }
+  }
+  @override
+  Future<List<MangaUpdateEntry>> recentUpdates({int days = 30, int offset = 0, int limit = 60}) async =>
+      updates.skip(offset).take(limit).toList();
+  @override
+  Future<MangaReaderPreferences> readerPreferences() async => const MangaReaderPreferences();
+  @override
+  Stream<List<MangaDownloadTask>> watchDownloads() => const Stream.empty();
+  @override
+  Future<Set<int>> offlineChapterIds(int mangaId) async => {};
+  @override
+  Future<List<MangaRemoteServerSummary>> remoteServers() async => const [];
+  @override
+  Future<void> touchSource(String instanceId) async {}
+  @override
+  Future<void> saveSourceSession(String sourceId, MangaChallengeSession session) async {
+    expect(session.cookieForHost('a.example.org'), 'synthetic');
+    sessions.add(sourceId);
+  }
+  @override
+  Future<void> clearSourceSession(String sourceId) async => sessions.remove(sourceId);
+  @override
+  Future<bool> hasSourceSession(String sourceId) async => sessions.contains(sourceId);
+  @override
+  Future<List<MangaSourceGroup>> librarySources() async => const [
+    MangaSourceGroup(sourceId: MihonSourceId.local, name: '本地', count: 1),
+  ];
+  @override
+  Future<List<MangaMigrationRecord>> migrationHistory() async => [
+    if (options != null && rolledBack == null)
+      const MangaMigrationRecord(
+        migrationId: 42, originalId: 7, targetId: 8, title: '星图',
+        fromSource: '本地', toSource: '星图书库', migratedAt: 1000,
+      ),
+  ];
 
   @override
   Future<List<MangaInstalledPluginSummary>> installedPlugins() async {
@@ -101,6 +173,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
       if (!removed)
         MangaInstalledPluginSummary(
           manifest: manifest,
+          repoId: installedRepo,
           enabled: enabled,
           pendingUpgrade: update,
           pendingExpandedScope: update?.scope.difference(manifest.scope),
@@ -138,7 +211,17 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   @override
   Future<void> refreshExtensionRepo(String repoId) async => refreshed++;
   @override
-  Future<void> installPlugin(String repoId, String pluginId, {MangaPluginVersion? expectedVersion}) async => pending = true;
+  Future<void> installPlugin(String repoId, String pluginId, {MangaPluginVersion? expectedVersion}) async {
+    expect(repoId, 'catalog');
+    expect(pluginId, 'sample.catalog');
+    expect(expectedVersion, const MangaPluginVersion(2, 0, 0));
+    if (removed) {
+      removed = false;
+      approved = true;
+    } else {
+      pending = true;
+    }
+  }
   @override
   Future<void> approvePluginUpgrade(String pluginId, {MangaPluginVersion? expectedVersion}) async {
     expect(expectedVersion, const MangaPluginVersion(2, 0, 0));
@@ -174,10 +257,16 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
     String query = '',
     bool favorite = true,
+    bool downloadedOnly = false,
+    MihonSourceId? sourceId,
     int? categoryId,
     int offset = 0,
     int limit = 100,
-  }) async => const [MangaLibraryEntry(id: 7, title: '星图')];
+  }) async {
+    queriedSource = sourceId;
+    return const [MangaLibraryEntry(id: 7, title: '星图')];
+  }
+
   @override
   Future<List<MangaBackupReviewItem>> reviewItems({int offset = 0, int limit = 100}) async => const [];
   @override
@@ -240,6 +329,21 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     bool latest = false,
     Future<void>? cancel,
   }) async {
+    if (instanceId == challengeSource) {
+      challengeRequests++;
+      if (!sessions.contains(instanceId)) {
+        throw MangaRemoteException(
+          '验证',
+          code: MangaErrorCode.challengeRequired,
+          challenge: MangaChallengeRequest(
+            sourceId: instanceId,
+            sourceName: '合成书库',
+            targetUrl: Uri.parse('https://a.example.org/books'),
+            reason: MangaChallengeReason.interaction,
+          ),
+        );
+      }
+    }
     this.filters = filters;
     return const MangaRemoteCatalogPage(items: []);
   }
@@ -283,6 +387,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
 
   @override
   Future<List<MangaUpcomingEntry>> upcomingCalendar({int days = 30}) async {
+    expect(days, 14);
     final today = campusInstant();
     return [
       for (final offset in [0, 1, 1, 4])
@@ -300,26 +405,23 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     void Function(MangaLibraryUpdateProgress)? onProgress,
     Future<void>? cancel,
   }) async {
+    if (completeUpdate) return const MangaLibraryUpdateResult(updated: 2, failed: 1, skipped: 4);
     onProgress!(const MangaLibraryUpdateProgress(completed: 1, total: 2));
     await cancel!;
     updateCancelled = true;
     return const MangaLibraryUpdateResult(updated: 1, cancelled: true);
   }
-
-  @override
-  Future<MangaLibraryUpdateResult> updateDueLibrary({
-    void Function(MangaLibraryUpdateProgress)? onProgress,
-    Future<void>? cancel,
-  }) async => const MangaLibraryUpdateResult(updated: 2, failed: 1, skipped: 4);
 }
 
 void main() {
   late _Workspace workspace;
   late _Runtime runtime;
+  late _Bridge bridge;
 
   setUp(() {
     workspace = _Workspace();
-    runtime = _Runtime(MangaService(workspace: workspace, publisher: _Publisher()));
+    bridge = _Bridge();
+    runtime = _Runtime(MangaService(workspace: workspace, publisher: _Publisher(), challengeBridge: bridge));
     addTearDown(runtime.manga.dispose);
   });
 
@@ -352,9 +454,11 @@ void main() {
 
   testWidgets('扩展安装、启用、权限扩大均须用户确认，支持回退与卸载', (tester) async {
     await open(tester);
-    await tap(tester, '更多', tooltip: true);
-    await tap(tester, '扩展图源');
+    await tap(tester, '浏览');
+    await tap(tester, '扩展');
     expect(find.byType(MangaExtensionsPage), findsOneWidget);
+    expect(find.text('启用扩展'), findsNothing);
+    await tap(tester, '合成扩展');
     expect(workspace.enabled, isFalse);
     await tap(tester, '启用扩展');
     await tap(tester, '取消');
@@ -362,19 +466,24 @@ void main() {
     await tap(tester, '启用扩展');
     await tap(tester, '同意启用');
     expect(workspace.enabled, isTrue);
+    await tap(tester, '添加签名仓库');
     await tester.enterText(find.byType(TextField), 'https://catalog.example.org/list');
-    await tap(tester, '添加仓库', tooltip: true);
+    await tap(tester, '添加仓库');
     await tap(tester, '取消');
     expect(workspace.repos, isEmpty);
-    await tap(tester, '添加仓库', tooltip: true);
+    await tap(tester, '添加仓库');
     await tap(tester, '同意连接');
     expect(workspace.repos, hasLength(1));
     await tap(tester, '刷新仓库', tooltip: true);
     await tap(tester, '同意连接');
     expect(workspace.refreshed, 1);
-    await tap(tester, '仓库扩展', tooltip: true);
-    await tap(tester, '更新');
+    await tap(tester, '合成扩展');
+    await tester.tap(find.widgetWithText(FilledButton, '更新'));
+    await tester.pumpAndSettle();
     await tap(tester, '更新扩展');
+    expect(find.text('待审更新'), findsOneWidget);
+    expect(find.text('新增权限'), findsOneWidget);
+    await tap(tester, '合成扩展');
     await tap(tester, '审核 2.0.0 新增权限');
     expect(find.textContaining('b.example.org'), findsOneWidget);
     await tap(tester, '取消');
@@ -382,33 +491,69 @@ void main() {
     await tap(tester, '审核 2.0.0 新增权限');
     await tap(tester, '批准升级');
     expect(workspace.approved, isTrue);
+    await tap(tester, '合成扩展');
     await tap(tester, '回退至 1.0.0');
+    await tap(tester, '回退');
     expect(workspace.approved, isFalse);
-    await tap(tester, '扩展操作', tooltip: true);
+    await tap(tester, '合成扩展');
     await tap(tester, '卸载扩展');
     await tap(tester, '卸载');
     expect(workspace.removed, isTrue);
+  });
+
+  testWidgets('其他仓库即使同名同编号也不能提供已安装扩展的升级', (tester) async {
+    workspace.installedRepo = 'other';
+    workspace.repos.add(Uri.parse('https://catalog.example.org/list'));
+    await open(tester);
+    await tap(tester, '浏览');
+    await tap(tester, '扩展');
+    expect(find.text('合成扩展'), findsOneWidget);
+    expect(find.text('可更新'), findsNothing);
+    await tap(tester, '合成扩展');
+    expect(find.widgetWithText(FilledButton, '更新'), findsNothing);
+  });
+
+  testWidgets('无扩展时引导回图源或经签名仓库安装，未确认前不安装', (tester) async {
+    workspace.removed = true;
+    await open(tester, narrow: true);
+    await tap(tester, '浏览');
+    await tap(tester, '扩展');
+    await tap(tester, '添加自托管服务');
+    expect(find.text('本地图源'), findsOneWidget);
+    await tap(tester, '扩展');
+    await tap(tester, '安装签名扩展');
+    await tester.enterText(find.byType(TextField), 'https://catalog.example.org/list');
+    await tap(tester, '添加仓库');
+    await tap(tester, '同意连接');
+    await tap(tester, '合成扩展');
+    await tap(tester, '安装');
+    expect(workspace.removed, isTrue);
+    await tap(tester, '安装扩展');
+    expect(workspace.removed, isFalse);
+    expect(workspace.enabled, isFalse);
+    expect(find.text('已安装'), findsOneWidget);
   });
 
   testWidgets('损坏扩展只展示稳定标识和卸载，不显示授权或偏好', (tester) async {
     workspace.corrupted = true;
     await open(tester);
-    await tap(tester, '更多', tooltip: true);
-    await tap(tester, '扩展图源');
+    await tap(tester, '浏览');
+    await tap(tester, '扩展');
     expect(find.text('sample.catalog'), findsOneWidget);
+    await tap(tester, 'sample.catalog');
     expect(find.text('扩展损坏，请卸载后重装'), findsOneWidget);
     expect(find.text('启用扩展'), findsNothing);
     expect(find.byTooltip('图源偏好'), findsNothing);
-    await tap(tester, '扩展操作', tooltip: true);
     await tap(tester, '卸载扩展');
     await tap(tester, '卸载');
     expect(workspace.removed, isTrue);
   });
 
-  testWidgets('管理页可进扩展，敏感偏好遮罩并与非敏感选项一起保存', (tester) async {
+  testWidgets('浏览页可进扩展，敏感偏好遮罩并与非敏感选项一起保存', (tester) async {
     await open(tester, narrow: true);
-    await tap(tester, '管理');
-    await tap(tester, '扩展图源');
+    await tap(tester, '浏览');
+    await tap(tester, '扩展');
+    await tap(tester, '合成扩展');
     await tap(tester, '图源偏好', tooltip: true);
     final input = find.byWidgetPredicate((w) => w is TextField && w.obscureText);
     expect(input, findsOneWidget);
@@ -422,8 +567,8 @@ void main() {
 
   testWidgets('全局搜源即时分组，单源重试不丢其他结果，支持入架和详情', (tester) async {
     await open(tester);
-    await tap(tester, '更多', tooltip: true);
-    await tap(tester, '全局搜源');
+    await tap(tester, '浏览');
+    await tap(tester, '全局搜源', tooltip: true);
     expect(find.byType(MangaGlobalSearchPage), findsOneWidget);
     expect(workspace.scopes, isEmpty);
     await tester.enterText(find.byType(TextField), 'ｘｔ');
@@ -457,8 +602,8 @@ void main() {
 
   testWidgets('取消搜索后保留已到达结果，迟到的图源失败不覆盖页面', (tester) async {
     await open(tester, narrow: true);
-    await tap(tester, '管理');
-    await tap(tester, '全局搜源');
+    await tap(tester, '浏览');
+    await tap(tester, '全局搜源', tooltip: true);
     await tester.tap(find.byTooltip('搜索'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 180));
@@ -472,8 +617,8 @@ void main() {
 
   testWidgets('分级收紧须确认，离开前台更新页时取消在途请求', (tester) async {
     await open(tester, narrow: true);
-    await tap(tester, '更多', tooltip: true);
-    await tap(tester, '更新与日历');
+    await tap(tester, '浏览');
+    await tap(tester, '图源筛选', tooltip: true);
     await tap(tester, '青少年');
     await tap(tester, '全年龄');
     await tap(tester, '取消');
@@ -482,16 +627,20 @@ void main() {
     await tap(tester, '全年龄');
     await tap(tester, '确认调整');
     expect(workspace.settings.maxContentRating, ContentRating.everyone);
-    await tap(tester, '更新全部');
-    await tap(tester, '返回', tooltip: true);
+    await tap(tester, '关闭', tooltip: true);
+    await tap(tester, '更新');
+    await tap(tester, '检查更新', tooltip: true);
+    await tap(tester, '浏览');
     expect(workspace.updateCancelled, isTrue);
   });
 
-  testWidgets('详情迁源对比和低置信警示，取消后未写入，确认后可撤销', (tester) async {
+  testWidgets('按图源选书迁移对比和低置信警示，取消后未写入，确认后可撤销', (tester) async {
     await open(tester, narrow: true);
+    await tap(tester, '浏览');
+    await tap(tester, '迁移');
+    await tap(tester, '本地');
+    expect(workspace.queriedSource, MihonSourceId.local);
     await tap(tester, '星图');
-    await tap(tester, '漫画操作', tooltip: true);
-    await tap(tester, '迁源');
     expect(find.byType(MangaMigrationPage), findsOneWidget);
     await tap(tester, '按书名搜索');
     await tap(tester, '异名书');
@@ -505,26 +654,120 @@ void main() {
     await tap(tester, '迁移到此书');
     await tap(tester, '确认迁源');
     expect(workspace.options?.keepOriginal, isFalse);
-    await tap(tester, '撤销迁源');
+    await tap(tester, '完成');
+    expect(find.text('最近迁移'), findsOneWidget);
+    await tap(tester, '撤销');
+    await tap(tester, '取消');
+    expect(workspace.rolledBack, isNull);
+    await tap(tester, '撤销');
+    await tap(tester, '确认撤销');
+    expect(find.text('最近迁移'), findsNothing);
     expect(workspace.rolledBack, 42);
   });
 
-  testWidgets('管理页进入日历，修改排除分类和更新偏好，显示进度、取消和分类汇总', (tester) async {
+  testWidgets('更新页进入日历，修改排除分类和更新偏好，显示进度、取消和分类汇总', (tester) async {
     await open(tester);
-    await tap(tester, '管理');
-    await tap(tester, '更新与日历');
+    await tap(tester, '更新');
     expect(find.byType(MangaUpdatesPage), findsOneWidget);
+    await tap(tester, '预计日历', tooltip: true);
+    expect(find.byType(MangaUpcomingPage), findsOneWidget);
     expect(find.text('今天'), findsOneWidget);
     expect(find.text('明天'), findsOneWidget);
+    expect(find.text('连载 0'), findsOneWidget);
+    await tap(tester, '明天');
+    expect(find.text('连载 1'), findsNWidgets(2));
+    await tap(tester, '返回', tooltip: true);
+    await tap(tester, '更新范围', tooltip: true);
     await tap(tester, '科幻');
     await tap(tester, '跳过未读');
     expect(workspace.settings.excludedCategoryIds, {2});
     expect(workspace.settings.skipUnread, isTrue);
-    await tap(tester, '更新全部');
+    await tap(tester, '关闭', tooltip: true);
+    await tap(tester, '检查更新', tooltip: true);
     expect(find.text('已处理 1 / 2 本'), findsOneWidget);
-    await tap(tester, '取消更新');
+    await tap(tester, '停止', tooltip: true);
     expect(find.textContaining('已取消'), findsOneWidget);
-    await tap(tester, '更新到期');
+    expect(find.text('更新到期'), findsNothing);
+    workspace.completeUpdate = true;
+    await tap(tester, '检查更新', tooltip: true);
     expect(find.text('更新 2 本，跳过 4 本，失败 1 本'), findsOneWidget);
+  });
+
+  testWidgets('更新按日合并同书相邻章节，展开后可再次收起', (tester) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    workspace.updates.addAll([
+      for (final id in [3, 2, 1])
+        MangaUpdateEntry(
+          mangaId: 7, title: '星图', chapterId: id, chapterName: '第 $id 话', local: true,
+          fetchedAt: id == 1 ? now - const Duration(days: 1).inMilliseconds : now,
+        ),
+    ]);
+    await open(tester, narrow: true);
+    await tap(tester, '更新');
+    expect(find.text('第 1 话'), findsOneWidget);
+    expect(find.text('第 2 话'), findsNothing);
+    await tap(tester, '另有 1 章');
+    expect(find.text('第 2 话'), findsOneWidget);
+    await tap(tester, '收起');
+    expect(find.text('第 2 话'), findsNothing);
+  });
+
+  testWidgets('显示停用图源后可进入扩展，置顶跨子栏保留且没有重复行', (tester) async {
+    await open(tester, narrow: true);
+    await tap(tester, '浏览');
+    expect(find.text('合成书库'), findsNothing);
+    await tap(tester, '图源筛选', tooltip: true);
+    await tap(tester, '显示停用项');
+    await tap(tester, '关闭', tooltip: true);
+    expect(find.text('扩展已停用'), findsOneWidget);
+    await tap(tester, '合成书库');
+    expect(find.text('合成扩展'), findsOneWidget);
+    await tap(tester, '图源');
+    await tester.tap(find.byTooltip('置顶').last);
+    await tester.pumpAndSettle();
+    expect(workspace.pinned, {_manifest(1).sources.single.instanceId});
+    expect(find.text('已置顶'), findsOneWidget);
+    expect(find.text('合成书库'), findsOneWidget);
+    expect(find.text('扩展图源'), findsNothing);
+    await tap(tester, '扩展');
+    await tap(tester, '图源');
+    expect(find.text('已置顶'), findsOneWidget);
+    expect(find.text('合成书库'), findsOneWidget);
+    await tap(tester, '取消置顶', tooltip: true);
+    expect(workspace.pinned, isEmpty);
+    expect(find.text('已置顶'), findsNothing);
+    expect(find.text('扩展图源'), findsOneWidget);
+  });
+
+  testWidgets('扩展详情启动前台验证，只重读一次并能清除当前图源的会话', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    workspace.enabled = true;
+    final id = _manifest(1).sources.single.instanceId;
+    workspace.challengeSource = id;
+    await open(tester);
+    await tap(tester, '浏览');
+    await tap(tester, '合成书库');
+    expect(find.text('进行验证'), findsOneWidget);
+    expect(workspace.challengeRequests, 1);
+    expect(bridge.opens, 0);
+    await tap(tester, '返回', tooltip: true);
+    expect(find.text('需要网页验证'), findsOneWidget);
+    await tap(tester, '扩展');
+    expect(find.text('需要网页验证'), findsOneWidget);
+    await tap(tester, '合成扩展');
+    await tap(tester, '进行验证');
+    expect(find.text('图源需要验证'), findsOneWidget);
+    expect(bridge.opens, 0);
+    await tap(tester, '进行验证');
+    expect(bridge.opens, 1);
+    expect(workspace.challengeRequests, 3);
+    expect(workspace.sessions, {id});
+    await tap(tester, '返回', tooltip: true);
+    await tap(tester, '合成扩展');
+    expect(find.text('已保存验证会话'), findsOneWidget);
+    await tap(tester, '清除验证会话');
+    await tap(tester, '清除');
+    expect(workspace.sessions, isEmpty);
+    expect(find.text('已保存验证会话'), findsNothing);
   });
 }

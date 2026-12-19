@@ -35,52 +35,74 @@ class _MangaStatsPageState extends State<MangaStatsPage> {
 
   @override
   Widget build(BuildContext context) => MangaToolPage(
-    title: '阅读统计热力图',
+    title: '阅读统计',
     future: _data ??= readMangaData(() => widget.service.workspace.readingHeatmap()),
     retry: () => setState(() {
       _data = null;
     }),
     content: (data) {
       final metrics = {
-        '累计阅读时长': _duration(data.totalDurationMs),
-        '阅读页数': '${data.totalPagesRead} 页',
-        '完成章节': '${data.totalChaptersCompleted} 章',
-        '活跃天数': '${data.activeDays} 天',
+        '阅读页数': '${data.totalPagesRead}',
+        '完成章节': '${data.totalChaptersCompleted}',
+        '活跃天数': '${data.activeDays}',
         '当前连续': '${data.currentStreak} 天',
-        '最长连续': '${data.longestStreak} 天',
       };
+      final theme = Theme.of(context).textTheme;
+      final secondary = TextStyle(fontSize: CampusFontSize.secondary, color: CampusPalette.of(context).onSurfaceVariant);
       return ListView(
         padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
         children: [
-          Text('近 ${data.days.length} 天（北京时间）', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: CampusGap.small),
-          LayoutBuilder(
-            builder: (context, box) {
-              final width = campusTextWidth(context, '累计阅读时长') + 2 * CampusGap.large;
-              final count = ((box.maxWidth + CampusGap.small) / (width + CampusGap.small)).floor().clamp(1, 3);
-              return Wrap(
-                spacing: CampusGap.small,
-                runSpacing: CampusGap.small,
-                children: [
-                  for (final metric in metrics.entries)
-                    SizedBox(
-                      width: (box.maxWidth - CampusGap.small * (count - 1)) / count,
-                      child: CampusSurface(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(metric.key, style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant)),
-                            Text(metric.value, style: Theme.of(context).textTheme.titleLarge),
-                          ],
-                        ),
-                      ),
-                    ),
-                ],
-              );
-            },
+          CampusSurface(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('累计阅读时长', style: secondary),
+                Text(_duration(data.totalDurationMs), style: theme.headlineMedium),
+                const SizedBox(height: CampusGap.large),
+                LayoutBuilder(
+                  builder: (context, box) {
+                    final label = campusTextWidth(context, '完成章节', style: secondary);
+                    final needed = metrics.values.fold(label, (width, value) =>
+                        math.max(width, campusTextWidth(context, value, style: theme.titleMedium)));
+                    final count = [4, 2, 1].firstWhere(
+                      (n) => n * needed + (n - 1) * CampusGap.small <= box.maxWidth || n == 1,
+                    );
+                    return Wrap(
+                      spacing: CampusGap.small,
+                      runSpacing: CampusGap.medium,
+                      children: [
+                        for (final metric in metrics.entries)
+                          SizedBox(
+                            width: (box.maxWidth - CampusGap.small * (count - 1)) / count,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(metric.key, style: secondary),
+                                Text(metric.value, style: theme.titleMedium),
+                              ],
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+              ],
+            ),
           ),
-          const SizedBox(height: CampusGap.medium),
-          if (data.days.isNotEmpty) CampusSurface(child: _Calendar(days: data.days)),
+          const SizedBox(height: CampusGap.section),
+          Text('近 ${data.days.length} 天（北京时间）', style: theme.titleMedium),
+          const SizedBox(height: CampusGap.small),
+          if (data.days.isNotEmpty)
+            CampusSurface(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _Calendar(days: data.days),
+                  const SizedBox(height: CampusGap.small),
+                  Text('最长连续 ${data.longestStreak} 天', style: secondary),
+                ],
+              ),
+            ),
         ],
       );
     },

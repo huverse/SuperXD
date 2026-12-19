@@ -20,7 +20,7 @@ import 'package:superxd/toolbox/lab/panache/panache_page.dart';
 import 'package:superxd/toolbox/lab/panache/panache_service.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
-import 'package:superxd/toolbox/manga/manga_share_sheet.dart';
+import 'package:superxd/toolbox/manga/manga_shared_list_page.dart';
 import 'package:superxd/toolbox/short_video/short_video_page.dart';
 import 'package:superxd/toolbox/short_video/short_video_service.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';

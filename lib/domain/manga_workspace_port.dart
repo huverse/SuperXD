@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
+import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
@@ -177,8 +178,21 @@ abstract interface class MangaM6WorkspacePort implements MangaM6RemotePort {
   Future<MangaWidgetSnapshot> readingWidgetSnapshot();
 }
 
+abstract interface class MangaShelfInsightPort {
+  Future<MangaModuleOverview> overview();
+  Future<List<MangaUpdateEntry>> recentUpdates({int days = 30, int offset = 0, int limit = 60});
+  Future<List<MangaSourceGroup>> librarySources();
+  Future<List<MangaMigrationRecord>> migrationHistory();
+  Future<void> setSourcePinned(String instanceId, bool pinned);
+  Future<void> touchSource(String instanceId);
+
+  /// 手动备份发布成功后记录，不改变私有备份排程。
+  Future<void> recordBackupExport();
+}
+
 abstract interface class MangaWorkspacePort
-    implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort, MangaM5WorkspacePort, MangaM6WorkspacePort {
+    implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort, MangaM5WorkspacePort, MangaM6WorkspacePort,
+        MangaShelfInsightPort {
   Future<MangaReaderPreferences> readerPreferences();
   Future<void> saveReaderPreferences(MangaReaderPreferences preferences);
   Future<MangaBookReaderSettings> bookReaderSettings(int mangaId);
@@ -214,6 +228,8 @@ abstract interface class MangaWorkspacePort
     MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
     String query = '',
     bool favorite = true,
+    bool downloadedOnly = false,
+    MihonSourceId? sourceId,
     int? categoryId,
     int offset = 0,
     int limit = 100,

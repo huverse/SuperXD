@@ -14,6 +14,7 @@ import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
+import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -197,7 +198,8 @@ class MangaSheet extends StatelessWidget {
             ],
           ),
         ),
-        Flexible(child: child),
+        // 弹层已有玻璃，开关只画实色轨道。
+        Flexible(child: CampusGlassScope(mode: CampusGlassMode.off, capped: false, child: child)),
       ],
     ),
   );
@@ -330,6 +332,7 @@ class MangaToolPage<T extends Object> extends StatelessWidget {
     required this.retry,
     required this.content,
     this.saving = false,
+    this.maxWidth = 720,
   });
 
   final String title;
@@ -337,6 +340,7 @@ class MangaToolPage<T extends Object> extends StatelessWidget {
   final VoidCallback retry;
   final Widget Function(T) content;
   final bool saving;
+  final double maxWidth;
 
   @override
   Widget build(BuildContext context) => PopScope(
@@ -355,7 +359,7 @@ class MangaToolPage<T extends Object> extends StatelessWidget {
           bottom: false,
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 780),
+              constraints: BoxConstraints(maxWidth: maxWidth),
               child: FutureBuilder<T>(
                 future: future,
                 builder: (context, snapshot) {
@@ -364,7 +368,9 @@ class MangaToolPage<T extends Object> extends StatelessWidget {
                   }
                   // 重读授权后，旧快照中的审批按钮不可继续使用。
                   final data = snapshot.connectionState == ConnectionState.done ? snapshot.data : null;
-                  return data == null ? const CampusLoading(label: '读取中') : content(data);
+                  if (data == null) return const CampusLoading(label: '读取中');
+                  // 滚动渐隐会建立离屏层，避免开关在其中再采样背景。
+                  return CampusGlassScope(mode: CampusGlassMode.off, capped: false, child: content(data));
                 },
               ),
             ),
