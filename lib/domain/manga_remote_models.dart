@@ -58,6 +58,21 @@ Uri parseMangaRemoteOrigin(String raw, {required bool allowPrivateNetwork, bool 
   return uri.replace(host: host, path: preserveDirectory && path.isNotEmpty ? uri.path : path);
 }
 
+/// 公开书单和加密同步均不适用自托管连接器的明文回环例外。
+Uri mangaHttpsOrigin(String raw, {bool allowPrivateNetwork = false}) {
+  const invalid = MangaException(MangaErrorCode.restricted, '请填写可用的 HTTPS 地址');
+  try {
+    final uri = parseMangaRemoteOrigin(raw, allowPrivateNetwork: allowPrivateNetwork);
+    if (uri.scheme != 'https' || raw.trim() != raw) throw invalid;
+    if (!allowPrivateNetwork && (uri.host == 'localhost' || uri.host == '127.0.0.1' || uri.host.endsWith('.lan'))) {
+      throw invalid;
+    }
+    return uri;
+  } on MangaRemoteException {
+    throw invalid;
+  }
+}
+
 // 队列错误可能隔日查看，保留冷却截止的完整日期与秒数。
 String mangaRetryMessage(DateTime until) =>
     '图源限流，请在${formatCampusDate(campusInstant(until))} ${formatCampusClock(until, seconds: true)} 后重试';
@@ -83,6 +98,10 @@ final class MangaRemoteException implements Exception {
   final int? statusCode;
   @override
   String toString() => message;
+}
+
+final class MangaException extends MangaRemoteException {
+  const MangaException(MangaErrorCode code, super.message) : super(code: code);
 }
 
 /// 只在系统安全存储和当前进程保留。书架绑定不含地址或凭据的 instanceId。

@@ -1,5 +1,8 @@
+import 'dart:convert';
+
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_gateway.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/schedule_edit.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/week.dart';
@@ -67,6 +70,143 @@ class VideoShare extends ShareCard {
   Map<String, Object?> toBody() => {'sourceUrl': sourceUrl, 'title': title, 'author': author, 'platform': platform, 'kind': kind};
 }
 
+final _privateParameter = RegExp(
+  r'token|key|auth|pass(?:word|wd)?|secret|signature|session|cookie|credential|^sig$',
+  caseSensitive: false,
+);
+
+/// 只有已确认的公开 HTTPS 页面可随书单发送。客户端不解析 DNS，不主动访问。
+bool isPublicMangaUrl(String raw) {
+  if (raw.length > 4096 || RegExp(r'[\s\\\x00-\x1f\x7f]|%(?![a-f\d]{2})', caseSensitive: false).hasMatch(raw)) {
+    return false;
+  }
+  try {
+    final uri = Uri.parse(raw);
+    if (uri.hasFragment ||
+        uri.userInfo.isNotEmpty ||
+        uri.queryParametersAll.keys.any(_privateParameter.hasMatch) ||
+        RegExp(
+          r'(?:token|key|auth|password|secret|credential)=',
+          caseSensitive: false,
+        ).hasMatch(Uri.decodeComponent(raw))) {
+      return false;
+    }
+    mangaHttpsOrigin(raw.split('?').first);
+    return true;
+  } on MangaRemoteException {
+    return false;
+  } on FormatException {
+    return false;
+  }
+}
+
+final class MangaReadingListItem {
+  const MangaReadingListItem({
+    required this.title,
+    this.author = '',
+    this.status = 0,
+    this.chapterCount = 0,
+    this.referenceUrl,
+  });
+
+  final String title;
+  final String author;
+  final int status;
+  final int chapterCount;
+  final String? referenceUrl;
+
+  Map<String, Object?> toJson() => {
+    'title': title,
+    'author': author,
+    'status': status,
+    'chapterCount': chapterCount,
+    if (referenceUrl?.isNotEmpty == true) 'referenceUrl': referenceUrl,
+  };
+}
+
+final class MangaReadingListShare extends ShareCard {
+  MangaReadingListShare({required this.listTitle, required List<MangaReadingListItem> items, required this.createdAt})
+    : items = List.unmodifiable(items) {
+    if (items.isEmpty || items.length > maxItems) throw const ShareCardException('书单需包含 1 到 20 本漫画');
+    void label(String text) {
+      if (!safeMangaRemoteText(text) || _privateLabel.hasMatch(text)) throw const ShareCardException('请检查书单标题和作者');
+    }
+
+    label(listTitle);
+    for (final item in this.items) {
+      label(item.title);
+      if (item.author.isNotEmpty) label(item.author);
+      if (item.chapterCount < 0 || item.referenceUrl?.isNotEmpty == true && !isPublicMangaUrl(item.referenceUrl!)) {
+        throw const ShareCardException('书单章节数或公开链接无效');
+      }
+    }
+    encodeShareCard(this);
+  }
+
+  static const typeName = 'manga_reading_list';
+  static const maxItems = 20;
+  static const maxBytes = 16 * 1024;
+  static final _privateLabel = RegExp(r'[\u2028\u2029]|(?:secret|key|auth)\s*[=:]', caseSensitive: false);
+
+  final String listTitle;
+  final List<MangaReadingListItem> items;
+  final DateTime createdAt;
+  @override
+  String get type => typeName;
+  @override
+  int get version => 1;
+  @override
+  Map<String, Object?> toBody() => {
+    'listTitle': listTitle,
+    'items': [for (final item in items) item.toJson()],
+    'createdAt': createdAt.toUtc().toIso8601String(),
+  };
+
+  String toPublicShareText() {
+    final text = StringBuffer(listTitle);
+    for (final (index, book) in items.indexed) {
+      text.write('\n${index + 1}. ${book.title}');
+      if (book.author.isNotEmpty) text.write(' · ${book.author}');
+      if (book.chapterCount > 0) text.write(' · ${book.chapterCount} 章');
+      if (book.referenceUrl?.isNotEmpty == true) text.write('\n${book.referenceUrl}');
+    }
+    final result = text.toString();
+    if (utf8.encode(result).length > maxBytes) throw const ShareCardException('书单超过 16 KiB');
+    return result;
+  }
+}
+
+void _checkReadingListBytes(Map<String, Object?> json) {
+  try {
+    if (utf8.encode(jsonEncode(json)).length <= MangaReadingListShare.maxBytes) return;
+  } on JsonUnsupportedObjectError {
+    throw const ShareCardException('书单格式不正确');
+  }
+  throw const ShareCardException('书单超过 16 KiB');
+}
+
+MangaReadingListShare _readingList(Map<String, Object?> json, Map<String, Object?> body) {
+  _checkReadingListBytes(json);
+  final date = DateTime.tryParse(_text(body['createdAt'], '分享时间', max: 48));
+  if (date == null || !date.isUtc) throw const ShareCardException('分享时间无效');
+  final items = <MangaReadingListItem>[];
+  for (final raw in _list(body['items'], '书目', max: MangaReadingListShare.maxItems)) {
+    final item = _map(raw, '书目');
+    items.add(
+      MangaReadingListItem(
+        title: _text(item['title'], '书名', max: 512),
+        author: _text(item['author'] ?? '', '作者', max: 512, allowEmpty: true),
+        status: _integer(item['status'] ?? 0, '状态', min: -0x8000000000000000, max: 0x7fffffffffffffff),
+        chapterCount: _integer(item['chapterCount'] ?? 0, '章节总数', min: 0, max: 0x7fffffffffffffff),
+        referenceUrl: item['referenceUrl'] == null
+            ? null
+            : _text(item['referenceUrl'], '参考链接', max: 4096, allowEmpty: true),
+      ),
+    );
+  }
+  return MangaReadingListShare(listTitle: _text(body['listTitle'], '书单名称', max: 512), items: items, createdAt: date);
+}
+
 // 本版本不认识的卡片：原样保留类型与版本，界面提示更新应用。
 // 已删掉的卡片类型（[人工决策-2026-11-16 17:05:21] 用户选定删掉私信里的「界面配置」卡片，取代上面 10-04 那条首批卡片里的界面配置）：
 // 收到旧版本发来的照样解开、显示「已不再支持」，不提示更新应用、也不能再发。
@@ -95,7 +235,9 @@ class UnknownShare extends ShareCard {
 
 Map<String, Object?> encodeShareCard(ShareCard card) {
   if (card is UnknownShare || card is RetiredShare) throw const ShareCardException('不能发送未知卡片');
-  return {'type': card.type, 'version': card.version, 'body': card.toBody()};
+  final json = {'type': card.type, 'version': card.version, 'body': card.toBody()};
+  if (card is MangaReadingListShare) _checkReadingListBytes(json);
+  return json;
 }
 
 ShareCard decodeShareCard(Object? json) {
@@ -104,6 +246,7 @@ ShareCard decodeShareCard(Object? json) {
   final version = _integer(map['version'], '卡片版本', min: 1, max: 1 << 30);
   final body = _map(map['body'], '卡片内容');
   return switch (type) {
+    MangaReadingListShare.typeName when version == 1 => _readingList(map, body),
     ScheduleShare.typeName when version == 1 => _schedule(body),
     final retired when retiredShareTypes.contains(retired) => RetiredShare(type: type, version: version),
     VideoShare.typeName when version == 1 => _video(body),
@@ -113,6 +256,7 @@ ShareCard decodeShareCard(Object? json) {
 
 // 消息列表里的一行预览。
 String shareCardSummary(ShareCard card) => switch (card) {
+  MangaReadingListShare(:final listTitle) => '[书单] $listTitle',
   ScheduleShare(:final term) => '[课表] ${term.label.isEmpty ? term.key : term.label}',
   RetiredShare() => '[已不再支持的卡片]',
   VideoShare(:final title) => '[视频] ${title.isEmpty ? '作品分享' : title}',

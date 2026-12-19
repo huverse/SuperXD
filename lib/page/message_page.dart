@@ -31,7 +31,7 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 // 消息页：私信。私信是功能性的：只有好友之间的分享卡片，没有文字聊天。
 // [人工决策-2026-10-19 17:55:48] 去掉还没接入的「通知」分段，消息页只放私信，等真有通知来源再加回（用户选定：一直空着的入口像功能坏了）。
 class MessagePage extends StatefulWidget {
-  const MessagePage({super.key, this.social, this.nearby, this.gateway, this.openVideo, this.openAccount, this.scan = scanInviteWithCamera});
+  const MessagePage({super.key, this.social, this.nearby, this.gateway, this.openVideo, this.openMangaList, this.openAccount, this.scan = scanInviteWithCamera});
   // 为空表示本次运行未接入私信（测试或未配置中转服务）。
   final SocialService? social;
   // 面对面私信（蓝牙，人工决策见 social/nearby_service.dart）：不用中转与应用账号，顶栏右侧一个入口，私信什么状态都在。
@@ -40,6 +40,7 @@ class MessagePage extends StatefulWidget {
   final void Function(BuildContext context)? openAccount;
   final CampusGateway? gateway;
   final VideoOpener? openVideo;
+  final MangaListOpener? openMangaList;
   final InviteScanner scan;
   @override
   State<MessagePage> createState() => _MessagePageState();
@@ -86,7 +87,7 @@ class _MessagePageState extends State<MessagePage> {
   Future<void> _open(String friendId) async {
     await Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(
       name: 'ConversationPage',
-      builder: (_) => ConversationPage(social: _social, friendId: friendId, gateway: widget.gateway, openVideo: widget.openVideo),
+      builder: (_) => ConversationPage(social: _social, friendId: friendId, gateway: widget.gateway, openVideo: widget.openVideo, openMangaList: widget.openMangaList),
     ));
     if (mounted) await _refresh();
   }
@@ -133,7 +134,15 @@ class _MessagePageState extends State<MessagePage> {
         label: '面对面',
         size: 44,
         icon: const CampusIcon(CampusIcons.nearby),
-        onPressed: () => Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(name: 'NearbyPage', builder: (_) => NearbyPage(nearby: nearby, gateway: widget.gateway, openVideo: widget.openVideo))),
+        onPressed: () => Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(
+          name: 'NearbyPage',
+          builder: (_) => NearbyPage(
+            nearby: nearby,
+            gateway: widget.gateway,
+            openVideo: widget.openVideo,
+            openMangaList: widget.openMangaList,
+          ),
+        )),
       )),
       Expanded(child: social == null
           ? const _CenteredText('当前版本未配置私信服务')

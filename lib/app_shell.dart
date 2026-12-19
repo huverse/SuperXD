@@ -19,6 +19,7 @@ import 'package:superxd/application/app_moments.dart';
 import 'package:superxd/application/campus_timetable.dart';
 import 'package:superxd/device/display_orientation_device.dart';
 import 'package:superxd/device/manga_signed_verifier.dart';
+import 'package:superxd/device/manga_widget_publisher.dart';
 import 'package:superxd/device/ohos_drop.dart';
 import 'package:superxd/device/picture_export.dart';
 import 'package:superxd/device/relay_cinema_feed.dart';
@@ -124,7 +125,17 @@ class SuperXdApp extends StatefulWidget {
 
 class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   late final _playground = widget.services.playground ?? PlaygroundStore.inSupportDirectory();
+  final _mangaWidget = campusIsOhos ? const MangaWidgetPublisher() : null;
   late final ToolboxRuntime _toolbox = widget.services.toolbox ?? ToolboxRuntime(
+    network: widget.services.network,
+    mangaWidget: _mangaWidget,
+    shareCard: switch ((widget.services.social, widget.services.nearby)) {
+      (final social?, _) => (context, card) => showShareSheet(context, social: social, card: card),
+      (null, final nearby?) => (context, card) => Navigator.of(context, rootNavigator: true).push<void>(
+        CampusPageRoute<void>(name: 'NearbyPage', builder: (_) => NearbyPage(nearby: nearby, card: card)),
+      ),
+      (null, null) => null,
+    },
     shareVideo: switch (widget.services.social) {
       final social? => (context, video) => showShareSheet(context, social: social, card: video),
       null => null,
@@ -151,6 +162,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
       base,
       cacheDirectory: cacheDirectory,
       network: widget.services.network,
+      onWidgetChanged: _mangaWidget?.publish,
       appBuild: int.tryParse((await PackageInfo.fromPlatform()).buildNumber) ?? 0,
       envelopeVerifier: const DeviceMangaSignedVerifier(),
       isForeground: () => WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed,

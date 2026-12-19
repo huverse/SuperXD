@@ -55,6 +55,7 @@ final class MangaBackgroundRunner implements BackgroundTaskRunner {
       final networkDue =
           network.allows(NetworkService.mangaAuto) &&
           (network.allows(NetworkService.mangaRemote) && prefs.updateDue(now) ||
+              network.allows(NetworkService.mangaSync) && prefs.syncDue(now) ||
               network.allows(NetworkService.mangaTracker) && prefs.trackDue(now));
       if ((!networkDue && !prefs.backupDue(now)) || !canStart()) return;
       final owner = await ownership.openResource(

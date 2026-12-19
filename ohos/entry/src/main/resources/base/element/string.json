@@ -51,6 +51,14 @@
     {
       "name": "widget_toolbox_desc",
       "value": "在桌面一键直达常用校园工具"
+    },
+    {
+      "name": "widget_manga_name",
+      "value": "漫画续读"
+    },
+    {
+      "name": "widget_manga_desc",
+      "value": "免教务登录，在桌面查看最近阅读进度并一键继续"
     }
   ]
 }

@@ -1,3 +1,6 @@
+import 'package:flutter/widgets.dart';
+import 'package:go_router/go_router.dart';
+
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -17,6 +20,7 @@ import 'package:superxd/toolbox/lab/panache/panache_page.dart';
 import 'package:superxd/toolbox/lab/panache/panache_service.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_share_sheet.dart';
 import 'package:superxd/toolbox/short_video/short_video_page.dart';
 import 'package:superxd/toolbox/short_video/short_video_service.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
@@ -87,10 +91,17 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
     name: '漫画',
     icon: CampusIcons.manga,
     flag: mangaFlag,
-    builder: (context) => MangaPage(runtime: runtime),
+    // 进入页面后再读自身路由。pageBuilder 的 context 仍属于上一级。
+    builder: (_) => Builder(
+      builder: (context) => MangaPage(
+        runtime: runtime,
+        resumeReading: GoRouter.maybeOf(context) != null && GoRouterState.of(context).extra == 'nav.manga',
+      ),
+    ),
+    openShared: (card) => card is MangaReadingListShare ? MangaSharedListPage(runtime: runtime, card: card) : null,
     openService: (context) => MangaService.open(context, runtime.openMangaWorkspace),
     // 长文案：清除前列明凭据、文件和记录的范围。
-    clearedData: '漫画文件副本、封面、远端图源与凭据、扩展和仓库、图源偏好与密钥、离线下载、缓存、书架、分类、笔记、阅读与追踪记录、追踪授权与自动备份、待审项目和设置',
+    clearedData: '漫画文件副本、封面、远端图源与凭据、扩展和仓库、图源偏好与密钥、离线下载、缓存、书架、分类、笔记、阅读与追踪记录、追踪授权与自动备份、WebDAV 凭据与加密密钥、续读卡片内容、待审项目和设置（请先保管恢复码）',
   ),
   // 生活（11-22 两层灰度、11-27 删掉开关，人工决策见 domain/feature_flags.dart）：校园生活服务的子模块列表，页面由框架列出（规则见 toolbox_module.dart）；
   // 一个看得见的子模块都没有时不出现。子模块在 lib/toolbox/life 下，各自登记在这里的 children。

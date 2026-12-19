@@ -11,7 +11,6 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_search_field.dart';
-import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
@@ -78,7 +77,15 @@ class _TrackersState extends State<MangaTrackersPage> {
   }
 
   Future<String?> _authorize(MangaTrackerProvider provider) async {
-    final host = provider == MangaTrackerProvider.bangumi ? 'bgm.tv 和 api.bgm.tv' : 'mangabaka.dev 和 api.mangabaka.dev';
+    final host = switch (provider) {
+      MangaTrackerProvider.bangumi => 'bgm.tv 和 api.bgm.tv',
+      MangaTrackerProvider.mangaBaka => 'mangabaka.dev 和 api.mangabaka.dev',
+      MangaTrackerProvider.aniList => 'anilist.co 和 graphql.anilist.co',
+      MangaTrackerProvider.myAnimeList => 'myanimelist.net 和 api.myanimelist.net',
+      MangaTrackerProvider.shikimori => 'shikimori.one',
+      MangaTrackerProvider.mangaUpdates => 'api.mangaupdates.com',
+      _ => throw StateError('此服务不支持直接授权'),
+    };
     final agree = await showCampusConfirm(
       context,
       title: '连接 ${provider.displayName}？',
@@ -89,23 +96,12 @@ class _TrackersState extends State<MangaTrackersPage> {
       action: '同意并继续',
     );
     if (!agree || !mounted) return null;
-    final owner = Object();
-    final display = widget.runtime.displayOrientation;
-    // 进场首帧前停用恢复快照，敏感表单退场完成后才解除。
-    try {
-      await display?.setPrivacyCaptureSuppressed(owner, true);
-      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return null;
-      final route = CampusPageRoute<bool>(
-        builder: (_) => CampusPrivacyGuard(
-          child: _Authorization(service: widget.service, provider: provider),
-        ),
-      );
-      final connected = await Navigator.push(context, route);
-      await route.completed;
-      return connected == true ? '追踪账号已连接' : null;
-    } finally {
-      await display?.setPrivacyCaptureSuppressed(owner, false);
-    }
+    final connected = await pushMangaPrivate<bool>(
+      context,
+      widget.runtime.displayOrientation,
+      _Authorization(service: widget.service, provider: provider),
+    );
+    return connected == true ? '追踪账号已连接' : null;
   }
 
   Future<void> _remove(BuildContext anchor, MangaTrackerProvider provider) async {
@@ -204,6 +200,8 @@ class _TrackersState extends State<MangaTrackersPage> {
                 ),
             ],
           ),
+          if (provider.preservedOnly) Text(provider.unavailableReason, style: TextStyle(color: color)),
+          if (provider.supportsEnhancedRemoteSync) Text('复用自托管连接，在书目详情手动回写进度。', style: TextStyle(color: color)),
           if (account != null)
             Text(
               '${account.displayName}（${account.needsReauth
@@ -269,29 +267,48 @@ class _TrackersState extends State<MangaTrackersPage> {
       _data = null;
     }),
     saving: _busy != null,
-    content: (records) => ListView(
+    content: (records) => SingleChildScrollView(
       key: const PageStorageKey('manga-tracker-list'),
       padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
-      children: [
-        if (widget.book case final book?)
-          Padding(
-            padding: const EdgeInsets.only(bottom: CampusGap.medium),
-            child: Text(book.title),
-          ),
-        for (final provider in MangaTrackerProvider.values)
-          if (provider.supportsAuth || records.entries.any((entry) => entry.provider == provider)) _card(provider, records),
-        if (widget.book == null)
-          CampusSurface(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('仅保留迁移记录', style: Theme.of(context).textTheme.titleMedium),
-                const SizedBox(height: CampusGap.small),
-                Text(MangaTrackerProvider.values.where((p) => !p.supportsAuth).map((p) => p.displayName).join('、')),
-              ],
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (widget.book case final book?)
+            Padding(
+              padding: const EdgeInsets.only(bottom: CampusGap.medium),
+              child: Text(book.title),
             ),
-          ),
-      ],
+          if (widget.book != null) ...[
+            for (final provider in MangaTrackerProvider.values)
+              if (provider.supportsAuth || records.entries.any((entry) => entry.provider == provider))
+                _card(provider, records),
+          ] else
+            for (final group in [
+              (
+                '直连追踪服务',
+                [
+                  MangaTrackerProvider.bangumi,
+                  MangaTrackerProvider.mangaBaka,
+                  ...MangaTrackerProvider.values.where(
+                    (p) => p.supportsAuth && p != MangaTrackerProvider.bangumi && p != MangaTrackerProvider.mangaBaka,
+                  ),
+                ],
+              ),
+              ('自托管增强同步', MangaTrackerProvider.values.where((p) => p.supportsEnhancedRemoteSync)),
+              ('迁移记录保留', MangaTrackerProvider.values.where((p) => p.preservedOnly)),
+            ])
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: CampusGap.small),
+                    child: Text('${group.$1}（${group.$2.length} 家）', style: Theme.of(context).textTheme.titleMedium),
+                  ),
+                  for (final provider in group.$2) _card(provider, records),
+                ],
+              ),
+        ],
+      ),
     ),
   );
 }
@@ -415,24 +432,26 @@ class _AuthorizationState extends State<_Authorization> {
                   ],
                 ),
               ),
-              const SizedBox(height: CampusGap.medium),
-              CampusSurface(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text('OAuth 2.0', style: Theme.of(context).textTheme.titleMedium),
-                    const Text('未内置客户端 ID 时请填写自有 ID。'),
-                    _field('客户端 ID', _id, sensitive: false),
-                    _button(_Step.start, _callback == null ? '浏览器授权' : '重新授权', CampusIcons.open),
-                    if (_callback != null) ...[
-                      const SizedBox(height: CampusGap.medium),
-                      Text('请在 10 分钟内粘贴以 $_callback 开头的完整回调地址。'),
-                      _field('回调地址', _redirect),
-                      _button(_Step.complete, '完成授权', CampusIcons.check),
+              if (widget.provider.supportsOAuthPkce) ...[
+                const SizedBox(height: CampusGap.medium),
+                CampusSurface(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text('OAuth 2.0', style: Theme.of(context).textTheme.titleMedium),
+                      const Text('未内置客户端 ID 时请填写自有 ID。'),
+                      _field('客户端 ID', _id, sensitive: false),
+                      _button(_Step.start, _callback == null ? '浏览器授权' : '重新授权', CampusIcons.open),
+                      if (_callback != null) ...[
+                        const SizedBox(height: CampusGap.medium),
+                        Text('请在 10 分钟内粘贴以 $_callback 开头的完整回调地址。'),
+                        _field('回调地址', _redirect),
+                        _button(_Step.complete, '完成授权', CampusIcons.check),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
-              ),
+              ],
             ],
           ),
         ),
@@ -553,7 +572,8 @@ class _EditState extends State<_Edit> {
       showCampusToast(context, '请填写有效章节号');
       return;
     }
-    if (score == null || !score.isFinite || score < 0 || score > _provider.maxScore || score % _provider.scoreStep != 0) {
+    if (_provider != MangaTrackerProvider.mangaUpdates &&
+        (score == null || !score.isFinite || score < 0 || score > _provider.maxScore || score % _provider.scoreStep != 0)) {
       showCampusToast(context, '请检查评分范围与精度');
       return;
     }
@@ -571,7 +591,7 @@ class _EditState extends State<_Edit> {
       MangaTrackerUpdateDraft(
         status: _status,
         lastChapterRead: chapter,
-        score: score,
+        score: _provider == MangaTrackerProvider.mangaUpdates ? null : score,
         private: _private,
         startedAt: _provider.supportsDates ? start : null,
         finishedAt: _provider.supportsDates ? finish : null,
@@ -607,13 +627,15 @@ class _EditState extends State<_Edit> {
             ),
           ),
           _input('已读章节', _chapter, (v) => _chapter = v),
-          if (!_provider.supportsDecimalChapter) const Text('推送时只发送章节号的整数部分。'),
-          _input('评分（0–${_provider.maxScore}）', _score, (v) => _score = v),
+          if (!_provider.supportsDecimalChapter || _provider == MangaTrackerProvider.aniList) const Text('推送时只发送章节号的整数部分。'),
+          if (_provider != MangaTrackerProvider.mangaUpdates)
+            _input('评分（0–${_provider.maxScore}）', _score, (v) => _score = v),
           if (_provider.supportsDates) ...[
             _input('开始日期（YYYY-MM-DD）', _start, (v) => _start = v, date: true),
             _input('完成日期（YYYY-MM-DD）', _finish, (v) => _finish = v, date: true),
             const Text('日期留空则保持不变。'),
           ],
+          if (_provider == MangaTrackerProvider.mangaUpdates) const Text('勾选私密前，请先在 MangaUpdates 中将目标列表设为非公开。'),
           if (_provider.supportsPrivate)
             CampusSwitchTile(
               contentPadding: EdgeInsets.zero,

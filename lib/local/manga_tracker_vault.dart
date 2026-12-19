@@ -90,8 +90,9 @@ final class MangaTrackerTokenRecord {
         throw _invalid;
       }
       if (record.authMode == MangaTrackerAuthMode.oauth2) {
-        final slug = provider == MangaTrackerProvider.bangumi ? 'bangumi' : 'mangabaka';
-        if (record.clientId == null ||
+        final slug = provider.name.toLowerCase();
+        if (!provider.supportsOAuthPkce ||
+            record.clientId == null ||
             record.clientId!.isEmpty ||
             record.clientId!.length > 512 ||
             RegExp(r'[\x00-\x20\x7f]').hasMatch(record.clientId!) ||

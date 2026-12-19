@@ -10,6 +10,19 @@ const KEY_SNAPSHOT = 'snapshot_json';
 const KEY_THEME = 'theme_json';
 const KEY_TOOLBOX_IDS = 'toolbox_form_ids';
 const KEY_FORM_IDS = 'form_ids';
+const KEY_MANGA_FORM_IDS = 'manga_form_ids';
+const KEY_MANGA_SNAPSHOT = 'manga_snapshot';
+const FORM_KEYS: Array<string> = [KEY_FORM_IDS, KEY_TOOLBOX_IDS, KEY_MANGA_FORM_IDS];
+
+function formKey(name: string): string {
+  if (name === 'manga_card') return KEY_MANGA_FORM_IDS;
+  return name === 'toolbox_card' ? KEY_TOOLBOX_IDS : KEY_FORM_IDS;
+}
+
+function readIds(store: preferences.Preferences, key: string): Array<string> {
+  const raw = store.getSync(key, '') as string;
+  return raw.split(',').filter((id: string) => id.length > 0);
+}
 
 export interface WidgetCourseItem {
   start: number;
@@ -54,11 +67,19 @@ interface WidgetColors {
   accentHex: string;
 }
 
-export interface ToolboxBindData extends WidgetColors {
+export interface WidgetBindData extends WidgetColors {
   dimension: number;
 }
 
-export interface CourseCardBindData extends ToolboxBindData {
+export interface MangaCardBindData extends WidgetBindData {
+  hasReading: boolean;
+  title: string;
+  chapterName: string;
+  pageLabel: string;
+  emptyHint: string;
+}
+
+export interface CourseCardBindData extends WidgetBindData {
   dayOffset: number;
   header: string;
   emptyHint: string;
@@ -141,17 +162,26 @@ export class CourseWidgetStore {
   // 账号切换时即使持久化失败，也不能在下次刷新时重新读出旧账号的课。
   private static snapshotInvalid: boolean = false;
 
-  static saveSnapshot(context: common.Context, json: string): void {
-    CourseWidgetStore.snapshotInvalid = true;
+  private static mangaInvalid: boolean = false;
+
+  static saveSnapshot(context: common.Context, json: string, manga: boolean = false): void {
+    const key = manga ? KEY_MANGA_SNAPSHOT : KEY_SNAPSHOT;
+    if (manga) CourseWidgetStore.mangaInvalid = true;
+    else CourseWidgetStore.snapshotInvalid = true;
     const store = openPrefs(context);
     if (!store) throw new Error('widget preferences unavailable');
     try {
-      store.putSync(KEY_SNAPSHOT, json);
+      if (manga && (JSON.parse(json) as MangaCardBindData)?.hasReading !== true) {
+        store.deleteSync(key);
+      } else {
+        store.putSync(key, json);
+      }
       store.flushSync();
-      CourseWidgetStore.snapshotInvalid = false;
+      if (manga) CourseWidgetStore.mangaInvalid = false;
+      else CourseWidgetStore.snapshotInvalid = false;
     } catch (error) {
       // 写入失败时优先移除旧快照。删除失败仍由调用方发布空状态并报告失败。
-      store.deleteSync(KEY_SNAPSHOT);
+      store.deleteSync(key);
       store.flushSync();
       throw error as Error;
     }
@@ -164,20 +194,24 @@ export class CourseWidgetStore {
     store.flushSync();
   }
 
-  static addFormId(context: common.Context, formId: string, toolbox: boolean = false): void {
+  static addFormId(context: common.Context, formId: string, name: string = 'course_card'): void {
     try {
-      const ids = CourseWidgetStore.getFormIds(context, toolbox);
-      const others = CourseWidgetStore.getFormIds(context, !toolbox);
       const store = openPrefs(context);
       if (!store) throw new Error('widget preferences unavailable');
+      const target = formKey(name);
       // 系统复用已删除实例的编号时，先撤掉可能残存的旧类型登记。
-      if (others.includes(formId)) {
-        store.putSync(toolbox ? KEY_FORM_IDS : KEY_TOOLBOX_IDS, others.filter((id: string) => id !== formId).join(','));
-        store.deleteSync(`form_day_${formId}`);
+      for (const key of FORM_KEYS) {
+        if (key === target) continue;
+        const others = readIds(store, key);
+        if (others.includes(formId)) {
+          store.putSync(key, others.filter((id: string) => id !== formId).join(','));
+          store.deleteSync(`form_day_${formId}`);
+        }
       }
+      const ids = readIds(store, target);
       if (!ids.includes(formId)) {
         ids.push(formId);
-        store.putSync(toolbox ? KEY_TOOLBOX_IDS : KEY_FORM_IDS, ids.join(','));
+        store.putSync(target, ids.join(','));
       }
       store.flushSync();
     } catch (err) {
@@ -187,15 +221,17 @@ export class CourseWidgetStore {
 
   static removeFormId(context: common.Context, formId: string): boolean {
     try {
-      const toolbox = CourseWidgetStore.getFormIds(context, true).includes(formId);
-      const ids = CourseWidgetStore.getFormIds(context, toolbox);
-      const next = ids.filter((id: string) => id !== formId);
       const store = openPrefs(context);
       if (!store) throw new Error('widget preferences unavailable');
       // 先清尺寸，失败时保留登记，下一轮仍能重试。
       store.deleteSync(`form_dim_${formId}`);
       store.deleteSync(`form_day_${formId}`);
-      store.putSync(toolbox ? KEY_TOOLBOX_IDS : KEY_FORM_IDS, next.join(','));
+      for (const key of FORM_KEYS) {
+        const ids = readIds(store, key);
+        if (ids.includes(formId)) {
+          store.putSync(key, ids.filter((id: string) => id !== formId).join(','));
+        }
+      }
       store.flushSync();
       return true;
     } catch (err) {
@@ -204,12 +240,11 @@ export class CourseWidgetStore {
     }
   }
 
-  static getFormIds(context: common.Context, toolbox: boolean = false): Array<string> {
+  static getFormIds(context: common.Context, name: string = 'course_card'): Array<string> {
     const store = openPrefs(context);
     // 读取失败时不能用空列表覆盖其他卡片，也不能向调用方报告已全部更新。
     if (!store) throw new Error('widget preferences unavailable');
-    const raw = store.getSync(toolbox ? KEY_TOOLBOX_IDS : KEY_FORM_IDS, '') as string;
-    return raw.split(',').filter((id: string) => id.length > 0);
+    return readIds(store, formKey(name));
   }
 
   static saveFormDimension(context: common.Context, formId: string, dimension: number): void {
@@ -260,7 +295,7 @@ export class CourseWidgetStore {
     store.flushSync();
   }
 
-  static buildToolboxBindData(context: common.Context, dimension: number, paletteJson?: string): ToolboxBindData {
+  static buildWidgetData(context: common.Context, dimension: number, paletteJson?: string): WidgetBindData {
     let theme = paletteJson ?? '';
     if (paletteJson === undefined) {
       try {
@@ -277,6 +312,47 @@ export class CourseWidgetStore {
       subHex: colors.subHex,
       accentHex: colors.accentHex,
     };
+  }
+
+  static buildFormData(context: common.Context, name: string, formId: string, dimension: number,
+    snapshot?: string, theme?: string): WidgetBindData {
+    if (name === 'toolbox_card') return CourseWidgetStore.buildWidgetData(context, dimension, theme);
+    if (name === 'manga_card') return CourseWidgetStore.buildMangaBindData(context, dimension, snapshot, theme);
+    return CourseWidgetStore.buildBindData(context, dimension, snapshot, theme,
+      formId ? CourseWidgetStore.getDayOffset(context, formId) : 0);
+  }
+
+  static buildMangaBindData(context: common.Context, dimension: number, snapshot?: string,
+    theme?: string): MangaCardBindData {
+    const colors = CourseWidgetStore.buildWidgetData(context, dimension, theme);
+    const data: MangaCardBindData = {
+      dimension: dimension,
+      bgHex: colors.bgHex,
+      textHex: colors.textHex,
+      subHex: colors.subHex,
+      accentHex: colors.accentHex,
+      emptyHint: '打开 SuperXD 继续阅读',
+      hasReading: false,
+      title: '',
+      chapterName: '',
+      pageLabel: '',
+    };
+    try {
+      const raw = snapshot ?? (CourseWidgetStore.mangaInvalid ? ''
+        : openPrefs(context)?.getSync(KEY_MANGA_SNAPSHOT, '') as string);
+      if (!raw) return data;
+      const reading = JSON.parse(raw) as MangaCardBindData;
+      if (reading?.hasReading === true && typeof reading.title === 'string' &&
+        typeof reading.chapterName === 'string' && typeof reading.pageLabel === 'string') {
+        data.hasReading = true;
+        data.title = reading.title;
+        data.chapterName = reading.chapterName;
+        data.pageLabel = reading.pageLabel;
+      }
+    } catch (error) {
+      hilog.warn(0x0000, TAG, 'read manga failed code=%{public}d', nativeErrorCode(error));
+    }
+    return data;
   }
 
   static buildBindData(context: common.Context, dimension: number = 3, snapshot?: string, paletteJson?: string, dayOffset: number = 0): CourseCardBindData {

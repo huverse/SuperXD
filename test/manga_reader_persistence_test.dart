@@ -8,6 +8,7 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_widget.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_tachibk_codec.dart';
@@ -65,7 +66,7 @@ void main() {
     }
   }
 
-  test('v1 磁盘库原位升级到 v5，保留书架偏好、阅读记录和 viewer_flags', () async {
+  test('v1 磁盘库原位升级到 v6，保留书架偏好、阅读记录和 viewer_flags', () async {
     final chapter = await seed();
     await workspace.savePreferences(const MangaLibraryPreferences(view: MangaViewMode.list));
     await workspace.close();
@@ -85,7 +86,7 @@ void main() {
     await db.close();
 
     await db.open(mustExist: true);
-    expect(await db.raw.getVersion(), 5);
+    expect(await db.raw.getVersion(), 6);
     for (final table in _readerTables) {
       expect(await db.raw.query(table), isEmpty);
     }
@@ -271,6 +272,34 @@ void main() {
     completed: completed,
     incognito: incognito,
   );
+
+  test('只有普通阅读生效后发布桌面卡，重置历史清空，隐身与旧序号不发布', () async {
+    final chapter = await seed();
+    await workspace.close();
+    final published = <MangaWidgetSnapshot>[];
+    workspace = await openLocalMangaWorkspace(
+      base,
+      cacheDirectory: cache,
+      onWidgetChanged: (snapshot) async => published.add(snapshot),
+    );
+    addTearDown(workspace.close);
+    final session = await workspace.openChapter(chapter.id);
+    expect((await workspace.readingWidgetSnapshot()).hasReading, isFalse);
+    await workspace.commitReadingProgress(progress(session, incognito: true));
+    expect(published, isEmpty);
+    final commit = progress(session);
+    await workspace.commitReadingProgress(commit);
+    await workspace.commitReadingProgress(commit);
+    await workspace.commitReadingProgress(progress(session, sequence: 3, page: 2, incognito: true));
+    final latest = published.single;
+    expect(latest.hasReading, isTrue);
+    expect(latest.title, '星海');
+    expect(latest.pageLabel, '第 2 页');
+    expect(latest.mangaId, chapter.mangaId);
+    await workspace.resetHistory(mangaId: chapter.mangaId);
+    expect(published.last.hasReading, isFalse);
+    expect(published.last.title, isEmpty);
+  });
 
   test('无效的页码、修订、时长均不计入阅读进度', () async {
     final chapter = await seed();

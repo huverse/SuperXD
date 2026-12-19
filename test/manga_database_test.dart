@@ -91,6 +91,43 @@ void main() {
     addTearDown(() => root.delete(recursive: true));
   });
 
+  test('v5 升级和再次执行迁移都保留书架和唯一的同步状态', () async {
+    final db = MangaDatabase(path.join(root.path, 'v5.db'));
+    await db.open();
+    addTearDown(db.close);
+    await _seed(db, '原书', readAt: 12000);
+    await db.raw.execute('DROP TABLE manga_sync_state');
+    for (var attempt = 0; attempt < 2; attempt++) {
+      await db.raw.setVersion(5);
+      await db.close();
+      await db.open(mustExist: true);
+      expect(await db.raw.getVersion(), 6);
+      expect((await db.library()).single.title, '原书');
+      if (attempt == 0) {
+        await db.raw.insert('manga_sync_state', {
+          'id': 1,
+          'last_etag': '"sample"',
+        });
+      }
+      final state = (await db.raw.query('manga_sync_state')).single;
+      expect(state['auto_sync_enabled'], 0);
+      expect(state['last_etag'], '"sample"');
+      expect(state['remote_path'], '/superxd-manga/');
+      expect(state.containsKey('password'), isFalse);
+      await expectLater(
+        db.raw.insert('manga_sync_state', {'id': 2}),
+        throwsA(isA<DatabaseException>()),
+      );
+    }
+    final snapshot = await db.loadReadingWidgetSnapshot();
+    expect(snapshot.hasReading, isTrue);
+    expect(snapshot.title, '原书');
+    expect(snapshot.chapterName, '第3话');
+    expect(snapshot.pageLabel, '第 1 页');
+    await db.clearHistory();
+    expect((await db.loadReadingWidgetSnapshot()).hasReading, isFalse);
+  });
+
   test('v3 升级按批次回填书名、别名、作者、画师、标签与笔记，检索和内存结果相同', () async {
     final db = MangaDatabase(path.join(root.path, 'upgrade.db'));
     await db.open();
@@ -136,7 +173,7 @@ void main() {
     await db.raw.setVersion(3);
     await db.close();
     await db.open(mustExist: true);
-    expect(await db.raw.getVersion(), 5);
+    expect(await db.raw.getVersion(), 6);
     final books = await db.library();
     expect(books, hasLength(18));
     for (final query in [

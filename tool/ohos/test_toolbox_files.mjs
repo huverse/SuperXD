@@ -70,7 +70,7 @@ test('viewData 失败时只启动一次并返回文件错误', async () => {
   assert.equal(f.wants.length, 1);
 });
 
-test('漫画备份只放行缓存内、扩展名与 MIME 匹配的 .tachibk 导出', async () => {
+test('漫画备份只放行缓存内、扩展名与 MIME 匹配的 .tachibk 和 .sxdsidecar 导出', async () => {
   const Plugin = runInNewContext(script + '\nSuperXdToolboxFilesPlugin');
   const plugin = new Plugin();
   plugin.appContext = { cacheDir: '/cache' };
@@ -95,5 +95,11 @@ test('漫画备份只放行缓存内、扩展名与 MIME 匹配的 .tachibk 导�
   ]) {
     await assert.rejects(publish(invalid), error => error === 'FILE_OPERATION');
   }
-  assert.deepEqual(exports, [{ source, filename }]);
+  const sidecar = {source: '/cache/manga/backup.sxdsidecar', filename: 'SuperXD_漫画.sxdsidecar'};
+  const mimeType = 'application/x-sxdsidecar';
+  await publish({...sidecar, mimeType});
+  await assert.rejects(publish(sidecar), error => error === 'FILE_OPERATION');
+  await assert.rejects(publish({mimeType}), error => error === 'FILE_OPERATION');
+  await assert.rejects(publish({...sidecar, mimeType, source: '/files/backup.sxdsidecar'}), error => error === 'FILE_OPERATION');
+  assert.deepEqual(exports, [{ source, filename }, sidecar]);
 });

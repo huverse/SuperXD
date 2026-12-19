@@ -9,6 +9,8 @@ final class MangaMaintenancePreferences {
     this._backupIntervalHours = 24,
     this._backupKeepCount = 4,
     this.autoTrack = false,
+    this.autoSyncEnabled = false,
+    this.lastSyncedAt,
     this.wifiOnly = true,
     this.lastUpdateAt,
     this.lastBackupAt,
@@ -28,6 +30,9 @@ final class MangaMaintenancePreferences {
   final int _backupIntervalHours;
   final int _backupKeepCount;
   final bool autoTrack;
+  // 仅用于排程快照。执行前仍须核对同步表和安全存储的授权。
+  final bool autoSyncEnabled;
+  final DateTime? lastSyncedAt;
   final bool wifiOnly;
   final DateTime? lastUpdateAt;
   final DateTime? lastBackupAt;
@@ -39,7 +44,7 @@ final class MangaMaintenancePreferences {
   int get backupKeepCount => _backupKeepCount.clamp(1, 10);
 
   // 下载只处理本轮更新发现的新章，不能单独唤醒系统。
-  bool get enabled => autoUpdate || autoTrack || autoBackup;
+  bool get enabled => autoUpdate || autoTrack || autoBackup || autoSyncEnabled;
   Duration get _updateInterval => Duration(hours: updateIntervalHours);
   Duration get _backupInterval => Duration(hours: backupIntervalHours);
 
@@ -52,6 +57,7 @@ final class MangaMaintenancePreferences {
   bool updateDue(DateTime now) => autoUpdate && _delay(now, lastUpdateAt, _updateInterval) == Duration.zero;
   bool backupDue(DateTime now) => autoBackup && _delay(now, lastBackupAt, _backupInterval) == Duration.zero;
   bool trackDue(DateTime now) => autoTrack && _delay(now, lastTrackAt, trackInterval) == Duration.zero;
+  bool syncDue(DateTime now) => autoSyncEnabled && _delay(now, lastSyncedAt, trackInterval) == Duration.zero;
 
   BackgroundDemand? toBackgroundDemand({required DateTime now}) {
     BackgroundDemand demand(DateTime? last, Duration interval, {bool network = true}) => BackgroundDemand(
@@ -65,6 +71,7 @@ final class MangaMaintenancePreferences {
     final plan = BackgroundSchedulePlan.merge([
       if (autoUpdate) demand(lastUpdateAt, _updateInterval),
       if (autoTrack) demand(lastTrackAt, trackInterval),
+      if (autoSyncEnabled) demand(lastSyncedAt, trackInterval),
       if (autoBackup) demand(lastBackupAt, _backupInterval, network: false),
     ]);
     return plan == null
@@ -99,6 +106,8 @@ final class MangaMaintenancePreferences {
     backupIntervalHours: backupIntervalHours ?? this.backupIntervalHours,
     backupKeepCount: backupKeepCount ?? this.backupKeepCount,
     autoTrack: autoTrack ?? this.autoTrack,
+    autoSyncEnabled: autoSyncEnabled,
+    lastSyncedAt: lastSyncedAt,
     wifiOnly: wifiOnly ?? this.wifiOnly,
     lastUpdateAt: lastUpdateAt ?? this.lastUpdateAt,
     lastBackupAt: lastBackupAt ?? this.lastBackupAt,
@@ -114,6 +123,8 @@ final class MangaMaintenancePreferences {
     'backupIntervalHours': backupIntervalHours,
     'backupKeepCount': backupKeepCount,
     'autoTrack': autoTrack,
+    if (!includeSummary && autoSyncEnabled) 'autoSyncEnabled': true,
+    if (!includeSummary && lastSyncedAt != null) 'lastSyncedAt': lastSyncedAt!.toUtc().toIso8601String(),
     'wifiOnly': wifiOnly,
     if (lastUpdateAt != null) 'lastUpdateAt': lastUpdateAt!.toUtc().toIso8601String(),
     if (lastBackupAt != null) 'lastBackupAt': lastBackupAt!.toUtc().toIso8601String(),
@@ -139,6 +150,8 @@ final class MangaMaintenancePreferences {
       backupIntervalHours: json['backupIntervalHours'] as int? ?? 24,
       backupKeepCount: json['backupKeepCount'] as int? ?? 4,
       autoTrack: json['autoTrack'] as bool? ?? false,
+      autoSyncEnabled: json['autoSyncEnabled'] as bool? ?? false,
+      lastSyncedAt: timestamp(json['lastSyncedAt']),
       wifiOnly: json['wifiOnly'] as bool? ?? true,
       lastUpdateAt: timestamp(json['lastUpdateAt']),
       lastBackupAt: timestamp(json['lastBackupAt']),

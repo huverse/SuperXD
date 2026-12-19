@@ -138,6 +138,37 @@ final class MangaLibraryPreferences {
   final MangaFilter completed;
   final int randomSeed;
 
+  Map<String, Object> toJson() => {
+    'view_mode': view.name,
+    'sorting': sort.name,
+    'descending': descending ? 1 : 0,
+    'unread': unread.name,
+    'started': started.name,
+    'bookmarked': bookmarked.name,
+    'completed': completed.name,
+    'random_seed': randomSeed,
+  };
+
+  factory MangaLibraryPreferences.fromJson(Map<String, Object?> row) {
+    // 视图和排序偏好允许未来版本扩展，未知选项只回退对应字段。
+    const defaults = MangaLibraryPreferences();
+    T option<T extends Enum>(String key, List<T> values, T fallback) =>
+        values.where((value) => value.name == row[key]).firstOrNull ?? fallback;
+    return MangaLibraryPreferences(
+      view: option('view_mode', MangaViewMode.values, defaults.view),
+      sort: option('sorting', MangaSort.values, defaults.sort),
+      descending: row['descending'] == 1,
+      unread: option('unread', MangaFilter.values, defaults.unread),
+      started: option('started', MangaFilter.values, defaults.started),
+      bookmarked: option('bookmarked', MangaFilter.values, defaults.bookmarked),
+      completed: option('completed', MangaFilter.values, defaults.completed),
+      randomSeed: switch (row['random_seed']) {
+        final int value => value,
+        _ => defaults.randomSeed,
+      },
+    );
+  }
+
   MangaLibraryPreferences copyWith({
     MangaViewMode? view,
     MangaSort? sort,

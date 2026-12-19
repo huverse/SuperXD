@@ -8,7 +8,9 @@
 - manga_ports.dart 定义图源、页面资源、阅读解码、书架、追踪、备份、归档与脚本仲裁端口。MangaRequest 区分手动读图、预取和隐身。每步脚本交还槽位后才等待外部操作。
 - manga_backup.dart 定义冻结基线的备份模型、字段存在性、预检报告、BackupLimits 与独立加密侧车元数据。
 - manga_library_models.dart 定义书架摘要、漫画、分类、章节、历史与追踪记录，界面偏好和筛选条件，以及导入、导出、恢复与审查模型。remoteInstanceId 区分远端、移除源后的离线书与未绑定书目。
-- manga_workspace_port.dart 定义 MangaWorkspacePort 与工厂，供百宝箱按设备访问书架、阅读器与备份。远端图源与下载见 MangaRemoteWorkspacePort，扩展、搜索、迁源与更新见 MangaExtensionWorkspacePort，追踪、维护和阅读统计见 MangaM5WorkspacePort。
+- manga_sidecar_models.dart 定义侧车的增强字段、绑定校验摘要与安全维护偏好。只按稳定书章标识匹配，自动开关不参与交换。
+- manga_sync_models.dart 限定 WebDAV HTTPS 目录，分离凭据、配置摘要、一次性恢复码与冲突结果。manga_widget.dart 只传最近一次非隐身阅读所需字段。
+- manga_workspace_port.dart 定义 MangaWorkspacePort 与工厂，供百宝箱按设备访问书架、阅读器与备份。远端图源与下载见 MangaRemoteWorkspacePort，扩展、搜索、迁源与更新见 MangaExtensionWorkspacePort，追踪、维护和阅读统计见 MangaM5WorkspacePort。侧车、同步、书单与桌面卡见 MangaM6WorkspacePort。
 - manga_tracker_models.dart 以 Mihon 的 syncId 映射服务和状态码。账号摘要与授权请求不含令牌和 PKCE 校验串，追踪记录区分可同步与仅保留迁移记录。
 - manga_maintenance_models.dart 定义默认关闭的自动维护偏好、调度需求、私有备份摘要与按校园日历排列的阅读热力图。自动备份可以离线执行，新章下载不单独唤醒系统。
 - manga_remote_models.dart 定义自托管配置与无凭据摘要、目录和页引用、配置与 OPDS 链接存储端口、章节下载状态、离线记录与配额。parseMangaRemoteOrigin 限定 HTTPS 和本机回环例外。
@@ -80,6 +82,7 @@
   - UID 由学期、课程、日期、节次哈希而来，重复导入时更新同一事件；不含账号信息。单次最多 icalEventLimit（5000）个事件。
 - grades.dart：成绩 JSON 的编解码与边界校验（GradeDataException）、学年摘要，以及筛选与排序（GradeFilter、GradeSort、selectGrades）；不及格的口径 gradeFailing（[人工决策] 在函数上）。
 - share_card.dart：功能性私信的分享卡片协议。
+  - MangaReadingListShare 校验公开书单与纯文本，最多 20 本、16 KiB，限公开 HTTPS 引用。见 manga_share_card_test.dart。
   - 卡片有类型名与版本号：ScheduleShare（课表快照：学期、开学日、课程、作息）、VideoShare（作品原链接、标题、作者、平台、类型，不含直链与封面）；删掉的类型（retiredShareTypes，现在只有 11-16 删掉的界面配置 appearance，[人工决策] 在 RetiredShare 上）解成 RetiredShare、写已不再支持、不能再发；不认识的类型或更高版本解成 UnknownShare，界面提示更新应用。
   - decodeShareCard 是外部输入的边界：结构、长度、范围逐项校验，课表再走 validateSchedule，失败抛 ShareCardException。shareCardSummary 给列表预览。
   - 新增卡片类型：这里加子类与编解码，页面 share_card_view.dart 加渲染。

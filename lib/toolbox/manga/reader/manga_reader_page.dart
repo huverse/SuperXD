@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show DisplayFeatureType;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -68,7 +69,26 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
   late final _viewport = Listener(
     key: _viewportKey,
     onPointerDown: (_) => _reader.pauseAutoScroll(),
-    child: MangaReaderViewport(controller: _reader, onToggleOverlay: _reader.toggleOverlay, onPageActions: _pageActions),
+    child: Builder(
+      builder: (context) {
+        final features = MediaQuery.maybeDisplayFeaturesOf(context);
+        final hinge = features
+            ?.where(
+              (f) =>
+                  (f.type == DisplayFeatureType.hinge || f.type == DisplayFeatureType.fold) &&
+                  f.bounds.height > f.bounds.width &&
+                  f.bounds.left > 0 &&
+                  f.bounds.right < MediaQuery.sizeOf(context).width,
+            )
+            .firstOrNull;
+        return MangaReaderViewport(
+          controller: _reader,
+          onToggleOverlay: _reader.toggleOverlay,
+          onPageActions: _pageActions,
+          hinge: hinge?.bounds,
+        );
+      },
+    ),
   );
   late final _display = widget.runtime.displayOrientation;
   late final AppLifecycleListener _lifecycle;

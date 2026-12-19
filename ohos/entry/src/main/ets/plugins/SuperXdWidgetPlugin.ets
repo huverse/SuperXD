@@ -50,8 +50,10 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
     }
     switch (call.method) {
       case 'publish':
+      case 'publishManga':
       case 'theme': {
-        const publish = call.method === 'publish';
+        const publish = call.method !== 'theme';
+        const manga = call.method === 'publishManga';
         const value = call.argument(publish ? 'snapshot' : 'theme') as string | null;
         if (typeof value !== 'string' || !value) {
           result.error('WIDGET_ARGUMENT', '卡片数据不完整', null);
@@ -62,25 +64,26 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
           if (publish) {
             let saved = false;
             try {
-              CourseWidgetStore.saveSnapshot(ctx, value);
+              CourseWidgetStore.saveSnapshot(ctx, value, manga);
               saved = true;
             } finally {
-              // 使用本次数据，避免回读失败把有效课程变成空卡片。写失败则撤下旧内容。
-              await this.refreshAllForms(ctx, saved ? value : '');
+              // 使用本次数据，避免回读失败把有效内容变成空卡片。写失败则撤下旧内容。
+              await this.refreshAllForms(ctx, [manga ? 'manga_card' : 'course_card'], saved ? value : '');
             }
           } else {
             CourseWidgetStore.saveTheme(ctx, value);
-            await this.refreshAllForms(ctx, undefined, value);
+            await this.refreshAllForms(ctx, ['course_card', 'toolbox_card', 'manga_card'], undefined, value);
           }
           result.success(null);
         }).catch((error: Error) => {
           hilog.warn(0x0000, TAG, 'widget update failed code=%{public}d', nativeErrorCode(error));
-          result.error('WIDGET_UPDATE_FAILED', '未能更新全部课表卡片', null);
+          result.error('WIDGET_UPDATE_FAILED', '未能更新全部桌面卡片', null);
         });
         break;
       }
-      case 'openFormManager': {
-        this.openFormManager(result);
+      case 'openFormManager':
+      case 'openMangaFormManager': {
+        this.openFormManager(result, call.method === 'openMangaFormManager' ? 'manga_card' : 'course_card');
         break;
       }
       default:
@@ -89,30 +92,30 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
     }
   }
 
-  private async refreshAllForms(ctx: common.Context, snapshot?: string, theme?: string): Promise<void> {
-    const formIds = CourseWidgetStore.getFormIds(ctx);
-    const toolboxIds: Array<string> = theme === undefined ? [] : CourseWidgetStore.getFormIds(ctx, true);
+  private async refreshAllForms(ctx: common.Context, names: Array<string>, snapshot?: string, theme?: string): Promise<void> {
     let incomplete = false;
-    for (const id of formIds.concat(toolboxIds)) {
-      try {
-        const dim = CourseWidgetStore.getFormDimension(ctx, id);
-        const data = toolboxIds.includes(id) ? CourseWidgetStore.buildToolboxBindData(ctx, dim, theme)
-          : CourseWidgetStore.buildBindData(ctx, dim, snapshot, theme, CourseWidgetStore.getDayOffset(ctx, id));
-        await formProvider.updateForm(id, formBindingData.createFormBindingData(data));
-      } catch (error) {
-        const code = nativeErrorCode(error);
-        if (code === 16501001) {
-          if (!CourseWidgetStore.removeFormId(ctx, id)) incomplete = true;
-        } else {
-          incomplete = true;
-          hilog.warn(0x0000, TAG, 'updateForm failed code=%{public}d', code);
+    for (const name of names) {
+      const formIds = CourseWidgetStore.getFormIds(ctx, name);
+      for (const id of formIds) {
+        try {
+          const dim = CourseWidgetStore.getFormDimension(ctx, id);
+          const data = CourseWidgetStore.buildFormData(ctx, name, id, dim, snapshot, theme);
+          await formProvider.updateForm(id, formBindingData.createFormBindingData(data));
+        } catch (error) {
+          const code = nativeErrorCode(error);
+          if (code === 16501001) {
+            if (!CourseWidgetStore.removeFormId(ctx, id)) incomplete = true;
+          } else {
+            incomplete = true;
+            hilog.warn(0x0000, TAG, 'updateForm failed code=%{public}d', code);
+          }
         }
       }
     }
     if (incomplete) throw new Error('incomplete widget refresh');
   }
 
-  private openFormManager(result: MethodResult): void {
+  private openFormManager(result: MethodResult, name: string): void {
     if (deviceInfo.sdkApiVersion < 18) {
       result.success(false);
       return;
@@ -123,7 +126,7 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
         abilityName: 'SuperXdFormAbility',
         parameters: {
           'ohos.extra.param.key.form_dimension': 2,
-          'ohos.extra.param.key.form_name': 'course_card',
+          'ohos.extra.param.key.form_name': name,
           'ohos.extra.param.key.module_name': 'entry',
         },
       };

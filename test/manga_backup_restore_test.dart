@@ -12,6 +12,7 @@ import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_sidecar_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/local/manga_auto_backup.dart';
 import 'package:superxd/local/manga_backup_service.dart';
@@ -394,7 +395,7 @@ void main() {
       await fresh.discardBackup(preview);
       final migrated = await fresh.trackerEntries((await fresh.library()).single.id);
       expect(migrated.map((entry) => entry.provider.syncId), orderedEquals([for (var i = 1; i <= 12; i++) i]));
-      expect(migrated.where((entry) => entry.preservedOnly), hasLength(10));
+      expect(migrated.where((entry) => entry.preservedOnly).map((entry) => entry.provider.syncId), [3, 10, 12]);
       for (final track in migrated) {
         expect(track.libraryId, 9007199254740993 + track.provider.syncId);
         expect(track.mediaId, track.provider.syncId * 10);
@@ -642,6 +643,22 @@ void main() {
       expect((await db.raw.rawQuery('PRAGMA integrity_check')).single.values.single, 'ok');
       await expectClean();
     }
+
+    test('侧车写入失败时标准包也在影子事务内回滚', () async {
+      await db.raw.execute('''
+        CREATE TRIGGER reject_sidecar BEFORE INSERT ON manga_reading_daily
+        BEGIN SELECT RAISE(ABORT,'sidecar'); END''');
+      final service = MangaBackupService(db, base, cache);
+      final plan = await service.inspectBackup(await write(_original()));
+      const payload = MangaSidecarPayload(readingDaily: [MangaReadingDay(day: '2026-12-01', pagesRead: 5)]);
+      await expectLater(service.restoreBackup(plan, sidecar: payload), throwsA(isA<DatabaseException>()));
+      await expectOriginal();
+      await db.raw.execute('DROP TRIGGER reject_sidecar');
+      final retryPlan = await service.inspectBackup(await write(_original()));
+      await service.restoreBackup(retryPlan, sidecar: payload);
+      expect(await db.library(), isNotEmpty);
+      expect((await db.raw.query('manga_reading_daily')).single['pages_read'], 5);
+    });
 
     test('私有备份损坏、取消或清单写失败均保留全部旧包，成功后仅轮换清单内旧项', () async {
       await apply(MangaBackupService(db, base, cache), _original());

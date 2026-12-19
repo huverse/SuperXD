@@ -1,0 +1,290 @@
+part of 'package:superxd/local/manga_database.dart';
+
+const _m6Schema = [
+  '''CREATE TABLE IF NOT EXISTS manga_sync_state(
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    server_url TEXT NOT NULL DEFAULT '', remote_path TEXT NOT NULL DEFAULT '/superxd-manga/',
+    username TEXT NOT NULL DEFAULT '', allow_private_network INTEGER NOT NULL DEFAULT 0,
+    auto_sync_enabled INTEGER NOT NULL DEFAULT 0,
+    last_etag TEXT, last_synced_at INTEGER NOT NULL DEFAULT 0, last_snapshot_sha256 TEXT,
+    last_status TEXT NOT NULL DEFAULT 'idle', last_error TEXT NOT NULL DEFAULT ''
+  )''',
+];
+
+// 仅转义与分隔符冲突的冒号及转义符，保留普通 HTTPS 地址的可读性。
+String _component(String text) => text.replaceAll('%', '%25').replaceAllMapped(RegExp(r'^:|:(?=:)|:$'), (_) => '%3A');
+
+List<String> _keyParts(String key, int length) {
+  final parts = key.split('::');
+  if (parts.length != length) throw const FormatException('侧车标识无效');
+  return [for (final part in parts) part.replaceAll('%3A', ':').replaceAll('%25', '%')];
+}
+
+const _mergeDaily = '''
+  INSERT INTO manga_reading_daily(day,duration_ms,pages_read,chapters_completed,sessions) VALUES(?,?,?,?,?)
+  ON CONFLICT(day) DO UPDATE SET duration_ms=MAX(duration_ms,excluded.duration_ms),
+    pages_read=MAX(pages_read,excluded.pages_read),
+    chapters_completed=MAX(chapters_completed,excluded.chapters_completed),
+    sessions=MAX(sessions,excluded.sessions)''';
+
+const _syncTable = 'manga_sync_state';
+
+extension MangaM6Database on MangaDatabase {
+  // 安全存储和书库里的目标必须一致。两处只写成一处时不保留联网权限。
+  Future<({MangaWebDavSummary summary, String? digest})> syncState(
+    MangaWebDavConfig? config, {
+    String fingerprint = '',
+  }) async {
+    final row = (await raw.query(_syncTable, where: 'id=1')).firstOrNull;
+    if (config == null ||
+        row == null ||
+        row['server_url'] != config.serverUrl ||
+        row['remote_path'] != config.remotePath ||
+        row['username'] != config.username ||
+        config.allowPrivateNetwork != (row['allow_private_network'] == 1)) {
+      return (summary: MangaWebDavSummary(keyFingerprint: fingerprint), digest: null);
+    }
+    final ms = row['last_synced_at'] as int;
+    return (
+      summary: MangaWebDavSummary(
+        configured: true,
+        serverUrl: config.serverUrl,
+        serverOrigin: config.collectionUri.origin,
+        remotePath: config.remotePath,
+        username: config.username,
+        allowPrivateNetwork: config.allowPrivateNetwork,
+        autoSyncEnabled: config.autoSyncEnabled && row['auto_sync_enabled'] == 1,
+        keyFingerprint: fingerprint,
+        lastEtag: row['last_etag'] as String?,
+        lastSyncedAt: ms > 0 ? DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true) : null,
+        lastStatus: MangaSyncStatus.values.byName(row['last_status'] as String),
+        lastError: row['last_error'] as String,
+      ),
+      digest: row['last_snapshot_sha256'] as String?,
+    );
+  }
+
+  Future<void> saveSyncTarget(MangaWebDavConfig config) => raw.transaction((tx) async {
+    final consent = {
+      'allow_private_network': config.allowPrivateNetwork ? 1 : 0,
+      'auto_sync_enabled': config.autoSyncEnabled ? 1 : 0,
+    };
+    final updated = await tx.update(
+      _syncTable,
+      consent,
+      where: 'server_url=? AND remote_path=? AND username=?',
+      whereArgs: [config.serverUrl, config.remotePath, config.username],
+    );
+    if (updated == 0) {
+      await tx.insert(_syncTable, {
+        'id': 1,
+        'server_url': config.serverUrl,
+        'remote_path': config.remotePath,
+        'username': config.username,
+        ...consent,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    }
+  });
+
+  Future<void> removeSyncTarget() async {
+    await raw.delete(_syncTable);
+  }
+
+  Future<void> resetSyncKeyState() async {
+    await raw.update(_syncTable, {
+      'auto_sync_enabled': 0,
+      'last_etag': null,
+      'last_synced_at': 0,
+      'last_snapshot_sha256': null,
+      'last_status': MangaSyncStatus.idle.name,
+      'last_error': '',
+    }, where: 'id=1');
+  }
+
+  Future<void> recordSync(MangaSyncOutcome result, String? digest) async {
+    await raw.update(_syncTable, {
+      'last_status': result.status.name,
+      'last_error': result.message,
+      if (result.syncedAt case final now?) ...{
+        'last_etag': result.etag,
+        'last_synced_at': now.millisecondsSinceEpoch,
+        'last_snapshot_sha256': digest,
+      },
+    }, where: 'id=1');
+  }
+
+  Future<({int books, int chapters})> syncCounts() async {
+    final counts = (await raw.rawQuery('''
+      SELECT (SELECT COUNT(*) FROM manga) AS books,(SELECT COUNT(*) FROM chapter) AS chapters
+    ''')).single;
+    return (books: counts['books'] as int, chapters: counts['chapters'] as int);
+  }
+
+  Future<MangaWidgetSnapshot> loadReadingWidgetSnapshot() async {
+    final row = (await raw.rawQuery('''
+      SELECT m.id,substr(m.title,1,128) AS title,substr(c.name,1,128) AS name,c.last_page_read,s.recent_read_at
+      FROM manga_library_summary s JOIN chapter c ON c.id=s.recent_chapter_id
+      JOIN manga m ON m.id=s.manga_id
+      WHERE s.recent_read_at>0
+      ORDER BY s.recent_read_at DESC,s.recent_chapter_id DESC LIMIT 1''')).firstOrNull;
+    if (row == null) return const MangaWidgetSnapshot(hasReading: false);
+    String label(String field) {
+      final text = row[field] as String;
+      return safeMangaRemoteText(text) ? text : '';
+    }
+
+    final page = (row['last_page_read'] as int).clamp(0, 0x7fffffff) + 1;
+    return MangaWidgetSnapshot(
+      hasReading: true,
+      title: label('title'),
+      chapterName: label('name'),
+      pageLabel: '第 $page 页',
+      mangaId: row['id'] as int,
+      updatedAtMs: row['recent_read_at'] as int,
+    );
+  }
+
+  Future<MangaSidecarPayload> extractSidecarPayload() async {
+    final settings = <String, MangaBookReaderSettings>{};
+    final anchors = <String, MangaChapterAnchor>{};
+    var budget = 16 << 20;
+    Future<void> collect(String sql, {required bool anchor}) async {
+      var cursor = 0;
+      while (true) {
+        final rows = await raw.rawQuery(sql, [cursor]);
+        if (rows.isEmpty) return;
+        for (final row in rows) {
+          final book = _component(row['book'] as String);
+          final key = [row['source_id'], book, if (anchor) _component(row['chapter'] as String)].join('::');
+          budget -= utf8.encode(key).length + (anchor ? 64 + utf8.encode(row['revision'] as String).length : 48);
+          if (budget < 0) throw const MangaException(MangaErrorCode.budgetExceeded, '漫画侧车超过限额');
+          if (anchor) {
+            anchors[key] = MangaChapterAnchor(
+              pageIndex: row['page_index'] as int,
+              revision: row['revision'] as String,
+              sequence: row['sequence'] as int,
+              x: (row['x'] as num).toDouble(),
+              y: (row['y'] as num).toDouble(),
+              half: row['half'] == null ? null : PageHalf.values.byName(row['half'] as String),
+            );
+          } else {
+            settings[key] = MangaBookReaderSettings(
+              viewerFlags: row['flags'] as int,
+              doublePageShift: row['double_page_shift'] == 1,
+              autoScrollSeconds: row['auto_scroll_seconds'] as int?,
+            );
+          }
+        }
+        cursor = rows.last['cursor'] as int;
+      }
+    }
+
+    await collect('''
+      SELECT p.manga_id AS cursor,m.source_id,m.remote_url AS book,COALESCE(m.viewer_flags,m.viewer) AS flags,
+        p.double_page_shift,p.auto_scroll_seconds
+      FROM manga_book_reader_pref p JOIN manga m ON m.id=p.manga_id
+      WHERE p.manga_id>? ORDER BY p.manga_id LIMIT 64''', anchor: false);
+    await collect('''
+      SELECT a.chapter_id AS cursor,m.source_id,m.remote_url AS book,c.remote_url AS chapter,
+        a.page_index,a.revision,a.sequence,a.x,a.y,a.half
+      FROM chapter_anchor a JOIN chapter c ON c.id=a.chapter_id JOIN manga m ON m.id=c.manga_id
+      WHERE a.chapter_id>? ORDER BY a.chapter_id LIMIT 64''', anchor: true);
+    final daily = await raw.query('manga_reading_daily', orderBy: 'day', limit: 366);
+    return MangaSidecarPayload(
+      libraryPref: await preferences(),
+      readerPref: await readerPreferences(),
+      bookReaderSettings: settings,
+      chapterAnchors: anchors,
+      readingDaily: [
+        for (final row in daily)
+          MangaDailyReading(
+            day: row['day'] as String,
+            durationMs: row['duration_ms'] as int,
+            pagesRead: row['pages_read'] as int,
+            chaptersCompleted: row['chapters_completed'] as int,
+            sessions: row['sessions'] as int,
+          ),
+      ],
+      safeMaintenancePref: MangaSafeMaintenancePreferences.fromPreferences(await maintenancePreferences()),
+    );
+  }
+
+  Future<void> applySidecarPayload(MangaSidecarPayload payload) => raw.transaction((tx) => mergeSidecar(tx, payload));
+
+  /// WebDAV 复用影子事务，手动恢复独立开事务。只按稳定标识查找已有书章。
+  static Future<void> mergeSidecar(DatabaseExecutor tx, MangaSidecarPayload payload) async {
+    if (payload.libraryPref case final pref?) {
+      await tx.insert('manga_pref', {'id': 1, ...pref.toJson()}, conflictAlgorithm: ConflictAlgorithm.replace);
+    }
+    if (payload.readerPref case final pref?) {
+      final current = await tx.query('manga_reader_pref', where: 'id=1');
+      final incognito =
+          current.isNotEmpty &&
+          (jsonDecode(current.single['settings'] as String) as Map<String, Object?>)['incognito'] == true;
+      await tx.insert('manga_reader_pref', {
+        'id': 1,
+        'settings': jsonEncode(pref.copyWith(incognito: incognito || pref.incognito).toJson()),
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    }
+    if (payload.safeMaintenancePref case final pref?) {
+      final current = await MangaM5Database._readPreferences(tx);
+      await MangaM5Database._writePreferences(
+        tx,
+        current.copyWith(
+          wifiOnly: pref.wifiOnly,
+          backupKeepCount: pref.backupRetention,
+          backupIntervalHours: pref.backupIntervalHours,
+          updateIntervalHours: pref.updateIntervalHours,
+        ),
+      );
+    }
+    for (final group in mangaChunks(payload.readingDaily)) {
+      final batch = tx.batch();
+      for (final day in group) {
+        batch.execute(_mergeDaily, [day.day, day.durationMs, day.pagesRead, day.chaptersCompleted, day.sessions]);
+      }
+      await batch.commit(noResult: true);
+    }
+    for (final group in mangaChunks(payload.bookReaderSettings.entries)) {
+      final batch = tx.batch();
+      for (final item in group) {
+        final parts = _keyParts(item.key, 2);
+        final pref = item.value;
+        batch.execute(
+          '''
+          UPDATE manga SET viewer_flags=(COALESCE(viewer_flags,viewer) & ~63) | ?
+          WHERE source_id=? AND remote_url=?''',
+          [pref.viewerFlags & 63, ...parts],
+        );
+        batch.execute(
+          '''
+          INSERT OR REPLACE INTO manga_book_reader_pref(manga_id,double_page_shift,auto_scroll_seconds)
+          SELECT id,?,? FROM manga WHERE source_id=? AND remote_url=?''',
+          [pref.doublePageShift ? 1 : 0, pref.autoScrollSeconds, ...parts],
+        );
+      }
+      await batch.commit(noResult: true);
+    }
+    for (final group in mangaChunks(payload.chapterAnchors.entries)) {
+      final batch = tx.batch();
+      for (final item in group) {
+        final parts = _keyParts(item.key, 3);
+        final a = item.value;
+        // 保留本机更靠后的页码，同页只接纳较新的坐标。
+        batch.execute(
+          '''
+          INSERT INTO chapter_anchor(chapter_id,page_index,x,y,half,revision,sequence)
+          SELECT c.id,?,?,?,?,?,? FROM manga m JOIN chapter c ON c.manga_id=m.id
+          WHERE m.source_id=? AND m.remote_url=? AND c.remote_url=? AND c.last_page_read<=?
+          ON CONFLICT(chapter_id) DO UPDATE SET page_index=excluded.page_index,
+            x=excluded.x,y=excluded.y,half=excluded.half,revision=excluded.revision,
+            sequence=MAX(sequence,excluded.sequence)
+          WHERE page_index<excluded.page_index OR
+            (page_index=excluded.page_index AND sequence<excluded.sequence)''',
+          [a.pageIndex, a.x, a.y, a.half?.name, a.revision, a.sequence, ...parts, a.pageIndex],
+        );
+      }
+      await batch.commit(noResult: true);
+    }
+  }
+}

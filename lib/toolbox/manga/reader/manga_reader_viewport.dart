@@ -22,8 +22,10 @@ class MangaReaderViewport extends StatefulWidget {
     required this.controller,
     required this.onToggleOverlay,
     required this.onPageActions,
+    this.hinge,
   });
 
+  final Rect? hinge;
   final MangaReaderController controller;
   final VoidCallback onToggleOverlay;
   final ValueChanged<int> onPageActions;
@@ -242,7 +244,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
     }
     _lastPage = focus.index;
     _reader.reportAnchor(
-      focus.anchor(_reader.session!.revision, _layout.size.center(Offset.zero)),
+      focus.anchor(_reader.session!.revision, _layout.anchorCenter),
       completed: _layout.completed && focus.tiles.every((tile) => _reader.image(focus.index, tile) != null),
     );
   }
@@ -308,7 +310,12 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
       MangaReaderBackground.gray => const Color(0xff777777),
       MangaReaderBackground.auto => CampusPalette.of(context).surface,
     };
-    _layout.layout(size, MediaQuery.devicePixelRatioOf(context));
+    _layout.layout(
+      size,
+      MediaQuery.devicePixelRatioOf(context),
+      hingeWidth: widget.hinge?.width ?? 0,
+      hingeLeft: widget.hinge?.left,
+    );
     final pages = _layout.pages;
     if (_edge == null) WidgetsBinding.instance.addPostFrameCallback((_) => _submit(pages, generation));
     final canvas = Semantics(

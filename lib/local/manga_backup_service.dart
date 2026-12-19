@@ -10,6 +10,7 @@ import 'package:uuid/uuid.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_sidecar_models.dart';
 import 'package:superxd/local/manga_backup_merge.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_local_files.dart';
@@ -27,6 +28,7 @@ final class MangaBackupService {
   final Directory _directory;
   final Directory _cache;
   final Future<void> Function()? afterReplace;
+  void Function()? beforeRestore;
   static const _codec = MangaTachibkCodec();
   static const _uuid = Uuid();
   File get _main => File(_db.dbPath);
@@ -59,7 +61,19 @@ final class MangaBackupService {
     return result.single.values.single.toString();
   }
 
-  Future<MangaBackupPlan> inspectBackup(File file, {String? expectedSha256}) async {
+  /// 侧车绑定实际校验过的标准包，不占用待确认的预检副本。
+  Future<String> verifiedDigest(File file) async {
+    await checkMangaSelection(file);
+    await checkLocalFile(file, _codec.limits.maxExpandedBytes);
+    final digest = _DigestSink();
+    await _codec.inspect(digest.read(file));
+    return digest.value;
+  }
+
+  Future<MangaBackupPlan> inspectBackup(
+    File file, {
+    String? expectedSha256,
+  }) async {
     await close();
     final handle = _uuid.v4();
     final copy = File(p.join(_cache.path, 'import_$handle.tachibk'));
@@ -123,7 +137,10 @@ final class MangaBackupService {
     }
   }
 
-  Future<MangaRestoreSummary> restoreBackup(MangaBackupPlan plan) async {
+  Future<MangaRestoreSummary> restoreBackup(
+    MangaBackupPlan plan, {
+    MangaSidecarPayload? sidecar,
+  }) async {
     final staged = _staged;
     if (staged == null || !identical(staged.plan, plan)) {
       throw StateError('预检已失效');
@@ -136,12 +153,13 @@ final class MangaBackupService {
           await _revision() != plan.plan.revision) {
         throw StateError('备份或本机书库有变化，请重新预检');
       }
+      beforeRestore?.call();
       invalidate();
       campusLog('[MangaBackup] action=restore');
       await _db.checkpoint();
       try {
         await _db.close();
-        final result = await _mergeAndReplace(plan, staged.file);
+        final result = await _mergeAndReplace(plan, staged.file, sidecar);
         campusLog('[MangaBackup] action=restored books=${result.mangaCount}');
         return result;
       } catch (error, stack) {
@@ -161,6 +179,7 @@ final class MangaBackupService {
   Future<MangaRestoreSummary> _mergeAndReplace(
     MangaBackupPlan plan,
     File input,
+    MangaSidecarPayload? sidecar,
   ) async {
     if (await _bak.exists()) throw StateError('书库待回滚');
     await _shadow.create();
@@ -181,6 +200,8 @@ final class MangaBackupService {
         if (digest.value != plan.plan.input.sha256) {
           throw StateError('备份内容有变化，请重新预检');
         }
+        // 同步的标准包与增强数据必须同时通过影子库校验，任一步失败均不替换主库。
+        if (sidecar != null) await MangaM6Database.mergeSidecar(tx, sidecar);
         await _verify(tx);
         return result;
       });
@@ -322,7 +343,9 @@ final class MangaBackupService {
       checkActive?.call();
       var books = 0;
       var chapters = 0;
-      final stream = merge.exportManga(options, checkActive: checkActive).map((book) {
+      final stream = merge.exportManga(options, checkActive: checkActive).map((
+        book,
+      ) {
         checkActive?.call();
         books++;
         chapters += book.chapters.length;

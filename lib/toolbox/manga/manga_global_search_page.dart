@@ -14,7 +14,8 @@ import 'package:superxd/toolbox/manga/manga_remote_sources_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 class MangaGlobalSearchPage extends MangaCatalogView {
-  const MangaGlobalSearchPage({super.key, required super.runtime, required super.service});
+  const MangaGlobalSearchPage({super.key, required super.runtime, required super.service, this.initialQuery});
+  final String? initialQuery;
 
   @override
   State<MangaGlobalSearchPage> createState() => _MangaGlobalSearchPageState();
@@ -56,6 +57,12 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     final sources = await workspace.allSources();
     _selected.addAll(sources.map((s) => s.instanceId));
     if (sources.length == 1) _single = sources.first;
+    if (widget.initialQuery case final query? when mounted) {
+      _field.text = query;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && ModalRoute.of(context)?.isCurrent == true) unawaited(_submit());
+      });
+    }
     return sources;
   });
 

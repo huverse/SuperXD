@@ -331,10 +331,10 @@ void main() {
     workspace.entries.add(
       const MangaTrackerEntryView(
         mangaId: 7,
-        provider: MangaTrackerProvider.myAnimeList,
+        provider: MangaTrackerProvider.kitsu,
         mediaId: 1,
         title: '迁移原作',
-        status: 6,
+        status: 5,
         lastChapterRead: 4.5,
       ),
     );
@@ -381,7 +381,7 @@ void main() {
     await tester.pumpAndSettle();
     await tap(tester, '解除绑定');
     await tap(tester, '解除绑定');
-    expect(workspace.entries.single.provider, MangaTrackerProvider.myAnimeList);
+    expect(workspace.entries.single.provider, MangaTrackerProvider.kitsu);
   });
 
   testWidgets('周日开头的 366 日热力图可点选任意一天', (tester) async {

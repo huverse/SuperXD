@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
@@ -20,13 +22,22 @@ import 'package:superxd/toolbox/manga/manga_library_view.dart';
 import 'package:superxd/toolbox/manga/manga_maintenance_page.dart';
 import 'package:superxd/toolbox/manga/manga_remote_sources_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_share_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_stats_page.dart';
+import 'package:superxd/toolbox/manga/manga_sync_page.dart';
+import 'package:superxd/toolbox/manga/manga_ui.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
 import 'package:superxd/toolbox/manga/manga_trackers_page.dart';
 import 'package:superxd/toolbox/manga/manga_updates_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 class MangaPage extends StatefulWidget {
-  const MangaPage({super.key, required this.runtime});
+  const MangaPage({
+    super.key,
+    required this.runtime,
+    this.resumeReading = false,
+  });
+  final bool resumeReading;
 
   final ToolboxRuntime runtime;
 
@@ -55,10 +66,42 @@ class _MangaPageState extends State<MangaPage> {
     final runtime = widget.runtime;
     try {
       await runtime.initialize();
-      return await runtime.service<MangaService>(MangaService.serviceId);
+      final service = await runtime.service<MangaService>(
+        MangaService.serviceId,
+      );
+      if (mounted && widget.resumeReading && widget.runtime == runtime) {
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => unawaited(_resume(service)),
+        );
+      }
+      return service;
     } catch (error, stack) {
       campusLog('[Manga] action=open errorType=${error.runtimeType}\n$stack');
       rethrow;
+    }
+  }
+
+  Future<void> _resume(MangaService service) async {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    try {
+      final row = (await service.workspace.history(limit: 1)).firstOrNull;
+      if (!mounted ||
+          row == null ||
+          ModalRoute.of(context)?.isCurrent != true) {
+        return;
+      }
+      await Navigator.push(
+        context,
+        CampusPageRoute<void>(
+          builder: (_) => MangaReaderPage(
+            runtime: widget.runtime,
+            service: service,
+            chapterId: row.chapterId,
+          ),
+        ),
+      );
+    } catch (error, stack) {
+      if (mounted) showMangaError(context, error, stack, message: '请从历史记录继续阅读');
     }
   }
 
@@ -96,19 +139,50 @@ class _MangaPageState extends State<MangaPage> {
     ),
   );
 
-  void _discover(MangaService service, MangaDiscovery target) => Navigator.push(
-    context,
-    CampusPageRoute<void>(
-      builder: (_) => switch (target) {
-        MangaDiscovery.search => MangaGlobalSearchPage(runtime: widget.runtime, service: service),
-        MangaDiscovery.extensions => MangaExtensionsPage(runtime: widget.runtime, service: service),
-        MangaDiscovery.updates => MangaUpdatesPage(runtime: widget.runtime, service: service),
-        MangaDiscovery.trackers => MangaTrackersPage(runtime: widget.runtime, service: service),
-        MangaDiscovery.stats => MangaStatsPage(service: service),
-        MangaDiscovery.maintenance => MangaMaintenancePage(service: service),
-      },
-    ),
-  );
+  Future<void> _discover(MangaService service, MangaDiscovery target) async {
+    final runtime = widget.runtime;
+    final Widget page = switch (target) {
+      MangaDiscovery.search => MangaGlobalSearchPage(
+        runtime: runtime,
+        service: service,
+      ),
+      MangaDiscovery.extensions => MangaExtensionsPage(
+        runtime: runtime,
+        service: service,
+      ),
+      MangaDiscovery.updates => MangaUpdatesPage(
+        runtime: runtime,
+        service: service,
+      ),
+      MangaDiscovery.trackers => MangaTrackersPage(
+        runtime: runtime,
+        service: service,
+      ),
+      MangaDiscovery.stats => MangaStatsPage(service: service),
+      MangaDiscovery.maintenance => MangaMaintenancePage(service: service),
+      MangaDiscovery.sync => MangaSyncPage(runtime: runtime, service: service),
+      MangaDiscovery.shareList => MangaShareListSheet(
+        runtime: runtime,
+        service: service,
+      ),
+    };
+    if (target == MangaDiscovery.shareList) {
+      await showCampusSheet<void>(context: context, builder: (_) => page);
+    } else if (target == MangaDiscovery.sync) {
+      try {
+        await pushMangaPrivate<void>(context, runtime.displayOrientation, page);
+      } catch (error, stack) {
+        if (mounted) {
+          showMangaError(context, error, stack, message: '同步页隐私保护异常');
+        }
+      }
+    } else {
+      await Navigator.push(
+        context,
+        CampusPageRoute<void>(builder: (_) => page),
+      );
+    }
+  }
 
   void _toggleSearch() {
     if (_searching) FocusScope.of(context).unfocus();
@@ -176,7 +250,7 @@ class _MangaPageState extends State<MangaPage> {
       case _Action.backup:
         _select(_Section.manage);
       case MangaDiscovery():
-        _discover(service, action);
+        await _discover(service, action);
       case _Action.clearHistory:
         await clearMangaHistory(context, service);
     }
@@ -200,6 +274,7 @@ class _MangaPageState extends State<MangaPage> {
           searching: active && _searching,
         ),
         _Section.manage => MangaBackupPage(
+          runtime: widget.runtime,
           service: service,
           active: active,
           onSources: () => _sources(service),

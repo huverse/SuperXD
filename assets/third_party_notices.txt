@@ -218,6 +218,7 @@ Mihon（https://github.com/mihonapp/mihon，参考版本 v0.21.3+，提交 e4329
 漫画模块 M2 参照同一版本的阅读模式、翻页热区、双页配对及 viewer_flags 中的阅读模式和方向字段。阅读器、瓦片调度和本机进度管理由本项目用 Dart 与 Flutter 独立实现。
 漫画模块 M3 的章节下载队列、CBZ 打包与离线阅读由本项目独立实现。SuperXD 作为客户端连接用户配置的 Suwayomi-Server、Komga、Kavita 和 OPDS 书库，不随应用分发这些服务端或第三方图源扩展。请仅访问和下载获授权的内容。
 漫画模块 M5 参照同一版本的追踪服务标识和阅读状态码，以 Dart 独立实现迁移记录展示及 Bangumi、MangaBaka 的授权与进度同步。
+漫画模块 M6 沿用上述追踪标识和状态映射，新增 AniList、MyAnimeList、Shikimori、MangaUpdates 直连及自托管书库进度回写。加密侧车、WebDAV 快照、公开书单和鸿蒙续读卡片为 SuperXD 自有功能。
 
 
 四、经授权改编

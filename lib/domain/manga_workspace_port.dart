@@ -6,7 +6,11 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_sidecar_models.dart';
+import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
+import 'package:superxd/domain/manga_widget.dart';
+import 'package:superxd/domain/share_card.dart';
 
 /// baseDirectory 是设备独立的 toolbox/manga 目录。
 typedef MangaWorkspaceFactory = Future<MangaWorkspacePort> Function(
@@ -133,8 +137,39 @@ abstract interface class MangaM5WorkspacePort implements MangaTrackerWorkspacePo
   Future<MangaReadingHeatmap> readingHeatmap({int days = 366, DateTime? now});
 }
 
+abstract interface class MangaM6RemotePort {
+  Future<MangaWebDavSummary> webDavSummary();
+  Future<void> saveWebDavConfig(MangaWebDavConfig config);
+  Future<void> removeWebDavConfig();
+  Future<void> testWebDavConnection(MangaWebDavConfig config);
+  Future<MangaSyncKeyBackup> generateSyncKey();
+  Future<void> importSyncKey(String recoveryCode);
+  Future<MangaSyncOutcome> syncWebDav({bool pushOnly = false, bool pullOnly = false, MangaSyncResolution? resolution});
+  Future<void> syncEnhancedRemoteProgress(int mangaId, {bool automatic = false});
+}
+
+abstract interface class MangaM6WorkspacePort implements MangaM6RemotePort {
+  /// 返回的临时文件由调用方在导出后删除。
+  Future<File> exportSidecar(File standardBackupFile, {String? passphrase, bool useSyncKey = false});
+  Future<MangaSidecarInspectReport> inspectSidecar(
+    File sidecarFile, {
+    String? passphrase,
+    bool useSyncKey = false,
+    String? expectedBackupSha256,
+  });
+  Future<MangaSidecarInspectReport> restoreSidecar(
+    File sidecarFile, {
+    String? passphrase,
+    bool useSyncKey = false,
+    String? expectedBackupSha256,
+    bool allowHashMismatch = false,
+  });
+  Future<MangaReadingListShare> buildPublicReadingList(Iterable<int> mangaIds, {String listTitle = '我的漫画书单'});
+  Future<MangaWidgetSnapshot> readingWidgetSnapshot();
+}
+
 abstract interface class MangaWorkspacePort
-    implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort, MangaM5WorkspacePort {
+    implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort, MangaM5WorkspacePort, MangaM6WorkspacePort {
   Future<MangaReaderPreferences> readerPreferences();
   Future<void> saveReaderPreferences(MangaReaderPreferences preferences);
   Future<MangaBookReaderSettings> bookReaderSettings(int mangaId);

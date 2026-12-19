@@ -53,6 +53,7 @@ final class MangaRemoteHttp {
     Future<void>? cancel,
     bool authenticate = true,
     bool sameOriginOnly = false,
+    bool followRedirects = true,
   }) => _request(
     config,
     uri,
@@ -64,6 +65,7 @@ final class MangaRemoteHttp {
     cancel,
     authenticate,
     sameOriginOnly: sameOriginOnly,
+    followRedirects: followRedirects,
   );
 
   Future<Uint8List> page(
@@ -115,7 +117,9 @@ final class MangaRemoteHttp {
       MangaPurpose.download => NetworkService.mangaDownload,
       _ => NetworkService.mangaAuto,
     };
-    if (!network.allows(service) || !network.allows(NetworkService.mangaRemote)) {
+    if (!network.allows(service) ||
+        !network.allows(NetworkService.mangaRemote) ||
+        purpose == MangaPurpose.track && !network.allows(NetworkService.mangaTracker)) {
       throw const MangaRemoteException('联网偏好已阻止本次访问', code: MangaErrorCode.restricted);
     }
   }
@@ -193,10 +197,17 @@ final class MangaRemoteHttp {
     Future<void>? cancel,
     bool authenticate, {
     bool sameOriginOnly = false,
+    bool followRedirects = true,
     _Script? script,
   }) async {
     try {
-      if (method != 'GET' && method != 'POST') throw _unsafe;
+      // 只有已绑定的 Komga 进度接口需要 PATCH。扩展仍只允许 GET、POST。
+      final komgaProgress =
+          method == 'PATCH' &&
+          config?.kind == MangaRemoteKind.komga &&
+          sameOriginOnly &&
+          RegExp(r'/api/v1/books/[A-Za-z0-9_-]{1,128}/read-progress$').hasMatch(uri.path);
+      if (method != 'GET' && method != 'POST' && !komgaProgress) throw _unsafe;
       config?.validate();
       final origin = config?.origin.origin ?? uri.origin;
       if (script != null &&
@@ -290,6 +301,8 @@ final class MangaRemoteHttp {
           _checkResponse(response, payload, script != null);
           return response;
         }
+        // 写入被重定向时不能把目标页的 200 当成进度已生效。
+        if (!followRedirects || komgaProgress) throw _unsafe;
         final location = response.headers['location'];
         if (redirects >= 4 || location == null || location.trim().isEmpty) throw _unsafe;
         uri = uri.resolve(location);

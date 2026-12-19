@@ -454,6 +454,30 @@ void main() {
     });
   }
 
+  testWidgets('折叠屏展开后自动切换双页，实际绘制避开偏心竖向铰链', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(doublePageMode: MangaDoublePageMode.wide);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    expect(_reader(tester).pageIndex, 0);
+    tester.view.physicalSize = const Size(760, 800);
+    tester.view.displayFeatures = const [
+      ui.DisplayFeature(
+        bounds: Rect.fromLTWH(310, 0, 32, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.postureFlat,
+      ),
+    ];
+    await _settle(tester);
+    await _tile(tester, workspace, 1);
+    expect(await _pixel(tester, x: .2), (255, 0, 0));
+    expect(await _pixel(tester, x: .43), (0, 0, 0));
+    expect(await _pixel(tester, x: .75), (0, 255, 0));
+    tester.view.resetDisplayFeatures();
+    await _settle(tester);
+    expect(await _pixel(tester, x: .43), (255, 0, 0));
+    await close(tester);
+  });
+
   testWidgets('双页按 RTL 右起，长按左侧仅设置左页为封面，纠偏改为单独首页', (tester) async {
     workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.rtl, doublePageMode: MangaDoublePageMode.always);
     await open(tester);
