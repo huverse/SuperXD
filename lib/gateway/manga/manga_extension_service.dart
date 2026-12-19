@@ -351,6 +351,11 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
           previousSha256: next.previous?.sha256,
           pendingSha256: next.pending?.sha256,
         );
+        if (!next.enabled || next.revoked) {
+          for (final source in manifest.sources) {
+            await _preferences.clearSession(source.instanceId);
+          }
+        }
         if (next.previous == null && old?.previous != null) await _packages.remove(id, slot: 'previous');
         if (next.pending == null && old?.pending != null) await _packages.remove(id, slot: 'pending');
       },
@@ -497,6 +502,19 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
   }
 
   @override
+  Future<void> saveSourceSession(String sourceId, MangaChallengeSession session) => _gate(() async {
+    await _preferences.saveSession(sourceId, session);
+  }, write: true);
+
+  @override
+  Future<void> clearSourceSession(String sourceId) => _gate(() async {
+    await _preferences.clearSession(sourceId);
+  }, write: true);
+
+  @override
+  Future<bool> hasSourceSession(String sourceId) => _gate(() => _preferences.hasSession(sourceId));
+
+  @override
   Future<void> saveSourcePreferences(
     String instanceId,
     Map<String, String> values, {
@@ -638,14 +656,7 @@ final class _ScriptConnector implements MangaRemoteConnector {
   }) async {
     final raw = await _run(_request(purpose, cancel), 'pages', {'mangaKey': mangaKey, 'chapterKey': chapterKey});
     if (raw is! List<Object?> || raw.isEmpty || raw.length >= mangaLocalEntries) throw _invalid;
-    return [for (final page in raw) MangaRemotePageItem(uri: _uri(page))];
-  }
-
-  Uri _uri(Object? raw) {
-    if (raw is! String || raw.length > 8192) throw _invalid;
-    final uri = Uri.tryParse(raw);
-    if (uri == null || !package.manifest.network.any((r) => r.allows(uri, 'GET', 'image'))) throw _restricted;
-    return uri;
+    return raw.map(package.manifest.decodePage).toList(growable: false);
   }
 
   @override
@@ -656,7 +667,7 @@ final class _ScriptConnector implements MangaRemoteConnector {
   }) async {
     final request = _request(purpose, cancel);
     final uri = source.capabilities.contains(MangaPluginCapability.resolveImage)
-        ? _uri(await _run(request, 'resolveImage', {'uri': page.uri.toString()}))
+        ? package.manifest.imageUri(await _run(request, 'resolveImage', {'uri': page.uri.toString()}))
         : page.uri;
     return executor.image(request, package, source, uri);
   }

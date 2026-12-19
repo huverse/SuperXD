@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
@@ -39,6 +40,8 @@ class MangaReaderController extends ChangeNotifier {
   MangaBookReaderSettings book = const MangaBookReaderSettings();
   bool loading = true;
   bool failed = false;
+  MangaChallengeRequest? chapterChallenge;
+  MangaChallengeRequest? pageChallenge(int index) => _textures?.challenge(index);
   bool bookmark = false;
   bool overlayVisible = true;
   bool _foreground = true;
@@ -100,6 +103,7 @@ class MangaReaderController extends ChangeNotifier {
   Future<void> _open() async {
     loading = true;
     failed = false;
+    chapterChallenge = null;
     MangaReaderChapterSession? next;
     _changed();
     try {
@@ -142,6 +146,7 @@ class MangaReaderController extends ChangeNotifier {
     } catch (error, stack) {
       if (_closed) return;
       failed = true;
+      if (error is MangaRemoteException) chapterChallenge = error.challenge;
       _error('open', error, stack);
       _remoteError(error);
     } finally {

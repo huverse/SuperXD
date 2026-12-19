@@ -23,6 +23,14 @@ import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 class _Publisher extends Fake implements ToolboxFilePublisher {}
 
+class _OAuth implements MangaOAuthCallbackPort {
+  final events = StreamController<Uri>.broadcast();
+  @override
+  Stream<Uri> get callbacks => events.stream;
+  @override
+  Future<Uri?> takePendingCallback() async => null;
+}
+
 class _Display extends Fake implements DisplayOrientationPort {
   late final ready = Completer<void>();
   final guards = <(Object, bool)>[];
@@ -85,8 +93,8 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   }
 
   @override
-  Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri) async {
-    expect(callbackUri.queryParameters['state'], 'fixture');
+  Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri, {bool fromDeepLink = false}) async {
+    if (callbackUri.queryParameters['state'] != 'fixture') throw StateError('无效回调');
     return _connect(provider, MangaTrackerAuthMode.oauth2);
   }
 
@@ -314,7 +322,7 @@ void main() {
     workspace._connect(_bangumi, MangaTrackerAuthMode.personalToken);
     await open(tester, MangaTrackersPage(service: service, runtime: runtime), narrow: true);
     await tap(tester, '连接账号');
-    expect(find.textContaining('api.mangabaka.dev'), findsOneWidget);
+    expect(find.textContaining('api.mangabaka.org'), findsOneWidget);
     await tap(tester, '同意并继续');
     await tester.enterText(find.byType(TextField).last, 'client');
     await tap(tester, '浏览器授权');
@@ -323,6 +331,28 @@ void main() {
     await tap(tester, '完成授权');
     expect(workspace.accounts.last.provider, _baka);
     expect(workspace.accounts.last.authMode, MangaTrackerAuthMode.oauth2);
+    expect(display.guards.last.$2, isFalse);
+  });
+
+  testWidgets('浏览器热启动回调自动连接并关闭当前授权页，隐私保护随页面撤回', (tester) async {
+    final port = _OAuth();
+    final messages = <String>[];
+    final inbox = MangaOAuthInbox(canConsume: () => true, openService: () async => service, onResult: messages.add);
+    await inbox.listen(port);
+    addTearDown(port.events.close);
+    addTearDown(inbox.dispose);
+    display.ready.complete();
+    workspace._connect(_bangumi, MangaTrackerAuthMode.personalToken);
+    await open(tester, MangaTrackersPage(service: service, runtime: runtime));
+    await tap(tester, '连接账号');
+    await tap(tester, '同意并继续');
+    await tester.enterText(find.byType(TextField).last, 'client');
+    await tap(tester, '浏览器授权');
+    port.events.add(Uri.parse('superxd-manga://oauth/mangabaka?code=example&state=fixture'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsNothing);
+    expect(find.text('账号甲（OAuth）'), findsOneWidget);
+    expect(messages, ['MangaBaka 已连接']);
     expect(display.guards.last.$2, isFalse);
   });
 

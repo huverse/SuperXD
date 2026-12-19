@@ -78,7 +78,8 @@ static int jpeg_rows(Image *image, j_decompress_ptr jpeg) {
                     jpeg->jpeg_color_space == JCS_YCCK;
   jpeg->out_color_space = cmyk ? JCS_CMYK : JCS_EXT_RGBA;
   jpeg->scale_num = 1;
-  jpeg->scale_denom = req->sample_size;
+  // 重排时各块在源图上的采样相位不同，必须先按原分辨率解码。
+  jpeg->scale_denom = image->spec ? 1 : req->sample_size;
   // 多扫描 JPEG 需要 libjpeg 暂存整图 DCT 系数，同一预算也约束虚拟数组。
   jpeg->mem->max_memory_to_use = req->max_working_bytes > LONG_MAX
                                       ? LONG_MAX : (long)req->max_working_bytes;
@@ -86,13 +87,14 @@ static int jpeg_rows(Image *image, j_decompress_ptr jpeg) {
   jpeg->progress = &progress;
   if (!jpeg_start_decompress(jpeg)) return SXD_STATUS_CORRUPT;
 
-  const JDIMENSION left = req->x / req->sample_size;
-  const JDIMENSION top = req->y / req->sample_size;
+  SxdSamplePlan *plan = &image->plan;
+  const JDIMENSION left = image->spec ? plan->left : req->x / req->sample_size;
+  const JDIMENSION span = image->spec ? plan->right - left : tile->width;
   // 两侧留出色度插值所需像素。4:2:0 至少保留三个色度采样点，
   // 否则 libjpeg 对窄瓦片会切换插值算法，和整图的边缘像素不一致。
   JDIMENSION aligned = left ? left - 1 : 0;
-  JDIMENSION width = tile->width + (left - aligned);
-  if (left + tile->width < jpeg->output_width) ++width;
+  JDIMENSION width = span + (left - aligned);
+  if (left + span < jpeg->output_width) ++width;
   if (width < 5) {
     width = jpeg->output_width < 5 ? jpeg->output_width : 5;
     if (aligned + width > jpeg->output_width)
@@ -102,32 +104,37 @@ static int jpeg_rows(Image *image, j_decompress_ptr jpeg) {
   if (!fits_work(image, width, 1, 4)) return SXD_STATUS_LIMIT_EXCEEDED;
   JSAMPARRAY row = (*jpeg->mem->alloc_sarray)((j_common_ptr)jpeg,
                                               JPOOL_IMAGE, width * 4, 1);
-  // 按 iMCU 行跳过，末尾不足一组只跳一次。逐个跳过部分 iMCU 会令
-  // 灰阶图的内部行游标错位。需要解码的行仍由 jpeg_progress 检查取消。
-  const JDIMENSION group = DCTSIZE * jpeg->max_v_samp_factor / req->sample_size;
-  while (jpeg->output_scanline < top) {
+  const JDIMENSION group = DCTSIZE * jpeg->max_v_samp_factor / jpeg->scale_denom;
+  if (image->spec) sxd_start_scan(plan);
+  for (uint32_t y = 0; image->spec ? plan->count : y < tile->height; ++y) {
     if (cancelled(image)) return SXD_STATUS_CANCELLED;
-    JDIMENSION skip = top - jpeg->output_scanline;
-    if (skip > group) skip = group;
-    if (jpeg_skip_scanlines(jpeg, skip) != skip) return SXD_STATUS_CORRUPT;
-  }
-  for (uint32_t y = 0; y < tile->height; ++y) {
-    if (cancelled(image)) return SXD_STATUS_CANCELLED;
-    if (jpeg_read_scanlines(jpeg, row, 1) != 1) return SXD_STATUS_CORRUPT;
-    const uint8_t *src = row[0] + 4 * (left - aligned);
-    uint8_t *dst = tile->pixels + (size_t)y * tile->stride;
-    if (!cmyk) {
-      memcpy(dst, src, tile->stride);
-    } else {
-      for (uint32_t x = 0; x < tile->width; ++x, src += 4, dst += 4) {
-        for (int c = 0; c < 3; ++c) {
-          int value = jpeg->saw_Adobe_marker ? src[c] * src[3]
-                                            : (255 - src[c]) * (255 - src[3]);
-          dst[c] = (uint8_t)((value + 127) / 255);
-        }
-        dst[3] = 255;
+    const uint32_t next = image->spec ? plan->blocks[0].y : req->y / req->sample_size + y;
+    // 只从 iMCU 边界跳过完整的组，边界内逐行前进。连续跳过部分组会让灰阶图错行。
+    while (jpeg->output_scanline < next) {
+      if (cancelled(image)) return SXD_STATUS_CANCELLED;
+      if (!(jpeg->output_scanline % group) && next - jpeg->output_scanline >= group) {
+        if (jpeg_skip_scanlines(jpeg, group) != group) return SXD_STATUS_CORRUPT;
+      } else if (jpeg_read_scanlines(jpeg, row, 1) != 1) {
+        return SXD_STATUS_CORRUPT;
       }
     }
+    if (jpeg_read_scanlines(jpeg, row, 1) != 1) return SXD_STATUS_CORRUPT;
+    uint8_t *src = row[0] + 4 * (left - aligned);
+    if (cmyk) {
+      uint8_t *p = src;
+      for (uint32_t x = 0; x < span; ++x, p += 4) {
+        for (int c = 0; c < 3; ++c) {
+          int value = jpeg->saw_Adobe_marker ? p[c] * p[3]
+                                            : (255 - p[c]) * (255 - p[3]);
+          p[c] = (uint8_t)((value + 127) / 255);
+        }
+        p[3] = 255;
+      }
+    }
+    if (image->spec)
+      sxd_blit_scanline(plan, src, left, req->sample_size, tile->pixels);
+    else
+      memcpy(tile->pixels + (size_t)y * tile->stride, src, tile->stride);
   }
   return SXD_STATUS_OK;
 }
@@ -258,14 +265,19 @@ static int png_rows(PngReader *reader, png_structp png, png_infop info) {
     return copy_tile(image, reader->buffer);
   }
   uint32_t next = 0;
-  for (uint32_t y = 0; y < tile->height; ++y) {
-    const uint32_t source_y = req->y + y * req->sample_size;
+  SxdSamplePlan *plan = &image->plan;
+  if (image->spec) sxd_start_scan(plan);
+  for (uint32_t y = 0; image->spec ? plan->count : y < tile->height; ++y) {
+    const uint32_t source_y = image->spec ? plan->blocks[0].y : req->y + y * req->sample_size;
     while (next <= source_y) {
       if (cancelled(image)) return SXD_STATUS_CANCELLED;
       png_read_row(png, next == source_y ? reader->buffer : NULL, NULL);
       ++next;
     }
-    copy_sampled_row(image, reader->buffer, y);
+    if (image->spec)
+      sxd_blit_scanline(plan, reader->buffer, 0, req->sample_size, tile->pixels);
+    else
+      copy_sampled_row(image, reader->buffer, y);
   }
   return SXD_STATUS_OK;
 }

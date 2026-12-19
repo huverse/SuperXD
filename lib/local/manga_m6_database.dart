@@ -1,15 +1,39 @@
 part of 'package:superxd/local/manga_database.dart';
 
-const _m6Schema = [
+const _validatorColumns = [
+  'allow_weak_etag_compat INTEGER NOT NULL DEFAULT 0',
+  'remote_validator_kind TEXT',
+  'remote_last_modified TEXT',
+  'remote_snapshot_sha256 TEXT',
+  'remote_bytes_length INTEGER',
+];
+
+final _m6Schema = [
   '''CREATE TABLE IF NOT EXISTS manga_sync_state(
     id INTEGER PRIMARY KEY CHECK(id=1),
     server_url TEXT NOT NULL DEFAULT '', remote_path TEXT NOT NULL DEFAULT '/superxd-manga/',
     username TEXT NOT NULL DEFAULT '', allow_private_network INTEGER NOT NULL DEFAULT 0,
     auto_sync_enabled INTEGER NOT NULL DEFAULT 0,
     last_etag TEXT, last_synced_at INTEGER NOT NULL DEFAULT 0, last_snapshot_sha256 TEXT,
-    last_status TEXT NOT NULL DEFAULT 'idle', last_error TEXT NOT NULL DEFAULT ''
+    last_status TEXT NOT NULL DEFAULT 'idle', last_error TEXT NOT NULL DEFAULT '',
+    ${_validatorColumns.join(',')}
   )''',
 ];
+
+Future<void> _upgradeSyncValidators(DatabaseExecutor database) async {
+  final columns = await database.rawQuery("SELECT name FROM pragma_table_info('manga_sync_state')");
+  final existing = columns.map((row) => row['name']).toSet();
+  final batch = database.batch();
+  for (final definition in _validatorColumns) {
+    if (!existing.contains(definition.split(' ').first)) {
+      batch.execute('ALTER TABLE manga_sync_state ADD COLUMN $definition');
+    }
+  }
+  // v6 只存强 ETag 和本机明文摘要。绝不能将旧摘要用作远端密文的覆盖凭证。
+  batch.execute("UPDATE manga_sync_state SET remote_validator_kind='strongEtag' "
+      "WHERE last_etag IS NOT NULL AND remote_validator_kind IS NULL");
+  await batch.commit(noResult: true);
+}
 
 // 仅转义与分隔符冲突的冒号及转义符，保留普通 HTTPS 地址的可读性。
 String _component(String text) => text.replaceAll('%', '%25').replaceAllMapped(RegExp(r'^:|:(?=:)|:$'), (_) => '%3A');
@@ -41,10 +65,13 @@ extension MangaM6Database on MangaDatabase {
         row['server_url'] != config.serverUrl ||
         row['remote_path'] != config.remotePath ||
         row['username'] != config.username ||
+        config.allowWeakEtagCompat != (row['allow_weak_etag_compat'] == 1) ||
         config.allowPrivateNetwork != (row['allow_private_network'] == 1)) {
       return (summary: MangaWebDavSummary(keyFingerprint: fingerprint), digest: null);
     }
     final ms = row['last_synced_at'] as int;
+    final kind = row['remote_validator_kind'] as String?;
+    final modified = row['remote_last_modified'] as String?;
     return (
       summary: MangaWebDavSummary(
         configured: true,
@@ -55,7 +82,14 @@ extension MangaM6Database on MangaDatabase {
         allowPrivateNetwork: config.allowPrivateNetwork,
         autoSyncEnabled: config.autoSyncEnabled && row['auto_sync_enabled'] == 1,
         keyFingerprint: fingerprint,
-        lastEtag: row['last_etag'] as String?,
+        allowWeakEtagCompat: config.allowWeakEtagCompat,
+        remote: kind == null ? null : MangaRemoteValidator(
+          kind: MangaRemoteValidatorKind.values.byName(kind),
+          etag: row['last_etag'] as String?,
+          lastModified: modified == null ? null : DateTime.parse(modified).toUtc(),
+          snapshotSha256: row['remote_snapshot_sha256'] as String?,
+          bytesLength: row['remote_bytes_length'] as int?,
+        ),
         lastSyncedAt: ms > 0 ? DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true) : null,
         lastStatus: MangaSyncStatus.values.byName(row['last_status'] as String),
         lastError: row['last_error'] as String,
@@ -68,6 +102,7 @@ extension MangaM6Database on MangaDatabase {
     final consent = {
       'allow_private_network': config.allowPrivateNetwork ? 1 : 0,
       'auto_sync_enabled': config.autoSyncEnabled ? 1 : 0,
+      'allow_weak_etag_compat': config.allowWeakEtagCompat ? 1 : 0,
     };
     final updated = await tx.update(
       _syncTable,
@@ -94,6 +129,10 @@ extension MangaM6Database on MangaDatabase {
     await raw.update(_syncTable, {
       'auto_sync_enabled': 0,
       'last_etag': null,
+      'remote_validator_kind': null,
+      'remote_last_modified': null,
+      'remote_snapshot_sha256': null,
+      'remote_bytes_length': null,
       'last_synced_at': 0,
       'last_snapshot_sha256': null,
       'last_status': MangaSyncStatus.idle.name,
@@ -107,6 +146,10 @@ extension MangaM6Database on MangaDatabase {
       'last_error': result.message,
       if (result.syncedAt case final now?) ...{
         'last_etag': result.etag,
+        'remote_validator_kind': result.remote!.kind.name,
+        'remote_last_modified': result.remote!.lastModified?.toUtc().toIso8601String(),
+        'remote_snapshot_sha256': result.remote!.snapshotSha256,
+        'remote_bytes_length': result.remote!.bytesLength,
         'last_synced_at': now.millisecondsSinceEpoch,
         'last_snapshot_sha256': digest,
       },

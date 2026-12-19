@@ -256,13 +256,16 @@ extension MangaM5Database on MangaDatabase {
     return rows.map((row) {
       final track = trackFromRow(row);
       final provider = MangaTrackerProvider.fromSyncId(track.syncId)!;
+      // 仅规范化追踪页的投影。旧库和标准备份保留原始链接与媒体编号字段。
+      final baka = provider == MangaTrackerProvider.mangaBaka;
+      final id = baka && track.effectiveMediaId == 0 ? mangaBakaMediaId(track.trackingUrl) ?? 0 : track.effectiveMediaId;
       return MangaTrackerEntryView(
         mangaId: mangaId,
         provider: provider,
-        mediaId: track.effectiveMediaId,
+        mediaId: id,
         libraryId: track.libraryId,
         title: track.title,
-        trackingUrl: track.trackingUrl,
+        trackingUrl: baka ? (id > 0 ? mangaBakaTrackingUrl(id) : '') : track.trackingUrl,
         lastChapterRead: track.lastChapterRead,
         totalChapters: track.totalChapters,
         score: track.score,

@@ -3,6 +3,12 @@ import 'dart:convert';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_models.dart';
 
+/// 先订阅热启动回调，再取一次原生侧留存的冷启动回调。
+abstract interface class MangaOAuthCallbackPort {
+  Future<Uri?> takePendingCallback();
+  Stream<Uri> get callbacks;
+}
+
 // 请求代次与内容 revision 独立。每一步（含排队）共用单调时限，回写前复核授权与会话。
 final class MangaRequest {
   MangaRequest({

@@ -66,7 +66,7 @@ void main() {
     }
   }
 
-  test('v1 磁盘库原位升级到 v6，保留书架偏好、阅读记录和 viewer_flags', () async {
+  test('v1 磁盘库原位升级到 v7，保留书架偏好、阅读记录和 viewer_flags', () async {
     final chapter = await seed();
     await workspace.savePreferences(const MangaLibraryPreferences(view: MangaViewMode.list));
     await workspace.close();
@@ -86,7 +86,7 @@ void main() {
     await db.close();
 
     await db.open(mustExist: true);
-    expect(await db.raw.getVersion(), 6);
+    expect(await db.raw.getVersion(), 7);
     for (final table in _readerTables) {
       expect(await db.raw.query(table), isEmpty);
     }

@@ -17,6 +17,8 @@ import { SuperXdGlassGuardPlugin } from '../plugins/SuperXdGlassGuardPlugin';
 import { SuperXdHostState } from '../plugins/SuperXdHostState';
 import { SuperXdLiveViewPlugin } from '../plugins/SuperXdLiveViewPlugin';
 import { SuperXdLocationPlugin } from '../plugins/SuperXdLocationPlugin';
+import { SuperXdMangaChallengePlugin } from '../plugins/SuperXdMangaChallengePlugin';
+import { SuperXdMangaOAuthPlugin } from '../plugins/SuperXdMangaOAuthPlugin';
 import { SuperXdNativeUiPlugin } from '../plugins/SuperXdNativeUiPlugin';
 import { SuperXdReminderPlugin } from '../plugins/SuperXdReminderPlugin';
 import { SuperXdScanKitPlugin } from '../plugins/SuperXdScanKitPlugin';
@@ -34,6 +36,7 @@ import { SuperXdNearbyPlugin } from '../plugins/SuperXdNearbyPlugin';
 
 export default class EntryAbility extends FlutterAbility {
   private readonly orientation: WindowOrientation = new WindowOrientation();
+  private readonly mangaOAuth: SuperXdMangaOAuthPlugin = new SuperXdMangaOAuthPlugin();
   private nativeUiPlugin: SuperXdNativeUiPlugin | null = null;
 
   // 长文首次入场会一次上传大量中文字形。由鸿蒙 Impeller 按批量决定是否并行光栅化。
@@ -46,12 +49,15 @@ export default class EntryAbility extends FlutterAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     SuperXdHostState.getInstance().setAbilityContext(this.context);
     SuperXdDiagnosticsPlugin.installWatcher(this.context);
-    SuperXdRequestsPlugin.incoming(want);
-    SuperXdShortcutsPlugin.handleIncomingWant(want, false);
+    if (!this.mangaOAuth.consume(want)) {
+      SuperXdRequestsPlugin.incoming(want);
+      SuperXdShortcutsPlugin.handleIncomingWant(want, false);
+    }
     super.onCreate(want, launchParam);
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    if (this.mangaOAuth.consume(want)) return;
     super.onNewWant(want, launchParam);
     SuperXdRequestsPlugin.incoming(want);
     SuperXdShortcutsPlugin.handleIncomingWant(want, true);
@@ -80,6 +86,8 @@ export default class EntryAbility extends FlutterAbility {
       plugins.add(new SuperXdDropPlugin());
       plugins.add(new SuperXdDownloadPlugin());
       plugins.add(new SuperXdCaptchaPlugin());
+      plugins.add(this.mangaOAuth);
+      plugins.add(new SuperXdMangaChallengePlugin());
       plugins.add(new SuperXdCalendarExportPlugin());
       plugins.add(new SuperXdLocationPlugin());
       plugins.add(new SuperXdChaoxingDevicePlugin());

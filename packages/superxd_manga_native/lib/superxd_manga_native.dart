@@ -198,30 +198,31 @@ final class MangaNativeBridge {
         );
       });
 
-  MangaDecodedTile decodeTileMemory(Uint8List data, MangaTileRequest request) =>
-      _tile(
-        (arena, out) => _imageDecodeTileMemory(
-          _input(data, arena),
-          data.length,
-          request._native(arena),
-          _flag,
-          out,
-          nullptr,
-          0,
-        ),
-      );
+  MangaDecodedTile decodeTileMemory(
+    Uint8List data,
+    MangaTileRequest request, {
+    MangaNativeDescrambleSpec? descramble,
+  }) => _tile((arena, out) {
+    final tile = request._native(arena);
+    final spec = descramble?._native(arena);
+    final bytes = _input(data, arena);
+    return spec == null
+        ? _imageDecodeTileMemory(bytes, data.length, tile, _flag, out, nullptr, 0)
+        : _imageDecodeTileMemoryDescrambled(bytes, data.length, tile, spec, _flag, out, nullptr, 0);
+  });
 
-  MangaDecodedTile decodeTileFile(String path, MangaTileRequest request) =>
-      _tile(
-        (arena, out) => _imageDecodeTileFile(
-          _string(path, arena),
-          request._native(arena),
-          _flag,
-          out,
-          nullptr,
-          0,
-        ),
-      );
+  MangaDecodedTile decodeTileFile(
+    String path,
+    MangaTileRequest request, {
+    MangaNativeDescrambleSpec? descramble,
+  }) => _tile((arena, out) {
+    final tile = request._native(arena);
+    final spec = descramble?._native(arena);
+    final file = _string(path, arena);
+    return spec == null
+        ? _imageDecodeTileFile(file, tile, _flag, out, nullptr, 0)
+        : _imageDecodeTileFileDescrambled(file, tile, spec, _flag, out, nullptr, 0);
+  });
 
   MangaDecodedTile _tile(int Function(Arena, Pointer<_DecodedTile>) call) =>
       using((arena) {

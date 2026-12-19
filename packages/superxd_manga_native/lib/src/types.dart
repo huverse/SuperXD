@@ -129,6 +129,73 @@ final class MangaTileRequest {
   }
 }
 
+// 索引与 SxdDescrambleSpec 各字段的 C 枚举保持一致。
+enum MangaNativeLayout { grid, fixedTile, stripHorizontal, stripVertical }
+enum MangaNativeMapping { destToSrc, srcToDest }
+enum MangaNativeRemainder { keepTrailing, includeInLast }
+enum MangaNativeShuffle { explicit, lcg32, xorshift32, mulberry32, md5Strip }
+enum MangaNativeTransform { none, flipH, flipV, rot90, rot180, rot270 }
+
+/// 输入为已规范化的 32 位种子或显式置换。逐块变换按目标块序号排列。
+final class MangaNativeDescrambleSpec {
+  const MangaNativeDescrambleSpec({
+    required this.mode,
+    this.rows = 0,
+    this.cols = 0,
+    this.tileWidth = 0,
+    this.tileHeight = 0,
+    this.slices = 0,
+    this.mapping = MangaNativeMapping.destToSrc,
+    this.remainder = MangaNativeRemainder.keepTrailing,
+    this.algorithm = MangaNativeShuffle.explicit,
+    this.seed = 0,
+    this.order = const [],
+    this.transforms = const [],
+  });
+
+  final MangaNativeLayout mode;
+  final int rows, cols, tileWidth, tileHeight, slices;
+  final MangaNativeMapping mapping;
+  final MangaNativeRemainder remainder;
+  final MangaNativeShuffle algorithm;
+  final int seed;
+  final List<int> order;
+  final List<MangaNativeTransform> transforms;
+
+  Pointer<_DescrambleSpec> _native(Arena arena) {
+    final orderCount = order.length;
+    final transformCount = transforms.length;
+    final horizontal = mode == MangaNativeLayout.stripHorizontal;
+    final vertical = mode == MangaNativeLayout.stripVertical;
+    if (orderCount > 4096 || transformCount > 4096 ||
+        (horizontal || vertical ? rows != 0 || cols != 0 : slices != 0)) {
+      throw const MangaNativeException(MangaNativeStatus.invalidArgument);
+    }
+    final spec = arena<_DescrambleSpec>();
+    spec.ref
+      ..mode = mode.index
+      ..rows = _uint32(horizontal ? slices : vertical ? 1 : rows, 'rows')
+      ..cols = _uint32(vertical ? slices : horizontal ? 1 : cols, 'cols')
+      ..tileWidth = _uint32(tileWidth, 'tileWidth')
+      ..tileHeight = _uint32(tileHeight, 'tileHeight')
+      ..mapping = mapping.index
+      ..remainder = remainder.index
+      ..algorithm = algorithm.index
+      ..seed = _uint32(seed, 'seed')
+      ..orderCount = orderCount
+      ..transformCount = transformCount
+      ..order = orderCount == 0 ? nullptr : arena<Uint32>(orderCount)
+      ..transforms = transformCount == 0 ? nullptr : arena<Uint32>(transformCount);
+    for (var i = 0; i < orderCount; i++) {
+      spec.ref.order[i] = _uint32(order[i], 'order');
+    }
+    for (var i = 0; i < transformCount; i++) {
+      spec.ref.transforms[i] = transforms[i].index;
+    }
+    return spec;
+  }
+}
+
 /// pixels 是 Dart 持有的 RGBA8888 副本，stride 单位为字节。
 typedef MangaDecodedTile = ({
   Uint8List pixels,

@@ -1,5 +1,6 @@
 package com.superxd.superxd
 
+import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Build
@@ -21,10 +22,18 @@ class MainActivity : FlutterActivity() {
     private var pangguaiCaptcha: PangguaiCaptcha? = null
     private var ambientLight: AmbientLight? = null
     private var resumeSurfaceGuard: ResumeSurfaceGuard? = null
+    private val mangaOAuth = MangaOAuthBridge(this)
+    private var forwardedOAuth = false
+    private var mangaChallenge: MangaChallengeBridge? = null
 
     // 系统启动图（Android 12 起由系统画，图标设成透明、只有底色，见 res/values-v31/styles.xml）在 Flutter 画出第一帧时短淡出，迅速露出下面的开屏画作（lib/page/painting_splash.dart）。
     override fun onCreate(savedInstanceState: Bundle?) {
+        forwardedOAuth = mangaOAuth.receiveLaunch(intent)
         super.onCreate(savedInstanceState)
+        if (forwardedOAuth) {
+            finish()
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             splashScreen.setOnExitAnimationListener { view ->
                 view.animate().alpha(0f).setDuration(100L).withEndAction { view.remove() }.start()
@@ -32,9 +41,21 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // 默认 FlutterActivity 在 onCreate 期间就会运行 Dart。转交回调的临时宿主只用未启动、
+    // 无插件的引擎，在 onStart 前结束，避免第二个入口开库或回收使用中的阅读缓存。
+    override fun provideFlutterEngine(context: Context): FlutterEngine? =
+        if (forwardedOAuth) FlutterEngine(context, null, false) else super.provideFlutterEngine(context)
+
+    override fun shouldDestroyEngineWithHost(): Boolean = forwardedOAuth || super.shouldDestroyEngineWithHost()
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        if (forwardedOAuth) return
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        mangaOAuth.attach(messenger)
+        mangaChallenge = MangaChallengeBridge(this)
+        MethodChannel(messenger, "superxd/manga_challenge")
+            .setMethodCallHandler(mangaChallenge)
         toolboxFiles = ToolboxFileExporter(this)
         MethodChannel(messenger, "superxd/toolbox_files")
             .setMethodCallHandler(toolboxFiles)
@@ -104,6 +125,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        mangaOAuth.markActive()
         resumeSurfaceGuard?.onResume()
     }
 
@@ -125,8 +147,14 @@ class MainActivity : FlutterActivity() {
 
     // 应用在后台时点了快捷入口：界面不重建，把入口 id 交给 Dart 跳过去。
     override fun onNewIntent(intent: Intent) {
+        if (mangaOAuth.consume(intent)) return
         super.onNewIntent(intent)
         shortcuts?.launched(intent)?.let { shortcutChannel?.invokeMethod("launch", it) }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (mangaChallenge?.onResult(requestCode, resultCode, data) == true) return
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     // 复制的恢复码到点时应用在后台、读不到剪贴板：拿回焦点时再看一次要不要清（见 SensitiveClipboard.kt）。
@@ -137,6 +165,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        mangaOAuth.close()
+        mangaChallenge?.close()
         resumeSurfaceGuard?.close()
         ambientLight?.close()
         sensitiveClipboard?.close()

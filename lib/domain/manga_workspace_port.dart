@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
@@ -65,6 +66,9 @@ abstract interface class MangaExtensionWorkspacePort {
     Map<String, String> values, {
     MangaPluginVersion? expectedVersion,
   });
+  Future<void> saveSourceSession(String sourceId, MangaChallengeSession session);
+  Future<void> clearSourceSession(String sourceId);
+  Future<bool> hasSourceSession(String sourceId);
   Future<List<MangaSourceDescriptor>> allSources();
   Future<MangaRemoteCatalogPage> browseSource(
     String instanceId, {
@@ -105,7 +109,7 @@ abstract interface class MangaTrackerWorkspacePort {
     String? clientId,
     Uri? redirectUri,
   });
-  Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri);
+  Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri, {bool fromDeepLink = false});
   Future<MangaTrackerAccountSummary> connectTrackerToken(MangaTrackerProvider provider, String token);
   Future<void> disconnectTracker(MangaTrackerProvider provider);
   Future<List<MangaTrackerSearchItem>> searchTracker(MangaTrackerProvider provider, String query);
@@ -144,7 +148,12 @@ abstract interface class MangaM6RemotePort {
   Future<void> testWebDavConnection(MangaWebDavConfig config);
   Future<MangaSyncKeyBackup> generateSyncKey();
   Future<void> importSyncKey(String recoveryCode);
-  Future<MangaSyncOutcome> syncWebDav({bool pushOnly = false, bool pullOnly = false, MangaSyncResolution? resolution});
+  Future<MangaSyncOutcome> syncWebDav({
+    bool pushOnly = false,
+    bool pullOnly = false,
+    MangaSyncResolution? resolution,
+    MangaSyncConflict? confirmedConflict,
+  });
   Future<void> syncEnhancedRemoteProgress(int mangaId, {bool automatic = false});
 }
 

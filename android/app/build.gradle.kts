@@ -182,6 +182,8 @@ tasks.withType<Copy>().configureEach {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+    // 让宿主编译时也能使用 webview_flutter_android 已引入的同版 WebKit 分区接口。
+    implementation("androidx.webkit:webkit:1.15.0")
     // 学习通签到的设备码按 OAID 算（与官方客户端一致）；它自带的存储、电话状态等权限在清单里移除。
     implementation("com.github.gzu-liyujiang:Android_CN_OAID:4.2.17")
     // 胖乖生活登录前的人机验证：网易易盾行为式验证码（闭源 SDK，用户 11-27 选的，人工决策见 lib/toolbox/life/pangguai/pangguai_service.dart；接法见 PangguaiCaptcha.kt）。

@@ -5,16 +5,18 @@
 # 文件职责
 
 - manga_models.dart 区分内部漫画源身份与 MihonSourceId，跨脚本与平台传十进制字符串。页引用、只读租约与阅读锚点均按原始页序定位。
-- manga_ports.dart 定义图源、页面资源、阅读解码、书架、追踪、备份、归档与脚本仲裁端口。MangaRequest 区分手动读图、预取和隐身。每步脚本交还槽位后才等待外部操作。
+- manga_challenge.dart 定义手动验证请求和隔离窗口端口。扩展交互标记限定单次重跑、同一图源、同一版本与操作。图源异常和聚合搜索失败可携带请求。
+- manga_ports.dart 定义 MangaOAuthCallbackPort 和图源、页面资源、阅读解码、书架、追踪、备份、归档与脚本仲裁端口。MangaRequest 区分手动读图、预取和隐身。每步脚本交还槽位后才等待外部操作。
 - manga_backup.dart 定义冻结基线的备份模型、字段存在性、预检报告、BackupLimits 与独立加密侧车元数据。
 - manga_library_models.dart 定义书架摘要、漫画、分类、章节、历史与追踪记录，界面偏好和筛选条件，以及导入、导出、恢复与审查模型。remoteInstanceId 区分远端、移除源后的离线书与未绑定书目。
 - manga_sidecar_models.dart 定义侧车的增强字段、绑定校验摘要与安全维护偏好。只按稳定书章标识匹配，自动开关不参与交换。
-- manga_sync_models.dart 限定 WebDAV HTTPS 目录，分离凭据、配置摘要、一次性恢复码与冲突结果。manga_widget.dart 只传最近一次非隐身阅读所需字段。
-- manga_workspace_port.dart 定义 MangaWorkspacePort 与工厂，供百宝箱按设备访问书架、阅读器与备份。远端图源与下载见 MangaRemoteWorkspacePort，扩展、搜索、迁源与更新见 MangaExtensionWorkspacePort，追踪、维护和阅读统计见 MangaM5WorkspacePort。侧车、同步、书单与桌面卡见 MangaM6WorkspacePort。
-- manga_tracker_models.dart 以 Mihon 的 syncId 映射服务和状态码。账号摘要与授权请求不含令牌和 PKCE 校验串，追踪记录区分可同步与仅保留迁移记录。
+- manga_sync_models.dart 限定 WebDAV HTTPS 目录，MangaRemoteValidator 区分强 ETag 与兼容校验，远端密文摘要与本机内容摘要分开。manga_widget.dart 只传最近一次非隐身阅读所需字段。
+- manga_workspace_port.dart 定义 MangaWorkspacePort 与工厂，供百宝箱按设备访问书架、阅读器与备份。远端图源与下载见 MangaRemoteWorkspacePort，扩展、搜索、迁源与更新见 MangaExtensionWorkspacePort，追踪、维护和阅读统计见 MangaM5WorkspacePort。侧车、同步、书单与桌面卡见 MangaM6WorkspacePort。WebDAV 确认须传回本次弹窗的冲突对象。
+- manga_tracker_models.dart 以 Mihon 的 syncId 映射服务和状态码。统一回调地址和 MangaBaka 作品链接，兼容旧域名。账号摘要与授权请求不含令牌和 PKCE 校验串，追踪记录区分可同步与仅保留迁移记录。
 - manga_maintenance_models.dart 定义默认关闭的自动维护偏好、调度需求、私有备份摘要与按校园日历排列的阅读热力图。自动备份可以离线执行，新章下载不单独唤醒系统。
 - manga_remote_models.dart 定义自托管配置与无凭据摘要、目录和页引用、配置与 OPDS 链接存储端口、章节下载状态、离线记录与配额。parseMangaRemoteOrigin 限定 HTTPS 和本机回环例外。
 - manga_reader_models.dart 定义阅读偏好、单漫设置、章节会话、原图锚点、进度提交和瓦片契约。会话的 onClose 在页面句柄归还后释放阅读租约。写 viewer_flags 只替换模式或方向对应的位。
+- MangaImageDescrambleSpec 在 manga_reader_models.dart 校验几何、置换、种子和变换，块数上限见 maxBlocks。manga_plugin_models.dart 的 decodePage 同时校验图片权限和声明。
 - manga_reader_geometry.dart 管 EXIF 坐标变换、采样与瓦片规划、拆页和双页配对、裁边、翻页热区与预取窗口。MangaByteLruCache 按字节预留、修正和淘汰，绘制中的条目可锁定。缓存上限见 standardBytes 与 lowMemoryBytes。
 - manga_chapter_recognition.dart 从标题识别章节号，提供自然排序 compareNatural。
 - manga_plugin_models.dart 定义扩展清单、签名目录与验签端口、分级、偏好、筛选、迁源和更新数据。网络权限匹配 HTTPS 源、路径段、方法和用途，MangaPluginScope 计算升级新增权限。

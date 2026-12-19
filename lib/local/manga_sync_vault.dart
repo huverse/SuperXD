@@ -106,6 +106,7 @@ abstract base class MangaSyncCredentialVault extends _Vault<MangaWebDavConfig> {
     password: data['password'] as String,
     allowPrivateNetwork: data['allowPrivateNetwork'] as bool,
     autoSyncEnabled: data['autoSyncEnabled'] as bool,
+    allowWeakEtagCompat: data['allowWeakEtagCompat'] as bool? ?? false,
   )..validate();
 
   @override
@@ -118,6 +119,7 @@ abstract base class MangaSyncCredentialVault extends _Vault<MangaWebDavConfig> {
       'password': value.password,
       'allowPrivateNetwork': value.allowPrivateNetwork,
       'autoSyncEnabled': value.autoSyncEnabled,
+      'allowWeakEtagCompat': value.allowWeakEtagCompat,
     };
   }
 }

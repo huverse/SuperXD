@@ -7,22 +7,27 @@ import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 
 /// 百宝箱持有工作区，切换教务账号或退出漫画页面不关闭它。
 class MangaService extends ChangeNotifier implements ToolboxService {
-  MangaService({required this.workspace, required this._publisher});
+  MangaService({required this.workspace, required this._publisher, this.challengeBridge});
 
   static const serviceId = 'manga';
 
   static Future<MangaService> open(
     ToolboxServiceContext context,
-    MangaWorkspaceFactory? openWorkspace,
-  ) async {
+    MangaWorkspaceFactory? openWorkspace, {
+    MangaChallengeBridgePort? challengeBridge,
+  }) async {
     if (openWorkspace == null) throw const ToolboxException('漫画服务尚未配置');
     final workspace = await openWorkspace(
       Directory(path.join(context.base.path, serviceId)),
@@ -31,14 +36,37 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     return MangaService(
       workspace: workspace,
       publisher: context.downloads.publisher,
+      challengeBridge: challengeBridge,
     );
   }
 
   final MangaWorkspacePort workspace;
+  final MangaChallengeBridgePort? challengeBridge;
   final ToolboxFilePublisher _publisher;
   Future<void>? _shutdown;
   Future<void>? _clearing;
   Completer<void>? _publishing;
+
+  final _oauth = StreamController<MangaOAuthEvent>.broadcast();
+  Stream<MangaOAuthEvent> get oauthEvents => _oauth.stream;
+
+  Future<String?> _completeOAuth(MangaTrackerProvider provider, Uri uri) async {
+    if (_shutdown != null) return null;
+    _oauth.add((provider: provider, busy: true, connected: null));
+    bool? connected;
+    try {
+      await workspace.completeTrackerOAuth(provider, uri, fromDeepLink: true);
+      connected = true;
+      return '${provider.displayName} 已连接';
+    } catch (error, stack) {
+      if (error is MangaRemoteException && error.code == MangaErrorCode.cancelled) return null;
+      campusLog('[Manga] action=oauth errorType=${error.runtimeType}\n$stack');
+      connected = false;
+      return '${provider.displayName} 授权未完成，请重新发起';
+    } finally {
+      if (_shutdown == null) _oauth.add((provider: provider, busy: false, connected: connected));
+    }
+  }
 
   int _restoreRevision = 0;
   int get restoreRevision => _restoreRevision;
@@ -165,6 +193,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   Future<void> _finish({required bool clear}) async {
     // 工作区关闭时会回收缓存，先等原生完成读取。
     await _publishing?.future;
+    await _oauth.close();
     try {
       if (clear) {
         await workspace.clearData();
@@ -174,5 +203,79 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     } finally {
       dispose();
     }
+  }
+}
+
+typedef MangaOAuthEvent = ({MangaTrackerProvider provider, bool busy, bool? connected});
+
+/// 跟随设备级百宝箱存活。只在确有回调时按需打开漫画工作区，前后台切换先暂存再校验。
+final class MangaOAuthInbox {
+  MangaOAuthInbox({required this.canConsume, required this.openService, required this.onResult});
+
+  final bool Function() canConsume;
+  final Future<MangaService> Function() openService;
+  final ValueChanged<String> onResult;
+  StreamSubscription<Uri>? _subscription;
+  // 系统可能先投递热启动事件再交付冷启动地址，不能让旧地址替换新一轮授权。
+  final _pending = <Uri, MangaTrackerProvider>{};
+  Timer? _expiry;
+  bool _running = false;
+
+  Future<void> listen(MangaOAuthCallbackPort port) async {
+    _subscription = port.callbacks.listen(_receive, onError: _failed);
+    try {
+      final pending = await port.takePendingCallback();
+      if (pending != null) _receive(pending);
+    } catch (error, stack) {
+      _failed(error, stack);
+    }
+  }
+
+  void _failed(Object error, StackTrace stack) {
+    campusLog('[Manga] action=oauthCallback errorType=${error.runtimeType}\n$stack');
+  }
+
+  void _receive(Uri uri) {
+    final provider = MangaTrackerProvider.callbackProvider(uri);
+    if (_subscription == null || provider == null) return;
+    if (_pending.length >= 16) _pending.remove(_pending.keys.first);
+    _pending[uri] = provider;
+    _expiry ??= Timer(const Duration(minutes: 10), _clear);
+    resume();
+  }
+
+  void resume() {
+    if (!_running && _pending.isNotEmpty && canConsume()) unawaited(_drain());
+  }
+
+  Future<void> _drain() async {
+    _running = true;
+    try {
+      final service = await openService();
+      while (_subscription != null && _pending.isNotEmpty && canConsume()) {
+        final uri = _pending.keys.first;
+        final message = await service._completeOAuth(_pending.remove(uri)!, uri);
+        if (_subscription != null && message != null && canConsume()) onResult(message);
+      }
+    } catch (error, stack) {
+      _clear();
+      _failed(error, stack);
+    } finally {
+      _running = false;
+      if (_pending.isEmpty) _clear();
+    }
+  }
+
+  void _clear() {
+    _expiry?.cancel();
+    _expiry = null;
+    _pending.clear();
+  }
+
+  void dispose() {
+    final subscription = _subscription;
+    _subscription = null;
+    _clear();
+    unawaited(subscription?.cancel().catchError(_failed));
   }
 }

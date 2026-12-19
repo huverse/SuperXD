@@ -32,6 +32,9 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<!-- 回调分别交给原生插件，含授权参数的链接不进入 Flutter 路由。 -->
+	<key>FlutterDeepLinkingEnabled</key>
+	<false/>
 	<!-- 住理生活的支付宝付款：付完从支付宝回到本应用的 scheme（tobias 按 CFBundleURLName 为 alipay 的这一项取；用 bundle id，开发包与 Alpha 包各回各的），与能问支付宝装没装。 -->
 	<key>CFBundleURLTypes</key>
 	<array>
@@ -43,6 +46,16 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>manga_oauth</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>superxd-manga</string>
 			</array>
 		</dict>
 	</array>

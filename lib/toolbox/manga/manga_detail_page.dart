@@ -221,7 +221,15 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   Future<void> _refresh(MangaRecord book) async {
     setState(() => _refreshing = true);
     try {
-      await _save(() => _workspace.refreshRemoteManga(book.id), '章节已刷新', resetPage: true);
+      await _save(
+        () => mangaManualRead(
+          context, widget.service.challengeBridge, widget.runtime.displayOrientation,
+          () => _workspace.refreshRemoteManga(book.id),
+          saveSession: _workspace.saveSourceSession,
+        ),
+        '章节已刷新',
+        resetPage: true,
+      );
     } finally {
       if (mounted) setState(() => _refreshing = false);
     }

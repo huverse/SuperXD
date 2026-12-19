@@ -22,6 +22,7 @@ class MangaReaderViewport extends StatefulWidget {
     required this.controller,
     required this.onToggleOverlay,
     required this.onPageActions,
+    this.onVerify,
     this.hinge,
   });
 
@@ -29,6 +30,7 @@ class MangaReaderViewport extends StatefulWidget {
   final MangaReaderController controller;
   final VoidCallback onToggleOverlay;
   final ValueChanged<int> onPageActions;
+  final ValueChanged<int>? onVerify;
 
   @override
   State<MangaReaderViewport> createState() => _MangaReaderViewportState();
@@ -68,6 +70,15 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
   void _detach(MangaReaderController reader) {
     reader.onStep = null;
     reader.onScrollBy = null;
+  }
+
+  Widget _retry(int index) {
+    final verify = widget.onVerify != null && _reader.pageChallenge(index) != null;
+    return FilledButton.tonalIcon(
+      onPressed: verify ? () => widget.onVerify!(index) : () => _reader.retryPage(index),
+      icon: CampusIcon(verify ? CampusIcons.web : CampusIcons.sync),
+      label: Text(verify ? '进行验证' : '重新加载'),
+    );
   }
 
   @override
@@ -367,11 +378,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
                             rect: page.bounds.intersect(Offset.zero & size),
                             child: Center(
                               child: _reader.pageFailed(page.index)
-                                  ? FilledButton.tonalIcon(
-                                      onPressed: () => _reader.retryPage(page.index),
-                                      icon: const CampusIcon(CampusIcons.sync),
-                                      label: const Text('重新加载'),
-                                    )
+                                  ? _retry(page.index)
                                   : CampusLoader(color: bg.computeLuminance() > .5 ? Colors.black : Colors.white),
                             ),
                           ),

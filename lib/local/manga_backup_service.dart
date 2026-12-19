@@ -140,6 +140,7 @@ final class MangaBackupService {
   Future<MangaRestoreSummary> restoreBackup(
     MangaBackupPlan plan, {
     MangaSidecarPayload? sidecar,
+    bool preferRemote = false,
   }) async {
     final staged = _staged;
     if (staged == null || !identical(staged.plan, plan)) {
@@ -159,7 +160,7 @@ final class MangaBackupService {
       await _db.checkpoint();
       try {
         await _db.close();
-        final result = await _mergeAndReplace(plan, staged.file, sidecar);
+        final result = await _mergeAndReplace(plan, staged.file, sidecar, preferRemote);
         campusLog('[MangaBackup] action=restored books=${result.mangaCount}');
         return result;
       } catch (error, stack) {
@@ -180,6 +181,7 @@ final class MangaBackupService {
     MangaBackupPlan plan,
     File input,
     MangaSidecarPayload? sidecar,
+    bool preferRemote,
   ) async {
     if (await _bak.exists()) throw StateError('书库待回滚');
     await _shadow.create();
@@ -195,7 +197,7 @@ final class MangaBackupService {
     try {
       summary = await shadow.raw.transaction((tx) async {
         final digest = _DigestSink();
-        final result = await MangaBackupMerge(tx)
+        final result = await MangaBackupMerge(tx, preferRemote: preferRemote)
             .restore(digest.read(input), _codec, plan.report);
         if (digest.value != plan.plan.input.sha256) {
           throw StateError('备份内容有变化，请重新预检');

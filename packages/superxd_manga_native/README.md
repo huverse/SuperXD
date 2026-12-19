@@ -25,6 +25,15 @@ SuperXD 通过 path 依赖接入的纯 Dart FFI 包，提供本机归档读写�
 - JPEG XL 内存管理器另行限制解码器托管的分配量，探测上限为 1 MiB，解码取 1 MiB 与 maxWorkingBytes 中的较大值。整图 RGBA 缓冲仍须满足 maxWorkingBytes。
 - C 端所有权见 src/sxd_manga_native.h。Dart 封装复制列表与像素后释放原生资源。失败通过 MangaNativeException.status 上报，不带原始路径或第三方诊断文本。
 
+# 声明式分块
+
+- 解码文件和内存时可传 MangaNativeDescrambleSpec。应用侧的 MangaImageDescrambleSpec 负责解析 pages 或 getPageList 返回的页面对象，url 或 uri 二选一，可选 descramble。原始字符串页面仍有效。
+- grid 使用 rows 与 cols，fixedTile 使用 tileWidth 与 tileHeight，stripHorizontal 和 stripVertical 使用 slices。完整块数为 1 到 4096。keepTrailing 保留右边和底边的零散像素，includeInLast 把余量并入最后一行或列，随块移动。源块按行或列无法无损铺满时拒绝。
+- order 必须是从零开始的完整置换。mapping 默认 destToSrc，目标序号查源序号。srcToDest 则按源序号查目标序号。transform 可以取统一值或按目标序号逐块指定 none、flipH、flipV、rot90、rot180、rot270。
+- 也可用 seedShuffle 代替 order，指定 algorithm 和 seed。维度可在 seedShuffle 里按 rows、cols 或 sliceCount 给出。整数种子取低 32 位，字符串种子取 UTF-8 的 MD5 前四字节小端值。md5Strip 一律按字符串归一化后使用 lcg32。离线只保存归一化种子。
+- lcg32、xorshift32 与 mulberry32 的无符号 32 位序列见 sxd_manga_descramble.c。使用降序 Fisher–Yates，每步以 next 对剩余项数取余。固定向量和像素对照见 manga_native_test.dart。
+- 样点以目标瓦片原点为准。布局表、命中的块和临时区域计入 maxWorkingBytes。顺序 PNG 和 JPEG 在一次扫描中收集目标样点，WebP 和 JPEG 2000 仅合批有界区域，其它整帧格式仍须满足原有预算。
+
 # 来源、许可与升级
 
 1. 逐个核实官方发布版本或完整提交、归档下载地址和 SHA-256，更新 SOURCES_UPSTREAM.json 与同顺序的 SOURCES_SHA256SUMS。后者每行是小写哈希、两个空格和文件名。在源码包目录运行 sha256sum -c 指向该清单可复验实物。源码包及解压目录留在构建缓存。

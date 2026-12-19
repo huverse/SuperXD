@@ -17,7 +17,7 @@ const _shikiStates = ['', 'watching', 'completed', 'on_hold', 'dropped', 'planne
 // 授权端点固定在客户端，账号数据和回调都不能改变交换地址。
 const _oauth = {
   _bangumi: ('https://bgm.tv', '/oauth/authorize', '/oauth/access_token'),
-  _baka: ('https://mangabaka.dev/auth', '/oauth2/authorize', '/oauth2/token'),
+  _baka: ('https://$mangaBakaHost/auth', '/oauth2/authorize', '/oauth2/token'),
   _ani: ('https://anilist.co', '/api/v2/oauth/authorize', '/api/v2/oauth/token'),
   _mal: ('https://myanimelist.net', '/v1/oauth2/authorize', '/v1/oauth2/token'),
   _shiki: ('https://shikimori.one', '/oauth/authorize', '/oauth/token'),
@@ -31,7 +31,7 @@ bool _wholeChapter(MangaTrackerProvider p) => p == _ani || !p.supportsDecimalCha
 const _bakaStates = ['', 'reading', 'completed', 'paused', 'dropped', 'plan_to_read', 'rereading', 'considering'];
 
 typedef _Tokens = ({String access, String? refresh, DateTime? expires});
-typedef _PendingAuth = ({MangaTrackerOAuthChallenge challenge, String verifier, String clientId, Timer expiry});
+const _oauthValidity = Duration(minutes: 10);
 
 /// 单个授权代次中的一次操作。关闭工作区或解绑账号时可取消并等待最后一次存储写回。
 final class _TrackerCall {
@@ -51,7 +51,7 @@ mixin _TrackerService on _ExtensionService {
   DateTime Function() get _clock;
   Future<bool> Function(Uri)? get _launchExternal;
 
-  final _auth = <MangaTrackerProvider, _PendingAuth>{};
+  final _oauthExpiry = <MangaTrackerProvider, Timer>{};
   final _cooldown = <MangaTrackerProvider, DateTime>{};
   final _calls = <_TrackerCall>{};
   final _refreshing = <MangaTrackerProvider, Future<MangaTrackerTokenRecord>>{};
@@ -92,10 +92,10 @@ mixin _TrackerService on _ExtensionService {
   }
 
   Future<void> _stopTrackers() async {
-    for (final pending in _auth.values) {
-      pending.expiry.cancel();
+    for (final timer in _oauthExpiry.values) {
+      timer.cancel();
     }
-    _auth.clear();
+    _oauthExpiry.clear();
     for (final call in _calls) {
       call.cancel();
     }
@@ -110,9 +110,11 @@ mixin _TrackerService on _ExtensionService {
     MangaTrackerProvider provider, {
     String? clientId,
     Uri? redirectUri,
-  }) async {
-    if (_closed || _authChanging.containsKey(provider)) throw _cancelled;
-    if (!provider.supportsOAuthPkce || !_http.network.allows(NetworkService.mangaBrowse)) throw _restricted;
+  }) => _call(provider, (call) => _startOAuth(call, clientId, redirectUri), write: true);
+
+  Future<MangaTrackerOAuthChallenge> _startOAuth(_TrackerCall call, String? clientId, Uri? redirectUri) async {
+    final provider = call.provider;
+    if (!provider.supportsOAuthPkce) throw _restricted;
     final (issuer, authorize, _) = _oauth[provider]!;
     final plain = provider == _mal;
     final id = clientId?.trim().isNotEmpty == true
@@ -128,11 +130,10 @@ mixin _TrackerService on _ExtensionService {
     if (id.isEmpty || id.length > 512 || RegExp(r'[\x00-\x20\x7f]').hasMatch(id)) {
       throw const MangaRemoteException('请填写应用的 Client ID', code: MangaErrorCode.unauthorized);
     }
-    final redirect = Uri.parse('superxd-manga://oauth/${provider.name.toLowerCase()}');
+    final redirect = provider.oauthRedirect;
     if (redirectUri != null && redirectUri != redirect) throw _badCallback;
     final state = base64UrlNoPad(secureRandomBytes(32));
     final verifier = base64UrlNoPad(secureRandomBytes(32));
-    const validity = Duration(minutes: 10);
     final challenge = MangaTrackerOAuthChallenge(
       provider: provider,
       authorizationUrl: Uri.parse('$issuer$authorize').replace(
@@ -149,69 +150,93 @@ mixin _TrackerService on _ExtensionService {
       ),
       redirectUri: redirect,
       state: state,
-      expiresAt: _clock().toUtc().add(validity),
+      expiresAt: _clock().toUtc().add(_oauthValidity),
     );
-    _auth.remove(provider)?.expiry.cancel();
-    final expiry = Timer(validity, () => _auth.remove(provider));
-    _auth[provider] = (challenge: challenge, verifier: verifier, clientId: id, expiry: expiry);
+    // 每个服务只有一份待办。先提交安全存储，再离开应用。换票和重新发起共用写锁。
+    await _trackerVault.savePending(provider, (
+      stateHash: sha256.convert(ascii.encode(state)).toString(),
+      verifier: verifier,
+      clientId: id,
+      expiresAt: challenge.expiresAt,
+    ));
+    _oauthExpiry.remove(provider)?.cancel();
     try {
+      _checkTracker(call);
+      _oauthExpiry[provider] = Timer(_oauthValidity, () => unawaited(_expireOAuth(provider, challenge.expiresAt)));
       final launch = _launchExternal;
       if (launch != null && !await launch(challenge.authorizationUrl).timeout(const Duration(seconds: 10))) {
         throw _trackerFailure;
       }
+      _checkTracker(call);
       return challenge;
     } catch (error, stack) {
-      if (_auth[provider]?.challenge == challenge) _auth.remove(provider)?.expiry.cancel();
+      _oauthExpiry.remove(provider)?.cancel();
+      await _trackerVault.discardPending(provider);
       campusLog('[MangaTracker] action=browser errorType=${error.runtimeType}\n$stack');
       throw const MangaRemoteException('无法打开授权页面');
     }
   }
 
-  Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri) =>
+  Future<void> _expireOAuth(MangaTrackerProvider provider, DateTime expiresAt) async {
+    try {
+      await _call(provider, (_) async {
+        if (_oauthExpiry[provider]?.isActive != false || _clock().isBefore(expiresAt)) return;
+        _oauthExpiry.remove(provider);
+        await _trackerVault.discardPending(provider);
+      }, write: true);
+    } catch (error, stack) {
+      campusLog('[MangaTracker] action=expire errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri, {bool fromDeepLink = false}) =>
       _call(provider, (call) async {
-        // 校验前就消费，失败、并发提交或交换超时都不能重用。
-        final pending = _auth.remove(provider);
-        pending?.expiry.cancel();
-        if (pending == null ||
-            callbackUri.toString().length > 8192 ||
-            callbackUri.hasFragment ||
-            callbackUri.toString().split('?').first != pending.challenge.redirectUri.toString() ||
-            !_clock().isBefore(pending.challenge.expiresAt)) {
-          throw _badCallback;
-        }
-        late final Map<String, List<String>> fields;
+        final pending = await _trackerVault.readPending(provider);
+        if (pending == null) throw _cancelled;
+        final remaining = pending.expiresAt.difference(_clock());
+        final expired = remaining <= Duration.zero || remaining > _oauthValidity;
+        Map<String, List<String>> fields = const {};
         try {
-          fields = callbackUri.queryParametersAll;
+          fields = callbackUri.hasQuery ? callbackUri.queryParametersAll : Uri(query: callbackUri.fragment).queryParametersAll;
         } on FormatException {
-          throw _badCallback;
+          // 无法解析时没有可匹配的状态，不能误删其它浏览器发起的授权。
         }
+        final states = fields['state'];
+        final matches = MangaTrackerProvider.callbackProvider(callbackUri) == provider &&
+            states != null && states.length == 1 && sha256.convert(utf8.encode(states.single)).toString() == pending.stateHash;
+        // 系统入口可能收到过时或伪造的回调。手动提交则沿用原来的一次性约定。
+        if (fromDeepLink && !expired && !matches) throw _cancelled;
+        _oauthExpiry.remove(provider)?.cancel();
+        await _trackerVault.discardPending(provider);
+        if (expired || !matches || callbackUri.hasQuery == callbackUri.hasFragment) throw _badCallback;
         final issuer = _oauth[provider]!.$1;
+        final code = fields['code']?.first;
         if (fields.values.any((values) => values.length != 1) ||
             fields.containsKey('error') ||
             fields.containsKey('iss') && fields['iss']!.single != issuer ||
-            fields['state']?.single != pending.challenge.state ||
-            fields['code']?.single.trim().isNotEmpty != true) {
+            code == null || code.isEmpty || RegExp(r'[^\x21-\x7e]').hasMatch(code)) {
           throw _badCallback;
         }
         final tokens = await _exchange(call, {
           'grant_type': 'authorization_code',
           'client_id': pending.clientId,
-          'redirect_uri': pending.challenge.redirectUri.toString(),
-          'code': fields['code']!.single,
+          'redirect_uri': provider.oauthRedirect.toString(),
+          'code': code,
           'code_verifier': pending.verifier,
         });
         final record = await _verifyToken(
           call,
           tokens,
           clientId: pending.clientId,
-          redirectUri: pending.challenge.redirectUri,
+          redirectUri: provider.oauthRedirect,
         );
         return _connect(call, record);
       }, write: true);
 
   Future<MangaTrackerAccountSummary> connectTrackerToken(MangaTrackerProvider provider, String token) =>
       _call(provider, (call) async {
-        _auth.remove(provider)?.expiry.cancel();
+        _oauthExpiry.remove(provider)?.cancel();
+        await _trackerVault.discardPending(provider);
         final record = await _verifyToken(call, (access: _secret(token.trim()), refresh: null, expires: null));
         return _connect(call, record);
       }, write: true);
@@ -235,7 +260,7 @@ mixin _TrackerService on _ExtensionService {
   Future<void> disconnectTracker(MangaTrackerProvider provider) async {
     if (_closed || _authChanging.containsKey(provider)) throw _cancelled;
     _authChanging[provider] = Completer<void>();
-    _auth.remove(provider)?.expiry.cancel();
+    _oauthExpiry.remove(provider)?.cancel();
     try {
       final calls = _calls.where((c) => c.provider == provider).toList();
       for (final call in calls) {
@@ -290,12 +315,25 @@ mixin _TrackerService on _ExtensionService {
     _TrackerCall call,
     String method,
     Uri uri, {
-    String? bearer,
+    MangaTrackerTokenRecord? account,
+    String? verifyingToken,
+    bool personalToken = false,
     Object? json,
     Map<String, String>? form,
     bool auth = false,
   }) async {
     _checkTracker(call);
+    final access = account?.accessToken ?? verifyingToken;
+    if (call.provider == _baka) {
+      // 历史域名仅用于本机解析作品编号。令牌交换和 API 凭据不能跨主机。
+      final (issuer, _, token) = _oauth[_baka]!;
+      final allowed = form != null
+          ? uri == Uri.parse('$issuer$token')
+          : uri.scheme == 'https' && uri.authority == mangaBakaApiHost && uri.path.startsWith('/v1/');
+      if (!allowed) throw _restricted;
+    }
+    // MangaBaka 的个人令牌和 OAuth 令牌对应互斥的两种请求头。
+    final apiKey = call.provider == _baka && (personalToken || account?.authMode == MangaTrackerAuthMode.personalToken);
     final until = _cooldown[call.provider];
     if (until != null && _clock().isBefore(until)) throw _limited(until);
     try {
@@ -306,7 +344,8 @@ mixin _TrackerService on _ExtensionService {
         headers: {
           'Accept': 'application/json',
           'User-Agent': 'SuperXD/2.0 (https://github.com/huverse/SuperXD)',
-          if (bearer != null) 'Authorization': 'Bearer $bearer',
+          if (access != null)
+            if (apiKey) 'x-api-key': access else 'Authorization': 'Bearer $access',
           if (form != null) 'Content-Type': 'application/x-www-form-urlencoded',
           if (json != null) 'Content-Type': 'application/json',
         },
@@ -377,7 +416,7 @@ mixin _TrackerService on _ExtensionService {
   }) async {
     final url = switch (call.provider) {
       _bangumi => 'https://api.bgm.tv/v0/me',
-      _baka => 'https://api.mangabaka.dev/v1/me',
+      _baka => 'https://$mangaBakaApiHost/v1/my/profile',
       _ani => 'https://graphql.anilist.co',
       _mal => 'https://api.myanimelist.net/v2/users/@me',
       _shiki => 'https://shikimori.one/api/users/whoami',
@@ -391,14 +430,15 @@ mixin _TrackerService on _ExtensionService {
       Uri.parse(url),
       json: ani ? const {'query': 'query Viewer { Viewer { id name } }'} : null,
       auth: true,
-      bearer: tokens.access,
+      verifyingToken: tokens.access,
+      personalToken: clientId == null,
     );
     _success(response);
     final body = _object(response);
     final data = ani ? _fields(body['Viewer']) : body;
     final id = switch (call.provider) {
       _bangumi => data['username'] ?? data['id'],
-      _baka => data['id'] ?? data['username'],
+      _baka => data['id'] ?? data['user_id'] ?? data['sub'] ?? data['username'],
       _updates => data['user_id'] ?? data['id'],
       _ => data['id'],
     };
@@ -512,7 +552,7 @@ mixin _TrackerService on _ExtensionService {
 
   static String _trackingUrl(MangaTrackerProvider provider, int mediaId) => switch (provider) {
     _bangumi => 'https://bgm.tv/subject/$mediaId',
-    _baka => 'https://mangabaka.dev/$mediaId',
+    _baka => mangaBakaTrackingUrl(mediaId),
     _ani => 'https://anilist.co/manga/$mediaId',
     _mal => 'https://myanimelist.net/manga/$mediaId',
     _shiki => 'https://shikimori.one/mangas/$mediaId',
@@ -532,7 +572,7 @@ mixin _TrackerService on _ExtensionService {
     final response = await _authenticated(call, (account) {
       credentials = account;
       Future<http.Response> search(Uri url, [_Fields? body]) =>
-          _request(call, body == null ? 'GET' : 'POST', url, json: body, bearer: account.accessToken);
+          _request(call, body == null ? 'GET' : 'POST', url, json: body, account: account);
       return switch (provider) {
         _bangumi => search(Uri.https('api.bgm.tv', '/v0/search/subjects'), {
           'keyword': text,
@@ -540,7 +580,7 @@ mixin _TrackerService on _ExtensionService {
             'type': [1],
           },
         }),
-        _baka => search(Uri.https('api.mangabaka.dev', '/v1/series/search', {'q': text})),
+        _baka => search(Uri.https(mangaBakaApiHost, '/v1/series/search', {'q': text})),
         _ani => search(Uri.parse('https://graphql.anilist.co'), {
           'query': r'''query Search($search: String!) {
                 Page(perPage: 50) { media(type: MANGA, search: $search) {
@@ -654,7 +694,7 @@ mixin _TrackerService on _ExtensionService {
           call,
           'POST',
           Uri.parse('https://graphql.anilist.co'),
-          bearer: account.accessToken,
+          account: account,
           json: {
             'query': r'''query Entry($userId: Int!, $mediaId: Int!) {
             MediaList(userId: $userId, mediaId: $mediaId, type: MANGA) {
@@ -668,7 +708,7 @@ mixin _TrackerService on _ExtensionService {
       }
       final uri = switch (provider) {
         _bangumi => Uri.https('api.bgm.tv', '/v0/users/$owner/collections/$id'),
-        _baka => Uri.https('api.mangabaka.dev', '/v1/my/library/$id'),
+        _baka => Uri.https(mangaBakaApiHost, '/v1/my/library/$id'),
         _mal => Uri.https('api.myanimelist.net', '/v2/manga/$id', {'fields': 'my_list_status,num_chapters'}),
         _shiki => Uri.https('shikimori.one', '/api/v2/user_rates', {
           'user_id': owner,
@@ -678,7 +718,7 @@ mixin _TrackerService on _ExtensionService {
         _updates => Uri.https('api.mangaupdates.com', '/v1/lists/series/$id'),
         _ => throw _restricted,
       };
-      return _request(call, 'GET', uri, bearer: account.accessToken);
+      return _request(call, 'GET', uri, account: account);
     });
     _checkTracker(call);
     if (response.statusCode == 404) return null;
@@ -916,7 +956,7 @@ mixin _TrackerService on _ExtensionService {
           call,
           'GET',
           Uri.https('api.mangaupdates.com', '/v1/lists/${entry.status}'),
-          bearer: account.accessToken,
+          account: account,
         ),
       );
       _success(response);
@@ -996,10 +1036,9 @@ mixin _TrackerService on _ExtensionService {
   ) {
     final id = entry.mediaId;
     final score = entry.score.toInt();
-    final bearer = account.accessToken;
     String date(DateTime value) => formatCampusDate(campusInstant(value));
     Future<http.Response> send(String url, Object json, {String method = 'POST'}) =>
-        _request(call, method, Uri.parse(url), bearer: bearer, json: json);
+        _request(call, method, Uri.parse(url), account: account, json: json);
     switch (entry.provider) {
       case _bangumi:
         return send('https://api.bgm.tv/v0/users/-/collections/$id', {
@@ -1009,7 +1048,7 @@ mixin _TrackerService on _ExtensionService {
           'private': entry.private,
         });
       case _baka:
-        return send('https://api.mangabaka.dev/v1/my/library/$id', {
+        return send('https://$mangaBakaApiHost/v1/my/library/$id', {
           'progress_chapter': progress,
           if (!automatic) ...{
             'state': _bakaStates[entry.status],
@@ -1050,7 +1089,7 @@ mixin _TrackerService on _ExtensionService {
           call,
           'PUT',
           Uri.https('api.myanimelist.net', '/v2/manga/$id/my_list_status'),
-          bearer: bearer,
+          account: account,
           form: {
             'num_chapters_read': '$progress',
             if (!automatic) ...{

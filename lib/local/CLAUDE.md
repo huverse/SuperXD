@@ -12,12 +12,12 @@
 - manga_workspace.dart 用 openLocalMangaWorkspace 组合本地源、阅读页、数据库与备份服务，通过注入的端口接入远端和离线章节。工作区位于应用支持目录的 toolbox/manga，鸿蒙物理库位于系统数据库目录的同名子目录。两处都随工具清除，不进系统备份或换机迁移。
 - manga_plugin_package.dart 用 parseMangaPluginPackage 校验扩展 ZIP 的条目、压缩方式、大小、CRC 与 UTF-8，只接受清单、脚本和许可，原包摘要供签名目录复核。
 - manga_plugin_store.dart 管 plugins 下的扩展和目录原文，临时写入后改名。扩展与目录上限见 mangaPluginInstallLimit、mangaRepositoryLimit。每扩展只留当前版、上版和待审版，各仓库仅留最近目录。
-- manga_tracker_vault.dart 只在 superxd_manga_tracker 按服务保存一份核验过的令牌和账号元数据，损坏时报错并保留原件。清除漫画工具时连同其它凭据清理。
+- manga_tracker_vault.dart 在 superxd_manga_tracker 按服务保存一份已核验账号和一份限时 OAuth 待办。待办只存状态摘要、PKCE 校验串、客户端编号和过期时间，换票前取走。账号损坏时保留原件。清除漫画工具时连同其它凭据清理。
 - manga_auto_backup.dart 独立读写 maintenance_schedule.json。autobackup 私有备份复读校验后改名，原子提交 index.json 后才清理旧清单中超出 backupKeepCount 的项。
-- manga_m6_database.dart 维护单行 manga_sync_state，提取并按稳定标识合并侧车，逐日取阅读统计最大值，查询最近的桌面阅读进度。恢复只接纳白名单偏好。
+- manga_m6_database.dart 维护单行 manga_sync_state，升级保留旧强 ETag，新增兼容授权、校验类型、修改时间、密文摘要和长度。提取并按稳定标识合并侧车，逐日取阅读统计最大值，查询最近的桌面阅读进度。恢复只接纳白名单偏好。
 - manga_sidecar_codec.dart 用 SXDS1 绑定标准包摘要，口令或同步密钥独立派生，认证后限量解压。manga_sidecar_test.dart 守护往返、篡改、限额与合并。
 - manga_sync_vault.dart 在 superxd_manga_sync 和 superxd_manga_keys 各存一条配置和主密钥，损坏时报错，恢复码带校验。移除 WebDAV 配置保留密钥，清除工具时一起清除。
-- manga_m5_database.dart 管 manga_maintenance_pref 单行偏好与更新游标，manga_track_intent 按书和服务合并待同步进度，回读失败时移至队尾，解绑或更换作品时清除。以上数据和授权均不随标准包交换。
+- manga_m5_database.dart 读取追踪记录时规范化旧 MangaBaka 地址，保留备份原值。维护 manga_maintenance_pref 单行偏好与更新游标，manga_track_intent 按书和服务合并待同步进度，回读失败时移至队尾，解绑或更换作品时清除。以上数据和授权均不随标准包交换。
 - manga_reading_daily 按校园日界保留最近 366 个阅读日，随清空历史清除。旧历史按章将时长与页码计入末次阅读日。日增量和完成时的追踪意向与进度同事务，隐身不写入。
 - manga_source_vault.dart 用 superxd_manga_source 按实例保存一份敏感偏好，读取失败保留原件。撤销安装清理对应实例，工具清除时连同扩展目录与远端凭据一起清理。
 - manga_extension_database.dart 管漫画库升级与检索回填。manga_search_overflow 只为升级时索引超长的旧字段保存按内容去重的固定副本，随工具清除。常规更新只写单行。
@@ -25,6 +25,7 @@
 - 受信实例与书章绑定独立核对。syncPluginManga 和 syncRemoteManga 共用增量写入，按近期上传日期预测下次更新，日历按校园时区分日。
 - 迁源按章节主键分批定位可见章节。manga_migration_log 与 manga_migration_chapter 保留最近十次迁源改动的撤销快照，清理封面时核对所有引用。
 - manga_remote_vault.dart 通过 superxd_manga_remote 保存服务地址、凭据与 OPDS 完整链接，读取失败保留原数据，不回退到明文。删除实例清对应配置，清除工具数据时调用 deleteAll。
+- manga_offline_store.dart 按章将脱敏的 SuperXD-layout.json 写入离线目录或 CBZ，限额见 MangaPageLayouts.maxBytes，随章节回收。manga_reader_codec.dart 由页句柄把相同声明交给原生瓦片解码。
 - manga_offline_store.dart 管 staging 暂存、offline 已发布章节和 cache/pages 读图缓存。续传复核页摘要，开库回收孤立文件。缓存上限见 pageCacheLimit 和 _maxCacheEntries，隐身只用随租约释放的暂存。
 - CBZ 用 writeCbz，超过 _nativeCbzBytes 时流式写入，避免整章常驻内存。ComicInfo.xml 只含页数，原生复检归档后同盘改名。关闭 CBZ 后按私有目录发布。
 - openChapter 仅排队查询位置与建立会话。每次开章重新枚举，重扫、恢复或关库会取消枚举。最近三章以弱引用复用会话页清单，最后一个阅读租约释放后才能清理章节。
@@ -47,7 +48,7 @@
 - manga_local_metadata.dart 解析 ComicInfo.xml 与 details.json，大小上限见 MangaLocalMetadata.maxBytes，拒绝文档类型声明与外部实体。归档内文件由 MangaNativeArchiveAdapter.readEntry 在租约内读取。
 - manga_local_store.dart 按书名目录和章节相对路径更新本地源、汉化组与摘要。重扫保留缺失章节、进度、笔记和分类。
 - manga_backup_service.dart 暂存并预检备份，核对文件摘要与书库代次。影子库用唯一文件名，避免鸿蒙复用主库连接。影子事务完成合并和完整性检查后关库替换，保留 .bak 供失败或中断后回滚。
-- manga_backup_merge.dart 按分类名称映射，合并进度、历史与追踪记录。影子恢复保留本机阅读偏好，已扫描的本地图书可补入缺失的阅读设置。备份页码领先时丢弃过期锚点。
+- manga_backup_merge.dart 按分类名称映射，合并进度、历史与追踪记录。仅经 WebDAV 冲突二次确认时按远端覆盖同书章的笔记、收藏、进度与书签。影子恢复保留本机阅读偏好，已扫描的本地图书可补入缺失的阅读设置。备份页码领先时丢弃过期锚点。
 - 同包内同章的历史时长先合计，再与本机取较大值，缺章跳过。
 - 预检按书核对同一追踪器的远端作品编号冲突，暂存身份数上限见 _trackerLimit，语言标签长度限制见 _language。
 - 仓库和偏好隔离到 backup_review_item，按摘要去重，可单独清除。只存标识摘要、类型、展示标签与敏感标记，不存偏好值或签名键。
@@ -153,7 +154,7 @@
 
 # 测试
 
-- manga_native_test.dart 用真实小归档和图像验证原生桥、格式探测、瓦片输出、预算、取消与临时副本清理。
+- manga_native_test.dart 用真实小归档和图像验证原生桥、格式探测、瓦片重组、预算、取消与临时副本清理。manga_native_image_support.dart 逐行生成无损长图并提供像素对照。
 - manga_reader_codec_test.dart 运行时生成长图，验证原生瓦片解码、图片 EPUB、取消和重复开关时的资源回收。
 - manga_reader_persistence_test.dart 验证旧库升级、备份中的 viewer_flags、锚点与时长、隐身零写入及从原页设封面。
 - manga_tachibk_codec_test.dart 验证流式互操作、历史字段与默认值、损坏和超限输入。有 protoc 时交叉核对线格式。

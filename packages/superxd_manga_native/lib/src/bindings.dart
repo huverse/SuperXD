@@ -74,6 +74,33 @@ final class _TileRequest extends Struct {
   external int maxWorkingBytes;
 }
 
+final class _DescrambleSpec extends Struct {
+  @Uint32()
+  external int mode;
+  @Uint32()
+  external int rows;
+  @Uint32()
+  external int cols;
+  @Uint32()
+  external int tileWidth;
+  @Uint32()
+  external int tileHeight;
+  @Uint32()
+  external int mapping;
+  @Uint32()
+  external int remainder;
+  @Uint32()
+  external int algorithm;
+  @Uint32()
+  external int seed;
+  @Uint32()
+  external int orderCount;
+  @Uint32()
+  external int transformCount;
+  external Pointer<Uint32> order;
+  external Pointer<Uint32> transforms;
+}
+
 final class _DecodedTile extends Struct {
   external Pointer<Uint8> pixels;
   @Size()
@@ -260,6 +287,39 @@ external int _imageDecodeTileMemory(
 external int _imageDecodeTileFile(
   Pointer<Utf8> path,
   Pointer<_TileRequest> request,
+  Pointer<Int32> cancelFlag,
+  Pointer<_DecodedTile> outTile,
+  Pointer<Utf8> errBuf,
+  int errCap,
+);
+
+@Native<
+  Int32 Function(
+    Pointer<Uint8>, Size, Pointer<_TileRequest>, Pointer<_DescrambleSpec>,
+    Pointer<Int32>, Pointer<_DecodedTile>, Pointer<Utf8>, Size,
+  )
+>(symbol: 'sxd_manga_image_decode_tile_memory_descrambled')
+external int _imageDecodeTileMemoryDescrambled(
+  Pointer<Uint8> data,
+  int length,
+  Pointer<_TileRequest> request,
+  Pointer<_DescrambleSpec> spec,
+  Pointer<Int32> cancelFlag,
+  Pointer<_DecodedTile> outTile,
+  Pointer<Utf8> errBuf,
+  int errCap,
+);
+
+@Native<
+  Int32 Function(
+    Pointer<Utf8>, Pointer<_TileRequest>, Pointer<_DescrambleSpec>,
+    Pointer<Int32>, Pointer<_DecodedTile>, Pointer<Utf8>, Size,
+  )
+>(symbol: 'sxd_manga_image_decode_tile_file_descrambled')
+external int _imageDecodeTileFileDescrambled(
+  Pointer<Utf8> path,
+  Pointer<_TileRequest> request,
+  Pointer<_DescrambleSpec> spec,
   Pointer<Int32> cancelFlag,
   Pointer<_DecodedTile> outTile,
   Pointer<Utf8> errBuf,

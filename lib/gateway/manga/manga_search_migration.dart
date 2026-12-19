@@ -109,6 +109,7 @@ mixin _SearchMigration on _ExtensionService {
         hit = MangaAggregateSearchHit(
           source: source,
           error: error is MangaRemoteException ? error.code : MangaErrorCode.corrupt,
+          challenge: error is MangaRemoteException ? error.challenge : null,
         );
       }
       if (_closed || stop.isCompleted) return;

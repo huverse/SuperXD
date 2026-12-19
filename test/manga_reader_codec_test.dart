@@ -6,15 +6,24 @@ import 'dart:typed_data';
 
 import 'package:archive/archive.dart' show getCrc32;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_geometry.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
+import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
+import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/local/manga_workspace.dart';
 import 'package:superxd_manga_native/superxd_manga_native.dart';
+
+import 'manga_native_image_support.dart';
 
 const _native = MangaNativeBridge();
 const _pixel = MangaReaderTileSpec(source: (x: 1, y: 1, width: 1, height: 1));
@@ -48,44 +57,6 @@ Future<void> _holdSlot(bool giant, SendPort ready) => MangaNativeImageService.ru
     release.close();
   }
 }, giant: giant);
-
-// 64 行循环一次，颜色随横纵坐标变化，便于发现取错页、跨行偏移、忽略采样或遗漏预乘。
-// 分段压缩，不在构造夹具时分配整图 RGBA。每行首字节为 PNG 过滤器 0。
-Uint8List _strip(int width, int height) {
-  final stride = 1 + width * 4;
-  final rows = Uint8List(stride * 64);
-  for (var y = 0; y < 64; y++) {
-    for (var x = 0; x < width; x++) {
-      final offset = y * stride + 1 + x * 4;
-      rows[offset] = 200;
-      rows[offset + 1] = 2 * y;
-      rows[offset + 2] = 2 * (x % 128);
-      rows[offset + 3] = 128;
-    }
-  }
-  final png = BytesBuilder()..add([137, 80, 78, 71, 13, 10, 26, 10]);
-  Uint8List u32(int n) => (ByteData(4)..setUint32(0, n)).buffer.asUint8List();
-  void chunk(String type, List<int> bytes) {
-    png
-      ..add(u32(bytes.length))
-      ..add(type.codeUnits)
-      ..add(bytes)
-      ..add(u32(getCrc32(bytes, getCrc32(type.codeUnits))));
-  }
-
-  chunk('IHDR', [...u32(width), ...u32(height), 8, 6, 0, 0, 0]);
-  final sink = ZLibEncoder(level: 1).startChunkedConversion(
-    ByteConversionSink.withCallback((data) {
-      chunk('IDAT', data);
-    }),
-  );
-  for (var y = 0; y < height; y += 64) {
-    sink.add(y + 64 <= height ? rows : Uint8List.sublistView(rows, 0, (height - y) * stride));
-  }
-  sink.close();
-  chunk('IEND', const []);
-  return png.takeBytes();
-}
 
 // 原生图像读取会先 close(fd) 再解码，故除文件描述符还要查未 munmap 的映射，包含已删除的副本。
 // 只检查本测试的归档和缓存，排除 SQLite 连接与 Flutter 宿主自身常驻的资源。
@@ -168,11 +139,132 @@ void main() {
     addTearDown(workspace.close);
   });
 
+  for (final cbz in [true, false]) {
+    test('脚本重组声明经在线、缓存和离线${cbz ? ' CBZ' : '目录'}，长图采样逐像素一致且无原始授权信息', () async {
+      final base = Directory('${temp.path}/remote');
+      final manifest = bundledMangaPlugin.manifest;
+      final source = manifest.sources.single.instanceId;
+      final png = mangaStrip(19, 16385);
+      var images = 0;
+      var disconnected = false;
+      var invalid = true;
+      const privateValue = 'not-for-storage';
+      const uri = 'https://raw.githubusercontent.com/example/sample/main/image.png?auth=$privateValue';
+      Future<MangaWorkspacePort> open() async {
+        final remote = await openMangaGatewayWorkspace(
+          base, network: null, vault: MemoryMangaRemoteVault(),
+          client: MockClient((request) async {
+            if (disconnected) fail('离线章节触发网络请求');
+            if (request.url.path.endsWith('.png')) {
+              images++;
+              return http.Response.bytes(png, 200, headers: {'content-type': 'image/png'});
+            }
+            final pages = [
+              {'url': uri, 'descramble': {
+                'mode': 'stripHorizontal', 'slices': 2, 'order': [1, invalid ? 1 : 0],
+                'transform': ['flipH', 'flipV'], 'remainder': 'includeInLast',
+              }},
+              {'uri': uri, 'descramble': {
+                'mode': 'grid', 'rows': 5, 'cols': 1,
+                'seedShuffle': {'algorithm': 'md5Strip', 'seed': privateValue},
+              }},
+              uri,
+            ];
+            return http.Response.bytes(utf8.encode(jsonEncode({
+              'items': [
+                {
+                  'key': 'sample', 'title': '星河',
+                  'chapters': [{'key': 'first', 'title': '第一话', 'pages': pages}],
+                },
+              ],
+            })), 200);
+          }),
+        );
+        addTearDown(remote.close);
+        return remote;
+      }
+
+      var remote = await open();
+      await remote.saveSourcePreferences(source, {'basePath': 'example/sample/main'});
+      await remote.setPluginEnabled(manifest.id, true);
+      final id = await remote.syncSourceManga(source, (await remote.browseSource(source)).items.single);
+      final chapter = (await remote.chapters(id)).single.id;
+      await expectLater(remote.openChapter(chapter),
+          throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.corrupt)));
+      expect(images, 0);
+      invalid = false;
+      Future<Uint8List> read(int index, {bool full = false}) async {
+        final page = await remote.openReaderPage(chapter, index, _request());
+        try {
+          expect(page.probe.giant, isTrue);
+          if (full) {
+            for (final spec in planReaderTiles(width: 19, height: 16385, physicalScale: 0.5)) {
+              final tile = await page.decodeTile(spec, _request());
+              expect(spec.sampleSize, 2);
+              expect(tile.pixels.length, lessThanOrEqualTo(514 * 514 * 4));
+              final expected = BytesBuilder();
+              for (var j = 0; j < tile.height; j++) {
+                final y = spec.source.y + j * 2;
+                for (var i = 0; i < tile.width; i++) {
+                  final x = spec.source.x + i * 2;
+                  expected.add([100, (y < 8192 ? y + 8193 : 16384 - y) % 64, y < 8192 ? 18 - x : x, 128]);
+                }
+              }
+              expect(tile.pixels, expected.takeBytes());
+            }
+          }
+          return (await page.decodeTile(_pixel, _request())).pixels;
+        } finally {
+          await page.close();
+        }
+      }
+
+      final online = await remote.openChapter(chapter);
+      expect(await read(0, full: true), [100, 2, 17, 128]);
+      expect(await read(0), [100, 2, 17, 128]);
+      expect(images, 1);
+      final seeded = await read(1);
+      expect(await read(2), [100, 1, 1, 128]);
+      await online.onClose!();
+      await remote.saveDownloadPreferences(MangaDownloadPreferences(saveAsCbz: cbz));
+      await remote.enqueueDownloads([chapter]);
+      final tasks = await remote.watchDownloads().firstWhere((items) =>
+          items.single.status == MangaDownloadStatus.published || items.single.status == MangaDownloadStatus.failed)
+          .timeout(const Duration(seconds: 10));
+      expect(tasks.single.status, MangaDownloadStatus.published, reason: tasks.single.error);
+      final path = '${base.path}/offline/$chapter';
+      Uint8List file(String name) => cbz
+          ? _native.extractEntryToMemory('$path.cbz', _native.listFile('$path.cbz').singleWhere((e) => e.name == name).index)
+          : File('$path/$name').readAsBytesSync();
+      expect(file('0001.png'), png);
+      final data = utf8.decode(file('SuperXD-layout.json'));
+      expect(data, isNot(contains(privateValue)));
+      expect(data, isNot(contains('https')));
+      await remote.close();
+      disconnected = true;
+      remote = await open();
+      final offline = await remote.openChapter(chapter);
+      expect(offline.revision, online.revision);
+      expect(await read(0, full: true), [100, 2, 17, 128]);
+      expect(await read(1), seeded);
+      expect(await read(2), [100, 1, 1, 128]);
+      await offline.onClose!();
+      if (!cbz) {
+        // 即使置换仍合法且文件大小没变，也要核对离线记录中的布局摘要。
+        await File('$path/SuperXD-layout.json').writeAsString(data.replaceFirst('flipH', 'flipV'));
+        await expectLater(remote.openChapter(chapter), throwsFormatException);
+      }
+      await remote.deleteOfflineChapter(chapter);
+      expect(Directory('${base.path}/offline').listSync(), isEmpty);
+    });
+  }
+
+
   for (final height in [16383, 16384, 16385, 60000, 100000]) {
     test('目录非交错 PNG 高 $height，原图不复制，真实逐行解码到最后一行', () async {
       final width = height == 60000 ? 1026 : 17;
       final dir = await Directory('${temp.path}/manga/local/星河/第1话').create(recursive: true);
-      final image = await File('${dir.path}/01.png').writeAsBytes(_strip(width, height));
+      final image = await File('${dir.path}/01.png').writeAsBytes(mangaStrip(width, height));
       await workspace.scanLocal();
       final page = await workspace.openReaderPage(await chapterId(), 0, _request());
       expect(copies(), isEmpty);
@@ -216,7 +308,7 @@ void main() {
   test('单边未超限时按 2500 万像素分档，窄条瓦片上限为 1024', () async {
     final dir = await Directory('${temp.path}/manga/local/星河/第1话').create(recursive: true);
     for (final h in [5000, 5001]) {
-      await File('${dir.path}/$h.png').writeAsBytes(_strip(5000, h));
+      await File('${dir.path}/$h.png').writeAsBytes(mangaStrip(5000, h));
     }
     await workspace.scanLocal();
     final id = await chapterId();
@@ -247,7 +339,7 @@ void main() {
     await workspace.scanLocal();
     final page = await workspace.openReaderPage(await chapterId(), 0, _request());
     expect(page.probe.giant, isFalse);
-    await image.writeAsBytes(_strip(17, 16385));
+    await image.writeAsBytes(mangaStrip(17, 16385));
     await expectLater(page.decodeTile(_pixel, _request()), _fails(MangaNativeStatus.notFound));
     await page.close();
     expect(copies(), isEmpty);
@@ -255,7 +347,7 @@ void main() {
   });
 
   test('长图自动封面与自定义封面均生成有界 PNG，导出保留原件', () async {
-    final original = _strip(17, 16385);
+    final original = mangaStrip(17, 16385);
     final image = await File('${temp.path}/strip.png').writeAsBytes(original);
     await workspace.importImages([image], title: '星河', chapterName: '第1话');
     final book = (await workspace.library()).single;
@@ -413,7 +505,7 @@ void main() {
     final archive = File('${temp.path}/mixed.cbz');
     _native.writeCbz(archive.path, [
       (name: '01.png', data: _fixture('page.png').readAsBytesSync()),
-      (name: '02.png', data: _strip(17, 16385)),
+      (name: '02.png', data: mangaStrip(17, 16385)),
     ]);
     final id = await importBook(archive);
     final normal = await workspace.openReaderPage(id, 0, _request());
@@ -447,7 +539,7 @@ void main() {
 
   test('巨图关页中断在途与排队的原生解码，释放映射和只读副本', () async {
     final archive = File('${temp.path}/strip.cbz');
-    _native.writeCbz(archive.path, [(name: 'strip.png', data: _strip(1026, 60000))]);
+    _native.writeCbz(archive.path, [(name: 'strip.png', data: mangaStrip(1026, 60000))]);
     final id = await importBook(archive);
     final cancel = Completer<void>();
     final page = await workspace.openReaderPage(id, 0, _request(cancel: cancel.future));

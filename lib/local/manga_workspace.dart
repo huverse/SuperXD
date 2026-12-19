@@ -11,6 +11,7 @@ import 'package:uuid/uuid.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
@@ -194,7 +195,8 @@ final class _LocalWorkspace implements MangaWorkspacePort {
     bool pushOnly = false,
     bool pullOnly = false,
     MangaSyncResolution? resolution,
-  }) => _gateway.syncWebDav(pushOnly: pushOnly, pullOnly: pullOnly, resolution: resolution);
+    MangaSyncConflict? confirmedConflict,
+  }) => _gateway.syncWebDav(pushOnly: pushOnly, pullOnly: pullOnly, resolution: resolution, confirmedConflict: confirmedConflict);
 
   @override
   Future<void> syncEnhancedRemoteProgress(int mangaId, {bool automatic = false}) =>
@@ -331,8 +333,8 @@ final class _LocalWorkspace implements MangaWorkspacePort {
       _gateway.beginTrackerOAuth(provider, clientId: clientId, redirectUri: redirectUri);
 
   @override
-  Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri) =>
-      _gateway.completeTrackerOAuth(provider, callbackUri);
+  Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri, {bool fromDeepLink = false}) =>
+      _gateway.completeTrackerOAuth(provider, callbackUri, fromDeepLink: fromDeepLink);
 
   @override
   Future<MangaTrackerAccountSummary> connectTrackerToken(MangaTrackerProvider provider, String token) =>
@@ -452,6 +454,18 @@ final class _LocalWorkspace implements MangaWorkspacePort {
     Map<String, String> values, {
     MangaPluginVersion? expectedVersion,
   }) => _gateway.saveSourcePreferences(instanceId, values, expectedVersion: expectedVersion);
+
+  @override
+  Future<void> saveSourceSession(String sourceId, MangaChallengeSession session) =>
+      _remote == null ? Future<void>.value() : _gateway.saveSourceSession(sourceId, session);
+
+  @override
+  Future<void> clearSourceSession(String sourceId) =>
+      _remote == null ? Future<void>.value() : _gateway.clearSourceSession(sourceId);
+
+  @override
+  Future<bool> hasSourceSession(String sourceId) =>
+      _remote == null ? Future<bool>.value(false) : _gateway.hasSourceSession(sourceId);
 
   @override
   Future<List<MangaSourceDescriptor>> allSources() => _gateway.allSources();

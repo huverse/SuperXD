@@ -5,9 +5,13 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as image;
 import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd_manga_native/superxd_manga_native.dart';
+
+import 'manga_native_image_support.dart';
 
 const bridge = MangaNativeBridge();
 File fixture(String name) => File('test/fixtures/manga_native/$name');
@@ -254,6 +258,7 @@ void main() {
   });
 
   imageTests();
+  descrambleTests();
 }
 
 // 先确认 worker 已运行，再从主 isolate 写取消标志，避免只测到排队前的短路。
@@ -329,6 +334,15 @@ void imageTests() {
         final tolerance = format == MangaNativeFormat.jpeg || format == MangaNativeFormat.avif ? 2 : 0;
         expect(tile.pixels[i], closeTo(expected[i], tolerance), reason: 'RGBA[$i]');
       }
+      // 覆盖逐行、区域、有界整帧三条解码路径。参考色直接来自同一压缩图，逐字节比对。
+      const layout = MangaNativeDescrambleSpec(mode: MangaNativeLayout.grid, rows: 2, cols: 2, order: [3, 0, 1, 2]);
+      const fullPage = MangaTileRequest(x: 0, y: 0, width: 32, height: 24);
+      final reference = bridge.decodeTileMemory(bytes, fullPage).pixels;
+      final reordered = bridge.decodeTileMemory(bytes, area, descramble: layout);
+      expect(reordered.pixels, [
+        for (final offset in [23 * 32 + 31, 11 * 32, 31, 12 * 32])
+          ...reference.sublist(offset * 4, offset * 4 + 4),
+      ]);
       if (alpha) {
         const request = MangaTileRequest(x: 2, y: 2, width: 8, height: 8, premultiplyAlpha: true);
         final pixels = bridge.decodeTileMemory(bytes, request).pixels;
@@ -395,3 +409,252 @@ void imageTests() {
     }
   });
 }
+
+// 用源到目标的正向变换生成合成输入，横纵坐标、alpha 各有变化。余边沿用原图坐标。
+image.Image _scrambledGrid(int side, int width, int height, List<int> dest) {
+  final png = image.Image(width: width, height: height, numChannels: 4);
+  for (var y = 0; y < height; y++) {
+    for (var x = 0; x < width; x++) {
+      var dx = x, dy = y;
+      if (x < 3 * side && y < 2 * side) {
+        final d = dest[y ~/ side * 3 + x ~/ side];
+        final u = x % side, v = y % side, last = side - 1;
+        final (a, b) = switch (d) {
+          1 => (last - u, v),
+          2 => (u, last - v),
+          3 => (last - v, u),
+          4 => (last - u, last - v),
+          5 => (v, last - u),
+          _ => (u, v),
+        };
+        dx = d % 3 * side + a;
+        dy = d ~/ 3 * side + b;
+      }
+      png.setPixelRgba(x, y, dx, dy, dx + dy, dx.isEven ? 255 : 128);
+    }
+  }
+  return png;
+}
+
+void descrambleTests() {
+  const dest = [3, 5, 0, 2, 1, 4];
+  const grid = MangaNativeDescrambleSpec(
+    mode: MangaNativeLayout.grid,
+    rows: 2,
+    cols: 3,
+    order: dest,
+    mapping: MangaNativeMapping.srcToDest,
+    transforms: MangaNativeTransform.values,
+  );
+  const fixed = MangaNativeDescrambleSpec(
+    mode: MangaNativeLayout.fixedTile,
+    tileWidth: 7,
+    tileHeight: 7,
+    order: [2, 4, 3, 0, 5, 1],
+    transforms: MangaNativeTransform.values,
+  );
+
+  test('网格与固定块双向置换、六种逐块变换及右下余边逐字节还原，奇数坐标跨块采样预乘', () async {
+    final bytes = image.encodePng(_scrambledGrid(7, 23, 15, dest));
+    final temp = await _temporaryDirectory();
+    final file = await File('${temp.path}/grid.png').writeAsBytes(bytes);
+    for (final request in const [
+      MangaTileRequest(x: 0, y: 0, width: 23, height: 15),
+      MangaTileRequest(x: 5, y: 3, width: 17, height: 11, sampleSize: 2, premultiplyAlpha: true),
+      MangaTileRequest(x: 6, y: 6, width: 17, height: 9, sampleSize: 4),
+      MangaTileRequest(x: 21, y: 14, width: 2, height: 1, sampleSize: 8),
+    ]) {
+      final expected = <int>[];
+      for (var y = request.y; y < request.y + request.height; y += request.sampleSize) {
+        for (var x = request.x; x < request.x + request.width; x += request.sampleSize) {
+          final alpha = x.isEven ? 255 : 128;
+          int color(int value) => request.premultiplyAlpha ? (value * alpha + 127) ~/ 255 : value;
+          expected.addAll([color(x), color(y), color(x + y), alpha]);
+        }
+      }
+      for (final spec in [grid, fixed]) {
+        final memory = bridge.decodeTileMemory(bytes, request, descramble: spec);
+        final disk = bridge.decodeTileFile(file.path, request, descramble: spec);
+        expect(memory.pixels, expected);
+        expect(disk.pixels, expected);
+      }
+    }
+  });
+
+  test('现场编码 JPEG，跨 MCU、旋转块和翻转块的奇数起点采样与源像素一一对应', () {
+    final bytes = image.encodeJpg(_scrambledGrid(11, 35, 23, dest), chroma: image.JpegChroma.yuv420);
+    const area = MangaTileRequest(x: 0, y: 0, width: 35, height: 23);
+    final source = bridge.decodeTileMemory(bytes, area);
+    final decoded = bridge.decodeTileMemory(bytes, area, descramble: grid);
+    // JPEG 有损，以同一 JPEG 的已解码像素为准，避免量化误差影响旋转和采样断言。
+    for (var y = 0; y < 11; y++) {
+      for (var x = 0; x < 11; x++) {
+        final index = (y * 35 + x) * 4;
+        final offset = ((11 + x) * 35 + 10 - y) * 4;
+        expect(decoded.pixels.sublist(offset, offset + 4), source.pixels.sublist(index, index + 4));
+      }
+    }
+    const crop = MangaTileRequest(x: 7, y: 5, width: 27, height: 17, sampleSize: 2);
+    final tile = bridge.decodeTileMemory(bytes, crop, descramble: grid);
+    expect((tile.width, tile.height), (14, 9));
+    expect(tile.pixels, [
+      for (var y = 5; y < 22; y += 2)
+        for (var x = 7; x < 34; x += 2)
+          for (var c = 0; c < 4; c++) decoded.pixels[(y * 35 + x) * 4 + c],
+    ]);
+  });
+
+  test('横竖条带末条包含余量，移到首段后各源段连续排列，支持整组翻转', () {
+    for (final horizontal in [true, false]) {
+      final page = image.Image(width: 17, height: 17, numChannels: 4);
+      // 目标分段长度 4/4/4/5，来源顺序 D A C B，各段反向。
+      const coord = [16, 15, 14, 13, 12, 3, 2, 1, 0, 11, 10, 9, 8, 7, 6, 5, 4];
+      for (var y = 0; y < 17; y++) {
+        for (var x = 0; x < 17; x++) {
+          page.setPixelRgba(x, y, horizontal ? x : coord[x], horizontal ? coord[y] : y, 8, 255);
+        }
+      }
+      final spec = MangaNativeDescrambleSpec(
+        mode: horizontal ? MangaNativeLayout.stripHorizontal : MangaNativeLayout.stripVertical,
+        slices: 4,
+        remainder: MangaNativeRemainder.includeInLast,
+        order: const [1, 3, 2, 0],
+        transforms: [horizontal ? MangaNativeTransform.flipV : MangaNativeTransform.flipH],
+      );
+      const area = MangaTileRequest(x: 0, y: 0, width: 17, height: 17);
+      final tile = bridge.decodeTileMemory(image.encodePng(page), area, descramble: spec);
+      expect(tile.pixels, [
+        for (var y = 0; y < 17; y++)
+          for (var x = 0; x < 17; x++) ...[x, y, 8, 255],
+      ]);
+    }
+  });
+
+  test('四种种子固定向量与显式置换等价，字符串转整数后离线重开结果不变', () async {
+    final temp = await _temporaryDirectory();
+    final file = await File('${temp.path}/strips.png').writeAsBytes(mangaStrip(5, 35));
+    const area = MangaTileRequest(x: 1, y: 1, width: 3, height: 33, sampleSize: 2);
+    for (final (algorithm, seed, expected) in const <(String, Object, List<int>)>[
+      ('lcg32', 0x12345678, [2, 3, 6, 5, 4, 0, 1]),
+      ('xorshift32', 0x12345678, [3, 2, 1, 0, 4, 6, 5]),
+      ('mulberry32', 0x12345678, [2, 1, 4, 6, 0, 3, 5]),
+      ('md5Strip', '分条A', [2, 4, 0, 1, 6, 3, 5]),
+    ]) {
+      final spec = MangaImageDescrambleSpec.fromJson({
+        'mode': 'stripHorizontal',
+        'seedShuffle': {'algorithm': algorithm, 'seed': seed, 'sliceCount': 7},
+      });
+      final explicit = MangaNativeDescrambleSpec(mode: MangaNativeLayout.stripHorizontal, slices: 7, order: expected);
+      final reference = bridge.decodeTileFile(file.path, area, descramble: explicit);
+      for (final layout in [spec, MangaImageDescrambleSpec.fromJson(spec.toJson(forStorage: true))]) {
+        final tile = await MangaNativeImageService.decodeTileFile(_request(), file.path, area, descramble: layout);
+        expect(tile.pixels, reference.pixels, reason: algorithm);
+      }
+    }
+  });
+
+  test('256×8192 长图逐行合成，64 KiB 工作区内分瓦片拼回全部样点', () async {
+    final temp = await _temporaryDirectory();
+    final order = List.generate(64, (i) => (i * 13 + 1) % 64);
+    final png = mangaTestPng(256, 8192, (sink) {
+      final row = Uint8List(1 + 256 * 4);
+      for (var x = 0; x < 256; x++) {
+        row[1 + x * 4] = x;
+        row[4 + x * 4] = 255;
+      }
+      for (var src = 0; src < 64; src++) {
+        final start = order.indexOf(src) * 128;
+        for (var y = start; y < start + 128; y++) {
+          for (var x = 0; x < 256; x++) {
+            row[2 + x * 4] = y & 255;
+            row[3 + x * 4] = y >> 8;
+          }
+          sink.add(row);
+        }
+      }
+    });
+    final file = await File('${temp.path}/long.png').writeAsBytes(png);
+    final spec = MangaNativeDescrambleSpec(mode: MangaNativeLayout.stripHorizontal, slices: 64, order: order);
+    for (final sample in [1, 2]) {
+      for (var y = 0; y < 8192; y += 1024) {
+        final bytes = (256 * 1024 * 4) ~/ (sample * sample);
+        final area = MangaTileRequest(
+          x: 0, y: y, width: 256, height: 1024, sampleSize: sample,
+          maxWorkingBytes: 64 << 10, maxOutputBytes: bytes,
+        );
+        final tile = bridge.decodeTileFile(file.path, area, descramble: spec);
+        expect(tile.pixels, hasLength(bytes));
+        for (var dy = 0; dy < 1024; dy += sample) {
+          for (var x = 0; x < 256; x += sample) {
+            final i = ((dy ~/ sample) * 256 + x) ~/ sample * 4;
+            if (tile.pixels[i] != x || tile.pixels[i + 1] != ((y + dy) & 255) ||
+                tile.pixels[i + 2] != (y + dy) >> 8 || tile.pixels[i + 3] != 255) {
+              fail('样点不符 x=$x y=${y + dy} sample=$sample');
+            }
+          }
+        }
+      }
+    }
+  });
+
+  test('原生层拒绝非双射、长度不符、超量、冲突种子及无法无损铺满的变换，预算含布局开销', () {
+    final png = fixture('page.png').readAsBytesSync();
+    const pixel = MangaTileRequest(x: 0, y: 0, width: 1, height: 1);
+    for (final spec in [
+      for (final order in [[0], [1, 1], [2, 0], [1, 0, 2], List.filled(4097, 0)])
+        MangaNativeDescrambleSpec(mode: MangaNativeLayout.stripVertical, slices: 2, order: order),
+      const MangaNativeDescrambleSpec(mode: MangaNativeLayout.grid, rows: 0xffffffff, cols: 2, order: [0, 1]),
+      const MangaNativeDescrambleSpec(mode: MangaNativeLayout.fixedTile, tileWidth: 0, tileHeight: 2, order: [0]),
+      const MangaNativeDescrambleSpec(mode: MangaNativeLayout.grid, rows: 1, cols: 1,
+          order: [0], algorithm: MangaNativeShuffle.lcg32),
+      const MangaNativeDescrambleSpec(mode: MangaNativeLayout.grid, rows: 1, cols: 1,
+          order: [0], transforms: [MangaNativeTransform.rot90]),
+      const MangaNativeDescrambleSpec(mode: MangaNativeLayout.grid, rows: 1, cols: 1,
+          order: [0], transforms: [MangaNativeTransform.none, MangaNativeTransform.flipH]),
+    ]) {
+      expect(() => bridge.decodeTileMemory(png, pixel, descramble: spec), failure(MangaNativeStatus.invalidArgument));
+    }
+    const large = MangaNativeDescrambleSpec(mode: MangaNativeLayout.stripHorizontal, slices: 2, order: [0, 0x100000001]);
+    expect(() => bridge.decodeTileMemory(png, pixel, descramble: large), throwsRangeError);
+    for (final area in const [
+      MangaTileRequest(x: 0, y: 0, width: 2, height: 2, maxOutputBytes: 15),
+      MangaTileRequest(x: 0, y: 0, width: 2, height: 2, maxWorkingBytes: 32 * 4),
+    ]) {
+      const valid = MangaNativeDescrambleSpec(mode: MangaNativeLayout.stripVertical, slices: 2, order: [1, 0]);
+      expect(() => bridge.decodeTileMemory(png, area, descramble: valid), failure(MangaNativeStatus.limitExceeded));
+    }
+  });
+
+  test('4096 格上限按相交样点预留工作区，扩大到整页后拒绝超出同一预算', () {
+    final bytes = mangaStrip(64, 64);
+    final spec = MangaNativeDescrambleSpec(
+      mode: MangaNativeLayout.grid, rows: 64, cols: 64,
+      order: List.generate(4096, (i) => 4095 - i),
+    );
+    const point = MangaTileRequest(x: 2, y: 3, width: 1, height: 1, maxWorkingBytes: 17 << 10);
+    const page = MangaTileRequest(x: 0, y: 0, width: 64, height: 64, maxWorkingBytes: 17 << 10);
+    expect(bridge.decodeTileMemory(bytes, point, descramble: spec).pixels, [200, 120, 122, 128]);
+    expect(() => bridge.decodeTileMemory(bytes, page, descramble: spec), failure(MangaNativeStatus.limitExceeded));
+  });
+
+  test('解码 60000 行 PNG 期间可取消，工作 isolate 退出后回收标志和文件映射', () async {
+    final temp = await _temporaryDirectory();
+    final file = await File('${temp.path}/cancel.png').writeAsBytes(mangaStrip(1026, 60000));
+    final worker = MangaNativeWorker();
+    final started = ReceivePort();
+    addTearDown(started.close);
+    final result = expectLater(_cancelTile(worker, started.sendPort, file.path), failure(MangaNativeStatus.cancelled));
+    await started.first;
+    await Future<void>.delayed(const Duration(milliseconds: 2));
+    worker.cancel();
+    await result;
+    if (Platform.isLinux) expect(File('/proc/self/maps').readAsStringSync(), isNot(contains(file.path)));
+  });
+}
+
+Future<MangaDecodedTile> _cancelTile(MangaNativeWorker worker, SendPort started, String path) => worker.run((native) {
+  const spec = MangaNativeDescrambleSpec(mode: MangaNativeLayout.stripHorizontal, slices: 2, order: [1, 0]);
+  const tile = MangaTileRequest(x: 0, y: 29999, width: 1, height: 1, maxWorkingBytes: 64 << 10);
+  started.send(null);
+  return native.decodeTileFile(path, tile, descramble: spec);
+});

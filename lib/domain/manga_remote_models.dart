@@ -1,10 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_http.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 
 const mangaRemoteConsentVersion = 1;
 
@@ -90,12 +93,13 @@ enum MangaRemoteKind {
 enum MangaRemoteAuthKind { none, basic, bearer, apiKey }
 
 final class MangaRemoteException implements Exception {
-  const MangaRemoteException(this.message, {this.code = MangaErrorCode.network, this.retryAt, this.statusCode});
+  const MangaRemoteException(this.message, {this.code = MangaErrorCode.network, this.retryAt, this.statusCode, this.challenge});
 
   final String message;
   final MangaErrorCode code;
   final DateTime? retryAt;
   final int? statusCode;
+  final MangaChallengeRequest? challenge;
   @override
   String toString() => message;
 }
@@ -235,12 +239,14 @@ final class MangaRemoteChapterItem {
 final class MangaRemotePageItem {
   const MangaRemotePageItem({
     required this.uri,
+    this.descramble,
     this.archive = false,
     this.archiveEntryId,
     this.archiveHandle,
     this.releaseArchive,
   });
   final Uri uri;
+  final MangaImageDescrambleSpec? descramble;
   final bool archive;
   final String? archiveEntryId;
   final Object? archiveHandle;
@@ -328,11 +334,41 @@ final class MangaDownloadTask {
   );
 }
 
-/// 同一页序的在线清单和离线副本共用锚点。只保存摘要，短时签名参数不参与修订判断。
-String mangaRemoteRevision(String instanceId, String mangaKey, String chapterKey, List<MangaRemotePageItem> pages) =>
-    sha256
-        .convert(utf8.encode(jsonEncode([instanceId, mangaKey, chapterKey, for (final page in pages) page.uri.path])))
-        .toString();
+/// 保存到私有章节的有界清单。只接受已经校验的声明，绝不写入原始地址、请求头或种子文本。
+final class MangaPageLayouts {
+  MangaPageLayouts._(this.pageCount, this.bytes) : digest = sha256.convert(bytes).toString();
+
+  static const maxBytes = 2 << 20;
+  final int pageCount;
+  final Uint8List bytes;
+  final String digest;
+
+  /// 页清单来自受限脚本。按页编码并在下载前检查整章限额，不复制整章置换数组。
+  static MangaPageLayouts? fromPages(List<MangaRemotePageItem> pages) {
+    if (!pages.any((page) => page.descramble != null)) return null;
+    final buffer = BytesBuilder(copy: false)..add(utf8.encode('{"v":1,"pages":['));
+    for (final (index, page) in pages.indexed) {
+      if (index > 0) buffer.addByte(','.codeUnitAt(0));
+      buffer.add(utf8.encode(jsonEncode(page.descramble?.toJson(forStorage: true))));
+      if (buffer.length + 2 > maxBytes) {
+        throw const MangaRemoteException('章节的分块声明过大', code: MangaErrorCode.budgetExceeded);
+      }
+    }
+    buffer.add(']}'.codeUnits);
+    return MangaPageLayouts._(pages.length, buffer.takeBytes().asUnmodifiableView());
+  }
+}
+
+/// 旧章修订号不变。重组章节多绑定一份声明摘要，离线能独立验证，不需要原始地址。
+String mangaRemoteRevision(
+  String instanceId, String mangaKey, String chapterKey, List<MangaRemotePageItem> pages, {
+  MangaPageLayouts? layouts,
+}) {
+  final identity = [instanceId, mangaKey, chapterKey, for (final page in pages) page.uri.path];
+  final revision = sha256.convert(utf8.encode(jsonEncode(identity))).toString();
+  final data = layouts ?? MangaPageLayouts.fromPages(pages);
+  return data == null ? revision : '$revision:${data.digest}';
+}
 
 final class MangaOfflineChapter {
   const MangaOfflineChapter({

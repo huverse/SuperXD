@@ -8,6 +8,9 @@ import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/domain/manga_maintenance_models.dart';
+import 'package:superxd/domain/manga_backup.dart';
+import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -16,6 +19,7 @@ import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
+import 'package:superxd/local/manga_tachibk_codec.dart';
 
 class _Network implements NetworkPolicy {
   NetworkMode mode = NetworkMode.online;
@@ -175,6 +179,37 @@ void main() {
     }
     return http.Response('', 500);
   }
+
+  test('MangaBaka 仅按两代作品域名识别旧地址，恢复展示用新域名，重新导出保留原始字段', () async {
+    const old = 'https://mangabaka.dev/manhwa/42/Example';
+    expect(mangaBakaMediaId('https://mangabaka.org/42'), 42);
+    expect(mangaBakaMediaId('https://mangabaka.dev/42/'), 42);
+    for (final link in ['http://mangabaka.dev/42', 'https://a@mangabaka.dev/42', 'https://mangabaka.dev.invalid/42',
+      'https://api.mangabaka.org/42', 'https://mangabaka.org/0', 'https://mangabaka.org/other/abc']) {
+      expect(mangaBakaMediaId(link), isNull);
+    }
+    const codec = MangaTachibkCodec();
+    final file = File('${base.path}/sample.tachibk');
+    await codec.encode(Backup(backupManga: [
+      BackupManga(source: const MihonSourceId(72), url: '/sample', title: '样例', tracking: const [
+        BackupTracking(syncId: 11, libraryId: 76, trackingUrl: old, title: '作品甲', status: 1),
+      ]),
+    ])).pipe(file.openWrite());
+    final plan = await workspace.inspectBackup(file);
+    await workspace.restoreBackup(plan);
+    await workspace.discardBackup(plan);
+    final entry = (await workspace.trackerEntries((await workspace.library()).single.id)).single;
+    expect(entry.mediaId, 42);
+    expect(entry.trackingUrl, 'https://mangabaka.org/42');
+    expect(requests, isEmpty);
+    final exported = await workspace.exportBackup(const MangaExportOptions());
+    final books = <BackupManga>[];
+    await codec.decode(exported.openRead(), onManga: books.add);
+    final track = books.single.tracking.single;
+    expect(track.trackingUrl, old);
+    expect(track.effectiveMediaId, 0);
+    expect(track.libraryId, 76);
+  });
 
   for (final (provider, host, auth) in [
     (_ani, 'graphql.anilist.co', 'https://anilist.co/api/v2/oauth/authorize'),
