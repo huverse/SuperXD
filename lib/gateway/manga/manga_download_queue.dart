@@ -6,6 +6,7 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/gateway/manga/manga_remote_connector.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
 import 'package:superxd/local/manga_database.dart';
@@ -24,6 +25,8 @@ final class MangaDownloadQueue {
     required this._connector,
     required this._host,
     required this._isReading,
+    required this._wifi,
+    required this._clock,
   }) : _db = database;
 
   static const _capacityError = MangaRemoteException('队列已满，请先清空已结束的任务', code: MangaErrorCode.budgetExceeded);
@@ -35,6 +38,8 @@ final class MangaDownloadQueue {
   final Future<MangaRemoteConnector> Function(String) _connector;
   final Future<String> Function(String) _host;
   final bool Function(int) _isReading;
+  final Future<bool> Function() _wifi;
+  final DateTime Function() _clock;
 
   final _tasks = <int, MangaDownloadTask>{};
   final _active = <int, _Run>{};
@@ -42,6 +47,8 @@ final class MangaDownloadQueue {
   final _automatic = <int>{};
   final _events = StreamController<List<MangaDownloadTask>>.broadcast();
   late MangaDownloadPreferences _preferences;
+  late MangaModuleSettings _settings;
+  Timer? _cleanup;
   Future<void>? _closing;
   int _reserved = 0;
 
@@ -65,6 +72,7 @@ final class MangaDownloadQueue {
   Future<void> start() => _startup ??= _initialize();
 
   Future<void> _initialize() async {
+    _settings = await _gate(_db.moduleSettings);
     _preferences = await _gate(_db.downloadPreferences);
     final downloads = await _gate(_db.downloads);
     final published = await _gate(() => _db.offlineChapters());
@@ -92,6 +100,7 @@ final class MangaDownloadQueue {
     }
     if (missing.isNotEmpty) await _gate(() => _db.deleteOfflineChapters(missing));
     await _save(changes);
+    await _cleanDueChapters();
     campusLog('[MangaQueue] action=start tasks=${_tasks.length} chapters=${valid.length}');
   }
 
@@ -125,9 +134,18 @@ final class MangaDownloadQueue {
 
   Future<MangaDownloadPreferences> downloadPreferences() async => _preferences;
 
+  Future<void> applySettings(MangaModuleSettings settings) => _serial.synchronized(() async {
+    if (_startup == null) return;
+    await _startup;
+    final increase = settings.downloadConcurrency > _settings.downloadConcurrency;
+    _settings = settings;
+    if (increase) await _schedule();
+  });
+
   Future<void> saveDownloadPreferences(MangaDownloadPreferences preferences) => _serial.synchronized(() async {
     await _gate(() => _db.saveDownloadPreferences(preferences));
     _preferences = preferences;
+    if (!preferences.deleteAfterRead) _cleanup?.cancel();
     _notify();
   });
 
@@ -277,7 +295,8 @@ final class MangaDownloadQueue {
   // 调度时先按实例、原始主机选章，避免同主机的多个实例占完所有工作槽。
   // 逐跳限流与在读请求优先级由共享的 MangaRemoteHttp 按实际目标检查。
   Future<void> _schedule() async {
-    if (_closing != null || _active.length >= MangaRemoteHttp.globalLimit) {
+    final limit = _settings.downloadConcurrency;
+    if (_closing != null || _active.length >= limit) {
       return;
     }
     final hosts = <String, String>{};
@@ -285,7 +304,7 @@ final class MangaDownloadQueue {
     final failed = <MangaDownloadTask>[];
     for (final task in _tasks.values.toList()) {
       final id = task.chapterId;
-      if (_closing != null || _active.length >= MangaRemoteHttp.globalLimit) {
+      if (_closing != null || _active.length >= limit) {
         break;
       }
       if (task.status != MangaDownloadStatus.queued || _active.containsKey(id)) {
@@ -342,7 +361,7 @@ final class MangaDownloadQueue {
     try {
       await _transfer(job);
     } catch (error, stack) {
-      if (!job.stopped) _logError('transfer', error, stack);
+      if (!job.stopped && error is! _WifiUnavailable) _logError('transfer', error, stack);
       failure = error;
     }
     try {
@@ -351,8 +370,18 @@ final class MangaDownloadQueue {
         final task = _tasks[id];
         try {
           if (task != null && failure != null) {
-            if (job.cancelled || !job.stopped) await _store.clearStaging(id);
-            await _save([job.stopped ? _stoppedTask(task, job.cancelled) : _failed(task, failure!)]);
+            if (!job.stopped && failure is _WifiUnavailable) {
+              // 无网时一次暂停余下队列，避免每个排队章节都等待系统网络检测。
+              await _save([
+                for (final item in _tasks.values)
+                  if (item.chapterId == id ||
+                      item.status == MangaDownloadStatus.queued && !_active.containsKey(item.chapterId))
+                    _stoppedTask(item, false).copyWith(error: '请连接 Wi-Fi 后继续下载'),
+              ]);
+            } else {
+              if (job.cancelled || !job.stopped) await _store.clearStaging(id);
+              await _save([job.stopped ? _stoppedTask(task, job.cancelled) : _failed(task, failure!)]);
+            }
           }
           job.done.complete();
         } catch (error, stack) {
@@ -436,6 +465,38 @@ final class MangaDownloadQueue {
     }
   }
 
+  // 每章共享重试预算，只重取网络中断或临时不可用的清单和图片。认证、限流、验证及写盘失败均不自动重试。
+  Future<T> _fetch<T>(_Run job, MangaRemoteConnector source, Future<T> Function() read, {bool image = false}) async {
+    while (true) {
+      job.check();
+      if (_settings.downloadWifiOnly) {
+        bool connected;
+        try {
+          connected = await _wifi().timeout(const Duration(seconds: 2));
+        } catch (error, stack) {
+          _logError('wifi', error, stack);
+          connected = false;
+        }
+        job.check();
+        if (!connected && _settings.downloadWifiOnly) throw const _WifiUnavailable();
+      }
+      try {
+        return await read();
+      } on MangaRemoteException catch (error, stack) {
+        final transient = error.code == MangaErrorCode.timeout ||
+            error.code == MangaErrorCode.network && const {null, 408, 500, 502, 503, 504}.contains(error.statusCode);
+        if (!transient || job.stopped || job.retries >= _settings.downloadRetries ||
+            !source.canRepeatDownload(image: image)) {
+          rethrow;
+        }
+        _logError('retry', error, stack);
+        final delay = Duration(milliseconds: 500 << job.retries++);
+        await job.signal.future.timeout(delay, onTimeout: () {});
+        if (job.retries > _settings.downloadRetries) rethrow;
+      }
+    }
+  }
+
   Future<void> _transfer(_Run job) async {
     final id = job.id;
     await _progress(job, MangaDownloadStatus.resolving);
@@ -452,7 +513,11 @@ final class MangaDownloadQueue {
     List<MangaRemotePageItem> pages = const [];
     final MangaPageLayouts? layouts;
     try {
-      pages = await source.pages(chapter.mangaKey, chapter.chapterKey, purpose: purpose, cancel: job.signal.future);
+      pages = await _fetch(
+        job,
+        source,
+        () => source.pages(chapter.mangaKey, chapter.chapterKey, purpose: purpose, cancel: job.signal.future),
+      );
       if (pages.firstOrNull?.releaseArchive == null) {
         _reserved -= archiveBytes;
         archiveBytes = 0;
@@ -471,7 +536,12 @@ final class MangaDownloadQueue {
       for (var index = count; index < pages.length; index++) {
         job.check();
         await _reserve(MangaRemoteHttp.pageLimit + 2048, () async {
-          final bytes = await source.page(pages[index], purpose: purpose, cancel: job.signal.future);
+          final bytes = await _fetch(
+            job,
+            source,
+            () => source.page(pages[index], purpose: purpose, cancel: job.signal.future),
+            image: true,
+          );
           job.check();
           await _store.stagePage(id, index, bytes, descramble: pages[index].descramble, cancel: job.signal.future);
         });
@@ -544,30 +614,51 @@ final class MangaDownloadQueue {
 
   Future<void> deleteOfflineChapter(int chapterId) => _delete(chapterId: chapterId);
   Future<void> deleteOfflineManga(int mangaId) => _delete(mangaId: mangaId);
-  Future<void> deleteAfterRead(int chapterId) => _delete(chapterId: chapterId, automatic: true);
+  Future<void> deleteAfterRead(int chapterId) => _serial.synchronized(() async {
+    if (!_preferences.deleteAfterRead || _closing != null) return;
+    final due = _clock().toUtc().add(Duration(hours: _settings.deleteReadDelayHours));
+    await _gate(() => _db.scheduleReadDeletion(chapterId, due));
+    await _cleanDueChapters();
+  });
 
-  Future<void> _delete({int? chapterId, int? mangaId, bool automatic = false}) => _serial.synchronized(() async {
-    if (automatic && !_preferences.deleteAfterRead) return;
+  // 只保留最近一项定时器，离线库重开后补做过期批次。新的阅读、书签和固定状态均在实际清理时复核。
+  Future<void> _cleanDueChapters() async {
+    _cleanup?.cancel();
+    if (!_preferences.deleteAfterRead || _closing != null) return;
+    final removed = await _gate(() => _db.takeReadDeletions(_clock().toUtc(), _isReading));
+    try {
+      await _deleteFiles(removed);
+    } finally {
+      final next = await _gate(_db.nextReadDeletion);
+      if (next != null && _closing == null) {
+        _cleanup = Timer(next.difference(_clock()), () async {
+          try {
+            await _serial.synchronized(_cleanDueChapters);
+          } catch (error, stack) {
+            _logError('delete_read', error, stack);
+          }
+        });
+      }
+    }
+  }
+
+  Future<void> _delete({int? chapterId, int? mangaId}) => _serial.synchronized(() async {
     final removed = await _gate(() async {
       final chapters = chapterId == null
           ? await _db.offlineChapters(mangaId: mangaId)
           : [?await _db.offlineChapter(chapterId)];
       if (chapters.isEmpty) return chapters;
       if (chapters.any((chapter) => _isReading(chapter.chapterId))) {
-        if (automatic) return const <MangaOfflineChapter>[];
         throw const MangaRemoteException('请退出阅读后再删除离线章节', code: MangaErrorCode.conflict);
-      }
-      if (automatic) {
-        final chapter = chapters.single;
-        final location = (await _db.remoteChapters([chapter.chapterId]))[chapter.chapterId];
-        if (chapter.pinned || location == null || !location.read || location.bookmark) {
-          return const <MangaOfflineChapter>[];
-        }
       }
       // 在同一次 gate 内核对在读租约并移除索引。随后新读者不会再取得待删除的文件。
       await _db.deleteOfflineChapters(chapters.map((chapter) => chapter.chapterId));
       return chapters;
     });
+    await _deleteFiles(removed);
+  });
+
+  Future<void> _deleteFiles(List<MangaOfflineChapter> removed) async {
     if (removed.isEmpty) return;
     for (final chapter in removed) {
       _tasks.remove(chapter.chapterId);
@@ -579,17 +670,22 @@ final class MangaDownloadQueue {
     } finally {
       _notify();
     }
-  });
+  }
 
   Future<void> close() => _closing ??= _shutdown();
 
   Future<void> _shutdown() async {
+    _cleanup?.cancel();
     try {
       await _stop((_) => true);
     } finally {
       await _events.close();
     }
   }
+}
+
+final class _WifiUnavailable implements Exception {
+  const _WifiUnavailable();
 }
 
 final class _Run {
@@ -603,6 +699,7 @@ final class _Run {
   final String host;
   final signal = Completer<void>();
   final done = Completer<void>();
+  int retries = 0;
   bool cancelled = false;
   bool get stopped => signal.isCompleted;
 

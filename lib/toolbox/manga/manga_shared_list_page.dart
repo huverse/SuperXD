@@ -9,6 +9,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
+import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
@@ -33,7 +34,12 @@ class MangaSharedListPage extends StatelessWidget {
       await Navigator.push(
         context,
         CampusPageRoute<void>(
-          builder: (_) => MangaGlobalSearchPage(runtime: runtime, service: service, initialQuery: title),
+          builder: (page) => MangaAccessGuard(
+            runtime: runtime,
+            service: service,
+            builder: (_) => MangaGlobalSearchPage(runtime: runtime, service: service, initialQuery: title),
+            onLeave: () => Navigator.pop(page),
+          ),
         ),
       );
     } catch (error, stack) {

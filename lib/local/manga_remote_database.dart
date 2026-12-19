@@ -23,6 +23,10 @@ const _remoteSchema = [
     as_cbz INTEGER NOT NULL, pinned INTEGER NOT NULL, published_at TEXT NOT NULL, revision TEXT NOT NULL DEFAULT ''
   )''',
   'CREATE INDEX IF NOT EXISTS offline_book ON offline_chapter(manga_id,chapter_id)',
+  '''CREATE TABLE IF NOT EXISTS manga_pending_delete(
+    chapter_id INTEGER PRIMARY KEY, due_at TEXT NOT NULL
+  )''',
+  'CREATE INDEX IF NOT EXISTS manga_delete_due ON manga_pending_delete(due_at)',
   '''CREATE TABLE IF NOT EXISTS manga_download_pref(
     id INTEGER PRIMARY KEY CHECK(id=1), quota_bytes INTEGER NOT NULL CHECK(quota_bytes>0),
     save_as_cbz INTEGER NOT NULL, delete_after_read INTEGER NOT NULL
@@ -216,7 +220,7 @@ extension MangaRemoteDatabase on MangaDatabase {
     MangaRemoteMangaItem manga,
     List<MangaRemoteChapterItem> chapters, {
     bool favorite = true,
-  }) => _syncBoundManga(instanceId, manga, chapters, favorite: favorite);
+  }) => _syncBoundManga(instanceId, manga, chapters, favorite: favorite, status: manga.status);
 
   Future<int> _syncBoundManga(
     String instanceId,
@@ -240,6 +244,9 @@ extension MangaRemoteDatabase on MangaDatabase {
     final source = server.single['source_id'] as String;
     _checkRemoteKey(manga.id);
     _checkRemoteText(manga.title);
+    if (manga.author case final author?) _checkRemoteText(author);
+    if (manga.tags.length > 64) throw const FormatException('标签过多');
+    manga.tags.forEach(_checkRemoteText);
     final now = DateTime.now().toUtc().millisecondsSinceEpoch;
     final previous = (await tx.query(
       'manga',
@@ -248,6 +255,14 @@ extension MangaRemoteDatabase on MangaDatabase {
     )).firstOrNull;
     final fields = <String, Object?>{
       'title': manga.title,
+      if (manga.author case final author?) ...{
+        'author': author,
+        'search_author': mangaSearchIndexText([author]),
+      },
+      if (manga.tags.isNotEmpty) ...{
+        'genre': jsonEncode(manga.tags.toList()),
+        'search_genre': mangaSearchIndexText(manga.tags),
+      },
       'search_title': mangaSearchTitle(
         manga.title,
         previous == null ? const [] : mangaRowStrings(previous['alt_titles']),
@@ -364,13 +379,16 @@ extension MangaRemoteDatabase on MangaDatabase {
   }
 
   Future<void> saveDownloadPreferences(MangaDownloadPreferences preferences) async {
-    RangeError.checkValueInInterval(preferences.quotaBytes, 1, 8 << 30, 'quotaBytes');
-    await raw.insert('manga_download_pref', {
+    RangeError.checkValueInInterval(preferences.quotaBytes, 1, 16 << 30, 'quotaBytes');
+    final batch = raw.batch();
+    batch.insert('manga_download_pref', {
       'id': 1,
       'quota_bytes': preferences.quotaBytes,
       'save_as_cbz': preferences.saveAsCbz ? 1 : 0,
       'delete_after_read': preferences.deleteAfterRead ? 1 : 0,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+    if (!preferences.deleteAfterRead) batch.delete('manga_pending_delete');
+    await batch.commit(noResult: true);
   }
 
   Future<List<MangaDownloadTask>> downloads() async {
@@ -480,7 +498,67 @@ extension MangaRemoteDatabase on MangaDatabase {
 
   Future<void> deleteOfflineChapter(int chapterId) => deleteOfflineChapters([chapterId]);
 
-  Future<void> deleteOfflineChapters(Iterable<int> chapterIds) => raw.transaction((tx) async {
+  // 统一用毫秒精度，UTC 字符串可直接按索引排序。
+  static String _deletionTime(DateTime value) =>
+      DateTime.fromMillisecondsSinceEpoch(value.millisecondsSinceEpoch, isUtc: true).toIso8601String();
+
+  Future<void> scheduleReadDeletion(int chapterId, DateTime dueAt) async {
+    await raw.execute('''
+      INSERT OR REPLACE INTO manga_pending_delete(chapter_id,due_at)
+      SELECT o.chapter_id,? FROM offline_chapter o JOIN chapter c ON c.id=o.chapter_id
+      WHERE o.chapter_id=? AND o.pinned=0 AND c.is_read=1 AND c.bookmark=0''',
+      [_deletionTime(dueAt), chapterId],
+    );
+  }
+
+  Future<DateTime?> nextReadDeletion() async {
+    final next = await raw.query('manga_pending_delete', columns: ['due_at'], orderBy: 'due_at', limit: 1);
+    return next.isEmpty ? null : DateTime.parse(next.single['due_at'] as String).toUtc();
+  }
+
+  // 同一工作区锁内检查在读租约和保护标记，再移除索引。在读章稍后复查。
+  Future<List<MangaOfflineChapter>> takeReadDeletions(DateTime now, bool Function(int) isReading) async {
+    final due = await raw.query(
+      'manga_pending_delete', columns: ['chapter_id'], where: 'due_at<=?',
+      whereArgs: [_deletionTime(now)], orderBy: 'due_at', limit: 64,
+    );
+    if (due.isEmpty) return const [];
+    final ids = [for (final row in due) row['chapter_id'] as int];
+    final locations = await remoteChapters(ids);
+    final rows = await raw.query('offline_chapter', where: 'chapter_id IN (${mangaSlots(ids.length)})', whereArgs: ids);
+    final remove = <MangaOfflineChapter>[];
+    final later = <int>{};
+    for (final row in rows) {
+      final chapter = _offlineChapter(row);
+      final location = locations[chapter.chapterId];
+      if (chapter.pinned || location == null || !location.read || location.bookmark) continue;
+      if (isReading(chapter.chapterId)) {
+        later.add(chapter.chapterId);
+      } else {
+        remove.add(chapter);
+      }
+    }
+    await raw.transaction((tx) async {
+      if (later.isNotEmpty) {
+        await tx.update(
+          'manga_pending_delete', {'due_at': _deletionTime(now.add(const Duration(minutes: 1)))},
+          where: 'chapter_id IN (${mangaSlots(later.length)})', whereArgs: later.toList(),
+        );
+      }
+      final discard = ids.toSet().difference(later)..removeAll(remove.map((item) => item.chapterId));
+      if (discard.isNotEmpty) {
+        await tx.delete(
+          'manga_pending_delete', where: 'chapter_id IN (${mangaSlots(discard.length)})', whereArgs: discard.toList(),
+        );
+      }
+      await _deleteOffline(tx, remove.map((chapter) => chapter.chapterId));
+    });
+    return remove;
+  }
+
+  Future<void> deleteOfflineChapters(Iterable<int> chapterIds) => raw.transaction((tx) => _deleteOffline(tx, chapterIds));
+
+  Future<void> _deleteOffline(Transaction tx, Iterable<int> chapterIds) async {
     for (final ids in mangaChunks(chapterIds)) {
       final where = 'chapter_id IN (${mangaSlots(ids.length)})';
       final batch = tx.batch();
@@ -490,9 +568,10 @@ extension MangaRemoteDatabase on MangaDatabase {
         whereArgs: [...ids, MangaDownloadStatus.published.name],
       );
       batch.delete('offline_chapter', where: where, whereArgs: ids);
+      batch.delete('manga_pending_delete', where: where, whereArgs: ids);
       await batch.commit(noResult: true);
     }
-  });
+  }
 }
 
 MangaRemoteServerSummary _remoteServer(Map<String, Object?> row) {

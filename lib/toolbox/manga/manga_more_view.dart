@@ -23,6 +23,7 @@ import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_maintenance_page.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 import 'package:superxd/toolbox/manga/manga_share_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_stats_page.dart';
 import 'package:superxd/toolbox/manga/manga_sync_page.dart';
@@ -161,8 +162,8 @@ class _MoreState extends State<MangaMoreView> {
           _ => false,
         }).length;
         final bytes = usage.usedBytes + usage.stagingBytes;
-        final summary = count > 0 ? '下载中 $count' : '${_number(bytes, 30)} / ${_number(usage.quotaBytes, 30)} GiB';
-        yield (size: _size(bytes), summary: summary);
+        final summary = count > 0 ? '下载中 $count' : '${mangaSizeNumber(bytes, 30)} / ${mangaSizeNumber(usage.quotaBytes, 30)} GiB';
+        yield (size: mangaByteSize(bytes), summary: summary);
       }
     } catch (error, stack) {
       campusLog('[Manga] action=queueSummary errorType=${error.runtimeType}\n$stack');
@@ -207,12 +208,12 @@ class _MoreState extends State<MangaMoreView> {
     if (page is MangaSyncPage || page is MangaBackupPage || page is MangaMaintenancePage) widget.service.refresh();
     if (page is MangaTrackersPage) {
       await _accounts();
-    } else if (page is MangaDownloadsPage || page is MangaSyncPage || page is MangaBackupPage || page is MangaMaintenancePage) {
+    } else if (page is MangaSettingsPage || page is MangaDownloadsPage || page is MangaSyncPage || page is MangaBackupPage || page is MangaMaintenancePage) {
       await _load();
     }
   }
 
-  Future<void> _clear() async {
+  Future<void> _clear([BuildContext? origin]) async {
     if (_clearing || _saving) return;
     final runtime = widget.runtime;
     final module = runtime.module(MangaService.serviceId);
@@ -221,13 +222,18 @@ class _MoreState extends State<MangaMoreView> {
       return;
     }
     final agreed = await showCampusConfirm(
-      context,
+      origin ?? context,
       title: '清除漫画数据？',
       message: '会删除本机保存的${toolboxClearedData(module)}；已保存到相册或下载目录的文件保留。',
       action: '清除',
       destructive: true,
     );
     if (!agreed || !mounted || !widget.active) return;
+    if (origin != null) {
+      if (!origin.mounted || ModalRoute.isCurrentOf(origin) != true) return;
+      final home = ModalRoute.of(context);
+      Navigator.popUntil(context, (route) => route == home);
+    }
     setState(() {
       _clearing = true;
       _queue = null;
@@ -252,19 +258,6 @@ class _MoreState extends State<MangaMoreView> {
     final full = _time(ms, empty);
     return full.startsWith('今天 ') ? full.substring(3) : full.split(' ').first;
   }
-
-  String _size(int bytes) {
-    if (bytes == 0) return '0 B';
-    final (scale, unit) = switch (bytes) {
-      >= 1 << 30 => (30, 'GiB'),
-      >= 1 << 20 => (20, 'MiB'),
-      >= 1 << 10 => (10, 'KiB'),
-      _ => (0, 'B'),
-    };
-    return '${_number(bytes, scale)} $unit';
-  }
-
-  String _number(int bytes, int scale) => (bytes / (1 << scale)).toStringAsFixed(1).replaceFirst(RegExp(r'\.0$'), '');
 
   Widget _identity(_Queue? queue) {
     final overview = widget.overview;
@@ -313,17 +306,9 @@ class _MoreState extends State<MangaMoreView> {
     );
   }
 
-  Widget _group(List<Widget> items) => CampusSurface(
-    margin: const EdgeInsets.only(top: CampusGap.medium),
-    padding: EdgeInsets.zero,
-    child: Column(
-      children: [
-        for (final (index, item) in items.indexed) ...[
-          if (index > 0) Divider(height: 1, indent: 52, color: CampusPalette.of(context).outlineSubtle),
-          item,
-        ],
-      ],
-    ),
+  Widget _group(List<Widget> items) => Padding(
+    padding: const EdgeInsets.only(top: CampusGap.medium),
+    child: mangaSettingGroup(context, items),
   );
 
   Widget _toggles() => CampusGlassScope(
@@ -366,6 +351,12 @@ class _MoreState extends State<MangaMoreView> {
         _identity(queue),
         _toggles(),
         _group([
+          MangaSettingRow(
+            label: '设置',
+            icon: CampusIcons.settings,
+            summary: '阅读、下载与隐私',
+            onTap: () => _open(MangaSettingsPage(runtime: runtime, service: service, onClearData: _clear)),
+          ),
           MangaSettingRow(
             label: '下载队列',
             icon: CampusIcons.download,

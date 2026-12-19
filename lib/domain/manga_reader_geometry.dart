@@ -139,12 +139,15 @@ List<MangaSpread> planDoublePageSpreads(List<double> aspectRatios, {bool rtl = f
 
 enum MangaTapAction { previous, next, menu }
 
+/// 预览和手势判断共用分界。横向镜像时中间一列的边界也会随之偏移。
+const mangaTapGrid = [0.0, .33, .66, 1.0];
+
 /// 坐标相对于视口。只有左右导航表示物理方向，其他布局直接定义前后页。
 MangaTapAction hitTestTapZone(MangaTapLayout layout, double x, double y, {bool rtl = false, bool mirror = false}) {
   if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) return MangaTapAction.menu;
   final u = mirror ? 1 - x : x;
-  final left = u < .33;
-  final right = u >= .66;
+  final left = u < mangaTapGrid[1];
+  final right = u >= mangaTapGrid[2];
   const previous = MangaTapAction.previous;
   const next = MangaTapAction.next;
   const menu = MangaTapAction.menu;
@@ -153,15 +156,15 @@ MangaTapAction hitTestTapZone(MangaTapLayout layout, double x, double y, {bool r
       if (!left && !right) return menu;
       return left == rtl ? next : previous;
     case MangaTapLayout.lShaped:
-      if (y < .33) return previous;
-      if (y >= .66) return next;
+      if (y < mangaTapGrid[1]) return previous;
+      if (y >= mangaTapGrid[2]) return next;
       if (left) return previous;
       return right ? next : menu;
     case MangaTapLayout.edge:
       if (left || right) return next;
-      return y >= .66 ? previous : menu;
+      return y >= mangaTapGrid[2] ? previous : menu;
     case MangaTapLayout.kindlish:
-      if (y < .33) return menu;
+      if (y < mangaTapGrid[1]) return menu;
       return left ? previous : next;
     case MangaTapLayout.disabled:
       return menu;

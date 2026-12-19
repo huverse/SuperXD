@@ -45,6 +45,9 @@ const _bangumi = MangaTrackerProvider.bangumi;
 const _baka = MangaTrackerProvider.mangaBaka;
 
 class _Workspace extends Fake implements MangaWorkspacePort {
+  @override
+  Future<bool> hasMangaPin() async => false;
+
   final accounts = <MangaTrackerAccountSummary>[];
   final entries = <MangaTrackerEntryView>[];
   MangaTrackerUpdateDraft? sent;

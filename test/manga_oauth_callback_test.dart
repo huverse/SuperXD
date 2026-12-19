@@ -46,6 +46,9 @@ class _Gate implements FeatureGate {
 class _Workspace extends Fake implements MangaWorkspacePort {
   int calls = 0;
   @override
+  Future<bool> hasMangaPin() async => false;
+
+  @override
   Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri, {bool fromDeepLink = false}) async {
     calls++;
     return MangaTrackerAccountSummary(provider: provider, accountId: '1', displayName: '样例',
@@ -247,6 +250,19 @@ void main() {
       for (final secret in [challenge.state, _code, _token, requests.first.bodyFields['code_verifier']!]) {
         expect(logs.join(), isNot(contains(secret)));
       }
+    });
+
+    test('漫画设置密码时仍完成授权，应用其他页面不提示绑定状态', () async {
+      await workspace.setMangaPin('6789');
+      await inbox.listen(_port);
+      final state = (await begin()).state;
+      final done = service.oauthEvents.firstWhere((event) => event.connected == true);
+      await send(callback(state));
+      await done.timeout(const Duration(seconds: 5));
+      await pumpEventQueue();
+      expect(requests, hasLength(2));
+      expect(notices, isEmpty);
+      expect((await workspace.trackerAccounts()).single.provider, _provider);
     });
 
     test('热启动接受独立 fragment，消费后拒绝并发和手动重复提交', () async {

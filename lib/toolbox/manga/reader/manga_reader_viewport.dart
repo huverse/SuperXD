@@ -36,12 +36,15 @@ class MangaReaderViewport extends StatefulWidget {
   State<MangaReaderViewport> createState() => _MangaReaderViewportState();
 }
 
-class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTickerProviderStateMixin {
+class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerProviderStateMixin {
   MangaReaderController get _reader => widget.controller;
   MangaReaderPreferences get _prefs => _reader.preferences;
   late MangaReaderLayout _layout;
   double _velocity = 0;
   late final _fling = AnimationController.unbounded(vsync: this)..addListener(_scrollTick);
+  static const _turnDuration = Duration(milliseconds: 180);
+  late final _turn = AnimationController(vsync: this, value: 1, duration: _turnDuration);
+  Animation<Offset> _slide = const AlwaysStoppedAnimation(Offset.zero);
   double _lastScroll = 0;
   double _scaleStart = 1;
   Offset _drag = Offset.zero;
@@ -62,6 +65,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
   }
 
   void _attach() {
+    _generation = -1;
     _layout = MangaReaderLayout(_reader);
     _reader.onStep = _step;
     _reader.onScrollBy = _auto;
@@ -107,6 +111,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
   void dispose() {
     _detach(_reader);
     _fling.dispose();
+    _turn.dispose();
     _flash?.cancel();
     super.dispose();
   }
@@ -133,6 +138,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
 
   void _step(bool forward) {
     _fling.stop();
+    if (_turn.isAnimating) _turn.value = 1;
     if (_edge != null) {
       if (_edge == forward) {
         unawaited(_reader.changeChapter(forward));
@@ -142,17 +148,33 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
       return;
     }
     _velocity = forward ? 1 : -1;
-    final moved = _layout.step(forward);
+    final animate = _prefs.pageTransitions && !MediaQuery.disableAnimationsOf(context);
+    final moved = _layout.step(forward, animateScroll: animate ? _scrollStep : null);
     if (!moved) _reader.pauseAutoScroll();
+    if (animate && moved && !_fling.isAnimating) {
+      // 只平移新画面的绘制层，不为过渡额外固定上一组瓦片。
+      // 竖向折痕两侧单独排版，沿折痕移动，避免过渡时把内容推入另一屏。
+      final from = _layout.vertical || (widget.hinge != null && MangaReaderLayout.usesDoublePages(_reader, _layout.size))
+          ? Offset(0, forward ? .1 : -.1)
+          : Offset(forward != _layout.rtl ? .1 : -.1, 0);
+      _slide = Tween(begin: from, end: Offset.zero).chain(CurveTween(curve: Curves.easeOutCubic)).animate(_turn);
+      unawaited(_turn.forward(from: 0));
+    }
     setState(() {
       if (!moved) _edge = forward;
     });
   }
 
+  void _scrollStep(double delta) {
+    _lastScroll = 0;
+    _fling.value = 0;
+    unawaited(_fling.animateTo(delta, duration: _turnDuration, curve: Curves.easeOutCubic));
+  }
+
   void _tap(TapUpDetails details) {
     final tap = details.localPosition;
     switch (hitTestTapZone(
-      _prefs.tapLayout,
+      _reader.tapLayout,
       tap.dx / _layout.size.width,
       tap.dy / _layout.size.height,
       rtl: _layout.rtl,
@@ -232,7 +254,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
     final fromEdge = main < 0 ? _canDragUp : _canDragDown;
     if (_layout.continuous && _edge == null) {
       final atBoundary = main < 0 ? _layout.atEnd : _layout.atStart;
-      if (fromEdge && atBoundary && main.abs() > 72 && main.abs() > cross.abs() && _layout.zoom == 1) {
+      if (fromEdge && atBoundary && main.abs() > 72 && main.abs() > cross.abs() && _layout.zoom <= 1) {
         _step(main < 0);
       } else if (!atBoundary && velocity.abs() > 100) {
         _lastScroll = 0;
@@ -325,6 +347,10 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
     final generation = _reader.jumpGeneration;
     if (_generation != generation) {
       _fling.stop();
+      _slide = const AlwaysStoppedAnimation(Offset.zero);
+      _turn.stop();
+      _flash?.cancel();
+      _flash = null;
       _edge = null;
       _generation = generation;
     }
@@ -347,7 +373,10 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
       onIncrease: () => _step(true),
       onDecrease: () => _step(false),
       child: Listener(
-        onPointerDown: (_) => _fling.stop(),
+        onPointerDown: (_) {
+          _fling.stop();
+          if (_turn.isAnimating) _turn.value = 1;
+        },
         onPointerSignal: (event) {
           if (event is! PointerScrollEvent) return;
           _reader.pauseAutoScroll();
@@ -364,13 +393,19 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
           onDoubleTapDown: (details) => _doubleTap = details.localPosition,
           onDoubleTap: () {
             if (_edge == null) {
-              setState(() => _layout.move(Offset.zero, scale: _layout.zoom > 1 ? 1 : 2.5, focalPoint: _doubleTap));
+              setState(
+                () => _layout.move(
+                  Offset.zero,
+                  scale: _layout.zoom > 1 ? 1 : _prefs.doubleTapScale,
+                  focalPoint: _doubleTap,
+                ),
+              );
             }
           },
           onScaleStart: _start,
           onScaleUpdate: _update,
           onScaleEnd: _end,
-          onLongPressStart: _longPress,
+          onLongPressStart: _prefs.longTapMenu ? _longPress : null,
           child: _edge != null
               ? _transition(_edge!)
               : ColoredBox(
@@ -378,10 +413,15 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      RepaintBoundary(
-                        child: CustomPaint(
-                          key: const ValueKey('reader-canvas'),
-                          painter: MangaReaderPainter(controller: _reader, pages: pages),
+                      ClipRect(
+                        child: SlideTransition(
+                          position: _slide,
+                          child: RepaintBoundary(
+                            child: CustomPaint(
+                              key: const ValueKey('reader-canvas'),
+                              painter: MangaReaderPainter(controller: _reader, pages: pages),
+                            ),
+                          ),
                         ),
                       ),
                       for (final page in pages)

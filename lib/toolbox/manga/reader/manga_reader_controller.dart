@@ -55,6 +55,18 @@ class MangaReaderController extends ChangeNotifier {
   int jumpGeneration = 0;
   MangaChapterAnchor? initialAnchor;
   MangaReadingMode get mode => book.mode == MangaReadingMode.followDefault ? preferences.mode : book.mode;
+  bool get _continuous => mode == MangaReadingMode.webtoon || mode == MangaReadingMode.continuousVertical;
+  MangaTapLayout get tapLayout =>
+      _continuous ? preferences.webtoonTapLayout ?? preferences.tapLayout : preferences.tapLayout;
+  MangaChapterFilter get _chapterFilter => MangaChapterFilter(
+    sort: _filter.sort,
+    descending: _filter.descending,
+    unread: preferences.skipFilteredChapters ? _filter.unread : MangaFilter.any,
+    bookmarked: preferences.skipFilteredChapters ? _filter.bookmarked : MangaFilter.any,
+    includeExcluded: !preferences.skipFilteredChapters || _filter.includeExcluded,
+    skipRead: preferences.skipReadChapters,
+    skipDuplicates: preferences.skipDuplicateChapters,
+  );
   MangaReaderOrientation get orientation =>
       book.orientation == MangaReaderOrientation.followDefault ? preferences.orientation : book.orientation;
 
@@ -68,6 +80,7 @@ class MangaReaderController extends ChangeNotifier {
   Timer? _settingsTimer;
   Timer? _prefetchTimer;
   Future<void>? _prefetching;
+  Future<void>? _reloading;
   Future<void>? _resetting;
   bool _preferencesChanged = false;
   bool _bookChanged = false;
@@ -80,7 +93,28 @@ class MangaReaderController extends ChangeNotifier {
   void Function(bool forward)? onStep;
   void Function(double fraction)? onScrollBy;
   Timer? _scrollTimer;
+  Timer? _tapZoneTimer;
+  MangaTapLayout? _previewLayout;
   bool get autoScrolling => _scrollTimer != null;
+  bool get tapZonePreviewVisible => _tapZoneTimer != null;
+  MangaTapLayout get previewLayout => _previewLayout ?? tapLayout;
+
+  bool changesTapZone(MangaReaderPreferences value) =>
+      value.tapLayout != preferences.tapLayout ||
+      value.webtoonTapLayout != preferences.webtoonTapLayout ||
+      value.invertTap != preferences.invertTap;
+
+  void showTapZonePreview({MangaTapLayout? layout}) {
+    if (_closed) return;
+    _tapZoneTimer?.cancel();
+    _previewLayout = layout;
+    _tapZoneTimer = Timer(const Duration(milliseconds: 1200), () {
+      _tapZoneTimer = null;
+      _previewLayout = null;
+      _changed();
+    });
+    _changed();
+  }
 
   void _changed() {
     if (!_closed) notifyListeners();
@@ -120,9 +154,13 @@ class MangaReaderController extends ChangeNotifier {
       await _releaseNeighbors();
       next = await prefetched;
       if (_closed) return;
+      final filter = _chapterFilter;
       if (next == null) {
         final cancel = _cancelOpen = Completer<void>();
-        next = await _workspace.openChapter(_target, filter: _filter, cancel: cancel.future, incognito: incognito);
+        next = await _workspace.openChapter(_target, filter: filter, cancel: cancel.future, incognito: incognito);
+      } else if (filter.skipRead || filter.unread != MangaFilter.any || filter.bookmarked != MangaFilter.any) {
+        // 在预取后读完或标记了上一章，重新核对反向邻章，避免反向跳回已筛掉的章节。
+        next = await _workspace.refreshReaderNeighbors(next, filter);
       }
       if (_closed) return;
       if (next.pages.isEmpty) throw const FormatException('本章没有可阅读的图片');
@@ -190,7 +228,7 @@ class MangaReaderController extends ChangeNotifier {
   // 先让首屏纹理上屏，空闲时再串行读取相邻章节清单，退后台或离章不再续提。
   void _scheduleNeighbors() {
     final current = session;
-    if (current == null || _prefetchTimer != null || _prefetching != null) return;
+    if (current == null || _prefetchTimer != null || _prefetching != null || _reloading != null) return;
     final ids = [?current.next?.id, ?current.previous?.id].where((id) => !_neighbors.containsKey(id));
     if (ids.isEmpty) return;
     final id = ids.first;
@@ -213,7 +251,7 @@ class MangaReaderController extends ChangeNotifier {
     try {
       final result = await _workspace.openChapter(
         id,
-        filter: _filter,
+        filter: _chapterFilter,
         cancel: cancel.future,
         prefetch: true,
         incognito: incognito,
@@ -240,14 +278,21 @@ class MangaReaderController extends ChangeNotifier {
   }
 
   Future<void> changeChapter(bool forward) async {
+    if (_reloading != null) await _reloading;
     final chapter = forward ? session?.next : session?.previous;
-    if (_closed || loading || chapter == null) return;
+    if (chapter != null) await openChapter(chapter.id);
+  }
+
+  Future<void> openChapter(int chapterId) async {
+    if (_reloading != null) await _reloading;
+    if (_closed || loading || session?.chapter.id == chapterId) return;
     pauseAutoScroll();
     loading = true;
-    _stopPrefetch(keep: chapter.id);
+    _stopPrefetch(keep: chapterId);
     _textures?.suspend();
     _readingTime.stop();
-    _target = chapter.id;
+    _target = chapterId;
+    _flushSettings();
     _changed();
     await flushProgress();
     if (!_closed) await load();
@@ -277,7 +322,7 @@ class MangaReaderController extends ChangeNotifier {
     if (_closed || loading || failed || !_foreground) return;
     overlayVisible = false;
     final seconds = book.autoScrollSeconds ?? preferences.autoScrollSeconds;
-    final continuous = mode == MangaReadingMode.webtoon || mode == MangaReadingMode.continuousVertical;
+    final continuous = _continuous;
     final interval = continuous ? const Duration(milliseconds: 16) : Duration(seconds: seconds);
     _scrollTimer = Timer.periodic(interval, (_) {
       if (continuous) {
@@ -424,12 +469,47 @@ class MangaReaderController extends ChangeNotifier {
         ..reset();
     }
     final resetTextures = value.lowMemory != preferences.lowMemory;
+    final preview = changesTapZone(value);
+    // 在分页模式编辑条漫热区（或反过来）时，预览刚选的布局，实际点击仍跟随阅读模式。
+    final previewLayout = value.webtoonTapLayout != preferences.webtoonTapLayout
+        ? value.webtoonTapLayout ?? value.tapLayout
+        : value.tapLayout != preferences.tapLayout ? value.tapLayout : null;
+    final reload = value.skipReadChapters != preferences.skipReadChapters ||
+        value.skipDuplicateChapters != preferences.skipDuplicateChapters ||
+        value.skipFilteredChapters != preferences.skipFilteredChapters;
     preferences = value;
     _preferencesChanged = true;
     _scheduleSettings();
-    _changed();
+    if (reload && session != null && !loading) {
+      _stopPrefetch();
+      late final Future<void> pending;
+      pending = _refreshNeighbors(_reloading).whenComplete(() {
+        if (_reloading == pending) _reloading = null;
+      });
+      _reloading = pending;
+    }
+    if (preview) {
+      showTapZonePreview(layout: previewLayout);
+    } else {
+      _changed();
+    }
     if (resetTextures) {
       await (_resetting ??= _resetTextures().whenComplete(() => _resetting = null));
+    }
+    if (reload) await _reloading;
+  }
+
+  // 筛选变化时只刷新本机章节游标，不重复访问图源或重置当前视口。
+  Future<void> _refreshNeighbors(Future<void>? previous) async {
+    await previous;
+    try {
+      await _releaseNeighbors();
+      final current = session;
+      if (_closed || current == null) return;
+      session = await _workspace.refreshReaderNeighbors(current, _chapterFilter);
+      _changed();
+    } catch (error, stack) {
+      _error('refresh_neighbors', error, stack, '章节筛选刷新失败');
     }
   }
 
@@ -493,12 +573,13 @@ class MangaReaderController extends ChangeNotifier {
 
   Future<void> _finish() async {
     _closed = true;
+    _tapZoneTimer?.cancel();
     _cancelOpen?.complete();
     _stopPrefetch();
     pauseAutoScroll();
     _readingTime.stop();
     _flushSettings();
-    await Future.wait<void>([flushProgress(), ?_opening, ?_textures?.close(), ?_prefetching, ?_resetting]);
+    await Future.wait<void>([flushProgress(), ?_opening, ?_textures?.close(), ?_prefetching, ?_resetting, ?_reloading]);
     await _releaseNeighbors();
     await _release(session);
     session = null;

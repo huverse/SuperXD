@@ -28,6 +28,7 @@ final _extensionSchema = [
     id INTEGER PRIMARY KEY CHECK(id=1), max_content_rating INTEGER NOT NULL DEFAULT 1,
     smart_update INTEGER NOT NULL DEFAULT 1, skip_completed INTEGER NOT NULL DEFAULT 1,
     skip_unread INTEGER NOT NULL DEFAULT 0, excluded_categories TEXT NOT NULL DEFAULT '[]',
+    ${_updateColumns.join(',')},
     ${_shelfColumns['manga_update_pref']!.join(',')}
   )''',
   '''CREATE TABLE IF NOT EXISTS manga_migration_log(
@@ -45,7 +46,8 @@ final _extensionSchema = [
   'CREATE INDEX IF NOT EXISTS manga_upcoming ON manga(favorite,next_update,id)',
 ];
 
-Future<void> _upgradeMangaIndexes(DatabaseExecutor db) async {
+Future<int> _upgradeMangaIndexes(DatabaseExecutor db) async {
+  var books = 0;
   // 摘要和原始文本不变。按主键读取，旧库有较长的笔记，单批限制书目数。
   for (final source in [false, true]) {
     final table = source ? 'source' : 'manga';
@@ -55,6 +57,7 @@ Future<void> _upgradeMangaIndexes(DatabaseExecutor db) async {
         cursor,
       ]);
       if (rows.isEmpty) break;
+      if (!source) books += rows.length;
       final batch = db.batch();
       for (final row in rows) {
         cursor = row['cursor_id'] as int;
@@ -73,7 +76,7 @@ Future<void> _upgradeMangaIndexes(DatabaseExecutor db) async {
           checkMangaRow({...row, ...update}, book: !source);
         } on FormatException {
           if (source) rethrow;
-          // v3 的合法长文加入紧凑串与拼音后可能越过单行上限。仅升级时分片，不截断旧书或原文。
+          // v3 的合法长文加入紧凑串与拼音后可能越过单行上限。升级和重建均分片，不截断原文。
           // 归一化结果不可能以换行开头。内容寻址使迁源与撤销可复用同一份不可变索引。
           for (final entry in update.entries.toList()) {
             if (entry.value.length < 256) continue;
@@ -84,7 +87,7 @@ Future<void> _upgradeMangaIndexes(DatabaseExecutor db) async {
                 'ref': ref,
                 'part': i,
                 'value': bytes.sublist(i, min(i + mangaRowByteLimit ~/ 2, bytes.length)),
-              }, conflictAlgorithm: ConflictAlgorithm.ignore);
+              }, conflictAlgorithm: ConflictAlgorithm.replace);
             }
             update[entry.key] = ref;
           }
@@ -96,6 +99,7 @@ Future<void> _upgradeMangaIndexes(DatabaseExecutor db) async {
       if (rows.length < 16) break;
     }
   }
+  return books;
 }
 
 typedef MangaSavedPluginSource = ({
@@ -116,6 +120,7 @@ typedef MangaUpdateCandidate = ({
   UpdateStrategy strategy,
   int nextUpdate,
   int unread,
+  bool started,
   Set<int> categories,
 });
 
@@ -333,6 +338,8 @@ extension MangaExtensionDatabase on MangaDatabase {
       smartUpdate: row['smart_update'] == 1,
       skipCompleted: row['skip_completed'] == 1,
       skipUnread: row['skip_unread'] == 1,
+      skipUnstarted: row['skip_unstarted'] == 1,
+      refreshMetadata: row['refresh_metadata'] == 1,
       excludedCategoryIds: (jsonDecode(row['excluded_categories'] as String) as List<Object?>).cast<int>().toSet(),
     );
   }
@@ -344,6 +351,8 @@ extension MangaExtensionDatabase on MangaDatabase {
       'smart_update': value.smartUpdate ? 1 : 0,
       'skip_completed': value.skipCompleted ? 1 : 0,
       'skip_unread': value.skipUnread ? 1 : 0,
+      'skip_unstarted': value.skipUnstarted ? 1 : 0,
+      'refresh_metadata': value.refreshMetadata ? 1 : 0,
       'excluded_categories': jsonEncode(value.excludedCategoryIds.toList()..sort()),
     };
     checkMangaRow(row);
@@ -360,7 +369,8 @@ extension MangaExtensionDatabase on MangaDatabase {
     RangeError.checkValueInInterval(limit, 1, 500);
     final rows = await raw.rawQuery(
       '''
-      SELECT m.id,r.instance_id,m.status,m.update_strategy,m.next_update,s.unread_count,s.categories_csv
+      SELECT m.id,r.instance_id,m.status,m.update_strategy,m.next_update,
+        s.unread_count,s.read_count,s.last_read,s.categories_csv
       FROM manga m NOT INDEXED
       JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=0
       JOIN $_boundSources r ON r.source_id=m.source_id
@@ -377,6 +387,7 @@ extension MangaExtensionDatabase on MangaDatabase {
           status: _status(row['status']),
           strategy: _strategy(row['update_strategy']),
           unread: row['unread_count'] as int,
+          started: (row['read_count'] as int) > 0 || (row['last_read'] as int) > 0,
           categories: (row['categories_csv'] as String).split(',').map(int.parse).toSet(),
         ),
     ];
@@ -624,17 +635,22 @@ extension MangaExtensionDatabase on MangaDatabase {
   }
 
   /// 迁源后多书可指向同一份自定义封面，另有撤销记录临时保留旧图。
+  Future<Set<String>> referencedCovers(List<String> paths) async {
+    final slots = mangaSlots(paths.length);
+    final rows = await raw.rawQuery('''
+      SELECT cover_path AS path FROM manga WHERE cover_path IN ($slots)
+      UNION SELECT custom_cover_path FROM manga WHERE custom_cover_path IN ($slots)
+      UNION SELECT previous_cover FROM manga_migration_log WHERE previous_cover IN ($slots)''',
+      [...paths, ...paths, ...paths],
+    );
+    return {for (final row in rows) row['path'] as String};
+  }
+
   Future<void> discardUnreferencedCover(String relativePath) async {
     try {
       final path = await mangaCoverPath(baseDirectory, {'cover_path': relativePath});
       if (path == null) return;
-      final rows = await raw.rawQuery(
-        '''
-        SELECT 1 FROM manga WHERE custom_cover_path=? OR cover_path=?
-        UNION ALL SELECT 1 FROM manga_migration_log WHERE previous_cover=? LIMIT 1''',
-        [relativePath, relativePath, relativePath],
-      );
-      if (rows.isEmpty) await File(path).delete();
+      if ((await referencedCovers([relativePath])).isEmpty) await File(path).delete();
     } catch (error, stack) {
       campusLog('[MangaCover] action=discard errorType=${error.runtimeType}\n$stack');
     }

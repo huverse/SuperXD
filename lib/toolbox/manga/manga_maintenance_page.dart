@@ -17,6 +17,9 @@ import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
+const mangaTrackingConsent = '向已授权的追踪服务同步绑定书目的编号和进度，不自动新增远端记录。';
+const mangaBackupKeepOptions = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+
 class MangaMaintenancePage extends StatefulWidget {
   const MangaMaintenancePage({super.key, required this.service});
   final MangaService service;
@@ -193,8 +196,7 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
                 p.autoTrack,
                 (v) => _save(
                   p.copyWith(autoTrack: v),
-                  // 长文案：用户开启后会向第三方发送绑定书目的进度。
-                  consent: v ? '读完章节后，向已授权的 Bangumi 或 MangaBaka 同步绑定书目的编号和进度。不会自动创建远端记录。' : null,
+                  consent: v ? mangaTrackingConsent : null,
                 ),
               ),
               _toggle('仅 Wi-Fi', p.wifiOnly, (v) => _save(p.copyWith(wifiOnly: v))),
@@ -223,7 +225,7 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
                   MangaMaintenancePreferences.backupIntervals,
                   (v) => _save(p.copyWith(backupIntervalHours: v)),
                 ),
-              _choice('保留最近备份', p.backupKeepCount, const [2, 4, 6, 8], (v) => _save(p.copyWith(backupKeepCount: v)), unit: '份'),
+              _choice('保留最近备份', p.backupKeepCount, mangaBackupKeepOptions, (v) => _save(p.copyWith(backupKeepCount: v)), unit: '份'),
             ],
           ),
         ),

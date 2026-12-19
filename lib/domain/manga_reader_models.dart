@@ -252,6 +252,8 @@ final class MangaBookReaderSettings {
 }
 
 final class MangaReaderPreferences {
+  static const _unchanged = Object();
+
   const MangaReaderPreferences({
     this.mode = MangaReadingMode.rtl,
     this.orientation = MangaReaderOrientation.free,
@@ -278,6 +280,18 @@ final class MangaReaderPreferences {
     this.customBrightness = false,
     this.brightness = 0.5,
     this.filterColor = 0x00000000,
+    this.showInfoBar = false,
+    this.pageTransitions = true,
+    this.doublePageCoverAlone = true,
+    this.webtoonSidePadding = 0,
+    this.webtoonAllowZoomOut = false,
+    this.webtoonTapLayout,
+    this.skipReadChapters = false,
+    this.skipDuplicateChapters = false,
+    this.skipFilteredChapters = true,
+    this.longTapMenu = true,
+    this.doubleTapScale = 2.0,
+    this.cutoutShortEdges = true,
   });
 
   final MangaReadingMode mode;
@@ -305,6 +319,18 @@ final class MangaReaderPreferences {
   final bool customBrightness;
   final double brightness;
   final int filterColor;
+  final bool showInfoBar;
+  final bool pageTransitions;
+  final bool doublePageCoverAlone;
+  final int webtoonSidePadding;
+  final bool webtoonAllowZoomOut;
+  final MangaTapLayout? webtoonTapLayout;
+  final bool skipReadChapters;
+  final bool skipDuplicateChapters;
+  final bool skipFilteredChapters;
+  final bool longTapMenu;
+  final double doubleTapScale;
+  final bool cutoutShortEdges;
 
   MangaReaderPreferences copyWith({
     MangaReadingMode? mode,
@@ -332,6 +358,18 @@ final class MangaReaderPreferences {
     bool? customBrightness,
     double? brightness,
     int? filterColor,
+    bool? showInfoBar,
+    bool? pageTransitions,
+    bool? doublePageCoverAlone,
+    int? webtoonSidePadding,
+    bool? webtoonAllowZoomOut,
+    Object? webtoonTapLayout = _unchanged,
+    bool? skipReadChapters,
+    bool? skipDuplicateChapters,
+    bool? skipFilteredChapters,
+    bool? longTapMenu,
+    double? doubleTapScale,
+    bool? cutoutShortEdges,
   }) => MangaReaderPreferences(
     mode: mode ?? this.mode,
     orientation: orientation ?? this.orientation,
@@ -358,6 +396,19 @@ final class MangaReaderPreferences {
     customBrightness: customBrightness ?? this.customBrightness,
     brightness: brightness ?? this.brightness,
     filterColor: filterColor ?? this.filterColor,
+    showInfoBar: showInfoBar ?? this.showInfoBar,
+    pageTransitions: pageTransitions ?? this.pageTransitions,
+    doublePageCoverAlone: doublePageCoverAlone ?? this.doublePageCoverAlone,
+    webtoonSidePadding: webtoonSidePadding ?? this.webtoonSidePadding,
+    webtoonAllowZoomOut: webtoonAllowZoomOut ?? this.webtoonAllowZoomOut,
+    webtoonTapLayout: identical(webtoonTapLayout, _unchanged)
+        ? this.webtoonTapLayout : webtoonTapLayout as MangaTapLayout?,
+    skipReadChapters: skipReadChapters ?? this.skipReadChapters,
+    skipDuplicateChapters: skipDuplicateChapters ?? this.skipDuplicateChapters,
+    skipFilteredChapters: skipFilteredChapters ?? this.skipFilteredChapters,
+    longTapMenu: longTapMenu ?? this.longTapMenu,
+    doubleTapScale: doubleTapScale ?? this.doubleTapScale,
+    cutoutShortEdges: cutoutShortEdges ?? this.cutoutShortEdges,
   );
 
   Map<String, Object> toJson() => {
@@ -386,6 +437,19 @@ final class MangaReaderPreferences {
     'customBrightness': customBrightness,
     'brightness': brightness,
     'filterColor': filterColor,
+    // 新增字段仅写入非默认值，保留旧侧车内容摘要。
+    if (showInfoBar) 'showInfoBar': true,
+    if (!pageTransitions) 'pageTransitions': false,
+    if (!doublePageCoverAlone) 'doublePageCoverAlone': false,
+    if (webtoonSidePadding != 0) 'webtoonSidePadding': webtoonSidePadding,
+    if (webtoonAllowZoomOut) 'webtoonAllowZoomOut': true,
+    'webtoonTapLayout': ?webtoonTapLayout?.name,
+    if (skipReadChapters) 'skipReadChapters': true,
+    if (skipDuplicateChapters) 'skipDuplicateChapters': true,
+    if (!skipFilteredChapters) 'skipFilteredChapters': false,
+    if (!longTapMenu) 'longTapMenu': false,
+    if (doubleTapScale != 2.0) 'doubleTapScale': doubleTapScale,
+    if (!cutoutShortEdges) 'cutoutShortEdges': false,
   };
 
   factory MangaReaderPreferences.fromJson(Map<String, Object?> json) {
@@ -435,6 +499,21 @@ final class MangaReaderPreferences {
         _ => defaults.brightness,
       },
       filterColor: bounded('filterColor', 0, 0xffffffff, defaults.filterColor),
+      showInfoBar: flag('showInfoBar', defaults.showInfoBar),
+      pageTransitions: flag('pageTransitions', defaults.pageTransitions),
+      doublePageCoverAlone: flag('doublePageCoverAlone', defaults.doublePageCoverAlone),
+      webtoonSidePadding: bounded('webtoonSidePadding', 0, 25, defaults.webtoonSidePadding),
+      webtoonAllowZoomOut: flag('webtoonAllowZoomOut', defaults.webtoonAllowZoomOut),
+      webtoonTapLayout: MangaTapLayout.values.where((layout) => layout.name == json['webtoonTapLayout']).firstOrNull,
+      skipReadChapters: flag('skipReadChapters', defaults.skipReadChapters),
+      skipDuplicateChapters: flag('skipDuplicateChapters', defaults.skipDuplicateChapters),
+      skipFilteredChapters: flag('skipFilteredChapters', defaults.skipFilteredChapters),
+      longTapMenu: flag('longTapMenu', defaults.longTapMenu),
+      doubleTapScale: switch (json['doubleTapScale']) {
+        num value when const [1.5, 2.0, 2.5, 3.0].contains(value) => value.toDouble(),
+        _ => defaults.doubleTapScale,
+      },
+      cutoutShortEdges: flag('cutoutShortEdges', defaults.cutoutShortEdges),
     );
   }
 }

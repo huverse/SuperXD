@@ -13,6 +13,7 @@ import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
@@ -131,7 +132,7 @@ void main() {
     late _Policy policy;
     late bool wifi;
     late bool foreground;
-    late bool newChapter;
+    late Set<String> booksWithNewChapters;
     late List<String> updated;
     late int imageRequests;
     Future<void> Function()? onImage;
@@ -146,7 +147,7 @@ void main() {
           jsonEncode({
             'content': [
               {'id': '${book}a', 'name': 'old', 'number': 1},
-              if (newChapter && book == 'b1') {'id': 'new', 'name': 'new', 'number': 2},
+              if (booksWithNewChapters.contains(book)) {'id': '${book}b', 'name': 'new', 'number': 2},
             ],
             'last': true,
           }),
@@ -169,7 +170,7 @@ void main() {
       wifi = true;
       foreground = true;
       onImage = null;
-      newChapter = false;
+      booksWithNewChapters = {};
       imageRequests = 0;
       updated = [];
       workspace = await openMangaGatewayWorkspace(
@@ -203,7 +204,7 @@ void main() {
     test('Wi-Fi 不可用跳过，按游标轮转 20 本，只有新章入队并在预算内发布', () async {
       await prepare(21);
       wifi = false;
-      newChapter = true;
+      booksWithNewChapters.add('b1');
       expect((await workspace.runMaintenanceNow()).lastUpdateAt, isNull);
       expect(updated, isEmpty);
       wifi = true;
@@ -221,6 +222,25 @@ void main() {
       expect(imageRequests, 1);
     });
 
+    test('排除分类仍收录新章，同轮未排除的书正常自动下载', () async {
+      await prepare(2);
+      final entries = await workspace.library();
+      final excluded = entries.singleWhere((book) => book.title == '图册1');
+      final included = entries.singleWhere((book) => book.title == '图册2');
+      final category = await workspace.createCategory('免下载');
+      await workspace.assignCategories({excluded.id}, add: {category});
+      await workspace.saveModuleSettings(MangaModuleSettings(autoDownloadExcludedCategories: {category}));
+      booksWithNewChapters.addAll(['b1', 'b2']);
+      await workspace.runMaintenanceNow(deadline: DateTime.now().add(const Duration(seconds: 18)));
+      expect(updated, ['b1', 'b2']);
+      expect(await workspace.chapters(excluded.id), hasLength(2));
+      expect(await workspace.offlineChapterIds(excluded.id), isEmpty);
+      final task = (await workspace.downloads()).single;
+      expect(task.mangaId, included.id);
+      expect(task.status, MangaDownloadStatus.published);
+      expect(imageRequests, 1);
+    });
+
     test('iOS 前台接到维护后在书架响应前转后台，更新书架但不入队', () async {
       await prepare(1);
       final previous = debugCampusOsOverride;
@@ -229,7 +249,7 @@ void main() {
       beforeResponse = () async {
         foreground = false;
       };
-      newChapter = true;
+      booksWithNewChapters.add('b1');
       await workspace.runMaintenanceNow(deadline: DateTime.now().add(const Duration(seconds: 22)));
       expect(updated, ['b1']);
       expect(await workspace.chapters((await workspace.library()).single.id), hasLength(2));
@@ -248,7 +268,7 @@ void main() {
         started.complete();
         return late.future;
       };
-      newChapter = true;
+      booksWithNewChapters.add('b1');
       final pending = workspace.runMaintenanceNow(deadline: DateTime.now().add(const Duration(minutes: 2)));
       await started.future.timeout(const Duration(seconds: 5));
       policy.mode = NetworkMode.local;
@@ -267,7 +287,7 @@ void main() {
         started.complete();
         return late.future;
       };
-      newChapter = true;
+      booksWithNewChapters.add('b1');
       final pending = workspace.runMaintenanceNow(deadline: DateTime.now().add(const Duration(minutes: 2)));
       await started.future.timeout(const Duration(seconds: 5));
       workspace.cancelMaintenance();

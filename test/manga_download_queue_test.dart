@@ -12,6 +12,7 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
@@ -130,7 +131,7 @@ void main() {
   });
 
   for (final old in [1, 2]) {
-    test('v$old 原位升级 v7，保留分类与旧偏好，重放不重复建表', () async {
+    test('v$old 原位升级 v9，保留分类与旧偏好，重放不重复建表', () async {
       final db = MangaDatabase(p.join(root.path, 'manga.db'));
       addTearDown(db.close);
       await db.open();
@@ -157,7 +158,7 @@ void main() {
         await db.raw.setVersion(from);
         await db.close();
         await db.open(mustExist: true);
-        expect(await db.raw.getVersion(), 8);
+        expect(await db.raw.getVersion(), 9);
         expect((await db.categories()).singleWhere((c) => c.id == id).name, '归档');
         expect((await db.readerPreferences()).incognito, old == 2);
         for (final table in tables) {
@@ -172,12 +173,14 @@ void main() {
     });
   }
 
-  Future<void> open() async {
+  Future<void> open({DateTime Function()? now, Future<bool> Function()? wifiConnected}) async {
     workspace = await openMangaGatewayWorkspace(
       base,
       network: const OnlineNetworkPolicy(),
       client: MockClient(remote.send),
       vault: vault,
+      now: now,
+      wifiConnected: wifiConnected,
     );
     addTearDown(workspace.close);
   }
@@ -337,16 +340,18 @@ void main() {
     });
   }
 
-  test('预检后下载不改书架合并结果，恢复复制最新发布记录', () async {
+  test('预检后下载不改书架合并结果，恢复保留最新队列设置与发布记录', () async {
     await open();
     final chapter = (await seed()).single;
     final backup = await workspace.exportBackup(const MangaExportOptions());
     final plan = await workspace.inspectBackup(backup);
+    await workspace.saveModuleSettings(const MangaModuleSettings(downloadConcurrency: 3));
     await run([chapter.id]);
     await workspace.restoreBackup(plan);
     await workspace.close();
     remote.disconnected = true;
     await open();
+    expect((await workspace.moduleSettings()).downloadConcurrency, 3);
     expect(await workspace.offlineChapterIds(chapter.mangaId), {chapter.id});
     await readPage(chapter.id, 0);
   });
@@ -515,8 +520,87 @@ void main() {
     });
   }
 
+  test('仅 Wi-Fi 时断网暂停整队，恢复途中切换网络只保留已校验的页', () async {
+    var wifi = false;
+    await open(wifiConnected: () async => wifi);
+    remote.books = 3;
+    final chapters = await seed();
+    final ids = chapters.map((chapter) => chapter.id).toList();
+    await workspace.saveModuleSettings(const MangaModuleSettings(downloadWifiOnly: true, downloadConcurrency: 1));
+    final before = remote.requests;
+    await run(ids, target: MangaDownloadStatus.paused);
+    expect(remote.requests, before);
+    expect((await workspace.downloads()).map((t) => t.error), everyElement(contains('Wi-Fi')));
+    wifi = true;
+    remote.onImage = (_, number) async {
+      wifi = false;
+      return _image(number);
+    };
+    await workspace.resumeDownload(ids.first);
+    await workspace.watchDownloads().firstWhere((tasks) {
+      final first = tasks.singleWhere((task) => task.chapterId == ids.first);
+      return first.status == MangaDownloadStatus.paused && first.completedPages == 1;
+    }).timeout(_wait);
+    expect(remote.requestedPages, [1]);
+    remote.onImage = null;
+    await workspace.saveModuleSettings(const MangaModuleSettings(downloadConcurrency: 1));
+    await run([ids.first], action: () => workspace.resumeDownload(ids.first));
+    expect(remote.requestedPages, [1, 2]);
+    expect(await workspace.offlineChapterIds(chapters.first.mangaId), {ids.first});
+  });
+
+  test('临时故障按章节共用重试次数，调至零立即停止重试', () async {
+    await open();
+    final id = (await seed()).single.id;
+    remote.onImage = (_, number) async {
+      if (remote.requestedPages.length == 2) return _image(number);
+      return http.Response('', 502);
+    };
+    await run([id], target: MangaDownloadStatus.failed);
+    expect(remote.requestedPages, [1, 1, 2]);
+    await workspace.saveModuleSettings(const MangaModuleSettings(downloadRetries: 0));
+    await workspace.retryDownload(id);
+    await workspace.watchDownloads()
+        .firstWhere((tasks) => tasks.single.status == MangaDownloadStatus.failed)
+        .timeout(_wait);
+    expect(remote.requestedPages, [1, 1, 2, 1]);
+    expect(await _files(offline), isEmpty);
+    await workspace.saveModuleSettings(const MangaModuleSettings(downloadRetries: 2));
+    remote.onImage = (_, number) async =>
+        remote.requestedPages.length <= 6 ? http.Response('', 502) : _image(number);
+    await run([id], action: () => workspace.retryDownload(id));
+    expect(remote.requestedPages.skip(4), [1, 1, 1, 2]);
+  });
+
+  test('并发设为一时严格串行，运行中调高上限可立即启动排队章节', () async {
+    await open();
+    remote.books = 2;
+    final ids = (await seed()).map((chapter) => chapter.id).toList();
+    await workspace.saveModuleSettings(const MangaModuleSettings(downloadConcurrency: 1));
+    final first = Completer<void>();
+    final second = Completer<void>();
+    final release = Completer<void>();
+    remote.onImage = (_, number) async {
+      if (number == 1) (first.isCompleted ? second : first).complete();
+      await release.future;
+      return _image(number);
+    };
+    try {
+      await workspace.enqueueDownloads(ids);
+      await first.future.timeout(_wait);
+      expect((await workspace.downloads()).last.status, MangaDownloadStatus.queued);
+      await workspace.saveModuleSettings(const MangaModuleSettings(downloadConcurrency: 2));
+      await second.future.timeout(_wait);
+      expect(remote.requestedPages, [1, 1]);
+      await run(ids, action: () async => release.complete());
+    } finally {
+      if (!release.isCompleted) release.complete();
+    }
+  });
+
   test('四个实例共用三个主机，同时进行至多四个请求，每台主机至多两个', () async {
     await open();
+    await workspace.saveModuleSettings(const MangaModuleSettings(downloadConcurrency: 4));
     remote
       ..books = 3
       ..pages = 1;
@@ -735,6 +819,53 @@ void main() {
     }
     expect(await workspace.offlineChapterIds(chapters.first.mangaId), {chapters[1].id, chapters[2].id});
   });
+
+  for (final (hours, disable) in [(1, false), (24, false), (1, true)]) {
+    final result = disable ? '关闭后重新启用不沿用旧计划' : '到期重开删除，但保留后来标记书签的章节';
+    test('读后延迟 $hours 小时删除，$result', () async {
+      var clock = DateTime.utc(2026, 12, 19, 23, 30);
+      DateTime now() => clock;
+      await open(now: now);
+      remote.books = 2;
+      final chapters = await seed();
+      final ids = chapters.map((chapter) => chapter.id).toList();
+      final mangaId = chapters.first.mangaId;
+      await run(ids);
+      await workspace.saveModuleSettings(MangaModuleSettings(deleteReadDelayHours: hours));
+      const enabled = MangaDownloadPreferences(deleteAfterRead: true);
+      await workspace.saveDownloadPreferences(enabled);
+      for (final id in ids) {
+        final session = await workspace.openChapter(id);
+        final commit = MangaReaderProgressCommit(
+          chapterId: id,
+          anchor: MangaChapterAnchor(pageIndex: 1, revision: session.revision, sequence: 1),
+          completed: true,
+          readAt: clock.millisecondsSinceEpoch,
+          readDuration: 1000,
+        );
+        expect(await workspace.commitReadingProgress(commit), MangaWriteOutcome.applied);
+        await session.onClose!();
+      }
+      expect(await workspace.offlineChapterIds(mangaId), ids.toSet());
+      await workspace.close();
+      clock = clock.add(Duration(hours: hours, minutes: -1));
+      await open(now: now);
+      expect(await workspace.offlineChapterIds(mangaId), ids.toSet());
+      if (disable) {
+        await workspace.saveDownloadPreferences(const MangaDownloadPreferences());
+        await workspace.saveDownloadPreferences(enabled);
+      } else {
+        await workspace.setChapter(ids.last, bookmark: true);
+      }
+      await workspace.close();
+      clock = clock.add(const Duration(minutes: 1));
+      await open(now: now);
+      final kept = {if (disable) ids.first, ids.last};
+      expect(await workspace.offlineChapterIds(mangaId), kept);
+      expect((await workspace.downloads()).map((task) => task.chapterId), unorderedEquals(kept));
+      expect(await _files(offline), hasLength(kept.length));
+    });
+  }
 
   test('特殊格式即使探测到有效尺寸，图像数据截断也不保留为已校验页', () async {
     await base.create();

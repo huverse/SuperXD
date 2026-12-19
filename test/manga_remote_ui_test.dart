@@ -14,6 +14,7 @@ import 'package:superxd/device/manga_challenge_bridge.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
@@ -29,6 +30,7 @@ import 'package:superxd/toolbox/toolbox_resource_manager.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 import 'package:superxd/toolbox/toolbox_store.dart';
 
+import 'manga_ui_support.dart';
 import 'text_fit_support.dart';
 import 'toolbox_test_support.dart';
 
@@ -98,55 +100,7 @@ class _Komga {
   }
 }
 
-// 文件和原生任务走真实时钟，组件动画和工作区的后续微任务走测试时钟。
 extension on WidgetTester {
-  Future<void> until(bool Function() ready, String reason) async {
-    for (var i = 0; !ready() && i < 750; i++) {
-      await runAsync(() => Future<void>.delayed(const Duration(milliseconds: 4)));
-      await pump(const Duration(milliseconds: 24));
-    }
-    expect(ready(), isTrue, reason: reason);
-  }
-
-  Future<T> resolve<T>(Future<T> operation) async {
-    late T result;
-    var done = false;
-    (Object, StackTrace)? failure;
-    unawaited(
-      operation.then<void>(
-        (value) {
-          result = value;
-          done = true;
-        },
-        onError: (Object error, StackTrace stack) {
-          done = true;
-          failure = (error, stack);
-        },
-      ),
-    );
-    await until(() => done, '等待工作区完成');
-    if (failure case (final error, final stack)) Error.throwWithStackTrace(error, stack);
-    return result;
-  }
-
-  Future<void> see(Finder target) async {
-    await until(() => target.evaluate().length == 1, '等待 $target');
-    await pump();
-    await pump(const Duration(milliseconds: 500));
-    await pump();
-    expect(target, findsOneWidget);
-  }
-
-  Future<void> tapWhenReady(Finder target) async {
-    await see(target);
-    if (target.hitTestable().evaluate().isEmpty) {
-      await ensureVisible(target);
-      await pump();
-    }
-    await tap(target);
-    await pump();
-  }
-
   bool selected(String label) =>
       widget<CampusSwitchTile>(find.ancestor(of: find.text(label), matching: find.byType(CampusSwitchTile))).value;
 
@@ -384,6 +338,7 @@ void main() {
 
   checkPage('下载页暂停、继续、手动重试与清空已结束，离线文件仍可打开', (tester) async {
     final book = await tester.resolve(seed());
+    await tester.resolve(workspace.saveModuleSettings(const MangaModuleSettings(downloadRetries: 0)));
     final id = (await tester.resolve(workspace.chapters(book))).single.id;
     await open(tester);
     await tester.tapWhenReady(find.text('更多'));
@@ -449,7 +404,7 @@ void main() {
     final tasks = await tester.resolve(workspace.downloads());
     expect(tasks, hasLength(2));
     expect(tasks.singleWhere((task) => task.status == MangaDownloadStatus.cancelled).chapterName, '第2话');
-    expect(server.images, 2);
+    expect(server.images, 4, reason: '两章各请求一次，503 各触发一次默认重试');
     expect(transfer.enqueueCount, 0);
   });
 

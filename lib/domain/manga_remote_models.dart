@@ -222,10 +222,20 @@ final class MangaRemoteCatalogPage {
 }
 
 final class MangaRemoteMangaItem {
-  const MangaRemoteMangaItem({required this.id, required this.title, this.navigationCursor});
+  const MangaRemoteMangaItem({
+    required this.id,
+    required this.title,
+    this.navigationCursor,
+    this.status,
+    this.tags = const {},
+    this.author,
+  });
   final String id;
   final String title;
   final String? navigationCursor;
+  final MangaStatus? status;
+  final Set<String> tags;
+  final String? author;
 }
 
 final class MangaRemoteChapterItem {

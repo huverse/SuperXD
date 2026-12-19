@@ -52,6 +52,20 @@ void checkLocalName(String value) {
 
 Future<FileSystemEntityType> localType(String path) => FileSystemEntity.type(path, followLinks: false);
 
+/// 维护时对根目录、各层父目录以及叶文件逐级核实，跳过链接和不存在的目录。
+Stream<File> mangaStorageFiles(Directory root, List<String> segments) async* {
+  if (await localType(root.path) != FileSystemEntityType.directory) return;
+  var directory = root;
+  for (final name in segments) {
+    checkLocalName(name);
+    directory = Directory(p.join(directory.path, name));
+    if (await localType(directory.path) != FileSystemEntityType.directory) return;
+  }
+  await for (final entry in directory.list(recursive: true, followLinks: false)) {
+    if (entry is File && await localType(entry.path) == FileSystemEntityType.file) yield entry;
+  }
+}
+
 /// 选择器返回的路径必须指向原位置，拒绝通过父级链接绕出目录。
 /// 允许系统标准路径别名。最终文件仍由 checkLocalFile 单独核实类型。
 Future<void> checkMangaSelection(FileSystemEntity file) async {

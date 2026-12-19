@@ -15,6 +15,7 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
@@ -51,6 +52,8 @@ void main() {
   late DateTime predicted;
   late int count;
   late String status;
+  late String seriesId;
+  late Map<String, Object> metadata;
   late List<Uri> calls;
   late int code;
   late Future<void> Function(Uri)? onRequest;
@@ -69,6 +72,16 @@ void main() {
           'last': true,
         });
       }
+      if (url.path == '/api/v1/series/k') {
+        return _json({
+          'id': seriesId,
+          'metadata': {
+            'title': '修订星图',
+            'status': 'ONGOING',
+            'tags': ['科幻'],
+          },
+        });
+      }
       if (url.path.endsWith('/books')) {
         return _json({
           'content': [
@@ -85,7 +98,7 @@ void main() {
           'items': [
             {
               'key': 'book',
-              'title': '龙珠',
+              ...metadata,
               'status': status,
               'chapters': [
                 for (var i = 1; i <= count; i++)
@@ -125,6 +138,8 @@ void main() {
     count = 2;
     code = 200;
     status = 'ongoing';
+    seriesId = 'k';
+    metadata = {'title': '龙珠'};
     calls = [];
     onRequest = null;
     predicted = campusMoment(campusToday(), 0).add(const Duration(days: 1));
@@ -188,6 +203,106 @@ void main() {
     expect((await workspace.aggregateSearch('龙珠', instanceIds: {_js})), isEmpty);
     await expectLater(workspace.browseSource(_js), blocked);
     expect(calls, hasLength(seen));
+  });
+
+  test('本地目录对 OR 两边都应用连载状态与全部标签', () async {
+    for (final (title, state, genres) in const [
+      ('星图初章', MangaStatus.ongoing, ['冒险', '科幻']),
+      ('星图续篇', MangaStatus.completed, ['冒险']),
+      ('潮汐初章', MangaStatus.completed, ['科幻']),
+      ('潮汐终章', MangaStatus.completed, ['冒险', '科幻']),
+      ('群岛', MangaStatus.completed, ['冒险', '科幻']),
+    ]) {
+      final chapter = await Directory(p.join(root.path, 'local', title, '第1话')).create(recursive: true);
+      await _png.copy(p.join(chapter.path, '1.png'));
+      await File(p.join(chapter.parent.path, 'details.json')).writeAsString(
+        jsonEncode({'title': title, 'status': state.index, 'genre': genres}),
+      );
+    }
+    await workspace.scanLocal();
+    for (final query in ['星图 OR 潮汐', '潮汐 OR 星图']) {
+      expect((await workspace.browseSource('local', query: query)).items, hasLength(4));
+      final results = await workspace.browseSource(
+        'local',
+        query: query,
+        filters: const {'status': 'completed', 'tags': '冒险,科幻'},
+      );
+      expect(results.items.single.title, '潮汐终章');
+    }
+    expect(calls, isEmpty);
+  });
+
+  test('搜源并发设为一时串行派发，按图源顺序返回', () async {
+    final ids = {'book1', 'book2', 'book3'};
+    for (final id in ids) {
+      await komga(id);
+    }
+    await workspace.saveModuleSettings(const MangaModuleSettings(globalSearchConcurrency: 1));
+    var running = 0, peak = 0;
+    onRequest = (_) async {
+      running++;
+      if (running > peak) peak = running;
+      await Future<void>.delayed(const Duration(milliseconds: 15));
+      running--;
+    };
+    final hits = await workspace.aggregateSearch('星图', instanceIds: ids);
+    expect(hits.map((hit) => hit.source.instanceId), ids.toList());
+    expect(hits.every((hit) => hit.error == null), isTrue);
+    expect(peak, 1);
+  });
+
+  test('未读过的书跳过更新，开始后按开关刷新书名、标签和检索索引', () async {
+    await komga('books');
+    final id = await workspace.syncSourceManga('books', const MangaRemoteMangaItem(id: 'k', title: '初版'));
+    const settings = MangaUpdatePreferences(skipUnstarted: true);
+    await workspace.saveUpdatePreferences(settings);
+    calls.clear();
+    expect((await workspace.updateLibrary()).skipped, 1);
+    expect(calls, isEmpty);
+    await workspace.setChapter((await workspace.chapters(id)).single.id, read: true);
+    expect((await workspace.updateLibrary()).updated, 1);
+    expect(calls.single.path, '/api/v1/series/k/books');
+    expect((await workspace.manga(id))!.title, '初版');
+    await workspace.saveUpdatePreferences(settings.copyWith(refreshMetadata: true));
+    seriesId = 'other';
+    expect((await workspace.updateLibrary()).failed, 1);
+    expect((await workspace.library()).single.title, '初版');
+    seriesId = 'k';
+    expect((await workspace.updateLibrary()).updated, 1);
+    expect(calls.last.path, '/api/v1/series/k');
+    final book = (await workspace.library(query: '修订星图')).single;
+    expect(book.genre, ['科幻']);
+    expect(book.readCount, 1);
+  });
+
+  test('脚本源默认只刷新章节与连载状态，开启后同步书名、作者和标签', () async {
+    metadata = {
+      'title': '星云',
+      'author': '合成作者',
+      'tags': ['科幻'],
+    };
+    await addBook();
+    metadata = {
+      'title': '星云外传',
+      'author': '合成工作室',
+      'tags': ['冒险'],
+    };
+    count++;
+    status = 'completed';
+    expect((await workspace.updateLibrary()).updated, 1);
+    final original = (await workspace.library()).single;
+    expect(original.totalCount, count);
+    expect(original.status, MangaStatus.completed.index);
+    expect(original.title, '星云');
+    expect(original.author, '合成作者');
+    expect(original.genre, ['科幻']);
+    await workspace.saveUpdatePreferences(const MangaUpdatePreferences(skipCompleted: false, refreshMetadata: true));
+    expect((await workspace.updateLibrary()).updated, 1);
+    final refreshed = (await workspace.library(query: '星云外传')).single;
+    expect(refreshed.id, original.id);
+    expect(refreshed.author, '合成工作室');
+    expect(refreshed.genre, ['冒险']);
+    expect(await workspace.library(query: '科幻'), isEmpty);
   });
 
   test('请求独立取消，四个搜索协程封顶，后续源不会继续派发', () async {

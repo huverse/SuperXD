@@ -46,16 +46,6 @@ class MangaBrowseView extends StatefulWidget {
   State<MangaBrowseView> createState() => _BrowseState();
 }
 
-String _languageLabel(String language) => switch (language.toLowerCase()) {
-  'zh' || 'zh-cn' || 'zh-hans' => '中文',
-  'zh-tw' || 'zh-hant' => '繁体中文',
-  'en' => '英语',
-  'ko' => '韩语',
-  'ja' => '日语',
-  'all' => '多语言',
-  _ => language,
-};
-
 class _Source {
   const _Source({this.server, this.plugin, this.source});
 
@@ -68,7 +58,7 @@ class _Source {
   IconData get icon => source != null ? CampusIcons.puzzle : server != null ? CampusIcons.web : CampusIcons.folder;
   String get subtitle {
     if (source case final extension?) {
-      return enabled ? '扩展 · ${_languageLabel(extension.language)}' : '扩展已停用';
+      return enabled ? '扩展 · ${mangaLanguageLabel(extension.language)}' : '扩展已停用';
     }
     return server?.kind.label ?? '本机漫画';
   }
@@ -80,11 +70,13 @@ typedef _Sources = ({
   List<_Source> items,
   MangaModuleOverview overview,
   MangaUpdatePreferences prefs,
+  Set<String> languages,
 });
 
 class _BrowseState extends State<MangaBrowseView> {
   int _tab = 0;
-  String _language = '';
+  // null 跟随设置，空串为本次浏览临时放开全部语言。
+  String? _language;
   bool _disabled = false;
   String? _busy;
   late Future<_Sources> _sources = _load();
@@ -105,6 +97,7 @@ class _BrowseState extends State<MangaBrowseView> {
       ],
       overview: await workspace.overview(),
       prefs: await workspace.updatePreferences(),
+      languages: (await workspace.moduleSettings()).defaultSourceLanguages.map(mangaLanguageCode).toSet(),
     );
   });
 
@@ -116,7 +109,10 @@ class _BrowseState extends State<MangaBrowseView> {
   @override
   void didUpdateWidget(MangaBrowseView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.active && !oldWidget.active && _tab == 0) _reload();
+    if (widget.active && !oldWidget.active) {
+      _language = null;
+      if (_tab == 0) _reload();
+    }
   }
 
   void _select(int index) {
@@ -144,10 +140,11 @@ class _BrowseState extends State<MangaBrowseView> {
       final workspace = _service.workspace;
       final plugins = await workspace.installedPlugins();
       var rating = (await workspace.updatePreferences()).maxContentRating;
+      final defaults = (await workspace.moduleSettings()).defaultSourceLanguages.map(mangaLanguageCode).toSet();
       final languages = {
         for (final plugin in plugins)
           if (!plugin.corrupted && !plugin.revoked)
-            for (final source in plugin.manifest.sources) source.language,
+            for (final source in plugin.manifest.sources) mangaLanguageCode(source.language),
       }.toList()..sort();
       if (!mounted || !widget.active || ModalRoute.isCurrentOf(context) != true) return;
       var saving = false;
@@ -182,14 +179,16 @@ class _BrowseState extends State<MangaBrowseView> {
                     SizedBox(height: campusFieldGap(sheet)),
                     CampusMenuField<String>(
                       label: '语言',
-                      value: languages.contains(_language) ? _language : '',
+                      value: _language ?? (defaults.isEmpty ? '' : '*'),
                       items: [
+                        if (defaults.isNotEmpty)
+                          CampusMenuItem(value: '*', label: '默认（${defaults.map(mangaLanguageLabel).join('、')}）'),
                         const CampusMenuItem(value: '', label: '全部语言'),
                         for (final language in languages)
-                          CampusMenuItem(value: language, label: _languageLabel(language)),
+                          CampusMenuItem(value: language, label: mangaLanguageLabel(language)),
                       ],
                       onChanged: (value) {
-                        update(() => _language = value);
+                        update(() => _language = value == '*' ? null : value);
                         if (mounted) setState(() {});
                       },
                     ),
@@ -298,7 +297,7 @@ class _BrowseState extends State<MangaBrowseView> {
   Future<void> _catalog(_Source item, {bool latest = false, bool verify = false}) async {
     await openMangaCatalog(
       context, _service, widget.runtime, item.id, item.name,
-      latest: latest, verify: verify, remember: !widget.incognito,
+      source: item.source, latest: latest, verify: verify, remember: !widget.incognito,
     );
     if (mounted) _reload();
   }
@@ -475,13 +474,17 @@ class _BrowseState extends State<MangaBrowseView> {
   );
 
   Widget _content(_Sources data) {
-    final filtering = _language.isNotEmpty && data.items.any((item) => item.source?.language == _language);
+    final languages = switch (_language) {
+      null => data.languages,
+      '' => const <String>{},
+      final language => {language},
+    };
     final visible = {
       for (final item in data.items)
         if (item.source == null ||
             ((_disabled || item.enabled) &&
                 item.source!.rating.index <= data.prefs.maxContentRating.index &&
-                (!filtering || item.source!.language == _language)))
+                (languages.isEmpty || languages.contains(mangaLanguageCode(item.source!.language)))))
           item.id: item,
     };
     final pins = data.overview.pinnedSourceIds;
@@ -526,7 +529,8 @@ class _BrowseState extends State<MangaBrowseView> {
 
   Widget _panel() => switch (_tab) {
     1 => MangaExtensionsPage(
-      runtime: widget.runtime, service: _service, controller: widget.controller, active: widget.active, onSources: () => _select(0),
+      runtime: widget.runtime, service: _service, controller: widget.controller, active: widget.active,
+      incognito: widget.incognito, onSources: () => _select(0),
     ),
     2 => MangaMigrationView(runtime: widget.runtime, service: _service, controller: widget.controller, active: widget.active),
     _ => FutureBuilder<_Sources>(

@@ -643,6 +643,9 @@ void _connectorTests() {
           return _json([
             {'id': 1, 'name': '星河'},
           ]);
+        case '/api/Series/1':
+          expect(request.method, 'GET');
+          return _json({'id': 1, 'name': '星河新篇'});
         case '/api/Series/volumes':
           expect(url.queryParameters['seriesId'], '1');
           return _json([
@@ -666,8 +669,10 @@ void _connectorTests() {
     final results = await Future.wait([connector.browse(), connector.browse()]);
     expect(results.first.items.single.id, results.last.items.single.id);
     await _readBook(connector, results.first.items.single);
+    final refreshed = await connector.readMetadata('1', const [], MangaPurpose.maintenance, Completer<void>().future);
+    expect((refreshed.id, refreshed.title), ('1', '星河新篇'));
     expect((authentications, lists), (1, 2));
-    expect(logs.where((line) => line.startsWith('[Http]')), hasLength(6));
+    expect(logs.where((line) => line.startsWith('[Http]')), hasLength(7));
     for (final fragment in [_secret, _host, token, 'apiKey=']) {
       expect(logs.join(), isNot(contains(fragment)));
     }
@@ -746,6 +751,35 @@ void _connectorTests() {
     expect((await connector.browse(query: '星河')).items.single.title, '星河');
     expect((auth, searches), (2, 2));
   });
+
+  for (final rest in [false, true]) {
+    test('Suwayomi ${rest ? 'REST' : 'GraphQL'} 按绑定书号刷新书名、作者、状态和标签', () async {
+      const metadata = {
+        'id': 7,
+        'title': '星河新篇',
+        'author': '合成工作室',
+        'status': 'ONGOING',
+        'genre': ['冒险', '科幻'],
+      };
+      final connector = _connector(MangaRemoteKind.suwayomi, (request) async {
+        if (rest) {
+          expect((request.method, request.url.path), ('GET', '/api/v1/manga/7'));
+          return _json(metadata);
+        }
+        expect((request.method, request.url.path), ('POST', '/api/graphql'));
+        final body = jsonDecode(utf8.decode(request.bodyBytes)) as Map<String, Object?>;
+        expect(body['query'], contains(r'manga(id: $id)'));
+        expect(body['variables'], {'id': 7});
+        return _json({
+          'data': {'manga': metadata},
+        });
+      }, useRest: rest);
+      final book = await connector.readMetadata('7', const [], MangaPurpose.maintenance, Completer<void>().future);
+      expect((book.id, book.title, book.author), ('7', '星河新篇', '合成工作室'));
+      expect(book.status, MangaStatus.ongoing);
+      expect(book.tags, {'冒险', '科幻'});
+    });
+  }
 
   test('Suwayomi GraphQL 读取书架、章节与页面列表，页链接从实例解析', () async {
     final requests = <http.Request>[];

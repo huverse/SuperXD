@@ -371,6 +371,19 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
   );
 }
 
+final mangaQuotaOptions = Map<int, String>.unmodifiable({
+  512 << 20: '512 MiB',
+  for (final gib in const [1, 2, 4, 8, 16]) gib << 30: '$gib GiB',
+});
+
+Future<bool> confirmMangaDeleteAfterRead(BuildContext context) => showCampusConfirm(
+  context,
+  title: '开启读后删除？',
+  message: '读完后自动删除离线副本，保留有书签、已固定和正在阅读的章节。',
+  action: '开启',
+  destructive: true,
+);
+
 class _DownloadSettings extends StatefulWidget {
   const _DownloadSettings({required this.initial, required this.save});
 
@@ -388,13 +401,7 @@ class _DownloadSettingsState extends State<_DownloadSettings> {
   Future<void> _save(MangaDownloadPreferences next) async {
     if (_saving) return;
     if (next.deleteAfterRead && !_preferences.deleteAfterRead) {
-      final agreed = await showCampusConfirm(
-        context,
-        title: '开启读后删除？',
-        message: '读完后自动删除离线副本，保留有书签、已固定和正在阅读的章节。',
-        action: '开启',
-        destructive: true,
-      );
+      final agreed = await confirmMangaDeleteAfterRead(context);
       if (!mounted || !agreed) return;
     }
     setState(() => _saving = true);
@@ -424,8 +431,8 @@ class _DownloadSettingsState extends State<_DownloadSettings> {
               label: '离线配额',
               value: prefs.quotaBytes,
               items: [
-                const CampusMenuItem(value: 512 << 20, label: '512 MiB', icon: CampusIcons.download),
-                for (final gib in const [1, 2, 4, 8]) CampusMenuItem(value: gib << 30, label: '$gib GiB', icon: CampusIcons.download),
+                for (final entry in mangaQuotaOptions.entries)
+                  CampusMenuItem(value: entry.key, label: entry.value, icon: CampusIcons.download),
               ],
               onChanged: _saving ? null : (value) => _save(prefs.copyWith(quotaBytes: value)),
             ),

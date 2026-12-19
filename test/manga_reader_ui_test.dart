@@ -443,11 +443,14 @@ void main() {
       if (position == MangaProgressPosition.verticalRight) expect(center.dx, greaterThan(300));
       final drag = await tester.startGesture(center);
       await tester.pump();
+      final bubble = find.byKey(const ValueKey('manga-reader-scrub-preview'));
+      expect(find.descendant(of: bubble, matching: find.text('第 4 / 7 页')), findsOneWidget);
       expect(find.text('4 / 7'), findsOneWidget);
       expect(_reader(tester).pageIndex, 0);
       await drag.up();
       await _tile(tester, workspace, 3);
       await _settle(tester);
+      expect(bubble, findsNothing);
       expect(_reader(tester).pageIndex, 3);
       expect(find.text('4 / 7'), findsOneWidget);
       final cancel = await tester.startGesture(center);
@@ -456,6 +459,7 @@ void main() {
       expect(find.text('4 / 7'), findsNothing);
       await cancel.cancel();
       await _settle(tester);
+      expect(bubble, findsNothing);
       expect(_reader(tester).pageIndex, 3);
       expect(find.text('4 / 7'), findsOneWidget);
       await close(tester);
@@ -463,7 +467,7 @@ void main() {
   }
 
   testWidgets('折叠屏展开后自动切换双页，实际绘制避开偏心竖向铰链', (tester) async {
-    workspace.prefs = workspace.prefs.copyWith(doublePageMode: MangaDoublePageMode.wide);
+    workspace.prefs = workspace.prefs.copyWith(doublePageMode: MangaDoublePageMode.wide, doublePageCoverAlone: false);
     await open(tester);
     await _tile(tester, workspace, 0);
     expect(_reader(tester).pageIndex, 0);
@@ -489,7 +493,11 @@ void main() {
   });
 
   testWidgets('双页按 RTL 右起，长按左侧仅设置左页为封面，纠偏改为单独首页', (tester) async {
-    workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.rtl, doublePageMode: MangaDoublePageMode.always);
+    workspace.prefs = workspace.prefs.copyWith(
+      mode: MangaReadingMode.rtl,
+      doublePageMode: MangaDoublePageMode.always,
+      doublePageCoverAlone: false,
+    );
     await open(tester);
     await _tile(tester, workspace, 0);
     await _tile(tester, workspace, 1);

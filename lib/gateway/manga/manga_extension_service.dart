@@ -46,6 +46,8 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
 
   MangaDownloadQueue get _queue;
   Future<_Binding> _binding(String instanceId);
+
+  // 书架批量更新按 refreshMetadata 选择是否替换书目。单书操作传 null，直接使用用户打开的详情。
   Future<int> _sync(
     String id,
     MangaRemoteMangaItem item,
@@ -53,6 +55,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
     MangaPurpose purpose, {
     Future<void>? cancel,
     bool Function()? keepGoing,
+    bool? refreshMetadata,
   });
 
   Future<void> _stopDistribution() async {
@@ -556,6 +559,11 @@ final class _ScriptConnector implements MangaRemoteConnector {
   final Map<String, String> preferences;
   bool _closed = false;
 
+  @override
+  bool canRepeatDownload({required bool image}) =>
+      image && !source.capabilities.contains(MangaPluginCapability.resolveImage) ||
+      !package.manifest.network.any((rule) => rule.purpose == 'metadata' && rule.methods.contains('POST'));
+
   MangaRequest _request(MangaPurpose purpose, Future<void>? cancel) {
     if (_closed) throw _cancelled;
     return mangaLocalRequest(purpose, cancel: cancel, timeout: const Duration(seconds: 45));
@@ -564,10 +572,27 @@ final class _ScriptConnector implements MangaRemoteConnector {
   Future<Object?> _run(MangaRequest request, String action, Map<String, Object?> input) =>
       executor.execute(request, package, source, action, {...input, 'preferences': preferences});
 
-  static MangaRemoteMangaItem _item(Object? raw) {
+  static final _html = RegExp(r'<[^>]+>');
+
+  static bool _validText(String text) => safeMangaRemoteText(text) && !_html.hasMatch(text);
+
+  static MangaRemoteMangaItem _item(Object? raw, {bool chapter = false}) {
     if (raw case {'key': final String key, 'title': final String title}
-        when _safeKey.hasMatch(key) && safeMangaRemoteText(title) && !RegExp(r'<[^>]+>').hasMatch(title)) {
-      return MangaRemoteMangaItem(id: key, title: title);
+        when _safeKey.hasMatch(key) && _validText(title)) {
+      if (chapter) return MangaRemoteMangaItem(id: key, title: title);
+      final author = raw['author'];
+      final tags = raw['tags'] ?? raw['genre'];
+      return MangaRemoteMangaItem(
+        id: key,
+        title: title,
+        author: author is String && _validText(author) ? author : null,
+        status: MangaStatus.values.where((s) => s.name == raw['status']).firstOrNull,
+        tags: {
+          if (tags is List<Object?>)
+            for (final tag in tags.take(64).whereType<String>())
+              if (_validText(tag)) tag,
+        },
+      );
     }
     throw _invalid;
   }
@@ -601,24 +626,19 @@ final class _ScriptConnector implements MangaRemoteConnector {
     return MangaRemoteCatalogPage(items: items.map(_item).toList(), nextCursor: next as String?);
   }
 
-  Future<({MangaRemoteMangaItem book, List<MangaRemoteChapterItem> chapters, List<int> dates, MangaStatus? status})>
+  Future<({MangaRemoteMangaItem book, List<MangaRemoteChapterItem> chapters, List<int> dates})>
   snapshot(MangaRemoteMangaItem item, MangaPurpose purpose, Future<void>? cancel) async {
     if (!_safeKey.hasMatch(item.id) || !safeMangaRemoteText(item.title)) throw _invalid;
     final request = _request(purpose, cancel);
     final args = {'mangaKey': item.id};
     var book = item;
-    MangaStatus? status;
     if (source.capabilities.contains(MangaPluginCapability.details)) {
-      final raw = await _run(request, 'details', args);
-      book = _item(raw);
+      book = _item(await _run(request, 'details', args));
       if (book.id != item.id) throw _invalid;
-      if (raw case {'status': final String name}) {
-        status = MangaStatus.values.where((s) => s.name == name).firstOrNull;
-      }
     }
     final dates = <int>[];
     final chapters = await _chapters(request, args, dates);
-    return (book: book, chapters: chapters, dates: dates, status: status);
+    return (book: book, chapters: chapters, dates: dates);
   }
 
   Future<List<MangaRemoteChapterItem>> _chapters(
@@ -631,7 +651,7 @@ final class _ScriptConnector implements MangaRemoteConnector {
     final result = <MangaRemoteChapterItem>[];
     for (final row in raw) {
       if (row is! Map<String, Object?>) throw _invalid;
-      final item = _item(row);
+      final item = _item(row, chapter: true);
       final number = double.tryParse('${row['number']}') ?? recognizeChapter(item.title).chapterNumber;
       final date = row['uploadDate'] ?? 0;
       if (!number.isFinite || date is! int || date < 0 || date > 8640000000000000) throw _invalid;

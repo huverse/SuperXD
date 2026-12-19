@@ -1,7 +1,10 @@
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:cryptography/cryptography.dart' as crypt;
+import 'package:cryptography/helpers.dart' show constantTimeBytesEquality;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import 'package:superxd/domain/campus_crypto.dart';
@@ -44,7 +47,7 @@ final class MangaSyncKey {
   }
 }
 
-/// 每个命名空间只有一条记录。读取或校验失败时保留原件，不生成新密钥或重置凭据。
+/// 同步记录统一使用 record。读取或校验失败时保留原件，不生成新密钥或重置凭据。
 abstract base class _Vault<T> {
   _Vault.secure(this._storage) : _memory = null;
   _Vault.memory(Map<String, String>? values) : _storage = null, _memory = values ?? {};
@@ -72,10 +75,22 @@ abstract base class _Vault<T> {
 
   Future<void> write(T value) async {
     final text = jsonEncode({'version': 1, ..._encode(value)});
+    await _put(_id, text);
+  }
+
+  Future<void> _put(String id, String text) async {
     if (_storage case final storage?) {
-      await storage.write(key: _id, value: text);
+      await storage.write(key: id, value: text);
     } else {
-      _memory![_id] = text;
+      _memory![id] = text;
+    }
+  }
+
+  Future<void> _remove(String id) async {
+    if (_storage case final storage?) {
+      await storage.delete(key: id);
+    } else {
+      _memory!.remove(id);
     }
   }
 
@@ -141,6 +156,58 @@ abstract base class MangaSyncKeyVault extends _Vault<MangaSyncKey> {
         ),
       );
   MangaSyncKeyVault._memory(super.values) : super.memory();
+
+  /// 密钥轮换、重置仅操作同步记录。只有清空工作区才允许删除整个命名空间。
+  Future<void> deleteKey() => _remove(_Vault._id);
+
+  static const _pinId = 'manga_pin';
+  static final _digits = RegExp(r'^[0-9]{4,6}$');
+  static const _badPin = MangaException(MangaErrorCode.corrupt, '漫画密码记录损坏');
+
+  Future<String?> _readPin() async {
+    final storage = _storage;
+    return storage == null ? _memory![_pinId] : await storage.read(key: _pinId);
+  }
+
+  // 记录存在即加锁，不能把损坏的记录当作密码未设置。
+  Future<bool> hasMangaPin() async => await _readPin() != null;
+
+  static Future<List<int>> _derivePin(String pin, Uint8List salt) => Isolate.run(() async {
+    final key = await crypt.Pbkdf2(
+      macAlgorithm: crypt.Hmac.sha256(),
+      iterations: 100000,
+      bits: 256,
+    ).deriveKey(secretKey: crypt.SecretKey(ascii.encode(pin)), nonce: salt);
+    return key.extractBytes();
+  });
+
+  Future<void> setMangaPin(String pin) async {
+    if (!_digits.hasMatch(pin)) throw const FormatException('密码须为 4 至 6 位数字');
+    final salt = secureRandomBytes(16);
+    final digest = await _derivePin(pin, salt);
+    await _put(_pinId, jsonEncode({'version': 1, 'salt': base64UrlNoPad(salt), 'hash': base64UrlNoPad(digest)}));
+  }
+
+  Future<bool> verifyMangaPin(String pin) async {
+    if (!_digits.hasMatch(pin)) return false;
+    final text = await _readPin();
+    if (text == null) return false;
+    if (text.length > 256) throw _badPin;
+    try {
+      if (jsonDecode(text) case {'version': 1, 'salt': String salt, 'hash': String hash}) {
+        final nonce = tryDecodeBase64UrlNoPad(salt, length: 16);
+        final digest = tryDecodeBase64UrlNoPad(hash, length: 32);
+        if (nonce != null && digest != null) {
+          return constantTimeBytesEquality.equals(digest, await _derivePin(pin, nonce));
+        }
+      }
+    } on FormatException {
+      throw _badPin;
+    }
+    throw _badPin;
+  }
+
+  Future<void> clearMangaPin() => _remove(_pinId);
 
   @override
   MangaSyncKey _decode(Map<String, Object?> data) {

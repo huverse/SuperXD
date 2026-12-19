@@ -24,14 +24,23 @@ class MangaExtensionsPage extends StatefulWidget {
     required this.service,
     required this.controller,
     this.active = true,
+    this.incognito = false,
     required this.onSources,
   });
+
+  const MangaExtensionsPage.repositories({
+    super.key,
+    required this.runtime,
+    required this.service,
+    required this.controller,
+  }) : active = true, incognito = false, onSources = null;
 
   final ToolboxRuntime runtime;
   final MangaService service;
   final ScrollController controller;
   final bool active;
-  final VoidCallback onSources;
+  final bool incognito;
+  final VoidCallback? onSources;
 
   @override
   State<MangaExtensionsPage> createState() => _MangaExtensionsPageState();
@@ -52,12 +61,12 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
 
   Future<_Catalog> _load() => readMangaData(() async {
     final workspace = widget.service.workspace;
-    final plugins = await workspace.installedPlugins();
+    final plugins = widget.onSources == null ? const <MangaInstalledPluginSummary>[] : await workspace.installedPlugins();
     final repos = await workspace.extensionRepos();
     final byId = {for (final p in plugins) p.id: p};
     final upgrades = <String, _Offer>{};
     final available = <_Offer>[];
-    for (final repo in repos) {
+    for (final repo in widget.onSources == null ? const <MangaExtensionRepoSummary>[] : repos) {
       for (final item in repo.plugins) {
         if (item.withdrawn) continue;
         final plugin = byId[item.id];
@@ -117,6 +126,8 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
     if (!mounted || result == null) return;
     await openMangaCatalog(
       context, service, runtime, result.instanceId, result.name,
+      source: result,
+      remember: !widget.incognito,
       verify: service.needsVerification(result.instanceId),
     );
     if (mounted) setState(() {});
@@ -174,7 +185,7 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
   }
 
   Widget _content(_Catalog data) {
-    final empty = data.installed.isEmpty && data.pending.isEmpty && data.repos.isEmpty;
+    final empty = widget.onSources != null && data.installed.isEmpty && data.pending.isEmpty && data.repos.isEmpty;
     return CustomScrollView(
       key: const PageStorageKey('manga-extensions'),
       controller: widget.controller,

@@ -376,9 +376,15 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   Future<void> _favorite(MangaRecord book) async {
     if (book.favorite) {
       final ok = await showCampusConfirm(context, title: '移出书架', message: '保留本地文件、笔记和阅读记录。', action: '移出', destructive: true);
-      if (!mounted || !ok) return;
+      if (mounted && ok) await _save(() => _workspace.setFavorite({book.id}, false), '已移出书架');
+      return;
     }
-    await _save(() => _workspace.setFavorite({book.id}, !book.favorite), book.favorite ? '已移出书架' : '已加入书架');
+    if (_busy) return;
+    setState(() => _busy = true);
+    final saved = await addMangaToLibrary(context, widget.service, book);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (saved) await _load();
   }
 
   Future<void> _track(MangaRecord book) async {
@@ -943,7 +949,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   }
 
   Widget _chapterRow(MangaChapterRecord chapter, int index, int count) {
-    final group = _scanlators(chapter);
+    final group = chapter.scanlatorLabel;
     final previous = _at(index - 1);
     final gap = _filtered || _filter.sort != MangaChapterSort.number
         ? 0
@@ -1021,9 +1027,6 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   }
 }
 
-String _scanlators(MangaChapterRecord chapter) =>
-    chapter.data.scanlators.isNotEmpty ? chapter.data.scanlators.join('、') : chapter.data.scanlator ?? '';
-
 class _ChapterPreview extends StatelessWidget {
   const _ChapterPreview({required this.chapter});
 
@@ -1032,7 +1035,7 @@ class _ChapterPreview extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final data = chapter.data;
-    final group = _scanlators(chapter);
+    final group = chapter.scanlatorLabel;
     final pages = chapter.pageCount;
     final n = chapter.chapterNumber;
     final number = (data.number?.isNotEmpty ?? false)

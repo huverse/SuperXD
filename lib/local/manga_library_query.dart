@@ -9,6 +9,8 @@ import 'package:sqflite/sqflite.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_query.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
+import 'package:superxd/domain/manga_text_normalize.dart';
 import 'package:superxd/local/manga_rows.dart';
 
 const _sourceName = "COALESCE(NULLIF(s.name,''),m.source_id)";
@@ -18,6 +20,7 @@ Future<List<MangaLibraryEntry>> queryMangaLibrary(
   DatabaseExecutor db,
   String baseDirectory, {
   MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
+  MangaCatalogFilter catalog = const MangaCatalogFilter(),
   String query = '',
   bool favorite = true,
   bool downloadedOnly = false,
@@ -53,6 +56,16 @@ Future<List<MangaLibraryEntry>> queryMangaLibrary(
   filter(preferences.bookmarked, 'a.bookmark_count>0');
   filter(preferences.completed, 'm.status=${MangaStatus.completed.index}');
 
+  // 目录条件独立于检索表达式。标签按字面值匹配，与整个 OR 表达式取交集后再分页。
+  if (catalog.status case final status?) {
+    where.add('m.status=?');
+    args.add(status.index);
+  }
+  for (final tag in catalog.tags) {
+    where.add("instr(${mangaSearchColumn('m.search_genre')},?)>0");
+    args.add(normalizeMangaSearchText(tag));
+  }
+
   final parsed = MangaQuery.parse(query);
   if (parsed.groups.isNotEmpty) {
     final groups = parsed.groups.map((terms) => terms.map((term) => _condition(term, args)).join(' AND '));
@@ -65,6 +78,7 @@ Future<List<MangaLibraryEntry>> queryMangaLibrary(
     SELECT m.id,m.title,m.source_id,m.remote_url,m.author,m.artist,m.alt_titles,
       m.genre,m.notes,m.status,m.cover_path,m.custom_cover_path,m.favorite_at,
       $_sourceName AS source_name,$_updated AS updated,
+      COALESCE(NULLIF(TRIM(m.language),''),s.language) AS language,
       a.categories_csv,a.total_count,a.read_count,a.unread_count,a.bookmark_count,
       (SELECT COUNT(*) FROM offline_chapter o WHERE o.manga_id=m.id) AS offline_count,
       a.latest_upload,a.chapter_fetched_at,a.last_read,a.tracker_mean
@@ -85,6 +99,7 @@ Future<List<MangaLibraryEntry>> queryMangaLibrary(
         source: MihonSourceId.parse(row['source_id'] as String),
         url: row['remote_url'] as String,
         sourceName: row['source_name'] as String,
+        language: row['language'] as String?,
         author: row['author'] as String?,
         artist: row['artist'] as String?,
         genre: mangaRowStrings(row['genre']),

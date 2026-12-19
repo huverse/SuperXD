@@ -3,8 +3,10 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
@@ -19,30 +21,56 @@ Widget mangaLibraryTiles(
   required Set<int>? selected,
   required ValueChanged<MangaLibraryEntry>? onTap,
   required ValueChanged<MangaLibraryEntry>? onLongPress,
+  MangaModuleSettings settings = const MangaModuleSettings(),
+  ValueChanged<MangaLibraryEntry>? onResume,
+  int? resuming,
 }) {
   final list = mode == MangaViewMode.list;
   final comfortable = mode == MangaViewMode.comfortableGrid;
   final text = Theme.of(context).textTheme;
   final palette = CampusPalette.of(context);
   final titleStyle = list ? text.titleMedium : text.bodyMedium?.copyWith(color: palette.onSurface, fontWeight: FontWeight.w600);
+  final allowsResume = settings.showContinueButton && onResume != null;
+  final resume = allowsResume && selected == null;
+  final missingCover = mode == MangaViewMode.coverOnly && items.any((entry) => entry.coverPath == null);
+  const actionSize = 40.0;
 
-  Widget buildItem(BuildContext context, MangaLibraryEntry entry, int index, int count) {
+  Widget buildItem(
+    BuildContext context,
+    MangaLibraryEntry entry,
+    int index,
+    int count, {
+    double belowCover = 0,
+    double buttonSize = actionSize,
+  }) {
     final checked = selected?.contains(entry.id);
     final title = entry.title.isEmpty ? '未命名漫画' : entry.title;
     final name = Text(title, maxLines: 2, overflow: TextOverflow.ellipsis, style: titleStyle);
-    final unread = entry.unreadCount;
-    final offline = entry.offlineCount;
+    final unread = settings.showUnreadBadge ? entry.unreadCount : 0;
+    final offline = settings.showDownloadedBadge ? entry.offlineCount : 0;
+    final local = settings.showLocalBadge && entry.source.isLocal;
+    final language = settings.showLanguageBadge ? entry.language?.trim().split('\n').first ?? '' : '';
     final total = entry.totalCount;
-    final label = '$title，未读 $unread 章，共 $total 章，已离线 $offline 章${entry.source.isLocal ? '，本地漫画' : ''}';
+    final summary = [
+      if (unread > 0) '未读 $unread',
+      '共 $total 章',
+      if (offline > 0) '已离线 $offline',
+      if (local) '本地',
+      if (language.isNotEmpty) language,
+    ];
+    final label = [title, ...summary].join('，');
     final tap = onTap == null ? null : () => onTap(entry);
     final longPress = onLongPress == null ? null : () => onLongPress(entry);
     final cover = MangaCoverTile(
       path: entry.coverPath,
-      title: mode == MangaViewMode.compactGrid ? title : null,
-      fallbackTitle: mode == MangaViewMode.coverOnly ? title : null,
+      title: mode == MangaViewMode.compactGrid && belowCover == 0 ? title : null,
+      titleInset: resume ? buttonSize : 0,
+      fallbackTitle: mode == MangaViewMode.coverOnly && belowCover == 0 ? title : null,
+      plainPlaceholder: belowCover > 0 && buttonSize < actionSize && resume,
       unread: list ? 0 : unread,
       offline: list ? 0 : offline,
-      local: !list && entry.source.isLocal,
+      local: !list && local,
+      language: list ? '' : language,
       thumbnail: list,
       selected: checked,
       semanticLabel: label,
@@ -62,48 +90,75 @@ Widget mangaLibraryTiles(
                     spacing: CampusGap.tight,
                     children: [
                       name,
-                      DotSeparatedText(
-                        [
-                          if (unread > 0) '未读 $unread',
-                          '共 $total 章',
-                          if (offline > 0) '已离线 $offline',
-                        ].join(' · '),
-                        style: text.bodyMedium,
-                      ),
+                      DotSeparatedText(summary.join(' · '), style: text.bodyMedium),
                     ],
                   ),
                 ),
-                if (checked == null) CampusIcon(CampusIcons.next, color: palette.onSurfaceVariant),
+                if (resume)
+                  const SizedBox.square(dimension: actionSize)
+                else if (checked == null)
+                  CampusIcon(CampusIcons.next, color: palette.onSurfaceVariant),
               ],
             ),
           )
-        : comfortable
+        : belowCover > 0
         ? Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               cover,
               const SizedBox(height: CampusGap.small),
-              name,
-              Text('共 $total 章', maxLines: 1, overflow: TextOverflow.ellipsis, style: text.bodyMedium),
+              if (mode != MangaViewMode.coverOnly || entry.coverPath == null) name,
+              if (comfortable) Text('共 $total 章', maxLines: 1, overflow: TextOverflow.ellipsis, style: text.bodyMedium),
             ],
           )
         : cover;
 
-    if (!comfortable && !list) return KeyedSubtree(key: ValueKey(entry.id), child: content);
-    final tile = Semantics(
-      key: list ? null : ValueKey(entry.id),
-      button: true,
-      selected: checked,
-      label: label,
-      child: InkWell(
-        enableFeedback: false,
-        onTap: tap,
-        onLongPress: longPress,
-        borderRadius: list ? null : BorderRadius.circular(CampusGap.medium),
-        child: ExcludeSemantics(child: content),
-      ),
-    );
-    return list ? CampusCardRow(first: index == 0, last: index == count - 1, child: tile) : tile;
+    Widget tile = content;
+    if (list || belowCover > 0) {
+      tile = Semantics(
+        button: true,
+        selected: checked,
+        label: label,
+        child: InkWell(
+          enableFeedback: false,
+          onTap: tap,
+          onLongPress: longPress,
+          borderRadius: list ? null : BorderRadius.circular(CampusGap.medium),
+          child: ExcludeSemantics(child: content),
+        ),
+      );
+    }
+    // 续读与进入详情是两个独立触区，读屏时也分别提供操作。
+    if (resume) {
+      tile = Stack(
+        children: [
+          tile,
+          PositionedDirectional(
+            end: list ? CampusGap.large : CampusGap.tight,
+            bottom: belowCover + (list ? CampusGap.small : CampusGap.tight),
+            width: buttonSize,
+            height: buttonSize,
+            child: Material(
+              color: list ? palette.surfaceSelected : Colors.black.withValues(alpha: .72),
+              shape: const CircleBorder(),
+              child: IconButton(
+                key: ValueKey('manga-continue-${entry.id}'),
+                tooltip: '继续阅读',
+                padding: EdgeInsets.zero,
+                color: list ? palette.accentText : Colors.white,
+                onPressed: resuming == null && onTap != null ? () => onResume(entry) : null,
+                icon: resuming == entry.id
+                    ? CampusLoader(size: 18, color: list ? palette.accentText : Colors.white)
+                    : const CampusIcon(CampusIcons.resume, size: 18),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+    return list
+        ? CampusCardRow(first: index == 0, last: index == count - 1, child: tile)
+        : KeyedSubtree(key: ValueKey(entry.id), child: tile);
   }
 
   final gap = comfortable ? CampusGap.medium : CampusGap.small;
@@ -123,11 +178,20 @@ Widget mangaLibraryTiles(
               final minimum = comfortable
                   ? max(152.0, campusTextWidth(context, '漫画书架标题测量', style: titleStyle) + CampusGap.small)
                   : max(104.0, campusTextWidth(context, '漫画书标题', style: titleStyle) + CampusGap.large);
-              final columns = max(1, ((width + gap) / (minimum + gap)).floor());
+              final preferred = MediaQuery.orientationOf(context) == Orientation.landscape
+                  ? settings.landscapeColumns : settings.portraitColumns;
+              final columns = preferred > 0 ? preferred : max(1, ((width + gap) / (minimum + gap)).floor());
               final cellWidth = (width + gap) / columns - gap;
-              final extra = comfortable
-                  ? CampusGap.small + campusTextHeight(context, '书名', style: titleStyle) * 2 +
-                      campusTextHeight(context, '共 1 章', style: text.bodyMedium)
+              // 再密也保留封面中心作为进入详情的触区。
+              final buttonSize = min(actionSize, max(0.0, cellWidth * .75 - CampusGap.tight - CampusGap.hairline));
+              // 密集列数时标题下移。按设置预留续读空间，多选时仍用同一行高。
+              final line = campusTextHeight(context, '书名', style: titleStyle);
+              final below = comfortable ||
+                  (mode == MangaViewMode.compactGrid && cellWidth < minimum - (allowsResume ? 0 : actionSize)) ||
+                  (missingCover && cellWidth * 1.5 < line * 2 + CampusGap.medium + (allowsResume ? buttonSize : 0));
+              final extra = below
+                  ? CampusGap.small + line * 2 +
+                      (comfortable ? campusTextHeight(context, '共 1 章', style: text.bodyMedium) : 0)
                   : 0.0;
               return SliverGrid.builder(
                 itemCount: items.length,
@@ -137,7 +201,9 @@ Widget mangaLibraryTiles(
                   mainAxisSpacing: gap,
                   mainAxisExtent: cellWidth * 1.5 + extra,
                 ),
-                itemBuilder: (context, index) => buildItem(context, items[index], index, items.length),
+                itemBuilder: (context, index) => buildItem(
+                  context, items[index], index, items.length, belowCover: extra, buttonSize: buttonSize,
+                ),
               );
             },
           ),
