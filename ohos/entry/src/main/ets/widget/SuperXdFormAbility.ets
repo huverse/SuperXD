@@ -9,37 +9,39 @@ const TAG = 'SuperXdFormAbility';
 
 /**
  * HarmonyOS FormKit ExtensionAbility providing 2x2 (desktop + standby),
- * 2x4, and 4x4 SuperXD course timetable widgets.
+ * 2x4, and 4x4 SuperXD course, toolbox and reading widgets.
  */
 export default class SuperXdFormAbility extends FormExtensionAbility {
   onAddForm(want: Want): formBindingData.FormBindingData {
     const formId = want.parameters?.[formInfo.FormParam.IDENTITY_KEY] as string | undefined;
     const rawDim = want.parameters?.[formInfo.FormParam.DIMENSION_KEY] as number | undefined;
     const dim = typeof rawDim === 'number' && rawDim >= 2 && rawDim <= 4 ? rawDim : 3;
-    const toolbox = want.parameters?.[formInfo.FormParam.NAME_KEY] === 'toolbox_card';
+    const rawName = want.parameters?.[formInfo.FormParam.NAME_KEY];
+    const name = typeof rawName === 'string' ? rawName : 'course_card';
     if (formId && formId.length > 0) {
-      CourseWidgetStore.addFormId(this.context, formId, toolbox);
+      CourseWidgetStore.addFormId(this.context, formId, name);
       CourseWidgetStore.saveFormDimension(this.context, formId, dim);
     }
-    const data = toolbox ? CourseWidgetStore.buildToolboxBindData(this.context, dim)
-      : CourseWidgetStore.buildBindData(this.context, dim, undefined, undefined,
-        formId ? CourseWidgetStore.getDayOffset(this.context, formId) : 0);
+    const data = CourseWidgetStore.buildFormData(this.context, name, formId ?? '', dim);
     return formBindingData.createFormBindingData(data);
   }
 
   onUpdateForm(formId: string): void {
-    let toolbox: boolean;
+    let name = 'course_card';
     try {
-      toolbox = CourseWidgetStore.getFormIds(this.context, true).includes(formId);
-      if (!toolbox && !CourseWidgetStore.getFormIds(this.context).includes(formId)) return;
+      if (CourseWidgetStore.getFormIds(this.context, 'manga_card').includes(formId)) {
+        name = 'manga_card';
+      } else if (CourseWidgetStore.getFormIds(this.context, 'toolbox_card').includes(formId)) {
+        name = 'toolbox_card';
+      } else if (!CourseWidgetStore.getFormIds(this.context).includes(formId)) {
+        return;
+      }
     } catch (error) {
       hilog.warn(0x0000, TAG, 'read form failed code=%{public}d', nativeErrorCode(error));
       return;
     }
     const dim = CourseWidgetStore.getFormDimension(this.context, formId);
-    const data = toolbox ? CourseWidgetStore.buildToolboxBindData(this.context, dim)
-      : CourseWidgetStore.buildBindData(this.context, dim, undefined, undefined,
-        formId ? CourseWidgetStore.getDayOffset(this.context, formId) : 0);
+    const data = CourseWidgetStore.buildFormData(this.context, name, formId, dim);
     const binding = formBindingData.createFormBindingData(data);
     formProvider.updateForm(formId, binding).catch((err: BusinessError) => {
       hilog.warn(0x0000, TAG, 'onUpdateForm failed code=%{public}d', err.code);

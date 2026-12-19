@@ -49,6 +49,7 @@ class AppShortcuts {
       'nav.grades' => '/grades',
       'nav.video_parse' => '/toolbox/short_video',
       'nav.chaoxing' => '/toolbox/chaoxing',
+      'nav.manga' => '/toolbox/manga',
       _ => _entries.where((entry) => entry.id == id).firstOrNull?.location,
     };
     if (location == null) {
@@ -145,5 +146,6 @@ void openShortcut(GoRouter router, ValueNotifier<String?> pending, {required Str
     return;
   }
   if (needsReset) router.go(home);
-  router.push(location);
+  // 只有桌面续读卡片申请继续阅读，直接打开同一路径仍看书架。
+  router.push(location, extra: location == '/toolbox/manga' ? 'nav.manga' : null);
 }

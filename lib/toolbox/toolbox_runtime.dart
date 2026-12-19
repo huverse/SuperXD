@@ -12,7 +12,9 @@ import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/course_occurrence.dart';
 import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/feature_flags.dart';
+import 'package:superxd/domain/manga_widget.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/pass.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/toolbox/download/channel_file_publisher.dart';
@@ -78,6 +80,9 @@ class ToolboxRuntime with WidgetsBindingObserver {
     required this.catalog,
     this.resourceSpecifications = const {},
     this.shareVideo,
+    this.shareCard,
+    this.mangaWidget,
+    this.network,
     this.scanQrCode,
     this.watchQrCode,
     this.pickImage,
@@ -97,6 +102,9 @@ class ToolboxRuntime with WidgetsBindingObserver {
     required ToolboxStore store,
     required ToolboxDownloadManager downloads,
     this.shareVideo,
+    this.shareCard,
+    this.mangaWidget,
+    this.network,
     this.scanQrCode,
     this.watchQrCode,
     this.pickImage,
@@ -124,6 +132,9 @@ class ToolboxRuntime with WidgetsBindingObserver {
   }
   final Map<String, ToolboxResource> resourceSpecifications;
   final ToolboxVideoShare? shareVideo;
+  final Future<void> Function(BuildContext context, ShareCard card)? shareCard;
+  final MangaWidgetPort? mangaWidget;
+  final NetworkPolicy? network;
   final ToolboxQrScan? scanQrCode;
   final ToolboxQrWatch? watchQrCode;
   final ToolboxImagePick? pickImage;

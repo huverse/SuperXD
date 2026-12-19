@@ -51,10 +51,16 @@ GoRouter buildRouter({required AppSession session, required AppServices services
   // 有自己页面的工具与子模块（规则见 toolbox_module.dart 的 toolboxRoutable）。
   final pages = toolboxRoutable(tools).toList();
   // 好友分享的卡片交给注册表里认得它的工具打开（页面层不依赖百宝箱，由这里接上；路由不认识具体工具页面）。
-  void openVideo(BuildContext context, VideoShare video) {
-    final page = toolboxTree(tools).map((tool) => tool.openShared?.call(video)).nonNulls.firstOrNull;
-    if (page == null) return;
-    Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(name: 'SharedVideoPage', builder: (_) => page));
+  void openSharedCard(BuildContext context, ShareCard card) {
+    for (final tool in toolboxTree(tools)) {
+      final page = tool.openShared?.call(card);
+      if (page == null) continue;
+      if (toolboxRedirect(tools, toolboxPath(tool), unlocks: unlocks, features: features) != null) break;
+      final name = card is MangaReadingListShare ? 'MangaSharedListPage' : 'SharedVideoPage';
+      Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(name: name, builder: (_) => page));
+      return;
+    }
+    showCampusToast(context, '当前设备暂未开放此工具');
   }
   final rootKey = GlobalKey<NavigatorState>();
   final generation = session.generation;
@@ -112,7 +118,8 @@ GoRouter buildRouter({required AppSession session, required AppServices services
     social: social,
     nearby: nearby,
     gateway: gateway,
-    openVideo: openVideo,
+    openVideo: openSharedCard,
+    openMangaList: openSharedCard,
     openAccount: openAccount,
   );
   final minePage = MinePage(

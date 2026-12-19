@@ -3,17 +3,19 @@ import 'package:flutter/material.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 
 // 私信里的分享卡片：标题行（图标 + 类型）、内容摘要、一个操作按钮。新增卡片类型在这里加一个分支。
 class ShareCardView extends StatelessWidget {
-  const ShareCardView({super.key, required this.card, required this.outgoing, this.onOpenSchedule, this.onImportSchedule, this.onOpenVideo});
+  const ShareCardView({super.key, required this.card, required this.outgoing, this.onOpenSchedule, this.onImportSchedule, this.onOpenVideo, this.onOpenMangaList});
   final ShareCard card;
   final bool outgoing;
   final VoidCallback? onOpenSchedule;
   // 收到的课表导入到自己的课表；为空（自己发出的、未登录）时不显示。
   final VoidCallback? onImportSchedule;
   final VoidCallback? onOpenVideo;
+  final VoidCallback? onOpenMangaList;
 
   @override
   Widget build(BuildContext context) {
@@ -55,6 +57,18 @@ class ShareCardView extends StatelessWidget {
         if (author.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 4), child: Text(author, style: secondary)),
         action(CampusIcons.parse, '打开', onOpenVideo),
       ]),
+      MangaReadingListShare(:final listTitle, :final items) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          header(CampusIcons.manga, '${items.length} 本漫画'),
+          const SizedBox(height: CampusGap.small),
+          Text(listTitle, maxLines: 2, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: CampusGap.tight),
+          for (final item in items.take(3))
+            Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: secondary),
+          action(CampusIcons.open, '查看书单', onOpenMangaList),
+        ],
+      ),
       UnknownShare() => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         header(CampusIcons.info, '新版本消息'),
         const SizedBox(height: 8),
