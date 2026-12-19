@@ -1,15 +1,19 @@
 # manga 漫画
 
 - 百宝箱独立入口 /toolbox/manga，无需教务登录。toolbox.manga 默认关闭，首页和路由共用门禁。登记见上层 toolbox_catalog.dart，存储与备份规则见 lib/local/CLAUDE.md。
-- 通过 ToolboxRuntime 注入的工厂访问 MangaWorkspacePort。自托管访问与下载见 lib/gateway/CLAUDE.md。备份里的图源和追踪记录只供迁移，恢复不会自动联网或加载插件。
+- 通过 ToolboxRuntime 注入的工厂访问 MangaWorkspacePort。自托管访问、签名扩展和下载见 lib/gateway/CLAUDE.md。备份里的图源和追踪记录只供迁移，恢复不会自动联网或加载插件。
 
 # 文件职责
 
-- manga_service.dart 管工作区打开、远端刷新、下载通知、关闭与清除数据。导出经 publishExternal 发布 .tachibk 或单页图片，发布结束清理缓存副本，清除数据不动已导出的文件。
-- manga_page.dart 保留书架、历史与管理三段。远端图源与离线下载也可从管理页进入。
-- manga_remote_sources_page.dart 管实例配置、测试、首次连接同意与私有网络授权，提供远端浏览、搜索、加入书架与在线阅读。
+- manga_service.dart 管工作区打开、统一图源同步、下载通知、关闭与清除数据。导出经 publishExternal 发布 .tachibk 或单页图片，发布结束清理缓存副本，清除数据不动已导出的文件。
+- manga_page.dart 保留书架、历史与管理三段。图源、下载、搜源与更新也可从管理页进入。
+- manga_extensions_page.dart 管签名仓库、启停扩展、升级权限差异、回退和图源偏好。编辑偏好前停用恢复快照，弹层退场后恢复。
+- manga_global_search_page.dart 按所选图源分组展示搜索结果，单源可重试，变更范围或离页取消查询。进入详情和阅读器时不改收藏。
+- manga_migration_page.dart 供详情页按书名查找目标、核对章号和置信度，用户确认后才迁移，结果页可撤销。
+- manga_updates_page.dart 管前台更新、离页与后台取消、分类排除和按校园时区分组的预计更新日历。与扩展管理共用内容分级。
+- manga_remote_sources_page.dart 管实例配置、测试、首次连接同意与私有网络授权，与全局搜源共用目录下钻、详情、入架与在线阅读。
 - manga_downloads_page.dart 展示章节队列、页进度和配额，支持暂停、继续、取消、重试、调序和清空终态。可设置离线配额、CBZ 和读后删除。
-- manga_ui.dart 提供通用弹层、脱敏错误提示和本机封面组件。旧封面先核对原图尺寸，备份中的远端缩略图不触发联网。
+- manga_ui.dart 提供声明式偏好与筛选表单、内容分级、本机数据加载页、脱敏错误提示和封面组件。旧封面先核对原图尺寸，备份中的远端缩略图不触发联网。
 - manga_library_view.dart 管分类、未收藏书目和表达式搜索。多选可批量分配分类、改已读状态、移出或加入书架。
 - manga_library_tiles.dart 绘制紧凑网格、舒适网格、列表、纯封面及批量选择标记。
 - manga_library_settings.dart 管布局、排序和三态筛选弹层，应用后由书架保存偏好。
@@ -35,6 +39,7 @@
 # 测试
 
 - manga_ui_test.dart 覆盖入口和路由门禁、书架、详情、历史、分类、备份与清除数据。
+- manga_m4_ui_test.dart 覆盖首页与详情导航、扩展授权与偏好、分组搜索和重试、低置信确认和撤销、更新进度和日历。
 - manga_remote_ui_test.dart 覆盖实例同意与入架、刷新章节、离线下载与删除、队列和配额交互、清除数据。
 - manga_reader_controller_test.dart 检查章节预取、进度和隐身切换、请求取消、失败重试与退出清理。
 - manga_reader_layout_test.dart 核对原图定位、旋转与镜像、双页顺序、拆页中缝和大画幅可见瓦片预算。

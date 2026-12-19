@@ -8,6 +8,7 @@ import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_query.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/local/manga_database.dart';
@@ -88,6 +89,211 @@ void main() {
   setUp(() async {
     root = await Directory.systemTemp.createTemp('manga-db-');
     addTearDown(() => root.delete(recursive: true));
+  });
+
+  test('v3 升级按批次回填书名、别名、作者、画师、标签与笔记，检索和内存结果相同', () async {
+    final db = MangaDatabase(path.join(root.path, 'upgrade.db'));
+    await db.open();
+    addTearDown(db.close);
+    for (var i = 0; i < 17; i++) {
+      await _seed(db, '样本$i');
+    }
+    final id = await _seed(db, '進撃的巨人');
+    await db.raw.update(
+      'manga',
+      {
+        'alt_titles': '["ＧＩＡＮＴ","カタカナ"]',
+        'author': '龍珠',
+        'artist': '銀魂',
+        'genre': '["異世界"]',
+        'notes': '學園',
+        'search_title': '進撃的巨人',
+        'search_author': '龍珠',
+        'search_artist': '銀魂',
+        'search_genre': '異世界',
+        'search_notes': '學園',
+      },
+      where: 'id=?',
+      whereArgs: [id],
+    );
+    // v3 原文和小写索引合计未超限，新版紧凑串与首字母展开后超过单行容量。
+    final longNotes = '${'漫畫' * 40000}獵人';
+    await db.raw.update('manga', {
+      'notes': longNotes,
+      'search_notes': longNotes,
+    }, where: 'id=1');
+    for (final table in [
+      'manga_search_overflow',
+      'manga_plugin_repo',
+      'manga_plugin_source',
+      'manga_plugin_pref',
+      'manga_update_pref',
+      'manga_migration_log',
+      'manga_migration_chapter',
+    ]) {
+      await db.raw.execute('DROP TABLE $table');
+    }
+    await db.raw.setVersion(3);
+    await db.close();
+    await db.open(mustExist: true);
+    expect(await db.raw.getVersion(), 4);
+    final books = await db.library();
+    expect(books, hasLength(18));
+    for (final query in [
+      'title:进击的巨人',
+      'title:ＪＪＤＪＲ',
+      'title:giant',
+      'title:かたかな',
+      'author:龙珠',
+      'artist:银魂',
+      'genre:异世界',
+      'notes:学园',
+    ]) {
+      final matched = await db.library(query: query);
+      expect(matched.single.id, id, reason: query);
+      expect(
+        books.where(MangaQuery.parse(query).matches).single.id,
+        id,
+        reason: query,
+      );
+    }
+    expect((await db.library(query: 'notes:猎人')).single.id, 1);
+    expect((await db.library(query: 'notes:mhmhlr')).single.id, 1);
+    await db.setNotes(1, '新笔记');
+    expect(await db.library(query: 'notes:猎人'), isEmpty);
+    await db.setNotes(id, '戀愛');
+    expect((await db.library(query: 'notes:恋爱')).single.id, id);
+    expect((await db.updatePreferences()).maxContentRating, ContentRating.teen);
+    await db.saveUpdatePreferences(
+      const MangaUpdatePreferences(
+        skipUnread: true,
+        excludedCategoryIds: {1, 3},
+      ),
+    );
+    expect((await db.updatePreferences()).excludedCategoryIds, {1, 3});
+    expect((await db.updatePreferences()).skipUnread, isTrue);
+  });
+
+  test('迁源到已有书，章节、笔记、收藏、分类与原图锚点同事务回滚', () async {
+    final db = MangaDatabase(path.join(root.path, 'migration.db'));
+    await db.open();
+    addTearDown(db.close);
+    final from = await _seed(db, '原版');
+    final to = await _seed(db, '新版', favorite: false);
+    final cat = await db.createCategory('分类甲');
+    await db.assignCategories({from}, add: {cat});
+    await db.setNotes(from, '原版笔记');
+    await db.setNotes(to, '已有笔记');
+    for (final (book, tracker, library) in [
+      (from, 1, '1'),
+      (from, 2, '2'),
+      (to, 1, '3'),
+    ]) {
+      await db.raw.insert('manga_track', {
+        'manga_id': book,
+        'tracker_id': tracker,
+        'library_id': library,
+      });
+    }
+    Future<List<int>> trackerBooks() async => [
+      for (final track in (await db.manga(to))!.tracks) track.data.libraryId,
+    ];
+    final covers = await Directory(path.join(root.path, 'covers')).create();
+    final previous = await File(path.join(covers.path, '${'a' * 64}.jpg'))
+        .writeAsBytes([1]);
+    final shared = await File(path.join(covers.path, '${'b' * 64}.jpg'))
+        .writeAsBytes([2]);
+    for (final entry in {from: shared, to: previous}.entries) {
+      await db.raw.update(
+        'manga',
+        {'custom_cover_path': path.relative(entry.value.path, from: root.path)},
+        where: 'id=?',
+        whereArgs: [entry.key],
+      );
+    }
+    await db.setExcludedScanlators(from, {'甲'});
+    final visible = await db.migrationChapters(from, 0);
+    expect(visible.map((chapter) => chapter.chapterNumber), [1, 2]);
+    expect((await db.migrationChapters(from, visible.first.id)).single.id,
+        visible.last.id);
+    await db.setExcludedScanlators(from, {});
+    final source = (await db.chapters(from)).first.id;
+    final target = (await db.chapters(to)).first.id;
+    await db.setChapter(source, read: true, bookmark: true);
+    await db.raw.update(
+      'chapter',
+      {'last_page_read': 8},
+      where: 'id=?',
+      whereArgs: [source],
+    );
+    await db.raw.insert('chapter_anchor', {
+      'chapter_id': target,
+      'page_index': 0,
+      'x': 0.5,
+      'y': 0.5,
+      'revision': 'old',
+      'sequence': 1,
+    });
+    MangaMigrationDiff diff(int id) => MangaMigrationDiff(
+      originalId: from,
+      targetId: to,
+      titleSimilarity: 1,
+      score: 1,
+      chapterCountDelta: 0,
+      reasons: const [],
+      matches: [
+        MangaMigrationChapterMatch(
+          originalChapterId: source,
+          targetChapterId: id,
+          number: 3,
+        ),
+      ],
+    );
+    const options = MangaMigrationOptions(keepOriginal: false);
+    await expectLater(
+      db.executeMigrationTransaction(diff(source), options),
+      throwsStateError,
+    );
+    expect((await db.library()).single.id, from);
+    expect((await db.manga(to))!.data.notes, '已有笔记');
+    expect(await db.raw.query('manga_migration_log'), isEmpty);
+    final result = await db.executeMigrationTransaction(diff(target), options);
+    expect((await db.library()).single.id, to);
+    expect((await db.manga(to))!.categoryIds, {cat});
+    expect(await trackerBooks(), [3, 2]);
+    expect((await db.manga(to))!.data.notes, '原版笔记');
+    expect((await db.chapters(to)).first.data.read, isTrue);
+    expect((await db.chapters(to)).first.data.bookmark, isTrue);
+    expect((await db.chapters(to)).first.data.lastPageRead, 8);
+    expect(await db.raw.query('chapter_anchor'), isEmpty);
+    expect((await db.manga(to))!.coverPath, shared.path);
+    await db.discardUnreferencedCover(
+      path.relative(previous.path, from: root.path),
+    );
+    expect(await previous.exists(), isTrue);
+    await db.setNotes(to, '新笔记');
+    await expectLater(
+      db.rollbackMigrationTransaction(result.migrationId),
+      throwsStateError,
+    );
+    expect((await db.manga(to))!.notes, '新笔记');
+    expect((await db.library()).single.id, to);
+    await db.setNotes(to, '原版笔记');
+    await db.rollbackMigrationTransaction(result.migrationId);
+    expect(await trackerBooks(), [3]);
+    expect((await db.manga(to))!.coverPath, previous.path);
+    expect(await shared.exists(), isTrue);
+    expect((await db.library()).single.id, from);
+    expect((await db.manga(to))!.data.notes, '已有笔记');
+    expect((await db.manga(to))!.categoryIds, isEmpty);
+    expect((await db.chapters(to)).first.data.read, isFalse);
+    expect((await db.chapters(to)).first.data.lastPageRead, 0);
+    expect((await db.raw.query('chapter_anchor')).single['revision'], 'old');
+    expect(await db.raw.query('manga_migration_chapter'), isEmpty);
+    await expectLater(
+      db.rollbackMigrationTransaction(result.migrationId),
+      throwsStateError,
+    );
   });
 
   test('工作区同目录拒绝重复打开，关闭等待已入队任务，单次失败不截断队列', () async {

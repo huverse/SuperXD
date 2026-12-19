@@ -9,6 +9,7 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/local/manga_backup_service.dart';
@@ -569,6 +570,60 @@ void main() {
       expect((await db.raw.rawQuery('PRAGMA integrity_check')).single.values.single, 'ok');
       await expectClean();
     }
+
+    test('漫画扩展的仓库、内部图源配置和启用状态不进入备份，恢复不创建联网授权', () async {
+      final service = MangaBackupService(db, base, cache);
+      final manifest = MangaPluginManifest.decode({
+        'id': 'example.test.feed',
+        'name': '合成扩展',
+        'version': '1.0.0',
+        'apiVersion': 1,
+        'license': 'MIT',
+        'network': <Object?>[],
+        'sources': [
+          {
+            'stableId': 'feed',
+            'name': '私有源',
+            'language': 'zh',
+            'rating': 'teen',
+            'capabilities': ['search'],
+          },
+        ],
+      });
+      final source = manifest.sources.single;
+      await db.savePluginRepo(MangaExtensionRepoSummary(id: 'catalog', url: Uri.https('private.example.org', '/catalog'), version: 3));
+      await db.savePluginSources(manifest, repoId: 'catalog', enabled: true, revoked: false);
+      await db.savePluginPreferences(source.instanceId, {'option': 'internal-test-value'});
+      await db.syncPluginManga(source.instanceId, const MangaRemoteMangaItem(id: 'one', title: '合成漫画'), const [
+        MangaRemoteChapterItem(id: 'first', name: '第一话'),
+      ]);
+      final output = await service.exportBackup(const MangaExportOptions());
+      final report = await _codec.inspect(output.openRead());
+      expect(report.metadata.backupSources.single.name, isEmpty);
+      expect(report.metadata.backupSourcePreferences, isEmpty);
+      final bytes = utf8.decode(gzip.decode(await output.readAsBytes()), allowMalformed: true);
+      for (final private in ['私有源', 'private.example.org', 'internal-test-value', 'example.test.feed']) {
+        expect(bytes, isNot(contains(private)));
+      }
+      final isolated = await Directory(p.join(root.path, 'isolated')).create();
+      final restored = MangaDatabase(p.join(isolated.path, 'manga.db'));
+      await restored.open();
+      addTearDown(restored.close);
+      final other = MangaBackupService(restored, isolated, cache);
+      final plan = await other.inspectBackup(output);
+      try {
+        await other.restoreBackup(plan);
+      } finally {
+        await other.discardBackup(plan);
+        await output.delete();
+      }
+      expect((await restored.library()).single.title, '合成漫画');
+      for (final table in ['manga_plugin_repo', 'manga_plugin_source', 'manga_plugin_pref', 'remote_binding']) {
+        expect(await restored.raw.query(table), isEmpty, reason: table);
+      }
+      await restored.savePluginSources(manifest, repoId: 'catalog', enabled: true, revoked: false);
+      await expectLater(restored.remoteManga((await restored.library()).single.id), throwsStateError);
+    });
 
     test('影子恢复保留本机下载偏好和授权，外来同源书章不继承授权', () async {
       final service = MangaBackupService(db, base, cache);

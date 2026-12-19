@@ -44,12 +44,12 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     if (_shutdown == null) notifyListeners();
   }
 
-  Future<int> syncRemoteManga(
+  Future<int> syncSourceManga(
     String instanceId,
     MangaRemoteMangaItem item, {
     required bool favorite,
   }) async {
-    final id = await workspace.syncRemoteManga(
+    final id = await workspace.syncSourceManga(
       instanceId,
       item,
       favorite: favorite,

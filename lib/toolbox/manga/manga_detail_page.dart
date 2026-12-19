@@ -27,6 +27,7 @@ import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_category_picker.dart';
 import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
+import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
@@ -43,7 +44,7 @@ class MangaDetailPage extends StatefulWidget {
   State<MangaDetailPage> createState() => _MangaDetailPageState();
 }
 
-enum _BookAction { downloadUnread, deleteOffline, cover, resetCover, remove }
+enum _BookAction { migrate, downloadUnread, deleteOffline, cover, resetCover, remove }
 
 enum _ChapterAction { read, bookmark, previous, deleteOffline }
 
@@ -300,6 +301,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       items: [
         if (_connected) const CampusMenuItem(value: _BookAction.downloadUnread, label: '下载未读章节', icon: CampusIcons.download),
         if (pick != null) const CampusMenuItem(value: _BookAction.cover, label: '自定义封面', icon: CampusIcons.image),
+        const CampusMenuItem(value: _BookAction.migrate, label: '迁源', icon: CampusIcons.swapDevice),
         if (_offline.isNotEmpty)
           const CampusMenuItem(value: _BookAction.deleteOffline, label: '删除全书离线', icon: CampusIcons.delete, destructive: true),
         if (book.customCover)
@@ -310,6 +312,12 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     );
     if (!mounted || action == null) return;
     switch (action) {
+      case _BookAction.migrate:
+        await Navigator.push(
+          context,
+          CampusPageRoute<void>(builder: (_) => MangaMigrationPage(service: widget.service, book: book)),
+        );
+        if (mounted) await _load();
       case _BookAction.downloadUnread:
         await _enqueue(null);
       case _BookAction.deleteOffline:
@@ -495,9 +503,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
               onPressed: _busy ? null : _downloads,
               icon: const CampusIcon(CampusIcons.download),
             ),
-          if (!_failed &&
-              book != null &&
-              (_busy || book.favorite || book.customCover || _connected || _offline.isNotEmpty || widget.runtime.pickImage != null))
+          if (!_failed && book != null)
             Builder(
               builder: (anchor) => CampusGlassCircleButton(
                 size: 44,

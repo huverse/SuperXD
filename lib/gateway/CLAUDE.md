@@ -5,6 +5,11 @@
 # 漫画工作区 manga
 
 - manga_gateway_workspace.dart 的 openMangaGatewayWorkspace 组合本地工作区、安全存储、连接器和章节下载队列。先读本地源或已发布的离线章节，再按需访问远端。清除数据同时清理凭据和工作区文件。
+- manga_extension_service.dart 校验签名目录、版本、撤回、构建号、许可证与包摘要。权限扩大只暂存，确认后生效。损坏包单独隔离。敏感偏好不进脚本。更改授权后撤销在途任务，已发布的离线章仍可读。
+- manga_script_arbiter.dart 每次只持有一个纯计算步骤的漫画优先级租约，交还后由 MangaScriptExecutor 与 manga_remote_http.dart 共用请求队列和主机冷却。扩展逐跳核对清单、频率与联网用途，限额见实现。
+- manga_bundled_plugins.dart 内置默认停用的 JSON 目录参考源，用户填写路径并启用后才能请求。数据格式见 docs/toolbox.md。
+- manga_search_migration.dart 按图源独立搜索，迁源只对唯一章号匹配，执行前重验预览。前台手动更新检查 mangaBrowse，到期检查 mangaAuto，扩展目录与安装检查 mangaExtensions。
+- manga_script_runtime_test.dart 覆盖真实脚本、教务优先和请求边界。manga_extension_catalog_test.dart 守护签名域、吊销、权限复审和回滚。manga_search_migration_update_test.dart 覆盖搜索、迁源、日历与离线阅读。
 - manga_remote_http.dart 经 CampusHttp 逐跳校验地址，公网默认用 publicOnly。目录、搜索和翻页逐跳同源，图片和归档跨源移除认证头。日志用脱敏 logUri。响应限额见 metadataLimit 和 pageLimit，失败由用户重试。429 按主机共享冷却，时限与主机数上限见 _rateLimited。
 - 手动浏览、搜索和读图检查 mangaBrowse 与 mangaRemote，手动下载检查 mangaDownload 与 mangaRemote。预取和自动刷新受 mangaAuto 限制，策略见 domain/network_policy.dart。
 - manga_remote_connector.dart 定义按授权实例使用的浏览、章节和读页接口，过滤可能含地址或凭据的标题。页地址只在内存中传递。
