@@ -41,7 +41,50 @@ typedef MangaRemoteChapterLocation = ({
   bool read,
 });
 
+typedef MangaRemoteReadingProgress = ({
+  String instanceId,
+  String mangaKey,
+  String title,
+  String chapterKey,
+  double number,
+  int page,
+  bool read,
+  int total,
+  bool complete,
+});
+
 extension MangaRemoteDatabase on MangaDatabase {
+  // 只回写本机已经同步过的书和章节。恢复的原始 URL、追踪编号不能代替绑定。
+  Future<MangaRemoteReadingProgress?> enhancedProgress(int mangaId) async {
+    final rows = await raw.rawQuery(
+      '''
+      SELECT r.instance_id,m.remote_url AS manga_key,m.title,c.remote_url,c.chapter_number,
+             c.last_page_read,c.is_read,s.total_count,s.unread_count
+      FROM manga m JOIN remote_source r ON r.source_id=m.source_id
+      JOIN remote_binding book ON book.manga_id=m.id AND book.chapter_id=0
+      JOIN manga_library_summary s ON s.manga_id=m.id
+      JOIN chapter c ON c.manga_id=m.id AND c.id=COALESCE(s.recent_chapter_id,(
+        SELECT id FROM chapter WHERE manga_id=m.id AND is_read=1 ORDER BY chapter_number DESC,id DESC LIMIT 1
+      ))
+      JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=c.id
+      WHERE m.id=? AND c.content_access IN (0,1)''',
+      [mangaId],
+    );
+    if (rows.isEmpty) return null;
+    final row = rows.single;
+    return (
+      instanceId: row['instance_id'] as String,
+      mangaKey: row['manga_key'] as String,
+      title: row['title'] as String,
+      chapterKey: row['remote_url'] as String,
+      number: (row['chapter_number'] as num).toDouble(),
+      page: row['last_page_read'] as int,
+      read: row['is_read'] == 1,
+      total: row['total_count'] as int,
+      complete: row['unread_count'] == 0,
+    );
+  }
+
   Future<List<MangaRemoteServerSummary>> remoteServers() async {
     final rows = await raw.query('remote_source', orderBy: 'rowid');
     return rows.map(_remoteServer).toList();
@@ -88,7 +131,11 @@ extension MangaRemoteDatabase on MangaDatabase {
       '''
       INSERT INTO source(id,name,search_name) VALUES(?,?,?)
       ON CONFLICT(id) DO UPDATE SET name=excluded.name,search_name=excluded.search_name''',
-      [sourceId, name, mangaSearchIndexText([name])],
+      [
+        sourceId,
+        name,
+        mangaSearchIndexText([name]),
+      ],
     );
   });
 
@@ -104,7 +151,11 @@ extension MangaRemoteDatabase on MangaDatabase {
       '''
       UPDATE source SET name=?, search_name=?
       WHERE id=(SELECT source_id FROM remote_source WHERE instance_id=?)''',
-      ['已移除图源', mangaSearchIndexText(['已移除图源']), instanceId],
+      [
+        '已移除图源',
+        mangaSearchIndexText(['已移除图源']),
+        instanceId,
+      ],
     );
     await tx.delete('remote_source', where: 'instance_id=?', whereArgs: [instanceId]);
   });

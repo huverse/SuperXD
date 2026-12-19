@@ -17,7 +17,7 @@ const SANDBOX = 'com.superxd.superxd.sandbox';
 const vaults: string[] = [
   'superxd_credentials', 'superxd_social', 'superxd_account', 'superxd_chaoxing',
   'superxd_pdd', 'superxd_zhuli', 'superxd_pangguai', 'superxd_panache',
-  'superxd_manga_remote', 'superxd_manga_source', 'superxd_manga_tracker'
+  'superxd_manga_remote', 'superxd_manga_source', 'superxd_manga_tracker', 'superxd_manga_sync', 'superxd_manga_keys'
 ];
 
 function checkSandbox(): void {

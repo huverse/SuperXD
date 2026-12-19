@@ -24,9 +24,10 @@ class ToolboxFileExporter(private val activity: Activity) : MethodChannel.Method
     companion object {
         private val extensions = mapOf("video/mp4" to "mp4", "video/webm" to "webm", "video/quicktime" to "mov", "video/x-matroska" to "mkv", "video/x-msvideo" to "avi",
             "image/jpeg" to "jpg", "image/png" to "png", "image/webp" to "webp", "image/gif" to "gif", "audio/mpeg" to "mp3", "audio/mp4" to "m4a", "audio/aac" to "aac", "audio/ogg" to "ogg", "audio/wav" to "wav",
-            "application/pdf" to "pdf", "application/zip" to "zip", "application/x-tachibk" to "tachibk")
+            "application/pdf" to "pdf", "application/zip" to "zip", "application/x-tachibk" to "tachibk",
+            "application/x-sxdsidecar" to "sxdsidecar")
         // 一次性导出只放行图片、PDF、压缩包与漫画备份。
-        private val externalMimes = setOf("image/jpeg", "image/png", "image/webp", "application/pdf", "application/zip", "application/x-tachibk")
+        private val externalMimes = setOf("image/jpeg", "image/png", "image/webp", "application/pdf", "application/zip", "application/x-tachibk", "application/x-sxdsidecar")
         // 一次性导出的文件名：不得含路径分隔符、冒号与控制字符，不得以点开头（隐藏文件），64 字以内且带扩展名。
         private val externalName = Regex("^[^./\\\\:\\p{Cntrl}][^/\\\\:\\p{Cntrl}]{0,63}$")
     }

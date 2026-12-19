@@ -12,9 +12,10 @@ final class ToolboxFileExporter: NSObject, QLPreviewControllerDataSource {
     "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif",
     "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/aac": "aac", "audio/ogg": "ogg", "audio/wav": "wav",
     "application/pdf": "pdf", "application/zip": "zip", "application/x-tachibk": "tachibk",
+    "application/x-sxdsidecar": "sxdsidecar",
   ]
   // 一次性导出只放行图片、PDF、压缩包与漫画备份。漫画备份和 PDF 一样存到「文件」。
-  private static let externalMimes: Set<String> = ["image/jpeg", "image/png", "image/webp", "application/pdf", "application/zip", "application/x-tachibk"]
+  private static let externalMimes: Set<String> = ["image/jpeg", "image/png", "image/webp", "application/pdf", "application/zip", "application/x-tachibk", "application/x-sxdsidecar"]
   // 系统相册收得下的格式；webp 先转成 JPEG 再存。
   private static let photoMimes: Set<String> = ["image/jpeg", "image/png", "image/gif", "image/webp"]
   private static let videoMimes: Set<String> = ["video/mp4", "video/quicktime"]

@@ -80,6 +80,8 @@ String _mergeIntent({bool replaceTarget = false}) =>
     updated_at=excluded.updated_at,
     state=CASE WHEN state='unknown' AND excluded.state='pending' THEN state ELSE excluded.state END''';
 
+final _directTrackerIds = MangaTrackerProvider.values.where((p) => p.supportsAuth).map((p) => p.syncId).join(',');
+
 void _recordDailyProgress(Batch batch, MangaReaderProgressCommit commit, Map<String, Object?> old) {
   final completed = commit.completed && old['is_read'] == 0;
   final first = (old['read_at'] as int? ?? 0) == 0;
@@ -101,7 +103,7 @@ void _recordDailyProgress(Batch batch, MangaReaderProgressCommit commit, Map<Str
       '''
       INSERT INTO manga_track_intent(manga_id,tracker_id,target_chapter,state,updated_at)
       SELECT manga_id,tracker_id,?,'pending',? FROM manga_track
-      WHERE manga_id=? AND tracker_id IN (5,11)
+      WHERE manga_id=? AND tracker_id IN ($_directTrackerIds)
         AND EXISTS (SELECT 1 FROM manga_maintenance_pref WHERE id=1 AND auto_track=1)
       ${_mergeIntent()}''',
       [number, commit.readAt, old['manga_id']],
@@ -201,9 +203,17 @@ extension MangaM5Database on MangaDatabase {
   Future<MangaMaintenancePreferences> maintenancePreferences() => _readPreferences(raw);
 
   static Future<MangaMaintenancePreferences> _readPreferences(DatabaseExecutor db) async {
-    final rows = await db.query('manga_maintenance_pref', where: 'id=1');
-    if (rows.isEmpty) return const MangaMaintenancePreferences();
-    return MangaMaintenancePreferences.fromJson(jsonDecode(rows.single['settings'] as String) as Map<String, Object?>);
+    final row = (await db.rawQuery('''
+      SELECT (SELECT settings FROM manga_maintenance_pref WHERE id=1) AS settings,
+        (SELECT auto_sync_enabled FROM manga_sync_state WHERE id=1) AS enabled,
+        (SELECT last_synced_at FROM manga_sync_state WHERE id=1) AS synced
+      ''')).single;
+    final ms = row['synced'] as int? ?? 0;
+    return MangaMaintenancePreferences.fromJson({
+      ...jsonDecode(row['settings'] as String? ?? '{}') as Map<String, Object?>,
+      'autoSyncEnabled': row['enabled'] == 1,
+      'lastSyncedAt': ms > 0 ? DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toIso8601String() : null,
+    });
   }
 
   Future<void> saveMaintenancePreferences(MangaMaintenancePreferences prefs) => _writePreferences(raw, prefs);

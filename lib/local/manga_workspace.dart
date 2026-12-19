@@ -1,22 +1,29 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 import 'package:superxd_manga_native/superxd_manga_native.dart';
+import 'package:uuid/uuid.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
+import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_sidecar_models.dart';
+import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
+import 'package:superxd/domain/manga_widget.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/local/manga_auto_backup.dart';
 import 'package:superxd/local/manga_backup_service.dart';
 import 'package:superxd/local/manga_database.dart';
@@ -24,12 +31,15 @@ import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_local_source.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_reader_codec.dart';
+import 'package:superxd/local/manga_rows.dart';
+import 'package:superxd/local/manga_sidecar_codec.dart';
+import 'package:superxd/local/manga_sync_vault.dart';
 
 /// 只把数据库访问交给工作区与影子恢复串行，网络请求和文件获取在队列外执行。
 typedef MangaStorageGate = Future<T> Function<T>(Future<T> Function() action, {bool write});
 
 abstract interface class MangaWorkspaceRemote
-    implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort, MangaTrackerWorkspacePort {
+    implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort, MangaTrackerWorkspacePort, MangaM6RemotePort {
   Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing});
   void cancelMaintenance();
   Future<List<MangaLocalPage>> readerPages(MangaReaderLocation location, MangaRequest request);
@@ -49,9 +59,12 @@ Future<MangaWorkspacePort> openLocalMangaWorkspace(
     Directory cache,
     MangaStorageGate gate,
     bool Function(int) isReading,
+    MangaBackupService backup,
   )?
   openRemote,
   Future<void> Function()? clearRemote,
+  MangaSyncKeyVault? syncKeyVault,
+  Future<void> Function(MangaWidgetSnapshot)? onWidgetChanged,
   Future<void> Function(MangaMaintenancePreferences)? onMaintenanceChanged,
 }) async {
   final base = Directory(p.normalize(baseDirectory.absolute.path));
@@ -75,7 +88,19 @@ Future<MangaWorkspacePort> openLocalMangaWorkspace(
     final source = MangaLocalSource(baseDirectory: base, cacheDirectory: cache, database: db);
     await backup.recover();
     await _prepareDirectory(cache, reset: true);
-    final workspace = _LocalWorkspace(base, storage, cache, db, backup, source, clearRemote, onMaintenanceChanged);
+    final workspace = _LocalWorkspace(
+      base,
+      storage,
+      cache,
+      db,
+      backup,
+      source,
+      clearRemote,
+      onMaintenanceChanged,
+      syncKeyVault,
+      onWidgetChanged,
+    );
+    backup.beforeRestore = workspace._invalidateSessions;
     try {
       await db.open();
     } on DatabaseException catch (error, stack) {
@@ -91,7 +116,7 @@ Future<MangaWorkspacePort> openLocalMangaWorkspace(
     }
     if (openRemote != null && workspace._corruption == null) {
       try {
-        workspace._remote = await openRemote(db, base, cache, workspace._gate, workspace._isReading);
+        workspace._remote = await openRemote(db, base, cache, workspace._gate, workspace._isReading, backup);
       } catch (error, stack) {
         // 即使离线目录或任务索引损坏，仍须能打开本机书架并从百宝箱彻底清除凭据。
         workspace._remoteError = (error, stack);
@@ -114,8 +139,21 @@ Future<void> _prepareDirectory(Directory directory, {bool reset = false}) async 
 }
 
 final class _LocalWorkspace implements MangaWorkspacePort {
-  _LocalWorkspace(this._base, this._storage, this._cache, this._db, this._backup, this._source,
-      this._clearRemote, this._onMaintenanceChanged);
+  _LocalWorkspace(
+    this._base,
+    this._storage,
+    this._cache,
+    this._db,
+    this._backup,
+    this._source,
+    this._clearRemote,
+    this._onMaintenanceChanged,
+    this._syncKeyVault,
+    this._onWidgetChanged,
+  );
+
+  final MangaSyncKeyVault? _syncKeyVault;
+  final Future<void> Function(MangaWidgetSnapshot)? _onWidgetChanged;
 
   final Future<void> Function(MangaMaintenancePreferences)? _onMaintenanceChanged;
   late final _autoBackup = MangaAutoBackupStore(_base);
@@ -131,6 +169,158 @@ final class _LocalWorkspace implements MangaWorkspacePort {
     if (_closing != null) throw StateError('漫画工作区已关闭');
     if (_remoteError case (final error, final stack)) Error.throwWithStackTrace(error, stack);
     return _remote ?? (throw StateError('未启用远端漫画服务'));
+  }
+
+  @override
+  Future<MangaWebDavSummary> webDavSummary() => _gateway.webDavSummary();
+
+  @override
+  Future<void> saveWebDavConfig(MangaWebDavConfig config) => _gateway.saveWebDavConfig(config);
+
+  @override
+  Future<void> removeWebDavConfig() => _gateway.removeWebDavConfig();
+
+  @override
+  Future<void> testWebDavConnection(MangaWebDavConfig config) => _gateway.testWebDavConnection(config);
+
+  @override
+  Future<MangaSyncKeyBackup> generateSyncKey() => _gateway.generateSyncKey();
+
+  @override
+  Future<void> importSyncKey(String recoveryCode) => _gateway.importSyncKey(recoveryCode);
+
+  @override
+  Future<MangaSyncOutcome> syncWebDav({
+    bool pushOnly = false,
+    bool pullOnly = false,
+    MangaSyncResolution? resolution,
+  }) => _gateway.syncWebDav(pushOnly: pushOnly, pullOnly: pullOnly, resolution: resolution);
+
+  @override
+  Future<void> syncEnhancedRemoteProgress(int mangaId, {bool automatic = false}) =>
+      _gateway.syncEnhancedRemoteProgress(mangaId, automatic: automatic);
+
+  @override
+  Future<MangaWidgetSnapshot> readingWidgetSnapshot() => _run(_db.loadReadingWidgetSnapshot);
+
+  Future<void> _publishWidget({bool clear = false}) async {
+    final publish = _onWidgetChanged;
+    if (publish == null) return;
+    try {
+      await publish(clear ? const MangaWidgetSnapshot(hasReading: false) : await _db.loadReadingWidgetSnapshot());
+    } catch (error, stack) {
+      // 阅读已落库时卡片刷新失败只记日志。清除时必须让调用方获知残留。
+      if (clear) rethrow;
+      campusLog('[Manga] action=publish_widget errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  @override
+  Future<MangaReadingListShare> buildPublicReadingList(Iterable<int> mangaIds, {String listTitle = '我的漫画书单'}) {
+    final ids = mangaIds.take(MangaReadingListShare.maxItems + 1).toList();
+    return _run(() async {
+      if (ids.isEmpty || ids.length > MangaReadingListShare.maxItems || ids.toSet().length != ids.length) {
+        throw const ShareCardException('请选择 1 到 20 本不同的漫画');
+      }
+      // 不取备注、封面、凭据、追踪记录或本机路径。自托管服务器不披露引用地址。
+      final rows = await _db.raw.rawQuery('''
+        SELECT m.id,m.title,m.author,m.status,s.total_count,
+          CASE WHEN m.source_id<>'0' AND r.instance_id IS NULL THEN m.remote_url END AS reference
+        FROM manga m LEFT JOIN manga_library_summary s ON s.manga_id=m.id
+        LEFT JOIN remote_source r ON r.source_id=m.source_id
+        WHERE m.id IN (${mangaSlots(ids.length)})''', ids);
+      if (rows.length != ids.length) throw const ShareCardException('选中的漫画已不存在');
+      final items = <int, MangaReadingListItem>{};
+      for (final row in rows) {
+        final url = row['reference'] as String?;
+        items[row['id'] as int] = MangaReadingListItem(
+          title: row['title'] as String,
+          author: row['author'] as String? ?? '',
+          status: row['status'] as int,
+          chapterCount: row['total_count'] as int? ?? 0,
+          referenceUrl: url != null && isPublicMangaUrl(url) ? url : null,
+        );
+      }
+      return MangaReadingListShare(
+        listTitle: listTitle,
+        items: [for (final id in ids) items[id]!],
+        createdAt: DateTime.now().toUtc(),
+      );
+    });
+  }
+
+  static const _sidecar = MangaSidecarCodec();
+
+  Future<Uint8List?> _sidecarKey(bool useSyncKey) async {
+    if (!useSyncKey) return null;
+    final record = await _syncKeyVault?.read();
+    if (record == null) throw const MangaException(MangaErrorCode.unauthorized, '请先生成或导入同步密钥');
+    return record.key;
+  }
+
+  @override
+  Future<File> exportSidecar(File standardBackupFile, {String? passphrase, bool useSyncKey = false}) async {
+    final hash = await _backup.verifiedDigest(standardBackupFile);
+    final (payload, key) = await _run(() async => (await _db.extractSidecarPayload(), await _sidecarKey(useSyncKey)));
+    final encoded = await _sidecar.encode(payload, backupSha256: hash, passphrase: passphrase, syncKey: key);
+    return _run(() async {
+      final target = File(p.join(_cache.path, '${const Uuid().v4()}.sxdsidecar'));
+      try {
+        return await target.writeAsBytes(encoded, flush: true);
+      } catch (_) {
+        if (await target.exists()) await target.delete();
+        rethrow;
+      }
+    });
+  }
+
+  Future<MangaDecodedSidecar> _decodeSidecar(
+    File file,
+    String? passphrase,
+    bool useSyncKey,
+    String? expectedBackupSha256,
+  ) async {
+    final key = await _run(() => _sidecarKey(useSyncKey));
+    await checkMangaSelection(file);
+    try {
+      return await _sidecar.decode(
+        await readLocalFile(file, MangaSidecarCodec.maxFileBytes),
+        passphrase: passphrase,
+        syncKey: key,
+        expectedBackupSha256: expectedBackupSha256,
+      );
+    } on FormatException {
+      throw const MangaException(MangaErrorCode.corrupt, '漫画侧车文件大小异常');
+    }
+  }
+
+  @override
+  Future<MangaSidecarInspectReport> inspectSidecar(
+    File sidecarFile, {
+    String? passphrase,
+    bool useSyncKey = false,
+    String? expectedBackupSha256,
+  }) async => (await _decodeSidecar(sidecarFile, passphrase, useSyncKey, expectedBackupSha256)).report;
+
+  @override
+  Future<MangaSidecarInspectReport> restoreSidecar(
+    File sidecarFile, {
+    String? passphrase,
+    bool useSyncKey = false,
+    String? expectedBackupSha256,
+    bool allowHashMismatch = false,
+  }) async {
+    final result = await _decodeSidecar(sidecarFile, passphrase, useSyncKey, expectedBackupSha256);
+    if (!result.report.backupSha256Matches && !allowHashMismatch) {
+      throw const MangaException(MangaErrorCode.conflict, '漫画侧车与标准备份不匹配');
+    }
+    return _write(() async {
+      _invalidateSessions();
+      await _db.applySidecarPayload(result.payload);
+      await _publishWidget();
+      await _publishSchedule(await _db.maintenancePreferences());
+      return result.report;
+    });
   }
 
   @override
@@ -187,7 +377,7 @@ final class _LocalWorkspace implements MangaWorkspacePort {
     cancelMaintenance();
     return _write(() async {
       await _db.saveMaintenancePreferences(preferences);
-      await _publishSchedule(preferences);
+      await _publishSchedule(await _db.maintenancePreferences());
     });
   }
 
@@ -468,6 +658,7 @@ final class _LocalWorkspace implements MangaWorkspacePort {
       if (outcome == MangaWriteOutcome.applied && commit.completed && _isReading(commit.chapterId)) {
         _completed.add(commit.chapterId);
       }
+      if (outcome == MangaWriteOutcome.applied) await _publishWidget();
       return outcome;
     });
   }
@@ -768,10 +959,16 @@ final class _LocalWorkspace implements MangaWorkspacePort {
 
   @override
   Future<void> resetHistory({int? chapterId, int? mangaId}) =>
-      _write(() => _db.resetHistory(chapterId: chapterId, mangaId: mangaId));
+      _write(() async {
+        await _db.resetHistory(chapterId: chapterId, mangaId: mangaId);
+        await _publishWidget();
+      });
 
   @override
-  Future<void> clearHistory() => _write(_db.clearHistory);
+  Future<void> clearHistory() => _write(() async {
+    await _db.clearHistory();
+    await _publishWidget(clear: true);
+  });
 
   @override
   Future<MangaImportResult> scanLocal() => _write(() {
@@ -793,9 +990,10 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   Future<MangaBackupPlan> inspectBackup(File file) => _run(() => _backup.inspectBackup(file));
 
   @override
-  Future<MangaRestoreSummary> restoreBackup(MangaBackupPlan plan) => _run(() {
-    _invalidateSessions();
-    return _backup.restoreBackup(plan);
+  Future<MangaRestoreSummary> restoreBackup(MangaBackupPlan plan) => _run(() async {
+    final summary = await _backup.restoreBackup(plan);
+    await _publishWidget();
+    return summary;
   });
 
   @override
@@ -843,6 +1041,8 @@ final class _LocalWorkspace implements MangaWorkspacePort {
         await Future.wait([
           if (clear) ...[
             if (_clearRemote case final deleteAll?) Future.sync(deleteAll),
+            if (_clearRemote == null && _syncKeyVault != null) _syncKeyVault.deleteAll(),
+            _publishWidget(clear: true),
             if (_onMaintenanceChanged case final notify?) Future.sync(() => notify(const MangaMaintenancePreferences())),
             _clearStorage(),
             if (!p.isWithin(_base.path, _cache.path)) _removeDirectory(_cache),

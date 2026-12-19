@@ -18,14 +18,18 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_sidecar_models.dart';
+import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
+import 'package:superxd/domain/manga_widget.dart';
 import 'package:superxd/local/manga_library_query.dart';
 import 'package:superxd/local/manga_plugin_store.dart';
 import 'package:superxd/local/manga_rows.dart';
 
 part 'package:superxd/local/manga_extension_database.dart';
 part 'package:superxd/local/manga_m5_database.dart';
+part 'package:superxd/local/manga_m6_database.dart';
 part 'package:superxd/local/manga_remote_database.dart';
 
 const _defaultCategoryName = '默认';
@@ -146,6 +150,7 @@ const _schema = [
   ..._remoteSchema,
   ..._extensionSchema,
   ..._m5Schema,
+  ..._m6Schema,
 ];
 
 // 每台设备一组全局设置，每书一组覆盖项，每章只保留最后一个原图锚点。
@@ -222,7 +227,7 @@ final class MangaDatabase {
     _database ??= await databaseFactory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 5,
+        version: 6,
         rollbackActiveTransactionOnOpen: true,
         onConfigure: (database) async {
           await database.execute('PRAGMA foreign_keys = ON');
@@ -251,6 +256,7 @@ final class MangaDatabase {
             await _install(database, _m5Schema);
             await _backfillDaily(database);
           }
+          if (from < 6) await _install(database, _m6Schema);
         },
       ),
     );
@@ -296,36 +302,13 @@ final class MangaDatabase {
     final rows = await raw.query('manga_pref', where: 'id=1');
     if (rows.isEmpty) return const MangaLibraryPreferences();
     final row = rows.single;
-    // 视图和排序偏好允许未来版本扩展，未知选项只回退对应字段。
-    const defaults = MangaLibraryPreferences();
-    T option<T extends Enum>(String key, List<T> values, T fallback) =>
-        values.where((value) => value.name == row[key]).firstOrNull ?? fallback;
-    return MangaLibraryPreferences(
-      view: option('view_mode', MangaViewMode.values, defaults.view),
-      sort: option('sorting', MangaSort.values, defaults.sort),
-      descending: row['descending'] == 1,
-      unread: option('unread', MangaFilter.values, defaults.unread),
-      started: option('started', MangaFilter.values, defaults.started),
-      bookmarked: option('bookmarked', MangaFilter.values, defaults.bookmarked),
-      completed: option('completed', MangaFilter.values, defaults.completed),
-      randomSeed: switch (row['random_seed']) {
-        final int value => value,
-        _ => defaults.randomSeed,
-      },
-    );
+    return MangaLibraryPreferences.fromJson(row);
   }
 
   Future<void> savePreferences(MangaLibraryPreferences preferences) async {
     await raw.insert('manga_pref', {
       'id': 1,
-      'view_mode': preferences.view.name,
-      'sorting': preferences.sort.name,
-      'descending': preferences.descending ? 1 : 0,
-      'unread': preferences.unread.name,
-      'started': preferences.started.name,
-      'bookmarked': preferences.bookmarked.name,
-      'completed': preferences.completed.name,
-      'random_seed': preferences.randomSeed,
+      ...preferences.toJson(),
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 

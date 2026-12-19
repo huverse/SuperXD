@@ -39,12 +39,25 @@ enum MangaTrackerProvider {
   int? statusCode(String label) => statuses.entries.where((e) => e.value == label).firstOrNull?.key;
 
   // 能力描述本机实现。迁移记录中的私密、日期等原字段仍照常保留。
-  bool get supportsAuth => this == bangumi || this == mangaBaka;
+  bool get supportsOAuthPkce => switch (this) {
+    bangumi || mangaBaka || aniList || myAnimeList || shikimori => true,
+    _ => false,
+  };
+  bool get supportsPersonalToken => supportsOAuthPkce || this == mangaUpdates;
+  bool get supportsAuth => supportsPersonalToken;
   bool get supportsSearch => supportsAuth;
-  bool get supportsSync => supportsAuth;
-  bool get supportsPrivate => supportsAuth;
-  bool get supportsDates => this == mangaBaka;
-  bool get supportsDecimalChapter => this == mangaBaka;
+  bool get supportsEnhancedRemoteSync => this == komga || this == kavita || this == suwayomi;
+  bool get supportsSync => supportsAuth || supportsEnhancedRemoteSync;
+  bool get preservedOnly => !supportsSync;
+  String get unavailableReason => switch (this) {
+    kitsu => '需要密码授权，不收集第三方密码。完整保留备份追踪记录。',
+    hikka => '暂无免密钥的公开 OAuth 授权。完整保留备份追踪记录。',
+    comick => '上游授权尚不稳定。完整保留备份追踪记录。',
+    _ => '',
+  };
+  bool get supportsPrivate => this == bangumi || this == mangaBaka || this == aniList || this == mangaUpdates;
+  bool get supportsDates => this == mangaBaka || this == aniList || this == myAnimeList;
+  bool get supportsDecimalChapter => this == mangaBaka || this == aniList || this == mangaUpdates;
   bool get supportsDeleteRemote => false;
 }
 

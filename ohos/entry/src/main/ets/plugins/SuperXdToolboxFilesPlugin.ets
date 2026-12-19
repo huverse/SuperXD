@@ -34,6 +34,7 @@ const EXTENSIONS: Record<string, string> = {
   'application/pdf': 'pdf',
   'application/zip': 'zip',
   'application/x-tachibk': 'tachibk',
+  'application/x-sxdsidecar': 'sxdsidecar',
 };
 
 const EXTERNAL_MIMES = new Set<string>([
@@ -43,6 +44,7 @@ const EXTERNAL_MIMES = new Set<string>([
   'application/pdf',
   'application/zip',
   'application/x-tachibk',
+  'application/x-sxdsidecar',
 ]);
 
 const UUID_REGEX = /^[a-f0-9-]{36}$/;
