@@ -18,8 +18,11 @@ mixin _Maintenance on _SearchMigration, _TrackerService {
   Completer<void>? _maintenanceDone;
   Completer<void>? _networkStop;
   Future<void>? _pausingAutomatic;
+  void _cancelWebDav();
+  Future<MangaSyncOutcome> _runAutomaticWebDav(bool Function() active);
 
   void _networkChanged() {
+    if (!_http.network.allows(NetworkService.mangaSync)) _cancelWebDav();
     if (!_http.network.allows(NetworkService.mangaAuto)) _stopAutomaticRequests();
   }
 
@@ -82,6 +85,7 @@ mixin _Maintenance on _SearchMigration, _TrackerService {
       final update = manual ? prefs.autoUpdate : prefs.updateDue(now);
       final track = manual ? prefs.autoTrack : prefs.trackDue(now);
       final backup = manual ? prefs.autoBackup : prefs.backupDue(now);
+      final sync = manual ? prefs.autoSyncEnabled : prefs.syncDue(now);
       DateTime? lastUpdate, lastTrack, lastBackup;
       int? cursor;
       bool canUpdate() =>
@@ -89,7 +93,11 @@ mixin _Maintenance on _SearchMigration, _TrackerService {
           _http.network.allows(NetworkService.mangaAuto) &&
           _http.network.allows(NetworkService.mangaRemote);
       var wifi = true;
-      if (canStart() && prefs.wifiOnly && (update && canUpdate() || track && _canTrack)) {
+      bool canSync() =>
+          !network.isCompleted &&
+          _http.network.allows(NetworkService.mangaAuto) &&
+          _http.network.allows(NetworkService.mangaSync);
+      if (canStart() && prefs.wifiOnly && (update && canUpdate() || track && _canTrack || sync && canSync())) {
         try {
           wifi = await _wifi().timeout(const Duration(seconds: 2));
         } catch (error, stack) {
@@ -154,6 +162,20 @@ mixin _Maintenance on _SearchMigration, _TrackerService {
         if (ok && active()) lastBackup = _clock().toUtc();
       } else if (backup) {
         summary.add('备份已跳过');
+      }
+      if (canStart() && sync && canSync() && wifi) {
+        await attempt('加密同步', () async {
+          final result = await _runAutomaticWebDav(() => active() && canSync());
+          return switch (result.status) {
+            MangaSyncStatus.uploaded => '已上传加密快照',
+            MangaSyncStatus.upToDate => '加密快照已是最新',
+            MangaSyncStatus.conflict => '加密快照冲突，等待处理',
+            MangaSyncStatus.idle || MangaSyncStatus.blockedLocalMode => '加密同步已跳过',
+            _ => '加密同步失败',
+          };
+        });
+      } else if (sync) {
+        summary.add('加密同步已跳过');
       }
       if (!active() || summary.isEmpty) return prefs;
       final saved = await _gate(() async {

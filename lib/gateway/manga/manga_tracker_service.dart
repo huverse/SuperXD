@@ -5,6 +5,29 @@ const _badCallback = MangaRemoteException('授权回调无效或已过期', code
 const _badTrackerData = MangaRemoteException('追踪数据无效', code: MangaErrorCode.corrupt);
 const _trackerFailure = MangaRemoteException('追踪服务暂不可用');
 const _bangumi = MangaTrackerProvider.bangumi;
+const _baka = MangaTrackerProvider.mangaBaka;
+const _ani = MangaTrackerProvider.aniList;
+const _mal = MangaTrackerProvider.myAnimeList;
+const _shiki = MangaTrackerProvider.shikimori;
+const _updates = MangaTrackerProvider.mangaUpdates;
+const _aniStates = ['', 'CURRENT', 'COMPLETED', 'PAUSED', 'DROPPED', 'PLANNING', 'REPEATING'];
+const _malStates = ['', 'reading', 'completed', 'on_hold', 'dropped', '', 'plan_to_read', 'reading'];
+const _shikiStates = ['', 'watching', 'completed', 'on_hold', 'dropped', 'planned', 'rewatching'];
+
+// 授权端点固定在客户端，账号数据和回调都不能改变交换地址。
+const _oauth = {
+  _bangumi: ('https://bgm.tv', '/oauth/authorize', '/oauth/access_token'),
+  _baka: ('https://mangabaka.dev/auth', '/oauth2/authorize', '/oauth2/token'),
+  _ani: ('https://anilist.co', '/api/v2/oauth/authorize', '/api/v2/oauth/token'),
+  _mal: ('https://myanimelist.net', '/v1/oauth2/authorize', '/v1/oauth2/token'),
+  _shiki: ('https://shikimori.one', '/oauth/authorize', '/oauth/token'),
+};
+
+typedef _Fields = Map<String, Object?>;
+_Fields _fields(Object? value) => value is _Fields ? value : throw _badTrackerData;
+// AniList 的 GraphQL progress 只接受 Int，小数保留在本机，回读同一整章时不丢失。
+bool _wholeChapter(MangaTrackerProvider p) => p == _ani || !p.supportsDecimalChapter;
+
 const _bakaStates = ['', 'reading', 'completed', 'paused', 'dropped', 'plan_to_read', 'rereading', 'considering'];
 
 typedef _Tokens = ({String access, String? refresh, DateTime? expires});
@@ -65,7 +88,7 @@ mixin _TrackerService on _ExtensionService {
 
   void _checkTracker(_TrackerCall call) {
     if (_closed || call.stop.isCompleted || call.automatic?.call() == false) throw _cancelled;
-    if (call.automatic != null && !_canTrack) throw _restricted;
+    if (call.automatic != null ? !_canTrack : !_http.network.allows(NetworkService.mangaBrowse)) throw _restricted;
   }
 
   Future<void> _stopTrackers() async {
@@ -89,36 +112,39 @@ mixin _TrackerService on _ExtensionService {
     Uri? redirectUri,
   }) async {
     if (_closed || _authChanging.containsKey(provider)) throw _cancelled;
-    if (!provider.supportsAuth) throw _restricted;
-    final bgm = provider == _bangumi;
-    final id =
-        (clientId?.trim().isNotEmpty == true
-                ? clientId!
-                : bgm
-                ? const String.fromEnvironment('SUPERXD_BANGUMI_CLIENT_ID')
-                : const String.fromEnvironment('SUPERXD_MANGABAKA_CLIENT_ID'))
-            .trim();
+    if (!provider.supportsOAuthPkce || !_http.network.allows(NetworkService.mangaBrowse)) throw _restricted;
+    final (issuer, authorize, _) = _oauth[provider]!;
+    final plain = provider == _mal;
+    final id = clientId?.trim().isNotEmpty == true
+        ? clientId!.trim()
+        : switch (provider) {
+            _bangumi => const String.fromEnvironment('SUPERXD_BANGUMI_CLIENT_ID'),
+            _baka => const String.fromEnvironment('SUPERXD_MANGABAKA_CLIENT_ID'),
+            _ani => const String.fromEnvironment('SUPERXD_ANILIST_CLIENT_ID'),
+            _mal => const String.fromEnvironment('SUPERXD_MYANIMELIST_CLIENT_ID'),
+            _shiki => const String.fromEnvironment('SUPERXD_SHIKIMORI_CLIENT_ID'),
+            _ => '',
+          };
     if (id.isEmpty || id.length > 512 || RegExp(r'[\x00-\x20\x7f]').hasMatch(id)) {
       throw const MangaRemoteException('请填写应用的 Client ID', code: MangaErrorCode.unauthorized);
     }
-    final redirect = Uri.parse('superxd-manga://oauth/${bgm ? 'bangumi' : 'mangabaka'}');
+    final redirect = Uri.parse('superxd-manga://oauth/${provider.name.toLowerCase()}');
     if (redirectUri != null && redirectUri != redirect) throw _badCallback;
     final state = base64UrlNoPad(secureRandomBytes(32));
     final verifier = base64UrlNoPad(secureRandomBytes(32));
     const validity = Duration(minutes: 10);
     final challenge = MangaTrackerOAuthChallenge(
       provider: provider,
-      authorizationUrl: Uri.https(
-        bgm ? 'bgm.tv' : 'mangabaka.dev',
-        bgm ? '/oauth/authorize' : '/auth/oauth2/authorize',
-        {
+      authorizationUrl: Uri.parse('$issuer$authorize').replace(
+        queryParameters: {
           'response_type': 'code',
           'client_id': id,
           'redirect_uri': redirect.toString(),
           'state': state,
-          'code_challenge': base64UrlNoPad(sha256.convert(ascii.encode(verifier)).bytes),
-          'code_challenge_method': 'S256',
-          if (!bgm) 'scope': 'openid profile library.read library.write offline_access',
+          'code_challenge': plain ? verifier : base64UrlNoPad(sha256.convert(ascii.encode(verifier)).bytes),
+          'code_challenge_method': plain ? 'plain' : 'S256',
+          if (provider == _shiki) 'scope': 'user_rates',
+          if (provider == _baka) 'scope': 'openid profile library.read library.write offline_access',
         },
       ),
       redirectUri: redirect,
@@ -159,7 +185,7 @@ mixin _TrackerService on _ExtensionService {
         } on FormatException {
           throw _badCallback;
         }
-        final issuer = provider == _bangumi ? 'https://bgm.tv' : 'https://mangabaka.dev/auth';
+        final issuer = _oauth[provider]!.$1;
         if (fields.values.any((values) => values.length != 1) ||
             fields.containsKey('error') ||
             fields.containsKey('iss') && fields['iss']!.single != issuer ||
@@ -232,15 +258,20 @@ mixin _TrackerService on _ExtensionService {
     return value;
   }
 
-  static Map<String, Object?> _json(http.Response response) {
+  static Object? _decode(http.Response response) {
     try {
       final body = decodeMangaRemoteJson(utf8.decode(response.bodyBytes));
-      if (body is Map<String, Object?>) return body;
+      if (body case {'errors': final Object errors}) {
+        if (errors is! List<Object?> || errors.isNotEmpty) throw _badTrackerData;
+      }
+      return body;
     } on FormatException {
       // 不透传外部 JSON 片段。
     }
     throw _badTrackerData;
   }
+
+  static _Fields _json(http.Response response) => _fields(_decode(response));
 
   static Map<String, Object?> _object(http.Response response) {
     final body = _json(response);
@@ -260,7 +291,7 @@ mixin _TrackerService on _ExtensionService {
     String method,
     Uri uri, {
     String? bearer,
-    Map<String, Object?>? json,
+    Object? json,
     Map<String, String>? form,
     bool auth = false,
   }) async {
@@ -321,14 +352,8 @@ mixin _TrackerService on _ExtensionService {
       MangaRemoteException('追踪服务限流，请稍后再试', code: MangaErrorCode.rateLimited, retryAt: until);
 
   Future<_Tokens> _exchange(_TrackerCall call, Map<String, String> form) async {
-    final bgm = call.provider == _bangumi;
-    final response = await _request(
-      call,
-      'POST',
-      Uri.https(bgm ? 'bgm.tv' : 'mangabaka.dev', bgm ? '/oauth/access_token' : '/auth/oauth2/token'),
-      auth: true,
-      form: form,
-    );
+    final (issuer, _, token) = _oauth[call.provider] ?? (throw _restricted);
+    final response = await _request(call, 'POST', Uri.parse('$issuer$token'), auth: true, form: form);
     if (response.statusCode == 400) throw _authRequired;
     _success(response);
     final data = _json(response);
@@ -350,17 +375,34 @@ mixin _TrackerService on _ExtensionService {
     Uri? redirectUri,
     DateTime? connectedAt,
   }) async {
-    final bgm = call.provider == _bangumi;
+    final url = switch (call.provider) {
+      _bangumi => 'https://api.bgm.tv/v0/me',
+      _baka => 'https://api.mangabaka.dev/v1/me',
+      _ani => 'https://graphql.anilist.co',
+      _mal => 'https://api.myanimelist.net/v2/users/@me',
+      _shiki => 'https://shikimori.one/api/users/whoami',
+      _updates => 'https://api.mangaupdates.com/v1/account/profile',
+      _ => throw _restricted,
+    };
+    final ani = call.provider == _ani;
     final response = await _request(
       call,
-      'GET',
-      Uri.https(bgm ? 'api.bgm.tv' : 'api.mangabaka.dev', bgm ? '/v0/me' : '/v1/me'),
+      ani ? 'POST' : 'GET',
+      Uri.parse(url),
+      json: ani ? const {'query': 'query Viewer { Viewer { id name } }'} : null,
       auth: true,
       bearer: tokens.access,
     );
     _success(response);
-    final data = _object(response);
-    final id = (bgm ? data['username'] : data['id']) ?? data['id'] ?? data['username'];
+    final body = _object(response);
+    final data = ani ? _fields(body['Viewer']) : body;
+    final id = switch (call.provider) {
+      _bangumi => data['username'] ?? data['id'],
+      _baka => data['id'] ?? data['username'],
+      _updates => data['user_id'] ?? data['id'],
+      _ => data['id'],
+    };
+    if (call.provider != _bangumi && call.provider != _baka && _integer(id) < 1) throw _badTrackerData;
     bool echoesToken(String text) =>
         text.contains(tokens.access) || tokens.refresh != null && text.contains(tokens.refresh!);
     if (id is! String && id is! int || !RegExp(r'^[a-zA-Z0-9_-]{1,128}$').hasMatch('$id') || echoesToken('$id')) {
@@ -468,82 +510,116 @@ mixin _TrackerService on _ExtensionService {
     return response;
   }
 
-  static String _trackingUrl(MangaTrackerProvider provider, int mediaId) =>
-      provider == _bangumi ? 'https://bgm.tv/subject/$mediaId' : 'https://mangabaka.dev/$mediaId';
+  static String _trackingUrl(MangaTrackerProvider provider, int mediaId) => switch (provider) {
+    _bangumi => 'https://bgm.tv/subject/$mediaId',
+    _baka => 'https://mangabaka.dev/$mediaId',
+    _ani => 'https://anilist.co/manga/$mediaId',
+    _mal => 'https://myanimelist.net/manga/$mediaId',
+    _shiki => 'https://shikimori.one/mangas/$mediaId',
+    _updates => 'https://www.mangaupdates.com/series/${mediaId.toRadixString(36)}',
+    _ => throw _restricted,
+  };
 
   static int _integer(Object? value) => int.tryParse('$value') ?? (throw _badTrackerData);
 
   Future<List<MangaTrackerSearchItem>> searchTracker(MangaTrackerProvider provider, String query) =>
-      _call(provider, (call) async {
-        final text = query.trim();
-        if (text.isEmpty || text.length > 512) throw _badTrackerData;
-        final bgm = provider == _bangumi;
-        late MangaTrackerTokenRecord credentials;
-        final response = await _authenticated(call, (account) {
-          credentials = account;
-          return bgm
-              ? _request(
-                  call,
-                  'POST',
-                  Uri.https('api.bgm.tv', '/v0/search/subjects'),
-                  bearer: account.accessToken,
-                  json: {
-                    'keyword': text,
-                    'filter': {
-                      'type': [1],
-                    },
-                  },
-                )
-              : _request(
-                  call,
-                  'GET',
-                  Uri.https('api.mangabaka.dev', '/v1/series/search', {'q': text}),
-                  bearer: account.accessToken,
-                );
-        });
-        _checkTracker(call);
-        _success(response);
-        final data = _json(response)['data'];
-        if (data is! List<Object?>) throw _badTrackerData;
-        String label(Object? value) {
-          if (value == null || value == '') return '';
-          if (value is! String ||
-              !safeMangaRemoteText(value) ||
-              value.contains(credentials.accessToken) ||
-              (credentials.refreshToken != null && value.contains(credentials.refreshToken!))) {
-            throw _badTrackerData;
-          }
-          return value.trim();
-        }
+      _call(provider, (call) => _search(call, query.trim()));
 
-        final out = <MangaTrackerSearchItem>[];
-        for (final row in data.take(100)) {
-          if (row is! Map<String, Object?>) throw _badTrackerData;
-          final id = _integer(row['id']);
-          final primary = label(row[bgm ? 'name_cn' : 'title']);
-          final alt = label(bgm ? row['name'] : row['native_title'] ?? row['original_title'] ?? row['name']);
-          final chapters = _integer((bgm ? row['eps'] : row['total_chapters'] ?? row['chapters']) ?? 0);
-          if (id < 1 || chapters < 0 || primary.isEmpty && alt.isEmpty) throw _badTrackerData;
-          final rating = row['rating'];
-          final score = rating is Map<String, Object?> ? rating['score'] : rating;
-          out.add(
-            MangaTrackerSearchItem(
-              provider: provider,
-              mediaId: id,
-              title: primary.isEmpty ? alt : primary,
-              altTitle: primary.isEmpty || alt == primary ? '' : alt,
-              totalChapters: chapters,
-              trackingUrl: _trackingUrl(provider, id),
-              statusText: label(row['status']),
-              scoreText: score is num ? score.toString() : '',
-            ),
-          );
-        }
-        return out;
-      });
+  Future<List<MangaTrackerSearchItem>> _search(_TrackerCall call, String text) async {
+    final provider = call.provider;
+    if (text.isEmpty || text.length > 512) throw _badTrackerData;
+    late MangaTrackerTokenRecord credentials;
+    final response = await _authenticated(call, (account) {
+      credentials = account;
+      Future<http.Response> search(Uri url, [_Fields? body]) =>
+          _request(call, body == null ? 'GET' : 'POST', url, json: body, bearer: account.accessToken);
+      return switch (provider) {
+        _bangumi => search(Uri.https('api.bgm.tv', '/v0/search/subjects'), {
+          'keyword': text,
+          'filter': {
+            'type': [1],
+          },
+        }),
+        _baka => search(Uri.https('api.mangabaka.dev', '/v1/series/search', {'q': text})),
+        _ani => search(Uri.parse('https://graphql.anilist.co'), {
+          'query': r'''query Search($search: String!) {
+                Page(perPage: 50) { media(type: MANGA, search: $search) {
+                  id title { userPreferred romaji english native } chapters status averageScore
+                } }
+              }''',
+          'variables': {'search': text},
+        }),
+        _mal => search(
+          Uri.https('api.myanimelist.net', '/v2/manga', {'q': text, 'fields': 'num_chapters,status,mean'}),
+        ),
+        _shiki => search(Uri.https('shikimori.one', '/api/mangas', {'search': text, 'limit': '50'})),
+        _updates => search(Uri.https('api.mangaupdates.com', '/v1/series/search'), {'search': text, 'perpage': 50}),
+        _ => throw _restricted,
+      };
+    });
+    _checkTracker(call);
+    _success(response);
+    final data = switch (provider) {
+      _ani => _fields(_object(response)['Page'])['media'],
+      _shiki => _decode(response),
+      _updates => _json(response)['results'],
+      _ => _json(response)['data'],
+    };
+    if (data is! List<Object?>) throw _badTrackerData;
+    String label(Object? value) {
+      if (value == null || value == '') return '';
+      if (value is! String ||
+          !safeMangaRemoteText(value) ||
+          value.contains(credentials.accessToken) ||
+          (credentials.refreshToken != null && value.contains(credentials.refreshToken!))) {
+        throw _badTrackerData;
+      }
+      return value.trim();
+    }
+
+    final out = <MangaTrackerSearchItem>[];
+    for (final row in data.take(100)) {
+      final wrapper = _fields(row);
+      final item = switch (provider) {
+        _mal => _fields(wrapper['node']),
+        _updates => _fields(wrapper['record']),
+        _ => wrapper,
+      };
+      final id = _integer(item['id'] ?? item['series_id']);
+      final titles = provider == _ani ? _fields(item['title']) : item;
+      final (primary, alt) = switch (provider) {
+        _bangumi => (label(item['name_cn']), label(item['name'])),
+        _shiki => (label(item['name']), label(item['russian'])),
+        _ani => (label(titles['userPreferred'] ?? titles['romaji'] ?? titles['english']), label(titles['native'])),
+        _ => (label(item['title']), label(item['native_title'] ?? item['original_title'] ?? item['name'])),
+      };
+      final chapters = _integer(item['eps'] ?? item['num_chapters'] ?? item['total_chapters'] ?? item['chapters'] ?? 0);
+      if (id < 1 || chapters < 0 || primary.isEmpty && alt.isEmpty) throw _badTrackerData;
+      final rating = item['rating'] ?? item['averageScore'] ?? item['mean'] ?? item['score'] ?? item['bayesian_rating'];
+      final score = rating is _Fields ? rating['score'] : rating;
+      out.add(
+        MangaTrackerSearchItem(
+          provider: provider,
+          mediaId: id,
+          title: primary.isEmpty ? alt : primary,
+          altTitle: primary.isEmpty || alt == primary ? '' : alt,
+          totalChapters: chapters,
+          trackingUrl: _trackingUrl(provider, id),
+          statusText: label(item['status']),
+          scoreText: score is num ? score.toString() : '',
+        ),
+      );
+    }
+    return out;
+  }
 
   static DateTime? _date(Object? value) {
-    if (value == null) return null;
+    if (value == null || value == '') return null;
+    if (value is _Fields) {
+      final year = value['year'], month = value['month'], day = value['day'];
+      if (year == null || month == null || day == null) return null;
+      value = '$year-${month.toString().padLeft(2, '0')}-${day.toString().padLeft(2, '0')}';
+    }
     if (value is! String || !RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(value)) throw _badTrackerData;
     final result = campusMoment(value, 0);
     if (formatCampusDate(campusInstant(result)) != value) throw _badTrackerData;
@@ -552,6 +628,8 @@ mixin _TrackerService on _ExtensionService {
 
   static void _validate(MangaTrackerEntryView entry) {
     if (entry.mediaId <= 0 ||
+        entry.totalChapters < 0 ||
+        entry.libraryId < 0 ||
         !entry.provider.statuses.containsKey(entry.status) ||
         !entry.lastChapterRead.isFinite ||
         entry.lastChapterRead < 0 ||
@@ -565,45 +643,138 @@ mixin _TrackerService on _ExtensionService {
   }
 
   Future<MangaTrackerEntryView?> _fetchTrack(_TrackerCall call, MangaTrackerEntryView entry) async {
-    final bgm = call.provider == _bangumi;
+    final provider = call.provider;
     final id = entry.mediaId;
     if (id <= 0) throw _badTrackerData;
-    final response = await _authenticated(
-      call,
-      (account) => _request(
-        call,
-        'GET',
-        bgm
-            ? Uri.https('api.bgm.tv', '/v0/users/${account.accountId}/collections/$id')
-            : Uri.https('api.mangabaka.dev', '/v1/my/library/$id'),
-        bearer: account.accessToken,
-      ),
-    );
+    late String owner;
+    final response = await _authenticated(call, (account) {
+      owner = account.accountId;
+      if (provider == _ani) {
+        return _request(
+          call,
+          'POST',
+          Uri.parse('https://graphql.anilist.co'),
+          bearer: account.accessToken,
+          json: {
+            'query': r'''query Entry($userId: Int!, $mediaId: Int!) {
+            MediaList(userId: $userId, mediaId: $mediaId, type: MANGA) {
+              id userId mediaId progress status score(format: POINT_100) private
+              startedAt { year month day } completedAt { year month day }
+            }
+          }''',
+            'variables': {'userId': _integer(owner), 'mediaId': id},
+          },
+        );
+      }
+      final uri = switch (provider) {
+        _bangumi => Uri.https('api.bgm.tv', '/v0/users/$owner/collections/$id'),
+        _baka => Uri.https('api.mangabaka.dev', '/v1/my/library/$id'),
+        _mal => Uri.https('api.myanimelist.net', '/v2/manga/$id', {'fields': 'my_list_status,num_chapters'}),
+        _shiki => Uri.https('shikimori.one', '/api/v2/user_rates', {
+          'user_id': owner,
+          'target_id': '$id',
+          'target_type': 'Manga',
+        }),
+        _updates => Uri.https('api.mangaupdates.com', '/v1/lists/series/$id'),
+        _ => throw _restricted,
+      };
+      return _request(call, 'GET', uri, bearer: account.accessToken);
+    });
     _checkTracker(call);
     if (response.statusCode == 404) return null;
     _success(response);
-    final data = _object(response);
-    final mediaId = data[bgm ? 'subject_id' : 'series_id'];
+    late final _Fields data;
+    Object? mediaId, progress, score, private, state, libraryId, total;
+    List<String>? states;
+    switch (provider) {
+      case _ani:
+        final result = _object(response);
+        if (result.containsKey('MediaList') && result['MediaList'] == null) return null;
+        data = _fields(result['MediaList']);
+        if (data['userId'] != null && data['userId'].toString() != owner) throw _badTrackerData;
+        mediaId = data['mediaId'];
+        libraryId = data['id'];
+        state = data['status'];
+        states = _aniStates;
+        progress = data['progress'];
+        score = data['score'];
+        private = data['private'];
+      case _mal:
+        final result = _object(response);
+        mediaId = result['id'];
+        if (mediaId != null && _integer(mediaId) != id) throw _badTrackerData;
+        if (result['my_list_status'] == null && (mediaId != null || result.containsKey('my_list_status'))) return null;
+        data = _fields(result['my_list_status']);
+        total = result['num_chapters'];
+        state = data['is_rereading'] == true ? 7 : data['status'];
+        states = _malStates;
+        progress = data['num_chapters_read'];
+        score = data['score'];
+      case _shiki:
+        final result = _decode(response);
+        if (result is! List<Object?> || result.length > 1) throw _badTrackerData;
+        if (result.isEmpty) return null;
+        data = _fields(result.single);
+        if (data['user_id'] != null && data['user_id'].toString() != owner ||
+            data['target_type'] != null && data['target_type'] != 'Manga') {
+          throw _badTrackerData;
+        }
+        mediaId = data['target_id'];
+        libraryId = data['id'];
+        state = data['status'];
+        states = _shikiStates;
+        progress = data['chapters'];
+        score = data['score'];
+      case _updates:
+        data = _object(response);
+        mediaId = data['series'] == null ? data['series_id'] : _fields(data['series'])['id'];
+        state = data['list_id'];
+        progress = _fields(data['status'])['chapter'];
+        score = data['rating'] ?? entry.score;
+        private = entry.private || data['private'] == true;
+      case _bangumi:
+        data = _object(response);
+        mediaId = data['subject_id'];
+        libraryId = data['id'];
+        state = data['type'];
+        progress = data['ep_status'];
+        score = data['rate'];
+        private = data['private'];
+      case _baka:
+        data = _object(response);
+        mediaId = data['series_id'];
+        libraryId = data['id'];
+        states = _bakaStates;
+        state = data['state'];
+        if (!data.containsKey('progress_chapter')) throw _badTrackerData;
+        progress = data['progress_chapter'] ?? 0;
+        score = data['rating'];
+        private = data['is_private'];
+      default:
+        throw _restricted;
+    }
     if (mediaId != null && _integer(mediaId) != id) throw _badTrackerData;
-    final state = data[bgm ? 'type' : 'state'];
-    final status = state is String && _bakaStates.contains(state) ? _bakaStates.indexOf(state) : _integer(state);
-    final progressField = bgm ? 'ep_status' : 'progress_chapter';
-    if (!data.containsKey(progressField)) throw _badTrackerData;
-    final rawProgress = data[progressField];
-    final rawScore = data[bgm ? 'rate' : 'rating'];
-    final progress = double.tryParse('${rawProgress ?? 0}');
-    final score = double.tryParse('${rawScore ?? 0}');
-    final private = data[bgm ? 'private' : 'is_private'] ?? false;
-    if (private is! bool || progress == null || score == null || bgm && progress % 1 != 0) throw _badTrackerData;
+    final status = state is String && states != null && states.contains(state)
+        ? states.indexOf(state)
+        : _integer(state);
+    final chapter = double.tryParse('$progress');
+    final rate = double.tryParse('${score ?? 0}');
+    private ??= false;
+    if (private is! bool || chapter == null || rate == null || _wholeChapter(provider) && chapter % 1 != 0) {
+      throw _badTrackerData;
+    }
     final result = entry.copyWith(
-      libraryId: _integer(data['id'] ?? entry.libraryId),
+      libraryId: _integer(libraryId ?? 0),
+      totalChapters: _integer(total ?? entry.totalChapters),
       status: status,
-      lastChapterRead: bgm && entry.lastChapterRead.floor() == progress ? entry.lastChapterRead : progress,
-      score: score,
+      lastChapterRead: _wholeChapter(provider) && entry.lastChapterRead.floor() == chapter
+          ? entry.lastChapterRead
+          : chapter,
+      score: rate,
       private: private,
-      replaceDates: !bgm,
-      startedAt: bgm ? null : _date(data['start_date']),
-      finishedAt: bgm ? null : _date(data['finish_date']),
+      replaceDates: provider.supportsDates,
+      startedAt: provider.supportsDates ? _date(data['start_date'] ?? data['startedAt']) : null,
+      finishedAt: provider.supportsDates ? _date(data['finish_date'] ?? data['completedAt']) : null,
       syncState: MangaTrackerSyncState.synced,
     );
     _validate(result);
@@ -620,7 +791,7 @@ mixin _TrackerService on _ExtensionService {
           title: item.title,
           trackingUrl: _trackingUrl(item.provider, item.mediaId),
           totalChapters: item.totalChapters,
-          status: item.provider == _bangumi ? 3 : 1,
+          status: item.provider == _bangumi ? 3 : item.provider.statuses.keys.first,
         );
         final bound = await _fetchTrack(call, entry) ?? entry;
         await _gate(() async {
@@ -656,7 +827,7 @@ mixin _TrackerService on _ExtensionService {
   }) async {
     final provider = call.provider;
     final trackerId = provider.syncId;
-    final bgm = provider == _bangumi;
+    final whole = _wholeChapter(provider);
     final automatic = intent != null;
     final (before, local) = await _gate(() async {
       final prior = await _db.trackerIntent(mangaId, trackerId);
@@ -699,7 +870,7 @@ mixin _TrackerService on _ExtensionService {
     }
 
     if (!push) {
-      if (bgm &&
+      if (whole &&
           before?.state == MangaTrackerSyncState.unknown &&
           before!.targetChapter.floor() == remote!.lastChapterRead.floor()) {
         return save(remote.copyWith(lastChapterRead: max(remote.lastChapterRead, before.targetChapter)));
@@ -710,7 +881,7 @@ mixin _TrackerService on _ExtensionService {
       return save(remote!);
     }
     if (!target.isFinite || target < 0 || target > 2147483647) throw _badTrackerData;
-    final progress = bgm ? target.floor() : target;
+    final progress = whole ? target.floor() : target;
     if (automatic && remote!.lastChapterRead >= progress) {
       return save(remote.copyWith(lastChapterRead: max(target, remote.lastChapterRead)));
     }
@@ -728,23 +899,33 @@ mixin _TrackerService on _ExtensionService {
     String? date(DateTime? value) => value == null ? null : formatCampusDate(campusInstant(value));
     if (local.syncState == MangaTrackerSyncState.unknown &&
         remote != null &&
-        (bgm ? remote.lastChapterRead.floor() : remote.lastChapterRead) == progress &&
+        (whole ? remote.lastChapterRead.floor() : remote.lastChapterRead) == progress &&
         remote.status == entry.status &&
         remote.score == entry.score &&
         remote.private == entry.private &&
-        (bgm || date(remote.startedAt) == date(entry.startedAt) && date(remote.finishedAt) == date(entry.finishedAt))) {
+        (!provider.supportsDates ||
+            date(remote.startedAt) == date(entry.startedAt) && date(remote.finishedAt) == date(entry.finishedAt))) {
       return save(entry);
     }
-    final body = <String, Object?>{
-      if (bgm || !automatic) (bgm ? 'type' : 'state'): bgm ? entry.status : _bakaStates[entry.status],
-      (bgm ? 'ep_status' : 'progress_chapter'): progress,
-      if (bgm || !automatic) ...{
-        (bgm ? 'rate' : 'rating'): entry.score.toInt(),
-        (bgm ? 'private' : 'is_private'): entry.private,
-        if (!bgm && entry.startedAt != null) 'start_date': date(entry.startedAt),
-        if (!bgm && entry.finishedAt != null) 'finish_date': date(entry.finishedAt),
-      },
-    };
+    if (draft?.private == true && !provider.supportsPrivate) throw _restricted;
+    if (provider == _updates && entry.private) {
+      // MangaUpdates 的可见性属于整个列表，不替用户改变列表权限，无法确认私密时拒绝写入。
+      final response = await _authenticated(
+        call,
+        (account) => _request(
+          call,
+          'GET',
+          Uri.https('api.mangaupdates.com', '/v1/lists/${entry.status}'),
+          bearer: account.accessToken,
+        ),
+      );
+      _success(response);
+      final list = _object(response);
+      if (_integer(list['list_id']) != entry.status || _fields(list['options'])['public'] != false) {
+        return failed(target, '请先在 MangaUpdates 将该列表设为私密');
+      }
+    }
+    if (provider == _shiki && remote != null && remote.libraryId <= 0) throw _badTrackerData;
     // 先记待核对，进程在写入后被杀也必须先回读。条件清除保留期间读完的更高章号。
     await _gate(() async {
       _checkTracker(call);
@@ -762,18 +943,9 @@ mixin _TrackerService on _ExtensionService {
       );
     });
     try {
-      final id = entry.mediaId;
       final response = await _authenticated(
         call,
-        (account) => _request(
-          call,
-          bgm || remote == null ? 'POST' : 'PATCH',
-          bgm
-              ? Uri.https('api.bgm.tv', '/v0/users/-/collections/$id')
-              : Uri.https('api.mangabaka.dev', '/v1/my/library/$id'),
-          json: body,
-          bearer: account.accessToken,
-        ),
+        (account) => _pushTracker(call, account, entry, progress, automatic, remote == null),
       );
       if (response.statusCode >= 400 && response.statusCode < 500 && response.statusCode != 408) {
         return await failed(target, '推送失败，请核对授权与数据');
@@ -782,7 +954,22 @@ mixin _TrackerService on _ExtensionService {
       if (response.bodyBytes.isNotEmpty) {
         final acknowledgement = _json(response);
         final status = acknowledgement['status'];
-        if (acknowledgement['error'] != null || status is int && status >= 400) throw _badTrackerData;
+        if (acknowledgement['error'] != null || status == 'error' || status is int && status >= 400) {
+          throw _badTrackerData;
+        }
+        if (provider == _ani) {
+          final saved = _fields(_fields(acknowledgement['data'])['SaveMediaListEntry']);
+          if (saved['mediaId'] != null && saved['mediaId'] != entry.mediaId ||
+              saved['progress'] != null && saved['progress'] != progress) {
+            throw _badTrackerData;
+          }
+          return await save(entry.copyWith(libraryId: _integer(saved['id'])));
+        }
+        if (provider == _shiki && acknowledgement['id'] != null) {
+          return await save(entry.copyWith(libraryId: _integer(acknowledgement['id'])));
+        }
+      } else if (provider == _ani) {
+        throw _badTrackerData;
       }
       return await save(entry);
     } catch (error, stack) {
@@ -796,6 +983,105 @@ mixin _TrackerService on _ExtensionService {
         entry: local.copyWith(syncState: MangaTrackerSyncState.unknown),
         message: '推送结果待核对，请先拉取',
       );
+    }
+  }
+
+  Future<http.Response> _pushTracker(
+    _TrackerCall call,
+    MangaTrackerTokenRecord account,
+    MangaTrackerEntryView entry,
+    num progress,
+    bool automatic,
+    bool create,
+  ) {
+    final id = entry.mediaId;
+    final score = entry.score.toInt();
+    final bearer = account.accessToken;
+    String date(DateTime value) => formatCampusDate(campusInstant(value));
+    Future<http.Response> send(String url, Object json, {String method = 'POST'}) =>
+        _request(call, method, Uri.parse(url), bearer: bearer, json: json);
+    switch (entry.provider) {
+      case _bangumi:
+        return send('https://api.bgm.tv/v0/users/-/collections/$id', {
+          'type': entry.status,
+          'ep_status': progress,
+          'rate': score,
+          'private': entry.private,
+        });
+      case _baka:
+        return send('https://api.mangabaka.dev/v1/my/library/$id', {
+          'progress_chapter': progress,
+          if (!automatic) ...{
+            'state': _bakaStates[entry.status],
+            'rating': score,
+            'is_private': entry.private,
+            if (entry.startedAt case final value?) 'start_date': date(value),
+            if (entry.finishedAt case final value?) 'finish_date': date(value),
+          },
+        }, method: create ? 'POST' : 'PATCH');
+      case _ani:
+        Map<String, int> fuzzy(DateTime value) {
+          final day = campusInstant(value);
+          return {'year': day.year, 'month': day.month, 'day': day.day};
+        }
+        return send('https://graphql.anilist.co', {
+          'query': r'''mutation SaveMediaListEntry($id: Int, $mediaId: Int!, $progress: Int!,
+            $status: MediaListStatus, $scoreRaw: Int, $private: Boolean,
+            $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
+              SaveMediaListEntry(id: $id, mediaId: $mediaId, progress: $progress,
+                status: $status, scoreRaw: $scoreRaw, private: $private,
+                startedAt: $startedAt, completedAt: $completedAt) { id mediaId progress }
+          }''',
+          'variables': {
+            if (!create && entry.libraryId > 0) 'id': entry.libraryId,
+            'mediaId': id,
+            'progress': progress,
+            if (!automatic) ...{
+              'status': _aniStates[entry.status],
+              'scoreRaw': score,
+              'private': entry.private,
+              if (entry.startedAt case final value?) 'startedAt': fuzzy(value),
+              if (entry.finishedAt case final value?) 'completedAt': fuzzy(value),
+            },
+          },
+        });
+      case _mal:
+        return _request(
+          call,
+          'PUT',
+          Uri.https('api.myanimelist.net', '/v2/manga/$id/my_list_status'),
+          bearer: bearer,
+          form: {
+            'num_chapters_read': '$progress',
+            if (!automatic) ...{
+              'status': _malStates[entry.status],
+              'is_rereading': '${entry.status == 7}',
+              'score': '$score',
+              if (entry.startedAt case final value?) 'start_date': date(value),
+              if (entry.finishedAt case final value?) 'finish_date': date(value),
+            },
+          },
+        );
+      case _shiki:
+        final path = create ? '' : '/${entry.libraryId}';
+        return send('https://shikimori.one/api/v2/user_rates$path', {
+          'user_rate': {
+            if (create) ...{'user_id': _integer(account.accountId), 'target_id': id, 'target_type': 'Manga'},
+            'chapters': progress,
+            if (!automatic) ...{'status': _shikiStates[entry.status], 'score': score},
+          },
+        }, method: create ? 'POST' : 'PATCH');
+      case _updates:
+        final path = create ? '' : '/update';
+        return send('https://api.mangaupdates.com/v1/lists/series$path', [
+          {
+            'series': {'id': id},
+            'list_id': entry.status,
+            'status': {'chapter': progress},
+          },
+        ]);
+      default:
+        throw _restricted;
     }
   }
 
@@ -815,7 +1101,7 @@ mixin _TrackerService on _ExtensionService {
       for (final intent in intents) {
         if (!proceed() || !_canTrack || !(await _gate(_db.maintenancePreferences)).autoTrack) break;
         final provider = MangaTrackerProvider.fromSyncId(intent.trackerId);
-        if (provider == null || !provider.supportsSync) continue;
+        if (provider == null || !provider.supportsAuth) continue;
         if (unavailable.contains(provider)) {
           deferred.add(intent);
           continue;

@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:cryptography/cryptography.dart' as crypt;
 import 'package:flutter/foundation.dart' show Listenable;
 import 'package:http/http.dart' as http;
 import 'package:synchronized/synchronized.dart';
@@ -22,8 +24,11 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_sidecar_models.dart';
+import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
+import 'package:superxd/domain/manga_widget.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
@@ -32,6 +37,7 @@ import 'package:superxd/gateway/manga/manga_remote_connectors.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
 import 'package:superxd/gateway/manga/manga_script_arbiter.dart';
 import 'package:superxd/local/manga_auto_backup.dart';
+import 'package:superxd/local/manga_backup_service.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_local_source.dart';
@@ -40,14 +46,18 @@ import 'package:superxd/local/manga_offline_store.dart';
 import 'package:superxd/local/manga_plugin_package.dart';
 import 'package:superxd/local/manga_plugin_store.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
+import 'package:superxd/local/manga_sidecar_codec.dart';
 import 'package:superxd/local/manga_source_vault.dart';
+import 'package:superxd/local/manga_sync_vault.dart';
 import 'package:superxd/local/manga_tracker_vault.dart';
 import 'package:superxd/local/manga_workspace.dart';
 
+part 'package:superxd/gateway/manga/manga_enhanced_tracker.dart';
 part 'package:superxd/gateway/manga/manga_extension_service.dart';
 part 'package:superxd/gateway/manga/manga_maintenance.dart';
 part 'package:superxd/gateway/manga/manga_search_migration.dart';
 part 'package:superxd/gateway/manga/manga_tracker_service.dart';
+part 'package:superxd/gateway/manga/manga_webdav_sync.dart';
 
 /// 本地工作区管理数据库、影子恢复和文件生命周期。打开时只对账，不读取密钥或联系图源。
 Future<MangaWorkspacePort> openMangaGatewayWorkspace(
@@ -57,6 +67,9 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
   MangaRemoteVaultPort? vault,
   MangaSourceVault? sourceVault,
   MangaTrackerVault? trackerVault,
+  MangaSyncCredentialVault? syncVault,
+  MangaSyncKeyVault? syncKeyVault,
+  Future<void> Function(MangaWidgetSnapshot)? onWidgetChanged,
   DateTime Function()? now,
   Future<bool> Function(Uri)? launchExternal,
   Future<bool> Function()? wifiConnected,
@@ -72,15 +85,28 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
       sourceVault ?? (credentials is MemoryMangaRemoteVault ? MemoryMangaSourceVault() : SecureMangaSourceVault());
   final trackers =
       trackerVault ?? (credentials is MemoryMangaRemoteVault ? MemoryMangaTrackerVault() : SecureMangaTrackerVault());
+  final sync =
+      syncVault ??
+      (credentials is MemoryMangaRemoteVault ? MemoryMangaSyncCredentialVault() : SecureMangaSyncCredentialVault());
+  final keys =
+      syncKeyVault ?? (credentials is MemoryMangaRemoteVault ? MemoryMangaSyncKeyVault() : SecureMangaSyncKeyVault());
   final policy = network ?? const OnlineNetworkPolicy();
   return openLocalMangaWorkspace(
     baseDirectory,
     cacheDirectory: cacheDirectory,
     onMaintenanceChanged: onMaintenanceChanged,
+    syncKeyVault: keys,
+    onWidgetChanged: onWidgetChanged,
     clearRemote: () async {
-      await Future.wait([credentials.deleteAll(), preferences.deleteAll(), trackers.deleteAll()]);
+      await Future.wait([
+        credentials.deleteAll(),
+        preferences.deleteAll(),
+        trackers.deleteAll(),
+        sync.deleteAll(),
+        keys.deleteAll(),
+      ]);
     },
-    openRemote: (db, base, cache, gate, isReading) async {
+    openRemote: (db, base, cache, gate, isReading, backup) async {
       final gateway = _RemoteWorkspace(
         db,
         gate,
@@ -103,6 +129,11 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
         wifiConnected ?? _wifiConnected,
         background,
         isForeground,
+        sync,
+        keys,
+        backup,
+        onWidgetChanged,
+        client,
       );
       try {
         // 无界面维护只在确需下载新章节时对账离线文件。
@@ -184,7 +215,7 @@ final class _Binding {
 }
 
 final class _RemoteWorkspace extends _ExtensionService
-    with _SearchMigration, _TrackerService, _Maintenance
+    with _SearchMigration, _TrackerService, _EnhancedTracker, _Maintenance
     implements MangaWorkspaceRemote {
   _RemoteWorkspace(
     super.db,
@@ -208,7 +239,58 @@ final class _RemoteWorkspace extends _ExtensionService
     this._wifi,
     this._background,
     this._isForeground,
+    this._syncVault,
+    this._syncKeyVault,
+    this._backupService,
+    this._onWidgetChanged,
+    this._syncClient,
   );
+
+  final MangaSyncCredentialVault _syncVault;
+  final MangaSyncKeyVault _syncKeyVault;
+  final MangaBackupService _backupService;
+  final Future<void> Function(MangaWidgetSnapshot)? _onWidgetChanged;
+  final http.Client? _syncClient;
+  final _syncLock = Lock();
+  Completer<void>? _syncStop;
+  String? _conflictEtag;
+  @override
+  Future<MangaSyncOutcome> _runAutomaticWebDav(bool Function() active) async {
+    // 维护不占用用户手动同步的时间预算，也不在变更配置期间排入旧任务。
+    if (_syncLock.locked) return const MangaSyncOutcome(status: MangaSyncStatus.idle);
+    return _syncWebDav(automatic: true, active: active);
+  }
+
+  @override
+  void _cancelWebDav() {
+    final stop = _syncStop;
+    if (stop != null && !stop.isCompleted) stop.complete();
+  }
+
+  @override
+  Future<MangaWebDavSummary> webDavSummary() => _webDavSummary();
+
+  @override
+  Future<void> saveWebDavConfig(MangaWebDavConfig config) => _saveWebDavConfig(config);
+
+  @override
+  Future<void> removeWebDavConfig() => _removeWebDavConfig();
+
+  @override
+  Future<void> testWebDavConnection(MangaWebDavConfig config) => _testWebDavConnection(config);
+
+  @override
+  Future<MangaSyncKeyBackup> generateSyncKey() => _generateSyncKey();
+
+  @override
+  Future<void> importSyncKey(String recoveryCode) => _importSyncKey(recoveryCode);
+
+  @override
+  Future<MangaSyncOutcome> syncWebDav({
+    bool pushOnly = false,
+    bool pullOnly = false,
+    MangaSyncResolution? resolution,
+  }) => _syncWebDav(pushOnly: pushOnly, pullOnly: pullOnly, resolution: resolution);
 
   @override
   final MangaTrackerVault _trackerVault;
@@ -545,9 +627,11 @@ final class _RemoteWorkspace extends _ExtensionService
     if (!_background) {
       if (_http.network case final Listenable changes) changes.removeListener(_networkChanged);
     }
+    _cancelWebDav();
     cancelMaintenance();
     try {
       await Future.wait([
+        _syncLock.synchronized(() async {}),
         _stopDistribution(),
         _stopTrackers(),
         if (_maintenanceDone != null) _maintenanceDone!.future,

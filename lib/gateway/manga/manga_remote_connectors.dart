@@ -130,7 +130,13 @@ abstract class _JsonConnector implements MangaRemoteConnector {
     return action(const {});
   }
 
-  Future<Object?> loadJson(Uri url, MangaPurpose purpose, Future<void>? cancel, {_Json? post}) async {
+  Future<Object?> loadJson(
+    Uri url,
+    MangaPurpose purpose,
+    Future<void>? cancel, {
+    _Json? post,
+    bool followRedirects = true,
+  }) async {
     final response = await authorized(
       purpose,
       cancel,
@@ -138,6 +144,7 @@ abstract class _JsonConnector implements MangaRemoteConnector {
         config,
         url,
         sameOriginOnly: true,
+        followRedirects: followRedirects,
         purpose: purpose,
         cancel: cancel,
         headers: {'accept': 'application/json', if (post != null) 'content-type': 'application/json', ...headers},
@@ -249,7 +256,13 @@ final class _Suwayomi extends _JsonConnector {
 
   Future<_Json> _graphql(String query, _Json variables, MangaPurpose purpose, Future<void>? cancel) async {
     final response = _object(
-      await loadJson(uri('api/graphql'), purpose, cancel, post: {'query': query, 'variables': variables}),
+      await loadJson(
+        uri('api/graphql'),
+        purpose,
+        cancel,
+        post: {'query': query, 'variables': variables},
+        followRedirects: !query.startsWith('mutation '),
+      ),
     );
     // GraphQL 可在 HTTP 200 下给出部分数据，不能把它当完整章节清单。
     if (response['errors'] != null && _array(response['errors']).isNotEmpty) {
@@ -569,5 +582,73 @@ final class _Kavita extends _JsonConnector {
       _pageCount(chapter['pages']),
       (i) => MangaRemotePageItem(uri: uri('api/Reader/image', {...params, 'page': '$i'})),
     );
+  }
+}
+
+/// 只给已建立的连接器提供进度操作。Kavita 的换票、并发与撤销语义和读图相同。
+extension MangaRemoteProgress on MangaRemoteConnector {
+  Future<void> writeProgress({
+    required String mangaKey,
+    required String chapterKey,
+    required int pageIndex,
+    required bool read,
+    required MangaPurpose purpose,
+    required Future<void> cancel,
+  }) async {
+    if (pageIndex < 0 || pageIndex >= 0x7fffffff) throw _invalid;
+    final connector = this;
+    if (connector is! _JsonConnector) throw _invalid;
+    late final String path;
+    late final _Json body;
+    switch (connector) {
+      case _Komga():
+        path = 'api/v1/books/${connector._key(chapterKey)}/read-progress';
+        body = {'page': pageIndex + 1, 'completed': read};
+      case _Kavita():
+        path = 'api/Reader/progress';
+        body = {'seriesId': _integer(mangaKey), 'chapterId': _integer(chapterKey), 'pageNum': pageIndex};
+      case _Suwayomi():
+        var id = _integer(chapterKey);
+        if (connector.config.useRest) {
+          // 旧版 REST 目录的 index 不能直接作为 GraphQL 的章节主键。
+          final url = connector.uri('api/v1/manga/${_integer(mangaKey)}/chapter/$id');
+          final chapter = _object(await connector.loadJson(url, purpose, cancel));
+          id = _integer(chapter['id']);
+        }
+        final data = await connector._graphql(
+          r'''mutation UpdateChapter($id: Int!, $read: Boolean!, $page: Int!) {
+            updateChapter(input: {id: $id, patch: {isRead: $read, lastPageRead: $page}}) { chapter { id } }
+          }''',
+          {'id': id, 'read': read, 'page': pageIndex},
+          purpose,
+          cancel,
+        );
+        final result = _object(data['updateChapter']);
+        if (_integer(_object(result['chapter'])['id']) != id) throw _invalid;
+        return;
+      default:
+        throw _invalid;
+    }
+    final response = await connector.authorized(
+      purpose,
+      cancel,
+      (headers) => connector.http.send(
+        connector.config,
+        connector.uri(path),
+        method: connector is _Komga ? 'PATCH' : 'POST',
+        purpose: purpose,
+        cancel: cancel,
+        sameOriginOnly: true,
+        followRedirects: false,
+        headers: {'content-type': 'application/json', ...headers},
+        body: jsonEncode(body),
+      ),
+    );
+    if (response.bytes.isNotEmpty) {
+      final result = await _decode(response.bytes);
+      if (result == false || result is _Json && (result['error'] != null || result['success'] == false)) {
+        throw _invalid;
+      }
+    }
   }
 }
