@@ -1,0 +1,632 @@
+part of 'package:superxd/local/manga_database.dart';
+
+// 仅合并当前获准使用的实例。具体书、章仍须另有本机同步生成的 remote_binding。
+const _boundSources = '''(
+  SELECT source_id,instance_id FROM remote_source
+  UNION ALL SELECT source_id,instance_id FROM manga_plugin_source WHERE enabled=1 AND revoked=0
+)''';
+
+const _extensionSchema = [
+  '''CREATE TABLE IF NOT EXISTS manga_search_overflow(
+    ref TEXT NOT NULL, part INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY(ref,part)
+  )''',
+  'CREATE INDEX IF NOT EXISTS manga_detected_cover ON manga(cover_path) WHERE cover_path IS NOT NULL',
+  'CREATE INDEX IF NOT EXISTS manga_custom_cover ON manga(custom_cover_path) WHERE custom_cover_path IS NOT NULL',
+  '''CREATE TABLE IF NOT EXISTS manga_plugin_repo(
+    id TEXT PRIMARY KEY NOT NULL, url TEXT NOT NULL UNIQUE, version INTEGER NOT NULL, expires_at TEXT
+  )''',
+  '''CREATE TABLE IF NOT EXISTS manga_plugin_source(
+    instance_id TEXT PRIMARY KEY NOT NULL, source_id TEXT UNIQUE NOT NULL CHECK(source_id<>'0'),
+    plugin_id TEXT NOT NULL, repo_id TEXT NOT NULL, enabled INTEGER NOT NULL, revoked INTEGER NOT NULL,
+    sha256 TEXT NOT NULL, previous_sha256 TEXT, pending_sha256 TEXT
+  )''',
+  'CREATE INDEX IF NOT EXISTS plugin_lookup ON manga_plugin_source(plugin_id)',
+  '''CREATE TABLE IF NOT EXISTS manga_plugin_pref(
+    instance_id TEXT PRIMARY KEY NOT NULL, prefs TEXT NOT NULL
+  )''',
+  '''CREATE TABLE IF NOT EXISTS manga_update_pref(
+    id INTEGER PRIMARY KEY CHECK(id=1), max_content_rating INTEGER NOT NULL DEFAULT 1,
+    smart_update INTEGER NOT NULL DEFAULT 1, skip_completed INTEGER NOT NULL DEFAULT 1,
+    skip_unread INTEGER NOT NULL DEFAULT 0, excluded_categories TEXT NOT NULL DEFAULT '[]'
+  )''',
+  '''CREATE TABLE IF NOT EXISTS manga_migration_log(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, original_id INTEGER NOT NULL, target_id INTEGER NOT NULL,
+    snapshot TEXT NOT NULL, previous_cover TEXT
+  )''',
+  '''CREATE TABLE IF NOT EXISTS manga_migration_chapter(
+    migration_id INTEGER NOT NULL, chapter_id INTEGER NOT NULL,
+    old_read INTEGER NOT NULL, old_bookmark INTEGER NOT NULL, old_page INTEGER NOT NULL,
+    new_read INTEGER NOT NULL, new_bookmark INTEGER NOT NULL, new_page INTEGER NOT NULL,
+    page_index INTEGER, x REAL, y REAL, half TEXT, revision TEXT, sequence INTEGER,
+    PRIMARY KEY(migration_id,chapter_id)
+  )''',
+  'CREATE INDEX IF NOT EXISTS manga_chapter_cursor ON chapter(manga_id,id)',
+  'CREATE INDEX IF NOT EXISTS manga_upcoming ON manga(favorite,next_update,id)',
+];
+
+Future<void> _upgradeMangaIndexes(DatabaseExecutor db) async {
+  // 摘要和原始文本不变。按主键读取，旧库有较长的笔记，单批限制书目数。
+  for (final source in [false, true]) {
+    final table = source ? 'source' : 'manga';
+    var cursor = 0;
+    while (true) {
+      final rows = await db.rawQuery('SELECT rowid AS cursor_id,* FROM $table WHERE rowid>? ORDER BY rowid LIMIT 16', [
+        cursor,
+      ]);
+      if (rows.isEmpty) break;
+      final batch = db.batch();
+      for (final row in rows) {
+        cursor = row['cursor_id'] as int;
+        final update = source
+            ? {
+                'search_name': mangaSearchIndexText([row['name'] as String]),
+              }
+            : {
+                'search_title': mangaSearchTitle(row['title'] as String, mangaRowStrings(row['alt_titles'])),
+                'search_author': mangaSearchIndexText([row['author'] as String? ?? '']),
+                'search_artist': mangaSearchIndexText([row['artist'] as String? ?? '']),
+                'search_genre': mangaSearchIndexText(mangaRowStrings(row['genre'])),
+                'search_notes': mangaSearchIndexText([row['notes'] as String]),
+              };
+        try {
+          checkMangaRow({...row, ...update}, book: !source);
+        } on FormatException {
+          if (source) rethrow;
+          // v3 的合法长文加入紧凑串与拼音后可能越过单行上限。仅升级时分片，不截断旧书或原文。
+          // 归一化结果不可能以换行开头。内容寻址使迁源与撤销可复用同一份不可变索引。
+          for (final entry in update.entries.toList()) {
+            if (entry.value.length < 256) continue;
+            final bytes = utf8.encode(entry.value);
+            final ref = '\n${sha256.convert(bytes)}';
+            for (var i = 0; i < bytes.length; i += mangaRowByteLimit ~/ 2) {
+              batch.insert('manga_search_overflow', {
+                'ref': ref,
+                'part': i,
+                'value': bytes.sublist(i, min(i + mangaRowByteLimit ~/ 2, bytes.length)),
+              }, conflictAlgorithm: ConflictAlgorithm.ignore);
+            }
+            update[entry.key] = ref;
+          }
+          checkMangaRow({...row, ...update}, book: true);
+        }
+        batch.update(table, update, where: 'rowid=?', whereArgs: [cursor]);
+      }
+      await batch.commit(noResult: true);
+      if (rows.length < 16) break;
+    }
+  }
+}
+
+typedef MangaSavedPluginSource = ({
+  String pluginId,
+  String instanceId,
+  String repoId,
+  bool enabled,
+  bool revoked,
+  String sha256,
+  String? previousSha256,
+  String? pendingSha256,
+});
+
+typedef MangaUpdateCandidate = ({
+  int id,
+  String instanceId,
+  MangaStatus status,
+  UpdateStrategy strategy,
+  int nextUpdate,
+  int unread,
+  Set<int> categories,
+});
+
+MangaStatus _status(Object? code) =>
+    code is int && code >= 0 && code < MangaStatus.values.length ? MangaStatus.values[code] : MangaStatus.unknown;
+UpdateStrategy _strategy(Object? code) =>
+    code == UpdateStrategy.onlyFetchOnce.index ? UpdateStrategy.onlyFetchOnce : UpdateStrategy.alwaysUpdate;
+
+/// 最近上传间隔的中位数。过期后保留到期状态，不因每次刷新而向后平移。
+int computeSmartNextUpdate(
+  List<int> chapterUploadDatesMs, {
+  required MangaStatus status,
+  required UpdateStrategy strategy,
+  required DateTime now,
+}) {
+  if (strategy == UpdateStrategy.onlyFetchOnce ||
+      const {MangaStatus.completed, MangaStatus.cancelled, MangaStatus.dropped}.contains(status)) {
+    return 0;
+  }
+  final dates = chapterUploadDatesMs.where((ms) => ms > 0 && ms <= now.millisecondsSinceEpoch).toSet().toList()
+    ..sort((a, b) => b.compareTo(a));
+  if (dates.length < 2) return 0;
+  final gaps = [for (var i = 1; i < min(dates.length, 12); i++) dates[i - 1] - dates[i]]..sort();
+  final median = (gaps[(gaps.length - 1) ~/ 2] + gaps[gaps.length ~/ 2]) ~/ 2;
+  const day = Duration.millisecondsPerDay;
+  return dates.first + median.clamp(day, 90 * day);
+}
+
+extension MangaExtensionDatabase on MangaDatabase {
+  Future<List<MangaExtensionRepoSummary>> pluginRepos() async => [
+    for (final row in await raw.query('manga_plugin_repo', orderBy: 'rowid'))
+      MangaExtensionRepoSummary(
+        id: row['id'] as String,
+        url: Uri.parse(row['url'] as String),
+        version: row['version'] as int,
+        expiresAt: row['expires_at'] == null ? null : DateTime.parse(row['expires_at'] as String).toUtc(),
+      ),
+  ];
+
+  Future<void> savePluginRepo(MangaExtensionRepoSummary repo) => raw.transaction((tx) async {
+    final rows = await tx.query('manga_plugin_repo', columns: ['id', 'url', 'version']);
+    final old = rows.where((r) => r['id'] == repo.id).firstOrNull;
+    if (repo.url.scheme != 'https' ||
+        repo.url.host.isEmpty ||
+        repo.url.userInfo.isNotEmpty ||
+        repo.url.hasFragment ||
+        repo.url.toString().length > 4096 ||
+        repo.version < 0) {
+      throw const FormatException('扩展仓库信息无效');
+    }
+    if (old == null && rows.length >= mangaRepositoryLimit) throw StateError('扩展仓库数量已满');
+    if (old != null && (old['url'] != repo.url.toString() || (old['version'] as int) > repo.version)) {
+      throw StateError('扩展仓库地址或版本冲突');
+    }
+    await tx.execute(
+      '''
+      INSERT INTO manga_plugin_repo(id,url,version,expires_at) VALUES(?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET version=excluded.version,expires_at=excluded.expires_at''',
+      [repo.id, repo.url.toString(), repo.version, repo.expiresAt?.toUtc().toIso8601String()],
+    );
+  });
+
+  Future<void> removePluginRepo(String id) async {
+    await raw.delete(
+      'manga_plugin_repo',
+      where: 'id=? AND NOT EXISTS (SELECT 1 FROM manga_plugin_source WHERE repo_id=?)',
+      whereArgs: [id, id],
+    );
+  }
+
+  Future<List<MangaSavedPluginSource>> pluginSources() async => [
+    for (final row in await raw.query('manga_plugin_source', orderBy: 'plugin_id,instance_id'))
+      (
+        pluginId: row['plugin_id'] as String,
+        repoId: row['repo_id'] as String,
+        instanceId: row['instance_id'] as String,
+        enabled: row['enabled'] == 1,
+        revoked: row['revoked'] == 1,
+        sha256: row['sha256'] as String,
+        previousSha256: row['previous_sha256'] as String?,
+        pendingSha256: row['pending_sha256'] as String?,
+      ),
+  ];
+
+  Future<void> savePluginSources(
+    MangaPluginManifest manifest, {
+    required String repoId,
+    required bool enabled,
+    required bool revoked,
+    String sha256 = '',
+    String? previousSha256,
+    String? pendingSha256,
+  }) => raw.transaction((tx) async {
+    final id = manifest.id;
+    final previous = await tx.query('manga_plugin_source', where: 'plugin_id=?', whereArgs: [id]);
+    if (previous.any((r) => r['repo_id'] != repoId)) throw StateError('图源已关联其他仓库');
+    final ids = [for (final source in manifest.sources) source.sourceId.decimal];
+    if ((await tx.query(
+      'remote_source',
+      where: 'source_id IN (${mangaSlots(ids.length)}) OR instance_id IN (${mangaSlots(ids.length)})',
+      whereArgs: [...ids, ...manifest.sources.map((s) => s.instanceId)],
+      limit: 1,
+    )).isNotEmpty) {
+      throw StateError('图源标识冲突');
+    }
+    await _detachSources(tx, id, keep: ids);
+    final batch = tx.batch();
+    for (final source in manifest.sources) {
+      checkMangaName(source.name);
+      final key = source.sourceId.decimal;
+      batch.insert('manga_plugin_source', {
+        'plugin_id': id,
+        'instance_id': source.instanceId,
+        'source_id': key,
+        'repo_id': repoId,
+        'enabled': enabled && !revoked ? 1 : 0,
+        'revoked': revoked ? 1 : 0,
+        'sha256': sha256,
+        'previous_sha256': previousSha256,
+        'pending_sha256': pendingSha256,
+      });
+      batch.execute(
+        '''
+        INSERT INTO source(id,name,search_name,language) VALUES(?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name,search_name=excluded.search_name,language=excluded.language''',
+        [
+          key,
+          source.name,
+          mangaSearchIndexText([source.name]),
+          source.language,
+        ],
+      );
+    }
+    await batch.commit(noResult: true);
+  });
+
+  Future<void> _detachSources(Transaction tx, String pluginId, {List<String> keep = const []}) async {
+    final where = 'plugin_id=?${keep.isEmpty ? '' : ' AND source_id NOT IN (${mangaSlots(keep.length)})'}';
+    final args = [pluginId, ...keep];
+    await tx.delete(
+      'manga_plugin_pref',
+      where: 'instance_id IN (SELECT instance_id FROM manga_plugin_source WHERE $where)',
+      whereArgs: args,
+    );
+    await tx.execute('''
+      DELETE FROM source WHERE id IN (SELECT source_id FROM manga_plugin_source WHERE $where)
+      AND NOT EXISTS (SELECT 1 FROM manga WHERE source_id=source.id)''', args);
+    await tx.execute(
+      '''
+      UPDATE source SET name=?,search_name=?,language='' WHERE id IN
+      (SELECT source_id FROM manga_plugin_source WHERE $where)''',
+      [
+        '已移除图源',
+        mangaSearchIndexText(['已移除图源']),
+        ...args,
+      ],
+    );
+    await tx.delete('manga_plugin_source', where: 'plugin_id=?', whereArgs: [pluginId]);
+  }
+
+  Future<void> quarantinePlugin(String pluginId) async {
+    await raw.update(
+      'manga_plugin_source',
+      {'enabled': 0, 'revoked': 1, 'previous_sha256': null, 'pending_sha256': null},
+      where: 'plugin_id=?',
+      whereArgs: [pluginId],
+    );
+  }
+
+  Future<void> removePluginSources(String pluginId) => raw.transaction((tx) => _detachSources(tx, pluginId));
+
+  Future<Map<String, String>> pluginPreferences(String instanceId) async {
+    final rows = await raw.query('manga_plugin_pref', where: 'instance_id=?', whereArgs: [instanceId]);
+    if (rows.isEmpty) return {};
+    try {
+      return Map<String, String>.from(jsonDecode(rows.single['prefs'] as String) as Map<String, Object?>);
+    } catch (_) {
+      throw const MangaRemoteException('漫画图源偏好损坏', code: MangaErrorCode.corrupt);
+    }
+  }
+
+  Future<void> savePluginPreferences(String instanceId, Map<String, String> values) async {
+    final row = {'instance_id': instanceId, 'prefs': jsonEncode(values)};
+    checkMangaRow(row);
+    await raw.insert('manga_plugin_pref', row, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<int> syncPluginManga(
+    String instanceId,
+    MangaRemoteMangaItem manga,
+    List<MangaRemoteChapterItem> chapters, {
+    bool favorite = true,
+    List<int> uploadDates = const [],
+    MangaStatus? status,
+    UpdateStrategy? strategy,
+  }) => _syncBoundManga(
+    instanceId,
+    manga,
+    chapters,
+    plugin: true,
+    favorite: favorite,
+    uploadDates: uploadDates,
+    status: status,
+    strategy: strategy,
+  );
+
+  Future<MangaUpdatePreferences> updatePreferences() async {
+    final rows = await raw.query('manga_update_pref', where: 'id=1');
+    if (rows.isEmpty) return const MangaUpdatePreferences();
+    final row = rows.single;
+    return MangaUpdatePreferences(
+      maxContentRating: ContentRating.values[row['max_content_rating'] as int],
+      smartUpdate: row['smart_update'] == 1,
+      skipCompleted: row['skip_completed'] == 1,
+      skipUnread: row['skip_unread'] == 1,
+      excludedCategoryIds: (jsonDecode(row['excluded_categories'] as String) as List<Object?>).cast<int>().toSet(),
+    );
+  }
+
+  Future<void> saveUpdatePreferences(MangaUpdatePreferences value) async {
+    final row = {
+      'id': 1,
+      'max_content_rating': value.maxContentRating.index,
+      'smart_update': value.smartUpdate ? 1 : 0,
+      'skip_completed': value.skipCompleted ? 1 : 0,
+      'skip_unread': value.skipUnread ? 1 : 0,
+      'excluded_categories': jsonEncode(value.excludedCategoryIds.toList()..sort()),
+    };
+    checkMangaRow(row);
+    await raw.insert('manga_update_pref', row, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<List<MangaUpdateCandidate>> updateCandidates({int afterId = 0, int limit = 100}) async {
+    RangeError.checkValueInInterval(limit, 1, 500);
+    final rows = await raw.rawQuery(
+      '''
+      SELECT m.id,r.instance_id,m.status,m.update_strategy,m.next_update,s.unread_count,s.categories_csv
+      FROM manga m NOT INDEXED
+      JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=0
+      JOIN $_boundSources r ON r.source_id=m.source_id
+      JOIN manga_library_summary s ON s.manga_id=m.id
+      WHERE m.id>? AND m.favorite=1 ORDER BY m.id LIMIT ?''',
+      [afterId, limit],
+    );
+    return [
+      for (final row in rows)
+        (
+          id: row['id'] as int,
+          instanceId: row['instance_id'] as String,
+          nextUpdate: row['next_update'] as int,
+          status: _status(row['status']),
+          strategy: _strategy(row['update_strategy']),
+          unread: row['unread_count'] as int,
+          categories: (row['categories_csv'] as String).split(',').map(int.parse).toSet(),
+        ),
+    ];
+  }
+
+  Future<List<MangaUpcomingEntry>> upcomingBooks(DateTime now, {int days = 30}) async {
+    RangeError.checkValueInInterval(days, 1, 365);
+    final today = campusInstant(now);
+    final start = DateTime.utc(today.year, today.month, today.day);
+    final end = campusMoment(formatCampusDate(start.add(Duration(days: days))), 0);
+    final rows = await raw.rawQuery(
+      '''
+      SELECT id,title,next_update FROM manga WHERE favorite=1 AND status=? AND update_strategy=?
+      AND next_update>=? AND next_update<? ORDER BY next_update,id LIMIT 1000''',
+      [
+        MangaStatus.ongoing.index,
+        UpdateStrategy.alwaysUpdate.index,
+        campusMoment(formatCampusDate(start), 0).millisecondsSinceEpoch,
+        end.millisecondsSinceEpoch,
+      ],
+    );
+    return [for (final row in rows) _upcoming(row['id'] as int, row['title'] as String, row['next_update'] as int)];
+  }
+
+  MangaUpcomingEntry _upcoming(int id, String title, int time) {
+    final instant = DateTime.fromMillisecondsSinceEpoch(time, isUtc: true);
+    final local = campusInstant(instant);
+    return MangaUpcomingEntry(
+      mangaId: id,
+      title: title,
+      nextUpdate: instant,
+      day: DateTime.utc(local.year, local.month, local.day),
+    );
+  }
+
+  /// 迁源只取章号、名称、身份和阅读状态，跳过页清单及不参与匹配的备忘等大字段。
+  Future<List<MangaChapterRecord>> migrationChapters(int mangaId, int afterId) async {
+    final rows = await raw.rawQuery('''
+      SELECT id,remote_url,name,chapter_number,is_read,bookmark,last_page_read
+      FROM chapter WHERE manga_id=? AND id>? AND $_visible ORDER BY id LIMIT 500''', [mangaId, afterId]);
+    return [
+      for (final row in rows)
+        MangaChapterRecord(
+          id: row['id'] as int,
+          mangaId: mangaId,
+          data: BackupChapter(
+            url: row['remote_url'] as String,
+            name: row['name'] as String,
+            chapterNumber: (row['chapter_number'] as num).toDouble(),
+            read: row['is_read'] == 1,
+            bookmark: row['bookmark'] == 1,
+            lastPageRead: row['last_page_read'] as int,
+          ),
+        ),
+    ];
+  }
+
+  /// 只快照此次实际改动的值。源书除收藏状态外原样保留；目标已有进度和同站追踪优先。
+  Future<MangaMigrationResult> executeMigrationTransaction(
+    MangaMigrationDiff diff,
+    MangaMigrationOptions options,
+  ) async {
+    final release = <String>[];
+    final result = await raw.transaction((tx) async {
+      final from = diff.originalId;
+      final to = diff.targetId;
+      final books = await tx.query('manga', where: 'id IN (?,?)', whereArgs: [from, to]);
+      if (books.length != 2) throw StateError('迁源书目无效');
+      final original = books.singleWhere((r) => r['id'] == from);
+      final target = books.singleWhere((r) => r['id'] == to);
+      final now = DateTime.now().toUtc().millisecondsSinceEpoch;
+      final undo = <String, Object?>{};
+
+      Future<void> change(String key, Map<String, Object?> row, Map<String, Object?> update) async {
+        if (update.isEmpty) return;
+        checkMangaRow({...row, ...update}, book: true);
+        undo[key] = {for (final field in update.keys) field: row[field]};
+        undo['${key}Digest'] = _digest(update);
+        await tx.update('manga', update, where: 'id=?', whereArgs: [row['id']]);
+      }
+
+      if (!options.keepOriginal && original['favorite'] == 1) {
+        await change('original', original, {'favorite': 0, 'favorite_at': null, 'favorite_modified_at': now ~/ 1000});
+      }
+      await change('target', target, {
+        if (target['favorite'] != 1) ...{'favorite': 1, 'favorite_at': now, 'favorite_modified_at': now ~/ 1000},
+        if (options.notes && original['notes'] != '') ...{
+          'notes': original['notes'],
+          'search_notes': original['search_notes'],
+        },
+        if (options.cover && original['custom_cover_path'] != null) 'custom_cover_path': original['custom_cover_path'],
+      });
+
+      // 分类取并集，同一个追踪器已有记录时不覆盖。撤销只撤新建的关联。
+      for (final (table, field) in [
+        if (options.categories) ('manga_category', 'category_id'),
+        if (options.trackers) ('manga_track', 'tracker_id'),
+      ]) {
+        final added = await tx.rawQuery(
+          '''
+        SELECT * FROM $table a WHERE a.manga_id=? AND NOT EXISTS
+        (SELECT 1 FROM $table b WHERE b.manga_id=? AND b.$field=a.$field)''',
+          [from, to],
+        );
+        undo[table] = [for (final row in added) row[field]];
+        for (final group in mangaChunks(added)) {
+          final batch = tx.batch();
+          for (final row in group) {
+            batch.insert(table, {...row, 'manga_id': to});
+          }
+          await batch.commit(noResult: true);
+        }
+      }
+      final snapshot = jsonEncode(undo);
+      checkMangaRow({'snapshot': snapshot}, book: true);
+      final id = await tx.insert('manga_migration_log', {
+        'original_id': from,
+        'target_id': to,
+        'snapshot': snapshot,
+        if (options.cover && original['custom_cover_path'] != null) 'previous_cover': target['custom_cover_path'],
+      });
+      if (options.progress) {
+        for (final matches in mangaChunks(diff.matches)) {
+          // 按预览确认的配对一次快照整批，联接复核书章归属，空缺时回滚整个事务。
+          final values = List.filled(matches.length, '(?,?)').join(',');
+          await tx.execute(
+            '''
+            WITH pairs(src,dst) AS (VALUES $values)
+            INSERT INTO manga_migration_chapter
+            SELECT ?,d.id,d.is_read,d.bookmark,d.last_page_read,
+              MAX(s.is_read,d.is_read),MAX(s.bookmark,d.bookmark),MAX(s.last_page_read,d.last_page_read),
+              a.page_index,a.x,a.y,a.half,a.revision,a.sequence
+            FROM pairs JOIN chapter s ON s.id=src AND s.manga_id=?
+            JOIN chapter d ON d.id=dst AND d.manga_id=?
+            LEFT JOIN chapter_anchor a ON a.chapter_id=d.id AND s.last_page_read>d.last_page_read''',
+            [
+              for (final match in matches) ...[match.originalChapterId, match.targetChapterId],
+              id,
+              from,
+              to,
+            ],
+          );
+        }
+        final count = await tx.rawQuery('SELECT COUNT(*) FROM manga_migration_chapter WHERE migration_id=?', [id]);
+        if (count.single.values.single != diff.matches.length) throw StateError('迁源章节已变化');
+        await tx.execute(
+          '''
+          DELETE FROM chapter_anchor WHERE chapter_id IN
+          (SELECT chapter_id FROM manga_migration_chapter WHERE migration_id=? AND page_index IS NOT NULL)''',
+          [id],
+        );
+        await tx.execute(
+          '''DELETE FROM manga_migration_chapter WHERE migration_id=?
+          AND old_read=new_read AND old_bookmark=new_bookmark AND old_page=new_page''',
+          [id],
+        );
+        await _applyChapterState(tx, id, 'new_read,new_bookmark,new_page');
+      }
+      await MangaDatabase.recompute(tx, to);
+      const expired = 'SELECT id FROM manga_migration_log ORDER BY id DESC LIMIT -1 OFFSET 10';
+      final covers = await tx.rawQuery('SELECT previous_cover FROM manga_migration_log WHERE id IN ($expired)');
+      release.addAll(covers.map((r) => r['previous_cover']).whereType<String>());
+      await tx.execute('DELETE FROM manga_migration_log WHERE id IN ($expired)');
+      await tx.execute(
+        'DELETE FROM manga_migration_chapter WHERE migration_id<(SELECT MIN(id) FROM manga_migration_log)',
+      );
+      return MangaMigrationResult(migrationId: id, originalId: from, targetId: to);
+    });
+
+    for (final cover in release) {
+      await discardUnreferencedCover(cover);
+    }
+    return result;
+  }
+
+  Future<void> _applyChapterState(Transaction tx, int id, String columns) => tx.execute(
+    '''
+    UPDATE chapter SET (is_read,bookmark,last_page_read)=(
+      SELECT $columns FROM manga_migration_chapter WHERE migration_id=? AND chapter_id=chapter.id
+    ) WHERE id IN (SELECT chapter_id FROM manga_migration_chapter WHERE migration_id=?)''',
+    [id, id],
+  );
+
+  String _digest(Map<String, Object?> values) => sha256.convert(utf8.encode(jsonEncode(values))).toString();
+
+  Future<void> rollbackMigrationTransaction(int migrationId) async {
+    String? release;
+    await raw.transaction((tx) async {
+      final rows = await tx.query('manga_migration_log', where: 'id=?', whereArgs: [migrationId]);
+      if (rows.isEmpty) throw StateError('迁源记录不存在或已撤销');
+      final log = rows.single;
+      final from = log['original_id'] as int;
+      final to = log['target_id'] as int;
+      final newer = await tx.query(
+        'manga_migration_log',
+        where: 'id>? AND (original_id IN (?,?) OR target_id IN (?,?))',
+        whereArgs: [migrationId, from, to, from, to],
+        limit: 1,
+      );
+      if (newer.isNotEmpty) throw StateError('请先撤销后续迁源');
+      final undo = jsonDecode(log['snapshot'] as String) as Map<String, Object?>;
+      for (final (key, id) in [('original', from), ('target', to)]) {
+        final fields = undo[key] as Map<String, Object?>?;
+        if (fields == null) continue;
+        final book = (await tx.query('manga', where: 'id=?', whereArgs: [id])).single;
+        if (_digest({for (final field in fields.keys) field: book[field]}) != undo['${key}Digest']) {
+          throw StateError('迁源后书目信息已更改，请保留当前记录');
+        }
+        if (fields.containsKey('custom_cover_path')) release = book['custom_cover_path'] as String?;
+        checkMangaRow({...book, ...fields}, book: true);
+        await tx.update('manga', fields, where: 'id=?', whereArgs: [id]);
+      }
+      for (final (table, field) in [('manga_category', 'category_id'), ('manga_track', 'tracker_id')]) {
+        if (undo[table] case final List<Object?> added) {
+          for (final ids in mangaChunks(added)) {
+            await tx.delete(
+              table,
+              where: 'manga_id=? AND $field IN (${mangaSlots(ids.length)})',
+              whereArgs: [to, ...ids],
+            );
+          }
+        }
+      }
+
+      // 迁源之后另行阅读或更改书签的字段不回拨。
+      await tx.execute(
+        '''
+        INSERT OR IGNORE INTO chapter_anchor(chapter_id,page_index,x,y,half,revision,sequence)
+        SELECT chapter_id,page_index,x,y,half,revision,sequence FROM manga_migration_chapter
+        JOIN chapter c ON c.id=chapter_id WHERE migration_id=? AND page_index IS NOT NULL
+        AND c.last_page_read=new_page''',
+        [migrationId],
+      );
+      await _applyChapterState(tx, migrationId, '''
+        CASE WHEN is_read=new_read THEN old_read ELSE is_read END,
+        CASE WHEN bookmark=new_bookmark THEN old_bookmark ELSE bookmark END,
+        CASE WHEN last_page_read=new_page THEN old_page ELSE last_page_read END''');
+      await MangaDatabase.recompute(tx, to);
+      await tx.delete('manga_migration_chapter', where: 'migration_id=?', whereArgs: [migrationId]);
+      await tx.delete('manga_migration_log', where: 'id=?', whereArgs: [migrationId]);
+    });
+
+    if (release != null) await discardUnreferencedCover(release!);
+  }
+
+  /// 迁源后多书可指向同一份自定义封面，另有撤销记录临时保留旧图。
+  Future<void> discardUnreferencedCover(String relativePath) async {
+    try {
+      final path = await mangaCoverPath(baseDirectory, {'cover_path': relativePath});
+      if (path == null) return;
+      final rows = await raw.rawQuery(
+        '''
+        SELECT 1 FROM manga WHERE custom_cover_path=? OR cover_path=?
+        UNION ALL SELECT 1 FROM manga_migration_log WHERE previous_cover=? LIMIT 1''',
+        [relativePath, relativePath, relativePath],
+      );
+      if (rows.isEmpty) await File(path).delete();
+    } catch (error, stack) {
+      campusLog('[MangaCover] action=discard errorType=${error.runtimeType}\n$stack');
+    }
+  }
+}

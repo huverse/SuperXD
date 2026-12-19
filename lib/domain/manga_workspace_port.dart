@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -42,7 +43,56 @@ abstract interface class MangaRemoteWorkspacePort {
   Future<Set<int>> offlineChapterIds(int mangaId);
 }
 
-abstract interface class MangaWorkspacePort implements MangaRemoteWorkspacePort {
+abstract interface class MangaExtensionWorkspacePort {
+  Future<List<MangaInstalledPluginSummary>> installedPlugins();
+  Future<List<MangaExtensionRepoSummary>> extensionRepos();
+  Future<void> addExtensionRepo(Uri url, {required bool consent});
+  Future<void> refreshExtensionRepo(String repoId);
+  Future<void> installPlugin(String repoId, String pluginId, {MangaPluginVersion? expectedVersion});
+  Future<void> setPluginEnabled(String pluginId, bool enabled, {MangaPluginVersion? expectedVersion});
+  Future<void> approvePluginUpgrade(String pluginId, {MangaPluginVersion? expectedVersion});
+  Future<void> rollbackPlugin(String pluginId);
+  Future<void> uninstallPlugin(String pluginId);
+  Future<Map<String, String>> sourcePreferences(String instanceId);
+  Future<void> saveSourcePreferences(
+    String instanceId,
+    Map<String, String> values, {
+    MangaPluginVersion? expectedVersion,
+  });
+  Future<List<MangaSourceDescriptor>> allSources();
+  Future<MangaRemoteCatalogPage> browseSource(
+    String instanceId, {
+    String query = '',
+    String? cursor,
+    Map<String, String> filters = const {},
+    bool latest = false,
+    Future<void>? cancel,
+  });
+  Future<List<MangaAggregateSearchHit>> aggregateSearch(
+    String query, {
+    Set<String>? instanceIds,
+    Future<void>? cancel,
+    void Function(MangaAggregateSearchHit)? onResult,
+  });
+  Future<int> syncSourceManga(String instanceId, MangaRemoteMangaItem item, {bool favorite = true});
+  Future<List<MangaMigrationCandidate>> findMigrationCandidates(int mangaId, {String? instanceId});
+  Future<MangaMigrationDiff> previewMigration(int mangaId, MangaMigrationCandidate candidate);
+  Future<MangaMigrationResult> executeMigration(MangaMigrationDiff diff, MangaMigrationOptions options);
+  Future<void> rollbackMigration(int migrationId);
+  Future<MangaUpdatePreferences> updatePreferences();
+  Future<void> saveUpdatePreferences(MangaUpdatePreferences preferences);
+  Future<MangaLibraryUpdateResult> updateLibrary({
+    void Function(MangaLibraryUpdateProgress)? onProgress,
+    Future<void>? cancel,
+  });
+  Future<MangaLibraryUpdateResult> updateDueLibrary({
+    void Function(MangaLibraryUpdateProgress)? onProgress,
+    Future<void>? cancel,
+  });
+  Future<List<MangaUpcomingEntry>> upcomingCalendar({int days = 30});
+}
+
+abstract interface class MangaWorkspacePort implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort {
   Future<MangaReaderPreferences> readerPreferences();
   Future<void> saveReaderPreferences(MangaReaderPreferences preferences);
   Future<MangaBookReaderSettings> bookReaderSettings(int mangaId);

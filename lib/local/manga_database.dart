@@ -3,18 +3,26 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
+import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_text_normalize.dart';
 import 'package:superxd/local/manga_library_query.dart';
+import 'package:superxd/local/manga_plugin_store.dart';
 import 'package:superxd/local/manga_rows.dart';
 
+part 'package:superxd/local/manga_extension_database.dart';
 part 'package:superxd/local/manga_remote_database.dart';
 
 const _defaultCategoryName = '默认';
@@ -133,6 +141,7 @@ const _schema = [
   )''',
   ..._readerSchema,
   ..._remoteSchema,
+  ..._extensionSchema,
 ];
 
 // 每台设备一组全局设置，每书一组覆盖项，每章只保留最后一个原图锚点。
@@ -209,7 +218,7 @@ final class MangaDatabase {
     _database ??= await databaseFactory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 3,
+        version: 4,
         rollbackActiveTransactionOnOpen: true,
         onConfigure: (database) async {
           await database.execute('PRAGMA foreign_keys = ON');
@@ -221,10 +230,19 @@ final class MangaDatabase {
         onCreate: (database, version) async {
           if (mustExist) throw StateError('漫画库未初始化');
           await _install(database, _schema);
+          await database.update(
+            'source',
+            {'search_name': mangaSearchIndexText([_localSourceName])},
+            where: "id='0'",
+          );
         },
         onUpgrade: (database, from, to) async {
           if (from < 2) await _install(database, _readerSchema);
           if (from < 3) await _install(database, _remoteSchema);
+          if (from < 4) {
+            await _install(database, _extensionSchema);
+            await _upgradeMangaIndexes(database);
+          }
         },
       ),
     );
@@ -367,6 +385,7 @@ final class MangaDatabase {
     MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
     String query = '',
     bool favorite = true,
+    bool localOnly = false,
     int? categoryId,
     int offset = 0,
     int limit = 100,
@@ -378,6 +397,7 @@ final class MangaDatabase {
       preferences: preferences,
       query: query,
       favorite: favorite,
+      localOnly: localOnly,
       categoryId: categoryId,
       offset: offset,
       limit: limit,
@@ -399,7 +419,7 @@ final class MangaDatabase {
         END AS recent_chapter_id
       FROM manga m LEFT JOIN source s ON m.source_id=s.id
       LEFT JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=0
-      LEFT JOIN remote_source r ON r.source_id=m.source_id AND b.manga_id IS NOT NULL
+      LEFT JOIN $_boundSources r ON r.source_id=m.source_id AND b.manga_id IS NOT NULL
       LEFT JOIN manga_library_summary summary ON summary.manga_id=m.id WHERE m.id=?''',
       [mangaId],
     );
@@ -473,7 +493,7 @@ final class MangaDatabase {
              r.instance_id, o.chapter_id AS offline
       FROM chapter c JOIN manga m ON m.id=c.manga_id
       LEFT JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=c.id
-      LEFT JOIN remote_source r ON r.source_id=m.source_id AND b.manga_id IS NOT NULL
+      LEFT JOIN $_boundSources r ON r.source_id=m.source_id AND b.manga_id IS NOT NULL
       LEFT JOIN offline_chapter o ON o.chapter_id=c.id WHERE c.id=?''',
       [chapterId],
     );
@@ -675,7 +695,7 @@ final class MangaDatabase {
   ) async {
     final rows = await tx.query('manga', where: 'id=?', whereArgs: [mangaId]);
     if (rows.isEmpty) throw StateError('漫画不存在');
-    final update = {'notes': notes, 'search_notes': notes.toLowerCase()};
+    final update = {'notes': notes, 'search_notes': mangaSearchIndexText([notes])};
     checkMangaRow({...rows.single, ...update}, book: true);
     await tx.update('manga', update, where: 'id=?', whereArgs: [mangaId]);
   });
@@ -913,7 +933,7 @@ final class MangaDatabase {
     int limit = 100,
   }) async {
     _checkPage(offset, limit);
-    final search = query.trim().toLowerCase();
+    final search = normalizeMangaSearchText(query);
     final rows = await raw.rawQuery(
       '''
       SELECT h.chapter_id, c.manga_id, m.title, c.name, h.read_at, h.read_duration,
@@ -923,7 +943,7 @@ final class MangaDatabase {
       JOIN manga m ON s.manga_id=m.id
       JOIN history h ON h.chapter_id=s.recent_chapter_id
       WHERE s.recent_read_at>0
-      ${search.isEmpty ? '' : 'AND (instr(m.search_title,?)>0 OR instr(lower(c.name),?)>0)'}
+      ${search.isEmpty ? '' : 'AND (instr(${mangaSearchColumn('m.search_title')},?)>0 OR instr(lower(c.name),?)>0)'}
       ORDER BY s.recent_read_at DESC,s.recent_chapter_id DESC LIMIT ? OFFSET ?''',
       [
         if (search.isNotEmpty) ...[search, search],

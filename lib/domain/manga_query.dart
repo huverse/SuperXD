@@ -1,5 +1,6 @@
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_text_normalize.dart';
 
 enum MangaQueryField {
   any,
@@ -28,7 +29,7 @@ final class MangaQuery {
 
   // 限制下推到数据库的绑定参数数目和表达式深度。语法不完整时整句作为关键词。
   factory MangaQuery.parse(String input) {
-    final text = input.trim().toLowerCase();
+    final text = normalizeMangaSearchText(input);
     if (text.isEmpty) return MangaQuery._([]);
     MangaQuery literal() => MangaQuery._([
       [MangaQueryTerm._(MangaQueryField.any, text, false)],
@@ -143,7 +144,7 @@ final class MangaQueryTerm {
       field == MangaQueryField.source && (text == '本地' || text == 'local' || text == '0');
 
   bool matches(MangaLibraryEntry entry) {
-    bool contains(String? value) => value?.toLowerCase().contains(text) ?? false;
+    bool contains(String? value) => value != null && mangaSearchIndexText([value]).contains(text);
     bool title() => contains(entry.title) || entry.altTitles.any(contains);
     final matches = switch (field) {
       MangaQueryField.any =>
