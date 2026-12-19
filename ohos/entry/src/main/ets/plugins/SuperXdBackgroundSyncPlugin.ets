@@ -239,7 +239,8 @@ export class SuperXdBackgroundSyncPlugin implements FlutterPlugin, MethodCallHan
       case 'schedule': {
         const rawInterval = call.argument('intervalMinutes') as number | null;
         const intervalMin = Math.max(MIN_REPEAT_CYCLE_MINUTES, rawInterval ?? 120);
-        this.changeWork(this.buildWorkInfo(intervalMin), result);
+        const requiresNetwork = call.argument('requiresNetwork') as boolean | null;
+        this.changeWork(this.buildWorkInfo(intervalMin, requiresNetwork !== false), result);
         break;
       }
       case 'cancel':
@@ -254,16 +255,22 @@ export class SuperXdBackgroundSyncPlugin implements FlutterPlugin, MethodCallHan
     }
   }
 
-  private buildWorkInfo(repeatMinutes: number): workScheduler.WorkInfo {
-    return {
+  private buildWorkInfo(repeatMinutes: number, requiresNetwork: boolean): workScheduler.WorkInfo {
+    const work: workScheduler.WorkInfo = {
       workId: AUTO_SYNC_WORK_ID,
       bundleName: this.binding?.getApplicationContext().applicationInfo?.name || 'com.superxd.superxd',
       abilityName: 'SuperXdSyncWorkAbility',
-      networkType: workScheduler.NetworkType.NETWORK_TYPE_ANY,
       isRepeat: true,
       repeatCycleTime: repeatMinutes * 60 * 1000,
       isPersisted: true,
     };
+    // 系统至少需要一项触发条件。允许离线备份时要求存储空间正常。
+    if (requiresNetwork) {
+      work.networkType = workScheduler.NetworkType.NETWORK_TYPE_ANY;
+    } else {
+      work.storageRequest = workScheduler.StorageRequest.STORAGE_LEVEL_OKAY;
+    }
+    return work;
   }
 
   // 前后台切换与账号变更可能连续到达，按提交顺序处理，不能每次都重置系统周期。
@@ -275,7 +282,7 @@ export class SuperXdBackgroundSyncPlugin implements FlutterPlugin, MethodCallHan
       const existing = works.find((work: workScheduler.WorkInfo) => work.workId === AUTO_SYNC_WORK_ID);
       if (existing && next && existing.repeatCycleTime === next.repeatCycleTime &&
         existing.abilityName === next.abilityName && existing.isRepeat && existing.isPersisted &&
-        existing.networkType === next.networkType) {
+        existing.networkType === next.networkType && existing.storageRequest === next.storageRequest) {
         result.success(null);
         return;
       }

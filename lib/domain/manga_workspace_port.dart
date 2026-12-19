@@ -1,10 +1,12 @@
 import 'dart:io';
 
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_tracker_models.dart';
 
 /// baseDirectory 是设备独立的 toolbox/manga 目录。
 typedef MangaWorkspaceFactory = Future<MangaWorkspacePort> Function(
@@ -92,7 +94,47 @@ abstract interface class MangaExtensionWorkspacePort {
   Future<List<MangaUpcomingEntry>> upcomingCalendar({int days = 30});
 }
 
-abstract interface class MangaWorkspacePort implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort {
+abstract interface class MangaTrackerWorkspacePort {
+  Future<List<MangaTrackerAccountSummary>> trackerAccounts();
+  Future<MangaTrackerOAuthChallenge> beginTrackerOAuth(
+    MangaTrackerProvider provider, {
+    String? clientId,
+    Uri? redirectUri,
+  });
+  Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri);
+  Future<MangaTrackerAccountSummary> connectTrackerToken(MangaTrackerProvider provider, String token);
+  Future<void> disconnectTracker(MangaTrackerProvider provider);
+  Future<List<MangaTrackerSearchItem>> searchTracker(MangaTrackerProvider provider, String query);
+  Future<MangaTrackerEntryView> bindTracker(int mangaId, MangaTrackerSearchItem item);
+  Future<MangaTrackerSyncOutcome> syncTrackerEntry(
+    int mangaId,
+    MangaTrackerProvider provider, {
+    MangaTrackerUpdateDraft? draft,
+    bool push = false,
+  });
+
+  /// 仅解除本机绑定。远端记录保持不变。
+  Future<void> unlinkTracker(int mangaId, MangaTrackerProvider provider);
+  Future<int> flushTrackerIntents();
+}
+
+abstract interface class MangaM5WorkspacePort implements MangaTrackerWorkspacePort {
+  Future<List<MangaTrackerEntryView>> trackerEntries(int mangaId);
+  Future<MangaMaintenancePreferences> maintenancePreferences();
+  Future<void> saveMaintenancePreferences(MangaMaintenancePreferences preferences);
+  Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing});
+  void cancelMaintenance();
+  Future<List<MangaAutoBackupEntry>> autoBackups();
+  Future<MangaAutoBackupEntry> createAutoBackupNow();
+
+  /// 与手动导入共用 restoreBackup、discardBackup 和预检副本生命周期。
+  Future<MangaBackupPlan> inspectAutoBackup(String fileName);
+  Future<void> deleteAutoBackup(String fileName);
+  Future<MangaReadingHeatmap> readingHeatmap({int days = 366, DateTime? now});
+}
+
+abstract interface class MangaWorkspacePort
+    implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort, MangaM5WorkspacePort {
   Future<MangaReaderPreferences> readerPreferences();
   Future<void> saveReaderPreferences(MangaReaderPreferences preferences);
   Future<MangaBookReaderSettings> bookReaderSettings(int mangaId);

@@ -59,7 +59,7 @@ final class MangaBackupService {
     return result.single.values.single.toString();
   }
 
-  Future<MangaBackupPlan> inspectBackup(File file) async {
+  Future<MangaBackupPlan> inspectBackup(File file, {String? expectedSha256}) async {
     await close();
     final handle = _uuid.v4();
     final copy = File(p.join(_cache.path, 'import_$handle.tachibk'));
@@ -85,6 +85,9 @@ final class MangaBackupService {
       if (bytes == 0) throw const FormatException('备份文件为空');
       final digest = _DigestSink();
       final report = await _codec.inspect(digest.read(copy));
+      if (expectedSha256 != null && expectedSha256 != digest.value) {
+        throw const FormatException('私有备份校验失败');
+      }
       final revision = await _revision();
       final preview = _DigestSink();
       final conflicts = await MangaBackupMerge(_db.raw)
@@ -293,23 +296,50 @@ final class MangaBackupService {
   }
 
   Future<File> exportBackup(MangaExportOptions options) async {
-    campusLog('[MangaBackup] action=export');
     await _cache.create(recursive: true);
     final output = File(p.join(_cache.path, 'manga_${_uuid.v4()}.tachibk'));
+    await exportVerified(output, options);
+    return output;
+  }
+
+  /// 手动与自动导出共用串行书库快照，逐本编码，复读时同时校验摘要和条数。
+  Future<({String sha256, int mangaCount, int chapterCount})> exportVerified(
+    File output,
+    MangaExportOptions options, {
+    void Function()? checkActive,
+    Future<void> Function(File)? beforeVerify,
+  }) async {
+    campusLog('[MangaBackup] action=export');
+    checkActive?.call();
+    await output.create(exclusive: true);
     try {
       final revision = await _revision();
       final merge = MangaBackupMerge(_db.raw);
-      final metadata = await merge.exportMetadata(options);
+      final metadata = await merge.exportMetadata(
+        options,
+        checkActive: checkActive,
+      );
+      checkActive?.call();
       var books = 0;
       var chapters = 0;
-      final stream = merge.exportManga(options).map((book) {
+      final stream = merge.exportManga(options, checkActive: checkActive).map((book) {
+        checkActive?.call();
         books++;
         chapters += book.chapters.length;
         return book;
       });
-      await _write(output, _codec.encodeStream(stream, metadata: metadata));
-      final report = await _codec.inspect(output.openRead());
-      if (report.mangaCount != books ||
+      final original = _DigestSink();
+      final encoded = _codec.encodeStream(stream, metadata: metadata);
+      await _write(output, original.collect(encoded, checkActive));
+      checkActive?.call();
+      await beforeVerify?.call(output);
+      final digest = _DigestSink();
+      final report = await _codec.inspect(
+        digest.collect(output.openRead(), checkActive),
+      );
+      if (!report.isGzip ||
+          digest.value != original.value ||
+          report.mangaCount != books ||
           report.chapterCount != chapters ||
           await _revision() != revision) {
         throw StateError('备份校验失败');
@@ -317,7 +347,7 @@ final class MangaBackupService {
       campusLog(
         '[MangaBackup] action=exported books=$books chapters=$chapters',
       );
-      return output;
+      return (sha256: digest.value, mangaCount: books, chapterCount: chapters);
     } catch (_) {
       await _remove(output);
       rethrow;
@@ -329,9 +359,15 @@ final class MangaBackupService {
 final class _DigestSink implements Sink<Digest> {
   late final String value;
 
-  Stream<List<int>> read(File file) async* {
+  Stream<List<int>> read(File file) => collect(file.openRead(), null);
+
+  Stream<List<int>> collect(
+    Stream<List<int>> input,
+    void Function()? checkActive,
+  ) async* {
     final hash = sha256.startChunkedConversion(this);
-    await for (final chunk in file.openRead()) {
+    await for (final chunk in input) {
+      checkActive?.call();
       hash.add(chunk);
       yield chunk;
     }

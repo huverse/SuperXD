@@ -66,3 +66,8 @@ abstract interface class BackgroundTaskRunner {
   });
   void cancel();
 }
+
+/// 支持本机任务的系统适配器按合并结果决定是否要求网络。
+abstract interface class BackgroundPlanScheduler {
+  Future<void> schedulePlan(BackgroundSchedulePlan plan);
+}

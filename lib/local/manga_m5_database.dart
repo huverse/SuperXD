@@ -1,0 +1,370 @@
+part of 'package:superxd/local/manga_database.dart';
+
+const _m5Schema = [
+  '''CREATE TABLE IF NOT EXISTS manga_reading_daily(
+    day TEXT PRIMARY KEY NOT NULL, duration_ms INTEGER NOT NULL, pages_read INTEGER NOT NULL,
+    chapters_completed INTEGER NOT NULL, sessions INTEGER NOT NULL
+  )''',
+  // 只在首次写入新日期时检查上限，日内累计不扫描其它日期。
+  '''CREATE TRIGGER IF NOT EXISTS manga_daily_limit AFTER INSERT ON manga_reading_daily BEGIN
+    DELETE FROM manga_reading_daily WHERE day <= (
+      SELECT day FROM manga_reading_daily ORDER BY day DESC LIMIT 1 OFFSET 366
+    );
+  END''',
+  '''CREATE TABLE IF NOT EXISTS manga_maintenance_pref(
+    id INTEGER PRIMARY KEY CHECK(id=1), auto_track INTEGER NOT NULL,
+    settings TEXT NOT NULL, update_cursor INTEGER NOT NULL DEFAULT 0
+  )''',
+  '''CREATE TABLE IF NOT EXISTS manga_track_intent(
+    manga_id INTEGER NOT NULL, tracker_id INTEGER NOT NULL, target_chapter REAL NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','unknown','failed')),
+    updated_at INTEGER NOT NULL, PRIMARY KEY(manga_id,tracker_id)
+  )''',
+  '''CREATE INDEX IF NOT EXISTS manga_intent_queue ON manga_track_intent(updated_at,manga_id,tracker_id)
+    WHERE state<>'failed' ''',
+  '''CREATE TRIGGER IF NOT EXISTS manga_rebind_intent AFTER UPDATE OF media_id,media_id_int ON manga_track
+    WHEN COALESCE(NULLIF(CAST(OLD.media_id_int AS TEXT),'0'),OLD.media_id,'0')
+      <> COALESCE(NULLIF(CAST(NEW.media_id_int AS TEXT),'0'),NEW.media_id,'0') BEGIN
+    DELETE FROM manga_track_intent WHERE manga_id=OLD.manga_id AND tracker_id=OLD.tracker_id;
+  END''',
+  '''CREATE TRIGGER IF NOT EXISTS manga_unlink_intent AFTER DELETE ON manga_track BEGIN
+    DELETE FROM manga_track_intent WHERE manga_id=OLD.manga_id AND tracker_id=OLD.tracker_id;
+  END''',
+];
+
+const _addDaily = '''
+  INSERT INTO manga_reading_daily(day,duration_ms,pages_read,chapters_completed,sessions) VALUES(?,?,?,?,?)
+  ON CONFLICT(day) DO UPDATE SET duration_ms=duration_ms+excluded.duration_ms,
+    pages_read=pages_read+excluded.pages_read, chapters_completed=chapters_completed+excluded.chapters_completed,
+    sessions=sessions+excluded.sessions''';
+
+String _readingDay(int ms) => formatCampusDate(campusInstant(DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true)));
+
+// 旧历史每章只有累计时长和最后一次阅读时间，只能归入最后阅读日。
+Future<void> _backfillDaily(Database db) async {
+  if ((await db.query('manga_reading_daily', limit: 1)).isNotEmpty) return;
+  var cursor = 0;
+  const size = 256;
+  while (true) {
+    final rows = await db.rawQuery(
+      '''
+      SELECT h.chapter_id,h.read_at,h.read_duration,c.last_page_read,c.is_read
+      FROM history h LEFT JOIN chapter c ON c.id=h.chapter_id
+      WHERE h.chapter_id>? AND h.read_at>0 ORDER BY h.chapter_id LIMIT ?''',
+      [cursor, size],
+    );
+    if (rows.isEmpty) return;
+    final daily = <String, List<int>>{};
+    for (final row in rows) {
+      final day = _readingDay(row['read_at'] as int);
+      final totals = daily.putIfAbsent(day, () => [0, 0, 0, 0]);
+      totals[0] += max(0, row['read_duration'] as int);
+      totals[1] += max(0, row['last_page_read'] as int? ?? 0) + 1;
+      totals[2] += row['is_read'] == 1 ? 1 : 0;
+      totals[3]++;
+    }
+    final batch = db.batch();
+    for (final entry in daily.entries) {
+      batch.execute(_addDaily, [entry.key, ...entry.value]);
+    }
+    await batch.commit(noResult: true);
+    if (rows.length < size) return;
+    cursor = rows.last['chapter_id'] as int;
+  }
+}
+
+String _mergeIntent({bool replaceTarget = false}) =>
+    '''
+  ON CONFLICT(manga_id,tracker_id) DO UPDATE SET
+    target_chapter=${replaceTarget ? 'excluded.target_chapter' : 'MAX(target_chapter,excluded.target_chapter)'},
+    updated_at=excluded.updated_at,
+    state=CASE WHEN state='unknown' AND excluded.state='pending' THEN state ELSE excluded.state END''';
+
+void _recordDailyProgress(Batch batch, MangaReaderProgressCommit commit, Map<String, Object?> old) {
+  final completed = commit.completed && old['is_read'] == 0;
+  final first = (old['read_at'] as int? ?? 0) == 0;
+  final delta = commit.anchor.pageIndex - (old['last_page_read'] as int);
+  final pages = max(first || completed ? 1 : 0, delta);
+  final session = first || commit.readDuration > 0;
+  if (commit.readAt > 0 && (pages > 0 || session)) {
+    batch.execute(_addDaily, [
+      _readingDay(commit.readAt),
+      commit.readDuration,
+      pages,
+      completed ? 1 : 0,
+      session ? 1 : 0,
+    ]);
+  }
+  final number = old['chapter_number'] as num;
+  if (completed && number.isFinite && number >= 0) {
+    batch.execute(
+      '''
+      INSERT INTO manga_track_intent(manga_id,tracker_id,target_chapter,state,updated_at)
+      SELECT manga_id,tracker_id,?,'pending',? FROM manga_track
+      WHERE manga_id=? AND tracker_id IN (5,11)
+        AND EXISTS (SELECT 1 FROM manga_maintenance_pref WHERE id=1 AND auto_track=1)
+      ${_mergeIntent()}''',
+      [number, commit.readAt, old['manga_id']],
+    );
+  }
+}
+
+typedef MangaTrackerIntent = ({int mangaId, int trackerId, double targetChapter, MangaTrackerSyncState state});
+
+extension MangaM5Database on MangaDatabase {
+  Future<MangaReadingHeatmap> readingHeatmap(DateTime now, {int days = 366}) async {
+    final count = days.clamp(1, 366);
+    final today = campusInstant(now);
+    final day = formatCampusDate(today);
+    // UTC 仅用于无时区的公历加减，起点取校园日历。
+    final start = DateTime.utc(today.year, today.month, today.day - count + 1);
+    final rows = await raw.query(
+      'manga_reading_daily',
+      where: 'day BETWEEN ? AND ?',
+      whereArgs: [formatCampusDate(start), day],
+      limit: count,
+    );
+    final byDay = {for (final row in rows) row['day'] as String: row};
+    var duration = 0, pages = 0, completed = 0, active = 0, current = 0, longest = 0;
+    final grid = <MangaDailyReading>[];
+    for (var i = 0; i < count; i++) {
+      final date = formatCampusDate(start.add(Duration(days: i)));
+      final row = byDay[date];
+      if (row == null) {
+        current = 0;
+        grid.add(MangaDailyReading(day: date));
+        continue;
+      }
+      final ms = row['duration_ms'] as int;
+      final read = row['pages_read'] as int;
+      final chapters = row['chapters_completed'] as int;
+      final minutes = ms ~/ Duration.millisecondsPerMinute;
+      final level = switch ((minutes, read, chapters)) {
+        (>= 60, _, _) || (_, >= 120, _) || (_, _, >= 6) => 4,
+        (>= 30, _, _) || (_, >= 60, _) || (_, _, >= 3) => 3,
+        (>= 10, _, _) || (_, >= 20, _) || (_, _, >= 1) => 2,
+        _ => 1,
+      };
+      grid.add(
+        MangaDailyReading(
+          day: date,
+          durationMs: ms,
+          pagesRead: read,
+          chaptersCompleted: chapters,
+          sessions: row['sessions'] as int,
+          level: level,
+        ),
+      );
+      duration += ms;
+      pages += read;
+      completed += chapters;
+      active++;
+      longest = max(longest, ++current);
+    }
+    return MangaReadingHeatmap(
+      days: List.unmodifiable(grid),
+      generatedDay: day,
+      totalDurationMs: duration,
+      totalPagesRead: pages,
+      totalChaptersCompleted: completed,
+      activeDays: active,
+      currentStreak: current,
+      longestStreak: longest,
+    );
+  }
+
+  Future<int> highestChapterId() async =>
+      (await raw.rawQuery('SELECT MAX(id) FROM chapter')).single.values.single as int? ?? 0;
+
+  Future<List<int>> newChapterIds(int mangaId, int afterId, {int limit = 20}) async {
+    final rows = await raw.rawQuery(
+      '''
+      SELECT c.id FROM remote_binding b JOIN chapter c ON c.id=b.chapter_id
+      WHERE b.manga_id=? AND b.chapter_id>? AND c.is_read=0 AND c.content_access IN (0,1)
+        AND NOT EXISTS (SELECT 1 FROM offline_chapter WHERE chapter_id=c.id)
+        AND NOT EXISTS (SELECT 1 FROM download_task WHERE chapter_id=c.id)
+      ORDER BY b.chapter_id LIMIT ?''',
+      [mangaId, afterId, limit.clamp(1, 100)],
+    );
+    return [for (final row in rows) row['id'] as int];
+  }
+
+  Future<int> maintenanceCursor() async =>
+      (await raw.query(
+            'manga_maintenance_pref',
+            columns: ['update_cursor'],
+            where: 'id=1',
+          )).firstOrNull?['update_cursor']
+          as int? ??
+      0;
+
+  Future<MangaMaintenancePreferences> maintenancePreferences() => _readPreferences(raw);
+
+  static Future<MangaMaintenancePreferences> _readPreferences(DatabaseExecutor db) async {
+    final rows = await db.query('manga_maintenance_pref', where: 'id=1');
+    if (rows.isEmpty) return const MangaMaintenancePreferences();
+    return MangaMaintenancePreferences.fromJson(jsonDecode(rows.single['settings'] as String) as Map<String, Object?>);
+  }
+
+  Future<void> saveMaintenancePreferences(MangaMaintenancePreferences prefs) => _writePreferences(raw, prefs);
+
+  static Future<void> _writePreferences(DatabaseExecutor db, MangaMaintenancePreferences prefs, {int? cursor}) =>
+      db.execute(
+        '''
+        INSERT INTO manga_maintenance_pref(id,auto_track,settings,update_cursor) VALUES(1,?,?,COALESCE(?,0))
+        ON CONFLICT(id) DO UPDATE SET auto_track=excluded.auto_track, settings=excluded.settings,
+          update_cursor=COALESCE(?,update_cursor)''',
+        [prefs.autoTrack ? 1 : 0, jsonEncode(prefs.toJson()), cursor, cursor],
+      );
+
+  Future<MangaMaintenancePreferences> recordMaintenanceRun({
+    DateTime? lastUpdateAt,
+    DateTime? lastTrackAt,
+    DateTime? lastBackupAt,
+    required String lastSummary,
+    int? updateCursor,
+  }) => raw.transaction((tx) async {
+    final prefs = (await _readPreferences(tx)).copyWith(
+      lastUpdateAt: lastUpdateAt,
+      lastTrackAt: lastTrackAt,
+      lastBackupAt: lastBackupAt,
+      lastSummary: lastSummary,
+    );
+    await _writePreferences(tx, prefs, cursor: updateCursor);
+    return prefs;
+  });
+
+  Future<List<MangaTrackerEntryView>> trackerEntries(int mangaId) async {
+    final rows = await raw.rawQuery(
+      '''
+      SELECT t.*, i.state FROM manga_track t LEFT JOIN manga_track_intent i USING(manga_id,tracker_id)
+      WHERE t.manga_id=? AND t.tracker_id BETWEEN 1 AND 12 ORDER BY t.tracker_id''',
+      [mangaId],
+    );
+    DateTime? date(int value) =>
+        value > 0 && value <= 8640000000000000 ? DateTime.fromMillisecondsSinceEpoch(value, isUtc: true) : null;
+    return rows.map((row) {
+      final track = trackFromRow(row);
+      final provider = MangaTrackerProvider.fromSyncId(track.syncId)!;
+      return MangaTrackerEntryView(
+        mangaId: mangaId,
+        provider: provider,
+        mediaId: track.effectiveMediaId,
+        libraryId: track.libraryId,
+        title: track.title,
+        trackingUrl: track.trackingUrl,
+        lastChapterRead: track.lastChapterRead,
+        totalChapters: track.totalChapters,
+        score: track.score,
+        status: track.status,
+        startedAt: date(track.startedReadingDate),
+        finishedAt: date(track.finishedReadingDate),
+        private: track.private,
+        syncState: MangaTrackerSyncState.values.byName(row['state'] as String? ?? 'synced'),
+      );
+    }).toList();
+  }
+
+  Future<void> upsertTrackerEntry(MangaTrackerEntryView entry) => raw.transaction((tx) async {
+    await _requireIds(tx, 'manga', [entry.mangaId]);
+    final values = trackRow(
+      BackupTracking(
+        syncId: entry.provider.syncId,
+        libraryId: entry.libraryId,
+        mediaId: entry.mediaId,
+        trackingUrl: entry.trackingUrl,
+        title: entry.title,
+        lastChapterRead: entry.lastChapterRead,
+        totalChapters: entry.totalChapters,
+        score: entry.score,
+        status: entry.status,
+        startedReadingDate: entry.startedAt?.millisecondsSinceEpoch,
+        finishedReadingDate: entry.finishedAt?.millisecondsSinceEpoch,
+        private: entry.private,
+      ),
+    );
+    values['manga_id'] = entry.mangaId;
+    await tx.execute('''
+      INSERT INTO manga_track(${values.keys.join(',')}) VALUES(${mangaSlots(values.length)})
+      ON CONFLICT(manga_id,tracker_id) DO UPDATE SET
+      ${values.keys.map((key) => '$key=excluded.$key').join(',')}''', values.values.toList());
+    await MangaDatabase.recompute(tx, entry.mangaId);
+  });
+
+  Future<void> deleteTrackerEntry(int mangaId, int trackerId) => raw.transaction((tx) async {
+    await tx.delete('manga_track', where: 'manga_id=? AND tracker_id=?', whereArgs: [mangaId, trackerId]);
+    await MangaDatabase.recompute(tx, mangaId);
+  });
+
+  Future<List<MangaTrackerIntent>> pendingTrackerIntents({int limit = 20}) async {
+    final rows = await raw.query(
+      'manga_track_intent',
+      where: "state<>'failed'",
+      orderBy: 'updated_at,manga_id,tracker_id',
+      limit: limit.clamp(1, 100),
+    );
+    return rows.map(_intent).toList();
+  }
+
+  // 取回远端失败时让后面的书也有机会核对。只调整仍然匹配的旧项，不重建已解除的绑定。
+  Future<void> deferTrackerIntents(List<MangaTrackerIntent> intents) async {
+    final batch = raw.batch();
+    final time = DateTime.now().millisecondsSinceEpoch;
+    for (final intent in intents) {
+      batch.update(
+        'manga_track_intent',
+        {'updated_at': time},
+        where: 'manga_id=? AND tracker_id=? AND target_chapter=? AND state=?',
+        whereArgs: [intent.mangaId, intent.trackerId, intent.targetChapter, intent.state.name],
+      );
+    }
+    await batch.commit(noResult: true);
+  }
+
+  Future<MangaTrackerIntent?> trackerIntent(int mangaId, int trackerId) async {
+    final rows = await raw.query(
+      'manga_track_intent',
+      where: 'manga_id=? AND tracker_id=?',
+      whereArgs: [mangaId, trackerId],
+    );
+    return rows.isEmpty ? null : _intent(rows.single);
+  }
+
+  static MangaTrackerIntent _intent(Map<String, Object?> row) => (
+    mangaId: row['manga_id'] as int,
+    trackerId: row['tracker_id'] as int,
+    targetChapter: (row['target_chapter'] as num).toDouble(),
+    state: MangaTrackerSyncState.values.byName(row['state'] as String),
+  );
+
+  Future<void> upsertTrackerIntent(
+    int mangaId,
+    int trackerId,
+    double targetChapter, {
+    MangaTrackerSyncState state = MangaTrackerSyncState.pending,
+    bool replaceTarget = false,
+  }) {
+    if (!targetChapter.isFinite || targetChapter < 0 || state == MangaTrackerSyncState.synced) {
+      throw const FormatException('追踪进度无效');
+    }
+    return raw.execute(
+      '''
+      INSERT INTO manga_track_intent(manga_id,tracker_id,target_chapter,state,updated_at)
+      SELECT manga_id,tracker_id,?,?,? FROM manga_track WHERE manga_id=? AND tracker_id=?
+      ${_mergeIntent(replaceTarget: replaceTarget)}''',
+      [targetChapter, state.name, DateTime.now().millisecondsSinceEpoch, mangaId, trackerId],
+    );
+  }
+
+  Future<void> clearTrackerIntent(int mangaId, int trackerId, {double? throughChapter}) async {
+    await raw.delete(
+      'manga_track_intent',
+      where: 'manga_id=? AND tracker_id=?${throughChapter == null ? '' : ' AND target_chapter<=?'}',
+      whereArgs: [mangaId, trackerId, ?throughChapter],
+    );
+  }
+
+  Future<void> clearProviderTrackerIntents(int trackerId) async {
+    await raw.delete('manga_track_intent', where: 'tracker_id=?', whereArgs: [trackerId]);
+  }
+}

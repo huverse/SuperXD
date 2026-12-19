@@ -42,6 +42,8 @@
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_manga_remote.xml" />
         <exclude domain="sharedpref" path="superxd_manga_source.xml" />
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_manga_source.xml" />
+        <exclude domain="sharedpref" path="superxd_manga_tracker.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_manga_tracker.xml" />
         <!-- 应用账号的设备密钥同样只属于这台设备（一台设备一把，与私信身份分开），不随备份与换机迁移。 -->
         <exclude domain="sharedpref" path="superxd_account.xml" />
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_account.xml" />
@@ -92,6 +94,8 @@
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_manga_remote.xml" />
         <exclude domain="sharedpref" path="superxd_manga_source.xml" />
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_manga_source.xml" />
+        <exclude domain="sharedpref" path="superxd_manga_tracker.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_manga_tracker.xml" />
         <!-- 应用账号的设备密钥同样只属于这台设备（一台设备一把，与私信身份分开），不随备份与换机迁移。 -->
         <exclude domain="sharedpref" path="superxd_account.xml" />
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_account.xml" />
