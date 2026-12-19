@@ -1,23 +1,43 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
+import 'package:synchronized/synchronized.dart';
 import 'package:uuid/uuid.dart';
 
+import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_chapter_recognition.dart';
+import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_text_normalize.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
 import 'package:superxd/gateway/manga/manga_download_queue.dart';
 import 'package:superxd/gateway/manga/manga_remote_connectors.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
+import 'package:superxd/gateway/manga/manga_script_arbiter.dart';
 import 'package:superxd/local/manga_database.dart';
+import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_local_source.dart';
+import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_offline_store.dart';
+import 'package:superxd/local/manga_plugin_package.dart';
+import 'package:superxd/local/manga_plugin_store.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
+import 'package:superxd/local/manga_source_vault.dart';
 import 'package:superxd/local/manga_workspace.dart';
+
+part 'package:superxd/gateway/manga/manga_extension_service.dart';
+part 'package:superxd/gateway/manga/manga_search_migration.dart';
 
 /// 本地工作区管理数据库、影子恢复和文件生命周期。打开时只对账，不读取密钥或联系图源。
 Future<MangaWorkspacePort> openMangaGatewayWorkspace(
@@ -25,13 +45,21 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
   Directory? cacheDirectory,
   required NetworkPolicy? network,
   MangaRemoteVaultPort? vault,
+  MangaSourceVault? sourceVault,
+  MangaSignedEnvelopeVerifier? envelopeVerifier,
+  int appBuild = 1,
   http.Client? client,
 }) {
   final credentials = vault ?? SecureMangaRemoteVault();
+  final preferences =
+      sourceVault ?? (credentials is MemoryMangaRemoteVault ? MemoryMangaSourceVault() : SecureMangaSourceVault());
+  final policy = network ?? const OnlineNetworkPolicy();
   return openLocalMangaWorkspace(
     baseDirectory,
     cacheDirectory: cacheDirectory,
-    clearRemote: credentials.deleteAll,
+    clearRemote: () async {
+      await Future.wait([credentials.deleteAll(), preferences.deleteAll()]);
+    },
     openRemote: (db, base, cache, gate, isReading) async {
       final gateway = _RemoteWorkspace(
         db,
@@ -40,7 +68,12 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
         credentials,
         MangaOfflineStore(base),
         isReading,
-        MangaRemoteHttp(network: network ?? const OnlineNetworkPolicy(), client: client),
+        MangaRemoteHttp(network: policy, client: client),
+        MangaPluginStore(base),
+        preferences,
+        envelopeVerifier,
+        appBuild,
+        client,
       );
       try {
         await gateway._queue.start();
@@ -58,9 +91,15 @@ const _missing = MangaRemoteException('请重新配置图源', code: MangaErrorC
 
 /// 每个实例复用一个连接器。撤销授权时先阻止新请求、取消并收回在途请求，再清理凭据。
 final class _Binding {
-  _Binding(this.config, this.connector);
+  _Binding(MangaRemoteServerConfig value, this.connector)
+    : config = value,
+      host = value.origin.host,
+      cacheId = value.cacheId;
+  _Binding.script(this.connector, this.host) : config = null, cacheId = const Uuid().v4();
 
-  final MangaRemoteServerConfig config;
+  final MangaRemoteServerConfig? config;
+  final String host;
+  final String cacheId;
   final MangaRemoteConnector connector;
   final _pending = <Completer<void>, Completer<void>>{};
   bool _closed = false;
@@ -69,7 +108,7 @@ final class _Binding {
     if (_closed) throw _cancelled;
   }
 
-  Future<T> use<T>(Future<T> Function(Future<void> stop) action, {MangaRequest? request}) async {
+  Future<T> use<T>(Future<T> Function(Future<void> stop) action, {MangaRequest? request, Future<void>? cancel}) async {
     check();
     if (request?.remaining == Duration.zero) {
       throw const MangaRemoteException('读图超时', code: MangaErrorCode.timeout);
@@ -77,6 +116,7 @@ final class _Binding {
     final stop = Completer<void>();
     final done = _pending[stop] = Completer<void>();
     if (request != null) _forward(request.cancel, WeakReference(stop));
+    if (cancel != null) _forward(cancel, WeakReference(stop));
     final timer = request == null
         ? null
         : Timer(request.remaining, () {
@@ -110,28 +150,35 @@ final class _Binding {
   }
 }
 
-final class _RemoteWorkspace implements MangaWorkspaceRemote {
-  _RemoteWorkspace(this._db, this._gate, this._cache, this._vault, this._store, this._isReading, this._http);
+final class _RemoteWorkspace extends _ExtensionService with _SearchMigration implements MangaWorkspaceRemote {
+  _RemoteWorkspace(
+    super.db,
+    super.gate,
+    this._cache,
+    this._vault,
+    this._store,
+    this._isReading,
+    super.remoteHttp,
+    super.packages,
+    super.preferences,
+    super.verifier,
+    super.appBuild,
+    super.client,
+  );
 
-  final MangaDatabase _db;
-  final MangaStorageGate _gate;
   final Directory _cache;
   final MangaRemoteVaultPort _vault;
   final MangaOfflineStore _store;
   final bool Function(int) _isReading;
-  final MangaRemoteHttp _http;
-  final _bindings = <String, _Binding>{};
   final _changing = <String, Completer<void>>{};
-  final _revoking = <String>{};
   final _archives = <int, Set<Future<void> Function()>>{};
   final _testing = <_Binding>{};
-  bool _closed = false;
-
+  @override
   late final _queue = MangaDownloadQueue(
     database: _db,
     store: _store,
     connector: (id) async => (await _binding(id)).connector,
-    host: (id) async => (await _binding(id)).config.origin.host,
+    host: (id) async => (await _binding(id)).host,
     isReading: _isReading,
     gate: _gate,
   );
@@ -145,6 +192,7 @@ final class _RemoteWorkspace implements MangaWorkspaceRemote {
   _Binding _create(MangaRemoteServerConfig config, MangaRemoteVaultPort vault) =>
       _Binding(config, createMangaRemoteConnector(_http, config, cacheDirectory: _cache, vault: vault));
 
+  @override
   Future<_Binding> _binding(String instanceId) async {
     void check() {
       if (_closed || _revoking.contains(instanceId)) throw _cancelled;
@@ -158,6 +206,11 @@ final class _RemoteWorkspace implements MangaWorkspaceRemote {
       check();
       final current = _bindings[instanceId];
       if (current != null) return current;
+      if (_isJs(instanceId)) {
+        final binding = await _scriptBinding(instanceId);
+        check();
+        return _bindings[instanceId] = binding;
+      }
       final config = await _vault.read(instanceId);
       if (config == null || config.instanceId != instanceId) throw _missing;
       // 单有安全存储中的条目或单有书库记录都不能作为联网授权。
@@ -253,6 +306,7 @@ final class _RemoteWorkspace implements MangaWorkspaceRemote {
   @override
   Future<void> saveRemoteServer(MangaRemoteServerConfig config) async {
     config.validate();
+    if (_isJs(config.instanceId) || config.instanceId == 'local') throw _invalid;
     await _change(config.instanceId, config);
   }
 
@@ -272,12 +326,34 @@ final class _RemoteWorkspace implements MangaWorkspaceRemote {
   Future<int> syncRemoteManga(String instanceId, MangaRemoteMangaItem item, {bool favorite = true}) =>
       _sync(instanceId, item, favorite, MangaPurpose.browse);
 
-  Future<int> _sync(String id, MangaRemoteMangaItem item, bool favorite, MangaPurpose purpose) async {
+  @override
+  Future<int> _sync(
+    String id,
+    MangaRemoteMangaItem item,
+    bool favorite,
+    MangaPurpose purpose, {
+    Future<void>? cancel,
+  }) async {
     final binding = await _binding(id);
     final config = binding.config;
     return binding.use((stop) async {
       const invalid = MangaRemoteException('图源返回的书目信息无效', code: MangaErrorCode.corrupt);
-      if (!config.safeLabel(item.title) || !config.safeLabel(item.id)) throw invalid;
+      if (binding.connector case final _ScriptConnector script) {
+        final snapshot = await script.snapshot(item, purpose, stop);
+        return _gate(() {
+          binding.check();
+          return _db.syncPluginManga(
+            id,
+            snapshot.book,
+            snapshot.chapters,
+            favorite: favorite,
+            status: snapshot.status,
+            strategy: script.source.updateStrategy,
+            uploadDates: snapshot.dates,
+          );
+        }, write: true);
+      }
+      if (config == null || !config.safeLabel(item.title) || !config.safeLabel(item.id)) throw invalid;
       final chapters = await binding.connector.chapters(item.id, purpose: purpose, cancel: stop);
       if (chapters.isEmpty || chapters.any((c) => !config.safeLabel(c.name) || !config.safeLabel(c.id))) {
         throw invalid;
@@ -286,7 +362,7 @@ final class _RemoteWorkspace implements MangaWorkspaceRemote {
         binding.check();
         return _db.syncRemoteManga(id, item, chapters, favorite: favorite);
       }, write: true);
-    });
+    }, cancel: cancel);
   }
 
   @override
@@ -339,7 +415,7 @@ final class _RemoteWorkspace implements MangaWorkspaceRemote {
     final incognito = incognitoChapter || job.incognito || (await _gate(_db.readerPreferences)).incognito;
     binding.check();
     final lease = await _store.acquirePage(
-      '${binding.config.cacheId}:$revision:$index:${page.uri}',
+      '${binding.cacheId}:$revision:$index:${page.uri}',
       () => binding.connector.page(page, purpose: job.purpose, cancel: stop),
       incognito: incognito,
       cancel: stop,
@@ -400,10 +476,12 @@ final class _RemoteWorkspace implements MangaWorkspaceRemote {
   Future<void> close() async {
     _closed = true;
     try {
+      await _stopDistribution();
       await Future.wait(_changing.values.map((change) => change.future));
       await _queue.close();
     } finally {
       _http.close();
+      await _executor.close();
       final bindings = [..._bindings.values, ..._testing];
       _bindings.clear();
       _testing.clear();

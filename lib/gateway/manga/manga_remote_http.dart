@@ -14,6 +14,9 @@ typedef MangaRemoteResponse = ({Uint8List bytes, Map<String, String> headers, Ur
 
 enum _Payload { metadata, image, archive }
 
+/// 脚本没有自托管配置、认证或私网权限。每跳实际发出前复核清单和限频。
+typedef _Script = ({String source, Duration timeout, void Function(Uri, String, DateTime) authorize});
+
 /// 一份工作区的阅读和下载共用调度。逐跳按实际主机占槽，跨源后不恢复授权。
 final class MangaRemoteHttp {
   MangaRemoteHttp({required this.network, http.Client? client, DateTime Function()? now})
@@ -85,6 +88,27 @@ final class MangaRemoteHttp {
     return response.bytes;
   }
 
+  Future<MangaRemoteResponse> script(
+    MangaRequest request,
+    String source,
+    MangaHttpPlan plan, {
+    required bool image,
+    required Duration timeout,
+    required void Function(Uri, String, DateTime) authorize,
+  }) => _request(
+    null,
+    plan.uri,
+    image ? _Payload.image : _Payload.metadata,
+    plan.method,
+    plan.headers,
+    plan.body,
+    request.userInitiated ? request.purpose : MangaPurpose.maintenance,
+    request.cancel,
+    false,
+    sameOriginOnly: true,
+    script: (source: source, timeout: timeout, authorize: authorize),
+  );
+
   void _checkPolicy(MangaPurpose purpose) {
     final service = switch (purpose) {
       MangaPurpose.read || MangaPurpose.browse => NetworkService.mangaBrowse,
@@ -96,9 +120,9 @@ final class MangaRemoteHttp {
     }
   }
 
-  static Map<String, String> _headers(MangaRemoteServerConfig config, Map<String, String> headers, bool authenticate) {
+  static Map<String, String> _headers(MangaRemoteServerConfig? config, Map<String, String> headers, bool authenticate) {
     final result = <String, String>{'accept-encoding': 'identity'};
-    if (authenticate) {
+    if (config != null && authenticate) {
       switch (config.authKind) {
         case MangaRemoteAuthKind.none:
           break;
@@ -112,7 +136,12 @@ final class MangaRemoteHttp {
       }
     }
     for (final entry in headers.entries) {
-      result[entry.key.toLowerCase()] = entry.value;
+      final key = entry.key.toLowerCase();
+      if (config == null) {
+        if (!const {'accept', 'accept-language', 'content-type', 'user-agent'}.contains(key)) continue;
+        if (entry.value.length > 1024 || RegExp(r'[\x00-\x1f\x7f]').hasMatch(entry.value)) throw _unsafe;
+      }
+      result[key] = entry.value;
     }
     return result;
   }
@@ -122,7 +151,7 @@ final class MangaRemoteHttp {
   static const _cancelled = MangaRemoteException('请求已取消', code: MangaErrorCode.cancelled);
 
   // 仅已确认的实例本身能使用私网权限和回环例外。CDN、目录链接和重定向目标重新检查。
-  static bool _directAllowed(MangaRemoteServerConfig config, Uri target) {
+  static bool _directAllowed(MangaRemoteServerConfig? config, Uri target) {
     if (!target.hasAuthority ||
         target.host.isEmpty ||
         target.host.endsWith('.') ||
@@ -132,7 +161,7 @@ final class MangaRemoteHttp {
         !const {'https', 'http'}.contains(target.scheme)) {
       throw _unsafe;
     }
-    final same = target.origin == config.origin.origin;
+    final same = config != null && target.origin == config.origin.origin;
     final loopback = target.host == '127.0.0.1' || target.host == 'localhost';
     if (!same && (loopback || target.scheme != 'https')) throw _unsafe;
     final direct = same && (config.allowPrivateNetwork || loopback);
@@ -154,7 +183,7 @@ final class MangaRemoteHttp {
   }
 
   Future<MangaRemoteResponse> _request(
-    MangaRemoteServerConfig config,
+    MangaRemoteServerConfig? config,
     Uri uri,
     _Payload payload,
     String method,
@@ -164,15 +193,22 @@ final class MangaRemoteHttp {
     Future<void>? cancel,
     bool authenticate, {
     bool sameOriginOnly = false,
+    _Script? script,
   }) async {
     try {
       if (method != 'GET' && method != 'POST') throw _unsafe;
-      config.validate();
-      final budget = payload == _Payload.metadata ? const Duration(seconds: 15) : const Duration(seconds: 60);
+      config?.validate();
+      final origin = config?.origin.origin ?? uri.origin;
+      if (script != null &&
+          (headers.length > 32 || body != null && (method != 'POST' || utf8.encode(body).length > 65536))) {
+        throw _unsafe;
+      }
+      final budget =
+          script?.timeout ?? (payload == _Payload.metadata ? const Duration(seconds: 15) : const Duration(seconds: 60));
       final elapsed = Stopwatch()..start();
       final outgoing = _headers(config, headers, authenticate);
       final credentials = {
-        if (config.secret.isNotEmpty) config.secret,
+        if (config != null && config.secret.isNotEmpty) config.secret,
         if (outgoing['authorization'] case final value?) value.split(' ').last,
         ?outgoing['x-api-key'],
         ?outgoing['cookie'],
@@ -180,7 +216,7 @@ final class MangaRemoteHttp {
       for (var redirects = 0; ; redirects++) {
         _checkPolicy(purpose);
         final direct = _directAllowed(config, uri);
-        if (uri.origin != config.origin.origin) {
+        if (uri.origin != origin) {
           if (sameOriginOnly) throw _unsafe;
           // 不把任何实例专用头、认证请求体或显式携带密钥的地址发给第三方。
           outgoing.removeWhere((key, _) => key != 'accept' && key != 'accept-encoding');
@@ -189,7 +225,7 @@ final class MangaRemoteHttp {
           }
         }
         _checkCooldown(uri.host);
-        final slot = _Slot(config.instanceId, uri.host, purpose, cancel);
+        final slot = _Slot(config?.instanceId ?? script!.source, uri.host, purpose, cancel);
         final MangaRemoteResponse response;
         try {
           if (_closed) throw _cancelled;
@@ -201,18 +237,19 @@ final class MangaRemoteHttp {
           _checkCooldown(uri.host);
           final remaining = budget - elapsed.elapsed;
           if (remaining <= Duration.zero) throw TimeoutException('图源请求超时');
+          script?.authorize(uri, method, _now().toUtc());
           final transport = direct ? _direct : _public;
           if (payload == _Payload.metadata) {
             final result = await transport.send(
               method,
               uri,
               timeout: remaining,
-              limit: metadataLimit,
+              limit: script == null ? metadataLimit : 2 << 20,
               headers: outgoing,
               body: body,
               followRedirects: false,
               cancel: slot.stop.future,
-              logUri: _logMetadata,
+              logUri: script == null ? _logMetadata : Uri(path: '/manga/script/metadata'),
             );
             response = (bytes: result.bodyBytes, headers: result.headers, uri: uri, statusCode: result.statusCode);
           } else {
@@ -226,7 +263,7 @@ final class MangaRemoteHttp {
               headers: outgoing,
               followRedirects: false,
               cancel: slot.stop.future,
-              logUri: _logPage,
+              logUri: script == null ? _logPage : Uri(path: '/manga/script/page'),
               onHeaders: (head) =>
                   head.statusCode == 200 ? CampusHttpStreamDecision.accept : CampusHttpStreamDecision.reject,
               onChunk: buffer.add,
@@ -250,7 +287,7 @@ final class MangaRemoteHttp {
           _pump();
         }
         if (!_redirects.contains(response.statusCode)) {
-          _checkResponse(response, payload);
+          _checkResponse(response, payload, script != null);
           return response;
         }
         final location = response.headers['location'];
@@ -277,7 +314,7 @@ final class MangaRemoteHttp {
     }
   }
 
-  static void _checkResponse(MangaRemoteResponse response, _Payload payload) {
+  static void _checkResponse(MangaRemoteResponse response, _Payload payload, bool script) {
     final status = response.statusCode;
     if (status == 401 || status == 403) {
       throw MangaRemoteException('请检查图源授权', code: MangaErrorCode.unauthorized, statusCode: status);
@@ -289,6 +326,7 @@ final class MangaRemoteHttp {
     final data = response.bytes;
     final length = int.tryParse(response.headers['content-length'] ?? '');
     if (length != null && data.length != length) throw _invalid;
+    if (script && payload == _Payload.metadata) return;
     final mime = response.headers['content-type']?.toLowerCase();
     final start = utf8.decode(data.take(256).toList(), allowMalformed: true).trimLeft().toLowerCase();
     if (mime?.startsWith('text/html') == true || start.startsWith('<!doctype html') || start.startsWith('<html')) {
