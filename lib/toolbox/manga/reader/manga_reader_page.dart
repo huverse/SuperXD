@@ -16,6 +16,7 @@ import 'package:superxd/domain/manga_reader_geometry.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -59,7 +60,7 @@ enum _PageAction { cover, save }
 
 typedef _Window = (DisplayOrientationRequest, DisplayUiChrome);
 
-class _MangaReaderPageState extends State<MangaReaderPage> {
+class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProviderStateMixin {
   late final _reader = MangaReaderController(
     service: widget.service,
     chapterId: widget.chapterId,
@@ -70,11 +71,20 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
       if (mounted && !_leaving) showCampusToast(context, message);
     },
   );
-  late final _overlay = MangaReaderOverlay(service: widget.service, controller: _reader, onBack: _back, onSettings: _settings);
+  late final AnimationController _hud;
+  late final _overlay = MangaReaderOverlay(
+    service: widget.service,
+    controller: _reader,
+    onBack: _back,
+    onSettings: _settings,
+  );
+  bool _reduceMotion = false;
   final _viewportKey = GlobalKey();
   late final _display = widget.runtime.displayOrientation;
   late final AppLifecycleListener _lifecycle;
   final _owner = Object();
+  // 设备层会在归还最后一个方向租约时自动解除同一 owner 的保护。隐身需要独立保留到退场结束。
+  final _privacyOwner = Object();
   final _leases = <DisplayLease>{};
   DisplayLease? _active;
   _Window? _window;
@@ -86,6 +96,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
   bool _privacyFailed = false;
   int _privacyGeneration = 0;
   bool _leaving = false;
+  MediaQueryData? _readerMedia;
   bool _foreground = true;
   bool _resumed = true;
   bool _visible = true;
@@ -113,6 +124,10 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
   @override
   void initState() {
     super.initState();
+    _hud = AnimationController(vsync: this, duration: const Duration(milliseconds: 200), value: 1)
+      ..addStatusListener((status) {
+        if (status == AnimationStatus.dismissed) setState(() {});
+      });
     _last = _state;
     _reader.addListener(_changed);
     _lifecycle = AppLifecycleListener(onStateChange: _lifecycleChanged);
@@ -129,6 +144,8 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _reduceMotion = MediaQuery.disableAnimationsOf(context);
+    if (_reduceMotion && _hud.isAnimating) _hud.value = _reader.overlayVisible ? 1 : 0;
     // 回到前台时密码锁可能仍遮住整条阅读路由。通过解锁后再恢复计时与常亮。
     _visible = TickerMode.valuesOf(context).enabled;
     _syncForeground();
@@ -144,6 +161,15 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
 
   void _changed() {
     if (_leaving || _last == _state) return;
+    if (_reader.overlayVisible != _hud.isForwardOrCompleted) {
+      if (_reduceMotion) {
+        _hud.value = _reader.overlayVisible ? 1 : 0;
+      } else if (_reader.overlayVisible) {
+        unawaited(_hud.animateTo(1, curve: Curves.easeOutCubic));
+      } else {
+        unawaited(_hud.animateBack(0, curve: Curves.easeOutCubic));
+      }
+    }
     setState(() => _last = _state);
     if (!_loaded) {
       _retained = false;
@@ -184,7 +210,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
     unawaited(_rotate(display, next, ++_windowGeneration));
   }
 
-  // 新租约生效后才归还旧租约，避免中间恢复竖屏或意外撤掉同一 owner 的隐身保护。
+  // 新租约生效后才归还旧租约，避免中间恢复竖屏。
   Future<void> _rotate(DisplayOrientationPort display, _Window request, int generation) async {
     DisplayLease? lease;
     try {
@@ -231,7 +257,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
     try {
       final display = _display;
       if (display == null && campusIsAndroid) throw StateError('缺少窗口保护');
-      await display?.setPrivacyCaptureSuppressed(_owner, true);
+      await display?.setPrivacyCaptureSuppressed(_privacyOwner, true);
       if (_leaving || generation != _privacyGeneration) return;
       setState(() => _protected = true);
     } catch (error, stack) {
@@ -243,7 +269,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
 
   Future<void> _unprotect() async {
     final display = _display;
-    if (display != null) await _attempt('restore_capture', () => display.setPrivacyCaptureSuppressed(_owner, false));
+    if (display != null) await _attempt('restore_capture', () => display.setPrivacyCaptureSuppressed(_privacyOwner, false));
   }
 
   void _updateScreen() {
@@ -272,6 +298,9 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
   void _leave() {
     if (_leaving) return;
     _leaving = true;
+    for (final lease in _leases.toList()) {
+      unawaited(_release(lease));
+    }
     // 返回键与返回手势都在退场开始时停表并提交一次进度，纹理留到退场结束。
     _reader.setForeground(false, keepTextures: true);
     _updateScreen();
@@ -282,11 +311,9 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
     _reader.removeListener(_changed);
     _lifecycle.dispose();
     _leave();
+    _hud.dispose();
     // 隐身状态贯穿整个退场动画。等页面从树中移除后再退出安全窗口。
     if (_privacyGeneration > 0) unawaited(_unprotect());
-    for (final lease in _leases.toList()) {
-      unawaited(_release(lease));
-    }
     final onClosed = widget.onClosed;
     unawaited(
       _attempt('close', () async {
@@ -480,7 +507,14 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
   }
 
   @override
-  Widget build(BuildContext context) => PopScope<void>(
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    // 归还租约后系统栏已恢复，仍在退场的画布和工具栏沿用最后一帧的安全区。
+    if (!_leaving || _readerMedia?.size != media.size) _readerMedia = media;
+    return MediaQuery(data: _readerMedia!, child: Builder(builder: _surface));
+  }
+
+  Widget _surface(BuildContext context) => PopScope<void>(
     onPopInvokedWithResult: (didPop, result) {
       if (didPop) _leave();
     },
@@ -503,8 +537,19 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
               if (!_ready)
                 _placeholder(context)
               else ...[
-                if (_reader.overlayVisible) _overlay,
-                if (_showInfo) _InfoBar(page: _reader.pageIndex + 1, total: _reader.pageCount),
+                if (!_hud.isDismissed)
+                  IgnorePointer(
+                    ignoring: !_reader.overlayVisible,
+                    child: ExcludeSemantics(
+                      excluding: !_reader.overlayVisible,
+                      child: CampusOverlayReveal(animation: _hud, child: _overlay),
+                    ),
+                  ),
+                if (_showInfo)
+                  FadeTransition(
+                    opacity: ReverseAnimation(_hud),
+                    child: _InfoBar(page: _reader.pageIndex + 1, total: _reader.pageCount),
+                  ),
                 if (_reader.tapZonePreviewVisible)
                   Padding(
                     padding: _insets(context),

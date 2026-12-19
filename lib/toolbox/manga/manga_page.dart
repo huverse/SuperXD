@@ -93,7 +93,9 @@ class _MangaPageState extends State<MangaPage> {
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<MangaService>(
+  Widget build(BuildContext context) => MangaStableInsets(child: _content());
+
+  Widget _content() => FutureBuilder<MangaService>(
     future: _ready,
     builder: (context, snapshot) {
       final service = snapshot.connectionState == ConnectionState.done ? snapshot.data : null;

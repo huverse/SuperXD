@@ -11,6 +11,7 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
@@ -126,13 +127,15 @@ class MangaHistoryView extends StatelessWidget {
       title: row.title,
       coverPath: row.coverPath,
       history: true,
-      subtitle: Row(
-        children: [
-          CampusIcon(CampusIcons.resume, color: palette.accentText, size: 16),
-          const SizedBox(width: CampusGap.tight),
-          Flexible(child: Text(row.chapterName, maxLines: 1, overflow: TextOverflow.ellipsis)),
-          Text(' · ${formatCampusClock(time)}', maxLines: 1),
-        ],
+      subtitle: LayoutBuilder(
+        builder: (context, box) {
+          final clock = formatCampusClock(time);
+          final chapter = Text(row.chapterName, maxLines: 1, overflow: TextOverflow.ellipsis);
+          if (box.maxWidth < campusTextWidth(context, '第1话 · $clock')) {
+            return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [chapter, Text(clock)]);
+          }
+          return Row(children: [Flexible(child: chapter), Text(' · $clock', maxLines: 1)]);
+        },
       ),
       trailing: Builder(
         builder: (anchor) => IconButton(
@@ -289,6 +292,13 @@ class MangaActivityRow extends StatelessWidget {
   final bool history;
   final bool read;
 
+  void _resume(BuildContext context) => Navigator.push(
+    context,
+    CampusPageRoute<void>(
+      builder: (_) => MangaReaderPage(runtime: runtime, service: service, chapterId: chapterId),
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
@@ -303,12 +313,7 @@ class MangaActivityRow extends StatelessWidget {
       button: true,
       label: history ? '继续阅读' : read ? '已读' : '未读',
       child: InkWell(
-        onTap: () => Navigator.push(
-          context,
-          CampusPageRoute<void>(
-            builder: (_) => MangaReaderPage(runtime: runtime, service: service, chapterId: chapterId),
-          ),
-        ),
+        onTap: () => _resume(context),
         child: Padding(
           padding: EdgeInsets.fromLTRB(
             history ? CampusGap.large : CampusGap.medium,
@@ -371,6 +376,12 @@ class MangaActivityRow extends StatelessWidget {
                   ],
                 ),
               ),
+              if (history)
+                IconButton(
+                  tooltip: '继续阅读',
+                  onPressed: () => _resume(context),
+                  icon: CampusIcon(CampusIcons.resume, color: palette.primary),
+                ),
               ?trailing,
             ],
           ),

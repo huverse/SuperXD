@@ -18,14 +18,20 @@ import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_history_view.dart';
+import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_overlay.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_viewport.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
@@ -121,6 +127,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   var probe = const MangaReaderPageProbe(width: 256, height: 416);
   MangaChapterAnchor? anchor;
   int? recent;
+  int chapterCount = 2;
   int missingAfter = 0;
   Exception? pageError;
   final handles = <_Page>[];
@@ -156,7 +163,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     MangaChapterFilter filter = const MangaChapterFilter(),
     int offset = 0,
     int limit = 100,
-  }) async => [_chapter(1), _chapter(2)];
+  }) async => List.generate(chapterCount, (i) => _chapter(i + 1)).skip(offset).take(limit).toList();
 
   @override
   Future<List<MangaHistoryRecord>> history({String query = '', int offset = 0, int limit = 100}) async => [
@@ -341,6 +348,180 @@ void main() {
     expect(workspace.handles.where((handle) => !handle.closed), isEmpty);
     expect(awake.on, isFalse);
   }
+
+  testWidgets('入退沉浸时保留安全区，打开键盘时按系统避让，调整窗口后重新采样', (tester) async {
+    const content = SizedBox(key: ValueKey('内容'));
+    Future<EdgeInsets> padding(MediaQueryData media) async {
+      await tester.pumpWidget(MediaQuery(data: media, child: const MangaStableInsets(child: content)));
+      return MediaQuery.paddingOf(tester.element(find.byWidget(content)));
+    }
+
+    const safe = EdgeInsets.only(top: 30, bottom: 24);
+    const window = MediaQueryData(size: Size(400, 800));
+    expect(await padding(window.copyWith(padding: const EdgeInsets.only(top: 30), viewPadding: safe)), safe);
+    final element = tester.element(find.byWidget(content));
+    expect(await padding(window), safe);
+    expect(await padding(window.copyWith(viewInsets: const EdgeInsets.only(bottom: 220))), EdgeInsets.zero);
+    expect(await padding(window), safe);
+    expect(tester.element(find.byWidget(content)), same(element));
+    expect(await padding(window.copyWith(size: const Size(800, 400))), EdgeInsets.zero);
+  });
+
+  testWidgets('阅读玻璃栏内用无边框按钮，收起立刻穿透，滑动渐隐结束卸载，再打开滑入', (tester) async {
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    final hud = find.byType(MangaReaderOverlay);
+    final top = find.byTooltip('返回');
+    final bottom = find.byTooltip('阅读模式');
+    final header = find.ancestor(of: top, matching: find.byType(CampusOverlayGlass));
+    expect(header, findsOneWidget);
+    expect(find.descendant(of: header, matching: find.byType(CampusGlassCircleButton)), findsNothing);
+    expect(find.descendant(of: header, matching: find.byType(IconButton)), findsNWidgets(2));
+    final topY = tester.getCenter(top).dy;
+    final bottomY = tester.getCenter(bottom).dy;
+    final opacity = CampusOverlayReveal.maybeOf(tester.element(hud))!;
+    reader.toggleOverlay();
+    await tester.pump();
+    expect(top.hitTestable(), findsNothing);
+    expect(bottom.hitTestable(), findsNothing);
+    expect(find.ancestor(of: hud, matching: find.byWidgetPredicate((w) => w is ExcludeSemantics && w.excluding)), findsWidgets);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(opacity.value, inExclusiveRange(0, 1));
+    expect(tester.getCenter(top).dy, lessThan(topY));
+    expect(tester.getCenter(bottom).dy, greaterThan(bottomY));
+    // AnimationController 在超过 200ms 后的第一帧派发 dismissed。
+    await tester.pump(const Duration(milliseconds: 101));
+    expect(opacity.status, AnimationStatus.dismissed);
+    expect(hud, findsNothing);
+    expect(top, findsNothing);
+    reader.toggleOverlay();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(opacity.value, inExclusiveRange(0, 1));
+    expect(tester.getCenter(top).dy, lessThan(topY));
+    expect(tester.getCenter(bottom).dy, greaterThan(bottomY));
+    await tester.pump(const Duration(milliseconds: 101));
+    expect(opacity.status, AnimationStatus.completed);
+    expect(tester.getCenter(top).dy, topY);
+    expect(tester.getCenter(bottom).dy, bottomY);
+    await close(tester);
+  });
+
+  testWidgets('减少动画时阅读栏同帧收起和显示', (tester) async {
+    await open(tester, home: MediaQuery(
+      data: const MediaQueryData(size: Size(412, 820), disableAnimations: true),
+      child: MangaReaderPage(runtime: runtime, service: service, chapterId: 1),
+    ));
+    final reader = _reader(tester);
+    reader.toggleOverlay();
+    await tester.pump();
+    expect(find.byType(MangaReaderOverlay), findsNothing);
+    reader.toggleOverlay();
+    await tester.pump();
+    expect(find.byTooltip('返回').hitTestable(), findsOneWidget);
+    await close(tester);
+  });
+
+  testWidgets('进度条两侧按阅读方向显示当前页和总页数，跳页后同步', (tester) async {
+    await open(tester, narrow: true);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    expect(tester.getRect(_progress).left - tester.getRect(find.text('1')).right, greaterThanOrEqualTo(8));
+    expect(tester.getRect(find.text('7')).left - tester.getRect(_progress).right, greaterThanOrEqualTo(8));
+    await reader.updateBook(reader.book.copyWith(mode: MangaReadingMode.rtl));
+    await _settle(tester);
+    reader.jumpToPage(2);
+    await _tile(tester, workspace, 2);
+    await _settle(tester);
+    expect(tester.getCenter(find.text('7')).dx, lessThan(tester.getRect(_progress).left));
+    expect(tester.getCenter(find.text('3')).dx, greaterThan(tester.getRect(_progress).right));
+    await close(tester);
+  });
+
+  testWidgets('单章目录贴合内容，长目录限高且可继续滚动加载', (tester) async {
+    workspace.chapterCount = 1;
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    await _tap(tester, find.byTooltip('章节目录'));
+    final panel = find.byType(CampusSheetPanel);
+    expect(find.byKey(const ValueKey('manga-reader-chapter-1')), findsOneWidget);
+    expect(tester.getSize(panel).height, lessThan(220));
+    await _tap(tester, find.byTooltip('关闭'));
+    workspace.chapterCount = 70;
+    await _tap(tester, find.byTooltip('章节目录'));
+    expect(tester.getSize(panel).height, inExclusiveRange(300, 600));
+    final list = find.descendant(of: panel, matching: find.byType(Scrollable));
+    await tester.scrollUntilVisible(find.text('合成第70话'), 420, scrollable: list);
+    await _settle(tester);
+    expect(find.text('合成第70话').hitTestable(), findsOneWidget);
+    await _tap(tester, find.byTooltip('关闭'));
+    await close(tester);
+  });
+
+  testWidgets('弹层空列表按内容收缩，搜索栏平滑展开并遵守减少动画设置', (tester) async {
+    Widget sheet({required bool search, bool reduced = false}) => MaterialApp(
+      theme: campusTheme(),
+      home: Builder(
+        builder: (context) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(disableAnimations: reduced),
+          child: Material(
+            child: Align(
+              alignment: Alignment.bottomCenter,
+              child: MangaPagedList<String>(
+                service: service,
+                shrinkWrap: true,
+                searching: search,
+                hint: '搜索',
+                load: (_, _, _) async => [],
+                sliverBuilder: (_, _) => const SliverToBoxAdapter(),
+                emptyBuilder: (_, _) => const Text('暂无章节'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    double height() => tester.getSize(find.byType(MangaPagedList<String>)).height;
+    await tester.pumpWidget(sheet(search: false));
+    await tester.pumpAndSettle();
+    final collapsed = height();
+    expect(collapsed, lessThan(140));
+    await tester.pumpWidget(sheet(search: true));
+    await tester.pump(const Duration(milliseconds: 80));
+    final during = height();
+    await tester.pump(const Duration(milliseconds: 140));
+    expect(during, inExclusiveRange(collapsed, height()));
+    await tester.pumpWidget(sheet(search: false, reduced: true));
+    expect(height(), collapsed);
+  });
+
+  testWidgets('隐身退场首帧释放窗口租约，防截屏持续到页面移除', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(incognito: true);
+    await open(tester, home: Scaffold(body: MangaHistoryView(runtime: runtime, service: service)));
+    await _tap(tester, find.text('合成第2话'));
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    final lease = display.leases.last;
+    final owner = display.privacy.single.$1;
+    expect(lease.owner, isNot(same(owner)), reason: '最后一份租约释放时设备层会撤销同一 owner 的防截屏');
+    final page = find.byType(MangaReaderPage);
+    double dockY() => tester.getCenter(_progress).dy - tester.getTopLeft(page).dy;
+    final before = dockY();
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pump();
+    expect(_viewport, findsOneWidget);
+    expect(lease.released, isTrue);
+    expect(display.privacy, [(owner, true)]);
+    tester.view.viewPadding = const FakeViewPadding(top: 32, bottom: 24);
+    tester.view.padding = tester.view.viewPadding;
+    await tester.pump(const Duration(milliseconds: 32));
+    expect(dockY(), closeTo(before, .01));
+    await _settle(tester);
+    await _waitForClose(tester, reader);
+    expect(display.privacy, [(owner, true), (owner, false)]);
+    await close(tester);
+  });
 
   for (final (mode, drag) in [
     (MangaReadingMode.ltr, const Offset(-220, 0)),

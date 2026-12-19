@@ -524,8 +524,11 @@ void _integration() {
     await _tap(tester, find.text('列表'));
     await _tap(tester, find.byTooltip('筛选与排序'));
     expect(find.text('应用'), findsNothing);
-    await _tap(tester, find.text('包含').first);
-    await _tap(tester, find.text('降序'));
+    await _tap(tester, find.text('未读'));
+    expect(find.text('包含'), findsOneWidget);
+    await _tap(tester, find.text('排序'));
+    await _tap(tester, find.text('书名'));
+    expect(find.text('降序'), findsOneWidget);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     await _until(tester, () => find.text(_other).evaluate().isEmpty, '未读筛选排除了没有章节的漫画');
@@ -542,6 +545,26 @@ void _integration() {
     await tester.enterText(find.byType(TextField), 'author:作者甲 AND unread:>=2');
     await tester.pump(const Duration(milliseconds: 300));
     await _see(tester, find.text(_title));
+  });
+
+  checkPage('书架全选与反选只作用于当前分类已加载的漫画', (tester) async {
+    await open(tester);
+    await tester.longPress(cover(_title));
+    await _see(tester, find.text('已选 1 本'));
+    await _tap(tester, find.byTooltip('反选'));
+    expect(tester.widget<MangaCoverTile>(cover(_title)).selected, isFalse);
+    expect(tester.widget<MangaCoverTile>(cover(_other)).selected, isTrue);
+    await _tap(tester, find.byTooltip('全选'));
+    await _see(tester, find.text('已选 2 本'));
+    await _tap(tester, find.byTooltip('反选'));
+    await _see(tester, find.text('已选 0 本'));
+    await _tap(tester, find.text('短篇'));
+    await _until(tester, () => find.byType(MangaCoverTile).evaluate().length == 1, '等待短篇分类');
+    await _tap(tester, find.byTooltip('全选'));
+    await _see(tester, find.text('已选 1 本'));
+    await tester.binding.handlePopRoute();
+    await _see(tester, find.byTooltip('书架操作'));
+    expect(find.byTooltip('反选'), findsNothing);
   });
 
   checkPage('书架多选保留部分分类，用户勾选后统一分配', (tester) async {

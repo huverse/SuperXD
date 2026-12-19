@@ -119,6 +119,37 @@ class _Calendar extends StatefulWidget {
 
 class _CalendarState extends State<_Calendar> {
   late int _selected = widget.days.length - 1;
+  final _weeks = ScrollController();
+
+  @override
+  void dispose() {
+    _weeks.dispose();
+    super.dispose();
+  }
+
+  Widget _fade(BuildContext context, Widget? child) => ShaderMask(
+    blendMode: BlendMode.dstIn,
+    shaderCallback: (bounds) {
+      // reverse 使最新一周在右边。绘制时再读滚动范围，初次布局及窗口变化都能取到正确尺寸。
+      if (!_weeks.hasClients || !_weeks.position.hasContentDimensions || bounds.width <= 0) {
+        return const LinearGradient(colors: [Colors.white, Colors.white]).createShader(bounds);
+      }
+      final position = _weeks.position;
+      final reversed = position.axisDirection == AxisDirection.left;
+      Color edge(double remaining) =>
+          Colors.white.withValues(alpha: 1 - (remaining / (bounds.width * .08)).clamp(0.0, 1.0));
+      return LinearGradient(
+        stops: const [0, .08, .92, 1],
+        colors: [
+          edge(reversed ? position.extentAfter : position.extentBefore),
+          Colors.white,
+          Colors.white,
+          edge(reversed ? position.extentBefore : position.extentAfter),
+        ],
+      ).createShader(bounds);
+    },
+    child: child,
+  );
 
   void _select(int index) {
     if (index >= 0 && index < widget.days.length) setState(() => _selected = index);
@@ -158,36 +189,41 @@ class _CalendarState extends State<_Calendar> {
             ),
             const SizedBox(width: CampusGap.small),
             Expanded(
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                reverse: true,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SizedBox(
-                      width: width,
-                      height: campusTextHeight(context, '12月') + CampusGap.tight,
-                      child: Stack(
-                        children: [
-                          for (var i = 0; i < days.length; i++)
-                            if (days[i].day.endsWith('-01'))
-                              Positioned(
-                                left: ((i + start) ~/ 7) * cell,
-                                child: Text('${int.parse(days[i].day.substring(5, 7))}月'),
-                              ),
-                        ],
+              child: ListenableBuilder(
+                listenable: _weeks,
+                builder: _fade,
+                child: SingleChildScrollView(
+                  controller: _weeks,
+                  scrollDirection: Axis.horizontal,
+                  reverse: true,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SizedBox(
+                        width: width,
+                        height: campusTextHeight(context, '12月') + CampusGap.tight,
+                        child: Stack(
+                          children: [
+                            for (var i = 0; i < days.length; i++)
+                              if (days[i].day.endsWith('-01'))
+                                Positioned(
+                                  left: ((i + start) ~/ 7) * cell,
+                                  child: Text('${int.parse(days[i].day.substring(5, 7))}月'),
+                                ),
+                          ],
+                        ),
                       ),
-                    ),
-                    GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      excludeFromSemantics: true,
-                      onTapUp: (event) {
-                        final p = event.localPosition;
-                        _select((p.dx ~/ cell) * 7 + (p.dy ~/ cell) - start);
-                      },
-                      child: CustomPaint(key: const ValueKey('manga-heatmap'), painter: grid, size: Size(width, cell * 7)),
-                    ),
-                  ],
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        excludeFromSemantics: true,
+                        onTapUp: (event) {
+                          final p = event.localPosition;
+                          _select((p.dx ~/ cell) * 7 + (p.dy ~/ cell) - start);
+                        },
+                        child: CustomPaint(key: const ValueKey('manga-heatmap'), painter: grid, size: Size(width, cell * 7)),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),

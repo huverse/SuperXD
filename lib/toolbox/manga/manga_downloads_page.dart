@@ -316,7 +316,24 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
           sliver: SliverToBoxAdapter(child: _quota(prefs, usage)),
         ),
         if (tasks.isEmpty)
-          const SliverToBoxAdapter(child: Center(child: Text('暂无下载任务')))
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.all(CampusGap.section),
+              child: Column(
+                children: [
+                  CampusIcon(CampusIcons.download, size: 36, color: CampusPalette.of(context).onSurfaceVariant),
+                  const SizedBox(height: CampusGap.medium),
+                  Text('暂无下载任务', style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: CampusGap.tight),
+                  Text(
+                    '在远端或扩展漫画详情页可离线缓存章节',
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant),
+                  ),
+                ],
+              ),
+            ),
+          )
         else
           SliverPadding(
             padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),

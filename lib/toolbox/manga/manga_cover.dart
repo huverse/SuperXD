@@ -15,6 +15,29 @@ import 'package:superxd/theme/wallpaper_tone.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 const _inset = CampusGap.tight + CampusGap.hairline;
+const _badgeFont = 11.5;
+const _badgeIcon = 13.0;
+const _badgeGap = 3.0;
+const _badgePadding = EdgeInsets.symmetric(horizontal: 5.5, vertical: 2);
+
+/// 并排放封面和书名时平衡折行，超出三行仍按整列宽度截断。
+class MangaBookTitle extends StatelessWidget {
+  const MangaBookTitle(this.title, {super.key, this.style});
+  final String title;
+  final TextStyle? style;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, bounds) {
+      final painter = campusTextPainter(context, title, style: style, maxWidth: bounds.maxWidth, maxLines: 3);
+      final overflow = painter.didExceedMaxLines;
+      painter.dispose();
+      return overflow
+          ? Text(title, style: style, maxLines: 3, overflow: TextOverflow.ellipsis)
+          : BalancedText(title, style: style);
+    },
+  );
+}
 
 /// 网格、章节缩略图和详情共用同一套本机封面读取与边框。仅紧凑模式把书名放在图内。
 class MangaCoverTile extends StatelessWidget {
@@ -60,7 +83,11 @@ class MangaCoverTile extends StatelessWidget {
     final text = Theme.of(context).textTheme.bodyMedium!.copyWith(color: Colors.white, fontWeight: FontWeight.w600);
     final hasBadge = unread > 0 || offline > 0 || local || language.isNotEmpty;
     final lineHeight = campusTextHeight(context, '字', style: text);
-    final badgeHeight = hasBadge ? math.max(22.0, lineHeight) : 0.0;
+    final badgeStyle = text.copyWith(
+      fontSize: _badgeFont, fontWeight: FontWeight.w700, height: 1.2,
+      fontFeatures: const [ui.FontFeature.tabularFigures()],
+    );
+    final badgeHeight = hasBadge ? math.max(20.0, campusTextHeight(context, '字', style: badgeStyle) + _badgePadding.vertical) : 0.0;
     final fallback = fallbackTitle == null ? (plainPlaceholder ? const SizedBox.shrink() : null) : Padding(
       padding: EdgeInsets.fromLTRB(
         CampusGap.tight, badgeHeight + _inset, CampusGap.tight, titleInset + CampusGap.tight,
@@ -104,7 +131,7 @@ class MangaCoverTile extends StatelessWidget {
             top: _inset,
             child: Align(
               alignment: AlignmentDirectional.centerStart,
-              child: _badge(context, text, badgeHeight),
+              child: _badge(context, badgeStyle, badgeHeight),
             ),
           ),
         if (selected != null)
@@ -164,40 +191,33 @@ class MangaCoverTile extends StatelessWidget {
     );
   }
 
-  Widget _badge(BuildContext context, TextStyle style, double lineHeight) {
+  Widget _badge(BuildContext context, TextStyle style, double height) {
+    final palette = CampusPalette.of(context);
+    final dark = Colors.black.withValues(alpha: .68);
     final count = unread > 999 ? '999+' : '$unread';
+    Widget pill(Color fill, Widget child) => Container(
+      constraints: BoxConstraints(minWidth: 22, minHeight: height),
+      padding: _badgePadding,
+      decoration: BoxDecoration(color: fill, borderRadius: BorderRadius.circular(6)),
+      child: Center(widthFactor: 1, heightFactor: 1, child: child),
+    );
     final entries = [
-      if (unread > 0) Text(count, style: style, maxLines: 1),
-      if (language.isNotEmpty) Text(language, style: style, maxLines: 1, overflow: TextOverflow.ellipsis),
-      if (offline > 0) const CampusIcon(CampusIcons.download, size: 14, color: Colors.white),
-      if (local) const CampusIcon(CampusIcons.folder, size: 14, color: Colors.white),
+      // 深色主题的 primary 用于深底文字，白字角标改用同色系的深色填充。
+      if (unread > 0) pill(palette.isDark ? palette.accent : palette.primary, Text(count, style: style, maxLines: 1)),
+      if (offline > 0) pill(Colors.black.withValues(alpha: .72), const CampusIcon(CampusIcons.download, size: _badgeIcon, color: Colors.white)),
+      if (local) pill(dark, const CampusIcon(CampusIcons.folder, size: _badgeIcon, color: Colors.white)),
+      if (language.isNotEmpty) pill(dark, Text(language, style: style, maxLines: 1)),
     ];
-    return Container(
-      constraints: const BoxConstraints(minWidth: 22, minHeight: 22),
-      decoration: ShapeDecoration(color: Colors.black.withValues(alpha: .62), shape: const StadiumBorder()),
-      padding: const EdgeInsets.symmetric(horizontal: _inset),
-      child: LayoutBuilder(
-        builder: (context, box) {
-          if (box.maxWidth <= 0) return const SizedBox.shrink();
-          // 密集列数下不让多行角标盖住无封面书名或续读按钮。
-          final width = (unread > 0 ? campusTextWidth(context, count, style: style) : 0) +
-              (language.isNotEmpty ? campusTextWidth(context, language, style: style) : 0) +
-              (offline > 0 ? 14 : 0) + (local ? 14 : 0) + (entries.length - 1) * CampusGap.hairline;
-          if (width > box.maxWidth && (fallbackTitle != null || box.maxWidth < lineHeight * 3)) {
-            return SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(mainAxisSize: MainAxisSize.min, spacing: CampusGap.hairline, children: entries),
-            );
-          }
-          return Wrap(
-            spacing: CampusGap.hairline,
-            runSpacing: CampusGap.hairline,
-            alignment: WrapAlignment.center,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: entries,
-          );
-        },
-      ),
+    return LayoutBuilder(
+      builder: (context, box) {
+        if (box.maxWidth <= 0) return const SizedBox.shrink();
+        // 密集列数下只滚动角标，不换行遮住无封面书名或续读按钮。
+        double width(String label) => math.max(22.0, campusTextWidth(context, label, style: style) + _badgePadding.horizontal);
+        final needed = (unread > 0 ? width(count) : 0) + (language.isNotEmpty ? width(language) : 0) +
+            ((offline > 0 ? 1 : 0) + (local ? 1 : 0)) * (_badgeIcon + _badgePadding.horizontal) + (entries.length - 1) * _badgeGap;
+        final row = Row(mainAxisSize: MainAxisSize.min, spacing: _badgeGap, children: entries);
+        return needed > box.maxWidth ? SingleChildScrollView(scrollDirection: Axis.horizontal, child: row) : row;
+      },
     );
   }
 }

@@ -229,6 +229,8 @@ final class MangaRemoteMangaItem {
     this.status,
     this.tags = const {},
     this.author,
+    this.coverPath,
+    this.inLibrary = false,
   });
   final String id;
   final String title;
@@ -236,6 +238,10 @@ final class MangaRemoteMangaItem {
   final MangaStatus? status;
   final Set<String> tags;
   final String? author;
+
+  /// 只接收工作区核验过的本机封面，图源返回的链接不能作为文件路径。
+  final String? coverPath;
+  final bool inLibrary;
 }
 
 final class MangaRemoteChapterItem {

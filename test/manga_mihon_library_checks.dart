@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -11,10 +12,12 @@ import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
+import 'package:superxd/toolbox/manga/manga_library_settings.dart';
 import 'package:superxd/toolbox/manga/manga_library_tiles.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -143,6 +146,78 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     expect(find.byTooltip('继续阅读'), findsNothing);
   });
 
+  testWidgets('未读与本地各有独立角标，极窄列只横向滚动角标', (tester) async {
+    Future<void> show(double width) async {
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(body: Center(child: SizedBox(
+          width: width,
+          child: const MangaCoverTile(path: null, unread: 1, local: true),
+        ))),
+      ));
+    }
+    await show(110);
+    final cover = find.byType(MangaCoverTile);
+    Finder pill(Finder child) => find.ancestor(of: child, matching: find.byType(Container)).first;
+    final number = pill(find.text('1'));
+    final folder = pill(find.byIcon(CampusIcons.folder));
+    expect(tester.getRect(folder).left - tester.getRect(number).right, 3);
+    expect(tester.getCenter(folder).dy, tester.getCenter(number).dy);
+    final palette = CampusPalette.of(tester.element(cover));
+    expect((tester.widget<Container>(number).decoration! as BoxDecoration).color, palette.primary);
+    expect((tester.widget<Container>(folder).decoration! as BoxDecoration).color, Colors.black.withValues(alpha: .68));
+    await show(42);
+    final scroll = find.descendant(of: cover, matching: find.byType(SingleChildScrollView));
+    expect(tester.widget<SingleChildScrollView>(scroll).scrollDirection, Axis.horizontal);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('书架写入期间跨栏连点，关闭弹层后仍分别保存最后的筛选排序与显示设置', (tester) async {
+    narrow(tester);
+    final first = Completer<bool>();
+    final filters = <MangaLibraryPreferences>[];
+    final settings = <MangaModuleSettings>[];
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(body: MangaLibrarySettings(
+        initial: const MangaLibraryPreferences(downloadedOnly: true),
+        moduleSettings: const MangaModuleSettings(),
+        favorite: true,
+        onChanged: (value, _) async {
+          filters.add(value);
+          return filters.length == 1 ? first.future : true;
+        },
+        onModuleSettingsChanged: (value) async {
+          settings.add(value);
+          return true;
+        },
+      )),
+    ));
+    await tester.tapWhenReady(find.text('已离线'));
+    expect(filters, isEmpty);
+    await tester.tapWhenReady(find.text('未读'));
+    await tester.tapWhenReady(find.text('未读'));
+    await tester.tapWhenReady(find.text('排序'));
+    expect(find.byType(MangaSortRow), findsNWidgets(MangaSort.values.length));
+    await tester.tapWhenReady(find.text('最近阅读'));
+    await tester.tapWhenReady(find.text('最近阅读'));
+    await tester.tapWhenReady(find.text('显示'));
+    await tester.tapWhenReady(find.byTooltip('增加列数'));
+    await tester.tapWhenReady(find.byTooltip('增加列数'));
+    await tester.tapWhenReady(find.text('未读角标'));
+    expect(filters.single.unread, MangaFilter.include);
+    expect(settings, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    first.complete(true);
+    await tester.pump();
+    expect(filters, hasLength(2));
+    expect(filters.last.unread, MangaFilter.exclude);
+    expect(filters.last.sort, MangaSort.lastRead);
+    expect(filters.last.descending, isTrue);
+    expect(settings.single.portraitColumns, 3);
+    expect(settings.single.showUnreadBadge, isFalse);
+  });
+
   void checkShelf(String name, Future<void> Function(WidgetTester, MangaTestRuntime, MangaWorkspacePort) check) {
     testWidgets(name, (tester) async {
       narrow(tester);
@@ -187,6 +262,44 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     expect(count, findsNothing);
     expect(find.byIcon(CampusIcons.folder), findsNothing);
     expect(find.text('星图'), findsOneWidget);
+  });
+
+  checkShelf('显示页即时保存布局、列数、角标和续读，筛选重置不改显示设置', (tester, runtime, workspace) async {
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaPage(runtime: runtime)));
+    await tester.see(find.text('星图'));
+    expect(find.byIcon(CampusIcons.folder), findsNWidgets(2));
+    await tester.tapWhenReady(find.byTooltip('筛选与排序'));
+    await tester.tapWhenReady(find.text('显示'));
+    await tester.tapWhenReady(find.text('紧凑网格'));
+    await tester.tapWhenReady(find.text('纯封面'));
+    await tester.until(() => find.text('星图').evaluate().isEmpty, '实时切换纯封面');
+    await tester.tapWhenReady(find.byTooltip('增加列数'));
+    await tester.tapWhenReady(find.text('本地角标'));
+    await tester.tapWhenReady(find.text('快捷续读按钮'));
+    await tester.until(() => find.byTooltip('继续阅读').evaluate().length == 2, '书架仍在弹层下方实时刷新');
+    expect(find.byIcon(CampusIcons.folder), findsNothing);
+    final grid = tester.widget<SliverGrid>(find.byType(SliverGrid));
+    expect((grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount).crossAxisCount, 2);
+    await tester.tapWhenReady(find.text('筛选'));
+    for (final state in ['包含', '排除']) {
+      await tester.tapWhenReady(find.text('未读'));
+      expect(find.text(state), findsOneWidget);
+    }
+    await tester.tapWhenReady(find.text('未读'));
+    expect(find.text('排除'), findsNothing);
+    await tester.tapWhenReady(find.text('已完结'));
+    await tester.see(find.text('没有符合条件的漫画'));
+    await tester.tapWhenReady(find.text('重置'));
+    await tester.until(() => find.byTooltip('继续阅读').evaluate().length == 2, '清除筛选后恢复书目');
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    final prefs = await tester.resolve(workspace.preferences());
+    final settings = await tester.resolve(workspace.moduleSettings());
+    expect(prefs.view, MangaViewMode.coverOnly);
+    expect(prefs.completed, MangaFilter.any);
+    expect(settings.portraitColumns, 2);
+    expect(settings.showLocalBadge, isFalse);
+    expect(settings.showContinueButton, isTrue);
   });
 
   checkShelf('高级重置同时清除临时分类和未收藏范围', (tester, runtime, workspace) async {
