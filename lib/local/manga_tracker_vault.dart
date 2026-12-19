@@ -8,6 +8,9 @@ import 'package:superxd/domain/manga_tracker_models.dart';
 
 const _invalid = MangaRemoteException('追踪授权数据损坏', code: MangaErrorCode.corrupt);
 
+/// 进程被系统回收后仍可校验本次授权。state 只留摘要，回调和授权码不落盘。
+typedef MangaTrackerPendingAuth = ({String stateHash, String verifier, String clientId, DateTime expiresAt});
+
 /// 仅接收网关已核验的令牌。授权挑战与回调内容没有存储字段。
 final class MangaTrackerTokenRecord {
   const MangaTrackerTokenRecord({
@@ -90,13 +93,12 @@ final class MangaTrackerTokenRecord {
         throw _invalid;
       }
       if (record.authMode == MangaTrackerAuthMode.oauth2) {
-        final slug = provider.name.toLowerCase();
         if (!provider.supportsOAuthPkce ||
             record.clientId == null ||
             record.clientId!.isEmpty ||
             record.clientId!.length > 512 ||
             RegExp(r'[\x00-\x20\x7f]').hasMatch(record.clientId!) ||
-            record.redirectUri?.toString() != 'superxd-manga://oauth/$slug') {
+            record.redirectUri != provider.oauthRedirect) {
           throw _invalid;
         }
       } else if (record.clientId != null || record.redirectUri != null || record.refreshToken != null) {
@@ -117,6 +119,46 @@ abstract base class MangaTrackerVault {
   Future<void> deleteAll();
 
   String _key(MangaTrackerProvider provider) => 'tracker.${provider.syncId}';
+  String _pendingKey(MangaTrackerProvider provider) => 'oauth.${provider.syncId}';
+
+  Future<void> savePending(MangaTrackerProvider provider, MangaTrackerPendingAuth pending) =>
+      _write(_pendingKey(provider), jsonEncode({
+        'provider': provider.syncId,
+        'stateHash': pending.stateHash,
+        'verifier': pending.verifier,
+        'clientId': pending.clientId,
+        'expiresAt': pending.expiresAt.toUtc().toIso8601String(),
+      }));
+
+  Future<void> discardPending(MangaTrackerProvider provider) => _delete(_pendingKey(provider));
+
+  // 网关在同一服务写锁内校验回调归属、删除待办后才换票。
+  Future<MangaTrackerPendingAuth?> readPending(MangaTrackerProvider provider) async {
+    final raw = await _read(_pendingKey(provider));
+    if (raw == null) return null;
+    if (raw.length > 4096) throw _invalid;
+    try {
+      final data = jsonDecode(raw) as Map<String, Object?>;
+      final pending = (
+        stateHash: data['stateHash'] as String,
+        verifier: data['verifier'] as String,
+        clientId: data['clientId'] as String,
+        expiresAt: DateTime.parse(data['expiresAt'] as String),
+      );
+      if (data['provider'] != provider.syncId ||
+          !provider.supportsOAuthPkce ||
+          !RegExp(r'^[0-9a-f]{64}$').hasMatch(pending.stateHash) ||
+          !RegExp(r'^[a-zA-Z0-9_-]{43}$').hasMatch(pending.verifier) ||
+          pending.clientId.isEmpty || pending.clientId.length > 512 ||
+          RegExp(r'[\x00-\x20\x7f]').hasMatch(pending.clientId) ||
+          !pending.expiresAt.isUtc) {
+        throw _invalid;
+      }
+      return pending;
+    } catch (_) {
+      throw _invalid;
+    }
+  }
 
   Future<MangaTrackerTokenRecord?> read(MangaTrackerProvider provider) async {
     final value = await _read(_key(provider));
@@ -135,7 +177,10 @@ abstract base class MangaTrackerVault {
     await _write(_key(record.provider), raw);
   }
 
-  Future<void> remove(MangaTrackerProvider provider) => _delete(_key(provider));
+  Future<void> remove(MangaTrackerProvider provider) async {
+    await discardPending(provider);
+    await _delete(_key(provider));
+  }
 }
 
 final class SecureMangaTrackerVault extends MangaTrackerVault {

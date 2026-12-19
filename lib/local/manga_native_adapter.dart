@@ -9,6 +9,7 @@ import 'package:pool/pool.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd_manga_native/superxd_manga_native.dart';
 import 'package:uuid/uuid.dart';
 
@@ -300,7 +301,25 @@ String _pageMime(MangaNativeFormat? format) => switch (format) {
   _ => 'application/octet-stream',
 };
 
-/// M2 上传纹理前的只读页面解码服务，输出由 Dart 持有的 RGBA8888 瓦片。
+MangaNativeDescrambleSpec mangaNativeSpec(MangaImageDescrambleSpec spec) {
+  final shuffle = spec.seedShuffle;
+  return MangaNativeDescrambleSpec(
+    mode: MangaNativeLayout.values.byName(spec.mode.name),
+    rows: spec.rows,
+    cols: spec.cols,
+    tileWidth: spec.tileWidth,
+    tileHeight: spec.tileHeight,
+    slices: spec.slices,
+    mapping: MangaNativeMapping.values.byName(spec.mapping.name),
+    remainder: MangaNativeRemainder.values.byName(spec.remainder.name),
+    algorithm: shuffle == null ? MangaNativeShuffle.explicit : MangaNativeShuffle.values.byName(shuffle.algorithm.name),
+    seed: shuffle?.normalizedSeed ?? 0,
+    order: spec.order ?? const [],
+    transforms: [for (final transform in spec.transforms) MangaNativeTransform.values.byName(transform.name)],
+  );
+}
+
+/// 上传纹理前的只读页面解码服务，输出由 Dart 持有的 RGBA8888 瓦片。
 final class MangaNativeImageService {
   const MangaNativeImageService({required this._resolvePage});
 
@@ -328,9 +347,10 @@ final class MangaNativeImageService {
     MangaTileRequest tile, {
     bool giant = false,
     String? revision,
+    MangaImageDescrambleSpec? descramble,
   }) => run(request, (bridge) {
     if (revision != null && _revision(path) != revision) throw _notFound;
-    final decoded = bridge.decodeTileFile(path, tile);
+    final decoded = bridge.decodeTileFile(path, tile, descramble: descramble == null ? null : mangaNativeSpec(descramble));
     if (revision != null && _revision(path) != revision) throw _notFound;
     return decoded;
   }, giant: giant);
@@ -343,7 +363,8 @@ final class MangaNativeImageService {
     PageLease page,
     MangaTileRequest tile, {
     bool giant = false,
-  }) => _read(request, page, (path) => decodeTileFile(request, path, tile, giant: giant));
+    MangaImageDescrambleSpec? descramble,
+  }) => _read(request, page, (path) => decodeTileFile(request, path, tile, giant: giant, descramble: descramble));
 
   Future<T> _read<T>(MangaRequest request, PageLease page, Future<T> Function(String) read) async {
     if (page.generation != request.authorizationGeneration) throw _notFound;

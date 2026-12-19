@@ -11,6 +11,7 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_query.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_rows.dart';
 import 'package:superxd/local/manga_workspace.dart';
@@ -91,6 +92,36 @@ void main() {
     addTearDown(() => root.delete(recursive: true));
   });
 
+  test('v6 升级不丢强 ETag，不把旧明文摘要当作远端密文凭证', () async {
+    final db = MangaDatabase(path.join(root.path, 'v6.db'));
+    await db.open();
+    addTearDown(db.close);
+    await db.raw.execute('DROP TABLE manga_sync_state');
+    await db.raw.execute('''CREATE TABLE manga_sync_state(
+      id INTEGER PRIMARY KEY CHECK(id=1),server_url TEXT NOT NULL,remote_path TEXT NOT NULL,
+      username TEXT NOT NULL DEFAULT '',allow_private_network INTEGER NOT NULL DEFAULT 0,
+      auto_sync_enabled INTEGER NOT NULL DEFAULT 0,last_etag TEXT,last_synced_at INTEGER NOT NULL DEFAULT 0,
+      last_snapshot_sha256 TEXT,last_status TEXT NOT NULL DEFAULT 'idle',last_error TEXT NOT NULL DEFAULT ''
+    )''');
+    const config = MangaWebDavConfig(serverUrl: 'https://dav.example.org');
+    await db.raw.insert('manga_sync_state', {
+      'id': 1, 'server_url': config.serverUrl, 'remote_path': config.remotePath,
+      'last_etag': '"old"', 'last_snapshot_sha256': 'a' * 64,
+    });
+    for (var attempt = 0; attempt < 2; attempt++) {
+      await db.raw.setVersion(6);
+      await db.close();
+      await db.open(mustExist: true);
+      expect(await db.raw.getVersion(), 7);
+      final state = await db.syncState(config);
+      expect(state.summary.allowWeakEtagCompat, isFalse);
+      expect(state.summary.remote!.kind, MangaRemoteValidatorKind.strongEtag);
+      expect(state.summary.lastEtag, '"old"');
+      expect(state.digest, 'a' * 64);
+      expect(state.summary.remote!.snapshotSha256, isNull);
+    }
+  });
+
   test('v5 升级和再次执行迁移都保留书架和唯一的同步状态', () async {
     final db = MangaDatabase(path.join(root.path, 'v5.db'));
     await db.open();
@@ -101,7 +132,7 @@ void main() {
       await db.raw.setVersion(5);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 6);
+      expect(await db.raw.getVersion(), 7);
       expect((await db.library()).single.title, '原书');
       if (attempt == 0) {
         await db.raw.insert('manga_sync_state', {
@@ -173,7 +204,7 @@ void main() {
     await db.raw.setVersion(3);
     await db.close();
     await db.open(mustExist: true);
-    expect(await db.raw.getVersion(), 6);
+    expect(await db.raw.getVersion(), 7);
     final books = await db.library();
     expect(books, hasLength(18));
     for (final query in [

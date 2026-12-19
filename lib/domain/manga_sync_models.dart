@@ -12,6 +12,7 @@ final class MangaWebDavConfig {
     this.password = '',
     this.allowPrivateNetwork = false,
     this.autoSyncEnabled = false,
+    this.allowWeakEtagCompat = false,
   });
 
   final String serverUrl;
@@ -20,6 +21,7 @@ final class MangaWebDavConfig {
   final String password;
   final bool allowPrivateNetwork;
   final bool autoSyncEnabled;
+  final bool allowWeakEtagCompat;
 
   void validate() {
     collectionUri;
@@ -56,6 +58,19 @@ final class MangaWebDavConfig {
   }
 }
 
+enum MangaRemoteValidatorKind { strongEtag, weakCompat }
+
+/// 经确认的远端密文版本。旧库的强 ETag 没有随附的密文摘要，不能当作弱校验依据。
+final class MangaRemoteValidator {
+  const MangaRemoteValidator({required this.kind, this.etag, this.lastModified, this.snapshotSha256, this.bytesLength});
+
+  final MangaRemoteValidatorKind kind;
+  final String? etag;
+  final DateTime? lastModified;
+  final String? snapshotSha256;
+  final int? bytesLength;
+}
+
 final class MangaWebDavSummary {
   const MangaWebDavSummary({
     this.configured = false,
@@ -65,8 +80,9 @@ final class MangaWebDavSummary {
     this.username = '',
     this.allowPrivateNetwork = false,
     this.autoSyncEnabled = false,
+    this.allowWeakEtagCompat = false,
     this.keyFingerprint = '',
-    this.lastEtag,
+    this.remote,
     this.lastSyncedAt,
     this.lastStatus = MangaSyncStatus.idle,
     this.lastError = '',
@@ -79,8 +95,10 @@ final class MangaWebDavSummary {
   final String username;
   final bool allowPrivateNetwork;
   final bool autoSyncEnabled;
+  final bool allowWeakEtagCompat;
   final String keyFingerprint;
-  final String? lastEtag;
+  final MangaRemoteValidator? remote;
+  String? get lastEtag => remote?.etag;
   final DateTime? lastSyncedAt;
   final MangaSyncStatus lastStatus;
   final String lastError;
@@ -96,11 +114,13 @@ final class MangaSyncKeyBackup {
 
 enum MangaSyncStatus { idle, uploaded, downloaded, upToDate, conflict, blockedLocalMode, keyMismatch, failed }
 
-enum MangaSyncResolution { keepLocalForcePush, applyRemoteMerge, cancel }
+enum MangaSyncResolution { keepLocalForcePush, useRemote, applyRemoteMerge, cancel }
 
 final class MangaSyncConflict {
   const MangaSyncConflict({
     required this.remoteEtag,
+    this.remoteSnapshotSha256,
+    this.confirmationVersion,
     this.localEtag,
     this.remoteCreatedAt,
     this.remoteMangaCount = 0,
@@ -111,6 +131,8 @@ final class MangaSyncConflict {
   });
 
   final String remoteEtag;
+  final String? remoteSnapshotSha256;
+  final String? confirmationVersion;
   final String? localEtag;
   final DateTime? remoteCreatedAt;
   final int remoteMangaCount;
@@ -123,7 +145,7 @@ final class MangaSyncConflict {
 final class MangaSyncOutcome {
   const MangaSyncOutcome({
     required this.status,
-    this.etag,
+    this.remote,
     this.syncedAt,
     this.conflict,
     this.restoreSummary,
@@ -131,7 +153,8 @@ final class MangaSyncOutcome {
   });
 
   final MangaSyncStatus status;
-  final String? etag;
+  final MangaRemoteValidator? remote;
+  String? get etag => remote?.etag;
   final DateTime? syncedAt;
   final MangaSyncConflict? conflict;
   final MangaRestoreSummary? restoreSummary;

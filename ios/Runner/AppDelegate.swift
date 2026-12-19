@@ -14,6 +14,8 @@ import workmanager_apple
   private let tabBar = NativeTabBar()
   private let location = DeviceLocation()
   private let captcha = PangguaiCaptcha()
+  private let mangaOAuth = MangaOAuthBridge()
+  private let mangaChallenge = MangaChallengeBridge()
 
   override func application(
     _ application: UIApplication,
@@ -32,7 +34,15 @@ import workmanager_apple
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
+  override func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+    if mangaOAuth.consume(url) { return true }
+    return super.application(app, open: url, options: options)
+  }
+
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "SuperXDMangaOAuth") {
+      mangaOAuth.register(with: registrar)
+    }
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     let messenger = engineBridge.applicationRegistrar.messenger()
     DeviceOnlyData.register(messenger: messenger)
@@ -44,6 +54,7 @@ import workmanager_apple
     LocationSettings.register(messenger: messenger)
     location.register(messenger: messenger)
     captcha.register(messenger: messenger)
+    mangaChallenge.register(messenger: messenger)
     SensitiveClipboard.register(messenger: messenger)
     CourseBridge.register(messenger: messenger)
     dialogs.register(messenger: messenger)

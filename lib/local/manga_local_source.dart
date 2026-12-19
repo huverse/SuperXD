@@ -13,6 +13,7 @@ import 'package:superxd/domain/manga_chapter_recognition.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_local_cover.dart';
 import 'package:superxd/local/manga_local_epub.dart';
@@ -32,10 +33,11 @@ final class MangaLocalPage {
     required this.revision,
     this.entryId,
     this.release,
+    this.descramble,
   }) : resolve = null;
 
   /// 在线清单仅保存解析器。每个开页任务独占一份文件租约，关闭时归还。
-  const MangaLocalPage.deferred({required this.name, required this.revision, required this.resolve})
+  const MangaLocalPage.deferred({required this.name, required this.revision, required this.resolve, this.descramble})
     : _file = null,
       entryId = null,
       release = null;
@@ -47,6 +49,7 @@ final class MangaLocalPage {
   final String name;
   final String revision;
   final String? entryId;
+  final MangaImageDescrambleSpec? descramble;
 
   /// 缓存清单后目录或文件仍可能被换成链接。开页与导出前分别复核。
   Future<void> check() async {

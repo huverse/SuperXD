@@ -1,6 +1,8 @@
 // 依 Mihon e4329370 (Apache-2.0) 的 viewer_flags 字段与阅读模式语义独立实现。
+import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
@@ -30,6 +32,180 @@ enum MangaReaderBackground { black, white, gray, auto }
 enum MangaFilterBlend { srcOver, multiply, screen, overlay, darken, lighten }
 
 enum MangaProgressPosition { horizontal, verticalLeft, verticalRight }
+
+enum MangaImageDescrambleMode { grid, fixedTile, stripHorizontal, stripVertical }
+
+enum MangaImageMapping { destToSrc, srcToDest }
+
+enum MangaImageRemainder { keepTrailing, includeInLast }
+
+enum MangaImageTransform { none, flipH, flipV, rot90, rot180, rot270 }
+
+enum MangaShuffleAlgorithm { lcg32, xorshift32, mulberry32, md5Strip }
+
+const _invalidLayout = FormatException('漫画页分块参数无效');
+
+T _enumValue<T extends Enum>(List<T> values, Object? name) =>
+    values.firstWhere((value) => value.name == name, orElse: () => throw _invalidLayout);
+
+final class MangaSeedShuffle {
+  MangaSeedShuffle._(this.algorithm, this.seed);
+
+  final MangaShuffleAlgorithm algorithm;
+  final Object seed;
+
+  // 字符串只在当前清单内可见。离线清单和原生层共用规范化的 32 位初始状态。
+  late final int normalizedSeed = seed is int && algorithm != MangaShuffleAlgorithm.md5Strip
+      ? (seed as int) & 0xffffffff
+      : ByteData.sublistView(Uint8List.fromList(md5.convert(utf8.encode(seed.toString())).bytes)).getUint32(0, Endian.little);
+}
+
+/// 声明只描述几何和块序，不接收图像、脚本或请求头。transform 总是按目标块编号。
+/// 固定块的行列数必须等拿到图片头才能确定，开页前再与实际尺寸核对。
+final class MangaImageDescrambleSpec {
+  MangaImageDescrambleSpec._({
+    required this.mode,
+    required this.rows,
+    required this.cols,
+    required this.slices,
+    required this.tileWidth,
+    required this.tileHeight,
+    required this.mapping,
+    required this.remainder,
+    required this.transforms,
+    required this._perBlock,
+    this.order,
+    this.seedShuffle,
+  });
+
+  static const maxBlocks = 4096;
+  final MangaImageDescrambleMode mode;
+  final int rows;
+  final int cols;
+  final int slices;
+  final int tileWidth;
+  final int tileHeight;
+  final MangaImageMapping mapping;
+  final MangaImageRemainder remainder;
+  final List<MangaImageTransform> transforms;
+  final bool _perBlock;
+  final List<int>? order;
+  final MangaSeedShuffle? seedShuffle;
+
+  factory MangaImageDescrambleSpec.fromJson(Object? input) {
+    if (input is! Map<String, Object?>) throw _invalidLayout;
+    final mode = _enumValue(MangaImageDescrambleMode.values, input['mode']);
+    final grid = mode == MangaImageDescrambleMode.grid;
+    final fixed = mode == MangaImageDescrambleMode.fixedTile;
+    final strip = !grid && !fixed;
+    final fields = {
+      'mode', 'mapping', 'remainder', 'transform', 'order', 'seedShuffle',
+      if (grid) ...['rows', 'cols'],
+      if (fixed) ...['tileWidth', 'tileHeight'],
+      if (strip) 'slices',
+    };
+    if (!input.keys.every(fields.contains) || input.containsKey('order') == input.containsKey('seedShuffle')) {
+      throw _invalidLayout;
+    }
+    MangaSeedShuffle? shuffle;
+    Map<String, Object?> nested = const {};
+    if (input.containsKey('seedShuffle')) {
+      final raw = input['seedShuffle'];
+      final keys = {'seed', 'algorithm', if (grid) ...['rows', 'cols'], if (strip) 'sliceCount'};
+      if (raw is! Map<String, Object?> || !raw.keys.every(keys.contains)) throw _invalidLayout;
+      final seed = raw['seed'];
+      if (seed is int) {
+        if (seed < -9007199254740991 || seed > 9007199254740991) throw _invalidLayout;
+      } else if (seed is! String || seed.isEmpty || seed.length > 256) {
+        throw _invalidLayout;
+      }
+      shuffle = MangaSeedShuffle._(_enumValue(MangaShuffleAlgorithm.values, raw['algorithm']), seed!);
+      nested = raw;
+    }
+    int dimension(String key, {int max = maxBlocks}) {
+      final alternate = key == 'slices' ? 'sliceCount' : key;
+      if (input.containsKey(key) && nested.containsKey(alternate) && input[key] != nested[alternate]) {
+        throw _invalidLayout;
+      }
+      final value = input.containsKey(key) ? input[key] : nested[alternate];
+      if (value is! int || value <= 0 || value > max) throw _invalidLayout;
+      return value;
+    }
+    final rows = grid ? dimension('rows') : 0;
+    final cols = grid ? dimension('cols') : 0;
+    final slices = strip ? dimension('slices') : 0;
+    var count = grid ? rows * cols : slices;
+    if (count > maxBlocks) throw _invalidLayout;
+    List<int>? order;
+    if (shuffle == null) {
+      final raw = input['order'];
+      if (raw is! List<Object?> || raw.isEmpty || raw.length > maxBlocks) throw _invalidLayout;
+      if (fixed) count = raw.length;
+      if (raw.length != count) throw _invalidLayout;
+      final used = Uint8List(count);
+      for (final value in raw) {
+        if (value is! int || value < 0 || value >= count || used[value] != 0) throw _invalidLayout;
+        used[value] = 1;
+      }
+      order = List<int>.unmodifiable(raw);
+    }
+    final transform = input.containsKey('transform') ? input['transform'] : 'none';
+    final multiple = transform is List<Object?>;
+    if (multiple && (transform.isEmpty || transform.length > maxBlocks || count > 0 && transform.length != count)) {
+      throw _invalidLayout;
+    }
+    return MangaImageDescrambleSpec._(
+      mode: mode, rows: rows, cols: cols, slices: slices,
+      tileWidth: fixed ? dimension('tileWidth', max: 1 << 20) : 0,
+      tileHeight: fixed ? dimension('tileHeight', max: 1 << 20) : 0,
+      order: order,
+      seedShuffle: shuffle,
+      mapping: input.containsKey('mapping')
+          ? _enumValue(MangaImageMapping.values, input['mapping']) : MangaImageMapping.destToSrc,
+      remainder: input.containsKey('remainder')
+          ? _enumValue(MangaImageRemainder.values, input['remainder']) : MangaImageRemainder.keepTrailing,
+      transforms: List.unmodifiable([
+        for (final name in multiple ? transform : [transform]) _enumValue(MangaImageTransform.values, name),
+      ]),
+      perBlock: multiple,
+    );
+  }
+
+  void validateDimensions(int width, int height) {
+    if (width <= 0 || height <= 0 || rows > height || cols > width) throw _invalidLayout;
+    if (mode == MangaImageDescrambleMode.fixedTile &&
+        (width ~/ tileWidth > maxBlocks || height ~/ tileHeight > maxBlocks)) {
+      throw _invalidLayout;
+    }
+    final count = switch (mode) {
+      MangaImageDescrambleMode.grid => rows * cols,
+      MangaImageDescrambleMode.fixedTile => (width ~/ tileWidth) * (height ~/ tileHeight),
+      MangaImageDescrambleMode.stripHorizontal => slices <= height ? slices : 0,
+      MangaImageDescrambleMode.stripVertical => slices <= width ? slices : 0,
+    };
+    if (count <= 0 || count > maxBlocks || order != null && order!.length != count ||
+        _perBlock && transforms.length != count) {
+      throw _invalidLayout;
+    }
+  }
+
+  Map<String, Object> toJson({bool forStorage = false}) => {
+    'mode': mode.name,
+    if (rows != 0) ...{'rows': rows, 'cols': cols},
+    if (slices != 0) 'slices': slices,
+    if (tileWidth != 0) ...{'tileWidth': tileWidth, 'tileHeight': tileHeight},
+    if (mapping != MangaImageMapping.destToSrc) 'mapping': mapping.name,
+    if (remainder != MangaImageRemainder.keepTrailing) 'remainder': remainder.name,
+    'order': ?order,
+    if (seedShuffle case final shuffle?) 'seedShuffle': {
+      'algorithm': forStorage && shuffle.algorithm == MangaShuffleAlgorithm.md5Strip
+          ? MangaShuffleAlgorithm.lcg32.name : shuffle.algorithm.name,
+      'seed': forStorage ? shuffle.normalizedSeed : shuffle.seed,
+    },
+    if (_perBlock) 'transform': [for (final value in transforms) value.name]
+    else if (transforms.single != MangaImageTransform.none) 'transform': transforms.single.name,
+  };
+}
 
 MangaReadingMode mangaViewerModeOf(int flags) {
   final value = flags & 7;

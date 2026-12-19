@@ -178,7 +178,7 @@ endif()
 add_compile_definitions(HWY_COMPILE_ONLY_STATIC)
 add_subdirectory("${deps}/libjxl" libjxl EXCLUDE_FROM_ALL)
 
-add_library(superxd_manga_native SHARED sxd_manga_archive.c sxd_manga_image.c)
+add_library(superxd_manga_native SHARED sxd_manga_archive.c sxd_manga_image.c sxd_manga_descramble.c)
 set_target_properties(superxd_manga_native PROPERTIES
     C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

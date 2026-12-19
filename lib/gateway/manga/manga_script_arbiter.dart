@@ -10,6 +10,7 @@ import 'package:http/http.dart' as http;
 import 'package:superxd_qjs/superxd_qjs.dart';
 import 'package:synchronized/synchronized.dart';
 
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
@@ -50,6 +51,7 @@ const _bootstrap = r'''
   expose('Function', undefined);
   for (const value of [Object.prototype, Array.prototype, JSON, globalThis]) Object.freeze(value);
   return (name, input, state) => {
+    if (source && name === 'pages' && !own(source, name)) name = 'getPageList';
     if (!source || !own(source,name)) throw Error();
     return stringify(source[name](parse(input), parse(state)));
   };
@@ -453,6 +455,33 @@ final class MangaScriptExecutor {
                 : pref.defaultValue,
       },
     };
+    String operation() => sha256.convert(utf8.encode(jsonEncode([package.sha256, entrypoint, input]))).toString();
+    final manual = request.userInitiated && _http.network.allows(NetworkService.mangaAuto) &&
+        (request.purpose == MangaPurpose.browse || request.purpose == MangaPurpose.read);
+    if (manual) {
+      final interaction = MangaChallengeRequest.takeInteraction(source.instanceId, operation);
+      if (interaction != null) args['interaction'] = interaction;
+    }
+    Set<String> allowedHosts() => {
+      for (final rule in manifest.network)
+        if (rule.origin.scheme == 'https' && MangaChallengeSession.isValidHost(rule.origin.host.toLowerCase()))
+          rule.origin.host.toLowerCase(),
+    }.take(MangaChallengeSession.maxHosts).toSet();
+
+    MangaRemoteException interaction([String? handle]) {
+      final rule = manifest.network.where((r) => r.purpose == 'metadata' && r.methods.contains('GET')).firstOrNull;
+      final hosts = allowedHosts();
+      return MangaRemoteException(
+        '图源需要手动验证',
+        code: MangaErrorCode.challengeRequired,
+        challenge: !manual || rule == null ? null : MangaChallengeRequest(
+          sourceId: source.instanceId, sourceName: source.name, targetUrl: rule.origin.replace(path: rule.pathPrefix),
+          allowedHosts: hosts.isEmpty ? null : hosts,
+          reason: MangaChallengeReason.interaction, handle: handle, operation: handle == null ? null : operation(),
+        ),
+      );
+    }
+
     String? continuation;
     for (var index = 0; index < 8; index++) {
       final result = await arbiter.step(
@@ -464,9 +493,14 @@ final class MangaScriptExecutor {
       );
       switch (result) {
         case Fail(:final code):
+          if (code == MangaErrorCode.challengeRequired) throw interaction();
           throw MangaRemoteException('扩展执行失败', code: code);
-        case NeedInteraction():
-          throw const MangaRemoteException('图源需要手动验证', code: MangaErrorCode.challengeRequired);
+        case NeedInteraction(:final handle):
+          // handle 只标识本次操作，不把它当作网址或脚本。入口来自已获授权的 GET 规则。
+          if (!RegExp(r'^[a-zA-Z0-9_:.~-]{1,128}$').hasMatch(handle)) {
+            throw const MangaRemoteException('图源验证标记无效', code: MangaErrorCode.corrupt);
+          }
+          throw interaction(handle);
         case Done(:final value):
           final data = decodeMangaRemoteJson(value);
           return identical(package, bundledMangaPlugin) && entrypoint == 'search'
@@ -474,7 +508,7 @@ final class MangaScriptExecutor {
               : data;
         case NeedHttp(:final plan):
           continuation = result.continuation;
-          final response = await _send(budget, manifest, plan, 'metadata');
+          final response = await _send(budget, manifest, source, plan, 'metadata');
           try {
             args['response'] = {'status': response.statusCode, 'body': utf8.decode(response.bytes)};
           } on FormatException {
@@ -495,17 +529,32 @@ final class MangaScriptExecutor {
       throw _restricted;
     }
     final plan = MangaHttpPlan(method: 'GET', uri: uri);
-    final result = await _send(_Budget(request), package.manifest, plan, 'image');
+    final result = await _send(_Budget(request), package.manifest, source, plan, 'image');
     return result.bytes;
   }
 
-  Future<MangaRemoteResponse> _send(_Budget budget, MangaPluginManifest manifest, MangaHttpPlan plan, String purpose) =>
+  Future<MangaRemoteResponse> _send(_Budget budget, MangaPluginManifest manifest, MangaPluginSourceDef source, MangaHttpPlan plan, String purpose) =>
       _http.script(
         budget.request,
         manifest.id,
         plan,
+        sourceId: source.instanceId,
         image: purpose == 'image',
         timeout: budget.left,
+        challenge: (uri, method) {
+          final rule = manifest.network.where((r) => r.allows(uri, method, purpose) && r.methods.contains('GET')).firstOrNull;
+          if (rule == null) return null;
+          final hosts = {
+            for (final item in manifest.network)
+              if (item.origin.scheme == 'https' && MangaChallengeSession.isValidHost(item.origin.host.toLowerCase()))
+                item.origin.host.toLowerCase(),
+          }.take(MangaChallengeSession.maxHosts).toSet();
+          return MangaChallengeRequest(
+            sourceId: source.instanceId, sourceName: source.name, targetUrl: rule.origin.replace(path: rule.pathPrefix),
+            allowedHosts: hosts.isEmpty ? null : hosts,
+            reason: MangaChallengeReason.protectedPage,
+          );
+        },
         authorize: (uri, method, now) {
           if (_closed) throw _cancelled;
           if (uri.toString().length > 8192 || !manifest.network.any((rule) => rule.allows(uri, method, purpose))) {

@@ -47,6 +47,7 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
   final _password = TextEditingController();
   bool _lan = false;
   bool _auto = false;
+  bool _compat = false;
   bool _dirty = false;
   String? _busy;
   Future<MangaWebDavSummary>? _ready;
@@ -71,6 +72,7 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
       _password.clear();
       _lan = summary.allowPrivateNetwork;
       _auto = summary.autoSyncEnabled;
+      _compat = summary.allowWeakEtagCompat;
       _dirty = false;
     }
     return summary;
@@ -83,6 +85,7 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
     password: _password.text,
     allowPrivateNetwork: _lan,
     autoSyncEnabled: _auto,
+    allowWeakEtagCompat: _compat,
   )..validate();
 
   Future<void> _run(String label, Future<String?> Function() action, {bool reload = true}) async {
@@ -136,6 +139,28 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
       } else {
         _lan = value;
       }
+      _dirty = true;
+    });
+  }
+
+  Future<void> _toggleCompat(bool value) async {
+    if (!_idle) return;
+    if (value) {
+      if (_url.text.trim().isEmpty) {
+        showCampusToast(context, '请先填写 WebDAV 地址');
+        return;
+      }
+      final ok = await showCampusConfirm(
+        context,
+        title: '兼容弱 ETag 网盘？',
+        // 长文案：必须说明条件写入被拒后回退的并发风险。
+        message: '手动推送前后会核对密文。条件写入被拒时可改用普通上传。弱校验下同时写入仍可能覆盖其他设备的快照。',
+        action: '开启兼容',
+      );
+      if (!mounted || !ok) return;
+    }
+    setState(() {
+      _compat = value;
       _dirty = true;
     });
   }
@@ -234,10 +259,14 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
                       ? '远端摘要不可用'
                       : '远端  ${conflict.remoteMangaCount} 本，${conflict.remoteChapterCount} 章',
                 ),
-                Text('创建时间  ${time(conflict.remoteCreatedAt)}\nETag  ${conflict.remoteEtag}'),
+                Text('创建时间  ${time(conflict.remoteCreatedAt)}\nETag  ${conflict.remoteEtag.isEmpty ? '无' : conflict.remoteEtag}'),
+                if (conflict.remoteSnapshotSha256 case final digest?) Text('远端密文摘要  ${digest.substring(0, 12)}'),
                 if (conflict.remoteKeyFingerprint.isNotEmpty) Text('远端密钥指纹  ${conflict.remoteKeyFingerprint}'),
                 const SizedBox(height: CampusGap.medium),
-                mangaAction('以远端合并', CampusIcons.download, () => choose(MangaSyncResolution.applyRemoteMerge), primary: true),
+                if (conflict.remoteEtag.isNotEmpty || conflict.remoteSnapshotSha256 != null) ...[
+                  mangaAction('以远端合并', CampusIcons.download, () => choose(MangaSyncResolution.applyRemoteMerge), primary: true),
+                  mangaAction('使用远端', CampusIcons.sync, () => choose(MangaSyncResolution.useRemote)),
+                ],
                 mangaAction('用本机覆盖远端', CampusIcons.send, () => choose(MangaSyncResolution.keepLocalForcePush)),
                 mangaAction('取消', CampusIcons.close, () => choose(MangaSyncResolution.cancel)),
               ],
@@ -255,26 +284,28 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
       if (!mounted || !ok) return null;
     }
     var result = await workspace.syncWebDav(pushOnly: push, pullOnly: pull);
-    if (result.conflict case final conflict? when mounted && result.status == MangaSyncStatus.conflict) {
+    while (mounted && result.status == MangaSyncStatus.conflict && result.conflict != null) {
+      final conflict = result.conflict!;
       final choice = await _resolve(conflict, summary);
-      if (choice == MangaSyncResolution.keepLocalForcePush || choice == MangaSyncResolution.applyRemoteMerge) {
+      if (choice != null && choice != MangaSyncResolution.cancel) {
         if (!mounted) return null;
-        if (choice == MangaSyncResolution.keepLocalForcePush) {
+        if (choice != MangaSyncResolution.applyRemoteMerge) {
+          final local = choice == MangaSyncResolution.keepLocalForcePush;
           final ok = await showCampusConfirm(
             context,
-            title: '确认覆盖远端？',
-            message: '当前远端快照将被本机数据替换，可能丢失其他设备的记录。',
+            title: local ? '确认覆盖远端？' : '确认使用远端？',
+            message: local ? '当前远端快照将被本机数据替换，可能丢失其他设备的记录。' : '同一书章的笔记、收藏、进度和书签将以远端为准，保留本机独有书目。',
             action: '覆盖',
             destructive: true,
           );
           if (!mounted || !ok) {
-            await workspace.syncWebDav(resolution: MangaSyncResolution.cancel);
+            await workspace.syncWebDav(resolution: MangaSyncResolution.cancel, confirmedConflict: conflict);
             return '已取消覆盖';
           }
         }
-        result = await workspace.syncWebDav(resolution: choice);
+        result = await workspace.syncWebDav(resolution: choice, confirmedConflict: conflict);
       } else {
-        await workspace.syncWebDav(resolution: MangaSyncResolution.cancel);
+        await workspace.syncWebDav(resolution: MangaSyncResolution.cancel, confirmedConflict: conflict);
         return '已取消同步';
       }
     }
@@ -298,6 +329,7 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
         if (!password) {
           _password.clear();
           _auto = false;
+          _compat = false;
         }
       }),
     ),
@@ -353,6 +385,12 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
               child: Column(
                 children: [
                   CampusSwitchTile(title: const Text('允许私有网络'), contentPadding: EdgeInsets.zero, value: _lan, onChanged: _toggle),
+                  CampusSwitchTile(
+                    title: const Text('兼容弱 ETag 网盘'),
+                    contentPadding: EdgeInsets.zero,
+                    value: _compat,
+                    onChanged: _toggleCompat,
+                  ),
                   CampusSwitchTile(
                     title: const Text('自动同步'),
                     contentPadding: EdgeInsets.zero,
@@ -413,6 +451,7 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
         ]),
         _panel('加密快照', [
           Text(_status(summary.lastStatus)),
+          if (summary.remote?.kind == MangaRemoteValidatorKind.weakCompat) const Text('已核对远端密文，弱校验更新需手动推送。'),
           if (summary.lastSyncedAt == null) const Text('含未收藏书目、笔记与历史，服务器可见时间、数量与密钥指纹。'),
           if (summary.lastSyncedAt case final time?) Text(formatCampusRelative(time.toUtc().toIso8601String())),
           if (summary.lastError.isNotEmpty) Text(summary.lastError),

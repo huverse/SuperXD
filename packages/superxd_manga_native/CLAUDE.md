@@ -6,6 +6,8 @@
 - src/CMakeLists.txt 裁剪静态依赖并生成动态库。src/sxd_manga_native.h 定义公开 ABI 和内存所有权。src/sxd_manga_archive.c 实现受限归档读取、CBZ 写入与取消标志。
 - src/sxd_manga_image.c 负责格式识别、瓦片边界、预算及 AVIF 和 JPEG XL。sxd_manga_scanlines.inc 负责 JPEG 与 PNG，sxd_manga_region.inc 负责 WebP 与 JPEG 2000。
 
+- src/sxd_manga_descramble.c 与 src/sxd_manga_descramble.h 校验分块、生成置换并规划命中样点。JPEG 与 PNG 共用逐行扫描，WebP 与 JPEG 2000 分区合批，整帧格式沿用工作区上限。两种输入均支持 MangaNativeDescrambleSpec。
+
 # 验证
 
 - 在包目录运行 dart analyze 和 README.md 中的离线清单校验。应用侧用例见 test/manga_native_test.dart、test/about_page_test.dart 与 test/legal_page_test.dart。

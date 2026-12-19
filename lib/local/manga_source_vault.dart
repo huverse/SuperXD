@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 
@@ -16,6 +17,11 @@ abstract base class MangaSourceVault {
   String _key(String id) {
     if (!validMangaInstanceId(id)) throw _invalid;
     return 'prefs.$id';
+  }
+
+  String _sessionKey(String id) {
+    if (!validMangaInstanceId(id)) throw _invalid;
+    return 'session.$id';
   }
 
   Future<Map<String, String>> read(String sourceId) async {
@@ -38,7 +44,47 @@ abstract base class MangaSourceVault {
     await _save(_key(sourceId), data);
   }
 
-  Future<void> remove(String sourceId) => _remove(_key(sourceId));
+  Future<void> remove(String sourceId) async {
+    await _remove(_key(sourceId));
+    await _remove(_sessionKey(sourceId));
+  }
+
+  Future<MangaChallengeSession?> readSession(String sourceId, {DateTime? now}) async {
+    final key = _sessionKey(sourceId);
+    final data = await _read(key);
+    if (data == null) return null;
+    try {
+      if (data.length > 32 << 10) {
+        await _remove(key);
+        return null;
+      }
+      final row = jsonDecode(data) as Map<String, Object?>;
+      final session = MangaChallengeSession.fromJson(row);
+      if (session == null || !session.isValidAt(now ?? DateTime.now())) {
+        await _remove(key);
+        return null;
+      }
+      return session;
+    } catch (_) {
+      await _remove(key);
+      return null;
+    }
+  }
+
+  Future<void> saveSession(String sourceId, MangaChallengeSession session) async {
+    if (session.isEmpty) {
+      await _remove(_sessionKey(sourceId));
+      return;
+    }
+    final data = jsonEncode(session.toJson());
+    if (data.length > 32 << 10) throw _invalid;
+    await _save(_sessionKey(sourceId), data);
+  }
+
+  Future<void> clearSession(String sourceId) => _remove(_sessionKey(sourceId));
+
+  Future<bool> hasSession(String sourceId, {DateTime? now}) async =>
+      await readSession(sourceId, now: now) != null;
 }
 
 final class SecureMangaSourceVault extends MangaSourceVault {

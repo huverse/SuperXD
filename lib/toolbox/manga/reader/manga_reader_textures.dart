@@ -3,9 +3,11 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_geometry.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 
 typedef _Key = (int, MangaReaderTileSpec);
@@ -41,6 +43,8 @@ final class MangaReaderTextures {
   final _pages = <int, _Page>{};
   final _probes = <int, MangaReaderPageProbe>{};
   final _failed = <int>{};
+  final _challenges = <int, MangaChallengeRequest>{};
+  MangaChallengeRequest? challenge(int index) => _challenges[index];
   final _crops = <int, ui.Rect>{};
   final _decoding = <_Key, Completer<void>>{};
   final _cropping = <int, Completer<void>>{};
@@ -65,6 +69,7 @@ final class MangaReaderTextures {
 
   void retryPage(int index) {
     if (!_failed.remove(index)) return;
+    _challenges.remove(index);
     _release(index);
     _schedule();
     _onChanged();
@@ -248,6 +253,10 @@ final class MangaReaderTextures {
         _skipPrefetch.add(index);
         _release(index);
         return;
+      }
+      if (error case MangaRemoteException(challenge: final request?)) {
+        if (_challenges.length >= 8) _challenges.remove(_challenges.keys.first);
+        _challenges[index] = request;
       }
       _onOpenError(error);
       _fail(index, error, stack);
@@ -433,6 +442,7 @@ final class MangaReaderTextures {
     _probes.clear();
     _crops.clear();
     _failed.clear();
+    _challenges.clear();
     _skipPrefetch.clear();
   }
 }

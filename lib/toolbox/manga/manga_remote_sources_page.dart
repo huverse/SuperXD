@@ -545,7 +545,11 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
     FocusScope.of(context).unfocus();
     setState(() => _syncing = (item, action));
     try {
-      final id = await widget.service.syncSourceManga(instanceId, item, favorite: action == _Open.add);
+      final id = await mangaManualRead(
+        context, widget.service.challengeBridge, widget.runtime.displayOrientation,
+        () => widget.service.syncSourceManga(instanceId, item, favorite: action == _Open.add),
+        saveSession: widget.service.workspace.saveSourceSession,
+      );
       if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       if (action == _Open.add && widget is! _Catalog) {
         showCampusToast(context, '已加入书架');
@@ -768,6 +772,23 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
                 if (busy) return const CampusLoading(label: '正在读取目录', network: true, remote: '图源');
                 return Column(
                   children: [
+                    if (snapshot.error case MangaRemoteException(challenge: final request?) when widget.service.challengeBridge != null)
+                      OutlinedButton.icon(
+                        onPressed: !enabled ? null : () async {
+                          final current = _page;
+                          final done = await confirmMangaInteraction(
+                            context, widget.service.challengeBridge, widget.runtime.displayOrientation, request,
+                            saveSession: widget.service.workspace.saveSourceSession,
+                          );
+                          if (done && mounted && current == _page) {
+                            setState(() {
+                              _page = request.retry(_load);
+                            });
+                          }
+                        },
+                        icon: const CampusIcon(CampusIcons.web),
+                        label: const Text('进行验证'),
+                      ),
                     if (snapshot.hasError)
                       CampusLoadError(
                         message: mangaRemoteError(snapshot.error, '无法读取目录'),

@@ -7,8 +7,9 @@
 
 - manga_service.dart 管工作区打开、统一图源同步、下载通知、关闭与清除数据。系统备份与私有备份共用确认和副本回收。导出经 publishExternal 发布 .tachibk、加密侧车或单页图片，发布结束清理缓存副本，清除数据不动已导出的文件。
 - manga_page.dart 保留书架、历史与管理三段。图源、下载、搜源与更新也可从管理页进入。鸿蒙桌面卡片经 resumeReading 续读最近的非隐身章节。
+- manga_service.dart 的 MangaOAuthInbox 限时暂存最多 16 条去重的回调，仅在前台、已同意协议并放行漫画时消费。manga_trackers_page.dart 订阅对应授权结果，保留手动输入。
 - manga_trackers_page.dart 管追踪授权、逐书绑定、拉取、编辑推送及本机解绑。授权页入场前关闭恢复快照，退场后解除。支持范围见 manga_tracker_models.dart。
-- manga_sync_page.dart 管 WebDAV 设置、私网和自动同步同意、一次性恢复码、密钥指纹与版本冲突处理。进入前通过 manga_ui.dart 的 pushMangaPrivate 停用恢复快照，退出后解除。
+- manga_sync_page.dart 管 WebDAV 设置、私网、弱校验兼容和自动同步同意、一次性恢复码、密钥指纹与版本冲突处理。进入前通过 manga_ui.dart 的 pushMangaPrivate 停用恢复快照，退出后解除。
 - manga_share_sheet.dart 通过工作区生成公开书单，预览、蓝牙、好友和鸿蒙分享使用同一卡片。数量和字节上限见 domain 的 share_card.dart。收到书单后只显示文字，点书名下的搜源按钮才查询。
 - manga_stats_page.dart 绘制按校园日历分组的阅读热力图，点选或读屏可查看单日详情。日统计见 lib/local/CLAUDE.md。
 - manga_maintenance_page.dart 管维护开关、间隔、保留份数、立即运行与停止、私有备份预检和删除。恢复确认复用 manga_backup_page.dart。
@@ -18,6 +19,7 @@
 - manga_updates_page.dart 管前台更新、离页与后台取消、分类排除和按校园时区分组的预计更新日历。与扩展管理共用内容分级。
 - manga_remote_sources_page.dart 管实例配置、测试、首次连接同意与私有网络授权，与全局搜源共用目录下钻、详情、入架与在线阅读。
 - manga_downloads_page.dart 展示章节队列、页进度和配额，支持暂停、继续、取消、重试、调序和清空终态。可设置离线配额、CBZ 和读后删除。
+- manga_ui.dart 只允许当前前台路由经用户确认打开独立无痕验证窗口。验证完成后将白名单域名会话写入安全存储并立即清理窗口，目录、搜源、详情和阅读器按原操作重试一次，不自动弹窗。
 - manga_ui.dart 提供声明式偏好与筛选表单、内容分级、本机数据加载页、脱敏错误提示和封面组件。旧封面先核对原图尺寸，备份中的远端缩略图不触发联网。
 - manga_library_view.dart 管分类、未收藏书目和表达式搜索。多选可批量分配分类、改已读状态、移出或加入书架。
 - manga_library_tiles.dart 绘制紧凑网格、舒适网格、列表、纯封面及批量选择标记。
@@ -47,7 +49,7 @@
 - manga_m6_ui_test.dart 守护同步冲突和本机模式、侧车摘要不匹配确认、书单预览与分享上限、追踪分组、宽屏双页与折痕避让。
 - manga_m5_ui_test.dart 覆盖追踪授权与快照保护、绑定和推送确认、迁移记录、热力图点选、维护开关与私有备份恢复和删除。
 - manga_m4_ui_test.dart 覆盖首页与详情导航、扩展授权与偏好、分组搜索和重试、低置信确认和撤销、更新进度和日历。
-- manga_remote_ui_test.dart 覆盖实例同意与入架、刷新章节、离线下载与删除、队列和配额交互、清除数据。
+- manga_remote_ui_test.dart 覆盖实例同意与入架、验证返回前台、刷新章节、离线下载与删除、队列和配额交互、清除数据。
 - manga_reader_controller_test.dart 检查章节预取、进度和隐身切换、请求取消、失败重试与退出清理。
 - manga_reader_layout_test.dart 核对原图定位、旋转与镜像、双页顺序、拆页中缝和大画幅可见瓦片预算。
 - manga_reader_ui_test.dart 覆盖两处阅读入口、模式与手势、进度条、自动滚动、折叠屏双页绘制、隐身、方向租约和生命周期。

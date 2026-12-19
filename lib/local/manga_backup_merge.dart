@@ -120,8 +120,10 @@ final class _PlannedTracks {
 }
 
 final class MangaBackupMerge {
-  const MangaBackupMerge(this._db);
+  const MangaBackupMerge(this._db, {this.preferRemote = false});
   final DatabaseExecutor _db;
+  // 仅用于用户确认「使用远端」的 WebDAV 冲突。普通导入与合并都保留本机较远进度。
+  final bool preferRemote;
 
   Future<Backup> exportMetadata(MangaExportOptions options, {void Function()? checkActive}) =>
       output.exportMetadata(_db, options, checkActive: checkActive);
@@ -298,6 +300,11 @@ final class MangaBackupMerge {
       'memo': _mergeMemo(book.memo, old),
       'next_update': old['next_update'] == 0 ? book.nextUpdate : old['next_update'],
     });
+    if (preferRemote) {
+      for (final key in ['favorite', 'favorite_at', 'favorite_modified_at', 'notes', 'search_notes']) {
+        update[key] = values[key];
+      }
+    }
     checkMangaRow({...old, ...update}, book: true);
     await _db.update('manga', update, where: 'id=?', whereArgs: [id]);
     return id;
@@ -357,15 +364,16 @@ final class MangaBackupMerge {
           queueChapterScanlators(batch, id, chapter);
         } else {
           // 只合并用户状态，保留本地日期、顺序、汉化组和章节信息。
-          final update = {
+          final update = <String, Object?>{
             'is_read': progress.read || old['is_read'] == 1 ? 1 : 0,
             'bookmark': progress.bookmark || old['bookmark'] == 1 ? 1 : 0,
             'last_page_read': max(progress.page, old['last_page_read'] as int),
             'memo': _mergeMemo(chapter.memo, old),
           };
+          if (preferRemote) update.addAll(progress.values);
           checkMangaRow({...old, ...update});
           // 标准包只有页码。远端页码更靠后时，本机原图锚点已不对应合并结果。
-          if (progress.page > (old['last_page_read'] as int)) {
+          if (preferRemote || progress.page > (old['last_page_read'] as int)) {
             batch.delete('chapter_anchor', where: 'chapter_id=?', whereArgs: [old['id']]);
           }
           batch.update('chapter', update, where: 'id=?', whereArgs: [old['id']]);

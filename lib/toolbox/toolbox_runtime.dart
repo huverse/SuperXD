@@ -12,6 +12,8 @@ import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/course_occurrence.dart';
 import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/feature_flags.dart';
+import 'package:superxd/domain/manga_challenge.dart';
+import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_widget.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
@@ -82,6 +84,8 @@ class ToolboxRuntime with WidgetsBindingObserver {
     this.shareVideo,
     this.shareCard,
     this.mangaWidget,
+    this.mangaOAuthCallback,
+    this.mangaChallengeBridge,
     this.network,
     this.scanQrCode,
     this.watchQrCode,
@@ -104,6 +108,8 @@ class ToolboxRuntime with WidgetsBindingObserver {
     this.shareVideo,
     this.shareCard,
     this.mangaWidget,
+    this.mangaOAuthCallback,
+    this.mangaChallengeBridge,
     this.network,
     this.scanQrCode,
     this.watchQrCode,
@@ -134,6 +140,8 @@ class ToolboxRuntime with WidgetsBindingObserver {
   final ToolboxVideoShare? shareVideo;
   final Future<void> Function(BuildContext context, ShareCard card)? shareCard;
   final MangaWidgetPort? mangaWidget;
+  final MangaOAuthCallbackPort? mangaOAuthCallback;
+  final MangaChallengeBridgePort? mangaChallengeBridge;
   final NetworkPolicy? network;
   final ToolboxQrScan? scanQrCode;
   final ToolboxQrWatch? watchQrCode;

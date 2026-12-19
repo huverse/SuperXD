@@ -9,6 +9,7 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
@@ -74,6 +75,90 @@ class _Local implements NetworkPolicy {
 Matcher _error(MangaErrorCode code) => throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', code));
 
 void main() {
+  test('getPageList 和 pages 共用权限，旧地址与逐页重组声明可混排', () async {
+    final exec = MangaScriptExecutor(network: _Local());
+    addTearDown(exec.close);
+    const url = 'https://media.example.org/pics/p';
+    const script = '''
+defineMangaSource({getPageList:() => ({type:'Done', value:[
+  '$url',
+  {url:'$url', descramble:{mode:'grid', rows:2, cols:2, order:[1,2,0,3], mapping:'srcToDest',
+    transform:['none','flipH','rot90','rot180'], remainder:'includeInLast'}},
+  {uri:'$url', descramble:{mode:'stripHorizontal', seedShuffle:{algorithm:'md5Strip',seed:'sample',sliceCount:3}}}
+]})});
+''';
+    final package = _package(script: script);
+    final manifest = package.manifest;
+    final result = await exec.execute(mangaLocalRequest(MangaPurpose.read), package, manifest.sources.single, 'pages', {});
+    final pages = (result as List<Object?>).map(manifest.decodePage).toList();
+    expect(pages.map((item) => item.uri), everyElement(Uri.parse(url)));
+    expect(pages.first.descramble, isNull);
+    final grid = pages[1].descramble!;
+    expect(grid.order, [1, 2, 0, 3]);
+    expect(grid.mapping, MangaImageMapping.srcToDest);
+    expect(grid.remainder, MangaImageRemainder.includeInLast);
+    expect(grid.transforms[2], MangaImageTransform.rot90);
+    expect(() => grid.order![0] = 0, throwsUnsupportedError);
+    expect(() => grid.transforms.clear(), throwsUnsupportedError);
+    final strip = pages[2].descramble!;
+    expect(strip.slices, 3);
+    expect(strip.seedShuffle!.algorithm, MangaShuffleAlgorithm.md5Strip);
+    expect(jsonEncode(strip.toJson(forStorage: true)), isNot(contains('sample')));
+    for (final layout in [grid, strip]) {
+      expect(MangaImageDescrambleSpec.fromJson(jsonDecode(jsonEncode(layout))).toJson(), layout.toJson());
+    }
+    String revision(MangaRemotePageItem item) => mangaRemoteRevision('a', 'b', 'c', [item]);
+    expect(pages.map(revision).toSet(), hasLength(3));
+    expect(revision(manifest.decodePage('$url?signature=short')), revision(pages.first));
+    expect(() => manifest.decodePage({'url': 'https://media.example.org/feed/p', 'descramble': grid.toJson()}),
+        _error(MangaErrorCode.restricted));
+  });
+
+  test('脚本页声明拒绝超界、非双射、混用种子、非法变换和非整数', () async {
+    const url = 'https://media.example.org/pics/p';
+    const valid = {'mode': 'grid', 'rows': 1, 'cols': 2, 'order': [1, 0]};
+    const seed = {'algorithm': 'mulberry32', 'seed': 0};
+    final invalid = [
+      null,
+      {...valid, 'order': [0, 0]},
+      {...valid, 'order': [0, 2]},
+      {...valid, 'order': [-1, 0]},
+      {...valid, 'order': [0]},
+      {...valid, 'order': [0, '1']},
+      {...valid, 'mapping': 'foo'},
+      {...valid, 'transform': ['rot270']},
+      {...valid, 'transform': 'skew'},
+      {...valid, 'seedShuffle': seed},
+      {...valid, 'rows': 0},
+      {...valid, 'cols': 1.5},
+      {...valid, 'unknown': 'ignored'},
+      {'mode': 'grid', 'rows': 64, 'cols': 65, 'seedShuffle': seed},
+      {'mode': 'grid', 'rows': 1, 'cols': 1, 'seedShuffle': {...seed, 'algorithm': 'bad'}},
+      {'mode': 'stripHorizontal', 'slices': 0, 'seedShuffle': seed},
+      {'mode': 'stripVertical', 'slices': 1, 'seedShuffle': {...seed, 'sliceCount': 2}},
+      {'mode': 'fixedTile', 'tileWidth': 0, 'tileHeight': 2, 'seedShuffle': seed},
+    ];
+    final package = _package(script: '''
+defineMangaSource({pages:() => ({type:'Done', value:${jsonEncode(invalid)}.map(descramble => ({url:'$url', descramble}))})});
+''');
+    final manifest = package.manifest;
+    final exec = MangaScriptExecutor(network: _Local());
+    addTearDown(exec.close);
+    final result = await exec.execute(mangaLocalRequest(MangaPurpose.read), package, manifest.sources.single, 'pages', {});
+    for (final item in result as List<Object?>) {
+      expect(() => manifest.decodePage(item), _error(MangaErrorCode.corrupt));
+    }
+    final max = List.generate(4096, (index) => index);
+    final accepted = MangaImageDescrambleSpec.fromJson({'mode': 'grid', 'rows': 64, 'cols': 64, 'order': max});
+    max[0] = 1;
+    expect(accepted.order!.first, 0);
+    accepted.validateDimensions(64, 64);
+    expect(() => accepted.validateDimensions(63, 64), throwsFormatException);
+    final fixed = MangaImageDescrambleSpec.fromJson({'mode': 'fixedTile', 'tileWidth': 2, 'tileHeight': 2, 'order': [0, 1]});
+    fixed.validateDimensions(4, 3);
+    expect(() => fixed.validateDimensions(4, 4), throwsFormatException);
+  });
+
   test('独立纯计算步、受限宿主、DOM 与加密、交互和失败', () async {
     const script = r'''
 defineMangaSource({

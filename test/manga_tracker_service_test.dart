@@ -64,7 +64,7 @@ void main() {
         'expires_in': 3600,
       }),
       '/v0/me' => _json({'username': 'reader', 'nickname': '书友'}),
-      '/v1/me' => _json({
+      '/v1/my/profile' => _json({
         'data': {'id': 321, 'username': 'reader'},
       }),
       '/v0/search/subjects' => _json({
@@ -137,6 +137,8 @@ void main() {
       expect(jsonDecode(search.body)['filter']['type'], [1]);
     } else {
       expect(search.method, 'GET');
+      expect(search.url.host, 'api.mangabaka.org');
+      expect(result.trackingUrl, 'https://mangabaka.org/11');
       expect(search.url.queryParameters['q'], '书名');
     }
     await workspace.bindTracker(mangaId, result);
@@ -165,11 +167,26 @@ void main() {
   Uri callback(MangaTrackerOAuthChallenge challenge) =>
       challenge.redirectUri.replace(queryParameters: {'state': challenge.state, 'code': _code});
 
+  test('MangaBaka 个人令牌验证只发给新域名，按稳定编号识别账号', () async {
+    for (final key in ['id', 'user_id', 'sub', 'username']) {
+      intercept = (_) => _json({'data': {key: 'sample-id', 'display_name': '账号乙'}});
+      final account = await workspace.connectTrackerToken(_baka, _access);
+      expect(account.accountId, 'sample-id');
+      expect(account.displayName, '账号乙');
+      expect(requests.last.url.toString(), 'https://api.mangabaka.org/v1/my/profile');
+      expect(requests.last.headers['x-api-key'], _access);
+      expect(requests.last.headers['authorization'], isNull);
+    }
+    intercept = (_) => _json({'data': {'picture': 'sample'}});
+    await expectLater(workspace.connectTrackerToken(_baka, _access), throwsA(isA<MangaRemoteException>()));
+    expect((await workspace.trackerAccounts()).single.accountId, 'sample-id');
+  });
+
   for (final provider in [_bgm, _baka]) {
     final bgm = provider == _bgm;
-    final me = bgm ? 'https://api.bgm.tv/v0/me' : 'https://api.mangabaka.dev/v1/me';
-    final auth = bgm ? 'https://bgm.tv/oauth/authorize' : 'https://mangabaka.dev/auth/oauth2/authorize';
-    final token = bgm ? 'https://bgm.tv/oauth/access_token' : 'https://mangabaka.dev/auth/oauth2/token';
+    final me = bgm ? 'https://api.bgm.tv/v0/me' : 'https://api.mangabaka.org/v1/my/profile';
+    final auth = bgm ? 'https://bgm.tv/oauth/authorize' : 'https://mangabaka.org/auth/oauth2/authorize';
+    final token = bgm ? 'https://bgm.tv/oauth/access_token' : 'https://mangabaka.org/auth/oauth2/token';
     final redirect = 'superxd-manga://oauth/${bgm ? 'bangumi' : 'mangabaka'}';
     Future<MangaTrackerOAuthChallenge> begin() => workspace.beginTrackerOAuth(provider, clientId: 'superxd-test');
     group(provider.displayName, () {
@@ -215,7 +232,9 @@ void main() {
         expect(query['code_challenge_method'], 'S256');
         expect(query['state'], challenge.state);
         expect(base64Url.decode(base64Url.normalize(challenge.state)), hasLength(32));
-        expect(values, isEmpty);
+        expect(await vault.list(), isEmpty);
+        expect(values.keys.single, 'oauth.${provider.syncId}');
+        expect(values.values.single, isNot(contains(challenge.state)));
         final uri = callback(challenge);
         final summary = await workspace.completeTrackerOAuth(provider, uri);
         expect(summary.authMode, MangaTrackerAuthMode.oauth2);
@@ -286,7 +305,8 @@ void main() {
         final summary = await workspace.connectTrackerToken(provider, _access);
         expect(summary.authMode, MangaTrackerAuthMode.personalToken);
         expect(requests.last.url.toString(), me);
-        expect(requests.last.headers['authorization'], 'Bearer $_access');
+        expect(requests.last.headers['authorization'], bgm ? 'Bearer $_access' : isNull);
+        expect(requests.last.headers['x-api-key'], bgm ? isNull : _access);
         expect(requests.last.headers['user-agent'], 'SuperXD/2.0 (https://github.com/huverse/SuperXD)');
         intercept = (_) => http.Response('', 429, headers: {bgm ? 'Retry-After' : 'retry-after': '20'});
         for (var i = 0; i < 2; i++) {
@@ -332,6 +352,11 @@ void main() {
           expect(body['private'], isTrue);
           expect(body['type'], 3);
         } else {
+          for (final request in requests) {
+            expect(request.url.host, 'api.mangabaka.org');
+            expect(request.headers['x-api-key'], _access);
+            expect(request.headers['authorization'], isNull);
+          }
           expect(body['progress_chapter'], 12.5);
           expect(body['rating'], 80);
           expect(body['is_private'], isTrue);

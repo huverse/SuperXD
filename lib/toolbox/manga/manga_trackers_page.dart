@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
@@ -44,6 +46,21 @@ String _date(DateTime? d) => d == null ? '' : formatCampusDate(campusInstant(d))
 class _TrackersState extends State<MangaTrackersPage> {
   Future<_Records>? _data;
   MangaTrackerProvider? _busy;
+  late final StreamSubscription<MangaOAuthEvent> _oauth;
+
+  @override
+  void initState() {
+    super.initState();
+    _oauth = widget.service.oauthEvents.listen((event) {
+      if (mounted && event.connected == true) setState(() { _data = null; });
+    });
+  }
+
+  @override
+  void dispose() {
+    unawaited(_oauth.cancel());
+    super.dispose();
+  }
 
   Future<_Records> _read() => readMangaData(() async {
     final workspace = widget.service.workspace;
@@ -79,7 +96,7 @@ class _TrackersState extends State<MangaTrackersPage> {
   Future<String?> _authorize(MangaTrackerProvider provider) async {
     final host = switch (provider) {
       MangaTrackerProvider.bangumi => 'bgm.tv 和 api.bgm.tv',
-      MangaTrackerProvider.mangaBaka => 'mangabaka.dev 和 api.mangabaka.dev',
+      MangaTrackerProvider.mangaBaka => '$mangaBakaHost 和 $mangaBakaApiHost',
       MangaTrackerProvider.aniList => 'anilist.co 和 graphql.anilist.co',
       MangaTrackerProvider.myAnimeList => 'myanimelist.net 和 api.myanimelist.net',
       MangaTrackerProvider.shikimori => 'shikimori.one',
@@ -330,9 +347,28 @@ class _AuthorizationState extends State<_Authorization> {
   final _token = TextEditingController();
   Uri? _callback;
   _Step? _busy;
+  late final StreamSubscription<MangaOAuthEvent> _oauth;
+
+  @override
+  void initState() {
+    super.initState();
+    _oauth = widget.service.oauthEvents.listen((event) {
+      if (!mounted || event.provider != widget.provider || _callback == null) return;
+      if (event.connected == true && ModalRoute.of(context)?.isCurrent == true) {
+        // 提示由回调入口展示一次。只收起仍在栈顶的本次授权页。
+        Navigator.pop(context);
+        return;
+      }
+      setState(() {
+        _busy = event.busy ? _Step.complete : null;
+        if (event.connected != null) _callback = null;
+      });
+    });
+  }
 
   @override
   void dispose() {
+    unawaited(_oauth.cancel());
     _id.dispose();
     _redirect.dispose();
     _token.dispose();
@@ -444,7 +480,7 @@ class _AuthorizationState extends State<_Authorization> {
                       _button(_Step.start, _callback == null ? '浏览器授权' : '重新授权', CampusIcons.open),
                       if (_callback != null) ...[
                         const SizedBox(height: CampusGap.medium),
-                        Text('请在 10 分钟内粘贴以 $_callback 开头的完整回调地址。'),
+                        Text('未自动返回时，请在 10 分钟内粘贴以 $_callback 开头的完整回调地址。'),
                         _field('回调地址', _redirect),
                         _button(_Step.complete, '完成授权', CampusIcons.check),
                       ],

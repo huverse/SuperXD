@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -26,6 +27,8 @@ class _Policy implements NetworkPolicy {
 const _url = 'https://dav.example.org/dav/account';
 const _config = MangaWebDavConfig(serverUrl: _url, username: 'reader', password: 'synthetic-only');
 
+const _compat = MangaWebDavConfig(serverUrl: _url, username: 'reader', allowWeakEtagCompat: true);
+
 class _Server {
   Uint8List? snapshot;
   Uint8List? manifest;
@@ -36,6 +39,16 @@ class _Server {
   bool failManifest = false;
   bool noTagOnPut = false;
   bool changedOnRead = false;
+  bool weak = false;
+  bool noTag = false;
+  bool changeOnRejectedPut = false;
+  bool omitRejectedTag = false;
+  bool changeAfterWrite = false;
+  bool failAfterWrite = false;
+  int? mutateOnRead;
+  String? modified;
+  int? rejectConditions;
+  List<http.Request> get reads => requests.where((r) => r.method == 'GET' && r.url.path.endsWith('.sxdenc')).toList();
   int versions = 0;
   List<http.Request> get puts => requests.where((r) => r.method == 'PUT' && r.url.path.endsWith('.sxdenc')).toList();
 
@@ -51,20 +64,38 @@ class _Server {
         manifest = r.bodyBytes;
         return http.Response('', 204);
       }
-      if (stale || (snapshot == null ? r.headers['If-None-Match'] != '*' : r.headers['If-Match'] != tag)) {
-        return http.Response('', 412);
+      final match = r.headers['If-Match'];
+      final absent = r.headers['If-None-Match'];
+      final date = r.headers['If-Unmodified-Since'];
+      if (rejectConditions != null && (match != null || absent != null || date != null)) {
+        if (changeOnRejectedPut) snapshot![90] ^= 1;
+        return http.Response('', rejectConditions!, headers: {if (!omitRejectedTag) 'etag': ?tag});
       }
-      snapshot = r.bodyBytes;
-      tag = '"v${++versions}"';
-      return http.Response('', 201, headers: {if (!noTagOnPut) 'etag': tag!});
+      if (rejectConditions == null) {
+        final valid = snapshot == null ? absent == '*' : weak || noTag
+            ? modified == null ? match == '*' : date == modified
+            : match == tag;
+        if (stale || !valid) return http.Response('', 412);
+      }
+      snapshot = Uint8List.fromList(r.bodyBytes);
+      if (changeAfterWrite) snapshot![90] ^= 1;
+      if (failAfterWrite) throw const SocketException('synthetic');
+      versions++;
+      tag = noTag ? null : weak ? 'W/"v$versions"' : '"v$versions"';
+      if (noTagOnPut) return http.Response('', 204);
+      return http.Response('', 201, headers: {'etag': ?tag});
     }
+    if (!info && r.method == 'GET' && mutateOnRead == reads.length) snapshot![90] ^= 1;
     if (changedOnRead && !info && r.method == 'GET') {
       snapshot![90] ^= 1;
       tag = '"concurrent"';
     }
     final bytes = info ? manifest : snapshot;
     if (bytes == null) return http.Response('', 404);
-    return http.Response.bytes(r.method == 'GET' ? bytes : const [], 200, headers: {'etag': tag!});
+    return http.Response.bytes(r.method == 'GET' ? bytes : const [], 200, headers: {
+      'etag': ?tag,
+      'last-modified': ?modified,
+    });
   }
 }
 
@@ -242,6 +273,27 @@ void main() {
     expect((await MangaAutoBackupStore(base).readSchedule()).enabled, isFalse);
   });
 
+  test('前台两次冲突分别绑定弹窗，旧弹窗不能替新版本确认覆盖', () async {
+    await workspace.syncWebDav();
+    server.tag = '"first"';
+    final first = (await workspace.syncWebDav()).conflict!;
+    server.tag = '"second"';
+    final second = (await workspace.syncWebDav()).conflict!;
+    expect(first.remoteEtag, isNot(second.remoteEtag));
+    final renewed = await workspace.syncWebDav(
+      resolution: MangaSyncResolution.keepLocalForcePush, confirmedConflict: first,
+    );
+    expect(renewed.status, MangaSyncStatus.conflict);
+    expect(renewed.conflict!.remoteEtag, second.remoteEtag);
+    expect(server.puts, hasLength(1));
+    await workspace.syncWebDav(resolution: MangaSyncResolution.cancel, confirmedConflict: first);
+    final push = await workspace.syncWebDav(
+      resolution: MangaSyncResolution.keepLocalForcePush, confirmedConflict: renewed.conflict,
+    );
+    expect(push.status, MangaSyncStatus.uploaded);
+    expect(server.puts.last.headers['if-match'], second.remoteEtag);
+  });
+
   test('后台冲突不能替换用户正在确认的版本', () async {
     await workspace.saveWebDavConfig(
       const MangaWebDavConfig(serverUrl: _url, username: 'reader', autoSyncEnabled: true),
@@ -268,6 +320,196 @@ void main() {
     expect(conflict.status, MangaSyncStatus.conflict);
     expect((await workspace.webDavSummary()).lastEtag, result.etag);
     expect(server.puts, hasLength(2));
+  });
+
+  test('弱 ETag 网盘显式开启后核对密文，持久化校验信息，关闭时停止兼容', () async {
+    server.weak = true;
+    server.modified = HttpDate.format(DateTime.utc(2026, 12, 17));
+    await workspace.saveWebDavConfig(_compat);
+    expect((await credentials.read())!.allowWeakEtagCompat, isTrue);
+    expect((await credentials.read())!.password, _config.password);
+    final initial = await workspace.syncWebDav();
+    expect(initial.status, MangaSyncStatus.uploaded, reason: initial.message);
+    expect(server.puts.single.headers['if-none-match'], '*');
+    final saved = await workspace.webDavSummary();
+    expect(saved.allowWeakEtagCompat, isTrue);
+    expect(saved.remote!.kind, MangaRemoteValidatorKind.weakCompat);
+    expect(saved.lastEtag, 'W/"v1"');
+    expect(saved.remote!.lastModified, DateTime.utc(2026, 12, 17));
+    expect(saved.remote!.snapshotSha256, sha256.convert(server.snapshot!).toString());
+    expect(saved.remote!.bytesLength, server.snapshot!.length);
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.upToDate);
+    expect((await workspace.syncWebDav(pushOnly: true)).status, MangaSyncStatus.uploaded);
+    expect(server.puts.last.headers['if-unmodified-since'], server.modified);
+    expect(server.reads.last.headers['cache-control'], 'no-cache');
+    expect((await workspace.syncWebDav(pullOnly: true)).status, MangaSyncStatus.downloaded);
+    server.modified = HttpDate.format(DateTime.utc(2026, 12, 18));
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.conflict);
+    await workspace.saveWebDavConfig(_config);
+    expect((await workspace.syncWebDav(pushOnly: true)).status, MangaSyncStatus.failed);
+    expect(server.puts, hasLength(2));
+    expect((await workspace.webDavSummary()).remote!.lastModified, saved.remote!.lastModified);
+  });
+
+  test('无 ETag 的 204 网盘按密文摘要识别删除与同长度修改，弹窗结果不可重放', () async {
+    server.noTag = server.noTagOnPut = true;
+    await workspace.saveWebDavConfig(_compat);
+    final initial = await workspace.syncWebDav();
+    expect(initial.status, MangaSyncStatus.uploaded, reason: initial.message);
+    expect(initial.etag, isNull);
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.upToDate);
+    expect((await workspace.syncWebDav(pushOnly: true)).status, MangaSyncStatus.uploaded);
+    expect(server.puts.last.headers['if-match'], '*');
+    final previous = (await workspace.webDavSummary()).remote!.snapshotSha256;
+    server.snapshot![90] ^= 1;
+    final first = await workspace.syncWebDav(pushOnly: true);
+    expect(first.status, MangaSyncStatus.conflict);
+    expect(first.conflict!.remoteSnapshotSha256, isNot(previous));
+    expect(first.conflict!.remoteCreatedAt, isNull);
+    server.snapshot![91] ^= 1;
+    Future<MangaSyncOutcome> force() => workspace.syncWebDav(resolution: MangaSyncResolution.keepLocalForcePush);
+    expect((await force()).status, MangaSyncStatus.conflict);
+    expect((await workspace.webDavSummary()).remote!.snapshotSha256, previous);
+    expect(server.puts, hasLength(2));
+    expect((await force()).status, MangaSyncStatus.uploaded);
+    expect((await force()).status, MangaSyncStatus.conflict);
+    server.snapshot = null;
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.conflict);
+    expect(server.puts, hasLength(3));
+  });
+
+  for (final status in [400, 501, 412]) {
+    test('弱 ETag 服务端拒绝条件头 $status，二次核对未变才回退一次', () async {
+      server.weak = true;
+      await workspace.saveWebDavConfig(_compat);
+      expect((await workspace.syncWebDav()).status, MangaSyncStatus.uploaded);
+      server.rejectConditions = status;
+      server.requests.clear();
+      final result = await workspace.syncWebDav(pushOnly: true);
+      expect(result.status, MangaSyncStatus.uploaded, reason: result.message);
+      expect(server.requests.where((r) => r.url.path.endsWith('.sxdenc')).map((r) => r.method),
+          ['GET', 'GET', 'PUT', 'GET', 'PUT', 'GET']);
+      expect(server.puts.first.headers['if-match'], '*');
+      expect(server.puts.last.headers['if-match'], isNull);
+      expect(server.puts.first.bodyBytes, server.puts.last.bodyBytes);
+      expect(result.remote!.snapshotSha256, sha256.convert(server.snapshot!).toString());
+      server.changeOnRejectedPut = true;
+      final conflict = await workspace.syncWebDav(pushOnly: true);
+      expect(conflict.status, MangaSyncStatus.conflict);
+      expect(server.puts, hasLength(3));
+      expect((await workspace.webDavSummary()).remote!.snapshotSha256, result.remote!.snapshotSha256);
+    });
+  }
+
+  test('弱网盘返回 412 却没有回传原弱标签时不推断条件头被拒收', () async {
+    server.weak = true;
+    await workspace.saveWebDavConfig(_compat);
+    final uploaded = await workspace.syncWebDav();
+    server.rejectConditions = 412;
+    server.omitRejectedTag = true;
+    server.requests.clear();
+    final result = await workspace.syncWebDav(pushOnly: true);
+    expect(result.status, MangaSyncStatus.conflict);
+    expect(server.puts.single.headers['if-match'], '*');
+    expect((await workspace.webDavSummary()).remote!.snapshotSha256, uploaded.remote!.snapshotSha256);
+  });
+
+  test('拒收 If-None-Match 的网盘创建后仍强制回读，强 ETag 412 与未知错误均不降级', () async {
+    server.rejectConditions = 501;
+    await workspace.saveWebDavConfig(_compat);
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.uploaded);
+    expect(server.puts.first.headers['if-none-match'], '*');
+    expect(server.puts.last.headers['if-none-match'], isNull);
+    expect(server.puts, hasLength(2));
+    expect((await workspace.webDavSummary()).remote!.kind, MangaRemoteValidatorKind.weakCompat);
+    for (final status in [412, 500, 401, 307]) {
+      server.requests.clear();
+      server.rejectConditions = status;
+      final result = await workspace.syncWebDav(pushOnly: true);
+      expect(result.status, status == 412 ? MangaSyncStatus.conflict : MangaSyncStatus.failed);
+      expect(server.puts.single.headers['if-match'], server.tag);
+    }
+  });
+
+  test('兼容模式即使收到 ETag，也不提交被其他设备抢写的快照', () async {
+    server.weak = true;
+    await workspace.saveWebDavConfig(_compat);
+    final initial = await workspace.syncWebDav();
+    server.changeAfterWrite = true;
+    final conflict = await workspace.syncWebDav(pushOnly: true);
+    expect(conflict.status, MangaSyncStatus.conflict);
+    expect(server.puts, hasLength(2));
+    final summary = await workspace.webDavSummary();
+    expect(summary.lastEtag, initial.etag);
+    expect(summary.remote!.snapshotSha256, initial.remote!.snapshotSha256);
+    expect(summary.lastSyncedAt!.millisecondsSinceEpoch, initial.syncedAt!.millisecondsSinceEpoch);
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.conflict);
+    expect(server.puts, hasLength(2));
+  });
+
+  test('打包中同长度远端内容改变，立即停止上传', () async {
+    server.weak = true;
+    await workspace.saveWebDavConfig(_compat);
+    final uploaded = await workspace.syncWebDav();
+    server.mutateOnRead = server.reads.length + 2;
+    final conflict = await workspace.syncWebDav(pushOnly: true);
+    expect(conflict.status, MangaSyncStatus.conflict);
+    expect(server.puts, hasLength(1));
+    expect((await workspace.webDavSummary()).remote!.snapshotSha256, uploaded.remote!.snapshotSha256);
+  });
+
+  test('条件上传结果未知时不重发，已写入的新版本仍需确认', () async {
+    server.weak = true;
+    await workspace.saveWebDavConfig(_compat);
+    final uploaded = await workspace.syncWebDav();
+    server.failAfterWrite = true;
+    final unknown = await workspace.syncWebDav(pushOnly: true);
+    expect(unknown.status, MangaSyncStatus.failed);
+    expect(server.puts, hasLength(2));
+    expect((await workspace.webDavSummary()).remote!.snapshotSha256, uploaded.remote!.snapshotSha256);
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.conflict);
+    expect(server.puts, hasLength(2));
+  });
+
+  test('弱校验的后台同步不降级写，换密钥清掉全部版本证据', () async {
+    server.weak = true;
+    await workspace.saveWebDavConfig(_compat);
+    await workspace.syncWebDav();
+    await workspace.saveWebDavConfig(
+      const MangaWebDavConfig(serverUrl: _url, username: 'reader', allowWeakEtagCompat: true, autoSyncEnabled: true),
+    );
+    await workspace.createCategory('新分类');
+    await workspace.runMaintenanceNow();
+    expect(server.puts, hasLength(1));
+    await workspace.generateSyncKey();
+    expect((await workspace.webDavSummary()).remote, isNull);
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.conflict);
+    expect((await workspace.syncWebDav(pullOnly: true)).status, MangaSyncStatus.keyMismatch);
+  });
+
+  test('确认使用远端按同书章恢复笔记、收藏和进度，保留本机独有资料', () async {
+    final dir = await Directory('${base.path}/local/合成书/第1话').create(recursive: true);
+    await File('test/fixtures/manga_native/page.png').copy('${dir.path}/1.png');
+    await workspace.scanLocal();
+    final book = (await workspace.library()).single;
+    final chapter = (await workspace.chapters(book.id)).single;
+    await workspace.setNotes(book.id, '远端笔记');
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.uploaded);
+    await workspace.setNotes(book.id, '本机笔记');
+    await workspace.setChapter(chapter.id, read: true, bookmark: true);
+    await workspace.setFavorite({book.id}, false);
+    await workspace.createCategory('本机分类');
+    server.tag = '"changed"';
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.conflict);
+    final result = await workspace.syncWebDav(resolution: MangaSyncResolution.useRemote);
+    expect(result.status, MangaSyncStatus.downloaded, reason: result.message);
+    final restored = (await workspace.manga(book.id))!;
+    expect(restored.notes, '远端笔记');
+    expect(restored.favorite, isTrue);
+    expect((await workspace.chapters(book.id)).single.read, isFalse);
+    expect((await workspace.chapters(book.id)).single.bookmark, isFalse);
+    expect((await workspace.categories()).map((c) => c.name), contains('本机分类'));
+    expect(server.puts, hasLength(1));
   });
 
   test('清单上传失败不重发快照，清除数据同时清除两份安全存储', () async {

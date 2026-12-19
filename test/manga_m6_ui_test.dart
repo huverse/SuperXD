@@ -51,6 +51,11 @@ class _Publisher extends Fake implements ToolboxFilePublisher {}
 
 class _Library extends Fake implements MangaWorkspacePort {
   final resolutions = <MangaSyncResolution?>[];
+  MangaWebDavConfig? saved;
+
+  @override
+  Future<void> saveWebDavConfig(MangaWebDavConfig config) async => saved = config;
+
   int generated = 0;
   String? imported;
 
@@ -77,7 +82,12 @@ class _Library extends Fake implements MangaWorkspacePort {
   );
 
   @override
-  Future<MangaSyncOutcome> syncWebDav({bool pushOnly = false, bool pullOnly = false, MangaSyncResolution? resolution}) async {
+  Future<MangaSyncOutcome> syncWebDav({
+    bool pushOnly = false,
+    bool pullOnly = false,
+    MangaSyncResolution? resolution,
+    MangaSyncConflict? confirmedConflict,
+  }) async {
     resolutions.add(resolution);
     if (resolution != null) return const MangaSyncOutcome(status: MangaSyncStatus.downloaded);
     return MangaSyncOutcome(
@@ -286,6 +296,30 @@ void main() {
     await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
     expect(display.guards, [true, false]);
+  });
+
+  testWidgets('兼容开关明确提示并发风险，切换服务器后撤销同意', (tester) async {
+    await open(tester, MangaSyncPage(service: service, runtime: runtime));
+    await tap(tester, '兼容弱 ETag 网盘');
+    expect(find.textContaining('同时写入'), findsOneWidget);
+    await tap(tester, '开启兼容');
+    await tap(tester, '保存配置');
+    expect(library.saved!.allowWeakEtagCompat, isTrue);
+    await tap(tester, '兼容弱 ETag 网盘');
+    await tap(tester, '开启兼容');
+    await tester.enterText(find.byType(TextField).first, 'https://other.example.org');
+    await tap(tester, '保存配置');
+    expect(library.saved!.allowWeakEtagCompat, isFalse);
+  });
+
+  testWidgets('冲突中使用远端先核对覆盖范围再执行', (tester) async {
+    await open(tester, MangaSyncPage(service: service, runtime: runtime));
+    await tap(tester, '立即同步');
+    await tap(tester, '使用远端');
+    expect(find.textContaining('保留本机独有书目'), findsOneWidget);
+    expect(library.resolutions, [null]);
+    await tap(tester, '覆盖');
+    expect(library.resolutions, [null, MangaSyncResolution.useRemote]);
   });
 
   testWidgets('已有密钥时先确认，恢复码只显示一次，切换服务器后清空密码', (tester) async {

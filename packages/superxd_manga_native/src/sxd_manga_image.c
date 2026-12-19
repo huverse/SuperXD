@@ -3,6 +3,7 @@
 #endif
 
 #include "sxd_manga_native.h"
+#include "sxd_manga_descramble.h"
 
 #include <avif/avif.h>
 #include <fcntl.h>
@@ -21,6 +22,9 @@ typedef struct {
   const int32_t *cancel_flag;
   SxdImageInfo *info;
   SxdDecodedTile *tile;
+  const SxdDescrambleSpec *spec;
+  SxdSamplePlan plan;
+  SxdTileRequest bounded;
 } Image;
 
 static bool cancelled(const Image *image) {
@@ -55,6 +59,18 @@ static int prepare_tile(Image *image) {
        !fits_work(image, info->width, info->height, 4))) {
     return SXD_STATUS_LIMIT_EXCEEDED;
   }
+  if (image->spec) {
+    int status = sxd_plan_samples(&image->plan, image->spec, info, req, width * 4,
+                                  image->cancel_flag);
+    if (status != SXD_STATUS_OK) return status;
+    image->bounded = *req;
+    image->bounded.max_working_bytes -= image->plan.bytes;
+    image->req = &image->bounded;
+    if (!image->req->max_working_bytes ||
+        (info->decode_mode == SXD_DECODE_BOUNDED_FULL &&
+         !fits_work(image, info->width, info->height, 4)))
+      return SXD_STATUS_LIMIT_EXCEEDED;
+  }
   const size_t size = (size_t)pixels * 4;
   uint8_t *buffer = malloc(size);
   if (!buffer) return SXD_STATUS_OUT_OF_MEMORY;
@@ -85,8 +101,18 @@ static void copy_sampled_row(const Image *image, const uint8_t *source_row,
   if (req->premultiply_alpha) premultiply_row(dst, tile->width);
 }
 
-static int copy_tile(const Image *image, const uint8_t *rgba) {
+static int copy_tile(Image *image, const uint8_t *rgba) {
   const size_t stride = (size_t)image->info->width * 4;
+  if (image->spec) {
+    sxd_start_scan(&image->plan);
+    while (image->plan.count) {
+      if (cancelled(image)) return SXD_STATUS_CANCELLED;
+      const uint8_t *row = rgba + stride * image->plan.blocks[0].y;
+      sxd_blit_scanline(&image->plan, row, 0, image->req->sample_size,
+                        image->tile->pixels);
+    }
+    return SXD_STATUS_OK;
+  }
   for (uint32_t y = 0; y < image->tile->height; ++y) {
     if (cancelled(image)) return SXD_STATUS_CANCELLED;
     const uint32_t src_y = image->req->y + y * image->req->sample_size;
@@ -277,6 +303,25 @@ static int decode_jxl(Image *image) {
   return budget.exceeded ? SXD_STATUS_LIMIT_EXCEEDED : status;
 }
 
+static int read_region(void *context, const SxdTileRequest *req, SxdDecodedTile *tile) {
+  const Image *image = context;
+  SxdImageInfo info = *image->info;
+  Image part = {.data = image->data, .len = image->len, .req = req,
+                .cancel_flag = image->cancel_flag, .info = &info, .tile = tile};
+  return info.format == SXD_FORMAT_WEBP ? decode_webp(&part) : decode_jp2(&part);
+}
+
+static int decode_region(Image *image, int (*decode)(Image *)) {
+  if (!image->spec) return decode(image);
+  Image probe = *image;
+  probe.req = NULL;
+  int status = decode(&probe);
+  if (status == SXD_STATUS_OK) status = prepare_tile(image);
+  if (status != SXD_STATUS_OK) return status;
+  return sxd_blit_regions(&image->plan, image->req, image->info, image->cancel_flag,
+                          image->tile->pixels, read_region, image);
+}
+
 static int dispatch_image(Image *image) {
   const uint8_t *data = image->data;
   const size_t len = image->len;
@@ -295,7 +340,7 @@ static int dispatch_image(Image *image) {
   if (len >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) {
     info->format = SXD_FORMAT_WEBP;
     info->decode_mode = SXD_DECODE_REGION;
-    return decode_webp(image);
+    return decode_region(image, decode_webp);
   }
   if ((len >= 12 && !memcmp(data,
                             "\0\0\0\x0c"
@@ -304,7 +349,7 @@ static int dispatch_image(Image *image) {
       (len >= 4 && !memcmp(data, "\xff\x4f\xff\x51", 4))) {
     info->format = SXD_FORMAT_JP2;
     info->decode_mode = SXD_DECODE_REGION;
-    return decode_jp2(image);
+    return decode_region(image, decode_jp2);
   }
   if (len >= 12 && !memcmp(data + 4, "ftyp", 4) &&
       avifPeekCompatibleFileType(&(avifROData){data, len})) {
@@ -374,7 +419,13 @@ static int32_t process_image(Image image, const char *path, bool file, char *err
   }
   if (status == SXD_STATUS_OK) {
     status = dispatch_image(&image);
+    free(image.plan.blocks);
     if (file) munmap((void *)image.data, image.len);
+    if (status == SXD_STATUS_OK && image.spec && image.req->premultiply_alpha) {
+      SxdDecodedTile *tile = image.tile;
+      for (uint32_t y = 0; y < tile->height && !cancelled(&image); ++y)
+        premultiply_row(tile->pixels + (size_t)y * tile->stride, tile->width);
+    }
     if (cancelled(&image)) status = SXD_STATUS_CANCELLED;
   }
   if (status != SXD_STATUS_OK) {
@@ -409,7 +460,8 @@ int32_t sxd_manga_image_decode_tile_memory(const uint8_t *data, size_t length,
                                            const int32_t *cancel_flag,
                                            SxdDecodedTile *out_tile, char *err_buf,
                                            size_t err_cap) {
-  Image image = {data, length, request, cancel_flag, NULL, out_tile};
+  Image image = {.data = data, .len = length, .req = request,
+                 .cancel_flag = cancel_flag, .tile = out_tile};
   return process_image(image, NULL, false, err_buf, err_cap);
 }
 
@@ -418,6 +470,24 @@ int32_t sxd_manga_image_decode_tile_file(const char *path,
                                          const int32_t *cancel_flag,
                                          SxdDecodedTile *out_tile, char *err_buf,
                                          size_t err_cap) {
-  Image image = {NULL, 0, request, cancel_flag, NULL, out_tile};
+  Image image = {.req = request, .cancel_flag = cancel_flag, .tile = out_tile};
+  return process_image(image, path, true, err_buf, err_cap);
+}
+
+int32_t sxd_manga_image_decode_tile_memory_descrambled(
+    const uint8_t *data, size_t length, const SxdTileRequest *request,
+    const SxdDescrambleSpec *spec, const int32_t *cancel_flag,
+    SxdDecodedTile *out_tile, char *err_buf, size_t err_cap) {
+  Image image = {.data = data, .len = length, .req = spec ? request : NULL,
+                 .cancel_flag = cancel_flag, .tile = out_tile, .spec = spec};
+  return process_image(image, NULL, false, err_buf, err_cap);
+}
+
+int32_t sxd_manga_image_decode_tile_file_descrambled(
+    const char *path, const SxdTileRequest *request, const SxdDescrambleSpec *spec,
+    const int32_t *cancel_flag, SxdDecodedTile *out_tile,
+    char *err_buf, size_t err_cap) {
+  Image image = {.req = spec ? request : NULL, .cancel_flag = cancel_flag,
+                 .tile = out_tile, .spec = spec};
   return process_image(image, path, true, err_buf, err_cap);
 }

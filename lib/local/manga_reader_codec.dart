@@ -5,6 +5,7 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/local/manga_local_cover.dart';
 import 'package:superxd/local/manga_local_source.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
@@ -135,6 +136,11 @@ final class _ReaderPage implements MangaReaderPageHandle {
       _fileRevision = result.revision;
       return result.info;
     });
+    try {
+      _page.descramble?.validateDimensions(info.width, info.height);
+    } on FormatException {
+      throw const MangaRemoteException('漫画页分块与图像尺寸不符', code: MangaErrorCode.corrupt);
+    }
     _extension = mangaImageExtension(info.format);
     probe = MangaReaderPageProbe(
       width: info.width,
@@ -182,7 +188,7 @@ final class _ReaderPage implements MangaReaderPageHandle {
         final lease = _lease;
         final MangaDecodedTile result;
         if (lease != null) {
-          result = await _archive.images.decodeTile(job, lease, tile, giant: probe.giant);
+          result = await _archive.images.decodeTile(job, lease, tile, giant: probe.giant, descramble: _page.descramble);
         } else {
           await _page.check();
           result = await MangaNativeImageService.decodeTileFile(
@@ -191,6 +197,7 @@ final class _ReaderPage implements MangaReaderPageHandle {
             tile,
             revision: _fileRevision,
             giant: probe.giant,
+            descramble: _page.descramble,
           );
         }
         if (_closing != null) throw _cancelled;

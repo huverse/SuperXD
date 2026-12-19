@@ -52,6 +52,20 @@
           },
           {
             "actions": [
+              "ohos.want.action.viewData"
+            ],
+            "entities": [
+              "entity.system.browsable"
+            ],
+            "uris": [
+              {
+                "scheme": "superxd-manga",
+                "host": "oauth"
+              }
+            ]
+          },
+          {
+            "actions": [
               "ohos.want.action.sendData"
             ],
             "uris": [

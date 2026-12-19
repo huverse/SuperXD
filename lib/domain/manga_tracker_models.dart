@@ -44,6 +44,16 @@ enum MangaTrackerProvider {
     _ => false,
   };
   bool get supportsPersonalToken => supportsOAuthPkce || this == mangaUpdates;
+  Uri get oauthRedirect => Uri.parse('superxd-manga://oauth/${name.toLowerCase()}');
+
+  static MangaTrackerProvider? callbackProvider(Uri uri) {
+    if (uri.scheme != 'superxd-manga' || uri.authority != 'oauth' || uri.toString().length > 8192) return null;
+    for (final provider in values) {
+      if (provider.supportsOAuthPkce && uri.path == '/${provider.name.toLowerCase()}') return provider;
+    }
+    return null;
+  }
+
   bool get supportsAuth => supportsPersonalToken;
   bool get supportsSearch => supportsAuth;
   bool get supportsEnhancedRemoteSync => this == komga || this == kavita || this == suwayomi;
@@ -59,6 +69,20 @@ enum MangaTrackerProvider {
   bool get supportsDates => this == mangaBaka || this == aniList || this == myAnimeList;
   bool get supportsDecimalChapter => this == mangaBaka || this == aniList || this == mangaUpdates;
   bool get supportsDeleteRemote => false;
+}
+
+const mangaBakaHost = 'mangabaka.org';
+const mangaBakaApiHost = 'api.$mangaBakaHost';
+String mangaBakaTrackingUrl(int id) => 'https://$mangaBakaHost/$id';
+
+/// 旧备份可能只留作品链接。只读作品编号，域名、标题、查询参数均不转发。
+int? mangaBakaMediaId(String trackingUrl) {
+  if (trackingUrl.length > 2048) return null;
+  final uri = Uri.tryParse(trackingUrl);
+  if (uri == null || uri.scheme != 'https' || !{mangaBakaHost, 'mangabaka.dev'}.contains(uri.authority)) return null;
+  final match = RegExp(r'^/(?:(?:series|manga|manhwa|manhua|novel|light-novel|other)/)?([0-9]+)(?:/[^/]*)?/?$').firstMatch(uri.path);
+  final id = int.tryParse(match?.group(1) ?? '');
+  return id != null && id > 0 ? id : null;
 }
 
 enum MangaTrackerAuthMode { oauth2, personalToken }

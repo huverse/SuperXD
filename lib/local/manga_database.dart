@@ -44,7 +44,7 @@ typedef MangaReaderLocation = ({
   String? firstPageName,
 });
 
-const _schema = [
+final _schema = [
   '''CREATE TABLE source (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL, search_name TEXT,
@@ -227,7 +227,7 @@ final class MangaDatabase {
     _database ??= await databaseFactory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 6,
+        version: 7,
         rollbackActiveTransactionOnOpen: true,
         onConfigure: (database) async {
           await database.execute('PRAGMA foreign_keys = ON');
@@ -257,6 +257,7 @@ final class MangaDatabase {
             await _backfillDaily(database);
           }
           if (from < 6) await _install(database, _m6Schema);
+          if (from < 7) await _upgradeSyncValidators(database);
         },
       ),
     );

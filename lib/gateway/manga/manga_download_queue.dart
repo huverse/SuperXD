@@ -450,6 +450,7 @@ final class MangaDownloadQueue {
     var archiveBytes = MangaRemoteHttp.pageLimit;
     _claim(archiveBytes);
     List<MangaRemotePageItem> pages = const [];
+    final MangaPageLayouts? layouts;
     try {
       pages = await source.pages(chapter.mangaKey, chapter.chapterKey, purpose: purpose, cancel: job.signal.future);
       if (pages.firstOrNull?.releaseArchive == null) {
@@ -460,9 +461,10 @@ final class MangaDownloadQueue {
       if (pages.isEmpty || pages.length >= mangaLocalEntries) {
         throw const MangaRemoteException('章节页数异常', code: MangaErrorCode.corrupt);
       }
-      // 页序或地址变化时从头开始。私服地址本身不会进入暂存清单。
-      final revision =
-          (await sha256.bind(Stream.fromIterable(pages.map((page) => utf8.encode('${page.uri}\n')))).single).toString();
+      // 页序、重组规则或地址变化时从头开始。私服地址本身不会进入暂存清单。
+      layouts = MangaPageLayouts.fromPages(pages);
+      final addressHash = await sha256.bind(Stream.fromIterable(pages.map((page) => utf8.encode('${page.uri}\n')))).single;
+      final revision = layouts == null ? addressHash.toString() : '$addressHash:${layouts.digest}';
       final count = await _store.resumePages(id, revision, cancel: job.signal.future);
       if (count > pages.length) throw const FormatException('续传页数异常');
       await _progress(job, MangaDownloadStatus.downloading, completed: count, total: pages.length);
@@ -471,7 +473,7 @@ final class MangaDownloadQueue {
         await _reserve(MangaRemoteHttp.pageLimit + 2048, () async {
           final bytes = await source.page(pages[index], purpose: purpose, cancel: job.signal.future);
           job.check();
-          await _store.stagePage(id, index, bytes, cancel: job.signal.future);
+          await _store.stagePage(id, index, bytes, descramble: pages[index].descramble, cancel: job.signal.future);
         });
         await _progress(job, MangaDownloadStatus.downloading, completed: index + 1);
       }
@@ -486,7 +488,8 @@ final class MangaDownloadQueue {
     final asCbz = _preferences.saveAsCbz;
     if (asCbz) await _progress(job, MangaDownloadStatus.archiving);
     job.check();
-    final estimate = _store.stagedBytes(id) + (pages.length + 1) * 1024 + 16384;
+    final estimate = _store.stagedBytes(id) + (pages.length + 1) * 1024 + 16384 +
+        (layouts == null ? 0 : layouts.bytes.length + 1024);
     final offline = await _reserve(
       estimate,
       () => _store.publish(
@@ -494,7 +497,8 @@ final class MangaDownloadQueue {
         mangaId: chapter.mangaId,
         pageCount: pages.length,
         asCbz: asCbz,
-        revision: mangaRemoteRevision(job.instance, chapter.mangaKey, chapter.chapterKey, pages),
+        layouts: layouts,
+        revision: mangaRemoteRevision(job.instance, chapter.mangaKey, chapter.chapterKey, pages, layouts: layouts),
         keepStaging: true,
         cancel: job.signal.future,
       ),

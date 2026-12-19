@@ -85,6 +85,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
           controller: _reader,
           onToggleOverlay: _reader.toggleOverlay,
           onPageActions: _pageActions,
+          onVerify: widget.service.challengeBridge == null ? null : _verify,
           hinge: hinge?.bounds,
         );
       },
@@ -375,10 +376,36 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
     }
   }
 
+  Future<void> _verify([int? page]) async {
+    final request = page == null ? _reader.chapterChallenge : _reader.pageChallenge(page);
+    if (request == null || _leaving || !_foreground) return;
+    final done = await confirmMangaInteraction(
+      context,
+      widget.service.challengeBridge,
+      _display,
+      request,
+      saveSession: widget.service.workspace.saveSourceSession,
+    );
+    if (!done || !mounted || _leaving || !_foreground) return;
+    if (page == null && request == _reader.chapterChallenge) {
+      await request.retry(_reader.load);
+    } else if (page != null && request == _reader.pageChallenge(page)) {
+      request.retry(() => _reader.retryPage(page));
+    }
+  }
+
   Widget _placeholder(BuildContext context) {
     final Widget body;
     if (_reader.failed) {
-      body = CampusLoadError(message: '无法打开这一章', onRetry: _reader.load);
+      body = _reader.chapterChallenge == null || widget.service.challengeBridge == null
+          ? CampusLoadError(message: '无法打开这一章', onRetry: _reader.load)
+          : Center(
+              child: FilledButton.tonalIcon(
+                onPressed: _verify,
+                icon: const CampusIcon(CampusIcons.web),
+                label: const Text('进行验证'),
+              ),
+            );
     } else if (_windowFailed || _privacyFailed) {
       body = CampusLoadError(
         message: _privacyFailed ? '无法开启隐身保护' : '无法设置阅读窗口',

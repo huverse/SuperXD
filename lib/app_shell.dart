@@ -18,6 +18,8 @@ import 'package:superxd/app_shortcuts.dart';
 import 'package:superxd/application/app_moments.dart';
 import 'package:superxd/application/campus_timetable.dart';
 import 'package:superxd/device/display_orientation_device.dart';
+import 'package:superxd/device/manga_challenge_bridge.dart';
+import 'package:superxd/device/manga_oauth_callback.dart';
 import 'package:superxd/device/manga_signed_verifier.dart';
 import 'package:superxd/device/manga_widget_publisher.dart';
 import 'package:superxd/device/ohos_drop.dart';
@@ -27,8 +29,10 @@ import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/festival.dart';
 import 'package:superxd/domain/nearby_radio.dart';
+import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/display_settings.dart';
@@ -129,6 +133,8 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
   late final ToolboxRuntime _toolbox = widget.services.toolbox ?? ToolboxRuntime(
     network: widget.services.network,
     mangaWidget: _mangaWidget,
+    mangaOAuthCallback: const DeviceMangaOAuthCallback(),
+    mangaChallengeBridge: DeviceMangaChallengeBridge(network: widget.services.network ?? const OnlineNetworkPolicy()),
     shareCard: switch ((widget.services.social, widget.services.nearby)) {
       (final social?, _) => (context, card) => showShareSheet(context, social: social, card: card),
       (null, final nearby?) => (context, card) => Navigator.of(context, rootNavigator: true).push<void>(
@@ -201,6 +207,34 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
   };
 
   BuildContext? Function()? _navigatorContext;
+  MangaOAuthInbox? _mangaOAuth;
+  StreamSubscription<void>? _mangaFeatures;
+
+  void _resumeOAuth() => _mangaOAuth?.resume();
+
+  void _listenOAuth() {
+    final port = _toolbox.mangaOAuthCallback;
+    final legal = widget.services.legal;
+    final features = _toolbox.features;
+    if (port == null || legal == null || features == null) return;
+    final inbox = _mangaOAuth = MangaOAuthInbox(
+      canConsume: () => mounted && legal.agreedRevision != null && features.isOn(mangaFlag) &&
+          (widget.splashGone?.value ?? true) && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed,
+      openService: () async {
+        await _toolbox.initialize();
+        if (!mounted) throw StateError('应用外壳已关闭');
+        return _toolbox.service<MangaService>(MangaService.serviceId);
+      },
+      onResult: (message) {
+        final context = _navigatorContext?.call();
+        if (context != null && context.mounted) showCampusToast(context, message);
+      },
+    );
+    _mangaFeatures = features.changes.listen((_) => _resumeOAuth());
+    widget.splashGone?.addListener(_resumeOAuth);
+    unawaited(legal.agreed.then((_) => _resumeOAuth()));
+    unawaited(inbox.listen(port));
+  }
   Timer? _warmTimer;
   Timer? _shortcutTimer;
   Timer? _resumeWarmTimer;
@@ -224,6 +258,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     nativeSurfaceWake.addListener(_onSurfaceWake);
+    _listenOAuth();
     widget.services.mangaMaintenance?.register(() async {
       if (!mounted) throw StateError('应用外壳已关闭');
       await _toolbox.initialize();
@@ -412,6 +447,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
       return;
     }
     if (state != AppLifecycleState.resumed) return;
+    _resumeOAuth();
     // 熄屏解锁或切回前台时立即下发强制帧，避免 paused→resumed 边界上的帧门控竞态把首帧推迟到系统超时。
     SchedulerBinding.instance.scheduleForcedFrame();
     // 后台或熄屏返回首 1.5s 暂缓液态玻璃掉帧计数，避免 OS 回收后的首几帧把玻璃质量误降级。
@@ -714,6 +750,10 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     nativeSurfaceWake.removeListener(_onSurfaceWake);
+    widget.splashGone?.removeListener(_resumeOAuth);
+    unawaited(_mangaFeatures?.cancel());
+    _mangaOAuth?.dispose();
+    _mangaOAuth = null;
     if (_splashListener case final listener?) {
       widget.splashGone?.removeListener(listener);
       _splashListener = null;

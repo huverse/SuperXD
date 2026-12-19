@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -6,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/display_orientation.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
@@ -69,6 +71,78 @@ void showMangaError(
   // 不展示异常原文，避免泄露导入路径、备份数据或凭据。
   campusLog('[Manga] action=operation errorType=${error.runtimeType}\n$stack');
   if (context.mounted) showCampusToast(context, message);
+}
+
+/// 只供用户正在操作的前台页面调用。完成后保存白名单域名会话并立即清理隔离窗口。
+Future<bool> confirmMangaInteraction(
+  BuildContext context,
+  MangaChallengeBridgePort? bridge,
+  DisplayOrientationPort? display,
+  MangaChallengeRequest request, {
+  Future<void> Function(String sourceId, MangaChallengeSession session)? saveSession,
+}) async {
+  bool current() => context.mounted && ModalRoute.of(context)?.isCurrent == true &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+  if (bridge == null || !current()) return false;
+  final owner = Object();
+  try {
+    await display?.setPrivacyCaptureSuppressed(owner, true);
+    if (!context.mounted || !current()) return false;
+    final agreed = await showCampusConfirm(
+      context,
+      title: '图源需要验证',
+      message: '将在独立无痕窗口访问 ${request.targetUrl.authority}，关闭后立即清理窗口。',
+      action: '进行验证',
+    );
+    if (!agreed || !current()) return false;
+    final outcome = await bridge.open(request);
+    if (!outcome.completed) return false;
+    if (outcome.session case final session? when saveSession != null) {
+      await saveSession(request.sourceId, session);
+    }
+    // Android 的 onActivityResult 可能先于宿主 onResume 到达。
+    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      final resumed = Completer<void>();
+      final listener = AppLifecycleListener(onResume: () {
+        if (!resumed.isCompleted) resumed.complete();
+      });
+      try {
+        await resumed.future.timeout(const Duration(seconds: 3));
+      } finally {
+        listener.dispose();
+      }
+    }
+    return current();
+  } catch (error, stack) {
+    if (context.mounted && current()) showMangaError(context, error, stack, message: mangaRemoteError(error, '无法打开验证页'));
+    return false;
+  } finally {
+    try {
+      await display?.setPrivacyCaptureSuppressed(owner, false);
+    } catch (error, stack) {
+      campusLog('[Manga] action=releasePrivacy errorType=${error.runtimeType}\n$stack');
+    }
+  }
+}
+
+Future<T> mangaManualRead<T>(
+  BuildContext context,
+  MangaChallengeBridgePort? bridge,
+  DisplayOrientationPort? display,
+  Future<T> Function() read, {
+  Future<void> Function(String sourceId, MangaChallengeSession session)? saveSession,
+}) async {
+  try {
+    return await read();
+  } on MangaRemoteException catch (error) {
+    final request = error.challenge;
+    if (request == null ||
+        !context.mounted ||
+        !await confirmMangaInteraction(context, bridge, display, request, saveSession: saveSession)) {
+      rethrow;
+    }
+    return request.retry(read);
+  }
 }
 
 /// 在首帧前关闭系统恢复快照，含敏感信息的路由完全离屏后才解除。

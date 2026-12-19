@@ -10,6 +10,7 @@ import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:superxd/device/manga_challenge_bridge.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
@@ -44,12 +45,14 @@ class _Komga {
   String chapterName = '第一话 起航';
   int chapters = 1;
   bool failPage = false;
+  String? verifyPath;
   Completer<void>? holdPage;
   int images = 0;
 
   Future<http.Response> handle(http.Request request) async {
     requests.add(request);
     if (request.method != 'GET' || request.headers['X-API-Key'] != _key) return http.Response('', 401);
+    if (request.url.path == verifyPath) return http.Response('', 403, headers: {'cf-mitigated': 'challenge'});
     switch (request.url.path) {
       case '/api/v1/series':
         return _json({
@@ -202,6 +205,7 @@ void main() {
       store: store,
       downloads: downloads,
       base: base,
+      mangaChallengeBridge: DeviceMangaChallengeBridge(network: const OnlineNetworkPolicy()),
       openMangaWorkspace: (base, {cacheDirectory}) => openMangaGatewayWorkspace(
         base,
         cacheDirectory: cacheDirectory,
@@ -474,6 +478,55 @@ void main() {
     await tester.until(() => tester.selected('读后删除'), '用户确认后才开启读后删除');
     expect((await tester.resolve(workspace.downloadPreferences())).deleteAfterRead, isTrue);
     expect(server.requests, isEmpty);
+  });
+
+  checkPage('目录、章节和可见页均需本人确认，回到前台后只重试原请求', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    const channel = MethodChannel('superxd/manga_challenge');
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.arguments, {'targetUrl': _origin, 'allowedHosts': ['books.example.org']});
+      calls.add(server.verifyPath!);
+      server.verifyPath = null;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      Timer(const Duration(milliseconds: 100), () => tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed));
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.resolve(register());
+    await tester.resolve(workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false)));
+    await open(tester);
+    await tester.tapWhenReady(find.text('管理'));
+    await tester.tapWhenReady(find.text('远端自托管图源'));
+    Future<void> verify(String path) async {
+      await tester.tapWhenReady(find.text('进行验证'));
+      await tester.see(find.text('图源需要验证'));
+      expect(calls, isNot(contains(path)));
+      await tester.tapWhenReady(find.text('进行验证').last);
+      await tester.until(() => calls.contains(path), '本人确认图源');
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+
+    server.verifyPath = '/api/v1/series';
+    await tester.tapWhenReady(find.text(_name));
+    await verify('/api/v1/series');
+    await tester.see(find.text('在线阅读'));
+    server.verifyPath = '/api/v1/books/b1/pages';
+    await tester.tapWhenReady(find.text('在线阅读'));
+    await verify('/api/v1/books/b1/pages');
+    final viewport = find.byType(MangaReaderViewport);
+    await tester.see(viewport);
+    expect(calls, hasLength(2));
+    await tester.tapWhenReady(find.byTooltip('返回'));
+    await tester.see(find.text('在线阅读'));
+    await tester.resolve(workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false, incognito: true)));
+    server.verifyPath = '/api/v1/books/b1/pages/1';
+    await tester.tapWhenReady(find.text('在线阅读'));
+    await verify('/api/v1/books/b1/pages/1');
+    const tile = MangaReaderTileSpec(source: (x: 0, y: 0, width: 32, height: 24));
+    await tester.until(() => tester.widget<MangaReaderViewport>(viewport).controller.image(0, tile) != null, '重试后生成可见纹理');
+    expect(calls, hasLength(3));
+    expect(server.requests.every((r) => !r.headers.containsKey('cookie')), isTrue);
   });
 
   checkPage('不入架直接在线阅读，清除数据同时清凭据、离线库、暂存和读图缓存', (tester) async {

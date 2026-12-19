@@ -113,6 +113,20 @@ typedef struct {
   uint32_t width, height, stride, format;
 } SxdDecodedTile;
 
+// 所有数组只在调用期借用，长度以元素为单位。网格和条带指定 rows/cols，
+// 固定块只指定 tile_width/tile_height。条带沿另一轴的块数必须为 1。
+typedef struct {
+  uint32_t mode; // 0 网格，1 固定块，2 横条，3 竖条。
+  uint32_t rows, cols, tile_width, tile_height;
+  uint32_t mapping; // 0 目标到源，1 源到目标。
+  uint32_t remainder; // 0 余边保持原位，1 余量并入最后一行或列。
+  uint32_t algorithm; // 0 显式，1 LCG，2 xorshift，3 mulberry，4 MD5 种子条带。
+  uint32_t seed; // 已转换为 uint32 的种子，算法 4 使用摘要首四字节小端值。
+  uint32_t order_count, transform_count;
+  const uint32_t *order;
+  const uint32_t *transforms; // 按目标块编号，0 原样，1/2 左右/上下翻转，3..5 顺时针 90/180/270。
+} SxdDescrambleSpec;
+
 // 原图像素坐标，不套用 EXIF。成功后用 sxd_manga_free 释放 pixels 或 out_data。
 SXD_MANGA_EXPORT int32_t sxd_manga_image_probe_memory(
     const uint8_t *data, size_t length, const int32_t *cancel_flag,
@@ -127,6 +141,15 @@ SXD_MANGA_EXPORT int32_t sxd_manga_image_decode_tile_memory(
 SXD_MANGA_EXPORT int32_t sxd_manga_image_decode_tile_file(
     const char *path, const SxdTileRequest *request, const int32_t *cancel_flag,
     SxdDecodedTile *out_tile, char *err_buf, size_t err_cap);
+// 重排后的原图坐标。每个样点在目标画布定位，随后逆映射到未缩放的源图。
+SXD_MANGA_EXPORT int32_t sxd_manga_image_decode_tile_memory_descrambled(
+    const uint8_t *data, size_t length, const SxdTileRequest *request,
+    const SxdDescrambleSpec *spec, const int32_t *cancel_flag,
+    SxdDecodedTile *out_tile, char *err_buf, size_t err_cap);
+SXD_MANGA_EXPORT int32_t sxd_manga_image_decode_tile_file_descrambled(
+    const char *path, const SxdTileRequest *request, const SxdDescrambleSpec *spec,
+    const int32_t *cancel_flag, SxdDecodedTile *out_tile,
+    char *err_buf, size_t err_cap);
 
 #ifdef __cplusplus
 }

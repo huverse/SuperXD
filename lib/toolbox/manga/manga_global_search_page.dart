@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -126,7 +127,11 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
         if (_groups[hit.source.instanceId] == null) report(hit);
       }
     } catch (error, stack) {
-      if (mounted && _request == request) showMangaError(context, error, stack, message: mangaRemoteError(error, '搜索失败'));
+      if (_single != null && error is MangaRemoteException) {
+        report(MangaAggregateSearchHit(source: _single!, error: error.code, challenge: error.challenge));
+      } else if (mounted && _request == request) {
+        showMangaError(context, error, stack, message: mangaRemoteError(error, '搜索失败'));
+      }
     } finally {
       if (mounted && _request == request) setState(() => _request = null);
     }
@@ -214,6 +219,20 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
             runSpacing: CampusGap.tight,
             children: [
               Text(mangaSourceError(hit?.error ?? MangaErrorCode.network, '搜索失败')),
+              if (hit?.challenge case final request? when widget.service.challengeBridge != null)
+                TextButton.icon(
+                  onPressed: _request != null || syncing ? null : () async {
+                    final done = await confirmMangaInteraction(
+                      context, widget.service.challengeBridge, widget.runtime.displayOrientation, request,
+                      saveSession: widget.service.workspace.saveSourceSession,
+                    );
+                    if (done && mounted && _groups[source.instanceId] == hit) {
+                      await request.retry(() => _search(source.instanceId));
+                    }
+                  },
+                  icon: const CampusIcon(CampusIcons.web),
+                  label: const Text('进行验证'),
+                ),
               TextButton.icon(
                 onPressed: _request == null && !syncing ? () => _search(source.instanceId) : null,
                 icon: const CampusIcon(CampusIcons.sync),

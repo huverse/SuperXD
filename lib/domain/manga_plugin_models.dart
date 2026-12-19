@@ -2,7 +2,9 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:superxd/domain/edu_plugin.dart' show eduPluginLicenses;
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 
 abstract interface class MangaSignedEnvelopeVerifier {
@@ -94,10 +96,11 @@ final class MangaSourceDescriptor {
 
 /// 一条对应一个图源，失败项不夹带服务端错误正文。
 final class MangaAggregateSearchHit {
-  const MangaAggregateSearchHit({required this.source, this.items = const [], this.error});
+  const MangaAggregateSearchHit({required this.source, this.items = const [], this.error, this.challenge});
   final MangaSourceDescriptor source;
   final List<MangaRemoteMangaItem> items;
   final MangaErrorCode? error;
+  final MangaChallengeRequest? challenge;
 }
 
 enum MangaMigrationConfidence { high, medium, low }
@@ -471,6 +474,30 @@ final class MangaPluginManifest {
   final MangaPluginPacingRule pacing;
   final List<MangaPluginSourceDef> sources;
   late final MangaPluginScope scope = MangaPluginScope._(this);
+
+  /// pages 兼容纯地址和逐页声明。脚本给出的原始地址与 resolveImage 结果都要通过同一权限检查。
+  Uri imageUri(Object? value) {
+    if (value is! String || value.length > 8192) {
+      throw const MangaRemoteException('扩展返回的图片地址无效', code: MangaErrorCode.corrupt);
+    }
+    final uri = Uri.tryParse(value);
+    if (uri == null || !network.any((rule) => rule.allows(uri, 'GET', 'image'))) {
+      throw const MangaRemoteException('图片地址超出扩展授权', code: MangaErrorCode.restricted);
+    }
+    return uri;
+  }
+
+  MangaRemotePageItem decodePage(Object? value) {
+    if (value is String) return MangaRemotePageItem(uri: imageUri(value));
+    try {
+      final page = _object(value);
+      if (page.containsKey('uri') == page.containsKey('url')) _invalid();
+      final layout = page.containsKey('descramble') ? MangaImageDescrambleSpec.fromJson(page['descramble']) : null;
+      return MangaRemotePageItem(uri: imageUri(page['url'] ?? page['uri']), descramble: layout);
+    } on FormatException {
+      throw const MangaRemoteException('扩展返回的漫画页无效', code: MangaErrorCode.corrupt);
+    }
+  }
 
   factory MangaPluginManifest.decode(Object? input, {int? appBuild}) {
     final data = _payload(input, 64 << 10);

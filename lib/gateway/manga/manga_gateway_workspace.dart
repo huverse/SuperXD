@@ -17,6 +17,7 @@ import 'package:superxd/domain/campus_crypto.dart';
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_chapter_recognition.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
@@ -114,7 +115,12 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
         credentials,
         MangaOfflineStore(base),
         isReading,
-        MangaRemoteHttp(network: policy, client: client),
+        MangaRemoteHttp(
+          network: policy,
+          client: client,
+          now: now,
+          readSession: (id) => preferences.readSession(id, now: (now ?? DateTime.now)()),
+        ),
         MangaPluginStore(base),
         preferences,
         envelopeVerifier,
@@ -253,7 +259,7 @@ final class _RemoteWorkspace extends _ExtensionService
   final http.Client? _syncClient;
   final _syncLock = Lock();
   Completer<void>? _syncStop;
-  String? _conflictEtag;
+  MangaSyncConflict? _pendingConflict;
   @override
   Future<MangaSyncOutcome> _runAutomaticWebDav(bool Function() active) async {
     // 维护不占用用户手动同步的时间预算，也不在变更配置期间排入旧任务。
@@ -290,7 +296,8 @@ final class _RemoteWorkspace extends _ExtensionService
     bool pushOnly = false,
     bool pullOnly = false,
     MangaSyncResolution? resolution,
-  }) => _syncWebDav(pushOnly: pushOnly, pullOnly: pullOnly, resolution: resolution);
+    MangaSyncConflict? confirmedConflict,
+  }) => _syncWebDav(pushOnly: pushOnly, pullOnly: pullOnly, resolution: resolution, confirmedConflict: confirmedConflict);
 
   @override
   final MangaTrackerVault _trackerVault;
@@ -410,6 +417,7 @@ final class _RemoteWorkspace extends _ExtensionService
       await _gate(() async {
         if (config == null) {
           await _vault.remove(id);
+          await _preferences.clearSession(id);
           await _db.removeRemoteServer(id);
           return;
         }
@@ -547,6 +555,7 @@ final class _RemoteWorkspace extends _ExtensionService
           MangaLocalPage.deferred(
             name: '${index + 1}',
             revision: revision,
+            descramble: page.descramble,
             resolve: (job) => _resolve(binding, incognito, revision, index, page, job),
           ),
       ];
@@ -571,7 +580,9 @@ final class _RemoteWorkspace extends _ExtensionService
     );
     try {
       binding.check();
-      return MangaLocalPage(file: lease.file, name: '${index + 1}', revision: revision, release: lease.release);
+      return MangaLocalPage(
+        file: lease.file, name: '${index + 1}', revision: revision, release: lease.release, descramble: page.descramble,
+      );
     } catch (_) {
       await lease.release();
       rethrow;
