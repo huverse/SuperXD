@@ -31,7 +31,10 @@ import 'dart:io';
 // 12-18 漫画原生引擎 superxd_manga_native（[人工决策-2026-12-18 17:20:23] 6C，16 个 GPL-3.0 兼容归档与多格式解码库，-Os 与无用段裁剪）：
 // 清除 build/app 同口径实测 98,389,992 字节（较上轮 PR #458 CI 基线 97,023,506 字节增加 1,366,486 字节 / 1.30 MiB；
 // 其中 arm64 libsuperxd_manga_native.so 原始 2,549,176 字节、APK 内 Deflate 压缩 1,359,897 字节），更新基数并保留 1MiB 工具链余量。
-const apkBudgetBytes = 98389992 + apkBudgetSlack;
+// 12-19 漫画模块 M1–M4 纯 Dart AOT 累计增长（零新增第三方依赖：本地书架与影子备份 M1 98,783,792 B、跨端瓦片阅读器 M2 98,993,628 B、
+// 自托管连接器与独立离线下载 M3 99,236,784 B、受控 QuickJS 源/签名扩展目录/中文检索/迁源/更新日历 M4 CI 同口径实测 99,440,808 B，
+// 四阶段合计较 M0-4 CI 基线 98,395,860 B 增加 1,044,948 B / 1.00 MiB，触及原 1MiB 余量 2,240 B）：按实测值更新基数并保留 1MiB 余量。
+const apkBudgetBytes = 99440808 + apkBudgetSlack;
 const apkBudgetSlack = 1024 * 1024;
 
 void main(List<String> args) {

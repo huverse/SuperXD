@@ -1,0 +1,818 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:superxd/domain/edu_plugin.dart' show eduPluginLicenses;
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
+
+abstract interface class MangaSignedEnvelopeVerifier {
+  Future<Uint8List> verify(Object? envelope);
+}
+
+final class MangaExtensionRepoSummary {
+  const MangaExtensionRepoSummary({
+    required this.id,
+    required this.url,
+    this.version = 0,
+    this.plugins = const [],
+    this.expiresAt,
+  });
+
+  final String id;
+  final Uri url;
+  final int version;
+  final List<MangaCatalogPlugin> plugins;
+  final DateTime? expiresAt;
+}
+
+final class MangaInstalledPluginSummary {
+  const MangaInstalledPluginSummary({
+    required this.manifest,
+    this.enabled = false,
+    this.bundled = false,
+    this.revoked = false,
+    this.corrupted = false,
+    this.pendingUpgrade,
+    this.pendingExpandedScope,
+    this.previousVersion,
+  });
+
+  // 包损坏时仍能定位并卸载。禁止从未通过完整性检查的文件读取名称、权限或图源。
+  factory MangaInstalledPluginSummary.corrupted(String id) => MangaInstalledPluginSummary(
+    manifest: MangaPluginManifest._(
+      id: id,
+      name: '文件损坏，请卸载后重装',
+      version: const MangaPluginVersion(0, 0, 0),
+      minAppBuild: 0,
+      license: '',
+      network: const [],
+      pacing: const MangaPluginPacingRule(),
+      sources: const [],
+    ),
+    revoked: true,
+    corrupted: true,
+  );
+
+  final MangaPluginManifest manifest;
+  final bool enabled;
+  final bool bundled;
+  final bool revoked;
+  final bool corrupted;
+  final MangaPluginManifest? pendingUpgrade;
+  final MangaPluginScope? pendingExpandedScope;
+  final MangaPluginVersion? previousVersion;
+  String get id => manifest.id;
+}
+
+final class MangaSourceDescriptor {
+  const MangaSourceDescriptor({
+    required this.instanceId,
+    required this.sourceId,
+    required this.name,
+    required this.kind,
+    this.language = 'all',
+    this.rating = ContentRating.everyone,
+    this.enabled = true,
+    this.pinned = false,
+    this.pluginId,
+    this.filters = const [],
+    this.preferences = const [],
+  });
+
+  final String instanceId;
+  final MihonSourceId sourceId;
+  final String name;
+  final MangaRuntimeKind kind;
+  final String language;
+  final ContentRating rating;
+  final bool enabled;
+  final bool pinned;
+  final String? pluginId;
+  final List<MangaPluginFilterDef> filters;
+  final List<MangaPluginPreferenceDef> preferences;
+}
+
+/// 一条对应一个图源，失败项不夹带服务端错误正文。
+final class MangaAggregateSearchHit {
+  const MangaAggregateSearchHit({required this.source, this.items = const [], this.error});
+  final MangaSourceDescriptor source;
+  final List<MangaRemoteMangaItem> items;
+  final MangaErrorCode? error;
+}
+
+enum MangaMigrationConfidence { high, medium, low }
+
+final class MangaMigrationCandidate {
+  const MangaMigrationCandidate({required this.source, required this.item, required this.score});
+  final MangaSourceDescriptor source;
+  final MangaRemoteMangaItem item;
+  final double score;
+  MangaMigrationConfidence get confidence => _confidence(score);
+}
+
+MangaMigrationConfidence _confidence(double score) => score >= 0.9
+    ? MangaMigrationConfidence.high
+    : score >= 0.65
+    ? MangaMigrationConfidence.medium
+    : MangaMigrationConfidence.low;
+
+final class MangaMigrationChapterMatch {
+  const MangaMigrationChapterMatch({
+    required this.originalChapterId,
+    required this.targetChapterId,
+    required this.number,
+  });
+  final int originalChapterId;
+  final int targetChapterId;
+  final double number;
+}
+
+final class MangaMigrationDiff {
+  const MangaMigrationDiff({
+    required this.originalId,
+    required this.targetId,
+    required this.titleSimilarity,
+    required this.score,
+    required this.chapterCountDelta,
+    required this.matches,
+    required this.reasons,
+    this.originalLatest,
+    this.targetLatest,
+  });
+
+  final int originalId;
+  final int targetId;
+  final double titleSimilarity;
+  final double score;
+  final int chapterCountDelta;
+  final double? originalLatest;
+  final double? targetLatest;
+  final List<MangaMigrationChapterMatch> matches;
+  final List<String> reasons;
+  MangaMigrationConfidence get confidence => _confidence(score);
+  bool get lowConfidenceWarning => confidence == MangaMigrationConfidence.low;
+}
+
+final class MangaMigrationOptions {
+  const MangaMigrationOptions({
+    this.keepOriginal = true,
+    this.progress = true,
+    this.categories = true,
+    this.notes = true,
+    this.cover = true,
+    this.trackers = true,
+  });
+  final bool keepOriginal;
+  final bool progress;
+  final bool categories;
+  final bool notes;
+  final bool cover;
+  final bool trackers;
+
+  MangaMigrationOptions copyWith({
+    bool? keepOriginal,
+    bool? progress,
+    bool? categories,
+    bool? notes,
+    bool? cover,
+    bool? trackers,
+  }) => MangaMigrationOptions(
+    keepOriginal: keepOriginal ?? this.keepOriginal,
+    progress: progress ?? this.progress,
+    categories: categories ?? this.categories,
+    notes: notes ?? this.notes,
+    cover: cover ?? this.cover,
+    trackers: trackers ?? this.trackers,
+  );
+}
+
+final class MangaMigrationResult {
+  const MangaMigrationResult({required this.migrationId, required this.originalId, required this.targetId});
+  final int migrationId;
+  final int originalId;
+  final int targetId;
+}
+
+final class MangaUpdatePreferences {
+  const MangaUpdatePreferences({
+    this.maxContentRating = ContentRating.teen,
+    this.smartUpdate = true,
+    this.skipCompleted = true,
+    this.skipUnread = false,
+    this.excludedCategoryIds = const {},
+  });
+
+  final ContentRating maxContentRating;
+  final bool smartUpdate;
+  final bool skipCompleted;
+  final bool skipUnread;
+  final Set<int> excludedCategoryIds;
+  MangaUpdatePreferences copyWith({
+    ContentRating? maxContentRating,
+    bool? smartUpdate,
+    bool? skipCompleted,
+    bool? skipUnread,
+    Set<int>? excludedCategoryIds,
+  }) => MangaUpdatePreferences(
+    maxContentRating: maxContentRating ?? this.maxContentRating,
+    smartUpdate: smartUpdate ?? this.smartUpdate,
+    skipCompleted: skipCompleted ?? this.skipCompleted,
+    skipUnread: skipUnread ?? this.skipUnread,
+    excludedCategoryIds: excludedCategoryIds ?? this.excludedCategoryIds,
+  );
+}
+
+final class MangaLibraryUpdateProgress {
+  const MangaLibraryUpdateProgress({required this.completed, required this.total});
+  final int completed;
+  final int total;
+}
+
+final class MangaLibraryUpdateResult {
+  const MangaLibraryUpdateResult({
+    this.updated = 0,
+    this.failed = 0,
+    this.skipped = 0,
+    this.cancelled = false,
+  });
+  final int updated;
+  final int failed;
+  final int skipped;
+  final bool cancelled;
+}
+
+final class MangaUpcomingEntry {
+  const MangaUpcomingEntry({
+    required this.mangaId,
+    required this.title,
+    required this.nextUpdate,
+    required this.day,
+  });
+  final int mangaId;
+  final String title;
+  final DateTime nextUpdate;
+  final DateTime day;
+}
+
+final class MangaPluginPackage {
+  const MangaPluginPackage({
+    required this.manifest,
+    required this.script,
+    required this.license,
+    required this.sha256,
+    required this.bytes,
+  });
+  final MangaPluginManifest manifest;
+  final String script;
+  final String license;
+  final String sha256;
+  final Uint8List bytes;
+}
+
+enum MangaPluginPreferenceType { toggle, choice, text }
+
+enum MangaPluginFilterType { select, toggle, sort, text }
+
+enum MangaPluginCapability {
+  popular,
+  latest,
+  search,
+  filters,
+  details,
+  chapters,
+  pages,
+  resolveImage,
+  resolveLink,
+}
+
+final class MangaPluginPreferenceDef {
+  const MangaPluginPreferenceDef({
+    required this.id,
+    required this.label,
+    required this.type,
+    this.sensitive = false,
+    this.defaultValue = '',
+    this.options = const [],
+  });
+  final String id;
+  final String label;
+  final MangaPluginPreferenceType type;
+  final bool sensitive;
+  final String defaultValue;
+  final List<String> options;
+
+  bool accepts(String value) => switch (type) {
+    MangaPluginPreferenceType.toggle => value == 'true' || value == 'false',
+    MangaPluginPreferenceType.choice => options.contains(value),
+    MangaPluginPreferenceType.text => value.length <= 2048 && !_unsafe.hasMatch(value),
+  };
+}
+
+final class MangaPluginFilterDef {
+  const MangaPluginFilterDef({
+    required this.id,
+    required this.label,
+    required this.type,
+    this.options = const [],
+  });
+  final String id;
+  final String label;
+  final MangaPluginFilterType type;
+  final List<String> options;
+
+  bool accepts(String value) => switch (type) {
+    MangaPluginFilterType.toggle => value == 'true' || value == 'false',
+    MangaPluginFilterType.select || MangaPluginFilterType.sort => options.contains(value),
+    MangaPluginFilterType.text => value.length <= 512 && !_unsafe.hasMatch(value),
+  };
+}
+
+final class MangaPluginSourceDef {
+  MangaPluginSourceDef({
+    required this.pluginId,
+    required this.stableId,
+    required this.name,
+    required this.language,
+    required this.rating,
+    required this.capabilities,
+    this.filters = const [],
+    this.preferences = const [],
+    this.updateStrategy = UpdateStrategy.alwaysUpdate,
+  });
+
+  final String pluginId;
+  final String stableId;
+  final String name;
+  final String language;
+  final ContentRating rating;
+  final Set<MangaPluginCapability> capabilities;
+  final List<MangaPluginFilterDef> filters;
+  final List<MangaPluginPreferenceDef> preferences;
+  final UpdateStrategy updateStrategy;
+  late final MihonSourceId sourceId = MihonSourceId.computeDefaultId(
+    'superxd.js.$pluginId.$stableId',
+    'all',
+    1,
+  );
+  String get instanceId => 'js_${sourceId.decimal}';
+}
+
+const mangaPluginLicenses = eduPluginLicenses;
+
+final class MangaPluginVersion implements Comparable<MangaPluginVersion> {
+  const MangaPluginVersion(this.major, this.minor, this.patch, {this.pre = '', this.build = ''});
+  final int major;
+  final int minor;
+  final int patch;
+  final String pre;
+  final String build;
+
+  static final _pattern = RegExp(
+    r'^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)'
+    r'(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$',
+  );
+  static final _numeric = RegExp(r'^\d+$');
+  static final _leadingZero = RegExp(r'(?:^|\.)0\d+(?:\.|$)');
+
+  factory MangaPluginVersion.parse(Object? input) {
+    final parts = _pattern.firstMatch(_text(input, 96)) ?? _invalid();
+    final pre = parts[4] ?? '';
+    if (_leadingZero.hasMatch(pre)) _invalid();
+    int number(int index) => int.tryParse(parts[index]!) ?? _invalid();
+    return MangaPluginVersion(number(1), number(2), number(3), pre: pre, build: parts[5] ?? '');
+  }
+
+  @override
+  int compareTo(MangaPluginVersion other) {
+    if (major != other.major) return major.compareTo(other.major);
+    if (minor != other.minor) return minor.compareTo(other.minor);
+    if (patch != other.patch) return patch.compareTo(other.patch);
+    if (pre == other.pre) return 0;
+    if (pre.isEmpty || other.pre.isEmpty) return pre.isEmpty ? 1 : -1;
+    final right = other.pre.split('.');
+    final left = pre.split('.');
+    for (var index = 0; index < left.length && index < right.length; index++) {
+      final a = left[index];
+      final b = right[index];
+      if (a == b) continue;
+      final numeric = _numeric.hasMatch(a);
+      if (numeric != _numeric.hasMatch(b)) return numeric ? -1 : 1;
+      if (numeric && a.length != b.length) return a.length.compareTo(b.length);
+      return a.compareTo(b);
+    }
+    return left.length.compareTo(right.length);
+  }
+
+  @override
+  String toString() => '$major.$minor.$patch${pre.isEmpty ? '' : '-$pre'}${build.isEmpty ? '' : '+$build'}';
+
+  @override
+  int get hashCode => Object.hash(major, minor, patch, pre, build);
+
+  @override
+  bool operator ==(Object other) =>
+      other is MangaPluginVersion && build == other.build && compareTo(other) == 0;
+}
+
+/// 路径只按完整的段授权。服务器解码后可能改变分段或穿越目录的转义一律拒绝。
+final class MangaPluginNetworkRule {
+  const MangaPluginNetworkRule({
+    required this.origin,
+    required this.pathPrefix,
+    required this.methods,
+    required this.purpose,
+  });
+  final Uri origin;
+  final String pathPrefix;
+  final Set<String> methods;
+  final String purpose;
+
+  bool _matches(String path) =>
+      path == pathPrefix || path.startsWith(pathPrefix.endsWith('/') ? pathPrefix : '$pathPrefix/');
+
+  bool allows(Uri uri, String method, String purpose) =>
+      uri.isScheme('https') &&
+      uri.hasAuthority &&
+      uri.host.isNotEmpty &&
+      uri.userInfo.isEmpty &&
+      !uri.hasFragment &&
+      uri.origin == origin.origin &&
+      methods.contains(method) &&
+      purpose == this.purpose &&
+      !_unsafePath.hasMatch(uri.path) &&
+      _matches(uri.path.isEmpty ? '/' : uri.path);
+}
+
+final class MangaPluginPacingRule {
+  const MangaPluginPacingRule({this.requests = 4, this.window = const Duration(seconds: 1)});
+  final int requests;
+  final Duration window;
+}
+
+final class MangaPluginManifest {
+  MangaPluginManifest._({
+    required this.id,
+    required this.name,
+    required this.version,
+    required this.minAppBuild,
+    required this.license,
+    required this.network,
+    required this.pacing,
+    required this.sources,
+  });
+
+  final String id;
+  final String name;
+  final MangaPluginVersion version;
+  int get apiVersion => 1;
+  final int minAppBuild;
+  final String license;
+  final List<MangaPluginNetworkRule> network;
+  final MangaPluginPacingRule pacing;
+  final List<MangaPluginSourceDef> sources;
+  late final MangaPluginScope scope = MangaPluginScope._(this);
+
+  factory MangaPluginManifest.decode(Object? input, {int? appBuild}) {
+    final data = _payload(input, 64 << 10);
+    final id = _pluginId(data['id']);
+    final build = _integer(data['minAppBuild'] ?? 0);
+    final license = _text(data['license'], 32);
+    if (_integer(data['apiVersion']) != 1 ||
+        !mangaPluginLicenses.contains(license) ||
+        appBuild != null && build > appBuild) {
+      _invalid();
+    }
+    final pacing = _object(data['pacing'] ?? const <String, Object?>{});
+    final seen = <String>{};
+    return MangaPluginManifest._(
+      id: id,
+      name: _text(data['name'], 80),
+      version: MangaPluginVersion.parse(data['version']),
+      minAppBuild: build,
+      license: license,
+      network: List.unmodifiable([for (final value in _list(data['network'], 32)) _network(value)]),
+      pacing: MangaPluginPacingRule(
+        requests: _integer(pacing['requests'] ?? 4, min: 1, max: 100),
+        window: Duration(milliseconds: _integer(pacing['windowMs'] ?? 1000, min: 100, max: 600000)),
+      ),
+      sources: List.unmodifiable([
+        for (final value in _list(data['sources'], 20, min: 1)) _source(id, _object(value), seen),
+      ]),
+    );
+  }
+}
+
+/// 用结构化规则判断路径收窄与权限扩大，界面只展示这次新增的权限。
+final class MangaPluginScope {
+  MangaPluginScope._(this._manifest, [MangaPluginManifest? approved]) {
+    final extra = <String>{};
+    for (final rule in _manifest.network) {
+      for (final method in rule.methods) {
+        if (approved != null &&
+            approved.network.any(
+              (old) =>
+                  old.origin.origin == rule.origin.origin &&
+                  old.methods.contains(method) &&
+                  old.purpose == rule.purpose &&
+                  old._matches(rule.pathPrefix),
+            )) {
+          continue;
+        }
+        final usage = rule.purpose == 'image' ? '图片' : '目录';
+        extra.add('$usage $method ${rule.origin.origin}${rule.pathPrefix}');
+      }
+    }
+    final rate = _manifest.pacing;
+    if (approved == null ||
+        rate.requests > approved.pacing.requests ||
+        rate.window < approved.pacing.window) {
+      extra.add('每 ${rate.window.inMilliseconds} 毫秒 ${rate.requests} 次请求');
+    }
+    for (final source in _manifest.sources) {
+      final old = approved?.sources.where((s) => s.stableId == source.stableId).firstOrNull;
+      final id = source.stableId;
+      if (old == null || source.rating.index > old.rating.index) extra.add('$id 分级 ${source.rating.name}');
+      if (old?.updateStrategy == UpdateStrategy.onlyFetchOnce &&
+          source.updateStrategy == UpdateStrategy.alwaysUpdate) {
+        extra.add('$id 允许重复更新');
+      }
+      for (final cap in source.capabilities) {
+        if (old?.capabilities.contains(cap) != true) extra.add('$id ${cap.name}');
+      }
+      for (final pref in source.preferences) {
+        if (old?.preferences.any((p) => p.id == pref.id && p.sensitive == pref.sensitive) != true) {
+          extra.add('$id ${pref.sensitive ? "敏感偏好" : "偏好"} ${pref.id}');
+        }
+      }
+    }
+    entries = Set.unmodifiable(extra);
+  }
+
+  final MangaPluginManifest _manifest;
+  late final Set<String> entries;
+  bool get isEmpty => entries.isEmpty;
+  bool get isNotEmpty => entries.isNotEmpty;
+  MangaPluginScope difference(MangaPluginScope approved) => MangaPluginScope._(_manifest, approved._manifest);
+}
+
+final class MangaCatalogPlugin {
+  const MangaCatalogPlugin({
+    required this.id,
+    required this.name,
+    required this.version,
+    required this.url,
+    required this.sha256,
+    required this.size,
+    this.withdrawn = false,
+    this.minAppBuild = 0,
+    this.apiVersion = 1,
+  });
+  final String id;
+  final String name;
+  final MangaPluginVersion version;
+  final Uri url;
+  final String sha256;
+  final int size;
+  final bool withdrawn;
+  final int minAppBuild;
+  final int apiVersion;
+}
+
+final class MangaExtensionCatalog {
+  MangaExtensionCatalog._(this.version, this.publishedAt, this.expiresAt, this.plugins, this.current);
+  final int version;
+  final DateTime publishedAt;
+  final DateTime? expiresAt;
+  final List<MangaCatalogPlugin> plugins;
+  final Map<String, MangaCatalogPlugin> current;
+
+  bool withdrawn(String id, MangaPluginVersion version) =>
+      plugins.any((p) => p.id == id && p.version == version && p.withdrawn);
+
+  factory MangaExtensionCatalog.decode(Object? input) {
+    final data = _payload(input, 1 << 20);
+    if (_integer(data['format']) != 1) _invalid();
+    final published = _time(data['publishedAt']);
+    final expiry = data['expiresAt'] == null ? null : _time(data['expiresAt']);
+    if (expiry != null && !expiry.isAfter(published)) _invalid();
+    final seen = <String>{};
+    final plugins = <MangaCatalogPlugin>[];
+    final current = <String, MangaCatalogPlugin>{};
+    for (final raw in _list(data['plugins'], 200)) {
+      final row = _object(raw);
+      final id = _pluginId(row['id']);
+      final version = MangaPluginVersion.parse(row['version']);
+      final hash = _text(row['sha256'], 64);
+      if (id.startsWith('superxd.builtin.') ||
+          !seen.add('$id:$version') ||
+          !RegExp(r'^[a-f0-9]{64}$').hasMatch(hash)) {
+        _invalid();
+      }
+      final item = MangaCatalogPlugin(
+        id: id,
+        name: _text(row['name'] ?? id, 80),
+        version: version,
+        url: _publicUri(row['url']),
+        sha256: hash,
+        size: _integer(row['size'], min: 1, max: 1 << 20),
+        withdrawn: _flag(row, 'withdrawn'),
+        minAppBuild: _integer(row['minAppBuild'] ?? 0),
+        apiVersion: _integer(row['apiVersion'] ?? 1, min: 1),
+      );
+      if (!item.withdrawn) {
+        if (current.containsKey(id)) _invalid();
+        current[id] = item;
+      }
+      plugins.add(item);
+    }
+    return MangaExtensionCatalog._(
+      _integer(data['version'], min: 1, max: 0x1fffffffffffff),
+      published,
+      expiry,
+      List.unmodifiable(plugins),
+      Map.unmodifiable(current),
+    );
+  }
+}
+
+final _unsafe = RegExp(r'[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]');
+final _unsafePath = RegExp(
+  r'%(?:0[\da-f]|1[\da-f]|25|2e|2f|3b|5c|7f)|(?:^|/)\.{1,2}(?:[;/]|$)|\\',
+  caseSensitive: false,
+);
+final _package = RegExp(r'^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+$');
+final _stable = RegExp(r'^[a-z][a-z0-9_-]*$');
+final _field = RegExp(r'^[a-zA-Z][a-zA-Z0-9_-]*$');
+
+Never _invalid() => throw const FormatException('漫画扩展清单或目录无效');
+
+Map<String, Object?> _object(Object? value) => value is Map<String, Object?> ? value : _invalid();
+
+Map<String, Object?> _payload(Object? data, int max) {
+  try {
+    if (data is List<int>) {
+      if (data.length > max) _invalid();
+      data = utf8.decode(data);
+    }
+    if (data is String) {
+      if (data.length > max || utf8.encode(data).length > max) _invalid();
+      data = jsonDecode(data);
+    }
+    return _object(data);
+  } on FormatException {
+    _invalid();
+  }
+}
+
+List<Object?> _list(Object? data, int max, {int min = 0}) {
+  if (data is! List<Object?> || data.length < min || data.length > max) _invalid();
+  return data;
+}
+
+int _integer(Object? value, {int min = 0, int max = 0x7fffffff}) =>
+    value is int && value >= min && value <= max ? value : _invalid();
+
+bool _flag(Map<String, Object?> item, String key) {
+  if (!item.containsKey(key)) return false;
+  final value = item[key];
+  return value is bool ? value : _invalid();
+}
+
+String _text(Object? input, int max) =>
+    input is String &&
+        input.isNotEmpty &&
+        input.length <= max &&
+        !_unsafe.hasMatch(input) &&
+        input.trim() == input
+    ? input
+    : _invalid();
+
+String _pluginId(Object? data) {
+  final id = _text(data, 80);
+  return _package.hasMatch(id) ? id : _invalid();
+}
+
+String _unique(Object? value, Set<String> seen, RegExp pattern) {
+  final id = _text(value, 48);
+  if (!pattern.hasMatch(id) || !seen.add(id)) _invalid();
+  return id;
+}
+
+DateTime _time(Object? value) {
+  final input = _text(value, 40);
+  final date = DateTime.tryParse(input);
+  if (date == null ||
+      !RegExp(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$').hasMatch(input) ||
+      !input.startsWith(date.toIso8601String().substring(0, 19))) {
+    _invalid();
+  }
+  return date;
+}
+
+Uri _publicUri(Object? value) {
+  final input = _text(value, 2048);
+  try {
+    final uri = parseMangaRemoteOrigin(input, allowPrivateNetwork: false, preserveDirectory: true);
+    if (!uri.isScheme('https') ||
+        uri.host == 'localhost' ||
+        uri.host == '127.0.0.1' ||
+        _unsafePath.hasMatch(input)) {
+      _invalid();
+    }
+    return uri;
+  } on MangaRemoteException {
+    _invalid();
+  }
+}
+
+MangaPluginNetworkRule _network(Object? raw) {
+  final rule = _object(raw);
+  final origin = _publicUri(rule['origin']);
+  final path = _text(rule['pathPrefix'], 512);
+  final purpose = _text(rule['purpose'], 8);
+  final methods = {for (final m in _list(rule['methods'], 2, min: 1)) _text(m, 4)};
+  if (origin.path.isNotEmpty && origin.path != '/' ||
+      !path.startsWith('/') ||
+      path.contains('//') ||
+      _unsafePath.hasMatch(path) ||
+      Uri(path: path).path != path ||
+      !const {'metadata', 'image'}.contains(purpose) ||
+      !const {'GET', 'POST'}.containsAll(methods)) {
+    _invalid();
+  }
+  return MangaPluginNetworkRule(
+    origin: Uri.parse(origin.origin),
+    pathPrefix: path,
+    methods: Set.unmodifiable(methods),
+    purpose: purpose,
+  );
+}
+
+T _enum<T extends Enum>(List<T> values, Object? input) {
+  for (final value in values) {
+    if (value.name == input) return value;
+  }
+  _invalid();
+}
+
+List<String> _options(Map<String, Object?> value, bool hasOptions) {
+  final list = _list(value['options'] ?? const <Object?>[], hasOptions ? 40 : 0, min: hasOptions ? 1 : 0);
+  final options = {for (final item in list) _text(item, 80)};
+  if (options.length != list.length) _invalid();
+  return List.unmodifiable(options);
+}
+
+MangaPluginSourceDef _source(String pluginId, Map<String, Object?> row, Set<String> seen) {
+  final filters = <MangaPluginFilterDef>[];
+  final preferences = <MangaPluginPreferenceDef>[];
+  final filterIds = <String>{};
+  final preferenceIds = <String>{};
+  for (final raw in _list(row['filters'] ?? const <Object?>[], 16)) {
+    final item = _object(raw);
+    final type = _enum(MangaPluginFilterType.values, item['type']);
+    filters.add(
+      MangaPluginFilterDef(
+        id: _unique(item['id'], filterIds, _field),
+        label: _text(item['label'], 64),
+        type: type,
+        options: _options(item, type == MangaPluginFilterType.select || type == MangaPluginFilterType.sort),
+      ),
+    );
+  }
+  for (final raw in _list(row['preferences'] ?? const <Object?>[], 16)) {
+    final item = _object(raw);
+    final type = _enum(MangaPluginPreferenceType.values, item['type']);
+    final options = _options(item, type == MangaPluginPreferenceType.choice);
+    final value =
+        item['defaultValue'] ??
+        switch (type) {
+          MangaPluginPreferenceType.choice => options.first,
+          MangaPluginPreferenceType.toggle => 'false',
+          MangaPluginPreferenceType.text => '',
+        };
+    final pref = MangaPluginPreferenceDef(
+      id: _unique(item['id'], preferenceIds, _field),
+      label: _text(item['label'], 64),
+      type: type,
+      options: options,
+      defaultValue: value is String ? value : _invalid(),
+      sensitive: _flag(item, 'sensitive'),
+    );
+    if (!pref.accepts(pref.defaultValue)) _invalid();
+    preferences.add(pref);
+  }
+  return MangaPluginSourceDef(
+    pluginId: pluginId,
+    stableId: _unique(row['stableId'], seen, _stable),
+    name: _text(row['name'], 80),
+    language: _text(row['language'], 24),
+    rating: _enum(ContentRating.values, row['rating']),
+    capabilities: Set.unmodifiable([
+      for (final item in _list(row['capabilities'], MangaPluginCapability.values.length, min: 1))
+        _enum(MangaPluginCapability.values, item),
+    ]),
+    filters: List.unmodifiable(filters),
+    preferences: List.unmodifiable(preferences),
+    updateStrategy: _enum(UpdateStrategy.values, row['updateStrategy'] ?? UpdateStrategy.alwaysUpdate.name),
+  );
+}

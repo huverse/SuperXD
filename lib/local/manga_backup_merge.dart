@@ -10,6 +10,7 @@ import 'package:sqflite/sqflite.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_text_normalize.dart';
 import 'package:superxd/local/manga_backup_export.dart' as output;
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_local_store.dart';
@@ -202,7 +203,7 @@ final class MangaBackupMerge {
             name=CASE WHEN name='' THEN excluded.name ELSE name END,
             search_name=CASE WHEN name='' THEN excluded.search_name ELSE search_name END,
             language=CASE WHEN language='' THEN excluded.language ELSE language END''',
-          [id.decimal, name, name.toLowerCase(), _language(source?.language) ?? ''],
+          [id.decimal, name, mangaSearchIndexText([name]), _language(source?.language) ?? ''],
         );
       }
       await batch.commit(noResult: true);

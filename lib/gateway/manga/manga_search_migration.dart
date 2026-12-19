@@ -1,0 +1,376 @@
+part of 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+
+/// 每次只派发一个任务给空闲协程。结果按图源顺序交付，单个失败不取消同批其它任务。
+Future<void> _parallel(int length, int concurrency, Future<void> Function(int) job) async {
+  var next = 0;
+  Future<void> work() async {
+    while (next < length) {
+      await job(next++);
+    }
+  }
+
+  await Future.wait(List.generate(min(length, concurrency), (_) => work()));
+}
+
+typedef _ChapterIndex = ({int count, Map<double, int?> numbers, double? latest, String revision});
+
+mixin _SearchMigration on _ExtensionService {
+  @override
+  Future<List<MangaSourceDescriptor>> allSources() async {
+    final prefs = await updatePreferences();
+    final servers = await _gate(_db.remoteServers);
+    final plugins = await installedPlugins();
+    return [
+      const MangaSourceDescriptor(
+        instanceId: 'local',
+        sourceId: MihonSourceId.local,
+        name: '本地',
+        kind: MangaRuntimeKind.local,
+        pinned: true,
+      ),
+      for (final server in servers)
+        if (server.consentVersion == mangaRemoteConsentVersion)
+          MangaSourceDescriptor(
+            instanceId: server.instanceId,
+            sourceId: server.sourceId,
+            name: server.displayName,
+            kind: MangaRuntimeKind.https,
+          ),
+      for (final plugin in plugins)
+        if (plugin.enabled && !plugin.revoked)
+          for (final source in plugin.manifest.sources)
+            if (source.rating.index <= prefs.maxContentRating.index)
+              MangaSourceDescriptor(
+                instanceId: source.instanceId,
+                sourceId: source.sourceId,
+                name: source.name,
+                kind: MangaRuntimeKind.javascript,
+                language: source.language,
+                rating: source.rating,
+                pluginId: plugin.id,
+                filters: source.filters,
+                preferences: source.preferences,
+              ),
+    ];
+  }
+
+  @override
+  Future<MangaRemoteCatalogPage> browseSource(
+    String instanceId, {
+    String query = '',
+    String? cursor,
+    Map<String, String> filters = const {},
+    bool latest = false,
+    Future<void>? cancel,
+  }) async {
+    if (query.length > 512 || (cursor?.length ?? 0) > 2048) throw _invalid;
+    if (instanceId == 'local') {
+      final offset = cursor == null ? 0 : int.tryParse(cursor);
+      if (offset == null || offset < 0) throw _invalid;
+      final local = await _gate(() => _db.library(localOnly: true, query: query, offset: offset, limit: 101));
+      return MangaRemoteCatalogPage(
+        items: [for (final item in local.take(100)) MangaRemoteMangaItem(id: item.id.toString(), title: item.title)],
+        nextCursor: local.length > 100 ? '${offset + 100}' : null,
+      );
+    }
+    final binding = await _binding(instanceId);
+    final connector = binding.connector;
+    return binding.use(
+      (stop) => connector is _ScriptConnector
+          ? connector.browse(query: query, cursor: cursor, filters: filters, latest: latest, cancel: stop)
+          : connector.browse(query: query, cursor: cursor, cancel: stop),
+      cancel: cancel,
+    );
+  }
+
+  @override
+  Future<List<MangaAggregateSearchHit>> aggregateSearch(
+    String query, {
+    Set<String>? instanceIds,
+    Future<void>? cancel,
+    void Function(MangaAggregateSearchHit)? onResult,
+  }) async {
+    final stop = Completer<void>();
+    if (cancel != null) _Binding._forward(cancel, WeakReference(stop));
+    final sources = (await allSources())
+        .where((s) => instanceIds == null || instanceIds.contains(s.instanceId))
+        .toList();
+    final result = List<MangaAggregateSearchHit?>.filled(sources.length, null);
+    await _parallel(sources.length, 4, (index) async {
+      if (_closed || stop.isCompleted) return;
+      final source = sources[index];
+      MangaAggregateSearchHit hit;
+      try {
+        final page = await browseSource(source.instanceId, query: query, cancel: stop.future);
+        hit = MangaAggregateSearchHit(source: source, items: page.items);
+      } catch (error, stack) {
+        if (_closed || stop.isCompleted) return;
+        campusLog('[Manga] action=search errorType=${error.runtimeType}\n$stack');
+        hit = MangaAggregateSearchHit(
+          source: source,
+          error: error is MangaRemoteException ? error.code : MangaErrorCode.corrupt,
+        );
+      }
+      if (_closed || stop.isCompleted) return;
+      result[index] = hit;
+      onResult?.call(hit);
+    });
+    return result.whereType<MangaAggregateSearchHit>().toList();
+  }
+
+  @override
+  Future<int> syncSourceManga(String instanceId, MangaRemoteMangaItem item, {bool favorite = true}) async {
+    if (instanceId != 'local') return _sync(instanceId, item, favorite, MangaPurpose.browse);
+    final id = int.tryParse(item.id) ?? (throw _invalid);
+    return _gate(() async {
+      final book = await _db.manga(id);
+      if (book == null || !book.data.source.isLocal) throw _missing;
+      if (favorite && !book.favorite) await _db.setFavorite({id}, true);
+      return id;
+    }, write: favorite);
+  }
+
+  Iterable<String> _titles(MangaRecord book) => {
+    for (final text in [book.title, ...book.data.altTitles])
+      if (text.trim().isNotEmpty) normalizeMangaSearchText(text),
+  }.take(5);
+
+  double _similarity(MangaRecord original, String target) =>
+      _titles(original).fold<double>(0, (best, title) => max(best, mangaTitleSimilarity(title, target)));
+
+  @override
+  Future<List<MangaMigrationCandidate>> findMigrationCandidates(int mangaId, {String? instanceId}) async {
+    final book = await _gate(() => _db.manga(mangaId)) ?? (throw _missing);
+    final targets = {
+      for (final source in await allSources())
+        if (source.sourceId != book.data.source && (instanceId == null || instanceId == source.instanceId))
+          source.instanceId,
+    };
+    final candidates = <(String, String), MangaMigrationCandidate>{};
+    for (final query in _titles(book)) {
+      if (targets.isEmpty || _closed) break;
+      for (final hit in await aggregateSearch(query, instanceIds: targets)) {
+        if (hit.error != null) targets.remove(hit.source.instanceId);
+        for (final item in hit.items.where((item) => item.navigationCursor == null).take(50)) {
+          final key = (hit.source.instanceId, item.id);
+          candidates.putIfAbsent(
+            key,
+            () => MangaMigrationCandidate(source: hit.source, item: item, score: _similarity(book, item.title)),
+          );
+        }
+      }
+    }
+    final sorted = candidates.values.toList()..sort((a, b) => b.score.compareTo(a.score));
+    return sorted.take(100).toList();
+  }
+
+  // 同章号有多个译本时不猜测。预览和执行分别核对章号、阅读状态和身份，拒绝过期预览。
+  Future<_ChapterIndex> _index(MangaRecord book) async {
+    final numbers = <double, int?>{};
+    double? latest;
+    var count = 0, cursor = 0;
+    final pages = <String>[];
+    while (true) {
+      final page = await _db.migrationChapters(book.id, cursor);
+      final states = <Object?>[];
+      for (final chapter in page) {
+        final number = chapter.chapterNumber >= 0
+            ? chapter.chapterNumber
+            : recognizeChapter(chapter.name, mangaTitle: book.title).chapterNumber;
+        states.add([chapter.id, chapter.data.url, number, chapter.read, chapter.bookmark, chapter.data.lastPageRead]);
+        if (number < 0 || !number.isFinite) continue;
+        latest = max(latest ?? number, number);
+        numbers[number] = numbers.containsKey(number) ? null : chapter.id;
+      }
+      pages.add(_hash(states));
+      count += page.length;
+      if (page.length < 500) break;
+      if (count >= 50000) throw const MangaRemoteException('迁源章节过多', code: MangaErrorCode.budgetExceeded);
+      cursor = page.last.id;
+    }
+    final revision = _hash([
+      book.id,
+      book.data.source.decimal,
+      book.data.url,
+      book.title,
+      book.favorite,
+      book.notes,
+      book.remoteInstanceId,
+      book.categoryIds.toList()..sort(),
+      book.coverPath,
+      pages,
+    ]);
+    return (count: count, numbers: numbers, latest: latest, revision: revision);
+  }
+
+  static String _hash(Object value) => sha256.convert(utf8.encode(jsonEncode(value))).toString();
+
+  final _previews = Expando<String>();
+
+  Future<MangaMigrationDiff> _diff(int originalId, int targetId) async {
+    final original = await _db.manga(originalId) ?? (throw _missing);
+    final target = await _db.manga(targetId) ?? (throw _missing);
+    if (original.data.source == target.data.source ||
+        !target.data.source.isLocal && (target.remoteInstanceId ?? '').isEmpty) {
+      throw _changed;
+    }
+    final before = await _index(original);
+    final after = await _index(target);
+    final matches = [
+      for (final entry in before.numbers.entries)
+        if (entry.value != null && after.numbers[entry.key] != null)
+          MangaMigrationChapterMatch(
+            originalChapterId: entry.value!,
+            targetChapterId: after.numbers[entry.key]!,
+            number: entry.key,
+          ),
+    ];
+    final title = _similarity(original, target.title);
+    final overlap = matches.length / max(1, before.count);
+    final score = 0.6 * title + 0.4 * overlap;
+    final diff = MangaMigrationDiff(
+      originalId: originalId,
+      targetId: targetId,
+      titleSimilarity: title,
+      score: score,
+      chapterCountDelta: after.count - before.count,
+      originalLatest: before.latest,
+      targetLatest: after.latest,
+      matches: List.unmodifiable(matches),
+      reasons: [
+        title == 1 ? '书名或别名一致' : '书名接近 ${(title * 100).round()}%',
+        '章号匹配 ${matches.length}/${before.count}',
+        if (before.numbers.containsValue(null) || after.numbers.containsValue(null)) '重号章节不迁移',
+        if (before.latest != null && after.latest != null && before.latest! > after.latest!) '目标最新章较早',
+      ],
+    );
+    _previews[diff] = before.revision + after.revision;
+    return diff;
+  }
+
+  @override
+  Future<MangaMigrationDiff> previewMigration(int mangaId, MangaMigrationCandidate candidate) async {
+    final current = await _gate(() => _db.manga(mangaId)) ?? (throw _missing);
+    if (candidate.source.sourceId == current.data.source) throw _changed;
+    final id = await syncSourceManga(candidate.source.instanceId, candidate.item, favorite: false);
+    return _gate(() => _diff(mangaId, id));
+  }
+
+  @override
+  Future<MangaMigrationResult> executeMigration(MangaMigrationDiff diff, MangaMigrationOptions options) =>
+      _gate(() async {
+        final revision = _previews[diff];
+        if (revision == null) throw _changed;
+        final fresh = await _diff(diff.originalId, diff.targetId);
+        if (_previews[fresh] != revision) throw _changed;
+        _previews[diff] = null;
+        return _db.executeMigrationTransaction(fresh, options);
+      }, write: true);
+
+  @override
+  Future<void> rollbackMigration(int migrationId) =>
+      _gate(() => _db.rollbackMigrationTransaction(migrationId), write: true);
+
+  @override
+  Future<MangaUpdatePreferences> updatePreferences() => _gate(_db.updatePreferences);
+
+  @override
+  Future<void> saveUpdatePreferences(MangaUpdatePreferences preferences) => _changeExtension(() async {
+    final old = await updatePreferences();
+    final affected = <String>{};
+    if (preferences.maxContentRating.index < old.maxContentRating.index) {
+      for (final plugin in await _summaries()) {
+        for (final source in plugin.manifest.sources) {
+          if (source.rating.index > preferences.maxContentRating.index) affected.add(source.instanceId);
+        }
+      }
+    }
+    await _invalidate(affected, () => _db.saveUpdatePreferences(preferences));
+  });
+
+  @override
+  Future<List<MangaUpcomingEntry>> upcomingCalendar({int days = 30}) =>
+      _gate(() => _db.upcomingBooks(DateTime.now().toUtc(), days: days));
+
+  @override
+  Future<MangaLibraryUpdateResult> updateLibrary({
+    void Function(MangaLibraryUpdateProgress)? onProgress,
+    Future<void>? cancel,
+  }) => _update(false, onProgress, cancel);
+
+  @override
+  Future<MangaLibraryUpdateResult> updateDueLibrary({
+    void Function(MangaLibraryUpdateProgress)? onProgress,
+    Future<void>? cancel,
+  }) => _update(true, onProgress, cancel);
+
+  bool _updating = false;
+  Future<MangaLibraryUpdateResult> _update(
+    bool due,
+    void Function(MangaLibraryUpdateProgress)? progress,
+    Future<void>? cancel,
+  ) async {
+    if (_updating) throw _changed;
+    if (!_http.network.allows(due ? NetworkService.mangaAuto : NetworkService.mangaBrowse) ||
+        !_http.network.allows(NetworkService.mangaRemote)) {
+      throw _restricted;
+    }
+    _updating = true;
+    try {
+      final stop = Completer<void>();
+      if (cancel != null) _Binding._forward(cancel, WeakReference(stop));
+      final prefs = await updatePreferences();
+      final sources = (await allSources()).map((s) => s.instanceId).toSet();
+      final now = DateTime.now().toUtc().millisecondsSinceEpoch;
+      var total = 0, updated = 0, failed = 0, skipped = 0, cursor = 0;
+      void report() => progress?.call(MangaLibraryUpdateProgress(completed: updated + failed + skipped, total: total));
+      while (!_closed && !stop.isCompleted) {
+        final books = await _gate(() => _db.updateCandidates(afterId: cursor));
+        if (books.isEmpty) break;
+        cursor = books.last.id;
+        total += books.length;
+        report();
+        await _parallel(books.length, 3, (index) async {
+          if (_closed || stop.isCompleted) return;
+          final book = books[index];
+          if (!sources.contains(book.instanceId) ||
+              book.strategy == UpdateStrategy.onlyFetchOnce ||
+              prefs.skipCompleted &&
+                  const {MangaStatus.completed, MangaStatus.cancelled, MangaStatus.dropped}.contains(book.status) ||
+              prefs.skipUnread && book.unread > 0 ||
+              book.categories.any(prefs.excludedCategoryIds.contains) ||
+              due && prefs.smartUpdate && book.nextUpdate > now) {
+            skipped++;
+          } else {
+            try {
+              final remote = await _gate(() => _db.remoteManga(book.id));
+              if (_closed || stop.isCompleted) return;
+              if (remote.instanceId != book.instanceId) throw _changed;
+              await _sync(
+                book.instanceId,
+                remote.manga,
+                false,
+                due ? MangaPurpose.maintenance : MangaPurpose.browse,
+                cancel: stop.future,
+              );
+              updated++;
+            } catch (error, stack) {
+              if (_closed || stop.isCompleted) return;
+              campusLog('[Manga] action=update_book errorType=${error.runtimeType}\n$stack');
+              failed++;
+            }
+          }
+          report();
+        });
+      }
+      return MangaLibraryUpdateResult(
+        updated: updated,
+        skipped: skipped,
+        failed: failed,
+        cancelled: _closed || stop.isCompleted,
+      );
+    } finally {
+      _updating = false;
+    }
+  }
+}

@@ -1,0 +1,79 @@
+import 'dart:convert';
+
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
+
+const _invalid = MangaRemoteException('漫画图源偏好损坏', code: MangaErrorCode.corrupt);
+
+abstract base class MangaSourceVault {
+  Future<String?> _read(String key);
+  Future<void> _save(String key, String value);
+  Future<void> _remove(String key);
+  Future<void> deleteAll();
+
+  String _key(String id) {
+    if (!validMangaInstanceId(id)) throw _invalid;
+    return 'prefs.$id';
+  }
+
+  Future<Map<String, String>> read(String sourceId) async {
+    final data = await _read(_key(sourceId));
+    if (data == null) return {};
+    try {
+      if (data.length > 64 << 10) throw _invalid;
+      final row = jsonDecode(data) as Map<String, Object?>;
+      if (row['version'] != 1) throw _invalid;
+      return Map<String, String>.from(row['values'] as Map<String, Object?>);
+    } catch (_) {
+      // 原值损坏时保持不动，解码错误不带出原文。
+      throw _invalid;
+    }
+  }
+
+  Future<void> save(String sourceId, Map<String, String> values) async {
+    final data = jsonEncode({'version': 1, 'values': values});
+    if (data.length > 64 << 10) throw _invalid;
+    await _save(_key(sourceId), data);
+  }
+
+  Future<void> remove(String sourceId) => _remove(_key(sourceId));
+}
+
+final class SecureMangaSourceVault extends MangaSourceVault {
+  final _storage = const FlutterSecureStorage(
+    aOptions: AndroidOptions(storageNamespace: 'superxd_manga_source', resetOnError: false),
+    iOptions: IOSOptions(accountName: 'superxd_manga_source', accessibility: KeychainAccessibility.first_unlock_this_device),
+  );
+
+  @override
+  Future<String?> _read(String key) => _storage.read(key: key);
+
+  @override
+  Future<void> _save(String key, String value) => _storage.write(key: key, value: value);
+
+  @override
+  Future<void> _remove(String key) => _storage.delete(key: key);
+
+  @override
+  Future<void> deleteAll() => _storage.deleteAll();
+}
+
+final class MemoryMangaSourceVault extends MangaSourceVault {
+  MemoryMangaSourceVault([Map<String, String>? storage]) : _values = storage ?? {};
+
+  final Map<String, String> _values;
+
+  @override
+  Future<String?> _read(String key) async => _values[key];
+
+  @override
+  Future<void> _save(String key, String value) async => _values[key] = value;
+
+  @override
+  Future<void> _remove(String key) async => _values.remove(key);
+
+  @override
+  Future<void> deleteAll() async => _values.clear();
+}

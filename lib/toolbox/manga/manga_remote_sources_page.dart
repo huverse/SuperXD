@@ -130,7 +130,12 @@ class _MangaRemoteSourcesPageState extends State<MangaRemoteSourcesPage> {
         : () => Navigator.push(
             context,
             CampusPageRoute<void>(
-              builder: (_) => _Catalog(service: widget.service, runtime: widget.runtime, server: row),
+              builder: (_) => _Catalog(
+                service: widget.service,
+                runtime: widget.runtime,
+                instanceId: row.instanceId,
+                title: row.displayName,
+              ),
             ),
           ),
     child: Row(
@@ -520,70 +525,33 @@ class _EditorState extends State<_Editor> {
   }
 }
 
-class _Catalog extends StatefulWidget {
-  const _Catalog({required this.service, required this.runtime, required this.server, this.directory, this.depth = 0});
+/// HTTPS 目录和全局搜索共享目录下钻、入架、详情与在线阅读。
+abstract class MangaCatalogView extends StatefulWidget {
+  const MangaCatalogView({super.key, required this.service, required this.runtime, this.depth = 0});
 
   final MangaService service;
   final ToolboxRuntime runtime;
-  final MangaRemoteServerSummary server;
-  final MangaRemoteMangaItem? directory;
   final int depth;
-
-  @override
-  State<_Catalog> createState() => _CatalogState();
 }
 
-class _CatalogState extends State<_Catalog> {
-  final _search = TextEditingController();
-  final _back = <String?>[];
-  String _query = '';
-  late String? _cursor = widget.directory?.navigationCursor;
-  late Future<MangaRemoteCatalogPage> _page = _load();
-  (MangaRemoteMangaItem, bool)? _syncing;
+enum _Open { details, read, add }
 
-  @override
-  void dispose() {
-    _search.dispose();
-    super.dispose();
-  }
+abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
+  (MangaRemoteMangaItem, _Open)? _syncing;
+  bool get syncing => _syncing != null;
 
-  Future<MangaRemoteCatalogPage> _load() async {
-    try {
-      return await widget.service.workspace.browseRemote(widget.server.instanceId, query: _query, cursor: _cursor);
-    } catch (error, stack) {
-      campusLog('[Manga] action=browse errorType=${error.runtimeType}\n$stack');
-      rethrow;
-    }
-  }
-
-  void _browse({String? next, bool previous = false}) {
-    FocusScope.of(context).unfocus();
-    setState(() {
-      if (previous) {
-        _cursor = _back.removeLast();
-      } else if (next != null) {
-        // 仅留少量回退游标，当前页之外不保留目录条目和远端链接。
-        if (_back.length >= 64) _back.removeAt(1);
-        _back.add(_cursor);
-        _cursor = next;
-      } else {
-        _back.clear();
-        _cursor = widget.directory?.navigationCursor;
-        _query = _search.text.trim();
-      }
-      _search.text = _query;
-      _page = _load();
-    });
-  }
-
-  Future<void> _sync(MangaRemoteMangaItem item, {required bool favorite}) async {
+  Future<void> _sync(String instanceId, MangaRemoteMangaItem item, _Open action) async {
     if (_syncing != null) return;
     FocusScope.of(context).unfocus();
-    setState(() => _syncing = (item, favorite));
+    setState(() => _syncing = (item, action));
     try {
-      final id = await widget.service.syncRemoteManga(widget.server.instanceId, item, favorite: favorite);
+      final id = await widget.service.syncSourceManga(instanceId, item, favorite: action == _Open.add);
       if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-      if (favorite) {
+      if (action == _Open.add && widget is! _Catalog) {
+        showCampusToast(context, '已加入书架');
+        return;
+      }
+      if (action != _Open.read) {
         await Navigator.push(
           context,
           CampusPageRoute<void>(
@@ -619,7 +587,7 @@ class _CatalogState extends State<_Catalog> {
     }
   }
 
-  Future<void> _openDirectory(MangaRemoteMangaItem item) async {
+  Future<void> _openDirectory(String instanceId, MangaRemoteMangaItem item) async {
     if (widget.depth >= 16) {
       showCampusToast(context, '目录层级过深');
       return;
@@ -630,7 +598,8 @@ class _CatalogState extends State<_Catalog> {
         builder: (_) => _Catalog(
           service: widget.service,
           runtime: widget.runtime,
-          server: widget.server,
+          instanceId: instanceId,
+          title: item.title,
           directory: item,
           depth: widget.depth + 1,
         ),
@@ -638,12 +607,12 @@ class _CatalogState extends State<_Catalog> {
     );
   }
 
-  Widget _tile(MangaRemoteMangaItem item) {
+  Widget catalogTile(String instanceId, MangaRemoteMangaItem item) {
     final directory = item.navigationCursor != null;
     return CampusSurface(
       key: ObjectKey(item),
       margin: const EdgeInsets.only(bottom: CampusGap.small),
-      onTap: directory && _syncing == null ? () => _openDirectory(item) : null,
+      onTap: syncing ? null : directory ? () => _openDirectory(instanceId, item) : () => _sync(instanceId, item, _Open.details),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -659,7 +628,7 @@ class _CatalogState extends State<_Catalog> {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
-              if (directory) const CampusIcon(CampusIcons.next),
+              if (_syncing == (item, _Open.details)) const CampusLoader(size: 20) else const CampusIcon(CampusIcons.next),
             ],
           ),
           if (!directory) ...[
@@ -670,13 +639,13 @@ class _CatalogState extends State<_Catalog> {
               runSpacing: CampusGap.small,
               children: [
                 TextButton.icon(
-                  onPressed: _syncing != null ? null : () => _sync(item, favorite: false),
-                  icon: _syncing == (item, false) ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.course),
-                  label: const Text('在线阅读'),
+                  onPressed: _syncing != null ? null : () => _sync(instanceId, item, _Open.read),
+                  icon: _syncing == (item, _Open.read) ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.course),
+                  label: Text(instanceId == 'local' ? '阅读' : '在线阅读'),
                 ),
                 OutlinedButton.icon(
-                  onPressed: _syncing != null ? null : () => _sync(item, favorite: true),
-                  icon: _syncing == (item, true) ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.add),
+                  onPressed: _syncing != null ? null : () => _sync(instanceId, item, _Open.add),
+                  icon: _syncing == (item, _Open.add) ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.add),
                   label: const Text('加入书架'),
                 ),
               ],
@@ -686,11 +655,72 @@ class _CatalogState extends State<_Catalog> {
       ),
     );
   }
+}
+
+class _Catalog extends MangaCatalogView {
+  const _Catalog({
+    required super.service,
+    required super.runtime,
+    required this.instanceId,
+    required this.title,
+    this.directory,
+    super.depth,
+  });
+
+  final String instanceId;
+  final String title;
+  final MangaRemoteMangaItem? directory;
+
+  @override
+  State<_Catalog> createState() => _CatalogState();
+}
+
+class _CatalogState extends MangaCatalogState<_Catalog> {
+  final _search = TextEditingController();
+  final _back = <String?>[];
+  String _query = '';
+  late String? _cursor = widget.directory?.navigationCursor;
+  late Future<MangaRemoteCatalogPage> _page = _load();
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  Future<MangaRemoteCatalogPage> _load() async {
+    try {
+      return await widget.service.workspace.browseRemote(widget.instanceId, query: _query, cursor: _cursor);
+    } catch (error, stack) {
+      campusLog('[Manga] action=browse errorType=${error.runtimeType}\n$stack');
+      rethrow;
+    }
+  }
+
+  void _browse({String? next, bool previous = false}) {
+    FocusScope.of(context).unfocus();
+    setState(() {
+      if (previous) {
+        _cursor = _back.removeLast();
+      } else if (next != null) {
+        // 仅留少量回退游标，当前页之外不保留目录条目和远端链接。
+        if (_back.length >= 64) _back.removeAt(1);
+        _back.add(_cursor);
+        _cursor = next;
+      } else {
+        _back.clear();
+        _cursor = widget.directory?.navigationCursor;
+        _query = _search.text.trim();
+      }
+      _search.text = _query;
+      _page = _load();
+    });
+  }
 
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
-      title: Text(widget.directory?.title ?? widget.server.displayName, maxLines: 1, overflow: TextOverflow.ellipsis),
+      title: Text(widget.title, maxLines: 1, overflow: TextOverflow.ellipsis),
       leading: IconButton(
         tooltip: '返回',
         onPressed: () => Navigator.pop(context),
@@ -734,7 +764,7 @@ class _CatalogState extends State<_Catalog> {
                     ),
                   );
                 }
-                if (index <= count) return _tile(page!.items[index - 1]);
+                if (index <= count) return catalogTile(widget.instanceId, page!.items[index - 1]);
                 if (busy) return const CampusLoading(label: '正在读取目录', network: true, remote: '图源');
                 return Column(
                   children: [

@@ -10,7 +10,6 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/local/manga_database.dart';
-import 'package:superxd/local/manga_library_query.dart';
 import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_rows.dart';
@@ -189,29 +188,15 @@ final class MangaLocalCover {
       );
       if (count != 1) throw StateError('漫画封面未更新');
     } catch (_) {
-      await discard(next, key: key);
+      if (next != null) await database.discardUnreferencedCover(next);
       rethrow;
     }
-    await discard(old, key: key);
+    if (old != null) await database.discardUnreferencedCover(old);
   }
 
   /// 工作区串行调用。写入结果未知时也先复核归属与数据库指针，查询失败保留文件。
   Future<void> discard(String? relativePath, {required String key}) async {
     if (relativePath == null || !relativePath.startsWith(_prefix(key))) return;
-    try {
-      final path = await mangaCoverPath(baseDirectory.path, {'cover_path': relativePath});
-      if (path == null) return;
-      final local = key.startsWith('local/');
-      final rows = await database.raw.query(
-        'manga',
-        columns: ['cover_path', 'custom_cover_path'],
-        where: local ? "source_id='0' AND remote_url=?" : 'id=?',
-        whereArgs: [local ? key.substring('local/'.length) : int.parse(key.substring('custom/'.length))],
-      );
-      if (rows.isNotEmpty && rows.single.containsValue(relativePath)) return;
-      await File(path).delete();
-    } catch (error, stack) {
-      campusLog('[MangaCover] action=discard errorType=${error.runtimeType}\n$stack');
-    }
+    await database.discardUnreferencedCover(relativePath);
   }
 }

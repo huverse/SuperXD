@@ -5,32 +5,44 @@ import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
+import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/scroll_edge_fade.dart';
 
 String mangaRemoteError(Object? error, String fallback) {
   if (error is! MangaRemoteException) return fallback;
   final retryAt = error.retryAt;
   if (retryAt != null) return mangaRetryMessage(retryAt);
-  return switch (error.code) {
-    MangaErrorCode.unauthorized => '认证失败，请检查凭据',
-    MangaErrorCode.restricted => '请检查联网设置与图源权限',
-    MangaErrorCode.sourceMissing => '请重新配置图源',
-    MangaErrorCode.unsupported => '图源不支持此操作',
-    MangaErrorCode.timeout => '连接超时，请重试',
-    MangaErrorCode.rateLimited => '请求过多，请稍后重试',
-    MangaErrorCode.noSpace => '离线配额或设备空间不足',
-    MangaErrorCode.budgetExceeded => '已超出大小或数量限制',
-    MangaErrorCode.challengeRequired => '图源要求额外验证',
-    MangaErrorCode.writeUnknown => '保存结果未知，请先核对图源配置',
-    MangaErrorCode.corrupt => '图源内容不完整或格式异常',
-    _ => fallback,
-  };
+  return mangaSourceError(error.code, fallback);
 }
+
+String mangaSourceError(MangaErrorCode code, String fallback) => switch (code) {
+  MangaErrorCode.cancelled => '操作已取消',
+  MangaErrorCode.hostExited => '扩展运行环境不可用',
+  MangaErrorCode.conflict => '数据已变更，请重新核对',
+  MangaErrorCode.unauthorized => '认证失败，请检查凭据',
+  MangaErrorCode.restricted => '请检查联网设置与图源权限',
+  MangaErrorCode.sourceMissing => '请重新配置图源',
+  MangaErrorCode.unsupported => '图源不支持此操作',
+  MangaErrorCode.timeout => '连接超时，请重试',
+  MangaErrorCode.rateLimited => '请求过多，请稍后重试',
+  MangaErrorCode.noSpace => '离线配额或设备空间不足',
+  MangaErrorCode.budgetExceeded => '已超出大小或数量限制',
+  MangaErrorCode.challengeRequired => '图源要求额外验证',
+  MangaErrorCode.writeUnknown => '保存结果未知，请先核对图源配置',
+  MangaErrorCode.corrupt => '图源内容不完整或格式异常',
+  _ => fallback,
+};
 
 void showMangaError(
   BuildContext context,
@@ -158,4 +170,189 @@ class _BoundedCoverImage extends ResizeImage {
       },
     );
   });
+}
+
+Widget mangaAction(String label, IconData icon, VoidCallback? onPressed, {bool primary = false, bool busy = false}) {
+  final glyph = busy ? const CampusLoader(size: 20) : CampusIcon(icon);
+  return primary
+      ? FilledButton.icon(onPressed: onPressed, icon: glyph, label: Text(label))
+      : OutlinedButton.icon(onPressed: onPressed, icon: glyph, label: Text(label));
+}
+
+String mangaRatingLabel(ContentRating rating) => switch (rating) {
+  ContentRating.everyone => '全年龄',
+  ContentRating.teen => '青少年',
+  ContentRating.mature => '成熟向',
+  ContentRating.adults => '仅限成人',
+};
+
+Widget mangaRatingField(BuildContext context, ContentRating rating, ValueChanged<ContentRating>? save) => Padding(
+  padding: EdgeInsets.only(top: campusFieldGap(context)),
+  child: CampusMenuField<ContentRating>(
+    label: '内容分级上限',
+    value: rating,
+    items: [for (final value in ContentRating.values) CampusMenuItem(value: value, label: mangaRatingLabel(value))],
+    onChanged: save == null
+        ? null
+        : (value) async {
+            if (value.index < rating.index) {
+              final agreed = await showCampusConfirm(context, title: '降低分级上限？', message: '超出上限的图源将不可用，未完成的下载会取消。', action: '确认调整');
+              if (!agreed || !context.mounted) return;
+            }
+            save(value);
+          },
+  ),
+);
+
+/// 扩展、搜源、迁源与日历共用的本机数据入口。联网由页面中的显式操作发起。
+class MangaToolPage<T extends Object> extends StatelessWidget {
+  const MangaToolPage({
+    super.key,
+    required this.title,
+    required this.future,
+    required this.retry,
+    required this.content,
+    this.saving = false,
+  });
+
+  final String title;
+  final Future<T> future;
+  final VoidCallback retry;
+  final Widget Function(T) content;
+  final bool saving;
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: !saving,
+    child: Scaffold(
+      appBar: AppBar(
+        title: Text(title),
+        leading: IconButton(
+          tooltip: '返回',
+          onPressed: saving ? null : () => Navigator.pop(context),
+          icon: const CampusIcon(CampusIcons.back),
+        ),
+      ),
+      body: CampusScrollFade(
+        child: SafeArea(
+          bottom: false,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 780),
+              child: FutureBuilder<T>(
+                future: future,
+                builder: (context, snapshot) {
+                  if (snapshot.hasError) {
+                    return CampusLoadError(message: mangaRemoteError(snapshot.error, '读取失败'), onRetry: retry);
+                  }
+                  // 重读授权后，旧快照中的审批按钮不可继续使用。
+                  final data = snapshot.connectionState == ConnectionState.done ? snapshot.data : null;
+                  return data == null ? const CampusLoading(label: '读取中') : content(data);
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+Future<T> readMangaData<T>(Future<T> Function() read) async {
+  try {
+    return await read();
+  } catch (error, stack) {
+    campusLog('[Manga] action=read errorType=${error.runtimeType}\n$stack');
+    rethrow;
+  }
+}
+
+/// 声明式偏好和筛选项共用表单。关闭动画完成前调用方继续阻止系统采集恢复快照。
+Future<Map<String, String>?> showMangaSourceForm(
+  BuildContext context,
+  String name,
+  List<MangaPluginPreferenceDef> fields,
+  Map<String, String> initial, {
+  bool filters = false,
+}) async {
+  final values = {for (final field in fields) field.id: initial[field.id] ?? field.defaultValue};
+  ModalRoute<Object?>? route;
+  final result = await showCampusSheet<Map<String, String>>(
+    context: context,
+    builder: (sheet) {
+      route = ModalRoute.of(sheet);
+      return StatefulBuilder(
+        builder: (context, update) {
+          Widget input(MangaPluginPreferenceDef field) {
+            final value = values[field.id]!;
+            final label = field.sensitive ? '${field.label}（敏感）' : field.label;
+            void change(String next) => update(() => values[field.id] = next);
+            return switch (field.type) {
+              MangaPluginPreferenceType.toggle => CampusSwitchTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(label),
+                value: value == 'true',
+                onChanged: (v) => change(v.toString()),
+              ),
+              MangaPluginPreferenceType.choice => CampusMenuField(
+                value: value,
+                label: label,
+                items: [
+                  if (filters) const CampusMenuItem(value: '', label: '不限'),
+                  for (final choice in field.options) CampusMenuItem(value: choice, label: choice),
+                ],
+                onChanged: change,
+              ),
+              MangaPluginPreferenceType.text => TextFormField(
+                initialValue: value,
+                obscureText: field.sensitive,
+                enableSuggestions: false,
+                autocorrect: false,
+                decoration: InputDecoration(labelText: label),
+                onChanged: (v) => values[field.id] = v,
+              ),
+            };
+          }
+
+          return CampusPrivacyGuard(
+            enabled: !filters,
+            child: MangaSheet(
+              title: name,
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final field in fields)
+                      Padding(
+                        padding: EdgeInsets.only(top: campusFieldGap(context)),
+                        child: input(field),
+                      ),
+                    const SizedBox(height: CampusGap.medium),
+                    if (!filters) const Text('普通偏好可供扩展读取。更改后会取消未完成的下载。'),
+                    FilledButton.icon(
+                      onPressed: () {
+                        if (fields.any((f) => !(filters && values[f.id]!.isEmpty) && !f.accepts(values[f.id]!))) {
+                          showCampusToast(context, '请检查填写的内容');
+                          return;
+                        }
+                        Navigator.pop(context, {
+                          for (final entry in values.entries)
+                            if (!filters || entry.value.isNotEmpty) entry.key: entry.value,
+                        });
+                      },
+                      icon: const CampusIcon(CampusIcons.check),
+                      label: Text(filters ? '应用筛选' : '保存'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      );
+    },
+  );
+  await route?.completed;
+  return result;
 }

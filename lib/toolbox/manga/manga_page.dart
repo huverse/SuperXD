@@ -13,10 +13,13 @@ import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_categories_page.dart';
 import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
+import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
+import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_library_view.dart';
 import 'package:superxd/toolbox/manga/manga_remote_sources_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_updates_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 class MangaPage extends StatefulWidget {
@@ -90,6 +93,17 @@ class _MangaPageState extends State<MangaPage> {
     ),
   );
 
+  void _discover(MangaService service, MangaDiscovery target) => Navigator.push(
+    context,
+    CampusPageRoute<void>(
+      builder: (_) => switch (target) {
+        MangaDiscovery.search => MangaGlobalSearchPage(runtime: widget.runtime, service: service),
+        MangaDiscovery.extensions => MangaExtensionsPage(runtime: widget.runtime, service: service),
+        MangaDiscovery.updates => MangaUpdatesPage(runtime: widget.runtime, service: service),
+      },
+    ),
+  );
+
   void _toggleSearch() {
     if (_searching) FocusScope.of(context).unfocus();
     setState(() => _searching = !_searching);
@@ -106,7 +120,7 @@ class _MangaPageState extends State<MangaPage> {
   }
 
   Future<void> _more(BuildContext anchor, MangaService service) async {
-    final action = await showCampusMenu<_Action>(
+    final action = await showCampusMenu<Enum>(
       anchor,
       items: [
         const CampusMenuItem(
@@ -129,6 +143,8 @@ class _MangaPageState extends State<MangaPage> {
           icon: CampusIcons.exportLogs,
           label: '备份与恢复',
         ),
+        for (final item in MangaDiscovery.values)
+          CampusMenuItem(value: item, icon: item.icon, label: item.label),
         if (_section == _Section.history)
           const CampusMenuItem(
             value: _Action.clearHistory,
@@ -153,6 +169,8 @@ class _MangaPageState extends State<MangaPage> {
         );
       case _Action.backup:
         _select(_Section.manage);
+      case MangaDiscovery():
+        _discover(service, action);
       case _Action.clearHistory:
         await clearMangaHistory(context, service);
     }
@@ -180,6 +198,7 @@ class _MangaPageState extends State<MangaPage> {
           active: active,
           onSources: () => _sources(service),
           onDownloads: () => _downloads(service),
+          onDiscover: (target) => _discover(service, target),
         ),
       },
     );

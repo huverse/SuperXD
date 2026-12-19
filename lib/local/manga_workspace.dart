@@ -10,6 +10,7 @@ import 'package:superxd_manga_native/superxd_manga_native.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -24,7 +25,7 @@ import 'package:superxd/local/manga_reader_codec.dart';
 /// 只把数据库访问交给工作区与影子恢复串行，网络请求和文件获取在队列外执行。
 typedef MangaStorageGate = Future<T> Function<T>(Future<T> Function() action, {bool write});
 
-abstract interface class MangaWorkspaceRemote implements MangaRemoteWorkspacePort {
+abstract interface class MangaWorkspaceRemote implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort {
   Future<List<MangaLocalPage>> readerPages(MangaReaderLocation location, MangaRequest request);
   Future<void> releaseChapter(int chapterId, {required bool completed});
   Future<void> close();
@@ -120,6 +121,108 @@ final class _LocalWorkspace implements MangaWorkspacePort {
     if (_remoteError case (final error, final stack)) Error.throwWithStackTrace(error, stack);
     return _remote ?? (throw StateError('未启用远端漫画服务'));
   }
+
+  @override
+  Future<List<MangaInstalledPluginSummary>> installedPlugins() => _gateway.installedPlugins();
+
+  @override
+  Future<List<MangaExtensionRepoSummary>> extensionRepos() => _gateway.extensionRepos();
+
+  @override
+  Future<void> addExtensionRepo(Uri url, {required bool consent}) => _gateway.addExtensionRepo(url, consent: consent);
+
+  @override
+  Future<void> refreshExtensionRepo(String repoId) => _gateway.refreshExtensionRepo(repoId);
+
+  @override
+  Future<void> installPlugin(String repoId, String pluginId, {MangaPluginVersion? expectedVersion}) =>
+      _gateway.installPlugin(repoId, pluginId, expectedVersion: expectedVersion);
+
+  @override
+  Future<void> setPluginEnabled(String pluginId, bool enabled, {MangaPluginVersion? expectedVersion}) =>
+      _gateway.setPluginEnabled(pluginId, enabled, expectedVersion: expectedVersion);
+
+  @override
+  Future<void> approvePluginUpgrade(String pluginId, {MangaPluginVersion? expectedVersion}) =>
+      _gateway.approvePluginUpgrade(pluginId, expectedVersion: expectedVersion);
+
+  @override
+  Future<void> rollbackPlugin(String pluginId) => _gateway.rollbackPlugin(pluginId);
+
+  @override
+  Future<void> uninstallPlugin(String pluginId) => _gateway.uninstallPlugin(pluginId);
+
+  @override
+  Future<Map<String, String>> sourcePreferences(String instanceId) => _gateway.sourcePreferences(instanceId);
+
+  @override
+  Future<void> saveSourcePreferences(
+    String instanceId,
+    Map<String, String> values, {
+    MangaPluginVersion? expectedVersion,
+  }) => _gateway.saveSourcePreferences(instanceId, values, expectedVersion: expectedVersion);
+
+  @override
+  Future<List<MangaSourceDescriptor>> allSources() => _gateway.allSources();
+
+  @override
+  Future<MangaRemoteCatalogPage> browseSource(
+    String instanceId, {
+    String query = '',
+    String? cursor,
+    Map<String, String> filters = const {},
+    bool latest = false,
+    Future<void>? cancel,
+  }) =>
+      _gateway.browseSource(instanceId, query: query, cursor: cursor, filters: filters, latest: latest, cancel: cancel);
+
+  @override
+  Future<List<MangaAggregateSearchHit>> aggregateSearch(
+    String query, {
+    Set<String>? instanceIds,
+    Future<void>? cancel,
+    void Function(MangaAggregateSearchHit)? onResult,
+  }) => _gateway.aggregateSearch(query, instanceIds: instanceIds, cancel: cancel, onResult: onResult);
+
+  @override
+  Future<int> syncSourceManga(String instanceId, MangaRemoteMangaItem item, {bool favorite = true}) =>
+      _gateway.syncSourceManga(instanceId, item, favorite: favorite);
+
+  @override
+  Future<List<MangaMigrationCandidate>> findMigrationCandidates(int mangaId, {String? instanceId}) =>
+      _gateway.findMigrationCandidates(mangaId, instanceId: instanceId);
+
+  @override
+  Future<MangaMigrationDiff> previewMigration(int mangaId, MangaMigrationCandidate candidate) =>
+      _gateway.previewMigration(mangaId, candidate);
+
+  @override
+  Future<MangaMigrationResult> executeMigration(MangaMigrationDiff diff, MangaMigrationOptions options) =>
+      _gateway.executeMigration(diff, options);
+
+  @override
+  Future<void> rollbackMigration(int migrationId) => _gateway.rollbackMigration(migrationId);
+
+  @override
+  Future<MangaUpdatePreferences> updatePreferences() => _gateway.updatePreferences();
+
+  @override
+  Future<void> saveUpdatePreferences(MangaUpdatePreferences preferences) => _gateway.saveUpdatePreferences(preferences);
+
+  @override
+  Future<MangaLibraryUpdateResult> updateLibrary({
+    void Function(MangaLibraryUpdateProgress)? onProgress,
+    Future<void>? cancel,
+  }) => _gateway.updateLibrary(onProgress: onProgress, cancel: cancel);
+
+  @override
+  Future<MangaLibraryUpdateResult> updateDueLibrary({
+    void Function(MangaLibraryUpdateProgress)? onProgress,
+    Future<void>? cancel,
+  }) => _gateway.updateDueLibrary(onProgress: onProgress, cancel: cancel);
+
+  @override
+  Future<List<MangaUpcomingEntry>> upcomingCalendar({int days = 30}) => _gateway.upcomingCalendar(days: days);
 
   @override
   Future<List<MangaRemoteServerSummary>> remoteServers() => _gateway.remoteServers();

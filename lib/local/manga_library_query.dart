@@ -20,12 +20,14 @@ Future<List<MangaLibraryEntry>> queryMangaLibrary(
   MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
   String query = '',
   bool favorite = true,
+  bool localOnly = false,
   int? categoryId,
   int offset = 0,
   int limit = 100,
 }) async {
   final args = <Object?>[];
   final where = [favorite ? 'm.favorite=1' : 'm.favorite=0'];
+  if (localOnly) where.add("m.source_id='0'");
   if (categoryId == 0) {
     where.add("a.categories_csv='0'");
   } else if (categoryId != null) {
@@ -106,7 +108,7 @@ String _condition(MangaQueryTerm term, List<Object?> args) {
 
   String contains(String field) {
     args.add(term.text);
-    return 'instr($field,?)>0';
+    return 'instr(${field.startsWith('m.search_') ? mangaSearchColumn(field) : field},?)>0';
   }
 
   const source = "COALESCE(NULLIF(s.search_name,''),lower($_sourceName))";

@@ -17,7 +17,7 @@
 - 改功能、数据流或隐私时核对 README.md 的功能分档、限制、数据去向和 docs/toolbox.md、docs/faq.md。分档决策见 README.md 顶部，docs/images 用 tool/readme_demo.dart 合成样本。
 - 教务插件规范见 docs/edu_plugins/platform.md。参考适配在 edu_plugins/kingo，投稿仓库 huverse/superxd-edu-plugins 共用 tool/edu_*。学校及安装见 application/edu_schools.dart、application/edu_plugins.dart、local/edu_school_memory.dart、local/edu_plugin_store.dart。自填学校最多备份 20 所，插件排除规则见下。
 - packages/superxd_qjs 的来源、补丁、许可、哈希和升级见包内 README.md，分析见包内 CLAUDE.md。引擎冒烟、预算、内存和收尾分别由 edu_engine_smoke_test.dart、edu_engine_budget_test.dart、edu_engine_memory_test.dart、edu_engine_lifecycle_test.dart 守护。
-- packages/superxd_manga_native 管漫画归档和图像解码，源码清单、离线构建和升级见包内 README.md。阅读器的几何和契约见 lib/domain/CLAUDE.md，解码与存储见 lib/local/CLAUDE.md，自托管连接器和下载见 lib/gateway/CLAUDE.md，界面与交互见 lib/toolbox/manga/CLAUDE.md。
+- packages/superxd_manga_native 管漫画归档和图像解码，源码清单、离线构建和升级见包内 README.md。阅读器的几何和契约见 lib/domain/CLAUDE.md，解码与存储见 lib/local/CLAUDE.md，自托管连接器、签名扩展、脚本仲裁和下载见 lib/gateway/CLAUDE.md，界面与交互见 lib/toolbox/manga/CLAUDE.md。
 
 # 常用命令
 
@@ -49,7 +49,7 @@
 - app_services.dart 创建 AppServices。前后台用 openEduSchools 加载学校，删除和登录绑定共用锁。签名客户端经 RelayWiring.transportFor 按 domain/network_policy.dart 限制联网。清理、时长券和节日见 leisure.dart、pass.dart、festival_catalog.dart。
 - app_lifecycle.dart 的 AppHooks 登记同意、前后台及开屏后任务，联网任务注明服务。接线见 main.dart，健康回报见 app_health.dart。接线变更同步 app_lifecycle_test.dart、composition_root_test.dart。
 - app_shell.dart 管账号应用、分享与插件作用域。checkLegalNotice 核对协议，协议先于更新，其他打扰等首页停稳且无弹窗。鸿蒙 SuperXdRequestsPlugin.ets 请求限时，核对隐私和账号代次并逐次确认，见 test_requests.mjs。
-- app_shell.dart 向百宝箱注入 openMangaGatewayWorkspace，将设备联网策略传给漫画模块。漫画只经独立队列下载章节，不接入 ToolboxDownloadManager。
+- app_shell.dart 向百宝箱注入 openMangaGatewayWorkspace，传入设备联网策略和 DeviceMangaSignedVerifier。漫画脚本按计算步骤借用 QuickJS，教务优先，等待网络前归还。漫画只经独立队列下载章节，不接入 ToolboxDownloadManager。
 - app_session.dart 把 AccountAccess 变化交给路由，expire 只作用于发起代次。app_shell.dart 按 session.generation 重建 SuperXdApp 下的账号应用，切换时丢弃旧路由和页面状态。
 - router.dart 恢复前停在 /boot。未登录只放行 /login、/legal、/toolbox、/playground 和已注册的公开入口，应用账号可独立登录。锁定游戏和隐藏工具退回各自首页，见 unlock_rules.ts。登录后 /login 回 /today。底栏四分支包 LegacyImportGate，侧栏、搜索与最近入口同门禁，见 side_drawer.dart。
 - app_diagnostics.dart：鸿蒙开发者模式额外记录系统卡顿计数，独立于异常退出。鸿蒙 Profile 构建记录无页面内容的转场起止标记，供 device_walk.py 对齐上屏时间。开发者模式的接线（[人工决策] 在文件头）：运行环境 appEnvironment（开发者模式第一次开着时才读）、按设置切换 campusDiagnostics 与卡顿内存统计（每 10 秒汇总、有慢帧才记）、前后台与页面切换记录（watchDeveloperMode 返回清理句柄供启动失败回滚撤回监听与生命周期观察者；watchRoutes 只记 go_router 的路径；命令式推入的页面由 theme 的 CampusPageRoute 按页面类名记推入与返回），切到后台时把日志写盘；recordExitReasons 每次启动记系统给的上次退出原因（异常的平时也进错误记录，异常的时刻另交给健康回报）；TextSizeWatch 在开发者模式下记字号状态（屏宽、像素密度、系统与应用字号、粗体、字体、推荐上限与会改排处），开着记一条、变了停 1 秒再记，当前这组进诊断摘要（[人工决策] 在类上，为优化字号推荐）。悬浮开发者工具由 app_shell.dart 的账号应用外壳套上（page/developer_page.dart 的 DeveloperOverlay）。开发者模式只多记日志、多给调试工具，不改任何业务行为。
@@ -70,7 +70,7 @@
 7. 凭据：用户明确勾选记住账号且认证成功后才写入系统安全存储（关闭后在账号页重新开启也要先登录核对成功）；业务 SQLite、账号索引和日志一律不存密码；用户关闭记住账号或主动退出时立即删除凭据。应用账号的密码与恢复码在本机用中转公钥封装后才发出，中转只存 scrypt 哈希；教务密码与摘要都不出手机（人工决策见 domain/app_account.dart）。
 8. 教务插件目录、当前与上版包、待办及同意记录，百宝箱、下载、游乐场本机成绩、联网偏好、外观和字体包、更新记录与安装包、法务同意和修订号、开发者设置与日志均按设备保留。切换教务账号不清学习通、住理生活或胖乖生活账号。
    - 私信身份、好友与本机库按应用账号隔离，切换或退出不清，删除条件见下。面对面身份和库属设备，已并入的好友仅限对应应用账号，注销时删。见 lib/social/CLAUDE.md。
-   - 系统安全存储的每个命名空间（记住账号、私信身份、应用账号、学习通、拼多多、住理生活、胖乖生活、手写文档、漫画远端图源）、本机日志目录、下载的字体包目录 font_packs、教务插件目录 edu_plugins 与开发者设置 developer.json 都排除出云备份与设备迁移，新增命名空间要同时加进两份备份规则，iOS 上还要给同名的 IOSOptions（仅本机级别），排除的目录同步加进 main.dart 的 excludeFromBackup，test/legal_page_test.dart 守护。
+   - 系统安全存储的每个命名空间（记住账号、私信身份、应用账号、学习通、拼多多、住理生活、胖乖生活、手写文档、漫画远端图源和扩展敏感偏好）、本机日志目录、下载的字体包目录 font_packs、教务插件目录 edu_plugins 与开发者设置 developer.json 都排除出云备份与设备迁移，新增命名空间要同时加进两份备份规则，iOS 上还要给同名的 IOSOptions（仅本机级别），排除的目录同步加进 main.dart 的 excludeFromBackup，test/legal_page_test.dart 守护。
    - 桌面小组件显示的是当前账号的课，跟着账号切换，退出登录即清空；只有它的配色跟随设备设置。
    - 自定义壁纸只经系统照片选择器读用户选中的一张，复制到应用私有目录，不上传、不申请存储权限。
    - 百宝箱不读取教务凭据或 cookie；学习通密码与 cookie 只进系统安全存储，本机不存签到记录。学习通的原始设备信息与 OAID 只在登录、补用户信息时现取，加密后只发给学习通，不落库；账号另存随机设备标识、使用机型与设备码，随代签包分享。

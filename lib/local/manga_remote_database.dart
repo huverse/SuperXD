@@ -56,7 +56,9 @@ extension MangaRemoteDatabase on MangaDatabase {
     final sourceId = summary.sourceId.decimal;
     final instanceId = summary.instanceId;
     final name = summary.displayName;
-    if (!validMangaInstanceId(instanceId)) throw const FormatException('图源标识无效');
+    if (!validMangaInstanceId(instanceId) || instanceId == 'local' || RegExp(r'^js_[0-9]+$').hasMatch(instanceId)) {
+      throw const FormatException('图源标识无效');
+    }
     _checkRemoteText(name);
     checkMangaName(name);
     final previous = await tx.query('remote_source', where: 'instance_id=?', whereArgs: [instanceId]);
@@ -65,6 +67,8 @@ extension MangaRemoteDatabase on MangaDatabase {
         throw StateError('图源类型已变化，请新增图源');
       }
     } else {
+      final plugins = await tx.query('manga_plugin_source', where: 'source_id=?', whereArgs: [sourceId], limit: 1);
+      if (plugins.isNotEmpty) throw StateError('图源标识冲突');
       final used = await tx.rawQuery(
         '''
         SELECT 1 FROM manga m JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=0
@@ -84,7 +88,7 @@ extension MangaRemoteDatabase on MangaDatabase {
       '''
       INSERT INTO source(id,name,search_name) VALUES(?,?,?)
       ON CONFLICT(id) DO UPDATE SET name=excluded.name,search_name=excluded.search_name''',
-      [sourceId, name, name.toLowerCase()],
+      [sourceId, name, mangaSearchIndexText([name])],
     );
   });
 
@@ -98,9 +102,9 @@ extension MangaRemoteDatabase on MangaDatabase {
     );
     await tx.execute(
       '''
-      UPDATE source SET name=?, search_name=NULL
+      UPDATE source SET name=?, search_name=?
       WHERE id=(SELECT source_id FROM remote_source WHERE instance_id=?)''',
-      ['已移除图源', instanceId],
+      ['已移除图源', mangaSearchIndexText(['已移除图源']), instanceId],
     );
     await tx.delete('remote_source', where: 'instance_id=?', whereArgs: [instanceId]);
   });
@@ -110,7 +114,7 @@ extension MangaRemoteDatabase on MangaDatabase {
       '''
       SELECT r.instance_id,m.remote_url,m.title FROM manga m
       JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=0
-      JOIN remote_source r ON r.source_id=m.source_id WHERE m.id=?''',
+      JOIN $_boundSources r ON r.source_id=m.source_id WHERE m.id=?''',
       [mangaId],
     );
     if (rows.isEmpty) throw StateError('漫画未关联图源');
@@ -134,7 +138,7 @@ extension MangaRemoteDatabase on MangaDatabase {
                m.remote_url AS manga_url,r.instance_id
         FROM chapter c JOIN manga m ON m.id=c.manga_id
         JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=c.id
-        JOIN remote_source r ON r.source_id=m.source_id
+        JOIN $_boundSources r ON r.source_id=m.source_id
         WHERE c.id IN (${mangaSlots(ids.length)}) AND c.content_access IN (0,1)''', ids);
       for (final row in rows) {
         final id = row['id'] as int;
@@ -160,8 +164,26 @@ extension MangaRemoteDatabase on MangaDatabase {
     MangaRemoteMangaItem manga,
     List<MangaRemoteChapterItem> chapters, {
     bool favorite = true,
+  }) => _syncBoundManga(instanceId, manga, chapters, favorite: favorite);
+
+  Future<int> _syncBoundManga(
+    String instanceId,
+    MangaRemoteMangaItem manga,
+    List<MangaRemoteChapterItem> chapters, {
+    required bool favorite,
+    bool plugin = false,
+    List<int> uploadDates = const [],
+    MangaStatus? status,
+    UpdateStrategy? strategy,
   }) => raw.transaction((tx) async {
-    final server = await tx.query('remote_source', where: 'instance_id=?', whereArgs: [instanceId]);
+    if (uploadDates.isNotEmpty && uploadDates.length != chapters.length) {
+      throw const FormatException('章节日期数量不符');
+    }
+    final server = await tx.query(
+      plugin ? 'manga_plugin_source' : 'remote_source',
+      where: plugin ? 'instance_id=? AND enabled=1 AND revoked=0' : 'instance_id=?',
+      whereArgs: [instanceId],
+    );
     if (server.isEmpty) throw StateError('图源不存在');
     final source = server.single['source_id'] as String;
     _checkRemoteKey(manga.id);
@@ -179,6 +201,8 @@ extension MangaRemoteDatabase on MangaDatabase {
         previous == null ? const [] : mangaRowStrings(previous['alt_titles']),
       ),
       'initialized': 1,
+      if (status != null) 'status': status.index,
+      if (strategy != null) 'update_strategy': strategy.index,
       if (favorite && previous?['favorite'] != 1) ...{
         'favorite': 1,
         'favorite_at': now,
@@ -216,7 +240,7 @@ extension MangaRemoteDatabase on MangaDatabase {
       if (previous != null) {
         for (final row in await tx.query(
           'chapter',
-          columns: ['id', 'name', 'remote_url', 'chapter_number', 'source_order', 'page_count'],
+          columns: ['id', 'name', 'remote_url', 'chapter_number', 'source_order', 'page_count', 'date_upload'],
           where: where,
           whereArgs: args,
         )) {
@@ -230,6 +254,7 @@ extension MangaRemoteDatabase on MangaDatabase {
           'name': chapter.name,
           'chapter_number': chapter.number,
           'source_order': index,
+          if (uploadDates.isNotEmpty && uploadDates[index] > 0) 'date_upload': uploadDates[index],
           if (chapter.pageCount != null) 'page_count': chapter.pageCount,
         };
         if (saved == null) {
@@ -250,6 +275,23 @@ extension MangaRemoteDatabase on MangaDatabase {
         INSERT OR IGNORE INTO remote_binding(manga_id,chapter_id)
         SELECT manga_id,id FROM chapter WHERE $where''', args);
       await batch.commit(noResult: true);
+    }
+    if (plugin && chapters.isNotEmpty) {
+      final dates = await tx.rawQuery(
+        'SELECT DISTINCT date_upload FROM chapter WHERE manga_id=? AND date_upload>0 ORDER BY date_upload DESC LIMIT 12',
+        [mangaId],
+      );
+      final next = computeSmartNextUpdate(
+        [for (final row in dates) row['date_upload'] as int],
+        status: status ?? _status(previous?['status']),
+        strategy: strategy ?? _strategy(previous?['update_strategy']),
+        now: DateTime.fromMillisecondsSinceEpoch(now, isUtc: true),
+      );
+      if (previous == null) {
+        if (next > 0) await tx.update('manga', {'next_update': next}, where: 'id=?', whereArgs: [mangaId]);
+      } else if (next != previous['next_update']) {
+        fields['next_update'] = next;
+      }
     }
     if (previous != null && (changed || fields.isNotEmpty)) {
       await tx.update('manga', {...fields, 'last_updated': now}, where: 'id=?', whereArgs: [mangaId]);

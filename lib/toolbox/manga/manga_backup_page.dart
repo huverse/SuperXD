@@ -73,12 +73,30 @@ Future<void> _discardCopies(List<File> files) async {
   }
 }
 
+enum MangaDiscovery {
+  search('全局搜源', CampusIcons.search),
+  extensions('扩展图源', CampusIcons.puzzle),
+  updates('更新与日历', CampusIcons.today);
+
+  const MangaDiscovery(this.label, this.icon);
+  final String label;
+  final IconData icon;
+}
+
 class MangaBackupPage extends StatefulWidget {
-  const MangaBackupPage({super.key, required this.service, required this.onSources, required this.onDownloads, this.active = true});
+  const MangaBackupPage({
+    super.key,
+    required this.service,
+    required this.onSources,
+    required this.onDownloads,
+    required this.onDiscover,
+    this.active = true,
+  });
 
   final MangaService service;
   final VoidCallback onSources;
   final VoidCallback onDownloads;
+  final ValueChanged<MangaDiscovery> onDiscover;
   final bool active;
 
   @override
@@ -321,6 +339,15 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
         _entry(CampusIcons.web, '远端自托管图源', widget.onSources),
         const SizedBox(height: CampusGap.medium),
         _entry(CampusIcons.download, '离线下载管理', widget.onDownloads),
+        const SizedBox(height: CampusGap.medium),
+        _card('发现与更新', null, [
+          for (final target in MangaDiscovery.values)
+            OutlinedButton.icon(
+              onPressed: _busy == null ? () => widget.onDiscover(target) : null,
+              icon: CampusIcon(target.icon),
+              label: Text(target.label),
+            ),
+        ]),
         const SizedBox(height: CampusGap.medium),
         _ReviewCard(key: ValueKey(_reviewRevision), service: widget.service, enabled: _busy == null),
       ],

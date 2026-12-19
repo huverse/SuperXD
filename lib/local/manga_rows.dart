@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_text_normalize.dart';
 
 // Android 游标窗口须能容纳整行，联接摘要与来源字段还需额外空间。
 // 按单行 UTF-8 文本加二进制的总量限制。短文本先用 UTF-8 长度上界判断。
@@ -91,8 +92,15 @@ double _real(num value) {
   return value.toDouble();
 }
 
+// 常规字段直接读，只有从旧库迁移的超长索引才按字节顺序还原。column 仅接受查询内部列名。
+String mangaSearchColumn(String column) => '''
+  CASE WHEN $column GLOB '\n*' THEN
+    (SELECT group_concat(value,'') FROM (
+      SELECT value FROM manga_search_overflow WHERE ref=$column ORDER BY part))
+  ELSE $column END''';
+
 String mangaSearchTitle(String title, Iterable<String> altTitles) =>
-    [title, ...altTitles].join('\n').toLowerCase();
+    mangaSearchIndexText([title, ...altTitles]);
 
 Map<String, Object?> mangaRow(BackupManga manga) => _checked({
   'source_id': manga.source.decimal,
@@ -136,10 +144,10 @@ Map<String, Object?> mangaRow(BackupManga manga) => _checked({
       {'label': info.label, 'value': info.value},
   ]),
   'search_title': mangaSearchTitle(manga.title, manga.altTitles),
-  'search_genre': manga.genre.join('\n').toLowerCase(),
-  'search_author': manga.author?.toLowerCase() ?? '',
-  'search_artist': manga.artist?.toLowerCase() ?? '',
-  'search_notes': manga.notes.toLowerCase(),
+  'search_genre': mangaSearchIndexText(manga.genre),
+  'search_author': mangaSearchIndexText([manga.author ?? '']),
+  'search_artist': mangaSearchIndexText([manga.artist ?? '']),
+  'search_notes': mangaSearchIndexText([manga.notes]),
 }, book: true);
 
 BackupManga mangaFromRow(
