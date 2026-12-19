@@ -365,10 +365,16 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   }
 
   Future<void> _coverPreview(MangaRecord book) async {
+    final actionStyle = FilledButton.styleFrom(
+      backgroundColor: Colors.white.withValues(alpha: .16),
+      foregroundColor: Colors.white,
+      iconColor: Colors.white,
+      side: BorderSide(color: Colors.white.withValues(alpha: .24)),
+    );
     final action = await showGeneralDialog<_BookAction>(
       context: context,
       useRootNavigator: false,
-      barrierColor: Colors.black.withValues(alpha: .9),
+      barrierColor: Colors.black.withValues(alpha: .95),
       barrierDismissible: true,
       barrierLabel: '关闭封面大图',
       transitionDuration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 200),
@@ -393,6 +399,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                   alignment: AlignmentDirectional.centerEnd,
                   child: IconButton(
                     tooltip: '关闭封面大图',
+                    style: ButtonStyle(backgroundColor: WidgetStatePropertyAll(Colors.white.withValues(alpha: .14))),
                     icon: const CampusIcon(CampusIcons.close, color: Colors.white),
                     onPressed: () => Navigator.pop(context),
                   ),
@@ -414,12 +421,14 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                       children: [
                         if (widget.runtime.pickImage != null)
                           FilledButton.tonalIcon(
+                            style: actionStyle,
                             onPressed: () => Navigator.pop(context, _BookAction.cover),
                             icon: const CampusIcon(CampusIcons.image),
                             label: const Text('自定义封面'),
                           ),
                         if (book.customCover)
                           FilledButton.tonalIcon(
+                            style: actionStyle,
                             onPressed: () => Navigator.pop(context, _BookAction.resetCover),
                             icon: const CampusIcon(CampusIcons.restore),
                             label: const Text('重置封面'),
@@ -1186,32 +1195,37 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         final toolsWidth = (_connected ? 2 : 1) * kMinInteractiveDimension + 18 + CampusGap.small + CampusGap.medium * 2;
         final disabled = _busy || _batch || _selecting;
         final select = disabled || _count == 0 ? null : () => setState(() => _selecting = true);
-        return Row(
-          children: [
-            Expanded(child: Text(title, style: theme.textTheme.titleMedium)),
-            if (titleWidth + labelWidth + toolsWidth <= bounds.maxWidth)
-              Tooltip(
-                message: '批量管理章节',
-                child: TextButton.icon(
-                  onPressed: select,
-                  icon: const CampusIcon(CampusIcons.logicgrid, size: 18),
-                  label: const Text('批量选择'),
+        return SizedBox(
+          height: kMinInteractiveDimension,
+          child: Row(
+            children: [
+              Expanded(child: Text(title, style: theme.textTheme.titleMedium)),
+              if (!_selecting) ...[
+                if (titleWidth + labelWidth + toolsWidth <= bounds.maxWidth)
+                  Tooltip(
+                    message: '批量管理章节',
+                    child: TextButton.icon(
+                      onPressed: select,
+                      icon: const CampusIcon(CampusIcons.logicgrid, size: 18),
+                      label: const Text('批量选择'),
+                    ),
+                  )
+                else
+                  IconButton(tooltip: '批量管理章节', onPressed: select, icon: const CampusIcon(CampusIcons.logicgrid)),
+                IconButton(
+                  tooltip: '筛选与排序',
+                  icon: CampusIcon(CampusIcons.filter, color: _filtered ? CampusPalette.of(context).accentText : null),
+                  onPressed: disabled ? null : () => _filterChapters(book),
                 ),
-              )
-            else
-              IconButton(tooltip: '批量管理章节', onPressed: select, icon: const CampusIcon(CampusIcons.logicgrid)),
-            IconButton(
-              tooltip: '筛选与排序',
-              icon: CampusIcon(CampusIcons.filter, color: _filtered ? CampusPalette.of(context).accentText : null),
-              onPressed: disabled ? null : () => _filterChapters(book),
-            ),
-            if (_connected)
-              IconButton(
-                tooltip: '下载未读章节',
-                onPressed: disabled ? null : _downloadUnread,
-                icon: _batch ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.download),
-              ),
-          ],
+                if (_connected)
+                  IconButton(
+                    tooltip: '下载未读章节',
+                    onPressed: disabled ? null : _downloadUnread,
+                    icon: _batch ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.download),
+                  ),
+              ],
+            ],
+          ),
         );
       },
     ),

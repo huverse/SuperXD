@@ -189,40 +189,53 @@ class _CalendarState extends State<_Calendar> {
             ),
             const SizedBox(width: CampusGap.small),
             Expanded(
-              child: ListenableBuilder(
-                listenable: _weeks,
-                builder: _fade,
-                child: SingleChildScrollView(
-                  controller: _weeks,
-                  scrollDirection: Axis.horizontal,
-                  reverse: true,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      SizedBox(
-                        width: width,
-                        height: campusTextHeight(context, '12月') + CampusGap.tight,
-                        child: Stack(
+              child: LayoutBuilder(
+                builder: (context, box) => ListenableBuilder(
+                  listenable: _weeks,
+                  builder: (context, child) {
+                    final visibleLeft = _weeks.hasClients && _weeks.position.hasContentDimensions
+                        ? (_weeks.position.axisDirection == AxisDirection.left
+                            ? math.max(0.0, width - _weeks.position.viewportDimension - _weeks.offset)
+                            : _weeks.offset)
+                        : math.max(0.0, width - box.maxWidth);
+                    return _fade(
+                      context,
+                      SingleChildScrollView(
+                        controller: _weeks,
+                        scrollDirection: Axis.horizontal,
+                        reverse: true,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            for (var i = 0; i < days.length; i++)
-                              if (days[i].day.endsWith('-01'))
-                                Positioned(
-                                  left: ((i + start) ~/ 7) * cell,
-                                  child: Text('${int.parse(days[i].day.substring(5, 7))}月'),
-                                ),
+                            SizedBox(
+                              width: width,
+                              height: campusTextHeight(context, '12月') + CampusGap.tight,
+                              child: Stack(
+                                children: [
+                                  for (var i = 0; i < days.length; i++)
+                                    if (days[i].day.endsWith('-01'))
+                                      if (((i + start) ~/ 7) * cell >= visibleLeft - 2)
+                                        Positioned(
+                                          left: ((i + start) ~/ 7) * cell,
+                                          child: Text('${int.parse(days[i].day.substring(5, 7))}月'),
+                                        ),
+                                ],
+                              ),
+                            ),
+                            child!,
                           ],
                         ),
                       ),
-                      GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        excludeFromSemantics: true,
-                        onTapUp: (event) {
-                          final p = event.localPosition;
-                          _select((p.dx ~/ cell) * 7 + (p.dy ~/ cell) - start);
-                        },
-                        child: CustomPaint(key: const ValueKey('manga-heatmap'), painter: grid, size: Size(width, cell * 7)),
-                      ),
-                    ],
+                    );
+                  },
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    excludeFromSemantics: true,
+                    onTapUp: (event) {
+                      final p = event.localPosition;
+                      _select((p.dx ~/ cell) * 7 + (p.dy ~/ cell) - start);
+                    },
+                    child: CustomPaint(key: const ValueKey('manga-heatmap'), painter: grid, size: Size(width, cell * 7)),
                   ),
                 ),
               ),

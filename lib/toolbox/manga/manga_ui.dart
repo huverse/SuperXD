@@ -410,18 +410,21 @@ class MangaToolPage<T extends Object> extends StatelessWidget {
       body: CampusScrollFade(
         child: SafeArea(
           bottom: false,
-          child: Center(
+          child: Align(
+            alignment: Alignment.topCenter,
             child: ConstrainedBox(
               constraints: BoxConstraints(maxWidth: maxWidth),
               child: FutureBuilder<T>(
                 future: future,
                 builder: (context, snapshot) {
                   if (snapshot.hasError) {
-                    return CampusLoadError(message: mangaRemoteError(snapshot.error, '读取失败'), onRetry: retry);
+                    return Center(
+                      child: CampusLoadError(message: mangaRemoteError(snapshot.error, '读取失败'), onRetry: retry),
+                    );
                   }
                   // 重读授权后，旧快照中的审批按钮不可继续使用。
                   final data = snapshot.connectionState == ConnectionState.done ? snapshot.data : null;
-                  if (data == null) return const CampusLoading(label: '读取中');
+                  if (data == null) return const Center(child: CampusLoading(label: '读取中'));
                   // 滚动渐隐会建立离屏层，避免开关在其中再采样背景。
                   return CampusGlassScope(mode: CampusGlassMode.off, capped: false, child: content(data));
                 },

@@ -202,8 +202,8 @@ class MangaCoverTile extends StatelessWidget {
       child: Center(widthFactor: 1, heightFactor: 1, child: child),
     );
     final entries = [
-      // 深色主题的 primary 用于深底文字，白字角标改用同色系的深色填充。
-      if (unread > 0) pill(palette.isDark ? palette.accent : palette.primary, Text(count, style: style, maxLines: 1)),
+      // 浅深色均用主题强调色与深底本地/离线徽标拉开层次，同时保持白字高对比度。
+      if (unread > 0) pill(palette.accent, Text(count, style: style, maxLines: 1)),
       if (offline > 0) pill(Colors.black.withValues(alpha: .72), const CampusIcon(CampusIcons.download, size: _badgeIcon, color: Colors.white)),
       if (local) pill(dark, const CampusIcon(CampusIcons.folder, size: _badgeIcon, color: Colors.white)),
       if (language.isNotEmpty) pill(dark, Text(language, style: style, maxLines: 1)),

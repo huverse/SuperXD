@@ -21,6 +21,7 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
+import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/glass_panel.dart';
@@ -429,7 +430,17 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
     }
   }
 
+  Color _canvasColor(BuildContext context) => switch (_reader.preferences.background) {
+    MangaReaderBackground.black => Colors.black,
+    MangaReaderBackground.white => Colors.white,
+    MangaReaderBackground.gray => const Color(0xff777777),
+    MangaReaderBackground.auto => CampusPalette.of(context).surface,
+  };
+
   Widget _placeholder(BuildContext context) {
+    final background = _canvasColor(context);
+    final dark = background.computeLuminance() <= .5;
+    final palette = CampusPalette.of(context);
     final Widget body;
     if (_reader.failed) {
       body = _reader.chapterChallenge == null || widget.service.challengeBridge == null
@@ -455,8 +466,8 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
     } else {
       body = const CampusLoading(label: '正在打开章节');
     }
-    return ColoredBox(
-      color: CampusPalette.of(context).surface,
+    final content = ColoredBox(
+      color: background,
       child: Stack(
         fit: StackFit.expand,
         children: [
@@ -464,10 +475,25 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
           Positioned(
             left: MediaQuery.viewPaddingOf(context).left + CampusGap.small,
             top: MediaQuery.viewPaddingOf(context).top + CampusGap.small,
-            child: CampusGlassCircleButton(icon: const CampusIcon(CampusIcons.back), label: '返回', onPressed: _back),
+            child: dark
+                ? IconButton(
+                    tooltip: '返回',
+                    style: ButtonStyle(backgroundColor: WidgetStatePropertyAll(Colors.white.withValues(alpha: .14))),
+                    icon: const CampusIcon(CampusIcons.back, color: Colors.white),
+                    onPressed: _back,
+                  )
+                : CampusGlassCircleButton(icon: const CampusIcon(CampusIcons.back), label: '返回', onPressed: _back),
           ),
         ],
       ),
+    );
+    if (!dark || palette.isDark) return content;
+    return Theme(
+      data: campusTheme(
+        palette: CampusPalette.byId(palette.id, brightness: Brightness.dark),
+        fontFamily: Theme.of(context).textTheme.bodyMedium?.fontFamily,
+      ),
+      child: content,
     );
   }
 

@@ -164,7 +164,7 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     expect(tester.getRect(folder).left - tester.getRect(number).right, 3);
     expect(tester.getCenter(folder).dy, tester.getCenter(number).dy);
     final palette = CampusPalette.of(tester.element(cover));
-    expect((tester.widget<Container>(number).decoration! as BoxDecoration).color, palette.primary);
+    expect((tester.widget<Container>(number).decoration! as BoxDecoration).color, palette.accent);
     expect((tester.widget<Container>(folder).decoration! as BoxDecoration).color, Colors.black.withValues(alpha: .68));
     await show(42);
     final scroll = find.descendant(of: cover, matching: find.byType(SingleChildScrollView));

@@ -7,6 +7,7 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_library_view.dart';
@@ -14,6 +15,7 @@ import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_pin_lock.dart';
 import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 import 'package:superxd/toolbox/manga/manga_shared_list_page.dart';
+import 'package:superxd/toolbox/manga/manga_sync_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 import 'manga_mihon_library_checks.dart';
@@ -299,5 +301,28 @@ void _settings() {
     await tester.see(find.text('设置密码'));
     expect(await tester.resolve(workspace.hasMangaPin()), isFalse);
     expect(display.owners, isEmpty);
+  });
+
+  check('工具页单页滚动区贴顶排列，设置下拉菜单右缘对齐触发项', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: MangaSyncPage(service: runtime.manga, runtime: runtime),
+    ));
+    await tester.see(find.text('尚未同步'));
+    final appBarBottom = tester.getBottomLeft(find.byType(AppBar)).dy;
+    final cardTop = tester.getTopLeft(find.text('尚未同步')).dy;
+    expect(cardTop - appBarBottom, lessThan(80));
+
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: MangaSecuritySettingsPage(runtime: runtime, service: runtime.manga),
+    ));
+    await tester.see(find.text('防截屏策略'));
+    await tester.tapWhenReady(find.text('防截屏策略'));
+    await tester.see(find.text('漫画全程开启'));
+    final menuRect = tester.getRect(find.byType(CampusOverlayGlass).last);
+    final screenWidth = tester.getSize(find.byType(Scaffold)).width;
+    expect(menuRect.right, greaterThan(screenWidth - 48));
+    expect(menuRect.left, greaterThan(24));
   });
 }

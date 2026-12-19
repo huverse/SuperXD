@@ -194,20 +194,28 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
   Widget _status({required bool grid, bool busy = false}) {
     final palette = CampusPalette.of(context);
     final color = grid ? Colors.white : palette.accentText;
+    final text = Theme.of(context).textTheme.bodyMedium?.copyWith(
+      color: color,
+      fontSize: grid ? 11.5 : null,
+      fontWeight: grid ? FontWeight.w700 : FontWeight.w600,
+      height: grid ? 1.2 : null,
+    );
     return Container(
-      decoration: ShapeDecoration(
-        color: grid ? Colors.black.withValues(alpha: .74) : palette.selectedFill,
-        shape: const StadiumBorder(),
-      ),
-      padding: const EdgeInsets.symmetric(horizontal: CampusGap.small, vertical: CampusGap.tight),
+      decoration: grid
+          ? BoxDecoration(color: palette.accent, borderRadius: BorderRadius.circular(6))
+          : ShapeDecoration(color: palette.selectedFill, shape: const StadiumBorder()),
+      padding: grid
+          ? const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5)
+          : const EdgeInsets.symmetric(horizontal: CampusGap.small, vertical: CampusGap.tight),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         spacing: CampusGap.hairline,
         children: [
-          if (busy) CampusLoader(size: 16, color: color) else CampusIcon(CampusIcons.check, size: 16, color: color),
-          Flexible(
-            child: Text('已在书架', style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: color, fontWeight: FontWeight.w600)),
-          ),
+          if (busy)
+            CampusLoader(size: grid ? 13 : 16, color: color)
+          else
+            CampusIcon(CampusIcons.check, size: grid ? 13 : 16, color: color),
+          Flexible(child: Text('已在书架', style: text, maxLines: 1, overflow: TextOverflow.ellipsis)),
         ],
       ),
     );
@@ -237,9 +245,17 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
           ),
           if (directory)
             IgnorePointer(child: Center(child: CampusIcon(CampusIcons.folder, color: palette.accentText, size: 32))),
-          if (inLibrary)
+          if (inLibrary) ...[
+            IgnorePointer(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(CampusGap.medium),
+                child: ColoredBox(color: Colors.black.withValues(alpha: .18)),
+              ),
+            ),
             PositionedDirectional(
-              start: CampusGap.tight, top: CampusGap.tight, end: CampusGap.tight,
+              start: CampusGap.tight + CampusGap.hairline,
+              top: CampusGap.tight + CampusGap.hairline,
+              end: CampusGap.tight + CampusGap.hairline,
               child: IgnorePointer(
                 child: Align(
                   alignment: AlignmentDirectional.centerStart,
@@ -247,6 +263,7 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
                 ),
               ),
             ),
+          ],
           if (!directory && !inLibrary)
             PositionedDirectional(
               end: CampusGap.tight, top: CampusGap.tight,

@@ -243,9 +243,9 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
               tooltip: _reader.bookmark ? '取消书签' : '添加书签',
               constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
               style: _reader.bookmark
-                  ? ButtonStyle(backgroundColor: WidgetStatePropertyAll(palette.primary.withValues(alpha: .16)))
+                  ? ButtonStyle(backgroundColor: WidgetStatePropertyAll(palette.accent.withValues(alpha: .16)))
                   : null,
-              icon: CampusIcon(CampusIcons.bookmark, color: _reader.bookmark ? palette.primary : palette.onSurfaceVariant),
+              icon: CampusIcon(CampusIcons.bookmark, color: _reader.bookmark ? palette.accentText : palette.onSurfaceVariant),
               onPressed: _reader.loading || _reader.session == null
                   ? null
                   : () async {

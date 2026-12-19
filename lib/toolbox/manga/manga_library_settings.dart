@@ -11,7 +11,6 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_segmented.dart';
-import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
@@ -355,12 +354,21 @@ class _MangaLibrarySettingsState extends State<MangaLibrarySettings> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        SizedBox(height: campusFieldGap(context)),
-        CampusMenuField(
-          label: '布局模式',
-          value: _value.view,
-          items: mangaLibraryLayouts,
-          onChanged: (view) => _update(_value.copyWith(view: view)),
+        const MangaDateHeader('布局模式'),
+        Wrap(
+          spacing: CampusGap.small,
+          runSpacing: CampusGap.small,
+          children: [
+            for (final item in mangaLibraryLayouts)
+              CampusGlassChip(
+                label: item.label,
+                leading: CampusIcon(item.icon!, size: 16),
+                selected: item.value == _value.view,
+                onSelected: (_) {
+                  if (item.value != _value.view) _update(_value.copyWith(view: item.value));
+                },
+              ),
+          ],
         ),
         const SizedBox(height: CampusGap.small),
         Row(
