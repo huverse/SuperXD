@@ -123,8 +123,10 @@ final class MangaBackupMerge {
   const MangaBackupMerge(this._db);
   final DatabaseExecutor _db;
 
-  Future<Backup> exportMetadata(MangaExportOptions options) => output.exportMetadata(_db, options);
-  Stream<BackupManga> exportManga(MangaExportOptions options) => output.exportManga(_db, options);
+  Future<Backup> exportMetadata(MangaExportOptions options, {void Function()? checkActive}) =>
+      output.exportMetadata(_db, options, checkActive: checkActive);
+  Stream<BackupManga> exportManga(MangaExportOptions options, {void Function()? checkActive}) =>
+      output.exportManga(_db, options, checkActive: checkActive);
 
   Future<int> plan(Stream<List<int>> input, MangaTachibkCodec codec) async {
     var conflicts = 0;

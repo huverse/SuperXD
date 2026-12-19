@@ -10,11 +10,14 @@ import 'package:superxd_manga_native/superxd_manga_native.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/local/manga_auto_backup.dart';
 import 'package:superxd/local/manga_backup_service.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_local_files.dart';
@@ -25,13 +28,16 @@ import 'package:superxd/local/manga_reader_codec.dart';
 /// 只把数据库访问交给工作区与影子恢复串行，网络请求和文件获取在队列外执行。
 typedef MangaStorageGate = Future<T> Function<T>(Future<T> Function() action, {bool write});
 
-abstract interface class MangaWorkspaceRemote implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort {
+abstract interface class MangaWorkspaceRemote
+    implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort, MangaTrackerWorkspacePort {
+  Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing});
+  void cancelMaintenance();
   Future<List<MangaLocalPage>> readerPages(MangaReaderLocation location, MangaRequest request);
   Future<void> releaseChapter(int chapterId, {required bool completed});
   Future<void> close();
 }
 
-// 百宝箱只在前台打开。独占从恢复上次中断的替换开始，到关闭或清除完成才结束。
+// 同一引擎内从恢复上次中断的替换开始独占，到关闭或清除完成才结束。跨引擎交接由组合根完成。
 final _activeDatabases = <String>{};
 
 Future<MangaWorkspacePort> openLocalMangaWorkspace(
@@ -46,6 +52,7 @@ Future<MangaWorkspacePort> openLocalMangaWorkspace(
   )?
   openRemote,
   Future<void> Function()? clearRemote,
+  Future<void> Function(MangaMaintenancePreferences)? onMaintenanceChanged,
 }) async {
   final base = Directory(p.normalize(baseDirectory.absolute.path));
   // sqflite_ohos 的 customDir 相对 RDB 根解析。文件复制、回滚与清除必须用物理路径。
@@ -68,7 +75,7 @@ Future<MangaWorkspacePort> openLocalMangaWorkspace(
     final source = MangaLocalSource(baseDirectory: base, cacheDirectory: cache, database: db);
     await backup.recover();
     await _prepareDirectory(cache, reset: true);
-    final workspace = _LocalWorkspace(base, storage, cache, db, backup, source, clearRemote);
+    final workspace = _LocalWorkspace(base, storage, cache, db, backup, source, clearRemote, onMaintenanceChanged);
     try {
       await db.open();
     } on DatabaseException catch (error, stack) {
@@ -107,7 +114,11 @@ Future<void> _prepareDirectory(Directory directory, {bool reset = false}) async 
 }
 
 final class _LocalWorkspace implements MangaWorkspacePort {
-  _LocalWorkspace(this._base, this._storage, this._cache, this._db, this._backup, this._source, this._clearRemote);
+  _LocalWorkspace(this._base, this._storage, this._cache, this._db, this._backup, this._source,
+      this._clearRemote, this._onMaintenanceChanged);
+
+  final Future<void> Function(MangaMaintenancePreferences)? _onMaintenanceChanged;
+  late final _autoBackup = MangaAutoBackupStore(_base);
 
   final Future<void> Function()? _clearRemote;
   MangaWorkspaceRemote? _remote;
@@ -121,6 +132,96 @@ final class _LocalWorkspace implements MangaWorkspacePort {
     if (_remoteError case (final error, final stack)) Error.throwWithStackTrace(error, stack);
     return _remote ?? (throw StateError('未启用远端漫画服务'));
   }
+
+  @override
+  Future<List<MangaTrackerAccountSummary>> trackerAccounts() => _gateway.trackerAccounts();
+
+  @override
+  Future<MangaTrackerOAuthChallenge> beginTrackerOAuth(MangaTrackerProvider provider, {String? clientId, Uri? redirectUri}) =>
+      _gateway.beginTrackerOAuth(provider, clientId: clientId, redirectUri: redirectUri);
+
+  @override
+  Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri) =>
+      _gateway.completeTrackerOAuth(provider, callbackUri);
+
+  @override
+  Future<MangaTrackerAccountSummary> connectTrackerToken(MangaTrackerProvider provider, String token) =>
+      _gateway.connectTrackerToken(provider, token);
+
+  @override
+  Future<void> disconnectTracker(MangaTrackerProvider provider) => _gateway.disconnectTracker(provider);
+
+  @override
+  Future<List<MangaTrackerSearchItem>> searchTracker(MangaTrackerProvider provider, String query) =>
+      _gateway.searchTracker(provider, query);
+
+  @override
+  Future<List<MangaTrackerEntryView>> trackerEntries(int mangaId) => _run(() => _db.trackerEntries(mangaId));
+
+  @override
+  Future<MangaTrackerEntryView> bindTracker(int mangaId, MangaTrackerSearchItem item) =>
+      _gateway.bindTracker(mangaId, item);
+
+  @override
+  Future<MangaTrackerSyncOutcome> syncTrackerEntry(int mangaId, MangaTrackerProvider provider,
+      {MangaTrackerUpdateDraft? draft, bool push = false}) =>
+      _gateway.syncTrackerEntry(mangaId, provider, draft: draft, push: push);
+
+  @override
+  Future<void> unlinkTracker(int mangaId, MangaTrackerProvider provider) => _gateway.unlinkTracker(mangaId, provider);
+
+  @override
+  Future<int> flushTrackerIntents() => _gateway.flushTrackerIntents();
+
+  @override
+  Future<MangaMaintenancePreferences> maintenancePreferences() => _run(_db.maintenancePreferences);
+
+  Future<void> _publishSchedule(MangaMaintenancePreferences prefs) async {
+    await _autoBackup.writeSchedule(prefs);
+    await _onMaintenanceChanged?.call(prefs);
+  }
+
+  @override
+  Future<void> saveMaintenancePreferences(MangaMaintenancePreferences preferences) {
+    // 先中断沿用旧授权的维护，再排队写入。不能等大包导出释放工作区锁才取消。
+    cancelMaintenance();
+    return _write(() async {
+      await _db.saveMaintenancePreferences(preferences);
+      await _publishSchedule(preferences);
+    });
+  }
+
+  @override
+  Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing}) =>
+      _gateway.runMaintenanceNow(deadline: deadline, keepGoing: keepGoing);
+
+  @override
+  void cancelMaintenance() => _remote?.cancelMaintenance();
+
+  @override
+  Future<List<MangaAutoBackupEntry>> autoBackups() => _run(_autoBackup.list);
+
+  @override
+  Future<MangaAutoBackupEntry> createAutoBackupNow() => _write(() async {
+    final prefs = await _db.maintenancePreferences();
+    final entry = await _autoBackup.createVerifiedBackup(
+      _db, keepCount: prefs.backupKeepCount, keepGoing: () => _closing == null,
+    );
+    final updated = await _db.recordMaintenanceRun(lastBackupAt: entry.createdAt, lastSummary: '已创建私有备份');
+    await _publishSchedule(updated);
+    return entry;
+  });
+
+  @override
+  Future<MangaBackupPlan> inspectAutoBackup(String fileName) =>
+      _run(() => _autoBackup.inspect(fileName, _backup));
+
+  @override
+  Future<void> deleteAutoBackup(String fileName) => _run(() => _autoBackup.delete(fileName));
+
+  @override
+  Future<MangaReadingHeatmap> readingHeatmap({int days = 366, DateTime? now}) =>
+      _run(() => _db.readingHeatmap(now ?? DateTime.now(), days: days));
 
   @override
   Future<List<MangaInstalledPluginSummary>> installedPlugins() => _gateway.installedPlugins();
@@ -722,6 +823,7 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   }
 
   Future<void> _shutdown({required bool clear}) async {
+    cancelMaintenance();
     await _tail;
     try {
       _invalidateSessions();
@@ -741,6 +843,7 @@ final class _LocalWorkspace implements MangaWorkspacePort {
         await Future.wait([
           if (clear) ...[
             if (_clearRemote case final deleteAll?) Future.sync(deleteAll),
+            if (_onMaintenanceChanged case final notify?) Future.sync(() => notify(const MangaMaintenancePreferences())),
             _clearStorage(),
             if (!p.isWithin(_base.path, _cache.path)) _removeDirectory(_cache),
           ] else ...[

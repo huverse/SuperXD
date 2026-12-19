@@ -15,13 +15,14 @@ void _check(bool valid) {
   if (!valid) throw const FormatException('漫画备份超出限额');
 }
 
-Future<Backup> exportMetadata(DatabaseExecutor db, MangaExportOptions options) async {
+Future<Backup> exportMetadata(DatabaseExecutor db, MangaExportOptions options, {void Function()? checkActive}) async {
   final categories = <BackupCategory>[];
   final sources = <BackupSource>[];
   var remaining = _limits.maxMetadataBytes;
   if (options.categories) {
     // 每条分类至少占用顶层标签、名称、顺位、编号与标志五个字段。
     final max = _limits.maxMetadataFields ~/ 5;
+    checkActive?.call();
     final rows = await db.query('category', where: 'id > 0', orderBy: 'sort_order,id', limit: max + 1);
     _check(rows.length <= max);
     for (final row in rows) {
@@ -34,6 +35,7 @@ Future<Backup> exportMetadata(DatabaseExecutor db, MangaExportOptions options) a
     }
   }
 
+  checkActive?.call();
   final rows = await db.rawQuery(
     '''
     SELECT used.source_id, CASE WHEN r.source_id IS NULL AND p.source_id IS NULL THEN s.name ELSE '' END AS name,
@@ -81,10 +83,11 @@ final class _RelatedRows {
   int _offset = 0;
   bool _lastPage = false;
 
-  Future<void> take(int id, void Function(_Row) consume) async {
+  Future<void> take(int id, void Function()? checkActive, void Function(_Row) consume) async {
     while (true) {
       if (_offset == _page.length) {
         if (_lastPage) return;
+        checkActive?.call();
         final last = _page.lastOrNull;
         _page = await db.rawQuery(_sql, [last?['manga_id'] ?? 0, last?[_key] ?? 0, _size]);
         _lastPage = _page.length < _size;
@@ -100,7 +103,11 @@ final class _RelatedRows {
   }
 }
 
-Stream<BackupManga> exportManga(DatabaseExecutor db, MangaExportOptions options) async* {
+Stream<BackupManga> exportManga(
+  DatabaseExecutor db,
+  MangaExportOptions options, {
+  void Function()? checkActive,
+}) async* {
   final exclusions = _RelatedRows(db, options, '', 'excluded_scanlator r', 'scanlator');
   final categories = options.categories
       ? _RelatedRows(
@@ -147,6 +154,7 @@ Stream<BackupManga> exportManga(DatabaseExecutor db, MangaExportOptions options)
   const size = 32;
   var after = 0;
   while (true) {
+    checkActive?.call();
     // 强制按主键推进，避免 SQLite 为每批重复按书架标题索引取数后重排。
     final books = await db.rawQuery(
       '''
@@ -176,21 +184,21 @@ Stream<BackupManga> exportManga(DatabaseExecutor db, MangaExportOptions options)
         _check(fields >= 0 && bytes >= 0);
       }
 
-      await exclusions.take(after, (row) {
+      await exclusions.take(after, checkActive, (row) {
         final name = row['scanlator'] as String;
         count(1, name.length);
         groups.add(name);
       });
-      await categories?.take(after, (row) {
+      await categories?.take(after, checkActive, (row) {
         count(1, 0);
         orders.add(row['sort_order'] as int);
       });
-      await tracks?.take(after, (row) {
+      await tracks?.take(after, checkActive, (row) {
         final track = trackFromRow(row);
         count(3, track.trackingUrl.length + track.title.length);
         tracking.add(track);
       });
-      await chapters?.take(after, (row) {
+      await chapters?.take(after, checkActive, (row) {
         final url = row['remote_url'] as String;
         if (options.chapters) {
           final chapter = chapterFromRow(row);

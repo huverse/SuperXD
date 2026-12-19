@@ -24,7 +24,7 @@ Future<void> clearMangaHistory(
   final agreed = await showCampusConfirm(
     context,
     title: '清空全部阅读历史？',
-    message: '所有漫画的阅读历史和时长都会删除，已读状态不变。',
+    message: '所有漫画的阅读历史、时长和热力图都会清空，已读状态不变。',
     action: '清空',
     destructive: true,
   );

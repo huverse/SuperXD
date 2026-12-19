@@ -5,6 +5,9 @@
 # 漫画工作区 manga
 
 - manga_gateway_workspace.dart 的 openMangaGatewayWorkspace 组合本地工作区、安全存储、连接器和章节下载队列。先读本地源或已发布的离线章节，再按需访问远端。清除数据同时清理凭据和工作区文件。
+- manga_tracker_service.dart 只开放 Bangumi 和 MangaBaka。验证账号后才保存令牌，授权挑战限时单用，仅接受本应用回调。自动追踪先回读，禁止创建收藏或回退进度，结果未知留待核对。见 manga_tracker_service_test.dart。
+- manga_background_runner.dart 先读维护快照，启用且到期才经所有权协调器开库。前台借用工作区，交还时只打断本轮。停机和交接见 manga_background_sync_test.dart。
+- manga_maintenance.dart 在本轮预算内依次处理书架、追踪和私有备份。仅本机允许到期的本地备份。书架以游标轮转，每轮最多更新 20 本、自动入队 20 章，自动下载逐跳检查 mangaAuto，iOS 入队前复核前台状态。
 - manga_extension_service.dart 校验签名目录、版本、撤回、构建号、许可证与包摘要。权限扩大只暂存，确认后生效。损坏包单独隔离。敏感偏好不进脚本。更改授权后撤销在途任务，已发布的离线章仍可读。
 - manga_script_arbiter.dart 每次只持有一个纯计算步骤的漫画优先级租约，交还后由 MangaScriptExecutor 与 manga_remote_http.dart 共用请求队列和主机冷却。扩展逐跳核对清单、频率与联网用途，限额见实现。
 - manga_bundled_plugins.dart 内置默认停用的 JSON 目录参考源，用户填写路径并启用后才能请求。数据格式见 docs/toolbox.md。
@@ -18,7 +21,7 @@
 - manga_download_queue.dart 按章节调度，优先保障阅读。队列上限见 MangaDownloadPreferences.maxTasks，并发见 MangaRemoteHttp 的 globalLimit 与 perSourceLimit。启动时核对任务与文件，暂停保留已核验页，取消清除暂存。重启后由用户继续。
 - 下载配额含已发布、暂存、在途页和打包副本，预留 MangaDownloadPreferences.headroomBytes。读后删除默认关闭，保护书签、已固定章节和在读租约。
 - manga_remote_connectors_test.dart 覆盖连接器协议、地址和凭据边界、联网策略与冷却。manga_download_queue_test.dart 覆盖旧库迁移、并发、断点、配额、原子发布、隐身与断网阅读。
-- manga_gateway_workspace_test.dart 核对授权与书库绑定、换凭据与删除、仅本机策略、清除时在途请求和 OPDS 临时归档回收。
+- manga_gateway_workspace_test.dart 核对授权与书库绑定、换凭据与删除、仅本机策略、清除时在途请求和 OPDS 临时归档回收。维护回归覆盖游标轮转、仅无线网络、iOS 转后台、切换仅本机与取消。
 
 # 教务网关文件职责
 

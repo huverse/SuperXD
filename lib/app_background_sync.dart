@@ -6,6 +6,7 @@ import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
@@ -13,25 +14,31 @@ import 'package:synchronized/synchronized.dart';
 import 'package:workmanager/workmanager.dart';
 
 import 'package:superxd/app_lifecycle.dart';
+import 'package:superxd/app_services.dart' show MangaMaintenanceBinding, openEduSchools, eduAdaptersOf;
 import 'package:superxd/app_session.dart';
-import 'package:superxd/local/developer_settings.dart';
-import 'package:superxd/app_services.dart' show openEduSchools, eduAdaptersOf;
 import 'package:superxd/application/auto_sync.dart';
 import 'package:superxd/application/campus_widgets.dart';
+import 'package:superxd/application/network_preference.dart';
 import 'package:superxd/device/diagnostic_device.dart';
 import 'package:superxd/device/home_widget_publisher.dart';
+import 'package:superxd/device/manga_signed_verifier.dart';
 import 'package:superxd/device/sync_notifications.dart';
 import 'package:superxd/domain/auto_sync.dart';
 import 'package:superxd/domain/background_task.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/account_gateway.dart';
+import 'package:superxd/gateway/manga/manga_background_runner.dart';
+import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/account_store.dart';
 import 'package:superxd/local/credential_store.dart';
+import 'package:superxd/local/developer_settings.dart';
 import 'package:superxd/local/diagnostic_log.dart';
 import 'package:superxd/local/legal_notice_memory.dart';
+import 'package:superxd/local/manga_auto_backup.dart';
 import 'package:superxd/local/network_mode_memory.dart';
 
 // 自动同步的组合根接线（人工决策见 domain/auto_sync.dart）。系统后台任务每次都另起一份 Flutter 引擎跑 autoSyncDispatcher
@@ -77,13 +84,20 @@ class BackgroundTaskScheduler implements BackgroundSyncScheduler {
     });
   }
 
+  Future<void> updateManga(MangaMaintenancePreferences preferences) {
+    final demand = preferences.toBackgroundDemand(now: DateTime.now());
+    return demand == null ? remove(BackgroundConsumerId.mangaMaintenance) : update(demand);
+  }
+
   Future<void> _apply() {
     final now = _elapsed.elapsed;
     final plan = BackgroundSchedulePlan.merge(_demands.values.map((item) => BackgroundDemand(
       consumer: item.demand.consumer, enabled: true, interval: item.demand.interval,
       delay: item.due - now, requiresNetwork: item.demand.requiresNetwork,
     )));
-    return plan == null ? _system.cancel() : _system.schedule(plan.interval, delay: plan.delay);
+    if (plan == null) return _system.cancel();
+    if (_system case final BackgroundPlanScheduler adapter) return adapter.schedulePlan(plan);
+    return _system.schedule(plan.interval, delay: plan.delay);
   }
 }
 
@@ -284,11 +298,58 @@ Future<bool> forwardAutoSync(DateTime deadline, {Duration ackWait = _ackWait, Vo
 Directory backgroundDeviceOnlyDirectory(Directory support) =>
     (campusIsIos || campusIsOhos) ? Directory(path.join(support.path, 'device_only')) : support;
 
+Directory _mangaBase(Directory support) => Directory(path.join(support.path, 'toolbox', 'manga'));
+
+// 只在前台借用百宝箱持有的工作区，避免首屏补跑与手动打开各自开库。
+MangaMaintenanceBinding bindMangaMaintenance(
+  Directory support,
+  NetworkPolicy policy,
+  BackgroundTaskScheduler scheduler,
+  ForegroundSync foreground,
+) => (
+  register: (open) => foreground.registerRunner(MangaBackgroundRunner(
+    baseDirectory: _mangaBase(support), openWorkspace: open, ownsWorkspace: false, network: policy,
+  )),
+  changed: scheduler.updateManga,
+);
+
+// 每个无界面引擎独立实例化消费者，开库前先由 runner 核对轻量排程、策略和剩余预算。
+BackgroundTaskRunner _headlessManga(Directory support, NetworkPolicy policy) {
+  final base = _mangaBase(support);
+  return MangaBackgroundRunner(
+    baseDirectory: base,
+    network: policy,
+    openWorkspace: () async {
+      // 无界面引擎不依赖临时目录插件。拿不到构建号时按零限制扩展，仍可执行本机备份。
+      var build = 0;
+      if (policy.allows(NetworkService.mangaAuto)) {
+        try {
+          final info = await PackageInfo.fromPlatform().timeout(const Duration(seconds: 2));
+          build = int.tryParse(info.buildNumber) ?? 0;
+        } catch (error, stack) {
+          campusLog('[Manga] action=background_build errorType=${error.runtimeType}\n$stack');
+        }
+      }
+      return openMangaGatewayWorkspace(
+        base,
+        network: policy,
+        background: true,
+        appBuild: build,
+        envelopeVerifier: const DeviceMangaSignedVerifier(),
+      );
+    },
+  );
+}
+
+const _headlessRunnerFactories = [_headlessManga];
+
+// 仅本机时普通网络消费者全部跳过。含本机备份的消费者须使用同样受限的策略。
+Iterable<BackgroundTaskRunner> _allowedRunners(Iterable<BackgroundTaskRunner> runners, NetworkPolicy policy) =>
+    runners.where((runner) => policy.allows(NetworkService.mangaAuto) ||
+        runner is MangaBackgroundRunner && !runner.network.allows(NetworkService.mangaAuto));
+
 // 应用不在时自己跑一轮：路径与前台一致（iOS 的库在应用支持目录，iOS/鸿蒙日志与开发者设置在 device_only），没同意协议与政策时不联网；错误照样进本机错误记录。
 // 跑着跑着用户打开了应用（前台登记了端口）就在下一检查点让给前台，不让两份引擎同时动一个账号库、抢同一个教务会话。
-// 每个无界面引擎独立实例化消费者，不能引用前台 isolate 的资源。具体漫画维护任务接入前不注册工厂。
-const _headlessRunnerFactories = <BackgroundTaskRunner Function(Directory support)>[];
-
 Future<void> _runHeadless(DateTime deadline, {bool confirmed = true}) async {
   final support = await getApplicationSupportDirectory();
   if (campusIsIos) await databaseFactory.setDatabasesPath(path.join(support.path, 'databases'));
@@ -303,8 +364,7 @@ Future<void> _runHeadless(DateTime deadline, {bool confirmed = true}) async {
   final claim = HeadlessClaim();
   try {
     // 记住了账号的，会话过期时照常用存着的密码重新登录一次再重放（用户 11-09 允许后台自动重登，隐私政策第二节写明）。
-    final runners = confirmed ? _headlessRunnerFactories.map((create) => create(support)) : const <BackgroundTaskRunner>[];
-    await headlessAutoSync(deadline, support: support, claim: claim, runners: runners, openGateway: () async {
+    await headlessAutoSync(deadline, support: support, claim: claim, includeMaintenance: confirmed, openGateway: () async {
       final store = await AccountStore.open();
       _release = store.release;
       try {
@@ -333,6 +393,7 @@ Future<void> headlessAutoSync(
   HeadlessClaim? claim,
   Iterable<BackgroundTaskRunner> runners = const [],
   bool runEducation = true,
+  bool includeMaintenance = false,
 }) async {
   final legal = await LegalNoticeMemory.open(File(path.join(support.path, 'legal_notice.json')));
   if (legal.agreedRevision == null || _stopped || !deadline.isAfter(DateTime.now())) return;
@@ -362,10 +423,16 @@ Future<void> headlessAutoSync(
         campusLog('[AutoSync] action=education errorType=${error.runtimeType}\n$stack');
       }
     }
-    if (keepGoing() && runners.isNotEmpty) {
-      final network = await FileNetworkModeMemory.open(File(path.join(support.path, 'network_mode.json')));
-      if (networkModeAllows(network.mode, NetworkService.mangaAuto)) {
-        await ownership.runAdditional(runners, deadline, keepGoing);
+    if (keepGoing() && (includeMaintenance || runners.isNotEmpty)) {
+      final policy = NetworkPreference(memory: await FileNetworkModeMemory.open(File(path.join(support.path, 'network_mode.json'))));
+      try {
+        final consumers = [
+          ...runners,
+          if (includeMaintenance) for (final create in _headlessRunnerFactories) create(support, policy),
+        ];
+        await ownership.runAdditional(_allowedRunners(consumers, policy), deadline, keepGoing);
+      } finally {
+        policy.dispose();
       }
     }
   } finally {
@@ -669,7 +736,7 @@ class ForegroundSync {
     IsolateNameServer.registerPortWithName(_port.sendPort, _portName);
   }
 
-  Future<bool> _runForwarded(DateTime until, {int? ohosRunId, ReceivePort? cancellation}) async {
+  Future<bool> _runForwarded(DateTime until, {int? ohosRunId, ReceivePort? cancellation, bool educationDone = false}) async {
     if (_activeCancelRequests != null || !DateTime.now().isBefore(until)) return false;
     final autoSync = _autoSync;
     if (autoSync == null) {
@@ -679,7 +746,7 @@ class ForegroundSync {
     final gateway = autoSync.gateway;
     final generation = gateway is AccountGateway ? gateway.generation : null;
     final resources = _ResourceScope();
-    var inEducation = true;
+    var inEducation = !educationDone;
     var cancelled = false;
     void cancelInFlight() {
       if (cancelled) return;
@@ -701,13 +768,13 @@ class ForegroundSync {
     }
     try {
       try {
-        await resources.track(() => autoSync.runIfDue(keepGoing: keepGoing));
+        if (inEducation) await resources.track(() => autoSync.runIfDue(keepGoing: keepGoing));
       } catch (error, stack) {
         campusLog('[AutoSync] action=forwarded errorType=${error.runtimeType}\n$stack');
       }
       inEducation = false;
-      if (_resourcesConfirmed && _policy.allows(NetworkService.mangaAuto)) {
-        await resources.runAdditional(_runners.values.toList(), until, () => keepGoing() && _policy.allows(NetworkService.mangaAuto));
+      if (_resourcesConfirmed) {
+        await resources.runAdditional(_allowedRunners(_runners.values.toList(), _policy), until, keepGoing);
       }
     } catch (error, stack) {
       if (ohosRunId != null && _activeOhosCancelled) {
@@ -799,7 +866,12 @@ class ForegroundSync {
 // 自动同步的时机：同意协议与政策之后才开始（同意之前不联网）。启动、切换账号或退出时重读设置、排好或撤掉后台任务，
 // 登录着的到期就补跑一轮；回到前台时也看一眼到没到期（iOS 的后台刷新由系统定时机，常常靠这里补上）。这些都是用户打开着应用（foreground）；
 // 启动时只是读回本机会话，之后代次变了才是真的重新登录（relogin，清掉登录过期的暂停）。
-void watchAutoSync(AppSession session, AutoSync autoSync, AppHooks hooks, ForegroundSync foreground) {
+void watchAutoSync(AppSession session, AutoSync autoSync, AppHooks hooks, ForegroundSync foreground, {Directory? mangaSupport}) {
+  Future<void> catchUp() async {
+    if (foreground._runners.isEmpty || !foreground.resourcesConfirmed) return;
+    await foreground._runForwarded(DateTime.now().add(_budget), educationDone: true);
+  }
+
   Future<void> changed({required bool relogin}) async {
     await autoSync.accountChanged(signedIn: session.loggedIn, relogin: relogin);
     if (session.loggedIn) await autoSync.runIfDue(foreground: true);
@@ -808,7 +880,7 @@ void watchAutoSync(AppSession session, AutoSync autoSync, AppHooks hooks, Foregr
   // [人工决策-2026-12-13 17:45:59] 「仅本机」时教务自动同步仍由自己的开关控制。
   // 前台端口已登记，同意前只回「未就绪」。同意后立即允许转交，启动补跑仍等首屏稳定。
   hooks.afterAgreed('AutoSyncAttach', () => foreground.attach(autoSync, policy: hooks.policy), service: NetworkService.eduAuto);
-  hooks.afterAgreed('AutoSync', () {
+  hooks.afterAgreed('AutoSync', () async {
     var generation = session.generation, loggedIn = session.loggedIn;
     session.addListener(() {
       if (session.generation == generation && session.loggedIn == loggedIn) return;
@@ -817,9 +889,26 @@ void watchAutoSync(AppSession session, AutoSync autoSync, AppHooks hooks, Foregr
       unawaited(changed(relogin: true).catchError((Object error, StackTrace stack) => campusLog('[AutoSync] action=watch errorType=${error.runtimeType}\n$stack')));
     });
     hooks.onResume('AutoSyncPort', foreground.register, agreedOnly: false);
-    hooks.onResume('AutoSync', () {
-      if (session.loggedIn) return autoSync.runIfDue(foreground: true);
+    hooks.onResume('AutoSync', () async {
+      try {
+        if (session.loggedIn) await autoSync.runIfDue(foreground: true);
+      } finally {
+        await catchUp();
+      }
     }, service: NetworkService.eduAuto, background: true);
-    return changed(relogin: false);
+    // 先恢复漫画需求，避免未登录时教务撤销系统已有的漫画排程。
+    if (autoSync.scheduler case final BackgroundTaskScheduler scheduler when mangaSupport != null && foreground.resourcesConfirmed) {
+      try {
+        final preferences = await MangaAutoBackupStore(_mangaBase(mangaSupport)).readSchedule();
+        if (preferences.enabled) await scheduler.updateManga(preferences);
+      } catch (error, stack) {
+        campusLog('[Manga] action=restore_schedule errorType=${error.runtimeType}\n$stack');
+      }
+    }
+    try {
+      await changed(relogin: false);
+    } finally {
+      await catchUp();
+    }
   }, service: NetworkService.eduAuto, background: true);
 }

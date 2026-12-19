@@ -2,11 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:path/path.dart' as path;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -35,9 +38,16 @@ MangaRemoteServerConfig _config({
   useRest: useRest,
 );
 
-class _Policy implements NetworkPolicy {
+class _Policy extends ChangeNotifier implements NetworkPolicy {
+  NetworkMode _mode = NetworkMode.local;
+
+  set mode(NetworkMode mode) {
+    _mode = mode;
+    notifyListeners();
+  }
+
   @override
-  bool allows(NetworkService service) => networkModeAllows(NetworkMode.local, service);
+  bool allows(NetworkService service) => networkModeAllows(_mode, service);
 }
 
 void main() {
@@ -116,6 +126,162 @@ void main() {
       .where((entry) => entry is File && !path.basename(entry.path).startsWith('manga.db'))
       .cast<File>()
       .toList();
+
+  group('到期书架更新', () {
+    late _Policy policy;
+    late bool wifi;
+    late bool foreground;
+    late bool newChapter;
+    late List<String> updated;
+    late int imageRequests;
+    Future<void> Function()? onImage;
+
+    Future<http.Response> komga(http.Request request) async {
+      final segments = request.url.pathSegments;
+      if (segments.last == 'books') {
+        final book = segments[3];
+        updated.add(book);
+        await beforeResponse?.call();
+        return http.Response(
+          jsonEncode({
+            'content': [
+              {'id': '${book}a', 'name': 'old', 'number': 1},
+              if (newChapter && book == 'b1') {'id': 'new', 'name': 'new', 'number': 2},
+            ],
+            'last': true,
+          }),
+          200,
+        );
+      }
+      if (segments.last == 'pages') return http.Response('[{"number":1}]', 200);
+      imageRequests++;
+      await onImage?.call();
+      return http.Response.bytes(
+        await File('test/fixtures/manga_native/page.png').readAsBytes(),
+        200,
+        headers: {'content-type': 'image/png'},
+      );
+    }
+
+    Future<void> prepare(int books) async {
+      await workspace.close();
+      policy = _Policy()..mode = NetworkMode.online;
+      wifi = true;
+      foreground = true;
+      onImage = null;
+      newChapter = false;
+      imageRequests = 0;
+      updated = [];
+      workspace = await openMangaGatewayWorkspace(
+        root,
+        network: policy,
+        client: MockClient(komga),
+        vault: vault,
+        wifiConnected: () async => wifi,
+        isForeground: () => foreground,
+      );
+      addTearDown(workspace.close);
+      await workspace.saveRemoteServer(
+        MangaRemoteServerConfig(
+          instanceId: 'books',
+          displayName: '图册',
+          origin: Uri.https(_origin),
+          kind: MangaRemoteKind.komga,
+          authKind: MangaRemoteAuthKind.apiKey,
+          secret: _secret,
+        ),
+      );
+      for (var i = 1; i <= books; i++) {
+        await workspace.syncRemoteManga('books', MangaRemoteMangaItem(id: 'b$i', title: '图册$i'));
+      }
+      await workspace.saveMaintenancePreferences(
+        const MangaMaintenancePreferences(autoUpdate: true, autoDownloadNewChapters: true),
+      );
+      updated.clear();
+    }
+
+    test('Wi-Fi 不可用跳过，按游标轮转 20 本，只有新章入队并在预算内发布', () async {
+      await prepare(21);
+      wifi = false;
+      newChapter = true;
+      expect((await workspace.runMaintenanceNow()).lastUpdateAt, isNull);
+      expect(updated, isEmpty);
+      wifi = true;
+      await workspace
+          .runMaintenanceNow(deadline: DateTime.now().add(const Duration(seconds: 18)))
+          .timeout(const Duration(seconds: 10));
+      expect(updated, [for (var i = 1; i <= 20; i++) 'b$i']);
+      expect(imageRequests, 1);
+      final task = (await workspace.downloads()).single;
+      expect(task.chapterName, 'new');
+      expect(task.status, MangaDownloadStatus.published);
+      updated.clear();
+      await workspace.runMaintenanceNow();
+      expect(updated, ['b21']);
+      expect(imageRequests, 1);
+    });
+
+    test('iOS 前台接到维护后在书架响应前转后台，更新书架但不入队', () async {
+      await prepare(1);
+      final previous = debugCampusOsOverride;
+      debugCampusOsOverride = CampusOs.ios;
+      addTearDown(() => debugCampusOsOverride = previous);
+      beforeResponse = () async {
+        foreground = false;
+      };
+      newChapter = true;
+      await workspace.runMaintenanceNow(deadline: DateTime.now().add(const Duration(seconds: 22)));
+      expect(updated, ['b1']);
+      expect(await workspace.chapters((await workspace.library()).single.id), hasLength(2));
+      expect(await workspace.downloads(), isEmpty);
+      expect(imageRequests, 0);
+    });
+
+    test('切到仅本机时中止自动下载，不影响本地备份，迟到响应不能发布', () async {
+      await prepare(1);
+      await workspace.saveMaintenancePreferences(
+        const MangaMaintenancePreferences(autoUpdate: true, autoDownloadNewChapters: true, autoBackup: true),
+      );
+      final started = Completer<void>();
+      final late = Completer<void>();
+      onImage = () {
+        started.complete();
+        return late.future;
+      };
+      newChapter = true;
+      final pending = workspace.runMaintenanceNow(deadline: DateTime.now().add(const Duration(minutes: 2)));
+      await started.future.timeout(const Duration(seconds: 5));
+      policy.mode = NetworkMode.local;
+      final result = await pending.timeout(const Duration(seconds: 3));
+      expect(result.lastBackupAt, isNotNull);
+      expect((await workspace.downloads()).single.status, MangaDownloadStatus.paused);
+      late.complete();
+      expect(await workspace.offlineChapterIds((await workspace.library()).single.id), isEmpty);
+    });
+
+    test('中途索回打断网络，迟到章节不入库，后续仅本机禁止自动维护联网', () async {
+      await prepare(2);
+      final started = Completer<void>();
+      final late = Completer<void>();
+      beforeResponse = () {
+        started.complete();
+        return late.future;
+      };
+      newChapter = true;
+      final pending = workspace.runMaintenanceNow(deadline: DateTime.now().add(const Duration(minutes: 2)));
+      await started.future.timeout(const Duration(seconds: 5));
+      workspace.cancelMaintenance();
+      expect((await pending.timeout(const Duration(seconds: 2))).lastUpdateAt, isNull);
+      late.complete();
+      policy.mode = NetworkMode.local;
+      await workspace.runMaintenanceNow();
+      expect(updated, ['b1']);
+      expect(await workspace.downloads(), isEmpty);
+      for (final book in await workspace.library()) {
+        expect(await workspace.chapters(book.id), hasLength(1));
+      }
+    });
+  });
 
   test('测试连接不留授权，任一存储单独存在都不能授权访问', () async {
     await workspace.testRemoteServer(_config());

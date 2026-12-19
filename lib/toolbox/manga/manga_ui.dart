@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
+import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
@@ -24,6 +25,20 @@ String mangaRemoteError(Object? error, String fallback) {
   final retryAt = error.retryAt;
   if (retryAt != null) return mangaRetryMessage(retryAt);
   return mangaSourceError(error.code, fallback);
+}
+
+// 追踪服务的授权错误需保留当前步骤的提示，不能套用图源配置文案或回显回调地址。
+String mangaTrackerError(Object? error, String fallback) {
+  if (error is! MangaRemoteException) return fallback;
+  if (error.retryAt case final until?) {
+    return '追踪服务限流，请在${formatCampusRelative(until.toUtc().toIso8601String())}后重试';
+  }
+  return switch (error.code) {
+    MangaErrorCode.corrupt => '追踪数据异常，请检查账号或记录',
+    MangaErrorCode.timeout || MangaErrorCode.cancelled || MangaErrorCode.conflict => mangaSourceError(error.code, fallback),
+    MangaErrorCode.writeUnknown => '推送结果待核对，请先拉取',
+    _ => fallback,
+  };
 }
 
 String mangaSourceError(MangaErrorCode code, String fallback) => switch (code) {
@@ -204,7 +219,7 @@ Widget mangaRatingField(BuildContext context, ContentRating rating, ValueChanged
   ),
 );
 
-/// 扩展、搜源、迁源与日历共用的本机数据入口。联网由页面中的显式操作发起。
+/// 管理与书目工具共用的本机数据入口。联网由页面中的显式操作发起。
 class MangaToolPage<T extends Object> extends StatelessWidget {
   const MangaToolPage({
     super.key,

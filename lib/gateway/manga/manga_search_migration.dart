@@ -308,8 +308,11 @@ mixin _SearchMigration on _ExtensionService {
   Future<MangaLibraryUpdateResult> _update(
     bool due,
     void Function(MangaLibraryUpdateProgress)? progress,
-    Future<void>? cancel,
-  ) async {
+    Future<void>? cancel, {
+    bool Function()? proceed,
+    void Function(int)? onCursor,
+    Future<void> Function(int)? onUpdated,
+  }) async {
     if (_updating) throw _changed;
     if (!_http.network.allows(due ? NetworkService.mangaAuto : NetworkService.mangaBrowse) ||
         !_http.network.allows(NetworkService.mangaRemote)) {
@@ -322,16 +325,26 @@ mixin _SearchMigration on _ExtensionService {
       final prefs = await updatePreferences();
       final sources = (await allSources()).map((s) => s.instanceId).toSet();
       final now = DateTime.now().toUtc().millisecondsSinceEpoch;
-      var total = 0, updated = 0, failed = 0, skipped = 0, cursor = 0;
+      var total = 0, updated = 0, failed = 0, skipped = 0;
+      final bounded = proceed != null;
+      bool running() => !_closed && !stop.isCompleted && (proceed?.call() ?? true);
+      var cursor = bounded ? await _gate(_db.maintenanceCursor) : 0;
       void report() => progress?.call(MangaLibraryUpdateProgress(completed: updated + failed + skipped, total: total));
-      while (!_closed && !stop.isCompleted) {
-        final books = await _gate(() => _db.updateCandidates(afterId: cursor));
-        if (books.isEmpty) break;
+      while (running()) {
+        final limit = bounded ? 20 : 100;
+        final books = await _gate(() => _db.updateCandidates(afterId: cursor, limit: limit));
+        if (books.isEmpty) {
+          if (bounded && cursor > 0) {
+            cursor = 0;
+            continue;
+          }
+          break;
+        }
         cursor = books.last.id;
         total += books.length;
         report();
-        await _parallel(books.length, 3, (index) async {
-          if (_closed || stop.isCompleted) return;
+        await _parallel(books.length, bounded ? 1 : 3, (index) async {
+          if (!running()) return;
           final book = books[index];
           if (!sources.contains(book.instanceId) ||
               book.strategy == UpdateStrategy.onlyFetchOnce ||
@@ -344,7 +357,7 @@ mixin _SearchMigration on _ExtensionService {
           } else {
             try {
               final remote = await _gate(() => _db.remoteManga(book.id));
-              if (_closed || stop.isCompleted) return;
+              if (!running()) return;
               if (remote.instanceId != book.instanceId) throw _changed;
               await _sync(
                 book.instanceId,
@@ -352,16 +365,20 @@ mixin _SearchMigration on _ExtensionService {
                 false,
                 due ? MangaPurpose.maintenance : MangaPurpose.browse,
                 cancel: stop.future,
+                keepGoing: running,
               );
               updated++;
+              if (running()) await onUpdated?.call(book.id);
             } catch (error, stack) {
               if (_closed || stop.isCompleted) return;
               campusLog('[Manga] action=update_book errorType=${error.runtimeType}\n$stack');
               failed++;
             }
           }
+          onCursor?.call(book.id == cursor && books.length < limit ? 0 : book.id);
           report();
         });
+        if (bounded) break;
       }
       return MangaLibraryUpdateResult(
         updated: updated,

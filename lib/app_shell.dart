@@ -9,6 +9,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'package:superxd/app_diagnostics.dart';
 import 'package:superxd/app_services.dart';
@@ -65,6 +66,7 @@ import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/status_bar_scroll.dart';
 import 'package:superxd/theme/wallpaper_tone.dart';
+import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
@@ -122,7 +124,7 @@ class SuperXdApp extends StatefulWidget {
 
 class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   late final _playground = widget.services.playground ?? PlaygroundStore.inSupportDirectory();
-  late final _toolbox = widget.services.toolbox ?? ToolboxRuntime(
+  late final ToolboxRuntime _toolbox = widget.services.toolbox ?? ToolboxRuntime(
     shareVideo: switch (widget.services.social) {
       final social? => (context, video) => showShareSheet(context, social: social, card: video),
       null => null,
@@ -151,6 +153,12 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
       network: widget.services.network,
       appBuild: int.tryParse((await PackageInfo.fromPlatform()).buildNumber) ?? 0,
       envelopeVerifier: const DeviceMangaSignedVerifier(),
+      isForeground: () => WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed,
+      onMaintenanceChanged: (preferences) async {
+        await widget.services.mangaMaintenance?.changed(preferences);
+        if (mounted) _toolbox.peekService<MangaService>(MangaService.serviceId)?.refresh();
+      },
+      launchExternal: (uri) => launchUrl(uri, mode: LaunchMode.externalApplication),
     ),
     displayOrientation: DeviceDisplayOrientation(setOhosCinemaLandscape: setOhosCinemaLandscape),
     relayUrl: relayBaseUrl.isEmpty ? null : Uri.tryParse(relayBaseUrl),
@@ -204,6 +212,12 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     nativeSurfaceWake.addListener(_onSurfaceWake);
+    widget.services.mangaMaintenance?.register(() async {
+      if (!mounted) throw StateError('应用外壳已关闭');
+      await _toolbox.initialize();
+      if (!mounted) throw StateError('应用外壳已关闭');
+      return (await _toolbox.service<MangaService>(MangaService.serviceId)).workspace;
+    });
     _surfacePrimer.addStatusListener((status) {
       if (!status.isAnimating && _primingSurface.value) _primingSurface.value = false;
     });

@@ -12,6 +12,10 @@
 - manga_workspace.dart 用 openLocalMangaWorkspace 组合本地源、阅读页、数据库与备份服务，通过注入的端口接入远端和离线章节。工作区位于应用支持目录的 toolbox/manga，鸿蒙物理库位于系统数据库目录的同名子目录。两处都随工具清除，不进系统备份或换机迁移。
 - manga_plugin_package.dart 用 parseMangaPluginPackage 校验扩展 ZIP 的条目、压缩方式、大小、CRC 与 UTF-8，只接受清单、脚本和许可，原包摘要供签名目录复核。
 - manga_plugin_store.dart 管 plugins 下的扩展和目录原文，临时写入后改名。扩展与目录上限见 mangaPluginInstallLimit、mangaRepositoryLimit。每扩展只留当前版、上版和待审版，各仓库仅留最近目录。
+- manga_tracker_vault.dart 只在 superxd_manga_tracker 按服务保存一份核验过的令牌和账号元数据，损坏时报错并保留原件。清除漫画工具时连同另外两类凭据清理。
+- manga_auto_backup.dart 独立读写 maintenance_schedule.json。autobackup 私有备份复读校验后改名，原子提交 index.json 后才清理旧清单中超出 backupKeepCount 的项。
+- manga_m5_database.dart 管 manga_maintenance_pref 单行偏好与更新游标，manga_track_intent 按书和服务合并待同步进度，回读失败时移至队尾，解绑或更换作品时清除。以上数据和授权均不随标准包交换。
+- manga_reading_daily 按校园日界保留最近 366 个阅读日，随清空历史清除。旧历史按章将时长与页码计入末次阅读日。日增量和完成时的追踪意向与进度同事务，隐身不写入。
 - manga_source_vault.dart 用 superxd_manga_source 按实例保存一份敏感偏好，读取失败保留原件。撤销安装清理对应实例，工具清除时连同扩展目录与远端凭据一起清理。
 - manga_extension_database.dart 管漫画库升级与检索回填。manga_search_overflow 只为升级时索引超长的旧字段保存按内容去重的固定副本，随工具清除。常规更新只写单行。
 - manga_plugin_repo 和 manga_plugin_source 记录目录版本、安装摘要及启用和撤回状态。manga_plugin_pref 只存每源一份非敏感偏好，manga_update_pref 存一份更新偏好，均不参与标准备份。
@@ -44,7 +48,7 @@
 - 同包内同章的历史时长先合计，再与本机取较大值，缺章跳过。
 - 预检按书核对同一追踪器的远端作品编号冲突，暂存身份数上限见 _trackerLimit，语言标签长度限制见 _language。
 - 仓库和偏好隔离到 backup_review_item，按摘要去重，可单独清除。只存标识摘要、类型、展示标签与敏感标记，不存偏好值或签名键。
-- manga_backup_export.dart 按主键分批读取，逐本汇集章节、历史、分类与追踪，不导出待审项、远端连接配置、下载任务与离线文件。由备份服务经 encodeStream 写入缓存并用 inspect 复检。
+- manga_backup_export.dart 按主键分批读取，每批查询前检查取消，逐本汇集章节、历史、分类与追踪，不导出待审项、远端连接配置、下载任务与离线文件。由备份服务经 encodeStream 写入缓存并用 inspect 复检。
 
 - edu_plugin_store.dart：设备级本机插件文件（位于应用支持目录 edu_plugins 下，整目录排除出系统备份与换机迁移），最多 eduPluginInstallLimit 个，每插件只留当前一份，安装原子替换、删除即删；坏文件逐项丢弃，包大小与读取上限受限。
 
@@ -150,9 +154,10 @@
 - manga_reader_codec_test.dart 运行时生成长图，验证原生瓦片解码、图片 EPUB、取消和重复开关时的资源回收。
 - manga_reader_persistence_test.dart 验证旧库升级、备份中的 viewer_flags、锚点与时长、隐身零写入及从原页设封面。
 - manga_tachibk_codec_test.dart 验证流式互操作、历史字段与默认值、损坏和超限输入。有 protoc 时交叉核对线格式。
+- manga_heatmap_test.dart 验证迁移回填、日界、连续阅读与强度、进度和追踪意向的原子性及隐身零写入。
 - manga_database_test.dart 验证默认分类保护、摘要重算、汉化组过滤、偏好、历史、旧库检索回填与迁源撤销。
 - manga_local_source_test.dart 用真实归档与图片夹具验证导入、元数据、封面、安全边界和重扫保留进度。
-- manga_backup_restore_test.dart 验证合并与重放、审查隔离、影子库替换与失败回滚、导出往返与扩展授权隔离。
+- manga_backup_restore_test.dart 验证合并与重放、审查隔离、影子库替换与失败回滚、导出往返、扩展授权隔离与私有备份校验轮换。
 
 - edu_schools_test.dart：学校配置文件的读写、版本、字段校验、数量与文件大小上限；edu_school_account_test.dart：账号跨学校隔离、删除占用和后台重新加载。
 

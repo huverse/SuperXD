@@ -12,17 +12,20 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
+import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/local/manga_library_query.dart';
 import 'package:superxd/local/manga_plugin_store.dart';
 import 'package:superxd/local/manga_rows.dart';
 
 part 'package:superxd/local/manga_extension_database.dart';
+part 'package:superxd/local/manga_m5_database.dart';
 part 'package:superxd/local/manga_remote_database.dart';
 
 const _defaultCategoryName = '默认';
@@ -142,6 +145,7 @@ const _schema = [
   ..._readerSchema,
   ..._remoteSchema,
   ..._extensionSchema,
+  ..._m5Schema,
 ];
 
 // 每台设备一组全局设置，每书一组覆盖项，每章只保留最后一个原图锚点。
@@ -218,7 +222,7 @@ final class MangaDatabase {
     _database ??= await databaseFactory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 4,
+        version: 5,
         rollbackActiveTransactionOnOpen: true,
         onConfigure: (database) async {
           await database.execute('PRAGMA foreign_keys = ON');
@@ -242,6 +246,10 @@ final class MangaDatabase {
           if (from < 4) {
             await _install(database, _extensionSchema);
             await _upgradeMangaIndexes(database);
+          }
+          if (from < 5) {
+            await _install(database, _m5Schema);
+            await _backfillDaily(database);
           }
         },
       ),
@@ -595,7 +603,7 @@ final class MangaDatabase {
     return raw.transaction((tx) async {
       final rows = await tx.rawQuery(
         '''
-        SELECT chapter.manga_id,chapter.is_read, $_visible AS visible,
+        SELECT chapter.manga_id,chapter.is_read,chapter.last_page_read,chapter.chapter_number, $_visible AS visible,
                a.sequence,h.read_at,h.read_duration,s.recent_read_at,s.recent_chapter_id
         FROM chapter LEFT JOIN chapter_anchor a ON a.chapter_id=chapter.id
         LEFT JOIN history h ON h.chapter_id=chapter.id
@@ -637,6 +645,8 @@ final class MangaDatabase {
         'read_at': readAt,
         'read_duration': duration,
       }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+      _recordDailyProgress(batch, commit, old);
 
       // 进度高频提交只会增加已读数或推进时间，按 _summarySql 的可见性和同刻顺序
       // 直接重算受影响字段，避免为每次定位重新遍历一本书的全部章节。
@@ -996,6 +1006,7 @@ final class MangaDatabase {
 
   Future<void> clearHistory() => raw.transaction((tx) async {
     await tx.delete('history');
+    await tx.delete('manga_reading_daily');
     await tx.execute('''
       UPDATE manga_library_summary SET last_read=0, recent_chapter_id=NULL, recent_read_at=0
       WHERE recent_read_at>0''');

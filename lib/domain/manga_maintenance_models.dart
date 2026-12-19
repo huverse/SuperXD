@@ -1,0 +1,208 @@
+import 'package:superxd/domain/background_task.dart';
+
+final class MangaMaintenancePreferences {
+  const MangaMaintenancePreferences({
+    this.autoUpdate = false,
+    this._updateIntervalHours = 12,
+    this.autoDownloadNewChapters = false,
+    this.autoBackup = false,
+    this._backupIntervalHours = 24,
+    this._backupKeepCount = 4,
+    this.autoTrack = false,
+    this.wifiOnly = true,
+    this.lastUpdateAt,
+    this.lastBackupAt,
+    this.lastTrackAt,
+    this.lastSummary = '',
+  });
+
+  // 与鸿蒙周期延迟任务的两小时下限对齐。
+  static const trackInterval = Duration(hours: 2);
+  static const updateIntervals = [6, 12, 24, 48];
+  static const backupIntervals = [12, 24, 72];
+
+  final bool autoUpdate;
+  final int _updateIntervalHours;
+  final bool autoDownloadNewChapters;
+  final bool autoBackup;
+  final int _backupIntervalHours;
+  final int _backupKeepCount;
+  final bool autoTrack;
+  final bool wifiOnly;
+  final DateTime? lastUpdateAt;
+  final DateTime? lastBackupAt;
+  final DateTime? lastTrackAt;
+  final String lastSummary;
+
+  int get updateIntervalHours => updateIntervals.contains(_updateIntervalHours) ? _updateIntervalHours : 12;
+  int get backupIntervalHours => backupIntervals.contains(_backupIntervalHours) ? _backupIntervalHours : 24;
+  int get backupKeepCount => _backupKeepCount.clamp(1, 10);
+
+  // 下载只处理本轮更新发现的新章，不能单独唤醒系统。
+  bool get enabled => autoUpdate || autoTrack || autoBackup;
+  Duration get _updateInterval => Duration(hours: updateIntervalHours);
+  Duration get _backupInterval => Duration(hours: backupIntervalHours);
+
+  static Duration _delay(DateTime now, DateTime? last, Duration interval) {
+    if (last == null || last.isAfter(now)) return Duration.zero;
+    final remaining = interval - now.difference(last);
+    return remaining.isNegative ? Duration.zero : remaining;
+  }
+
+  bool updateDue(DateTime now) => autoUpdate && _delay(now, lastUpdateAt, _updateInterval) == Duration.zero;
+  bool backupDue(DateTime now) => autoBackup && _delay(now, lastBackupAt, _backupInterval) == Duration.zero;
+  bool trackDue(DateTime now) => autoTrack && _delay(now, lastTrackAt, trackInterval) == Duration.zero;
+
+  BackgroundDemand? toBackgroundDemand({required DateTime now}) {
+    BackgroundDemand demand(DateTime? last, Duration interval, {bool network = true}) => BackgroundDemand(
+      consumer: BackgroundConsumerId.mangaMaintenance,
+      enabled: true,
+      interval: interval,
+      delay: _delay(now, last, interval),
+      requiresNetwork: network,
+    );
+
+    final plan = BackgroundSchedulePlan.merge([
+      if (autoUpdate) demand(lastUpdateAt, _updateInterval),
+      if (autoTrack) demand(lastTrackAt, trackInterval),
+      if (autoBackup) demand(lastBackupAt, _backupInterval, network: false),
+    ]);
+    return plan == null
+        ? null
+        : BackgroundDemand(
+            consumer: BackgroundConsumerId.mangaMaintenance,
+            enabled: true,
+            interval: plan.interval,
+            delay: plan.delay,
+            requiresNetwork: plan.requiresNetwork,
+          );
+  }
+
+  MangaMaintenancePreferences copyWith({
+    bool? autoUpdate,
+    int? updateIntervalHours,
+    bool? autoDownloadNewChapters,
+    bool? autoBackup,
+    int? backupIntervalHours,
+    int? backupKeepCount,
+    bool? autoTrack,
+    bool? wifiOnly,
+    DateTime? lastUpdateAt,
+    DateTime? lastBackupAt,
+    DateTime? lastTrackAt,
+    String? lastSummary,
+  }) => MangaMaintenancePreferences(
+    autoUpdate: autoUpdate ?? this.autoUpdate,
+    updateIntervalHours: updateIntervalHours ?? this.updateIntervalHours,
+    autoDownloadNewChapters: autoDownloadNewChapters ?? this.autoDownloadNewChapters,
+    autoBackup: autoBackup ?? this.autoBackup,
+    backupIntervalHours: backupIntervalHours ?? this.backupIntervalHours,
+    backupKeepCount: backupKeepCount ?? this.backupKeepCount,
+    autoTrack: autoTrack ?? this.autoTrack,
+    wifiOnly: wifiOnly ?? this.wifiOnly,
+    lastUpdateAt: lastUpdateAt ?? this.lastUpdateAt,
+    lastBackupAt: lastBackupAt ?? this.lastBackupAt,
+    lastTrackAt: lastTrackAt ?? this.lastTrackAt,
+    lastSummary: lastSummary ?? this.lastSummary,
+  );
+
+  Map<String, Object> toJson({bool includeSummary = true}) => {
+    'autoUpdate': autoUpdate,
+    'updateIntervalHours': updateIntervalHours,
+    'autoDownloadNewChapters': autoDownloadNewChapters,
+    'autoBackup': autoBackup,
+    'backupIntervalHours': backupIntervalHours,
+    'backupKeepCount': backupKeepCount,
+    'autoTrack': autoTrack,
+    'wifiOnly': wifiOnly,
+    if (lastUpdateAt != null) 'lastUpdateAt': lastUpdateAt!.toUtc().toIso8601String(),
+    if (lastBackupAt != null) 'lastBackupAt': lastBackupAt!.toUtc().toIso8601String(),
+    if (lastTrackAt != null) 'lastTrackAt': lastTrackAt!.toUtc().toIso8601String(),
+    if (includeSummary) 'lastSummary': lastSummary,
+  };
+
+  factory MangaMaintenancePreferences.fromJson(Map<String, Object?> json) {
+    DateTime? timestamp(Object? raw) {
+      if (raw == null) return null;
+      if (raw is String) {
+        final instant = DateTime.tryParse(raw);
+        if (instant != null && instant.isUtc) return instant;
+      }
+      throw const FormatException('漫画维护时刻无效');
+    }
+
+    return MangaMaintenancePreferences(
+      autoUpdate: json['autoUpdate'] as bool? ?? false,
+      updateIntervalHours: json['updateIntervalHours'] as int? ?? 12,
+      autoDownloadNewChapters: json['autoDownloadNewChapters'] as bool? ?? false,
+      autoBackup: json['autoBackup'] as bool? ?? false,
+      backupIntervalHours: json['backupIntervalHours'] as int? ?? 24,
+      backupKeepCount: json['backupKeepCount'] as int? ?? 4,
+      autoTrack: json['autoTrack'] as bool? ?? false,
+      wifiOnly: json['wifiOnly'] as bool? ?? true,
+      lastUpdateAt: timestamp(json['lastUpdateAt']),
+      lastBackupAt: timestamp(json['lastBackupAt']),
+      lastTrackAt: timestamp(json['lastTrackAt']),
+      lastSummary: json['lastSummary'] as String? ?? '',
+    );
+  }
+}
+
+final class MangaAutoBackupEntry {
+  const MangaAutoBackupEntry({
+    required this.fileName,
+    required this.sha256,
+    required this.createdAt,
+    required this.bytes,
+    required this.mangaCount,
+    required this.chapterCount,
+  });
+
+  final String fileName;
+  final String sha256;
+  final DateTime createdAt;
+  final int bytes;
+  final int mangaCount;
+  final int chapterCount;
+}
+
+final class MangaDailyReading {
+  const MangaDailyReading({
+    required this.day,
+    this.durationMs = 0,
+    this.pagesRead = 0,
+    this.chaptersCompleted = 0,
+    this.sessions = 0,
+    this.level = 0,
+  });
+
+  final String day;
+  final int durationMs;
+  final int pagesRead;
+  final int chaptersCompleted;
+  final int sessions;
+  final int level;
+}
+
+final class MangaReadingHeatmap {
+  const MangaReadingHeatmap({
+    required this.days,
+    required this.totalDurationMs,
+    required this.totalPagesRead,
+    required this.totalChaptersCompleted,
+    required this.activeDays,
+    required this.currentStreak,
+    required this.longestStreak,
+    required this.generatedDay,
+  });
+
+  /// 按校园日历递增，首尾之间的无阅读日期也有一格。
+  final List<MangaDailyReading> days;
+  final int totalDurationMs;
+  final int totalPagesRead;
+  final int totalChaptersCompleted;
+  final int activeDays;
+  final int currentStreak;
+  final int longestStreak;
+  final String generatedDay;
+}

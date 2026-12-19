@@ -1,12 +1,15 @@
 # manga 漫画
 
 - 百宝箱独立入口 /toolbox/manga，无需教务登录。toolbox.manga 默认关闭，首页和路由共用门禁。登记见上层 toolbox_catalog.dart，存储与备份规则见 lib/local/CLAUDE.md。
-- 通过 ToolboxRuntime 注入的工厂访问 MangaWorkspacePort。自托管访问、签名扩展和下载见 lib/gateway/CLAUDE.md。备份里的图源和追踪记录只供迁移，恢复不会自动联网或加载插件。
+- 通过 ToolboxRuntime 注入的工厂访问 MangaWorkspacePort。自托管访问、签名扩展和下载见 lib/gateway/CLAUDE.md。恢复备份不会授予图源或追踪访问权，不自动联网或加载插件。
 
 # 文件职责
 
-- manga_service.dart 管工作区打开、统一图源同步、下载通知、关闭与清除数据。导出经 publishExternal 发布 .tachibk 或单页图片，发布结束清理缓存副本，清除数据不动已导出的文件。
+- manga_service.dart 管工作区打开、统一图源同步、下载通知、关闭与清除数据。系统备份与私有备份共用确认和副本回收。导出经 publishExternal 发布 .tachibk 或单页图片，发布结束清理缓存副本，清除数据不动已导出的文件。
 - manga_page.dart 保留书架、历史与管理三段。图源、下载、搜源与更新也可从管理页进入。
+- manga_trackers_page.dart 管追踪授权、逐书绑定、拉取、编辑推送及本机解绑。授权页入场前关闭恢复快照，退场后解除。支持范围见 manga_tracker_models.dart。
+- manga_stats_page.dart 绘制按校园日历分组的阅读热力图，点选或读屏可查看单日详情。日统计见 lib/local/CLAUDE.md。
+- manga_maintenance_page.dart 管维护开关、间隔、保留份数、立即运行与停止、私有备份预检和删除。恢复确认复用 manga_backup_page.dart。
 - manga_extensions_page.dart 管签名仓库、启停扩展、升级权限差异、回退和图源偏好。编辑偏好前停用恢复快照，弹层退场后恢复。
 - manga_global_search_page.dart 按所选图源分组展示搜索结果，单源可重试，变更范围或离页取消查询。进入详情和阅读器时不改收藏。
 - manga_migration_page.dart 供详情页按书名查找目标、核对章号和置信度，用户确认后才迁移，结果页可撤销。
@@ -20,7 +23,7 @@
 - manga_paged_list.dart 供书架与历史共用，按滚动进度加载，合并连续搜索，详情更新后刷新已加载条目并保留滚动位置。单组驻留上限见 _window。
 - manga_category_picker.dart 供详情与书架共用，支持三态分类分配。
 - manga_detail_page.dart 管书目、分类、笔记、汉化组和阅读标记。提供阅读与章节信息预览、远端刷新、单章与未读章节下载和删除离线。
-- manga_history_view.dart 取每本书最近一章按日期分组。支持续读、搜索、单章或按书重置与全部清空，只有清空才删除阅读时长。
+- manga_history_view.dart 取每本书最近一章按日期分组。支持续读、搜索、单章或按书重置与全部清空，只有清空才删除阅读时长与热力图。
 - manga_categories_page.dart 管用户分类的新建、重命名、排序和删除，保留系统默认分类。
 - manga_backup_page.dart 管本地扫描、归档与图片导入、备份预检、确认恢复、结果摘要和导出范围。待审项只读，可清除，不能应用或授权。
 - 取图用完调用 discard，选文件用完清理移动端临时副本。鸿蒙只经 discardOhosSelectorCopy 删除选择器缓存副本。
@@ -39,6 +42,7 @@
 # 测试
 
 - manga_ui_test.dart 覆盖入口和路由门禁、书架、详情、历史、分类、备份与清除数据。
+- manga_m5_ui_test.dart 覆盖追踪授权与快照保护、绑定和推送确认、迁移记录、热力图点选、维护开关与私有备份恢复和删除。
 - manga_m4_ui_test.dart 覆盖首页与详情导航、扩展授权与偏好、分组搜索和重试、低置信确认和撤销、更新进度和日历。
 - manga_remote_ui_test.dart 覆盖实例同意与入架、刷新章节、离线下载与删除、队列和配额交互、清除数据。
 - manga_reader_controller_test.dart 检查章节预取、进度和隐身切换、请求取消、失败重试与退出清理。

@@ -24,7 +24,7 @@ function prefs() {
 }
 test('重复打开应用不推迟相同排程，更新失败向 Dart 返回错误',async()=>{
   let current, starts=0, stops=0;
-  const workScheduler={NetworkType:{NETWORK_TYPE_ANY:0},async obtainAllWorks(){return current?[current]:[];},
+  const workScheduler={NetworkType:{NETWORK_TYPE_ANY:0},StorageRequest:{STORAGE_LEVEL_OKAY:1},async obtainAllWorks(){return current?[current]:[];},
     stopWork(){stops++; current=null;},startWork(work){starts++;current=work;}};
   const Sync=load('plugins/SuperXdBackgroundSyncPlugin','SuperXdBackgroundSyncPlugin',{workScheduler});
   const plugin=new Sync();
@@ -32,6 +32,16 @@ test('重复打开应用不推迟相同排程，更新失败向 Dart 返回错�
   await invoke(plugin,'schedule',{intervalMinutes:120});
   assert.equal(starts,1);
   assert.equal(stops,0);
+  assert.equal(current.networkType,0);
+  await invoke(plugin,'schedule',{intervalMinutes:120,requiresNetwork:false});
+  await invoke(plugin,'schedule',{intervalMinutes:120,requiresNetwork:false});
+  assert.equal(starts,2);
+  assert.equal(stops,1);
+  assert.equal(current.networkType,undefined);
+  assert.equal(current.storageRequest,1);
+  await invoke(plugin,'schedule',{intervalMinutes:120});
+  assert.equal(current.networkType,0);
+  assert.equal(current.storageRequest,undefined);
   workScheduler.startWork=()=>{throw new Error('offline')};
   await assert.rejects(invoke(plugin,'schedule',{intervalMinutes:60}),/SCHEDULE/);
 });

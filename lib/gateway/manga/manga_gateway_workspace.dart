@@ -5,19 +5,25 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show Listenable;
 import 'package:http/http.dart' as http;
 import 'package:synchronized/synchronized.dart';
 import 'package:uuid/uuid.dart';
 
+import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/campus_crypto.dart';
 import 'package:superxd/domain/campus_http.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_chapter_recognition.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
+import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
@@ -25,6 +31,7 @@ import 'package:superxd/gateway/manga/manga_download_queue.dart';
 import 'package:superxd/gateway/manga/manga_remote_connectors.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
 import 'package:superxd/gateway/manga/manga_script_arbiter.dart';
+import 'package:superxd/local/manga_auto_backup.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_local_source.dart';
@@ -34,10 +41,13 @@ import 'package:superxd/local/manga_plugin_package.dart';
 import 'package:superxd/local/manga_plugin_store.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/local/manga_source_vault.dart';
+import 'package:superxd/local/manga_tracker_vault.dart';
 import 'package:superxd/local/manga_workspace.dart';
 
 part 'package:superxd/gateway/manga/manga_extension_service.dart';
+part 'package:superxd/gateway/manga/manga_maintenance.dart';
 part 'package:superxd/gateway/manga/manga_search_migration.dart';
+part 'package:superxd/gateway/manga/manga_tracker_service.dart';
 
 /// 本地工作区管理数据库、影子恢复和文件生命周期。打开时只对账，不读取密钥或联系图源。
 Future<MangaWorkspacePort> openMangaGatewayWorkspace(
@@ -46,6 +56,13 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
   required NetworkPolicy? network,
   MangaRemoteVaultPort? vault,
   MangaSourceVault? sourceVault,
+  MangaTrackerVault? trackerVault,
+  DateTime Function()? now,
+  Future<bool> Function(Uri)? launchExternal,
+  Future<bool> Function()? wifiConnected,
+  Future<void> Function(MangaMaintenancePreferences)? onMaintenanceChanged,
+  bool background = false,
+  bool Function()? isForeground,
   MangaSignedEnvelopeVerifier? envelopeVerifier,
   int appBuild = 1,
   http.Client? client,
@@ -53,12 +70,15 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
   final credentials = vault ?? SecureMangaRemoteVault();
   final preferences =
       sourceVault ?? (credentials is MemoryMangaRemoteVault ? MemoryMangaSourceVault() : SecureMangaSourceVault());
+  final trackers =
+      trackerVault ?? (credentials is MemoryMangaRemoteVault ? MemoryMangaTrackerVault() : SecureMangaTrackerVault());
   final policy = network ?? const OnlineNetworkPolicy();
   return openLocalMangaWorkspace(
     baseDirectory,
     cacheDirectory: cacheDirectory,
+    onMaintenanceChanged: onMaintenanceChanged,
     clearRemote: () async {
-      await Future.wait([credentials.deleteAll(), preferences.deleteAll()]);
+      await Future.wait([credentials.deleteAll(), preferences.deleteAll(), trackers.deleteAll()]);
     },
     openRemote: (db, base, cache, gate, isReading) async {
       final gateway = _RemoteWorkspace(
@@ -74,9 +94,22 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
         envelopeVerifier,
         appBuild,
         client,
+        trackers,
+        client == null ? CampusHttp.publicOnly('manga_tracker') : CampusHttp('manga_tracker', client: client),
+        now ?? DateTime.now,
+        launchExternal,
+        MangaAutoBackupStore(base),
+        onMaintenanceChanged,
+        wifiConnected ?? _wifiConnected,
+        background,
+        isForeground,
       );
       try {
-        await gateway._queue.start();
+        // 无界面维护只在确需下载新章节时对账离线文件。
+        if (!background) {
+          await gateway._queue.start();
+          if (policy case final Listenable changes) changes.addListener(gateway._networkChanged);
+        }
         return gateway;
       } catch (_) {
         await gateway.close();
@@ -150,7 +183,9 @@ final class _Binding {
   }
 }
 
-final class _RemoteWorkspace extends _ExtensionService with _SearchMigration implements MangaWorkspaceRemote {
+final class _RemoteWorkspace extends _ExtensionService
+    with _SearchMigration, _TrackerService, _Maintenance
+    implements MangaWorkspaceRemote {
   _RemoteWorkspace(
     super.db,
     super.gate,
@@ -164,7 +199,35 @@ final class _RemoteWorkspace extends _ExtensionService with _SearchMigration imp
     super.verifier,
     super.appBuild,
     super.client,
+    this._trackerVault,
+    this._trackerHttp,
+    this._clock,
+    this._launchExternal,
+    this._backups,
+    this._onMaintenanceChanged,
+    this._wifi,
+    this._background,
+    this._isForeground,
   );
+
+  @override
+  final MangaTrackerVault _trackerVault;
+  @override
+  final CampusHttp _trackerHttp;
+  @override
+  final DateTime Function() _clock;
+  @override
+  final Future<bool> Function(Uri)? _launchExternal;
+  @override
+  final MangaAutoBackupStore _backups;
+  @override
+  final Future<void> Function(MangaMaintenancePreferences)? _onMaintenanceChanged;
+  @override
+  final Future<bool> Function() _wifi;
+  @override
+  final bool _background;
+  @override
+  final bool Function()? _isForeground;
 
   final Directory _cache;
   final MangaRemoteVaultPort _vault;
@@ -333,8 +396,10 @@ final class _RemoteWorkspace extends _ExtensionService with _SearchMigration imp
     bool favorite,
     MangaPurpose purpose, {
     Future<void>? cancel,
+    bool Function()? keepGoing,
   }) async {
     final binding = await _binding(id);
+    if (keepGoing?.call() == false) throw _cancelled;
     final config = binding.config;
     return binding.use((stop) async {
       const invalid = MangaRemoteException('图源返回的书目信息无效', code: MangaErrorCode.corrupt);
@@ -342,6 +407,7 @@ final class _RemoteWorkspace extends _ExtensionService with _SearchMigration imp
         final snapshot = await script.snapshot(item, purpose, stop);
         return _gate(() {
           binding.check();
+          if (keepGoing?.call() == false) throw _cancelled;
           return _db.syncPluginManga(
             id,
             snapshot.book,
@@ -360,6 +426,7 @@ final class _RemoteWorkspace extends _ExtensionService with _SearchMigration imp
       }
       return _gate(() {
         binding.check();
+        if (keepGoing?.call() == false) throw _cancelled;
         return _db.syncRemoteManga(id, item, chapters, favorite: favorite);
       }, write: true);
     }, cancel: cancel);
@@ -475,8 +542,17 @@ final class _RemoteWorkspace extends _ExtensionService with _SearchMigration imp
   @override
   Future<void> close() async {
     _closed = true;
+    if (!_background) {
+      if (_http.network case final Listenable changes) changes.removeListener(_networkChanged);
+    }
+    cancelMaintenance();
     try {
-      await _stopDistribution();
+      await Future.wait([
+        _stopDistribution(),
+        _stopTrackers(),
+        if (_maintenanceDone != null) _maintenanceDone!.future,
+        ?_pausingAutomatic,
+      ]);
       await Future.wait(_changing.values.map((change) => change.future));
       await _queue.close();
     } finally {

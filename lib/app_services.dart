@@ -48,6 +48,8 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/painting.dart';
 import 'package:superxd/domain/pass.dart';
 import 'package:superxd/domain/rollout.dart';
@@ -85,11 +87,13 @@ import 'package:superxd/relay/relay_pass_client.dart';
 // 组合根造好的设备级服务（[人工决策-2026-11-16 17:26:21] 组合根改应用模块，用户选定架构推荐方案）：打包成一份交给应用外壳、账号应用与路由，
 // 新功能只在这里加一个字段，不再在 SuperXdApp、账号应用与 buildRouter 三处各加一个参数。为空的表示这项没有（没配中转、测试没给），页面照各自的规则藏起入口。
 class AppServices {
-  const AppServices({this.display, this.toolbox, this.playground, this.reminders, this.social, this.nearby, this.updates, this.legal, this.developer, this.logs, this.paintings, this.shortcuts, this.shortcutsCache, this.notes, this.festivals, this.appAccounts, this.diagnostics, this.challenges, this.unlocks, this.leisure, this.moments, this.autoSync, this.health, this.network, this.features, this.passes, this.quickNav, this.schools});
+  const AppServices({this.display, this.toolbox, this.mangaMaintenance, this.playground, this.reminders, this.social, this.nearby, this.updates, this.legal, this.developer, this.logs, this.paintings, this.shortcuts, this.shortcutsCache, this.notes, this.festivals, this.appAccounts, this.diagnostics, this.challenges, this.unlocks, this.leisure, this.moments, this.autoSync, this.health, this.network, this.features, this.passes, this.quickNav, this.schools});
   // 显示设置；为空时用一份只在内存里的。
   final DisplaySettings? display;
   // 百宝箱运行时；为空时外壳按注册表自己建。
   final ToolboxRuntime? toolbox;
+  // 由应用外壳提供百宝箱的唯一工作区，后台转交前台时按需借用。
+  final MangaMaintenanceBinding? mangaMaintenance;
   // 游乐场的本机记录（切换账号保留）；为空时用应用支持目录里的那份。
   final PlaygroundStore? playground;
   final CampusReminders? reminders;
@@ -138,6 +142,11 @@ class AppServices {
   final EduSchools? schools;
   EduPlugins? get eduPlugins => schools?.plugins;
 }
+
+typedef MangaMaintenanceBinding = ({
+  void Function(Future<MangaWorkspacePort> Function() open) register,
+  Future<void> Function(MangaMaintenancePreferences preferences) changed,
+});
 
 // 随包附带的教务目录快照：直接读资源字节，不再为判断单个文件在不在而解析整份 AssetManifest。
 Future<Uint8List?>? _bundledEduCatalog;

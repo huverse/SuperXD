@@ -29,6 +29,7 @@ import 'package:superxd/toolbox/manga/manga_category_picker.dart';
 import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_trackers_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
@@ -44,7 +45,7 @@ class MangaDetailPage extends StatefulWidget {
   State<MangaDetailPage> createState() => _MangaDetailPageState();
 }
 
-enum _BookAction { migrate, downloadUnread, deleteOffline, cover, resetCover, remove }
+enum _BookAction { migrate, track, downloadUnread, deleteOffline, cover, resetCover, remove }
 
 enum _ChapterAction { read, bookmark, previous, deleteOffline }
 
@@ -301,6 +302,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       items: [
         if (_connected) const CampusMenuItem(value: _BookAction.downloadUnread, label: '下载未读章节', icon: CampusIcons.download),
         if (pick != null) const CampusMenuItem(value: _BookAction.cover, label: '自定义封面', icon: CampusIcons.image),
+        const CampusMenuItem(value: _BookAction.track, label: '追踪进度', icon: CampusIcons.bookmark),
         const CampusMenuItem(value: _BookAction.migrate, label: '迁源', icon: CampusIcons.swapDevice),
         if (_offline.isNotEmpty)
           const CampusMenuItem(value: _BookAction.deleteOffline, label: '删除全书离线', icon: CampusIcons.delete, destructive: true),
@@ -312,6 +314,13 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     );
     if (!mounted || action == null) return;
     switch (action) {
+      case _BookAction.track:
+        await Navigator.push(
+          context,
+          CampusPageRoute<void>(
+            builder: (_) => MangaBookTrackPage(service: widget.service, runtime: widget.runtime, book: book),
+          ),
+        );
       case _BookAction.migrate:
         await Navigator.push(
           context,
