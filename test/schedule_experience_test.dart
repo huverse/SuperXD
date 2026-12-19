@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -931,6 +932,38 @@ void main() {
     await tester.pumpAndSettle();
     expect(gateway.savedStart, '2026-09-07');
     expect(findDotted('开学日已保存 · 第1周从 9月7日 开始'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('iOS 课表页连续触发开学日时不重入叠加原生日期选择', (tester) async {
+    const nativeUi = MethodChannel('superxd/native_ui');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var dateCalls = 0;
+    final pendingDate = Completer<String?>();
+    messenger.setMockMethodCallHandler(nativeUi, (call) async {
+      if (call.method == 'menu') return 0;
+      if (call.method == 'date') {
+        dateCalls++;
+        return pendingDate.future;
+      }
+      return null;
+    });
+    messenger.setMockMethodCallHandler(SystemChannels.platform_views, (call) async => null);
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(nativeUi, null);
+      messenger.setMockMethodCallHandler(SystemChannels.platform_views, null);
+    });
+    final gateway = _Gateway();
+    await tester.pumpWidget(app(SchedulePage(gateway: gateway)));
+    await tester.pumpAndSettle();
+    final more = find.byTooltip('更多操作');
+    await tester.tap(more);
+    await tester.pump();
+    await tester.tap(more);
+    await tester.pump();
+    expect(dateCalls, 1);
+    pendingDate.complete(null);
+    await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 

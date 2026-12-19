@@ -6,6 +6,7 @@ import UIKit
 // 都由系统画 Liquid Glass、跟随系统的清透或着色与降低透明度等设置；应用里不再有玻璃档位。
 final class NativeDialogs: NSObject {
   private var pendingMenu: MenuAnchorButton?
+  private weak var activeDateSheet: DatePickerSheet?
 
   func register(messenger: FlutterBinaryMessenger) {
     let channel = FlutterMethodChannel(name: "superxd/native_ui", binaryMessenger: messenger)
@@ -46,9 +47,40 @@ final class NativeDialogs: NSObject {
     }
   }
 
+  // 等待正在退场中的控制器（例如 UIMenu 刚关闭或上一个弹窗正在收起）结束后再弹出新模态控制器，避免 UIKit 静默丢弃 present() 导致 Dart 永久挂起。
+  private func presentSafely(_ controller: UIViewController, attempt: Int = 0, onUnavailable: @escaping () -> Void) {
+    guard let presenter = UIApplication.shared.topViewController else {
+      onUnavailable()
+      return
+    }
+    if presenter.isBeingDismissed || presenter.presentedViewController?.isBeingDismissed == true {
+      guard attempt < 15 else {
+        onUnavailable()
+        return
+      }
+      if let coordinator = presenter.transitionCoordinator ?? presenter.presentedViewController?.transitionCoordinator {
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+          DispatchQueue.main.async {
+            self?.presentSafely(controller, attempt: attempt + 1, onUnavailable: onUnavailable)
+          }
+        }
+      } else {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+          self?.presentSafely(controller, attempt: attempt + 1, onUnavailable: onUnavailable)
+        }
+      }
+      return
+    }
+    guard presenter.presentedViewController == nil else {
+      onUnavailable()
+      return
+    }
+    presenter.present(controller, animated: true)
+  }
+
   // 操作按钮按 Dart 侧给的顺序；cancel 是取消（系统把它排在固定位置），destructive 是警示红，preferred 是主操作（加粗）。点哪个返回第几个。
   private func alert(_ arguments: [String: Any], result: @escaping FlutterResult) {
-    guard let presenter = UIApplication.shared.topViewController, let actions = arguments["actions"] as? [[String: Any]] else {
+    guard UIApplication.shared.topViewController != nil, let actions = arguments["actions"] as? [[String: Any]] else {
       result(FlutterError(code: "NO_WINDOW", message: nil, details: nil))
       return
     }
@@ -68,7 +100,11 @@ final class NativeDialogs: NSObject {
       controller.addAction(item)
       if action["preferred"] as? Bool == true { controller.preferredAction = item }
     }
-    presenter.present(controller, animated: true)
+    presentSafely(controller) {
+      guard !answered else { return }
+      answered = true
+      result(FlutterError(code: "NO_WINDOW", message: nil, details: nil))
+    }
   }
 
   // 系统菜单从 Dart 侧点的那个控件弹出：在它的位置放一个透明按钮挂上 UIMenu，用公开的 performPrimaryAction 打开（iOS 17.4 起，同 WebKit 的下拉框）；
@@ -86,8 +122,12 @@ final class NativeDialogs: NSObject {
       let button = MenuAnchorButton(frame: frame)
       button.onFinish = { [weak self, weak button] index in
         result(index)
-        button?.removeFromSuperview()
         if self?.pendingMenu === button { self?.pendingMenu = nil }
+        button?.isUserInteractionEnabled = false
+        // 等 UIContextMenuInteraction 退场动画完成后再移除锚点视图，避免选中菜单项紧接着弹出系统面板时在退场途中拆掉交互宿主。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+          button?.removeFromSuperview()
+        }
       }
       button.menu = UIMenu(children: items.enumerated().map { index, item in
         var attributes: UIMenuElement.Attributes = []
@@ -120,11 +160,20 @@ final class NativeDialogs: NSObject {
     })
     sheet.popoverPresentationController?.sourceView = host
     sheet.popoverPresentationController?.sourceRect = frame
-    presenter.present(sheet, animated: true)
+    presentSafely(sheet) {
+      guard !answered else { return }
+      answered = true
+      result(nil)
+    }
   }
 
-  // 系统日期选择：底部面板里是系统日历，高度刚好放下导航栏与日历。只取年月日，按 Dart 侧给的时区的公历换算，来回都是 yyyy-MM-dd。
+  // 系统日期选择：底部面板里是系统日历，采用稳定高度 + UIScrollView 容器，切换大小月或年月滚轮时绝不在布局回调里递归重算 detent。
+  // 只取年月日，按 Dart 侧给的时区的公历换算，来回都是 yyyy-MM-dd。
   private func date(_ arguments: [String: Any], result: @escaping FlutterResult) {
+    guard activeDateSheet == nil else {
+      result(nil)
+      return
+    }
     guard let presenter = UIApplication.shared.topViewController, let zone = (arguments["timeZone"] as? String).flatMap(TimeZone.init(identifier:)) else {
       result(FlutterError(code: "NO_WINDOW", message: nil, details: nil))
       return
@@ -142,22 +191,39 @@ final class NativeDialogs: NSObject {
       result(FlutterError(code: "BAD_ARGUMENTS", message: nil, details: nil))
       return
     }
-    let sheet = DatePickerSheet(title: arguments["title"] as? String, confirm: arguments["confirm"] as? String ?? "完成", initial: initial, first: first, last: last, formatter: formatter, width: presenter.view.bounds.width) { result($0) }
+    let sheetWidth = max(presenter.view.bounds.width, 320)
+    let sheet = DatePickerSheet(title: arguments["title"] as? String, confirm: arguments["confirm"] as? String ?? "完成", initial: initial, first: first, last: last, formatter: formatter, width: sheetWidth) { [weak self] value in
+      self?.activeDateSheet = nil
+      result(value)
+    }
+    activeDateSheet = sheet
     let navigation = UINavigationController(rootViewController: sheet)
     navigation.presentationController?.delegate = sheet
-    navigation.sheetPresentationController?.detents = [.custom { [weak sheet] context in min(context.maximumDetentValue, sheet?.fittedHeight ?? context.maximumDetentValue) }]
-    presenter.present(navigation, animated: true)
+    let targetHeight = sheet.fittedHeight
+    navigation.sheetPresentationController?.detents = [.custom { context in min(context.maximumDetentValue, targetHeight) }]
+    navigation.sheetPresentationController?.prefersScrollingExpandsWhenScrolledToEdge = false
+    // 若紧接在 UIMenu（如课表「••• → 开学日」）之后拉起，让当前 RunLoop 先完成菜单收起与状态清理再 present，避免与上下文菜单退场冲突。
+    DispatchQueue.main.async { [weak self] in
+      guard let self else {
+        sheet.cancelWithoutDismiss()
+        return
+      }
+      self.presentSafely(navigation) {
+        sheet.cancelWithoutDismiss()
+      }
+    }
   }
 }
 
 // 系统日期选择的面板：导航栏左边系统的取消、右边确认，下面是系统日历（UIDatePicker 的 inline 样式）。点按钮或拉下面板都只回复一次，拉下算取消。
 final class DatePickerSheet: UIViewController, UIAdaptivePresentationControllerDelegate {
+  private let scrollView = UIScrollView()
   private let picker = UIDatePicker()
   private let confirmTitle: String
   private let formatter: DateFormatter
   private var reply: ((String?) -> Void)?
-  // 面板高度：先按日历的估计高度加标准导航栏弹出，排版后按实际的导航栏与日历校正。
-  private(set) var fittedHeight: CGFloat
+  // 面板稳定高度：按屏幕宽度预留导航栏 + 6 周日历/年月滚轮空间，由 UIScrollView 兜底特大字号与横屏，绝不在 viewDidLayoutSubviews 调 invalidateDetents。
+  let fittedHeight: CGFloat
 
   init(title: String?, confirm: String, initial: Date, first: Date, last: Date, formatter: DateFormatter, width: CGFloat, reply: @escaping (String?) -> Void) {
     confirmTitle = confirm
@@ -172,12 +238,18 @@ final class DatePickerSheet: UIViewController, UIAdaptivePresentationControllerD
     picker.minimumDate = first
     picker.maximumDate = last
     picker.date = initial
-    fittedHeight = 56 + 8 + picker.systemLayoutSizeFitting(CGSize(width: width - 40, height: 0), withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel).height + 8
+    fittedHeight = max(460, min(540, width + 92))
     super.init(nibName: nil, bundle: nil)
     self.title = title
   }
 
   required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+  deinit {
+    guard let callback = reply else { return }
+    reply = nil
+    DispatchQueue.main.async { callback(nil) }
+  }
 
   override func viewDidLoad() {
     super.viewDidLoad()
@@ -190,21 +262,28 @@ final class DatePickerSheet: UIViewController, UIAdaptivePresentationControllerD
     })
     confirm.style = .done
     navigationItem.rightBarButtonItem = confirm
+    scrollView.translatesAutoresizingMaskIntoConstraints = false
+    scrollView.alwaysBounceVertical = false
+    scrollView.showsHorizontalScrollIndicator = false
+    scrollView.contentInsetAdjustmentBehavior = .never
     picker.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(picker)
+    view.addSubview(scrollView)
+    scrollView.addSubview(picker)
+    let preferredWidth = picker.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -32)
+    preferredWidth.priority = .defaultHigh
     NSLayoutConstraint.activate([
-      picker.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-      picker.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
-      picker.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
+      scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+      scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      scrollView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+      scrollView.contentLayoutGuide.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
+      picker.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 8),
+      picker.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -8),
+      picker.centerXAnchor.constraint(equalTo: scrollView.contentLayoutGuide.centerXAnchor),
+      picker.widthAnchor.constraint(lessThanOrEqualTo: scrollView.frameLayoutGuide.widthAnchor, constant: -32),
+      picker.widthAnchor.constraint(lessThanOrEqualToConstant: 440),
+      preferredWidth,
     ])
-  }
-
-  override func viewDidLayoutSubviews() {
-    super.viewDidLayoutSubviews()
-    let height = view.safeAreaInsets.top + 8 + picker.frame.height + 8
-    guard picker.frame.height > 0, abs(height - fittedHeight) > 0.5, let presentation = navigationController?.sheetPresentationController else { return }
-    fittedHeight = height
-    presentation.animateChanges { presentation.invalidateDetents() }
   }
 
   func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
@@ -212,11 +291,20 @@ final class DatePickerSheet: UIViewController, UIAdaptivePresentationControllerD
     reply = nil
   }
 
+  func cancelWithoutDismiss() {
+    guard let callback = reply else { return }
+    reply = nil
+    callback(nil)
+  }
+
   private func finish(_ value: String?) {
-    guard let reply else { return }
-    self.reply = nil
-    reply(value)
-    dismiss(animated: true)
+    guard let callback = reply else { return }
+    reply = nil
+    if presentingViewController != nil || navigationController?.presentingViewController != nil {
+      dismiss(animated: true) { callback(value) }
+    } else {
+      callback(value)
+    }
   }
 }
 

@@ -60,10 +60,15 @@ class CampusGlassButtonSurface extends StatelessWidget {
   Widget build(BuildContext context) {
     final disabled = states.contains(WidgetState.disabled);
     final pressed = states.contains(WidgetState.pressed) && !disabled;
-    if (GlassPanelScope.maybeOf(context) == null && !CampusChrome.of(context)) {
+    final scope = GlassPanelScope.maybeOf(context);
+    // 内容区及实色浮层（如修改密码、验证码等 solid: true 弹窗或关闭玻璃档位）一律使用实底色调/强调胶囊（内收 97% 轻压），
+    // 不叠液态外扩与径向光斑，既符合非玻璃材质规范，也杜绝外扩被外层 StadiumBorder 裁剪或在退场淡出时产生四角暗影。
+    if ((scope == null && !CampusChrome.of(context)) || scope?.opaque == true) {
       final tint = this.tint;
       return tint != null ? CampusProminentSurface(states: states, color: tint, child: child) : CampusTonalSurface(states: states, neutral: neutral, child: child);
     }
+    final nested = scope != null;
+    final overlayReveal = nested ? CampusOverlayReveal.maybeOf(context) : null;
     return ValueListenableBuilder<bool>(
       valueListenable: campusGlassReady,
       builder: (context, ready, _) {
@@ -72,6 +77,8 @@ class CampusGlassButtonSurface extends StatelessWidget {
         return CampusGlassPress(
           pressed: pressed,
           radius: 1000,
+          contained: nested,
+          reveal: overlayReveal,
           glowColor: tier != CampusGlassTier.solid
               ? Colors.white.withValues(alpha: palette.isDark ? .22 : .34)
               : null,

@@ -116,6 +116,7 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
   int _weekCount = 1;
   bool _loading = true;
   bool _refreshingCurrent = false;
+  bool _editingStart = false;
   bool _knownSchedule = false;
   String? _revisionId;
   Widget? _outgoingDay;
@@ -353,14 +354,19 @@ class _SchedulePageState extends State<SchedulePage> with SingleTickerProviderSt
 
   Future<void> _editStart() async {
     final term = _term;
-    if (term == null || _loading) return;
-    final saved = await editTermStart(context, widget.gateway, term, _start);
-    if (!mounted || saved == null || _term?.key != term.key) return;
-    ++_request;
-    _start = saved;
-    _selection = _selection.copy(clearDrill: true, clearDetail: true);
-    _rebuildCalendar();
-    setState(() {});
+    if (term == null || _loading || _editingStart) return;
+    _editingStart = true;
+    try {
+      final saved = await editTermStart(context, widget.gateway, term, _start);
+      if (!mounted || saved == null || _term?.key != term.key) return;
+      ++_request;
+      _start = saved;
+      _selection = _selection.copy(clearDrill: true, clearDetail: true);
+      _rebuildCalendar();
+      setState(() {});
+    } finally {
+      _editingStart = false;
+    }
   }
 
   Future<void> _manage({CourseRecord? course, CourseMeeting? slot}) async {

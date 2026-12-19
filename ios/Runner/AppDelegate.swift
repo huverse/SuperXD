@@ -92,11 +92,20 @@ enum SensitiveClipboard {
 }
 
 extension UIApplication {
-  // 弹分享面板、快速查看要从最上层的界面弹。
+  // 弹分享面板、快速查看、系统弹窗与日期选择要从最上层且未在退场中的界面弹；过渡期若 keyWindow 暂空，回退到前台活跃窗口。
   var topViewController: UIViewController? {
-    let window = connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
+    let scenes = connectedScenes.compactMap { $0 as? UIWindowScene }
+    let windows = scenes
+      .filter { $0.activationState == .foregroundActive }
+      .flatMap(\.windows)
+    let window = windows.first { $0.isKeyWindow }
+      ?? scenes.flatMap(\.windows).first { $0.isKeyWindow }
+      ?? windows.first { !$0.isHidden && $0.rootViewController != nil }
+      ?? scenes.flatMap(\.windows).first { !$0.isHidden && $0.rootViewController != nil }
     var top = window?.rootViewController
-    while let presented = top?.presentedViewController { top = presented }
+    while let presented = top?.presentedViewController, !presented.isBeingDismissed {
+      top = presented
+    }
     return top
   }
 }
