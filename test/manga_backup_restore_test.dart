@@ -8,10 +8,12 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/local/manga_auto_backup.dart';
 import 'package:superxd/local/manga_backup_service.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_tachibk_codec.dart';
@@ -354,6 +356,76 @@ void main() {
       await expectClean();
     });
 
+    test('私有备份复用恢复预检，十二家追踪均可迁移，授权与自动维护保持隔离', () async {
+      await restore(_original());
+      await restore(_untrusted());
+      const prefs = MangaMaintenancePreferences(
+        autoUpdate: true,
+        autoDownloadNewChapters: true,
+        autoTrack: true,
+        autoBackup: true,
+        lastSummary: 'synthetic-private-summary',
+      );
+      await workspace.saveMaintenancePreferences(prefs);
+      final schedule = File(p.join(base.path, 'maintenance_schedule.json'));
+      expect(await schedule.readAsString(), isNot(contains('synthetic-private-summary')));
+      final entry = await workspace.createAutoBackupNow();
+      expect((entry.mangaCount, entry.chapterCount), (1, 1));
+      expect((await workspace.autoBackups()).single.sha256, entry.sha256);
+      final store = MangaAutoBackupStore(base);
+      expect((await store.readSchedule()).lastBackupAt, entry.createdAt);
+      final plan = await workspace.inspectAutoBackup(entry.fileName);
+      expect(plan.plan.input.sha256, entry.sha256);
+      expect(plan.report.trackerIds, {for (var i = 1; i <= 12; i++) i});
+      expect(plan.report.metadata.backupPreferences, isEmpty);
+      expect(plan.report.pendingPreferenceCount, 0);
+      await workspace.discardBackup(plan);
+      final file = File(p.join(base.path, 'autobackup', entry.fileName));
+      final decoded = utf8.decode(gzip.decode(await file.readAsBytes()), allowMalformed: true);
+      for (final key in ['synthetic-private', 'autoTrack', 'accessToken', 'refreshToken', 'autoUpdate']) {
+        expect(decoded, isNot(contains(key)));
+      }
+
+      final fresh = await openLocalMangaWorkspace(Directory(p.join(root.path, 'fresh')));
+      addTearDown(fresh.close);
+      final preview = await fresh.inspectBackup(file);
+      expect(await fresh.library(), isEmpty);
+      expect((await fresh.restoreBackup(preview)).trackingCount, 12);
+      await fresh.discardBackup(preview);
+      final migrated = await fresh.trackerEntries((await fresh.library()).single.id);
+      expect(migrated.map((entry) => entry.provider.syncId), orderedEquals([for (var i = 1; i <= 12; i++) i]));
+      expect(migrated.where((entry) => entry.preservedOnly), hasLength(10));
+      for (final track in migrated) {
+        expect(track.libraryId, 9007199254740993 + track.provider.syncId);
+        expect(track.mediaId, track.provider.syncId * 10);
+        expect(track.private, isTrue);
+        expect(track.lastChapterRead, 2.5);
+      }
+      expect((await fresh.maintenancePreferences()).toJson(), const MangaMaintenancePreferences().toJson());
+      expect(await fresh.autoBackups(), isEmpty);
+      await workspace.deleteAutoBackup(entry.fileName);
+      expect(await file.exists(), isFalse);
+      expect(await workspace.autoBackups(), isEmpty);
+      await expectClean();
+    });
+
+    test('只操作清单条目，备份被等长替换、清单损坏和越界文件名均拒绝', () async {
+      await restore(_original());
+      final entry = await workspace.createAutoBackupNow();
+      final file = File(p.join(base.path, 'autobackup', entry.fileName));
+      final bytes = await file.readAsBytes();
+      bytes[10] ^= 1;
+      await file.writeAsBytes(bytes);
+      await expectLater(workspace.inspectAutoBackup(entry.fileName), throwsFormatException);
+      await expectLater(workspace.deleteAutoBackup('../manga.db'), throwsStateError);
+      final index = File(p.join(base.path, 'autobackup', 'index.json'));
+      await index.writeAsString((await index.readAsString()).replaceAll(entry.fileName, '../manga.db'));
+      await expectLater(workspace.createAutoBackupNow(), throwsFormatException);
+      await expectLater(workspace.autoBackups(), throwsFormatException);
+      expect(await file.exists(), isTrue);
+      expect(await workspace.library(), hasLength(1));
+    });
+
     test('同包分两次出现的同一本书，预检也能标出跨记录追踪冲突', () async {
       final backup = Backup(
         backupManga: [
@@ -570,6 +642,59 @@ void main() {
       expect((await db.raw.rawQuery('PRAGMA integrity_check')).single.values.single, 'ok');
       await expectClean();
     }
+
+    test('私有备份损坏、取消或清单写失败均保留全部旧包，成功后仅轮换清单内旧项', () async {
+      await apply(MangaBackupService(db, base, cache), _original());
+      final store = MangaAutoBackupStore(base);
+      final dir = Directory(p.join(base.path, 'autobackup'));
+      final first = await store.createVerifiedBackup(db, keepCount: 4);
+      final second = await store.createVerifiedBackup(db, keepCount: 4);
+      final unrelated = await File(p.join(dir.path, 'auto_1_deadbeef.tachibk')).writeAsString('非清单文件');
+      final index = File(p.join(dir.path, 'index.json'));
+      final before = await index.readAsString();
+      Future<void> unchanged() async {
+        expect(await index.readAsString(), before);
+        final service = MangaBackupService(db, base, cache);
+        for (final entry in [first, second]) {
+          final plan = await store.inspect(entry.fileName, service);
+          expect(plan.plan.input.sha256, entry.sha256);
+          await service.discardBackup(plan);
+        }
+        expect(await dir.list().map((file) => p.basename(file.path)).toList(),
+            unorderedEquals(['index.json', first.fileName, second.fileName, p.basename(unrelated.path)]));
+      }
+
+      final damaged = MangaAutoBackupStore(base, beforeVerify: (temp) async {
+        expect(temp.path, endsWith('.tachibk.tmp'));
+        final bytes = await temp.readAsBytes();
+        await temp.writeAsBytes(bytes.sublist(0, bytes.length - 1));
+      });
+      await expectLater(damaged.createVerifiedBackup(db, keepCount: 1), throwsFormatException);
+      await unchanged();
+      var active = true;
+      final cancelled = MangaAutoBackupStore(base, beforeVerify: (_) async {
+        active = false;
+      });
+      await expectLater(cancelled.createVerifiedBackup(db, keepCount: 1, keepGoing: () => active), throwsStateError);
+      await unchanged();
+
+      final blocked = await Directory('${index.path}.tmp').create();
+      await expectLater(store.createVerifiedBackup(db, keepCount: 1), throwsA(isA<FileSystemException>()));
+      await blocked.delete();
+      await unchanged();
+      final third = await store.createVerifiedBackup(db, keepCount: 2);
+      expect((await store.list()).map((e) => e.fileName), [third.fileName, second.fileName]);
+      expect(await File(p.join(dir.path, first.fileName)).exists(), isFalse);
+      final latest = await store.createVerifiedBackup(db, keepCount: 0);
+      expect((await store.list()).single.fileName, latest.fileName);
+      expect(await unrelated.readAsString(), '非清单文件');
+      expect(await dir.list().toList(), hasLength(3));
+      for (var i = 0; i < 11; i++) {
+        await store.createVerifiedBackup(db, keepCount: 99);
+      }
+      expect(await store.list(), hasLength(10));
+      expect(await dir.list().toList(), hasLength(12));
+    });
 
     test('漫画扩展的仓库、内部图源配置和启用状态不进入备份，恢复不创建联网授权', () async {
       final service = MangaBackupService(db, base, cache);

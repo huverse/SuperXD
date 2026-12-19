@@ -136,7 +136,7 @@ void main() {
     await db.raw.setVersion(3);
     await db.close();
     await db.open(mustExist: true);
-    expect(await db.raw.getVersion(), 4);
+    expect(await db.raw.getVersion(), 5);
     final books = await db.library();
     expect(books, hasLength(18));
     for (final query in [

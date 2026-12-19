@@ -17,8 +17,11 @@ import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_library_view.dart';
+import 'package:superxd/toolbox/manga/manga_maintenance_page.dart';
 import 'package:superxd/toolbox/manga/manga_remote_sources_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_stats_page.dart';
+import 'package:superxd/toolbox/manga/manga_trackers_page.dart';
 import 'package:superxd/toolbox/manga/manga_updates_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
@@ -100,6 +103,9 @@ class _MangaPageState extends State<MangaPage> {
         MangaDiscovery.search => MangaGlobalSearchPage(runtime: widget.runtime, service: service),
         MangaDiscovery.extensions => MangaExtensionsPage(runtime: widget.runtime, service: service),
         MangaDiscovery.updates => MangaUpdatesPage(runtime: widget.runtime, service: service),
+        MangaDiscovery.trackers => MangaTrackersPage(runtime: widget.runtime, service: service),
+        MangaDiscovery.stats => MangaStatsPage(service: service),
+        MangaDiscovery.maintenance => MangaMaintenancePage(service: service),
       },
     ),
   );

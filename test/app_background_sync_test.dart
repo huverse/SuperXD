@@ -510,6 +510,21 @@ void main() {
       });
     });
 
+    test('生产漫画维护工厂在全关和缺少快照时都不创建漫画库', () async {
+      agree();
+      final base = Directory(path.join(support.path, 'toolbox', 'manga'));
+      for (final manifest in [false, true]) {
+        if (manifest) {
+          await base.create(recursive: true);
+          await File(path.join(base.path, 'maintenance_schedule.json')).writeAsString('{"autoBackup":false}');
+        }
+        await headlessAutoSync(DateTime.now().add(const Duration(seconds: 25)), support: support,
+          openGateway: open, includeMaintenance: true);
+        expect(await File(path.join(base.path, 'manga.db')).exists(), isFalse);
+        expect(await base.exists(), manifest);
+      }
+    });
+
     test('没同意协议与政策：不开账号库、不联网', () async {
       var opened = false;
       await headlessAutoSync(DateTime.now().add(const Duration(minutes: 1)), support: support, openGateway: () async {

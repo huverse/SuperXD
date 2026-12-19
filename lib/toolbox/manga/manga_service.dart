@@ -62,6 +62,22 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   Stream<List<MangaDownloadTask>> watchDownloads() =>
       workspace.watchDownloads();
 
+  /// 系统选择的备份和私有备份共用同一套预检副本生命周期。
+  Future<MangaRestoreSummary?> restoreBackup(MangaBackupPlan backup, Future<bool> Function() confirm) async {
+    try {
+      if (!await confirm()) return null;
+      final result = await workspace.restoreBackup(backup);
+      refresh();
+      return result;
+    } finally {
+      try {
+        await workspace.discardBackup(backup);
+      } catch (error, stack) {
+        campusLog('[Manga] action=discardBackup errorType=${error.runtimeType}\n$stack');
+      }
+    }
+  }
+
   Future<Uri?> exportBackup(MangaExportOptions options) =>
       _publish(() => workspace.exportBackup(options), backup: true);
 

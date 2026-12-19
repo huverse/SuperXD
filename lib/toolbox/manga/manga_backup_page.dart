@@ -73,10 +73,45 @@ Future<void> _discardCopies(List<File> files) async {
   }
 }
 
+String mangaBackupPreview(MangaBackupPlan backup) {
+  final report = backup.report;
+  final plan = backup.plan;
+  final size = (plan.estimatedBytes / (1 << 20)).ceil();
+  // 仓库和偏好未经授权。仅预览经筛选的展示名，不显示地址、签名键或偏好值。
+  final metadata = report.metadata;
+  final labels = <String>[
+    for (final store in metadata.backupExtensionStores.take(2)) MangaBackupReviewItem.safeLabel(store.name),
+    for (final pref in metadata.preferencesForReview.take(2))
+      MangaBackupReviewItem.safeLabel(pref.key, sensitive: pref.review == BackupReview.sensitive),
+  ];
+  return [
+    '${report.mangaCount} 本漫画，${report.chapterCount} 章',
+    '按名称映射 ${plan.conversions} 个分类',
+    if (plan.missingSources > 0) '缺少 ${plan.missingSources} 个图源，仅保留记录',
+    '追踪冲突 ${plan.conflicts} 条',
+    '待审仓库 ${report.pendingStoreCount} 个，待审偏好 ${report.pendingPreferenceCount} 项',
+    '其中敏感偏好 ${report.sensitivePreferenceCount} 项',
+    if (labels.isNotEmpty) '待审示例  ${labels.join('、')}',
+    '仓库与偏好将隔离，不会生效。',
+    '预计影子库约 $size MiB。',
+    '合并到本机书库，部分漫画的分类会更新。',
+  ].join('\n');
+}
+
+String mangaRestoreSummary(MangaRestoreSummary result) => [
+  '${result.mangaCount} 本漫画，${result.chapterCount} 章',
+  '历史 ${result.historyCount} 条，追踪 ${result.trackingCount} 条',
+  if (result.skippedHistory > 0) '缺少章节，跳过历史 ${result.skippedHistory} 条',
+  '追踪冲突 ${result.conflicts} 条，待审 ${result.reviewCount} 项',
+].join('\n');
+
 enum MangaDiscovery {
   search('全局搜源', CampusIcons.search),
   extensions('扩展图源', CampusIcons.puzzle),
-  updates('更新与日历', CampusIcons.today);
+  updates('更新与日历', CampusIcons.today),
+  trackers('追踪服务', CampusIcons.bookmark),
+  stats('阅读统计热力图', CampusIcons.weekGrid),
+  maintenance('后台维护与自动备份', CampusIcons.manageSchedule);
 
   const MangaDiscovery(this.label, this.icon);
   final String label;
@@ -159,31 +194,6 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
     if (_visible) showCampusToast(context, action == _Action.scan ? '扫描完成' : '导入完成');
   }
 
-  String _preview(MangaBackupPlan backup) {
-    final report = backup.report;
-    final plan = backup.plan;
-    final size = (plan.estimatedBytes / (1 << 20)).ceil();
-    // 仓库和偏好未经授权。仅预览经筛选的展示名，不显示地址、签名键或偏好值。
-    final metadata = report.metadata;
-    final labels = <String>[
-      for (final store in metadata.backupExtensionStores.take(2)) MangaBackupReviewItem.safeLabel(store.name),
-      for (final pref in metadata.preferencesForReview.take(2))
-        MangaBackupReviewItem.safeLabel(pref.key, sensitive: pref.review == BackupReview.sensitive),
-    ];
-    return [
-      '${report.mangaCount} 本漫画，${report.chapterCount} 章',
-      '按名称映射 ${plan.conversions} 个分类',
-      if (plan.missingSources > 0) '缺少 ${plan.missingSources} 个图源，仅保留记录',
-      '追踪冲突 ${plan.conflicts} 条',
-      '待审仓库 ${report.pendingStoreCount} 个，待审偏好 ${report.pendingPreferenceCount} 项',
-      '其中敏感偏好 ${report.sensitivePreferenceCount} 项',
-      if (labels.isNotEmpty) '待审示例  ${labels.join('、')}',
-      '仓库与偏好将隔离，不会生效。',
-      '预计影子库约 $size MiB。',
-      '合并到本机书库，部分漫画的分类会更新。',
-    ].join('\n');
-  }
-
   Future<void> _restore() async {
     final service = widget.service;
     final workspace = service.workspace;
@@ -192,29 +202,15 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
       return workspace.inspectBackup(files.single);
     });
     if (backup == null) return;
-    late final MangaRestoreSummary result;
-    try {
-      if (!mounted || !_visible) return;
-      final confirm = await showCampusConfirm(context, title: '备份预检', message: _preview(backup), action: '确认恢复');
-      if (!confirm || !_visible) return;
+    final result = await service.restoreBackup(backup, () async {
+      if (!mounted || !_visible) return false;
+      final confirm = await showCampusConfirm(context, title: '备份预检', message: mangaBackupPreview(backup), action: '确认恢复');
+      if (!confirm || !_visible) return false;
       setState(() => _restoring = true);
-      result = await workspace.restoreBackup(backup);
-    } finally {
-      try {
-        await workspace.discardBackup(backup);
-      } catch (error, stack) {
-        // 恢复结果已确定，回收失败不改变写入结果。
-        campusLog('[Manga] action=discardBackup errorType=${error.runtimeType}\n$stack');
-      }
-    }
-    service.refresh();
-    if (!mounted) return;
-    final summary = [
-      '${result.mangaCount} 本漫画，${result.chapterCount} 章',
-      '历史 ${result.historyCount} 条，追踪 ${result.trackingCount} 条',
-      if (result.skippedHistory > 0) '缺少章节，跳过历史 ${result.skippedHistory} 条',
-      '追踪冲突 ${result.conflicts} 条，待审 ${result.reviewCount} 项',
-    ].join('\n');
+      return true;
+    });
+    if (!mounted || result == null) return;
+    final summary = mangaRestoreSummary(result);
     setState(() {
       _backupResult = summary;
       _reviewRevision++;
@@ -315,6 +311,15 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
     ),
   );
 
+  Widget _group(String title, List<MangaDiscovery> targets) => _card(title, null, [
+    for (final target in targets)
+      OutlinedButton.icon(
+        onPressed: _busy == null ? () => widget.onDiscover(target) : null,
+        icon: CampusIcon(target.icon),
+        label: Text(target.label),
+      ),
+  ]);
+
   @override
   Widget build(BuildContext context) => CampusScrollFade(
     child: ListView(
@@ -328,7 +333,8 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
             onPressed: _busy != null
                 ? null
                 : () =>
-                      Navigator.of(context).push(CampusPageRoute<void>(builder: (_) => MangaCategoriesPage(service: widget.service))),
+                      Navigator.of(context)
+                          .push(CampusPageRoute<void>(builder: (_) => MangaCategoriesPage(service: widget.service))),
             icon: const CampusIcon(CampusIcons.tags),
             label: const Text('分类管理'),
           ),
@@ -340,16 +346,11 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
         const SizedBox(height: CampusGap.medium),
         _entry(CampusIcons.download, '离线下载管理', widget.onDownloads),
         const SizedBox(height: CampusGap.medium),
-        _card('发现与更新', null, [
-          for (final target in MangaDiscovery.values)
-            OutlinedButton.icon(
-              onPressed: _busy == null ? () => widget.onDiscover(target) : null,
-              icon: CampusIcon(target.icon),
-              label: Text(target.label),
-            ),
-        ]),
+        _group('发现与更新', const [MangaDiscovery.search, MangaDiscovery.extensions, MangaDiscovery.updates]),
         const SizedBox(height: CampusGap.medium),
         _ReviewCard(key: ValueKey(_reviewRevision), service: widget.service, enabled: _busy == null),
+        const SizedBox(height: CampusGap.medium),
+        _group('阅读与维护', const [MangaDiscovery.trackers, MangaDiscovery.stats, MangaDiscovery.maintenance]),
       ],
     ),
   );
@@ -613,7 +614,11 @@ class _ReviewCardState extends State<_ReviewCard> {
             if (!loaded || _saving)
               const CampusLoading(label: '正在更新', inline: true)
             else if (snapshot.hasError)
-              OutlinedButton.icon(onPressed: () => _page(_offset), icon: const CampusIcon(CampusIcons.sync), label: const Text('重试'))
+              OutlinedButton.icon(
+                onPressed: () => _page(_offset),
+                icon: const CampusIcon(CampusIcons.sync),
+                label: const Text('重试'),
+              )
             else if (items.isEmpty)
               const Text('暂无待审项目')
             else ...[

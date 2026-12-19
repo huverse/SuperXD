@@ -1,0 +1,440 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/display_orientation.dart';
+import 'package:superxd/domain/manga_backup.dart';
+import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_tracker_models.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
+import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/manga/manga_maintenance_page.dart';
+import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_stats_page.dart';
+import 'package:superxd/toolbox/manga/manga_trackers_page.dart';
+import 'package:superxd/toolbox/toolbox_models.dart';
+import 'package:superxd/toolbox/toolbox_runtime.dart';
+
+class _Publisher extends Fake implements ToolboxFilePublisher {}
+
+class _Display extends Fake implements DisplayOrientationPort {
+  late final ready = Completer<void>();
+  final guards = <(Object, bool)>[];
+  @override
+  Future<void> setPrivacyCaptureSuppressed(Object owner, bool suppressed) async {
+    guards.add((owner, suppressed));
+    if (suppressed) await ready.future;
+  }
+}
+
+const _bangumi = MangaTrackerProvider.bangumi;
+const _baka = MangaTrackerProvider.mangaBaka;
+
+class _Workspace extends Fake implements MangaWorkspacePort {
+  final accounts = <MangaTrackerAccountSummary>[];
+  final entries = <MangaTrackerEntryView>[];
+  MangaTrackerUpdateDraft? sent;
+  int pulls = 0;
+  MangaMaintenancePreferences prefs = const MangaMaintenancePreferences();
+  final backups = <MangaAutoBackupEntry>[];
+  bool unreadable = false;
+  int restored = 0;
+  int discarded = 0;
+
+  @override
+  Future<List<MangaTrackerAccountSummary>> trackerAccounts() async => accounts;
+
+  MangaTrackerAccountSummary _connect(MangaTrackerProvider provider, MangaTrackerAuthMode mode) {
+    final a = MangaTrackerAccountSummary(
+      provider: provider,
+      accountId: '1',
+      displayName: '账号甲',
+      authMode: mode,
+      connectedAt: DateTime.utc(2026),
+    );
+    accounts.add(a);
+    return a;
+  }
+
+  @override
+  Future<MangaTrackerAccountSummary> connectTrackerToken(MangaTrackerProvider provider, String token) async {
+    expect(token, 'synthetic');
+    return _connect(provider, MangaTrackerAuthMode.personalToken);
+  }
+
+  @override
+  Future<MangaTrackerOAuthChallenge> beginTrackerOAuth(
+    MangaTrackerProvider provider, {
+    String? clientId,
+    Uri? redirectUri,
+  }) async {
+    expect(clientId, 'client');
+    return MangaTrackerOAuthChallenge(
+      provider: provider,
+      authorizationUrl: Uri.https('example.org', '/test'),
+      redirectUri: Uri.parse('superxd-manga://oauth/mangabaka'),
+      state: 'fixture',
+      expiresAt: DateTime.utc(2027),
+    );
+  }
+
+  @override
+  Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri) async {
+    expect(callbackUri.queryParameters['state'], 'fixture');
+    return _connect(provider, MangaTrackerAuthMode.oauth2);
+  }
+
+  @override
+  Future<void> disconnectTracker(MangaTrackerProvider provider) async => accounts.removeWhere((a) => a.provider == provider);
+
+  @override
+  Future<List<MangaTrackerEntryView>> trackerEntries(int mangaId) async => entries;
+
+  @override
+  Future<List<MangaTrackerSearchItem>> searchTracker(MangaTrackerProvider provider, String query) async {
+    expect(query, '星图');
+    return [MangaTrackerSearchItem(provider: provider, mediaId: 12, title: '星图原作')];
+  }
+
+  @override
+  Future<MangaTrackerEntryView> bindTracker(int mangaId, MangaTrackerSearchItem item) async {
+    final entry = MangaTrackerEntryView(
+      mangaId: mangaId,
+      provider: item.provider,
+      mediaId: item.mediaId,
+      title: item.title,
+      lastChapterRead: 10,
+      status: 1,
+      syncState: MangaTrackerSyncState.pending,
+    );
+    entries.add(entry);
+    return entry;
+  }
+
+  @override
+  Future<MangaTrackerSyncOutcome> syncTrackerEntry(
+    int mangaId,
+    MangaTrackerProvider provider, {
+    MangaTrackerUpdateDraft? draft,
+    bool push = false,
+  }) async {
+    if (push) {
+      sent = draft;
+    } else {
+      pulls++;
+    }
+    final current = entries.last;
+    entries[entries.length - 1] = current.copyWith(
+      lastChapterRead: draft?.lastChapterRead,
+      syncState: push ? MangaTrackerSyncState.unknown : MangaTrackerSyncState.synced,
+    );
+    return MangaTrackerSyncOutcome(outcome: push ? MangaWriteOutcome.unknown : MangaWriteOutcome.applied);
+  }
+
+  @override
+  Future<void> unlinkTracker(int mangaId, MangaTrackerProvider provider) async =>
+      entries.removeWhere((e) => e.provider == provider);
+
+  @override
+  Future<MangaReadingHeatmap> readingHeatmap({int days = 366, DateTime? now}) async {
+    expect(days, 366);
+    final start = DateTime.utc(2026, 1, 4);
+    final rows = List.generate(
+      days,
+      (i) => MangaDailyReading(
+        day: formatCampusDate(start.add(Duration(days: i))),
+        pagesRead: i == 364 ? 15 : 0,
+        durationMs: i == 364 ? 62000 : 0,
+        chaptersCompleted: i == 364 ? 2 : 0,
+        level: i == 364 ? 3 : 0,
+      ),
+    );
+    return MangaReadingHeatmap(
+      days: rows,
+      totalDurationMs: 62000,
+      totalPagesRead: 15,
+      totalChaptersCompleted: 2,
+      activeDays: 1,
+      currentStreak: 0,
+      longestStreak: 1,
+      generatedDay: rows.last.day,
+    );
+  }
+
+  @override
+  Future<MangaMaintenancePreferences> maintenancePreferences() async => prefs;
+
+  @override
+  Future<void> saveMaintenancePreferences(MangaMaintenancePreferences preferences) async => prefs = preferences;
+
+  @override
+  Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing}) async {
+    expect(keepGoing!(), isTrue);
+    return prefs = prefs.copyWith(lastSummary: '本轮已处理');
+  }
+
+  @override
+  Future<List<MangaAutoBackupEntry>> autoBackups() async {
+    if (unreadable) throw const FormatException();
+    return backups;
+  }
+
+  @override
+  Future<MangaAutoBackupEntry> createAutoBackupNow() async {
+    final backup = MangaAutoBackupEntry(
+      fileName: 'test.tachibk',
+      sha256: '0' * 64,
+      createdAt: DateTime.utc(2026),
+      bytes: 1600,
+      mangaCount: 3,
+      chapterCount: 24,
+    );
+    backups.add(backup);
+    return backup;
+  }
+
+  @override
+  Future<MangaBackupPlan> inspectAutoBackup(String fileName) async => MangaBackupPlan(
+    report: BackupInspectReport(
+      metadata: Backup(),
+      mangaCount: 3,
+      chapterCount: 24,
+      isGzip: true,
+      expandedBytes: 2048,
+      sourceIds: [],
+      trackerIds: [],
+    ),
+    plan: (
+      input: (opaqueHandle: fileName, sha256: '0' * 64),
+      revision: '1',
+      generation: 1,
+      estimatedBytes: 2048,
+      records: 3,
+      missingSources: 0,
+      conflicts: 1,
+      conversions: 0,
+    ),
+  );
+  @override
+  Future<MangaRestoreSummary> restoreBackup(MangaBackupPlan plan) async {
+    restored++;
+    return const MangaRestoreSummary(
+      mangaCount: 3,
+      chapterCount: 24,
+      historyCount: 1,
+      trackingCount: 1,
+      conflicts: 1,
+      reviewCount: 0,
+    );
+  }
+
+  @override
+  Future<void> discardBackup(MangaBackupPlan plan) async => discarded++;
+  @override
+  Future<void> deleteAutoBackup(String fileName) async => backups.removeWhere((b) => b.fileName == fileName);
+}
+
+void main() {
+  late _Workspace workspace;
+  late _Display display;
+  late MangaService service;
+  late ToolboxRuntime runtime;
+
+  setUp(() {
+    workspace = _Workspace();
+    service = MangaService(workspace: workspace, publisher: _Publisher());
+    display = _Display();
+    runtime = ToolboxRuntime(catalog: (_) => const [], displayOrientation: display);
+    addTearDown(service.dispose);
+  });
+
+  Future<void> open(WidgetTester tester, Widget page, {bool narrow = false}) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = narrow ? const Size(360, 740) : const Size(432, 960);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(narrow ? 1.3 : 1)),
+          child: child!,
+        ),
+        home: page,
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> tap(WidgetTester tester, String label, {bool tooltip = false}) async {
+    final target = (tooltip ? find.byTooltip(label) : find.text(label)).first;
+    if (target.hitTestable().evaluate().isEmpty) {
+      await tester.ensureVisible(target);
+      await tester.pumpAndSettle();
+    }
+    await tester.tap(target);
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('逐服务同意，防截屏生效后才显示令牌，退场后解除并可断开', (tester) async {
+    await open(tester, MangaTrackersPage(service: service, runtime: runtime));
+    expect(find.textContaining('MyAnimeList'), findsOneWidget);
+    expect(find.textContaining('Comick'), findsOneWidget);
+    await tap(tester, '连接账号');
+    expect(find.textContaining('api.bgm.tv'), findsOneWidget);
+    await tap(tester, '取消');
+    expect(display.guards, isEmpty);
+    await tap(tester, '连接账号');
+    await tester.tap(find.text('同意并继续'));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    expect(display.guards.single.$2, isTrue);
+    expect(find.byType(TextField), findsNothing);
+    display.ready.complete();
+    await tester.pumpAndSettle();
+    expect(find.byType(CampusPrivacyGuard), findsOneWidget);
+    expect(tester.widget<TextField>(find.byType(TextField).first).obscureText, isTrue);
+    await tester.enterText(find.byType(TextField).first, 'synthetic');
+    await tap(tester, '验证并连接');
+    expect(workspace.accounts.single.provider, _bangumi);
+    expect(display.guards.last, (display.guards.first.$1, false));
+    await tap(tester, '账号操作', tooltip: true);
+    await tap(tester, '断开账号');
+    await tap(tester, '断开账号');
+    expect(workspace.accounts, isEmpty);
+  });
+
+  testWidgets('浏览器授权由本人粘贴完整回调', (tester) async {
+    display.ready.complete();
+    workspace._connect(_bangumi, MangaTrackerAuthMode.personalToken);
+    await open(tester, MangaTrackersPage(service: service, runtime: runtime), narrow: true);
+    await tap(tester, '连接账号');
+    expect(find.textContaining('api.mangabaka.dev'), findsOneWidget);
+    await tap(tester, '同意并继续');
+    await tester.enterText(find.byType(TextField).last, 'client');
+    await tap(tester, '浏览器授权');
+    expect(find.textContaining('superxd-manga://oauth/mangabaka'), findsOneWidget);
+    await tester.enterText(find.byType(TextField).last, 'superxd-manga://oauth/mangabaka?code=example&state=fixture');
+    await tap(tester, '完成授权');
+    expect(workspace.accounts.last.provider, _baka);
+    expect(workspace.accounts.last.authMode, MangaTrackerAuthMode.oauth2);
+    expect(display.guards.last.$2, isFalse);
+  });
+
+  testWidgets('保留迁移记录，手动绑定、编辑确认、核对与本机解绑', (tester) async {
+    workspace._connect(_baka, MangaTrackerAuthMode.personalToken);
+    workspace.entries.add(
+      const MangaTrackerEntryView(
+        mangaId: 7,
+        provider: MangaTrackerProvider.myAnimeList,
+        mediaId: 1,
+        title: '迁移原作',
+        status: 6,
+        lastChapterRead: 4.5,
+      ),
+    );
+    await open(
+      tester,
+      MangaBookTrackPage(
+        service: service,
+        runtime: runtime,
+        book: MangaRecord(
+          id: 7,
+          data: BackupManga(source: MihonSourceId.local, url: 'local', title: '星图'),
+        ),
+      ),
+    );
+    expect(find.text('仅保留迁移记录'), findsOneWidget);
+    expect(find.textContaining('计划，第 4.5 章'), findsOneWidget);
+    await tap(tester, '搜索并绑定');
+    await tap(tester, '搜索');
+    await tap(tester, '绑定', tooltip: true);
+    expect(find.text('待同步'), findsOneWidget);
+    await tap(tester, '编辑并推送');
+    await tester.enterText(find.byType(TextFormField).first, '12.5');
+    await tester.enterText(find.byType(TextFormField).at(1), '85');
+    await tester.enterText(find.byType(TextFormField).at(2), '2026-02-30');
+    await tap(tester, '推送');
+    expect(find.textContaining('请检查日期'), findsOneWidget);
+    await tester.tap(find.textContaining('请检查日期'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField).at(2), '2026-02-28');
+    await tap(tester, '私密');
+    await tap(tester, '推送');
+    expect(workspace.sent, isNull);
+    await tap(tester, '确认推送');
+    expect(workspace.sent?.lastChapterRead, 12.5);
+    expect(workspace.sent?.private, isTrue);
+    expect(workspace.sent?.startedAt, DateTime.utc(2026, 2, 28));
+    expect(workspace.sent?.score, 85);
+    expect(find.text('待核对'), findsOneWidget);
+    expect(find.text('编辑并推送'), findsNothing);
+    await tap(tester, '拉取进度');
+    expect(workspace.pulls, 1);
+    expect(find.text('已同步'), findsOneWidget);
+    await tester.tap(find.byTooltip('追踪操作').last);
+    await tester.pumpAndSettle();
+    await tap(tester, '解除绑定');
+    await tap(tester, '解除绑定');
+    expect(workspace.entries.single.provider, MangaTrackerProvider.myAnimeList);
+  });
+
+  testWidgets('周日开头的 366 日热力图可点选任意一天', (tester) async {
+    await open(tester, MangaStatsPage(service: service), narrow: true);
+    expect(find.text('近 366 天（北京时间）'), findsOneWidget);
+    final grid = find.byKey(const ValueKey('manga-heatmap'));
+    await tester.ensureVisible(grid);
+    await tester.pumpAndSettle();
+    final rect = tester.getRect(grid);
+    final cell = rect.height / 7;
+    expect(rect.width, 53 * cell);
+    expect(find.text('2027-01-04'), findsOneWidget);
+    await tester.tapAt(rect.topRight + Offset(-cell / 2, cell / 2));
+    await tester.pumpAndSettle();
+    expect(find.text('2027-01-03'), findsOneWidget);
+    expect(find.textContaining('1 分 2 秒，15 页，完成 2 章'), findsOneWidget);
+  });
+
+  testWidgets('备份清单损坏不阻止撤销自动追踪', (tester) async {
+    workspace.unreadable = true;
+    workspace.prefs = const MangaMaintenancePreferences(autoTrack: true);
+    await open(tester, MangaMaintenancePage(service: service));
+    expect(find.textContaining('备份清单读取失败'), findsOneWidget);
+    await tap(tester, '自动同步追踪进度');
+    expect(workspace.prefs.enabled, isFalse);
+    expect(find.textContaining('备份清单读取失败'), findsOneWidget);
+  });
+
+  testWidgets('维护默认关闭，拒绝联网不生效，私有备份预览可取消、合并和删除', (tester) async {
+    await open(tester, MangaMaintenancePage(service: service));
+    expect(workspace.prefs.enabled, isFalse);
+    await tap(tester, '自动更新书架');
+    await tap(tester, '取消');
+    expect(workspace.prefs.autoUpdate, isFalse);
+    await tap(tester, '自动私有备份');
+    expect(workspace.prefs.autoBackup, isTrue);
+    expect(find.text('备份间隔'), findsOneWidget);
+    await tap(tester, '立即维护');
+    expect(find.text('本轮已处理'), findsWidgets);
+    await tap(tester, '立即创建私有备份');
+    expect(workspace.backups, hasLength(1));
+    await tap(tester, '3 本，24 章，2 KiB');
+    await tap(tester, '取消');
+    expect(workspace.restored, 0);
+    expect(workspace.discarded, 1);
+    await tap(tester, '3 本，24 章，2 KiB');
+    await tap(tester, '确认恢复');
+    await tap(tester, '知道了');
+    expect(workspace.restored, 1);
+    expect(workspace.discarded, 2);
+    await tap(tester, '备份操作', tooltip: true);
+    await tap(tester, '删除备份');
+    await tap(tester, '删除');
+    expect(workspace.backups, isEmpty);
+  });
+}

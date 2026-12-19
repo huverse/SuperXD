@@ -2,9 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:superxd/domain/background_task.dart';
 import 'package:superxd/domain/feature_flags.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_tracker_models.dart';
 
 void main() {
   final source = MangaSourceKey(
@@ -65,6 +68,75 @@ void main() {
       ContentRating.adults,
     ]);
     expect(UpdateStrategy.values, [UpdateStrategy.alwaysUpdate, UpdateStrategy.onlyFetchOnce]);
+  });
+
+  test('追踪服务以 syncId 识别，各自的状态码往返，只有两家可以联网', () {
+    const names = [
+      'MyAnimeList',
+      'AniList',
+      'Kitsu',
+      'Shikimori',
+      'Bangumi',
+      'Komga',
+      'MangaUpdates',
+      'Kavita',
+      'Suwayomi',
+      'Hikka',
+      'MangaBaka',
+      'Comick',
+    ];
+    for (final (i, name) in names.indexed) {
+      final provider = MangaTrackerProvider.fromSyncId(i + 1)!;
+      final live = provider.syncId == 5 || provider.syncId == 11;
+      expect(provider.displayName, name);
+      expect([
+        provider.supportsAuth,
+        provider.supportsSearch,
+        provider.supportsSync,
+        provider.supportsPrivate,
+      ], everyElement(live));
+      expect(provider.supportsDeleteRemote, isFalse);
+      for (final code in provider.statuses.keys) {
+        expect(provider.statusCode(provider.statusLabel(code)), code);
+      }
+    }
+    expect(MangaTrackerProvider.fromSyncId(13), isNull);
+    expect(MangaTrackerProvider.bangumi.statuses, {1: '想读', 2: '读过', 3: '在读', 4: '搁置', 5: '抛弃'});
+    expect(MangaTrackerProvider.mangaBaka.statuses, {1: '在读', 2: '已完成', 3: '暂停', 4: '抛弃', 5: '计划', 6: '重读', 7: '考虑中'});
+    expect(MangaTrackerProvider.hikka.statusLabel(0), '在读');
+    expect(MangaTrackerProvider.myAnimeList.statusLabel(7), '重读');
+    expect(MangaTrackerProvider.komga.statusLabel(1), '未读');
+  });
+
+  test('自动维护默认不调度，按最早到期唤醒，有本机备份时放宽网络约束', () {
+    const defaults = MangaMaintenancePreferences();
+    final now = DateTime.utc(2026, 1, 2, 12);
+    expect(defaults.toBackgroundDemand(now: now), isNull);
+    expect(defaults.copyWith(autoDownloadNewChapters: true).enabled, isFalse);
+    expect(defaults.autoDownloadNewChapters, isFalse);
+    expect(defaults.wifiOnly, isTrue);
+    expect(defaults.backupKeepCount, 4);
+    expect(defaults.copyWith(backupKeepCount: 0).backupKeepCount, 1);
+    expect(defaults.copyWith(backupKeepCount: 21).backupKeepCount, 10);
+    final online = defaults.copyWith(autoTrack: true, autoUpdate: true, lastTrackAt: now, lastUpdateAt: now);
+    expect(online.toBackgroundDemand(now: now)!.requiresNetwork, isTrue);
+    final combined = online.copyWith(
+      autoBackup: true,
+      lastBackupAt: now.subtract(const Duration(hours: 23, minutes: 45)),
+      lastSummary: '本机摘要',
+    );
+    final schedule = combined.toJson(includeSummary: false);
+    expect(schedule, isNot(contains('lastSummary')));
+    final prefs = MangaMaintenancePreferences.fromJson(schedule);
+    final demand = prefs.toBackgroundDemand(now: now)!;
+    expect(demand.consumer, BackgroundConsumerId.mangaMaintenance);
+    expect(demand.requiresNetwork, isFalse);
+    expect(demand.interval, MangaMaintenancePreferences.trackInterval);
+    expect(demand.delay, const Duration(minutes: 15));
+    expect(prefs.backupDue(now), isFalse);
+    expect(prefs.backupDue(now.add(demand.delay)), isTrue);
+    expect(prefs.toBackgroundDemand(now: now.add(const Duration(days: 2)))!.delay, Duration.zero);
+    expect(() => MangaMaintenancePreferences.fromJson({'lastTrackAt': '2026-01-02T12:00'}), throwsFormatException);
   });
 
   test('保留负值、零与 64 位极值，JSON 不隐式变成浮点数', () {
