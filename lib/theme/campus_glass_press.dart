@@ -18,11 +18,18 @@ class CampusGlassPress extends StatefulWidget {
     required this.builder,
     this.glowColor,
     this.rimAccent,
+    this.contained = false,
+    this.reveal,
   });
   final bool pressed;
   final double radius;
   final Color? glowColor;
   final Color? rimAccent;
+  // 嵌套在父玻璃面板/弹窗内的 ButtonStyleButton 受外层 Material(StadiumBorder, Clip.antiAlias) 裁剪：
+  // 禁止超界外扩与触点偏移，改为内收轻压（<= 1.0），避免裁切边框并在弹窗退场 OpacityLayer 下引发裁剪残影。
+  final bool contained;
+  // 所在浮层的显隐进度：退场淡出期间收起径向高光绘制，避免 OpacityLayer + ClipPath + clipRRect 叠层残影。
+  final Animation<double>? reveal;
   final Widget Function(BuildContext context, double contentScale) builder;
   @override
   State<CampusGlassPress> createState() => _CampusGlassPressState();
@@ -84,14 +91,17 @@ class _CampusGlassPressState extends State<CampusGlassPress>
     },
     onPointerMove: (event) => _updateTouch(event.localPosition),
     child: AnimatedBuilder(
-      animation: Listenable.merge([_progress, _touch]),
+      animation: Listenable.merge([_progress, _touch, widget.reveal]),
       builder: (context, _) {
         final progress = _progress.value;
-        final swell = 1 + campusGlassSwell * progress;
+        final contained = widget.contained;
+        final swell = contained
+            ? (1 - .03 * progress.clamp(0.0, 1.0))
+            : 1 + campusGlassSwell * progress;
         final touch = _touch.value;
         final size = _lastSize.isEmpty ? _currentSize() : _lastSize;
         var pull = Offset.zero;
-        if (touch != null && !size.isEmpty && progress.abs() >= .001) {
+        if (!contained && touch != null && !size.isEmpty && progress.abs() >= .001) {
           final dx = (touch.dx - size.width * .5) / 36.0;
           final dy = (touch.dy - size.height * .5) / 36.0;
           final clamped = progress.clamp(0.0, 1.15);
@@ -101,7 +111,9 @@ class _CampusGlassPressState extends State<CampusGlassPress>
           );
         }
         final glowColor = widget.glowColor;
-        final activeGlow = glowColor != null && progress > .001;
+        final reveal = widget.reveal;
+        final overlayFading = reveal != null && (reveal.value < .999 || reveal.status == AnimationStatus.reverse);
+        final activeGlow = glowColor != null && !overlayFading && progress > .001;
         final body = CustomPaint(
           foregroundPainter: !activeGlow
               ? null
@@ -114,7 +126,7 @@ class _CampusGlassPressState extends State<CampusGlassPress>
                 ),
           child: widget.builder(
             context,
-            (1 + campusGlassSwell / 2 * progress) / swell,
+            contained ? 1.0 : (1 + campusGlassSwell / 2 * progress) / swell,
           ),
         );
         return Transform.scale(

@@ -265,6 +265,76 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('实色弹窗操作按钮不叠加液态外扩与光斑，玻璃弹窗按压与退场不超界外扩', (tester) async {
+    campusGlassReady.value = true;
+    late BuildContext page;
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: CampusGlassScope(
+        mode: CampusGlassMode.full,
+        capped: false,
+        child: Scaffold(body: Builder(builder: (context) {
+          page = context;
+          return const SizedBox.expand();
+        })),
+      ),
+    ));
+
+    // 1. solid: true 实色弹窗（如修改教务密码、验证码）：取消/主操作使用色调/强调胶囊，绝不挂载 CampusGlassPress。
+    unawaited(showCampusDialog<void>(
+      context: page,
+      builder: (context) => CampusGlassDialog(
+        solid: true,
+        title: const Text('修改教务密码'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+          const FilledButton(onPressed: null, child: Text('确认修改')),
+        ],
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final solidCancel = find.widgetWithText(TextButton, '取消');
+    expect(find.descendant(of: solidCancel, matching: find.byType(CampusTonalSurface)), findsOneWidget);
+    expect(find.descendant(of: solidCancel, matching: find.byType(CampusGlassPress)), findsNothing);
+    expect(find.descendant(of: find.widgetWithText(FilledButton, '确认修改'), matching: find.byType(CampusProminentSurface)), findsOneWidget);
+    final holdSolid = await tester.startGesture(tester.getCenter(solidCancel));
+    await tester.pump(const Duration(milliseconds: 120));
+    final solidScale = tester.widget<Transform>(find.descendant(of: solidCancel, matching: find.byType(Transform)).first).transform.entry(0, 0);
+    expect(solidScale, lessThanOrEqualTo(1.0));
+    await holdSolid.up();
+    await tester.pump(const Duration(milliseconds: 40));
+    await tester.pumpAndSettle();
+    expect(find.byType(CampusGlassDialog), findsNothing);
+
+    // 2. solid: false 玻璃弹窗：按钮受外层 StadiumBorder 裁剪，按压内收 <= 1.0 且退场淡出时立刻收起径向光斑。
+    unawaited(showCampusDialog<void>(
+      context: page,
+      builder: (context) => CampusGlassDialog(
+        title: const Text('确认操作'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(context), child: const Text('确定')),
+        ],
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final glassCancel = find.widgetWithText(TextButton, '取消');
+    final press = tester.widget<CampusGlassPress>(find.descendant(of: glassCancel, matching: find.byType(CampusGlassPress)));
+    expect(press.contained, isTrue);
+    expect(press.reveal, isNotNull);
+    final holdGlass = await tester.startGesture(tester.getCenter(glassCancel));
+    await tester.pump(const Duration(milliseconds: 120));
+    final glassScale = tester.widget<Transform>(find.descendant(of: glassCancel, matching: find.byType(Transform)).first).transform.entry(0, 0);
+    expect(glassScale, lessThanOrEqualTo(1.0));
+    await holdGlass.up();
+    await tester.pump(const Duration(milliseconds: 60));
+    final paint = tester.widget<CustomPaint>(find.descendant(of: find.descendant(of: glassCancel, matching: find.byType(CampusGlassPress)), matching: find.byType(CustomPaint)).first);
+    expect(paint.foregroundPainter, isNull);
+    await tester.pumpAndSettle();
+    expect(find.byType(CampusGlassDialog), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('五主题长文大字号及无障碍不溢出，圆按钮等宽高且可读屏', (tester) async {
     await tester.binding.setSurfaceSize(const Size(320, 640));
     addTearDown(() => tester.binding.setSurfaceSize(null));
