@@ -1,0 +1,228 @@
+import 'package:flutter/material.dart';
+
+import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/manga/manga_migration_page.dart';
+import 'package:superxd/toolbox/manga/manga_paged_list.dart';
+import 'package:superxd/toolbox/manga/manga_parts.dart';
+import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_ui.dart';
+import 'package:superxd/toolbox/toolbox_runtime.dart';
+
+typedef _Groups = ({List<MangaSourceGroup> sources, List<MangaMigrationRecord> history});
+
+class MangaMigrationView extends StatefulWidget {
+  const MangaMigrationView({
+    super.key,
+    required this.runtime,
+    required this.service,
+    required this.controller,
+    this.active = true,
+  });
+
+  final ToolboxRuntime runtime;
+  final MangaService service;
+  final ScrollController controller;
+  final bool active;
+
+  @override
+  State<MangaMigrationView> createState() => _MangaMigrationViewState();
+}
+
+class _MangaMigrationViewState extends State<MangaMigrationView> {
+  late Future<_Groups> _groups = _load();
+  MangaMigrationRecord? _undoing;
+  MangaSourceGroup? _opening;
+  bool get _busy => _undoing != null || _opening != null;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.service.addListener(_reload);
+  }
+
+  @override
+  void didUpdateWidget(MangaMigrationView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) _groups = _load();
+  }
+
+  @override
+  void dispose() {
+    widget.service.removeListener(_reload);
+    super.dispose();
+  }
+
+  Future<_Groups> _load() => readMangaData(() async {
+    final workspace = widget.service.workspace;
+    return (sources: await workspace.librarySources(), history: await workspace.migrationHistory());
+  });
+
+  void _reload() {
+    if (!widget.active) return;
+    setState(() {
+      _groups = _load();
+    });
+  }
+
+  Future<void> _select(MangaSourceGroup source) async {
+    if (_busy) return;
+    final service = widget.service;
+    final runtime = widget.runtime;
+    final id = await showCampusSheet<int>(
+      context: context,
+      builder: (sheet) => MangaSheet(
+        title: '从「${source.name}」选择漫画',
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: source.count * (56 + campusLineGrowth(sheet, style: Theme.of(sheet).textTheme.bodyLarge)) + CampusGap.large,
+          ),
+          child: MangaPagedList<MangaLibraryEntry>(
+            service: service,
+            searching: false,
+            hint: '选择漫画',
+            load: (_, offset, limit) => service.workspace.library(sourceId: source.sourceId, offset: offset, limit: limit),
+            emptyBuilder: (_, _) => const Center(child: Text('还没有收藏的漫画')),
+            sliverBuilder: (_, books) => SliverList.builder(
+              itemCount: books.length,
+              itemBuilder: (_, index) {
+                final book = books[index];
+                return ListTile(
+                  key: ValueKey(book.id),
+                  leading: const CampusIcon(CampusIcons.manga),
+                  title: Text(book.title, maxLines: 2, overflow: TextOverflow.ellipsis),
+                  trailing: const CampusIcon(CampusIcons.next),
+                  onTap: () => Navigator.pop(sheet, book.id),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    if (!mounted || id == null) return;
+    setState(() => _opening = source);
+    try {
+      final book = await service.workspace.manga(id);
+      if (!mounted || !widget.active || ModalRoute.of(context)?.isCurrent != true) return;
+      if (book == null || !book.favorite || book.data.source != source.sourceId) {
+        showCampusToast(context, '书目已变更，请重新选择');
+        _reload();
+        return;
+      }
+      await Navigator.push(
+        context,
+        CampusPageRoute<void>(
+          builder: (_) => MangaMigrationPage(runtime: runtime, service: service, book: book),
+        ),
+      );
+    } catch (error, stack) {
+      if (mounted) showMangaError(context, error, stack, message: '读取书目失败');
+    } finally {
+      if (mounted) setState(() => _opening = null);
+    }
+  }
+
+  Future<void> _undo(MangaMigrationRecord record) async {
+    if (_busy) return;
+    final ok = await showCampusConfirm(
+      context,
+      title: '撤销迁移？',
+      message: '将撤销《${record.title}》从「${record.fromSource}」到「${record.toSource}」的迁移。',
+      action: '确认撤销',
+      destructive: true,
+    );
+    if (!mounted || !ok) return;
+    setState(() => _undoing = record);
+    final service = widget.service;
+    try {
+      await service.workspace.rollbackMigration(record.migrationId);
+      service.refresh();
+      if (mounted && widget.active) showCampusToast(context, '已撤销迁移');
+    } catch (error, stack) {
+      if (mounted) {
+        showMangaError(context, error, stack, message: mangaRemoteError(error, '无法撤销，请核对书目及后续迁移'));
+      }
+    } finally {
+      if (mounted) setState(() => _undoing = null);
+    }
+  }
+
+  Widget _history(MangaMigrationRecord record) {
+    final time = record.migratedAt == 0
+        ? null
+        : formatCampusRelative(DateTime.fromMillisecondsSinceEpoch(record.migratedAt, isUtc: true).toIso8601String());
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.medium),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(record.title, style: Theme.of(context).textTheme.titleMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
+                Text(
+                  ['${record.fromSource} → ${record.toSource}', ?time].join('\n'),
+                  style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: CampusGap.small),
+          mangaAction('撤销', CampusIcons.undo, _busy ? null : () => _undo(record), busy: _undoing == record),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<_Groups>(
+    future: _groups,
+    builder: (context, snapshot) {
+      if (snapshot.hasError) return CampusLoadError(message: '读取迁移记录失败', onRetry: _reload);
+      final data = snapshot.data;
+      if (data == null) return const CampusLoading(label: '读取中');
+      return CustomScrollView(
+        key: const PageStorageKey('manga-migration'),
+        controller: widget.controller,
+        slivers: [
+          if (data.sources.isEmpty)
+            const SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.all(CampusGap.section),
+                child: Center(child: Text('还没有可迁移的漫画')),
+              ),
+            )
+          else
+            MangaBrowseSection<MangaSourceGroup>(
+              title: '选择图源',
+              items: data.sources,
+              keyOf: (source) => ValueKey(source.sourceId),
+              row: (source) => MangaSettingRow(
+                icon: source.sourceId.isLocal ? CampusIcons.folder : CampusIcons.web,
+                label: source.name,
+                summary: '${source.count} 本',
+                onTap: _busy ? null : () => _select(source),
+                trailing: _opening == source ? const CampusLoader(size: 20) : null,
+              ),
+            ),
+          MangaBrowseSection<MangaMigrationRecord>(
+            title: '最近迁移',
+            items: data.history,
+            keyOf: (item) => ValueKey(item.migrationId),
+            indent: CampusGap.large,
+            row: _history,
+          ),
+          const CampusScrollTail(),
+        ],
+      );
+    },
+  );
+}

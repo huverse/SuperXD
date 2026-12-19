@@ -157,7 +157,7 @@ void main() {
         await db.raw.setVersion(from);
         await db.close();
         await db.open(mustExist: true);
-        expect(await db.raw.getVersion(), 7);
+        expect(await db.raw.getVersion(), 8);
         expect((await db.categories()).singleWhere((c) => c.id == id).name, '归档');
         expect((await db.readerPreferences()).incognito, old == 2);
         for (final table in tables) {

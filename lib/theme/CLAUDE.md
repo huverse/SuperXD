@@ -31,6 +31,8 @@
     - CampusDialogRoute 遮罩只压暗，保留面板玻璃。法务和模块同意弹窗用 waitForCampusRouteSettle 等页面或切栏落定。弹窗与弹层经 CampusOverlayDepthRoute 记深度。
     - showCampusToast 在根 Overlay 同时只放一条。CampusToastAnchor 只包常驻底栏或按钮。胶囊可点、横划或下划关闭，按住暂停，四周点穿，进出不裁阴影。读屏开着时有操作的提示不自动消失。新页面或浮层出现时收起，正常操作后用 hideCampusToast 撤过时提示。
     - showCampusSheet 用 CampusSheetPanel。短内容贴合，默认约 62% 屏高，轻点或上拉指示条展开至 88%。键盘出现时解除半高上限并整体上移，决策见类上。需要预览底层内容时可用 modalBarrierColor 调整遮罩。
+  - animated_branches.dart 的 AnimatedBranches 保持分支状态，进出两页并排平移，iOS、减少动画与被覆盖时直接切换。人工决策见 didUpdateWidget。
+  - campus_navigation_bar.dart 的 CampusNavigationBar 按 CampusNavItem 列表等分悬浮底栏，提供可选图标形变、角标和读屏提示。拖动预览、松手提交，光随指动与果冻物理沿用主壳的人工决策。
   - campus_side_drawer.dart 的 CampusSideDrawer 支持按钮、右滑开启，跟手平移，按位置和速度以临界阻尼收尾。未合拢时裁剪壳页和遮罩，完全打开只持有 campusDecorPaused。点击余下页面、左滑或返回关闭。expand 全屏先收回，shift 同步原生底栏，dismissWhenCovered 在完全覆盖后合上。
   - campus_rolling_text.dart：数字滚动 CampusRollingText（同 iOS 实时活动的数字过渡）：只有变了的位滚动，倒数时方向相反，位按右对齐，减少动画时直接换；可带 strutStyle（数字和小一号的单位排一行、按单位那行定高时用，今天页此刻条）。
   - campus_marquee.dart 的 CampusMarquee 只让放不下的单行文字滚动。停留后匀速首尾相接，达到 rounds 停在开头。宽度、内容或动效资格变化时重置。静止渐隐末尾，禁用动效时用 child 或省略。
@@ -49,7 +51,7 @@
   - campus_glass_probe.dart 的 CampusGlassProbe 在安卓前台无遮挡且底栏可见、档位稳定两秒后通过 PixelCopy 采样。近黑像素达到 97% 才报损坏、关闭并提示。正常档本进程不重测，隐藏时重置等待，iOS 与测试不接入。
   - campus_glass_material.dart 按导航、控件、浮层及配色生成 campusLightGlassSpec。简化档只留轻模糊与细边，单层采样。开关和滑杆用 campusGlassSettings。改底色或提亮后，所有配色深浅两套的文字对比度至少 4.5:1。
   - campus_glass_blend.dart：玻璃换档的过渡 CampusGlassBlend：玻璃内容层最底下铺同形状实色盖板，渐显到不透明后才换档、再渐隐。
-  - campus_glass_surface.dart：按钮与手势反馈共用的玻璃材质 CampusGlassSurface、浮层面板 CampusOverlayGlass、浮层显隐 CampusOverlayReveal 与控件出现消失 CampusGlassPresence（AnimatedOpacity 的玻璃版）。
+  - campus_glass_surface.dart 提供 CampusGlassSurface、CampusOverlayGlass、CampusOverlayReveal 与 CampusGlassPresence。共用一个面板时用 CampusGlassPresence.content 只切换无玻璃的前景图文。
   - campus_glass_button.dart 的 CampusGlassButtonSurface 视觉约 38dp、触区至少 48dp。导航用玻璃，内容用 CampusTonalSurface 或 CampusProminentSurface。_CampusButtonBox 保持子状态和树深，静息不挂控制器。CampusGlassCircleButton 限顶栏与悬浮。每屏或弹窗一个主操作，四级为强调、警示、普通、中性。句中用 campusLink。色调底文字至少 4.5:1。
   - campus_paste_button.dart：跨端「粘贴」按钮 CampusPasteButton。安卓与 iOS 走标准 Clipboard.getData 并在空剪贴板给轻提示；鸿蒙（campusOhos）遵循免受限 ACL 路线，在路由落定、无浮层遮挡且按钮完全位于安全视口内时，将按钮精确视觉胶囊坐标与不透明实底色同步至 superxd/paste_button（原生侧 SuperXdPasteButtonPlugin.ets 与 Index.ets）原位叠加系统 PasteButton 安全控件一步直粘，滚出视口、转场或浮层覆盖时自动撤下叠加并露出 Flutter 占位按钮。
   - campus_pull_button.dart：下拉触发的顶栏按钮 CampusPullButton（侧栏右上角的搜索）：平时是顶栏玻璃圆钮，往下拉时沿圆周描一圈激活色，到位铺满激活色、展开成带名字的胶囊；换图标时原地转过去；激活色画在玻璃上面一层，不给玻璃套半透明祖先；减少动画时不展开、不描圈。
@@ -71,7 +73,7 @@
   - scroll_anchor.dart：滚动锚定 CampusAnchoredScrollController：hold 之后，整页重新排版（字号过渡、换字体）时在滚动区排版的同一帧里校正滚动位置，锚点停在原来的屏幕位置；过了最短时长还要等到一次不用校正、内容尺寸不再变的排版才放开（慢设备上过渡的最后一帧会晚到），最晚 settleLimit；手指一按或代码滚动就放开，到顶或到底校正不了的部分照常移动；越界回弹与低速收尾时不屏蔽子视图点击，只高速惯性飞滚时先刹停列表。界面页的字号与字体选项在用。
   - status_bar_scroll.dart：iOS 点状态栏回顶 CampusStatusBarScroll（组合根套在 MaterialApp.builder 里）：系统经 WidgetsBindingObserver.handleStatusBarTap 交来点按，分支页的滚动区挂在各自路由上、壳层 Scaffold 收不到，所以记住最近拖过的竖向滚动区，把它滚回开头（倒序列表是视觉上的顶端）；它不在最上层路由或分支不可见时不动。scrollToTop 给 iOS 再点当前底栏项时用。
   - scroll_edge_fade.dart 的 campusScrollPadding 和 CampusScrollTail 保留底部手势条空间。页面滚动区延伸到底，不套 SafeArea 底边。CampusScrollFade 覆盖常规滚动页面，弹窗、弹层、玻璃开关或视频子树除外。倒序列表按视觉上缘，首帧同步视口度量，短页不建渐隐层。
-  - ScrollEdgeFade 只渐隐内容。默认云雾且仅二维平移时用屏幕对齐的逆透明薄条，跟随 CampusSlideMotion。壁纸、其他变换、弹窗或高对比度回退 dstIn。无悬浮栏时仅下方还有内容才淡出，排版校正后帧尾再对齐。
+  - ScrollEdgeFade 只渐隐内容。默认云雾且仅二维平移时用屏幕对齐的逆透明薄条，跟随 CampusSlideMotion。壁纸、其他变换、弹窗或自绘头图（fogVeil 关闭）回退 dstIn，高对比度禁用渐隐。无悬浮栏时仅下方还有内容才淡出，排版校正后帧尾再对齐。
   - third_party_licenses.dart：registerCampusLicenses 把本项目 GPL-3.0 全文、第三方声明和两套字体许可注册进 LicenseRegistry。
 
 # 关键规则
@@ -91,6 +93,7 @@
 
 # 测试
 
+- navigation_drag_test.dart 覆盖底栏拖动、光随指动、弹性回位、栏目数变化与同一面板内的操作条切换。campus_glass_test.dart 检查自绘头图切换渐隐方式时保留滚动位置。
 - campus_smart_reach_test.dart：握姿订阅、动画、嵌套分享、动态启用与页面载荷和临时文件生命周期。
 - 玻璃与按钮：campus_glass_test.dart（含关闭档实色与显示自检、暂不可用的选择标签）、campus_glass_button_test.dart、campus_glass_menu_test.dart（锚点、限高、危险操作分隔、高对比度与下拉交互）。native_glass_test.dart 覆盖鸿蒙菜单和弹窗自绘、日期与外观通道，test_native_ui.mjs 覆盖原生日期颜色与回调、外观和材质能力。iOS 的系统组件分支也在 native_glass_test.dart（按 iOS 跑：系统弹窗、菜单的参数，开关滑杆与磨砂档、不建平台视图，系统底栏随推入与浮层交给原生的位置与显隐；原生长什么样只能在 iPhone 上看）。
 - 背景、配色与深色：atmosphere_test.dart（含 iOS 云雾每秒约 20 次、低电量停住、没人操作 8 秒停住与一碰接着走（漾开照旧有节拍）、半分辨率贴图同直接画对照、颗粒拼贴同逐点画对照）、dark_mode_test.dart（含提醒文字色、选中着色、标签色与激活色文字的对比度）、wallpaper_test.dart。

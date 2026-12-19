@@ -311,6 +311,7 @@ void main() {
     await tap(tester, '验证并连接');
     expect(workspace.accounts.single.provider, _bangumi);
     expect(display.guards.last, (display.guards.first.$1, false));
+    expect(tester.getTopLeft(find.text('已连接')).dy, lessThan(tester.getTopLeft(find.text('直连追踪服务')).dy));
     await tap(tester, '账号操作', tooltip: true);
     await tap(tester, '断开账号');
     await tap(tester, '断开账号');
@@ -380,6 +381,7 @@ void main() {
       ),
     );
     expect(find.text('仅保留迁移记录'), findsOneWidget);
+    expect(find.text('连接账号'), findsNothing);
     expect(find.textContaining('计划，第 4.5 章'), findsOneWidget);
     await tap(tester, '搜索并绑定');
     await tap(tester, '搜索');
@@ -417,6 +419,11 @@ void main() {
   testWidgets('周日开头的 366 日热力图可点选任意一天', (tester) async {
     await open(tester, MangaStatsPage(service: service), narrow: true);
     expect(find.text('近 366 天（北京时间）'), findsOneWidget);
+    expect(find.text('阅读统计'), findsOneWidget);
+    final duration = tester.getTopLeft(find.text('1 分 2 秒')).dy;
+    for (final metric in ['阅读页数', '完成章节', '活跃天数', '当前连续']) {
+      expect(tester.getTopLeft(find.text(metric)).dy, greaterThan(duration));
+    }
     final grid = find.byKey(const ValueKey('manga-heatmap'));
     await tester.ensureVisible(grid);
     await tester.pumpAndSettle();

@@ -124,6 +124,8 @@ final class MangaLibraryPreferences {
     this.descending = false,
     this.unread = MangaFilter.any,
     this.started = MangaFilter.any,
+    this.downloaded = MangaFilter.any,
+    this.downloadedOnly = false,
     this.bookmarked = MangaFilter.any,
     this.completed = MangaFilter.any,
     this.randomSeed = 0,
@@ -134,6 +136,10 @@ final class MangaLibraryPreferences {
   final bool descending;
   final MangaFilter unread;
   final MangaFilter started;
+  final MangaFilter downloaded;
+
+  /// 设备级开关优先于书架筛选。仅本机库单独读写，不参与侧车交换。
+  final bool downloadedOnly;
   final MangaFilter bookmarked;
   final MangaFilter completed;
   final int randomSeed;
@@ -144,6 +150,8 @@ final class MangaLibraryPreferences {
     'descending': descending ? 1 : 0,
     'unread': unread.name,
     'started': started.name,
+    // 沿用旧侧车的默认字节，升级后首次检查不会因新字段误判本机变化。
+    if (downloaded != MangaFilter.any) 'downloaded': downloaded.name,
     'bookmarked': bookmarked.name,
     'completed': completed.name,
     'random_seed': randomSeed,
@@ -160,6 +168,7 @@ final class MangaLibraryPreferences {
       descending: row['descending'] == 1,
       unread: option('unread', MangaFilter.values, defaults.unread),
       started: option('started', MangaFilter.values, defaults.started),
+      downloaded: option('downloaded', MangaFilter.values, defaults.downloaded),
       bookmarked: option('bookmarked', MangaFilter.values, defaults.bookmarked),
       completed: option('completed', MangaFilter.values, defaults.completed),
       randomSeed: switch (row['random_seed']) {
@@ -175,6 +184,8 @@ final class MangaLibraryPreferences {
     bool? descending,
     MangaFilter? unread,
     MangaFilter? started,
+    MangaFilter? downloaded,
+    bool? downloadedOnly,
     MangaFilter? bookmarked,
     MangaFilter? completed,
     int? randomSeed,
@@ -184,6 +195,8 @@ final class MangaLibraryPreferences {
     descending: descending ?? this.descending,
     unread: unread ?? this.unread,
     started: started ?? this.started,
+    downloaded: downloaded ?? this.downloaded,
+    downloadedOnly: downloadedOnly ?? this.downloadedOnly,
     bookmarked: bookmarked ?? this.bookmarked,
     completed: completed ?? this.completed,
     randomSeed: randomSeed ?? this.randomSeed,
@@ -224,6 +237,7 @@ final class MangaLibraryEntry {
     this.totalCount = 0,
     this.readCount = 0,
     this.unreadCount = 0,
+    this.offlineCount = 0,
     this.bookmarkCount = 0,
     this.latestUpload = 0,
     this.chapterFetchedAt = 0,
@@ -249,6 +263,7 @@ final class MangaLibraryEntry {
   final int totalCount;
   final int readCount;
   final int unreadCount;
+  final int offlineCount;
   final int bookmarkCount;
 
   /// 时间以 UTC 毫秒表示，0 表示暂无记录。
@@ -284,6 +299,10 @@ final class MangaRecord {
     this.coverPath,
     this.customCover = false,
     this.recentChapterId,
+    this.recentChapterName,
+    this.recentChapterNumber,
+    this.totalCount = 0,
+    this.unreadCount = 0,
     this.categoryIds = const {},
     this.scanlators = const {},
     this.tracks = const [],
@@ -302,6 +321,10 @@ final class MangaRecord {
 
   /// 最近阅读的可见章节，可能不在详情页当前加载的范围内。
   final int? recentChapterId;
+  final String? recentChapterName;
+  final double? recentChapterNumber;
+  final int totalCount;
+  final int unreadCount;
   final Set<int> categoryIds;
   final Set<String> scanlators;
   final List<MangaTrackRecord> tracks;
@@ -359,4 +382,80 @@ final class MangaHistoryRecord {
   final int readAt;
   final int readDuration;
   final String? coverPath;
+}
+
+/// 未筛选的收藏摘要。时刻按 UTC 毫秒，0 表示尚无记录。
+final class MangaModuleOverview {
+  const MangaModuleOverview({
+    this.totalCount = 0,
+    this.categoryCounts = const {},
+    this.lastCheckedAt = 0,
+    this.lastExportAt = 0,
+    this.lastSyncedAt = 0,
+    this.syncConflict = false,
+    this.unreadUpdates = 0,
+    this.pinnedSourceIds = const {},
+    this.recentSourceIds = const [],
+  });
+
+  final int totalCount;
+  final Map<int, int> categoryCounts;
+  final int lastCheckedAt;
+  final int lastExportAt;
+  final int lastSyncedAt;
+  final bool syncConflict;
+  final int unreadUpdates;
+  final Set<String> pinnedSourceIds;
+  final List<String> recentSourceIds;
+}
+
+final class MangaUpdateEntry {
+  const MangaUpdateEntry({
+    required this.mangaId,
+    required this.chapterId,
+    required this.title,
+    required this.chapterName,
+    required this.fetchedAt,
+    this.coverPath,
+    this.read = false,
+    this.offline = false,
+    this.local = false,
+  });
+
+  final int mangaId;
+  final int chapterId;
+  final String title;
+  final String chapterName;
+  final int fetchedAt;
+  final String? coverPath;
+  final bool read;
+  final bool offline;
+  final bool local;
+}
+
+final class MangaSourceGroup {
+  const MangaSourceGroup({required this.sourceId, required this.name, required this.count});
+  final MihonSourceId sourceId;
+  final String name;
+  final int count;
+}
+
+final class MangaMigrationRecord {
+  const MangaMigrationRecord({
+    required this.migrationId,
+    required this.originalId,
+    required this.targetId,
+    required this.title,
+    required this.fromSource,
+    required this.toSource,
+    required this.migratedAt,
+  });
+
+  final int migrationId;
+  final int originalId;
+  final int targetId;
+  final String title;
+  final String fromSource;
+  final String toSource;
+  final int migratedAt;
 }

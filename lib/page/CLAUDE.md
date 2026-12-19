@@ -7,8 +7,7 @@
 # 文件职责
 
 - 壳层与导航：
-  - shell_page.dart：底栏壳 ShellPage（今天、服务、消息、我的四个分支；在别的分支按返回先回今天，[人工决策] 在文件内）与可拖动底栏 DragNavigationBar：悬浮在安全区之上，内容延伸到玻璃下方，底栏占位作为各页的底部安全区；栏高标准字号下 58、加上下各 4 的外边距共 66（11-26 由 80 压下来），字号变大时只按文字那一行实际多出的高度长、文字最多放大 1.3 倍（同 Material 3 NavigationBar），图标与留白不随字号放大（heightOf，11-25 与 11-26 的 [人工决策] 在类上）；底栏全面采用华为鸿蒙 6 HdsTabs 果冻弹性物理 + pointLight（IlluminatedType.BORDER_CONTENT，12-06 [人工决策] 在类上）：按下整条悬浮玻璃栏轻盈鼓起、纵向与越界横向跟手呈保体积橡皮筋果冻拉伸、松手欠阻尼Q弹回位（常驻 Transform 在静息态传单位阵零额外图层、不重挂玻璃子树），当前/悬停项带轻盈浮起放大，静息态去掉死板内层选中胶囊框并以鲜明激活色 navAccent 直染填充图标与半粗体文字（高对比度模式下绘清晰轮廓框），触控、按住与滑动全程零延迟在独立 RepaintBoundary 画布上绘制耦合速度拉伸的液态果冻水滴核、激活色体积漫射光晕与跑道边缘流光，零折射着色器、滑动帧零子树重建；键盘弹出时底栏原地 Offstage 隐藏并停掉节拍、不拆掉玻璃树；「消息」带私信未读角标，「我的」在有没读的开发者的话时带一个不计数的小圆点（dots，未读状态没变时不重建底栏）。iOS 26 起换成挂在 Flutter 视图上的系统底栏 NativeTabBar（theme/native_glass.dart；iOS 16–18 用同安卓的自绘底栏，只是再点当前项同 iOS，[人工决策] 见 campusSystemTabBar），角标与小圆点照旧，拖动与悬浮由系统做，内容按系统报来的总高留位置，开屏走完（revealed）才出现；两端底栏都是提示条的锚点（theme 的 CampusToastAnchor），提示条停在底栏上方；再点当前项回到这一栏首页、已在首页时滚回顶部（[人工决策] 在 onSelected）。鸿蒙窗口至少 840dp 且有侧栏时，side_drawer.dart 常驻左侧并在栏内搜索，右侧使用自绘底栏。其他情况下给了 drawer 时整个壳包进侧栏 theme 的 CampusSideDrawer（只在今天这一栏能拉出，系统底栏跟着侧栏的位移走）。 鸿蒙底栏监听原生 API 版本，晚于首次构建收到时保留当前分支切换到 HdsTabs，shell_layout_test.dart 守护。
-  - animated_branches.dart：分支切换 AnimatedBranches，保留每个分支的 Navigator；进出两页整屏并排平移且运动期显式裁剪在分支视口内（静息态 Clip.none 零额外图层），不淡入淡出（页内玻璃在半透明图层下取不到背景）。iOS 上直接切换、不滑动（[人工决策] 在 didUpdateWidget）；底栏壳被推入的页面盖着或切栏半途被新推入页覆盖时也立即收束直接切换，只让上面那页走转场（11-23 全应用切换走查）。
+  - shell_page.dart 的 ShellPage 管四个分支、返回与再选、侧栏、系统底栏切换、角标与安全区。DragNavigationBar 保留主壳的人工决策，向主题层传四栏数据，手势和绘制见 lib/theme/CLAUDE.md。
   - section_pages.dart 的服务页列学业、百宝箱、游乐场。我的页可回弹，仅头像卡、应用账号、界面和关于。头像写姓名，未知才写学号。配置中转后 AppAccountRow 显示登录状态和新信提示。SectionTitleBar 按标题实高增高。
 - 私信（只有分享卡片，没有文字聊天）：
   - message_page.dart 只显示私信，面对面入口常在。按登录、联网、开启、接管与暂时失败提供原地操作。接管须说明旧设备停用、好友可见和历史不迁移，见 social/social_service.dart。开启前展示数据处理说明与隐私政策。好友按活动排序，增删局部过渡，时间与角标各在对应行末。

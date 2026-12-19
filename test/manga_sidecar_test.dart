@@ -158,6 +158,21 @@ void main() {
     expect(keys.values.single, contains('wrong'));
   });
 
+  test('下载总开关不参与侧车，默认筛选保持旧版同步内容，非默认三态可交换', () {
+    const current = MangaLibraryPreferences(downloadedOnly: true);
+    final payload = const MangaSidecarPayload(libraryPref: current).toJson();
+    final exported = payload['libraryPref']! as Map<String, Object>;
+    expect(exported.keys, [
+      'view_mode', 'sorting', 'descending', 'unread', 'started', 'bookmarked', 'completed', 'random_seed',
+    ]);
+    exported['downloaded'] = 'include';
+    exported['downloaded_only'] = 1;
+    final incoming = MangaSidecarPayload.fromJson(payload).libraryPref!;
+    expect(incoming.downloaded, MangaFilter.include);
+    expect(incoming.downloadedOnly, isFalse);
+    expect(incoming.toJson()['downloaded'], 'include');
+  });
+
   test('按书章稳定标识合并，阅读日逐项取最大值，不恢复自动授权，不关闭本机隐身', () async {
     final db = MangaDatabase(inMemoryDatabasePath);
     await db.open();
@@ -167,6 +182,7 @@ void main() {
       await db.raw.insert('chapter', {'id': id, 'manga_id': id, 'remote_url': 'ch', 'name': '样本章'});
     }
     await db.saveReaderPreferences(const MangaReaderPreferences(incognito: true));
+    await db.savePreferences(const MangaLibraryPreferences(downloadedOnly: true));
     await db.raw.insert('manga_reading_daily', {
       'day': '2026-01-01',
       'pages_read': 10,
@@ -187,6 +203,9 @@ void main() {
     await db.applySidecarPayload(incoming);
     final result = await db.extractSidecarPayload();
     expect(result.libraryPref!.view, MangaViewMode.list);
+    expect((await db.preferences()).downloadedOnly, isTrue);
+    expect(result.libraryPref!.downloadedOnly, isFalse);
+    expect(result.libraryPref!.toJson(), isNot(contains('downloaded_only')));
     expect(result.readerPref!.cropBorders, isTrue);
     expect(result.readerPref!.incognito, isTrue);
     expect(result.chapterAnchors['1::sample::ch']!.half, PageHalf.left);

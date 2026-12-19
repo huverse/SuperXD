@@ -14,7 +14,7 @@ import 'package:superxd/domain/manga_widget.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/page/share_card_view.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
-import 'package:superxd/toolbox/manga/manga_share_sheet.dart';
+import 'package:superxd/toolbox/manga/manga_shared_list_page.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
@@ -86,6 +86,7 @@ void main() {
       initialLocation: '/login',
       routes: [
         GoRoute(path: '/login', builder: (_, _) => const Text('登录')),
+        GoRoute(path: '/toolbox', builder: (_, _) => const Text('百宝箱')),
         GoRoute(path: '/toolbox/manga', builder: (context, _) => runtime.module('manga')!.builder!(context)),
       ],
     );
@@ -102,6 +103,13 @@ void main() {
     router.pop();
     await tester.pumpAndSettle();
     expect(find.text('登录'), findsOneWidget);
+    shortcuts.open('nav.manga');
+    openShortcut(router, shortcuts.pending, home: '/login');
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(find.text('百宝箱'), findsOneWidget);
     router.go('/toolbox/manga');
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));

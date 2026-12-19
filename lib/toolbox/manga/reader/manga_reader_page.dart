@@ -36,6 +36,7 @@ class MangaReaderPage extends StatefulWidget {
     required this.chapterId,
     this.filter = const MangaChapterFilter(sort: MangaChapterSort.number),
     this.incognito,
+    this.restart = false,
     this.onClosed,
   });
 
@@ -44,6 +45,7 @@ class MangaReaderPage extends StatefulWidget {
   final int chapterId;
   final MangaChapterFilter filter;
   final bool? incognito;
+  final bool restart;
   final Future<void> Function()? onClosed;
 
   @override
@@ -60,6 +62,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
     chapterId: widget.chapterId,
     filter: widget.filter,
     incognito: widget.incognito,
+    restart: widget.restart,
     onError: (message) {
       if (mounted && !_leaving) showCampusToast(context, message);
     },
@@ -387,6 +390,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
       saveSession: widget.service.workspace.saveSourceSession,
     );
     if (!done || !mounted || _leaving || !_foreground) return;
+    widget.service.setNeedsVerification(request.sourceId, false);
     if (page == null && request == _reader.chapterChallenge) {
       await request.retry(_reader.load);
     } else if (page != null && request == _reader.pageChallenge(page)) {
@@ -408,7 +412,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
             );
     } else if (_windowFailed || _privacyFailed) {
       body = CampusLoadError(
-        message: _privacyFailed ? '无法开启隐身保护' : '无法设置阅读窗口',
+        message: _privacyFailed ? '无法开启无痕保护' : '无法设置阅读窗口',
         onRetry: () => setState(() {
           if (_windowFailed) {
             _window = null;

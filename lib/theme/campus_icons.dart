@@ -48,6 +48,12 @@ abstract final class CampusIcons {
   static const episodes = LucideIcons.listVideo;
   static const manga = LucideIcons.bookMarked;
   static const bookmark = LucideIcons.bookmark;
+  static const library = LucideIcons.library;
+  static const compass = LucideIcons.compass;
+  static const folder = LucideIcons.folder;
+  static const cloudOff = LucideIcons.cloudOff;
+  static const hatGlasses = LucideIcons.hatGlasses;
+  static const shieldAlert = LucideIcons.shieldAlert;
   // 百宝箱的「生活」（校园生活服务，子模块列表）与住理生活的优惠券、订单。
   static const life = LucideIcons.houseHeart;
   static const coupon = LucideIcons.ticketPercent;

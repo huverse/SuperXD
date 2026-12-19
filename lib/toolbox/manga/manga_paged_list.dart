@@ -10,7 +10,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 
-/// 书架与历史共享按需加载和搜索。每次只取下一页，单次驻留有上限。
+/// 书架、历史与更新共享按需加载。每次只取下一页，单次驻留有上限。
 class MangaPagedList<T> extends StatefulWidget {
   const MangaPagedList({
     super.key,
@@ -22,6 +22,8 @@ class MangaPagedList<T> extends StatefulWidget {
     required this.emptyBuilder,
     this.header,
     this.filter,
+    this.controller,
+    this.active = true,
     this.searchEnabled = true,
   });
 
@@ -33,6 +35,8 @@ class MangaPagedList<T> extends StatefulWidget {
   final Widget Function(BuildContext context, String query) emptyBuilder;
   final Widget? header;
   final Object? filter;
+  final ScrollController? controller;
+  final bool active;
   final bool searchEnabled;
 
   @override
@@ -45,30 +49,48 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
   final _items = <T>[];
   final _search = TextEditingController();
   final _focus = FocusNode();
-  final _scroll = ScrollController(keepScrollOffset: false);
+  late ScrollController _scroll;
   Timer? _debounce;
   String _query = '';
   int _start = 0;
   int _generation = 0;
+  late int _restoreRevision;
   bool _more = true;
   bool _failed = false;
   bool _loading = false;
+  bool _dirty = false;
 
   @override
   void initState() {
     super.initState();
+    _restoreRevision = widget.service.restoreRevision;
     widget.service.addListener(_reload);
     _search.addListener(_changed);
-    _scroll.addListener(_nearEnd);
+    _attach();
     if (widget.searching) _focus.requestFocus();
     unawaited(_load());
+  }
+
+  void _attach() {
+    _scroll = widget.controller ?? ScrollController(keepScrollOffset: false);
+    _scroll.addListener(_nearEnd);
+  }
+
+  void _detach(ScrollController? controller) {
+    _scroll.removeListener(_nearEnd);
+    if (controller == null) _scroll.dispose();
   }
 
   @override
   void didUpdateWidget(MangaPagedList<T> oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.controller != oldWidget.controller) {
+      _detach(oldWidget.controller);
+      _attach();
+    }
     if (widget.service != oldWidget.service) {
       oldWidget.service.removeListener(_reload);
+      _restoreRevision = widget.service.restoreRevision;
       widget.service.addListener(_reload);
     }
     if (widget.searching != oldWidget.searching) {
@@ -81,6 +103,8 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     }
     if (widget.service != oldWidget.service || widget.filter != oldWidget.filter || (!widget.searching && _query.isNotEmpty)) {
       _refresh();
+    } else if (_dirty && widget.active) {
+      _reload();
     }
   }
 
@@ -89,7 +113,7 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     _debounce?.cancel();
     widget.service.removeListener(_reload);
     _search.dispose();
-    _scroll.dispose();
+    _detach(widget.controller);
     _focus.dispose();
     super.dispose();
   }
@@ -103,6 +127,14 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
   // 书签和笔记等原地更新不改变搜索范围。旧列表保留到新数据到齐，避免滚动位置
   // 因列表一度为空被框架重置。读回范围限于当前已经加载的这一组。
   void _reload() {
+    // 切栏保留滚动位置。下载连续完成等多次刷新合并到再次进入该栏时。
+    _dirty = !widget.active;
+    if (_dirty) return;
+    // 影子库恢复可以复用旧 id，不让用户继续点击上一代的书或章节。
+    if (_restoreRevision != widget.service.restoreRevision) {
+      _restoreRevision = widget.service.restoreRevision;
+      return _refresh();
+    }
     if (_query != _search.text.trim()) return _refresh();
     _generation++;
     unawaited(_load(replace: true));
@@ -111,12 +143,15 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
   void _refresh() => _goTo(0);
 
   void _goTo(int start) {
+    _dirty = !widget.active;
     _debounce?.cancel();
     _query = _search.text.trim();
     _start = start;
     _generation++;
     _loading = false;
     _items.clear();
+    if (_dirty) return;
+    _restoreRevision = widget.service.restoreRevision;
     unawaited(_load());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _scroll.hasClients) _scroll.jumpTo(0);
@@ -124,7 +159,7 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
   }
 
   void _nearEnd() {
-    if (!_loading && _more && !_failed && _items.length < _window && _scroll.position.extentAfter < 300) {
+    if (widget.active && !_loading && _more && !_failed && _items.length < _window && _scroll.position.extentAfter < 300) {
       unawaited(_load());
     }
   }
@@ -191,6 +226,7 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
       ?widget.header,
       Expanded(
         child: CampusScrollFade(
+          bottom: MediaQuery.paddingOf(context).bottom,
           child: CustomScrollView(
             controller: _scroll,
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
@@ -204,11 +240,16 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
               else if (_loading)
                 const SliverToBoxAdapter(child: CampusLoading(label: '加载中'))
               else if (_items.isEmpty)
-                SliverToBoxAdapter(child: widget.emptyBuilder(context, _query))
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Padding(
+                    padding: EdgeInsets.only(bottom: MediaQuery.paddingOf(context).bottom),
+                    child: widget.emptyBuilder(context, _query),
+                  ),
+                )
               else if (_more && _items.length >= _window)
                 _jump(_start + _window, '下一组', CampusIcons.next),
-              const SliverToBoxAdapter(child: SizedBox(height: CampusGap.large)),
-              const CampusScrollTail(),
+              if (_items.isNotEmpty || _failed || _loading) const CampusScrollTail(),
             ],
           ),
         ),

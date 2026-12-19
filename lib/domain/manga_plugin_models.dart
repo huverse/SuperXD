@@ -30,6 +30,7 @@ final class MangaExtensionRepoSummary {
 final class MangaInstalledPluginSummary {
   const MangaInstalledPluginSummary({
     required this.manifest,
+    this.repoId,
     this.enabled = false,
     this.bundled = false,
     this.revoked = false,
@@ -56,6 +57,7 @@ final class MangaInstalledPluginSummary {
   );
 
   final MangaPluginManifest manifest;
+  final String? repoId;
   final bool enabled;
   final bool bundled;
   final bool revoked;

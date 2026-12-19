@@ -8,7 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
 import 'package:superxd/domain/campus_log.dart';
-import 'package:superxd/page/animated_branches.dart';
+import 'package:superxd/theme/animated_branches.dart';
 import 'package:superxd/theme/campus_side_drawer.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_motion.dart';

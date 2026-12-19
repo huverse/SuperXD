@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/theme/campus_animated_list.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -9,8 +11,10 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
+import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
@@ -48,11 +52,27 @@ class MangaHistoryView extends StatelessWidget {
     required this.service,
     required this.runtime,
     this.searching = false,
+    this.controller,
+    this.onBack,
+    this.onSearch,
+    this.onLibrary,
+    this.onBrowse,
+    this.incognito = false,
+    this.active = true,
+    this.bookCount = 0,
   });
 
   final MangaService service;
   final ToolboxRuntime runtime;
   final bool searching;
+  final ScrollController? controller;
+  final VoidCallback? onBack;
+  final VoidCallback? onSearch;
+  final VoidCallback? onLibrary;
+  final VoidCallback? onBrowse;
+  final bool incognito;
+  final bool active;
+  final int bookCount;
 
   Future<void> _reset(BuildContext anchor, MangaHistoryRecord row) async {
     final wholeBook = await showCampusMenu<bool>(
@@ -95,139 +115,267 @@ class MangaHistoryView extends StatelessWidget {
     }
   }
 
-  Widget _card(BuildContext context, MangaHistoryRecord row, DateTime instant) {
-    final text = Theme.of(context).textTheme;
-    final secondary = text.bodyMedium?.copyWith(
-      color: CampusPalette.of(context).onSurfaceVariant,
-    );
-    return CampusSurface(
-      margin: const EdgeInsets.only(bottom: CampusGap.small),
-      padding: const EdgeInsets.fromLTRB(
-        CampusGap.medium,
-        CampusGap.medium,
-        CampusGap.tight,
-        CampusGap.medium,
-      ),
-      onTap: () => Navigator.push(
-        context,
-        CampusPageRoute<void>(
-          builder: (_) => MangaDetailPage(
-            service: service,
-            runtime: runtime,
-            mangaId: row.mangaId,
-          ),
-        ),
-      ),
-      child: Row(
+  Widget _row(BuildContext context, MangaHistoryRecord row) {
+    final time = DateTime.fromMillisecondsSinceEpoch(row.readAt, isUtc: true);
+    final palette = CampusPalette.of(context);
+    return MangaActivityRow(
+      service: service,
+      runtime: runtime,
+      mangaId: row.mangaId,
+      chapterId: row.chapterId,
+      title: row.title,
+      coverPath: row.coverPath,
+      history: true,
+      subtitle: Row(
         children: [
-          SizedBox.fromSize(
-            size: const Size(56, 80),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(CampusGap.small),
-              child: MangaCover(path: row.coverPath),
-            ),
-          ),
-          const SizedBox(width: CampusGap.medium),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  row.title,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: text.titleMedium,
-                ),
-                const SizedBox(height: CampusGap.tight),
-                Text(
-                  row.chapterName,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: secondary,
-                ),
-                Text(formatCampusClock(instant), style: secondary),
-                TextButton.icon(
-                  onPressed: () => Navigator.push(
-                    context,
-                    CampusPageRoute<void>(
-                      builder: (_) => MangaReaderPage(
-                        runtime: runtime,
-                        service: service,
-                        chapterId: row.chapterId,
-                      ),
-                    ),
-                  ),
-                  icon: const CampusIcon(CampusIcons.course),
-                  label: const Text('继续阅读'),
-                ),
-              ],
-            ),
-          ),
-          Builder(
-            builder: (anchor) => IconButton(
-              tooltip: '历史操作',
-              onPressed: () => _reset(anchor, row),
-              icon: const CampusIcon(CampusIcons.manage),
-            ),
-          ),
+          CampusIcon(CampusIcons.resume, color: palette.accentText, size: 16),
+          const SizedBox(width: CampusGap.tight),
+          Flexible(child: Text(row.chapterName, maxLines: 1, overflow: TextOverflow.ellipsis)),
+          Text(' · ${formatCampusClock(time)}', maxLines: 1),
         ],
       ),
-    );
-  }
-
-  Widget _history(BuildContext context, List<MangaHistoryRecord> rows) {
-    final now = DateTime.now().toUtc();
-    DateTime instant(int index) =>
-        DateTime.fromMillisecondsSinceEpoch(rows[index].readAt, isUtc: true);
-    return SliverPadding(
-      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-      sliver: SliverList.builder(
-        itemCount: rows.length,
-        itemBuilder: (context, index) {
-          final time = instant(index);
-          final firstOfDay =
-              index == 0 ||
-              !DateUtils.isSameDay(
-                campusInstant(time),
-                campusInstant(instant(index - 1)),
-              );
-          return Column(
-            key: ValueKey(rows[index].mangaId),
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (firstOfDay)
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    vertical: CampusGap.small,
-                    horizontal: CampusGap.tight,
-                  ),
-                  child: Text(
-                    formatCampusRelative(
-                      time.toIso8601String(),
-                      now: now,
-                    ).split(' ').first,
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                ),
-              _card(context, rows[index], time),
-            ],
-          );
-        },
+      trailing: Builder(
+        builder: (anchor) => IconButton(
+          tooltip: '历史操作',
+          onPressed: () => _reset(anchor, row),
+          icon: CampusIcon(CampusIcons.manage, color: palette.onSurfaceVariant),
+        ),
       ),
     );
   }
 
   @override
-  Widget build(BuildContext context) => MangaPagedList<MangaHistoryRecord>(
-    service: service,
-    searching: searching,
-    hint: '搜索漫画名或章节名',
-    load: (query, offset, limit) =>
-        service.workspace.history(query: query, offset: offset, limit: limit),
-    sliverBuilder: _history,
-    emptyBuilder: (context, query) => Padding(
-      padding: const EdgeInsets.all(CampusGap.section),
-      child: Center(child: Text(query.isEmpty ? '还没有阅读历史' : '没有匹配的历史')),
+  Widget build(BuildContext context) => Scaffold(
+    appBar: mangaAppBar(
+      context,
+      '历史',
+      onBack: onBack ?? () => Navigator.maybePop(context),
+      incognito: incognito,
+      actions: [
+        CampusGlassCircleButton(
+          label: searching ? '收起搜索' : '搜索历史',
+          size: 44,
+          onPressed: onSearch,
+          icon: CampusIcon(searching ? CampusIcons.close : CampusIcons.search),
+        ),
+        CampusGlassCircleButton(
+          label: '清空历史',
+          size: 44,
+          onPressed: () => clearMangaHistory(context, service),
+          icon: const CampusIcon(CampusIcons.delete),
+        ),
+      ],
+    ),
+    body: SafeArea(
+      bottom: false,
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 720),
+          child: MangaPagedList<MangaHistoryRecord>(
+            service: service,
+            controller: controller,
+            active: active,
+            searching: searching,
+            hint: '搜索漫画名或章节名',
+            load: (query, offset, limit) =>
+                service.workspace.history(query: query, offset: offset, limit: limit),
+            sliverBuilder: (context, rows) => mangaActivityDays(
+              rows,
+              instant: (row) => row.readAt,
+              id: (row) => row.mangaId,
+              builder: _row,
+            ),
+            emptyBuilder: (context, query) => mangaActivityEmpty(
+              context,
+              CampusIcons.history,
+              query.isEmpty ? '还没有阅读历史' : '没有匹配的历史',
+              action: query.isNotEmpty
+                  ? null
+                  : bookCount > 0
+                  ? mangaAction('去书架', CampusIcons.library, onLibrary)
+                  : mangaAction('接入图源', CampusIcons.compass, onBrowse),
+            ),
+          ),
+        ),
+      ),
     ),
   );
+}
+
+Widget mangaActivityEmpty(BuildContext context, IconData icon, String title, {Widget? action}) => Padding(
+  padding: const EdgeInsets.all(CampusGap.section),
+  child: Column(
+    mainAxisAlignment: MainAxisAlignment.center,
+    children: [
+      CampusIcon(icon, size: 40, color: CampusPalette.of(context).onSurfaceVariant),
+      const SizedBox(height: CampusGap.large),
+      Text(title, style: Theme.of(context).textTheme.titleLarge, textAlign: TextAlign.center),
+      if (action != null) ...[
+        const SizedBox(height: CampusGap.medium),
+        action,
+      ],
+    ],
+  ),
+);
+
+/// 更新与历史均以 UTC 毫秒倒序分页。合并当前窗口后划分校园日期，避免页缝重复日期头。
+Widget mangaActivityDays<T>(
+  List<T> rows, {
+  required int Function(T row) instant,
+  required int Function(T row) id,
+  required Widget Function(BuildContext context, T row) builder,
+}) {
+  final days = <DateTime, List<T>>{};
+  for (final row in rows) {
+    final local = campusInstant(DateTime.fromMillisecondsSinceEpoch(instant(row), isUtc: true));
+    final day = DateTime.utc(local.year, local.month, local.day);
+    (days[day] ??= []).add(row);
+  }
+  final now = DateTime.now().toUtc();
+  String dateLabel(T first) => formatCampusRelative(
+    DateTime.fromMillisecondsSinceEpoch(instant(first), isUtc: true).toIso8601String(),
+    now: now,
+  ).split(' ').first;
+  return SliverPadding(
+    padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+    sliver: SliverMainAxisGroup(
+      slivers: [
+        for (final MapEntry(key: day, value: entries) in days.entries) ...[
+          SliverToBoxAdapter(child: MangaDateHeader(dateLabel(entries.first))),
+          CampusSliverCard(
+            key: ValueKey(day),
+            inset: 0,
+            sliver: CampusAnimatedSliverList<T>(
+              items: entries,
+              keyOf: (row) => ValueKey(id(row)),
+              itemBuilder: (context, row, index, count) => CampusCardRow(
+                first: index == 0,
+                last: index == count - 1,
+                inset: 0,
+                child: builder(context, row),
+              ),
+            ),
+          ),
+        ],
+      ],
+    ),
+  );
+}
+
+/// 行与封面是两个独立的读屏按钮。更新缩略图宽 40，水平补足 48 的点击范围。
+class MangaActivityRow extends StatelessWidget {
+  const MangaActivityRow({
+    super.key,
+    required this.service,
+    required this.runtime,
+    required this.mangaId,
+    required this.chapterId,
+    required this.title,
+    required this.coverPath,
+    required this.subtitle,
+    this.trailing,
+    this.history = false,
+    this.read = false,
+  });
+
+  final MangaService service;
+  final ToolboxRuntime runtime;
+  final int mangaId;
+  final int chapterId;
+  final String title;
+  final String? coverPath;
+  final Widget subtitle;
+  final Widget? trailing;
+  final bool history;
+  final bool read;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    final theme = Theme.of(context).textTheme;
+    final highContrast = MediaQuery.highContrastOf(context);
+    Color tone(Color color) => !read
+        ? color
+        : highContrast
+        ? palette.onSurfaceVariant
+        : color.withValues(alpha: .55);
+    return Semantics(
+      button: true,
+      label: history ? '继续阅读' : read ? '已读' : '未读',
+      child: InkWell(
+        onTap: () => Navigator.push(
+          context,
+          CampusPageRoute<void>(
+            builder: (_) => MangaReaderPage(runtime: runtime, service: service, chapterId: chapterId),
+          ),
+        ),
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            history ? CampusGap.large : CampusGap.medium,
+            CampusGap.small,
+            CampusGap.small,
+            CampusGap.small,
+          ),
+          child: Row(
+            children: [
+              Semantics(
+                button: true,
+                label: '查看$title详情',
+                container: true,
+                child: InkWell(
+                  onTap: () => Navigator.push(
+                    context,
+                    CampusPageRoute<void>(
+                      builder: (_) => MangaDetailPage(service: service, runtime: runtime, mangaId: mangaId),
+                    ),
+                  ),
+                  child: SizedBox(
+                    width: kMinInteractiveDimension,
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(horizontal: history ? 0 : CampusGap.tight),
+                      child: ExcludeSemantics(child: MangaCoverTile(path: coverPath, thumbnail: true)),
+                    ),
+                  ),
+                ),
+              ),
+              SizedBox(width: history ? CampusGap.medium : CampusGap.small),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        if (!history && !read) ...[
+                          Container(
+                            width: CampusGap.small,
+                            height: CampusGap.small,
+                            decoration: BoxDecoration(shape: BoxShape.circle, color: palette.dangerFill),
+                          ),
+                          const SizedBox(width: CampusGap.small),
+                        ],
+                        Expanded(
+                          child: Text(
+                            title,
+                            style: theme.titleMedium?.copyWith(color: tone(palette.onSurface)),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: CampusGap.tight),
+                    DefaultTextStyle.merge(
+                      style: theme.bodyMedium?.copyWith(color: tone(palette.onSurfaceVariant)),
+                      child: subtitle,
+                    ),
+                  ],
+                ),
+              ),
+              ?trailing,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }

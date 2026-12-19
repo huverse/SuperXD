@@ -22,6 +22,7 @@ class MangaReaderController extends ChangeNotifier {
     required int chapterId,
     this._filter = const MangaChapterFilter(sort: MangaChapterSort.number),
     bool? incognito,
+    this._restart = false,
     this._onError,
   }) : _target = chapterId,
        _initialIncognito = incognito,
@@ -30,6 +31,7 @@ class MangaReaderController extends ChangeNotifier {
   final MangaService _service;
   final MangaChapterFilter _filter;
   final bool? _initialIncognito;
+  final bool _restart;
   final void Function(String message)? _onError;
   MangaWorkspacePort get _workspace => _service.workspace;
   int _target;
@@ -91,6 +93,7 @@ class MangaReaderController extends ChangeNotifier {
 
   void _remoteError(Object error) {
     if (!_closed && _foreground && error is MangaRemoteException && error.code != MangaErrorCode.cancelled) {
+      if (error.challenge case final request?) _service.setNeedsVerification(request.sourceId, true);
       _onError?.call(mangaRemoteError(error, '图源访问失败'));
     }
   }
@@ -132,6 +135,8 @@ class MangaReaderController extends ChangeNotifier {
       if (_closed) return;
       await _release(session);
       if (_closed) return;
+      // 重读仅忽略第一章的已存位置，进度序号仍需承接旧锚点。
+      final restart = _restart && session == null;
       session = next;
       bookmark = next.chapter.bookmark;
       _textures = _newTextures(next.chapter.id);
@@ -139,9 +144,9 @@ class MangaReaderController extends ChangeNotifier {
       _completed = false;
       _progressChanged = false;
       _readingTime.reset();
-      initialAnchor = next.anchor;
+      initialAnchor = restart ? null : next.anchor;
       _sequence = next.anchor?.sequence ?? 0;
-      pageIndex = (next.anchor?.pageIndex ?? next.chapter.data.lastPageRead).clamp(0, pageCount - 1);
+      pageIndex = restart ? 0 : (initialAnchor?.pageIndex ?? next.chapter.data.lastPageRead).clamp(0, pageCount - 1);
       jumpGeneration++;
     } catch (error, stack) {
       if (_closed) return;

@@ -107,22 +107,36 @@ class CampusGlassSurface extends StatelessWidget {
 // 玻璃控件的出现与消失（AnimatedOpacity 的玻璃版）：玻璃档由 CampusGlassMaterialize 驱动内层模糊与流光显隐，
 // 避免外层祖先 Opacity 打断背景采样；实色档没有玻璃，直接改不透明度。减少动画时实色、立即到位。
 class CampusGlassPresence extends StatelessWidget {
-  const CampusGlassPresence({super.key, required this.visible, required this.child});
+  const CampusGlassPresence({super.key, required this.visible, required this.child}) : _contentOnly = false;
+  // 共用同一个玻璃面板时只切换前景图文。child 内不能有玻璃。
+  const CampusGlassPresence.content({super.key, required this.visible, required this.child}) : _contentOnly = true;
+  final bool _contentOnly;
   final bool visible;
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
-    valueListenable: campusGlassReady,
-    child: child,
-    builder: (context, ready, child) => !ready || CampusGlassScope.tierOf(context, ready: ready) == CampusGlassTier.solid
-        ? AnimatedOpacity(
-            opacity: visible ? 1 : 0,
-            duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 180),
-            child: child,
-          )
-        : CampusGlassMaterialize(visible: visible, child: child!),
-  );
+  Widget build(BuildContext context) {
+    if (_contentOnly) {
+      return CampusGlassMaterialize(
+        visible: visible,
+        child: Builder(builder: (context) => FadeTransition(
+          opacity: CampusGlassMaterialize.maybeOf(context)!,
+          child: ExcludeSemantics(excluding: !visible, child: ExcludeFocus(excluding: !visible, child: child)),
+        )),
+      );
+    }
+    return ValueListenableBuilder<bool>(
+      valueListenable: campusGlassReady,
+      child: child,
+      builder: (context, ready, child) => !ready || CampusGlassScope.tierOf(context, ready: ready) == CampusGlassTier.solid
+          ? AnimatedOpacity(
+              opacity: visible ? 1 : 0,
+              duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 180),
+              child: child,
+            )
+          : CampusGlassMaterialize(visible: visible, child: child!),
+    );
+  }
 }
 
 // 浮层路由把显隐进度交给面板。玻璃的背景采样要么整块绘制、要么不画，祖先 Opacity 会让玻璃在淡入末尾才突然出现，

@@ -16,13 +16,20 @@ import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/local/manga_tachibk_codec.dart';
-import 'package:superxd/local/manga_workspace.dart';
 import 'package:superxd/playground/playground_store.dart';
 import 'package:superxd/router.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_glass_surface.dart';
+import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/download/toolbox_download_manager.dart';
+import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
+import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_viewport.dart';
@@ -221,7 +228,12 @@ void _integration() {
       base: base,
       store: store,
       features: gate,
-      openMangaWorkspace: openLocalMangaWorkspace,
+      openMangaWorkspace: (directory, {cacheDirectory}) => openMangaGatewayWorkspace(
+        directory,
+        cacheDirectory: cacheDirectory,
+        vault: MemoryMangaRemoteVault(),
+        network: null,
+      ),
       pickImage: ({required source, required maxSide, required quality}) async {
         final file = await File('test/fixtures/manga_native/page.png').copy(p.join(cache.path, 'cover.png'));
         return (
@@ -257,6 +269,8 @@ void _integration() {
       await workspace.discardBackup(plan);
     }
   }
+
+  Finder cover(String title) => find.ancestor(of: find.text(title), matching: find.byType(MangaCoverTile));
 
   Future<void> open(WidgetTester tester, {bool seed = true, bool narrow = false}) async {
     gate.enabled = true;
@@ -306,7 +320,9 @@ void _integration() {
     await _see(tester, find.text(_title));
     expect(find.byType(MangaPage), findsOneWidget);
     expect(session.loggedIn, isFalse);
-    router.go('/toolbox');
+    await _tap(tester, find.text('历史'));
+    await _see(tester, find.byTooltip('搜索历史'));
+    await _tap(tester, find.byTooltip('返回'));
     await _see(tester, find.text('漫画'));
     await tester.drag(find.text('漫画'), const Offset(-250, 0));
     await tester.pumpAndSettle();
@@ -321,16 +337,188 @@ void _integration() {
     await _tap(tester, find.text('漫画'));
     await _see(tester, find.text('书架还是空的'));
     expect(await _resolve(tester, service().workspace.library()), isEmpty);
+    await _tap(tester, find.text('更多'));
+    await _see(tester, find.text('下载队列'));
+    await tester.binding.handlePopRoute();
+    await _see(tester, find.text('书架还是空的'));
+    await tester.binding.handlePopRoute();
+    await _see(tester, find.text('漫画'));
+    await _tap(tester, find.text('漫画'));
+    await _see(tester, find.text('书架还是空的'));
+    await _tap(tester, find.text('更多'));
+    final clear = find.text('清除漫画数据');
+    await _see(tester, find.text('下载队列'));
+    await tester.drag(find.text('下载队列'), const Offset(0, -500));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(find.byType(CampusNavigationBar)).dy - tester.getBottomLeft(clear).dy, greaterThanOrEqualTo(12));
+    await _tap(tester, clear);
+    await _tap(tester, find.text('取消'));
+    expect(runtime.peekService<MangaService>('manga'), isNotNull);
+    await _tap(tester, clear);
+    await _tap(tester, find.text('清除'));
+    await _see(tester, find.byType(ToolboxPage));
+    expect(runtime.peekService<MangaService>('manga'), isNull);
+    expect(File(p.join(manga.path, 'manga.db')).existsSync(), isFalse);
+    expect(backup.existsSync(), isTrue);
+  });
+
+  testWidgets('iOS 侧滑先退出多选和搜索，在历史再次侧滑直接退回百宝箱', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 730);
+    addTearDown(tester.view.reset);
+    gate.enabled = true;
+    try {
+      await _resolve(tester, populate());
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => Navigator.push(context, CampusPageRoute<void>(
+              builder: (_) => MangaPage(runtime: runtime),
+            )),
+            child: const Text('百宝箱'),
+          ),
+        ),
+      ));
+      Future<void> swipe() async {
+        await tester.timedDragFrom(const Offset(35, 340), const Offset(291, 0), const Duration(milliseconds: 450));
+        await tester.pumpAndSettle();
+      }
+      await _tap(tester, find.text('百宝箱'));
+      await _see(tester, cover(_title));
+      await tester.longPress(cover(_title));
+      await _see(tester, find.text('已选 1 本'));
+      await swipe();
+      expect(find.byTooltip('书架操作'), findsOneWidget);
+      await _tap(tester, find.text('历史'));
+      await _tap(tester, find.byTooltip('搜索历史'));
+      await _see(tester, find.byType(TextField));
+      await swipe();
+      expect(find.byTooltip('搜索历史'), findsOneWidget);
+      await swipe();
+      expect(find.byType(MangaPage), findsNothing);
+      expect(find.text('百宝箱'), findsOneWidget);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _resolve(tester, runtime.close());
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  checkPage('单一入口矩阵，五栏顶栏、书架菜单、浏览与更多不重复提供模块入口', (tester) async {
+    await open(tester);
+    const actions = {
+      '书架': ['搜索', '筛选与排序', '书架操作'],
+      '更新': ['检查更新', '预计日历', '更新范围'],
+      '历史': ['搜索历史', '清空历史'],
+      '浏览': ['全局搜源', '图源筛选'],
+      '更多': <String>[],
+    };
+    const menu = ['刷新书架', '批量选择', '封面布局'];
+    const more = [
+      '仅限已下载', '无痕模式', '下载队列', '分类管理', '阅读统计', '追踪服务',
+      'WebDAV 加密同步', '导入与备份', '公开书单分享', '后台维护与自动备份', '清除漫画数据',
+    ];
+    final seen = <String>{};
+    for (final MapEntry(key: branch, value: expected) in actions.entries) {
+      if (branch != '书架') await _tap(tester, find.text(branch));
+      await _see(tester, find.descendant(of: find.byType(AppBar), matching: find.text(branch)));
+      final buttons = tester.widgetList<CampusGlassCircleButton>(find.byType(CampusGlassCircleButton));
+      expect(buttons.map((button) => button.label), expected);
+      for (final button in buttons) {
+        expect(button.size, 44);
+        expect(seen.add(button.label), isTrue, reason: button.label);
+      }
+      expect(find.text('管理'), findsNothing);
+      if (branch == '更多') {
+        await _see(tester, find.text('仅限已下载'));
+        for (final name in more) {
+          if (find.text(name).evaluate().isEmpty) {
+            await tester.drag(find.text('下载队列'), const Offset(0, -460));
+            await tester.pumpAndSettle();
+          }
+          expect(find.text(name), findsOneWidget);
+        }
+      } else {
+        for (final name in more) {
+          expect(find.text(name), findsNothing);
+        }
+      }
+      if (branch == '书架') {
+        await _tap(tester, find.byTooltip('书架操作'));
+        await _see(tester, find.text('刷新书架'));
+        final entries = find.descendant(of: find.byType(CampusOverlayGlass), matching: find.byType(Text));
+        expect(tester.widgetList<Text>(entries).map((text) => text.data), menu);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+      } else if (branch == '浏览') {
+        await _see(tester, find.text('添加自托管服务'));
+        for (final tab in ['图源', '扩展', '迁移']) {
+          expect(find.text(tab), findsOneWidget);
+        }
+      }
+    }
+    await _tap(tester, find.text('更多').last);
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('无痕模式'));
+    await _see(tester, find.bySemanticsLabel('更多，无痕模式已开启'));
+    expect((await _resolve(tester, service().workspace.readerPreferences())).incognito, isTrue);
+    await _tap(tester, find.text('仅限已下载'));
+    await _until(tester, () => find.text('仅限已下载').hitTestable().evaluate().isNotEmpty, '设置保存完成');
+    expect(tester.widget<CampusNavigationBar>(find.byType(CampusNavigationBar)).selected, 4);
+    expect((await _resolve(tester, service().workspace.preferences())).downloadedOnly, isTrue);
+    await tester.binding.handlePopRoute();
+    await _see(tester, find.byTooltip('筛选与排序'));
+    await _tap(tester, find.byTooltip('筛选与排序'));
+    await _see(tester, find.text('由更多页控制'));
+  });
+
+  checkPage('单分类占 0dp，多分类占 48dp，紧凑书封保持 2 比 3', (tester) async {
+    await open(tester);
+    final covers = find.byType(MangaCoverTile);
+    double gap() => tester.getTopLeft(covers.first).dy - tester.getBottomLeft(find.byType(AppBar)).dy;
+    final withTabs = gap();
+    expect(find.byType(MangaTabs), findsOneWidget);
+    expect(withTabs, lessThanOrEqualTo(60));
+    final workspace = service().workspace;
+    final categories = await _resolve(tester, workspace.categories());
+    await _resolve(tester, workspace.deleteCategory(categories.singleWhere((c) => c.name == '短篇').id));
+    service().refresh();
+    await _until(tester, () => find.byType(MangaTabs).evaluate().isEmpty, '仅默认分类时移除整条标签');
+    await _see(tester, find.text(_title));
+    expect(gap(), inInclusiveRange(0, 12));
+    expect(withTabs - gap(), 48);
+    final size = tester.getSize(covers.first);
+    expect(size.height, closeTo(size.width * 1.5, 1));
+    await tester.longPress(covers.first);
+    await _see(tester, find.text('已选 1 本'));
+    await tester.binding.handlePopRoute();
+    await _see(tester, find.byTooltip('搜索'));
+    await _tap(tester, find.byTooltip('搜索'));
+    await _see(tester, find.byType(TextField));
+    final bar = tester.element(find.byType(CampusNavigationBar));
+    tester.view.viewInsets = const FakeViewPadding(bottom: 200);
+    await tester.pump();
+    expect(find.byType(CampusNavigationBar), findsNothing);
+    tester.view.resetViewInsets();
+    await tester.pump();
+    expect(tester.element(find.byType(CampusNavigationBar)), same(bar));
+    await tester.binding.handlePopRoute();
+    await _see(tester, find.byTooltip('搜索'));
+    expect(find.byType(TextField), findsNothing);
   });
 
   checkPage('360dp 宽和 1.3 倍字下可切列表、过滤未读并使用搜索表达式', (tester) async {
     await open(tester, narrow: true);
     expect(find.text(_other), findsOneWidget);
-    await _tap(tester, find.byTooltip('书架设置'));
+    await _tap(tester, find.byTooltip('书架操作'));
+    await _tap(tester, find.text('封面布局'));
     await _tap(tester, find.text('列表'));
-    await _tap(tester, find.text('降序'));
+    await _tap(tester, find.byTooltip('筛选与排序'));
+    expect(find.text('应用'), findsNothing);
     await _tap(tester, find.text('包含').first);
-    await _tap(tester, find.text('应用'));
+    await _tap(tester, find.text('降序'));
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
     await _until(tester, () => find.text(_other).evaluate().isEmpty, '未读筛选排除了没有章节的漫画');
     await _see(tester, find.text(_title));
     final saved = await _resolve(tester, service().workspace.preferences());
@@ -349,10 +537,9 @@ void _integration() {
 
   checkPage('书架多选保留部分分类，用户勾选后统一分配', (tester) async {
     await open(tester);
-    await tester.longPress(find.text(_title));
-    await _tap(tester, find.text(_other));
-    await _tap(tester, find.byTooltip('批量操作'));
-    await _tap(tester, find.text('分配分类'));
+    await tester.longPress(cover(_title));
+    await _tap(tester, cover(_other));
+    await _tap(tester, find.text('分类'));
     await _see(tester, find.text('部分已选，保持原样'));
     await _tap(tester, find.byType(CheckboxListTile));
     await _tap(tester, find.text('保存'));
@@ -365,34 +552,42 @@ void _integration() {
 
   checkPage('批量移出前可取消，未收藏中可重新加入书架', (tester) async {
     await open(tester);
-    await tester.longPress(find.text(_title));
-    await _tap(tester, find.byTooltip('批量操作'));
-    await _tap(tester, find.text('移出书架'));
+    await tester.longPress(cover(_title));
+    await _tap(tester, find.text('移出'));
     await _tap(tester, find.text('取消'));
     await _see(tester, find.text('已选 1 本'));
-    await _tap(tester, find.byTooltip('批量操作'));
-    await _tap(tester, find.text('移出书架'));
+    await _tap(tester, find.text('移出'));
     await _tap(tester, find.text('移出书架'));
     await _see(tester, find.text('已更新 1 本漫画'));
     await _see(tester, find.text(_other));
     expect(find.text(_title), findsNothing);
+    await _tap(tester, find.byTooltip('筛选与排序'));
     await _tap(tester, find.text('未收藏'));
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
     await _see(tester, find.text(_title));
     expect(find.text(_other), findsNothing);
-    await tester.longPress(find.text(_title));
-    await _tap(tester, find.byTooltip('批量操作'));
-    await _tap(tester, find.text('加入书架'));
+    await tester.longPress(cover(_title));
+    await _tap(tester, find.text('加入'));
     await _tap(tester, find.text('加入书架'));
     await _see(tester, find.text('没有符合条件的漫画'));
-    await _tap(tester, find.text('全部'));
+    await _tap(tester, find.text('清除筛选'));
     await _see(tester, find.text(_title));
     expect(find.text(_other), findsOneWidget);
   });
 
+  Future<void> chapterMenu(WidgetTester tester, String name) async {
+    final chapter = find.descendant(of: find.byType(CustomScrollView), matching: find.text(name));
+    await _see(tester, chapter);
+    await tester.ensureVisible(chapter);
+    await tester.longPress(chapter);
+    await tester.pump();
+  }
+
   checkPage('详情编辑笔记、自定义封面和章节预览，标记后重开仍保留', (tester) async {
     await open(tester);
-    await _tap(tester, find.text(_title));
-    await _tap(tester, find.text('笔记'));
+    await _tap(tester, cover(_title));
+    await _tap(tester, find.text('添加笔记'));
     await _see(tester, find.text('编辑笔记'));
     await tester.enterText(find.byType(TextField), '合成的笔记');
     await _tap(tester, find.text('保存'));
@@ -400,21 +595,21 @@ void _integration() {
     await _tap(tester, find.byTooltip('漫画操作'));
     await _tap(tester, find.text('自定义封面'));
     await _until(tester, () => discarded, '封面设置结束后释放系统图片副本');
-    await _tap(tester, detail.chapterActions(_part));
+    await chapterMenu(tester, _part);
     await _see(tester, find.text('章节预览'));
     await _tap(tester, find.text('标记已读'));
     await _see(tester, find.text('已标记已读'));
     // 提示条早于列表回读，等顶栏操作按钮恢复再点下一次，避免命中禁用的旧行。
     await _see(tester, find.byTooltip('漫画操作'));
-    await _tap(tester, detail.chapterActions(_part));
+    await chapterMenu(tester, _part);
     await _see(tester, find.text('标记未读'));
     await _tap(tester, find.text('添加书签'));
     await _see(tester, find.text('已添加书签'));
     await _see(tester, find.byTooltip('漫画操作'));
     await _tap(tester, find.byTooltip('返回'));
-    await _see(tester, find.byTooltip('书架设置'));
-    await _tap(tester, find.text(_title));
-    await _tap(tester, detail.chapterActions(_part));
+    await _see(tester, find.byTooltip('筛选与排序'));
+    await _tap(tester, cover(_title));
+    await chapterMenu(tester, _part);
     await _see(tester, find.text('取消书签'));
     expect(find.text('标记未读'), findsOneWidget);
     final books = await _resolve(tester, service().workspace.library(query: _title));
@@ -441,7 +636,7 @@ void _integration() {
     await open(tester);
     await _tap(tester, find.text('历史'));
     await _see(tester, find.text(_part2));
-    await _tap(tester, find.byTooltip('搜索'));
+    await _tap(tester, find.byTooltip('搜索历史'));
     await tester.enterText(find.byType(TextField), '不存在');
     await tester.pump(const Duration(milliseconds: 300));
     await _see(tester, find.text('没有匹配的历史'));
@@ -466,19 +661,17 @@ void _integration() {
     await _tap(tester, find.text('重置'));
     await _see(tester, find.text(_part));
     expect(find.text(_part2), findsNothing);
-    await _tap(tester, find.byTooltip('更多'));
-    await _tap(tester, find.text('清空历史'));
+    await _tap(tester, find.byTooltip('清空历史'));
     await _tap(tester, find.text('取消'));
     expect(find.text(_part), findsOneWidget);
-    await _tap(tester, find.byTooltip('更多'));
-    await _tap(tester, find.text('清空历史'));
+    await _tap(tester, find.byTooltip('清空历史'));
     await _tap(tester, find.text('清空'));
     await _see(tester, find.text('还没有阅读历史'));
   });
 
   checkPage('默认分类受保护，用户分类可新建、重命名、调序及删除', (tester) async {
     await open(tester);
-    await _tap(tester, find.byTooltip('更多'));
+    await _tap(tester, find.text('更多'));
     await _tap(tester, find.text('分类管理'));
     await _see(tester, find.byTooltip('系统默认分类'));
     expect(find.byTooltip('分类操作'), findsOneWidget);
@@ -506,7 +699,8 @@ void _integration() {
 
   checkPage('备份预检可取消，确认后仅展示待审信息，导出不携带未授权内容', (tester) async {
     await open(tester, seed: false);
-    await _tap(tester, find.byTooltip('导入'));
+    await _tap(tester, find.text('更多'));
+    await _tap(tester, find.text('导入与备份'));
     await _tap(tester, find.text('选择备份'));
     await _see(tester, find.text('备份预检'));
     expect(find.textContaining('待审仓库 1 个'), findsOneWidget);
@@ -553,7 +747,8 @@ void _integration() {
     await _tap(tester, find.byTooltip('待审项目管理'));
     await _tap(tester, find.text('清空待审项目'));
     await _tap(tester, find.text('清空'));
-    await _see(tester, find.text('暂无待审项目'));
+    await _until(tester, () => find.byTooltip('待审项目管理').evaluate().isEmpty, '清空后隐藏待审分组');
+    await _tap(tester, find.byTooltip('返回'));
     await _tap(tester, find.text('书架'));
     await _see(tester, find.text(_title));
   });
@@ -563,7 +758,7 @@ void _integration() {
     debugCampusOsOverride = CampusOs.android;
     addTearDown(() => debugCampusOsOverride = null);
     await open(tester, seed: false);
-    await _tap(tester, find.text('管理'));
+    await _tap(tester, find.text('导入本地漫画'));
     for (final (label, file, chapter) in [('导入图片', 'page.png', '第1话'), ('导入归档', 'page.zip', '第2话')]) {
       final copy = File(p.join(cache.path, 'selector', file));
       copy.parent.createSync();
@@ -575,13 +770,21 @@ void _integration() {
       await tester.enterText(find.byType(TextField).last, chapter);
       await _tap(tester, find.text('导入'));
       await _until(tester, () => !copy.parent.existsSync(), '释放本次选择器副本');
-      await _see(tester, find.text(label));
+      if (file == 'page.png') {
+        await _see(tester, find.text('星海'));
+        await _tap(tester, find.text('更多'));
+        await _tap(tester, find.text('导入与备份'));
+      } else {
+        await _see(tester, find.text(label));
+      }
     }
-    await _tap(tester, find.text('扫描本地源'));
-    await _see(tester, find.text('共 1 本，2 章'));
+    await _tap(tester, find.byTooltip('返回'));
     await _tap(tester, find.text('书架'));
-    await _tap(tester, find.text('星海'));
-    await _tap(tester, detail.chapterActions('第1话'));
+    await _tap(tester, find.byTooltip('书架操作'));
+    await _tap(tester, find.text('刷新书架'));
+    await _see(tester, find.text('共 1 本，2 章'));
+    await _tap(tester, cover('星海'));
+    await chapterMenu(tester, '第1话');
     await _see(tester, find.text('章节预览'));
     expect(findDotted('1 页', containing: true), findsOneWidget);
   });
@@ -670,7 +873,8 @@ void _integration() {
     copy.parent.createSync();
     copy.writeAsBytesSync([0x1f, 0x8b, 0x08]);
     messenger.setMockMethodCallHandler(selector, (_) async => [copy.path]);
-    await _tap(tester, find.text('管理'));
+    await _tap(tester, find.text('更多'));
+    await _tap(tester, find.text('导入与备份'));
     await _tap(tester, find.text('选择备份'));
     await _see(tester, find.descendant(of: find.byType(ListView), matching: find.text('预检失败，请检查备份文件')));
     expect(find.text('确认恢复'), findsNothing);

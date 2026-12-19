@@ -513,7 +513,9 @@ class CampusScrollTail extends StatelessWidget {
 // 露出真实背景而不是被一条硬线截断；下缘有浮动底栏时按覆盖高度渐隐，没有时下面还有内容就同样自身渐隐（最多24dp，滚到底不淡），
 // 不在滚动区下缘留一条硬切的线（10-27 课表学期视图底部被截成一条直线后加）。听子树里的纵向滚动（含横向翻页里的每页列表）。子树里同样不能放玻璃。
 class CampusScrollFade extends StatefulWidget {
-  const CampusScrollFade({super.key, this.bottom = 0, required this.child});
+  const CampusScrollFade({super.key, this.bottom = 0, this.fogVeil = true, required this.child});
+  // 自绘头图等场景需露出滚动区背后的真实内容，关闭云雾贴图优化，沿用 dstIn 渐隐。
+  final bool fogVeil;
   final double bottom;
   final Widget child;
   @override
@@ -601,7 +603,7 @@ class _CampusScrollFadeState extends State<CampusScrollFade> {
 
   @override
   Widget build(BuildContext context) {
-    final fog = CampusFogBackdrop.maybeOf(context);
+    final fog = widget.fogVeil ? CampusFogBackdrop.maybeOf(context) : null;
     // 用 ModalRoute.opaqueOf（按 opaque 切面订阅，PageRoute 恒 true、PopupRoute 恒 false，路由生命周期内不变）
     // 取代 ModalRoute.of，避免下层页面上所有 CampusScrollFade 在二级页推入/返回首帧被 isCurrent 变更误触发重建。
     final useFogVeil = fog != null &&

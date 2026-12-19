@@ -43,7 +43,7 @@ import 'package:superxd/page/today_page.dart';
 import 'package:superxd/app_lifecycle.dart';
 import 'package:superxd/app_services.dart';
 import 'package:superxd/app_shell.dart';
-import 'package:superxd/page/animated_branches.dart';
+import 'package:superxd/theme/animated_branches.dart';
 import 'package:superxd/page/schedule_page.dart';
 import 'package:superxd/page/message_page.dart';
 import 'package:superxd/theme/campus_background.dart';

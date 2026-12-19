@@ -20,14 +20,18 @@ Future<List<MangaLibraryEntry>> queryMangaLibrary(
   MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
   String query = '',
   bool favorite = true,
-  bool localOnly = false,
+  bool downloadedOnly = false,
+  MihonSourceId? sourceId,
   int? categoryId,
   int offset = 0,
   int limit = 100,
 }) async {
   final args = <Object?>[];
   final where = [favorite ? 'm.favorite=1' : 'm.favorite=0'];
-  if (localOnly) where.add("m.source_id='0'");
+  if (sourceId != null) {
+    where.add('m.source_id=?');
+    args.add(sourceId.decimal);
+  }
   if (categoryId == 0) {
     where.add("a.categories_csv='0'");
   } else if (categoryId != null) {
@@ -42,6 +46,10 @@ Future<List<MangaLibraryEntry>> queryMangaLibrary(
 
   filter(preferences.unread, 'a.unread_count>0');
   filter(preferences.started, 'a.read_count>0');
+  filter(
+    downloadedOnly || preferences.downloadedOnly ? MangaFilter.include : preferences.downloaded,
+    "(m.source_id='0' OR EXISTS (SELECT 1 FROM offline_chapter o WHERE o.manga_id=m.id))",
+  );
   filter(preferences.bookmarked, 'a.bookmark_count>0');
   filter(preferences.completed, 'm.status=${MangaStatus.completed.index}');
 
@@ -58,6 +66,7 @@ Future<List<MangaLibraryEntry>> queryMangaLibrary(
       m.genre,m.notes,m.status,m.cover_path,m.custom_cover_path,m.favorite_at,
       $_sourceName AS source_name,$_updated AS updated,
       a.categories_csv,a.total_count,a.read_count,a.unread_count,a.bookmark_count,
+      (SELECT COUNT(*) FROM offline_chapter o WHERE o.manga_id=m.id) AS offline_count,
       a.latest_upload,a.chapter_fetched_at,a.last_read,a.tracker_mean
     FROM manga m
     JOIN manga_library_summary a ON a.manga_id=m.id
@@ -87,6 +96,7 @@ Future<List<MangaLibraryEntry>> queryMangaLibrary(
         totalCount: row['total_count'] as int,
         readCount: row['read_count'] as int,
         unreadCount: row['unread_count'] as int,
+        offlineCount: row['offline_count'] as int,
         bookmarkCount: row['bookmark_count'] as int,
         latestUpload: row['latest_upload'] as int,
         chapterFetchedAt: row['chapter_fetched_at'] as int,

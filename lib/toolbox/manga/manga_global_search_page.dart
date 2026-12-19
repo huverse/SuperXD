@@ -11,7 +11,7 @@ import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
-import 'package:superxd/toolbox/manga/manga_remote_sources_page.dart';
+import 'package:superxd/toolbox/manga/manga_catalog.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 class MangaGlobalSearchPage extends MangaCatalogView {
@@ -31,7 +31,6 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
   String _query = '';
   MangaSourceDescriptor? _single;
   Map<String, String> _filters = const {};
-  bool _latest = false;
 
   Future<void> _filter(MangaSourceDescriptor source) async {
     final fields = [
@@ -61,7 +60,7 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     if (widget.initialQuery case final query? when mounted) {
       _field.text = query;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && ModalRoute.of(context)?.isCurrent == true) unawaited(_submit());
+        if (mounted && ModalRoute.of(context)?.isCurrent == true) unawaited(_search());
       });
     }
     return sources;
@@ -78,11 +77,6 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     _request?.complete();
     _request = null;
     _groups.removeWhere((_, value) => value == null);
-  }
-
-  Future<void> _submit() {
-    _latest = false;
-    return _search();
   }
 
   Future<void> _search([String? retry]) async {
@@ -104,18 +98,20 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     });
     void report(MangaAggregateSearchHit hit) {
       if (mounted && _request == request && ids.contains(hit.source.instanceId)) {
+        if (hit.error == null || hit.error == MangaErrorCode.challengeRequired) {
+          widget.service.setNeedsVerification(hit.source.instanceId, hit.error != null);
+        }
         setState(() => _groups[hit.source.instanceId] = hit);
       }
     }
 
     try {
       final workspace = widget.service.workspace;
-      if (_single case final source? when _filters.isNotEmpty || _latest) {
+      if (_single case final source? when _filters.isNotEmpty) {
         final page = await workspace.browseSource(
           source.instanceId,
           query: _query,
           filters: _filters,
-          latest: _latest,
           cancel: request.future,
         );
         report(MangaAggregateSearchHit(source: source, items: page.items));
@@ -143,14 +139,14 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
       Row(
         children: [
           Expanded(
-            child: CampusSearchField(controller: _field, hint: '搜索漫画', enabled: !syncing, onSubmitted: (_) => _submit()),
+            child: CampusSearchField(controller: _field, hint: '搜索漫画', enabled: !syncing, onSubmitted: (_) => _search()),
           ),
           if (_request != null)
             IconButton(tooltip: '取消搜索', onPressed: () => setState(_cancel), icon: const CampusIcon(CampusIcons.stop))
           else
             IconButton(
               tooltip: '搜索',
-              onPressed: syncing || _selected.isEmpty ? null : _submit,
+              onPressed: syncing || _selected.isEmpty ? null : _search,
               icon: const CampusIcon(CampusIcons.search),
             ),
         ],
@@ -177,7 +173,6 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
                       }
                       _single = _selected.length == 1 ? sources.firstWhere((s) => s.instanceId == _selected.single) : null;
                       _filters = const {};
-                      _latest = false;
                     }),
             ),
           if (_single case final source? when source.kind == MangaRuntimeKind.javascript) ...[
@@ -187,17 +182,6 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
                 CampusIcons.filter,
                 !syncing && _request == null ? () => _filter(source) : null,
               ),
-            mangaAction(
-              '最新',
-              CampusIcons.today,
-              !syncing && _request == null
-                  ? () {
-                      _field.clear();
-                      _latest = true;
-                      unawaited(_search());
-                    }
-                  : null,
-            ),
           ],
         ],
       ),

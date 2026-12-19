@@ -234,7 +234,7 @@ extension MangaM6Database on MangaDatabase {
       WHERE a.chapter_id>? ORDER BY a.chapter_id LIMIT 64''', anchor: true);
     final daily = await raw.query('manga_reading_daily', orderBy: 'day', limit: 366);
     return MangaSidecarPayload(
-      libraryPref: await preferences(),
+      libraryPref: (await preferences()).copyWith(downloadedOnly: false),
       readerPref: await readerPreferences(),
       bookReaderSettings: settings,
       chapterAnchors: anchors,
@@ -257,7 +257,12 @@ extension MangaM6Database on MangaDatabase {
   /// WebDAV 复用影子事务，手动恢复独立开事务。只按稳定标识查找已有书章。
   static Future<void> mergeSidecar(DatabaseExecutor tx, MangaSidecarPayload payload) async {
     if (payload.libraryPref case final pref?) {
-      await tx.insert('manga_pref', {'id': 1, ...pref.toJson()}, conflictAlgorithm: ConflictAlgorithm.replace);
+      final current = await tx.query('manga_pref', columns: ['downloaded_only'], where: 'id=1');
+      await tx.insert('manga_pref', {
+        'id': 1,
+        ...pref.toJson(),
+        'downloaded_only': current.firstOrNull?['downloaded_only'] ?? 0,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
     }
     if (payload.readerPref case final pref?) {
       final current = await tx.query('manga_reader_pref', where: 'id=1');

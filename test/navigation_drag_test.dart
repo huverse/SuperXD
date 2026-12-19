@@ -4,6 +4,8 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' as liquid;
 
 import 'package:superxd/page/shell_page.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
+import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/glass_panel.dart';
@@ -20,6 +22,50 @@ HarmonyBarLightPainter _lightPainter(WidgetTester tester) =>
     tester.widget<CustomPaint>(_pointLight).painter! as HarmonyBarLightPainter;
 
 void main() {
+  testWidgets('栏目变化时重算边界，操作条与栏目交接只保留一层玻璃且不再提交旧手势', (tester) async {
+    campusGlassReady.value = true;
+    addTearDown(() => campusGlassReady.value = false);
+    final selected = <int>[];
+    var actions = 0;
+    Future<void> mount(int count, {bool replacing = false}) => tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(body: Align(alignment: Alignment.bottomCenter, child: CampusNavigationBar(
+        items: [
+          for (var i = 0; i < count; i++) CampusNavItem(label: '第$i', icon: CampusIcons.library),
+        ],
+        selected: count - 1,
+        onSelected: selected.add,
+        replacement: TextButton(onPressed: () => actions++, child: const Text('操作')),
+        showReplacement: replacing,
+      ))),
+    ));
+    await mount(4);
+    await mount(5);
+    await tester.pumpAndSettle();
+    expect(_lightPainter(tester).count, 5);
+    expect(tester.getCenter(_capsule).dx, closeTo(tester.getCenter(find.text('第4')).dx, .1));
+    final drag = await tester.startGesture(tester.getCenter(find.text('第4')));
+    await drag.moveTo(tester.getCenter(find.text('第2')));
+    await tester.pump();
+    final panel = tester.element(find.byType(GlassPanel));
+    await mount(5, replacing: true);
+    await tester.pump(const Duration(milliseconds: 90));
+    expect(tester.element(find.byType(GlassPanel)), same(panel));
+    expect(find.byType(BackdropFilter), findsOneWidget);
+    expect(find.text('第2').hitTestable(), findsNothing);
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(selected, isEmpty);
+    expect(find.text('第2'), findsNothing);
+    await tester.tap(find.text('操作'));
+    expect(actions, 1);
+    await mount(4);
+    await tester.pumpAndSettle();
+    expect(_lightPainter(tester).count, 4);
+    expect(find.text('操作'), findsNothing);
+    expect(tester.getCenter(_capsule).dx, closeTo(tester.getCenter(find.text('第3')).dx, .1));
+  });
+
   testWidgets('底栏连续跟手，栏外静止不复位，栏外抬手选最近模块', (tester) async {
     final changes = <int>[];await _mount(tester, changes);
     final first = tester.getCenter(find.text('今天')), second = tester.getCenter(find.text('服务'));

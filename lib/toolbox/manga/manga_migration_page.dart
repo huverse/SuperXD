@@ -14,9 +14,12 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
+import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 class MangaMigrationPage extends StatefulWidget {
-  const MangaMigrationPage({super.key, required this.service, required this.book});
+  const MangaMigrationPage({super.key, required this.runtime, required this.service, required this.book});
+
+  final ToolboxRuntime runtime;
 
   final MangaService service;
   final MangaRecord book;
@@ -73,7 +76,12 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
 
   Future<void> _preview(MangaMigrationCandidate candidate) => _run(() async {
     _candidate = candidate;
-    _diff = await widget.service.workspace.previewMigration(widget.book.id, candidate);
+    final service = widget.service;
+    _diff = await mangaManualRead(
+      context, service.challengeBridge, widget.runtime.displayOrientation,
+      () => service.workspace.previewMigration(widget.book.id, candidate),
+      saveSession: service.workspace.saveSourceSession,
+    );
   });
 
   Future<void> _migrate(MangaMigrationDiff diff) async {
@@ -95,14 +103,6 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
       _result = await widget.service.workspace.executeMigration(diff, _options);
     }, saving: true);
   }
-
-  Future<void> _rollback() => _run(() async {
-    await widget.service.workspace.rollbackMigration(_result!.migrationId);
-    _result = null;
-    _diff = null;
-    _candidate = null;
-    if (mounted) showCampusToast(context, '已撤销迁源');
-  }, saving: true);
 
   Widget _badge(String label, {bool warning = false}) {
     final palette = CampusPalette.of(context);
@@ -244,7 +244,7 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
 
   @override
   Widget build(BuildContext context) => MangaToolPage(
-    title: '迁源',
+    title: '迁移',
     future: _sources,
     saving: _saving,
     retry: () => setState(() {
@@ -260,7 +260,7 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
             child: Column(
               children: [
                 Text('已迁移到《${_candidate!.item.title}》'),
-                mangaAction('撤销迁源', CampusIcons.undo, _busy ? null : _rollback, busy: _busy),
+                mangaAction('完成', CampusIcons.check, _busy ? null : () => Navigator.pop(context), primary: true),
               ],
             ),
           );

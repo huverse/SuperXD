@@ -166,6 +166,10 @@ void main() {
     await komga('books');
     await komga('broken', host: 'broken.example.org');
     final events = <MangaAggregateSearchHit>[];
+    expect((await workspace.allSources()).first.pinned, isFalse);
+    await workspace.setSourcePinned('local', true);
+    await workspace.touchSource(_js);
+    expect((await workspace.overview()).recentSourceIds, [_js]);
     final hits = await workspace.aggregateSearch('ＬＺ', onResult: events.add);
     expect(events, unorderedEquals(hits));
     expect(hits.map((hit) => hit.source.instanceId), ['local', 'books', 'broken', _js]);
@@ -315,7 +319,9 @@ void main() {
     expect(formatCampusDate(entry.day), formatCampusDate(campusInstant(predicted)));
     expect(await workspace.upcomingCalendar(days: 1), isEmpty);
     final before = calls.length;
+    expect((await workspace.overview()).lastCheckedAt, 0);
     expect((await workspace.updateDueLibrary()).skipped, 1);
+    expect((await workspace.overview()).lastCheckedAt, isPositive);
     expect((await workspace.updateLibrary(cancel: Future<void>.value())).cancelled, isTrue);
     policy.mode = NetworkMode.local;
     await expectLater(workspace.updateDueLibrary(), blocked);

@@ -843,6 +843,30 @@ void main() {
       expect(tester.layers.whereType<ShaderMaskLayer>(), isNotEmpty);
     });
 
+    testWidgets('自绘头图关闭云雾贴图，移出后恢复且不重置滚动位置', (tester) async {
+      final scroll = ScrollController();
+      addTearDown(scroll.dispose);
+      Future<void> mount(bool veil) => tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        builder: (context, child) => CampusAtmosphere(phase: .18, child: child!),
+        home: Scaffold(body: CampusScrollFade(
+          fogVeil: veil,
+          child: ListView(controller: scroll, children: const [SizedBox(height: 2200)]),
+        )),
+      ));
+      await mount(true);
+      scroll.jumpTo(48);
+      await tester.pump();
+      final position = scroll.position;
+      expect(tester.layers.whereType<ShaderMaskLayer>(), isEmpty);
+      await mount(false);
+      expect(tester.layers.whereType<ShaderMaskLayer>().single.blendMode, BlendMode.dstIn);
+      await mount(true);
+      expect(tester.layers.whereType<ShaderMaskLayer>(), isEmpty);
+      expect(scroll.position, same(position));
+      expect(scroll.offset, 48);
+    });
+
     testWidgets('分段控件：选中块滑到所选项，读屏带选中态；减少动画直接到位', (tester) async {
       var selected = 0;
       Future<void> mount(MediaQueryData media) => tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MediaQuery(data: media, child: Scaffold(body: Center(child: SizedBox(width: 300, child: StatefulBuilder(builder: (context, update) => CampusSegmented<int>(

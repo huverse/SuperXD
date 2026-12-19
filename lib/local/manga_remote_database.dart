@@ -158,6 +158,7 @@ extension MangaRemoteDatabase on MangaDatabase {
       ],
     );
     await tx.delete('remote_source', where: 'instance_id=?', whereArgs: [instanceId]);
+    await tx.delete('manga_source_state', where: 'instance_id=?', whereArgs: [instanceId]);
   });
 
   Future<({String instanceId, MangaRemoteMangaItem manga})> remoteManga(int mangaId) async {

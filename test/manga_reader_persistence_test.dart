@@ -86,7 +86,7 @@ void main() {
     await db.close();
 
     await db.open(mustExist: true);
-    expect(await db.raw.getVersion(), 7);
+    expect(await db.raw.getVersion(), 8);
     for (final table in _readerTables) {
       expect(await db.raw.query(table), isEmpty);
     }

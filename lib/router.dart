@@ -12,7 +12,7 @@ import 'package:superxd/page/academic_page.dart';
 import 'package:superxd/page/sync_records_page.dart';
 import 'package:superxd/page/account_dialogs.dart';
 import 'package:superxd/page/app_account_page.dart';
-import 'package:superxd/page/animated_branches.dart';
+import 'package:superxd/theme/animated_branches.dart';
 import 'package:superxd/page/login_page.dart';
 import 'package:superxd/page/legal_page.dart';
 import 'package:superxd/page/message_page.dart';
