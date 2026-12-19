@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:superxd/device/manga_file_picker.dart';
 import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
@@ -241,7 +242,7 @@ void main() {
   MangaReadingListShare? shared;
   setUp(() {
     library = _Library();
-    service = MangaService(workspace: library, publisher: _Publisher());
+    service = MangaService(workspace: library, publisher: _Publisher(), filePicker: const DeviceMangaFilePicker());
     display = _Display();
     network = _Network();
     shared = null;

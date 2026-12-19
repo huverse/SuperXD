@@ -99,7 +99,12 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
       ),
     ),
     openShared: (card) => card is MangaReadingListShare ? MangaSharedListPage(runtime: runtime, card: card) : null,
-    openService: (context) => MangaService.open(context, runtime.openMangaWorkspace, challengeBridge: runtime.mangaChallengeBridge),
+    openService: (context) => MangaService.open(
+      context,
+      runtime.openMangaWorkspace,
+      challengeBridge: runtime.mangaChallengeBridge,
+      filePicker: runtime.mangaFilePicker,
+    ),
     // 长文案：清除前列明凭据、文件和记录的范围。
     clearedData: '漫画文件副本、封面、远端图源与凭据、扩展和仓库、图源偏好与密钥、离线下载、缓存、书架、分类、笔记、阅读与追踪记录、追踪授权与自动备份、WebDAV 凭据与加密密钥、续读卡片内容、待审项目和设置（请先保管恢复码）',
   ),

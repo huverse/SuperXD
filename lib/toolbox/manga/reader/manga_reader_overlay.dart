@@ -236,7 +236,6 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
 
   Widget _actions(BuildContext context) {
     final shifted = _reader.book.doublePageShift;
-    final active = MangaReaderLayout.usesDoublePages(_reader, MediaQuery.sizeOf(context));
     return Wrap(
       alignment: WrapAlignment.spaceEvenly,
       runSpacing: CampusGap.tight,
@@ -255,19 +254,18 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
           selected: _reader.book.orientation,
           save: (choice) => _reader.updateBook(_reader.book.copyWith(orientation: choice)),
         ),
-        Semantics(
-          toggled: shifted,
-          child: IconButton(
-            tooltip: '双页纠偏',
-            icon: CampusIcon(CampusIcons.images, color: active && shifted ? CampusPalette.of(context).primary : null),
-            onPressed: !active
-                ? null
-                : () {
-                    _reader.pauseAutoScroll();
-                    _reader.updateBook(_reader.book.copyWith(doublePageShift: !shifted));
-                  },
+        if (MangaReaderLayout.usesDoublePages(_reader, MediaQuery.sizeOf(context)))
+          Semantics(
+            toggled: shifted,
+            child: IconButton(
+              tooltip: '双页纠偏',
+              icon: CampusIcon(CampusIcons.images, color: shifted ? CampusPalette.of(context).primary : null),
+              onPressed: () {
+                _reader.pauseAutoScroll();
+                _reader.updateBook(_reader.book.copyWith(doublePageShift: !shifted));
+              },
+            ),
           ),
-        ),
         IconButton(
           tooltip: _reader.autoScrolling ? '暂停自动滚动' : '自动滚动',
           icon: CampusIcon(_reader.autoScrolling ? CampusIcons.pause : CampusIcons.resume),

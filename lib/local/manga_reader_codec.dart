@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
@@ -13,6 +15,7 @@ import 'package:superxd_manga_native/superxd_manga_native.dart';
 
 const _cancelled = MangaNativeException(MangaNativeStatus.cancelled);
 const _limit = MangaNativeException(MangaNativeStatus.limitExceeded);
+const _maxFrameBytes = 32 << 20;
 
 /// 工作区拥有所有开页任务和句柄，先停工作 isolate 再回收归档副本。
 final class MangaReaderCodec {
@@ -24,6 +27,9 @@ final class MangaReaderCodec {
 
   Future<MangaReaderPageHandle> open(MangaLocalPage page, MangaRequest request, {Future<void> Function()? onClose}) =>
       _open(page, request, onClose);
+
+  @visibleForTesting
+  Object? debugFrame(MangaReaderPageHandle page) => (page as _ReaderPage)._frame;
 
   Future<_ReaderPage> _open(MangaLocalPage page, MangaRequest request, Future<void> Function()? onClose) async {
     if (_closing != null) {
@@ -67,7 +73,7 @@ final class MangaReaderCodec {
       return await handle._run(request, (job) async {
         final lease = handle._lease;
         final file = lease == null ? handle._page.file : handle._archive.resolvePage(job, lease);
-        return action(file, handle._extension, handle.probe);
+        return action(file, mangaImageExtension(handle._format), handle.probe);
       });
     } finally {
       await handle.close();
@@ -96,6 +102,16 @@ final class _Task {
   }
 }
 
+/// 整帧由页面持有。各块独立取消，最后一块停止等待时才停原生解码。
+final class _Frame {
+  _Frame(this.sample);
+
+  final int sample;
+  final task = _Task();
+  late final Future<MangaDecodedTile> result;
+  int readers = 0;
+}
+
 final class _ReaderPage implements MangaReaderPageHandle {
   _ReaderPage(this._owner, this._page, this._session, this._authorization, this._onClose);
 
@@ -111,9 +127,10 @@ final class _ReaderPage implements MangaReaderPageHandle {
     temporaryDirectory: _owner._cache,
   );
   PageLease? _lease;
+  _Frame? _frame;
   late final String _fileRevision;
   Future<void>? _closing;
-  late final String _extension;
+  late final MangaNativeFormat _format;
 
   @override
   late final MangaReaderPageProbe probe;
@@ -141,7 +158,7 @@ final class _ReaderPage implements MangaReaderPageHandle {
     } on FormatException {
       throw const MangaRemoteException('漫画页分块与图像尺寸不符', code: MangaErrorCode.corrupt);
     }
-    _extension = mangaImageExtension(info.format);
+    _format = info.format;
     probe = MangaReaderPageProbe(
       width: info.width,
       height: info.height,
@@ -155,12 +172,17 @@ final class _ReaderPage implements MangaReaderPageHandle {
   }
 
   /// 每次取剩余时限，排队和工作 isolate 共用。瓦片本身及其页面均能中止本次任务。
-  Future<T> _run<T>(MangaRequest request, Future<T> Function(MangaRequest job) action, {bool tile = false}) async {
+  Future<T> _run<T>(
+    MangaRequest request,
+    Future<T> Function(MangaRequest job) action, {
+    bool tile = false,
+    _Task? shared,
+  }) async {
     if (_closing != null) throw _cancelled;
     if (request.sessionGeneration != _session || request.authorizationGeneration != _authorization) {
       throw const MangaNativeException(MangaNativeStatus.notFound);
     }
-    final task = _Task();
+    final task = shared ?? _Task();
     if (tile) _Task.watch(request.cancel, WeakReference(task));
     final job = MangaRequest(
       requestId: request.requestId,
@@ -169,12 +191,15 @@ final class _ReaderPage implements MangaReaderPageHandle {
       purpose: request.purpose,
       userInitiated: request.userInitiated,
       incognito: request.incognito,
-      timeout: request.remaining,
+      // 共享任务由每个等待者按自己的剩余时限退出，首块超时不能中断后续块。
+      timeout: shared == null ? request.remaining : const Duration(seconds: 30),
       cancel: task.cancel.future,
     );
     _tasks.add(task);
     try {
-      return await action(job);
+      final value = await action(job);
+      if (tile && task.cancel.isCompleted) throw _cancelled;
+      return value;
     } finally {
       _tasks.remove(task);
       task.done.complete();
@@ -185,22 +210,23 @@ final class _ReaderPage implements MangaReaderPageHandle {
   Future<MangaReaderTilePixels> decodeTile(MangaReaderTileSpec spec, MangaRequest request) =>
       _run(request, (job) async {
         final tile = _tileRequest(spec, probe);
-        final lease = _lease;
-        final MangaDecodedTile result;
-        if (lease != null) {
-          result = await _archive.images.decodeTile(job, lease, tile, giant: probe.giant, descramble: _page.descramble);
-        } else {
-          await _page.check();
-          result = await MangaNativeImageService.decodeTileFile(
-            job,
-            _page.file.path,
-            tile,
-            revision: _fileRevision,
-            giant: probe.giant,
-            descramble: _page.descramble,
-          );
+        if (job.remaining == Duration.zero) throw TimeoutException('漫画瓦片解码超时');
+        if (!probe.giant && probe.mode == MangaDecodeMode.boundedFull) {
+          final sample = spec.sampleSize;
+          if (_frame?.sample != sample) _frame = null;
+          final width = 1 + (probe.width - 1) ~/ sample;
+          final height = 1 + (probe.height - 1) ~/ sample;
+          final bytes = width * height * 4;
+          // 普通 JPEG 按全图缩放后取整。其它格式和重排按瓦片原点采样，
+          // 非对齐时整帧不含所需样点，仍交原生按原坐标解码。
+          final aligned = tile.x % sample == 0 && tile.y % sample == 0;
+          final scaledJpeg = _format == MangaNativeFormat.jpeg && _page.descramble == null;
+          if (bytes <= _maxFrameBytes && (aligned || scaledJpeg)) {
+            final frame = _frame ??= _startFrame(job, tile, bytes);
+            return _slice(await _readFrame(job, frame), spec);
+          }
         }
-        if (_closing != null) throw _cancelled;
+        final result = await _decode(job, tile);
         return MangaReaderTilePixels(
           pixels: result.pixels,
           width: result.width,
@@ -209,10 +235,63 @@ final class _ReaderPage implements MangaReaderPageHandle {
         );
       }, tile: true);
 
+  Future<MangaDecodedTile> _decode(MangaRequest job, MangaTileRequest tile) async {
+    final lease = _lease;
+    if (lease != null) {
+      return _archive.images.decodeTile(job, lease, tile, giant: probe.giant, descramble: _page.descramble);
+    }
+    await _page.check();
+    return MangaNativeImageService.decodeTileFile(
+      job,
+      _page.file.path,
+      tile,
+      revision: _fileRevision,
+      giant: probe.giant,
+      descramble: _page.descramble,
+    );
+  }
+
+  _Frame _startFrame(MangaRequest job, MangaTileRequest tile, int bytes) {
+    final frame = _Frame(tile.sampleSize);
+    final full = MangaTileRequest(
+      x: 0,
+      y: 0,
+      width: probe.width,
+      height: probe.height,
+      sampleSize: tile.sampleSize,
+      premultiplyAlpha: true,
+      maxOutputBytes: bytes,
+      maxWorkingBytes: tile.maxWorkingBytes,
+    );
+    frame.result = _run(job, (request) => _decode(request, full), shared: frame.task);
+    return frame;
+  }
+
+  Future<MangaDecodedTile> _readFrame(MangaRequest job, _Frame frame) async {
+    frame.readers++;
+    try {
+      final result = await Future.any([
+        frame.result,
+        job.cancel.then<MangaDecodedTile>((_) => throw _cancelled),
+      ]).timeout(job.remaining);
+      if (_closing != null) throw _cancelled;
+      return result;
+    } catch (_) {
+      if (frame.readers == 1) {
+        if (identical(_frame, frame)) _frame = null;
+        if (!frame.task.done.isCompleted) frame.task.stop();
+      }
+      rethrow;
+    } finally {
+      frame.readers--;
+    }
+  }
+
   @override
   Future<void> close() => _closing ??= _shutdown();
 
   Future<void> _shutdown() async {
+    _frame = null;
     for (final task in _tasks) {
       task.stop();
     }
@@ -228,6 +307,23 @@ final class _ReaderPage implements MangaReaderPageHandle {
       }
     }
   }
+}
+
+MangaReaderTilePixels _slice(MangaDecodedTile frame, MangaReaderTileSpec spec) {
+  final x = spec.source.x ~/ spec.sampleSize;
+  final y = spec.source.y ~/ spec.sampleSize;
+  final width = spec.outputWidth;
+  final height = spec.outputHeight;
+  if (x + width > frame.width || y + height > frame.height) {
+    throw const MangaNativeException(MangaNativeStatus.corrupt);
+  }
+  final stride = width * 4;
+  final pixels = Uint8List(stride * height);
+  var offset = y * frame.stride + x * 4;
+  for (var row = 0; row < height; row++, offset += frame.stride) {
+    pixels.setRange(row * stride, (row + 1) * stride, frame.pixels, offset);
+  }
+  return MangaReaderTilePixels(pixels: pixels, width: width, height: height, stride: stride);
 }
 
 MangaTileRequest _tileRequest(MangaReaderTileSpec spec, MangaReaderPageProbe probe) {
@@ -256,6 +352,7 @@ MangaTileRequest _tileRequest(MangaReaderTileSpec spec, MangaReaderPageProbe pro
     sampleSize: spec.sampleSize,
     premultiplyAlpha: true,
     maxOutputBytes: spec.byteLength,
-    maxWorkingBytes: probe.giant ? 8 << 20 : 32 << 20,
+    // 渐进 JPEG 先核对原图 RGBA，再按同一上限分配 DCT 系数。
+    maxWorkingBytes: probe.giant ? 8 << 20 : 128 << 20,
   );
 }

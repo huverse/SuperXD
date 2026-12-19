@@ -64,6 +64,7 @@ class MangaBackupPage extends StatefulWidget {
 
 enum _Action {
   archive.import(MangaImportKind.archive),
+  directory.import(MangaImportKind.directory),
   images.import(MangaImportKind.images),
   backup('选择备份', '预检中', CampusIcons.installFile),
   export('导出备份', '导出中', CampusIcons.download),
@@ -93,9 +94,9 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
   Future<void> _restore() async {
     final service = widget.service;
     final workspace = service.workspace;
-    final backup = await withMangaSelection<MangaBackupPlan>((files) async {
+    final backup = await withMangaSelection<MangaBackupPlan>(service, (files) async {
       if (!_visible) return null;
-      return workspace.inspectBackup(files.single);
+      return workspace.inspectBackup(files.single.file);
     });
     if (backup == null) return;
     final result = await service.restoreBackup(backup, () async {
@@ -152,16 +153,16 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
       return;
     }
     if (export) {
-      final result = await withMangaSelection<Uri>((files) async {
+      final result = await withMangaSelection<Uri>(service, (files) async {
         if (!_visible) return null;
-        return service.exportSidecar(files.single, passphrase: phrase, useSyncKey: phrase == null);
+        return service.exportSidecar(files.single.file, passphrase: phrase, useSyncKey: phrase == null);
       });
       if (result == null || !mounted) return;
       _sidecarResult = '已导出加密侧车';
     } else {
-      final sha = await withMangaSelection<String>((files) async {
+      final sha = await withMangaSelection<String>(service, (files) async {
         if (!_visible) return null;
-        final plan = await workspace.inspectBackup(files.single);
+        final plan = await workspace.inspectBackup(files.single.file);
         try {
           return plan.plan.input.sha256;
         } finally {
@@ -172,10 +173,10 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
       if (!await showCampusConfirm(context, title: '选择 .sxdsidecar', message: '即将解密并预检增强数据。', action: '选择侧车') || !_visible) {
         return;
       }
-      final restored = await withMangaSelection<bool>((files) async {
+      final restored = await withMangaSelection<bool>(service, (files) async {
         if (!_visible) return false;
         final report = await workspace.inspectSidecar(
-          files.single,
+          files.single.file,
           passphrase: phrase,
           useSyncKey: phrase == null,
           expectedBackupSha256: sha,
@@ -196,7 +197,7 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
         if (!ok || !_visible) return false;
         setState(() => _restoring = true);
         await workspace.restoreSidecar(
-          files.single,
+          files.single.file,
           passphrase: phrase,
           useSyncKey: phrase == null,
           expectedBackupSha256: sha,
@@ -233,7 +234,7 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
           await _cardManager();
         case _Action.sidecar || _Action.encrypt:
           await _sidecar(export: action == _Action.encrypt);
-        case _Action.archive || _Action.images:
+        case _Action.archive || _Action.directory || _Action.images:
           final result = await importMangaFiles(context, widget.service, action.kind!);
           if (result != null) _localResult = result;
       }
@@ -243,7 +244,7 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
         _Action.export => '导出失败，请检查可用空间',
         _Action.card => '无法打开桌面卡片管理',
         _Action.sidecar || _Action.encrypt => '侧车操作失败，请检查备份、口令或同步密钥',
-        _ => '导入失败，请检查文件和章节名',
+        _ => action.kind!.failure(error),
       };
       if (mounted && _visible) {
         showMangaError(context, error, stack, message: message);
@@ -314,7 +315,7 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
               child: ListView(
                 padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
                 children: [
-                  _card('导入漫画', _localResult, [_action(_Action.archive), _action(_Action.images)]),
+                  _card('导入漫画', _localResult, [_action(_Action.archive), _action(_Action.directory), _action(_Action.images)]),
                   const SizedBox(height: CampusGap.medium),
                   _card('标准备份 .tachibk', _backupResult, [_action(_Action.backup), _action(_Action.export)]),
                   const SizedBox(height: CampusGap.medium),

@@ -7,13 +7,12 @@ import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/local/manga_local_metadata.dart';
 
-const mangaLocalImportLimit = 2 << 30;
+const mangaLocalImportLimit = mangaPickByteLimit;
 const mangaLocalEntries = 10000;
 const mangaScanTextLimit = 8 << 20;
-const _images = {'.jpg', '.jpeg', '.png', '.webp', '.avif', '.jp2', '.j2k', '.jxl'};
 
 bool isLocalArchive(String path) => mangaArchiveExtensions.contains(p.extension(path).toLowerCase());
-bool isLocalImage(String path) => _images.contains(p.extension(path).toLowerCase());
+bool isLocalImage(String path) => mangaImageExtensions.contains(p.extension(path).toLowerCase());
 
 /// 每书常驻的元数据和页名摘要按 UTF-16 单元累计。只限制留存文本，原始 XML 逐章释放。
 final class MangaScanBudget {
@@ -55,7 +54,7 @@ Future<FileSystemEntityType> localType(String path) => FileSystemEntity.type(pat
 
 /// 选择器返回的路径必须指向原位置，拒绝通过父级链接绕出目录。
 /// 允许系统标准路径别名。最终文件仍由 checkLocalFile 单独核实类型。
-Future<void> checkMangaSelection(File file) async {
+Future<void> checkMangaSelection(FileSystemEntity file) async {
   final parent = file.absolute.parent;
   final path = p.normalize(parent.path);
   if (p.split(parent.path).contains('..')) throw const FileSystemException('漫画文件路径无效');
@@ -103,15 +102,30 @@ Future<Uint8List> readLocalFile(File file, int maxBytes) async {
   }
 }
 
-/// 选择器可能只保留 .bin。补出惯用后缀，归档是否安全仍以原生完整目录检查为准。
-Future<({File entity, String name})> stageLocalArchive(File source, Directory stage, String name) async {
-  await checkMangaSelection(source);
-  final size = await checkLocalFile(source, mangaLocalImportLimit);
-  final copy = File(p.join(stage.path, 'archive'));
-  await source.openRead(0, size).pipe(copy.openWrite());
-  if (await copy.length() != size || await source.length() != size) {
-    throw const FileSystemException('导入时归档已变化');
+/// 同一选择的所有书、章节与附属文件共用预算。原件增长时也只读取已核对的长度。
+final class MangaImportBudget {
+  int _remaining = mangaLocalImportLimit;
+
+  Future<File> copy(File source, File target, {required int maxBytes}) async {
+    await checkMangaSelection(source);
+    final size = await checkLocalFile(source, _remaining.clamp(0, maxBytes));
+    _remaining -= size;
+    await source.openRead(0, size).pipe(target.openWrite());
+    if (await target.length() != size || await source.length() != size) {
+      throw const FileSystemException('导入时文件已变化');
+    }
+    return target;
   }
+}
+
+/// 选择器可能只保留 .bin。补出惯用后缀，归档是否安全仍以原生完整目录检查为准。
+Future<({File entity, String name})> stageLocalArchive(
+  File source,
+  Directory stage,
+  String name,
+  MangaImportBudget budget,
+) async {
+  final copy = await budget.copy(source, File(p.join(stage.path, 'archive')), maxBytes: mangaLocalImportLimit);
   if (isLocalArchive(name)) return (entity: copy, name: name);
   final input = await copy.open();
   try {

@@ -19,6 +19,7 @@ import 'package:superxd/application/app_moments.dart';
 import 'package:superxd/application/campus_timetable.dart';
 import 'package:superxd/device/display_orientation_device.dart';
 import 'package:superxd/device/manga_challenge_bridge.dart';
+import 'package:superxd/device/manga_file_picker.dart';
 import 'package:superxd/device/manga_oauth_callback.dart';
 import 'package:superxd/device/manga_signed_verifier.dart';
 import 'package:superxd/device/manga_widget_publisher.dart';
@@ -134,6 +135,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     network: widget.services.network,
     mangaWidget: _mangaWidget,
     mangaOAuthCallback: const DeviceMangaOAuthCallback(),
+    mangaFilePicker: const DeviceMangaFilePicker(),
     mangaChallengeBridge: DeviceMangaChallengeBridge(network: widget.services.network ?? const OnlineNetworkPolicy()),
     shareCard: switch ((widget.services.social, widget.services.nearby)) {
       (final social?, _) => (context, card) => showShareSheet(context, social: social, card: card),

@@ -16,6 +16,7 @@ import workmanager_apple
   private let captcha = PangguaiCaptcha()
   private let mangaOAuth = MangaOAuthBridge()
   private let mangaChallenge = MangaChallengeBridge()
+  private let mangaFiles = MangaFilePicker()
 
   override func application(
     _ application: UIApplication,
@@ -55,6 +56,7 @@ import workmanager_apple
     location.register(messenger: messenger)
     captcha.register(messenger: messenger)
     mangaChallenge.register(messenger: messenger)
+    mangaFiles.register(messenger: messenger)
     SensitiveClipboard.register(messenger: messenger)
     CourseBridge.register(messenger: messenger)
     dialogs.register(messenger: messenger)

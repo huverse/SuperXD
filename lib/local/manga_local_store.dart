@@ -78,11 +78,16 @@ Future<String?> saveLocalManga(
     update.removeWhere((key, value) => previous[key] == value);
     if (update.isNotEmpty) checkMangaRow({...previous, ...update}, book: true);
   }
+  final positions = imported && previous != null
+      ? await _insertPositions(tx, mangaId, chapters)
+      : const <String, int>{};
   const pageSize = 32;
   var chaptersChanged = false;
   for (var start = 0; start < chapters.length; start += pageSize) {
     final page = chapters.sublist(start, min(start + pageSize, chapters.length));
-    final changed = await _writeChapters(tx, mangaId, page, newBook: previous == null, imported: imported);
+    final changed = await _writeChapters(
+      tx, mangaId, page, newBook: previous == null, imported: imported, positions: positions,
+    );
     if (changed) chaptersChanged = true;
   }
   // 原样重扫不改变书架的更新时间。只修改书目信息时摘要中的章节统计也不变。
@@ -100,6 +105,7 @@ Future<bool> _writeChapters(
   int mangaId,
   List<MangaScannedChapter> page, {
   required bool newBook,
+  required Map<String, int> positions,
   required bool imported,
 }) async {
   final existing = <String, Map<String, Object?>>{};
@@ -121,7 +127,7 @@ Future<bool> _writeChapters(
     final row = chapterRow(chapter);
     final pages = {'page_count': item.pageCount, 'page_names': jsonEncode(item.pageNames)};
     if (previous == null) {
-      if (imported && !newBook) row['source_order'] = await _insertPosition(tx, mangaId, chapter);
+      if (imported && !newBook) row['source_order'] = positions[chapter.url]!;
       final values = {...row, ...pages, 'manga_id': mangaId};
       checkMangaRow(values);
       batch.insert('chapter', values);
@@ -156,39 +162,72 @@ Future<bool> _writeChapters(
   return true;
 }
 
-// 单章导入不重读既有归档，按源顺序分页，找到插入位置即停止。
-Future<int> _insertPosition(Transaction tx, int mangaId, BackupChapter chapter) async {
-  // 恢复的 source_order 来自外部 Long。保留最大值，避免 SQL 溢出转浮点。
-  const last = 0x7fffffffffffffff;
-  const pageSize = 100;
-  int? order;
-  int? id;
-  while (true) {
-    final rows = await tx.query(
+// 按书归并一次，不能逐章找插入位置。同一批尚未提交的尾章互不可见，会拿到重复序号。
+Future<Map<String, int>> _insertPositions(
+  Transaction tx,
+  int mangaId,
+  List<MangaScannedChapter> chapters,
+) async {
+  // 从备份恢复后补入本地文件的章节已有位置，保留其 ID 与相对次序。
+  final pending = {for (final item in chapters) item.data.url: item.data};
+  for (final page in mangaChunks(chapters)) {
+    final known = await tx.query(
       'chapter',
-      columns: ['id', 'source_order', 'name', 'remote_url'],
-      where: order == null ? 'manga_id=?' : 'manga_id=? AND (source_order,id) > (?,?)',
-      whereArgs: [
-        mangaId,
-        if (order != null) ...[order, id],
-      ],
-      orderBy: 'source_order,id',
-      limit: pageSize,
+      columns: ['remote_url'],
+      where: 'manga_id=? AND remote_url IN (${mangaSlots(page.length)})',
+      whereArgs: [mangaId, for (final item in page) item.data.url],
     );
-    for (final row in rows) {
-      order = row['source_order'] as int;
-      id = row['id'] as int;
-      final byName = compareNatural(chapter.name, row['name'] as String);
-      if (byName > 0 || (byName == 0 && compareNatural(chapter.url, row['remote_url'] as String) > 0)) {
-        await tx.rawUpdate(
-          '''
-          UPDATE chapter SET source_order=source_order+1
-          WHERE manga_id=? AND (source_order,id)>=(?,?) AND source_order<?''',
-          [mangaId, order, id, last],
-        );
-        return order;
-      }
+    for (final row in known) {
+      pending.remove(row['remote_url']);
     }
-    if (rows.length < pageSize) return order == last ? last : (order ?? -1) + 1;
+  }
+  if (pending.isEmpty) return const {};
+
+  // 仅快照本书的旧章 ID。按原排序分页写回时，游标不能跟着 source_order 移动。
+  // 顺序从零重排，避免对备份中的任意 Long 做加法。
+  // sqflite_ohos 的 DDL 不传绑定参数，数据写入单独执行。
+  await tx.execute('CREATE TEMP TABLE local_chapter_order (id INTEGER NOT NULL)');
+  try {
+    await tx.execute('''
+      INSERT INTO local_chapter_order(id)
+      SELECT id FROM chapter WHERE manga_id=? ORDER BY source_order,id
+    ''', [mangaId]);
+    const pageSize = 100;
+    final positions = <String, int>{};
+    final incoming = pending.values.iterator;
+    var more = incoming.moveNext();
+    var cursor = 0;
+    var order = 0;
+    while (true) {
+      final rows = await tx.rawQuery('''
+        SELECT p.rowid AS cursor,c.id,c.source_order,c.name,c.remote_url
+        FROM local_chapter_order p JOIN chapter c ON c.id=p.id
+        WHERE p.rowid>? ORDER BY p.rowid LIMIT ?
+      ''', [cursor, pageSize]);
+      final batch = tx.batch();
+      for (final row in rows) {
+        cursor = row['cursor'] as int;
+        while (more) {
+          final chapter = incoming.current;
+          final byName = compareNatural(chapter.name, row['name'] as String);
+          if (byName < 0 || (byName == 0 && compareNatural(chapter.url, row['remote_url'] as String) <= 0)) break;
+          positions[chapter.url] = order++;
+          more = incoming.moveNext();
+        }
+        if (row['source_order'] != order) {
+          batch.update('chapter', {'source_order': order}, where: 'id=?', whereArgs: [row['id']]);
+        }
+        order++;
+      }
+      if (batch.length > 0) await batch.commit(noResult: true);
+      if (rows.length < pageSize) break;
+    }
+    while (more) {
+      positions[incoming.current.url] = order++;
+      more = incoming.moveNext();
+    }
+    return positions;
+  } finally {
+    await tx.execute('DROP TABLE local_chapter_order');
   }
 }

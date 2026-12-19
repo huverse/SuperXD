@@ -17,9 +17,25 @@ import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 
+// 测试或无宿主时视为取消选择，避免在移动端退回会整包读入的通用插件。
+final class _NoFilePicker implements MangaFilePickerPort {
+  const _NoFilePicker();
+
+  @override
+  Future<List<MangaPickedFile>> pickFiles({bool multiple = false}) async => const [];
+
+  @override
+  Future<MangaPickedDirectory?> pickDirectory() async => null;
+}
+
 /// 百宝箱持有工作区，切换教务账号或退出漫画页面不关闭它。
 class MangaService extends ChangeNotifier implements ToolboxService {
-  MangaService({required this.workspace, required this._publisher, this.challengeBridge});
+  MangaService({
+    required this.workspace,
+    required this._publisher,
+    this.challengeBridge,
+    MangaFilePickerPort? filePicker,
+  }) : filePicker = filePicker ?? const _NoFilePicker();
 
   static const serviceId = 'manga';
 
@@ -27,6 +43,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     ToolboxServiceContext context,
     MangaWorkspaceFactory? openWorkspace, {
     MangaChallengeBridgePort? challengeBridge,
+    MangaFilePickerPort? filePicker,
   }) async {
     if (openWorkspace == null) throw const ToolboxException('漫画服务尚未配置');
     final workspace = await openWorkspace(
@@ -37,10 +54,12 @@ class MangaService extends ChangeNotifier implements ToolboxService {
       workspace: workspace,
       publisher: context.downloads.publisher,
       challengeBridge: challengeBridge,
+      filePicker: filePicker,
     );
   }
 
   final MangaWorkspacePort workspace;
+  final MangaFilePickerPort filePicker;
   final MangaChallengeBridgePort? challengeBridge;
   final ToolboxFilePublisher _publisher;
   Future<void>? _shutdown;

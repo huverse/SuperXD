@@ -11,11 +11,14 @@ import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interfac
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/manga_backup.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/native_glass.dart';
@@ -110,6 +113,8 @@ MangaChapterRecord _chapter(int id) => MangaChapterRecord(
   pageCount: _pages,
 );
 
+class _Bridge extends Fake implements MangaChallengeBridgePort {}
+
 class _Workspace extends Fake implements MangaWorkspacePort {
   var prefs = const MangaReaderPreferences(mode: MangaReadingMode.ltr);
   var book = const MangaBookReaderSettings();
@@ -117,7 +122,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   MangaChapterAnchor? anchor;
   int? recent;
   int missingAfter = 0;
-  bool failPage = false;
+  Exception? pageError;
   final handles = <_Page>[];
   final commits = <MangaReaderProgressCommit>[];
   final bookmarks = <(int, bool?)>[];
@@ -184,7 +189,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
 
   @override
   Future<MangaReaderPageHandle> openReaderPage(int chapterId, int pageIndex, MangaRequest request) async {
-    if (pageIndex == 0 && failPage) throw const FormatException('损坏的测试页');
+    if (pageIndex == 0 && pageError != null) throw pageError!;
     final handle = _Page(pageIndex, probe);
     handles.add(handle);
     return handle;
@@ -294,7 +299,7 @@ void main() {
     workspace = _Workspace();
     display = _Display();
     runtime = ToolboxRuntime(catalog: (_) => const [], displayOrientation: display);
-    service = MangaService(workspace: workspace, publisher: FakePublisher());
+    service = MangaService(workspace: workspace, publisher: FakePublisher(), challengeBridge: _Bridge());
     final original = wakelockPlusPlatformInstance;
     awake = _Awake();
     wakelockPlusPlatformInstance = awake;
@@ -310,13 +315,13 @@ void main() {
     });
   });
 
-  Future<void> open(WidgetTester tester, {Widget? home, bool narrow = false}) async {
+  Future<void> open(WidgetTester tester, {Widget? home, bool narrow = false, CampusPalette? palette}) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = narrow ? const Size(360, 730) : const Size(412, 820);
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
       MaterialApp(
-        theme: campusTheme(),
+        theme: campusTheme(palette: palette),
         builder: (context, child) => MediaQuery(
           data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(narrow ? 1.3 : 1)),
           child: RepaintBoundary(key: _capture, child: child),
@@ -462,6 +467,7 @@ void main() {
     await open(tester);
     await _tile(tester, workspace, 0);
     expect(_reader(tester).pageIndex, 0);
+    expect(find.byTooltip('双页纠偏'), findsNothing);
     tester.view.physicalSize = const Size(760, 800);
     tester.view.displayFeatures = const [
       ui.DisplayFeature(
@@ -472,6 +478,7 @@ void main() {
     ];
     await _settle(tester);
     await _tile(tester, workspace, 1);
+    expect(find.byTooltip('双页纠偏').hitTestable(), findsOneWidget);
     expect(await _pixel(tester, x: .2), (255, 0, 0));
     expect(await _pixel(tester, x: .43), (0, 0, 0));
     expect(await _pixel(tester, x: .75), (0, 255, 0));
@@ -595,14 +602,59 @@ void main() {
     expect(brightnessCalls.last.method, 'resetApplicationScreenBrightness');
   });
 
+  for (final (label, palette) in [('重新加载', CampusPalette.values.first), ('进行验证', CampusPalette.darkValues.first)]) {
+    testWidgets('「$label」的文字、图标和底色跟随阅读背景', (tester) async {
+      workspace.pageError = label == '重新加载'
+          ? const FormatException('损坏的测试页')
+          : MangaRemoteException(
+              '需要验证',
+              code: MangaErrorCode.challengeRequired,
+              challenge: MangaChallengeRequest(
+                sourceId: 'example',
+                sourceName: '合成图源',
+                targetUrl: Uri.https('books.example.org', '/'),
+                reason: MangaChallengeReason.protectedPage,
+              ),
+            );
+      await open(tester, palette: palette);
+      final reader = _reader(tester);
+      for (final (background, dark) in [
+        (MangaReaderBackground.black, true),
+        (MangaReaderBackground.gray, true),
+        (MangaReaderBackground.white, false),
+        (MangaReaderBackground.auto, palette.isDark),
+      ]) {
+        await reader.updatePreferences(reader.preferences.copyWith(background: background));
+        await _settle(tester);
+        final text = find.text(label);
+        final icon = find.descendant(of: _viewport, matching: find.byType(Icon));
+        final foreground = dark ? Colors.white : palette.onSurface;
+        for (final target in [text, icon]) {
+          final glyphs = find.descendant(of: target, matching: find.byType(RichText));
+          expect(tester.renderObject<RenderParagraph>(glyphs).text.style?.color, foreground, reason: background.name);
+        }
+        expect(
+          tester.element(text).findAncestorWidgetOfExactType<Material>()!.color,
+          !dark
+              ? palette.surface
+              : background == MangaReaderBackground.gray
+              ? Colors.black.withValues(alpha: 0.55)
+              : Colors.white.withValues(alpha: 0.16),
+          reason: background.name,
+        );
+      }
+      await close(tester);
+    });
+  }
+
   testWidgets('读不到原图时不记进度，手动重载恢复后再写入', (tester) async {
-    workspace.failPage = true;
+    workspace.pageError = const FormatException('损坏的测试页');
     await open(tester);
     await _settle(tester);
     expect(find.text('重新加载'), findsOneWidget);
     await tester.pump(const Duration(seconds: 3));
     expect(workspace.commits, isEmpty);
-    workspace.failPage = false;
+    workspace.pageError = null;
     await _tap(tester, find.text('重新加载'));
     await _tile(tester, workspace, 0);
     expect(await _pixel(tester), (255, 0, 0));

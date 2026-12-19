@@ -18,6 +18,7 @@ import { SuperXdHostState } from '../plugins/SuperXdHostState';
 import { SuperXdLiveViewPlugin } from '../plugins/SuperXdLiveViewPlugin';
 import { SuperXdLocationPlugin } from '../plugins/SuperXdLocationPlugin';
 import { SuperXdMangaChallengePlugin } from '../plugins/SuperXdMangaChallengePlugin';
+import { SuperXdMangaFilesPlugin } from '../plugins/SuperXdMangaFilesPlugin';
 import { SuperXdMangaOAuthPlugin } from '../plugins/SuperXdMangaOAuthPlugin';
 import { SuperXdNativeUiPlugin } from '../plugins/SuperXdNativeUiPlugin';
 import { SuperXdReminderPlugin } from '../plugins/SuperXdReminderPlugin';
@@ -88,6 +89,7 @@ export default class EntryAbility extends FlutterAbility {
       plugins.add(new SuperXdCaptchaPlugin());
       plugins.add(this.mangaOAuth);
       plugins.add(new SuperXdMangaChallengePlugin());
+      plugins.add(new SuperXdMangaFilesPlugin());
       plugins.add(new SuperXdCalendarExportPlugin());
       plugins.add(new SuperXdLocationPlugin());
       plugins.add(new SuperXdChaoxingDevicePlugin());

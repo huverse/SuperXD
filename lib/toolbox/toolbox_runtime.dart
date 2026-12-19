@@ -85,6 +85,7 @@ class ToolboxRuntime with WidgetsBindingObserver {
     this.shareCard,
     this.mangaWidget,
     this.mangaOAuthCallback,
+    this.mangaFilePicker,
     this.mangaChallengeBridge,
     this.network,
     this.scanQrCode,
@@ -109,6 +110,7 @@ class ToolboxRuntime with WidgetsBindingObserver {
     this.shareCard,
     this.mangaWidget,
     this.mangaOAuthCallback,
+    this.mangaFilePicker,
     this.mangaChallengeBridge,
     this.network,
     this.scanQrCode,
@@ -141,6 +143,7 @@ class ToolboxRuntime with WidgetsBindingObserver {
   final Future<void> Function(BuildContext context, ShareCard card)? shareCard;
   final MangaWidgetPort? mangaWidget;
   final MangaOAuthCallbackPort? mangaOAuthCallback;
+  final MangaFilePickerPort? mangaFilePicker;
   final MangaChallengeBridgePort? mangaChallengeBridge;
   final NetworkPolicy? network;
   final ToolboxQrScan? scanQrCode;
