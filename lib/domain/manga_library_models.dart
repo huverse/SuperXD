@@ -16,6 +16,22 @@ const mangaArchiveExtensions = {
   '.epub',
 };
 
+const mangaImageExtensions = {'.jpg', '.jpeg', '.png', '.webp', '.avif', '.jp2', '.j2k', '.jxl'};
+const mangaPickFileLimit = 5000;
+const mangaPickDepthLimit = 3;
+const mangaPickByteLimit = 2 << 30;
+
+/// 与移动端复制目录时的白名单一致，单选文件仍支持未识别的后缀。
+bool isMangaImportFile(String name) {
+  if (name.startsWith('.')) return false;
+  final lower = name.toLowerCase();
+  if (lower == 'comicinfo.xml' || lower == 'details.json' || (lower.startsWith('cover.') && lower.length > 6)) return true;
+  final dot = lower.lastIndexOf('.');
+  if (dot < 0) return false;
+  final extension = lower.substring(dot);
+  return mangaArchiveExtensions.contains(extension) || mangaImageExtensions.contains(extension);
+}
+
 final class MangaExportOptions {
   const MangaExportOptions({
     this.categories = true,

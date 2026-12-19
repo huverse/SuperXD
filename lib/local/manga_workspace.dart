@@ -1021,6 +1021,22 @@ final class _LocalWorkspace implements MangaWorkspacePort {
       _write(() => _source.importArchive(file, title: title, fileName: fileName));
 
   @override
+  Future<MangaImportResult> importArchives(
+    List<({File file, String fileName})> archives, {
+    required String title,
+  }) {
+    final selection = List.of(archives);
+    return _write(() => _source.importArchives(selection, title: title));
+  }
+
+  @override
+  Future<MangaImportResult> importDirectory(Directory directory, {String? title}) =>
+      _write(() => _source.importDirectory(directory, title: title));
+
+  @override
+  Future<List<String>> localMangaTitles() => _run(_source.localMangaTitles);
+
+  @override
   Future<MangaImportResult> importImages(List<File> files, {required String title, required String chapterName}) {
     final images = List.of(files);
     return _write(() => _source.importImages(images, title: title, chapterName: chapterName));

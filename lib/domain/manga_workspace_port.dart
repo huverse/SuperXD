@@ -275,6 +275,16 @@ abstract interface class MangaWorkspacePort
     required String title,
     required String fileName,
   });
+  Future<MangaImportResult> importArchives(
+    List<({File file, String fileName})> archives, {
+    required String title,
+  });
+
+  /// 默认按目录层级分书。指定书名时合入同一本，保留子目录名以区分同名章节。
+  Future<MangaImportResult> importDirectory(Directory directory, {String? title});
+
+  /// 返回书架上本地图源的目录名。元数据中的显示名可能与落盘身份不同。
+  Future<List<String>> localMangaTitles();
   Future<MangaImportResult> importImages(
     List<File> files, {
     required String title,

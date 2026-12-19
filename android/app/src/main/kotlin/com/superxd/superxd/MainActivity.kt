@@ -25,6 +25,7 @@ class MainActivity : FlutterActivity() {
     private val mangaOAuth = MangaOAuthBridge(this)
     private var forwardedOAuth = false
     private var mangaChallenge: MangaChallengeBridge? = null
+    private var mangaFiles: MangaFilePicker? = null
 
     // 系统启动图（Android 12 起由系统画，图标设成透明、只有底色，见 res/values-v31/styles.xml）在 Flutter 画出第一帧时短淡出，迅速露出下面的开屏画作（lib/page/painting_splash.dart）。
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,6 +57,9 @@ class MainActivity : FlutterActivity() {
         mangaChallenge = MangaChallengeBridge(this)
         MethodChannel(messenger, "superxd/manga_challenge")
             .setMethodCallHandler(mangaChallenge)
+        mangaFiles = MangaFilePicker(this)
+        MethodChannel(messenger, "superxd/manga_files")
+            .setMethodCallHandler(mangaFiles)
         toolboxFiles = ToolboxFileExporter(this)
         MethodChannel(messenger, "superxd/toolbox_files")
             .setMethodCallHandler(toolboxFiles)
@@ -154,6 +158,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (mangaChallenge?.onResult(requestCode, resultCode, data) == true) return
+        if (mangaFiles?.onResult(requestCode, resultCode, data) == true) return
         super.onActivityResult(requestCode, resultCode, data)
     }
 
@@ -167,6 +172,7 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         mangaOAuth.close()
         mangaChallenge?.close()
+        mangaFiles?.close()
         resumeSurfaceGuard?.close()
         ambientLight?.close()
         sensitiveClipboard?.close()

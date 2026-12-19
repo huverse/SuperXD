@@ -39,6 +39,7 @@
 		EB576B15990C6C4684206D7E /* AppShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C61EC48F12A8AA380008769 /* AppShortcuts.swift */; };
 		1C0F6DC51FBAD045E1A9C4D3 /* MangaOAuthBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 650D6FD24C3A4520EBD9A9DE /* MangaOAuthBridge.swift */; };
 		05AC714DC573B18F11BB11FF /* MangaChallengeBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A7C590F28B42A3F1FED053B /* MangaChallengeBridge.swift */; };
+		6BC0AF7275714D2DA5EC6575 /* MangaFilePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BDE92E5C38E4F78A1E94E53 /* MangaFilePicker.swift */; };
 		EFAC180E9A141478305BC1F1 /* MetricKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 47CE26B4D512D96051AE6C83 /* MetricKit.framework */; };
 		F290C3E0194E33BAF3B52108 /* ChaoxingDevice.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70551FB05EEA5E54BB9DD94 /* ChaoxingDevice.swift */; };
 /* End PBXBuildFile section */
@@ -110,6 +111,7 @@
 		8C61EC48F12A8AA380008769 /* AppShortcuts.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AppShortcuts.swift; sourceTree = "<group>"; };
 		650D6FD24C3A4520EBD9A9DE /* MangaOAuthBridge.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MangaOAuthBridge.swift; sourceTree = "<group>"; };
 		1A7C590F28B42A3F1FED053B /* MangaChallengeBridge.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MangaChallengeBridge.swift; sourceTree = "<group>"; };
+		7BDE92E5C38E4F78A1E94E53 /* MangaFilePicker.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MangaFilePicker.swift; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
 		9740EEB31CF90195004384FC /* Generated.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Generated.xcconfig; path = Flutter/Generated.xcconfig; sourceTree = "<group>"; };
 		97B45E56A21219AE8CA941D3 /* Profile-alpha.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Profile-alpha.xcconfig"; path = "Flutter/Profile-alpha.xcconfig"; sourceTree = "<group>"; };
@@ -239,6 +241,7 @@
 				8C61EC48F12A8AA380008769 /* AppShortcuts.swift */,
 				650D6FD24C3A4520EBD9A9DE /* MangaOAuthBridge.swift */,
 				1A7C590F28B42A3F1FED053B /* MangaChallengeBridge.swift */,
+				7BDE92E5C38E4F78A1E94E53 /* MangaFilePicker.swift */,
 				F09BF0B9070A15EB9E94412A /* NativeDialogs.swift */,
 				E20CB456A4CECD964F2CEBC3 /* NativeGlassViews.swift */,
 				A2F53F7654457E5E35BAABE4 /* PrivacyInfo.xcprivacy */,
@@ -470,6 +473,7 @@
 				EB576B15990C6C4684206D7E /* AppShortcuts.swift in Sources */,
 				1C0F6DC51FBAD045E1A9C4D3 /* MangaOAuthBridge.swift in Sources */,
 				05AC714DC573B18F11BB11FF /* MangaChallengeBridge.swift in Sources */,
+				6BC0AF7275714D2DA5EC6575 /* MangaFilePicker.swift in Sources */,
 				8BC599F188E9698597E12906 /* NativeDialogs.swift in Sources */,
 				DE98FC23B7F6DF774CDCF8BB /* NativeGlassViews.swift in Sources */,
 				985C2A1D235B9C4041C6F623 /* CourseBridge.swift in Sources */,

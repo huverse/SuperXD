@@ -3,7 +3,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
@@ -158,72 +157,181 @@ final class MangaLocalSource {
     return MangaImportResult(mangaCount: books, chapterCount: chapters, skipped: skipped);
   }
 
+  Future<List<String>> localMangaTitles() async {
+    // 只读选择器要用的目录键，按本地图源唯一索引取一页，不枚举章节与封面。
+    final rows = await _database.raw.query(
+      'manga',
+      columns: ['remote_url'],
+      where: 'source_id=? AND favorite=1',
+      whereArgs: [MihonSourceId.local.decimal],
+      orderBy: 'remote_url',
+      limit: 500,
+    );
+    final titles = <String>[];
+    for (final row in rows) {
+      final name = row['remote_url'] as String;
+      try {
+        checkLocalName(name);
+        titles.add(name);
+      } on FormatException {
+        // 外部备份中不能用作本地目录的标识不参与续导。
+        continue;
+      }
+    }
+    return titles;
+  }
+
   Future<MangaImportResult> importArchive(File file, {required String title, required String fileName}) =>
-      _import(title, fileName, (stage) => stageLocalArchive(file, stage, fileName));
+      _import(title, [_ImportChapter.archive(fileName, file)], MangaImportBudget());
 
   Future<MangaImportResult> importImages(List<File> files, {required String title, required String chapterName}) =>
-      _import(title, chapterName, (stage) async {
-        if (files.isEmpty || files.length > mangaLocalEntries) throw const FormatException('图片数量异常');
-        final pages = await Directory(p.join(stage.path, 'pages')).create();
-        var remaining = mangaLocalImportLimit;
-        for (var i = 0; i < files.length; i++) {
-          await checkMangaSelection(files[i]);
-          final bytes = await readLocalFile(files[i], remaining.clamp(0, const MangaArchiveLimits().maxEntryBytes));
-          remaining -= bytes.length;
-          final extension = await probeLocalImage(bytes);
-          final name = '${(i + 1).toString().padLeft(4, '0')}.$extension';
-          await File(p.join(pages.path, name)).writeAsBytes(bytes, flush: true);
-        }
-        return (entity: pages, name: chapterName);
-      });
+      _import(title, [_ImportChapter.pages(chapterName, files, renumber: true)], MangaImportBudget());
 
-  /// 先完整检查临时副本，再以同盘改名发布单章。工作区独占写入，不覆盖同名章节。
+  Future<MangaImportResult> importArchives(
+    List<({File file, String fileName})> archives, {
+    required String title,
+  }) async {
+    if (archives.isEmpty || archives.length > mangaPickFileLimit) throw const FormatException('归档数量异常');
+    final chapters = <_ImportChapter>[];
+    for (final item in archives) {
+      final name = item.fileName;
+      final extension = isLocalArchive(name) ? p.extension(name) : '';
+      final chapter = splitMangaFileName(name).chapter;
+      chapters.add(_ImportChapter.archive('$chapter$extension', item.file));
+    }
+    return _import(title, chapters, MangaImportBudget(), batch: true);
+  }
+
+  Future<MangaImportResult> importDirectory(Directory directory, {String? title}) async {
+    if (title != null) checkLocalName(title);
+    await checkMangaSelection(directory);
+    final scan = _Scan(_cache);
+    final root = await scan.folder(directory);
+    final budget = MangaImportBudget();
+    // 直接放图片的子目录是章节。若子目录内还有归档或下一级图册，则按书划分。
+    final multiple = title == null && root.archives.isEmpty && root.images.isEmpty &&
+        root.children.any((child) => child.archives.isNotEmpty || child.children.isNotEmpty);
+    var books = 0, chapters = 0, skipped = scan.skipped;
+    for (final folder in multiple ? root.children : [root]) {
+      final result = await _import(
+        title ?? folder.name,
+        folder.chapters(),
+        budget,
+        extras: folder.extras,
+        batch: true,
+      );
+      books += result.mangaCount;
+      chapters += result.chapterCount;
+      skipped += result.skipped;
+    }
+    return MangaImportResult(mangaCount: books, chapterCount: chapters, skipped: skipped);
+  }
+
+  /// 逐章校验暂存副本，只保留一张候选封面。每本书一次发布与落库，失败仅撤回本次新增项。
   Future<MangaImportResult> _import(
     String title,
-    String name,
-    Future<({FileSystemEntity entity, String name})> Function(Directory) prepare,
-  ) async {
+    List<_ImportChapter> inputs,
+    MangaImportBudget budget, {
+    List<File> extras = const [],
+    bool batch = false,
+  }) async {
     checkLocalName(title);
-    checkLocalName(name);
     await _checkRoot();
     final directory = Directory(p.join(_local.path, title));
     final root = Directory(p.join(_local.parent.path, 'local_import'));
     await checkLocalDirectory(root);
-    final stage = await root.createTemp('chapter-');
+    final created = await localType(directory.path) == FileSystemEntityType.notFound;
+    if (!created) await checkLocalDirectory(directory);
+    final stage = await root.createTemp('book-');
+    final published = <FileSystemEntity>[];
+    final scan = _Scan(_cache);
     try {
-      campusLog('[MangaLocal] action=import');
-      final copy = await prepare(stage);
-      checkLocalName(copy.name);
-      final created = await localType(directory.path) == FileSystemEntityType.notFound;
-      if (created) await directory.create();
-      FileSystemEntity? published;
-      try {
-        await checkLocalDirectory(directory);
-        final target = p.join(directory.path, copy.name);
-        if (await localType(target) != FileSystemEntityType.notFound) {
-          throw const FormatException('同名章节已存在');
+      campusLog('[MangaLocal] action=import chapters=${inputs.length}');
+      final copies = <String, FileSystemEntity>{};
+      final chapters = <_Chapter>[];
+      final text = MangaScanBudget();
+      var needCover = true;
+      Future<bool> available(String name) async {
+        checkLocalName(name);
+        if (!copies.containsKey(name) &&
+            (created || await localType(p.join(directory.path, name)) == FileSystemEntityType.notFound)) {
+          return true;
         }
-        final scan = _Scan(_cache);
-        final chapter = await scan.chapter(copy.entity, copy.name, needCover: true);
-        final book = await scan.book(directory, imported: chapter);
-        await _checkRoot();
-        await checkLocalDirectory(directory);
-        if (await localType(target) != FileSystemEntityType.notFound) {
-          throw const FormatException('同名章节已存在');
-        }
-        published = await copy.entity.rename(target);
-        await _save(book, imported: true);
-        campusLog('[MangaLocal] action=imported skipped=${scan.skipped}');
-        return MangaImportResult(mangaCount: 1, chapterCount: 1, skipped: scan.skipped);
-      } catch (_) {
+        if (!batch) throw const FormatException('同名章节已存在');
+        scan.skipped++;
+        return false;
+      }
+
+      final ordered = await _sorted(inputs, _compareChapters);
+      for (final (index, input) in ordered.indexed) {
+        final before = scan.skipped;
+        final _Chapter chapter;
         try {
-          await published?.delete(recursive: true);
-          if (created) await directory.delete();
+          if (!await available(input.name)) continue;
+          final part = await Directory(p.join(stage.path, '$index')).create();
+          final copy = await input.prepare(part, budget);
+          if (copy.name != input.name && !await available(copy.name)) continue;
+          chapter = await scan.chapter(copy.entity, copy.name, needCover: needCover, importing: true);
+          copies[copy.name] = copy.entity;
+        } on Exception catch (error, stack) {
+          if (!batch) rethrow;
+          scan.skipped = before;
+          scan.skip(error, stack);
+          continue;
+        }
+        text.add(metadata: chapter.info, pages: chapter.pages);
+        chapters.add(chapter);
+        if (chapter.cover != null) needCover = false;
+      }
+      if (chapters.isEmpty) {
+        campusLog('[MangaLocal] action=imported chapters=0 skipped=${scan.skipped}');
+        return MangaImportResult(mangaCount: 0, chapterCount: 0, skipped: scan.skipped);
+      }
+
+      if (created) await directory.create();
+      await checkLocalDirectory(directory);
+      if (extras.isNotEmpty) {
+        final extraDir = await Directory(p.join(stage.path, 'extras')).create();
+        for (final file in extras) {
+          final name = _name(file);
+          if (copies.containsKey(name) || await localType(p.join(directory.path, name)) != FileSystemEntityType.notFound) {
+            continue;
+          }
+          final copy = await scan._optional(() => budget.copy(
+            file,
+            File(p.join(extraDir.path, name)),
+            maxBytes: _isCover(file) ? mangaCoverLimit : MangaLocalMetadata.maxBytes,
+          ));
+          if (copy != null) copies[name] = copy;
+        }
+      }
+      await _checkRoot();
+      await checkLocalDirectory(directory);
+      for (final copy in copies.entries) {
+        final target = p.join(directory.path, copy.key);
+        if (await localType(target) != FileSystemEntityType.notFound) throw const FormatException('同名章节已存在');
+        published.add(await copy.value.rename(target));
+      }
+      final book = await scan.book(directory, imported: chapters, text: text);
+      await _save(book, imported: true);
+      campusLog('[MangaLocal] action=imported chapters=${chapters.length} skipped=${scan.skipped}');
+      return MangaImportResult(mangaCount: 1, chapterCount: chapters.length, skipped: scan.skipped);
+    } catch (_) {
+      for (final item in published.reversed) {
+        try {
+          await item.delete(recursive: true);
         } catch (error, stack) {
           _log('rollback', error, stack);
         }
-        rethrow;
       }
+      if (created && await directory.exists()) {
+        try {
+          await directory.delete();
+        } catch (error, stack) {
+          _log('rollback', error, stack);
+        }
+      }
+      rethrow;
     } finally {
       try {
         await stage.delete(recursive: true);
@@ -293,6 +401,8 @@ Future<List<T>> _sorted<T>(List<T> entries, int Function(T, T) compare) async {
 
 int _compareFiles(FileSystemEntity a, FileSystemEntity b) => compareNatural(_name(a), _name(b));
 
+int _compareChapters(_ImportChapter a, _ImportChapter b) => compareNatural(a.name, b.name);
+
 int _compareArchiveEntries(MangaArchiveEntry a, MangaArchiveEntry b) {
   final order = compareNatural(a.displayName, b.displayName);
   return order != 0 ? order : compareNatural(a.entryId, b.entryId);
@@ -316,6 +426,65 @@ Future<MangaLocalArchive> openMangaLocalArchive(File file, String name, Director
       ? await mangaEpubPages(adapter, request, mangaLocalArchiveHandle, entries)
       : entries.where((item) => isLocalImage(item.displayName)).toList();
   return (adapter: adapter, revision: batch.revision, entries: entries, pages: pages);
+}
+
+bool _isCover(File file) => p.basenameWithoutExtension(file.path).toLowerCase() == 'cover';
+
+final class _ImportChapter {
+  _ImportChapter.archive(this.name, File file) : archive = file, pages = const [], renumber = false;
+  _ImportChapter.pages(this.name, this.pages, {this.renumber = false}) : archive = null;
+
+  final String name;
+  final File? archive;
+  final List<File> pages;
+  final bool renumber;
+
+  Future<({FileSystemEntity entity, String name})> prepare(Directory stage, MangaImportBudget budget) async {
+    if (archive case final file?) return stageLocalArchive(file, stage, name, budget);
+    if (pages.isEmpty || pages.length > mangaLocalEntries) throw const FormatException('图片数量异常');
+    for (final (index, file) in pages.indexed) {
+      final metadata = !renumber && _name(file).toLowerCase() == 'comicinfo.xml';
+      final copy = await budget.copy(
+        file,
+        File(p.join(stage.path, renumber ? 'page' : _name(file))),
+        maxBytes: metadata ? MangaLocalMetadata.maxBytes : const MangaArchiveLimits().maxEntryBytes,
+      );
+      if (metadata) continue;
+      final extension = await probeLocalImage(copy);
+      if (renumber) {
+        final target = '${(index + 1).toString().padLeft(4, '0')}.$extension';
+        await copy.rename(p.join(stage.path, target));
+      }
+    }
+    return (entity: stage, name: name);
+  }
+}
+
+final class _ImportFolder {
+  _ImportFolder(this.name);
+  final String name;
+  final archives = <File>[];
+  final images = <File>[];
+  final extras = <File>[];
+  final children = <_ImportFolder>[];
+
+  List<_ImportChapter> chapters({String prefix = '', bool root = true}) {
+    final result = <_ImportChapter>[];
+    final childPrefix = root ? '' : '$prefix$name ';
+    for (final file in archives) {
+      result.add(_ImportChapter.archive('$childPrefix${_name(file)}', file));
+    }
+    if (images.isNotEmpty) {
+      result.add(_ImportChapter.pages('$prefix$name', [
+        ...images,
+        if (!root) ...extras.where((file) => _name(file).toLowerCase() == 'comicinfo.xml'),
+      ]));
+    }
+    for (final child in children) {
+      result.addAll(child.chapters(prefix: childPrefix, root: false));
+    }
+    return result;
+  }
 }
 
 final class _Scan {
@@ -370,15 +539,41 @@ final class _Scan {
     return sorted;
   }
 
-  Future<_Book> book(Directory directory, {_Chapter? imported}) async {
+  int _fileCount = 0;
+  int _directoryCount = 0;
+
+  Future<_ImportFolder> folder(Directory directory, {int depth = 0}) async {
+    final result = _ImportFolder(_name(directory));
+    if (++_directoryCount > mangaLocalEntries) throw const FormatException('漫画目录过多');
+    for (final item in await _entries(directory)) {
+      if (item is Directory && depth < mangaPickDepthLimit) {
+        final child = await folder(item, depth: depth + 1);
+        if (child.images.isNotEmpty || child.archives.isNotEmpty || child.children.isNotEmpty) {
+          result.children.add(child);
+        }
+      } else if (item is File && isMangaImportFile(_name(item))) {
+        if (++_fileCount > mangaPickFileLimit) throw const FormatException('漫画文件过多');
+        if (isLocalArchive(item.path)) {
+          result.archives.add(item);
+        } else if (isLocalImage(item.path) && !_isCover(item)) {
+          result.images.add(item);
+        } else {
+          result.extras.add(item);
+        }
+      }
+    }
+    return result;
+  }
+
+  Future<_Book> book(Directory directory, {List<_Chapter>? imported, MangaScanBudget? text}) async {
     final url = _name(directory);
     final entries = await _entries(directory);
     final files = entries.whereType<File>();
     final meta = await _metadata(files, root: true);
-    final budget = MangaScanBudget()..add(metadata: meta, pages: const []);
+    final budget = (text ?? MangaScanBudget())..add(metadata: meta, pages: const []);
     MangaCoverCandidate? cover;
     for (final file in files) {
-      if (p.basenameWithoutExtension(file.path).toLowerCase() != 'cover') continue;
+      if (!_isCover(file)) continue;
       try {
         cover = await _optional(() async => MangaCoverCandidate.probe(await readLocalFile(file, mangaCoverLimit)));
       } on UnsupportedError catch (error, stack) {
@@ -388,8 +583,8 @@ final class _Scan {
     }
     final chapters = <_Chapter>[];
     if (imported != null) {
-      chapters.add(imported);
-      cover ??= imported.cover;
+      chapters.addAll(imported);
+      cover ??= imported.map((chapter) => chapter.cover).nonNulls.firstOrNull;
     } else {
       for (final item in entries) {
         if (item is! Directory && !isLocalArchive(item.path)) continue;
@@ -431,7 +626,8 @@ final class _Scan {
   MangaScannedChapter _record(String url, _Chapter chapter, int index, int now) {
     final info = chapter.info;
     final original = chapter.fileName;
-    final file = recognizeChapter(chapter.name, mangaTitle: url);
+    final sameNumber = chapter.name == url && splitMangaFileName(chapter.name).title.isEmpty;
+    final file = recognizeChapter(chapter.name, mangaTitle: sameNumber ? '' : url);
     final title = info?.chapterTitle == null ? file : recognizeChapter(info!.chapterTitle!, mangaTitle: url);
     final guess = title.number == null ? file : title;
     final number = info?.number == null ? guess : recognizeChapter(info!.number!);
@@ -468,22 +664,28 @@ final class _Scan {
     return null;
   }
 
-  Future<_Chapter> chapter(FileSystemEntity entry, String name, {required bool needCover}) async {
+  Future<_Chapter> chapter(
+    FileSystemEntity entry,
+    String name, {
+    required bool needCover,
+    bool importing = false,
+  }) async {
     MangaLocalMetadata? info;
     MangaCoverCandidate? cover;
     final pages = <String>[];
-    // 首图可能只有图片后缀。坏图不作封面，继续找下一页。限制候选数，避免反复解压整包。
+    // 各章分别验证首页，只有取封面时才保留图像内容。限制伪图回退次数，避免反复解压整包。
     var attempts = 0;
-    Future<void> addPage(String path, Future<Uint8List> Function() read, {int? size}) async {
-      if (needCover && cover == null && attempts < _coverAttempts && (size == null || size <= mangaCoverLimit)) {
-        attempts++;
+    Future<void> addPage(String path, Future<MangaCoverCandidate?> Function() probe) async {
+      if (pages.isEmpty && (needCover || importing && entry is File)) {
         try {
-          cover = await _optional(() async => MangaCoverCandidate.probe(await read()));
-          // 只剔除开头的伪图，保留首张有效页之后的原始页序。
-          if (cover == null && pages.isEmpty) return;
+          cover = await probe();
         } on UnsupportedError catch (error, stack) {
           // 超出封面预算的长图仍须交给瓦片阅读器。
           _log('cover', error, stack);
+        } on Exception catch (error, stack) {
+          if (++attempts >= _coverAttempts) rethrow;
+          skip(error, stack);
+          return;
         }
       }
       pages.add(path);
@@ -493,11 +695,7 @@ final class _Scan {
       final files = (await _entries(entry)).whereType<File>();
       info = await _metadata(files);
       for (final image in files.where((file) => isLocalImage(file.path))) {
-        await addPage(
-          _name(image),
-          () => readLocalFile(image, mangaCoverLimit),
-          size: needCover && cover == null ? await image.length() : null,
-        );
+        await addPage(_name(image), () => MangaCoverCandidate.fromFile(image));
       }
     } else {
       final request = mangaLocalRequest(MangaPurpose.browse);
@@ -516,11 +714,21 @@ final class _Scan {
         if (info != null) break;
       }
       for (final item in archive.pages) {
-        await addPage(
-          item.displayName,
-          () => archive.adapter.readEntry(request, mangaLocalArchiveHandle, item.entryId, maxBytes: mangaCoverLimit),
-          size: item.size,
-        );
+        await addPage(item.displayName, () async {
+          final lease = await archive.adapter.open(
+            request,
+            mangaLocalArchiveHandle,
+            item.entryId,
+            maxBytes: const MangaArchiveLimits().maxEntryBytes,
+          );
+          try {
+            archive.adapter.imageInfo(request, lease);
+            if (!needCover) return null;
+            return await MangaCoverCandidate.fromFile(archive.adapter.resolvePage(request, lease));
+          } finally {
+            await lease.close();
+          }
+        });
       }
     }
     if (pages.isEmpty) throw const FormatException('未找到支持的漫画页');

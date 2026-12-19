@@ -39,6 +39,8 @@
 - relay_note_feed.dart：RelayNoteFeed 实现开发者的话的拉取端口 DeveloperNoteFeed：GET 自建中转的 /v1/app/notes（请求免设备签名、不带任何标识），经共用请求内核 CampusHttp：单次 15 秒超时、响应上限 1MB、不重试；decodeSignedDeveloperNotes 只认 envelope 验签通过的载荷（明文 notes 留给旧客户端），载荷交给 domain 的 decodeDeveloperNotes 校验；唯一例外是中转还没放过信时的「空列表不带信封」按没有信处理（与扣下内容等效）。
 - edu_distribution_source.dart：来源表固定中转优先、GitHub Pages 其次，未配中转也用 Pages（huverse.github.io）。教务目录与插件按来源顺序经 CampusHttp 获取，目录 15 秒、eduCatalogEnvelopeLimit，包 1 分钟、目录声明大小且最大 1MiB。目录按 eduPlugin 域验签，包按声明的大小与哈希核对，下载可取消；多来源失败保留原字段错误，避免重复目录前缀。
 - manga_oauth_callback.dart 接收一次性待取地址和热启动事件，只交付指定协议、主机及追踪服务路径。manga_oauth_callback_test.dart 覆盖通道、冷启动和重放。
+- manga_file_picker.dart 经 superxd/manga_files 选择文件或目录，校验 manga_pick 下的会话与文件路径。桌面经 file_selector 引用原件。通道、清理与越界检查见 manga_file_picker_test.dart。
+- MangaFilePicker.kt、MangaFilePicker.swift 与 SuperXdMangaFilesPlugin.ets 在各端流式复制到独立缓存会话，限制目录深度、文件数与总字节，失败回收。鸿蒙守护见 test_manga_files.mjs。
 - manga_challenge_bridge.dart 在联网模式打开用户确认的 HTTPS 隔离无痕验证窗口，限定声明白名单主机，不支持隔离时拒绝；关闭前仅提取白名单域名会话 Cookie 与 User-Agent 并立即销毁窗口数据区，见 manga_challenge_bridge_test.dart。原生文件见根索引。
 - manga_widget_publisher.dart 经鸿蒙桌面通道独立发布漫画续读卡与打开卡片管理，其它平台跳过。见 manga_widget_test.dart 与 test_schedule.mjs。
 - manga_signed_verifier.dart 将漫画扩展目录固定在 SignedContent.mangaPlugin 签名域，组合根注入网关。跨域与撤回测试见 manga_extension_catalog_test.dart。

@@ -72,9 +72,22 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
     reader.onScrollBy = null;
   }
 
-  Widget _retry(int index) {
+  Widget _retry(int index, Color background) {
     final verify = widget.onVerify != null && _reader.pageChallenge(index) != null;
+    final palette = CampusPalette.of(context);
+    final dark = background.computeLuminance() <= .5;
+    final foreground = dark ? Colors.white : palette.onSurface;
+    final fill = !dark
+        ? palette.surface
+        : background.computeLuminance() <= .05
+        ? Colors.white.withValues(alpha: .16)
+        : Colors.black.withValues(alpha: .55);
     return FilledButton.tonalIcon(
+      style: FilledButton.styleFrom(
+        foregroundColor: foreground,
+        iconColor: foreground,
+        backgroundColor: fill,
+      ),
       onPressed: verify ? () => widget.onVerify!(index) : () => _reader.retryPage(index),
       icon: CampusIcon(verify ? CampusIcons.web : CampusIcons.sync),
       label: Text(verify ? '进行验证' : '重新加载'),
@@ -378,7 +391,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with SingleTi
                             rect: page.bounds.intersect(Offset.zero & size),
                             child: Center(
                               child: _reader.pageFailed(page.index)
-                                  ? _retry(page.index)
+                                  ? _retry(page.index, bg)
                                   : CampusLoader(color: bg.computeLuminance() > .5 ? Colors.black : Colors.white),
                             ),
                           ),

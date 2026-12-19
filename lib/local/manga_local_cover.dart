@@ -18,13 +18,11 @@ import 'package:uuid/uuid.dart';
 
 const mangaCoverLimit = 20 << 20;
 
-Future<String> probeLocalImage(Uint8List bytes) async {
-  if (bytes.isEmpty || bytes.length > const MangaArchiveLimits().maxEntryBytes) {
-    throw const FormatException('漫画图片大小异常');
-  }
+Future<String> probeLocalImage(File file) async {
+  final path = file.path;
   return MangaNativeImageService.run(
     _coverRequest(),
-    (bridge) => mangaImageExtension(bridge.probeMemory(bytes).format),
+    (bridge) => mangaImageExtension(bridge.probeFile(path).format),
   );
 }
 

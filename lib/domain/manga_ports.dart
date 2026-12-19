@@ -1,7 +1,46 @@
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_models.dart';
+
+/// 仅移动端交付缓存副本。调用方读完后按会话去重回收，不得删除桌面原件。
+final class MangaPickedFile {
+  const MangaPickedFile({required this.file, required this.name, this.sessionDirectory});
+
+  final File file;
+  final String name;
+  final Directory? sessionDirectory;
+}
+
+final class MangaPickedDirectory {
+  const MangaPickedDirectory({required this.directory, required this.name, required this.fileCount, this.sessionDirectory});
+
+  final Directory directory;
+  final String name;
+  final int fileCount;
+  final Directory? sessionDirectory;
+}
+
+abstract interface class MangaFilePickerPort {
+  Future<List<MangaPickedFile>> pickFiles({bool multiple = false});
+  Future<MangaPickedDirectory?> pickDirectory();
+}
+
+/// 仅接收选择器已校验的会话。桌面原件没有会话目录。
+Future<void> discardMangaPickSession(Directory? session) async {
+  if (session == null) return;
+  try {
+    if (await FileSystemEntity.type(session.parent.path, followLinks: false) != FileSystemEntityType.directory ||
+        await FileSystemEntity.type(session.path, followLinks: false) != FileSystemEntityType.directory) {
+      return;
+    }
+    await session.delete(recursive: true);
+  } catch (error, stack) {
+    campusLog('[Manga] action=discardSelectorCopy errorType=${error.runtimeType}\n$stack');
+  }
+}
 
 /// 先订阅热启动回调，再取一次原生侧留存的冷启动回调。
 abstract interface class MangaOAuthCallbackPort {

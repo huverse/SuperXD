@@ -7,8 +7,11 @@
 - manga_models.dart 区分内部漫画源身份与 MihonSourceId，跨脚本与平台传十进制字符串。页引用、只读租约与阅读锚点均按原始页序定位。
 - manga_challenge.dart 定义手动验证请求和隔离窗口端口。扩展交互标记限定单次重跑、同一图源、同一版本与操作。图源异常和聚合搜索失败可携带请求。
 - manga_ports.dart 定义 MangaOAuthCallbackPort 和图源、页面资源、阅读解码、书架、追踪、备份、归档与脚本仲裁端口。MangaRequest 区分手动读图、预取和隐身。每步脚本交还槽位后才等待外部操作。
+- manga_ports.dart 的 MangaFilePickerPort 选取文件和目录。MangaPickedFile 和 MangaPickedDirectory 仅对临时副本提供 sessionDirectory，回收使用 discardMangaPickSession。
 - manga_backup.dart 定义冻结基线的备份模型、字段存在性、预检报告、BackupLimits 与独立加密侧车元数据。
 - manga_library_models.dart 定义书架摘要、漫画、分类、章节、历史与追踪记录，界面偏好和筛选条件，以及导入、导出、恢复与审查模型。remoteInstanceId 区分远端、移除源后的离线书与未绑定书目。
+- manga_library_models.dart 的 isMangaImportFile 统一目录筛选，图片格式见 mangaImageExtensions，选择器上限见 mangaPickFileLimit、mangaPickDepthLimit 和 mangaPickByteLimit。
+- manga_workspace_port.dart 经 MangaWorkspacePort 提供批量归档、目录导入和已有本地书名查询。
 - manga_workspace_port.dart 的 MangaShelfInsightPort 查询藏书总览、更新流、图源分组与迁移历史，记录置顶、最近使用及手动导出。对应模型见 manga_library_models.dart，downloadedOnly 只在本机生效。
 - manga_sidecar_models.dart 定义侧车的增强字段、绑定校验摘要与安全维护偏好。只按稳定书章标识匹配，自动开关不参与交换。
 - manga_sync_models.dart 限定 WebDAV HTTPS 目录，MangaRemoteValidator 区分强 ETag 与兼容校验，远端密文摘要与本机内容摘要分开。manga_widget.dart 只传最近一次非隐身阅读所需字段。
@@ -19,7 +22,7 @@
 - manga_reader_models.dart 定义阅读偏好、单漫设置、章节会话、原图锚点、进度提交和瓦片契约。会话的 onClose 在页面句柄归还后释放阅读租约。写 viewer_flags 只替换模式或方向对应的位。
 - MangaImageDescrambleSpec 在 manga_reader_models.dart 校验几何、置换、种子和变换，块数上限见 maxBlocks。manga_plugin_models.dart 的 decodePage 同时校验图片权限和声明。
 - manga_reader_geometry.dart 管 EXIF 坐标变换、采样与瓦片规划、拆页和双页配对、裁边、翻页热区与预取窗口。MangaByteLruCache 按字节预留、修正和淘汰，绘制中的条目可锁定。缓存上限见 standardBytes 与 lowMemoryBytes。
-- manga_chapter_recognition.dart 从标题识别章节号，提供自然排序 compareNatural。
+- manga_chapter_recognition.dart 从标题识别章节号，提供自然排序 compareNatural。splitMangaFileName 和 inferCommonMangaTitle 为单章与批量导入推断书名和章名。
 - manga_plugin_models.dart 定义扩展清单、签名目录与验签端口、分级、偏好、筛选、迁源和更新数据。已安装摘要含来源仓库，MangaPluginScope 计算升级新增权限。网络权限匹配 HTTPS 源、路径段、方法和用途。
 - manga_text_normalize.dart 统一书架与搜索词的简繁、全角、假名折叠和首字母索引。迁源按标题相等、包含或相邻双字 Dice 评分。
 - manga_query.dart 解析并求值书架搜索表达式。支持短语、逻辑组合、字段与数值条件，非法或超过 MangaQuery.parse 限额的表达式按原文关键词匹配。
@@ -39,7 +42,7 @@
   - 视图类型：GatewayResult、GatewayError、ScheduleView、GradesView、BellsView、RevisionView 等。
 - gateway_code.dart：错误码登记表 GatewayCode，每个常量配一行语义注释。新错误码先在这里登记再使用；测试里保留字面量，用来钉住线上取值。
 - campus_log.dart：日志出口 campusLog。默认写 stderr；应用入口和设备端工具入口要注入 debugPrint，日志才会进入 logcat。campusDiagnostics 是开发者模式开关（组合根切换），campusRequestLog 是对外请求的诊断记录（只在开发者模式下记，只记路径，按原样不解码切段，像编号的段掩成 :id）。
-- ohos_selector_copy.dart 限定鸿蒙文件选择器缓存副本的清理范围，教务插件、手写文档和漫画共用，campus_platform_test.dart 守护。
+- ohos_selector_copy.dart 限定鸿蒙文件选择器缓存副本的清理范围，教务插件和手写文档共用，campus_platform_test.dart 守护。
 - campus_platform.dart：鸿蒙独立更新渠道，百宝箱下载由系统托管。跨三端（Android / iOS / HarmonyOS NEXT）纯 Dart 平台判别与能力口径（[人工决策-2026-12-10 20:20:00]）：基于 Platform.operatingSystem == 'ohos' 提供 campusOs、campusIsAndroid/Ios/Ohos、campusRelayPlatform、campusSupportsInAppPackageInstall 与 campusUsesInProcessDownload（带 debugCampusOsOverride 供测试），禁止共享代码直接引用官方 Flutter 3.47.2 不存在的 TargetPlatform.ohos。
 - campus_http.dart：对外请求共用的有界请求内核 CampusHttp（一个模块一份，底层 http.Client 可注入，没注入时可给 keepIdle 让空闲连接留得久一些（生活两个子模块用，见 toolbox/life/life_http_brake.dart 的 lifeKeepIdle），[人工决策] 在类上方；CampusHttp.publicOnly 只连公网，连上后、发请求前按真实地址核对（campusPublicPeer：公网或代理软件的 fake-ip 段），是本机或内网就断开抛 CampusHttpPrivateAddress，给替第三方地址取东西的用，现在是电影院的本机代理；CampusHttp.traced 另按主机记新连接，超时改抛 CampusHttpTimeout（TimeoutException 的子类）带卡在哪一步 stage：reused、connect、response、body；别的内核照旧抛 TimeoutException，各模块日志的 errorType 不变；现在只有电影院的接口请求用，11-24 取证用）。公网地址的判定 campusPublicAddress 只在这里一份（百宝箱的 toolboxPublicUrl 也用它；映射 IPv4 与 NAT64 合成的按里面的 IPv4 认）。一次请求给定超时（管到读完响应体，到点中断连接，抛 TimeoutException；可另给无进展超时 idleTimeout，发出或收到一块就重新计时）、响应字节上限（声明的长度或读到的超了就停、中断连接，抛 CampusHttpTooLarge）与外部取消（抛 http.RequestAbortedException）；send 在底层不理会中断时也按时返回；断网等其余异常原样抛出，堆栈接上调用方那一串；每个请求经 campusRequestLog 记一条。只管机制，各模块的请求头、会话、错误码映射与日志文案在各自的封装里。请求体可以是 body、bodyBytes、multipart 或边读边发的 bodyStream（声明长度、不分块）。collect 让调用方自己累加响应体（教务成绩那条性能观察项、字体包下载的进度）。lib 里自己构造 http 客户端或请求的只许是它与还没迁过来的 iOS 下载传输（toolbox/download/http_transfer.dart，原因写在守护测试里），test/project_structure_test.dart 守护。
 - CampusHttp.sendStream 在订阅前交给 onHeaders 决定是否接收，逐块等待 onChunk。取消或超时会中断传输，已开始的回调和清理完成后才退出。日志按实收字节计，见 campus_http_stream_test.dart。
@@ -146,6 +149,7 @@
 - manga_reader_geometry_test.dart 覆盖阅读方向与坐标换算、超长图瓦片边界、奇数宽拆页、双页纠偏、裁边、热区、字节预算与预取。
 - manga_text_normalize_test.dart 覆盖多语索引、字段查询和迁源相似度，数据库回填见 local 的 manga_database_test.dart。
 - manga_query_test.dart 覆盖章节号识别、自然排序、搜索条件组合与非法输入。
+- manga_chapter_recognition_test.dart 覆盖归档后缀、汉化组、书名括号、卷章拆分、纯章号和多文件共同书名。
 - app_background_sync_test.dart 守护多消费者调度与交接，display_orientation_test.dart 守护窗口租约。
 
 - edu_distribution_test.dart：签名目录字段、上限与错误路径，发布与运行时使用同一套校验。

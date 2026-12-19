@@ -1,13 +1,15 @@
 // 依 Mihon e4329370 (Apache-2.0) 的章号语义独立实现，另识别中文卷章。
+import 'package:superxd/domain/manga_library_models.dart';
+
 final _spaces = RegExp(r'[\s_]+');
-final _separator = RegExp(r'^[\s.:：—\-]+');
+final _separator = RegExp(r'^[\s_.:：—-]+');
 final _fullWidth = RegExp(r'[！-～]');
 final _chineseNumber = RegExp(r'第\s*([零〇一二两三四五六七八九十百千]{1,16})\s*([卷季章话話回])');
 
-String _normalize(String text) => text
-    .replaceAllMapped(_fullWidth, (match) => String.fromCharCode(match[0]!.codeUnitAt(0) - 0xfee0))
-    .replaceAll(_spaces, ' ')
-    .trim();
+String _halfWidth(String text) =>
+    text.replaceAllMapped(_fullWidth, (match) => String.fromCharCode(match[0]!.codeUnitAt(0) - 0xfee0));
+
+String _normalize(String text) => _halfWidth(text).replaceAll(_spaces, ' ').trim();
 
 /// 去掉重复书名和文件名分隔符。只处理显示名，文件身份仍用原名。
 String normalizeChapterTitle(String name, {String mangaTitle = ''}) {
@@ -52,6 +54,64 @@ final _part = RegExp(r'\bpart\.? *(\d+|i{1,3}|iv|vi{0,3}|ix|x)\b');
 final _version = RegExp(r'\bver(?:sion)?[. -]*\d+(?:[.,]\d+)?');
 final _chapter = RegExp(r'(?:\b(?:ch(?:ap(?:ter)?)?|ep(?:isode)?)[.,: -]*|[#第]\s*)(?=\d)');
 final _number = RegExp(r'(\d+(?:[.,-]\d+)?)(?:[.,-]?([a-i])\b|[., -]?(extra|special|omake))?');
+
+final _scanlatorTags = RegExp(r'^(?:\[[^\]]+\][\s_]*)+');
+final _bookTitle = RegExp(r'^(?:《([^》]+)》|【([^】]+)】)');
+final _chapterStart = RegExp(
+  '${_volume.pattern}|${_chapter.pattern}|${_chineseNumber.pattern}',
+  caseSensitive: false,
+);
+final _trailingNumber = RegExp(r'(?:^|[\s—-])(\d+(?:[.,]\d+)?)$');
+final _titleEnd = RegExp(r'[\s_.:：—-]+$');
+
+/// 仅对识别用的副本转半角，按原文切分，保留书名标点、卷号和章号前导零。
+({String title, String chapter}) splitMangaFileName(String fileName) {
+  var stem = fileName.trim();
+  final dot = stem.lastIndexOf('.');
+  if (dot > 0) {
+    final suffix = stem.substring(dot).toLowerCase();
+    if (suffix == '.bin' || mangaArchiveExtensions.contains(suffix)) {
+      stem = stem.substring(0, dot).trimRight();
+    }
+  }
+  stem = stem.replaceFirst(_scanlatorTags, '');
+  final book = _bookTitle.firstMatch(stem);
+  if (book != null) {
+    final title = (book[1] ?? book[2]!).trim();
+    final chapter = stem.substring(book.end).replaceFirst(_separator, '');
+    return (title: title, chapter: chapter.isEmpty ? title : chapter);
+  }
+  final text = _halfWidth(stem).replaceAll('_', ' ');
+  final start = _chapterStart.firstMatch(text)?.start;
+  final number = _trailingNumber.firstMatch(text)?[1];
+  if (start == null && number == null) return (title: stem, chapter: stem);
+  final index = start ?? stem.length - number!.length;
+  return (title: stem.substring(0, index).replaceFirst(_titleEnd, ''), chapter: stem.substring(index));
+}
+
+/// 纯章号没有书名线索，保留空值供选择已有漫画。按码点找前缀，避免截断增补汉字。
+String inferCommonMangaTitle(List<String> fileNames) {
+  final titles = fileNames
+      .map((file) => splitMangaFileName(file).title)
+      .where((title) => title.isNotEmpty)
+      .iterator;
+  if (!titles.moveNext()) return '';
+  final first = titles.current;
+  final prefix = first.runes.toList();
+  while (titles.moveNext()) {
+    var length = 0;
+    for (final rune in titles.current.runes) {
+      if (length == prefix.length || rune != prefix[length]) break;
+      length++;
+    }
+    if (length == 0) return first;
+    prefix.length = length;
+  }
+  final raw = String.fromCharCodes(prefix);
+  if (raw == first) return first;
+  final common = raw.replaceFirst(_titleEnd, '');
+  return common.isEmpty ? first : common;
+}
 
 String _format(double value) => value.toStringAsFixed(3).replaceFirst(RegExp(r'\.?0+$'), '');
 

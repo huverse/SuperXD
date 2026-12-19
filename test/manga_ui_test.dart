@@ -10,6 +10,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/app_services.dart';
 import 'package:superxd/app_session.dart';
+import 'package:superxd/device/manga_file_picker.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/manga_backup.dart';
@@ -32,6 +33,7 @@ import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_viewport.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_page.dart';
@@ -178,6 +180,7 @@ void _integration() {
   final messenger = TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
   const paths = MethodChannel('plugins.flutter.io/path_provider');
   const selector = MethodChannel('plugins.flutter.io/file_selector');
+  const nativePicker = MethodChannel('superxd/manga_files');
   late Directory root;
   late Directory cache;
   late Directory manga;
@@ -205,6 +208,7 @@ void _integration() {
     addTearDown(() {
       messenger.setMockMethodCallHandler(paths, null);
       messenger.setMockMethodCallHandler(selector, null);
+      messenger.setMockMethodCallHandler(nativePicker, null);
     });
     final store = await ToolboxStore.open(p.join(base.path, 'toolbox.db'));
     publisher = _Publisher();
@@ -228,6 +232,7 @@ void _integration() {
       base: base,
       store: store,
       features: gate,
+      mangaFilePicker: const DeviceMangaFilePicker(),
       openMangaWorkspace: (directory, {cacheDirectory}) => openMangaGatewayWorkspace(
         directory,
         cacheDirectory: cacheDirectory,
@@ -753,23 +758,49 @@ void _integration() {
     await _see(tester, find.text(_title));
   });
 
-  checkPage('导入图片章节和归档后可重新扫描，选择器副本不残留', (tester) async {
-    // 模拟 Android 选择器已经将文件复制到应用缓存，原始夹具不交给被测页面。
+  Directory beginSelection() {
     debugCampusOsOverride = CampusOs.android;
     addTearDown(() => debugCampusOsOverride = null);
+    return Directory(p.join(cache.path, 'manga_pick', '00000000-0000-4000-8000-000000000000'));
+  }
+
+  void selectFiles(Directory session, List<String> names, {Future<void>? waitForCopy}) {
+    session.createSync(recursive: true);
+    final files = <Map<String, String>>[];
+    for (final name in names) {
+      final copy = File('test/fixtures/manga_native/page${p.extension(name)}').copySync(p.join(session.path, name));
+      files.add({'path': copy.path, 'root': session.path, 'name': name});
+    }
+    messenger.setMockMethodCallHandler(nativePicker, (call) async {
+      expect(call.method, 'pickFiles');
+      expect(call.arguments, {'multiple': true});
+      await waitForCopy;
+      return files;
+    });
+  }
+
+  final importFields = find.descendant(of: find.byType(MangaSheet), matching: find.byType(TextField));
+
+  checkPage('导入图片章节和归档后可重新扫描，选择器副本不残留', (tester) async {
+    final session = beginSelection();
     await open(tester, seed: false);
     await _tap(tester, find.text('导入本地漫画'));
-    for (final (label, file, chapter) in [('导入图片', 'page.png', '第1话'), ('导入归档', 'page.zip', '第2话')]) {
-      final copy = File(p.join(cache.path, 'selector', file));
-      copy.parent.createSync();
-      File('test/fixtures/manga_native/$file').copySync(copy.path);
-      messenger.setMockMethodCallHandler(selector, (_) async => [copy.path]);
+    for (final (label, file) in [('导入图片', 'page.png'), ('导入归档', '《星图》第2话.zip')]) {
+      selectFiles(session, [file]);
       await _tap(tester, find.text(label));
       await _see(tester, find.text('漫画名'));
-      await tester.enterText(find.byType(TextField).first, '星海');
-      await tester.enterText(find.byType(TextField).last, chapter);
+      if (file == 'page.png') {
+        expect(find.byTooltip('选择本地漫画'), findsNothing);
+        await tester.enterText(importFields.first, '星海');
+      } else {
+        expect(tester.widget<TextField>(importFields.first).controller!.text, '星图');
+        expect(tester.widget<TextField>(importFields.last).controller!.text, '第2话');
+        await _tap(tester, find.byTooltip('选择本地漫画'));
+        await _tap(tester, find.text('星海'));
+        await _see(tester, find.text('星海'));
+      }
       await _tap(tester, find.text('导入'));
-      await _until(tester, () => !copy.parent.existsSync(), '释放本次选择器副本');
+      await _until(tester, () => !session.existsSync(), '释放本次选择器副本');
       if (file == 'page.png') {
         await _see(tester, find.text('星海'));
         await _tap(tester, find.text('更多'));
@@ -787,6 +818,56 @@ void _integration() {
     await chapterMenu(tester, '第1话');
     await _see(tester, find.text('章节预览'));
     expect(findDotted('1 页', containing: true), findsOneWidget);
+  });
+
+  checkPage('本地图源直接批量导入，同一本书按章入库并刷新当前目录', (tester) async {
+    final session = beginSelection();
+    await open(tester, seed: false, narrow: true);
+    await _tap(tester, find.text('浏览'));
+    await _tap(tester, find.text('本地图源'));
+    await _tap(tester, find.byTooltip('导入'));
+    final copying = Completer<void>();
+    selectFiles(session, ['星河_010.zip', '星河_002.zip'], waitForCopy: copying.future);
+    await _tap(tester, find.text('导入归档'));
+    await _see(tester, find.text('读取文件中'));
+    copying.complete();
+    await _see(tester, find.text('已选 2 个归档，将按章节顺序导入'));
+    expect(tester.widget<TextField>(importFields).controller!.text, '星河');
+    expect(find.text('章节名'), findsNothing);
+    await _tap(tester, find.text('导入'));
+    await _until(tester, () => !session.existsSync(), '释放多选副本');
+    await _see(tester, find.text('星河'));
+    final workspace = service().workspace;
+    final book = (await _resolve(tester, workspace.library())).single;
+    expect(await _resolve(tester, workspace.chapters(book.id)), hasLength(2));
+  });
+
+  checkPage('文件夹导入可取消、改书名，完成和取消都会归还选择器目录', (tester) async {
+    final session = beginSelection();
+    await open(tester, seed: false);
+    await _tap(tester, find.text('更多'));
+    await _tap(tester, find.text('导入与备份'));
+    final folder = Directory(p.join(session.path, '第66话'));
+    messenger.setMockMethodCallHandler(nativePicker, (call) async {
+      expect(call.method, 'pickDirectory');
+      folder.createSync(recursive: true);
+      File('test/fixtures/manga_native/page.png').copySync(p.join(folder.path, '01.png'));
+      return {'path': folder.path, 'root': session.path, 'name': '第66话', 'fileCount': 1};
+    });
+    await _tap(tester, find.text('导入文件夹'));
+    await _see(tester, find.text('第66话（1 个文件）'));
+    expect(tester.widget<TextField>(importFields).controller!.text, '第66话');
+    expect(find.text('自动识别多本漫画'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await _until(tester, () => !session.existsSync(), '取消后释放目录');
+    expect(await _resolve(tester, service().workspace.library()), isEmpty);
+    await _tap(tester, find.text('导入文件夹'));
+    await _see(tester, find.text('漫画名'));
+    await tester.enterText(importFields, '星河');
+    await _tap(tester, find.text('导入'));
+    await _until(tester, () => !session.existsSync(), '导入后释放目录');
+    await _see(tester, find.text('共 1 本，1 章'));
+    expect((await _resolve(tester, service().workspace.library())).single.title, '星河');
   });
 
   checkPage('真实归档阅读器连续进出 30 次，每轮都释放原生临时副本和瓦片纹理', (tester) async {
@@ -866,13 +947,16 @@ void _integration() {
   });
 
   checkPage('备份截断时没有恢复入口，回收选择器和预检副本，原书库不变', (tester) async {
-    debugCampusOsOverride = CampusOs.android;
-    addTearDown(() => debugCampusOsOverride = null);
+    final session = beginSelection();
     await open(tester, narrow: true);
-    final copy = File(p.join(cache.path, 'selector', 'broken.bin'));
-    copy.parent.createSync();
+    final copy = File(p.join(session.path, 'broken.bin'));
+    copy.parent.createSync(recursive: true);
     copy.writeAsBytesSync([0x1f, 0x8b, 0x08]);
-    messenger.setMockMethodCallHandler(selector, (_) async => [copy.path]);
+    messenger.setMockMethodCallHandler(nativePicker, (call) async {
+      expect(call.method, 'pickFiles');
+      expect(call.arguments, {'multiple': false});
+      return [{'path': copy.path, 'root': session.path, 'name': 'broken.bin'}];
+    });
     await _tap(tester, find.text('更多'));
     await _tap(tester, find.text('导入与备份'));
     await _tap(tester, find.text('选择备份'));

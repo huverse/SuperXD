@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_search_field.dart';
@@ -249,6 +250,14 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
     });
   }
 
+  Future<void> _import() async {
+    final summary = await importLocalManga(context, widget.service);
+    if (summary == null || !mounted) return;
+    setState(() {
+      _page = _load();
+    });
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
@@ -258,6 +267,17 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
         onPressed: () => Navigator.pop(context),
         icon: const CampusIcon(CampusIcons.back),
       ),
+      actions: [
+        if (widget.instanceId == 'local') ...[
+          CampusGlassCircleButton(
+            label: '导入',
+            size: 44,
+            onPressed: syncing ? null : _import,
+            icon: const CampusIcon(CampusIcons.installFile),
+          ),
+          const SizedBox(width: CampusGap.small),
+        ],
+      ],
     ),
     body: CampusScrollFade(
       child: SafeArea(
@@ -327,14 +347,6 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
                               _page = _load();
                             }),
                           )
-                        else if (count == 0 && _query.isEmpty && widget.instanceId == 'local')
-                          mangaAction('导入本地漫画', CampusIcons.folder, () async {
-                            await importLocalManga(context, widget.service);
-                            if (!mounted) return;
-                            setState(() {
-                              _page = _load();
-                            });
-                          })
                         else if (count == 0)
                           const Text('暂无漫画'),
                         Wrap(
