@@ -46,7 +46,14 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
 
   MangaDownloadQueue get _queue;
   Future<_Binding> _binding(String instanceId);
-  Future<int> _sync(String id, MangaRemoteMangaItem item, bool favorite, MangaPurpose purpose, {Future<void>? cancel});
+  Future<int> _sync(
+    String id,
+    MangaRemoteMangaItem item,
+    bool favorite,
+    MangaPurpose purpose, {
+    Future<void>? cancel,
+    bool Function()? keepGoing,
+  });
 
   Future<void> _stopDistribution() async {
     _stop.complete();

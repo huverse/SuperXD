@@ -38,6 +38,8 @@ final class MangaDownloadQueue {
 
   final _tasks = <int, MangaDownloadTask>{};
   final _active = <int, _Run>{};
+  // 自动入队的章节逐跳检查 mangaAuto。暂停后由用户手动继续，恢复手动下载权限。
+  final _automatic = <int>{};
   final _events = StreamController<List<MangaDownloadTask>>.broadcast();
   late MangaDownloadPreferences _preferences;
   Future<void>? _closing;
@@ -58,7 +60,11 @@ final class MangaDownloadQueue {
     _ => false,
   };
 
-  Future<void> start() async {
+  Future<void>? _startup;
+
+  Future<void> start() => _startup ??= _initialize();
+
+  Future<void> _initialize() async {
     _preferences = await _gate(_db.downloadPreferences);
     final downloads = await _gate(_db.downloads);
     final published = await _gate(() => _db.offlineChapters());
@@ -112,6 +118,7 @@ final class MangaDownloadQueue {
     if (reorder) _tasks.clear();
     for (final task in changes) {
       _tasks[task.chapterId] = task;
+      if (!_running(task)) _automatic.remove(task.chapterId);
     }
     _notify();
   }
@@ -132,7 +139,7 @@ final class MangaDownloadQueue {
     cacheBytes: _store.cacheBytes,
   );
 
-  Future<void> enqueueDownloads(Iterable<int> chapterIds) {
+  Future<void> enqueueDownloads(Iterable<int> chapterIds, {bool automatic = false}) {
     final ids = <int>{};
     for (final id in chapterIds) {
       ids.add(id);
@@ -167,8 +174,25 @@ final class MangaDownloadQueue {
             updatedAt: now,
           ),
       ]);
+      if (automatic) _automatic.addAll(ids);
       await _schedule();
     });
+  }
+
+  Future<void> pauseAutomatic() => _stop((task) => _automatic.contains(task.chapterId));
+
+  Future<void> waitAutomatic(Future<void> cancel) async {
+    if (_automatic.isEmpty) return;
+    final subscription = _events.stream.listen(null);
+    final done = Completer<void>();
+    subscription.onData((_) {
+      if (_automatic.isEmpty && !done.isCompleted) done.complete();
+    });
+    try {
+      await Future.any([done.future, cancel]);
+    } finally {
+      await subscription.cancel();
+    }
   }
 
   Future<void> moveDownload(int chapterId, int delta) => _serial.synchronized(() async {
@@ -305,6 +329,7 @@ final class MangaDownloadQueue {
 
   // 发生磁盘写错时仍结束工作协程。禁止因保留旧 queued 而静默重试，重开时以数据库对账为准。
   void _markUnsaved(MangaDownloadTask task) {
+    _automatic.remove(task.chapterId);
     _tasks[task.chapterId] = task.copyWith(
       status: MangaDownloadStatus.failed,
       error: '无法保存任务状态，请检查存储空间',
@@ -419,18 +444,14 @@ final class MangaDownloadQueue {
       throw const MangaRemoteException('图源授权已变化');
     }
     final source = await _connector(job.instance);
+    final purpose = _automatic.contains(id) ? MangaPurpose.maintenance : MangaPurpose.download;
     job.check();
     // OPDS 可能一次取回整本临时归档，直到释放其租约才归还预留。
     var archiveBytes = MangaRemoteHttp.pageLimit;
     _claim(archiveBytes);
     List<MangaRemotePageItem> pages = const [];
     try {
-      pages = await source.pages(
-        chapter.mangaKey,
-        chapter.chapterKey,
-        purpose: MangaPurpose.download,
-        cancel: job.signal.future,
-      );
+      pages = await source.pages(chapter.mangaKey, chapter.chapterKey, purpose: purpose, cancel: job.signal.future);
       if (pages.firstOrNull?.releaseArchive == null) {
         _reserved -= archiveBytes;
         archiveBytes = 0;
@@ -441,19 +462,14 @@ final class MangaDownloadQueue {
       }
       // 页序或地址变化时从头开始。私服地址本身不会进入暂存清单。
       final revision =
-          (await sha256.bind(Stream.fromIterable(pages.map((page) => utf8.encode('${page.uri}\n')))).single)
-              .toString();
+          (await sha256.bind(Stream.fromIterable(pages.map((page) => utf8.encode('${page.uri}\n')))).single).toString();
       final count = await _store.resumePages(id, revision, cancel: job.signal.future);
       if (count > pages.length) throw const FormatException('续传页数异常');
       await _progress(job, MangaDownloadStatus.downloading, completed: count, total: pages.length);
       for (var index = count; index < pages.length; index++) {
         job.check();
         await _reserve(MangaRemoteHttp.pageLimit + 2048, () async {
-          final bytes = await source.page(
-            pages[index],
-            purpose: MangaPurpose.download,
-            cancel: job.signal.future,
-          );
+          final bytes = await source.page(pages[index], purpose: purpose, cancel: job.signal.future);
           job.check();
           await _store.stagePage(id, index, bytes, cancel: job.signal.future);
         });
@@ -495,8 +511,7 @@ final class MangaDownloadQueue {
     );
     try {
       job.check();
-      if (_store.usedBytes + _store.stagingBytes + MangaDownloadPreferences.headroomBytes >
-          _preferences.quotaBytes) {
+      if (_store.usedBytes + _store.stagingBytes + MangaDownloadPreferences.headroomBytes > _preferences.quotaBytes) {
         throw _noSpace;
       }
       await _gate(() => _db.publishOfflineChapter(offline, task));
@@ -516,6 +531,7 @@ final class MangaDownloadQueue {
       _logError('cleanup', error, stack);
     }
     _tasks[id] = task;
+    _automatic.remove(id);
     _notify();
     campusLog('[MangaQueue] action=published pages=${offline.pageCount} bytes=${offline.bytes}');
   });
