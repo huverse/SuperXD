@@ -11,6 +11,7 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
@@ -22,20 +23,10 @@ import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_upcoming_page.dart';
 import 'package:superxd/toolbox/manga/manga_updates_page.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
-import 'package:superxd/toolbox/toolbox_runtime.dart';
+
+import 'manga_ui_support.dart';
 
 class _Publisher extends Fake implements ToolboxFilePublisher {}
-
-class _Runtime extends ToolboxRuntime {
-  _Runtime(this.manga) : super(catalog: (_) => const []);
-  final MangaService manga;
-
-  @override
-  Future<void> initialize() async {}
-
-  @override
-  Future<T> service<T extends ToolboxService>(String id) async => manga as T;
-}
 
 const _local = MangaSourceDescriptor(name: '本地', instanceId: 'local', kind: MangaRuntimeKind.local, sourceId: MihonSourceId.local);
 const _source = MangaSourceDescriptor(
@@ -134,6 +125,10 @@ class _Workspace extends Fake implements MangaWorkspacePort {
       updates.skip(offset).take(limit).toList();
   @override
   Future<MangaReaderPreferences> readerPreferences() async => const MangaReaderPreferences();
+  @override
+  Future<bool> hasMangaPin() async => false;
+  @override
+  Future<MangaModuleSettings> moduleSettings() async => const MangaModuleSettings(defaultCategoryId: 0);
   @override
   Stream<List<MangaDownloadTask>> watchDownloads() => const Stream.empty();
   @override
@@ -415,13 +410,13 @@ class _Workspace extends Fake implements MangaWorkspacePort {
 
 void main() {
   late _Workspace workspace;
-  late _Runtime runtime;
+  late MangaTestRuntime runtime;
   late _Bridge bridge;
 
   setUp(() {
     workspace = _Workspace();
     bridge = _Bridge();
-    runtime = _Runtime(MangaService(workspace: workspace, publisher: _Publisher(), challengeBridge: bridge));
+    runtime = MangaTestRuntime(MangaService(workspace: workspace, publisher: _Publisher(), challengeBridge: bridge));
     addTearDown(runtime.manga.dispose);
   });
 

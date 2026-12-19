@@ -25,6 +25,7 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sidecar_models.dart';
 import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
@@ -333,7 +334,18 @@ final class _RemoteWorkspace extends _ExtensionService
     host: (id) async => (await _binding(id)).host,
     isReading: _isReading,
     gate: _gate,
+    wifi: _wifi,
+    clock: _clock,
   );
+
+  @override
+  Future<void> applyModuleSettings(MangaModuleSettings settings) => _queue.applySettings(settings);
+
+  @override
+  Future<int> clearAllSourceSessions() => _gate(_preferences.clearAllSessions);
+
+  @override
+  Future<int> clearPageCache() => _gate(_store.clearPageCache);
 
   @override
   Future<List<MangaRemoteServerSummary>> remoteServers() => _gate(_db.remoteServers);
@@ -487,6 +499,7 @@ final class _RemoteWorkspace extends _ExtensionService
     MangaPurpose purpose, {
     Future<void>? cancel,
     bool Function()? keepGoing,
+    bool? refreshMetadata,
   }) async {
     final binding = await _binding(id);
     if (keepGoing?.call() == false) throw _cancelled;
@@ -500,10 +513,11 @@ final class _RemoteWorkspace extends _ExtensionService
           if (keepGoing?.call() == false) throw _cancelled;
           return _db.syncPluginManga(
             id,
-            snapshot.book,
+            // 章节更新仍需读取连载状态来计算下次检查。未开启元数据刷新时保留书目。
+            refreshMetadata == false ? item : snapshot.book,
             snapshot.chapters,
             favorite: favorite,
-            status: snapshot.status,
+            status: snapshot.book.status,
             strategy: script.source.updateStrategy,
             uploadDates: snapshot.dates,
           );
@@ -514,10 +528,20 @@ final class _RemoteWorkspace extends _ExtensionService
       if (chapters.isEmpty || chapters.any((c) => !config.safeLabel(c.name) || !config.safeLabel(c.id))) {
         throw invalid;
       }
+      if (keepGoing?.call() == false) throw _cancelled;
+      final book = refreshMetadata == true
+          ? await binding.connector.readMetadata(item.id, chapters, purpose, stop)
+          : item;
+      if (book.id != item.id ||
+          !config.safeLabel(book.title) ||
+          book.author != null && !config.safeLabel(book.author!) ||
+          !book.tags.every(config.safeLabel)) {
+        throw invalid;
+      }
       return _gate(() {
         binding.check();
         if (keepGoing?.call() == false) throw _cancelled;
-        return _db.syncRemoteManga(id, item, chapters, favorite: favorite);
+        return _db.syncRemoteManga(id, book, chapters, favorite: favorite);
       }, write: true);
     }, cancel: cancel);
   }

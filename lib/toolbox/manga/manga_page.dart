@@ -1,16 +1,21 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/theme/animated_branches.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/native_glass.dart';
@@ -20,6 +25,7 @@ import 'package:superxd/toolbox/manga/manga_import.dart';
 import 'package:superxd/toolbox/manga/manga_library_view.dart';
 import 'package:superxd/toolbox/manga/manga_more_view.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
+import 'package:superxd/toolbox/manga/manga_pin_lock.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/manga_updates_page.dart';
@@ -47,15 +53,9 @@ class _MangaPageState extends State<MangaPage> {
     final runtime = widget.runtime;
     try {
       await runtime.initialize();
-      final service = await runtime.service<MangaService>(
+      return await runtime.service<MangaService>(
         MangaService.serviceId,
       );
-      if (mounted && widget.resumeReading && widget.runtime == runtime) {
-        WidgetsBinding.instance.addPostFrameCallback(
-          (_) => unawaited(_resume(service)),
-        );
-      }
-      return service;
     } catch (error, stack) {
       campusLog('[Manga] action=open errorType=${error.runtimeType}\n$stack');
       rethrow;
@@ -97,9 +97,18 @@ class _MangaPageState extends State<MangaPage> {
     future: _ready,
     builder: (context, snapshot) {
       final service = snapshot.connectionState == ConnectionState.done ? snapshot.data : null;
-      if (service != null) return _MangaHome(key: ObjectKey(service), runtime: widget.runtime, service: service);
+      if (service != null) {
+        return MangaAccessGuard(
+          key: ObjectKey(service),
+          runtime: widget.runtime,
+          service: service,
+          onLeave: () => _leave(context),
+          builder: (incognito) => _MangaHome(runtime: widget.runtime, service: service, incognito: incognito),
+          onEnter: widget.resumeReading ? () => unawaited(_resume(service)) : null,
+        );
+      }
       return Scaffold(
-        appBar: mangaAppBar(context, '书架', onBack: () => _leave(context), incognito: false),
+        appBar: mangaAppBar(context, '漫画', onBack: () => _leave(context), incognito: false),
         body: snapshot.hasError
             ? CampusLoadError(
                 message: '无法打开漫画库',
@@ -111,6 +120,220 @@ class _MangaPageState extends State<MangaPage> {
       );
     },
   );
+}
+
+/// 先核对本机安全库，再创建书架和读取桌面续读记录。窗口租约独立于阅读器。
+class MangaAccessGuard extends StatefulWidget {
+  const MangaAccessGuard({
+    super.key,
+    required this.runtime,
+    required this.service,
+    required this.builder,
+    required this.onLeave,
+    this.onEnter,
+  });
+
+  final Widget Function(bool incognito) builder;
+  final VoidCallback onLeave;
+  final ToolboxRuntime runtime;
+  final MangaService service;
+  final VoidCallback? onEnter;
+
+  @override
+  State<MangaAccessGuard> createState() => _MangaAccessGuardState();
+}
+
+class _MangaAccessGuardState extends State<MangaAccessGuard> {
+  final _owner = Object();
+  final _snapshotOwner = Object();
+  bool _suppressSnapshot = false;
+  final _privacyLock = Lock();
+  late final _display = widget.runtime.displayOrientation;
+  late final AppLifecycleListener _lifecycle;
+  bool _entered = false;
+  bool _protected = false;
+  bool _incognito = false;
+  int _revision = 0;
+  bool _failed = false;
+  MangaModuleSettings? _settings;
+  OverlayEntry? _cover;
+  DateTime? _hiddenAt;
+  Timer? _grace;
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycle = AppLifecycleListener(onInactive: _inactive, onHide: _hide, onResume: _resume);
+    widget.service.reportAccess(_owner, unlocked: false);
+    widget.service.addListener(_reload);
+    _reload();
+  }
+
+  @override
+  void dispose() {
+    widget.service.removeListener(_reload);
+    _lifecycle.dispose();
+    _uncover();
+    widget.service.reportAccess(_owner, unlocked: null);
+    unawaited(_privacyLock.synchronized(() async {
+      if (!_protected) return;
+      try {
+        await _display?.setPrivacyCaptureSuppressed(_owner, false);
+      } catch (error, stack) {
+        campusLog('[Manga] action=releasePrivacy errorType=${error.runtimeType}\n$stack');
+      }
+    }));
+    super.dispose();
+  }
+
+  void _reload() async {
+    final revision = ++_revision;
+    final service = widget.service;
+    final workspace = service.workspace;
+    // 用户切到后台时，密码写入或关闭操作可能还在等待安全库返回。
+    if (_entered) {
+      final state = WidgetsBinding.instance.lifecycleState;
+      if (!service.mangaPinEnabled && _cover != null) {
+        _uncover();
+      } else if (state == AppLifecycleState.hidden || state == AppLifecycleState.paused) {
+        _hide();
+      }
+    }
+    try {
+      final initial = _settings == null;
+      final (settings, reader, pin) = await (
+        workspace.moduleSettings(),
+        workspace.readerPreferences(),
+        initial ? workspace.hasMangaPin() : Future.value(service.mangaPinEnabled),
+      ).wait;
+      if (!mounted || revision != _revision) return;
+      final protect = switch (settings.secureScreenMode) {
+        MangaSecureScreenMode.off => false,
+        MangaSecureScreenMode.incognito => reader.incognito,
+        MangaSecureScreenMode.always => true,
+      };
+      await _privacyLock.synchronized(() async {
+        if (!mounted || revision != _revision || protect == _protected) return;
+        if (_display == null && campusIsAndroid) throw StateError('缺少窗口保护');
+        await _display?.setPrivacyCaptureSuppressed(_owner, protect);
+        _protected = protect;
+      });
+      if (!mounted || revision != _revision) return;
+      service.secureScreenMode = settings.secureScreenMode;
+      if (initial) service.mangaPinEnabled = pin;
+      setState(() {
+        _failed = false;
+        _incognito = reader.incognito;
+        _settings = settings;
+      });
+      if (!service.mangaPinEnabled && !_entered) _enter();
+    } catch (error, stack) {
+      campusLog('[Manga] action=loadPrivacy errorType=${error.runtimeType}\n$stack');
+      if (!mounted || revision != _revision) return;
+      if (_settings == null) {
+        setState(() => _failed = true);
+      } else {
+        showCampusToast(context, '漫画安全设置读取失败，请重新打开');
+      }
+    }
+  }
+
+  void _enter() {
+    if (_entered) return;
+    setState(() => _entered = true);
+    widget.service.reportAccess(_owner, unlocked: true);
+    if (widget.onEnter != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _cover == null) widget.onEnter?.call();
+      });
+    }
+  }
+
+  // 安卓会在 Flutter 收到 hidden 前准备恢复尾帧。先在失焦时停采，
+  // 只在真正转入后台后开始计时，避免拉开通知栏就锁定。
+  void _inactive() {
+    if (_entered && widget.service.mangaPinEnabled && !_protected) _snapshot(true);
+  }
+
+  void _snapshot(bool value) {
+    if (_suppressSnapshot == value) return;
+    _suppressSnapshot = value;
+    unawaited(_display?.setPrivacyCaptureSuppressed(_snapshotOwner, value).catchError((Object error, StackTrace stack) {
+      campusLog('[Manga] action=protectSnapshot enabled=$value errorType=${error.runtimeType}\n$stack');
+    }));
+  }
+
+  // 进入后台先把整个路由栈移到屏外，包括已推入的阅读器和弹层。系统冻结计时器时，
+  // 回前台仍要按绝对时刻复核；已经到期的锁不能通过再次切后台延长。
+  void _hide() {
+    if (!_entered || !widget.service.mangaPinEnabled || _cover != null) return;
+    _inactive();
+    final delay = Duration(minutes: _settings!.lockTimeoutMinutes);
+    widget.service.reportAccess(_owner, unlocked: false);
+    _hiddenAt = DateTime.now().toUtc();
+    if (delay > Duration.zero) _grace = Timer(delay, () => _grace = null);
+    FocusManager.instance.primaryFocus?.unfocus();
+    hideCampusToast();
+    final overlay = Overlay.of(context, rootOverlay: true);
+    _cover = OverlayEntry(
+      opaque: true,
+      builder: (_) => FocusScope(
+        autofocus: true,
+        child: _pin(_uncover, () {
+          final route = ModalRoute.of(context);
+          if (route == null || !route.isActive) return;
+          Navigator.of(context).popUntil((current) => current == route);
+          widget.onLeave();
+        }),
+      ),
+    );
+    overlay.insert(_cover!);
+  }
+
+  void _resume() {
+    if (_cover == null) _snapshot(false);
+    final start = _hiddenAt;
+    _hiddenAt = null;
+    if (start == null || _grace == null) return;
+    final elapsed = DateTime.now().toUtc().difference(start);
+    if (!elapsed.isNegative && elapsed < Duration(minutes: _settings!.lockTimeoutMinutes)) _uncover();
+  }
+
+  void _uncover() {
+    _snapshot(false);
+    _grace?.cancel();
+    _grace = null;
+    _hiddenAt = null;
+    if (_cover == null) return;
+    widget.service.reportAccess(_owner, unlocked: true);
+    _cover!.remove();
+    _cover!.dispose();
+    _cover = null;
+  }
+
+  Widget _pin(VoidCallback accepted, VoidCallback back) => MangaPinLockView(
+    display: widget.runtime.displayOrientation,
+    service: widget.service,
+    onAccepted: (_) => accepted(),
+    onBack: back,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    if (_settings == null) {
+      return Scaffold(
+        appBar: mangaAppBar(context, '漫画', onBack: widget.onLeave, incognito: false),
+        body: _failed
+            ? CampusLoadError(message: '无法读取漫画安全设置', onRetry: _reload)
+            : const CampusLoading(label: '正在打开漫画库'),
+      );
+    }
+    if (!_entered) return _pin(_enter, widget.onLeave);
+    return CampusPrivacyGuard(
+      enabled: _protected,
+      child: widget.builder(_incognito),
+    );
+  }
 }
 
 void _leave(BuildContext context) {
@@ -131,7 +354,9 @@ void _leave(BuildContext context) {
 enum _Section { library, updates, history, browse, more }
 
 class _MangaHome extends StatefulWidget {
-  const _MangaHome({super.key, required this.runtime, required this.service});
+  const _MangaHome({required this.runtime, required this.service, required this.incognito});
+
+  final bool incognito;
 
   final ToolboxRuntime runtime;
   final MangaService service;
@@ -147,11 +372,11 @@ class _MangaHomeState extends State<_MangaHome> {
   final _batch = MangaLibraryBatch();
   bool _searching = false;
   bool _clearing = false;
-  bool _incognito = false;
+  bool get _incognito => widget.incognito;
   double _swipe = 0;
   int _revision = 0;
   var _overview = const MangaModuleOverview();
-  StreamSubscription<List<MangaDownloadTask>>? _downloads;
+  StreamSubscription<({int bytes, Set<int> chapters})>? _downloads;
 
   @override
   void initState() {
@@ -175,19 +400,24 @@ class _MangaHomeState extends State<_MangaHome> {
 
   void _selectionChanged() => setState(() {});
 
-  // 只在新章节发布后刷新各栏，下载中的页进度由对应行自己订阅。
+  // 已完成任务可能先于读后删除被清空，额外比对队列内存中的离线占用。
+  // 只有发布章节或占用变化才刷新，暂存页进度和任务排序不重查书架。
   void _observeDownloads() {
-    Set<int>? previous;
     try {
-      _downloads = widget.service.watchDownloads().listen((tasks) {
-        final published = {
-          for (final task in tasks)
-            if (task.status == MangaDownloadStatus.published) task.chapterId,
-        };
-        final old = previous;
-        previous = published;
-        if (mounted && !_clearing && old != null && !old.containsAll(published)) widget.service.refresh();
-      }, onError: _downloadError);
+      final service = widget.service;
+      _downloads = service.watchDownloads()
+          .asyncMap((tasks) async => (
+            bytes: (await service.workspace.downloadQuota()).usedBytes,
+            chapters: {
+              for (final task in tasks)
+                if (task.status == MangaDownloadStatus.published) task.chapterId,
+            },
+          ))
+          .distinct((a, b) => a.bytes == b.bytes && setEquals(a.chapters, b.chapters))
+          .skip(1)
+          .listen((_) {
+            if (mounted && !_clearing) service.refresh();
+          }, onError: _downloadError);
     } catch (error, stack) {
       // 仅接入本地工作区时仍可正常打开书架。
       _downloadError(error, stack);
@@ -203,12 +433,9 @@ class _MangaHomeState extends State<_MangaHome> {
     final revision = ++_revision;
     final workspace = widget.service.workspace;
     try {
-      final (reader, overview) = await (workspace.readerPreferences(), workspace.overview()).wait;
+      final overview = await workspace.overview();
       if (!mounted || _clearing || revision != _revision) return;
-      setState(() {
-        _incognito = reader.incognito;
-        _overview = overview;
-      });
+      setState(() => _overview = overview);
     } catch (error, stack) {
       campusLog('[Manga] action=overview errorType=${error.runtimeType}\n$stack');
       if (mounted && !_clearing && revision == _revision) showCampusToast(context, '漫画概览读取失败');

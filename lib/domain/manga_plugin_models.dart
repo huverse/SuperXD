@@ -204,6 +204,8 @@ final class MangaUpdatePreferences {
     this.smartUpdate = true,
     this.skipCompleted = true,
     this.skipUnread = false,
+    this.skipUnstarted = false,
+    this.refreshMetadata = false,
     this.excludedCategoryIds = const {},
   });
 
@@ -211,18 +213,24 @@ final class MangaUpdatePreferences {
   final bool smartUpdate;
   final bool skipCompleted;
   final bool skipUnread;
+  final bool skipUnstarted;
+  final bool refreshMetadata;
   final Set<int> excludedCategoryIds;
   MangaUpdatePreferences copyWith({
     ContentRating? maxContentRating,
     bool? smartUpdate,
     bool? skipCompleted,
     bool? skipUnread,
+    bool? skipUnstarted,
+    bool? refreshMetadata,
     Set<int>? excludedCategoryIds,
   }) => MangaUpdatePreferences(
     maxContentRating: maxContentRating ?? this.maxContentRating,
     smartUpdate: smartUpdate ?? this.smartUpdate,
     skipCompleted: skipCompleted ?? this.skipCompleted,
     skipUnread: skipUnread ?? this.skipUnread,
+    skipUnstarted: skipUnstarted ?? this.skipUnstarted,
+    refreshMetadata: refreshMetadata ?? this.refreshMetadata,
     excludedCategoryIds: excludedCategoryIds ?? this.excludedCategoryIds,
   );
 }

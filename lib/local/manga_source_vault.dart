@@ -12,6 +12,7 @@ abstract base class MangaSourceVault {
   Future<String?> _read(String key);
   Future<void> _save(String key, String value);
   Future<void> _remove(String key);
+  Future<List<String>> _keys();
   Future<void> deleteAll();
 
   String _key(String id) {
@@ -83,6 +84,17 @@ abstract base class MangaSourceVault {
 
   Future<void> clearSession(String sourceId) => _remove(_sessionKey(sourceId));
 
+  // 也回收已经撤销或卸载的来源会话，保留同一安全库内的敏感偏好。
+  Future<int> clearAllSessions() async {
+    var count = 0;
+    for (final key in await _keys()) {
+      if (!key.startsWith('session.')) continue;
+      await _remove(key);
+      count++;
+    }
+    return count;
+  }
+
   Future<bool> hasSession(String sourceId, {DateTime? now}) async =>
       await readSession(sourceId, now: now) != null;
 }
@@ -103,6 +115,9 @@ final class SecureMangaSourceVault extends MangaSourceVault {
   Future<void> _remove(String key) => _storage.delete(key: key);
 
   @override
+  Future<List<String>> _keys() async => (await _storage.readAll()).keys.toList();
+
+  @override
   Future<void> deleteAll() => _storage.deleteAll();
 }
 
@@ -119,6 +134,9 @@ final class MemoryMangaSourceVault extends MangaSourceVault {
 
   @override
   Future<void> _remove(String key) async => _values.remove(key);
+
+  @override
+  Future<List<String>> _keys() async => _values.keys.toList();
 
   @override
   Future<void> deleteAll() async => _values.clear();

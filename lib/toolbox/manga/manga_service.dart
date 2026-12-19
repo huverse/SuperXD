@@ -12,6 +12,7 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
@@ -62,6 +63,21 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   final MangaFilePickerPort filePicker;
   final MangaChallengeBridgePort? challengeBridge;
   final ToolboxFilePublisher _publisher;
+
+  // 每次进入漫画时从安全库重新核对。设置页写成功后更新，切到后台时可以同步遮住内容。
+  bool mangaPinEnabled = false;
+  MangaSecureScreenMode secureScreenMode = MangaSecureScreenMode.incognito;
+  final _access = <Object, bool>{};
+
+  // 漫画首页和收到的书单搜源可能同时在栈中，离页时移除本入口。
+  void reportAccess(Object owner, {required bool? unlocked}) {
+    if (unlocked == null) {
+      _access.remove(owner);
+    } else {
+      _access[owner] = unlocked;
+    }
+  }
+
   Future<void>? _shutdown;
   Future<void>? _clearing;
   Completer<void>? _publishing;
@@ -76,15 +92,33 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     try {
       await workspace.completeTrackerOAuth(provider, uri, fromDeepLink: true);
       connected = true;
-      return '${provider.displayName} 已连接';
     } catch (error, stack) {
       if (error is MangaRemoteException && error.code == MangaErrorCode.cancelled) return null;
       campusLog('[Manga] action=oauth errorType=${error.runtimeType}\n$stack');
       connected = false;
-      return '${provider.displayName} 授权未完成，请重新发起';
     } finally {
       if (_shutdown == null) _oauth.add((provider: provider, busy: false, connected: connected));
     }
+    // 深链可能在漫画页面创建前或自动锁定后到达。仍向授权页发送结果，
+    // 但锁定或无法核对时不把追踪服务名称显示在全局提示条。
+    if (_shutdown != null || _access.containsValue(false)) return null;
+    if (_access.isEmpty) {
+      try {
+        if (await workspace.hasMangaPin()) return null;
+      } catch (error, stack) {
+        campusLog('[Manga] action=oauthPrivacy errorType=${error.runtimeType}\n$stack');
+        return null;
+      }
+    }
+    return connected ? '${provider.displayName} 已连接' : '${provider.displayName} 授权未完成，请重新发起';
+  }
+
+  int _libraryFilterRevision = 0;
+  int get libraryFilterRevision => _libraryFilterRevision;
+
+  void resetLibraryFilters() {
+    _libraryFilterRevision++;
+    refresh();
   }
 
   int _restoreRevision = 0;

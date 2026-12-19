@@ -18,6 +18,7 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sidecar_models.dart';
 import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
@@ -154,6 +155,16 @@ final _schema = [
   ..._m5Schema,
   ..._m6Schema,
   _sourceStateSchema,
+  _moduleSchema,
+];
+
+const _moduleSchema = '''CREATE TABLE IF NOT EXISTS manga_app_pref(
+  id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL
+)''';
+
+const _updateColumns = [
+  'skip_unstarted INTEGER NOT NULL DEFAULT 0',
+  'refresh_metadata INTEGER NOT NULL DEFAULT 0',
 ];
 
 // 每台设备一组全局设置，每书一组覆盖项，每章只保留最后一个原图锚点。
@@ -230,7 +241,7 @@ final class MangaDatabase {
     _database ??= await databaseFactory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 8,
+        version: 9,
         rollbackActiveTransactionOnOpen: true,
         onConfigure: (database) async {
           await database.execute('PRAGMA foreign_keys = ON');
@@ -264,6 +275,15 @@ final class MangaDatabase {
           if (from < 8) {
             await database.execute(_sourceStateSchema);
             await _addShelfColumns(database);
+          }
+          if (from < 9) {
+            await _install(database, [_moduleSchema, ..._remoteSchema]);
+            final columns = await database.rawQuery("SELECT name FROM pragma_table_info('manga_update_pref')");
+            for (final definition in _updateColumns) {
+              if (!columns.any((row) => row['name'] == definition.split(' ').first)) {
+                await database.execute('ALTER TABLE manga_update_pref ADD COLUMN $definition');
+              }
+            }
           }
         },
       ),
@@ -320,6 +340,43 @@ final class MangaDatabase {
       'downloaded_only': preferences.downloadedOnly ? 1 : 0,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
+
+  Future<MangaModuleSettings> moduleSettings() => _moduleSettings(raw);
+
+  static Future<MangaModuleSettings> _moduleSettings(DatabaseExecutor db) async {
+    final rows = await db.query('manga_app_pref', where: 'id=1');
+    if (rows.isEmpty) return const MangaModuleSettings();
+    try {
+      final data = jsonDecode(rows.single['settings'] as String);
+      if (data is Map<String, Object?>) return MangaModuleSettings.fromJson(data);
+    } on FormatException {
+      throw const FormatException('漫画设置损坏');
+    }
+    throw const FormatException('漫画设置损坏');
+  }
+
+  Future<void> saveModuleSettings(MangaModuleSettings value) => _saveModuleSettings(raw, value);
+
+  static Future<void> _saveModuleSettings(DatabaseExecutor db, MangaModuleSettings value) async {
+    final row = {'id': 1, 'settings': jsonEncode(value.toJson())};
+    checkMangaRow(row);
+    await db.insert('manga_app_pref', row, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<int> rebuildSearchIndex() => raw.transaction(_upgradeMangaIndexes);
+
+  Future<int> rebuildLibrarySummaries() => raw.transaction((tx) async {
+    var cursor = 0;
+    var count = 0;
+    await tx.execute('DELETE FROM manga_library_summary WHERE manga_id NOT IN (SELECT id FROM manga)');
+    while (true) {
+      final rows = await tx.rawQuery('SELECT id FROM manga WHERE id>? ORDER BY id LIMIT 200', [cursor]);
+      if (rows.isEmpty) return count;
+      await recomputeAll(tx, rows.map((row) => row['id'] as int));
+      count += rows.length;
+      cursor = rows.last['id'] as int;
+    }
+  });
 
   Future<MangaReaderPreferences> readerPreferences() async {
     final rows = await raw.query('manga_reader_pref', where: 'id=1');
@@ -383,6 +440,7 @@ final class MangaDatabase {
 
   Future<List<MangaLibraryEntry>> library({
     MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
+    MangaCatalogFilter catalog = const MangaCatalogFilter(),
     String query = '',
     bool favorite = true,
     bool downloadedOnly = false,
@@ -396,6 +454,7 @@ final class MangaDatabase {
       raw,
       baseDirectory,
       preferences: preferences,
+      catalog: catalog,
       query: query,
       favorite: favorite,
       downloadedOnly: downloadedOnly,
@@ -484,14 +543,10 @@ final class MangaDatabase {
     _checkPage(offset, limit);
     final sort = _chapterSort(filter);
     final direction = filter.descending ? 'DESC' : 'ASC';
-    final rows = await raw.query(
-      'chapter',
-      where: _chapterFilter(filter),
-      whereArgs: [mangaId],
-      orderBy: '$sort $direction, id $direction',
-      limit: limit,
-      offset: offset,
-    );
+    final rows = await raw.rawQuery('''
+      SELECT chapter.*, EXISTS(SELECT 1 FROM offline_chapter o WHERE o.chapter_id=chapter.id) AS offline
+      FROM chapter WHERE ${_chapterFilter(filter)}
+      ORDER BY $sort $direction, id $direction LIMIT ? OFFSET ?''', [mangaId, limit, offset]);
     return rows.map(_chapterRecord).toList();
   }
 
@@ -549,13 +604,15 @@ final class MangaDatabase {
     final chapter = _chapterRecord(row);
     // 当前章可能刚标为已读而不再符合筛选。以其排序键和主键为游标，各方向仅取一章。
     final sort = _chapterSort(filter);
+    final skipSame = filter.skipDuplicates && chapter.chapterNumber > 0;
     Future<MangaChapterRecord?> neighbor(bool descending) async {
       final direction = descending ? 'DESC' : 'ASC';
       final comparison = descending ? '<' : '>';
       final result = await raw.query(
         'chapter',
-        where: '${_chapterFilter(filter)} AND ($sort,id) $comparison (?,?)',
-        whereArgs: [chapter.mangaId, row[sort], chapterId],
+        where: '${_chapterFilter(filter)} AND ($sort,id) $comparison (?,?)'
+            '${skipSame ? ' AND chapter_number<>?' : ''}',
+        whereArgs: [chapter.mangaId, row[sort], chapterId, if (skipSame) chapter.chapterNumber],
         orderBy: '$sort $direction, id $direction',
         limit: 1,
       );
@@ -567,7 +624,8 @@ final class MangaDatabase {
     final checkGaps =
         filter.unread == MangaFilter.any &&
         filter.bookmarked == MangaFilter.any &&
-        row['filtered'] == 0;
+        !filter.skipRead &&
+        (filter.includeExcluded || row['filtered'] == 0);
     return MangaReaderChapterSession(
       chapter: chapter,
       onClose: onClose,
@@ -683,11 +741,25 @@ final class MangaDatabase {
     });
   }
 
-  Future<void> setFavorite(Set<int> mangaIds, bool favorite) =>
+  Future<void> setFavorite(Set<int> mangaIds, bool favorite, {Set<int>? categoryIds}) =>
       raw.transaction((tx) async {
         final now = DateTime.now().toUtc().millisecondsSinceEpoch;
+        if (categoryIds != null) {
+          if (!favorite) throw ArgumentError('移出书架时不能设置分类');
+          for (final id in categoryIds) {
+            _requireUserCategory(id);
+          }
+          for (final group in mangaChunks(categoryIds)) {
+            await _requireIds(tx, 'category', group);
+          }
+        }
         for (final ids in mangaChunks(mangaIds)) {
           await _requireIds(tx, 'manga', ids);
+          if (categoryIds != null) {
+            final slots = mangaSlots(ids.length);
+            await tx.delete('manga_category', where: 'manga_id IN ($slots)', whereArgs: ids);
+            await _addCategories(tx, ids, categoryIds);
+          }
           await tx.update(
             'manga',
             {
@@ -891,6 +963,21 @@ final class MangaDatabase {
         where: 'category_id=?',
         whereArgs: [id],
       );
+      // SQLite 可能复用刚删除的最大分类编号，避免把规则转给下一位同号分类。
+      final settings = await _moduleSettings(tx);
+      if (settings.defaultCategoryId == id || settings.autoDownloadExcludedCategories.contains(id)) {
+        await _saveModuleSettings(tx, settings.copyWith(
+          defaultCategoryId: settings.defaultCategoryId == id ? null : settings.defaultCategoryId,
+          autoDownloadExcludedCategories: settings.autoDownloadExcludedCategories.difference({id}),
+        ));
+      }
+      final prefs = await tx.query('manga_update_pref', columns: ['excluded_categories'], where: 'id=1');
+      if (prefs.isNotEmpty) {
+        final excluded = jsonDecode(prefs.single['excluded_categories'] as String) as List<Object?>;
+        if (excluded.remove(id)) {
+          await tx.update('manga_update_pref', {'excluded_categories': jsonEncode(excluded)}, where: 'id=1');
+        }
+      }
     });
   }
 
@@ -920,22 +1007,27 @@ final class MangaDatabase {
             whereArgs: [...books, ...ids],
           );
         }
-        for (final ids in mangaChunks(add)) {
-          await tx.execute(
-            '''
-            INSERT OR IGNORE INTO manga_category(manga_id,category_id)
-            SELECT m.id,c.id FROM manga m CROSS JOIN category c
-            WHERE m.id IN ($slots) AND c.id IN (${mangaSlots(ids.length)})''',
-            [...books, ...ids],
-          );
-        }
-        await tx.execute('''
-          UPDATE manga_library_summary SET categories_csv=COALESCE((
-            SELECT group_concat(category_id) FROM manga_category mc
-            WHERE mc.manga_id=manga_library_summary.manga_id
-          ), '0') WHERE manga_id IN ($slots)''', books);
+        await _addCategories(tx, books, add);
       }
     });
+  }
+
+  static Future<void> _addCategories(DatabaseExecutor tx, List<int> books, Set<int> add) async {
+    final slots = mangaSlots(books.length);
+    for (final ids in mangaChunks(add)) {
+      await tx.execute(
+        '''
+        INSERT OR IGNORE INTO manga_category(manga_id,category_id)
+        SELECT m.id,c.id FROM manga m CROSS JOIN category c
+        WHERE m.id IN ($slots) AND c.id IN (${mangaSlots(ids.length)})''',
+        [...books, ...ids],
+      );
+    }
+    await tx.execute('''
+      UPDATE manga_library_summary SET categories_csv=COALESCE((
+        SELECT group_concat(category_id) FROM manga_category mc
+        WHERE mc.manga_id=manga_library_summary.manga_id
+      ), '0') WHERE manga_id IN ($slots)''', books);
   }
 
   Future<List<MangaHistoryRecord>> history({
@@ -1046,7 +1138,8 @@ final class MangaDatabase {
 
 String _chapterFilter(MangaChapterFilter filter) => [
   'manga_id=?',
-  _visible,
+  if (!filter.includeExcluded) _visible,
+  if (filter.skipRead) 'is_read=0',
   if (filter.unread != MangaFilter.any)
     filter.unread == MangaFilter.include ? 'is_read=0' : 'is_read=1',
   if (filter.bookmarked != MangaFilter.any)
@@ -1065,6 +1158,7 @@ MangaChapterRecord _chapterRecord(Map<String, Object?> row) =>
       id: row['id'] as int,
       mangaId: row['manga_id'] as int,
       data: chapterFromRow(row),
+      offline: row['offline'] == 1,
       pageCount: row['page_count'] as int?,
       pageNames: mangaRowStrings(row['page_names']),
     );

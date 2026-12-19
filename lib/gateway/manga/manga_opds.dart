@@ -51,6 +51,9 @@ final class OpdsConnector implements MangaRemoteConnector {
   _Feed? _recent;
   bool _closed = false;
 
+  @override
+  bool canRepeatDownload({required bool image}) => true;
+
   String _cursor(Uri uri, String kind) {
     final id = '$kind${_key(uri.toString())}';
     _cursors.remove(id);

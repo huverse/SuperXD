@@ -55,8 +55,13 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
   Future<List<MangaSourceDescriptor>> _load() => readMangaData(() async {
     final workspace = widget.service.workspace;
     final sources = await workspace.allSources();
-    _selected.addAll(sources.map((s) => s.instanceId));
-    if (sources.length == 1) _single = sources.first;
+    final languages = (await workspace.moduleSettings()).defaultSourceLanguages.map(mangaLanguageCode).toSet();
+    final active = sources.where((source) => source.kind != MangaRuntimeKind.javascript ||
+        languages.isEmpty || languages.contains(mangaLanguageCode(source.language)));
+    _selected
+      ..clear()
+      ..addAll(active.map((s) => s.instanceId));
+    _single = _selected.length == 1 ? active.single : null;
     if (widget.initialQuery case final query? when mounted) {
       _field.text = query;
       WidgetsBinding.instance.addPostFrameCallback((_) {

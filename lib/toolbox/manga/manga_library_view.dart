@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -6,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -22,6 +24,7 @@ import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 class MangaLibraryView extends StatefulWidget {
@@ -60,15 +63,19 @@ class MangaLibraryView extends StatefulWidget {
   State<MangaLibraryView> createState() => _MangaLibraryViewState();
 }
 
-enum _Action { scan, select, layout }
+enum _Action { scan, random, select, layout }
 
 class _MangaLibraryViewState extends State<MangaLibraryView> {
   MangaLibraryPreferences? _preferences;
+  MangaModuleSettings _moduleSettings = const MangaModuleSettings();
   List<MangaCategory> _categories = const [];
   int? _category;
+  int? _resuming;
+  String _query = '';
   bool _favorite = true;
   int _revision = 0;
   int _restoreRevision = 0;
+  late int _filterRevision = widget.service.libraryFilterRevision;
   bool _failed = false;
   bool _busy = false;
 
@@ -86,8 +93,16 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
   }
 
   void _refresh() {
-    if (_restoreRevision != widget.service.restoreRevision) {
-      _restoreRevision = widget.service.restoreRevision;
+    final service = widget.service;
+    if (_filterRevision != service.libraryFilterRevision) {
+      // 重置包含临时选择的「未收藏」、分类及搜索词，不重建其他分支。
+      _filterRevision = service.libraryFilterRevision;
+      _favorite = true;
+      _query = '';
+      _category = null;
+    }
+    if (_restoreRevision != service.restoreRevision) {
+      _restoreRevision = service.restoreRevision;
       widget.batch.close();
       _category = null;
     }
@@ -98,7 +113,9 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     final revision = ++_revision;
     final workspace = widget.service.workspace;
     try {
-      final (preferences, categories) = await (workspace.preferences(), workspace.categories()).wait;
+      final (preferences, categories, settings) = await (
+        workspace.preferences(), workspace.categories(), workspace.moduleSettings(),
+      ).wait;
       if (!mounted || revision != _revision) return;
       setState(() {
         _failed = false;
@@ -108,7 +125,8 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
           _preferences = preferences;
         }
         _categories = categories;
-        if (!categories.any((c) => c.id == _category)) _category = null;
+        _moduleSettings = settings;
+        if (!_tabs.any((c) => c.id == _category)) _category = null;
       });
     } catch (error, stack) {
       campusLog('[Manga] action=librarySettings errorType=${error.runtimeType}\n$stack');
@@ -150,6 +168,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
       anchor,
       items: const [
         CampusMenuItem(value: _Action.scan, icon: CampusIcons.sync, label: '刷新书架'),
+        CampusMenuItem(value: _Action.random, icon: CampusIcons.shuffle, label: '随机来一本'),
         CampusMenuItem(value: _Action.select, icon: CampusIcons.logicgrid, label: '批量选择'),
         CampusMenuItem(value: _Action.layout, icon: CampusIcons.nonogram, label: '封面布局'),
       ],
@@ -158,6 +177,8 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     switch (action) {
       case _Action.scan:
         await _scan();
+      case _Action.random:
+        await _randomBook();
       case _Action.select:
         _select();
       case _Action.layout:
@@ -173,6 +194,88 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
         );
         if (!mounted || mode == null || mode == _preferences?.view) return;
         await _save(_preferences!.copyWith(view: mode), _favorite);
+    }
+  }
+
+  Future<void> _randomBook() async {
+    setState(() => _busy = true);
+    final revision = widget.service.restoreRevision;
+    final preferences = _preferences!;
+    final category = _category;
+    final query = _query;
+    try {
+      // 复用书架随机排序和筛选条件，只取一本，不改变书架排序或滚动位置。
+      final books = await widget.service.workspace.library(
+        preferences: preferences.copyWith(sort: MangaSort.random, randomSeed: Random().nextInt(1 << 31)),
+        categoryId: category,
+        favorite: _favorite,
+        downloadedOnly: preferences.downloadedOnly,
+        query: query,
+        limit: 1,
+      );
+      if (!mounted || !_canNavigate(revision) || category != _category || query != _query) return;
+      if (books.isEmpty) {
+        showCampusToast(context, '当前书架没有可选漫画');
+      } else {
+        _open(books.first);
+      }
+    } catch (error, stack) {
+      if (mounted) showMangaError(context, error, stack, message: '随机选书失败');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  bool _canNavigate(int revision) =>
+      widget.active && !widget.batch.active && revision == widget.service.restoreRevision &&
+      ModalRoute.isCurrentOf(context) == true;
+
+  Future<void> _resume(MangaLibraryEntry entry) async {
+    if (_resuming != null || _busy || widget.batch.active) return;
+    setState(() => _resuming = entry.id);
+    final service = widget.service;
+    final revision = service.restoreRevision;
+    try {
+      // 最近阅读已在详情查询中过滤掉被排除的汉化组。未读过时只取首个可见未读章。
+      final book = await service.workspace.manga(entry.id);
+      if (!mounted || !_canNavigate(revision)) return;
+      var chapter = book?.recentChapterId;
+      var restart = false;
+      if (chapter == null && book != null && book.unreadCount > 0) {
+        final rows = await service.workspace.chapters(
+          entry.id,
+          filter: const MangaChapterFilter(sort: MangaChapterSort.number, unread: MangaFilter.include),
+          limit: 1,
+        );
+        if (!mounted || !_canNavigate(revision)) return;
+        chapter = rows.firstOrNull?.id;
+      }
+      if (chapter == null && book != null && book.totalCount > 0) {
+        // 无历史且可见章节均已读时，与详情页的重读一样从首章开始。
+        final rows = await service.workspace.chapters(
+          entry.id,
+          filter: const MangaChapterFilter(sort: MangaChapterSort.number),
+          limit: 1,
+        );
+        if (!mounted || !_canNavigate(revision)) return;
+        chapter = rows.firstOrNull?.id;
+        restart = true;
+      }
+      if (chapter == null) {
+        showCampusToast(context, '暂无可阅读章节');
+        return;
+      }
+      final id = chapter;
+      Navigator.push(
+        context,
+        CampusPageRoute<void>(
+          builder: (_) => MangaReaderPage(runtime: widget.runtime, service: service, chapterId: id, restart: restart),
+        ),
+      );
+    } catch (error, stack) {
+      if (mounted) showMangaError(context, error, stack, message: '打开章节失败');
+    } finally {
+      if (mounted) setState(() => _resuming = null);
     }
   }
 
@@ -209,7 +312,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
 
   // 只有默认分类下确实有藏书时才计入。系统默认分类始终由数据库推导。
   List<MangaCategory> get _tabs {
-    if (!_favorite) return const [];
+    if (!_favorite || !_moduleSettings.showCategoryTabs) return const [];
     final nonempty = (widget.overview.categoryCounts[0] ?? 0) > 0;
     final tabs = _categories.where((c) => !c.isDefault || nonempty).toList();
     return tabs.length >= 2 ? tabs : const [];
@@ -295,20 +398,26 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
               selected: selected,
               onSelected: (index) => setState(() => _category = index == 0 ? null : tabs[index - 1].id),
             ),
-      filter: (preferences, categoryId, _favorite),
-      load: (query, offset, limit) => widget.service.workspace.library(
-        preferences: preferences,
-        categoryId: categoryId,
-        favorite: _favorite,
-        downloadedOnly: preferences.downloadedOnly,
-        query: query,
-        offset: offset,
-        limit: limit,
-      ),
+      filter: (preferences, categoryId, _favorite, _filterRevision),
+      load: (query, offset, limit) {
+        _query = query;
+        return widget.service.workspace.library(
+          preferences: preferences,
+          categoryId: categoryId,
+          favorite: _favorite,
+          downloadedOnly: preferences.downloadedOnly,
+          query: query,
+          offset: offset,
+          limit: limit,
+        );
+      },
       sliverBuilder: (context, items) => mangaLibraryTiles(
         context,
         items: items,
         mode: preferences.view,
+        settings: _moduleSettings,
+        onResume: _resume,
+        resuming: _resuming,
         selected: batch.active ? batch._selected.keys.toSet() : null,
         onTap: _busy || batch._busy ? null : _open,
         onLongPress: _busy || batch._busy ? null : _select,
@@ -325,7 +434,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
       appBar: mangaAppBar(
         context,
         batch.active ? '已选 ${batch._selected.length} 本' : '书架',
-        count: batch.active ? 0 : widget.overview.totalCount,
+        count: batch.active || _preferences == null || !_moduleSettings.showLibraryCount ? 0 : widget.overview.totalCount,
         onBack: widget.onBack,
         closing: batch.active,
         incognito: widget.incognito,

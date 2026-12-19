@@ -8,6 +8,7 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sidecar_models.dart';
 import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
@@ -193,6 +194,24 @@ abstract interface class MangaShelfInsightPort {
 abstract interface class MangaWorkspacePort
     implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort, MangaM5WorkspacePort, MangaM6WorkspacePort,
         MangaShelfInsightPort {
+  Future<MangaModuleSettings> moduleSettings();
+  Future<void> saveModuleSettings(MangaModuleSettings settings);
+  Future<MangaStorageBreakdown> storageBreakdown();
+
+  /// 返回实际释放的字节数。
+  Future<int> clearPageCache();
+  Future<int> clearOrphanCovers();
+
+  /// 返回实际处理的记录数。
+  Future<int> rebuildSearchIndex();
+  Future<int> rebuildLibrarySummaries();
+  Future<int> clearAllSourceSessions();
+
+  Future<bool> hasMangaPin();
+  Future<void> setMangaPin(String pin);
+  Future<bool> verifyMangaPin(String pin);
+  Future<void> clearMangaPin();
+
   Future<MangaReaderPreferences> readerPreferences();
   Future<void> saveReaderPreferences(MangaReaderPreferences preferences);
   Future<MangaBookReaderSettings> bookReaderSettings(int mangaId);
@@ -209,6 +228,11 @@ abstract interface class MangaWorkspacePort
     bool incognito = false,
     Future<void>? cancel,
   });
+  /// 仅重查本机相邻章，沿用原会话的图片清单和阅读租约。
+  Future<MangaReaderChapterSession> refreshReaderNeighbors(
+    MangaReaderChapterSession session,
+    MangaChapterFilter filter,
+  );
   Future<MangaReaderPageHandle> openReaderPage(
     int chapterId,
     int pageIndex,
@@ -241,7 +265,8 @@ abstract interface class MangaWorkspacePort
     int offset = 0,
     int limit = 100,
   });
-  Future<void> setFavorite(Set<int> mangaIds, bool favorite);
+  /// 入架时可同时覆盖分类。null 保持原分类，空集合表示默认分类。
+  Future<void> setFavorite(Set<int> mangaIds, bool favorite, {Set<int>? categoryIds});
   Future<void> setNotes(int mangaId, String notes);
   Future<void> setCover(int mangaId, File? file);
   Future<void> setExcludedScanlators(int mangaId, Set<String> scanlators);

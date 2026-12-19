@@ -102,7 +102,7 @@ void main() {
         for (var mask = 0; mask < 128; mask++) {
           final images = List.generate(7, (i) => (mask & (1 << i)) != 0 ? _wide : _narrow);
           final reader = _Reader(images)
-            ..preferences = MangaReaderPreferences(mode: mode, doublePageMode: MangaDoublePageMode.always)
+            ..preferences = MangaReaderPreferences(mode: mode, doublePageMode: MangaDoublePageMode.always, doublePageCoverAlone: false)
             ..book = MangaBookReaderSettings(doublePageShift: shift);
           final view = MangaReaderLayout(reader);
           final expected = planDoublePageSpreads(
@@ -140,6 +140,21 @@ void main() {
     view.move(const Offset(0, 200000));
     view.layout(_screen.flipped, 3);
     expect(view.atStart, isTrue);
+  });
+
+  test('条漫缩出最小倍率随偏好变化，不影响分页模式', () {
+    final reader = _Reader([_long]);
+    final view = MangaReaderLayout(reader);
+    for (final mode in [MangaReadingMode.webtoon, MangaReadingMode.continuousVertical, MangaReadingMode.vertical]) {
+      for (final allowed in [true, false]) {
+        reader.preferences = MangaReaderPreferences(mode: mode, webtoonAllowZoomOut: allowed);
+        view.layout(_screen, 2);
+        view.move(Offset.zero, scale: .2, focalPoint: _screen.center(Offset.zero));
+        view.layout(_screen, 2);
+        expect(view.zoom, allowed && mode != MangaReadingMode.vertical ? .5 : 1);
+        expect(view.pages.single.tiles, isNotEmpty);
+      }
+    }
   });
 
   test('连续阅读同一张宽图的两个半页共用页码、各取所需瓦片，按半页恢复', () {

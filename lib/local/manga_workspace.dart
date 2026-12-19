@@ -19,6 +19,7 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sidecar_models.dart';
 import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
@@ -31,6 +32,7 @@ import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_local_source.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
+import 'package:superxd/local/manga_offline_store.dart';
 import 'package:superxd/local/manga_reader_codec.dart';
 import 'package:superxd/local/manga_rows.dart';
 import 'package:superxd/local/manga_sidecar_codec.dart';
@@ -45,6 +47,9 @@ abstract interface class MangaWorkspaceRemote
   void cancelMaintenance();
   Future<List<MangaLocalPage>> readerPages(MangaReaderLocation location, MangaRequest request);
   Future<void> releaseChapter(int chapterId, {required bool completed});
+  Future<void> applyModuleSettings(MangaModuleSettings settings);
+  Future<int> clearPageCache();
+  Future<int> clearAllSourceSessions();
   Future<void> close();
 }
 
@@ -203,13 +208,18 @@ final class _LocalWorkspace implements MangaWorkspacePort {
       _gateway.syncEnhancedRemoteProgress(mangaId, automatic: automatic);
 
   @override
-  Future<MangaWidgetSnapshot> readingWidgetSnapshot() => _run(_db.loadReadingWidgetSnapshot);
+  Future<MangaWidgetSnapshot> readingWidgetSnapshot() => _run(_widgetSnapshot);
+
+  Future<MangaWidgetSnapshot> _widgetSnapshot() async {
+    if (await _syncKeyVault?.hasMangaPin() == true) return const MangaWidgetSnapshot(hasReading: false);
+    return _db.loadReadingWidgetSnapshot();
+  }
 
   Future<void> _publishWidget({bool clear = false}) async {
     final publish = _onWidgetChanged;
     if (publish == null) return;
     try {
-      await publish(clear ? const MangaWidgetSnapshot(hasReading: false) : await _db.loadReadingWidgetSnapshot());
+      await publish(clear ? const MangaWidgetSnapshot(hasReading: false) : await _widgetSnapshot());
     } catch (error, stack) {
       // 阅读已落库时卡片刷新失败只记日志。清除时必须让调用方获知残留。
       if (clear) rethrow;
@@ -416,7 +426,9 @@ final class _LocalWorkspace implements MangaWorkspacePort {
       _run(() => _db.readingHeatmap(now ?? DateTime.now(), days: days));
 
   @override
-  Future<List<MangaInstalledPluginSummary>> installedPlugins() => _gateway.installedPlugins();
+  Future<List<MangaInstalledPluginSummary>> installedPlugins() => _remote == null && _remoteError == null
+      ? _run(() async => const <MangaInstalledPluginSummary>[])
+      : _gateway.installedPlugins();
 
   @override
   Future<List<MangaExtensionRepoSummary>> extensionRepos() => _gateway.extensionRepos();
@@ -509,10 +521,12 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   Future<void> rollbackMigration(int migrationId) => _gateway.rollbackMigration(migrationId);
 
   @override
-  Future<MangaUpdatePreferences> updatePreferences() => _gateway.updatePreferences();
+  Future<MangaUpdatePreferences> updatePreferences() => _run(_db.updatePreferences);
 
   @override
-  Future<void> saveUpdatePreferences(MangaUpdatePreferences preferences) => _gateway.saveUpdatePreferences(preferences);
+  Future<void> saveUpdatePreferences(MangaUpdatePreferences preferences) => _remote == null
+      ? _write(() => _db.saveUpdatePreferences(preferences))
+      : _gateway.saveUpdatePreferences(preferences);
 
   @override
   Future<MangaLibraryUpdateResult> updateLibrary({
@@ -557,11 +571,13 @@ final class _LocalWorkspace implements MangaWorkspacePort {
       _gateway.refreshRemoteManga(mangaId, automatic: automatic);
 
   @override
-  Future<MangaDownloadPreferences> downloadPreferences() => _gateway.downloadPreferences();
+  Future<MangaDownloadPreferences> downloadPreferences() =>
+      _remote == null ? _run(_db.downloadPreferences) : _gateway.downloadPreferences();
 
   @override
-  Future<void> saveDownloadPreferences(MangaDownloadPreferences preferences) =>
-      _gateway.saveDownloadPreferences(preferences);
+  Future<void> saveDownloadPreferences(MangaDownloadPreferences preferences) => _remote == null
+      ? _run(() => _db.saveDownloadPreferences(preferences))
+      : _gateway.saveDownloadPreferences(preferences);
 
   @override
   Future<MangaDownloadQuotaUsage> downloadQuota() => _gateway.downloadQuota();
@@ -642,6 +658,103 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   }
 
   Future<T> _write<T>(Future<T> Function() action) => _run(action, write: true);
+
+  @override
+  Future<MangaModuleSettings> moduleSettings() => _run(_db.moduleSettings);
+
+  @override
+  Future<void> saveModuleSettings(MangaModuleSettings settings) async {
+    final normalized = MangaModuleSettings.fromJson(settings.toJson());
+    await _run(() => _db.saveModuleSettings(normalized));
+    // 队列调度可再次访问数据库，必须等工作区串行锁释放后再通知。
+    await _remote?.applyModuleSettings(normalized);
+  }
+
+  @override
+  Future<MangaStorageBreakdown> storageBreakdown() => _run(() async {
+    Future<int> usage(String name, [String? child]) async {
+      var bytes = 0;
+      await for (final file in mangaStorageFiles(_base, [name, ?child])) {
+        final stat = await file.stat();
+        if (stat.type == FileSystemEntityType.file) bytes += stat.size;
+      }
+      return bytes;
+    }
+
+    final (local, offline, staging, covers, pages, backups) = await (
+      usage('local'), usage('offline'), usage('staging'), usage('covers'), usage('cache', 'pages'), usage('autobackup'),
+    ).wait;
+    return MangaStorageBreakdown(
+      localBytes: local,
+      offlineBytes: offline + staging,
+      coverCacheBytes: covers,
+      pageCacheBytes: pages,
+      backupBytes: backups,
+    );
+  });
+
+  @override
+  Future<int> clearPageCache() => _remote == null
+      ? _run(MangaOfflineStore(_base).clearPageCache)
+      : _gateway.clearPageCache();
+
+  @override
+  Future<int> clearOrphanCovers() => _run(() async {
+    var bytes = 0;
+    final batch = <String, File>{};
+    Future<void> flush() async {
+      if (batch.isEmpty) return;
+      final keep = await _db.referencedCovers(batch.keys.toList());
+      for (final entry in batch.entries) {
+        if (keep.contains(entry.key)) continue;
+        final file = entry.value;
+        if (await localType(file.path) != FileSystemEntityType.file) continue;
+        final size = await file.length();
+        await file.delete();
+        bytes += size;
+      }
+      batch.clear();
+    }
+
+    await for (final file in mangaStorageFiles(_base, const ['covers'])) {
+      batch[p.relative(file.path, from: _base.path)] = file;
+      if (batch.length == 200) await flush();
+    }
+    await flush();
+    return bytes;
+  });
+
+  @override
+  Future<int> rebuildSearchIndex() => _run(_db.rebuildSearchIndex);
+
+  @override
+  Future<int> rebuildLibrarySummaries() => _run(_db.rebuildLibrarySummaries);
+
+  @override
+  Future<int> clearAllSourceSessions() => _remote == null && _remoteError == null
+      ? _run(() async => 0)
+      : _gateway.clearAllSourceSessions();
+
+  @override
+  Future<bool> hasMangaPin() => _run(() async => await _syncKeyVault?.hasMangaPin() ?? false);
+
+  MangaSyncKeyVault get _pinVault => _syncKeyVault ?? (throw StateError('未配置漫画安全存储'));
+
+  @override
+  Future<void> setMangaPin(String pin) => _run(() async {
+    // 先撤下桌面续读信息，避免写入密码后仍在锁外暴露旧书名。
+    await _publishWidget(clear: true);
+    await _pinVault.setMangaPin(pin);
+  });
+
+  @override
+  Future<bool> verifyMangaPin(String pin) => _run(() => _pinVault.verifyMangaPin(pin));
+
+  @override
+  Future<void> clearMangaPin() => _run(() async {
+    await _pinVault.clearMangaPin();
+    await _publishWidget();
+  });
 
   @override
   Future<MangaReaderPreferences> readerPreferences() => _run(_db.readerPreferences);
@@ -778,6 +891,27 @@ final class _LocalWorkspace implements MangaWorkspacePort {
       }
     }
   }
+
+  @override
+  Future<MangaReaderChapterSession> refreshReaderNeighbors(
+    MangaReaderChapterSession session,
+    MangaChapterFilter filter,
+  ) => _run(() async {
+    final id = session.chapter.id;
+    final pages = _pages[session];
+    if (pages == null || _sessions[id]?.target != session) throw StateError('阅读会话已失效');
+    final updated = await _db.openChapter(
+      id,
+      pages: session.pages,
+      revision: session.revision,
+      filter: filter,
+      onClose: session.onClose,
+    );
+    _pages[updated] = pages;
+    _sessions.remove(id);
+    _sessions[id] = WeakReference(updated);
+    return updated;
+  });
 
   List<MangaLocalPage>? _cachedPages(int chapterId, {int? mangaId}) {
     final reference = _sessions.remove(chapterId);
@@ -942,9 +1076,10 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   }) => _run(() => _db.chapters(mangaId, filter: filter, offset: offset, limit: limit));
 
   @override
-  Future<void> setFavorite(Set<int> mangaIds, bool favorite) {
+  Future<void> setFavorite(Set<int> mangaIds, bool favorite, {Set<int>? categoryIds}) {
     final ids = Set.of(mangaIds);
-    return _write(() => _db.setFavorite(ids, favorite));
+    final categories = categoryIds == null ? null : Set.of(categoryIds);
+    return _write(() => _db.setFavorite(ids, favorite, categoryIds: categories));
   }
 
   @override

@@ -204,7 +204,7 @@ class _Library extends Fake implements MangaWorkspacePort {
 
 class _Reader extends Fake implements MangaReaderController {
   @override
-  MangaReaderPreferences preferences = const MangaReaderPreferences(doublePageMode: MangaDoublePageMode.wide);
+  MangaReaderPreferences preferences = const MangaReaderPreferences(doublePageMode: MangaDoublePageMode.wide, doublePageCoverAlone: false);
   @override
   MangaReadingMode get mode => MangaReadingMode.ltr;
   @override

@@ -379,6 +379,23 @@ final class MangaOfflineStore {
     }
   }
 
+  // 与读图的命中、落盘使用同一把锁。在读租约仍需从原路径解码，保留到下次清理。
+  Future<int> clearPageCache() => _cacheLock.synchronized(() async {
+    var bytes = 0;
+    await for (final file in mangaStorageFiles(_offline.parent, const ['cache', 'pages'])) {
+      final key = p.basename(file.path);
+      final indexed = file.parent.path == _cache.path;
+      if (indexed && _pins.containsKey(key)) continue;
+      final size = await file.length();
+      await file.delete();
+      bytes += size;
+      if (indexed) _lru.remove(key);
+    }
+    // 本次删除已经回收实物，避免重复清理或误删后续同名文件。
+    _evicted.clear();
+    return bytes;
+  });
+
   MangaCachedPageLease _pin(String key, File file) {
     _lru.pin(key);
     _pins.update(key, (count) => count + 1, ifAbsent: () => 1);

@@ -70,7 +70,7 @@ Object? searchBundledFeed(Object? result, String query) {
 const _script = r'''
 const done = value => ({type:'Done',value});
 const fail = code => ({type:'Fail',code});
-const summary = ({key,title,author,status}) => ({key,title,author,status});
+const summary = ({key,title,author,status,tags,genre}) => ({key,title,author,status,tags:tags || genre});
 const feed = select => (input,state) => {
   if (!state) {
     const path = input.preferences.basePath;

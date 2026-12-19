@@ -675,7 +675,10 @@ extension _WebDav on _RemoteWorkspace {
     }, write: true);
     if (_onWidgetChanged case final publish?) {
       try {
-        await publish(await _gate(_db.loadReadingWidgetSnapshot));
+        await _gate(() async {
+          final locked = await _syncKeyVault.hasMangaPin();
+          await publish(locked ? const MangaWidgetSnapshot(hasReading: false) : await _db.loadReadingWidgetSnapshot());
+        });
       } catch (error, stack) {
         campusLog('[MangaSync] action=widget errorType=${error.runtimeType}\n$stack');
       }

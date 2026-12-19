@@ -1,0 +1,303 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'package:superxd/domain/display_orientation.dart';
+import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
+import 'package:superxd/domain/share_card.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
+import 'package:superxd/toolbox/manga/manga_library_view.dart';
+import 'package:superxd/toolbox/manga/manga_page.dart';
+import 'package:superxd/toolbox/manga/manga_pin_lock.dart';
+import 'package:superxd/toolbox/manga/manga_settings_page.dart';
+import 'package:superxd/toolbox/manga/manga_shared_list_page.dart';
+import 'package:superxd/toolbox/manga/manga_ui.dart';
+
+import 'manga_mihon_library_checks.dart';
+import 'manga_mihon_reader_checks.dart';
+import 'manga_ui_support.dart';
+
+class _Display extends Fake implements DisplayOrientationPort {
+  final owners = <Object>{};
+
+  @override
+  Future<void> setPrivacyCaptureSuppressed(Object owner, bool suppressed) async {
+    if (suppressed) {
+      owners.add(owner);
+    } else {
+      owners.remove(owner);
+    }
+  }
+}
+
+void main() {
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfiNoIsolate;
+  });
+  registerMihonLibraryChecks();
+  registerMihonReaderChecks();
+  group('漫画设置与密码锁', _settings);
+}
+
+void _settings() {
+  late _Display display;
+  late MangaTestRuntime runtime;
+
+  void check(String title, WidgetTesterCallback verify) {
+    testWidgets(title, (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 730);
+      addTearDown(tester.view.reset);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      display = _Display();
+      runtime = await openMangaTestRuntime(tester, displayOrientation: display);
+      try {
+        await verify(tester);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.resolve(runtime.manga.close());
+      }
+      expect(display.owners, isEmpty, reason: '退出后应释放所有窗口保护');
+    });
+  }
+
+  Future<void> open(WidgetTester tester) => tester.pumpWidget(MaterialApp(
+    theme: campusTheme(),
+    builder: (context, child) => MediaQuery(
+      data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(1.3)),
+      child: child!,
+    ),
+    home: MangaPage(runtime: runtime),
+  ));
+
+  Future<void> hub(WidgetTester tester) async {
+    await tester.tapWhenReady(find.text('更多'));
+    await tester.tapWhenReady(find.text('设置'));
+    await tester.see(find.byType(MangaSettingsPage));
+  }
+
+  Future<void> pin(WidgetTester tester, String digits, {bool verify = true}) async {
+    final keypad = find.byType(MangaPinLockView);
+    await tester.see(keypad);
+    for (final digit in digits.split('')) {
+      await tester.tap(find.descendant(of: keypad, matching: find.text(digit)));
+      await tester.pump();
+    }
+    await tester.tapWhenReady(find.descendant(of: keypad, matching: find.text(verify ? '解锁' : '确认')));
+  }
+
+  Future<void> background(WidgetTester tester, {Duration elapsed = Duration.zero}) async {
+    final change = tester.binding.handleAppLifecycleStateChanged;
+    change(AppLifecycleState.inactive);
+    change(AppLifecycleState.hidden);
+    change(AppLifecycleState.paused);
+    try {
+      await tester.pump(elapsed);
+    } finally {
+      change(AppLifecycleState.hidden);
+      change(AppLifecycleState.inactive);
+      change(AppLifecycleState.resumed);
+      await tester.pump();
+    }
+  }
+
+  bool selected(WidgetTester tester, String label) {
+    final tile = find.ancestor(of: find.text(label), matching: find.byType(CampusSwitchTile));
+    return tester.widget<CampusSwitchTile>(tile).value;
+  }
+
+  check('360dp 与 1.3 倍字号从更多逐一打开八组设置，滚动到底并回读更改', (tester) async {
+    final workspace = runtime.manga.workspace;
+    await tester.resolve(workspace.savePreferences(const MangaLibraryPreferences(
+      view: MangaViewMode.list,
+      unread: MangaFilter.include,
+      downloadedOnly: true,
+    )));
+    await open(tester);
+    await hub(tester);
+    const groups = {
+      '书架': ('竖屏列数', '排除分类'),
+      '阅读器': ('默认阅读', '墨水屏翻页刷新'),
+      '下载': ('配额上限', '排除分类'),
+      '浏览与图源': ('管理扩展仓库', '全局搜源并发数'),
+      '追踪': ('读完自动同步进度', '管理追踪账号'),
+      '数据与存储': ('本地漫画', '保留份数'),
+      '安全与隐私': ('防截屏策略', '设置密码'),
+      '高级': ('清除全部图源验证会话', '清除全部漫画数据'),
+    };
+    for (final MapEntry(key: label, value: (first, last)) in groups.entries) {
+      await tester.tapWhenReady(find.text(label));
+      await tester.see(find.text(first));
+      expect(find.descendant(of: find.byType(AppBar), matching: find.text(label)), findsOneWidget);
+      final list = find.byType(ListView).first;
+      final scroll = find.descendant(of: list, matching: find.byType(Scrollable)).first;
+      Future<void> reveal(String row) async {
+        await tester.scrollUntilVisible(find.text(row), 350, scrollable: scroll);
+        await tester.pump();
+      }
+      switch (label) {
+        case '书架':
+          await tester.tapWhenReady(find.text(first));
+          await tester.tapWhenReady(find.text('3 列'));
+          await tester.see(find.text('3 列'));
+          expect((await tester.resolve(workspace.moduleSettings())).portraitColumns, 3);
+          await reveal('跳过未开始阅读');
+          await tester.tapWhenReady(find.text('跳过未开始阅读'));
+          await tester.until(() => selected(tester, '跳过未开始阅读'), '更新规则保存完成');
+          expect((await tester.resolve(workspace.updatePreferences())).skipUnstarted, isTrue);
+        case '阅读器':
+          await reveal('始终显示底部信息栏');
+          await tester.tapWhenReady(find.text('始终显示底部信息栏'));
+          expect((await tester.resolve(workspace.readerPreferences())).showInfoBar, isTrue);
+        case '下载':
+          await tester.tapWhenReady(find.text('仅 Wi-Fi 下载'));
+          await tester.until(() => selected(tester, '仅 Wi-Fi 下载'), '离线下载限制保存完成');
+          expect((await tester.resolve(workspace.moduleSettings())).downloadWifiOnly, isTrue);
+        case '浏览与图源':
+          await tester.tapWhenReady(find.text(last));
+          await tester.tapWhenReady(find.text('2'));
+          await tester.see(find.text('2'));
+          expect((await tester.resolve(workspace.moduleSettings())).globalSearchConcurrency, 2);
+        case '追踪':
+          await tester.tapWhenReady(find.text('仅 Wi-Fi 同步'));
+          await tester.until(() => !selected(tester, '仅 Wi-Fi 同步'), '追踪同步限制保存完成');
+          expect((await tester.resolve(workspace.maintenancePreferences())).wifiOnly, isFalse);
+        case '数据与存储':
+          await tester.see(find.text('总计'));
+          await reveal('清理读图页缓存');
+          await tester.tapWhenReady(find.text('清理读图页缓存'));
+          await tester.see(find.text('已释放 0 B'));
+        case '安全与隐私':
+          await tester.tapWhenReady(find.text(first));
+          await tester.tapWhenReady(find.text('漫画全程开启'));
+          await tester.until(() => display.owners.isNotEmpty, '保存后立即开启窗口保护');
+          expect((await tester.resolve(workspace.moduleSettings())).secureScreenMode, MangaSecureScreenMode.always);
+        case '高级':
+          await tester.tapWhenReady(find.text('重置书架筛选与排序'));
+          await tester.tapWhenReady(find.text('确认'));
+          await tester.see(find.text('已重置书架筛选与排序'));
+          final saved = await tester.resolve(workspace.preferences());
+          expect(saved.view, MangaViewMode.list);
+          expect(saved.downloadedOnly, isTrue);
+          expect(saved.unread, const MangaLibraryPreferences().unread);
+      }
+      await reveal(last);
+      expect(find.text(last), findsOneWidget);
+      final idle = find.byWidgetPredicate((w) => w is MangaToolPage<Object> && !w.saving);
+      await tester.until(() => idle.evaluate().isNotEmpty, '等待「$label」写入和回读完成');
+      expect(tester.takeException(), isNull, reason: label);
+      await tester.binding.handlePopRoute();
+      await tester.see(find.byType(MangaSettingsPage));
+    }
+  });
+
+  check('默认防截屏跟随无痕模式，关闭后仍保护独立密码输入', (tester) async {
+    final workspace = runtime.manga.workspace;
+    await open(tester);
+    await hub(tester);
+    await tester.tapWhenReady(find.text('安全与隐私'));
+    await tester.see(find.text('仅无痕与凭据页'));
+    expect(display.owners, isEmpty);
+    await tester.tapWhenReady(find.text('无痕模式'));
+    await tester.until(() => selected(tester, '无痕模式') && display.owners.isNotEmpty, '无痕模式开启后应用保护');
+    await tester.tapWhenReady(find.text('防截屏策略'));
+    await tester.tapWhenReady(find.text('关闭'));
+    await tester.until(() => display.owners.isEmpty, '切换策略后释放窗口保护');
+    expect((await tester.resolve(workspace.readerPreferences())).incognito, isTrue);
+    expect((await tester.resolve(workspace.moduleSettings())).secureScreenMode, MangaSecureScreenMode.off);
+    await tester.tapWhenReady(find.text('设置密码'));
+    await tester.see(find.text('设置新密码'));
+    expect(display.owners, hasLength(1));
+    await tester.binding.handlePopRoute();
+    await tester.until(() => display.owners.isEmpty, '中途返回后释放密码页保护');
+    expect(await tester.resolve(workspace.hasMangaPin()), isFalse);
+  });
+
+  check('全程防截屏先于书架，PIN 错误不挂载书架，切到后台再锁住已打开的设置页', (tester) async {
+    final workspace = runtime.manga.workspace;
+    await tester.resolve(workspace.saveModuleSettings(const MangaModuleSettings(
+      secureScreenMode: MangaSecureScreenMode.always,
+    )));
+    await tester.resolve(workspace.setMangaPin('019276'));
+    await open(tester);
+    await tester.see(find.text('漫画已锁定'));
+    expect(display.owners, hasLength(2));
+    final library = find.byType(MangaLibraryView, skipOffstage: false);
+    expect(library, findsNothing);
+    await pin(tester, '0192');
+    await tester.see(find.text('密码错误，请重试'));
+    expect(library, findsNothing);
+    await pin(tester, '019276');
+    await tester.see(find.text('书架还是空的'));
+    expect(display.owners, hasLength(1));
+    final owner = display.owners.single;
+    await hub(tester);
+    await background(tester);
+    await tester.see(find.text('漫画已锁定'));
+    expect(find.text('安全与隐私').hitTestable(), findsNothing);
+    await pin(tester, '019276');
+    await tester.see(find.text('安全与隐私'));
+    expect(display.owners.single, same(owner));
+  });
+
+  check('公开书单可以预览，点击查找时先解锁再加载图源和书名', (tester) async {
+    await tester.resolve(runtime.manga.workspace.setMangaPin('57182'));
+    const title = '合成星图';
+    final card = MangaReadingListShare(
+      listTitle: '合成书单',
+      items: const [MangaReadingListItem(title: title)],
+      createdAt: DateTime.utc(2026, 1, 2),
+    );
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: MangaSharedListPage(runtime: runtime, card: card),
+    ));
+    expect(find.text(title), findsOneWidget);
+    await tester.tapWhenReady(find.text('在全局搜源中查找'));
+    await tester.see(find.text('漫画已锁定'));
+    expect(find.byType(MangaGlobalSearchPage, skipOffstage: false), findsNothing);
+    await pin(tester, '57182');
+    await tester.see(find.byType(MangaGlobalSearchPage));
+    await tester.see(find.text(title));
+    await background(tester);
+    await tester.see(find.text('漫画已锁定'));
+    expect(find.text(title).hitTestable(), findsNothing);
+  });
+
+  check('二次确认设置四位 PIN，短暂切后台保留页面，达到一分钟后须再次解锁', (tester) async {
+    final workspace = runtime.manga.workspace;
+    await open(tester);
+    await hub(tester);
+    await tester.tapWhenReady(find.text('安全与隐私'));
+    await tester.tapWhenReady(find.text('设置密码'));
+    await tester.see(find.text('设置新密码'));
+    expect(display.owners, isNotEmpty);
+    await pin(tester, '4321', verify: false);
+    await tester.see(find.text('再次输入新密码'));
+    await pin(tester, '4320', verify: false);
+    await tester.see(find.text('两次输入不一致，请重试'));
+    expect(await tester.resolve(workspace.hasMangaPin()), isFalse);
+    await pin(tester, '4321', verify: false);
+    await tester.tapWhenReady(find.text('切后台自动锁定'));
+    await tester.tapWhenReady(find.text('1 分钟'));
+    await tester.see(find.text('1 分钟'));
+    expect((await tester.resolve(workspace.moduleSettings())).lockTimeoutMinutes, 1);
+    await background(tester);
+    await tester.see(find.text('修改密码'));
+    expect(find.byType(MangaPinLockView), findsNothing);
+    await background(tester, elapsed: const Duration(minutes: 1));
+    await tester.see(find.text('漫画已锁定'));
+    await pin(tester, '4321');
+    await tester.tapWhenReady(find.text('关闭密码锁'));
+    await tester.see(find.text('验证当前密码'));
+    await pin(tester, '4321');
+    await tester.tapWhenReady(find.text('关闭'));
+    await tester.see(find.text('设置密码'));
+    expect(await tester.resolve(workspace.hasMangaPin()), isFalse);
+    expect(display.owners, isEmpty);
+  });
+}

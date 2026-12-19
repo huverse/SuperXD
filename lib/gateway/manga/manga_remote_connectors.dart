@@ -118,12 +118,30 @@ abstract class _JsonConnector implements MangaRemoteConnector {
   bool closed = false;
   late final Uri base = Uri.parse('${config.origin}/');
 
+  @override
+  bool canRepeatDownload({required bool image}) => true;
+
   Uri uri(String path, [Map<String, String>? query]) => base.resolve(path).replace(queryParameters: query);
 
   String label(Object? value) {
     if (value is! String) throw _invalid;
     return mangaRemoteLabel(config, value);
   }
+
+  Set<String> tags(Object? values) => {
+    if (values is List<Object?>)
+      for (final value in values.take(64).whereType<String>())
+        if (config.safeLabel(value)) value,
+  };
+
+  MangaStatus? status(Object? value) => switch (value) {
+    'ONGOING' => MangaStatus.ongoing,
+    'ENDED' || 'COMPLETED' => MangaStatus.completed,
+    'ABANDONED' || 'CANCELLED' => MangaStatus.cancelled,
+    'HIATUS' || 'ON_HIATUS' => MangaStatus.onHiatus,
+    'PUBLISHING_FINISHED' => MangaStatus.publishingFinished,
+    _ => null,
+  };
 
   Future<T> authorized<T>(MangaPurpose purpose, Future<void>? cancel, Future<T> Function(Map<String, String>) action) {
     if (closed) throw _cancelled;
@@ -188,6 +206,16 @@ final class _Komga extends _JsonConnector {
     return result['totalPages'] != null && index + 1 < _integer(result['totalPages']);
   }
 
+  MangaRemoteMangaItem _item(_Json book) {
+    final metadata = _optionalObject(book['metadata']);
+    return MangaRemoteMangaItem(
+      id: _key(book['id']),
+      title: label(metadata['title'] ?? book['name']),
+      status: status(metadata['status']),
+      tags: tags(metadata['tags']),
+    );
+  }
+
   @override
   Future<MangaRemoteCatalogPage> browse({
     String query = '',
@@ -199,13 +227,7 @@ final class _Komga extends _JsonConnector {
     final url = uri('api/v1/series', {'page': '$index', 'size': '$_pageSize', if (query.isNotEmpty) 'search': query});
     final result = _object(await loadJson(url, purpose, cancel));
     return MangaRemoteCatalogPage(
-      items: [
-        for (final book in _objects(result['content']))
-          MangaRemoteMangaItem(
-            id: _key(book['id']),
-            title: label(_optionalObject(book['metadata'])['title'] ?? book['name']),
-          ),
-      ],
+      items: _objects(result['content']).map(_item).toList(),
       nextCursor: _more(result, index) ? '${index + 1}' : null,
     );
   }
@@ -273,8 +295,13 @@ final class _Suwayomi extends _JsonConnector {
 
   bool _more(_Json result) => _optionalObject(result['pageInfo'])['hasNextPage'] == true;
 
-  MangaRemoteMangaItem _item(_Json book) =>
-      MangaRemoteMangaItem(id: _integer(book['id']).toString(), title: label(book['title']));
+  MangaRemoteMangaItem _item(_Json book) => MangaRemoteMangaItem(
+    id: _integer(book['id']).toString(),
+    title: label(book['title']),
+    status: status(book['status']),
+    author: book['author'] == null ? null : label(book['author']),
+    tags: tags(book['genre']),
+  );
 
   // 旧版按分类列书，每次只访问一个分类，搜索同样按分类逐页筛选。
   Future<MangaRemoteCatalogPage> _category(
@@ -309,7 +336,7 @@ final class _Suwayomi extends _JsonConnector {
     final data = await _graphql(
       r'''query Library($offset: Int!, $query: String!) {
         mangas(first: 50, offset: $offset, condition: {inLibrary: true}, filter: {title: {includesInsensitive: $query}}, order: [{by: ID}]) {
-          nodes { id title } pageInfo { hasNextPage }
+          nodes { id title status genre } pageInfo { hasNextPage }
         }
       }''',
       {'offset': offset, 'query': query},
@@ -417,6 +444,10 @@ final class _Kavita extends _JsonConnector {
   }
 
   static int get _now => DateTime.now().millisecondsSinceEpoch ~/ 1000;
+
+  @override
+  bool canRepeatDownload({required bool image}) =>
+      config.authKind != MangaRemoteAuthKind.apiKey || _token != null && _now < _refreshAt;
 
   Future<String> _authenticate(MangaPurpose purpose, Completer<void> stop) async {
     try {
@@ -582,6 +613,47 @@ final class _Kavita extends _JsonConnector {
       _pageCount(chapter['pages']),
       (i) => MangaRemotePageItem(uri: uri('api/Reader/image', {...params, 'page': '$i'})),
     );
+  }
+}
+
+/// 按已绑定的书号读取当前书目。OPDS 的章节清单本身就是最新目录项，复用结果。
+extension MangaRemoteMetadata on MangaRemoteConnector {
+  Future<MangaRemoteMangaItem> readMetadata(
+    String key,
+    List<MangaRemoteChapterItem> chapters,
+    MangaPurpose purpose,
+    Future<void> cancel,
+  ) async {
+    final connector = this;
+    switch (connector) {
+      case OpdsConnector():
+        return MangaRemoteMangaItem(id: key, title: chapters.single.name);
+      case _Komga():
+        final url = connector.uri('api/v1/series/${connector._key(key)}');
+        return connector._item(_object(await connector.loadJson(url, purpose, cancel)));
+      case _Kavita():
+        final url = connector.uri('api/Series/${_integer(key)}');
+        final book = _object(await connector.loadJson(url, purpose, cancel));
+        return MangaRemoteMangaItem(
+          id: _integer(book['id']).toString(),
+          title: connector.label(book['name'] ?? book['originalName']),
+        );
+      case _Suwayomi():
+        final id = _integer(key);
+        if (connector.config.useRest) {
+          final url = connector.uri('api/v1/manga/$id');
+          return connector._item(_object(await connector.loadJson(url, purpose, cancel)));
+        }
+        final data = await connector._graphql(
+          r'query Metadata($id: Int!) { manga(id: $id) { id title author status genre } }',
+          {'id': id},
+          purpose,
+          cancel,
+        );
+        return connector._item(_object(data['manga']));
+      default:
+        throw _invalid;
+    }
   }
 }
 

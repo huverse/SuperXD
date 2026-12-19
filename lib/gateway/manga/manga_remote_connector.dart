@@ -7,6 +7,9 @@ import 'package:superxd/domain/manga_remote_models.dart';
 
 // 每次授权独享一个连接器，所有操作保留原始联网用途，页地址仅在内存中传递。
 abstract interface class MangaRemoteConnector {
+  /// 只允许重取只读清单或图片，不能连带重放凭据交换和有写入可能的扩展步骤。
+  bool canRepeatDownload({required bool image});
+
   Future<MangaRemoteCatalogPage> browse({
     String query = '',
     String? cursor,

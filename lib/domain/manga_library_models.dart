@@ -227,12 +227,20 @@ final class MangaChapterFilter {
     this.bookmarked = MangaFilter.any,
     this.sort = MangaChapterSort.sourceOrder,
     this.descending = false,
+    this.includeExcluded = false,
+    this.skipRead = false,
+    this.skipDuplicates = false,
   });
 
   final MangaFilter unread;
   final MangaFilter bookmarked;
   final MangaChapterSort sort;
   final bool descending;
+  final bool includeExcluded;
+  final bool skipRead;
+
+  /// 邻章查询才有当前话号作为比较基准，不合并目录内的重复章。
+  final bool skipDuplicates;
 }
 
 final class MangaLibraryEntry {
@@ -242,6 +250,7 @@ final class MangaLibraryEntry {
     this.source = MihonSourceId.local,
     this.url = '',
     this.sourceName = '本地',
+    this.language,
     this.author,
     this.artist,
     this.genre = const [],
@@ -268,6 +277,7 @@ final class MangaLibraryEntry {
   final String url;
   final String title;
   final String sourceName;
+  final String? language;
   final String? author;
   final String? artist;
   final List<String> genre;
@@ -365,16 +375,19 @@ final class MangaChapterRecord {
     required this.data,
     this.pageCount,
     this.pageNames = const [],
+    this.offline = false,
   });
 
   final int id;
   final int mangaId;
   final BackupChapter data;
   final int? pageCount;
+  final bool offline;
 
   /// 预览只提供有限数量的页名。
   final List<String> pageNames;
   String get name => data.name;
+  String get scanlatorLabel => data.scanlators.isNotEmpty ? data.scanlators.join('、') : data.scanlator ?? '';
   bool get read => data.read;
   bool get bookmark => data.bookmark;
   double get chapterNumber => data.chapterNumber;

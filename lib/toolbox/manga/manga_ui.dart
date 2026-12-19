@@ -286,6 +286,22 @@ Widget mangaAction(String label, IconData icon, VoidCallback? onPressed, {bool p
       : OutlinedButton.icon(onPressed: onPressed, icon: glyph, label: Text(label));
 }
 
+String mangaLanguageCode(String language) => switch (language.toLowerCase()) {
+  'zh-cn' || 'zh-hans' => 'zh',
+  'zh-tw' || 'zh-hant' => 'zh-hant',
+  final code => code,
+};
+
+String mangaLanguageLabel(String language) => switch (mangaLanguageCode(language)) {
+  'zh' => '中文',
+  'zh-hant' => '繁体中文',
+  'en' => '英语',
+  'ko' => '韩语',
+  'ja' => '日语',
+  'all' => '多语言',
+  _ => language,
+};
+
 String mangaStatusLabel(MangaStatus status) => switch (status) {
   MangaStatus.unknown => '未知',
   MangaStatus.ongoing => '连载中',

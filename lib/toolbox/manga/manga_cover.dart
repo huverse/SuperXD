@@ -10,6 +10,7 @@ import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/wallpaper_tone.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
@@ -21,10 +22,13 @@ class MangaCoverTile extends StatelessWidget {
     super.key,
     required this.path,
     this.title,
+    this.titleInset = 0,
     this.fallbackTitle,
+    this.plainPlaceholder = false,
     this.unread = 0,
     this.offline = 0,
     this.local = false,
+    this.language = '',
     this.selected,
     this.thumbnail = false,
     this.onTap,
@@ -34,10 +38,13 @@ class MangaCoverTile extends StatelessWidget {
 
   final String? path;
   final String? title;
+  final double titleInset;
   final String? fallbackTitle;
+  final bool plainPlaceholder;
   final int unread;
   final int offline;
   final bool local;
+  final String language;
   final bool? selected;
   final bool thumbnail;
   final VoidCallback? onTap;
@@ -51,15 +58,22 @@ class MangaCoverTile extends StatelessWidget {
     final checked = selected == true;
     final highContrast = MediaQuery.highContrastOf(context);
     final text = Theme.of(context).textTheme.bodyMedium!.copyWith(color: Colors.white, fontWeight: FontWeight.w600);
-    final fallback = fallbackTitle == null ? null : Center(
-      child: Padding(
-        padding: const EdgeInsets.all(CampusGap.small),
-        child: Text(
-          fallbackTitle!,
-          maxLines: 3,
-          textAlign: TextAlign.center,
-          overflow: TextOverflow.ellipsis,
-          style: text.copyWith(color: palette.onSurface),
+    final hasBadge = unread > 0 || offline > 0 || local || language.isNotEmpty;
+    final lineHeight = campusTextHeight(context, '字', style: text);
+    final badgeHeight = hasBadge ? math.max(22.0, lineHeight) : 0.0;
+    final fallback = fallbackTitle == null ? (plainPlaceholder ? const SizedBox.shrink() : null) : Padding(
+      padding: EdgeInsets.fromLTRB(
+        CampusGap.tight, badgeHeight + _inset, CampusGap.tight, titleInset + CampusGap.tight,
+      ),
+      child: LayoutBuilder(
+        builder: (context, bounds) => Center(
+          child: Text(
+            fallbackTitle!,
+            maxLines: (bounds.maxHeight / lineHeight).floor().clamp(1, 3),
+            textAlign: TextAlign.center,
+            overflow: TextOverflow.ellipsis,
+            style: text.copyWith(color: palette.onSurface),
+          ),
         ),
       ),
     );
@@ -75,43 +89,22 @@ class MangaCoverTile extends StatelessWidget {
             child: CustomPaint(
               painter: _TitleShade(highContrast),
               child: Padding(
-                padding: EdgeInsets.fromLTRB(
+                padding: EdgeInsetsDirectional.fromSTEB(
                   CampusGap.small, highContrast ? CampusGap.small : _TitleShade.fade,
-                  CampusGap.small, CampusGap.small,
+                  CampusGap.small + titleInset, CampusGap.small,
                 ),
                 child: Text(name, style: text, maxLines: 2, overflow: TextOverflow.ellipsis),
               ),
             ),
           ),
-        if (unread > 0 || offline > 0 || local)
+        if (hasBadge)
           PositionedDirectional(
             start: _inset,
             end: selected == null ? _inset : _inset + CampusGap.section + CampusGap.tight,
             top: _inset,
             child: Align(
               alignment: AlignmentDirectional.centerStart,
-              child: Container(
-                constraints: const BoxConstraints(minWidth: 22, minHeight: 22),
-                decoration: ShapeDecoration(
-                  color: Colors.black.withValues(alpha: .62),
-                  shape: const StadiumBorder(),
-                ),
-                padding: const EdgeInsets.symmetric(horizontal: _inset),
-                child: Center(
-                  widthFactor: 1,
-                  heightFactor: 1,
-                  child: Wrap(
-                    spacing: CampusGap.hairline,
-                    alignment: WrapAlignment.center,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      if (unread > 0) Text(unread > 999 ? '999+' : '$unread', style: text, maxLines: 1),
-                      if (offline > 0) const CampusIcon(CampusIcons.download, size: 14, color: Colors.white),
-                      if (local) const CampusIcon(CampusIcons.folder, size: 14, color: Colors.white),
-                    ],
-                  ),
-                ),
-              ),
+              child: _badge(context, text, badgeHeight),
             ),
           ),
         if (selected != null)
@@ -168,6 +161,43 @@ class MangaCoverTile extends StatelessWidget {
       onTap: onTap,
       onLongPress: onLongPress,
       child: content,
+    );
+  }
+
+  Widget _badge(BuildContext context, TextStyle style, double lineHeight) {
+    final count = unread > 999 ? '999+' : '$unread';
+    final entries = [
+      if (unread > 0) Text(count, style: style, maxLines: 1),
+      if (language.isNotEmpty) Text(language, style: style, maxLines: 1, overflow: TextOverflow.ellipsis),
+      if (offline > 0) const CampusIcon(CampusIcons.download, size: 14, color: Colors.white),
+      if (local) const CampusIcon(CampusIcons.folder, size: 14, color: Colors.white),
+    ];
+    return Container(
+      constraints: const BoxConstraints(minWidth: 22, minHeight: 22),
+      decoration: ShapeDecoration(color: Colors.black.withValues(alpha: .62), shape: const StadiumBorder()),
+      padding: const EdgeInsets.symmetric(horizontal: _inset),
+      child: LayoutBuilder(
+        builder: (context, box) {
+          if (box.maxWidth <= 0) return const SizedBox.shrink();
+          // 密集列数下不让多行角标盖住无封面书名或续读按钮。
+          final width = (unread > 0 ? campusTextWidth(context, count, style: style) : 0) +
+              (language.isNotEmpty ? campusTextWidth(context, language, style: style) : 0) +
+              (offline > 0 ? 14 : 0) + (local ? 14 : 0) + (entries.length - 1) * CampusGap.hairline;
+          if (width > box.maxWidth && (fallbackTitle != null || box.maxWidth < lineHeight * 3)) {
+            return SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(mainAxisSize: MainAxisSize.min, spacing: CampusGap.hairline, children: entries),
+            );
+          }
+          return Wrap(
+            spacing: CampusGap.hairline,
+            runSpacing: CampusGap.hairline,
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: entries,
+          );
+        },
+      ),
     );
   }
 }

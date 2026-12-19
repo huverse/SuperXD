@@ -6,12 +6,15 @@ import 'package:flutter/services.dart';
 import 'package:screen_brightness/screen_brightness.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_reader_geometry.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -67,33 +70,8 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
       if (mounted && !_leaving) showCampusToast(context, message);
     },
   );
-  late final _overlay = MangaReaderOverlay(controller: _reader, onBack: _back, onSettings: _settings);
+  late final _overlay = MangaReaderOverlay(service: widget.service, controller: _reader, onBack: _back, onSettings: _settings);
   final _viewportKey = GlobalKey();
-  late final _viewport = Listener(
-    key: _viewportKey,
-    onPointerDown: (_) => _reader.pauseAutoScroll(),
-    child: Builder(
-      builder: (context) {
-        final features = MediaQuery.maybeDisplayFeaturesOf(context);
-        final hinge = features
-            ?.where(
-              (f) =>
-                  (f.type == DisplayFeatureType.hinge || f.type == DisplayFeatureType.fold) &&
-                  f.bounds.height > f.bounds.width &&
-                  f.bounds.left > 0 &&
-                  f.bounds.right < MediaQuery.sizeOf(context).width,
-            )
-            .firstOrNull;
-        return MangaReaderViewport(
-          controller: _reader,
-          onToggleOverlay: _reader.toggleOverlay,
-          onPageActions: _pageActions,
-          onVerify: widget.service.challengeBridge == null ? null : _verify,
-          hinge: hinge?.bounds,
-        );
-      },
-    ),
-  );
   late final _display = widget.runtime.displayOrientation;
   late final AppLifecycleListener _lifecycle;
   final _owner = Object();
@@ -109,15 +87,28 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
   int _privacyGeneration = 0;
   bool _leaving = false;
   bool _foreground = true;
+  bool _resumed = true;
+  bool _visible = true;
   bool _busy = false;
   bool _awake = false;
   double? _brightness;
   late Record _last;
 
   // 纹理完成与锚点变更只重绘视口。方向、隐身等窗口操作不随每块瓦片重复执行。
-  Record get _state => (_reader.session, _reader.loading, _reader.failed, _reader.preferences, _reader.orientation, _reader.overlayVisible);
+  Record get _state => (
+    _reader.session,
+    _reader.loading,
+    _reader.failed,
+    _reader.preferences,
+    _reader.orientation,
+    _reader.overlayVisible,
+    _reader.tapZonePreviewVisible ? _reader.previewLayout : null,
+    _showInfo ? _reader.pageIndex : null,
+  );
+  bool get _showInfo => _reader.preferences.showInfoBar && !_reader.overlayVisible;
   bool get _loaded => !_reader.loading && !_reader.failed && _reader.session != null;
-  bool get _ready => _loaded && (_display == null || _active != null) && (!_reader.incognito || _protected);
+  bool get _requiresPrivacy => _reader.incognito && widget.service.secureScreenMode != MangaSecureScreenMode.off;
+  bool get _ready => _loaded && (_display == null || _active != null) && (!_requiresPrivacy || _protected);
 
   @override
   void initState() {
@@ -131,7 +122,20 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
   }
 
   void _lifecycleChanged(AppLifecycleState state) {
-    final active = state == AppLifecycleState.resumed;
+    _resumed = state == AppLifecycleState.resumed;
+    _syncForeground();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 回到前台时密码锁可能仍遮住整条阅读路由。通过解锁后再恢复计时与常亮。
+    _visible = TickerMode.valuesOf(context).enabled;
+    _syncForeground();
+  }
+
+  void _syncForeground() {
+    final active = _resumed && _visible;
     if (_leaving || _foreground == active) return;
     _foreground = active;
     _reader.setForeground(active);
@@ -146,7 +150,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
     } else {
       _retained = _viewportKey.currentContext != null;
       _updateWindow();
-      if (_private != _reader.incognito) _updatePrivacy(_reader.incognito);
+      if (_private != _requiresPrivacy) _updatePrivacy(_requiresPrivacy);
     }
     _updateScreen();
   }
@@ -440,13 +444,48 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
     );
   }
 
+  // 工具栏始终自行避让系统区域。短边留白只改变阅读画布，折痕和手势都用画布坐标。
+  EdgeInsets _insets(BuildContext context) {
+    if (_reader.preferences.cutoutShortEdges) return EdgeInsets.zero;
+    final padding = MediaQuery.viewPaddingOf(context);
+    return MediaQuery.orientationOf(context) == Orientation.landscape
+        ? EdgeInsets.only(left: padding.left, right: padding.right)
+        : EdgeInsets.only(top: padding.top, bottom: padding.bottom);
+  }
+
+  Widget _viewport(BuildContext context, EdgeInsets insets) {
+    final hinge = MediaQuery.maybeDisplayFeaturesOf(context)
+        ?.where(
+          (f) =>
+              (f.type == DisplayFeatureType.hinge || f.type == DisplayFeatureType.fold) &&
+              f.bounds.height > f.bounds.width &&
+              f.bounds.left > insets.left &&
+              f.bounds.right < MediaQuery.sizeOf(context).width - insets.right,
+        )
+        .firstOrNull;
+    return Padding(
+      padding: insets,
+      child: Listener(
+        key: _viewportKey,
+        onPointerDown: (_) => _reader.pauseAutoScroll(),
+        child: MangaReaderViewport(
+          controller: _reader,
+          onToggleOverlay: _reader.toggleOverlay,
+          onPageActions: _pageActions,
+          onVerify: widget.service.challengeBridge == null ? null : _verify,
+          hinge: hinge?.bounds.translate(-insets.left, -insets.top),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => PopScope<void>(
     onPopInvokedWithResult: (didPop, result) {
       if (didPop) _leave();
     },
     child: CampusPrivacyGuard(
-      enabled: _reader.incognito,
+      enabled: _requiresPrivacy,
       child: Material(
         color: Colors.black,
         child: Focus(
@@ -459,13 +498,166 @@ class _MangaReaderPageState extends State<MangaReaderPage> {
               if (_ready || _retained)
                 Offstage(
                   offstage: !_ready,
-                  child: TickerMode(enabled: _ready, child: _viewport),
+                  child: TickerMode(enabled: _ready, child: _viewport(context, _insets(context))),
                 ),
-              if (!_ready) _placeholder(context) else if (_reader.overlayVisible) _overlay,
+              if (!_ready)
+                _placeholder(context)
+              else ...[
+                if (_reader.overlayVisible) _overlay,
+                if (_showInfo) _InfoBar(page: _reader.pageIndex + 1, total: _reader.pageCount),
+                if (_reader.tapZonePreviewVisible)
+                  Padding(
+                    padding: _insets(context),
+                    child: _TapZones(
+                      layout: _reader.previewLayout,
+                      rtl: _reader.mode == MangaReadingMode.rtl,
+                      mirror: _reader.preferences.invertTap,
+                    ),
+                  ),
+              ],
             ],
           ),
         ),
       ),
     ),
   );
+}
+
+class _InfoBar extends StatefulWidget {
+  const _InfoBar({required this.page, required this.total});
+
+  final int page;
+  final int total;
+
+  @override
+  State<_InfoBar> createState() => _InfoBarState();
+}
+
+class _InfoBarState extends State<_InfoBar> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleMinute();
+  }
+
+  void _scheduleMinute() {
+    final now = DateTime.now().toUtc();
+    final elapsed = Duration(seconds: now.second, milliseconds: now.millisecond);
+    _timer = Timer(const Duration(minutes: 1) - elapsed, () {
+      setState(() {});
+      _scheduleMinute();
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+    key: const ValueKey('manga-reader-info-bar'),
+    child: Align(
+      alignment: Alignment.bottomCenter,
+      child: Padding(
+        padding: EdgeInsets.only(bottom: MediaQuery.viewPaddingOf(context).bottom + CampusGap.small),
+        child: DecoratedBox(
+          decoration: const ShapeDecoration(shape: StadiumBorder(), color: Colors.black87),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: CampusGap.tight, horizontal: CampusGap.medium),
+            child: Text(
+              '第 ${widget.page} / ${widget.total} 页 · ${formatCampusClock(DateTime.now())}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white, fontSize: CampusFontSize.secondary),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+class _TapZones extends StatelessWidget {
+  const _TapZones({required this.layout, required this.rtl, required this.mirror});
+
+  final MangaTapLayout layout;
+  final bool rtl;
+  final bool mirror;
+
+  // 与实际触摸共用命中测试，按行合并相同热区。中间行已有的动作只标一次。
+  List<Widget> _zones(Size size) {
+    final zones = <Widget>[];
+    final seen = <MangaTapAction>{};
+    for (final row in [1, 0, 2]) {
+      final top = mangaTapGrid[row];
+      final bottom = mangaTapGrid[row + 1];
+      MangaTapAction actionAt(int column) => hitTestTapZone(
+        layout,
+        (mangaTapGrid[column] + mangaTapGrid[column + 1]) / 2,
+        (top + bottom) / 2,
+        rtl: rtl,
+      );
+      final current = <MangaTapAction>{};
+      for (var start = 0; start < 3;) {
+        final action = actionAt(start);
+        var end = start + 1;
+        while (end < 3 && actionAt(end) == action) {
+          end++;
+        }
+        final (label, color) = switch (action) {
+          MangaTapAction.previous => ('上一页', const Color(0xA12D5A9B)),
+          MangaTapAction.next => ('下一页', const Color(0xA109725D)),
+          MangaTapAction.menu => ('菜单', const Color(0xA173477E)),
+        };
+        zones.add(
+          Positioned(
+            left: (mirror ? 1 - mangaTapGrid[end] : mangaTapGrid[start]) * size.width,
+            top: top * size.height,
+            width: (mangaTapGrid[end] - mangaTapGrid[start]) * size.width,
+            height: (bottom - top) * size.height,
+            child: ColoredBox(
+              color: color,
+              child: seen.contains(action)
+                  ? null
+                  : Center(
+                      child: DecoratedBox(
+                        decoration: const ShapeDecoration(shape: StadiumBorder(), color: Colors.black87),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: CampusGap.tight, horizontal: CampusGap.small),
+                          child: Text(label, style: const TextStyle(color: Colors.white, fontSize: CampusFontSize.body)),
+                        ),
+                      ),
+                    ),
+            ),
+          ),
+        );
+        current.add(action);
+        start = end;
+      }
+      seen.addAll(current);
+    }
+    return zones;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final preview = LayoutBuilder(
+      builder: (context, constraints) => Stack(fit: StackFit.expand, children: _zones(constraints.biggest)),
+    );
+    return IgnorePointer(
+      key: const ValueKey('manga-reader-tap-zones'),
+      child: MediaQuery.disableAnimationsOf(context)
+          ? preview
+          : TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0, end: 1),
+              duration: const Duration(milliseconds: 120),
+              builder: (_, opacity, child) => Opacity(opacity: opacity, child: child),
+              child: preview,
+            ),
+    );
+  }
 }

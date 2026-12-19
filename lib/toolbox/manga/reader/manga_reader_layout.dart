@@ -171,7 +171,9 @@ class MangaReaderLayout {
     while (_wide.containsKey(_firstPair) || _wide.containsKey(_firstPair + 1)) {
       _firstPair++;
     }
-    final shift = reader.book.doublePageShift && run == _firstPair;
+    // 宽封面本就独占，不再拆开下一组窄页。手动纠偏始终翻转首个可配对段的奇偶。
+    final cover = _prefs.doublePageCoverAlone && run == 0;
+    final shift = run == _firstPair && (reader.book.doublePageShift != cover);
     final base = run + (shift && _index > run ? 1 : 0);
     final start = _index - (_index - base) % 2;
     final spreads = planDoublePageSpreads(
@@ -218,7 +220,10 @@ class MangaReaderLayout {
 
   Size _fit(_Slice slice, int columns, {double? paneWidth}) {
     final image = slice.size;
-    final w = (paneWidth ?? size.width / columns) / image.width;
+    final width = continuous
+        ? size.width * (1 - 2 * _prefs.webtoonSidePadding / 100)
+        : paneWidth ?? size.width / columns;
+    final w = width / image.width;
     final h = size.height / image.height;
     final mode = continuous ? MangaScaleMode.fitWidth : _prefs.scaleMode;
     final scale = switch (mode) {
@@ -228,14 +233,19 @@ class MangaReaderLayout {
       MangaScaleMode.smartFit => image.height >= image.width ? w : h,
       _ => math.min(w, h),
     };
-    // 原生最高 8 倍降采样。极大幅面即使在该档仍超预算，限制最小倍率，剩余部分允许平移。
+    // 最高降采样时每块瓦片覆盖 4096 像素，常规图至多 2×2 块。
+    // 超长图按原始列数分配高度，缩出后全屏合计 8 块外加每页两端的零头。
+    if (continuous) {
+      final raw = slice.probe;
+      if (raw == null || (raw.width <= 8192 && raw.height <= 8192)) return image * (scale * zoom);
+      final tileColumns = ((slice.orientation >= 5 ? raw.height : raw.width) + 4095) ~/ 4096;
+      final minimum = tileColumns <= 2 ? size.height * tileColumns / 32768 : size.longestSide / 4096;
+      return image * math.max(scale * zoom, minimum);
+    }
     final sx = mode == MangaScaleMode.stretch ? w : scale;
     final sy = mode == MangaScaleMode.stretch ? h : scale;
     final visible = math.min(image.width, size.width / sx + 8192) * math.min(image.height, size.height / sy + 8192);
-    // 连续视口至多 8 页，每页两行两列。分页视口至多 2 页，每页三行三列。
-    final minimum = continuous
-        ? (image.width > 4096 || size.height / sx > 8192 ? size.longestSide / 4096 : 0.0)
-        : (visible > (240 << 20) / columns ? size.longestSide / 8192 : 0.0);
+    final minimum = visible > (240 << 20) / columns ? size.longestSide / 8192 : 0.0;
     return Size(image.width * math.max(sx, minimum), image.height * math.max(sy, minimum)) * zoom;
   }
 
@@ -272,7 +282,10 @@ class MangaReaderLayout {
       _prefs.scaleMode,
       _prefs.zoomStart,
       _prefs.doublePageMode,
+      !continuous && _prefs.doublePageCoverAlone,
       _prefs.widePageMode,
+      continuous ? _prefs.webtoonSidePadding : 0,
+      continuous && _prefs.webtoonAllowZoomOut,
       reader.book.doublePageShift,
       _prefs.cropBorders,
     );
@@ -481,7 +494,7 @@ class MangaReaderLayout {
     if (pages.isEmpty) return;
     var origin = (_offset ?? _content.topLeft) + change;
     if (scale != null && focalPoint != null) {
-      final value = scale.clamp(1.0, 8.0);
+      final value = scale.clamp(continuous && _prefs.webtoonAllowZoomOut ? .5 : 1.0, 8.0);
       // 分屏后两侧各自以本侧左上角为坐标原点。
       final start = _rightPaneStart;
       final point = start != null && focalPoint.dx >= start ? focalPoint.translate(-start, 0) : focalPoint;
@@ -499,16 +512,17 @@ class MangaReaderLayout {
   }
 
   /// 返回 false 时才需要显示章节过渡页。
-  bool step(bool forward) {
+  bool step(bool forward, {void Function(double delta)? animateScroll}) {
     if (pages.isEmpty) return true;
-    if (continuous) {
-      if (forward ? atEnd : atStart) return false;
-      move(Offset(0, (forward ? -.9 : .9) * size.height));
-      return true;
-    }
+    if (continuous && (forward ? atEnd : atStart)) return false;
     // 分页模式下的超长原图先读完当前屏，再翻到下一张。
-    if (zoom == 1 && (forward ? _content.bottom > size.height + .01 : _content.top < -.01)) {
-      move(Offset(0, (forward ? -.9 : .9) * size.height));
+    if (continuous || (zoom == 1 && (forward ? !atBottom : !atTop))) {
+      final delta = (forward ? -.9 : .9) * size.height;
+      if (animateScroll == null) {
+        move(Offset(0, delta));
+      } else {
+        animateScroll(delta);
+      }
       return true;
     }
     if (_half == (forward ? _firstHalf : _secondHalf)) {

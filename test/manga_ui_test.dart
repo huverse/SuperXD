@@ -418,12 +418,13 @@ void _integration() {
       '浏览': ['全局搜源', '图源筛选'],
       '更多': <String>[],
     };
-    const menu = ['刷新书架', '批量选择', '封面布局'];
+    const menu = ['刷新书架', '随机来一本', '批量选择', '封面布局'];
     const more = [
-      '仅限已下载', '无痕模式', '下载队列', '分类管理', '阅读统计', '追踪服务',
+      '仅限已下载', '无痕模式', '设置', '下载队列', '分类管理', '阅读统计', '追踪服务',
       'WebDAV 加密同步', '导入与备份', '公开书单分享', '后台维护与自动备份', '清除漫画数据',
     ];
-    final seen = <String>{};
+    final seen = {...menu, ...more};
+    expect(seen, hasLength(menu.length + more.length));
     for (final MapEntry(key: branch, value: expected) in actions.entries) {
       if (branch != '书架') await _tap(tester, find.text(branch));
       await _see(tester, find.descendant(of: find.byType(AppBar), matching: find.text(branch)));
@@ -434,6 +435,9 @@ void _integration() {
         expect(seen.add(button.label), isTrue, reason: button.label);
       }
       expect(find.text('管理'), findsNothing);
+      for (final name in menu) {
+        expect(find.text(name), findsNothing);
+      }
       if (branch == '更多') {
         await _see(tester, find.text('仅限已下载'));
         for (final name in more) {

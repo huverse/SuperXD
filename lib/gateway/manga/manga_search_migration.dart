@@ -70,9 +70,33 @@ mixin _SearchMigration on _ExtensionService {
     if (instanceId == 'local') {
       final offset = cursor == null ? 0 : int.tryParse(cursor);
       if (offset == null || offset < 0) throw _invalid;
-      final local = await _gate(() => _db.library(sourceId: MihonSourceId.local, query: query, offset: offset, limit: 101));
+      final statusName = filters['status'];
+      final status = MangaStatus.values.where((s) => s.name == statusName).firstOrNull;
+      final rawTags = filters['tags'] ?? '';
+      if ((statusName != null && status == null) || rawTags.length > MangaCatalogFilter.maxTagCharacters) throw _invalid;
+      final tags = rawTags.split(',').map((s) => s.trim()).where((s) => s.isNotEmpty).toSet();
+      if (tags.length > MangaCatalogFilter.maxTags) throw _invalid;
+      final local = await _gate(() => _db.library(
+        sourceId: MihonSourceId.local,
+        query: query,
+        catalog: MangaCatalogFilter(status: status, tags: tags),
+        preferences: latest
+            ? const MangaLibraryPreferences(sort: MangaSort.lastUpdated, descending: true)
+            : const MangaLibraryPreferences(),
+        offset: offset,
+        limit: 101,
+      ));
       return MangaRemoteCatalogPage(
-        items: [for (final item in local.take(100)) MangaRemoteMangaItem(id: item.id.toString(), title: item.title)],
+        items: [
+          for (final item in local.take(100))
+            MangaRemoteMangaItem(
+              id: item.id.toString(),
+              title: item.title,
+              author: item.author,
+              status: item.status < 0 ? null : MangaStatus.values.elementAtOrNull(item.status),
+              tags: item.genre.toSet(),
+            ),
+        ],
         nextCursor: local.length > 100 ? '${offset + 100}' : null,
       );
     }
@@ -99,7 +123,8 @@ mixin _SearchMigration on _ExtensionService {
         .where((s) => instanceIds == null || instanceIds.contains(s.instanceId))
         .toList();
     final result = List<MangaAggregateSearchHit?>.filled(sources.length, null);
-    await _parallel(sources.length, 4, (index) async {
+    final settings = await _gate(_db.moduleSettings);
+    await _parallel(sources.length, settings.globalSearchConcurrency, (index) async {
       if (_closed || stop.isCompleted) return;
       final source = sources[index];
       MangaAggregateSearchHit hit;
@@ -327,6 +352,8 @@ mixin _SearchMigration on _ExtensionService {
       final stop = Completer<void>();
       if (cancel != null) _Binding._forward(cancel, WeakReference(stop));
       final prefs = await updatePreferences();
+      final excludedDownloads =
+          onUpdated == null ? const <int>{} : (await _gate(_db.moduleSettings)).autoDownloadExcludedCategories;
       final sources = (await allSources()).map((s) => s.instanceId).toSet();
       final now = DateTime.now().toUtc().millisecondsSinceEpoch;
       var total = 0, updated = 0, failed = 0, skipped = 0;
@@ -355,6 +382,7 @@ mixin _SearchMigration on _ExtensionService {
               prefs.skipCompleted &&
                   const {MangaStatus.completed, MangaStatus.cancelled, MangaStatus.dropped}.contains(book.status) ||
               prefs.skipUnread && book.unread > 0 ||
+              prefs.skipUnstarted && !book.started ||
               book.categories.any(prefs.excludedCategoryIds.contains) ||
               due && prefs.smartUpdate && book.nextUpdate > now) {
             skipped++;
@@ -370,9 +398,10 @@ mixin _SearchMigration on _ExtensionService {
                 due ? MangaPurpose.maintenance : MangaPurpose.browse,
                 cancel: stop.future,
                 keepGoing: running,
+                refreshMetadata: prefs.refreshMetadata,
               );
               updated++;
-              if (running()) await onUpdated?.call(book.id);
+              if (running() && !book.categories.any(excludedDownloads.contains)) await onUpdated?.call(book.id);
             } catch (error, stack) {
               if (_closed || stop.isCompleted) return;
               campusLog('[Manga] action=update_book errorType=${error.runtimeType}\n$stack');
