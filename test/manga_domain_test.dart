@@ -70,7 +70,7 @@ void main() {
     expect(UpdateStrategy.values, [UpdateStrategy.alwaysUpdate, UpdateStrategy.onlyFetchOnce]);
   });
 
-  test('追踪服务以 syncId 识别，各自的状态码往返，只有两家可以联网', () {
+  test('追踪服务以 syncId 识别，状态码、授权与增强写回能力各自准确', () {
     const names = [
       'MyAnimeList',
       'AniList',
@@ -87,14 +87,19 @@ void main() {
     ];
     for (final (i, name) in names.indexed) {
       final provider = MangaTrackerProvider.fromSyncId(i + 1)!;
-      final live = provider.syncId == 5 || provider.syncId == 11;
+      final id = provider.syncId;
+      final direct = const {1, 2, 4, 5, 7, 11}.contains(id);
+      final enhanced = const {6, 8, 9}.contains(id);
       expect(provider.displayName, name);
-      expect([
-        provider.supportsAuth,
-        provider.supportsSearch,
-        provider.supportsSync,
-        provider.supportsPrivate,
-      ], everyElement(live));
+      expect([provider.supportsAuth, provider.supportsSearch, provider.supportsPersonalToken], everyElement(direct));
+      expect(provider.supportsOAuthPkce, direct && id != 7);
+      expect(provider.supportsEnhancedRemoteSync, enhanced);
+      expect(provider.supportsSync, direct || enhanced);
+      expect(provider.preservedOnly, const {3, 10, 12}.contains(id));
+      expect(provider.unavailableReason.isNotEmpty, provider.preservedOnly);
+      expect(provider.supportsPrivate, const {2, 5, 7, 11}.contains(id));
+      expect(provider.supportsDates, const {1, 2, 11}.contains(id));
+      expect(provider.supportsDecimalChapter, const {2, 7, 11}.contains(id));
       expect(provider.supportsDeleteRemote, isFalse);
       for (final code in provider.statuses.keys) {
         expect(provider.statusCode(provider.statusLabel(code)), code);

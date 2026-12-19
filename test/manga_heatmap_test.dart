@@ -89,7 +89,7 @@ void main() {
     await db.raw.setVersion(4);
     await db.close();
     await db.open(mustExist: true);
-    expect(await db.raw.getVersion(), 5);
+    expect(await db.raw.getVersion(), 6);
     final map = await db.readingHeatmap(midnight, days: 2);
     expect(map.days.map((d) => d.day), ['2024-02-28', '2024-02-29']);
     expect(map.days.map((d) => d.sessions), [300, 1]);
@@ -165,7 +165,7 @@ void main() {
     expect((await db.pendingTrackerIntents()).single.targetChapter, 2);
   });
 
-  test('追踪只排入两家可用服务，合并保持最远章号与待核对，重绑或解绑清除旧目标', () async {
+  test('追踪只排入直连服务，合并保持最远章号与待核对，重绑或解绑清除旧目标', () async {
     await db.saveMaintenancePreferences(const MangaMaintenancePreferences(autoTrack: true));
     for (final provider in MangaTrackerProvider.values) {
       await bind(provider);
@@ -174,11 +174,14 @@ void main() {
     await db.upsertTrackerIntent(mangaId, 5, 12.5, state: MangaTrackerSyncState.unknown);
     await read(await chapter(3), completed: true);
     final intents = await db.pendingTrackerIntents();
-    expect(intents.map((i) => i.trackerId), unorderedEquals([5, 11]));
+    expect(intents.map((i) => i.trackerId), unorderedEquals([1, 2, 4, 5, 7, 11]));
     expect(intents.map((i) => i.targetChapter), everyElement(12.5));
     expect(intents.singleWhere((i) => i.trackerId == 5).state, MangaTrackerSyncState.unknown);
     await db.clearTrackerIntent(mangaId, 11, throughChapter: 12);
-    expect(await db.pendingTrackerIntents(), hasLength(2));
+    expect(await db.pendingTrackerIntents(), hasLength(6));
+    for (final id in [1, 2, 4, 7]) {
+      await db.clearTrackerIntent(mangaId, id);
+    }
     await bind(MangaTrackerProvider.bangumi, mediaId: 43);
     expect((await db.pendingTrackerIntents()).single.trackerId, 11);
     await db.deleteTrackerEntry(mangaId, 11);

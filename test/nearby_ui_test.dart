@@ -88,6 +88,30 @@ void main() {
     expect(find.text('已成为好友'), findsOneWidget);
   });
 
+  testWidgets('面对面收到公开漫画书单，消息页一路转交到查看书单按钮', (tester) async {
+    final (receiver, sender) = await pair(tester);
+    final card = MangaReadingListShare(
+      listTitle: '本周连载',
+      createdAt: DateTime.utc(2026),
+      items: const [MangaReadingListItem(title: '星海')],
+    );
+    await tester.runAsync(() => sender.service.send(sender.service.friends.single.deviceId, card));
+    MangaReadingListShare? opened;
+    await tester.pumpWidget(app(Scaffold(body: MessagePage(
+      nearby: receiver.service,
+      openMangaList: (_, shared) => opened = shared,
+    ))));
+    await advance(tester);
+    await tester.tap(find.byTooltip('面对面'));
+    await advanceUntil(tester, () => find.text('小明').evaluate().isNotEmpty);
+    await tester.tap(find.text('小明'));
+    await advanceUntil(tester, () => find.text('查看书单').evaluate().isNotEmpty);
+    expect(opened, isNull);
+    await tester.tap(find.text('查看书单'));
+    expect(opened?.listTitle, card.listTitle);
+    expect(opened?.items.single.title, '星海');
+  });
+
   testWidgets('登录应用账号后第一次打开问一次并进，只能二选一；选了就不再问', (tester) async {
     final (a, _) = await pair(tester);
     await tester.runAsync(() => a.service.setAccount('account-x'));

@@ -74,7 +74,7 @@ class _Slice {
   final Rect crop;
   final Size size;
 
-  ReaderPagePlacement place(Rect bounds) {
+  ReaderPagePlacement place(Rect bounds, {Rect? pane}) {
     // 按 EXIF 变换三个基准点，得到从原图像素直接映射到视口的仿射矩阵。
     final p = probe;
     final w = p?.width ?? 1;
@@ -92,7 +92,7 @@ class _Slice {
     final dx = (point(1, 0) - origin) / w.toDouble();
     final dy = (point(0, 1) - origin) / h.toDouble();
     final matrix = Matrix4(dx.dx, dx.dy, 0, 0, dy.dx, dy.dy, 0, 0, 0, 0, 1, 0, origin.dx, origin.dy, 0, 1);
-    return ReaderPagePlacement(index, bounds, matrix, p, half);
+    return ReaderPagePlacement(index, pane == null ? bounds : bounds.intersect(pane), matrix, p, half);
   }
 }
 
@@ -111,7 +111,7 @@ class MangaReaderLayout {
       switch (reader.preferences.doublePageMode) {
         MangaDoublePageMode.never => false,
         MangaDoublePageMode.always => true,
-        MangaDoublePageMode.wide => size.width > size.height,
+        MangaDoublePageMode.wide => size.width > size.height || size.width >= 600,
       };
   double get _gap => reader.mode == MangaReadingMode.continuousVertical ? CampusGap.small : 0.0;
   final _wide = SplayTreeMap<int, bool>();
@@ -216,9 +216,9 @@ class MangaReaderLayout {
     return _Slice(index, p, half, exif, crop, crop.size);
   }
 
-  Size _fit(_Slice slice, int columns) {
+  Size _fit(_Slice slice, int columns, {double? paneWidth}) {
     final image = slice.size;
-    final w = size.width / columns / image.width;
+    final w = (paneWidth ?? size.width / columns) / image.width;
     final h = size.height / image.height;
     final mode = continuous ? MangaScaleMode.fitWidth : _prefs.scaleMode;
     final scale = switch (mode) {
@@ -257,11 +257,17 @@ class MangaReaderLayout {
     zoom = 1;
   }
 
-  void layout(Size viewport, double pixelRatio) {
+  Offset? _paneCenter;
+  double? _rightPaneStart;
+  Offset get anchorCenter => _paneCenter ?? size.center(Offset.zero);
+
+  void layout(Size viewport, double pixelRatio, {double hingeWidth = 0, double? hingeLeft}) {
     final session = reader.session!;
     final settings = (
       viewport,
       pixelRatio,
+      hingeWidth,
+      hingeLeft,
       reader.mode,
       _prefs.scaleMode,
       _prefs.zoomStart,
@@ -288,7 +294,7 @@ class MangaReaderLayout {
         _half = focus.half;
       }
       final anchor = pages.isNotEmpty && focus.probe != null && focus.index == _index
-          ? focus.anchor(session.revision, size.center(Offset.zero))
+          ? focus.anchor(session.revision, anchorCenter)
           : _restore;
       _reset(anchor);
     }
@@ -296,10 +302,14 @@ class MangaReaderLayout {
     _settings = settings;
     size = viewport;
     _pixelRatio = pixelRatio;
+    _paneCenter = null;
+    _rightPaneStart = null;
     if (continuous) {
       _strip();
     } else {
-      _paged();
+      final left = hingeLeft ?? (size.width - hingeWidth) / 2;
+      final split = _paired && (hingeWidth > 0 || hingeLeft != null) && left > 0 && left + hingeWidth < size.width;
+      _paged(split ? Rect.fromLTWH(left, 0, hingeWidth, size.height) : null);
     }
     // 先按物理屏幕取样，必要时降一档。为两路在途 RGBA、上传和预取保留额外空间。
     final budget = _prefs.lowMemory ? 36 << 20 : 72 << 20;
@@ -320,7 +330,7 @@ class MangaReaderLayout {
     }
   }
 
-  void _paged() {
+  void _paged(Rect? hinge) {
     final spread = _spread();
     if (reader.probe(_index) != null) {
       _half = _split && _isWide(_index) ? _half ?? (_backward ? _secondHalf : _firstHalf) : null;
@@ -329,6 +339,10 @@ class MangaReaderLayout {
       _slice(spread.left, half: spread.right == null ? _half : null),
       if (spread.right case final right?) _slice(right),
     ];
+    if (hinge != null) {
+      _folded(slices, hinge, spread.progress);
+      return;
+    }
     final sizes = [for (final s in slices) _fit(s, slices.length)];
     final width = sizes.fold<double>(0, (width, image) => width + image.width);
     final height = sizes.map((s) => s.height).reduce(math.max);
@@ -349,6 +363,44 @@ class MangaReaderLayout {
     if (slices.every((s) => s.probe != null)) _offset = origin;
     pages = [for (var i = 0; i < slices.length; i++) slices[i].place((origin + offsets[i]) & sizes[i])];
     focus = pages.firstWhere((page) => page.index == spread.progress);
+  }
+
+  // 两侧独立适配，即使折痕不在正中，缩放和平移也只裁剪到各自的屏幕。
+  void _folded(List<_Slice> slices, Rect hinge, int progress) {
+    final left = Rect.fromLTRB(0, 0, hinge.left, size.height);
+    final right = Rect.fromLTRB(hinge.right, 0, size.width, size.height);
+    final panes = slices.length == 2 ? [left, right] : [left.width > right.width ? left : right];
+    _rightPaneStart = hinge.right;
+    final sizes = [for (final (i, s) in slices.indexed) _fit(s, slices.length, paneWidth: panes[i].width)];
+    final height = sizes.map((s) => s.height).reduce(math.max);
+    final overflow = sizes.indexed.map((s) => s.$2.width - panes[s.$1].width).reduce(math.max);
+    final width = size.width + math.max(0.0, overflow);
+    var origin = _offset ?? Offset(_start(width), 0);
+    if (_restore case final target?) {
+      final i = slices.indexWhere((s) => s.index == target.pageIndex && s.probe != null);
+      if (i != -1) {
+        final point = slices[i].place(Offset.zero & sizes[i]).project(target);
+        origin = Offset(panes[i].width / 2 - point.dx, size.height / 2 - point.dy);
+        _restore = null;
+      }
+    }
+    origin = Offset(_bound(origin.dx, size.width, width), _bound(origin.dy, size.height, height));
+    _content = origin & Size(width, height);
+    if (slices.every((s) => s.probe != null)) _offset = origin;
+    pages = [
+      for (final (i, s) in slices.indexed)
+        s.place(
+          Offset(
+                panes[i].left + _bound(origin.dx, panes[i].width, sizes[i].width),
+                _bound(origin.dy, size.height, sizes[i].height),
+              ) &
+              sizes[i],
+          pane: panes[i],
+        ),
+    ];
+    final index = pages.indexWhere((page) => page.index == progress);
+    focus = pages[index];
+    _paneCenter = panes[index].center;
   }
 
   _Slice _stripSlice(int index, {PageHalf? half, bool fromEnd = false}) {
@@ -430,7 +482,10 @@ class MangaReaderLayout {
     var origin = (_offset ?? _content.topLeft) + change;
     if (scale != null && focalPoint != null) {
       final value = scale.clamp(1.0, 8.0);
-      origin = focalPoint + (origin - focalPoint) * (value / zoom);
+      // 分屏后两侧各自以本侧左上角为坐标原点。
+      final start = _rightPaneStart;
+      final point = start != null && focalPoint.dx >= start ? focalPoint.translate(-start, 0) : focalPoint;
+      origin = point + (origin - point) * (value / zoom);
       zoom = value;
     }
     if (continuous && scale == null) {

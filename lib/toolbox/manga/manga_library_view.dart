@@ -57,6 +57,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
   int? _category;
   bool _favorite = true;
   int _revision = 0;
+  int _restoreRevision = 0;
   bool _failed = false;
   bool _busy = false;
   Map<int, Set<int>>? _selection;
@@ -101,11 +102,14 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     final revision = ++_revision;
     final workspace = widget.service.workspace;
     try {
-      final preferences = _preferences ?? await workspace.preferences();
+      // 侧车和远端合并可带回书架偏好。普通刷新仍复用原筛选对象，保留当前滚动位置。
+      final restore = widget.service.restoreRevision;
+      final preferences = restore == _restoreRevision && _preferences != null ? _preferences! : await workspace.preferences();
       final categories = await workspace.categories();
       if (!mounted || revision != _revision) return;
       setState(() {
-        _preferences ??= preferences;
+        _restoreRevision = restore;
+        _preferences = preferences;
         _categories = categories;
         if (!categories.any((c) => c.id == _category)) _category = null;
       });

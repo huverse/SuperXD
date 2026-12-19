@@ -1,0 +1,464 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'package:superxd/domain/manga_maintenance_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_tracker_models.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+import 'package:superxd/local/manga_remote_vault.dart';
+
+class _Network implements NetworkPolicy {
+  NetworkMode mode = NetworkMode.online;
+  @override
+  bool allows(NetworkService service) => networkModeAllows(mode, service);
+}
+
+http.Response _json(Object value) => http.Response.bytes(utf8.encode(jsonEncode(value)), 200);
+const _ani = MangaTrackerProvider.aniList;
+const _mal = MangaTrackerProvider.myAnimeList;
+const _shiki = MangaTrackerProvider.shikimori;
+const _updates = MangaTrackerProvider.mangaUpdates;
+const _token = 'synthetic-personal';
+const _reader = {'id': 33, 'name': '样例'};
+
+void main() {
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+  });
+
+  late MangaWorkspacePort workspace;
+  late Directory base;
+  late _Network policy;
+  late List<http.Request> requests;
+  late http.Response Function(http.Request) handle;
+
+  setUp(() async {
+    base = await Directory.systemTemp.createTemp('manga-m6-track-');
+    addTearDown(() async {
+      if (await base.exists()) await base.delete(recursive: true);
+    });
+    policy = _Network();
+    requests = [];
+    handle = (_) => http.Response('', 500);
+    workspace = await openMangaGatewayWorkspace(
+      base,
+      network: policy,
+      vault: MemoryMangaRemoteVault(),
+      client: MockClient((request) async {
+        requests.add(request);
+        return handle(request);
+      }),
+    );
+    addTearDown(workspace.close);
+  });
+
+  http.Response direct(http.Request req, {int? progress}) {
+    switch (req.url.path) {
+      case '/v1/oauth2/token':
+      case '/api/v2/oauth/token':
+      case '/oauth/token':
+        return _json({'access_token': _token, 'expires_in': 3600});
+      case '/v2/users/@me':
+      case '/api/users/whoami':
+        return _json(_reader);
+      case '/v1/account/profile':
+        return _json({'user_id': 33, 'username': '样例'});
+      case '/v2/manga':
+        return _json({
+          'data': [
+            {
+              'node': {'id': 7, 'title': '书目'},
+            },
+          ],
+        });
+      case '/api/mangas':
+        return _json([
+          {'id': 7, 'name': '书目'},
+        ]);
+      case '/v1/series/search':
+        return _json({
+          'results': [
+            {
+              'record': {'series_id': 7, 'title': '书目'},
+            },
+          ],
+        });
+      case '/v2/manga/7':
+        return _json({
+          'id': 7,
+          'my_list_status': progress == null
+              ? null
+              : {'status': 'reading', 'num_chapters_read': progress, 'start_date': '2026-01-02'},
+        });
+      case '/api/v2/user_rates':
+        if (req.method != 'GET') return _json({'id': 8});
+        return _json([
+          if (progress != null)
+            {
+              'id': 8,
+              'user_id': 33,
+              'target_id': 7,
+              'target_type': 'Manga',
+              'status': 'watching',
+              'chapters': progress,
+            },
+        ]);
+      case '/v1/lists/series/7':
+        if (progress == null) return http.Response('', 404);
+        return _json({
+          'series': {'id': 7},
+          'status': {'chapter': progress},
+          'list_id': 0,
+        });
+      case '/v1/lists/series':
+      case '/v1/lists/series/update':
+      case '/v2/manga/7/my_list_status':
+      case '/api/v2/user_rates/8':
+        return http.Response('', 204);
+    }
+    if (req.url.host == 'graphql.anilist.co') {
+      final body = jsonDecode(req.body) as Map<String, Object?>;
+      final query = body['query'] as String;
+      if (query.contains('Viewer')) {
+        return _json({
+          'data': {'Viewer': _reader},
+        });
+      }
+      if (query.contains('Page')) {
+        return _json({
+          'data': {
+            'Page': {
+              'media': [
+                {
+                  'id': 7,
+                  'title': {'romaji': '书目'},
+                },
+              ],
+            },
+          },
+        });
+      }
+      if (query.contains('SaveMediaListEntry')) {
+        return _json({
+          'data': {
+            'SaveMediaListEntry': {'id': 8},
+          },
+        });
+      }
+      if (query.contains('MediaList')) {
+        return _json({
+          'data': {
+            'MediaList': progress == null
+                ? null
+                : {
+                    'id': 8,
+                    'userId': 33,
+                    'mediaId': 7,
+                    'progress': progress,
+                    'status': 'CURRENT',
+                    'startedAt': {'year': 2026, 'month': 1, 'day': 2},
+                  },
+          },
+        });
+      }
+    }
+    return http.Response('', 500);
+  }
+
+  for (final (provider, host, auth) in [
+    (_ani, 'graphql.anilist.co', 'https://anilist.co/api/v2/oauth/authorize'),
+    (_mal, 'api.myanimelist.net', 'https://myanimelist.net/v1/oauth2/authorize'),
+    (_shiki, 'shikimori.one', 'https://shikimori.one/oauth/authorize'),
+    (_updates, 'api.mangaupdates.com', ''),
+  ]) {
+    test('${provider.displayName} 授权挑战单用、验证后持久化、无密钥交换', () async {
+      handle = direct;
+      Future<MangaTrackerOAuthChallenge> begin() => workspace.beginTrackerOAuth(provider, clientId: 'client-id');
+      if (provider == _updates) {
+        await expectLater(begin(), throwsA(isA<MangaRemoteException>()));
+        expect(requests, isEmpty);
+        return;
+      }
+      final challenge = await begin();
+      expect(challenge.authorizationUrl.toString().split('?').first, auth);
+      final query = challenge.authorizationUrl.queryParameters;
+      final plain = provider == _mal;
+      expect(query['code_challenge_method'], plain ? 'plain' : 'S256');
+      final uri = challenge.redirectUri.replace(queryParameters: {'state': challenge.state, 'code': 'sample-code'});
+      expect((await workspace.completeTrackerOAuth(provider, uri)).accountId, '33');
+      final fields = requests.first.bodyFields;
+      final verifier = fields['code_verifier']!;
+      expect(verifier.length, inInclusiveRange(43, 128));
+      expect(fields.containsKey('client_secret'), isFalse);
+      expect(
+        query['code_challenge'],
+        plain ? verifier : base64UrlEncode(sha256.convert(ascii.encode(verifier)).bytes).replaceAll('=', ''),
+      );
+      expect((await workspace.trackerAccounts()).single.provider, provider);
+      await expectLater(workspace.completeTrackerOAuth(provider, uri), throwsA(isA<MangaRemoteException>()));
+      expect(requests, hasLength(2));
+    });
+
+    test('${provider.displayName} 个人令牌、搜索、绑定、读写、自动不回退、失败待核对', () async {
+      await expectLater(workspace.connectTrackerToken(provider, _token), throwsA(isA<MangaRemoteException>()));
+      expect(await workspace.trackerAccounts(), isEmpty);
+      handle = (_) => _json({
+        'content': [
+          {'id': '6', 'name': '第6话', 'number': 6},
+        ],
+        'last': true,
+      });
+      await workspace.saveRemoteServer(
+        MangaRemoteServerConfig(
+          instanceId: 'books',
+          kind: MangaRemoteKind.komga,
+          displayName: '书库',
+          origin: Uri.https('books.example.org'),
+        ),
+      );
+      final id = await workspace.syncRemoteManga('books', const MangaRemoteMangaItem(id: '1', title: '书目'));
+      requests.clear();
+      handle = direct;
+      expect((await workspace.connectTrackerToken(provider, _token)).accountId, '33');
+      final item = (await workspace.searchTracker(provider, '书目')).single;
+      expect(item.title, '书目');
+      expect(item.mediaId, 7);
+      await workspace.bindTracker(id, item);
+      Future<MangaTrackerSyncOutcome> push() => workspace.syncTrackerEntry(
+        id,
+        provider,
+        push: true,
+        draft: const MangaTrackerUpdateDraft(lastChapterRead: 3.5),
+      );
+      expect((await push()).outcome, MangaWriteOutcome.applied);
+      final create = requests.last;
+      expect(requests.every((r) => r.url.host == host && r.url.scheme == 'https' && !r.followRedirects), isTrue);
+      expect(requests.every((r) => r.headers['authorization'] == 'Bearer $_token'), isTrue);
+      handle = (req) => direct(req, progress: 2);
+      final pulled = await workspace.syncTrackerEntry(id, provider);
+      expect(pulled.entry!.lastChapterRead, 2);
+      expect(pulled.entry!.startedAt != null, provider.supportsDates);
+      expect((await push()).outcome, MangaWriteOutcome.applied);
+      final update = requests.last;
+      switch (provider) {
+        case _ani:
+          expect(jsonDecode(update.body)['variables'], containsPair('id', 8));
+          expect(jsonDecode(create.body)['variables'], containsPair('progress', 3));
+        case _mal:
+          expect(create.method, 'PUT');
+          expect(update.bodyFields['num_chapters_read'], '3');
+        case _shiki:
+          expect(create.method, 'POST');
+          expect(update.method, 'PATCH');
+          expect(update.url.path, '/api/v2/user_rates/8');
+          expect(jsonDecode(create.body)['user_rate']['target_id'], 7);
+        case _updates:
+          expect(create.url.path, '/v1/lists/series');
+          expect(update.url.path, '/v1/lists/series/update');
+          expect(jsonDecode(update.body)[0]['status']['chapter'], 3.5);
+        default:
+          fail('测试服务无效');
+      }
+      if (provider == _updates) {
+        requests.clear();
+        handle = (req) => req.url.path == '/v1/lists/0'
+            ? _json({
+                'list_id': 0,
+                'options': {'public': true},
+              })
+            : direct(req, progress: 2);
+        final blocked = await workspace.syncTrackerEntry(
+          id,
+          provider,
+          push: true,
+          draft: const MangaTrackerUpdateDraft(private: true, lastChapterRead: 4),
+        );
+        expect(blocked.outcome, MangaWriteOutcome.rejected);
+        expect(requests.map((r) => r.method), ['GET', 'GET']);
+      }
+      if (provider == _ani) {
+        for (final malformed in [
+          {
+            'data': {'MediaList': null},
+            'errors': [
+              {'message': 'partial'},
+            ],
+          },
+          {
+            'data': {
+              'MediaList': {'id': 8, 'userId': 42, 'mediaId': 7, 'status': 'CURRENT', 'progress': 8},
+            },
+          },
+        ]) {
+          requests.clear();
+          handle = (_) => _json(malformed);
+          await expectLater(push(), throwsA(isA<MangaRemoteException>()));
+          expect(requests, hasLength(1));
+        }
+      }
+      await workspace.saveMaintenancePreferences(const MangaMaintenancePreferences(autoTrack: true, wifiOnly: false));
+      final chapter = (await workspace.chapters(id)).single.id;
+      handle = (_) => _json([
+        {'number': 1},
+      ]);
+      final session = await workspace.openChapter(chapter);
+      addTearDown(() async => session.onClose?.call());
+      await workspace.commitReadingProgress(
+        MangaReaderProgressCommit(
+          chapterId: chapter,
+          anchor: MangaChapterAnchor(pageIndex: 0, revision: session.revision, sequence: 1),
+          readAt: DateTime.utc(2026, 1, 7).millisecondsSinceEpoch,
+          readDuration: 1000,
+          completed: true,
+        ),
+      );
+      requests.clear();
+      policy.mode = NetworkMode.local;
+      await workspace.flushTrackerIntents();
+      expect(requests, isEmpty);
+      policy.mode = NetworkMode.online;
+      handle = (req) => direct(req, progress: 9);
+      expect(await workspace.flushTrackerIntents(), 1);
+      expect((await workspace.trackerEntries(id)).single.lastChapterRead, 9);
+      expect(requests, hasLength(1));
+      requests.clear();
+      handle = (req) => requests.length == 1 ? direct(req, progress: 9) : http.Response('', 503);
+      expect((await push()).outcome, MangaWriteOutcome.unknown);
+      expect((await workspace.trackerEntries(id)).single.syncState, MangaTrackerSyncState.unknown);
+      requests.clear();
+      await workspace.unlinkTracker(id, provider);
+      expect(requests, isEmpty);
+    });
+  }
+
+  for (final (kind, provider, path) in [
+    (MangaRemoteKind.komga, MangaTrackerProvider.komga, '/api/v1/books/9/read-progress'),
+    (MangaRemoteKind.kavita, MangaTrackerProvider.kavita, '/api/Reader/progress'),
+    (MangaRemoteKind.suwayomi, MangaTrackerProvider.suwayomi, '/api/graphql'),
+  ]) {
+    test('${kind.label} 回写复用实例凭据、门禁、失败保留本机进度', () async {
+      var offline = true;
+      final kavita = kind == MangaRemoteKind.kavita;
+      await workspace.saveRemoteServer(
+        MangaRemoteServerConfig(
+          instanceId: 'books',
+          kind: kind,
+          displayName: '书库',
+          origin: Uri.https('books.example.org'),
+          authKind: kavita ? MangaRemoteAuthKind.apiKey : MangaRemoteAuthKind.bearer,
+          secret: _token,
+        ),
+      );
+      handle = (req) {
+        switch (req.url.path) {
+          case '/api/Plugin/authenticate':
+            return _json({'token': 'synthetic-jwt'});
+          case '/api/v1/series/1/books':
+            return _json({
+              'content': [
+                {'id': '9', 'name': '第2话', 'number': 2},
+              ],
+              'last': true,
+            });
+          case '/api/Series/volumes':
+            return _json([
+              {
+                'chapters': [
+                  {'id': 9, 'title': '第2话', 'number': 2},
+                ],
+              },
+            ]);
+          case '/api/graphql':
+            if (req.body.contains('query Chapters')) {
+              return _json({
+                'data': {
+                  'chapters': {
+                    'nodes': [
+                      {'id': 9, 'name': '第2话', 'chapterNumber': 2},
+                    ],
+                  },
+                },
+              });
+            }
+            if (!offline) {
+              return _json({
+                'data': {
+                  'updateChapter': {
+                    'chapter': {'id': 9},
+                  },
+                },
+              });
+            }
+        }
+        return http.Response('', offline ? 503 : 204);
+      };
+      final id = await workspace.syncRemoteManga('books', const MangaRemoteMangaItem(id: '1', title: '书目'));
+      final chapter = (await workspace.chapters(id)).single;
+      await workspace.setChapter(chapter.id, read: true);
+      requests.clear();
+      policy.mode = NetworkMode.local;
+      await expectLater(
+        workspace.syncEnhancedRemoteProgress(id, automatic: true),
+        throwsA(isA<MangaRemoteException>()),
+      );
+      expect(requests, isEmpty);
+      await expectLater(workspace.syncEnhancedRemoteProgress(id), throwsA(isA<MangaRemoteException>()));
+      expect((await workspace.chapters(id)).single.data.read, isTrue);
+      expect(await workspace.trackerEntries(id), isEmpty);
+      final before = handle;
+      requests.clear();
+      handle = (_) => http.Response('', 307, headers: {'location': '/other'});
+      await expectLater(workspace.syncEnhancedRemoteProgress(id), throwsA(isA<MangaRemoteException>()));
+      expect(requests, hasLength(1));
+      expect(await workspace.trackerEntries(id), isEmpty);
+      handle = before;
+      offline = false;
+      await workspace.syncEnhancedRemoteProgress(id);
+      final write = requests.last;
+      expect(write.url.path, path);
+      expect(write.headers['authorization'], kavita ? 'Bearer synthetic-jwt' : 'Bearer $_token');
+      expect(write.method, kind == MangaRemoteKind.komga ? 'PATCH' : 'POST');
+      final body = jsonDecode(write.body) as Map<String, Object?>;
+      switch (kind) {
+        case MangaRemoteKind.komga:
+          expect(body, {'page': 1, 'completed': true});
+        case MangaRemoteKind.kavita:
+          expect(body, {'seriesId': 1, 'chapterId': 9, 'pageNum': 0});
+        case MangaRemoteKind.suwayomi:
+          expect(body['query'], contains('mutation UpdateChapter'));
+          expect(body['variables'], {'id': 9, 'page': 0, 'read': true});
+        default:
+          fail('测试图源无效');
+      }
+      final saved = (await workspace.trackerEntries(id)).single;
+      expect(saved.provider, provider);
+      expect(saved.lastChapterRead, 2);
+      expect(saved.status, 3);
+    });
+  }
+
+  test('仅保留迁移记录的服务不会发送授权或口令', () async {
+    final preserved = MangaTrackerProvider.values.where((p) => p.preservedOnly);
+    expect(preserved.map((p) => p.syncId), [3, 10, 12]);
+    for (final provider in preserved) {
+      expect(provider.unavailableReason, isNotEmpty);
+      await expectLater(workspace.connectTrackerToken(provider, _token), throwsA(isA<MangaRemoteException>()));
+      await expectLater(
+        workspace.beginTrackerOAuth(provider, clientId: 'client-id'),
+        throwsA(isA<MangaRemoteException>()),
+      );
+    }
+    expect(requests, isEmpty);
+  });
+}

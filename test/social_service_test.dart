@@ -167,6 +167,26 @@ void main() {
     }), isFalse);
   });
 
+  test('公开漫画书单经好友私信和指定好友系统卡片收取，明文预览一致，拒绝重复导入', () async {
+    final relay = FakeRelay();
+    final (receiver, sender) = await friendsPair(relay);
+    final card = MangaReadingListShare(
+      listTitle: '本周连载',
+      createdAt: DateTime.utc(2026),
+      items: const [MangaReadingListItem(title: '星海')],
+    );
+    expect((await sender.send(receiver.deviceId!, card)).state, MessageState.sent);
+    await receiver.refresh();
+    expect(receiver.friends.single.lastPreview, '[书单] 本周连载');
+    final encoded = await sender.exportSystemCard(receiver.deviceId!, card);
+    expect(relay.mailbox, isEmpty);
+    expect(await receiver.receiveSystemCard(encoded, (_, summary) async => summary == '[书单] 本周连载'), isTrue);
+    expect(await receiver.receiveSystemCard(encoded, (_, _) async => true), isFalse);
+    final messages = await receiver.conversation(sender.deviceId!);
+    final lists = messages.map((message) => message.card).whereType<MangaReadingListShare>();
+    expect(lists.map((list) => list.items.single.title), ['星海', '星海']);
+  });
+
   test('发送课表：发送方原地显示已发送，接收方收到、未读加一、预览更新，读后清零', () async {
     final relay = FakeRelay();
     final (alice, bob) = await friendsPair(relay);

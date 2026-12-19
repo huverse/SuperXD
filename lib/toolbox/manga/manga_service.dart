@@ -40,7 +40,11 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   Future<void>? _clearing;
   Completer<void>? _publishing;
 
-  void refresh() {
+  int _restoreRevision = 0;
+  int get restoreRevision => _restoreRevision;
+
+  void refresh({bool restored = false}) {
+    if (restored) _restoreRevision++;
     if (_shutdown == null) notifyListeners();
   }
 
@@ -63,32 +67,48 @@ class MangaService extends ChangeNotifier implements ToolboxService {
       workspace.watchDownloads();
 
   /// 系统选择的备份和私有备份共用同一套预检副本生命周期。
-  Future<MangaRestoreSummary?> restoreBackup(MangaBackupPlan backup, Future<bool> Function() confirm) async {
+  Future<MangaRestoreSummary?> restoreBackup(
+    MangaBackupPlan backup,
+    Future<bool> Function() confirm,
+  ) async {
     try {
       if (!await confirm()) return null;
       final result = await workspace.restoreBackup(backup);
-      refresh();
+      refresh(restored: true);
       return result;
     } finally {
       try {
         await workspace.discardBackup(backup);
       } catch (error, stack) {
-        campusLog('[Manga] action=discardBackup errorType=${error.runtimeType}\n$stack');
+        campusLog(
+          '[Manga] action=discardBackup errorType=${error.runtimeType}\n$stack',
+        );
       }
     }
   }
 
   Future<Uri?> exportBackup(MangaExportOptions options) =>
-      _publish(() => workspace.exportBackup(options), backup: true);
+      _publish(() => workspace.exportBackup(options), extension: '.tachibk');
 
-  Future<Uri?> exportReaderPage(int chapterId, int pageIndex) => _publish(
-    () => workspace.stageReaderPageForExport(chapterId, pageIndex),
-    backup: false,
+  Future<Uri?> exportSidecar(
+    File standardBackupFile, {
+    String? passphrase,
+    bool useSyncKey = false,
+  }) => _publish(
+    () => workspace.exportSidecar(
+      standardBackupFile,
+      passphrase: passphrase,
+      useSyncKey: useSyncKey,
+    ),
+    extension: '.sxdsidecar',
   );
+
+  Future<Uri?> exportReaderPage(int chapterId, int pageIndex) =>
+      _publish(() => workspace.stageReaderPageForExport(chapterId, pageIndex));
 
   Future<Uri?> _publish(
     Future<File> Function() stage, {
-    required bool backup,
+    String? extension,
   }) async {
     if (_shutdown != null) throw const ToolboxException('漫画服务已关闭');
     if (_publishing != null) throw const ToolboxException('已有文件正在导出');
@@ -97,22 +117,22 @@ class MangaService extends ChangeNotifier implements ToolboxService {
       final file = await stage();
       try {
         // 页图后缀由工作区探测原始内容后生成，不沿用归档里的文件名。
-        final extension = backup ? '.tachibk' : path.extension(file.path);
-        final mime = backup
-            ? 'application/x-tachibk'
-            : switch (extension) {
-                '.jpg' => 'image/jpeg',
-                '.png' => 'image/png',
-                '.webp' => 'image/webp',
-                _ => throw const ToolboxException('不支持导出此图片格式'),
-              };
+        final suffixType = extension ?? path.extension(file.path);
+        final mime = switch (suffixType) {
+          '.tachibk' => 'application/x-tachibk',
+          '.sxdsidecar' => 'application/x-sxdsidecar',
+          '.jpg' => 'image/jpeg',
+          '.png' => 'image/png',
+          '.webp' => 'image/webp',
+          _ => throw const ToolboxException('不支持导出此图片格式'),
+        };
         // 原生按文件名判重。即使用户回调了系统时间，也不能把旧文件当成本次导出。
         final utc = DateTime.now().toUtc().toIso8601String();
         final stamp = utc.split('.').first.replaceAll(':', '');
         final suffix = const Uuid().v4().substring(0, 8);
         return await _publisher.publishExternal(
           source: file.path,
-          filename: 'SuperXD-${stamp}Z-$suffix$extension',
+          filename: 'SuperXD-${stamp}Z-$suffix$suffixType',
           mimeType: mime,
         );
       } finally {

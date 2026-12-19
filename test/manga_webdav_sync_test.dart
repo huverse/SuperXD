@@ -1,0 +1,283 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_sync_models.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+import 'package:superxd/local/manga_auto_backup.dart';
+import 'package:superxd/local/manga_remote_vault.dart';
+import 'package:superxd/local/manga_sync_vault.dart';
+
+class _Policy implements NetworkPolicy {
+  NetworkMode mode = NetworkMode.online;
+  @override
+  bool allows(NetworkService service) => networkModeAllows(mode, service);
+}
+
+const _url = 'https://dav.example.org/dav/account';
+const _config = MangaWebDavConfig(serverUrl: _url, username: 'reader', password: 'synthetic-only');
+
+class _Server {
+  Uint8List? snapshot;
+  Uint8List? manifest;
+  final requests = <http.Request>[];
+  String? tag;
+  bool stale = false;
+  bool redirect = false;
+  bool failManifest = false;
+  bool noTagOnPut = false;
+  bool changedOnRead = false;
+  int versions = 0;
+  List<http.Request> get puts => requests.where((r) => r.method == 'PUT' && r.url.path.endsWith('.sxdenc')).toList();
+
+  Future<http.Response> respond(http.Request r) async {
+    requests.add(r);
+    if (redirect) return http.Response('', 302, headers: {'location': 'https://other.example.org/'});
+    if (r.method == 'MKCOL') return http.Response('', versions == 0 ? 201 : 405);
+    if (r.url.path.endsWith('/')) return http.Response('', 200);
+    final info = r.url.path.endsWith('superxd-manga-manifest.json');
+    if (info && failManifest) return http.Response('', 500);
+    if (r.method == 'PUT') {
+      if (info) {
+        manifest = r.bodyBytes;
+        return http.Response('', 204);
+      }
+      if (stale || (snapshot == null ? r.headers['If-None-Match'] != '*' : r.headers['If-Match'] != tag)) {
+        return http.Response('', 412);
+      }
+      snapshot = r.bodyBytes;
+      tag = '"v${++versions}"';
+      return http.Response('', 201, headers: {if (!noTagOnPut) 'etag': tag!});
+    }
+    if (changedOnRead && !info && r.method == 'GET') {
+      snapshot![90] ^= 1;
+      tag = '"concurrent"';
+    }
+    final bytes = info ? manifest : snapshot;
+    if (bytes == null) return http.Response('', 404);
+    return http.Response.bytes(r.method == 'GET' ? bytes : const [], 200, headers: {'etag': tag!});
+  }
+}
+
+void main() {
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+  });
+  late Directory base;
+  late MangaWorkspacePort workspace;
+  late _Policy policy;
+  late _Server server;
+  late MemoryMangaSyncCredentialVault credentials;
+  late MemoryMangaSyncKeyVault keys;
+  late MangaSyncKeyBackup key;
+  late List<String> logs;
+
+  setUp(() async {
+    base = await Directory.systemTemp.createTemp('manga-dav-');
+    addTearDown(() async {
+      if (await base.exists()) await base.delete(recursive: true);
+    });
+    final previous = campusLog;
+    final diagnostics = campusDiagnostics;
+    logs = [];
+    campusLog = logs.add;
+    campusDiagnostics = true;
+    addTearDown(() {
+      campusLog = previous;
+      campusDiagnostics = diagnostics;
+    });
+    server = _Server();
+    policy = _Policy();
+    credentials = MemoryMangaSyncCredentialVault();
+    keys = MemoryMangaSyncKeyVault();
+    workspace = await openMangaGatewayWorkspace(
+      base,
+      network: policy,
+      vault: MemoryMangaRemoteVault(),
+      syncVault: credentials,
+      syncKeyVault: keys,
+      client: MockClient(server.respond),
+      wifiConnected: () async => true,
+    );
+    addTearDown(workspace.close);
+    key = await workspace.generateSyncKey();
+    await workspace.saveWebDavConfig(_config);
+    await workspace.createCategory('合成分类');
+  });
+
+  test('强 ETag 保护创建和更新，快照和清单不含凭据或书目', () async {
+    await workspace.testWebDavConnection(_config);
+    final initial = await workspace.syncWebDav(pushOnly: true);
+    expect(initial.status, MangaSyncStatus.uploaded, reason: initial.message);
+    expect(server.puts.single.headers['if-none-match'], '*');
+    expect(server.puts.single.url.path, '/dav/account/superxd-manga/superxd-manga-snapshot.sxdenc');
+    expect(server.requests.every((r) => !r.followRedirects), isTrue);
+    expect(ascii.decode(server.snapshot!.take(5).toList()), 'SXDW1');
+    final previous = server.snapshot!;
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.upToDate);
+    expect((await workspace.syncWebDav(pushOnly: true)).status, MangaSyncStatus.uploaded);
+    expect(server.puts.last.headers['if-match'], '"v1"');
+    expect(server.snapshot, isNot(equals(previous)));
+    expect((await workspace.webDavSummary()).lastEtag, '"v2"');
+    final exposed = [
+      utf8.decode(server.snapshot!, allowMalformed: true),
+      utf8.decode(server.manifest!),
+      logs.join(),
+    ].join();
+    for (final value in [_config.password, key.recoveryCode, '合成分类', '/dav/account', 'Basic ']) {
+      expect(exposed, isNot(contains(value)));
+    }
+    expect(logs.join(), contains('/manga/webdav/snapshot'));
+  });
+
+  test('确认期间远端再变要重新确认，412 不提交本机 ETag', () async {
+    await workspace.syncWebDav();
+    server.tag = '"new"';
+    final mismatch = await workspace.syncWebDav();
+    expect(mismatch.status, MangaSyncStatus.conflict);
+    expect(mismatch.conflict!.localEtag, '"v1"');
+    expect(server.puts, hasLength(1));
+    server.tag = '"newer"';
+    Future<MangaSyncOutcome> force() => workspace.syncWebDav(resolution: MangaSyncResolution.keepLocalForcePush);
+    expect((await force()).status, MangaSyncStatus.conflict);
+    expect(server.puts, hasLength(1));
+    expect((await force()).status, MangaSyncStatus.uploaded);
+    expect(server.puts.last.headers['if-match'], '"newer"');
+    server.stale = true;
+    expect((await workspace.syncWebDav(pushOnly: true)).status, MangaSyncStatus.conflict);
+    expect((await workspace.webDavSummary()).lastEtag, '"v2"');
+    server.tag = 'W/"weak"';
+    expect((await workspace.syncWebDav(pushOnly: true)).status, MangaSyncStatus.failed);
+    expect(server.puts, hasLength(3));
+  });
+
+  test('错误密钥、快照篡改和目录重放均不得改库，正确密钥在影子库合并', () async {
+    await workspace.syncWebDav();
+    final category = (await workspace.categories()).singleWhere((c) => c.name == '合成分类');
+    await workspace.deleteCategory(category.id);
+    await workspace.generateSyncKey();
+    expect((await workspace.syncWebDav(pullOnly: true)).status, MangaSyncStatus.keyMismatch);
+    await workspace.importSyncKey(key.recoveryCode);
+    final ciphertext = server.snapshot!;
+    ciphertext[ciphertext.length - 17] ^= 1;
+    expect((await workspace.syncWebDav(pullOnly: true)).status, MangaSyncStatus.failed);
+    ciphertext[ciphertext.length - 17] ^= 1;
+    await workspace.saveWebDavConfig(const MangaWebDavConfig(serverUrl: _url, remotePath: '/other/'));
+    expect((await workspace.syncWebDav(pullOnly: true)).status, MangaSyncStatus.failed);
+    expect((await workspace.categories()).map((c) => c.name), isNot(contains('合成分类')));
+    await workspace.saveWebDavConfig(_config);
+    final conflict = (await workspace.syncWebDav()).conflict!;
+    expect(conflict.remoteKeyFingerprint, key.fingerprint);
+    final merge = await workspace.syncWebDav(resolution: MangaSyncResolution.applyRemoteMerge);
+    expect(merge.status, MangaSyncStatus.downloaded, reason: merge.message);
+    expect(merge.restoreSummary, isNotNull);
+    expect((await workspace.categories()).map((c) => c.name), contains('合成分类'));
+    expect((await workspace.webDavSummary()).lastEtag, server.tag);
+  });
+
+  test('仅本机阻断测试和同步，私网需要显式同意，跨来源不跟随也不复用密码', () async {
+    policy.mode = NetworkMode.local;
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.blockedLocalMode);
+    await expectLater(workspace.testWebDavConnection(_config), throwsA(isA<MangaRemoteException>()));
+    expect(server.requests, isEmpty);
+    policy.mode = NetworkMode.online;
+    for (final url in [
+      'http://127.0.0.1',
+      'http://dav.example.org',
+      'https://u:p@dav.example.org',
+      'https://127.0.0.1',
+      'https://[::1]',
+      'https://192.168.1.1',
+      'https://private.local',
+    ]) {
+      await expectLater(
+        workspace.testWebDavConnection(MangaWebDavConfig(serverUrl: url)),
+        throwsA(isA<MangaRemoteException>()),
+      );
+    }
+    await expectLater(
+      workspace.saveWebDavConfig(const MangaWebDavConfig(serverUrl: 'https://other.example.org', username: 'reader')),
+      throwsA(isA<MangaRemoteException>()),
+    );
+    expect(server.requests, isEmpty);
+    await workspace.testWebDavConnection(
+      const MangaWebDavConfig(serverUrl: 'https://192.168.1.1', allowPrivateNetwork: true),
+    );
+    server.redirect = true;
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.failed);
+    expect(server.requests, hasLength(2));
+    expect(server.requests.last.followRedirects, isFalse);
+  });
+
+  test('自动同步独立调度，遇到冲突只记状态，更换密钥撤销自动授权', () async {
+    await workspace.runMaintenanceNow();
+    expect(server.requests, isEmpty);
+    await workspace.saveWebDavConfig(
+      const MangaWebDavConfig(serverUrl: _url, username: 'reader', autoSyncEnabled: true),
+    );
+    expect((await credentials.read())!.password, _config.password);
+    expect((await MangaAutoBackupStore(base).readSchedule()).syncDue(DateTime.now()), isTrue);
+    policy.mode = NetworkMode.local;
+    await workspace.runMaintenanceNow();
+    expect(server.requests, isEmpty);
+    policy.mode = NetworkMode.online;
+    await workspace.runMaintenanceNow();
+    expect(server.puts, hasLength(1));
+    server.tag = '"changed"';
+    await workspace.runMaintenanceNow();
+    expect((await workspace.webDavSummary()).lastStatus, MangaSyncStatus.conflict);
+    expect(server.puts, hasLength(1));
+    await workspace.generateSyncKey();
+    expect((await workspace.webDavSummary()).autoSyncEnabled, isFalse);
+    expect((await MangaAutoBackupStore(base).readSchedule()).enabled, isFalse);
+  });
+
+  test('后台冲突不能替换用户正在确认的版本', () async {
+    await workspace.saveWebDavConfig(
+      const MangaWebDavConfig(serverUrl: _url, username: 'reader', autoSyncEnabled: true),
+    );
+    await workspace.syncWebDav();
+    server.tag = '"shown"';
+    expect((await workspace.syncWebDav()).conflict!.remoteEtag, server.tag);
+    server.tag = '"after"';
+    await workspace.runMaintenanceNow();
+    final result = await workspace.syncWebDav(resolution: MangaSyncResolution.keepLocalForcePush);
+    expect(result.conflict?.remoteEtag, server.tag);
+    expect(server.puts, hasLength(1));
+  });
+
+  test('成功响应缺少强 ETag 时只认回读一致的快照，不能盲目接受另一次写入', () async {
+    server.noTagOnPut = true;
+    final result = await workspace.syncWebDav();
+    expect(result.status, MangaSyncStatus.uploaded);
+    expect((await workspace.webDavSummary()).lastEtag, server.tag);
+    expect(server.puts, hasLength(1));
+    expect(server.requests.any((r) => r.method == 'GET' && r.url.path.endsWith('.sxdenc')), isTrue);
+    server.changedOnRead = true;
+    final conflict = await workspace.syncWebDav(pushOnly: true);
+    expect(conflict.status, MangaSyncStatus.conflict);
+    expect((await workspace.webDavSummary()).lastEtag, result.etag);
+    expect(server.puts, hasLength(2));
+  });
+
+  test('清单上传失败不重发快照，清除数据同时清除两份安全存储', () async {
+    server.failManifest = true;
+    final result = await workspace.syncWebDav();
+    expect(result.status, MangaSyncStatus.uploaded);
+    expect(result.message, isNotEmpty);
+    expect(server.puts, hasLength(1));
+    await workspace.clearData();
+    expect(await credentials.read(), isNull);
+    expect(await keys.read(), isNull);
+  });
+}

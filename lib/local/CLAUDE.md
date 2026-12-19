@@ -12,8 +12,11 @@
 - manga_workspace.dart 用 openLocalMangaWorkspace 组合本地源、阅读页、数据库与备份服务，通过注入的端口接入远端和离线章节。工作区位于应用支持目录的 toolbox/manga，鸿蒙物理库位于系统数据库目录的同名子目录。两处都随工具清除，不进系统备份或换机迁移。
 - manga_plugin_package.dart 用 parseMangaPluginPackage 校验扩展 ZIP 的条目、压缩方式、大小、CRC 与 UTF-8，只接受清单、脚本和许可，原包摘要供签名目录复核。
 - manga_plugin_store.dart 管 plugins 下的扩展和目录原文，临时写入后改名。扩展与目录上限见 mangaPluginInstallLimit、mangaRepositoryLimit。每扩展只留当前版、上版和待审版，各仓库仅留最近目录。
-- manga_tracker_vault.dart 只在 superxd_manga_tracker 按服务保存一份核验过的令牌和账号元数据，损坏时报错并保留原件。清除漫画工具时连同另外两类凭据清理。
+- manga_tracker_vault.dart 只在 superxd_manga_tracker 按服务保存一份核验过的令牌和账号元数据，损坏时报错并保留原件。清除漫画工具时连同其它凭据清理。
 - manga_auto_backup.dart 独立读写 maintenance_schedule.json。autobackup 私有备份复读校验后改名，原子提交 index.json 后才清理旧清单中超出 backupKeepCount 的项。
+- manga_m6_database.dart 维护单行 manga_sync_state，提取并按稳定标识合并侧车，逐日取阅读统计最大值，查询最近的桌面阅读进度。恢复只接纳白名单偏好。
+- manga_sidecar_codec.dart 用 SXDS1 绑定标准包摘要，口令或同步密钥独立派生，认证后限量解压。manga_sidecar_test.dart 守护往返、篡改、限额与合并。
+- manga_sync_vault.dart 在 superxd_manga_sync 和 superxd_manga_keys 各存一条配置和主密钥，损坏时报错，恢复码带校验。移除 WebDAV 配置保留密钥，清除工具时一起清除。
 - manga_m5_database.dart 管 manga_maintenance_pref 单行偏好与更新游标，manga_track_intent 按书和服务合并待同步进度，回读失败时移至队尾，解绑或更换作品时清除。以上数据和授权均不随标准包交换。
 - manga_reading_daily 按校园日界保留最近 366 个阅读日，随清空历史清除。旧历史按章将时长与页码计入末次阅读日。日增量和完成时的追踪意向与进度同事务，隐身不写入。
 - manga_source_vault.dart 用 superxd_manga_source 按实例保存一份敏感偏好，读取失败保留原件。撤销安装清理对应实例，工具清除时连同扩展目录与远端凭据一起清理。

@@ -218,14 +218,14 @@ test('旧版计划即使缓存命中也要换成独立通知编号，随后对�
   assert.ok(published.every(id => id > 0 && id !== 620000));
 });
 
-function cards() {
+function cards(sdkApiVersion = 26) {
   const f = prefs();
   const ctx = {getApplicationContext: () => ctx};
   const CourseWidgetStore = load('widget/CourseWidgetStore','CourseWidgetStore',f);
   const sent = [];
   const formProvider = {async updateForm(id, binding) { sent.push({id, binding}); }};
   const Widget = load('plugins/SuperXdWidgetPlugin', 'SuperXdWidgetPlugin', {
-    CourseWidgetStore, formProvider, deviceInfo: {sdkApiVersion: 26}, formBindingData:{createFormBindingData: data => data},
+    CourseWidgetStore, formProvider, deviceInfo: {sdkApiVersion}, formBindingData:{createFormBindingData: data => data},
   });
   const plugin = new Widget();
   plugin.appContext = ctx;
@@ -397,12 +397,12 @@ test('实例独立切换明日全部课，刷新保持，跨校园午夜失效�
   form.onRemoveForm('1');
   form.onRemoveForm('3');
   assert.equal(f.values.has('form_day_1'), false);
-  assert.equal(store.getFormIds(ctx,true).length, 0);
+  assert.equal(store.getFormIds(ctx, 'toolbox_card').length, 0);
 });
 
 test('发布只更新课表，主题更新同时刷新工具卡且不附带课程', async () => {
   const f = cards();
-  f.CourseWidgetStore.addFormId(f.ctx, 'tools', true);
+  f.CourseWidgetStore.addFormId(f.ctx, 'tools', 'toolbox_card');
   f.CourseWidgetStore.toggleDay(f.ctx, '123');
   await invoke(f.plugin, 'publish', {snapshot: '{"items":[]}'});
   assert.deepEqual(f.sent.map(entry => entry.id), ['123']);
@@ -415,5 +415,101 @@ test('发布只更新课表，主题更新同时刷新工具卡且不附带课�
   assert.equal(f.sent.at(-1).id, 'tools');
   assert.equal(f.sent.at(-1).binding.accentHex, '#112233');
   assert.equal('primaryName' in f.sent.at(-1).binding, false);
-  assert.equal(f.CourseWidgetStore.buildToolboxBindData(f.ctx, 2).accentHex, '#445566');
+  assert.equal(f.CourseWidgetStore.buildWidgetData(f.ctx, 2).accentHex, '#445566');
+});
+
+test('漫画卡片注册、预览和续读入口独立于课表', async () => {
+  const base = new URL('../../ohos/entry/src/main/', import.meta.url);
+  const forms = JSON.parse(readFileSync(new URL('resources/base/profile/form_config.json', base))).forms;
+  const manga = forms.find(form => form.name === 'manga_card');
+  assert.equal(manga.src, './ets/widget/pages/MangaCard.ets');
+  assert.equal(manga.isDefault, false);
+  assert.equal(manga.updateEnabled, false);
+  assert.deepEqual(manga.supportDimensions, ['2*2', '2*4']);
+  const resources = JSON.parse(readFileSync(new URL('resources/base/element/string.json', base))).string;
+  const value = key => resources.find(item => '$string:' + item.name === key)?.value;
+  assert.equal(value(manga.displayName), '漫画续读');
+  assert.equal(value(manga.description), '免教务登录，在桌面查看最近阅读进度并一键继续');
+  const source = readFileSync(new URL(manga.src, base), 'utf8');
+  assert.match(source, /action: 'router',[\s\S]*abilityName: 'EntryAbility',[\s\S]*shortcutId: 'nav.manga'/);
+  assert.equal(await invoke(cards(17).plugin, 'openMangaFormManager'), false);
+  const fixture = cards(18);
+  let preview;
+  fixture.formProvider.openFormManager = want => { preview = want; };
+  assert.equal(await invoke(fixture.plugin, 'openMangaFormManager'), true);
+  assert.equal(preview.parameters['ohos.extra.param.key.form_name'], 'manga_card');
+  assert.equal(await invoke(fixture.plugin, 'openFormManager'), true);
+  assert.equal(preview.parameters['ohos.extra.param.key.form_name'], 'course_card');
+});
+
+test('漫画卡只收续读快照，教务退出保留阅读，主题同步且清除后不再出现旧内容', async () => {
+  const fixture = cards();
+  const {CourseWidgetStore, formProvider, ctx, plugin, sent, values} = fixture;
+  const Form = load('widget/SuperXdFormAbility', 'SuperXdFormAbility', {
+    CourseWidgetStore, formProvider, FormExtensionAbility: class {},
+    formInfo: {FormParam: {NAME_KEY: 'name', IDENTITY_KEY: 'id', DIMENSION_KEY: 'dim'}},
+    formBindingData: {createFormBindingData: data => data},
+  });
+  const form = new Form();
+  form.context = ctx;
+  const add = (name, id, dim) => form.onAddForm({parameters: {name, id, dim}});
+  add('toolbox_card', 'tools', 2);
+  const empty = add('manga_card', 'reading', 3);
+  assert.equal(empty.emptyHint, '打开 SuperXD 继续阅读');
+  assert.equal(empty.hasReading, false);
+  assert.equal('hasCourse' in empty, false);
+  const snapshot = JSON.stringify({hasReading: true, title: '星海', chapterName: '第一话', pageLabel: '第 3 页'});
+  await invoke(plugin, 'publishManga', {snapshot});
+  assert.deepEqual(sent.map(entry => entry.id), ['reading']);
+  assert.equal(sent[0].binding.title, '星海');
+  assert.equal(sent[0].binding.pageLabel, '第 3 页');
+  assert.equal(sent[0].binding.dimension, 3);
+  const small = add('manga_card', 'small', 2);
+  assert.equal(small.chapterName, '第一话');
+  assert.equal(small.dimension, 2);
+  assert.equal(values.get('manga_form_ids'), 'reading,small');
+  assert.equal(values.get('form_ids'), '123');
+  assert.equal(values.get('toolbox_form_ids'), 'tools');
+  sent.length = 0;
+  await invoke(plugin, 'publish', {snapshot: '{"status":"signedOut"}'});
+  assert.deepEqual(sent.map(entry => entry.id), ['123']);
+  sent.length = 0;
+  await invoke(plugin, 'theme', {theme: JSON.stringify({mode: 'dark', dark: {accent: 0xff112233}})});
+  assert.deepEqual(sent.map(entry => entry.id).sort(), ['123', 'reading', 'small', 'tools']);
+  for (const {id, binding} of sent) {
+    assert.equal(binding.accentHex, '#112233');
+    if (['reading', 'small'].includes(id)) {
+      assert.equal(binding.title, '星海');
+      assert.equal('primaryName' in binding, false);
+    } else {
+      assert.equal('title' in binding, false);
+    }
+  }
+  sent.length = 0;
+  await invoke(plugin, 'publishManga', {snapshot: '{"hasReading":false,"title":"旧记录"}'});
+  assert.equal(values.has('manga_snapshot'), false);
+  form.onUpdateForm('reading');
+  assert.deepEqual(sent.map(entry => entry.id), ['reading', 'small', 'reading']);
+  assert.ok(sent.every(entry => !entry.binding.hasReading && !entry.binding.title && !entry.binding.chapterName));
+  add('course_card', 'small', 4);
+  assert.equal(values.get('manga_form_ids'), 'reading');
+  assert.equal(values.get('form_ids'), '123,small');
+  form.onRemoveForm('reading');
+  assert.equal(values.get('manga_form_ids'), '');
+  assert.equal(values.has('form_dim_reading'), false);
+  assert.equal(values.get('toolbox_form_ids'), 'tools');
+});
+
+test('漫画快照写入失败撤下旧内容，课表快照保持不变', async () => {
+  const fixture = cards();
+  const {CourseWidgetStore, ctx, plugin, values, store, sent} = fixture;
+  CourseWidgetStore.addFormId(ctx, 'reading', 'manga_card');
+  const before = values.get('snapshot_json');
+  const snapshot = JSON.stringify({hasReading: true, title: '星海', chapterName: '第一话', pageLabel: '第 3 页'});
+  await invoke(plugin, 'publishManga', {snapshot});
+  store.putSync = () => { throw new Error('full'); };
+  await assert.rejects(invoke(plugin, 'publishManga', {snapshot}), /WIDGET/);
+  assert.equal(sent.at(-1).binding.hasReading, false);
+  assert.equal(values.has('manga_snapshot'), false);
+  assert.equal(values.get('snapshot_json'), before);
 });

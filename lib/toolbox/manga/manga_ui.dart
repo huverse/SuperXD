@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
@@ -68,6 +69,21 @@ void showMangaError(
   // 不展示异常原文，避免泄露导入路径、备份数据或凭据。
   campusLog('[Manga] action=operation errorType=${error.runtimeType}\n$stack');
   if (context.mounted) showCampusToast(context, message);
+}
+
+/// 在首帧前关闭系统恢复快照，含敏感信息的路由完全离屏后才解除。
+Future<T?> pushMangaPrivate<T>(BuildContext context, DisplayOrientationPort? display, Widget child) async {
+  final owner = Object();
+  try {
+    await display?.setPrivacyCaptureSuppressed(owner, true);
+    if (!context.mounted || ModalRoute.of(context)?.isCurrent != true) return null;
+    final route = CampusPageRoute<T>(builder: (_) => CampusPrivacyGuard(child: child));
+    final result = await Navigator.push(context, route);
+    await route.completed;
+    return result;
+  } finally {
+    await display?.setPrivacyCaptureSuppressed(owner, false);
+  }
 }
 
 class MangaSheet extends StatelessWidget {
@@ -193,6 +209,18 @@ Widget mangaAction(String label, IconData icon, VoidCallback? onPressed, {bool p
       ? FilledButton.icon(onPressed: onPressed, icon: glyph, label: Text(label))
       : OutlinedButton.icon(onPressed: onPressed, icon: glyph, label: Text(label));
 }
+
+String mangaStatusLabel(MangaStatus status) => switch (status) {
+  MangaStatus.unknown => '未知',
+  MangaStatus.ongoing => '连载中',
+  MangaStatus.completed => '已完结',
+  MangaStatus.licensed => '已授权',
+  MangaStatus.publishingFinished => '出版完结',
+  MangaStatus.cancelled => '已取消',
+  MangaStatus.onHiatus => '休刊',
+  MangaStatus.dropped => '停更',
+  MangaStatus.upcoming => '即将连载',
+};
 
 String mangaRatingLabel(ContentRating rating) => switch (rating) {
   ContentRating.everyone => '全年龄',
@@ -370,4 +398,63 @@ Future<Map<String, String>?> showMangaSourceForm(
   );
   await route?.completed;
   return result;
+}
+
+/// 空串专指用本机同步密钥，取消返回 null。等待弹层彻底退出才解除保护。
+Future<String?> showMangaSecretSheet(
+  BuildContext context, {
+  required String title,
+  required String label,
+  DisplayOrientationPort? display,
+  bool allowSyncKey = false,
+}) async {
+  final owner = Object();
+  ModalRoute<Object?>? route;
+  var secret = '';
+  try {
+    await display?.setPrivacyCaptureSuppressed(owner, true);
+    if (!context.mounted || ModalRoute.of(context)?.isCurrent != true) return null;
+    final result = await showCampusSheet<String>(
+      context: context,
+      builder: (sheet) {
+        route = ModalRoute.of(sheet);
+        return CampusPrivacyGuard(
+          child: MangaSheet(
+            title: title,
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(CampusGap.large),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SizedBox(height: campusFieldGap(sheet)),
+                  TextField(
+                    obscureText: true,
+                    enableSuggestions: false,
+                    enableIMEPersonalizedLearning: false,
+                    autocorrect: false,
+                    decoration: InputDecoration(labelText: label),
+                    onChanged: (text) => secret = text,
+                  ),
+                  const SizedBox(height: CampusGap.medium),
+                  mangaAction(allowSyncKey ? '使用口令' : '导入', CampusIcons.key, () {
+                    if (secret.trim().isEmpty) {
+                      showCampusToast(sheet, '请填写$label');
+                    } else {
+                      Navigator.pop(sheet, secret);
+                    }
+                  }, primary: true),
+                  if (allowSyncKey) mangaAction('使用同步密钥', CampusIcons.lock, () => Navigator.pop(sheet, '')),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+    await route?.completed;
+    return result;
+  } finally {
+    secret = '';
+    await display?.setPrivacyCaptureSuppressed(owner, false);
+  }
 }
