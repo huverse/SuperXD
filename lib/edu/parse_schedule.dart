@@ -97,9 +97,11 @@ ParsedSchedule parseScheduleHtml(String html) {
   final text = _nodeText(document.body);
   final courseCountText = RegExp(r'课程门数\s*[：:]\s*(\d+)').firstMatch(text)?.group(1);
   final courseCount = courseCountText == null ? null : int.parse(courseCountText);
+  final linkCountText = RegExp(r'环节门数\s*[：:]\s*(\d+)').firstMatch(text)?.group(1);
+  final linkCount = linkCountText == null ? null : int.parse(linkCountText);
   final emptyRow = RegExp(r'^(?:(?:暂无|没有|无)(?:选课|课程|课表)(?:数据|信息|记录)?|未查询到(?:相关|符合条件的)?(?:课程|课表|记录)|没有符合条件的记录|没有检索到记录)[！!。\s]*$');
   final explicitEmpty = RegExp(r'(?:暂无|没有|无)(?:选课|课程|课表)(?:数据|信息|记录)?|未查询到(?:相关|符合条件的)?(?:课程|课表|记录)|没有符合条件的记录|没有检索到记录').hasMatch(text);
-  if (!text.contains('学生个人课表') && !text.contains('上课时间地点') && courseCount == null) {
+  if (!text.contains('学生个人课表') && !text.contains('上课时间地点') && courseCount == null && linkCount == null) {
     throw const ScheduleParseException('课表页面结构无法识别');
   }
   final termLabel = RegExp(r'(\d{4}\s*-\s*\d{4}\s*学年.{0,12}?学期)').firstMatch(text)?.group(1) ?? '';
@@ -159,14 +161,44 @@ ParsedSchedule parseScheduleHtml(String html) {
   if (courseCount != null && courseCount != courses.map((course) => course.courseCode).toSet().length) {
     throw const ScheduleParseException('课表课程门数与唯一课程数不一致');
   }
-  if (courses.isEmpty && courseCount != 0 && !explicitEmpty) {
+  // 部分未开排理论课或集中实践学期只返回「环节门数」与 8 列实践环节表，核对完整后按无排课学期保留。
+  var practicalOnly = false;
+  if (courses.isEmpty && courseCount == null && courseTables.isEmpty && linkCount != null) {
+    final linkCodes = <String>{};
+    final linkTables = document.querySelectorAll('table').where((table) {
+      final t = _nodeText(table);
+      return t.contains('环节') && (t.contains('指导教师') || t.contains('周次') || t.contains('类别'));
+    }).toSet();
+    for (final table in linkTables) {
+      for (final row in table.querySelectorAll('tr')) {
+        final cells = row.children.where((cell) => cell.localName == 'td' || cell.localName == 'th').map(_nodeText).toList();
+        if (cells.isEmpty) continue;
+        if (cells.first == '环节' || cells.any((cell) => cell == '指导教师')) continue;
+        if (cells.length == 1 && RegExp(r'权限|失败|维护|异常|错误').hasMatch(cells.single)) {
+          throw const ScheduleParseException('课表返回上游错误提示');
+        }
+        if (cells.length >= 8 && RegExp(r'^\[[^\]]+\]').hasMatch(cells[0])) {
+          final parsedLink = _splitBracket(cells[0]);
+          if (parsedLink.$1.isEmpty || parsedLink.$2.isEmpty) {
+            throw const ScheduleParseException('课表实践环节名称缺失');
+          }
+          linkCodes.add(parsedLink.$1);
+        }
+      }
+    }
+    if (linkCount != linkCodes.length || (linkCount > 0 && linkTables.isEmpty)) {
+      throw const ScheduleParseException('课表实践环节门数与记录不一致');
+    }
+    practicalOnly = true;
+  }
+  if (courses.isEmpty && courseCount != 0 && !explicitEmpty && !practicalOnly) {
     throw const ScheduleParseException('课表页面缺少课程数据区');
   }
   return ParsedSchedule(
     termLabel: termLabel.replaceAll(RegExp(r'\s+'), ''),
     loginId: RegExp(r'学号：\s*(\S+)').firstMatch(head)?.group(1) ?? '',
     name: RegExp(r'姓名：\s*(\S+)').firstMatch(head)?.group(1) ?? '',
-    className: RegExp(r'所在班级：\s*(.+?)\s*(?:课程门数|$)').firstMatch(head)?.group(1) ?? '',
+    className: RegExp(r'(?:所在班级|行政班级)：\s*(.+?)\s*(?:课程门数|环节门数|$)').firstMatch(head)?.group(1) ?? '',
     courses: courses,
   );
 }

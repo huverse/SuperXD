@@ -25,6 +25,31 @@ void main() {
     expect(() => parseScheduleHtml('<h1>学生个人课表</h1><p>没有访问权限</p><tbody></tbody>'), throwsFormatException);
   });
 
+  test('仅含实践环节表的学期按无排课正常解析，环节门数不符仍拒收', () {
+    const html = '''
+<div>某学院学生个人课表<div>2026-2027学年第二学期</div></div>
+<div>学号：20260001 姓名：示例同学 行政班级：测试班级1班 环节门数：2</div>
+<table>
+  <thead><tr><td>环节</td><td>学分</td><td>周数</td><td>类别</td><td>组次</td><td>周次</td><td>地点</td><td>指导教师</td></tr></thead>
+  <tbody>
+    <tr><td>[001S0001]综合实习</td><td>1.0</td><td>2</td><td>实习</td><td>1</td><td>12-13</td><td></td><td>张老师</td></tr>
+    <tr><td>[001S0002]专业课程设计</td><td>1.0</td><td>2</td><td>集中实践教学</td><td>1</td><td>3-4</td><td></td><td>李老师</td></tr>
+  </tbody>
+</table>
+''';
+    final parsed = parseScheduleHtml(html);
+    expect(parsed.termLabel, '2026-2027学年第二学期');
+    expect(parsed.loginId, '20260001');
+    expect(parsed.name, '示例同学');
+    expect(parsed.className, '测试班级1班');
+    expect(parsed.courses, isEmpty);
+
+    expect(
+      () => parseScheduleHtml(html.replaceFirst('环节门数：2', '环节门数：3')),
+      throwsA(isA<ScheduleParseException>()),
+    );
+  });
+
   test('单节次可解析，非空未知时间格式不能被静默丢弃', () {
     final course = parseScheduleHtml(_schedule('3-18周 三[1] 教室')).courses.single;
     expect(course.meetings.single.periodStart, 1);
