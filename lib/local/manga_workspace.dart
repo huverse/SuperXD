@@ -483,6 +483,10 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   Future<Map<String, String>> sourcePreferences(String instanceId) => _gateway.sourcePreferences(instanceId);
 
   @override
+  Future<List<MangaPluginFilterDef>> sourceFilters(String instanceId, {Future<void>? cancel}) =>
+      _gateway.sourceFilters(instanceId, cancel: cancel);
+
+  @override
   Future<void> saveSourcePreferences(
     String instanceId,
     Map<String, String> values, {

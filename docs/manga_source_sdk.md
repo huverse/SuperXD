@@ -22,7 +22,11 @@
   "pacing": {"requests":4,"windowMs":1000},
   "sources": [{
     "stableId":"main","name":"示例书库","language":"zh","rating":"everyone",
-    "capabilities":["popular","chapters","pages"]
+    "capabilities":["popular","chapters","pages","resolveLink"],
+    "filters":[{
+      "id":"status","label":"状态","type":"select","options":["on","end"],
+      "optionLabels":{"on":"连载中","end":"已完结"},"hint":"按连载状态筛选"
+    }]
   }]
 }
 ```
@@ -33,7 +37,9 @@
 const done = value => ({type: 'Done', value})
 const popular = (input, state) => {
   if (state === null) {
-    const uri = 'https://api.example.com/books?cursor=' + __urlEncode(input.cursor ?? '')
+    const status = input.filters.status
+    const uri = 'https://api.example.com/books?cursor=' + __urlEncode(input.cursor ?? '') +
+      (status ? '&status=' + __urlEncode(status) : '')
     return {
       type: 'NeedHttp',
       plan: {method: 'GET', uri, headers: {Accept: 'application/json', platform: 'app'}, responseEncoding: 'utf-8'},
@@ -46,6 +52,7 @@ const popular = (input, state) => {
 }
 defineMangaSource({
   popular,
+  resolveLink: input => done(input.url === 'https://api.example.com/comic/42' ? {mangaKey: 'b1'} : null),
   chapters: () => done([{key: 'c1', title: '第 1 话', number: 1, scanlator: '单行本'}]),
   pages: () => done([{
     url: 'https://cdn.example.com/images/1.png',
@@ -69,6 +76,7 @@ defineMangaSource({
     }],
     "calls": [
       {"method":"popular","expect":{"items":[{"key":"b1","title":"星空"}],"nextCursor":"p2"}},
+      {"method":"resolveLink","input":{"url":"https://api.example.com/comic/42"},"expect":{"mangaKey":"b1"}},
       {"method":"chapters","input":{"mangaKey":"b1"},"expect":[{"key":"c1","title":"第 1 话","number":1,"scanlator":"单行本"}]},
       {"method":"pages","input":{"mangaKey":"b1","chapterKey":"c1"},"expect":[
         {"url":"https://cdn.example.com/images/1.png","headers":{"Referer":"https://api.example.com/books","webp":"1"}}
@@ -86,11 +94,12 @@ dart run tool/manga_runner.dart "$DEMO"
 
 ## 扩展包和清单
 
-- `.sxdmanga` 是 ZIP，根目录按固定顺序只收 `manifest.json`、`index.js` 和 `LICENSE` 三个非空 UTF-8 文件。源码目录还可有 `samples/`，打包时排除。包不超过 1 MiB，解压合计不超过 2 MiB，清单不超过 64 KiB，脚本不超过 1 MiB。将输出放在源码目录外。
+- `.sxdmanga` 是 ZIP，根目录按固定顺序只收 `manifest.json`、`index.js` 和 `LICENSE` 三个非空 UTF-8 文件。源码目录还可有 `samples/` 和 `changelog.md`，两者都不进 ZIP。包不超过 1 MiB，解压合计不超过 2 MiB，清单不超过 64 KiB，脚本不超过 1 MiB。将输出放在源码目录外。
 - `id` 用至少两段点分的小写标识符，每段以字母开头，可含数字、下划线和连字符，最长 80 字符。`superxd.builtin.` 保留给内置源。`version` 用语义化版本，`apiVersion` 固定为 1，`minAppBuild` 是最低构建号。`license` 填 `mangaPluginLicenses` 白名单中的 SPDX 标识。
 - `sources` 包含 1 至 20 个图源，`stableId` 在包内唯一，最长 48 字符，格式为 `[a-z][a-z0-9_-]*`。发布后固定 `id` 和 `stableId`，两者共同决定书架绑定。`name`、`language` 和 `rating` 必填，分级选 `everyone`、`teen`、`mature` 或 `adults`。`updateStrategy` 默认 `alwaysUpdate`，仅取一次用 `onlyFetchOnce`。
-- `capabilities` 只填实现的入口名，至少一个。常用入口见下文的输入与返回值表。`resolveLink` 是清单另可声明的能力。不要把 CLI 的 `image` 写进清单。
+- `capabilities` 只填实现的入口名，至少一个。常用入口见下文的输入与返回值表。不要把 CLI 的 `image` 写进清单。
 - `filters` 和 `preferences` 分别最多 16 项，每项含组内唯一的 `id`、`label` 和 `type`。筛选支持 `select`、`sort`、`toggle`、`text`，偏好支持 `choice`、`toggle`、`text`。选项型字段用 `options` 给出 1 至 40 个不同字符串。值均为字符串，开关用 `"true"` 或 `"false"`。偏好可填 `defaultValue`，标记 `sensitive: true` 的偏好不传给脚本。
+- 筛选和偏好都可加 `optionLabels` 和 `hint`。显示名的键必须在 `options` 中，每个显示名为 1 至 64 个字符。没有映射的选项显示原值。`hint` 在控件下方显示，最多 160 个字符。两者都用单行纯文本，禁止控制字符与 HTML。提交、保存和校验始终使用原值，例如用户看到“连载中”，脚本收到 `input.filters.status === 'on'`。
 - `network` 最多 32 条，每条由公网 HTTPS 源、路径前缀、方法列表和用途组成。`pathPrefix` 按完整路径段匹配，`/books` 可访问 `/books/1`，不能访问 `/bookstore`。`metadata` 可用 GET 或 POST，`image` 要允许 GET。
 - `includeSubdomains` 默认为 `false`。开启后同时授权原主机与其子域名，端口必须相同。不要在 `origin` 写星号。IP、单标签主机不能开启。对于 `manga_plugin_models.dart` 中列出的公共或共享后缀，后缀前至少再限定两级域名。每次重定向仍须命中规则，升级时扩大授权需用户确认。
 - `pacing` 是整个扩展共享的滑动窗口。`requests` 取 1 至 100，`windowMs` 取 100 至 600000，默认每 1000 毫秒 4 次。图片、封面和重定向都计入。普通请求达到上限返回 `rateLimited`。自动封面请求会在时限内排队，为手动浏览留出额度。
@@ -115,13 +124,15 @@ dart run tool/manga_runner.dart "$DEMO"
 4. `{type:"NeedInteraction",handle:"verify_1"}` 要求用户手动验证。`handle` 匹配 `[a-zA-Z0-9_:.~-]{1,128}`。验证入口取自获授权的 GET 元数据规则。符合联网策略的前台操作完成验证后可重跑一次，同一操作通过 `input.interaction` 收到标记。脚本读不到会话 Cookie。
 
 - `input.response` 给出 `status`、最终 `uri`、字符串 `body` 和 `headers`。响应体上限 2 MiB。`responseEncoding` 默认 `utf-8` 严格解码，`utf-8-lossy` 替换非法序列，`latin1` 按单字节解码，`base64` 保留二进制信息。响应头只透出 `content-type`、`date`、`etag`、`last-modified`、`retry-after`、`x-total-count`、`x-page`、`x-pages` 中存在的项。HTTP 429 仍由宿主处理冷却并返回 `rateLimited`。
+- 应用同步一本书时，`details` 和 `chapters` 共用本轮成功的元数据 GET。完整 URI、规范化后的请求头（头名忽略大小写，值区分大小写）和 `responseEncoding` 都相同时才复用。命中仍检查权限，不重复请求或扣限频额度。只收未跳转、完整且通过验证页检查的 2xx，单个响应体最多 2 MiB，合计最多 16 MiB。POST、限流和失败响应不复用。同步结束即释放，下一次重新获取。独立的 CLI 调用各自发请求。
 
 ## 入口输入与 Done.value
 
 | 入口 | input 的额外字段 | 返回值 |
 | --- | --- | --- |
 | `popular`、`latest`、`search` | `query`、`cursor`、`filters` | `{items:[书目],nextCursor:"p2"}`，每页最多 500 本。首请求游标为空，末页省略 `nextCursor` 或给 `null` |
-| `filters` | 无 | 如 `[{id:"status",type:"select",options:["ongoing","completed"]}]`。应用按清单的 `filters` 生成控件并校验输入 |
+| `filters` | 无 | 至多 16 项筛选定义，格式同清单，动态项可省略 `label` |
+| `resolveLink` | `url`，翻页时另有 `cursor` | `null`、书键字符串、`{mangaKey:"b1"}`（兼容 `{key:"b1"}`）或 `{items:[书目],nextCursor?}` |
 | `details` | `mangaKey` | 单个书目，`key` 与请求一致 |
 | `chapters` | `mangaKey` | 1 至 10000 个 `{key,title,number?,uploadDate?,scanlator?}`。章号为有限数，上传时间为 Unix 毫秒整数 |
 | `pages` | `mangaKey`、`chapterKey` | 按阅读顺序返回 1 至 9999 个图片地址或页面对象。兼容旧方法名 `getPageList` |
@@ -130,6 +141,24 @@ dart run tool/manga_runner.dart "$DEMO"
 - 书目必填 `key`、`title`。书章键均使用稳定字符串 `[a-zA-Z0-9_:.~-]{1,512}`。标题等展示字段用纯文本，避免 HTML、地址和凭据。书目还可填 `author`、`status`（如 `ongoing`）、`tags`（字符串数组，兼容 `genre`）、`description`（兼容 `synopsis`，最多 4096 字符，可换行）、`cover`（兼容 `coverUrl`）。
 - `chapters[].scanlator` 是汉化组或分组名，例如“默认”“单行本”“番外”。缺失或为 `null` 时兼容 `group`。使用最长 120 字符的纯文本，去除首尾空白后为空则视为未分组。同步时按章节键更新分组，详情页可按组筛选。
 - 封面与页面均可返回绝对 HTTPS 地址字符串或 `{url,headers?}`。`uri` 可代替 `url`，二者只填一个。单张封面最多 8 MiB，直接给出最终地址，封面不调用 `resolveImage`。页面还可加 `descramble`，由宿主根据图像尺寸核验并重组。`resolveImage` 返回的同名请求头和分块声明覆盖页面原有值。发送前按最终地址校验合并后的请求头，越权时拒绝取图。
+
+### 粘贴链接
+
+- 目录和全局搜源会识别去掉首尾空白后的 HTTP 或 HTTPS 链接。只有无用户信息的 HTTPS 链接才可能进入 `resolveLink(input, state)`，且必须声明该能力并命中一条 `metadata` 的主机与端口。子域按 `includeSubdomains` 授权。页面路径可以与 API 不同，实际请求仍检查路径、方法与用途。未命中返回空页，不把链接交给关键词搜索或自托管书库。
+- 脚本收到 `input.url` 与普通偏好。请只粘贴公开地址，避免在查询参数或片段里携带敏感信息。未识别返回 `done(null)`。返回书键后，应用调用已声明的 `details` 并核对书键，未声明时以书键作为标题。作者页或分类页可直接返回目录，下一页仍调用 `resolveLink`。CLI 和离线套件只校验本次入口的返回值，不自动追加详情调用。
+
+### 动态筛选
+
+- 在 `capabilities` 中声明 `filters`，并为 `defineMangaSource` 增加同名方法。可直接 `Done`，也可先 `NeedHttp` 读取最新选项。省略的 `label` 沿用同一 `id` 的清单标签，清单没有该项时使用 `id`。下例中选项值为 `sf` 和 `life`。
+
+```js
+const filters = () => done([{
+  id: 'genre', type: 'select', label: '题材', options: ['sf', 'life'],
+  optionLabels: {sf: '科幻', life: '日常'}, hint: '选择题材'
+}])
+```
+
+- 仅在目录或单选图源的全局搜源中打开筛选面板时加载。普通搜索不会预取。按图源实例和普通偏好指纹在工作区内存中最多保留 32 项，成功后 6 小时内复用。偏好变更后重新加载。失败时保留上次结果，无缓存则回退到清单，30 秒后或按限流给出的重试时间再试。提交值必须符合清单或当前缓存的定义。返回空数组表示没有动态选项。
 
 ## 分块图片
 
@@ -150,6 +179,7 @@ dart run tool/manga_runner.dart "$DEMO"
 
 | 方法 | 输入与输出 |
 | --- | --- |
+| `__extractNextJs(html)` | 从页面提取已解码的 JSON 对象或数组，未提取到时返回空数组 |
 | `__domParse(html)` | 返回文档根元素句柄，可能为 0 |
 | `__domSelect(node, css)`、`__domSelectOne(node, css)` | 全部匹配句柄数组，或首个匹配句柄，单选未命中返回 `null` |
 | `__domText(node)`、`__domAttr(node, name)` | 去首尾空白的文本，或属性值，缺少属性返回 `null` |
@@ -164,6 +194,7 @@ dart run tool/manga_runner.dart "$DEMO"
 | `__urlEncode(text)`、`__urlDecode(text)` | 按查询参数编解码，空格与 `+` 互转 |
 | `__inflateRaw(b64)`、`__gzipDecompress(b64)` | 对 Base64 字节做原始 DEFLATE 或 gzip 解压，返回 UTF-8 文本，解压最多 4 MiB |
 
+- `const chunks = __extractNextJs(html)` 先提取 `<script id="__NEXT_DATA__">` 中的 JSON 对象，再将 `self.__next_f.push([1, "..."])` 的字符串按顺序反转义并拼接，读取 `id:{...}`、`id:[...]` 或裸 JSON。跳过损坏记录，不执行网页脚本。单次输入最多 2 MiB，与 DOM 共用每步 8 MiB 输入预算。最多读取 4096 个推送块和 4096 个候选，嵌套深度最多 64，返回最多 128 项，整个数组编码后不超过 2 MiB。仍受单步计算与脚本输出预算约束。
 - AES 密文解码后最多 2 MiB，长度为 16 字节的整数倍。密钥取 16、24 或 32 字节。密钥和 IV 默认按 UTF-8 处理，也可加 `utf8:`、`hex:` 或 `base64:` 前缀。`mode` 默认 `cbc`，需要 16 字节 IV，`ecb` 传 `null` 作为 IV。`padding` 默认 `pkcs7`，还支持 `zero`、`none`。`output` 默认 `utf8`，还支持 `hex`、`base64`。
 
 ## 回放、单步调试与打包
@@ -177,11 +208,12 @@ dart run tool/manga_runner.dart "$DEMO"
 export WORK="$(mktemp -d)"
 mkdir "$WORK/packages"
 dart run tool/manga_runner.dart --dir "$DEMO" --source main --op pages --manga-key b1 --chapter-key c1
+dart run tool/manga_runner.dart --dir "$DEMO" --op resolveLink --url https://api.example.com/comic/42
 dart run tool/manga_plugin_pack.dart "$DEMO" "$WORK/packages/demo.sxdmanga"
 dart run tool/manga_runner.dart --pkg "$WORK/packages/demo.sxdmanga" --suite "$DEMO/samples/suite.json"
 ```
 
-- `--op` 支持 `popular`、`latest`、`search`、`filters`、`details`、`chapters`、`pages` 和 `image`。搜索词、游标、图片地址分别用 `--query`、`--cursor`、`--image-url`。可重复使用 `--pref key=value` 和 `--filter key=value` 传清单已声明的普通偏好和筛选值。结果 JSON 包括耗时，`pages` 还报告页数与重组页数。
+- `--op` 支持 `popular`、`latest`、`search`、`filters`、`resolveLink`、`details`、`chapters`、`pages` 和 `image`。搜索词、游标、图片地址分别用 `--query`、`--cursor`、`--image-url`。可重复使用 `--pref key=value` 和 `--filter key=value` 传清单已声明的普通偏好和筛选值。结果 JSON 包括耗时，`pages` 还报告页数与重组页数。
 
 ## 签发与验签
 
@@ -197,11 +229,20 @@ SuperXD 不预装第三方仓库。维护者自行保管 Ed25519 私钥，用户
   "name": "示例扩展仓库",
   "website": "https://example.com",
   "publishedAt": "2026-12-20T00:00:00Z",
-  "baseUrl": "https://repo.example.com"
+  "baseUrl": "https://repo.example.com",
+  "pluginMetadata": {
+    "com.example.catalog": {"summary":"合成书目示例","changelog":"支持按状态筛选\n可粘贴书目链接"}
+  }
 }
 ```
 
 签发工具从每个扩展包的 `sources[].language` 收集语言，转成小写、去重、排序后写入签名目录的 `plugins[].languages`，例如 `["en","zh"]`。每个扩展最多列出 16 个语言标签，每个最长 24 个字符。续签时会保留撤回条目的语言。此字段可选，旧目录缺少它时仍可安装，安装后按清单中的图源语言筛选。
+
+### 扩展简介和更新说明
+
+- `summary` 为最多 160 字的单行纯文本，显示在可安装列表。`changelog` 为最多 1200 字的纯文本，保留换行，更新前可在详情里展开。两项都可省略，非空时写入签名载荷的对应 `plugins[]` 条目。留空时沿用原目录格式和字节，撤回记录保留原说明。
+- 可在 `--packages` 的 `demo.sxdmanga` 旁放 `demo.meta.json`，内容如 `{"summary":"合成书目示例","changelog":"新增筛选"}`。也可按上例在 `--input` 的 `pluginMetadata` 中按扩展 ID 填写。两处同时提供时按字段合并，配置优先，显式空字符串清除对应字段。
+- 在 `manifest.json` 旁放纯文本 `changelog.md` 后，打包工具会生成同名包旁说明，保留已有简介，并用 `sha256` 绑定包内容。与手写更新说明冲突时停止打包，包与自动说明的摘要不一致时拒绝签发。移除源码更新说明后重新打包会清除自动生成的更新说明。两个说明文件均须为不超过 16 KiB 的 UTF-8 普通文件。
 
 ### 首次签发第三方仓库
 

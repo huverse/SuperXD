@@ -69,6 +69,10 @@ abstract interface class MangaExtensionWorkspacePort {
   Future<void> rollbackPlugin(String pluginId);
   Future<void> uninstallPlugin(String pluginId);
   Future<Map<String, String>> sourcePreferences(String instanceId);
+
+  /// 仅在手动打开筛选时读取。动态筛选不可用时保留上次结果或清单定义。
+  Future<List<MangaPluginFilterDef>> sourceFilters(String instanceId, {Future<void>? cancel});
+
   Future<void> saveSourcePreferences(
     String instanceId,
     Map<String, String> values, {

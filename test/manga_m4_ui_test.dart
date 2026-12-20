@@ -44,7 +44,10 @@ const _source = MangaSourceDescriptor(
   kind: MangaRuntimeKind.javascript,
   sourceId: MihonSourceId(99),
   filters: [
-    MangaPluginFilterDef(id: 'state', label: '状态', type: MangaPluginFilterType.select, options: ['连载', '完结']),
+    MangaPluginFilterDef(
+      id: 'state', label: '状态', type: MangaPluginFilterType.select,
+      options: ['ongoing', '完结'], optionLabels: {'ongoing': '连载'}, hint: '按连载状态查找',
+    ),
   ],
 );
 
@@ -53,6 +56,7 @@ MangaPluginManifest _manifest(int version, {
   String name = '合成扩展',
   String language = 'all',
   bool expand = true,
+  bool dynamicFilters = false,
 }) => MangaPluginManifest.decode({
   'id': id,
   'name': name,
@@ -74,7 +78,7 @@ MangaPluginManifest _manifest(int version, {
       'stableId': 'books',
       'rating': 'teen',
       'language': language,
-      'capabilities': ['search'],
+      'capabilities': ['search', if (dynamicFilters) 'filters'],
       'preferences': [
         {'id': 'auth', 'label': '认证', 'sensitive': true, 'type': 'text'},
         {'id': 'color', 'label': '彩色', 'type': 'toggle'},
@@ -82,7 +86,9 @@ MangaPluginManifest _manifest(int version, {
           'id': 'language',
           'label': '语言',
           'type': 'choice',
-          'options': ['中文', '日文'],
+          'options': ['zh', 'ja'],
+          'optionLabels': {'zh': '中文', 'ja': '日文'},
+          'hint': '选择译本语言',
         },
       ],
     },
@@ -217,7 +223,7 @@ class _Workspace extends Fake with MangaBatchWrites {
   @override
   Future<List<MangaInstalledPluginSummary>> installedPlugins() async {
     if (corrupted) return [MangaInstalledPluginSummary.corrupted('sample.catalog')];
-    final manifest = _manifest(approved ? 2 : 1);
+    final manifest = _manifest(approved ? 2 : 1, dynamicFilters: dynamicFilters != null);
     final update = pending ? _manifest(2) : null;
     return [
       if (!removed)
@@ -378,8 +384,27 @@ class _Workspace extends Fake with MangaBatchWrites {
   bool searchCancelled = false;
   bool updateCancelled = false;
   Map<String, String> filters = {};
+  Completer<List<MangaPluginFilterDef>>? dynamicFilters;
+  final filterRequests = <String>[];
+  bool filtersCancelled = false;
   @override
-  Future<List<MangaSourceDescriptor>> allSources() async => [_local, if (!localOnly || enabled) _source];
+  Future<List<MangaPluginFilterDef>> sourceFilters(String instanceId, {Future<void>? cancel}) {
+    filterRequests.add(instanceId);
+    if (cancel != null) unawaited(cancel.then((_) => filtersCancelled = true));
+    return dynamicFilters!.future;
+  }
+
+  @override
+  Future<List<MangaSourceDescriptor>> allSources() async => [
+    _local,
+    if (dynamicFilters != null)
+      const MangaSourceDescriptor(
+        name: '星图书库', instanceId: 'js_99', kind: MangaRuntimeKind.javascript,
+        sourceId: MihonSourceId(99), dynamicFilters: true,
+      )
+    else if (!localOnly || enabled)
+      _source,
+  ];
   @override
   Future<List<MangaAggregateSearchHit>> aggregateSearch(
     String query, {
@@ -563,6 +588,8 @@ class _Extensions extends _Workspace {
               version: const MangaPluginVersion(2, 0, 0),
               url: Uri.parse('https://repo.example.com/$id.sxdmanga'),
               sha256: '0' * 64, size: 200,
+              summary: id == 'sample.ocean' ? '收录海洋主题漫画' : '',
+              changelog: id == 'sample.library' ? '新增分类筛选\n修复翻页\n修复章节排序\n更新封面' : '',
             ),
         ],
       ),
@@ -812,6 +839,24 @@ void main() {
     expect(plugins.reads, reads);
   });
 
+  testWidgets('可安装扩展显示简介，升级前在详情预览多行更新说明', (tester) async {
+    final plugins = await extensions(tester);
+    await tap(tester, '英语');
+    final summary = find.text('收录海洋主题漫画');
+    expect(summary, findsOneWidget);
+    expect(tester.getTopLeft(summary).dy, greaterThan(tester.getTopLeft(find.text('Ocean')).dy));
+    final changes = find.text('新增分类筛选\n修复翻页\n修复章节排序\n更新封面');
+    expect(changes, findsNothing);
+    await tap(tester, 'North');
+    expect(tester.widget<Text>(changes).maxLines, 3);
+    await tap(tester, '展开更新说明');
+    expect(tester.widget<Text>(changes).maxLines, isNull);
+    await tap(tester, '收起');
+    expect(tester.widget<Text>(changes).maxLines, 3);
+    expect(find.widgetWithText(FilledButton, '更新'), findsOneWidget);
+    expect(plugins.calls, isEmpty);
+  });
+
   testWidgets('全部更新逐个下载，两个生效，一个新增权限保留旧版待审', (tester) async {
     final plugins = await extensions(tester);
     final reads = plugins.reads;
@@ -1054,12 +1099,15 @@ void main() {
     await tap(tester, '图源偏好', tooltip: true);
     final input = find.byWidgetPredicate((w) => w is TextField && w.obscureText);
     expect(input, findsOneWidget);
+    expect(find.text('选择译本语言'), findsOneWidget);
+    expect(find.text('zh'), findsNothing);
     await tester.enterText(input, 'synthetic-new');
     await tap(tester, '彩色');
     await tap(tester, '中文');
+    expect(find.text('ja'), findsNothing);
     await tap(tester, '日文');
     await tap(tester, '保存');
-    expect(workspace.saved, {'auth': 'synthetic-new', 'color': 'true', 'language': '日文'});
+    expect(workspace.saved, {'auth': 'synthetic-new', 'color': 'true', 'language': 'ja'});
   });
 
   testWidgets('全局搜源即时分组，单源重试不丢其他结果，支持入架和详情', (tester) async {
@@ -1094,10 +1142,79 @@ void main() {
     await tester.tap(find.text('本地').first);
     await tester.pumpAndSettle();
     await tap(tester, '筛选');
+    expect(find.text('按连载状态查找'), findsOneWidget);
     await tap(tester, '不限');
+    expect(find.text('ongoing'), findsNothing);
+    expect(find.text('完结'), findsOneWidget);
     await tap(tester, '连载');
     await tap(tester, '应用筛选');
-    expect(workspace.filters, {'state': '连载'});
+    expect(workspace.filters, {'state': 'ongoing'});
+    expect(workspace.filterRequests, isEmpty);
+  });
+
+  Future<void> openDynamicFilters(WidgetTester tester) async {
+    workspace.enabled = true;
+    workspace.dynamicFilters = Completer<List<MangaPluginFilterDef>>();
+    await open(tester, narrow: true);
+    await tap(tester, '浏览');
+    await tap(tester, '合成书库');
+    expect(workspace.filterRequests, isEmpty);
+    await tester.tap(find.byTooltip('筛选'));
+    await tester.pump();
+    expect(workspace.filterRequests, [_manifest(1).sources.single.instanceId]);
+  }
+
+  const dynamicSort = MangaPluginFilterDef(
+    id: 'rank', label: '站内排名', type: MangaPluginFilterType.sort,
+    options: ['week'], optionLabels: {'week': '本周热门'}, hint: '按热度排名',
+  );
+
+  testWidgets('全局搜源不预取动态选项，单选图源后点筛选才加载', (tester) async {
+    workspace.dynamicFilters = Completer<List<MangaPluginFilterDef>>()..complete([dynamicSort]);
+    workspace.search.complete();
+    await open(tester);
+    await tap(tester, '浏览');
+    await tap(tester, '全局搜源', tooltip: true);
+    await tester.enterText(find.byType(TextField), '星图');
+    await tap(tester, '搜索', tooltip: true);
+    expect(workspace.scopes.single, {'local', 'js_99'});
+    await tester.tap(find.text('本地').first);
+    await tester.pumpAndSettle();
+    expect(workspace.filterRequests, isEmpty);
+    await tap(tester, '筛选');
+    expect(workspace.filterRequests, ['js_99']);
+    expect(find.text('按热度排名'), findsOneWidget);
+    await tap(tester, '不限');
+    await tap(tester, '本周热门');
+    await tap(tester, '应用筛选');
+    expect(workspace.filters, {'rank': 'week'});
+    workspace.dynamicFilters = Completer<List<MangaPluginFilterDef>>()..complete([]);
+    await tap(tester, '已筛选');
+    expect(find.text('已筛选'), findsNothing);
+    expect(find.text('暂无筛选项'), findsOneWidget);
+  });
+
+  testWidgets('无静态筛选的目录按需加载选项，显示说明和选项名，向图源传原始值', (tester) async {
+    await openDynamicFilters(tester);
+    workspace.dynamicFilters!.complete([dynamicSort]);
+    await tester.pumpAndSettle();
+    expect(find.text('按热度排名'), findsOneWidget);
+    await tap(tester, '不限');
+    expect(find.text('week'), findsNothing);
+    await tap(tester, '本周热门');
+    await tap(tester, '应用筛选');
+    expect(workspace.filters, {'rank': 'week'});
+    expect(workspace.filterRequests, hasLength(1));
+  });
+
+  testWidgets('加载动态筛选时离开目录会取消请求，迟到结果不弹窗', (tester) async {
+    await openDynamicFilters(tester);
+    await tap(tester, '返回', tooltip: true);
+    expect(workspace.filtersCancelled, isTrue);
+    workspace.dynamicFilters!.complete([dynamicSort]);
+    await tester.pumpAndSettle();
+    expect(find.text('应用筛选'), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   final remote = MangaRemoteCoverRef(

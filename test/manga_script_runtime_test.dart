@@ -1,12 +1,17 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:superxd_qjs/superxd_qjs.dart';
+import 'package:superxd/device/manga_signed_verifier.dart';
+import 'package:superxd/device/signed_content.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
@@ -14,12 +19,16 @@ import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
+import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
 import 'package:superxd/gateway/manga/manga_script_arbiter.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
+import 'package:superxd/local/manga_remote_vault.dart';
 
+import 'content_signing_support.dart';
 import 'edu_script_runtime_test.dart' as edu show run, source;
 
 MangaSourceKey _key([int id = 0]) => MangaSourceKey(
@@ -40,6 +49,9 @@ MangaPluginPackage _package({
   String script = _plan,
   bool subdomains = false,
   String origin = 'https://example.com',
+  List<Map<String, Object>>? network,
+  List<Map<String, Object>> filters = const [],
+  List<Map<String, Object>> preferences = const [],
   List<Map<String, Object>> extraRules = const [],
 }) => MangaPluginPackage(
   manifest: MangaPluginManifest.decode({
@@ -49,7 +61,7 @@ MangaPluginPackage _package({
     'apiVersion': 1,
     'license': 'MIT',
     'pacing': {'requests': requests, 'windowMs': windowMs},
-    'network': [
+    'network': network ?? [
       {
         'origin': origin,
         if (subdomains) 'includeSubdomains': true,
@@ -73,6 +85,8 @@ MangaPluginPackage _package({
         'language': 'zh',
         'rating': 'teen',
         'capabilities': capabilities,
+        'filters': filters,
+        'preferences': preferences,
       },
     ],
   }),
@@ -82,6 +96,63 @@ MangaPluginPackage _package({
   bytes: utf8.encode(script),
 );
 
+// 经签名目录安装，走工作区真实的绑定、授权、同步和释放路径。只替换传输。
+Future<(MangaWorkspacePort, String)> _install({
+  required String script,
+  required List<String> capabilities,
+  MockClientHandler? handler,
+  DateTime Function()? now,
+  int requests = 30,
+  int windowMs = 10000,
+  List<Map<String, Object>> filters = const [],
+  List<Map<String, Object>> preferences = const [],
+  List<Map<String, Object>> network = const [
+    {'origin': 'https://api.example.com', 'pathPrefix': '/', 'methods': ['GET', 'POST'], 'purpose': 'metadata'},
+  ],
+}) async {
+  final manifest = _package(
+    capabilities: capabilities, script: script, network: network, requests: requests,
+    windowMs: windowMs, filters: filters, preferences: preferences,
+  ).manifest;
+  final archive = Archive()
+    ..add(ArchiveFile.string('manifest.json', jsonEncode(manifest.toJson())))
+    ..add(ArchiveFile.string('index.js', script))
+    ..add(ArchiveFile.string('LICENSE', manifest.license));
+  final bytes = ZipEncoder().encode(archive);
+  final repo = Uri.https('repo.example.com', '/catalog.json');
+  final package = repo.resolve('plugin.sxdmanga');
+  final keys = await TestSigning.create();
+  final envelope = await keys.seal({
+    'format': 1,
+    'version': 1,
+    'publishedAt': '2025-01-01T00:00:00Z',
+    'plugins': [{
+      'id': manifest.id, 'name': manifest.name, 'version': manifest.version.toString(),
+      'url': package.toString(), 'sha256': sha256.convert(bytes).toString(), 'size': bytes.length,
+    }],
+  }, SignedContent.mangaPlugin, [keys.offline]);
+  final root = await Directory.systemTemp.createTemp('manga-script-');
+  addTearDown(() => root.delete(recursive: true));
+  final workspace = await openMangaGatewayWorkspace(
+    root,
+    now: now,
+    network: const OnlineNetworkPolicy(),
+    vault: MemoryMangaRemoteVault(),
+    envelopeVerifier: DeviceMangaSignedVerifier(keys: keys.keys),
+    client: MockClient((request) async {
+      if (request.url == repo) return http.Response.bytes(utf8.encode(jsonEncode(envelope)), 200);
+      if (request.url == package) return http.Response.bytes(bytes, 200);
+      if (handler == null) fail('不应请求图源');
+      return handler(request);
+    }),
+  );
+  addTearDown(workspace.close);
+  await workspace.addExtensionRepo(repo, consent: true);
+  await workspace.installPlugin((await workspace.extensionRepos()).single.id, manifest.id);
+  await workspace.setPluginEnabled(manifest.id, true);
+  return (workspace, manifest.sources.single.instanceId);
+}
+
 class _Local implements NetworkPolicy {
   @override
   bool allows(NetworkService service) => networkModeAllows(NetworkMode.local, service);
@@ -90,6 +161,401 @@ class _Local implements NetworkPolicy {
 Matcher _error(MangaErrorCode code) => throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', code));
 
 void main() {
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+  });
+
+  test('粘贴链接仅交给授权元数据站点，回传书键后核对详情，关键词照常搜索', () async {
+    final (workspace, id) = await _install(
+      network: [
+        {
+          'origin': 'https://books.example.com', 'includeSubdomains': true,
+          'pathPrefix': '/api', 'methods': ['GET'], 'purpose': 'metadata',
+        },
+        {'origin': 'https://cdn.example.com', 'pathPrefix': '/', 'methods': ['GET'], 'purpose': 'image'},
+      ],
+      preferences: [
+        {'id': 'language', 'type': 'text', 'label': '语言', 'defaultValue': '中文'},
+      ],
+      capabilities: ['search', 'details', 'resolveLink'],
+      script: '''
+const done = value => ({type:'Done', value});
+defineMangaSource({
+  resolveLink: input => {
+    const key = input.url.split('/').pop();
+    if (key === 'missing') return done(null);
+    if (key === 'invalid') return done({mangaKey:'invalid/key'});
+    if (key === 'ambiguous') return done({key:'a', mangaKey:'b'});
+    if (key === 'author') return done({items:[{key:'42', title:input.cursor || '作品'}], nextCursor:'p2'});
+    if (key === 'alias') return done({key:'42'});
+    if (key === 'string') return done('42');
+    return done({mangaKey:key});
+  },
+  details: input => done({key:input.mangaKey === 'mismatch' ? 'other' : input.mangaKey,
+                          title:input.preferences.language + input.mangaKey}),
+  search: input => done({items:[{key:'search', title:'关键词'}]}),
+});
+''',
+    );
+    const base = 'https://books.example.com/comic';
+    Future<MangaRemoteCatalogPage> browse(String query) => workspace.browseSource(id, query: query);
+    for (final query in [
+      '  $base/42  ', '$base/alias', '$base/string', 'HTTPS://a.books.example.com:443/comic/42',
+    ]) {
+      final page = await browse(query);
+      expect(page.items.single.id, '42');
+      expect(page.items.single.title, '中文42');
+      expect(page.nextCursor, isNull);
+    }
+    expect((await browse('合成')).items.single.id, 'search');
+    final catalog = await browse('$base/author');
+    expect(catalog.nextCursor, 'p2');
+    expect(catalog.items.single.title, '作品');
+    expect((await workspace.browseSource(id, query: '$base/author', cursor: 'p2')).items.single.title, 'p2');
+    for (final value in ['invalid', 'ambiguous', 'mismatch']) {
+      await expectLater(browse('$base/$value'), _error(MangaErrorCode.corrupt));
+    }
+    for (final query in [
+      '$base/missing', 'https://example.invalid/42', 'http://books.example.com/42',
+      'https://reader@books.example.com/42', 'https://@books.example.com/42',
+      'https://books.example.com:8443/42', 'https://badbooks.example.com/42',
+      'https://cdn.example.com/42', 'https://books.example.com.example.invalid/42',
+      'https://[example.invalid', 'https:///example.invalid',
+    ]) {
+      final hit = (await workspace.aggregateSearch(query, instanceIds: {id})).single;
+      expect(hit.error, isNull);
+      expect(hit.items, isEmpty);
+    }
+  });
+
+  test('未声明链接解析不降级到搜索，未声明详情时使用书键', () async {
+    const url = 'https://api.example.com/comic/42';
+    final (searchOnly, searchId) = await _install(
+      capabilities: ['search'],
+      script: "defineMangaSource({search: () => ({type:'Fail', code:'corrupt'})});",
+    );
+    expect((await searchOnly.browseSource(searchId, query: url)).items, isEmpty);
+    final (links, id) = await _install(
+      capabilities: ['resolveLink'],
+      script: "defineMangaSource({resolveLink: input => ({type:'Done', value:input.url.split('/').pop()})});",
+    );
+    await links.saveRemoteServer(MangaRemoteServerConfig(
+      instanceId: 'library', kind: MangaRemoteKind.komga, displayName: '合成书库',
+      origin: Uri.https('library.example.com'),
+    ));
+    final hits = await links.aggregateSearch(url);
+    expect(hits.map((hit) => hit.source.kind), containsAll(MangaRuntimeKind.values));
+    for (final hit in hits) {
+      expect(hit.error, isNull);
+      expect(hit.items, hit.source.instanceId == id ? hasLength(1) : isEmpty);
+    }
+    final item = (await links.browseSource(id, query: url)).items.single;
+    expect(item.id, '42');
+    expect(item.title, '42');
+    expect((await links.browseSource(id, query: 'https://sub.api.example.com/42')).items, isEmpty);
+  });
+
+  test('单书同步在详情与章节间只取一次同一 GET，下一次同步重新获取', () async {
+    const url = 'https://api.example.com/comic/42';
+    var calls = 0;
+    final (workspace, id) = await _install(
+      capabilities: ['details', 'chapters'],
+      requests: 2,
+      windowMs: 60000,
+      handler: (request) async {
+        expect(request.method, 'GET');
+        expect(request.url.toString(), url);
+        return http.Response('v${++calls}', 200);
+      },
+      script: '''
+const get = headers => ({type:'NeedHttp',plan:{method:'GET',uri:'$url',headers},continuation:true});
+defineMangaSource({
+  details:(input,state) => state ? {type:'Done',value:{key:input.mangaKey,title:'书'+input.response.body}}
+    : get({Accept:'text/plain','Accept-Language':'zh'}),
+  chapters:(input,state) => state ? {type:'Done',value:[{key:'first',title:'章'+input.response.body}]}
+    : get({'accept-language':'zh',accept:'text/plain'})
+});
+''',
+    );
+    const item = MangaRemoteMangaItem(id: '42', title: '书');
+    for (var revision = 1; revision <= 2; revision++) {
+      final mangaId = await workspace.syncSourceManga(id, item);
+      expect(calls, revision);
+      expect((await workspace.manga(mangaId))!.title, '书v$revision');
+      expect((await workspace.chapters(mangaId)).single.name, '章v$revision');
+    }
+    await expectLater(workspace.syncSourceManga(id, item), _error(MangaErrorCode.rateLimited));
+    expect(calls, 2);
+  });
+
+  test('单书缓存区分地址、请求头值和响应编码，拒绝越权与错误请求，不复用 POST 或跳转', () async {
+    const url = 'https://example.com/feed/42';
+    final pkg = _package(
+      capabilities: ['chapters'],
+      script: _plan.replaceFirst('popular', 'chapters'),
+      extraRules: const [
+        {'origin': 'https://example.com', 'pathPrefix': '/feed', 'methods': ['POST'], 'purpose': 'metadata'},
+      ],
+    );
+    var calls = 0;
+    final exec = MangaScriptExecutor(
+      network: _Local(),
+      client: MockClient((request) async {
+        calls++;
+        if (request.url.path.endsWith('/jump')) return http.Response('', 302, headers: {'location': url});
+        return http.Response('v$calls', 200);
+      }),
+    );
+    addTearDown(exec.close);
+    final source = pkg.manifest.sources.single;
+    final request = mangaLocalRequest(MangaPurpose.browse);
+    final cache = MangaSnapshotCache(request, source.instanceId);
+    addTearDown(cache.dispose);
+    Future<Object?> run({
+      String uri = url,
+      String method = 'GET',
+      String encoding = 'utf-8',
+      Map<String, String> headers = const {'Accept-Language': 'zh'},
+      String? body,
+      MangaPluginPackage? package,
+    }) {
+      final target = package ?? pkg;
+      return exec.execute(request, target, target.manifest.sources.single, 'chapters', {
+        'plan': {'method': method, 'uri': uri, 'headers': headers, 'responseEncoding': encoding, 'body': body},
+      }, cache: cache);
+    }
+    expect(await run(), 'v1');
+    expect(await run(headers: {'accept-language': 'zh'}), 'v1');
+    expect(await run(headers: {'accept-language': 'ZH'}), 'v2');
+    expect(await run(encoding: 'latin1'), 'v3');
+    expect(await run(uri: '$url?lang=zh'), 'v4');
+    expect(await run(method: 'POST'), 'v5');
+    expect(await run(method: 'POST'), 'v6');
+    expect(await run(uri: '$url/jump'), 'v8');
+    expect(await run(uri: '$url/jump'), 'v10');
+    await expectLater(run(body: 'unexpected'), _error(MangaErrorCode.restricted));
+    await expectLater(run(headers: {'Accept-Language': 'zh', 'accept-language': 'zh'}), _error(MangaErrorCode.restricted));
+    final other = _package(origin: 'https://api.example.com', capabilities: ['chapters'], script: pkg.script);
+    await expectLater(run(package: other), _error(MangaErrorCode.restricted));
+    expect(calls, 10);
+  });
+
+  test('单书 GET 失败、验证页、过大和限流响应不进缓存，成功后仅同一请求可复用', () async {
+    final pkg = _package();
+    final source = pkg.manifest.sources.single;
+    var now = DateTime.utc(2026);
+    var calls = 0;
+    final exec = MangaScriptExecutor(
+      network: const OnlineNetworkPolicy(),
+      now: () => now,
+      client: MockClient((_) async => switch (++calls) {
+        1 => http.Response('', 500),
+        2 => http.Response('', 200, headers: {'cf-mitigated': 'challenge'}),
+        3 => http.Response.bytes(Uint8List((2 << 20) + 1), 200),
+        4 => http.Response('', 429, headers: {'retry-after': '5'}),
+        _ => http.Response('v$calls', 200),
+      }),
+    );
+    addTearDown(exec.close);
+    final request = mangaLocalRequest(MangaPurpose.browse);
+    final cache = MangaSnapshotCache(request, source.instanceId);
+    addTearDown(cache.dispose);
+    Future<Object?> run(MangaRequest current) => exec.execute(current, pkg, source, 'popular', {
+      'plan': {'method': 'GET', 'uri': 'https://example.com/feed/42'},
+    }, cache: cache);
+    await expectLater(run(request), _error(MangaErrorCode.network));
+    await expectLater(run(request), _error(MangaErrorCode.challengeRequired));
+    await expectLater(run(request), _error(MangaErrorCode.budgetExceeded));
+    await expectLater(run(request), _error(MangaErrorCode.rateLimited));
+    now = now.add(const Duration(seconds: 5));
+    expect(await run(request), 'v5');
+    expect(await run(request), 'v5');
+    expect(await run(mangaLocalRequest(MangaPurpose.browse)), 'v6');
+    expect(calls, 6);
+  });
+
+  group('动态筛选', () {
+    const manifestFilters = [
+      {'id': 'genre', 'label': '题材', 'type': 'select', 'options': ['all']},
+    ];
+    const script = '''
+defineMangaSource({
+  filters: (input, state) => state
+    ? {type: 'Done', value: JSON.parse(input.response.body)}
+    : {type: 'NeedHttp', continuation: true,
+       plan: {method: 'GET', uri: 'https://api.example.com/filters/' + (input.preferences.region || 'default')}},
+  search: input => ({type: 'Done', value: {items: [{key: 'book', title: input.filters.genre || 'none'}]}}),
+});
+''';
+    http.Response success(String code) => http.Response.bytes(utf8.encode(jsonEncode([
+      {
+        'id': 'genre', 'type': 'select', 'options': [code],
+        'optionLabels': {code: '冒险'}, 'hint': '选择题材',
+      },
+      {'id': 'extra', 'type': 'toggle'},
+    ])), 200);
+
+    test('仅主动打开才取，按偏好隔离并合并并发，六小时整刷新，校验兼容清单', () async {
+      var now = DateTime.utc(2026);
+      final paths = <String>[];
+      final (workspace, id) = await _install(
+        script: script,
+        capabilities: ['filters', 'search'],
+        now: () => now,
+        filters: manifestFilters,
+        preferences: [
+          {'id': 'region', 'label': '分区', 'type': 'text', 'defaultValue': 'a'},
+        ],
+        handler: (request) async {
+          paths.add(request.url.path);
+          return success('g${paths.length}');
+        },
+      );
+      final hit = (await workspace.aggregateSearch('合成', instanceIds: {id})).single;
+      expect(hit.items.single.title, 'none');
+      expect(hit.source.dynamicFilters, isTrue);
+      Future<MangaRemoteCatalogPage> search(String value) =>
+          workspace.browseSource(id, query: '合成', filters: {'genre': value});
+      await expectLater(search('g1'), _error(MangaErrorCode.corrupt));
+      expect(paths, isEmpty);
+      final opened = await Future.wait([workspace.sourceFilters(id), workspace.sourceFilters(id)]);
+      expect(opened.first.first.label, '题材');
+      expect(opened.first.first.labelOf('g1'), '冒险');
+      expect(opened.first.first.hint, '选择题材');
+      expect(opened.last.last.label, 'extra');
+      expect((await search('g1')).items.single.title, 'g1');
+      expect((await search('all')).items.single.title, 'all');
+      await expectLater(search('冒险'), _error(MangaErrorCode.corrupt));
+      await expectLater(workspace.browseSource(id, filters: {'unknown': 'all'}), _error(MangaErrorCode.corrupt));
+      now = now.add(const Duration(hours: 6) - const Duration(seconds: 1));
+      expect((await workspace.sourceFilters(id)).first.options, ['g1']);
+      expect(paths, ['/filters/a']);
+      now = now.add(const Duration(seconds: 1));
+      expect((await workspace.sourceFilters(id)).first.options, ['g2']);
+      await expectLater(search('g1'), _error(MangaErrorCode.corrupt));
+      await workspace.saveSourcePreferences(id, {'region': 'b'});
+      await expectLater(search('g2'), _error(MangaErrorCode.corrupt));
+      expect((await workspace.sourceFilters(id)).first.options, ['g3']);
+      expect(paths, ['/filters/a', '/filters/a', '/filters/b']);
+    });
+
+    test('非法返回回退清单或保留旧值，分别遵守三十秒和 Retry-After', () async {
+      var now = DateTime.utc(2026);
+      var calls = 0;
+      final (workspace, id) = await _install(
+        script: script,
+        capabilities: ['filters', 'search'],
+        now: () => now,
+        filters: manifestFilters,
+        handler: (_) async => switch (++calls) {
+          1 => http.Response('[{"id":"genre","type":"select","options":["g"],"optionLabels":{"x":"X"}}]', 200),
+          3 => http.Response(jsonEncode(List.generate(17, (i) => {'id': 'f$i', 'type': 'toggle'})), 200),
+          4 => http.Response('', 429, headers: {'retry-after': '55'}),
+          _ => success('g$calls'),
+        },
+      );
+      Future<String> code(Duration elapsed) async {
+        now = now.add(elapsed);
+        return (await workspace.sourceFilters(id)).first.options.single;
+      }
+      expect(await code(Duration.zero), 'all');
+      expect(await code(const Duration(seconds: 29)), 'all');
+      expect(calls, 1);
+      expect(await code(const Duration(seconds: 1)), 'g2');
+      expect(await code(const Duration(hours: 6)), 'g2');
+      expect(calls, 3);
+      expect(await code(const Duration(seconds: 30)), 'g2');
+      expect(calls, 4);
+      expect(await code(const Duration(seconds: 54)), 'g2');
+      final page = await workspace.browseSource(id, query: '合成', filters: {'genre': 'g2'});
+      expect(page.items.single.title, 'g2');
+      expect(await code(const Duration(seconds: 1)), 'g5');
+      expect(calls, 5);
+    });
+
+    test('取消在途请求不触发退避，下次打开可以立即取回', () async {
+      final cancel = Completer<void>();
+      final started = Completer<void>();
+      var calls = 0;
+      final (workspace, id) = await _install(
+        script: script,
+        capabilities: ['filters'],
+        handler: (_) async {
+          if (++calls == 1) {
+            started.complete();
+            await cancel.future;
+            await Future<void>.delayed(Duration.zero);
+          }
+          return success('g$calls');
+        },
+      );
+      final pending = expectLater(workspace.sourceFilters(id, cancel: cancel.future), _error(MangaErrorCode.cancelled));
+      await started.future;
+      cancel.complete();
+      await pending;
+      expect((await workspace.sourceFilters(id)).first.options, ['g2']);
+    });
+  });
+
+  test('宿主读取 Next.js 页面数据与跨块 Flight 字符串，保留转义和嵌套结构', () async {
+    final arbiter = QuickJsMangaScriptArbiter(r'''
+defineMangaSource({popular: input => ({type:'Done', value:__extractNextJs(input.html)})});
+''');
+    addTearDown(arbiter.close);
+    Future<Object?> extract(String html) async {
+      final result = await arbiter.step(
+        mangaLocalRequest(MangaPurpose.browse), _key(), 'popular', inputJson: jsonEncode({'html': html}),
+      );
+      return jsonDecode((result as Done).value);
+    }
+
+    expect(await extract(r'''
+<script data-id="__NEXT_DATA__">{"unexpected":1}</script>
+<script type="application/json" id = '__NEXT_DATA__'>
+  {"props":{"data":[1,{"title":"\u76ee\u5f55"}]}}
+</script>
+<script>self.__next_f.push([0]);self.__next_f.push([1,"a1:{\"key\":\"a\\\"b]}\",\"data\":[1,"]);
+self.__next_f.push([1, "{\"title\":\"\u5408\u6210\"}]}\n2:[\"B\",{\"items\":[]}]\n"])</script>
+<script>self.__next_f.push([1,'{"raw":"it\'s ok"}'])</script>
+'''), [
+      {'props': {'data': [1, {'title': '目录'}]}},
+      {'key': 'a"b]}', 'data': [1, {'title': '合成'}]},
+      ['B', {'items': <Object?>[]}],
+      {'raw': "it's ok"},
+    ]);
+    expect(await extract('<script id="__NEXT_DATA__">[]</script>'), isEmpty);
+    expect(await extract(r'''
+<script id="__NEXT_DATA__">{"bad":}</script>
+<script>
+  self.__next_f.push([1,"bad\q"]);
+  self.__next_f.push([1,"1:{bad}\n2:{\"broken\":\n3:{\x22ok\x22:true}\n"]);
+  self.__next_f.push([1,"{}" + "never evaluate"]);
+</script>
+'''), [{'ok': true}]);
+  });
+
+  test('Next.js 提取限制结果数量、嵌套深度和单次输入字节数', () async {
+    final arbiter = QuickJsMangaScriptArbiter(r'''
+defineMangaSource({
+  popular: () => {
+    const text = '['.repeat(65) + ']'.repeat(65) + '{"ok":1}'.repeat(200);
+    const chunks = __extractNextJs('self.__next_f.push([1,' + JSON.stringify(text) + '])');
+    return {type:'Done', value:[chunks.length, chunks[0]]};
+  },
+  latest: () => {
+    try { __extractNextJs('图'.repeat(700000)); } catch {}
+    return {type:'Done', value:1};
+  }
+});
+''');
+    addTearDown(arbiter.close);
+    Future<MangaScriptStepResult> run(String method) =>
+        arbiter.step(mangaLocalRequest(MangaPurpose.browse), _key(), method, inputJson: '{}');
+    expect(jsonDecode((await run('popular') as Done).value), [128, {'ok': 1}]);
+    expect((await run('latest') as Fail).code, MangaErrorCode.budgetExceeded);
+  });
+
   test('getPageList 和 pages 共用权限，旧地址与逐页重组声明可混排', () async {
     final exec = MangaScriptExecutor(network: _Local());
     addTearDown(exec.close);
@@ -319,7 +785,9 @@ defineMangaSource({
           'query': query,
         });
     await expectLater(read('popular', path: ''), _error(MangaErrorCode.restricted));
-    expect(await read('filters'), isNotEmpty);
+    final filters = MangaPluginFilterDef.parseList(await read('filters'), fallback: source.filters);
+    expect(filters.single.labelOf('ongoing'), '连载中');
+    expect(filters.single.toJson(), source.filters.single.toJson());
     expect(calls, 0);
     for (final method in ['popular', 'latest', 'search']) {
       expect((await read(method) as Map<String, dynamic>)['items'], hasLength(1));
@@ -625,6 +1093,12 @@ defineMangaSource({
     now = now.add(const Duration(milliseconds: 100));
     await Future.wait([second, third]);
     expect(paths.skip(3), unorderedEquals(['/pics/2', '/pics/3']));
+    final links = _package(capabilities: const ['resolveLink']);
+    final uri = Uri.parse('https://example.com/pics/link');
+    Future<Uint8List> linkImage(MangaPurpose purpose) =>
+        exec.image(mangaLocalRequest(purpose), links, links.manifest.sources.single, uri);
+    expect(await linkImage(MangaPurpose.browse), [255, 216, 255]);
+    await expectLater(linkImage(MangaPurpose.read), _error(MangaErrorCode.restricted));
   });
 
   test('滑动限频、429 冷却和过期，禁自动重试，热门目录连续 NeedHttp 最多八次', () async {

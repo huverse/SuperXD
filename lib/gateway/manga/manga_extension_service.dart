@@ -4,6 +4,7 @@ const _invalid = MangaRemoteException('漫画扩展或图源数据无效', code:
 const _restricted = MangaRemoteException('当前策略或授权不允许本次操作', code: MangaErrorCode.restricted);
 const _changed = MangaRemoteException('数据已变化，请重新核对', code: MangaErrorCode.conflict);
 bool _isJs(String id) => RegExp(r'^js_[0-9]+$').hasMatch(id);
+final _linkPrefix = RegExp(r'^https?://', caseSensitive: false);
 String get _builtinId => bundledMangaPlugin.manifest.id;
 
 typedef _Installation = ({
@@ -38,6 +39,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
   final int _appBuild;
   final CampusHttp _distribution;
   final MangaScriptExecutor _executor;
+  final _filterCache = _FilterCache();
   final _bindings = <String, _Binding>{};
   final _revoking = <String>{};
   final _changes = Lock();
@@ -620,19 +622,67 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
 
   Future<_Binding> _scriptBinding(String id) async {
     final (package, source) = await _source(id, running: true);
-    final script = _ScriptConnector(_executor, package, source, await _values(source, includeSensitive: false));
+    final preferences = await _values(source, includeSensitive: false);
+    final script = _ScriptConnector(_executor, package, source, preferences, _filterCache);
     return _Binding.script(script, package.manifest.network.firstOrNull?.origin.host ?? id);
   }
 }
 
+typedef _FilterKey = (String, String);
+typedef _FilterEntry = ({List<MangaPluginFilterDef> filters, DateTime refreshAt});
+
+// 工作区内按最近访问保留。过期值仍可校验已选项，刷新失败时继续展示。
+final class _FilterCache {
+  final _entries = <_FilterKey, _FilterEntry>{};
+
+  _FilterEntry? read(_FilterKey key) {
+    final hit = _entries.remove(key);
+    if (hit != null) _entries[key] = hit;
+    return hit;
+  }
+
+  void put(_FilterKey key, _FilterEntry entry) {
+    _entries.remove(key);
+    _entries[key] = entry;
+    if (_entries.length > 32) _entries.remove(_entries.keys.first);
+  }
+
+  void remove(_FilterKey key) => _entries.remove(key);
+}
+
 /// 只让经过校验的展示名和不透明键进入书库，临时页链接留在当前会话。
 final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver {
-  _ScriptConnector(this.executor, this.package, this.source, this.preferences);
+  _ScriptConnector(this.executor, this.package, this.source, this.preferences, this._filterCache);
   final MangaScriptExecutor executor;
   final MangaPluginPackage package;
   final MangaPluginSourceDef source;
   final Map<String, String> preferences;
+  final _FilterCache _filterCache;
+  late final _filterLock = Lock();
+  // _values 按清单顺序填充默认值，且只包含脚本可见的偏好。
+  late final _filterKey = (source.instanceId, sha256.convert(utf8.encode(jsonEncode(preferences))).toString());
   bool _closed = false;
+
+  Future<List<MangaPluginFilterDef>> loadFilters(Future<void> cancel, DateTime Function() clock) =>
+      _filterLock.synchronized(() async {
+        final previous = _filterCache.read(_filterKey);
+        if (previous != null && clock().isBefore(previous.refreshAt)) return previous.filters;
+        try {
+          final raw = await _run(_request(MangaPurpose.browse, cancel), 'filters', const {});
+          final filters = MangaPluginFilterDef.parseList(raw, fallback: source.filters);
+          final refreshAt = clock().toUtc().add(const Duration(hours: 6));
+          _filterCache.put(_filterKey, (filters: filters, refreshAt: refreshAt));
+          return filters;
+        } catch (error, stack) {
+          if (error is MangaRemoteException && error.code == MangaErrorCode.cancelled) rethrow;
+          campusLog('[Manga] action=source_filters errorType=${error.runtimeType}\n$stack');
+          final retryAt = error is MangaRemoteException ? error.retryAt : null;
+          final refreshAt = retryAt ?? clock().toUtc().add(const Duration(seconds: 30));
+          final filters = previous?.filters ?? source.filters;
+          _filterCache.put(_filterKey, (filters: filters, refreshAt: refreshAt));
+          return filters;
+        }
+      });
 
   @override
   bool get resolvesImages => source.capabilities.contains(MangaPluginCapability.resolveImage);
@@ -647,8 +697,12 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
     return mangaLocalRequest(purpose, cancel: cancel, timeout: const Duration(seconds: 45));
   }
 
-  Future<Object?> _run(MangaRequest request, String action, Map<String, Object?> input) =>
-      executor.execute(request, package, source, action, {...input, 'preferences': preferences});
+  Future<Object?> _run(
+    MangaRequest request,
+    String action,
+    Map<String, Object?> input, {
+    MangaSnapshotCache? cache,
+  }) => executor.execute(request, package, source, action, {...input, 'preferences': preferences}, cache: cache);
 
   @override
   Future<MangaRemoteCatalogPage> browse({
@@ -659,8 +713,30 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
     bool latest = false,
     Map<String, String> filters = const {},
   }) async {
-    for (final filter in filters.entries) {
-      if (!source.filters.any((f) => f.id == filter.key && f.accepts(filter.value))) throw _invalid;
+    final text = query.trim();
+    final link = _linkPrefix.hasMatch(text);
+    final manifest = package.manifest;
+    final uri = link ? parseMangaScriptLink(manifest, text) : null;
+    if (link && (uri == null || !source.capabilities.contains(MangaPluginCapability.resolveLink))) {
+      return const MangaRemoteCatalogPage(items: []);
+    }
+    if (filters.isNotEmpty) {
+      final cached = _filterCache.read(_filterKey)?.filters;
+      for (final filter in filters.entries) {
+        bool accepts(MangaPluginFilterDef field) => field.id == filter.key && field.accepts(filter.value);
+        if (!source.filters.any(accepts) && cached?.any(accepts) != true) throw _invalid;
+      }
+    }
+    if (uri != null) {
+      final request = _request(purpose, cancel);
+      final resolved = decodeMangaScriptLink(manifest, await _run(request, 'resolveLink', {
+        'url': uri.toString(),
+        'cursor': ?cursor,
+      }));
+      if (resolved.catalog case final catalog?) return catalog;
+      final key = resolved.mangaKey!;
+      final book = await _details(request, MangaRemoteMangaItem(id: key, title: key));
+      return MangaRemoteCatalogPage(items: [book]);
     }
     final action = query.isNotEmpty
         ? 'search'
@@ -672,30 +748,43 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
       'cursor': cursor,
       'filters': filters,
     });
-    return decodeMangaScriptCatalog(package.manifest, result);
+    return decodeMangaScriptCatalog(manifest, result);
+  }
+
+  Future<MangaRemoteMangaItem> _details(
+    MangaRequest request,
+    MangaRemoteMangaItem item, {
+    MangaSnapshotCache? cache,
+  }) async {
+    if (!source.capabilities.contains(MangaPluginCapability.details)) return item;
+    final raw = await _run(request, 'details', {'mangaKey': item.id}, cache: cache);
+    final book = decodeMangaScriptItem(package.manifest, raw, summary: item);
+    if (book.id != item.id) throw _invalid;
+    return book;
   }
 
   Future<({MangaRemoteMangaItem book, List<MangaRemoteChapterItem> chapters, List<int> dates})>
   snapshot(MangaRemoteMangaItem item, MangaPurpose purpose, Future<void>? cancel) async {
     if (!validMangaScriptKey(item.id) || !safeMangaRemoteText(item.title)) throw _invalid;
     final request = _request(purpose, cancel);
-    final args = {'mangaKey': item.id};
-    var book = item;
-    if (source.capabilities.contains(MangaPluginCapability.details)) {
-      book = decodeMangaScriptItem(package.manifest, await _run(request, 'details', args), summary: item);
-      if (book.id != item.id) throw _invalid;
+    final cache = MangaSnapshotCache(request, source.instanceId);
+    try {
+      final book = await _details(request, item, cache: cache);
+      final dates = <int>[];
+      final chapters = await _chapters(request, {'mangaKey': item.id}, dates: dates, cache: cache);
+      return (book: book, chapters: chapters, dates: dates);
+    } finally {
+      cache.dispose();
     }
-    final dates = <int>[];
-    final chapters = await _chapters(request, args, dates: dates);
-    return (book: book, chapters: chapters, dates: dates);
   }
 
   Future<List<MangaRemoteChapterItem>> _chapters(
     MangaRequest request,
     Map<String, String> args, {
     List<int>? dates,
+    MangaSnapshotCache? cache,
   }) async {
-    final raw = await _run(request, 'chapters', args);
+    final raw = await _run(request, 'chapters', args, cache: cache);
     return decodeMangaScriptChapters(package.manifest, raw, dates: dates);
   }
 
@@ -753,5 +842,6 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
   @override
   Future<void> close() async {
     _closed = true;
+    if (source.capabilities.contains(MangaPluginCapability.filters)) _filterCache.remove(_filterKey);
   }
 }

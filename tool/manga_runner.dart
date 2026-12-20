@@ -25,7 +25,7 @@ const _invalid = MangaRemoteException('图源结果格式无效', code: MangaErr
 const _usage = FormatException(
   'manga_runner.dart <插件目录> [--suite 文件] 或 --suite 目录/samples/suite.json\n'
   '或 (--dir 目录 | --pkg 包) --op 操作 [--source 来源] [--fixture 样本 | --live]\n'
-  '可选 --query --cursor --manga-key --chapter-key --image-url --pref k=v --filter k=v',
+  '可选 --query --cursor --url --manga-key --chapter-key --image-url --pref k=v --filter k=v',
 );
 
 _Json _json(Object? value) {
@@ -141,6 +141,13 @@ Future<Object?> _call(
       }
     }
     args.addAll({'query': input['query'] as String? ?? '', 'cursor': input['cursor'] as String?, 'filters': filters});
+  } else if (method == 'resolveLink') {
+    final url = input['url'];
+    if (url is! String || url.trim().isEmpty) throw const FormatException('缺少图源链接');
+    final uri = parseMangaScriptLink(manifest, url.trim());
+    if (uri == null) throw const MangaRemoteException('链接超出图源授权', code: MangaErrorCode.restricted);
+    args['url'] = uri.toString();
+    if (input['cursor'] case final String cursor) args['cursor'] = cursor;
   } else if (const {'details', 'chapters', 'pages'}.contains(method)) {
     for (final name in ['mangaKey', if (method == 'pages') 'chapterKey']) {
       final key = input[name];
@@ -159,7 +166,13 @@ Future<Object?> _call(
     case 'chapters':
       decodeMangaScriptChapters(manifest, value);
     case 'filters':
-      if (value is! List<Object?> || !value.every((entry) => entry is _Json)) throw _invalid;
+      try {
+        MangaPluginFilterDef.parseList(value, fallback: source.filters);
+      } on FormatException {
+        throw _invalid;
+      }
+    case 'resolveLink':
+      decodeMangaScriptLink(manifest, value);
     case 'pages':
       // decodePage 同时检查图片权限、请求头和 MangaImageDescrambleSpec.fromJson。
       decodeMangaScriptPages(manifest, value);
@@ -240,7 +253,7 @@ final class _Options {
       } else {
         final key = name.substring(2);
         if (!const {'dir', 'pkg', 'op', 'suite', 'fixture', 'source', 'query', 'cursor',
-          'manga-key', 'chapter-key', 'image-url'}.contains(key) || values.containsKey(key)) {
+          'manga-key', 'chapter-key', 'image-url', 'url'}.contains(key) || values.containsKey(key)) {
           throw _usage;
         }
         values[key] = value;
@@ -252,6 +265,7 @@ final class _Options {
       values['dir'] = samples.parent.path;
     }
     if (values.containsKey('dir') == values.containsKey('pkg') ||
+        values.containsKey('url') && values['op'] != 'resolveLink' ||
         live && values.containsKey('fixture') ||
         values.containsKey('op') && values.containsKey('suite')) {
       throw _usage;
@@ -299,6 +313,7 @@ Future<Map<String, Object?>> runMangaCommand(List<String> arguments) async {
       'mangaKey': values['manga-key'],
       'chapterKey': values['chapter-key'],
       'uri': values['image-url'],
+      if (method == 'resolveLink') 'url': values['url'],
       'preferences': options.preferences,
       'filters': options.filters,
     });

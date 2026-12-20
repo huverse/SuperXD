@@ -42,7 +42,7 @@ const _bootstrap = r'''
   for (const name of ['domParse','domSelect','domSelectOne','domText','domAttr','domInnerHtml','domOuterHtml',
                       'sha256','hmacSha256','md5','sha1','hmacSha1','aesDecrypt','hexEncode','hexDecode',
                       'base64Encode','base64Decode','base64EncodeHex','base64DecodeHex',
-                      'urlResolve','urlEncode','urlDecode','inflateRaw','gzipDecompress']) {
+                      'urlResolve','urlEncode','urlDecode','inflateRaw','gzipDecompress','extractNextJs']) {
     expose('__' + name, Object.freeze((...args) => {
       const result = bridge(name, stringify(args));
       if (result == null) throw Error('Invalid argument');
@@ -105,6 +105,7 @@ final class _Helpers {
     try {
       if (exhausted || _watch.elapsed >= _deadline || ++_calls > 4096 || encoded.length > 4 << 20) _limit();
       final args = decodeMangaRemoteJson(encoded) as List<Object?>;
+      if (name == 'extractNextJs') return _extractNextJs(args.single as String);
       final value = _invoke(name, args);
       final result = jsonEncode(value);
       if (result.length > 4 << 20) _limit();
@@ -112,6 +113,113 @@ final class _Helpers {
     } catch (_) {
       return null;
     }
+  }
+
+  // 先拼接 Flight 字符串，单条记录可能跨多次 push。只读字面量，不执行页面脚本。
+  String _flightChunks(String input) {
+    final prefix = RegExp(r'''\bself\.__next_f\.push\s*\(\s*\[\s*\d+\s*,\s*["']''');
+    final suffix = RegExp(r'\s*\]\s*\)');
+    final escapes = RegExp(r'\\x([\da-fA-F]{2})|\\.|"');
+    final chunks = StringBuffer();
+    var end = 0;
+    for (final match in prefix.allMatches(input).take(4096)) {
+      if (_watch.elapsed >= _deadline) _limit();
+      if (match.start < end) continue;
+      final quote = input.codeUnitAt(match.end - 1);
+      end = match.end;
+      while (end < input.length && input.codeUnitAt(end) != quote) {
+        end += input.codeUnitAt(end) == 92 ? 2 : 1;
+      }
+      if (end >= input.length) break;
+      if (suffix.matchAsPrefix(input, end + 1) == null) continue;
+      var body = input.substring(match.end, end);
+      if (quote == 39 || body.contains(r'\x') || body.contains(r"\'")) {
+        body = body.replaceAllMapped(escapes, (token) {
+          if (_watch.elapsed >= _deadline) _limit();
+          if (token[1] != null) return '\\u00${token[1]}';
+          return switch (token[0]) {
+            '"' => r'\"',
+            r"\'" => "'",
+            _ => token[0]!,
+          };
+        });
+      }
+      try {
+        chunks.write(jsonDecode('"$body"') as String);
+      } on FormatException {
+        // 损坏的块不影响后面的独立记录。
+      }
+    }
+    return chunks.toString();
+  }
+
+  String _extractNextJs(String input) {
+    const limit = 2 << 20;
+    final size = utf8.encode(input).length;
+    _bytes += size;
+    if (size > limit || _bytes > 8 << 20) _limit();
+    final result = StringBuffer('[');
+    var count = 0;
+    var total = 2; // 外层数组括号
+
+    // 单向扫描，跳过引号内的括号。限制深度后才交给 JSON 编解码器。
+    void collect(String text, {bool data = false}) {
+      final record = RegExp(r'[a-fA-F\d]+:');
+      var depth = 0;
+      var start = 0;
+      var quoted = false;
+      var tooDeep = false;
+      var attempts = 0;
+      for (var index = 0; index < text.length; index++) {
+        if (index % 16384 == 0 && _watch.elapsed >= _deadline) _limit();
+        final code = text.codeUnitAt(index);
+        if (!data && code == 10 && record.matchAsPrefix(text, index + 1) != null) {
+          // 上一行被截断时，从下一条 Flight 记录恢复。
+          depth = 0;
+          quoted = tooDeep = false;
+        } else if (quoted && code == 92) {
+          index++;
+        } else if (code == 34) {
+          quoted = !quoted;
+        } else if (!quoted && (code == 123 || code == 91)) {
+          if (depth++ == 0) start = index;
+          if (depth > 64) tooDeep = true;
+        } else if (!quoted && depth > 0 && (code == 125 || code == 93)) {
+          if (--depth != 0) continue;
+          if (data && (start != 0 || index != text.length - 1 || code != 125)) return;
+          if (++attempts > 4096) return;
+          if (tooDeep) {
+            tooDeep = false;
+            continue;
+          }
+          try {
+            final value = decodeMangaRemoteJson(text.substring(start, index + 1));
+            final encoded = jsonEncode(value);
+            total += utf8.encode(encoded).length + (count == 0 ? 0 : 1);
+            if (total > limit) return;
+            if (count > 0) result.write(',');
+            result.write(encoded);
+            if (++count == 128) return;
+          } on FormatException {
+            continue;
+          } on JsonUnsupportedObjectError {
+            // JSON 数值超出浮点范围时不能再编码。
+            continue;
+          }
+        }
+      }
+    }
+
+    final id = RegExp(r'''\s[iI][dD]\s*=\s*(?:"__NEXT_DATA__"|'__NEXT_DATA__'|__NEXT_DATA__(?=[\s>]))''');
+    for (final tag in RegExp(r'<script\b[^<>]*>', caseSensitive: false).allMatches(input)) {
+      if (_watch.elapsed >= _deadline) _limit();
+      if (!id.hasMatch(tag[0]!)) continue;
+      final end = input.indexOf(RegExp(r'</script\s*>', caseSensitive: false), tag.end);
+      if (end >= 0) collect(input.substring(tag.end, end).trim(), data: true);
+      break;
+    }
+    if (total <= limit) collect(_flightChunks(input));
+    return (result..write(']')).toString();
   }
 
   String _hex(Uint8List bytes) {
@@ -556,8 +664,9 @@ final class MangaScriptExecutor {
     MangaPluginPackage package,
     MangaPluginSourceDef source,
     String entrypoint,
-    Map<String, dynamic> input,
-  ) async {
+    Map<String, dynamic> input, {
+    MangaSnapshotCache? cache,
+  }) async {
     final manifest = package.manifest;
     if (!manifest.sources.contains(source) || !source.capabilities.any((item) => item.name == entrypoint)) {
       throw _restricted;
@@ -628,7 +737,7 @@ final class MangaScriptExecutor {
               : data;
         case NeedHttp(:final plan):
           continuation = result.continuation;
-          final response = await _send(budget, manifest, source, plan, 'metadata');
+          final response = await _send(budget, manifest, source, plan, 'metadata', cache: cache);
           try {
             final body = switch (plan.responseEncoding) {
               'utf-8' => utf8.decode(response.bytes),
@@ -685,7 +794,7 @@ final class MangaScriptExecutor {
   }) async {
     const catalog = {
       MangaPluginCapability.popular, MangaPluginCapability.latest,
-      MangaPluginCapability.search, MangaPluginCapability.details,
+      MangaPluginCapability.search, MangaPluginCapability.details, MangaPluginCapability.resolveLink,
     };
     final cover = request.purpose == MangaPurpose.browse && source.capabilities.any(catalog.contains);
     if (!package.manifest.sources.contains(source) || !cover && !source.capabilities.contains(MangaPluginCapability.pages)) {
@@ -696,12 +805,20 @@ final class MangaScriptExecutor {
     return result.bytes;
   }
 
-  Future<MangaRemoteResponse> _send(_Budget budget, MangaPluginManifest manifest, MangaPluginSourceDef source, MangaHttpPlan plan, String purpose) =>
+  Future<MangaRemoteResponse> _send(
+    _Budget budget,
+    MangaPluginManifest manifest,
+    MangaPluginSourceDef source,
+    MangaHttpPlan plan,
+    String purpose, {
+    MangaSnapshotCache? cache,
+  }) =>
       _http.script(
         budget.request,
         manifest,
         plan,
         sourceId: source.instanceId,
+        cache: cache,
         image: purpose == 'image',
         timeout: budget.left,
         challenge: (uri, method) {
@@ -717,9 +834,6 @@ final class MangaScriptExecutor {
         },
         authorize: (uri, method, now) {
           if (_closed) throw _cancelled;
-          if (uri.toString().length > 8192 || !manifest.network.any((rule) => rule.allows(uri, method, purpose))) {
-            throw _restricted;
-          }
           if (budget.calls >= budget.maxCalls) throw _limit;
           final pacing = manifest.pacing;
           final window = _windows.putIfAbsent(manifest.id, () => []);
@@ -752,6 +866,35 @@ const _invalidResult = MangaRemoteException('漫画扩展或图源数据无效',
 final _safeKey = RegExp(r'^[a-zA-Z0-9_:.~-]{1,512}$');
 
 bool validMangaScriptKey(String key) => _safeKey.hasMatch(key);
+
+// 粘贴的是站点页面，路径可以不同于 API。后续 NeedHttp 仍逐跳按完整规则授权。
+Uri? parseMangaScriptLink(MangaPluginManifest manifest, String url) {
+  if (url.length > 8192 || !validMangaHttpAuthority(url) || url.contains(RegExp(r'[\s\\\x00-\x1f\x7f]'))) {
+    return null;
+  }
+  final uri = Uri.tryParse(url);
+  if (uri == null) return null;
+  final target = uri.removeFragment();
+  return manifest.network.any((rule) => rule.purpose == 'metadata' && rule.allowsOrigin(target)) ? uri : null;
+}
+
+({String? mangaKey, MangaRemoteCatalogPage? catalog}) decodeMangaScriptLink(
+  MangaPluginManifest manifest,
+  Object? value,
+) {
+  if (value == null) return (mangaKey: null, catalog: const MangaRemoteCatalogPage(items: []));
+  if (value is Map<String, Object?> && value.containsKey('items')) {
+    if (value.keys.any((key) => key != 'items' && key != 'nextCursor')) throw _invalidResult;
+    return (mangaKey: null, catalog: decodeMangaScriptCatalog(manifest, value));
+  }
+  final key = switch (value) {
+    String key => key,
+    {'mangaKey': final String key} || {'key': final String key} when value.length == 1 => key,
+    _ => throw _invalidResult,
+  };
+  if (!validMangaScriptKey(key)) throw _invalidResult;
+  return (mangaKey: key, catalog: null);
+}
 
 bool _validText(String text, {int maxLength = 512}) {
   if (!safeMangaRemoteText(text, maxLength: maxLength)) return false;

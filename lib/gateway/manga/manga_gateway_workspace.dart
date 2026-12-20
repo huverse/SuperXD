@@ -604,6 +604,15 @@ final class _RemoteWorkspace extends _ExtensionService
   Future<void> removeRemoteServer(String instanceId) => _change(instanceId, null);
 
   @override
+  Future<List<MangaPluginFilterDef>> sourceFilters(String instanceId, {Future<void>? cancel}) async {
+    if (!_isJs(instanceId)) return const [];
+    final binding = await _binding(instanceId);
+    final connector = binding.connector as _ScriptConnector;
+    if (!connector.source.capabilities.contains(MangaPluginCapability.filters)) return connector.source.filters;
+    return binding.use((stop) => connector.loadFilters(stop, _clock), cancel: cancel);
+  }
+
+  @override
   Future<MangaRemoteCatalogPage> browseRemote(String instanceId, {String query = '', String? cursor}) async {
     if (query.length > 512) {
       throw const MangaRemoteException('搜索内容过长', code: MangaErrorCode.budgetExceeded);

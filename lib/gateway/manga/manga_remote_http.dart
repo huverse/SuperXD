@@ -14,6 +14,35 @@ import 'package:superxd/domain/network_policy.dart';
 
 typedef MangaRemoteResponse = ({Uint8List bytes, Map<String, String> headers, Uri uri, int statusCode});
 
+typedef _SnapshotKey = (String, String, String);
+
+/// 仅同一图源、同一次单书同步可读。保留原始字节，整轮最多容纳详情入口的全部响应体。
+final class MangaSnapshotCache {
+  MangaSnapshotCache(this._request, this._sourceId);
+
+  final MangaRequest _request;
+  final String _sourceId;
+  final _responses = <_SnapshotKey, MangaRemoteResponse>{};
+  int _remaining = 16 << 20;
+
+  _SnapshotKey _key(Uri uri, Map<String, String> outgoing, String encoding) {
+    // _headers 已将头名转成小写。保留值的大小写，按实际发送的会话头区分。
+    final names = outgoing.keys.toList()..sort();
+    return (uri.toString(), jsonEncode([for (final name in names) [name, outgoing[name]]]), encoding);
+  }
+
+  void _save(_SnapshotKey key, MangaRemoteResponse response) {
+    if (response.bytes.length > _remaining || response.headers['cf-mitigated']?.toLowerCase() == 'challenge') return;
+    _remaining -= response.bytes.length;
+    _responses[key] = response;
+  }
+
+  void dispose() {
+    _responses.clear();
+    _remaining = 0;
+  }
+}
+
 enum _Payload { metadata, image, archive }
 
 // 读到足够的错误页前缀后立即取消流。成功图片仍须完整读取并校验长度。
@@ -27,6 +56,8 @@ typedef _Script = ({
   MangaPluginManifest manifest,
   String sourceId,
   Duration timeout,
+  MangaSnapshotCache? cache,
+  String responseEncoding,
   Duration? Function(Uri, String, DateTime) authorize,
   MangaChallengeRequest? Function(Uri, String) challenge,
 });
@@ -117,6 +148,7 @@ final class MangaRemoteHttp {
     MangaPluginManifest manifest,
     MangaHttpPlan plan, {
     String? sourceId,
+    MangaSnapshotCache? cache,
     required bool image,
     required Duration timeout,
     required Duration? Function(Uri, String, DateTime) authorize,
@@ -133,6 +165,9 @@ final class MangaRemoteHttp {
     false,
     script: (
       manifest: manifest, sourceId: sourceId ?? manifest.id,
+      cache: !image && plan.method == 'GET' && cache != null &&
+          identical(cache._request, request) && cache._sourceId == sourceId ? cache : null,
+      responseEncoding: plan.responseEncoding,
       timeout: timeout, authorize: authorize, challenge: challenge,
     ),
   );
@@ -274,9 +309,23 @@ final class MangaRemoteHttp {
         ?outgoing['cookie'],
       }..remove('');
       var redirects = 0;
+      final cache = script?.cache;
+      _SnapshotKey? cacheKey;
       while (true) {
         _checkPolicy(purpose, cover);
         final direct = _directAllowed(config, uri);
+        if (script != null) {
+          final kind = payload == _Payload.image ? 'image' : 'metadata';
+          if (uri.toString().length > 8192 || !script.manifest.network.any((rule) => rule.allows(uri, method, kind))) {
+            throw const MangaRemoteException('扩展请求不在允许范围内', code: MangaErrorCode.restricted);
+          }
+          if (cache != null && redirects == 0) {
+            if (_closed) throw _cancelled;
+            cacheKey = cache._key(uri, outgoing, script.responseEncoding);
+            final cached = cache._responses[cacheKey];
+            if (cached != null) return cached;
+          }
+        }
         if (uri.origin != origin) {
           if (sameOriginOnly || _containsCredential(uri, credentials)) throw _unsafe;
           if (scriptHeaders != null) {
@@ -401,6 +450,8 @@ final class MangaRemoteHttp {
               statusCode: response.statusCode, challenge: challenge);
           }
           _checkResponse(response, payload, script != null);
+          // 元数据传输已限 2 MiB，且通过 2xx、完整性与验证页检查。跳转仍逐跳重新请求。
+          if (cacheKey != null && redirects == 0) cache!._save(cacheKey, response);
           return response;
         }
         // 写入被重定向时不能把目标页的 200 当成进度已生效。
