@@ -66,6 +66,7 @@ Future<MangaExtensionCatalog> buildMangaCatalog({
       'id': item.id, 'name': item.name, 'version': item.version.toString(),
       'url': item.url.toString(), 'sha256': item.sha256, 'size': item.size,
       'minAppBuild': item.minAppBuild, 'apiVersion': item.apiVersion, 'withdrawn': true,
+      if (item.languages.isNotEmpty) 'languages': item.languages,
     });
   }
   final files = <String, File>{};
@@ -91,6 +92,7 @@ Future<MangaExtensionCatalog> buildMangaCatalog({
       'id': manifest.id, 'name': manifest.name, 'version': manifest.version.toString(),
       'url': '$origin/plugins/${package.sha256}.sxdmanga', 'sha256': package.sha256, 'size': package.bytes.length,
       'minAppBuild': manifest.minAppBuild, 'apiVersion': manifest.apiVersion,
+      'languages': {for (final source in manifest.sources) source.language.toLowerCase()}.toList()..sort(),
     });
   }
   entries.sort((a, b) {

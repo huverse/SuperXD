@@ -9,6 +9,7 @@ const source = read('ets/plugins/SuperXdMangaOAuthPlugin.ets');
 const script = stripTypeScriptTypes(source.replace(/^import [^;]+;/gm, '').replace(/^export /gm, ''));
 const action = 'ohos.want.action.viewData';
 const callback = 'superxd-manga://oauth/mangabaka?code=synthetic&state=nonce';
+const addRepo = 'superxd-manga://add-repo?url=' + encodeURIComponent('https://repo.example.com/catalog.json');
 
 const setup = () => {
   const events = [];
@@ -55,6 +56,21 @@ test('漫画授权冷启动只领取一次，Dart 就绪后热启动直接交付
   }
 });
 
+test('仓库链接冷启动只领取一次，热启动原样交付指纹和编码后的目录地址', () => {
+  const { plugin, events, attach, take } = setup();
+  const want = { action, uri: addRepo, parameters: { route: 'nav.today' } };
+  assert.equal(plugin.consume(want), true);
+  assert.equal(want.uri, '');
+  assert.equal(Object.keys(want.parameters).length, 0);
+  attach();
+  assert.equal(take(), addRepo);
+  assert.equal(take(), null);
+  const uri = addRepo + '&fingerprint=' + 'AB'.repeat(32);
+  assert.equal(plugin.consume({ action, uri }), true);
+  assert.deepEqual(events, [['callback', uri]]);
+  assert.equal(take(), null);
+});
+
 test('引擎已挂载但 Dart 未就绪时先暂存，超时或卸载后清除', () => {
   const { plugin, events, attach, take, expire } = setup();
   attach();
@@ -84,6 +100,14 @@ test('拒收非法协议、伪造来源和非授权动作，错误输入不覆�
     callback + '\n&state=duplicate',
     callback + 'x'.repeat(8192),
     'superxd-manga://oauth/mangabaka',
+    addRepo.replace('superxd-manga:', 'http:'),
+    addRepo.replace('add-repo', 'user@add-repo'),
+    addRepo.replace('add-repo', 'add-repo:443'),
+    addRepo.replace('add-repo', 'add-repo/other'),
+    addRepo.replace('?', '#'),
+    addRepo + '\n',
+    addRepo + 'x'.repeat(8192),
+    'superxd-manga://add-repo?',
   ];
   const reject = () => {
     for (const uri of invalid) plugin.consume({ action, uri });
@@ -99,10 +123,11 @@ test('拒收非法协议、伪造来源和非授权动作，错误输入不覆�
   assert.doesNotMatch(source, /hilog|console\.|[Ll]og\./);
 });
 
-test('EntryAbility 先拦截漫画 OAuth 链接，再分发其它 Want', () => {
+test('EntryAbility 先拦截漫画 OAuth 和仓库链接，再分发其它 Want', () => {
   const ability = JSON.parse(read('module.json5')).module.abilities.find(item => item.name === 'EntryAbility');
   assert.deepEqual(ability.skills.find(skill => skill.actions.includes(action)), {
-    actions: [action], entities: ['entity.system.browsable'], uris: [{ scheme: 'superxd-manga', host: 'oauth' }],
+    actions: [action], entities: ['entity.system.browsable'],
+    uris: [{ scheme: 'superxd-manga', host: 'oauth' }, { scheme: 'superxd-manga', host: 'add-repo' }],
   });
   const entry = read('ets/entryability/EntryAbility.ets');
   assert.match(entry, /onCreate\(want:[^}]*this\.mangaOAuth\.consume\(want\)/);

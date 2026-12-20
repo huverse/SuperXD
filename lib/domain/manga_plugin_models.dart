@@ -53,6 +53,43 @@ final class MangaRepoSigningKey {
   int get hashCode => Object.hash(keyId, publicKey);
 }
 
+final class MangaAddRepoLink {
+  const MangaAddRepoLink({required this.url, this.fingerprint});
+
+  final Uri url;
+  final String? fingerprint;
+}
+
+/// 深链只提供待检查的地址和可选指纹，不代表用户已信任该仓库。
+MangaAddRepoLink? parseMangaAddRepoLink(Uri uri) {
+  try {
+    if (uri.scheme != 'superxd-manga' ||
+        uri.authority != 'add-repo' ||
+        uri.path.isNotEmpty && uri.path != '/' ||
+        uri.hasFragment ||
+        uri.toString().length > 4096) {
+      return null;
+    }
+    final params = uri.queryParametersAll;
+    // 禁止重复参数和同时传入两个指纹别名，避免不同接收端挑选不同值。
+    if (!const {'url', 'fingerprint', 'fp'}.containsAll(params.keys) ||
+        params.values.any((values) => values.length != 1) ||
+        params.containsKey('fingerprint') && params.containsKey('fp')) {
+      return null;
+    }
+    final url = _publicUri(params['url']?.single);
+    if (url.host.endsWith('.lan')) return null;
+    final raw = params['fingerprint']?.single ?? params['fp']?.single;
+    if (raw == null || raw.isEmpty) return MangaAddRepoLink(url: url);
+    if (raw.length > 128 || _unsafe.hasMatch(raw)) return null;
+    final fingerprint = MangaRepoSigningKey.normalizeFingerprint(raw);
+    if (fingerprint == null) return null;
+    return MangaAddRepoLink(url: url, fingerprint: fingerprint);
+  } on FormatException {
+    return null;
+  }
+}
+
 typedef MangaVerifiedEnvelope = ({Uint8List payload, MangaRepoSigningKey signer, bool official});
 
 abstract interface class MangaSignedEnvelopeVerifier {
@@ -764,6 +801,7 @@ final class MangaCatalogPlugin {
     this.withdrawn = false,
     this.minAppBuild = 0,
     this.apiVersion = 1,
+    this.languages = const [],
   });
   final String id;
   final String name;
@@ -774,6 +812,7 @@ final class MangaCatalogPlugin {
   final bool withdrawn;
   final int minAppBuild;
   final int apiVersion;
+  final List<String> languages;
 }
 
 final class MangaExtensionCatalog {
@@ -821,6 +860,7 @@ final class MangaExtensionCatalog {
         withdrawn: _flag(row, 'withdrawn'),
         minAppBuild: _integer(row['minAppBuild'] ?? 0),
         apiVersion: _integer(row['apiVersion'] ?? 1, min: 1),
+        languages: row.containsKey('languages') ? _catalogLanguages(row['languages']) : const [],
       );
       if (!item.withdrawn) {
         if (current.containsKey(id)) _invalid();
@@ -848,6 +888,7 @@ final _unsafePath = RegExp(
 final _package = RegExp(r'^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+$');
 final _stable = RegExp(r'^[a-z][a-z0-9_-]*$');
 final _field = RegExp(r'^[a-zA-Z][a-zA-Z0-9_-]*$');
+final _languageTag = RegExp(r'^[a-z]+(?:-[a-z0-9]+)*$');
 
 Never _invalid() => throw const FormatException('漫画扩展清单或目录无效');
 
@@ -895,6 +936,16 @@ String _text(Object? input, int max) =>
 String _pluginId(Object? data) {
   final id = _text(data, 80);
   return _package.hasMatch(id) ? id : _invalid();
+}
+
+List<String> _catalogLanguages(Object? data) {
+  final tags = <String>{};
+  for (final item in _list(data, 16)) {
+    final tag = _text(item, 24).toLowerCase();
+    if (!_languageTag.hasMatch(tag)) _invalid();
+    tags.add(tag);
+  }
+  return List.unmodifiable(tags);
 }
 
 String _unique(Object? value, Set<String> seen, RegExp pattern) {

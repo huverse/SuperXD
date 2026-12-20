@@ -8,6 +8,7 @@ import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -19,6 +20,7 @@ import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
@@ -93,9 +95,21 @@ class _Workspace extends Fake with MangaBatchWrites implements MangaChallengeBri
   final bookmarks = <int, bool>{};
   final queued = <int>[];
   int? failChapter;
+  Completer<MangaRecord>? nextRead;
+  Completer<void>? chapterWrite;
+  final readerPrefs = Completer<MangaReaderPreferences>();
 
   @override
-  Future<MangaRecord> manga(int mangaId) async => MangaRecord(
+  Future<MangaReaderPreferences> readerPreferences() => readerPrefs.future;
+
+  @override
+  Future<MangaRecord> manga(int mangaId) async {
+    final pending = nextRead;
+    nextRead = null;
+    return pending == null ? record(mangaId) : pending.future;
+  }
+
+  MangaRecord record(int mangaId) => MangaRecord(
     id: mangaId,
     totalCount: 320,
     unreadCount: complete ? 0 : 318,
@@ -155,6 +169,7 @@ class _Workspace extends Fake with MangaBatchWrites implements MangaChallengeBri
 
   @override
   Future<void> setChapter(int chapterId, {bool? read, bool? bookmark}) async {
+    await chapterWrite?.future;
     if (failChapter == chapterId) throw StateError('写入失败');
     if (read != null) readChanges.add((chapterId, read));
     if (bookmark != null) bookmarks[chapterId] = bookmark;
@@ -406,6 +421,95 @@ void main() {
     expect(workspace.filter.bookmarked, MangaFilter.any);
     expect(workspace.filter.sort, MangaChapterSort.number);
     expect(workspace.excluded, isEmpty);
+  });
+
+  testWidgets('阅读器返回后逐帧检查继续阅读和章节操作，回读完成直接切到重读', (tester) async {
+    await open(tester, recent: true);
+    final primary = find.ancestor(of: find.text('继续阅读'), matching: find.byType(FilledButton));
+    await tester.tap(primary);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.byType(MangaReaderPage, skipOffstage: false), findsOneWidget);
+    final pending = workspace.nextRead = Completer<MangaRecord>();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    // 让控制器在退场完成后才收尾，随后挂起详情页的本机回读。
+    workspace.readerPrefs.complete(const MangaReaderPreferences());
+    await tester.pump();
+    expect(workspace.nextRead, isNull);
+    for (var frame = 0; frame < 12; frame++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(tester.widget<FilledButton>(primary).onPressed, isNotNull, reason: '返回后第 $frame 帧');
+      expect(find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '筛选与排序' && w.onPressed != null), findsOneWidget);
+      final batch = find.ancestor(of: find.text('批量选择'), matching: find.byWidgetPredicate((w) => w is TextButton && w.enabled));
+      expect(batch, findsOneWidget);
+      for (final label in ['已入架', '分类', '追踪', '分享', '章节 0']) {
+        final action = find.ancestor(of: find.text(label), matching: find.byType(InkWell));
+        expect(tester.widget<InkWell>(action.first).onTap, isNotNull, reason: label);
+      }
+    }
+    workspace.complete = true;
+    pending.complete(workspace.record(1));
+    await tester.pumpAndSettle();
+    expect(primary, findsNothing);
+    final restart = find.ancestor(of: find.text('重读'), matching: find.byType(FilledButton));
+    expect(tester.widget<FilledButton>(restart).enabled, isTrue);
+  });
+
+  testWidgets('回读期间双击只打开一次阅读器，退出后较早的回读不能覆盖新进度', (tester) async {
+    await open(tester, recent: true);
+    final old = workspace.record(1);
+    final filtering = workspace.nextRead = Completer<MangaRecord>();
+    await tap(tester, '筛选与排序');
+    await tap(tester, '应用');
+    expect(workspace.nextRead, isNull);
+    final primary = find.ancestor(of: find.text('继续阅读'), matching: find.byType(FilledButton));
+    final read = tester.widget<FilledButton>(primary).onPressed!;
+    read();
+    read();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    final reader = find.byType(MangaReaderPage, skipOffstage: false);
+    expect(tester.widget<MangaReaderPage>(reader).chapterId, 65);
+    workspace.complete = true;
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    workspace.readerPrefs.complete(const MangaReaderPreferences());
+    await tester.pumpAndSettle();
+    expect(find.text('重读'), findsOneWidget);
+    filtering.complete(old);
+    await tester.pumpAndSettle();
+    expect(find.text('重读'), findsOneWidget);
+  });
+
+  testWidgets('章节写入和回读不禁用主按钮，写入前开始的旧回读不能覆盖新进度', (tester) async {
+    await open(tester, recent: true);
+    final old = workspace.record(1);
+    final pending = workspace.nextRead = Completer<MangaRecord>();
+    await tap(tester, '筛选与排序');
+    await tap(tester, '应用');
+    expect(workspace.nextRead, isNull);
+    final write = workspace.chapterWrite = Completer<void>();
+    await tester.drag(find.text('章节 0'), const Offset(100, 0));
+    await tester.pumpAndSettle();
+    final primary = find.ancestor(of: find.text('继续阅读'), matching: find.byType(FilledButton));
+    expect(tester.widget<FilledButton>(primary).enabled, isTrue);
+    final newer = workspace.nextRead = Completer<MangaRecord>();
+    write.complete();
+    await tester.pumpAndSettle();
+    expect(workspace.readChanges, [(0, true)]);
+    expect(workspace.nextRead, isNull);
+    expect(tester.widget<FilledButton>(primary).enabled, isTrue);
+    expect(find.text('已标记已读'), findsNothing);
+    workspace.complete = true;
+    newer.complete(workspace.record(1));
+    await tester.pumpAndSettle();
+    expect(find.text('已标记已读'), findsOneWidget);
+    expect(find.text('重读'), findsOneWidget);
+    pending.complete(old);
+    await tester.pumpAndSettle();
+    expect(find.text('重读'), findsOneWidget);
+    expect(workspace.offsets, [0, 0]);
   });
 
   testWidgets('阅读器系统栏收起再恢复，详情的顶栏、封面和继续阅读位置保持不动', (tester) async {

@@ -178,9 +178,9 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
     }
   }
 
-  Widget _row(List<MangaCategory> rows, int index, bool enabled) {
+  Widget _row(List<MangaCategory> rows, int index) {
     final category = rows[index];
-    final editable = enabled && !category.isDefault;
+    final editable = _saving == null && !category.isDefault;
     final muted = CampusPalette.of(context).onSurfaceVariant;
     return CampusSurface(
       key: ValueKey(category.id),
@@ -232,8 +232,7 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
     future: _rows ??= _read(),
     builder: (context, snapshot) {
       final rows = snapshot.data;
-      final enabled =
-          snapshot.connectionState == ConnectionState.done && _saving == null;
+      final loading = snapshot.connectionState != ConnectionState.done;
       return Scaffold(
         appBar: AppBar(
           title: const Text('分类管理'),
@@ -245,13 +244,16 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
           actions: [
             Padding(
               padding: const EdgeInsets.only(right: CampusGap.small),
-              child: CampusGlassCircleButton(
-                label: '新建分类',
-                size: 44,
-                onPressed: enabled && rows != null ? () => _edit(rows) : null,
-                icon: _saving == 0
-                    ? const CampusLoader(size: 24)
-                    : const CampusIcon(CampusIcons.add),
+              child: mangaReloadGuard(
+                loading: loading,
+                child: CampusGlassCircleButton(
+                  label: '新建分类',
+                  size: 44,
+                  onPressed: _saving == null && rows != null ? () => _edit(rows) : null,
+                  icon: _saving == 0
+                      ? const CampusLoader(size: 24)
+                      : const CampusIcon(CampusIcons.add),
+                ),
               ),
             ),
           ],
@@ -271,10 +273,13 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
                 : Center(
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 720),
-                      child: ListView.builder(
-                        padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
-                        itemCount: rows.length,
-                        itemBuilder: (context, index) => _row(rows, index, enabled),
+                      child: mangaReloadGuard(
+                        loading: loading,
+                        child: ListView.builder(
+                          padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
+                          itemCount: rows.length,
+                          itemBuilder: (context, index) => _row(rows, index),
+                        ),
                       ),
                     ),
                   ),

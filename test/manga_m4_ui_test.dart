@@ -11,6 +11,7 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
@@ -46,14 +47,19 @@ const _source = MangaSourceDescriptor(
   ],
 );
 
-MangaPluginManifest _manifest(int version) => MangaPluginManifest.decode({
-  'id': 'sample.catalog',
-  'name': '合成扩展',
+MangaPluginManifest _manifest(int version, {
+  String id = 'sample.catalog',
+  String name = '合成扩展',
+  String language = 'all',
+  bool expand = true,
+}) => MangaPluginManifest.decode({
+  'id': id,
+  'name': name,
   'apiVersion': 1,
   'version': '$version.0.0',
   'license': 'MIT',
   'network': [
-    for (final origin in ['https://a.example.org', if (version > 1) 'https://b.example.org'])
+    for (final origin in ['https://example.com', if (version > 1 && expand) 'https://repo.example.com'])
       {
         'origin': origin,
         'pathPrefix': '/books',
@@ -66,7 +72,7 @@ MangaPluginManifest _manifest(int version) => MangaPluginManifest.decode({
       'name': '合成书库',
       'stableId': 'books',
       'rating': 'teen',
-      'language': 'all',
+      'language': language,
       'capabilities': ['search'],
       'preferences': [
         {'id': 'auth', 'label': '认证', 'sensitive': true, 'type': 'text'},
@@ -91,7 +97,7 @@ class _Bridge implements MangaChallengeBridgePort {
     return MangaChallengeOutcome(
       completed: true,
       session: MangaChallengeSession.sanitize(
-        rawCookies: const {'a.example.org': 'synthetic'},
+        rawCookies: const {'example.com': 'synthetic'},
         allowedHosts: request.allowedHosts,
       ),
     );
@@ -173,7 +179,7 @@ class _Workspace extends Fake with MangaBatchWrites {
   Future<void> touchSource(String instanceId) async {}
   @override
   Future<void> saveSourceSession(String sourceId, MangaChallengeSession session) async {
-    expect(session.cookieForHost('a.example.org'), 'synthetic');
+    expect(session.cookieForHost('example.com'), 'synthetic');
     sessions.add(sourceId);
   }
   @override
@@ -269,7 +275,7 @@ class _Workspace extends Fake with MangaBatchWrites {
             id: 'sample.catalog',
             name: '合成扩展',
             version: const MangaPluginVersion(2, 0, 0),
-            url: Uri.parse('https://a.example.org/item'),
+            url: Uri.parse('https://example.com/item'),
             sha256: '0' * 64,
             size: 200,
           ),
@@ -429,7 +435,7 @@ class _Workspace extends Fake with MangaBatchWrites {
           challenge: MangaChallengeRequest(
             sourceId: instanceId,
             sourceName: '合成书库',
-            targetUrl: Uri.parse('https://a.example.org/books'),
+            targetUrl: Uri.parse('https://example.com/books'),
             reason: MangaChallengeReason.interaction,
           ),
         );
@@ -516,6 +522,73 @@ class _Workspace extends Fake with MangaBatchWrites {
   }
 }
 
+class _Extensions extends _Workspace {
+  static const entries = [
+    ('sample.books', '星图', 'zh'),
+    ('sample.library', 'North', 'en'),
+    ('sample.review', '新月', 'zh'),
+    ('sample.ocean', 'Ocean', 'en'),
+  ];
+  final calls = <String>[];
+  final installed = <String, MangaInstalledPluginSummary>{};
+  final pause = Completer<void>();
+  String? fail;
+  int reads = 0;
+  int approvals = 0;
+
+  _Extensions() {
+    for (final (id, name, language) in entries.take(3)) {
+      installed[id] = MangaInstalledPluginSummary(
+        repoId: 'catalog', enabled: true,
+        manifest: _manifest(1, id: id, name: name, language: language),
+      );
+    }
+  }
+
+  @override
+  Future<List<MangaInstalledPluginSummary>> installedPlugins() async => installed.values.toList();
+
+  @override
+  Future<List<MangaExtensionRepoSummary>> extensionRepos() async {
+    reads++;
+    return [
+      MangaExtensionRepoSummary(
+        id: 'catalog',
+        url: Uri.parse('https://repo.example.com/catalog.json'),
+        plugins: [
+          for (final (id, name, language) in entries)
+            MangaCatalogPlugin(
+              id: id, name: name, languages: [language],
+              version: const MangaPluginVersion(2, 0, 0),
+              url: Uri.parse('https://repo.example.com/$id.sxdmanga'),
+              sha256: '0' * 64, size: 200,
+            ),
+        ],
+      ),
+    ];
+  }
+
+  @override
+  Future<void> installPlugin(String repoId, String pluginId, {MangaPluginVersion? expectedVersion}) async {
+    calls.add(pluginId);
+    if (calls.length == 2) await pause.future;
+    if (fail == pluginId) throw StateError('不可回显的合成错误');
+    final old = installed[pluginId]!.manifest;
+    final next = _manifest(
+      2, id: old.id, name: old.name, language: old.sources.single.language, expand: pluginId == 'sample.review',
+    );
+    if (repoId != 'catalog' || next.version != expectedVersion) throw StateError('目录已更改');
+    final diff = next.scope.difference(old.scope);
+    installed[pluginId] = MangaInstalledPluginSummary(
+      repoId: repoId, enabled: true, manifest: diff.isEmpty ? next : old,
+      pendingUpgrade: diff.isEmpty ? null : next, pendingExpandedScope: diff.isEmpty ? null : diff,
+    );
+  }
+
+  @override
+  Future<void> approvePluginUpgrade(String pluginId, {MangaPluginVersion? expectedVersion}) async => approvals++;
+}
+
 class _QueueWorkspace extends Fake implements MangaWorkspacePort {
   final events = StreamController<List<MangaDownloadTask>>();
   final tasks = [
@@ -591,6 +664,193 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  const address = 'https://repo.example.com/catalog.json';
+  Future<void> listenForRepo(WidgetTester tester, MangaTestRuntime runtime, _RepoLinks port) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final context = tester.element(find.byType(Navigator).first);
+    final inbox = MangaOAuthInbox(
+      canConsume: () => tester.binding.lifecycleState == AppLifecycleState.resumed,
+      openService: () async => runtime.manga,
+      onResult: (message) => fail('不应当作授权回调'),
+      onAddRepo: (link) => openMangaAddRepoLink(
+        context, runtime, runtime.manga, link,
+        canConsume: () => tester.binding.lifecycleState == AppLifecycleState.resumed,
+      ),
+    );
+    addTearDown(port.events.close);
+    addTearDown(inbox.dispose);
+    await inbox.listen(port);
+  }
+
+  testWidgets('仓库深链取消不写入，明确确认后才固定本次验签公钥', (tester) async {
+    workspace.official = false;
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold(body: Text('原页面'))));
+    final port = _RepoLinks();
+    await listenForRepo(tester, runtime, port);
+    final link = Uri(scheme: 'superxd-manga', host: 'add-repo', queryParameters: {
+      'url': address, 'fingerprint': workspace.signer.fingerprint.toLowerCase(),
+    });
+    port.events.add(link);
+    await tester.pumpAndSettle();
+    expect(workspace.expectedFingerprint, workspace.signer.fingerprint);
+    expect(find.text('信任第三方扩展仓库？'), findsOneWidget);
+    expect(find.text('合成仓库'), findsOneWidget);
+    expect(find.text('包含 1 个扩展'), findsOneWidget);
+    expect(find.text(workspace.signer.formattedFingerprint), findsOneWidget);
+    expect(workspace.repos, isEmpty);
+    port.events.add(link);
+    await tap(tester, '取消');
+    expect(find.text('原页面'), findsOneWidget);
+    expect(workspace.inspections, 1);
+    expect(workspace.repos, isEmpty);
+    expect(workspace.pinnedKey, isNull);
+    port.events.add(link);
+    await tester.pumpAndSettle();
+    await tap(tester, '信任并添加');
+    expect(workspace.repos, [Uri.parse(address)]);
+    expect(workspace.pinnedKey, workspace.signer);
+    expect(find.text('已添加扩展仓库'), findsOneWidget);
+    expect(find.text('原页面'), findsOneWidget);
+  });
+
+  testWidgets('仓库深链先解锁再检查，后台返回复用现有锁，不重复询问密码', (tester) async {
+    final locked = _LockedRepoWorkspace();
+    final runtime = MangaTestRuntime(MangaService(workspace: locked, publisher: _Publisher()));
+    addTearDown(runtime.manga.dispose);
+    final port = _RepoLinks();
+    final link = Uri(scheme: 'superxd-manga', host: 'add-repo', queryParameters: {'url': address});
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold()));
+    await listenForRepo(tester, runtime, port);
+    port.events.add(link);
+    await tester.pumpAndSettle();
+    expect(find.text('漫画已锁定'), findsOneWidget);
+    expect(locked.inspections, 0);
+    for (final digit in '0000'.split('')) {
+      await tap(tester, digit);
+    }
+    await tap(tester, '解锁');
+    expect(find.text('密码错误，请重试'), findsOneWidget);
+    expect(locked.inspections, 0);
+    Future<void> unlock() async {
+      for (final digit in '6789'.split('')) {
+        await tap(tester, digit);
+      }
+      await tap(tester, '解锁');
+    }
+    await unlock();
+    expect(locked.inspections, 1);
+    await tap(tester, '取消');
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaPage(runtime: runtime)));
+    await tester.pumpAndSettle();
+    await unlock();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    port.events.add(link);
+    await tester.pumpAndSettle();
+    expect(find.text('漫画已锁定'), findsOneWidget);
+    expect(locked.inspections, 1);
+    await unlock();
+    expect(locked.inspections, 2);
+    expect(find.text('添加官方扩展仓库？'), findsOneWidget);
+    await tap(tester, '同意并添加');
+    expect(locked.repos, [Uri.parse(address)]);
+    expect(locked.pinnedKey, isNull);
+    expect(find.byType(MangaPage), findsOneWidget);
+  });
+
+  Future<_Extensions> extensions(WidgetTester tester) async {
+    final plugins = _Extensions();
+    runtime = MangaTestRuntime(MangaService(workspace: plugins, publisher: _Publisher()));
+    addTearDown(runtime.manga.dispose);
+    await open(tester);
+    await tap(tester, '浏览');
+    await tap(tester, '扩展');
+    return plugins;
+  }
+
+  testWidgets('扩展支持中文、拼音首字母、英文、编号和已安装图源搜索，按语言筛选并重置', (tester) async {
+    final plugins = await extensions(tester);
+    final reads = plugins.reads;
+    Future<void> search(String value) async {
+      await tester.enterText(find.byType(TextField), value);
+      await tester.pumpAndSettle();
+    }
+    expect(find.text('搜索扩展'), findsOneWidget);
+    await tap(tester, '中文');
+    expect(find.text('星图'), findsOneWidget);
+    expect(find.text('North'), findsNothing);
+    expect(find.text('Ocean'), findsNothing);
+    expect(find.text('全部更新 (2)'), findsOneWidget);
+    await tap(tester, '英语');
+    expect(find.text('星图'), findsNothing);
+    expect(find.text('North'), findsOneWidget);
+    expect(find.text('Ocean'), findsOneWidget);
+    await tap(tester, '全部');
+    for (final keyword in ['星圖', 'ｘｔ', 'sample.books']) {
+      await search(keyword);
+      expect(find.text('星图'), findsOneWidget);
+      expect(find.text('North'), findsNothing);
+      expect(find.text('Ocean'), findsNothing);
+    }
+    await search('合成书库');
+    expect(find.text('North'), findsOneWidget);
+    expect(find.text('Ocean'), findsNothing);
+    await search('OCEAN');
+    expect(find.text('Ocean'), findsOneWidget);
+    await tap(tester, '中文');
+    expect(find.text('没有匹配的扩展'), findsOneWidget);
+    await tap(tester, '重置筛选');
+    expect(find.text('星图'), findsOneWidget);
+    expect(find.text('Ocean'), findsOneWidget);
+    expect(plugins.reads, reads);
+  });
+
+  testWidgets('全部更新逐个下载，两个生效，一个新增权限保留旧版待审', (tester) async {
+    final plugins = await extensions(tester);
+    final reads = plugins.reads;
+    await tester.tap(find.text('全部更新 (3)'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('更新中 1/3'), findsOneWidget);
+    await tester.tap(find.text('更新中 1/3'));
+    await tester.tap(find.text('星图'));
+    await tester.pump();
+    expect(find.text('启用扩展'), findsNothing);
+    expect(plugins.calls, ['sample.books', 'sample.library']);
+    plugins.pause.complete();
+    await tester.pumpAndSettle();
+    expect(plugins.calls, ['sample.books', 'sample.library', 'sample.review']);
+    expect(plugins.reads, reads + 1);
+    expect(plugins.approvals, 0);
+    expect(find.text('待审更新'), findsOneWidget);
+    expect(find.text('已更新 2 个扩展，1 个需确认新增权限'), findsOneWidget);
+    expect(plugins.installed['sample.review']!.manifest.version.major, 1);
+    expect(plugins.installed['sample.review']!.pendingUpgrade!.version.major, 2);
+    await tester.enterText(find.byType(TextField), 'NORTH');
+    await tester.pumpAndSettle();
+    expect(find.text('待审更新'), findsNothing);
+    expect(find.text('North'), findsOneWidget);
+  });
+
+  testWidgets('全部更新只处理筛选结果，部分失败继续并保留失败项', (tester) async {
+    final plugins = await extensions(tester);
+    plugins.fail = 'sample.books';
+    plugins.pause.complete();
+    await tap(tester, '中文');
+    await tap(tester, '全部更新 (2)');
+    expect(plugins.calls, ['sample.books', 'sample.review']);
+    expect(find.text('已更新 0 个扩展，1 个需确认新增权限，1 个更新失败'), findsOneWidget);
+    expect(find.text('全部更新 (1)'), findsOneWidget);
+    expect(find.textContaining('合成错误'), findsNothing);
+    expect(plugins.approvals, 0);
+  });
+
   testWidgets('扩展安装、启用、权限扩大均须用户确认，支持回退与卸载', (tester) async {
     await open(tester);
     await tap(tester, '浏览');
@@ -606,7 +866,7 @@ void main() {
     await tap(tester, '同意启用');
     expect(workspace.enabled, isTrue);
     await tap(tester, '添加签名仓库');
-    await tester.enterText(find.byType(TextField).first, 'https://repo.example.com/catalog.json');
+    await tester.enterText(find.widgetWithText(TextField, '仓库地址'), 'https://repo.example.com/catalog.json');
     await tap(tester, '检查仓库');
     expect(find.text('添加官方扩展仓库？'), findsOneWidget);
     expect(find.text('官方签名'), findsOneWidget);
@@ -633,7 +893,7 @@ void main() {
     expect(find.text('新增权限'), findsOneWidget);
     await tap(tester, '合成扩展');
     await tap(tester, '审核 2.0.0 新增权限');
-    expect(find.textContaining('b.example.org'), findsOneWidget);
+    expect(find.textContaining('repo.example.com/books'), findsOneWidget);
     await tap(tester, '取消');
     expect(workspace.approved, isFalse);
     await tap(tester, '审核 2.0.0 新增权限');
@@ -663,11 +923,11 @@ void main() {
     await tap(tester, '浏览');
     await tap(tester, '扩展');
     await tap(tester, '添加签名仓库');
-    await tester.enterText(find.byType(TextField).first, 'http://repo.example.com/catalog.json');
+    await tester.enterText(find.widgetWithText(TextField, '仓库地址'), 'http://repo.example.com/catalog.json');
     await tap(tester, '检查仓库');
     expect(workspace.inspections, 0);
     await tap(tester, '请填写不含凭据或查询参数的公网 HTTPS 地址');
-    await tester.enterText(find.byType(TextField).first, address);
+    await tester.enterText(find.widgetWithText(TextField, '仓库地址'), address);
     await tester.enterText(find.byType(TextField).last, '0' * 64);
     workspace.inspectionError = MangaRepoErrors.fingerprintMismatch;
     await tap(tester, '检查仓库');
@@ -1247,4 +1507,21 @@ void main() {
     await tester.pumpAndSettle();
     expect(queue.tasks.map((task) => task.chapterId), [2, 1, 3]);
   });
+}
+
+class _RepoLinks implements MangaOAuthCallbackPort {
+  final events = StreamController<Uri>.broadcast();
+  @override
+  Stream<Uri> get callbacks => events.stream;
+  @override
+  Future<Uri?> takePendingCallback() async => null;
+}
+
+class _LockedRepoWorkspace extends _Workspace {
+  @override
+  Future<bool> hasMangaPin() async => true;
+  @override
+  Future<bool> verifyMangaPin(String pin) async => pin == '6789';
+  @override
+  Future<MangaModuleSettings> moduleSettings() async => const MangaModuleSettings(lockTimeoutMinutes: 0);
 }

@@ -632,13 +632,13 @@ void _integration() {
     await _see(tester, find.text('章节预览'));
     await _tap(tester, find.text('标记已读'));
     await _see(tester, find.text('已标记已读'));
-    // 提示条早于列表回读，等顶栏操作按钮恢复再点下一次，避免命中禁用的旧行。
-    await _see(tester, find.byTooltip('漫画操作'));
+    // 提示成功时已回读最新章节，顶栏操作始终可用。
+    expect(find.byTooltip('漫画操作'), findsOneWidget);
     await chapterMenu(tester, _part);
     await _see(tester, find.text('标记未读'));
     await _tap(tester, find.text('添加书签'));
     await _see(tester, find.text('已添加书签'));
-    await _see(tester, find.byTooltip('漫画操作'));
+    expect(find.byTooltip('漫画操作'), findsOneWidget);
     await _tap(tester, find.byTooltip('返回'));
     await _see(tester, find.byTooltip('筛选与排序'));
     await _tap(tester, cover(_title));

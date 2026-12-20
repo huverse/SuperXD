@@ -73,7 +73,7 @@ internal class MangaOAuthBridge(private val activity: Activity) {
         intent.clipData = null
         intent.replaceExtras(Bundle.EMPTY)
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return true
-        if (intent.action != Intent.ACTION_VIEW || uri.encodedAuthority != "oauth") return true
+        if (intent.action != Intent.ACTION_VIEW) return true
         val value = uri.toString()
         if (value.length > 8192 || !callback.matches(value)) return true
         if (ready) {
@@ -98,6 +98,6 @@ internal class MangaOAuthBridge(private val activity: Activity) {
 
     private companion object {
         var active: WeakReference<MangaOAuthBridge>? = null
-        val callback = Regex("""superxd-manga://oauth/(bangumi|mangabaka|anilist|myanimelist|shikimori)[?#][^\x00-\x20\x7f]+""")
+        val callback = Regex("""superxd-manga://(?:oauth/(?:bangumi|mangabaka|anilist|myanimelist|shikimori)[?#]|add-repo\?)[^\x00-\x20\x7f]+""")
     }
 }

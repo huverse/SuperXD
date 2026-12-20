@@ -15,7 +15,10 @@ import 'package:superxd/app_shell.dart';
 import 'package:superxd/device/manga_oauth_callback.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/feature_flags.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
@@ -45,8 +48,13 @@ class _Gate implements FeatureGate {
 
 class _Workspace extends Fake implements MangaWorkspacePort {
   int calls = 0;
+  bool locked = false;
   @override
-  Future<bool> hasMangaPin() async => false;
+  Future<bool> hasMangaPin() async => locked;
+  @override
+  Future<MangaReaderPreferences> readerPreferences() async => const MangaReaderPreferences();
+  @override
+  Future<MangaModuleSettings> moduleSettings() async => const MangaModuleSettings();
 
   @override
   Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri, {bool fromDeepLink = false}) async {
@@ -69,6 +77,8 @@ const _port = DeviceMangaOAuthCallback();
 const _channel = MethodChannel('superxd/manga_oauth');
 const _provider = MangaTrackerProvider.mangaBaka;
 const _sample = 'superxd-manga://oauth/mangabaka';
+const _repo = 'superxd-manga://add-repo';
+const _catalog = 'https://repo.example.com/catalog.json';
 const _code = 'sample-code';
 const _token = 'sample-token';
 
@@ -124,6 +134,88 @@ void main() {
     expect(logs, isEmpty);
   });
 
+  test('仓库冷、热启动只转交安全地址和有效指纹，重复或异常参数拒绝投递', () async {
+    final received = <Uri>[];
+    final subscription = _port.callbacks.listen(received.add);
+    addTearDown(subscription.cancel);
+    final url = Uri.encodeQueryComponent(_catalog);
+    final fingerprint = 'aB' * 32;
+    cold = '$_repo?url=$url&fingerprint=$fingerprint';
+    final link = parseMangaAddRepoLink((await _port.takePendingCallback())!)!;
+    expect(link.url, Uri.parse(_catalog));
+    expect(link.fingerprint, fingerprint.toUpperCase());
+    expect(await _port.takePendingCallback(), isNull);
+    await send('$_repo?url=$url&fp=$fingerprint');
+    expect(parseMangaAddRepoLink(received.single)?.fingerprint, link.fingerprint);
+    await send('$_repo/?url=$url');
+    expect(parseMangaAddRepoLink(received.last)?.url, link.url);
+    expect(parseMangaAddRepoLink(received.last)?.fingerprint, isNull);
+    for (final bad in [
+      '$_repo?url=', '$_repo?fp=$fingerprint', '$_repo?url=$url#',
+      '$_repo/path?url=$url', '$_repo/path/..?url=$url', '$_repo:90?url=$url',
+      '$_repo?url=$url&url=$url', '$_repo?url=$url&auto=true',
+      '$_repo?url=$url&fp=invalid', '$_repo?url=$url&fingerprint=$fingerprint&fp=$fingerprint',
+      '$_repo?url=$url&fp=%0A$fingerprint', '$_repo?url=$url&fp=%FF', '$_repo?url=$url%00',
+      '$_repo?url=$url&fp=${' ' * 128}$fingerprint', '$_repo?url=$url${'x' * 4096}',
+      for (final address in [
+        'http://repo.example.com/catalog.json', 'https://user@repo.example.com/catalog.json',
+        for (final host in ['127.0.0.1', '192.168.0.1']) Uri.https(host, '/catalog.json').toString(),
+        'https://repo.example.com/../catalog.json', '$_catalog?query=1', '$_catalog#fragment',
+      ]) '$_repo?url=${Uri.encodeQueryComponent(address)}',
+    ]) {
+      cold = bad;
+      expect(await _port.takePendingCallback(), isNull, reason: bad);
+      await send(bad);
+    }
+    expect(received, hasLength(2));
+    expect(logs, isEmpty);
+  });
+
+  testWidgets('打开工作区期间退后台保留仓库链接，等待解锁期间超时或退出则取消', (tester) async {
+    final service = MangaService(workspace: _Workspace(), publisher: _Publisher());
+    addTearDown(service.dispose);
+    final ready = Completer<MangaService>();
+    final received = <Uri>[];
+    var allowed = true;
+    final inbox = MangaOAuthInbox(
+      canConsume: () => allowed,
+      openService: () => ready.future,
+      onAddRepo: (link) async => received.add(link.url),
+      onResult: (_) => fail('仓库链接不能触发追踪提示'),
+    );
+    addTearDown(inbox.dispose);
+    final link = '$_repo?url=${Uri.encodeQueryComponent(_catalog)}';
+    cold = link;
+    await inbox.listen(_port);
+    allowed = false;
+    ready.complete(service);
+    await tester.pump();
+    expect(received, isEmpty);
+    allowed = true;
+    inbox.resume();
+    await tester.pump();
+    expect(received, [Uri.parse(_catalog)]);
+
+    Future<void> resend() async {
+      await messenger.handlePlatformMessage(_channel.name, _channel.codec.encodeMethodCall(MethodCall('callback', link)), null);
+      await tester.pump();
+    }
+    final owner = Object();
+    service.reportAccess(owner, unlocked: false);
+    await resend();
+    await tester.pump(const Duration(minutes: 11));
+    service.reportAccess(owner, unlocked: true);
+    await tester.pump();
+    expect(received, hasLength(1));
+    service.reportAccess(owner, unlocked: false);
+    await resend();
+    service.reportAccess(owner, unlocked: null);
+    await tester.pump();
+    expect(received, hasLength(1));
+    await resend();
+    expect(received, hasLength(2));
+  });
+
   test('桌面无原生桥以及通道异常都不外泄回调', () async {
     messenger.setMockMethodCallHandler(_channel, null);
     expect(await _port.takePendingCallback(), isNull);
@@ -163,6 +255,43 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await gate.updates.close();
     session.dispose();
+    legal.dispose();
+    service.dispose();
+  });
+
+  testWidgets('应用外壳等待开屏、协议、灰度和前台放行，仓库深链先验证漫画密码', (tester) async {
+    final gate = _Gate();
+    final workspace = _Workspace()..locked = true;
+    final service = MangaService(workspace: workspace, publisher: _Publisher());
+    final fixtures = pageFixtures();
+    final session = AppSession(FixtureAccounts(FixtureCampusGateway(readText: (name) async => fixtures[name]!), signedIn: true));
+    await session.restore();
+    final legal = LegalNoticeMemory.memory();
+    final splash = ValueNotifier(false);
+    cold = '$_repo?url=${Uri.encodeQueryComponent(_catalog)}';
+    await tester.pumpWidget(SuperXdApp(session: session, backgroundPhase: .18, splashGone: splash,
+      services: AppServices(features: gate, legal: legal, toolbox: _Runtime(service, gate))));
+    await tester.pumpAndSettle();
+    await legal.markAgreed(legalRevision);
+    gate.enabled = true;
+    gate.updates.add(null);
+    await tester.pumpAndSettle();
+    expect(find.text('漫画已锁定'), findsNothing);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    splash.value = true;
+    await tester.pump();
+    expect(find.text('漫画已锁定'), findsNothing);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('漫画已锁定'), findsOneWidget);
+    expect(workspace.calls, 0);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(TodayPage), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await gate.updates.close();
+    session.dispose();
+    splash.dispose();
     legal.dispose();
     service.dispose();
   });

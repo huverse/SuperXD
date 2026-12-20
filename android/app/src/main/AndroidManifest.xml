@@ -144,13 +144,14 @@
               android:name="io.flutter.embedding.android.NormalTheme"
               android:resource="@style/NormalTheme"
               />
-            <!-- 授权回调只交漫画通道，避免带查询串的 URI 进入页面路由。 -->
+            <!-- 授权回调和仓库链接只交漫画通道，避免带查询串的 URI 进入页面路由。 -->
             <meta-data android:name="flutter_deeplinking_enabled" android:value="false"/>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW"/>
                 <category android:name="android.intent.category.DEFAULT"/>
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="superxd-manga" android:host="oauth"/>
+                <data android:scheme="superxd-manga" android:host="add-repo"/>
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
