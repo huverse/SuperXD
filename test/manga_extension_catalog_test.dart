@@ -12,10 +12,13 @@ import 'package:superxd/device/manga_signed_verifier.dart';
 import 'package:superxd/device/signed_content.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_plugin_package.dart';
 import 'package:superxd/local/manga_plugin_store.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
@@ -87,6 +90,144 @@ void main() {
   setUpAll(() {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
+  });
+
+  test('仓库公钥的指纹按原始 32 字节计算，标识和公钥共同决定绑定', () {
+    const publicKey = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8';
+    const fingerprint = '630DCD2966C4336691125448BBB25B4FF412A49C732DB2C8ABC1B8581BD710DD';
+    final key = MangaRepoSigningKey(keyId: 'repo-1.0_a', publicKey: publicKey);
+    expect(key.fingerprint, fingerprint);
+    expect(key.formattedFingerprint, '630DCD29 66C43366 91125448 BBB25B4F F412A49C 732DB2C8 ABC1B858 1BD710DD');
+    final normalize = MangaRepoSigningKey.normalizeFingerprint;
+    expect(normalize(key.formattedFingerprint.toLowerCase().replaceAll(' ', ':\n-')), fingerprint);
+    expect(normalize(fingerprint), fingerprint);
+    for (final invalid in ['', 'FF', 'A' * 63, 'A' * 65, 'G' * 64]) {
+      expect(normalize(invalid), isNull);
+    }
+    final same = MangaRepoSigningKey(keyId: key.keyId, publicKey: publicKey);
+    expect(key, same);
+    expect(key.hashCode, same.hashCode);
+    expect(key, isNot(MangaRepoSigningKey(keyId: 'other', publicKey: publicKey)));
+    expect(key, isNot(MangaRepoSigningKey(keyId: key.keyId, publicKey: 'A' * 43)));
+    for (final id in ['', 'Repo', 'a' * 33, '_repo', 'repo key']) {
+      expect(() => MangaRepoSigningKey(keyId: id, publicKey: publicKey), throwsFormatException);
+    }
+    for (final encoded in ['A' * 42, 'A' * 44, '$publicKey=', publicKey.replaceFirst('8', '9')]) {
+      expect(() => MangaRepoSigningKey(keyId: 'repo', publicKey: encoded), throwsFormatException);
+    }
+  });
+
+  test('旧目录可省略仓库资料，新增名称和网站要通过清单的文本与公网地址校验', () {
+    const catalog = {'format': 1, 'version': 1, 'publishedAt': '2026-01-01T00:00:00Z', 'plugins': <Object>[]};
+    final old = MangaExtensionCatalog.decode(catalog);
+    expect(old.name, isNull);
+    expect(old.website, isNull);
+    final current = MangaExtensionCatalog.decode({...catalog, 'name': '示例仓库', 'website': 'https://example.com'});
+    expect(current.name, '示例仓库');
+    expect(current.website, Uri.https('example.com'));
+    for (final invalid in [
+      {'name': 'a' * 81},
+      {'name': '示例\u202e仓库'},
+      {'name': '\n'},
+      {'website': 'http://example.com'},
+      {'website': 'https://user@example.com'},
+      {'website': 'https://repo.example.com/%2e%2e'},
+    ]) {
+      expect(() => MangaExtensionCatalog.decode({...catalog, ...invalid}), throwsFormatException);
+    }
+  });
+
+  group('签名者归属', () {
+    late TestSigning keys;
+    late DeviceMangaSignedVerifier verifier;
+    const content = SignedContent.mangaPlugin;
+    const payload = {'version': 1};
+    final malformed = throwsA(isA<SignedEnvelopeException>().having((e) => e.reason, 'reason', 'malformed'));
+    final unverified = throwsA(isA<SignedEnvelopeException>().having((e) => e.reason, 'reason', 'unverified'));
+    Map<String, String> declare(TrustedSigningKey key) => {'keyId': key.keyId, 'publicKey': key.publicKey};
+    MangaRepoSigningKey pin(TrustedSigningKey key) => MangaRepoSigningKey(keyId: key.keyId, publicKey: key.publicKey);
+
+    setUpAll(() async {
+      keys = await TestSigning.create();
+      verifier = DeviceMangaSignedVerifier(keys: keys.keys);
+    });
+
+    test('多签跳过未验过的同名公钥，官方验过后忽略 signers，第三方也必须返回实际签名者', () async {
+      final first = keys.release.trusted;
+      final second = keys.offline.trusted;
+      final envelope = await keys.seal(payload, content, [keys.stranger, keys.offline]);
+      expect(keys.stranger.trusted.keyId, first.keyId);
+      final official = DeviceMangaSignedVerifier(keys: [
+        TrustedSigningKey(first.keyId, first.publicKey, {content}),
+        second,
+      ]);
+      final withInvalidSigners = {...envelope, 'signers': false};
+      final result = await official.inspect(withInvalidSigners);
+      expect(result.official, isTrue);
+      expect(result.signer, pin(second));
+      MangaRepoSigningKey? reported;
+      expect(await official.verify(withInvalidSigners, onVerified: (key) => reported = key), result.payload);
+      expect(reported, pin(second));
+      final declared = {...envelope, 'signers': [declare(first), declare(second)]};
+      final preview = await const DeviceMangaSignedVerifier(keys: []).inspect(declared);
+      expect(preview.official, isFalse);
+      expect(preview.signer, pin(second));
+    });
+
+    test('第三方自声明不授信，固定后不读取声明，错误域与冒名公钥仍然拒绝', () async {
+      final signer = keys.stranger.trusted;
+      final sealed = await keys.seal(payload, content, [keys.stranger]);
+      final envelope = {...sealed, 'signers': [declare(signer)]};
+      final preview = await verifier.inspect(envelope);
+      expect(preview.official, isFalse);
+      expect(preview.signer, pin(signer));
+      expect(utf8.decode(preview.payload), jsonEncode(payload));
+      await expectLater(verifier.verify(envelope), unverified);
+      await expectLater(verifier.verifyPinned(envelope, pin(keys.release.trusted)), unverified);
+      expect(await verifier.verifyPinned({...sealed, 'signers': false}, pin(signer)), preview.payload);
+      await expectLater(verifier.inspect(sealed), unverified);
+      await expectLater(verifier.inspect({...sealed, 'signers': [declare(keys.release.trusted)]}), unverified);
+      final wrongDomain = await keys.seal(payload, SignedContent.eduPlugin, [keys.stranger]);
+      await expectLater(verifier.inspect({...wrongDomain, 'signers': [declare(signer)]}), unverified);
+      await expectLater(verifier.verifyPinned(wrongDomain, pin(signer)), unverified);
+    });
+
+    test('登记为别名的内置漫画公钥仍归官方，其他签名域的内置公钥仅作第三方', () async {
+      final sealed = await keys.seal(payload, content, [keys.offline]);
+      final signature = (sealed['signatures']! as List<Map<String, String>>).single;
+      const alias = 'alias';
+      final renamed = {
+        ...sealed,
+        'signatures': [{...signature, 'keyId': alias}],
+        'signers': [{...declare(keys.offline.trusted), 'keyId': alias}],
+      };
+      final result = await verifier.inspect(renamed);
+      expect(result.official, isTrue);
+      expect(result.signer.keyId, alias);
+      expect(result.signer.publicKey, keys.offline.trusted.publicKey);
+      await expectLater(verifier.verify(renamed), unverified);
+      final other = await keys.seal(payload, content, [keys.release]);
+      final preview = await verifier.inspect({...other, 'signers': [declare(keys.release.trusted)]});
+      expect(preview.official, isFalse);
+    });
+
+    test('声明列表必须完整有效，不允许重复标识、过多密钥、非规范编码或部分错误', () async {
+      final sealed = await keys.seal(payload, content, [keys.stranger]);
+      final key = declare(keys.stranger.trusted);
+      for (final signers in [
+        null,
+        key,
+        <Object>[],
+        [key, null],
+        [key, declare(keys.release.trusted)],
+        [key, {...key, 'keyId': 'invalid!'}],
+        [key, {...key, 'keyId': 'second', 'publicKey': 'AA'}],
+        [for (var i = 0; i <= signedEnvelopeSignatureMax; i++) {...key, 'keyId': 'id$i'}],
+      ]) {
+        await expectLater(verifier.inspect({...sealed, 'signers': signers}), malformed);
+      }
+      await expectLater(verifier.inspect({...sealed, 'signed': '!', 'signers': [key]}), malformed);
+    });
   });
 
   test('ZIP 按原字节校验，拒绝重复、越界路径、链接、加密、未知压缩、非 UTF-8、大小和契约越界', () {
@@ -214,6 +355,7 @@ void main() {
     late Directory root;
     late _Policy policy;
     late List<Uri> calls;
+    http.Response Function(http.Request)? image;
     late Uint8List envelope;
     late Uint8List package;
     Future<void> publish(
@@ -224,8 +366,10 @@ void main() {
       SignedContent content = SignedContent.mangaPlugin,
       bool expired = false,
       Map<String, Object?>? overrides,
+      String? script,
     }) async {
-      package = _zip(version, expand: expand, overrides: overrides);
+      package = _zip(version, expand: expand, overrides: overrides,
+          code: script == null ? null : ArchiveFile.string('index.js', script));
       final published = DateTime.now().toUtc().subtract(const Duration(days: 2));
       final payload = {
         'format': 1,
@@ -257,6 +401,7 @@ void main() {
         envelopeVerifier: DeviceMangaSignedVerifier(keys: keys.keys),
         client: MockClient((request) async {
           calls.add(request.url);
+          if (request.url.host == 'a.cdn.example.com') return image!(request);
           return http.Response.bytes(request.url == _repo ? envelope : package, 200);
         }),
       );
@@ -272,6 +417,7 @@ void main() {
 
     setUp(() async {
       calls = [];
+      image = null;
       vault = MemoryMangaSourceVault();
       policy = _Policy();
       root = await Directory.systemTemp.createTemp('manga-catalog-');
@@ -282,6 +428,29 @@ void main() {
       await open();
       addTearDown(() => workspace.close());
       await publish(1, '1.0.0');
+    });
+
+    test('预览官方仓库不会写库，添加后详情显示实际签名者，不能就地改成第三方仓库', () async {
+      final key = keys.offline.trusted;
+      final signer = MangaRepoSigningKey(keyId: key.keyId, publicKey: key.publicKey);
+      final preview = await workspace.inspectExtensionRepo(_repo, expectedFingerprint: signer.formattedFingerprint);
+      expect(preview.official, isTrue);
+      expect(preview.signingKey, signer);
+      expect(preview.name, isNull);
+      expect(preview.pluginCount, 1);
+      expect(await workspace.extensionRepos(), isEmpty);
+      await add();
+      final repo = (await workspace.extensionRepos()).single;
+      expect(repo.official, isTrue);
+      expect(repo.signingKey, isNull);
+      expect(repo.verifiedSigner, signer);
+      calls.clear();
+      await expectLater(
+        workspace.addExtensionRepo(_repo, consent: true, pinnedKey: signer),
+        throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.conflict)),
+      );
+      expect(calls, isEmpty);
+      expect((await workspace.extensionRepos()).single.official, isTrue);
     });
 
     test('仅本机和未同意均零请求，签名不可跨域，过期拒绝，重开后仍防回退', () async {
@@ -295,6 +464,7 @@ void main() {
       await publish(1, '1.0.0', content: SignedContent.eduPlugin);
       await expectLater(add(), throwsA(isA<MangaRemoteException>()));
       await publish(1, '1.0.0', expired: true);
+      await expectLater(workspace.inspectExtensionRepo(_repo), throwsA(MangaRepoErrors.expired));
       await expectLater(add(), throwsA(isA<MangaRemoteException>()));
       expect(await workspace.extensionRepos(), isEmpty);
       await publish(3, '1.0.0');
@@ -304,6 +474,84 @@ void main() {
       await publish(2, '1.0.0');
       await expectLater(workspace.refreshExtensionRepo(id), throwsA(isA<MangaRemoteException>()));
       expect((await workspace.extensionRepos()).single.version, 3);
+    });
+
+    test('签名扩展从游标到入架保留简介和封面，读图使用解析后的请求头和分块', () async {
+      const origin = 'https://catalog.example.com';
+      const cdn = 'https://a.cdn.example.com';
+      const script = r'''
+const done = value => ({type:'Done', value})
+const book = {key:'k', title:'合成示例'}
+const headers = {Referer:'https://catalog.example.com/books'}
+defineMangaSource({
+  popular: input => done(input.cursor === 'next'
+    ? {items:[{...book, synopsis:'第一行\r\n第二行', cover:{url:'https://a.cdn.example.com/p/cover', headers}}]}
+    : {items:[], nextCursor:'next'}),
+  details: () => done(book),
+  chapters: () => done([{key:'c', title:'第一话'}]),
+  pages: () => done([{uri:'https://a.cdn.example.com/p/1', headers:{...headers, Accept:'image/jpeg'}}]),
+  resolveImage: () => done({url:'https://a.cdn.example.com/p/final', headers:{accept:'image/png'},
+    descramble:{mode:'grid', rows:1, cols:2, order:[1,0]}})
+})
+''';
+      await publish(2, '1.1.0', script: script, overrides: {
+        'pacing': {'requests': 30, 'windowMs': 10000},
+        'network': [
+          {'origin': origin, 'methods': ['GET'], 'purpose': 'metadata', 'pathPrefix': '/books'},
+          {'origin': 'https://cdn.example.com', 'includeSubdomains': true,
+            'methods': ['GET'], 'purpose': 'image', 'pathPrefix': '/p'},
+        ],
+        'sources': [
+          {'stableId': 'main', 'name': _name, 'language': 'zh', 'rating': 'teen',
+            'capabilities': ['popular', 'details', 'chapters', 'pages', 'resolveImage']},
+        ],
+      });
+      final png = await File('test/fixtures/manga_native/page.png').readAsBytes();
+      final images = <http.Request>[];
+      image = (request) {
+        images.add(request);
+        return http.Response.bytes(png, 200, headers: {'content-type': 'image/png'});
+      };
+      await workspace.installPlugin(await add(), _id);
+      await workspace.setPluginEnabled(_id, true);
+      final source = (await state()).manifest.sources.single.instanceId;
+      final first = await workspace.browseSource(source);
+      expect(first.nextCursor, 'next');
+      final item = (await workspace.browseSource(source, cursor: first.nextCursor)).items.single;
+      expect(item.description, '第一行\n第二行');
+      final cached = await workspace.resolveRemoteCover(source, item.cover!);
+      expect(cached, isNotNull);
+      final id = await workspace.syncSourceManga(source, item);
+      final record = (await workspace.manga(id))!;
+      expect(record.data.description, item.description);
+      expect(record.coverPath, isNot(cached));
+      await workspace.clearPageCache();
+      expect(await File(cached!).exists(), isFalse);
+      expect(await File(record.coverPath!).exists(), isTrue);
+      final chapter = (await workspace.chapters(id)).single.id;
+      Future<void> read() async {
+        final session = await workspace.openChapter(chapter);
+        final request = mangaLocalRequest(MangaPurpose.read);
+        final page = await workspace.openReaderPage(chapter, 0, request);
+        try {
+          const corner = MangaReaderTileSpec(source: (x: 0, y: 0, width: 1, height: 1));
+          // 原图右半的绿色应被换到左上角。
+          expect((await page.decodeTile(corner, request)).pixels, [10, 200, 80, 255]);
+        } finally {
+          await page.close();
+          await session.onClose!();
+        }
+      }
+      await read();
+      final published = workspace.watchDownloads().firstWhere(
+        (tasks) => tasks.any((task) => task.chapterId == chapter && !task.running),
+      );
+      await workspace.enqueueDownloads([chapter]);
+      expect((await published.timeout(const Duration(seconds: 10))).single.status, MangaDownloadStatus.published);
+      await read();
+      expect(images.map((request) => request.url.toString()), ['$cdn/p/cover', '$cdn/p/final', '$cdn/p/final']);
+      expect(images.map((request) => request.headers['referer']), everyElement('$origin/books'));
+      expect(images.last.headers['accept'], 'image/png');
     });
 
     test('篡改、长度不符或最低构建不满足均不能安装', () async {
@@ -385,6 +633,23 @@ void main() {
       expect(overview.recentSourceIds, [source]);
       expect(await vault.read(source), isEmpty);
       expect((await workspace.browseSource(source)).items.single.title, '初始值');
+    });
+
+    test('移除仓库后不能批准待审升级，已安装的版本仍可用', () async {
+      final id = await add();
+      await workspace.installPlugin(id, _id);
+      await workspace.setPluginEnabled(_id, true);
+      await publish(2, '1.1.0', expand: true);
+      await workspace.refreshExtensionRepo(id);
+      await workspace.installPlugin(id, _id);
+      expect((await state()).pendingUpgrade, isNotNull);
+      await workspace.removeExtensionRepo(id);
+      await expectLater(workspace.approvePluginUpgrade(_id), throwsA(isA<MangaRemoteException>()));
+      final kept = await state();
+      expect(kept.pendingUpgrade, isNull);
+      expect(kept.enabled, isTrue);
+      expect(kept.manifest.version.toString(), '1.0.0');
+      await workspace.uninstallPlugin(_id);
     });
 
     test('扩权待审期间仍运行旧版，敏感偏好不传 JS，确认、回滚、撤销和清空', () async {

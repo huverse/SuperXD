@@ -6,7 +6,7 @@ import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 
 // 每次授权独享一个连接器，所有操作保留原始联网用途，页地址仅在内存中传递。
-abstract interface class MangaRemoteConnector {
+abstract class MangaRemoteConnector {
   /// 只允许重取只读清单或图片，不能连带重放凭据交换和有写入可能的扩展步骤。
   bool canRepeatDownload({required bool image});
 
@@ -32,7 +32,31 @@ abstract interface class MangaRemoteConnector {
 
   Future<Uint8List> page(MangaRemotePageItem page, {MangaPurpose purpose = MangaPurpose.read, Future<void>? cancel});
 
+  // 自托管图源与原图共用认证和取消；脚本图源可独立处理封面，跳过章节专用的 resolveImage。
+  Future<Uint8List> cover(
+    MangaRemoteCoverRef cover, {
+    MangaPurpose purpose = MangaPurpose.browse,
+    Future<void>? cancel,
+  }) => page(MangaRemotePageItem(uri: cover.uri, headers: cover.headers), purpose: purpose, cancel: cancel);
+
   Future<void> close();
+}
+
+// 扩展可在取图前补全地址、请求头或重组声明。已解析的条目取图时不再重复执行脚本。
+abstract interface class MangaImageResolver {
+  bool get resolvesImages;
+
+  Future<MangaRemotePageItem> resolvePage(
+    MangaRemotePageItem page, {
+    required MangaPurpose purpose,
+    Future<void>? cancel,
+  });
+
+  Future<Uint8List> resolvedImage(
+    MangaRemotePageItem page, {
+    required MangaPurpose purpose,
+    Future<void>? cancel,
+  });
 }
 
 // 标题和章节名可能被服务端填成完整地址或认证信息。它们会进书库，不能原样信任。

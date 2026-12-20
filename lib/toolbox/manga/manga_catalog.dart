@@ -221,28 +221,43 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
     );
   }
 
-  Widget catalogTile(String instanceId, MangaRemoteMangaItem item, {bool grid = false}) {
+  Widget catalogTile(String instanceId, MangaRemoteMangaItem item, {bool grid = false, bool pauseCovers = false}) {
     final directory = item.navigationCursor != null;
     final changed = _addedIds[(instanceId, item.id)];
     final inLibrary = changed?.favorite ?? item.inLibrary;
-    final path = changed == null ? item.coverPath : changed.cover;
     final palette = CampusPalette.of(context);
     final opening = _syncing == (item, _Open.details);
     final adding = _syncing == (item, _Open.add);
     final open = syncing ? null : directory ? () => _openDirectory(instanceId, item) : () => _sync(instanceId, item, _Open.details);
     final add = syncing ? null : () => _sync(instanceId, item, _Open.add);
+    final cover = MangaRemoteCover(
+      service: widget.service,
+      instanceId: instanceId,
+      localPath: changed?.cover ?? item.coverPath,
+      remote: item.cover,
+      cacheScope: this,
+      paused: pauseCovers,
+      builder: (path) => grid
+          ? MangaCoverTile(
+              path: path,
+              title: item.title,
+              plainPlaceholder: directory,
+              semanticLabel: [if (directory) '目录', item.title, if (inLibrary) '已在书架'].join('，'),
+              onTap: open,
+            )
+          : directory && path == null
+          ? DecoratedBox(
+              decoration: BoxDecoration(color: palette.surfaceSelected, borderRadius: BorderRadius.circular(CampusGap.small)),
+              child: Center(child: CampusIcon(CampusIcons.folder, color: palette.onSurfaceVariant)),
+            )
+          : MangaCoverTile(path: path, thumbnail: true),
+    );
     if (grid) {
       return Stack(
         key: ObjectKey(item),
         fit: StackFit.expand,
         children: [
-          MangaCoverTile(
-            path: path,
-            title: item.title,
-            plainPlaceholder: directory,
-            semanticLabel: [if (directory) '目录', item.title, if (inLibrary) '已在书架'].join('，'),
-            onTap: open,
-          ),
+          cover,
           if (directory)
             IgnorePointer(child: Center(child: CampusIcon(CampusIcons.folder, color: palette.accentText, size: 32))),
           if (inLibrary) ...[
@@ -300,16 +315,7 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
       child: Row(
         spacing: CampusGap.medium,
         children: [
-          SizedBox(
-            width: 44,
-            height: 66,
-            child: path != null
-                ? MangaCoverTile(path: path, thumbnail: true)
-                : DecoratedBox(
-                    decoration: BoxDecoration(color: palette.surfaceSelected, borderRadius: BorderRadius.circular(CampusGap.small)),
-                    child: Center(child: CampusIcon(directory ? CampusIcons.folder : CampusIcons.manga, color: palette.onSurfaceVariant)),
-                  ),
-          ),
+          SizedBox(width: 44, height: 66, child: cover),
           Expanded(
             child: LayoutBuilder(
               builder: (context, box) {

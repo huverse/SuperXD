@@ -141,6 +141,62 @@ void main() {
     expect((await entry()).recentChapterName, isNull);
   });
 
+  test('v9 仓库升级和重入保留官方仓库及后来固定的第三方签名公钥', () async {
+    final db = MangaDatabase(path.join(root.path, 'v9.db'));
+    await db.open();
+    addTearDown(db.close);
+    await db.raw.execute('DROP TABLE manga_plugin_repo');
+    await db.raw.execute('''CREATE TABLE manga_plugin_repo(
+      id TEXT PRIMARY KEY NOT NULL, url TEXT NOT NULL UNIQUE, version INTEGER NOT NULL, expires_at TEXT)''');
+    final expiry = DateTime.utc(2030);
+    final official = Uri.https('example.com', '/catalog.json');
+    await db.raw.insert('manga_plugin_repo', {
+      'id': 'official', 'url': official.toString(), 'version': 6, 'expires_at': expiry.toIso8601String(),
+    });
+    final url = Uri.https('repo.example.com', '/catalog.json');
+    final key = MangaRepoSigningKey(keyId: 'community', publicKey: 'A' * 43);
+    for (final repeated in [false, true]) {
+      await db.raw.setVersion(9);
+      await db.close();
+      await db.open(mustExist: true);
+      expect(await db.raw.getVersion(), 10);
+      final repos = await db.pluginRepos();
+      final old = repos.first;
+      expect((old.id, old.url, old.version, old.expiresAt), ('official', official, 6, expiry));
+      expect((old.official, old.name, old.signingKey), (true, null, null));
+      if (!repeated) {
+        expect(repos, hasLength(1));
+        await db.savePluginRepo(
+          MangaExtensionRepoSummary(id: 'community', url: url, version: 1, signingKey: key),
+        );
+        await db.savePluginRepo(
+          MangaExtensionRepoSummary(id: 'community', url: url, version: 2, name: '示例仓库', signingKey: key),
+        );
+      } else {
+        expect(repos, hasLength(2));
+        final saved = repos.last;
+        expect((saved.official, saved.url, saved.name, saved.version, saved.signingKey), (false, url, '示例仓库', 2, key));
+      }
+    }
+    await expectLater(
+      db.savePluginRepo(MangaExtensionRepoSummary(id: 'community', url: url, version: 3)),
+      throwsStateError,
+    );
+    await db.removePluginRepo('community');
+    expect((await db.pluginRepos()).single.id, 'official');
+  });
+
+  test('扩展仓库公钥残缺或损坏时拒绝回退到官方验签', () async {
+    final db = MangaDatabase(path.join(root.path, 'repo-key.db'));
+    await db.open();
+    addTearDown(db.close);
+    await db.savePluginRepo(MangaExtensionRepoSummary(id: 'repo', url: Uri.https('repo.example.com', '/catalog.json')));
+    for (final (id, key) in [('demo', null), (null, 'A' * 43), ('!', 'A' * 43), ('demo', 'invalid')]) {
+      await db.raw.update('manga_plugin_repo', {'signing_key_id': id, 'signing_public_key': key});
+      await expectLater(db.pluginRepos(), throwsFormatException);
+    }
+  });
+
   test('v7 升级和重入保留筛选、WebDAV 校验和旧迁移记录，新开关默认关闭', () async {
     final db = MangaDatabase(path.join(root.path, 'v7.db'));
     await db.open();
@@ -172,7 +228,7 @@ void main() {
       await db.raw.setVersion(7);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 9);
+      expect(await db.raw.getVersion(), 10);
       final prefs = await db.preferences();
       expect(prefs.downloadedOnly, !first);
       expect(prefs.downloaded, first ? MangaFilter.any : MangaFilter.exclude);
@@ -211,7 +267,7 @@ void main() {
       await db.raw.setVersion(6);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 9);
+      expect(await db.raw.getVersion(), 10);
       final state = await db.syncState(config);
       expect(state.summary.allowWeakEtagCompat, isFalse);
       expect(state.summary.remote!.kind, MangaRemoteValidatorKind.strongEtag);
@@ -231,7 +287,7 @@ void main() {
       await db.raw.setVersion(5);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 9);
+      expect(await db.raw.getVersion(), 10);
       expect((await db.library()).single.title, '原书');
       if (attempt == 0) {
         await db.raw.insert('manga_sync_state', {
@@ -303,7 +359,7 @@ void main() {
     await db.raw.setVersion(3);
     await db.close();
     await db.open(mustExist: true);
-    expect(await db.raw.getVersion(), 9);
+    expect(await db.raw.getVersion(), 10);
     final books = await db.library();
     expect(books, hasLength(18));
     for (final query in [

@@ -27,6 +27,7 @@ import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_share_sheet.dart';
+import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_viewport.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_resource_manager.dart';
@@ -41,6 +42,14 @@ const _name = '合成书库';
 const _title = '远端星图';
 const _origin = 'https://books.example.org';
 const _key = 'synthetic-key';
+const _thumbnail = '/api/v1/series/s1/thumbnail';
+
+class _Network implements NetworkPolicy {
+  NetworkMode mode = NetworkMode.online;
+
+  @override
+  bool allows(NetworkService service) => networkModeAllows(mode, service);
+}
 
 http.Response _json(Object value) =>
     http.Response.bytes(utf8.encode(jsonEncode(value)), 200, headers: {'content-type': 'application/json'});
@@ -68,6 +77,8 @@ class _Komga {
           ],
           'last': true,
         });
+      case _thumbnail:
+        return http.Response.bytes(page, 200, headers: {'content-type': 'image/png'});
       case '/api/v1/series/s1/books':
         return _json({
           'content': [
@@ -127,6 +138,7 @@ void main() {
   late ToolboxRuntime runtime;
   late MemoryMangaRemoteVault vault;
   late _Komga server;
+  late _Network network;
   late FakeTransfer transfer;
   late MangaWorkspacePort workspace;
 
@@ -158,19 +170,20 @@ void main() {
     );
     await downloads.initialize();
     server = _Komga();
+    network = _Network();
     vault = MemoryMangaRemoteVault();
     runtime = ToolboxRuntime.testing(
       catalog: toolboxCatalog,
       store: store,
       downloads: downloads,
       base: base,
-      mangaChallengeBridge: DeviceMangaChallengeBridge(network: const OnlineNetworkPolicy()),
+      mangaChallengeBridge: DeviceMangaChallengeBridge(network: network),
       openMangaWorkspace: (base, {cacheDirectory}) => openMangaGatewayWorkspace(
         base,
         cacheDirectory: cacheDirectory,
         vault: vault,
         client: MockClient(server.handle),
-        network: const OnlineNetworkPolicy(),
+        network: network,
       ),
     );
     workspace = (await runtime.service<MangaService>('manga')).workspace;
@@ -313,7 +326,7 @@ void main() {
     await tester.see(find.text(_title));
     await tester.enter('搜索漫画', '星图');
     await tester.tapWhenReady(find.byTooltip('搜索'));
-    await tester.until(() => server.requests.last.url.queryParameters['search'] == '星图', '目录按关键词请求');
+    await tester.until(() => server.requests.any((r) => r.url.queryParameters['search'] == '星图'), '目录按关键词请求');
     await tester.tapWhenReady(find.text('加入书架'));
     await tester.see(find.text('已加入书架'));
     expect(find.text('已在书架'), findsOneWidget);
@@ -326,6 +339,8 @@ void main() {
     expect(find.byTooltip('加入书架'), findsNothing);
     final book = (await tester.resolve(workspace.library())).single;
     expect(book.title, _title);
+    expect(File(book.coverPath!).existsSync(), isTrue);
+    expect(tester.widget<MangaRemoteCover>(find.byType(MangaRemoteCover)).localPath, book.coverPath);
     expect((await tester.resolve(workspace.chapters(book.id))).single.name, server.chapterName);
     expect(server.images, 0);
   });
@@ -392,6 +407,58 @@ void main() {
     final instance = (await workspace.remoteServers()).single.instanceId;
     final catalog = await workspace.browseRemote(instance);
     return workspace.syncRemoteManga(instance, catalog.items.single);
+  }
+
+  Future<String> renderedCover(WidgetTester tester) async {
+    final cover = find.byType(MangaRemoteCover);
+    final image = find.descendant(of: cover, matching: find.byType(RawImage));
+    await tester.until(() => tester.widgetList<RawImage>(image).any((i) => i.image != null), '远端缩略图已解码上屏');
+    final path = tester.widget<MangaCover>(find.descendant(of: cover, matching: find.byType(MangaCover))).path!;
+    expect(File(path).existsSync(), isTrue);
+    return path;
+  }
+
+  checkPage('远端目录列表、网格和全局搜源显示同一张已认证的封面', (tester) async {
+    await tester.resolve(register());
+    await open(tester);
+    await tester.tapWhenReady(find.text('浏览'));
+    await tester.tapWhenReady(find.text(_name));
+    final path = await renderedCover(tester);
+    await tester.tapWhenReady(find.byTooltip('切换网格'));
+    await tester.see(find.byType(SliverGrid));
+    expect(await renderedCover(tester), path);
+    await tester.tapWhenReady(find.byTooltip('返回'));
+    await tester.tapWhenReady(find.byTooltip('全局搜源'));
+    await tester.enter('搜索漫画', '星图');
+    await tester.tapWhenReady(find.byTooltip('搜索'));
+    await tester.see(find.text(_title));
+    expect(await renderedCover(tester), path);
+    final request = server.requests.singleWhere((r) => r.url.path == _thumbnail);
+    expect(request.headers['X-API-Key'], _key);
+  });
+
+  for (final localOnly in [false, true]) {
+    checkPage('${localOnly ? '仅本机' : '仅限已下载'}下手动浏览不自动取封面，恢复后可重新加载', (tester) async {
+      await tester.resolve(register());
+      final prefs = await tester.resolve(workspace.preferences());
+      if (localOnly) {
+        network.mode = NetworkMode.local;
+      } else {
+        await tester.resolve(workspace.savePreferences(prefs.copyWith(downloadedOnly: true)));
+      }
+      await open(tester);
+      await tester.tapWhenReady(find.text('浏览'));
+      await tester.tapWhenReady(find.text(_name));
+      await tester.see(find.text(_title));
+      final cover = tester.widget<MangaRemoteCover>(find.byType(MangaRemoteCover));
+      expect(await tester.resolve(workspace.resolveRemoteCover(cover.instanceId!, cover.remote!)), isNull);
+      expect(server.requests.where((r) => r.url.path == _thumbnail), isEmpty);
+      network.mode = NetworkMode.online;
+      if (!localOnly) await tester.resolve(workspace.savePreferences(prefs));
+      await tester.tapWhenReady(find.byTooltip('搜索'));
+      await renderedCover(tester);
+      expect(server.requests.where((r) => r.url.path == _thumbnail), hasLength(1));
+    });
   }
 
   checkPage('仅限已下载时，桌面和历史续读均不请求未下载章及相邻页', (tester) async {
@@ -618,8 +685,9 @@ void main() {
     await tester.tapWhenReady(find.text('进行验证').last);
     await tester.see(find.text(_title));
     expect(opens, 1);
-    expect(server.requests, hasLength(2));
-    expect(server.requests.last.url, server.requests.first.url);
+    await renderedCover(tester);
+    expect(server.requests.map((r) => r.url.path), ['/api/v1/series', '/api/v1/series', _thumbnail]);
+    expect(server.requests[1].url, server.requests.first.url);
     expect(find.text('未找到漫画'), findsOneWidget);
     expect(await tester.resolve(workspace.library()), isEmpty);
   });
@@ -736,6 +804,7 @@ void main() {
     await open(tester);
     await tester.tapWhenReady(find.text('浏览'));
     await tester.tapWhenReady(find.text(_name));
+    final thumbnail = File(await renderedCover(tester));
     await tester.tapWhenReady(find.text(_title));
     await tester.tapWhenReady(find.text('开始阅读'));
     final viewport = find.byType(MangaReaderViewport);
@@ -778,6 +847,7 @@ void main() {
     expect(await tester.resolve(vault.list()), isEmpty);
     expect(await tester.resolve(vault.readLink('pending', linkId)), isNull);
     expect(manga.existsSync(), isFalse);
+    expect(thumbnail.existsSync(), isFalse);
     expect(pages.existsSync(), isFalse);
     expect(offline.existsSync(), isFalse);
     expect(staging.existsSync(), isFalse);

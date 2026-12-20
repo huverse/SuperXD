@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:superxd/domain/campus_crypto.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
@@ -733,7 +734,14 @@ void main() {
         ],
       });
       final source = manifest.sources.single;
-      await db.savePluginRepo(MangaExtensionRepoSummary(id: 'catalog', url: Uri.https('private.example.org', '/catalog'), version: 3));
+      final key = MangaRepoSigningKey(keyId: 'synthetic-key', publicKey: base64UrlNoPad(List.filled(32, 7)));
+      await db.savePluginRepo(MangaExtensionRepoSummary(
+        id: 'catalog',
+        url: Uri.https('repo.example.com', '/catalog'),
+        name: '合成第三方仓库',
+        version: 3,
+        signingKey: key,
+      ));
       await db.savePluginSources(manifest, repoId: 'catalog', enabled: true, revoked: false);
       await db.savePluginPreferences(source.instanceId, {'option': 'internal-test-value'});
       await db.syncPluginManga(source.instanceId, const MangaRemoteMangaItem(id: 'one', title: '合成漫画'), const [
@@ -744,8 +752,12 @@ void main() {
       expect(report.metadata.backupSources.single.name, isEmpty);
       expect(report.metadata.backupSourcePreferences, isEmpty);
       final bytes = utf8.decode(gzip.decode(await output.readAsBytes()), allowMalformed: true);
-      for (final private in ['私有源', 'private.example.org', 'internal-test-value', 'example.test.feed']) {
+      final sidecar = (await db.extractSidecarPayload()).toJson();
+      for (final private in [
+        '私有源', 'repo.example.com', 'internal-test-value', 'example.test.feed', '合成第三方仓库', key.keyId, key.publicKey,
+      ]) {
         expect(bytes, isNot(contains(private)));
+        expect(jsonEncode(sidecar), isNot(contains(private)));
       }
       final isolated = await Directory(p.join(root.path, 'isolated')).create();
       final restored = MangaDatabase(p.join(isolated.path, 'manga.db'));
@@ -754,7 +766,10 @@ void main() {
       final other = MangaBackupService(restored, isolated, cache);
       final plan = await other.inspectBackup(output);
       try {
-        await other.restoreBackup(plan);
+        await other.restoreBackup(plan, sidecar: MangaSidecarPayload.fromJson({
+          ...sidecar,
+          'manga_plugin_repo': await db.raw.query('manga_plugin_repo'),
+        }));
       } finally {
         await other.discardBackup(plan);
         await output.delete();
@@ -896,6 +911,7 @@ void main() {
     test('审查区持久化仅留标识，仓库签名和偏好原值不落主库', () async {
       await apply(MangaBackupService(db, base, cache), _untrusted());
       expect(await db.raw.query('backup_review_item'), hasLength(4));
+      expect(await db.pluginRepos(), isEmpty);
       await db.checkpoint();
       final bytes = latin1.decode(await mainFile.readAsBytes());
       expect(bytes, isNot(contains('synthetic-private-value')));

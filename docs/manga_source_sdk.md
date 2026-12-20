@@ -1,0 +1,231 @@
+# 漫画图源 SDK
+
+- 自托管 Suwayomi、Komga、Kavita 或 OPDS 可直接[连接书库](toolbox.md#连接自托管书库)。本指南介绍经签名目录分发的 JavaScript 图源。只适配有权访问和分发的内容。
+- 以下样例只用合成数据。先在仓库外建一个 `demo/` 目录，准备下列文件。命令从 SuperXD 根目录执行，用 `DEMO` 指向该目录。离线回放使用与应用相同的 QuickJS 执行器，不访问示例地址。
+
+## 最小可运行扩展
+
+`demo/manifest.json`
+
+```json
+{
+  "id": "com.example.catalog",
+  "name": "示例书库",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "minAppBuild": 0,
+  "license": "MIT",
+  "network": [
+    {"origin":"https://catalog.example.com","pathPrefix":"/books","methods":["GET"],"purpose":"metadata"},
+    {"origin":"https://cdn.example.com","pathPrefix":"/images/","methods":["GET"],"purpose":"image","includeSubdomains":true}
+  ],
+  "pacing": {"requests":4,"windowMs":1000},
+  "sources": [{
+    "stableId":"main","name":"示例书库","language":"zh","rating":"everyone",
+    "capabilities":["popular","chapters","pages"]
+  }]
+}
+```
+
+`demo/index.js`
+
+```js
+const done = value => ({type: 'Done', value})
+const popular = (input, state) => {
+  if (state === null) {
+    const uri = 'https://catalog.example.com/books?cursor=' + __urlEncode(input.cursor ?? '')
+    return {
+      type: 'NeedHttp',
+      plan: {method: 'GET', uri, headers: {Accept: 'application/json'}, responseEncoding: 'utf-8'},
+      continuation: {step: 'books'}
+    }
+  }
+  const result = JSON.parse(input.response.body)
+  if (!Array.isArray(result.items)) return {type: 'Fail', code: 'corrupt'}
+  return done({items: result.items, nextCursor: result.nextCursor ?? null})
+}
+defineMangaSource({
+  popular,
+  chapters: () => done([{key: 'c1', title: '第 1 话', number: 1}]),
+  pages: () => done([{
+    url: 'https://cdn.example.com/images/1.png',
+    headers: {Referer: 'https://catalog.example.com/books'}
+  }])
+})
+```
+
+`demo/LICENSE` 放入与清单一致的完整许可文本。`demo/samples/suite.json` 用于回放，下面的样本同时核对请求、下一页游标和页面请求头。
+
+```json
+{
+  "format": 1,
+  "scenarios": [{
+    "source": "main",
+    "requests": [{
+      "method": "GET",
+      "url": "https://catalog.example.com/books?cursor=",
+      "headers": {"accept":"application/json"},
+      "response": {"status":200,"body":"{\"items\":[{\"key\":\"b1\",\"title\":\"星空\"}],\"nextCursor\":\"p2\"}"}
+    }],
+    "calls": [
+      {"method":"popular","expect":{"items":[{"key":"b1","title":"星空"}],"nextCursor":"p2"}},
+      {"method":"chapters","input":{"mangaKey":"b1"},"expect":[{"key":"c1","title":"第 1 话","number":1}]},
+      {"method":"pages","input":{"mangaKey":"b1","chapterKey":"c1"},"expect":[
+        {"url":"https://cdn.example.com/images/1.png","headers":{"Referer":"https://catalog.example.com/books"}}
+      ]}
+    ]
+  }]
+}
+```
+
+```sh
+export PUB_HOSTED_URL=https://pub.dev
+export DEMO=/path/to/demo
+dart run tool/manga_runner.dart "$DEMO"
+```
+
+## 扩展包和清单
+
+- `.sxdmanga` 是 ZIP，根目录按固定顺序只收 `manifest.json`、`index.js` 和 `LICENSE` 三个非空 UTF-8 文件。源码目录还可有 `samples/`，打包时排除。包不超过 1 MiB，解压合计不超过 2 MiB，清单不超过 64 KiB，脚本不超过 1 MiB。将输出放在源码目录外。
+- `id` 用至少两段点分的小写标识符，每段以字母开头，可含数字、下划线和连字符，最长 80 字符。`superxd.builtin.` 保留给内置源。`version` 用语义化版本，`apiVersion` 固定为 1，`minAppBuild` 是最低构建号。`license` 填 `mangaPluginLicenses` 白名单中的 SPDX 标识。
+- `sources` 包含 1 至 20 个图源，`stableId` 在包内唯一，最长 48 字符，格式为 `[a-z][a-z0-9_-]*`。发布后固定 `id` 和 `stableId`，两者共同决定书架绑定。`name`、`language` 和 `rating` 必填，分级选 `everyone`、`teen`、`mature` 或 `adults`。`updateStrategy` 默认 `alwaysUpdate`，仅取一次用 `onlyFetchOnce`。
+- `capabilities` 只填实现的入口名，至少一个。常用入口见下文的输入与返回值表。`resolveLink` 是清单另可声明的能力。不要把 CLI 的 `image` 写进清单。
+- `filters` 和 `preferences` 分别最多 16 项，每项含组内唯一的 `id`、`label` 和 `type`。筛选支持 `select`、`sort`、`toggle`、`text`，偏好支持 `choice`、`toggle`、`text`。选项型字段用 `options` 给出 1 至 40 个不同字符串。值均为字符串，开关用 `"true"` 或 `"false"`。偏好可填 `defaultValue`，标记 `sensitive: true` 的偏好不传给脚本。
+- `network` 最多 32 条，每条由公网 HTTPS 源、路径前缀、方法列表和用途组成。`pathPrefix` 按完整路径段匹配，`/books` 可访问 `/books/1`，不能访问 `/bookstore`。`metadata` 可用 GET 或 POST，`image` 要允许 GET。
+- `includeSubdomains` 默认为 `false`。开启后同时授权原主机与其子域名，端口必须相同。不要在 `origin` 写星号。IP、单标签主机不能开启。对于 `manga_plugin_models.dart` 中列出的公共或共享后缀，后缀前至少再限定两级域名。每次重定向仍须命中规则，升级时扩大授权需用户确认。
+- `pacing` 是整个扩展共享的滑动窗口。`requests` 取 1 至 100，`windowMs` 取 100 至 600000，默认每 1000 毫秒 4 次。图片、封面和重定向都计入。普通请求达到上限返回 `rateLimited`。自动封面请求会在时限内排队，为手动浏览留出额度。
+
+## QuickJS 调用约定
+
+- 脚本调用一次 `defineMangaSource({…})`。每个方法同步接收 `(input, state)`，`input.source` 为 `stableId`，`input.preferences` 为普通偏好。每步重建引擎，不能跨步保存全局状态或 DOM 句柄。禁用 `eval` 与 `Function`，不返回 Promise。
+- 每个入口最多 10 步、8 次 HTTP 请求，重定向逐跳计数。单步计算最多 90 毫秒，累计计算预算 1 秒，含等待总时限 45 秒。堆 32 MiB，栈 1 MiB。每步返回以下四类 JSON 对象之一。
+
+1. `{type:"NeedHttp",plan:{method,uri,headers,body,responseEncoding},continuation}` 发起元数据请求。`uri` 是绝对地址。`headers`、`body`、`responseEncoding` 可省略，仅 POST 可带字符串正文，最多 64 KiB。`continuation` 是可 JSON 序列化的状态，编码后最多 65536 字符。首次 `state` 为 `null`，响应后宿主再次调用同一方法并传入这份状态。
+2. `{type:"Done",value}` 返回入口结果。整步输出的 UTF-8 JSON 最多 2 MiB。
+3. `{type:"Fail",code:"corrupt"}` 结束本次调用。`code` 使用 `MangaErrorCode` 枚举名，例如 `unauthorized`、`restricted`、`rateLimited`、`corrupt`。
+4. `{type:"NeedInteraction",handle:"verify_1"}` 要求用户手动验证。`handle` 匹配 `[a-zA-Z0-9_:.~-]{1,128}`。验证入口取自获授权的 GET 元数据规则。符合联网策略的前台操作完成验证后可重跑一次，同一操作通过 `input.interaction` 收到标记。脚本读不到会话 Cookie。
+
+- `input.response` 给出 `status`、最终 `uri`、字符串 `body` 和 `headers`。响应体上限 2 MiB。`responseEncoding` 默认 `utf-8` 严格解码，`utf-8-lossy` 替换非法序列，`latin1` 按单字节解码，`base64` 保留二进制信息。响应头只透出 `content-type`、`etag`、`last-modified`、`x-total-count`、`x-page`、`x-pages` 中存在的项。
+- 元数据、页面和封面使用同一请求头规则。最多 8 项，名称最长 64 字符，值最长 1024 字符且无控制字符。允许 `Accept`、`Accept-Language`、`Content-Type`、`User-Agent`、`X-Requested-With`、`Referer`、`Origin`。后两者必须使用清单已授权主机和端口的 HTTPS 地址，不得带用户信息或片段。不能设置 `Cookie`、`Authorization` 或 `Host`。
+
+## 入口输入与 Done.value
+
+| 入口 | input 的额外字段 | 返回值 |
+| --- | --- | --- |
+| `popular`、`latest`、`search` | `query`、`cursor`、`filters` | `{items:[书目],nextCursor:"p2"}`，每页最多 500 本。首请求游标为空，末页省略 `nextCursor` 或给 `null` |
+| `filters` | 无 | 如 `[{id:"status",type:"select",options:["ongoing","completed"]}]`。应用按清单的 `filters` 生成控件并校验输入 |
+| `details` | `mangaKey` | 单个书目，`key` 与请求一致 |
+| `chapters` | `mangaKey` | 1 至 10000 个 `{key,title,number?,uploadDate?}`。章号为有限数，上传时间为 Unix 毫秒整数 |
+| `pages` | `mangaKey`、`chapterKey` | 按阅读顺序返回 1 至 9999 个图片地址或页面对象。兼容旧方法名 `getPageList` |
+| `resolveImage` | `uri` | 一个图片地址或页面对象。原地址和解析结果都要符合 `image` 规则 |
+
+- 书目必填 `key`、`title`。书章键均使用稳定字符串 `[a-zA-Z0-9_:.~-]{1,512}`。标题等展示字段用纯文本，避免 HTML、地址和凭据。书目还可填 `author`、`status`（如 `ongoing`）、`tags`（字符串数组，兼容 `genre`）、`description`（兼容 `synopsis`，最多 4096 字符，可换行）、`cover`（兼容 `coverUrl`）。
+- 封面与页面均可返回绝对 HTTPS 地址字符串或 `{url,headers?}`。`uri` 可代替 `url`，二者只填一个。单张封面最多 8 MiB，直接给出最终地址，封面不调用 `resolveImage`。页面还可加 `descramble`，由宿主根据图像尺寸核验并重组。`resolveImage` 返回的同名请求头和分块声明覆盖页面原有值。
+
+## 分块图片
+
+```json
+[
+  {"url":"https://cdn.example.com/images/1.png","descramble":{"mode":"grid","rows":2,"cols":2,"order":[2,0,3,1]}},
+  {"uri":"https://cdn.example.com/images/2.png","descramble":{"mode":"stripHorizontal","slices":4,"seedShuffle":{"algorithm":"xorshift32","seed":17}}}
+]
+```
+
+- `grid` 需要 `rows` 和 `cols`，`stripHorizontal` 或 `stripVertical` 需要 `slices`，`fixedTile` 需要像素尺寸 `tileWidth` 和 `tileHeight`。最多 4096 块。
+- `order` 与 `seedShuffle` 二选一。`order` 是从 0 开始、无重复、无遗漏的完整置换。`mapping` 默认 `destToSrc`，即 `order[目标块]` 给出源块编号，也可用 `srcToDest`。`seedShuffle.algorithm` 支持 `lcg32`、`xorshift32`、`mulberry32`、`md5Strip`，`seed` 用 JS 安全整数或不超过 256 字符的非空字符串。
+- `remainder` 默认 `keepTrailing` 保留尾边，`includeInLast` 将余量并入末块。`transform` 取 `none`、`flipH`、`flipV`、`rot90`、`rot180` 或 `rot270`，也可按目标块逐个给出等长数组。
+
+## 宿主助手
+
+- 每步最多调用 4096 次。助手参数和结果各自编码为 JSON 后不得超过 4,194,304 个字符。DOM 每步最多解析 8 次、累计 8 MiB、8192 个句柄，CSS 最长 256 字符。
+
+| 方法 | 输入与输出 |
+| --- | --- |
+| `__domParse(html)` | 返回文档根元素句柄，可能为 0 |
+| `__domSelect(node, css)`、`__domSelectOne(node, css)` | 全部匹配句柄数组，或首个匹配句柄，单选未命中返回 `null` |
+| `__domText(node)`、`__domAttr(node, name)` | 去首尾空白的文本，或属性值，缺少属性返回 `null` |
+| `__domInnerHtml(node)`、`__domOuterHtml(node)` | 内部 HTML，或含节点自身的 HTML |
+| `__sha256(text)`、`__sha1(text)`、`__md5(text)` | UTF-8 文本摘要，返回小写十六进制 |
+| `__hmacSha256(key, data)`、`__hmacSha1(key, data)` | 两个参数均按 UTF-8 处理，返回小写十六进制 |
+| `__aesDecrypt(cipherBase64, key, iv, mode, padding, output)` | AES 解密。参数和默认值见下文 |
+| `__base64Encode(text)`、`__base64Decode(b64)` | UTF-8 文本与 Base64 互转 |
+| `__hexEncode(text)`、`__hexDecode(hex)` | UTF-8 文本与十六进制互转 |
+| `__base64EncodeHex(hex)`、`__base64DecodeHex(b64)` | 原始字节的十六进制与 Base64 互转 |
+| `__urlResolve(base, relative)` | 解析相对地址 |
+| `__urlEncode(text)`、`__urlDecode(text)` | 按查询参数编解码，空格与 `+` 互转 |
+| `__inflateRaw(b64)`、`__gzipDecompress(b64)` | 对 Base64 字节做原始 DEFLATE 或 gzip 解压，返回 UTF-8 文本，解压最多 4 MiB |
+
+- AES 密文解码后最多 2 MiB，长度为 16 字节的整数倍。密钥取 16、24 或 32 字节。密钥和 IV 默认按 UTF-8 处理，也可加 `utf8:`、`hex:` 或 `base64:` 前缀。`mode` 默认 `cbc`，需要 16 字节 IV，`ecb` 传 `null` 作为 IV。`padding` 默认 `pkcs7`，还支持 `zero`、`none`。`output` 默认 `utf8`，还支持 `hex`、`base64`。
+
+## 回放、单步调试与打包
+
+- 只传 `--suite 目录/samples/suite.json` 时从上一级插件目录加载源码，其他位置的套件需另给 `--dir` 或 `--pkg`。套件中每个 `scenario` 独立运行，`source` 省略时选清单第一个图源。`calls` 和 `requests` 分别按顺序执行和消费。回放固定 `Date.now()` 和 `Math.random()`，同一场景内的请求共享限频窗口。
+- 请求匹配 `method`、完整 `url`、`body`（默认空串）和给定的请求头。`response` 必填 `status`，可附 `headers`，正文选 UTF-8 的 `body` 或二进制的 `bodyBase64`。缺少或多余的请求都会报错。
+- 调用用 `expect` 精确比较结果，或用 `failure` 断言错误码。`"failure":"NeedInteraction"` 匹配带验证标记的交互请求。`image` 输入页面对象并按需执行 `resolveImage`，期望值包含 `bytes` 字节数和 `sha256` 小写十六进制摘要。
+- 单步调试时，`--fixture` 可直接使用上例 `scenarios[0]` 的对象，仅需保留 `requests` 数组。只有显式使用 `--live` 才发真实 HTTPS 请求，不能与 `--fixture` 并用。未指定二者时只运行无需请求的操作。实测仅连接已获授权的服务，分享结果前移除临时链接和敏感数据。
+
+```sh
+export WORK="$(mktemp -d)"
+mkdir "$WORK/packages"
+dart run tool/manga_runner.dart --dir "$DEMO" --source main --op pages --manga-key b1 --chapter-key c1
+dart run tool/manga_plugin_pack.dart "$DEMO" "$WORK/packages/demo.sxdmanga"
+dart run tool/manga_runner.dart --pkg "$WORK/packages/demo.sxdmanga" --suite "$DEMO/samples/suite.json"
+```
+
+- `--op` 支持 `popular`、`latest`、`search`、`filters`、`details`、`chapters`、`pages` 和 `image`。搜索词、游标、图片地址分别用 `--query`、`--cursor`、`--image-url`。可重复使用 `--pref key=value` 和 `--filter key=value` 传清单已声明的普通偏好和筛选值。结果 JSON 包括耗时，`pages` 还报告页数与重组页数。
+
+## 签发与验签
+
+SuperXD 不预装第三方仓库。维护者自行保管 Ed25519 私钥，用户首次添加时确认公钥指纹。第三方目录无需修改客户端的官方公钥表。
+
+### 准备目录
+
+沿用上面的 `$WORK/packages`，在 `$WORK/config.json` 写入配置。每次签发按实际 UTC 时间更新 `publishedAt`。`name` 为最多 80 个字符的纯文本，`website` 为公网 HTTPS 地址，两者和 `expiresAt` 均可省略。`--base-url` 可覆盖 `baseUrl`。
+
+```json
+{
+  "version": 1,
+  "name": "示例扩展仓库",
+  "website": "https://example.com",
+  "publishedAt": "2026-12-20T00:00:00Z",
+  "baseUrl": "https://repo.example.com"
+}
+```
+
+### 首次签发第三方仓库
+
+1. 在代码仓库和发布目录之外生成一把专用的 Ed25519 私钥。下例新建私有目录存放未加密的 PKCS#8 PEM。妥善保管并离线备份，续签时沿用原文件。
+2. 选择稳定的 `--key-id`，用 1 到 32 个小写字母、数字、点、下划线或短横线，首字符为字母或数字。
+3. 签发后复验目录。两条命令应输出相同的 `keyId` 和 `fingerprint`。使用 `--third-party` 检查时，`mode` 区分实际验过的官方或第三方签名。验签通过不能证明第三方已获官方审核。
+
+```sh
+export MANGA_SIGNING_KEY="$(mktemp -d "$HOME/manga-key.XXXXXXXX")/repo.pem"
+(umask 077 && openssl genpkey -algorithm ED25519 -out "$MANGA_SIGNING_KEY")
+dart run tool/manga_catalog.dart --third-party --key-id example-repo \
+  --input "$WORK/config.json" --packages "$WORK/packages" \
+  --output "$WORK/out" --signing-key "$MANGA_SIGNING_KEY" --first
+dart run tool/content_signing.dart check-manga "$WORK/out/catalog.json" --third-party
+```
+
+- 工具对 `SXD1-mangaplugin\n` 前缀和原始 UTF-8 载荷字节签名。第三方目录信封在 `signed` 和 `signatures` 之外附带顶层 `signers` 数组，每项包含 `keyId` 和无填充 base64url 编码的 `publicKey`。首次检查必须用声明的公钥实际验过签名。
+- 只发布 `$WORK/out` 的内容。先上传 `plugins/<sha256>.sxdmanga`，再发布 `catalog.json`。所有文件都要能通过公网 HTTPS 直连获取，不能依赖重定向、查询参数或登录凭据。
+- 对外提供目录地址 `https://repo.example.com/catalog.json`。通过另一个用户已信任的渠道公布完整指纹。指纹取 32 字节原始公钥的 SHA-256，显示为 8 组大写十六进制，每组 8 位。不要把私钥或种子放进发布目录。
+
+### 在应用内核对
+
+1. 在「浏览 › 扩展」或「更多 › 扩展仓库」点「添加签名仓库」。粘贴目录地址和可选的预期指纹，点「检查仓库」。指纹忽略大小写、空白、冒号和短横线。格式错误或不匹配时无法继续。
+2. 核对签名类型、地址、名称、目录版本、扩展数量和完整指纹。没有预填时，请独立向维护者核对指纹再点「信任并添加」。检查本身不会保存信任。
+3. 应用重新获取目录并验证签名，按地址在本机固定第三方的公钥和密钥 ID。此后刷新、读取缓存、安装或批准升级均只认已固定的密钥。安装与启用权限见[扩展图源](toolbox.md#扩展图源)。
+4. 点仓库行可复制指纹、刷新或移除。换钥或更改密钥 ID 时，先通过可信渠道核对新指纹，再移除原仓库并重新添加。移除会清理目录缓存和公钥绑定，已安装的扩展可继续使用或手动卸载。备份恢复不会替用户授信。
+
+### 续签、撤回与官方模式
+
+- 递增目录版本，将 `--first` 换成 `--previous "$WORK/out/catalog.json"`，保留其他参数。第三方续签用当前私钥对应的公钥验证上一版。应用拒绝回退、同版本内容变更和有效期外的目录。
+- 每个扩展只允许一个在架版本。续签时保留原包或提升语义版本，单改 `+build` 标签不算升级。撤回时在新配置里加 `"withdrawn":[{"id":"com.example.catalog","version":"1.0.0"}]`，目标须在上一份目录中。后续目录沿用撤回记录，包目录只需放本期所有在架包。
+- 官方签发沿用原命令，省略 `--third-party` 和 `--key-id`，并将 `MANGA_SIGNING_KEY` 指向已有漫画签名授权的私钥。官方检查只接受客户端内置、获漫画签名授权的密钥及其登记的 ID。
+
+```sh
+dart run tool/manga_catalog.dart --input "$WORK/config.json" --packages "$WORK/packages" \
+  --output "$WORK/out" --signing-key "$MANGA_SIGNING_KEY" --first
+dart run tool/content_signing.dart check-manga "$WORK/out/catalog.json"
+```

@@ -219,7 +219,7 @@ class _BrowseSettingsState extends _SettingsState<MangaBrowseSettingsPage, _Brow
     }.toList()..sort();
     return [
       group('图源', [
-        action('管理扩展仓库', CampusIcons.puzzle, () => push(_Repositories(runtime: widget.runtime, service: widget.service))),
+        action('管理扩展仓库', CampusIcons.puzzle, () => push(MangaRepositoriesPage(runtime: widget.runtime, service: widget.service))),
         multi('默认图源语言', CampusIcons.web, {for (final lang in languages) lang: mangaLanguageLabel(lang)},
             selected, (v) => save(s.copyWith(defaultSourceLanguages: v)), emptyLabel: '全部语言'),
         Padding(
@@ -236,14 +236,14 @@ class _BrowseSettingsState extends _SettingsState<MangaBrowseSettingsPage, _Brow
   }
 }
 
-class _Repositories extends _SettingsPage {
-  const _Repositories({required super.runtime, required super.service});
+class MangaRepositoriesPage extends _SettingsPage {
+  const MangaRepositoriesPage({super.key, required super.runtime, required super.service});
 
   @override
-  State<_Repositories> createState() => _RepositoriesState();
+  State<MangaRepositoriesPage> createState() => _RepositoriesState();
 }
 
-class _RepositoriesState extends State<_Repositories> {
+class _RepositoriesState extends State<MangaRepositoriesPage> {
   final _scroll = ScrollController();
 
   @override

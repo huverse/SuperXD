@@ -249,7 +249,7 @@ final class MangaDatabase {
     _database ??= await databaseFactory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 9,
+        version: 10,
         rollbackActiveTransactionOnOpen: true,
         onConfigure: (database) async {
           await database.execute('PRAGMA foreign_keys = ON');
@@ -286,13 +286,9 @@ final class MangaDatabase {
           }
           if (from < 9) {
             await _install(database, [_moduleSchema, ..._remoteSchema]);
-            final columns = await database.rawQuery("SELECT name FROM pragma_table_info('manga_update_pref')");
-            for (final definition in _updateColumns) {
-              if (!columns.any((row) => row['name'] == definition.split(' ').first)) {
-                await database.execute('ALTER TABLE manga_update_pref ADD COLUMN $definition');
-              }
-            }
+            await _addColumns(database, 'manga_update_pref', _updateColumns);
           }
+          if (from < 10) await _addColumns(database, 'manga_plugin_repo', _repoColumns);
         },
       ),
     );
@@ -302,6 +298,18 @@ final class MangaDatabase {
     final batch = db.batch();
     for (final sql in schema) {
       batch.execute(sql);
+    }
+    await batch.commit(noResult: true);
+  }
+
+  static Future<void> _addColumns(Database db, String table, List<String> definitions) async {
+    final columns = await db.rawQuery("SELECT name FROM pragma_table_info('$table')");
+    final existing = columns.map((row) => row['name']).toSet();
+    final batch = db.batch();
+    for (final definition in definitions) {
+      if (!existing.contains(definition.split(' ').first)) {
+        batch.execute('ALTER TABLE $table ADD COLUMN $definition');
+      }
     }
     await batch.commit(noResult: true);
   }

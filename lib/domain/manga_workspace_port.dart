@@ -32,6 +32,8 @@ abstract interface class MangaRemoteWorkspacePort {
     String query = '',
     String? cursor,
   });
+  /// 只返回工作区核验过的本机缩略图路径。禁止联网时仍可命中已有缓存。
+  Future<String?> resolveRemoteCover(String instanceId, MangaRemoteCoverRef cover, {Future<void>? cancel});
   Future<int> syncRemoteManga(String instanceId, MangaRemoteMangaItem item, {bool favorite = true});
   Future<void> refreshRemoteManga(int mangaId, {bool automatic = false});
 
@@ -57,7 +59,9 @@ abstract interface class MangaRemoteWorkspacePort {
 abstract interface class MangaExtensionWorkspacePort {
   Future<List<MangaInstalledPluginSummary>> installedPlugins();
   Future<List<MangaExtensionRepoSummary>> extensionRepos();
-  Future<void> addExtensionRepo(Uri url, {required bool consent});
+  Future<MangaExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint});
+  Future<void> addExtensionRepo(Uri url, {required bool consent, MangaRepoSigningKey? pinnedKey});
+  Future<void> removeExtensionRepo(String repoId);
   Future<void> refreshExtensionRepo(String repoId);
   Future<void> installPlugin(String repoId, String pluginId, {MangaPluginVersion? expectedVersion});
   Future<void> setPluginEnabled(String pluginId, bool enabled, {MangaPluginVersion? expectedVersion});

@@ -26,13 +26,17 @@ const _corrupt = FormatException('漫画页不完整或内容损坏');
 const _cancelled = MangaNativeException(MangaNativeStatus.cancelled);
 const _metadataName = 'ComicInfo.xml';
 const _layoutName = 'SuperXD-layout.json';
-final _partName = RegExp(r'^(\d{4}\.(?:jpg|png|webp|jp2|avif|jxl))\.([0-9a-f]{64})\.([0-9a-f]{64})\.part$');
+const _resolved = ':resolved:';
+final _partName = RegExp(r'^(\d{4}\.(?:jpg|png|webp|jp2|avif|jxl))\.([0-9a-f]{64})\.([0-9a-f]{64})(?:\.(\d{1,6}))?\.part$');
 final _cacheName = RegExp(r'^[0-9a-f]{64}$');
 String _hash(String text) => sha256.convert(utf8.encode(text)).toString();
 String _number(int index) => (index + 1).toString().padLeft(4, '0');
 
-typedef _Part = ({String name, String path, int size, String digest});
+typedef _Part = ({String name, String path, int size, String digest, int tail, MangaImageDescrambleSpec? layout});
 typedef MangaCachedPageLease = ({File file, Future<void> Function() release});
+
+String _partDigest(String image, Uint8List tail) =>
+    tail.isEmpty ? image : sha256.convert([...image.codeUnits, ...tail]).toString();
 
 /// 工作区独占三个目录。队列串行修改同一章节，读图缓存与下载配额各自计量。
 /// 所有落盘身份均由本机主键或摘要派生，页名和 ComicInfo 不接收服务端文本。
@@ -45,6 +49,8 @@ final class MangaOfflineStore {
       _cacheLimit = cacheLimit.clamp(0, pageCacheLimit);
 
   static const pageCacheLimit = 256 << 20;
+  // 单页至多 maxBlocks 组序号和变换。动态布局只在暂存时附于原图后，与图片一同原子发布。
+  static const maxStagedLayoutBytes = 128 << 10;
   final Directory _offline;
   final Directory _staging;
   final Directory _cache;
@@ -58,6 +64,7 @@ final class MangaOfflineStore {
   final _refreshing = <String, Object>{};
   final _retired = <String>{};
   final _parts = <int, List<_Part>>{};
+  final _layoutBytes = <int, int>{};
   final _revisions = <int, String>{};
   final _staged = <int, int>{};
   int _used = 0;
@@ -67,6 +74,7 @@ final class MangaOfflineStore {
   int get stagingBytes => _stagingBytes;
   int get cacheBytes => _lru.usedBytes;
   int stagedBytes(int chapterId) => _staged[chapterId] ?? 0;
+  MangaImageDescrambleSpec? stagedLayout(int chapterId, int index) => _parts[chapterId]![index].layout;
 
   void _setStaged(int id, int bytes) {
     _stagingBytes += bytes - (_staged.remove(id) ?? 0);
@@ -99,6 +107,7 @@ final class MangaOfflineStore {
     }
     _revisions.clear();
     _parts.clear();
+    _layoutBytes.clear();
     _staged.clear();
     _stagingBytes = 0;
     await for (final entry in _staging.list(followLinks: false)) {
@@ -111,7 +120,7 @@ final class MangaOfflineStore {
       await for (final page in entry.list(followLinks: false)) {
         if (page is File && _partName.hasMatch(p.basename(page.path))) {
           final size = await page.length();
-          if (size > 0 && size <= _pageLimit && bytes + size <= mangaLocalImportLimit) {
+          if (size > 0 && size <= _pageLimit + maxStagedLayoutBytes && bytes + size <= mangaLocalImportLimit) {
             bytes += size;
             continue;
           }
@@ -164,6 +173,7 @@ final class MangaOfflineStore {
   /// 暂停不长期持有整章目录。继续时使用磁盘上的摘要重新建表。
   void releaseStaging(int chapterId) {
     _parts.remove(chapterId);
+    _layoutBytes.remove(chapterId);
     _revisions.remove(chapterId);
   }
 
@@ -179,18 +189,23 @@ final class MangaOfflineStore {
     final parts = await _resume(stage.path, digest, cancel);
     _revisions[chapterId] = digest;
     _parts[chapterId] = parts;
-    _setStaged(chapterId, parts.fold(0, (sum, page) => sum + page.size));
+    _layoutBytes[chapterId] = parts.fold(0, (sum, page) => sum + page.tail);
+    _setStaged(chapterId, parts.fold(0, (sum, page) => sum + page.size + page.tail));
     return parts.length;
   }
 
   Future<void> stagePage(
     int chapterId, int index, Uint8List bytes, {
-    MangaImageDescrambleSpec? descramble, Future<void>? cancel,
+    MangaImageDescrambleSpec? descramble, bool persistLayout = false, Future<void>? cancel,
   }) async {
     final parts = _parts[chapterId];
     if (parts == null || index != parts.length) throw StateError('暂存页序不连续');
-    final size = stagedBytes(chapterId) + bytes.length;
-    if (index >= mangaLocalEntries - 1 || size > mangaLocalImportLimit) {
+    final layout = persistLayout ? descramble : null;
+    final tail = layout == null ? Uint8List(0) : utf8.encode(jsonEncode(layout.toJson(forStorage: true)));
+    final layoutBytes = _layoutBytes[chapterId]! + tail.length;
+    final size = stagedBytes(chapterId) + bytes.length + tail.length;
+    if (index >= mangaLocalEntries - 1 || size > mangaLocalImportLimit ||
+        tail.length > maxStagedLayoutBytes || layoutBytes > MangaPageLayouts.maxBytes) {
       throw const MangaNativeException(MangaNativeStatus.limitExceeded);
     }
     await checkLocalDirectory(_staging);
@@ -200,9 +215,13 @@ final class MangaOfflineStore {
     try {
       final image = await _verify(temp.path, cancel, descramble: descramble);
       final name = '${_number(index)}.${image.extension}';
-      final path = p.join(stage.path, '$name.${_revisions[chapterId]}.${image.digest}.part');
+      final digest = _partDigest(image.digest, tail);
+      final suffix = tail.isEmpty ? '' : '.${tail.length}';
+      if (tail.isNotEmpty) await temp.writeAsBytes(tail, mode: FileMode.append, flush: true);
+      final path = p.join(stage.path, '$name.${_revisions[chapterId]}.$digest$suffix.part');
       await temp.rename(path);
-      parts.add((name: name, path: path, size: bytes.length, digest: image.digest));
+      parts.add((name: name, path: path, size: bytes.length, digest: digest, tail: tail.length, layout: layout));
+      _layoutBytes[chapterId] = layoutBytes;
       _setStaged(chapterId, size);
     } finally {
       await _delete(temp.path);
@@ -218,6 +237,7 @@ final class MangaOfflineStore {
     required bool asCbz,
     MangaPageLayouts? layouts,
     String revision = '',
+    bool resolvedLayouts = false,
     bool keepStaging = false,
     Future<void>? cancel,
   }) => _packing.synchronized(() async {
@@ -225,6 +245,8 @@ final class MangaOfflineStore {
     if (pageCount <= 0 || parts == null || parts.length != pageCount) {
       throw _corrupt;
     }
+    // 在线开章时还没有逐页解析结果。离线附加实际布局摘要，回读校验后仍按在线清单定位锚点。
+    if (resolvedLayouts && layouts != null) revision = '$revision$_resolved${layouts.digest}';
     if (layouts != null && (layouts.pageCount != pageCount || !revision.endsWith(':${layouts.digest}'))) {
       throw _corrupt;
     }
@@ -244,7 +266,8 @@ final class MangaOfflineStore {
     var renamed = false;
     try {
       final layoutBytes = layouts?.bytes.length ?? 0;
-      final native = stagedBytes(chapterId) + layoutBytes <= _nativeLimit;
+      final contentBytes = stagedBytes(chapterId) - _layoutBytes[chapterId]! + layoutBytes;
+      final native = contentBytes <= _nativeLimit;
       await _pack(request, temp, parts, asCbz, native, layouts);
       final int size;
       if (asCbz) {
@@ -266,7 +289,7 @@ final class MangaOfflineStore {
         }
         await file.rename(path);
       } else {
-        size = stagedBytes(chapterId) + layoutBytes;
+        size = contentBytes;
         if (size > mangaLocalImportLimit) throw const MangaNativeException(MangaNativeStatus.limitExceeded);
         await Directory(temp).rename(path);
       }
@@ -294,6 +317,7 @@ final class MangaOfflineStore {
   Future<List<MangaLocalPage>> readerPages(MangaOfflineChapter offline, {MangaRequest? request}) async {
     await checkLocalDirectory(_offline);
     final path = _path(offline.chapterId, offline.asCbz);
+    final anchorRevision = offline.revision.split(_resolved).first;
     final pages = <MangaLocalPage>[];
     Uint8List? layouts;
     if (offline.asCbz) {
@@ -303,7 +327,7 @@ final class MangaOfflineStore {
       }
       final job = request ?? mangaLocalRequest(MangaPurpose.read);
       final list = await _list(file, job);
-      final revision = offline.revision.isNotEmpty ? offline.revision : list.revision;
+      final revision = anchorRevision.isNotEmpty ? anchorRevision : list.revision;
       for (final item in list.items) {
         if (item.displayName == _metadataName) continue;
         if (item.displayName == _layoutName) {
@@ -318,8 +342,8 @@ final class MangaOfflineStore {
     } else {
       final dir = Directory(path);
       await checkLocalDirectory(dir);
-      final revision = offline.revision.isNotEmpty
-          ? offline.revision
+      final revision = anchorRevision.isNotEmpty
+          ? anchorRevision
           : _hash('${offline.chapterId}/${offline.publishedAt.microsecondsSinceEpoch}');
       await for (final file in dir.list(followLinks: false)) {
         if (file is! File) throw _corrupt;
@@ -612,21 +636,30 @@ Future<List<_Part>> _resume(String path, String revision, Future<void>? cancel) 
     }
     files.sort((a, b) => a.path.compareTo(b.path));
     final parts = <_Part>[];
+    var layoutBytes = 0;
     for (final file in files) {
       if (bridge.isCancelled) throw _cancelled;
       final match = _partName.firstMatch(p.basename(file.path))!;
       final name = match[1]!;
       final digest = match[3]!;
-      final size = await file.length();
+      final tailSize = int.parse(match[4] ?? '0');
+      final size = await file.length() - tailSize;
       if (match[2] == revision &&
           name.startsWith('${_number(parts.length)}.') &&
-          size > 0 &&
-          size <= _pageLimit &&
-          (await sha256.bind(file.openRead()).first).toString() == digest) {
-        parts.add((name: name, path: file.path, size: size, digest: digest));
-      } else {
-        await file.delete();
+          size > 0 && size <= _pageLimit &&
+          tailSize <= MangaOfflineStore.maxStagedLayoutBytes && layoutBytes + tailSize <= MangaPageLayouts.maxBytes) {
+        final image = await sha256.bind(file.openRead(0, size)).first;
+        final tail = BytesBuilder(copy: false);
+        if (tailSize > 0) await file.openRead(size, size + tailSize).forEach(tail.add);
+        final bytes = tail.takeBytes();
+        if (bytes.length == tailSize && _partDigest(image.toString(), bytes) == digest) {
+          final layout = bytes.isEmpty ? null : MangaImageDescrambleSpec.fromJson(jsonDecode(utf8.decode(bytes)));
+          parts.add((name: name, path: file.path, size: size, digest: digest, tail: tailSize, layout: layout));
+          layoutBytes += tailSize;
+          continue;
+        }
       }
+      await file.delete();
     }
     return parts;
   },
@@ -635,13 +668,17 @@ Future<List<_Part>> _resume(String path, String revision, Future<void>? cancel) 
 Uint8List _metadata(int pages) =>
     utf8.encode('<?xml version="1.0" encoding="UTF-8"?><ComicInfo><PageCount>$pages</PageCount></ComicInfo>');
 
+String _layoutText(Uint8List data) {
+  final text = utf8.decode(data);
+  if (RegExp(r'[\[{,]').allMatches(text).skip(1 << 18).isNotEmpty) throw _corrupt;
+  return text;
+}
+
 // 只持久化按页序排列的规范化声明。旧章节没有此条目，原图与 ComicInfo 均保持原样。
 Future<List<MangaImageDescrambleSpec?>> _readLayouts(MangaRequest request, Uint8List data, String revision, int count) =>
     MangaNativeImageService.run(request, (bridge) {
       if (revision.isNotEmpty && !revision.endsWith(':${sha256.convert(data)}')) throw _corrupt;
-      final text = utf8.decode(data);
-      if (RegExp(r'[\[{,]').allMatches(text).skip(1 << 18).isNotEmpty) throw _corrupt;
-      final decoded = jsonDecode(text);
+      final decoded = jsonDecode(_layoutText(data));
       if (decoded case {'v': 1, 'pages': final List<Object?> pages} when pages.length == count) {
         return [for (final value in pages) value == null ? null : MangaImageDescrambleSpec.fromJson(value)];
       }
@@ -654,6 +691,8 @@ Future<void> _pack(
   MangaRequest request, String path, List<_Part> parts, bool cbz, bool native, MangaPageLayouts? layouts,
 ) =>
     MangaNativeImageService.run(request, (bridge) async {
+      // 动态布局在逐页取图后才完整，发布前按离线读回的同一预算检查。
+      if (layouts != null) _layoutText(layouts.bytes);
       final entries = <MangaCbzEntry>[];
       final stream = cbz && !native ? (ZipFileEncoder()..create(path, level: ZipFileEncoder.store)) : null;
       if (!cbz) await Directory(path).create();
@@ -661,10 +700,11 @@ Future<void> _pack(
         for (final part in parts) {
           if (bridge.isCancelled) throw _cancelled;
           final source = File(part.path);
-          final bytes = await readLocalFile(source, _pageLimit);
-          if (bytes.length != part.size || sha256.convert(bytes).toString() != part.digest) {
-            throw _corrupt;
-          }
+          final raw = await readLocalFile(source, _pageLimit + MangaOfflineStore.maxStagedLayoutBytes);
+          if (raw.length != part.size + part.tail) throw _corrupt;
+          final bytes = Uint8List.sublistView(raw, 0, part.size);
+          final tail = Uint8List.sublistView(raw, part.size);
+          if (_partDigest(sha256.convert(bytes).toString(), tail) != part.digest) throw _corrupt;
           if (!cbz) {
             await File(p.join(path, part.name)).writeAsBytes(bytes, flush: true);
           } else if (stream != null) {

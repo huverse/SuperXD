@@ -9,6 +9,7 @@ import 'package:crypto/crypto.dart';
 import 'package:cryptography/cryptography.dart' as crypt;
 import 'package:flutter/foundation.dart' show Listenable;
 import 'package:http/http.dart' as http;
+import 'package:pool/pool.dart';
 import 'package:synchronized/synchronized.dart';
 import 'package:uuid/uuid.dart';
 
@@ -40,7 +41,9 @@ import 'package:superxd/gateway/manga/manga_remote_http.dart';
 import 'package:superxd/gateway/manga/manga_script_arbiter.dart';
 import 'package:superxd/local/manga_auto_backup.dart';
 import 'package:superxd/local/manga_backup_service.dart';
+import 'package:superxd/local/manga_cover_cache.dart';
 import 'package:superxd/local/manga_database.dart';
+import 'package:superxd/local/manga_library_query.dart' show mangaCoverPath;
 import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_local_source.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
@@ -108,11 +111,12 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
         keys.deleteAll(),
       ]);
     },
-    openRemote: (db, base, cache, gate, isReading, backup, onOfflineChanged) async {
+    openRemote: (db, base, cache, covers, gate, isReading, backup, onOfflineChanged) async {
       final gateway = _RemoteWorkspace(
         db,
         gate,
         cache,
+        covers,
         credentials,
         MangaOfflineStore(base),
         isReading,
@@ -222,6 +226,27 @@ final class _Binding {
   }
 }
 
+// 搜索与目录可以同时订阅同一张封面。最后一个订阅者离开时才停止网络和解码。
+final class _CoverLoad {
+  final stop = Completer<void>();
+  late final Future<String?> result;
+  int readers = 0;
+
+  void cancel() {
+    if (!stop.isCompleted) stop.complete();
+  }
+
+  Future<String?> read(Completer<void>? cancelled) async {
+    readers++;
+    try {
+      if (cancelled == null) return await result;
+      return await Future.any([result, cancelled.future.then<String?>((_) => null)]);
+    } finally {
+      if (--readers == 0) cancel();
+    }
+  }
+}
+
 final class _RemoteWorkspace extends _ExtensionService
     with _SearchMigration, _TrackerService, _EnhancedTracker, _Maintenance
     implements MangaWorkspaceRemote {
@@ -229,6 +254,7 @@ final class _RemoteWorkspace extends _ExtensionService
     super.db,
     super.gate,
     this._cache,
+    this._covers,
     this._vault,
     this._store,
     this._isReading,
@@ -323,6 +349,11 @@ final class _RemoteWorkspace extends _ExtensionService
   final bool Function()? _isForeground;
 
   final Directory _cache;
+  final MangaCoverCache _covers;
+  final _loadingCovers = <String, _CoverLoad>{};
+  // 从请求到缩略图写入共用槽位，避免解码排队期间积累完整响应。
+  final _coverPool = Pool(3);
+  Future<({bool offline, bool incognito})>? _coverPolicy;
   final MangaRemoteVaultPort _vault;
   final MangaOfflineStore _store;
   final bool Function(int) _isReading;
@@ -350,6 +381,96 @@ final class _RemoteWorkspace extends _ExtensionService
 
   @override
   Future<int> clearPageCache() => _gate(_store.clearPageCache);
+
+  @override
+  void cancelCovers() {
+    _coverPolicy = null;
+    for (final load in _loadingCovers.values) {
+      load.cancel();
+    }
+  }
+
+  @override
+  void _networkChanged() {
+    super._networkChanged();
+    if (!_http.network.allows(NetworkService.mangaAuto)) cancelCovers();
+  }
+
+  @override
+  Future<String?> resolveRemoteCover(String instanceId, MangaRemoteCoverRef cover, {Future<void>? cancel}) async {
+    if (_closed || _background || instanceId == 'local' || _revoking.contains(instanceId)) return null;
+    final cancelled = cancel == null ? null : Completer<void>();
+    if (cancelled != null) _Binding._forward(cancel!, WeakReference(cancelled));
+    final key = cover.cacheKey(instanceId);
+    final pending = _loadingCovers[key];
+    if (pending != null && !pending.stop.isCompleted) return pending.read(cancelled);
+    if (_loadingCovers.length >= 128) return null;
+    final load = _loadingCovers[key] = _CoverLoad();
+    final timer = Timer(const Duration(seconds: 45), load.cancel);
+    load.result = _loadCover(instanceId, cover, load).whenComplete(() {
+      timer.cancel();
+      if (_loadingCovers[key] == load) _loadingCovers.remove(key);
+    });
+    return load.read(cancelled);
+  }
+
+  Future<String?> _loadCover(String id, MangaRemoteCoverRef cover, _CoverLoad load) async {
+    bool stopped() => _closed || load.stop.isCompleted || _revoking.contains(id);
+    try {
+      final policy = await (_coverPolicy ??= _gate(() async => (
+        offline: (await _db.preferences()).downloadedOnly,
+        incognito: (await _db.readerPreferences()).incognito,
+      )));
+      if (stopped() || policy.incognito) return null;
+      final binding = await _binding(id);
+      if (stopped()) return null;
+      // 私服换凭据后使用新的授权代次。脚本升级后不复用旧清单的结果。
+      final scope = switch (binding.connector) {
+        _ScriptConnector script => script.package.sha256,
+        _ => binding.cacheId,
+      };
+      final key = cover.cacheKey('$id:$scope');
+      final path = await binding.use((_) => _covers.lookup(key));
+      binding.check();
+      if (stopped()) return null;
+      if (path != null || policy.offline || !_http.network.allows(NetworkService.mangaAuto)) return path;
+      // 等全局槽位时不占图源租约。换账号、停用图源或关库时旧连接器拒绝接单。
+      return await _coverPool.withResource(() async {
+        if (stopped() || !_http.network.allows(NetworkService.mangaAuto)) return null;
+        binding.check();
+        return binding.use<String?>((stop) async {
+          final bytes = await binding.connector.cover(cover, cancel: stop);
+          binding.check();
+          if (stopped()) return null;
+          final path = await _covers.store(key, bytes, cancel: stop);
+          binding.check();
+          return stopped() ? null : path;
+        }, cancel: load.stop.future);
+      });
+    } catch (error, stack) {
+      if (!stopped()) campusLog('[Manga] action=resolve_cover errorType=${error.runtimeType}\n$stack');
+      return null;
+    }
+  }
+
+  // 同步书目已经成功。封面只补空缺，失败时保留书目，不重放详情或章节请求。
+  Future<void> _persistCover(_Binding binding, String id, int mangaId, MangaRemoteCoverRef cover, Future<void> stop) async {
+    try {
+      final missing = await _gate(() => _db.raw.query(
+        'manga', columns: ['id'], where: 'id=? AND cover_path IS NULL AND custom_cover_path IS NULL', whereArgs: [mangaId],
+      ));
+      if (missing.isEmpty) return;
+      binding.check();
+      final path = await resolveRemoteCover(id, cover, cancel: stop);
+      if (path == null) return;
+      await _gate(() {
+        binding.check();
+        return _covers.saveToLibrary(_db, mangaId, path);
+      }, write: true);
+    } catch (error, stack) {
+      campusLog('[Manga] action=save_cover errorType=${error.runtimeType}\n$stack');
+    }
+  }
 
   @override
   Future<List<MangaRemoteServerSummary>> remoteServers() => _gate(_db.remoteServers);
@@ -504,6 +625,7 @@ final class _RemoteWorkspace extends _ExtensionService
     Future<void>? cancel,
     bool Function()? keepGoing,
     bool? refreshMetadata,
+    bool persistCover = false,
   }) async {
     final binding = await _binding(id);
     if (keepGoing?.call() == false) throw _cancelled;
@@ -512,7 +634,7 @@ final class _RemoteWorkspace extends _ExtensionService
       const invalid = MangaRemoteException('图源返回的书目信息无效', code: MangaErrorCode.corrupt);
       if (binding.connector case final _ScriptConnector script) {
         final snapshot = await script.snapshot(item, purpose, stop);
-        return _gate(() {
+        final mangaId = await _gate(() {
           binding.check();
           if (keepGoing?.call() == false) throw _cancelled;
           return _db.syncPluginManga(
@@ -526,6 +648,10 @@ final class _RemoteWorkspace extends _ExtensionService
             uploadDates: snapshot.dates,
           );
         }, write: true);
+        if (persistCover && snapshot.book.cover != null) {
+          await _persistCover(binding, id, mangaId, snapshot.book.cover!, stop);
+        }
+        return mangaId;
       }
       if (config == null || !config.safeLabel(item.title) || !config.safeLabel(item.id)) throw invalid;
       final chapters = await binding.connector.chapters(item.id, purpose: purpose, cancel: stop);
@@ -542,11 +668,13 @@ final class _RemoteWorkspace extends _ExtensionService
           !book.tags.every(config.safeLabel)) {
         throw invalid;
       }
-      return _gate(() {
+      final mangaId = await _gate(() {
         binding.check();
         if (keepGoing?.call() == false) throw _cancelled;
         return _db.syncRemoteManga(id, book, chapters, favorite: favorite);
       }, write: true);
+      if (persistCover && book.cover != null) await _persistCover(binding, id, mangaId, book.cover!, stop);
+      return mangaId;
     }, cancel: cancel);
   }
 
@@ -602,9 +730,18 @@ final class _RemoteWorkspace extends _ExtensionService
   ) => binding.use((stop) async {
     final incognito = incognitoChapter || job.incognito || (await _gate(_db.readerPreferences)).incognito;
     binding.check();
+    final resolver = switch (binding.connector) {
+      final MangaImageResolver source when source.resolvesImages => source,
+      _ => null,
+    };
+    final image = await resolver?.resolvePage(page, purpose: job.purpose, cancel: stop) ?? page;
+    binding.check();
+    final key = image.headers.isEmpty && resolver == null ? image.uri : image.cacheKey(binding.cacheId);
+    final layout = resolver == null ? '' : jsonEncode(image.descramble?.toJson(forStorage: true));
     final lease = await _store.acquirePage(
-      '${binding.cacheId}:$revision:$index:${page.uri}',
-      () => binding.connector.page(page, purpose: job.purpose, cancel: stop),
+      '${binding.cacheId}:$revision:$index:$key$layout',
+      () => resolver?.resolvedImage(image, purpose: job.purpose, cancel: stop) ??
+          binding.connector.page(image, purpose: job.purpose, cancel: stop),
       incognito: incognito,
       forceRefresh: job.forceRefresh && job.userInitiated && job.purpose == MangaPurpose.read,
       cancel: stop,
@@ -612,7 +749,7 @@ final class _RemoteWorkspace extends _ExtensionService
     try {
       binding.check();
       return MangaLocalPage(
-        file: lease.file, name: '${index + 1}', revision: revision, release: lease.release, descramble: page.descramble,
+        file: lease.file, name: '${index + 1}', revision: revision, release: lease.release, descramble: image.descramble,
       );
     } catch (_) {
       await lease.release();
@@ -673,6 +810,7 @@ final class _RemoteWorkspace extends _ExtensionService
     if (!_background) {
       if (_http.network case final Listenable changes) changes.removeListener(_networkChanged);
     }
+    cancelCovers();
     _cancelWebDav();
     cancelMaintenance();
     try {
@@ -692,6 +830,7 @@ final class _RemoteWorkspace extends _ExtensionService
       _bindings.clear();
       _testing.clear();
       await Future.wait(bindings.map((binding) => binding.close()));
+      await _coverPool.close();
       _archives.clear();
     }
   }

@@ -119,7 +119,7 @@ mixin _SearchMigration on _ExtensionService {
   // 按 (source_id, remote_url) 唯一键分批核对这一页，目录和未绑定的备份不参与。
   Future<MangaRemoteCatalogPage> _catalogStatus(_Binding binding, MihonSourceId source, MangaRemoteCatalogPage page) async {
     final ids = [for (final item in page.items) if (item.navigationCursor == null) item.id];
-    final favorites = <String>{};
+    final known = <String, ({bool favorite, String? path})>{};
     const batchSize = 400;
     for (var i = 0; i < ids.length; i += batchSize) {
       binding.check();
@@ -128,23 +128,28 @@ mixin _SearchMigration on _ExtensionService {
       final rows = await _db.raw.query(
         'manga',
         // 收藏标志只投影，放入 WHERE 时 SQLite 对大页会改用 manga_shelf 扫描全部收藏。
-        columns: ['remote_url', 'favorite'],
+        columns: ['remote_url', 'favorite', 'cover_path', 'custom_cover_path'],
         where: 'source_id=? AND remote_url IN ($slots) '
             'AND EXISTS (SELECT 1 FROM remote_binding WHERE manga_id=manga.id AND chapter_id=0)',
         whereArgs: [source.decimal, ...batch],
       );
-      favorites.addAll(rows.where((row) => row['favorite'] == 1).map((row) => row['remote_url'] as String));
+      await Future.wait(rows.map((row) async {
+        final path = await mangaCoverPath(_db.baseDirectory, row);
+        final favorite = row['favorite'] == 1;
+        if (favorite || path != null) known[row['remote_url'] as String] = (favorite: favorite, path: path);
+      }));
     }
     binding.check();
-    if (favorites.isEmpty) return page;
+    if (known.isEmpty) return page;
     return MangaRemoteCatalogPage(
       nextCursor: page.nextCursor,
       items: [
         for (final item in page.items)
-          if (item.navigationCursor == null && favorites.contains(item.id))
+          if (known[item.id] case final record? when item.navigationCursor == null)
             MangaRemoteMangaItem(
               id: item.id, title: item.title, author: item.author, status: item.status, tags: item.tags,
-              coverPath: item.coverPath, inLibrary: true,
+              coverPath: record.path ?? item.coverPath, inLibrary: record.favorite,
+              cover: item.cover, description: item.description,
             )
           else
             item,
@@ -191,7 +196,7 @@ mixin _SearchMigration on _ExtensionService {
 
   @override
   Future<int> syncSourceManga(String instanceId, MangaRemoteMangaItem item, {bool favorite = true}) async {
-    if (instanceId != 'local') return _sync(instanceId, item, favorite, MangaPurpose.browse);
+    if (instanceId != 'local') return _sync(instanceId, item, favorite, MangaPurpose.browse, persistCover: true);
     final id = int.tryParse(item.id) ?? (throw _invalid);
     return _gate(() async {
       final book = await _db.manga(id);

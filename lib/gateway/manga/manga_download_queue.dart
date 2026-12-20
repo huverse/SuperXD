@@ -519,6 +519,7 @@ final class MangaDownloadQueue {
     var archiveBytes = MangaRemoteHttp.pageLimit;
     _claim(archiveBytes);
     List<MangaRemotePageItem> pages = const [];
+    final MangaPageLayouts? initial;
     final MangaPageLayouts? layouts;
     try {
       pages = await _fetch(
@@ -534,27 +535,48 @@ final class MangaDownloadQueue {
       if (pages.isEmpty || pages.length >= mangaLocalEntries) {
         throw const MangaRemoteException('章节页数异常', code: MangaErrorCode.corrupt);
       }
-      // 页序、重组规则或地址变化时从头开始。私服地址本身不会进入暂存清单。
-      layouts = MangaPageLayouts.fromPages(pages);
-      final addressHash = await sha256.bind(Stream.fromIterable(pages.map((page) => utf8.encode('${page.uri}\n')))).single;
-      final revision = layouts == null ? addressHash.toString() : '$addressHash:${layouts.digest}';
+      // 清单、请求头或解析方式变化时从头开始。未指定请求头的旧页面保持原有续传摘要。
+      final resolver = switch (source) {
+        MangaImageResolver resolver when resolver.resolvesImages => resolver,
+        _ => null,
+      };
+      initial = MangaPageLayouts.fromPages(pages);
+      final addressHash = await sha256.bind(Stream.fromIterable(pages.map((page) =>
+          utf8.encode('${page.headers.isEmpty ? page.uri : page.cacheKey(job.instance)}\n')))).single;
+      final revision = '$addressHash${initial == null ? '' : ':${initial.digest}'}${resolver == null ? '' : ':resolve'}';
       final count = await _store.resumePages(id, revision, cancel: job.signal.future);
       if (count > pages.length) throw const FormatException('续传页数异常');
       await _progress(job, MangaDownloadStatus.downloading, completed: count, total: pages.length);
+      final reserve = MangaRemoteHttp.pageLimit + 2048 + (resolver == null ? 0 : MangaOfflineStore.maxStagedLayoutBytes);
       for (var index = count; index < pages.length; index++) {
         job.check();
-        await _reserve(MangaRemoteHttp.pageLimit + 2048, () async {
+        await _reserve(reserve, () async {
+          final cancel = job.signal.future;
+          final page = resolver == null ? pages[index] : await _fetch(
+            job,
+            source,
+            () => resolver.resolvePage(pages[index], purpose: purpose, cancel: cancel),
+            image: true,
+          );
           final bytes = await _fetch(
             job,
             source,
-            () => source.page(pages[index], purpose: purpose, cancel: job.signal.future),
+            () => resolver == null
+                ? source.page(page, purpose: purpose, cancel: cancel)
+                : resolver.resolvedImage(page, purpose: purpose, cancel: cancel),
             image: true,
           );
           job.check();
-          await _store.stagePage(id, index, bytes, descramble: pages[index].descramble, cancel: job.signal.future);
+          await _store.stagePage(id, index, bytes,
+              descramble: page.descramble, persistLayout: resolver != null, cancel: cancel);
         });
         await _progress(job, MangaDownloadStatus.downloading, completed: index + 1);
       }
+      // 只恢复已验页的布局，不重新执行 resolveImage，也不保留临时请求头和跳转地址。
+      layouts = resolver == null ? initial : MangaPageLayouts.fromPages([
+        for (final (index, page) in pages.indexed)
+          MangaRemotePageItem(uri: page.uri, descramble: _store.stagedLayout(id, index)),
+      ]);
     } finally {
       try {
         await pages.firstOrNull?.releaseArchive?.call();
@@ -576,7 +598,8 @@ final class MangaDownloadQueue {
         pageCount: pages.length,
         asCbz: asCbz,
         layouts: layouts,
-        revision: mangaRemoteRevision(job.instance, chapter.mangaKey, chapter.chapterKey, pages, layouts: layouts),
+        revision: mangaRemoteRevision(job.instance, chapter.mangaKey, chapter.chapterKey, pages, layouts: initial),
+        resolvedLayouts: initial?.digest != layouts?.digest,
         keepStaging: true,
         cancel: job.signal.future,
       ),

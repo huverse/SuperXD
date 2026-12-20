@@ -255,6 +255,8 @@ extension MangaRemoteDatabase on MangaDatabase {
     )).firstOrNull;
     final fields = <String, Object?>{
       'title': manga.title,
+      if (manga.description case final text? when safeMangaRemoteText(text.replaceAll('\n', ' '), maxLength: 4096))
+        'description': text,
       if (manga.author case final author?) ...{
         'author': author,
         'search_author': mangaSearchIndexText([author]),

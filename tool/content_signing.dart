@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:superxd/device/edu_distribution_source.dart';
+import 'package:superxd/device/manga_signed_verifier.dart';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:superxd/device/relay_note_feed.dart';
@@ -14,6 +15,7 @@ import 'package:superxd/domain/campus_crypto.dart';
 import 'package:superxd/domain/developer_note.dart';
 import 'package:superxd/domain/rollout.dart';
 import 'package:superxd/domain/edu_plugin.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 
 // 更新清单与开发者的话的签名与核对（人工决策见 lib/device/signed_content.dart）。release_manifest.dart、developer_notes.dart 用它签名；
 // 流水线签完再用它的 check-release、check-notes 按客户端源码里内置的公钥与客户端的解析代码验一遍，对不上就停。
@@ -25,6 +27,7 @@ import 'package:superxd/domain/edu_plugin.dart';
 //   dart run tool/content_signing.dart check-flags <flags.json>
 //   dart run tool/content_signing.dart check-cinema <cinema.json>
 //   dart run tool/content_signing.dart check-edu <catalog.json>
+//   dart run tool/content_signing.dart check-manga <catalog.json> [--third-party]
 //   dart run tool/content_signing.dart public-key <私钥.pem>      换钥时取新钥的公钥，写进 lib/device/signed_content.dart
 const releaseAbis = ['arm64-v8a', 'armeabi-v7a', 'x86_64'];
 
@@ -143,6 +146,32 @@ Future<CinemaPackage> checkCinemaRules(Map<String, Object?> file, {List<TrustedS
   return package;
 }
 
+const _mangaEnvelopeLimit = 2 << 20;
+
+Future<Uint8List> readMangaEnvelope(File file) async {
+  try {
+    if (await file.length() > _mangaEnvelopeLimit) throw const FormatException('漫画目录文件过大');
+    return await file.readAsBytes();
+  } on FileSystemException {
+    throw const FormatException('无法读取漫画目录文件');
+  }
+}
+
+Object? _mangaEnvelope(Uint8List bytes) {
+  if (bytes.length > _mangaEnvelopeLimit) throw const FormatException('漫画目录文件过大');
+  return jsonDecode(utf8.decode(bytes));
+}
+
+Future<MangaExtensionCatalog> checkMangaCatalog(Uint8List bytes, {List<TrustedSigningKey> keys = trustedSigningKeys}) async {
+  final payload = await openSignedEnvelope(_mangaEnvelope(bytes), SignedContent.mangaPlugin, keys: keys);
+  return MangaExtensionCatalog.decode(payload);
+}
+
+Future<({MangaExtensionCatalog catalog, MangaRepoSigningKey signer, bool official})> inspectMangaCatalog(Uint8List bytes) async {
+  final verified = await const DeviceMangaSignedVerifier().inspect(_mangaEnvelope(bytes));
+  return (catalog: MangaExtensionCatalog.decode(verified.payload), signer: verified.signer, official: verified.official);
+}
+
 String _keyIds(Object? envelope) => switch (envelope) {
   {'signatures': final List<Object?> signatures} => [for (final item in signatures) if (item case {'keyId': final String keyId}) keyId].join(','),
   _ => '',
@@ -161,6 +190,16 @@ Future<void> main(List<String> args) async {
         await checkFlagsConfig(jsonDecode(await File(path).readAsString()) as Map<String, Object?>);
       case ['check-cinema', final path]:
         await checkCinemaRules(jsonDecode(await File(path).readAsString()) as Map<String, Object?>);
+      case ['check-manga', final path]:
+        final catalog = await checkMangaCatalog(await readMangaEnvelope(File(path)));
+        stdout.writeln('[MangaCatalog] action=verify version=${catalog.version} plugins=${catalog.plugins.length}');
+      case ['check-manga', final path, '--third-party']:
+        final result = await inspectMangaCatalog(await readMangaEnvelope(File(path)));
+        stdout.writeln(
+          '[MangaCatalog] action=verify mode=${result.official ? 'official' : 'third_party'} '
+          'version=${result.catalog.version} plugins=${result.catalog.current.length} '
+          'keyId=${result.signer.keyId} fingerprint=${result.signer.formattedFingerprint}',
+        );
       case ['check-edu', final path]:
         final source = RelayEduDistribution(const []);
         try {
@@ -172,7 +211,7 @@ Future<void> main(List<String> args) async {
       case ['public-key', final path]:
         stdout.writeln(await publicKeyOfSeed(seedFromPem(await File(path).readAsString())));
       default:
-        stderr.writeln('usage: dart run tool/content_signing.dart check-release <file> --channel <channel> | check-notes <file> | check-rollout <file> | check-flags <file> | check-cinema <file> | check-edu <file> | public-key <pem>');
+        stderr.writeln('usage: dart run tool/content_signing.dart check-release <file> --channel <channel> | check-notes <file> | check-rollout <file> | check-flags <file> | check-cinema <file> | check-edu <file> | check-manga <file> [--third-party] | public-key <pem>');
         exitCode = 64;
     }
   } on FormatException catch (error) {

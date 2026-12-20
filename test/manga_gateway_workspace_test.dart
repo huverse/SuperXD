@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:image/image.dart' as image;
 import 'package:path/path.dart' as path;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:superxd/domain/campus_platform.dart';
@@ -17,6 +18,7 @@ import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+import 'package:superxd/local/manga_cover_cache.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
 
@@ -52,6 +54,7 @@ class _Policy extends ChangeNotifier implements NetworkPolicy {
 }
 
 void main() {
+  cacheTests();
   setUpAll(() {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
@@ -89,8 +92,8 @@ void main() {
     );
   }
 
-  Future<void> open() async {
-    workspace = await openMangaGatewayWorkspace(root, network: _Policy(), client: MockClient(handle), vault: vault);
+  Future<void> open([_Policy? policy]) async {
+    workspace = await openMangaGatewayWorkspace(root, network: policy ?? _Policy(), client: MockClient(handle), vault: vault);
     addTearDown(workspace.close);
   }
 
@@ -127,6 +130,98 @@ void main() {
       .where((entry) => entry is File && !path.basename(entry.path).startsWith('manga.db'))
       .cast<File>()
       .toList();
+
+  group('工作区封面', () {
+    const host = 'example.com';
+    final cover = MangaRemoteCoverRef(uri: Uri.https(host, '/book'));
+    late _Policy policy;
+
+    setUp(() async {
+      await workspace.close();
+      policy = _Policy()..mode = NetworkMode.online;
+      await open(policy);
+      await workspace.saveRemoteServer(_config(host: host));
+    });
+
+    test('合并并发请求，取消一个订阅者不影响其他订阅者，离线可重开，换凭据隔离', () async {
+      final start = Completer<void>(), release = Completer<void>(), cancel = Completer<void>();
+      beforeResponse = () {
+        if (!start.isCompleted) start.complete();
+        return release.future;
+      };
+      final first = workspace.resolveRemoteCover(_instance, cover, cancel: cancel.future);
+      await start.future;
+      final second = workspace.resolveRemoteCover(_instance, cover);
+      cancel.complete();
+      expect(await first, isNull);
+      release.complete();
+      final cached = File((await second)!);
+      final size = await cached.length();
+      expect(requests.single.headers['authorization'], 'Bearer $_secret');
+      expect((await workspace.storageBreakdown()).coverCacheBytes, size);
+      await workspace.savePreferences((await workspace.preferences()).copyWith(downloadedOnly: true));
+      await workspace.close();
+      await open(policy);
+      expect(await workspace.resolveRemoteCover(_instance, cover), cached.path);
+      final other = MangaRemoteCoverRef(uri: Uri.https(host, '/other'));
+      expect(await workspace.resolveRemoteCover(_instance, other), isNull);
+      await workspace.saveRemoteServer(_config(host: host, secret: 'new-example-token'));
+      expect(await workspace.resolveRemoteCover(_instance, cover), isNull);
+      await workspace.savePreferences((await workspace.preferences()).copyWith(downloadedOnly: false));
+      policy.mode = NetworkMode.local;
+      expect(await workspace.resolveRemoteCover(_instance, cover), isNull);
+      expect(requests, hasLength(1));
+      policy.mode = NetworkMode.online;
+      expect(await workspace.resolveRemoteCover(_instance, cover), isNot(cached.path));
+      expect(requests.last.headers['authorization'], 'Bearer new-example-token');
+      expect(await workspace.clearOrphanCovers(), size * 2);
+      expect((await workspace.storageBreakdown()).coverCacheBytes, 0);
+      expect(await cached.exists(), isFalse);
+    });
+
+    test('隐身不自动取图，清缓存时中止正在下载的封面并拒绝迟到的响应', () async {
+      await workspace.saveReaderPreferences((await workspace.readerPreferences()).copyWith(incognito: true));
+      expect(await workspace.resolveRemoteCover(_instance, cover), isNull);
+      expect(requests, isEmpty);
+      await workspace.saveReaderPreferences((await workspace.readerPreferences()).copyWith(incognito: false));
+      final start = Completer<void>(), release = Completer<void>();
+      beforeResponse = () {
+        start.complete();
+        return release.future;
+      };
+      final pending = workspace.resolveRemoteCover(_instance, cover);
+      await start.future;
+      expect(await workspace.clearPageCache(), 0);
+      release.complete();
+      expect(await pending, isNull);
+      expect((await workspace.storageBreakdown()).coverCacheBytes, 0);
+      beforeResponse = null;
+      final path = await workspace.resolveRemoteCover(_instance, cover);
+      expect(path, isNotNull);
+      await workspace.clearData();
+      expect(await File(path!).exists(), isFalse);
+    });
+
+    test('详情封面获取失败不影响同步，未收藏书也能补齐并复用持久封面', () async {
+      final book = (await workspace.browseSource(_instance)).items.single;
+      Future<int> sync(MangaRemoteCoverRef ref) => workspace.syncSourceManga(
+        _instance, MangaRemoteMangaItem(id: book.id, title: book.title, cover: ref), favorite: false,
+      );
+      final id = await sync(MangaRemoteCoverRef(uri: Uri.https(host, '/unavailable')));
+      expect((await workspace.manga(id))!.coverPath, isNull);
+      expect(await workspace.chapters(id), hasLength(1));
+      expect(await sync(cover), id);
+      final stored = (await workspace.manga(id))!.coverPath;
+      expect(stored, isNotNull);
+      expect(await workspace.clearPageCache(), greaterThan(0));
+      final local = (await workspace.browseSource(_instance)).items.single;
+      expect(local.inLibrary, isFalse);
+      expect(local.coverPath, stored);
+      expect(await File(stored!).exists(), isTrue);
+      expect(await sync(cover), id);
+      expect(requests.where((r) => r.url.path == '/book'), hasLength(1));
+    });
+  });
 
   group('到期书架更新', () {
     late _Policy policy;
@@ -430,5 +525,99 @@ void main() {
     await readPage(book.chapter);
     await session.onClose!();
     expect(await transient(), isEmpty);
+  });
+}
+
+void cacheTests() {
+  group('远端封面缓存', () {
+    late Directory root;
+    late MangaCoverCache cache;
+
+    setUp(() async {
+      root = await Directory.systemTemp.createTemp('manga-cover-cache-');
+      addTearDown(() => root.delete(recursive: true));
+      cache = MangaCoverCache(root);
+    });
+
+    final key = 'a' * 64;
+    Future<Uint8List> fixture(String name) => File('test/fixtures/manga_native/$name').readAsBytes();
+
+    test('缓存键隔离实例和地址，规范化请求头名称和顺序', () {
+      String id(String instance, String path, Map<String, String> headers) =>
+          MangaRemoteCoverRef(uri: Uri.https('example.com', path), headers: headers).cacheKey(instance);
+      const headers = {'Accept': 'image/png', 'User-Agent': 'SuperXD'};
+      final first = id('a', '/cover', headers);
+      expect(first, id('a', '/cover', const {'user-agent': 'SuperXD', 'accept': 'image/png'}));
+      expect(first, isNot(id('b', '/cover', headers)));
+      expect(first, isNot(id('a', '/image', headers)));
+      expect(first, isNot(id('a', '/cover', const {'Accept': 'image/jpeg'})));
+    });
+
+    test('按编码尺寸有界缩略，五种输入均能落成 PNG', () async {
+      for (final name in ['page.jpg', 'page.png', 'page.webp', 'page.avif', 'page.jxl', 'long.png']) {
+        final cached = await cache.store(key, await fixture(name));
+        final png = ByteData.sublistView(await File(cached).readAsBytes());
+        expect(png.getUint32(0), 0x89504e47, reason: name);
+        expect(png.getUint32(16), inInclusiveRange(1, 512));
+        expect(png.getUint32(20), inInclusiveRange(1, 512));
+        expect(await cache.clear(), png.lengthInBytes);
+        expect(await File(cached).exists(), isFalse);
+      }
+    });
+
+    test('重开后恢复磁盘 LRU，命中续期，驱逐最久未使用的文件，拒绝复用损坏文件', () async {
+      final bytes = await fixture('page.png');
+      final file = File(await cache.store(key, bytes));
+      final size = await file.length();
+      await file.setLastModified(DateTime.utc(2000));
+      final other = File(await cache.store('b' * 64, bytes));
+      cache = MangaCoverCache(root, limit: 2 * size);
+      expect(await cache.lookup(key), file.path);
+      expect((await file.lastModified()).isAfter(DateTime.utc(2000)), isTrue);
+      await cache.store('c' * 64, bytes);
+      expect(await cache.size(), 2 * size);
+      expect(await other.exists(), isFalse);
+      expect(await cache.lookup('b' * 64), isNull);
+      await file.writeAsBytes(Uint8List(size));
+      await file.setLastModified(DateTime.utc(2001));
+      expect(await cache.lookup(key), isNull);
+      expect(await file.exists(), isFalse);
+      expect(await cache.clear(), size);
+      expect(await cache.size(), 0);
+    });
+
+    test('清理时仍在解码的请求不能回填缓存，目录链接不能越过缓存边界', () async {
+      final bytes = await fixture('page.png');
+      final pending = expectLater(cache.store(key, bytes), throwsA(isA<Exception>()));
+      await cache.clear();
+      await pending;
+      expect(await cache.size(), 0);
+      final folder = Directory(path.join(root.path, 'manga_cover_cache'));
+      await File(path.join(folder.path, '.interrupted.tmp')).writeAsString('sample');
+      expect(await cache.clear(), 6);
+      await folder.delete();
+      final target = await root.createTemp('link-');
+      final keep = await File(path.join(target.path, 'sample')).writeAsString('sample');
+      await Link(folder.path).create(target.path);
+      await expectLater(cache.clear(), throwsA(isA<FileSystemException>()));
+      expect(await keep.readAsString(), 'sample');
+    });
+
+    test('拒绝越界、巨图、伪图、不支持格式与截断图片，缓存不留临时文件', () async {
+      final png = await fixture('page.png');
+      for (final bytes in [
+        Uint8List(MangaCoverCache.maxCoverBytes + 1),
+        image.encodePng(image.Image(width: 17000, height: 1)),
+        utf8.encode('<html>error</html>'),
+        utf8.encode('<svg width="200" />'),
+        await fixture('page.jp2'),
+        Uint8List.sublistView(png, 0, png.length - 1),
+      ]) {
+        await expectLater(cache.store(key, bytes), throwsA(isA<Exception>()));
+      }
+      await expectLater(cache.store('../escape', png), throwsFormatException);
+      expect(await cache.size(), 0);
+      expect(await root.list(recursive: true).where((file) => file is File).isEmpty, isTrue);
+    });
   });
 }

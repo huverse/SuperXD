@@ -27,6 +27,7 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
   final _groups = <String, MangaAggregateSearchHit?>{};
   late Future<List<MangaSourceDescriptor>> _sources = _load();
   Completer<void>? _request;
+  bool _pauseCovers = false;
   String _query = '';
   MangaSourceDescriptor? _single;
   Map<String, String> _filters = const {};
@@ -91,6 +92,7 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     final request = Completer<void>();
     setState(() {
       _cancel();
+      _pauseCovers = false;
       _request = request;
       clearCatalogChanges(retry);
       if (retry == null) {
@@ -143,7 +145,10 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     children: [
       catalogSearch(
         _field, syncing || _selected.isEmpty ? null : _search,
-        cancel: _request == null ? null : () => setState(_cancel),
+        cancel: _request == null ? null : () => setState(() {
+          _cancel();
+          _pauseCovers = true;
+        }),
       ),
       const SizedBox(height: CampusGap.small),
       Wrap(
@@ -246,7 +251,8 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
                 itemCount: 1 + (_groups[source.instanceId]?.items.length ?? 0),
                 itemBuilder: (_, index) {
                   final hit = _groups[source.instanceId];
-                  return index == 0 ? _header(source, hit) : catalogTile(source.instanceId, hit!.items[index - 1]);
+                  if (index == 0) return _header(source, hit);
+                  return catalogTile(source.instanceId, hit!.items[index - 1], pauseCovers: _pauseCovers);
                 },
               ),
             ),

@@ -161,7 +161,7 @@ void main() {
       await db.raw.setVersion(8);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 9);
+      expect(await db.raw.getVersion(), 10);
       expect(await db.raw.query('manga_pending_delete'), isEmpty);
       final fields = await db.raw.rawQuery("SELECT name,dflt_value FROM pragma_table_info('manga_update_pref')");
       for (final name in ['skip_unstarted', 'refresh_metadata']) {

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
@@ -11,14 +12,17 @@ import 'package:superxd_qjs/superxd_qjs.dart';
 import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/domain/manga_challenge.dart';
+import 'package:superxd/domain/manga_chapter_recognition.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_script_crypto.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
 import 'package:superxd/gateway/manga/manga_remote_connector.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
+import 'package:superxd/local/manga_local_files.dart' show mangaLocalEntries;
 
 // Dart 桥只接收 JSON 字符串，脚本拿不到原始宿主函数或 Dart 对象。
 // 入口同步返回 {type, ...}，续跑时第二参数为上一步的 continuation。
@@ -35,8 +39,10 @@ const _bootstrap = r'''
     if (source || !value || typeof value !== 'object') throw Error();
     source = Object.freeze(value);
   }));
-  for (const name of ['domParse','domSelect','domText','domAttr','sha256','hmacSha256',
-                      'base64Encode','base64Decode','urlResolve']) {
+  for (const name of ['domParse','domSelect','domSelectOne','domText','domAttr','domInnerHtml','domOuterHtml',
+                      'sha256','hmacSha256','md5','sha1','hmacSha1','aesDecrypt','hexEncode','hexDecode',
+                      'base64Encode','base64Decode','base64EncodeHex','base64DecodeHex',
+                      'urlResolve','urlEncode','urlDecode','inflateRaw','gzipDecompress']) {
     expose('__' + name, Object.freeze((...args) => {
       const result = bridge(name, stringify(args));
       if (result == null) throw Error('Invalid argument');
@@ -58,6 +64,22 @@ const _bootstrap = r'''
 })();
 ''';
 
+// 在解压器每次输出时核对字节数，超限立即终止，避免先分配整个解压结果。
+final class _InflatedBytes extends ByteConversionSinkBase {
+  _InflatedBytes(this.reject);
+  final Never Function() reject;
+  final bytes = BytesBuilder(copy: false);
+
+  @override
+  void add(List<int> chunk) {
+    if (bytes.length + chunk.length > 4 << 20) reject();
+    bytes.add(chunk);
+  }
+
+  @override
+  void close() {}
+}
+
 final class _Helpers {
   final _nodes = <Element>[];
   int _parses = 0;
@@ -78,7 +100,7 @@ final class _Helpers {
 
   String? call(String name, String encoded) {
     try {
-      if (++_calls > 4096 || encoded.length > 4 << 20) _limit();
+      if (exhausted || ++_calls > 4096 || encoded.length > 4 << 20) _limit();
       final args = decodeMangaRemoteJson(encoded) as List<Object?>;
       final value = _invoke(name, args);
       final result = jsonEncode(value);
@@ -89,8 +111,41 @@ final class _Helpers {
     }
   }
 
+  String _hex(Uint8List bytes) {
+    if (bytes.length > 2 << 20) _limit();
+    const digits = '0123456789abcdef';
+    final output = Uint8List(bytes.length * 2);
+    for (var i = 0; i < bytes.length; i++) {
+      output[2 * i] = digits.codeUnitAt(bytes[i] >> 4);
+      output[2 * i + 1] = digits.codeUnitAt(bytes[i] & 15);
+    }
+    return String.fromCharCodes(output);
+  }
+
+  Uint8List _fromHex(String text) {
+    if (text.length.isOdd) throw const FormatException();
+    int digit(int code) {
+      if (code >= 48 && code <= 57) return code - 48;
+      code |= 32;
+      if (code >= 97 && code <= 102) return code - 87;
+      throw const FormatException();
+    }
+    final bytes = Uint8List(text.length ~/ 2);
+    for (var i = 0; i < bytes.length; i++) {
+      bytes[i] = digit(text.codeUnitAt(i * 2)) << 4 | digit(text.codeUnitAt(i * 2 + 1));
+    }
+    return bytes;
+  }
+
+  Uint8List _keyBytes(String value) {
+    if (value.startsWith('hex:')) return _fromHex(value.substring(4));
+    if (value.startsWith('base64:')) return base64Decode(value.substring(7));
+    return utf8.encode(value.startsWith('utf8:') ? value.substring(5) : value);
+  }
+
   Object? _invoke(String name, List<Object?> args) {
     String arg(int index) => args[index] as String;
+    String? optional(int index) => args.length > index ? args[index] as String? : null;
     Uint8List bytes(int index) => utf8.encode(arg(index));
     switch (name) {
       case 'domParse':
@@ -101,20 +156,67 @@ final class _Helpers {
       case 'domSelect':
         if (arg(1).length > 256) _limit();
         return _nodes[args[0] as int].querySelectorAll(arg(1)).map(_handle).toList();
+      case 'domSelectOne':
+        if (arg(1).length > 256) _limit();
+        final element = _nodes[args[0] as int].querySelector(arg(1));
+        return element == null ? null : _handle(element);
+      case 'domInnerHtml':
+        return _nodes[args[0] as int].innerHtml;
+      case 'domOuterHtml':
+        return _nodes[args[0] as int].outerHtml;
       case 'domText':
         return _nodes[args[0] as int].text.trim();
       case 'domAttr':
         return _nodes[args[0] as int].attributes[arg(1)];
+      case 'md5':
+        return md5.convert(bytes(0)).toString();
+      case 'sha1':
+        return sha1.convert(bytes(0)).toString();
+      case 'hmacSha1':
+        return Hmac(sha1, bytes(0)).convert(bytes(1)).toString();
       case 'sha256':
         return sha256.convert(bytes(0)).toString();
       case 'hmacSha256':
         return Hmac(sha256, bytes(0)).convert(bytes(1)).toString();
+      case 'aesDecrypt':
+        final iv = optional(2);
+        final plain = mangaAesDecrypt(
+          base64Decode(arg(0)), _keyBytes(arg(1)),
+          iv: iv == null || iv.isEmpty ? null : _keyBytes(iv),
+          mode: optional(3) ?? 'cbc', padding: optional(4) ?? 'pkcs7',
+        );
+        return switch (optional(5)) {
+          null || 'utf8' => utf8.decode(plain),
+          'hex' => _hex(plain),
+          'base64' => base64Encode(plain),
+          _ => throw const FormatException(),
+        };
+      case 'hexEncode':
+        return _hex(bytes(0));
+      case 'hexDecode':
+        return utf8.decode(_fromHex(arg(0)));
       case 'base64Encode':
         return base64Encode(bytes(0));
       case 'base64Decode':
         return utf8.decode(base64Decode(arg(0)));
+      case 'base64EncodeHex':
+        return base64Encode(_fromHex(arg(0)));
+      case 'base64DecodeHex':
+        return _hex(base64Decode(arg(0)));
       case 'urlResolve':
         return Uri.parse(arg(0)).resolve(arg(1)).toString();
+      case 'urlEncode':
+        return Uri.encodeQueryComponent(arg(0));
+      case 'urlDecode':
+        return Uri.decodeQueryComponent(arg(0));
+      case 'inflateRaw':
+      case 'gzipDecompress':
+        final decoder = name == 'inflateRaw' ? ZLibDecoder(raw: true) : gzip.decoder;
+        final sink = _InflatedBytes(_limit);
+        decoder.startChunkedConversion(sink)
+          ..add(base64Decode(arg(0)))
+          ..close();
+        return utf8.decode(sink.bytes.takeBytes());
       default:
         throw const FormatException();
     }
@@ -337,12 +439,19 @@ MangaScriptStepResult _parseStep(String raw) {
     case 'NeedHttp':
       final plan = value['plan'] as Map<String, dynamic>;
       if (plan['purpose'] != null && plan['purpose'] != 'metadata') throw const FormatException();
+      final headers = plan['headers'] ?? const <String, String>{};
+      if (headers is! Map<String, Object?> || headers.length > 8 || headers.values.any((v) => v is! String)) {
+        throw const FormatException();
+      }
+      final encoding = plan['responseEncoding'] ?? 'utf-8';
+      if (encoding is! String) throw const FormatException();
       return NeedHttp(
         MangaHttpPlan(
           method: plan['method'] as String,
           uri: Uri.parse(plan['uri'] as String),
-          headers: (plan['headers'] as Map<String, dynamic>?)?.cast<String, String>() ?? const {},
+          headers: headers.cast<String, String>(),
           body: plan['body'] as String?,
+          responseEncoding: encoding,
         ),
         jsonEncode(value['continuation']),
       );
@@ -424,6 +533,13 @@ final class MangaScriptExecutor {
   final _windows = <String, List<DateTime>>{};
   bool _closed = false;
 
+  static Set<String> _challengeHosts(MangaPluginManifest manifest, String host) => {
+    if (MangaChallengeSession.isValidHost(host)) host,
+    for (final rule in manifest.network)
+      if (rule.origin.scheme == 'https' && MangaChallengeSession.isValidHost(rule.origin.host))
+        rule.origin.host,
+  }.take(MangaChallengeSession.maxHosts).toSet();
+
   Future<Object?> execute(
     MangaRequest request,
     MangaPluginPackage package,
@@ -462,28 +578,21 @@ final class MangaScriptExecutor {
       final interaction = MangaChallengeRequest.takeInteraction(source.instanceId, operation);
       if (interaction != null) args['interaction'] = interaction;
     }
-    Set<String> allowedHosts() => {
-      for (final rule in manifest.network)
-        if (rule.origin.scheme == 'https' && MangaChallengeSession.isValidHost(rule.origin.host.toLowerCase()))
-          rule.origin.host.toLowerCase(),
-    }.take(MangaChallengeSession.maxHosts).toSet();
-
     MangaRemoteException interaction([String? handle]) {
       final rule = manifest.network.where((r) => r.purpose == 'metadata' && r.methods.contains('GET')).firstOrNull;
-      final hosts = allowedHosts();
       return MangaRemoteException(
         '图源需要手动验证',
         code: MangaErrorCode.challengeRequired,
         challenge: !manual || rule == null ? null : MangaChallengeRequest(
           sourceId: source.instanceId, sourceName: source.name, targetUrl: rule.origin.replace(path: rule.pathPrefix),
-          allowedHosts: hosts.isEmpty ? null : hosts,
+          allowedHosts: _challengeHosts(manifest, rule.origin.host),
           reason: MangaChallengeReason.interaction, handle: handle, operation: handle == null ? null : operation(),
         ),
       );
     }
 
     String? continuation;
-    for (var index = 0; index < 8; index++) {
+    for (var index = 0; index < 10; index++) {
       final result = await arbiter.step(
         request,
         key,
@@ -510,7 +619,22 @@ final class MangaScriptExecutor {
           continuation = result.continuation;
           final response = await _send(budget, manifest, source, plan, 'metadata');
           try {
-            args['response'] = {'status': response.statusCode, 'body': utf8.decode(response.bytes)};
+            final body = switch (plan.responseEncoding) {
+              'utf-8' => utf8.decode(response.bytes),
+              'utf-8-lossy' => utf8.decode(response.bytes, allowMalformed: true),
+              'latin1' => latin1.decode(response.bytes),
+              'base64' => base64Encode(response.bytes),
+              _ => throw const FormatException(),
+            };
+            args['response'] = {
+              'status': response.statusCode,
+              'uri': response.uri.toString(),
+              'body': body,
+              'headers': {
+                for (final key in const ['content-type', 'etag', 'last-modified', 'x-total-count', 'x-page', 'x-pages'])
+                  key: ?response.headers[key],
+              },
+            };
           } on FormatException {
             throw const MangaRemoteException('扩展响应编码无效', code: MangaErrorCode.corrupt);
           }
@@ -519,16 +643,42 @@ final class MangaScriptExecutor {
     throw _limit;
   }
 
+  Future<MangaRemotePageItem> resolveImage(
+    MangaRequest request,
+    MangaPluginPackage package,
+    MangaPluginSourceDef source,
+    MangaRemotePageItem page, {
+    Map<String, String> preferences = const {},
+  }) async {
+    if (!source.capabilities.contains(MangaPluginCapability.resolveImage)) return page;
+    final result = await execute(request, package, source, 'resolveImage', {
+      'uri': page.uri.toString(), 'preferences': preferences,
+    });
+    final manifest = package.manifest;
+    final resolved = manifest.decodePage(result);
+    return MangaRemotePageItem(
+      uri: resolved.uri,
+      headers: Map.unmodifiable({...page.headers, ...resolved.headers}),
+      descramble: resolved.descramble ?? page.descramble,
+    );
+  }
+
   Future<Uint8List> image(
     MangaRequest request,
     MangaPluginPackage package,
     MangaPluginSourceDef source,
-    Uri uri,
-  ) async {
-    if (!package.manifest.sources.contains(source) || !source.capabilities.contains(MangaPluginCapability.pages)) {
+    Uri uri, {
+    Map<String, String> headers = const {},
+  }) async {
+    const catalog = {
+      MangaPluginCapability.popular, MangaPluginCapability.latest,
+      MangaPluginCapability.search, MangaPluginCapability.details,
+    };
+    final cover = request.purpose == MangaPurpose.browse && source.capabilities.any(catalog.contains);
+    if (!package.manifest.sources.contains(source) || !cover && !source.capabilities.contains(MangaPluginCapability.pages)) {
       throw _restricted;
     }
-    final plan = MangaHttpPlan(method: 'GET', uri: uri);
+    final plan = MangaHttpPlan(method: 'GET', uri: uri, headers: headers);
     final result = await _send(_Budget(request), package.manifest, source, plan, 'image');
     return result.bytes;
   }
@@ -536,7 +686,7 @@ final class MangaScriptExecutor {
   Future<MangaRemoteResponse> _send(_Budget budget, MangaPluginManifest manifest, MangaPluginSourceDef source, MangaHttpPlan plan, String purpose) =>
       _http.script(
         budget.request,
-        manifest.id,
+        manifest,
         plan,
         sourceId: source.instanceId,
         image: purpose == 'image',
@@ -544,14 +694,11 @@ final class MangaScriptExecutor {
         challenge: (uri, method) {
           final rule = manifest.network.where((r) => r.allows(uri, method, purpose) && r.methods.contains('GET')).firstOrNull;
           if (rule == null) return null;
-          final hosts = {
-            for (final item in manifest.network)
-              if (item.origin.scheme == 'https' && MangaChallengeSession.isValidHost(item.origin.host.toLowerCase()))
-                item.origin.host.toLowerCase(),
-          }.take(MangaChallengeSession.maxHosts).toSet();
+          // 验证会话按主机匹配。使用实际命中的子域，但不给验证窗口传临时地址和查询参数。
           return MangaChallengeRequest(
-            sourceId: source.instanceId, sourceName: source.name, targetUrl: rule.origin.replace(path: rule.pathPrefix),
-            allowedHosts: hosts.isEmpty ? null : hosts,
+            sourceId: source.instanceId, sourceName: source.name,
+            targetUrl: rule.origin.replace(host: uri.host, path: rule.pathPrefix),
+            allowedHosts: _challengeHosts(manifest, uri.host),
             reason: MangaChallengeReason.protectedPage,
           );
         },
@@ -560,16 +707,23 @@ final class MangaScriptExecutor {
           if (uri.toString().length > 8192 || !manifest.network.any((rule) => rule.allows(uri, method, purpose))) {
             throw _restricted;
           }
-          if (++budget.calls > 6) throw _limit;
+          if (budget.calls >= 8) throw _limit;
           final pacing = manifest.pacing;
           final window = _windows.putIfAbsent(manifest.id, () => []);
           if (_windows.length > 64) _windows.remove(_windows.keys.first);
           window.removeWhere((time) => !time.add(pacing.window).isAfter(now));
+          // 封面按需等待，尽量为用户打开详情和章节各留一次请求。等待本身不计入调用限额。
+          if (purpose == 'image' && budget.request.purpose == MangaPurpose.browse &&
+              window.isNotEmpty && window.length >= pacing.requests - 2) {
+            return window.first.add(pacing.window).difference(now);
+          }
           if (window.length >= pacing.requests) {
             final until = window.first.add(pacing.window);
             throw MangaRemoteException(mangaRetryMessage(until), code: MangaErrorCode.rateLimited, retryAt: until);
           }
+          budget.calls++;
           window.add(now);
+          return null;
         },
       );
 
@@ -578,4 +732,89 @@ final class MangaScriptExecutor {
     if (!_shared) _http.close();
     await _worker.close();
   }
+}
+
+// 工作区与离线开发工具共用脚本返回值校验。临时地址和请求头只能留在内存中。
+const _invalidResult = MangaRemoteException('漫画扩展或图源数据无效', code: MangaErrorCode.corrupt);
+final _safeKey = RegExp(r'^[a-zA-Z0-9_:.~-]{1,512}$');
+
+bool validMangaScriptKey(String key) => _safeKey.hasMatch(key);
+
+bool _validText(String text, {int maxLength = 512}) {
+  if (!safeMangaRemoteText(text, maxLength: maxLength)) return false;
+  // 大批简介可能含连续的左尖括号，避免逐个起点重复扫描余下全文。
+  final start = text.indexOf('<');
+  return start < 0 || text.lastIndexOf('>') <= start + 1;
+}
+
+String? _description(Object? value) {
+  if (value is! String) return null;
+  final text = value.replaceAll('\r', '').trim();
+  return _validText(text.replaceAll('\n', ' '), maxLength: 4096) ? text : null;
+}
+
+MangaRemoteMangaItem decodeMangaScriptItem(
+  MangaPluginManifest manifest,
+  Object? raw, {
+  bool chapter = false,
+  MangaRemoteMangaItem? summary,
+}) {
+  if (raw case {'key': final String key, 'title': final String title}
+      when validMangaScriptKey(key) && _validText(title)) {
+    if (chapter) return MangaRemoteMangaItem(id: key, title: title);
+    final author = raw['author'];
+    final tags = raw['tags'] ?? raw['genre'];
+    return MangaRemoteMangaItem(
+      id: key,
+      title: title,
+      author: author is String && _validText(author) ? author : null,
+      cover: manifest.decodeCover(raw['cover'] ?? raw['coverUrl']) ?? summary?.cover,
+      description: _description(raw['description'] ?? raw['synopsis']) ?? summary?.description,
+      status: MangaStatus.values.where((s) => s.name == raw['status']).firstOrNull,
+      tags: {
+        if (tags is List<Object?>)
+          for (final tag in tags.take(64).whereType<String>())
+            if (_validText(tag)) tag,
+      },
+    );
+  }
+  throw _invalidResult;
+}
+
+MangaRemoteCatalogPage decodeMangaScriptCatalog(MangaPluginManifest manifest, Object? result) {
+  if (result is! Map<String, Object?>) throw _invalidResult;
+  final items = result['items'];
+  final next = result['nextCursor'];
+  if (items is! List<Object?> || items.length > 500 ||
+      next != null && (next is! String || !safeMangaRemoteText(next))) {
+    throw _invalidResult;
+  }
+  return MangaRemoteCatalogPage(
+    items: [for (final item in items) decodeMangaScriptItem(manifest, item)],
+    nextCursor: next as String?,
+  );
+}
+
+List<MangaRemoteChapterItem> decodeMangaScriptChapters(
+  MangaPluginManifest manifest,
+  Object? raw, {
+  List<int>? dates,
+}) {
+  if (raw is! List<Object?> || raw.isEmpty || raw.length > mangaLocalEntries) throw _invalidResult;
+  final result = <MangaRemoteChapterItem>[];
+  for (final row in raw) {
+    if (row is! Map<String, Object?>) throw _invalidResult;
+    final item = decodeMangaScriptItem(manifest, row, chapter: true);
+    final number = double.tryParse('${row['number']}') ?? recognizeChapter(item.title).chapterNumber;
+    final date = row['uploadDate'] ?? 0;
+    if (!number.isFinite || date is! int || date < 0 || date > 8640000000000000) throw _invalidResult;
+    dates?.add(date);
+    result.add(MangaRemoteChapterItem(id: item.id, name: item.title, number: number));
+  }
+  return result;
+}
+
+List<MangaRemotePageItem> decodeMangaScriptPages(MangaPluginManifest manifest, Object? raw) {
+  if (raw is! List<Object?> || raw.isEmpty || raw.length >= mangaLocalEntries) throw _invalidResult;
+  return raw.map(manifest.decodePage).toList(growable: false);
 }
