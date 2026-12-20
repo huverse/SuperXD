@@ -63,6 +63,8 @@ class _Workspace extends Fake implements MangaWorkspacePort, MangaChallengeBridg
   final offsets = <int>[];
   bool complete = false;
   bool connected = false;
+  bool recent = false;
+  String? cover;
   final tasks = StreamController<List<MangaDownloadTask>>.broadcast();
   int? paused;
 
@@ -81,12 +83,19 @@ class _Workspace extends Fake implements MangaWorkspacePort, MangaChallengeBridg
   Set<String> excluded = {};
   int? previous;
   final readChanges = <(int, bool?)>[];
+  final bookmarks = <int, bool>{};
+  final queued = <int>[];
+  int? failChapter;
 
   @override
   Future<MangaRecord> manga(int mangaId) async => MangaRecord(
     id: mangaId,
     totalCount: 320,
     unreadCount: complete ? 0 : 318,
+    coverPath: cover,
+    customCover: cover != null,
+    recentChapterId: recent ? 65 : null,
+    recentChapterName: recent ? '第66话' : null,
     remoteInstanceId: connected ? 'test' : null,
     data: BackupManga(source: MihonSourceId.local, title: '山川', url: 'book', notes: notes, excludedScanlators: excluded),
     scanlators: const {'甲组', ''},
@@ -112,6 +121,7 @@ class _Workspace extends Fake implements MangaWorkspacePort, MangaChallengeBridg
             name: '章节 $i',
             chapterNumber: (i + 1 + (i >= 50 ? 3 : 0)).toDouble(),
             read: complete || i == 1 || i == 2,
+            bookmark: bookmarks[i] ?? false,
             lastPageRead: i == 1 ? 7 : 0,
           ),
           pageCount: 9,
@@ -132,7 +142,14 @@ class _Workspace extends Fake implements MangaWorkspacePort, MangaChallengeBridg
   }
 
   @override
-  Future<void> setChapter(int chapterId, {bool? read, bool? bookmark}) async => readChanges.add((chapterId, read));
+  Future<void> setChapter(int chapterId, {bool? read, bool? bookmark}) async {
+    if (failChapter == chapterId) throw StateError('写入失败');
+    if (read != null) readChanges.add((chapterId, read));
+    if (bookmark != null) bookmarks[chapterId] = bookmark;
+  }
+
+  @override
+  Future<void> enqueueDownloads(Iterable<int> chapterIds) async => queued.addAll(chapterIds);
 
   @override
   Future<void> markPreviousRead(int chapterId) async => previous = chapterId;
@@ -140,9 +157,11 @@ class _Workspace extends Fake implements MangaWorkspacePort, MangaChallengeBridg
 
 void main() {
   late _Workspace workspace;
-  Future<void> open(WidgetTester tester, {bool complete = false, bool connected = false}) async {
+  Future<void> open(WidgetTester tester, {bool complete = false, bool connected = false, bool recent = false, String? cover}) async {
     workspace = _Workspace()
       ..complete = complete
+      ..recent = recent
+      ..cover = cover
       ..connected = connected;
     addTearDown(workspace.tasks.close);
     final service = MangaService(workspace: workspace, publisher: _Publisher(), challengeBridge: workspace);
@@ -167,7 +186,7 @@ void main() {
   }
 
   Future<void> tap(WidgetTester tester, String label, {bool preview = false}) async {
-    final target = label == '筛选和排序' ? find.byTooltip(label) : find.text(label);
+    final target = const {'筛选与排序', '全选', '反选', '批量管理章节', '关闭封面大图'}.contains(label) ? find.byTooltip(label) : find.text(label);
     if (target.hitTestable().evaluate().isEmpty) {
       await tester.ensureVisible(target);
       await tester.pumpAndSettle();
@@ -212,19 +231,127 @@ void main() {
 
   testWidgets('章节未读、书签、排序与汉化组同时应用，页面只重查一次', (tester) async {
     await open(tester);
-    await tap(tester, '筛选和排序');
+    await tap(tester, '筛选与排序');
     await tap(tester, '未读');
-    await tap(tester, '有书签');
-    await tap(tester, '降序');
-    await tester.drag(find.byType(ListView), const Offset(0, -280));
-    await tester.pumpAndSettle();
+    await tap(tester, '书签');
+    expect(find.text('仅未读'), findsOneWidget);
+    expect(find.text('有书签'), findsOneWidget);
     await tap(tester, '甲组');
+    await tap(tester, '排序');
+    await tap(tester, '话号');
+    expect(find.text('降序'), findsOneWidget);
+    expect(workspace.offsets, [0]);
     await tap(tester, '应用');
     expect(workspace.excluded, {'甲组'});
     expect(workspace.filter.unread, MangaFilter.include);
     expect(workspace.filter.bookmarked, MangaFilter.include);
     expect(workspace.filter.descending, isTrue);
     expect(workspace.offsets, [0, 0]);
+  });
+
+  testWidgets('章节三态筛选与排序可统一重置，应用前不查库', (tester) async {
+    await open(tester);
+    await tap(tester, '筛选与排序');
+    for (final label in ['未读', '书签', '未读', '书签']) {
+      await tap(tester, label);
+    }
+    expect(find.text('仅已读'), findsOneWidget);
+    expect(find.text('无书签'), findsOneWidget);
+    await tap(tester, '甲组');
+    await tap(tester, '排序');
+    await tap(tester, '上传时间');
+    await tap(tester, '上传时间');
+    expect(find.text('降序'), findsOneWidget);
+    await tap(tester, '重置');
+    expect(find.text('升序'), findsOneWidget);
+    await tap(tester, '筛选');
+    expect(find.text('不限'), findsNWidgets(2));
+    expect(workspace.offsets, [0]);
+    await tap(tester, '应用');
+    expect(workspace.filter.unread, MangaFilter.any);
+    expect(workspace.filter.bookmarked, MangaFilter.any);
+    expect(workspace.filter.sort, MangaChapterSort.number);
+    expect(workspace.excluded, isEmpty);
+  });
+
+  testWidgets('阅读器系统栏收起再恢复，详情的顶栏、封面和继续阅读位置保持不动', (tester) async {
+    const bars = FakeViewPadding(top: 32, bottom: 24);
+    tester.view.padding = bars;
+    tester.view.viewPadding = bars;
+    await open(tester, recent: true);
+    final targets = [find.byTooltip('返回'), find.byType(MangaCoverTile), find.text('继续阅读'), find.text('第66话')];
+    final before = targets.map(tester.getRect).toList();
+    expect(tester.getRect(find.byType(CampusToastAnchor)).bottom, 730 - 24 - 12);
+    for (final padding in [FakeViewPadding.zero, bars]) {
+      tester.view.padding = padding;
+      tester.view.viewPadding = padding;
+      await tester.pump();
+      expect(targets.map(tester.getRect), before);
+    }
+  });
+
+  testWidgets('详情封面支持放大，关闭和轻点背景都能退出', (tester) async {
+    await open(tester, cover: 'assets/font_previews/maple.png');
+    final cover = find.bySemanticsLabel('查看封面大图');
+    await tester.tap(cover);
+    await tester.pumpAndSettle();
+    final viewer = tester.widget<InteractiveViewer>(find.byType(InteractiveViewer));
+    expect(viewer.minScale, 1);
+    expect(viewer.maxScale, 4);
+    expect(find.text('重置封面').hitTestable(), findsOneWidget);
+    await tap(tester, '关闭封面大图');
+    expect(find.byType(InteractiveViewer), findsNothing);
+    await tester.tap(cover);
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(24, 36));
+    await tester.pumpAndSettle();
+    expect(find.byType(InteractiveViewer), findsNothing);
+  });
+
+  testWidgets('详情批量选择与预览多选共用读标记、书签和下载操作', (tester) async {
+    await open(tester, connected: true);
+    await tap(tester, '批量管理章节');
+    expect(find.text('已选 0 章'), findsOneWidget);
+    await tap(tester, '全选');
+    expect(find.text('已选 50 章'), findsOneWidget);
+    await tap(tester, '反选');
+    expect(find.text('已选 0 章'), findsOneWidget);
+    await tap(tester, '章节 0');
+    await tap(tester, '章节 3');
+    expect(find.text('已选 2 章'), findsOneWidget);
+    await tap(tester, '标记已读');
+    expect(workspace.readChanges, [(0, true), (3, true)]);
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, 640));
+    await tester.pumpAndSettle();
+    await tap(tester, '章节 1', preview: true);
+    await tap(tester, '多选章节');
+    expect(find.text('已选 1 章'), findsOneWidget);
+    await tap(tester, '章节 2');
+    await tap(tester, '书签');
+    expect(workspace.bookmarks, {1: true, 2: true});
+    await tap(tester, '批量管理章节');
+    await tap(tester, '章节 1');
+    await tap(tester, '下载');
+    expect(workspace.queued, [1]);
+  });
+
+  testWidgets('批量写入中断后保留未完成项，重试不重复标记', (tester) async {
+    await open(tester);
+    final previousLog = campusLog;
+    final logs = <String>[];
+    campusLog = logs.add;
+    addTearDown(() => campusLog = previousLog);
+    await tap(tester, '批量管理章节');
+    await tap(tester, '章节 0');
+    await tap(tester, '章节 3');
+    workspace.failChapter = 3;
+    await tap(tester, '标记已读');
+    expect(find.text('已选 1 章'), findsOneWidget);
+    expect(logs.join(), contains('errorType=StateError'));
+    expect(workspace.readChanges, [(0, true)]);
+    workspace.failChapter = null;
+    await tap(tester, '标记已读');
+    expect(workspace.readChanges, [(0, true), (3, true)]);
   });
 
   testWidgets('标记未读前仅在有阅读页码时确认，取消不写入', (tester) async {
@@ -273,9 +400,10 @@ void main() {
     expect(find.text('开始阅读'), findsNothing);
     expect(find.text('继续阅读'), findsNothing);
     expect(tester.getRect(find.byType(CampusToastAnchor)).bottom, 730 - 12);
-    await tap(tester, '筛选和排序');
+    await tap(tester, '筛选与排序');
     await tap(tester, '未读');
-    await tap(tester, '降序');
+    await tap(tester, '排序');
+    await tap(tester, '话号');
     await tap(tester, '应用');
     expect(find.text('没有符合条件的章节'), findsOneWidget);
     final button = find.ancestor(of: find.text('重读'), matching: find.byType(FilledButton));

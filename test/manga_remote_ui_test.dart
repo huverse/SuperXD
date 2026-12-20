@@ -20,10 +20,12 @@ import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/download/toolbox_download_manager.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_share_sheet.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_viewport.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_resource_manager.dart';
@@ -211,6 +213,83 @@ void main() {
     await tester.enter('API Key', _key);
   }
 
+  Future<void> importBook(WidgetTester tester) async {
+    await tester.resolve(workspace.importImages(
+      [File('test/fixtures/manga_native/page.png')], title: '本机星海', chapterName: '第一话',
+    ));
+  }
+
+  checkPage('本地图源默认三列，切换列表和全局搜源都沿用真实封面与收藏状态', (tester) async {
+    await importBook(tester);
+    final book = (await tester.resolve(workspace.library())).single;
+    expect(book.coverPath, isNotNull);
+    await open(tester);
+    await tester.tapWhenReady(find.text('浏览'));
+    await tester.tapWhenReady(find.text('本地图源'));
+    final cover = find.byType(MangaCoverTile);
+    await tester.see(find.text('已在书架'));
+    expect(tester.widget<MangaCoverTile>(cover).path, book.coverPath);
+    expect(tester.widget<MangaCoverTile>(cover).title, book.title);
+    expect(tester.getSize(cover).aspectRatio, closeTo(2 / 3, .001));
+    final delegate = tester.widget<SliverGrid>(find.byType(SliverGrid)).gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
+    expect(delegate.crossAxisCount, 3);
+    expect(find.byIcon(CampusIcons.search), findsOneWidget);
+    expect(find.text('加入书架'), findsNothing);
+    await tester.tapWhenReady(find.byTooltip('切换列表'));
+    await tester.see(find.text(book.title));
+    expect(tester.getSize(cover), const Size(44, 66));
+    expect(tester.widget<MangaCoverTile>(cover).path, book.coverPath);
+    expect(find.text('已在书架'), findsOneWidget);
+    await tester.tapWhenReady(find.byTooltip('切换网格'));
+    await tester.see(find.byType(SliverGrid));
+    await tester.tapWhenReady(find.byTooltip('返回'));
+    await tester.tapWhenReady(find.byTooltip('全局搜源'));
+    await tester.enter('搜索漫画', book.title);
+    await tester.tapWhenReady(find.byTooltip('搜索'));
+    await tester.see(find.text('已在书架'));
+    expect(tester.getSize(cover), const Size(44, 66));
+    expect(tester.widget<MangaCoverTile>(cover).path, book.coverPath);
+    expect(server.requests, isEmpty);
+  });
+
+  checkPage('历史行右侧可直接续读最近章节', (tester) async {
+    tester.view.physicalSize = const Size(320, 700);
+    await importBook(tester);
+    final id = (await tester.resolve(workspace.library())).single.id;
+    final chapter = (await tester.resolve(workspace.chapters(id))).single;
+    final session = await tester.resolve(workspace.openChapter(chapter.id));
+    await tester.resolve(workspace.commitReadingProgress(MangaReaderProgressCommit(
+      chapterId: chapter.id,
+      anchor: MangaChapterAnchor(pageIndex: 0, revision: session.revision, sequence: 1),
+      readAt: DateTime.now().toUtc().millisecondsSinceEpoch,
+      readDuration: 1200,
+    )));
+    if (session.onClose case final close?) await tester.resolve(close());
+    await tester.resolve(workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false)));
+    await open(tester, largeText: true);
+    await tester.tapWhenReady(find.text('历史'));
+    await tester.see(find.byTooltip('历史操作'));
+    expect(find.byIcon(CampusIcons.resume), findsOneWidget);
+    await tester.tapWhenReady(find.byTooltip('继续阅读'));
+    final viewport = find.byType(MangaReaderViewport);
+    await tester.see(viewport);
+    expect(tester.widget<MangaReaderViewport>(viewport).controller.session?.chapter.id, chapter.id);
+    await tester.tapWhenReady(find.byTooltip('返回'));
+    await tester.see(find.byTooltip('历史操作'));
+  });
+
+  checkPage('书架只有一本时分享面板按内容收紧', (tester) async {
+    await importBook(tester);
+    await open(tester);
+    await tester.tapWhenReady(find.text('更多'));
+    await tester.tapWhenReady(find.text('公开书单分享'));
+    await tester.see(find.text('本机星海'));
+    expect(tester.getSize(find.byType(MangaShareListSheet)).height, lessThan(360));
+    await tester.tapWhenReady(find.text('本机星海'));
+    await tester.see(find.textContaining('已选 1 / 20'));
+    expect(tester.getSize(find.byType(MangaShareListSheet)).height, lessThan(360));
+  });
+
   checkPage('远端图源取消同意不外发、不保存，确认后能搜索、加入书架并同步章节', (tester) async {
     await open(tester);
     await addSource(tester);
@@ -236,6 +315,14 @@ void main() {
     await tester.until(() => server.requests.last.url.queryParameters['search'] == '星图', '目录按关键词请求');
     await tester.tapWhenReady(find.text('加入书架'));
     await tester.see(find.text('已加入书架'));
+    expect(find.text('已在书架'), findsOneWidget);
+    expect(find.text('加入书架'), findsNothing);
+    await tester.tapWhenReady(find.byTooltip('返回'));
+    await tester.tapWhenReady(find.text(_name));
+    await tester.see(find.text('已在书架'));
+    await tester.tapWhenReady(find.byTooltip('切换网格'));
+    await tester.see(find.text('已在书架'));
+    expect(find.byTooltip('加入书架'), findsNothing);
     final book = (await tester.resolve(workspace.library())).single;
     expect(book.title, _title);
     expect((await tester.resolve(workspace.chapters(book.id))).single.name, server.chapterName);
@@ -305,6 +392,28 @@ void main() {
     final catalog = await workspace.browseRemote(instance);
     return workspace.syncRemoteManga(instance, catalog.items.single);
   }
+
+  checkPage('远端窄屏大字网格可从详情移出，再原地入架', (tester) async {
+    tester.view.physicalSize = const Size(360, 730);
+    await tester.resolve(seed());
+    await open(tester, largeText: true);
+    await tester.tapWhenReady(find.text('浏览'));
+    await tester.tapWhenReady(find.text(_name));
+    await tester.see(find.text('已在书架'));
+    await tester.tapWhenReady(find.byTooltip('切换网格'));
+    await tester.tapWhenReady(find.text(_title));
+    await tester.tapWhenReady(find.text('已入架'));
+    await tester.tapWhenReady(find.text('移出'));
+    await tester.see(find.text('加入书架'));
+    await tester.tapWhenReady(find.byTooltip('返回'));
+    await tester.see(find.byTooltip('加入书架'));
+    expect(find.text('已在书架'), findsNothing);
+    await tester.tapWhenReady(find.byTooltip('加入书架'));
+    await tester.see(find.text('已在书架'));
+    await tester.tapWhenReady(find.byTooltip('切换列表'));
+    await tester.see(find.text('已在书架'));
+    expect((await tester.resolve(workspace.library())).single.title, _title);
+  });
 
   checkPage('详情刷新章节保留章节身份，下载自动更新标识，确认前后核对离线文件', (tester) async {
     final book = await tester.resolve(seed());

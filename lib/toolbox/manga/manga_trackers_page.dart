@@ -371,10 +371,41 @@ class _TrackersState extends State<MangaTrackersPage> {
               children: [
                 Padding(
                   padding: const EdgeInsets.only(bottom: CampusGap.medium),
-                  child: Text(widget.book!.title),
+                  child: Text(widget.book!.title, style: Theme.of(context).textTheme.titleMedium),
                 ),
                 if (records.accounts.every((a) => a.needsReauth) && records.entries.isEmpty)
-                  const Text('请先在「更多」的「追踪服务」中连接账号'),
+                  CampusSurface(
+                    padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.section),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: CampusGap.medium,
+                      children: [
+                        CampusIcon(CampusIcons.bookmark, size: 36, color: CampusPalette.of(context).onSurfaceVariant),
+                        Text(
+                          '请先在「更多」的「追踪服务」中连接账号',
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant),
+                        ),
+                        FilledButton.tonalIcon(
+                          onPressed: () async {
+                            await Navigator.push(
+                              context,
+                              CampusPageRoute<void>(
+                                builder: (_) => MangaTrackersPage(service: widget.service, runtime: widget.runtime),
+                              ),
+                            );
+                            if (mounted) {
+                              setState(() {
+                                _data = null;
+                              });
+                            }
+                          },
+                          icon: const CampusIcon(CampusIcons.open, size: 18),
+                          label: const Text('前往追踪服务'),
+                        ),
+                      ],
+                    ),
+                  ),
                 for (final provider in MangaTrackerProvider.values)
                   if (records.accounts.any((a) => a.provider == provider && !a.needsReauth) ||
                       records.entries.any((entry) => entry.provider == provider))

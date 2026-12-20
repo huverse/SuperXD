@@ -8,7 +8,6 @@ import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
-import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
@@ -93,6 +92,7 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     setState(() {
       _cancel();
       _request = request;
+      clearCatalogChanges(retry);
       if (retry == null) {
         _query = _field.text.trim();
         _groups.clear();
@@ -141,20 +141,9 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
   Widget _controls(List<MangaSourceDescriptor> sources) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      Row(
-        children: [
-          Expanded(
-            child: CampusSearchField(controller: _field, hint: '搜索漫画', enabled: !syncing, onSubmitted: (_) => _search()),
-          ),
-          if (_request != null)
-            IconButton(tooltip: '取消搜索', onPressed: () => setState(_cancel), icon: const CampusIcon(CampusIcons.stop))
-          else
-            IconButton(
-              tooltip: '搜索',
-              onPressed: syncing || _selected.isEmpty ? null : _search,
-              icon: const CampusIcon(CampusIcons.search),
-            ),
-        ],
+      catalogSearch(
+        _field, syncing || _selected.isEmpty ? null : _search,
+        cancel: _request == null ? null : () => setState(_cancel),
       ),
       const SizedBox(height: CampusGap.small),
       Wrap(

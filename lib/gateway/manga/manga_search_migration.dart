@@ -76,8 +76,11 @@ mixin _SearchMigration on _ExtensionService {
       if ((statusName != null && status == null) || rawTags.length > MangaCatalogFilter.maxTagCharacters) throw _invalid;
       final tags = rawTags.split(',').map((s) => s.trim()).where((s) => s.isNotEmpty).toSet();
       if (tags.length > MangaCatalogFilter.maxTags) throw _invalid;
+      // 书架摘要没有收藏标志，旧备份的收藏时间可以为零，直接沿用查询范围。
+      const favorite = true;
       final local = await _gate(() => _db.library(
         sourceId: MihonSourceId.local,
+        favorite: favorite,
         query: query,
         catalog: MangaCatalogFilter(status: status, tags: tags),
         preferences: latest
@@ -93,6 +96,8 @@ mixin _SearchMigration on _ExtensionService {
               id: item.id.toString(),
               title: item.title,
               author: item.author,
+              coverPath: item.coverPath,
+              inLibrary: favorite,
               status: item.status < 0 ? null : MangaStatus.values.elementAtOrNull(item.status),
               tags: item.genre.toSet(),
             ),
@@ -102,11 +107,48 @@ mixin _SearchMigration on _ExtensionService {
     }
     final binding = await _binding(instanceId);
     final connector = binding.connector;
-    return binding.use(
-      (stop) => connector is _ScriptConnector
-          ? connector.browse(query: query, cursor: cursor, filters: filters, latest: latest, cancel: stop)
-          : connector.browse(query: query, cursor: cursor, cancel: stop),
-      cancel: cancel,
+    return binding.use((stop) async {
+      final page = connector is _ScriptConnector
+          ? await connector.browse(query: query, cursor: cursor, filters: filters, latest: latest, cancel: stop)
+          : await connector.browse(query: query, cursor: cursor, cancel: stop);
+      final source = connector is _ScriptConnector ? connector.source.sourceId : binding.config!.summary.sourceId;
+      return _gate(() => _catalogStatus(binding, source, page));
+    }, cancel: cancel);
+  }
+
+  // 按 (source_id, remote_url) 唯一键分批核对这一页，目录和未绑定的备份不参与。
+  Future<MangaRemoteCatalogPage> _catalogStatus(_Binding binding, MihonSourceId source, MangaRemoteCatalogPage page) async {
+    final ids = [for (final item in page.items) if (item.navigationCursor == null) item.id];
+    final favorites = <String>{};
+    const batchSize = 400;
+    for (var i = 0; i < ids.length; i += batchSize) {
+      binding.check();
+      final batch = ids.sublist(i, min(i + batchSize, ids.length));
+      final slots = List.filled(batch.length, '?').join(',');
+      final rows = await _db.raw.query(
+        'manga',
+        // 收藏标志只投影，放入 WHERE 时 SQLite 对大页会改用 manga_shelf 扫描全部收藏。
+        columns: ['remote_url', 'favorite'],
+        where: 'source_id=? AND remote_url IN ($slots) '
+            'AND EXISTS (SELECT 1 FROM remote_binding WHERE manga_id=manga.id AND chapter_id=0)',
+        whereArgs: [source.decimal, ...batch],
+      );
+      favorites.addAll(rows.where((row) => row['favorite'] == 1).map((row) => row['remote_url'] as String));
+    }
+    binding.check();
+    if (favorites.isEmpty) return page;
+    return MangaRemoteCatalogPage(
+      nextCursor: page.nextCursor,
+      items: [
+        for (final item in page.items)
+          if (item.navigationCursor == null && favorites.contains(item.id))
+            MangaRemoteMangaItem(
+              id: item.id, title: item.title, author: item.author, status: item.status, tags: item.tags,
+              coverPath: item.coverPath, inLibrary: true,
+            )
+          else
+            item,
+      ],
     );
   }
 

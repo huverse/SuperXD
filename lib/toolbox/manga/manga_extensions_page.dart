@@ -165,7 +165,7 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(title, style: Theme.of(context).textTheme.titleMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  Text(title, style: Theme.of(context).textTheme.titleMedium, maxLines: 2, overflow: TextOverflow.ellipsis),
                   if (version.isNotEmpty)
                     Text(version, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: palette.onSurfaceVariant)),
                 ],

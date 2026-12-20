@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -23,6 +24,41 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+
+/// 阅读器切换系统栏时保留下层页面的安全区，窗口变化后重新采样。
+class MangaStableInsets extends StatefulWidget {
+  const MangaStableInsets({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<MangaStableInsets> createState() => _MangaStableInsetsState();
+}
+
+class _MangaStableInsetsState extends State<MangaStableInsets> {
+  Size? _size;
+  double _top = 0;
+  double _bottom = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    if (_size != media.size) {
+      _size = media.size;
+      _top = _bottom = 0;
+    }
+    _top = math.max(_top, math.max(media.padding.top, media.viewPadding.top));
+    var data = media;
+    if (media.viewInsets.bottom == 0) {
+      _bottom = math.max(_bottom, math.max(media.padding.bottom, media.viewPadding.bottom));
+      if (_top != media.padding.top || _bottom != media.padding.bottom) {
+        data = media.copyWith(padding: media.padding.copyWith(top: _top, bottom: _bottom));
+      }
+    }
+    // 始终保留同一层 MediaQuery，避免系统栏或键盘切换时重建整个页面状态。
+    return MediaQuery(data: data, child: widget.child);
+  }
+}
 
 String mangaRemoteError(Object? error, String fallback) {
   if (error is! MangaRemoteException) return fallback;
@@ -207,10 +243,11 @@ class MangaSheet extends StatelessWidget {
 
 /// 只读工作区生成的本机封面。备份里的远端缩略图不会触发联网。
 class MangaCover extends StatelessWidget {
-  const MangaCover({super.key, required this.path, this.fallback});
+  const MangaCover({super.key, required this.path, this.fallback, this.fit = BoxFit.cover});
 
   final String? path;
   final Widget? fallback;
+  final BoxFit fit;
 
   @override
   Widget build(BuildContext context) {
@@ -222,7 +259,7 @@ class MangaCover extends StatelessWidget {
         );
     final file = path;
     return ColoredBox(
-      color: palette.surfaceSelected,
+      color: fit == BoxFit.contain ? Colors.transparent : palette.surfaceSelected,
       child: file == null
           ? placeholder
           : LayoutBuilder(
@@ -237,7 +274,7 @@ class MangaCover extends StatelessWidget {
                   ),
                   width: double.infinity,
                   height: double.infinity,
-                  fit: BoxFit.cover,
+                  fit: fit,
                   excludeFromSemantics: true,
                   errorBuilder: (context, error, stack) => placeholder,
                 );
@@ -373,18 +410,21 @@ class MangaToolPage<T extends Object> extends StatelessWidget {
       body: CampusScrollFade(
         child: SafeArea(
           bottom: false,
-          child: Center(
+          child: Align(
+            alignment: Alignment.topCenter,
             child: ConstrainedBox(
               constraints: BoxConstraints(maxWidth: maxWidth),
               child: FutureBuilder<T>(
                 future: future,
                 builder: (context, snapshot) {
                   if (snapshot.hasError) {
-                    return CampusLoadError(message: mangaRemoteError(snapshot.error, '读取失败'), onRetry: retry);
+                    return Center(
+                      child: CampusLoadError(message: mangaRemoteError(snapshot.error, '读取失败'), onRetry: retry),
+                    );
                   }
                   // 重读授权后，旧快照中的审批按钮不可继续使用。
                   final data = snapshot.connectionState == ConnectionState.done ? snapshot.data : null;
-                  if (data == null) return const CampusLoading(label: '读取中');
+                  if (data == null) return const Center(child: CampusLoading(label: '读取中'));
                   // 滚动渐隐会建立离屏层，避免开关在其中再采样背景。
                   return CampusGlassScope(mode: CampusGlassMode.off, capped: false, child: content(data));
                 },

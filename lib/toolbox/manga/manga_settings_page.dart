@@ -177,24 +177,8 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
     onChanged: change,
   );
 
-  Widget choice<V>(String label, IconData icon, V value, Map<V, String> options, ValueChanged<V> change) => Builder(
-    builder: (anchor) => MangaSettingRow(
-      label: label,
-      icon: icon,
-      summary: options[value],
-      trailing: CampusIcon(CampusIcons.expand, size: 20, color: CampusPalette.of(context).onSurfaceVariant),
-      onTap: () async {
-        final result = await showCampusMenu<V>(
-          anchor,
-          selected: value,
-          items: [
-            for (final item in options.entries) CampusMenuItem(value: item.key, label: item.value, icon: icon),
-          ],
-        );
-        if (mounted && result != null && result != value) change(result);
-      },
-    ),
-  );
+  Widget choice<V>(String label, IconData icon, V value, Map<V, String> options, ValueChanged<V> change) =>
+      _SettingChoiceRow<V>(label: label, icon: icon, value: value, options: options, onChanged: change);
 
   Widget action(String label, IconData icon, Future<void> Function() task, {String? summary, bool notify = true}) => MangaSettingRow(
     label: label,
@@ -296,3 +280,53 @@ String mangaByteSize(int bytes) {
 }
 
 String mangaSizeNumber(int bytes, int scale) => (bytes / (1 << scale)).toStringAsFixed(1).replaceFirst(RegExp(r'\.0$'), '');
+
+/// 把弹出菜单锚定在右侧下拉箭头，确保在右半屏贴近当前值展开而非左漂。
+class _SettingChoiceRow<V> extends StatefulWidget {
+  const _SettingChoiceRow({
+    required this.label,
+    required this.icon,
+    required this.value,
+    required this.options,
+    required this.onChanged,
+  });
+
+  final String label;
+  final IconData icon;
+  final V value;
+  final Map<V, String> options;
+  final ValueChanged<V> onChanged;
+
+  @override
+  State<_SettingChoiceRow<V>> createState() => _SettingChoiceRowState<V>();
+}
+
+class _SettingChoiceRowState<V> extends State<_SettingChoiceRow<V>> {
+  final _anchor = GlobalKey();
+
+  Future<void> _open() async {
+    final target = _anchor.currentContext ?? context;
+    final result = await showCampusMenu<V>(
+      target,
+      selected: widget.value,
+      items: [for (final item in widget.options.entries) CampusMenuItem(value: item.key, label: item.value)],
+    );
+    if (mounted && result != null && result != widget.value) widget.onChanged(result);
+  }
+
+  @override
+  Widget build(BuildContext context) => MangaSettingRow(
+    label: widget.label,
+    icon: widget.icon,
+    summary: widget.options[widget.value],
+    trailing: SizedBox(
+      key: _anchor,
+      height: kMinInteractiveDimension,
+      child: Center(
+        widthFactor: 1,
+        child: CampusIcon(CampusIcons.expand, size: 20, color: CampusPalette.of(context).onSurfaceVariant),
+      ),
+    ),
+    onTap: _open,
+  );
+}

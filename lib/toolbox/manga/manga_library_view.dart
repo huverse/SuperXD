@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:math';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -69,6 +68,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
   MangaLibraryPreferences? _preferences;
   MangaModuleSettings _moduleSettings = const MangaModuleSettings();
   List<MangaCategory> _categories = const [];
+  List<MangaLibraryEntry> _visibleItems = const [];
   int? _category;
   int? _resuming;
   String _query = '';
@@ -112,6 +112,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
   Future<void> _readSettings() async {
     final revision = ++_revision;
     final workspace = widget.service.workspace;
+    final before = (_preferences, _moduleSettings);
     try {
       final (preferences, categories, settings) = await (
         workspace.preferences(), workspace.categories(), workspace.moduleSettings(),
@@ -119,13 +120,10 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
       if (!mounted || revision != _revision) return;
       setState(() {
         _failed = false;
-        // 普通刷新保留书架的排序对象与滚动位置，侧车恢复或设备开关变化时重新查询。
-        final old = _preferences;
-        if (old == null || old.downloadedOnly != preferences.downloadedOnly || !mapEquals(old.toJson(), preferences.toJson())) {
-          _preferences = preferences;
-        }
+        // 刷新期间若弹层刚保存了新值，旧的查询结果不得覆盖它。
+        if (_preferences == before.$1) _preferences = preferences;
         _categories = categories;
-        _moduleSettings = settings;
+        if (_moduleSettings == before.$2) _moduleSettings = settings;
         if (!_tabs.any((c) => c.id == _category)) _category = null;
       });
     } catch (error, stack) {
@@ -154,11 +152,33 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     }
   }
 
+  Future<bool> _saveModuleSettings(MangaModuleSettings settings) async {
+    if (_busy || !mounted) return false;
+    setState(() => _busy = true);
+    try {
+      await widget.service.workspace.saveModuleSettings(settings);
+      if (!mounted) return false;
+      setState(() => _moduleSettings = settings);
+      return true;
+    } catch (error, stack) {
+      if (mounted) showMangaError(context, error, stack, message: '书架显示设置未保存');
+      return false;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   void _settings() {
     FocusScope.of(context).unfocus();
     showCampusSheet<void>(
       context: context,
-      builder: (_) => MangaLibrarySettings(initial: _preferences!, favorite: _favorite, onChanged: _save),
+      builder: (_) => MangaLibrarySettings(
+        initial: _preferences!,
+        favorite: _favorite,
+        onChanged: _save,
+        moduleSettings: _moduleSettings,
+        onModuleSettingsChanged: _saveModuleSettings,
+      ),
     );
   }
 
@@ -185,12 +205,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
         final mode = await showCampusMenu<MangaViewMode>(
           anchor,
           selected: _preferences!.view,
-          items: const [
-            CampusMenuItem(value: MangaViewMode.compactGrid, label: '紧凑网格', icon: CampusIcons.nonogram),
-            CampusMenuItem(value: MangaViewMode.comfortableGrid, label: '舒适网格', icon: CampusIcons.services),
-            CampusMenuItem(value: MangaViewMode.list, label: '列表', icon: CampusIcons.dailySchedule),
-            CampusMenuItem(value: MangaViewMode.coverOnly, label: '纯封面', icon: CampusIcons.image),
-          ],
+          items: mangaLibraryLayouts,
         );
         if (!mounted || mode == null || mode == _preferences?.view) return;
         await _save(_preferences!.copyWith(view: mode), _favorite);
@@ -398,7 +413,12 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
               selected: selected,
               onSelected: (index) => setState(() => _category = index == 0 ? null : tabs[index - 1].id),
             ),
-      filter: (preferences, categoryId, _favorite, _filterRevision),
+      // 纯布局变化复用在屏条目和滚动位置，不触发书架重查。
+      filter: (
+        preferences.sort, preferences.descending, preferences.randomSeed, preferences.unread, preferences.started,
+        preferences.downloaded, preferences.downloadedOnly, preferences.bookmarked, preferences.completed,
+        categoryId, _favorite, _filterRevision,
+      ),
       load: (query, offset, limit) {
         _query = query;
         return widget.service.workspace.library(
@@ -411,17 +431,20 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
           limit: limit,
         );
       },
-      sliverBuilder: (context, items) => mangaLibraryTiles(
-        context,
-        items: items,
-        mode: preferences.view,
-        settings: _moduleSettings,
-        onResume: _resume,
-        resuming: _resuming,
-        selected: batch.active ? batch._selected.keys.toSet() : null,
-        onTap: _busy || batch._busy ? null : _open,
-        onLongPress: _busy || batch._busy ? null : _select,
-      ),
+      sliverBuilder: (context, items) {
+        _visibleItems = items;
+        return mangaLibraryTiles(
+          context,
+          items: items,
+          mode: preferences.view,
+          settings: _moduleSettings,
+          onResume: _resume,
+          resuming: _resuming,
+          selected: batch.active ? batch._selected.keys.toSet() : null,
+          onTap: _busy || batch._busy ? null : _open,
+          onLongPress: _busy || batch._busy ? null : _select,
+        );
+      },
       emptyBuilder: _empty,
     );
   }
@@ -438,7 +461,20 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
         onBack: widget.onBack,
         closing: batch.active,
         incognito: widget.incognito,
-        actions: batch.active ? const [] : [
+        actions: batch.active ? [
+          CampusGlassCircleButton(
+            label: '全选',
+            size: 44,
+            onPressed: ready && !batch._busy ? () => batch.selectAll(_visibleItems) : null,
+            icon: const CampusIcon(CampusIcons.success),
+          ),
+          CampusGlassCircleButton(
+            label: '反选',
+            size: 44,
+            onPressed: ready && !batch._busy ? () => batch.invertSelection(_visibleItems) : null,
+            icon: const CampusIcon(CampusIcons.arrange),
+          ),
+        ] : [
           CampusGlassCircleButton(
             label: widget.searching ? '收起搜索' : '搜索',
             size: 44,
@@ -521,6 +557,23 @@ class MangaLibraryBatch extends ChangeNotifier {
     _active = true;
     _favorite = favorite;
     if (entry != null && _selected.remove(entry.id) == null) _selected[entry.id] = entry.categoryIds;
+    notifyListeners();
+  }
+
+  // 只操作当前已加载的一组，其他分类或分页中已经选中的漫画保持不变。
+  void selectAll(List<MangaLibraryEntry> items) {
+    if (!active || _busy) return;
+    for (final entry in items) {
+      _selected[entry.id] = entry.categoryIds;
+    }
+    notifyListeners();
+  }
+
+  void invertSelection(List<MangaLibraryEntry> items) {
+    if (!active || _busy) return;
+    for (final entry in items) {
+      if (_selected.remove(entry.id) == null) _selected[entry.id] = entry.categoryIds;
+    }
     notifyListeners();
   }
 

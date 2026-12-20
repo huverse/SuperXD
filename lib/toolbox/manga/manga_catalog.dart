@@ -12,14 +12,17 @@ import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_category_picker.dart';
+import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_import.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -89,6 +92,12 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
   (MangaRemoteMangaItem, _Open)? _syncing;
   bool get syncing => _syncing != null;
 
+  // 只覆盖当前结果中入架或在详情改过的书，不为回显状态重新请求图源。
+  final _addedIds = <(String, String), ({bool favorite, String? cover})>{};
+
+  void clearCatalogChanges([String? instanceId]) =>
+      _addedIds.removeWhere((key, _) => instanceId == null || key.$1 == instanceId);
+
   Future<void> _sync(String instanceId, MangaRemoteMangaItem item, _Open action) async {
     if (_syncing != null) return;
     FocusScope.of(context).unfocus();
@@ -104,16 +113,19 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
       );
       if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       widget.service.setNeedsVerification(instanceId, false);
+      final key = (instanceId, item.id);
       if (action == _Open.add) {
         if (direct) {
+          final previous = _addedIds[key];
+          _addedIds[key] = (favorite: true, cover: previous == null ? item.coverPath : previous.cover);
           showCampusToast(context, '已加入书架');
         } else {
           final book = await workspace.manga(id);
           if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
           if (book == null) {
             showCampusToast(context, '找不到这本漫画');
-          } else {
-            await addMangaToLibrary(context, widget.service, book);
+          } else if (await addMangaToLibrary(context, widget.service, book)) {
+            _addedIds[key] = (favorite: true, cover: book.coverPath);
           }
         }
         return;
@@ -124,6 +136,9 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
           builder: (_) => MangaDetailPage(service: widget.service, runtime: widget.runtime, mangaId: id),
         ),
       );
+      if (!mounted) return;
+      final book = await workspace.manga(id);
+      if (book != null) _addedIds[key] = (favorite: book.favorite, cover: book.coverPath);
     } catch (error, stack) {
       if (mounted && error is MangaRemoteException && error.code == MangaErrorCode.challengeRequired) {
         widget.service.setNeedsVerification(instanceId, true);
@@ -154,39 +169,160 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
     );
   }
 
-  Widget catalogTile(String instanceId, MangaRemoteMangaItem item) {
+  Widget catalogSearch(TextEditingController controller, VoidCallback? search, {VoidCallback? cancel, bool enabled = true}) => Row(
+    spacing: CampusGap.small,
+    children: [
+      Expanded(
+        child: CampusSearchField(
+          controller: controller,
+          hint: '搜索漫画',
+          enabled: enabled && !syncing,
+          onSubmitted: (_) => search?.call(),
+        ),
+      ),
+      Tooltip(
+        message: cancel == null ? '搜索' : '取消搜索',
+        child: FilledButton.tonal(
+          style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: CampusGap.large)),
+          onPressed: cancel ?? search,
+          child: Text(cancel == null ? '搜索' : '取消'),
+        ),
+      ),
+    ],
+  );
+
+  Widget _status({required bool grid, bool busy = false}) {
+    final palette = CampusPalette.of(context);
+    final color = grid ? Colors.white : palette.accentText;
+    final text = Theme.of(context).textTheme.bodyMedium?.copyWith(
+      color: color,
+      fontSize: grid ? 11.5 : null,
+      fontWeight: grid ? FontWeight.w700 : FontWeight.w600,
+      height: grid ? 1.2 : null,
+    );
+    return Container(
+      decoration: grid
+          ? BoxDecoration(color: palette.accent, borderRadius: BorderRadius.circular(6))
+          : ShapeDecoration(color: palette.selectedFill, shape: const StadiumBorder()),
+      padding: grid
+          ? const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5)
+          : const EdgeInsets.symmetric(horizontal: CampusGap.small, vertical: CampusGap.tight),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: CampusGap.hairline,
+        children: [
+          if (busy)
+            CampusLoader(size: grid ? 13 : 16, color: color)
+          else
+            CampusIcon(CampusIcons.check, size: grid ? 13 : 16, color: color),
+          Flexible(child: Text('已在书架', style: text, maxLines: 1, overflow: TextOverflow.ellipsis)),
+        ],
+      ),
+    );
+  }
+
+  Widget catalogTile(String instanceId, MangaRemoteMangaItem item, {bool grid = false}) {
     final directory = item.navigationCursor != null;
+    final changed = _addedIds[(instanceId, item.id)];
+    final inLibrary = changed?.favorite ?? item.inLibrary;
+    final path = changed == null ? item.coverPath : changed.cover;
+    final palette = CampusPalette.of(context);
+    final opening = _syncing == (item, _Open.details);
+    final adding = _syncing == (item, _Open.add);
+    final open = syncing ? null : directory ? () => _openDirectory(instanceId, item) : () => _sync(instanceId, item, _Open.details);
+    final add = syncing ? null : () => _sync(instanceId, item, _Open.add);
+    if (grid) {
+      return Stack(
+        key: ObjectKey(item),
+        fit: StackFit.expand,
+        children: [
+          MangaCoverTile(
+            path: path,
+            title: item.title,
+            plainPlaceholder: directory,
+            semanticLabel: [if (directory) '目录', item.title, if (inLibrary) '已在书架'].join('，'),
+            onTap: open,
+          ),
+          if (directory)
+            IgnorePointer(child: Center(child: CampusIcon(CampusIcons.folder, color: palette.accentText, size: 32))),
+          if (inLibrary) ...[
+            IgnorePointer(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(CampusGap.medium),
+                child: ColoredBox(color: Colors.black.withValues(alpha: .18)),
+              ),
+            ),
+            PositionedDirectional(
+              start: CampusGap.tight + CampusGap.hairline,
+              top: CampusGap.tight + CampusGap.hairline,
+              end: CampusGap.tight + CampusGap.hairline,
+              child: IgnorePointer(
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: ExcludeSemantics(child: _status(grid: true, busy: opening)),
+                ),
+              ),
+            ),
+          ],
+          if (!directory && !inLibrary)
+            PositionedDirectional(
+              end: CampusGap.tight, top: CampusGap.tight,
+              child: Material(
+                shape: const CircleBorder(),
+                color: Colors.black.withValues(alpha: .68),
+                child: IconButton(
+                  tooltip: '加入书架',
+                  onPressed: add,
+                  icon: adding || opening ? const CampusLoader(size: 20, color: Colors.white) : const CampusIcon(CampusIcons.add, color: Colors.white),
+                ),
+              ),
+            ),
+        ],
+      );
+    }
+    final text = Theme.of(context).textTheme;
+    final title = MangaBookTitle(item.title, style: text.titleMedium);
+    final action = directory
+        ? const CampusIcon(CampusIcons.next)
+        : inLibrary
+        ? _status(grid: false, busy: opening)
+        : OutlinedButton.icon(
+            onPressed: add,
+            style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium)),
+            icon: adding || opening ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.add, size: 20),
+            label: const Text('加入书架'),
+          );
     return CampusSurface(
       key: ObjectKey(item),
       margin: const EdgeInsets.only(bottom: CampusGap.small),
-      onTap: syncing ? null : directory ? () => _openDirectory(instanceId, item) : () => _sync(instanceId, item, _Open.details),
-      padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.tight, CampusGap.small, CampusGap.tight),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 48),
-        child: Row(
-          children: [
-            CampusIcon(directory ? CampusIcons.folder : CampusIcons.manga),
-            const SizedBox(width: CampusGap.medium),
-            Expanded(
-              child: Text(
-                item.title,
-                style: Theme.of(context).textTheme.titleMedium,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-              ),
+      onTap: open,
+      padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.small),
+      child: Row(
+        spacing: CampusGap.medium,
+        children: [
+          SizedBox(
+            width: 44,
+            height: 66,
+            child: path != null
+                ? MangaCoverTile(path: path, thumbnail: true)
+                : DecoratedBox(
+                    decoration: BoxDecoration(color: palette.surfaceSelected, borderRadius: BorderRadius.circular(CampusGap.small)),
+                    child: Center(child: CampusIcon(directory ? CampusIcons.folder : CampusIcons.manga, color: palette.onSurfaceVariant)),
+                  ),
+          ),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, box) {
+                final minimum = campusTextWidth(context, '漫画书名', style: text.titleMedium) +
+                    campusTextWidth(context, '加入书架', style: text.labelLarge) + 20 + CampusGap.medium * 3 + CampusGap.small;
+                if (!directory && box.maxWidth < minimum) {
+                  return Column(crossAxisAlignment: CrossAxisAlignment.start, spacing: CampusGap.tight, children: [title, action]);
+                }
+                return Row(spacing: CampusGap.medium, children: [Expanded(child: title), action]);
+              },
             ),
-            if (_syncing == (item, _Open.details))
-              const CampusLoader(size: 20)
-            else if (directory)
-              const CampusIcon(CampusIcons.next)
-            else
-              OutlinedButton.icon(
-                onPressed: syncing ? null : () => _sync(instanceId, item, _Open.add),
-                icon: _syncing == (item, _Open.add) ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.add),
-                label: const Text('加入书架'),
-              ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -234,6 +370,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
     super.dispose();
   }
 
+  late bool _grid = _local;
   bool get _local => widget.instanceId == 'local';
 
   // 只向扩展下推清单声明且可接受的状态，其他条件按这一页的元数据处理。
@@ -385,23 +522,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
           ),
           const SizedBox(height: CampusGap.small),
         ],
-        Row(
-          children: [
-            Expanded(
-              child: CampusSearchField(
-                controller: _search,
-                hint: '搜索漫画',
-                enabled: enabled,
-                onSubmitted: (_) => _browse(),
-              ),
-            ),
-            IconButton(
-              tooltip: '搜索',
-              onPressed: enabled ? _browse : null,
-              icon: const CampusIcon(CampusIcons.search),
-            ),
-          ],
-        ),
+        catalogSearch(_search, enabled ? _browse : null, enabled: enabled),
       ],
     ),
   );
@@ -441,6 +562,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
   void _browse({String? next, bool previous = false, bool submit = true}) {
     FocusScope.of(context).unfocus();
     setState(() {
+      clearCatalogChanges();
       if (previous) {
         _cursor = _back.removeLast();
       } else if (next != null) {
@@ -463,8 +585,84 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
     final summary = await importLocalManga(context, widget.service);
     if (summary == null || !mounted) return;
     setState(() {
+      clearCatalogChanges();
       _page = _load();
     });
+  }
+
+  Widget _tiles(List<MangaRemoteMangaItem> items) {
+    Widget tile(BuildContext context, int index) => catalogTile(widget.instanceId, items[index], grid: _grid);
+    if (!_grid) return SliverList.builder(itemCount: items.length, itemBuilder: tile);
+    return SliverLayoutBuilder(
+      builder: (context, constraints) {
+        const gap = CampusGap.small;
+        final style = Theme.of(context).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600);
+        final width = campusTextWidth(context, '已在书架', style: style) + 16 + CampusGap.hairline + gap * 3;
+        final columns = ((constraints.crossAxisExtent + gap) / (width + gap)).floor().clamp(1, 3);
+        return SliverGrid.builder(
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: columns,
+            childAspectRatio: 2 / 3,
+            crossAxisSpacing: gap,
+            mainAxisSpacing: gap,
+          ),
+          itemCount: items.length,
+          itemBuilder: tile,
+        );
+      },
+    );
+  }
+
+  Widget _footer(AsyncSnapshot<MangaRemoteCatalogPage> snapshot, bool enabled, bool empty) {
+    return Column(
+      children: [
+        if (snapshot.error case MangaRemoteException(challenge: final request?) when widget.service.challengeBridge != null)
+          OutlinedButton.icon(
+            onPressed: !enabled ? null : () async {
+              final current = _page;
+              final done = await confirmMangaInteraction(
+                context, widget.service.challengeBridge, widget.runtime.displayOrientation, request,
+                saveSession: widget.service.workspace.saveSourceSession,
+              );
+              if (done && mounted && current == _page) {
+                setState(() {
+                  _page = request.retry(_load);
+                });
+              }
+            },
+            icon: const CampusIcon(CampusIcons.web),
+            label: const Text('进行验证'),
+          ),
+        if (snapshot.hasError)
+          CampusLoadError(
+            message: mangaRemoteError(snapshot.error, '无法读取目录'),
+            onRetry: () => setState(() {
+              _page = _load();
+            }),
+          )
+        else if (empty)
+          Text(_filtered ? '未找到符合条件的漫画' : '暂无漫画'),
+        Wrap(
+          alignment: WrapAlignment.center,
+          spacing: CampusGap.small,
+          runSpacing: CampusGap.small,
+          children: [
+            if (_back.isNotEmpty)
+              OutlinedButton.icon(
+                onPressed: enabled ? () => _browse(previous: true) : null,
+                icon: const CampusIcon(CampusIcons.previous),
+                label: const Text('上一页'),
+              ),
+            if (snapshot.data?.nextCursor case final next? when next != _cursor)
+              OutlinedButton.icon(
+                onPressed: enabled ? () => _browse(next: next) : null,
+                icon: const CampusIcon(CampusIcons.next),
+                label: const Text('下一页'),
+              ),
+          ],
+        ),
+      ],
+    );
   }
 
   @override
@@ -484,6 +682,13 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
             icon: const CampusIcon(CampusIcons.back),
           ),
           actions: [
+            CampusGlassCircleButton(
+              label: _grid ? '切换列表' : '切换网格',
+              size: 44,
+              onPressed: () => setState(() => _grid = !_grid),
+              icon: CampusIcon(_grid ? CampusIcons.dailySchedule : CampusIcons.services),
+            ),
+            const SizedBox(width: CampusGap.small),
             CampusGlassCircleButton(
               label: '筛选',
               size: 44,
@@ -510,64 +715,24 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 720),
-                child: ListView.builder(
+                child: CustomScrollView(
                   key: ObjectKey(_page),
-                  padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
-                  itemCount: items.length + 2,
-                  itemBuilder: (context, index) {
-                    if (index == 0) return _header(enabled);
-                    if (index <= items.length) return catalogTile(widget.instanceId, items[index - 1]);
-                    if (busy) return const CampusLoading(label: '正在读取目录', network: true, remote: '图源');
-                    return Column(
-                      children: [
-                        if (snapshot.error case MangaRemoteException(challenge: final request?) when widget.service.challengeBridge != null)
-                          OutlinedButton.icon(
-                            onPressed: !enabled ? null : () async {
-                              final current = _page;
-                              final done = await confirmMangaInteraction(
-                                context, widget.service.challengeBridge, widget.runtime.displayOrientation, request,
-                                saveSession: widget.service.workspace.saveSourceSession,
-                              );
-                              if (done && mounted && current == _page) {
-                                setState(() {
-                                  _page = request.retry(_load);
-                                });
-                              }
-                            },
-                            icon: const CampusIcon(CampusIcons.web),
-                            label: const Text('进行验证'),
+                  slivers: [
+                    SliverPadding(
+                      padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
+                      sliver: SliverMainAxisGroup(
+                        slivers: [
+                          SliverToBoxAdapter(child: _header(enabled)),
+                          if (items.isNotEmpty) _tiles(items),
+                          SliverToBoxAdapter(
+                            child: busy
+                                ? const CampusLoading(label: '正在读取目录', network: true, remote: '图源')
+                                : _footer(snapshot, enabled, items.isEmpty),
                           ),
-                        if (snapshot.hasError)
-                          CampusLoadError(
-                            message: mangaRemoteError(snapshot.error, '无法读取目录'),
-                            onRetry: () => setState(() {
-                              _page = _load();
-                            }),
-                          )
-                        else if (items.isEmpty)
-                          Text(_filtered ? '未找到符合条件的漫画' : '暂无漫画'),
-                        Wrap(
-                          alignment: WrapAlignment.center,
-                          spacing: CampusGap.small,
-                          runSpacing: CampusGap.small,
-                          children: [
-                            if (_back.isNotEmpty)
-                              OutlinedButton.icon(
-                                onPressed: enabled ? () => _browse(previous: true) : null,
-                                icon: const CampusIcon(CampusIcons.previous),
-                                label: const Text('上一页'),
-                              ),
-                            if (page?.nextCursor case final next? when next != _cursor)
-                              OutlinedButton.icon(
-                                onPressed: enabled ? () => _browse(next: next) : null,
-                                icon: const CampusIcon(CampusIcons.next),
-                                label: const Text('下一页'),
-                              ),
-                          ],
-                        ),
-                      ],
-                    );
-                  },
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),

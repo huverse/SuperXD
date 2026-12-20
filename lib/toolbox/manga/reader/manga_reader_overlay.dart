@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
-import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_glass_surface.dart';
@@ -40,6 +39,9 @@ class MangaReaderOverlay extends StatefulWidget {
 }
 
 class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
+  static const _padding = EdgeInsets.symmetric(horizontal: CampusGap.tight, vertical: CampusGap.hairline);
+  static const _digits = [FontFeature.tabularFigures()];
+
   MangaReaderController get _reader => widget.controller;
   double? _preview;
   int? _pointer;
@@ -175,13 +177,14 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
         child: ConstrainedBox(
           constraints: const BoxConstraints(minHeight: 44),
           child: Row(
+            spacing: CampusGap.tight,
             children: [
               Flexible(
                 child: Text(
                   _reader.session?.chapter.name ?? '',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: theme.titleMedium,
+                  style: theme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
                 ),
               ),
               const CampusIcon(CampusIcons.expand, size: 18),
@@ -197,52 +200,66 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
     return CampusOverlayGlass(
       radius: CampusGap.section,
       floating: true,
-      child: Row(
-        children: [
-          CampusGlassCircleButton(label: '返回', icon: const CampusIcon(CampusIcons.back), size: 44, onPressed: widget.onBack),
-          if (_reader.incognito)
-            Padding(
-              padding: const EdgeInsets.only(right: CampusGap.tight),
-              child: CampusIcon(CampusIcons.hatGlasses, semanticLabel: '无痕模式', size: 18, color: palette.attentionText),
+      child: Padding(
+        padding: _padding,
+        child: Row(
+          children: [
+            IconButton(
+              tooltip: '返回',
+              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+              icon: const CampusIcon(CampusIcons.back),
+              onPressed: widget.onBack,
             ),
-          Expanded(
-            child: LayoutBuilder(
-              builder: (context, bounds) {
-                final theme = Theme.of(context).textTheme;
-                final title = _title(theme);
-                if (counter.isEmpty) return title;
-                final pages = Text(counter, style: theme.bodyMedium, maxLines: 1, overflow: TextOverflow.ellipsis);
-                final width = campusTextWidth(context, counter, style: theme.bodyMedium);
-                if (width + CampusGap.section * 3 > bounds.maxWidth) {
-                  return Column(mainAxisSize: MainAxisSize.min, children: [title, pages]);
-                }
-                return Row(
-                  spacing: CampusGap.tight,
-                  children: [
-                    Expanded(child: title),
-                    pages,
-                  ],
-                );
-              },
+            if (_reader.incognito)
+              Padding(
+                padding: const EdgeInsets.only(right: CampusGap.tight),
+                child: CampusIcon(CampusIcons.hatGlasses, semanticLabel: '无痕模式', size: 18, color: palette.attentionText),
+              ),
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, bounds) {
+                  final theme = Theme.of(context).textTheme;
+                  final title = _title(theme);
+                  if (counter.isEmpty) return title;
+                  final style = theme.bodyMedium?.copyWith(fontFeatures: _digits);
+                  final pages = Text(counter, style: style, maxLines: 1, overflow: TextOverflow.ellipsis);
+                  final count = _reader.pageCount;
+                  final width = campusTextWidth(context, '$count / $count', style: style);
+                  if (width + CampusGap.section * 3 > bounds.maxWidth) {
+                    return Column(mainAxisSize: MainAxisSize.min, children: [title, pages]);
+                  }
+                  return Row(
+                    spacing: CampusGap.small,
+                    children: [
+                      Expanded(child: title),
+                      SizedBox(width: width, child: Align(alignment: Alignment.centerRight, child: pages)),
+                    ],
+                  );
+                },
+              ),
             ),
-          ),
-          CampusGlassCircleButton(
-            label: _reader.bookmark ? '取消书签' : '添加书签',
-            icon: CampusIcon(CampusIcons.bookmark, color: _reader.bookmark ? palette.primary : palette.onSurfaceVariant),
-            size: 44,
-            onPressed: _reader.loading || _reader.session == null
-                ? null
-                : () async {
-                    _reader.pauseAutoScroll();
-                    final previous = _reader.bookmark;
-                    final session = _reader.session;
-                    await _reader.toggleBookmark();
-                    if (context.mounted && session == _reader.session && previous != _reader.bookmark) {
-                      showCampusToast(context, _reader.bookmark ? '已添加书签' : '已取消书签');
-                    }
-                  },
-          ),
-        ],
+            const SizedBox(width: CampusGap.small),
+            IconButton(
+              tooltip: _reader.bookmark ? '取消书签' : '添加书签',
+              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+              style: _reader.bookmark
+                  ? ButtonStyle(backgroundColor: WidgetStatePropertyAll(palette.accent.withValues(alpha: .16)))
+                  : null,
+              icon: CampusIcon(CampusIcons.bookmark, color: _reader.bookmark ? palette.accentText : palette.onSurfaceVariant),
+              onPressed: _reader.loading || _reader.session == null
+                  ? null
+                  : () async {
+                      _reader.pauseAutoScroll();
+                      final previous = _reader.bookmark;
+                      final session = _reader.session;
+                      await _reader.toggleBookmark();
+                      if (context.mounted && session == _reader.session && previous != _reader.bookmark) {
+                        showCampusToast(context, _reader.bookmark ? '已添加书签' : '已取消书签');
+                      }
+                    },
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -322,17 +339,47 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
     );
   }
 
-  Widget _footer(bool vertical, String counter) => LayoutBuilder(
+  Widget _horizontalProgress(int page) => LayoutBuilder(
+    builder: (context, bounds) {
+      final rtl = _reader.mode == MangaReadingMode.rtl;
+      final count = _reader.pageCount;
+      final style = Theme.of(context).textTheme.bodyMedium?.copyWith(fontFeatures: _digits);
+      // 两端按总页数预留相同宽度，拖动跨过十位、百位时滑轨和触点不动。
+      final width = campusTextWidth(context, '$count', style: style).clamp(0.0, bounds.maxWidth / 4);
+      Widget endpoint(int value) => SizedBox(
+        width: width,
+        child: FittedBox(fit: BoxFit.scaleDown, child: Text('$value', style: style, maxLines: 1)),
+      );
+      return Row(
+        textDirection: TextDirection.ltr,
+        spacing: bounds.maxWidth >= 128 ? CampusGap.small : CampusGap.tight,
+        children: [
+          endpoint(rtl ? count : page + 1),
+          Expanded(child: _slider(vertical: false)),
+          endpoint(rtl ? page + 1 : count),
+        ],
+      );
+    },
+  );
+
+  Widget _footer(bool vertical, String counter, int page) => LayoutBuilder(
     builder: (context, bounds) {
       // 宽屏把章节、进度与快捷项排成一行，给横屏的画布和竖向滑杆留空间。
       final singleRow = bounds.maxWidth >= 520;
       final progress = Row(
+        textDirection: TextDirection.ltr,
         children: [
           _chapter(right: false),
           Expanded(
             child: vertical
-                ? Text(counter, maxLines: 1, textAlign: TextAlign.center, overflow: TextOverflow.ellipsis)
-                : _slider(vertical: false),
+                ? Text(
+                    counter,
+                    maxLines: 1,
+                    textAlign: TextAlign.center,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontFeatures: _digits),
+                  )
+                : _horizontalProgress(page),
           ),
           _chapter(right: true),
         ],
@@ -345,18 +392,21 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
             child: CampusOverlayGlass(
               radius: CampusGap.section,
               floating: true,
-              child: singleRow
-                  ? Row(
-                      children: [
-                        Expanded(child: progress),
-                        Expanded(child: _actions(context)),
-                      ],
-                    )
-                  : Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [progress, _actions(context)],
-                    ),
+              child: Padding(
+                padding: _padding,
+                child: singleRow
+                    ? Row(
+                        children: [
+                          Expanded(child: progress),
+                          Expanded(child: _actions(context)),
+                        ],
+                      )
+                    : Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [progress, _actions(context)],
+                      ),
+              ),
             ),
           ),
         ),
@@ -366,6 +416,11 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
 
   @override
   Widget build(BuildContext context) {
+    final visibility = CampusOverlayReveal.maybeOf(context) ?? kAlwaysCompleteAnimation;
+    Widget slide(double dy, Widget child) => SlideTransition(
+      position: visibility.drive(Tween(begin: Offset(0, dy), end: Offset.zero)),
+      child: child,
+    );
     final position = _reader.preferences.progressPosition;
     final vertical = position != MangaProgressPosition.horizontal;
     final page = _preview == null ? _reader.pageIndex : _pageAt(_preview!);
@@ -376,7 +431,7 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
       padding: safe + const EdgeInsets.all(CampusGap.small),
       child: Column(
         children: [
-          _header(context, vertical ? '' : counter),
+          slide(-.35, _header(context, vertical ? '' : counter)),
           Expanded(
             child: Stack(
               fit: StackFit.expand,
@@ -411,7 +466,7 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
               ],
             ),
           ),
-          _footer(vertical, counter),
+          slide(.35, _footer(vertical, counter, page)),
         ],
       ),
     );
@@ -441,6 +496,7 @@ class _ReaderChaptersState extends State<_ReaderChapters> {
     return CampusSheetPanel(
       child: MangaPagedList<MangaChapterRecord>(
         service: widget.service,
+        shrinkWrap: true,
         searching: false,
         hint: '',
         filter: _descending,

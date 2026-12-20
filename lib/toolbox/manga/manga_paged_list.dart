@@ -25,6 +25,7 @@ class MangaPagedList<T> extends StatefulWidget {
     this.controller,
     this.active = true,
     this.searchEnabled = true,
+    this.shrinkWrap = false,
   });
 
   final MangaService service;
@@ -38,6 +39,7 @@ class MangaPagedList<T> extends StatefulWidget {
   final ScrollController? controller;
   final bool active;
   final bool searchEnabled;
+  final bool shrinkWrap;
 
   @override
   State<MangaPagedList<T>> createState() => _MangaPagedListState<T>();
@@ -208,27 +210,42 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     ),
   );
 
+  Widget _searchBar(BuildContext context) {
+    final child = widget.searching
+        ? Padding(
+            padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.tight),
+            child: CampusSearchField(
+              controller: _search,
+              focusNode: _focus,
+              hint: widget.hint,
+              enabled: widget.searchEnabled,
+              onSubmitted: (_) => _refresh(),
+            ),
+          )
+        : const SizedBox.shrink();
+    if (MediaQuery.disableAnimationsOf(context)) return child;
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 200),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: child,
+    );
+  }
+
   @override
   Widget build(BuildContext context) => Column(
+    mainAxisSize: widget.shrinkWrap ? MainAxisSize.min : MainAxisSize.max,
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      if (widget.searching)
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.tight),
-          child: CampusSearchField(
-            controller: _search,
-            focusNode: _focus,
-            hint: widget.hint,
-            enabled: widget.searchEnabled,
-            onSubmitted: (_) => _refresh(),
-          ),
-        ),
+      _searchBar(context),
       ?widget.header,
-      Expanded(
+      Flexible(
+        fit: widget.shrinkWrap ? FlexFit.loose : FlexFit.tight,
         child: CampusScrollFade(
-          bottom: MediaQuery.paddingOf(context).bottom,
+          bottom: widget.shrinkWrap ? 0 : MediaQuery.paddingOf(context).bottom,
           child: CustomScrollView(
             controller: _scroll,
+            shrinkWrap: widget.shrinkWrap,
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             slivers: [
               if (_start > 0) _jump(_start - _window, '上一组', CampusIcons.previous),
@@ -239,6 +256,13 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
                 )
               else if (_loading)
                 const SliverToBoxAdapter(child: CampusLoading(label: '加载中'))
+              else if (_items.isEmpty && widget.shrinkWrap)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: CampusGap.section),
+                    child: widget.emptyBuilder(context, _query),
+                  ),
+                )
               else if (_items.isEmpty)
                 SliverFillRemaining(
                   hasScrollBody: false,
@@ -249,7 +273,11 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
                 )
               else if (_more && _items.length >= _window)
                 _jump(_start + _window, '下一组', CampusIcons.next),
-              if (_items.isNotEmpty || _failed || _loading) const CampusScrollTail(),
+              // 悬浮弹层自身已避让系统栏。
+              if (widget.shrinkWrap)
+                const SliverToBoxAdapter(child: SizedBox(height: CampusGap.small))
+              else if (_items.isNotEmpty || _failed || _loading)
+                const CampusScrollTail(),
             ],
           ),
         ),

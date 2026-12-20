@@ -13,6 +13,7 @@ import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
@@ -310,7 +311,8 @@ class _Workspace extends Fake implements MangaWorkspacePort {
         else
           const MangaAggregateSearchHit(
             source: _source,
-            items: [MangaRemoteMangaItem(id: 'external', title: '远端星图')],
+            // 与本机结果同编号，入架状态仍须按图源隔离。
+            items: [MangaRemoteMangaItem(id: '7', title: '远端星图')],
           ),
     ];
   }
@@ -565,6 +567,7 @@ void main() {
     await tap(tester, '浏览');
     await tap(tester, '全局搜源', tooltip: true);
     expect(find.byType(MangaGlobalSearchPage), findsOneWidget);
+    expect(find.byIcon(CampusIcons.search), findsOneWidget);
     expect(workspace.scopes, isEmpty);
     await tester.enterText(find.byType(TextField), 'ｘｔ');
     await tester.tap(find.byTooltip('搜索'));
@@ -583,6 +586,8 @@ void main() {
     await tester.tap(find.text('加入书架').last);
     await tester.pumpAndSettle();
     expect(workspace.favorite, isTrue);
+    expect(find.text('已在书架'), findsOneWidget);
+    expect(find.text('加入书架'), findsOneWidget);
     await tap(tester, '远端星图');
     expect(find.byType(MangaDetailPage), findsOneWidget);
     await tap(tester, '返回', tooltip: true);

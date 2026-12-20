@@ -123,6 +123,7 @@ class _ShareState extends State<MangaShareListSheet> {
         title: widget.mangaId == null ? '公开书单分享' : '分享本书',
         child: LayoutBuilder(
           builder: (context, constraints) => Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
               if (widget.mangaId case final id?)
                 Flexible(
@@ -136,9 +137,10 @@ class _ShareState extends State<MangaShareListSheet> {
                         ),
                 )
               else
-                Expanded(
+                Flexible(
                   child: MangaPagedList<MangaLibraryEntry>(
                     service: widget.service,
+                    shrinkWrap: true,
                     searching: false,
                     hint: '搜索书架',
                     load: (q, offset, limit) => widget.service.workspace.library(query: q, offset: offset, limit: limit),
