@@ -46,9 +46,11 @@ AppBar mangaAppBar(
       ],
     ),
     actions: [
-      for (final action in actions)
+      for (final (index, action) in actions.indexed) ...[
+        if (index > 0) const SizedBox(width: CampusGap.tight),
         SizedBox.square(dimension: kMinInteractiveDimension, child: Center(child: action)),
-      if (actions.isNotEmpty) const SizedBox(width: CampusGap.small),
+      ],
+      if (actions.isNotEmpty) const SizedBox(width: CampusGap.medium),
     ],
   );
 }
@@ -96,25 +98,20 @@ class MangaSettingRow extends StatelessWidget {
     final name = BalancedText(label, style: text.bodyLarge);
     final status = summary;
     final secondary = text.bodyMedium?.copyWith(color: palette.onSurfaceVariant);
-    final title = status == null ? name : LayoutBuilder(builder: (context, box) {
-      final remaining = box.maxWidth - campusTextWidth(context, label, style: text.bodyLarge) - CampusGap.tight;
-      final maxStatus = math.max(remaining, math.min(68.0, box.maxWidth / 2));
-      return Row(
-        spacing: CampusGap.tight,
-        children: [
-          Expanded(child: name),
-          ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: maxStatus),
-            child: Text(
-              status,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: text.bodyMedium?.copyWith(color: attention ? palette.attentionText : palette.onSurfaceVariant),
-            ),
-          ),
-        ],
-      );
-    });
+    final content = subtitle == null
+        ? name
+        : Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: CampusGap.hairline,
+            children: [
+              name,
+              if (subtitleMaxLines == null)
+                campusDottedText(subtitle!, style: secondary, plain: (line) => BalancedText(line, style: secondary))
+              else
+                Text(subtitle!, style: secondary, maxLines: subtitleMaxLines, overflow: TextOverflow.ellipsis),
+            ],
+          );
     return Semantics(
       button: onTap == null ? null : true,
       child: InkWell(
@@ -122,29 +119,40 @@ class MangaSettingRow extends StatelessWidget {
         child: Container(
           constraints: const BoxConstraints(minHeight: 56),
           padding: EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: subtitle == null ? CampusGap.tight : CampusGap.small),
-          child: Row(
-            children: [
-              CampusIcon(icon, color: palette.primary),
-              const SizedBox(width: CampusGap.medium),
-              Expanded(
-                child: subtitle == null ? title : Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  spacing: CampusGap.hairline,
-                  children: [
-                    title,
-                    if (subtitleMaxLines == null)
-                      campusDottedText(subtitle!, style: secondary, plain: (line) => BalancedText(line, style: secondary))
-                    else
-                      Text(subtitle!, style: secondary, maxLines: subtitleMaxLines, overflow: TextOverflow.ellipsis),
+          child: LayoutBuilder(
+            builder: (context, box) {
+              final trailingReserve = (trailing != null || onTap != null) ? 20.0 + CampusGap.tight : 0.0;
+              final available = math.max(0.0, box.maxWidth - 24.0 - CampusGap.medium - trailingReserve - CampusGap.small);
+              final remaining = available - campusTextWidth(context, label, style: text.bodyLarge);
+              final maxStatus = subtitle == null
+                  ? math.max(remaining, math.min(68.0, available / 2))
+                  : math.max(68.0, math.min(available * 0.42, 148.0));
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  CampusIcon(icon, color: palette.primary),
+                  const SizedBox(width: CampusGap.medium),
+                  Expanded(child: content),
+                  if (status != null) ...[
+                    const SizedBox(width: CampusGap.small),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: maxStatus),
+                      child: Text(
+                        status,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.end,
+                        style: text.bodyMedium?.copyWith(color: attention ? palette.attentionText : palette.onSurfaceVariant),
+                      ),
+                    ),
                   ],
-                ),
-              ),
-              if (trailing != null || onTap != null) ...[
-                const SizedBox(width: CampusGap.tight),
-                trailing ?? CampusIcon(CampusIcons.next, size: 20, color: palette.onSurfaceVariant),
-              ],
-            ],
+                  if (trailing != null || onTap != null) ...[
+                    const SizedBox(width: CampusGap.tight),
+                    trailing ?? CampusIcon(CampusIcons.next, size: 20, color: palette.onSurfaceVariant),
+                  ],
+                ],
+              );
+            },
           ),
         ),
       ),

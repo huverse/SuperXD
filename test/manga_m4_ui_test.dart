@@ -25,6 +25,7 @@ import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
+import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/manga_upcoming_page.dart';
@@ -1261,7 +1262,9 @@ void main() {
     workspace.localOnly = true;
     await open(tester, narrow: true);
     await tap(tester, '更新');
-    expect(find.text('当前仅有 1 本本地漫画，无需远端检查更新'), findsOneWidget);
+    expect(find.text('暂无远端更新'), findsOneWidget);
+    expect(find.text('书架里当前仅有 1 本本地漫画'), findsOneWidget);
+    expect(find.text('浏览图源'), findsOneWidget);
     await tap(tester, '检查更新', tooltip: true);
     expect(workspace.checks, 0);
     expect(find.textContaining('更新 0 本'), findsNothing);
@@ -1450,7 +1453,7 @@ void main() {
     expect(find.text('已撤销迁移，保留了 1 条已修改或无法核实的追踪绑定'), findsOneWidget);
   });
 
-  testWidgets('更多分列本地漫画和离线缓存，并按授权能力标示追踪服务', (tester) async {
+  testWidgets('更多分列本地漫画和离线缓存，追踪服务文案克制且状态与箭头垂直居中对齐', (tester) async {
     await open(tester, narrow: true);
     await tap(tester, '更多');
     expect(find.textContaining(RegExp(r'^115 ?MiB$')), findsOneWidget);
@@ -1459,7 +1462,13 @@ void main() {
     expect(find.bySemanticsLabel('离线缓存，0 B'), findsOneWidget);
     await tester.ensureVisible(find.text('追踪服务'));
     await tester.pumpAndSettle();
-    expect(findDotted('6 家可直连 · 3 家增强 · 3 家仅迁移记录'), findsOneWidget);
+    expect(find.text('未绑定'), findsOneWidget);
+    expect(find.text('Bangumi 等进度同步'), findsOneWidget);
+    expect(find.textContaining('已连'), findsNothing);
+    final row = find.ancestor(of: find.text('追踪服务'), matching: find.byType(MangaSettingRow));
+    final summaryCenterY = tester.getCenter(find.descendant(of: row, matching: find.text('未绑定'))).dy;
+    final chevronCenterY = tester.getCenter(find.descendant(of: row, matching: find.byIcon(CampusIcons.next))).dy;
+    expect((summaryCenterY - chevronCenterY).abs(), lessThanOrEqualTo(1.5));
   });
 
   testWidgets('下载队列实时显示页数，全部暂停、继续队列、置顶置底与拖动调序', (tester) async {

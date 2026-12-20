@@ -10,7 +10,6 @@ import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
-import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
@@ -27,6 +26,7 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
+import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_import.dart';
 import 'package:superxd/toolbox/manga/manga_library_settings.dart';
 import 'package:superxd/toolbox/manga/manga_maintenance_page.dart';
@@ -41,10 +41,7 @@ import 'package:superxd/toolbox/toolbox_runtime.dart';
 part 'package:superxd/toolbox/manga/manga_settings_sections.dart';
 part 'package:superxd/toolbox/manga/manga_storage_settings.dart';
 
-final _directTrackers = MangaTrackerProvider.values.where((p) => p.supportsAuth).length;
-final mangaTrackerSummary = '$_directTrackers 家可直连 · '
-    '${MangaTrackerProvider.values.where((p) => p.supportsEnhancedRemoteSync).length} 家增强 · '
-    '${MangaTrackerProvider.values.where((p) => p.preservedOnly).length} 家仅迁移记录';
+const mangaTrackerSummary = 'Bangumi 等进度同步';
 
 enum _Section {
   library('书架', CampusIcons.library, [
@@ -136,7 +133,7 @@ class _SettingsHub extends State<MangaSettingsPage> {
       _Section.reader: '$mode · 双击 ${reader.doubleTapScale.toStringAsFixed(1)}×',
       _Section.download: '${mangaByteSize(download.quotaBytes)} · ${s.downloadWifiOnly ? '仅 Wi-Fi' : '${s.downloadConcurrency} 个并发'}',
       _Section.browse: '$languages · 并发 ${s.globalSearchConcurrency} 路',
-      _Section.tracking: '$_directTrackers 家直连 · ${maintenance.wifiOnly ? '仅 Wi-Fi' : '不限网络'}',
+      _Section.tracking: '${maintenance.autoTrack ? '自动同步' : '手动同步'} · ${maintenance.wifiOnly ? '仅 Wi-Fi' : '不限网络'}',
       _Section.storage: '${maintenance.autoBackup ? '自动备份' : '手动备份'} · 保留 ${mangaBackupKeepOptions[maintenance.backupKeepCount]}',
       _Section.privacy: '$privacy · ${service.mangaPinEnabled ? '密码锁已开' : '未设密码'}',
       _Section.advanced: '${count == 0 ? '无筛选' : '$count 项筛选'} · ${library.descending ? '降序' : '升序'}',
@@ -194,7 +191,8 @@ class _SettingsHub extends State<MangaSettingsPage> {
               padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
               children: [
                 if (snapshot.hasError) CampusLoadError(message: '当前设置读取失败', onRetry: _refresh),
-                if (matches.isEmpty) const Center(child: Text('没有匹配的设置')),
+                if (matches.isEmpty)
+                  mangaActivityEmpty(context, CampusIcons.search, '没有匹配的设置', subtitle: '试试换个关键词'),
                 for (final group in query.isEmpty ? groups : [matches])
                   if (group.isNotEmpty)
                     Padding(

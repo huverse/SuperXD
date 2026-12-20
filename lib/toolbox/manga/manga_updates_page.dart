@@ -13,6 +13,7 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_refresh.dart';
+import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
@@ -33,6 +34,7 @@ class MangaUpdatesPage extends StatefulWidget {
     this.controller,
     this.active = true,
     this.onBack,
+    this.onBrowse,
     this.incognito = false,
     this.lastCheckedAt = 0,
   });
@@ -42,6 +44,7 @@ class MangaUpdatesPage extends StatefulWidget {
   final ScrollController? controller;
   final bool active;
   final VoidCallback? onBack;
+  final VoidCallback? onBrowse;
   final bool incognito;
   final int lastCheckedAt;
 
@@ -262,57 +265,101 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     builder: (_) => _UpdateScope(service: widget.service),
   );
 
-  Widget _status() {
+  Widget? _status() {
     final result = _result;
-    final checked = widget.lastCheckedAt;
     final style = Theme.of(context).textTheme.bodyMedium;
-    if (_localOnly > 0 && _cancel == null) {
+    if (_cancel != null) {
       return Padding(
-        padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-        child: Wrap(
-          crossAxisAlignment: WrapCrossAlignment.center,
+        padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.tight, CampusGap.large, CampusGap.small),
+        child: CampusSurface(
+          padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.medium),
+          child: ValueListenableBuilder(
+            valueListenable: _progress,
+            builder: (context, progress, _) {
+              if (progress == null || progress.total == 0) {
+                return const CampusLoading(label: '正在检查更新', inline: true);
+              }
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('已处理 ${progress.completed} / ${progress.total} 本', style: style),
+                  const SizedBox(height: CampusGap.small),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(CampusGap.hairline),
+                    child: LinearProgressIndicator(value: progress.completed / progress.total, minHeight: 4),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      );
+    }
+    if (result != null) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.tight, CampusGap.large, CampusGap.small),
+        child: CampusSurface(
+          padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+          child: Row(
+            spacing: CampusGap.small,
+            children: [
+              CampusIcon(CampusIcons.success, size: 18, color: CampusPalette.of(context).primary),
+              Expanded(
+                child: Text(
+                  '${result.cancelled ? "已取消，" : ""}更新 ${result.updated} 本，跳过 ${result.skipped} 本，失败 ${result.failed} 本',
+                  style: style,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    return null;
+  }
+
+  Widget _empty(BuildContext context) {
+    final checked = widget.lastCheckedAt;
+    if (_localOnly > 0) {
+      return mangaActivityEmpty(
+        context,
+        CampusIcons.folder,
+        '暂无远端更新',
+        subtitle: '书架里当前仅有 $_localOnly 本本地漫画',
+        action: Wrap(
+          alignment: WrapAlignment.center,
           spacing: CampusGap.small,
-          runSpacing: CampusGap.tight,
+          runSpacing: CampusGap.small,
           children: [
-            Text('当前仅有 $_localOnly 本本地漫画，无需远端检查更新', style: style),
-            mangaAction(_scanning ? '正在重扫' : '重扫本地文件', CampusIcons.sync, _scanning ? null : _scan, busy: _scanning),
+            mangaAction(
+              _scanning ? '正在重扫' : '重扫本地文件',
+              CampusIcons.sync,
+              _scanning ? null : _scan,
+              primary: true,
+              busy: _scanning,
+            ),
+            if (widget.onBrowse != null) mangaAction('浏览图源', CampusIcons.compass, widget.onBrowse),
           ],
         ),
       );
     }
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 36),
-        child: Align(
-          alignment: Alignment.centerLeft,
-          child: _cancel != null
-              ? ValueListenableBuilder(
-                  valueListenable: _progress,
-                  builder: (context, progress, _) {
-                    if (progress == null || progress.total == 0) {
-                      return const CampusLoading(label: '正在检查', inline: true);
-                    }
-                    return Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text('已处理 ${progress.completed} / ${progress.total} 本', style: style),
-                        const SizedBox(height: CampusGap.tight),
-                        LinearProgressIndicator(value: progress.completed / progress.total, minHeight: CampusGap.hairline),
-                      ],
-                    );
-                  },
-                )
-              : Text(
-                  result != null
-                      ? '${result.cancelled ? "已取消，" : ""}更新 ${result.updated} 本，跳过 ${result.skipped} 本，失败 ${result.failed} 本'
-                      : checked == 0
-                      ? '尚未检查更新'
-                      : '上次检查 ${formatCampusRelative(DateTime.fromMillisecondsSinceEpoch(checked, isUtc: true).toIso8601String())}',
-                  style: style,
-                ),
-        ),
+    final checkedText = checked == 0
+        ? '下拉或点检查更新，获取书架新章节'
+        : '上次检查 ${formatCampusRelative(DateTime.fromMillisecondsSinceEpoch(checked, isUtc: true).toIso8601String())}';
+    return mangaActivityEmpty(
+      context,
+      CampusIcons.reminder,
+      '最近没有更新',
+      subtitle: checkedText,
+      action: Wrap(
+        alignment: WrapAlignment.center,
+        spacing: CampusGap.small,
+        runSpacing: CampusGap.small,
+        children: [
+          mangaAction('检查更新', CampusIcons.sync, _cancel == null && !_scanning ? _run : null, primary: true),
+          mangaAction('预计日历', CampusIcons.today, _calendar),
+        ],
       ),
     );
   }
@@ -366,7 +413,7 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
                 refreshControl: selecting ? null : CampusRefreshControl(onRefresh: _run),
                 load: (_, offset, limit) => widget.service.workspace.recentUpdates(offset: offset, limit: limit),
                 sliverBuilder: (context, rows) {
-                  return MangaChapterDownloads(
+                  final feed = MangaChapterDownloads(
                     service: widget.service,
                     child: _UpdateFeed(
                       runtime: widget.runtime,
@@ -376,13 +423,23 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
                       toggle: _toggle,
                     ),
                   );
+                  if (_cancel != null || _result != null || widget.lastCheckedAt == 0) return feed;
+                  return SliverMainAxisGroup(
+                    slivers: [
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.tight, CampusGap.large, 0),
+                          child: Text(
+                            '上次检查 ${formatCampusRelative(DateTime.fromMillisecondsSinceEpoch(widget.lastCheckedAt, isUtc: true).toIso8601String())}',
+                            style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant),
+                          ),
+                        ),
+                      ),
+                      feed,
+                    ],
+                  );
                 },
-                emptyBuilder: (context, _) => mangaActivityEmpty(
-                  context,
-                  CampusIcons.reminder,
-                  '最近没有更新',
-                  action: _localOnly > 0 ? null : mangaAction('看预计日历', CampusIcons.today, _calendar),
-                ),
+                emptyBuilder: (context, _) => _empty(context),
               ),
             ),
           ),

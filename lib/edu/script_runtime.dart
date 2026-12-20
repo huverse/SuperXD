@@ -141,7 +141,8 @@ class ScriptRuntime {
       if (abandon && !exited) {
         lease.abandon();
         workerPortRef?.send(null);
-        workerRef?.kill(priority: Isolate.immediate);
+        // 避免在同步 QuickJS FFI 回调内用 Isolate.immediate 强杀导致 Dart VM 栈展开段错误。
+        workerRef?.kill(priority: Isolate.beforeNextEvent);
         if (identical(_worker, workerRef)) {
           _worker = null;
           _workerPort = null;

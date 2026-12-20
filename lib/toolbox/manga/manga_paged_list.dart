@@ -65,6 +65,7 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
   bool _more = true;
   bool _failed = false;
   bool _loading = false;
+  bool _replacing = false;
   bool _dirty = false;
 
   @override
@@ -108,7 +109,9 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
         _debounce?.cancel();
       }
     }
-    if (widget.service != oldWidget.service || widget.filter != oldWidget.filter || (!widget.searching && _query.isNotEmpty)) {
+    if (widget.service != oldWidget.service) {
+      _goTo(0, clear: true);
+    } else if (widget.filter != oldWidget.filter || (!widget.searching && _query.isNotEmpty)) {
       _refresh();
     } else if (widget.projection != oldWidget.projection || (_dirty && widget.active)) {
       _reload();
@@ -140,7 +143,7 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     // 影子库恢复可以复用旧 id，不让用户继续点击上一代的书或章节。
     if (_restoreRevision != widget.service.restoreRevision) {
       _restoreRevision = widget.service.restoreRevision;
-      return _refresh();
+      return _goTo(0, clear: true);
     }
     if (_query != _search.text.trim()) return _refresh();
     _generation++;
@@ -149,20 +152,21 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
 
   void _refresh() => _goTo(0);
 
-  void _goTo(int start) {
+  void _goTo(int start, {bool clear = false}) {
     _dirty = !widget.active;
     _debounce?.cancel();
     _query = _search.text.trim();
     _start = start;
     _generation++;
     _loading = false;
-    _items.clear();
+    if (clear || _dirty) {
+      _items.clear();
+      _replacing = false;
+    }
     if (_dirty) return;
     _restoreRevision = widget.service.restoreRevision;
-    unawaited(_load());
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _scroll.hasClients) _scroll.jumpTo(0);
-    });
+    // 保留旧列表直到新页就绪，消除排序/筛选/切页时的空白帧与弹层高度抖动。
+    unawaited(_load(replace: true, freshPage: true, scrollTop: true));
   }
 
   void _nearEnd() {
@@ -171,16 +175,17 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     }
   }
 
-  Future<void> _load({bool replace = false}) async {
+  Future<void> _load({bool replace = false, bool freshPage = false, bool scrollTop = false}) async {
     final generation = _generation;
     setState(() {
       _loading = true;
+      _replacing = replace && _items.isNotEmpty;
       _failed = false;
     });
     try {
       // 多取一项判断末页，避免刚好满一窗时出现空的下一窗。
       final offset = replace ? 0 : _items.length;
-      final target = replace && _items.isNotEmpty ? _items.length : _page;
+      final target = !freshPage && replace && _items.isNotEmpty ? _items.length : _page;
       final next = <T>[];
       var more = false;
       do {
@@ -195,9 +200,12 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
         _items.addAll(next);
         _more = more;
         _loading = false;
+        _replacing = false;
       });
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _scroll.hasClients) _nearEnd();
+        if (!mounted || !_scroll.hasClients) return;
+        if (scrollTop) _scroll.jumpTo(0);
+        _nearEnd();
       });
     } catch (error, stack) {
       campusLog('[Manga] action=loadPage errorType=${error.runtimeType}\n$stack');
@@ -205,6 +213,7 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
       setState(() {
         _failed = true;
         _loading = false;
+        _replacing = false;
       });
     }
   }
@@ -261,7 +270,7 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
                 SliverToBoxAdapter(
                   child: CampusLoadError(message: '读取失败', onRetry: _reload),
                 )
-              else if (_loading)
+              else if (_loading && !_replacing)
                 const SliverToBoxAdapter(child: CampusLoading(label: '加载中'))
               else if (_items.isEmpty && widget.shrinkWrap)
                 SliverToBoxAdapter(

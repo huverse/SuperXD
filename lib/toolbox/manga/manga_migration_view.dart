@@ -9,6 +9,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
@@ -197,11 +198,26 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
         key: const PageStorageKey('manga-migration'),
         controller: widget.controller,
         slivers: [
-          if (data.sources.isEmpty)
-            const SliverToBoxAdapter(
+          if (data.sources.isEmpty && data.history.isEmpty)
+            SliverFillRemaining(
+              hasScrollBody: false,
               child: Padding(
-                padding: EdgeInsets.all(CampusGap.section),
-                child: Center(child: Text('还没有可迁移的漫画')),
+                padding: EdgeInsets.only(bottom: MediaQuery.paddingOf(context).bottom),
+                child: mangaActivityEmpty(
+                  context,
+                  CampusIcons.swapDevice,
+                  '还没有可迁移的漫画',
+                  subtitle: '将漫画加入书架后，可在这里更换图源',
+                ),
+              ),
+            )
+          else if (data.sources.isEmpty)
+            SliverToBoxAdapter(
+              child: mangaActivityEmpty(
+                context,
+                CampusIcons.swapDevice,
+                '还没有可迁移的漫画',
+                subtitle: '将漫画加入书架后，可在这里更换图源',
               ),
             )
           else
