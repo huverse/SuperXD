@@ -18,7 +18,9 @@ import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+import 'package:superxd/local/manga_local_source.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
+import 'package:superxd/local/manga_reader_codec.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/local/manga_workspace.dart';
 import 'package:superxd_manga_native/superxd_manga_native.dart';
@@ -137,6 +139,69 @@ void main() {
     cache = await Directory('${temp.path}/cache').create();
     workspace = await openLocalMangaWorkspace(Directory('${temp.path}/manga'), cacheDirectory: cache);
     addTearDown(workspace.close);
+  });
+
+  test('归档跳过摘要仍校验提取上限，保留图像探测、方向和只读租约', () async {
+    final archive = File('${temp.path}/book.cbz');
+    final jpeg = await _fixture('page.jpg').readAsBytes();
+    _native.writeCbz(archive.path, [(name: '01.jpg', data: jpeg)]);
+    final adapter = MangaNativeArchiveAdapter(resolveArchive: (_, _) => archive, temporaryDirectory: cache);
+    final request = _request();
+    final entry = (await adapter.list(request, 'book')).items.single;
+    await expectLater(
+      adapter.open(request, 'book', entry.entryId, maxBytes: jpeg.length - 1, computeDigest: false),
+      _fails(MangaNativeStatus.limitExceeded),
+    );
+    final lease = await adapter.open(request, 'book', entry.entryId, maxBytes: jpeg.length, computeDigest: false);
+    expect((lease.length, lease.digest, lease.mime), (jpeg.length, '', 'image/jpeg'));
+    final info = adapter.imageInfo(request, lease);
+    final original = _native.probeFile(_fixture('page.jpg').path);
+    expect((info.width, info.height, info.exifOrientation), (original.width, original.height, 6));
+    expect(copies().single.statSync().mode & 0x1ff, 0x100);
+    await lease.close();
+    expect(copies(), isEmpty);
+  });
+
+  test('非巨图整页底图可到 2048 方图，超宽整页和大块局部请求仍拒绝', () async {
+    final codec = MangaReaderCodec(cache);
+    addTearDown(codec.close);
+    for (final (width, height, sample) in [(2048, 2048, 1), (2674, 3840, 2), (2049, 1, 1)]) {
+      final file = await File('${temp.path}/page.png').writeAsBytes(mangaStrip(width, height));
+      final page = await codec.open(MangaLocalPage(file: file, name: 'page.png', revision: '1'), _request());
+      final spec = MangaReaderTileSpec(source: (x: 0, y: 0, width: width, height: height), sampleSize: sample);
+      if (width == 2049) {
+        await expectLater(page.decodeTile(spec, _request()), _fails(MangaNativeStatus.limitExceeded));
+      } else {
+        final tile = await page.decodeTile(spec, _request());
+        expect((tile.width, tile.height), sample == 2 ? (1337, 1920) : (2048, 2048));
+        expect(tile.pixels, hasLength(spec.byteLength));
+        expect(tile.pixels.sublist(0, 4), [100, 0, 0, 128]);
+        final partial = MangaReaderTileSpec(source: (x: 0, y: 0, width: width - 1, height: height), sampleSize: sample);
+        await expectLater(page.decodeTile(partial, _request()), _fails(MangaNativeStatus.limitExceeded));
+      }
+      await page.close();
+    }
+  });
+
+  test('共享帧只保留最近使用的两页，淘汰后原句柄仍能解码，关闭全部回收', () async {
+    final codec = MangaReaderCodec(cache);
+    addTearDown(codec.close);
+    final local = MangaLocalPage(file: _fixture('interlaced.png'), name: 'page.png', revision: '1');
+    final pages = [for (var i = 0; i < 3; i++) await codec.open(local, _request())];
+    await pages[0].decodeTile(_pixel, _request());
+    final first = codec.debugFrame(pages[0]);
+    expect(first, isNotNull);
+    await pages[1].decodeTile(_pixel, _request());
+    expect(codec.debugFrame(pages[1]), isNotNull);
+    await pages[0].decodeTile(_pixel, _request());
+    await pages[2].decodeTile(_pixel, _request());
+    expect(codec.debugFrame(pages[0]), same(first));
+    expect(codec.debugFrame(pages[1]), isNull);
+    expect(codec.debugFrame(pages[2]), isNotNull);
+    expect((await pages[1].decodeTile(_pixel, _request())).pixels, hasLength(4));
+    expect(codec.debugFrame(pages[0]), isNull);
+    await codec.close();
+    expect(pages.map(codec.debugFrame), everyElement(isNull));
   });
 
   for (final cbz in [true, false]) {
@@ -501,7 +566,7 @@ void main() {
     expect(copies(), isEmpty);
   });
 
-  test('巨图仅一槽、普通页两槽，一组满载时另一组仍能解码，排队超时后槽可复用', () async {
+  test('巨图仅一槽、普通页四槽，一组满载时另一组仍能解码，排队超时后槽可复用', () async {
     final archive = File('${temp.path}/mixed.cbz');
     _native.writeCbz(archive.path, [
       (name: '01.png', data: _fixture('page.png').readAsBytesSync()),
@@ -513,7 +578,7 @@ void main() {
     for (final giant in [true, false]) {
       final busy = giant ? large : normal;
       final free = giant ? normal : large;
-      final slots = [for (var i = 0; i < (giant ? 1 : 2); i++) ReceivePort()];
+      final slots = [for (var i = 0; i < (giant ? 1 : 4); i++) ReceivePort()];
       final jobs = [for (final slot in slots) _holdSlot(giant, slot.sendPort)];
       final releases = await Future.wait([for (final slot in slots) slot.cast<SendPort>().first]);
       try {

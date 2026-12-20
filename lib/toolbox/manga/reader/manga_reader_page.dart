@@ -125,7 +125,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
   @override
   void initState() {
     super.initState();
-    _hud = AnimationController(vsync: this, duration: const Duration(milliseconds: 200), value: 1)
+    _hud = AnimationController(vsync: this, duration: const Duration(milliseconds: 180), value: 1)
       ..addStatusListener((status) {
         if (status == AnimationStatus.dismissed) setState(() {});
       });
@@ -354,6 +354,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
     if (forward == null) return KeyEventResult.ignored;
     if (event is KeyDownEvent || event is KeyRepeatEvent) {
       _reader.pauseAutoScroll();
+      _reader.hideOverlay();
       _reader.step(forward);
     }
     return KeyEventResult.handled;
@@ -636,14 +637,21 @@ class _InfoBarState extends State<_InfoBar> {
       child: Padding(
         padding: EdgeInsets.only(bottom: MediaQuery.viewPaddingOf(context).bottom + CampusGap.small),
         child: DecoratedBox(
-          decoration: const ShapeDecoration(shape: StadiumBorder(), color: Colors.black87),
+          decoration: ShapeDecoration(
+            shape: StadiumBorder(side: BorderSide(color: Colors.white.withValues(alpha: .10), width: 0)),
+            color: Colors.black.withValues(alpha: .58),
+          ),
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: CampusGap.tight, horizontal: CampusGap.medium),
             child: Text(
               '第 ${widget.page} / ${widget.total} 页 · ${formatCampusClock(DateTime.now())}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: Colors.white, fontSize: CampusFontSize.secondary),
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: CampusFontSize.secondary,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
             ),
           ),
         ),

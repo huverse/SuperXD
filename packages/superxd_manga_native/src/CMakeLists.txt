@@ -184,7 +184,7 @@ set_target_properties(superxd_manga_native PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 target_include_directories(superxd_manga_native PRIVATE
     "${deps}/openjpeg/src/lib/openjp2" "${CMAKE_CURRENT_BINARY_DIR}/openjpeg/src/lib/openjp2")
-target_link_libraries(superxd_manga_native PRIVATE archive_static sxd_jpeg sxd_png
+target_link_libraries(superxd_manga_native PRIVATE archive_static ZLIB::ZLIB sxd_jpeg sxd_png
                       sxd_webpdemux openjp2 sxd_avif jxl_dec m)
 if(APPLE)
   # 部分静态依赖显式声明了默认可见性。由 ABI 头生成 Mach-O 导出表，避免带出这些符号。

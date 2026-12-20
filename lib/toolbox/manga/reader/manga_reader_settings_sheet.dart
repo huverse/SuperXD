@@ -42,7 +42,7 @@ Future<void> showMangaReaderSettings(BuildContext context, MangaReaderController
 enum MangaReaderSettingsSection {
   mode('默认阅读'),
   general('显示与交互'),
-  webtoon('条漫专属'),
+  webtoon('条漫与连续竖向'),
   chapters('章节导航'),
   display('色彩与显示');
 
@@ -70,6 +70,36 @@ class _ReaderSettings extends StatefulWidget {
 class _ReaderSettingsState extends State<_ReaderSettings> {
   _Section _section = _Section.mode;
   MangaReaderController get _reader => widget.controller;
+  Record get _settings => (_reader.preferences, _reader.book);
+  late Record _last;
+
+  @override
+  void initState() {
+    super.initState();
+    _last = _settings;
+    _reader.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(_ReaderSettings oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller == _reader) return;
+    oldWidget.controller.removeListener(_changed);
+    _last = _settings;
+    _reader.addListener(_changed);
+  }
+
+  void _changed() {
+    // 预取和瓦片上传也会通知，只有设置变化时才重建表单。
+    final next = _settings;
+    if (_last != next) setState(() => _last = next);
+  }
+
+  @override
+  void dispose() {
+    _reader.removeListener(_changed);
+    super.dispose();
+  }
 
   Widget _group(MangaReaderSettingsSection section) => MangaReaderSettingsGroup(
     preferences: _reader.preferences,
@@ -98,27 +128,24 @@ class _ReaderSettingsState extends State<_ReaderSettings> {
             onSelected: (value) => setState(() => _section = value),
           ),
           Flexible(
-            child: ListenableBuilder(
-              listenable: _reader,
-              builder: (context, child) => SingleChildScrollView(
-                key: PageStorageKey(_section),
-                padding: const EdgeInsets.only(bottom: CampusGap.large),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: switch (_section) {
-                    _Section.mode => [
-                      _group(MangaReaderSettingsSection.mode),
-                      MangaDateHeader(MangaReaderSettingsSection.webtoon.label),
-                      _group(MangaReaderSettingsSection.webtoon),
-                    ],
-                    _Section.general => [
-                      _group(MangaReaderSettingsSection.general),
-                      MangaDateHeader(MangaReaderSettingsSection.chapters.label),
-                      _group(MangaReaderSettingsSection.chapters),
-                    ],
-                    _Section.display => [_group(MangaReaderSettingsSection.display)],
-                  },
-                ),
+            child: SingleChildScrollView(
+              key: PageStorageKey(_section),
+              padding: const EdgeInsets.only(bottom: CampusGap.large),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: switch (_section) {
+                  _Section.mode => [
+                    _group(MangaReaderSettingsSection.mode),
+                    MangaDateHeader(MangaReaderSettingsSection.webtoon.label),
+                    _group(MangaReaderSettingsSection.webtoon),
+                  ],
+                  _Section.general => [
+                    _group(MangaReaderSettingsSection.general),
+                    MangaDateHeader(MangaReaderSettingsSection.chapters.label),
+                    _group(MangaReaderSettingsSection.chapters),
+                  ],
+                  _Section.display => [_group(MangaReaderSettingsSection.display)],
+                },
               ),
             ),
           ),
@@ -184,7 +211,8 @@ class MangaReaderSettingsGroup extends StatelessWidget {
       Row(
         children: [
           Expanded(child: Text(label)),
-          Text(display),
+          const SizedBox(width: CampusGap.small),
+          Text(display, style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
         ],
       ),
       CampusSlider(value: value, label: label, onChanged: change),
@@ -323,7 +351,7 @@ class MangaReaderSettingsGroup extends StatelessWidget {
     }, (v) => onChanged(_prefs.copyWith(webtoonSidePadding: v))),
     _toggle('允许双指缩出', CampusIcons.exitFullscreen, _prefs.webtoonAllowZoomOut, (v) => onChanged(_prefs.copyWith(webtoonAllowZoomOut: v))),
     // 菜单以 null 表示取消，使用记录承载「跟随默认」的空值。
-    _options('条漫独立点击热区', (_prefs.webtoonTapLayout,), CampusIcons.services, {
+    _options('独立点击热区', (_prefs.webtoonTapLayout,), CampusIcons.services, {
       (null,): '跟随默认',
       for (final option in _tapLayouts.entries) (option.key,): option.value,
     }, (v) => onChanged(_prefs.copyWith(webtoonTapLayout: v.$1))),

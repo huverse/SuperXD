@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 #ifdef __APPLE__
 #include <xlocale.h>
 #endif
@@ -246,6 +247,269 @@ static SxdStatus scan(struct archive *a, const SxdArchiveLimits *limits,
   return target && !target->found ? SXD_STATUS_NOT_FOUND : SXD_STATUS_OK;
 }
 
+// 普通 ZIP 每次只读文件尾、中央目录和目标页。所有偏移均先提升至 64 位。
+static uint16_t zip16(const uint8_t *p) {
+  return p[0] | (p[1] << 8);
+}
+
+static uint32_t zip32(const uint8_t *p) {
+  return zip16(p) | ((uint32_t)zip16(p + 2) << 16);
+}
+
+static SxdStatus read_at(int fd, uint64_t offset, uint8_t *data, size_t size,
+                         const int32_t *cancel_flag) {
+  while (size) {
+    if (sxd_manga_cancelled(cancel_flag)) return SXD_STATUS_CANCELLED;
+    ssize_t n = pread(fd, data, size > CHUNK_SIZE ? CHUNK_SIZE : size, (off_t)offset);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) return SXD_STATUS_IO;
+    if (!n) return SXD_STATUS_CORRUPT;
+    offset += (size_t)n;
+    data += n;
+    size -= (size_t)n;
+  }
+  return SXD_STATUS_OK;
+}
+
+typedef struct {
+  uint32_t offset, size, count;
+} ZipDirectory;
+
+typedef struct {
+  uint32_t offset, compressed, size, crc;
+  uint16_t flags, method, name_len;
+  const uint8_t *name;
+} ZipPage;
+
+static SxdStatus zip_directory(int fd, uint64_t size, const int32_t *cancel_flag,
+                               ZipDirectory *cd) {
+  uint8_t header[4];
+  if (size < 22) return SXD_STATUS_UNSUPPORTED;
+  SxdStatus status = read_at(fd, 0, header, sizeof(header), cancel_flag);
+  if (status != SXD_STATUS_OK) return status;
+  if (zip32(header) != 0x04034b50) return SXD_STATUS_UNSUPPORTED;
+
+  const size_t length = size < 65557 ? (size_t)size : 65557;
+  uint8_t *tail = malloc(length);
+  if (!tail) return SXD_STATUS_OUT_OF_MEMORY;
+  status = read_at(fd, size - length, tail, length, cancel_flag);
+  if (status == SXD_STATUS_OK) {
+    status = SXD_STATUS_UNSUPPORTED;
+    for (size_t pos = length - 22 + 1; pos-- > 0;) {
+      const uint8_t *end = tail + pos;
+      if (zip32(end) != 0x06054b50 || pos + 22 + zip16(end + 20) != length) continue;
+      cd->count = zip16(end + 10);
+      cd->size = zip32(end + 12);
+      cd->offset = zip32(end + 16);
+      if (zip16(end + 4) || zip16(end + 6) || zip16(end + 8) != cd->count ||
+          cd->count == UINT16_MAX || cd->size == UINT32_MAX || cd->offset == UINT32_MAX ||
+          cd->size > (64u << 20) || (uint64_t)cd->offset + cd->size > size - length + pos) break;
+      status = SXD_STATUS_OK;
+      break;
+    }
+  }
+  free(tail);
+  return status;
+}
+
+// FFI 侧要求 Unicode 标量值。各平台 C locale 的可用编码及合法码点上限不同。
+static SxdStatus zip_encoding(const uint8_t *name, size_t length, bool utf8) {
+  for (size_t i = 0; i < length;) {
+    uint8_t lead = name[i++];
+    if (!lead) return SXD_STATUS_UNSAFE_PATH;
+    if (lead < 0x80) continue;
+    if (!utf8) return SXD_STATUS_UNSUPPORTED;
+    if (lead < 0xc2 || lead > 0xf4) return SXD_STATUS_CORRUPT;
+    size_t count = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+    if (count > length - i ||
+        (lead == 0xe0 && name[i] < 0xa0) || (lead == 0xed && name[i] >= 0xa0) ||
+        (lead == 0xf0 && name[i] < 0x90) || (lead == 0xf4 && name[i] >= 0x90))
+      return SXD_STATUS_CORRUPT;
+    while (count--) {
+      if ((name[i++] & 0xc0) != 0x80) return SXD_STATUS_CORRUPT;
+    }
+  }
+  return SXD_STATUS_OK;
+}
+
+// 校验完全部条目才能写入目标，避免前面的合法页掩盖后面的危险路径或超限。
+static SxdStatus zip_scan(uint8_t *directory, const ZipDirectory *cd,
+                          const SxdArchiveLimits *limits, const int32_t *cancel_flag,
+                          SxdArchiveList *list, Extraction *target, ZipPage *page,
+                          uint64_t *budget) {
+  size_t pos = 0, capacity = 0;
+  uint64_t remaining = limits->max_total_uncompressed_bytes;
+  uint32_t previous_offset = 0;
+  for (uint32_t index = 0; index < cd->count; ++index) {
+    if (sxd_manga_cancelled(cancel_flag)) return SXD_STATUS_CANCELLED;
+    if (index >= limits->max_entries) return SXD_STATUS_LIMIT_EXCEEDED;
+    uint8_t *entry = directory + pos;
+    if (cd->size - pos < 46 || zip32(entry) != 0x02014b50) return SXD_STATUS_CORRUPT;
+    const uint16_t flags = zip16(entry + 8);
+    if (flags & 0x0041) return SXD_STATUS_ENCRYPTED_ARCHIVE;
+    const uint16_t length = zip16(entry + 28);
+    pos += 46u + length + zip16(entry + 30) + zip16(entry + 32);
+    if (pos > cd->size) return SXD_STATUS_CORRUPT;
+    uint8_t *name = entry + 46;
+    SxdStatus status = zip_encoding(name, length, (flags & 0x0800) != 0);
+    if (status != SXD_STATUS_OK) return status;
+    uint32_t mode = entry[5] == 3 ? (zip32(entry + 38) >> 16) & 0170000 : 0;
+    if (mode && mode != 0100000 && mode != 0040000) return SXD_STATUS_UNSAFE_PATH;
+    bool dir = (length && name[length - 1] == '/') || mode == 0040000;
+    // 目录缓冲区多留一字节，临时补零，复用 check_name 和 append_entry。
+    uint8_t saved = name[length];
+    name[length] = 0;
+    status = check_name((char *)name, limits->max_entry_name_bytes, dir);
+    if (status != SXD_STATUS_OK) return status;
+#ifdef __APPLE__
+    // Apple 上 libarchive 隐藏资源分支，保留原有索引和文件可见性。
+    if (!strncmp((char *)name, "__MACOSX/", 9)) return SXD_STATUS_UNSUPPORTED;
+#endif
+
+    uint32_t compressed = zip32(entry + 20), size = zip32(entry + 24);
+    uint32_t offset = zip32(entry + 42);
+    if (compressed == UINT32_MAX || size == UINT32_MAX || offset == UINT32_MAX ||
+        zip16(entry + 34) != 0) return SXD_STATUS_UNSUPPORTED;
+    // libarchive 按本地头物理顺序分配原始索引，乱序目录沿用原读取器。
+    if (index && offset <= previous_offset) return SXD_STATUS_UNSUPPORTED;
+    previous_offset = offset;
+    if (size > limits->max_entry_bytes || size > remaining) return SXD_STATUS_LIMIT_EXCEEDED;
+    remaining -= size;
+    if (!dir && target && index == target->index) {
+      if (limits->max_extract_bytes && size > limits->max_extract_bytes)
+        return SXD_STATUS_LIMIT_EXCEEDED;
+      *page = (ZipPage){.offset = offset, .compressed = compressed, .size = size,
+                        .crc = zip32(entry + 16), .flags = flags, .method = zip16(entry + 10),
+                        .name_len = length, .name = name};
+    }
+    if (!dir && list) {
+      status = append_entry(list, &capacity, (char *)name, size, index);
+      if (status != SXD_STATUS_OK) return status;
+    }
+    name[length] = saved;
+  }
+  if (pos != cd->size) return SXD_STATUS_CORRUPT;
+  if (!target) return SXD_STATUS_OK;
+  if (!page->name) return SXD_STATUS_NOT_FOUND;
+  if (page->method != 0 && page->method != 8) return SXD_STATUS_UNSUPPORTED;
+  *budget = remaining + page->size;
+  if (*budget > limits->max_entry_bytes) *budget = limits->max_entry_bytes;
+  if (limits->max_extract_bytes && *budget > limits->max_extract_bytes)
+    *budget = limits->max_extract_bytes;
+  return SXD_STATUS_OK;
+}
+
+static SxdStatus zip_stream(int fd, uint64_t offset, const ZipPage *page,
+                            uint64_t budget, const int32_t *cancel_flag, Extraction *target) {
+  uint8_t input[CHUNK_SIZE], output[CHUNK_SIZE];
+  SxdStatus status = read_at(fd, (uint64_t)page->offset + 30, input, page->name_len, cancel_flag);
+  if (status != SXD_STATUS_OK) return status;
+  if (memcmp(input, page->name, page->name_len)) return SXD_STATUS_CORRUPT;
+  if (target->fd < 0 && page->size) {
+    target->data = malloc(page->size);
+    if (!target->data) return SXD_STATUS_OUT_OF_MEMORY;
+  }
+  bool deflate = page->method == 8;
+  z_stream zs = {0};
+  if (deflate && inflateInit2(&zs, -MAX_WBITS) != Z_OK) return SXD_STATUS_OUT_OF_MEMORY;
+  uint32_t left = page->compressed;
+  uLong crc = crc32(0, Z_NULL, 0);
+  bool ended = false;
+  while (!ended && (left || deflate)) {
+    if (sxd_manga_cancelled(cancel_flag)) {
+      status = SXD_STATUS_CANCELLED;
+      break;
+    }
+    if (!zs.avail_in && left) {
+      uint32_t count = left > CHUNK_SIZE ? CHUNK_SIZE : left;
+      status = read_at(fd, offset, input, count, cancel_flag);
+      if (status != SXD_STATUS_OK) break;
+      offset += count;
+      left -= count;
+      zs.next_in = input;
+      zs.avail_in = (uInt)count;
+    }
+    size_t count = zs.avail_in;
+    const uint8_t *bytes = input;
+    if (deflate) {
+      zs.next_out = output;
+      zs.avail_out = sizeof(output);
+      int rc = inflate(&zs, Z_NO_FLUSH);
+      if (rc != Z_OK && rc != Z_STREAM_END) {
+        status = rc == Z_MEM_ERROR ? SXD_STATUS_OUT_OF_MEMORY : SXD_STATUS_CORRUPT;
+        break;
+      }
+      ended = rc == Z_STREAM_END;
+      count = sizeof(output) - zs.avail_out;
+      bytes = output;
+    } else {
+      zs.avail_in = 0;
+    }
+    if (count > budget - target->written) {
+      status = SXD_STATUS_LIMIT_EXCEEDED;
+      break;
+    }
+    if (count > page->size - target->written) {
+      status = SXD_STATUS_CORRUPT;
+      break;
+    }
+    if (!count) continue;
+    crc = crc32(crc, bytes, (uInt)count);
+    if (target->fd >= 0) {
+      status = write_chunk(target->fd, bytes, count);
+      if (status != SXD_STATUS_OK) break;
+    } else {
+      memcpy(target->data + (size_t)target->written, bytes, count);
+    }
+    target->written += count;
+  }
+  if (deflate) inflateEnd(&zs);
+  if (status != SXD_STATUS_OK) return status;
+  if (left || zs.avail_in || (deflate && !ended) ||
+      target->written != page->size || crc != page->crc) return SXD_STATUS_CORRUPT;
+  return SXD_STATUS_OK;
+}
+
+static SxdStatus zip_extract(int fd, const ZipDirectory *cd, const ZipPage *page,
+                             uint64_t budget, const int32_t *cancel_flag, Extraction *target) {
+  uint8_t header[30];
+  SxdStatus status = read_at(fd, page->offset, header, sizeof(header), cancel_flag);
+  if (status != SXD_STATUS_OK) return status;
+  if (zip32(header) != 0x04034b50) return SXD_STATUS_CORRUPT;
+  if (zip16(header + 6) & 0x0041) return SXD_STATUS_ENCRYPTED_ARCHIVE;
+  if (zip16(header + 6) != page->flags || zip16(header + 8) != page->method ||
+      zip16(header + 26) != page->name_len) return SXD_STATUS_CORRUPT;
+  // 本地头可留占位值交给数据描述符，两处都声明的值必须一致。
+  uint32_t crc = zip32(header + 14), compressed = zip32(header + 18), size = zip32(header + 22);
+  if ((crc && crc != page->crc) ||
+      (compressed && compressed != UINT32_MAX && compressed != page->compressed) ||
+      (size && size != UINT32_MAX && size != page->size)) return SXD_STATUS_CORRUPT;
+  uint64_t offset = (uint64_t)page->offset + sizeof(header) + page->name_len + zip16(header + 28);
+  if (offset + page->compressed > cd->offset ||
+      (!page->method && page->compressed != page->size)) return SXD_STATUS_CORRUPT;
+  return zip_stream(fd, offset, page, budget, cancel_flag, target);
+}
+
+static SxdStatus read_zip(int fd, uint64_t size, const SxdArchiveLimits *limits,
+                          const int32_t *cancel_flag, SxdArchiveList *list, Extraction *target) {
+  ZipDirectory cd;
+  SxdStatus status = zip_directory(fd, size, cancel_flag, &cd);
+  if (status != SXD_STATUS_OK) return status;
+  uint8_t *directory = malloc(cd.size + 1);
+  if (!directory) return SXD_STATUS_OUT_OF_MEMORY;
+  directory[cd.size] = 0;
+  status = read_at(fd, cd.offset, directory, cd.size, cancel_flag);
+  if (status == SXD_STATUS_OK) {
+    ZipPage page = {0};
+    uint64_t budget = 0;
+    status = zip_scan(directory, &cd, limits, cancel_flag, list, target, &page, &budget);
+    if (status == SXD_STATUS_OK && target)
+      status = zip_extract(fd, &cd, &page, budget, cancel_flag, target);
+  }
+  free(directory);
+  return status;
+}
+
 static SxdStatus read_archive(const char *path, const SxdArchiveLimits *limits,
                               const int32_t *cancel_flag, SxdArchiveList *list,
                               Extraction *target) {
@@ -260,10 +524,16 @@ static SxdStatus read_archive(const char *path, const SxdArchiveLimits *limits,
     return SXD_STATUS_IO;
   }
 
+  SxdStatus status = read_zip(fd, (uint64_t)st.st_size, limits, cancel_flag, list, target);
+  if (status != SXD_STATUS_UNSUPPORTED) {
+    close(fd);
+    return sxd_manga_cancelled(cancel_flag) ? SXD_STATUS_CANCELLED : status;
+  }
+  // pread 不移动文件游标。只在尚未提取时回退，丢弃可能已经列出的部分目录。
+  sxd_manga_archive_list_free(list);
   locale_t locale = utf8_locale();
   locale_t previous = locale ? uselocale(locale) : (locale_t)0;
   struct archive *a = archive_read_new();
-  SxdStatus status;
   if (!a) {
     status = SXD_STATUS_OUT_OF_MEMORY;
   } else if (!enable_readers(a)) {

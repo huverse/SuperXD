@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' show Random;
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart' show Archive, ArchiveFile, CompressionType, ZipEncoder;
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as image;
@@ -139,13 +141,15 @@ void main() {
   });
 
   test('原生 worker 共享原子取消标志，读取和解码确认停止后再回收', () async {
+    final temp = await _temporaryDirectory();
     final worker = MangaNativeWorker();
     final ready = ReceivePort();
     addTearDown(ready.close);
-    final result = _tryCancelled(worker, ready.sendPort);
+    final result = _tryCancelled(worker, ready.sendPort, '${temp.path}/out');
     await ready.first;
     worker.cancel();
-    expect(await result, List.filled(5, MangaNativeStatus.cancelled));
+    expect(await result, List.filled(6, MangaNativeStatus.cancelled));
+    expect(temp.listSync(), isEmpty);
     worker.cancel();
     await expectLater(worker.run((bridge) => bridge.abiVersion), throwsStateError);
   });
@@ -257,12 +261,170 @@ void main() {
     expect(temp.listSync(), isEmpty);
   });
 
+  zipTests();
   imageTests();
   descrambleTests();
 }
 
+// 测试归档由 ZipEncoder 或 multi.zip 提供，按 EOCD 定位待修改的中央目录记录。
+ByteData _zipHeader(Uint8List bytes, int index, {int commentLength = 0}) {
+  final view = ByteData.sublistView(bytes);
+  var offset = view.getUint32(bytes.length - commentLength - 6, Endian.little);
+  for (var i = 0; i < index; i++) {
+    int length(int field) => view.getUint16(offset + field, Endian.little);
+    offset += 46 + length(28) + length(30) + length(32);
+  }
+  expect(view.getUint32(offset, Endian.little), 0x02014b50);
+  return ByteData.sublistView(bytes, offset);
+}
+
+void _rejectZipPage(File zip, int index, MangaNativeStatus status, {
+  MangaArchiveLimits limits = const MangaArchiveLimits(),
+}) {
+  final out = File('${zip.path}.page');
+  expect(() => bridge.extractEntryToMemory(zip.path, index, limits: limits), failure(status));
+  expect(() => bridge.extractEntryToFile(zip.path, index, out.path, limits: limits), failure(status));
+  expect(out.existsSync(), isFalse);
+}
+
+void zipTests() {
+  for (final (name, method) in [('Store', CompressionType.none), ('Deflate', CompressionType.deflate)]) {
+    test('ZIP $name 按原始索引跨块提取末页，跳过注释内伪 EOCD 并核验 CRC', () async {
+      final temp = await _temporaryDirectory();
+      final random = Random(17);
+      final data = Uint8List((128 << 10) + 17);
+      for (var i = 0; i < data.length; i++) {
+        data[i] = random.nextInt(256);
+      }
+      const comment = 'PK\x05\x06abcdefghijklmnopqrstuv';
+      final archive = Archive()
+        ..comment = comment
+        ..add(ArchiveFile.directory('pages/'))
+        ..add(ArchiveFile.string('pages/1', 'one')..compression = method)
+        ..add(ArchiveFile.bytes('pages/2', data)..compression = method);
+      final bytes = ZipEncoder().encodeBytes(archive);
+      final header = _zipHeader(bytes, 2, commentLength: comment.length);
+      expect(header.getUint16(10, Endian.little), method == CompressionType.none ? 0 : 8);
+      expect(header.getUint32(20, Endian.little), greaterThan(128 << 10));
+      final zip = File('${temp.path}/book.zip')..writeAsBytesSync(bytes);
+      expect(bridge.listFile(zip.path), [
+        (index: 1, name: 'pages/1', size: 3),
+        (index: 2, name: 'pages/2', size: data.length),
+      ]);
+      _rejectZipPage(zip, 0, MangaNativeStatus.notFound);
+      expect(bridge.extractEntryToMemory(zip.path, 2), data);
+      final out = File('${temp.path}/page');
+      expect(bridge.extractEntryToFile(zip.path, 2, out.path), data.length);
+      expect(out.readAsBytesSync(), data);
+      // 让两处声明一致但与实际内容不同，避免只测到头部交叉校验。
+      final local = header.getUint32(42, Endian.little);
+      final crc = header.getUint32(16, Endian.little) ^ 1;
+      header.setUint32(16, crc, Endian.little);
+      ByteData.sublistView(bytes).setUint32(local + 14, crc, Endian.little);
+      zip.writeAsBytesSync(bytes);
+      _rejectZipPage(zip, 2, MangaNativeStatus.corrupt);
+      expect(bridge.extractEntryToMemory(zip.path, 1), 'one'.codeUnits);
+    });
+  }
+
+  test('ZIP 取首页仍检查末条中央目录中的路径、Unix 类型、加密位与展开上限', () async {
+    final temp = await _temporaryDirectory();
+    final zip = File('${temp.path}/book.zip');
+    void check(MangaNativeStatus status, void Function(ByteData) mutate) {
+      final bytes = fixture('multi.zip').readAsBytesSync();
+      mutate(_zipHeader(bytes, 1));
+      zip.writeAsBytesSync(bytes);
+      expect(() => bridge.listFile(zip.path), failure(status));
+      _rejectZipPage(zip, 0, status);
+    }
+
+    for (final mode in [0xa000, 0x2000, 0x1000]) {
+      check(MangaNativeStatus.unsafePath, (h) => h.setUint16(40, mode, Endian.little));
+    }
+    check(MangaNativeStatus.unsafePath, (h) => h.setUint8(47, 0));
+    check(MangaNativeStatus.corrupt, (h) {
+      h.setUint16(8, 0x0800, Endian.little);
+      h.setUint32(46, 0xf4908080); // 超出 Unicode 码点范围。
+    });
+    check(MangaNativeStatus.unsafePath, (h) {
+      h.setUint16(46, 0x2e2e);
+      h.setUint8(48, 0x2f);
+    });
+    for (final flags in [1, 0x40]) {
+      check(MangaNativeStatus.encryptedArchive, (h) => h.setUint16(8, flags, Endian.little));
+    }
+    check(MangaNativeStatus.limitExceeded, (h) => h.setUint32(24, (64 << 20) + 1, Endian.little));
+  });
+
+  test('ZIP 只读取目标页本地头，拒绝签名损坏、方法冲突、校验不符与数据越界', () async {
+    final temp = await _temporaryDirectory();
+    final zip = File('${temp.path}/book.zip');
+    for (final (field, value) in [(0, 0), (8, 0), (14, 1), (18, 1), (22, 1), (28, 0xffff)]) {
+      final bytes = fixture('multi.zip').readAsBytesSync();
+      final local = _zipHeader(bytes, 1).getUint32(42, Endian.little);
+      ByteData.sublistView(bytes).setUint16(local + field, value, Endian.little);
+      zip.writeAsBytesSync(bytes);
+      expect(bridge.listFile(zip.path), hasLength(2));
+      expect(bridge.extractEntryToMemory(zip.path, 0), fixture('page.png').readAsBytesSync());
+      _rejectZipPage(zip, 1, MangaNativeStatus.corrupt);
+    }
+  });
+
+  test('ZIP Deflate 拒绝虚报小尺寸的压缩炸弹和截断的压缩流', () async {
+    final temp = await _temporaryDirectory();
+    final zip = File('${temp.path}/book.zip');
+    final bytes = ZipEncoder().encodeBytes(Archive()..add(ArchiveFile.bytes('page', Uint8List(1 << 20))));
+    final header = _zipHeader(bytes, 0);
+    final local = ByteData.sublistView(bytes);
+    header.setUint32(24, 1024, Endian.little);
+    local.setUint32(22, 1024, Endian.little);
+    zip.writeAsBytesSync(bytes);
+    expect(bridge.listFile(zip.path).single.size, 1024);
+    _rejectZipPage(zip, 0, MangaNativeStatus.limitExceeded, limits: const MangaArchiveLimits(maxExtractBytes: 1024));
+    _rejectZipPage(zip, 0, MangaNativeStatus.corrupt);
+    final truncated = header.getUint32(20, Endian.little) - 1;
+    header.setUint32(24, 1 << 20, Endian.little);
+    local.setUint32(22, 1 << 20, Endian.little);
+    header.setUint32(20, truncated, Endian.little);
+    local.setUint32(18, truncated, Endian.little);
+    zip.writeAsBytesSync(bytes);
+    _rejectZipPage(zip, 0, MangaNativeStatus.corrupt);
+  });
+
+  test('ZIP 遇未标注编码的非 ASCII 末项，回退时不重复已列出的首页', () async {
+    final temp = await _temporaryDirectory();
+    final archive = Archive()
+      ..add(ArchiveFile.string('01', 'one'))
+      ..add(ArchiveFile.string('末页', 'two'));
+    final bytes = ZipEncoder().encodeBytes(archive);
+    final header = _zipHeader(bytes, 1);
+    final local = header.getUint32(42, Endian.little);
+    header.setUint16(8, 0, Endian.little);
+    ByteData.sublistView(bytes).setUint16(local + 6, 0, Endian.little);
+    final zip = File('${temp.path}/book.zip')..writeAsBytesSync(bytes);
+    expect(bridge.listFile(zip.path).map((e) => e.index), [0, 1]);
+    expect(bridge.extractEntryToMemory(zip.path, 1), 'two'.codeUnits);
+  });
+
+  test('中央目录与本地头顺序不同时，原始索引仍沿用 libarchive 的物理顺序', () async {
+    final temp = await _temporaryDirectory();
+    final bytes = fixture('multi.zip').readAsBytesSync();
+    final first = _zipHeader(bytes, 0).offsetInBytes;
+    final second = _zipHeader(bytes, 1).offsetInBytes;
+    final reversed = Uint8List.fromList([
+      ...bytes.sublist(0, first),
+      ...bytes.sublist(second, bytes.length - 22),
+      ...bytes.sublist(first, second),
+      ...bytes.sublist(bytes.length - 22),
+    ]);
+    final zip = File('${temp.path}/book.zip')..writeAsBytesSync(reversed);
+    expect(bridge.listFile(zip.path).map((e) => e.name), ['01.png', '02.jpg']);
+    expect(bridge.extractEntryToMemory(zip.path, 1), fixture('page.jpg').readAsBytesSync());
+  });
+}
+
 // 先确认 worker 已运行，再从主 isolate 写取消标志，避免只测到排队前的短路。
-Future<List<MangaNativeStatus>> _tryCancelled(MangaNativeWorker worker, SendPort ready) => worker.run((native) {
+Future<List<MangaNativeStatus>> _tryCancelled(MangaNativeWorker worker, SendPort ready, String out) => worker.run((native) {
   final png = fixture('page.png').readAsBytesSync();
   final path = fixture('page.zip').path;
   ready.send(null);
@@ -282,6 +444,7 @@ Future<List<MangaNativeStatus>> _tryCancelled(MangaNativeWorker worker, SendPort
   return [
     status(() => native.listFile(path)),
     status(() => native.extractEntryToMemory(path, 0)),
+    status(() => native.extractEntryToFile(path, 0, out)),
     status(() => native.probeMemory(png)),
     status(() => native.probeFile(fixture('page.png').path)),
     status(() => native.decodeTileMemory(png, const MangaTileRequest(x: 0, y: 0, width: 1, height: 1))),

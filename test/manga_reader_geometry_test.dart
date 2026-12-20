@@ -1,11 +1,16 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
+import 'package:flutter/widgets.dart' show Matrix4;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_geometry.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_layout.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_painter.dart';
 
 void main() {
   test('单漫模式和方向各自只替换 viewer_flags 的三个位', () {
@@ -72,6 +77,104 @@ void main() {
     expect(const MangaReaderPageProbe(width: 16384, height: 16).giant, isFalse);
     expect(const MangaReaderPageProbe(width: 16385, height: 16).giant, isTrue);
     expect(const MangaReaderPageProbe(width: 16, height: 16385).giant, isTrue);
+  });
+
+  test('底图以整页为单位，选取单边和字节预算内最清晰的采样档位', () {
+    for (final (w, h, standard, low) in [
+      (2674, 3840, 2, 4),
+      (2048, 2048, 1, 2),
+      (2049, 1, 2, 2),
+      (1280, 1228, 1, 1),
+      (1280, 1229, 1, 2),
+      (1281, 1, 1, 2),
+      (4097, 6001, 4, 8),
+      (1024, 10240, 8, 8),
+      (1024, 10241, 8, null),
+      (16384, 1, 8, null),
+      (16385, 1, null, null),
+      (5001, 5000, null, null),
+    ]) {
+      final probe = MangaReaderPageProbe(width: w, height: h);
+      for (final lowMemory in [false, true]) {
+        final spec = planReaderBaseTile(probe, lowMemory: lowMemory);
+        expect(spec?.sampleSize, lowMemory ? low : standard, reason: '$w × $h');
+        if (spec == null) continue;
+        expect(spec.source, (x: 0, y: 0, width: w, height: h));
+        expect(spec.core, spec.source);
+        expect(spec.outputWidth, (w / spec.sampleSize).ceil());
+        expect(spec.outputHeight, (h / spec.sampleSize).ceil());
+        expect(spec.byteLength, lessThanOrEqualTo((lowMemory ? 6 : 16) << 20));
+      }
+    }
+  });
+
+  test('旋转拆页与底图使用相同的原图坐标，同档不再查找瓦片', () async {
+    const base = MangaReaderTileSpec(source: (x: 0, y: 0, width: 32, height: 16), sampleSize: 2);
+    final image = await _raster((canvas) {
+      canvas.drawColor(const ui.Color(0xffff0000), ui.BlendMode.src);
+      canvas.drawRect(const ui.Rect.fromLTWH(8, 0, 8, 4), ui.Paint()..color = const ui.Color(0xff0000ff));
+      canvas.drawRect(const ui.Rect.fromLTWH(8, 4, 8, 4), ui.Paint()..color = const ui.Color(0xff00ff00));
+    }, 16, 8);
+    // 顺时针转九十度，只展示原图右半边。
+    final page = ReaderPagePlacement(
+      0, const ui.Rect.fromLTWH(0, 0, 16, 16),
+      Matrix4(0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 16, -16, 0, 1),
+      const MangaReaderPageProbe(width: 32, height: 16), PageHalf.right,
+    )..tiles = [base];
+    final painter = MangaReaderPainter(
+      controller: _PainterReader(), pages: [page], baseImage: (_) => image, baseSpec: (_) => base,
+    );
+    final pixels = await _paint(painter);
+    expect(pixels.getUint32((8 * 32 + 12) * 4), 0x0000ffff);
+    expect(pixels.getUint32((8 * 32 + 4) * 4), 0x00ff00ff);
+    expect(pixels.getUint32((8 * 32 + 24) * 4), 0);
+  });
+
+  test('半透明图片每处只绘最清晰的一档，粗瓦片和底图只补缺失核心', () async {
+    const lower = MangaReaderTileSpec(source: (x: 0, y: 0, width: 32, height: 16), sampleSize: 4);
+    const base = MangaReaderTileSpec(source: (x: 0, y: 0, width: 32, height: 16), sampleSize: 2);
+    final lowest = await _raster((c) => c.drawColor(const ui.Color(0xff00ff00), ui.BlendMode.src), 8, 4);
+    final coarse = await _raster((c) => c.drawColor(const ui.Color(0x800000ff), ui.BlendMode.src), 16, 8);
+    final fine = await _raster((c) => c.drawColor(const ui.Color(0x80ff0000), ui.BlendMode.src), 16, 16);
+    final page = ReaderPagePlacement(
+      0, const ui.Rect.fromLTWH(0, 0, 32, 16), Matrix4.identity(),
+      const MangaReaderPageProbe(width: 32, height: 16), null,
+    )..tiles = const [
+      MangaReaderTileSpec(source: (x: 0, y: 0, width: 16, height: 16)),
+      MangaReaderTileSpec(source: (x: 16, y: 0, width: 16, height: 16)),
+    ];
+    for (final hasBase in [true, false]) {
+      final painter = MangaReaderPainter(
+        controller: _PainterReader(fine), pages: [page],
+        baseImage: (_) => hasBase ? coarse : null, baseSpec: (_) => hasBase ? base : null,
+        fallbackTiles: (_, _) => hasBase ? fail('有底图时不应再查粗瓦片') :
+            [(spec: lower, image: lowest), (spec: base, image: coarse)],
+      );
+      final pixels = await _paint(painter);
+      expect(pixels.getUint32((8 * 32 + 15) * 4), 0x80000080);
+      expect(pixels.getUint32((8 * 32 + 16) * 4), 0x00008080);
+    }
+  });
+
+  test('巨图从原图缩到二倍采样时，多块高清纹理在中缝无重叠地补位', () async {
+    final red = await _raster((c) => c.drawColor(const ui.Color(0x80ff0000), ui.BlendMode.src), 17, 16);
+    final blue = await _raster((c) => c.drawColor(const ui.Color(0x800000ff), ui.BlendMode.src), 17, 16);
+    const left = MangaReaderTileSpec(
+      source: (x: 0, y: 0, width: 17, height: 16), core: (x: 0, y: 0, width: 16, height: 16),
+    );
+    const right = MangaReaderTileSpec(
+      source: (x: 15, y: 0, width: 17, height: 16), core: (x: 16, y: 0, width: 16, height: 16),
+    );
+    final page = ReaderPagePlacement(
+      0, const ui.Rect.fromLTWH(0, 0, 32, 16), Matrix4.identity(),
+      const MangaReaderPageProbe(width: 32, height: 60000), null,
+    )..tiles = const [MangaReaderTileSpec(source: (x: 0, y: 0, width: 32, height: 16), sampleSize: 2)];
+    final pixels = await _paint(MangaReaderPainter(
+      controller: _PainterReader(red), pages: [page],
+      fallbackTiles: (_, _) => [(spec: left, image: red), (spec: right, image: blue)],
+    ));
+    expect(pixels.getUint32((8 * 32 + 15) * 4), 0x80000080);
+    expect(pixels.getUint32((8 * 32 + 16) * 4), 0x00008080);
   });
 
   for (final height in [16383, 16384, 16385, 60000, 100000]) {
@@ -304,7 +407,7 @@ void main() {
     cache.clear();
   });
 
-  for (final (budget, maxBytes) in [(48, MangaByteLruCache.lowMemoryBytes), (96, MangaByteLruCache.standardBytes)]) {
+  for (final (budget, maxBytes) in [(64, MangaByteLruCache.lowMemoryBytes), (160, MangaByteLruCache.standardBytes)]) {
     test('$budget MiB 档按最坏瓦片预留，超限一字节也拒绝，撤销后可重用', () {
       expect(maxBytes, budget << 20);
       final cache = MangaByteLruCache<int, int>(maxBytes: maxBytes, onEvict: (_) => fail('未提交瓦片不触发淘汰'));
@@ -333,6 +436,38 @@ void main() {
     expect(lowMemory.ahead + lowMemory.behind, lessThan(fast.ahead + fast.behind));
     expect(computePrefetchWindow(pagesPerSecond: 1e12), fast);
   });
+}
+
+class _PainterReader extends Fake implements MangaReaderController {
+  _PainterReader([this.fine]);
+  final ui.Image? fine;
+
+  @override
+  MangaReaderPreferences preferences = const MangaReaderPreferences();
+
+  @override
+  ui.Image? image(int index, MangaReaderTileSpec spec) {
+    if (fine == null) fail('同档瓦片不应重复绘制');
+    return spec.sampleSize == 1 && spec.core.x == 0 ? fine : null;
+  }
+}
+
+Future<ui.Image> _raster(void Function(ui.Canvas) draw, int width, int height) async {
+  final recorder = ui.PictureRecorder();
+  draw(ui.Canvas(recorder));
+  final picture = recorder.endRecording();
+  try {
+    final image = await picture.toImage(width, height);
+    addTearDown(image.dispose);
+    return image;
+  } finally {
+    picture.dispose();
+  }
+}
+
+Future<ByteData> _paint(MangaReaderPainter painter) async {
+  final image = await _raster((c) => painter.paint(c, const ui.Size(32, 16)), 32, 16);
+  return (await image.toByteData())!;
 }
 
 // 边缘纯色，内部交替使用深色和浅色，让四个裁边方向都能观察到对比。

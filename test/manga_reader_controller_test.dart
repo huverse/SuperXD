@@ -33,6 +33,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   final writes = <MangaReaderProgressCommit>[];
   final savedPreferences = <MangaReaderPreferences>[];
   final handles = <_Page>[];
+  MangaReaderPageProbe probe = const MangaReaderPageProbe(width: 512, height: 60000);
   bool blocked = false;
   bool failPrefetch = false;
   bool corrupt = false;
@@ -85,7 +86,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
       throw const MangaRemoteException('禁止预取', code: MangaErrorCode.restricted);
     }
     if (pageError case final error?) throw error;
-    final handle = _Page(pageIndex, blocked, failPrefetch);
+    final handle = _Page(pageIndex, blocked, failPrefetch, probe);
     handles.add(handle);
     return handle;
   }
@@ -98,7 +99,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
 }
 
 class _Page implements MangaReaderPageHandle {
-  _Page(this.index, this.blocked, this.failPrefetch);
+  _Page(this.index, this.blocked, this.failPrefetch, this.probe);
 
   final int index;
   final bool blocked;
@@ -108,7 +109,7 @@ class _Page implements MangaReaderPageHandle {
   final requests = <MangaReaderTileSpec>[];
 
   @override
-  MangaReaderPageProbe get probe => const MangaReaderPageProbe(width: 512, height: 60000);
+  final MangaReaderPageProbe probe;
 
   @override
   Future<MangaReaderTilePixels> decodeTile(MangaReaderTileSpec spec, MangaRequest request) async {
@@ -147,6 +148,14 @@ class _Page implements MangaReaderPageHandle {
 
 MangaChapterAnchor _anchor(int page) =>
     MangaChapterAnchor(pageIndex: page, revision: 'r2', x: .7, y: .2, half: PageHalf.left, sequence: 40);
+
+Future<void> _waitForTexture(bool Function() ready) async {
+  for (var i = 0; i < 500; i++) {
+    if (ready()) return;
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+  fail('等待阅读纹理上传超时');
+}
 
 void main() {
   late _Workspace workspace;
@@ -325,6 +334,225 @@ void main() {
     expect(errors.single, contains('进度'));
     await reader.close();
     expect(workspace.writes, hasLength(1));
+  });
+
+  testWidgets('高清页优先整页解码，同级瓦片不重复请求，首屏未完成时并行预取两页', (tester) async {
+    setupReader();
+    workspace.probe = const MangaReaderPageProbe(width: 2674, height: 3840);
+    workspace.blocked = true;
+    await reader.load();
+    await reader.updatePreferences(reader.preferences.copyWith(lowMemory: false));
+    final tiles = planReaderTiles(width: 2674, height: 3840, physicalScale: .5);
+    const base = MangaReaderTileSpec(source: (x: 0, y: 0, width: 2674, height: 3840), sampleSize: 2);
+    reader.requestTiles({3: tiles, 4: tiles});
+    await tester.pump();
+    final decoding = workspace.handles.where((page) => page.requests.isNotEmpty);
+    expect(decoding.map((page) => page.index), containsAll([3, 4]));
+    expect(decoding, hasLength(4));
+    for (final page in decoding) {
+      expect(page.requests, [base]);
+    }
+    final auto = workspace.requested.where((item) => item.$2 == MangaPurpose.prefetch).map((item) => item.$1);
+    expect(decoding.where((page) => auto.contains(page.index)), hasLength(2));
+    await reader.close();
+    expect(decoding.every((page) => page.canceled && page.closed), isTrue);
+  });
+
+  test('初次探图即解整页，放大补细块时保留底图，退出一并释放', () async {
+    setupReader();
+    workspace.probe = const MangaReaderPageProbe(width: 1500, height: 2000);
+    workspace.blockAuto = true;
+    await reader.load();
+    reader.requestTiles({3: []});
+    await _waitForTexture(() => reader.baseImage(3) != null);
+    final base = reader.baseImage(3)!;
+    expect((base.width, base.height), (750, 1000));
+    expect(reader.baseSpec(3)?.sampleSize, 2);
+    final fine = planReaderTiles(width: 1500, height: 2000).first;
+    reader.requestTiles({3: [fine]});
+    expect(reader.baseImage(3), same(base));
+    await _waitForTexture(() => reader.image(3, fine) != null);
+    final detail = reader.image(3, fine)!;
+    expect(reader.baseImage(3), same(base));
+    expect(workspace.handles.single.requests, [reader.baseSpec(3), fine]);
+    await reader.close();
+    expect(base.debugDisposed && detail.debugDisposed, isTrue);
+    expect(workspace.handles.single.closed, isTrue);
+  });
+
+  testWidgets('放大开页先解底图，移出窗口取消普通页在途请求仍保留句柄', (tester) async {
+    setupReader();
+    workspace.probe = const MangaReaderPageProbe(width: 1500, height: 2000);
+    workspace.blockAuto = true;
+    workspace.blocked = true;
+    await reader.load();
+    final fine = planReaderTiles(width: 1500, height: 2000).first;
+    reader.requestTiles({3: [fine]});
+    await tester.pump();
+    final page = workspace.handles.single;
+    expect(page.requests, [reader.baseSpec(3), fine]);
+    reader.requestTiles({9: [fine]});
+    await tester.pump();
+    expect(page.canceled, isTrue);
+    expect(page.closed, isFalse);
+    reader.setForeground(false);
+    await tester.pump();
+    expect(workspace.handles.every((page) => page.canceled && page.closed), isTrue);
+    await reader.close();
+  });
+
+  test('按滚动方向预热前后整页，拖动预览不改当前页，后台回收纹理与租约', () async {
+    setupReader();
+    workspace.probe = const MangaReaderPageProbe(width: 128, height: 160);
+    await reader.load();
+    await reader.updatePreferences(reader.preferences.copyWith(lowMemory: false));
+    final tiles = planReaderTiles(width: 128, height: 160);
+    reader.requestTiles({5: tiles}, velocity: -100);
+    await _waitForTexture(() => [1, 2, 3, 4, 5, 6, 7].every((i) => reader.baseImage(i) != null));
+    expect(workspace.handles.map((page) => page.index), unorderedEquals([1, 2, 3, 4, 5, 6, 7]));
+    final retained = reader.baseImage(1)!;
+    reader.requestTiles({5: tiles});
+    await _waitForTexture(() => reader.baseImage(8) != null && reader.baseImage(9) != null);
+    final current = reader.pageIndex;
+    reader.prefetchPage(11);
+    reader.prefetchPage(11);
+    await _waitForTexture(() => reader.baseImage(11) != null);
+    final preview = reader.baseImage(11)!;
+    expect(reader.pageIndex, current);
+    expect(workspace.requested.where((item) => item.$1 == 11).single.$2, MangaPurpose.prefetch);
+    expect(workspace.handles.every((page) => page.requests.length == 1), isTrue);
+    reader.setForeground(false);
+    expect(retained.debugDisposed && preview.debugDisposed, isTrue);
+    expect(reader.baseImage(5), isNull);
+    await reader.close();
+    expect(workspace.handles.every((page) => page.closed), isTrue);
+  });
+
+  test('低内存向前预取两页向后预取一页，复用近期句柄，远页租约受上限约束', () async {
+    setupReader();
+    workspace.probe = const MangaReaderPageProbe(width: 128, height: 160);
+    await reader.load();
+    final tiles = planReaderTiles(width: 128, height: 160);
+    reader.requestTiles({3: tiles});
+    await _waitForTexture(() => [2, 3, 4, 5].every((i) => reader.baseImage(i) != null));
+    expect(workspace.handles.map((page) => page.index), unorderedEquals([2, 3, 4, 5]));
+    final first = workspace.handles.singleWhere((page) => page.index == 3);
+    final image = reader.baseImage(3)!;
+    reader.requestTiles({5: tiles});
+    await _waitForTexture(() => reader.baseImage(6) != null && reader.baseImage(7) != null);
+    expect(first.closed, isFalse);
+    reader.requestTiles({3: tiles});
+    expect(reader.baseImage(3), same(image));
+    expect(workspace.handles.where((page) => page.index == 3).single, same(first));
+    reader.requestTiles({9: tiles});
+    await _waitForTexture(() => [8, 9, 10, 11].every((i) => reader.baseImage(i) != null));
+    final held = workspace.handles.where((page) => !page.closed);
+    expect(held.length, lessThanOrEqualTo(6));
+    expect(held.map((page) => page.index), containsAll([8, 9, 10, 11]));
+    await reader.close();
+    expect(held, isEmpty);
+    expect(image.debugDisposed, isTrue);
+  });
+
+  test('缩出后可见页多于低内存句柄上限，底图仍全部上屏并可预览远页', () async {
+    setupReader();
+    workspace.probe = const MangaReaderPageProbe(width: 128, height: 80);
+    await reader.load();
+    final tiles = planReaderTiles(width: 128, height: 80);
+    final visible = {for (var i = 1; i <= 7; i++) i: tiles};
+    reader.requestTiles(visible);
+    await _waitForTexture(() => visible.keys.every((i) => reader.baseImage(i) != null));
+    reader.prefetchPage(11);
+    await _waitForTexture(() => reader.baseImage(11) != null);
+    final held = workspace.handles.where((page) => !page.closed);
+    expect(held.length, lessThanOrEqualTo(6));
+    reader.requestTiles(visible);
+    expect(visible.keys.every((i) => reader.baseImage(i) != null), isTrue);
+    expect(workspace.handles.where((page) => visible.containsKey(page.index)), hasLength(7));
+    await reader.close();
+    expect(held, isEmpty);
+  });
+
+  test('低内存整页纹理滚过字节上限仍能预取至章末，回收旧图且不重复解码', () async {
+    setupReader();
+    workspace.probe = const MangaReaderPageProbe(width: 1228, height: 1280);
+    await reader.load();
+    final tiles = planReaderTiles(width: 1228, height: 1280);
+    reader.requestTiles({0: tiles});
+    await _waitForTexture(() => [0, 1, 2].every((i) => reader.baseImage(i) != null));
+    final first = reader.baseImage(0)!;
+    // 每页接近 6 MiB，12 页超过低内存档。每次把上一轮的末页留在新窗口内。
+    for (final page in [3, 6, 9]) {
+      reader.requestTiles({page: tiles});
+      final window = [page - 1, page, page + 1, page + 2];
+      await _waitForTexture(() => window.every((i) => reader.baseImage(i) != null));
+    }
+    expect(first.debugDisposed, isTrue);
+    expect(workspace.requested.where((item) => item.$1 == 11).single.$2, MangaPurpose.prefetch);
+    expect(workspace.handles.expand((page) => page.requests), hasLength(12));
+    final images = [for (var i = 0; i < 12; i++) ?reader.baseImage(i)];
+    expect(images.length * reader.baseSpec(9)!.byteLength, lessThanOrEqualTo(64 << 20));
+    await reader.close();
+    expect(images.every((image) => image.debugDisposed), isTrue);
+    expect(workspace.handles.every((page) => page.closed), isTrue);
+  });
+
+  test('巨图缩放只回退到同页相交的较粗瓦片，按从粗到细叠画', () async {
+    setupReader();
+    workspace.blockAuto = true;
+    await reader.load();
+    List<MangaReaderTileSpec> tiles(double scale) =>
+        planReaderTiles(width: 512, height: 60000, physicalScale: scale);
+    final coarse = tiles(.25);
+    final medium = tiles(.5).first;
+    final fine = tiles(1).first;
+    reader.requestTiles({3: [coarse.first, coarse.last]});
+    await _waitForTexture(() => reader.image(3, coarse.first) != null && reader.image(3, coarse.last) != null);
+    reader.requestTiles({3: [medium, tiles(.5).last]});
+    await _waitForTexture(() => reader.image(3, medium) != null);
+    expect(reader.baseSpec(3), isNull);
+    expect(reader.fallbackTiles(3, fine).map((tile) => tile.spec), [coarse.first, medium]);
+    expect(reader.fallbackTiles(3, medium).single.image, same(reader.image(3, coarse.first)));
+    expect(reader.fallbackTiles(4, fine), isEmpty);
+    expect(reader.paintFallback(3, fine).single.spec, medium);
+    expect(reader.paintFallback(3, tiles(1)[2]).single.spec, coarse.first,
+        reason: '仅保护边重叠的中档块不能遮住覆盖核心的粗块');
+    await reader.close();
+  });
+
+  test('巨图从原尺寸直接缩小，复用相交的高清块且不触发额外解码', () async {
+    setupReader();
+    workspace.blockAuto = true;
+    await reader.load();
+    final fine = planReaderTiles(width: 512, height: 60000);
+    final coarse = planReaderTiles(width: 512, height: 60000, physicalScale: .5).first;
+    reader.requestTiles({3: fine.take(3).toList()});
+    await _waitForTexture(() => fine.take(3).every((spec) => reader.image(3, spec) != null));
+    final page = workspace.handles.single;
+    final requests = page.requests.length;
+    expect(reader.fallbackTiles(3, coarse), isEmpty);
+    expect(reader.paintFallback(3, coarse).map((tile) => tile.spec), unorderedEquals(fine.take(2)));
+    expect(reader.paintFallback(4, coarse), isEmpty);
+    expect(page.requests, hasLength(requests));
+    await reader.close();
+  });
+
+  testWidgets('巨图离开近邻即取消并归还，普通页预取窗口不能把它留住', (tester) async {
+    setupReader();
+    workspace.blocked = true;
+    await reader.load();
+    await reader.updatePreferences(reader.preferences.copyWith(lowMemory: false));
+    final first = planReaderTiles(width: 512, height: 60000).first;
+    reader.requestTiles({3: [first]});
+    await tester.pump();
+    final giant = workspace.handles.singleWhere((page) => page.index == 3);
+    expect(giant.requests, [first]);
+    reader.requestTiles({5: [first]}, velocity: -100);
+    await tester.pump();
+    expect(giant.canceled && giant.closed, isTrue);
+    expect(workspace.handles.where((page) => page.index == 3), hasLength(1));
+    await reader.close();
+    expect(workspace.handles.every((page) => page.closed), isTrue);
   });
 
   testWidgets('新视口取消旧块，关页等候全部句柄回收，不将取消误报为加载失败', (tester) async {

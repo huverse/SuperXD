@@ -22,7 +22,7 @@
 - manga_remote_models.dart 定义自托管配置与无凭据摘要、目录和页引用、配置与 OPDS 链接存储端口、章节下载状态、离线记录与配额。parseMangaRemoteOrigin 限定 HTTPS 和本机回环例外。
 - manga_reader_models.dart 定义阅读偏好、单漫设置、章节会话、原图锚点、进度提交和瓦片契约。新增偏好为默认值时省略，保持旧侧车摘要。会话的 onClose 在页面句柄归还后释放阅读租约。写 viewer_flags 只替换模式或方向对应的位。
 - MangaImageDescrambleSpec 在 manga_reader_models.dart 校验几何、置换、种子和变换，块数上限见 maxBlocks。manga_plugin_models.dart 的 decodePage 同时校验图片权限和声明。
-- manga_reader_geometry.dart 管 EXIF 坐标变换、采样与瓦片规划、拆页和双页配对、裁边、翻页热区与预取窗口。MangaByteLruCache 按字节预留、修正和淘汰，绘制中的条目可锁定。缓存上限见 standardBytes 与 lowMemoryBytes。
+- manga_reader_geometry.dart 管 EXIF 坐标变换、整页底图与瓦片规划、拆页和双页配对、裁边、翻页热区与预取窗口。底图预算见 planReaderBaseTile，巨图仅取瓦片。MangaByteLruCache 按字节预留、修正和淘汰，绘制中的条目可锁定。缓存上限见 standardBytes 与 lowMemoryBytes。
 - manga_chapter_recognition.dart 从标题识别章节号，提供自然排序 compareNatural。splitMangaFileName 和 inferCommonMangaTitle 为单章与批量导入推断书名和章名。
 - manga_plugin_models.dart 定义扩展清单、签名目录与验签端口、分级、偏好、筛选、迁源和更新数据。已安装摘要含来源仓库，MangaPluginScope 计算升级新增权限。网络权限匹配 HTTPS 源、路径段、方法和用途。
 - manga_text_normalize.dart 统一书架与搜索词的简繁、全角、假名折叠和首字母索引。迁源按标题相等、包含或相邻双字 Dice 评分。
@@ -147,7 +147,7 @@
 # 测试
 
 - manga_domain_test.dart 守护漫画源编号、阅读锚点、章节访问状态、追踪标识与自动维护调度。备份互操作见 local 的 manga_tachibk_codec_test.dart。
-- manga_reader_geometry_test.dart 覆盖阅读方向与坐标换算、超长图瓦片边界、奇数宽拆页、双页纠偏、裁边、热区、字节预算与预取。
+- manga_reader_geometry_test.dart 覆盖阅读方向与坐标换算、整页底图和跨采样绘制、超长图瓦片边界、奇数宽拆页、双页纠偏、裁边、热区、字节预算与预取。
 - manga_text_normalize_test.dart 覆盖多语索引、字段查询和迁源相似度，数据库回填见 local 的 manga_database_test.dart。
 - manga_query_test.dart 覆盖章节号识别、自然排序、搜索条件组合与非法输入。
 - manga_chapter_recognition_test.dart 覆盖归档后缀、汉化组、书名括号、卷章拆分、纯章号和多文件共同书名。
