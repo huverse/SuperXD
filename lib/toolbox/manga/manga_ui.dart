@@ -584,6 +584,83 @@ Future<T> readMangaData<T>(Future<T> Function() read) async {
   }
 }
 
+List<MangaPluginPreferenceDef> mangaFilterFields(List<MangaPluginFilterDef> filters) => [
+  for (final field in filters)
+    MangaPluginPreferenceDef(
+      id: field.id,
+      label: field.label,
+      options: field.options,
+      optionLabels: field.optionLabels,
+      hint: field.hint,
+      type: switch (field.type) {
+        MangaPluginFilterType.text => MangaPluginPreferenceType.text,
+        MangaPluginFilterType.toggle => MangaPluginPreferenceType.toggle,
+        _ => MangaPluginPreferenceType.choice,
+      },
+    ),
+];
+
+/// 可选项只翻译显示名，表单始终持有图源声明的值。
+Widget mangaSourceInput(
+  BuildContext context,
+  MangaPluginPreferenceDef field,
+  Map<String, String> values,
+  StateSetter update, {
+  required bool filters,
+}) {
+  final value = values[field.id] ?? '';
+  void change(String next) {
+    if (filters && next.isEmpty) {
+      values.remove(field.id);
+    } else {
+      values[field.id] = next;
+    }
+  }
+  void select(String next) => update(() => change(next));
+  final label = field.sensitive ? '${field.label}（敏感）' : field.label;
+  final input = switch (field.type) {
+    MangaPluginPreferenceType.toggle => CampusSwitchTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(label),
+      value: value == 'true',
+      onChanged: (v) => select(v.toString()),
+    ),
+    MangaPluginPreferenceType.choice => CampusMenuField(
+      value: value,
+      label: label,
+      items: [
+        if (filters) const CampusMenuItem(value: '', label: '不限'),
+        for (final choice in field.options) CampusMenuItem(value: choice, label: field.labelOf(choice)),
+      ],
+      onChanged: select,
+    ),
+    MangaPluginPreferenceType.text => TextFormField(
+      initialValue: value,
+      obscureText: field.sensitive,
+      enableSuggestions: false,
+      autocorrect: false,
+      decoration: InputDecoration(labelText: label),
+      onChanged: change,
+    ),
+  };
+  return Padding(
+    padding: EdgeInsets.only(top: campusFieldGap(context)),
+    child: field.hint.isEmpty
+        ? input
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: CampusGap.tight,
+            children: [
+              input,
+              Text(
+                field.hint,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant),
+              ),
+            ],
+          ),
+  );
+}
+
 /// 声明式偏好和筛选项共用表单。关闭动画完成前调用方继续阻止系统采集恢复快照。
 Future<Map<String, String>?> showMangaSourceForm(
   BuildContext context,
@@ -592,7 +669,15 @@ Future<Map<String, String>?> showMangaSourceForm(
   Map<String, String> initial, {
   bool filters = false,
 }) async {
-  final values = {for (final field in fields) field.id: initial[field.id] ?? field.defaultValue};
+  final values = <String, String>{};
+  for (final field in fields) {
+    final value = initial[field.id];
+    if (!filters) {
+      values[field.id] = value ?? field.defaultValue;
+    } else if (value != null && value.isNotEmpty && field.accepts(value)) {
+      values[field.id] = value;
+    }
+  }
   ModalRoute<Object?>? route;
   final result = await showCampusSheet<Map<String, String>>(
     context: context,
@@ -600,37 +685,6 @@ Future<Map<String, String>?> showMangaSourceForm(
       route = ModalRoute.of(sheet);
       return StatefulBuilder(
         builder: (context, update) {
-          Widget input(MangaPluginPreferenceDef field) {
-            final value = values[field.id]!;
-            final label = field.sensitive ? '${field.label}（敏感）' : field.label;
-            void change(String next) => update(() => values[field.id] = next);
-            return switch (field.type) {
-              MangaPluginPreferenceType.toggle => CampusSwitchTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(label),
-                value: value == 'true',
-                onChanged: (v) => change(v.toString()),
-              ),
-              MangaPluginPreferenceType.choice => CampusMenuField(
-                value: value,
-                label: label,
-                items: [
-                  if (filters) const CampusMenuItem(value: '', label: '不限'),
-                  for (final choice in field.options) CampusMenuItem(value: choice, label: choice),
-                ],
-                onChanged: change,
-              ),
-              MangaPluginPreferenceType.text => TextFormField(
-                initialValue: value,
-                obscureText: field.sensitive,
-                enableSuggestions: false,
-                autocorrect: false,
-                decoration: InputDecoration(labelText: label),
-                onChanged: (v) => values[field.id] = v,
-              ),
-            };
-          }
-
           return CampusPrivacyGuard(
             enabled: !filters,
             child: MangaSheet(
@@ -641,22 +695,20 @@ Future<Map<String, String>?> showMangaSourceForm(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     for (final field in fields)
-                      Padding(
-                        padding: EdgeInsets.only(top: campusFieldGap(context)),
-                        child: input(field),
-                      ),
+                      mangaSourceInput(context, field, values, update, filters: filters),
                     const SizedBox(height: CampusGap.medium),
                     if (!filters) const Text('普通偏好可供扩展读取。更改后会取消未完成的下载。'),
                     FilledButton.icon(
                       onPressed: () {
-                        if (fields.any((f) => !(filters && values[f.id]!.isEmpty) && !f.accepts(values[f.id]!))) {
+                        if (fields.any((field) {
+                          final value = values[field.id];
+                          if (value == null) return !filters;
+                          return !field.accepts(value) || filters && value.length > MangaPluginFilterDef.maxTextLength;
+                        })) {
                           showCampusToast(context, '请检查填写的内容');
                           return;
                         }
-                        Navigator.pop(context, {
-                          for (final entry in values.entries)
-                            if (!filters || entry.value.isNotEmpty) entry.key: entry.value,
-                        });
+                        Navigator.pop(context, values);
                       },
                       icon: const CampusIcon(CampusIcons.check),
                       label: Text(filters ? '应用筛选' : '保存'),

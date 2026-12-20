@@ -52,6 +52,7 @@ mixin _SearchMigration on _ExtensionService {
                 rating: source.rating,
                 pluginId: plugin.id,
                 filters: source.filters,
+                dynamicFilters: source.capabilities.contains(MangaPluginCapability.filters),
                 preferences: source.preferences,
               ),
     ];
@@ -66,7 +67,10 @@ mixin _SearchMigration on _ExtensionService {
     bool latest = false,
     Future<void>? cancel,
   }) async {
-    if (query.length > 512 || (cursor?.length ?? 0) > 2048) throw _invalid;
+    // 全局搜源也经过这里。网址只能交给声明了对应站点的扩展，不转发给自托管书库。
+    final link = _linkPrefix.hasMatch(query.trimLeft());
+    if (link && !_isJs(instanceId)) return const MangaRemoteCatalogPage(items: []);
+    if (query.length > (link ? 8192 : 512) || (cursor?.length ?? 0) > 2048) throw _invalid;
     if (instanceId == 'local') {
       final offset = cursor == null ? 0 : int.tryParse(cursor);
       if (offset == null || offset < 0) throw _invalid;

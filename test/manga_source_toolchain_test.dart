@@ -31,6 +31,7 @@ void main() {
 }
 
 const _feed = 'https://api.example.com/feed';
+const _link = 'https://api.example.com/comic/42';
 const _image = 'https://cdn.example.com/images/1.png';
 const _headers = {'Referer': _feed, 'webp': '1'};
 const _chapter = {'key': 'c', 'title': '第一话', 'number': 1, 'scanlator': '单行本'};
@@ -73,6 +74,12 @@ defineMangaSource({
   latest: () => done({items: [book]}),
   search: input => input.query === '验证' ? {type: 'NeedInteraction', handle: 'check'} :
     done({items: input.query === book.title && input.filters.status === 'open' ? [book] : []}),
+  resolveLink: input => {
+    if (input.url === '$_link') return done({mangaKey: book.key})
+    if (input.url === '$_feed') return done({items: [book], nextCursor: 'p2'})
+    if (input.url === '$_link/bad') return done({mangaKey: 'bad/key'})
+    return done(null)
+  },
   filters: () => done([{id: 'status', type: 'select', options: ['open']}]),
   details: () => done(book),
   chapters: input => done([{
@@ -102,7 +109,9 @@ Future<Directory> _sample(Directory parent, {String version = '1.0.0', List<Stri
     'sources': [
       for (final (index, language) in languages.indexed) {
         'stableId': index == 0 ? 'main' : 'main$index', 'name': '合成图源', 'language': language, 'rating': 'everyone',
-        'capabilities': ['popular', 'latest', 'search', 'filters', 'details', 'chapters', 'pages', 'resolveImage'],
+        'capabilities': [
+          'popular', 'latest', 'search', 'filters', 'details', 'chapters', 'pages', 'resolveImage', 'resolveLink',
+        ],
         'filters': [
           {'id': 'status', 'type': 'select', 'label': '状态', 'options': ['open']},
         ],
@@ -140,6 +149,12 @@ Future<Directory> _sample(Directory parent, {String version = '1.0.0', List<Stri
         'method': 'search', 'input': {'query': '星空', 'filters': {'status': 'open'}}, 'expect': listing,
       },
       {'method': 'search', 'input': {'query': '验证'}, 'failure': 'NeedInteraction'},
+      {'method': 'resolveLink', 'input': {'url': _link}, 'expect': {'mangaKey': 'book'}},
+      {'method': 'resolveLink', 'input': {'url': _feed}, 'expect': {...listing, 'nextCursor': 'p2'}},
+      {'method': 'resolveLink', 'input': {'url': '$_link/other'}, 'expect': null},
+      {'method': 'resolveLink', 'input': {'url': '$_link/bad'}, 'failure': 'corrupt'},
+      {'method': 'resolveLink', 'input': {'url': 'http://api.example.com/comic/42'}, 'failure': 'restricted'},
+      {'method': 'resolveLink', 'input': {'url': _image}, 'failure': 'restricted'},
       {
         'method': 'filters',
         'expect': [
@@ -160,6 +175,84 @@ Future<Directory> _sample(Directory parent, {String version = '1.0.0', List<Stri
 }
 
 void _sampleTests() {
+  test('图源筛选与偏好的选项文案经过打包与清单往返，仍按原始选项校验', () async {
+    final root = await Directory.systemTemp.createTemp('manga-labels-');
+    addTearDown(() => root.delete(recursive: true));
+    final dir = await _sample(root);
+    final file = File('${dir.path}/manifest.json');
+    final manifest = jsonDecode(await file.readAsString()) as Map<String, Object?>;
+    final source = (manifest['sources'] as List<Object?>).single as Map<String, Object?>;
+    const options = {
+      'id': 'status', 'label': '状态', 'options': ['open', 'closed'],
+      'optionLabels': {'open': '连载中'}, 'hint': '选择连载状态',
+    };
+    final output = File('${root.path}/demo.sxdmanga');
+    Future<MangaPluginPackage> pack({Map<String, Object?> filter = const {}, Map<String, Object?> pref = const {}}) async {
+      source['filters'] = [{...options, 'type': 'select', ...filter}];
+      source['preferences'] = [{...options, 'type': 'choice', ...pref}];
+      await file.writeAsString(jsonEncode(manifest));
+      return packMangaPlugin(dir, output);
+    }
+
+    final package = await pack();
+    final saved = parseMangaPluginPackage(await output.readAsBytes());
+    for (final data in [package.manifest, saved.manifest, MangaPluginManifest.decode(jsonEncode(saved.manifest))]) {
+      final filter = data.sources.single.filters.single;
+      final pref = data.sources.single.preferences.single;
+      expect([filter.hint, pref.hint], ['选择连载状态', '选择连载状态']);
+      expect([filter.labelOf('open'), pref.labelOf('open')], ['连载中', '连载中']);
+      expect([filter.labelOf('closed'), pref.labelOf('closed')], ['closed', 'closed']);
+      expect(filter.accepts('连载中') || pref.accepts('连载中'), isFalse);
+      expect(filter.accepts('open') && pref.accepts('open'), isTrue);
+    }
+    for (final invalid in <Map<String, Object?>>[
+      {'optionLabels': {'unknown': '无效'}},
+      {'optionLabels': {'open': ''}},
+      {'optionLabels': {'open': 'a' * 65}},
+      {'optionLabels': {'open': '连\n载'}},
+      {'optionLabels': {'open': '<b>连载</b>'}},
+      {'optionLabels': {'open': 1}},
+      {'optionLabels': null},
+      {'hint': 'a' * 161},
+      {'hint': '提示\u0000'},
+      {'hint': '提示\u0080'},
+      {'hint': null},
+    ]) {
+      await expectLater(pack(filter: invalid), throwsFormatException);
+      await expectLater(pack(pref: invalid), throwsFormatException);
+    }
+    expect(await output.readAsBytes(), package.bytes);
+  });
+
+  test('changelog.md 仅生成包旁说明，保留手写摘要，拒绝链接、冲突与超长内容', () async {
+    final root = await Directory.systemTemp.createTemp('manga-changelog-');
+    addTearDown(() => root.delete(recursive: true));
+    final dir = await _sample(root);
+    final output = File('${root.path}/demo.v1.sxdmanga');
+    final original = await packMangaPlugin(dir, output);
+    final source = await File('${dir.path}/changelog.md').writeAsString('新增筛选\n修复排序\n');
+    final metadata = File('${root.path}/demo.v1.meta.json');
+    final link = await Link(metadata.path).create(source.path);
+    await expectLater(packMangaPlugin(dir, output), throwsFormatException);
+    await link.delete();
+    await metadata.writeAsString(jsonEncode({'changelog': '手写内容'}));
+    await expectLater(packMangaPlugin(dir, output), throwsFormatException);
+    await metadata.writeAsString(jsonEncode({'summary': '书目'}));
+    final package = await packMangaPlugin(dir, output);
+    expect(package.bytes, original.bytes);
+    expect(jsonDecode(await metadata.readAsString()), {
+      'summary': '书目', 'changelog': '新增筛选\n修复排序\n', 'sha256': original.sha256,
+    });
+    final previous = await metadata.readAsBytes();
+    await source.writeAsString('a' * 1201);
+    await expectLater(packMangaPlugin(dir, output), throwsFormatException);
+    expect(await metadata.readAsBytes(), previous);
+    expect(await output.readAsBytes(), original.bytes);
+    await source.delete();
+    await packMangaPlugin(dir, output);
+    expect(jsonDecode(await metadata.readAsString()), {'summary': '书目', 'sha256': original.sha256});
+  });
+
   test('真实脚本逐步回放和校验页面，重复打包结果相同，样本不进包', () async {
     final root = await Directory.systemTemp.createTemp('manga-source-');
     addTearDown(() => root.delete(recursive: true));
@@ -241,6 +334,9 @@ void _sampleTests() {
     expect(pages['descramble'], 1);
     expect(pages['elapsedMs'], greaterThanOrEqualTo(0));
     final command = ['--dir', dir.path, '--op'];
+    final resolve = [...command, 'resolveLink'];
+    expect((await runMangaCommand([...resolve, '--url', _link]))['result'], {'mangaKey': 'book'});
+    await expectLater(runMangaCommand(resolve), throwsFormatException);
     final search = await runMangaCommand([...command, 'search', '--filter', 'status=open', '--query', '星空']);
     expect(search['result'], {'items': [_item]});
     final png = await File('test/fixtures/manga_native/page.png').readAsBytes();
@@ -465,6 +561,58 @@ void _thirdPartyTests() {
     addTearDown(() => workspace.close());
   }
 
+  test('目录说明按字段合并并受签名保护，空值不改变原载荷，下架保留原说明', () async {
+    signer = await generate();
+    final id = plugin.manifest.id;
+    final sidecar = File('${packages.path}/example.meta.json');
+    final file = File('${output.path}/catalog.json');
+    Future<Uint8List> build({Map<String, Object?>? metadata, Uint8List? withdraw}) async {
+      await buildMangaCatalog(
+        config: {
+          'version': withdraw == null ? 1 : 2,
+          'publishedAt': '2026-12-20T00:00:00Z',
+          'baseUrl': base,
+          if (metadata != null) 'pluginMetadata': {id: metadata},
+          if (withdraw != null) 'withdrawn': [{'id': id, 'version': plugin.manifest.version.toString()}],
+        },
+        packages: packages,
+        output: output,
+        signers: [signer],
+        thirdParty: true,
+        previous: withdraw,
+      );
+      return file.readAsBytes();
+    }
+
+    final original = await build();
+    final legacy = (await checkMangaCatalog(original, keys: [signer.trusted])).plugins.single;
+    expect([legacy.summary, legacy.changelog], ['', '']);
+    const notes = '新增筛选\n优化排序';
+    await sidecar.writeAsString(jsonEncode({'summary': '默认简介', 'changelog': notes}));
+    expect(await build(metadata: {'summary': '', 'changelog': ''}), original);
+    final updated = await build(metadata: {'summary': '合成简介'});
+    final verified = (await checkMangaCatalog(updated, keys: [signer.trusted])).plugins.single;
+    expect([verified.summary, verified.changelog], ['合成简介', notes]);
+    final changed = jsonDecode(utf8.decode(updated)) as Map<String, Object?>;
+    changed['signatures'] = (jsonDecode(utf8.decode(original)) as Map<String, Object?>)['signatures'];
+    await expectLater(checkMangaCatalog(utf8.encode(jsonEncode(changed)), keys: [signer.trusted]), rejected);
+    final withdrawn = (await inspectMangaCatalog(await build(withdraw: updated))).catalog.plugins.single;
+    expect(withdrawn.withdrawn, isTrue);
+    expect([withdrawn.summary, withdrawn.changelog], ['合成简介', notes]);
+    for (final invalid in <Map<String, Object?>>[
+      {'summary': 'a' * 161}, {'summary': '多\n行'}, {'summary': 3}, {'summary': null},
+      {'changelog': 'a' * 1201}, {'changelog': '错误\u0000'}, {'changelog': '<b>更新</b>'},
+    ]) {
+      await expectLater(build(metadata: invalid), throwsFormatException);
+    }
+    for (final invalid in <Object>[
+      [], {'summary': 'a' * 161}, {'changelog': 'a' * 1201}, {'sha256': '0' * 64},
+    ]) {
+      await sidecar.writeAsString(jsonEncode(invalid));
+      await expectLater(build(), throwsFormatException);
+    }
+  });
+
   test('命令行第三方模式需要有效 keyId，PEM 导出公钥的指纹与客户端一致', () async {
     final seed = newSeed();
     const prefix = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
@@ -473,6 +621,7 @@ void _thirdPartyTests() {
     );
     final config = await File('${root.path}/config.json').writeAsString(jsonEncode({
       'version': 1, 'publishedAt': '2026-01-01T00:00:00Z', 'baseUrl': base, 'name': name, 'website': website,
+      'pluginMetadata': {plugin.manifest.id: {'summary': '合成图源', 'changelog': '第一行\n第二行'}},
     }));
     final args = [
       '--first', '--input', config.path, '--packages', packages.path, '--output', output.path, '--signing-key', key.path,
@@ -482,6 +631,8 @@ void _thirdPartyTests() {
     await expectLater(runMangaCatalogCommand([...args, '--third-party', '--key-id', 'Bad ID']), throwsFormatException);
     final status = await runMangaCatalogCommand([...args, '--third-party', '--key-id', keyId]);
     final checked = await inspectMangaCatalog(await readMangaEnvelope(File('${output.path}/catalog.json')));
+    expect(checked.catalog.plugins.single.summary, '合成图源');
+    expect(checked.catalog.plugins.single.changelog, '第一行\n第二行');
     expect(checked.signer.publicKey, await publicKeyOfSeed(seed));
     expect(
       status,

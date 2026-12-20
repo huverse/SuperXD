@@ -208,6 +208,7 @@ final class MangaSourceDescriptor {
     this.pinned = false,
     this.pluginId,
     this.filters = const [],
+    this.dynamicFilters = false,
     this.preferences = const [],
   });
 
@@ -221,6 +222,7 @@ final class MangaSourceDescriptor {
   final bool pinned;
   final String? pluginId;
   final List<MangaPluginFilterDef> filters;
+  final bool dynamicFilters;
   final List<MangaPluginPreferenceDef> preferences;
 }
 
@@ -427,6 +429,8 @@ enum MangaPluginCapability {
 }
 
 final class MangaPluginPreferenceDef {
+  static const maxTextLength = 2048;
+
   const MangaPluginPreferenceDef({
     required this.id,
     required this.label,
@@ -434,6 +438,8 @@ final class MangaPluginPreferenceDef {
     this.sensitive = false,
     this.defaultValue = '',
     this.options = const [],
+    this.optionLabels = const {},
+    this.hint = '',
   });
   final String id;
   final String label;
@@ -441,30 +447,87 @@ final class MangaPluginPreferenceDef {
   final bool sensitive;
   final String defaultValue;
   final List<String> options;
+  final Map<String, String> optionLabels;
+  final String hint;
+
+  String labelOf(String option) => optionLabels[option] ?? option;
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'label': label,
+    'type': type.name,
+    if (sensitive) 'sensitive': true,
+    'defaultValue': defaultValue,
+    if (options.isNotEmpty) 'options': options,
+    if (optionLabels.isNotEmpty) 'optionLabels': optionLabels,
+    if (hint.isNotEmpty) 'hint': hint,
+  };
 
   bool accepts(String value) => switch (type) {
     MangaPluginPreferenceType.toggle => value == 'true' || value == 'false',
     MangaPluginPreferenceType.choice => options.contains(value),
-    MangaPluginPreferenceType.text => value.length <= 2048 && !_unsafe.hasMatch(value),
+    MangaPluginPreferenceType.text => value.length <= maxTextLength && !_unsafe.hasMatch(value),
   };
 }
 
 final class MangaPluginFilterDef {
+  static const maxTextLength = 512;
+
   const MangaPluginFilterDef({
     required this.id,
     required this.label,
     required this.type,
     this.options = const [],
+    this.optionLabels = const {},
+    this.hint = '',
   });
   final String id;
   final String label;
   final MangaPluginFilterType type;
   final List<String> options;
+  final Map<String, String> optionLabels;
+  final String hint;
+
+  String labelOf(String option) => optionLabels[option] ?? option;
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'label': label,
+    'type': type.name,
+    if (options.isNotEmpty) 'options': options,
+    if (optionLabels.isNotEmpty) 'optionLabels': optionLabels,
+    if (hint.isNotEmpty) 'hint': hint,
+  };
+
+  /// 仅动态筛选传入清单定义，允许省略 label。显式提供的字段须完整通过校验。
+  static List<MangaPluginFilterDef> parseList(Object? raw, {List<MangaPluginFilterDef>? fallback}) {
+    final filters = <MangaPluginFilterDef>[];
+    final ids = <String>{};
+    for (final value in _list(raw, 16)) {
+      final item = _object(value);
+      final id = _unique(item['id'], ids, _field);
+      final type = _enum(MangaPluginFilterType.values, item['type']);
+      final options = _options(item, type == MangaPluginFilterType.select || type == MangaPluginFilterType.sort);
+      filters.add(
+        MangaPluginFilterDef(
+          id: id,
+          label: fallback != null && !item.containsKey('label')
+              ? fallback.where((field) => field.id == id).firstOrNull?.label ?? id
+              : _text(item['label'], 64),
+          type: type,
+          options: options,
+          optionLabels: _optionLabels(item, options),
+          hint: _optionalText(item, 'hint', 160),
+        ),
+      );
+    }
+    return List.unmodifiable(filters);
+  }
 
   bool accepts(String value) => switch (type) {
     MangaPluginFilterType.toggle => value == 'true' || value == 'false',
     MangaPluginFilterType.select || MangaPluginFilterType.sort => options.contains(value),
-    MangaPluginFilterType.text => value.length <= 512 && !_unsafe.hasMatch(value),
+    MangaPluginFilterType.text => value.length <= maxTextLength && !_unsafe.hasMatch(value),
   };
 }
 
@@ -496,6 +559,17 @@ final class MangaPluginSourceDef {
     1,
   );
   String get instanceId => 'js_${sourceId.decimal}';
+
+  Map<String, Object?> toJson() => {
+    'stableId': stableId,
+    'name': name,
+    'language': language,
+    'rating': rating.name,
+    'capabilities': [for (final cap in capabilities) cap.name],
+    if (filters.isNotEmpty) 'filters': [for (final field in filters) field.toJson()],
+    if (preferences.isNotEmpty) 'preferences': [for (final field in preferences) field.toJson()],
+    if (updateStrategy != UpdateStrategy.alwaysUpdate) 'updateStrategy': updateStrategy.name,
+  };
 }
 
 const mangaPluginLicenses = eduPluginLicenses;
@@ -572,10 +646,19 @@ final class MangaPluginNetworkRule {
   final bool includeSubdomains;
   final Set<String> allowedHeaders;
 
+  Map<String, Object?> toJson() => {
+    'origin': origin.origin,
+    'pathPrefix': pathPrefix,
+    'methods': methods.toList(),
+    'purpose': purpose,
+    if (includeSubdomains) 'includeSubdomains': true,
+    if (allowedHeaders.isNotEmpty) 'allowedHeaders': allowedHeaders.toList(),
+  };
+
   bool _matches(String path) =>
       path == pathPrefix || path.startsWith(pathPrefix.endsWith('/') ? pathPrefix : '$pathPrefix/');
 
-  bool _allowsOrigin(Uri uri) =>
+  bool allowsOrigin(Uri uri) =>
       uri.isScheme('https') &&
       uri.hasAuthority &&
       uri.host.isNotEmpty &&
@@ -587,7 +670,7 @@ final class MangaPluginNetworkRule {
           : uri.origin == origin.origin);
 
   bool allows(Uri uri, String method, String purpose) =>
-      _allowsOrigin(uri) &&
+      allowsOrigin(uri) &&
       methods.contains(method) &&
       purpose == this.purpose &&
       !_unsafePath.hasMatch(uri.path) &&
@@ -623,6 +706,18 @@ final class MangaPluginManifest {
   final List<MangaPluginSourceDef> sources;
   late final MangaPluginScope scope = MangaPluginScope._(this);
 
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'name': name,
+    'version': version.toString(),
+    'apiVersion': apiVersion,
+    'minAppBuild': minAppBuild,
+    'license': license,
+    'network': [for (final rule in network) rule.toJson()],
+    'pacing': {'requests': pacing.requests, 'windowMs': pacing.window.inMilliseconds},
+    'sources': [for (final source in sources) source.toJson()],
+  };
+
   static const maxRequestHeaders = 20;
   static const _headers = {'accept', 'accept-language', 'content-type', 'user-agent', 'x-requested-with'};
   static final _unsafeRef = RegExp(r'[\s\\]');
@@ -652,7 +747,7 @@ final class MangaPluginManifest {
       if (key == 'referer' || key == 'origin') {
         if (!allowReferer || !validMangaHttpAuthority(value) || _unsafeRef.hasMatch(value)) throw invalid;
         final uri = Uri.tryParse(value);
-        if (uri == null || !network.any((rule) => rule._allowsOrigin(uri))) throw invalid;
+        if (uri == null || !network.any((rule) => rule.allowsOrigin(uri))) throw invalid;
       } else if (!_headers.contains(key) && (!extraHeaders.contains(key) || _forbiddenHeader(key))) {
         throw invalid;
       }
@@ -802,6 +897,8 @@ final class MangaCatalogPlugin {
     this.minAppBuild = 0,
     this.apiVersion = 1,
     this.languages = const [],
+    this.summary = '',
+    this.changelog = '',
   });
   final String id;
   final String name;
@@ -813,6 +910,18 @@ final class MangaCatalogPlugin {
   final int minAppBuild;
   final int apiVersion;
   final List<String> languages;
+  final String summary;
+  final String changelog;
+
+  /// 打包、签发和客户端读取共用同一校验。空字段不参与签发。
+  static Map<String, String> parseMetadata(Map<String, Object?> row) {
+    final summary = _optionalText(row, 'summary', 160);
+    final changelog = _optionalText(row, 'changelog', 1200, multiline: true);
+    return {
+      if (summary.isNotEmpty) 'summary': summary,
+      if (changelog.isNotEmpty) 'changelog': changelog,
+    };
+  }
 }
 
 final class MangaExtensionCatalog {
@@ -850,6 +959,7 @@ final class MangaExtensionCatalog {
           !RegExp(r'^[a-f0-9]{64}$').hasMatch(hash)) {
         _invalid();
       }
+      final metadata = MangaCatalogPlugin.parseMetadata(row);
       final item = MangaCatalogPlugin(
         id: id,
         name: _text(row['name'] ?? id, 80),
@@ -861,6 +971,8 @@ final class MangaExtensionCatalog {
         minAppBuild: _integer(row['minAppBuild'] ?? 0),
         apiVersion: _integer(row['apiVersion'] ?? 1, min: 1),
         languages: row.containsKey('languages') ? _catalogLanguages(row['languages']) : const [],
+        summary: metadata['summary'] ?? '',
+        changelog: metadata['changelog'] ?? '',
       );
       if (!item.withdrawn) {
         if (current.containsKey(id)) _invalid();
@@ -881,6 +993,7 @@ final class MangaExtensionCatalog {
 }
 
 final _unsafe = RegExp(r'[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]');
+final _unsafeDisplay = RegExp(r'[\x80-\x9f\u2028\u2029]|</?[a-zA-Z][^<>]*>|<!--');
 final _unsafePath = RegExp(
   r'%(?:0[\da-f]|1[\da-f]|25|2e|2f|3b|5c|7f)|(?:^|/)\.{1,2}(?:[;/]|$)|\\',
   caseSensitive: false,
@@ -932,6 +1045,18 @@ String _text(Object? input, int max) =>
         input.trim() == input
     ? input
     : _invalid();
+
+String _displayText(Object? value, int max, {bool multiline = false}) {
+  if (value is! String || value.length > max || _unsafeDisplay.hasMatch(value)) _invalid();
+  if (!multiline) return _text(value, max);
+  if (_unsafe.hasMatch(value.replaceAll(RegExp(r'\r?\n'), ''))) _invalid();
+  return value;
+}
+
+String _optionalText(Map<String, Object?> item, String key, int max, {bool multiline = false}) {
+  if (!item.containsKey(key) || item[key] == '') return '';
+  return _displayText(item[key], max, multiline: multiline);
+}
 
 String _pluginId(Object? data) {
   final id = _text(data, 80);
@@ -1055,23 +1180,16 @@ List<String> _options(Map<String, Object?> value, bool hasOptions) {
   return List.unmodifiable(options);
 }
 
+Map<String, String> _optionLabels(Map<String, Object?> item, List<String> options) {
+  if (!item.containsKey('optionLabels')) return const {};
+  final labels = _object(item['optionLabels']);
+  if (labels.length > options.length || !labels.keys.every(options.contains)) _invalid();
+  return Map.unmodifiable({for (final entry in labels.entries) entry.key: _displayText(entry.value, 64)});
+}
+
 MangaPluginSourceDef _source(String pluginId, Map<String, Object?> row, Set<String> seen) {
-  final filters = <MangaPluginFilterDef>[];
   final preferences = <MangaPluginPreferenceDef>[];
-  final filterIds = <String>{};
   final preferenceIds = <String>{};
-  for (final raw in _list(row['filters'] ?? const <Object?>[], 16)) {
-    final item = _object(raw);
-    final type = _enum(MangaPluginFilterType.values, item['type']);
-    filters.add(
-      MangaPluginFilterDef(
-        id: _unique(item['id'], filterIds, _field),
-        label: _text(item['label'], 64),
-        type: type,
-        options: _options(item, type == MangaPluginFilterType.select || type == MangaPluginFilterType.sort),
-      ),
-    );
-  }
   for (final raw in _list(row['preferences'] ?? const <Object?>[], 16)) {
     final item = _object(raw);
     final type = _enum(MangaPluginPreferenceType.values, item['type']);
@@ -1088,6 +1206,8 @@ MangaPluginSourceDef _source(String pluginId, Map<String, Object?> row, Set<Stri
       label: _text(item['label'], 64),
       type: type,
       options: options,
+      optionLabels: _optionLabels(item, options),
+      hint: _optionalText(item, 'hint', 160),
       defaultValue: value is String ? value : _invalid(),
       sensitive: _flag(item, 'sensitive'),
     );
@@ -1104,7 +1224,7 @@ MangaPluginSourceDef _source(String pluginId, Map<String, Object?> row, Set<Stri
       for (final item in _list(row['capabilities'], MangaPluginCapability.values.length, min: 1))
         _enum(MangaPluginCapability.values, item),
     ]),
-    filters: List.unmodifiable(filters),
+    filters: MangaPluginFilterDef.parseList(row['filters'] ?? const <Object?>[]),
     preferences: List.unmodifiable(preferences),
     updateStrategy: _enum(UpdateStrategy.values, row['updateStrategy'] ?? UpdateStrategy.alwaysUpdate.name),
   );

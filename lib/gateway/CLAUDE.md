@@ -14,11 +14,14 @@
 - manga_extension_service.dart 的 inspectExtensionRepo 只预览，addExtensionRepo 经确认才绑定。目录刷新、缓存回读和安装均按仓库验签。移除后保留已安装包，停止目录更新和待审升级。
 - manga_extension_service.dart 校验签名目录、版本、撤回、构建号、许可证与包摘要，已安装扩展按来源仓库匹配升级。权限扩大只暂存，确认后生效。损坏包单独隔离。敏感偏好不进脚本。更改授权后撤销在途任务，已发布的离线章仍可读。
 - manga_script_arbiter.dart 每次只持有一个纯计算步骤的漫画优先级租约，交还后由 MangaScriptExecutor 与 manga_remote_http.dart 共用请求队列和主机冷却。_Budget 单独放宽 chapters 步数和请求次数，重定向逐跳计数。
-- manga_script_arbiter.dart 与 CLI 共用目录、详情、章节、页面和 resolveImage 校验。章节 scanlator 兼容 group，pages 兼容 getPageList。按授权规则及命中子域生成验证入口，后台和下载不生成入口。宿主助手、响应头及编码见 docs/manga_source_sdk.md。
+- manga_extension_service.dart 的 snapshot 仅在同一本书的一次同步内复用成功 GET，退出即清理。manga_remote_http.dart 的 MangaSnapshotCache 按地址、实际请求头与编码区分，响应体合计最多 16 MiB。
+- manga_extension_service.dart 的 _FilterCache 按实例与普通偏好指纹保留最近 32 项。打开筛选时按需执行，成功缓存 6 小时，失败沿用旧值或清单，30 秒或限流冷却后再试。
+- manga_search_migration.dart 的 browseSource 只把网址交给扩展分支，manga_extension_service.dart 按元数据站点和 resolveLink 能力路由，不回退关键词搜索。
+- manga_script_arbiter.dart 与 CLI 共用目录、详情、章节、页面、resolveLink 和 resolveImage 校验。章节 scanlator 兼容 group，pages 兼容 getPageList。按授权规则及命中子域生成验证入口，后台和下载不生成入口。宿主助手、响应头及编码见 docs/manga_source_sdk.md。
 - manga_bundled_plugins.dart 内置默认停用的 JSON 目录参考源，用户填写路径并启用后才能请求。数据格式见 docs/toolbox.md。
 - manga_search_migration.dart 合并图源置顶状态，按 globalSearchConcurrency 并行搜源。迁源只对唯一章号匹配，执行前重验预览。扩展目录与安装检查 mangaExtensions。
 - 书架手动更新检查 mangaBrowse，到期检查 mangaAuto，未取消时记录最近检查。跳过规则与元数据刷新见 MangaUpdatePreferences，自动下载的分类排除只影响入队。
-- manga_script_runtime_test.dart 覆盖真实脚本、教务优先、千章分页、逐跳请求头和响应头。manga_extension_catalog_test.dart 守护签名域、吊销、权限复审、回滚、分组筛选及扩展封面入架和在线、离线重组。manga_search_migration_update_test.dart 覆盖搜索、迁源、日历与离线阅读。
+- manga_script_runtime_test.dart 覆盖真实脚本、教务优先、千章分页、逐跳请求头和响应头、单书 GET 复用、链接路由、动态筛选和 Next.js 提取边界。manga_extension_catalog_test.dart 守护签名域、吊销、权限复审、回滚、分组筛选及扩展封面入架和在线、离线重组。manga_search_migration_update_test.dart 覆盖搜索、迁源、日历与离线阅读。
 - manga_remote_http.dart 经 CampusHttp 逐跳校验地址，公网默认用 publicOnly。自托管目录逐跳同源，跨源移除认证头。扩展按清单校验请求头，重定向按目标和实际方法裁剪，同源也不恢复移除的头。封面限频时让出网络槽位。日志用脱敏 logUri。
 - 响应限额见 metadataLimit、coverLimit 和 pageLimit，传输层不重试。429 按主机共享冷却，时限与主机数上限见 _rateLimited。
 - 手动浏览、搜索和读图检查 mangaBrowse 与 mangaRemote，手动下载检查 mangaDownload 与 mangaRemote。预取和自动刷新受 mangaAuto 限制，策略见 domain/network_policy.dart。

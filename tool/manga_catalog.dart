@@ -1,7 +1,7 @@
 // dart run tool/manga_catalog.dart --input 配置.json --packages 包目录 --output 暂存目录
 //   --signing-key 仓库外私钥.pem (--previous 上次签名目录.json | --first) [--base-url 发布目录地址]
 //   [--third-party --key-id 标识]
-// 配置含 version、publishedAt、baseUrl（命令行可覆盖），可选 name、website、expiresAt 和 withdrawn（{id,version} 列表）。
+// 配置含 version、publishedAt、baseUrl（命令行可覆盖），可选 name、website、expiresAt、pluginMetadata 和 withdrawn。
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -13,10 +13,27 @@ import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/local/manga_plugin_package.dart';
 
 import 'content_signing.dart';
+import 'manga_plugin_pack.dart' show readMangaPluginMetadata;
 
 Future<Uint8List> _packageBytes(File file) async {
   if (await file.length() > mangaPluginByteLimit) throw const FormatException('漫画扩展包过大');
   return file.readAsBytes();
+}
+
+Map<String, Map<String, Object?>> _configuredMetadata(Map<String, Object?> config) {
+  if (!config.containsKey('pluginMetadata')) return const {};
+  final raw = config['pluginMetadata'];
+  if (raw is! Map<String, Object?> || raw.length > 200) throw const FormatException('扩展说明配置无效');
+  final result = <String, Map<String, Object?>>{};
+  for (final entry in raw.entries) {
+    final data = entry.value;
+    if (data is! Map<String, Object?> || !const {'summary', 'changelog'}.containsAll(data.keys)) {
+      throw const FormatException('扩展说明需要 summary 或 changelog');
+    }
+    MangaCatalogPlugin.parseMetadata(data);
+    result[entry.key] = data;
+  }
+  return result;
 }
 
 Future<MangaExtensionCatalog> buildMangaCatalog({
@@ -46,6 +63,7 @@ Future<MangaExtensionCatalog> buildMangaCatalog({
     throw const FormatException('漫画目录需要公网 HTTPS 地址');
   }
   final past = {for (final p in old?.plugins ?? const <MangaCatalogPlugin>[]) (p.id, p.version): p};
+  final configured = _configuredMetadata(config);
   final withdrawn = {for (final e in past.entries) if (e.value.withdrawn) e.key};
   final requested = config['withdrawn'] ?? const [];
   if (requested is! List<Object?>) throw const FormatException('下架列表无效');
@@ -67,6 +85,8 @@ Future<MangaExtensionCatalog> buildMangaCatalog({
       'url': item.url.toString(), 'sha256': item.sha256, 'size': item.size,
       'minAppBuild': item.minAppBuild, 'apiVersion': item.apiVersion, 'withdrawn': true,
       if (item.languages.isNotEmpty) 'languages': item.languages,
+      if (item.summary.isNotEmpty) 'summary': item.summary,
+      if (item.changelog.isNotEmpty) 'changelog': item.changelog,
     });
   }
   final files = <String, File>{};
@@ -87,12 +107,18 @@ Future<MangaExtensionCatalog> buildMangaCatalog({
       throw const FormatException('在架扩展只能保留原包或提升语义版本');
     }
     if (entries.length >= 200) throw const FormatException('漫画扩展目录条目过多');
+    final metadata = await readMangaPluginMetadata(file);
+    if (metadata.containsKey('sha256') && metadata['sha256'] != package.sha256) {
+      throw const FormatException('扩展说明与包摘要不匹配，请重新打包');
+    }
     files[package.sha256] = file;
     entries.add({
       'id': manifest.id, 'name': manifest.name, 'version': manifest.version.toString(),
       'url': '$origin/plugins/${package.sha256}.sxdmanga', 'sha256': package.sha256, 'size': package.bytes.length,
       'minAppBuild': manifest.minAppBuild, 'apiVersion': manifest.apiVersion,
       'languages': {for (final source in manifest.sources) source.language.toLowerCase()}.toList()..sort(),
+      // 目录配置逐字段覆盖包旁的说明，显式空串清除对应字段。
+      ...MangaCatalogPlugin.parseMetadata({...metadata, ...?configured[manifest.id]}),
     });
   }
   entries.sort((a, b) {

@@ -26,9 +26,10 @@
 - manga_reader_geometry.dart 管 EXIF 坐标变换、整页底图与瓦片规划、拆页和双页配对、裁边、翻页热区与预取窗口。底图预算见 planReaderBaseTile，巨图仅取瓦片。MangaByteLruCache 按字节预留、修正和淘汰，绘制中的条目可锁定。缓存上限见 standardBytes 与 lowMemoryBytes。
 - manga_chapter_recognition.dart 从标题识别章节号，提供自然排序 compareNatural。splitMangaFileName 和 inferCommonMangaTitle 为单章与批量导入推断书名和章名。
 - manga_plugin_models.dart 定义扩展清单、签名目录与验签端口、分级、偏好、筛选、迁源和更新数据。MangaPluginScope 计算升级新增权限，开启 includeSubdomains 需重审，共享后缀限制见 _wildcardHost。
-- manga_plugin_models.dart 的 parseMangaAddRepoLink 校验 superxd-manga://add-repo 的公网 HTTPS 目录地址和可选公钥指纹。MangaExtensionCatalog.decode 校验并去重可选的 MangaCatalogPlugin.languages，旧目录按空列表读取。
+- manga_plugin_models.dart 的 MangaPluginFilterDef.parseList 共用静态与动态筛选校验，动态项可继承清单标签。偏好和筛选由 optionLabels 映射显示名、hint 提供提示，提交仍用选项原值。
+- manga_plugin_models.dart 的 parseMangaAddRepoLink 校验 superxd-manga://add-repo 的公网 HTTPS 目录地址和可选公钥指纹。MangaExtensionCatalog.decode 去重 languages，MangaCatalogPlugin.parseMetadata 校验可选简介和更新说明。
 - MangaRepoSigningKey 校验 Ed25519 公钥并统一 SHA-256 指纹格式。manga_workspace_port.dart 的 MangaExtensionWorkspacePort 区分预览、同意添加、刷新和移除。仓库摘要的 signingKey 为空时仅接受官方签名，MangaOfficialSignerVerifier 可同时报告签名者。
-- MangaPluginNetworkRule 按 HTTPS 源、端口、路径段、方法和用途匹配。allowedHeadersFor 合并命中规则的自定义请求头，新增授权需重审。validateHeaders 共用于请求、页面和封面，来源头单独核对授权源。
+- MangaPluginNetworkRule 的 allowsOrigin 按 HTTPS 源和端口核对链接与来源头，实际请求还校验路径段、方法和用途。allowedHeadersFor 合并命中规则的自定义请求头，新增授权需重审。validateHeaders 共用于请求、页面和封面。
 - manga_remote_models.dart 的 MangaRemoteChapterItem.scanlator 保存可选汉化组或分组，长度上限见 maxScanlatorLength。
 - manga_script_crypto.dart 为脚本同步解码 AES CBC 和 ECB，密文限制见 mangaAesCiphertextLimit。只用于图源内容，不处理应用凭据。
 - manga_text_normalize.dart 统一书架与搜索词的简繁、全角、假名折叠和首字母索引。迁源按标题相等、包含或相邻双字 Dice 评分。

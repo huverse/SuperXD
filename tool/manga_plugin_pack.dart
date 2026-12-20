@@ -1,4 +1,5 @@
 // 确定性打包，离线运行器与分发工具共用应用的 ZIP 和清单校验。
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -32,6 +33,31 @@ Future<void> main(List<String> args) async {
   }
 }
 
+Future<String?> _optionalText(File file) async {
+  final type = await FileSystemEntity.type(file.path, followLinks: false);
+  if (type == FileSystemEntityType.notFound) return null;
+  const limit = 16 << 10;
+  if (type != FileSystemEntityType.file || await file.length() > limit) {
+    throw const FormatException('扩展说明必须是 16 KiB 以内的普通文件');
+  }
+  return file.openRead(0, limit + 1).transform(utf8.decoder).join();
+}
+
+File _metadataFile(File package) => File(p.setExtension(package.path, '.meta.json'));
+
+Future<Map<String, Object?>> readMangaPluginMetadata(File package) async {
+  final text = await _optionalText(_metadataFile(package));
+  if (text == null) return const {};
+  final data = jsonDecode(text);
+  if (data is! Map<String, Object?> ||
+      !const {'summary', 'changelog', 'sha256'}.containsAll(data.keys) ||
+      data.containsKey('sha256') && data['sha256'] is! String) {
+    throw const FormatException('扩展说明文件无效');
+  }
+  MangaCatalogPlugin.parseMetadata(data);
+  return data;
+}
+
 Future<MangaPluginPackage> packMangaPlugin(Directory dir, File output) async {
   if (!output.path.endsWith('.sxdmanga')) throw const FormatException('输出文件需要 .sxdmanga 后缀');
   final source = await dir.resolveSymbolicLinks();
@@ -45,10 +71,24 @@ Future<MangaPluginPackage> packMangaPlugin(Directory dir, File output) async {
     throw const FormatException('扩展包输出不能是符号链接或特殊文件');
   }
   final package = await loadMangaPlugin(dir);
+  final changelog = await _optionalText(File(p.join(source, 'changelog.md')));
+  final old = await readMangaPluginMetadata(File(target));
   // 同一文件系统内原子替换，不直接写入已有文件或其硬链接。
   final stage = await Directory(parent).createTemp('.manga-');
   try {
     final file = await File(p.join(stage.path, 'plugin.sxdmanga')).writeAsBytes(package.bytes, flush: true);
+    if (changelog != null || old.containsKey('sha256')) {
+      if (old['sha256'] == null && old['changelog'] != null && old['changelog'] != changelog) {
+        throw const FormatException('手写扩展说明与 changelog.md 冲突');
+      }
+      // 自动生成的说明绑定包摘要。两次替换之间若中断，签发工具会拒绝混用。
+      final metadata = {
+        'sha256': package.sha256,
+        ...MangaCatalogPlugin.parseMetadata({...old, 'changelog': changelog ?? ''}),
+      };
+      final sidecar = await _metadataFile(file).writeAsString(jsonEncode(metadata), flush: true);
+      await sidecar.rename(_metadataFile(File(target)).path);
+    }
     await file.rename(target);
   } finally {
     await stage.delete(recursive: true);
@@ -62,6 +102,7 @@ Future<MangaPluginPackage> loadMangaPlugin(Directory dir) async {
   await for (final entity in dir.list(followLinks: false)) {
     final name = p.basename(entity.path);
     if (entity is Directory && name == 'samples') continue;
+    if (entity is File && name == 'changelog.md') continue;
     if (entity is! File || !names.contains(name)) {
       throw const FormatException('插件目录含多余文件或符号链接');
     }

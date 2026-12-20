@@ -12,6 +12,15 @@ const _rule = {
   'pathPrefix': '/',
   'methods': ['GET'],
 };
+const _filters = [
+  {
+    'id': 'status',
+    'label': '状态',
+    'type': 'select',
+    'options': ['ongoing', 'completed'],
+    'optionLabels': {'ongoing': '连载中', 'completed': '已完结'},
+  },
+];
 final _bytes = utf8.encode(_script);
 
 /// 随应用审核的源码不走远程安装。目录路径由用户指定，初始没有可用地址。
@@ -38,14 +47,7 @@ final bundledMangaPlugin = MangaPluginPackage(
           {'id': 'basePath', 'label': '目录路径（用户/仓库/分支）', 'type': 'text', 'defaultValue': ''},
           {'id': 'language', 'label': '语言', 'type': 'text', 'defaultValue': ''},
         ],
-        'filters': [
-          {
-            'id': 'status',
-            'label': '状态',
-            'type': 'select',
-            'options': ['ongoing', 'completed'],
-          },
-        ],
+        'filters': _filters,
       },
     ],
   }),
@@ -67,7 +69,9 @@ Object? searchBundledFeed(Object? result, String query) {
   return data;
 }
 
-const _script = r'''
+// 清单和动态入口共用同一份选项及显示名。
+final _script = 'const filters = ${jsonEncode(_filters)};\n'
+    r'''
 const done = value => ({type:'Done',value});
 const fail = code => ({type:'Fail',code});
 const summary = ({key,title,author,status,tags,genre,cover,description}) =>
@@ -97,7 +101,7 @@ const browse = latest => feed((items,input) => {
 const book = (items,input) => items.find(item => item.key === input.mangaKey);
 defineMangaSource({
   popular:browse(false), latest:browse(true), search:browse(false),
-  filters:() => done([{id:'status',type:'select',options:['ongoing','completed']}]),
+  filters:() => done(filters),
   details:feed((items,input) => summary(book(items,input))),
   chapters:feed((items,input) => book(items,input).chapters.map(({key,title,number,uploadDate,scanlator,group}) =>
     ({key,title,number,uploadDate,scanlator,group}))),

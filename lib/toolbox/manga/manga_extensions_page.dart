@@ -266,7 +266,10 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
     );
   }
 
-  Widget _row(String title, String version, String state, VoidCallback action, {bool attention = false}) {
+  Widget _row(String title, String version, String state, VoidCallback action, {
+    bool attention = false,
+    String summary = '',
+  }) {
     final palette = CampusPalette.of(context);
     return InkWell(
       onTap: action,
@@ -279,6 +282,8 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(title, style: Theme.of(context).textTheme.titleMedium, maxLines: 2, overflow: TextOverflow.ellipsis),
+                  if (summary.isNotEmpty)
+                    Text(summary, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(color: palette.onSurfaceVariant)),
                   if (version.isNotEmpty)
                     Text(version, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: palette.onSurfaceVariant)),
                 ],
@@ -386,6 +391,7 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
             keyOf: (offer) => ValueKey((offer.repoId, offer.plugin.id)),
             row: (offer) => _row(
               offer.plugin.name, offer.plugin.version.toString(), '可安装', () => _details(offer: offer),
+              summary: offer.plugin.summary,
             ),
           ),
           MangaBrowseSection<MangaExtensionRepoSummary?>(
@@ -671,6 +677,7 @@ class _ExtensionSheet extends StatefulWidget {
 class _ExtensionSheetState extends State<_ExtensionSheet> {
   Object? _busy;
   bool get _ready => _busy == null;
+  bool _expanded = false;
   String _address = '';
   String _fingerprint = '';
   final _sessions = <String, Future<bool>>{};
@@ -892,6 +899,28 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
     );
   }
 
+  Widget _changelog(String changes) => LayoutBuilder(
+    builder: (context, bounds) {
+      final style = Theme.of(context).textTheme.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant);
+      final painter = campusTextPainter(context, changes, style: style, maxLines: 3, maxWidth: bounds.maxWidth);
+      final overflow = painter.didExceedMaxLines;
+      painter.dispose();
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SizedBox(height: CampusGap.small),
+          Text(changes, style: style, maxLines: _expanded ? null : 3, overflow: _expanded ? null : TextOverflow.ellipsis),
+          if (overflow)
+            TextButton.icon(
+              onPressed: () => setState(() => _expanded = !_expanded),
+              icon: CampusIcon(_expanded ? CampusIcons.collapse : CampusIcons.expand),
+              label: Text(_expanded ? '收起' : '展开更新说明'),
+            ),
+        ],
+      );
+    },
+  );
+
   List<Widget> _plugin(MangaInstalledPluginSummary plugin) {
     final manifest = plugin.manifest;
     return [
@@ -984,6 +1013,8 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
                 ],
                 if (offer != null) ...[
                   Text('${offer.plugin.version}  ${offer.plugin.url.host}'),
+                  if (plugin == null && offer.plugin.summary.isNotEmpty) Text(offer.plugin.summary),
+                  if (plugin != null && offer.plugin.changelog.isNotEmpty) _changelog(offer.plugin.changelog),
                   mangaAction(
                     plugin == null ? '安装' : '更新',
                     CampusIcons.download,

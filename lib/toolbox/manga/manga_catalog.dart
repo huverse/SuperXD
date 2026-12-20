@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_log.dart';
@@ -90,7 +91,29 @@ enum _Open { details, add }
 
 abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
   (MangaRemoteMangaItem, _Open)? _syncing;
-  bool get syncing => _syncing != null;
+  Completer<void>? _filterRequest;
+  bool get loadingFilters => _filterRequest != null;
+  bool get syncing => _syncing != null || loadingFilters;
+
+  @override
+  void dispose() {
+    _filterRequest?.complete();
+    super.dispose();
+  }
+
+  Future<List<MangaPluginFilterDef>?> loadFilters(String instanceId) async {
+    if (syncing) return null;
+    final request = Completer<void>();
+    setState(() => _filterRequest = request);
+    try {
+      return await widget.service.workspace.sourceFilters(instanceId, cancel: request.future);
+    } catch (error, stack) {
+      if (mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '无法读取筛选项'));
+      return null;
+    } finally {
+      if (mounted) setState(() => _filterRequest = null);
+    }
+  }
 
   // 只覆盖当前结果中入架或在详情改过的书，不为回显状态重新请求图源。
   final _addedIds = <(String, String), ({bool favorite, String? cover})>{};
@@ -379,31 +402,15 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
   late bool _grid = _local;
   bool get _local => widget.instanceId == 'local';
 
-  // 只向扩展下推清单声明且可接受的状态，其他条件按这一页的元数据处理。
-  (String, String)? _statusFilter(MangaStatus? status) {
-    if (status == null || widget.source == null) return null;
-    for (final field in widget.source!.filters) {
-      if (field.id != 'status' && field.id != 'state') continue;
-      for (final value in [
-        status.name,
-        mangaStatusLabel(status),
-        if (status == MangaStatus.completed) '完结',
-        if (status == MangaStatus.ongoing) '连载',
-      ]) {
-        if (field.accepts(value)) return (field.id, value);
-      }
-    }
-    return null;
-  }
-
-  bool get _filtered => _filter.status != null || _filter.sort.isNotEmpty || _filter.tags.isNotEmpty;
+  Map<String, String> _sourceFilters = const {};
+  bool get _pageFiltered => _filter.status != null || _filter.sort.isNotEmpty || _filter.tags.isNotEmpty;
+  bool get _filtered => _pageFiltered || _sourceFilters.isNotEmpty;
 
   List<MangaRemoteMangaItem> _visible(MangaRemoteCatalogPage page) {
-    if (!_filtered || _local) return page.items;
+    if (!_pageFiltered || _local) return page.items;
     final terms = _filter.tags.map(normalizeMangaSearchText).toList();
-    final serverStatus = _statusFilter(_filter.status) != null;
     final items = page.items.where((item) {
-      if (_filter.status != null && item.status != _filter.status && (!serverStatus || item.status != null)) return false;
+      if (_filter.status != null && item.status != _filter.status) return false;
       if (terms.isEmpty) return true;
       final index = mangaSearchIndexText([item.title, ...item.tags]);
       return terms.every(index.contains);
@@ -418,14 +425,26 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
   }
 
   Future<void> _openFilter(MangaRemoteCatalogPage? page) async {
-    final statuses = _local || page?.items.any((item) => item.status != null) == true
-        ? MangaStatus.values
-        : MangaStatus.values.where((status) => status == _filter.status || _statusFilter(status) != null);
-    var status = _filter.status;
+    if (syncing) return;
+    FocusScope.of(context).unfocus();
+    final source = widget.source;
+    final filters = source?.capabilities.contains(MangaPluginCapability.filters) == true
+        ? await loadFilters(widget.instanceId)
+        : source?.filters ?? const <MangaPluginFilterDef>[];
+    if (!mounted || filters == null || ModalRoute.isCurrentOf(context) != true) return;
+    final fields = mangaFilterFields(filters);
+    final selected = <String, String>{
+      for (final field in filters)
+        if (_sourceFilters[field.id] case final value? when field.accepts(value)) field.id: value,
+    };
+    // 状态由图源声明时直接下推原始值，未声明才按本页元数据筛。
+    final pageStatus = !filters.any((f) => f.id == 'status' || f.id == 'state');
+    final showStatus = _local ||
+        pageStatus && (_filter.status != null || page?.items.any((item) => item.status != null) == true);
+    var status = showStatus ? _filter.status : null;
     var sort = _filter.sort;
     var tags = _filter.tags.join('、');
-    FocusScope.of(context).unfocus();
-    final result = await showCampusSheet<MangaCatalogFilter>(
+    final result = await showCampusSheet<(MangaCatalogFilter, Map<String, String>)>(
       context: context,
       builder: (_) => StatefulBuilder(
         builder: (sheet, update) {
@@ -442,7 +461,11 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
               showCampusToast(sheet, '最多 $maxTags 个标签');
               return;
             }
-            Navigator.pop(sheet, MangaCatalogFilter(status: status, sort: sort, tags: terms));
+            if (filters.any((f) => selected.containsKey(f.id) && !f.accepts(selected[f.id]!))) {
+              showCampusToast(sheet, '请检查填写的内容');
+              return;
+            }
+            Navigator.pop(sheet, (MangaCatalogFilter(status: status, sort: sort, tags: terms), selected));
           }
 
           return MangaSheet(
@@ -452,14 +475,16 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (statuses.isNotEmpty) ...[
+                  for (final field in fields)
+                    mangaSourceInput(sheet, field, selected, update, filters: true),
+                  if (showStatus) ...[
                     gap,
                     CampusMenuField<int>(
                       label: '状态',
                       value: status?.index ?? -1,
                       items: [
                         const CampusMenuItem(value: -1, label: '全部状态'),
-                        for (final value in statuses)
+                        for (final value in MangaStatus.values)
                           CampusMenuItem(value: value.index, label: mangaStatusLabel(value)),
                       ],
                       onChanged: (value) => update(() => status = value == -1 ? null : MangaStatus.values[value]),
@@ -467,7 +492,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
                   ],
                   gap,
                   CampusMenuField<String>(
-                    label: '排序',
+                    label: fields.isEmpty ? '排序' : '本页排序',
                     value: sort,
                     items: [
                       const CampusMenuItem(value: '', label: '默认排序'),
@@ -492,7 +517,9 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
                     runSpacing: CampusGap.small,
                     alignment: WrapAlignment.end,
                     children: [
-                      mangaAction('重置', CampusIcons.restore, () => Navigator.pop(sheet, const MangaCatalogFilter())),
+                      mangaAction('重置', CampusIcons.restore, () {
+                        Navigator.pop(sheet, const (MangaCatalogFilter(), <String, String>{}));
+                      }),
                       mangaAction('应用筛选', CampusIcons.check, apply, primary: true),
                     ],
                   ),
@@ -504,8 +531,11 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
       ),
     );
     if (!mounted || result == null) return;
-    final reload = _local || _statusFilter(result.status) != _statusFilter(_filter.status);
-    setState(() => _filter = result);
+    final reload = _local || !mapEquals(result.$2, _sourceFilters);
+    setState(() {
+      _filter = result.$1;
+      _sourceFilters = result.$2;
+    });
     if (reload) _browse(submit: false);
   }
 
@@ -543,7 +573,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
         if (_local) ...{
           if (_filter.status case final status?) 'status': status.name,
           if (_filter.tags.isNotEmpty) 'tags': _filter.tags.join(','),
-        } else if (_statusFilter(_filter.status) case final entry?) entry.$1: entry.$2,
+        } else ..._sourceFilters,
       },
       cursor: _cursor,
       latest: _local ? _filter.sort == 'latest' : _latest && _query.isEmpty,
@@ -708,7 +738,9 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
               label: '筛选',
               size: 44,
               onPressed: enabled ? () => _openFilter(page) : null,
-              icon: _filtered
+              icon: loadingFilters
+                  ? const CampusLoader(size: 20)
+                  : _filtered
                   ? const Badge(child: CampusIcon(CampusIcons.filter))
                   : const CampusIcon(CampusIcons.filter),
             ),

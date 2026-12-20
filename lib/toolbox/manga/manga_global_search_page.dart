@@ -9,6 +9,7 @@ import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
@@ -33,20 +34,16 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
   Map<String, String> _filters = const {};
 
   Future<void> _filter(MangaSourceDescriptor source) async {
-    final fields = [
-      for (final f in source.filters)
-        MangaPluginPreferenceDef(
-          id: f.id,
-          label: f.label,
-          options: f.options,
-          type: switch (f.type) {
-            MangaPluginFilterType.text => MangaPluginPreferenceType.text,
-            MangaPluginFilterType.toggle => MangaPluginPreferenceType.toggle,
-            _ => MangaPluginPreferenceType.choice,
-          },
-        ),
-    ];
-    final values = await showMangaSourceForm(context, '筛选', fields, _filters, filters: true);
+    if (syncing) return;
+    FocusScope.of(context).unfocus();
+    final filters = source.dynamicFilters ? await loadFilters(source.instanceId) : source.filters;
+    if (!mounted || filters == null || ModalRoute.isCurrentOf(context) != true) return;
+    if (filters.isEmpty) {
+      if (_filters.isNotEmpty) setState(() => _filters = const {});
+      showCampusToast(context, '暂无筛选项');
+      return;
+    }
+    final values = await showMangaSourceForm(context, '筛选', mangaFilterFields(filters), _filters, filters: true);
     if (values == null || !mounted) return;
     _filters = values;
     await _search();
@@ -175,11 +172,12 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
                     }),
             ),
           if (_single case final source? when source.kind == MangaRuntimeKind.javascript) ...[
-            if (source.filters.isNotEmpty)
+            if (source.dynamicFilters || source.filters.isNotEmpty)
               mangaAction(
                 _filters.isNotEmpty ? '已筛选' : '筛选',
                 CampusIcons.filter,
                 !syncing && _request == null ? () => _filter(source) : null,
+                busy: loadingFilters,
               ),
           ],
         ],
