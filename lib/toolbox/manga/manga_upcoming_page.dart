@@ -113,7 +113,6 @@ class _MangaUpcomingPageState extends State<MangaUpcomingPage> {
           SliverPadding(
             padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
             sliver: CampusSliverCard(
-              inset: 0,
               sliver: SliverList.builder(
                 itemCount: entries.length,
                 itemBuilder: (context, index) {
@@ -121,7 +120,6 @@ class _MangaUpcomingPageState extends State<MangaUpcomingPage> {
                   return CampusCardRow(
                     first: index == 0,
                     last: index == entries.length - 1,
-                    inset: 0,
                     child: ListTile(
                       onTap: () => _open(entry.mangaId),
                       leading: const CampusIcon(CampusIcons.manga),

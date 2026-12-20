@@ -122,7 +122,7 @@
 - 今天与课表：side_drawer_test.dart（今天页顶栏与三道横线、按钮与右滑拉出、点压暗处与返回关上、常用默认与编辑（勾上取消时滑到新位置、空了的分组标题淡出）、最近、下拉进搜索与搜索结果、按返回退出搜索后圈从头算、签名跟着滚动换成 Newsreader、从侧栏打开页面后合上、入口目录的显隐、常用与最近的规则与本机记录）、today_navigation_test.dart、today_date_transition_test.dart、schedule_experience_test.dart、schedule_editor_ui_test.dart、schedule_calendar_test.dart、course_clock_performance_test.dart、calendar_export_test.dart。
 - grades_ui_test.dart、sync_ui_test.dart、sync_merge_test.dart、academic_test.dart 检查成绩、同步与冲突、自动设置、待处理和撤回。
 - navigation_drag_test.dart、shell_layout_test.dart 验证分支、底栏和平台切换。form_spacing_test.dart 使用 form_layout_support.dart。排版、文案和字号改动跑 text_layout_test.dart，text_fit_support.dart 扫描 360dp 大字号、宋体粗体和 411dp 标准下的裁切及孤字。
-- school_pages_test.dart 查选校、换校清密、自填校验和在用不可删。edu_password_ui_test.dart 查改密和验证码。
+- login_page_test.dart 查学校选择器按压与描边圆角一致。school_pages_test.dart 查选校、换校清密、自填校验和在用不可删。edu_password_ui_test.dart 查改密和验证码。
 - appearance_settings_test.dart、wallpaper_test.dart、legal_page_test.dart、about_page_test.dart、app_update_ui_test.dart 查外观、协议、许可与更新。painting_ui_test.dart 查预挂、首帧溶解和顺序调整。
 - app_account_test.dart 查注册、恢复码、扫码批准、诊断包、联网偏好与删除边界。account_lifecycle_test.dart 查账号入口、切换、节日、新信和游乐场门禁。
 - festival_test.dart 和 reward_sprites_test.dart 查舞台、红包、信件附件、按钮和贴图。nearby_ui_test.dart 查面对面状态与分享。

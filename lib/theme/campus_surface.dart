@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 
 // 卡片底色：配色的 surface（选中时 surfaceSelected），平时 91% 不透明、透出一点背景，高对比度或读屏导航时完全不透明；
 // solid 另要求不透明（如输入框聚焦时微亮）。卡片、搜索框与快递登录的胶囊框共用这一条（以前三处各写一遍）。
@@ -42,7 +43,10 @@ class CampusSurface extends StatelessWidget {
         (resolvedPadding.left < 12 || resolvedPadding.right < 12 || resolvedPadding.top < 12 || resolvedPadding.bottom < 12
             ? Clip.antiAlias
             : Clip.none);
-    final content = Padding(padding: resolvedPadding, child: child);
+    final content = Padding(
+      padding: resolvedPadding,
+      child: resolvedPadding == EdgeInsets.zero ? _groupRows(context, child) : child,
+    );
     return Padding(
       padding: margin,
       child: Material(
@@ -73,11 +77,15 @@ class CampusSurface extends StatelessWidget {
   }
 }
 
-// 按需建的长列表做成一张卡片（11-18 性能审查 P2-4，好友列表）：底色与描边同 CampusSurface（campusSurfaceFill、surfaceBorder、圆角 radius），
-// 画在整段 sliver 后面（DecoratedSliver 按整段的高画，圆角始终在真正的首尾）；上下留 inset。没有颗粒纹理（FrostTexture 要按整张卡的大小画，
-// 按需建的列表没有这张整卡；颗粒只有 1.6% 的不透明度，看不出来）。里面每一行包 CampusCardRow。
+// 分组行的外缘由卡片裁圆，行间共用直边。留白放在行的触区内，避免首尾按下时露出一条卡底。
+Widget _groupRows(BuildContext context, Widget child) => ListTileTheme(
+  data: ListTileTheme.of(context).copyWith(shape: const Border(), minVerticalPadding: CampusGap.medium),
+  child: child,
+);
+
+// 按需建的长列表共用整段 sliver 的底色与描边。每行包 CampusCardRow，默认贴边，按压和选中都铺到卡片圆角。
 class CampusSliverCard extends StatelessWidget {
-  const CampusSliverCard({super.key, required this.sliver, this.radius = 24, this.inset = 8});
+  const CampusSliverCard({super.key, required this.sliver, this.radius = 24, this.inset = 0});
   final Widget sliver;
   final double radius;
   final double inset;
@@ -88,14 +96,14 @@ class CampusSliverCard extends StatelessWidget {
       color: campusSurfaceFill(context),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(radius), side: BorderSide(color: CampusPalette.of(context).surfaceBorder)),
     ),
-    sliver: SliverPadding(padding: EdgeInsets.symmetric(vertical: inset), sliver: sliver),
+    sliver: _groupRows(context, inset == 0 ? sliver : SliverPadding(padding: EdgeInsets.symmetric(vertical: inset), sliver: sliver)),
   );
 }
 
 // CampusSliverCard 里的一行：自带一层透明 Material 接按下变暗（卡片背后没有 Material，不包的话按压反馈画在卡片底色下面看不见），
-// 首尾两行按整张卡的圆角裁掉伸出卡外的那一角（同 CampusSurface 的 Material 裁剪）；中间的行不裁剪、不多一层。
+// 首尾行只裁卡片外角，单行裁四角；中间行不裁剪。
 class CampusCardRow extends StatelessWidget {
-  const CampusCardRow({super.key, required this.first, required this.last, required this.child, this.radius = 24, this.inset = 8});
+  const CampusCardRow({super.key, required this.first, required this.last, required this.child, this.radius = 24, this.inset = 0});
   final bool first;
   final bool last;
   final Widget child;
@@ -117,10 +125,16 @@ class _CardSliceClipper extends CustomClipper<RRect> {
   final double radius;
   final double inset;
 
-  // 整张卡在这一行的坐标里：首行往上多 inset 是卡顶，尾行往下多 inset 是卡底；不是首尾的那一边伸到圆角够不着的地方。
   // 直接走硬件解析式 ClipRRectLayer，避免 ClipPath 在首次进页时现场触发模版路径三角剖分与 PSO 编译。
   @override
-  RRect getClip(Size size) => RRect.fromLTRBR(0, first ? -inset : -2 * radius, size.width, last ? size.height + inset : size.height + 2 * radius, Radius.circular(radius));
+  RRect getClip(Size size) {
+    final top = first ? Radius.circular(radius) : Radius.zero;
+    final bottom = last ? Radius.circular(radius) : Radius.zero;
+    return RRect.fromLTRBAndCorners(
+      0, first ? -inset : 0, size.width, last ? size.height + inset : size.height,
+      topLeft: top, topRight: top, bottomLeft: bottom, bottomRight: bottom,
+    );
+  }
 
   @override
   bool shouldReclip(_CardSliceClipper oldClipper) => oldClipper.first != first || oldClipper.last != last || oldClipper.radius != radius || oldClipper.inset != inset;

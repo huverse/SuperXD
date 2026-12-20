@@ -528,6 +528,7 @@ class _UpdateFeedState extends State<_UpdateFeed> {
               button: true,
               expanded: row.expanded,
               child: InkWell(
+                customBorder: const StadiumBorder(),
                 onTap: () => setState(() {
                   if (row.expanded) {
                     _expanded.remove(entry.chapterId);

@@ -84,7 +84,11 @@ Widget mangaLibraryTiles(
     );
     final content = list
         ? Padding(
-            padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+            padding: EdgeInsetsDirectional.fromSTEB(
+              CampusGap.large, CampusGap.small,
+              resume ? kMinInteractiveDimension + 2 * CampusGap.large : CampusGap.large,
+              CampusGap.small,
+            ),
             child: Row(
               spacing: CampusGap.medium,
               children: [
@@ -145,30 +149,30 @@ Widget mangaLibraryTiles(
             ? CampusLoader(size: 18, color: ink)
             : CampusIcon(CampusIcons.resume, size: list ? 22 : 18),
       );
-      tile = list
-          ? Row(
-              children: [
-                Expanded(child: tile),
-                SizedBox.square(dimension: kMinInteractiveDimension, child: button),
-                const SizedBox(width: CampusGap.large),
-              ],
+      // 续读按钮独立命中，按书名时让列表行的墨水一直铺到卡片右沿。
+      tile = Stack(
+        alignment: list ? AlignmentDirectional.centerEnd : AlignmentDirectional.topStart,
+        children: [
+          tile,
+          if (list)
+            Padding(
+              padding: const EdgeInsetsDirectional.only(end: CampusGap.large),
+              child: SizedBox.square(dimension: kMinInteractiveDimension, child: button),
             )
-          : Stack(
-              children: [
-                tile,
-                PositionedDirectional(
-                  end: CampusGap.tight,
-                  bottom: belowCover + CampusGap.tight,
-                  width: buttonSize,
-                  height: buttonSize,
-                  child: Material(
-                    color: Colors.black.withValues(alpha: .72),
-                    shape: const CircleBorder(),
-                    child: button,
-                  ),
-                ),
-              ],
-            );
+          else
+            PositionedDirectional(
+              end: CampusGap.tight,
+              bottom: belowCover + CampusGap.tight,
+              width: buttonSize,
+              height: buttonSize,
+              child: Material(
+                color: Colors.black.withValues(alpha: .72),
+                shape: const CircleBorder(),
+                child: button,
+              ),
+            ),
+        ],
+      );
     }
     return list
         ? CampusCardRow(first: index == 0, last: index == count - 1, child: tile)

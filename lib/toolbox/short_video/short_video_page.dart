@@ -706,7 +706,6 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
                   SliverPadding(
                     padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                     sliver: CampusSliverCard(
-                      inset: 4,
                       sliver: SliverList.builder(
                         addAutomaticKeepAlives: false,
                         addRepaintBoundaries: false,
@@ -716,7 +715,6 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
                           return CampusCardRow(
                             first: index == 0,
                             last: index == _recent.length - 1,
-                            inset: 4,
                             child: ParseHistoryTile(
                               row: row,
                               providers: controller.coordinator.providers,

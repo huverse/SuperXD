@@ -1229,7 +1229,7 @@ void main() {
       ),
     );
     await tester.pump();
-    await waitUntil(tester, () => find.byType(ChaoxingCodeCells).evaluate().isNotEmpty);
+    await waitUntil(tester, () => find.byType(ChaoxingCodeCells).hitTestable().evaluate().isNotEmpty);
     await enterCode(tester, '1234');
     await waitUntil(tester, () => find.text('签到成功').evaluate().isNotEmpty);
     expect(fake.signQuery!['activeId'], '777');

@@ -8,6 +8,7 @@ import 'package:pool/pool.dart';
 
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/toolbox/toolbox_image.dart';
 import 'package:superxd/toolbox/toolbox_url.dart';
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
@@ -17,10 +18,12 @@ class MediaImage extends StatefulWidget {
     super.key,
     required this.url,
     this.width = 800,
+    this.onTap,
     this.createClient,
   });
   final Uri url;
   final int width;
+  final VoidCallback? onTap;
   final http.Client Function()? createClient;
   @override
   State<MediaImage> createState() => _MediaImageState();
@@ -197,7 +200,15 @@ class _MediaImageState extends State<MediaImage> {
     super.dispose();
   }
 
-  Widget _failure() => Center(
+  Widget _preview(Widget child, {bool failed = false}) {
+    final onTap = widget.onTap;
+    if (onTap == null) return child;
+    // 失败态的重试按钮必须在点按层之上。
+    if (failed) return InkWell(onTap: onTap, borderRadius: ToolboxImageButton.borderRadius, child: child);
+    return ToolboxImageButton(onTap: onTap, child: child);
+  }
+
+  Widget _failure() => _preview(Center(
     child: Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -205,20 +216,20 @@ class _MediaImageState extends State<MediaImage> {
         TextButton.icon(onPressed: _load, icon: const CampusIcon(CampusIcons.sync), label: const Text('重试图片')),
       ],
     ),
-  );
+  ), failed: true);
 
   @override
   Widget build(BuildContext context) => _failed
       ? _failure()
       : _image == null
-      ? const Center(child: CampusLoading(label: '加载图片'))
+      ? _preview(const Center(child: CampusLoading(label: '加载图片')))
       : Image(
           image: _image!,
           fit: BoxFit.contain,
           gaplessPlayback: true,
           frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
             if (frame != null || wasSynchronouslyLoaded) _decoded = true;
-            return child;
+            return _preview(child);
           },
           errorBuilder: (_, error, stack) {
             campusLog(

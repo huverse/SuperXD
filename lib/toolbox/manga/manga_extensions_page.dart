@@ -273,7 +273,8 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
     final palette = CampusPalette.of(context);
     return InkWell(
       onTap: action,
-      child: Padding(
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 56),
         padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.medium),
         child: Row(
           children: [

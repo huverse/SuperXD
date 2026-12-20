@@ -89,8 +89,8 @@ class MinePage extends StatelessWidget {
               ]));
             }),
             const SizedBox(height: 16),
-            // 多行卡片去掉横向内边距，行自带 20 边距：按下变暗时整行铺满卡片宽度，同 iOS 分组列表。
-            CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
+            // 留白放在行内，按压整行铺满卡片并贴合首尾圆角。
+            CampusSurface(padding: EdgeInsets.zero, child: Column(children: [
               // [人工决策-2026-11-19 13:09:34] 「我的」只剩头像卡、应用账号、界面、关于（用户嫌入口太多太杂，选「合成一行应用账号」，
               // 取代 11-17 21:24:25「我的页加应用账号一行、教务账号页那一行照留」与 11-13 23:07:30「教务账号页单独一组应用账号」）：
               // 应用账号只这一个常驻入口，开发者的话与节日红包挪进应用账号页最上面一组；有没读的信时这一行行尾一个小圆点（底栏「我的」同时有一个）。

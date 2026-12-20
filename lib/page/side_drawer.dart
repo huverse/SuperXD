@@ -512,6 +512,7 @@ class _EntryRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     return InkWell(
+      borderRadius: BorderRadius.circular(CampusGap.large),
       onTap: onTap,
       child: ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 48),

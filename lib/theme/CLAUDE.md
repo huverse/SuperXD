@@ -60,7 +60,8 @@
   - CampusSwitchTile 和 CampusSlider 在 iOS 用 Cupertino 控件，滑杆铺满，CampusSliderMarks 对齐拇指行程。读屏和未起拖取消可能缺少 onChangeEnd，调用方兜底保存。页面不用 ChoiceChip、FilterChip、SwitchListTile、Slider。
   - campus_glass_menu.dart：玻璃菜单 showCampusMenu（是路由：返回键关闭、读屏模态、登记层数；不用库的 GlassMenu，它直接插 OverlayEntry，返回键会退出底下的页面）与下拉字段 CampusMenuField。自绘菜单优先向下，限高为可用空间与屏高 56% 中较小者，长列表居中当前项、滚动边缘渐隐，普通项转入危险操作时分隔。下拉框展开时着色并转动箭头，减少动画时直接到位。页面不再直接用 DropdownButtonFormField、PopupMenuButton、showModalBottomSheet。
 - 通用组件：
-  - campus_surface.dart 的 CampusSurface 在边距足够时默认不裁剪，贴边内容抗锯齿裁剪。可点击或长按的卡片有按钮语义。campusSurfaceFill 常态 91% 不透明，无障碍时实色。长列表用 CampusSliverCard 和 CampusCardRow，按首尾行裁圆角。
+  - campus_surface.dart 的 CampusSurface 在边距足够时默认不裁剪，贴边内容抗锯齿裁剪。可点击或长按的卡片有按钮语义。campusSurfaceFill 常态 91% 不透明，无障碍时实色。
+  - 纯列表卡用零内边距，长列表用 CampusSliverCard 和 CampusCardRow。留白放进行内，按压与选中贴合首尾外角，单行裁四角。独立行和弹层选项用 campus_theme.dart 的列表项圆角，见 campus_surface_test.dart。
   - campus_segmented.dart 的 CampusSegmented 用于两至三项单选。优先等宽，再按文字宽度分配，最后才省略。高度为触区加一行字的实际增量。拖动只在跨中点时重建文字，避免重复落位。轻微纵偏仍提交一次，重复点击选中段也触发 onSelected，供完整档重试。
   - campus_search_field.dart：搜索框 CampusSearchField：胶囊形、底色描边同卡片，占位文字不用浮动标签，有字时出「清空搜索」；成绩页与学习通群聊签到、按课程共用，页面不再自己拼搜索用的 TextField；要由调用方拿焦点时给 focusNode（侧栏进入搜索时弹键盘）。
   - campus_fog_scroll.dart 的 CampusFogScroll 让侧栏内容向顶部渐隐。未滚入时不挂遮罩，完整玻璃档用 ProgressiveBlur，保持固定槽位。透明过渡或不支持着色器时只淡出，滚动区内不放玻璃。不要用分段模糊，文字经过会有硬边。

@@ -10,6 +10,7 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
@@ -192,7 +193,7 @@ class _PointsPageState extends State<PointsPage> {
                             return CampusCardRow(
                               first: index == 0,
                               last: index == _entries.length - 1,
-                              child: Padding(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8), child: Row(children: [
+                              child: Padding(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: CampusGap.medium), child: Row(children: [
                                 Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                                   // 备注是服务器给的挑战名（「普通 · 八连环」），同样按项换行。
                                   DotSeparatedText(entry.note.isNotEmpty ? entry.note : _kindLabel(entry.kind), style: Theme.of(context).textTheme.bodyLarge),

@@ -180,7 +180,7 @@ class _DeveloperPageState extends State<DeveloperPage> {
         builder: (context, _) => ListView(
           padding: campusScrollPadding(context, const EdgeInsets.all(16)),
           children: [
-            CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: CampusSwitchTile(
+            CampusSurface(padding: EdgeInsets.zero, child: CampusSwitchTile(
               title: const Text('开发者模式'),
               subtitle: const Text('日志只存本机'),
               value: widget.developer.enabled,
@@ -246,7 +246,7 @@ class _DeveloperPageState extends State<DeveloperPage> {
             ])),
             if (EduPluginsScope.of(context) case final plugins?) ...[
               const SizedBox(height: CampusGap.large),
-              ListenableBuilder(listenable: plugins.changes, builder: (context, _) => CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: ListTile(
+              ListenableBuilder(listenable: plugins.changes, builder: (context, _) => CampusSurface(padding: EdgeInsets.zero, child: ListTile(
                 contentPadding: const EdgeInsets.symmetric(horizontal: 20),
                 leading: CampusIcon(CampusIcons.puzzle, color: colors.primary),
                 title: const Text('教务插件'),
@@ -256,7 +256,7 @@ class _DeveloperPageState extends State<DeveloperPage> {
               ))),
             ],
             const SizedBox(height: 16),
-            CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: CampusSwitchTile(
+            CampusSurface(padding: EdgeInsets.zero, child: CampusSwitchTile(
               title: const Text('性能浮层'),
               value: widget.developer.performanceOverlay,
               onChanged: (value) => widget.developer.setPerformanceOverlay(value),
@@ -288,7 +288,7 @@ class _DeveloperPageState extends State<DeveloperPage> {
             ])),
             if (campusIsOhos) ...[
               const SizedBox(height: 16),
-              CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(mainAxisSize: MainAxisSize.min, children: [
+              CampusSurface(padding: EdgeInsets.zero, child: Column(mainAxisSize: MainAxisSize.min, children: [
                 ListTile(
                   contentPadding: const EdgeInsets.symmetric(horizontal: 20),
                   leading: const CampusIcon(CampusIcons.palette),
@@ -406,6 +406,7 @@ class _DeveloperLogPageState extends State<DeveloperLogPage> {
                     final record = shown[index];
                     final open = _expanded.contains(record);
                     return InkWell(
+                      borderRadius: BorderRadius.circular(CampusGap.medium),
                       onTap: () => setState(() {
                         if (!_expanded.remove(record)) _expanded.add(record);
                       }),

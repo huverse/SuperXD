@@ -337,14 +337,30 @@ class _SchoolField extends StatelessWidget {
   final VoidCallback? onTap;
 
   @override
-  Widget build(BuildContext context) => Semantics(
-    button: true,
-    child: InkWell(
-      onTap: onTap,
-      child: InputDecorator(
-        decoration: InputDecoration(labelText: '学校', enabled: onTap != null, suffixIcon: const CampusIcon(CampusIcons.next)),
-        child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.titleMedium),
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final themedBorder = theme.inputDecorationTheme.enabledBorder;
+    final radius = themedBorder is OutlineInputBorder ? themedBorder.borderRadius : BorderRadius.circular(CampusGap.medium);
+    return Semantics(
+      button: true,
+      // 底色交给 Material，避免输入框盖住按压反馈。浮动标签仍能超出边框。
+      child: Material(
+        color: theme.inputDecorationTheme.fillColor ?? theme.colorScheme.surface,
+        borderRadius: radius,
+        child: InkWell(
+          borderRadius: radius,
+          onTap: onTap,
+          child: InputDecorator(
+            decoration: InputDecoration(
+              labelText: '学校',
+              enabled: onTap != null,
+              filled: false,
+              suffixIcon: const CampusIcon(CampusIcons.next),
+            ),
+            child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.titleMedium),
+          ),
+        ),
       ),
-    ),
-  );
+    );
+  }
 }

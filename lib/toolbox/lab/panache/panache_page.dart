@@ -30,6 +30,7 @@ import 'package:superxd/toolbox/lab/panache/panache_service.dart';
 import 'package:superxd/toolbox/lab/panache/panache_sheets.dart';
 import 'package:superxd/toolbox/lab/panache/panache_store.dart';
 import 'package:superxd/toolbox/lab/panache/panache_vault.dart';
+import 'package:superxd/toolbox/toolbox_image.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 // 百宝箱「手写文档」（Panache）原生工作台页面：
@@ -967,19 +968,15 @@ class _PanachePageState extends State<PanachePage> {
                     Semantics(
                       button: true,
                       label: '点击放大查看手写预览',
-                      child: InkWell(
+                      child: ToolboxImageButton(
                         onTap: _openFullPreview,
-                        borderRadius: BorderRadius.circular(CampusGap.medium),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(CampusGap.medium),
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxHeight: 460),
-                            child: Image.memory(
-                              _pages[_pageIndex],
-                              fit: BoxFit.contain,
-                              width: double.infinity,
-                              gaplessPlayback: true,
-                            ),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 460),
+                          child: Image.memory(
+                            _pages[_pageIndex],
+                            fit: BoxFit.contain,
+                            width: double.infinity,
+                            gaplessPlayback: true,
                           ),
                         ),
                       ),

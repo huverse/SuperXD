@@ -6,7 +6,7 @@ import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/painting.dart';
+import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
@@ -14,7 +14,28 @@ import 'package:pool/pool.dart';
 
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/toolbox/toolbox_url.dart';
+
+// 图片会盖住卡片 Material 上的按压色，透明 Material 要叠在图上，和图片共用圆角裁剪。
+class ToolboxImageButton extends StatelessWidget {
+  const ToolboxImageButton({super.key, required this.onTap, required this.child});
+  final VoidCallback onTap;
+  final Widget child;
+  static const borderRadius = BorderRadius.all(Radius.circular(CampusGap.medium));
+
+  @override
+  Widget build(BuildContext context) => ClipRRect(
+    borderRadius: borderRadius,
+    child: Stack(
+      fit: StackFit.passthrough,
+      children: [
+        child,
+        Positioned.fill(child: Material(type: MaterialType.transparency, child: InkWell(onTap: onTap))),
+      ],
+    ),
+  );
+}
 
 // 百宝箱里的小网络图（学习通头像、课程封面）：经共用请求内核 CampusHttp 取字节（整次 timeout、响应上限 limit、开发者模式下的请求记录），
 // 逐跳只认公网 https、最多跳 5 次；按显示大小解码：铺满边长 side 个物理像素的方块（cover）时短边不小于 side，原图更小就按原图，不多占内存。

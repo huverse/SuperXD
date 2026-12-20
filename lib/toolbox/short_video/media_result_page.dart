@@ -559,7 +559,9 @@ class _MediaResultPageState extends State<MediaResultPage> {
                           child: Column(
                             children: [
                               Expanded(
-                                child: InkWell(
+                                child: MediaImage(
+                                  url: image.url,
+                                  width: 500,
                                   onTap: () => Navigator.push(
                                     context,
                                     CampusPageRoute<void>(
@@ -568,10 +570,6 @@ class _MediaResultPageState extends State<MediaResultPage> {
                                         initialIndex: index,
                                       ),
                                     ),
-                                  ),
-                                  child: MediaImage(
-                                    url: image.url,
-                                    width: 500,
                                   ),
                                 ),
                               ),

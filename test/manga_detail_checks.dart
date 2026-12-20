@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/campus_log.dart';
@@ -12,6 +14,7 @@ import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
@@ -68,6 +71,7 @@ class _Workspace extends Fake with MangaBatchWrites implements MangaChallengeBri
   }
 
   final offsets = <int>[];
+  List<String>? chapterNames;
   bool complete = false;
   bool connected = false;
   bool downloadedOnly = false;
@@ -111,15 +115,15 @@ class _Workspace extends Fake with MangaBatchWrites implements MangaChallengeBri
 
   MangaRecord record(int mangaId) => MangaRecord(
     id: mangaId,
-    totalCount: 320,
-    unreadCount: complete ? 0 : 318,
+    totalCount: chapterNames?.length ?? 320,
+    unreadCount: complete ? 0 : chapterNames?.length ?? 318,
     coverPath: cover,
     customCover: cover != null,
     recentChapterId: recent ? 65 : null,
     recentChapterName: recent ? '第66话' : null,
     downloadedOnly: downloadedOnly,
     resume: downloadedOnly && available.isEmpty ? null : MangaResume(
-      chapterId: recent ? 65 : 0, chapterName: recent ? '第66话' : '章节 0', chapterNumber: recent ? 66 : 1,
+      chapterId: recent ? 65 : 0, chapterName: recent ? '第66话' : chapterNames?.first ?? '章节 0', chapterNumber: recent ? 66 : 1,
       started: recent, restart: complete,
     ),
     remoteInstanceId: connected ? 'test' : null,
@@ -138,15 +142,15 @@ class _Workspace extends Fake with MangaBatchWrites implements MangaChallengeBri
     offsets.add(offset);
     if (complete && filter.unread == MangaFilter.include) return [];
     return [
-      for (var i = offset; i < offset + limit && i < 320; i++)
+      for (var i = offset; i < offset + limit && i < (chapterNames?.length ?? 320); i++)
         MangaChapterRecord(
           id: i,
           mangaId: mangaId,
           data: BackupChapter(
             url: i == 0 ? 'book/0.cbz' : 'book/$i',
-            name: '章节 $i',
+            name: chapterNames?[i] ?? '章节 $i',
             chapterNumber: (i + 1 + (i >= 50 ? 3 : 0)).toDouble(),
-            read: complete || i == 1 || i == 2,
+            read: complete || chapterNames == null && (i == 1 || i == 2),
             bookmark: bookmarks[i] ?? false,
             lastPageRead: i == 1 ? 7 : 0,
           ),
@@ -186,9 +190,10 @@ void main() {
   late _Workspace workspace;
   Future<void> open(WidgetTester tester, {
     bool complete = false, bool connected = false, bool recent = false, bool downloadedOnly = false, String? cover,
-    CampusPalette? palette,
+    CampusPalette? palette, List<String>? chapterNames,
   }) async {
     workspace = _Workspace()
+      ..chapterNames = chapterNames
       ..complete = complete
       ..downloadedOnly = downloadedOnly
       ..recent = recent
@@ -303,6 +308,46 @@ void main() {
     expect(workspace.bookmarks, {0: false});
     expect(find.text('已选 0 章'), findsOneWidget);
   });
+
+  for (final names in const [['第66话'], ['第66话', '第67话', '第68话']]) {
+    testWidgets('详情 ${names.length} 章的按压和多选填色从卡顶连续贴到卡底', (tester) async {
+      final palette = CampusPalette.darkValues.first;
+      await open(tester, chapterNames: names, palette: palette);
+      await tap(tester, '批量管理章节');
+      final card = tester.renderObject<RenderSliver>(find.byType(CampusSliverCard));
+      final fill = find.byWidgetPredicate((w) => w is ColoredBox && w.color == palette.selectedFill);
+      var bottom = 0.0;
+      for (final (i, name) in names.indexed) {
+        final title = find.text(name);
+        final row = find.ancestor(of: title, matching: find.byType(CampusCardRow));
+        final slice = tester.widget<CampusCardRow>(row);
+        expect(slice.first, i == 0);
+        expect(slice.last, i == names.length - 1);
+        expect(slice.radius, 24);
+
+        // 先等按压高亮完全显现，再越过长按阈值触发区间选择。
+        final press = await tester.startGesture(tester.getCenter(title));
+        await tester.pump(kPressTimeout);
+        await tester.pump(const Duration(milliseconds: 250));
+        final ink = find.ancestor(of: title, matching: find.byType(InkWell));
+        final box = tester.renderObject<RenderBox>(ink);
+        final context = tester.element(ink);
+        expect(Material.of(context), paints..rect(rect: Offset.zero & box.size, color: Theme.of(context).highlightColor));
+        expect(box.localToGlobal(Offset.zero, ancestor: card), Offset(0, bottom));
+        expect(box.size.width, card.constraints.crossAxisExtent);
+        expect(box.size.height, greaterThanOrEqualTo(60));
+        final pressed = tester.getRect(ink);
+        bottom += box.size.height;
+
+        await tester.pump(kLongPressTimeout);
+        await press.up();
+        await tester.pumpAndSettle();
+        expect(tester.getRect(find.descendant(of: row, matching: fill)), pressed);
+      }
+      expect(bottom, card.geometry!.scrollExtent);
+      expect(find.text('已选 ${names.length} 章'), findsOneWidget);
+    });
+  }
 
   testWidgets('章节多选长按从最近选中项向前补齐连续区间', (tester) async {
     await open(tester);
@@ -548,7 +593,10 @@ void main() {
 
   testWidgets('详情批量选择与预览多选共用读标记、书签和下载操作', (tester) async {
     await open(tester, connected: true);
+    final first = find.byType(CampusCardRow).first;
+    final height = tester.getSize(first).height;
     await tap(tester, '批量管理章节');
+    expect(tester.getSize(first).height, height, reason: '勾选标记替换下载按钮后，章节不能变矮');
     expect(find.text('已选 0 章'), findsOneWidget);
     await tap(tester, '全选');
     expect(find.text('已选 50 章'), findsOneWidget);

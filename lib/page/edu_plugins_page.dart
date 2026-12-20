@@ -536,7 +536,7 @@ class _EduPluginsPageState extends State<EduPluginsPage> {
           // 投稿入口只在开发者模式下（人工决策见文件头 12-04 15:27:04）。
           if (developer) ...[
             const SliverToBoxAdapter(child: SizedBox(height: CampusGap.large)),
-            SliverToBoxAdapter(child: CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: ListTile(
+            SliverToBoxAdapter(child: CampusSurface(padding: EdgeInsets.zero, child: ListTile(
               contentPadding: const EdgeInsets.symmetric(horizontal: 20),
               leading: const CampusIcon(CampusIcons.sourceCode),
               title: const Text('写一个插件'),
@@ -767,7 +767,7 @@ class _EduPluginDetailPageState extends State<EduPluginDetailPage> {
           ],
           const SizedBox(height: CampusGap.large),
           _SectionTitle('权限'),
-          CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
+          CampusSurface(padding: EdgeInsets.zero, child: Column(children: [
             for (final network in manifest.network) ListTile(
               contentPadding: const EdgeInsets.symmetric(horizontal: 20),
               leading: CampusIcon(CampusIcons.web, color: colors.onSurfaceVariant),
@@ -826,7 +826,7 @@ class _EduPluginDetailPageState extends State<EduPluginDetailPage> {
             ])),
           ],
           const SizedBox(height: CampusGap.large),
-          CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: ListTile(
+          CampusSurface(padding: EdgeInsets.zero, child: ListTile(
             // 删除带图标（12-03 审查：可点的一律带图标，同应用账号页的注销）；删除中图标换成转圈。
             title: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
               _removing ? const SizedBox.square(dimension: 20, child: CampusLoader(size: 20)) : CampusIcon(CampusIcons.delete, color: colors.danger),
@@ -882,7 +882,7 @@ class EduPluginLogsPage extends StatelessWidget {
                         return CampusCardRow(
                           first: index == 0,
                           last: index == logs.length - 1,
-                          child: Padding(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          child: Padding(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: CampusGap.medium), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                             DotSeparatedText('${formatCampusClock(log.at, seconds: true)} · ${_levels[log.level] ?? log.level}', style: TextStyle(fontSize: CampusFontSize.secondary, color: log.level == 'warn' ? colors.attentionText : colors.onSurfaceVariant)),
                             const SizedBox(height: CampusGap.hairline),
                             BalancedText(log.message, style: TextStyle(fontSize: CampusFontSize.body, color: colors.onSurface)),

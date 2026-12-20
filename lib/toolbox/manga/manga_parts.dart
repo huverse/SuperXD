@@ -251,6 +251,7 @@ class MangaTabs extends StatelessWidget {
                         child: Builder(
                           builder: (tab) => InkWell(
                             enableFeedback: false,
+                            borderRadius: BorderRadius.circular(CampusGap.medium),
                             onTap: () {
                               if (!equal) {
                                 Scrollable.ensureVisible(tab, duration: duration, curve: Curves.easeOutCubic, alignment: .5);
@@ -294,7 +295,7 @@ class MangaTabs extends StatelessWidget {
           return SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: CampusGap.tight),
-            child: strip,
+            child: Material(type: MaterialType.transparency, child: strip),
           );
         },
       ),
@@ -442,14 +443,12 @@ class MangaBrowseSection<T> extends StatelessWidget {
               ),
             ),
           CampusSliverCard(
-            inset: 0,
             sliver: CampusAnimatedSliverList<T>(
               items: items,
               keyOf: keyOf,
               itemBuilder: (context, item, index, count) => CampusCardRow(
                 first: index == 0,
                 last: index + 1 == count,
-                inset: 0,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [

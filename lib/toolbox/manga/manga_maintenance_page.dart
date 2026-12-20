@@ -147,11 +147,15 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
 
   String _time(DateTime instant) => formatCampusRelative(instant.toUtc().toIso8601String());
 
-  Widget _toggle(String label, bool value, ValueChanged<bool> change) =>
-      CampusSwitchTile(contentPadding: EdgeInsets.zero, title: Text(label), value: value, onChanged: change);
+  Widget _toggle(String label, bool value, ValueChanged<bool> change) => CampusSwitchTile(
+    contentPadding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+    title: Text(label),
+    value: value,
+    onChanged: change,
+  );
 
   Widget _choice(String label, int value, Map<int, String> choices, ValueChanged<int> change) => Padding(
-    padding: EdgeInsets.only(top: campusFieldGap(context), bottom: CampusGap.small),
+    padding: EdgeInsets.fromLTRB(CampusGap.large, campusFieldGap(context), CampusGap.large, CampusGap.small),
     child: CampusMenuField(
       label: label,
       value: value,
@@ -168,7 +172,7 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         CampusSurface(
-          padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+          padding: EdgeInsets.zero,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -204,7 +208,7 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
               _toggle('仅 Wi-Fi', p.wifiOnly, (v) => _save(p.copyWith(wifiOnly: v))),
               if (p.wifiOnly)
                 Padding(
-                  padding: const EdgeInsets.only(bottom: CampusGap.small),
+                  padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
                   child: Text(
                     '仅在启动时检查 Wi-Fi，网络切换后可能使用移动数据。',
                     style: TextStyle(fontSize: CampusFontSize.secondary, color: CampusPalette.of(context).onSurfaceVariant),
@@ -215,7 +219,7 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
         ),
         const SizedBox(height: CampusGap.medium),
         CampusSurface(
-          padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+          padding: EdgeInsets.zero,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -228,6 +232,7 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
                   (v) => _save(p.copyWith(backupIntervalHours: v)),
                 ),
               _choice('保留最近备份', p.backupKeepCount, mangaBackupKeepOptions, (v) => _save(p.copyWith(backupKeepCount: v))),
+              const SizedBox(height: CampusGap.small),
             ],
           ),
         ),
@@ -286,9 +291,9 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
   Widget _entry(MangaAutoBackupEntry entry) => CampusSurface(
     key: ValueKey(entry.fileName),
     margin: const EdgeInsets.only(top: CampusGap.small),
-    padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium),
+    padding: EdgeInsets.zero,
     child: ListTile(
-      contentPadding: EdgeInsets.zero,
+      contentPadding: const EdgeInsets.symmetric(horizontal: CampusGap.medium),
       leading: _fileName == entry.fileName ? const CampusLoader(size: 24) : const CampusIcon(CampusIcons.restore),
       title: Text(_time(entry.createdAt)),
       subtitle: Text('${entry.mangaCount} 本，${entry.chapterCount} 章，${(entry.bytes / 1024).ceil()} KiB'),

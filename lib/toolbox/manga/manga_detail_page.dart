@@ -1011,7 +1011,10 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                     child: CustomScrollView(
                       controller: _scroll,
                       slivers: [
-                        SliverToBoxAdapter(child: _header(book, width >= 411 ? 124 : 120)),
+                        SliverToBoxAdapter(
+                          // 作者和快捷操作的按压反馈都画在头图之上。
+                          child: Material(type: MaterialType.transparency, child: _header(book, width >= 411 ? 124 : 120)),
+                        ),
                         if (book == null)
                           const SliverToBoxAdapter(child: Center(child: CampusLoader(size: 20)))
                         else ...[
@@ -1220,7 +1223,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                 width: width,
                 height: width * 1.5,
                 decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: BorderRadius.circular(CampusGap.medium),
                   boxShadow: [
                     BoxShadow(color: Colors.black.withValues(alpha: .18), blurRadius: 24, offset: const Offset(0, 8)),
                   ],
@@ -1249,6 +1252,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                     ),
                     for (final creator in creators)
                       InkWell(
+                        borderRadius: BorderRadius.circular(CampusGap.small),
                         onTap: _busy || _selecting ? null : () => _search(creator),
                         child: Row(spacing: CampusGap.tight, children: [
                           CampusIcon(CampusIcons.search, size: 16, color: palette.accentText),
@@ -1268,9 +1272,8 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
               ),
             ],
           ),
-          if (book != null && !_selecting) Material(
-            type: MaterialType.transparency,
-            child: Row(
+          if (book != null && !_selecting)
+            Row(
               spacing: CampusGap.tight,
               children: [
                 action(book.favorite ? '已入架' : '加入书架', CampusIcons.favorite, () => _favorite(book), selected: book.favorite),
@@ -1282,7 +1285,6 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                 )),
               ],
             ),
-          ),
         ],
       ),
     );
@@ -1370,7 +1372,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
               Material(
                 type: MaterialType.transparency,
                 child: InkWell(
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: BorderRadius.circular(CampusGap.medium),
                   onTap: _busy || _selecting ? null : () => _notes(book),
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
@@ -1455,11 +1457,13 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         itemBuilder: (context, chapter, index, count) => _chapterRow(chapter, index, count),
       );
     }
+    // 还有下一页时，卡片在加载行结束，已加载的最后一章仍是中间行。
+    final itemCount = _count + (_hasNext ? 1 : 0);
     return SliverList.builder(
-      itemCount: _count + (_hasNext ? 1 : 0),
+      itemCount: itemCount,
       itemBuilder: (context, index) {
         final chapter = _at(index);
-        if (chapter != null) return _chapterRow(chapter, index, _count);
+        if (chapter != null) return _chapterRow(chapter, index, itemCount);
         final start = index ~/ _pageSize * _pageSize;
         final failed = start == _failedPage;
         if (!failed && _loadingPage == null && !_busy) {
@@ -1480,7 +1484,10 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   }
 
   Widget _chapterRow(MangaChapterRecord chapter, int index, int count) {
+    const checkSize = 22.0;
     final selected = _selected.containsKey(chapter.id);
+    final offline = _offline.contains(chapter.id);
+    final hasDownload = _connected || offline;
     final group = chapter.scanlatorLabel;
     final previous = _at(index - 1);
     final gap = _filtered || _filter.sort != MangaChapterSort.number
@@ -1521,7 +1528,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                 child: Container(
                   color: selected ? palette.selectedFill : null,
                   constraints: const BoxConstraints(minHeight: 60),
-                  padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.tight, CampusGap.small, CampusGap.tight),
+                  padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.small, CampusGap.small, CampusGap.small),
                   child: Row(
                     children: [
                       Expanded(
@@ -1557,10 +1564,13 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                         CampusIcon(CampusIcons.bookmark, size: 16, color: palette.attentionText, semanticLabel: '已加书签'),
                       if (_selecting)
                         Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: CampusGap.small),
+                          // 多选时保留下载按钮的宽高，避免长列表每行缩短后滚动位置跳动。
+                          padding: hasDownload
+                              ? const EdgeInsets.all((kMinInteractiveDimension - checkSize) / 2)
+                              : const EdgeInsets.symmetric(horizontal: CampusGap.small),
                           child: Container(
-                            width: 22,
-                            height: 22,
+                            width: checkSize,
+                            height: checkSize,
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
                               color: selected ? palette.accent : null,
@@ -1569,11 +1579,11 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                             child: selected ? const CampusIcon(CampusIcons.check, size: 16, color: Colors.white) : null,
                           ),
                         )
-                      else if (_connected || _offline.contains(chapter.id))
+                      else if (hasDownload)
                         MangaChapterDownloadButton(
                           key: ValueKey(chapter.id),
                           chapterId: chapter.id,
-                          offline: _offline.contains(chapter.id),
+                          offline: offline,
                           enabled: !_busy,
                         ),
                     ],

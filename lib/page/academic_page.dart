@@ -193,7 +193,7 @@ class _AcademicPageState extends State<AcademicPage> {
           // 等你来选的教务课表（自动同步留下的）：随时打开，同打扰时机里弹的那一个。
           if (autoSync != null && autoSync.held.isNotEmpty) ...[
             const SizedBox(height: 16),
-            CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
+            CampusSurface(padding: EdgeInsets.zero, child: Column(children: [
               for (final held in autoSync.held)
                 ListTile(
                   contentPadding: rowPadding,
@@ -210,13 +210,13 @@ class _AcademicPageState extends State<AcademicPage> {
             ])),
           ],
           const SizedBox(height: 16),
-          CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
+          CampusSurface(padding: EdgeInsets.zero, child: Column(children: [
             // 各项数据的入口来自学业功能登记（academic_catalog.dart）。
             for (final feature in academicFeatures)
               ListTile(contentPadding: rowPadding, leading: CampusIcon(feature.icon), title: Text(feature.title), trailing: const CampusIcon(CampusIcons.next), onTap: () => _open(feature.path)),
           ])),
           const SizedBox(height: 16),
-          CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
+          CampusSurface(padding: EdgeInsets.zero, child: Column(children: [
             // 同步：原地显示进行到哪一步，同步中不能再点。这是个动作、不推入新页，行尾不画「›」（同 iOS、鸿蒙设置里的动作行），
             // 同步中行尾是较长同步用的利萨茹曲线（设计语言第 8 节）。
             ListTile(

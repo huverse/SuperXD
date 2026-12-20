@@ -70,5 +70,5 @@
 - manga_reader_controller_test.dart 检查底图调度、预热交接、预取和句柄上限、进度和无痕切换、请求取消、失败重试与退出清理。
 - manga_reader_layout_test.dart 核对原图定位、旋转与镜像、双页顺序、拆页中缝、缩放边界、连续阅读首尾、短页铺满、失败页与页间位移、可见瓦片预算。
 - manga_reader_ui_test.dart 覆盖两处阅读入口、重试与验证按钮对比度、单手缩放、边缘翻页、末组完读、进度条、自动滚动与暂停、折叠屏双页绘制与纠偏、无痕、方向租约和生命周期。
-- manga_detail_checks.dart 补充阅读器返回时按钮可用性、窄屏大字号、跨页缺章、筛选、已读文字对比度、吸顶书名、章节手势、区间多选、标记此前已读与笔记保护。manga_library_checks.dart 检查共用列表的搜索防抖、分页、旧结果丢弃与批量下载。
+- manga_detail_checks.dart 补充阅读器返回时按钮可用性、窄屏大字号、跨页缺章、筛选、已读文字对比度、吸顶书名、单章与多章卡片首尾按压和选中边界、章节手势、区间多选、标记此前已读与笔记保护。manga_library_checks.dart 检查共用列表的搜索防抖、分页、旧结果丢弃与批量下载。
 - 框架注册和显隐规则见 toolbox_submodule_test.dart。三端备份排除见 legal_page_test.dart，鸿蒙导出白名单见 test_toolbox_files.mjs。
