@@ -71,9 +71,19 @@ final class MangaDownloadQueue {
 
   Future<void>? _startup;
 
-  Future<void> start() => _startup ??= _initialize();
+  Future<void> start({bool deferExternalCleanup = false}) => _startup ??= _initialize(deferExternalCleanup);
 
-  Future<void> _initialize() async {
+  bool _deferredCleanup = false;
+
+  Future<void> resumeReadCleanup() => _serial.synchronized(() async {
+    if (!_deferredCleanup || _closing != null) return;
+    _deferredCleanup = false;
+    await _cleanDueChapters();
+  });
+
+  Future<bool> canPublish() => _store.canPublish();
+
+  Future<void> _initialize(bool deferExternalCleanup) async {
     _settings = await _gate(_db.moduleSettings);
     _preferences = await _gate(_db.downloadPreferences);
     final downloads = await _gate(_db.downloads);
@@ -102,7 +112,9 @@ final class MangaDownloadQueue {
     }
     if (missing.isNotEmpty) await _gate(() => _db.deleteOfflineChapters(missing));
     await _save(changes);
-    await _cleanDueChapters();
+    // 百宝箱直接清除数据会先打开工作区。此时不能执行到期的外部读后删除。
+    _deferredCleanup = deferExternalCleanup && published.any((item) => item.externalPath != null);
+    if (!_deferredCleanup) await _cleanDueChapters();
     campusLog('[MangaQueue] action=start tasks=${_tasks.length} chapters=${valid.length}');
   }
 
@@ -425,6 +437,8 @@ final class MangaDownloadQueue {
       MangaErrorCode.timeout => '下载超时',
       MangaErrorCode.restricted => '图源访问受限',
       MangaErrorCode.corrupt => '下载内容不完整或格式异常',
+      MangaErrorCode.externalStorageUnavailable => '外部存储目录不可用，请检查授权',
+      MangaErrorCode.conflict => '外部目录已有同名章节',
       _ => '下载失败，请检查图源和剩余空间',
     };
     return task.copyWith(
@@ -595,6 +609,9 @@ final class MangaDownloadQueue {
       () => _store.publish(
         chapterId: id,
         mangaId: chapter.mangaId,
+        sourceName: chapter.sourceName,
+        mangaTitle: chapter.mangaTitle,
+        chapterName: chapter.chapterName,
         pageCount: pages.length,
         asCbz: asCbz,
         layouts: layouts,
@@ -657,7 +674,9 @@ final class MangaDownloadQueue {
   Future<void> _cleanDueChapters() async {
     _cleanup?.cancel();
     if (!_preferences.deleteAfterRead || _closing != null) return;
-    final removed = await _gate(() => _db.takeReadDeletions(_clock().toUtc(), _isReading));
+    final removed = await _gate(() => _db.takeReadDeletions(
+      _clock().toUtc(), _isReading, deleteExternal: _deleteExternalAfterRead,
+    ));
     try {
       await _deleteFiles(removed);
     } finally {
@@ -674,7 +693,18 @@ final class MangaDownloadQueue {
     }
   }
 
+  Future<bool> _deleteExternalAfterRead(MangaOfflineChapter chapter) async {
+    try {
+      await _store.deletePublished(chapter);
+      return true;
+    } catch (error, stack) {
+      _logError('delete_external', error, stack);
+      return false;
+    }
+  }
+
   Future<void> _delete({int? chapterId, int? mangaId}) => _serial.synchronized(() async {
+    (Object, StackTrace)? failure;
     final removed = await _gate(() async {
       final chapters = chapterId == null
           ? await _db.offlineChapters(mangaId: mangaId)
@@ -683,11 +713,25 @@ final class MangaDownloadQueue {
       if (chapters.any((chapter) => _isReading(chapter.chapterId))) {
         throw const MangaRemoteException('请退出阅读后再删除离线章节', code: MangaErrorCode.conflict);
       }
+      // 外部文件先删成功才移除索引。整本删除中途失去授权时只提交已完成的部分。
+      final deleted = <MangaOfflineChapter>[];
+      for (final chapter in chapters) {
+        if (chapter.externalPath == null) continue;
+        try {
+          await _store.deletePublished(chapter);
+          deleted.add(chapter);
+        } catch (error, stack) {
+          failure = (error, stack);
+          break;
+        }
+      }
+      if (failure == null) deleted.addAll(chapters.where((chapter) => chapter.externalPath == null));
       // 在同一次 gate 内核对在读租约并移除索引。随后新读者不会再取得待删除的文件。
-      await _db.deleteOfflineChapters(chapters.map((chapter) => chapter.chapterId));
-      return chapters;
+      if (deleted.isNotEmpty) await _db.deleteOfflineChapters(deleted.map((chapter) => chapter.chapterId));
+      return deleted;
     });
     await _deleteFiles(removed);
+    if (failure case (final error, final stack)) Error.throwWithStackTrace(error, stack);
   });
 
   Future<void> _deleteFiles(List<MangaOfflineChapter> removed) async {
@@ -697,7 +741,7 @@ final class MangaDownloadQueue {
     }
     try {
       for (final chapter in removed) {
-        await _store.deletePublished(chapter);
+        if (chapter.externalPath == null) await _store.deletePublished(chapter);
       }
     } finally {
       if (_onOfflineChanged != null) await _offlineChanged({for (final chapter in removed) chapter.mangaId});

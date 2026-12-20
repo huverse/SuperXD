@@ -438,6 +438,7 @@ final class MangaOfflineChapter {
     required this.publishedAt,
     this.pinned = false,
     this.revision = '',
+    this.externalPath,
   });
   final int chapterId;
   final int mangaId;
@@ -447,6 +448,9 @@ final class MangaOfflineChapter {
   final DateTime publishedAt;
   final bool pinned;
   final String revision;
+
+  /// 从 downloads 开始的外部公共目录相对路径。空值沿用私有离线目录。
+  final String? externalPath;
 }
 
 final class MangaDownloadPreferences {

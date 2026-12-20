@@ -8,6 +8,7 @@
 - manga_challenge.dart 定义手动验证请求和隔离窗口端口。扩展交互标记限定单次重跑、同一图源、同一版本与操作。图源异常和聚合搜索失败可携带请求。
 - manga_ports.dart 定义 MangaOAuthCallbackPort 和图源、页面资源、阅读解码、书架、追踪、备份、归档与脚本仲裁端口。MangaRequest 区分手动读图、预取和隐身。forceRefresh 仅供手动重取在线单页。每步脚本交还槽位后才等待外部操作。
 - manga_ports.dart 的 MangaFilePickerPort 选取文件和目录。MangaPickedFile 和 MangaPickedDirectory 仅对临时副本提供 sessionDirectory，回收使用 discardMangaPickSession。
+- manga_storage_location.dart 定义存储位置、授权目录条目与 MangaExternalStoragePort。MangaExternalStatPort 支持单项查询。MangaExternalPaths 统一相对路径、下载命名和删除白名单。MangaOfflineChapter.externalPath 为空时沿用私有目录。
 - manga_backup.dart 定义冻结基线的备份模型、字段存在性、预检报告、BackupLimits 与独立加密侧车元数据。
 - manga_library_models.dart 定义书架摘要、漫画、分类、章节、历史与追踪记录，界面偏好和筛选条件，以及导入、导出、恢复与审查模型。MangaResume 保存各入口共用的续读章节、页码与重读意图。remoteInstanceId 区分远端、移除源后的离线书与未绑定书目。
 - manga_library_models.dart 的 isMangaImportFile 统一目录筛选，图片格式见 mangaImageExtensions，选择器上限见 mangaPickFileLimit、mangaPickDepthLimit 和 mangaPickByteLimit。

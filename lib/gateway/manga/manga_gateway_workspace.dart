@@ -28,6 +28,7 @@ import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sidecar_models.dart';
+import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
@@ -68,6 +69,7 @@ part 'package:superxd/gateway/manga/manga_webdav_sync.dart';
 Future<MangaWorkspacePort> openMangaGatewayWorkspace(
   Directory baseDirectory, {
   Directory? cacheDirectory,
+  MangaExternalStoragePort? externalStorage,
   required NetworkPolicy? network,
   MangaRemoteVaultPort? vault,
   MangaSourceVault? sourceVault,
@@ -99,6 +101,7 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
   return openLocalMangaWorkspace(
     baseDirectory,
     cacheDirectory: cacheDirectory,
+    externalStorage: externalStorage,
     onMaintenanceChanged: onMaintenanceChanged,
     syncKeyVault: keys,
     onWidgetChanged: onWidgetChanged,
@@ -111,14 +114,14 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
         keys.deleteAll(),
       ]);
     },
-    openRemote: (db, base, cache, covers, gate, isReading, backup, onOfflineChanged) async {
+    openRemote: (db, base, cache, covers, gate, isReading, backup, offline, autoBackup, onOfflineChanged) async {
       final gateway = _RemoteWorkspace(
         db,
         gate,
         cache,
         covers,
         credentials,
-        MangaOfflineStore(base),
+        offline,
         isReading,
         MangaRemoteHttp(
           network: policy,
@@ -135,7 +138,7 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
         client == null ? CampusHttp.publicOnly('manga_tracker') : CampusHttp('manga_tracker', client: client),
         now ?? DateTime.now,
         launchExternal,
-        MangaAutoBackupStore(base),
+        autoBackup,
         onMaintenanceChanged,
         wifiConnected ?? _wifiConnected,
         background,
@@ -150,7 +153,7 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
       try {
         // 无界面维护只在确需下载新章节时对账离线文件。
         if (!background) {
-          await gateway._queue.start();
+          await gateway._queue.start(deferExternalCleanup: externalStorage != null);
           if (policy case final Listenable changes) changes.addListener(gateway._networkChanged);
         }
         return gateway;
@@ -378,6 +381,9 @@ final class _RemoteWorkspace extends _ExtensionService
 
   @override
   Future<int> clearAllSourceSessions() => _gate(_preferences.clearAllSessions);
+
+  @override
+  Future<void> resumeReadCleanup() => _queue.resumeReadCleanup();
 
   @override
   Future<int> clearPageCache() => _gate(_store.clearPageCache);
@@ -698,7 +704,11 @@ final class _RemoteWorkspace extends _ExtensionService
     final chapterId = location.chapterId;
     final offline = await _gate(() => _db.offlineChapter(chapterId));
     if (offline != null && await _store.hasPublished(offline)) {
-      return _store.readerPages(offline, request: request);
+      return _store.readerPages(
+        offline,
+        request: request,
+        retainArchive: (release) => (_archives[chapterId] ??= {}).add(release),
+      );
     }
     // 队列索引与文件可能在点击和开章之间失配。仅限已下载时禁止回退至图源。
     if (location.downloadedOnly) throw const MangaException(MangaErrorCode.restricted, '暂无可读的离线章节');
@@ -840,7 +850,7 @@ final class _RemoteWorkspace extends _ExtensionService
       _testing.clear();
       await Future.wait(bindings.map((binding) => binding.close()));
       await _coverPool.close();
-      _archives.clear();
+      await Future.wait(_archives.keys.toList().map(_releaseArchives));
     }
   }
 }

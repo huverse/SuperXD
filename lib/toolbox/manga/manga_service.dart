@@ -14,6 +14,7 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
+import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/toolbox/download/channel_file_publisher.dart';
@@ -169,6 +170,35 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   void refresh({bool restored = false}) {
     if (restored) _restoreRevision++;
     if (_shutdown == null) notifyListeners();
+  }
+
+  Future<MangaStorageLocation> storageLocation() => workspace.storageLocation();
+
+  Future<MangaImportResult?> pickExternalStorage() => _bindStorage(workspace.pickExternalStorage);
+  Future<MangaImportResult?> bindAppPublicStorage() => _bindStorage(workspace.bindAppPublicStorage);
+
+  Future<MangaImportResult?> _bindStorage(Future<MangaStorageLocation?> Function() bind) async {
+    final location = await bind();
+    if (location == null) return null;
+    if (!location.available) {
+      refresh();
+      return null;
+    }
+    return scanLocal();
+  }
+
+  Future<MangaImportResult> resetStorageLocation() async {
+    await workspace.resetStorageLocation();
+    return scanLocal();
+  }
+
+  Future<MangaImportResult> scanLocal() async {
+    try {
+      return await workspace.scanLocal();
+    } finally {
+      // 绑定与索引分两步完成。扫描失败也要让书架和存储统计回读已生效的目录。
+      refresh();
+    }
   }
 
   Future<int> syncSourceManga(

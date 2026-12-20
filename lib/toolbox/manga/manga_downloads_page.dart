@@ -17,6 +17,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/manga/manga_chapter_download.dart';
 import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
@@ -231,13 +232,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
       case _TaskAction.up || _TaskAction.down:
         await _run(id, () => _workspace.moveDownload(id, action == _TaskAction.up ? -1 : 1));
       case _TaskAction.cancel || _TaskAction.delete:
-        final ok = await showCampusConfirm(
-          context,
-          title: published ? '删除离线章节？' : '取消下载？',
-          message: published ? '删除本章离线副本，保留阅读记录。' : '已下载的临时页会一并删除。',
-          action: published ? '删除' : '取消下载',
-          destructive: true,
-        );
+        final ok = await confirmMangaRemoveDownload(context, published: published);
         if (!mounted || !ok) return;
         await _run(id, () async {
           if (published) {
@@ -491,7 +486,7 @@ final mangaQuotaOptions = Map<int, String>.unmodifiable({
 Future<bool> confirmMangaDeleteAfterRead(BuildContext context) => showCampusConfirm(
   context,
   title: '开启读后删除？',
-  message: '读完后自动删除离线副本，保留有书签、已固定和正在阅读的章节。',
+  message: '读完后自动删除离线副本（含外部下载），保留有书签、已固定和正在阅读的章节。',
   action: '开启',
   destructive: true,
 );

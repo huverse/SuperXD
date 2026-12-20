@@ -25,8 +25,10 @@ const mangaVisibleChapterSql = '''
           WHERE e.manga_id=chapter.manga_id AND e.scanlator=cs.scanlator)
     ))''';
 
+// 外部归档按需枚举，0 代表已扫描到文件。仅从备份恢复的占位章仍为 NULL。
+const mangaLocalChapterSql = 'chapter.page_count>=0';
 const mangaOfflineChapterSql = '''
-  ((m.source_id='0' AND chapter.page_count>0) OR
+  ((m.source_id='0' AND $mangaLocalChapterSql) OR
     EXISTS (SELECT 1 FROM offline_chapter o WHERE o.chapter_id=chapter.id))''';
 
 final _chapterNumber = RegExp(r'^第?(\d+(?:\.\d+)?)[话章回]?$');

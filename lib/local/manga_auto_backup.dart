@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
@@ -8,21 +9,76 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
+import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/local/manga_backup_service.dart';
 import 'package:superxd/local/manga_database.dart';
+import 'package:superxd/local/manga_external_cache.dart';
 import 'package:superxd/local/manga_local_files.dart';
 
 const _invalid = FormatException('私有备份清单损坏');
 final _filename = RegExp(r'^auto_[0-9]{1,20}_[a-f0-9]{8}\.tachibk$');
+final _manual = RegExp(r'^manga_[a-f0-9-]{36}\.tachibk$');
 final _digest = RegExp(r'^[a-f0-9]{64}$');
+
+typedef _Mirror = ({String name, String hash, int bytes});
+
+/// 当前绑定的一份私有清单，按发布顺序轮转，不能凭用户文件的名字或修改时间认领。
+final class _Mirrors {
+  _Mirrors(this.target);
+  final String target;
+  int keep = 10;
+  final pending = <String>[];
+  final written = <_Mirror>[];
+
+  static Future<_Mirrors> read(File file, String target) async {
+    final index = _Mirrors(target);
+    if (await localType(file.path) == FileSystemEntityType.notFound) return index;
+    final data = jsonDecode(utf8.decode(await readLocalFile(file, 16 << 10))) as Map<String, Object?>;
+    if (data['target'] != target) return index;
+    final pending = data['pending'] as List<Object?>;
+    final written = data['written'] as List<Object?>;
+    index.keep = data['keep'] as int;
+    if (index.keep < 1 || index.keep > 10 || pending.length > 10 || written.length > 10) throw _invalid;
+    final seen = <String>{};
+    for (final name in pending.cast<String>()) {
+      if (!_filename.hasMatch(name) || !seen.add(name)) throw _invalid;
+      index.pending.add(name);
+    }
+    for (final row in written) {
+      if (row case [String name, String hash, int bytes]
+          when (_filename.hasMatch(name) || _manual.hasMatch(name)) &&
+              seen.add(name) &&
+              _digest.hasMatch(hash) &&
+              bytes > 0 &&
+              bytes <= const BackupLimits().maxCompressedBytes) {
+        index.written.add((name: name, hash: hash, bytes: bytes));
+      } else {
+        throw _invalid;
+      }
+    }
+    return index;
+  }
+
+  Map<String, Object> toJson() => {
+    'target': target,
+    'keep': keep,
+    'pending': pending.take(keep).toList(),
+    'written': [
+      for (final item in written) [item.name, item.hash, item.bytes],
+    ],
+  };
+}
 
 /// 工作区串行执行创建、预检和删除。系统唤醒只读独立的原子调度快照。
 final class MangaAutoBackupStore {
-  MangaAutoBackupStore(this._base, {this.beforeVerify});
+  MangaAutoBackupStore(this._base, {this.beforeVerify, this.externalStorage, this.externalCache});
   final Directory _base;
   final Future<void> Function(File)? beforeVerify;
+  final MangaExternalStoragePort? externalStorage;
+  final MangaExternalCache? externalCache;
   Directory get _directory => Directory(p.join(_base.path, 'autobackup'));
   File get _index => File(p.join(_directory.path, 'index.json'));
+  File get _mirrors => File(p.join(_directory.path, 'mirrors.json'));
   File get _schedule => File(p.join(_base.path, 'maintenance_schedule.json'));
 
   Future<MangaMaintenancePreferences> readSchedule() async {
@@ -164,8 +220,110 @@ final class MangaAutoBackupStore {
         campusLog('[MangaBackup] action=prune errorType=${error.runtimeType}\n$stack');
       }
     }
+    if (keepGoing?.call() != false) {
+      await _mirror(automatic: entry, keepCount: keep, keepGoing: keepGoing);
+    }
     return entry;
   }
+
+  /// 仅接收 exportBackup 已复检的标准包，侧车和 WebDAV 暂存文件不经过这里。
+  Future<void> mirrorExport(File source, {required int keepCount}) => _mirror(manual: source, keepCount: keepCount);
+
+  /// 独立后台引擎可能没有目录通道。仅补写同一绑定下明确登记且仍在私有清单中的文件。
+  Future<void> resumeMirrors() => _mirror();
+
+  Future<void> _mirror({
+    MangaAutoBackupEntry? automatic,
+    File? manual,
+    int? keepCount,
+    bool Function()? keepGoing,
+  }) async {
+    final port = externalStorage;
+    if (port == null) return;
+    try {
+      if (keepCount == null && await localType(_mirrors.path) == FileSystemEntityType.notFound) return;
+      final location = await port.currentLocation();
+      final binding = location.bindingId ?? location.displayPath;
+      if (location.mode != MangaStorageMode.external || binding.isEmpty) return;
+      if (!location.available && (automatic == null || location.bindingId == null)) return;
+      await _directory.create(recursive: true);
+      await checkLocalDirectory(_directory);
+      final index = await _Mirrors.read(_mirrors, sha256.convert(utf8.encode(binding)).toString());
+      if (keepCount != null) index.keep = keepCount.clamp(1, 10);
+      if (automatic != null) {
+        index.pending.insert(0, automatic.fileName);
+        // 写入前先登记，进程中断也只补当前目录。重启后不覆盖任何同名文件。
+        await _replace(_mirrors, index.toJson());
+      }
+      if (!location.available || (index.pending.isEmpty && manual == null)) return;
+      Future<void> publish(File source, _Mirror item) async {
+        final path = ['autobackup', item.name];
+        if (await port.exists(path)) return;
+        await port.writeFile(path, source);
+        index.written.insert(0, item);
+      }
+
+      if (index.pending.isNotEmpty) {
+        final entries = {for (final entry in await list()) entry.fileName: entry};
+        final available = manual == null ? index.keep : index.keep - 1;
+        for (final name in index.pending.take(available).toList().reversed) {
+          if (keepGoing?.call() == false) return;
+          final entry = entries[name];
+          if (entry == null) continue;
+          final file = File(p.join(_directory.path, name));
+          final item = (name: name, hash: entry.sha256, bytes: entry.bytes);
+          if (name == automatic?.fileName || await _matches(file, item)) await publish(file, item);
+        }
+        index.pending.clear();
+      }
+      if (manual != null) {
+        final name = p.basename(manual.path);
+        if (!_manual.hasMatch(name)) throw _invalid;
+        final bytes = await checkLocalFile(manual, const BackupLimits().maxCompressedBytes);
+        await publish(manual, (
+          name: name,
+          hash: (await sha256.bind(manual.openRead()).first).toString(),
+          bytes: bytes,
+        ));
+      }
+      final obsolete = index.written.skip(index.keep).toList();
+      if (obsolete.isNotEmpty) index.written.length = index.keep;
+      await _replace(_mirrors, index.toJson());
+      if (obsolete.isEmpty || keepGoing?.call() == false) return;
+      final cache = externalCache ?? MangaExternalCache(port, Directory(p.join(_base.path, 'cache', 'ext_bridge')));
+      for (final old in obsolete) {
+        if (keepGoing?.call() == false) return;
+        try {
+          final path = ['autobackup', old.name];
+          final file = await port.lookupEntry(path);
+          if (file == null || file.isDirectory || file.size != old.bytes) continue;
+          final lease = await cache.acquire(file);
+          try {
+            if (!await _matches(lease.file, old)) continue;
+            final latest = await port.lookupEntry(path);
+            if (latest != null &&
+                !latest.isDirectory &&
+                latest.size == old.bytes &&
+                latest.modifiedMs == file.modifiedMs) {
+              await port.deleteEntry(path);
+            }
+          } finally {
+            await lease.release();
+          }
+        } catch (error, stack) {
+          campusLog('[MangaBackup] action=prune_mirror errorType=${error.runtimeType}\n$stack');
+        }
+      }
+    } catch (error, stack) {
+      // 已提交的私有清单和已验证的导出文件始终有效。
+      campusLog('[MangaBackup] action=mirror errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  static Future<bool> _matches(File file, _Mirror item) async =>
+      await localType(file.path) == FileSystemEntityType.file &&
+      await file.length() == item.bytes &&
+      (await sha256.bind(file.openRead(0, item.bytes)).first).toString() == item.hash;
 
   Future<void> _remove(MangaAutoBackupEntry entry) async {
     final file = File(p.join(_directory.path, entry.fileName));

@@ -15,6 +15,14 @@ import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
+Future<bool> confirmMangaRemoveDownload(BuildContext context, {required bool published}) => showCampusConfirm(
+  context,
+  title: published ? '删除离线章节？' : '取消下载？',
+  message: published ? '删除本章离线副本（包括外部目录中的下载），保留阅读记录。' : '已下载的临时页会一并删除。',
+  action: published ? '删除' : '取消下载',
+  destructive: true,
+);
+
 /// 详情与书架共用，按选择顺序、书内话号填满本轮可用队列。
 Future<bool> downloadUnreadManga(BuildContext context, MangaWorkspacePort workspace, Iterable<int> mangaIds) async {
   try {
@@ -159,13 +167,7 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
       if (!mounted || remove != true) return;
     }
     if (delete || status == MangaDownloadStatus.queued || status == MangaDownloadStatus.resolving) {
-      final confirmed = await showCampusConfirm(
-        context,
-        title: delete ? '删除离线章节？' : '取消下载？',
-        message: delete ? '删除本章离线副本，保留阅读记录。' : '已下载的临时页会一并删除。',
-        action: delete ? '删除' : '取消下载',
-        destructive: true,
-      );
+      final confirmed = await confirmMangaRemoveDownload(context, published: delete);
       if (!mounted || !confirmed || widget.chapterId != id) return;
     }
     setState(() => _busy = true);

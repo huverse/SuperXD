@@ -166,11 +166,8 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     final service = widget.service;
     setState(() => _scanning = true);
     try {
-      final result = await service.workspace.scanLocal();
-      service.refresh();
-      if (!mounted || !widget.active) return;
-      final skipped = result.skipped == 0 ? '' : '，跳过 ${result.skipped} 项';
-      showCampusToast(context, '共 ${result.mangaCount} 本，${result.chapterCount} 章$skipped');
+      final result = await service.scanLocal();
+      if (mounted && widget.active) showMangaScanResult(context, result);
     } catch (error, stack) {
       if (mounted) showMangaError(context, error, stack, message: '重扫本地文件失败');
     } finally {

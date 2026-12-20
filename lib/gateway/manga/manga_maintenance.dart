@@ -109,7 +109,7 @@ mixin _Maintenance on _SearchMigration, _TrackerService {
         final ok = await attempt('书架更新', () async {
           bool canDownload() =>
               prefs.autoDownloadNewChapters && (!campusIsIos || !_background && (_isForeground?.call() ?? true));
-          final before = canDownload() ? await _gate(_db.highestChapterId) : null;
+          final before = canDownload() && await _queue.canPublish() ? await _gate(_db.highestChapterId) : null;
           var remaining = 20;
           Future<void> enqueue(int mangaId) async {
             if (before == null || !canDownload() || remaining == 0 || !canStart() || !canUpdate()) return;

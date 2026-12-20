@@ -20,6 +20,7 @@ import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sidecar_models.dart';
+import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
@@ -36,6 +37,7 @@ part 'package:superxd/local/manga_shelf_insights.dart';
 
 const _defaultCategoryName = '默认';
 const _localSourceName = '本地';
+const mangaLocalPreviewLimit = 10;
 
 typedef MangaReaderLocation = ({
   int chapterId,
@@ -249,7 +251,7 @@ final class MangaDatabase {
     _database ??= await databaseFactory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 10,
+        version: 11,
         rollbackActiveTransactionOnOpen: true,
         onConfigure: (database) async {
           await database.execute('PRAGMA foreign_keys = ON');
@@ -289,6 +291,7 @@ final class MangaDatabase {
             await _addColumns(database, 'manga_update_pref', _updateColumns);
           }
           if (from < 10) await _addColumns(database, 'manga_plugin_repo', _repoColumns);
+          if (from < 11) await _addColumns(database, 'offline_chapter', const [_externalPathColumn]);
         },
       ),
     );
@@ -507,7 +510,7 @@ final class MangaDatabase {
         FROM $source
         ${history ? 'CROSS JOIN history h ON h.chapter_id=chapter.id AND h.read_at>0' : ''}
         WHERE $book=? AND $_readable
-          ${offline && !downloaded ? 'AND chapter.page_count>0' : ''}
+          ${offline && !downloaded ? 'AND $mangaLocalChapterSql' : ''}
           ${unread ? 'AND chapter.is_read=0' : ''}
           ${after == null ? '' : 'AND (chapter.chapter_number,chapter.id)>(?,?)'}
         ORDER BY ${history ? 'h.read_at DESC,chapter.id DESC' : 'chapter.chapter_number,chapter.id'} LIMIT 1''',
@@ -686,6 +689,7 @@ final class MangaDatabase {
     required List<MangaReaderPageDescriptor> pages,
     required String revision,
     Future<void> Function()? onClose,
+    bool cacheLocalPreview = false,
     MangaChapterFilter filter = const MangaChapterFilter(
       sort: MangaChapterSort.number,
     ),
@@ -699,7 +703,17 @@ final class MangaDatabase {
       [chapterId],
     );
     if (rows.isEmpty) throw StateError('章节不存在');
-    final row = rows.single;
+    var row = rows.single;
+    if (cacheLocalPreview && row['page_count'] == 0) {
+      // 外部归档扫描时只记录位置。首次正常打开后补足页数和预览，隐身及预取不写库。
+      final preview = {
+        'page_count': pages.length,
+        'page_names': jsonEncode([for (final page in pages.take(mangaLocalPreviewLimit)) page.name]),
+      };
+      row = {...row, ...preview};
+      checkMangaRow(row);
+      await raw.update('chapter', preview, where: 'id=? AND page_count=0', whereArgs: [chapterId]);
+    }
     final chapter = _chapterRecord(row);
     // 当前章可能刚标为已读而不再符合筛选。以其排序键和主键为游标，各方向仅取一章。
     final sort = _chapterSort(filter);
@@ -1265,7 +1279,7 @@ MangaChapterRecord _chapterRecord(Map<String, Object?> row) =>
       mangaId: row['manga_id'] as int,
       data: chapterFromRow(row),
       offline: row['offline'] == 1,
-      pageCount: row['page_count'] as int?,
+      pageCount: row['page_count'] == 0 ? null : row['page_count'] as int?,
       pageNames: mangaRowStrings(row['page_names']),
     );
 

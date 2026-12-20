@@ -75,6 +75,7 @@ class MangaSettingRow extends StatelessWidget {
     required this.icon,
     required this.label,
     this.summary,
+    this.wrapSummary = false,
     this.subtitle,
     this.subtitleMaxLines,
     this.attention = false,
@@ -85,6 +86,7 @@ class MangaSettingRow extends StatelessWidget {
   final IconData icon;
   final String label;
   final String? summary;
+  final bool wrapSummary;
   final String? subtitle;
   final int? subtitleMaxLines;
   final bool attention;
@@ -98,6 +100,7 @@ class MangaSettingRow extends StatelessWidget {
     final name = BalancedText(label, style: text.bodyLarge);
     final status = summary;
     final secondary = text.bodyMedium?.copyWith(color: palette.onSurfaceVariant);
+    final detail = attention ? secondary?.copyWith(color: palette.attentionText) : secondary;
     final content = subtitle == null
         ? name
         : Column(
@@ -107,18 +110,22 @@ class MangaSettingRow extends StatelessWidget {
             children: [
               name,
               if (subtitleMaxLines == null)
-                campusDottedText(subtitle!, style: secondary, plain: (line) => BalancedText(line, style: secondary))
+                campusDottedText(subtitle!, style: detail, plain: (line) => BalancedText(line, style: detail))
               else
-                Text(subtitle!, style: secondary, maxLines: subtitleMaxLines, overflow: TextOverflow.ellipsis),
+                Text(subtitle!, style: detail, maxLines: subtitleMaxLines, overflow: TextOverflow.ellipsis),
             ],
           );
     return Semantics(
+      container: wrapSummary,
       button: onTap == null ? null : true,
       child: InkWell(
         onTap: onTap,
         child: Container(
           constraints: const BoxConstraints(minHeight: 56),
-          padding: EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: subtitle == null ? CampusGap.tight : CampusGap.small),
+          padding: EdgeInsets.symmetric(
+            horizontal: CampusGap.large,
+            vertical: subtitle == null && !wrapSummary ? CampusGap.tight : CampusGap.small,
+          ),
           child: LayoutBuilder(
             builder: (context, box) {
               final trailingReserve = (trailing != null || onTap != null) ? 20.0 + CampusGap.tight : 0.0;
@@ -127,13 +134,27 @@ class MangaSettingRow extends StatelessWidget {
               final maxStatus = subtitle == null
                   ? math.max(remaining, math.min(68.0, available / 2))
                   : math.max(68.0, math.min(available * 0.42, 148.0));
+              // 目录路径与子目录列表必须完整可读。和标签同排放不下时，改在下一行显示。
+              final stacked = wrapSummary && status != null &&
+                  (subtitle != null || campusTextWidth(context, status, style: secondary) > remaining);
               return Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
                   CampusIcon(icon, color: palette.primary),
                   const SizedBox(width: CampusGap.medium),
-                  Expanded(child: content),
-                  if (status != null) ...[
+                  Expanded(
+                    child: stacked
+                        ? Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            spacing: CampusGap.hairline,
+                            children: [
+                              content,
+                              campusDottedText(status, style: secondary, plain: (line) => Text(line, style: secondary)),
+                            ],
+                          )
+                        : content,
+                  ),
+                  if (status != null && !stacked) ...[
                     const SizedBox(width: CampusGap.small),
                     ConstrainedBox(
                       constraints: BoxConstraints(maxWidth: maxStatus),
