@@ -1,6 +1,7 @@
 // dart run tool/manga_catalog.dart --input 配置.json --packages 包目录 --output 暂存目录
 //   --signing-key 仓库外私钥.pem (--previous 上次签名目录.json | --first) [--base-url 发布目录地址]
-// 配置含 version、publishedAt、baseUrl（命令行可覆盖），可选 expiresAt 和 withdrawn（{id,version} 列表）。
+//   [--third-party --key-id 标识]
+// 配置含 version、publishedAt、baseUrl（命令行可覆盖），可选 name、website、expiresAt 和 withdrawn（{id,version} 列表）。
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -24,10 +25,16 @@ Future<MangaExtensionCatalog> buildMangaCatalog({
   required Directory output,
   required List<SigningKey> signers,
   List<TrustedSigningKey> keys = trustedSigningKeys,
+  bool thirdParty = false,
   Uint8List? previous,
   String? baseUrl,
 }) async {
-  final old = previous == null ? null : await checkMangaCatalog(previous, keys: keys);
+  // 续签时用本次私钥对应的公钥核对上一版，不能采信旧文件自己声明的公钥。
+  final verificationKeys = thirdParty ? [for (final signer in signers) signer.trusted] : keys;
+  if (thirdParty && verificationKeys.any((key) => !key.contents.contains(SignedContent.mangaPlugin))) {
+    throw const FormatException('签名钥未授权签发漫画目录');
+  }
+  final old = previous == null ? null : await checkMangaCatalog(previous, keys: verificationKeys);
   final version = config['version'];
   if (version is! int || version <= (old?.version ?? 0)) throw const FormatException('目录版本必须增加');
   final base = baseUrl ?? config['baseUrl'];
@@ -93,13 +100,21 @@ Future<MangaExtensionCatalog> buildMangaCatalog({
   final payload = utf8.encode(jsonEncode({
     'format': 1,
     'version': version,
+    if (config['name'] != null) 'name': config['name'],
+    if (config['website'] != null) 'website': config['website'],
     'publishedAt': config['publishedAt'],
     if (config['expiresAt'] != null) 'expiresAt': config['expiresAt'],
     'plugins': entries,
   }));
   MangaExtensionCatalog.decode(payload);
-  final bytes = utf8.encode(jsonEncode(await sealSignedEnvelope(payload, SignedContent.mangaPlugin, signers)));
-  final catalog = await checkMangaCatalog(bytes, keys: keys);
+  final envelope = await sealSignedEnvelope(payload, SignedContent.mangaPlugin, signers);
+  if (thirdParty) {
+    envelope['signers'] = [
+      for (final key in verificationKeys) {'keyId': key.keyId, 'publicKey': key.publicKey},
+    ];
+  }
+  final bytes = utf8.encode(jsonEncode(envelope));
+  final catalog = thirdParty ? (await inspectMangaCatalog(bytes)).catalog : await checkMangaCatalog(bytes, keys: keys);
 
   // 包逐个复核，最后再替换目录。构建中断时，上一次签名目录仍指向原来的内容寻址文件。
   final plugins = await Directory('${output.path}/plugins').create(recursive: true);
@@ -120,39 +135,64 @@ Future<MangaExtensionCatalog> buildMangaCatalog({
   return catalog;
 }
 
-Future<void> main(List<String> args) async {
+Future<String> runMangaCatalogCommand(List<String> args) async {
   const requiredOptions = {'--input', '--packages', '--output', '--signing-key'};
-  const usage = FormatException('需要 --input、--packages、--output、--signing-key，以及 --previous 或 --first，可选 --base-url');
-  try {
-    final options = <String, String>{};
-    for (var i = 0; i < args.length; i++) {
-      final key = args[i];
-      if (options.containsKey(key)) throw usage;
-      if (key == '--first') {
-        options[key] = '';
-      } else {
-        if (!const {...requiredOptions, '--previous', '--base-url'}.contains(key) ||
-            ++i >= args.length || args[i].startsWith('--')) {
-          throw usage;
-        }
-        options[key] = args[i];
+  const usage = FormatException(
+    '需要 --input、--packages、--output、--signing-key，以及 --previous 或 --first，'
+    '可选 --base-url，第三方仓库另加 --third-party --key-id <id>',
+  );
+  final options = <String, String>{};
+  for (var i = 0; i < args.length; i++) {
+    final key = args[i];
+    if (options.containsKey(key)) throw usage;
+    if (key == '--first' || key == '--third-party') {
+      options[key] = '';
+    } else {
+      if (!const {...requiredOptions, '--previous', '--base-url', '--key-id'}.contains(key) ||
+          ++i >= args.length || args[i].startsWith('--')) {
+        throw usage;
       }
+      options[key] = args[i];
     }
-    final previous = options['--previous'];
-    if (!options.keys.toSet().containsAll(requiredOptions) || (previous == null) != options.containsKey('--first')) {
-      throw usage;
-    }
-    final config = jsonDecode(await File(options['--input']!).readAsString());
-    if (config is! Map<String, Object?>) throw const FormatException('配置必须是 JSON 对象');
-    final catalog = await buildMangaCatalog(
-      config: config,
-      packages: Directory(options['--packages']!),
-      output: Directory(options['--output']!),
-      signers: [await SigningKey.fromPemFile(options['--signing-key']!, SignedContent.mangaPlugin)],
-      previous: previous == null ? null : await readMangaEnvelope(File(previous)),
-      baseUrl: options['--base-url'],
-    );
-    stdout.writeln('[MangaCatalog] result=ok version=${catalog.version} plugins=${catalog.plugins.length}');
+  }
+  final previous = options['--previous'];
+  final keyId = options['--key-id'];
+  if (!options.keys.toSet().containsAll(requiredOptions) ||
+      (previous == null) != options.containsKey('--first') ||
+      (keyId != null) != options.containsKey('--third-party')) {
+    throw usage;
+  }
+  if (keyId != null && !keyIdPattern.hasMatch(keyId)) throw const FormatException('--key-id 无效');
+  final config = jsonDecode(await File(options['--input']!).readAsString());
+  if (config is! Map<String, Object?>) throw const FormatException('配置必须是 JSON 对象');
+  final path = options['--signing-key']!;
+  const content = SignedContent.mangaPlugin;
+  final SigningKey signer;
+  if (keyId == null) {
+    signer = await SigningKey.fromPemFile(path, content);
+  } else {
+    final seed = seedFromPem(await File(path).readAsString());
+    final key = TrustedSigningKey(keyId, await publicKeyOfSeed(seed), const {content});
+    signer = await SigningKey.fromSeed(seed, content, keys: [key]);
+  }
+  final catalog = await buildMangaCatalog(
+    config: config,
+    packages: Directory(options['--packages']!),
+    output: Directory(options['--output']!),
+    signers: [signer],
+    thirdParty: keyId != null,
+    previous: previous == null ? null : await readMangaEnvelope(File(previous)),
+    baseUrl: options['--base-url'],
+  );
+  if (keyId == null) return '[MangaCatalog] result=ok version=${catalog.version} plugins=${catalog.plugins.length}';
+  final key = MangaRepoSigningKey(keyId: keyId, publicKey: signer.trusted.publicKey);
+  return '[MangaCatalog] result=ok mode=third_party version=${catalog.version} plugins=${catalog.current.length} '
+      'keyId=$keyId fingerprint=${key.formattedFingerprint}';
+}
+
+Future<void> main(List<String> args) async {
+  try {
+    stdout.writeln(await runMangaCatalogCommand(args));
   } catch (error) {
     stderr.writeln('[MangaCatalog] failed reason=${error is FormatException ? error.message : error.runtimeType}');
     exitCode = 1;

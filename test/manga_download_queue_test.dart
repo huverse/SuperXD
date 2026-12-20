@@ -133,7 +133,7 @@ void main() {
   });
 
   for (final old in [1, 2]) {
-    test('v$old 原位升级 v9，保留分类与旧偏好，重放不重复建表', () async {
+    test('v$old 原位升级 v10，保留分类与旧偏好，重放不重复建表', () async {
       final db = MangaDatabase(p.join(root.path, 'manga.db'));
       addTearDown(db.close);
       await db.open();
@@ -160,7 +160,7 @@ void main() {
         await db.raw.setVersion(from);
         await db.close();
         await db.open(mustExist: true);
-        expect(await db.raw.getVersion(), 9);
+        expect(await db.raw.getVersion(), 10);
         expect((await db.categories()).singleWhere((c) => c.id == id).name, '归档');
         expect((await db.readerPreferences()).incognito, old == 2);
         for (final table in tables) {

@@ -6,6 +6,8 @@ const _boundSources = '''(
   UNION ALL SELECT source_id,instance_id FROM manga_plugin_source WHERE enabled=1 AND revoked=0
 )''';
 
+const _repoColumns = ['name TEXT', 'signing_key_id TEXT', 'signing_public_key TEXT'];
+
 final _extensionSchema = [
   '''CREATE TABLE IF NOT EXISTS manga_search_overflow(
     ref TEXT NOT NULL, part INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY(ref,part)
@@ -13,7 +15,8 @@ final _extensionSchema = [
   'CREATE INDEX IF NOT EXISTS manga_detected_cover ON manga(cover_path) WHERE cover_path IS NOT NULL',
   'CREATE INDEX IF NOT EXISTS manga_custom_cover ON manga(custom_cover_path) WHERE custom_cover_path IS NOT NULL',
   '''CREATE TABLE IF NOT EXISTS manga_plugin_repo(
-    id TEXT PRIMARY KEY NOT NULL, url TEXT NOT NULL UNIQUE, version INTEGER NOT NULL, expires_at TEXT
+    id TEXT PRIMARY KEY NOT NULL, url TEXT NOT NULL UNIQUE, version INTEGER NOT NULL, expires_at TEXT,
+    ${_repoColumns.join(',')}
   )''',
   '''CREATE TABLE IF NOT EXISTS manga_plugin_source(
     instance_id TEXT PRIMARY KEY NOT NULL, source_id TEXT UNIQUE NOT NULL CHECK(source_id<>'0'),
@@ -149,19 +152,29 @@ int computeSmartNextUpdate(
   return dates.first + median.clamp(day, 90 * day);
 }
 
+// 只有两列都空才沿用官方验签。固定公钥损坏时禁止降级。
+MangaRepoSigningKey? _repoKey(Map<String, Object?> row) =>
+    switch ((row['signing_key_id'], row['signing_public_key'])) {
+      (null, null) => null,
+      (String id, String key) => MangaRepoSigningKey(keyId: id, publicKey: key),
+      _ => throw const FormatException('扩展仓库签名公钥损坏'),
+    };
+
 extension MangaExtensionDatabase on MangaDatabase {
   Future<List<MangaExtensionRepoSummary>> pluginRepos() async => [
     for (final row in await raw.query('manga_plugin_repo', orderBy: 'rowid'))
       MangaExtensionRepoSummary(
         id: row['id'] as String,
         url: Uri.parse(row['url'] as String),
+        name: row['name'] as String?,
+        signingKey: _repoKey(row),
         version: row['version'] as int,
         expiresAt: row['expires_at'] == null ? null : DateTime.parse(row['expires_at'] as String).toUtc(),
       ),
   ];
 
   Future<void> savePluginRepo(MangaExtensionRepoSummary repo) => raw.transaction((tx) async {
-    final rows = await tx.query('manga_plugin_repo', columns: ['id', 'url', 'version']);
+    final rows = await tx.query('manga_plugin_repo', columns: ['id', 'url', 'version', 'signing_key_id', 'signing_public_key']);
     final old = rows.where((r) => r['id'] == repo.id).firstOrNull;
     if (repo.url.scheme != 'https' ||
         repo.url.host.isEmpty ||
@@ -175,20 +188,21 @@ extension MangaExtensionDatabase on MangaDatabase {
     if (old != null && (old['url'] != repo.url.toString() || (old['version'] as int) > repo.version)) {
       throw StateError('扩展仓库地址或版本冲突');
     }
+    if (old != null && _repoKey(old) != repo.signingKey) throw StateError('扩展仓库签名公钥冲突');
     await tx.execute(
       '''
-      INSERT INTO manga_plugin_repo(id,url,version,expires_at) VALUES(?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET version=excluded.version,expires_at=excluded.expires_at''',
-      [repo.id, repo.url.toString(), repo.version, repo.expiresAt?.toUtc().toIso8601String()],
+      INSERT INTO manga_plugin_repo(id,url,version,expires_at,name,signing_key_id,signing_public_key)
+      VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET version=excluded.version,expires_at=excluded.expires_at,name=excluded.name''',
+      [
+        repo.id, repo.url.toString(), repo.version, repo.expiresAt?.toUtc().toIso8601String(),
+        repo.name, repo.signingKey?.keyId, repo.signingKey?.publicKey,
+      ],
     );
   });
 
   Future<void> removePluginRepo(String id) async {
-    await raw.delete(
-      'manga_plugin_repo',
-      where: 'id=? AND NOT EXISTS (SELECT 1 FROM manga_plugin_source WHERE repo_id=?)',
-      whereArgs: [id, id],
-    );
+    await raw.delete('manga_plugin_repo', where: 'id=?', whereArgs: [id]);
   }
 
   Future<List<MangaSavedPluginSource>> pluginSources() async => [

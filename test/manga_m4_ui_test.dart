@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
@@ -106,6 +107,13 @@ class _Workspace extends Fake with MangaBatchWrites {
   bool pending = false;
   Map<String, String> saved = {};
   final repos = <Uri>[];
+  final signer = MangaRepoSigningKey(keyId: 'demo', publicKey: 'A' * 43);
+  bool official = true;
+  bool cached = true;
+  String? expectedFingerprint;
+  MangaRepoSigningKey? pinnedKey;
+  MangaRemoteException? inspectionError;
+  int inspections = 0;
   String installedRepo = 'catalog';
   int refreshed = 0;
   bool completeUpdate = false;
@@ -218,9 +226,32 @@ class _Workspace extends Fake with MangaBatchWrites {
   }
 
   @override
-  Future<void> addExtensionRepo(Uri url, {required bool consent}) async {
+  Future<MangaExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint}) async {
+    inspections++;
+    this.expectedFingerprint = expectedFingerprint;
+    if (inspectionError case final error?) throw error;
+    return MangaExtensionRepoPreview(
+      url: url,
+      name: official ? null : '合成仓库',
+      version: 2,
+      pluginCount: 1,
+      signingKey: signer,
+      official: official,
+    );
+  }
+
+  @override
+  Future<void> addExtensionRepo(Uri url, {required bool consent, MangaRepoSigningKey? pinnedKey}) async {
     expect(consent, isTrue);
+    this.pinnedKey = pinnedKey;
     repos.add(url);
+  }
+
+  @override
+  Future<void> removeExtensionRepo(String repoId) async {
+    expect(repoId, 'catalog');
+    repos.clear();
+    pinnedKey = null;
   }
 
   @override
@@ -229,9 +260,12 @@ class _Workspace extends Fake with MangaBatchWrites {
       MangaExtensionRepoSummary(
         id: 'catalog',
         url: url,
+        name: official ? null : '合成仓库',
+        signingKey: pinnedKey,
+        verifiedSigner: cached ? signer : null,
         version: 2,
         plugins: [
-          MangaCatalogPlugin(
+          if (cached) MangaCatalogPlugin(
             id: 'sample.catalog',
             name: '合成扩展',
             version: const MangaPluginVersion(2, 0, 0),
@@ -572,13 +606,22 @@ void main() {
     await tap(tester, '同意启用');
     expect(workspace.enabled, isTrue);
     await tap(tester, '添加签名仓库');
-    await tester.enterText(find.byType(TextField), 'https://catalog.example.org/list');
-    await tap(tester, '添加仓库');
+    await tester.enterText(find.byType(TextField).first, 'https://repo.example.com/catalog.json');
+    await tap(tester, '检查仓库');
+    expect(find.text('添加官方扩展仓库？'), findsOneWidget);
+    expect(find.text('官方签名'), findsOneWidget);
+    expect(find.text(workspace.signer.formattedFingerprint), findsOneWidget);
     await tap(tester, '取消');
     expect(workspace.repos, isEmpty);
-    await tap(tester, '添加仓库');
-    await tap(tester, '同意连接');
+    await tap(tester, '检查仓库');
+    await tap(tester, '同意并添加');
     expect(workspace.repos, hasLength(1));
+    expect(workspace.pinnedKey, isNull);
+    expect(workspace.expectedFingerprint, isNull);
+    await tap(tester, 'repo.example.com');
+    expect(find.text('官方签名'), findsOneWidget);
+    expect(find.text(workspace.signer.formattedFingerprint), findsOneWidget);
+    await tap(tester, '关闭', tooltip: true);
     await tap(tester, '刷新仓库', tooltip: true);
     await tap(tester, '同意连接');
     expect(workspace.refreshed, 1);
@@ -606,6 +649,94 @@ void main() {
     expect(workspace.removed, isTrue);
   });
 
+  testWidgets('第三方仓库核对指纹后才固定公钥，可在更多页复制、刷新和确认移除', (tester) async {
+    workspace.official = false;
+    final key = workspace.signer;
+    const address = 'https://repo.example.com/catalog.json';
+    String? copied;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied = call.arguments['text'] as String;
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await open(tester, narrow: true);
+    await tap(tester, '浏览');
+    await tap(tester, '扩展');
+    await tap(tester, '添加签名仓库');
+    await tester.enterText(find.byType(TextField).first, 'http://repo.example.com/catalog.json');
+    await tap(tester, '检查仓库');
+    expect(workspace.inspections, 0);
+    await tap(tester, '请填写不含凭据或查询参数的公网 HTTPS 地址');
+    await tester.enterText(find.byType(TextField).first, address);
+    await tester.enterText(find.byType(TextField).last, '0' * 64);
+    workspace.inspectionError = MangaRepoErrors.fingerprintMismatch;
+    await tap(tester, '检查仓库');
+    expect(find.text(MangaRepoErrors.fingerprintMismatch.message), findsOneWidget);
+    expect(find.text('信任并添加'), findsNothing);
+    expect(workspace.repos, isEmpty);
+    await tap(tester, MangaRepoErrors.fingerprintMismatch.message);
+    workspace.inspectionError = null;
+    await tester.enterText(find.byType(TextField).last, key.formattedFingerprint);
+    await tap(tester, '检查仓库');
+    expect(workspace.expectedFingerprint, key.formattedFingerprint);
+    expect(find.text('信任第三方扩展仓库？'), findsOneWidget);
+    expect(find.text('合成仓库'), findsOneWidget);
+    expect(find.text('第三方仓库'), findsOneWidget);
+    expect(find.text('非官方审核'), findsOneWidget);
+    expect(find.text('包含 1 个扩展'), findsOneWidget);
+    expect(find.text('目录版本 v2'), findsOneWidget);
+    expect(find.widgetWithText(SelectableText, key.formattedFingerprint), findsOneWidget);
+    await tap(tester, '取消');
+    expect(workspace.repos, isEmpty);
+    await tap(tester, '检查仓库');
+    await tap(tester, '信任并添加');
+    expect(workspace.repos, [Uri.parse(address)]);
+    expect(workspace.pinnedKey, key);
+    expect(findDotted('第三方 · v2 · 指纹 ${key.fingerprint.substring(0, 4)}…${key.fingerprint.substring(60)}'), findsOneWidget);
+    await tap(tester, '更多');
+    await tap(tester, '扩展仓库');
+    await tap(tester, '合成仓库');
+    expect(find.text('第三方已固定公钥'), findsOneWidget);
+    expect(find.textContaining('demo'), findsOneWidget);
+    expect(find.text(address), findsOneWidget);
+    expect(find.text(key.formattedFingerprint), findsOneWidget);
+    await tap(tester, '复制指纹');
+    expect(copied, key.formattedFingerprint);
+    await tap(tester, '已复制公钥指纹');
+    await tap(tester, '刷新仓库');
+    await tap(tester, '同意连接');
+    expect(workspace.refreshed, 1);
+    await tap(tester, '合成仓库');
+    await tap(tester, '移除仓库');
+    await tap(tester, '取消');
+    expect(workspace.repos, isNotEmpty);
+    await tap(tester, '移除仓库');
+    await tap(tester, '移除');
+    expect(workspace.repos, isEmpty);
+    expect(workspace.removed, isFalse);
+    expect(find.text('合成仓库'), findsNothing);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tap(tester, '浏览');
+    expect(find.text('合成仓库'), findsNothing);
+    expect(find.text('合成扩展'), findsOneWidget);
+  });
+
+  testWidgets('缓存失效后详情仍可核对本机固定的公钥，扩展数量标为未知', (tester) async {
+    workspace.official = false;
+    workspace.cached = false;
+    workspace.repos.add(Uri.parse('https://repo.example.com/catalog.json'));
+    workspace.pinnedKey = workspace.signer;
+    await open(tester);
+    await tap(tester, '浏览');
+    await tap(tester, '扩展');
+    await tap(tester, '合成仓库');
+    expect(find.text('第三方已固定公钥'), findsOneWidget);
+    expect(find.text('扩展数量未知'), findsOneWidget);
+    expect(find.text(workspace.signer.formattedFingerprint), findsOneWidget);
+    expect(find.text('移除仓库'), findsOneWidget);
+  });
+
   testWidgets('其他仓库即使同名同编号也不能提供已安装扩展的升级', (tester) async {
     workspace.installedRepo = 'other';
     workspace.repos.add(Uri.parse('https://catalog.example.org/list'));
@@ -627,9 +758,9 @@ void main() {
     expect(find.text('本地图源'), findsOneWidget);
     await tap(tester, '扩展');
     await tap(tester, '安装签名扩展');
-    await tester.enterText(find.byType(TextField), 'https://catalog.example.org/list');
-    await tap(tester, '添加仓库');
-    await tap(tester, '同意连接');
+    await tester.enterText(find.byType(TextField).first, 'https://repo.example.com/catalog.json');
+    await tap(tester, '检查仓库');
+    await tap(tester, '同意并添加');
     await tap(tester, '合成扩展');
     await tap(tester, '安装');
     expect(workspace.removed, isTrue);

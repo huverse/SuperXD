@@ -5,9 +5,19 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:superxd/device/manga_signed_verifier.dart';
 import 'package:superxd/device/signed_content.dart';
+import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_plugin_package.dart';
+import 'package:superxd/local/manga_plugin_store.dart';
+import 'package:superxd/local/manga_remote_vault.dart';
 
 import '../tool/content_signing.dart';
 import '../tool/manga_catalog.dart';
@@ -17,6 +27,7 @@ import '../tool/manga_runner.dart';
 void main() {
   _sampleTests();
   _catalogTests();
+  group('第三方漫画目录', _thirdPartyTests);
 }
 
 const _feed = 'https://catalog.example.com/feed';
@@ -333,5 +344,261 @@ void _catalogTests() {
     expect(third.withdrawn(entry.id, entry.version), isTrue);
     expect(third.plugins.singleWhere((p) => p.withdrawn).sha256, plugin.sha256);
     expect(third.current[entry.id]!.url.host, 'cdn.example.com');
+  });
+}
+
+void _thirdPartyTests() {
+  const keyId = 'example-key';
+  const base = 'https://repo.example.com';
+  const name = '合成扩展仓库';
+  const website = 'https://example.com/about';
+  const verifier = DeviceMangaSignedVerifier();
+  final url = Uri.parse('$base/catalog.json');
+  final rejected = throwsA(isA<SignedEnvelopeException>());
+  Matcher failure(MangaErrorCode code) => throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', code));
+
+  late Directory root;
+  late Directory packages;
+  late Directory output;
+  late MangaPluginPackage plugin;
+  late SigningKey signer;
+  late Uint8List envelope;
+  late MangaWorkspacePort workspace;
+  late MangaPluginStore store;
+  late List<Uri> requests;
+
+  List<int> newSeed() {
+    final random = Random.secure();
+    return List.generate(32, (_) => random.nextInt(256));
+  }
+
+  Future<SigningKey> generate() async {
+    final seed = newSeed();
+    const content = SignedContent.mangaPlugin;
+    final key = TrustedSigningKey(keyId, await publicKeyOfSeed(seed), {content});
+    return SigningKey.fromSeed(seed, content, keys: [key]);
+  }
+
+  Future<Uint8List> publish(SigningKey key, int version, {Uint8List? previous, String? label = name}) async {
+    await buildMangaCatalog(
+      config: {
+        'version': version,
+        'name': ?label,
+        'website': website,
+        'baseUrl': base,
+        'publishedAt': DateTime.now().toUtc().subtract(const Duration(hours: 1)).toIso8601String(),
+      },
+      packages: packages,
+      output: output,
+      signers: [key],
+      thirdParty: true,
+      previous: previous,
+    );
+    return File('${output.path}/catalog.json').readAsBytes();
+  }
+
+  Future<void> open() async {
+    final data = Directory('${root.path}/workspace');
+    store = MangaPluginStore(data);
+    workspace = await openMangaGatewayWorkspace(
+      data,
+      network: null,
+      vault: MemoryMangaRemoteVault(),
+      envelopeVerifier: verifier,
+      client: MockClient((request) async {
+        requests.add(request.url);
+        if (request.url == url || request.url == Uri.parse(base)) return http.Response.bytes(envelope, 200);
+        final path = '/plugins/${plugin.sha256}.sxdmanga';
+        if (request.url.toString() != '$base$path') return http.Response('', 404);
+        return http.Response.bytes(await File('${output.path}$path').readAsBytes(), 200);
+      }),
+    );
+  }
+
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+  });
+
+  setUp(() async {
+    root = await Directory.systemTemp.createTemp('manga-repo-');
+    addTearDown(() => root.delete(recursive: true));
+    packages = await Directory('${root.path}/packages').create();
+    output = Directory('${root.path}/output');
+    plugin = await packMangaPlugin(await _sample(root), File('${packages.path}/example.sxdmanga'));
+  });
+
+  Future<void> startRepo() async {
+    signer = await generate();
+    envelope = await publish(signer, 1);
+    requests = [];
+    await open();
+    addTearDown(() => workspace.close());
+  }
+
+  test('命令行第三方模式需要有效 keyId，PEM 导出公钥的指纹与客户端一致', () async {
+    final seed = newSeed();
+    const prefix = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+    final key = await File('${root.path}/test.pem').writeAsString(
+      '-----BEGIN PRIVATE KEY-----\n${base64Encode([...prefix, ...seed])}\n-----END PRIVATE KEY-----\n',
+    );
+    final config = await File('${root.path}/config.json').writeAsString(jsonEncode({
+      'version': 1, 'publishedAt': '2026-01-01T00:00:00Z', 'baseUrl': base, 'name': name, 'website': website,
+    }));
+    final args = [
+      '--first', '--input', config.path, '--packages', packages.path, '--output', output.path, '--signing-key', key.path,
+    ];
+    await expectLater(runMangaCatalogCommand(args), throwsFormatException);
+    await expectLater(runMangaCatalogCommand([...args, '--third-party']), throwsFormatException);
+    await expectLater(runMangaCatalogCommand([...args, '--third-party', '--key-id', 'Bad ID']), throwsFormatException);
+    final status = await runMangaCatalogCommand([...args, '--third-party', '--key-id', keyId]);
+    final checked = await inspectMangaCatalog(await readMangaEnvelope(File('${output.path}/catalog.json')));
+    expect(checked.signer.publicKey, await publicKeyOfSeed(seed));
+    expect(
+      status,
+      '[MangaCatalog] result=ok mode=third_party version=1 plugins=1 keyId=$keyId '
+      'fingerprint=${checked.signer.formattedFingerprint}',
+    );
+  });
+
+  test('仅第三方模式识别声明的公钥，检查指纹不授信，确认前换钥不能写入', () async {
+    await startRepo();
+    final json = jsonDecode(utf8.decode(envelope));
+    final verified = await verifier.inspect(json);
+    final key = MangaRepoSigningKey(keyId: keyId, publicKey: signer.trusted.publicKey);
+    expect(verified.signer, key);
+    expect(verified.official, isFalse);
+    final checked = await inspectMangaCatalog(envelope);
+    expect(checked.signer, key);
+    expect(checked.official, isFalse);
+    expect(checked.catalog.name, name);
+    expect(checked.catalog.website, Uri.parse(website));
+    await expectLater(checkMangaCatalog(envelope), rejected);
+    final other = await generate();
+    await expectLater(publish(other, 2, previous: envelope), rejected);
+
+    await expectLater(
+      workspace.inspectExtensionRepo(url, expectedFingerprint: 'AB:CD'),
+      failure(MangaErrorCode.restricted),
+    );
+    expect(requests, isEmpty);
+    final wrong = MangaRepoSigningKey(keyId: keyId, publicKey: other.trusted.publicKey);
+    await expectLater(
+      workspace.inspectExtensionRepo(url, expectedFingerprint: wrong.fingerprint),
+      failure(MangaErrorCode.corrupt),
+    );
+    final preview = await workspace.inspectExtensionRepo(
+      url,
+      expectedFingerprint: key.formattedFingerprint.toLowerCase(),
+    );
+    expect(preview.signingKey, key);
+    expect(preview.official, isFalse);
+    expect(preview.url, url);
+    expect(preview.name, name);
+    expect(preview.website, Uri.parse(website));
+    expect(preview.pluginCount, 1);
+    expect(preview.version, 1);
+    expect(await workspace.extensionRepos(), isEmpty);
+    await expectLater(workspace.addExtensionRepo(url, consent: true), failure(MangaErrorCode.corrupt));
+    envelope = await publish(other, 1);
+    await expectLater(
+      workspace.addExtensionRepo(url, consent: true, pinnedKey: preview.signingKey),
+      failure(MangaErrorCode.corrupt),
+    );
+    expect(await workspace.extensionRepos(), isEmpty);
+  });
+
+  test('同一主机的空路径和根路径共用绑定，禁止以另一种写法替换公钥', () async {
+    await startRepo();
+    final key = MangaRepoSigningKey(keyId: keyId, publicKey: signer.trusted.publicKey);
+    await workspace.addExtensionRepo(Uri.parse(base), consent: true, pinnedKey: key);
+    requests.clear();
+    await expectLater(workspace.addExtensionRepo(Uri.parse('$base/'), consent: true), failure(MangaErrorCode.conflict));
+    expect(requests, isEmpty);
+    expect((await workspace.extensionRepos()).single.signingKey, key);
+  });
+
+  test('同主机两份目录可使用同名不同公钥，不能互相替代', () async {
+    await startRepo();
+    final first = (await workspace.inspectExtensionRepo(url)).signingKey;
+    await workspace.addExtensionRepo(url, consent: true, pinnedKey: first);
+    final secondUrl = Uri.parse(base);
+    envelope = await publish(await generate(), 2);
+    final second = (await workspace.inspectExtensionRepo(secondUrl)).signingKey;
+    await workspace.addExtensionRepo(secondUrl, consent: true, pinnedKey: second);
+    final repos = await workspace.extensionRepos();
+    expect(repos.map((repo) => repo.verifiedSigner), [first, second]);
+    await expectLater(workspace.refreshExtensionRepo(repos.first.id), throwsA(MangaRepoErrors.invalidCatalog));
+    await workspace.removeExtensionRepo(repos.first.id);
+    await workspace.refreshExtensionRepo(repos.last.id);
+    expect((await workspace.extensionRepos()).single.signingKey, second);
+  });
+
+  test('固定公钥跨重启约束缓存和刷新，移除仓库保留可运行、可卸载的本地包', () async {
+    await startRepo();
+    final preview = await workspace.inspectExtensionRepo(url);
+    final pinned = preview.signingKey;
+    await workspace.addExtensionRepo(url, consent: true, pinnedKey: pinned);
+    final id = (await workspace.extensionRepos()).single.id;
+    final pluginId = plugin.manifest.id;
+    final original = envelope;
+    final other = await generate();
+    // 缓存与原目录同版本、同 keyId 且签名有效，但来自另一把公钥。
+    await workspace.close();
+    await store.writeCatalog(id, await publish(other, 1));
+    await open();
+    final damaged = (await workspace.extensionRepos()).single;
+    expect(damaged.signingKey, pinned);
+    expect(damaged.official, isFalse);
+    expect(damaged.plugins, isEmpty);
+    await expectLater(workspace.installPlugin(id, pluginId), failure(MangaErrorCode.corrupt));
+
+    envelope = await publish(signer, 2, previous: original, label: null);
+    await workspace.refreshExtensionRepo(id);
+    final valid = envelope;
+    await workspace.close();
+    await open();
+    final refreshed = (await workspace.extensionRepos()).single;
+    expect(refreshed.name, name);
+    expect(refreshed.signingKey, pinned);
+    expect(refreshed.version, 2);
+    expect(refreshed.plugins.single.id, pluginId);
+    await workspace.installPlugin(id, pluginId);
+    await workspace.setPluginEnabled(pluginId, true);
+    final source = plugin.manifest.sources.single.instanceId;
+    Future<String> latest() async => (await workspace.browseSource(source, latest: true)).items.single.title;
+    expect(await latest(), '星空');
+
+    final tampered = jsonDecode(utf8.decode(valid)) as Map<String, Object?>;
+    tampered['signatures'] = (jsonDecode(utf8.decode(original)) as Map<String, Object?>)['signatures'];
+    envelope = utf8.encode(jsonEncode(tampered));
+    await expectLater(workspace.refreshExtensionRepo(id), failure(MangaErrorCode.corrupt));
+    envelope = await publish(other, 3);
+    final changed = (await workspace.inspectExtensionRepo(url)).signingKey;
+    expect(changed, isNot(pinned));
+    await expectLater(workspace.refreshExtensionRepo(id), failure(MangaErrorCode.corrupt));
+    requests.clear();
+    await expectLater(
+      workspace.addExtensionRepo(url, consent: true, pinnedKey: changed),
+      failure(MangaErrorCode.conflict),
+    );
+    await expectLater(workspace.addExtensionRepo(url, consent: true), failure(MangaErrorCode.conflict));
+    expect(await store.readCatalog(id), valid);
+    expect((await workspace.extensionRepos()).single.signingKey, pinned);
+    await workspace.removeExtensionRepo(id);
+    await workspace.close();
+    await open();
+    expect(await workspace.extensionRepos(), isEmpty);
+    expect(await store.readCatalog(id), isNull);
+    await expectLater(workspace.refreshExtensionRepo(id), failure(MangaErrorCode.sourceMissing));
+    await expectLater(workspace.installPlugin(id, pluginId), failure(MangaErrorCode.sourceMissing));
+    expect(await store.read(pluginId), plugin.bytes);
+    expect(await latest(), '星空');
+    await workspace.uninstallPlugin(pluginId);
+    expect(await store.read(pluginId), isNull);
+    expect((await workspace.installedPlugins()).map((p) => p.id), isNot(contains(pluginId)));
+    expect(requests, isEmpty);
+    await workspace.addExtensionRepo(url, consent: true, pinnedKey: changed);
+    expect((await workspace.extensionRepos()).single.signingKey, changed);
   });
 }

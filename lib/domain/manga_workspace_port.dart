@@ -59,7 +59,9 @@ abstract interface class MangaRemoteWorkspacePort {
 abstract interface class MangaExtensionWorkspacePort {
   Future<List<MangaInstalledPluginSummary>> installedPlugins();
   Future<List<MangaExtensionRepoSummary>> extensionRepos();
-  Future<void> addExtensionRepo(Uri url, {required bool consent});
+  Future<MangaExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint});
+  Future<void> addExtensionRepo(Uri url, {required bool consent, MangaRepoSigningKey? pinnedKey});
+  Future<void> removeExtensionRepo(String repoId);
   Future<void> refreshExtensionRepo(String repoId);
   Future<void> installPlugin(String repoId, String pluginId, {MangaPluginVersion? expectedVersion});
   Future<void> setPluginEnabled(String pluginId, bool enabled, {MangaPluginVersion? expectedVersion});

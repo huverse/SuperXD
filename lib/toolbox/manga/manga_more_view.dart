@@ -405,6 +405,11 @@ class _MoreState extends State<MangaMoreView> {
             summary: _streak == null ? '—' : '连续 $_streak 天',
             onTap: () => _open(MangaStatsPage(service: service)),
           ),
+          MangaSettingRow(
+            label: '扩展仓库',
+            icon: CampusIcons.puzzle,
+            onTap: () => _open(MangaRepositoriesPage(runtime: runtime, service: service)),
+          ),
         ]),
         _group([
           MangaSettingRow(

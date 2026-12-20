@@ -448,7 +448,15 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   Future<List<MangaExtensionRepoSummary>> extensionRepos() => _gateway.extensionRepos();
 
   @override
-  Future<void> addExtensionRepo(Uri url, {required bool consent}) => _gateway.addExtensionRepo(url, consent: consent);
+  Future<MangaExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint}) =>
+      _gateway.inspectExtensionRepo(url, expectedFingerprint: expectedFingerprint);
+
+  @override
+  Future<void> addExtensionRepo(Uri url, {required bool consent, MangaRepoSigningKey? pinnedKey}) =>
+      _gateway.addExtensionRepo(url, consent: consent, pinnedKey: pinnedKey);
+
+  @override
+  Future<void> removeExtensionRepo(String repoId) => _gateway.removeExtensionRepo(repoId);
 
   @override
   Future<void> refreshExtensionRepo(String repoId) => _gateway.refreshExtensionRepo(repoId);

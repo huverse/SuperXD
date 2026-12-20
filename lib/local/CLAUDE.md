@@ -23,7 +23,8 @@
 - manga_reading_daily 按校园日界保留最近 366 个阅读日，随清空历史清除。旧历史按章将时长与页码计入末次阅读日。日增量和完成时的追踪意向与进度同事务，隐身不写入。
 - manga_source_vault.dart 用 superxd_manga_source 按实例保存一份敏感偏好，读取失败保留原件。撤销安装清理对应实例，工具清除时连同扩展目录与远端凭据一起清理。
 - manga_extension_database.dart 管漫画库升级与检索回填。manga_search_overflow 只为升级时索引超长的旧字段保存按内容去重的固定副本，随工具清除。常规更新只写单行。
-- manga_plugin_repo 和 manga_plugin_source 记录目录版本、安装摘要及启用和撤回状态。manga_plugin_pref 只存每源一份非敏感偏好，manga_update_pref 存一份更新偏好、最近检查与导出时刻，均不参与标准备份。
+- manga_plugin_repo 记录名称、目录版本与第三方固定公钥。旧仓库只认官方签名。移除仓库时清除目录，保留已安装扩展。manga_plugin_source 记录安装摘要及启用和撤回状态。
+- manga_plugin_pref 只存每源一份非敏感偏好，manga_update_pref 存一份更新偏好、最近检查与导出时刻。仓库授权、安装和更新偏好均不参与标准备份。
 - 受信实例与书章绑定独立核对。syncPluginManga 和 syncRemoteManga 共用增量写入，按近期上传日期预测下次更新，日历按校园时区分日。
 - 迁源按章节主键分批定位可见章节。manga_migration_log 与 manga_migration_chapter 保留最近十次迁源改动的撤销快照，清理封面时核对所有引用。快照保存迁入追踪行摘要，编辑或解绑时同事务失效，撤销只删除可核实且没有待同步记录的原绑定。
 - manga_remote_vault.dart 通过 superxd_manga_remote 保存服务地址、凭据与 OPDS 完整链接，读取失败保留原数据，不回退到明文。删除实例清对应配置，清除工具数据时调用 deleteAll。
@@ -173,7 +174,7 @@
 - manga_reader_persistence_test.dart 验证旧库升级、备份中的 viewer_flags、锚点与时长、隐身零写入及从原页设封面。
 - manga_tachibk_codec_test.dart 验证流式互操作、历史字段与默认值、损坏和超限输入。有 protoc 时交叉核对线格式。
 - manga_heatmap_test.dart 验证迁移回填、日界、连续阅读与强度、进度和追踪意向的原子性及隐身零写入。
-- manga_database_test.dart 验证分类入架、摘要、汉化组、偏好、历史与章节检索、旧库回填、图源状态回收、更新日界、离线续读与迁源撤销。
+- manga_database_test.dart 验证分类入架、摘要、汉化组、偏好、历史与章节检索、旧库回填、仓库公钥迁移与损坏、图源状态回收、更新日界、离线续读与迁源撤销。
 - manga_settings_test.dart 验证设置升级与回读、侧车兼容、密码与同步密钥隔离、存储统计与清理、索引和摘要重建及图源验证会话清除。
 - manga_local_source_test.dart 用真实归档与图片夹具验证导入、元数据、封面、安全边界和重扫保留进度。
 - manga_local_import_test.dart 验证批量归档、三种目录布局、续导判重、失败清理和移除来源后的原页读取。

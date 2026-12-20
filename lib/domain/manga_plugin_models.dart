@@ -1,20 +1,83 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
+import 'package:superxd/domain/campus_crypto.dart';
 import 'package:superxd/domain/edu_plugin.dart' show eduPluginLicenses;
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 
+/// 仓库操作中可以直接展示的本地错误，避免回显外部响应。
+abstract final class MangaRepoErrors {
+  static const invalidFingerprint = MangaRemoteException(
+    '公钥指纹格式无效，应为 64 位 SHA-256 十六进制',
+    code: MangaErrorCode.restricted,
+  );
+  static const fingerprintMismatch = MangaRemoteException('仓库签名指纹与预期不一致', code: MangaErrorCode.corrupt);
+  static const keyConflict = MangaRemoteException(
+    '该地址已绑定不同签名公钥，请先移除旧仓库再重新添加',
+    code: MangaErrorCode.conflict,
+  );
+  static const invalidCatalog = MangaRemoteException('扩展目录验签或格式检查失败', code: MangaErrorCode.corrupt);
+  static const expired = MangaRemoteException('扩展目录不在有效期内', code: MangaErrorCode.restricted);
+  static const all = [invalidFingerprint, fingerprintMismatch, keyConflict, invalidCatalog, expired];
+}
+
+final class MangaRepoSigningKey {
+  MangaRepoSigningKey({required this.keyId, required this.publicKey}) {
+    final bytes = tryDecodeBase64UrlNoPad(publicKey, length: 32);
+    if (bytes == null || !_keyId.hasMatch(keyId)) throw const FormatException('仓库签名公钥无效');
+    _fingerprint = sha256.convert(bytes).toString().toUpperCase();
+  }
+
+  static final _keyId = RegExp(r'^[a-z0-9][a-z0-9._-]{0,31}$');
+  final String keyId;
+  final String publicKey;
+  late final String _fingerprint;
+  String get fingerprint => _fingerprint;
+  String get formattedFingerprint =>
+      [for (var i = 0; i < fingerprint.length; i += 8) fingerprint.substring(i, i + 8)].join(' ');
+
+  static String? normalizeFingerprint(String input) {
+    final hex = input.replaceAll(RegExp(r'[\s:-]'), '').toUpperCase();
+    return RegExp(r'^[0-9A-F]{64}$').hasMatch(hex) ? hex : null;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is MangaRepoSigningKey && other.keyId == keyId && other.publicKey == publicKey;
+
+  @override
+  int get hashCode => Object.hash(keyId, publicKey);
+}
+
+typedef MangaVerifiedEnvelope = ({Uint8List payload, MangaRepoSigningKey signer, bool official});
+
 abstract interface class MangaSignedEnvelopeVerifier {
+  /// 只认内置的漫画签名公钥。
   Future<Uint8List> verify(Object? envelope);
+
+  /// 仅用于首次信任预览，不授予后续刷新权限。
+  Future<MangaVerifiedEnvelope> inspect(Object? envelope);
+
+  Future<Uint8List> verifyPinned(Object? envelope, MangaRepoSigningKey pinnedKey);
+}
+
+/// 可在官方目录验签时一并报告签名者，供仓库详情展示，避免再次验签或读取自声明公钥。
+abstract interface class MangaOfficialSignerVerifier implements MangaSignedEnvelopeVerifier {
+  @override
+  Future<Uint8List> verify(Object? envelope, {void Function(MangaRepoSigningKey signer)? onVerified});
 }
 
 final class MangaExtensionRepoSummary {
   const MangaExtensionRepoSummary({
     required this.id,
     required this.url,
+    this.name,
+    this.signingKey,
+    this.verifiedSigner,
     this.version = 0,
     this.plugins = const [],
     this.expiresAt,
@@ -22,9 +85,37 @@ final class MangaExtensionRepoSummary {
 
   final String id;
   final Uri url;
+  final String? name;
+  final MangaRepoSigningKey? signingKey;
+  bool get official => signingKey == null;
+
+  /// 缓存目录实际通过验签的公钥，仅供展示，不持久化。
+  final MangaRepoSigningKey? verifiedSigner;
   final int version;
   final List<MangaCatalogPlugin> plugins;
   final DateTime? expiresAt;
+}
+
+final class MangaExtensionRepoPreview {
+  const MangaExtensionRepoPreview({
+    required this.url,
+    this.name,
+    this.website,
+    required this.version,
+    required this.pluginCount,
+    this.expiresAt,
+    required this.signingKey,
+    required this.official,
+  });
+
+  final Uri url;
+  final String? name;
+  final Uri? website;
+  final int version;
+  final int pluginCount;
+  final DateTime? expiresAt;
+  final MangaRepoSigningKey signingKey;
+  final bool official;
 }
 
 final class MangaInstalledPluginSummary {
@@ -667,7 +758,12 @@ final class MangaCatalogPlugin {
 }
 
 final class MangaExtensionCatalog {
-  MangaExtensionCatalog._(this.version, this.publishedAt, this.expiresAt, this.plugins, this.current);
+  MangaExtensionCatalog._(this.version, this.publishedAt, this.expiresAt, this.plugins, this.current, {
+    this.name,
+    this.website,
+  });
+  final String? name;
+  final Uri? website;
   final int version;
   final DateTime publishedAt;
   final DateTime? expiresAt;
@@ -719,6 +815,8 @@ final class MangaExtensionCatalog {
       expiry,
       List.unmodifiable(plugins),
       Map.unmodifiable(current),
+      name: data['name'] == null ? null : _text(data['name'], 80),
+      website: data['website'] == null ? null : _publicUri(data['website']),
     );
   }
 }

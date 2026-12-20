@@ -176,23 +176,56 @@ dart run tool/manga_runner.dart --pkg "$WORK/packages/demo.sxdmanga" --suite "$D
 
 ## 签发与验签
 
-- 目录维护者在 `$WORK/config.json` 写入以下字段，实际签发时更新 UTC 时间。`expiresAt` 可省略，`--base-url` 可覆盖配置中的 `baseUrl`。地址指向输出目录，文件必须能经公网 HTTPS 直接读取，应用获取签名目录和包时不跟随重定向。
+SuperXD 不预装第三方仓库。维护者自行保管 Ed25519 私钥，用户首次添加时确认公钥指纹。第三方目录无需修改客户端的官方公钥表。
+
+### 准备目录
+
+沿用上面的 `$WORK/packages`，在 `$WORK/config.json` 写入配置。每次签发按实际 UTC 时间更新 `publishedAt`。`name` 为最多 80 个字符的纯文本，`website` 为公网 HTTPS 地址，两者和 `expiresAt` 均可省略。`--base-url` 可覆盖 `baseUrl`。
 
 ```json
 {
   "version": 1,
+  "name": "示例扩展仓库",
+  "website": "https://example.com",
   "publishedAt": "2026-12-20T00:00:00Z",
-  "baseUrl": "https://catalog.example.com/manga"
+  "baseUrl": "https://repo.example.com"
 }
 ```
 
-- `MANGA_SIGNING_KEY` 指向仓库外已获漫画签名授权的 Ed25519 PKCS#8 PEM 文件。工具用 `SXD1-mangaplugin\n` 签名域对目录的原始 UTF-8 字节签名并复验。普通开发者可运行 `test/manga_source_toolchain_test.dart`，使用临时测试钥验证流程，无需正式钥。
+### 首次签发第三方仓库
+
+1. 在代码仓库和发布目录之外生成一把专用的 Ed25519 私钥。下例新建私有目录存放未加密的 PKCS#8 PEM。妥善保管并离线备份，续签时沿用原文件。
+2. 选择稳定的 `--key-id`，用 1 到 32 个小写字母、数字、点、下划线或短横线，首字符为字母或数字。
+3. 签发后复验目录。两条命令应输出相同的 `keyId` 和 `fingerprint`。使用 `--third-party` 检查时，`mode` 区分实际验过的官方或第三方签名。验签通过不能证明第三方已获官方审核。
+
+```sh
+export MANGA_SIGNING_KEY="$(mktemp -d "$HOME/manga-key.XXXXXXXX")/repo.pem"
+(umask 077 && openssl genpkey -algorithm ED25519 -out "$MANGA_SIGNING_KEY")
+dart run tool/manga_catalog.dart --third-party --key-id example-repo \
+  --input "$WORK/config.json" --packages "$WORK/packages" \
+  --output "$WORK/out" --signing-key "$MANGA_SIGNING_KEY" --first
+dart run tool/content_signing.dart check-manga "$WORK/out/catalog.json" --third-party
+```
+
+- 工具对 `SXD1-mangaplugin\n` 前缀和原始 UTF-8 载荷字节签名。第三方目录信封在 `signed` 和 `signatures` 之外附带顶层 `signers` 数组，每项包含 `keyId` 和无填充 base64url 编码的 `publicKey`。首次检查必须用声明的公钥实际验过签名。
+- 只发布 `$WORK/out` 的内容。先上传 `plugins/<sha256>.sxdmanga`，再发布 `catalog.json`。所有文件都要能通过公网 HTTPS 直连获取，不能依赖重定向、查询参数或登录凭据。
+- 对外提供目录地址 `https://repo.example.com/catalog.json`。通过另一个用户已信任的渠道公布完整指纹。指纹取 32 字节原始公钥的 SHA-256，显示为 8 组大写十六进制，每组 8 位。不要把私钥或种子放进发布目录。
+
+### 在应用内核对
+
+1. 在「浏览 › 扩展」或「更多 › 扩展仓库」点「添加签名仓库」。粘贴目录地址和可选的预期指纹，点「检查仓库」。指纹忽略大小写、空白、冒号和短横线。格式错误或不匹配时无法继续。
+2. 核对签名类型、地址、名称、目录版本、扩展数量和完整指纹。没有预填时，请独立向维护者核对指纹再点「信任并添加」。检查本身不会保存信任。
+3. 应用重新获取目录并验证签名，按地址在本机固定第三方的公钥和密钥 ID。此后刷新、读取缓存、安装或批准升级均只认已固定的密钥。安装与启用权限见[扩展图源](toolbox.md#扩展图源)。
+4. 点仓库行可复制指纹、刷新或移除。换钥或更改密钥 ID 时，先通过可信渠道核对新指纹，再移除原仓库并重新添加。移除会清理目录缓存和公钥绑定，已安装的扩展可继续使用或手动卸载。备份恢复不会替用户授信。
+
+### 续签、撤回与官方模式
+
+- 递增目录版本，将 `--first` 换成 `--previous "$WORK/out/catalog.json"`，保留其他参数。第三方续签用当前私钥对应的公钥验证上一版。应用拒绝回退、同版本内容变更和有效期外的目录。
+- 每个扩展只允许一个在架版本。续签时保留原包或提升语义版本，单改 `+build` 标签不算升级。撤回时在新配置里加 `"withdrawn":[{"id":"com.example.catalog","version":"1.0.0"}]`，目标须在上一份目录中。后续目录沿用撤回记录，包目录只需放本期所有在架包。
+- 官方签发沿用原命令，省略 `--third-party` 和 `--key-id`，并将 `MANGA_SIGNING_KEY` 指向已有漫画签名授权的私钥。官方检查只接受客户端内置、获漫画签名授权的密钥及其登记的 ID。
 
 ```sh
 dart run tool/manga_catalog.dart --input "$WORK/config.json" --packages "$WORK/packages" \
   --output "$WORK/out" --signing-key "$MANGA_SIGNING_KEY" --first
 dart run tool/content_signing.dart check-manga "$WORK/out/catalog.json"
 ```
-
-- 工具在本机生成 `catalog.json` 和 `plugins/<sha256>.sxdmanga`。每个扩展只允许一个在架版本。续签时把 `--first` 换成 `--previous 旧版/catalog.json`，目录版本号必须递增。上期在架的扩展若继续发布，需保留原包或提升语义版本，单改 `+build` 标签不算升级。
-- 撤回旧包时在新配置里加 `"withdrawn":[{"id":"com.example.catalog","version":"1.0.0"}]`，目标必须已在上一份目录中。后续目录沿用撤回记录，包目录只需放本期所有在架包。
