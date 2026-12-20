@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter_test/flutter_test.dart';
 
@@ -17,10 +18,10 @@ import 'package:superxd/toolbox/toolbox_models.dart';
 
 class _Publisher extends Fake implements ToolboxFilePublisher {}
 
-MangaChapterRecord _chapter(int id) => MangaChapterRecord(
+MangaChapterRecord _chapter(int id, {int lastPage = 2}) => MangaChapterRecord(
   id: id,
   mangaId: 1,
-  data: BackupChapter(url: 'book/$id', name: '合成第$id话', chapterNumber: id.toDouble(), lastPageRead: 2),
+  data: BackupChapter(url: 'book/$id', name: '合成第$id话', chapterNumber: id.toDouble(), lastPageRead: lastPage),
 );
 
 class _Workspace extends Fake implements MangaWorkspacePort {
@@ -34,6 +35,9 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   final savedPreferences = <MangaReaderPreferences>[];
   final handles = <_Page>[];
   MangaReaderPageProbe probe = const MangaReaderPageProbe(width: 512, height: 60000);
+  MangaBookReaderSettings book = const MangaBookReaderSettings();
+  int lastPage = 2;
+  bool lastChapter = false;
   bool blocked = false;
   bool failPrefetch = false;
   bool corrupt = false;
@@ -51,7 +55,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   Future<void> saveReaderPreferences(MangaReaderPreferences value) async => savedPreferences.add(value);
 
   @override
-  Future<MangaBookReaderSettings> bookReaderSettings(int mangaId) async => const MangaBookReaderSettings();
+  Future<MangaBookReaderSettings> bookReaderSettings(int mangaId) async => book;
 
   @override
   Future<MangaReaderChapterSession> openChapter(
@@ -69,13 +73,13 @@ class _Workspace extends Fake implements MangaWorkspacePort {
       throw StateError('开章已取消');
     }
     return MangaReaderChapterSession(
-      chapter: _chapter(chapterId),
+      chapter: _chapter(chapterId, lastPage: lastPage),
       onClose: () async => released.add(chapterId),
       pages: List.generate(12, (i) => MangaReaderPageDescriptor(pageIndex: i)),
       revision: 'r$chapterId',
       anchor: chapterId == 2 ? _anchor(3) : null,
       previous: _chapter(chapterId - 1),
-      next: _chapter(chapterId + 1),
+      next: lastChapter ? null : _chapter(chapterId + 1),
     );
   }
 
@@ -86,7 +90,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
       throw const MangaRemoteException('禁止预取', code: MangaErrorCode.restricted);
     }
     if (pageError case final error?) throw error;
-    final handle = _Page(pageIndex, blocked, failPrefetch, probe);
+    final handle = _Page(chapterId, pageIndex, blocked, failPrefetch, probe, request);
     handles.add(handle);
     return handle;
   }
@@ -99,9 +103,12 @@ class _Workspace extends Fake implements MangaWorkspacePort {
 }
 
 class _Page implements MangaReaderPageHandle {
-  _Page(this.index, this.blocked, this.failPrefetch, this.probe);
+  _Page(this.chapterId, this.index, this.blocked, this.failPrefetch, this.probe, this.openRequest);
 
+  final int chapterId;
   final int index;
+  final MangaRequest openRequest;
+  MangaReaderTileSpec? brokenTile;
   final bool blocked;
   final bool failPrefetch;
   bool closed = false;
@@ -114,6 +121,7 @@ class _Page implements MangaReaderPageHandle {
   @override
   Future<MangaReaderTilePixels> decodeTile(MangaReaderTileSpec spec, MangaRequest request) async {
     requests.add(spec);
+    if (brokenTile == spec) throw const FormatException('可见块损坏');
     if (failPrefetch && request.purpose == MangaPurpose.prefetch && index == 3) {
       throw const FormatException('预取块损坏');
     }
@@ -171,6 +179,43 @@ void main() {
     addTearDown(service.dispose);
   }
 
+  // 捕捉引擎实际创建的底图，验证转交的是同一张图，未转交时也已回收。
+  Future<ui.Image> warmNext(WidgetTester tester, {bool manifestReady = false}) async {
+    final previous = ui.Image.onCreate;
+    final images = <ui.Image>[];
+    ui.Image.onCreate = (image) {
+      previous?.call(image);
+      images.add(image);
+    };
+    try {
+      workspace.probe = const MangaReaderPageProbe(width: 128, height: 160);
+      await reader.load();
+      if (manifestReady) {
+        reader.reportAnchor(_anchor(8));
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(workspace.prefetched, [3]);
+        expect(workspace.requested, isEmpty);
+      }
+      reader.reportAnchor(_anchor(9));
+      await tester.pump(manifestReady ? Duration.zero : const Duration(milliseconds: 500));
+      // 纹理上传依赖真实引擎，上传后的回调仍由测试时钟推进。
+      for (var i = 0; i < 300; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 3)));
+        await tester.pump();
+        if (images.isNotEmpty && workspace.handles.single.closed) break;
+      }
+      expect(workspace.requested, [(0, MangaPurpose.prefetch, false)]);
+      final page = workspace.handles.single;
+      expect(page.chapterId, 3);
+      expect(page.closed, isTrue);
+      expect(page.requests, [planReaderBaseTile(workspace.probe, lowMemory: true)]);
+      expect(images.single.debugDisposed, isFalse);
+      return images.single;
+    } finally {
+      ui.Image.onCreate = previous;
+    }
+  }
+
   testWidgets('重读从第一页开始，沿用原进度序号，换章仍恢复上次位置', (tester) async {
     setupReader(restart: true);
     await reader.load();
@@ -211,6 +256,123 @@ void main() {
     expect(reader.session, isNull);
   });
 
+  testWidgets('进入末三页只预热下一章首页，切章首次通知时探图和底图已就绪', (tester) async {
+    setupReader();
+    workspace.lastPage = 0;
+    final image = await warmNext(tester, manifestReady: true);
+    reader.reportAnchor(_anchor(10));
+    reader.reportAnchor(_anchor(11));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(workspace.requested, hasLength(1));
+    expect(reader.baseImage(0), isNull);
+    final frames = <ui.Image?>[];
+    reader.addListener(() {
+      frames.add(reader.loading ? null : reader.baseImage(0));
+    });
+    final changing = reader.changeChapter(true);
+    expect(frames.first, same(image));
+    expect(reader.session?.chapter.id, 3);
+    expect(reader.pageIndex, 0);
+    expect(reader.probe(0), same(workspace.probe));
+    expect(reader.baseSpec(0), workspace.handles.single.requests.single);
+    await changing;
+    expect(workspace.writes.single.chapterId, 2);
+    expect(workspace.writes.single.anchor.pageIndex, 11);
+    expect(workspace.released, unorderedEquals([1, 2]));
+    workspace.blockAuto = true;
+    reader.requestTiles({0: []});
+    await tester.pump();
+    expect(workspace.requested.where((request) => request.$1 == 0), hasLength(1));
+    expect(reader.baseImage(0), same(image));
+    await reader.close();
+    expect(image.debugDisposed, isTrue);
+    expect(workspace.released, unorderedEquals([1, 2, 3]));
+  });
+
+  testWidgets('三十轮退后台、切隐身、换内存档、跳往别章与退出均不遗留预热底图或句柄', (tester) async {
+    for (var i = 0; i < 30; i++) {
+      setupReader();
+      final image = await warmNext(tester);
+      switch (i % 5) {
+        case 0:
+          reader.setForeground(false, keepTextures: true);
+        case 1:
+          reader.setIncognito(true);
+        case 2:
+          await reader.updatePreferences(reader.preferences.copyWith(lowMemory: false));
+        case 3:
+          await reader.changeChapter(false);
+          expect(reader.baseImage(0), isNull);
+        case 4:
+          await reader.close();
+      }
+      expect(image.debugDisposed, isTrue, reason: '第${i + 1}轮');
+      await reader.close();
+      expect(workspace.handles.every((page) => page.closed), isTrue);
+      expect(workspace.released, unorderedEquals(workspace.opened));
+    }
+  });
+
+  testWidgets('预热解码在途退出时取消请求并等待归还句柄', (tester) async {
+    setupReader();
+    workspace.probe = const MangaReaderPageProbe(width: 128, height: 160);
+    workspace.blocked = true;
+    await reader.load();
+    reader.reportAnchor(_anchor(11));
+    await tester.pump(const Duration(milliseconds: 500));
+    final pending = workspace.handles.single;
+    expect(pending.requests, hasLength(1));
+    await reader.close();
+    expect(pending.canceled && pending.closed, isTrue);
+    expect(errors, isEmpty);
+  });
+
+  testWidgets('退后台取消下一章清单后，回前台可重新预热同一章', (tester) async {
+    setupReader();
+    workspace.blockedChapter = 3;
+    await reader.load();
+    reader.reportAnchor(_anchor(9));
+    await tester.pump(const Duration(milliseconds: 500));
+    reader.setForeground(false);
+    await tester.pump();
+    expect(workspace.canceledChapter, 3);
+    expect(workspace.requested, isEmpty);
+    workspace.blockedChapter = null;
+    reader.setForeground(true);
+    reader.reportAnchor(_anchor(9));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(workspace.prefetched, [3, 3]);
+    expect(workspace.requested, [(0, MangaPurpose.prefetch, false)]);
+    await reader.close();
+    expect(workspace.released, unorderedEquals([2, 3]));
+  });
+
+  for (final blocked in [true, false]) {
+    testWidgets('${blocked ? '禁止预取' : '巨图无整页底图'}时不反复尝试，换章仍能手动读页', (tester) async {
+      setupReader();
+      workspace.blockAuto = blocked;
+      await reader.load();
+      reader.reportAnchor(_anchor(9));
+      await tester.pump(const Duration(milliseconds: 500));
+      reader.reportAnchor(_anchor(10));
+      reader.reportAnchor(_anchor(11));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(workspace.requested, [(0, MangaPurpose.prefetch, false)]);
+      if (!blocked) {
+        expect(workspace.handles.single.closed, isTrue);
+        expect(workspace.handles.single.requests, isEmpty);
+      }
+      expect(errors, isEmpty);
+      await reader.changeChapter(true);
+      expect(reader.baseImage(0), isNull);
+      reader.requestTiles({0: []});
+      await tester.pump();
+      expect(workspace.requested.last, (0, MangaPurpose.read, false));
+      expect(reader.probe(0), same(workspace.probe));
+      await reader.close();
+    });
+  }
+
   testWidgets('可见页需要验证时同步图源状态，不自动打开验证窗口', (tester) async {
     setupReader();
     await reader.load();
@@ -247,6 +409,122 @@ void main() {
     await tester.pump();
     expect(reader.probe(3), isNotNull);
     expect(workspace.requested, hasLength(2));
+    await reader.close();
+  });
+
+  testWidgets('重试的句柄回来前移出视口，下一次可见仍要绕过旧缓存', (tester) async {
+    setupReader();
+    await reader.load();
+    workspace.pageError = const MangaRemoteException('图片损坏', code: MangaErrorCode.corrupt);
+    reader.requestTiles({3: []});
+    await tester.pump();
+    workspace.pageError = null;
+    reader.retryPage(3);
+    reader.requestTiles({});
+    await tester.pump();
+    expect(workspace.handles.single.closed, isTrue);
+    expect(reader.probe(3), isNull);
+    reader.requestTiles({3: []});
+    await tester.pump();
+    expect(reader.probe(3), isNotNull);
+    expect(workspace.requested, hasLength(3));
+    expect(workspace.handles.every((page) => page.openRequest.forceRefresh), isTrue);
+    await reader.close();
+  });
+
+  test('细块损坏后手动重载只清除该页旧图、探图和裁边，并强制取新图', () async {
+    setupReader();
+    workspace.blockAuto = true;
+    workspace.probe = const MangaReaderPageProbe(width: 1500, height: 1800);
+    await reader.load();
+    await reader.updatePreferences(reader.preferences.copyWith(cropBorders: true));
+    final tiles = planReaderTiles(width: 1500, height: 1800);
+    reader.requestTiles({3: [tiles.first], 4: []});
+    await _waitForTexture(() => reader.image(3, tiles.first) != null && reader.crop(3) != null &&
+        reader.baseImage(3) != null && reader.baseImage(4) != null);
+    final other = reader.baseImage(4)!;
+    final base = reader.baseImage(3)!;
+    final fine = reader.image(3, tiles.first)!;
+    final page = workspace.handles.firstWhere((p) => p.index == 3);
+    expect(page.openRequest.forceRefresh, isFalse);
+    page.brokenTile = tiles[1];
+    reader.requestTiles({3: [tiles.first, tiles[1]], 4: []});
+    await _waitForTexture(() => reader.pageFailed(3));
+    expect(page.closed, isTrue);
+    workspace.probe = const MangaReaderPageProbe(width: 480, height: 640);
+    reader.retryPage(3);
+    expect(reader.pageFailed(3), isFalse);
+    expect(reader.probe(3), isNull);
+    expect(reader.crop(3), isNull);
+    expect(reader.baseSpec(3), isNull);
+    expect(reader.baseImage(3), isNull);
+    expect(reader.image(3, tiles.first), isNull);
+    expect(base.debugDisposed && fine.debugDisposed, isTrue);
+    expect(reader.baseImage(4), same(other));
+    await _waitForTexture(() => reader.crop(3) != null && reader.baseImage(3) != null);
+    final refreshed = workspace.handles.lastWhere((p) => p.index == 3);
+    expect(refreshed.openRequest.forceRefresh, isTrue);
+    expect(refreshed.openRequest.purpose, MangaPurpose.read);
+    expect(refreshed.requests, isNot(contains(tiles[1])), reason: '换图后不能沿用旧探图的越界坐标');
+    expect(reader.probe(3), same(workspace.probe));
+    expect(reader.crop(3)!.size, const ui.Size(480, 640));
+    expect(reader.baseImage(3)!.width, 480);
+    expect(reader.baseImage(4), same(other));
+    await reader.close();
+  });
+
+  testWidgets('自动翻页采用本书间隔，读到末章最后一页即停止', (tester) async {
+    setupReader();
+    workspace.lastChapter = true;
+    workspace.book = const MangaBookReaderSettings(autoScrollSeconds: 2);
+    await reader.load();
+    reader.jumpToPage(10);
+    var steps = 0;
+    reader.onStep = (forward) {
+      if (forward) steps++;
+      reader.showPage(11);
+    };
+    reader.toggleAutoScroll();
+    expect(reader.autoScrollSeconds, 2);
+    expect(reader.autoScrolling, isTrue);
+    expect(reader.continuousAutoScroll, isFalse);
+    await tester.pump(const Duration(milliseconds: 1999));
+    expect(steps, 0);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(steps, 1);
+    expect(reader.autoScrolling, isFalse);
+    await tester.pump(const Duration(seconds: 8));
+    expect(steps, 1);
+    reader.showPage(11, completed: false);
+    reader.toggleAutoScroll();
+    expect(reader.autoScrolling, isTrue, reason: '长页或拆页尚未到达末端');
+    reader.showPage(11, completed: true);
+    expect(reader.autoScrolling, isFalse);
+    reader.toggleAutoScroll();
+    expect(reader.autoScrolling, isFalse, reason: '读完后不再空转');
+    await reader.close();
+  });
+
+  testWidgets('分页读图失败立即暂停，连续阅读交由视口按帧滚动', (tester) async {
+    setupReader();
+    await reader.load();
+    var steps = 0;
+    reader.onStep = (_) => steps++;
+    reader.toggleAutoScroll();
+    workspace.pageError = const MangaRemoteException('页面不可用', code: MangaErrorCode.restricted);
+    reader.requestTiles({3: []});
+    await tester.pump();
+    expect(reader.pageFailed(3), isTrue);
+    expect(reader.autoScrolling, isFalse);
+    reader.jumpToPage(4);
+    await reader.updatePreferences(reader.preferences.copyWith(mode: MangaReadingMode.webtoon, autoScrollSeconds: 3));
+    reader.toggleAutoScroll();
+    expect(reader.continuousAutoScroll, isTrue);
+    expect(reader.autoScrollSeconds, 3);
+    await tester.pump(const Duration(seconds: 15));
+    expect(steps, 0);
+    reader.pauseAutoScroll();
+    expect(reader.continuousAutoScroll, isFalse);
     await reader.close();
   });
 
@@ -471,6 +749,30 @@ void main() {
     expect(workspace.handles.where((page) => visible.containsKey(page.index)), hasLength(7));
     await reader.close();
     expect(held, isEmpty);
+  });
+
+  test('低内存缩出同屏十二页高清图，所有可见图像均有底图且不超预算', () async {
+    setupReader();
+    workspace.probe = const MangaReaderPageProbe(width: 2500, height: 2500);
+    await reader.load();
+    workspace.blockAuto = true;
+    reader.requestTiles({3: []});
+    await _waitForTexture(() => reader.baseImage(3) != null);
+    final previous = reader.baseImage(3)!;
+    final tiles = planReaderTiles(width: 2500, height: 2500, physicalScale: .1);
+    final visible = {for (var i = 0; i < reader.pageCount; i++) i: tiles};
+    reader.requestTiles(visible);
+    expect(reader.baseImage(3), same(previous), reason: '新档上传前仍显示原图');
+    await _waitForTexture(() => visible.keys.every((i) => reader.baseImage(i) != null));
+    final images = [for (final i in visible.keys) reader.baseImage(i)!];
+    final bytes = images.fold(0, (sum, image) => sum + image.width * image.height * 4);
+    expect(bytes, lessThanOrEqualTo(MangaByteLruCache.lowMemoryBytes));
+    final held = workspace.handles.where((page) => !page.closed);
+    expect(held.length, lessThanOrEqualTo(6));
+    await reader.close();
+    expect(held, isEmpty);
+    expect(previous.debugDisposed, isTrue);
+    expect(images.every((image) => image.debugDisposed), isTrue);
   });
 
   test('低内存整页纹理滚过字节上限仍能预取至章末，回收旧图且不重复解码', () async {

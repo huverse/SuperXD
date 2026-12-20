@@ -11,6 +11,7 @@ import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_widget.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/local/manga_database.dart';
+import 'package:superxd/local/manga_rows.dart';
 import 'package:superxd/local/manga_tachibk_codec.dart';
 import 'package:superxd/local/manga_workspace.dart';
 import 'package:superxd_manga_native/superxd_manga_native.dart';
@@ -299,6 +300,56 @@ void main() {
     await workspace.resetHistory(mangaId: chapter.mangaId);
     expect(published.last.hasReading, isFalse);
     expect(published.last.title, isEmpty);
+  });
+
+  test('手动改已读和排除组刷新桌面卡，批量成功或部分成功只发布一次', () async {
+    final first = await seed();
+    final id = first.mangaId;
+    await workspace.commitReadingProgress(progress(await workspace.openChapter(first.id)));
+    await workspace.close();
+    final db = MangaDatabase(p.join(base.path, 'manga.db'));
+    await db.open();
+    final width = mangaChunks(List.generate(500, (i) => i)).first.length;
+    final batch = db.raw.batch();
+    for (var n = 2; n <= width + 1; n++) {
+      batch.insert('chapter', {
+        'manga_id': id, 'remote_url': '星海/第$n话', 'name': '第$n话', 'chapter_number': n,
+      });
+    }
+    await batch.commit(noResult: true);
+    await db.raw.execute("INSERT INTO chapter_scanlator SELECT id,'乙组' FROM chapter WHERE id<>?", [first.id]);
+    await MangaDatabase.recompute(db.raw, id);
+    await db.close();
+
+    final published = <MangaWidgetSnapshot>[];
+    workspace = await openLocalMangaWorkspace(
+      base, cacheDirectory: cache, onWidgetChanged: (card) async => published.add(card),
+    );
+    addTearDown(workspace.close);
+    final chapters = await workspace.chapters(id, filter: const MangaChapterFilter(sort: MangaChapterSort.number), limit: 500);
+    await workspace.setChapter(first.id, bookmark: true);
+    await expectLater(workspace.setChapter(-1, read: true), throwsStateError);
+    expect(published, isEmpty);
+    await workspace.setChapter(first.id, read: true);
+    expect(published.single.chapterName, '第2话');
+    await workspace.setExcludedScanlators(id, {'乙组'});
+    expect(published.last.pageLabel, '重读');
+    await workspace.setExcludedScanlators(id, {});
+    expect(published.last.chapterName, '第2话');
+    await workspace.markPreviousRead(chapters[2].id);
+    expect(published.last.chapterName, '第3话');
+    await workspace.markAllRead({id}, false);
+    expect(published.last.chapterName, '第1话');
+    final ids = chapters.map((c) => c.id).toSet();
+    published.clear();
+    await workspace.setChapters(ids, read: true, onApplied: (_) {});
+    expect(published.single.pageLabel, '重读');
+    published.clear();
+    await expectLater(
+      workspace.setChapters({...ids.take(width), -1}, read: false, onApplied: (_) {}),
+      throwsStateError,
+    );
+    expect((published.single.chapterName, published.single.pageLabel), ('第1话', '第 1 页'));
   });
 
   test('无效的页码、修订、时长均不计入阅读进度', () async {

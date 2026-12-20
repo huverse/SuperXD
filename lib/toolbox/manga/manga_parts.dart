@@ -9,6 +9,7 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
 
 AppBar mangaAppBar(
   BuildContext context,
@@ -72,6 +73,8 @@ class MangaSettingRow extends StatelessWidget {
     required this.icon,
     required this.label,
     this.summary,
+    this.subtitle,
+    this.subtitleMaxLines,
     this.attention = false,
     this.onTap,
     this.trailing,
@@ -80,6 +83,8 @@ class MangaSettingRow extends StatelessWidget {
   final IconData icon;
   final String label;
   final String? summary;
+  final String? subtitle;
+  final int? subtitleMaxLines;
   final bool attention;
   final VoidCallback? onTap;
   final Widget? trailing;
@@ -88,40 +93,52 @@ class MangaSettingRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final text = Theme.of(context).textTheme;
+    final name = BalancedText(label, style: text.bodyLarge);
+    final status = summary;
+    final secondary = text.bodyMedium?.copyWith(color: palette.onSurfaceVariant);
+    final title = status == null ? name : LayoutBuilder(builder: (context, box) {
+      final remaining = box.maxWidth - campusTextWidth(context, label, style: text.bodyLarge) - CampusGap.tight;
+      final maxStatus = math.max(remaining, math.min(68.0, box.maxWidth / 2));
+      return Row(
+        spacing: CampusGap.tight,
+        children: [
+          Expanded(child: name),
+          ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: maxStatus),
+            child: Text(
+              status,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: text.bodyMedium?.copyWith(color: attention ? palette.attentionText : palette.onSurfaceVariant),
+            ),
+          ),
+        ],
+      );
+    });
     return Semantics(
       button: onTap == null ? null : true,
       child: InkWell(
         onTap: onTap,
         child: Container(
           constraints: const BoxConstraints(minHeight: 56),
-          padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.tight),
+          padding: EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: subtitle == null ? CampusGap.tight : CampusGap.small),
           child: Row(
             children: [
               CampusIcon(icon, color: palette.primary),
               const SizedBox(width: CampusGap.medium),
               Expanded(
-                child: LayoutBuilder(builder: (context, box) {
-                  final name = BalancedText(label, style: text.bodyLarge);
-                  final status = summary;
-                  if (status == null) return name;
-                  final remaining = box.maxWidth - campusTextWidth(context, label, style: text.bodyLarge) - CampusGap.tight;
-                  final maxStatus = math.max(remaining, math.min(68.0, box.maxWidth / 2));
-                  return Row(
-                    spacing: CampusGap.tight,
-                    children: [
-                      Expanded(child: name),
-                      ConstrainedBox(
-                        constraints: BoxConstraints(maxWidth: maxStatus),
-                        child: Text(
-                          status,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: text.bodyMedium?.copyWith(color: attention ? palette.attentionText : palette.onSurfaceVariant),
-                        ),
-                      ),
-                    ],
-                  );
-                }),
+                child: subtitle == null ? title : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: CampusGap.hairline,
+                  children: [
+                    title,
+                    if (subtitleMaxLines == null)
+                      campusDottedText(subtitle!, style: secondary, plain: (line) => BalancedText(line, style: secondary))
+                    else
+                      Text(subtitle!, style: secondary, maxLines: subtitleMaxLines, overflow: TextOverflow.ellipsis),
+                  ],
+                ),
               ),
               if (trailing != null || onTap != null) ...[
                 const SizedBox(width: CampusGap.tight),

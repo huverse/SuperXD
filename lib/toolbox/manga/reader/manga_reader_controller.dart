@@ -15,7 +15,7 @@ import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_textures.dart';
 
-/// 一个阅读路由持有一份会话。邻章仅预读清单，页租约和纹理只属于当前章。
+/// 一个阅读路由持有一份会话。邻章预读清单，临近章末再预热下一章首页底图。
 class MangaReaderController extends ChangeNotifier {
   MangaReaderController({
     required this._service,
@@ -36,6 +36,7 @@ class MangaReaderController extends ChangeNotifier {
   MangaWorkspacePort get _workspace => _service.workspace;
   int _target;
   final _neighbors = <int, Future<MangaReaderChapterSession?>>{};
+  MangaReaderChapterSession? _nextChapter;
   MangaReaderTextures? _textures;
   MangaReaderChapterSession? session;
   MangaReaderPreferences preferences;
@@ -91,11 +92,20 @@ class MangaReaderController extends ChangeNotifier {
   bool _progressChanged = false;
 
   void Function(bool forward)? onStep;
-  void Function(double fraction)? onScrollBy;
+  bool _autoScrolling = false;
+  bool? _pageCompleted;
   Timer? _scrollTimer;
   Timer? _tapZoneTimer;
   MangaTapLayout? _previewLayout;
-  bool get autoScrolling => _scrollTimer != null;
+  bool get autoScrolling => _autoScrolling;
+  bool get continuousAutoScroll => autoScrolling && _continuous;
+  int get autoScrollSeconds => book.autoScrollSeconds ?? preferences.autoScrollSeconds;
+  bool get _autoBlocked {
+    if (pageFailed(pageIndex)) return true;
+    if (_continuous) return false;
+    if (_textures?.failedSpread(pageIndex) ?? false) return true;
+    return _pageCompleted != false && pageIndex == pageCount - 1 && session?.next == null;
+  }
   bool get tapZonePreviewVisible => _tapZoneTimer != null;
   MangaTapLayout get previewLayout => _previewLayout ?? tapLayout;
 
@@ -117,7 +127,9 @@ class MangaReaderController extends ChangeNotifier {
   }
 
   void _changed() {
-    if (!_closed) notifyListeners();
+    if (_closed) return;
+    if (autoScrolling && _autoBlocked) _stopAutoScroll();
+    notifyListeners();
   }
 
   void _error(String action, Object error, StackTrace stack, [String? message]) {
@@ -158,7 +170,7 @@ class MangaReaderController extends ChangeNotifier {
       if (next == null) {
         final cancel = _cancelOpen = Completer<void>();
         next = await _workspace.openChapter(_target, filter: filter, cancel: cancel.future, incognito: incognito);
-      } else if (filter.skipRead || filter.unread != MangaFilter.any || filter.bookmarked != MangaFilter.any) {
+      } else if (_checkNeighbors(filter)) {
         // 在预取后读完或标记了上一章，重新核对反向邻章，避免反向跳回已筛掉的章节。
         next = await _workspace.refreshReaderNeighbors(next, filter);
       }
@@ -173,19 +185,7 @@ class MangaReaderController extends ChangeNotifier {
       if (_closed) return;
       await _release(session);
       if (_closed) return;
-      // 重读仅忽略第一章的已存位置，进度序号仍需承接旧锚点。
-      final restart = _restart && session == null;
-      session = next;
-      bookmark = next.chapter.bookmark;
-      _textures = _newTextures(next.chapter.id);
-      _anchor = null;
-      _completed = false;
-      _progressChanged = false;
-      _readingTime.reset();
-      initialAnchor = restart ? null : next.anchor;
-      _sequence = next.anchor?.sequence ?? 0;
-      pageIndex = restart ? 0 : (initialAnchor?.pageIndex ?? next.chapter.data.lastPageRead).clamp(0, pageCount - 1);
-      jumpGeneration++;
+      _activate(next);
     } catch (error, stack) {
       if (_closed) return;
       failed = true;
@@ -200,6 +200,27 @@ class MangaReaderController extends ChangeNotifier {
     }
   }
 
+  bool _checkNeighbors(MangaChapterFilter filter) =>
+      filter.skipRead || filter.unread != MangaFilter.any || filter.bookmarked != MangaFilter.any;
+
+  void _activate(MangaReaderChapterSession next, {MangaReaderWarmPage? warm}) {
+    // 重读仅忽略第一章的已存位置，进度序号仍需承接旧锚点。
+    final restart = _restart && session == null;
+    session = next;
+    bookmark = next.chapter.bookmark;
+    _textures = _newTextures(next.chapter.id);
+    if (warm != null) _textures!.adopt(warm, next.revision);
+    _anchor = null;
+    _completed = false;
+    _progressChanged = false;
+    _readingTime.reset();
+    initialAnchor = restart ? null : next.anchor;
+    _pageCompleted = null;
+    _sequence = next.anchor?.sequence ?? 0;
+    pageIndex = restart ? 0 : (initialAnchor?.pageIndex ?? next.chapter.data.lastPageRead).clamp(0, pageCount - 1);
+    jumpGeneration++;
+  }
+
   Future<void> _release(MangaReaderChapterSession? chapter) async {
     try {
       await chapter?.onClose?.call();
@@ -208,9 +229,11 @@ class MangaReaderController extends ChangeNotifier {
     }
   }
 
-  Future<void> _releaseNeighbors() async {
-    final pending = _neighbors.values.toList();
+  Future<void> _releaseNeighbors({int? keep}) async {
+    final pending = [for (final entry in _neighbors.entries) if (entry.key != keep) entry.value];
     _neighbors.clear();
+    _nextChapter = null;
+    await (_textures?.warming ?? _resetting);
     for (final item in pending) {
       await _release(await item);
     }
@@ -238,13 +261,27 @@ class MangaReaderController extends ChangeNotifier {
       _prefetchId = id;
       final cancel = _cancelNeighbor = Completer<void>();
       final opening = _neighbors[id] = _openNeighbor(id, cancel);
-      _prefetching = opening.then((_) {
+      _prefetching = opening.then((chapter) {
         _prefetchId = null;
         _cancelNeighbor = null;
         _prefetching = null;
+        if (cancel.isCompleted && chapter == null && _neighbors[id] == opening) {
+          // 挂起取消的清单没有失败记录，恢复前台后可重新预读。
+          _neighbors.removeWhere((key, _) => key == id);
+        } else if (id == current.next?.id && _neighbors[id] == opening) {
+          _nextChapter = chapter;
+          if (!cancel.isCompleted) _warmNext();
+        }
         if (!_closed && _foreground && !loading && !failed && session == current) _scheduleNeighbors();
       });
     });
+  }
+
+  void _warmNext() {
+    final next = _nextChapter;
+    if (_closed || !_foreground || loading || failed || _reloading != null || pageCount - pageIndex > 3) return;
+    if (next == null || next.pages.isEmpty || next.chapter.id != session?.next?.id) return;
+    _textures?.prefetchNext(next);
   }
 
   Future<MangaReaderChapterSession?> _openNeighbor(int id, Completer<void> cancel) async {
@@ -269,6 +306,7 @@ class MangaReaderController extends ChangeNotifier {
   }
 
   void _stopPrefetch({int? keep}) {
+    _textures?.cancelNext();
     _prefetchTimer?.cancel();
     _prefetchTimer = null;
     final cancel = _cancelNeighbor;
@@ -286,23 +324,41 @@ class MangaReaderController extends ChangeNotifier {
   Future<void> openChapter(int chapterId) async {
     if (_reloading != null) await _reloading;
     if (_closed || loading || session?.chapter.id == chapterId) return;
-    pauseAutoScroll();
-    loading = true;
+    _stopAutoScroll();
+    final next = _nextChapter;
+    final warm = next?.chapter.id == chapterId ? _textures?.takeWarmPage(chapterId) : null;
     _stopPrefetch(keep: chapterId);
-    _textures?.suspend();
     _readingTime.stop();
     _target = chapterId;
     _flushSettings();
+    if (warm != null && next != null) {
+      // 旧章进度写盘、页句柄归还和邻章筛选都不挡新章首帧。再次换章和退出仍等待收尾。
+      final retiring = _retireChapter(session, _textures!, chapterId);
+      _activate(next, warm: warm);
+      final pending = _trackReload(_checkNeighbors(_chapterFilter) ? _refreshNeighbors(retiring) : retiring);
+      _changed();
+      await pending;
+      return;
+    }
+    loading = true;
+    _textures?.suspend();
     _changed();
     await flushProgress();
     if (!_closed) await load();
   }
 
+  Future<void> _retireChapter(MangaReaderChapterSession? previous, MangaReaderTextures textures, int keep) async {
+    await Future.wait([flushProgress(), _releaseNeighbors(keep: keep), textures.close()]);
+    await _release(previous);
+  }
+
   void jumpToPage(int index) {
     if (_closed || loading || index < 0 || index >= pageCount) return;
     pageIndex = index;
+    _pageCompleted = null;
     initialAnchor = null;
     jumpGeneration++;
+    _warmNext();
     _changed();
   }
 
@@ -325,25 +381,29 @@ class MangaReaderController extends ChangeNotifier {
 
   void toggleAutoScroll() {
     if (autoScrolling) return pauseAutoScroll();
-    if (_closed || loading || failed || !_foreground) return;
+    if (_closed || loading || failed || !_foreground || _autoBlocked) return;
     overlayVisible = false;
-    final seconds = book.autoScrollSeconds ?? preferences.autoScrollSeconds;
-    final continuous = _continuous;
-    final interval = continuous ? const Duration(milliseconds: 16) : Duration(seconds: seconds);
-    _scrollTimer = Timer.periodic(interval, (_) {
-      if (continuous) {
-        onScrollBy?.call(interval.inMilliseconds / (1000 * seconds));
-      } else {
-        step(true);
-      }
-    });
+    _autoScrolling = true;
+    _scheduleScroll();
     _changed();
+  }
+
+  // 连续阅读由视口按帧积分，分页才需要整秒定时器。
+  void _scheduleScroll() {
+    if (!autoScrolling) return;
+    _scrollTimer?.cancel();
+    _scrollTimer = _continuous ? null : Timer.periodic(Duration(seconds: autoScrollSeconds), (_) => step(true));
+  }
+
+  void _stopAutoScroll() {
+    _autoScrolling = false;
+    _scrollTimer?.cancel();
+    _scrollTimer = null;
   }
 
   void pauseAutoScroll() {
     if (!autoScrolling) return;
-    _scrollTimer?.cancel();
-    _scrollTimer = null;
+    _stopAutoScroll();
     _changed();
   }
 
@@ -385,9 +445,18 @@ class MangaReaderController extends ChangeNotifier {
   }
 
   // 请求中即可刷新页码，进度仍以实际显示出来的图片为准。
-  void showPage(int index) {
-    if (_closed || !_foreground || loading || failed || pageIndex == index) return;
+  void showPage(int index, {bool? completed}) {
+    if (_closed || !_foreground || loading || failed) return;
+    if (pageIndex == index) {
+      if (completed != null && completed != _pageCompleted) {
+        _pageCompleted = completed;
+        if (autoScrolling && _autoBlocked) pauseAutoScroll();
+      }
+      return;
+    }
+    _pageCompleted = completed;
     pageIndex = index;
+    _warmNext();
     _changed();
   }
 
@@ -398,6 +467,7 @@ class MangaReaderController extends ChangeNotifier {
     }
     _scheduleNeighbors();
     showPage(anchor.pageIndex);
+    _warmNext();
     if (incognito) return;
     final previous = _anchor;
     final finished = completed && !_completed && pageIndex == pageCount - 1;
@@ -503,16 +573,14 @@ class MangaReaderController extends ChangeNotifier {
     final reload = value.skipReadChapters != preferences.skipReadChapters ||
         value.skipDuplicateChapters != preferences.skipDuplicateChapters ||
         value.skipFilteredChapters != preferences.skipFilteredChapters;
+    final timing = (_continuous, autoScrollSeconds);
     preferences = value;
+    if (timing != (_continuous, autoScrollSeconds)) _scheduleScroll();
     _preferencesChanged = true;
     _scheduleSettings();
     if (reload && session != null && !loading) {
       _stopPrefetch();
-      late final Future<void> pending;
-      pending = _refreshNeighbors(_reloading).whenComplete(() {
-        if (_reloading == pending) _reloading = null;
-      });
-      _reloading = pending;
+      unawaited(_trackReload(_refreshNeighbors(_reloading)));
     }
     if (preview) {
       showTapZonePreview(layout: previewLayout);
@@ -525,6 +593,17 @@ class MangaReaderController extends ChangeNotifier {
     if (reload) await _reloading;
   }
 
+  Future<void> _trackReload(Future<void> task) {
+    late final Future<void> pending;
+    pending = task.whenComplete(() {
+      if (_reloading != pending) return;
+      _reloading = null;
+      _changed();
+    });
+    _reloading = pending;
+    return pending;
+  }
+
   // 筛选变化时只刷新本机章节游标，不重复访问图源或重置当前视口。
   Future<void> _refreshNeighbors(Future<void>? previous) async {
     await previous;
@@ -533,7 +612,6 @@ class MangaReaderController extends ChangeNotifier {
       final current = session;
       if (_closed || current == null) return;
       session = await _workspace.refreshReaderNeighbors(current, _chapterFilter);
-      _changed();
     } catch (error, stack) {
       _error('refresh_neighbors', error, stack, '章节筛选刷新失败');
     }
@@ -551,7 +629,9 @@ class MangaReaderController extends ChangeNotifier {
 
   Future<void> updateBook(MangaBookReaderSettings value) async {
     if (_closed) return;
+    final timing = (_continuous, autoScrollSeconds);
     book = value;
+    if (timing != (_continuous, autoScrollSeconds)) _scheduleScroll();
     _bookChanged = true;
     _scheduleSettings();
     _changed();

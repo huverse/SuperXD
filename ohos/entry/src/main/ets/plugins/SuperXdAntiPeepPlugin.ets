@@ -12,6 +12,8 @@ import {
   MethodResult,
   StreamHandler,
 } from '@ohos/flutter_ohos';
+
+import { nativeErrorCode } from './NativeError';
 import { SuperXdHostState } from './SuperXdHostState';
 
 const TAG = 'SuperXdAntiPeep';
@@ -20,8 +22,8 @@ const EVENT_CHANNEL = 'superxd/anti_peep_events';
 
 /**
  * HarmonyOS privacy & anti-peep bridge (`superxd/anti_peep` + `superxd/anti_peep_events`):
- * - Window anti-screenshot/recording mode (`setPrivacyWindow`) using open
- *   `ohos.permission.PRIVACY_WINDOW` (active immediately on all HarmonyOS devices).
+ * - Window anti-screenshot/recording mode (`setWindowPrivacyMode`) with
+ *   `ohos.permission.PRIVACY_WINDOW`. Acknowledge only after the window confirms.
  * - `@kit.DeviceSecurityKit` `dlpAntiPeep` gaze anti-peep detection (API 20+/23+),
  *   gracefully guarded by `canIUse` + error `201` fallback when ACL `DLP_GET_HIDE_STATUS`
  *   is not granted on personal debug profiles.
@@ -32,6 +34,8 @@ export class SuperXdAntiPeepPlugin implements FlutterPlugin, MethodCallHandler, 
   private eventSink: EventSink | null = null;
   private watching: boolean = false;
   private privacyRefCount: number = 0;
+  private displayRefCount: number = 0;
+  private privacyQueue: Promise<void> = Promise.resolve();
 
   private readonly onAntiPeepChanged = (status: dlpAntiPeep.DlpAntiPeepStatus): void => {
     const label = status === dlpAntiPeep.DlpAntiPeepStatus.HIDE ? 'hide' : 'pass';
@@ -51,8 +55,7 @@ export class SuperXdAntiPeepPlugin implements FlutterPlugin, MethodCallHandler, 
 
   onDetachedFromEngine(_binding: FlutterPluginBinding): void {
     this.stopWatch();
-    this.applyWindowPrivacy(false);
-    this.privacyRefCount = 0;
+    this.queuePrivacy(false, false, null);
     this.eventChannel?.setStreamHandler(null);
     this.eventChannel = null;
     this.methodChannel?.setMethodCallHandler(null);
@@ -88,14 +91,8 @@ export class SuperXdAntiPeepPlugin implements FlutterPlugin, MethodCallHandler, 
         this.passAntiPeep(result);
         break;
       case 'pushPrivacy':
-        this.privacyRefCount += 1;
-        this.applyWindowPrivacy(true);
-        result.success(true);
-        break;
       case 'popPrivacy':
-        this.privacyRefCount = Math.max(0, this.privacyRefCount - 1);
-        this.applyWindowPrivacy(this.privacyRefCount > 0);
-        result.success(this.privacyRefCount > 0);
+        this.queuePrivacy(call.method === 'pushPrivacy', call.args === 'display', result);
         break;
       default:
         result.notImplemented();
@@ -114,13 +111,39 @@ export class SuperXdAntiPeepPlugin implements FlutterPlugin, MethodCallHandler, 
     }
   }
 
-  private applyWindowPrivacy(enabled: boolean): void {
-    const win = SuperXdHostState.getInstance().getMainWindow();
-    if (win === null) {
-      return;
-    }
-    win.setWindowPrivacyMode(enabled).catch((err: BusinessError) => {
-      hilog.warn(0x0000, TAG, 'setWindowPrivacyMode(%{public}s) failed code=%{public}d', String(enabled), err.code);
+  private queuePrivacy(push: boolean, display: boolean, result: MethodResult | null): void {
+    this.privacyQueue = this.privacyQueue.then(async () => {
+      // 防窥组件即使开启失败也会发出 pop，不能扣掉等待过确认的页面租约。
+      const owned = display ? this.displayRefCount : this.privacyRefCount - this.displayRefCount;
+      if (result === null) {
+        this.privacyRefCount = 0;
+        this.displayRefCount = 0;
+      } else if (!push && owned > 0) {
+        this.privacyRefCount--;
+        if (display) this.displayRefCount--;
+      }
+      const host = SuperXdHostState.getInstance();
+      const win = host.getMainWindow();
+      if (win === null) {
+        result?.error('NO_WINDOW', 'Main window unavailable', null);
+        return;
+      }
+      const enabled = push || this.privacyRefCount > 0;
+      await win.setWindowPrivacyMode(enabled);
+      if (win !== host.getMainWindow()) {
+        result?.error('NO_WINDOW', 'Main window unavailable', null);
+        return;
+      }
+      // 只有主窗口确认生效才能登记，失败时不留下虚假的引用。
+      if (push) {
+        this.privacyRefCount++;
+        if (display) this.displayRefCount++;
+      }
+      result?.success(enabled);
+    }).catch((error: Object) => {
+      const code = nativeErrorCode(error);
+      hilog.warn(0x0000, TAG, 'setWindowPrivacyMode failed code=%{public}d', code);
+      result?.error('PRIVACY_FAILED', String(code), null);
     });
   }
 

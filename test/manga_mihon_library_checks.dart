@@ -14,14 +14,17 @@ import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
+import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_library_settings.dart';
 import 'package:superxd/toolbox/manga/manga_library_tiles.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_viewport.dart';
 
 import 'manga_ui_support.dart';
@@ -96,7 +99,10 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
 
   testWidgets('角标逐项跟随开关，列表也可续读，多选模式收起按钮', (tester) async {
     narrow(tester);
-    const book = MangaLibraryEntry(id: 8, title: '星图', totalCount: 13, unreadCount: 11, offlineCount: 2, language: 'zh');
+    const book = MangaLibraryEntry(
+      id: 8, title: '星图', totalCount: 13, unreadCount: 11, offlineCount: 2, language: 'zh',
+      recentChapterName: '第66话', lastPageRead: 1,
+    );
     const enabled = MangaModuleSettings(showLanguageBadge: true, showContinueButton: true);
     MangaLibraryEntry? resumed;
     Future<void> show(MangaModuleSettings settings, {bool list = false, bool selecting = false}) async {
@@ -136,6 +142,10 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
       }
     }
     await show(enabled, list: true);
+    final progress = tester.widget<DotSeparatedText>(find.byType(DotSeparatedText));
+    expect(progress.text, '第66话 · 第 2 页');
+    expect(progress.style!.color, CampusPalette.of(tester.element(find.byType(DotSeparatedText))).onSurfaceVariant);
+    expect(tester.getSize(find.byKey(const ValueKey('manga-continue-8'))), const Size.square(48));
     await tester.tap(find.byTooltip('继续阅读'));
     expect(resumed, same(book));
     await show(enabled, list: true, selecting: true);
@@ -236,6 +246,63 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     });
   }
 
+  checkShelf('书架检索普通词可从有结果和空结果直接搜源，筛选表达式只留本机', (tester, runtime, workspace) async {
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaPage(runtime: runtime)));
+    await tester.see(find.text('星图'));
+    await tester.tapWhenReady(find.byTooltip('搜索'));
+    final field = find.byType(TextField);
+    await tester.see(field);
+    Future<void> query(String text) async {
+      await tester.enterText(field, text);
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+    await query('title:星图');
+    await tester.see(find.text('星图'));
+    expect(find.textContaining('在图源中搜索'), findsNothing);
+    await query('星');
+    await tester.see(find.text('在图源中搜索「星」'));
+    expect(find.text('星图'), findsOneWidget);
+    await query('深空');
+    await tester.see(find.text('没有符合条件的漫画'));
+    await tester.tapWhenReady(find.text('在图源中搜索「深空」'));
+    await tester.see(find.byType(MangaGlobalSearchPage));
+    expect(tester.widget<MangaGlobalSearchPage>(find.byType(MangaGlobalSearchPage)).initialQuery, '深空');
+  });
+
+  checkShelf('从书架打开详情，首帧沿用已解码的同书封面', (tester, runtime, workspace) async {
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaPage(runtime: runtime)));
+    await tester.see(find.text('星图'));
+    final tile = find.ancestor(of: find.text('星图'), matching: find.byType(MangaCoverTile));
+    bool painted(Finder parent) => tester.widgetList<RawImage>(
+      find.descendant(of: parent, matching: find.byType(RawImage, skipOffstage: false), skipOffstage: false),
+    ).any((image) => image.image != null);
+    await tester.until(() => painted(tile), '等待书架封面首次解码');
+    await tester.tap(tile);
+    await tester.pump();
+    // 推入路由的首帧先在屏幕外布局，不等详情查询返回。
+    final detail = find.byType(MangaDetailPage, skipOffstage: false);
+    expect(detail, findsOneWidget);
+    expect(painted(detail), isTrue);
+    await tester.see(find.byTooltip('漫画操作'));
+  });
+
+  checkShelf('仅限已下载显示在书架，清除筛选不变更排序、方向和随机种子', (tester, runtime, workspace) async {
+    await tester.resolve(workspace.savePreferences(const MangaLibraryPreferences(
+      sort: MangaSort.lastRead, descending: true, randomSeed: 7,
+      downloadedOnly: true, completed: MangaFilter.include,
+    )));
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaPage(runtime: runtime)));
+    await tester.see(find.text('仅限已下载'));
+    await tester.tapWhenReady(find.text('清除筛选'));
+    await tester.see(find.text('星图'));
+    final saved = await tester.resolve(workspace.preferences());
+    expect(saved.sort, MangaSort.lastRead);
+    expect(saved.descending, isTrue);
+    expect(saved.randomSeed, 7);
+    expect(saved.downloadedOnly, isTrue);
+    expect(saved.completed, MangaFilter.any);
+  });
+
   checkShelf('横竖屏分别指定列数，分类栏、数量和角标随设置刷新', (tester, runtime, workspace) async {
     const settings = MangaModuleSettings(portraitColumns: 4, landscapeColumns: 7);
     await tester.resolve(workspace.saveModuleSettings(settings));
@@ -269,7 +336,18 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     await tester.see(find.text('星图'));
     expect(find.byIcon(CampusIcons.folder), findsNWidgets(2));
     await tester.tapWhenReady(find.byTooltip('筛选与排序'));
-    await tester.tapWhenReady(find.text('显示'));
+    await tester.see(find.text('筛选'));
+    final top = tester.getTopLeft(find.text('筛选')).dy;
+    for (final tab in ['排序', '显示']) {
+      await tester.tapWhenReady(find.text(tab));
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(find.text('筛选')).dy, top);
+    }
+    Offset center(String label) => tester.getCenter(find.text(label));
+    expect(center('紧凑网格').dy, center('宽松网格').dy);
+    expect(center('纯封面').dy, center('列表').dy);
+    expect(center('紧凑网格').dy, lessThan(center('纯封面').dy));
+    expect(center('纯封面').dx, lessThan(center('列表').dx));
     await tester.tapWhenReady(find.text('紧凑网格'));
     await tester.tapWhenReady(find.text('纯封面'));
     await tester.until(() => find.text('星图').evaluate().isEmpty, '实时切换纯封面');
@@ -321,7 +399,7 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     expect(find.text('星图'), findsOneWidget);
   });
 
-  checkShelf('快捷续读直达首个未读章，有最近阅读时优先续读', (tester, runtime, workspace) async {
+  checkShelf('快捷续读优先最近未读完章节，读完末章后回到最早未读', (tester, runtime, workspace) async {
     final book = (await tester.resolve(workspace.library(query: '星图'))).single;
     final chapters = await tester.resolve(workspace.chapters(book.id, filter: const MangaChapterFilter(sort: MangaChapterSort.number)));
     expect(chapters, hasLength(2));
@@ -346,8 +424,40 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     }
     await read(chapters.last.id);
     await tester.resolve(workspace.setChapter(chapters.first.id, read: false));
+    await tester.resolve(workspace.setChapter(chapters.last.id, read: false));
     expect((await tester.resolve(workspace.manga(book.id)))!.recentChapterId, chapters.last.id);
     await read(chapters.last.id);
+    await tester.resolve(workspace.setChapter(chapters.last.id, read: true));
+    await read(chapters.first.id);
+  });
+
+  checkShelf('重读在仅未读和倒序目录下仍从第一章开始，阅读器沿用正向章序', (tester, runtime, workspace) async {
+    final book = (await tester.resolve(workspace.library(query: '星图'))).single;
+    final chapters = await tester.resolve(workspace.chapters(book.id, filter: const MangaChapterFilter(sort: MangaChapterSort.number)));
+    await tester.resolve(workspace.markAllRead({book.id}, true));
+    await tester.resolve(workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false)));
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: MangaDetailPage(runtime: runtime, service: runtime.manga, mangaId: book.id),
+    ));
+    await tester.tapWhenReady(find.byTooltip('筛选与排序'));
+    for (final label in ['未读', '排序', '话号', '应用']) {
+      await tester.tapWhenReady(find.text(label));
+    }
+    await tester.see(find.text('没有符合条件的章节'));
+    await tester.tapWhenReady(find.text('重读'));
+    final viewport = find.byType(MangaReaderViewport);
+    await tester.see(viewport);
+    final page = tester.widget<MangaReaderPage>(find.byType(MangaReaderPage));
+    expect(page.restart, isTrue);
+    expect(page.filter.unread, MangaFilter.any);
+    expect(page.filter.sort, MangaChapterSort.number);
+    expect(page.filter.descending, isFalse);
+    final reader = tester.widget<MangaReaderViewport>(viewport).controller;
+    expect(reader.session?.chapter.id, chapters.first.id);
+    expect(reader.session?.next?.id, chapters.last.id);
+    await tester.tapWhenReady(find.byTooltip('返回'));
+    await tester.until(() => reader.session == null, '释放章节');
   });
 
   checkShelf('随机来一本只从所选分类进入详情，保留书架原排序', (tester, runtime, workspace) async {

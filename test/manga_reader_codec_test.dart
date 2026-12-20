@@ -31,6 +31,19 @@ const _native = MangaNativeBridge();
 const _pixel = MangaReaderTileSpec(source: (x: 1, y: 1, width: 1, height: 1));
 File _fixture(String name) => File('test/fixtures/manga_native/$name').absolute;
 
+// mangaStrip 的绿、蓝通道分别沿行、列渐变。缩小后的边缘块只平均原图范围内的像素。
+List<int> _stripPixel(int x, int y, int width, int height, int sample) {
+  int average(int start, int end, int period) {
+    final count = (end - start).clamp(1, sample);
+    var total = 0;
+    for (var i = 0; i < count; i++) {
+      total += 2 * ((start + i) % period);
+    }
+    return (total * 128 / (255 * count)).round();
+  }
+  return [100, average(y, height, 64), average(x, width, 128), 128];
+}
+
 Matcher _fails(MangaNativeStatus status) =>
     throwsA(isA<MangaNativeException>().having((e) => e.status, 'status', status));
 
@@ -175,7 +188,7 @@ void main() {
         final tile = await page.decodeTile(spec, _request());
         expect((tile.width, tile.height), sample == 2 ? (1337, 1920) : (2048, 2048));
         expect(tile.pixels, hasLength(spec.byteLength));
-        expect(tile.pixels.sublist(0, 4), [100, 0, 0, 128]);
+        expect(tile.pixels.sublist(0, 4), _stripPixel(0, 0, width, height, sample));
         final partial = MangaReaderTileSpec(source: (x: 0, y: 0, width: width - 1, height: height), sampleSize: sample);
         await expectLater(page.decodeTile(partial, _request()), _fails(MangaNativeStatus.limitExceeded));
       }
@@ -351,7 +364,7 @@ void main() {
         expect(tile.pixels.length, lessThanOrEqualTo(514 * 514 * 4));
         final y = spec.source.y + (tile.height - 1) * spec.sampleSize;
         final x = spec.source.x + (tile.width - 1) * spec.sampleSize;
-        expect(tile.pixels.sublist(tile.pixels.length - 4), [100, y % 64, x % 128, 128]);
+        expect(tile.pixels.sublist(tile.pixels.length - 4), _stripPixel(x, y, width, height, spec.sampleSize));
       }
       await expectLater(
         page.decodeTile(MangaReaderTileSpec(source: (x: 0, y: 0, width: width, height: height)), _request()),

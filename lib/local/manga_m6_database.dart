@@ -163,25 +163,31 @@ extension MangaM6Database on MangaDatabase {
     return (books: counts['books'] as int, chapters: counts['chapters'] as int);
   }
 
+  Future<int?> offlineResumeBook() async => Sqflite.firstIntValue(await raw.rawQuery('''
+    SELECT manga_id FROM manga_library_summary
+    WHERE $_downloadedOnly AND recent_read_at>0
+    ORDER BY recent_read_at DESC,recent_chapter_id DESC LIMIT 1'''));
+
   Future<MangaWidgetSnapshot> loadReadingWidgetSnapshot() async {
     final row = (await raw.rawQuery('''
-      SELECT m.id,substr(m.title,1,128) AS title,substr(c.name,1,128) AS name,c.last_page_read,s.recent_read_at
-      FROM manga_library_summary s JOIN chapter c ON c.id=s.recent_chapter_id
-      JOIN manga m ON m.id=s.manga_id
-      WHERE s.recent_read_at>0
-      ORDER BY s.recent_read_at DESC,s.recent_chapter_id DESC LIMIT 1''')).firstOrNull;
+      SELECT m.id,m.source_id,substr(m.title,1,128) AS title,summary.recent_read_at,$_resumeColumns
+      FROM manga_library_summary summary JOIN manga m ON m.id=summary.manga_id
+      $_resumeJoin
+      WHERE summary.recent_read_at>0
+      ORDER BY summary.recent_read_at DESC,summary.recent_chapter_id DESC LIMIT 1''')).firstOrNull;
     if (row == null) return const MangaWidgetSnapshot(hasReading: false);
-    String label(String field) {
-      final text = row[field] as String;
-      return safeMangaRemoteText(text) ? text : '';
+    final target = (await _resume(row)).target;
+    if (target == null) {
+      return MangaWidgetSnapshot(hasReading: false, emptyHint: row['downloaded_only'] == 1 ? '暂无可读的离线章节' : '暂无可阅读章节');
     }
+    String label(String text) => safeMangaRemoteText(text) ? String.fromCharCodes(text.runes.take(128)) : '';
 
-    final page = (row['last_page_read'] as int).clamp(0, 0x7fffffff) + 1;
+    final page = target.lastPageRead.clamp(0, 0x7fffffff) + 1;
     return MangaWidgetSnapshot(
       hasReading: true,
-      title: label('title'),
-      chapterName: label('name'),
-      pageLabel: '第 $page 页',
+      title: label(row['title'] as String),
+      chapterName: label(target.chapterName),
+      pageLabel: target.restart ? '重读' : '第 $page 页',
       mangaId: row['id'] as int,
       updatedAtMs: row['recent_read_at'] as int,
     );

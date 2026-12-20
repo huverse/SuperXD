@@ -54,6 +54,7 @@ final class MangaReaderCodec {
     try {
       await handle._prepare(request);
       if (handle._closing != null) throw _cancelled;
+      if (page.resolve != null && handle._lease == null) handle._onlineSource = page;
       return handle;
     } catch (_) {
       await handle.close();
@@ -80,6 +81,28 @@ final class MangaReaderCodec {
     Future<T> Function(File file, String extension, MangaReaderPageProbe probe) action, {
     Future<void> Function()? onClose,
   }) async {
+    // 只借同一份章节清单、同一授权下已解析的在线原图。持有到复制结束，
+    // 不因导出再向图源请求一次，也不把无痕页写回读图缓存。
+    if (page.resolve != null && _closing == null) {
+      final live = _active.where((handle) =>
+          identical(handle._onlineSource, page) && handle._closing == null &&
+          handle._authorization == request.authorizationGeneration).lastOrNull;
+      if (live != null) {
+        final task = _Task();
+        live._tasks.add(task);
+        try {
+          await live._page.check();
+          final file = live._page.file;
+          final current = await MangaNativeImageService.probeLocalFile(request, file.path);
+          if (current.revision != live._fileRevision) throw const MangaNativeException(MangaNativeStatus.notFound);
+          return await action(file, mangaImageExtension(live._format), live.probe);
+        } finally {
+          live._tasks.remove(task);
+          task.done.complete();
+          await onClose?.call();
+        }
+      }
+    }
     final handle = await _open(page, request, onClose);
     try {
       return await handle._run(request, (job) async {
@@ -130,6 +153,7 @@ final class _ReaderPage implements MangaReaderPageHandle {
   final Future<void> Function()? _onClose;
 
   final MangaReaderCodec _owner;
+  MangaLocalPage? _onlineSource;
   MangaLocalPage _page;
   final int _session;
   final int _authorization;
@@ -205,6 +229,7 @@ final class _ReaderPage implements MangaReaderPageHandle {
       purpose: request.purpose,
       userInitiated: request.userInitiated,
       incognito: request.incognito,
+      forceRefresh: request.forceRefresh,
       // 共享任务由每个等待者按自己的剩余时限退出，首块超时不能中断后续块。
       timeout: shared == null ? request.remaining : const Duration(seconds: 30),
       cancel: task.cancel.future,
@@ -376,6 +401,6 @@ MangaTileRequest _tileRequest(MangaReaderTileSpec spec, MangaReaderPageProbe pro
     premultiplyAlpha: true,
     maxOutputBytes: spec.byteLength,
     // 渐进 JPEG 先核对原图 RGBA，再按同一上限分配 DCT 系数。
-    maxWorkingBytes: probe.giant ? 8 << 20 : 128 << 20,
+    maxWorkingBytes: probe.maxWorkingBytes,
   );
 }

@@ -55,6 +55,8 @@ final class MangaOfflineStore {
   final _evicted = <File>[];
   late final _lru = MangaByteLruCache<String, File>(maxBytes: _cacheLimit, onEvict: _evicted.add);
   final _pins = <String, int>{};
+  final _refreshing = <String, Object>{};
+  final _retired = <String>{};
   final _parts = <int, List<_Part>>{};
   final _revisions = <int, String>{};
   final _staged = <int, int>{};
@@ -352,6 +354,8 @@ final class MangaOfflineStore {
     _lru.clear();
     _evicted.clear();
     _pins.clear();
+    _refreshing.clear();
+    _retired.clear();
     final items = <({File file, int size, DateTime time})>[];
     await for (final entry in _cache.list(followLinks: false)) {
       if (entry is File && _cacheName.hasMatch(p.basename(entry.path)) && items.length < _maxCacheEntries) {
@@ -372,9 +376,9 @@ final class MangaOfflineStore {
     await _flushEvictions();
   }
 
-  Future<void> _flushEvictions() async {
+  Future<void> _flushEvictions({String? replacing}) async {
     while (_evicted.isNotEmpty) {
-      await _delete(_evicted.last.path);
+      if (_evicted.last.path != replacing) await _delete(_evicted.last.path);
       _evicted.removeLast();
     }
   }
@@ -402,16 +406,22 @@ final class MangaOfflineStore {
     var released = false;
     return (
       file: file,
-      release: () async {
+      release: () => _cacheLock.synchronized(() async {
         if (released) return;
         released = true;
         _lru.unpin(key);
-        if (_pins.update(key, (count) => count - 1) == 0) _pins.remove(key);
-      },
+        if (_pins.update(key, (count) => count - 1) != 0) return;
+        _pins.remove(key);
+        if (_retired.remove(key)) {
+          _lru.remove(key);
+          await _flushEvictions();
+        }
+      }),
     );
   }
 
   Future<MangaCachedPageLease?> _hit(String key) async {
+    if (_retired.contains(key)) return null;
     final file = _lru[key];
     if (file == null) return null;
     await checkLocalDirectory(_cache.parent);
@@ -430,36 +440,52 @@ final class MangaOfflineStore {
     String key,
     Future<Uint8List> Function() fetch, {
     required bool incognito,
+    bool forceRefresh = false,
     Future<void>? cancel,
   }) async {
     final id = _hash(key);
-    if (!incognito) {
+    if (!incognito && !forceRefresh) {
       final hit = await _cacheLock.synchronized(() => _hit(id));
       if (hit != null) return hit;
     }
-    final bytes = await fetch();
-    await checkLocalDirectory(_staging);
-    final temp = await _temporaryPage(_staging, bytes);
+    final refresh = !incognito && forceRefresh ? Object() : null;
+    if (refresh != null) _refreshing[id] = refresh;
+    File? staged;
     try {
+      final bytes = await fetch();
+      await checkLocalDirectory(_staging);
+      final temp = staged = await _temporaryPage(_staging, bytes);
       await _verify(temp.path, cancel, download: false);
       if (!incognito && bytes.length <= _cacheLimit) {
         final cached = await _cacheLock.synchronized(() async {
-          final hit = await _hit(id);
+          // 晚到的旧重试只交付临时副本，不得覆盖新请求的结果。
+          if (refresh != null && refresh != _refreshing[id]) return null;
+          final hit = forceRefresh ? null : await _hit(id);
           if (hit != null) {
             await _delete(temp.path);
             return hit;
           }
           await checkLocalDirectory(_cache.parent);
           await checkLocalDirectory(_cache);
+          if (_pins.containsKey(id)) {
+            // 另一个句柄按原路径校验并解码，最后一位归还时再回收旧图。
+            _retired.add(id);
+            return null;
+          }
+          if (forceRefresh) _lru.remove(id);
           if (_lru.length >= _maxCacheEntries) {
             final oldest = _lru.keys.where((k) => !_pins.containsKey(k)).firstOrNull;
             if (oldest == null) return null;
             _lru.remove(oldest);
           }
-          if (!_lru.reserve(id, bytes.length)) return null;
-          try {
+          if (!_lru.reserve(id, bytes.length)) {
             await _flushEvictions();
-            final file = await temp.rename(p.join(_cache.path, id));
+            return null;
+          }
+          try {
+            final path = p.join(_cache.path, id);
+            await _flushEvictions(replacing: path);
+            final file = await temp.rename(path);
             _lru.put(id, file, bytes.length);
             return _pin(id, file);
           } catch (_) {
@@ -471,8 +497,10 @@ final class MangaOfflineStore {
       }
       return (file: temp, release: () => _delete(temp.path));
     } catch (_) {
-      await _delete(temp.path);
+      if (staged != null) await _delete(staged.path);
       rethrow;
+    } finally {
+      if (refresh != null && refresh == _refreshing[id]) _refreshing.remove(id);
     }
   }
 }
@@ -535,10 +563,11 @@ Future<({String extension, String digest})> _verify(
         if (!complete) throw _corrupt;
         // JXL、AVIF、JPEG 2000 等截断时仍可能通过探图。只解码最后一个像素，
         // 让解码器实际消费图像数据，内存上限与阅读器一致，巨图不展开整帧。
-        final giant = MangaReaderPageProbe(width: image.width, height: image.height).giant;
-        if (giant && image.mode == MangaNativeDecodeMode.boundedFull) {
+        final probe = MangaReaderPageProbe(width: image.width, height: image.height);
+        if (probe.giant && image.mode == MangaNativeDecodeMode.boundedFull) {
           throw const MangaNativeException(MangaNativeStatus.limitExceeded);
         }
+        final workingBytes = probe.maxWorkingBytes;
         bridge.decodeTileFile(
           path,
           MangaTileRequest(
@@ -547,7 +576,7 @@ Future<({String extension, String digest})> _verify(
             width: 1,
             height: 1,
             maxOutputBytes: 4,
-            maxWorkingBytes: giant ? 8 << 20 : 32 << 20,
+            maxWorkingBytes: workingBytes,
           ),
         );
         if (descramble != null) {
@@ -555,7 +584,7 @@ Future<({String extension, String digest})> _verify(
           try {
             bridge.decodeTileFile(
               path,
-              MangaTileRequest(x: 0, y: 0, width: 1, height: 1, maxOutputBytes: 4, maxWorkingBytes: giant ? 8 << 20 : 32 << 20),
+              MangaTileRequest(x: 0, y: 0, width: 1, height: 1, maxOutputBytes: 4, maxWorkingBytes: workingBytes),
               descramble: mangaNativeSpec(descramble),
             );
           } on MangaNativeException catch (error) {

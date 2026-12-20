@@ -1,9 +1,11 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -13,15 +15,41 @@ import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
+/// 详情与书架共用，按选择顺序、书内话号填满本轮可用队列。
+Future<bool> downloadUnreadManga(BuildContext context, MangaWorkspacePort workspace, Iterable<int> mangaIds) async {
+  try {
+    final (:ids, :limited) = await workspace.unreadDownloads(mangaIds.toSet());
+    if (!context.mounted || ModalRoute.isCurrentOf(context) != true) return false;
+    if (ids.isEmpty) {
+      showCampusToast(context, limited ? '队列已满，请先清空已结束的下载' : '没有待下载的未读章节');
+      return false;
+    }
+    final ok = await showCampusConfirm(
+      context,
+      title: '下载未读章节？',
+      message: limited ? '队列空间有限，本次仅下载 ${ids.length} 章。' : '按话号顺序下载 ${ids.length} 章。',
+      action: '下载',
+    );
+    if (!context.mounted || !ok) return false;
+    await workspace.enqueueDownloads(ids);
+    if (context.mounted) showCampusToast(context, '已加入下载队列');
+    return true;
+  } catch (error, stack) {
+    if (context.mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '加入下载队列失败'));
+    return false;
+  }
+}
+
 typedef _Progress = (MangaDownloadStatus, int, int);
 
 /// 每个列表只有一个订阅。只给视口中的按钮分配通知器，页进度变化不重建列表。
 class MangaChapterDownloads extends StatefulWidget {
-  const MangaChapterDownloads({super.key, required this.service, required this.child, this.onDeleted});
+  const MangaChapterDownloads({super.key, required this.service, required this.child, this.mangaId, this.onOfflineChanged});
 
   final MangaService service;
   final Widget child;
-  final ValueChanged<int>? onDeleted;
+  final int? mangaId;
+  final VoidCallback? onOfflineChanged;
 
   @override
   State<MangaChapterDownloads> createState() => _DownloadsState();
@@ -31,11 +59,16 @@ class _DownloadsState extends State<MangaChapterDownloads> {
   StreamSubscription<List<MangaDownloadTask>>? _subscription;
   final _buttons = <_DownloadButtonState>{};
   final _tasks = <int, _Progress>{};
+  Set<int> _published = const {};
+
+  void _watch() {
+    _subscription ??= widget.service.watchDownloads().listen(_receive, onError: _error);
+  }
 
   void attach(_DownloadButtonState button) {
     _buttons.add(button);
     button.progress.value = _tasks[button.widget.chapterId];
-    _subscription ??= widget.service.watchDownloads().listen(_receive, onError: _error);
+    _watch();
   }
 
   void _error(Object error, StackTrace stack) {
@@ -45,13 +78,19 @@ class _DownloadsState extends State<MangaChapterDownloads> {
 
   void _receive(List<MangaDownloadTask> tasks) {
     if (!mounted) return;
+    final published = <int>{};
     _tasks.clear();
     for (final task in tasks) {
       if (task.status == MangaDownloadStatus.cancelled) continue;
+      if (task.mangaId == widget.mangaId && task.status == MangaDownloadStatus.published) published.add(task.chapterId);
       _tasks[task.chapterId] = (task.status, task.completedPages, task.totalPages);
     }
     for (final button in _buttons) {
       button.progress.value = _tasks[button.widget.chapterId];
+    }
+    if (!setEquals(published, _published)) {
+      _published = published;
+      widget.onOfflineChanged?.call();
     }
   }
 
@@ -62,7 +101,11 @@ class _DownloadsState extends State<MangaChapterDownloads> {
   }
 
   @override
-  Widget build(BuildContext context) => widget.child;
+  Widget build(BuildContext context) {
+    // 详情的当前筛选可能隐藏正在下载的章节，仍需在发布时更新续读。
+    if (widget.mangaId != null) _watch();
+    return widget.child;
+  }
 }
 
 class MangaChapterDownloadButton extends StatefulWidget {
@@ -140,8 +183,10 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
         case MangaDownloadStatus.failed || MangaDownloadStatus.authRequired:
           await workspace.retryDownload(id);
         case MangaDownloadStatus.published:
+          final tracked = _owner._published.contains(id);
           await workspace.deleteOfflineChapter(id);
-          if (_owner.mounted) _owner.widget.onDeleted?.call(id);
+          // 清空终态后，离线章已没有下载任务可通知。
+          if (_owner.mounted && !tracked) _owner.widget.onOfflineChanged?.call();
           service.refresh();
           if (mounted) showCampusToast(context, '已删除离线副本');
         case MangaDownloadStatus.verifying || MangaDownloadStatus.archiving:

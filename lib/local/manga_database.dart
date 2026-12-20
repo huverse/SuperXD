@@ -39,6 +39,7 @@ const _localSourceName = '本地';
 
 typedef MangaReaderLocation = ({
   int chapterId,
+  bool downloadedOnly,
   String? instanceId,
   int mangaId,
   String mangaUrl,
@@ -183,14 +184,21 @@ const _readerSchema = [
   )''',
 ];
 
-// 联合汉化只要有一个未被排除的组即保留。空名单用单个空串关联。
-const _visible = '''
-  (NOT EXISTS (SELECT 1 FROM excluded_scanlator e WHERE e.manga_id = chapter.manga_id)
-    OR EXISTS (
-      SELECT 1 FROM chapter_scanlator cs WHERE cs.chapter_id=chapter.id AND
-        NOT EXISTS (SELECT 1 FROM excluded_scanlator e
-          WHERE e.manga_id=chapter.manga_id AND e.scanlator=cs.scanlator)
-    ))''';
+const _visible = mangaVisibleChapterSql;
+const _downloadedOnly = 'EXISTS(SELECT 1 FROM manga_pref WHERE id=1 AND downloaded_only=1)';
+const _readable = 'chapter.content_access IN (0,1) AND $_visible';
+const _offlineNeighbor = '''
+  AND content_access IN (0,1)
+  AND EXISTS(SELECT 1 FROM manga m WHERE m.id=chapter.manga_id AND $mangaOfflineChapterSql)''';
+
+// 常态按摘要主键一次取得最近进度。只有最近章被排除时才在本书内重找有效历史。
+const _resumeColumns = '''
+  summary.recent_chapter_id, summary.unread_count, $_downloadedOnly AS downloaded_only,
+  chapter.id AS recent_id, chapter.name AS recent_name, chapter.chapter_number AS recent_number,
+  chapter.is_read AS recent_read, chapter.last_page_read AS recent_page''';
+const _resumeJoin = '''
+  LEFT JOIN chapter ON chapter.id=summary.recent_chapter_id AND $_readable
+    AND (NOT $_downloadedOnly OR $mangaOfflineChapterSql)''';
 
 const _categoriesCsv = '''
   COALESCE((SELECT group_concat(category_id) FROM (
@@ -465,6 +473,50 @@ final class MangaDatabase {
     );
   }
 
+  Future<({MangaResumeCandidate? recent, MangaResume? target})> _resume(Map<String, Object?> row) async {
+    final id = row['id'] as int;
+    final offline = row['downloaded_only'] == 1;
+    final downloaded = offline && row['source_id'] != '0';
+    // 远端书可能数千章只下载一章。从 offline_book 取已发布的本书章节，不逐章核对。
+    final source = downloaded ? 'offline_chapter o CROSS JOIN chapter ON chapter.id=o.chapter_id' : 'chapter';
+    final book = downloaded ? 'o.manga_id' : 'chapter.manga_id';
+    MangaResumeCandidate candidate(Map<String, Object?> data) => (
+      id: data['recent_id'] as int,
+      name: data['recent_name'] as String,
+      number: (data['recent_number'] as num).toDouble(),
+      read: data['recent_read'] == 1,
+      lastPageRead: data['recent_page'] as int,
+    );
+
+    Future<MangaResumeCandidate?> lookup({
+      bool history = false,
+      bool unread = false,
+      MangaResumeCandidate? after,
+    }) async {
+      final rows = await raw.rawQuery('''
+        SELECT chapter.id AS recent_id,chapter.name AS recent_name,chapter.chapter_number AS recent_number,
+          chapter.is_read AS recent_read,chapter.last_page_read AS recent_page
+        FROM $source
+        ${history ? 'CROSS JOIN history h ON h.chapter_id=chapter.id AND h.read_at>0' : ''}
+        WHERE $book=? AND $_readable
+          ${offline && !downloaded ? 'AND chapter.page_count>0' : ''}
+          ${unread ? 'AND chapter.is_read=0' : ''}
+          ${after == null ? '' : 'AND (chapter.chapter_number,chapter.id)>(?,?)'}
+        ORDER BY ${history ? 'h.read_at DESC,chapter.id DESC' : 'chapter.chapter_number,chapter.id'} LIMIT 1''',
+        [id, if (after != null) ...[after.number, after.id]],
+      );
+      return rows.isEmpty ? null : candidate(rows.single);
+    }
+
+    final recent = switch (row['recent_id']) {
+      int() => candidate(row),
+      _ when row['recent_chapter_id'] == null => null,
+      _ => await lookup(history: true),
+    };
+    final target = await MangaResume.decide(recent: recent, hasUnread: row['unread_count'] != 0, first: lookup);
+    return (recent: recent, target: target);
+  }
+
   Future<MangaRecord?> manga(int mangaId) async {
     final rows = await raw.rawQuery(
       '''
@@ -472,23 +524,18 @@ final class MangaDatabase {
         CASE WHEN r.instance_id IS NOT NULL THEN r.instance_id
              WHEN EXISTS (SELECT 1 FROM offline_chapter o WHERE o.manga_id=m.id) THEN ''
         END AS remote_instance_id,
-        summary.total_count, summary.unread_count, recent.id AS recent_chapter_id,
-        recent.name AS recent_chapter_name, recent.chapter_number AS recent_chapter_number
+        summary.total_count, $_resumeColumns
       FROM manga m LEFT JOIN source s ON m.source_id=s.id
       LEFT JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=0
       LEFT JOIN $_boundSources r ON r.source_id=m.source_id AND b.manga_id IS NOT NULL
       LEFT JOIN manga_library_summary summary ON summary.manga_id=m.id
-      LEFT JOIN chapter recent ON recent.id=CASE
-        WHEN NOT EXISTS (SELECT 1 FROM excluded_scanlator WHERE manga_id=m.id) THEN summary.recent_chapter_id
-        ELSE (SELECT chapter.id FROM chapter CROSS JOIN history h ON h.chapter_id=chapter.id
-          WHERE chapter.manga_id=m.id AND h.read_at>0 AND $_visible
-          ORDER BY h.read_at DESC, chapter.id DESC LIMIT 1)
-        END
+      $_resumeJoin
       WHERE m.id=?''',
       [mangaId],
     );
     if (rows.isEmpty) return null;
     final row = rows.single;
+    final resume = await _resume(row);
     final args = [mangaId];
     final groups = await raw.rawQuery('''
       SELECT DISTINCT cs.scanlator FROM chapter c JOIN chapter_scanlator cs ON cs.chapter_id=c.id
@@ -520,9 +567,11 @@ final class MangaDatabase {
       remoteInstanceId: row['remote_instance_id'] as String?,
       coverPath: await mangaCoverPath(baseDirectory, row),
       customCover: row['custom_cover_path'] != null,
-      recentChapterId: row['recent_chapter_id'] as int?,
-      recentChapterName: row['recent_chapter_name'] as String?,
-      recentChapterNumber: (row['recent_chapter_number'] as num?)?.toDouble(),
+      recentChapterId: resume.recent?.id,
+      recentChapterName: resume.recent?.name,
+      recentChapterNumber: resume.recent?.number,
+      downloadedOnly: row['downloaded_only'] == 1,
+      resume: resume.target,
       totalCount: row['total_count'] as int? ?? 0,
       unreadCount: row['unread_count'] as int? ?? 0,
       categoryIds: {for (final r in categories) r['category_id'] as int},
@@ -550,11 +599,52 @@ final class MangaDatabase {
     return rows.map(_chapterRecord).toList();
   }
 
+  // 只向界面传章节主键，不逐书加载封面、笔记、追踪和分页明细。
+  Future<({List<int> ids, bool limited})> unreadDownloads(Set<int> mangaIds) async {
+    final tasks = await raw.rawQuery('SELECT COUNT(*) AS total, SUM(status=?) AS reusable FROM download_task',
+        [MangaDownloadStatus.cancelled.name]);
+    var free = MangaDownloadPreferences.maxTasks - (tasks.single['total'] as int);
+    var reusable = tasks.single['reusable'] as int? ?? 0;
+    final ids = <int>[];
+    var limited = false;
+    for (final books in mangaChunks(mangaIds)) {
+      final selected = [for (var i = 0; i < books.length; i++) '(?,$i)'].join(',');
+      final rows = await raw.rawQuery('''
+        WITH selected(id,pos) AS (VALUES $selected)
+        SELECT chapter.id,t.chapter_id AS reuse FROM selected
+        CROSS JOIN manga m ON m.id=selected.id
+        CROSS JOIN chapter ON chapter.manga_id=m.id
+        JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=chapter.id
+        LEFT JOIN download_task t ON t.chapter_id=chapter.id
+        WHERE m.source_id IN (SELECT source_id FROM $_boundSources)
+          AND chapter.is_read=0 AND $_readable
+          AND (t.chapter_id IS NULL OR t.status=?)
+          AND NOT EXISTS (SELECT 1 FROM offline_chapter o WHERE o.chapter_id=chapter.id)
+        ORDER BY selected.pos,chapter.chapter_number,chapter.id LIMIT ?''',
+        [...books, MangaDownloadStatus.cancelled.name, free + reusable + 1],
+      );
+      for (final row in rows) {
+        // 重新加入已取消的章会复用旧任务，不占新名额。
+        if (row['reuse'] != null) {
+          reusable--;
+        } else if (free > 0) {
+          free--;
+        } else {
+          limited = true;
+          continue;
+        }
+        ids.add(row['id'] as int);
+      }
+      if (limited) break;
+    }
+    return (ids: ids, limited: limited);
+  }
+
   Future<MangaReaderLocation> readerLocation(int chapterId) async {
     final rows = await raw.rawQuery(
       '''
       SELECT c.manga_id,m.source_id,m.remote_url AS manga_url,c.remote_url,c.page_names,c.content_access,
-             r.instance_id, o.chapter_id AS offline
+             r.instance_id, o.chapter_id AS offline, $_downloadedOnly AS downloaded_only
       FROM chapter c JOIN manga m ON m.id=c.manga_id
       LEFT JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=c.id
       LEFT JOIN $_boundSources r ON r.source_id=m.source_id AND b.manga_id IS NOT NULL
@@ -574,6 +664,7 @@ final class MangaDatabase {
     }
     return (
       chapterId: chapterId,
+      downloadedOnly: row['downloaded_only'] == 1,
       instanceId: local ? null : row['instance_id'] as String? ?? '',
       mangaId: row['manga_id'] as int,
       mangaUrl: row['manga_url'] as String,
@@ -594,7 +685,7 @@ final class MangaDatabase {
     if (pages.isEmpty) throw StateError('章节没有可读图片');
     final rows = await raw.rawQuery(
       '''
-      SELECT chapter.*, a.page_index,a.x,a.y,a.half,a.revision,a.sequence,
+      SELECT chapter.*, a.page_index,a.x,a.y,a.half,a.revision,a.sequence, $_downloadedOnly AS downloaded_only,
              EXISTS(SELECT 1 FROM excluded_scanlator e WHERE e.manga_id=chapter.manga_id) AS filtered
       FROM chapter LEFT JOIN chapter_anchor a ON a.chapter_id=chapter.id WHERE chapter.id=?''',
       [chapterId],
@@ -611,6 +702,7 @@ final class MangaDatabase {
       final result = await raw.query(
         'chapter',
         where: '${_chapterFilter(filter)} AND ($sort,id) $comparison (?,?)'
+            "${row['downloaded_only'] == 1 ? _offlineNeighbor : ''}"
             '${skipSame ? ' AND chapter_number<>?' : ''}',
         whereArgs: [chapter.mangaId, row[sort], chapterId, if (skipSame) chapter.chapterNumber],
         orderBy: '$sort $direction, id $direction',
@@ -819,29 +911,34 @@ final class MangaDatabase {
     return rows.single;
   }
 
-  Future<void> setChapter(int chapterId, {bool? read, bool? bookmark}) async {
+  Future<void> setChapter(int chapterId, {bool? read, bool? bookmark}) =>
+      setChapters({chapterId}, read: read, bookmark: bookmark);
+
+  Future<void> setChapters(
+    Set<int> chapterIds, {
+    bool? read,
+    bool? bookmark,
+    void Function(Iterable<int>)? onApplied,
+  }) async {
     if (read == null && bookmark == null) return;
-    await raw.transaction((tx) async {
-      final chapter = await _chapter(tx, chapterId);
-      if (read == false) {
-        await tx.delete(
-          'chapter_anchor',
-          where: 'chapter_id=?',
-          whereArgs: [chapterId],
-        );
-      }
-      await tx.update(
-        'chapter',
-        {
-          if (read != null) 'is_read': read ? 1 : 0,
-          if (read == false) 'last_page_read': 0,
-          if (bookmark != null) 'bookmark': bookmark ? 1 : 0,
-        },
-        where: 'id=?',
-        whereArgs: [chapterId],
-      );
-      await recompute(tx, chapter['manga_id'] as int);
-    });
+    final values = {
+      if (read != null) 'is_read': read ? 1 : 0,
+      if (read == false) 'last_page_read': 0,
+      if (bookmark != null) 'bookmark': bookmark ? 1 : 0,
+    };
+    for (final ids in mangaChunks(chapterIds)) {
+      final slots = mangaSlots(ids.length);
+      await raw.transaction((tx) async {
+        final rows = await tx.rawQuery('SELECT manga_id FROM chapter WHERE id IN ($slots)', ids);
+        if (rows.length != ids.length) throw StateError('章节不存在');
+        if (read == false) {
+          await tx.delete('chapter_anchor', where: 'chapter_id IN ($slots)', whereArgs: ids);
+        }
+        await tx.update('chapter', values, where: 'id IN ($slots)', whereArgs: ids);
+        await recomputeAll(tx, {for (final row in rows) row['manga_id'] as int});
+      });
+      onApplied?.call(ids);
+    }
   }
 
   Future<void> markPreviousRead(int chapterId) => raw.transaction((tx) async {
@@ -1039,7 +1136,7 @@ final class MangaDatabase {
     final search = normalizeMangaSearchText(query);
     final rows = await raw.rawQuery(
       '''
-      SELECT h.chapter_id, c.manga_id, m.title, c.name, h.read_at, h.read_duration,
+      SELECT h.chapter_id, c.manga_id, m.title, c.name, c.last_page_read, h.read_at, h.read_duration,
              m.custom_cover_path, m.cover_path
       FROM manga_library_summary s
       JOIN chapter c ON c.id=s.recent_chapter_id
@@ -1063,6 +1160,7 @@ final class MangaDatabase {
         mangaId: row['manga_id'] as int,
         title: row['title'] as String,
         chapterName: row['name'] as String,
+        lastPageRead: row['last_page_read'] as int,
         // 预留时区换算边界，备份原始时刻不改写。
         readAt: (row['read_at'] as int).clamp(0, 8639999913600000),
         readDuration: row['read_duration'] as int,

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -6,10 +7,15 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:wakelock_plus/wakelock_plus.dart';
+import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
+import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -20,6 +26,38 @@ import 'package:superxd/toolbox/manga/reader/manga_reader_viewport.dart';
 
 import 'manga_native_image_support.dart';
 import 'manga_ui_support.dart';
+
+class _Lease implements DisplayLease {
+  _Lease(this.chrome, this.ready);
+  final DisplayUiChrome chrome;
+  @override
+  final Future<void> ready;
+  bool released = false;
+
+  @override
+  Future<void> release() async => released = true;
+}
+
+class _Display extends Fake implements DisplayOrientationPort {
+  final leases = <_Lease>[];
+  Completer<void>? gate;
+  @override
+  DisplayLease acquire(Object owner, DisplayOrientationRequest orientation, DisplayUiChrome chrome) {
+    final lease = _Lease(chrome, gate?.future ?? Future<void>.value());
+    leases.add(lease);
+    return lease;
+  }
+}
+
+class _Awake extends WakelockPlusPlatformInterface {
+  bool on = false;
+
+  @override
+  Future<bool> get enabled async => on;
+
+  @override
+  Future<void> toggle({required bool enable}) async => on = enable;
+}
 
 void registerMihonReaderChecks() {
   group('Mihon 阅读器', _checks);
@@ -100,12 +138,13 @@ void _checks() {
     MangaReadingMode mode = MangaReadingMode.ltr,
     int count = 3,
     bool highResolution = false,
+    _Display? display,
   }) {
     testWidgets(name, (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(360, 730);
       addTearDown(tester.view.reset);
-      final runtime = await openMangaTestRuntime(tester);
+      final runtime = await openMangaTestRuntime(tester, displayOrientation: display);
       service = runtime.manga;
       var closed = false;
       try {
@@ -138,6 +177,171 @@ void _checks() {
       }
     });
   }
+
+  final display = _Display();
+  check('工具栏联动系统栏，切换期间保留视口与留白，自动滚动单独保持常亮', (tester, reader) async {
+    final original = wakelockPlusPlatformInstance;
+    final awake = _Awake();
+    wakelockPlusPlatformInstance = awake;
+    addTearDown(() => wakelockPlusPlatformInstance = original);
+    tester.view.viewPadding = const FakeViewPadding(top: 36, bottom: 20);
+    await reader.updatePreferences(reader.preferences.copyWith(cutoutShortEdges: false));
+    await tester.pump();
+    final area = tester.getRect(canvas);
+    expect(area.top, 36);
+    expect(display.leases.single.chrome, DisplayUiChrome.edgeToEdge);
+    SystemUiOverlayStyle bars() =>
+        tester.element(viewport).findAncestorWidgetOfExactType<AnnotatedRegion<SystemUiOverlayStyle>>()!.value;
+    expect(bars().statusBarIconBrightness, Brightness.light);
+    expect(bars().systemNavigationBarIconBrightness, Brightness.light);
+    await reader.updatePreferences(reader.preferences.copyWith(background: MangaReaderBackground.white));
+    await tester.pump();
+    expect(bars().statusBarIconBrightness, Brightness.dark);
+    expect(bars().systemNavigationBarIconBrightness, Brightness.dark);
+    final state = tester.state(viewport);
+    final gate = display.gate = Completer<void>();
+    await tester.tapWhenReady(find.byTooltip('自动滚动'));
+    expect(awake.on, isTrue);
+    expect(display.leases.last.chrome, DisplayUiChrome.immersiveSticky);
+    expect(display.leases.first.released, isFalse);
+    expect(tester.state(viewport), same(state));
+    tester.view.viewPadding = const FakeViewPadding();
+    await tester.pump(const Duration(milliseconds: 240));
+    expect(tester.getRect(canvas), area);
+    expect(find.byType(CampusLoading), findsNothing);
+    gate.complete();
+    await tester.pump();
+    expect(display.leases.first.released, isTrue);
+    expect(tester.state(viewport), same(state));
+    reader.pauseAutoScroll();
+    await tester.pump();
+    expect(awake.on, isFalse);
+    expect(reader.overlayVisible, isFalse);
+    reader.toggleOverlay();
+    await tester.pump();
+    expect(display.leases.where((l) => !l.released).single.chrome, DisplayUiChrome.edgeToEdge);
+    await reader.updatePreferences(reader.preferences.copyWith(fullscreen: false));
+    reader.hideOverlay();
+    await tester.pump();
+    expect(display.leases.last.chrome, DisplayUiChrome.edgeToEdge);
+    expect(tester.state(viewport), same(state));
+  }, display: display);
+
+  check('本书设置和全局默认分组，双击缩放与缩放后先平移可分别关闭', (tester, reader) async {
+    await tester.tapWhenReady(find.byTooltip('阅读设置'));
+    await tester.see(find.text('本书设置'));
+    expect(tester.getTopLeft(find.text('本书模式')).dy, lessThan(tester.getTopLeft(find.text('全局默认')).dy));
+    expect(reader.preferences.navigatePan, isTrue);
+    await tester.tapWhenReady(find.text('缩放后先平移'));
+    expect(reader.preferences.navigatePan, isFalse);
+    await tester.tapWhenReady(find.text('通用'));
+    expect(reader.preferences.doubleTapZoom, isTrue);
+    await tester.tapWhenReady(find.text('双击缩放'));
+    expect(reader.preferences.doubleTapZoom, isFalse);
+    await tester.tapWhenReady(find.byTooltip('关闭'));
+    await tester.pump(const Duration(milliseconds: 500));
+    final prefs = await tester.resolve(service.workspace.readerPreferences());
+    expect(prefs.navigatePan, isFalse);
+    expect(prefs.doubleTapZoom, isFalse);
+  });
+
+  check('滤镜预览隐藏工具栏且保留原色，色彩通道按需展开，负亮度最低为 -75%', (tester, reader) async {
+    const brightness = MethodChannel('github.com/aaassseee/screen_brightness');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(brightness, (call) async {
+      calls.add(call);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(brightness, null));
+    await tester.until(() => reader.baseImage(0) != null, '等首页底图');
+    await tester.pump();
+    const point = Offset(140, 118);
+    final original = await pixel(tester, point);
+    expect(original.first, closeTo(100, 2));
+    await tester.tapWhenReady(find.byTooltip('阅读设置'));
+    await tester.tapWhenReady(find.text('滤镜与显示'));
+    await tester.pump(const Duration(milliseconds: 240));
+    expect(reader.overlayVisible, isFalse);
+    expect(find.byTooltip('阅读设置'), findsNothing);
+    expect(find.byKey(const ValueKey('manga-reader-info-bar')), findsNothing);
+    expect(tester.widgetList<ModalBarrier>(find.byType(ModalBarrier)).last.color?.a ?? 0, 0);
+    expect(await pixel(tester, point), original);
+    const channels = ['不透明度', '红', '绿', '蓝'];
+    for (final label in channels) {
+      expect(find.text(label), findsNothing);
+    }
+    await tester.tapWhenReady(find.text('颜色滤镜'));
+    expect(reader.preferences.filterColor, 0x33ffcc88);
+    for (final label in channels) {
+      expect(find.text(label), findsOneWidget);
+    }
+    expect((await pixel(tester, point)).first, greaterThan(original.first));
+    await tester.tapWhenReady(find.text('颜色滤镜'));
+    expect(reader.preferences.filterColor >> 24, 0);
+    expect(find.text('不透明度'), findsNothing);
+    await tester.tapWhenReady(find.text('自定义亮度'));
+    CampusSlider slider() => tester.widgetList<CampusSlider>(find.byType(CampusSlider)).singleWhere((s) => s.label == '亮度');
+    expect(calls.last.method, 'setApplicationScreenBrightness');
+    slider().onChanged!(75 / 175);
+    await tester.pump();
+    expect(reader.preferences.brightness, 0);
+    expect(calls.last.method, 'resetApplicationScreenBrightness');
+    slider().onChanged!(0);
+    await tester.pump();
+    expect(find.text('-75%'), findsOneWidget);
+    expect(reader.preferences.brightness, -.75);
+    expect((await pixel(tester, point)).first, closeTo(25, 2));
+    await reader.updatePreferences(reader.preferences.copyWith(brightness: -1));
+    await tester.pump();
+    expect(slider().value, 0);
+    expect((await pixel(tester, point)).first, closeTo(25, 2));
+    await tester.tapWhenReady(find.text('模式'));
+    expect(reader.overlayVisible, isTrue);
+    await tester.tapWhenReady(find.text('滤镜与显示'));
+    await tester.tapWhenReady(find.byTooltip('关闭'));
+    await tester.see(find.byTooltip('阅读设置'));
+    expect(reader.overlayVisible, isTrue);
+  });
+
+  check('长按当前页可选分享图片、保存图片与设为封面', (tester, reader) async {
+    const files = MethodChannel('superxd/toolbox_files');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(files, (call) async {
+      calls.add(call);
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(files, null));
+    reader.jumpToPage(1);
+    await tester.until(() => reader.baseImage(1) != null, '等待选中页底图');
+    await tester.pump();
+    await tester.longPressAt(tester.getCenter(canvas));
+    await tester.see(find.text('分享图片'));
+    expect(find.text('第 2 页'), findsOneWidget);
+    expect(find.text('设为封面'), findsOneWidget);
+    expect(find.text('保存图片'), findsOneWidget);
+    await tester.tapWhenReady(find.text('分享图片'));
+    await tester.until(() => calls.isNotEmpty, '等待系统图片分享');
+    expect(calls.single.method, 'shareImage');
+    expect(calls.single.arguments['mimeType'], 'image/png');
+  });
+
+  check('鸿蒙缺少窗口保护时，打开无痕后画布和标题都保持离屏', (tester, reader) async {
+    debugCampusOsOverride = CampusOs.ohos;
+    addTearDown(() => debugCampusOsOverride = null);
+    await tester.see(find.text('星际航线'));
+    final state = tester.state(viewport);
+    reader.setIncognito(true);
+    await tester.pump();
+    expect(viewport, findsNothing);
+    expect(find.text('星际航线'), findsNothing);
+    await tester.see(find.text('无法开启无痕保护'));
+    expect(canvas, findsNothing);
+    reader.setIncognito(false);
+    await tester.pump();
+    expect(tester.state(viewport), same(state));
+  });
 
   check('捏合跨过两倍采样时，原图瓦片尚未到达的第一帧仍绘制底图', (tester, reader) async {
     await tester.until(() => reader.baseImage(0) != null, '等待整页底图');
@@ -287,6 +491,8 @@ void _checks() {
 
   check('章节目录显示全部章节，倒序后可以直接跳到已读章', (tester, reader) async {
     Finder row(int index) => find.byKey(ValueKey('manga-reader-chapter-${chapters[index].id}'));
+    await tester.see(find.text('星际航线'));
+    expect(tester.getTopLeft(find.text('星际航线')).dy, lessThan(tester.getTopLeft(find.text(chapters.first.name)).dy));
     await tester.tapWhenReady(find.byTooltip('章节目录'));
     await tester.see(find.text('章节目录'));
     await tester.see(row(4));
@@ -302,6 +508,7 @@ void _checks() {
     await tester.tapWhenReady(row(2));
     await tester.until(() => reader.session?.chapter.id == chapters[2].id && !reader.loading, '等待已读章节打开');
     await tester.see(find.text(chapters[2].name));
+    expect(find.text('星际航线'), findsOneWidget);
     expect(row(2), findsNothing);
     expect(reader.session!.chapter.read, isTrue);
   });

@@ -1,5 +1,5 @@
 // 依 Mihon e4329370 (Apache-2.0) 的书架语义独立实现。
-// 筛选、排序和分页仅用漫画及已维护的按书摘要，不访问章节和历史明细。
+// 筛选排序复用按书摘要，只有普通关键词检索和列表续读提示需要另查章节。
 import 'dart:io';
 import 'dart:math';
 
@@ -15,6 +15,44 @@ import 'package:superxd/local/manga_rows.dart';
 
 const _sourceName = "COALESCE(NULLIF(s.name,''),m.source_id)";
 const _updated = 'COALESCE(NULLIF(m.last_updated,0),a.chapter_fetched_at)';
+
+// 联合汉化只要有一个未被排除的组即保留。空名单用单个空串关联。
+const mangaVisibleChapterSql = '''
+  (NOT EXISTS (SELECT 1 FROM excluded_scanlator e WHERE e.manga_id = chapter.manga_id)
+    OR EXISTS (
+      SELECT 1 FROM chapter_scanlator cs WHERE cs.chapter_id=chapter.id AND
+        NOT EXISTS (SELECT 1 FROM excluded_scanlator e
+          WHERE e.manga_id=chapter.manga_id AND e.scanlator=cs.scanlator)
+    ))''';
+
+const mangaOfflineChapterSql = '''
+  ((m.source_id='0' AND chapter.page_count>0) OR
+    EXISTS (SELECT 1 FROM offline_chapter o WHERE o.chapter_id=chapter.id))''';
+
+final _chapterNumber = RegExp(r'^第?(\d+(?:\.\d+)?)[话章回]?$');
+
+// 章号走既有复合索引。章名与本地原文件名按书取首个命中，远端 URL 不参与搜索。
+String _chapterKeyword(String text, String input, List<Object?> args) {
+  String exists(String condition) => '''
+    EXISTS (SELECT 1 FROM chapter WHERE chapter.manga_id=m.id
+      AND ($condition) AND $mangaVisibleChapterSql)''';
+  final matches = <String>[];
+  final number = double.tryParse(_chapterNumber.firstMatch(text)?[1] ?? '');
+  if (number != null && number.isFinite) {
+    args.add(number);
+    matches.add(exists('chapter.chapter_number=?'));
+  }
+  // 章名与文件名原样入库，除折叠后的关键词外也保留用户输入的繁体字和片假名。
+  final names = <String>[];
+  for (final keyword in {text, input.trim().toLowerCase()}) {
+    args.addAll([keyword, keyword]);
+    names.add('''
+      instr(lower(chapter.name),?)>0 OR (m.source_id='0' AND
+        instr(lower(substr(chapter.remote_url,instr(chapter.remote_url,'/')+1)),?)>0)''');
+  }
+  matches.add(exists(names.join(' OR ')));
+  return matches.join(' OR ');
+}
 
 Future<List<MangaLibraryEntry>> queryMangaLibrary(
   DatabaseExecutor db,
@@ -49,8 +87,9 @@ Future<List<MangaLibraryEntry>> queryMangaLibrary(
 
   filter(preferences.unread, 'a.unread_count>0');
   filter(preferences.started, 'a.read_count>0');
+  final offlineOnly = downloadedOnly || preferences.downloadedOnly;
   filter(
-    downloadedOnly || preferences.downloadedOnly ? MangaFilter.include : preferences.downloaded,
+    offlineOnly ? MangaFilter.include : preferences.downloaded,
     "(m.source_id='0' OR EXISTS (SELECT 1 FROM offline_chapter o WHERE o.manga_id=m.id))",
   );
   filter(preferences.bookmarked, 'a.bookmark_count>0');
@@ -69,22 +108,36 @@ Future<List<MangaLibraryEntry>> queryMangaLibrary(
   final parsed = MangaQuery.parse(query);
   if (parsed.groups.isNotEmpty) {
     final groups = parsed.groups.map((terms) => terms.map((term) => _condition(term, args)).join(' AND '));
-    where.add("(${groups.join(' OR ')})");
+    final fields = groups.join(' OR ');
+    // 字段、否定与组合表达式保留原有书目语义，普通关键词可包含空格。
+    if (parsed.groups case [final terms] when terms.every((t) => t.field == MangaQueryField.any && !t.negated)) {
+      final text = terms.map((t) => t.text).join(' ');
+      where.add('($fields OR ${_chapterKeyword(text, query, args)})');
+    } else {
+      where.add('($fields)');
+    }
   }
 
   final order = _sort(preferences, args);
+  final list = preferences.view == MangaViewMode.list;
+  final recent = list ? '''
+    LEFT JOIN chapter ON chapter.id=a.recent_chapter_id AND chapter.manga_id=m.id
+      AND chapter.is_read=0 AND chapter.content_access IN (0,1) AND $mangaVisibleChapterSql
+      ${offlineOnly ? 'AND $mangaOfflineChapterSql' : ''}''' : '';
   final rows = await db.rawQuery(
     '''
     SELECT m.id,m.title,m.source_id,m.remote_url,m.author,m.artist,m.alt_titles,
       m.genre,m.notes,m.status,m.cover_path,m.custom_cover_path,m.favorite_at,
       $_sourceName AS source_name,$_updated AS updated,
       COALESCE(NULLIF(TRIM(m.language),''),s.language) AS language,
+      ${list ? 'chapter.name AS recent_chapter_name,chapter.last_page_read,' : ''}
       a.categories_csv,a.total_count,a.read_count,a.unread_count,a.bookmark_count,
       (SELECT COUNT(*) FROM offline_chapter o WHERE o.manga_id=m.id) AS offline_count,
       a.latest_upload,a.chapter_fetched_at,a.last_read,a.tracker_mean
     FROM manga m
     JOIN manga_library_summary a ON a.manga_id=m.id
     LEFT JOIN source s ON s.id=m.source_id
+    $recent
     WHERE ${where.join(' AND ')}
     ORDER BY $order LIMIT ? OFFSET ?''',
     [...args, limit, offset],
@@ -116,6 +169,8 @@ Future<List<MangaLibraryEntry>> queryMangaLibrary(
         latestUpload: row['latest_upload'] as int,
         chapterFetchedAt: row['chapter_fetched_at'] as int,
         lastRead: row['last_read'] as int,
+        recentChapterName: row['recent_chapter_name'] as String?,
+        lastPageRead: row['last_page_read'] as int? ?? 0,
         favoriteAt: row['favorite_at'] as int? ?? 0,
         lastUpdated: row['updated'] as int,
         trackerMean: (row['tracker_mean'] as num).toDouble(),

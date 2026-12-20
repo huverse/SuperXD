@@ -267,6 +267,8 @@ final class MangaLibraryEntry {
     this.latestUpload = 0,
     this.chapterFetchedAt = 0,
     this.lastRead = 0,
+    this.recentChapterName,
+    this.lastPageRead = 0,
     this.favoriteAt = 0,
     this.lastUpdated = 0,
     this.trackerMean = 0,
@@ -296,6 +298,8 @@ final class MangaLibraryEntry {
   final int latestUpload;
   final int chapterFetchedAt;
   final int lastRead;
+  final String? recentChapterName;
+  final int lastPageRead;
   final int favoriteAt;
   final int lastUpdated;
   final double trackerMean;
@@ -316,6 +320,50 @@ final class MangaCategory {
   bool get isDefault => id == 0;
 }
 
+typedef MangaResumeCandidate = ({int id, String name, double number, bool read, int lastPageRead});
+
+/// 从可见、可读的章节中决定续读位置。重读才忽略原图锚点。
+final class MangaResume {
+  const MangaResume({
+    required this.chapterId,
+    required this.chapterName,
+    required this.chapterNumber,
+    this.lastPageRead = 0,
+    this.started = false,
+    this.restart = false,
+  });
+
+  final int chapterId;
+  final String chapterName;
+  final double chapterNumber;
+  final int lastPageRead;
+  final bool started;
+  final bool restart;
+
+  /// 按需查询首个候选。读完一章时先向前找，再从头补未读，全部读完才重读。
+  static Future<MangaResume?> decide({
+    required MangaResumeCandidate? recent,
+    required bool hasUnread,
+    required Future<MangaResumeCandidate?> Function({required bool unread, MangaResumeCandidate? after}) first,
+  }) async {
+    var target = recent;
+    if (recent == null || recent.read) {
+      target = hasUnread && recent != null ? await first(unread: true, after: recent) : null;
+      if (hasUnread) target ??= await first(unread: true);
+      target ??= await first(unread: false);
+    }
+    if (target == null) return null;
+    return MangaResume(
+      chapterId: target.id,
+      chapterName: target.name,
+      chapterNumber: target.number,
+      lastPageRead: target.read ? 0 : target.lastPageRead,
+      started: recent != null || target.lastPageRead > 0,
+      restart: target.read,
+    );
+  }
+}
+
 final class MangaRecord {
   const MangaRecord({
     required this.id,
@@ -327,6 +375,8 @@ final class MangaRecord {
     this.recentChapterId,
     this.recentChapterName,
     this.recentChapterNumber,
+    this.downloadedOnly = false,
+    this.resume,
     this.totalCount = 0,
     this.unreadCount = 0,
     this.categoryIds = const {},
@@ -349,6 +399,8 @@ final class MangaRecord {
   final int? recentChapterId;
   final String? recentChapterName;
   final double? recentChapterNumber;
+  final bool downloadedOnly;
+  final MangaResume? resume;
   final int totalCount;
   final int unreadCount;
   final Set<int> categoryIds;
@@ -401,6 +453,7 @@ final class MangaHistoryRecord {
     required this.chapterName,
     required this.readAt,
     required this.readDuration,
+    this.lastPageRead = 0,
     this.coverPath,
   });
 
@@ -410,6 +463,7 @@ final class MangaHistoryRecord {
   final String chapterName;
   final int readAt;
   final int readDuration;
+  final int lastPageRead;
   final String? coverPath;
 }
 

@@ -116,7 +116,7 @@ class _StorageState extends _SettingsState<MangaStorageSettingsPage, MangaMainte
         '保留份数',
         CampusIcons.hanoi,
         prefs.backupKeepCount,
-        {for (final count in mangaBackupKeepOptions) count: '$count 份'},
+        mangaBackupKeepOptions,
         (v) => saveMaintenance(prefs.copyWith(backupKeepCount: v)),
       ),
     ]),

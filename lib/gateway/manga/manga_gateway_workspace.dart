@@ -108,7 +108,7 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
         keys.deleteAll(),
       ]);
     },
-    openRemote: (db, base, cache, gate, isReading, backup) async {
+    openRemote: (db, base, cache, gate, isReading, backup, onOfflineChanged) async {
       final gateway = _RemoteWorkspace(
         db,
         gate,
@@ -140,6 +140,7 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
         keys,
         backup,
         onWidgetChanged,
+        onOfflineChanged,
         client,
       );
       try {
@@ -250,6 +251,7 @@ final class _RemoteWorkspace extends _ExtensionService
     this._syncKeyVault,
     this._backupService,
     this._onWidgetChanged,
+    this._onOfflineChanged,
     this._syncClient,
   );
 
@@ -257,6 +259,7 @@ final class _RemoteWorkspace extends _ExtensionService
   final MangaSyncKeyVault _syncKeyVault;
   final MangaBackupService _backupService;
   final Future<void> Function(MangaWidgetSnapshot)? _onWidgetChanged;
+  final Future<void> Function(Set<int>)? _onOfflineChanged;
   final http.Client? _syncClient;
   final _syncLock = Lock();
   Completer<void>? _syncStop;
@@ -336,6 +339,7 @@ final class _RemoteWorkspace extends _ExtensionService
     gate: _gate,
     wifi: _wifi,
     clock: _clock,
+    onOfflineChanged: _onOfflineChanged,
   );
 
   @override
@@ -559,6 +563,8 @@ final class _RemoteWorkspace extends _ExtensionService
     if (offline != null && await _store.hasPublished(offline)) {
       return _store.readerPages(offline, request: request);
     }
+    // 队列索引与文件可能在点击和开章之间失配。仅限已下载时禁止回退至图源。
+    if (location.downloadedOnly) throw const MangaException(MangaErrorCode.restricted, '暂无可读的离线章节');
     final binding = await _binding(location.instanceId!);
     return binding.use((stop) async {
       final pages = await binding.connector.pages(
@@ -600,6 +606,7 @@ final class _RemoteWorkspace extends _ExtensionService
       '${binding.cacheId}:$revision:$index:${page.uri}',
       () => binding.connector.page(page, purpose: job.purpose, cancel: stop),
       incognito: incognito,
+      forceRefresh: job.forceRefresh && job.userInitiated && job.purpose == MangaPurpose.read,
       cancel: stop,
     );
     try {
@@ -641,6 +648,10 @@ final class _RemoteWorkspace extends _ExtensionService
   Future<void> pauseDownload(int chapterId) => _queue.pauseDownload(chapterId);
   @override
   Future<void> resumeDownload(int chapterId) => _queue.resumeDownload(chapterId);
+  @override
+  Future<void> pauseAllDownloads() => _queue.pauseAll();
+  @override
+  Future<void> resumeAllDownloads() => _queue.resumeAll();
   @override
   Future<void> cancelDownload(int chapterId) => _queue.cancelDownload(chapterId);
   @override

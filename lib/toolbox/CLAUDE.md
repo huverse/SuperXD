@@ -25,6 +25,7 @@
   - ohos_transfer.dart：鸿蒙 OhosTransfer 通过 SuperXdDownloadPlugin.ets 交给系统后台下载，私有目录内按任务编号保存临时文件。只保存系统任务编号与跳转计数，清除时一并删除。重启后只对确认未启动的原任务补一次启动，查询暂时失败则保留临时文件，回前台只补查未确认的状态，暂停和继续途中退出后按系统查询纠正记录，取消失败保留记录供手动取消。最多四次跳转，逐跳检查公网 HTTPS，禁止自动重试，系统支持设置超时时连接 30 秒、总时限一天。
   - http_transfer.dart：iOS 用的传输 HttpTransfer，在应用自己的进程里用 package:http 边收边写。自签包里系统后台下载建不了文件，所以不走它（[人工决策] 在文件头）。逐跳只认公网 https，等响应头与两块数据之间各 30 秒超时；逐块写文件、写完一块才收下一块（磁盘背压），写盘出错立即按失败结束并取消上游（11-28 审查 F08；写盘出错不当成被挂起，能续传也按失败报，11-28 复核）；暂停或中途断开时留着已下的部分，继续时按 Range 加 If-Range 续传，不能续传的不给暂停，不自动重试；只在前台下载，不发通知，状态只在内存里。
   - channel_file_publisher.dart 经 superxd/toolbox_files 调原生导出。publish 只认下载目录，失败记原生错误码与系统错误号。安卓 ToolboxFileExporter.kt 导出到 Download/SuperXD。
+  - shareImage 仅向系统交付单页。安卓通过 CalendarFileProvider 对 calendar_export/manga_share 下的文件授予临时只读权限，鸿蒙使用 ShareKit。两端至多保留最近一张，下次分享或清除漫画数据时回收。iOS 面板退出后释放。
   - iOS ToolboxFileExporter.swift 的相册保存与 ZIP 分享见文件头人工决策。图片和视频只申请添加权限，WebP 转 JPEG，临时文件按后缀建硬链接，保存后删链接，返回 ph:// 条目号。PDF 和 .tachibk 存「文件」App 的 SuperXD。
   - publishExternal 只从应用缓存目录一次性导出图片、PDF、ZIP、.tachibk 与 .sxdsidecar，按文件名幂等，禁止分隔符与控制字符。调用见 diagnostic_device.dart、panache_service.dart 与 manga_service.dart。
   - downloads_page.dart：下载管理页 DownloadsPage，只列给定工具 id 的任务，按组展示，整组操作在⋯里，条目顺序稳定；给了 reopenLabel 时失败任务可交回调用方重做。

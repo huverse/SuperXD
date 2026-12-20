@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
-import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
@@ -46,7 +45,7 @@ class MangaDownloadsPage extends StatefulWidget {
   State<MangaDownloadsPage> createState() => _MangaDownloadsPageState();
 }
 
-enum _TaskAction { up, down, cancel, delete }
+enum _TaskAction { top, up, down, bottom, cancel, delete }
 
 class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
   MangaWorkspacePort get _workspace => widget.service.workspace;
@@ -56,6 +55,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
   MangaDownloadQuotaUsage? _usage;
   bool _failed = false;
   bool _clearing = false;
+  bool _changingQueue = false;
   final _busy = <int>{};
   bool _readingQuota = false;
   bool _quotaChanged = false;
@@ -155,7 +155,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
   }
 
   Future<void> _run(int id, Future<void> Function() action) async {
-    if (_busy.contains(id)) return;
+    if (_changingQueue || _busy.contains(id)) return;
     setState(() => _busy.add(id));
     try {
       await action();
@@ -166,6 +166,42 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
     }
   }
 
+  Future<void> _toggleQueue(bool pause) async {
+    if (_changingQueue || _busy.isNotEmpty) return;
+    setState(() => _changingQueue = true);
+    try {
+      if (pause) {
+        await _workspace.pauseAllDownloads();
+      } else {
+        await _workspace.resumeAllDownloads();
+      }
+    } catch (error, stack) {
+      if (mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '队列操作失败，请重试'));
+    } finally {
+      if (mounted) setState(() => _changingQueue = false);
+    }
+  }
+
+  Future<void> _reorder(int id, int to) async {
+    final tasks = _tasks!;
+    final from = tasks.indexWhere((task) => task.chapterId == id);
+    if (from < 0 || from == to || to >= tasks.length) return;
+    final task = tasks[from];
+    if (task.status == MangaDownloadStatus.published || task.status == MangaDownloadStatus.cancelled) return;
+    await _run(id, () async {
+      // 松手时就把行留在目标位置，失败时只回滚尚未被队列新快照取代的顺序。
+      final order = tasks.toList();
+      order.insert(to, order.removeAt(from));
+      setState(() => _tasks = order);
+      try {
+        await _workspace.moveDownload(id, to - from);
+      } catch (_) {
+        if (mounted && identical(_tasks, order)) setState(() => _tasks = tasks);
+        rethrow;
+      }
+    });
+  }
+
   Future<void> _actions(BuildContext anchor, MangaDownloadTask task, int index) async {
     final published = task.status == MangaDownloadStatus.published;
     final action = await showCampusMenu<_TaskAction>(
@@ -174,8 +210,14 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
         if (published)
           const CampusMenuItem(value: _TaskAction.delete, label: '删除离线', icon: CampusIcons.delete, destructive: true)
         else ...[
-          if (index > 0) const CampusMenuItem(value: _TaskAction.up, label: '上移', icon: CampusIcons.arrowUp),
-          if (index + 1 < _tasks!.length) const CampusMenuItem(value: _TaskAction.down, label: '下移', icon: CampusIcons.arrowDown),
+          if (index > 0) ...[
+            const CampusMenuItem(value: _TaskAction.top, label: '置顶', icon: CampusIcons.collapse),
+            const CampusMenuItem(value: _TaskAction.up, label: '上移', icon: CampusIcons.arrowUp),
+          ],
+          if (index + 1 < _tasks!.length) ...[
+            const CampusMenuItem(value: _TaskAction.down, label: '下移', icon: CampusIcons.arrowDown),
+            const CampusMenuItem(value: _TaskAction.bottom, label: '置底', icon: CampusIcons.expand),
+          ],
           const CampusMenuItem(value: _TaskAction.cancel, label: '取消下载', icon: CampusIcons.close, destructive: true),
         ],
       ],
@@ -183,6 +225,8 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
     if (action == null || !mounted) return;
     final id = task.chapterId;
     switch (action) {
+      case _TaskAction.top || _TaskAction.bottom:
+        await _reorder(id, action == _TaskAction.top ? 0 : _tasks!.length - 1);
       case _TaskAction.up || _TaskAction.down:
         await _run(id, () => _workspace.moveDownload(id, action == _TaskAction.up ? -1 : 1));
       case _TaskAction.cancel || _TaskAction.delete:
@@ -208,6 +252,8 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
 
   Widget _quota(MangaDownloadPreferences prefs, MangaDownloadQuotaUsage usage) {
     final bytes = usage.usedBytes + usage.stagingBytes;
+    final pause = _tasks!.any((task) => task.running);
+    final resume = _tasks!.any((task) => task.status == MangaDownloadStatus.paused);
     String size(int bytes) => (bytes / (1 << 20)).toStringAsFixed(1);
     return CampusSurface(
       margin: const EdgeInsets.only(bottom: CampusGap.large),
@@ -229,6 +275,15 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
             ].join(' · '),
             style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant),
           ),
+          if (pause || resume || _changingQueue) ...[
+            const SizedBox(height: CampusGap.medium),
+            FilledButton.icon(
+              style: campusProminent,
+              onPressed: _changingQueue || _busy.isNotEmpty ? null : () => _toggleQueue(pause),
+              icon: _changingQueue ? const CampusLoader(size: 20) : CampusIcon(pause ? CampusIcons.pause : CampusIcons.resume),
+              label: Text(_changingQueue ? '正在处理' : pause ? '全部暂停' : '继续队列'),
+            ),
+          ],
         ],
       ),
     );
@@ -237,7 +292,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
   Widget? _button(MangaDownloadTask task) {
     final id = task.chapterId;
     Widget action(String label, IconData icon, VoidCallback run) =>
-        FilledButton.icon(onPressed: run, icon: CampusIcon(icon), label: Text(label));
+        FilledButton.icon(onPressed: _changingQueue ? null : run, icon: CampusIcon(icon), label: Text(label));
     return switch (task.status) {
       MangaDownloadStatus.queued ||
       MangaDownloadStatus.resolving ||
@@ -265,39 +320,82 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
     final total = task.totalPages;
     final count = task.completedPages;
     final active = task.status != MangaDownloadStatus.cancelled;
+    final draggable = active && task.status != MangaDownloadStatus.published && _tasks!.length > 1;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.small, CampusGap.tight, CampusGap.small),
-      child: Row(
+      padding: const EdgeInsets.fromLTRB(CampusGap.tight, CampusGap.small, CampusGap.tight, CampusGap.small),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Expanded(
+          Row(
+            children: [
+              if (draggable)
+                ReorderableDragStartListener(
+                  index: index,
+                  enabled: !_changingQueue && _busy.isEmpty,
+                  child: Semantics(
+                    label: '按住拖动排序',
+                    child: SizedBox.square(
+                      dimension: kMinInteractiveDimension,
+                      child: ColoredBox(
+                        color: Colors.transparent,
+                        child: Center(child: CampusIcon(CampusIcons.dragHandle, size: 20, color: palette.onSurfaceVariant)),
+                      ),
+                    ),
+                  ),
+                )
+              else
+                const SizedBox(width: CampusGap.medium),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(task.title, style: Theme.of(context).textTheme.titleMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    Text(task.chapterName, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  ],
+                ),
+              ),
+              const SizedBox(width: CampusGap.small),
+              if (busy) const CampusLoader(size: 20) else ?_button(task),
+              if (active)
+                Builder(
+                  builder: (anchor) => IconButton(
+                    tooltip: '任务操作',
+                    onPressed: busy || _changingQueue ? null : () => _actions(anchor, task, index),
+                    icon: const CampusIcon(CampusIcons.manage),
+                  ),
+                ),
+            ],
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.tight),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(task.title, style: Theme.of(context).textTheme.titleMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
-                Text(task.chapterName, maxLines: 1, overflow: TextOverflow.ellipsis),
                 DotSeparatedText(
-                  [mangaDownloadLabel(task.status), if (total > 0) '$count/$total 页'].join(' · '),
-                  style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.onSurfaceVariant),
+                  [mangaDownloadLabel(task.status), if (total > 0) total == 1 ? '$count/$total 页' : '$count / $total 页'].join(' · '),
+                  style: TextStyle(
+                    fontSize: CampusFontSize.secondary,
+                    color: palette.onSurfaceVariant,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
                 ),
-                if (active && total > 0 && count < total)
+                if (total > 0 && (task.running || task.status == MangaDownloadStatus.paused))
                   Padding(
                     padding: const EdgeInsets.only(top: CampusGap.tight),
-                    child: LinearProgressIndicator(value: (count / total).clamp(0, 1), borderRadius: BorderRadius.circular(CampusGap.tight)),
+                    child: TweenAnimationBuilder<double>(
+                      tween: Tween(end: (count / total).clamp(0, 1)),
+                      duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 180),
+                      curve: Curves.easeOutCubic,
+                      builder: (_, value, _) => LinearProgressIndicator(
+                        value: value,
+                        borderRadius: BorderRadius.circular(CampusGap.tight),
+                      ),
+                    ),
                   ),
                 if (task.error case final error?) Text(error, style: TextStyle(color: palette.danger)),
               ],
             ),
           ),
-          const SizedBox(width: CampusGap.small),
-          if (busy) const CampusLoader(size: 20) else ?_button(task),
-          if (active)
-            Builder(
-              builder: (anchor) => IconButton(
-                tooltip: '任务操作',
-                onPressed: busy ? null : () => _actions(anchor, task, index),
-                icon: const CampusIcon(CampusIcons.manage),
-              ),
-            ),
         ],
       ),
     );
@@ -338,16 +436,18 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
           SliverPadding(
             padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
             sliver: CampusSliverCard(
-              sliver: CampusAnimatedSliverList<MangaDownloadTask>(
-                items: tasks,
-                keyOf: (task) => ValueKey(task.chapterId),
-                itemBuilder: (context, task, index, count) => CampusCardRow(
+              sliver: SliverReorderableList(
+                itemCount: tasks.length,
+                onReorderItem: (from, to) => _reorder(tasks[from].chapterId, to),
+                proxyDecorator: (child, _, _) => CampusSurface(padding: EdgeInsets.zero, child: child),
+                itemBuilder: (context, index) => CampusCardRow(
+                  key: ValueKey(tasks[index].chapterId),
                   first: index == 0,
-                  last: index + 1 == count,
+                  last: index + 1 == tasks.length,
                   child: Column(
                     children: [
                       if (index > 0) Divider(indent: CampusGap.large, height: 1, color: CampusPalette.of(context).outlineSubtle),
-                      _task(task, index),
+                      _task(tasks[index], index),
                     ],
                   ),
                 ),

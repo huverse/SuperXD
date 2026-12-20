@@ -27,6 +27,7 @@ import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/download/toolbox_download_manager.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
@@ -1021,6 +1022,62 @@ void _integration() {
     await expectLater(current.exportReaderPage(chapter.id, 0), throwsException);
     expect(File(publisher.externalSource!).existsSync(), isFalse);
   });
+
+  for (final os in [CampusOs.android, CampusOs.ios, CampusOs.ohos]) {
+    test('${os.wireName} 系统分享只交付所选页，取消和失败回收副本，接收方可延迟读取', () async {
+      addTearDown(runtime.close);
+      final current = await runtime.service<MangaService>('manga');
+      final workspace = current.workspace;
+      final sample = File('test/fixtures/manga_native/page.png');
+      await workspace.importImages([sample], title: '星图', chapterName: '星河');
+      final chapter = (await workspace.chapters((await workspace.library()).single.id)).single;
+      final ohos = os == CampusOs.ohos;
+      final channel = MethodChannel(ohos ? 'superxd/share_kit' : 'superxd/toolbox_files');
+      debugCampusOsOverride = os;
+      debugCampusOhosOverride = ohos;
+      addTearDown(() {
+        debugCampusOsOverride = null;
+        debugCampusOhosOverride = null;
+        messenger.setMockMethodCallHandler(channel, null);
+      });
+      late File received;
+      bool? accept = true;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, ohos ? 'share' : 'shareImage');
+        final args = call.arguments as Map;
+        expect(args['mimeType'], 'image/png');
+        received = File(args[ohos ? 'path' : 'source'] as String);
+        expect(p.isWithin(cache.path, received.path), isTrue);
+        expect(received.readAsBytesSync(), sample.readAsBytesSync());
+        if (accept == null) throw PlatformException(code: 'shareFailed');
+        return accept;
+      });
+      Future<bool> share() => current.shareReaderPage(chapter.id, 0);
+      expect(await share(), isTrue);
+      final first = received;
+      if (os == CampusOs.ios) {
+        expect(first.existsSync(), isFalse);
+      } else {
+        expect(await first.readAsBytes(), sample.readAsBytesSync());
+      }
+      accept = false;
+      expect(await share(), isFalse);
+      expect(first.existsSync(), isFalse);
+      expect(received.existsSync(), isFalse);
+      accept = null;
+      if (ohos) {
+        expect(await share(), isFalse);
+      } else {
+        await expectLater(share(), throwsA(isA<PlatformException>()));
+      }
+      expect(received.existsSync(), isFalse);
+      expect(publisher.calls, 0);
+      accept = true;
+      expect(await share(), isTrue);
+      await runtime.clearData('manga');
+      expect(received.existsSync(), isFalse);
+    });
+  }
 
   test('导出遇到系统取消或发布失败，临时备份都能回收', () async {
     addTearDown(runtime.close);

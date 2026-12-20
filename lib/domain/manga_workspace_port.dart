@@ -43,6 +43,8 @@ abstract interface class MangaRemoteWorkspacePort {
   Future<void> enqueueDownloads(Iterable<int> chapterIds);
   Future<void> pauseDownload(int chapterId);
   Future<void> resumeDownload(int chapterId);
+  Future<void> pauseAllDownloads();
+  Future<void> resumeAllDownloads();
   Future<void> cancelDownload(int chapterId);
   Future<void> retryDownload(int chapterId);
   Future<void> moveDownload(int chapterId, int delta);
@@ -90,7 +92,8 @@ abstract interface class MangaExtensionWorkspacePort {
   Future<List<MangaMigrationCandidate>> findMigrationCandidates(int mangaId, {String? instanceId});
   Future<MangaMigrationDiff> previewMigration(int mangaId, MangaMigrationCandidate candidate);
   Future<MangaMigrationResult> executeMigration(MangaMigrationDiff diff, MangaMigrationOptions options);
-  Future<void> rollbackMigration(int migrationId);
+  /// 返回因迁源后改动或无法核对而保留的追踪绑定数量。
+  Future<int> rollbackMigration(int migrationId);
   Future<MangaUpdatePreferences> updatePreferences();
   Future<void> saveUpdatePreferences(MangaUpdatePreferences preferences);
   Future<MangaLibraryUpdateResult> updateLibrary({
@@ -197,6 +200,10 @@ abstract interface class MangaWorkspacePort
   Future<MangaModuleSettings> moduleSettings();
   Future<void> saveModuleSettings(MangaModuleSettings settings);
   Future<MangaStorageBreakdown> storageBreakdown();
+  Future<int> localMangaBytes();
+
+  /// 按选书次序和章号预览可加入队列的未读章。确认前不发起下载。
+  Future<({List<int> ids, bool limited})> unreadDownloads(Set<int> mangaIds);
 
   /// 返回实际释放的字节数。
   Future<int> clearPageCache();
@@ -271,6 +278,13 @@ abstract interface class MangaWorkspacePort
   Future<void> setCover(int mangaId, File? file);
   Future<void> setExcludedScanlators(int mangaId, Set<String> scanlators);
   Future<void> setChapter(int chapterId, {bool? read, bool? bookmark});
+  /// 每批提交后通知已生效的章节。后续批次失败时仅重试剩余项。
+  Future<void> setChapters(
+    Set<int> chapterIds, {
+    bool? read,
+    bool? bookmark,
+    required void Function(Iterable<int>) onApplied,
+  });
   Future<void> markPreviousRead(int chapterId);
   Future<void> markAllRead(Set<int> mangaIds, bool read);
 

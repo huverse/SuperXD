@@ -9,6 +9,7 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
+import 'package:superxd/domain/manga_text_normalize.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
@@ -16,10 +17,12 @@ import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
@@ -38,7 +41,55 @@ import 'package:superxd/toolbox/toolbox_runtime.dart';
 part 'package:superxd/toolbox/manga/manga_settings_sections.dart';
 part 'package:superxd/toolbox/manga/manga_storage_settings.dart';
 
-class MangaSettingsPage extends StatelessWidget {
+final _directTrackers = MangaTrackerProvider.values.where((p) => p.supportsAuth).length;
+final mangaTrackerSummary = '$_directTrackers 家可直连 · '
+    '${MangaTrackerProvider.values.where((p) => p.supportsEnhancedRemoteSync).length} 家增强 · '
+    '${MangaTrackerProvider.values.where((p) => p.preservedOnly).length} 家仅迁移记录';
+
+enum _Section {
+  library('书架', CampusIcons.library, [
+    '网格布局', '竖屏列数', '横屏列数', '卡片与顶栏', '未读角标', '已下载角标', '本地角标', '语言角标',
+    '快捷续读按钮', '显示分类标签栏', '显示藏书数量', '收藏与更新', '默认入架分类', '智能周期跳过',
+    '跳过已完结', '跳过有未读章', '跳过未开始阅读', '同步刷新元数据', '排除分类',
+  ]),
+  reader('阅读器', CampusIcons.course, [
+    '默认阅读模式', '默认屏幕方向', '双页模式', '双页封面独立单页', '宽图处理', '缩放模式', '缩放起点',
+    '自动裁边', '显示与交互', '反转点击热区', '始终显示底部信息栏', '翻页过渡动画', '刘海屏铺满显示',
+    '长按图片菜单', '双击缩放倍率', '进度条位置', '音量键翻页', '反转音量键', '屏幕常亮', '沉浸全屏',
+    '低内存模式', '自动滚动默认间隔', '条漫与连续竖向', '左右留白边距', '允许双指缩出', '独立点击热区',
+    '章节导航', '跳过已读章节', '跳过重复话号章节', '跳过筛选隐藏章节', '色彩与显示', '灰阶', '反色',
+    '自定义亮度', '阅读背景', '墨水屏翻页刷新', '颜色混合', '不透明度', '滤镜',
+  ]),
+  download('下载', CampusIcons.download, [
+    '下载队列', '配额上限', '最大并发数', '失败重试次数', '仅 Wi-Fi 下载', '保存为 CBZ',
+    '离线清理', '读后删除', '延迟时间', '自动更新与下载', '自动更新书架', '更新间隔', '新章自动下载', '排除分类',
+  ]),
+  browse('浏览与图源', CampusIcons.compass, ['管理扩展仓库', '默认图源语言', '内容分级上限', '全局搜索', '全局搜源并发数']),
+  tracking('追踪', CampusIcons.bookmark, ['进度同步', '读完自动同步进度', '仅 Wi-Fi 同步', '管理追踪账号', '直连', '增强', '迁移记录']),
+  storage('数据与存储', CampusIcons.folder, [
+    '存储占用', '本地漫画', '离线章节', '封面缓存', '读图缓存', '自动备份', '缓存清理', '清理读图页缓存', '清理孤立封面缓存',
+    '本地管理', '导入归档', '导入文件夹', '重新扫描本地目录', '导入与备份', '恢复', '备份与侧车',
+    '自动私有备份', '备份间隔', '保留份数', 'tachibk', 'sxdsidecar',
+  ]),
+  privacy('安全与隐私', CampusIcons.privacy, [
+    '无痕模式', '防截屏策略', '截图', '漫画独立密码锁', '设置密码', '修改密码', '切后台自动锁定', '关闭密码锁', 'PIN',
+  ]),
+  advanced('高级', CampusIcons.filter, [
+    '会话与书架', '清除全部图源验证会话', '重置书架筛选与排序', '本机索引', '重建中文与拼音搜索索引',
+    '重建书架章节统计摘要', '清除全部漫画数据', '清除数据',
+  ]);
+
+  const _Section(this.label, this.icon, this.keywords);
+  final String label;
+  final IconData icon;
+  final List<String> keywords;
+}
+
+final _searchSeparator = RegExp(r'[\s‐‑–-]');
+String _searchKey(String text) => normalizeMangaSearchText(text).replaceAll(_searchSeparator, '');
+final _index = {for (final s in _Section.values) s: [s.label, ...s.keywords].map(_searchKey).join('\n')};
+
+class MangaSettingsPage extends StatefulWidget {
   const MangaSettingsPage({super.key, required this.runtime, required this.service, required this.onClearData});
 
   final ToolboxRuntime runtime;
@@ -46,50 +97,145 @@ class MangaSettingsPage extends StatelessWidget {
   final Future<void> Function(BuildContext) onClearData;
 
   @override
-  Widget build(BuildContext context) {
-    Widget link(String label, IconData icon, Widget page) => MangaSettingRow(
-      icon: icon,
-      label: label,
-      onTap: () => Navigator.push(context, CampusPageRoute<void>(builder: (_) => page)),
-    );
+  State<MangaSettingsPage> createState() => _SettingsHub();
+}
 
-    return Scaffold(
-      appBar: mangaAppBar(context, '设置', onBack: () => Navigator.pop(context), incognito: false),
-      body: CampusScrollFade(
-        child: SafeArea(
-          bottom: false,
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 620),
-              child: ListView(
-                padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
-                children: [
-                  mangaSettingGroup(context, [
-                    link('书架', CampusIcons.library, MangaLibrarySettingsPage(runtime: runtime, service: service)),
-                    link('阅读器', CampusIcons.course, MangaReaderGlobalSettingsPage(runtime: runtime, service: service)),
-                    link('下载', CampusIcons.download, MangaDownloadSettingsPage(runtime: runtime, service: service)),
-                  ]),
-                  const SizedBox(height: CampusGap.medium),
-                  mangaSettingGroup(context, [
-                    link('浏览与图源', CampusIcons.compass, MangaBrowseSettingsPage(runtime: runtime, service: service)),
-                    link('追踪', CampusIcons.bookmark, MangaTrackerSettingsPage(runtime: runtime, service: service)),
-                  ]),
-                  const SizedBox(height: CampusGap.medium),
-                  mangaSettingGroup(context, [
-                    link('数据与存储', CampusIcons.folder, MangaStorageSettingsPage(runtime: runtime, service: service)),
-                    link('安全与隐私', CampusIcons.privacy, MangaSecuritySettingsPage(runtime: runtime, service: service)),
-                    link('高级', CampusIcons.filter, MangaAdvancedSettingsPage(
-                      runtime: runtime, service: service, onClearData: onClearData,
-                    )),
-                  ]),
-                ],
-              ),
+class _SettingsHub extends State<MangaSettingsPage> {
+  final _search = TextEditingController();
+  late var _summaries = readMangaData(_read);
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  Future<Map<_Section, String>> _read() async {
+    final service = widget.service;
+    final workspace = service.workspace;
+    final (s, library, reader, maintenance, download) = await (
+      workspace.moduleSettings(), workspace.preferences(), workspace.readerPreferences(),
+      workspace.maintenancePreferences(), workspace.downloadPreferences(),
+    ).wait;
+    final layout = mangaLibraryLayouts.firstWhere((item) => item.value == library.view).label;
+    final mode = mangaReaderModeItems.firstWhere((item) => item.value == reader.mode).label;
+    final languages = switch (s.defaultSourceLanguages.length) {
+      0 => '全部语言',
+      1 => mangaLanguageLabel(s.defaultSourceLanguages.first),
+      final n => '$n 种语言',
+    };
+    final privacy = campusIos ? (reader.incognito ? '无痕模式' : '普通模式') : switch (s.secureScreenMode) {
+      MangaSecureScreenMode.off => '防截屏关闭',
+      MangaSecureScreenMode.incognito => '无痕防截屏',
+      MangaSecureScreenMode.always => '全程防截屏',
+    };
+    final filters = [library.unread, library.started, library.downloaded, library.bookmarked, library.completed];
+    final count = filters.where((value) => value != MangaFilter.any).length;
+    return {
+      _Section.library: '$layout · ${s.portraitColumns == 0 ? '自动列数' : '竖屏 ${s.portraitColumns} 列'}',
+      _Section.reader: '$mode · 双击 ${reader.doubleTapScale.toStringAsFixed(1)}×',
+      _Section.download: '${mangaByteSize(download.quotaBytes)} · ${s.downloadWifiOnly ? '仅 Wi-Fi' : '${s.downloadConcurrency} 个并发'}',
+      _Section.browse: '$languages · 并发 ${s.globalSearchConcurrency} 路',
+      _Section.tracking: '$_directTrackers 家直连 · ${maintenance.wifiOnly ? '仅 Wi-Fi' : '不限网络'}',
+      _Section.storage: '${maintenance.autoBackup ? '自动备份' : '手动备份'} · 保留 ${mangaBackupKeepOptions[maintenance.backupKeepCount]}',
+      _Section.privacy: '$privacy · ${service.mangaPinEnabled ? '密码锁已开' : '未设密码'}',
+      _Section.advanced: '${count == 0 ? '无筛选' : '$count 项筛选'} · ${library.descending ? '降序' : '升序'}',
+    };
+  }
+
+  void _refresh() => setState(() {
+    _summaries = readMangaData(_read);
+  });
+
+  Future<void> _open(_Section section) async {
+    FocusScope.of(context).unfocus();
+    final runtime = widget.runtime;
+    final service = widget.service;
+    final page = switch (section) {
+      _Section.library => MangaLibrarySettingsPage(runtime: runtime, service: service),
+      _Section.reader => MangaReaderGlobalSettingsPage(runtime: runtime, service: service),
+      _Section.download => MangaDownloadSettingsPage(runtime: runtime, service: service),
+      _Section.browse => MangaBrowseSettingsPage(runtime: runtime, service: service),
+      _Section.tracking => MangaTrackerSettingsPage(runtime: runtime, service: service),
+      _Section.storage => MangaStorageSettingsPage(runtime: runtime, service: service),
+      _Section.privacy => MangaSecuritySettingsPage(runtime: runtime, service: service),
+      _Section.advanced => MangaAdvancedSettingsPage(runtime: runtime, service: service, onClearData: widget.onClearData),
+    };
+    await Navigator.push(context, CampusPageRoute<void>(builder: (_) => page));
+    if (mounted && ModalRoute.of(context)?.isCurrent == true) _refresh();
+  }
+
+  Widget _list(BuildContext context, AsyncSnapshot<Map<_Section, String>> snapshot) {
+    final query = _searchKey(_search.text);
+    final labels = snapshot.data;
+    final matches = _Section.values.where((s) =>
+        _index[s]!.contains(query) || _searchKey(labels?[s] ?? '').contains(query)).toList();
+    const groups = [
+      [_Section.library, _Section.reader, _Section.download],
+      [_Section.browse, _Section.tracking],
+      [_Section.storage, _Section.privacy, _Section.advanced],
+    ];
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.tight),
+          child: CampusSearchField(
+            controller: _search,
+            hint: '搜索设置',
+            onSubmitted: (_) {
+              if (matches.length == 1) unawaited(_open(matches.single));
+            },
+          ),
+        ),
+        Expanded(
+          child: CampusScrollFade(
+            child: ListView(
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
+              children: [
+                if (snapshot.hasError) CampusLoadError(message: '当前设置读取失败', onRetry: _refresh),
+                if (matches.isEmpty) const Center(child: Text('没有匹配的设置')),
+                for (final group in query.isEmpty ? groups : [matches])
+                  if (group.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: CampusGap.medium),
+                      child: mangaSettingGroup(context, [
+                        for (final s in group)
+                          MangaSettingRow(
+                            icon: s.icon,
+                            label: s.label,
+                            subtitle: labels?[s] ?? '—',
+                            subtitleMaxLines: 1,
+                            onTap: () => _open(s),
+                          ),
+                      ]),
+                    ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: mangaAppBar(context, '设置', onBack: () => Navigator.pop(context), incognito: false),
+    body: SafeArea(
+      bottom: false,
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 620),
+          child: FutureBuilder(
+            future: _summaries,
+            builder: (context, snapshot) => ListenableBuilder(
+              listenable: _search, builder: (context, _) => _list(context, snapshot),
             ),
           ),
         ),
       ),
-    );
-  }
+    ),
+  );
 }
 
 Widget mangaSettingGroup(BuildContext context, List<Widget> rows) => CampusSurface(
@@ -180,10 +326,11 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
   Widget choice<V>(String label, IconData icon, V value, Map<V, String> options, ValueChanged<V> change) =>
       _SettingChoiceRow<V>(label: label, icon: icon, value: value, options: options, onChanged: change);
 
-  Widget action(String label, IconData icon, Future<void> Function() task, {String? summary, bool notify = true}) => MangaSettingRow(
+  Widget action(String label, IconData icon, Future<void> Function() task, {String? summary, String? subtitle, bool notify = true}) => MangaSettingRow(
     label: label,
     icon: icon,
     summary: summary,
+    subtitle: subtitle,
     onTap: () => run(task, label: label, notify: notify),
     trailing: _busy == label ? const CampusLoader(size: 20) : null,
   );

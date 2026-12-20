@@ -86,19 +86,37 @@ static void premultiply_row(uint8_t *rgba, uint32_t width) {
   }
 }
 
-static void copy_sampled_row(const Image *image, const uint8_t *source_row,
-                             uint32_t output_y) {
+static void copy_row(const Image *image, const uint8_t *source_row,
+                     uint32_t output_y) {
   const SxdDecodedTile *tile = image->tile;
   const SxdTileRequest *req = image->req;
   const uint8_t *src = source_row + (size_t)req->x * 4;
   uint8_t *dst = tile->pixels + (size_t)output_y * tile->stride;
-  if (req->sample_size == 1) {
-    memcpy(dst, src, tile->stride);
-  } else {
-    for (uint32_t x = 0; x < tile->width; ++x)
-      memcpy(dst + (size_t)x * 4, src + (size_t)x * req->sample_size * 4, 4);
-  }
+  memcpy(dst, src, tile->stride);
   if (req->premultiply_alpha) premultiply_row(dst, tile->width);
+}
+
+// 按原图边界截断末块，保证对齐瓦片与整帧缩小后裁切的像素一致。
+static uint32_t box_span(uint32_t sample, uint32_t remaining) {
+  return remaining < sample ? remaining : sample;
+}
+
+// 最多 8×8 个像素。先乘透明度，整块合计后只舍入一次，避免透明色渗入网点。
+static void add_box_row(uint32_t sum[4], const uint8_t *src, uint32_t width,
+                        bool premultiply) {
+  for (uint32_t x = 0; x < width; ++x, src += 4) {
+    const uint32_t weight = premultiply ? src[3] : 1;
+    for (int c = 0; c < 3; ++c) sum[c] += src[c] * weight;
+    sum[3] += src[3];
+  }
+}
+
+static void write_box(uint8_t *dst, const uint32_t sum[4], uint32_t count,
+                      bool premultiply) {
+  const uint32_t divisor = premultiply ? 255 * count : count;
+  for (int c = 0; c < 3; ++c)
+    dst[c] = (uint8_t)((sum[c] + divisor / 2) / divisor);
+  dst[3] = (uint8_t)((sum[3] + count / 2) / count);
 }
 
 static int copy_tile(Image *image, const uint8_t *rgba) {
@@ -113,10 +131,26 @@ static int copy_tile(Image *image, const uint8_t *rgba) {
     }
     return SXD_STATUS_OK;
   }
+  const SxdTileRequest *req = image->req;
+  const uint32_t sample = req->sample_size;
   for (uint32_t y = 0; y < image->tile->height; ++y) {
     if (cancelled(image)) return SXD_STATUS_CANCELLED;
-    const uint32_t src_y = image->req->y + y * image->req->sample_size;
-    copy_sampled_row(image, rgba + stride * src_y, y);
+    const uint32_t src_y = req->y + y * sample;
+    const uint8_t *row = rgba + stride * src_y;
+    if (sample == 1) {
+      copy_row(image, row, y);
+      continue;
+    }
+    const uint32_t rows = box_span(sample, image->info->height - src_y);
+    uint8_t *dst = image->tile->pixels + (size_t)y * image->tile->stride;
+    for (uint32_t x = 0; x < image->tile->width; ++x, dst += 4) {
+      const uint32_t src_x = req->x + x * sample;
+      const uint32_t cols = box_span(sample, image->info->width - src_x);
+      uint32_t sum[4] = {0};
+      for (uint32_t i = 0; i < rows; ++i)
+        add_box_row(sum, row + i * stride + (size_t)src_x * 4, cols, req->premultiply_alpha);
+      write_box(dst, sum, rows * cols, req->premultiply_alpha);
+    }
   }
   return SXD_STATUS_OK;
 }

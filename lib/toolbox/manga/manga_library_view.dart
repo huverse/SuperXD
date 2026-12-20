@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_query.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
@@ -16,7 +17,9 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/manga/manga_category_picker.dart';
+import 'package:superxd/toolbox/manga/manga_chapter_download.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
+import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_library_settings.dart';
 import 'package:superxd/toolbox/manga/manga_library_tiles.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
@@ -251,40 +254,19 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     final service = widget.service;
     final revision = service.restoreRevision;
     try {
-      // 最近阅读已在详情查询中过滤掉被排除的汉化组。未读过时只取首个可见未读章。
       final book = await service.workspace.manga(entry.id);
       if (!mounted || !_canNavigate(revision)) return;
-      var chapter = book?.recentChapterId;
-      var restart = false;
-      if (chapter == null && book != null && book.unreadCount > 0) {
-        final rows = await service.workspace.chapters(
-          entry.id,
-          filter: const MangaChapterFilter(sort: MangaChapterSort.number, unread: MangaFilter.include),
-          limit: 1,
-        );
-        if (!mounted || !_canNavigate(revision)) return;
-        chapter = rows.firstOrNull?.id;
-      }
-      if (chapter == null && book != null && book.totalCount > 0) {
-        // 无历史且可见章节均已读时，与详情页的重读一样从首章开始。
-        final rows = await service.workspace.chapters(
-          entry.id,
-          filter: const MangaChapterFilter(sort: MangaChapterSort.number),
-          limit: 1,
-        );
-        if (!mounted || !_canNavigate(revision)) return;
-        chapter = rows.firstOrNull?.id;
-        restart = true;
-      }
-      if (chapter == null) {
-        showCampusToast(context, '暂无可阅读章节');
+      final resume = book?.resume;
+      if (resume == null) {
+        showCampusToast(context, book?.downloadedOnly == true ? '暂无可读的离线章节' : '暂无可阅读章节');
         return;
       }
-      final id = chapter;
       Navigator.push(
         context,
         CampusPageRoute<void>(
-          builder: (_) => MangaReaderPage(runtime: widget.runtime, service: service, chapterId: id, restart: restart),
+          builder: (_) => MangaReaderPage(
+            runtime: widget.runtime, service: service, chapterId: resume.chapterId, restart: resume.restart,
+          ),
         ),
       );
     } catch (error, stack) {
@@ -320,7 +302,9 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     Navigator.push(
       context,
       CampusPageRoute<void>(
-        builder: (_) => MangaDetailPage(service: widget.service, runtime: widget.runtime, mangaId: entry.id),
+        builder: (_) => MangaDetailPage(
+          service: widget.service, runtime: widget.runtime, mangaId: entry.id, initialEntry: entry,
+        ),
       ),
     );
   }
@@ -353,6 +337,33 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     if (_filtered) await _save(clearMangaFilters(_preferences!), true);
   }
 
+  Widget? _searchSources(String query) {
+    if (!widget.searching || widget.batch.active || query.isEmpty || query.length > 512) return null;
+    // 书架筛选表达式只在本机使用，普通关键词由用户点按后交给全局搜源。
+    final groups = MangaQuery.parse(query).groups;
+    if (groups.length != 1 || groups.single.any((term) => term.negated || term.field != MangaQueryField.any)) return null;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+      child: Center(
+        child: FilledButton.tonalIcon(
+          onPressed: () {
+            FocusScope.of(context).unfocus();
+            Navigator.push(
+              context,
+              CampusPageRoute<void>(
+                builder: (_) => MangaGlobalSearchPage(
+                  service: widget.service, runtime: widget.runtime, initialQuery: query,
+                ),
+              ),
+            );
+          },
+          icon: const CampusIcon(CampusIcons.search),
+          label: Text('在图源中搜索「$query」', maxLines: 1, overflow: TextOverflow.ellipsis),
+        ),
+      ),
+    );
+  }
+
   Widget _empty(BuildContext context, String query) {
     final downloadedOnly = _preferences!.downloadedOnly;
     final filtered = _filtered || query.isNotEmpty || _tabs.any((tab) => tab.id == _category);
@@ -374,6 +385,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
         spacing: CampusGap.medium,
         children: [
           Text('没有符合条件的漫画', style: Theme.of(context).textTheme.titleLarge),
+          ?_searchSources(query),
           if (filtered)
             OutlinedButton.icon(
               onPressed: _clear,
@@ -399,21 +411,40 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     final selected = tabs.indexWhere((c) => c.id == _category) + 1;
     final categoryId = selected == 0 ? null : _category;
     final batch = widget.batch;
+    final palette = CampusPalette.of(context);
     return MangaPagedList<MangaLibraryEntry>(
       service: widget.service,
       controller: widget.controller,
       active: widget.active,
       searching: widget.searching,
       searchEnabled: !batch.active,
-      hint: '搜索书名或表达式，如 unread:>0',
-      header: tabs.isEmpty
-          ? null
-          : MangaTabs(
+      hint: '搜索书名、章节或表达式，如 unread:>0',
+      header: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (preferences.downloadedOnly)
+            Container(
+              color: palette.selectedFill,
+              padding: const EdgeInsets.symmetric(vertical: CampusGap.tight),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                spacing: CampusGap.tight,
+                children: [
+                  CampusIcon(CampusIcons.download, size: 16, color: palette.accentText),
+                  Text('仅限已下载', style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: palette.onSurface)),
+                ],
+              ),
+            ),
+          if (tabs.isNotEmpty)
+            MangaTabs(
               labels: ['全部', for (final tab in tabs) tab.name],
               selected: selected,
               onSelected: (index) => setState(() => _category = index == 0 ? null : tabs[index - 1].id),
             ),
-      // 纯布局变化复用在屏条目和滚动位置，不触发书架重查。
+        ],
+      ),
+      // 只有列表需要查章节进度，切换时保留现有条目和滚动位置。
+      projection: preferences.view == MangaViewMode.list,
       filter: (
         preferences.sort, preferences.descending, preferences.randomSeed, preferences.unread, preferences.started,
         preferences.downloaded, preferences.downloadedOnly, preferences.bookmarked, preferences.completed,
@@ -433,7 +464,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
       },
       sliverBuilder: (context, items) {
         _visibleItems = items;
-        return mangaLibraryTiles(
+        final tiles = mangaLibraryTiles(
           context,
           items: items,
           mode: preferences.view,
@@ -444,6 +475,12 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
           onTap: _busy || batch._busy ? null : _open,
           onLongPress: _busy || batch._busy ? null : _select,
         );
+        final search = _searchSources(_query);
+        if (search == null) return tiles;
+        return SliverMainAxisGroup(slivers: [
+          SliverToBoxAdapter(child: Padding(padding: const EdgeInsets.only(bottom: CampusGap.small), child: search)),
+          tiles,
+        ]);
       },
       emptyBuilder: _empty,
     );
@@ -489,7 +526,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
                 onPressed: ready ? _settings : null,
                 icon: const CampusIcon(CampusIcons.filter),
               ),
-              if (_filtered || _preferences?.downloadedOnly == true)
+              if (_filtered)
                 Positioned(
                   top: CampusGap.small + CampusGap.hairline,
                   right: CampusGap.small + CampusGap.hairline,
@@ -533,6 +570,7 @@ enum _Batch {
   categories('分类', '分配分类', CampusIcons.tags),
   read('已读', '标记已读', CampusIcons.eye),
   unread('未读', '标记未读', CampusIcons.eyeClosed),
+  download('下载未读', '下载未读', CampusIcons.download),
   remove('移出', '移出书架', CampusIcons.unfavorite),
   add('加入', '加入书架', CampusIcons.favorite);
 
@@ -591,6 +629,8 @@ class MangaLibraryBatch extends ChangeNotifier {
     try {
       if (action == _Batch.categories) {
         if (!await pickMangaCategories(context, service, _selected)) return;
+      } else if (action == _Batch.download) {
+        if (!await downloadUnreadManga(context, service.workspace, _selected.keys)) return;
       } else {
         final favorite = action == _Batch.add || action == _Batch.remove;
         final confirmed = await showCampusConfirm(
@@ -638,8 +678,11 @@ class MangaBatchBar extends StatelessWidget {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        for (final action in [_Batch.categories, _Batch.read, _Batch.unread, batch._favorite ? _Batch.remove : _Batch.add])
+        for (final action in [
+          _Batch.categories, _Batch.read, _Batch.unread, _Batch.download, batch._favorite ? _Batch.remove : _Batch.add,
+        ])
           Expanded(
+            flex: action == _Batch.download ? 3 : 2,
             child: Semantics(
               button: true,
               enabled: enabled,

@@ -29,7 +29,6 @@ import 'package:superxd/toolbox/manga/manga_pin_lock.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/manga_updates_page.dart';
-import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 class MangaPage extends StatefulWidget {
@@ -64,23 +63,11 @@ class _MangaPageState extends State<MangaPage> {
 
   Future<void> _resume(MangaService service) async {
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    final revision = service.restoreRevision;
     try {
       final row = (await service.workspace.history(limit: 1)).firstOrNull;
-      if (!mounted ||
-          row == null ||
-          ModalRoute.of(context)?.isCurrent != true) {
-        return;
-      }
-      await Navigator.push(
-        context,
-        CampusPageRoute<void>(
-          builder: (_) => MangaReaderPage(
-            runtime: widget.runtime,
-            service: service,
-            chapterId: row.chapterId,
-          ),
-        ),
-      );
+      if (!mounted || row == null || revision != service.restoreRevision || ModalRoute.of(context)?.isCurrent != true) return;
+      await resumeMangaHistory(context, service, widget.runtime, row);
     } catch (error, stack) {
       if (mounted) showMangaError(context, error, stack, message: '请从历史记录继续阅读');
     }
@@ -372,6 +359,7 @@ class _MangaHomeState extends State<_MangaHome> {
   final _visited = {_Section.library};
   final _scroll = [for (final _ in _Section.values) ScrollController(keepScrollOffset: false)];
   final _batch = MangaLibraryBatch();
+  final _updates = GlobalKey<MangaUpdatesPageState>();
   bool _searching = false;
   bool _clearing = false;
   bool get _incognito => widget.incognito;
@@ -518,6 +506,7 @@ class _MangaHomeState extends State<_MangaHome> {
         batch: _batch,
       ),
       _Section.updates => MangaUpdatesPage(
+        key: _updates,
         runtime: runtime,
         service: service,
         controller: controller,
@@ -601,6 +590,7 @@ class _MangaHomeState extends State<_MangaHome> {
       canPop: !_clearing && !_editing && (campusIos || _section == _Section.library),
       onPopInvokedWithResult: (popped, _) {
         if (popped || _clearing) return;
+        if (_section == _Section.updates && (_updates.currentState?.closeSelection() ?? false)) return;
         if (_editing) {
           _back();
         } else {

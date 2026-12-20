@@ -25,12 +25,14 @@ class MangaMigrationView extends StatefulWidget {
     required this.service,
     required this.controller,
     this.active = true,
+    this.incognito = false,
   });
 
   final ToolboxRuntime runtime;
   final MangaService service;
   final ScrollController controller;
   final bool active;
+  final bool incognito;
 
   @override
   State<MangaMigrationView> createState() => _MangaMigrationViewState();
@@ -120,7 +122,7 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
       await Navigator.push(
         context,
         CampusPageRoute<void>(
-          builder: (_) => MangaMigrationPage(runtime: runtime, service: service, book: book),
+          builder: (_) => MangaMigrationPage(runtime: runtime, service: service, book: book, incognito: widget.incognito),
         ),
       );
     } catch (error, stack) {
@@ -143,9 +145,11 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
     setState(() => _undoing = record);
     final service = widget.service;
     try {
-      await service.workspace.rollbackMigration(record.migrationId);
+      final kept = await service.workspace.rollbackMigration(record.migrationId);
       service.refresh();
-      if (mounted && widget.active) showCampusToast(context, '已撤销迁移');
+      if (mounted && widget.active) {
+        showCampusToast(context, kept == 0 ? '已撤销迁移' : '已撤销迁移，保留了 $kept 条已修改或无法核实的追踪绑定');
+      }
     } catch (error, stack) {
       if (mounted) {
         showMangaError(context, error, stack, message: mangaRemoteError(error, '无法撤销，请核对书目及后续迁移'));

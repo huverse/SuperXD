@@ -57,7 +57,7 @@ class MangaReaderPage extends StatefulWidget {
   State<MangaReaderPage> createState() => _MangaReaderPageState();
 }
 
-enum _PageAction { cover, save }
+enum _PageAction { cover, save, share }
 
 typedef _Window = (DisplayOrientationRequest, DisplayUiChrome);
 
@@ -73,9 +73,12 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
     },
   );
   late final AnimationController _hud;
+  final _bookTitle = ValueNotifier('');
+  int? _titleId;
   late final _overlay = MangaReaderOverlay(
     service: widget.service,
     controller: _reader,
+    bookTitle: _bookTitle,
     onBack: _back,
     onSettings: _settings,
   );
@@ -98,10 +101,12 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
   int _privacyGeneration = 0;
   bool _leaving = false;
   MediaQueryData? _readerMedia;
+  EdgeInsets _canvasPadding = EdgeInsets.zero;
   bool _foreground = true;
   bool _resumed = true;
   bool _visible = true;
   bool _busy = false;
+  bool _displayPreview = false;
   bool _awake = false;
   double? _brightness;
   late Record _last;
@@ -114,10 +119,11 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
     _reader.preferences,
     _reader.orientation,
     _reader.overlayVisible,
+    _reader.autoScrolling,
     _reader.tapZonePreviewVisible ? _reader.previewLayout : null,
     _showInfo ? _reader.pageIndex : null,
   );
-  bool get _showInfo => _reader.preferences.showInfoBar && !_reader.overlayVisible;
+  bool get _showInfo => !_displayPreview && _reader.preferences.showInfoBar && !_reader.overlayVisible;
   bool get _loaded => !_reader.loading && !_reader.failed && _reader.session != null;
   bool get _requiresPrivacy => _reader.incognito && widget.service.secureScreenMode != MangaSecureScreenMode.off;
   bool get _ready => _loaded && (_display == null || _active != null) && (!_requiresPrivacy || _protected);
@@ -176,6 +182,15 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
       _retained = false;
     } else {
       _retained = _viewportKey.currentContext != null;
+      final id = _reader.session!.chapter.mangaId;
+      if (id != _titleId) {
+        _titleId = id;
+        _bookTitle.value = '';
+        unawaited(_attempt('book_title', () async {
+          final book = await widget.service.workspace.manga(id);
+          if (mounted && !_leaving && id == _titleId) _bookTitle.value = book?.title ?? '';
+        }));
+      }
       _updateWindow();
       if (_private != _requiresPrivacy) _updatePrivacy(_requiresPrivacy);
     }
@@ -203,7 +218,8 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
       MangaReaderOrientation.reversePortrait => DisplayOrientationRequest.reversePortrait,
       MangaReaderOrientation.followDefault || MangaReaderOrientation.free => DisplayOrientationRequest.free,
     };
-    final chrome = _reader.preferences.fullscreen ? DisplayUiChrome.immersiveSticky : DisplayUiChrome.edgeToEdge;
+    final immersive = _reader.preferences.fullscreen && !_reader.overlayVisible;
+    final chrome = immersive ? DisplayUiChrome.immersiveSticky : DisplayUiChrome.edgeToEdge;
     final next = (orientation, chrome);
     if (_window == next) return;
     _window = next;
@@ -257,7 +273,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
   Future<void> _protect(int generation) async {
     try {
       final display = _display;
-      if (display == null && campusIsAndroid) throw StateError('缺少窗口保护');
+      if (display == null && (campusIsAndroid || campusIsOhos)) throw StateError('缺少窗口保护');
       await display?.setPrivacyCaptureSuppressed(_privacyOwner, true);
       if (_leaving || generation != _privacyGeneration) return;
       setState(() => _protected = true);
@@ -276,13 +292,13 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
   void _updateScreen() {
     final prefs = _reader.preferences;
     final active = !_leaving && _foreground && _reader.session != null && !_reader.failed;
-    final awake = active && prefs.keepScreenOn;
+    final awake = active && (prefs.keepScreenOn || _reader.autoScrolling);
     if (_awake != awake) {
       _awake = awake;
       unawaited(_attempt('wakelock', () => WakelockPlus.toggle(enable: awake)));
     }
-    // 负值由画布在最低应用亮度之上叠加黑幕，绝不改系统全局亮度。
-    final brightness = active && prefs.customBrightness ? prefs.brightness.clamp(0.0, 1.0) : null;
+    // 零值恢复系统亮度，负值只在漫画画布上叠加黑幕，保留工具栏与重试按钮的亮度。
+    final brightness = active && prefs.customBrightness && prefs.brightness > 0 ? prefs.brightness.clamp(0.0, 1.0) : null;
     if (_brightness != brightness) {
       _brightness = brightness;
       unawaited(
@@ -313,6 +329,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
     _lifecycle.dispose();
     _leave();
     _hud.dispose();
+    _bookTitle.dispose();
     // 隐身状态贯穿整个退场动画。等页面从树中移除后再退出安全窗口。
     if (_privacyGeneration > 0) unawaited(_unprotect());
     final onClosed = widget.onClosed;
@@ -332,7 +349,16 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
 
   Future<void> _settings() async {
     _reader.pauseAutoScroll();
-    await showMangaReaderSettings(context, _reader);
+    final restore = _reader.overlayVisible;
+    await showMangaReaderSettings(context, _reader, onDisplayPreview: (visible) {
+      if (!mounted || _leaving || visible == _displayPreview) return;
+      setState(() => _displayPreview = visible);
+      if (visible) {
+        _reader.hideOverlay();
+      } else if (restore && !_reader.overlayVisible) {
+        _reader.toggleOverlay();
+      }
+    });
   }
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
@@ -364,7 +390,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
     if (_busy || !_ready || _leaving) return;
     _reader.pauseAutoScroll();
     _busy = true;
-    final session = _reader.session;
+    final session = _reader.session!;
     try {
       final choice = await showCampusSheet<_PageAction>(
         context: context,
@@ -386,6 +412,11 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
                   icon: const CampusIcon(CampusIcons.download),
                   label: const Text('保存图片'),
                 ),
+                FilledButton.tonalIcon(
+                  onPressed: () => Navigator.pop(sheet, _PageAction.share),
+                  icon: const CampusIcon(CampusIcons.share),
+                  label: const Text('分享图片'),
+                ),
               ],
             ),
           ),
@@ -397,6 +428,13 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
         if (!confirm || !mounted || _leaving || session != _reader.session) return;
         await showCampusWaiting<void>(context, label: '设置封面', operation: () => _reader.setCover(index));
         if (mounted) showCampusToast(context, '已设为封面');
+      } else if (choice == _PageAction.share) {
+        final shared = await showCampusWaiting<bool>(
+          context,
+          label: '准备分享',
+          operation: () => widget.service.shareReaderPage(session.chapter.id, index),
+        );
+        if (mounted && !shared) showCampusToast(context, '未分享图片');
       } else {
         final saved = await showCampusWaiting<Uri?>(context, label: '保存图片', operation: () => _reader.savePage(index));
         if (mounted) showCampusToast(context, saved == null ? '未保存图片' : '图片已保存');
@@ -501,10 +539,9 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
   // 工具栏始终自行避让系统区域。短边留白只改变阅读画布，折痕和手势都用画布坐标。
   EdgeInsets _insets(BuildContext context) {
     if (_reader.preferences.cutoutShortEdges) return EdgeInsets.zero;
-    final padding = MediaQuery.viewPaddingOf(context);
     return MediaQuery.orientationOf(context) == Orientation.landscape
-        ? EdgeInsets.only(left: padding.left, right: padding.right)
-        : EdgeInsets.only(top: padding.top, bottom: padding.bottom);
+        ? EdgeInsets.only(left: _canvasPadding.left, right: _canvasPadding.right)
+        : EdgeInsets.only(top: _canvasPadding.top, bottom: _canvasPadding.bottom);
   }
 
   Widget _viewport(BuildContext context, EdgeInsets insets) {
@@ -519,16 +556,13 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
         .firstOrNull;
     return Padding(
       padding: insets,
-      child: Listener(
+      child: MangaReaderViewport(
         key: _viewportKey,
-        onPointerDown: (_) => _reader.pauseAutoScroll(),
-        child: MangaReaderViewport(
-          controller: _reader,
-          onToggleOverlay: _reader.toggleOverlay,
-          onPageActions: _pageActions,
-          onVerify: widget.service.challengeBridge == null ? null : _verify,
-          hinge: hinge?.bounds.translate(-insets.left, -insets.top),
-        ),
+        controller: _reader,
+        onToggleOverlay: _reader.toggleOverlay,
+        onPageActions: _pageActions,
+        onVerify: widget.service.challengeBridge == null ? null : _verify,
+        hinge: hinge?.bounds.translate(-insets.left, -insets.top),
       ),
     );
   }
@@ -537,8 +571,21 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
     // 归还租约后系统栏已恢复，仍在退场的画布和工具栏沿用最后一帧的安全区。
-    if (!_leaving || _readerMedia?.size != media.size) _readerMedia = media;
-    return MediaQuery(data: _readerMedia!, child: Builder(builder: _surface));
+    if (!_leaving || _readerMedia?.size != media.size) {
+      // 工具栏用实时安全区。画布保留同一窗口内的短边留白，避免系统栏隐显时重排。
+      if (_readerMedia?.size != media.size) _canvasPadding = EdgeInsets.zero;
+      _canvasPadding = media.viewPadding.clamp(_canvasPadding, EdgeInsetsGeometry.infinity).resolve(null);
+      _readerMedia = media;
+    }
+    final prefs = _reader.preferences;
+    // 系统栏透明，图标明暗跟随阅读背景，避免浅色主题下黑色画布看不清时钟。
+    final dark = _canvasColor(context).computeLuminance() <= .5 ||
+        (_ready && prefs.cutoutShortEdges && prefs.customBrightness && prefs.brightness <= -.5);
+    final palette = CampusPalette.byId(CampusPalette.of(context).id, brightness: dark ? Brightness.dark : Brightness.light);
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: campusSystemOverlay(palette),
+      child: MediaQuery(data: _readerMedia!, child: Builder(builder: _surface)),
+    );
   }
 
   Widget _surface(BuildContext context) => PopScope<void>(
@@ -548,7 +595,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
     child: CampusPrivacyGuard(
       enabled: _requiresPrivacy,
       child: Material(
-        color: Colors.black,
+        color: _canvasColor(context),
         child: Focus(
           autofocus: true,
           onKeyEvent: _key,

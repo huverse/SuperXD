@@ -18,7 +18,9 @@ import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 const mangaTrackingConsent = '向已授权的追踪服务同步绑定书目的编号和进度，不自动新增远端记录。';
-const mangaBackupKeepOptions = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+final mangaBackupKeepOptions = Map<int, String>.unmodifiable({
+  for (var count = 1; count <= 10; count++) count: '$count 份',
+});
 
 class MangaMaintenancePage extends StatefulWidget {
   const MangaMaintenancePage({super.key, required this.service});
@@ -148,13 +150,13 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
   Widget _toggle(String label, bool value, ValueChanged<bool> change) =>
       CampusSwitchTile(contentPadding: EdgeInsets.zero, title: Text(label), value: value, onChanged: change);
 
-  Widget _choice(String label, int value, List<int> choices, ValueChanged<int> change, {String unit = '小时'}) => Padding(
+  Widget _choice(String label, int value, Map<int, String> choices, ValueChanged<int> change) => Padding(
     padding: EdgeInsets.only(top: campusFieldGap(context), bottom: CampusGap.small),
     child: CampusMenuField(
       label: label,
       value: value,
       items: [
-        for (final n in {...choices, value}) CampusMenuItem(value: n, label: '$n $unit'),
+        for (final entry in choices.entries) CampusMenuItem(value: entry.key, label: entry.value),
       ],
       onChanged: change,
     ),
@@ -182,7 +184,7 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
                 _choice(
                   '更新间隔',
                   p.updateIntervalHours,
-                  MangaMaintenancePreferences.updateIntervals,
+                  {for (final h in MangaMaintenancePreferences.updateIntervals) h: '$h 小时'},
                   (v) => _save(p.copyWith(updateIntervalHours: v)),
                 ),
                 _toggle(
@@ -222,10 +224,10 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
                 _choice(
                   '备份间隔',
                   p.backupIntervalHours,
-                  MangaMaintenancePreferences.backupIntervals,
+                  {for (final h in MangaMaintenancePreferences.backupIntervals) h: '$h 小时'},
                   (v) => _save(p.copyWith(backupIntervalHours: v)),
                 ),
-              _choice('保留最近备份', p.backupKeepCount, mangaBackupKeepOptions, (v) => _save(p.copyWith(backupKeepCount: v)), unit: '份'),
+              _choice('保留最近备份', p.backupKeepCount, mangaBackupKeepOptions, (v) => _save(p.copyWith(backupKeepCount: v))),
             ],
           ),
         ),

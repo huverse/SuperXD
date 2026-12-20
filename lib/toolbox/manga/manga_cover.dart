@@ -15,8 +15,8 @@ import 'package:superxd/theme/wallpaper_tone.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 const _inset = CampusGap.tight + CampusGap.hairline;
-const _badgeFont = 11.5;
-const _badgeIcon = 13.0;
+const _badgeIcon = 14.0;
+const _checkSize = 24.0;
 const _badgeGap = 3.0;
 const _badgePadding = EdgeInsets.symmetric(horizontal: 5.5, vertical: 2);
 
@@ -84,7 +84,7 @@ class MangaCoverTile extends StatelessWidget {
     final hasBadge = unread > 0 || offline > 0 || local || language.isNotEmpty;
     final lineHeight = campusTextHeight(context, '字', style: text);
     final badgeStyle = text.copyWith(
-      fontSize: _badgeFont, fontWeight: FontWeight.w700, height: 1.2,
+      fontSize: CampusFontSize.secondary, fontWeight: FontWeight.w700, height: 1.2,
       fontFeatures: const [ui.FontFeature.tabularFigures()],
     );
     final badgeHeight = hasBadge ? math.max(20.0, campusTextHeight(context, '字', style: badgeStyle) + _badgePadding.vertical) : 0.0;
@@ -127,7 +127,7 @@ class MangaCoverTile extends StatelessWidget {
         if (hasBadge)
           PositionedDirectional(
             start: _inset,
-            end: selected == null ? _inset : _inset + CampusGap.section + CampusGap.tight,
+            end: selected == null ? _inset : _inset + _checkSize + CampusGap.tight,
             top: _inset,
             child: Align(
               alignment: AlignmentDirectional.centerStart,
@@ -139,8 +139,8 @@ class MangaCoverTile extends StatelessWidget {
             end: _inset,
             top: _inset,
             child: Container(
-              width: 24,
-              height: 24,
+              width: _checkSize,
+              height: _checkSize,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: checked ? palette.accent : Colors.black.withValues(alpha: .35),

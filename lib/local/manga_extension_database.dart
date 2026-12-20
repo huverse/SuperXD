@@ -492,7 +492,13 @@ extension MangaExtensionDatabase on MangaDatabase {
         (SELECT 1 FROM $table b WHERE b.manga_id=? AND b.$field=a.$field)''',
           [from, to],
         );
-        undo[table] = [for (final row in added) row[field]];
+        if (table == 'manga_track') {
+          undo['trackDigests'] = {
+            for (final row in added) '${row[field]}': _digest({...row, 'manga_id': to}),
+          };
+        } else {
+          undo[table] = [for (final row in added) row[field]];
+        }
         for (final group in mangaChunks(added)) {
           final batch = tx.batch();
           for (final row in group) {
@@ -574,9 +580,38 @@ extension MangaExtensionDatabase on MangaDatabase {
 
   String _digest(Map<String, Object?> values) => sha256.convert(utf8.encode(jsonEncode(values))).toString();
 
-  Future<void> rollbackMigrationTransaction(int migrationId) async {
+  // 旧快照只保存追踪器编号，不能证明当前绑定仍是迁入的那条。
+  Future<int> _undoTrackers(Transaction tx, int to, Map<String, Object?> undo) async {
+    final digests = undo['trackDigests'] as Map<String, Object?>?;
+    final ids = digests?.keys.map(int.parse) ?? (undo['manga_track'] as List<Object?>?)?.cast<int>() ?? const <int>[];
+    var kept = 0;
+    for (final group in mangaChunks(ids)) {
+      final rows = await tx.query(
+        'manga_track',
+        where: 'manga_id=? AND tracker_id IN (${mangaSlots(group.length)})',
+        whereArgs: [to, ...group],
+      );
+      final unchanged = [
+        for (final row in rows)
+          if (digests?['${row['tracker_id']}'] == _digest(row)) row['tracker_id'],
+      ];
+      kept += rows.length;
+      if (unchanged.isEmpty) continue;
+      // 读完或推送后可能只产生了同步意向。解绑触发器会清除意向，一并保留这些绑定。
+      kept -= await tx.delete(
+        'manga_track',
+        where: '''manga_id=? AND tracker_id IN (${mangaSlots(unchanged.length)})
+          AND NOT EXISTS (SELECT 1 FROM manga_track_intent i
+            WHERE i.manga_id=manga_track.manga_id AND i.tracker_id=manga_track.tracker_id)''',
+        whereArgs: [to, ...unchanged],
+      );
+    }
+    return kept;
+  }
+
+  Future<int> rollbackMigrationTransaction(int migrationId) async {
     String? release;
-    await raw.transaction((tx) async {
+    final kept = await raw.transaction((tx) async {
       final rows = await tx.query('manga_migration_log', where: 'id=?', whereArgs: [migrationId]);
       if (rows.isEmpty) throw StateError('迁源记录不存在或已撤销');
       final log = rows.single;
@@ -601,17 +636,16 @@ extension MangaExtensionDatabase on MangaDatabase {
         checkMangaRow({...book, ...fields}, book: true);
         await tx.update('manga', fields, where: 'id=?', whereArgs: [id]);
       }
-      for (final (table, field) in [('manga_category', 'category_id'), ('manga_track', 'tracker_id')]) {
-        if (undo[table] case final List<Object?> added) {
-          for (final ids in mangaChunks(added)) {
-            await tx.delete(
-              table,
-              where: 'manga_id=? AND $field IN (${mangaSlots(ids.length)})',
-              whereArgs: [to, ...ids],
-            );
-          }
+      if (undo['manga_category'] case final List<Object?> added) {
+        for (final ids in mangaChunks(added)) {
+          await tx.delete(
+            'manga_category',
+            where: 'manga_id=? AND category_id IN (${mangaSlots(ids.length)})',
+            whereArgs: [to, ...ids],
+          );
         }
       }
+      final kept = await _undoTrackers(tx, to, undo);
 
       // 迁源之后另行阅读或更改书签的字段不回拨。
       await tx.execute(
@@ -629,9 +663,11 @@ extension MangaExtensionDatabase on MangaDatabase {
       await MangaDatabase.recompute(tx, to);
       await tx.delete('manga_migration_chapter', where: 'migration_id=?', whereArgs: [migrationId]);
       await tx.delete('manga_migration_log', where: 'id=?', whereArgs: [migrationId]);
+      return kept;
     });
 
     if (release != null) await discardUnreferencedCover(release!);
+    return kept;
   }
 
   /// 迁源后多书可指向同一份自定义封面，另有撤销记录临时保留旧图。

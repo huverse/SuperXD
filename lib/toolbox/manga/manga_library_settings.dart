@@ -17,17 +17,23 @@ import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 
-MangaLibraryPreferences clearMangaFilters(MangaLibraryPreferences current) =>
-    MangaLibraryPreferences(view: current.view, downloadedOnly: current.downloadedOnly);
+MangaLibraryPreferences clearMangaFilters(MangaLibraryPreferences current, {bool resetSorting = false}) =>
+    MangaLibraryPreferences(
+      view: current.view,
+      downloadedOnly: current.downloadedOnly,
+      sort: resetSorting ? MangaSort.alphabetical : current.sort,
+      descending: !resetSorting && current.descending,
+      randomSeed: resetSorting ? 0 : current.randomSeed,
+    );
 
 const mangaLibraryLayouts = [
   CampusMenuItem(value: MangaViewMode.compactGrid, label: '紧凑网格', icon: CampusIcons.nonogram),
-  CampusMenuItem(value: MangaViewMode.comfortableGrid, label: '舒适网格', icon: CampusIcons.services),
-  CampusMenuItem(value: MangaViewMode.list, label: '列表', icon: CampusIcons.dailySchedule),
+  CampusMenuItem(value: MangaViewMode.comfortableGrid, label: '宽松网格', icon: CampusIcons.services),
   CampusMenuItem(value: MangaViewMode.coverOnly, label: '纯封面', icon: CampusIcons.image),
+  CampusMenuItem(value: MangaViewMode.list, label: '列表', icon: CampusIcons.dailySchedule),
 ];
 
-/// 书架即时写入，章节在底部确认后一次应用。共用尺寸过渡和无玻璃的内容区。
+/// 书架即时写入，切栏时只滚动内容区。章节在底部确认后一次应用。
 class MangaFilterPanel extends StatelessWidget {
   const MangaFilterPanel({
     super.key,
@@ -37,6 +43,7 @@ class MangaFilterPanel extends StatelessWidget {
     required this.onReset,
     required this.child,
     this.saving = false,
+    this.fixedHeight = false,
     this.footer,
   });
 
@@ -46,11 +53,12 @@ class MangaFilterPanel extends StatelessWidget {
   final VoidCallback? onReset;
   final Widget child;
   final bool saving;
+  final bool fixedHeight;
   final Widget? footer;
 
   @override
   Widget build(BuildContext context) => CampusSheetPanel(
-    initialMaxFraction: .76,
+    initialMaxFraction: fixedHeight ? .62 : .76,
     child: Padding(
       padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
       child: Column(
@@ -69,11 +77,12 @@ class MangaFilterPanel extends StatelessWidget {
           ),
           MangaTabs(labels: labels, selected: selected, equal: true, onSelected: onSelected),
           Flexible(
+            fit: fixedHeight ? FlexFit.tight : FlexFit.loose,
             child: CampusGlassScope(
               mode: CampusGlassMode.off,
               capped: false,
               child: CampusScrollFade(
-                child: MediaQuery.disableAnimationsOf(context) ? child : AnimatedSize(
+                child: fixedHeight || MediaQuery.disableAnimationsOf(context) ? child : AnimatedSize(
                   alignment: Alignment.topCenter,
                   duration: const Duration(milliseconds: 200),
                   curve: Curves.easeOutCubic,
@@ -355,22 +364,25 @@ class _MangaLibrarySettingsState extends State<MangaLibrarySettings> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const MangaDateHeader('布局模式'),
-        Wrap(
-          spacing: CampusGap.small,
-          runSpacing: CampusGap.small,
-          children: [
-            for (final item in mangaLibraryLayouts)
-              CampusGlassChip(
-                label: item.label,
-                leading: CampusIcon(item.icon!, size: 16),
-                selected: item.value == _value.view,
-                onSelected: (_) {
-                  if (item.value != _value.view) _update(_value.copyWith(view: item.value));
-                },
-              ),
-          ],
-        ),
-        const SizedBox(height: CampusGap.small),
+        for (var i = 0; i < mangaLibraryLayouts.length; i += 2) ...[
+          Row(
+            spacing: CampusGap.small,
+            children: [
+              for (final item in mangaLibraryLayouts.skip(i).take(2))
+                Expanded(
+                  child: CampusGlassChip(
+                    label: item.label,
+                    leading: CampusIcon(item.icon!, size: 16),
+                    selected: item.value == _value.view,
+                    onSelected: (_) {
+                      if (item.value != _value.view) _update(_value.copyWith(view: item.value));
+                    },
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: CampusGap.small),
+        ],
         Row(
           children: [
             const SizedBox(width: CampusGap.small),
@@ -403,6 +415,7 @@ class _MangaLibrarySettingsState extends State<MangaLibrarySettings> {
 
   @override
   Widget build(BuildContext context) => MangaFilterPanel(
+    fixedHeight: true,
     labels: const ['筛选', '排序', '显示'],
     selected: _tab,
     onSelected: (tab) => setState(() => _tab = tab),

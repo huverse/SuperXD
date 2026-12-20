@@ -9,6 +9,7 @@ import 'package:superxd/domain/manga_reader_geometry.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/local/manga_local_source.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
+import 'package:superxd/local/manga_offline_store.dart';
 import 'package:superxd/local/manga_reader_codec.dart';
 import 'package:superxd_manga_native/superxd_manga_native.dart';
 
@@ -92,6 +93,20 @@ void main() {
     MangaLocalPage(file: image, name: '01.jpg', revision: '1', descramble: layout),
     _read(),
   );
+
+  test('在线校验与阅读器共用高清渐进 JPEG 预算，仍拒收截断的页尾', () async {
+    final store = MangaOfflineStore(temp);
+    await store.initialize(keepStaging: {}, published: []);
+    final jpeg = await image.readAsBytes();
+    final lease = await store.acquirePage('hd', () async => jpeg, incognito: false);
+    addTearDown(lease.release);
+    final probe = _native.probeFile(lease.file.path);
+    expect((probe.width, probe.height, probe.mode), (_width, _height, MangaNativeDecodeMode.boundedFull));
+    await expectLater(
+      store.acquirePage('truncated', () async => Uint8List.sublistView(jpeg, 0, jpeg.length - 2), incognito: false),
+      throwsFormatException,
+    );
+  });
 
   test('高清渐进 JPEG 归档页四档全瓦片可读，整页直解，局部块共享至原尺寸', () async {
     final archive = File('${temp.path}/volume.cbz');

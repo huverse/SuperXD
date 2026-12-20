@@ -7,15 +7,18 @@ import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
+import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
+import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
@@ -26,6 +29,7 @@ import 'package:superxd/toolbox/manga/manga_updates_page.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 
 import 'manga_ui_support.dart';
+import 'text_fit_support.dart';
 
 class _Publisher extends Fake implements ToolboxFilePublisher {}
 
@@ -92,7 +96,7 @@ class _Bridge implements MangaChallengeBridgePort {
   }
 }
 
-class _Workspace extends Fake implements MangaWorkspacePort {
+class _Workspace extends Fake with MangaBatchWrites {
   MangaUpdatePreferences settings = const MangaUpdatePreferences();
   bool enabled = false;
   bool corrupted = false;
@@ -104,6 +108,13 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   String installedRepo = 'catalog';
   int refreshed = 0;
   bool completeUpdate = false;
+  bool localOnly = false;
+  int scans = 0;
+  int checks = 0;
+  final downloaded = <int>[];
+  final bookmarks = <int>[];
+  final readChapters = <int>[];
+  int? failChapter;
   MihonSourceId? queriedSource;
   String? challengeSource;
   int challengeRequests = 0;
@@ -131,7 +142,20 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   @override
   Future<MangaModuleSettings> moduleSettings() async => const MangaModuleSettings(defaultCategoryId: 0);
   @override
-  Stream<List<MangaDownloadTask>> watchDownloads() => const Stream.empty();
+  Stream<List<MangaDownloadTask>> watchDownloads() => Stream.value(const []);
+  @override
+  Future<MangaDownloadQuotaUsage> downloadQuota() async => const MangaDownloadQuotaUsage(quotaBytes: 2 << 30, usedBytes: 0);
+  @override
+  Future<int> localMangaBytes() async => 115 << 20;
+  @override
+  Future<MangaMaintenancePreferences> maintenancePreferences() async => const MangaMaintenancePreferences();
+  @override
+  Future<List<MangaTrackerAccountSummary>> trackerAccounts() async => [];
+  @override
+  Future<MangaReadingHeatmap> readingHeatmap({int days = 366, DateTime? now}) async => const MangaReadingHeatmap(
+    days: [], totalDurationMs: 0, totalPagesRead: 0, totalChaptersCompleted: 0, activeDays: 0, currentStreak: 0,
+    longestStreak: 0, generatedDay: '2026-12-20',
+  );
   @override
   Future<Set<int>> offlineChapterIds(int mangaId) async => {};
   @override
@@ -148,9 +172,23 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   @override
   Future<bool> hasSourceSession(String sourceId) async => sessions.contains(sourceId);
   @override
-  Future<List<MangaSourceGroup>> librarySources() async => const [
-    MangaSourceGroup(sourceId: MihonSourceId.local, name: '本地', count: 1),
+  Future<List<MangaSourceGroup>> librarySources() async => [
+    const MangaSourceGroup(sourceId: MihonSourceId.local, name: '本地', count: 1),
+    if (!localOnly) const MangaSourceGroup(sourceId: MihonSourceId(99), name: '远端', count: 1),
   ];
+  @override
+  Future<MangaImportResult> scanLocal() async {
+    scans++;
+    return const MangaImportResult(mangaCount: 1, chapterCount: 6);
+  }
+  @override
+  Future<void> setChapter(int chapterId, {bool? read, bool? bookmark}) async {
+    if (failChapter == chapterId) throw StateError('模拟写入失败');
+    if (read == true) readChapters.add(chapterId);
+    if (bookmark == true) bookmarks.add(chapterId);
+  }
+  @override
+  Future<void> enqueueDownloads(Iterable<int> chapterIds) async => downloaded.addAll(chapterIds);
   @override
   Future<List<MangaMigrationRecord>> migrationHistory() async => [
     if (options != null && rolledBack == null)
@@ -285,7 +323,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   bool updateCancelled = false;
   Map<String, String> filters = {};
   @override
-  Future<List<MangaSourceDescriptor>> allSources() async => [_local, _source];
+  Future<List<MangaSourceDescriptor>> allSources() async => [_local, if (!localOnly || enabled) _source];
   @override
   Future<List<MangaAggregateSearchHit>> aggregateSearch(
     String query, {
@@ -379,8 +417,12 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     return const MangaMigrationResult(migrationId: 42, originalId: 7, targetId: 8);
   }
 
+  int skippedBindings = 0;
   @override
-  Future<void> rollbackMigration(int migrationId) async => rolledBack = migrationId;
+  Future<int> rollbackMigration(int migrationId) async {
+    rolledBack = migrationId;
+    return skippedBindings;
+  }
 
   @override
   Future<List<MangaUpcomingEntry>> upcomingCalendar({int days = 30}) async {
@@ -402,11 +444,48 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     void Function(MangaLibraryUpdateProgress)? onProgress,
     Future<void>? cancel,
   }) async {
+    checks++;
     if (completeUpdate) return const MangaLibraryUpdateResult(updated: 2, failed: 1, skipped: 4);
     onProgress!(const MangaLibraryUpdateProgress(completed: 1, total: 2));
     await cancel!;
     updateCancelled = true;
     return const MangaLibraryUpdateResult(updated: 1, cancelled: true);
+  }
+}
+
+class _QueueWorkspace extends Fake implements MangaWorkspacePort {
+  final events = StreamController<List<MangaDownloadTask>>();
+  final tasks = [
+    for (var i = 1; i <= 3; i++)
+      MangaDownloadTask(
+        chapterId: i, mangaId: 7, instanceId: 'js_99', title: '星图', chapterName: '第$i话',
+        updatedAt: DateTime.utc(2026), completedPages: i == 1 ? 12 : 0, totalPages: 25,
+        status: i == 1 ? MangaDownloadStatus.downloading : MangaDownloadStatus.queued,
+      ),
+  ];
+
+  @override
+  Stream<List<MangaDownloadTask>> watchDownloads() => events.stream;
+  @override
+  Future<MangaDownloadPreferences> downloadPreferences() async => const MangaDownloadPreferences();
+  @override
+  Future<MangaDownloadQuotaUsage> downloadQuota() async => const MangaDownloadQuotaUsage(quotaBytes: 2 << 30, usedBytes: 0);
+  @override
+  Future<void> pauseAllDownloads() async => _setStatus(MangaDownloadStatus.paused);
+  @override
+  Future<void> resumeAllDownloads() async => _setStatus(MangaDownloadStatus.queued);
+  @override
+  Future<void> moveDownload(int chapterId, int delta) async {
+    final from = tasks.indexWhere((task) => task.chapterId == chapterId);
+    tasks.insert((from + delta).clamp(0, tasks.length - 1), tasks.removeAt(from));
+    events.add(tasks.toList());
+  }
+
+  void _setStatus(MangaDownloadStatus status) {
+    for (var i = 0; i < tasks.length; i++) {
+      tasks[i] = tasks[i].copyWith(status: status);
+    }
+    events.add(tasks.toList());
   }
 }
 
@@ -665,6 +744,72 @@ void main() {
     expect(workspace.rolledBack, 42);
   });
 
+  testWidgets('更新空列表下拉与顶栏共用检查流程', (tester) async {
+    workspace.completeUpdate = true;
+    await open(tester);
+    await tap(tester, '更新');
+    await tester.drag(find.text('最近没有更新'), const Offset(0, 330));
+    await tester.pumpAndSettle();
+    expect(workspace.checks, 1);
+    expect(find.text('更新 2 本，跳过 4 本，失败 1 本'), findsOneWidget);
+    await tap(tester, '检查更新', tooltip: true);
+    expect(workspace.checks, 2);
+  });
+
+  testWidgets('更新页仅本地书时提示重扫，不触发远端更新', (tester) async {
+    workspace.localOnly = true;
+    await open(tester, narrow: true);
+    await tap(tester, '更新');
+    expect(find.text('当前仅有 1 本本地漫画，无需远端检查更新'), findsOneWidget);
+    await tap(tester, '检查更新', tooltip: true);
+    expect(workspace.checks, 0);
+    expect(find.textContaining('更新 0 本'), findsNothing);
+    await tap(tester, '重扫本地文件');
+    expect(workspace.scans, 1);
+    expect(find.text('共 1 本，6 章'), findsOneWidget);
+  });
+
+  testWidgets('更新长按多选先消费返回，标已读失败只重试剩余项，书签与下载区分本地和已离线', (tester) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    workspace.updates.addAll([
+      for (final id in [1, 2, 3])
+        MangaUpdateEntry(
+          mangaId: id, title: '星图 $id', chapterId: id, chapterName: '第 $id 话',
+          fetchedAt: now, local: id == 1, offline: id == 2,
+        ),
+    ]);
+    await open(tester, narrow: true);
+    await tap(tester, '更新');
+    Future<void> select() async {
+      await tester.longPress(find.text('第 1 话'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 1 章'), findsOneWidget);
+      expect(find.text('下载'), findsNothing);
+      await tap(tester, '第 2 话');
+      expect(find.text('下载'), findsNothing);
+      await tap(tester, '第 3 话');
+      expect(find.text('已选 3 章'), findsOneWidget);
+    }
+    await select();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('检查更新'), findsOneWidget);
+    await select();
+    workspace.failChapter = 2;
+    await tap(tester, '标已读');
+    expect(workspace.readChapters, [1]);
+    expect(find.text('已选 2 章'), findsOneWidget);
+    workspace.failChapter = null;
+    await tap(tester, '标已读');
+    expect(workspace.readChapters, [1, 2, 3]);
+    await select();
+    await tap(tester, '书签');
+    expect(workspace.bookmarks, [1, 2, 3]);
+    await select();
+    await tap(tester, '下载');
+    expect(workspace.downloaded, [3]);
+  });
+
   testWidgets('更新页进入日历，修改排除分类和更新偏好，显示进度、取消和分类汇总', (tester) async {
     await open(tester);
     await tap(tester, '更新');
@@ -769,5 +914,96 @@ void main() {
     await tap(tester, '清除');
     expect(workspace.sessions, isEmpty);
     expect(find.text('已保存验证会话'), findsNothing);
+  });
+
+  testWidgets('迁移没有目标时可直达自托管编辑和扩展管理，返回即刷新候选图源', (tester) async {
+    workspace.localOnly = true;
+    await open(tester, narrow: true);
+    await tap(tester, '浏览');
+    await tap(tester, '迁移');
+    await tap(tester, '本地');
+    await tap(tester, '星图');
+    expect(find.text('按书名搜索'), findsNothing);
+    await tap(tester, '添加自托管服务器');
+    expect(find.text('Komga'), findsOneWidget);
+    await tap(tester, '返回', tooltip: true);
+    await tap(tester, '前往扩展管理');
+    expect(find.byType(MangaExtensionsPage), findsOneWidget);
+    await tap(tester, '合成扩展');
+    await tap(tester, '启用扩展');
+    await tap(tester, '同意启用');
+    expect(workspace.enabled, isTrue);
+    await tap(tester, '返回', tooltip: true);
+    expect(find.text('按书名搜索'), findsOneWidget);
+    expect(find.text('添加自托管服务器'), findsNothing);
+  });
+
+  testWidgets('撤销迁移后提示有改动而保留的追踪绑定数量', (tester) async {
+    workspace.options = const MangaMigrationOptions();
+    workspace.skippedBindings = 1;
+    await open(tester);
+    await tap(tester, '浏览');
+    await tap(tester, '迁移');
+    await tap(tester, '撤销');
+    await tap(tester, '确认撤销');
+    expect(find.text('已撤销迁移，保留了 1 条已修改或无法核实的追踪绑定'), findsOneWidget);
+  });
+
+  testWidgets('更多分列本地漫画和离线缓存，并按授权能力标示追踪服务', (tester) async {
+    await open(tester, narrow: true);
+    await tap(tester, '更多');
+    expect(find.textContaining(RegExp(r'^115 ?MiB$')), findsOneWidget);
+    expect(find.textContaining(RegExp(r'^0 ?B$')), findsOneWidget);
+    expect(find.bySemanticsLabel('本地漫画，115 MiB'), findsOneWidget);
+    expect(find.bySemanticsLabel('离线缓存，0 B'), findsOneWidget);
+    await tester.ensureVisible(find.text('追踪服务'));
+    await tester.pumpAndSettle();
+    expect(findDotted('6 家可直连 · 3 家增强 · 3 家仅迁移记录'), findsOneWidget);
+  });
+
+  testWidgets('下载队列实时显示页数，全部暂停、继续队列、置顶置底与拖动调序', (tester) async {
+    final queue = _QueueWorkspace();
+    addTearDown(queue.events.close);
+    final service = MangaService(workspace: queue, publisher: _Publisher());
+    addTearDown(service.dispose);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 760);
+    addTearDown(tester.view.reset);
+    queue.events.add(queue.tasks.toList());
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: MangaDownloadsPage(runtime: MangaTestRuntime(service), service: service),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(findDotted('下载中 · 12 / 25 页'), findsOneWidget);
+    queue.tasks[0] = queue.tasks[0].copyWith(completedPages: 13);
+    queue.events.add(queue.tasks.toList());
+    await tester.pumpAndSettle();
+    expect(findDotted('下载中 · 13 / 25 页'), findsOneWidget);
+    await tap(tester, '全部暂停');
+    expect(find.text('继续'), findsNWidgets(3));
+    await tap(tester, '继续队列');
+    expect(find.text('暂停'), findsNWidgets(3));
+    await tester.tap(find.byTooltip('任务操作').first);
+    await tester.pumpAndSettle();
+    await tap(tester, '置底');
+    expect(queue.tasks.map((task) => task.chapterId), [2, 3, 1]);
+    await tester.tap(find.byTooltip('任务操作').last);
+    await tester.pumpAndSettle();
+    await tap(tester, '置顶');
+    expect(queue.tasks.map((task) => task.chapterId), [1, 2, 3]);
+    final handles = find.byType(ReorderableDragStartListener);
+    final delta = tester.getCenter(handles.at(1)) - tester.getCenter(handles.first);
+    final gesture = await tester.startGesture(tester.getCenter(handles.first));
+    await tester.pump(const Duration(milliseconds: 100));
+    await gesture.moveBy(delta / 2);
+    await tester.pump();
+    await gesture.moveBy(delta / 2);
+    await tester.pump();
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(queue.tasks.map((task) => task.chapterId), [2, 1, 3]);
   });
 }

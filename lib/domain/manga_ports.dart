@@ -57,6 +57,7 @@ final class MangaRequest {
     required this.purpose,
     required this.userInitiated,
     this.incognito = false,
+    this.forceRefresh = false,
     required this._timeout,
     required this.cancel,
   });
@@ -67,6 +68,9 @@ final class MangaRequest {
   final MangaPurpose purpose;
   final bool userInitiated;
   final bool incognito;
+
+  /// 仅手动重试在线单页时绕过已缓存的原图。
+  final bool forceRefresh;
   final Future<void> cancel;
   final Duration _timeout;
   final _elapsed = Stopwatch()..start();

@@ -222,6 +222,8 @@ void main() {
 
   testWidgets('分享日历文件只在导出弹层存活期间生效', (tester) async {
     final dir = await cache(tester);
+    final old = File('${dir.path}/calendar_export/old.ics')..createSync(recursive: true);
+    final image = File('${dir.path}/calendar_export/manga_share/test.png')..createSync(recursive: true);
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold()));
     final context = tester.element(find.byType(Scaffold));
     expect(calls, isEmpty);
@@ -234,6 +236,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(payload()['mimeType'], 'text/calendar');
     expect(payload()['path'], '${dir.path}/calendar_export/test.ics');
+    expect(old.existsSync(), isFalse);
+    expect(image.existsSync(), isTrue);
     Navigator.pop(context);
     await tester.pumpAndSettle();
     expect(calls.last.method, 'clearKnockPayload');

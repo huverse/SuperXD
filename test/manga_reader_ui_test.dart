@@ -115,11 +115,11 @@ class _Page implements MangaReaderPageHandle {
 
 const _pages = 7;
 
-MangaChapterRecord _chapter(int id) => MangaChapterRecord(
+MangaChapterRecord _chapter(int id, {int pages = _pages}) => MangaChapterRecord(
   id: id,
   mangaId: 11,
   data: BackupChapter(url: 'book/$id', name: '合成第$id话', chapterNumber: id.toDouble()),
-  pageCount: _pages,
+  pageCount: pages,
 );
 
 class _Bridge extends Fake implements MangaChallengeBridgePort {}
@@ -131,8 +131,11 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   MangaChapterAnchor? anchor;
   int? recent;
   int chapterCount = 2;
+  int pageCount = _pages;
   int missingAfter = 0;
+  int errorIndex = 0;
   Exception? pageError;
+  Future<MangaReaderPageProbe>? delayedPartner;
   final handles = <_Page>[];
   final commits = <MangaReaderProgressCommit>[];
   final bookmarks = <(int, bool?)>[];
@@ -155,6 +158,12 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     id: mangaId,
     recentChapterId: recent,
     recentChapterName: recent == null ? null : _chapter(recent!).name,
+    resume: MangaResume(
+      chapterId: recent ?? 1,
+      chapterName: _chapter(recent ?? 1).name,
+      chapterNumber: (recent ?? 1).toDouble(),
+      started: recent != null,
+    ),
     totalCount: 2,
     unreadCount: 2,
     data: BackupManga(source: MihonSourceId.local, title: '星海', url: 'book'),
@@ -188,8 +197,8 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     bool incognito = false,
     bool prefetch = false,
   }) async => MangaReaderChapterSession(
-    chapter: _chapter(chapterId),
-    pages: List.generate(_pages, (i) => MangaReaderPageDescriptor(pageIndex: i, name: '$i.png')),
+    chapter: _chapter(chapterId, pages: pageCount),
+    pages: List.generate(pageCount, (i) => MangaReaderPageDescriptor(pageIndex: i, name: '$i.png')),
     revision: 'revision-$chapterId',
     anchor: anchor,
     missingAfter: missingAfter,
@@ -199,8 +208,8 @@ class _Workspace extends Fake implements MangaWorkspacePort {
 
   @override
   Future<MangaReaderPageHandle> openReaderPage(int chapterId, int pageIndex, MangaRequest request) async {
-    if (pageIndex == 0 && pageError != null) throw pageError!;
-    final handle = _Page(pageIndex, probe);
+    if (pageIndex == errorIndex && pageError != null) throw pageError!;
+    final handle = _Page(pageIndex, pageIndex == 1 && delayedPartner != null ? await delayedPartner! : probe);
     handles.add(handle);
     return handle;
   }
@@ -263,6 +272,13 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
 Future<void> _tapCanvas(WidgetTester tester, Offset point) async {
   await tester.tapAt(point);
   await tester.pump(const Duration(milliseconds: 400));
+  await _settle(tester);
+}
+
+Future<void> _doubleTapCanvas(WidgetTester tester, Offset point) async {
+  await tester.tapAt(point);
+  await tester.pump(const Duration(milliseconds: 80));
+  await tester.tapAt(point);
   await _settle(tester);
 }
 
@@ -536,6 +552,7 @@ void main() {
   });
 
   testWidgets('隐身退场首帧释放窗口租约，防截屏持续到页面移除', (tester) async {
+    workspace.recent = 2;
     workspace.prefs = workspace.prefs.copyWith(incognito: true);
     await open(tester, home: Scaffold(body: MangaHistoryView(runtime: runtime, service: service)));
     await _tap(tester, find.text('合成第2话'));
@@ -616,18 +633,78 @@ void main() {
     await close(tester);
   });
 
+  testWidgets('关闭双击缩放后，抬手同帧收起工具栏和热区翻页', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(doubleTapZoom: false);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    final center = tester.getCenter(_viewport);
+    expect(reader.overlayVisible, isTrue);
+    await tester.tapAt(center);
+    await tester.pump();
+    expect(reader.overlayVisible, isFalse);
+    await tester.tapAt(center + const Offset(170, 0));
+    await tester.pump();
+    expect(reader.pageIndex, 1);
+    await close(tester);
+  });
+
+  testWidgets('单手双击按住下拉放大、上推缩小，超过长按时间也不弹菜单，松手回弹', (tester) async {
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    final width = _firstPage(tester).width;
+    final anchor = tester.getCenter(_viewport);
+    await tester.tapAt(anchor);
+    await tester.pump(const Duration(milliseconds: 80));
+    final drag = await tester.startGesture(anchor);
+    await drag.moveBy(const Offset(0, 20));
+    await tester.pump();
+    final started = _firstPage(tester).width;
+    expect(started, greaterThan(width));
+    await drag.moveBy(const Offset(0, 140));
+    await tester.pump(kLongPressTimeout);
+    final enlarged = _firstPage(tester);
+    expect(enlarged.width, greaterThan(started));
+    expect(enlarged.center.dx, closeTo(anchor.dx, .01));
+    expect(enlarged.center.dy, closeTo(anchor.dy, .01));
+    expect(find.text('设为封面'), findsNothing);
+    await drag.moveTo(anchor - const Offset(0, 200));
+    await tester.pump();
+    expect(_firstPage(tester).width, inInclusiveRange(width * .72, width - 1));
+    await drag.up();
+    await _settle(tester);
+    expect(_firstPage(tester).width, closeTo(width, .01));
+    expect(reader.pageIndex, 0);
+    expect(reader.overlayVisible, isFalse);
+    await close(tester);
+  });
+
+  testWidgets('第二击在翻页热区先按住再拖动，首击不会在长按超时后补发', (tester) async {
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    final point = tester.getCenter(_viewport) + const Offset(150, 0);
+    await tester.tapAt(point);
+    await tester.pump(const Duration(milliseconds: 250));
+    final finger = await tester.startGesture(point + const Offset(20, 0));
+    await tester.pump(kLongPressTimeout);
+    expect(find.text('设为封面'), findsNothing);
+    await finger.moveBy(const Offset(0, 90));
+    await tester.pump();
+    expect(_firstPage(tester).width, greaterThan(tester.getSize(_viewport).width));
+    await finger.up();
+    await _settle(tester);
+    expect(reader.pageIndex, 0);
+    expect(reader.overlayVisible, isFalse);
+    await close(tester);
+  });
+
   for (final gesture in ['双击', '双指']) {
     testWidgets('$gesture放大后左右平移不误触翻页，再次双击恢复翻页', (tester) async {
       await open(tester);
       await _tile(tester, workspace, 0);
       final center = tester.getCenter(_viewport);
-      Future<void> doubleTap() async {
-        await tester.tapAt(center);
-        await tester.pump(const Duration(milliseconds: 80));
-        await tester.tapAt(center);
-        await _settle(tester);
-      }
-
       if (gesture == '双指') {
         final left = await tester.startGesture(center - const Offset(40, 0), pointer: 1);
         final right = await tester.startGesture(center + const Offset(40, 0), pointer: 2);
@@ -637,21 +714,95 @@ void main() {
           await tester.pump(const Duration(milliseconds: 20));
         }
         await left.up();
+        await right.moveBy(const Offset(2, 0));
         await right.up();
         await _settle(tester);
+        expect(_firstPage(tester).width, greaterThan(tester.getSize(_viewport).width));
       } else {
-        await doubleTap();
+        await _doubleTapCanvas(tester, center);
       }
       await tester.dragFrom(center, const Offset(-160, 0));
       await _settle(tester);
       expect(_reader(tester).pageIndex, 0);
-      await doubleTap();
+      await _doubleTapCanvas(tester, center);
       await tester.dragFrom(center, const Offset(-160, 0));
       await _settle(tester);
       expect(_reader(tester).pageIndex, 1);
       await close(tester);
     });
   }
+
+  for (final (mode, drag) in [
+    (MangaReadingMode.ltr, const Offset(-300, 0)),
+    (MangaReadingMode.rtl, const Offset(300, 0)),
+    (MangaReadingMode.vertical, const Offset(0, -450)),
+  ]) {
+    testWidgets('${mode.name} 放大后先拖到边缘，再向同方向拖才翻页，正反向均可', (tester) async {
+      workspace.prefs = workspace.prefs.copyWith(mode: mode);
+      await open(tester);
+      await _tile(tester, workspace, 0);
+      final reader = _reader(tester);
+      final center = tester.getCenter(_viewport);
+      for (final (delta, index) in [(drag, 0), (-drag, 1)]) {
+        await _doubleTapCanvas(tester, center);
+        expect(_firstPage(tester).width, greaterThan(tester.getSize(_viewport).width));
+        for (final expected in [index, 1 - index]) {
+          await tester.dragFrom(center - delta / 2, delta);
+          await _settle(tester);
+          expect(reader.pageIndex, expected);
+        }
+      }
+      await close(tester);
+    });
+  }
+
+  testWidgets('缩放后导航先平移至右缘、再到底端、最后翻页，关闭平移可直接翻页', (tester) async {
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    final center = tester.getCenter(_viewport);
+    final size = tester.getSize(_viewport);
+    await _doubleTapCanvas(tester, center);
+    final original = _firstPage(tester);
+    reader.step(true);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 110));
+    expect(_firstPage(tester).right, inExclusiveRange(size.width, original.right));
+    await tester.pump(const Duration(milliseconds: 110));
+    expect(_firstPage(tester).right, closeTo(size.width, .01));
+    expect(_firstPage(tester).bottom, original.bottom);
+    reader.step(true);
+    await _settle(tester);
+    expect(reader.pageIndex, 0);
+    expect(_firstPage(tester).bottom, closeTo(size.height, .01));
+    reader.step(true);
+    await _settle(tester);
+    expect(reader.pageIndex, 1);
+    await reader.updatePreferences(reader.preferences.copyWith(navigatePan: false));
+    await _doubleTapCanvas(tester, center);
+    reader.step(false);
+    await _settle(tester);
+    expect(reader.pageIndex, 0);
+    await close(tester);
+  });
+
+  testWidgets('从右到左的宽图按一屏宽度向左阅读，后退平移回右侧', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.rtl, scaleMode: MangaScaleMode.fitHeight);
+    workspace.probe = const MangaReaderPageProbe(width: 1600, height: 820);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    final width = tester.getSize(_viewport).width;
+    expect(_firstPage(tester).right, closeTo(width, .01));
+    reader.step(true);
+    await _settle(tester);
+    expect(_firstPage(tester).right, closeTo(width * 2, .01));
+    reader.step(false);
+    await _settle(tester);
+    expect(_firstPage(tester).right, closeTo(width, .01));
+    expect(reader.pageIndex, 0);
+    await close(tester);
+  });
 
   testWidgets('分页双指缩小可越过原始大小，松手平滑回弹，不触发翻页', (tester) async {
     await open(tester);
@@ -840,6 +991,130 @@ void main() {
     await close(tester);
   });
 
+  for (final mode in [MangaReadingMode.ltr, MangaReadingMode.rtl]) {
+    testWidgets('${mode.name} 双页适高跳到末组，屏外末页底图不记进度，读至末沿才完成', (tester) async {
+      workspace.pageCount = 2;
+      workspace.probe = const MangaReaderPageProbe(width: 800, height: 800);
+      workspace.prefs = workspace.prefs.copyWith(
+        mode: mode,
+        doublePageMode: MangaDoublePageMode.always,
+        doublePageCoverAlone: false,
+        scaleMode: MangaScaleMode.fitHeight,
+      );
+      await open(tester);
+      final reader = _reader(tester);
+      tester.view.physicalSize = const Size(400, 800);
+      reader.jumpToPage(1);
+      await _tile(tester, workspace, 1);
+      await _settle(tester);
+      await reader.flushProgress();
+      expect(await _pixel(tester), (255, 0, 0));
+      expect(reader.baseImage(1), isNotNull);
+      expect(workspace.commits.last.anchor.pageIndex, 0);
+      for (var i = 0; i < 3; i++) {
+        expect(workspace.commits.any((c) => c.completed), isFalse);
+        reader.step(true);
+        await _settle(tester);
+      }
+      expect(await _pixel(tester), (0, 255, 0));
+      expect(workspace.commits.where((c) => c.completed).single.anchor.pageIndex, 1);
+      await close(tester);
+    });
+  }
+
+  testWidgets('末页旋转重排并放大后，底边和阅读方向末沿都到达才完成', (tester) async {
+    workspace.pageCount = 1;
+    workspace.prefs = workspace.prefs.copyWith(scaleMode: MangaScaleMode.fitHeight);
+    workspace.probe = const MangaReaderPageProbe(width: 1600, height: 700);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    tester.view.physicalSize = const Size(800, 400);
+    await _settle(tester);
+    final center = tester.getCenter(_viewport);
+    await _doubleTapCanvas(tester, center);
+    await tester.dragFrom(const Offset(780, 200), const Offset(-760, 0));
+    await _settle(tester);
+    expect(_firstPage(tester).right, closeTo(800, .01));
+    expect(_firstPage(tester).bottom, greaterThan(400));
+    final reader = _reader(tester);
+    await reader.flushProgress();
+    expect(workspace.commits.any((c) => c.completed), isFalse);
+    final finger = await tester.startGesture(const Offset(440, 320));
+    await finger.moveBy(const Offset(0, -260));
+    await tester.pump(kDoubleTapMinTime);
+    expect(_firstPage(tester).bottom, closeTo(400, .01));
+    expect(workspace.commits.any((c) => c.completed), isFalse);
+    await finger.up();
+    await _settle(tester);
+    expect(_firstPage(tester).bottom, closeTo(400, .01));
+    expect(workspace.commits.where((c) => c.completed), hasLength(1));
+    await close(tester);
+  });
+
+  testWidgets('封面独占后末组有一页损坏，重试绘出两页才完成', (tester) async {
+    workspace.pageCount = 3;
+    workspace.errorIndex = 1;
+    workspace.pageError = const FormatException('损坏的伙伴页');
+    workspace.prefs = workspace.prefs.copyWith(doublePageMode: MangaDoublePageMode.always);
+    await open(tester);
+    final reader = _reader(tester);
+    reader.jumpToPage(2);
+    await _tile(tester, workspace, 2);
+    await _settle(tester);
+    expect(find.text('重新加载'), findsOneWidget);
+    await reader.flushProgress();
+    expect(workspace.commits.any((c) => c.completed), isFalse);
+    workspace.pageError = null;
+    await _tapCanvas(tester, tester.getCenter(find.text('重新加载')));
+    await _tile(tester, workspace, 1);
+    expect(await _pixel(tester, x: .25), (0, 255, 0));
+    expect(workspace.commits.where((c) => c.completed).single.anchor.pageIndex, 2);
+    await close(tester);
+  });
+
+  testWidgets('伙伴页探测迟到后变成独立宽图，临时双页不能提前记为完读', (tester) async {
+    final partner = Completer<MangaReaderPageProbe>();
+    workspace.pageCount = 3;
+    workspace.delayedPartner = partner.future;
+    workspace.prefs = workspace.prefs.copyWith(doublePageMode: MangaDoublePageMode.always);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    reader.step(true);
+    await _tile(tester, workspace, 2);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(reader.probe(1), isNull);
+    partner.complete(const MangaReaderPageProbe(width: 640, height: 320));
+    await _settle(tester);
+    expect(reader.pageIndex, 1);
+    await reader.flushProgress();
+    expect(workspace.commits.any((c) => c.completed), isFalse);
+    reader.step(true);
+    await _settle(tester);
+    expect(workspace.commits.where((c) => c.completed).single.anchor.pageIndex, 2);
+    await close(tester);
+  });
+
+  testWidgets('末页更改拆半方向后按新顺序显示两半才完成', (tester) async {
+    workspace.pageCount = 1;
+    workspace.probe = const MangaReaderPageProbe(width: 511, height: 300);
+    workspace.prefs = workspace.prefs.copyWith(widePageMode: MangaWidePageMode.split);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    expect(await _pixel(tester), (255, 0, 0));
+    await reader.updatePreferences(reader.preferences.copyWith(widePageMode: MangaWidePageMode.splitReverse));
+    await _settle(tester);
+    await reader.flushProgress();
+    expect(await _pixel(tester), (0, 0, 255));
+    expect(workspace.commits.any((c) => c.completed), isFalse);
+    reader.step(true);
+    await _settle(tester);
+    expect(await _pixel(tester), (255, 0, 0));
+    expect(workspace.commits.where((c) => c.completed).single.anchor.half, PageHalf.left);
+    await close(tester);
+  });
+
   testWidgets('奇数宽图拆分按半页上报，旋转使用原图左右两侧', (tester) async {
     workspace.probe = const MangaReaderPageProbe(width: 511, height: 300);
     workspace.prefs = workspace.prefs.copyWith(widePageMode: MangaWidePageMode.split);
@@ -885,6 +1160,54 @@ void main() {
     await close(tester);
   });
 
+  testWidgets('条漫惯性滚动时首次轻触只刹停，再点才展开工具栏', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.webtoon);
+    workspace.probe = const MangaReaderPageProbe(width: 412, height: 4096);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    final center = tester.getCenter(_viewport);
+    await tester.flingFrom(center, const Offset(0, -240), 2400);
+    await tester.pump();
+    final released = _firstPage(tester).top;
+    await tester.pump(const Duration(milliseconds: 32));
+    final moving = _firstPage(tester).top;
+    expect(moving, lessThan(released));
+    await _tapCanvas(tester, center);
+    expect(_firstPage(tester).top, moving);
+    expect(reader.overlayVisible, isFalse);
+    await _tapCanvas(tester, center);
+    expect(reader.overlayVisible, isTrue);
+    await close(tester);
+  });
+
+  testWidgets('条漫自动滚动按每帧间隔和本书速度位移，长帧限幅，首触热区只暂停', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.webtoon);
+    workspace.book = const MangaBookReaderSettings(autoScrollSeconds: 2);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    reader.toggleAutoScroll();
+    await tester.pump();
+    await tester.pump();
+    final height = tester.getSize(_viewport).height;
+    for (final micros in [8333, 11111, 16667, 500000]) {
+      final top = _firstPage(tester).top;
+      await tester.pump(Duration(microseconds: micros));
+      expect(top - _firstPage(tester).top, closeTo(height * micros.clamp(0, 100000) / 2000000, .001));
+    }
+    final top = _firstPage(tester).top;
+    final touch = await tester.startGesture(tester.getCenter(_viewport) + const Offset(170, 0));
+    expect(reader.autoScrolling, isFalse);
+    await touch.up();
+    await tester.pump(const Duration(milliseconds: 400));
+    await _settle(tester);
+    expect(_firstPage(tester).top, top);
+    expect(reader.pageIndex, 0);
+    expect(reader.overlayVisible, isFalse);
+    await close(tester);
+  });
+
   testWidgets('条漫自动滚动停在正文末端，不进入章节提示', (tester) async {
     workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.webtoon, autoScrollSeconds: 1);
     workspace.probe = const MangaReaderPageProbe(width: 412, height: 834);
@@ -918,6 +1241,7 @@ void main() {
     await touch.up();
     await tester.pump(const Duration(seconds: 5));
     expect(reader.pageIndex, 1);
+    expect(reader.overlayVisible, isFalse);
     await close(tester);
   });
 
@@ -994,6 +1318,48 @@ void main() {
     });
   }
 
+  testWidgets('低内存条漫缩至 45% 后可同时绘出十二张短图，最下方有像素', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.webtoon, lowMemory: true);
+    workspace.pageCount = 12;
+    workspace.probe = const MangaReaderPageProbe(width: 400, height: 150);
+    await open(tester);
+    _reader(tester).hideOverlay();
+    await _settle(tester);
+    final width = _firstPage(tester).width;
+    final left = await tester.startGesture(const Offset(60, 1), pointer: 1);
+    final right = await tester.startGesture(const Offset(352, 1), pointer: 2);
+    await left.moveBy(const Offset(126, 0));
+    await right.moveBy(const Offset(-126, 0));
+    await tester.pump();
+    await left.up();
+    await right.up();
+    await _settle(tester);
+    expect(_firstPage(tester).width, closeTo(width * .45, .01));
+    final canvas = tester.widget<CustomPaint>(find.byKey(const ValueKey('reader-canvas')));
+    expect((canvas.painter! as MangaReaderPainter).pages, hasLength(12));
+    expect(await _pixel(tester, x: .45, y: .975), (255, 0, 0));
+    await close(tester);
+  });
+
+  testWidgets('连续阅读能滚过损坏的第一页，第二页正常绘制', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.continuousVertical);
+    workspace.pageError = const FormatException('损坏的测试页');
+    await open(tester);
+    await _settle(tester);
+    expect(find.text('重新加载'), findsOneWidget);
+    final reader = _reader(tester);
+    final center = tester.getCenter(_viewport);
+    for (var i = 0; i < 2; i++) {
+      await tester.sendEventToBinding(PointerScrollEvent(position: center, scrollDelta: const Offset(0, 460)));
+      await _settle(tester);
+    }
+    await _tile(tester, workspace, 1);
+    expect(find.text('重新加载'), findsNothing);
+    expect(reader.pageIndex, 1);
+    expect(await _pixel(tester), (0, 255, 0));
+    await close(tester);
+  });
+
   testWidgets('读不到原图时不记进度，手动重载恢复后再写入', (tester) async {
     workspace.pageError = const FormatException('损坏的测试页');
     await open(tester);
@@ -1001,9 +1367,18 @@ void main() {
     expect(find.text('重新加载'), findsOneWidget);
     await tester.pump(const Duration(seconds: 3));
     expect(workspace.commits, isEmpty);
+    final button = await _pixel(tester);
+    expect(button.$1, greaterThan(0));
+    final reader = _reader(tester);
+    await reader.updatePreferences(reader.preferences.copyWith(customBrightness: true, brightness: -1));
+    await _settle(tester);
+    expect(await _pixel(tester), button, reason: '旧配置最低亮度也不能遮暗重试按钮');
     workspace.pageError = null;
     await _tap(tester, find.text('重新加载'));
     await _tile(tester, workspace, 0);
+    expect((await _pixel(tester)).$1, closeTo(64, 1));
+    await reader.updatePreferences(reader.preferences.copyWith(brightness: 0));
+    await _settle(tester);
     expect(await _pixel(tester), (255, 0, 0));
     await close(tester);
     expect(workspace.commits.last.anchor.pageIndex, 0);
@@ -1044,7 +1419,8 @@ void main() {
     expect(workspace.book.orientation, MangaReaderOrientation.landscape);
     final active = display.leases.where((lease) => !lease.released).single;
     expect(active.orientation, DisplayOrientationRequest.landscape);
-    expect(active.chrome, DisplayUiChrome.immersiveSticky);
+    expect(_reader(tester).overlayVisible, isTrue);
+    expect(active.chrome, DisplayUiChrome.edgeToEdge);
     tester.view.physicalSize = const Size(730, 360);
     await _settle(tester);
     expect(find.byTooltip('阅读设置').hitTestable(), findsOneWidget);
@@ -1065,10 +1441,11 @@ void main() {
     await tester.pump();
     await _tile(tester, workspace, 0);
     expect(tester.widget<CampusPrivacyGuard>(find.byType(CampusPrivacyGuard)).enabled, isTrue);
-    _reader(tester).jumpToPage(4);
+    _reader(tester).jumpToPage(_pages - 1);
+    await _tile(tester, workspace, _pages - 1);
     await tester.pump();
     await tester.pump(const Duration(seconds: 3));
-    expect(_reader(tester).pageIndex, 4);
+    expect(_reader(tester).pageIndex, _pages - 1);
     await pauseAndResume(tester);
     await close(tester);
     expect(display.privacy.last, (display.privacy.first.$1, false));
@@ -1120,7 +1497,14 @@ void main() {
       debugCampusOhosOverride = null;
     });
     workspace.prefs = workspace.prefs.copyWith(incognito: true);
+    final guard = display.guard = Completer<void>();
     await open(tester);
+    expect(display.privacy.single.$2, isTrue);
+    expect(_viewport, findsNothing);
+    expect(find.text('合成第1话'), findsNothing);
+    guard.complete();
+    await tester.pump();
+    await tester.pump();
     await _tile(tester, workspace, 0);
     expect(events, contains('superxd/anti_peep/pushPrivacy'));
     expect(events, contains('superxd/smart_reach_events/listen'));
@@ -1302,7 +1686,7 @@ void main() {
 
   for (final (source, label, chapter) in [('首次详情', '开始阅读', 1), ('最近详情', '继续阅读', 2), ('章节行', '合成第2话', 2), ('历史', '合成第2话', 2)]) {
     testWidgets('$source 直达对应章节，返回时释放方向租约并保存进度', (tester) async {
-      workspace.recent = source == '最近详情' ? 2 : null;
+      workspace.recent = source == '最近详情' || source == '历史' ? 2 : null;
       await open(
         tester,
         home: source == '历史'

@@ -13,7 +13,9 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_query.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sync_models.dart';
+import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_rows.dart';
 import 'package:superxd/local/manga_workspace.dart';
@@ -92,6 +94,51 @@ void main() {
   setUp(() async {
     root = await Directory.systemTemp.createTemp('manga-db-');
     addTearDown(() => root.delete(recursive: true));
+  });
+
+  test('书架与本地源按可见章名、章号和本地原文件名搜索，分页前匹配', () async {
+    final db = MangaDatabase(path.join(root.path, 'chapter-search.db'));
+    await db.open();
+    addTearDown(db.close);
+    final remote = await _seed(db, 'A');
+    final local = await _seed(db, 'B');
+    await db.raw.update('manga', {'source_id': '42'}, where: 'id=?', whereArgs: [remote]);
+    await db.raw.update('chapter', {
+      'name': '海风 番外',
+      'remote_url': 'book/海風 Extra_100%.cbz',
+      'chapter_number': 66,
+    }, where: 'chapter_number=3');
+    for (final query in ['66', '第６６話', '海风', '海风 番外']) {
+      expect((await db.library(query: query, limit: 1, offset: 1)).single.id, local, reason: query);
+      expect((await db.library(query: query, sourceId: MihonSourceId.local)).single.id, local, reason: query);
+    }
+    expect((await db.library(query: 'extra_100%.cbz')).single.id, local);
+    expect((await db.library(query: '海風 Extra')).single.id, local);
+    expect(await db.library(query: 'title:海风'), isEmpty);
+    await db.setExcludedScanlators(local, {'甲'});
+    expect((await db.library(query: '第66话')).single.id, remote);
+    expect(await db.library(query: 'extra_100%.cbz'), isEmpty);
+  });
+
+  test('列表续读提示只显示符合当前限制的未读章节和原始页码', () async {
+    final db = MangaDatabase(path.join(root.path, 'shelf-progress.db'));
+    await db.open();
+    addTearDown(db.close);
+    final id = await _seed(db, '进度', readAt: 100);
+    const list = MangaLibraryPreferences(view: MangaViewMode.list);
+    Future<MangaLibraryEntry> entry({bool offline = false}) async =>
+        (await db.library(preferences: list, downloadedOnly: offline)).single;
+    await db.raw.update('chapter', {'last_page_read': 1}, where: 'chapter_number=3');
+    final item = await entry();
+    expect((item.recentChapterName, item.lastPageRead), ('第3话', 1));
+    expect((await entry(offline: true)).recentChapterName, isNull);
+    await db.raw.update('chapter', {'page_count': 12}, where: 'chapter_number=3');
+    expect((await entry(offline: true)).recentChapterName, '第3话');
+    await db.setExcludedScanlators(id, {'甲'});
+    expect((await entry()).recentChapterName, isNull);
+    await db.setExcludedScanlators(id, {});
+    await db.setChapter((await db.history()).single.chapterId, read: true);
+    expect((await entry()).recentChapterName, isNull);
   });
 
   test('v7 升级和重入保留筛选、WebDAV 校验和旧迁移记录，新开关默认关闭', () async {
@@ -403,7 +450,7 @@ void main() {
     expect((await db.manga(to))!.notes, '新笔记');
     expect((await db.library()).single.id, to);
     await db.setNotes(to, '原版笔记');
-    await db.rollbackMigrationTransaction(result.migrationId);
+    expect(await db.rollbackMigrationTransaction(result.migrationId), 0);
     expect(await trackerBooks(), [3]);
     expect((await db.manga(to))!.coverPath, previous.path);
     expect(await shared.exists(), isTrue);
@@ -420,6 +467,78 @@ void main() {
     );
   });
 
+  test('撤销迁源只删除未动过的追踪，保留改分、换绑、同值重绑、待同步和旧快照关联', () async {
+    final db = MangaDatabase(path.join(root.path, 'tracker-undo.db'));
+    await db.open();
+    addTearDown(db.close);
+    final from = await _seed(db, '原版');
+    final to = await _seed(db, '新版');
+    MangaTrackerEntryView entry(int id, int tracker, {int media = 1}) => MangaTrackerEntryView(
+      mangaId: id,
+      provider: MangaTrackerProvider.fromSyncId(tracker)!,
+      mediaId: media,
+      title: '作品',
+    );
+    for (final tracker in [1, 2, 4, 5, 7, 11]) {
+      await db.upsertTrackerEntry(entry(from, tracker));
+    }
+    final result = await db.executeMigrationTransaction(
+      MangaMigrationDiff(
+        originalId: from,
+        targetId: to,
+        titleSimilarity: 1,
+        score: 1,
+        chapterCountDelta: 0,
+        reasons: const [],
+        matches: const [],
+      ),
+      const MangaMigrationOptions(),
+    );
+    // 绕开常规写入路径，验证仅靠快照也能识别后续修改。
+    await db.raw.update('manga_track', {'score': 8}, where: 'manga_id=? AND tracker_id=1', whereArgs: [to]);
+    await db.upsertTrackerEntry(entry(to, 2, media: 22));
+    await db.deleteTrackerEntry(to, 4);
+    await db.upsertTrackerEntry(entry(to, 4));
+    await db.deleteTrackerEntry(to, 5);
+    await db.upsertTrackerIntent(to, 7, 12);
+    await db.close();
+    await db.open();
+    expect(await db.rollbackMigrationTransaction(result.migrationId), 4);
+    final kept = await db.trackerEntries(to);
+    expect(kept.map((e) => e.provider.syncId), [1, 2, 4, 7]);
+    expect(kept.first.score, 8);
+    expect(kept[1].mediaId, 22);
+    expect((await db.trackerIntent(to, 7))?.targetChapter, 12);
+    expect(await db.trackerEntries(from), hasLength(6));
+
+    final legacy = await db.raw.insert('manga_migration_log', {
+      'original_id': from,
+      'target_id': to,
+      'snapshot': '{"manga_track":[1,2,4,5]}',
+    });
+    expect(await db.rollbackMigrationTransaction(legacy), 3);
+    expect((await db.trackerEntries(to)).map((e) => e.provider.syncId), [1, 2, 4, 7]);
+  });
+
+  test('仅限已下载忽略未扫描到文件的本地备份记录，切换时同步更新桌面卡', () async {
+    final db = MangaDatabase(path.join(root.path, 'manga.db'));
+    await db.open();
+    final id = await _seed(db, '星图', readAt: 1000);
+    await db.raw.update('chapter', {'page_count': 2}, where: 'chapter_number=1');
+    await db.close();
+    final published = <String>[];
+    final workspace = await openLocalMangaWorkspace(root, onWidgetChanged: (card) async => published.add(card.chapterName));
+    addTearDown(workspace.close);
+    expect((await workspace.manga(id))!.resume!.chapterName, '第3话');
+    const offline = MangaLibraryPreferences(downloadedOnly: true);
+    await workspace.savePreferences(offline);
+    expect((await workspace.manga(id))!.resume!.chapterName, '第1话');
+    await workspace.savePreferences(offline.copyWith(view: MangaViewMode.list));
+    expect(published, ['第1话']);
+    await workspace.savePreferences(const MangaLibraryPreferences());
+    expect(published, ['第1话', '第3话']);
+  });
+
   test('工作区同目录拒绝重复打开，关闭等待已入队任务，单次失败不截断队列', () async {
     final first = await openLocalMangaWorkspace(root);
     addTearDown(first.close);
@@ -428,6 +547,8 @@ void main() {
       Directory(path.join(root.path, 'other')),
     );
     addTearDown(other.close);
+    await File(path.join(root.path, 'local', 'sample')).writeAsBytes([1, 2, 3]);
+    final bytes = first.localMangaBytes();
     final create = first.createCategory('短篇');
     final duplicate = expectLater(
       first.createCategory('短篇'),
@@ -440,6 +561,8 @@ void main() {
     await duplicate;
     expect((await queued).map((c) => c.id), [0, id]);
     await closing;
+    expect(await bytes, 3);
+    await expectLater(first.localMangaBytes(), throwsStateError);
     expect((await other.categories()).single.isDefault, isTrue);
     final reopened = await openLocalMangaWorkspace(root);
     addTearDown(reopened.close);
@@ -578,6 +701,38 @@ void main() {
       displayName: '样本库',
     );
 
+    test('多书未读下载按选择与章号排序，跳过本地、队列、离线、锁定和未授权的章节', () async {
+      await db.saveRemoteServer(remote);
+      final local = await _seed(db, '本地书');
+      Future<int> sync(String name) => db.syncRemoteManga(
+        remote.instanceId,
+        MangaRemoteMangaItem(id: name, title: name),
+        [for (var i = 6; i > 0; i--) MangaRemoteChapterItem(id: '$name$i', name: '第$i话', number: i.toDouble())],
+      );
+      final a = await sync('a');
+      final b = await sync('b');
+      const filter = MangaChapterFilter(sort: MangaChapterSort.number);
+      final first = await db.chapters(a, filter: filter);
+      final second = await db.chapters(b, filter: filter);
+      await db.setChapter(first.first.id, read: true);
+      await db.raw.update('chapter', {'content_access': 2}, where: 'id=?', whereArgs: [first[1].id]);
+      await db.raw.delete('remote_binding', where: 'chapter_id=?', whereArgs: [first[2].id]);
+      await db.saveDownloadTasks([
+        for (final i in [3, 4])
+          MangaDownloadTask(
+            chapterId: first[i].id, mangaId: a, instanceId: remote.instanceId,
+            title: 'a', chapterName: first[i].name, updatedAt: DateTime.utc(2026),
+            status: i == 3 ? MangaDownloadStatus.paused : MangaDownloadStatus.cancelled,
+          ),
+      ]);
+      await db.raw.execute("""
+        INSERT INTO offline_chapter(chapter_id,manga_id,page_count,bytes,as_cbz,pinned,published_at)
+        VALUES(?,?,1,100,1,0,'2026-01-01T00:00:00Z')""", [second.first.id, b]);
+      final plan = await db.unreadDownloads({b, local, a});
+      expect(plan.limited, isFalse);
+      expect(plan.ids, [for (final c in second.skip(1)) c.id, first[4].id, first.last.id]);
+    });
+
     test('未入库的图源被移除后不留来源占位', () async {
       await db.saveRemoteServer(remote);
       final saved = await db.remoteServer(remote.instanceId);
@@ -633,6 +788,87 @@ void main() {
       expect(await db.recentUpdates(), isEmpty);
       await expectLater(db.recentUpdates(limit: 501), throwsRangeError);
       await expectLater(db.recentUpdates(days: 0), throwsRangeError);
+    });
+
+    test('续读按章号前进，保留原图锚点，读到末章补前面的未读，全读完从首章重读', () async {
+      final id = await _seed(db, '星图');
+      final chapters = await db.chapters(id, filter: const MangaChapterFilter(sort: MangaChapterSort.number));
+      Future<MangaResume> resume() async => (await db.manga(id))!.resume!;
+      final first = await resume();
+      expect((first.chapterId, first.restart, first.started), (chapters.first.id, false, false));
+      final middle = chapters[1].id;
+      const anchor = MangaChapterAnchor(pageIndex: 1, revision: 'r', sequence: 1, x: .32, y: .86);
+      await db.commitReadingProgress(MangaReaderProgressCommit(
+        chapterId: middle, anchor: anchor, readAt: 1000, readDuration: 50,
+      ));
+      final partial = await resume();
+      expect((partial.chapterId, partial.lastPageRead, partial.restart, partial.started), (middle, 1, false, true));
+      expect((await db.history()).single.lastPageRead, 1);
+      final session = await db.openChapter(partial.chapterId, revision: 'r', pages: const [
+        MangaReaderPageDescriptor(pageIndex: 0), MangaReaderPageDescriptor(pageIndex: 1),
+      ]);
+      expect((session.anchor!.x, session.anchor!.y), (anchor.x, anchor.y));
+      await db.setChapter(middle, read: true);
+      expect((await resume()).chapterId, chapters.last.id);
+      expect((await db.loadReadingWidgetSnapshot()).chapterName, '第3话');
+      await db.setChapter(chapters.last.id, read: true);
+      expect((await resume()).chapterId, chapters.first.id);
+      await db.setChapter(chapters.first.id, read: true);
+      final again = await resume();
+      expect((again.chapterId, again.restart, again.lastPageRead), (chapters.first.id, true, 0));
+      expect((await db.loadReadingWidgetSnapshot()).pageLabel, '重读');
+    });
+
+    test('仅限下载按章限制续读、桌面卡和邻章，历史保留原记录，无离线章时没有续读目标', () async {
+      await db.saveRemoteServer(remote);
+      final id = await db.syncRemoteManga(
+        remote.instanceId, const MangaRemoteMangaItem(id: 's', title: '星图'),
+        [for (var i = 1; i <= 5; i++) MangaRemoteChapterItem(id: 'b$i', name: '第$i话', number: i.toDouble())],
+        favorite: true,
+      );
+      final chapters = await db.chapters(id, filter: const MangaChapterFilter(sort: MangaChapterSort.number));
+      final first = chapters.first.id, second = chapters[1].id, last = chapters.last.id;
+      for (final (index, chapterId) in [second, last].indexed) {
+        await db.commitReadingProgress(MangaReaderProgressCommit(
+          chapterId: chapterId, readAt: 1000 + index, readDuration: 10,
+          anchor: const MangaChapterAnchor(pageIndex: 1, revision: 'r', sequence: 1),
+        ));
+      }
+      expect((await db.manga(id))!.resume!.chapterId, last);
+      await db.savePreferences(const MangaLibraryPreferences(downloadedOnly: true));
+      expect((await db.manga(id))!.resume, isNull);
+      expect((await db.history()).single.chapterId, last);
+      expect((await db.loadReadingWidgetSnapshot()).emptyHint, '暂无可读的离线章节');
+      await db.raw.execute('''
+        INSERT INTO offline_chapter(chapter_id,manga_id,page_count,bytes,as_cbz,pinned,published_at)
+        SELECT id,manga_id,2,100,1,0,'2026-01-01T00:00:00Z' FROM chapter WHERE chapter_number IN (1,2,4)''');
+      final available = (await db.manga(id))!;
+      expect((available.downloadedOnly, available.resume!.chapterId), (true, second));
+      expect((await db.loadReadingWidgetSnapshot()).chapterName, '第2话');
+      final session = await db.openChapter(second, revision: 'r', pages: const [
+        MangaReaderPageDescriptor(pageIndex: 0), MangaReaderPageDescriptor(pageIndex: 1),
+      ]);
+      expect((session.previous!.id, session.next!.id), (first, chapters[3].id));
+      await db.setChapter(second, read: true);
+      expect((await db.manga(id))!.resume!.chapterId, chapters[3].id);
+      await db.setChapter(chapters[3].id, read: true);
+      await db.setChapter(first, read: true);
+      expect((await db.manga(id))!.resume!.restart, isTrue);
+      await db.savePreferences(const MangaLibraryPreferences());
+      expect((await db.manga(id))!.resume!.chapterId, last);
+    });
+
+    test('未收藏书显式分配分类与入架同事务，默认入架分类不会覆盖选择', () async {
+      final id = await _seed(db, '星图', favorite: false);
+      final other = await db.createCategory('默认入架');
+      final chosen = await db.createCategory('短篇');
+      await db.saveModuleSettings(MangaModuleSettings(defaultCategoryId: other));
+      await expectLater(db.setFavorite({id}, true, categoryIds: {chosen, chosen + 1}), throwsStateError);
+      expect((await db.manga(id))!.favorite, isFalse);
+      expect((await db.manga(id))!.categoryIds, isEmpty);
+      await db.setFavorite({id}, true, categoryIds: {chosen});
+      expect((await db.library(categoryId: chosen)).single.id, id);
+      expect((await db.manga(id))!.categoryIds, {chosen});
     });
 
     test('在线读不收藏，入架和跨批刷新保留已读、书签、笔记和分类', () async {
@@ -856,6 +1092,45 @@ void main() {
       await db.markAllRead({id}, false);
       await db.setExcludedScanlators(id, {});
       await verify(3, 1);
+    });
+
+    test('章节多选每批按书重算一次，失败只回滚本批，重试仅处理剩余章节及锚点', () async {
+      final a = await _seed(db, '甲');
+      final b = await _seed(db, '乙');
+      await _seed(db, '丙');
+      final width = mangaChunks(List.generate(500, (i) => i)).first.length;
+      final batch = db.raw.batch();
+      for (var i = 0; i < width; i++) {
+        batch.insert('chapter', {'manga_id': a, 'name': '新章$i', 'remote_url': 'new/$i'});
+      }
+      await batch.commit(noResult: true);
+      final chapters = await db.raw.rawQuery('SELECT id FROM chapter WHERE manga_id IN (?,?) ORDER BY manga_id,id', [a, b]);
+      final ids = {for (final row in chapters) row['id'] as int};
+      await db.raw.execute('UPDATE chapter SET is_read=1,last_page_read=2 WHERE manga_id IN (?,?)', [a, b]);
+      await db.raw.execute('''INSERT INTO chapter_anchor(chapter_id,page_index,x,y,revision,sequence)
+        SELECT id,2,0,0,'r',1 FROM chapter WHERE manga_id IN (?,?)''', [a, b]);
+      await MangaDatabase.recomputeAll(db.raw, [a, b]);
+      await db.raw.execute('CREATE TEMP TABLE writes(id INTEGER)');
+      await db.raw.execute('''CREATE TEMP TRIGGER count_summary AFTER INSERT ON manga_library_summary
+        BEGIN INSERT INTO writes VALUES(NEW.manga_id); END''');
+      await db.raw.execute('''CREATE TEMP TRIGGER fail_summary BEFORE INSERT ON manga_library_summary
+        WHEN NEW.manga_id=$b BEGIN SELECT RAISE(ABORT,'summary guard'); END''');
+      final applied = <int>[];
+      Future<void> mark() => db.setChapters(ids.difference(applied.toSet()), read: false, bookmark: true, onApplied: applied.addAll);
+      await expectLater(mark(), throwsA(isA<DatabaseException>()));
+      expect(applied, ids.take(width));
+      expect((await db.raw.query('writes')).map((r) => r['id']), [a]);
+      expect((await summary(a)).bookmarkCount, width);
+      expect((await summary(b)).readCount, 3);
+      expect((await db.raw.query('chapter_anchor')).length, ids.length - width);
+      await db.raw.execute('DROP TRIGGER fail_summary');
+      await mark();
+      expect(applied, ids.toList());
+      expect((await db.raw.query('writes')).map((r) => r['id']), unorderedEquals([a, a, b]));
+      expect(await db.raw.query('chapter_anchor'), isEmpty);
+      expect((await summary(a)).readCount, 0);
+      expect((await summary(b)).bookmarkCount, 3);
+      expect((await db.chapters(b)).every((c) => c.data.lastPageRead == 0), isTrue);
     });
 
     test('单章和整书标记仅更新目标摘要，摘要写失败同步回滚章节', () async {
