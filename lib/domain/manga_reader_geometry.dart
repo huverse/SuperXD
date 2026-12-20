@@ -30,6 +30,19 @@ import 'package:superxd/domain/manga_reader_models.dart';
   y,
 );
 
+/// 选预算内最清晰的整页底图。巨图或最粗一档也超限的窄长图始终按可见区切片。
+MangaReaderTileSpec? planReaderBaseTile(MangaReaderPageProbe probe, {bool lowMemory = false}) {
+  if (probe.giant) return null;
+  final maxSide = lowMemory ? 1280 : 2048;
+  final maxBytes = lowMemory ? (6 << 20) : (16 << 20);
+  final source = (x: 0, y: 0, width: probe.width, height: probe.height);
+  for (final sample in const [1, 2, 4, 8]) {
+    final tile = MangaReaderTileSpec(source: source, sampleSize: sample);
+    if (tile.outputWidth <= maxSide && tile.outputHeight <= maxSide && tile.byteLength <= maxBytes) return tile;
+  }
+  return null;
+}
+
 /// 瓦片网格固定在原图原点，平移不改变缓存键。物理倍率包括设备像素比。
 /// 采样上限与原生 ABI 一致。用一格采样作为双线性插值保护边，输出最多 514 × 514。
 List<MangaReaderTileSpec> planReaderTiles({
@@ -239,8 +252,8 @@ final class MangaByteLruCache<K, V extends Object> {
     RangeError.checkNotNegative(maxBytes, 'maxBytes');
   }
 
-  static const standardBytes = 96 << 20;
-  static const lowMemoryBytes = 48 << 20;
+  static const standardBytes = 160 << 20;
+  static const lowMemoryBytes = 64 << 20;
 
   final int maxBytes;
   final void Function(V) onEvict;

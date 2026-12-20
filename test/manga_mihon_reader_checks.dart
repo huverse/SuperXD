@@ -1,12 +1,16 @@
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
@@ -24,40 +28,78 @@ void registerMihonReaderChecks() {
 void _checks() {
   late MangaService service;
   late List<MangaChapterRecord> chapters;
-  late Directory book;
   const order = MangaChapterFilter(sort: MangaChapterSort.number);
+  const capture = ValueKey('manga-reader-capture');
   final viewport = find.byType(MangaReaderViewport);
   final canvas = find.byKey(const ValueKey('reader-canvas'));
 
-  setUp(() async {
-    book = await Directory.systemTemp.createTemp('manga-reader-settings-');
+  Future<Directory> createBook(int count, bool highResolution) async {
+    final book = await Directory.systemTemp.createTemp('manga-reader-settings-');
     addTearDown(() => book.delete(recursive: true));
     final image = mangaStrip(168, 300);
+    final cover = highResolution ? mangaStrip(1024, 2064) : image;
     for (final name in ['第1话 甲组', '第1话 乙组', '第2话', '第3话', '第4话']) {
       final dir = await Directory(p.join(book.path, name)).create();
-      for (var i = 0; i < 3; i++) {
-        await File(p.join(dir.path, '$i.png')).writeAsBytes(image);
+      for (var i = 0; i < count; i++) {
+        await File(p.join(dir.path, '$i.png')).writeAsBytes(i == 0 ? cover : image);
       }
     }
-  });
+    return book;
+  }
 
-  Future<void> seed() async {
+  Future<void> seed(Directory book, MangaReadingMode mode) async {
     final workspace = service.workspace;
     await workspace.importDirectory(book, title: '星际航线');
     chapters = await workspace.chapters((await workspace.library()).single.id, filter: order);
     await workspace.setChapter(chapters[2].id, read: true);
     await workspace.setChapter(chapters[4].id, bookmark: true);
     await workspace.saveReaderPreferences(
-      const MangaReaderPreferences(mode: MangaReadingMode.ltr, keepScreenOn: false, showInfoBar: true),
+      MangaReaderPreferences(mode: mode, keepScreenOn: false, showInfoBar: true),
     );
   }
 
   MangaReaderPainter painter(WidgetTester tester) => tester.widget<CustomPaint>(canvas).painter! as MangaReaderPainter;
 
+  Future<List<int>> pixel(WidgetTester tester, Offset point) async {
+    final boundary = tester.renderObject<RenderRepaintBoundary>(find.byKey(capture));
+    return (await tester.runAsync(() async {
+      final image = await boundary.toImage();
+      try {
+        final bytes = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+        final i = (point.dy.floor() * image.width + point.dx.floor()) * 4;
+        return [for (var channel = 0; channel < 3; channel++) bytes.getUint8(i + channel)];
+      } finally {
+        image.dispose();
+      }
+    }))!;
+  }
+
+  Future<void> pinch(WidgetTester tester, double from, double to) async {
+    final center = tester.getCenter(canvas);
+    final left = await tester.startGesture(center - Offset(from, 0), pointer: 1);
+    final right = await tester.startGesture(center + Offset(from, 0), pointer: 2);
+    await left.moveTo(center - Offset(to, 0));
+    await right.moveTo(center + Offset(to, 0));
+    await left.up();
+    await right.up();
+    await tester.pump();
+  }
+
+  Future<void> doubleTap(WidgetTester tester) async {
+    final center = tester.getCenter(canvas);
+    await tester.tapAt(center);
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tapAt(center);
+    await tester.pump();
+  }
+
   void check(
     String name,
     Future<void> Function(WidgetTester tester, MangaReaderController reader) verify, {
     MangaChapterFilter filter = order,
+    MangaReadingMode mode = MangaReadingMode.ltr,
+    int count = 3,
+    bool highResolution = false,
   }) {
     testWidgets(name, (tester) async {
       tester.view.devicePixelRatio = 1;
@@ -67,16 +109,20 @@ void _checks() {
       service = runtime.manga;
       var closed = false;
       try {
-        await tester.resolve(seed());
+        final book = await tester.runAsync(() => createBook(count, highResolution));
+        await tester.resolve(seed(book!, mode));
         expect(chapters.map((c) => c.chapterNumber), [1, 1, 2, 3, 4]);
         await tester.pumpWidget(MaterialApp(
           theme: campusTheme(),
-          home: MangaReaderPage(
-            runtime: runtime,
-            service: service,
-            chapterId: chapters.first.id,
-            filter: filter,
-            onClosed: () async => closed = true,
+          home: RepaintBoundary(
+            key: capture,
+            child: MangaReaderPage(
+              runtime: runtime,
+              service: service,
+              chapterId: chapters.first.id,
+              filter: filter,
+              onClosed: () async => closed = true,
+            ),
           ),
         ));
         await tester.see(viewport);
@@ -92,6 +138,152 @@ void _checks() {
       }
     });
   }
+
+  check('捏合跨过两倍采样时，原图瓦片尚未到达的第一帧仍绘制底图', (tester, reader) async {
+    await tester.until(() => reader.baseImage(0) != null, '等待整页底图');
+    expect(reader.baseSpec(0)!.sampleSize, 2);
+    expect(painter(tester).pages.single.tiles.first.sampleSize, 2);
+    await pinch(tester, 50, 140);
+    final fine = painter(tester).pages.single.tiles;
+    expect(fine, isNotEmpty);
+    expect(fine.every((tile) => tile.sampleSize == 1 && reader.image(0, tile) == null), isTrue);
+    expect(find.byType(CampusLoading), findsNothing);
+    expect(find.byType(CampusLoader), findsNothing);
+    // 夹具的红色通道为 200，半透明叠在黑底上应接近 100。
+    expect((await pixel(tester, tester.getCenter(canvas))).first, closeTo(100, 2));
+    await tester.until(() => fine.every((tile) => reader.image(0, tile) != null), '等待清晰瓦片覆盖底图');
+    await tester.pump();
+    expect(find.byType(CampusLoader), findsNothing);
+    expect((await pixel(tester, tester.getCenter(canvas))).first, closeTo(100, 2), reason: '避免半透明原图叠加底图加深颜色');
+  }, highResolution: true);
+
+  check('条漫滚动和捏合、分页热区和键盘翻页都即时收起工具栏', (tester, reader) async {
+    final center = tester.getCenter(canvas);
+    Future<void> reopen() async {
+      expect(reader.overlayVisible, isFalse);
+      expect(find.byTooltip('阅读设置').hitTestable(), findsNothing);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.byTooltip('阅读设置'), findsNothing);
+      await tester.tapAt(center);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump(const Duration(milliseconds: 180));
+      expect(reader.overlayVisible, isTrue);
+      expect(find.byTooltip('阅读设置').hitTestable(), findsOneWidget);
+    }
+
+    expect(reader.overlayVisible, isTrue);
+    await tester.dragFrom(center, const Offset(0, -130));
+    await tester.pump();
+    expect(painter(tester).pages.first.bounds.top, lessThan(0));
+    await reopen();
+    await pinch(tester, 60, 120);
+    await reopen();
+    await reader.updatePreferences(reader.preferences.copyWith(mode: MangaReadingMode.ltr, volumeKeys: true));
+    reader.jumpToPage(0);
+    await tester.pump();
+    await tester.tapAt(center + const Offset(150, 0));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(reader.pageIndex, 1);
+    for (final (key, page) in [
+      (LogicalKeyboardKey.arrowRight, 2),
+      (LogicalKeyboardKey.audioVolumeUp, 1),
+      (LogicalKeyboardKey.space, 2),
+    ]) {
+      await reopen();
+      await tester.sendKeyEvent(key);
+      await tester.pump();
+      expect(reader.pageIndex, page);
+      expect(reader.overlayVisible, isFalse);
+    }
+  }, mode: MangaReadingMode.webtoon);
+
+  check('条漫首尾紧贴黑色画布，拉回首页不跳动，点击尾部进入下一章', (tester, reader) async {
+    final header = find.byKey(const ValueKey('manga-reader-inline-header'));
+    final footer = find.byKey(const ValueKey('manga-reader-inline-footer'));
+    await tester.resolve(reader.updatePreferences(reader.preferences.copyWith(skipDuplicateChapters: true)));
+    await tester.until(() => reader.baseImage(0) != null && reader.baseImage(2) != null, '等待首页与末页底图');
+    expect(painter(tester).pages.first.bounds.top, 0);
+    final pull = await tester.startGesture(tester.getCenter(canvas));
+    for (final dy in [100.0, 200.0]) {
+      await pull.moveBy(const Offset(0, 100));
+      await tester.pump();
+      expect(tester.getBottomLeft(header).dy, closeTo(dy, .01));
+      expect(painter(tester).pages.first.bounds.top, closeTo(dy, .01));
+    }
+    await pull.up();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('前面没有章节了'), findsOneWidget);
+    expect(find.text('返回本章'), findsNothing);
+    expect(await pixel(tester, const Offset(4, 90)), [0, 0, 0]);
+    expect((await pixel(tester, const Offset(4, 300))).first, closeTo(100, 2));
+    final back = await tester.startGesture(tester.getCenter(canvas));
+    await back.moveBy(const Offset(0, -200));
+    await back.up();
+    await tester.pump();
+    expect(painter(tester).pages.first.bounds.top, closeTo(0, .01));
+    expect(header, findsNothing);
+    reader.jumpToPage(2);
+    await tester.pump();
+    await tester.dragFrom(tester.getCenter(canvas), const Offset(0, -200));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(tester.getTopLeft(footer).dy, closeTo(painter(tester).pages.last.bounds.bottom, .01));
+    expect(find.text('下一章：${chapters[2].name}'), findsOneWidget);
+    expect(find.text('返回本章'), findsNothing);
+    await tester.tapWhenReady(find.text('进入下一章'));
+    await tester.until(() => reader.session?.chapter.id == chapters[2].id && !reader.loading, '等待第 2 话打开');
+    expect(reader.pageIndex, 0);
+  }, mode: MangaReadingMode.webtoon);
+
+  check('条漫默认可缩至 45%，双击放大与复位都有中间帧', (tester, reader) async {
+    expect(const MangaReaderPreferences().webtoonAllowZoomOut, isTrue);
+    expect(reader.preferences.webtoonAllowZoomOut, isTrue);
+    double width() => painter(tester).pages.first.bounds.width;
+    final original = width();
+    await pinch(tester, 140, 35);
+    expect(width(), lessThan(original * .45));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(width(), closeTo(original * .45, .01));
+    for (final target in [original, original * 2, original]) {
+      final before = width();
+      await doubleTap(tester);
+      await tester.pump(const Duration(milliseconds: 110));
+      expect(width(), before < target ? inExclusiveRange(before, target) : inExclusiveRange(target, before));
+      await tester.pump(const Duration(milliseconds: 110));
+      expect(width(), closeTo(target, .01));
+    }
+  }, mode: MangaReadingMode.webtoon);
+
+  check('滑杆预取窗口外的整页，取消不跳页，松手复用底图', (tester, reader) async {
+    final progress = find.byKey(const ValueKey('manga-reader-progress'));
+    final preview = find.byKey(const ValueKey('manga-reader-scrub-preview'));
+    final end = tester.getRect(progress).centerRight - const Offset(6, 0);
+    await tester.until(() => reader.baseImage(0) != null, '等待首页底图');
+    expect(reader.baseImage(8), isNull);
+    final drag = await tester.startGesture(tester.getCenter(progress));
+    await drag.moveTo(end);
+    await tester.pump();
+    final label = find.descendant(of: preview, matching: find.text('第 9 / 9 页'));
+    expect(label, findsOneWidget);
+    expect(tester.widget<Text>(label).style!.fontFeatures, contains(const FontFeature.tabularFigures()));
+    await tester.until(() => reader.baseImage(8) != null, '松手前预取第九页');
+    final warmed = reader.baseImage(8);
+    expect(reader.pageIndex, 0);
+    expect(painter(tester).pages.single.index, 0);
+    await drag.cancel();
+    await tester.pump();
+    expect(preview, findsNothing);
+    expect(reader.pageIndex, 0);
+    final release = await tester.startGesture(end);
+    await tester.pump();
+    expect(reader.pageIndex, 0);
+    await release.up();
+    await tester.pump();
+    expect(reader.pageIndex, 8);
+    expect(painter(tester).pages.single.index, 8);
+    expect(reader.baseImage(8), same(warmed));
+    expect(find.byType(CampusLoader), findsNothing);
+  }, count: 9);
 
   check('章节目录显示全部章节，倒序后可以直接跳到已读章', (tester, reader) async {
     Finder row(int index) => find.byKey(ValueKey('manga-reader-chapter-${chapters[index].id}'));
@@ -121,7 +313,9 @@ void _checks() {
     await tester.tapAt(tester.getCenter(viewport));
     await tester.pump(const Duration(milliseconds: 400));
     expect(info, findsOneWidget);
-    expect(find.textContaining(RegExp(r'第 1 / 3 页.*\d{2}:\d{2}')), findsOneWidget);
+    final counter = find.textContaining(RegExp(r'^第 1 / 3 页 · \d{2}:\d{2}$'));
+    expect(counter, findsOneWidget);
+    expect(tester.widget<Text>(counter).style!.fontFeatures, contains(const FontFeature.tabularFigures()));
     expect(info.hitTestable(), findsNothing);
     reader.jumpToPage(1);
     await tester.pump();
@@ -161,10 +355,11 @@ void _checks() {
     expect(tester.getTopLeft(canvas).dy, 36);
     final center = tester.getCenter(canvas);
     final width = painter(tester).pages.single.bounds.width;
-    await tester.tapAt(center);
-    await tester.pump(const Duration(milliseconds: 80));
-    await tester.tapAt(center);
-    await tester.pump();
+    await doubleTap(tester);
+    expect(reader.overlayVisible, isFalse);
+    await tester.pump(const Duration(milliseconds: 110));
+    expect(painter(tester).pages.single.bounds.width, inExclusiveRange(width, width * 1.5));
+    await tester.pump(const Duration(milliseconds: 110));
     expect(painter(tester).pages.single.bounds.width, closeTo(width * 1.5, .01));
     await tester.longPressAt(center);
     await tester.pump(const Duration(milliseconds: 500));

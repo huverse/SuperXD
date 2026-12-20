@@ -15,7 +15,8 @@ import 'package:superxd_manga_native/superxd_manga_native.dart';
 
 const _cancelled = MangaNativeException(MangaNativeStatus.cancelled);
 const _limit = MangaNativeException(MangaNativeStatus.limitExceeded);
-const _maxFrameBytes = 32 << 20;
+const _maxFrameBytes = 48 << 20;
+const _maxIdleFrames = 2;
 
 /// 工作区拥有所有开页任务和句柄，先停工作 isolate 再回收归档副本。
 final class MangaReaderCodec {
@@ -23,7 +24,18 @@ final class MangaReaderCodec {
 
   final Directory _cache;
   final _active = <_ReaderPage>{};
+  final _idleFrames = <_ReaderPage>{};
   Future<void>? _closing;
+
+  // 只淘汰无人等待的共享帧，不关闭供回滚复用的归档租约。
+  void _retainFrame(_ReaderPage page) {
+    _idleFrames.add(page);
+    if (_idleFrames.length > _maxIdleFrames) {
+      final oldest = _idleFrames.first;
+      _idleFrames.remove(oldest);
+      oldest._frame = null;
+    }
+  }
 
   Future<MangaReaderPageHandle> open(MangaLocalPage page, MangaRequest request, {Future<void> Function()? onClose}) =>
       _open(page, request, onClose);
@@ -145,7 +157,9 @@ final class _ReaderPage implements MangaReaderPageHandle {
       final entry = _page.entryId;
       if (entry != null) {
         // 提取结束后归档副本由句柄持有，取消单块不会提前删文件。
-        final lease = await _archive.open(job, 'chapter', entry, maxBytes: _archive.limits.maxEntryBytes);
+        final lease = await _archive.open(
+          job, 'chapter', entry, maxBytes: _archive.limits.maxEntryBytes, computeDigest: false,
+        );
         _lease = lease;
         return _archive.imageInfo(job, lease);
       }
@@ -211,9 +225,9 @@ final class _ReaderPage implements MangaReaderPageHandle {
       _run(request, (job) async {
         final tile = _tileRequest(spec, probe);
         if (job.remaining == Duration.zero) throw TimeoutException('漫画瓦片解码超时');
-        if (!probe.giant && probe.mode == MangaDecodeMode.boundedFull) {
+        // 整页底图直接交付，不切片，也不挤掉缩放时复用的高清帧。
+        if (probe.mode == MangaDecodeMode.boundedFull && !_isBaseTile(spec, probe)) {
           final sample = spec.sampleSize;
-          if (_frame?.sample != sample) _frame = null;
           final width = 1 + (probe.width - 1) ~/ sample;
           final height = 1 + (probe.height - 1) ~/ sample;
           final bytes = width * height * 4;
@@ -222,6 +236,7 @@ final class _ReaderPage implements MangaReaderPageHandle {
           final aligned = tile.x % sample == 0 && tile.y % sample == 0;
           final scaledJpeg = _format == MangaNativeFormat.jpeg && _page.descramble == null;
           if (bytes <= _maxFrameBytes && (aligned || scaledJpeg)) {
+            if (_frame?.sample != sample) _frame = null;
             final frame = _frame ??= _startFrame(job, tile, bytes);
             return _slice(await _readFrame(job, frame), spec);
           }
@@ -268,6 +283,7 @@ final class _ReaderPage implements MangaReaderPageHandle {
   }
 
   Future<MangaDecodedTile> _readFrame(MangaRequest job, _Frame frame) async {
+    _owner._idleFrames.remove(this);
     frame.readers++;
     try {
       final result = await Future.any([
@@ -284,6 +300,7 @@ final class _ReaderPage implements MangaReaderPageHandle {
       rethrow;
     } finally {
       frame.readers--;
+      if (frame.readers == 0 && identical(_frame, frame)) _owner._retainFrame(this);
     }
   }
 
@@ -291,6 +308,7 @@ final class _ReaderPage implements MangaReaderPageHandle {
   Future<void> close() => _closing ??= _shutdown();
 
   Future<void> _shutdown() async {
+    _owner._idleFrames.remove(this);
     _frame = null;
     for (final task in _tasks) {
       task.stop();
@@ -326,6 +344,9 @@ MangaReaderTilePixels _slice(MangaDecodedTile frame, MangaReaderTileSpec spec) {
   return MangaReaderTilePixels(pixels: pixels, width: width, height: height, stride: stride);
 }
 
+bool _isBaseTile(MangaReaderTileSpec spec, MangaReaderPageProbe probe) =>
+    !probe.giant && spec.source == (x: 0, y: 0, width: probe.width, height: probe.height);
+
 MangaTileRequest _tileRequest(MangaReaderTileSpec spec, MangaReaderPageProbe probe) {
   final rect = spec.source;
   if (!const {1, 2, 4, 8}.contains(spec.sampleSize) ||
@@ -337,11 +358,13 @@ MangaTileRequest _tileRequest(MangaReaderTileSpec spec, MangaReaderPageProbe pro
       rect.height > probe.height - rect.y) {
     throw const MangaNativeException(MangaNativeStatus.invalidArgument);
   }
-  // 常规网格含一圈保护边，窄条带单边至多 1024。超大图只走逐行或区域解码。
-  if (spec.outputWidth > 1024 ||
+  if (probe.giant && probe.mode == MangaDecodeMode.boundedFull) throw _limit;
+  if (_isBaseTile(spec, probe)) {
+    if (spec.outputWidth > 2048 || spec.outputHeight > 2048 || spec.byteLength > (16 << 20)) throw _limit;
+  } else if (spec.outputWidth > 1024 ||
       spec.outputHeight > 1024 ||
-      (spec.outputWidth > 514 && spec.outputHeight > 514) ||
-      (probe.giant && probe.mode == MangaDecodeMode.boundedFull)) {
+      (spec.outputWidth > 514 && spec.outputHeight > 514)) {
+    // 常规网格含一圈保护边，窄条带单边至多 1024。
     throw _limit;
   }
   return MangaTileRequest(

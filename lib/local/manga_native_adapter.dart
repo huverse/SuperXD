@@ -33,8 +33,8 @@ MangaRequest mangaLocalRequest(
 const _cancelled = MangaNativeException(MangaNativeStatus.cancelled);
 const _notFound = MangaNativeException(MangaNativeStatus.notFound);
 
-// 普通解码与归档共用两个槽，巨图解码单独串行，避免占满常规页的预取队列。
-final _slots = Pool(2);
+// 普通解码与归档共用队列，巨图解码单独串行，避免占满常规页的预取队列。
+final _slots = Pool(4);
 final _giantSlots = Pool(1);
 
 final class _Job {
@@ -138,7 +138,13 @@ final class MangaNativeArchiveAdapter implements MangaArchivePort {
   }
 
   @override
-  Future<PageLease> open(MangaRequest request, String archiveHandle, String entryId, {required int maxBytes}) async {
+  Future<PageLease> open(
+    MangaRequest request,
+    String archiveHandle,
+    String entryId, {
+    required int maxBytes,
+    bool computeDigest = true,
+  }) async {
     if (maxBytes <= 0) {
       throw const MangaNativeException(MangaNativeStatus.limitExceeded);
     }
@@ -154,7 +160,7 @@ final class MangaNativeArchiveAdapter implements MangaArchivePort {
     final directory = await _temporaryDirectory.createTemp('manga-');
     final file = File(p.join(directory.path, 'page'));
     try {
-      final info = await _extract(request, path, entryId, file.path, pageLimits);
+      final info = await _extract(request, path, entryId, file.path, pageLimits, computeDigest);
       _checkArchive(request, archiveHandle, path);
       final handle = const Uuid().v4();
       final lease = PageLease(
@@ -258,6 +264,7 @@ Future<_PageInfo> _extract(
   String entryId,
   String destination,
   MangaArchiveLimits limits,
+  bool computeDigest,
 ) => _Job().run(request, (bridge) async {
   final revision = _revision(path);
   if (!entryId.startsWith('$revision-') || entryId.length > revision.length + 11) {
@@ -269,6 +276,8 @@ Future<_PageInfo> _extract(
   }
   final length = bridge.extractEntryToFile(path, index, destination, limits: limits);
   if (_revision(path) != revision) throw _notFound;
+  final image = length == 0 ? null : _pageImage(bridge, destination);
+  if (!computeDigest) return (length: length, digest: '', image: image);
   final digest = await sha256
       .bind(
         File(destination).openRead().map((chunk) {
@@ -277,7 +286,6 @@ Future<_PageInfo> _extract(
         }),
       )
       .first;
-  final image = length == 0 ? null : _pageImage(bridge, destination);
   return (length: length, digest: digest.toString(), image: image);
 });
 

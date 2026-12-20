@@ -45,6 +45,7 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
   MangaReaderController get _reader => widget.controller;
   double? _preview;
   int? _pointer;
+  int? _lastPrefetched;
 
   // 瓦片解码也会通知，工具栏只在可见状态变化时重建。
   Record get _controls => (
@@ -77,7 +78,7 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != _reader) {
       oldWidget.controller.removeListener(_changed);
-      _preview = _pointer = null;
+      _resetPreview();
       _listen();
     }
   }
@@ -89,7 +90,7 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
       _last = next;
       if (_session != _reader.session) {
         _session = _reader.session;
-        _preview = _pointer = null;
+        _resetPreview();
       }
     });
   }
@@ -102,9 +103,14 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
 
   int _pageAt(double fraction) => (fraction * (_reader.pageCount - 1)).round();
 
+  void _resetPreview({bool clearPrefetch = false}) {
+    _preview = _pointer = _lastPrefetched = null;
+    if (clearPrefetch) _reader.prefetchPage(null);
+  }
+
   void _commit(double value) {
     if (_preview == null) return;
-    setState(() => _preview = null);
+    setState(() => _resetPreview(clearPrefetch: true));
     final target = _pageAt(value);
     if (target != _reader.pageIndex) _reader.jumpToPage(target);
   }
@@ -126,8 +132,7 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
       },
       onPointerCancel: (event) {
         if (event.pointer != _pointer) return;
-        _pointer = null;
-        setState(() => _preview = null);
+        setState(() => _resetPreview(clearPrefetch: true));
       },
       onPointerUp: (event) {
         if (event.pointer != _pointer) return;
@@ -144,6 +149,11 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
               ? null
               : (value) {
                   setState(() => _preview = value);
+                  final target = _pageAt(value);
+                  if (_lastPrefetched != target) {
+                    _lastPrefetched = target;
+                    _reader.prefetchPage(target);
+                  }
                   if (_pointer == null) _finishPreview();
                 },
           onChangeEnd: available ? _commit : null,
@@ -457,7 +467,11 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
                           floating: true,
                           child: Padding(
                             padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
-                            child: Text('第 $counter 页', style: Theme.of(context).textTheme.titleMedium, maxLines: 1),
+                            child: Text(
+                              '第 $counter 页',
+                              style: Theme.of(context).textTheme.titleMedium?.copyWith(fontFeatures: _digits),
+                              maxLines: 1,
+                            ),
                           ),
                         ),
                       ),

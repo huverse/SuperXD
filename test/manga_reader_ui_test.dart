@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -31,8 +32,10 @@ import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_layout.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_overlay.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_painter.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_viewport.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
@@ -222,6 +225,11 @@ const _capture = ValueKey('reader-sample');
 
 MangaReaderController _reader(WidgetTester tester) => tester.widget<MangaReaderViewport>(_viewport).controller;
 
+Rect _firstPage(WidgetTester tester) {
+  final canvas = tester.widget<CustomPaint>(find.byKey(const ValueKey('reader-canvas')));
+  return (canvas.painter! as MangaReaderPainter).pages.first.bounds;
+}
+
 // 纹理上传需要引擎回调。只推进假时钟会让加载动画一直占用帧。
 Future<void> _settle(WidgetTester tester) async {
   for (var i = 0; i < 200; i++) {
@@ -390,7 +398,7 @@ void main() {
     expect(opacity.value, inExclusiveRange(0, 1));
     expect(tester.getCenter(top).dy, lessThan(topY));
     expect(tester.getCenter(bottom).dy, greaterThan(bottomY));
-    // AnimationController 在超过 200ms 后的第一帧派发 dismissed。
+    // 动画结束后的第一帧派发 dismissed。
     await tester.pump(const Duration(milliseconds: 101));
     expect(opacity.status, AnimationStatus.dismissed);
     expect(hud, findsNothing);
@@ -420,6 +428,37 @@ void main() {
     reader.toggleOverlay();
     await tester.pump();
     expect(find.byTooltip('返回').hitTestable(), findsOneWidget);
+    await _tile(tester, workspace, 0);
+    final width = _firstPage(tester).width;
+    final center = tester.getCenter(_viewport);
+    await tester.tapAt(center);
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tapAt(center);
+    await tester.pump();
+    expect(reader.overlayVisible, isFalse);
+    expect(_firstPage(tester).width, closeTo(width * reader.preferences.doubleTapScale, .01));
+    await tester.pump(kDoubleTapMinTime);
+    await close(tester);
+  });
+
+  testWidgets('滚轮与轻拖立即收起阅读栏，轻拖松手不误开菜单', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.webtoon);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    final center = tester.getCenter(_viewport);
+    final drag = await tester.startGesture(center);
+    await drag.moveBy(const Offset(0, -12));
+    expect(reader.overlayVisible, isFalse);
+    await drag.up();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(reader.overlayVisible, isFalse);
+    await _tapCanvas(tester, center);
+    expect(reader.overlayVisible, isTrue);
+    await tester.sendEventToBinding(PointerScrollEvent(position: center, scrollDelta: const Offset(0, 120)));
+    await tester.pump();
+    expect(reader.overlayVisible, isFalse);
+    expect(_firstPage(tester).top, -120);
     await close(tester);
   });
 
@@ -614,6 +653,108 @@ void main() {
     });
   }
 
+  testWidgets('分页双指缩小可越过原始大小，松手平滑回弹，不触发翻页', (tester) async {
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    final center = tester.getCenter(_viewport);
+    final width = _firstPage(tester).width;
+    final left = await tester.startGesture(center - const Offset(140, 0), pointer: 1);
+    final right = await tester.startGesture(center + const Offset(140, 0), pointer: 2);
+    await left.moveBy(const Offset(108, 0));
+    await right.moveBy(const Offset(-108, 0));
+    await tester.pump();
+    final shrunk = _firstPage(tester).width;
+    expect(shrunk, inInclusiveRange(width * .72, width * .9));
+    expect(reader.overlayVisible, isFalse);
+    await left.up();
+    await right.up();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(_firstPage(tester).width, inExclusiveRange(shrunk, width));
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(_firstPage(tester).width, closeTo(width, .01));
+    expect(reader.pageIndex, 0);
+    await close(tester);
+  });
+
+  testWidgets('分页首章沿用白色画布，反向滑动退回本章', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(background: MangaReaderBackground.white);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    reader.step(false);
+    await _settle(tester);
+    expect(find.text('前面没有章节了'), findsOneWidget);
+    expect(find.text('返回本章'), findsOneWidget);
+    expect(await _pixel(tester, y: .2), (255, 255, 255));
+    await tester.dragFrom(tester.getCenter(_viewport), const Offset(-200, 0));
+    await _settle(tester);
+    expect(find.text('返回本章'), findsNothing);
+    expect(reader.pageIndex, 0);
+    expect(await _pixel(tester), (255, 0, 0));
+    await close(tester);
+  });
+
+  testWidgets('连续竖向首尾提示跟随页面，缺章提示不遮图，越过阈值松手才换章', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.continuousVertical, showInfoBar: true);
+    workspace.probe = const MangaReaderPageProbe(width: 360, height: 1060);
+    workspace.missingAfter = 2;
+    tester.view.viewPadding = const FakeViewPadding(bottom: 24);
+    await open(tester, narrow: true);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    final header = find.byKey(const ValueKey('manga-reader-inline-header'));
+    final footer = find.byKey(const ValueKey('manga-reader-inline-footer'));
+    expect(_firstPage(tester).top, 0);
+    expect(header, findsNothing);
+    final drag = await tester.startGesture(const Offset(180, 240));
+    await drag.moveBy(const Offset(0, 120));
+    await tester.pump();
+    expect(reader.overlayVisible, isFalse);
+    expect(tester.getBottomLeft(header).dy, closeTo(_firstPage(tester).top, .01));
+    await drag.moveBy(const Offset(0, 200));
+    await drag.up();
+    await _settle(tester);
+    expect(_firstPage(tester).top, MangaReaderLayout.inlineEdgeHeight);
+    expect(find.text('前面没有章节了'), findsOneWidget);
+    expect(await _pixel(tester), (255, 0, 0));
+    reader.jumpToPage(_pages - 1);
+    await _tile(tester, workspace, _pages - 1);
+    final scroll = await tester.startGesture(const Offset(180, 670));
+    await scroll.moveBy(const Offset(0, -606));
+    await tester.pump();
+    expect(tester.getTopLeft(footer).dy, closeTo(_firstPage(tester).bottom, .01));
+    expect(find.text('中间缺少 2 章'), findsOneWidget);
+    expect(find.text('继续上拉进入下一章'), findsOneWidget);
+    expect(find.text('返回本章'), findsNothing);
+    await scroll.up();
+    await _settle(tester);
+    expect(tester.getBottomLeft(footer).dy, closeTo(730, .01));
+    expect(
+      tester.getBottomLeft(find.text('继续上拉进入下一章')).dy,
+      lessThan(tester.getTopLeft(find.textContaining('第 7 / 7 页 ·')).dy),
+    );
+    final pull = await tester.startGesture(const Offset(180, 480));
+    await pull.moveBy(const Offset(0, -400));
+    await tester.pump();
+    expect(find.text('松手进入下一章'), findsOneWidget);
+    expect(reader.session!.chapter.id, 1);
+    await pull.cancel();
+    await _settle(tester);
+    expect(reader.session!.chapter.id, 1);
+    expect(tester.getBottomLeft(footer).dy, closeTo(730, .01));
+    final commit = await tester.startGesture(const Offset(180, 480));
+    await commit.moveBy(const Offset(0, -400));
+    // 最后一次移动与抬手之间可能没有新的一帧。
+    await commit.up();
+    await _tile(tester, workspace, 0);
+    expect(reader.session!.chapter.id, 2);
+    expect(find.text('返回本章'), findsNothing);
+    await tester.pump(kDoubleTapMinTime);
+    await close(tester);
+  });
+
   for (final position in MangaProgressPosition.values) {
     testWidgets('${position.name} 进度条按住只预览，松手才跳页', (tester) async {
       workspace.prefs = workspace.prefs.copyWith(progressPosition: position);
@@ -741,6 +882,23 @@ void main() {
     await _tile(tester, workspace, 0);
     expect(reader.session!.chapter.id, 2);
     expect(reader.pageIndex, 0);
+    await close(tester);
+  });
+
+  testWidgets('条漫自动滚动停在正文末端，不进入章节提示', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.webtoon, autoScrollSeconds: 1);
+    workspace.probe = const MangaReaderPageProbe(width: 412, height: 834);
+    await open(tester);
+    final reader = _reader(tester);
+    reader.jumpToPage(_pages - 1);
+    await _tile(tester, workspace, _pages - 1);
+    reader.toggleAutoScroll();
+    for (var i = 0; i < 3; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(_firstPage(tester).bottom, closeTo(820, .01));
+    expect(find.byKey(const ValueKey('manga-reader-inline-footer')), findsNothing);
+    expect(reader.autoScrolling, isFalse);
     await close(tester);
   });
 
@@ -1047,6 +1205,8 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.audioVolumeDown);
     await _settle(tester);
     expect(reader.pageIndex, 1);
+    expect(reader.overlayVisible, isFalse);
+    await _tapCanvas(tester, tester.getCenter(_viewport));
     await _tap(tester, find.byTooltip('阅读设置'));
     await tester.sendKeyEvent(LogicalKeyboardKey.audioVolumeDown);
     await _settle(tester);

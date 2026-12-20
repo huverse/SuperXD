@@ -317,6 +317,12 @@ class MangaReaderController extends ChangeNotifier {
     _changed();
   }
 
+  void hideOverlay() {
+    if (!overlayVisible) return;
+    overlayVisible = false;
+    _changed();
+  }
+
   void toggleAutoScroll() {
     if (autoScrolling) return pauseAutoScroll();
     if (_closed || loading || failed || !_foreground) return;
@@ -346,6 +352,26 @@ class MangaReaderController extends ChangeNotifier {
   bool pageFailed(int index) => _textures?.pageFailed(index) ?? false;
   void retryPage(int index) => _textures?.retryPage(index);
   ui.Image? image(int index, MangaReaderTileSpec spec) => _textures?.image(index, spec);
+  ui.Image? baseImage(int index) => _textures?.baseImage(index);
+  MangaReaderTileSpec? baseSpec(int index) => _textures?.baseSpec(index);
+  List<({MangaReaderTileSpec spec, ui.Image image})> fallbackTiles(int index, MangaReaderTileSpec spec) =>
+      _textures?.fallbackTiles(index, spec) ?? const [];
+  List<({MangaReaderTileSpec spec, ui.Image image})> paintFallback(int index, MangaReaderTileSpec spec) =>
+      _textures?.fallbackTiles(index, spec, painting: true) ?? const [];
+
+  void prefetchPage(int? index) {
+    if (_closed || !_foreground || loading || failed) return;
+    if (index == null) {
+      _textures?.clearPreview();
+      return;
+    }
+    _textures?.prefetchPage(
+      index,
+      count: pageCount,
+      cropBorders: preferences.cropBorders,
+      webtoon: mode == MangaReadingMode.webtoon,
+    );
+  }
 
   void requestTiles(Map<int, List<MangaReaderTileSpec>> pages, {double velocity = 0}) {
     if (_closed || !_foreground || loading || failed) return;

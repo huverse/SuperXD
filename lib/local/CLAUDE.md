@@ -4,10 +4,10 @@
 
 # 文件职责
 
-- manga_native_adapter.dart 的 MangaNativeArchiveAdapter 从注入的句柄解析器读取本机归档，提取到临时目录，PageLease 只读且随取消或释放清理。MangaNativeImageService 按租约探测和解码瓦片。
+- manga_native_adapter.dart 的 MangaNativeArchiveAdapter 从注入的句柄解析器读取本机归档，提取后探图，默认计算摘要，阅读器可用 computeDigest 跳过回读。PageLease 只读且随取消或释放清理。MangaNativeImageService 按租约探测和解码瓦片。
 - 两者在工作 isolate 调用 superxd_manga_native，排队和执行共用 MangaRequest 时限，取消传到原生标记。常规任务与巨图解码分别由 _slots 和 _giantSlots 限并发。原生内存边界见包内 README.md。
 - manga_reader_codec.dart 持有阅读页句柄。目录图片直读，归档页用只读租约，在线页通过注入的解析器取得。瓦片预算见 _tileRequest，巨图拒绝整帧解码。关闭时取消任务并回收租约。
-- 非巨图整帧格式每页仅保留当前采样倍率的共享帧，上限见 _maxFrameBytes，换档或关页清理。普通 JPEG 按全图缩放后裁切，其他格式和重排遇到起点不对齐时逐块解码。
+- 非巨图底图直接解码，保留高分辨率共享帧。整帧格式每页共享同一采样倍率的细节解码，单帧上限见 _maxFrameBytes，工作区闲置帧上限见 _maxIdleFrames。普通 JPEG 按全图缩放后裁切，其他格式和重排遇到起点不对齐时逐块解码。
 - manga_tachibk_codec.dart 实现 Gzip 与裸 Protobuf 逐本读写。BackupLimits 限制输入、解压量、单条、元数据、字段数与深度。readMetadata 只作投影，完整预检用 inspect 或 decode。
 - 漫画备份解码回调只可写隔离区，整包校验通过前不得应用。偏好、仓库与签名键均待审，预检不会授权联网、调度或安装。
 - manga_workspace.dart 用 openLocalMangaWorkspace 组合本地源、阅读页、数据库与备份服务，通过注入的端口接入远端和离线章节。工作区位于应用支持目录的 toolbox/manga，鸿蒙物理库位于系统数据库目录的同名子目录。两处都随工具清除，不进系统备份或换机迁移。

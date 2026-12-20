@@ -93,7 +93,7 @@ void main() {
     _read(),
   );
 
-  test('高清渐进 JPEG 归档页四档全瓦片可读，缩小共享解码，原尺寸逐块解码', () async {
+  test('高清渐进 JPEG 归档页四档全瓦片可读，整页直解，局部块共享至原尺寸', () async {
     final archive = File('${temp.path}/volume.cbz');
     _native.writeCbz(archive.path, [(name: '01.jpg', data: await image.readAsBytes())]);
     final listing = await MangaNativeArchiveAdapter(
@@ -119,8 +119,11 @@ void main() {
       final previous = codec.debugFrame(page);
       final first = page.decodeTile(tiles.first, _read());
       final frame = codec.debugFrame(page);
-      expect(frame, sample == 1 ? isNull : isNotNull);
-      expect(frame, isNot(same(previous)));
+      if (tiles.length == 1) {
+        expect(frame, isNull);
+      } else {
+        expect(frame, allOf(isNotNull, isNot(same(previous))));
+      }
       for (final (i, spec) in tiles.indexed) {
         expect(spec.sampleSize, sample);
         final tile = await (i == 0 ? first : page.decodeTile(spec, _read()));
@@ -131,7 +134,18 @@ void main() {
           expect(listEquals(tile.pixels, _direct(image, spec).pixels), isTrue, reason: '$sample 倍第 $i 块');
         }
       }
-      if (sample > 1) {
+      if (sample == 1) {
+        // 原尺寸约 39 MiB，在 48 MiB 上限内。补底图时仍复用该高清帧。
+        const base = MangaReaderTileSpec(source: (x: 0, y: 0, width: _width, height: _height), sampleSize: 2);
+        final tile = await page.decodeTile(base, _read());
+        expect((tile.width, tile.height), (1337, 1920));
+        expect(listEquals(tile.pixels, _direct(image, base).pixels), isTrue);
+        expect(codec.debugFrame(page), same(frame));
+        await page.decodeTile(tiles.first, _read());
+        expect(codec.debugFrame(page), same(frame));
+      } else {
+        // 8 倍只有一个整页请求，首个局部块才创建共享帧。
+        var partialFrame = frame;
         for (final area in [
           (x: _width - 19, y: _height - 17, width: 19, height: 17),
           (x: _width - 1, y: _height - 1, width: 1, height: 1),
@@ -139,7 +153,9 @@ void main() {
           final spec = MangaReaderTileSpec(source: area, sampleSize: sample);
           final tile = await page.decodeTile(spec, _read());
           expect(tile.pixels, _direct(image, spec).pixels);
-          expect(codec.debugFrame(page), same(frame));
+          partialFrame ??= codec.debugFrame(page);
+          expect(partialFrame, isNotNull);
+          expect(codec.debugFrame(page), same(partialFrame));
         }
       }
     }
