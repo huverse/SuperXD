@@ -34,7 +34,10 @@ import 'dart:io';
 // 12-19 漫画模块 M1–M4 纯 Dart AOT 累计增长（零新增第三方依赖：本地书架与影子备份 M1 98,783,792 B、跨端瓦片阅读器 M2 98,993,628 B、
 // 自托管连接器与独立离线下载 M3 99,236,784 B、受控 QuickJS 源/签名扩展目录/中文检索/迁源/更新日历 M4 CI 同口径实测 99,440,808 B，
 // 四阶段合计较 M0-4 CI 基线 98,395,860 B 增加 1,044,948 B / 1.00 MiB，触及原 1MiB 余量 2,240 B）：按实测值更新基数并保留 1MiB 余量。
-const apkBudgetBytes = 99440808 + apkBudgetSlack;
+// 12-20 漫画模块 M5–M11 累计增长（零新增第三方依赖：追踪与热力图/维护 M5、WebDAV 加密同步与侧车/书单/双页 M6、过盾与原生拼图重组及液态玻璃重构 M7、
+// 三端流式导入与八分区设置/PIN 锁 M8、全模块交互与视觉精修 M9、ZIP 随机定位与零黑屏多分辨率阅读引擎 M10、原生网点 Box Filter 与单手缩放/原图分享及全模块体验打磨 M11；
+// 清除 build/app 同口径实测 100,402,348 B，较 M4 基线增加 961,540 B / 0.92 MiB，仅余 87 KiB 即将触及原上限）：按实测值更新基数并保留 1MiB 余量。
+const apkBudgetBytes = 100402348 + apkBudgetSlack;
 const apkBudgetSlack = 1024 * 1024;
 
 void main(List<String> args) {
