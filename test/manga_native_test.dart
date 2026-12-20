@@ -551,6 +551,53 @@ void imageTests() {
     ]);
   });
 
+  test('4096×16 黑白单像素竖纹错开一列后，2、4、8 倍缩小都保留网点亮度', () {
+    for (final phase in [0, 1]) {
+      final png = mangaTestPng(4096, 16, (sink) {
+        final row = Uint8List(1 + 4096 * 4);
+        for (var x = 0; x < 4096; x++) {
+          final offset = 1 + x * 4;
+          if ((x + phase).isOdd) row.fillRange(offset, offset + 3, 255);
+          row[offset + 3] = 255;
+        }
+        for (var y = 0; y < 16; y++) {
+          sink.add(row);
+        }
+      });
+      for (final sample in [2, 4, 8]) {
+        final request = MangaTileRequest(
+          x: 0, y: 0, width: 4096, height: 16, sampleSize: sample, premultiplyAlpha: true,
+        );
+        final tile = bridge.decodeTileMemory(png, request);
+        final pixels = tile.pixels;
+        var sum = 0;
+        for (var i = 0; i < pixels.length; i += 4) {
+          if (pixels[i] != pixels[i + 1] || pixels[i] != pixels[i + 2] || pixels[i + 3] != 255) {
+            fail('网点偏色或透明 phase=$phase sample=$sample offset=$i');
+          }
+          sum += pixels[i];
+        }
+        expect(sum / (tile.width * tile.height), closeTo(127.5, 0.5), reason: 'phase=$phase sample=$sample');
+      }
+    }
+  });
+
+  test('逐行与交错 PNG 跨四色块先预乘再平均，边缘只计实际像素，累加行纳入工作区', () {
+    const center = MangaTileRequest(x: 15, y: 11, width: 2, height: 2, sampleSize: 2, premultiplyAlpha: true);
+    for (final name in ['page.png', 'interlaced.png']) {
+      expect(bridge.decodeTileFile(fixture(name).path, center).pixels, [85, 110, 63, 176], reason: name);
+    }
+    final png = mangaStrip(3, 3);
+    MangaTileRequest corner(int budget) =>
+        MangaTileRequest(x: 0, y: 0, width: 3, height: 3, sampleSize: 2, maxWorkingBytes: budget);
+    const work = 3 * 4 + 2 * 4 * 4; // 一行原图 RGBA8 加一行输出 RGBA32 累加值。
+    expect(() => bridge.decodeTileMemory(png, corner(work - 1)), failure(MangaNativeStatus.limitExceeded));
+    expect(bridge.decodeTileMemory(png, corner(work)).pixels, [
+      200, 1, 1, 128, 200, 1, 4, 128,
+      200, 4, 1, 128, 200, 4, 4, 128,
+    ]);
+  });
+
   test('忽略伪装后缀，拒绝截断头、非法采样和越界坐标，FFI 前阻止整数截断', () async {
     final temp = await Directory.systemTemp.createTemp('manga-image-');
     addTearDown(() => temp.delete(recursive: true));

@@ -179,6 +179,7 @@ typedef struct {
   Image *image;
   size_t offset;
   uint8_t *buffer;
+  uint32_t (*sums)[4];
 } PngReader;
 
 static void png_failure(png_structp png, png_const_charp message) {
@@ -240,8 +241,18 @@ static int png_rows(PngReader *reader, png_structp png, png_infop info) {
   int status = prepare_tile(image);
   if (status != SXD_STATUS_OK) return status;
   const uint32_t rows = interlaced ? height : 1;
+  SxdDecodedTile *tile = image->tile;
   if (!interlaced && !fits_work(image, width, 1, 4))
     return SXD_STATUS_LIMIT_EXCEEDED;
+  if (!interlaced && !image->spec && req->sample_size > 1) {
+    // 同时只保留一行源像素和一行目标累加值。longjmp 时由 decode_png 一并释放。
+    const size_t bytes = sizeof(*reader->sums);
+    if (!fits_work(image, tile->width, 1, bytes) ||
+        tile->width * bytes > req->max_working_bytes - (uint64_t)width * 4)
+      return SXD_STATUS_LIMIT_EXCEEDED;
+    reader->sums = malloc(tile->width * bytes);
+    if (!reader->sums) return SXD_STATUS_OUT_OF_MEMORY;
+  }
 
   png_set_expand(png);
   png_set_scale_16(png);
@@ -254,7 +265,6 @@ static int png_rows(PngReader *reader, png_structp png, png_infop info) {
   reader->buffer = calloc(rows, stride);
   if (!reader->buffer) return SXD_STATUS_OUT_OF_MEMORY;
 
-  SxdDecodedTile *tile = image->tile;
   if (interlaced) {
     for (int pass = 0; pass < passes; ++pass) {
       for (uint32_t y = 0; y < height; ++y) {
@@ -274,10 +284,32 @@ static int png_rows(PngReader *reader, png_structp png, png_infop info) {
       png_read_row(png, next == source_y ? reader->buffer : NULL, NULL);
       ++next;
     }
-    if (image->spec)
+    if (image->spec) {
       sxd_blit_scanline(plan, reader->buffer, 0, req->sample_size, tile->pixels);
-    else
-      copy_sampled_row(image, reader->buffer, y);
+    } else if (!reader->sums) {
+      copy_row(image, reader->buffer, y);
+    } else {
+      const uint32_t sample = req->sample_size;
+      const uint32_t lines = box_span(sample, height - source_y);
+      memset(reader->sums, 0, tile->width * sizeof(*reader->sums));
+      uint8_t *dst = tile->pixels + (size_t)y * tile->stride;
+      for (uint32_t i = 0; i < lines; ++i) {
+        if (i > 0) {
+          if (cancelled(image)) return SXD_STATUS_CANCELLED;
+          png_read_row(png, reader->buffer, NULL);
+          ++next;
+        }
+        for (uint32_t x = 0; x < tile->width; ++x) {
+          const uint32_t left = req->x + x * sample;
+          const uint32_t cols = box_span(sample, width - left);
+          add_box_row(reader->sums[x], reader->buffer + (size_t)left * 4, cols,
+                      req->premultiply_alpha);
+          if (i + 1 == lines)
+            write_box(dst + (size_t)x * 4, reader->sums[x], lines * cols,
+                      req->premultiply_alpha);
+        }
+      }
+    }
   }
   return SXD_STATUS_OK;
 }
@@ -289,6 +321,7 @@ static int decode_png(Image *image) {
   png_infop info = png_create_info_struct(png);
   PngReader reader = {.image = image};
   int status = info ? png_rows(&reader, png, info) : SXD_STATUS_OUT_OF_MEMORY;
+  free(reader.sums);
   free(reader.buffer);
   png_destroy_read_struct(&png, &info, NULL);
   return status;

@@ -29,13 +29,14 @@ const _host = 'shelf.example.org';
 final _png = File('test/fixtures/manga_native/page.png').readAsBytesSync();
 final _jpg = File('test/fixtures/manga_native/page.jpg').readAsBytesSync();
 
-MangaRequest _read({bool incognito = false}) => MangaRequest(
+MangaRequest _read({bool incognito = false, bool forceRefresh = false, int authorization = 1}) => MangaRequest(
   requestId: 'read',
   sessionGeneration: 1,
-  authorizationGeneration: 1,
+  authorizationGeneration: authorization,
   userInitiated: true,
   purpose: MangaPurpose.read,
   incognito: incognito,
+  forceRefresh: forceRefresh,
   timeout: _wait,
   cancel: Completer<void>().future,
 );
@@ -231,8 +232,8 @@ void main() {
     }
   }
 
-  Future<void> readPage(int chapter, int page, {bool incognito = false}) async {
-    final request = _read(incognito: incognito);
+  Future<void> readPage(int chapter, int page, {bool incognito = false, bool forceRefresh = false}) async {
+    final request = _read(incognito: incognito, forceRefresh: forceRefresh);
     final handle = await workspace.openReaderPage(chapter, page, request);
     try {
       const spec = MangaReaderTileSpec(source: (x: 0, y: 0, width: 1, height: 1));
@@ -663,6 +664,81 @@ void main() {
     await readPage(id, 0);
     await normal.onClose!();
     expect(remote.requestedPages, [1, 1, 2, 1]);
+  });
+
+  for (final hidden in [false, true]) {
+    test('在线页已打开时导出复用当前原图，断网也无需第二次请求，隐身=$hidden', () async {
+      await open();
+      final id = (await seed()).single.id;
+      final session = await workspace.openChapter(id, incognito: hidden);
+      addTearDown(session.onClose!);
+      // 阅读器与导出都使用当前工作区的授权代次。
+      final handle = await workspace.openReaderPage(id, 0, _read(incognito: hidden, authorization: 0));
+      try {
+        remote.disconnected = true;
+        final copy = await workspace.stageReaderPageForExport(id, 0);
+        expect(await copy.readAsBytes(), _png);
+        await copy.delete();
+        expect(remote.requestedPages, [1]);
+        if (hidden) expect(await _files(pages), isEmpty);
+      } finally {
+        await handle.close();
+      }
+      expect(await _files(staging), isEmpty);
+    });
+  }
+
+  test('缓存损坏后仅手动重试重新取该页，校验成功后断网仍可读', () async {
+    await open();
+    final id = (await seed()).single.id;
+    final session = await workspace.openChapter(id);
+    addTearDown(session.onClose!);
+    await readPage(id, 0);
+    final damaged = (await _files(pages)).single;
+    await readPage(id, 1);
+    await damaged.writeAsBytes(_png.take(8).toList());
+    await expectLater(readPage(id, 0), throwsA(isA<MangaNativeException>()));
+    expect(remote.requestedPages, [1, 2]);
+    await readPage(id, 0, forceRefresh: true);
+    expect(await damaged.readAsBytes(), _png);
+    remote.disconnected = true;
+    await readPage(id, 0);
+    await readPage(id, 1);
+    expect(remote.requestedPages, [1, 2, 1]);
+    expect(await _files(staging), isEmpty);
+  });
+
+  test('单页重试不覆盖仍在使用的文件，校验失败和旧重试迟到均不污染已更新的页', () async {
+    await base.create();
+    final store = MangaOfflineStore(base);
+    await store.initialize(keepStaging: {}, published: []);
+    final held = await store.acquirePage('one', () async => _png, incognito: false);
+    final fresh = await store.acquirePage('one', () async => _jpg, incognito: false, forceRefresh: true);
+    expect(await held.file.readAsBytes(), _png);
+    expect(await fresh.file.readAsBytes(), _jpg);
+    await held.release();
+    await fresh.release();
+    expect(store.cacheBytes, 0);
+    expect(await _files(staging), isEmpty);
+
+    final blocked = Completer<void>();
+    final old = store.acquirePage('one', () async {
+      await blocked.future.timeout(_wait);
+      return _png;
+    }, incognito: false, forceRefresh: true);
+    final latest = await store.acquirePage('one', () async => _jpg, incognito: false, forceRefresh: true);
+    await latest.release();
+    blocked.complete();
+    await (await old).release();
+    await expectLater(
+      store.acquirePage('one', () async => _png.sublist(0, 8), incognito: false, forceRefresh: true),
+      throwsA(isA<MangaNativeException>()),
+    );
+    final hit = await store.acquirePage('one', () => fail('不应再向图源取图'), incognito: false);
+    expect(await hit.file.readAsBytes(), _jpg);
+    await hit.release();
+    expect(store.cacheBytes, _jpg.length);
+    expect(await _files(staging), isEmpty);
   });
 
   test('超过原生打包内存阈值时流式写入的 CBZ 也能按原序解包，页面哈希不符拒绝发布', () async {

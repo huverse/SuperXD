@@ -6,7 +6,7 @@
 
 - manga_native_adapter.dart 的 MangaNativeArchiveAdapter 从注入的句柄解析器读取本机归档，提取后探图，默认计算摘要，阅读器可用 computeDigest 跳过回读。PageLease 只读且随取消或释放清理。MangaNativeImageService 按租约探测和解码瓦片。
 - 两者在工作 isolate 调用 superxd_manga_native，排队和执行共用 MangaRequest 时限，取消传到原生标记。常规任务与巨图解码分别由 _slots 和 _giantSlots 限并发。原生内存边界见包内 README.md。
-- manga_reader_codec.dart 持有阅读页句柄。目录图片直读，归档页用只读租约，在线页通过注入的解析器取得。瓦片预算见 _tileRequest，巨图拒绝整帧解码。关闭时取消任务并回收租约。
+- manga_reader_codec.dart 持有阅读页句柄。目录图片直读，归档页用只读租约，在线页通过注入的解析器取得。导出或设封面可借同一清单与授权下的已开在线页，复验后使用，结束时归还。瓦片预算见 _tileRequest，巨图拒绝整帧解码。关闭时取消任务并回收租约。
 - 非巨图底图直接解码，保留高分辨率共享帧。整帧格式每页共享同一采样倍率的细节解码，单帧上限见 _maxFrameBytes，工作区闲置帧上限见 _maxIdleFrames。普通 JPEG 按全图缩放后裁切，其他格式和重排遇到起点不对齐时逐块解码。
 - manga_tachibk_codec.dart 实现 Gzip 与裸 Protobuf 逐本读写。BackupLimits 限制输入、解压量、单条、元数据、字段数与深度。readMetadata 只作投影，完整预检用 inspect 或 decode。
 - 漫画备份解码回调只可写隔离区，整包校验通过前不得应用。偏好、仓库与签名键均待审，预检不会授权联网、调度或安装。
@@ -29,6 +29,7 @@
 - manga_remote_vault.dart 通过 superxd_manga_remote 保存服务地址、凭据与 OPDS 完整链接，读取失败保留原数据，不回退到明文。删除实例清对应配置，清除工具数据时调用 deleteAll。
 - manga_offline_store.dart 按章将脱敏的 SuperXD-layout.json 写入离线目录或 CBZ，限额见 MangaPageLayouts.maxBytes，随章节回收。manga_reader_codec.dart 由页句柄把相同声明交给原生瓦片解码。
 - manga_offline_store.dart 管 staging 暂存、offline 已发布章节和 cache/pages 读图缓存。续传复核页摘要，开库回收孤立文件。缓存上限见 pageCacheLimit 和 _maxCacheEntries，隐身只用随租约释放的暂存。
+- 在线预检与阅读器使用同一常规图和巨图预算。手动重试只重取单页，校验后改名替换。旧图有在读租约时交付暂存副本，最后一位归还后回收旧图。
 - CBZ 用 writeCbz，超过 _nativeCbzBytes 时流式写入，避免整章常驻内存。ComicInfo.xml 只含页数，原生复检归档后同盘改名。关闭 CBZ 后按私有目录发布。
 - openChapter 仅排队查询位置与建立会话。每次开章重新枚举，重扫、恢复或关库会取消枚举。最近三章以弱引用复用会话页清单，最后一个阅读租约释放后才能清理章节。
 - 单页导出按探测格式暂存 JPEG、PNG 或 WebP。iOS 保存 WebP 要转 JPEG，巨图在暂存前拒绝。
@@ -163,9 +164,9 @@
 
 # 测试
 
-- manga_native_test.dart 用真实小归档和图像验证原生桥、格式探测、瓦片重组、预算、取消与临时副本清理。manga_native_image_support.dart 逐行生成无损长图并提供像素对照。
+- manga_native_test.dart 用真实小归档和图像验证原生桥、格式探测、缩小网点保真、瓦片重组、预算、取消与临时副本清理。manga_native_image_support.dart 逐行生成无损长图并提供像素对照。
 - manga_reader_codec_test.dart 运行时生成长图，验证原生瓦片解码、图片 EPUB、取消和重复开关时的资源回收。
-- manga_reader_hd_progressive_test.dart 合成高清渐进 JPEG，对照原生瓦片检查各采样倍率、边界、重排、共享解码、取消和关页释放。
+- manga_reader_hd_progressive_test.dart 合成高清渐进 JPEG，验证在线预检和截断拒收，对照原生瓦片检查各采样倍率、边界、重排、共享解码、取消和关页释放。
 - manga_reader_persistence_test.dart 验证旧库升级、备份中的 viewer_flags、锚点与时长、隐身零写入及从原页设封面。
 - manga_tachibk_codec_test.dart 验证流式互操作、历史字段与默认值、损坏和超限输入。有 protoc 时交叉核对线格式。
 - manga_heatmap_test.dart 验证迁移回填、日界、连续阅读与强度、进度和追踪意向的原子性及隐身零写入。

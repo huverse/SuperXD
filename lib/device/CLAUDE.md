@@ -5,6 +5,7 @@
 # 文件职责
 
 - display_orientation_device.dart 的 DeviceDisplayOrientation 串行应用方向与系统栏租约，鸿蒙复用主窗口策略。安卓隐身状态经 MainActivity.kt 交给 ResumeSurfaceGuard.kt 使尾帧失效并保护窗口。
+- 鸿蒙经 SuperXdAntiPeepPlugin.ets 串行等待隐私窗口确认，同一持有者去重。页面租约与防窥组件独立计数，见 display_orientation_test.dart 和 test_anti_peep.mjs。
 
 - 鸿蒙原生插件共用 NativeError.ets 提取数值错误码，hilog 不能输出异常对象、用户路径或外部传入的意图参数。
 

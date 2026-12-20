@@ -11,6 +11,7 @@ class DeviceDisplayOrientation implements DisplayOrientationPort {
 
   final Future<void> Function(bool landscape) setOhosCinemaLandscape;
   static const _native = MethodChannel('superxd/native_ui');
+  static const _antiPeep = MethodChannel('superxd/anti_peep');
   final _lock = Lock();
   final _stack = <_Lease>[];
   final _private = Set<Object>.identity();
@@ -72,6 +73,17 @@ class DeviceDisplayOrientation implements DisplayOrientationPort {
     // 完成原生确认才提交计数，开启失败不能让后续页面误认为已受保护。
     if (campusIsAndroid && (suppressed ? _private.isEmpty : _private.length == 1)) {
       await _native.invokeMethod<void>('setPrivacyMode', {'enabled': suppressed});
+    }
+    if (campusIsOhos) {
+      // 鸿蒙窗口租约与防窥订阅独立计数。释放失败也已归还引用，下次开启必须重新确认。
+      if (!suppressed) {
+        _private.remove(owner);
+        if (_private.isEmpty) await _antiPeep.invokeMethod<bool>('popPrivacy', 'display');
+        return;
+      }
+      if (_private.isEmpty && await _antiPeep.invokeMethod<bool>('pushPrivacy', 'display') != true) {
+        throw StateError('隐私窗口未确认');
+      }
     }
     if (suppressed) {
       _private.add(owner);

@@ -290,6 +290,8 @@ final class MangaReaderPreferences {
     this.skipDuplicateChapters = false,
     this.skipFilteredChapters = true,
     this.longTapMenu = true,
+    this.doubleTapZoom = true,
+    this.navigatePan = true,
     this.doubleTapScale = 2.0,
     this.cutoutShortEdges = true,
   });
@@ -329,6 +331,8 @@ final class MangaReaderPreferences {
   final bool skipDuplicateChapters;
   final bool skipFilteredChapters;
   final bool longTapMenu;
+  final bool doubleTapZoom;
+  final bool navigatePan;
   final double doubleTapScale;
   final bool cutoutShortEdges;
 
@@ -368,6 +372,8 @@ final class MangaReaderPreferences {
     bool? skipDuplicateChapters,
     bool? skipFilteredChapters,
     bool? longTapMenu,
+    bool? doubleTapZoom,
+    bool? navigatePan,
     double? doubleTapScale,
     bool? cutoutShortEdges,
   }) => MangaReaderPreferences(
@@ -407,6 +413,8 @@ final class MangaReaderPreferences {
     skipDuplicateChapters: skipDuplicateChapters ?? this.skipDuplicateChapters,
     skipFilteredChapters: skipFilteredChapters ?? this.skipFilteredChapters,
     longTapMenu: longTapMenu ?? this.longTapMenu,
+    doubleTapZoom: doubleTapZoom ?? this.doubleTapZoom,
+    navigatePan: navigatePan ?? this.navigatePan,
     doubleTapScale: doubleTapScale ?? this.doubleTapScale,
     cutoutShortEdges: cutoutShortEdges ?? this.cutoutShortEdges,
   );
@@ -448,6 +456,8 @@ final class MangaReaderPreferences {
     if (skipDuplicateChapters) 'skipDuplicateChapters': true,
     if (!skipFilteredChapters) 'skipFilteredChapters': false,
     if (!longTapMenu) 'longTapMenu': false,
+    if (!doubleTapZoom) 'doubleTapZoom': false,
+    if (!navigatePan) 'navigatePan': false,
     if (doubleTapScale != 2.0) 'doubleTapScale': doubleTapScale,
     if (!cutoutShortEdges) 'cutoutShortEdges': false,
   };
@@ -509,6 +519,8 @@ final class MangaReaderPreferences {
       skipDuplicateChapters: flag('skipDuplicateChapters', defaults.skipDuplicateChapters),
       skipFilteredChapters: flag('skipFilteredChapters', defaults.skipFilteredChapters),
       longTapMenu: flag('longTapMenu', defaults.longTapMenu),
+      doubleTapZoom: flag('doubleTapZoom', defaults.doubleTapZoom),
+      navigatePan: flag('navigatePan', defaults.navigatePan),
       doubleTapScale: switch (json['doubleTapScale']) {
         num value when const [1.5, 2.0, 2.5, 3.0].contains(value) => value.toDouble(),
         _ => defaults.doubleTapScale,
@@ -611,6 +623,8 @@ final class MangaReaderPageProbe {
   final int exifOrientation;
   final MangaDecodeMode mode;
   bool get giant => width > 16384 || height > 16384 || width > 25000000 ~/ height;
+  // 在线验图与阅读解码必须采用同一工作区上限。
+  int get maxWorkingBytes => giant ? 8 << 20 : 128 << 20;
 }
 
 /// source 为包含保护边的解码区域，core 为绘制区域，两者均使用 EXIF 变换前的原图像素。

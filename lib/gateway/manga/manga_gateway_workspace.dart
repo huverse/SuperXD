@@ -600,6 +600,7 @@ final class _RemoteWorkspace extends _ExtensionService
       '${binding.cacheId}:$revision:$index:${page.uri}',
       () => binding.connector.page(page, purpose: job.purpose, cancel: stop),
       incognito: incognito,
+      forceRefresh: job.forceRefresh && job.userInitiated && job.purpose == MangaPurpose.read,
       cancel: stop,
     );
     try {

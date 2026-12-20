@@ -6,7 +6,7 @@
 
 - manga_models.dart 区分内部漫画源身份与 MihonSourceId，跨脚本与平台传十进制字符串。页引用、只读租约与阅读锚点均按原始页序定位。
 - manga_challenge.dart 定义手动验证请求和隔离窗口端口。扩展交互标记限定单次重跑、同一图源、同一版本与操作。图源异常和聚合搜索失败可携带请求。
-- manga_ports.dart 定义 MangaOAuthCallbackPort 和图源、页面资源、阅读解码、书架、追踪、备份、归档与脚本仲裁端口。MangaRequest 区分手动读图、预取和隐身。每步脚本交还槽位后才等待外部操作。
+- manga_ports.dart 定义 MangaOAuthCallbackPort 和图源、页面资源、阅读解码、书架、追踪、备份、归档与脚本仲裁端口。MangaRequest 区分手动读图、预取和隐身。forceRefresh 仅供手动重取在线单页。每步脚本交还槽位后才等待外部操作。
 - manga_ports.dart 的 MangaFilePickerPort 选取文件和目录。MangaPickedFile 和 MangaPickedDirectory 仅对临时副本提供 sessionDirectory，回收使用 discardMangaPickSession。
 - manga_backup.dart 定义冻结基线的备份模型、字段存在性、预检报告、BackupLimits 与独立加密侧车元数据。
 - manga_library_models.dart 定义书架摘要、漫画、分类、章节、历史与追踪记录，界面偏好和筛选条件，以及导入、导出、恢复与审查模型。remoteInstanceId 区分远端、移除源后的离线书与未绑定书目。
@@ -20,7 +20,7 @@
 - manga_tracker_models.dart 以 Mihon 的 syncId 映射服务和状态码。统一回调地址和 MangaBaka 作品链接，兼容旧域名。账号摘要与授权请求不含令牌和 PKCE 校验串，追踪记录区分可同步与仅保留迁移记录。
 - manga_maintenance_models.dart 定义默认关闭的自动维护偏好、调度需求、私有备份摘要与按校园日历排列的阅读热力图。自动备份可以离线执行，新章下载不单独唤醒系统。
 - manga_remote_models.dart 定义自托管配置与无凭据摘要、目录和页引用、配置与 OPDS 链接存储端口、章节下载状态、离线记录与配额。parseMangaRemoteOrigin 限定 HTTPS 和本机回环例外。
-- manga_reader_models.dart 定义阅读偏好、单漫设置、章节会话、原图锚点、进度提交和瓦片契约。新增偏好为默认值时省略，保持旧侧车摘要。会话的 onClose 在页面句柄归还后释放阅读租约。写 viewer_flags 只替换模式或方向对应的位。
+- manga_reader_models.dart 定义阅读偏好（含双击缩放与缩放后先平移）、单漫设置、章节会话、原图锚点、进度提交和瓦片契约。新增偏好为默认值时省略，保持旧侧车摘要。读图与验图共用 MangaReaderPageProbe.maxWorkingBytes。会话的 onClose 在页面句柄归还后释放阅读租约。写 viewer_flags 只替换模式或方向对应的位。
 - MangaImageDescrambleSpec 在 manga_reader_models.dart 校验几何、置换、种子和变换，块数上限见 maxBlocks。manga_plugin_models.dart 的 decodePage 同时校验图片权限和声明。
 - manga_reader_geometry.dart 管 EXIF 坐标变换、整页底图与瓦片规划、拆页和双页配对、裁边、翻页热区与预取窗口。底图预算见 planReaderBaseTile，巨图仅取瓦片。MangaByteLruCache 按字节预留、修正和淘汰，绘制中的条目可锁定。缓存上限见 standardBytes 与 lowMemoryBytes。
 - manga_chapter_recognition.dart 从标题识别章节号，提供自然排序 compareNatural。splitMangaFileName 和 inferCommonMangaTitle 为单章与批量导入推断书名和章名。

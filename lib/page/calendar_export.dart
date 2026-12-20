@@ -24,12 +24,16 @@ typedef CalendarOpener = Future<void> Function(String fileName, String content);
 const _channel = MethodChannel('superxd/calendar_export');
 
 // 写进缓存下的固定文件夹，由原生侧以“打开”交给日历应用导入（日历的导入入口不接分享），没有可导入的应用时退回系统分享。
-// 对方在启动后才读取文件，不能交出即删：每次导出前清空文件夹，本机只留最近一份。
+// 接收方可能延迟读取。只清理上一份日历，不动同一只读授权根内的图片子目录。
 Future<File> _writeCalendarFile(String fileName, String content) async {
   final folder = Directory(path.join((await getTemporaryDirectory()).path, 'calendar_export'));
-  if (await folder.exists()) await folder.delete(recursive: true);
+  if (await FileSystemEntity.isLink(folder.path)) throw const FileSystemException('导出目录异常');
   await folder.create(recursive: true);
+  await for (final entry in folder.list(followLinks: false)) {
+    if (entry is File && entry.path.endsWith('.ics')) await entry.delete();
+  }
   final file = File(path.join(folder.path, fileName));
+  await file.create(exclusive: true);
   await file.writeAsString(content, flush: true);
   return file;
 }

@@ -53,6 +53,16 @@ final class ToolboxFileExporter: NSObject, QLPreviewControllerDataSource {
         } else {
           export(source, filename: filename, mime: mime, result: result)
         }
+      case "shareImage":
+        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let source = try Self.file(arguments["source"], inside: cache)
+        guard source.deletingLastPathComponent().lastPathComponent.hasPrefix("manga_temp_"),
+              source.lastPathComponent.hasPrefix("page_"),
+              let mime = arguments["mimeType"] as? String, mime.hasPrefix("image/"),
+              Self.externalMimes.contains(mime), Self.extensions[mime] == source.pathExtension
+        else { throw ExportError.invalid }
+        // 单页已在缓存中，面板关闭后由 Dart 回收，分享不写相册。
+        try presentShare(source) { completed in result(completed) }
       case "open":
         guard let text = arguments["uri"] as? String, let uri = URL(string: text) else { throw ExportError.invalid }
         try open(uri)
@@ -146,22 +156,27 @@ final class ToolboxFileExporter: NSObject, QLPreviewControllerDataSource {
     return target
   }
 
+  private func presentShare(_ file: URL, completion: @escaping (Bool) -> Void) throws {
+    guard let presenter = UIApplication.shared.topViewController else { throw ExportError.noWindow }
+    let controller = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+    controller.popoverPresentationController?.sourceView = presenter.view
+    controller.completionWithItemsHandler = { _, completed, _, _ in completion(completed) }
+    presenter.present(controller, animated: true)
+  }
+
   // 日志包：复制成要给出去的文件名再弹分享面板，面板关掉就删副本；用户取消返回空（Dart 侧按「没完成」提示）。
   private func share(_ source: URL, filename: String, result: @escaping FlutterResult) {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     do {
-      let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
       try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
       let copy = folder.appendingPathComponent(filename)
       try FileManager.default.copyItem(at: source, to: copy)
-      guard let presenter = UIApplication.shared.topViewController else { throw ExportError.noWindow }
-      let controller = UIActivityViewController(activityItems: [copy], applicationActivities: nil)
-      controller.popoverPresentationController?.sourceView = presenter.view
-      controller.completionWithItemsHandler = { _, completed, _, _ in
+      try presentShare(copy) { completed in
         try? FileManager.default.removeItem(at: folder)
         result(completed ? copy.absoluteString : nil)
       }
-      presenter.present(controller, animated: true)
     } catch {
+      try? FileManager.default.removeItem(at: folder)
       NSLog("[ToolboxFiles] action=share errorType=%@", String(describing: type(of: error)))
       result(FlutterError(code: "FILE_OPERATION", message: "文件操作未完成", details: nil))
     }

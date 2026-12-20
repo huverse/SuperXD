@@ -12,6 +12,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   const nativeUi = MethodChannel('superxd/native_ui');
+  const antiPeep = MethodChannel('superxd/anti_peep');
   late DeviceDisplayOrientation device;
   late List<List<String>> orientations;
   late List<String> chrome;
@@ -47,6 +48,7 @@ void main() {
   tearDown(() {
     messenger.setMockMethodCallHandler(SystemChannels.platform, null);
     messenger.setMockMethodCallHandler(nativeUi, null);
+    messenger.setMockMethodCallHandler(antiPeep, null);
     debugCampusOsOverride = null;
   });
 
@@ -140,6 +142,63 @@ void main() {
     await a.release();
     expect(ohos, [true, false]);
     expect(orientations, isEmpty);
+  });
+
+  test('鸿蒙隐身等主窗口确认，同一页面只计一次，最后一个页面离开才恢复', () async {
+    debugCampusOsOverride = CampusOs.ohos;
+    final opening = Completer<bool>();
+    final closing = Completer<bool>();
+    final events = <String>[];
+    messenger.setMockMethodCallHandler(antiPeep, (call) async {
+      expect(call.arguments, 'display');
+      events.add(call.method);
+      return call.method == 'pushPrivacy' ? opening.future : closing.future;
+    });
+    final first = Object();
+    final second = Object();
+    final pending = Future.wait([
+      device.setPrivacyCaptureSuppressed(first, true),
+      device.setPrivacyCaptureSuppressed(first, true),
+      device.setPrivacyCaptureSuppressed(second, true),
+      device.setPrivacyCaptureSuppressed(first, false),
+      device.setPrivacyCaptureSuppressed(first, false),
+    ]).then((_) => events.add('ready'));
+    await Future<void>.delayed(Duration.zero);
+    expect(events, ['pushPrivacy']);
+    opening.complete(true);
+    await pending;
+    expect(events, ['pushPrivacy', 'ready']);
+    final release = device.setPrivacyCaptureSuppressed(second, false).then((_) => events.add('closed'));
+    await Future<void>.delayed(Duration.zero);
+    expect(events, ['pushPrivacy', 'ready', 'popPrivacy']);
+    closing.complete(false);
+    await release;
+    expect(events.last, 'closed');
+  });
+
+  test('鸿蒙隐身拒绝、未确认或关闭失败后须重新申请，未成功的页面不发关闭请求', () async {
+    debugCampusOsOverride = CampusOs.ohos;
+    final requests = <String>[];
+    messenger.setMockMethodCallHandler(antiPeep, (call) async {
+      requests.add(call.method);
+      return switch (requests.length) {
+        1 || 5 => throw PlatformException(code: 'PRIVACY_FAILED'),
+        2 => false,
+        3 => null,
+        _ => call.method == 'pushPrivacy',
+      };
+    });
+    final owner = Object();
+    for (final error in [isA<PlatformException>(), isA<StateError>(), isA<StateError>()]) {
+      await expectLater(device.setPrivacyCaptureSuppressed(owner, true), throwsA(error));
+      await device.setPrivacyCaptureSuppressed(owner, false);
+    }
+    expect(requests, List.filled(3, 'pushPrivacy'));
+    await device.setPrivacyCaptureSuppressed(owner, true);
+    await expectLater(device.setPrivacyCaptureSuppressed(owner, false), throwsA(isA<PlatformException>()));
+    await device.setPrivacyCaptureSuppressed(owner, true);
+    await device.setPrivacyCaptureSuppressed(owner, false);
+    expect(requests.skip(3), ['pushPrivacy', 'popPrivacy', 'pushPrivacy', 'popPrivacy']);
   });
 
   test('Android 隐身时不抓尾帧，已发起的异步抓取也失效', () {

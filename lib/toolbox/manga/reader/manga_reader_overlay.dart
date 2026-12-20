@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/manga_library_models.dart';
@@ -25,12 +26,14 @@ class MangaReaderOverlay extends StatefulWidget {
     super.key,
     required this.controller,
     required this.service,
+    required this.bookTitle,
     required this.onBack,
     required this.onSettings,
   });
 
   final MangaReaderController controller;
   final MangaService service;
+  final ValueListenable<String> bookTitle;
   final VoidCallback onBack;
   final VoidCallback onSettings;
 
@@ -190,11 +193,28 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
             spacing: CampusGap.tight,
             children: [
               Flexible(
-                child: Text(
-                  _reader.session?.chapter.name ?? '',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+                child: ValueListenableBuilder(
+                  valueListenable: widget.bookTitle,
+                  child: Text(
+                    _reader.session?.chapter.name ?? '',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                  builder: (context, title, chapter) => Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (title.isNotEmpty)
+                        Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant),
+                        ),
+                      chapter!,
+                    ],
+                  ),
                 ),
               ),
               const CampusIcon(CampusIcons.expand, size: 18),

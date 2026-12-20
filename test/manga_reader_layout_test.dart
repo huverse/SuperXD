@@ -24,6 +24,9 @@ class _Reader extends Fake implements MangaReaderController {
       );
 
   final List<MangaReaderPageProbe?> images;
+  final failedPages = <int>{};
+  @override
+  bool pageFailed(int index) => failedPages.contains(index);
   @override
   MangaReaderChapterSession? session;
   @override
@@ -52,6 +55,211 @@ const _wide = MangaReaderPageProbe(width: 1601, height: 900);
 const _long = MangaReaderPageProbe(width: 820, height: 100000);
 
 void main() {
+  test('双击缩放与缩放后先平移默认开启，旧侧车摘要不变，关闭后可往返', () {
+    final defaults = MangaReaderPreferences.fromJson({});
+    expect((defaults.doubleTapZoom, defaults.navigatePan), (true, true));
+    expect(defaults.toJson(), isNot(contains('doubleTapZoom')));
+    expect(defaults.toJson(), isNot(contains('navigatePan')));
+    final disabled = defaults.copyWith(doubleTapZoom: false, navigatePan: false);
+    final result = MangaReaderPreferences.fromJson(disabled.toJson());
+    expect((result.doubleTapZoom, result.navigatePan), (false, false));
+    final invalid = MangaReaderPreferences.fromJson({'doubleTapZoom': 0, 'navigatePan': 'false'});
+    expect((invalid.doubleTapZoom, invalid.navigatePan), (true, true));
+  });
+
+  test('分页放大后按阅读方向平移一屏，再读完下方，边缘拖动或关闭先平移可直接翻页', () {
+    for (final mode in [MangaReadingMode.ltr, MangaReadingMode.rtl, MangaReadingMode.vertical]) {
+      final rtl = mode == MangaReadingMode.rtl;
+      for (final forward in [true, false]) {
+        final reader = _Reader([_narrow, _narrow])
+          ..preferences = MangaReaderPreferences(mode: mode)
+          ..pageIndex = forward ? 0 : 1;
+        final view = MangaReaderLayout(reader);
+        final right = forward != rtl;
+        for (final action in ['pan', 'swipe', 'disabled']) {
+          reader.preferences = reader.preferences.copyWith(navigatePan: action != 'disabled');
+          reader.jumpGeneration++;
+          view.layout(_screen, 2);
+          final focalPoint = Offset(right ? 0 : _screen.width, forward ? 0 : _screen.height);
+          view.move(Offset.zero, scale: 2, focalPoint: focalPoint);
+          view.layout(_screen, 2);
+          if (action == 'pan') {
+            Offset? requested;
+            view.step(forward, animateScroll: (delta) => requested = delta);
+            expect(requested, Offset(right ? -_screen.width : _screen.width, 0));
+            view.move(requested!);
+            view.layout(_screen, 2);
+            expect(right ? view.atRight : view.atLeft, isTrue);
+            view.step(forward);
+            view.layout(_screen, 2);
+            expect(forward ? view.atBottom : view.atTop, isTrue);
+            expect(view.focus.index, reader.pageIndex);
+          }
+          expect(view.step(forward, edgeSwipe: action == 'swipe'), isTrue);
+          view.layout(_screen, 2);
+          expect(view.focus.index, forward ? 1 : 0);
+          expect(view.zoom, 1);
+        }
+      }
+    }
+  });
+
+  test('分页改起始边时重排横向位置，保留已有放大倍率与纵向位置', () {
+    final reader = _Reader([_narrow])..preferences = const MangaReaderPreferences(mode: MangaReadingMode.ltr);
+    final view = MangaReaderLayout(reader)..layout(_screen, 2);
+    view.move(Offset.zero, scale: 2, focalPoint: _screen.center(Offset.zero));
+    view.layout(_screen, 2);
+    final top = view.focus.bounds.top;
+    for (final start in [MangaZoomStart.right, MangaZoomStart.left, MangaZoomStart.center]) {
+      reader.preferences = reader.preferences.copyWith(zoomStart: start);
+      view.layout(_screen, 2);
+      expect(view.zoom, 2);
+      expect(view.focus.bounds.top, top);
+      expect(view.atLeft, start == MangaZoomStart.left);
+      expect(view.atRight, start == MangaZoomStart.right);
+      if (start == MangaZoomStart.center) expect(view.focus.bounds.center.dx, _screen.width / 2);
+    }
+  });
+
+  test('连续模式放大到页尾仍需读至右沿，原图平移保留布局代次', () {
+    for (final mode in [MangaReadingMode.webtoon, MangaReadingMode.continuousVertical]) {
+      final reader = _Reader([_narrow])..preferences = MangaReaderPreferences(mode: mode);
+      final view = MangaReaderLayout(reader)..layout(_screen, 1);
+      final generation = view.generation;
+      view.move(Offset.zero, scale: 2, focalPoint: Offset.zero);
+      view.layout(_screen, 1);
+      view.move(const Offset(0, -500));
+      view.layout(_screen, 1);
+      expect(view.atEnd, isTrue);
+      expect(view.completed, isFalse);
+      view.move(const Offset(-500, 0));
+      view.layout(_screen, 1);
+      expect(view.completed, isTrue);
+      expect(view.generation, generation);
+      reader.jumpGeneration++;
+      view.layout(_screen, 1);
+      expect(view.generation, greaterThan(generation));
+    }
+  });
+
+  test('切换拆页顺序不能沿用旧半页判完读，重新显示新顺序的第一半', () {
+    final reader = _Reader([_wide])..preferences = const MangaReaderPreferences(widePageMode: MangaWidePageMode.split);
+    final view = MangaReaderLayout(reader)..layout(_screen, 1);
+    expect(view.focus.half, PageHalf.left);
+    final generation = view.generation;
+    reader.preferences = reader.preferences.copyWith(widePageMode: MangaWidePageMode.splitReverse);
+    view.layout(_screen, 1);
+    expect(view.generation, greaterThan(generation));
+    expect(view.focus.half, PageHalf.right);
+    expect(view.completed, isFalse);
+    final changed = view.generation;
+    view.step(true);
+    view.layout(_screen, 1);
+    expect(view.generation, changed);
+    expect(view.focus.half, PageHalf.left);
+    expect(view.isSplitEnd(view.focus), isTrue);
+    expect(view.completed, isTrue);
+  });
+
+  test('失败页重试后从宽图变窄时重新配对，旧的末组曝光作废', () {
+    final reader = _Reader([_wide, _narrow])
+      ..preferences = const MangaReaderPreferences(
+        mode: MangaReadingMode.ltr,
+        doublePageMode: MangaDoublePageMode.always,
+        doublePageCoverAlone: false,
+      );
+    final view = MangaReaderLayout(reader)..layout(_screen, 2);
+    expect(view.pages.single.index, 0);
+    final initial = view.generation;
+    reader.images[0] = null;
+    view.layout(_screen, 2);
+    reader.images[0] = _narrow;
+    view.layout(_screen, 2);
+    expect(view.pages.map((page) => page.index), [0, 1]);
+    expect(view.generation, greaterThan(initial));
+  });
+
+  test('连续短图缩至 0.45 倍仍填满视口，极短图单帧最多排 24 片', () {
+    const screen = Size(360, 800);
+    for (final mode in [MangaReadingMode.webtoon, MangaReadingMode.continuousVertical]) {
+      final reader = _Reader(List.filled(12, const MangaReaderPageProbe(width: 1000, height: 1000)))
+        ..preferences = MangaReaderPreferences(mode: mode, webtoonSidePadding: 25, lowMemory: true);
+      final view = MangaReaderLayout(reader)..layout(screen, 2);
+      view.move(Offset.zero, scale: .45, focalPoint: Offset.zero);
+      view.layout(screen, 2);
+      expect(view.pages.length, inInclusiveRange(9, 12));
+      expect(view.pages[8].tiles, isNotEmpty);
+      expect(view.pages.last.bounds.bottom, greaterThanOrEqualTo(screen.height));
+      expect(view.label, mode == MangaReadingMode.webtoon ? '第 1 至 10 页' : '第 1 至 9 页');
+      final tiny = _Reader(List.filled(1000, const MangaReaderPageProbe(width: 1000, height: 1)))
+        ..preferences = reader.preferences;
+      final capped = MangaReaderLayout(tiny)..layout(_screen, 2);
+      expect(capped.pages, hasLength(24));
+    }
+  });
+
+  test('条漫非巨图保持适宽，改分页专用偏好不重置条漫倍率', () {
+    const screen = Size(360, 800);
+    final reader = _Reader(List.filled(12, const MangaReaderPageProbe(width: 9000, height: 2000)))
+      ..preferences = const MangaReaderPreferences(mode: MangaReadingMode.webtoon);
+    final view = MangaReaderLayout(reader)..layout(screen, 2);
+    for (final zoom in [.45, 1.0, 2.0]) {
+      view.move(Offset.zero, scale: zoom, focalPoint: Offset.zero);
+      view.layout(screen, 2);
+      expect(view.pages.first.bounds.width, closeTo(screen.width * zoom, .01));
+      reader.preferences = reader.preferences.copyWith(doublePageMode: MangaDoublePageMode.always);
+      view.layout(screen, 2);
+      expect(view.zoom, zoom);
+    }
+  });
+
+  test('首张探测失败时仍能前后滚过一屏占位，缩放不改变占位高度', () {
+    for (final mode in [MangaReadingMode.webtoon, MangaReadingMode.continuousVertical]) {
+      final reader = _Reader([null, _long])
+        ..preferences = MangaReaderPreferences(mode: mode, webtoonSidePadding: 20)
+        ..initialAnchor = const MangaChapterAnchor(pageIndex: 0, revision: 'current', sequence: 1, y: .8);
+      final view = MangaReaderLayout(reader)..layout(_screen, 2);
+      reader.failedPages.add(0);
+      view.move(Offset.zero, scale: .45, focalPoint: Offset.zero);
+      view.layout(_screen, 2);
+      expect(view.pages.first.bounds.height, _screen.height);
+      expect(view.pages.first.bounds.left, closeTo(_screen.width * .2, .01));
+      view.move(const Offset(0, -900));
+      view.layout(_screen, 2);
+      expect(view.pages.first.index, 1);
+      final top = view.focus.bounds.top;
+      view.move(const Offset(0, 200));
+      view.layout(_screen, 2);
+      expect(view.pages.first.index, 0);
+      expect(view.pages.last.bounds.top, closeTo(top + 200, 1e-8));
+      reader.failedPages.clear();
+      view.layout(_screen, 2);
+      expect(view.pages.last.bounds.top, closeTo(top + 200, 1e-8));
+      reader.failedPages.add(0);
+      view.move(const Offset(0, -200));
+      view.layout(_screen, 2);
+      expect(view.pages.first.index, 1);
+      expect(view.focus.bounds.top, closeTo(top, 1e-8));
+    }
+  });
+
+  test('首张的失败占位不会把同屏已放大的下一张锁在左边', () {
+    final reader = _Reader([null, _long])
+      ..preferences = const MangaReaderPreferences(mode: MangaReadingMode.webtoon);
+    reader.failedPages.add(0);
+    final view = MangaReaderLayout(reader)..layout(_screen, 2);
+    view.move(Offset.zero, scale: 2, focalPoint: Offset.zero);
+    view.layout(_screen, 2);
+    view.move(const Offset(0, -600));
+    view.layout(_screen, 2);
+    expect(view.wideContent, isTrue);
+    expect(view.atRight, isFalse);
+    view.move(const Offset(-500, 0));
+    view.layout(_screen, 2);
+    expect(view.pages.last.bounds.right, closeTo(_screen.width, .01));
+    expect(view.pages.first.bounds.left, 0);
+  });
+
   test('异步取到宽图尺寸后仍定位至指定的半页，反向退回不遗漏中缝', () {
     final reader = _Reader([null])
       ..preferences = const MangaReaderPreferences(widePageMode: MangaWidePageMode.split)

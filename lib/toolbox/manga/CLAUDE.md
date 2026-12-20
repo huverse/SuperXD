@@ -5,7 +5,7 @@
 
 # 文件职责
 
-- manga_service.dart 管工作区打开、统一图源同步、下载通知、关闭与清除数据。系统备份与私有备份共用确认和副本回收。仅在内存保留最近要求验证的图源编号，上限见 setNeedsVerification。导出经 publishExternal 发布 .tachibk、加密侧车或单页图片，发布结束清理缓存副本，清除数据不动已导出的文件。
+- manga_service.dart 管工作区打开、统一图源同步、下载通知、关闭与清除数据。系统备份与私有备份共用确认和副本回收。仅在内存保留最近要求验证的图源编号，上限见 setNeedsVerification。单页系统分享经 shareImage，副本回收见上层索引。导出经 publishExternal 发布 .tachibk、加密侧车或单页图片，发布结束清理缓存副本，清除数据不动已导出的文件。
 - manga_page.dart 复用主题浮岛和分支动画，按需挂载书架、更新、历史、浏览、更多。处理多选与搜索返回优先级、键盘和底部安全区，鸿蒙续读卡经 resumeReading 进入最近章节。返回规则见 _back 的人工决策。
 - manga_parts.dart 提供顶栏、下划线标签、分组卡、日期头、设置行、进度环与书架空态。manga_cover.dart 管书封角标、选择态和详情头图，按极值控制三种文字的对比度。
 - manga_more_view.dart 汇总书库、离线和同步状态，提供设置、仅限已下载、无痕模式、下载队列、分类、统计、追踪、同步、备份、公开书单与维护入口。清除复用注册表提示和框架清理。
@@ -42,26 +42,27 @@
 
 # 阅读器 reader
 
-- manga_reader_page.dart 协调生命周期、按键、亮度与常亮，显示热区预览和页码时钟。退场开始即归还 DisplayOrientationPort 的方向和系统栏租约，隐身保护独立保留到退场结束，鸿蒙交给 CampusPrivacyGuard。
-- manga_reader_controller.dart 管跳章规则、当前章与相邻两章的预取和取消、进度提交、前台计时、阅读设置和自动滚动。无痕跳过进度、历史和时长，退出释放会话资源。
+- manga_reader_page.dart 协调生命周期、按键、亮度、常亮与单页操作，沉浸模式按工具栏切换系统栏。退场开始即归还 DisplayOrientationPort 的方向和系统栏租约，隐身保护独立保留到退场结束，鸿蒙等待系统确认后显示，防窥监听由 CampusPrivacyGuard 负责。
+- manga_reader_controller.dart 管跳章规则、当前章与相邻两章的预取和取消、进度提交、前台计时、阅读设置和分页自动翻页。预热命中时同步交接下一章首图，异步收尾旧章。无痕跳过进度、历史和时长，退出释放会话资源。
 - manga_reader_textures.dart 优先调度可见底图和细节瓦片，按速度和拖动预览预取，处理裁边、取消和句柄复用。并发和句柄上限见 _maxJobs、_maxPrefetchJobs 和 _maxOpenHandles，纹理按 MangaByteLruCache 记账。挂起和退出回收句柄与纹理。
-- manga_reader_viewport.dart 管阅读手势、工具栏自动收起、双击缩放与回弹、负亮度遮罩和墨水屏刷新。连续模式在画布首尾显示换章入口，分页保留过渡卡。重试按钮按画布底色调整对比度。
-- manga_reader_layout.dart 把双页、竖向折痕避让、拆页、旋转和缩放映射到原图坐标，计算可见瓦片、恢复位置、连续模式章节提示位置与拉动距离。
+- 临近章末仅预热下一章首页底图，计入现有预算。连续短页按同屏页数分摊底图预算。手动重试清除该页纹理、探图和裁边，强制重取在线页。
+- manga_reader_viewport.dart 管边缘翻页、单手缩放、逐帧自动滚动、轻触暂停、工具栏收起、负亮度遮罩与墨水屏刷新。连续模式在画布首尾显示换章入口，分页保留过渡卡。完读要核对末组实际显示，屏外预取不能触发。
+- manga_reader_layout.dart 把双页、竖向折痕避让、拆页、旋转和缩放映射到原图坐标，计算可见瓦片、翻页前平移、连续短页补齐与失败占位，恢复位置并定位章节提示。
 - manga_reader_painter.dart 在整页底图上用细节瓦片替换相应区域，避免半透明像素重复合成。无底图时与视口共用 paintFallback 复用其他采样档的瓦片，按需应用灰阶、反色和颜色混合。
-- manga_reader_overlay.dart 提供玻璃顶底栏、章节目录、进度拖动预览与预取、阅读快捷操作，仅双页布局显示双页纠偏。
-- manga_reader_settings_sheet.dart 与全局阅读设置共用默认阅读、显示与交互、条漫、章节导航和色彩设置控件。
+- manga_reader_overlay.dart 提供书名与章名、玻璃顶底栏、章节目录、进度拖动预览与预取、阅读快捷操作，仅双页布局显示双页纠偏。
+- manga_reader_settings_sheet.dart 区分本书与全局设置，滤镜预览隐藏工具栏。与全局阅读设置共用控件。
 
 # 测试
 
-- manga_ui_test.dart 覆盖门禁、五栏入口矩阵、单分类零占位、书架、详情、历史、分类、归档与目录导入、临时副本回收、备份与清除数据。manga_navigation_test.dart 守护五栏拖动与读屏、头图对比度。
+- manga_ui_test.dart 覆盖门禁、五栏入口矩阵、单分类零占位、书架、详情、历史、分类、归档与目录导入、单页系统分享、临时副本回收、备份与清除数据。manga_navigation_test.dart 守护五栏拖动与读屏、头图对比度。
 - manga_ui_support.dart 提供漫画测试运行环境，协调本机文件操作和组件时钟。
-- manga_mihon_parity_ui_test.dart 守护窄屏设置、密码锁与防截屏。manga_mihon_library_checks.dart 覆盖书架与图源目录，manga_mihon_reader_checks.dart 覆盖阅读器目录、拖动预取、缩放时底图像素、工具栏收起与连续换章。
+- manga_mihon_parity_ui_test.dart 守护窄屏设置、密码锁与防截屏。manga_mihon_library_checks.dart 覆盖书架与图源目录，manga_mihon_reader_checks.dart 覆盖阅读器目录、拖动预取、缩放时底图像素、工具栏与系统栏联动、常亮、滤镜预览与连续换章。
 - manga_m6_ui_test.dart 守护同步冲突和本机模式、侧车摘要不匹配确认、书单预览与分享上限、追踪分组、宽屏双页与折痕避让。
 - manga_m5_ui_test.dart 覆盖追踪授权与快照保护、绑定和推送确认、迁移记录、热力图点选、维护开关与私有备份恢复和删除。
 - manga_m4_ui_test.dart 覆盖图源置顶与筛选、扩展授权与验证会话、分组搜索和重试、低置信迁移与撤销、更新进度、同日展开和日历。
 - manga_remote_ui_test.dart 覆盖实例同意与入架、搜源与详情验证、验证返回前台与会话清理、刷新章节、离线下载与删除、队列和配额交互、清除数据。
-- manga_reader_controller_test.dart 检查底图调度、预取和句柄上限、进度和无痕切换、请求取消、失败重试与退出清理。
-- manga_reader_layout_test.dart 核对原图定位、旋转与镜像、双页顺序、拆页中缝、缩放边界、连续阅读首尾与页间位移、可见瓦片预算。
-- manga_reader_ui_test.dart 覆盖两处阅读入口、重试与验证按钮对比度、模式与手势、进度条、自动滚动、折叠屏双页绘制与纠偏、无痕、方向租约和生命周期。
+- manga_reader_controller_test.dart 检查底图调度、预热交接、预取和句柄上限、进度和无痕切换、请求取消、失败重试与退出清理。
+- manga_reader_layout_test.dart 核对原图定位、旋转与镜像、双页顺序、拆页中缝、缩放边界、连续阅读首尾、短页铺满、失败页与页间位移、可见瓦片预算。
+- manga_reader_ui_test.dart 覆盖两处阅读入口、重试与验证按钮对比度、单手缩放、边缘翻页、末组完读、进度条、自动滚动与暂停、折叠屏双页绘制与纠偏、无痕、方向租约和生命周期。
 - manga_detail_checks.dart 补充窄屏大字号、跨页缺章、筛选、标记此前已读和笔记失败重试。manga_library_checks.dart 检查共用列表的搜索防抖、分页和旧结果丢弃。
 - 框架注册和显隐规则见 toolbox_submodule_test.dart。三端备份排除见 legal_page_test.dart，鸿蒙导出白名单见 test_toolbox_files.mjs。

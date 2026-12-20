@@ -1,6 +1,7 @@
 package com.superxd.superxd
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
+import androidx.core.content.FileProvider
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -58,6 +60,23 @@ class ToolboxFileExporter(private val activity: Activity) : MethodChannel.Method
                     val mime = requireNotNull(call.argument<String>("mimeType"))
                     require(mime in externalMimes && extensions[mime] == filename.substringAfterLast('.'))
                     dispatch(Export(source, filename, mime, result))
+                }
+                "shareImage" -> {
+                    // 只授权这一张临时页。沿用日历导出的只读缓存根，不扩大 FileProvider 范围。
+                    val root = File(activity.cacheDir.canonicalFile, "calendar_export/manga_share")
+                    val image = File(requireNotNull(call.argument<String>("source"))).canonicalFile
+                    val mime = requireNotNull(call.argument<String>("mimeType"))
+                    require(image.parentFile == root && image.isFile && image.name.matches(externalName))
+                    require(mime.startsWith("image/") && mime in externalMimes && extensions[mime] == image.extension)
+                    val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.calendar_export", image)
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = mime
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        clipData = ClipData.newRawUri(image.name, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    activity.startActivity(Intent.createChooser(send, "分享图片"))
+                    result.success(true)
                 }
                 "open" -> {
                     val uri = Uri.parse(requireNotNull(call.argument<String>("uri")))

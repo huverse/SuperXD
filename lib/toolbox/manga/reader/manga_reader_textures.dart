@@ -12,6 +12,13 @@ import 'package:superxd/domain/manga_workspace_port.dart';
 
 typedef _Key = (int, MangaReaderTileSpec);
 typedef _Cache = MangaByteLruCache<Object, ui.Image>;
+typedef MangaReaderWarmPage = ({
+  int chapterId,
+  String revision,
+  MangaReaderPageProbe probe,
+  MangaReaderTileSpec baseSpec,
+  ui.Image image,
+});
 
 class _Page {
   final cancel = Completer<void>();
@@ -43,7 +50,9 @@ final class MangaReaderTextures {
   final _pages = <int, _Page>{};
   final _probes = <int, MangaReaderPageProbe>{};
   final _bases = <int, MangaReaderTileSpec>{};
+  final _previousBases = <int, MangaReaderTileSpec>{};
   final _failed = <int>{};
+  final _refresh = <int>{};
   final _challenges = <int, MangaChallengeRequest>{};
   MangaChallengeRequest? challenge(int index) => _challenges[index];
   final _crops = <int, ui.Rect>{};
@@ -61,6 +70,11 @@ final class MangaReaderTextures {
   final _prefetch = <_Key>{};
   final _warmed = <_Key>{};
   final _skipPrefetch = <int>{};
+  MangaReaderChapterSession? _next;
+  Completer<void>? _warmToken;
+  Future<void>? _warming;
+  Future<void>? get warming => _warming;
+  MangaReaderWarmPage? _warm;
   bool _cropBorders = false;
   bool _webtoon = false;
   static const _maxJobs = 4;
@@ -74,8 +88,16 @@ final class MangaReaderTextures {
   Future<void>? _closing;
 
   ui.Image? image(int index, MangaReaderTileSpec spec) => _cache[(index, spec)];
-  MangaReaderTileSpec? baseSpec(int index) => _bases[index];
-  ui.Image? baseImage(int index) => _bases[index] == null ? null : _cache[(index, _bases[index]!)];
+  MangaReaderTileSpec? baseSpec(int index) {
+    final previous = _previousBases[index];
+    if (previous != null && _cache[(index, previous)] != null) return previous;
+    return _bases[index];
+  }
+
+  ui.Image? baseImage(int index) {
+    final base = baseSpec(index);
+    return base == null ? null : _cache[(index, base)];
+  }
 
   List<({MangaReaderTileSpec spec, ui.Image image})> fallbackTiles(
     int index,
@@ -112,11 +134,25 @@ final class MangaReaderTextures {
   MangaReaderPageProbe? probe(int index) => _probes[index];
   ui.Rect? crop(int index) => _crops[index];
   bool pageFailed(int index) => _failed.contains(index);
+  bool failedSpread(int index) => _visible.containsKey(index) && _visible.keys.any(pageFailed);
 
   void retryPage(int index) {
     if (!_failed.remove(index)) return;
-    _challenges.remove(index);
     _release(index);
+    _challenges.remove(index);
+    _skipPrefetch.remove(index);
+    _warmed.removeWhere((key) => key.$1 == index);
+    _probes.remove(index);
+    _bases.remove(index);
+    _previousBases.remove(index);
+    _crops.remove(index);
+    for (final key in _cache.keys.whereType<_Key>().where((key) => key.$1 == index).toList()) {
+      _cache.remove(key);
+    }
+    // 损坏页重取后尺寸可能变化，等新探图上屏再接收可见块坐标。
+    if (_visible.containsKey(index)) _visible[index] = const [];
+    _refresh.add(index);
+    _plan();
     _schedule();
     _onChanged();
   }
@@ -190,8 +226,30 @@ final class MangaReaderTextures {
     }
   }
 
+  // 缩出后同屏可能有几十张短页。底图分摊三分之一预算，给可见细块与在途上传留空间。
+  // 已上屏的原档留作过渡，放大后沿用细块补清晰度，避免页数临界时反复切换底图。
+  void _fitBases() {
+    if (_visible.length <= 3) return;
+    final limit = _cache.maxBytes ~/ (3 * _visible.length);
+    for (final index in _visible.keys) {
+      final base = _bases[index];
+      if (base == null || base.byteLength <= limit || base.sampleSize == 8) continue;
+      var next = base;
+      do {
+        next = MangaReaderTileSpec(source: base.source, sampleSize: next.sampleSize * 2);
+      } while (next.sampleSize < 8 && next.byteLength > limit);
+      if (_cache[(index, next)] != null) {
+        _previousBases.remove(index);
+      } else if (_cache[(index, base)] != null) {
+        _previousBases[index] = base;
+      }
+      _bases[index] = next;
+    }
+  }
+
   // 探测完成即重新计算优先级，不等视口提交下一帧。所有可见底图排在细块之前。
   void _plan() {
+    _fitBases();
     final tiles = <_Key>{
       for (final index in _visible.keys)
         if (_bases[index] case final base?) (index, base),
@@ -251,7 +309,7 @@ final class MangaReaderTextures {
   // 同距离优先回收最久未使用的页。极度缩小时一屏可能超过句柄上限，
   // 此时才借用窗口内已解完的页，已缓存的纹理不需要重新开页。
   bool _makeSlot() {
-    if (_pages.length < _maxOpenHandles) return true;
+    if (_pages.length + (_warming == null ? 0 : 1) < _maxOpenHandles) return true;
     int? victim;
     var distance = -1;
     for (final index in _pages.keys) {
@@ -317,13 +375,14 @@ final class MangaReaderTextures {
     if (!token.isCompleted) token.complete();
   }
 
-  MangaRequest _request(Completer<void> token, {required bool visible}) => MangaRequest(
+  MangaRequest _request(Completer<void> token, {required bool visible, bool forceRefresh = false}) => MangaRequest(
     requestId: 'reader-$_generation-${++_serial}',
     sessionGeneration: _generation,
     authorizationGeneration: 0,
     purpose: visible ? MangaPurpose.read : MangaPurpose.prefetch,
     userInitiated: visible,
     incognito: incognito,
+    forceRefresh: forceRefresh,
     timeout: const Duration(seconds: 30),
     cancel: token.future,
   );
@@ -360,11 +419,81 @@ final class MangaReaderTextures {
       if (visible != null && (visible.isEmpty || image(key.$1, visible.first) == null)) continue;
       _ensureTile(key);
     }
-    if (_tiles.isEmpty) return;
-    for (final index in _neighbors) {
-      if (_prefetchFull) return;
-      _ensureOpen(index);
+    if (_tiles.isNotEmpty) {
+      for (final index in _neighbors) {
+        if (_prefetchFull) return;
+        _ensureOpen(index);
+      }
     }
+    final next = _next;
+    if (next == null || _prefetchFull || _warming != null || _warmToken != null || !_makeSlot()) return;
+    final token = _warmToken = Completer<void>();
+    final task = _warming = _preload(next, token).whenComplete(() => _warming = null);
+    _track(task, prefetch: true);
+  }
+
+  // 与本章预取共用并发、句柄和字节预算。每份邻章清单只尝试一次，失败留给用户换章时处理。
+  void prefetchNext(MangaReaderChapterSession next) {
+    if (_closing != null || _next == next) return;
+    cancelNext();
+    _next = next;
+    _schedule();
+  }
+
+  Future<void> _preload(MangaReaderChapterSession next, Completer<void> token) async {
+    MangaReaderPageHandle? handle;
+    ui.Image? image;
+    try {
+      final id = next.chapter.id;
+      handle = await _workspace.openReaderPage(id, 0, _request(token, visible: false));
+      if (token.isCompleted) return;
+      final probe = handle.probe;
+      final spec = planReaderBaseTile(probe, lowMemory: lowMemory);
+      if (spec == null || !_cache.reserve(token, spec.byteLength * 3)) return;
+      final pixels = await handle.decodeTile(spec, _request(token, visible: false));
+      if (token.isCompleted) return;
+      image = await _upload(pixels);
+      if (token.isCompleted) return;
+      _cache.remove(token);
+      if (!_cache.reserve(token, image.width * image.height * 4)) return;
+      _warm = (chapterId: id, revision: next.revision, probe: probe, baseSpec: spec, image: image);
+      image = null;
+    } catch (error, stack) {
+      if (!token.isCompleted) campusLog('[MangaReader] action=prefetch_first_page errorType=${error.runtimeType}\n$stack');
+    } finally {
+      if (_warm == null || token.isCompleted) _cache.remove(token);
+      image?.dispose();
+      if (handle != null) await _closeHandle(handle);
+    }
+  }
+
+  void cancelNext() {
+    _next = null;
+    if (_warmToken case final token?) {
+      _cancel(token);
+      _cache.remove(token);
+      _warmToken = null;
+    }
+    _warm?.image.dispose();
+    _warm = null;
+  }
+
+  MangaReaderWarmPage? takeWarmPage(int id) {
+    final page = _warm;
+    if (page == null || page.chapterId != id) return null;
+    _warm = null;
+    return page;
+  }
+
+  void adopt(MangaReaderWarmPage page, String revision) {
+    final image = page.image;
+    if (_chapterId != page.chapterId || page.revision != revision ||
+        !_cache.put((0, page.baseSpec), image, image.width * image.height * 4)) {
+      image.dispose();
+      return;
+    }
+    _probes[0] = page.probe;
+    _bases[0] = page.baseSpec;
   }
 
   bool get _prefetchFull => _jobs >= _maxJobs || _prefetchJobs >= _maxPrefetchJobs;
@@ -386,7 +515,7 @@ final class MangaReaderTextures {
   void _ensureOpen(int index) {
     if (_pages.containsKey(index) || _failed.contains(index) || !_active(index)) return;
     final prefetch = !_visible.containsKey(index);
-    if (prefetch && _skipPrefetch.contains(index)) return;
+    if (prefetch && (_skipPrefetch.contains(index) || _refresh.contains(index))) return;
     if (!_needsHandle(index) || !_makeSlot()) return;
     final page = _pages[index] = _Page();
     _track(_open(index, page), prefetch: prefetch);
@@ -395,18 +524,20 @@ final class MangaReaderTextures {
   Future<void> _open(int index, _Page page) async {
     final visible = _visible.containsKey(index);
     try {
-      final handle = await _workspace.openReaderPage(_chapterId, index, _request(page.cancel, visible: visible));
+      final request = _request(page.cancel, visible: visible, forceRefresh: visible && _refresh.contains(index));
+      final handle = await _workspace.openReaderPage(_chapterId, index, request);
       if (page.cancel.isCompleted) {
         await _closeHandle(handle);
         return;
       }
       page.handle = handle;
+      _refresh.remove(index);
       _probes[index] = handle.probe;
       final base = planReaderBaseTile(handle.probe, lowMemory: lowMemory);
-      if (base != null) {
-        _bases[index] = base;
-      } else {
+      if (base == null) {
         _bases.remove(index);
+      } else if (_bases[index]?.source != base.source || baseImage(index) == null) {
+        _bases[index] = base;
       }
       if (_visible.containsKey(index)) {
         _plan();
@@ -468,6 +599,7 @@ final class MangaReaderTextures {
       image = await _upload(pixels);
       if (token.isCompleted) return;
       cached = _cache.put(key, image, image.width * image.height * 4);
+      if (cached && spec == _bases[index]) _previousBases.remove(index);
       if (cached && _tiles.contains(key)) {
         _cache.pin(key);
         _onChanged();
@@ -594,6 +726,7 @@ final class MangaReaderTextures {
   /// 只撤回在途开页，后续请求立即按新的隐身状态分配缓存。
   void setIncognito(bool value) {
     if (value == incognito) return;
+    cancelNext();
     incognito = value;
     for (final entry in _pages.entries.toList()) {
       if (entry.value.handle == null) _release(entry.key);
@@ -602,6 +735,8 @@ final class MangaReaderTextures {
   }
 
   void suspend() {
+    cancelNext();
+    _previousBases.clear();
     request(const {}, count: 0, velocity: 0, cropBorders: _cropBorders, webtoon: _webtoon);
     for (final index in _pages.keys.toList()) {
       _release(index);
@@ -618,6 +753,7 @@ final class MangaReaderTextures {
     _bases.clear();
     _crops.clear();
     _failed.clear();
+    _refresh.clear();
     _challenges.clear();
     _skipPrefetch.clear();
   }
