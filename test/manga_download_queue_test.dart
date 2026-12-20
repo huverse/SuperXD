@@ -13,6 +13,7 @@ import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
+import 'package:superxd/domain/manga_widget.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
@@ -174,12 +175,17 @@ void main() {
     });
   }
 
-  Future<void> open({DateTime Function()? now, Future<bool> Function()? wifiConnected}) async {
+  Future<void> open({
+    DateTime Function()? now,
+    Future<bool> Function()? wifiConnected,
+    Future<void> Function(MangaWidgetSnapshot)? onWidgetChanged,
+  }) async {
     workspace = await openMangaGatewayWorkspace(
       base,
       network: const OnlineNetworkPolicy(),
       client: MockClient(remote.send),
       vault: vault,
+      onWidgetChanged: onWidgetChanged,
       now: now,
       wifiConnected: wifiConnected,
     );
@@ -243,6 +249,48 @@ void main() {
       await handle.close();
     }
   }
+
+  test('仅限已下载时，发布与删除离线章节同步更新桌面卡，清空任务记录不改变续读位置', () async {
+    final cards = <MangaWidgetSnapshot>[];
+    await open(onWidgetChanged: (card) async => cards.add(card));
+    final chapter = (await seed()).single;
+    final session = await workspace.openChapter(chapter.id);
+    await workspace.commitReadingProgress(MangaReaderProgressCommit(
+      chapterId: chapter.id,
+      anchor: MangaChapterAnchor(pageIndex: 1, revision: session.revision, sequence: 1),
+      readAt: 12000, readDuration: 500,
+    ));
+    await session.onClose!();
+    await workspace.savePreferences(const MangaLibraryPreferences(downloadedOnly: true));
+    expect(cards.last.hasReading, isFalse);
+    cards.clear();
+    await run([chapter.id]);
+    expect(cards.single.pageLabel, '第 2 页');
+    await workspace.clearFinishedDownloads();
+    expect(cards.single.hasReading, isTrue);
+    await workspace.deleteOfflineChapter(chapter.id);
+    expect(cards.last.hasReading, isFalse);
+    expect(cards.last.emptyHint, '暂无可读的离线章节');
+  });
+
+  test('仅限已下载时邻章预取和离线文件缺失都不允许回退到服务器', () async {
+    await open();
+    remote.books = 2;
+    final chapters = await seed();
+    final id = chapters.last.id;
+    await run([id]);
+    await workspace.savePreferences(const MangaLibraryPreferences(downloadedOnly: true));
+    final before = remote.requests;
+    final book = await workspace.manga(chapters.first.mangaId);
+    expect(book!.resume!.chapterId, id);
+    final session = await workspace.openChapter(id);
+    expect((session.previous, session.next), (null, null));
+    await session.onClose!();
+    await expectLater(workspace.openChapter(chapters.first.id, prefetch: true), throwsA(isA<MangaException>()));
+    await (await _files(offline)).single.delete();
+    await expectLater(workspace.openChapter(id), throwsA(isA<MangaException>()));
+    expect(remote.requests, before);
+  });
 
   test('发布的 CBZ 原生可读，章节原序、元数据脱敏，重开后断网仍能解码与导出', () async {
     await open();
@@ -520,6 +568,44 @@ void main() {
       expect(await _files(staging), isEmpty);
     });
   }
+
+  test('全部暂停同时拦住在途与排队章节，继续队列按新顺序续传且不重试待授权项', () async {
+    await open();
+    remote.books = 4;
+    final chapters = await seed();
+    await workspace.saveModuleSettings(const MangaModuleSettings(downloadConcurrency: 1));
+    final blocked = chapters.first.id;
+    remote.onImage = (_, _) async => http.Response('', 401);
+    await run([blocked], target: MangaDownloadStatus.authRequired);
+    final ids = chapters.skip(1).map((chapter) => chapter.id).toList();
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    remote.onImage = (_, page) async {
+      if (page == 2) {
+        entered.complete();
+        await release.future;
+      }
+      return _image(page);
+    };
+    try {
+      await workspace.enqueueDownloads(ids);
+      await entered.future.timeout(_wait);
+      await workspace.pauseAllDownloads().timeout(_wait);
+    } finally {
+      remote.onImage = null;
+      release.complete();
+    }
+    final paused = await workspace.downloads();
+    expect(paused.skip(1).map((task) => task.status), everyElement(MangaDownloadStatus.paused));
+    expect(paused.skip(1).map((task) => task.completedPages), [1, 0, 0]);
+    expect(remote.requestedPages, [1, 1, 2]);
+    await workspace.moveDownload(ids.first, ids.length);
+    await run(ids, action: workspace.resumeAllDownloads);
+    expect(remote.requestedPages, [1, 1, 2, 1, 2, 1, 2, 2]);
+    final done = await workspace.downloads();
+    expect(done.first.status, MangaDownloadStatus.authRequired);
+    expect(done.map((task) => task.chapterId), [blocked, ...ids.skip(1), ids.first]);
+  });
 
   test('仅 Wi-Fi 时断网暂停整队，恢复途中切换网络只保留已校验的页', () async {
     var wifi = false;

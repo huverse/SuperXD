@@ -242,7 +242,7 @@ class MangaSheet extends StatelessWidget {
 }
 
 /// 只读工作区生成的本机封面。备份里的远端缩略图不会触发联网。
-class MangaCover extends StatelessWidget {
+class MangaCover extends StatefulWidget {
   const MangaCover({super.key, required this.path, this.fallback, this.fit = BoxFit.cover});
 
   final String? path;
@@ -250,14 +250,42 @@ class MangaCover extends StatelessWidget {
   final BoxFit fit;
 
   @override
+  State<MangaCover> createState() => _MangaCoverState();
+}
+
+class _MangaCoverState extends State<MangaCover> {
+  // 封面文件名含内容摘要。只登记正在展示的尺寸，像素始终归 Flutter 的 ImageCache 管。
+  static final _visible = <String, Map<Object, _BoundedCoverImage>>{};
+  final _owner = Object();
+
+  void _release(String? path) {
+    final sizes = _visible[path];
+    sizes?.remove(_owner);
+    if (sizes != null && sizes.isEmpty) _visible.remove(path);
+  }
+
+  @override
+  void didUpdateWidget(MangaCover oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.path != widget.path) _release(oldWidget.path);
+  }
+
+  @override
+  void dispose() {
+    _release(widget.path);
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
+    final fit = widget.fit;
     final placeholder =
-        fallback ??
+        widget.fallback ??
         Center(
           child: CampusIcon(CampusIcons.manga, color: palette.onSurfaceVariant),
         );
-    final file = path;
+    final file = widget.path;
     return ColoredBox(
       color: fit == BoxFit.contain ? Colors.transparent : palette.surfaceSelected,
       child: file == null
@@ -266,18 +294,29 @@ class MangaCover extends StatelessWidget {
               builder: (context, bounds) {
                 final scale = MediaQuery.devicePixelRatioOf(context);
                 // 同时限制宽和高，避免长图作为封面时解码完整页。
-                return Image(
-                  image: _BoundedCoverImage(
-                    FileImage(File(file)),
-                    width: (bounds.maxWidth * scale).clamp(1, 1024).ceil(),
-                    height: (bounds.maxHeight * scale).clamp(1, 1536).ceil(),
-                  ),
+                final provider = _BoundedCoverImage(
+                  FileImage(File(file)),
+                  width: (bounds.maxWidth * scale).clamp(1, 1024).ceil(),
+                  height: (bounds.maxHeight * scale).clamp(1, 1536).ceil(),
+                );
+                Widget image(_BoundedCoverImage source, {ImageFrameBuilder? frameBuilder}) => Image(
+                  image: source,
                   width: double.infinity,
                   height: double.infinity,
                   fit: fit,
                   excludeFromSemantics: true,
+                  frameBuilder: frameBuilder,
                   errorBuilder: (context, error, stack) => placeholder,
                 );
+                return image(provider, frameBuilder: (context, child, frame, _) {
+                  if (frame != null) {
+                    (_visible[file] ??= {})[_owner] = provider;
+                    return child;
+                  }
+                  // 详情与书架的目标尺寸不同，高清帧就绪前同步复用书架已绘制的缩略图。
+                  final preview = _visible[file]?.values.firstOrNull;
+                  return preview == null || preview == provider ? child : image(preview);
+                });
               },
             ),
     );

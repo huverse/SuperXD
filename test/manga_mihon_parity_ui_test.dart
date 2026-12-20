@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -11,6 +12,7 @@ import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_library_view.dart';
+import 'package:superxd/toolbox/manga/manga_maintenance_page.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_pin_lock.dart';
 import 'package:superxd/toolbox/manga/manga_settings_page.dart';
@@ -116,6 +118,8 @@ void _settings() {
     final workspace = runtime.manga.workspace;
     await tester.resolve(workspace.savePreferences(const MangaLibraryPreferences(
       view: MangaViewMode.list,
+      sort: MangaSort.lastRead,
+      descending: true,
       unread: MangaFilter.include,
       downloadedOnly: true,
     )));
@@ -185,6 +189,8 @@ void _settings() {
           final saved = await tester.resolve(workspace.preferences());
           expect(saved.view, MangaViewMode.list);
           expect(saved.downloadedOnly, isTrue);
+          expect(saved.sort, MangaSort.alphabetical);
+          expect(saved.descending, isFalse);
           expect(saved.unread, const MangaLibraryPreferences().unread);
       }
       await reveal(last);
@@ -194,6 +200,90 @@ void _settings() {
       expect(tester.takeException(), isNull, reason: label);
       await tester.binding.handlePopRoute();
       await tester.see(find.byType(MangaSettingsPage));
+    }
+  });
+
+  check('设置按分组和关键词筛选，搜索直接进入命中分组并回读摘要', (tester) async {
+    await open(tester);
+    await hub(tester);
+    await tester.see(find.text('从右到左 · 双击 2.0×'));
+    final field = find.byType(TextField);
+    Future<void> search(String query) async {
+      await tester.enterText(field, query);
+      await tester.pump();
+    }
+
+    for (final (query, section) in const [
+      ('角标', '书架'), ('双击', '阅读器'), ('常亮', '阅读器'), ('音量', '阅读器'),
+      ('CBZ', '下载'), ('扩展仓库', '浏览与图源'), ('同步进度', '追踪'), ('备份', '数据与存储'),
+      ('拼音', '高级'), ('密码', '安全与隐私'),
+    ]) {
+      await search(query);
+      expect(find.text(section), findsOneWidget);
+    }
+    await search('无此选项');
+    expect(find.text('没有匹配的设置'), findsOneWidget);
+    await search('Wi-Fi');
+    expect(find.text('下载'), findsOneWidget);
+    expect(find.text('追踪'), findsOneWidget);
+    expect(find.text('书架'), findsNothing);
+    await search('wifi');
+    await tester.tapWhenReady(find.text('下载'));
+    await tester.tapWhenReady(find.text('仅 Wi-Fi 下载'));
+    await tester.until(() => selected(tester, '仅 Wi-Fi 下载'), '下载偏好保存完成');
+    await tester.binding.handlePopRoute();
+    await tester.see(find.text('2 GiB · 仅 Wi-Fi'));
+
+    await search('常亮');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.see(find.byType(MangaReaderGlobalSettingsPage));
+    await tester.see(find.text('默认阅读'));
+  });
+
+  check('维护和存储在关闭自动备份时也共享保留份数，双向修改后均回读', (tester) async {
+    final service = runtime.manga;
+    Future<void> show(Widget page) async {
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: page));
+      await tester.see(find.byType(ListView));
+      final row = find.text(page is MangaMaintenancePage ? '保留最近备份' : '保留份数');
+      final scroll = find.descendant(of: find.byType(ListView), matching: find.byType(Scrollable)).first;
+      await tester.scrollUntilVisible(row, 350, scrollable: scroll);
+    }
+
+    Finder selectedCount(int n) => find.descendant(
+      of: find.byWidgetPredicate((w) => w is MangaToolPage<Object> && !w.saving),
+      matching: find.text('$n 份'),
+    );
+
+    await show(MangaMaintenancePage(service: service));
+    await tester.tapWhenReady(find.text('4 份'));
+    await tester.tapWhenReady(find.text('2 份'));
+    await tester.see(selectedCount(2));
+    expect((await tester.resolve(service.workspace.maintenancePreferences())).backupKeepCount, 2);
+
+    await show(MangaStorageSettingsPage(runtime: runtime, service: service));
+    await tester.see(selectedCount(2));
+    await tester.tapWhenReady(find.text('保留份数'));
+    await tester.tapWhenReady(find.text('5 份'));
+    await tester.see(selectedCount(5));
+    expect((await tester.resolve(service.workspace.maintenancePreferences())).backupKeepCount, 5);
+
+    await show(MangaMaintenancePage(service: service));
+    await tester.see(selectedCount(5));
+  });
+
+  check('iOS 解释系统截屏限制，不显示无效的防截屏策略选项', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    try {
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: MangaSecuritySettingsPage(runtime: runtime, service: runtime.manga),
+      ));
+      await tester.see(find.text('iOS 不支持阻止系统截屏'));
+      expect(find.text('防截屏策略'), findsNothing);
+      expect(find.text('设置密码'), findsOneWidget);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
     }
   });
 

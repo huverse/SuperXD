@@ -4,6 +4,7 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -29,14 +30,15 @@ Future<bool> addMangaToLibrary(BuildContext context, MangaService service, Manga
             builder: (_) => _CategoryPicker(
               service: service,
               mangaIds: {book.id},
-              categories: editable,
+              categories: categories,
               counts: {for (final id in book.categoryIds) id: 1},
               addToLibrary: true,
             ),
           ) ??
           false;
     }
-    await workspace.setFavorite({book.id}, true, categoryIds: {if (selected != null) selected.id});
+    // 移出书架和批量分配后可能已有分类，自动入架仅为尚未分类的书补默认值。
+    await workspace.setFavorite({book.id}, true, categoryIds: book.categoryIds.isEmpty ? {if (selected != null) selected.id} : null);
     service.refresh();
     if (context.mounted) showCampusToast(context, '已加入书架');
     return true;
@@ -47,16 +49,16 @@ Future<bool> addMangaToLibrary(BuildContext context, MangaService service, Manga
 }
 
 /// 默认分类由数据库推导。部分选中的分类保持原样，除非用户明确全选或全不选。
-Future<bool> pickMangaCategories(BuildContext context, MangaService service, Map<int, Set<int>> categoriesByManga) async {
+Future<bool> pickMangaCategories(
+  BuildContext context,
+  MangaService service,
+  Map<int, Set<int>> categoriesByManga, {
+  bool addToLibrary = false,
+}) async {
   if (categoriesByManga.isEmpty) return false;
   try {
     final categories = await service.workspace.categories();
     if (!context.mounted) return false;
-    final editable = categories.where((c) => !c.isDefault).toList();
-    if (editable.isEmpty) {
-      await showCampusNotice(context, '还没有分类，请先在分类管理里新建');
-      return false;
-    }
     final counts = <int, int>{};
     for (final ids in categoriesByManga.values) {
       for (final id in ids) {
@@ -66,7 +68,13 @@ Future<bool> pickMangaCategories(BuildContext context, MangaService service, Map
     final selected = categoriesByManga.keys.toSet();
     return await showCampusSheet<bool>(
           context: context,
-          builder: (_) => _CategoryPicker(service: service, mangaIds: selected, categories: editable, counts: counts),
+          builder: (_) => _CategoryPicker(
+            service: service,
+            mangaIds: selected,
+            categories: categories,
+            counts: counts,
+            addToLibrary: addToLibrary,
+          ),
         ) ??
         false;
   } catch (error, stack) {
@@ -95,8 +103,34 @@ class _CategoryPicker extends StatefulWidget {
 }
 
 class _CategoryPickerState extends State<_CategoryPicker> {
+  late final _categories = widget.categories.where((c) => !c.isDefault).toList();
   final _changes = <int, bool>{};
+  final _name = GlobalKey<FormFieldState<String>>();
+  bool _creating = false;
   bool _saving = false;
+
+  Future<void> _create() async {
+    final field = _name.currentState;
+    if (_saving || field == null || !field.validate()) return;
+    final name = field.value!.trim();
+    setState(() => _saving = true);
+    final service = widget.service;
+    try {
+      final id = await service.workspace.createCategory(name);
+      service.refresh();
+      if (!mounted) return;
+      setState(() {
+        _categories.insert(0, MangaCategory(id: id, name: name, order: _categories.length + 1));
+        _changes[id] = true;
+        _creating = false;
+        _saving = false;
+      });
+    } catch (error, stack) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      showMangaError(context, error, stack, message: '分类未创建，请重试');
+    }
+  }
 
   bool? _initial(int id) {
     final count = widget.counts[id] ?? 0;
@@ -128,7 +162,7 @@ class _CategoryPickerState extends State<_CategoryPicker> {
     try {
       if (widget.addToLibrary) {
         await service.workspace.setFavorite(widget.mangaIds, true, categoryIds: {
-          for (final category in widget.categories)
+          for (final category in _categories)
             if (_changes[category.id] ?? _initial(category.id) ?? false) category.id,
         });
       } else {
@@ -153,19 +187,20 @@ class _CategoryPickerState extends State<_CategoryPicker> {
   Widget build(BuildContext context) => PopScope(
     canPop: !_saving,
     child: MangaSheet(
-      title: '分配分类',
-      child: Padding(
+      title: _creating ? '新建分类' : '分配分类',
+      child: _creating ? _editor() : Padding(
         padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            mangaAction('新建分类', CampusIcons.add, _saving ? null : () => setState(() => _creating = true)),
             Flexible(
               child: ListView.builder(
                 shrinkWrap: true,
-                itemCount: widget.categories.length,
+                itemCount: _categories.length,
                 itemBuilder: (context, index) {
-                  final category = widget.categories[index];
+                  final category = _categories[index];
                   final id = category.id;
                   final value = _changes[id] ?? _initial(id);
                   return Material(
@@ -199,6 +234,41 @@ class _CategoryPickerState extends State<_CategoryPicker> {
           ],
         ),
       ),
+    ),
+  );
+
+  Widget _editor() => SingleChildScrollView(
+    padding: EdgeInsets.fromLTRB(CampusGap.large, campusFieldGap(context), CampusGap.large, CampusGap.large),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: CampusGap.medium,
+      children: [
+        TextFormField(
+          key: _name,
+          enabled: !_saving,
+          autofocus: true,
+          textInputAction: TextInputAction.done,
+          onFieldSubmitted: (_) => _create(),
+          decoration: const InputDecoration(labelText: '分类名称'),
+          validator: (input) {
+            final value = input?.trim() ?? '';
+            if (value.isEmpty) return '请输入分类名称';
+            if (_categories.any((c) => c.name == value) || widget.categories.any((c) => c.isDefault && c.name == value)) {
+              return '这个分类已存在';
+            }
+            return null;
+          },
+        ),
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: CampusGap.small,
+          runSpacing: CampusGap.small,
+          children: [
+            mangaAction('取消', CampusIcons.close, _saving ? null : () => setState(() => _creating = false)),
+            mangaAction('创建', CampusIcons.check, _saving ? null : _create, primary: true, busy: _saving),
+          ],
+        ),
+      ],
     ),
   );
 }

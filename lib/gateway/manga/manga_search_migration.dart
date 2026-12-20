@@ -339,7 +339,7 @@ mixin _SearchMigration on _ExtensionService {
       }, write: true);
 
   @override
-  Future<void> rollbackMigration(int migrationId) =>
+  Future<int> rollbackMigration(int migrationId) =>
       _gate(() => _db.rollbackMigrationTransaction(migrationId), write: true);
 
   @override

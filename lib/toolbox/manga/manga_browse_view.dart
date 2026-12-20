@@ -60,7 +60,7 @@ class _Source {
     if (source case final extension?) {
       return enabled ? '扩展 · ${mangaLanguageLabel(extension.language)}' : '扩展已停用';
     }
-    return server?.kind.label ?? '本机漫画';
+    return server?.kind.label ?? '导入归档、文件夹或图片';
   }
 }
 
@@ -532,7 +532,10 @@ class _BrowseState extends State<MangaBrowseView> {
       runtime: widget.runtime, service: _service, controller: widget.controller, active: widget.active,
       incognito: widget.incognito, onSources: () => _select(0),
     ),
-    2 => MangaMigrationView(runtime: widget.runtime, service: _service, controller: widget.controller, active: widget.active),
+    2 => MangaMigrationView(
+      runtime: widget.runtime, service: _service, controller: widget.controller, active: widget.active,
+      incognito: widget.incognito,
+    ),
     _ => FutureBuilder<_Sources>(
       future: _sources,
       builder: (_, snapshot) {

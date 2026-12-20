@@ -27,6 +27,7 @@ final class MangaDownloadQueue {
     required this._isReading,
     required this._wifi,
     required this._clock,
+    this._onOfflineChanged,
   }) : _db = database;
 
   static const _capacityError = MangaRemoteException('队列已满，请先清空已结束的任务', code: MangaErrorCode.budgetExceeded);
@@ -40,6 +41,16 @@ final class MangaDownloadQueue {
   final bool Function(int) _isReading;
   final Future<bool> Function() _wifi;
   final DateTime Function() _clock;
+  final Future<void> Function(Set<int>)? _onOfflineChanged;
+
+  Future<void> _offlineChanged(Set<int> books) async {
+    try {
+      await _onOfflineChanged?.call(books);
+    } catch (error, stack) {
+      // 发布和删除已提交，桌面刷新失败不能让队列回退。
+      _logError('offline_changed', error, stack);
+    }
+  }
 
   final _tasks = <int, MangaDownloadTask>{};
   final _active = <int, _Run>{};
@@ -58,15 +69,6 @@ final class MangaDownloadQueue {
   static bool _finished(MangaDownloadTask task) =>
       task.status == MangaDownloadStatus.published || task.status == MangaDownloadStatus.cancelled;
 
-  static bool _running(MangaDownloadTask task) => switch (task.status) {
-    MangaDownloadStatus.queued ||
-    MangaDownloadStatus.resolving ||
-    MangaDownloadStatus.downloading ||
-    MangaDownloadStatus.verifying ||
-    MangaDownloadStatus.archiving => true,
-    _ => false,
-  };
-
   Future<void>? _startup;
 
   Future<void> start() => _startup ??= _initialize();
@@ -79,7 +81,7 @@ final class MangaDownloadQueue {
     final valid = await _store.initialize(
       keepStaging: {
         for (final task in downloads)
-          if (_running(task) || task.status == MangaDownloadStatus.paused) task.chapterId,
+          if (task.running || task.status == MangaDownloadStatus.paused) task.chapterId,
       },
       published: published,
     );
@@ -94,7 +96,7 @@ final class MangaDownloadQueue {
         continue;
       }
       _tasks[task.chapterId] = task;
-      if (_running(task)) {
+      if (task.running) {
         changes.add(task.copyWith(status: MangaDownloadStatus.paused, updatedAt: DateTime.now().toUtc()));
       }
     }
@@ -127,7 +129,7 @@ final class MangaDownloadQueue {
     if (reorder) _tasks.clear();
     for (final task in changes) {
       _tasks[task.chapterId] = task;
-      if (!_running(task)) _automatic.remove(task.chapterId);
+      if (!task.running) _automatic.remove(task.chapterId);
     }
     _notify();
   }
@@ -232,17 +234,23 @@ final class MangaDownloadQueue {
     _notify();
   });
 
+  Future<void> pauseAll() => _stop((_) => true);
+  Future<void> resumeAll() => _resume(null, {MangaDownloadStatus.paused});
   Future<void> resumeDownload(int chapterId) => _resume(chapterId, {MangaDownloadStatus.paused});
 
   Future<void> retryDownload(int chapterId) =>
       _resume(chapterId, {MangaDownloadStatus.authRequired, MangaDownloadStatus.failed});
 
-  Future<void> _resume(int chapterId, Set<MangaDownloadStatus> allowed) => _serial.synchronized(() async {
-    final task = _tasks[chapterId];
-    if (task == null || !allowed.contains(task.status)) return;
-    await _save([
-      task.copyWith(status: MangaDownloadStatus.queued, updatedAt: DateTime.now().toUtc(), clearError: true),
-    ]);
+  Future<void> _resume(int? chapterId, Set<MangaDownloadStatus> allowed) => _serial.synchronized(() async {
+    final tasks = chapterId == null ? _tasks.values : [?_tasks[chapterId]];
+    final now = DateTime.now().toUtc();
+    final changes = [
+      for (final task in tasks)
+        if (allowed.contains(task.status))
+          task.copyWith(status: MangaDownloadStatus.queued, updatedAt: now, clearError: true),
+    ];
+    if (changes.isEmpty) return;
+    await _save(changes);
     await _schedule();
   });
 
@@ -250,7 +258,7 @@ final class MangaDownloadQueue {
   Future<void> cancelDownload(int chapterId) => _stop((t) => t.chapterId == chapterId, cancel: true);
   Future<void> pauseServer(String instanceId) => _stop((t) => t.instanceId == instanceId);
   Future<void> cancelServer(String instanceId, {bool keepFailures = false}) => _stop(
-    (t) => t.instanceId == instanceId && (!keepFailures || _running(t) || t.status == MangaDownloadStatus.paused),
+    (t) => t.instanceId == instanceId && (!keepFailures || t.running || t.status == MangaDownloadStatus.paused),
     cancel: true,
   );
 
@@ -260,7 +268,7 @@ final class MangaDownloadQueue {
       await _serial.synchronized(() async {
         final changes = <MangaDownloadTask>[];
         for (final task in _tasks.values) {
-          if (!matches(task) || _finished(task) || !cancel && !_running(task)) {
+          if (!matches(task) || _finished(task) || !cancel && !task.running) {
             continue;
           }
           final job = _active[task.chapterId];
@@ -606,6 +614,7 @@ final class MangaDownloadQueue {
     }
     _tasks[id] = task;
     _automatic.remove(id);
+    if (_onOfflineChanged != null) await _offlineChanged({task.mangaId});
     _notify();
     campusLog('[MangaQueue] action=published pages=${offline.pageCount} bytes=${offline.bytes}');
   });
@@ -668,6 +677,7 @@ final class MangaDownloadQueue {
         await _store.deletePublished(chapter);
       }
     } finally {
+      if (_onOfflineChanged != null) await _offlineChanged({for (final chapter in removed) chapter.mangaId});
       _notify();
     }
   }
@@ -677,7 +687,7 @@ final class MangaDownloadQueue {
   Future<void> _shutdown() async {
     _cleanup?.cancel();
     try {
-      await _stop((_) => true);
+      await pauseAll();
     } finally {
       await _events.close();
     }

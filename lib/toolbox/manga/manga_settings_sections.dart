@@ -297,7 +297,7 @@ class _TrackerSettingsState extends _SettingsState<MangaTrackerSettingsPage, Man
     group('账号', [
       action('管理追踪账号', CampusIcons.account,
           () => push(MangaTrackersPage(runtime: widget.runtime, service: widget.service)),
-          summary: '${MangaTrackerProvider.values.length} 家服务'),
+          subtitle: mangaTrackerSummary),
     ]),
   ];
 }
@@ -351,13 +351,16 @@ class _SecurityState extends _SettingsState<MangaSecuritySettingsPage, _Security
       group('隐私', [
         toggle('无痕模式', CampusIcons.hatGlasses, reader.incognito,
             (v) => run(() => workspace.saveReaderPreferences(reader.copyWith(incognito: v)))),
-        choice('防截屏策略', CampusIcons.privacy, s.secureScreenMode, const {
-          MangaSecureScreenMode.off: '关闭',
-          MangaSecureScreenMode.incognito: '仅无痕与凭据页',
-          MangaSecureScreenMode.always: '漫画全程开启',
-        }, (v) => save(s.copyWith(secureScreenMode: v))),
+        if (campusIos)
+          const MangaSettingRow(label: '防截屏', icon: CampusIcons.privacy, subtitle: 'iOS 不支持阻止系统截屏')
+        else
+          choice('防截屏策略', CampusIcons.privacy, s.secureScreenMode, const {
+            MangaSecureScreenMode.off: '关闭',
+            MangaSecureScreenMode.incognito: '仅无痕与凭据页',
+            MangaSecureScreenMode.always: '漫画全程开启',
+          }, (v) => save(s.copyWith(secureScreenMode: v))),
       ]),
-      if (s.secureScreenMode == MangaSecureScreenMode.off)
+      if (!campusIos && s.secureScreenMode == MangaSecureScreenMode.off)
         Padding(
           padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.small, CampusGap.large, 0),
           child: Text(
@@ -415,7 +418,7 @@ class _AdvancedState extends _SettingsState<MangaAdvancedSettingsPage, MangaLibr
       })),
       action('重置书架筛选与排序', CampusIcons.restore, () => _confirm('重置书架筛选与排序', '保留封面布局和仅限已下载设置。', () async {
         final service = widget.service;
-        await workspace.savePreferences(clearMangaFilters(p));
+        await workspace.savePreferences(clearMangaFilters(p, resetSorting: true));
         service.resetLibraryFilters();
         return '已重置书架筛选与排序';
       }), notify: false),

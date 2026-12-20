@@ -101,18 +101,13 @@ Future<String?> importMangaFiles(
     final titles = await workspace.localMangaTitles();
     if (!context.mounted || ModalRoute.isCurrentOf(context) != true) return null;
     final fileNames = [for (final item in files) item.name];
-    final names = await showCampusSheet<({String? title, String chapter})>(
-      context: context,
-      builder: (_) => _ImportSheet(kind: kind, fileNames: fileNames, directory: directory, titles: titles),
-    );
-    if (names == null || !context.mounted || ModalRoute.isCurrentOf(context) != true) return null;
-    Future<MangaImportResult> run() {
+    Future<MangaImportResult> run(String? name, String chapter) {
       if (directory != null) {
-        return workspace.importDirectory(directory.directory, title: names.title);
+        return workspace.importDirectory(directory.directory, title: name);
       }
-      final title = names.title!;
+      final title = name!;
       if (kind == MangaImportKind.images) {
-        return workspace.importImages([for (final item in files) item.file], title: title, chapterName: names.chapter);
+        return workspace.importImages([for (final item in files) item.file], title: title, chapterName: chapter);
       }
       if (files.length > 1) {
         return workspace.importArchives([for (final item in files) (file: item.file, fileName: item.name)], title: title);
@@ -122,13 +117,43 @@ Future<String?> importMangaFiles(
       return workspace.importArchive(
         files.single.file,
         title: title,
-        fileName: supported && !mangaArchiveExtensions.contains(p.extension(names.chapter).toLowerCase())
-            ? '${names.chapter}$extension'
-            : names.chapter,
+        fileName: supported && !mangaArchiveExtensions.contains(p.extension(chapter).toLowerCase())
+            ? '$chapter$extension'
+            : chapter,
       );
     }
 
-    return showProgress ? showCampusWaiting(context, label: '导入中', operation: run) : run();
+    Future<MangaImportResult?> commit(BuildContext sheet, String? title, String chapter) async {
+      try {
+        final result = await run(title, chapter);
+        if (result.chapterCount > 0) service.refresh();
+        return result;
+      } catch (error, stack) {
+        if (sheet.mounted && ModalRoute.isCurrentOf(sheet) == true) {
+          showMangaError(sheet, error, stack, message: kind.failure(error));
+        } else {
+          campusLog('[Manga] action=import errorType=${error.runtimeType}\n$stack');
+        }
+        return null;
+      }
+    }
+
+    // 即使上层路由被移除，也要等写入结束才能归还选择器副本。
+    Future<MangaImportResult?>? pending;
+    ModalRoute<Object?>? route;
+    await showCampusSheet<void>(
+      context: context,
+      builder: (sheet) {
+        route = ModalRoute.of(sheet);
+        return _ImportSheet(
+          kind: kind, fileNames: fileNames, directory: directory, titles: titles,
+          onImport: (title, chapter) => pending = commit(sheet, title, chapter),
+        );
+      },
+    );
+    // 等确认面板彻底离场，底层列表显现后再交回选择器副本并显示完成提示。
+    await route?.completed;
+    return pending;
   }
 
   final MangaImportResult? result;
@@ -148,7 +173,6 @@ Future<String?> importMangaFiles(
   if (result == null) return null;
   final skipped = result.skipped == 0 ? '' : '，跳过 ${result.skipped} 项';
   final imported = result.chapterCount > 0;
-  if (imported) service.refresh();
   final summary = imported ? '共 ${result.mangaCount} 本，${result.chapterCount} 章$skipped' : '未导入新章节$skipped';
   if (context.mounted && ModalRoute.isCurrentOf(context) == true) {
     final success = showProgress ? '导入完成，$summary' : '导入完成$skipped';
@@ -158,12 +182,13 @@ Future<String?> importMangaFiles(
 }
 
 class _ImportSheet extends StatefulWidget {
-  const _ImportSheet({required this.kind, required this.fileNames, required this.directory, required this.titles});
+  const _ImportSheet({required this.kind, required this.fileNames, required this.directory, required this.titles, required this.onImport});
 
   final MangaImportKind kind;
   final List<String> fileNames;
   final MangaPickedDirectory? directory;
   final List<String> titles;
+  final Future<MangaImportResult?> Function(String? title, String chapter) onImport;
 
   @override
   State<_ImportSheet> createState() => _ImportSheetState();
@@ -174,6 +199,7 @@ class _ImportSheetState extends State<_ImportSheet> {
   final _title = TextEditingController();
   String? _chapter;
   bool _auto = false;
+  bool _importing = false;
 
   @override
   void initState() {
@@ -238,15 +264,40 @@ class _ImportSheetState extends State<_ImportSheet> {
     return null;
   }
 
-  void _save() {
+  Future<void> _save() async {
+    if (_importing || ModalRoute.isCurrentOf(context) != true) return;
     final form = _form.currentState!;
     if (!form.validate()) return;
     form.save();
-    Navigator.pop(context, (title: _auto ? null : _title.text.trim(), chapter: _chapter ?? ''));
+    FocusScope.of(context).unfocus();
+    setState(() => _importing = true);
+    final result = await widget.onImport(_auto ? null : _title.text.trim(), _chapter ?? '');
+    if (!mounted) return;
+    if (result == null) {
+      setState(() => _importing = false);
+      return;
+    }
+    final route = ModalRoute.of(context)!;
+    if (route.isCurrent) {
+      Navigator.pop(context);
+    } else if (route.isActive) {
+      Navigator.of(context).removeRoute(route);
+    }
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => PopScope(
+    canPop: !_importing,
+    // 系统底部弹层下滑直接 pop，写入期间让手势留在面板内。
+    child: GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      excludeFromSemantics: true,
+      onVerticalDragStart: _importing ? (_) {} : null,
+      child: AbsorbPointer(absorbing: _importing, child: _panel()),
+    ),
+  );
+
+  Widget _panel() {
     final count = widget.fileNames.length;
     final summary = switch (widget.kind) {
       MangaImportKind.archive when count == 1 => widget.fileNames.single,
@@ -308,11 +359,15 @@ class _ImportSheetState extends State<_ImportSheet> {
                 ),
               ],
               const SizedBox(height: CampusGap.large),
-              FilledButton.icon(
+              FilledButton(
                 style: campusProminent,
-                onPressed: _save,
-                icon: const CampusIcon(CampusIcons.installFile),
-                label: const Text('导入'),
+                onPressed: _importing ? null : _save,
+                child: CampusBusyContent(
+                  busy: _importing,
+                  icon: const CampusIcon(CampusIcons.installFile),
+                  label: '导入',
+                  busyLabel: '正在导入...',
+                ),
               ),
             ],
           ),

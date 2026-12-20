@@ -12,15 +12,18 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
+import 'package:superxd/toolbox/manga/manga_parts.dart';
+import 'package:superxd/toolbox/manga/manga_server_editor.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 class MangaMigrationPage extends StatefulWidget {
-  const MangaMigrationPage({super.key, required this.runtime, required this.service, required this.book});
+  const MangaMigrationPage({super.key, required this.runtime, required this.service, required this.book, this.incognito = false});
 
   final ToolboxRuntime runtime;
-
+  final bool incognito;
   final MangaService service;
   final MangaRecord book;
 
@@ -63,6 +66,52 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
         });
       }
     }
+  }
+
+  Future<void> _configure({required bool extensions}) => _run(() async {
+    final service = widget.service;
+    final runtime = widget.runtime;
+    final incognito = widget.incognito;
+    if (extensions) {
+      final addServer = await Navigator.push(context, CampusPageRoute<bool>(
+        name: 'MangaExtensionsPage',
+        builder: (page) => Scaffold(
+          appBar: mangaAppBar(page, '扩展管理', onBack: () => Navigator.pop(page), incognito: incognito),
+          body: CampusScrollFade(
+            child: SafeArea(
+              bottom: false,
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 720),
+                  child: MangaExtensionsPage(
+                    runtime: runtime, service: service, controller: PrimaryScrollController.of(page),
+                    incognito: incognito, onSources: () => Navigator.pop(page, true),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ));
+      if (!mounted || ModalRoute.isCurrentOf(context) != true) return;
+      if (addServer != true) {
+        _reloadSources();
+        return;
+      }
+    }
+    final saved = await pushMangaPrivate<bool>(
+      context, runtime.displayOrientation, MangaServerEditor(service: service, runtime: runtime),
+    );
+    if (!mounted) return;
+    if (saved == true) showCampusToast(context, '图源已保存');
+    _reloadSources();
+  });
+
+  void _reloadSources() {
+    _instance = '';
+    _candidates = null;
+    _candidate = null;
+    _sources = _load();
   }
 
   Future<void> _search() => _run(() async {
@@ -128,9 +177,15 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
         Text(widget.book.title, style: Theme.of(context).textTheme.titleMedium),
         Text(widget.book.sourceName),
         SizedBox(height: campusFieldGap(context)),
-        if (sources.isEmpty)
-          const Text('请先添加远端图源或启用其他扩展')
-        else ...[
+        if (sources.every((s) => s.sourceId.isLocal)) ...[
+          Text(sources.isEmpty ? '请先添加远端图源或启用其他扩展' : '当前只能迁移到本地图源'),
+          const SizedBox(height: CampusGap.medium),
+          mangaAction('添加自托管服务器', CampusIcons.web, _busy ? null : () => _configure(extensions: false)),
+          const SizedBox(height: CampusGap.small),
+          mangaAction('前往扩展管理', CampusIcons.puzzle, _busy ? null : () => _configure(extensions: true)),
+          if (sources.isNotEmpty) SizedBox(height: campusFieldGap(context)),
+        ],
+        if (sources.isNotEmpty) ...[
           CampusMenuField<String>(
             label: '目标图源',
             value: _instance,

@@ -14,6 +14,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
+import 'package:superxd/toolbox/manga/manga_import.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -44,6 +45,42 @@ Future<void> clearMangaHistory(
     if (context.mounted) showCampusToast(context, '已清空阅读历史');
   } catch (error, stack) {
     if (context.mounted) showMangaError(context, error, stack);
+  }
+}
+
+/// 历史与桌面卡片展示上次阅读位置，进入时按当前离线设置和阅读进度重新选择。
+Future<void> resumeMangaHistory(
+  BuildContext context,
+  MangaService service,
+  ToolboxRuntime runtime,
+  MangaHistoryRecord row,
+) async {
+  if (!context.mounted || ModalRoute.isCurrentOf(context) != true) return;
+  final revision = service.restoreRevision;
+  try {
+    final book = await service.workspace.manga(row.mangaId);
+    if (!context.mounted || service.restoreRevision != revision || ModalRoute.isCurrentOf(context) != true) return;
+    if (context.findAncestorWidgetOfExactType<MangaHistoryView>()?.active == false) return;
+    final target = book?.resume;
+    if (target == null) {
+      showCampusToast(context, book?.downloadedOnly == true ? '暂无可读的离线章节' : '暂无可读章节');
+      return;
+    }
+    await Navigator.push(
+      context,
+      CampusPageRoute<void>(
+        builder: (_) => MangaReaderPage(
+          runtime: runtime,
+          service: service,
+          chapterId: target.chapterId,
+          restart: target.restart,
+        ),
+      ),
+    );
+  } catch (error, stack) {
+    if (context.mounted && service.restoreRevision == revision && ModalRoute.isCurrentOf(context) == true) {
+      showMangaError(context, error, stack, message: '无法继续阅读，请重试');
+    }
   }
 }
 
@@ -127,14 +164,16 @@ class MangaHistoryView extends StatelessWidget {
       title: row.title,
       coverPath: row.coverPath,
       history: true,
+      onTap: () => resumeMangaHistory(context, service, runtime, row),
       subtitle: LayoutBuilder(
         builder: (context, box) {
-          final clock = formatCampusClock(time);
+          final page = row.lastPageRead > 0 ? '第 ${row.lastPageRead + 1} 页 · ' : '';
+          final position = '$page${formatCampusClock(time)}';
           final chapter = Text(row.chapterName, maxLines: 1, overflow: TextOverflow.ellipsis);
-          if (box.maxWidth < campusTextWidth(context, '第1话 · $clock')) {
-            return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [chapter, Text(clock)]);
+          if (box.maxWidth < campusTextWidth(context, '第66话 · $position')) {
+            return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [chapter, Text(position)]);
           }
-          return Row(children: [Flexible(child: chapter), Text(' · $clock', maxLines: 1)]);
+          return Row(children: [Flexible(child: chapter), Text(' · $position', maxLines: 1)]);
         },
       ),
       trailing: Builder(
@@ -192,11 +231,16 @@ class MangaHistoryView extends StatelessWidget {
               context,
               CampusIcons.history,
               query.isEmpty ? '还没有阅读历史' : '没有匹配的历史',
-              action: query.isNotEmpty
-                  ? null
-                  : bookCount > 0
-                  ? mangaAction('去书架', CampusIcons.library, onLibrary)
-                  : mangaAction('接入图源', CampusIcons.compass, onBrowse),
+              action: query.isNotEmpty ? null : Wrap(
+                alignment: WrapAlignment.center,
+                spacing: CampusGap.small,
+                runSpacing: CampusGap.small,
+                children: [
+                  if (bookCount > 0) mangaAction('去书架', CampusIcons.library, onLibrary),
+                  mangaAction('导入本地漫画', CampusIcons.folder, () => importLocalManga(context, service)),
+                  mangaAction('接入图源', CampusIcons.compass, onBrowse),
+                ],
+              ),
             ),
           ),
         ),
@@ -279,6 +323,8 @@ class MangaActivityRow extends StatelessWidget {
     this.trailing,
     this.history = false,
     this.read = false,
+    this.onTap,
+    this.onLongPress,
   });
 
   final MangaService service;
@@ -291,6 +337,8 @@ class MangaActivityRow extends StatelessWidget {
   final Widget? trailing;
   final bool history;
   final bool read;
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
 
   void _resume(BuildContext context) => Navigator.push(
     context,
@@ -303,17 +351,13 @@ class MangaActivityRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final theme = Theme.of(context).textTheme;
-    final highContrast = MediaQuery.highContrastOf(context);
-    Color tone(Color color) => !read
-        ? color
-        : highContrast
-        ? palette.onSurfaceVariant
-        : color.withValues(alpha: .55);
+    final select = history ? null : onTap;
     return Semantics(
       button: true,
       label: history ? '继续阅读' : read ? '已读' : '未读',
       child: InkWell(
-        onTap: () => _resume(context),
+        onTap: onTap ?? () => _resume(context),
+        onLongPress: onLongPress,
         child: Padding(
           padding: EdgeInsets.fromLTRB(
             history ? CampusGap.large : CampusGap.medium,
@@ -325,10 +369,11 @@ class MangaActivityRow extends StatelessWidget {
             children: [
               Semantics(
                 button: true,
-                label: '查看$title详情',
+                label: select == null ? '查看$title详情' : '切换选择$title',
                 container: true,
                 child: InkWell(
-                  onTap: () => Navigator.push(
+                  onLongPress: onLongPress,
+                  onTap: select ?? () => Navigator.push(
                     context,
                     CampusPageRoute<void>(
                       builder: (_) => MangaDetailPage(service: service, runtime: runtime, mangaId: mangaId),
@@ -361,7 +406,7 @@ class MangaActivityRow extends StatelessWidget {
                         Expanded(
                           child: Text(
                             title,
-                            style: theme.titleMedium?.copyWith(color: tone(palette.onSurface)),
+                            style: theme.titleMedium?.copyWith(color: read ? palette.onSurfaceVariant : palette.onSurface),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -370,7 +415,7 @@ class MangaActivityRow extends StatelessWidget {
                     ),
                     const SizedBox(height: CampusGap.tight),
                     DefaultTextStyle.merge(
-                      style: theme.bodyMedium?.copyWith(color: tone(palette.onSurfaceVariant)),
+                      style: theme.bodyMedium?.copyWith(color: palette.onSurfaceVariant),
                       child: subtitle,
                     ),
                   ],
@@ -379,7 +424,7 @@ class MangaActivityRow extends StatelessWidget {
               if (history)
                 IconButton(
                   tooltip: '继续阅读',
-                  onPressed: () => _resume(context),
+                  onPressed: onTap ?? () => _resume(context),
                   icon: CampusIcon(CampusIcons.resume, color: palette.primary),
                 ),
               ?trailing,

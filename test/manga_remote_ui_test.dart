@@ -24,6 +24,7 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/download/toolbox_download_manager.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
+import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_share_sheet.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_viewport.dart';
@@ -392,6 +393,50 @@ void main() {
     final catalog = await workspace.browseRemote(instance);
     return workspace.syncRemoteManga(instance, catalog.items.single);
   }
+
+  checkPage('仅限已下载时，桌面和历史续读均不请求未下载章及相邻页', (tester) async {
+    server.chapters = 2;
+    final book = await tester.resolve(seed());
+    final chapters = await tester.resolve(workspace.chapters(book));
+    final first = chapters.singleWhere((c) => c.name == server.chapterName);
+    final second = chapters.singleWhere((c) => c.name == '第2话');
+    final session = await tester.resolve(workspace.openChapter(second.id));
+    await tester.resolve(workspace.commitReadingProgress(MangaReaderProgressCommit(
+      chapterId: second.id,
+      anchor: MangaChapterAnchor(pageIndex: 0, revision: session.revision, sequence: 1),
+      readAt: DateTime.now().toUtc().millisecondsSinceEpoch,
+      readDuration: 1200,
+    )));
+    if (session.onClose case final close?) await tester.resolve(close());
+    final published = workspace.watchDownloads().firstWhere(
+      (tasks) => tasks.any((task) => task.chapterId == first.id && task.status == MangaDownloadStatus.published),
+    );
+    await tester.resolve(workspace.enqueueDownloads([first.id]));
+    await tester.resolve(published);
+    await tester.resolve(workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false)));
+    final prefs = await tester.resolve(workspace.preferences());
+    await tester.resolve(workspace.savePreferences(prefs.copyWith(downloadedOnly: true)));
+    server.requests.clear();
+    expect((await tester.resolve(workspace.history())).single.chapterId, second.id);
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: MangaPage(runtime: runtime, resumeReading: true),
+    ));
+    final viewport = find.byType(MangaReaderViewport);
+    await tester.see(viewport);
+    final reader = tester.widget<MangaReaderViewport>(viewport).controller;
+    expect(reader.session?.chapter.id, first.id);
+    expect(reader.session?.next, isNull);
+    await tester.tapWhenReady(find.byTooltip('返回'));
+    await tester.until(() => reader.session == null, '退出阅读后释放离线副本');
+    await tester.tapWhenReady(find.text('历史'));
+    await tester.see(find.byTooltip('历史操作'));
+    await tester.resolve(workspace.deleteOfflineChapter(first.id));
+    await tester.tapWhenReady(find.byTooltip('继续阅读'));
+    await tester.see(find.text('暂无可读的离线章节'));
+    expect(viewport, findsNothing);
+    expect(server.requests, isEmpty);
+  });
 
   checkPage('远端窄屏大字网格可从详情移出，再原地入架', (tester) async {
     tester.view.physicalSize = const Size(360, 730);

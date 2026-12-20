@@ -69,6 +69,9 @@ class _MoreState extends State<MangaMoreView> {
   int? _trackers;
   int? _streak;
   int? _backup;
+  String? _localSize;
+  bool _measuring = false;
+  bool _measureAgain = false;
   bool? _maintenance;
   Stream<_Queue>? _queue;
   StreamSubscription<MangaOAuthEvent>? _oauth;
@@ -102,6 +105,7 @@ class _MoreState extends State<MangaMoreView> {
 
   void _activate() {
     _queue = _watch(widget.service).distinct();
+    unawaited(_measureLocal());
     // 外部浏览器授权可能在追踪页退出后才回到应用。
     _oauth = widget.service.oauthEvents.listen((event) {
       if (mounted && widget.active && !_clearing && event.connected == true) unawaited(_accounts());
@@ -148,22 +152,33 @@ class _MoreState extends State<MangaMoreView> {
     }
   }
 
+  // 只在进入更多或从可导入的页面返回时读取本地目录，下载进度不重复扫文件。
+  Future<void> _measureLocal() async {
+    if (_measuring) {
+      _measureAgain = true;
+      return;
+    }
+    _measuring = true;
+    do {
+      _measureAgain = false;
+      final bytes = await _read('localMangaBytes', widget.service.workspace.localMangaBytes);
+      if (!mounted || !widget.active || _clearing) break;
+      if (!_measureAgain) setState(() => _localSize = bytes == null ? null : mangaByteSize(bytes));
+    } while (_measureAgain);
+    _measuring = false;
+  }
+
   // 只在更多可见时订阅。忽略当前页数变化，只让任务数或磁盘占用变化刷新界面。
   Stream<_Queue> _watch(MangaService service) async* {
     try {
       await for (final tasks in service.watchDownloads()) {
         final usage = await service.workspace.downloadQuota();
-        final count = tasks.where((task) => switch (task.status) {
-          MangaDownloadStatus.queued ||
-          MangaDownloadStatus.resolving ||
-          MangaDownloadStatus.downloading ||
-          MangaDownloadStatus.verifying ||
-          MangaDownloadStatus.archiving => true,
-          _ => false,
-        }).length;
+        final count = tasks.where((task) => task.running).length;
+        final paused = tasks.where((task) => task.status == MangaDownloadStatus.paused).length;
         final bytes = usage.usedBytes + usage.stagingBytes;
-        final summary = count > 0 ? '下载中 $count' : '${mangaSizeNumber(bytes, 30)} / ${mangaSizeNumber(usage.quotaBytes, 30)} GiB';
-        yield (size: mangaByteSize(bytes), summary: summary);
+        final size = mangaByteSize(bytes);
+        final summary = count > 0 ? '下载中 $count' : paused > 0 ? '已暂停 $paused' : '$size / ${mangaByteSize(usage.quotaBytes)}';
+        yield (size: size, summary: summary);
       }
     } catch (error, stack) {
       campusLog('[Manga] action=queueSummary errorType=${error.runtimeType}\n$stack');
@@ -205,6 +220,7 @@ class _MoreState extends State<MangaMoreView> {
       if (mounted) showMangaError(context, error, stack, message: '无法打开页面');
     }
     if (!mounted || !widget.active || _clearing) return;
+    if (page is MangaSettingsPage || page is MangaBackupPage) unawaited(_measureLocal());
     if (page is MangaSyncPage || page is MangaBackupPage || page is MangaMaintenancePage) widget.service.refresh();
     if (page is MangaTrackersPage) {
       await _accounts();
@@ -265,6 +281,7 @@ class _MoreState extends State<MangaMoreView> {
     final muted = CampusPalette.of(context).onSurfaceVariant;
     Widget value(String label, String content, {String? spoken}) => Expanded(
       child: Semantics(
+        container: true,
         label: '$label，${spoken ?? content}',
         excludeSemantics: true,
         child: Column(
@@ -292,17 +309,30 @@ class _MoreState extends State<MangaMoreView> {
     );
     final synced = _time(overview.lastSyncedAt, '未同步');
     final syncLabel = _shortTime(overview.lastSyncedAt, '未同步');
+    final items = [
+      value('藏书', '${overview.totalCount}'),
+      value('本地漫画', _localSize ?? '—'),
+      value('离线缓存', queue?.size ?? '—'),
+      value('上次同步', syncLabel, spoken: synced),
+    ];
+    Widget row(List<Widget> cells) => Row(
+      crossAxisAlignment: CrossAxisAlignment.baseline,
+      textBaseline: TextBaseline.alphabetic,
+      children: cells,
+    );
     return CampusSurface(
       padding: const EdgeInsets.symmetric(vertical: CampusGap.medium),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.baseline,
-        textBaseline: TextBaseline.alphabetic,
-        children: [
-          value('藏书', '${overview.totalCount}'),
-          value('离线占用', queue?.size ?? '—'),
-          value('上次同步', syncLabel, spoken: synced),
-        ],
-      ),
+      child: LayoutBuilder(builder: (context, box) {
+        final minWidth = math.max(
+          campusTextWidth(context, '本地漫画', style: text.bodyMedium),
+          campusTextWidth(context, '999MiB', style: text.bodyLarge),
+        );
+        if (box.maxWidth / 4 >= minWidth + CampusGap.small) return row(items);
+        return Column(
+          spacing: CampusGap.medium,
+          children: [row(items.sublist(0, 2)), row(items.sublist(2))],
+        );
+      }),
     );
   }
 
@@ -381,6 +411,7 @@ class _MoreState extends State<MangaMoreView> {
             label: '追踪服务',
             icon: CampusIcons.bookmark,
             summary: _trackers == null ? '—' : '已连 $_trackers 家',
+            subtitle: mangaTrackerSummary,
             onTap: () => _open(MangaTrackersPage(runtime: runtime, service: service)),
           ),
           MangaSettingRow(

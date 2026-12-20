@@ -325,6 +325,15 @@ final class MangaDownloadTask {
   final int bytes;
   final String? error;
 
+  bool get running => switch (status) {
+    MangaDownloadStatus.queued ||
+    MangaDownloadStatus.resolving ||
+    MangaDownloadStatus.downloading ||
+    MangaDownloadStatus.verifying ||
+    MangaDownloadStatus.archiving => true,
+    _ => false,
+  };
+
   MangaDownloadTask copyWith({
     MangaDownloadStatus? status,
     int? position,

@@ -278,6 +278,25 @@ extension MangaM5Database on MangaDatabase {
     }).toList();
   }
 
+  // 同值重绑也属于用户新建的关联。同步失效最近十次迁源中对应的摘要，撤销时保留并计数。
+  Future<void> _invalidateMigratedTracker(Transaction tx, int mangaId, int trackerId) async {
+    final rows = await tx.query(
+      'manga_migration_log',
+      columns: ['id', 'snapshot'],
+      where: 'target_id=?',
+      whereArgs: [mangaId],
+    );
+    final batch = tx.batch();
+    for (final row in rows) {
+      final undo = jsonDecode(row['snapshot'] as String) as Map<String, Object?>;
+      final digests = undo['trackDigests'] as Map<String, Object?>?;
+      if (digests == null || digests['$trackerId'] == null) continue;
+      digests['$trackerId'] = null;
+      batch.update('manga_migration_log', {'snapshot': jsonEncode(undo)}, where: 'id=?', whereArgs: [row['id']]);
+    }
+    if (batch.length > 0) await batch.commit(noResult: true);
+  }
+
   Future<void> upsertTrackerEntry(MangaTrackerEntryView entry) => raw.transaction((tx) async {
     await _requireIds(tx, 'manga', [entry.mangaId]);
     final values = trackRow(
@@ -301,11 +320,13 @@ extension MangaM5Database on MangaDatabase {
       INSERT INTO manga_track(${values.keys.join(',')}) VALUES(${mangaSlots(values.length)})
       ON CONFLICT(manga_id,tracker_id) DO UPDATE SET
       ${values.keys.map((key) => '$key=excluded.$key').join(',')}''', values.values.toList());
+    await _invalidateMigratedTracker(tx, entry.mangaId, entry.provider.syncId);
     await MangaDatabase.recompute(tx, entry.mangaId);
   });
 
   Future<void> deleteTrackerEntry(int mangaId, int trackerId) => raw.transaction((tx) async {
     await tx.delete('manga_track', where: 'manga_id=? AND tracker_id=?', whereArgs: [mangaId, trackerId]);
+    await _invalidateMigratedTracker(tx, mangaId, trackerId);
     await MangaDatabase.recompute(tx, mangaId);
   });
 

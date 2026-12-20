@@ -21,7 +21,9 @@ class MangaPagedList<T> extends StatefulWidget {
     required this.sliverBuilder,
     required this.emptyBuilder,
     this.header,
+    this.refreshControl,
     this.filter,
+    this.projection,
     this.controller,
     this.active = true,
     this.searchEnabled = true,
@@ -35,7 +37,10 @@ class MangaPagedList<T> extends StatefulWidget {
   final Widget Function(BuildContext context, List<T> items) sliverBuilder;
   final Widget Function(BuildContext context, String query) emptyBuilder;
   final Widget? header;
+  final Widget? refreshControl;
   final Object? filter;
+  // 查询范围不变，仅需补取显示字段时原地刷新。
+  final Object? projection;
   final ScrollController? controller;
   final bool active;
   final bool searchEnabled;
@@ -105,7 +110,7 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     }
     if (widget.service != oldWidget.service || widget.filter != oldWidget.filter || (!widget.searching && _query.isNotEmpty)) {
       _refresh();
-    } else if (_dirty && widget.active) {
+    } else if (widget.projection != oldWidget.projection || (_dirty && widget.active)) {
       _reload();
     }
   }
@@ -245,9 +250,11 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
           bottom: widget.shrinkWrap ? 0 : MediaQuery.paddingOf(context).bottom,
           child: CustomScrollView(
             controller: _scroll,
+            physics: widget.refreshControl == null ? null : const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
             shrinkWrap: widget.shrinkWrap,
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             slivers: [
+              ?widget.refreshControl,
               if (_start > 0) _jump(_start - _window, '上一组', CampusIcons.previous),
               if (_items.isNotEmpty) widget.sliverBuilder(context, _items),
               if (_failed)

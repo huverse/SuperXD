@@ -158,6 +158,12 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     id: mangaId,
     recentChapterId: recent,
     recentChapterName: recent == null ? null : _chapter(recent!).name,
+    resume: MangaResume(
+      chapterId: recent ?? 1,
+      chapterName: _chapter(recent ?? 1).name,
+      chapterNumber: (recent ?? 1).toDouble(),
+      started: recent != null,
+    ),
     totalCount: 2,
     unreadCount: 2,
     data: BackupManga(source: MihonSourceId.local, title: '星海', url: 'book'),
@@ -546,6 +552,7 @@ void main() {
   });
 
   testWidgets('隐身退场首帧释放窗口租约，防截屏持续到页面移除', (tester) async {
+    workspace.recent = 2;
     workspace.prefs = workspace.prefs.copyWith(incognito: true);
     await open(tester, home: Scaffold(body: MangaHistoryView(runtime: runtime, service: service)));
     await _tap(tester, find.text('合成第2话'));
@@ -1679,7 +1686,7 @@ void main() {
 
   for (final (source, label, chapter) in [('首次详情', '开始阅读', 1), ('最近详情', '继续阅读', 2), ('章节行', '合成第2话', 2), ('历史', '合成第2话', 2)]) {
     testWidgets('$source 直达对应章节，返回时释放方向租约并保存进度', (tester) async {
-      workspace.recent = source == '最近详情' ? 2 : null;
+      workspace.recent = source == '最近详情' || source == '历史' ? 2 : null;
       await open(
         tester,
         home: source == '历史'

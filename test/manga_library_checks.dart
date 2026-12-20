@@ -1,19 +1,47 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/manga/manga_import.dart';
 import 'package:superxd/toolbox/manga/manga_library_tiles.dart';
+import 'package:superxd/toolbox/manga/manga_library_view.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 
 class _Publisher extends Fake implements ToolboxFilePublisher {}
 
-class _Workspace extends Fake implements MangaWorkspacePort {}
+class _Workspace extends Fake implements MangaWorkspacePort, MangaFilePickerPort {
+  final imported = Completer<MangaImportResult>();
+  final enqueued = <int>[];
+
+  @override
+  Future<List<MangaPickedFile>> pickFiles({bool multiple = false}) async =>
+      [MangaPickedFile(file: File('合成归档.cbz'), name: '星图 第1话.cbz')];
+
+  @override
+  Future<List<String>> localMangaTitles() async => [];
+
+  @override
+  Future<MangaImportResult> importArchive(File file, {required String title, required String fileName}) => imported.future;
+
+  @override
+  Future<({List<int> ids, bool limited})> unreadDownloads(Set<int> mangaIds) async {
+    expect(mangaIds.toList(), [1, 2, 3]);
+    return (ids: [23, 31, 33], limited: false);
+  }
+
+  @override
+  Future<void> enqueueDownloads(Iterable<int> chapterIds) async => enqueued.addAll(chapterIds);
+}
 
 void main() {
   Future<MangaService> open(WidgetTester tester, Future<List<String>> Function(String query, int offset, int limit) load) async {
@@ -38,6 +66,63 @@ void main() {
     await tester.pump();
     return service;
   }
+
+  testWidgets('归档导入在原确认面板等待，写入完成后再刷新书架并关闭', (tester) async {
+    final workspace = _Workspace();
+    final service = MangaService(workspace: workspace, publisher: _Publisher(), filePicker: workspace);
+    addTearDown(service.dispose);
+    var refreshed = 0;
+    service.addListener(() => refreshed++);
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(body: Builder(
+        builder: (context) => FilledButton(
+          onPressed: () => importMangaFiles(context, service, MangaImportKind.archive),
+          child: const Text('选择文件'),
+        ),
+      )),
+    ));
+    await tester.tap(find.text('选择文件'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('导入'));
+    await tester.pump();
+    expect(find.text('正在导入...'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.byType(MangaSheet), findsOneWidget);
+    expect(refreshed, 0);
+    workspace.imported.complete(const MangaImportResult(mangaCount: 1, chapterCount: 1));
+    await tester.pumpAndSettle();
+    expect(find.byType(MangaSheet), findsNothing);
+    expect(refreshed, 1);
+  });
+
+  testWidgets('书架多选下载未读，按预览结果确认后一次入队', (tester) async {
+    final workspace = _Workspace();
+    final service = MangaService(workspace: workspace, publisher: _Publisher());
+    addTearDown(service.dispose);
+    final batch = MangaLibraryBatch()..select(true);
+    addTearDown(batch.dispose);
+    batch.selectAll([
+      const MangaLibraryEntry(id: 1, title: '本地书'),
+      for (var i = 2; i <= 3; i++) MangaLibraryEntry(id: i, title: '图源书$i', source: const MihonSourceId(9)),
+    ]);
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(body: SizedBox(
+        width: 320, height: 64,
+        child: ListenableBuilder(listenable: batch, builder: (_, _) => MangaBatchBar(batch: batch, service: service)),
+      )),
+    ));
+    await tester.tap(find.text('下载未读'));
+    await tester.pumpAndSettle();
+    expect(find.text('按话号顺序下载 3 章。'), findsOneWidget);
+    expect(workspace.enqueued, isEmpty);
+    await tester.tap(find.text('下载'));
+    await tester.pumpAndSettle();
+    expect(workspace.enqueued, [23, 31, 33]);
+    expect(batch.active, isFalse);
+  });
 
   testWidgets('详情更新后刷新已加载条目，保留书架滚动位置', (tester) async {
     var label = '原书';

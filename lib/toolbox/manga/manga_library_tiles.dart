@@ -30,6 +30,7 @@ Widget mangaLibraryTiles(
   final text = Theme.of(context).textTheme;
   final palette = CampusPalette.of(context);
   final titleStyle = list ? text.titleMedium : text.bodyMedium?.copyWith(color: palette.onSurface, fontWeight: FontWeight.w600);
+  final subtitleStyle = text.bodyMedium?.copyWith(color: palette.onSurfaceVariant);
   final allowsResume = settings.showContinueButton && onResume != null;
   final resume = allowsResume && selected == null;
   final missingCover = mode == MangaViewMode.coverOnly && items.any((entry) => entry.coverPath == null);
@@ -58,7 +59,11 @@ Widget mangaLibraryTiles(
       if (local) '本地',
       if (language.isNotEmpty) language,
     ];
-    final label = [title, ...summary].join('，');
+    final chapter = list ? entry.recentChapterName?.trim() ?? '' : '';
+    final page = chapter.isEmpty ? null : '第 ${entry.lastPageRead + 1} 页';
+    final label = [title, if (chapter.isNotEmpty) chapter, ?page, ...summary].join('，');
+    // 长章名也要给页码留位置，读屏保留完整章名。
+    final brief = chapter.characters.length > 14 ? '${chapter.characters.take(13)}…' : chapter;
     final tap = onTap == null ? null : () => onTap(entry);
     final longPress = onLongPress == null ? null : () => onLongPress(entry);
     final cover = MangaCoverTile(
@@ -90,13 +95,11 @@ Widget mangaLibraryTiles(
                     spacing: CampusGap.tight,
                     children: [
                       name,
-                      DotSeparatedText(summary.join(' · '), style: text.bodyMedium),
+                      DotSeparatedText(page == null ? summary.join(' · ') : '$brief · $page', style: subtitleStyle),
                     ],
                   ),
                 ),
-                if (resume)
-                  const SizedBox.square(dimension: actionSize)
-                else if (checked == null)
+                if (!resume && checked == null)
                   CampusIcon(CampusIcons.next, color: palette.onSurfaceVariant),
               ],
             ),
@@ -108,7 +111,7 @@ Widget mangaLibraryTiles(
               cover,
               const SizedBox(height: CampusGap.small),
               if (mode != MangaViewMode.coverOnly || entry.coverPath == null) name,
-              if (comfortable) Text('共 $total 章', maxLines: 1, overflow: TextOverflow.ellipsis, style: text.bodyMedium),
+              if (comfortable) Text('共 $total 章', maxLines: 1, overflow: TextOverflow.ellipsis, style: subtitleStyle),
             ],
           )
         : cover;
@@ -130,31 +133,42 @@ Widget mangaLibraryTiles(
     }
     // 续读与进入详情是两个独立触区，读屏时也分别提供操作。
     if (resume) {
-      tile = Stack(
-        children: [
-          tile,
-          PositionedDirectional(
-            end: list ? CampusGap.large : CampusGap.tight,
-            bottom: belowCover + (list ? CampusGap.small : CampusGap.tight),
-            width: buttonSize,
-            height: buttonSize,
-            child: Material(
-              color: list ? palette.surfaceSelected : Colors.black.withValues(alpha: .72),
-              shape: const CircleBorder(),
-              child: IconButton(
-                key: ValueKey('manga-continue-${entry.id}'),
-                tooltip: '继续阅读',
-                padding: EdgeInsets.zero,
-                color: list ? palette.accentText : Colors.white,
-                onPressed: resuming == null && onTap != null ? () => onResume(entry) : null,
-                icon: resuming == entry.id
-                    ? CampusLoader(size: 18, color: list ? palette.accentText : Colors.white)
-                    : const CampusIcon(CampusIcons.resume, size: 18),
-              ),
-            ),
-          ),
-        ],
+      final ink = list ? palette.primary : Colors.white;
+      final button = IconButton(
+        key: ValueKey('manga-continue-${entry.id}'),
+        tooltip: '继续阅读',
+        padding: EdgeInsets.zero,
+        color: ink,
+        style: list ? ButtonStyle(backgroundColor: WidgetStatePropertyAll(palette.surfaceSelected)) : null,
+        onPressed: resuming == null && onTap != null ? () => onResume(entry) : null,
+        icon: resuming == entry.id
+            ? CampusLoader(size: 18, color: ink)
+            : CampusIcon(CampusIcons.resume, size: list ? 22 : 18),
       );
+      tile = list
+          ? Row(
+              children: [
+                Expanded(child: tile),
+                SizedBox.square(dimension: kMinInteractiveDimension, child: button),
+                const SizedBox(width: CampusGap.large),
+              ],
+            )
+          : Stack(
+              children: [
+                tile,
+                PositionedDirectional(
+                  end: CampusGap.tight,
+                  bottom: belowCover + CampusGap.tight,
+                  width: buttonSize,
+                  height: buttonSize,
+                  child: Material(
+                    color: Colors.black.withValues(alpha: .72),
+                    shape: const CircleBorder(),
+                    child: button,
+                  ),
+                ),
+              ],
+            );
     }
     return list
         ? CampusCardRow(first: index == 0, last: index == count - 1, child: tile)

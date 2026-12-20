@@ -582,12 +582,21 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
   }
 
   Future<void> _import() async {
-    final summary = await importLocalManga(context, widget.service);
-    if (summary == null || !mounted) return;
-    setState(() {
-      clearCatalogChanges();
-      _page = _load();
-    });
+    final service = widget.service;
+    // 写入完成时与书架同步刷新，让本地目录在确认面板退场期间加载新书。
+    void refreshLocal() {
+      if (!mounted || !_local) return;
+      setState(() {
+        clearCatalogChanges();
+        _page = _load();
+      });
+    }
+    service.addListener(refreshLocal);
+    try {
+      await importLocalManga(context, service);
+    } finally {
+      service.removeListener(refreshLocal);
+    }
   }
 
   Widget _tiles(List<MangaRemoteMangaItem> items) {
