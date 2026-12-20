@@ -27,7 +27,8 @@
 - manga_chapter_recognition.dart 从标题识别章节号，提供自然排序 compareNatural。splitMangaFileName 和 inferCommonMangaTitle 为单章与批量导入推断书名和章名。
 - manga_plugin_models.dart 定义扩展清单、签名目录与验签端口、分级、偏好、筛选、迁源和更新数据。MangaPluginScope 计算升级新增权限，开启 includeSubdomains 需重审，共享后缀限制见 _wildcardHost。
 - MangaRepoSigningKey 校验 Ed25519 公钥并统一 SHA-256 指纹格式。manga_workspace_port.dart 的 MangaExtensionWorkspacePort 区分预览、同意添加、刷新和移除。仓库摘要的 signingKey 为空时仅接受官方签名，MangaOfficialSignerVerifier 可同时报告签名者。
-- MangaPluginNetworkRule 匹配 HTTPS 源、端口、路径段、方法和用途。validateHeaders 对请求、页面和封面共用白名单，来源头限清单授权源。响应编码见 manga_ports.dart 的 MangaHttpPlan。
+- MangaPluginNetworkRule 按 HTTPS 源、端口、路径段、方法和用途匹配。allowedHeadersFor 合并命中规则的自定义请求头，新增授权需重审。validateHeaders 共用于请求、页面和封面，来源头单独核对授权源。
+- manga_remote_models.dart 的 MangaRemoteChapterItem.scanlator 保存可选汉化组或分组，长度上限见 maxScanlatorLength。
 - manga_script_crypto.dart 为脚本同步解码 AES CBC 和 ECB，密文限制见 mangaAesCiphertextLimit。只用于图源内容，不处理应用凭据。
 - manga_text_normalize.dart 统一书架与搜索词的简繁、全角、假名折叠和首字母索引。迁源按标题相等、包含或相邻双字 Dice 评分。
 - manga_query.dart 解析并求值书架搜索表达式。支持短语、逻辑组合、字段与数值条件，非法或超过 MangaQuery.parse 限额的表达式按原文关键词匹配。
@@ -151,7 +152,7 @@
 # 测试
 
 - manga_domain_test.dart 守护漫画源编号、阅读锚点、章节访问状态、追踪标识与自动维护调度。备份互操作见 local 的 manga_tachibk_codec_test.dart。
-- manga_plugin_network_test.dart 覆盖通配子域、权限重审、请求头和图片引用。manga_script_crypto_test.dart 核对 NIST SP 800-38A 向量、填充与输入上限。
+- manga_plugin_network_test.dart 覆盖通配子域、权限重审、请求头并集、禁用头、限额和图片引用。manga_script_crypto_test.dart 核对 NIST SP 800-38A 向量、填充与输入上限。
 - manga_reader_geometry_test.dart 覆盖阅读方向与坐标换算、整页底图和跨采样绘制、超长图瓦片边界、奇数宽拆页、双页纠偏、裁边、热区、字节预算与预取。
 - manga_text_normalize_test.dart 覆盖多语索引、字段查询和迁源相似度，数据库回填见 local 的 manga_database_test.dart。
 - manga_query_test.dart 覆盖章节号识别、自然排序、搜索条件组合与非法输入。

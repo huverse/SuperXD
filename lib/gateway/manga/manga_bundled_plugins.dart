@@ -99,8 +99,8 @@ defineMangaSource({
   popular:browse(false), latest:browse(true), search:browse(false),
   filters:() => done([{id:'status',type:'select',options:['ongoing','completed']}]),
   details:feed((items,input) => summary(book(items,input))),
-  chapters:feed((items,input) => book(items,input).chapters.map(({key,title,number,uploadDate}) =>
-    ({key,title,number,uploadDate}))),
+  chapters:feed((items,input) => book(items,input).chapters.map(({key,title,number,uploadDate,scanlator,group}) =>
+    ({key,title,number,uploadDate,scanlator,group}))),
   pages:feed((items,input) => book(items,input).chapters.find(item => item.key === input.chapterKey).pages),
 });
 ''';

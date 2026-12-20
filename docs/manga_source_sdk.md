@@ -16,8 +16,8 @@
   "minAppBuild": 0,
   "license": "MIT",
   "network": [
-    {"origin":"https://catalog.example.com","pathPrefix":"/books","methods":["GET"],"purpose":"metadata"},
-    {"origin":"https://cdn.example.com","pathPrefix":"/images/","methods":["GET"],"purpose":"image","includeSubdomains":true}
+    {"origin":"https://api.example.com","pathPrefix":"/books","methods":["GET"],"purpose":"metadata","allowedHeaders":["platform"]},
+    {"origin":"https://cdn.example.com","pathPrefix":"/images/","methods":["GET"],"purpose":"image","includeSubdomains":true,"allowedHeaders":["webp"]}
   ],
   "pacing": {"requests":4,"windowMs":1000},
   "sources": [{
@@ -33,10 +33,10 @@
 const done = value => ({type: 'Done', value})
 const popular = (input, state) => {
   if (state === null) {
-    const uri = 'https://catalog.example.com/books?cursor=' + __urlEncode(input.cursor ?? '')
+    const uri = 'https://api.example.com/books?cursor=' + __urlEncode(input.cursor ?? '')
     return {
       type: 'NeedHttp',
-      plan: {method: 'GET', uri, headers: {Accept: 'application/json'}, responseEncoding: 'utf-8'},
+      plan: {method: 'GET', uri, headers: {Accept: 'application/json', platform: 'app'}, responseEncoding: 'utf-8'},
       continuation: {step: 'books'}
     }
   }
@@ -46,10 +46,10 @@ const popular = (input, state) => {
 }
 defineMangaSource({
   popular,
-  chapters: () => done([{key: 'c1', title: '第 1 话', number: 1}]),
+  chapters: () => done([{key: 'c1', title: '第 1 话', number: 1, scanlator: '单行本'}]),
   pages: () => done([{
     url: 'https://cdn.example.com/images/1.png',
-    headers: {Referer: 'https://catalog.example.com/books'}
+    headers: {Referer: 'https://api.example.com/books', webp: '1'}
   }])
 })
 ```
@@ -63,15 +63,15 @@ defineMangaSource({
     "source": "main",
     "requests": [{
       "method": "GET",
-      "url": "https://catalog.example.com/books?cursor=",
-      "headers": {"accept":"application/json"},
+      "url": "https://api.example.com/books?cursor=",
+      "headers": {"accept":"application/json","platform":"app"},
       "response": {"status":200,"body":"{\"items\":[{\"key\":\"b1\",\"title\":\"星空\"}],\"nextCursor\":\"p2\"}"}
     }],
     "calls": [
       {"method":"popular","expect":{"items":[{"key":"b1","title":"星空"}],"nextCursor":"p2"}},
-      {"method":"chapters","input":{"mangaKey":"b1"},"expect":[{"key":"c1","title":"第 1 话","number":1}]},
+      {"method":"chapters","input":{"mangaKey":"b1"},"expect":[{"key":"c1","title":"第 1 话","number":1,"scanlator":"单行本"}]},
       {"method":"pages","input":{"mangaKey":"b1","chapterKey":"c1"},"expect":[
-        {"url":"https://cdn.example.com/images/1.png","headers":{"Referer":"https://catalog.example.com/books"}}
+        {"url":"https://cdn.example.com/images/1.png","headers":{"Referer":"https://api.example.com/books","webp":"1"}}
       ]}
     ]
   }]
@@ -95,18 +95,26 @@ dart run tool/manga_runner.dart "$DEMO"
 - `includeSubdomains` 默认为 `false`。开启后同时授权原主机与其子域名，端口必须相同。不要在 `origin` 写星号。IP、单标签主机不能开启。对于 `manga_plugin_models.dart` 中列出的公共或共享后缀，后缀前至少再限定两级域名。每次重定向仍须命中规则，升级时扩大授权需用户确认。
 - `pacing` 是整个扩展共享的滑动窗口。`requests` 取 1 至 100，`windowMs` 取 100 至 600000，默认每 1000 毫秒 4 次。图片、封面和重定向都计入。普通请求达到上限返回 `rateLimited`。自动封面请求会在时限内排队，为手动浏览留出额度。
 
+### 请求头授权
+
+- 每条 `network` 规则可用 `allowedHeaders` 声明最多 16 个互不重复的小写名称，格式为 `^[a-z0-9][a-z0-9-]{0,47}$`，省略时为空。安装时会列出所申请的请求头，升级新增权限需重新确认。
+- 按 HTTPS 源、路径段、方法和用途合并所有匹配规则的声明。`NeedHttp` 使用 `metadata`，页面和封面使用 `GET` 的 `image` 规则。`authorization`、`platform`、`version`、`webp`、`sec-fetch-dest` 等都要逐个声明。请只为需要它们的路径授权。声明只允许脚本提供值，宿主不会把账号凭据、验证 Cookie 或敏感偏好交给脚本。
+- 脚本每次最多提供 20 个请求头，名称忽略大小写且不能重复。值必须是字符串，最长 1024 字符，不能含控制字符。内置允许 `accept`、`accept-language`、`content-type`、`user-agent`、`x-requested-with`。
+- 禁止声明或由脚本设置 `host`、`cookie`、`set-cookie`、`connection`、`keep-alive`、`te`、`trailer`、`transfer-encoding`、`upgrade`、`content-length`、`expect`、`forwarded`、`via`、`accept-encoding`，以及以 `proxy-` 或 `x-forwarded-` 开头的名称。
+- `referer`、`origin` 也禁止写入 `allowedHeaders`。脚本可按专门的来源规则设置它们，值必须是清单已授权主机和端口的 HTTPS 地址，不得带用户信息或片段。
+- 每次重定向都按新地址和实际方法重新检查，包括同站点跳转。默认只保留 `accept`、`accept-language`、`user-agent` 与宿主设置的 `accept-encoding`。其余请求头仅在目标规则明确声明时才可保留。已移除的值不会在后续跳转中恢复。
+
 ## QuickJS 调用约定
 
 - 脚本调用一次 `defineMangaSource({…})`。每个方法同步接收 `(input, state)`，`input.source` 为 `stableId`，`input.preferences` 为普通偏好。每步重建引擎，不能跨步保存全局状态或 DOM 句柄。禁用 `eval` 与 `Function`，不返回 Promise。
-- 每个入口最多 10 步、8 次 HTTP 请求，重定向逐跳计数。单步计算最多 90 毫秒，累计计算预算 1 秒，含等待总时限 45 秒。堆 32 MiB，栈 1 MiB。每步返回以下四类 JSON 对象之一。
+- `chapters` 每次调用最多 24 步、20 次 HTTP 请求，其他入口最多 10 步、8 次请求。重定向逐跳计数，仍受 `pacing` 限制。单步计算最多 90 毫秒，累计计算预算 1 秒，含等待总时限 45 秒。堆 32 MiB，栈 1 MiB。每步返回以下四类 JSON 对象之一。
 
-1. `{type:"NeedHttp",plan:{method,uri,headers,body,responseEncoding},continuation}` 发起元数据请求。`uri` 是绝对地址。`headers`、`body`、`responseEncoding` 可省略，仅 POST 可带字符串正文，最多 64 KiB。`continuation` 是可 JSON 序列化的状态，编码后最多 65536 字符。首次 `state` 为 `null`，响应后宿主再次调用同一方法并传入这份状态。
+1. `{type:"NeedHttp",plan:{method,uri,headers,body,responseEncoding},continuation}` 发起元数据请求。`uri` 是绝对地址。`headers`、`body`、`responseEncoding` 可省略，仅 POST 可带字符串正文，最多 64 KiB。`continuation` 是可 JSON 序列化的状态，编码为 UTF-8 JSON 后最多 64 KiB。长篇分页时只保存必要的章节字段和游标。首次 `state` 为 `null`，响应后宿主再次调用同一方法并传入这份状态。
 2. `{type:"Done",value}` 返回入口结果。整步输出的 UTF-8 JSON 最多 2 MiB。
 3. `{type:"Fail",code:"corrupt"}` 结束本次调用。`code` 使用 `MangaErrorCode` 枚举名，例如 `unauthorized`、`restricted`、`rateLimited`、`corrupt`。
 4. `{type:"NeedInteraction",handle:"verify_1"}` 要求用户手动验证。`handle` 匹配 `[a-zA-Z0-9_:.~-]{1,128}`。验证入口取自获授权的 GET 元数据规则。符合联网策略的前台操作完成验证后可重跑一次，同一操作通过 `input.interaction` 收到标记。脚本读不到会话 Cookie。
 
-- `input.response` 给出 `status`、最终 `uri`、字符串 `body` 和 `headers`。响应体上限 2 MiB。`responseEncoding` 默认 `utf-8` 严格解码，`utf-8-lossy` 替换非法序列，`latin1` 按单字节解码，`base64` 保留二进制信息。响应头只透出 `content-type`、`etag`、`last-modified`、`x-total-count`、`x-page`、`x-pages` 中存在的项。
-- 元数据、页面和封面使用同一请求头规则。最多 8 项，名称最长 64 字符，值最长 1024 字符且无控制字符。允许 `Accept`、`Accept-Language`、`Content-Type`、`User-Agent`、`X-Requested-With`、`Referer`、`Origin`。后两者必须使用清单已授权主机和端口的 HTTPS 地址，不得带用户信息或片段。不能设置 `Cookie`、`Authorization` 或 `Host`。
+- `input.response` 给出 `status`、最终 `uri`、字符串 `body` 和 `headers`。响应体上限 2 MiB。`responseEncoding` 默认 `utf-8` 严格解码，`utf-8-lossy` 替换非法序列，`latin1` 按单字节解码，`base64` 保留二进制信息。响应头只透出 `content-type`、`date`、`etag`、`last-modified`、`retry-after`、`x-total-count`、`x-page`、`x-pages` 中存在的项。HTTP 429 仍由宿主处理冷却并返回 `rateLimited`。
 
 ## 入口输入与 Done.value
 
@@ -115,12 +123,13 @@ dart run tool/manga_runner.dart "$DEMO"
 | `popular`、`latest`、`search` | `query`、`cursor`、`filters` | `{items:[书目],nextCursor:"p2"}`，每页最多 500 本。首请求游标为空，末页省略 `nextCursor` 或给 `null` |
 | `filters` | 无 | 如 `[{id:"status",type:"select",options:["ongoing","completed"]}]`。应用按清单的 `filters` 生成控件并校验输入 |
 | `details` | `mangaKey` | 单个书目，`key` 与请求一致 |
-| `chapters` | `mangaKey` | 1 至 10000 个 `{key,title,number?,uploadDate?}`。章号为有限数，上传时间为 Unix 毫秒整数 |
+| `chapters` | `mangaKey` | 1 至 10000 个 `{key,title,number?,uploadDate?,scanlator?}`。章号为有限数，上传时间为 Unix 毫秒整数 |
 | `pages` | `mangaKey`、`chapterKey` | 按阅读顺序返回 1 至 9999 个图片地址或页面对象。兼容旧方法名 `getPageList` |
 | `resolveImage` | `uri` | 一个图片地址或页面对象。原地址和解析结果都要符合 `image` 规则 |
 
 - 书目必填 `key`、`title`。书章键均使用稳定字符串 `[a-zA-Z0-9_:.~-]{1,512}`。标题等展示字段用纯文本，避免 HTML、地址和凭据。书目还可填 `author`、`status`（如 `ongoing`）、`tags`（字符串数组，兼容 `genre`）、`description`（兼容 `synopsis`，最多 4096 字符，可换行）、`cover`（兼容 `coverUrl`）。
-- 封面与页面均可返回绝对 HTTPS 地址字符串或 `{url,headers?}`。`uri` 可代替 `url`，二者只填一个。单张封面最多 8 MiB，直接给出最终地址，封面不调用 `resolveImage`。页面还可加 `descramble`，由宿主根据图像尺寸核验并重组。`resolveImage` 返回的同名请求头和分块声明覆盖页面原有值。
+- `chapters[].scanlator` 是汉化组或分组名，例如“默认”“单行本”“番外”。缺失或为 `null` 时兼容 `group`。使用最长 120 字符的纯文本，去除首尾空白后为空则视为未分组。同步时按章节键更新分组，详情页可按组筛选。
+- 封面与页面均可返回绝对 HTTPS 地址字符串或 `{url,headers?}`。`uri` 可代替 `url`，二者只填一个。单张封面最多 8 MiB，直接给出最终地址，封面不调用 `resolveImage`。页面还可加 `descramble`，由宿主根据图像尺寸核验并重组。`resolveImage` 返回的同名请求头和分块声明覆盖页面原有值。发送前按最终地址校验合并后的请求头，越权时拒绝取图。
 
 ## 分块图片
 
@@ -162,7 +171,7 @@ dart run tool/manga_runner.dart "$DEMO"
 - 只传 `--suite 目录/samples/suite.json` 时从上一级插件目录加载源码，其他位置的套件需另给 `--dir` 或 `--pkg`。套件中每个 `scenario` 独立运行，`source` 省略时选清单第一个图源。`calls` 和 `requests` 分别按顺序执行和消费。回放固定 `Date.now()` 和 `Math.random()`，同一场景内的请求共享限频窗口。
 - 请求匹配 `method`、完整 `url`、`body`（默认空串）和给定的请求头。`response` 必填 `status`，可附 `headers`，正文选 UTF-8 的 `body` 或二进制的 `bodyBase64`。缺少或多余的请求都会报错。
 - 调用用 `expect` 精确比较结果，或用 `failure` 断言错误码。`"failure":"NeedInteraction"` 匹配带验证标记的交互请求。`image` 输入页面对象并按需执行 `resolveImage`，期望值包含 `bytes` 字节数和 `sha256` 小写十六进制摘要。
-- 单步调试时，`--fixture` 可直接使用上例 `scenarios[0]` 的对象，仅需保留 `requests` 数组。只有显式使用 `--live` 才发真实 HTTPS 请求，不能与 `--fixture` 并用。未指定二者时只运行无需请求的操作。实测仅连接已获授权的服务，分享结果前移除临时链接和敏感数据。
+- 单步调试时，`--fixture` 可直接使用上例 `scenarios[0]` 的对象，仅需保留 `requests` 数组。只有显式使用 `--live` 才发真实 HTTPS 请求，不能与 `--fixture` 并用。未指定二者时只运行无需请求的操作。实测仅连接已获授权的服务，分享结果前移除临时链接、`authorization`、签名头等敏感数据。
 
 ```sh
 export WORK="$(mktemp -d)"

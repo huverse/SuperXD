@@ -231,7 +231,7 @@ abstract interface class MangaArchivePort {
   Future<PageLease> open(MangaRequest request, String archiveHandle, String entryId, {required int maxBytes});
 }
 
-// 请求计划是脚本建议。宿主按清单与授权复核方法、路径、请求头和限额，脚本不持有凭据。
+// 请求计划是脚本建议。宿主按清单与授权复核方法、路径、请求头和限额，脚本无法读取宿主凭据。
 final class MangaHttpPlan {
   MangaHttpPlan({
     required this.method,

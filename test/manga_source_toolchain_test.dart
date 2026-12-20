@@ -30,9 +30,10 @@ void main() {
   group('第三方漫画目录', _thirdPartyTests);
 }
 
-const _feed = 'https://catalog.example.com/feed';
-const _image = 'https://a.cdn.example.com/images/1.png';
-const _headers = {'Referer': _feed};
+const _feed = 'https://api.example.com/feed';
+const _image = 'https://cdn.example.com/images/1.png';
+const _headers = {'Referer': _feed, 'webp': '1'};
+const _chapter = {'key': 'c', 'title': '第一话', 'number': 1, 'scanlator': '单行本'};
 const _page = {
   'uri': _image,
   'headers': _headers,
@@ -48,7 +49,8 @@ const _item = {
 // 对合成数据做分步处理。压缩正文来自 MockClient，AES-CBC 向量由 OpenSSL 对 feed 生成。
 const _script = '''
 const done = value => ({type: 'Done', value})
-const headers = {Referer: '$_feed'}
+const headers = {Referer: '$_feed', webp: '1'}
+const requestHeaders = {Referer: '$_feed', platform: 'app'}
 const book = {
   key: 'book', title: '星空', cover: {url: '$_image', headers}, description: '合成简介'
 }
@@ -56,7 +58,7 @@ const popular = (input, state) => {
   if (input.cursor === 'p2') return done({items: []})
   if (!state) return {
     type: 'NeedHttp',
-    plan: {method: 'GET', uri: '$_feed', headers, responseEncoding: 'base64'},
+    plan: {method: 'GET', uri: '$_feed', headers: requestHeaders, responseEncoding: 'base64'},
     continuation: 'loaded'
   }
   const key = 'hex:000102030405060708090a0b0c0d0e0f'
@@ -73,7 +75,9 @@ defineMangaSource({
     done({items: input.query === book.title && input.filters.status === 'open' ? [book] : []}),
   filters: () => done([{id: 'status', type: 'select', options: ['open']}]),
   details: () => done(book),
-  chapters: () => done([{key: 'c', title: '第一话', number: 1}]),
+  chapters: input => done([{
+    key: 'c', title: '第一话', number: 1, scanlator: input.mangaKey === 'bad' ? '<b>组</b>' : '单行本'
+  }]),
   pages: input => input.chapterKey === 'bad' ?
     done([{url: '$_image', descramble: {mode: 'grid', rows: 1, cols: 2, order: [1, 1]}}]) :
     done([{uri: '$_image', headers, descramble: {mode: 'grid', rows: 2, cols: 2, order: [1, 2, 0, 3]}}]),
@@ -86,10 +90,13 @@ Future<Directory> _sample(Directory parent, {String version = '1.0.0'}) async {
   final manifest = {
     'id': 'example.catalog', 'name': '合成书目', 'version': version, 'license': 'MIT', 'apiVersion': 1,
     'network': [
-      {'origin': 'https://catalog.example.com', 'pathPrefix': '/feed', 'methods': ['GET'], 'purpose': 'metadata'},
       {
-        'origin': 'https://cdn.example.com', 'pathPrefix': '/images', 'includeSubdomains': true,
-        'methods': ['GET'], 'purpose': 'image',
+        'origin': 'https://api.example.com', 'pathPrefix': '/feed', 'methods': ['GET'],
+        'purpose': 'metadata', 'allowedHeaders': ['platform'],
+      },
+      {
+        'origin': 'https://example.com', 'pathPrefix': '/images', 'includeSubdomains': true,
+        'methods': ['GET'], 'purpose': 'image', 'allowedHeaders': ['webp'],
       },
     ],
     'sources': [
@@ -113,11 +120,11 @@ Future<Directory> _sample(Directory parent, {String version = '1.0.0'}) async {
     'source': 'main',
     'requests': [
       {
-        'method': 'GET', 'url': _feed, 'headers': _headers,
+        'method': 'GET', 'url': _feed, 'headers': {'Referer': _feed, 'platform': 'app'},
         'response': {'status': 302, 'headers': {'Location': '/feed/data'}},
       },
       {
-        'method': 'GET', 'url': '$_feed/data', 'headers': _headers,
+        'method': 'GET', 'url': '$_feed/data', 'headers': {'platform': 'app'},
         'response': {'status': 200, 'headers': {'X-Page': 'p2'}, 'bodyBase64': base64Encode(payload)},
       },
       {
@@ -140,10 +147,8 @@ Future<Directory> _sample(Directory parent, {String version = '1.0.0'}) async {
         ],
       },
       {'method': 'details', 'input': {'mangaKey': 'book'}, 'expect': _item},
-      {
-        'method': 'chapters', 'input': {'mangaKey': 'book'},
-        'expect': [{'key': 'c', 'title': '第一话', 'number': 1}],
-      },
+      {'method': 'chapters', 'input': {'mangaKey': 'book'}, 'expect': [_chapter]},
+      {'method': 'chapters', 'input': {'mangaKey': 'bad'}, 'failure': 'corrupt'},
       {'method': 'pages', 'input': {'mangaKey': 'book', 'chapterKey': 'c'}, 'expect': [_page]},
       {'method': 'pages', 'input': {'mangaKey': 'book', 'chapterKey': 'bad'}, 'failure': 'corrupt'},
       {'method': 'image', 'input': _page, 'expect': {'bytes': image.length, 'sha256': sha256.convert(image).toString()}},
@@ -167,6 +172,8 @@ void _sampleTests() {
     await packMangaPlugin(dir, second);
     expect(await second.readAsBytes(), await first.readAsBytes());
     expect(parseMangaPluginPackage(await second.readAsBytes()).sha256, package.sha256);
+    expect(package.manifest.network.first.allowedHeaders, {'platform'});
+    expect(package.manifest.network.last.allowedHeaders, {'webp'});
     expect(package.script, _script);
     await File('${dir.path}/extra').writeAsString('unexpected');
     await expectLater(packMangaPlugin(dir, second), throwsFormatException);
@@ -224,6 +231,8 @@ void _sampleTests() {
     await packMangaPlugin(dir, file);
     final suite = File('${dir.path}/samples/suite.json');
     expect((await runMangaCommand(['--suite', suite.path]))['result'], 'ok');
+    final chapters = await runMangaCommand(['--pkg', file.path, '--op', 'chapters', '--manga-key', 'book']);
+    expect(chapters['result'], [_chapter]);
     final pages = await runMangaCommand([
       '--pkg', file.path, '--source', 'main', '--op', 'pages', '--manga-key', 'book', '--chapter-key', 'c',
     ]);

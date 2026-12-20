@@ -526,12 +526,14 @@ final class MangaPluginNetworkRule {
     required this.methods,
     required this.purpose,
     this.includeSubdomains = false,
+    this.allowedHeaders = const {},
   });
   final Uri origin;
   final String pathPrefix;
   final Set<String> methods;
   final String purpose;
   final bool includeSubdomains;
+  final Set<String> allowedHeaders;
 
   bool _matches(String path) =>
       path == pathPrefix || path.startsWith(pathPrefix.endsWith('/') ? pathPrefix : '$pathPrefix/');
@@ -584,15 +586,24 @@ final class MangaPluginManifest {
   final List<MangaPluginSourceDef> sources;
   late final MangaPluginScope scope = MangaPluginScope._(this);
 
+  static const maxRequestHeaders = 20;
   static const _headers = {'accept', 'accept-language', 'content-type', 'user-agent', 'x-requested-with'};
-  static final _headerName = RegExp(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$");
   static final _unsafeRef = RegExp(r'[\s\\]');
 
-  /// 跳转和逐图请求共用。来源头只能指回清单中的 HTTPS 源，不向脚本开放凭据头。
-  Map<String, String> validateHeaders(Object? raw, {required bool allowReferer}) {
+  Set<String> allowedHeadersFor(Uri uri, String method, String purpose) => {
+    for (final rule in network)
+      if (rule.allowedHeaders.isNotEmpty && rule.allows(uri, method, purpose)) ...rule.allowedHeaders,
+  };
+
+  /// 请求、页和封面共用。额外请求头逐跳按规则授权，来源头始终只能指回清单中的 HTTPS 源。
+  Map<String, String> validateHeaders(
+    Object? raw, {
+    required bool allowReferer,
+    Set<String> extraHeaders = const {},
+  }) {
     if (raw == null) return const {};
     const invalid = MangaRemoteException('扩展请求头超出授权', code: MangaErrorCode.restricted);
-    if (raw is! Map<String, Object?> || raw.length > 8) throw invalid;
+    if (raw is! Map<String, Object?> || raw.length > maxRequestHeaders) throw invalid;
     final result = <String, String>{};
     for (final entry in raw.entries) {
       final value = entry.value;
@@ -605,7 +616,7 @@ final class MangaPluginManifest {
         if (!allowReferer || !validMangaHttpAuthority(value) || _unsafeRef.hasMatch(value)) throw invalid;
         final uri = Uri.tryParse(value);
         if (uri == null || !network.any((rule) => rule._allowsOrigin(uri))) throw invalid;
-      } else if (!_headers.contains(key)) {
+      } else if (!_headers.contains(key) && (!extraHeaders.contains(key) || _forbiddenHeader(key))) {
         throw invalid;
       }
       result[key] = value;
@@ -631,9 +642,14 @@ final class MangaPluginManifest {
     if (value is! Map<String, Object?> || value.containsKey('uri') == value.containsKey('url')) {
       throw const MangaRemoteException('扩展返回的图片引用无效', code: MangaErrorCode.corrupt);
     }
+    final uri = imageUri(value['url'] ?? value['uri']);
     return MangaRemoteCoverRef(
-      uri: imageUri(value['url'] ?? value['uri']),
-      headers: validateHeaders(value['headers'], allowReferer: true),
+      uri: uri,
+      headers: validateHeaders(
+        value['headers'],
+        allowReferer: true,
+        extraHeaders: allowedHeadersFor(uri, 'GET', 'image'),
+      ),
     );
   }
 
@@ -692,13 +708,16 @@ final class MangaPluginScope {
                   (old.includeSubdomains || !rule.includeSubdomains) &&
                   old.methods.contains(method) &&
                   old.purpose == rule.purpose &&
-                  old._matches(rule.pathPrefix),
+                  old._matches(rule.pathPrefix) &&
+                  old.allowedHeaders.containsAll(rule.allowedHeaders),
             )) {
           continue;
         }
         final usage = rule.purpose == 'image' ? '图片' : '目录';
         final origin = rule.includeSubdomains ? 'https://*.${rule.origin.authority}' : rule.origin.origin;
-        extra.add('$usage $method $origin${rule.pathPrefix}');
+        final target = '$usage $method $origin${rule.pathPrefix}';
+        final headers = rule.allowedHeaders.toList()..sort();
+        extra.add(headers.isEmpty ? target : '$target 请求头 ${headers.join(', ')}');
       }
     }
     final rate = _manifest.pacing;
@@ -926,6 +945,16 @@ bool _wildcardHost(String host) {
   return dot != -1 && !_sharedSuffixes.contains(host) && !_sharedSuffixes.contains(host.substring(dot + 1));
 }
 
+final _headerName = RegExp(r'^[a-z0-9][a-z0-9-]{0,47}$', caseSensitive: false);
+
+bool _forbiddenHeader(String name) =>
+    name.startsWith('proxy-') ||
+    name.startsWith('x-forwarded-') ||
+    const {
+      'host', 'cookie', 'set-cookie', 'connection', 'keep-alive', 'te', 'trailer', 'transfer-encoding',
+      'upgrade', 'content-length', 'expect', 'forwarded', 'via', 'accept-encoding', 'origin', 'referer',
+    }.contains(name);
+
 MangaPluginNetworkRule _network(Object? raw) {
   final rule = _object(raw);
   final origin = _publicUri(rule['origin']);
@@ -935,6 +964,13 @@ MangaPluginNetworkRule _network(Object? raw) {
   final path = _text(rule['pathPrefix'], 512);
   final purpose = _text(rule['purpose'], 8);
   final methods = {for (final m in _list(rule['methods'], 2, min: 1)) _text(m, 4)};
+  final allowedHeaders = <String>{};
+  if (rule.containsKey('allowedHeaders')) {
+    for (final raw in _list(rule['allowedHeaders'], 16)) {
+      final name = _unique(raw, allowedHeaders, _headerName);
+      if (name != name.toLowerCase() || _forbiddenHeader(name)) _invalid();
+    }
+  }
   if (origin.path.isNotEmpty && origin.path != '/' ||
       !path.startsWith('/') ||
       path.contains('//') ||
@@ -950,6 +986,7 @@ MangaPluginNetworkRule _network(Object? raw) {
     pathPrefix: path,
     methods: Set.unmodifiable(methods),
     purpose: purpose,
+    allowedHeaders: Set.unmodifiable(allowedHeaders),
   );
 }
 

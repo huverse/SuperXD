@@ -299,6 +299,9 @@ extension MangaRemoteDatabase on MangaDatabase {
       for (final (_, chapter) in page) {
         _checkRemoteKey(chapter.id);
         _checkRemoteText(chapter.name);
+        if (chapter.scanlator case final group?) {
+          _checkRemoteText(group, maxLength: MangaRemoteChapterItem.maxScanlatorLength);
+        }
         if (!seen.add(chapter.id) || !chapter.number.isFinite) {
           throw const FormatException('远端章节数据无效');
         }
@@ -309,7 +312,7 @@ extension MangaRemoteDatabase on MangaDatabase {
       if (previous != null) {
         for (final row in await tx.query(
           'chapter',
-          columns: ['id', 'name', 'remote_url', 'chapter_number', 'source_order', 'page_count', 'date_upload'],
+          columns: ['id', 'name', 'remote_url', 'chapter_number', 'source_order', 'page_count', 'date_upload', 'scanlator'],
           where: where,
           whereArgs: args,
         )) {
@@ -317,10 +320,13 @@ extension MangaRemoteDatabase on MangaDatabase {
         }
       }
       final batch = tx.batch();
+      final regroupedIds = <int>[];
+      final groupKeys = <String>[];
       for (final (index, chapter) in page) {
         final saved = old[chapter.id];
         final data = <String, Object?>{
           'name': chapter.name,
+          'scanlator': chapter.scanlator,
           'chapter_number': chapter.number,
           'source_order': index,
           if (uploadDates.isNotEmpty && uploadDates[index] > 0) 'date_upload': uploadDates[index],
@@ -328,16 +334,26 @@ extension MangaRemoteDatabase on MangaDatabase {
         };
         if (saved == null) {
           batch.insert('chapter', {'manga_id': mangaId, 'remote_url': chapter.id, 'date_fetch': now, ...data});
-          batch.execute(
-            '''
-            INSERT INTO chapter_scanlator(chapter_id,scanlator)
-            SELECT id,'' FROM chapter WHERE manga_id=? AND remote_url=?''',
-            [mangaId, chapter.id],
-          );
         } else {
           data.removeWhere((k, v) => saved[k] == v);
-          if (data.isNotEmpty) batch.update('chapter', data, where: 'id=?', whereArgs: [saved['id']]);
+          if (data.isEmpty) continue;
+          if (data.containsKey('scanlator')) {
+            // 从备份恢复的多组列表优先于单组显示，换组时一并清除旧值。
+            data['scanlators'] = '[]';
+            regroupedIds.add(saved['id'] as int);
+          }
+          batch.update('chapter', data, where: 'id=?', whereArgs: [saved['id']]);
         }
+        if (data.containsKey('scanlator')) groupKeys.add(chapter.id);
+      }
+      if (regroupedIds.isNotEmpty) {
+        batch.delete('chapter_scanlator', where: 'chapter_id IN (${mangaSlots(regroupedIds.length)})', whereArgs: regroupedIds);
+      }
+      if (groupKeys.isNotEmpty) {
+        batch.execute('''
+          INSERT INTO chapter_scanlator(chapter_id,scanlator)
+          SELECT id,COALESCE(scanlator,'') FROM chapter
+          WHERE manga_id=? AND remote_url IN (${mangaSlots(groupKeys.length)})''', [mangaId, ...groupKeys]);
       }
       if (batch.length > 0) changed = true;
       batch.execute('''
@@ -623,8 +639,8 @@ void _checkRemoteKey(String key) {
   if (!_keyFormat.hasMatch(key)) throw const FormatException('图源内容标识无效');
 }
 
-void _checkRemoteText(String text) {
-  if (!safeMangaRemoteText(text)) {
+void _checkRemoteText(String text, {int maxLength = 512}) {
+  if (!safeMangaRemoteText(text, maxLength: maxLength)) {
     throw const FormatException('图源内容无效');
   }
 }

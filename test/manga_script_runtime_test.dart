@@ -40,6 +40,7 @@ MangaPluginPackage _package({
   String script = _plan,
   bool subdomains = false,
   String origin = 'https://example.com',
+  List<Map<String, Object>> extraRules = const [],
 }) => MangaPluginPackage(
   manifest: MangaPluginManifest.decode({
     'id': 'example.test',
@@ -63,6 +64,7 @@ MangaPluginPackage _package({
         'methods': ['GET'],
         'purpose': 'image',
       },
+      ...extraRules,
     ],
     'sources': [
       {
@@ -294,6 +296,7 @@ defineMangaSource({
                       'key': 'one',
                       'title': '章节',
                       'number': '1',
+                      'scanlator': '官方汉化',
                       'pages': ['https://raw.githubusercontent.com/sample/catalog/main/p.png'],
                     },
                   ],
@@ -323,7 +326,7 @@ defineMangaSource({
     }
     expect((await read('search', query: '其他') as Map<String, dynamic>)['items'], isEmpty);
     expect((await read('details') as Map<String, dynamic>)['title'], '龍珠');
-    expect(await read('chapters'), hasLength(1));
+    expect(decodeMangaScriptChapters(pkg.manifest, await read('chapters')).single.scanlator, '官方汉化');
     expect(await read('pages'), hasLength(1));
     expect(calls, 7);
   });
@@ -411,6 +414,7 @@ defineMangaSource({
     const allowed = {
       'content-type': 'application/octet-stream', 'etag': '"1"', 'last-modified': 'sample',
       'x-total-count': '9', 'x-page': '1', 'x-pages': '3',
+      'date': 'Sun, 20 Dec 2026 12:00:00 GMT', 'retry-after': '30',
     };
     final requests = <http.Request>[];
     final transport = MangaRemoteHttp(
@@ -464,9 +468,96 @@ defineMangaSource({
       expect(request.headers['cookie'], first ? 'session=sample' : null);
       expect(request.headers['user-agent'], first ? 'sample-agent' : null);
       for (final entry in headers.entries) {
-        expect(request.headers[entry.key.toLowerCase()], entry.value);
+        expect(request.headers[entry.key.toLowerCase()], first ? entry.value : null);
       }
     }
+  });
+
+  test('脚本请求头按用途、路径与方法授权，跳转改用 GET、跨源时逐跳缩减', () async {
+    const api = 'https://api.example.com';
+    const cdn = 'https://cdn.example.com';
+    const safe = {'accept': 'application/json', 'accept-language': 'zh', 'user-agent': 'sample-agent'};
+    const custom = {
+      'platform': 'app', 'version': '1', 'webp': '1', 'region': 'cn', 'source': 'reader',
+      'sec-fetch-dest': 'empty', 'authorization': 'Bearer sample',
+    };
+    final pkg = _package(
+      subdomains: true,
+      extraRules: [
+        {
+          'origin': api, 'pathPrefix': '/feed/private', 'methods': ['POST'], 'purpose': 'metadata',
+          'allowedHeaders': custom.keys.toList(),
+        },
+        {
+          'origin': api, 'pathPrefix': '/feed/private', 'methods': ['GET'], 'purpose': 'metadata',
+          'allowedHeaders': ['authorization', 'platform', 'webp'],
+        },
+        {
+          'origin': cdn, 'pathPrefix': '/feed', 'methods': ['GET'], 'purpose': 'metadata',
+          'allowedHeaders': ['webp'],
+        },
+        {
+          'origin': api, 'pathPrefix': '/pics', 'methods': ['GET'], 'purpose': 'image',
+          'allowedHeaders': ['platform'],
+        },
+      ],
+    );
+    final source = pkg.manifest.sources.single;
+    final requests = <http.Request>[];
+    final exec = MangaScriptExecutor(
+      network: const OnlineNetworkPolicy(),
+      client: MockClient((request) async {
+        requests.add(request);
+        if (request.method == 'POST') return http.Response('', 303, headers: {'location': '/feed/private/next'});
+        if (request.url.path == '/feed/private/move') {
+          return http.Response('', 302, headers: {'location': '/feed/public'});
+        }
+        if (request.url.path == '/feed/public') {
+          return http.Response('', 302, headers: {'location': '/feed/private/return'});
+        }
+        if (request.url.path == '/feed/private/return') return http.Response('ok', 200);
+        if (request.url.origin == api) {
+          return http.Response('', 302, headers: {'location': '$cdn${request.url.path}'});
+        }
+        if (request.url.path == '/pics/cover') return http.Response.bytes([255, 216, 255], 200);
+        return http.Response('ok', 200);
+      }),
+    );
+    addTearDown(exec.close);
+    Future<Object?> run(String uri, String method, Map<String, String> headers) =>
+        exec.execute(mangaLocalRequest(MangaPurpose.browse), pkg, source, 'popular', {
+          'plan': {'uri': uri, 'method': method, 'headers': headers},
+        });
+    Future<Uint8List> cover(Map<String, String> headers) => exec.image(
+      mangaLocalRequest(MangaPurpose.browse), pkg, source, Uri.parse('$api/pics/cover'), headers: headers,
+    );
+    await expectLater(run('$api/feed/private', 'GET', {'version': '1'}), _error(MangaErrorCode.restricted));
+    await expectLater(run('$api/feed/public', 'GET', {'platform': 'app'}), _error(MangaErrorCode.restricted));
+    await expectLater(run('$cdn/feed', 'GET', {'authorization': 'sample'}), _error(MangaErrorCode.restricted));
+    await expectLater(cover({'authorization': 'sample'}), _error(MangaErrorCode.restricted));
+    expect(requests, isEmpty);
+    expect(await run('$api/feed/private', 'POST', {...safe, ...custom}), 'ok');
+    expect(requests.map((request) => request.method), ['POST', 'GET', 'GET']);
+    for (final request in requests) {
+      expect(request.headers['accept-encoding'], 'identity');
+      for (final entry in safe.entries) {
+        expect(request.headers[entry.key], entry.value);
+      }
+    }
+    Map<String, String> sentCustom(int index) =>
+        Map.of(requests[index].headers)..removeWhere((key, _) => !custom.containsKey(key));
+    expect(sentCustom(0), custom);
+    expect(sentCustom(1), {'authorization': 'Bearer sample', 'platform': 'app', 'webp': '1'});
+    expect(sentCustom(2), {'webp': '1'});
+    expect(await cover({'platform': 'app'}), [255, 216, 255]);
+    expect(sentCustom(3), {'platform': 'app'});
+    expect(sentCustom(4), isEmpty);
+    // 同站点换路径也撤销授权，跳回原路径不能恢复。
+    requests.clear();
+    expect(await run('$api/feed/private/move', 'GET', {'authorization': 'sample'}), 'ok');
+    expect(sentCustom(0), {'authorization': 'sample'});
+    expect(sentCustom(1), isEmpty);
+    expect(sentCustom(2), isEmpty);
   });
 
   test('通配子域验证保留实际主机和端口，只打开清单路径，重试读取该主机会话', () async {
@@ -536,7 +627,7 @@ defineMangaSource({
     expect(paths.skip(3), unorderedEquals(['/pics/2', '/pics/3']));
   });
 
-  test('滑动限频、429 冷却和过期，禁自动重试，连续 NeedHttp 最多八次', () async {
+  test('滑动限频、429 冷却和过期，禁自动重试，热门目录连续 NeedHttp 最多八次', () async {
     var now = DateTime.utc(2026);
     var count = 0;
     final exec = MangaScriptExecutor(
@@ -575,11 +666,75 @@ defineMangaSource({popular: (input, state) => state === 8 ? {type:'Done',value:s
     expect(count, 18);
   });
 
+  test('章节分页可累计二十次请求读完千章，第 21 次在发出前被拒绝', () async {
+    final pkg = _package(
+      requests: 100,
+      capabilities: const ['chapters'],
+      script: '''
+defineMangaSource({chapters: (input, state) => {
+  const numbers = state ? state.concat(JSON.parse(input.response.body)) : [];
+  const page = numbers.length / 50 + 1;
+  if (page > input.pages) {
+    return {type: 'Done', value: numbers.map(number => ({
+      key: String(number), title: '第' + number + '章', number, scanlator: ' 默认 ', group: '番外'
+    }))};
+  }
+  return {type: 'NeedHttp', plan: {method: 'GET', uri: 'https://example.com/feed/' + page}, continuation: numbers};
+}});
+''',
+    );
+    final pages = <int>[];
+    final exec = MangaScriptExecutor(
+      network: _Local(),
+      client: MockClient((request) async {
+        final page = int.parse(request.url.pathSegments.last);
+        pages.add(page);
+        return http.Response(jsonEncode(List.generate(50, (index) => (page - 1) * 50 + index + 1)), 200);
+      }),
+    );
+    addTearDown(exec.close);
+    Future<Object?> read(int count) => exec.execute(
+      mangaLocalRequest(MangaPurpose.browse), pkg, pkg.manifest.sources.single, 'chapters', {'pages': count},
+    );
+    final chapters = decodeMangaScriptChapters(pkg.manifest, await read(20));
+    expect(chapters, hasLength(1000));
+    expect(chapters.last.id, '1000');
+    expect(chapters.last.scanlator, '默认');
+    final expected = List.generate(20, (index) => index + 1);
+    expect(pages, expected);
+    pages.clear();
+    await expectLater(read(21), _error(MangaErrorCode.budgetExceeded));
+    expect(pages, expected);
+  });
+
+  test('脚本章节分组兼容 group，空白不分组，拒绝无效文本', () {
+    final manifest = _package().manifest;
+    String? group(Map<String, Object?> fields) => decodeMangaScriptChapters(manifest, [
+      {'key': 'one', 'title': '第一章', ...fields},
+    ]).single.scanlator;
+    expect(group({}), isNull);
+    expect(group({'scanlator': '   '}), isNull);
+    expect(group({'scanlator': null, 'group': ' 单行本 '}), '单行本');
+    expect(group({'group': '番外'}), '番外');
+    expect(group({'scanlator': '字' * 120}), '字' * 120);
+    for (final invalid in [1, '字' * 121, '不\u0000安全', '<b>分组</b>']) {
+      for (final key in ['scanlator', 'group']) {
+        expect(() => group({key: invalid}), _error(MangaErrorCode.corrupt));
+      }
+    }
+  });
+
   test('目录解析封面与简介，resolveImage 对象覆盖同名请求头和重组声明', () async {
     const origin = 'https://example.com';
     const cdn = 'https://cdn.example.com';
     final pkg = _package(
       subdomains: true,
+      extraRules: const [
+        {
+          'origin': origin, 'pathPrefix': '/pics', 'methods': ['GET'], 'purpose': 'image',
+          'allowedHeaders': ['authorization'],
+        },
+      ],
       script: '''
 defineMangaSource({resolveImage: input => ({type:'Done',value:{
   uri:'$cdn/pics/direct',headers:{'referer':'$origin/reader'},
@@ -607,15 +762,30 @@ defineMangaSource({resolveImage: input => ({type:'Done',value:{
       }), _error(MangaErrorCode.restricted));
     }
     final page = manifest.decodePage({
-      'url': '$origin/pics/initial', 'headers': {'Referer': '$origin/first', 'Accept': 'image/*'},
+      'url': '$origin/pics/initial',
+      'headers': {'Referer': '$origin/first', 'Accept': 'image/*', 'Authorization': 'sample'},
       'descramble': {'mode': 'grid', 'rows': 1, 'cols': 2, 'order': [0, 1]},
     });
-    final exec = MangaScriptExecutor(network: _Local());
+    final requests = <http.Request>[];
+    final exec = MangaScriptExecutor(
+      network: const OnlineNetworkPolicy(),
+      client: MockClient((request) async {
+        requests.add(request);
+        return http.Response.bytes([255, 216, 255], 200);
+      }),
+    );
     addTearDown(exec.close);
     final resolved = await exec.resolveImage(mangaLocalRequest(MangaPurpose.read), pkg, manifest.sources.single, page);
     expect(resolved.uri, Uri.parse('$cdn/pics/direct'));
-    expect(resolved.headers, {'accept': 'image/*', 'referer': '$origin/reader'});
+    expect(resolved.headers, {'accept': 'image/*', 'referer': '$origin/reader', 'authorization': 'sample'});
     expect(resolved.descramble!.order, [1, 0]);
+    // 原图的凭据不能借 resolveImage 发往未声明授权头的子域。
+    await expectLater(
+      exec.image(mangaLocalRequest(MangaPurpose.read), pkg, manifest.sources.single, resolved.uri,
+          headers: resolved.headers),
+      _error(MangaErrorCode.restricted),
+    );
+    expect(requests, isEmpty);
   });
 
   test('图片解析和分享链接只返回计划，交互与异常均无隐式请求', () async {
