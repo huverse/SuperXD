@@ -231,6 +231,7 @@ void _httpTests() {
     expect(policy.checked, containsAll([NetworkService.mangaRemote, NetworkService.mangaDownload]));
     policy.checked.clear();
     await expectLater(transport.page(config, url, purpose: MangaPurpose.prefetch), _remoteFailure);
+    await expectLater(transport.page(config, url, purpose: MangaPurpose.browse), _remoteFailure);
     await expectLater(transport.send(config, url, purpose: MangaPurpose.maintenance), _remoteFailure);
     expect(policy.checked, contains(NetworkService.mangaAuto));
     policy.blocked = NetworkService.mangaRemote;
@@ -414,12 +415,16 @@ void _httpTests() {
     });
   }
 
-  test('声明长度超过元数据 4 MiB 或图片 32 MiB，接收前中断', () async {
+  test('声明长度超过元数据 4 MiB、封面 8 MiB 或原图 32 MiB，接收前中断', () async {
     final cancelled = <int>[];
     final transport = MangaRemoteHttp(
       network: const OnlineNetworkPolicy(),
       client: MockClient.streaming((request, _) async {
-        final limit = request.url.path == '/catalog' ? 4 << 20 : 32 << 20;
+        final limit = switch (request.url.path) {
+          '/catalog' => 4 << 20,
+          '/thumbnail' => 8 << 20,
+          _ => 32 << 20,
+        };
         final stream = StreamController<List<int>>(onCancel: () => cancelled.add(limit));
         stream.add(_png);
         unawaited(stream.close());
@@ -429,8 +434,11 @@ void _httpTests() {
     addTearDown(transport.close);
     final over = throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.budgetExceeded));
     await expectLater(transport.send(config, url.resolve('/catalog')), over);
+    final connector = createMangaRemoteConnector(transport, config);
+    addTearDown(connector.close);
+    await expectLater(connector.cover(MangaRemoteCoverRef(uri: url.resolve('/thumbnail'))), over);
     await expectLater(transport.page(config, url), over);
-    expect(cancelled, [4 << 20, 32 << 20]);
+    expect(cancelled, [4 << 20, 8 << 20, 32 << 20]);
   });
 
   test('服务器发完有效 PNG 却比声明长度少一个字节，不能把截断响应交给阅读器', () async {
@@ -541,15 +549,17 @@ void _connectorTests() {
           '/api/v1/books/b1/pages' => _json([
             {'number': 1},
           ]),
-          '/api/v1/books/b1/pages/1' => _image(),
+          '/api/v1/series/s1/thumbnail' || '/api/v1/books/b1/pages/1' => _image(),
           _ => fail('Komga 请求路径错误'),
         };
       }, auth: auth);
       const query = '星河 & 星云';
       final book = (await connector.browse(query: query)).items.single;
+      expect(book.cover?.uri.path, '/api/v1/series/s1/thumbnail');
+      expect(await connector.cover(book.cover!), _png);
       await _readBook(connector, book);
       expect(requests.first.url.queryParameters['search'], query);
-      expect(requests, hasLength(4));
+      expect(requests, hasLength(5));
       for (final request in requests) {
         expect(request.method, 'GET');
         expect(request.url.toString(), isNot(contains(_secret)));
@@ -646,6 +656,10 @@ void _connectorTests() {
         case '/api/Series/1':
           expect(request.method, 'GET');
           return _json({'id': 1, 'name': '星河新篇'});
+        case '/api/image/series-cover':
+          expect(request.method, 'GET');
+          expect(url.queryParameters, {'seriesId': '1'});
+          return _image();
         case '/api/Series/volumes':
           expect(url.queryParameters['seriesId'], '1');
           return _json([
@@ -668,11 +682,14 @@ void _connectorTests() {
     }, auth: MangaRemoteAuthKind.apiKey);
     final results = await Future.wait([connector.browse(), connector.browse()]);
     expect(results.first.items.single.id, results.last.items.single.id);
+    final cover = results.first.items.single.cover!;
+    expect(await connector.cover(cover), _png);
     await _readBook(connector, results.first.items.single);
     final refreshed = await connector.readMetadata('1', const [], MangaPurpose.maintenance, Completer<void>().future);
     expect((refreshed.id, refreshed.title), ('1', '星河新篇'));
+    expect(refreshed.cover?.uri, cover.uri);
     expect((authentications, lists), (1, 2));
-    expect(logs.where((line) => line.startsWith('[Http]')), hasLength(7));
+    expect(logs.where((line) => line.startsWith('[Http]')), hasLength(8));
     for (final fragment in [_secret, _host, token, 'apiKey=']) {
       expect(logs.join(), isNot(contains(fragment)));
     }
@@ -757,6 +774,7 @@ void _connectorTests() {
       const metadata = {
         'id': 7,
         'title': '星河新篇',
+        'thumbnailUrl': '/api/v1/manga/7/thumbnail',
         'author': '合成工作室',
         'status': 'ONGOING',
         'genre': ['冒险', '科幻'],
@@ -769,6 +787,7 @@ void _connectorTests() {
         expect((request.method, request.url.path), ('POST', '/api/graphql'));
         final body = jsonDecode(utf8.decode(request.bodyBytes)) as Map<String, Object?>;
         expect(body['query'], contains(r'manga(id: $id)'));
+        expect(body['query'], contains('thumbnailUrl'));
         expect(body['variables'], {'id': 7});
         return _json({
           'data': {'manga': metadata},
@@ -776,6 +795,7 @@ void _connectorTests() {
       }, useRest: rest);
       final book = await connector.readMetadata('7', const [], MangaPurpose.maintenance, Completer<void>().future);
       expect((book.id, book.title, book.author), ('7', '星河新篇', '合成工作室'));
+      expect(book.cover?.uri.path, '/api/v1/manga/7/thumbnail');
       expect(book.status, MangaStatus.ongoing);
       expect(book.tags, {'冒险', '科幻'});
     });
@@ -787,7 +807,10 @@ void _connectorTests() {
     final connector = _connector(MangaRemoteKind.suwayomi, (request) async {
       requests.add(request);
       expect(request.headers['authorization'], 'Bearer $_secret');
-      if (request.url.path == '/api/v1/manga/1/chapter/2/page/0') return _image();
+      if (request.url.path == '/api/v1/manga/1/chapter/2/page/0' ||
+          request.url.path == '/api/v1/manga/1/thumbnail') {
+        return _image();
+      }
       expect(request.url.path, '/api/graphql');
       expect(request.method, 'POST');
       final body = jsonDecode(utf8.decode(request.bodyBytes)) as Map<String, dynamic>;
@@ -814,19 +837,40 @@ void _connectorTests() {
         });
       }
       expect(operation, contains('mangas'));
+      expect(operation, contains('thumbnailUrl'));
       return _json({
         'data': {
           'mangas': {
             'nodes': [
-              {'id': 1, 'title': '星河'},
+              {'id': 1, 'title': '星河', 'thumbnailUrl': 'api/v1/manga/1/thumbnail'},
             ],
             'pageInfo': pageInfo,
           },
         },
       });
     }, auth: MangaRemoteAuthKind.bearer);
-    await _readBook(connector, (await connector.browse()).items.single);
-    expect(requests, hasLength(4));
+    final book = (await connector.browse()).items.single;
+    expect(book.cover?.uri, requests.single.url.resolve('/api/v1/manga/1/thumbnail'));
+    expect(await connector.cover(book.cover!), _png);
+    await _readBook(connector, book);
+    expect(requests, hasLength(5));
+  });
+
+  test('Suwayomi 忽略跨源或有问题的缩略图，保留书目', () async {
+    final connector = _connector(MangaRemoteKind.suwayomi, (request) async {
+      if (request.url.path == '/api/v1/category') return _json([{'id': 0}]);
+      return _json([
+        {'id': 1, 'title': '甲', 'thumbnailUrl': request.url.resolve('/thumbnail').toString()},
+        {'id': 2, 'title': '乙', 'thumbnailUrl': '//cdn.example.com/image'},
+        {'id': 3, 'title': '丙', 'thumbnailUrl': '/img#fragment'},
+        {'id': 4, 'title': '丁', 'thumbnailUrl': 'data:image/png;base64,AAAA'},
+        {'id': 5, 'title': '戊', 'thumbnailUrl': 'https://@example.com/img'},
+      ]);
+    }, useRest: true);
+    final books = (await connector.browse()).items;
+    expect(books, hasLength(5));
+    expect(books.first.cover?.uri.path, '/thumbnail');
+    expect(books.skip(1).map((book) => book.cover), everyElement(isNull));
   });
 
   test('Suwayomi 不能把 GraphQL 业务异常当空书架或静默切换协议', () async {
@@ -896,10 +940,13 @@ void _opdsTests() {
           <title>搜索结果</title>
           <entry>
             <id>urn:uuid:synthetic</id><title>星河</title>
+            <link rel="http://opds-spec.org/image" href="book.png"/>
+            <link rel="http://opds-spec.org/image/thumbnail" href="thumb.png"/>
             <link rel="http://opds-spec.org/acquisition" type="application/vnd.comicbook+zip"
               href="./archive.cbz?token=$_secret"/>
           </entry>
         </feed>'''),
+        '/results/thumb.png' => _image(),
         '/results/archive.cbz' => http.Response.bytes(
           await File('test/fixtures/manga_native/page.zip').readAsBytes(),
           200,
@@ -912,6 +959,8 @@ void _opdsTests() {
     final book = (await connector.browse(query: query)).items.single;
     expect(book.id, isNot(contains(_host)));
     expect(book.id, isNot(contains(_secret)));
+    expect(book.cover?.uri.path, '/results/thumb.png');
+    expect(await connector.cover(book.cover!), _png);
     await _readBook(connector, book);
     expect(await cache.list().toList(), isEmpty);
     final search = requests.firstWhere((url) => url.path == '/results/feed');
@@ -924,23 +973,57 @@ void _opdsTests() {
     final requests = <http.Request>[];
     final connector = _connector(MangaRemoteKind.opds, (request) async {
       requests.add(request);
-      if (request.url.host == 'cdn.example.org') return _image();
+      if (request.url.host == 'cdn.example.com') return _image();
       return _json({
         'metadata': {'title': '目录'},
         'publications': [
           {
             'metadata': {'title': '星河', 'identifier': 'urn:sample:1'},
+            'images': [
+              {'href': 'https://cdn.example.com/cover.png', 'type': 'image/png'},
+            ],
             'readingOrder': [
-              {'href': 'https://cdn.example.org/01.png', 'type': 'image/png'},
+              {'href': 'https://cdn.example.com/01.png', 'type': 'image/png'},
             ],
           },
         ],
       });
     }, auth: MangaRemoteAuthKind.bearer);
-    await _readBook(connector, (await connector.browse()).items.single);
+    final book = (await connector.browse()).items.single;
+    expect(book.cover?.uri.path, '/cover.png');
+    expect(await connector.cover(book.cover!), _png);
+    expect(requests.last.headers['authorization'], isNull);
+    await _readBook(connector, book);
     expect(requests.first.headers['authorization'], 'Bearer $_secret');
     expect(requests.last.url.path, '/01.png');
     expect(requests.last.headers['authorization'], isNull);
+  });
+
+  test('2.0 忽略错误的可选封面，继续读书并选取后续有效封面', () async {
+    final images = [
+      false,
+      const <Object>[],
+      [null, '', <String, Object>{}, {'href': '  '}, {'href': 'file:///bad'}],
+      [null, {'href': 0}, {'href': '/cover.png'}],
+    ];
+    final connector = _connector(MangaRemoteKind.opds, (request) async {
+      if (request.url.path == '/page.png') return _image();
+      return _json({
+        'publications': [
+          for (final (index, covers) in images.indexed)
+            {
+              'metadata': {'title': '星河', 'identifier': 'urn:sample:$index'},
+              'images': covers,
+              'readingOrder': [{'href': '/page.png', 'type': 'image/png'}],
+            },
+        ],
+      });
+    });
+    final books = (await connector.browse()).items;
+    expect(books.map((book) => book.cover?.uri.path), [null, null, null, '/cover.png']);
+    for (final book in books) {
+      await _readBook(connector, book);
+    }
   });
 
   test('OpenSearch 描述和搜索结果的跨源跳转被拒绝，未选择的站点收不到检索词', () async {
@@ -1009,6 +1092,7 @@ void _opdsTests() {
         '/search' => _atom('''<feed xmlns="http://www.w3.org/2005/Atom" xmlns:pse="http://vaemendis.net/opds-pse/ns">
           <entry>
             <id>urn:example:1</id><title>星河</title>
+            <link rel="http://opds-spec.org/image" href="book.png"/>
             <link rel="http://vaemendis.net/opds-pse/stream" type="image/png"
               href="/tiles/{pageNumber}.png" pse:count="2"/>
           </entry>
@@ -1022,6 +1106,7 @@ void _opdsTests() {
     final directory = (await connector.browse()).items.single;
     expect(directory.navigationCursor, isNotNull);
     final book = (await connector.browse(cursor: directory.navigationCursor, query: query)).items.single;
+    expect(book.cover?.uri.path, '/book.png');
     expect(seen.last.queryParameters['query'], query);
     expect(await vault.readLink(config.instanceId, book.id), isNull);
     final chapter = (await connector.chapters(book.id)).single;

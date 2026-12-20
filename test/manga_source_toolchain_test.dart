@@ -1,0 +1,337 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:superxd/device/signed_content.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/local/manga_plugin_package.dart';
+
+import '../tool/content_signing.dart';
+import '../tool/manga_catalog.dart';
+import '../tool/manga_plugin_pack.dart';
+import '../tool/manga_runner.dart';
+
+void main() {
+  _sampleTests();
+  _catalogTests();
+}
+
+const _feed = 'https://catalog.example.com/feed';
+const _image = 'https://a.cdn.example.com/images/1.png';
+const _headers = {'Referer': _feed};
+const _page = {
+  'uri': _image,
+  'headers': _headers,
+  'descramble': {'mode': 'grid', 'rows': 2, 'cols': 2, 'order': [1, 2, 0, 3]},
+};
+const _item = {
+  'key': 'book',
+  'title': '星空',
+  'cover': {'url': _image, 'headers': _headers},
+  'description': '合成简介',
+};
+
+// 对合成数据做分步处理。压缩正文来自 MockClient，AES-CBC 向量由 OpenSSL 对 feed 生成。
+const _script = '''
+const done = value => ({type: 'Done', value})
+const headers = {Referer: '$_feed'}
+const book = {
+  key: 'book', title: '星空', cover: {url: '$_image', headers}, description: '合成简介'
+}
+const popular = (input, state) => {
+  if (input.cursor === 'p2') return done({items: []})
+  if (!state) return {
+    type: 'NeedHttp',
+    plan: {method: 'GET', uri: '$_feed', headers, responseEncoding: 'base64'},
+    continuation: 'loaded'
+  }
+  const key = 'hex:000102030405060708090a0b0c0d0e0f'
+  const label = __aesDecrypt('nxDgch+WmnvokfE/6tkYMg==', key, key)
+  const node = __domSelectOne(__domParse(__inflateRaw(input.response.body)), 'h1')
+  if (state !== 'loaded' || __md5(label) !== '09353387931db36c8af0e1b3658ddffe' ||
+      Date.now() !== 1790000000000 || Math.random() !== 0.5) return {type: 'Fail', code: 'corrupt'}
+  return done({items: [{...book, title: __domInnerHtml(node)}], nextCursor: input.response.headers['x-page']})
+}
+defineMangaSource({
+  popular,
+  latest: () => done({items: [book]}),
+  search: input => input.query === '验证' ? {type: 'NeedInteraction', handle: 'check'} :
+    done({items: input.query === book.title && input.filters.status === 'open' ? [book] : []}),
+  filters: () => done([{id: 'status', type: 'select', options: ['open']}]),
+  details: () => done(book),
+  chapters: () => done([{key: 'c', title: '第一话', number: 1}]),
+  pages: input => input.chapterKey === 'bad' ?
+    done([{url: '$_image', descramble: {mode: 'grid', rows: 1, cols: 2, order: [1, 1]}}]) :
+    done([{uri: '$_image', headers, descramble: {mode: 'grid', rows: 2, cols: 2, order: [1, 2, 0, 3]}}]),
+  resolveImage: input => done({uri: input.uri, headers: {Accept: 'image/png'}})
+})
+''';
+
+Future<Directory> _sample(Directory parent, {String version = '1.0.0'}) async {
+  final dir = await parent.createTemp('source-');
+  final manifest = {
+    'id': 'example.catalog', 'name': '合成书目', 'version': version, 'license': 'MIT', 'apiVersion': 1,
+    'network': [
+      {'origin': 'https://catalog.example.com', 'pathPrefix': '/feed', 'methods': ['GET'], 'purpose': 'metadata'},
+      {
+        'origin': 'https://cdn.example.com', 'pathPrefix': '/images', 'includeSubdomains': true,
+        'methods': ['GET'], 'purpose': 'image',
+      },
+    ],
+    'sources': [
+      {
+        'stableId': 'main', 'name': '合成图源', 'language': 'zh', 'rating': 'everyone',
+        'capabilities': ['popular', 'latest', 'search', 'filters', 'details', 'chapters', 'pages', 'resolveImage'],
+        'filters': [
+          {'id': 'status', 'type': 'select', 'label': '状态', 'options': ['open']},
+        ],
+      },
+    ],
+  };
+  await File('${dir.path}/manifest.json').writeAsString(jsonEncode(manifest));
+  await File('${dir.path}/index.js').writeAsString(_script);
+  await File('${dir.path}/LICENSE').writeAsString('MIT');
+  final samples = await Directory('${dir.path}/samples').create();
+  final image = await File('test/fixtures/manga_native/page.png').readAsBytes();
+  final payload = ZLibEncoder(raw: true).convert(utf8.encode('<h1>星空</h1>'));
+  final listing = {'items': [_item]};
+  final scenario = {
+    'source': 'main',
+    'requests': [
+      {
+        'method': 'GET', 'url': _feed, 'headers': _headers,
+        'response': {'status': 302, 'headers': {'Location': '/feed/data'}},
+      },
+      {
+        'method': 'GET', 'url': '$_feed/data', 'headers': _headers,
+        'response': {'status': 200, 'headers': {'X-Page': 'p2'}, 'bodyBase64': base64Encode(payload)},
+      },
+      {
+        'method': 'GET', 'url': _image, 'headers': {..._headers, 'accept': 'image/png'},
+        'response': {'status': 200, 'bodyBase64': base64Encode(image)},
+      },
+    ],
+    'calls': [
+      {'method': 'popular', 'expect': {...listing, 'nextCursor': 'p2'}},
+      {'method': 'popular', 'input': {'cursor': 'p2'}, 'expect': {'items': <Object?>[]}},
+      {'method': 'latest', 'expect': listing},
+      {
+        'method': 'search', 'input': {'query': '星空', 'filters': {'status': 'open'}}, 'expect': listing,
+      },
+      {'method': 'search', 'input': {'query': '验证'}, 'failure': 'NeedInteraction'},
+      {
+        'method': 'filters',
+        'expect': [
+          {'id': 'status', 'type': 'select', 'options': ['open']},
+        ],
+      },
+      {'method': 'details', 'input': {'mangaKey': 'book'}, 'expect': _item},
+      {
+        'method': 'chapters', 'input': {'mangaKey': 'book'},
+        'expect': [{'key': 'c', 'title': '第一话', 'number': 1}],
+      },
+      {'method': 'pages', 'input': {'mangaKey': 'book', 'chapterKey': 'c'}, 'expect': [_page]},
+      {'method': 'pages', 'input': {'mangaKey': 'book', 'chapterKey': 'bad'}, 'failure': 'corrupt'},
+      {'method': 'image', 'input': _page, 'expect': {'bytes': image.length, 'sha256': sha256.convert(image).toString()}},
+      {'method': 'image', 'input': {'uri': 'https://cdn.example.com/other'}, 'failure': 'restricted'},
+    ],
+  };
+  await File('${samples.path}/suite.json').writeAsString(jsonEncode({'format': 1, 'scenarios': [scenario]}));
+  return dir;
+}
+
+void _sampleTests() {
+  test('真实脚本逐步回放和校验页面，重复打包结果相同，样本不进包', () async {
+    final root = await Directory.systemTemp.createTemp('manga-source-');
+    addTearDown(() => root.delete(recursive: true));
+    final dir = await _sample(root);
+    await runMangaSamples(dir);
+    final first = File('${root.path}/first.sxdmanga');
+    final second = File('${root.path}/second.sxdmanga');
+    final package = await packMangaPlugin(dir, first);
+    await File('${dir.path}/samples/new.json').writeAsString('{}');
+    await packMangaPlugin(dir, second);
+    expect(await second.readAsBytes(), await first.readAsBytes());
+    expect(parseMangaPluginPackage(await second.readAsBytes()).sha256, package.sha256);
+    expect(package.script, _script);
+    await File('${dir.path}/extra').writeAsString('unexpected');
+    await expectLater(packMangaPlugin(dir, second), throwsFormatException);
+  });
+
+  test('打包拒绝覆盖源码或跟随输出链接，替换已有包后只保留完整文件', () async {
+    final root = await Directory.systemTemp.createTemp('manga-pack-');
+    addTearDown(() => root.delete(recursive: true));
+    final dir = await _sample(root);
+    final source = File('${dir.path}/index.js');
+    final output = await Directory('${root.path}/out').create();
+    final alias = await Link('${root.path}/alias').create(dir.path);
+    final link = await Link('${root.path}/link.sxdmanga').create(source.path);
+    final missing = await Link('${root.path}/missing.sxdmanga').create('${root.path}/missing');
+    for (final target in [
+      source, File(link.path), File(missing.path), File('${dir.path}/build.sxdmanga'),
+      File('${alias.path}/samples/build.sxdmanga'), File('${output.path}/bundle.zip'),
+    ]) {
+      await expectLater(packMangaPlugin(dir, target), throwsFormatException);
+    }
+    expect(await source.readAsString(), _script);
+    expect(await link.target(), source.path);
+    expect(await File('${root.path}/missing').exists(), isFalse);
+    final bundle = await File('${output.path}/demo.sxdmanga').writeAsString('old');
+    final package = await packMangaPlugin(dir, bundle);
+    expect((await output.list().toList()).single.path, bundle.path);
+    expect(await bundle.readAsBytes(), package.bytes);
+  });
+
+  test('回放请求不匹配时保留错误位置，禁止将错误当预期请求失败', () async {
+    final root = await Directory.systemTemp.createTemp('manga-mismatch-');
+    addTearDown(() => root.delete(recursive: true));
+    final dir = await _sample(root);
+    await File('${dir.path}/samples/suite.json').writeAsString(jsonEncode({
+      'format': 1,
+      'scenarios': [
+        {
+          'requests': [{'method': 'POST', 'url': _feed}],
+          'calls': [{'method': 'popular', 'failure': 'restricted'}],
+        },
+      ],
+    }));
+    await expectLater(runMangaSamples(dir), throwsA(isA<FormatException>().having(
+      (error) => error.message, 'message', contains('requests[0].method'),
+    )));
+    await Link('${dir.path}/broken').create('${dir.path}/missing');
+    await expectLater(loadMangaPlugin(dir), throwsFormatException);
+  });
+
+  test('单步命令支持包、源码、筛选和页诊断，默认禁止联网', () async {
+    final root = await Directory.systemTemp.createTemp('manga-command-');
+    addTearDown(() => root.delete(recursive: true));
+    final dir = await _sample(root);
+    final file = File('${root.path}/demo.sxdmanga');
+    await packMangaPlugin(dir, file);
+    final suite = File('${dir.path}/samples/suite.json');
+    expect((await runMangaCommand(['--suite', suite.path]))['result'], 'ok');
+    final pages = await runMangaCommand([
+      '--pkg', file.path, '--source', 'main', '--op', 'pages', '--manga-key', 'book', '--chapter-key', 'c',
+    ]);
+    expect(pages['result'], [_page]);
+    expect(pages['pages'], 1);
+    expect(pages['descramble'], 1);
+    expect(pages['elapsedMs'], greaterThanOrEqualTo(0));
+    final command = ['--dir', dir.path, '--op'];
+    final search = await runMangaCommand([...command, 'search', '--filter', 'status=open', '--query', '星空']);
+    expect(search['result'], {'items': [_item]});
+    final png = await File('test/fixtures/manga_native/page.png').readAsBytes();
+    final fixture = await File('${root.path}/fixture.json').writeAsString(jsonEncode({
+      'requests': [
+        {
+          'method': 'GET', 'url': _image, 'headers': {'accept': 'image/png'},
+          'response': {'status': 200, 'bodyBase64': base64Encode(png)},
+        },
+      ],
+    }));
+    final image = [...command, 'image', '--image-url', _image, '--fixture', fixture.path];
+    expect((await runMangaCommand(image))['result'], {
+      'bytes': png.length, 'sha256': sha256.convert(png).toString(),
+    });
+    await expectLater(runMangaCommand([...command, 'popular']), throwsFormatException);
+    await expectLater(runMangaCommand([...image, '--live']), throwsFormatException);
+    await expectLater(runMangaCommand([...command, 'popular', '--pref', 'unknown=value']), throwsFormatException);
+  });
+}
+
+// 目录签名
+void _catalogTests() {
+  test('漫画目录复核 Ed25519 签名，拒绝篡改、同版换包和回退，保留已下架版本', () async {
+    final root = await Directory.systemTemp.createTemp('manga-catalog-');
+    addTearDown(() => root.delete(recursive: true));
+    final packages = await Directory('${root.path}/packages').create();
+    final output = Directory('${root.path}/output');
+    final file = File('${output.path}/catalog.json');
+    final random = Random.secure();
+    final seed = List.generate(32, (_) => random.nextInt(256));
+    const content = SignedContent.mangaPlugin;
+    final keys = [TrustedSigningKey('test-manga', await publicKeyOfSeed(seed), {content})];
+    final signer = await SigningKey.fromSeed(seed, content, keys: keys);
+    const config = {
+      'publishedAt': '2026-12-20T00:00:00Z',
+      'expiresAt': '2027-01-01T00:00:00Z',
+      'baseUrl': 'https://catalog.example.com/manga/',
+    };
+    Future<MangaExtensionCatalog> build(int version, {Uint8List? previous, bool withdraw = false, String? baseUrl}) =>
+        buildMangaCatalog(
+          config: {
+            ...config, 'version': version,
+            if (withdraw) 'withdrawn': [{'id': 'example.catalog', 'version': '1.0.0'}],
+          },
+          packages: packages,
+          output: output,
+          signers: [signer],
+          keys: keys,
+          previous: previous,
+          baseUrl: baseUrl,
+        );
+
+    final dir = await _sample(root);
+    final first = File('${packages.path}/one.sxdmanga');
+    await first.writeAsBytes(Uint8List(mangaPluginByteLimit + 1));
+    await expectLater(build(1), throwsFormatException);
+    final plugin = await packMangaPlugin(dir, first);
+    await expectLater(build(1, withdraw: true), throwsFormatException);
+    await expectLater(build(1, baseUrl: 'http://example.com'), throwsFormatException);
+    await build(1);
+    final v1 = await file.readAsBytes();
+    final catalog = await checkMangaCatalog(v1, keys: keys);
+    expect(catalog.version, 1);
+    expect(catalog.expiresAt, DateTime.utc(2027));
+    final entry = catalog.current['example.catalog']!;
+    expect(entry.name, '合成书目');
+    expect(entry.url.toString(), 'https://catalog.example.com/manga/plugins/${plugin.sha256}.sxdmanga');
+    expect(entry.size, plugin.bytes.length);
+    expect(entry.sha256, plugin.sha256);
+    final copy = File('${output.path}/plugins/${plugin.sha256}.sxdmanga');
+    expect(await copy.readAsBytes(), plugin.bytes);
+    await expectLater(build(1, previous: v1), throwsFormatException);
+
+    final envelope = jsonDecode(utf8.decode(v1)) as Map<String, Object?>;
+    final signed = envelope['signed'] as String;
+    envelope['signed'] = '${signed.startsWith('A') ? 'B' : 'A'}${signed.substring(1)}';
+    final tampered = utf8.encode(jsonEncode(envelope));
+    final unverified = throwsA(isA<SignedEnvelopeException>());
+    await expectLater(checkMangaCatalog(tampered, keys: keys), unverified);
+    await expectLater(build(2, previous: tampered), unverified);
+    await expectLater(checkMangaCatalog(v1), unverified);
+
+    await File('${dir.path}/index.js').writeAsString('\n', mode: FileMode.append);
+    await packMangaPlugin(dir, first);
+    await expectLater(build(2, previous: v1), throwsFormatException);
+    expect(await file.readAsBytes(), v1);
+    final upgraded = await _sample(root, version: '2.0.0');
+    await packMangaPlugin(upgraded, first);
+    final ordinary = await build(2, previous: v1);
+    expect(ordinary.plugins.single.version.toString(), '2.0.0');
+    expect(ordinary.withdrawn(entry.id, entry.version), isFalse);
+    final ordinaryV2 = await file.readAsBytes();
+    await packMangaPlugin(dir, first);
+    await expectLater(build(3, previous: ordinaryV2), throwsFormatException);
+    await packMangaPlugin(await _sample(root, version: '2.0.0+patched'), first);
+    await expectLater(build(3, previous: ordinaryV2), throwsFormatException);
+    expect(await file.readAsBytes(), ordinaryV2);
+
+    await first.writeAsBytes(plugin.bytes);
+    await packMangaPlugin(upgraded, File('${packages.path}/two.sxdmanga'));
+    await build(2, previous: v1, withdraw: true);
+    final v2 = await file.readAsBytes();
+    final next = await checkMangaCatalog(v2, keys: keys);
+    expect(next.version, 2);
+    expect(next.current[entry.id]!.version.toString(), '2.0.0');
+    expect(next.withdrawn(entry.id, entry.version), isTrue);
+    final third = await build(3, previous: v2, baseUrl: 'https://cdn.example.com');
+    expect(third.plugins, hasLength(2));
+    expect(third.withdrawn(entry.id, entry.version), isTrue);
+    expect(third.plugins.singleWhere((p) => p.withdrawn).sha256, plugin.sha256);
+    expect(third.current[entry.id]!.url.host, 'cdn.example.com');
+  });
+}

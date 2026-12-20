@@ -1,0 +1,160 @@
+// dart run tool/manga_catalog.dart --input 配置.json --packages 包目录 --output 暂存目录
+//   --signing-key 仓库外私钥.pem (--previous 上次签名目录.json | --first) [--base-url 发布目录地址]
+// 配置含 version、publishedAt、baseUrl（命令行可覆盖），可选 expiresAt 和 withdrawn（{id,version} 列表）。
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+import 'package:superxd/device/signed_content.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/local/manga_plugin_package.dart';
+
+import 'content_signing.dart';
+
+Future<Uint8List> _packageBytes(File file) async {
+  if (await file.length() > mangaPluginByteLimit) throw const FormatException('漫画扩展包过大');
+  return file.readAsBytes();
+}
+
+Future<MangaExtensionCatalog> buildMangaCatalog({
+  required Map<String, Object?> config,
+  required Directory packages,
+  required Directory output,
+  required List<SigningKey> signers,
+  List<TrustedSigningKey> keys = trustedSigningKeys,
+  Uint8List? previous,
+  String? baseUrl,
+}) async {
+  final old = previous == null ? null : await checkMangaCatalog(previous, keys: keys);
+  final version = config['version'];
+  if (version is! int || version <= (old?.version ?? 0)) throw const FormatException('目录版本必须增加');
+  final base = baseUrl ?? config['baseUrl'];
+  if (base is! String) throw const FormatException('请指定 baseUrl 或 --base-url');
+  final Uri origin;
+  try {
+    origin = mangaHttpsOrigin(base);
+  } on MangaRemoteException {
+    throw const FormatException('漫画目录需要公网 HTTPS 地址');
+  }
+  final past = {for (final p in old?.plugins ?? const <MangaCatalogPlugin>[]) (p.id, p.version): p};
+  final withdrawn = {for (final e in past.entries) if (e.value.withdrawn) e.key};
+  final requested = config['withdrawn'] ?? const [];
+  if (requested is! List<Object?>) throw const FormatException('下架列表无效');
+  for (final item in requested) {
+    if (item case {'id': final String id, 'version': final String version}) {
+      final key = (id, MangaPluginVersion.parse(version));
+      if (!past.containsKey(key)) throw const FormatException('下架目标不在上一版目录中');
+      withdrawn.add(key);
+    } else {
+      throw const FormatException('下架条目需要 id 和 version');
+    }
+  }
+
+  final entries = <Map<String, Object?>>[];
+  for (final key in withdrawn) {
+    final item = past[key]!;
+    entries.add({
+      'id': item.id, 'name': item.name, 'version': item.version.toString(),
+      'url': item.url.toString(), 'sha256': item.sha256, 'size': item.size,
+      'minAppBuild': item.minAppBuild, 'apiVersion': item.apiVersion, 'withdrawn': true,
+    });
+  }
+  final files = <String, File>{};
+  await for (final file in packages.list(followLinks: false)) {
+    if (!file.path.endsWith('.sxdmanga')) continue;
+    if (file is! File) throw const FormatException('漫画扩展包必须是普通文件');
+    final package = parseMangaPluginPackage(await _packageBytes(file));
+    final manifest = package.manifest;
+    final key = (manifest.id, manifest.version);
+    final prior = past[key];
+    if (prior != null && prior.sha256 != package.sha256) {
+      throw const FormatException('同一扩展版本不能更改哈希');
+    }
+    if (withdrawn.contains(key)) continue;
+    // 普通升级不保留历史包。沿用客户端的 SemVer 优先级，单改构建标签也不能替换在架版本。
+    final active = old?.current[manifest.id];
+    if (active != null && manifest.version != active.version && manifest.version.compareTo(active.version) <= 0) {
+      throw const FormatException('在架扩展只能保留原包或提升语义版本');
+    }
+    if (entries.length >= 200) throw const FormatException('漫画扩展目录条目过多');
+    files[package.sha256] = file;
+    entries.add({
+      'id': manifest.id, 'name': manifest.name, 'version': manifest.version.toString(),
+      'url': '$origin/plugins/${package.sha256}.sxdmanga', 'sha256': package.sha256, 'size': package.bytes.length,
+      'minAppBuild': manifest.minAppBuild, 'apiVersion': manifest.apiVersion,
+    });
+  }
+  entries.sort((a, b) {
+    final id = (a['id'] as String).compareTo(b['id'] as String);
+    return id != 0 ? id : (a['version'] as String).compareTo(b['version'] as String);
+  });
+  final payload = utf8.encode(jsonEncode({
+    'format': 1,
+    'version': version,
+    'publishedAt': config['publishedAt'],
+    if (config['expiresAt'] != null) 'expiresAt': config['expiresAt'],
+    'plugins': entries,
+  }));
+  MangaExtensionCatalog.decode(payload);
+  final bytes = utf8.encode(jsonEncode(await sealSignedEnvelope(payload, SignedContent.mangaPlugin, signers)));
+  final catalog = await checkMangaCatalog(bytes, keys: keys);
+
+  // 包逐个复核，最后再替换目录。构建中断时，上一次签名目录仍指向原来的内容寻址文件。
+  final plugins = await Directory('${output.path}/plugins').create(recursive: true);
+  final stage = await output.createTemp('.manga-');
+  try {
+    for (final entry in files.entries) {
+      final copy = await _packageBytes(entry.value);
+      if (sha256.convert(copy).toString() != entry.key) throw const FormatException('构建期间扩展包已变化');
+      final name = '${entry.key}.sxdmanga';
+      final file = await File('${stage.path}/$name').writeAsBytes(copy, flush: true);
+      await file.rename('${plugins.path}/$name');
+    }
+    final file = await File('${stage.path}/catalog.json').writeAsBytes(bytes, flush: true);
+    await file.rename('${output.path}/catalog.json');
+  } finally {
+    await stage.delete(recursive: true);
+  }
+  return catalog;
+}
+
+Future<void> main(List<String> args) async {
+  const requiredOptions = {'--input', '--packages', '--output', '--signing-key'};
+  const usage = FormatException('需要 --input、--packages、--output、--signing-key，以及 --previous 或 --first，可选 --base-url');
+  try {
+    final options = <String, String>{};
+    for (var i = 0; i < args.length; i++) {
+      final key = args[i];
+      if (options.containsKey(key)) throw usage;
+      if (key == '--first') {
+        options[key] = '';
+      } else {
+        if (!const {...requiredOptions, '--previous', '--base-url'}.contains(key) ||
+            ++i >= args.length || args[i].startsWith('--')) {
+          throw usage;
+        }
+        options[key] = args[i];
+      }
+    }
+    final previous = options['--previous'];
+    if (!options.keys.toSet().containsAll(requiredOptions) || (previous == null) != options.containsKey('--first')) {
+      throw usage;
+    }
+    final config = jsonDecode(await File(options['--input']!).readAsString());
+    if (config is! Map<String, Object?>) throw const FormatException('配置必须是 JSON 对象');
+    final catalog = await buildMangaCatalog(
+      config: config,
+      packages: Directory(options['--packages']!),
+      output: Directory(options['--output']!),
+      signers: [await SigningKey.fromPemFile(options['--signing-key']!, SignedContent.mangaPlugin)],
+      previous: previous == null ? null : await readMangaEnvelope(File(previous)),
+      baseUrl: options['--base-url'],
+    );
+    stdout.writeln('[MangaCatalog] result=ok version=${catalog.version} plugins=${catalog.plugins.length}');
+  } catch (error) {
+    stderr.writeln('[MangaCatalog] failed reason=${error is FormatException ? error.message : error.runtimeType}');
+    exitCode = 1;
+  }
+}

@@ -233,16 +233,25 @@ abstract interface class MangaArchivePort {
 
 // 请求计划是脚本建议。宿主按清单与授权复核方法、路径、请求头和限额，脚本不持有凭据。
 final class MangaHttpPlan {
-  MangaHttpPlan({required this.method, required this.uri, Map<String, String> headers = const {}, this.body})
-    : headers = Map.unmodifiable(headers) {
+  MangaHttpPlan({
+    required this.method,
+    required this.uri,
+    Map<String, String> headers = const {},
+    this.body,
+    this.responseEncoding = 'utf-8',
+  }) : headers = Map.unmodifiable(headers) {
     if (!uri.isScheme('https') || uri.host.isEmpty || uri.userInfo.isNotEmpty || uri.hasFragment) {
       throw const FormatException('漫画脚本请求地址无效');
+    }
+    if (!const {'utf-8', 'utf-8-lossy', 'latin1', 'base64'}.contains(responseEncoding)) {
+      throw const FormatException('漫画脚本响应编码无效');
     }
   }
   final String method;
   final Uri uri;
   final Map<String, String> headers;
   final String? body;
+  final String responseEncoding;
 }
 
 sealed class MangaScriptStepResult {

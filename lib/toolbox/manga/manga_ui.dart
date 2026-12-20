@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
@@ -24,6 +26,7 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/manga/manga_service.dart';
 
 /// 阅读器切换系统栏时保留下层页面的安全区，窗口变化后重新采样。
 class MangaStableInsets extends StatefulWidget {
@@ -239,6 +242,94 @@ class MangaSheet extends StatelessWidget {
       ],
     ),
   );
+}
+
+/// 目录和搜源只接受工作区核验后的缩略图。已有书库封面时不发起解析。
+class MangaRemoteCover extends StatefulWidget {
+  const MangaRemoteCover({
+    super.key,
+    required this.service,
+    this.localPath,
+    this.instanceId,
+    this.remote,
+    this.cacheScope,
+    this.paused = false,
+    this.builder,
+  });
+
+  final MangaService service;
+  final String? localPath;
+  final String? instanceId;
+  final MangaRemoteCoverRef? remote;
+  final State<StatefulWidget>? cacheScope;
+  final bool paused;
+  final Widget Function(String? path)? builder;
+
+  @override
+  State<MangaRemoteCover> createState() => _MangaRemoteCoverState();
+}
+
+class _MangaRemoteCoverState extends State<MangaRemoteCover> {
+  // 目录与搜源离页后释放路径，键为图源、地址和请求头的摘要。磁盘淘汰和清理由工作区核对。
+  static const _maxPaths = 256;
+  static final _paths = Expando<LinkedHashMap<String, String>>();
+  Completer<void>? _cancel;
+  String? _path;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(MangaRemoteCover oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.service.workspace != oldWidget.service.workspace || widget.cacheScope != oldWidget.cacheScope ||
+        widget.localPath != oldWidget.localPath || widget.instanceId != oldWidget.instanceId ||
+        widget.paused != oldWidget.paused || widget.remote?.uri != oldWidget.remote?.uri ||
+        !mapEquals(widget.remote?.headers, oldWidget.remote?.headers)) {
+      unawaited(_load());
+    }
+  }
+
+  Future<void> _load() async {
+    _cancel?.complete();
+    _cancel = null;
+    _path = widget.localPath;
+    final remote = widget.remote;
+    final instanceId = widget.instanceId;
+    if (_path != null || remote == null || instanceId == null) return;
+    final workspace = widget.service.workspace;
+    final paths = _paths[widget.cacheScope ?? workspace] ??= LinkedHashMap<String, String>();
+    final key = remote.cacheKey(instanceId);
+    if (paths.remove(key) case final cached?) _path = paths[key] = cached;
+    if (widget.paused) return;
+    final cancel = _cancel = Completer<void>();
+    String? path;
+    try {
+      path = await workspace.resolveRemoteCover(instanceId, remote, cancel: cancel.future);
+    } catch (error, stack) {
+      if (!cancel.isCompleted) campusLog('[Manga] action=resolveCover errorType=${error.runtimeType}\n$stack');
+    }
+    if (cancel.isCompleted || !mounted) return;
+    _cancel = null;
+    paths.remove(key);
+    if (path != null) {
+      paths[key] = path;
+      if (paths.length > _maxPaths) paths.remove(paths.keys.first);
+    }
+    if (_path != path) setState(() => _path = path);
+  }
+
+  @override
+  void dispose() {
+    _cancel?.complete();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder?.call(_path) ?? MangaCover(path: _path);
 }
 
 /// 只读工作区生成的本机封面。备份里的远端缩略图不会触发联网。

@@ -35,7 +35,7 @@ String _key(String text) => sha256.convert(utf8.encode(text)).toString();
 
 // 原始 URL（包括 OpenSearch 查询和签名参数）只留在内存或图源凭据库。
 // 只保存用户明确同步过的目录入口，重开后重读该目录，获取最新的下载地址。
-final class OpdsConnector implements MangaRemoteConnector {
+final class OpdsConnector extends MangaRemoteConnector {
   OpdsConnector(this._http, this._config, {Directory? cacheDirectory, MangaRemoteVaultPort? vault})
     : _cache = cacheDirectory,
       _links = vault is MangaRemoteLinkVaultPort ? vault as MangaRemoteLinkVaultPort : null;
@@ -53,6 +53,8 @@ final class OpdsConnector implements MangaRemoteConnector {
 
   @override
   bool canRepeatDownload({required bool image}) => true;
+
+  MangaRemoteCoverRef? recentCover(String key) => _recent?.books[key]?.cover;
 
   String _cursor(Uri uri, String kind) {
     final id = '$kind${_key(uri.toString())}';
@@ -118,6 +120,7 @@ final class OpdsConnector implements MangaRemoteConnector {
         MangaRemoteMangaItem(
           id: entry.key,
           title: title,
+          cover: entry.cover,
           navigationCursor: directory == null ? null : _cursor(directory, 'd'),
         ),
       );
@@ -361,13 +364,32 @@ final class _Entry {
   String id = '';
   late final String key;
   final images = <_Link>[];
+  MangaRemoteCoverRef? cover;
   _Link? stream;
   _Link? archive;
   _Link? directory;
   int? get count => stream?.count ?? (images.isEmpty ? null : images.length);
   Uri? get navigation => count == null && archive == null ? directory?.uri : null;
 
+  // Atom 的 image、OPDS 2 的 images 都是封面，不能混入阅读页序列。
+  void coverLink(_Link link, {bool thumbnail = false}) {
+    if (cover != null && !thumbnail || link.type.isNotEmpty && !link.type.startsWith('image/')) return;
+    try {
+      cover = MangaRemoteCoverRef(uri: link.uri);
+    } on MangaRemoteException {
+      // 坏封面不能使整本书从目录消失。
+    } on FormatException {
+      // Uri 可能到取 authority 时才解析端口。
+    }
+  }
+
   void link(_Link link, Iterable<String> relations, {bool ordered = false}) {
+    const image = 'http://opds-spec.org/image';
+    const secureImage = 'https://opds-spec.org/image';
+    final thumbnail = relations.contains('$image/thumbnail') || relations.contains('$secureImage/thumbnail');
+    if (thumbnail || relations.contains(image) || relations.contains(secureImage)) {
+      coverLink(link, thumbnail: thumbnail);
+    }
     if (relations.contains('http://vaemendis.net/opds-pse/stream')) {
       if ((link.count ?? 0) > 0 && link.href.contains('{pageNumber}')) stream ??= link;
     } else if (ordered || relations.any(_acquisitions.contains)) {
@@ -528,6 +550,15 @@ void _json(_Feed feed, _Json root) {
     final entry = _Entry()
       ..id = _string(metadata['identifier'])
       ..title = _title(metadata['title']);
+    // 可选封面的坏条目逐个跳过，阅读顺序和下载链接仍按原来的严格规则检查。
+    if (item['images'] case final List<Object?> images) {
+      for (final image in images.take(mangaLocalEntries).whereType<_Json>()) {
+        final href = _string(image['href']);
+        if (href.length > _maxUrl || href.trim().isEmpty) continue;
+        entry.coverLink(link(image));
+        if (entry.cover != null) break;
+      }
+    }
     for (final page in _items(item['readingOrder'])) {
       entry.link(link(page), const [], ordered: true);
     }

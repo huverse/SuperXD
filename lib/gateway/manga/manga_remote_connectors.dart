@@ -110,7 +110,7 @@ Future<List<MangaRemoteChapterItem>> _collectChapters(
   throw _tooMany;
 }
 
-abstract class _JsonConnector implements MangaRemoteConnector {
+abstract class _JsonConnector extends MangaRemoteConnector {
   _JsonConnector(this.http, this.config);
 
   final MangaRemoteHttp http;
@@ -208,9 +208,11 @@ final class _Komga extends _JsonConnector {
 
   MangaRemoteMangaItem _item(_Json book) {
     final metadata = _optionalObject(book['metadata']);
+    final id = _key(book['id']);
     return MangaRemoteMangaItem(
-      id: _key(book['id']),
+      id: id,
       title: label(metadata['title'] ?? book['name']),
+      cover: MangaRemoteCoverRef(uri: uri('api/v1/series/$id/thumbnail')),
       status: status(metadata['status']),
       tags: tags(metadata['tags']),
     );
@@ -295,11 +297,31 @@ final class _Suwayomi extends _JsonConnector {
 
   bool _more(_Json result) => _optionalObject(result['pageInfo'])['hasNextPage'] == true;
 
+  static final _unsafeThumbnail = RegExp(r'[\s\\\x00-\x1f\x7f]|%(?![\da-fA-F]{2})');
+
+  MangaRemoteCoverRef? _thumbnail(Object? value) {
+    if (value is! String || value.isEmpty || value.length > 8192 || _unsafeThumbnail.hasMatch(value)) return null;
+    try {
+      final url = _pageUri(value);
+      if (url.scheme != base.scheme || url.host != base.host || url.port != base.port ||
+          url.authority.contains('@') || url.hasFragment) {
+        return null;
+      }
+      return MangaRemoteCoverRef(uri: url);
+    } on MangaRemoteException {
+      return null;
+    } on FormatException {
+      // 非法端口等损坏的缩略图地址不影响目录其余内容。
+      return null;
+    }
+  }
+
   MangaRemoteMangaItem _item(_Json book) => MangaRemoteMangaItem(
     id: _integer(book['id']).toString(),
     title: label(book['title']),
     status: status(book['status']),
     author: book['author'] == null ? null : label(book['author']),
+    cover: _thumbnail(book['thumbnailUrl']),
     tags: tags(book['genre']),
   );
 
@@ -336,7 +358,7 @@ final class _Suwayomi extends _JsonConnector {
     final data = await _graphql(
       r'''query Library($offset: Int!, $query: String!) {
         mangas(first: 50, offset: $offset, condition: {inLibrary: true}, filter: {title: {includesInsensitive: $query}}, order: [{by: ID}]) {
-          nodes { id title status genre } pageInfo { hasNextPage }
+          nodes { id title status genre thumbnailUrl } pageInfo { hasNextPage }
         }
       }''',
       {'offset': offset, 'query': query},
@@ -531,6 +553,15 @@ final class _Kavita extends _JsonConnector {
     }
   }
 
+  MangaRemoteMangaItem _item(_Json book) {
+    final id = _integer(book['seriesId'] ?? book['id']).toString();
+    return MangaRemoteMangaItem(
+      id: id,
+      title: label(book['name'] ?? book['originalName']),
+      cover: MangaRemoteCoverRef(uri: uri('api/image/series-cover', {'seriesId': id})),
+    );
+  }
+
   @override
   Future<MangaRemoteCatalogPage> browse({
     String query = '',
@@ -560,13 +591,7 @@ final class _Kavita extends _JsonConnector {
       );
     }
     return MangaRemoteCatalogPage(
-      items: [
-        for (final entry in rows.map(_object))
-          MangaRemoteMangaItem(
-            id: _integer(entry['seriesId'] ?? entry['id']).toString(),
-            title: label(entry['name'] ?? entry['originalName']),
-          ),
-      ],
+      items: rows.map(_object).map(_item).toList(),
       nextCursor: query.isEmpty && rows.length == _pageSize ? '${index + 1}' : null,
     );
   }
@@ -627,17 +652,13 @@ extension MangaRemoteMetadata on MangaRemoteConnector {
     final connector = this;
     switch (connector) {
       case OpdsConnector():
-        return MangaRemoteMangaItem(id: key, title: chapters.single.name);
+        return MangaRemoteMangaItem(id: key, title: chapters.single.name, cover: connector.recentCover(key));
       case _Komga():
         final url = connector.uri('api/v1/series/${connector._key(key)}');
         return connector._item(_object(await connector.loadJson(url, purpose, cancel)));
       case _Kavita():
         final url = connector.uri('api/Series/${_integer(key)}');
-        final book = _object(await connector.loadJson(url, purpose, cancel));
-        return MangaRemoteMangaItem(
-          id: _integer(book['id']).toString(),
-          title: connector.label(book['name'] ?? book['originalName']),
-        );
+        return connector._item(_object(await connector.loadJson(url, purpose, cancel)));
       case _Suwayomi():
         final id = _integer(key);
         if (connector.config.useRest) {
@@ -645,7 +666,7 @@ extension MangaRemoteMetadata on MangaRemoteConnector {
           return connector._item(_object(await connector.loadJson(url, purpose, cancel)));
         }
         final data = await connector._graphql(
-          r'query Metadata($id: Int!) { manga(id: $id) { id title author status genre } }',
+          r'query Metadata($id: Int!) { manga(id: $id) { id title author status genre thumbnailUrl } }',
           {'id': id},
           purpose,
           cancel,

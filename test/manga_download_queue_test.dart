@@ -827,6 +827,79 @@ void main() {
     expect(await _files(staging), isEmpty);
   });
 
+  for (final asCbz in [true, false]) {
+    test('动态重组声明随断点恢复，${asCbz ? 'CBZ' : '目录'}分开保存原图与脱敏布局', () async {
+      await base.create();
+      final store = MangaOfflineStore(base);
+      await store.initialize(keepStaging: {}, published: []);
+      const seed = 'sample-private-seed';
+      final layout = MangaImageDescrambleSpec.fromJson({
+        'mode': 'stripHorizontal',
+        'seedShuffle': {'algorithm': 'md5Strip', 'seed': seed, 'sliceCount': 3},
+      });
+      await store.resumePages(1, 'r1');
+      await store.stagePage(1, 0, _png, descramble: layout, persistLayout: true);
+      store.releaseStaging(1);
+      final staged = await (await _files(staging)).single.readAsBytes();
+      expect(staged.length, greaterThan(_png.length));
+      expect(latin1.decode(staged), isNot(contains(seed)));
+
+      final resumed = MangaOfflineStore(base);
+      await resumed.initialize(keepStaging: {1}, published: []);
+      expect(await resumed.resumePages(1, 'r1'), 1);
+      expect(resumed.stagingBytes, staged.length);
+      final restored = resumed.stagedLayout(1, 0);
+      expect(restored?.toJson(), layout.toJson(forStorage: true));
+      await resumed.stagePage(1, 1, _jpg, persistLayout: true);
+      final manifest = [
+        MangaRemotePageItem(uri: Uri.https('cdn.example.com', '/1'), descramble: restored),
+        MangaRemotePageItem(uri: Uri.https('cdn.example.com', '/2')),
+      ];
+      final layouts = MangaPageLayouts.fromPages(manifest)!;
+      final online = mangaRemoteRevision('sample', 'book', 'chapter', [
+        for (final page in manifest) MangaRemotePageItem(uri: page.uri),
+      ]);
+      final chapter = await resumed.publish(
+        chapterId: 1, mangaId: 1, pageCount: 2, asCbz: asCbz, layouts: layouts,
+        revision: online, resolvedLayouts: true,
+      );
+      expect(resumed.stagingBytes, 0);
+      expect(await resumed.hasPublished(chapter), isTrue);
+      final result = await resumed.readerPages(chapter);
+      expect(result.first.revision, online);
+      expect(chapter.revision, endsWith(':${layouts.digest}'));
+      expect(result.first.descramble?.toJson(), layout.toJson(forStorage: true));
+      expect(result.last.descramble, isNull);
+      final file = result.first.file;
+      final original = asCbz
+          ? _native.extractEntryToMemory(file.path, _native.listFile(file.path).first.index)
+          : await file.readAsBytes();
+      expect(original, _png);
+    });
+  }
+
+  test('暂存布局损坏时只复用之前连续核验通过的原图', () async {
+    await base.create();
+    final store = MangaOfflineStore(base);
+    await store.initialize(keepStaging: {}, published: []);
+    final layout = MangaImageDescrambleSpec.fromJson({
+      'mode': 'grid', 'rows': 1, 'cols': 2, 'order': [1, 0],
+    });
+    await store.resumePages(1, 'r1');
+    await store.stagePage(1, 0, _png);
+    await store.stagePage(1, 1, _jpg, descramble: layout, persistLayout: true);
+    await store.stagePage(1, 2, _png);
+    store.releaseStaging(1);
+    final second = (await _files(staging)).singleWhere((f) => p.basename(f.path).startsWith('0002.'));
+    final bytes = await second.readAsBytes();
+    expect(bytes.length, greaterThan(_jpg.length));
+    bytes.last ^= 1;
+    await second.writeAsBytes(bytes);
+    expect(await store.resumePages(1, 'r1'), 1);
+    expect(store.stagingBytes, _png.length);
+    expect(await _files(staging), hasLength(1));
+  });
+
   test('超过原生打包内存阈值时流式写入的 CBZ 也能按原序解包，页面哈希不符拒绝发布', () async {
     await base.create();
     final store = MangaOfflineStore(base, nativeCbzBytes: 0);

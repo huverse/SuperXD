@@ -24,6 +24,7 @@ import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/manga_upcoming_page.dart';
 import 'package:superxd/toolbox/manga/manga_updates_page.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
@@ -319,6 +320,20 @@ class _Workspace extends Fake with MangaBatchWrites {
   bool favorite = false;
   final scopes = <Set<String>?>[];
   late final search = Completer<void>();
+  MangaRemoteCoverRef? cover;
+  final cursors = <String?>[];
+  final covers = <({String id, MangaRemoteCoverRef ref, Completer<String?> result})>[];
+  final cancelledCovers = <int>[];
+
+  @override
+  Future<String?> resolveRemoteCover(String instanceId, MangaRemoteCoverRef cover, {Future<void>? cancel}) {
+    final request = covers.length;
+    final result = Completer<String?>();
+    covers.add((id: instanceId, ref: cover, result: result));
+    unawaited(cancel!.then((_) => cancelledCovers.add(request)));
+    return result.future;
+  }
+
   bool searchCancelled = false;
   bool updateCancelled = false;
   Map<String, String> filters = {};
@@ -340,6 +355,13 @@ class _Workspace extends Fake with MangaBatchWrites {
           items: [MangaRemoteMangaItem(id: '7', title: '本机星图')],
         ),
       );
+    }
+    if (cover != null && instanceIds.contains('js_99')) {
+      onResult!(MangaAggregateSearchHit(source: _source, items: [
+        MangaRemoteMangaItem(id: '7', title: '远端星图', cover: cover),
+      ]));
+      await search.future;
+      return const [];
     }
     await search.future;
     return [
@@ -380,6 +402,13 @@ class _Workspace extends Fake with MangaBatchWrites {
       }
     }
     this.filters = filters;
+    if (cover != null) {
+      cursors.add(cursor);
+      return MangaRemoteCatalogPage(
+        items: [MangaRemoteMangaItem(id: cursor ?? '1', title: cursor == null ? '上册' : '下册', cover: cover)],
+        nextCursor: cursor == null ? 'opaque-2' : null,
+      );
+    }
     return const MangaRemoteCatalogPage(items: []);
   }
 
@@ -677,6 +706,87 @@ void main() {
     await tap(tester, '连载');
     await tap(tester, '应用筛选');
     expect(workspace.filters, {'state': '连载'});
+  });
+
+  final remote = MangaRemoteCoverRef(
+    uri: Uri.parse('https://cdn.example.com/book.png'),
+    headers: const {'Referer': 'https://example.com/books'},
+  );
+  const path = 'test/fixtures/manga_native/page.png';
+
+  testWidgets('扩展目录透传翻页游标，切页和离页撤销封面，忽略迟到结果', (tester) async {
+    workspace.enabled = true;
+    workspace.cover = remote;
+    await open(tester);
+    await tap(tester, '浏览');
+    await tap(tester, '合成书库');
+    expect(find.text('上册'), findsOneWidget);
+    expect(workspace.covers.single.ref, same(remote));
+    expect(workspace.covers.single.id, _manifest(1).sources.single.instanceId);
+    await tap(tester, '下一页');
+    expect(find.text('下册'), findsOneWidget);
+    expect(find.text('下一页'), findsNothing);
+    expect(workspace.cancelledCovers, [0]);
+    await tap(tester, '上一页');
+    expect(workspace.cursors, [null, 'opaque-2', null]);
+    await tap(tester, '返回', tooltip: true);
+    expect(workspace.cancelledCovers, [0, 1, 2]);
+    for (final request in workspace.covers) {
+      request.result.complete(path);
+    }
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('已有书封跳过解析，替换图源时撤销旧请求，同源同请求头首帧复用路径', (tester) async {
+    Future<void> show(String id, {String? local, MangaRemoteCoverRef? ref}) => tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: MangaRemoteCover(service: runtime.manga, instanceId: id, remote: ref ?? remote, localPath: local),
+      ),
+    );
+    String? current() => tester.widget<MangaCover>(find.byType(MangaCover)).path;
+    await show('first', local: path);
+    expect(current(), path);
+    expect(workspace.covers, isEmpty);
+    await show('first');
+    expect(current(), isNull);
+    await show('second');
+    expect(workspace.cancelledCovers, [0]);
+    workspace.covers.first.result.complete(path);
+    await tester.pump();
+    expect(current(), isNull);
+    workspace.covers.last.result.complete(path);
+    await tester.pump();
+    expect(current(), path);
+    await show('second', ref: MangaRemoteCoverRef(uri: remote.uri));
+    expect(current(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await show('second', ref: MangaRemoteCoverRef(uri: remote.uri, headers: remote.headers));
+    expect(current(), path);
+    workspace.covers.last.result.complete(null);
+    await tester.pump();
+    expect(current(), isNull);
+    await show('first');
+    expect(current(), isNull);
+  });
+
+  testWidgets('取消全局搜源时保留已到达书名并停止该分组的封面请求', (tester) async {
+    workspace.cover = remote;
+    await open(tester);
+    await tap(tester, '浏览');
+    await tap(tester, '全局搜源', tooltip: true);
+    await tester.tap(find.byTooltip('搜索'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(workspace.covers.single.id, 'js_99');
+    await tap(tester, '取消搜索', tooltip: true);
+    expect(workspace.cancelledCovers, [0]);
+    workspace.search.complete();
+    workspace.covers.single.result.complete(path);
+    await tester.pumpAndSettle();
+    expect(find.text('远端星图'), findsOneWidget);
+    expect(tester.widgetList<MangaCover>(find.byType(MangaCover)).every((cover) => cover.path == null), isTrue);
   });
 
   testWidgets('取消搜索后保留已到达结果，迟到的图源失败不覆盖页面', (tester) async {

@@ -434,22 +434,30 @@ final class MangaPluginNetworkRule {
     required this.pathPrefix,
     required this.methods,
     required this.purpose,
+    this.includeSubdomains = false,
   });
   final Uri origin;
   final String pathPrefix;
   final Set<String> methods;
   final String purpose;
+  final bool includeSubdomains;
 
   bool _matches(String path) =>
       path == pathPrefix || path.startsWith(pathPrefix.endsWith('/') ? pathPrefix : '$pathPrefix/');
 
-  bool allows(Uri uri, String method, String purpose) =>
+  bool _allowsOrigin(Uri uri) =>
       uri.isScheme('https') &&
       uri.hasAuthority &&
       uri.host.isNotEmpty &&
       uri.userInfo.isEmpty &&
       !uri.hasFragment &&
-      uri.origin == origin.origin &&
+      (includeSubdomains
+          ? uri.port == origin.port && validMangaDnsHost(uri.host) &&
+              (uri.host == origin.host || uri.host.endsWith('.${origin.host}'))
+          : uri.origin == origin.origin);
+
+  bool allows(Uri uri, String method, String purpose) =>
+      _allowsOrigin(uri) &&
       methods.contains(method) &&
       purpose == this.purpose &&
       !_unsafePath.hasMatch(uri.path) &&
@@ -485,6 +493,35 @@ final class MangaPluginManifest {
   final List<MangaPluginSourceDef> sources;
   late final MangaPluginScope scope = MangaPluginScope._(this);
 
+  static const _headers = {'accept', 'accept-language', 'content-type', 'user-agent', 'x-requested-with'};
+  static final _headerName = RegExp(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$");
+  static final _unsafeRef = RegExp(r'[\s\\]');
+
+  /// 跳转和逐图请求共用。来源头只能指回清单中的 HTTPS 源，不向脚本开放凭据头。
+  Map<String, String> validateHeaders(Object? raw, {required bool allowReferer}) {
+    if (raw == null) return const {};
+    const invalid = MangaRemoteException('扩展请求头超出授权', code: MangaErrorCode.restricted);
+    if (raw is! Map<String, Object?> || raw.length > 8) throw invalid;
+    final result = <String, String>{};
+    for (final entry in raw.entries) {
+      final value = entry.value;
+      if (!_headerName.hasMatch(entry.key) || value is! String || value.length > 1024 || _unsafe.hasMatch(value)) {
+        throw invalid;
+      }
+      final key = entry.key.toLowerCase();
+      if (result.containsKey(key)) throw invalid;
+      if (key == 'referer' || key == 'origin') {
+        if (!allowReferer || !validMangaHttpAuthority(value) || _unsafeRef.hasMatch(value)) throw invalid;
+        final uri = Uri.tryParse(value);
+        if (uri == null || !network.any((rule) => rule._allowsOrigin(uri))) throw invalid;
+      } else if (!_headers.contains(key)) {
+        throw invalid;
+      }
+      result[key] = value;
+    }
+    return Map.unmodifiable(result);
+  }
+
   /// pages 兼容纯地址和逐页声明。脚本给出的原始地址与 resolveImage 结果都要通过同一权限检查。
   Uri imageUri(Object? value) {
     if (value is! String || value.length > 8192) {
@@ -497,13 +534,25 @@ final class MangaPluginManifest {
     return uri;
   }
 
+  MangaRemoteCoverRef? decodeCover(Object? value) {
+    if (value == null) return null;
+    if (value is String) return MangaRemoteCoverRef(uri: imageUri(value));
+    if (value is! Map<String, Object?> || value.containsKey('uri') == value.containsKey('url')) {
+      throw const MangaRemoteException('扩展返回的图片引用无效', code: MangaErrorCode.corrupt);
+    }
+    return MangaRemoteCoverRef(
+      uri: imageUri(value['url'] ?? value['uri']),
+      headers: validateHeaders(value['headers'], allowReferer: true),
+    );
+  }
+
   MangaRemotePageItem decodePage(Object? value) {
-    if (value is String) return MangaRemotePageItem(uri: imageUri(value));
     try {
-      final page = _object(value);
-      if (page.containsKey('uri') == page.containsKey('url')) _invalid();
-      final layout = page.containsKey('descramble') ? MangaImageDescrambleSpec.fromJson(page['descramble']) : null;
-      return MangaRemotePageItem(uri: imageUri(page['url'] ?? page['uri']), descramble: layout);
+      final ref = decodeCover(value) ?? _invalid();
+      final layout = value is Map<String, Object?> && value.containsKey('descramble')
+          ? MangaImageDescrambleSpec.fromJson(value['descramble'])
+          : null;
+      return MangaRemotePageItem(uri: ref.uri, headers: ref.headers, descramble: layout);
     } on FormatException {
       throw const MangaRemoteException('扩展返回的漫画页无效', code: MangaErrorCode.corrupt);
     }
@@ -549,6 +598,7 @@ final class MangaPluginScope {
             approved.network.any(
               (old) =>
                   old.origin.origin == rule.origin.origin &&
+                  (old.includeSubdomains || !rule.includeSubdomains) &&
                   old.methods.contains(method) &&
                   old.purpose == rule.purpose &&
                   old._matches(rule.pathPrefix),
@@ -556,7 +606,8 @@ final class MangaPluginScope {
           continue;
         }
         final usage = rule.purpose == 'image' ? '图片' : '目录';
-        extra.add('$usage $method ${rule.origin.origin}${rule.pathPrefix}');
+        final origin = rule.includeSubdomains ? 'https://*.${rule.origin.authority}' : rule.origin.origin;
+        extra.add('$usage $method $origin${rule.pathPrefix}');
       }
     }
     final rate = _manifest.pacing;
@@ -762,9 +813,27 @@ Uri _publicUri(Object? value) {
   }
 }
 
+// 对这类公共或共享后缀，至少再限定租户与图源两层，不能直接向整个平台申请通配权限。
+const _sharedSuffixes = {
+  'co.uk', 'org.uk', 'ac.uk', 'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'com.hk',
+  'com.tw', 'org.tw', 'edu.tw', 'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'go.jp', 'co.kr', 'or.kr',
+  'com.au', 'com.br', 'com.sg', 'github.io', 'githubusercontent.com', 'pages.dev', 'workers.dev',
+  'vercel.app', 'netlify.app', 'herokuapp.com', 'appspot.com', 'cloudfront.net', 'amazonaws.com',
+  'azurewebsites.net', 'r2.dev', 's3.amazonaws.com',
+};
+
+bool _wildcardHost(String host) {
+  if (!validMangaDnsHost(host)) return false;
+  final dot = host.indexOf('.');
+  return dot != -1 && !_sharedSuffixes.contains(host) && !_sharedSuffixes.contains(host.substring(dot + 1));
+}
+
 MangaPluginNetworkRule _network(Object? raw) {
   final rule = _object(raw);
   final origin = _publicUri(rule['origin']);
+  final includeSubdomains = _flag(rule, 'includeSubdomains');
+  // parseMangaRemoteOrigin 会移除末尾的点。通配授权还要校验原始主机。
+  if (includeSubdomains && !_wildcardHost(Uri.parse(rule['origin'] as String).host)) _invalid();
   final path = _text(rule['pathPrefix'], 512);
   final purpose = _text(rule['purpose'], 8);
   final methods = {for (final m in _list(rule['methods'], 2, min: 1)) _text(m, 4)};
@@ -779,6 +848,7 @@ MangaPluginNetworkRule _network(Object? raw) {
   }
   return MangaPluginNetworkRule(
     origin: Uri.parse(origin.origin),
+    includeSubdomains: includeSubdomains,
     pathPrefix: path,
     methods: Set.unmodifiable(methods),
     purpose: purpose,

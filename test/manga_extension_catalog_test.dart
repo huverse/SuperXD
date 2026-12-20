@@ -12,10 +12,13 @@ import 'package:superxd/device/manga_signed_verifier.dart';
 import 'package:superxd/device/signed_content.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_plugin_package.dart';
 import 'package:superxd/local/manga_plugin_store.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
@@ -214,6 +217,7 @@ void main() {
     late Directory root;
     late _Policy policy;
     late List<Uri> calls;
+    http.Response Function(http.Request)? image;
     late Uint8List envelope;
     late Uint8List package;
     Future<void> publish(
@@ -224,8 +228,10 @@ void main() {
       SignedContent content = SignedContent.mangaPlugin,
       bool expired = false,
       Map<String, Object?>? overrides,
+      String? script,
     }) async {
-      package = _zip(version, expand: expand, overrides: overrides);
+      package = _zip(version, expand: expand, overrides: overrides,
+          code: script == null ? null : ArchiveFile.string('index.js', script));
       final published = DateTime.now().toUtc().subtract(const Duration(days: 2));
       final payload = {
         'format': 1,
@@ -257,6 +263,7 @@ void main() {
         envelopeVerifier: DeviceMangaSignedVerifier(keys: keys.keys),
         client: MockClient((request) async {
           calls.add(request.url);
+          if (request.url.host == 'a.cdn.example.com') return image!(request);
           return http.Response.bytes(request.url == _repo ? envelope : package, 200);
         }),
       );
@@ -272,6 +279,7 @@ void main() {
 
     setUp(() async {
       calls = [];
+      image = null;
       vault = MemoryMangaSourceVault();
       policy = _Policy();
       root = await Directory.systemTemp.createTemp('manga-catalog-');
@@ -304,6 +312,84 @@ void main() {
       await publish(2, '1.0.0');
       await expectLater(workspace.refreshExtensionRepo(id), throwsA(isA<MangaRemoteException>()));
       expect((await workspace.extensionRepos()).single.version, 3);
+    });
+
+    test('签名扩展从游标到入架保留简介和封面，读图使用解析后的请求头和分块', () async {
+      const origin = 'https://catalog.example.com';
+      const cdn = 'https://a.cdn.example.com';
+      const script = r'''
+const done = value => ({type:'Done', value})
+const book = {key:'k', title:'合成示例'}
+const headers = {Referer:'https://catalog.example.com/books'}
+defineMangaSource({
+  popular: input => done(input.cursor === 'next'
+    ? {items:[{...book, synopsis:'第一行\r\n第二行', cover:{url:'https://a.cdn.example.com/p/cover', headers}}]}
+    : {items:[], nextCursor:'next'}),
+  details: () => done(book),
+  chapters: () => done([{key:'c', title:'第一话'}]),
+  pages: () => done([{uri:'https://a.cdn.example.com/p/1', headers:{...headers, Accept:'image/jpeg'}}]),
+  resolveImage: () => done({url:'https://a.cdn.example.com/p/final', headers:{accept:'image/png'},
+    descramble:{mode:'grid', rows:1, cols:2, order:[1,0]}})
+})
+''';
+      await publish(2, '1.1.0', script: script, overrides: {
+        'pacing': {'requests': 30, 'windowMs': 10000},
+        'network': [
+          {'origin': origin, 'methods': ['GET'], 'purpose': 'metadata', 'pathPrefix': '/books'},
+          {'origin': 'https://cdn.example.com', 'includeSubdomains': true,
+            'methods': ['GET'], 'purpose': 'image', 'pathPrefix': '/p'},
+        ],
+        'sources': [
+          {'stableId': 'main', 'name': _name, 'language': 'zh', 'rating': 'teen',
+            'capabilities': ['popular', 'details', 'chapters', 'pages', 'resolveImage']},
+        ],
+      });
+      final png = await File('test/fixtures/manga_native/page.png').readAsBytes();
+      final images = <http.Request>[];
+      image = (request) {
+        images.add(request);
+        return http.Response.bytes(png, 200, headers: {'content-type': 'image/png'});
+      };
+      await workspace.installPlugin(await add(), _id);
+      await workspace.setPluginEnabled(_id, true);
+      final source = (await state()).manifest.sources.single.instanceId;
+      final first = await workspace.browseSource(source);
+      expect(first.nextCursor, 'next');
+      final item = (await workspace.browseSource(source, cursor: first.nextCursor)).items.single;
+      expect(item.description, '第一行\n第二行');
+      final cached = await workspace.resolveRemoteCover(source, item.cover!);
+      expect(cached, isNotNull);
+      final id = await workspace.syncSourceManga(source, item);
+      final record = (await workspace.manga(id))!;
+      expect(record.data.description, item.description);
+      expect(record.coverPath, isNot(cached));
+      await workspace.clearPageCache();
+      expect(await File(cached!).exists(), isFalse);
+      expect(await File(record.coverPath!).exists(), isTrue);
+      final chapter = (await workspace.chapters(id)).single.id;
+      Future<void> read() async {
+        final session = await workspace.openChapter(chapter);
+        final request = mangaLocalRequest(MangaPurpose.read);
+        final page = await workspace.openReaderPage(chapter, 0, request);
+        try {
+          const corner = MangaReaderTileSpec(source: (x: 0, y: 0, width: 1, height: 1));
+          // 原图右半的绿色应被换到左上角。
+          expect((await page.decodeTile(corner, request)).pixels, [10, 200, 80, 255]);
+        } finally {
+          await page.close();
+          await session.onClose!();
+        }
+      }
+      await read();
+      final published = workspace.watchDownloads().firstWhere(
+        (tasks) => tasks.any((task) => task.chapterId == chapter && !task.running),
+      );
+      await workspace.enqueueDownloads([chapter]);
+      expect((await published.timeout(const Duration(seconds: 10))).single.status, MangaDownloadStatus.published);
+      await read();
+      expect(images.map((request) => request.url.toString()), ['$cdn/p/cover', '$cdn/p/final', '$cdn/p/final']);
+      expect(images.map((request) => request.headers['referer']), everyElement('$origin/books'));
+      expect(images.last.headers['accept'], 'image/png');
     });
 
     test('篡改、长度不符或最低构建不满足均不能安装', () async {

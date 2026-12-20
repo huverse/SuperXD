@@ -15,7 +15,7 @@ final _instancePattern = RegExp(r'^[A-Za-z0-9_-]{1,80}$');
 final _unsafeText = RegExp(r'[\x00-\x1f\x7f]');
 final _hostLabel = RegExp(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$');
 final _numericLabel = RegExp(r'^(?:[0-9]+|0x[0-9a-f]+)$');
-final _authority = RegExp(r'^https?://(?:[a-z0-9.-]+|\[[a-f0-9.:]+\])(?::\d{1,5})?(?:/|$)', caseSensitive: false);
+final _authority = RegExp(r'^https?://(?:[a-z0-9.-]+|\[[a-f0-9.:]+\])(?::\d{1,5})?(?:[/?#]|$)', caseSensitive: false);
 final _unsafeUrl = RegExp(r'[\s\\\x00-\x1f\x7f]|%(?![\da-f]{2})|%(?:0[\da-f]|1[\da-f]|7f|5c|2f)', caseSensitive: false);
 final _unsafeLabel = RegExp(
   r'[\x00-\x1f\x7f]|://|https?%3a|(?:api[_-]?key|token|password)\s*[=:]|\b(?:Basic|Bearer)\s+\S+',
@@ -24,15 +24,25 @@ final _unsafeLabel = RegExp(
 
 bool validMangaInstanceId(String id) => _instancePattern.hasMatch(id);
 
-bool safeMangaRemoteText(String value) =>
-    value.length <= 512 && value.trim().isNotEmpty && !_unsafeLabel.hasMatch(value);
+/// 先检查原始地址，避免 Uri 解析时折叠反斜线、空用户和非标准主机字符。
+bool validMangaHttpAuthority(String value) => _authority.hasMatch(value);
+
+bool safeMangaRemoteText(String value, {int maxLength = 512}) =>
+    value.length <= maxLength && value.trim().isNotEmpty && !_unsafeLabel.hasMatch(value);
+
+/// 拒绝不同系统可另解为 IP 的简写、混合进制和无效地址。
+bool validMangaDnsHost(String host) {
+  if (host.isEmpty || host.length > 253) return false;
+  final labels = host.split('.');
+  return labels.every(_hostLabel.hasMatch) && !labels.every(_numericLabel.hasMatch);
+}
 
 /// 保留反代前缀和 OPDS 目录路径。解析不查 DNS，连接时还要用 CampusHttp.publicOnly 核对对端。
 Uri parseMangaRemoteOrigin(String raw, {required bool allowPrivateNetwork, bool preserveDirectory = false}) {
   const invalid = MangaRemoteException('请填写有效的 HTTPS 图源地址', code: MangaErrorCode.restricted);
   final text = raw.trim();
   // Uri 对端口延迟解析，预先限制位数，避免 FormatException 携带用户输入。
-  if (text.length > 2048 || _unsafeUrl.hasMatch(text) || !_authority.hasMatch(text)) throw invalid;
+  if (text.length > 2048 || _unsafeUrl.hasMatch(text) || !validMangaHttpAuthority(text)) throw invalid;
   final uri = Uri.tryParse(text);
   if (uri == null || !uri.hasAuthority || uri.hasQuery || uri.hasFragment || uri.port < 1 || uri.port > 65535) {
     throw invalid;
@@ -41,11 +51,7 @@ Uri parseMangaRemoteOrigin(String raw, {required bool allowPrivateNetwork, bool 
   final loopback = host == '127.0.0.1' || host == 'localhost';
   if (host.isEmpty || host.length > 253 || uri.scheme != 'https' && !loopback) throw invalid;
   final address = InternetAddress.tryParse(host);
-  if (address == null) {
-    final labels = host.split('.');
-    // 拒绝不同系统可另解为 IP 的简写、混合进制和无效地址。
-    if (!labels.every(_hostLabel.hasMatch) || labels.every(_numericLabel.hasMatch)) throw invalid;
-  }
+  if (address == null && !validMangaDnsHost(host)) throw invalid;
   if (!loopback &&
       !allowPrivateNetwork &&
       (address != null
@@ -221,6 +227,21 @@ final class MangaRemoteCatalogPage {
   final String? nextCursor;
 }
 
+String _imageKey(String instanceId, Uri uri, Map<String, String> headers) {
+  final fields = {for (final item in headers.entries) item.key.toLowerCase(): item.value};
+  final canonical = {for (final name in fields.keys.toList()..sort()) name: fields[name]};
+  return sha256.convert(utf8.encode(jsonEncode([instanceId, uri.toString(), canonical]))).toString();
+}
+
+/// 地址与请求头只用于本次取图。缓存标识不暴露可能包含的授权参数。
+final class MangaRemoteCoverRef {
+  const MangaRemoteCoverRef({required this.uri, this.headers = const {}});
+  final Uri uri;
+  final Map<String, String> headers;
+
+  String cacheKey(String instanceId) => _imageKey(instanceId, uri, headers);
+}
+
 final class MangaRemoteMangaItem {
   const MangaRemoteMangaItem({
     required this.id,
@@ -229,6 +250,8 @@ final class MangaRemoteMangaItem {
     this.status,
     this.tags = const {},
     this.author,
+    this.description,
+    this.cover,
     this.coverPath,
     this.inLibrary = false,
   });
@@ -238,6 +261,8 @@ final class MangaRemoteMangaItem {
   final MangaStatus? status;
   final Set<String> tags;
   final String? author;
+  final String? description;
+  final MangaRemoteCoverRef? cover;
 
   /// 只接收工作区核验过的本机封面，图源返回的链接不能作为文件路径。
   final String? coverPath;
@@ -255,6 +280,7 @@ final class MangaRemoteChapterItem {
 final class MangaRemotePageItem {
   const MangaRemotePageItem({
     required this.uri,
+    this.headers = const {},
     this.descramble,
     this.archive = false,
     this.archiveEntryId,
@@ -262,11 +288,14 @@ final class MangaRemotePageItem {
     this.releaseArchive,
   });
   final Uri uri;
+  final Map<String, String> headers;
   final MangaImageDescrambleSpec? descramble;
   final bool archive;
   final String? archiveEntryId;
   final Object? archiveHandle;
   final Future<void> Function()? releaseArchive;
+
+  String cacheKey(String instanceId) => _imageKey(instanceId, uri, headers);
 }
 
 abstract interface class MangaRemoteVaultPort {

@@ -20,11 +20,14 @@
 - manga_tracker_models.dart 以 Mihon 的 syncId 映射服务和状态码。统一回调地址和 MangaBaka 作品链接，兼容旧域名。账号摘要与授权请求不含令牌和 PKCE 校验串，追踪记录区分可同步与仅保留迁移记录。
 - manga_maintenance_models.dart 定义默认关闭的自动维护偏好、调度需求、私有备份摘要与按校园日历排列的阅读热力图。自动备份可以离线执行，新章下载不单独唤醒系统。
 - manga_remote_models.dart 定义自托管配置与无凭据摘要、目录和页引用、配置与 OPDS 链接存储端口、章节下载状态、离线记录与配额。MangaDownloadTask.running 统一队列操作与界面判断。parseMangaRemoteOrigin 限定 HTTPS 和本机回环例外。
+- MangaRemoteCoverRef 与 MangaRemotePageItem 按实例、地址和规范化请求头生成缓存键。manga_workspace_port.dart 的 resolveRemoteCover 仅返回已核验的本机路径。
 - manga_reader_models.dart 定义阅读偏好（含双击缩放与缩放后先平移）、单漫设置、章节会话、原图锚点、进度提交和瓦片契约。新增偏好为默认值时省略，保持旧侧车摘要。读图与验图共用 MangaReaderPageProbe.maxWorkingBytes。会话的 onClose 在页面句柄归还后释放阅读租约。写 viewer_flags 只替换模式或方向对应的位。
 - MangaImageDescrambleSpec 在 manga_reader_models.dart 校验几何、置换、种子和变换，块数上限见 maxBlocks。manga_plugin_models.dart 的 decodePage 同时校验图片权限和声明。
 - manga_reader_geometry.dart 管 EXIF 坐标变换、整页底图与瓦片规划、拆页和双页配对、裁边、翻页热区与预取窗口。底图预算见 planReaderBaseTile，巨图仅取瓦片。MangaByteLruCache 按字节预留、修正和淘汰，绘制中的条目可锁定。缓存上限见 standardBytes 与 lowMemoryBytes。
 - manga_chapter_recognition.dart 从标题识别章节号，提供自然排序 compareNatural。splitMangaFileName 和 inferCommonMangaTitle 为单章与批量导入推断书名和章名。
-- manga_plugin_models.dart 定义扩展清单、签名目录与验签端口、分级、偏好、筛选、迁源和更新数据。已安装摘要含来源仓库，MangaPluginScope 计算升级新增权限。网络权限匹配 HTTPS 源、路径段、方法和用途。
+- manga_plugin_models.dart 定义扩展清单、签名目录与验签端口、分级、偏好、筛选、迁源和更新数据。MangaPluginScope 计算升级新增权限，开启 includeSubdomains 需重审，共享后缀限制见 _wildcardHost。
+- MangaPluginNetworkRule 匹配 HTTPS 源、端口、路径段、方法和用途。validateHeaders 对请求、页面和封面共用白名单，来源头限清单授权源。响应编码见 manga_ports.dart 的 MangaHttpPlan。
+- manga_script_crypto.dart 为脚本同步解码 AES CBC 和 ECB，密文限制见 mangaAesCiphertextLimit。只用于图源内容，不处理应用凭据。
 - manga_text_normalize.dart 统一书架与搜索词的简繁、全角、假名折叠和首字母索引。迁源按标题相等、包含或相邻双字 Dice 评分。
 - manga_query.dart 解析并求值书架搜索表达式。支持短语、逻辑组合、字段与数值条件，非法或超过 MangaQuery.parse 限额的表达式按原文关键词匹配。
 - background_task.dart 定义消费者、周期合并、系统联网要求、执行预算与资源交接契约。BackgroundPlanScheduler 接收合并后的网络要求，组合根见 app_background_sync.dart。
@@ -147,6 +150,7 @@
 # 测试
 
 - manga_domain_test.dart 守护漫画源编号、阅读锚点、章节访问状态、追踪标识与自动维护调度。备份互操作见 local 的 manga_tachibk_codec_test.dart。
+- manga_plugin_network_test.dart 覆盖通配子域、权限重审、请求头和图片引用。manga_script_crypto_test.dart 核对 NIST SP 800-38A 向量、填充与输入上限。
 - manga_reader_geometry_test.dart 覆盖阅读方向与坐标换算、整页底图和跨采样绘制、超长图瓦片边界、奇数宽拆页、双页纠偏、裁边、热区、字节预算与预取。
 - manga_text_normalize_test.dart 覆盖多语索引、字段查询和迁源相似度，数据库回填见 local 的 manga_database_test.dart。
 - manga_query_test.dart 覆盖章节号识别、自然排序、搜索条件组合与非法输入。
