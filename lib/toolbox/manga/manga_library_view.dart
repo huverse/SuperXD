@@ -8,12 +8,14 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_query.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
+import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_refresh.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/manga/manga_category_picker.dart';
@@ -81,6 +83,8 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
   late int _filterRevision = widget.service.libraryFilterRevision;
   bool _failed = false;
   bool _busy = false;
+  final _progress = ValueNotifier<double>(0);
+  Completer<void>? _cancel;
 
   @override
   void initState() {
@@ -90,7 +94,19 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
   }
 
   @override
+  void didUpdateWidget(MangaLibraryView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.active) _stop();
+  }
+
+  void _stop() {
+    if (_cancel?.isCompleted == false) _cancel!.complete();
+  }
+
+  @override
   void dispose() {
+    _stop();
+    _progress.dispose();
     widget.service.removeListener(_refresh);
     super.dispose();
   }
@@ -105,6 +121,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
       _category = null;
     }
     if (_restoreRevision != service.restoreRevision) {
+      _stop();
       _restoreRevision = service.restoreRevision;
       widget.batch.close();
       _category = null;
@@ -199,7 +216,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     if (!mounted || !anchor.mounted || _busy || action == null) return;
     switch (action) {
       case _Action.scan:
-        await _scan();
+        await _refreshShelf();
       case _Action.random:
         await _randomBook();
       case _Action.select:
@@ -276,16 +293,60 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     }
   }
 
-  Future<void> _scan() async {
-    setState(() => _busy = true);
+  Future<void> _refreshShelf({bool pull = false}) async {
+    if (!widget.active || _busy || widget.batch.active) return;
     final service = widget.service;
+    final revision = service.restoreRevision;
+    final network = widget.runtime.network;
+    // 书架下拉可能涉及多个图源。仅本机和仅限已下载时，与菜单重扫一样只读本地目录。
+    bool localOnly() => _preferences!.downloadedOnly || network?.allows(NetworkService.mangaAuto) == false;
+    void checkPolicy() {
+      if (localOnly()) _stop();
+    }
+    final cancel = pull && !localOnly() ? Completer<void>() : null;
+    _progress.value = 0;
+    setState(() {
+      _busy = true;
+      _cancel = cancel;
+    });
+    // 读图源分组期间也可能退到后台。离开后即便立即回来，本次下拉也不能继续发请求。
+    final lifecycle = cancel == null ? null : AppLifecycleListener(onHide: _stop);
+    final changes = cancel != null && network is Listenable ? network as Listenable : null;
+    changes?.addListener(checkPolicy);
     try {
-      final result = await service.scanLocal();
-      if (mounted) showMangaScanResult(context, result);
+      final sources = cancel == null ? const <MangaSourceGroup>[] : await service.workspace.librarySources();
+      if (!mounted || !_canNavigate(revision) || cancel?.isCompleted == true) return;
+      final String summary;
+      if (cancel != null && !localOnly() && sources.any((source) => !source.sourceId.isLocal)) {
+        if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;
+        final result = await service.workspace.updateLibrary(
+          cancel: cancel.future,
+          onProgress: (progress) {
+            if (mounted && progress.total > 0) _progress.value = progress.completed / progress.total;
+          },
+        );
+        summary = mangaUpdateSummary(result);
+        service.refresh();
+      } else {
+        if (cancel != null) setState(() => _cancel = null);
+        summary = mangaScanSummary(await service.scanLocal());
+      }
+      if (mounted && _canNavigate(revision)) showCampusToast(context, summary);
     } catch (error, stack) {
-      if (mounted) showMangaError(context, error, stack, message: '刷新书架失败');
+      if (mounted && _canNavigate(revision)) {
+        showMangaError(context, error, stack, message: mangaRemoteError(error, '刷新书架失败'));
+      } else {
+        campusLog('[Manga] action=refreshShelf errorType=${error.runtimeType}\n$stack');
+      }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      changes?.removeListener(checkPolicy);
+      lifecycle?.dispose();
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _cancel = null;
+        });
+      }
     }
   }
 
@@ -415,6 +476,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
       active: widget.active,
       searching: widget.searching,
       searchEnabled: !batch.active,
+      refreshControl: batch.active ? null : CampusRefreshControl(onRefresh: () => _refreshShelf(pull: true)),
       hint: '搜索书名、章节或表达式，如 unread:>0',
       header: Column(
         mainAxisSize: MainAxisSize.min,
@@ -536,14 +598,27 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
                 ),
             ],
           ),
-          Builder(
-            builder: (anchor) => CampusGlassCircleButton(
-              label: '书架操作',
+          if (_cancel case final cancel?)
+            CampusGlassCircleButton(
+              label: '停止',
               size: 44,
-              onPressed: ready ? () => _menu(anchor) : null,
-              icon: _busy ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.manage),
+              onPressed: cancel.isCompleted ? null : () => setState(_stop),
+              icon: ValueListenableBuilder(
+                valueListenable: _progress,
+                builder: (_, progress, _) => MangaProgressRing(
+                  progress: progress, child: const CampusIcon(CampusIcons.stop, size: 18),
+                ),
+              ),
+            )
+          else
+            Builder(
+              builder: (anchor) => CampusGlassCircleButton(
+                label: '书架操作',
+                size: 44,
+                onPressed: ready ? () => _menu(anchor) : null,
+                icon: _busy ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.manage),
+              ),
             ),
-          ),
         ],
       ),
       body: SafeArea(
@@ -551,10 +626,13 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 900),
-            child: _failed
-                ? CampusLoadError(message: '书架加载失败', onRetry: _refresh)
-                : _preferences == null
-                ? const CampusLoading(label: '正在打开书架')
+            child: _failed || _preferences == null
+                ? mangaScrollPlaceholder(
+                    controller: widget.controller,
+                    child: _failed
+                        ? CampusLoadError(message: '书架加载失败', onRetry: _refresh)
+                        : const CampusLoading(label: '正在打开书架'),
+                  )
                 : _shelf(_preferences!),
           ),
         ),
@@ -689,12 +767,16 @@ class MangaBatchBar extends StatelessWidget {
                 onTap: enabled ? () => batch._run(context, service, action) : null,
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
-                  spacing: CampusGap.hairline,
+                  spacing: CampusNavigationBar.iconLabelGap,
                   children: [
                     if (batch._action == action)
-                      const CampusLoader(size: 24)
+                      const CampusLoader(size: CampusNavigationBar.iconSize)
                     else
-                      CampusIcon(action.icon, color: enabled ? palette.primary : palette.onSurfaceVariant),
+                      CampusIcon(
+                        action.icon,
+                        size: CampusNavigationBar.iconSize,
+                        color: enabled ? palette.primary : palette.onSurfaceVariant,
+                      ),
                     Text(
                       action.label,
                       maxLines: 1,

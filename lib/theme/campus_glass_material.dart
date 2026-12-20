@@ -70,6 +70,7 @@ CampusLightGlassSpec campusLightGlassSpec(
 }) {
   final dark = palette.isDark;
   final full = tier == CampusGlassTier.full;
+  final floatingBar = role == CampusGlassRole.navigation && floating;
   final blur = nested || tier == CampusGlassTier.solid
       ? 0.0
       : full
@@ -96,8 +97,8 @@ CampusLightGlassSpec campusLightGlassSpec(
   } else {
     fill = switch (role) {
       CampusGlassRole.navigation => dark
-          ? Color.lerp(palette.glassTint, const Color(0xFF181E26), .42)!.withValues(alpha: full ? (floating ? .60 : .68) : (floating ? .74 : .80))
-          : Color.lerp(palette.glassTint, Colors.white, .52)!.withValues(alpha: full ? (floating ? .68 : .74) : (floating ? .78 : .82)),
+          ? Color.lerp(palette.glassTint, const Color(0xFF181E26), .42)!.withValues(alpha: full ? (floating ? .58 : .68) : (floating ? .72 : .80))
+          : Color.lerp(palette.glassTint, Colors.white, .52)!.withValues(alpha: full ? (floating ? .65 : .74) : (floating ? .76 : .82)),
       CampusGlassRole.control => pressed
           ? palette.surfaceSelected.withValues(alpha: dark ? .88 : .90)
           : dark
@@ -142,18 +143,19 @@ CampusLightGlassSpec campusLightGlassSpec(
     }
   } else if (full) {
     final scale = nested ? .74 : (softOutline ? .86 : 1.0);
+    final bar = floatingBar && !nested;
     rimFlow = dark
         ? (
-            Colors.white.withValues(alpha: .48 * scale),
-            Colors.white.withValues(alpha: .16 * scale),
-            Colors.white.withValues(alpha: .11 * scale),
-            Colors.white.withValues(alpha: .28 * scale),
+            Colors.white.withValues(alpha: (bar ? .54 : .48) * scale),
+            Colors.white.withValues(alpha: (bar ? .14 : .16) * scale),
+            Colors.white.withValues(alpha: (bar ? .08 : .11) * scale),
+            Colors.white.withValues(alpha: (bar ? .34 : .28) * scale),
           )
         : (
-            Colors.white.withValues(alpha: .90 * scale),
-            Color.lerp(Colors.white, palette.primary, .45)!.withValues(alpha: .28 * scale),
-            palette.primary.withValues(alpha: .14 * scale),
-            Colors.white.withValues(alpha: .64 * scale),
+            Colors.white.withValues(alpha: (bar ? .96 : .90) * scale),
+            Color.lerp(Colors.white, palette.primary, .45)!.withValues(alpha: (bar ? .22 : .28) * scale),
+            palette.primary.withValues(alpha: (bar ? .11 : .14) * scale),
+            Colors.white.withValues(alpha: (bar ? .72 : .64) * scale),
           );
   } else {
     rimSolid = dark
@@ -163,7 +165,7 @@ CampusLightGlassSpec campusLightGlassSpec(
 
   final shadows = role == CampusGlassRole.overlay && floating
       ? campusFloatingShadow
-      : role == CampusGlassRole.navigation && floating
+      : floatingBar
       ? (dark ? _darkBarShadow : _lightBarShadow)
       : null;
 
@@ -251,5 +253,11 @@ liquid.LiquidGlassSettings campusGlassSettings(
 }
 
 const campusFloatingShadow = [BoxShadow(color: Color(0x24000000), blurRadius: 32, offset: Offset(0, 8))];
-const _lightBarShadow = [BoxShadow(color: Color(0x14162434), blurRadius: 20, offset: Offset(0, 6))];
-const _darkBarShadow = [BoxShadow(color: Color(0x3D000000), blurRadius: 22, offset: Offset(0, 6))];
+const _lightBarShadow = [
+  BoxShadow(color: Color(0x10162434), blurRadius: 8, offset: Offset(0, 2)),
+  BoxShadow(color: Color(0x16162434), blurRadius: 24, offset: Offset(0, 8)),
+];
+const _darkBarShadow = [
+  BoxShadow(color: Color(0x30000000), blurRadius: 8, offset: Offset(0, 2)),
+  BoxShadow(color: Color(0x38000000), blurRadius: 26, offset: Offset(0, 8)),
+];

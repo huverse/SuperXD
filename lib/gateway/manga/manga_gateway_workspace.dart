@@ -755,7 +755,9 @@ final class _RemoteWorkspace extends _ExtensionService
     };
     final image = await resolver?.resolvePage(page, purpose: job.purpose, cancel: stop) ?? page;
     binding.check();
-    final key = image.headers.isEmpty && resolver == null ? image.uri : image.cacheKey(binding.cacheId);
+    final key = image.headers.isEmpty && image.decrypt == null && resolver == null
+        ? image.uri
+        : image.cacheKey(binding.cacheId);
     final layout = resolver == null ? '' : jsonEncode(image.descramble?.toJson(forStorage: true));
     final lease = await _store.acquirePage(
       '${binding.cacheId}:$revision:$index:$key$layout',

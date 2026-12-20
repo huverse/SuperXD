@@ -124,6 +124,25 @@ void main() {
     expect(batch.active, isFalse);
   });
 
+  testWidgets('分页列表首次加载、失败和重试后的空态都能下拉', (tester) async {
+    final first = Completer<List<String>>();
+    await open(tester, (_, _, _) async => first.isCompleted ? <String>[] : first.future);
+    void check(String label) {
+      final marker = find.text(label);
+      final fill = find.ancestor(of: marker, matching: find.byType(SliverFillRemaining));
+      expect(tester.widget<SliverFillRemaining>(fill).hasScrollBody, isFalse);
+      final position = Scrollable.of(tester.element(marker), axis: Axis.vertical).position;
+      expect(position.physics.shouldAcceptUserOffset(position), isTrue, reason: label);
+    }
+    check('加载中');
+    first.completeError(StateError('模拟读取失败'));
+    await tester.pumpAndSettle();
+    check('读取失败');
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+    check('没有数据');
+  });
+
   testWidgets('详情更新后刷新已加载条目，保留书架滚动位置', (tester) async {
     var label = '原书';
     final service = await open(tester, (_, offset, limit) async {

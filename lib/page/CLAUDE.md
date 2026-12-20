@@ -7,7 +7,7 @@
 # 文件职责
 
 - 壳层与导航：
-  - shell_page.dart 的 ShellPage 管四个分支、返回与再选、侧栏、系统底栏切换、角标与安全区。DragNavigationBar 保留主壳的人工决策，向主题层传四栏数据，手势和绘制见 lib/theme/CLAUDE.md。
+  - shell_page.dart 的 ShellPage 管四个分支、返回与再选、侧栏、系统底栏切换、角标与安全区。DragNavigationBar 保留主壳的人工决策。主壳和开发者鸿蒙对比页共用 CampusFloatingBar，手势与绘制见 lib/theme/CLAUDE.md。
   - section_pages.dart 的服务页列学业、百宝箱、游乐场。我的页可回弹，仅头像卡、应用账号、界面和关于。头像写姓名，未知才写学号。配置中转后 AppAccountRow 显示登录状态和新信提示。SectionTitleBar 按标题实高增高。
 - 私信（只有分享卡片，没有文字聊天）：
   - message_page.dart 只显示私信，面对面入口常在。按登录、联网、开启、接管与暂时失败提供原地操作。接管须说明旧设备停用、好友可见和历史不迁移，见 social/social_service.dart。开启前展示数据处理说明与隐私政策。好友按活动排序，增删局部过渡，时间与角标各在对应行末。

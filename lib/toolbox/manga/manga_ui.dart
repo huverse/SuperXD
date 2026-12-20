@@ -64,9 +64,16 @@ class _MangaStableInsetsState extends State<MangaStableInsets> {
   }
 }
 
-void showMangaScanResult(BuildContext context, MangaImportResult result) {
+String mangaUpdateSummary(MangaLibraryUpdateResult result) =>
+    '${result.cancelled ? "已取消，" : ""}更新 ${result.updated} 本，跳过 ${result.skipped} 本，失败 ${result.failed} 本';
+
+String mangaScanSummary(MangaImportResult result) {
   final skipped = result.skipped == 0 ? '' : '，跳过 ${result.skipped} 项';
-  showCampusToast(context, '共 ${result.mangaCount} 本，${result.chapterCount} 章$skipped');
+  return '共 ${result.mangaCount} 本，${result.chapterCount} 章$skipped';
+}
+
+void showMangaScanResult(BuildContext context, MangaImportResult result) {
+  showCampusToast(context, mangaScanSummary(result));
 }
 
 String mangaRemoteError(Object? error, String fallback) {

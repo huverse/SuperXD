@@ -23,13 +23,14 @@
 - 书架手动更新检查 mangaBrowse，到期检查 mangaAuto，未取消时记录最近检查。跳过规则与元数据刷新见 MangaUpdatePreferences，自动下载的分类排除只影响入队。
 - manga_script_runtime_test.dart 覆盖真实脚本、教务优先、千章分页、逐跳请求头和响应头、单书 GET 复用、链接路由、动态筛选和 Next.js 提取边界。manga_extension_catalog_test.dart 守护签名域、吊销、权限复审、回滚、分组筛选及扩展封面入架和在线、离线重组。manga_search_migration_update_test.dart 覆盖搜索、迁源、日历与离线阅读。
 - manga_remote_http.dart 经 CampusHttp 逐跳校验地址，公网默认用 publicOnly。自托管目录逐跳同源，跨源移除认证头。扩展按清单校验请求头，重定向按目标和实际方法裁剪，同源也不恢复移除的头。封面限频时让出网络槽位。日志用脱敏 logUri。
+- 扩展声明 decrypt 的图片先核对传输长度和验证页，在同一并发名额内用 Isolate 解密，明文图直接透传。缓存和离线章只接收经原生探图的明文。见 manga_script_arbiter_test.dart 和 manga_extension_catalog_test.dart。
 - 响应限额见 metadataLimit、coverLimit 和 pageLimit，传输层不重试。429 按主机共享冷却，时限与主机数上限见 _rateLimited。
 - 手动浏览、搜索和读图检查 mangaBrowse 与 mangaRemote，手动下载检查 mangaDownload 与 mangaRemote。预取和自动刷新受 mangaAuto 限制，策略见 domain/network_policy.dart。
 - manga_remote_connector.dart 定义浏览、章节和读页接口，过滤可能含地址或凭据的标题。封面复用实例认证，脚本封面跳过 MangaImageResolver 的章节解析。页地址与请求头只在内存中传递。
 - manga_remote_connectors.dart 适配 Suwayomi GraphQL 与手选 REST、Komga、Kavita 并接入 OPDS。Kavita 的并发认证共用同一请求，密钥和令牌不得进入日志。
 - manga_opds.dart 读取 Atom 与 JSON 目录、同源 OpenSearch、归档和图片。XML 按事件解析，拒绝文档类型和外部实体。OPDS 归档按租约清理，整包同样受 pageLimit 限制。只保留最近一页，游标和待选目录引用各不超过 _maxItems 的两倍。
 - manga_download_queue.dart 按 downloadConcurrency 调度，仍受 MangaRemoteHttp 并发限制，优先保障阅读。队列上限见 MangaDownloadPreferences.maxTasks。启动时核对任务与文件，整队或单章暂停均保留已核验页，继续只唤醒已暂停任务，取消清除暂存。重启后由用户继续。外部章节发布使用图源、书名和章名。手动删除与读后删除须先核对授权和文件，成功后才清除索引。
-- 章节清单的请求头和重组声明参与续传摘要。逐页获取动态重组声明，暂停后沿用已核验页的布局，发布时核验完整布局。
+- 章节清单的请求头、解密与重组声明参与续传摘要。逐页获取动态声明，暂停后沿用已核验页的布局，发布时核验完整布局。解密密钥不入库。
 - 下载章清单与图片前按需复核 Wi-Fi。仅超时和临时网络失败退避重试，每章共用 downloadRetries 次，认证、限流、验证和写盘失败不重试。
 - 下载配额含已发布、暂存、在途页和打包副本，预留 MangaDownloadPreferences.headroomBytes。读后删除默认关闭，保护书签、已固定章节和在读租约。
 - manga_remote_connectors_test.dart 覆盖连接器协议、地址和凭据边界、联网策略与冷却。manga_download_queue_test.dart 覆盖旧库迁移、并发、断点、配额、原子发布、隐身、单页重取、并发租约、断网阅读与已开页导出。

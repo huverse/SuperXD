@@ -47,7 +47,7 @@ class CampusPalette extends ThemeExtension<CampusPalette> {
   // 激活色作大号强调文字（如快开课时的倒计时数字）：浅色就是 accent；深色的 accent 是给白字垫底的，压在深卡片上只有约 2.8:1，
   // 向正文色混 35% 后八套配色（四套各分浅深）对卡片底都不低于 4.5:1（test/dark_mode_test.dart 守护）。
   Color get accentText => isDark ? Color.lerp(accent, onSurface, .35)! : accent;
-  // 鸿蒙 HdsTabs 底栏当前项着色（图标与 14 号半粗体标签直染，不套内层胶囊框）：保留各配色鲜明色相，
+  // 鸿蒙 HdsTabs 底栏当前项着色（图标与半粗体标签直染，不套内层胶囊框）：保留各配色鲜明色相，
   // 浅色略压深、深色提亮，八套配色在悬浮光感玻璃、实色退路与页面底色上对比度均不低于 4.5:1。
   Color get navAccent => isDark
       ? Color.lerp(accent, Colors.white, .38)!

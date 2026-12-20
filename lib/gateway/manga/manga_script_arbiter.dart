@@ -781,6 +781,7 @@ final class MangaScriptExecutor {
     return MangaRemotePageItem(
       uri: resolved.uri,
       headers: Map.unmodifiable({...page.headers, ...resolved.headers}),
+      decrypt: resolved.decrypt ?? page.decrypt,
       descramble: resolved.descramble ?? page.descramble,
     );
   }
@@ -791,6 +792,7 @@ final class MangaScriptExecutor {
     MangaPluginSourceDef source,
     Uri uri, {
     Map<String, String> headers = const {},
+    MangaImageDecryptSpec? decrypt,
   }) async {
     const catalog = {
       MangaPluginCapability.popular, MangaPluginCapability.latest,
@@ -801,7 +803,7 @@ final class MangaScriptExecutor {
       throw _restricted;
     }
     final plan = MangaHttpPlan(method: 'GET', uri: uri, headers: headers);
-    final result = await _send(_Budget(request), package.manifest, source, plan, 'image');
+    final result = await _send(_Budget(request), package.manifest, source, plan, 'image', decrypt: decrypt);
     return result.bytes;
   }
 
@@ -812,6 +814,7 @@ final class MangaScriptExecutor {
     MangaHttpPlan plan,
     String purpose, {
     MangaSnapshotCache? cache,
+    MangaImageDecryptSpec? decrypt,
   }) =>
       _http.script(
         budget.request,
@@ -820,6 +823,7 @@ final class MangaScriptExecutor {
         sourceId: source.instanceId,
         cache: cache,
         image: purpose == 'image',
+        decrypt: decrypt,
         timeout: budget.left,
         challenge: (uri, method) {
           final rule = manifest.network.where((r) => r.allows(uri, method, purpose) && r.methods.contains('GET')).firstOrNull;

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
@@ -10,6 +11,7 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_script_crypto.dart';
 import 'package:superxd/domain/network_policy.dart';
 
 typedef MangaRemoteResponse = ({Uint8List bytes, Map<String, String> headers, Uri uri, int statusCode});
@@ -79,7 +81,7 @@ final class MangaRemoteHttp {
   static const perSourceLimit = 2;
   static const metadataLimit = 4 << 20;
   static const coverLimit = 8 << 20;
-  static const pageLimit = 32 << 20;
+  static const pageLimit = mangaRemotePageByteLimit;
   static const _redirects = {301, 302, 303, 307, 308};
   static const _scriptRedirectHeaders = {'accept', 'accept-language', 'user-agent', 'accept-encoding'};
   static final _logMetadata = Uri(path: '/manga/metadata');
@@ -149,6 +151,7 @@ final class MangaRemoteHttp {
     MangaHttpPlan plan, {
     String? sourceId,
     MangaSnapshotCache? cache,
+    MangaImageDecryptSpec? decrypt,
     required bool image,
     required Duration timeout,
     required Duration? Function(Uri, String, DateTime) authorize,
@@ -163,6 +166,7 @@ final class MangaRemoteHttp {
     request.userInitiated ? request.purpose : MangaPurpose.maintenance,
     request.cancel,
     false,
+    decrypt: image ? decrypt : null,
     script: (
       manifest: manifest, sourceId: sourceId ?? manifest.id,
       cache: !image && plan.method == 'GET' && cache != null &&
@@ -268,6 +272,7 @@ final class MangaRemoteHttp {
     bool sameOriginOnly = false,
     bool followRedirects = true,
     _Script? script,
+    MangaImageDecryptSpec? decrypt,
   }) async {
     try {
       // 只有已绑定的 Komga 进度接口需要 PATCH。扩展仍只允许 GET、POST。
@@ -423,36 +428,44 @@ final class MangaRemoteHttp {
             );
           }
           if (response.statusCode == 429) _rateLimited(uri.host, response.headers['retry-after']);
+          if (!_redirects.contains(response.statusCode)) {
+            if (_needsInteraction(response, payload, script != null)) {
+              MangaChallengeRequest? challenge;
+              if (network.allows(NetworkService.mangaAuto) &&
+                  (purpose == MangaPurpose.browse || purpose == MangaPurpose.read)) {
+                if (script != null) {
+                  challenge = script.challenge(uri, method);
+                } else if (config != null && uri.scheme == 'https' && uri.origin == config.origin.origin) {
+                  // 仅打开已确认的实例入口，绝不将图片、搜索词或带签名的请求地址传给网页。
+                  challenge = MangaChallengeRequest(
+                    sourceId: config.instanceId,
+                    sourceName: config.displayName,
+                    targetUrl: config.origin,
+                    reason: MangaChallengeReason.protectedPage,
+                  );
+                }
+              }
+              throw MangaRemoteException('图源需要手动验证', code: MangaErrorCode.challengeRequired,
+                statusCode: response.statusCode, challenge: challenge);
+            }
+            _checkResponse(response, payload);
+            if (payload == _Payload.image && !_isImage(response.bytes, allowGif: decrypt != null)) {
+              if (decrypt == null) throw _invalid;
+              // 长度和验证页都按线上响应核对。解密占本次请求的并发名额，避免大页堆积。
+              final bytes = await _decryptImage(response.bytes, decrypt);
+              if (_closed || slot.stop.isCompleted) throw _cancelled;
+              if (!_isImage(bytes, allowGif: true)) throw _invalid;
+              return (bytes: bytes, headers: response.headers, uri: uri, statusCode: response.statusCode);
+            }
+            // 元数据传输已限 2 MiB，且通过 2xx、完整性与验证页检查。跳转仍逐跳重新请求。
+            if (cacheKey != null && redirects == 0) cache!._save(cacheKey, response);
+            return response;
+          }
         } finally {
           _active.remove(slot);
           _delayed.remove(slot);
           _waiting.remove(slot);
           _pump();
-        }
-        if (!_redirects.contains(response.statusCode)) {
-          if (_needsInteraction(response, payload, script != null)) {
-            MangaChallengeRequest? challenge;
-            if (network.allows(NetworkService.mangaAuto) &&
-                (purpose == MangaPurpose.browse || purpose == MangaPurpose.read)) {
-              if (script != null) {
-                challenge = script.challenge(uri, method);
-              } else if (config != null && uri.scheme == 'https' && uri.origin == config.origin.origin) {
-                // 仅打开已确认的实例入口，绝不将图片、搜索词或带签名的请求地址传给网页。
-                challenge = MangaChallengeRequest(
-                  sourceId: config.instanceId,
-                  sourceName: config.displayName,
-                  targetUrl: config.origin,
-                  reason: MangaChallengeReason.protectedPage,
-                );
-              }
-            }
-            throw MangaRemoteException('图源需要手动验证', code: MangaErrorCode.challengeRequired,
-              statusCode: response.statusCode, challenge: challenge);
-          }
-          _checkResponse(response, payload, script != null);
-          // 元数据传输已限 2 MiB，且通过 2xx、完整性与验证页检查。跳转仍逐跳重新请求。
-          if (cacheKey != null && redirects == 0) cache!._save(cacheKey, response);
-          return response;
         }
         // 写入被重定向时不能把目标页的 200 当成进度已生效。
         if (!followRedirects || komgaProgress) throw _unsafe;
@@ -503,7 +516,7 @@ final class MangaRemoteHttp {
         (html || start.startsWith('<!doctype html') || start.startsWith('<html'));
   }
 
-  static void _checkResponse(MangaRemoteResponse response, _Payload payload, bool script) {
+  static void _checkResponse(MangaRemoteResponse response, _Payload payload) {
     final status = response.statusCode;
     if (status == 401 || status == 403) {
       throw MangaRemoteException('请检查图源授权', code: MangaErrorCode.unauthorized, statusCode: status);
@@ -515,14 +528,22 @@ final class MangaRemoteHttp {
     final data = response.bytes;
     final length = int.tryParse(response.headers['content-length'] ?? '');
     if (length != null && data.length != length) throw _invalid;
-    if (script && payload == _Payload.metadata) return;
-    // 仅作入口魔数筛查，完整格式、截断和归档结构在落地前由本机原生适配器核实。
-    if (payload == _Payload.image && !_isImage(data) || payload == _Payload.archive && !_isArchive(data)) {
-      throw _invalid;
+    if (payload == _Payload.archive && !_isArchive(data)) throw _invalid;
+  }
+
+  static Future<Uint8List> _decryptImage(Uint8List bytes, MangaImageDecryptSpec decrypt) async {
+    try {
+      return await Isolate.run(() => mangaDecryptImage(bytes, decrypt));
+    } catch (error, stack) {
+      // 本机解密错误不能当成网络中断，避免队列再次下载整页。
+      const failed = MangaRemoteException('图片解密失败', code: MangaErrorCode.hostExited);
+      Error.throwWithStackTrace(error is FormatException ? _invalid : failed, stack);
     }
   }
 
-  static bool _isImage(Uint8List bytes) => switch (bytes) {
+  // 仅作入口魔数筛查，完整格式、截断和归档结构在落地前由本机原生适配器核实。
+  static bool _isImage(Uint8List bytes, {required bool allowGif}) => switch (bytes) {
+    [71, 73, 70, 56, 55 || 57, 97, ...] => allowGif, // GIF87a / GIF89a
     [0xff, 0xd8, 0xff, ...] ||
     [0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, ...] ||
     [82, 73, 70, 70, _, _, _, _, 87, 69, 66, 80, ...] || // RIFF WEBP

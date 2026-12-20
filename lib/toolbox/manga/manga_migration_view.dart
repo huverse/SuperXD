@@ -41,6 +41,7 @@ class MangaMigrationView extends StatefulWidget {
 
 class _MangaMigrationViewState extends State<MangaMigrationView> {
   late Future<_Groups> _groups = _load();
+  bool _dirty = false;
   MangaMigrationRecord? _undoing;
   MangaSourceGroup? _opening;
   bool get _busy => _undoing != null || _opening != null;
@@ -54,7 +55,15 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
   @override
   void didUpdateWidget(MangaMigrationView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.active && !oldWidget.active) _groups = _load();
+    if (widget.service != oldWidget.service) {
+      oldWidget.service.removeListener(_reload);
+      widget.service.addListener(_reload);
+      _dirty = true;
+    }
+    if (widget.active && _dirty) {
+      _dirty = false;
+      _groups = _load();
+    }
   }
 
   @override
@@ -69,7 +78,8 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
   });
 
   void _reload() {
-    if (!widget.active) return;
+    _dirty = !widget.active;
+    if (_dirty) return;
     setState(() {
       _groups = _load();
     });
@@ -191,35 +201,31 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
   Widget build(BuildContext context) => FutureBuilder<_Groups>(
     future: _groups,
     builder: (context, snapshot) {
-      if (snapshot.hasError) return CampusLoadError(message: '读取迁移记录失败', onRetry: _reload);
       final data = snapshot.data;
-      if (data == null) return const CampusLoading(label: '读取中');
+      if (data == null) {
+        return mangaScrollPlaceholder(
+          controller: widget.controller,
+          child: snapshot.hasError
+              ? CampusLoadError(message: '读取迁移记录失败', onRetry: _reload)
+              : const CampusLoading(label: '读取中'),
+        );
+      }
+      Widget empty() => mangaActivityEmpty(
+        context,
+        CampusIcons.swapDevice,
+        '还没有可迁移的漫画',
+        subtitle: '将漫画加入书架后，可在这里更换图源',
+      );
+      if (data.sources.isEmpty && data.history.isEmpty) {
+        return mangaScrollPlaceholder(controller: widget.controller, child: empty());
+      }
       return CustomScrollView(
         key: const PageStorageKey('manga-migration'),
         controller: widget.controller,
+        physics: const AlwaysScrollableScrollPhysics(),
         slivers: [
-          if (data.sources.isEmpty && data.history.isEmpty)
-            SliverFillRemaining(
-              hasScrollBody: false,
-              child: Padding(
-                padding: EdgeInsets.only(bottom: MediaQuery.paddingOf(context).bottom),
-                child: mangaActivityEmpty(
-                  context,
-                  CampusIcons.swapDevice,
-                  '还没有可迁移的漫画',
-                  subtitle: '将漫画加入书架后，可在这里更换图源',
-                ),
-              ),
-            )
-          else if (data.sources.isEmpty)
-            SliverToBoxAdapter(
-              child: mangaActivityEmpty(
-                context,
-                CampusIcons.swapDevice,
-                '还没有可迁移的漫画',
-                subtitle: '将漫画加入书架后，可在这里更换图源',
-              ),
-            )
+          if (data.sources.isEmpty)
+            SliverToBoxAdapter(child: empty())
           else
             MangaBrowseSection<MangaSourceGroup>(
               title: '选择图源',

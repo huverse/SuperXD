@@ -266,6 +266,9 @@ class NativeTabItem {
 // 本组件放在底栏壳的底部、高度同系统底栏：不画东西，只给读屏一排同样的按钮（系统底栏对读屏隐藏，免得读两遍）。
 // 选中由 Dart 决定（点了先回 onSelected，切分支后 selected 跟着变）；onHeight 报系统排好的底栏总高（含底部安全区）。
 class NativeTabBar extends StatefulWidget {
+  // 鸿蒙首帧按 Index.ets 的 HdsTabs 栏高和下边距占位，不再叠加手势区。
+  static const double hdsHeight = 56 + 22;
+
   const NativeTabBar({super.key, required this.items, required this.selected, required this.onSelected, required this.onHeight, this.tint, this.revealed, this.reveal, this.shift});
   final List<NativeTabItem> items;
   final int selected;

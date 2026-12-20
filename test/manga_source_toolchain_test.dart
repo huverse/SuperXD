@@ -35,9 +35,11 @@ const _link = 'https://api.example.com/comic/42';
 const _image = 'https://cdn.example.com/images/1.png';
 const _headers = {'Referer': _feed, 'webp': '1'};
 const _chapter = {'key': 'c', 'title': '第一话', 'number': 1, 'scanlator': '单行本'};
+const _decrypt = {'algorithm': 'aes-cbc', 'ivPrefixBytes': 16};
 const _page = {
   'uri': _image,
   'headers': _headers,
+  'decrypt': {..._decrypt, 'key': 'fixture'},
   'descramble': {'mode': 'grid', 'rows': 2, 'cols': 2, 'order': [1, 2, 0, 3]},
 };
 const _item = {
@@ -87,7 +89,8 @@ defineMangaSource({
   }]),
   pages: input => input.chapterKey === 'bad' ?
     done([{url: '$_image', descramble: {mode: 'grid', rows: 1, cols: 2, order: [1, 1]}}]) :
-    done([{uri: '$_image', headers, descramble: {mode: 'grid', rows: 2, cols: 2, order: [1, 2, 0, 3]}}]),
+    done([{uri: '$_image', headers, descramble: {mode: 'grid', rows: 2, cols: 2, order: [1, 2, 0, 3]},
+      decrypt: {algorithm: 'aes-cbc', ivPrefixBytes: 16, key: 'fixture'}}]),
   resolveImage: input => done({uri: input.uri, headers: {Accept: 'image/png'}})
 })
 ''';
@@ -329,7 +332,8 @@ void _sampleTests() {
     final pages = await runMangaCommand([
       '--pkg', file.path, '--source', 'main', '--op', 'pages', '--manga-key', 'book', '--chapter-key', 'c',
     ]);
-    expect(pages['result'], [_page]);
+    // 单步调用只展示解密算法和 IV 长度，原始密钥只在回放时参与核对。
+    expect(pages['result'], [{..._page, 'decrypt': _decrypt}]);
     expect(pages['pages'], 1);
     expect(pages['descramble'], 1);
     expect(pages['elapsedMs'], greaterThanOrEqualTo(0));

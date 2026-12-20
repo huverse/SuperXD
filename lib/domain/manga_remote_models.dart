@@ -227,10 +227,14 @@ final class MangaRemoteCatalogPage {
   final String? nextCursor;
 }
 
-String _imageKey(String instanceId, Uri uri, Map<String, String> headers) {
+String _imageKey(String instanceId, Uri uri, Map<String, String> headers, [MangaImageDecryptSpec? decrypt]) {
   final fields = {for (final item in headers.entries) item.key.toLowerCase(): item.value};
   final canonical = {for (final name in fields.keys.toList()..sort()) name: fields[name]};
-  return sha256.convert(utf8.encode(jsonEncode([instanceId, uri.toString(), canonical]))).toString();
+  final identity = [
+    instanceId, uri.toString(), canonical,
+    if (decrypt != null) [decrypt.algorithm, decrypt.ivPrefixBytes, base64Encode(decrypt.keyBytes)],
+  ];
+  return sha256.convert(utf8.encode(jsonEncode(identity))).toString();
 }
 
 /// 地址与请求头只用于本次取图。缓存标识不暴露可能包含的授权参数。
@@ -285,6 +289,7 @@ final class MangaRemotePageItem {
   const MangaRemotePageItem({
     required this.uri,
     this.headers = const {},
+    this.decrypt,
     this.descramble,
     this.archive = false,
     this.archiveEntryId,
@@ -293,13 +298,14 @@ final class MangaRemotePageItem {
   });
   final Uri uri;
   final Map<String, String> headers;
+  final MangaImageDecryptSpec? decrypt;
   final MangaImageDescrambleSpec? descramble;
   final bool archive;
   final String? archiveEntryId;
   final Object? archiveHandle;
   final Future<void> Function()? releaseArchive;
 
-  String cacheKey(String instanceId) => _imageKey(instanceId, uri, headers);
+  String cacheKey(String instanceId) => _imageKey(instanceId, uri, headers, decrypt);
 }
 
 abstract interface class MangaRemoteVaultPort {

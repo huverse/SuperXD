@@ -129,7 +129,9 @@ Future<Object?> _call(
   if (method == 'image') {
     final page = manifest.decodePage(input);
     final resolved = await executor.resolveImage(request, package, source, page, preferences: preferences);
-    final bytes = await executor.image(request, package, source, resolved.uri, headers: resolved.headers);
+    final bytes = await executor.image(
+      request, package, source, resolved.uri, headers: resolved.headers, decrypt: resolved.decrypt,
+    );
     return {'bytes': bytes.length, 'sha256': sha256.convert(bytes).toString()};
   }
   final args = <String, Object?>{'preferences': preferences};
@@ -174,7 +176,7 @@ Future<Object?> _call(
     case 'resolveLink':
       decodeMangaScriptLink(manifest, value);
     case 'pages':
-      // decodePage 同时检查图片权限、请求头和 MangaImageDescrambleSpec.fromJson。
+      // decodePage 同时检查图片权限、请求头、解密和重组声明。
       decodeMangaScriptPages(manifest, value);
   }
   return value;
@@ -326,7 +328,9 @@ Future<Map<String, Object?>> runMangaCommand(List<String> arguments) async {
         'pages': result.length,
         'descramble': result.whereType<_Json>().where((page) => page['descramble'] != null).length,
       },
-      'result': result,
+      'result': method == 'pages' && result is List<Object?>
+          ? [for (final page in result) _pageSummary(page)]
+          : result,
     };
   } on MangaRemoteException {
     replay?.check();
@@ -334,6 +338,16 @@ Future<Map<String, Object?>> runMangaCommand(List<String> arguments) async {
   } finally {
     await executor.close();
   }
+}
+
+// 单步命令的结果会写入终端和构建日志。套件仍在内存里比较完整声明。
+Object? _pageSummary(Object? page) {
+  if (page is! _Json || page['decrypt'] is! _Json) return page;
+  final spec = page['decrypt'] as _Json;
+  return {
+    ...page,
+    'decrypt': {'algorithm': spec['algorithm'], 'ivPrefixBytes': spec['ivPrefixBytes']},
+  };
 }
 
 Future<void> main(List<String> arguments) async {

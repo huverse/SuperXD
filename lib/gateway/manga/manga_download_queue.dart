@@ -549,14 +549,14 @@ final class MangaDownloadQueue {
       if (pages.isEmpty || pages.length >= mangaLocalEntries) {
         throw const MangaRemoteException('章节页数异常', code: MangaErrorCode.corrupt);
       }
-      // 清单、请求头或解析方式变化时从头开始。未指定请求头的旧页面保持原有续传摘要。
+      // 清单、请求头、解密声明或解析方式变化时从头开始。旧页面保持原有续传摘要。
       final resolver = switch (source) {
         MangaImageResolver resolver when resolver.resolvesImages => resolver,
         _ => null,
       };
       initial = MangaPageLayouts.fromPages(pages);
       final addressHash = await sha256.bind(Stream.fromIterable(pages.map((page) =>
-          utf8.encode('${page.headers.isEmpty ? page.uri : page.cacheKey(job.instance)}\n')))).single;
+          utf8.encode('${page.headers.isEmpty && page.decrypt == null ? page.uri : page.cacheKey(job.instance)}\n')))).single;
       final revision = '$addressHash${initial == null ? '' : ':${initial.digest}'}${resolver == null ? '' : ':resolve'}';
       final count = await _store.resumePages(id, revision, cancel: job.signal.future);
       if (count > pages.length) throw const FormatException('续传页数异常');

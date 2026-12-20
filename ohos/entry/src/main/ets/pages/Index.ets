@@ -18,13 +18,16 @@ import {
 
 let storage = LocalStorage.getShared();
 const EVENT_BACK_PRESS = 'EVENT_BACK_PRESS';
+const FLOATING_BAR_HEIGHT = 56;
+const FLOATING_BAR_BOTTOM_MARGIN = 22;
+// 宿主额外容纳渐隐和高光，给 Flutter 的占位只算可见栏与底边距。
 const FLOATING_BAR_HOST_HEIGHT = 104;
 
 @Entry(storage)
 @Component
 struct Index {
   private context = getContext(this) as common.UIAbilityContext;
-  private tabsController: HdsTabsController = new HdsTabsController();
+  private tabsController?: HdsTabsController;
   @LocalStorageLink('viewId') viewId: string = '';
 
   @State tabMounted: boolean = false;
@@ -37,7 +40,7 @@ struct Index {
   @State tabInteractive: boolean = false;
   @State tabOpacity: number = 0;
   @State tabShown: boolean = false;
-  @State supportsFloatingHds: boolean = true;
+  @State supportsFloatingHds: boolean = false;
 
   @State pasteBtnId: string = '';
   @State pasteBtnMounted: boolean = false;
@@ -94,14 +97,16 @@ struct Index {
         this.tabOpacity = targetOpacity;
         this.tabShown = targetOpacity > 0;
       }
-      if (snapshot.mounted && selectedChanged) {
-        try {
-          this.tabsController.changeIndex(snapshot.selected);
-        } catch (_) {
+      if (snapshot.mounted && snapshot.supportsFloatingHds) {
+        if (!this.tabsController) {
+          this.tabsController = new HdsTabsController();
+        } else if (selectedChanged) {
+          try {
+            this.tabsController.changeIndex(snapshot.selected);
+          } catch (_) {
+          }
         }
-      }
-      if (snapshot.mounted) {
-        SuperXdTabBarCoordinator.getInstance().dispatchHeight(84);
+        SuperXdTabBarCoordinator.getInstance().dispatchHeight(FLOATING_BAR_HEIGHT + FLOATING_BAR_BOTTOM_MARGIN);
       }
     });
     SuperXdPasteButtonCoordinator.getInstance().setObserver((snapshot: SuperXdPasteButtonSnapshot) => {
@@ -151,7 +156,7 @@ struct Index {
                 : this.tabItems[index].symbol
             )
           )
-            .fontSize(22)
+            .fontSize('22vp')
             .fontColor([
               this.tabSelected === index
                 ? this.tabTintHex
@@ -174,7 +179,7 @@ struct Index {
                 : this.tabItems[index].symbol
             )
           )
-            .fontSize(22)
+            .fontSize('22vp')
             .fontColor([
               this.tabSelected === index
                 ? this.tabTintHex
@@ -189,7 +194,7 @@ struct Index {
               : this.tabItems[index].symbol
           )
         )
-          .fontSize(22)
+          .fontSize('22vp')
           .fontColor([
             this.tabSelected === index
               ? this.tabTintHex
@@ -197,8 +202,9 @@ struct Index {
           ])
       }
       Text(index < this.tabItems.length ? this.tabItems[index].title : '')
-        .fontSize(10)
-        .fontWeight(this.tabSelected === index ? FontWeight.Medium : FontWeight.Normal)
+        .fontSize(11)
+        .maxFontScale(1.3)
+        .fontWeight(this.tabSelected === index ? 600 : 400)
         .fontColor(
           this.tabSelected === index
             ? this.tabTintHex
@@ -235,10 +241,13 @@ struct Index {
           .vertical(false)
           .barPosition(BarPosition.End)
           .barOverlap(true)
+          .barHeight(FLOATING_BAR_HEIGHT)
           .scrollable(false)
           .animationDuration(0)
           .barFloatingStyle({
-            barBottomMargin: 22,
+            barWidth: { smallWidth: 320, mediumWidth: 344, largeWidth: 376 },
+            barBottomMargin: FLOATING_BAR_BOTTOM_MARGIN,
+            gradientMask: { maskHeight: 92 },
             adaptToHandedness: true,
             thermoCtrl: true,
             systemMaterialEffect: {
@@ -270,10 +279,6 @@ struct Index {
         .visibility(this.tabShown ? Visibility.Visible : Visibility.Hidden)
         .enabled(this.tabVisible && this.tabOpacity >= 0.5 && this.tabInteractive)
         .hitTestBehavior(this.tabVisible && this.tabOpacity >= 0.5 && this.tabInteractive ? HitTestMode.Default : HitTestMode.None)
-        .onAreaChange((_oldArea: Area, newArea: Area) => {
-          const h = typeof newArea.height === 'number' ? newArea.height : FLOATING_BAR_HOST_HEIGHT;
-          SuperXdTabBarCoordinator.getInstance().dispatchHeight(h);
-        })
       }
 
       if (this.pasteBtnMounted && this.pasteBtnVisible) {

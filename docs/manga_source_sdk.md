@@ -142,6 +142,12 @@ dart run tool/manga_runner.dart "$DEMO"
 - `chapters[].scanlator` 是汉化组或分组名，例如“默认”“单行本”“番外”。缺失或为 `null` 时兼容 `group`。使用最长 120 字符的纯文本，去除首尾空白后为空则视为未分组。同步时按章节键更新分组，详情页可按组筛选。
 - 封面与页面均可返回绝对 HTTPS 地址字符串或 `{url,headers?}`。`uri` 可代替 `url`，二者只填一个。单张封面最多 8 MiB，直接给出最终地址，封面不调用 `resolveImage`。页面还可加 `descramble`，由宿主根据图像尺寸核验并重组。`resolveImage` 返回的同名请求头和分块声明覆盖页面原有值。发送前按最终地址校验合并后的请求头，越权时拒绝取图。
 
+### 加密图片
+
+- `pages` 的每页对象可附带 `decrypt: {algorithm: 'aes-cbc', key: 'demo', ivPrefixBytes: 16}`。`resolveImage` 也可返回该字段，提供时整体覆盖原声明，省略时沿用原声明。
+- `key` 和 `keyBase64` 只填一个。`key` 为非空字符串，按 UTF-8 编码后取前 32 字节，不足时在末尾补零。`keyBase64` 使用规范标准 Base64，解码后必须为 16、24 或 32 字节。
+- 响应体最多 32 MiB，前 16 字节是 IV，后接 AES-CBC 密文，填充为 PKCS#7。宿主识别到明文图片头时跳过解密。在线阅读和下载均在解密后验图，再按可选的 `descramble` 重组。缓存和离线 CBZ 只保存解密后的图片，不保存密钥。
+
 ### 粘贴链接
 
 - 目录和全局搜源会识别去掉首尾空白后的 HTTP 或 HTTPS 链接。只有无用户信息的 HTTPS 链接才可能进入 `resolveLink(input, state)`，且必须声明该能力并命中一条 `metadata` 的主机与端口。子域按 `includeSubdomains` 授权。页面路径可以与 API 不同，实际请求仍检查路径、方法与用途。未命中返回空页，不把链接交给关键词搜索或自托管书库。
@@ -201,7 +207,7 @@ const filters = () => done([{
 
 - 只传 `--suite 目录/samples/suite.json` 时从上一级插件目录加载源码，其他位置的套件需另给 `--dir` 或 `--pkg`。套件中每个 `scenario` 独立运行，`source` 省略时选清单第一个图源。`calls` 和 `requests` 分别按顺序执行和消费。回放固定 `Date.now()` 和 `Math.random()`，同一场景内的请求共享限频窗口。
 - 请求匹配 `method`、完整 `url`、`body`（默认空串）和给定的请求头。`response` 必填 `status`，可附 `headers`，正文选 UTF-8 的 `body` 或二进制的 `bodyBase64`。缺少或多余的请求都会报错。
-- 调用用 `expect` 精确比较结果，或用 `failure` 断言错误码。`"failure":"NeedInteraction"` 匹配带验证标记的交互请求。`image` 输入页面对象并按需执行 `resolveImage`，期望值包含 `bytes` 字节数和 `sha256` 小写十六进制摘要。
+- 调用用 `expect` 精确比较结果，或用 `failure` 断言错误码。`"failure":"NeedInteraction"` 匹配带验证标记的交互请求。`image` 输入页面对象并按需执行 `resolveImage`，期望值包含解密后、分块重组前的 `bytes` 字节数和 `sha256` 小写十六进制摘要。
 - 单步调试时，`--fixture` 可直接使用上例 `scenarios[0]` 的对象，仅需保留 `requests` 数组。只有显式使用 `--live` 才发真实 HTTPS 请求，不能与 `--fixture` 并用。未指定二者时只运行无需请求的操作。实测仅连接已获授权的服务，分享结果前移除临时链接、`authorization`、签名头等敏感数据。
 
 ```sh
@@ -213,7 +219,7 @@ dart run tool/manga_plugin_pack.dart "$DEMO" "$WORK/packages/demo.sxdmanga"
 dart run tool/manga_runner.dart --pkg "$WORK/packages/demo.sxdmanga" --suite "$DEMO/samples/suite.json"
 ```
 
-- `--op` 支持 `popular`、`latest`、`search`、`filters`、`resolveLink`、`details`、`chapters`、`pages` 和 `image`。搜索词、游标、图片地址分别用 `--query`、`--cursor`、`--image-url`。可重复使用 `--pref key=value` 和 `--filter key=value` 传清单已声明的普通偏好和筛选值。结果 JSON 包括耗时，`pages` 还报告页数与重组页数。
+- `--op` 支持 `popular`、`latest`、`search`、`filters`、`resolveLink`、`details`、`chapters`、`pages` 和 `image`。搜索词、游标、图片地址分别用 `--query`、`--cursor`、`--image-url`。可重复使用 `--pref key=value` 和 `--filter key=value` 传清单已声明的普通偏好和筛选值。结果 JSON 包括耗时，`pages` 还报告页数与重组页数。单步输出的 `decrypt` 只保留算法与 IV 前缀长度，省略密钥。
 
 ## 签发与验签
 

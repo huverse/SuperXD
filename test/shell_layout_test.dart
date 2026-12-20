@@ -19,13 +19,16 @@ import 'package:superxd/theme/animated_branches.dart';
 import 'package:superxd/page/section_pages.dart';
 import 'package:superxd/page/shell_page.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/status_bar_scroll.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'fixture_campus_gateway.dart';
+import 'form_layout_support.dart';
 import 'page_fixture_support.dart';
+import 'text_fit_support.dart';
 
 class _Probe extends StatefulWidget {
   const _Probe();
@@ -45,7 +48,7 @@ class _ProbeState extends State<_Probe> {
   @override
   Widget build(BuildContext context) {
     _Probe.inset = MediaQuery.paddingOf(context).bottom;
-    return const SizedBox.expand(key: ValueKey('probe'));
+    return const ColoredBox(key: ValueKey('probe'), color: Colors.transparent, child: SizedBox.expand());
   }
 }
 
@@ -123,6 +126,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(NativeTabBar), findsOneWidget);
     expect(find.byType(DragNavigationBar), findsNothing);
+    expect(find.byType(CampusBottomBarMask), findsNothing);
+    expect(NativeTabBar.hdsHeight, 56 + 22);
+    expect(_Probe.inset, tester.getSize(find.byType(NativeTabBar)).height + 12);
     expect(_Probe.created, 1);
     await tester.pumpWidget(const SizedBox());
   });
@@ -159,24 +165,50 @@ void main() {
     });
   }
 
-  testWidgets('内容层铺到屏幕底部并以底栏占位作为底部安全区', (tester) async {
-    await tester.binding.setSurfaceSize(const Size(400, 800));
+  testWidgets('主壳按实际宽度居中，底栏避开手势区，内容铺到底并另留 12dp', (tester) async {
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(MaterialApp.router(theme: campusTheme(), routerConfig: _router()));
-    await tester.pumpAndSettle();
-    expect(tester.getBottomLeft(find.byKey(const ValueKey('probe'))).dy, 800);
-    // 底栏58+8（11-26 由 72 压到 58，人工决策见 shell_page.dart 的 DragNavigationBar），距安全区12，上方留12；测试视图无系统安全区。
-    expect(_Probe.inset, 58 + 8 + 12 + 12);
-    // 选中胶囊贴着栏的上下沿：玻璃边到胶囊 4，胶囊高 58（图标 24、间距 2、文字一行 20，上下各留 6）。
-    final capsule = tester.getRect(find.byKey(const ValueKey('navigation-capsule')));
-    final bar = tester.getRect(find.byType(DragNavigationBar));
-    expect((capsule.height, capsule.top - bar.top, bar.bottom - capsule.bottom), (58, 4, 4));
+    final router = _router();
+    addTearDown(router.dispose);
+    for (final (width, safe, barWidth, offset) in const [
+      (360.0, 0.0, 312.0, 22.0),
+      (411.0, 16.0, 328.0, 24.0),
+      (1280.0, 24.0, 328.0, 32.0),
+    ]) {
+      await tester.binding.setSurfaceSize(Size(width, 800));
+      final insets = EdgeInsets.only(bottom: safe);
+      await tester.pumpWidget(MaterialApp.router(
+        theme: campusTheme(), routerConfig: router,
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(padding: insets, viewPadding: insets),
+          child: child!,
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final probe = find.byKey(const ValueKey('probe'));
+      expect(tester.getBottomLeft(probe).dy, 800);
+      final capsule = tester.getRect(find.byKey(const ValueKey('navigation-capsule')));
+      final bar = tester.getRect(find.byType(DragNavigationBar));
+      expect(bar, Rect.fromLTWH((width - barWidth) / 2, 800 - offset - 56, barWidth, 56));
+      expect((capsule.height, capsule.top - bar.top, bar.bottom - capsule.bottom), (50, 3, 3));
+      expect(_Probe.inset, 800 - bar.top + 12);
+      final mask = find.byType(CampusBottomBarMask);
+      expect(tester.getRect(mask), Rect.fromLTWH(0, 708, width, 92));
+      expect(probe.hitTestable(at: const Alignment(-.95, .88)), findsOneWidget, reason: '托底在底栏两侧点穿');
+      expect(probe.hitTestable(at: const Alignment(0, .98)), findsOneWidget, reason: '托底在底栏下方点穿');
+    }
+    final mask = find.byType(CampusBottomBarMask);
+    final box = tester.widget<DecoratedBox>(find.descendant(of: mask, matching: find.byType(DecoratedBox)));
+    final gradient = (box.decoration as BoxDecoration).gradient! as LinearGradient;
+    expect((gradient.begin, gradient.end), (Alignment.topCenter, Alignment.bottomCenter));
+    expect(gradient.colors.map((color) => color.a), [0, .42, .72]);
+    expect(find.descendant(of: mask, matching: find.byType(BackdropFilter)), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
   // 人工决策见 shell_page.dart 的 DragNavigationBar（11-25 用户截图：有的手机上底栏过高，原来栏高 = 72 × 字号倍数）。
   testWidgets('大字号下底栏只按文字那一行长、字最多放大 1.3 倍，图标不变；各页的底部安全区跟着栏的实际高度', (tester) async {
-    await tester.binding.setSurfaceSize(const Size(400, 800));
+    await loadCampusFonts(tester);
+    await tester.binding.setSurfaceSize(const Size(360, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final bar = find.byType(DragNavigationBar);
     Future<double> heightAt(double scale) async {
@@ -188,17 +220,85 @@ void main() {
       ));
       await tester.pumpAndSettle();
       final height = tester.getSize(bar).height;
-      expect(_Probe.inset, height + 12 + 12, reason: '各页的底部安全区 = 栏（含上下各 4）+ 离底 12 + 上方 12');
-      expect(tester.getSize(find.descendant(of: bar, matching: find.byType(CampusMorphIcon)).first).height, 24, reason: '图标不随字号放大');
-      expect(tester.renderObject<RenderParagraph>(find.descendant(of: bar, matching: find.text('今天'))).textScaler.scale(14), closeTo(14 * (scale > 1.3 ? 1.3 : scale), .01));
+      expect(_Probe.inset, height + 22 + 12);
+      expect(tester.getSize(bar).width, scale > 1 ? 328 : 312);
+      final icon = tester.getRect(find.descendant(of: bar, matching: find.byType(CampusMorphIcon)).first);
+      expect(icon.size, const Size.square(22), reason: '图标不随字号放大');
+      final label = find.descendant(of: bar, matching: find.text('今天'));
+      expect(tester.getTopLeft(label).dy - icon.bottom, inInclusiveRange(2.5, 3));
+      expect(tester.widget<Text>(label).style!.fontWeight, FontWeight.w600);
+      expect(tester.widget<Text>(find.text('服务')).style!.fontWeight, FontWeight.w400);
+      final paragraph = tester.renderObject<RenderParagraph>(label);
+      expect(paragraph.text.style!.fontSize, 11);
+      expect(paragraph.textScaler.scale(11), closeTo(11 * (scale > 1.3 ? 1.3 : scale), .01));
+      expect(paragraph.didExceedMaxLines, isFalse);
       return height;
     }
 
     final standard = await heightAt(1), large = await heightAt(1.3), huge = await heightAt(2);
-    expect(standard, 58 + 8, reason: '标准字号下整栏 66（11-26 由 80 压下来）');
-    expect(large - standard, inInclusiveRange(1, 20 * .3 + 1), reason: '只多出文字那一行（行高 20 的三成），11-25 之前多出 72 的三成');
+    expect(standard, 56);
+    expect(large - standard, inInclusiveRange(1, 14 * .3 + 1), reason: '只多出文字那一行');
     expect(huge, large, reason: '字最多放大 1.3 倍，原来 2 倍字号下栏高 152');
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('五栏窄屏大字和横屏居中，角标和圆点靠图标右上，操作条可加宽', (tester) async {
+    await loadCampusFonts(tester);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    for (final (width, scale, expected, replace) in const [
+      (360.0, 1.3, 328.0, false),
+      (411.0, 1.0, 376.0, false),
+      (1280.0, 1.0, 376.0, false),
+      (1280.0, 1.0, 620.0, true),
+    ]) {
+      tester.view.physicalSize = Size(width, 800);
+      final unread = scale > 1 ? 123 : 3;
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MediaQuery(
+        data: MediaQueryData(size: Size(width, 800), textScaler: TextScaler.linear(scale)),
+        child: Scaffold(body: Stack(children: [
+          CampusFloatingBar(
+            count: 5, keyboard: false, replacement: replace,
+            child: CampusNavigationBar(
+              items: [
+                const CampusNavItem(label: '书架', icon: CampusIcons.library),
+                CampusNavItem(label: '更新', icon: CampusIcons.reminder, badge: unread),
+                const CampusNavItem(label: '历史', icon: CampusIcons.history),
+                const CampusNavItem(label: '浏览', icon: CampusIcons.compass),
+                const CampusNavItem(label: '更多', icon: CampusIcons.manage, dot: true),
+              ],
+              selected: 0, onSelected: (_) {},
+              replacement: const Center(child: Text('管理')), showReplacement: replace,
+            ),
+          ),
+        ])),
+      )));
+      await tester.pumpAndSettle();
+      final bar = tester.getRect(find.byType(CampusNavigationBar));
+      expect(bar.width, expected);
+      expect(bar.center.dx, width / 2);
+      expect(bar.bottom, 778);
+      expect(scanTexts(tester), isEmpty);
+      if (replace) {
+        expect(find.text('管理'), findsOneWidget);
+        continue;
+      }
+      final count = find.text(unread > 99 ? '99+' : '3');
+      final badge = tester.getRect(find.ancestor(of: count, matching: find.byType(Container)).first);
+      if (unread == 3) expect(badge.size, const Size.square(16));
+      expect(tester.widget<Text>(count).style!.fontSize, 10);
+      expect(find.bySemanticsLabel('更新，$unread 条未读'), findsOneWidget);
+      final dot = tester.getRect(find.byWidgetPredicate((widget) =>
+          widget is DecoratedBox && widget.decoration is BoxDecoration && (widget.decoration as BoxDecoration).shape == BoxShape.circle));
+      expect(dot.size, const Size.square(7));
+      for (final (mark, index) in [(badge, 1), (dot, 4)]) {
+        final icon = tester.getRect(find.byType(CampusIcon).at(index));
+        expect(mark.contains(icon.topRight), isTrue);
+        expect(mark.top, greaterThanOrEqualTo(bar.top));
+        expect(mark.bottom, lessThan(icon.bottom));
+      }
+      expect(tester.takeException(), isNull);
+    }
   });
 
   testWidgets('同类的外框（底栏根页的大标题顶栏、分段控件）标准字号下不变，大字号下只按文字长、不按字号倍数放大', (tester) async {
@@ -247,6 +347,7 @@ void main() {
     tester.view.viewInsets = const FakeViewPadding(bottom: 600);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('navigation-capsule')), findsNothing);
+    expect(find.byType(CampusBottomBarMask), findsNothing);
     expect(_Probe.inset, 0);
     tester.view.resetViewInsets();
     await tester.pumpAndSettle();
@@ -336,8 +437,7 @@ void main() {
     expect(find.byType(DragNavigationBar), findsOneWidget);
     expect(find.byType(NativeTabBar), findsNothing);
     expect(calls, isEmpty, reason: '旧系统不挂系统底栏');
-    // 同安卓：底栏58+8，距安全区12，上方留12。
-    expect(_Probe.inset, 58 + 8 + 12 + 12);
+    expect(_Probe.inset, 56 + 22 + 12);
     showCampusToast(tester.element(find.byKey(const ValueKey('probe'))), '已复制');
     await tester.pumpAndSettle();
     expect(tester.getBottomLeft(find.text('已复制')).dy, lessThanOrEqualTo(tester.getTopLeft(find.byType(DragNavigationBar)).dy - 12));

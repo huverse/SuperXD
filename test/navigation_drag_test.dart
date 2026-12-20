@@ -83,6 +83,52 @@ void main() {
     await tester.pumpAndSettle();expect(tester.getCenter(_capsule).dx, closeTo(second.dx, .1));expect(changes,[1]);
   });
 
+  testWidgets('光随指动与吸附动画逐帧复用图文，拖过分界只刷新切换的两项', (tester) async {
+    campusGlassReady.value = true;
+    addTearDown(() => campusGlassReady.value = false);
+    final changes = <int>[];
+    await _mount(tester, changes);
+    List<(CampusMorphIcon, Text)> items() {
+      final icons = tester.widgetList<CampusMorphIcon>(find.byType(CampusMorphIcon)).toList();
+      final labels = tester.widgetList<Text>(find.byType(Text)).toList();
+      return [for (var index = 0; index < 4; index++) (icons[index], labels[index])];
+    }
+    final start = tester.getCenter(find.text('今天'));
+    final second = tester.getCenter(find.text('服务'));
+    final initial = items();
+    final drag = await tester.startGesture(start);
+    await tester.pump(const Duration(milliseconds: 32));
+    await drag.moveTo(Offset.lerp(start, second, .32)!);
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(items(), initial);
+    await drag.moveTo(Offset.lerp(start, second, .75)!);
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(tester.widget<Text>(find.text('服务')).style!.fontWeight, FontWeight.w600);
+    final moved = items();
+    expect(moved.skip(2), initial.skip(2), reason: '拖动预览今天→服务时复用消息、我的');
+    expect(moved[0].$1.selected, isTrue, reason: '预览只改颜色，松手才切换图标');
+    await drag.moveTo(Offset.lerp(start, second, .85)!);
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(items(), moved);
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(changes, [1]);
+    final beforeTap = items();
+    await tester.tap(find.text('我的'));
+    await tester.pump();
+    final committed = items();
+    expect(committed[0], beforeTap[0]);
+    expect(committed[2], beforeTap[2]);
+    expect(committed.map((item) => item.$1.selected), [false, false, false, true]);
+    for (var frame = 0; frame < 8; frame++) {
+      await tester.pump(const Duration(milliseconds: 24));
+      expect(items(), committed);
+      expect(find.byType(BackdropFilter), findsOneWidget);
+    }
+    await tester.pumpAndSettle();
+    expect(changes, [1, 3]);
+  });
+
   testWidgets('取消不同于栏外松手，第二个指针不能结束第一指针拖动', (tester) async {
     final changes = <int>[];await _mount(tester, changes);
     final start = tester.getCenter(find.text('今天')), end = tester.getCenter(find.text('我的'));
