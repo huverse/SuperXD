@@ -928,7 +928,7 @@ class CinemaSettingRow<T> extends StatelessWidget {
             }
           : null,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.medium),
+        padding: const EdgeInsets.all(CampusGap.large),
         child: Row(
           children: [
             Text(label, style: text.bodyLarge?.copyWith(color: enabled ? null : muted)),

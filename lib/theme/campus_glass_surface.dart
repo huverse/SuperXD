@@ -185,7 +185,11 @@ class CampusOverlayGlass extends StatelessWidget {
           opaque: opaque,
           child: ClipRSuperellipse(
             borderRadius: BorderRadius.circular(radius),
-            child: Material(type: MaterialType.transparency, child: child),
+            // 弹层会捕获来源处的主题，避免把分组卡片的直边接缝带进选项列表。
+            child: ListTileTheme(
+              data: Theme.of(context).listTileTheme,
+              child: Material(type: MaterialType.transparency, child: child),
+            ),
           ),
         );
         if (opaque) {

@@ -452,6 +452,7 @@ class _ZhuliPageState extends State<ZhuliPage> {
                 for (final entry in shown)
                   InkWell(
                     key: ValueKey(entry.id),
+                    borderRadius: BorderRadius.circular(CampusGap.medium),
                     onTap: () => unawaited(_openBath(entry.id)),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(vertical: CampusGap.small),

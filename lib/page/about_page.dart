@@ -178,7 +178,7 @@ class _AboutPageState extends State<AboutPage> {
             },
           )),
           if (widget.updates case final updates?) ...[
-            CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: ListenableBuilder(
+            CampusSurface(padding: EdgeInsets.zero, child: ListenableBuilder(
               listenable: updates,
               builder: (context, _) {
                 final status = _updateStatus(updates);
@@ -195,20 +195,20 @@ class _AboutPageState extends State<AboutPage> {
             ListenableBuilder(
               listenable: health,
               builder: (context, _) => health.feedbackOpen
-                  ? Padding(padding: const EdgeInsets.only(bottom: 16), child: CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: row(CampusIcons.thumbsUp, '新版本反馈', () => _feedback(health))))
+                  ? Padding(padding: const EdgeInsets.only(bottom: 16), child: CampusSurface(padding: EdgeInsets.zero, child: row(CampusIcons.thumbsUp, '新版本反馈', () => _feedback(health))))
                   : const SizedBox.shrink(),
             ),
-          CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
+          CampusSurface(padding: EdgeInsets.zero, child: Column(children: [
             row(CampusIcons.terms, '用户协议', () => context.push('/legal/service')),
             row(CampusIcons.privacy, '隐私政策', () => context.push('/legal/privacy')),
           ])),
           const SizedBox(height: 16),
           // 开屏画作：看全部画作、存原图到相册（人工决策见 painting_splash.dart）。
           if (widget.paintings case final paintings? when paintings.paintings.isNotEmpty) ...[
-            CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: row(CampusIcons.images, '开屏画作', () => Navigator.push(context, CampusPageRoute<void>(name: 'PaintingsPage', builder: (context) => PaintingsPage(gallery: paintings))))),
+            CampusSurface(padding: EdgeInsets.zero, child: row(CampusIcons.images, '开屏画作', () => Navigator.push(context, CampusPageRoute<void>(name: 'PaintingsPage', builder: (context) => PaintingsPage(gallery: paintings))))),
             const SizedBox(height: 16),
           ],
-          CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
+          CampusSurface(padding: EdgeInsets.zero, child: Column(children: [
             row(CampusIcons.info, '开源许可', () => Navigator.push(context, CampusPageRoute<void>(name: 'ThirdPartyPage', builder: (context) => const ThirdPartyPage()))),
             row(CampusIcons.sourceCode, '源代码', () => _open(sourceRepositoryUrl), external: true),
             row(CampusIcons.feedback, '反馈问题', () => _open('$sourceRepositoryUrl/issues'), external: true),
@@ -220,7 +220,7 @@ class _AboutPageState extends State<AboutPage> {
                 builder: (context, _) => developer.enabled
                     ? Padding(
                         padding: const EdgeInsets.only(top: 16),
-                        child: CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: row(
+                        child: CampusSurface(padding: EdgeInsets.zero, child: row(
                           CampusIcons.developer,
                           '开发者选项',
                           () => Navigator.push(context, CampusPageRoute<void>(name: 'DeveloperPage', builder: (context) => DeveloperPage(developer: developer, logs: logs))),

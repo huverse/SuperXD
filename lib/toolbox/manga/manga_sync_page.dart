@@ -393,7 +393,10 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
             if (open)
               Padding(
                 padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
-                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children),
+                child: ListTileTheme(
+                  data: Theme.of(context).listTileTheme,
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children),
+                ),
               ),
           ],
         ),

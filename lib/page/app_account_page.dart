@@ -202,7 +202,7 @@ class _AppAccountPageState extends State<AppAccountPage> {
         ),
     ];
     if (rows.isEmpty) return const [];
-    return [CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: rows)), const Padding(padding: EdgeInsets.only(top: 16))];
+    return [CampusSurface(padding: EdgeInsets.zero, child: Column(children: rows)), const Padding(padding: EdgeInsets.only(top: 16))];
   }
 
   // 联网偏好：改为仅本机先确认写明关掉哪些、本机都留着；改回联网不用确认。组标题是读屏的小节标题。
@@ -355,7 +355,7 @@ class _AppAccountPageState extends State<AppAccountPage> {
         Expanded(child: Text(_accounts.username!, style: Theme.of(context).textTheme.titleLarge)),
       ])),
       const SizedBox(height: 16),
-      CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
+      CampusSurface(padding: EdgeInsets.zero, child: Column(children: [
         ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.lock), trailing: const CampusIcon(CampusIcons.next), title: const Text('修改密码'), enabled: enabled, onTap: _changePassword),
         ListTile(contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.key), trailing: const CampusIcon(CampusIcons.next), title: const Text('换新的恢复码'), enabled: enabled, onTap: _renewRecoveryCode),
         ListTile(
@@ -387,7 +387,7 @@ class _DangerRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final danger = CampusPalette.of(context).danger;
-    return CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: ListTile(
+    return CampusSurface(padding: EdgeInsets.zero, child: ListTile(
       contentPadding: const EdgeInsets.symmetric(horizontal: 20), enabled: enabled, onTap: onTap,
       title: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
         CampusIcon(icon, color: danger), const SizedBox(width: CampusGap.small),

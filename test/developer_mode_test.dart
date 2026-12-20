@@ -287,6 +287,7 @@ void main() {
     await tester.runAsync(logs.flush);
     await pumpAbout(tester, developer);
     await tester.scrollUntilVisible(find.text('开发者选项'), 100);
+    await tester.pumpAndSettle();
     await tester.tap(find.text('开发者选项'));
     await tester.pumpAndSettle();
     expect(find.byType(DeveloperPage), findsOneWidget);

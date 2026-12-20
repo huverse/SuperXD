@@ -110,7 +110,7 @@ class _ReaderGlobalState extends _SettingsState<MangaReaderGlobalSettingsPage, M
     for (final section in MangaReaderSettingsSection.values) ...[
       MangaDateHeader(section.label),
       CampusSurface(
-        padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.small, CampusGap.large, CampusGap.large),
+        padding: EdgeInsets.zero,
         child: MangaReaderSettingsGroup(section: section, preferences: data, onChanged: _change),
       ),
     ],

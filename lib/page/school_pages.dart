@@ -237,7 +237,7 @@ class _SchoolPickerPageState extends State<SchoolPickerPage> {
                 ],
                 if (addable || browse) ...[
                   const SliverToBoxAdapter(child: SizedBox(height: CampusGap.large)),
-                  SliverToBoxAdapter(child: CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
+                  SliverToBoxAdapter(child: CampusSurface(padding: EdgeInsets.zero, child: Column(children: [
                     if (addable) ListTile(
                       contentPadding: const EdgeInsets.symmetric(horizontal: 20),
                       leading: const CampusIcon(CampusIcons.add),
@@ -283,36 +283,31 @@ class _SchoolRow extends StatelessWidget {
     final download = onDownload;
     final disabled = entry.availability == EduSchoolAvailability.incompatible;
     final secondary = TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant);
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8),
-      child: Material(type: MaterialType.transparency, child: ListTile(
-        selected: selected,
-        tileColor: selected ? colors.selectedFill : null,
-        selectedTileColor: colors.selectedFill,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        contentPadding: const EdgeInsets.symmetric(horizontal: 12),
-        title: Text(entry.profile.name, style: TextStyle(color: disabled ? colors.onSurfaceVariant : selected ? colors.primary : colors.onSurface, fontWeight: selected ? FontWeight.w600 : null)),
-        subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          for (final (index, line) in lines.indexed) ...[
-            if (index > 0) const SizedBox(height: CampusGap.hairline),
-            DotSeparatedText(line, style: secondary),
-          ],
-          if (entry.unreviewed) ...[const SizedBox(height: CampusGap.hairline), unreviewedPluginLine()],
-          ?progress,
-        ]),
-        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-          // [人工决策-2026-12-03 17:58:14] 当前所选不再画对勾（用户看效果图时说对勾有点冗余，改 12-02 18:29:56 那条的「加对勾」）：
-          // 浅激活色底加主色加粗已经表明选中，读屏照旧念已选中（ListTile.selected）；高对比度下浅底不够明显才补对勾，同选择标签 CampusGlassChip。
-          if (selected && MediaQuery.highContrastOf(context)) CampusIcon(CampusIcons.check, color: colors.primary),
-          if (removing)
-            Semantics(label: '正在删除', child: const SizedBox.square(dimension: 48, child: Center(child: CampusLoader(size: 24))))
-          else if (manage != null)
-            Builder(builder: (anchor) => IconButton(tooltip: '更多', onPressed: () => manage(anchor), icon: CampusIcon(CampusIcons.manage, color: colors.onSurfaceVariant)))
-          else if (download != null)
-            IconButton(tooltip: '下载', onPressed: download, icon: CampusIcon(CampusIcons.download, color: colors.primary)),
-        ]),
-        onTap: removing ? null : onTap,
-      )),
+    return ListTile(
+      selected: selected,
+      selectedTileColor: colors.selectedFill,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+      title: Text(entry.profile.name, style: TextStyle(color: disabled ? colors.onSurfaceVariant : selected ? colors.primary : colors.onSurface, fontWeight: selected ? FontWeight.w600 : null)),
+      subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        for (final (index, line) in lines.indexed) ...[
+          if (index > 0) const SizedBox(height: CampusGap.hairline),
+          DotSeparatedText(line, style: secondary),
+        ],
+        if (entry.unreviewed) ...[const SizedBox(height: CampusGap.hairline), unreviewedPluginLine()],
+        ?progress,
+      ]),
+      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+        // [人工决策-2026-12-03 17:58:14] 当前所选不再画对勾（用户看效果图时说对勾有点冗余，改 12-02 18:29:56 那条的「加对勾」）：
+        // 浅激活色底加主色加粗已经表明选中，读屏照旧念已选中（ListTile.selected）；高对比度下浅底不够明显才补对勾，同选择标签 CampusGlassChip。
+        if (selected && MediaQuery.highContrastOf(context)) CampusIcon(CampusIcons.check, color: colors.primary),
+        if (removing)
+          Semantics(label: '正在删除', child: const SizedBox.square(dimension: 48, child: Center(child: CampusLoader(size: 24))))
+        else if (manage != null)
+          Builder(builder: (anchor) => IconButton(tooltip: '更多', onPressed: () => manage(anchor), icon: CampusIcon(CampusIcons.manage, color: colors.onSurfaceVariant)))
+        else if (download != null)
+          IconButton(tooltip: '下载', onPressed: download, icon: CampusIcon(CampusIcons.download, color: colors.primary)),
+      ]),
+      onTap: removing ? null : onTap,
     );
   }
 }

@@ -6,6 +6,7 @@ import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/short_video/parse_source.dart';
 import 'package:superxd/toolbox/short_video/short_video_store.dart';
@@ -38,10 +39,12 @@ class ParseHistoryTile extends StatelessWidget {
     // 视频解析页 5 条最近历史可省去 ~100 个中间元素节点并保持相同间距、字号与 ≥56dp 触区。
     return InkWell(
       onTap: onTap,
+      // 最近解析由分组卡片裁首尾，全部历史逐行使用列表主题的圆角。
+      customBorder: ListTileTheme.of(context).shape,
       child: ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 56),
         child: Padding(
-          padding: EdgeInsets.fromLTRB(16, 10, trailing == null ? 16 : 8, 10),
+          padding: EdgeInsets.fromLTRB(CampusGap.large, CampusGap.medium, trailing == null ? CampusGap.large : CampusGap.small, CampusGap.medium),
           child: Row(
             children: [
               CampusIcon(gallery ? CampusIcons.images : CampusIcons.video, color: palette.onSurfaceVariant),

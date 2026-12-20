@@ -14,6 +14,7 @@ import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_batch.dart';
@@ -1227,10 +1228,12 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
       ChaoxingTargetState.signing => '签到中',
       ChaoxingTargetState.succeeded || ChaoxingTargetState.failed => target.message ?? '',
     };
+    final showInput = target.selected && !target.done && (_needsPhoto || _needsFace);
+    final showFailure = target.state == ChaoxingTargetState.failed || target.state == ChaoxingTargetState.idle && target.needsRepair;
     return CampusSurface(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.fromLTRB(4, 8, 12, 8),
-      radius: 16,
+      margin: const EdgeInsets.only(bottom: CampusGap.small),
+      padding: EdgeInsets.zero,
+      radius: CampusGap.large,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1238,45 +1241,50 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
           MergeSemantics(
             child: InkWell(
               onTap: _busy || target.done ? null : () => setState(() => target.selected = !target.selected),
-              borderRadius: BorderRadius.circular(12),
-              child: Row(
-                children: [
-                  Checkbox(value: target.selected, onChanged: _busy || target.done ? null : (value) => setState(() => target.selected = value ?? false)),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          record.displayName,
-                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: palette.onSurface),
-                        ),
-                        // 没开签时只写例外（「主账号」「代签账号 · 固定随机设备码」，都没有就不占这一行），开签后这一行换成状态。
-                        if (target.state == ChaoxingTargetState.idle && statusText.isNotEmpty)
-                          DotSeparatedText(statusText, style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant))
-                        else if (target.state != ChaoxingTargetState.idle)
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  CampusGap.tight, CampusGap.small, CampusGap.medium,
+                  showInput || showFailure ? 0 : CampusGap.small,
+                ),
+                child: Row(
+                  children: [
+                    Checkbox(value: target.selected, onChanged: _busy || target.done ? null : (value) => setState(() => target.selected = value ?? false)),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
                           Text(
-                            statusText,
-                            style: TextStyle(fontSize: 14, color: target.state == ChaoxingTargetState.failed ? palette.danger : palette.onSurfaceVariant),
+                            record.displayName,
+                            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: palette.onSurface),
                           ),
-                      ],
+                          // 没开签时只写例外（「主账号」「代签账号 · 固定随机设备码」，都没有就不占这一行），开签后这一行换成状态。
+                          if (target.state == ChaoxingTargetState.idle && statusText.isNotEmpty)
+                            DotSeparatedText(statusText, style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant))
+                          else if (target.state != ChaoxingTargetState.idle)
+                            Text(
+                              statusText,
+                              style: TextStyle(fontSize: 14, color: target.state == ChaoxingTargetState.failed ? palette.danger : palette.onSurfaceVariant),
+                            ),
+                        ],
+                      ),
                     ),
-                  ),
-                  // 签到中的加载与签好的勾原地交替淡入，不突然换图。
-                  AnimatedSwitcher(
-                    duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 200),
-                    child: switch (target.state) {
-                      ChaoxingTargetState.signing => const CampusLoader(key: ValueKey('signing'), size: 20, delay: Duration.zero),
-                      ChaoxingTargetState.succeeded => const CampusIcon(CampusIcons.success, key: ValueKey('succeeded')),
-                      _ => const SizedBox.shrink(key: ValueKey('idle')),
-                    },
-                  ),
-                ],
+                    // 签到中的加载与签好的勾原地交替淡入，不突然换图。
+                    AnimatedSwitcher(
+                      duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 200),
+                      child: switch (target.state) {
+                        ChaoxingTargetState.signing => const CampusLoader(key: ValueKey('signing'), size: 20, delay: Duration.zero),
+                        ChaoxingTargetState.succeeded => const CampusIcon(CampusIcons.success, key: ValueKey('succeeded')),
+                        _ => const SizedBox.shrink(key: ValueKey('idle')),
+                      },
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
-          if (target.selected && !target.done && (_needsPhoto || _needsFace))
+          if (showInput)
             Padding(
-              padding: const EdgeInsets.only(left: 12, top: 4),
+              padding: const EdgeInsets.only(left: CampusGap.large, top: CampusGap.tight, right: CampusGap.medium),
               child: Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -1303,8 +1311,8 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
               ),
             ),
           // 登录已失效的人还没开签就给「重新登录」，不用等提交失败。
-          if (target.state == ChaoxingTargetState.failed || target.state == ChaoxingTargetState.idle && target.needsRepair)
-            _failureActions(palette, target, inline: true),
+          if (showFailure) _failureActions(palette, target, inline: true),
+          if (showInput || showFailure) const SizedBox(height: CampusGap.small),
         ],
       ),
     );
@@ -1312,7 +1320,9 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
 
   // 失败后的操作：会话失效先修复；签到前检查拦下的可以强制签到；其余可以重试。
   Widget _failureActions(CampusPalette palette, ChaoxingSignTarget target, {required bool inline}) => Padding(
-    padding: EdgeInsets.only(left: inline ? 12 : 0, top: inline ? 4 : 12),
+    padding: inline
+        ? const EdgeInsets.only(left: CampusGap.large, top: CampusGap.tight, right: CampusGap.medium)
+        : const EdgeInsets.only(top: CampusGap.medium),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [

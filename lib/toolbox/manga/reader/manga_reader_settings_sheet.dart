@@ -186,17 +186,33 @@ class MangaReaderSettingsGroup extends StatelessWidget {
   MangaReaderPreferences get _prefs => preferences;
 
   @override
-  Widget build(BuildContext context) => Column(
-    mainAxisSize: MainAxisSize.min,
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: switch (section) {
+  Widget build(BuildContext context) {
+    final rows = switch (section) {
       MangaReaderSettingsSection.mode => _mode(),
       MangaReaderSettingsSection.general => _general(context),
       MangaReaderSettingsSection.webtoon => _webtoon(),
       MangaReaderSettingsSection.chapters => _chapters(),
       MangaReaderSettingsSection.display => _display(),
-    },
-  );
+    };
+    // 阅读器弹层已留边。全局卡片里的开关整行可按，下拉框和滑杆单独留边。
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final (index, row) in rows.indexed)
+          if (controller != null || row is CampusSwitchTile)
+            row
+          else
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                CampusGap.large, index == 0 ? CampusGap.small : 0,
+                CampusGap.large, index + 1 == rows.length ? CampusGap.large : 0,
+              ),
+              child: row,
+            ),
+      ],
+    );
+  }
 
   Widget _field<T>(String label, T value, List<CampusMenuItem<T>> items, ValueChanged<T> change) => Builder(
     builder: (context) => Padding(
@@ -216,7 +232,7 @@ class MangaReaderSettingsGroup extends StatelessWidget {
     title: Text(label),
     leading: CampusIcon(icon),
     value: value,
-    contentPadding: EdgeInsets.zero,
+    contentPadding: controller == null ? const EdgeInsets.symmetric(horizontal: CampusGap.large) : EdgeInsets.zero,
     onChanged: change,
   );
 

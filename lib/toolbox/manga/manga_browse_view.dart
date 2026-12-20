@@ -380,7 +380,7 @@ class _BrowseState extends State<MangaBrowseView> {
       onTap: _busy != null ? null : () => _open(item),
       child: Container(
         constraints: const BoxConstraints(minHeight: 64),
-        padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.tight, CampusGap.tight, CampusGap.tight),
+        padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.small, CampusGap.tight, CampusGap.small),
         child: Row(
           children: [
             _glyph(item),
@@ -447,25 +447,28 @@ class _BrowseState extends State<MangaBrowseView> {
           const SizedBox(height: CampusGap.small),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
-            child: Row(
-              spacing: CampusGap.small,
-              children: [
-                for (final item in items)
-                  InkWell(
-                    onTap: () => _open(item),
-                    borderRadius: BorderRadius.circular(CampusGap.medium),
-                    child: SizedBox(
-                      width: 72,
-                      child: Column(
-                        children: [
-                          _glyph(item, size: 48),
-                          const SizedBox(height: CampusGap.tight),
-                          Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.bodyMedium),
-                        ],
+            child: Material(
+              type: MaterialType.transparency,
+              child: Row(
+                spacing: CampusGap.small,
+                children: [
+                  for (final item in items)
+                    InkWell(
+                      onTap: () => _open(item),
+                      borderRadius: BorderRadius.circular(CampusGap.medium),
+                      child: SizedBox(
+                        width: 72,
+                        child: Column(
+                          children: [
+                            _glyph(item, size: 48),
+                            const SizedBox(height: CampusGap.tight),
+                            Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.bodyMedium),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
         ],

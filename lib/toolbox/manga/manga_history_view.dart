@@ -325,14 +325,12 @@ Widget mangaActivityDays<T>(
           SliverToBoxAdapter(child: MangaDateHeader(dateLabel(entries.first))),
           CampusSliverCard(
             key: ValueKey(day),
-            inset: 0,
             sliver: CampusAnimatedSliverList<T>(
               items: entries,
               keyOf: (row) => ValueKey(id(row)),
               itemBuilder: (context, row, index, count) => CampusCardRow(
                 first: index == 0,
                 last: index == count - 1,
-                inset: 0,
                 child: builder(context, row),
               ),
             ),
@@ -405,20 +403,31 @@ class MangaActivityRow extends StatelessWidget {
                 button: true,
                 label: select == null ? '查看$title详情' : '切换选择$title',
                 container: true,
-                child: InkWell(
-                  onLongPress: onLongPress,
-                  onTap: select ?? () => Navigator.push(
-                    context,
-                    CampusPageRoute<void>(
-                      builder: (_) => MangaDetailPage(service: service, runtime: runtime, mangaId: mangaId),
-                    ),
-                  ),
-                  child: SizedBox(
-                    width: kMinInteractiveDimension,
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(horizontal: history ? 0 : CampusGap.tight),
-                      child: ExcludeSemantics(child: MangaCoverTile(path: coverPath, thumbnail: true)),
-                    ),
+                child: SizedBox(
+                  width: kMinInteractiveDimension,
+                  child: Stack(
+                    children: [
+                      Padding(
+                        padding: EdgeInsets.symmetric(horizontal: history ? 0 : CampusGap.tight),
+                        child: ExcludeSemantics(child: MangaCoverTile(path: coverPath, thumbnail: true)),
+                      ),
+                      // 封面不透明，按压层要在图上，并覆盖整个触区。
+                      Positioned.fill(
+                        child: Material(
+                          type: MaterialType.transparency,
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(CampusGap.small),
+                            onLongPress: onLongPress,
+                            onTap: select ?? () => Navigator.push(
+                              context,
+                              CampusPageRoute<void>(
+                                builder: (_) => MangaDetailPage(service: service, runtime: runtime, mangaId: mangaId),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),

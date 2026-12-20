@@ -274,8 +274,8 @@ class _AccountPageState extends State<AccountPage> {
             Expanded(child: AccountTitle(name: widget.name, detail: accountDetail(widget.session.gateway.activeSession), school: widget.session.gateway.activeSchool?.name ?? '')),
           ])),
           const SizedBox(height: 16),
-          // 多行卡片去掉横向内边距，行自带 20 边距：按下变暗时整行铺满卡片宽度，同 iOS 分组列表。
-          CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: [
+          // 留白放在行内，按压整行铺满卡片并贴合首尾圆角。
+          CampusSurface(padding: EdgeInsets.zero, child: Column(children: [
             // 记住账号：开着时点按关闭（删凭据）；关着时点按输密码核对后开启。
             ListTile(
               contentPadding: rowPadding, leading: const CampusIcon(CampusIcons.lock), title: const BalancedText('记住账号'),
@@ -305,11 +305,11 @@ class _AccountPageState extends State<AccountPage> {
           if (widget.schools case final schools?) ListenableBuilder(listenable: schools.changes, builder: (context, _) {
             final rows = _adapterRows(schools);
             if (rows.isEmpty) return const SizedBox.shrink();
-            return Padding(padding: const EdgeInsets.only(top: CampusGap.large), child: CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(children: rows)));
+            return Padding(padding: const EdgeInsets.only(top: CampusGap.large), child: CampusSurface(padding: EdgeInsets.zero, child: Column(children: rows)));
           }),
           // 应用账号不在这页（人工决策见「我的」页 MinePage 的 11-19 13:09:34 那条，取代 11-13 23:07:30 这页单独一组应用账号）。
           const SizedBox(height: 16),
-          CampusSurface(padding: const EdgeInsets.symmetric(vertical: 8), child: ListTile(
+          CampusSurface(padding: EdgeInsets.zero, child: ListTile(
             contentPadding: rowPadding, enabled: !_busy, onTap: _logout,
             title: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
               CampusIcon(CampusIcons.logout, color: colors.danger), const SizedBox(width: 8),

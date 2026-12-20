@@ -441,7 +441,11 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
     });
   }
 
-  Widget _panel({required Widget child}) => Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: CampusSurface(child: child));
+  Widget _panel({required Widget child, VoidCallback? onTap}) => CampusSurface(
+    margin: const EdgeInsets.symmetric(vertical: CampusGap.small),
+    onTap: onTap,
+    child: child,
+  );
 
   // [人工决策-2026-10-18 15:32:24] 筛选收成一行「搜索框 + 筛选按钮」，成绩类型、显示范围与排序放进弹层、点了就生效，改过几项写在按钮上（同 iOS 文件、App Store）；
   // 成绩按行列在一张分组卡里：课名与学分绩点在左、分数右侧大号（同银行流水、iOS 设置分组列表），课程代码只在详情里。
@@ -516,13 +520,11 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
   Widget _gradeSliver(List<GradeCourse> courses) => SliverPadding(
     padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
     sliver: CampusSliverCard(
-      inset: 6,
       sliver: SliverList.builder(
         itemCount: courses.length,
         itemBuilder: (context, index) => CampusCardRow(
           first: index == 0,
           last: index == courses.length - 1,
-          inset: 6,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -549,7 +551,7 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
       excludeSemantics: true,
       child: InkWell(
         onTap: () => _details(course),
-        child: Padding(padding: const EdgeInsets.fromLTRB(16, 10, 12, 10), child: Row(children: [
+        child: Padding(padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.medium, CampusGap.medium, CampusGap.medium), child: Row(children: [
           Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             BalancedText(course.courseName, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, height: 1.3, color: palette.onSurface)),
             const SizedBox(height: 2),
@@ -704,57 +706,53 @@ class _GradesPageState extends State<GradesPage> with SingleTickerProviderStateM
   String _termLabel(TermRef term) => RegExp(r'学年\s*(\S.*)$').firstMatch(term.label)?.group(1) ?? (term.label.isEmpty ? term.key : term.label);
 
   // 学年概览里的一个学期（点了切到这个学期的详情）。
-  Widget _overviewPanel(GradeTermOverview overview) =>
-    _panel(
-      child: InkWell(
-        onTap: () => _chooseTerm(overview.term),
-        child: Column(
-          crossAxisAlignment:
-              CrossAxisAlignment.stretch,
+  Widget _overviewPanel(GradeTermOverview overview) => _panel(
+    onTap: () => _chooseTerm(overview.term),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
           children: [
-            Row(
-              children: [
-                Expanded(
-                  child: DotSeparatedText(
-                    overview.term.label.isEmpty
-                        ? overview.term.key
-                        : overview.term.label,
-                    style: Theme.of(context)
-                        .textTheme
-                        .titleMedium!,
-                  ),
-                ),
-                const CampusIcon(CampusIcons.next),
-              ],
-            ),
-            DotSeparatedText(
-              overview.error ??
-                  (!overview.cached
-                      ? '尚未同步'
-                      : overview.empty
-                      ? '教务明确暂无成绩'
-                      : '${overview.effectiveCount} 门课${overview.originalCount > overview.effectiveCount ? ' · 另有 ${overview.originalCount - overview.effectiveCount} 条原始记录' : ''}'),
-            ),
-            if (overview.fetchedAt != null)
-              Text(
-                '${formatCampusRelative(overview.fetchedAt!)} 同步',
+            Expanded(
+              child: DotSeparatedText(
+                overview.term.label.isEmpty
+                    ? overview.term.key
+                    : overview.term.label,
+                style: Theme.of(context)
+                    .textTheme
+                    .titleMedium!,
               ),
-            if (overview.cached &&
-                overview.error == null &&
-                !overview.empty) ...[
-              const SizedBox(height: 12),
-              if (overview.summaryScope == 'term')
-                _summary(
-                  overview.summary,
-                  overview.summaryScope,
-                )
-              else
-                const Text('汇总范围未核实，请重新同步'),
-            ],
+            ),
+            const CampusIcon(CampusIcons.next),
           ],
         ),
-      ),
-    );
+        DotSeparatedText(
+          overview.error ??
+              (!overview.cached
+                  ? '尚未同步'
+                  : overview.empty
+                  ? '教务明确暂无成绩'
+                  : '${overview.effectiveCount} 门课${overview.originalCount > overview.effectiveCount ? ' · 另有 ${overview.originalCount - overview.effectiveCount} 条原始记录' : ''}'),
+        ),
+        if (overview.fetchedAt != null)
+          Text(
+            '${formatCampusRelative(overview.fetchedAt!)} 同步',
+          ),
+        if (overview.cached &&
+            overview.error == null &&
+            !overview.empty) ...[
+          const SizedBox(height: CampusGap.medium),
+          if (overview.summaryScope == 'term')
+            _summary(
+              overview.summary,
+              overview.summaryScope,
+            )
+          else
+            const Text('汇总范围未核实，请重新同步'),
+        ],
+      ],
+    ),
+  );
 
   // 学期详情：学期名与同步时刻、教务汇总、汇总明细与筛选行（成绩列表另在下面一个 sliver 里）。
   List<Widget> _termContent() => [

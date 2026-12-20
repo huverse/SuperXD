@@ -76,6 +76,8 @@ ThemeData campusTheme({CampusPalette? palette, String? fontFamily = 'Maple Mono 
     datePickerTheme: DatePickerThemeData(locale: Locale('zh', 'CN'), backgroundColor: colors.surface, surfaceTintColor: Colors.transparent, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24))),
     bottomSheetTheme: BottomSheetThemeData(backgroundColor: colors.surface, shape: RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24)))),
     popupMenuTheme: PopupMenuThemeData(shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16))),
+    // 弹层或内容卡内独立的列表项。贴边分组由 CampusSurface、CampusSliverCard 统一裁外角。
+    listTileTheme: const ListTileThemeData(shape: RoundedRectangleBorder(borderRadius: BorderRadius.all(Radius.circular(CampusGap.medium)))),
     chipTheme: ChipThemeData(shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)), backgroundColor: colors.surface, selectedColor: colors.surfaceSelected, disabledColor: colors.glassFallback, checkmarkColor: colors.primary, side: BorderSide(color: colors.outline), labelStyle: TextStyle(fontFamily: fontFamily, fontSize: CampusFontSize.secondary, fontWeight: FontWeight.w600, color: colors.onSurface)),
     // 复选框选中与开关开启同为控件激活色 accent（同鸿蒙 component_activated）；对勾同强调按钮的白字（深色的 onPrimary 是墨绿黑，压在激活色上只有约 3.6:1）。
     checkboxTheme: CheckboxThemeData(checkColor: const WidgetStatePropertyAll(Colors.white), fillColor: WidgetStateProperty.resolveWith((states) => states.contains(WidgetState.selected) ? colors.accent : colors.surface), side: BorderSide(color: colors.outline, width: 1.5), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(5))),

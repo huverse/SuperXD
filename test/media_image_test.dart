@@ -7,14 +7,16 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/toolbox/short_video/media_image.dart';
 
 void main() {
   final png = base64Decode(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lN0AAAAASUVORK5CYII=',
   );
-  testWidgets('图片失败可点按重试，不自动循环请求', (tester) async {
+  testWidgets('图集按压层贴合圆角，失败时重试不触发预览也不自动循环请求', (tester) async {
     var calls = 0;
+    var previews = 0;
     http.Client client() => MockClient((_) async {
       calls++;
       return calls == 1
@@ -23,10 +25,11 @@ void main() {
     });
     await tester.pumpWidget(
       MaterialApp(
-        home: MediaImage(
+        home: Material(child: MediaImage(
           url: Uri.parse('https://cdn.example.com/image.png'),
           createClient: client,
-        ),
+          onTap: () => previews++,
+        )),
       ),
     );
     await tester.pumpAndSettle();
@@ -38,7 +41,14 @@ void main() {
     await tester.tap(find.text('重试图片'));
     await tester.pumpAndSettle();
     expect(calls, 2);
+    expect(previews, 0);
     expect(find.byType(Image), findsOneWidget);
+    final ink = find.descendant(of: find.byType(MediaImage), matching: find.byType(InkWell));
+    final clip = find.ancestor(of: ink, matching: find.byType(ClipRRect));
+    expect(tester.widget<ClipRRect>(clip).borderRadius, BorderRadius.circular(CampusGap.medium));
+    expect(tester.getRect(ink), tester.getRect(find.byType(Image)));
+    await tester.tap(ink);
+    expect(previews, 1);
     await tester.pumpWidget(const SizedBox());
   });
 

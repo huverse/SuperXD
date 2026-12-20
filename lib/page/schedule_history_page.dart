@@ -188,7 +188,7 @@ class _ScheduleHistoryPageState extends State<ScheduleHistoryPage> {
                 child: Text(day, style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
               ),
               CampusSurface(
-                padding: const EdgeInsets.symmetric(vertical: 8),
+                padding: EdgeInsets.zero,
                 child: Column(children: [for (final row in dayRows) _row(row, palette)]),
               ),
             ],
