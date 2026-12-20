@@ -270,11 +270,15 @@ final class MangaRemoteMangaItem {
 }
 
 final class MangaRemoteChapterItem {
-  const MangaRemoteChapterItem({required this.id, required this.name, this.number = -1, this.pageCount});
+  const MangaRemoteChapterItem({required this.id, required this.name, this.number = -1, this.pageCount, this.scanlator});
+
+  static const maxScanlatorLength = 120;
+
   final String id;
   final String name;
   final double number;
   final int? pageCount;
+  final String? scanlator;
 }
 
 final class MangaRemotePageItem {

@@ -440,7 +440,9 @@ MangaScriptStepResult _parseStep(String raw) {
       final plan = value['plan'] as Map<String, dynamic>;
       if (plan['purpose'] != null && plan['purpose'] != 'metadata') throw const FormatException();
       final headers = plan['headers'] ?? const <String, String>{};
-      if (headers is! Map<String, Object?> || headers.length > 8 || headers.values.any((v) => v is! String)) {
+      if (headers is! Map<String, Object?> ||
+          headers.length > MangaPluginManifest.maxRequestHeaders ||
+          headers.values.any((v) => v is! String)) {
         throw const FormatException();
       }
       final encoding = plan['responseEncoding'] ?? 'utf-8';
@@ -469,8 +471,12 @@ MangaScriptStepResult _parseStep(String raw) {
 }
 
 final class _Budget {
-  _Budget(this.request);
+  _Budget(this.request, {bool chapters = false})
+    : maxSteps = chapters ? 24 : 10,
+      maxCalls = chapters ? 20 : 8;
   final MangaRequest request;
+  final int maxSteps;
+  final int maxCalls;
   final _watch = Stopwatch()..start();
   Duration spent = Duration.zero;
   int calls = 0;
@@ -557,7 +563,7 @@ final class MangaScriptExecutor {
       packageId: manifest.id,
       stableKey: source.stableId,
     );
-    final budget = _Budget(request);
+    final budget = _Budget(request, chapters: entrypoint == 'chapters');
     final arbiter = QuickJsMangaScriptArbiter._(package.script, _worker, budget);
     final preferences = input['preferences'];
     final args = <String, dynamic>{
@@ -592,7 +598,7 @@ final class MangaScriptExecutor {
     }
 
     String? continuation;
-    for (var index = 0; index < 10; index++) {
+    for (var index = 0; index < budget.maxSteps; index++) {
       final result = await arbiter.step(
         request,
         key,
@@ -631,7 +637,9 @@ final class MangaScriptExecutor {
               'uri': response.uri.toString(),
               'body': body,
               'headers': {
-                for (final key in const ['content-type', 'etag', 'last-modified', 'x-total-count', 'x-page', 'x-pages'])
+                for (final key in const [
+                  'content-type', 'date', 'etag', 'last-modified', 'retry-after', 'x-total-count', 'x-page', 'x-pages',
+                ])
                   key: ?response.headers[key],
               },
             };
@@ -707,7 +715,7 @@ final class MangaScriptExecutor {
           if (uri.toString().length > 8192 || !manifest.network.any((rule) => rule.allows(uri, method, purpose))) {
             throw _restricted;
           }
-          if (budget.calls >= 8) throw _limit;
+          if (budget.calls >= budget.maxCalls) throw _limit;
           final pacing = manifest.pacing;
           final window = _windows.putIfAbsent(manifest.id, () => []);
           if (_windows.length > 64) _windows.remove(_windows.keys.first);
@@ -808,8 +816,17 @@ List<MangaRemoteChapterItem> decodeMangaScriptChapters(
     final number = double.tryParse('${row['number']}') ?? recognizeChapter(item.title).chapterNumber;
     final date = row['uploadDate'] ?? 0;
     if (!number.isFinite || date is! int || date < 0 || date > 8640000000000000) throw _invalidResult;
+    String? scanlator;
+    if ((row['scanlator'] ?? row['group']) case final group?) {
+      if (group is! String) throw _invalidResult;
+      final text = group.trim();
+      if (text.isNotEmpty) {
+        if (!_validText(text, maxLength: MangaRemoteChapterItem.maxScanlatorLength)) throw _invalidResult;
+        scanlator = text;
+      }
+    }
     dates?.add(date);
-    result.add(MangaRemoteChapterItem(id: item.id, name: item.title, number: number));
+    result.add(MangaRemoteChapterItem(id: item.id, name: item.title, number: number, scanlator: scanlator));
   }
   return result;
 }

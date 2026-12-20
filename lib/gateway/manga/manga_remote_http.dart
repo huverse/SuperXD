@@ -50,6 +50,7 @@ final class MangaRemoteHttp {
   static const coverLimit = 8 << 20;
   static const pageLimit = 32 << 20;
   static const _redirects = {301, 302, 303, 307, 308};
+  static const _scriptRedirectHeaders = {'accept', 'accept-language', 'user-agent', 'accept-encoding'};
   static final _logMetadata = Uri(path: '/manga/metadata');
   static final _logPage = Uri(path: '/manga/page');
 
@@ -155,9 +156,13 @@ final class MangaRemoteHttp {
     Map<String, String> headers,
     bool authenticate,
     _Script? script,
+    Set<String> extraHeaders,
   ) {
     if (config == null) {
-      return {'accept-encoding': 'identity', ...script!.manifest.validateHeaders(headers, allowReferer: true)};
+      return {
+        'accept-encoding': 'identity',
+        ...script!.manifest.validateHeaders(headers, allowReferer: true, extraHeaders: extraHeaders),
+      };
     }
     final result = <String, String>{'accept-encoding': 'identity'};
     if (authenticate) {
@@ -247,7 +252,9 @@ final class MangaRemoteHttp {
       final budget =
           script?.timeout ?? (payload == _Payload.metadata ? const Duration(seconds: 15) : const Duration(seconds: 60));
       final elapsed = Stopwatch()..start();
-      final outgoing = _headers(config, headers, authenticate, script);
+      Set<String> allowedHeaders() =>
+          script?.manifest.allowedHeadersFor(uri, method, payload == _Payload.image ? 'image' : 'metadata') ?? const {};
+      final outgoing = _headers(config, headers, authenticate, script, allowedHeaders());
       final scriptHeaders = script == null ? null : outgoing.keys.toSet();
       final sessionSource = config?.instanceId ?? script?.sourceId;
       if (_readSession != null && sessionSource != null && uri.scheme == 'https') {
@@ -405,6 +412,11 @@ final class MangaRemoteHttp {
           method = 'GET';
           body = null;
           outgoing.remove('content-type');
+        }
+        if (script != null) {
+          // 同源也可能换路径或方法。每次只从上一跳保留获准的头，后续跳转不恢复已剥离的值。
+          final allowed = allowedHeaders();
+          outgoing.removeWhere((key, _) => !_scriptRedirectHeaders.contains(key) && !allowed.contains(key));
         }
       }
     } on MangaRemoteException {

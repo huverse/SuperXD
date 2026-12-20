@@ -13,13 +13,13 @@
 - manga_maintenance.dart 在本轮预算内依次处理书架、追踪、私有备份和可选的加密同步。自动同步按追踪周期检查，版本冲突时停写。仅本机允许到期的本地备份。书架以游标轮转，每轮最多更新 20 本、自动入队 20 章，自动下载逐跳检查 mangaAuto，iOS 入队前复核前台状态。
 - manga_extension_service.dart 的 inspectExtensionRepo 只预览，addExtensionRepo 经确认才绑定。目录刷新、缓存回读和安装均按仓库验签。移除后保留已安装包，停止目录更新和待审升级。
 - manga_extension_service.dart 校验签名目录、版本、撤回、构建号、许可证与包摘要，已安装扩展按来源仓库匹配升级。权限扩大只暂存，确认后生效。损坏包单独隔离。敏感偏好不进脚本。更改授权后撤销在途任务，已发布的离线章仍可读。
-- manga_script_arbiter.dart 每次只持有一个纯计算步骤的漫画优先级租约，交还后由 MangaScriptExecutor 与 manga_remote_http.dart 共用请求队列和主机冷却。扩展逐跳核对清单、频率与联网用途，限额见实现。
-- manga_script_arbiter.dart 与 CLI 共用目录、详情、章节、页面和 resolveImage 校验。pages 兼容 getPageList。按授权规则及命中子域生成验证入口，后台和下载不生成入口。宿主助手及响应编码见 docs/manga_source_sdk.md。
+- manga_script_arbiter.dart 每次只持有一个纯计算步骤的漫画优先级租约，交还后由 MangaScriptExecutor 与 manga_remote_http.dart 共用请求队列和主机冷却。_Budget 单独放宽 chapters 步数和请求次数，重定向逐跳计数。
+- manga_script_arbiter.dart 与 CLI 共用目录、详情、章节、页面和 resolveImage 校验。章节 scanlator 兼容 group，pages 兼容 getPageList。按授权规则及命中子域生成验证入口，后台和下载不生成入口。宿主助手、响应头及编码见 docs/manga_source_sdk.md。
 - manga_bundled_plugins.dart 内置默认停用的 JSON 目录参考源，用户填写路径并启用后才能请求。数据格式见 docs/toolbox.md。
 - manga_search_migration.dart 合并图源置顶状态，按 globalSearchConcurrency 并行搜源。迁源只对唯一章号匹配，执行前重验预览。扩展目录与安装检查 mangaExtensions。
 - 书架手动更新检查 mangaBrowse，到期检查 mangaAuto，未取消时记录最近检查。跳过规则与元数据刷新见 MangaUpdatePreferences，自动下载的分类排除只影响入队。
-- manga_script_runtime_test.dart 覆盖真实脚本、教务优先和请求边界。manga_extension_catalog_test.dart 守护签名域、吊销、权限复审、回滚及扩展封面入架和在线、离线重组。manga_search_migration_update_test.dart 覆盖搜索、迁源、日历与离线阅读。
-- manga_remote_http.dart 经 CampusHttp 逐跳校验地址，公网默认用 publicOnly。自托管目录逐跳同源，跨源移除认证头。扩展按清单校验请求头和每跳权限，封面限频时让出网络槽位。日志用脱敏 logUri。
+- manga_script_runtime_test.dart 覆盖真实脚本、教务优先、千章分页、逐跳请求头和响应头。manga_extension_catalog_test.dart 守护签名域、吊销、权限复审、回滚、分组筛选及扩展封面入架和在线、离线重组。manga_search_migration_update_test.dart 覆盖搜索、迁源、日历与离线阅读。
+- manga_remote_http.dart 经 CampusHttp 逐跳校验地址，公网默认用 publicOnly。自托管目录逐跳同源，跨源移除认证头。扩展按清单校验请求头，重定向按目标和实际方法裁剪，同源也不恢复移除的头。封面限频时让出网络槽位。日志用脱敏 logUri。
 - 响应限额见 metadataLimit、coverLimit 和 pageLimit，传输层不重试。429 按主机共享冷却，时限与主机数上限见 _rateLimited。
 - 手动浏览、搜索和读图检查 mangaBrowse 与 mangaRemote，手动下载检查 mangaDownload 与 mangaRemote。预取和自动刷新受 mangaAuto 限制，策略见 domain/network_policy.dart。
 - manga_remote_connector.dart 定义浏览、章节和读页接口，过滤可能含地址或凭据的标题。封面复用实例认证，脚本封面跳过 MangaImageResolver 的章节解析。页地址与请求头只在内存中传递。

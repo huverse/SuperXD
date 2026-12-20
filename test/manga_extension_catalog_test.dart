@@ -488,7 +488,7 @@ defineMangaSource({
     ? {items:[{...book, synopsis:'第一行\r\n第二行', cover:{url:'https://a.cdn.example.com/p/cover', headers}}]}
     : {items:[], nextCursor:'next'}),
   details: () => done(book),
-  chapters: () => done([{key:'c', title:'第一话'}]),
+  chapters: () => done([{key:'c', title:'第一话', scanlator:' 单行本 '}]),
   pages: () => done([{uri:'https://a.cdn.example.com/p/1', headers:{...headers, Accept:'image/jpeg'}}]),
   resolveImage: () => done({url:'https://a.cdn.example.com/p/final', headers:{accept:'image/png'},
     descramble:{mode:'grid', rows:1, cols:2, order:[1,0]}})
@@ -524,6 +524,11 @@ defineMangaSource({
       final id = await workspace.syncSourceManga(source, item);
       final record = (await workspace.manga(id))!;
       expect(record.data.description, item.description);
+      expect(record.scanlators, {'单行本'});
+      expect((await workspace.chapters(id)).single.data.scanlator, '单行本');
+      await workspace.setExcludedScanlators(id, {'单行本'});
+      expect(await workspace.chapters(id), isEmpty);
+      await workspace.setExcludedScanlators(id, {});
       expect(record.coverPath, isNot(cached));
       await workspace.clearPageCache();
       expect(await File(cached!).exists(), isFalse);
@@ -635,14 +640,20 @@ defineMangaSource({
       expect((await workspace.browseSource(source)).items.single.title, '初始值');
     });
 
-    test('移除仓库后不能批准待审升级，已安装的版本仍可用', () async {
+    test('仅新增授权请求头也须重审，移除仓库后不能批准升级，已安装的版本仍可用', () async {
       final id = await add();
       await workspace.installPlugin(id, _id);
       await workspace.setPluginEnabled(_id, true);
-      await publish(2, '1.1.0', expand: true);
+      final schema = _manifest('1.1.0');
+      final rule = (schema['network'] as List<Object?>).single as Map<String, Object?>;
+      rule['allowedHeaders'] = ['authorization'];
+      await publish(2, '1.1.0', overrides: schema);
       await workspace.refreshExtensionRepo(id);
       await workspace.installPlugin(id, _id);
-      expect((await state()).pendingUpgrade, isNotNull);
+      final pending = await state();
+      expect(pending.pendingUpgrade, isNotNull);
+      expect(pending.pendingExpandedScope!.entries.single, endsWith('请求头 authorization'));
+      expect(pending.manifest.network.single.allowedHeaders, isEmpty);
       await workspace.removeExtensionRepo(id);
       await expectLater(workspace.approvePluginUpgrade(_id), throwsA(isA<MangaRemoteException>()));
       final kept = await state();

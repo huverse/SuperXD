@@ -927,6 +927,66 @@ void main() {
       expect((await db.manga(id))!.categoryIds, {chosen});
     });
 
+    test('远端换组与清空分组同步更新章节、详情筛选和书架摘要，原样刷新不重复写组', () async {
+      await db.saveRemoteServer(remote);
+      Future<int> sync(List<String?> groups) => db.syncRemoteManga(
+        remote.instanceId,
+        const MangaRemoteMangaItem(id: 'groups', title: '分组样本'),
+        [
+          for (final (index, group) in groups.indexed)
+            MangaRemoteChapterItem(id: 'c$index', name: '章$index', scanlator: group),
+        ],
+      );
+      final id = await sync(['默认', '单行本', '番外', null]);
+      Future<void> verify(List<String?> expected) async {
+        final rows = await db.raw.rawQuery('''
+          SELECT c.scanlator AS label, g.scanlator AS team FROM chapter c
+          JOIN chapter_scanlator g ON g.chapter_id=c.id WHERE c.manga_id=? ORDER BY c.source_order''', [id]);
+        expect(rows.map((row) => row['label']), expected);
+        expect(rows.map((row) => row['team']), expected.map((name) => name ?? ''));
+        expect((await db.manga(id))!.scanlators, {for (final name in expected) name ?? ''});
+      }
+
+      await verify(['默认', '单行本', '番外', null]);
+      final first = (await db.chapters(id)).first;
+      await db.setChapter(first.id, bookmark: true);
+      await db.setExcludedScanlators(id, {'单行本', ''});
+      expect((await db.chapters(id)).map((chapter) => chapter.name), ['章0', '章2']);
+      // 恢复的多组显示字段不能在远端换组后盖住新组名。
+      await db.raw.update('chapter', {'scanlators': '["默认"]'}, where: 'id=?', whereArgs: [first.id]);
+      const changed = ['官方汉化', '单行本', null, '单行本'];
+      expect(await sync(changed), id);
+      await verify(changed);
+      final visible = (await db.chapters(id)).single;
+      expect((visible.id, visible.bookmark, visible.scanlatorLabel), (first.id, true, '官方汉化'));
+      expect((await summary(id)).totalCount, 1);
+      await db.raw.execute('''CREATE TEMP TRIGGER no_group_rewrite BEFORE INSERT ON chapter_scanlator
+        BEGIN SELECT RAISE(ABORT,'unexpected scanlator write'); END''');
+      await sync(changed);
+      await verify(changed);
+    });
+
+    test('远端汉化组限长并拒绝非法文本，后续批次失败时同时回滚章节和筛选', () async {
+      await db.saveRemoteServer(remote);
+      final width = mangaChunks(List.generate(500, (i) => i)).first.length;
+      Future<int> sync(String first, String last) => db.syncRemoteManga(
+        remote.instanceId,
+        const MangaRemoteMangaItem(id: 'groups', title: '分组样本'),
+        [
+          MangaRemoteChapterItem(id: 'first', name: '序章', scanlator: first),
+          for (var i = 1; i < width; i++) MangaRemoteChapterItem(id: 'c$i', name: '章$i'),
+          MangaRemoteChapterItem(id: 'last', name: '尾声', scanlator: last),
+        ],
+      );
+      final longest = '组' * 120;
+      final id = await sync('默认', longest);
+      for (final invalid in ['组' * 121, ' ', '组\n名', 'token=sample']) {
+        await expectLater(sync('番外', invalid), throwsFormatException);
+      }
+      expect((await db.chapters(id)).first.data.scanlator, '默认');
+      expect((await db.manga(id))!.scanlators, {'默认', '', longest});
+    });
+
     test('在线读不收藏，入架和跨批刷新保留已读、书签、笔记和分类', () async {
       await db.saveRemoteServer(remote);
       const item = MangaRemoteMangaItem(id: 'series', title: '远端漫画');

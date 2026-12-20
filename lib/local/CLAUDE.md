@@ -48,7 +48,7 @@
 - history 按章保存，可重置阅读时间或清空历史。manga_track 按书与追踪器保存，显示均分时将 AniList、MangaBaka、Kitsu 评分换算为十分制，备份保留原值。manga_pref 只存一行本机偏好。
 - manga_reader_pref 保留一份全局阅读偏好，manga_book_reader_pref 按书保存双页纠偏与自动滚动间隔，chapter_anchor 每章只保留最后一次有效的原图锚点。
 - 普通阅读按序号在同一事务更新进度、锚点、历史时刻和增量时长，按章节可见性和时间顺序增量更新单本摘要。标未读时清除对应锚点。隐身阅读跳过进度写入。
-- chapter_scanlator 用空串表示无汉化组，配合 excluded_scanlator 过滤。写入事务只重算受影响书目的 manga_library_summary，书架常规网格查询无需遍历章节。
+- chapter_scanlator 用空串表示无汉化组，配合 excluded_scanlator 过滤。manga_remote_database.dart 在章节新增或换组时同事务分批更新分组，支持清空。写入只重算受影响书目的 manga_library_summary，书架常规网格查询无需遍历章节。
 - manga_rows.dart 在交换模型与单行字段之间转换，归一化收藏时间、汉化组与检索字段。设备文件路径不参与交换。
 - checkMangaRow 拒绝含空字符的文本，单行 UTF-8 与二进制合计上限见漫画的 mangaBookByteLimit、章节与追踪的 mangaRowByteLimit。分类与图源名称由 checkMangaName 按 mangaNameByteLimit 限制。
 - manga_library_query.dart 在分页前按图源、离线状态等筛选排序，限制可展示的设备封面路径。普通关键词也匹配可见章名、章号与本地文件名。列表按主键补取最近未读完章节的页码。仅限已下载覆盖三态筛选，保留本地书。侧车不携带或改动设备开关。
@@ -174,7 +174,7 @@
 - manga_reader_persistence_test.dart 验证旧库升级、备份中的 viewer_flags、锚点与时长、隐身零写入及从原页设封面。
 - manga_tachibk_codec_test.dart 验证流式互操作、历史字段与默认值、损坏和超限输入。有 protoc 时交叉核对线格式。
 - manga_heatmap_test.dart 验证迁移回填、日界、连续阅读与强度、进度和追踪意向的原子性及隐身零写入。
-- manga_database_test.dart 验证分类入架、摘要、汉化组、偏好、历史与章节检索、旧库回填、仓库公钥迁移与损坏、图源状态回收、更新日界、离线续读与迁源撤销。
+- manga_database_test.dart 验证分类入架、摘要、远端换组与跨批回滚、汉化组筛选、偏好、历史与章节检索、旧库回填、仓库公钥迁移与损坏、图源状态回收、更新日界、离线续读与迁源撤销。
 - manga_settings_test.dart 验证设置升级与回读、侧车兼容、密码与同步密钥隔离、存储统计与清理、索引和摘要重建及图源验证会话清除。
 - manga_local_source_test.dart 用真实归档与图片夹具验证导入、元数据、封面、安全边界和重扫保留进度。
 - manga_local_import_test.dart 验证批量归档、三种目录布局、续导判重、失败清理和移除来源后的原页读取。
