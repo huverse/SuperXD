@@ -231,12 +231,13 @@ class MangaHistoryView extends StatelessWidget {
               context,
               CampusIcons.history,
               query.isEmpty ? '还没有阅读历史' : '没有匹配的历史',
+              subtitle: query.isEmpty ? '开始阅读后，这里会记录你的最近进度' : '试试换个书名或章节关键词',
               action: query.isNotEmpty ? null : Wrap(
                 alignment: WrapAlignment.center,
                 spacing: CampusGap.small,
                 runSpacing: CampusGap.small,
                 children: [
-                  if (bookCount > 0) mangaAction('去书架', CampusIcons.library, onLibrary),
+                  if (bookCount > 0) mangaAction('去书架', CampusIcons.library, onLibrary, primary: true),
                   mangaAction('导入本地漫画', CampusIcons.folder, () => importLocalManga(context, service)),
                   mangaAction('接入图源', CampusIcons.compass, onBrowse),
                 ],
@@ -249,21 +250,54 @@ class MangaHistoryView extends StatelessWidget {
   );
 }
 
-Widget mangaActivityEmpty(BuildContext context, IconData icon, String title, {Widget? action}) => Padding(
-  padding: const EdgeInsets.all(CampusGap.section),
-  child: Column(
-    mainAxisAlignment: MainAxisAlignment.center,
-    children: [
-      CampusIcon(icon, size: 40, color: CampusPalette.of(context).onSurfaceVariant),
-      const SizedBox(height: CampusGap.large),
-      Text(title, style: Theme.of(context).textTheme.titleLarge, textAlign: TextAlign.center),
-      if (action != null) ...[
-        const SizedBox(height: CampusGap.medium),
-        action,
-      ],
-    ],
-  ),
-);
+Widget mangaActivityEmpty(
+  BuildContext context,
+  IconData icon,
+  String title, {
+  String? subtitle,
+  Widget? action,
+}) {
+  final palette = CampusPalette.of(context);
+  final text = Theme.of(context).textTheme;
+  return Align(
+    alignment: const Alignment(0, -0.16),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: CampusGap.section, vertical: CampusGap.large),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 340),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 64,
+              height: 64,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: palette.primary.withValues(alpha: 0.10),
+                border: Border.all(color: palette.outlineSubtle),
+              ),
+              child: Center(child: CampusIcon(icon, size: 28, color: palette.primary)),
+            ),
+            const SizedBox(height: CampusGap.large),
+            Text(title, style: text.titleLarge, textAlign: TextAlign.center),
+            if (subtitle != null && subtitle.isNotEmpty) ...[
+              const SizedBox(height: CampusGap.small),
+              BalancedText(
+                subtitle,
+                style: text.bodyMedium?.copyWith(color: palette.onSurfaceVariant),
+                textAlign: TextAlign.center,
+              ),
+            ],
+            if (action != null) ...[
+              const SizedBox(height: CampusGap.section),
+              action,
+            ],
+          ],
+        ),
+      ),
+    ),
+  );
+}
 
 /// 更新与历史均以 UTC 毫秒倒序分页。合并当前窗口后划分校园日期，避免页缝重复日期头。
 Widget mangaActivityDays<T>(

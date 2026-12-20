@@ -16,8 +16,10 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
@@ -489,11 +491,17 @@ void _checks() {
     expect(find.byType(CampusLoader), findsNothing);
   }, count: 9);
 
-  check('章节目录显示全部章节，倒序后可以直接跳到已读章', (tester, reader) async {
+  check('章节目录显示全部章节，倒序切换无频闪且可直接跳到已读章', (tester, reader) async {
     Finder row(int index) => find.byKey(ValueKey('manga-reader-chapter-${chapters[index].id}'));
     await tester.see(find.text('星际航线'));
-    expect(tester.getTopLeft(find.text('星际航线')).dy, lessThan(tester.getTopLeft(find.text(chapters.first.name)).dy));
-    await tester.tapWhenReady(find.byTooltip('章节目录'));
+    final chapterRect = tester.getRect(find.text(chapters.first.name));
+    expect(tester.getTopLeft(find.text('星际航线')).dy, lessThan(chapterRect.top));
+    // 章节切换小三角紧贴章名同行，避免悬空在书名右侧。
+    final headerButton = find.byTooltip('章节目录');
+    final chevronRect = tester.getRect(find.descendant(of: headerButton, matching: find.byIcon(CampusIcons.expand)));
+    expect((chevronRect.center.dy - chapterRect.center.dy).abs(), lessThanOrEqualTo(4));
+    expect(chevronRect.left - chapterRect.right, inInclusiveRange(0, 12));
+    await tester.tapWhenReady(headerButton);
     await tester.see(find.text('章节目录'));
     await tester.see(row(4));
     for (var i = 0; i < chapters.length; i++) {
@@ -502,7 +510,13 @@ void _checks() {
     expect(tester.widget<Semantics>(row(0)).properties.selected, isTrue);
     expect(tester.widget<Semantics>(row(2)).properties.label, '已读');
     final wasAscending = tester.getTopLeft(row(0)).dy < tester.getTopLeft(row(4)).dy;
-    await tester.tapWhenReady(find.byTooltip(wasAscending ? '倒序' : '正序'));
+    final sheetHeightBefore = tester.getSize(find.byType(CampusSheetPanel)).height;
+    await tester.tap(find.byTooltip(wasAscending ? '倒序' : '正序'));
+    await tester.pump();
+    // 切排序首帧保留列表且不插入加载占位，彻底消除目录闪空与弹层高度抖动。
+    expect(row(0), findsOneWidget);
+    expect(find.byType(CampusLoading), findsNothing);
+    expect((tester.getSize(find.byType(CampusSheetPanel)).height - sheetHeightBefore).abs(), lessThanOrEqualTo(1));
     await tester.until(() => row(0).evaluate().isNotEmpty && row(4).evaluate().isNotEmpty &&
         (tester.getTopLeft(row(0)).dy < tester.getTopLeft(row(4)).dy) != wasAscending, '等待目录反向');
     await tester.tapWhenReady(row(2));

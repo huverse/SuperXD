@@ -557,6 +557,7 @@ class _MangaHomeState extends State<_MangaHome> {
         controller: controller,
         active: active,
         onBack: _back,
+        onBrowse: _browse,
         incognito: _incognito,
         lastCheckedAt: _overview.lastCheckedAt,
       ),

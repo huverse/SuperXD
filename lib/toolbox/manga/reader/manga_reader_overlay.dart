@@ -180,26 +180,44 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
     }
   }
 
-  Widget _title(TextTheme theme) => Semantics(
-    button: true,
-    child: Tooltip(
-      message: '章节目录',
-      child: InkWell(
-        borderRadius: BorderRadius.circular(CampusGap.large),
-        onTap: _showChapters,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 44),
-          child: Row(
-            spacing: CampusGap.tight,
-            children: [
-              Flexible(
+  Widget _title(TextTheme theme) {
+    final palette = CampusPalette.of(context);
+    final chapterName = _reader.session?.chapter.name ?? '';
+    return Semantics(
+      button: true,
+      child: Tooltip(
+        message: '章节目录',
+        child: InkWell(
+          borderRadius: BorderRadius.circular(CampusGap.large),
+          onTap: _showChapters,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: CampusGap.tight, vertical: CampusGap.hairline),
+              child: Align(
+                alignment: Alignment.centerLeft,
                 child: ValueListenableBuilder(
                   valueListenable: widget.bookTitle,
-                  child: Text(
-                    _reader.session?.chapter.name ?? '',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          chapterName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.titleMedium?.copyWith(fontWeight: FontWeight.w600, height: 1.25),
+                        ),
+                      ),
+                      if (chapterName.isNotEmpty) ...[
+                        const SizedBox(width: CampusGap.hairline),
+                        Padding(
+                          padding: const EdgeInsets.only(top: 1),
+                          child: CampusIcon(CampusIcons.expand, size: 15, color: palette.onSurfaceVariant),
+                        ),
+                      ],
+                    ],
                   ),
                   builder: (context, title, chapter) => Column(
                     mainAxisSize: MainAxisSize.min,
@@ -210,20 +228,19 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
                           title,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: theme.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant),
+                          style: theme.bodySmall?.copyWith(color: palette.onSurfaceVariant, height: 1.25),
                         ),
                       chapter!,
                     ],
                   ),
                 ),
               ),
-              const CampusIcon(CampusIcons.expand, size: 18),
-            ],
+            ),
           ),
         ),
       ),
-    ),
-  );
+    );
+  }
 
   Widget _header(BuildContext context, String counter) {
     final palette = CampusPalette.of(context);

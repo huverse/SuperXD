@@ -871,4 +871,30 @@ defineMangaSource({
     }
     expect(FlutterQjs.abandonedHostExecutions, 0);
   });
+
+  test('同步 FFI 宿主助手耗时超过步骤预算时安全退栈不触发段错误', () async {
+    final htmlDoc = '<div>${'<span><a href="/c/1">x</a></span>' * 3500}</div>';
+    final arbiter = QuickJsMangaScriptArbiter('''
+      defineMangaSource({
+        popular: (input) => {
+          const doc = __domParse(input.html);
+          let total = 0;
+          for (let i = 0; i < 4000; i++) {
+            total += __domSelect(doc, 'a').length;
+          }
+          return {type: 'Done', value: {items: [], nextCursor: String(total)}};
+        }
+      });
+    ''');
+    addTearDown(arbiter.close);
+    final result = await arbiter.step(
+      mangaLocalRequest(MangaPurpose.browse),
+      _key(),
+      'popular',
+      inputJson: jsonEncode({'html': htmlDoc}),
+    );
+    expect((result as Fail).code, anyOf(MangaErrorCode.budgetExceeded, MangaErrorCode.hostExited));
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    expect(FlutterQjs.abandonedHostExecutions, 0);
+  });
 }

@@ -415,7 +415,7 @@ class _MoreState extends State<MangaMoreView> {
           MangaSettingRow(
             label: '追踪服务',
             icon: CampusIcons.bookmark,
-            summary: _trackers == null ? '—' : '已连 $_trackers 家',
+            summary: _trackers == null ? '—' : _trackers == 0 ? '未绑定' : '已绑定 $_trackers 个',
             subtitle: mangaTrackerSummary,
             onTap: () => _open(MangaTrackersPage(runtime: runtime, service: service)),
           ),

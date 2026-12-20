@@ -81,6 +81,9 @@ final class _InflatedBytes extends ByteConversionSinkBase {
 }
 
 final class _Helpers {
+  _Helpers(this._deadline);
+  final Duration _deadline;
+  final _watch = Stopwatch()..start();
   final _nodes = <Element>[];
   int _parses = 0;
   int _bytes = 0;
@@ -100,7 +103,7 @@ final class _Helpers {
 
   String? call(String name, String encoded) {
     try {
-      if (exhausted || ++_calls > 4096 || encoded.length > 4 << 20) _limit();
+      if (exhausted || _watch.elapsed >= _deadline || ++_calls > 4096 || encoded.length > 4 << 20) _limit();
       final args = decodeMangaRemoteJson(encoded) as List<Object?>;
       final value = _invoke(name, args);
       final result = jsonEncode(value);
@@ -236,7 +239,7 @@ _Outcome _compute(_Job job) {
     hostPromiseRejectionHandler: (_) {},
     moduleHandler: (_) => '',
   );
-  final helpers = _Helpers();
+  final helpers = _Helpers(job.budget);
   try {
     engine.beginCallBudget();
     engine.setGlobal('__bridge', helpers.call);
@@ -385,7 +388,8 @@ final class _Worker {
                 lease.interrupt();
                 lease.abandon();
                 _failed = true;
-                _worker?.kill(priority: Isolate.immediate);
+                // 禁止在同步 FFI 回调期间使用 Isolate.immediate，否则跨 Pointer.fromFunction 栈展开会触发 VM SIGSEGV。
+                _worker?.kill(priority: Isolate.beforeNextEvent);
                 return fail(MangaErrorCode.hostExited);
               },
             );
@@ -426,7 +430,8 @@ final class _Worker {
       await _exited.future.timeout(
         const Duration(seconds: 1),
         onTimeout: () {
-          _worker?.kill(priority: Isolate.immediate);
+          // 同步 FFI 回调未退栈时用 beforeNextEvent，避免跨原生回调栈展开触发 VM SIGSEGV。
+          _worker?.kill(priority: Isolate.beforeNextEvent);
         },
       );
     });
