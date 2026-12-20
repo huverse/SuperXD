@@ -416,15 +416,19 @@ class _ReviewCard extends StatefulWidget {
   State<_ReviewCard> createState() => _ReviewCardState();
 }
 
+typedef _ReviewPage = ({int offset, List<MangaBackupReviewItem> items});
+
 class _ReviewCardState extends State<_ReviewCard> {
   static const _pageSize = 10;
   int _offset = 0;
   bool _saving = false;
-  late Future<List<MangaBackupReviewItem>> _rows = _read();
+  late Future<_ReviewPage> _rows = _read();
 
-  Future<List<MangaBackupReviewItem>> _read() async {
+  Future<_ReviewPage> _read() async {
     try {
-      return await widget.service.workspace.reviewItems(offset: _offset, limit: _pageSize + 1);
+      final offset = _offset;
+      final items = await widget.service.workspace.reviewItems(offset: offset, limit: _pageSize + 1);
+      return (offset: offset, items: items);
     } catch (error, stack) {
       campusLog('[Manga] action=review errorType=${error.runtimeType}\n$stack');
       rethrow;
@@ -478,7 +482,7 @@ class _ReviewCardState extends State<_ReviewCard> {
     builder: (anchor) => IconButton(
       tooltip: id == null ? '待审项目管理' : '待审项目操作',
       onPressed: _saving || !widget.enabled ? null : () => _clear(anchor, id: id, last: last),
-      icon: const CampusIcon(CampusIcons.manage),
+      icon: _saving && id == null ? const CampusLoader(size: 24) : const CampusIcon(CampusIcons.manage),
     ),
   );
 
@@ -498,13 +502,14 @@ class _ReviewCardState extends State<_ReviewCard> {
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<List<MangaBackupReviewItem>>(
+  Widget build(BuildContext context) => FutureBuilder<_ReviewPage>(
     future: _rows,
     builder: (context, snapshot) {
-      final items = snapshot.data ?? const [];
+      final items = snapshot.data?.items ?? const [];
+      final offset = snapshot.data?.offset ?? _offset;
       final loaded = snapshot.connectionState == ConnectionState.done;
       if (items.isEmpty && !snapshot.hasError) return const SizedBox.shrink();
-      return CampusSurface(
+      final card = CampusSurface(
         margin: const EdgeInsets.only(top: CampusGap.medium),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -512,12 +517,10 @@ class _ReviewCardState extends State<_ReviewCard> {
             Row(
               children: [
                 Expanded(child: Text('待审项目', style: Theme.of(context).textTheme.titleMedium)),
-                if (loaded && items.isNotEmpty) _more(),
+                if (items.isNotEmpty) _more(),
               ],
             ),
-            if (!loaded || _saving)
-              const CampusLoading(label: '正在更新', inline: true)
-            else if (snapshot.hasError)
+            if (snapshot.hasError)
               OutlinedButton.icon(
                 onPressed: () => _page(_offset),
                 icon: const CampusIcon(CampusIcons.sync),
@@ -526,20 +529,20 @@ class _ReviewCardState extends State<_ReviewCard> {
             else ...[
               const Text('仅供查看，不会信任仓库或应用偏好。'),
               for (final item in items.take(_pageSize)) _row(item, items.length == 1),
-              if (_offset > 0 || items.length > _pageSize)
+              if (offset > 0 || items.length > _pageSize)
                 Wrap(
                   spacing: CampusGap.small,
                   runSpacing: CampusGap.small,
                   children: [
-                    if (_offset > 0)
+                    if (offset > 0)
                       OutlinedButton.icon(
-                        onPressed: () => _page(_offset - _pageSize),
+                        onPressed: () => _page(offset - _pageSize),
                         icon: const CampusIcon(CampusIcons.previous),
                         label: const Text('上一页'),
                       ),
                     if (items.length > _pageSize)
                       OutlinedButton.icon(
-                        onPressed: () => _page(_offset + _pageSize),
+                        onPressed: () => _page(offset + _pageSize),
                         icon: const CampusIcon(CampusIcons.next),
                         label: const Text('下一页'),
                       ),
@@ -549,6 +552,7 @@ class _ReviewCardState extends State<_ReviewCard> {
           ],
         ),
       );
+      return mangaReloadGuard(loading: !loaded || _saving, child: card);
     },
   );
 }

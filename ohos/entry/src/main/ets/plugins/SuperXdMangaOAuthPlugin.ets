@@ -11,11 +11,11 @@ export class SuperXdMangaOAuthPlugin implements FlutterPlugin, MethodCallHandler
   consume(want: Want): boolean {
     const value = want.uri;
     if (typeof value !== 'string' || !value.startsWith('superxd-manga:')) return false;
-    // 不让框架转发授权链接，也不接受附带的路由或快捷入口。
+    // 不让框架转发授权或仓库链接，也不接受附带的路由或快捷入口。
     want.uri = '';
     want.parameters = {};
     if (want.action !== 'ohos.want.action.viewData' || value.length > 8192 ||
-      !/^superxd-manga:\/\/oauth\/(bangumi|mangabaka|anilist|myanimelist|shikimori)[?#][^\x00-\x20\x7f]+$/.test(value)) return true;
+      !/^superxd-manga:\/\/(?:oauth\/(?:bangumi|mangabaka|anilist|myanimelist|shikimori)[?#]|add-repo\?)[^\x00-\x20\x7f]+$/.test(value)) return true;
     if (this.ready && this.channel !== null) {
       this.channel.invokeMethod('callback', value);
     } else {

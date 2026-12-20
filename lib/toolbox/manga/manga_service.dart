@@ -10,6 +10,7 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
@@ -69,14 +70,17 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   bool mangaPinEnabled = false;
   MangaSecureScreenMode secureScreenMode = MangaSecureScreenMode.incognito;
   final _access = <Object, bool>{};
+  bool get mangaUnlocked => _shutdown == null && _access.isNotEmpty && !_access.containsValue(false);
+  ValueChanged<bool>? _onUnlock;
 
-  // 漫画首页和收到的书单搜源可能同时在栈中，离页时移除本入口。
+  // 漫画首页、收到的书单搜源和仓库链接可能同时在栈中，离页时移除本入口。
   void reportAccess(Object owner, {required bool? unlocked}) {
     if (unlocked == null) {
       _access.remove(owner);
     } else {
       _access[owner] = unlocked;
     }
+    if (!_access.containsValue(false)) _onUnlock?.call(_access.isNotEmpty);
   }
 
   Future<void>? _shutdown;
@@ -124,6 +128,32 @@ class MangaService extends ChangeNotifier implements ToolboxService {
 
   int _restoreRevision = 0;
   int get restoreRevision => _restoreRevision;
+
+  // 切换浏览子栏会销毁扩展页。工作区共享同一批次，逐项进度不触发整个书库重读。
+  final _updatingAll = ValueNotifier<({int done, int total})?>(null);
+  ValueListenable<({int done, int total})?> get extensionUpdates => _updatingAll;
+
+  Future<void> updateExtensions(List<({String repoId, MangaCatalogPlugin plugin})> offers) async {
+    if (_shutdown != null || _updatingAll.value != null || offers.isEmpty) return;
+    _updatingAll.value = (done: 0, total: offers.length);
+    try {
+      for (final (index, offer) in offers.indexed) {
+        if (_shutdown != null) break;
+        try {
+          await workspace.installPlugin(offer.repoId, offer.plugin.id, expectedVersion: offer.plugin.version);
+        } catch (error, stack) {
+          // 单个仓库失败不阻断其他扩展。批次结束后按本机版本与待审版本核对结果。
+          campusLog('[Manga] action=updateExtension errorType=${error.runtimeType}\n$stack');
+        }
+        if (_shutdown == null) _updatingAll.value = (done: index + 1, total: offers.length);
+      }
+    } finally {
+      if (_shutdown == null) {
+        _updatingAll.value = null;
+        refresh();
+      }
+    }
+  }
 
   // 只记最近收到验证要求的图源编号。重试时重新取请求，不留验证地址、凭据或脚本句柄。
   final _needsVerification = <String>{};
@@ -287,6 +317,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
         await workspace.close();
       }
     } finally {
+      _updatingAll.dispose();
       dispose();
     }
   }
@@ -296,14 +327,17 @@ typedef MangaOAuthEvent = ({MangaTrackerProvider provider, bool busy, bool? conn
 
 /// 跟随设备级百宝箱存活。只在确有回调时按需打开漫画工作区，前后台切换先暂存再校验。
 final class MangaOAuthInbox {
-  MangaOAuthInbox({required this.canConsume, required this.openService, required this.onResult});
+  MangaOAuthInbox({required this.canConsume, required this.openService, required this.onResult, this.onAddRepo});
 
   final bool Function() canConsume;
   final Future<MangaService> Function() openService;
   final ValueChanged<String> onResult;
+  final Future<void> Function(MangaAddRepoLink link)? onAddRepo;
   StreamSubscription<Uri>? _subscription;
   // 系统可能先投递热启动事件再交付冷启动地址，不能让旧地址替换新一轮授权。
-  final _pending = <Uri, MangaTrackerProvider>{};
+  final _pending = <Uri, ({MangaTrackerProvider? provider, MangaAddRepoLink? repo})>{};
+  Uri? _showingRepo;
+  MangaService? _waitingForUnlock;
   Timer? _expiry;
   bool _running = false;
 
@@ -322,37 +356,67 @@ final class MangaOAuthInbox {
   }
 
   void _receive(Uri uri) {
+    if (_subscription == null || _showingRepo == uri || _pending.containsKey(uri)) return;
     final provider = MangaTrackerProvider.callbackProvider(uri);
-    if (_subscription == null || provider == null) return;
+    final repo = provider == null && onAddRepo != null ? parseMangaAddRepoLink(uri) : null;
+    if (provider == null && repo == null) return;
     if (_pending.length >= 16) _pending.remove(_pending.keys.first);
-    _pending[uri] = provider;
+    _pending[uri] = (provider: provider, repo: repo);
     _expiry ??= Timer(const Duration(minutes: 10), _clear);
     resume();
   }
 
   void resume() {
-    if (!_running && _pending.isNotEmpty && canConsume()) unawaited(_drain());
+    if (!_running && _waitingForUnlock == null && _pending.isNotEmpty && canConsume()) unawaited(_drain());
   }
 
   Future<void> _drain() async {
     _running = true;
     try {
-      final service = await openService();
       while (_subscription != null && _pending.isNotEmpty && canConsume()) {
         final uri = _pending.keys.first;
-        final message = await service._completeOAuth(_pending.remove(uri)!, uri);
+        final service = await openService();
+        if (_subscription == null || !canConsume()) break;
+        if (_pending[uri]?.repo case final repo?) {
+          // 已有漫画页面被后台锁遮住时复用原解锁界面，退出密码页即取消这次预览。
+          if (service._access.containsValue(false)) {
+            _waitingForUnlock = service;
+            service._onUnlock = (unlocked) {
+              service._onUnlock = null;
+              _waitingForUnlock = null;
+              if (!unlocked) {
+                _pending.remove(uri);
+                if (_pending.isEmpty) _clear();
+              }
+              resume();
+            };
+            break;
+          }
+          // 冷、热启动可能重复投递同一地址。用户关闭确认前只展示一次。
+          _pending.remove(uri);
+          _showingRepo = uri;
+          await onAddRepo!(repo);
+          _showingRepo = null;
+          continue;
+        }
+        final provider = _pending.remove(uri)?.provider;
+        if (provider == null) continue;
+        final message = await service._completeOAuth(provider, uri);
         if (_subscription != null && message != null && canConsume()) onResult(message);
       }
     } catch (error, stack) {
       _clear();
       _failed(error, stack);
     } finally {
+      _showingRepo = null;
       _running = false;
       if (_pending.isEmpty) _clear();
     }
   }
 
   void _clear() {
+    _waitingForUnlock?._onUnlock = null;
+    _waitingForUnlock = null;
     _expiry?.cancel();
     _expiry = null;
     _pending.clear();

@@ -8,6 +8,7 @@ import 'package:synchronized/synchronized.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/theme/animated_branches.dart';
@@ -20,6 +21,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
+import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
 import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_import.dart';
 import 'package:superxd/toolbox/manga/manga_library_view.dart';
@@ -27,6 +29,7 @@ import 'package:superxd/toolbox/manga/manga_more_view.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_pin_lock.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/manga_updates_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
@@ -111,6 +114,48 @@ class _MangaPageState extends State<MangaPage> {
   );
 }
 
+/// 外部链接仅发起预览。和公开书单搜源一样，先保护窗口并验证密码，再访问仓库。
+Future<void> openMangaAddRepoLink(
+  BuildContext context,
+  ToolboxRuntime runtime,
+  MangaService service,
+  MangaAddRepoLink link, {
+  required bool Function() canConsume,
+}) async {
+  bool allowed() => canConsume() && service.mangaUnlocked;
+  Future<bool> prompt(BuildContext page) => promptAddMangaExtensionRepo(
+    page, service, link.url, expectedFingerprint: link.fingerprint, canContinue: allowed,
+  );
+  if (allowed()) {
+    await prompt(context);
+    return;
+  }
+
+  Future<void> preview(BuildContext page) async {
+    try {
+      await waitForCampusRouteSettle(page);
+      if (!page.mounted || ModalRoute.isCurrentOf(page) != true || !allowed()) return;
+      await prompt(page);
+    } catch (error, stack) {
+      if (page.mounted && allowed()) showMangaError(page, error, stack, message: '无法打开扩展仓库');
+    } finally {
+      if (page.mounted && ModalRoute.isCurrentOf(page) == true) Navigator.pop(page);
+    }
+  }
+
+  final route = CampusPageRoute<void>(
+    builder: (page) => MangaAccessGuard(
+      runtime: runtime,
+      service: service,
+      builder: (_) => MangaRepositoriesPage(runtime: runtime, service: service),
+      onLeave: () => Navigator.pop(page),
+      onEnter: () => unawaited(preview(page)),
+    ),
+  );
+  await Navigator.push(context, route);
+  await route.completed;
+}
+
 /// 先核对本机安全库，再创建书架和读取桌面续读记录。窗口租约独立于阅读器。
 class MangaAccessGuard extends StatefulWidget {
   const MangaAccessGuard({
@@ -162,7 +207,7 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
   void dispose() {
     widget.service.removeListener(_reload);
     _lifecycle.dispose();
-    _uncover();
+    _uncover(leaving: true);
     widget.service.reportAccess(_owner, unlocked: null);
     unawaited(_privacyLock.synchronized(() async {
       if (!_protected) return;
@@ -288,13 +333,13 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
     if (!elapsed.isNegative && elapsed < Duration(minutes: _settings!.lockTimeoutMinutes)) _uncover();
   }
 
-  void _uncover() {
+  void _uncover({bool leaving = false}) {
     _snapshot(false);
     _grace?.cancel();
     _grace = null;
     _hiddenAt = null;
     if (_cover == null) return;
-    widget.service.reportAccess(_owner, unlocked: true);
+    if (!leaving) widget.service.reportAccess(_owner, unlocked: true);
     _cover!.remove();
     _cover!.dispose();
     _cover = null;

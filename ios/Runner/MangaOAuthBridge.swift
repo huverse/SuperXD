@@ -39,7 +39,7 @@ final class MangaOAuthBridge: NSObject, FlutterSceneLifeCycleDelegate {
     guard url.scheme == "superxd-manga" else { return false }
     let value = url.absoluteString
     guard value.utf8.count <= 8192,
-          value.range(of: #"^superxd-manga://oauth/(bangumi|mangabaka|anilist|myanimelist|shikimori)[?#][^\x00-\x20\x7f]+\z"#, options: .regularExpression) != nil
+          value.range(of: #"^superxd-manga://(?:oauth/(?:bangumi|mangabaka|anilist|myanimelist|shikimori)[?#]|add-repo\?)[^\x00-\x20\x7f]+\z"#, options: .regularExpression) != nil
     else { return true }
     if ready {
       channel?.invokeMethod("callback", arguments: value)

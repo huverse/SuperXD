@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 
@@ -19,9 +20,12 @@ final class DeviceMangaOAuthCallback implements MangaOAuthCallbackPort {
     if (raw is! String || raw.length > 8192 || RegExp(r'[\x00-\x20\x7f]').hasMatch(raw)) return null;
     final uri = Uri.tryParse(raw);
     if (uri == null) return null;
+    // 先核对未经 Uri 归一化的路径，避免上级目录、空端口等被折叠为允许的入口。
+    final head = raw.split(RegExp('[?#]')).first;
     final provider = MangaTrackerProvider.callbackProvider(uri);
-    if (provider == null || raw.split(RegExp('[?#]')).first != provider.oauthRedirect.toString()) return null;
-    return uri;
+    if (provider != null && head == provider.oauthRedirect.toString()) return uri;
+    if (raw.length > 4096 || (head != 'superxd-manga://add-repo' && head != 'superxd-manga://add-repo/')) return null;
+    return parseMangaAddRepoLink(uri) == null ? null : uri;
   }
 
   static Future<void> _receive(MethodCall call) async {

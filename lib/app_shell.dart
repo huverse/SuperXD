@@ -72,6 +72,7 @@ import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/status_bar_scroll.dart';
 import 'package:superxd/theme/wallpaper_tone.dart';
+import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
@@ -219,13 +220,22 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     final legal = widget.services.legal;
     final features = _toolbox.features;
     if (port == null || legal == null || features == null) return;
+    bool canConsume() => mounted && _navigatorContext?.call()?.mounted == true &&
+        legal.agreedRevision != null && features.isOn(mangaFlag) &&
+        (widget.splashGone?.value ?? true) && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     final inbox = _mangaOAuth = MangaOAuthInbox(
-      canConsume: () => mounted && legal.agreedRevision != null && features.isOn(mangaFlag) &&
-          (widget.splashGone?.value ?? true) && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed,
+      canConsume: canConsume,
       openService: () async {
         await _toolbox.initialize();
         if (!mounted) throw StateError('应用外壳已关闭');
         return _toolbox.service<MangaService>(MangaService.serviceId);
+      },
+      onAddRepo: (link) async {
+        final service = await _toolbox.service<MangaService>(MangaService.serviceId);
+        if (!canConsume()) return;
+        final context = _navigatorContext?.call();
+        if (context == null || !context.mounted) return;
+        await openMangaAddRepoLink(context, _toolbox, service, link, canConsume: canConsume);
       },
       onResult: (message) {
         final context = _navigatorContext?.call();
@@ -233,6 +243,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
       },
     );
     _mangaFeatures = features.changes.listen((_) => _resumeOAuth());
+    WidgetsBinding.instance.addPostFrameCallback((_) => _resumeOAuth());
     widget.splashGone?.addListener(_resumeOAuth);
     unawaited(legal.agreed.then((_) => _resumeOAuth()));
     unawaited(inbox.listen(port));

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +11,7 @@ import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_surface.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_library_view.dart';
@@ -45,6 +48,48 @@ void main() {
   registerMihonLibraryChecks();
   registerMihonReaderChecks();
   group('漫画设置与密码锁', _settings);
+
+  testWidgets('工具页回读保留原列表和滚动位置，旧审批按钮不可点', (tester) async {
+    final approvals = <String>[];
+    Widget page(Future<String> future) => MaterialApp(
+      theme: campusTheme(),
+      home: MangaToolPage<String>(
+        title: '授权',
+        future: future,
+        retry: () {},
+        content: (value) => ListView(
+          children: [
+            const SizedBox(height: 400),
+            FilledButton(onPressed: () => approvals.add(value), child: Text(value)),
+            const SizedBox(height: 600),
+          ],
+        ),
+      ),
+    );
+    await tester.pumpWidget(page(Future.value('旧授权')));
+    expect(find.byType(CampusLoading), findsOneWidget);
+    await tester.pump();
+    final scroll = tester.state<ScrollableState>(find.byType(Scrollable));
+    scroll.position.jumpTo(200);
+    await tester.pump();
+    final pending = Completer<String>();
+    await tester.pumpWidget(page(pending.future));
+    for (var i = 0; i < 5; i++) {
+      expect(find.byType(CampusLoading), findsNothing);
+      expect(find.text('旧授权'), findsOneWidget);
+      expect(scroll.position.pixels, 200);
+      await tester.tapAt(tester.getCenter(find.text('旧授权')));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(approvals, isEmpty);
+    pending.complete('新授权');
+    await tester.pump();
+    await tester.pump();
+    expect(tester.state<ScrollableState>(find.byType(Scrollable)), same(scroll));
+    expect(scroll.position.pixels, 200);
+    await tester.tap(find.text('新授权'));
+    expect(approvals, ['新授权']);
+  });
 }
 
 void _settings() {

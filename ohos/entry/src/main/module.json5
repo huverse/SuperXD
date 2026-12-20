@@ -61,6 +61,10 @@
               {
                 "scheme": "superxd-manga",
                 "host": "oauth"
+              },
+              {
+                "scheme": "superxd-manga",
+                "host": "add-repo"
               }
             ]
           },

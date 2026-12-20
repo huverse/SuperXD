@@ -95,7 +95,10 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   Object? _loadingPage;
   int? _failedPage;
   bool _hasNext = false;
+  int _loadSeq = 0;
   bool _busy = false;
+  bool _mutating = false;
+  bool _openingReader = false;
   bool _failed = false;
   bool _expanded = false;
   String? _knockText;
@@ -148,33 +151,40 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     );
   }
 
-  Future<void> _load({bool reset = false, MangaChapterFilter? filter}) async {
+  Future<void> _load({bool reset = false, MangaChapterFilter? filter, bool silent = false, String? saved}) async {
     if (_busy) return;
+    final seq = ++_loadSeq;
+    bool current() => mounted && seq == _loadSeq;
     final revision = ++_offlineRevision;
-    setState(() {
-      _busy = true;
-      _failed = false;
-    });
-    _loadingPage = null;
+    // 已有详情时保留整页交互，阅读器退场后不要先把续读按钮切成禁用态。
+    if (!silent || _book == null) {
+      setState(() {
+        _busy = true;
+        _failed = false;
+      });
+    }
     final selected = filter ?? _filter;
     try {
       final book = await _workspace.manga(widget.mangaId);
-      if (!mounted) return;
+      if (!current()) return;
       if (book == null) {
-        setState(() => _book = null);
+        setState(() {
+          _book = null;
+          _busy = false;
+        });
         return;
       }
+      String? knockText;
       if (campusIsOhos) {
-        _knockText = null;
         try {
-          _knockText = (await _workspace.buildPublicReadingList([book.id])).toPublicShareText();
+          knockText = (await _workspace.buildPublicReadingList([book.id])).toPublicShareText();
         } catch (error, stack) {
           campusLog('[Manga] action=preparePublicBook errorType=${error.runtimeType}\n$stack');
         }
-        if (!mounted) return;
+        if (!current()) return;
       }
       final offline = book.remoteInstanceId == null ? <int>{} : {...await _workspace.offlineChapterIds(book.id)};
-      if (!mounted) return;
+      if (!current()) return;
       final pages = <int, _Chapters>{};
       var count = 0;
       var more = false;
@@ -182,7 +192,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       final starts = <int>{0, if (!reset && filter == null) ..._pages.keys}.toList()..sort();
       for (final start in starts) {
         final page = await _query(start, selected);
-        if (!mounted) return;
+        if (!current()) return;
         if (page.items.isEmpty && start > 0) break;
         pages[start] = page;
         count = start + page.items.length;
@@ -190,6 +200,9 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         if (!more) break;
       }
       setState(() {
+        _busy = false;
+        _knockText = knockText;
+        _loadingPage = null;
         _book = book;
         _offline = offline;
         _filter = selected;
@@ -201,12 +214,21 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         _hasNext = more;
         _count = count;
       });
+      // 等新章节状态上屏再提示成功，避免用户根据提示重新打开旧的章节操作。
+      if (saved != null && mounted) showCampusToast(context, saved);
       if (revision != _offlineRevision) unawaited(_refreshOffline());
     } catch (error, stack) {
+      if (mounted && seq == _loadSeq && silent && _book != null) {
+        showMangaError(context, error, stack, message: '更新漫画详情失败');
+        return;
+      }
       campusLog('[Manga] action=detail errorType=${error.runtimeType}\n$stack');
-      if (mounted) setState(() => _failed = true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
+      if (current()) {
+        setState(() {
+          _busy = false;
+          _failed = true;
+        });
+      }
     }
   }
 
@@ -258,11 +280,15 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   Future<void> _save(
     Future<void> Function() write,
     String message, {
+    bool blocking = false,
     bool resetPage = false,
     MangaChapterFilter? filter,
   }) async {
-    if (_busy) return;
-    setState(() => _busy = true);
+    if (_busy || _mutating) return;
+    // 写入前废弃旧快照。短时本机写入只防重入，远端和文件操作才显示忙态。
+    _loadSeq++;
+    _mutating = true;
+    if (blocking) setState(() => _busy = true);
     final service = widget.service;
     try {
       await write();
@@ -274,14 +300,15 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       if (mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '操作失败，请重试'));
       return;
     } finally {
-      if (mounted) setState(() => _busy = false);
+      _mutating = false;
+      if (blocking && mounted) setState(() => _busy = false);
     }
     if (!mounted) return;
-    showCampusToast(context, message);
-    await _load(reset: resetPage, filter: filter);
+    await _load(reset: resetPage, filter: filter, silent: true, saved: message);
   }
 
   Future<void> _refresh(MangaRecord book) async {
+    if (_busy || _mutating || _refreshing) return;
     final service = widget.service;
     setState(() => _refreshing = true);
     try {
@@ -295,6 +322,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
           service.setNeedsVerification(book.remoteInstanceId!, false);
         },
         '章节已刷新',
+        blocking: true,
         resetPage: true,
       );
     } finally {
@@ -320,7 +348,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       action: '删除',
       destructive: true,
     );
-    if (mounted && ok) await _save(() => _workspace.deleteOfflineManga(widget.mangaId), '已删除离线副本');
+    if (mounted && ok) await _save(() => _workspace.deleteOfflineManga(widget.mangaId), '已删除离线副本', blocking: true);
   }
 
   Future<void> _menu(BuildContext anchor, MangaRecord book) async {
@@ -447,7 +475,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
           message: '将最近阅读的章节与页码发送到已连接的书库，可能覆盖远端进度。',
           action: '确认回写',
         );
-        if (mounted && ok) await _save(() => _workspace.syncEnhancedRemoteProgress(book.id), '已回写阅读进度');
+        if (mounted && ok) await _save(() => _workspace.syncEnhancedRemoteProgress(book.id), '已回写阅读进度', blocking: true);
       case _BookAction.deleteOffline:
         await _deleteOffline();
       case _BookAction.cover:
@@ -457,7 +485,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
           final image = await pick(source: ImageSource.gallery, maxSide: 1600, quality: 92);
           if (image == null) return;
           try {
-            if (mounted) await _save(() => _workspace.setCover(book.id, File(image.path)), '封面已更新');
+            if (mounted) await _save(() => _workspace.setCover(book.id, File(image.path)), '封面已更新', blocking: true);
           } finally {
             await image.discard();
           }
@@ -466,22 +494,29 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         }
       case _BookAction.resetCover:
         final ok = await showCampusConfirm(context, title: '重置封面', message: '删除自定义封面，恢复原封面？', action: '重置', destructive: true);
-        if (mounted && ok) await _save(() => _workspace.setCover(book.id, null), '已恢复原封面');
+        if (mounted && ok) await _save(() => _workspace.setCover(book.id, null), '已恢复原封面', blocking: true);
     }
   }
 
   Future<void> _favorite(MangaRecord book) async {
+    if (_busy || _mutating) return;
     if (book.favorite) {
       final ok = await showCampusConfirm(context, title: '移出书架', message: '保留本地文件、笔记和阅读记录。', action: '移出', destructive: true);
       if (mounted && ok) await _save(() => _workspace.setFavorite({book.id}, false), '已移出书架');
       return;
     }
-    if (_busy) return;
-    setState(() => _busy = true);
-    final saved = await addMangaToLibrary(context, widget.service, book);
-    if (!mounted) return;
-    setState(() => _busy = false);
-    if (saved) await _load();
+    await _changeLibrary(() => addMangaToLibrary(context, widget.service, book));
+  }
+
+  Future<void> _changeLibrary(Future<bool> Function() save) async {
+    if (_busy || _mutating) return;
+    _mutating = true;
+    try {
+      final saved = await save();
+      if (mounted && saved) await _load(silent: true);
+    } finally {
+      _mutating = false;
+    }
   }
 
   Future<void> _track(MangaRecord book) async {
@@ -489,7 +524,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       context,
       CampusPageRoute<void>(builder: (_) => MangaBookTrackPage(service: widget.service, runtime: widget.runtime, book: book)),
     );
-    if (mounted) await _load();
+    if (mounted) await _load(silent: true);
   }
 
   Future<void> _notes(MangaRecord book) async {
@@ -591,14 +626,13 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     );
     if (mounted && saved == true) {
       showCampusToast(context, '笔记已保存');
-      await _load();
+      await _load(silent: true);
     }
   }
 
-  Future<void> _categories(MangaRecord book) async {
-    final saved = await pickMangaCategories(context, widget.service, {book.id: book.categoryIds}, addToLibrary: !book.favorite);
-    if (saved && mounted) await _load();
-  }
+  Future<void> _categories(MangaRecord book) => _changeLibrary(
+    () => pickMangaCategories(context, widget.service, {book.id: book.categoryIds}, addToLibrary: !book.favorite),
+  );
 
   Future<void> _filterChapters(MangaRecord book) async {
     final result = await showCampusSheet<(MangaChapterFilter, Set<String>)>(
@@ -610,32 +644,35 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     if (excluded.length != book.excludedScanlators.length || !excluded.containsAll(book.excludedScanlators)) {
       await _save(() => _workspace.setExcludedScanlators(book.id, excluded), '汉化组已更新', resetPage: true, filter: filter);
     } else {
-      await _load(filter: filter);
+      await _load(filter: filter, silent: true);
     }
   }
 
-  void _read(int chapterId, {bool restart = false, bool resume = false}) {
-    if (_busy || ModalRoute.isCurrentOf(context) != true) return;
+  Future<void> _read(int chapterId, {bool restart = false, bool resume = false}) async {
+    if (_busy || _openingReader || ModalRoute.isCurrentOf(context) != true) return;
     if (!resume && _book?.downloadedOnly == true && _book?.remoteInstanceId != null && !_offline.contains(chapterId)) {
       showCampusToast(context, '本章尚未下载');
       return;
     }
-    Navigator.push(
-      context,
-      CampusPageRoute<void>(
-        builder: (_) => MangaReaderPage(
-          runtime: widget.runtime,
-          service: widget.service,
-          chapterId: chapterId,
-          restart: restart,
-          filter: resume ? _readingOrder : _filter,
-          // 系统返回时进度写入可能晚于转场，等控制器收尾再回读当前分页。
-          onClosed: () async {
-            if (mounted) await _load();
-          },
-        ),
+    final route = CampusPageRoute<void>(
+      builder: (_) => MangaReaderPage(
+        runtime: widget.runtime,
+        service: widget.service,
+        chapterId: chapterId,
+        restart: restart,
+        filter: resume ? _readingOrder : _filter,
+        // 系统返回时进度写入可能晚于转场，等控制器收尾再回读当前分页。
+        onClosed: () async {
+          if (mounted) await _load(silent: true);
+        },
       ),
     );
+    _openingReader = true;
+    try {
+      await Navigator.push(context, route);
+    } finally {
+      _openingReader = false;
+    }
   }
 
   Future<void> _preview(MangaChapterRecord chapter, int index) async {
@@ -684,7 +721,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         _selected.clear();
         _selecting = false;
       }
-    }, '已标记此前章节');
+    }, '已标记此前章节', blocking: true);
   }
 
   void _toggle(MangaChapterRecord chapter, int index) => setState(() {
@@ -697,6 +734,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     final first = math.min(anchor, index);
     final last = math.max(anchor, index);
     final range = <int, ({int index, bool bookmark})>{};
+    _loadSeq++;
     setState(() => _busy = true);
     try {
       for (var start = first ~/ _pageSize * _pageSize; start <= last; start += _pageSize) {
@@ -739,7 +777,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   }
 
   Future<void> _applySelection(_BatchAction action) async {
-    if (_busy || _selected.isEmpty) return;
+    if (_busy || _mutating || _selected.isEmpty) return;
     final count = _selected.length;
     final bookmark = action == _BatchAction.bookmark ? !_selected.values.every((value) => value.bookmark) : null;
     final read = switch (action) {
@@ -763,6 +801,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       );
       if (!mounted || !ok) return;
     }
+    _loadSeq++;
     setState(() {
       _operation = action;
       _busy = true;
@@ -816,7 +855,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       }
       if (_selected.length < count && action != _BatchAction.download) {
         service.refresh();
-        if (mounted) await _load();
+        if (mounted) await _load(silent: true);
       }
     }
   }
@@ -1118,7 +1157,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     await Navigator.push(context, CampusPageRoute<void>(
       builder: (_) => MangaGlobalSearchPage(runtime: widget.runtime, service: widget.service, initialQuery: query),
     ));
-    if (mounted) await _load();
+    if (mounted) await _load(silent: true);
   }
 
   Widget _header(MangaRecord? book, double width) {

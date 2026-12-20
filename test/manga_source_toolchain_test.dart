@@ -85,7 +85,7 @@ defineMangaSource({
 })
 ''';
 
-Future<Directory> _sample(Directory parent, {String version = '1.0.0'}) async {
+Future<Directory> _sample(Directory parent, {String version = '1.0.0', List<String> languages = const ['zh']}) async {
   final dir = await parent.createTemp('source-');
   final manifest = {
     'id': 'example.catalog', 'name': '合成书目', 'version': version, 'license': 'MIT', 'apiVersion': 1,
@@ -100,8 +100,8 @@ Future<Directory> _sample(Directory parent, {String version = '1.0.0'}) async {
       },
     ],
     'sources': [
-      {
-        'stableId': 'main', 'name': '合成图源', 'language': 'zh', 'rating': 'everyone',
+      for (final (index, language) in languages.indexed) {
+        'stableId': index == 0 ? 'main' : 'main$index', 'name': '合成图源', 'language': language, 'rating': 'everyone',
         'capabilities': ['popular', 'latest', 'search', 'filters', 'details', 'chapters', 'pages', 'resolveImage'],
         'filters': [
           {'id': 'status', 'type': 'select', 'label': '状态', 'options': ['open']},
@@ -264,6 +264,23 @@ void _sampleTests() {
 
 // 目录签名
 void _catalogTests() {
+  test('旧目录可省略语言，新目录规范化标签并限制长度和数量', () {
+    final row = <String, Object?>{
+      'id': 'example.catalog', 'version': '1.0.0', 'url': 'https://repo.example.com/plugin.sxdmanga',
+      'sha256': 'a' * 64, 'size': 1,
+    };
+    List<String> languages() => MangaExtensionCatalog.decode({
+      'format': 1, 'version': 1, 'publishedAt': '2026-12-20T00:00:00Z', 'plugins': [row],
+    }).plugins.single.languages;
+    expect(languages(), isEmpty);
+    row['languages'] = ['EN', 'en', 'zh-Hant'];
+    expect(languages(), ['en', 'zh-hant']);
+    for (final invalid in [null, 'zh', [''], ['a' * 25], ['bad tag'], [1], List.filled(17, 'zh')]) {
+      row['languages'] = invalid;
+      expect(languages, throwsFormatException);
+    }
+  });
+
   test('漫画目录复核 Ed25519 签名，拒绝篡改、同版换包和回退，保留已下架版本', () async {
     final root = await Directory.systemTemp.createTemp('manga-catalog-');
     addTearDown(() => root.delete(recursive: true));
@@ -294,7 +311,7 @@ void _catalogTests() {
           baseUrl: baseUrl,
         );
 
-    final dir = await _sample(root);
+    final dir = await _sample(root, languages: ['zh', 'EN', 'en']);
     final first = File('${packages.path}/one.sxdmanga');
     await first.writeAsBytes(Uint8List(mangaPluginByteLimit + 1));
     await expectLater(build(1), throwsFormatException);
@@ -308,6 +325,7 @@ void _catalogTests() {
     expect(catalog.expiresAt, DateTime.utc(2027));
     final entry = catalog.current['example.catalog']!;
     expect(entry.name, '合成书目');
+    expect(entry.languages, ['en', 'zh']);
     expect(entry.url.toString(), 'https://catalog.example.com/manga/plugins/${plugin.sha256}.sxdmanga');
     expect(entry.size, plugin.bytes.length);
     expect(entry.sha256, plugin.sha256);
@@ -352,6 +370,8 @@ void _catalogTests() {
     expect(third.plugins, hasLength(2));
     expect(third.withdrawn(entry.id, entry.version), isTrue);
     expect(third.plugins.singleWhere((p) => p.withdrawn).sha256, plugin.sha256);
+    expect(third.plugins.singleWhere((p) => p.withdrawn).languages, entry.languages);
+    expect(third.current[entry.id]!.languages, ['zh']);
     expect(third.current[entry.id]!.url.host, 'cdn.example.com');
   });
 }
