@@ -910,7 +910,7 @@ class _TodayPageState extends State<TodayPage> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(width: 8),
-          CampusGlassCircleButton(label: _syncing ? '同步中' : '同步', size: 44, onPressed: _syncing || _choosing ? null : _chooseSync, icon: const CampusIcon(CampusIcons.sync, size: 20)),
+          CampusGlassCircleButton(label: _syncing ? '同步中' : '同步', size: 44, busy: _syncing, onPressed: _syncing || _choosing ? null : _chooseSync, icon: const CampusIcon(CampusIcons.sync, size: 20)),
         ]);
       })),
     ));

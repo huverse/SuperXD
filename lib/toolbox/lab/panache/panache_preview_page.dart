@@ -36,7 +36,8 @@ class PanachePreviewPage extends StatefulWidget {
 
 class _PanachePreviewPageState extends State<PanachePreviewPage> {
   late int _index = widget.initialIndex.clamp(0, widget.pages.length - 1);
-  bool _exporting = false;
+  PanacheExportFormat? _exportFormat;
+  bool get _exporting => _exportFormat != null;
 
   File? _preview;
   int _generation = 0;
@@ -106,11 +107,11 @@ class _PanachePreviewPageState extends State<PanachePreviewPage> {
 
   Future<void> _triggerExport(PanacheExportFormat format) async {
     if (_exporting) return;
-    setState(() => _exporting = true);
+    setState(() => _exportFormat = format);
     try {
       await widget.onExport(format, _index);
     } finally {
-      if (mounted) setState(() => _exporting = false);
+      if (mounted) setState(() => _exportFormat = null);
     }
   }
 
@@ -141,6 +142,7 @@ class _PanachePreviewPageState extends State<PanachePreviewPage> {
             padding: const EdgeInsets.only(right: CampusGap.small),
             child: CampusGlassCircleButton(
               label: '保存当前页图片',
+              busy: _exportFormat == PanacheExportFormat.png,
               size: 44,
               onPressed: _exporting ? null : () => _triggerExport(PanacheExportFormat.png),
               icon: const CampusIcon(CampusIcons.download),

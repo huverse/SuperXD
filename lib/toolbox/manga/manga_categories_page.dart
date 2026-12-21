@@ -250,9 +250,8 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
                   label: '新建分类',
                   size: 44,
                   onPressed: _saving == null && rows != null ? () => _edit(rows) : null,
-                  icon: _saving == 0
-                      ? const CampusLoader(size: 24)
-                      : const CampusIcon(CampusIcons.add),
+                  busy: _saving == 0,
+                  icon: const CampusIcon(CampusIcons.add),
                 ),
               ),
             ),

@@ -359,7 +359,13 @@ class _DeveloperLogPageState extends State<DeveloperLogPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => FutureBuilder<List<_LogEntry>>(
+    future: _records,
+    builder: _scaffold,
+  );
+
+  Widget _scaffold(BuildContext context, AsyncSnapshot<List<_LogEntry>> snapshot) {
+    final reading = snapshot.connectionState == ConnectionState.waiting;
     final colors = CampusPalette.of(context);
     return Scaffold(
       appBar: AppBar(
@@ -368,7 +374,13 @@ class _DeveloperLogPageState extends State<DeveloperLogPage> {
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 12),
-            child: CampusGlassCircleButton(label: '刷新', size: 44, onPressed: _reload, icon: const CampusIcon(CampusIcons.sync)),
+            child: CampusGlassCircleButton(
+              label: '刷新',
+              size: 44,
+              busy: reading && snapshot.hasData,
+              onPressed: reading ? null : _reload,
+              icon: const CampusIcon(CampusIcons.sync),
+            ),
           ),
         ],
       ),
@@ -392,52 +404,47 @@ class _DeveloperLogPageState extends State<DeveloperLogPage> {
             final query = _search.text.trim();
             // 不分大小写的正则直接找：每按一个键都要把上千条（不少带堆栈）过一遍，比逐条转小写再找快一倍以上，没找到时快得更多。
             final pattern = query.isEmpty ? null : RegExp(RegExp.escape(query), caseSensitive: false);
-            return FutureBuilder<List<_LogEntry>>(
-              future: _records,
-              builder: (context, snapshot) {
-                if (snapshot.hasError) return CampusLoadError(message: '日志读取没完成', onRetry: _reload);
-                final records = snapshot.data;
-                if (records == null) return const Center(child: CampusLoading(label: '正在读取'));
-                final shown = pattern == null ? records : [for (final record in records) if (pattern.hasMatch(record.text)) record];
-                if (shown.isEmpty) return Center(child: Text(records.isEmpty ? '还没有日志' : '没有匹配的日志', style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)));
-                return CampusScrollFade(child: ListView.builder(
-                  padding: campusScrollPadding(context, const EdgeInsets.fromLTRB(16, 8, 16, 16)),
-                  itemCount: shown.length,
-                  itemBuilder: (context, index) {
-                    final record = shown[index];
-                    final open = _expanded.contains(record);
-                    return InkWell(
-                      borderRadius: BorderRadius.circular(CampusGap.medium),
-                      onTap: () => setState(() {
-                        if (!_expanded.remove(record)) _expanded.add(record);
-                      }),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                            DotSeparatedText(record.count > 1 ? '共 ${record.count} 次 · 最近 ${_time(record.time)}' : _time(record.time), style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)),
-                            open
-                                ? SelectableText(record.text, style: TextStyle(fontSize: 14, fontFamily: 'monospace', color: colors.onSurface))
-                                : Text(record.text, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, fontFamily: 'monospace', color: colors.onSurface)),
-                          ])),
-                          if (open)
-                            IconButton(
-                              tooltip: '复制这条',
-                              onPressed: () async {
-                                await Clipboard.setData(ClipboardData(text: '${record.time.toIso8601String()} ${record.text}'));
-                                if (context.mounted) showCampusToast(context, '已复制');
-                              },
-                              icon: const CampusIcon(CampusIcons.copy),
-                            )
-                          else
-                            Padding(padding: const EdgeInsets.all(12), child: CampusIcon(CampusIcons.expand, size: 20, color: colors.onSurfaceVariant)),
-                        ]),
-                      ),
-                    );
-                  },
-                ));
+            if (snapshot.hasError) return CampusLoadError(message: '日志读取没完成', onRetry: _reload);
+            final records = snapshot.data;
+            if (records == null) return const Center(child: CampusLoading(label: '正在读取'));
+            final shown = pattern == null ? records : [for (final record in records) if (pattern.hasMatch(record.text)) record];
+            if (shown.isEmpty) return Center(child: Text(records.isEmpty ? '还没有日志' : '没有匹配的日志', style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)));
+            return CampusScrollFade(child: ListView.builder(
+              padding: campusScrollPadding(context, const EdgeInsets.fromLTRB(16, 8, 16, 16)),
+              itemCount: shown.length,
+              itemBuilder: (context, index) {
+                final record = shown[index];
+                final open = _expanded.contains(record);
+                return InkWell(
+                  borderRadius: BorderRadius.circular(CampusGap.medium),
+                  onTap: () => setState(() {
+                    if (!_expanded.remove(record)) _expanded.add(record);
+                  }),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        DotSeparatedText(record.count > 1 ? '共 ${record.count} 次 · 最近 ${_time(record.time)}' : _time(record.time), style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)),
+                        open
+                            ? SelectableText(record.text, style: TextStyle(fontSize: 14, fontFamily: 'monospace', color: colors.onSurface))
+                            : Text(record.text, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, fontFamily: 'monospace', color: colors.onSurface)),
+                      ])),
+                      if (open)
+                        IconButton(
+                          tooltip: '复制这条',
+                          onPressed: () async {
+                            await Clipboard.setData(ClipboardData(text: '${record.time.toIso8601String()} ${record.text}'));
+                            if (context.mounted) showCampusToast(context, '已复制');
+                          },
+                          icon: const CampusIcon(CampusIcons.copy),
+                        )
+                      else
+                        Padding(padding: const EdgeInsets.all(12), child: CampusIcon(CampusIcons.expand, size: 20, color: colors.onSurfaceVariant)),
+                    ]),
+                  ),
+                );
               },
-            );
+            ));
           },
         )),
       ])))),

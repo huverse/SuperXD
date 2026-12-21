@@ -23,12 +23,8 @@ class CampusGlassBlend<T> extends StatefulWidget {
 
 class _CampusGlassBlendState<T> extends State<CampusGlassBlend<T>> with SingleTickerProviderStateMixin {
   late T _shown = widget.look;
-  late final _cover = AnimationController(
-    vsync: this,
-    // 盖板从透明到盖满（或反过来）的时长；换档要盖满再揭开，共两段。
-    duration: const Duration(milliseconds: 240),
-    value: widget.opaque(widget.look) ? 1 : 0,
-  );
+  AnimationController? _cover;
+  double get _restingCover => widget.opaque(_shown) ? 1 : 0;
 
   @override
   void didUpdateWidget(CampusGlassBlend<T> oldWidget) {
@@ -41,36 +37,42 @@ class _CampusGlassBlendState<T> extends State<CampusGlassBlend<T>> with SingleTi
   void _advance() {
     final target = widget.look;
     if (MediaQuery.disableAnimationsOf(context)) {
-      _cover.stop();
+      _cover?.stop();
       if (_shown != target) setState(() => _shown = target);
-      _cover.value = widget.opaque(target) ? 1 : 0;
+      _cover?.value = _restingCover;
       return;
     }
-    if (_shown != target && (widget.opaque(_shown) || _cover.value >= 1)) {
+    // 首次换档前不分配控制器。起点由当前显示的档位决定。
+    final cover = _cover ??= AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 240),
+      value: _restingCover,
+    );
+    if (_shown != target && (widget.opaque(_shown) || cover.value >= 1)) {
       setState(() => _shown = target);
     }
     if (_shown == target) {
       if (widget.opaque(target)) {
-        _cover.forward();
+        cover.forward();
       } else {
-        _cover.reverse();
+        cover.reverse();
       }
       return;
     }
-    _cover.forward().whenCompleteOrCancel(() {
-      if (mounted && _cover.value >= 1 && _shown != widget.look) _advance();
+    cover.forward().whenCompleteOrCancel(() {
+      if (mounted && cover.value >= 1 && _shown != widget.look) _advance();
     });
   }
 
   @override
   void dispose() {
-    _cover.dispose();
+    _cover?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
-    animation: _cover,
-    builder: (context, _) => widget.builder(context, _shown, Curves.easeInOutCubic.transform(_cover.value)),
+    animation: _cover ?? kAlwaysDismissedAnimation,
+    builder: (context, _) => widget.builder(context, _shown, Curves.easeInOutCubic.transform(_cover?.value ?? _restingCover)),
   );
 }

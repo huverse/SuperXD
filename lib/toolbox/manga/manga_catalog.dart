@@ -737,12 +737,10 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
             CampusGlassCircleButton(
               label: '筛选',
               size: 44,
+              active: _filtered,
+              busy: loadingFilters,
               onPressed: enabled ? () => _openFilter(page) : null,
-              icon: loadingFilters
-                  ? const CampusLoader(size: 20)
-                  : _filtered
-                  ? const Badge(child: CampusIcon(CampusIcons.filter))
-                  : const CampusIcon(CampusIcons.filter),
+              icon: const CampusIcon(CampusIcons.filter),
             ),
             const SizedBox(width: CampusGap.small),
             if (_local) ...[

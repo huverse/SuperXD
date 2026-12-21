@@ -197,6 +197,7 @@ class MangaHistoryView extends StatelessWidget {
         CampusGlassCircleButton(
           label: searching ? '收起搜索' : '搜索历史',
           size: 44,
+          active: searching,
           onPressed: onSearch,
           icon: CampusIcon(searching ? CampusIcons.close : CampusIcons.search),
         ),

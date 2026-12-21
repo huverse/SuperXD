@@ -303,7 +303,7 @@ class _ZhuliFavoritesPageState extends State<ZhuliFavoritesPage> {
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 12),
-            child: Builder(builder: (anchor) => CampusGlassCircleButton(label: '添加常用设备', size: 44, onPressed: _adding ? null : () => unawaited(_addMenu(anchor)), icon: const CampusIcon(CampusIcons.add))),
+            child: Builder(builder: (anchor) => CampusGlassCircleButton(label: '添加常用设备', size: 44, busy: _adding, onPressed: _adding ? null : () => unawaited(_addMenu(anchor)), icon: const CampusIcon(CampusIcons.add))),
           ),
         ],
       ),

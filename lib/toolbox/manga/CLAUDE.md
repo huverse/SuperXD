@@ -7,7 +7,7 @@
 
 - manga_service.dart 管工作区打开、统一图源同步、下载通知、关闭与清除数据。系统备份与私有备份共用确认和副本回收。仅在内存保留最近要求验证的图源编号，上限见 setNeedsVerification。单页系统分享经 shareImage，副本回收见上层索引。导出经 publishExternal 发布 .tachibk、加密侧车或单页图片，发布结束清理缓存副本，清除数据不动已导出的文件。
 - manga_page.dart 复用 CampusFloatingBar 和分支动画，按需挂载书架、更新、历史、浏览、更多。处理多选与搜索返回优先级、键盘和底部安全区，鸿蒙续读卡经 resumeReading 与历史共用续读入口。返回规则见 _back 的人工决策。
-- manga_parts.dart 提供顶栏、跟随翻页和横拖的 MangaTabs、分组卡、日期头、设置行、进度环与书架空态。manga_cover.dart 管书封角标、选择态和详情头图，按极值控制三种文字的对比度。
+- manga_parts.dart 提供顶栏、跟随翻页和横拖的 MangaTabs、分组卡、日期头、设置行、进度环与书架空态。行内下载和顶栏操作共用主题的 CampusProgressRing。manga_cover.dart 管书封角标、选择态和详情头图，按极值控制三种文字的对比度。
 - manga_more_view.dart 分列本地漫画与离线占用，汇总书库和同步状态，提供设置、仅限已下载、无痕模式、下载队列、分类、统计、扩展仓库、追踪、同步、备份、公开书单与维护入口。清除复用注册表提示和框架清理。
 - manga_settings_page.dart 按设置标题和关键词搜索，展示当前值并在返回时回读。manga_settings_sections.dart 管书架、阅读器、下载、浏览与图源、追踪、安全与隐私和高级设置。
 - manga_storage_settings.dart 按平台能力选择外部目录，授权失效可重选，恢复私有目录先确认。变更后由 manga_service.dart 重扫本地漫画并刷新占用，与书架和更新页共用扫描结果提示。备份保留设置与后台维护共用。
@@ -37,7 +37,7 @@
 - 书架下拉按收藏来源决定更新或重扫，仅本机与仅限已下载只重扫本地。与更新栏共用 manga_ui.dart 的结果提示，见 manga_m4_ui_test.dart。
 - manga_library_tiles.dart 绘制紧凑网格、宽松网格、带续读页码的列表、纯封面及批量选择标记，按方向选择列数，按偏好显示角标和续读按钮。
 - manga_library_settings.dart 提供书架与章节共用的筛选排序面板。书架的筛选、排序和显示在等高面板即时保存，清除筛选保留排序，设备级开关优先于已离线筛选。章节待应用后统一查询。
-- manga_paged_list.dart 供书架、更新、历史及选书共用，按需分页并合并连续搜索，支持下拉刷新和按 projection 原地补取列表字段。加载、错误和空态也接受纵向拖动。单组驻留上限见 _window。章节目录与公开书单通过 shrinkWrap 按内容收高。
+- manga_paged_list.dart 供书架、更新、历史及选书共用，按需分页并合并连续搜索，支持下拉刷新和按 projection 原地补取列表字段。加载后通过 onItemsChanged 更新书架全选状态。加载、错误和空态也接受纵向拖动。单组驻留上限见 _window。章节目录与公开书单通过 shrinkWrap 按内容收高。
 - manga_category_picker.dart 供详情、目录与书架共用，支持原地新建分类，按默认入架分类自动分配或询问。确认时收藏和分类一起落库，取消不改收藏。
 - manga_detail_page.dart 管书目、封面大图、收藏与分类、逐书追踪与分享、笔记退出确认、汉化组、章节滑动操作和区间多选。按需续载章节并回收远页，支持阅读、远端刷新、下载及自托管进度回写，头图可见时关闭云雾遮盖。
 - manga_detail_page.dart 从阅读器返回时原地回读，保留阅读入口。_loadSeq 丢弃过期结果，书目、离线状态和章节列表一并更新。

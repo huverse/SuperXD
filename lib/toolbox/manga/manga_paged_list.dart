@@ -32,6 +32,7 @@ class MangaPagedList<T> extends StatefulWidget {
     required this.load,
     required this.sliverBuilder,
     required this.emptyBuilder,
+    this.onItemsChanged,
     this.header,
     this.refreshControl,
     this.filter,
@@ -48,6 +49,8 @@ class MangaPagedList<T> extends StatefulWidget {
   final Future<List<T>> Function(String query, int offset, int limit) load;
   final Widget Function(BuildContext context, List<T> items) sliverBuilder;
   final Widget Function(BuildContext context, String query) emptyBuilder;
+  // 当前已加载的一组，和 sliverBuilder 共用。供顶栏在翻页后核对全选状态。
+  final ValueChanged<List<T>>? onItemsChanged;
   final Widget? header;
   final Widget? refreshControl;
   final Object? filter;
@@ -214,6 +217,7 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
         _loading = false;
         _replacing = false;
       });
+      widget.onItemsChanged?.call(_items);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !_scroll.hasClients) return;
         if (scrollTop) _scroll.jumpTo(0);

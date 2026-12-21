@@ -14,6 +14,9 @@ Color campusProminentFill(Color color, {required bool pressed, required bool dis
     ? Color.alphaBlend(Colors.black.withValues(alpha: .14), color)
     : color;
 
+// 仅圆钮覆盖普通控件的禁用、按下与染色规则。空值沿用原材质。
+enum CampusCircleStyle { disabled, active, busy }
+
 // 按钮和手势反馈共用材质；不提供点击行为或按钮语义。
 class CampusGlassSurface extends StatelessWidget {
   const CampusGlassSurface({
@@ -25,6 +28,7 @@ class CampusGlassSurface extends StatelessWidget {
     this.focused = false,
     this.softOutline = false,
     this.tint,
+    this.circleStyle,
   });
   final Widget child;
   final bool round;
@@ -32,6 +36,7 @@ class CampusGlassSurface extends StatelessWidget {
   final bool pressed;
   final bool focused;
   final bool softOutline;
+  final CampusCircleStyle? circleStyle;
   // 强调按钮的染色（accent，破坏性操作为 dangerFill）：玻璃底色几乎不透明地铺这个色，白字才可读；实色档直接用它。
   final Color? tint;
 
@@ -41,20 +46,37 @@ class CampusGlassSurface extends StatelessWidget {
     final nested = GlassPanelScope.maybeOf(context);
     final materialize = nested == null ? CampusGlassMaterialize.maybeOf(context) : null;
     final radius = round ? 1000.0 : 12.0;
-    // 实色档里选中、按下同样着 surfaceSelected，高对比度下选中态不只靠勾号区分。
     final tint = this.tint;
-    final solidColor = tint != null
-        ? campusProminentFill(tint, pressed: pressed, disabled: disabled)
-        : disabled || pressed
-        ? palette.surfaceSelected
-        : palette.glassFallback;
+    // 深色下直接把光晕叠在 glassFallback 上会冲淡进度环，先在同色系深底上合成。
+    final solidColor = switch (circleStyle) {
+      CampusCircleStyle.busy => Color.alphaBlend(
+        palette.accent.withValues(alpha: palette.isDark ? .16 : .10),
+        palette.isDark ? palette.backgroundTop : Colors.white,
+      ),
+      CampusCircleStyle.active when disabled => Color.alphaBlend(
+        palette.accent.withValues(alpha: .76),
+        palette.isDark ? palette.backgroundTop : palette.onSurfaceVariant,
+      ),
+      CampusCircleStyle.disabled => palette.surface,
+      _ => tint != null
+          ? campusProminentFill(tint, pressed: pressed, disabled: disabled)
+          : disabled || pressed
+          ? palette.surfaceSelected
+          : palette.glassFallback,
+    };
+    // 染色玻璃透出 8% 背景。补偿最亮的白底，保留内沿流光与白图标的对比度。
+    final glassTint = switch (circleStyle) {
+      CampusCircleStyle.active => Color.lerp(solidColor, Colors.black, .10),
+      CampusCircleStyle.busy => solidColor,
+      _ => tint == null ? null : solidColor,
+    };
+    final solid = nested?.opaque == true || (circleStyle == null && (disabled || (tint != null && nested != null)));
     return ValueListenableBuilder<bool>(
       valueListenable: campusGlassReady,
       child: child,
-      // 禁用、未就绪、父面板实色都画实色；与玻璃互换和换档经盖板过渡，不突变。
+      // 普通按钮禁用时画实色，圆钮保留磨砂。实色互换和换档经盖板过渡。
       builder: (context, ready, content) => CampusGlassBlend<CampusGlassTier>(
-        // 玻璃面板（弹窗、弹层）里的强调按钮画实色：父玻璃内的按钮只做半透明 vibrancy，会把强调色冲淡成像禁用的浅色（同 iOS 浮层里的 prominent 按钮是不透明的）。
-        look: disabled || !ready || nested?.opaque == true || (tint != null && nested != null) ? CampusGlassTier.solid : CampusGlassScope.tierOf(context, ready: ready),
+        look: solid || !ready ? CampusGlassTier.solid : CampusGlassScope.tierOf(context, ready: ready),
         opaque: (tier) => tier == CampusGlassTier.solid,
         builder: (context, tier, cover) {
           if (tier == CampusGlassTier.solid) {
@@ -65,12 +87,14 @@ class CampusGlassSurface extends StatelessWidget {
                 border: Border.all(
                   color: focused
                       ? palette.primary
-                      : tint != null
+                      : circleStyle == CampusCircleStyle.busy
+                      ? palette.navAccent.withValues(alpha: .16)
+                      : glassTint != null
                       ? Colors.white.withValues(alpha: .18)
                       : disabled
                       ? palette.outlineSubtle
                       : palette.primary.withValues(alpha: softOutline ? .12 : .24),
-                  width: focused ? 2 : 1,
+                  width: focused ? 2 : circleStyle == CampusCircleStyle.disabled ? .75 : 1,
                 ),
               ),
               child: content,
@@ -84,7 +108,7 @@ class CampusGlassSurface extends StatelessWidget {
             focused: focused,
             softOutline: softOutline,
             nested: nested != null,
-            tint: tint == null ? null : solidColor,
+            tint: glassTint,
           );
           final body = cover <= 0
               ? content!

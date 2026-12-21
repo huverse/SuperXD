@@ -10,6 +10,7 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
@@ -192,36 +193,9 @@ class MangaProgressRing extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Semantics(
-    value: '${(progress * 100).round()}%',
-    child: SizedBox.square(
-      dimension: 32,
-      child: CustomPaint(
-        painter: _RingPainter(CampusPalette.of(context), progress),
-        child: Center(child: child),
-      ),
-    ),
+    value: CampusProgressRing.valueLabel(progress),
+    child: CampusProgressRing(size: 32, progress: progress, child: child),
   );
-}
-
-class _RingPainter extends CustomPainter {
-  const _RingPainter(this.palette, this.progress);
-  final CampusPalette palette;
-  final double progress;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final rect = (Offset.zero & size).deflate(1);
-    final brush = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2
-      ..strokeCap = StrokeCap.round
-      ..color = palette.outlineSubtle;
-    canvas.drawOval(rect, brush);
-    canvas.drawArc(rect, -math.pi / 2, 2 * math.pi * progress, false, brush..color = palette.accentText);
-  }
-
-  @override
-  bool shouldRepaint(_RingPainter oldDelegate) => progress != oldDelegate.progress || palette != oldDelegate.palette;
 }
 
 /// 分类可横向滚动，浏览的三项等分。下划线按选中态字宽画，触区延伸到下一行前。
