@@ -28,6 +28,14 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   final opened = <int>[];
   final prefetched = <int>[];
   final released = <int>[];
+  final releasesAtPrune = <List<int>>[];
+
+  @override
+  Future<int> pruneCaches() async {
+    releasesAtPrune.add([...released]);
+    return 0;
+  }
+
   final requested = <(int, MangaPurpose, bool)>[];
   MangaRemoteException? pageError;
   bool blockAuto = false;
@@ -252,6 +260,7 @@ void main() {
     await reader.close();
     expect(workspace.prefetched, [3, 1]);
     expect(workspace.released, unorderedEquals([2, 3, 1]));
+    expect(workspace.releasesAtPrune.single, workspace.released);
     expect(workspace.writes, hasLength(1), reason: '换章后旧 revision 不得覆盖新章');
     expect(reader.session, isNull);
   });

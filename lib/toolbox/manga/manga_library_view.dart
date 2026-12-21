@@ -206,11 +206,12 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     FocusScope.of(context).unfocus();
     final action = await showCampusMenu<_Action>(
       anchor,
-      items: const [
-        CampusMenuItem(value: _Action.scan, icon: CampusIcons.sync, label: '刷新书架'),
-        CampusMenuItem(value: _Action.random, icon: CampusIcons.shuffle, label: '随机来一本'),
-        CampusMenuItem(value: _Action.select, icon: CampusIcons.logicgrid, label: '批量选择'),
-        CampusMenuItem(value: _Action.layout, icon: CampusIcons.nonogram, label: '封面布局'),
+      items: [
+        const CampusMenuItem(value: _Action.scan, icon: CampusIcons.sync, label: '刷新书架'),
+        const CampusMenuItem(value: _Action.random, icon: CampusIcons.shuffle, label: '随机来一本'),
+        if (_visibleItems.isNotEmpty)
+          const CampusMenuItem(value: _Action.select, icon: CampusIcons.logicgrid, label: '批量选择'),
+        const CampusMenuItem(value: _Action.layout, icon: CampusIcons.nonogram, label: '封面布局'),
       ],
     );
     if (!mounted || !anchor.mounted || _busy || action == null) return;
@@ -351,6 +352,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
   }
 
   void _select([MangaLibraryEntry? entry]) {
+    if (_visibleItems.isEmpty) return;
     FocusScope.of(context).unfocus();
     widget.batch.select(_favorite, entry);
   }
@@ -555,26 +557,17 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     return Scaffold(
       appBar: mangaAppBar(
         context,
-        batch.active ? '已选 ${batch._selected.length} 本' : '书架',
+        !batch.active ? '书架' : batch._selected.isEmpty ? '选择漫画' : '已选 ${batch._selected.length} 本',
         count: batch.active || _preferences == null || !_moduleSettings.showLibraryCount ? 0 : widget.overview.totalCount,
         onBack: widget.onBack,
         closing: batch.active,
         incognito: widget.incognito,
-        actions: batch.active ? [
-          CampusGlassCircleButton(
-            label: '全选',
-            size: 44,
-            active: _visibleItems.isNotEmpty && _visibleItems.every((item) => batch._selected.containsKey(item.id)),
-            onPressed: ready && !batch._busy ? () => batch.selectAll(_visibleItems) : null,
-            icon: const CampusIcon(CampusIcons.success),
-          ),
-          CampusGlassCircleButton(
-            label: '反选',
-            size: 44,
-            onPressed: ready && !batch._busy ? () => batch.invertSelection(_visibleItems) : null,
-            icon: const CampusIcon(CampusIcons.arrange),
-          ),
-        ] : [
+        actions: batch.active ? mangaSelectionActions(
+          allSelected: batch.allSelected(_visibleItems),
+          enabled: ready && !batch._busy && _visibleItems.isNotEmpty,
+          onToggleAll: () => batch.toggleSelectAll(_visibleItems),
+          onInvert: () => batch.invertSelection(_visibleItems),
+        ) : [
           CampusGlassCircleButton(
             label: widget.searching ? '收起搜索' : '搜索',
             size: 44,
@@ -659,26 +652,35 @@ class MangaLibraryBatch extends ChangeNotifier {
   void select(bool favorite, [MangaLibraryEntry? entry]) {
     if (_busy) return;
     if (!active) unawaited(HapticFeedback.selectionClick());
-    _active = true;
     _favorite = favorite;
     if (entry != null && _selected.remove(entry.id) == null) _selected[entry.id] = entry.categoryIds;
+    // 菜单可先进入选择模式；点掉最后一本时自动退出。
+    _active = entry == null || _selected.isNotEmpty;
     notifyListeners();
   }
 
+  bool allSelected(List<MangaLibraryEntry> items) =>
+      items.isNotEmpty && items.every((entry) => _selected.containsKey(entry.id));
+
   // 只操作当前已加载的一组，其他分类或分页中已经选中的漫画保持不变。
-  void selectAll(List<MangaLibraryEntry> items) {
+  void toggleSelectAll(List<MangaLibraryEntry> items) {
     if (!active || _busy) return;
+    if (allSelected(items)) return invertSelection(items);
     for (final entry in items) {
       _selected[entry.id] = entry.categoryIds;
     }
+    _active = _selected.isNotEmpty;
     notifyListeners();
   }
+
+  void selectAll(List<MangaLibraryEntry> items) => toggleSelectAll(items);
 
   void invertSelection(List<MangaLibraryEntry> items) {
     if (!active || _busy) return;
     for (final entry in items) {
       if (_selected.remove(entry.id) == null) _selected[entry.id] = entry.categoryIds;
     }
+    _active = _selected.isNotEmpty;
     notifyListeners();
   }
 

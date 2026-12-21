@@ -548,30 +548,79 @@ void _integration() {
     await _see(tester, find.text(_title));
   });
 
-  checkPage('书架全选与反选只作用于当前分类已加载的漫画', (tester) async {
-    bool allSelected() => tester.widget<CampusGlassCircleButton>(
-      find.ancestor(of: find.byTooltip('全选'), matching: find.byType(CampusGlassCircleButton)),
+  checkPage('书架全选四本后可取消或反选退出，单选反选只选另外三本', (tester) async {
+    bool circleActive(String tooltip) => tester.widget<CampusGlassCircleButton>(
+      find.ancestor(of: find.byTooltip(tooltip), matching: find.byType(CampusGlassCircleButton)),
     ).active;
+    const titles = [_title, _other, '合成月色', '合成晨光'];
+    await tester.runAsync(() async {
+      final books = Backup(backupManga: [
+        for (final (i, title) in titles.indexed) BackupManga(source: MihonSourceId.local, url: 'book-$i', title: title),
+      ]);
+      await _codec.encode(books).pipe(backup.openWrite());
+    });
     await open(tester);
-    await tester.longPress(cover(_title));
-    await _see(tester, find.text('已选 1 本'));
+    Future<void> selectOne() async {
+      await tester.longPress(cover(_title));
+      await _see(tester, find.text('已选 1 本'));
+    }
+    for (final action in ['取消全选', '反选']) {
+      await selectOne();
+      await _tap(tester, find.byTooltip('全选'));
+      await _see(tester, find.text('已选 4 本'));
+      expect(find.byTooltip('取消全选'), findsOneWidget);
+      expect(find.byTooltip('全选'), findsNothing);
+      await _tap(tester, find.byTooltip(action));
+      await _see(tester, find.byTooltip('书架操作'));
+      expect(find.text('已选 0 本'), findsNothing);
+      expect(find.byTooltip('反选'), findsNothing);
+    }
+    await selectOne();
     await _tap(tester, find.byTooltip('反选'));
-    expect(tester.widget<MangaCoverTile>(cover(_title)).selected, isFalse);
-    expect(tester.widget<MangaCoverTile>(cover(_other)).selected, isTrue);
+    await _see(tester, find.text('已选 3 本'));
+    for (final title in titles) {
+      expect(tester.widget<MangaCoverTile>(cover(title)).selected, title != _title);
+    }
+    await _tap(tester, find.byTooltip('反选'));
+    await _tap(tester, cover(_title));
+    await _see(tester, find.byTooltip('书架操作'));
+    await _tap(tester, find.byTooltip('书架操作'));
+    await _tap(tester, find.text('批量选择'));
+    await _see(tester, find.text('选择漫画'));
     await _tap(tester, find.byTooltip('全选'));
-    await _see(tester, find.text('已选 2 本'));
-    expect(allSelected(), isTrue);
-    await _tap(tester, find.byTooltip('反选'));
-    await _see(tester, find.text('已选 0 本'));
-    expect(allSelected(), isFalse);
+    await _see(tester, find.text('已选 4 本'));
+    expect(circleActive('取消全选'), isTrue);
+    await _tap(tester, find.byTooltip('取消全选'));
+    await _see(tester, find.byTooltip('书架操作'));
+  });
+
+  checkPage('书架切换分类后全选、取消和反选均保留其他分类的选择', (tester) async {
+    await open(tester);
     await _tap(tester, find.text('短篇'));
     await _until(tester, () => find.byType(MangaCoverTile).evaluate().length == 1, '等待短篇分类');
-    await _tap(tester, find.byTooltip('全选'));
+    await tester.longPress(cover(_title));
     await _see(tester, find.text('已选 1 本'));
-    expect(allSelected(), isTrue);
-    await tester.binding.handlePopRoute();
+    expect(find.byTooltip('取消全选'), findsOneWidget);
+    expect(
+      tester.widget<CampusGlassCircleButton>(
+        find.ancestor(of: find.byTooltip('取消全选'), matching: find.byType(CampusGlassCircleButton)),
+      ).active,
+      isTrue,
+    );
+    await _tap(tester, find.text('默认'));
+    await _see(tester, cover(_other));
+    for (final action in ['取消全选', '反选']) {
+      await _tap(tester, find.byTooltip('全选'));
+      await _see(tester, find.text('已选 2 本'));
+      await _tap(tester, find.byTooltip(action));
+      await _see(tester, find.text('已选 1 本'));
+      expect(tester.widget<MangaCoverTile>(cover(_other)).selected, isFalse);
+    }
+    await _tap(tester, find.text('短篇'));
+    await _see(tester, cover(_title));
+    expect(tester.widget<MangaCoverTile>(cover(_title)).selected, isTrue);
+    await _tap(tester, find.byTooltip('取消全选'));
     await _see(tester, find.byTooltip('书架操作'));
-    expect(find.byTooltip('反选'), findsNothing);
   });
 
   checkPage('书架多选保留部分分类，用户勾选后统一分配', (tester) async {

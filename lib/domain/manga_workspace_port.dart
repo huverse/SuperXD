@@ -222,7 +222,10 @@ abstract interface class MangaWorkspacePort
 
   /// 返回实际释放的字节数。
   Future<int> clearPageCache();
+  Future<int> pruneCaches();
+  Future<int> clearCoverCache();
   Future<int> clearOrphanCovers();
+  Future<int> compactDatabase();
 
   /// 返回实际处理的记录数。
   Future<int> rebuildSearchIndex();

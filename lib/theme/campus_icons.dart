@@ -99,6 +99,7 @@ abstract final class CampusIcons {
   static const delete = LucideIcons.trash2;
   static const logout = LucideIcons.logOut;
   static const success = LucideIcons.circleCheck;
+  static const invertSelection = LucideIcons.replace;
   static const warning = LucideIcons.circleAlert;
   static const info = LucideIcons.info;
   static const check = LucideIcons.check;

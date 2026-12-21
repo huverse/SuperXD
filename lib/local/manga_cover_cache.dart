@@ -3,7 +3,6 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:image/image.dart' as image;
 import 'package:path/path.dart' as p;
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_geometry.dart';
@@ -19,7 +18,7 @@ import 'package:uuid/uuid.dart';
 
 const _invalid = FormatException('漫画封面不完整或超出限制');
 final _key = RegExp(r'^[a-f0-9]{64}$');
-final _name = RegExp(r'^([a-f0-9]{64})\.([a-f0-9]{64})\.png$');
+final _name = RegExp(r'^([a-f0-9]{64})\.([a-f0-9]{64})\.(?:jpg|png)$');
 
 /// 工作区独占。实例、地址和请求头只参与缓存键计算，文件名另含缩略图摘要，避免复用旧帧。
 final class MangaCoverCache {
@@ -27,7 +26,7 @@ final class MangaCoverCache {
     : _directory = Directory(p.join(cacheDirectory.path, 'manga_cover_cache')),
       _limit = limit.clamp(0, maxBytes);
 
-  static const maxBytes = 64 << 20;
+  static const maxBytes = 32 << 20;
   static const maxCoverBytes = 8 << 20;
   static const _maxEntries = 4096;
   final Directory _directory;
@@ -125,21 +124,21 @@ final class MangaCoverCache {
     if (!_key.hasMatch(key) || bytes.length < 12 || bytes.length > maxCoverBytes) throw _invalid;
     final generation = _generation;
     final request = mangaLocalRequest(MangaPurpose.browse, cancel: cancel, timeout: const Duration(seconds: 15));
-    final (png, digest) = await _decode(request, bytes);
-    if (png.length > _limit || png.length > maxCoverBytes) throw _invalid;
+    final (preview, suffix) = await _decode(request, bytes);
+    if (preview.length > _limit || preview.length > maxCoverBytes) throw _invalid;
     return _run(() async {
       if (generation != _generation) throw const MangaNativeException(MangaNativeStatus.cancelled);
       final hit = await _lookup(key);
       if (hit != null) return hit;
       if (_lru.length >= _maxEntries) _lru.remove(_lru.keys.first);
-      final file = File(p.join(_directory.path, '$key.$digest.png'));
-      final entry = _Entry(file, png.length);
-      if (!_lru.put(key, entry, png.length)) throw _invalid;
+      final file = File(p.join(_directory.path, '$key.$suffix'));
+      final entry = _Entry(file, preview.length);
+      if (!_lru.put(key, entry, preview.length)) throw _invalid;
       await _flushEvictions();
       final temp = File(p.join(_directory.path, '.${const Uuid().v4()}.tmp'));
       await temp.create(exclusive: true);
       try {
-        await temp.writeAsBytes(png, flush: true);
+        await temp.writeAsBytes(preview, flush: true);
         await temp.rename(file.path);
       } finally {
         if (await temp.exists()) await temp.delete();
@@ -198,7 +197,7 @@ final class _Entry {
 Future<(Uint8List, String)> _decode(MangaRequest request, Uint8List bytes) =>
     MangaNativeImageService.run(request, (bridge) => _thumbnail(bridge, bytes));
 
-/// 先按魔数、尾部和解码预算核实输入，再统一生成不含元数据的静态 PNG。
+/// 先按魔数、尾部和解码预算核实输入，再生成不含原图元数据的静态缩略图。
 /// AVIF 和 JXL 也可直接交给三端原有的封面组件。
 (Uint8List, String) _thumbnail(MangaNativeBridge bridge, Uint8List bytes) {
   final info = bridge.probeMemory(bytes);
@@ -220,11 +219,6 @@ Future<(Uint8List, String)> _decode(MangaRequest request, Uint8List bytes) =>
     x: 0, y: 0, width: info.width, height: info.height, sampleSize: sample,
     maxOutputBytes: 512 * 512 * 4, maxWorkingBytes: 16 << 20,
   ));
-  final frame = image.Image.fromBytes(
-    width: tile.width, height: tile.height, bytes: tile.pixels.buffer,
-    bytesOffset: tile.pixels.offsetInBytes, rowStride: tile.stride, numChannels: 4,
-  );
-  if (info.exifOrientation != 1) frame.exif.imageIfd.orientation = info.exifOrientation;
-  final png = image.encodePng(info.exifOrientation == 1 ? frame : image.bakeOrientation(frame), level: 1);
-  return (png, sha256.convert(png).toString());
+  final (preview, extension) = encodeMangaCoverPreview(tile, info.exifOrientation);
+  return (preview, '${sha256.convert(preview)}.$extension');
 }

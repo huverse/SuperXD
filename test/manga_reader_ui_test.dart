@@ -125,6 +125,9 @@ MangaChapterRecord _chapter(int id, {int pages = _pages}) => MangaChapterRecord(
 class _Bridge extends Fake implements MangaChallengeBridgePort {}
 
 class _Workspace extends Fake implements MangaWorkspacePort {
+  @override
+  Future<int> pruneCaches() async => 0;
+
   var prefs = const MangaReaderPreferences(mode: MangaReadingMode.ltr);
   var book = const MangaBookReaderSettings();
   var probe = const MangaReaderPageProbe(width: 256, height: 416);

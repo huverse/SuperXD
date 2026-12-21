@@ -34,6 +34,7 @@ const _settings = MangaModuleSettings(
   downloadConcurrency: 4,
   downloadRetries: 0,
   downloadWifiOnly: true,
+  pageCacheLimitMb: 512,
   deleteReadDelayHours: 24,
   autoDownloadExcludedCategories: {8, 0},
   defaultSourceLanguages: {'zh', 'ja'},
@@ -51,6 +52,7 @@ void main() {
     expect((restored.showLanguageBadge, restored.showContinueButton), (true, true));
     expect((restored.showCategoryTabs, restored.showLibraryCount, restored.defaultCategoryId), (false, false, 8));
     expect((restored.downloadConcurrency, restored.downloadRetries, restored.downloadWifiOnly), (4, 0, true));
+    expect(restored.pageCacheLimitBytes, 512 << 20);
     expect((restored.deleteReadDelayHours, restored.globalSearchConcurrency, restored.lockTimeoutMinutes), (24, 1, 30));
     expect(restored.autoDownloadExcludedCategories, {0, 8});
     expect(restored.defaultSourceLanguages, {'ja', 'zh'});
@@ -74,6 +76,7 @@ void main() {
       'downloadConcurrency': 5,
       'downloadRetries': -1,
       'downloadWifiOnly': 'false',
+      'pageCacheLimitMb': 100,
       'deleteReadDelayHours': 2,
       'autoDownloadExcludedCategories': [0, -1, 3, 3, '5'],
       'defaultSourceLanguages': ['', 'zh', null, 'zh'],
@@ -87,6 +90,7 @@ void main() {
       defaultSourceLanguages: {'zh'},
     ).toJson());
     expect((parsed.downloadConcurrency, parsed.downloadRetries, parsed.globalSearchConcurrency), (2, 1, 4));
+    expect(parsed.pageCacheLimitMb, 128);
     expect(parsed.secureScreenMode, MangaSecureScreenMode.incognito);
   });
 
@@ -326,6 +330,69 @@ void main() {
     expect((entry.id, entry.totalCount, entry.readCount, entry.unreadCount, entry.bookmarkCount), (201, 2, 1, 1, 1));
   });
 
+  test('读图上限先于缓存恢复生效，降低后立即回收，重开保留新设置', () async {
+    final first = await openLocalMangaWorkspace(base);
+    addTearDown(first.close);
+    expect((await first.moduleSettings()).pageCacheLimitMb, 128);
+    await first.saveModuleSettings(_settings.copyWith(pageCacheLimitMb: 256));
+    await first.close();
+    final pages = await Directory(path.join(base.path, 'cache', 'pages')).create(recursive: true);
+    // 用稀疏文件测试真实档位，不在内存中分配整页。
+    final now = DateTime.now().toUtc();
+    for (var i = 1; i <= 5; i++) {
+      final file = File(path.join(pages.path, '$i' * 64));
+      final handle = await file.open(mode: FileMode.write);
+      try {
+        await handle.truncate(27 << 20);
+      } finally {
+        await handle.close();
+      }
+      await file.setLastModified(now.subtract(Duration(hours: i)));
+    }
+    final workspace = await openMangaGatewayWorkspace(base, network: null, vault: MemoryMangaRemoteVault());
+    addTearDown(workspace.close);
+    expect((await workspace.storageBreakdown()).pageCacheBytes, 135 << 20);
+    await workspace.saveModuleSettings((await workspace.moduleSettings()).copyWith(pageCacheLimitMb: 64));
+    expect((await workspace.storageBreakdown()).pageCacheBytes, 54 << 20);
+    expect(await pages.list().map((file) => path.basename(file.path)).toList(), unorderedEquals(['1' * 64, '2' * 64]));
+    await workspace.close();
+    final reopened = await openLocalMangaWorkspace(base);
+    addTearDown(reopened.close);
+    expect((await reopened.moduleSettings()).pageCacheLimitMb, 64);
+    expect((await reopened.storageBreakdown()).pageCacheBytes, 54 << 20);
+  });
+
+  test('占用包含主库与 WAL、SHM，在写锁内回收空页后设置和数据完整', () async {
+    final db = MangaDatabase(path.join(base.path, 'manga.db'));
+    await db.open();
+    addTearDown(db.close);
+    await db.raw.execute('CREATE TABLE reclaim_test(payload BLOB)');
+    await db.raw.execute('INSERT INTO reclaim_test VALUES(zeroblob(2097152))');
+    await db.raw.execute('DROP TABLE reclaim_test');
+    await db.close();
+    final workspace = await openLocalMangaWorkspace(base);
+    addTearDown(workspace.close);
+    await workspace.saveModuleSettings(_settings);
+    int size() => ['', '-wal', '-shm'].fold<int>(0, (total, suffix) {
+      final file = File('${db.dbPath}$suffix');
+      return total + (file.existsSync() ? file.lengthSync() : 0);
+    });
+    final before = await workspace.storageBreakdown();
+    expect(before.databaseBytes, size());
+    expect(before.totalBytes, before.databaseBytes);
+    final reclaimed = await workspace.compactDatabase();
+    final after = await workspace.storageBreakdown();
+    expect(after.databaseBytes, size());
+    expect(reclaimed, greaterThan(1 << 20));
+    expect(reclaimed, before.databaseBytes - after.databaseBytes);
+    expect(await workspace.compactDatabase(), greaterThanOrEqualTo(0));
+    expect((await workspace.moduleSettings()).toJson(), _settings.toJson());
+    await workspace.close();
+    await db.open();
+    expect(await db.raw.getVersion(), 11);
+    expect((await db.raw.rawQuery('PRAGMA integrity_check')).single.values.single, 'ok');
+  });
+
   test('按实际文件统计与回收，保护现用封面、迁源快照和链接目标', () async {
     final db = MangaDatabase(path.join(base.path, 'manga.db'));
     await db.open();
@@ -355,21 +422,30 @@ void main() {
     }
     final orphan = await seed(cover('d'), 7);
     final cached = await seed('cache/pages/${'f' * 64}', 19);
+    final bridge = await seed('cache/ext_bridge/preview', 4);
+    final preview = await seed('cache/manga_cover_cache/${'f' * 64}.${'a' * 64}.jpg', 8);
     final external = await File(path.join(root.path, 'external')).writeAsString('outside');
     await Link(path.join(base.path, cover('e'))).create(external.path);
     await Link(path.join(base.path, 'cache', 'pages', 'e' * 64)).create(external.path);
     await Link(path.join(base.path, 'local', 'extra')).create(root.path);
     final usage = await workspace.storageBreakdown();
     expect((usage.localBytes, usage.offlineBytes, usage.backupBytes), (13, 14, 17));
-    expect((usage.coverCacheBytes, usage.pageCacheBytes, usage.totalBytes), (22, 19, 85));
-    expect(await workspace.clearPageCache(), 19);
+    expect((usage.coverCacheBytes, usage.pageCacheBytes, usage.totalBytes), (30, 23, 97 + usage.databaseBytes));
+    expect(await workspace.clearPageCache(), 23);
     expect(await cached.exists(), isFalse);
-    expect(await workspace.clearOrphanCovers(), 7);
+    expect(await bridge.exists(), isFalse);
+    expect(await preview.length(), 8);
+    await seed('cache/pages/${'f' * 64}', 19);
+    expect(await workspace.clearCoverCache(), 15);
+    expect(await preview.exists(), isFalse);
+    expect(await cached.length(), 19);
     expect(await orphan.exists(), isFalse);
     expect(await workspace.clearOrphanCovers(), 0);
-    expect(await workspace.clearPageCache(), 0);
+    expect(await workspace.clearPageCache(), 19);
+    expect(await workspace.pruneCaches(), 0);
     final after = await workspace.storageBreakdown();
-    expect((after.coverCacheBytes, after.pageCacheBytes, after.totalBytes), (15, 0, 59));
+    expect((after.coverCacheBytes, after.pageCacheBytes, after.totalBytes), (15, 0, 59 + after.databaseBytes));
+    expect((after.localBytes, after.offlineBytes, after.backupBytes), (13, 14, 17));
     expect(await external.readAsString(), 'outside');
   });
 

@@ -341,6 +341,19 @@ defineMangaSource({
     expect(calls, 10);
   });
 
+  test('脚本可从超过 2 MiB 的目录响应中提取小结果', () async {
+    final pkg = _package(script: _plan.replaceFirst('input.response.body', 'input.response.body.length'));
+    const size = (2 << 20) + 1;
+    final exec = MangaScriptExecutor(
+      network: const OnlineNetworkPolicy(),
+      client: MockClient((_) async => http.Response('a' * size, 200)),
+    );
+    addTearDown(exec.close);
+    expect(await exec.execute(mangaLocalRequest(MangaPurpose.browse), pkg, pkg.manifest.sources.single, 'popular', {
+      'plan': {'method': 'GET', 'uri': 'https://example.com/feed/42'},
+    }), size);
+  });
+
   test('单书 GET 失败、验证页、过大和限流响应不进缓存，成功后仅同一请求可复用', () async {
     final pkg = _package();
     final source = pkg.manifest.sources.single;
@@ -352,7 +365,7 @@ defineMangaSource({
       client: MockClient((_) async => switch (++calls) {
         1 => http.Response('', 500),
         2 => http.Response('', 200, headers: {'cf-mitigated': 'challenge'}),
-        3 => http.Response.bytes(Uint8List((2 << 20) + 1), 200),
+        3 => http.Response.bytes(Uint8List(MangaRemoteHttp.metadataLimit + 1), 200),
         4 => http.Response('', 429, headers: {'retry-after': '5'}),
         _ => http.Response('v$calls', 200),
       }),
@@ -1138,6 +1151,36 @@ defineMangaSource({popular: (input, state) => state === 8 ? {type:'Done',value:s
   {type:'NeedHttp',plan:input.plan,continuation:(state ?? 0) + 1}});
 ''')), 8);
     expect(count, 18);
+  });
+
+  test('章节续页只在发送前等清单窗口开放，每页一次，遇到上游 429 立即停止', () async {
+    final pkg = _package(
+      requests: 1,
+      windowMs: 200,
+      capabilities: const ['chapters'],
+      script: '''
+defineMangaSource({chapters: (input, state) => {
+  const page = (state || 0) + 1;
+  return {type:'NeedHttp', plan:{method:'GET',uri:'https://example.com/feed/' + page}, continuation:page};
+}});
+''',
+    );
+    final pages = <String>[];
+    final watch = Stopwatch();
+    final exec = MangaScriptExecutor(
+      network: _Local(),
+      client: MockClient((request) async {
+        pages.add(request.url.path);
+        return http.Response('', pages.length == 3 ? 429 : 200);
+      }),
+    );
+    addTearDown(exec.close);
+    watch.start();
+    await expectLater(exec.execute(
+      mangaLocalRequest(MangaPurpose.browse), pkg, pkg.manifest.sources.single, 'chapters', {},
+    ), _error(MangaErrorCode.rateLimited));
+    expect(pages, ['/feed/1', '/feed/2', '/feed/3']);
+    expect(watch.elapsedMilliseconds, greaterThanOrEqualTo(390));
   });
 
   test('章节分页可累计二十次请求读完千章，第 21 次在发出前被拒绝', () async {

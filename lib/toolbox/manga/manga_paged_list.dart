@@ -49,7 +49,7 @@ class MangaPagedList<T> extends StatefulWidget {
   final Future<List<T>> Function(String query, int offset, int limit) load;
   final Widget Function(BuildContext context, List<T> items) sliverBuilder;
   final Widget Function(BuildContext context, String query) emptyBuilder;
-  // 当前已加载的一组，和 sliverBuilder 共用。供顶栏在翻页后核对全选状态。
+  // 顶栏批量操作跟随已加载范围。换组期间保留旧画面，但不能选中上组条目。
   final ValueChanged<List<T>>? onItemsChanged;
   final Widget? header;
   final Widget? refreshControl;
@@ -167,12 +167,22 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
 
   void _refresh() => _goTo(0);
 
+  void _itemsChanged(List<T> items) {
+    if (widget.onItemsChanged == null) return;
+    final generation = _generation;
+    // 切换分类可由 didUpdateWidget 触发，避开父级构建阶段。
+    scheduleMicrotask(() {
+      if (mounted && generation == _generation) widget.onItemsChanged?.call(List.unmodifiable(items));
+    });
+  }
+
   void _goTo(int start, {bool clear = false}) {
     _dirty = !widget.active;
     _debounce?.cancel();
     _query = _search.text.trim();
     _start = start;
     _generation++;
+    _itemsChanged(<T>[]);
     _loading = false;
     if (clear || _dirty) {
       _items.clear();
@@ -217,7 +227,7 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
         _loading = false;
         _replacing = false;
       });
-      widget.onItemsChanged?.call(_items);
+      _itemsChanged(_items);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !_scroll.hasClients) return;
         if (scrollTop) _scroll.jumpTo(0);

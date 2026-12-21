@@ -337,7 +337,7 @@ void main() {
       }
       final usage = await workspace.storageBreakdown();
       expect(usage.localBytes, _bytes(book));
-      expect(usage.totalBytes, usage.localBytes + usage.coverCacheBytes + usage.pageCacheBytes);
+      expect(usage.totalBytes, usage.localBytes + usage.coverCacheBytes + usage.pageCacheBytes + usage.databaseBytes);
       final output = await workspace.exportBackup(const MangaExportOptions());
       final records = <BackupManga>[];
       await const MangaTachibkCodec().decode(output.openRead(), onManga: records.add);
@@ -350,7 +350,10 @@ void main() {
       expect(await mirror.readAsBytes(), await output.readAsBytes());
       await output.delete();
       await workspace.clearPageCache();
+      await workspace.clearCoverCache();
+      await workspace.pruneCaches();
       expect(await png.readAsBytes(), await _fixture('page.png').readAsBytes());
+      expect(await mirror.readAsBytes(), isNotEmpty);
     });
 
     test('外部本地源支持漫画归档、图片 EPUB 和 ComicInfo 书目', () async {

@@ -1481,7 +1481,7 @@ void main() {
     expect(find.text('共 1 本，6 章'), findsOneWidget);
   });
 
-  testWidgets('更新长按多选先消费返回，标已读失败只重试剩余项，书签与下载区分本地和已离线', (tester) async {
+  Future<void> openUpdates(WidgetTester tester) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     workspace.updates.addAll([
       for (final id in [1, 2, 3])
@@ -1492,6 +1492,37 @@ void main() {
     ]);
     await open(tester, narrow: true);
     await tap(tester, '更新');
+  }
+
+  testWidgets('更新全选可取消，反选与单项取消清空后退出，批量下载只取可下载项', (tester) async {
+    await openUpdates(tester);
+    Future<void> selectFirst() async {
+      await tester.longPress(find.text('第 1 话'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 1 章'), findsOneWidget);
+      expect(find.byTooltip('全选'), findsOneWidget);
+    }
+    for (final action in ['取消全选', '反选']) {
+      await selectFirst();
+      await tap(tester, '全选', tooltip: true);
+      expect(find.text('已选 3 章'), findsOneWidget);
+      expect(find.byTooltip('取消全选'), findsOneWidget);
+      await tap(tester, action, tooltip: true);
+      expect(find.byTooltip('检查更新'), findsOneWidget);
+      expect(find.byTooltip('反选'), findsNothing);
+    }
+    await selectFirst();
+    await tap(tester, '第 1 话');
+    expect(find.byTooltip('检查更新'), findsOneWidget);
+    await selectFirst();
+    await tap(tester, '反选', tooltip: true);
+    expect(find.text('已选 2 章'), findsOneWidget);
+    await tap(tester, '下载');
+    expect(workspace.downloaded, [3]);
+  });
+
+  testWidgets('更新长按多选先消费返回，标已读失败只重试剩余项，书签与下载区分本地和已离线', (tester) async {
+    await openUpdates(tester);
     Future<void> select() async {
       await tester.longPress(find.text('第 1 话'));
       await tester.pumpAndSettle();
@@ -1555,7 +1586,7 @@ void main() {
     expect(find.text('更新 2 本，跳过 4 本，失败 1 本'), findsOneWidget);
   });
 
-  testWidgets('更新按日合并同书相邻章节，展开后可再次收起', (tester) async {
+  testWidgets('更新按日合并同书相邻章节，全选仅作用于展开可见的章节并保留收起前的选择', (tester) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     workspace.updates.addAll([
       for (final id in [3, 2, 1])
@@ -1568,10 +1599,21 @@ void main() {
     await tap(tester, '更新');
     expect(find.text('第 1 话'), findsOneWidget);
     expect(find.text('第 2 话'), findsNothing);
+    await tester.longPress(find.text('第 3 话'));
+    await tester.pumpAndSettle();
+    await tap(tester, '全选', tooltip: true);
+    expect(find.text('已选 2 章'), findsOneWidget);
+    expect(find.byTooltip('取消全选'), findsOneWidget);
     await tap(tester, '另有 1 章');
     expect(find.text('第 2 话'), findsOneWidget);
+    await tap(tester, '全选', tooltip: true);
+    expect(find.text('已选 3 章'), findsOneWidget);
     await tap(tester, '收起');
     expect(find.text('第 2 话'), findsNothing);
+    await tap(tester, '取消全选', tooltip: true);
+    expect(find.text('已选 1 章'), findsOneWidget);
+    await tap(tester, '书签');
+    expect(workspace.bookmarks, [2]);
   });
 
   testWidgets('显示停用图源后可进入扩展，置顶跨子栏保留且没有重复行', (tester) async {

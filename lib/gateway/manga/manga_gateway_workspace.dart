@@ -386,9 +386,6 @@ final class _RemoteWorkspace extends _ExtensionService
   Future<void> resumeReadCleanup() => _queue.resumeReadCleanup();
 
   @override
-  Future<int> clearPageCache() => _gate(_store.clearPageCache);
-
-  @override
   void cancelCovers() {
     _coverPolicy = null;
     for (final load in _loadingCovers.values) {

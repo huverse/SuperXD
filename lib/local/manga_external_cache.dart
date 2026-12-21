@@ -22,7 +22,7 @@ final class MangaExternalLease {
 }
 
 final class MangaExternalCache {
-  MangaExternalCache(this._storage, this._fallback, {this.maxBytes = 256 << 20});
+  MangaExternalCache(this._storage, this._fallback, {this.maxBytes = 128 << 20});
 
   final MangaExternalStoragePort _storage;
   final Directory _fallback;
@@ -40,19 +40,46 @@ final class MangaExternalCache {
 
   int get usedBytes => _cache.usedBytes + _temporary.values.fold(0, (n, bytes) => n + bytes);
 
-  Future<Directory> _prepare() async {
+  Future<Directory> _targetDirectory() async {
     if (_directory case final dir?) return dir;
     final storage = _storage;
-    final dir = storage is MangaExternalCacheOwner
+    return storage is MangaExternalCacheOwner
         ? await (storage as MangaExternalCacheOwner).externalCacheDirectory()
         : _fallback;
-    if (await localType(dir.path) == FileSystemEntityType.notFound) await dir.create(recursive: true);
+  }
+
+  Future<int> _scan(Directory dir, {required bool clear}) async {
     await checkMangaSelection(dir);
     await checkLocalDirectory(dir);
-    // 同一工作区的前后台引擎互斥。首次借用时回收上次进程中断遗留的物化文件。
+    var bytes = 0;
     await for (final item in dir.list(followLinks: false)) {
-      if (item is File) await item.delete();
+      if (item is! File) continue;
+      final key = item.absolute.path;
+      if (clear && _leases.containsKey(key)) continue;
+      final stat = await item.stat();
+      if (stat.type != FileSystemEntityType.file) continue;
+      if (clear) {
+        await item.delete();
+        _cache.remove(key);
+      }
+      bytes += stat.size;
     }
+    return bytes;
+  }
+
+  // 计量也要包含进程中断遗留、还没重新借用的副本。只读扫描不阻塞借用，也不创建目录。
+  Future<int> measureBytes() async {
+    final dir = await _targetDirectory();
+    if (await localType(dir.path) != FileSystemEntityType.directory) return 0;
+    return _scan(dir, clear: false);
+  }
+
+  Future<Directory> _prepare() async {
+    if (_directory case final dir?) return dir;
+    final dir = await _targetDirectory();
+    if (await localType(dir.path) == FileSystemEntityType.notFound) await dir.create(recursive: true);
+    // 同一工作区的前后台引擎互斥。首次借用时回收上次进程中断遗留的物化文件。
+    await _scan(dir, clear: true);
     return _directory = dir;
   }
 
@@ -118,12 +145,15 @@ final class MangaExternalCache {
   });
 
   Future<int> clear() => _lock.synchronized(() async {
-    final before = usedBytes;
+    final dir = await _targetDirectory();
+    // 即使尚未借用，也按专用目录实际占用回收异常退出遗留的副本。
+    if (await localType(dir.path) != FileSystemEntityType.directory) return 0;
+    final bytes = await _scan(dir, clear: true);
     for (final key in _cache.keys.toList()) {
       if (!_leases.containsKey(key)) _cache.remove(key);
     }
-    await _drain();
-    return before - usedBytes;
+    _evicted.clear();
+    return bytes;
   });
 
   Future<void> close({bool clearData = false}) => _lock.synchronized(() async {

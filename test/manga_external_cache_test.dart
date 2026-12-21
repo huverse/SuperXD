@@ -146,9 +146,13 @@ void main() {
     final native = Directory(p.join(root.path, 'manga_ext_cache'));
     final port = _NativeFiles(storage.originals, native);
     final fresh = MangaExternalCache(port, bridge);
-    expect(fresh.maxBytes, 256 << 20);
+    expect(fresh.maxBytes, 128 << 20);
     final old = await File(p.join(native.path, 'old')).create(recursive: true);
     final other = await File(p.join(bridge.path, 'other')).create(recursive: true);
+    await old.writeAsBytes([7, 8, 9]);
+    await other.writeAsBytes([4]);
+    expect(await fresh.measureBytes(), 3);
+    expect(await old.exists(), isTrue);
     final first = await fresh.acquire(await port.create('新章.cbz'));
     expect(await old.exists(), isFalse);
     expect(p.dirname(first.file.path), native.path);
@@ -160,6 +164,41 @@ void main() {
     expect(await old.exists(), isFalse);
     expect(await other.exists(), isTrue);
   });
+
+  test('系统指定目录为链接时计量和清理都不进入用户原件目录', () async {
+    final original = await storage.create('原件.cbz');
+    final file = File(p.joinAll([storage.originals.path, ...original.relativePath]));
+    final native = Directory(p.join(root.path, 'manga_ext_cache'));
+    await Link(native.path).create(file.parent.path);
+    final cache = MangaExternalCache(_NativeFiles(storage.originals, native), bridge);
+    addTearDown(cache.close);
+    expect(await cache.measureBytes(), 0);
+    expect(await cache.clear(), 0);
+    await expectLater(cache.acquire(original), throwsA(isA<FileSystemException>()));
+    expect(await file.readAsBytes(), [42, 42, 42, 42]);
+  }, skip: Platform.isWindows);
+
+  test('尚未开章也能按实际字节回收桥接副本，避让链接与公有目录原件', () async {
+    final original = await storage.create('原件.cbz');
+    final file = File(p.joinAll([storage.originals.path, ...original.relativePath]));
+    expect(await cache.measureBytes(), 0);
+    expect(await bridge.exists(), isFalse);
+    final stale = await File(p.join(bridge.path, '上次中断')).create(recursive: true);
+    await stale.writeAsBytes([1, 2, 3]);
+    await Link(p.join(bridge.path, '原件')).create(file.path);
+    expect(await cache.measureBytes(), 3);
+    expect(await cache.clear(), 3);
+    expect(await stale.exists(), isFalse);
+    final lease = await cache.acquire(original);
+    expect(await cache.measureBytes(), 4);
+    expect(await cache.clear(), 0);
+    expect(await lease.file.length(), 4);
+    await lease.release();
+    await lease.file.writeAsBytes([5, 6]);
+    expect(await cache.clear(), 2);
+    expect(cache.usedBytes, 0);
+    expect(await file.readAsBytes(), [42, 42, 42, 42]);
+  }, skip: Platform.isWindows);
 
   test('目录和异常大小不进入物化，缓存路径是链接时不触及外部文件', () async {
     for (final size in [-1, mangaLocalImportLimit + 1, 0]) {

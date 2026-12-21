@@ -20,6 +20,6 @@
 
 - edu_engine_memory_test.dart：重复宿主调用的原生临时单元计数、RSS 记录及共享对象引用；计数是诊断 API，不暴露给脚本。
 
-- edu_engine_lifecycle_test.dart：丢弃 Promise/job 与宿主 Future 时禁止预算重置，close 后不执行晚到任务；executionTime 提供累计原生执行耗时。
+- edu_engine_lifecycle_test.dart：丢弃 Promise/job 与宿主 Future 时禁止预算重置，close 后不执行晚到任务；executionTime 提供累计原生执行耗时，wasInterrupted 读取原生中断标志。
 
 - 进程共享的脚本执行互斥、跨引擎中断与弃置计数通过不析构宿主注册表及 NativeFinalizer 令牌约束多 Flutter 引擎（持有 isolate 销毁后自动回收名额）；普通宿主函数不转换未使用的 this，带 thisVal 的原接口仍保留。

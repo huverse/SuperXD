@@ -725,8 +725,8 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   }
 
   void _toggle(MangaChapterRecord chapter, int index) => setState(() {
-    _selecting = true;
     if (_selected.remove(chapter.id) == null) _selected[chapter.id] = (index: index, bookmark: chapter.bookmark);
+    _selecting = _selected.isNotEmpty;
   });
 
   Future<void> _selectRange(MangaChapterRecord target, int index) async {
@@ -756,16 +756,24 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     }
   }
 
+  bool get _allLoadedSelected => _pages.values.any((page) => page.items.isNotEmpty) &&
+      _pages.values.every((page) => page.items.every((chapter) => _selected.containsKey(chapter.id)));
+
   void _selectLoaded({bool invert = false}) {
+    final clear = !invert && _allLoadedSelected;
     setState(() {
       for (final start in _pages.keys.toList()..sort()) {
         for (final (i, chapter) in _pages[start]!.items.indexed) {
-          if (invert && _selected.remove(chapter.id) != null) continue;
+          if ((invert || clear) && _selected.remove(chapter.id) != null) continue;
           _selected[chapter.id] = (index: start + i, bookmark: chapter.bookmark);
         }
       }
+      _selecting = _selected.isNotEmpty;
     });
-    if (_hasNext || _count > _retainedPages * _pageSize) showCampusToast(context, '已对当前加载的章节${invert ? '反选' : '全选'}');
+    if (_hasNext || _count > _retainedPages * _pageSize) {
+      final action = invert ? '反选' : clear ? '取消全选' : '全选';
+      showCampusToast(context, '已对当前加载的章节$action');
+    }
   }
 
   void _closeSelection() {
@@ -851,6 +859,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         setState(() {
           _busy = false;
           _operation = null;
+          _selecting = _selected.isNotEmpty;
         });
       }
       if (_selected.length < count && action != _BatchAction.download) {
@@ -881,7 +890,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       child: Scaffold(
         extendBodyBehindAppBar: true,
         appBar: _selecting ? mangaAppBar(
-          context, '已选 ${_selected.length} 章',
+          context, _selected.isEmpty ? '选择章节' : '已选 ${_selected.length} 章',
           closing: true,
           incognito: false,
           onBack: _closeSelection,
@@ -893,19 +902,11 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                 icon: const CampusIcon(CampusIcons.history),
                 onPressed: _busy ? null : () => _markPrevious(_selected.keys.single),
               ),
-            CampusGlassCircleButton(
-              size: 44,
-              label: '全选',
-              active: _selected.isNotEmpty && _pages.values.any((page) => page.items.isNotEmpty) &&
-                  _pages.values.every((page) => page.items.every((chapter) => _selected.containsKey(chapter.id))),
-              icon: const CampusIcon(CampusIcons.check),
-              onPressed: _busy ? null : _selectLoaded,
-            ),
-            CampusGlassCircleButton(
-              size: 44,
-              label: '反选',
-              icon: const CampusIcon(CampusIcons.arrange),
-              onPressed: _busy ? null : () => _selectLoaded(invert: true),
+            ...mangaSelectionActions(
+              allSelected: _allLoadedSelected,
+              enabled: !_busy && _count > 0,
+              onToggleAll: _selectLoaded,
+              onInvert: () => _selectLoaded(invert: true),
             ),
           ],
         ) : AppBar(

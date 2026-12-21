@@ -11,7 +11,7 @@
   - campus_tone.dart 提供 CampusTone，按 OKLCH 分调明度、彩度和色相，超 sRGB 则降彩度。红包主题和汉诺塔共用。
   - campus_theme.dart 的 campusTheme 生成 ThemeData，按钮显式带应用字体。AppBar 返回与 16 边距对齐、标题从 56 起。OutlinedButton 和 TextButton 用中性胶囊，输入框对卡片底至少 3:1，聚焦主色加粗。选中框白勾。
   - campusFieldGap 随浮标字号留空，campusSystemOverlay 保持系统栏透明。CampusScrollBehavior 弹性回弹、不拉伸玻璃，iOS 拖动收键盘。按压整块变暗不用水波。CampusBackground 仅作兼容。
-  - campus_icons.dart 映射 Lucide。CampusIcon 负责静态图标和 iOS 返回尖角，CampusMorphIcon 仅切换时挂形变。启动用 configureCampusIcons 与 precacheCampusMorphIcons。CampusMenuGlyph 自绘两长一短的侧栏图标。
+  - campus_icons.dart 映射 Lucide。反选用 invertSelection，与 replaceSchedule 共用替换图标及系统符号。CampusIcon 负责静态图标和 iOS 返回尖角，CampusMorphIcon 仅切换时挂形变。启动用 configureCampusIcons 与 precacheCampusMorphIcons。CampusMenuGlyph 自绘两长一短的侧栏图标。
 - 背景：
   - campus_background.dart 在 MaterialApp 上方只跑一份 CampusAtmosphere。CampusFogBackdrop 提供柔雾贴图及缩放系数。开浮层、转场、拖动、滚动和后台时暂停，空闲满 idleAfter 停止，恢复从同一相位继续。决策见 _ticking。
   - 云雾走 campusDecorTick，共用 AtmosphereCache。shaders/campus_fog.frag 单遍生成封顶 480px 贴图，未就绪回退 Canvas。iOS 以 10 位贴图和 shaders/campus_fog_blit.frag 在上屏时抖动，安卓在离屏时抖动。避免多层渐变叠出网格。

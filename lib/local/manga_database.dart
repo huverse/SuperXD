@@ -328,6 +328,25 @@ final class MangaDatabase {
     if (result.single.values.first != 0) throw StateError('漫画库仍被占用');
   }
 
+  Future<int> databaseBytes() async {
+    var bytes = 0;
+    for (final path in [dbPath, '$dbPath-wal', '$dbPath-shm']) {
+      if (await FileSystemEntity.type(path, followLinks: false) != FileSystemEntityType.file) continue;
+      final stat = await FileStat.stat(path);
+      if (stat.type == FileSystemEntityType.file) bytes += stat.size;
+    }
+    return bytes;
+  }
+
+  // 工作区串行写锁内执行。VACUUM 不能放进事务，重写产生的 WAL 也须落盘再计量。
+  Future<int> compactDatabase() async {
+    final before = await databaseBytes();
+    await checkpoint();
+    await raw.execute('VACUUM');
+    await checkpoint();
+    return max(0, before - await databaseBytes());
+  }
+
   static Future<void> recompute(DatabaseExecutor tx, int mangaId) =>
       tx.execute(_summarySql, List.filled(6, mangaId));
 

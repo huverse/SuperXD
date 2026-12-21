@@ -44,7 +44,11 @@ class _Workspace extends Fake implements MangaWorkspacePort, MangaFilePickerPort
 }
 
 void main() {
-  Future<MangaService> open(WidgetTester tester, Future<List<String>> Function(String query, int offset, int limit) load) async {
+  Future<MangaService> open(
+    WidgetTester tester,
+    Future<List<String>> Function(String query, int offset, int limit) load, {
+    ValueChanged<List<String>>? onItemsChanged,
+  }) async {
     final service = MangaService(workspace: _Workspace(), publisher: _Publisher());
     addTearDown(service.dispose);
     await tester.pumpWidget(
@@ -56,6 +60,7 @@ void main() {
             searching: true,
             hint: '搜索书架',
             load: load,
+            onItemsChanged: onItemsChanged,
             sliverBuilder: (_, items) =>
                 SliverFixedExtentList.builder(itemExtent: 60, itemCount: items.length, itemBuilder: (_, index) => Text(items[index])),
             emptyBuilder: (_, _) => const Text('没有数据'),
@@ -164,10 +169,11 @@ void main() {
 
   testWidgets('书架与历史只加载滚动需要的页，到末页后停止取数', (tester) async {
     final offsets = <int>[];
+    final selections = <List<String>>[];
     await open(tester, (_, offset, limit) async {
       offsets.add(offset);
       return [for (int i = offset; i < offset + limit && i < 85; i++) '条目$i'];
-    });
+    }, onItemsChanged: selections.add);
     expect(offsets, [0]);
     final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
     scroll.jumpTo(scroll.position.maxScrollExtent);
@@ -176,6 +182,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('条目84'), findsOneWidget);
     expect(offsets, [0, 60]);
+    expect(selections.map((items) => items.length), [60, 85]);
   });
 
   testWidgets('连续输入合并查询，较早的响应不会覆盖新书架', (tester) async {
@@ -196,6 +203,26 @@ void main() {
     expect(requests, ['', '山川']);
     expect(find.text('过期结果'), findsNothing);
     expect(find.text('结果山川'), findsOneWidget);
+  });
+
+  testWidgets('切换查询范围时先停用旧列表的全选，迟到结果不能重开旧范围', (tester) async {
+    final pending = Completer<List<String>>();
+    List<String> visible = const [];
+    await open(tester, (query, _, _) async {
+      if (query == '慢') return pending.future;
+      return [query.isEmpty ? '原书' : query];
+    }, onItemsChanged: (items) => visible = items);
+    expect(visible, ['原书']);
+    final field = find.byType(TextField);
+    await tester.enterText(field, '慢');
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('原书'), findsOneWidget);
+    expect(visible, isEmpty);
+    await tester.enterText(field, '新书');
+    await tester.pump(const Duration(milliseconds: 300));
+    pending.complete(['过期结果']);
+    await tester.pumpAndSettle();
+    expect(visible, ['新书']);
   });
 
   testWidgets('窄屏大字号书架布局可辨认无封面漫画，保留多选操作', (tester) async {

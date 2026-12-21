@@ -931,7 +931,8 @@ void main() {
 
   test('缓存按字节淘汰最近未使用页，持有租约时不回收，隐身结束释放临时页', () async {
     await base.create();
-    expect(MangaOfflineStore.pageCacheLimit, 256 << 20);
+    expect(MangaOfflineStore.pageCacheLimit, 128 << 20);
+    expect(MangaOfflineStore.maxPageCacheLimit, 512 << 20);
     final store = MangaOfflineStore(base, cacheLimit: 2 * _png.length);
     await store.initialize(keepStaging: {}, published: []);
     var calls = 0;

@@ -94,29 +94,33 @@ final class MangaCoverCandidate {
       // 不把原图误判为伪图。扫描仍保留这页，手动设置时向调用方报告失败。
       Error.throwWithStackTrace(UnsupportedError('无法生成大图封面 ${error.status.name}'), stack);
     }
-    // PNG 存储直通 alpha，编码前还原预乘色值。
-    final rgba = result.pixels;
-    for (var i = 0; i < rgba.length; i += 4) {
-      final alpha = rgba[i + 3];
-      if (alpha == 255 || alpha == 0) continue;
-      for (var channel = i; channel < i + 3; channel++) {
-        rgba[channel] = ((rgba[channel] * 255 + alpha ~/ 2) ~/ alpha).clamp(0, 255);
-      }
-    }
-    final frame = image.Image.fromBytes(
-      width: result.width,
-      height: result.height,
-      bytes: rgba.buffer,
-      bytesOffset: rgba.offsetInBytes,
-      rowStride: result.stride,
-      numChannels: 4,
-    );
-    if (info.exifOrientation != 1) {
-      frame.exif.imageIfd.orientation = info.exifOrientation;
-    }
-    final png = image.encodePng(info.exifOrientation == 1 ? frame : image.bakeOrientation(frame), level: 1);
-    return MangaCoverCandidate._(png, 'png');
+    final (preview, extension) = encodeMangaCoverPreview(result, info.exifOrientation, premultiplied: tile.premultiplyAlpha);
+    return MangaCoverCandidate._(preview, extension);
   }
+}
+
+/// 在解码 isolate 内消费瓦片。按实际像素判断透明度，带 alpha 通道的全不透明图也用 JPEG。
+(Uint8List, String) encodeMangaCoverPreview(MangaDecodedTile tile, int orientation, {bool premultiplied = false}) {
+  final rgba = tile.pixels;
+  var opaque = true;
+  for (var i = 3; i < rgba.length; i += 4) {
+    final alpha = rgba[i];
+    if (alpha == 255) continue;
+    opaque = false;
+    if (!premultiplied) break;
+    // 本地巨图按预乘色采样，PNG 编码前还原直通色值。
+    if (alpha == 0) continue;
+    for (var channel = i - 3; channel < i; channel++) {
+      rgba[channel] = ((rgba[channel] * 255 + alpha ~/ 2) ~/ alpha).clamp(0, 255);
+    }
+  }
+  final frame = image.Image.fromBytes(
+    width: tile.width, height: tile.height, bytes: rgba.buffer,
+    bytesOffset: rgba.offsetInBytes, rowStride: tile.stride, numChannels: 4,
+  );
+  if (orientation != 1) frame.exif.imageIfd.orientation = orientation;
+  final oriented = orientation == 1 ? frame : image.bakeOrientation(frame);
+  return opaque ? (image.encodeJpg(oriented, quality: 85), 'jpg') : (image.encodePng(oriented, level: 6), 'png');
 }
 
 String mangaImageExtension(MangaNativeFormat format) => switch (format) {

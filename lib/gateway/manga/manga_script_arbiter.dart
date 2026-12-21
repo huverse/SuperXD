@@ -83,7 +83,7 @@ final class _InflatedBytes extends ByteConversionSinkBase {
 final class _Helpers {
   _Helpers(this._deadline);
   final Duration _deadline;
-  final _watch = Stopwatch()..start();
+  final _watch = Stopwatch();
   final _nodes = <Element>[];
   int _parses = 0;
   int _bytes = 0;
@@ -335,7 +335,7 @@ final class _Helpers {
 }
 
 typedef _Job = ({int slot, String script, String method, String input, String? state, Duration budget});
-typedef _Outcome = ({String? json, MangaErrorCode? error, Duration elapsed});
+typedef _Outcome = ({String? json, MangaErrorCode? error, Duration elapsed, bool preempted});
 
 _Outcome _compute(_Job job) {
   final engine = FlutterQjs(
@@ -349,28 +349,37 @@ _Outcome _compute(_Job job) {
   );
   final helpers = _Helpers(job.budget);
   try {
-    engine.beginCallBudget();
     engine.setGlobal('__bridge', helpers.call);
     final entry = engine.evaluate<JSInvokable>(_bootstrap);
     try {
+      // 可信引导完成后再计费。扩展顶层代码和入口共用同一预算，不能借初始化逃逸。
+      engine.beginCallBudget();
+      helpers._watch.start();
       // 即使源码尾部另有表达式，也不把脚本对象或 Promise 直接跨桥转换。
       engine.evaluate<dynamic>('void function(){"use strict";\n${job.script}\n}();\nvoid 0;');
       final result = entry.invoke([job.method, job.input, job.state ?? 'null']);
-      if (helpers.exhausted || engine.hasPendingTasks || result is! String || utf8.encode(result).length > 2 << 20) {
-        return (json: null, error: MangaErrorCode.budgetExceeded, elapsed: engine.executionTime);
+      final elapsed = engine.executionTime;
+      if (helpers.exhausted || elapsed >= job.budget || engine.hasPendingTasks ||
+          result is! String || utf8.encode(result).length > 2 << 20) {
+        return (json: null, error: MangaErrorCode.budgetExceeded, elapsed: elapsed, preempted: false);
       }
-      return (json: result, error: null, elapsed: engine.executionTime);
+      return (json: result, error: null, elapsed: elapsed, preempted: false);
     } finally {
       entry.free();
     }
   } catch (error) {
+    // 原生时限按整毫秒设置，executionTime 取自同一累加器。时限前的真实中断只可能
+    // 来自槽位抢占或主动取消，后者由监督方优先处理。脚本伪造异常文字不能触发重跑。
+    final interrupted = engine.wasInterrupted;
+    final elapsed = engine.executionTime;
     final limited =
-        helpers.exhausted ||
+        interrupted || helpers.exhausted ||
         error is JSError && RegExp('budget|interrupted|memory|stack overflow').hasMatch(error.message);
     return (
       json: null,
       error: limited ? MangaErrorCode.budgetExceeded : MangaErrorCode.corrupt,
-      elapsed: engine.executionTime,
+      elapsed: elapsed,
+      preempted: interrupted && !helpers.exhausted && elapsed.inMilliseconds < job.budget.inMilliseconds,
     );
   } finally {
     engine.close();
@@ -436,7 +445,7 @@ final class _Worker {
         if (!ready.isCompleted) ready.complete();
         final active = _active;
         if (active != null && !active.isCompleted) {
-          active.complete((json: null, error: MangaErrorCode.hostExited, elapsed: Duration.zero));
+          active.complete((json: null, error: MangaErrorCode.hostExited, elapsed: Duration.zero, preempted: false));
         }
         messages.close();
         _exited.complete();
@@ -470,12 +479,15 @@ final class _Worker {
     _Ticket.listen(request.cancel, WeakReference(ticket));
     try {
       final outcome = await _lock.synchronized(() async {
-        _Outcome fail(MangaErrorCode code) => (json: null, error: code, elapsed: Duration.zero);
+        _Outcome fail(MangaErrorCode code) => (json: null, error: code, elapsed: Duration.zero, preempted: false);
+        var retries = 0;
         while (true) {
           if (_closed || ticket.cancelled) return fail(MangaErrorCode.cancelled);
           if (_failed || FlutterQjs.abandonedHostExecutions != 0) return fail(MangaErrorCode.hostExited);
           final limit = budget.stepLimit;
-          if (limit.inMilliseconds < 1) return fail(MangaErrorCode.timeout);
+          if (limit.inMilliseconds < 1) {
+            return fail(budget.left.inMilliseconds < 1 ? MangaErrorCode.timeout : MangaErrorCode.budgetExceeded);
+          }
           if (_port == null) {
             await _start();
             continue;
@@ -490,8 +502,8 @@ final class _Worker {
           try {
             lease.armWorker(_workerId);
             _port!.send((slot: lease.id, script: script, method: method, input: input, state: state, budget: limit));
-            return await response.future.timeout(
-              limit + const Duration(milliseconds: 80),
+            final result = await response.future.timeout(
+              limit + const Duration(milliseconds: 120),
               onTimeout: () {
                 lease.interrupt();
                 lease.abandon();
@@ -501,6 +513,10 @@ final class _Worker {
                 return fail(MangaErrorCode.hostExited);
               },
             );
+            budget.spent += result.elapsed;
+            if (!result.preempted) return result;
+            // finally 先交还租约。只重跑本步纯计算，复用原输入和续跑状态，不重发请求。
+            if (++retries > 2) return fail(MangaErrorCode.timeout);
           } finally {
             ticket.lease = null;
             lease.release();
@@ -508,11 +524,10 @@ final class _Worker {
           }
         }
       });
-      budget.spent += outcome.elapsed;
       if (ticket.cancelled || _closed) return const Fail(MangaErrorCode.cancelled);
       if (outcome.error case final error?) return Fail(error);
       if (budget.left <= Duration.zero) return const Fail(MangaErrorCode.timeout);
-      if (budget.spent >= const Duration(seconds: 1)) return const Fail(MangaErrorCode.budgetExceeded);
+      if (budget.spent >= budget.computeLimit) return const Fail(MangaErrorCode.budgetExceeded);
       return _parseStep(outcome.json!);
     } on FormatException {
       return const Fail(MangaErrorCode.restricted);
@@ -586,10 +601,13 @@ MangaScriptStepResult _parseStep(String raw) {
 final class _Budget {
   _Budget(this.request, {bool chapters = false})
     : maxSteps = chapters ? 24 : 10,
-      maxCalls = chapters ? 20 : 8;
+      maxCalls = chapters ? 20 : 8,
+      computeLimit = Duration(seconds: chapters ? 4 : 2);
   final MangaRequest request;
   final int maxSteps;
   final int maxCalls;
+  final Duration computeLimit;
+  static const _stepLimit = Duration(milliseconds: 300);
   final _watch = Stopwatch()..start();
   Duration spent = Duration.zero;
   int calls = 0;
@@ -600,11 +618,10 @@ final class _Budget {
   }
 
   Duration get stepLimit {
-    final compute = const Duration(seconds: 1) - spent;
+    final compute = computeLimit - spent;
     final wall = left;
     final remaining = compute < wall ? compute : wall;
-    // 教务到达时由原生中断立即抢占；限制每个步骤的原生预算，给引擎回收留出时间。
-    return remaining.inMilliseconds > 90 ? const Duration(milliseconds: 90) : remaining;
+    return remaining > _stepLimit ? _stepLimit : remaining;
   }
 }
 
@@ -737,7 +754,10 @@ final class MangaScriptExecutor {
               : data;
         case NeedHttp(:final plan):
           continuation = result.continuation;
-          final response = await _send(budget, manifest, source, plan, 'metadata', cache: cache);
+          final response = await _send(
+            budget, manifest, source, plan, 'metadata', cache: cache,
+            chapterPage: entrypoint == 'chapters' && index > 0 && plan.method == 'GET',
+          );
           try {
             final body = switch (plan.responseEncoding) {
               'utf-8' => utf8.decode(response.bytes),
@@ -814,6 +834,7 @@ final class MangaScriptExecutor {
     MangaHttpPlan plan,
     String purpose, {
     MangaSnapshotCache? cache,
+    bool chapterPage = false,
     MangaImageDecryptSpec? decrypt,
   }) =>
       _http.script(
@@ -850,6 +871,8 @@ final class MangaScriptExecutor {
           }
           if (window.length >= pacing.requests) {
             final until = window.first.add(pacing.window);
+            // 快速翻页可在一次章节查询内耗尽清单窗口。续页发送前让出网络槽，保留首请求与 429 规则。
+            if (chapterPage && method == 'GET') return until.difference(now);
             throw MangaRemoteException(mangaRetryMessage(until), code: MangaErrorCode.rateLimited, retryAt: until);
           }
           budget.calls++;

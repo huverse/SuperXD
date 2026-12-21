@@ -53,7 +53,6 @@ abstract interface class MangaWorkspaceRemote
   Future<void> applyModuleSettings(MangaModuleSettings settings);
   void cancelCovers();
   Future<void> resumeReadCleanup();
-  Future<int> clearPageCache();
   Future<int> clearAllSourceSessions();
   Future<void> close();
 }
@@ -136,6 +135,16 @@ Future<MangaWorkspacePort> openLocalMangaWorkspace(
         rethrow;
       }
       workspace._corruption = (error, stack);
+    }
+    if (openRemote == null && workspace._corruption == null) {
+      // 本地工作区没有下载队列，只恢复读图缓存，不参与离线章节对账。
+      try {
+        final settings = await db.moduleSettings();
+        await workspace._offline.setPageCacheLimit(settings.pageCacheLimitBytes);
+        await workspace._offline.initializePageCache();
+      } catch (error, stack) {
+        campusLog('[Manga] action=open_page_cache errorType=${error.runtimeType}\n$stack');
+      }
     }
     if (openRemote != null && workspace._corruption == null) {
       try {
@@ -693,7 +702,7 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   final _pages = Expando<List<MangaLocalPage>>();
   final _sessions = <int, WeakReference<MangaReaderChapterSession>>{};
   final _opening = <Completer<void>, Completer<void>>{};
-  final _measurements = <Completer<void>>{};
+  final _fileTasks = <Completer<void>>{};
   Future<void> _tail = Future.value();
   Future<void>? _closing;
   Future<void>? _clearing;
@@ -747,7 +756,10 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   @override
   Future<void> saveModuleSettings(MangaModuleSettings settings) async {
     final normalized = MangaModuleSettings.fromJson(settings.toJson());
-    await _run(() => _db.saveModuleSettings(normalized));
+    await _run(() async {
+      await _db.saveModuleSettings(normalized);
+      await _offline.setPageCacheLimit(normalized.pageCacheLimitBytes);
+    });
     // 队列调度可再次访问数据库，必须等工作区串行锁释放后再通知。
     await _remote?.applyModuleSettings(normalized);
   }
@@ -793,19 +805,23 @@ final class _LocalWorkspace implements MangaWorkspacePort {
     await _bridge?.clear();
   }));
 
-  // 目录计量不占用开章和进度写入队列，关闭时等在途统计收尾。
-  Future<T> _measure<T>(Future<T> Function(MangaExternalStoragePort? storage) action) async {
+  // 计量与过期清理不占用开章和进度写入队列，关闭时等在途文件操作收尾。
+  Future<T> _trackFiles<T>(Future<T> Function() action) async {
     if (_closing != null) throw StateError('漫画工作区已关闭');
     final done = Completer<void>();
-    _measurements.add(done);
+    _fileTasks.add(done);
     try {
-      final location = await _location();
-      return await action(location.mode == MangaStorageMode.external && location.available ? _external : null);
+      return await action();
     } finally {
-      _measurements.remove(done);
+      _fileTasks.remove(done);
       done.complete();
     }
   }
+
+  Future<T> _measure<T>(Future<T> Function(MangaExternalStoragePort? storage) action) => _trackFiles(() async {
+    final location = await _location();
+    return action(location.mode == MangaStorageMode.external && location.available ? _external : null);
+  });
 
   Future<int> _combinedUsage(String name, MangaExternalStoragePort? storage) async {
     final root = name == 'offline' ? 'downloads' : name;
@@ -817,16 +833,19 @@ final class _LocalWorkspace implements MangaWorkspacePort {
 
   @override
   Future<MangaStorageBreakdown> storageBreakdown() => _measure((storage) async {
-    final (local, offline, staging, covers, pages, previews, backups) = await (
+    final (local, offline, staging, covers, pages, previews, backups, database, bridge) = await (
       _combinedUsage('local', storage), _combinedUsage('offline', storage), _usage('staging'), _usage('covers'),
       _usage('cache', 'pages'), _usage('cache', 'manga_cover_cache'), _combinedUsage('autobackup', storage),
+      _db.databaseBytes(),
+      _bridge?.measureBytes() ?? _usage('cache', 'ext_bridge'),
     ).wait;
     return MangaStorageBreakdown(
       localBytes: local,
       offlineBytes: offline + staging,
       coverCacheBytes: covers + previews,
-      pageCacheBytes: pages + (_bridge?.usedBytes ?? 0),
+      pageCacheBytes: pages + bridge,
       backupBytes: backups,
+      databaseBytes: database,
     );
   });
 
@@ -837,13 +856,37 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   }
 
   @override
-  Future<int> clearPageCache() async {
-    final pages = await (_remote == null ? _run(_offline.clearPageCache) : _gateway.clearPageCache());
-    return pages + await _run(() async => await _clearPreviews() + (await _bridge?.clear() ?? 0));
+  Future<int> clearPageCache() => _run(() async {
+    var bytes = await _offline.clearPageCache();
+    if (_bridge case final bridge?) return bytes + await bridge.clear();
+    // 当前没有外部目录端口，仍可回收以前在私有目录留下的物化副本。
+    await for (final file in mangaStorageFiles(_base, const ['cache', 'ext_bridge'])) {
+      final size = await file.length();
+      await file.delete();
+      bytes += size;
+    }
+    return bytes;
+  });
+
+  // 阅读器退场后清理，不占数据库队列。多个路由同时关闭时共用同一次扫描。
+  Future<int>? _pruning;
+
+  @override
+  Future<int> pruneCaches() {
+    if (_closing != null) return Future.value(0);
+    return _pruning ??= _trackFiles(_offline.pruneExpiredPageCache).whenComplete(() {
+      _pruning = null;
+    });
   }
 
   @override
-  Future<int> clearOrphanCovers() => _run(() async {
+  Future<int> compactDatabase() => _write(_db.compactDatabase);
+
+  @override
+  Future<int> clearOrphanCovers() => clearCoverCache();
+
+  @override
+  Future<int> clearCoverCache() => _run(() async {
     var bytes = await _clearPreviews();
     final batch = <String, File>{};
     Future<void> flush() async {
@@ -1425,7 +1468,7 @@ final class _LocalWorkspace implements MangaWorkspacePort {
           _codec.close(),
           if (_remote case final remote?) remote.close(),
           for (final done in _opening.values) done.future,
-          for (final done in _measurements) done.future,
+          for (final done in _fileTasks) done.future,
         ]);
       } finally {
         await _tail;

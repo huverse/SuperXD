@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as image;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/manga_backup.dart';
@@ -248,6 +249,27 @@ void main() {
     final otherCover = (await workspace.manga(second.id))!.coverPath!;
     expect(await File(otherCover).readAsBytes(), await _fixture('page.jpg').readAsBytes());
     expect(await File(reset.coverPath!).readAsBytes(), await cover.readAsBytes());
+  });
+
+  test('本地长图封面按预览实际透明度选编码，保留源文件与半透明颜色', () async {
+    final chapter = await Directory('${local.path}/星海/第1话').create(recursive: true);
+    final page = File('${chapter.path}/1.png');
+    final frame = image.Image(width: 8, height: 16385, numChannels: 4)..clear(image.ColorRgba8(80, 60, 40, 255));
+    for (final alpha in [255, 128]) {
+      frame.setPixelRgba(7, 15, 80, 60, 40, alpha);
+      final source = image.encodePng(frame);
+      await page.writeAsBytes(source);
+      await workspace.scanLocal();
+      final cover = File((await workspace.library()).single.coverPath!);
+      expect(cover.path, endsWith(alpha == 255 ? '.jpg' : '.png'));
+      final preview = image.decodeImage(await cover.readAsBytes())!;
+      expect((preview.width, preview.height), (8, 16));
+      if (alpha == 128) {
+        final pixel = preview.getPixel(7, 15);
+        expect((pixel.r, pixel.g, pixel.b, pixel.a), (80, 60, 40, 128));
+      }
+      expect(await page.readAsBytes(), source);
+    }
   });
 
   test('恢复本地源再补文件，重扫复用章节 ID，保留进度、书签、笔记与分类', () async {

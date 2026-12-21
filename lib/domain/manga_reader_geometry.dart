@@ -248,20 +248,20 @@ MangaRect detectCropBorders(MangaReaderTilePixels sample, {bool webtoon = false}
 /// 预留与固定的字节不能被后台预取借用。只有 put 成功才移交对象所有权。
 /// 使用单个阅读器会话内的同步操作，调用方在释放最后一个 pin 后再清理会话。
 final class MangaByteLruCache<K, V extends Object> {
-  MangaByteLruCache({this.maxBytes = standardBytes, required this.onEvict}) {
-    RangeError.checkNotNegative(maxBytes, 'maxBytes');
-  }
+  MangaByteLruCache({int maxBytes = standardBytes, required this.onEvict})
+    : _maxBytes = RangeError.checkNotNegative(maxBytes, 'maxBytes');
 
   static const standardBytes = 160 << 20;
   static const lowMemoryBytes = 64 << 20;
 
-  final int maxBytes;
+  int _maxBytes;
   final void Function(V) onEvict;
   final _reserved = <K, int>{};
   final _items = <K, _CacheItem<V>>{};
   int _used = 0;
   int _protected = 0;
 
+  int get maxBytes => _maxBytes;
   int get usedBytes => _used;
   Iterable<K> get keys => _items.keys;
   int get length => _items.length;
@@ -274,11 +274,16 @@ final class MangaByteLruCache<K, V extends Object> {
 
   V? operator [](K key) => _touch(key)?.value;
 
-  bool _makeRoom(int bytes) {
-    if (bytes <= 0 || bytes > maxBytes - _protected) return false;
-    if (bytes <= maxBytes - _used) return true;
+  /// 缩容保留已预留或在用的条目。若仅固定项就超额，最后一个租约归还时继续回收。
+  void resize(int maxBytes) {
+    _maxBytes = RangeError.checkNotNegative(maxBytes, 'maxBytes');
+    _trim(maxBytes);
+  }
+
+  void _trim(int target) {
+    if (_used <= target) return;
     final victims = <K>[];
-    var needed = bytes - (maxBytes - _used);
+    var needed = _used - target;
     for (final entry in _items.entries) {
       if (entry.value.pins != 0) continue;
       victims.add(entry.key);
@@ -288,6 +293,11 @@ final class MangaByteLruCache<K, V extends Object> {
     for (final key in victims) {
       remove(key);
     }
+  }
+
+  bool _makeRoom(int bytes) {
+    if (bytes <= 0 || bytes > maxBytes - _protected) return false;
+    _trim(maxBytes - bytes);
     return true;
   }
 
@@ -324,7 +334,11 @@ final class MangaByteLruCache<K, V extends Object> {
   void unpin(K key) {
     final item = _items[key];
     if (item == null || item.pins == 0) return;
-    if (--item.pins == 0) _protected -= item.bytes;
+    if (--item.pins == 0) {
+      _protected -= item.bytes;
+      // 缩容后仍超额时其余条目都被固定，当前条目就是唯一可以回收的。
+      if (_used > maxBytes) remove(key);
+    }
   }
 
   void remove(K key) {

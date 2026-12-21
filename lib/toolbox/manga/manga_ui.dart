@@ -16,6 +16,7 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
@@ -460,6 +461,27 @@ class _BoundedCoverImage extends ResizeImage {
     );
   });
 }
+
+List<Widget> mangaSelectionActions({
+  required bool allSelected,
+  required bool enabled,
+  required VoidCallback onToggleAll,
+  required VoidCallback onInvert,
+}) => [
+  CampusGlassCircleButton(
+    size: 44,
+    label: allSelected ? '取消全选' : '全选',
+    active: allSelected,
+    icon: const CampusIcon(CampusIcons.success),
+    onPressed: enabled ? onToggleAll : null,
+  ),
+  CampusGlassCircleButton(
+    size: 44,
+    label: '反选',
+    icon: const CampusIcon(CampusIcons.invertSelection),
+    onPressed: enabled ? onInvert : null,
+  ),
+];
 
 Widget mangaAction(String label, IconData icon, VoidCallback? onPressed, {bool primary = false, bool busy = false}) {
   final glyph = busy ? const CampusLoader(size: 20) : CampusIcon(icon);
