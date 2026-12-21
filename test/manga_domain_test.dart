@@ -39,9 +39,9 @@ void main() {
     expect(ChapterAccessState.fromCode(3, unlockAt: DateTime.utc(2027)), ChapterAccessState.scheduled);
     expect(ChapterAccessState.fromCode(99), ChapterAccessState.locked);
   });
-  test('灰度开关默认关闭，Mihon 枚举顺序与冻结基线一致', () {
+  test('功能开关默认开启，Mihon 枚举顺序与冻结基线一致', () {
     expect(featureFlags.singleWhere((item) => item.id == 'toolbox.manga'), same(mangaFlag));
-    expect(mangaFlag.fallback, false);
+    expect(mangaFlag.fallback, true);
     expect(MangaReadingMode.values.map((mode) => mode.name), [
       'followDefault',
       'ltr',

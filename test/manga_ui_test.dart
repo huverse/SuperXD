@@ -297,7 +297,7 @@ void _integration() {
     await _see(tester, find.text(seed ? _title : '书架还是空的'));
   }
 
-  checkPage('免教务登录，默认隐藏且直达退回百宝箱，开启后可进，左滑确认只清漫画', (tester) async {
+  checkPage('免教务登录，默认开启且关闭开关后退回百宝箱，左滑确认只清漫画', (tester) async {
     final accounts = FixtureAccounts(FixtureCampusGateway(readText: (_) async => fail('漫画无需教务数据')), signedIn: false);
     addTearDown(accounts.dispose);
     final session = AppSession(accounts);
@@ -312,8 +312,9 @@ void _integration() {
       playground: playground,
     );
     addTearDown(router.dispose);
-    expect(mangaFlag.fallback, isFalse);
+    expect(mangaFlag.fallback, isTrue);
     expect(runtime.module('manga')!.flag, mangaFlag);
+    gate.enabled = false;
     router.go('/toolbox/manga');
     await tester.pumpWidget(MaterialApp.router(theme: campusTheme(), routerConfig: router));
     await tester.pumpAndSettle();

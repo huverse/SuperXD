@@ -127,7 +127,7 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
           ToolboxShortcut(id: ZhuliPage.scanShortcut, label: '扫码洗浴', icon: CampusIcons.bath, builder: (context) => ZhuliPage(runtime: runtime, scanOnOpen: true)),
         ],
       ),
-      // 胖乖生活（人工决策见 life/pangguai/pangguai_service.dart 文件头；碰真钱，开关默认关，见 domain/feature_flags.dart）。
+      // 胖乖生活（人工决策见 life/pangguai/pangguai_service.dart 文件头；碰真钱，默认开并保留远程收回入口，见 domain/feature_flags.dart）。
       ToolboxModule(
         id: PangguaiService.serviceId,
         name: '胖乖生活',
@@ -147,7 +147,7 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
     icon: CampusIcons.lab,
     notice: '实验功能仍在打磨中，可能随时调整或下线。',
     children: [
-      // 手写文档（Panache，人工决策见 domain/feature_flags.dart 与 toolbox/lab/panache/panache_service.dart；默认关，先点名给开发者实测）。
+      // 手写文档（Panache，人工决策见 domain/feature_flags.dart 与 toolbox/lab/panache/panache_service.dart；默认开，保留远程收回入口）。
       ToolboxModule(
         id: PanacheService.serviceId,
         name: '手写文档',

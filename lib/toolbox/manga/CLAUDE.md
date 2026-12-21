@@ -1,6 +1,6 @@
 # manga 漫画
 
-- 百宝箱独立入口 /toolbox/manga，无需教务登录。toolbox.manga 默认关闭，首页和路由共用门禁。登记见上层 toolbox_catalog.dart，存储与备份规则见 lib/local/CLAUDE.md。
+- 百宝箱独立入口 /toolbox/manga，无需教务登录。toolbox.manga 默认开启（保留远程急停），首页和路由共用门禁。登记见上层 toolbox_catalog.dart，存储与备份规则见 lib/local/CLAUDE.md。
 - 通过 ToolboxRuntime 注入的工厂访问 MangaWorkspacePort。自托管访问、签名扩展和下载见 lib/gateway/CLAUDE.md。恢复备份不会授予图源或追踪访问权，不自动联网或加载插件。
 
 # 文件职责

@@ -132,7 +132,7 @@ class AppServices {
   final AppHealth? health;
   // 联网偏好（仅本机或联网，人工决策见 domain/network_policy.dart 的 11-16 22:24:59 那条）；测试里为空当联网。
   final NetworkPreference? network;
-  // 功能开关（application 的 Rollouts，人工决策见 domain/rollout.dart）；为空时（测试）灰度中的功能都关着。
+  // 功能开关（application 的 Rollouts，人工决策见 domain/rollout.dart）；为空时（测试）按各开关的 fallback 判定。
   final FeatureGate? features;
   // 积分时长券（人工决策见 domain/pass.dart；预接好、不启用）；没配中转时为空，要换时长的服务都不拦。
   final PassAccess? passes;

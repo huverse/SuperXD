@@ -31,7 +31,7 @@ class ToolboxPage extends StatefulWidget {
   final List<ToolboxModule>? modules;
   // 没配中转时为空，工具都显示。
   final UnlockAccess? unlocks;
-  // 为空时（测试）灰度中的工具都不显示。
+  // 为空时（测试）按各开关的 fallback 判定。
   final FeatureGate? features;
   @override
   State<ToolboxPage> createState() => _ToolboxPageState();
@@ -349,7 +349,7 @@ String toolboxUnlockId(String toolId) => 'toolbox.$toolId';
 // 由框架列出子模块的父模块（生活）还要至少有一个看得见的子模块，不留一个点进去是空的入口。
 bool toolboxVisible(ToolboxModule module, {UnlockAccess? unlocks, FeatureGate? features}) {
   final flag = module.flag;
-  if (flag != null && features?.isOn(flag) != true) return false;
+  if (flag != null && !(features?.isOn(flag) ?? flag.fallback)) return false;
   if (unlocks?.locked(toolboxUnlockId(module.id)) == true) return false;
   return module.builder != null || module.children.any((child) => toolboxVisible(child, unlocks: unlocks, features: features));
 }
