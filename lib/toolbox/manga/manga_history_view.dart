@@ -4,7 +4,6 @@ import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
-import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -112,44 +111,65 @@ class MangaHistoryView extends StatelessWidget {
   final bool active;
   final int bookCount;
 
-  Future<void> _reset(BuildContext anchor, MangaHistoryRecord row) async {
-    final wholeBook = await showCampusMenu<bool>(
-      anchor,
-      items: const [
-        CampusMenuItem(
-          value: false,
-          label: '重置本章历史',
-          icon: CampusIcons.restore,
-          destructive: true,
+  Future<void> _delete(BuildContext context, MangaHistoryRecord row) async {
+    var wholeBook = true;
+    final selected = await showCampusDialog<bool>(
+      context: context,
+      builder: (dialog) => StatefulBuilder(
+        builder: (dialog, update) => CampusGlassDialog(
+          title: const Text('删除这条历史？'),
+          scrollable: true,
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              BalancedText(
+                wholeBook
+                    ? '将从阅读历史移除「${row.title}」的全部记录，已读状态和阅读时长不变。'
+                    : '仅从阅读历史移除「${row.chapterName}」，已读状态和阅读时长不变。',
+              ),
+              const SizedBox(height: CampusGap.small),
+              Material(
+                type: MaterialType.transparency,
+                child: CheckboxListTile(
+                  controlAffinity: ListTileControlAffinity.leading,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('删除本书全部历史'),
+                  value: wholeBook,
+                  onChanged: (value) => update(() => wholeBook = value ?? true),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: campusDestructive,
+              onPressed: () => Navigator.pop(dialog, wholeBook),
+              child: const Text('删除'),
+            ),
+          ],
         ),
-        CampusMenuItem(
-          value: true,
-          label: '重置本书历史',
-          icon: CampusIcons.history,
-          destructive: true,
-        ),
-      ],
+      ),
     );
-    if (wholeBook == null || !anchor.mounted) return;
-    final agreed = await showCampusConfirm(
-      anchor,
-      title: wholeBook ? '重置本书历史？' : '重置本章历史？',
-      message: wholeBook ? '本书所有章节的阅读时间都会重置，保留阅读时长。' : '仅重置本章的阅读时间，保留阅读时长。',
-      action: '重置',
-      destructive: true,
-    );
-    if (!agreed || !anchor.mounted) return;
+    if (selected == null || !context.mounted) return;
     try {
       await showCampusWaiting<void>(
-        anchor,
-        label: '重置历史',
-        operation: () => wholeBook
+        context,
+        label: '删除历史',
+        operation: () => selected
             ? service.workspace.resetHistory(mangaId: row.mangaId)
             : service.workspace.resetHistory(chapterId: row.chapterId),
       );
       service.refresh();
+      if (context.mounted) {
+        showCampusToast(context, selected ? '已删除本书阅读历史' : '已删除本章阅读历史');
+      }
     } catch (error, stack) {
-      if (anchor.mounted) showMangaError(anchor, error, stack);
+      if (context.mounted) showMangaError(context, error, stack);
     }
   }
 
@@ -165,6 +185,7 @@ class MangaHistoryView extends StatelessWidget {
       coverPath: row.coverPath,
       history: true,
       onTap: () => resumeMangaHistory(context, service, runtime, row),
+      onLongPress: () => _delete(context, row),
       subtitle: LayoutBuilder(
         builder: (context, box) {
           final page = row.lastPageRead > 0 ? '第 ${row.lastPageRead + 1} 页 · ' : '';
@@ -176,12 +197,10 @@ class MangaHistoryView extends StatelessWidget {
           return Row(children: [Flexible(child: chapter), Text(' · $position', maxLines: 1)]);
         },
       ),
-      trailing: Builder(
-        builder: (anchor) => IconButton(
-          tooltip: '历史操作',
-          onPressed: () => _reset(anchor, row),
-          icon: CampusIcon(CampusIcons.manage, color: palette.onSurfaceVariant),
-        ),
+      trailing: IconButton(
+        tooltip: '删除历史',
+        onPressed: () => _delete(context, row),
+        icon: CampusIcon(CampusIcons.delete, color: palette.onSurfaceVariant),
       ),
     );
   }

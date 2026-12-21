@@ -282,14 +282,14 @@ void main() {
     await tester.resolve(workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false)));
     await open(tester, largeText: true);
     await tester.tapWhenReady(find.text('历史'));
-    await tester.see(find.byTooltip('历史操作'));
+    await tester.see(find.byTooltip('删除历史'));
     expect(find.byIcon(CampusIcons.resume), findsOneWidget);
     await tester.tapWhenReady(find.byTooltip('继续阅读'));
     final viewport = find.byType(MangaReaderViewport);
     await tester.see(viewport);
     expect(tester.widget<MangaReaderViewport>(viewport).controller.session?.chapter.id, chapter.id);
     await tester.tapWhenReady(find.byTooltip('返回'));
-    await tester.see(find.byTooltip('历史操作'));
+    await tester.see(find.byTooltip('删除历史'));
   });
 
   checkPage('书架只有一本时分享面板按内容收紧', (tester) async {
@@ -497,7 +497,7 @@ void main() {
     await tester.tapWhenReady(find.byTooltip('返回'));
     await tester.until(() => reader.session == null, '退出阅读后释放离线副本');
     await tester.tapWhenReady(find.text('历史'));
-    await tester.see(find.byTooltip('历史操作'));
+    await tester.see(find.byTooltip('删除历史'));
     await tester.resolve(workspace.deleteOfflineChapter(first.id));
     await tester.tapWhenReady(find.byTooltip('继续阅读'));
     await tester.see(find.text('暂无可读的离线章节'));
