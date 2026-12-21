@@ -36,6 +36,7 @@ mixin _SearchMigration on _ExtensionService {
             sourceId: server.sourceId,
             name: server.displayName,
             kind: MangaRuntimeKind.https,
+            remoteKind: server.kind,
             pinned: pinned.contains(server.instanceId),
           ),
       for (final plugin in plugins)
@@ -51,6 +52,7 @@ mixin _SearchMigration on _ExtensionService {
                 language: source.language,
                 rating: source.rating,
                 pluginId: plugin.id,
+                iconPath: plugin.iconPath,
                 filters: source.filters,
                 dynamicFilters: source.capabilities.contains(MangaPluginCapability.filters),
                 preferences: source.preferences,

@@ -14,8 +14,9 @@
 - manga_external_cache.dart 用 MangaByteLruCache 管理外部物化文件，容量和数量见 maxBytes、_maxFiles。按专用目录计量和清理，临时保留在读的超额文件，归还后立即回收。原件不参与淘汰。测试见 manga_external_cache_test.dart。
 - manga_external_local.dart 按层枚举外部 local，合并私有书目。书章同名时外部优先。归档页数在首次普通开章时补全，目录章逐页借用物化文件。导入仅发布已校验的暂存副本。
 - manga_external_storage_test.dart 覆盖路径、扫描、导入、解码、下载、计量、解除绑定与清除。工作区切换目录时与发布和删除互斥。清除仅撤授权并回收私有数据。
-- manga_plugin_package.dart 用 parseMangaPluginPackage 校验扩展 ZIP 的条目、压缩方式、大小、CRC 与 UTF-8，只接受清单、脚本和许可，原包摘要供签名目录复核。
-- manga_plugin_store.dart 管 plugins 下的扩展和目录原文，临时写入后改名。扩展与目录上限见 mangaPluginInstallLimit、mangaRepositoryLimit。每扩展只留当前版、上版和待审版，各仓库仅留最近目录。
+- manga_plugin_package.dart 校验扩展 ZIP 的条目、压缩方式、大小、CRC 与 UTF-8。清单、脚本和许可外可带一张 PNG 或 WebP，头尾和上限见 mangaPluginIconExtension、mangaPluginIconByteLimit。
+- manga_plugin_store.dart 管 plugins 下的扩展、图标和目录原文，临时写入后改名。上限见 mangaPluginInstallLimit、mangaRepositoryLimit。当前版、上版和待审版各留一份包及其图标，各仓库仅留最近目录。
+- manga_plugin_icon_cache.dart 共用原生探图和有界解码，目录图标按摘要存入 cache/manga_plugin_icons，独立额度见 maxBytes。与封面共用 manga_cover_cache.dart 的 MangaPreviewCache 和清理入口。回归见 manga_plugin_icon_test.dart。
 - manga_tracker_vault.dart 在 superxd_manga_tracker 按服务保存一份已核验账号和一份限时 OAuth 待办。待办只存状态摘要、PKCE 校验串、客户端编号和过期时间，换票前取走。账号损坏时保留原件。清除漫画工具时连同其它凭据清理。
 - manga_auto_backup.dart 独立读写 maintenance_schedule.json。autobackup 私有备份复读校验后改名，原子提交 index.json 后才清理旧清单中超出 backupKeepCount 的项。手动和自动镜像共用份数，私有 mirrors.json 只登记同一目录的待补写和已发布项，轮转前复核内容。见 manga_external_backup_test.dart。
 - manga_m6_database.dart 维护单行 manga_sync_state，升级保留旧强 ETag，新增兼容授权、校验类型、修改时间、密文摘要和长度。提取并按稳定标识合并侧车，逐日取阅读统计最大值，桌面卡共用 MangaResume 决策。手动标记、离线开关及当前书发布或删除离线章节时刷新续读。恢复只接纳白名单偏好。

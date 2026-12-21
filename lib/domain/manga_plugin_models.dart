@@ -159,6 +159,8 @@ final class MangaInstalledPluginSummary {
   const MangaInstalledPluginSummary({
     required this.manifest,
     this.repoId,
+    this.iconPath,
+    this.pendingIconPath,
     this.enabled = false,
     this.bundled = false,
     this.revoked = false,
@@ -186,6 +188,8 @@ final class MangaInstalledPluginSummary {
 
   final MangaPluginManifest manifest;
   final String? repoId;
+  final String? iconPath;
+  final String? pendingIconPath;
   final bool enabled;
   final bool bundled;
   final bool revoked;
@@ -207,6 +211,8 @@ final class MangaSourceDescriptor {
     this.enabled = true,
     this.pinned = false,
     this.pluginId,
+    this.iconPath,
+    this.remoteKind,
     this.filters = const [],
     this.dynamicFilters = false,
     this.preferences = const [],
@@ -221,6 +227,8 @@ final class MangaSourceDescriptor {
   final bool enabled;
   final bool pinned;
   final String? pluginId;
+  final String? iconPath;
+  final MangaRemoteKind? remoteKind;
   final List<MangaPluginFilterDef> filters;
   final bool dynamicFilters;
   final List<MangaPluginPreferenceDef> preferences;
@@ -404,12 +412,16 @@ final class MangaPluginPackage {
     required this.license,
     required this.sha256,
     required this.bytes,
+    this.iconBytes,
+    this.iconExtension,
   });
   final MangaPluginManifest manifest;
   final String script;
   final String license;
   final String sha256;
   final Uint8List bytes;
+  final Uint8List? iconBytes;
+  final String? iconExtension;
 }
 
 enum MangaPluginPreferenceType { toggle, choice, text }
@@ -984,6 +996,8 @@ final class MangaCatalogPlugin {
     required this.url,
     required this.sha256,
     required this.size,
+    this.iconUrl,
+    this.iconSha256,
     this.withdrawn = false,
     this.minAppBuild = 0,
     this.apiVersion = 1,
@@ -997,6 +1011,8 @@ final class MangaCatalogPlugin {
   final Uri url;
   final String sha256;
   final int size;
+  final Uri? iconUrl;
+  final String? iconSha256;
   final bool withdrawn;
   final int minAppBuild;
   final int apiVersion;
@@ -1044,10 +1060,12 @@ final class MangaExtensionCatalog {
       final row = _object(raw);
       final id = _pluginId(row['id']);
       final version = MangaPluginVersion.parse(row['version']);
-      final hash = _text(row['sha256'], 64);
-      if (id.startsWith('superxd.builtin.') ||
-          !seen.add('$id:$version') ||
-          !RegExp(r'^[a-f0-9]{64}$').hasMatch(hash)) {
+      if (id.startsWith('superxd.builtin.') || !seen.add('$id:$version')) _invalid();
+      final url = _publicUri(row['url']);
+      final iconUrl = row['iconUrl'] == null ? null : _publicUri(row['iconUrl']);
+      if (iconUrl == null) {
+        if (row['iconSha256'] != null) _invalid();
+      } else if (iconUrl.host.endsWith('.lan') || iconUrl.origin != url.origin) {
         _invalid();
       }
       final metadata = MangaCatalogPlugin.parseMetadata(row);
@@ -1055,8 +1073,10 @@ final class MangaExtensionCatalog {
         id: id,
         name: _text(row['name'] ?? id, 80),
         version: version,
-        url: _publicUri(row['url']),
-        sha256: hash,
+        url: url,
+        sha256: _catalogHash(row['sha256']),
+        iconUrl: iconUrl,
+        iconSha256: row['iconSha256'] == null ? null : _catalogHash(row['iconSha256']),
         size: _integer(row['size'], min: 1, max: 1 << 20),
         withdrawn: _flag(row, 'withdrawn'),
         minAppBuild: _integer(row['minAppBuild'] ?? 0),
@@ -1152,6 +1172,11 @@ String _optionalText(Map<String, Object?> item, String key, int max, {bool multi
 String _pluginId(Object? data) {
   final id = _text(data, 80);
   return _package.hasMatch(id) ? id : _invalid();
+}
+
+String _catalogHash(Object? data) {
+  final hash = _text(data, 64);
+  return RegExp(r'^[a-f0-9]{64}$').hasMatch(hash) ? hash : _invalid();
 }
 
 List<String> _catalogLanguages(Object? data) {

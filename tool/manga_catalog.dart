@@ -7,6 +7,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as p;
 import 'package:superxd/device/signed_content.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -18,6 +19,29 @@ import 'manga_plugin_pack.dart' show readMangaPluginMetadata;
 Future<Uint8List> _packageBytes(File file) async {
   if (await file.length() > mangaPluginByteLimit) throw const FormatException('漫画扩展包过大');
   return file.readAsBytes();
+}
+
+/// 旧包可另附同名图标，不改包字节。同一条目只允许一种来源。
+Future<({String extension, Uint8List bytes})?> _pluginIcon(File file, MangaPluginPackage package) async {
+  final embedded = package.iconBytes;
+  var icon = embedded == null ? null : (extension: package.iconExtension!, bytes: embedded);
+  for (final entry in mangaPluginIconEntries.entries) {
+    final sidecar = File(p.setExtension(file.path, '.${entry.key}'));
+    final type = await FileSystemEntity.type(sidecar.path, followLinks: false);
+    if (type == FileSystemEntityType.notFound) continue;
+    if (icon != null) throw const FormatException('扩展图标重复');
+    if (type != FileSystemEntityType.file || await sidecar.length() > mangaPluginIconByteLimit) {
+      throw const FormatException('扩展图标必须是 128 KiB 以内的普通文件');
+    }
+    final data = BytesBuilder(copy: false);
+    await for (final chunk in sidecar.openRead(0, mangaPluginIconByteLimit + 1)) {
+      data.add(chunk);
+    }
+    final bytes = data.takeBytes();
+    if (mangaPluginIconExtension(bytes) != entry.value) throw const FormatException('扩展图标格式无效');
+    icon = (extension: entry.value, bytes: bytes);
+  }
+  return icon;
 }
 
 Map<String, Map<String, Object?>> _configuredMetadata(Map<String, Object?> config) {
@@ -83,6 +107,8 @@ Future<MangaExtensionCatalog> buildMangaCatalog({
     entries.add({
       'id': item.id, 'name': item.name, 'version': item.version.toString(),
       'url': item.url.toString(), 'sha256': item.sha256, 'size': item.size,
+      'iconUrl': ?item.iconUrl?.toString(),
+      'iconSha256': ?item.iconSha256,
       'minAppBuild': item.minAppBuild, 'apiVersion': item.apiVersion, 'withdrawn': true,
       if (item.languages.isNotEmpty) 'languages': item.languages,
       if (item.summary.isNotEmpty) 'summary': item.summary,
@@ -90,6 +116,8 @@ Future<MangaExtensionCatalog> buildMangaCatalog({
     });
   }
   final files = <String, File>{};
+  // 图标是独立的只读副本，按摘要去重，不在内存中保留整批压缩包。
+  final icons = <String, Uint8List>{};
   await for (final file in packages.list(followLinks: false)) {
     if (!file.path.endsWith('.sxdmanga')) continue;
     if (file is! File) throw const FormatException('漫画扩展包必须是普通文件');
@@ -112,9 +140,20 @@ Future<MangaExtensionCatalog> buildMangaCatalog({
       throw const FormatException('扩展说明与包摘要不匹配，请重新打包');
     }
     files[package.sha256] = file;
+    final icon = await _pluginIcon(file, package);
+    String? iconHash;
+    String? iconUrl;
+    if (icon != null) {
+      iconHash = sha256.convert(icon.bytes).toString();
+      final name = '$iconHash.${icon.extension}';
+      icons[name] = icon.bytes;
+      iconUrl = '$origin/icons/$name';
+    }
     entries.add({
       'id': manifest.id, 'name': manifest.name, 'version': manifest.version.toString(),
       'url': '$origin/plugins/${package.sha256}.sxdmanga', 'sha256': package.sha256, 'size': package.bytes.length,
+      'iconUrl': ?iconUrl,
+      'iconSha256': ?iconHash,
       'minAppBuild': manifest.minAppBuild, 'apiVersion': manifest.apiVersion,
       'languages': {for (final source in manifest.sources) source.language.toLowerCase()}.toList()..sort(),
       // 目录配置逐字段覆盖包旁的说明，显式空串清除对应字段。
@@ -148,6 +187,15 @@ Future<MangaExtensionCatalog> buildMangaCatalog({
   final plugins = await Directory('${output.path}/plugins').create(recursive: true);
   final stage = await output.createTemp('.manga-');
   try {
+    if (icons.isNotEmpty) {
+      final directory = Directory('${output.path}/icons');
+      if (await FileSystemEntity.isLink(directory.path)) throw const FormatException('图标目录不能是符号链接');
+      await directory.create();
+      for (final entry in icons.entries) {
+        final file = await File('${stage.path}/${entry.key}').writeAsBytes(entry.value, flush: true);
+        await file.rename('${directory.path}/${entry.key}');
+      }
+    }
     for (final entry in files.entries) {
       final copy = await _packageBytes(entry.value);
       if (sha256.convert(copy).toString() != entry.key) throw const FormatException('构建期间扩展包已变化');

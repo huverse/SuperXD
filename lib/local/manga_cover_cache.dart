@@ -18,16 +18,13 @@ import 'package:uuid/uuid.dart';
 
 const _invalid = FormatException('漫画封面不完整或超出限制');
 final _key = RegExp(r'^[a-f0-9]{64}$');
-final _name = RegExp(r'^([a-f0-9]{64})\.([a-f0-9]{64})\.(?:jpg|png)$');
+final _name = RegExp(r'^([a-f0-9]{64})\.([a-f0-9]{64})\.(jpg|png|webp)$');
 
-/// 工作区独占。实例、地址和请求头只参与缓存键计算，文件名另含缩略图摘要，避免复用旧帧。
-final class MangaCoverCache {
-  MangaCoverCache(Directory cacheDirectory, {int limit = maxBytes})
-    : _directory = Directory(p.join(cacheDirectory.path, 'manga_cover_cache')),
-      _limit = limit.clamp(0, maxBytes);
+/// 封面与扩展图标各自限额，共用原子写入、磁盘 LRU 和中断回收。
+abstract base class MangaPreviewCache {
+  MangaPreviewCache(this._directory, this._limit, this._fileLimit);
 
-  static const maxBytes = 32 << 20;
-  static const maxCoverBytes = 8 << 20;
+  final int _fileLimit;
   static const _maxEntries = 4096;
   final Directory _directory;
   final int _limit;
@@ -36,6 +33,7 @@ final class MangaCoverCache {
   late final _lru = MangaByteLruCache<String, _Entry>(maxBytes: _limit, onEvict: _evicted.add);
   bool _loaded = false;
   int _generation = 0;
+  int get generation => _generation;
 
   Future<T> _run<T>(Future<T> Function() action, {bool load = true}) => _lock.synchronized(() async {
     await checkLocalDirectory(_directory.parent.parent);
@@ -64,7 +62,7 @@ final class MangaCoverCache {
       if (file is! File) continue;
       final match = _name.firstMatch(p.basename(file.path));
       final stat = await file.stat();
-      if (match == null || stat.size <= 0 || stat.size > maxCoverBytes || items.length >= _maxEntries) {
+      if (match == null || stat.size <= 0 || stat.size > _fileLimit || items.length >= _maxEntries) {
         await file.delete();
         continue;
       }
@@ -105,12 +103,14 @@ final class MangaCoverCache {
     }, load: false);
   }
 
-  Future<String?> lookup(String key) => _run(() => _lookup(key));
+  Future<String?> lookup(String key, {String? expectedDigest}) =>
+      _run(() => _lookup(key, expectedDigest: expectedDigest));
 
-  Future<String?> _lookup(String key) async {
+  Future<String?> _lookup(String key, {String? expectedDigest}) async {
     final entry = _lru[key];
     if (entry == null) return null;
-    if (await entry.valid()) {
+    if ((expectedDigest == null || _name.firstMatch(p.basename(entry.file.path))?[2] == expectedDigest) &&
+        await entry.valid(_fileLimit, recheck: expectedDigest != null)) {
       await entry.file.setLastModified(DateTime.now().toUtc());
       entry.verified = await entry.file.lastModified();
       return entry.file.path;
@@ -120,25 +120,24 @@ final class MangaCoverCache {
     return null;
   }
 
-  Future<String> store(String key, Uint8List bytes, {Future<void>? cancel}) async {
-    if (!_key.hasMatch(key) || bytes.length < 12 || bytes.length > maxCoverBytes) throw _invalid;
-    final generation = _generation;
-    final request = mangaLocalRequest(MangaPurpose.browse, cancel: cancel, timeout: const Duration(seconds: 15));
-    final (preview, suffix) = await _decode(request, bytes);
-    if (preview.length > _limit || preview.length > maxCoverBytes) throw _invalid;
+  Future<String> storeVerified(String key, String digest, String extension, Uint8List bytes, int generation) {
+    if (!_key.hasMatch(key) || !_key.hasMatch(digest) || !const {'jpg', 'png', 'webp'}.contains(extension) ||
+        bytes.isEmpty || bytes.length > _limit || bytes.length > _fileLimit) {
+      throw _invalid;
+    }
     return _run(() async {
       if (generation != _generation) throw const MangaNativeException(MangaNativeStatus.cancelled);
       final hit = await _lookup(key);
       if (hit != null) return hit;
       if (_lru.length >= _maxEntries) _lru.remove(_lru.keys.first);
-      final file = File(p.join(_directory.path, '$key.$suffix'));
-      final entry = _Entry(file, preview.length);
-      if (!_lru.put(key, entry, preview.length)) throw _invalid;
+      final file = File(p.join(_directory.path, '$key.$digest.$extension'));
+      final entry = _Entry(file, bytes.length);
+      if (!_lru.put(key, entry, bytes.length)) throw _invalid;
       await _flushEvictions();
       final temp = File(p.join(_directory.path, '.${const Uuid().v4()}.tmp'));
       await temp.create(exclusive: true);
       try {
-        await temp.writeAsBytes(preview, flush: true);
+        await temp.writeAsBytes(bytes, flush: true);
         await temp.rename(file.path);
       } finally {
         if (await temp.exists()) await temp.delete();
@@ -146,6 +145,23 @@ final class MangaCoverCache {
       entry.verified = await file.lastModified();
       return file.path;
     });
+  }
+}
+
+/// 工作区独占。实例、地址和请求头只参与缓存键计算，文件名另含缩略图摘要，避免复用旧帧。
+final class MangaCoverCache extends MangaPreviewCache {
+  MangaCoverCache(Directory cacheDirectory, {int limit = maxBytes})
+    : super(Directory(p.join(cacheDirectory.path, 'manga_cover_cache')), limit.clamp(0, maxBytes), maxCoverBytes);
+
+  static const maxBytes = 32 << 20;
+  static const maxCoverBytes = 8 << 20;
+
+  Future<String> store(String key, Uint8List bytes, {Future<void>? cancel}) async {
+    if (!_key.hasMatch(key) || bytes.length < 12 || bytes.length > maxCoverBytes) throw _invalid;
+    final generation = _generation;
+    final request = mangaLocalRequest(MangaPurpose.browse, cancel: cancel, timeout: const Duration(seconds: 15));
+    final (preview, digest, extension) = await _decode(request, bytes);
+    return storeVerified(key, digest, extension, preview, generation);
   }
 
   /// 调用方持有工作区串行锁。只填补探测封面，不覆盖用户在请求期间设定的封面。
@@ -180,26 +196,26 @@ final class _Entry {
   final int size;
   DateTime? verified;
 
-  Future<bool> valid() async {
+  Future<bool> valid(int limit, {required bool recheck}) async {
     if (await localType(file.path) != FileSystemEntityType.file) return false;
     final stat = await file.stat();
     if (stat.size != size) return false;
-    if (stat.modified == verified) return true;
+    if (!recheck && stat.modified == verified) return true;
     final path = file.path;
     return Isolate.run(() async {
-      final bytes = await readLocalFile(File(path), MangaCoverCache.maxCoverBytes);
+      final bytes = await readLocalFile(File(path), limit);
       return _name.firstMatch(p.basename(path))?[2] == sha256.convert(bytes).toString();
     });
   }
 }
 
 // 独立作用域让 isolate 只捕获图像字节，避免并发查图时连同缓存锁一起传递。
-Future<(Uint8List, String)> _decode(MangaRequest request, Uint8List bytes) =>
+Future<(Uint8List, String, String)> _decode(MangaRequest request, Uint8List bytes) =>
     MangaNativeImageService.run(request, (bridge) => _thumbnail(bridge, bytes));
 
 /// 先按魔数、尾部和解码预算核实输入，再生成不含原图元数据的静态缩略图。
 /// AVIF 和 JXL 也可直接交给三端原有的封面组件。
-(Uint8List, String) _thumbnail(MangaNativeBridge bridge, Uint8List bytes) {
+(Uint8List, String, String) _thumbnail(MangaNativeBridge bridge, Uint8List bytes) {
   final info = bridge.probeMemory(bytes);
   final data = ByteData.sublistView(bytes);
   final complete = switch (info.format) {
@@ -220,5 +236,5 @@ Future<(Uint8List, String)> _decode(MangaRequest request, Uint8List bytes) =>
     maxOutputBytes: 512 * 512 * 4, maxWorkingBytes: 16 << 20,
   ));
   final (preview, extension) = encodeMangaCoverPreview(tile, info.exifOrientation);
-  return (preview, '${sha256.convert(preview)}.$extension');
+  return (preview, sha256.convert(preview).toString(), extension);
 }

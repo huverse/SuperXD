@@ -219,6 +219,9 @@ Mihon（https://github.com/mihonapp/mihon，参考版本 v0.21.3+，提交 e4329
 漫画模块 M3 的章节下载队列、CBZ 打包与离线阅读由本项目独立实现。SuperXD 作为客户端连接用户配置的 Suwayomi-Server、Komga、Kavita 和 OPDS 书库，不随应用分发这些服务端或第三方图源扩展。请仅访问和下载获授权的内容。
 漫画模块 M5 参照同一版本的追踪服务标识和阅读状态码，以 Dart 独立实现迁移记录展示及 Bangumi、MangaBaka 的授权与进度同步。
 漫画模块 M6 沿用上述追踪标识和状态映射，新增 AniList、MyAnimeList、Shikimori、MangaUpdates 直连及自托管书库进度回写。加密侧车、WebDAV 快照、公开书单和鸿蒙续读卡片为 SuperXD 自有功能。
+漫画追踪与自托管服务图标取自 Mihon 的 Android 资源 brand_*（项目许可 Apache-2.0，Copyright © 2024 Mihon Open Source Project，完整项目声明见 https://github.com/mihonapp/mihon#license）。
+lib/toolbox/manga/manga_brand_icons.dart 将 AniList、Bangumi、Hikka、Kavita、Kitsu、Komga、MangaUpdates、MyAnimeList、Shikimori、Suwayomi 的 VectorDrawable 转为 SVG，将 ComicK、MangaBaka 的透明 WebP 等比缩至 96×96。
+第三方标志和商标归各自权利人所有，仅用于标识相应服务。Third-party logos and trademarks belong to their respective owners and are used solely for service identification.
 
 
 四、经授权改编

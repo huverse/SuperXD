@@ -94,7 +94,8 @@ dart run tool/manga_runner.dart "$DEMO"
 
 ## 扩展包和清单
 
-- `.sxdmanga` 是 ZIP，根目录按固定顺序只收 `manifest.json`、`index.js` 和 `LICENSE` 三个非空 UTF-8 文件。源码目录还可有 `samples/` 和 `changelog.md`，两者都不进 ZIP。包不超过 1 MiB，解压合计不超过 2 MiB，清单不超过 64 KiB，脚本不超过 1 MiB。将输出放在源码目录外。
+- `.sxdmanga` 是 ZIP，打包时依次写入根目录的 `manifest.json`、`index.js` 和 `LICENSE` 三个非空 UTF-8 文件，最后写入可选图标。源码目录还可有 `samples/` 和 `changelog.md`，两者都不进 ZIP。包不超过 1 MiB，解压合计不超过 2 MiB，清单不超过 64 KiB，脚本不超过 1 MiB。将输出放在源码目录外。
+- 图标放在清单旁，文件名为 `icon.png` 或 `icon.webp`，最多一张。请使用有权分发的静态 PNG 或 WebP，最大 128 KiB，宽高各不超过 1024 像素。打包检查文件头与完整性，应用安装前还会探测格式和尺寸。新增或更换包内图标须提升扩展版本。
 - `id` 用至少两段点分的小写标识符，每段以字母开头，可含数字、下划线和连字符，最长 80 字符。`superxd.builtin.` 保留给内置源。`version` 用语义化版本，`apiVersion` 固定为 1，`minAppBuild` 是最低构建号。`license` 填 `mangaPluginLicenses` 白名单中的 SPDX 标识。
 - `sources` 包含 1 至 20 个图源，`stableId` 在包内唯一，最长 48 字符，格式为 `[a-z][a-z0-9_-]*`。发布后固定 `id` 和 `stableId`，两者共同决定书架绑定。`name`、`language` 和 `rating` 必填，分级选 `everyone`、`teen`、`mature` 或 `adults`。`updateStrategy` 默认 `alwaysUpdate`，仅取一次用 `onlyFetchOnce`。
 - `capabilities` 只填实现的入口名，至少一个。常用入口见下文的输入与返回值表。不要把 CLI 的 `image` 写进清单。
@@ -270,6 +271,11 @@ SuperXD 不预装第三方仓库。维护者自行保管 Ed25519 私钥，用户
 
 签发工具从每个扩展包的 `sources[].language` 收集语言，转成小写、去重、排序后写入签名目录的 `plugins[].languages`，例如 `["en","zh"]`。每个扩展最多列出 16 个语言标签，每个最长 24 个字符。续签时会保留撤回条目的语言。此字段可选，旧目录缺少它时仍可安装，安装后按清单中的图源语言筛选。
 
+### 目录图标
+
+- 签发工具提取包内图标，以原始文件的 SHA-256 命名，在签名条目中写入 `iconUrl` 和 64 位小写十六进制 `iconSha256`。图标地址必须与包下载地址同源，使用公网 HTTPS，禁止用户信息、查询参数和片段。无图标的旧包和目录仍可使用。
+- 对不能更改的旧包，可在 `--packages` 的 `demo.sxdmanga` 旁另放 `demo.icon.png` 或 `demo.icon.webp` 供目录展示，沿用包内图标的格式和大小限制。两种来源不能同时提供。仅本机模式下不会联网取图标。
+
 ### 扩展简介和更新说明
 
 - `summary` 为最多 160 字的单行纯文本，显示在可安装列表。`changelog` 为最多 1200 字的纯文本，保留换行，更新前可在详情里展开。两项都可省略，非空时写入签名载荷的对应 `plugins[]` 条目。留空时沿用原目录格式和字节，撤回记录保留原说明。
@@ -292,7 +298,7 @@ dart run tool/content_signing.dart check-manga "$WORK/out/catalog.json" --third-
 ```
 
 - 工具对 `SXD1-mangaplugin\n` 前缀和原始 UTF-8 载荷字节签名。第三方目录信封在 `signed` 和 `signatures` 之外附带顶层 `signers` 数组，每项包含 `keyId` 和无填充 base64url 编码的 `publicKey`。首次检查必须用声明的公钥实际验过签名。
-- 只发布 `$WORK/out` 的内容。先上传 `plugins/<sha256>.sxdmanga`，再发布 `catalog.json`。所有文件都要能通过公网 HTTPS 直连获取，不能依赖重定向、查询参数或登录凭据。
+- 只发布 `$WORK/out` 的内容。先上传 `plugins/<sha256>.sxdmanga` 和生成的 `icons/<sha256>.png` 或 `icons/<sha256>.webp`，再发布 `catalog.json`。所有文件都要能通过公网 HTTPS 直连获取，不能依赖重定向、查询参数或登录凭据。
 - 对外提供目录地址 `https://repo.example.com/catalog.json`。通过另一个用户已信任的渠道公布完整指纹。指纹取 32 字节原始公钥的 SHA-256，显示为 8 组大写十六进制，每组 8 位。不要把私钥或种子放进发布目录。
 
 ### 分享添加仓库链接

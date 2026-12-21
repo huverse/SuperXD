@@ -216,9 +216,10 @@ Future<T?> pushMangaPrivate<T>(BuildContext context, DisplayOrientationPort? dis
 }
 
 class MangaSheet extends StatelessWidget {
-  const MangaSheet({super.key, required this.title, required this.child});
+  const MangaSheet({super.key, required this.title, this.leading, required this.child});
 
   final String title;
+  final Widget? leading;
   final Widget child;
 
   @override
@@ -236,6 +237,7 @@ class MangaSheet extends StatelessWidget {
           ),
           child: Row(
             children: [
+              if (leading case final icon?) ...[icon, const SizedBox(width: CampusGap.medium)],
               Expanded(
                 child: Text(
                   title,

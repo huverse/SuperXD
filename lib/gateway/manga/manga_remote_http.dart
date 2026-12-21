@@ -13,6 +13,7 @@ import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_script_crypto.dart';
 import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/local/manga_plugin_package.dart';
 
 typedef MangaRemoteResponse = ({Uint8List bytes, Map<String, String> headers, Uri uri, int statusCode});
 
@@ -45,7 +46,7 @@ final class MangaSnapshotCache {
   }
 }
 
-enum _Payload { metadata, image, archive }
+enum _Payload { metadata, image, archive, icon }
 
 // 读到足够的错误页前缀后立即取消流。成功图片仍须完整读取并校验长度。
 final class _ErrorPrefixRead implements Exception {
@@ -126,6 +127,17 @@ final class MangaRemoteHttp {
     sameOriginOnly: sameOriginOnly,
     followRedirects: followRedirects,
   );
+
+  /// 仓库小图没有图源身份，不读取验证会话，不随重定向发送。
+  Future<Uint8List> pluginIcon(Uri uri, Future<void>? cancel) async {
+    mangaHttpsOrigin(uri.toString());
+    final response = await _request(
+      null, uri, _Payload.icon, 'GET', const {}, null, MangaPurpose.prefetch, cancel, false,
+      followRedirects: false,
+    );
+    if (response.statusCode != 200) throw _invalid;
+    return response.bytes;
+  }
 
   Future<Uint8List> page(
     MangaRemoteServerConfig config,
@@ -315,22 +327,22 @@ final class MangaRemoteHttp {
     return (statusCode: head.statusCode, rttMs: rtt.elapsedMilliseconds, challenge: challenge);
   }
 
-  bool get allowsProbe => _allows(MangaPurpose.browse, true);
+  bool get allowsProbe => _allows(MangaPurpose.browse, true, false);
 
-  bool _allows(MangaPurpose purpose, bool cover) {
+  bool _allows(MangaPurpose purpose, bool cover, bool icon) {
     final service = switch (purpose) {
       MangaPurpose.read || MangaPurpose.browse => NetworkService.mangaBrowse,
       MangaPurpose.download => NetworkService.mangaDownload,
       _ => NetworkService.mangaAuto,
     };
     return network.allows(service) &&
-        network.allows(NetworkService.mangaRemote) &&
+        network.allows(icon ? NetworkService.mangaExtensions : NetworkService.mangaRemote) &&
         (!cover || network.allows(NetworkService.mangaAuto)) &&
         (purpose != MangaPurpose.track || network.allows(NetworkService.mangaTracker));
   }
 
-  void _checkPolicy(MangaPurpose purpose, bool cover) {
-    if (!_allows(purpose, cover)) {
+  void _checkPolicy(MangaPurpose purpose, bool cover, [bool icon = false]) {
+    if (!_allows(purpose, cover, icon)) {
       throw const MangaRemoteException('联网偏好已阻止本次访问', code: MangaErrorCode.restricted);
     }
   }
@@ -431,15 +443,18 @@ final class MangaRemoteHttp {
       if (payload == _Payload.image && method != 'GET') throw _unsafe;
       final origin = config?.origin.origin ?? uri.origin;
       final cover = payload == _Payload.image && purpose == MangaPurpose.browse;
+      final icon = payload == _Payload.icon;
       if (script != null && body != null && (method != 'POST' || utf8.encode(body).length > 65536)) {
         throw _unsafe;
       }
       final budget =
-          script?.timeout ?? (payload == _Payload.metadata ? const Duration(seconds: 15) : const Duration(seconds: 60));
+          script?.timeout ?? (payload == _Payload.metadata || icon ? const Duration(seconds: 15) : const Duration(seconds: 60));
       final elapsed = Stopwatch()..start();
       Set<String> allowedHeaders() =>
           script?.manifest.allowedHeadersFor(uri, method, payload == _Payload.image ? 'image' : 'metadata') ?? const {};
-      final outgoing = _headers(config, headers, authenticate, script, allowedHeaders());
+      final outgoing = icon
+          ? {'accept-encoding': 'identity', 'accept': 'image/png, image/webp'}
+          : _headers(config, headers, authenticate, script, allowedHeaders());
       final scriptHeaders = script == null ? null : outgoing.keys.toSet();
       final sessionSource = config?.instanceId ?? script?.sourceId;
       if (_readSession != null && sessionSource != null && uri.scheme == 'https') {
@@ -462,7 +477,7 @@ final class MangaRemoteHttp {
       final cache = script?.cache;
       _SnapshotKey? cacheKey;
       while (true) {
-        _checkPolicy(purpose, cover);
+        _checkPolicy(purpose, cover, icon);
         final direct = _directAllowed(config, uri);
         if (script != null) {
           final kind = payload == _Payload.image ? 'image' : 'metadata';
@@ -487,12 +502,13 @@ final class MangaRemoteHttp {
           }
         }
         _checkCooldown(uri.host);
-        final slot = _Slot(config?.instanceId ?? script!.manifest.id, uri.host, cover ? MangaPurpose.prefetch : purpose, cancel);
+        final source = icon ? 'catalog-icons' : config?.instanceId ?? script!.manifest.id;
+        final slot = _Slot(source, uri.host, cover ? MangaPurpose.prefetch : purpose, cancel);
         final MangaRemoteResponse response;
         try {
           await _acquire(slot, budget - elapsed.elapsed);
           if (_closed || slot.stop.isCompleted) throw _cancelled;
-          _checkPolicy(purpose, cover);
+          _checkPolicy(purpose, cover, icon);
           _checkCooldown(uri.host);
           final remaining = budget - elapsed.elapsed;
           if (remaining <= Duration.zero) throw TimeoutException('图源请求超时');
@@ -505,12 +521,12 @@ final class MangaRemoteHttp {
             continue;
           }
           final transport = direct ? _direct : _public;
-          if (payload == _Payload.metadata) {
+          if (payload == _Payload.metadata || icon) {
             final result = await transport.send(
               method,
               uri,
               timeout: remaining,
-              limit: metadataLimit,
+              limit: icon ? mangaPluginIconByteLimit : metadataLimit,
               headers: outgoing,
               body: body,
               followRedirects: false,

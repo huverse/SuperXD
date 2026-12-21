@@ -51,6 +51,7 @@ import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_local_source.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_offline_store.dart';
+import 'package:superxd/local/manga_plugin_icon_cache.dart';
 import 'package:superxd/local/manga_plugin_package.dart';
 import 'package:superxd/local/manga_plugin_store.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
@@ -117,12 +118,13 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
         keys.deleteAll(),
       ]);
     },
-    openRemote: (db, base, cache, covers, gate, isReading, backup, offline, autoBackup, onOfflineChanged) async {
+    openRemote: (db, base, cache, covers, icons, gate, isReading, backup, offline, autoBackup, onOfflineChanged) async {
       final gateway = _RemoteWorkspace(
         db,
         gate,
         cache,
         covers,
+        icons,
         credentials,
         offline,
         isReading,
@@ -261,6 +263,7 @@ final class _RemoteWorkspace extends _ExtensionService
     super.gate,
     this._cache,
     this._covers,
+    this._icons,
     this._vault,
     this._store,
     this._isReading,
@@ -356,6 +359,7 @@ final class _RemoteWorkspace extends _ExtensionService
 
   final Directory _cache;
   final MangaCoverCache _covers;
+  final MangaPluginIconCache _icons;
   final _loadingCovers = <String, _CoverLoad>{};
   // 从请求到缩略图写入共用槽位，避免解码排队期间积累完整响应。
   final _coverPool = Pool(3);
@@ -404,17 +408,65 @@ final class _RemoteWorkspace extends _ExtensionService
   }
 
   @override
+  void _invalidateIcons(String repoId) {
+    _iconScopes.remove(repoId);
+    for (final entry in _loadingCovers.entries) {
+      if (entry.key.startsWith('icon:$repoId:')) entry.value.cancel();
+    }
+  }
+
+  Future<({bool offline, bool incognito})> _previewPolicy() => _coverPolicy ??= _gate(() async => (
+    offline: (await _db.preferences()).downloadedOnly,
+    incognito: (await _db.readerPreferences()).incognito,
+  ));
+
+  @override
+  Future<String?> resolvePluginIcon(String repoId, MangaCatalogPlugin plugin, {Future<void>? cancel}) async {
+    final grant = _iconGrants[plugin];
+    bool authorized() => !_closed && !_background && grant != null && grant.scope == _iconScopes[repoId] &&
+        (grant.expiresAt?.isAfter(DateTime.now().toUtc()) ?? true);
+    if (!authorized()) return null;
+    return _preview('icon:$repoId:${plugin.id}', cancel, (load) async {
+      bool stopped() => load.stop.isCompleted || !authorized();
+      try {
+        final policy = await _previewPolicy();
+        if (stopped() || policy.incognito) return null;
+        return await _coverPool.withResource<String?>(() async {
+          if (stopped()) return null;
+          final path = await _icons.resolve(
+            plugin,
+            network: _http.network,
+            cancel: load.stop.future,
+            offline: policy.offline,
+            fetch: (url, stop) {
+              if (stopped()) throw _cancelled;
+              return _http.pluginIcon(url, stop);
+            },
+          );
+          return stopped() ? null : path;
+        });
+      } catch (error, stack) {
+        if (!stopped()) campusLog('[Manga] action=resolve_plugin_icon errorType=${error.runtimeType}\n$stack');
+        return null;
+      }
+    });
+  }
+
+  @override
   Future<String?> resolveRemoteCover(String instanceId, MangaRemoteCoverRef cover, {Future<void>? cancel}) async {
     if (_closed || _background || instanceId == 'local' || _revoking.contains(instanceId)) return null;
+    return _preview(cover.cacheKey(instanceId), cancel, (load) => _loadCover(instanceId, cover, load));
+  }
+
+  Future<String?> _preview(String key, Future<void>? cancel, Future<String?> Function(_CoverLoad) start) async {
     final cancelled = cancel == null ? null : Completer<void>();
     if (cancelled != null) _Binding._forward(cancel!, WeakReference(cancelled));
-    final key = cover.cacheKey(instanceId);
     final pending = _loadingCovers[key];
     if (pending != null && !pending.stop.isCompleted) return pending.read(cancelled);
     if (_loadingCovers.length >= 128) return null;
     final load = _loadingCovers[key] = _CoverLoad();
     final timer = Timer(const Duration(seconds: 45), load.cancel);
-    load.result = _loadCover(instanceId, cover, load).whenComplete(() {
+    load.result = start(load).whenComplete(() {
       timer.cancel();
       if (_loadingCovers[key] == load) _loadingCovers.remove(key);
     });
@@ -424,10 +476,7 @@ final class _RemoteWorkspace extends _ExtensionService
   Future<String?> _loadCover(String id, MangaRemoteCoverRef cover, _CoverLoad load) async {
     bool stopped() => _closed || load.stop.isCompleted || _revoking.contains(id);
     try {
-      final policy = await (_coverPolicy ??= _gate(() async => (
-        offline: (await _db.preferences()).downloadedOnly,
-        incognito: (await _db.readerPreferences()).incognito,
-      )));
+      final policy = await _previewPolicy();
       if (stopped() || policy.incognito) return null;
       final binding = await _binding(id);
       if (stopped()) return null;
