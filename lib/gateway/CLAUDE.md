@@ -6,6 +6,7 @@
 
 - manga_gateway_workspace.dart 的 openMangaGatewayWorkspace 组合本地工作区、安全存储、连接器和章节下载队列。先读本地源或已发布的离线章节，仅限已下载时禁止读页回落远端，仅手动重试的阅读请求可跳过单页缓存。清除数据同时清理凭据和工作区文件。MangaExternalStoragePort 由组合根注入，下载队列与本地源共用工作区的目录及物化缓存。
 - resolveRemoteCover 合并相同请求，最后一个订阅者离开时取消。仅本机和仅限已下载只读缓存，隐身不取封面。单书同步可填补书库空封面，失败保留书目。缓存见 local 的 MangaCoverCache。
+- resolvePluginIcon 复用封面调度与取消，仅接受已绑定仓库的有效签名条目，刷新或移除时撤销。manga_remote_http.dart 的 pluginIcon 同时检查 mangaAuto 和 mangaExtensions，无凭据、无重定向。安装和缓存测试见 manga_plugin_icon_test.dart。
 - manga_tracker_service.dart 处理六家直连追踪。验证账号后才保存令牌，授权挑战限时单用，仅接受本应用回调。MangaBaka 的个人令牌与 OAuth 使用不同请求头。自动追踪先回读，禁止创建收藏或回退进度，结果未知留待核对。见 manga_tracker_service_test.dart。
 - manga_enhanced_tracker.dart 复用自托管实例绑定与凭据回写章节进度，见 manga_m6_trackers_test.dart。
 - manga_webdav_sync.dart 经 CampusHttp 访问同源 HTTPS 目录，只保留一份 SXDW1 加密快照与公开计数清单。限制见 _snapshotLimit，优先强 ETag 和条件写入。显式兼容模式预检密文，条件头被拒后仅允许手动再次比对再降级，写后逐字节回读。见 manga_webdav_sync_test.dart。

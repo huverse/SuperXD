@@ -78,6 +78,7 @@ class MangaSettingRow extends StatelessWidget {
   const MangaSettingRow({
     super.key,
     required this.icon,
+    this.leading,
     required this.label,
     this.summary,
     this.wrapSummary = false,
@@ -89,6 +90,7 @@ class MangaSettingRow extends StatelessWidget {
   });
 
   final IconData icon;
+  final Widget? leading;
   final String label;
   final String? summary;
   final bool wrapSummary;
@@ -145,7 +147,7 @@ class MangaSettingRow extends StatelessWidget {
               return Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  CampusIcon(icon, color: palette.primary),
+                  leading ?? CampusIcon(icon, color: palette.primary),
                   const SizedBox(width: CampusGap.medium),
                   Expanded(
                     child: stacked

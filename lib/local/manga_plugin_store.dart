@@ -1,9 +1,14 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:synchronized/synchronized.dart';
 
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/local/manga_local_files.dart';
+import 'package:superxd/local/manga_plugin_icon_cache.dart';
 import 'package:superxd/local/manga_plugin_package.dart';
 
 const mangaPluginInstallLimit = 20;
@@ -11,13 +16,15 @@ const mangaRepositoryLimit = 20;
 const _catalogLimit = 2 << 20;
 const _slots = {'current', 'previous', 'pending'};
 final _validId = RegExp(r'^[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,159}$');
+final _iconName = RegExp(r'^(.+)\.(current|previous|pending)\.[a-f0-9]{64}\.icon\.(png|webp)$');
 
-/// 文件只存包和已验签的目录副本。有效槽位由数据库中的摘要决定，写入中断时未登记的包不得运行。
+/// 有效槽位由数据库中的摘要决定，写入中断时未登记的包不得运行。
 final class MangaPluginStore {
   MangaPluginStore(Directory base) : _directory = Directory(p.join(base.path, 'plugins'));
 
   final Directory _directory;
   final _lock = Lock();
+  final _verified = Expando<bool>();
 
   File _file(String id, String slot) {
     if (!_validId.hasMatch(id) || !_slots.contains(slot) && slot != 'catalog') {
@@ -63,7 +70,55 @@ final class MangaPluginStore {
     return file.readAsBytes();
   });
 
-  Future<void> write(String id, Uint8List bytes, {String slot = 'current'}) => _lock.synchronized(() async {
+  // 在替换任何槽位前预检，避免新图标无效时覆盖仍可回退的上版。
+  Future<void> validateIcon(MangaPluginPackage package) async {
+    final bytes = package.iconBytes;
+    if (bytes == null || _verified[package] == true) return;
+    if (await verifyMangaPluginIcon(bytes) != package.iconExtension) {
+      throw const FormatException('漫画扩展图标格式不符');
+    }
+    _verified[package] = true;
+  }
+
+  // 路径随图标内容变化，防止升级或回退后仍命中旧的 FileImage。
+  File _icon(File file, Digest digest, String? extension) {
+    if (extension != 'png' && extension != 'webp') throw const FormatException('漫画扩展图标格式无效');
+    return File('${file.path}.$digest.icon.$extension');
+  }
+
+  Future<String?> iconPath(MangaPluginPackage package, {String slot = 'current'}) => _lock.synchronized(() async {
+    final bytes = package.iconBytes;
+    if (bytes == null) return null;
+    final digest = sha256.convert(bytes);
+    final icon = _icon(_file(package.manifest.id, slot), digest, package.iconExtension);
+    try {
+      await _prepare();
+      if (await FileSystemEntity.type(icon.path, followLinks: false) != FileSystemEntityType.file ||
+          await icon.length() != bytes.length ||
+          sha256.convert(await readLocalFile(icon, mangaPluginIconByteLimit)) != digest) {
+        return null;
+      }
+      return icon.path;
+    } on Exception catch (error, stack) {
+      campusLog('[Manga] action=read_plugin_icon errorType=${error.runtimeType}\n$stack');
+      return null;
+    }
+  });
+
+  Future<void> writePackage(MangaPluginPackage package, {String slot = 'current'}) async {
+    if (!_slots.contains(slot)) throw const FormatException('漫画扩展槽位无效');
+    await validateIcon(package);
+    await _write(package.manifest.id, package.bytes, slot, package);
+  }
+
+  Future<void> write(String id, Uint8List bytes, {String slot = 'current'}) => _write(id, bytes, slot, null);
+
+  Future<void> _write(
+    String id,
+    Uint8List bytes,
+    String slot,
+    MangaPluginPackage? package,
+  ) => _lock.synchronized(() async {
     final file = _file(id, slot);
     final catalog = slot == 'catalog';
     if (bytes.isEmpty || bytes.length > (catalog ? _catalogLimit : mangaPluginByteLimit)) {
@@ -74,24 +129,51 @@ final class MangaPluginStore {
     if (!ids.contains(id) && ids.length >= (catalog ? mangaRepositoryLimit : mangaPluginInstallLimit)) {
       throw StateError('漫画扩展存储已满');
     }
-    // 工作区独占，单个临时文件可回收上次写入被中断时的副本。
+    // 两份先写临时文件。图标按内容寻址，新包改名前旧包仍能命中原图。
     final temp = File(p.join(_directory.path, '.writing'));
+    final tempIcon = File(p.join(_directory.path, '.writing-icon'));
+    File? icon;
+    File? created;
+    try {
+      await _stage(temp, bytes);
+      if (package case MangaPluginPackage(iconBytes: final data?, :final iconExtension)) {
+        icon = _icon(file, sha256.convert(data), iconExtension);
+        await _stage(tempIcon, data);
+        if (await localType(icon.path) == FileSystemEntityType.notFound) created = icon;
+        await tempIcon.rename(icon.path);
+      }
+      await temp.rename(file.path);
+      created = null;
+    } finally {
+      if (created != null && await created.exists()) await created.delete();
+      if (await temp.exists()) await temp.delete();
+      if (await tempIcon.exists()) await tempIcon.delete();
+    }
+    if (!catalog) await _removeIcons(id, {slot}, keep: icon?.path);
+  });
+
+  Future<void> _stage(File temp, Uint8List bytes) async {
     if (await FileSystemEntity.isFile(temp.path)) await temp.delete();
     await temp.create(exclusive: true);
-    try {
-      await temp.writeAsBytes(bytes, flush: true);
-      await temp.rename(file.path);
-    } finally {
-      if (await temp.exists()) await temp.delete();
+    await temp.writeAsBytes(bytes, flush: true);
+  }
+
+  Future<void> _removeIcons(String id, Set<String> slots, {String? keep}) async {
+    await for (final item in _directory.list(followLinks: false)) {
+      if (item is Directory || item.path == keep) continue;
+      final match = _iconName.firstMatch(p.basename(item.path));
+      if (match != null && match[1] == id && slots.contains(match[2])) await item.delete();
     }
-  });
+  }
 
   Future<void> remove(String id, {String? slot}) => _lock.synchronized(() async {
     await _prepare();
-    for (final key in slot == null ? _slots : {slot}) {
+    final slots = slot == null ? _slots : {slot};
+    for (final key in slots) {
       final file = _file(id, key);
       if (await file.exists()) await file.delete();
     }
+    if (slot != 'catalog') await _removeIcons(id, slots);
   });
 
   Future<Uint8List?> readCatalog(String repoId) => read(repoId, slot: 'catalog');

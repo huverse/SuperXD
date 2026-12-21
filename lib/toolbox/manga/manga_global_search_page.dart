@@ -12,6 +12,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
+import 'package:superxd/toolbox/manga/manga_plugin_icon.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 class MangaGlobalSearchPage extends MangaCatalogView {
@@ -155,7 +156,7 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
           for (final source in sources)
             CampusGlassChip(
               label: source.name,
-              leading: CampusIcon(source.kind == MangaRuntimeKind.local ? CampusIcons.manga : CampusIcons.web, size: 16),
+              leading: mangaSourceIcon(source, size: 18),
               selected: _selected.contains(source.instanceId),
               onSelected: syncing
                   ? null
@@ -190,7 +191,13 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(source.name, style: Theme.of(context).textTheme.titleMedium),
+        Row(
+          spacing: CampusGap.small,
+          children: [
+            mangaSourceIcon(source),
+            Expanded(child: Text(source.name, style: Theme.of(context).textTheme.titleMedium)),
+          ],
+        ),
         if (hit == null && _request != null)
           const CampusLoading(label: '正在搜索', inline: true, network: true, remote: '图源')
         else if (hit == null || hit.error != null)

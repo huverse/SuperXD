@@ -275,6 +275,26 @@ void _sampleTests() {
     await expectLater(packMangaPlugin(dir, second), throwsFormatException);
   });
 
+  test('打包拒绝多张图标、错格式、超限和符号链接，保留已有包', () async {
+    final root = await Directory.systemTemp.createTemp('manga-pack-icon-');
+    addTearDown(() => root.delete(recursive: true));
+    final source = await _sample(root);
+    final target = File('${root.path}/demo.sxdmanga');
+    final png = await File('test/fixtures/manga_native/page.png').copy('${source.path}/icon.png');
+    final packed = await packMangaPlugin(source, target);
+    final webp = await File('test/fixtures/manga_native/page.webp').copy('${source.path}/icon.webp');
+    await expectLater(packMangaPlugin(source, target), throwsFormatException);
+    await webp.delete();
+    await png.writeAsBytes([1, 2, 3]);
+    await expectLater(packMangaPlugin(source, target), throwsFormatException);
+    await png.writeAsBytes(Uint8List(mangaPluginIconByteLimit + 1));
+    await expectLater(packMangaPlugin(source, target), throwsFormatException);
+    await png.delete();
+    await Link(png.path).create(File('test/fixtures/manga_native/page.png').absolute.path);
+    await expectLater(packMangaPlugin(source, target), throwsFormatException);
+    expect(await target.readAsBytes(), packed.bytes);
+  });
+
   test('打包拒绝覆盖源码或跟随输出链接，替换已有包后只保留完整文件', () async {
     final root = await Directory.systemTemp.createTemp('manga-pack-');
     addTearDown(() => root.delete(recursive: true));
@@ -592,6 +612,55 @@ void _thirdPartyTests() {
     await open();
     addTearDown(() => workspace.close());
   }
+
+  test('图标按固定顺序打包，签名目录与发布文件沿用原始 PNG 或 WebP', () async {
+    final key = await generate();
+    final target = File('${packages.path}/example.sxdmanga');
+    final original = plugin.sha256;
+    for (final ext in ['png', 'webp']) {
+      final source = await _sample(root);
+      final bytes = await File('test/fixtures/manga_native/page.$ext').readAsBytes();
+      final digest = sha256.convert(bytes).toString();
+      await File('${source.path}/icon.$ext').writeAsBytes(bytes);
+      final packed = await packMangaPlugin(source, target);
+      expect(packed.sha256, isNot(original));
+      expect((await packMangaPlugin(source, target)).bytes, packed.bytes);
+      final verified = await inspectMangaCatalog(await publish(key, 1));
+      final item = verified.catalog.plugins.single;
+      expect(item.iconUrl, Uri.parse('$base/icons/$digest.$ext'));
+      expect(item.iconSha256, digest);
+      expect(await File('${output.path}/icons/$digest.$ext').readAsBytes(), bytes);
+      final copy = await File('${output.path}/plugins/${item.sha256}.sxdmanga').readAsBytes();
+      expect(parseMangaPluginPackage(copy).iconBytes, bytes);
+      final sidecar = await File('${packages.path}/example.icon.$ext').writeAsBytes(bytes);
+      await expectLater(publish(key, 2), throwsFormatException);
+      await sidecar.delete();
+    }
+  });
+
+  test('旧包可带独立目录图标，续签不改原包，拒绝双图标、错格式、超限和链接', () async {
+    final key = await generate();
+    final previous = await publish(key, 1);
+    final image = await File('test/fixtures/manga_native/page.png').readAsBytes();
+    final sidecar = await File('${packages.path}/example.icon.png').writeAsBytes(image);
+    final verified = await inspectMangaCatalog(await publish(key, 2, previous: previous));
+    final item = verified.catalog.plugins.single;
+    expect(item.sha256, plugin.sha256);
+    expect(item.iconSha256, sha256.convert(image).toString());
+    expect(await File('${output.path}/plugins/${item.sha256}.sxdmanga').readAsBytes(), plugin.bytes);
+    final extra = await File('${packages.path}/example.icon.webp').writeAsBytes(
+      await File('test/fixtures/manga_native/page.webp').readAsBytes(),
+    );
+    await expectLater(publish(key, 3), throwsFormatException);
+    await extra.delete();
+    await sidecar.writeAsBytes([1, 2, 3]);
+    await expectLater(publish(key, 3), throwsFormatException);
+    await sidecar.writeAsBytes(Uint8List(mangaPluginIconByteLimit + 1));
+    await expectLater(publish(key, 3), throwsFormatException);
+    await sidecar.delete();
+    await Link(sidecar.path).create(File('test/fixtures/manga_native/page.png').absolute.path);
+    await expectLater(publish(key, 3), throwsFormatException);
+  });
 
   test('目录说明按字段合并并受签名保护，空值不改变原载荷，下架保留原说明', () async {
     signer = await generate();

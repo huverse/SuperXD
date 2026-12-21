@@ -18,6 +18,7 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/manga/manga_brand_icons.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
@@ -241,33 +242,43 @@ class _TrackersState extends State<MangaTrackersPage> {
       padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
       child: Row(
         children: [
+          MangaTrackerBrandIcon(provider),
+          const SizedBox(width: CampusGap.medium),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: CampusGap.small,
+              runSpacing: CampusGap.tight,
               children: [
-                Text(provider.displayName, style: Theme.of(context).textTheme.titleMedium),
-                if (description.isNotEmpty) Text(description, style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant)),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(provider.displayName, style: Theme.of(context).textTheme.titleMedium),
+                    if (description.isNotEmpty) Text(description, style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant)),
+                  ],
+                ),
+                if (_busy == provider)
+                  Semantics(label: '处理中', liveRegion: true, child: const CampusLoader(size: 24))
+                else ...[
+                  if (provider.supportsAuth && account?.needsReauth != false)
+                    OutlinedButton.icon(
+                      onPressed: _busy == null ? () => _run(provider, () => _authorize(provider)) : null,
+                      icon: const CampusIcon(CampusIcons.login),
+                      label: Text(account == null ? '连接账号' : '重新授权'),
+                    ),
+                  if (account != null)
+                    Builder(
+                      builder: (anchor) => IconButton(
+                        tooltip: '账号操作',
+                        onPressed: _busy == null ? () => _remove(anchor, provider) : null,
+                        icon: const CampusIcon(CampusIcons.manage),
+                      ),
+                    ),
+                ],
               ],
             ),
           ),
-          if (_busy == provider)
-            Semantics(label: '处理中', liveRegion: true, child: const CampusLoader(size: 24))
-          else ...[
-            if (provider.supportsAuth && account?.needsReauth != false)
-              OutlinedButton.icon(
-                onPressed: _busy == null ? () => _run(provider, () => _authorize(provider)) : null,
-                icon: const CampusIcon(CampusIcons.login),
-                label: Text(account == null ? '连接账号' : '重新授权'),
-              ),
-            if (account != null)
-              Builder(
-                builder: (anchor) => IconButton(
-                  tooltip: '账号操作',
-                  onPressed: _busy == null ? () => _remove(anchor, provider) : null,
-                  icon: const CampusIcon(CampusIcons.manage),
-                ),
-              ),
-          ],
         ],
       ),
     );
@@ -290,6 +301,8 @@ class _TrackersState extends State<MangaTrackersPage> {
         children: [
           Row(
             children: [
+              MangaTrackerBrandIcon(provider),
+              const SizedBox(width: CampusGap.medium),
               Expanded(child: Text(provider.displayName, style: Theme.of(context).textTheme.titleMedium)),
               if (_busy == provider)
                 const Text('处理中')
@@ -631,6 +644,7 @@ class _SearchState extends State<_Search> {
   @override
   Widget build(BuildContext context) => MangaSheet(
     title: '搜索 ${widget.provider.displayName}',
+    leading: MangaTrackerBrandIcon(widget.provider),
     child: ListView(
       shrinkWrap: true,
       padding: const EdgeInsets.all(CampusGap.large),
@@ -739,6 +753,7 @@ class _EditState extends State<_Edit> {
   @override
   Widget build(BuildContext context) => MangaSheet(
     title: '编辑追踪进度',
+    leading: MangaTrackerBrandIcon(_provider),
     child: SingleChildScrollView(
       padding: const EdgeInsets.all(CampusGap.large),
       child: Column(

@@ -14,6 +14,7 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/manga/manga_brand_icons.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
@@ -206,12 +207,7 @@ class _EditorState extends State<MangaServerEditor> {
           }),
           child: Row(
             children: [
-              CampusIcon(switch (kind) {
-                MangaRemoteKind.suwayomi => CampusIcons.boxes,
-                MangaRemoteKind.komga => CampusIcons.library,
-                MangaRemoteKind.kavita => CampusIcons.course,
-                MangaRemoteKind.opds => CampusIcons.web,
-              }),
+              MangaServerBrandIcon(kind),
               const SizedBox(width: CampusGap.medium),
               Expanded(child: Text(kind.label, style: Theme.of(context).textTheme.titleMedium)),
               const CampusIcon(CampusIcons.next),

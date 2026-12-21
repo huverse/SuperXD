@@ -99,21 +99,30 @@ Future<MangaPluginPackage> packMangaPlugin(Directory dir, File output) async {
 Future<MangaPluginPackage> loadMangaPlugin(Directory dir) async {
   const names = ['manifest.json', 'index.js', 'LICENSE'];
   final files = <String, File>{};
+  String? iconName;
   await for (final entity in dir.list(followLinks: false)) {
     final name = p.basename(entity.path);
     if (entity is Directory && name == 'samples') continue;
     if (entity is File && name == 'changelog.md') continue;
-    if (entity is! File || !names.contains(name)) {
+    final isIcon = mangaPluginIconEntries.containsKey(name);
+    if (entity is! File || !isIcon && !names.contains(name)) {
       throw const FormatException('插件目录含多余文件或符号链接');
+    }
+    if (isIcon) {
+      if (iconName != null) throw const FormatException('插件目录只能有一个图标');
+      iconName = name;
     }
     files[name] = entity;
   }
   final archive = Archive();
   var remaining = mangaPluginByteLimit;
-  for (final name in names) {
+  for (final name in [...names, ?iconName]) {
     final file = files[name];
     if (file == null) throw FormatException('插件目录缺少 $name');
     final stat = await file.stat();
+    if (name == iconName && stat.size > mangaPluginIconByteLimit) {
+      throw const FormatException('扩展图标不能超过 128 KiB');
+    }
     if (stat.type != FileSystemEntityType.file || stat.size <= 0 || stat.size > remaining) {
       throw FormatException('$name 必须是大小符合限制的非空文件');
     }

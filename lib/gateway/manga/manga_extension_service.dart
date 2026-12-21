@@ -46,6 +46,11 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
   final _stop = Completer<void>();
   bool _closed = false;
 
+  // 只给已验签目录交出的不可变条目授权，避免每行重复读盘验签或接收界面拼装的地址。
+  final _iconScopes = <String, Object>{};
+  final _iconGrants = Expando<({Object scope, DateTime? expiresAt})>();
+  void _invalidateIcons(String repoId);
+
   MangaDownloadQueue get _queue;
   Future<_Binding> _binding(String instanceId);
 
@@ -146,12 +151,16 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
   }
 
   @override
-  Future<List<MangaExtensionRepoSummary>> extensionRepos() async {
+  Future<List<MangaExtensionRepoSummary>> extensionRepos() => _changeExtension(() async {
     final repos = <MangaExtensionRepoSummary>[];
     for (final repo in await _gate(_db.pluginRepos)) {
       try {
         MangaRepoSigningKey? signer;
+        final scope = _iconScopes.putIfAbsent(repo.id, Object.new);
         final catalog = await _catalog(repo, onVerified: (key) => signer = key);
+        for (final item in catalog.current.values) {
+          if (item.iconUrl != null) _iconGrants[item] = (scope: scope, expiresAt: catalog.expiresAt);
+        }
         repos.add(
           MangaExtensionRepoSummary(
             id: repo.id,
@@ -166,12 +175,13 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
         );
       } catch (error, stack) {
         // 失效的缓存只保留手动刷新入口。
+        _invalidateIcons(repo.id);
         campusLog('[Manga] action=cached_catalog errorType=${error.runtimeType}\n$stack');
         repos.add(repo);
       }
     }
     return repos;
-  }
+  });
 
   @override
   Future<MangaExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint}) async {
@@ -226,6 +236,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
   @override
   Future<void> removeExtensionRepo(String repoId) => _changeExtension(() async {
     final repo = await _repo(repoId);
+    _invalidateIcons(repo.id);
     await _packages.removeCatalog(repo.id);
     await _gate(() => _db.removePluginRepo(repo.id), write: true);
   });
@@ -260,6 +271,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
         ));
       }
     }
+    _invalidateIcons(repo.id);
     await _packages.writeCatalog(repo.id, bytes);
     await _gate(
       () => _db.savePluginRepo(
@@ -355,6 +367,9 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
       result.add(
         MangaInstalledPluginSummary(
           manifest: current,
+          iconPath: await _packages.iconPath(state.current) ??
+              await _packages.iconPath(state.current, slot: 'previous'),
+          pendingIconPath: pending == null ? null : await _packages.iconPath(state.pending!, slot: 'pending'),
           repoId: id == _builtinId ? null : state.repoId,
           enabled: state.enabled,
           bundled: id == _builtinId,
@@ -385,6 +400,9 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
     final manifest = next.current.manifest;
     final id = manifest.id;
     final replaced = next.current.sha256 != old?.current.sha256;
+    final staging = next.pending != null && next.pending?.sha256 != old?.pending?.sha256;
+    if (replaced) await _packages.validateIcon(next.current);
+    if (staging) await _packages.validateIcon(next.pending!);
     final invalidate = replaced || old?.enabled != next.enabled || old?.revoked != next.revoked;
     await _invalidate(
       {
@@ -396,12 +414,10 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
       () async {
         if (id != _builtinId) {
           if (next.previous != null && next.previous?.sha256 != old?.previous?.sha256) {
-            await _packages.write(id, next.previous!.bytes, slot: 'previous');
+            await _packages.writePackage(next.previous!, slot: 'previous');
           }
-          if (next.pending != null && next.pending?.sha256 != old?.pending?.sha256) {
-            await _packages.write(id, next.pending!.bytes, slot: 'pending');
-          }
-          if (replaced) await _packages.write(id, next.current.bytes);
+          if (staging) await _packages.writePackage(next.pending!, slot: 'pending');
+          if (replaced) await _packages.writePackage(next.current);
         }
         if (replaced && old != null) {
           for (final source in old.current.manifest.sources) {
@@ -466,6 +482,10 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
         if (bytes.length != offered.size || sha256.convert(bytes).toString() != offered.sha256) throw _invalid;
         final next = _checked(bytes, pluginId);
         if (next.manifest.version != offered.version) throw _invalid;
+        if (next.iconBytes != null && offered.iconSha256 != null &&
+            sha256.convert(next.iconBytes!).toString() != offered.iconSha256) {
+          throw _invalid;
+        }
         _checkExpiry(catalog);
         if (old != null && next.manifest.scope.difference(old.current.manifest.scope).isNotEmpty) {
           await _persist(old, (

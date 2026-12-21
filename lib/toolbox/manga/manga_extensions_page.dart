@@ -18,6 +18,7 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
+import 'package:superxd/toolbox/manga/manga_plugin_icon.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
@@ -52,6 +53,18 @@ class MangaExtensionsPage extends StatefulWidget {
 }
 
 typedef _Offer = ({String repoId, MangaCatalogPlugin plugin});
+
+Widget _installedIcon(MangaInstalledPluginSummary plugin) => plugin.corrupted
+    ? const SizedBox.square(dimension: 40, child: Center(child: CampusIcon(CampusIcons.warning)))
+    : MangaPluginIcon(iconPath: plugin.pendingIconPath ?? plugin.iconPath);
+
+Widget _availableIcon(MangaService service, _Offer offer, {bool active = true}) => MangaPluginIcon.catalog(
+  workspace: service.workspace,
+  repoId: offer.repoId,
+  plugin: offer.plugin,
+  active: active,
+);
+
 typedef _Entry<T> = ({T item, String search, Set<String> languages});
 typedef _Catalog = ({
   List<_Entry<MangaInstalledPluginSummary>> installed,
@@ -267,11 +280,13 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
       plugin.corrupted ? '' : '${plugin.bundled ? "内置 " : ""}${pending?.version ?? plugin.manifest.version}',
       state,
       () => _details(installed: plugin, offer: offer),
+      icon: _installedIcon(plugin),
       attention: pending != null || plugin.revoked || verification,
     );
   }
 
   Widget _row(String title, String version, String state, VoidCallback action, {
+    required Widget icon,
     bool attention = false,
     String summary = '',
   }) {
@@ -283,22 +298,26 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
         padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.medium),
         child: Row(
           children: [
+            icon,
+            const SizedBox(width: CampusGap.medium),
             Expanded(
               child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Text(title, style: Theme.of(context).textTheme.titleMedium, maxLines: 2, overflow: TextOverflow.ellipsis),
                   if (summary.isNotEmpty)
                     Text(summary, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(color: palette.onSurfaceVariant)),
-                  if (version.isNotEmpty)
-                    Text(version, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: palette.onSurfaceVariant)),
+                  Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    spacing: CampusGap.small,
+                    runSpacing: CampusGap.tight,
+                    children: [
+                      if (version.isNotEmpty) Text(version, style: TextStyle(color: palette.onSurfaceVariant)),
+                      BalancedText(state, style: TextStyle(color: attention ? palette.attentionText : palette.onSurfaceVariant)),
+                    ],
+                  ),
                 ],
               ),
-            ),
-            const SizedBox(width: CampusGap.small),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 132),
-              child: BalancedText(state, style: TextStyle(color: attention ? palette.attentionText : palette.onSurfaceVariant)),
             ),
             const SizedBox(width: CampusGap.tight),
             CampusIcon(CampusIcons.next, size: 20, color: palette.onSurfaceVariant),
@@ -387,17 +406,16 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
               key: ValueKey(title),
               title: title,
               items: plugins,
-              indent: CampusGap.large,
               keyOf: (plugin) => ValueKey(plugin.id),
               row: (plugin) => _plugin(plugin, data.upgrades[plugin.id]),
             ),
           MangaBrowseSection<_Offer>(
             title: '可安装',
             items: available,
-            indent: CampusGap.large,
             keyOf: (offer) => ValueKey((offer.repoId, offer.plugin.id)),
             row: (offer) => _row(
               offer.plugin.name, offer.plugin.version.toString(), '可安装', () => _details(offer: offer),
+              icon: _availableIcon(widget.service, offer, active: widget.active),
               summary: offer.plugin.summary,
             ),
           ),
@@ -988,6 +1006,7 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
       canPop: _ready,
       child: MangaSheet(
         title: title,
+        leading: plugin != null ? _installedIcon(plugin) : offer != null ? _availableIcon(widget.service, offer) : null,
         child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
           child: IgnorePointer(

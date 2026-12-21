@@ -17,12 +17,14 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/manga/manga_brand_icons.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_view.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
+import 'package:superxd/toolbox/manga/manga_plugin_icon.dart';
 import 'package:superxd/toolbox/manga/manga_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_server_editor.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -61,7 +63,6 @@ class _Source {
   String get id => source?.instanceId ?? server?.instanceId ?? 'local';
   String get name => source?.name ?? server?.displayName ?? '本地图源';
   bool get enabled => plugin?.enabled ?? true;
-  IconData get icon => source != null ? CampusIcons.puzzle : server != null ? CampusIcons.web : CampusIcons.folder;
   String get subtitle {
     if (source case final extension?) {
       return enabled ? '扩展 · ${mangaLanguageLabel(extension.language)}' : '扩展已停用';
@@ -469,6 +470,8 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
   }
 
   Widget _glyph(_Source item, {double size = 40}) {
+    if (item.plugin case final plugin?) return MangaPluginIcon(iconPath: plugin.iconPath, size: size);
+    if (item.server case final server?) return MangaServerBrandIcon(server.kind, size: size);
     final palette = CampusPalette.of(context);
     return Container(
       width: size,
@@ -477,7 +480,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
         color: palette.surfaceSelected,
         borderRadius: BorderRadius.circular(CampusGap.medium),
       ),
-      child: CampusIcon(item.icon, color: palette.primary),
+      child: CampusIcon(CampusIcons.folder, color: palette.primary),
     );
   }
 

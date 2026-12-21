@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -13,11 +16,16 @@ import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
+import 'package:superxd/toolbox/manga/manga_plugin_icon.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
-typedef _Groups = ({List<MangaSourceGroup> sources, List<MangaMigrationRecord> history});
+typedef _Groups = ({
+  List<MangaSourceGroup> sources,
+  Map<MihonSourceId, MangaSourceDescriptor?> descriptors,
+  List<MangaMigrationRecord> history,
+});
 
 class MangaMigrationView extends StatefulWidget {
   const MangaMigrationView({
@@ -74,7 +82,21 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
 
   Future<_Groups> _load() => readMangaData(() async {
     final workspace = widget.service.workspace;
-    return (sources: await workspace.librarySources(), history: await workspace.migrationHistory());
+    final sources = await workspace.librarySources();
+    final descriptors = <MihonSourceId, MangaSourceDescriptor?>{};
+    if (sources.any((s) => !s.sourceId.isLocal)) {
+      try {
+        // 旧备份只有来源编号。缺源或编号不唯一时保留通用图标。
+        for (final source in await workspace.allSources()) {
+          if (!source.sourceId.isLocal) {
+            descriptors[source.sourceId] = descriptors.containsKey(source.sourceId) ? null : source;
+          }
+        }
+      } catch (error, stack) {
+        campusLog('[Manga] action=migrationIcons errorType=${error.runtimeType}\n$stack');
+      }
+    }
+    return (sources: sources, descriptors: descriptors, history: await workspace.migrationHistory());
   });
 
   void _reload() {
@@ -233,6 +255,10 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
               keyOf: (source) => ValueKey(source.sourceId),
               row: (source) => MangaSettingRow(
                 icon: source.sourceId.isLocal ? CampusIcons.folder : CampusIcons.web,
+                leading: switch (data.descriptors[source.sourceId]) {
+                  final descriptor? => mangaSourceIcon(descriptor, size: 24),
+                  null => null,
+                },
                 label: source.name,
                 summary: '${source.count} 本',
                 onTap: _busy ? null : () => _select(source),

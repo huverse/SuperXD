@@ -37,6 +37,7 @@ import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_local_source.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_offline_store.dart';
+import 'package:superxd/local/manga_plugin_icon_cache.dart';
 import 'package:superxd/local/manga_reader_codec.dart';
 import 'package:superxd/local/manga_rows.dart';
 import 'package:superxd/local/manga_sidecar_codec.dart';
@@ -70,6 +71,7 @@ Future<MangaWorkspacePort> openLocalMangaWorkspace(
     Directory base,
     Directory cache,
     MangaCoverCache covers,
+    MangaPluginIconCache icons,
     MangaStorageGate gate,
     bool Function(int) isReading,
     MangaBackupService backup,
@@ -150,7 +152,7 @@ Future<MangaWorkspacePort> openLocalMangaWorkspace(
     if (openRemote != null && workspace._corruption == null) {
       try {
         workspace._remote = await openRemote(
-          db, base, cache, workspace._covers, workspace._gate, workspace._isReading, backup,
+          db, base, cache, workspace._covers, workspace._icons, workspace._gate, workspace._isReading, backup,
           workspace._offline, workspace._autoBackup,
           onWidgetChanged == null ? null : workspace._offlineChanged,
         );
@@ -575,6 +577,12 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   }) => _gateway.aggregateSearch(query, instanceIds: instanceIds, cancel: cancel, onResult: onResult);
 
   @override
+  Future<String?> resolvePluginIcon(String repoId, MangaCatalogPlugin plugin, {Future<void>? cancel}) =>
+      _closing == null && _remote != null
+          ? _gateway.resolvePluginIcon(repoId, plugin, cancel: cancel)
+          : Future.value();
+
+  @override
   Future<String?> resolveRemoteCover(String instanceId, MangaRemoteCoverRef cover, {Future<void>? cancel}) =>
       _closing == null && _remote != null
           ? _gateway.resolveRemoteCover(instanceId, cover, cancel: cancel)
@@ -717,6 +725,7 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   final MangaLocalSource _source;
   late final _codec = MangaReaderCodec(_cache);
   late final _covers = MangaCoverCache(Directory(p.join(_base.path, 'cache')));
+  late final _icons = MangaPluginIconCache(Directory(p.join(_base.path, 'cache')));
   // 物理页清单仅附着于本次会话，工作区不延长其寿命。重开章节时重新核对本机清单。
   final _pages = Expando<List<MangaLocalPage>>();
   final _sessions = <int, WeakReference<MangaReaderChapterSession>>{};
@@ -852,16 +861,22 @@ final class _LocalWorkspace implements MangaWorkspacePort {
 
   @override
   Future<MangaStorageBreakdown> storageBreakdown() => _measure((storage) async {
-    final (local, offline, staging, covers, pages, previews, backups, database, bridge) = await (
-      _combinedUsage('local', storage), _combinedUsage('offline', storage), _usage('staging'), _usage('covers'),
-      _usage('cache', 'pages'), _usage('cache', 'manga_cover_cache'), _combinedUsage('autobackup', storage),
+    final [local, offline, staging, covers, pages, previews, icons, backups, database, bridge] = await Future.wait([
+      _combinedUsage('local', storage),
+      _combinedUsage('offline', storage),
+      _usage('staging'),
+      _usage('covers'),
+      _usage('cache', 'pages'),
+      _usage('cache', 'manga_cover_cache'),
+      _usage('cache', MangaPluginIconCache.folder),
+      _combinedUsage('autobackup', storage),
       _db.databaseBytes(),
       _bridge?.measureBytes() ?? _usage('cache', 'ext_bridge'),
-    ).wait;
+    ]);
     return MangaStorageBreakdown(
       localBytes: local,
       offlineBytes: offline + staging,
-      coverCacheBytes: covers + previews,
+      coverCacheBytes: covers + previews + icons,
       pageCacheBytes: pages + bridge,
       backupBytes: backups,
       databaseBytes: database,
@@ -871,7 +886,7 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   Future<int> _clearPreviews() async {
     _remote?.cancelCovers();
     if (await localType(p.join(_base.path, 'cache')) != FileSystemEntityType.directory) return 0;
-    return _covers.clear();
+    return await _covers.clear() + await _icons.clear();
   }
 
   @override

@@ -61,6 +61,8 @@ abstract interface class MangaRemoteWorkspacePort {
 abstract interface class MangaExtensionWorkspacePort {
   Future<List<MangaInstalledPluginSummary>> installedPlugins();
   Future<List<MangaExtensionRepoSummary>> extensionRepos();
+  /// 只解析已确认仓库当前签名目录的图标。仅本机时限已有缓存。
+  Future<String?> resolvePluginIcon(String repoId, MangaCatalogPlugin plugin, {Future<void>? cancel});
   Future<MangaExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint});
   Future<void> addExtensionRepo(Uri url, {required bool consent, MangaRepoSigningKey? pinnedKey});
   Future<void> removeExtensionRepo(String repoId);
