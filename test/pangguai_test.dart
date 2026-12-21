@@ -1263,12 +1263,14 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    test('生活登记了胖乖生活：开关 toolbox.life.pangguai 关着不显示、路由回到生活；开着才显示', () {
+    test('生活登记了胖乖生活：默认开启，开关 toolbox.life.pangguai 远程关闭时不显示、路由回到生活', () {
       final closed = ToolboxRuntime.testing(catalog: toolboxCatalog, store: fixture.store, downloads: fixture.manager, features: _Gate({}));
       final life = closed.modules.singleWhere((module) => module.id == 'life');
       final pangguai = life.children.singleWhere((child) => child.id == PangguaiService.serviceId);
-      expect((pangguai.flag?.id, pangguai.flag?.fallback, pangguai.clearedData.isNotEmpty), ('toolbox.life.pangguai', false, true));
+      expect((pangguai.flag?.id, pangguai.flag?.fallback, pangguai.clearedData.isNotEmpty), ('toolbox.life.pangguai', true, true));
       expect(featureFlags, contains(pangguaiFlag));
+      expect(toolboxVisible(pangguai), isTrue);
+      expect(toolboxRedirect([life], '/toolbox/life/pangguai'), isNull);
       expect(toolboxVisible(pangguai, features: closed.features), isFalse);
       expect(toolboxRedirect([life], '/toolbox/life/pangguai', features: closed.features), '/toolbox/life');
       final open = _Gate({'toolbox.life.pangguai'});

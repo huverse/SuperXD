@@ -1,6 +1,6 @@
 # lab/panache 手写文档
 
-定位：百宝箱「实验室」的第一个测试性子模块（`id: lab.panache`，路由 `/toolbox/lab/panache`，灰度开关 `toolbox.lab.panache`，默认关，人工决策见 `domain/feature_flags.dart` 与 `panache_service.dart`）。以 SuperXD 原生界面对接开发者自建（或用户自填的）Panache 独立 Rust HTTP 服务（`SXP-Simon/Panache`，AGPL-3.0-only），只做干净的 HTTP 客户端调用，不复制上游代码；不依赖教务、私信或应用账号，与 `lib/toolbox/lab/` 下其他实验子模块互不依赖。
+定位：百宝箱「实验室」的第一个测试性子模块（`id: lab.panache`，路由 `/toolbox/lab/panache`，开关 `toolbox.lab.panache` 默认开启并保留远程收回入口，人工决策见 `domain/feature_flags.dart` 与 `panache_service.dart`）。以 SuperXD 原生界面对接开发者自建（或用户自填的）Panache 独立 Rust HTTP 服务（`SXP-Simon/Panache`，AGPL-3.0-only），只做干净的 HTTP 客户端调用，不复制上游代码；不依赖教务、私信或应用账号，与 `lib/toolbox/lab/` 下其他实验子模块互不依赖。
 
 # 文件职责
 

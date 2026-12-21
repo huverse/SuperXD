@@ -2675,20 +2675,25 @@ void main() {
   });
 
   group('灰度开关', () {
-    const flag = FeatureFlag('toolbox.synthetic', fallback: false);
-    final module = ToolboxModule(id: 'synthetic', name: '合成工具', icon: Icons.abc, builder: (_) => const SizedBox(), flag: flag);
+    const flagOff = FeatureFlag('toolbox.synthetic_off', fallback: false);
+    const flagOn = FeatureFlag('toolbox.synthetic_on', fallback: true);
+    final moduleOff = ToolboxModule(id: 'synthetic_off', name: '合成关工具', icon: Icons.abc, builder: (_) => const SizedBox(), flag: flagOff);
+    final moduleOn = ToolboxModule(id: 'synthetic_on', name: '合成开工具', icon: Icons.abc, builder: (_) => const SizedBox(), flag: flagOn);
     final plain = ToolboxModule(id: 'plain', name: '普通工具', icon: Icons.abc, builder: (_) => const SizedBox());
 
-    test('登记了开关的工具开着才显示，没给开关查询（测试与没配中转）当关着；没登记的照常', () {
-      expect(toolboxVisible(module), isFalse);
-      expect(toolboxVisible(module, features: _Gate({flag.id})), isTrue);
-      expect(toolboxVisible(module, features: _Gate({})), isFalse);
+    test('登记了开关的工具按开关查询判定，没给开关查询时沿用 fallback；没登记的照常', () {
+      expect(toolboxVisible(moduleOff), isFalse);
+      expect(toolboxVisible(moduleOff, features: _Gate({flagOff.id})), isTrue);
+      expect(toolboxVisible(moduleOff, features: _Gate({})), isFalse);
+      expect(toolboxVisible(moduleOn), isTrue);
+      expect(toolboxVisible(moduleOn, features: _Gate({})), isFalse);
+      expect(toolboxVisible(moduleOn, features: _Gate({flagOn.id})), isTrue);
       expect(toolboxVisible(plain), isTrue);
     });
 
-    testWidgets('解析在开关 toolbox.cinema.parse 后面（默认关）：关着只有找片、没有切换，开着才有，页面开着时被关掉就回到找片', (tester) async {
+    testWidgets('解析在开关 toolbox.cinema.parse 后面（默认开，保留远程急停）：默认与开着显示切换，关着只有找片、页面开着时被关掉就回到找片', (tester) async {
       expect(featureFlags, contains(cinemaParseFlag));
-      expect((cinemaParseFlag.id, cinemaParseFlag.fallback), ('toolbox.cinema.parse', false));
+      expect((cinemaParseFlag.id, cinemaParseFlag.fallback), ('toolbox.cinema.parse', true));
       final (fixture, service) = await openCinemaForPage(tester);
       Future<void> show(FeatureGate? features) async {
         final runtime = ToolboxRuntime.testing(catalog: toolboxCatalog, store: fixture.store, downloads: fixture.manager, services: {CinemaService.serviceId: service}, features: features);
@@ -2697,12 +2702,16 @@ void main() {
         await settleUntil(tester, () => find.text('片名').evaluate().isNotEmpty);
       }
 
-      for (final features in [null, _Gate({})]) {
-        await show(features);
-        expect(find.text('片名'), findsOneWidget);
-        expect(find.text('解析'), findsNothing);
-        expect(find.text('找片'), findsNothing);
-      }
+      await show(null);
+      expect(find.text('片名'), findsOneWidget);
+      expect(find.text('找片'), findsOneWidget);
+      expect(find.text('解析'), findsOneWidget);
+
+      await show(_Gate({}));
+      expect(find.text('片名'), findsOneWidget);
+      expect(find.text('解析'), findsNothing);
+      expect(find.text('找片'), findsNothing);
+
       final gate = _Gate({cinemaParseFlag.id});
       await show(gate);
       await tester.tap(find.text('解析'));

@@ -122,7 +122,7 @@ void main() {
       expect(all.where((module) => module.openService != null && module.clearedData.isEmpty), isEmpty, reason: '有本机数据的都写明清除会删什么');
     });
 
-    test('漫画是独立顶层工具，默认隐藏且不预载，灰度放行后入口与路由同时可用', () {
+    test('漫画是独立顶层工具，默认开启且不预载，远程关闭开关后入口与路由同时收起', () {
       final roots = toolboxCatalog(fixture.runtime);
       final manga = roots.singleWhere((module) => module.id == 'manga');
       expect((manga.name, manga.icon, manga.flag, manga.preload), ('漫画', CampusIcons.manga, mangaFlag, false));
@@ -130,14 +130,17 @@ void main() {
       expect(campusSymbol(CampusIcons.bookmark), 'bookmark');
       expect(toolboxPath(manga), '/toolbox/manga');
       expect(toolboxClearable(manga), [manga]);
-      expect(toolboxVisible(manga), isFalse);
-      expect(toolboxRedirect(roots, '/toolbox/manga'), '/toolbox');
+      expect(toolboxVisible(manga), isTrue);
+      expect(toolboxRedirect(roots, '/toolbox/manga'), isNull);
+      final off = _Gate({});
+      expect(toolboxVisible(manga, features: off), isFalse);
+      expect(toolboxRedirect(roots, '/toolbox/manga', features: off), '/toolbox');
       final gate = _Gate({mangaFlag.id});
       expect(toolboxVisible(manga, features: gate), isTrue);
       expect(toolboxRedirect(roots, '/toolbox/manga', features: gate), isNull);
     });
 
-    test('电影院的找片与解析是登记的两段，解析在开关 toolbox.cinema.parse 后面；电影院与生活不经开关（11-27 删掉），生活与实验室由框架列出子模块', () {
+    test('电影院的找片与解析是登记的两段，解析默认开启并保留开关 toolbox.cinema.parse；电影院与生活不经开关（11-27 删掉），生活与实验室由框架列出子模块', () {
       final roots = toolboxCatalog(fixture.runtime);
       final cinema = roots.singleWhere((module) => module.id == CinemaService.serviceId);
       expect((cinema.flag, toolboxVisible(cinema)), (null, true));
@@ -147,14 +150,18 @@ void main() {
       expect(toolboxVisible(life), isTrue);
       final lab = roots.singleWhere((module) => module.id == 'lab');
       expect((lab.name, lab.flag, lab.builder, lab.notice != null), ('实验室', null, null, true));
-      // 实验室本身不挂开关，但唯一实验子模块默认关，所以普通用户看不到实验室。
-      expect(toolboxVisible(lab), isFalse);
+      // 实验室本身不挂开关，子模块手写文档默认开启，因此默认可见；远程关停后实验室同步隐藏。
+      expect(toolboxVisible(lab), isTrue);
       final panache = lab.children.singleWhere((module) => module.id == 'lab.panache');
-      expect((panache.name, panache.flag, toolboxPath(panache), toolboxVisible(panache)), ('手写文档', panacheFlag, '/toolbox/lab/panache', false));
+      expect((panache.name, panache.flag, toolboxPath(panache), toolboxVisible(panache)), ('手写文档', panacheFlag, '/toolbox/lab/panache', true));
+      expect(toolboxRedirect(roots, '/toolbox/lab'), isNull);
+      expect(toolboxRedirect(roots, '/toolbox/lab/panache'), isNull);
+      final allOff = _Gate({});
+      expect((toolboxVisible(lab, features: allOff), toolboxVisible(panache, features: allOff)), (false, false));
+      expect(toolboxRedirect(roots, '/toolbox/lab', features: allOff), '/toolbox');
+      expect(toolboxRedirect(roots, '/toolbox/lab/panache', features: allOff), '/toolbox');
       final panacheOn = _Gate({panacheFlag.id});
       expect((toolboxVisible(lab, features: panacheOn), toolboxVisible(panache, features: panacheOn)), (true, true));
-      expect(toolboxRedirect(roots, '/toolbox/lab'), '/toolbox');
-      expect(toolboxRedirect(roots, '/toolbox/lab/panache'), '/toolbox');
       expect(toolboxRedirect(roots, '/toolbox/lab', features: panacheOn), isNull);
       expect(toolboxRedirect(roots, '/toolbox/lab/panache', features: panacheOn), isNull);
       expect(featureFlags.map((flag) => flag.id), contains(panacheFlag.id));
