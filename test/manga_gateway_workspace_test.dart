@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -159,6 +160,8 @@ void main() {
       final size = await cached.length();
       expect(requests.single.headers['authorization'], 'Bearer $_secret');
       expect((await workspace.storageBreakdown()).coverCacheBytes, size);
+      expect(await workspace.clearPageCache(), 0);
+      expect(await cached.length(), size);
       await workspace.savePreferences((await workspace.preferences()).copyWith(downloadedOnly: true));
       await workspace.close();
       await open(policy);
@@ -191,7 +194,7 @@ void main() {
       };
       final pending = workspace.resolveRemoteCover(_instance, cover);
       await start.future;
-      expect(await workspace.clearPageCache(), 0);
+      expect(await workspace.clearCoverCache(), 0);
       release.complete();
       expect(await pending, isNull);
       expect((await workspace.storageBreakdown()).coverCacheBytes, 0);
@@ -213,7 +216,7 @@ void main() {
       expect(await sync(cover), id);
       final stored = (await workspace.manga(id))!.coverPath;
       expect(stored, isNotNull);
-      expect(await workspace.clearPageCache(), greaterThan(0));
+      expect(await workspace.clearCoverCache(), greaterThan(0));
       final local = (await workspace.browseSource(_instance)).items.single;
       expect(local.inLibrary, isFalse);
       expect(local.coverPath, stored);
@@ -553,15 +556,49 @@ void cacheTests() {
       expect(first, isNot(id('a', '/cover', const {'Accept': 'image/jpeg'})));
     });
 
-    test('按编码尺寸有界缩略，五种输入均能落成 PNG', () async {
+    test('五种输入按编码尺寸有界缩略，文件名和编码一致', () async {
       for (final name in ['page.jpg', 'page.png', 'page.webp', 'page.avif', 'page.jxl', 'long.png']) {
         final cached = await cache.store(key, await fixture(name));
-        final png = ByteData.sublistView(await File(cached).readAsBytes());
-        expect(png.getUint32(0), 0x89504e47, reason: name);
-        expect(png.getUint32(16), inInclusiveRange(1, 512));
-        expect(png.getUint32(20), inInclusiveRange(1, 512));
-        expect(await cache.clear(), png.lengthInBytes);
+        final bytes = await File(cached).readAsBytes();
+        final decoded = image.decodeImage(bytes)!;
+        expect(cached, endsWith(decoded.hasAlpha ? '.png' : '.jpg'), reason: name);
+        expect(decoded.width, inInclusiveRange(1, 512));
+        expect(decoded.height, inInclusiveRange(1, 512));
+        expect(await cache.clear(), bytes.length);
         expect(await File(cached).exists(), isFalse);
+      }
+    });
+
+    test('全不透明 RGBA 封面按 JPEG 85 编码，比同图旧 PNG 至少节省七成，重开兼容旧缓存', () async {
+      final painting = image.decodeJpg(await File('assets/paintings/starry_night.jpg').readAsBytes())!;
+      final frame = image.copyCrop(painting, x: 0, y: 0, width: 512, height: 512).convert(numChannels: 4);
+      final png = image.encodePng(frame, level: 1);
+      final cached = File(await cache.store(key, png));
+      final jpeg = await cached.readAsBytes();
+      expect(cached.path, endsWith('.jpg'));
+      expect(sha256.convert(jpeg), sha256.convert(image.encodeJpg(frame, quality: 85)));
+      expect(jpeg.length * 10, lessThan(png.length * 3));
+      final oldKey = 'b' * 64;
+      final old = File(path.join(cached.parent.path, '$oldKey.${sha256.convert(png)}.png'));
+      await old.writeAsBytes(png);
+      cache = MangaCoverCache(root);
+      expect(await cache.lookup(oldKey), old.path);
+      expect(await cache.lookup(key), cached.path);
+      expect(await cache.clear(), jpeg.length + png.length);
+      expect(await old.exists(), isFalse);
+      expect(await cached.exists(), isFalse);
+    });
+
+    test('仅最后一个像素带透明度也保留 PNG 与原 alpha', () async {
+      final frame = image.Image(width: 6, height: 4, numChannels: 4)..clear(image.ColorRgba8(60, 80, 100, 255));
+      for (final alpha in [0, 128, 254]) {
+        frame.setPixelRgba(5, 3, 60, 80, 100, alpha);
+        final cached = await cache.store(key, image.encodePng(frame, level: 1));
+        expect(cached, endsWith('.png'));
+        final bytes = await File(cached).readAsBytes();
+        expect(bytes, image.encodePng(frame, level: 6));
+        expect(image.decodePng(bytes)!.getPixel(5, 3).a, alpha);
+        await cache.clear();
       }
     });
 

@@ -85,6 +85,7 @@ final class MangaDownloadQueue {
 
   Future<void> _initialize(bool deferExternalCleanup) async {
     _settings = await _gate(_db.moduleSettings);
+    await _store.setPageCacheLimit(_settings.pageCacheLimitBytes);
     _preferences = await _gate(_db.downloadPreferences);
     final downloads = await _gate(_db.downloads);
     final published = await _gate(() => _db.offlineChapters());

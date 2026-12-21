@@ -20,6 +20,7 @@ final class MangaModuleSettings {
     this.downloadConcurrency = 2,
     this.downloadRetries = 1,
     this.downloadWifiOnly = false,
+    this.pageCacheLimitMb = defaultPageCacheLimitMb,
     this.deleteReadDelayHours = 0,
     this.autoDownloadExcludedCategories = const {},
     this.defaultSourceLanguages = const {},
@@ -43,6 +44,10 @@ final class MangaModuleSettings {
   final int downloadConcurrency;
   final int downloadRetries;
   final bool downloadWifiOnly;
+  static const defaultPageCacheLimitMb = 128;
+  static const pageCacheLimitsMb = {64, defaultPageCacheLimitMb, 256, 512};
+  final int pageCacheLimitMb;
+  int get pageCacheLimitBytes => pageCacheLimitMb << 20;
   final int deleteReadDelayHours;
   final Set<int> autoDownloadExcludedCategories;
   final Set<String> defaultSourceLanguages;
@@ -64,6 +69,7 @@ final class MangaModuleSettings {
     int? downloadConcurrency,
     int? downloadRetries,
     bool? downloadWifiOnly,
+    int? pageCacheLimitMb,
     int? deleteReadDelayHours,
     Set<int>? autoDownloadExcludedCategories,
     Set<String>? defaultSourceLanguages,
@@ -84,6 +90,7 @@ final class MangaModuleSettings {
     downloadConcurrency: downloadConcurrency ?? this.downloadConcurrency,
     downloadRetries: downloadRetries ?? this.downloadRetries,
     downloadWifiOnly: downloadWifiOnly ?? this.downloadWifiOnly,
+    pageCacheLimitMb: pageCacheLimitMb ?? this.pageCacheLimitMb,
     deleteReadDelayHours: deleteReadDelayHours ?? this.deleteReadDelayHours,
     autoDownloadExcludedCategories: autoDownloadExcludedCategories ?? this.autoDownloadExcludedCategories,
     defaultSourceLanguages: defaultSourceLanguages ?? this.defaultSourceLanguages,
@@ -106,6 +113,7 @@ final class MangaModuleSettings {
     'downloadConcurrency': downloadConcurrency,
     'downloadRetries': downloadRetries,
     'downloadWifiOnly': downloadWifiOnly,
+    'pageCacheLimitMb': pageCacheLimitMb,
     'deleteReadDelayHours': deleteReadDelayHours,
     'autoDownloadExcludedCategories': autoDownloadExcludedCategories.toList()..sort(),
     'defaultSourceLanguages': defaultSourceLanguages.toList()..sort(),
@@ -147,6 +155,7 @@ final class MangaModuleSettings {
       downloadConcurrency: choice('downloadConcurrency', const {1, 2, 3, 4}, defaults.downloadConcurrency),
       downloadRetries: choice('downloadRetries', const {0, 1, 2, 3}, defaults.downloadRetries),
       downloadWifiOnly: flag('downloadWifiOnly', defaults.downloadWifiOnly),
+      pageCacheLimitMb: choice('pageCacheLimitMb', pageCacheLimitsMb, defaultPageCacheLimitMb),
       deleteReadDelayHours: choice('deleteReadDelayHours', const {0, 1, 24}, defaults.deleteReadDelayHours),
       autoDownloadExcludedCategories: Set.unmodifiable(
         values<int>('autoDownloadExcludedCategories').where((id) => id >= 0),
@@ -171,6 +180,7 @@ final class MangaStorageBreakdown {
     this.coverCacheBytes = 0,
     this.pageCacheBytes = 0,
     this.backupBytes = 0,
+    this.databaseBytes = 0,
   });
 
   final int localBytes;
@@ -178,7 +188,8 @@ final class MangaStorageBreakdown {
   final int coverCacheBytes;
   final int pageCacheBytes;
   final int backupBytes;
-  int get totalBytes => localBytes + offlineBytes + coverCacheBytes + pageCacheBytes + backupBytes;
+  final int databaseBytes;
+  int get totalBytes => localBytes + offlineBytes + coverCacheBytes + pageCacheBytes + backupBytes + databaseBytes;
 }
 
 final class MangaCatalogFilter {

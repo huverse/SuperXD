@@ -7,7 +7,7 @@ class MangaStorageSettingsPage extends _SettingsPage {
   State<MangaStorageSettingsPage> createState() => _StorageState();
 }
 
-typedef _StorageSettings = (MangaMaintenancePreferences, MangaStorageLocation);
+typedef _StorageSettings = (MangaMaintenancePreferences, MangaStorageLocation, MangaModuleSettings);
 
 class _StorageState extends _SettingsState<MangaStorageSettingsPage, _StorageSettings> {
   late final AppLifecycleListener _lifecycle;
@@ -19,7 +19,8 @@ class _StorageState extends _SettingsState<MangaStorageSettingsPage, _StorageSet
   String get title => '数据与存储';
 
   @override
-  Future<_StorageSettings> load() => (workspace.maintenancePreferences(), widget.service.storageLocation()).wait;
+  Future<_StorageSettings> load() =>
+      (workspace.maintenancePreferences(), widget.service.storageLocation(), workspace.moduleSettings()).wait;
 
   @override
   void initState() {
@@ -153,16 +154,17 @@ class _StorageState extends _SettingsState<MangaStorageSettingsPage, _StorageSet
 
   @override
   List<Widget> sections(_StorageSettings data) {
-    final (prefs, location) = data;
+    final (prefs, location, settings) = data;
     final external = location.mode == MangaStorageMode.external;
     return [
       _location(location),
       group('存储占用', [
         _size('本地漫画', CampusIcons.library, _usage?.localBytes),
         _size('离线章节', CampusIcons.download, _usage?.offlineBytes),
-        _size('封面缓存', CampusIcons.image, _usage?.coverCacheBytes),
         _size('读图缓存', CampusIcons.images, _usage?.pageCacheBytes),
+        _size('封面缓存', CampusIcons.image, _usage?.coverCacheBytes),
         _size('自动备份', CampusIcons.exportLogs, _usage?.backupBytes),
+        _size('数据库', CampusIcons.hanoi, _usage?.databaseBytes),
         if (_measuring)
           const MangaSettingRow(label: '统计中', icon: CampusIcons.boxes, trailing: CampusLoader(size: 22))
         else if (_usage == null)
@@ -171,8 +173,16 @@ class _StorageState extends _SettingsState<MangaStorageSettingsPage, _StorageSet
           _size('总计', CampusIcons.boxes, _usage?.totalBytes),
       ]),
       group('缓存清理', [
+        choice(
+          '读图缓存上限',
+          CampusIcons.images,
+          settings.pageCacheLimitMb,
+          {for (final mb in MangaModuleSettings.pageCacheLimitsMb) mb: '$mb MiB'},
+          (mb) => save(settings.copyWith(pageCacheLimitMb: mb)),
+        ),
         action('清理读图页缓存', CampusIcons.erase, () => _clean(workspace.clearPageCache), notify: false),
-        action('清理孤立封面缓存', CampusIcons.image, () => _clean(workspace.clearOrphanCovers), notify: false),
+        action('清理封面缓存', CampusIcons.image, () => _clean(workspace.clearCoverCache), notify: false),
+        action('回收数据库空间', CampusIcons.hanoi, () => _clean(workspace.compactDatabase), notify: false),
       ]),
       group('本地管理', [
         for (final kind in [MangaImportKind.archive, MangaImportKind.directory])

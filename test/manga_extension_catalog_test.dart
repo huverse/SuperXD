@@ -530,7 +530,7 @@ defineMangaSource({
       expect(await workspace.chapters(id), isEmpty);
       await workspace.setExcludedScanlators(id, {});
       expect(record.coverPath, isNot(cached));
-      await workspace.clearPageCache();
+      await workspace.clearCoverCache();
       expect(await File(cached!).exists(), isFalse);
       expect(await File(record.coverPath!).exists(), isTrue);
       final chapter = (await workspace.chapters(id)).single.id;
@@ -721,7 +721,7 @@ defineMangaSource({
       final record = (await workspace.manga(id))!;
       expect(record.coverPath, isNotNull);
       expect(record.coverPath, isNot(encCover));
-      await workspace.clearPageCache();
+      await workspace.clearCoverCache();
       expect(await File(encCover).exists(), isFalse);
       expect(await File(record.coverPath!).exists(), isTrue);
       expect(requests, ['/c/enc', '/c/plain', '/c/enc']);

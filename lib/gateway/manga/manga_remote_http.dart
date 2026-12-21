@@ -18,7 +18,7 @@ typedef MangaRemoteResponse = ({Uint8List bytes, Map<String, String> headers, Ur
 
 typedef _SnapshotKey = (String, String, String);
 
-/// 仅同一图源、同一次单书同步可读。保留原始字节，整轮最多容纳详情入口的全部响应体。
+/// 仅同一图源、同一次单书同步可读。保留原始字节，超过整轮剩余额度的响应不缓存。
 final class MangaSnapshotCache {
   MangaSnapshotCache(this._request, this._sourceId);
 
@@ -357,7 +357,7 @@ final class MangaRemoteHttp {
           final now = _now().toUtc();
           final wait = script?.authorize(uri, method, now);
           if (wait != null) {
-            // 封面等到清单的限频窗口再申请，未发送不算一次调用。等候期间让出网络槽位。
+            // 封面和章节续页等到清单的限频窗口再申请，未发送不计次数。等候期间让出网络槽位。
             if (wait <= Duration.zero || wait >= remaining) _limited(now.add(wait), statusCode: null);
             _active.remove(slot);
             _delayed.add(slot);
@@ -372,7 +372,7 @@ final class MangaRemoteHttp {
               method,
               uri,
               timeout: remaining,
-              limit: script == null ? metadataLimit : 2 << 20,
+              limit: metadataLimit,
               headers: outgoing,
               body: body,
               followRedirects: false,
@@ -457,7 +457,7 @@ final class MangaRemoteHttp {
               if (!_isImage(bytes, allowGif: true)) throw _invalid;
               return (bytes: bytes, headers: response.headers, uri: uri, statusCode: response.statusCode);
             }
-            // 元数据传输已限 2 MiB，且通过 2xx、完整性与验证页检查。跳转仍逐跳重新请求。
+            // 元数据传输已限 metadataLimit，且通过 2xx、完整性与验证页检查。跳转仍逐跳重新请求。
             if (cacheKey != null && redirects == 0) cache!._save(cacheKey, response);
             return response;
           }

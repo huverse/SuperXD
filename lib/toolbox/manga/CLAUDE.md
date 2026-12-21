@@ -10,7 +10,7 @@
 - manga_parts.dart 提供顶栏、跟随翻页和横拖的 MangaTabs、分组卡、日期头、设置行、进度环与书架空态。行内下载和顶栏操作共用主题的 CampusProgressRing。manga_cover.dart 管书封角标、选择态和详情头图，按极值控制三种文字的对比度。
 - manga_more_view.dart 分列本地漫画与离线占用，汇总书库和同步状态，提供设置、仅限已下载、无痕模式、下载队列、分类、统计、扩展仓库、追踪、同步、备份、公开书单与维护入口。清除复用注册表提示和框架清理。
 - manga_settings_page.dart 按设置标题和关键词搜索，展示当前值并在返回时回读。manga_settings_sections.dart 管书架、阅读器、下载、浏览与图源、追踪、安全与隐私和高级设置。
-- manga_storage_settings.dart 按平台能力选择外部目录，授权失效可重选，恢复私有目录先确认。变更后由 manga_service.dart 重扫本地漫画并刷新占用，与书架和更新页共用扫描结果提示。备份保留设置与后台维护共用。
+- manga_storage_settings.dart 按平台能力选择外部目录，授权失效可重选，恢复私有目录先确认。变更后由 manga_service.dart 重扫本地漫画并刷新占用，与书架和更新页共用扫描结果提示。支持调整读图上限、分别清理读图与封面缓存、回收数据库空间。备份保留设置与后台维护共用。
 - manga_pin_lock.dart 管数字密码输入与验证。manga_page.dart 首次解锁后才加载书架或桌面续读，切后台遮盖子路由，回前台复核锁定时限。模块、密码页和阅读器分别持有防截屏请求。
 - manga_service.dart 的 MangaOAuthInbox 限时暂存最多 16 条去重的追踪回调与仓库链接，协议同意、漫画放行、开屏结束且应用在前台时消费。锁定或无法核对时不发全局授权提示，manga_trackers_page.dart 仍接收授权结果并保留手动输入。
 - manga_page.dart 的 openMangaAddRepoLink 经 MangaAccessGuard 解锁后才检查仓库。手动添加与链接共用 manga_extensions_page.dart 的 promptAddMangaExtensionRepo，验签并展示公钥指纹，用户确认后才保存仓库并固定第三方公钥。
@@ -24,7 +24,7 @@
 - manga_extensions_page.dart 管可安装扩展简介、更新说明展开、图源会话、启停、升级权限差异、回退和图源偏好。编辑偏好前停用恢复快照，弹层退场后恢复。
 - manga_global_search_page.dart 按所选图源分组展示搜索结果，单源可重试。只选一个脚本图源时可手动打开筛选。取消查询时保留已显示的书名并停止取封面，进入详情和阅读器时不改收藏。
 - manga_migration_view.dart 按图源选书，展示最近迁移，确认撤销后提示保留的追踪绑定数。manga_migration_page.dart 缺目标时直达添加服务与扩展管理，按书名查找目标、核对章号和置信度，确认后才迁移。
-- manga_updates_page.dart 管下拉和按钮检查、停止、更新范围、纯本地重扫与近一个月的更新流，支持长按批量处理章节。manga_upcoming_page.dart 只展示未来两周预测。日期按校园时区。
+- manga_updates_page.dart 管下拉和按钮检查、停止、更新范围、纯本地重扫与近一个月的更新流，长按多选只切换当前已加载并展开的章节，保留折叠项的选择。manga_upcoming_page.dart 只展示未来两周预测。日期按校园时区。
 - manga_chapter_download.dart 供书架和详情共用未读批量下载，更新和详情每个列表单订阅，按章通知可见按钮。支持排队、暂停、继续、取消、重试和删除离线，与队列共用删除确认并明确包含外部下载。
 - manga_browse_view.dart 用 PageView 保活图源、扩展与迁移，重选浏览只回顶当前子栏。管理图源分组、置顶、最近使用、筛选和内容分级。无痕模式不记最近使用。
 - manga_server_editor.dart 按类型配置自托管实例，私有网络和首次连接须确认。manga_catalog.dart 管目录网格与列表、热门与最新切换、游标翻页、筛选和会话清除确认，与全局搜源共用目录下钻、封面及入架状态。两处仅打开筛选时读取动态定义，退场取消，缓存见 lib/gateway/CLAUDE.md。
@@ -33,11 +33,12 @@
 - manga_ui.dart 提供声明式偏好与筛选表单（按标签显示选项和提示，提交原值）、内容分级、本机数据加载页、脱敏错误提示和封面组件。首帧复用在屏封面，旧封面先核对原图尺寸，备份中的远端缩略图不触发联网。MangaStableInsets 稳定漫画首页与详情页进出阅读器时的安全区。
 - manga_ui.dart 的 mangaReloadGuard 在图源、扩展、MangaToolPage、分类与备份待审区回读时保留内容和滚动位置，阻止触摸和键盘操作旧数据。
 - manga_ui.dart 的 MangaRemoteCover 优先书库封面，缺失时经工作区解析，换书与销毁时取消。目录和搜源各自只记最近的缩略图路径，数量上限见 _maxPaths，磁盘缓存和联网策略见 lib/gateway/CLAUDE.md。
-- manga_library_view.dart 管分类、未收藏书目、表达式搜索、关键词搜源、当前筛选内随机选书与快捷续读。多选可批量下载未读、分配分类、改已读状态、移出或加入书架。
+- manga_library_view.dart 管分类、未收藏书目、表达式搜索、关键词搜源、当前筛选内随机选书与快捷续读。多选跨分类保留，批量下载未读、分配分类、改已读状态、移出或加入书架。
+- manga_ui.dart 的 mangaSelectionActions 供书架、详情和更新共用。全选再点取消全选，取消或反选清空后退出。
 - 书架下拉按收藏来源决定更新或重扫，仅本机与仅限已下载只重扫本地。与更新栏共用 manga_ui.dart 的结果提示，见 manga_m4_ui_test.dart。
 - manga_library_tiles.dart 绘制紧凑网格、宽松网格、带续读页码的列表、纯封面及批量选择标记，按方向选择列数，按偏好显示角标和续读按钮。
 - manga_library_settings.dart 提供书架与章节共用的筛选排序面板。书架的筛选、排序和显示在等高面板即时保存，清除筛选保留排序，设备级开关优先于已离线筛选。章节待应用后统一查询。
-- manga_paged_list.dart 供书架、更新、历史及选书共用，按需分页并合并连续搜索，支持下拉刷新和按 projection 原地补取列表字段。加载后通过 onItemsChanged 更新书架全选状态。加载、错误和空态也接受纵向拖动。单组驻留上限见 _window。章节目录与公开书单通过 shrinkWrap 按内容收高。
+- manga_paged_list.dart 供书架、更新、历史及选书共用，按需分页并合并连续搜索，支持下拉刷新和按 projection 原地补取列表字段。onItemsChanged 通知顶栏可选范围，切换期间停用旧组。加载、错误和空态也接受纵向拖动。单组驻留上限见 _window。章节目录与公开书单通过 shrinkWrap 按内容收高。
 - manga_category_picker.dart 供详情、目录与书架共用，支持原地新建分类，按默认入架分类自动分配或询问。确认时收藏和分类一起落库，取消不改收藏。
 - manga_detail_page.dart 管书目、封面大图、收藏与分类、逐书追踪与分享、笔记退出确认、汉化组、章节滑动操作和区间多选。按需续载章节并回收远页，支持阅读、远端刷新、下载及自托管进度回写，头图可见时关闭云雾遮盖。
 - manga_detail_page.dart 从阅读器返回时原地回读，保留阅读入口。_loadSeq 丢弃过期结果，书目、离线状态和章节列表一并更新。
@@ -50,7 +51,7 @@
 # 阅读器 reader
 
 - manga_reader_page.dart 协调生命周期、按键、亮度、常亮与单页操作，沉浸模式按工具栏切换系统栏。退场开始即归还 DisplayOrientationPort 的方向和系统栏租约，隐身保护独立保留到退场结束，鸿蒙等待系统确认后显示，防窥监听由 CampusPrivacyGuard 负责。
-- manga_reader_controller.dart 管跳章规则、当前章与相邻两章的预取和取消、进度提交、前台计时、阅读设置和分页自动翻页。预热命中时同步交接下一章首图，异步收尾旧章。无痕跳过进度、历史和时长，退出释放会话资源。
+- manga_reader_controller.dart 管跳章规则、当前章与相邻两章的预取和取消、进度提交、前台计时、阅读设置和分页自动翻页。预热命中时同步交接下一章首图，异步收尾旧章。无痕跳过进度、历史和时长，退出归还会话后异步清理过期读图页。
 - manga_reader_textures.dart 优先调度可见底图和细节瓦片，按速度和拖动预览预取，处理裁边、取消和句柄复用。并发和句柄上限见 _maxJobs、_maxPrefetchJobs 和 _maxOpenHandles，纹理按 MangaByteLruCache 记账。挂起和退出回收句柄与纹理。
 - 临近章末仅预热下一章首页底图，计入现有预算。连续短页按同屏页数分摊底图预算。手动重试清除该页纹理、探图和裁边，强制重取在线页。
 - manga_reader_viewport.dart 管边缘翻页、单手缩放、逐帧自动滚动、轻触暂停、工具栏收起、负亮度遮罩与墨水屏刷新。连续模式在画布首尾显示换章入口，分页保留过渡卡。完读要核对末组实际显示，屏外预取不能触发。

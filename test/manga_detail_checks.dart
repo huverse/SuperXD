@@ -222,7 +222,8 @@ void main() {
   }
 
   Future<void> tap(WidgetTester tester, String label, {bool preview = false}) async {
-    final target = const {'筛选与排序', '全选', '反选', '批量管理章节', '关闭封面大图'}.contains(label) ? find.byTooltip(label) : find.text(label);
+    final tool = const {'筛选与排序', '全选', '取消全选', '反选', '批量管理章节', '关闭封面大图'}.contains(label);
+    final target = tool ? find.byTooltip(label) : find.text(label);
     if (target.hitTestable().evaluate().isEmpty) {
       await tester.ensureVisible(target);
       await tester.pumpAndSettle();
@@ -306,7 +307,7 @@ void main() {
     await swipe(-110);
     expect(workspace.readChanges, [(0, true)]);
     expect(workspace.bookmarks, {0: false});
-    expect(find.text('已选 0 章'), findsOneWidget);
+    expect(find.text('选择章节'), findsOneWidget);
   });
 
   for (final names in const [['第66话'], ['第66话', '第67话', '第68话']]) {
@@ -591,17 +592,38 @@ void main() {
     expect(find.byType(InteractiveViewer), findsNothing);
   });
 
+  testWidgets('详情全选后取消或反选均退出，点掉最后一章也退出', (tester) async {
+    await open(tester, chapterNames: ['甲章', '乙章', '丙章', '丁章']);
+    for (final action in ['取消全选', '反选']) {
+      await tap(tester, '批量管理章节');
+      await tap(tester, '甲章');
+      expect(find.text('已选 1 章'), findsOneWidget);
+      await tap(tester, '全选');
+      expect(find.text('已选 4 章'), findsOneWidget);
+      expect(find.byTooltip('取消全选'), findsOneWidget);
+      await tap(tester, action);
+      expect(find.text('已选 0 章'), findsNothing);
+      expect(find.byTooltip('反选'), findsNothing);
+      expect(find.byTooltip('批量管理章节'), findsOneWidget);
+    }
+    await tap(tester, '批量管理章节');
+    await tap(tester, '乙章');
+    await tap(tester, '乙章');
+    expect(find.byTooltip('批量管理章节'), findsOneWidget);
+  });
+
   testWidgets('详情批量选择与预览多选共用读标记、书签和下载操作', (tester) async {
     await open(tester, connected: true);
     final first = find.byType(CampusCardRow).first;
     final height = tester.getSize(first).height;
     await tap(tester, '批量管理章节');
     expect(tester.getSize(first).height, height, reason: '勾选标记替换下载按钮后，章节不能变矮');
-    expect(find.text('已选 0 章'), findsOneWidget);
+    expect(find.text('选择章节'), findsOneWidget);
     await tap(tester, '全选');
     expect(find.text('已选 50 章'), findsOneWidget);
     await tap(tester, '反选');
-    expect(find.text('已选 0 章'), findsOneWidget);
+    expect(find.text('已选 0 章'), findsNothing);
+    await tap(tester, '批量管理章节');
     await tap(tester, '章节 0');
     await tap(tester, '章节 3');
     expect(find.text('已选 2 章'), findsOneWidget);

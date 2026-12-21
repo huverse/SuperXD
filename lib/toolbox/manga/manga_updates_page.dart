@@ -54,12 +54,17 @@ class MangaUpdatesPage extends StatefulWidget {
 
 enum _Action { read, bookmark, download }
 
+typedef _UpdateRow = ({MangaUpdateEntry entry, int extra, bool expanded});
+
 class MangaUpdatesPageState extends State<MangaUpdatesPage> {
   final _progress = ValueNotifier<MangaLibraryUpdateProgress?>(null);
   late final AppLifecycleListener _lifecycle;
   Completer<void>? _cancel;
   MangaLibraryUpdateResult? _result;
   final _selected = <int, bool>{}; // 章节 id 对应是否可下载。
+  final _expanded = <int>{};
+  List<MangaUpdateEntry> _loaded = const [];
+  List<_UpdateRow> _visible = const [];
   _Action? _applying;
   bool _scanning = false;
   late int _restoreRevision;
@@ -86,6 +91,7 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     if (oldWidget.service != widget.service) {
       oldWidget.service.removeListener(_refreshSources);
       widget.service.addListener(_refreshSources);
+      _expanded.clear();
       _localOnly = 0;
     }
     if (widget.active && (!oldWidget.active || oldWidget.service != widget.service)) _refreshSources();
@@ -95,6 +101,7 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     if (!widget.active) return;
     if (_restoreRevision != widget.service.restoreRevision) {
       _restoreRevision = widget.service.restoreRevision;
+      _expanded.clear();
       setState(_selected.clear);
     }
     final request = _sources = _readSources();
@@ -181,11 +188,28 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     return true;
   }
 
+  bool get _canSelect => widget.active && _applying == null && _cancel == null && !_scanning && _visible.isNotEmpty;
+  bool get _allSelected => _visible.isNotEmpty && _visible.every((row) => _selected.containsKey(row.entry.chapterId));
+
+  void _selectEntry(MangaUpdateEntry entry, {required bool toggle}) {
+    if (toggle && _selected.remove(entry.chapterId) != null) return;
+    _selected[entry.chapterId] = !entry.local && !entry.offline;
+  }
+
   void _toggle(MangaUpdateEntry entry) {
-    if (_applying != null || _cancel != null || _scanning) return;
+    if (!_canSelect) return;
     if (_selected.isEmpty) unawaited(HapticFeedback.selectionClick());
+    setState(() => _selectEntry(entry, toggle: true));
+  }
+
+  // 折叠隐藏的章节和其他分页不参与切换，仍保留用户此前的选择。
+  void _selectVisible({bool invert = false}) {
+    if (!_canSelect || _selected.isEmpty) return;
+    final toggle = invert || _allSelected;
     setState(() {
-      if (_selected.remove(entry.chapterId) == null) _selected[entry.chapterId] = !entry.local && !entry.offline;
+      for (final row in _visible) {
+        _selectEntry(row.entry, toggle: toggle);
+      }
     });
   }
 
@@ -369,7 +393,12 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
           closing: selecting,
           onBack: selecting ? closeSelection : widget.onBack ?? () => Navigator.maybePop(context),
           incognito: widget.incognito,
-          actions: selecting ? const [] : [
+          actions: selecting ? mangaSelectionActions(
+            allSelected: _allSelected,
+            enabled: _canSelect,
+            onToggleAll: _selectVisible,
+            onInvert: () => _selectVisible(invert: true),
+          ) : [
             ValueListenableBuilder(
               valueListenable: _progress,
               builder: (_, progress, _) => CampusGlassCircleButton(
@@ -409,15 +438,19 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
                 header: selecting ? _selectionBar() : _status(),
                 refreshControl: selecting ? null : CampusRefreshControl(onRefresh: _run),
                 load: (_, offset, limit) => widget.service.workspace.recentUpdates(offset: offset, limit: limit),
+                onItemsChanged: (rows) => setState(() {
+                  _loaded = rows;
+                  _visible = _compact(rows);
+                }),
                 sliverBuilder: (context, rows) {
                   final feed = MangaChapterDownloads(
                     service: widget.service,
-                    child: _UpdateFeed(
-                      runtime: widget.runtime,
-                      service: widget.service,
-                      rows: rows,
-                      selected: _selected,
-                      toggle: _toggle,
+                    child: mangaActivityDays(
+                      // 切换分页时列表暂时保留旧行，等新一组到齐再允许批量操作。
+                      _visible.isEmpty ? _compact(rows) : _visible,
+                      instant: (row) => row.entry.fetchedAt,
+                      id: (row) => row.entry.chapterId,
+                      builder: _row,
                     ),
                   );
                   if (_cancel != null || _result != null || widget.lastCheckedAt == 0) return feed;
@@ -444,35 +477,9 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
       ),
     );
   }
-}
-
-typedef _UpdateRow = ({MangaUpdateEntry entry, int extra, bool expanded});
-
-class _UpdateFeed extends StatefulWidget {
-  const _UpdateFeed({
-    required this.runtime,
-    required this.service,
-    required this.rows,
-    required this.selected,
-    required this.toggle,
-  });
-
-  final ToolboxRuntime runtime;
-  final MangaService service;
-  final List<MangaUpdateEntry> rows;
-  final Map<int, bool> selected;
-  final ValueChanged<MangaUpdateEntry> toggle;
-
-  @override
-  State<_UpdateFeed> createState() => _UpdateFeedState();
-}
-
-class _UpdateFeedState extends State<_UpdateFeed> {
-  final _expanded = <int>{};
 
   // 只合并连续的同书同日章节。展开后仍保留懒构建，长目录不会一次实例化所有下载按钮。
-  List<_UpdateRow> _compact() {
-    final entries = widget.rows;
+  List<_UpdateRow> _compact(List<MangaUpdateEntry> entries) {
     final result = <_UpdateRow>[];
     final current = <int>{};
     DateTime day(MangaUpdateEntry row) => campusInstant(
@@ -503,9 +510,9 @@ class _UpdateFeedState extends State<_UpdateFeed> {
 
   Widget _row(BuildContext context, _UpdateRow row) {
     final entry = row.entry;
-    final selecting = widget.selected.isNotEmpty;
-    final selected = widget.selected.containsKey(entry.chapterId);
-    void toggle() => widget.toggle(entry);
+    final selecting = _selected.isNotEmpty;
+    final selected = _selected.containsKey(entry.chapterId);
+    void toggle() => _toggle(entry);
     final activity = MangaActivityRow(
       onLongPress: toggle,
       onTap: selecting ? toggle : null,
@@ -526,12 +533,13 @@ class _UpdateFeedState extends State<_UpdateFeed> {
               expanded: row.expanded,
               child: InkWell(
                 customBorder: const StadiumBorder(),
-                onTap: () => setState(() {
+                onTap: _visible.isEmpty ? null : () => setState(() {
                   if (row.expanded) {
                     _expanded.remove(entry.chapterId);
                   } else {
                     _expanded.add(entry.chapterId);
                   }
+                  _visible = _compact(_loaded);
                 }),
                 child: ConstrainedBox(
                   constraints: BoxConstraints(
@@ -574,14 +582,6 @@ class _UpdateFeedState extends State<_UpdateFeed> {
       ),
     );
   }
-
-  @override
-  Widget build(BuildContext context) => mangaActivityDays(
-    _compact(),
-    instant: (row) => row.entry.fetchedAt,
-    id: (row) => row.entry.chapterId,
-    builder: _row,
-  );
 }
 
 typedef _ScopeData = ({MangaUpdatePreferences settings, List<MangaCategory> categories});

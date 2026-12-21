@@ -677,6 +677,14 @@ class MangaReaderController extends ChangeNotifier {
 
   Future<void> close() => _closing ??= _finish();
 
+  Future<void> _pruneCaches() async {
+    try {
+      await _workspace.pruneCaches();
+    } catch (error, stack) {
+      campusLog('[Manga] action=prune_page_cache errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
   Future<void> _finish() async {
     _closed = true;
     _tapZoneTimer?.cancel();
@@ -690,6 +698,7 @@ class MangaReaderController extends ChangeNotifier {
     await _release(session);
     session = null;
     _textures = null;
+    unawaited(_pruneCaches());
     _service.refresh();
     super.dispose();
   }

@@ -12,6 +12,7 @@ import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_geometry.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/local/manga_external_cache.dart';
 import 'package:superxd/local/manga_local_cover.dart';
@@ -59,10 +60,14 @@ final class MangaOfflineStore {
       _offline = Directory(p.join(baseDirectory.path, 'offline')),
       _staging = Directory(p.join(baseDirectory.path, 'staging')),
       _cache = Directory(p.join(baseDirectory.path, 'cache', 'pages')),
-      _nativeLimit = nativeCbzBytes.clamp(0, _nativeCbzBytes),
-      _cacheLimit = cacheLimit.clamp(0, pageCacheLimit);
+      _nativeLimit = nativeCbzBytes.clamp(0, _nativeCbzBytes) {
+    _lru = MangaByteLruCache(maxBytes: cacheLimit.clamp(0, maxPageCacheLimit), onEvict: _evicted.add);
+  }
 
-  static const pageCacheLimit = 256 << 20;
+  static const maxPageCacheLimit = 512 << 20;
+  static const defaultPageCacheLimit = MangaModuleSettings.defaultPageCacheLimitMb << 20;
+  static const pageCacheLimit = defaultPageCacheLimit;
+  static const _cacheMaxAge = Duration(days: 7);
   // 单页至多 maxBlocks 组序号和变换。动态布局只在暂存时附于原图后，与图片一同原子发布。
   static const maxStagedLayoutBytes = 128 << 10;
   final Directory _offline;
@@ -71,12 +76,11 @@ final class MangaOfflineStore {
   final MangaExternalStoragePort? _external;
   final MangaExternalCache? _bridge;
   final int _nativeLimit;
-  final int _cacheLimit;
   final _packing = Lock();
   final _storage = Lock();
   final _cacheLock = Lock();
   final _evicted = <File>[];
-  late final _lru = MangaByteLruCache<String, File>(maxBytes: _cacheLimit, onEvict: _evicted.add);
+  late final MangaByteLruCache<String, File> _lru;
   final _pins = <String, int>{};
   final _refreshing = <String, Object>{};
   final _retired = <String>{};
@@ -152,7 +156,7 @@ final class MangaOfflineStore {
       }
       _setStaged(id, bytes);
     }
-    await _loadCache();
+    await initializePageCache();
     return valid;
   }
 
@@ -642,22 +646,30 @@ final class MangaOfflineStore {
     return List.unmodifiable(pages);
   }
 
-  Future<void> _loadCache() async {
+  Future<bool> _hasCacheDirectory() async =>
+      await localType(_cache.parent.parent.path) == FileSystemEntityType.directory &&
+      await localType(_cache.parent.path) == FileSystemEntityType.directory &&
+      await localType(_cache.path) == FileSystemEntityType.directory;
+
+  /// 本机工作区无需启动下载队列。恢复时一并检查有效期，不为清理再扫一遍缓存。
+  Future<void> initializePageCache() => _cacheLock.synchronized(() async {
+    if (!await _hasCacheDirectory()) return;
+    if (_pins.isNotEmpty || _refreshing.isNotEmpty) throw StateError('读图缓存正在使用');
     _lru.clear();
     _evicted.clear();
-    _pins.clear();
-    _refreshing.clear();
     _retired.clear();
+    final cutoff = DateTime.now().toUtc().subtract(_cacheMaxAge);
     final items = <({File file, int size, DateTime time})>[];
     await for (final entry in _cache.list(followLinks: false)) {
-      if (entry is File && _cacheName.hasMatch(p.basename(entry.path)) && items.length < _maxCacheEntries) {
+      if (entry is! File) continue;
+      if (_cacheName.hasMatch(p.basename(entry.path)) && items.length < _maxCacheEntries) {
         final stat = await entry.stat();
-        if (stat.size > 0 && stat.size <= _pageLimit) {
+        if (stat.size > 0 && stat.size <= _pageLimit && !stat.modified.isBefore(cutoff)) {
           items.add((file: entry, size: stat.size, time: stat.modified));
           continue;
         }
       }
-      await entry.delete(recursive: true);
+      await entry.delete();
     }
     items.sort((a, b) => a.time.compareTo(b.time));
     for (final item in items) {
@@ -666,13 +678,53 @@ final class MangaOfflineStore {
       }
     }
     await _flushEvictions();
-  }
+  });
 
-  Future<void> _flushEvictions({String? replacing}) async {
+  Future<int> _flushEvictions({String? replacing, bool measure = false}) async {
+    if (_evicted.isEmpty || !await _hasCacheDirectory()) return 0;
+    var bytes = 0;
     while (_evicted.isNotEmpty) {
-      if (_evicted.last.path != replacing) await _delete(_evicted.last.path);
+      final file = _evicted.last;
+      if (file.path != replacing && await localType(file.path) == FileSystemEntityType.file) {
+        if (measure) bytes += await file.length();
+        await file.delete();
+      }
       _evicted.removeLast();
     }
+    return bytes;
+  }
+
+  Future<int> setPageCacheLimit(int limitBytes) => _cacheLock.synchronized(() async {
+    _lru.resize(limitBytes.clamp(0, maxPageCacheLimit));
+    return _flushEvictions(measure: true);
+  });
+
+  /// 退出阅读器时锁外流式筛选。只对候选逐项加锁，复核路径、租约和命中时更新的修改时间。
+  Future<int> pruneExpiredPageCache({Duration maxAge = _cacheMaxAge}) async {
+    if (maxAge.isNegative) throw ArgumentError.value(maxAge, 'maxAge');
+    if (!await _hasCacheDirectory()) return 0;
+    final cutoff = DateTime.now().toUtc().subtract(maxAge);
+    var bytes = 0;
+    await for (final file in _cache.list(followLinks: false)) {
+      if (file is! File) continue;
+      final key = p.basename(file.path);
+      final temp = key.endsWith('.tmp');
+      if (!temp && (!_cacheName.hasMatch(key) || !(await file.stat()).modified.isBefore(cutoff))) continue;
+      bytes += await _cacheLock.synchronized(() async {
+        if (_pins.containsKey(key) || !await _hasCacheDirectory() ||
+            await localType(file.path) != FileSystemEntityType.file) {
+          return 0;
+        }
+        final stat = await file.stat();
+        if (!temp && !stat.modified.isBefore(cutoff)) return 0;
+        await file.delete();
+        _lru.remove(key);
+        // 文件已回收，保留此前失败且待清理的其他条目。
+        if (_evicted.isNotEmpty && _evicted.last.path == file.path) _evicted.removeLast();
+        return stat.size;
+      });
+    }
+    return bytes;
   }
 
   // 与读图的命中、落盘使用同一把锁。在读租约仍需从原路径解码，保留到下次清理。
@@ -704,10 +756,8 @@ final class MangaOfflineStore {
         _lru.unpin(key);
         if (_pins.update(key, (count) => count - 1) != 0) return;
         _pins.remove(key);
-        if (_retired.remove(key)) {
-          _lru.remove(key);
-          await _flushEvictions();
-        }
+        if (_retired.remove(key)) _lru.remove(key);
+        await _flushEvictions();
       }),
     );
   }
@@ -748,8 +798,9 @@ final class MangaOfflineStore {
       await checkLocalDirectory(_staging);
       final temp = staged = await _temporaryPage(_staging, bytes);
       await _verify(temp.path, cancel, download: false);
-      if (!incognito && bytes.length <= _cacheLimit) {
+      if (!incognito) {
         final cached = await _cacheLock.synchronized(() async {
+          if (bytes.length > _lru.maxBytes) return null;
           // 晚到的旧重试只交付临时副本，不得覆盖新请求的结果。
           if (refresh != null && refresh != _refreshing[id]) return null;
           final hit = forceRefresh ? null : await _hit(id);

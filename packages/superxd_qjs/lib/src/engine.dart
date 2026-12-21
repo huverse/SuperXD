@@ -358,6 +358,9 @@ class FlutterQjs {
   Duration get executionTime =>
       Duration(microseconds: _rt == null ? 0 : jsExecutionMicroseconds(_rt!));
 
+  /// Set by either the native deadline or a host interrupt, never by JS errors.
+  bool get wasInterrupted => _rt != null && jsWasInterrupted(_rt!) != 0;
+
   /// Evaluate js script.
   T evaluate<T>(String command, {String? name, int? evalFlags}) {
     _ensureEngine();

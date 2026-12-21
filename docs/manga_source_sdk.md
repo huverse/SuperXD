@@ -102,7 +102,7 @@ dart run tool/manga_runner.dart "$DEMO"
 - 筛选和偏好都可加 `optionLabels` 和 `hint`。显示名的键必须在 `options` 中，每个显示名为 1 至 64 个字符。没有映射的选项显示原值。`hint` 在控件下方显示，最多 160 个字符。两者都用单行纯文本，禁止控制字符与 HTML。提交、保存和校验始终使用原值，例如用户看到“连载中”，脚本收到 `input.filters.status === 'on'`。
 - `network` 最多 32 条，每条由公网 HTTPS 源、路径前缀、方法列表和用途组成。`pathPrefix` 按完整路径段匹配，`/books` 可访问 `/books/1`，不能访问 `/bookstore`。`metadata` 可用 GET 或 POST，`image` 要允许 GET。
 - `includeSubdomains` 默认为 `false`。开启后同时授权原主机与其子域名，端口必须相同。不要在 `origin` 写星号。IP、单标签主机不能开启。对于 `manga_plugin_models.dart` 中列出的公共或共享后缀，后缀前至少再限定两级域名。每次重定向仍须命中规则，升级时扩大授权需用户确认。
-- `pacing` 是整个扩展共享的滑动窗口。`requests` 取 1 至 100，`windowMs` 取 100 至 600000，默认每 1000 毫秒 4 次。图片、封面和重定向都计入。普通请求达到上限返回 `rateLimited`。自动封面请求会在时限内排队，为手动浏览留出额度。
+- `pacing` 是整个扩展共享的滑动窗口。`requests` 取 1 至 100，`windowMs` 取 100 至 600000，默认每 1000 毫秒 4 次。图片、封面和重定向都计入。普通请求达到上限返回 `rateLimited`。同次 `chapters` 调用的后续 GET 可在剩余时限内排队等窗口开放。自动封面请求会提前排队，为手动浏览留出额度。HTTP 429 不自动重试。
 
 ### 请求头授权
 
@@ -116,15 +116,15 @@ dart run tool/manga_runner.dart "$DEMO"
 ## QuickJS 调用约定
 
 - 脚本调用一次 `defineMangaSource({…})`。每个方法同步接收 `(input, state)`，`input.source` 为 `stableId`，`input.preferences` 为普通偏好。每步重建引擎，不能跨步保存全局状态或 DOM 句柄。禁用 `eval` 与 `Function`，不返回 Promise。
-- `chapters` 每次调用最多 24 步、20 次 HTTP 请求，其他入口最多 10 步、8 次请求。重定向逐跳计数，仍受 `pacing` 限制。单步计算最多 90 毫秒，累计计算预算 1 秒，含等待总时限 45 秒。堆 32 MiB，栈 1 MiB。每步返回以下四类 JSON 对象之一。
+- `chapters` 每次调用最多 24 步、20 次 HTTP 请求，其他入口最多 10 步、8 次请求。重定向逐跳计数，仍受 `pacing` 限制。单步计算最多 300 毫秒，累计计算预算为普通入口 2 秒、`chapters` 4 秒，含等待总时限 45 秒。教务抢占后宿主最多重算当前步骤两次，已用计算时间仍计入总预算，沿用原输入与续跑状态，不重发 HTTP。堆 32 MiB，栈 1 MiB。每步返回以下四类 JSON 对象之一。
 
 1. `{type:"NeedHttp",plan:{method,uri,headers,body,responseEncoding},continuation}` 发起元数据请求。`uri` 是绝对地址。`headers`、`body`、`responseEncoding` 可省略，仅 POST 可带字符串正文，最多 64 KiB。`continuation` 是可 JSON 序列化的状态，编码为 UTF-8 JSON 后最多 64 KiB。长篇分页时只保存必要的章节字段和游标。首次 `state` 为 `null`，响应后宿主再次调用同一方法并传入这份状态。
 2. `{type:"Done",value}` 返回入口结果。整步输出的 UTF-8 JSON 最多 2 MiB。
 3. `{type:"Fail",code:"corrupt"}` 结束本次调用。`code` 使用 `MangaErrorCode` 枚举名，例如 `unauthorized`、`restricted`、`rateLimited`、`corrupt`。
 4. `{type:"NeedInteraction",handle:"verify_1"}` 要求用户手动验证。`handle` 匹配 `[a-zA-Z0-9_:.~-]{1,128}`。验证入口取自获授权的 GET 元数据规则。符合联网策略的前台操作完成验证后可重跑一次，同一操作通过 `input.interaction` 收到标记。脚本读不到会话 Cookie。
 
-- `input.response` 给出 `status`、最终 `uri`、字符串 `body` 和 `headers`。响应体上限 2 MiB。`responseEncoding` 默认 `utf-8` 严格解码，`utf-8-lossy` 替换非法序列，`latin1` 按单字节解码，`base64` 保留二进制信息。响应头只透出 `content-type`、`date`、`etag`、`last-modified`、`retry-after`、`x-total-count`、`x-page`、`x-pages` 中存在的项。HTTP 429 仍由宿主处理冷却并返回 `rateLimited`。
-- 应用同步一本书时，`details` 和 `chapters` 共用本轮成功的元数据 GET。完整 URI、规范化后的请求头（头名忽略大小写，值区分大小写）和 `responseEncoding` 都相同时才复用。命中仍检查权限，不重复请求或扣限频额度。只收未跳转、完整且通过验证页检查的 2xx，单个响应体最多 2 MiB，合计最多 16 MiB。POST、限流和失败响应不复用。同步结束即释放，下一次重新获取。独立的 CLI 调用各自发请求。
+- `input.response` 给出 `status`、最终 `uri`、字符串 `body` 和 `headers`。元数据响应体上限 4 MiB。完整输入 JSON 经转义后最多 5 × 1024² 个 UTF-16 码元，使用 Base64 时应计入编码膨胀。`responseEncoding` 默认 `utf-8` 严格解码，`utf-8-lossy` 替换非法序列，`latin1` 按单字节解码，`base64` 保留二进制信息。响应头只透出 `content-type`、`date`、`etag`、`last-modified`、`retry-after`、`x-total-count`、`x-page`、`x-pages` 中存在的项。HTTP 429 仍由宿主处理冷却并返回 `rateLimited`。
+- 应用同步一本书时，`details` 和 `chapters` 共用本轮成功的元数据 GET。完整 URI、规范化后的请求头（头名忽略大小写，值区分大小写）和 `responseEncoding` 都相同时才复用。命中仍检查权限，不重复请求或扣限频额度。只收未跳转、完整且通过验证页检查的 2xx，单个响应体最多 4 MiB，合计最多 16 MiB。POST、限流和失败响应不复用。同步结束即释放，下一次重新获取。独立的 CLI 调用各自发请求。
 
 ## 入口输入与 Done.value
 

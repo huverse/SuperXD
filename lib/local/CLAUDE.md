@@ -11,7 +11,7 @@
 - manga_tachibk_codec.dart 实现 Gzip 与裸 Protobuf 逐本读写。BackupLimits 限制输入、解压量、单条、元数据、字段数与深度。readMetadata 只作投影，完整预检用 inspect 或 decode。
 - 漫画备份解码回调只可写隔离区，整包校验通过前不得应用。偏好、仓库与签名键均待审，预检不会授权联网、调度或安装。
 - manga_workspace.dart 用 openLocalMangaWorkspace 组合本地源、阅读页、数据库与备份服务，通过注入的端口接入远端和离线章节。sourceFilters 仅转交网关，不持久化动态筛选。工作区位于应用支持目录的 toolbox/manga，鸿蒙物理库位于系统数据库目录的同名子目录。两处都随工具清除，不进系统备份或换机迁移。
-- manga_external_cache.dart 用 MangaByteLruCache 管理外部物化文件，容量和数量见 maxBytes、_maxFiles。仅临时保留在读的超额文件，归还后立即回收。原件不参与淘汰。测试见 manga_external_cache_test.dart。
+- manga_external_cache.dart 用 MangaByteLruCache 管理外部物化文件，容量和数量见 maxBytes、_maxFiles。按专用目录计量和清理，临时保留在读的超额文件，归还后立即回收。原件不参与淘汰。测试见 manga_external_cache_test.dart。
 - manga_external_local.dart 按层枚举外部 local，合并私有书目。书章同名时外部优先。归档页数在首次普通开章时补全，目录章逐页借用物化文件。导入仅发布已校验的暂存副本。
 - manga_external_storage_test.dart 覆盖路径、扫描、导入、解码、下载、计量、解除绑定与清除。工作区切换目录时与发布和删除互斥。清除仅撤授权并回收私有数据。
 - manga_plugin_package.dart 用 parseMangaPluginPackage 校验扩展 ZIP 的条目、压缩方式、大小、CRC 与 UTF-8，只接受清单、脚本和许可，原包摘要供签名目录复核。
@@ -33,14 +33,14 @@
 - manga_remote_vault.dart 通过 superxd_manga_remote 保存服务地址、凭据与 OPDS 完整链接，读取失败保留原数据，不回退到明文。删除实例清对应配置，清除工具数据时调用 deleteAll。
 - manga_offline_store.dart 按章将脱敏的 SuperXD-layout.json 写入离线目录或 CBZ，限额见 MangaPageLayouts.maxBytes，随章节回收。manga_reader_codec.dart 由页句柄把相同声明交给原生瓦片解码。
 - 动态解析的布局随暂存页一并校验，单页限额见 maxStagedLayoutBytes。发布时分离原图和布局，读回后继续使用在线页清单的锚点。
-- manga_offline_store.dart 管 staging 暂存、offline 已发布章节和 cache/pages 读图缓存。续传复核页摘要，开库回收孤立文件。缓存上限见 pageCacheLimit 和 _maxCacheEntries，隐身只用随租约释放的暂存。
+- manga_offline_store.dart 管 staging 暂存、offline 已发布章节和 cache/pages 读图缓存。续传复核页摘要，开库回收孤立文件。读图容量由 setPageCacheLimit 即时调整。初始化和退出阅读时依 _cacheMaxAge 回收过期页和临时文件，避让租约。条数见 _maxCacheEntries。隐身只用随租约释放的暂存。
 - 在线预检与阅读器使用同一常规图和巨图预算。手动重试只重取单页，校验后改名替换。旧图有在读租约时交付暂存副本，最后一位归还后回收旧图。
 - CBZ 用 writeCbz，超过 _nativeCbzBytes 时流式写入，避免整章常驻内存。ComicInfo.xml 只含页数，原生复检归档后同盘改名。关闭 CBZ 后按图片目录发布。外部绑定有效时将成品发布到 downloads，不保留私有成品。
 - openChapter 仅排队查询位置与建立会话。每次开章重新枚举，重扫、恢复或关库会取消枚举。最近三章以弱引用复用会话页清单，最后一个阅读租约释放后才能清理章节。
 - 单页导出按探测格式暂存 JPEG、PNG 或 WebP。iOS 保存 WebP 要转 JPEG，巨图在暂存前拒绝。
 - 工作区启动与关闭时收回导入暂存及专属缓存。开库时 SQLite 报损坏则读写报错，仍允许用户在百宝箱确认清除。远端队列对账失败保留本地书架和清除能力，见 manga_database_test.dart 与 manga_download_queue_test.dart。
 - manga_database.dart 管 manga.db。source 存图源，manga 按源与地址识别，chapter 按书与地址识别。category 的默认分类由触发器保护，manga_category 保存用户分类。指定分类和入架在同一事务完成。setChapters 分片提交已读和书签，每批只重算受影响的书。
-- manga_app_pref 只存一份设备级漫画设置。升级按列补齐 manga_update_pref 的 skip_unstarted 和 refresh_metadata。删除分类同步清理入架、更新和自动下载规则中的引用。
+- manga_app_pref.settings 用 JSON 保存一份设备级漫画设置，旧记录缺读图上限时用默认档。升级按列补齐 manga_update_pref 的 skip_unstarted 和 refresh_metadata。删除分类同步清理入架、更新和自动下载规则中的引用。
 - manga_database.dart 分批重建检索字段与书架摘要。unreadDownloads 按选书顺序与队列容量取可下载的未读章。manga_workspace.dart 统计目录占用和清理孤立封面时不跟随符号链接，读图缓存清理交给 manga_offline_store.dart 跳过在读租约。
 - 设置漫画密码锁前先撤下桌面续读信息。开启后，阅读、恢复和 WebDAV 合并都只发布空卡片，关闭密码锁后恢复展示。
 - manga_shelf_insights.dart 管书架概览、图源分组、更新流与迁移历史。升级决策见 _shelfColumns。更新流和未读角标共用校园日界，仅收录入架后抓取的可见章。
@@ -59,9 +59,9 @@
 - 批量归档按章合入同一本书，目录支持平铺图片、单书多章与多书分组。重复章与坏包计入跳过数。续导按落盘目录名选本地书，候选上限见 localMangaTitles。
 - manga_local_epub.dart 以 container.xml 定位 OPF，按 spine 解析图片与 XHTML、SVG 引用，无可用页时按图片名自然排序。拒绝越界路径，累计 XML 和页数上限见 _maxXmlBytes 与 mangaLocalEntries。
 - manga_local_files.dart 拒绝符号链接和路径穿越。MangaImportBudget 让同次选择的所有书共用 mangaLocalImportLimit，批量归档与文件夹受 mangaPickFileLimit 限制。单书扫描按 mangaLocalEntries、mangaScanTextLimit 限制条目和文本，超限保留原库记录。
-- manga_local_cover.dart 按文件头识别封面，原件保留上限见 mangaCoverLimit。巨图或过大文件取起始区域生成有界 PNG 缩略图。更换后清理旧图，每书各用一张探测和自定义封面，迁源快照引用的旧图延迟清理。
-- manga_cover_cache.dart 将远端封面在原生工作线程探测并解码为有界 PNG，缓存于 cache/manga_cover_cache，按修改时间恢复 LRU。容量、条数与输入上限见 maxBytes、_maxEntries 和 maxCoverBytes。保存到书库时只填补空封面，清缓存不动书库副本。
-- manga_workspace.dart 统计封面占用时包含远端缩略图，清理读图页或孤立封面时同步取消并回收缩略图。并发与回收测试见 manga_gateway_workspace_test.dart。
+- manga_local_cover.dart 按文件头识别封面，原件保留上限见 mangaCoverLimit。巨图或过大文件取起始区域生成有界缩略图。encodeMangaCoverPreview 供本地和远端共用，全不透明用 JPEG，含透明像素用 PNG。更换后清理旧图，每书各用一张探测和自定义封面，迁源快照引用的旧图延迟清理。
+- manga_cover_cache.dart 将远端封面在原生工作线程探测并缩小，兼容旧 PNG，缓存于 cache/manga_cover_cache，按修改时间恢复 LRU。容量、条数与输入上限见 maxBytes、_maxEntries 和 maxCoverBytes。保存到书库时只填补空封面，清缓存不动书库副本。
+- manga_workspace.dart 分开清理读图页与外部物化副本、远端缩略图与无引用封面。manga_database.dart 按物理路径统计主库、WAL 和 SHM，compactDatabase 在工作区写锁内执行检查点与 VACUUM。
 - manga_local_metadata.dart 解析 ComicInfo.xml 与 details.json，大小上限见 MangaLocalMetadata.maxBytes，拒绝文档类型声明与外部实体。归档内文件由 MangaNativeArchiveAdapter.readEntry 在租约内读取。
 - manga_local_store.dart 按书名目录和章节相对路径更新本地源、汉化组与摘要。续导在同书事务内分页归并章序，临时表 local_chapter_order 用完即回收。重扫保留缺失章节、进度、书签、笔记和分类。
 - manga_backup_service.dart 暂存并预检备份，核对文件摘要与书库代次。影子库用唯一文件名，避免鸿蒙复用主库连接。影子事务完成合并和完整性检查后关库替换，保留 .bak 供失败或中断后回滚。
@@ -178,7 +178,8 @@
 - manga_tachibk_codec_test.dart 验证流式互操作、历史字段与默认值、损坏和超限输入。有 protoc 时交叉核对线格式。
 - manga_heatmap_test.dart 验证迁移回填、日界、连续阅读与强度、进度和追踪意向的原子性及隐身零写入。
 - manga_database_test.dart 验证分类入架、摘要、远端换组与跨批回滚、汉化组筛选、偏好、历史与章节检索、旧库回填、仓库公钥迁移与损坏、图源状态回收、更新日界、离线续读与迁源撤销。
-- manga_settings_test.dart 验证设置升级与回读、侧车兼容、密码与同步密钥隔离、存储统计与清理、索引和摘要重建及图源验证会话清除。
+- manga_offline_store_test.dart 守护读图缩容、在读租约、过期与临时页回收、链接隔离和已发布 CBZ。
+- manga_settings_test.dart 验证设置升级与回读、缓存档位与独立清理、数据库占用和回收、侧车兼容、密码与同步密钥隔离、存储统计与清理、索引和摘要重建及图源验证会话清除。
 - manga_local_source_test.dart 用真实归档与图片夹具验证导入、元数据、封面、安全边界和重扫保留进度。
 - manga_local_import_test.dart 验证批量归档、三种目录布局、续导判重、失败清理和移除来源后的原页读取。
 - manga_backup_restore_test.dart 验证合并与重放、审查隔离、影子库替换与失败回滚、导出往返、扩展授权隔离与私有备份校验轮换。

@@ -219,9 +219,19 @@ void _settings() {
           expect((await tester.resolve(workspace.maintenancePreferences())).wifiOnly, isFalse);
         case '数据与存储':
           await tester.see(find.text('总计'));
+          await reveal('数据库');
+          expect(find.text('数据库'), findsOneWidget);
+          await reveal('读图缓存上限');
+          expect(find.text('128 MiB'), findsOneWidget);
+          await tester.tapWhenReady(find.text('读图缓存上限'));
+          await tester.tapWhenReady(find.text('64 MiB'));
+          await tester.see(find.text('64 MiB'));
+          expect((await tester.resolve(workspace.moduleSettings())).pageCacheLimitMb, 64);
           await reveal('清理读图页缓存');
           await tester.tapWhenReady(find.text('清理读图页缓存'));
           await tester.see(find.text('已释放 0 B'));
+          await reveal('清理封面缓存');
+          await reveal('回收数据库空间');
         case '安全与隐私':
           await tester.tapWhenReady(find.text(first));
           await tester.tapWhenReady(find.text('漫画全程开启'));
