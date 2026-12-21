@@ -720,7 +720,7 @@ void _integration() {
     expect(updated.readCount, 0);
   });
 
-  checkPage('按章节名搜索历史，整本重置后不再回退到更早章节', (tester) async {
+  checkPage('按章节名搜索历史，单条删除默认移除本书全部历史不再回退', (tester) async {
     await open(tester);
     await _tap(tester, find.text('历史'));
     await _see(tester, find.text(_part2));
@@ -732,21 +732,22 @@ void _integration() {
     await tester.pump(const Duration(milliseconds: 300));
     await _see(tester, find.text(_part2));
     await _tap(tester, find.byTooltip('收起搜索'));
-    await _tap(tester, find.byTooltip('历史操作'));
-    await _tap(tester, find.text('重置本书历史'));
-    await _tap(tester, find.text('重置'));
+    await _tap(tester, find.byTooltip('删除历史'));
+    await _see(tester, find.text('删除这条历史？'));
+    await _tap(tester, find.text('删除'));
     await _see(tester, find.text('还没有阅读历史'));
     expect(await _resolve(tester, service().workspace.history()), isEmpty);
   });
 
-  checkPage('历史从本书最近一章回退到上一章，清空前可取消', (tester) async {
+  checkPage('历史可取消勾选仅删本章回退，清空前可取消', (tester) async {
     await open(tester);
     await _tap(tester, find.text('历史'));
     await _see(tester, find.text(_part2));
-    await _tap(tester, find.byTooltip('历史操作'));
-    await _tap(tester, find.text('重置本章历史'));
-    await _see(tester, find.textContaining('保留阅读时长'));
-    await _tap(tester, find.text('重置'));
+    await _tap(tester, find.byTooltip('删除历史'));
+    await _see(tester, find.textContaining('阅读时长不变'));
+    await _tap(tester, find.text('删除本书全部历史'));
+    await _see(tester, find.textContaining('仅从阅读历史移除「$_part2」'));
+    await _tap(tester, find.text('删除'));
     await _see(tester, find.text(_part));
     expect(find.text(_part2), findsNothing);
     await _tap(tester, find.byTooltip('清空历史'));
@@ -755,6 +756,48 @@ void _integration() {
     await _tap(tester, find.byTooltip('清空历史'));
     await _tap(tester, find.text('清空'));
     await _see(tester, find.text('还没有阅读历史'));
+  });
+
+  checkPage('多条历史可按行删除或长按单独移除，不影响其他漫画', (tester) async {
+    await tester.runAsync(() async {
+      final books = Backup(
+        backupManga: [
+          BackupManga(
+            source: MihonSourceId.local,
+            url: 'star',
+            title: _title,
+            chapters: [BackupChapter(url: 'star/1', name: _part, chapterNumber: 1, sourceOrder: 1)],
+            history: const [BackupHistory(url: 'star/1', lastRead: 1700000000000, readDuration: 1200)],
+          ),
+          BackupManga(
+            source: MihonSourceId.local,
+            url: 'sea',
+            title: _other,
+            chapters: [BackupChapter(url: 'sea/1', name: _part2, chapterNumber: 1, sourceOrder: 1)],
+            history: const [BackupHistory(url: 'sea/1', lastRead: 1700200000000, readDuration: 800)],
+          ),
+        ],
+      );
+      await _codec.encode(books).pipe(backup.openWrite());
+    });
+    await open(tester);
+    await _tap(tester, find.text('历史'));
+    await _see(tester, find.text(_other));
+    await _see(tester, find.text(_title));
+    await _tap(tester, find.byTooltip('删除历史').first);
+    await _see(tester, find.textContaining('将从阅读历史移除「$_other」'));
+    await _tap(tester, find.text('删除'));
+    await _until(tester, () => find.text(_other).evaluate().isEmpty, '等待移除第一条历史');
+    expect(find.text(_title), findsOneWidget);
+    await tester.longPress(find.text(_title));
+    await _see(tester, find.text('删除这条历史？'));
+    await _tap(tester, find.text('取消'));
+    expect(find.text(_title), findsOneWidget);
+    await tester.longPress(find.text(_title));
+    await _see(tester, find.text('删除这条历史？'));
+    await _tap(tester, find.text('删除'));
+    await _see(tester, find.text('还没有阅读历史'));
+    expect(await _resolve(tester, service().workspace.history()), isEmpty);
   });
 
   checkPage('默认分类受保护，用户分类可新建、重命名、调序及删除', (tester) async {
