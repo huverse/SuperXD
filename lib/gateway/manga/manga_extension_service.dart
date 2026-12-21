@@ -818,7 +818,10 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
     MangaRemotePageItem page, {
     required MangaPurpose purpose,
     Future<void>? cancel,
-  }) => executor.image(_request(purpose, cancel), package, source, page.uri, headers: page.headers);
+  }) => _image(_request(purpose, cancel), page);
+
+  Future<Uint8List> _image(MangaRequest request, MangaRemotePageItem page) =>
+      executor.image(request, package, source, page.uri, headers: page.headers, decrypt: page.decrypt);
 
   @override
   Future<Uint8List> page(
@@ -828,7 +831,7 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
   }) async {
     final request = _request(purpose, cancel);
     final resolved = await executor.resolveImage(request, package, source, page, preferences: preferences);
-    return executor.image(request, package, source, resolved.uri, headers: resolved.headers);
+    return _image(request, resolved);
   }
 
   // 封面声明已经给出最终地址，不调用仅针对章节页的 resolveImage。

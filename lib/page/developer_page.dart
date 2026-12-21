@@ -24,6 +24,7 @@ import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_segmented.dart';
@@ -701,7 +702,7 @@ class _OhosTabBarComparePageState extends State<_OhosTabBarComparePage> {
   bool _useNativeHds = true;
   bool _privacyOn = false;
   int _selected = 0;
-  double _nativeHeight = 96;
+  double _nativeHeight = NativeTabBar.hdsHeight;
   String? _probeStatus;
 
   @override
@@ -748,7 +749,7 @@ class _OhosTabBarComparePageState extends State<_OhosTabBarComparePage> {
 
   Widget _content(BuildContext context) {
     final palette = CampusPalette.of(context);
-    final bottomPad = MediaQuery.paddingOf(context).bottom;
+    final reserved = CampusFloatingBar.reservedOf(context, nativeHeight: _useNativeHds ? _nativeHeight : null);
     return CampusPrivacyGuard(
       enabled: _privacyOn,
       child: Scaffold(
@@ -761,7 +762,7 @@ class _OhosTabBarComparePageState extends State<_OhosTabBarComparePage> {
             Positioned.fill(
               child: CampusScrollFade(
                 child: ListView(
-                  padding: EdgeInsets.fromLTRB(16, 12, 16, (_useNativeHds ? _nativeHeight : DragNavigationBar.heightOf(context) + bottomPad + 24) + 24),
+                  padding: EdgeInsets.fromLTRB(16, 12, 16, reserved),
                   children: [
                     CampusSegmented<bool>(
                       values: const [true, false],
@@ -856,20 +857,14 @@ class _OhosTabBarComparePageState extends State<_OhosTabBarComparePage> {
                 ),
               )
             else
-              Positioned(
-                left: 16,
-                right: 16,
-                bottom: bottomPad + 12,
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 620),
-                    child: DragNavigationBar(
-                      selected: _selected,
-                      badges: const [0, 0, 3, 0],
-                      dots: const [false, false, false, true],
-                      onSelected: (index) => setState(() => _selected = index),
-                    ),
-                  ),
+              CampusFloatingBar(
+                count: _labels.length,
+                keyboard: MediaQuery.viewInsetsOf(context).bottom > 0,
+                child: DragNavigationBar(
+                  selected: _selected,
+                  badges: const [0, 0, 3, 0],
+                  dots: const [false, false, false, true],
+                  onSelected: (index) => setState(() => _selected = index),
                 ),
               ),
           ],

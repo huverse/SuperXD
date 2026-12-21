@@ -34,7 +34,7 @@ class ShellPage extends StatelessWidget {
     return ListenableBuilder(
       listenable: campusOhos ? Listenable.merge([campusOhosApiChanges, _nativeBarHeight]) : _nativeBarHeight,
       builder: (context, _) => _layout(context, nativeHeight: campusSystemTabBar
-          ? (_nativeBarHeight.value ?? 49 + MediaQuery.paddingOf(context).bottom)
+          ? (_nativeBarHeight.value ?? (campusOhos ? NativeTabBar.hdsHeight : 49 + MediaQuery.paddingOf(context).bottom))
           : null),
     );
   }
@@ -43,11 +43,7 @@ class ShellPage extends StatelessWidget {
     final permanent = campusOhos && drawer != null && MediaQuery.sizeOf(context).width >= 840;
     if (permanent) nativeHeight = null;
     final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
-    final barHeight = DragNavigationBar.heightOf(context) + 8;
-    final bottom = MediaQuery.paddingOf(context).bottom + 12;
-    // 底栏上方都多留 12：回今天胶囊、列表末项同底栏之间的间隙（today_page.dart 10-05 的人工决策：可见间隙约 18dp）；
-    // iOS 原来只留系统底栏的总高，胶囊几乎贴着底栏（10-27 真机截图约 6pt）。
-    final reserved = keyboard ? 0.0 : (nativeHeight ?? barHeight + bottom) + 12;
+    final reserved = CampusFloatingBar.reservedOf(context, nativeHeight: nativeHeight);
     // [人工决策-2026-09-29 04:01:38] 四项底栏悬浮于安全区之上；内容层延伸到玻璃下方透出，底栏占位作为底部安全区交给各页，末项滚到底仍停在底栏上方；拖动仍仅预览，松手提交一次。
     // [人工决策-2026-10-19 17:55:48] 在服务、消息、我的按返回键先回到「今天」，在「今天」再按才退出（用户选定，同 Material 底部导航与 Google 相册、YouTube）。
     // iOS 上底栏是挂在 Flutter 视图上的系统 UITabBar（悬浮、按住拖动的放大镜都由系统做，[人工决策] 见 theme/native_glass.dart），内容照样延伸到栏下、留出栏的总高；
@@ -106,44 +102,23 @@ class ShellPage extends StatelessWidget {
                 )),
               ),
             if (nativeHeight == null)
-              Positioned(
-                left: 16,
-                right: 16,
-                bottom: bottom,
-                child: Offstage(
-                  offstage: keyboard,
-                  child: TickerMode(
-                    enabled: !keyboard,
-                    child: IgnorePointer(
-                      ignoring: keyboard,
-                      child: ExcludeSemantics(
-                        excluding: keyboard,
-                        child: Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 620),
-                            child: CampusToastAnchor(
-                              enabled: !keyboard,
-                              child: _ShellBadges(
-                                social: social,
-                                notes: notes,
-                                builder: (context, unread, dot) => DragNavigationBar(
-                                  selected: navigationShell.currentIndex,
-                                  badges: [0, 0, unread, 0],
-                                  dots: [false, false, false, dot],
-                                  onSelected: (index) {
-                                    if (index != navigationShell.currentIndex) {
-                                      navigationShell.goBranch(index);
-                                    }
-                                  },
-                                  // iOS 16–18 与鸿蒙 API 17–22 用的也是这条自绘底栏，保留再点当前项回首页或滚回顶部；安卓不变。
-                                  onReselected: campusIos || campusOhos ? _reselect : null,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
+              CampusFloatingBar(
+                count: _shellItems.length,
+                keyboard: keyboard,
+                child: _ShellBadges(
+                  social: social,
+                  notes: notes,
+                  builder: (context, unread, dot) => DragNavigationBar(
+                    selected: navigationShell.currentIndex,
+                    badges: [0, 0, unread, 0],
+                    dots: [false, false, false, dot],
+                    onSelected: (index) {
+                      if (index != navigationShell.currentIndex) {
+                        navigationShell.goBranch(index);
+                      }
+                    },
+                    // iOS 16–18 与鸿蒙 API 17–22 用的也是这条自绘底栏，保留再点当前项回首页或滚回顶部；安卓不变。
+                    onReselected: campusIos || campusOhos ? _reselect : null,
                   ),
                 ),
               ),
@@ -264,14 +239,9 @@ class DragNavigationBar extends StatelessWidget {
   // 各项有没有不计数的新内容（小圆点），有角标时不画。
   final List<bool> dots;
 
-  // [人工决策-2026-11-25 23:22:02] 底栏高度不再按字号倍数放大（用户截图：有的手机上底栏过高，要求参考业界规范按最佳实践改）：
-  // 原来栏高 = 72 × 字号倍数，图标 24、留白与选中胶囊的边距跟着一起放大，1.3 倍字号下多出约 20dp、胶囊又高又空。
-  // 现在标准字号下仍是 72，字号变大时只按文字那一行实际多出来的高度长（campusLineGrowth）；文字最多放大到 labelMaxScale 倍，
-  // 同 Material 3 的 NavigationBar（Flutter 源码里同样封顶 1.3，为保持图标为主的层级）与 iOS 底栏（文字不随字号变）。读屏照旧读整项。
-  // [人工决策-2026-11-26 18:13:35] 整栏 80 压到 66（用户 11-26 说底栏偏高，从「保留样子压到 66」「换成 Material 3 现行底栏 64」里选前者）：
-  // 选中胶囊照旧包住图标与文字（同 iOS 26 底栏，拖动透镜不变），只去掉多余留白：胶囊贴着栏的上下沿（玻璃边到胶囊 4）、
-  // 图标与文字间距 4 改 2，胶囊里图标与文字上下各留 6。标准字号下栏高 58、加上下各 4 的外边距共 66（原来 72 + 8 = 80）；
-  // Material 3 现行底栏容器是 64（Compose 的 NavigationBarTokens.ContainerHeight，旧的高底栏 80），我们的文字是 14 号（它是 12），所以多 2。
+  // [人工决策-2026-11-25 23:22:02] 只按文字行的实际增高补高度，字号上限 1.3 倍，图标与留白固定。
+  // [人工决策-2026-11-26 18:13:35] 整栏从 80 压到 66，后续尺寸见下条。
+  // [人工决策-2026-12-20 22:57:53] 主壳与漫画自绘底栏对齐鸿蒙，标准外高 56，标签 11，角标 10。内容另留 12，尺寸和位置见 CampusNavigationBar。
   static const labelMaxScale = CampusNavigationBar.labelMaxScale;
   static const labelStyle = CampusNavigationBar.labelStyle;
   static double heightOf(BuildContext context) => CampusNavigationBar.heightOf(context);

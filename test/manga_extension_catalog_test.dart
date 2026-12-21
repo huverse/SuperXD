@@ -559,6 +559,108 @@ defineMangaSource({
       expect(images.last.headers['accept'], 'image/png');
     });
 
+    for (final resolve in [false, true]) {
+      test('${resolve ? 'resolveImage' : 'pages'} 的 AES-CBC 页与明文页在线可读，离线 CBZ 不依赖扩展', () async {
+        // OpenSSL enc -aes-256-cbc 加密合成的 page.png。UTF-8「合成测试」补零至 32 字节，前缀 IV 为 00 至 0f。
+        final encrypted = base64Decode(
+          'AAECAwQFBgcICQoLDA0ODxaJlIKUCrk0B6tHBqBJIBcQ4n8rgbJklTfnlLsOo8eG'
+          'OaLJ5QBuC3smJbNDInl3d4v2JVkENmodBRIcmUo2l6l7g2FvyWdxtKH4ySOv5Lf/'
+          'l0Yive51pcAk9aOrH0kTqNswXnqVAKQHE7BL/ezXTQMqRLMyN9NzvJNWzRWbJAn4',
+        );
+        final png = await File('test/fixtures/manga_native/page.png').readAsBytes();
+        const cdn = 'https://a.cdn.example.com';
+        const resolver = '''
+  resolveImage: input => done(input.uri.endsWith('/1')
+    ? {url:input.uri, decrypt:{algorithm:'aes-cbc', ivPrefixBytes:16,
+       keyBase64:'5ZCI5oiQ5rWL6K+VAAAAAAAAAAAAAAAAAAAAAAAAAAA='}}
+    : input.uri)
+''';
+        await publish(2, '1.1.0', script: '''
+const done = value => ({type:'Done', value})
+const decrypt = {algorithm:'aes-cbc', ivPrefixBytes:16, key:'合成测试'}
+defineMangaSource({
+  chapters: () => done([{key:'c', title:'第一话'}]),
+  pages: () => done([
+    {url:'$cdn/p/1', decrypt:${resolve ? "{...decrypt, key:'待解析'}" : 'decrypt'}},
+    {url:'$cdn/p/2', decrypt},
+    {url:'$cdn/p/3', decrypt}
+  ]),
+  ${resolve ? resolver : ''}
+})
+''', overrides: {
+          'pacing': {'requests': 30, 'windowMs': 10000},
+          'network': [
+            {'origin': cdn, 'methods': ['GET'], 'purpose': 'image', 'pathPrefix': '/p'},
+          ],
+          'sources': [
+            {'stableId': 'main', 'name': _name, 'language': 'zh', 'rating': 'teen',
+              'capabilities': ['chapters', 'pages', if (resolve) 'resolveImage']},
+          ],
+        });
+        final requests = <String>[];
+        image = (request) {
+          requests.add(request.url.path);
+          return http.Response.bytes(request.url.path == '/p/3' ? png : encrypted, 200);
+        };
+        await workspace.installPlugin(await add(), _id);
+        await workspace.setPluginEnabled(_id, true);
+        final source = (await state()).manifest.sources.single.instanceId;
+        final id = await workspace.syncSourceManga(source, const MangaRemoteMangaItem(id: 'k', title: '合成示例'));
+        final chapter = (await workspace.chapters(id)).single.id;
+        Future<void> read() async {
+          final session = await workspace.openChapter(chapter);
+          try {
+            expect(session.pages, hasLength(3));
+            for (var index = 0; index < 3; index++) {
+              final request = mangaLocalRequest(MangaPurpose.read);
+              final page = await workspace.openReaderPage(chapter, index, request);
+              try {
+                const corner = MangaReaderTileSpec(source: (x: 31, y: 0, width: 1, height: 1));
+                expect((await page.decodeTile(corner, request)).pixels, [10, 200, 80, 255]);
+              } finally {
+                await page.close();
+              }
+            }
+          } finally {
+            await session.onClose!();
+          }
+        }
+
+        await read();
+        const paths = ['/p/1', '/p/2', '/p/3'];
+        expect(requests, paths);
+        final cached = await Directory.fromUri(root.uri.resolve('cache/pages/')).list().toList();
+        expect(cached, hasLength(3));
+        for (final file in cached) {
+          expect(await File(file.path).readAsBytes(), png);
+        }
+        await read();
+        expect(requests, paths, reason: '再次打开复用已经验图的明文缓存');
+        final published = workspace.watchDownloads().firstWhere(
+          (tasks) => tasks.any((task) => task.chapterId == chapter && !task.running),
+        );
+        await workspace.enqueueDownloads([chapter]);
+        expect((await published.timeout(const Duration(seconds: 10))).single.status, MangaDownloadStatus.published);
+        expect(requests, [...paths, ...paths]);
+        final offline = Directory.fromUri(root.uri.resolve('offline/'));
+        final cbz = await offline.list().single;
+        expect(cbz.path, endsWith('.cbz'));
+        final archive = ZipDecoder().decodeBytes(await File(cbz.path).readAsBytes(), verify: true);
+        final metadata = archive.files.where((entry) => !entry.name.endsWith('.png')).single;
+        expect(metadata.name, 'ComicInfo.xml');
+        expect(utf8.decode(metadata.content), isNot(contains('合成测试')));
+        final images = archive.files.where((entry) => entry.name.endsWith('.png'));
+        expect(images, hasLength(3));
+        for (final entry in images) {
+          expect(entry.content, png);
+        }
+        await workspace.uninstallPlugin(_id);
+        await workspace.clearPageCache();
+        await read();
+        expect(requests, [...paths, ...paths]);
+      });
+    }
+
     test('篡改、长度不符或最低构建不满足均不能安装', () async {
       final id = await add();
       package[12] ^= 1;

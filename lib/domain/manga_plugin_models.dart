@@ -788,10 +788,13 @@ final class MangaPluginManifest {
   MangaRemotePageItem decodePage(Object? value) {
     try {
       final ref = decodeCover(value) ?? _invalid();
-      final layout = value is Map<String, Object?> && value.containsKey('descramble')
-          ? MangaImageDescrambleSpec.fromJson(value['descramble'])
-          : null;
-      return MangaRemotePageItem(uri: ref.uri, headers: ref.headers, descramble: layout);
+      final data = value is Map<String, Object?> ? value : const <String, Object?>{};
+      return MangaRemotePageItem(
+        uri: ref.uri,
+        headers: ref.headers,
+        decrypt: data.containsKey('decrypt') ? MangaImageDecryptSpec.fromJson(data['decrypt']) : null,
+        descramble: data.containsKey('descramble') ? MangaImageDescrambleSpec.fromJson(data['descramble']) : null,
+      );
     } on FormatException {
       throw const MangaRemoteException('扩展返回的漫画页无效', code: MangaErrorCode.corrupt);
     }

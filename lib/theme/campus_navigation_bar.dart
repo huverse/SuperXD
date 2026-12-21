@@ -14,6 +14,7 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/glass_panel.dart';
 
@@ -39,9 +40,84 @@ class CampusNavItem {
   // 接在栏目名后的读屏提示。默认读出未读总数或新内容提示。
   final String? semanticHint;
 
+  // 父页面切换分支时可能重建相同的栏目数据，内容没变的页签继续复用。
+  (String, IconData, IconData?, int, bool, Color?, String?) get _content =>
+      (label, icon, selectedIcon, badge, dot, dotColor, semanticHint);
+
   String get _semanticLabel {
     final hint = semanticHint ?? (badge > 0 ? '$badge 条未读' : dot ? '有新的' : null);
     return hint == null ? label : '$label，$hint';
+  }
+}
+
+// 主壳、漫画和鸿蒙对比页都按实际内容区宽度居中。键盘弹出时保留栏的状态，撤下提示条锚点。
+class CampusFloatingBar extends StatelessWidget {
+  const CampusFloatingBar({super.key, required this.count, required this.child, required this.keyboard, this.replacement = false});
+
+  final int count;
+  final Widget child;
+  final bool replacement;
+  // 用外层数据，Scaffold 会从 body 的 MediaQuery 移去键盘高度。
+  final bool keyboard;
+
+  static double reservedOf(BuildContext context, {double? nativeHeight}) {
+    if (MediaQuery.viewInsetsOf(context).bottom > 0) return 0;
+    return (nativeHeight ?? CampusNavigationBar.heightOf(context) + CampusNavigationBar.bottomOffsetOf(context)) + CampusGap.medium;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Positioned.fill(
+      child: Offstage(
+        offstage: keyboard,
+        child: TickerMode(
+          enabled: !keyboard,
+          child: Stack(
+            children: [
+              const CampusBottomBarMask(),
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: CampusNavigationBar.bottomOffsetOf(context),
+                child: LayoutBuilder(builder: (context, constraints) => Center(
+                  child: SizedBox(
+                    width: CampusNavigationBar.widthOf(context, availableWidth: constraints.maxWidth, count: count, replacement: replacement),
+                    child: CampusToastAnchor(enabled: !keyboard, child: child),
+                  ),
+                )),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// 悬浮栏下方的托底只混合主题背景色，滚动和点击交给下面的页面。
+class CampusBottomBarMask extends StatelessWidget {
+  const CampusBottomBarMask({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final color = CampusPalette.of(context).backgroundBottom;
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 0,
+      height: 92,
+      child: IgnorePointer(
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [color.withValues(alpha: 0), color.withValues(alpha: .42), color.withValues(alpha: .72)],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -66,11 +142,36 @@ class CampusNavigationBar extends StatefulWidget {
   final bool showReplacement;
 
   static const labelMaxScale = 1.3;
-  // 底栏文字：行高写明（同正文 20/14），壳层（在 Scaffold 外面）与栏里量出来的才一样。
-  static const labelStyle = TextStyle(fontSize: CampusFontSize.secondary, height: 20 / 14);
-  // 一栏的高（不含上下各 4 的外边距），壳层按它给各页留出底部安全区。
-  static double heightOf(BuildContext context) =>
-      (58 + campusLineGrowth(context, style: labelStyle, textScaler: MediaQuery.textScalerOf(context).clamp(maxScaleFactor: labelMaxScale))).ceilToDouble();
+  static const iconSize = 22.0;
+  static const iconLabelGap = 3.0;
+  static const labelStyle = TextStyle(fontSize: CampusFontSize.navLabel, height: 14 / 11);
+  static const _insets = EdgeInsets.symmetric(horizontal: 8, vertical: 3);
+
+  // 包含上下内边距的跑道外高。只让文字增高，图标、留白和基础触区不跟着缩放。
+  static double heightOf(BuildContext context) {
+    final growth = campusLineGrowth(
+      context,
+      style: labelStyle,
+      textScaler: MediaQuery.textScalerOf(context).clamp(maxScaleFactor: labelMaxScale),
+    );
+    return 56 + math.max(0.0, growth).ceilToDouble();
+  }
+
+  static double widthOf(
+    BuildContext context, {
+    required double availableWidth,
+    required int count,
+    bool replacement = false,
+  }) {
+    final compact = !replacement && count <= 4;
+    final enlarged = MediaQuery.textScalerOf(context).scale(CampusFontSize.navLabel) > CampusFontSize.navLabel;
+    final margin = compact && !enlarged ? CampusGap.section : CampusGap.large;
+    final maxWidth = replacement ? 620.0 : (compact ? 328.0 : 376.0);
+    return (availableWidth - 2 * margin).clamp(0.0, maxWidth);
+  }
+
+  static double bottomOffsetOf(BuildContext context) =>
+      math.max(MediaQuery.paddingOf(context).bottom + CampusGap.small, 22.0);
 
   @override
   State<CampusNavigationBar> createState() => _CampusNavigationBarState();
@@ -85,7 +186,7 @@ class _CampusNavigationBarState extends State<CampusNavigationBar>
   int get _last => _count - 1;
   final _barKey = GlobalKey();
   late AnimationController _position;
-  late Listenable _jellyShellListenable;
+  late final _jellyShellListenable = Listenable.merge([_jellyPress, _pullX, _pullY, _velocity]);
 
   void _initSlots() {
     assert(_count > 0 && widget.selected >= 0 && widget.selected < _count);
@@ -95,7 +196,21 @@ class _CampusNavigationBarState extends State<CampusNavigationBar>
       upperBound: _last.toDouble(),
       value: widget.selected.toDouble(),
     )..addListener(_onPositionChanged);
-    _jellyShellListenable = Listenable.merge([_jellyPress, _pullX, _pullY, _velocity, _position]);
+    _activeTab = widget.selected;
+    _activeSlots = List.generate(_count, (index) => ValueNotifier(index == _activeTab));
+    _tabs = List.generate(_count, _slot);
+  }
+
+  Widget _slot(int index) => ValueListenableBuilder<bool>(
+    valueListenable: _activeSlots[index],
+    builder: (context, active, _) => _tab(widget.items[index], index, active, CampusPalette.of(context)),
+  );
+
+  void _disposeSlots() {
+    _position.dispose();
+    for (final slot in _activeSlots) {
+      slot.dispose();
+    }
   }
 
   // 点光源亮度进度：触指即刻柔和亮起，松手吸附回落时平滑消散。
@@ -121,7 +236,9 @@ class _CampusNavigationBarState extends State<CampusNavigationBar>
   final _pointerOuter = ValueNotifier<Offset?>(null);
   final _tapAnchorOuter = ValueNotifier<Offset?>(null);
   late int _committedIndex = widget.selected;
-  late final _activeTab = ValueNotifier<int>(widget.selected);
+  late int _activeTab;
+  late List<ValueNotifier<bool>> _activeSlots;
+  late List<Widget> _tabs;
   int? _pointer;
   bool _dragging = false;
   bool _held = false;
@@ -150,13 +267,16 @@ class _CampusNavigationBarState extends State<CampusNavigationBar>
 
   Offset _outerAt(Offset global) {
     final box = _barKey.currentContext!.findRenderObject()! as RenderBox;
-    return box.globalToLocal(global) + const Offset(8, 4);
+    return CampusNavigationBar._insets.topLeft + box.globalToLocal(global);
   }
 
   void _syncActiveTab({bool haptic = false}) {
     final next = (_dragging || _held) ? _indexAt(_position.value) : _committedIndex;
-    if (next == _activeTab.value) return;
-    _activeTab.value = next;
+    if (next == _activeTab) return;
+    // 跨槽只更新失活和激活两项，按压动画只驱动激活项的变换。
+    _activeSlots[_activeTab].value = false;
+    _activeSlots[next].value = true;
+    _activeTab = next;
     if (haptic && _dragging) HapticFeedback.selectionClick();
   }
 
@@ -172,10 +292,11 @@ class _CampusNavigationBarState extends State<CampusNavigationBar>
 
   void _updatePull(Offset outer, Size outerSize, {bool immediate = false}) {
     if (outerSize.isEmpty || !_lightEnabled(context)) return;
-    final innerWidth = math.max(1.0, outerSize.width - 16);
+    const insets = CampusNavigationBar._insets;
+    final innerWidth = math.max(1.0, outerSize.width - insets.horizontal);
     final slotWidth = innerWidth / _count;
-    final firstCenter = 8 + .5 * slotWidth;
-    final lastCenter = 8 + (_count - .5) * slotWidth;
+    final firstCenter = insets.left + .5 * slotWidth;
+    final lastCenter = insets.left + (_count - .5) * slotWidth;
     final overX = outer.dx < firstCenter
         ? outer.dx - firstCenter
         : (outer.dx > lastCenter ? outer.dx - lastCenter : 0.0);
@@ -395,10 +516,18 @@ class _CampusNavigationBarState extends State<CampusNavigationBar>
   void didUpdateWidget(CampusNavigationBar oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.items.length != _count) {
-      _position.dispose();
+      _disposeSlots();
       _initSlots();
       _rest();
-    } else if (oldWidget.showReplacement != widget.showReplacement) {
+      return;
+    }
+    for (var index = 0; index < _count; index++) {
+      if ((oldWidget.selected == index) != (widget.selected == index) ||
+          oldWidget.items[index]._content != widget.items[index]._content) {
+        _tabs[index] = _slot(index);
+      }
+    }
+    if (oldWidget.showReplacement != widget.showReplacement) {
       _rest();
     } else if (oldWidget.selected != widget.selected) {
       _holdTimer?.cancel();
@@ -444,9 +573,8 @@ class _CampusNavigationBarState extends State<CampusNavigationBar>
     _velocity.dispose();
     _pointerOuter.dispose();
     _tapAnchorOuter.dispose();
-    _activeTab.dispose();
     WidgetsBinding.instance.removeObserver(this);
-    _position.dispose();
+    _disposeSlots();
     _lift.dispose();
     _jellyPress.dispose();
     _pullX.dispose();
@@ -490,8 +618,8 @@ class _CampusNavigationBarState extends State<CampusNavigationBar>
 
   @override
   Widget build(BuildContext context) {
-    final innerHeight = CampusNavigationBar.heightOf(context);
-    final outerHeight = innerHeight + 8;
+    final outerHeight = CampusNavigationBar.heightOf(context);
+    const insets = CampusNavigationBar._insets;
     final highContrast = MediaQuery.highContrastOf(context);
     return SizedBox(
       height: outerHeight,
@@ -499,7 +627,7 @@ class _CampusNavigationBarState extends State<CampusNavigationBar>
         builder: (context, outerConstraints) {
           final outerWidth = outerConstraints.maxWidth;
           final outerSize = Size(outerWidth, outerHeight);
-          final slotWidth = math.max(1.0, (outerWidth - 16) / _count);
+          final slotWidth = math.max(1.0, (outerWidth - insets.horizontal) / _count);
           final glassShell = GlassPanel(
             edge: GlassEdge.top,
             floating: true,
@@ -560,7 +688,7 @@ class _CampusNavigationBarState extends State<CampusNavigationBar>
                 ),
               ),
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                padding: insets,
                 // 栏里的字（名字与未读角标）最多放大到 labelMaxScale 倍，见主壳的人工决策。
                 child: MediaQuery.withClampedTextScaling(
                   maxScaleFactor: CampusNavigationBar.labelMaxScale,
@@ -571,7 +699,7 @@ class _CampusNavigationBarState extends State<CampusNavigationBar>
                       _held = false;
                       _tapCommitted = false;
                       _lastGlobal = event.position;
-                      final outer = event.localPosition + const Offset(8, 4);
+                      final outer = event.localPosition + insets.topLeft;
                       _pointerOuter.value = outer;
                       _tapAnchorOuter.value = outer;
                       _velocity.value = 0;
@@ -710,16 +838,7 @@ class _CampusNavigationBarState extends State<CampusNavigationBar>
                                 child: child,
                               );
                             },
-                            child: ValueListenableBuilder<int>(
-                              valueListenable: _activeTab,
-                              builder: (context, active, _) {
-                                final palette = CampusPalette.of(context);
-                                return Row(children: [
-                                  for (final (index, item) in widget.items.indexed)
-                                    _tab(item, index, active == index, palette),
-                                ]);
-                              },
-                            ),
+                            child: Row(children: [..._tabs]),
                           ),
                         ],
                       ),
@@ -765,7 +884,7 @@ class _CampusNavigationBarState extends State<CampusNavigationBar>
             _commit(index);
           },
           child: AnimatedBuilder(
-            animation: _jellyPress,
+            animation: active ? _jellyPress : kAlwaysDismissedAnimation,
             builder: (context, tabChild) {
               final raw = active ? _jellyPress.value.clamp(-.18, 1.25) : 0.0;
               final p = raw.abs() < .002 ? 0.0 : raw;
@@ -790,39 +909,41 @@ class _CampusNavigationBarState extends State<CampusNavigationBar>
                       from: item.icon,
                       to: selectedIcon,
                       selected: widget.selected == index,
-                      size: 24,
+                      size: CampusNavigationBar.iconSize,
                       color: color,
                     )
                   else
-                    CampusIcon(item.icon, size: 24, color: color),
+                    CampusIcon(item.icon, size: CampusNavigationBar.iconSize, color: color),
                   if (item.badge > 0)
                     PositionedDirectional(
-                      start: 14,
-                      top: -6,
+                      start: 15,
+                      top: -5,
                       child: ExcludeSemantics(child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 5),
-                        constraints: const BoxConstraints(minWidth: 18),
-                        decoration: BoxDecoration(color: palette.dangerFill, borderRadius: BorderRadius.circular(9)),
+                        padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
+                        constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
+                        alignment: Alignment.center,
+                        decoration: ShapeDecoration(color: palette.dangerFill, shape: const StadiumBorder()),
                         child: Text(
                           item.badge > 99 ? '99+' : '${item.badge}',
                           textAlign: TextAlign.center,
-                          style: const TextStyle(fontSize: CampusFontSize.secondary, height: 1.3, color: Colors.white),
+                          style: const TextStyle(fontSize: CampusFontSize.navBadge, height: 1.2, color: Colors.white),
                         ),
                       )),
                     )
                   else if (item.dot)
                     PositionedDirectional(
-                      start: 20,
+                      start: 18,
                       top: -2,
                       child: SizedBox.square(
-                        dimension: CampusGap.small,
+                        dimension: 7,
                         child: DecoratedBox(decoration: BoxDecoration(color: item.dotColor ?? palette.dangerFill, shape: BoxShape.circle)),
                       ),
                     ),
                 ]),
-                const SizedBox(height: CampusGap.hairline),
+                const SizedBox(height: CampusNavigationBar.iconLabelGap),
                 ExcludeSemantics(child: Text(
                   item.label,
+                  maxLines: 1,
                   style: CampusNavigationBar.labelStyle.copyWith(
                     color: color,
                     fontWeight: active ? FontWeight.w600 : FontWeight.w400,
@@ -916,18 +1037,18 @@ class HarmonyBarLightPainter extends CustomPainter {
   }
 
   Offset centerForSize(Size size) {
-    final innerWidth = math.max(1.0, size.width - 16);
+    const insets = CampusNavigationBar._insets;
+    final innerWidth = math.max(1.0, size.width - insets.horizontal);
     final slotWidth = innerWidth / count;
-    final slotCenter = Offset(8 + (position.value + .5) * slotWidth, size.height * .52);
+    final slotCenter = Offset(insets.left + (position.value + .5) * slotWidth, size.height / 2);
     final live = pointerOuter.value ?? tapAnchorOuter.value;
     final rawX = live?.dx ?? slotCenter.dx;
-    final rawY = live == null
-        ? slotCenter.dy
-        : size.height * .52 + (live.dy - size.height * .52).clamp(-16.0, 16.0) * .45;
+    final reach = size.height * .10;
+    final offsetY = live == null ? 0.0 : ((live.dy - slotCenter.dy) * .45).clamp(-reach, reach);
     final endInset = math.min(size.height * .44, size.width * .25);
     return Offset(
       rawX.clamp(endInset, size.width - endInset),
-      rawY.clamp(size.height * .22, size.height * .80),
+      slotCenter.dy + offsetY,
     );
   }
 
@@ -935,7 +1056,7 @@ class HarmonyBarLightPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final alphaScale = intensity;
     if (alphaScale <= .002 || size.isEmpty) return;
-    final innerWidth = math.max(1.0, size.width - 16);
+    final innerWidth = math.max(1.0, size.width - CampusNavigationBar._insets.horizontal);
     final slotWidth = innerWidth / count;
     final center = centerForSize(size);
     final stadium = RRect.fromRectAndRadius(
@@ -949,7 +1070,7 @@ class HarmonyBarLightPainter extends CustomPainter {
     final trailX = (-vel * 2.1).clamp(-11.0, 11.0);
     final pressBoost = (1.0 + .12 * jellyPress.value.clamp(-.2, 1.2)).clamp(.85, 1.16);
 
-    final haloRadius = math.max(slotWidth * 1.16, 96.0);
+    final haloRadius = math.max(slotWidth * 1.08, size.height * 1.42);
     final coreColor = Color.lerp(accent, Colors.white, isDark ? .28 : .24)!;
     final dropletGlow = Color.lerp(Colors.white, accent, isDark ? .48 : .42)!;
 
@@ -979,8 +1100,8 @@ class HarmonyBarLightPainter extends CustomPainter {
     // 柔润果冻水滴内核：体积守恒横向拉伸，赋予光源可感知的果冻软弹凝聚体质感。
     final dropStretchX = stretchX * 1.08;
     final dropSquashY = 1.0 / math.sqrt(dropStretchX);
-    final dropRx = math.max(slotWidth * .46, 38.0);
-    final dropRy = size.height * .44;
+    final dropRx = math.min(slotWidth * .44, size.height * .62);
+    final dropRy = size.height * .40;
     canvas
       ..save()
       ..translate(center.dx + trailX * .14, center.dy)
@@ -1001,7 +1122,7 @@ class HarmonyBarLightPainter extends CustomPainter {
       ..restore()
       ..restore();
 
-    final rimRadius = math.max(slotWidth * 1.56, 134.0);
+    final rimRadius = math.max(slotWidth * 1.45, size.height * 2);
     final rimBright = Color.lerp(Colors.white, accent, isDark ? .28 : .20)!;
     final rimMid = Color.lerp(Colors.white, accent, .46)!;
     canvas.drawRRect(

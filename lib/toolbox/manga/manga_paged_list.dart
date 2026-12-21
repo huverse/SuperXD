@@ -10,6 +10,18 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 
+// 读取中、失败和空态也占满滚动区。小屏或大字号下，内容可高于视口并滚到底栏上方。
+Widget _fill(Widget child) => SliverFillRemaining(
+  hasScrollBody: false,
+  child: SafeArea(top: false, left: false, right: false, child: child),
+);
+
+Widget mangaScrollPlaceholder({required ScrollController controller, required Widget child}) => CustomScrollView(
+  controller: controller,
+  physics: const AlwaysScrollableScrollPhysics(),
+  slivers: [_fill(child)],
+);
+
 /// 书架、历史与更新共享按需加载。每次只取下一页，单次驻留有上限。
 class MangaPagedList<T> extends StatefulWidget {
   const MangaPagedList({
@@ -224,6 +236,18 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     ),
   );
 
+  Widget _placeholder(BuildContext context) {
+    final child = _failed
+        ? CampusLoadError(message: '读取失败', onRetry: _reload)
+        : _loading
+        ? const CampusLoading(label: '加载中')
+        : widget.emptyBuilder(context, _query);
+    if (!widget.shrinkWrap) return _fill(child);
+    return SliverToBoxAdapter(
+      child: Padding(padding: const EdgeInsets.symmetric(vertical: CampusGap.section), child: child),
+    );
+  }
+
   Widget _searchBar(BuildContext context) {
     final child = widget.searching
         ? Padding(
@@ -259,40 +283,29 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
           bottom: widget.shrinkWrap ? 0 : MediaQuery.paddingOf(context).bottom,
           child: CustomScrollView(
             controller: _scroll,
-            physics: widget.refreshControl == null ? null : const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+            physics: widget.refreshControl == null
+                ? const AlwaysScrollableScrollPhysics()
+                : const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
             shrinkWrap: widget.shrinkWrap,
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             slivers: [
               ?widget.refreshControl,
               if (_start > 0) _jump(_start - _window, '上一组', CampusIcons.previous),
-              if (_items.isNotEmpty) widget.sliverBuilder(context, _items),
-              if (_failed)
-                SliverToBoxAdapter(
-                  child: CampusLoadError(message: '读取失败', onRetry: _reload),
-                )
-              else if (_loading && !_replacing)
-                const SliverToBoxAdapter(child: CampusLoading(label: '加载中'))
-              else if (_items.isEmpty && widget.shrinkWrap)
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: CampusGap.section),
-                    child: widget.emptyBuilder(context, _query),
-                  ),
-                )
-              else if (_items.isEmpty)
-                SliverFillRemaining(
-                  hasScrollBody: false,
-                  child: Padding(
-                    padding: EdgeInsets.only(bottom: MediaQuery.paddingOf(context).bottom),
-                    child: widget.emptyBuilder(context, _query),
-                  ),
-                )
-              else if (_more && _items.length >= _window)
-                _jump(_start + _window, '下一组', CampusIcons.next),
+              if (_items.isEmpty)
+                _placeholder(context)
+              else ...[
+                widget.sliverBuilder(context, _items),
+                if (_failed)
+                  SliverToBoxAdapter(child: CampusLoadError(message: '读取失败', onRetry: _reload))
+                else if (_loading && !_replacing)
+                  const SliverToBoxAdapter(child: CampusLoading(label: '加载中'))
+                else if (_more && _items.length >= _window)
+                  _jump(_start + _window, '下一组', CampusIcons.next),
+              ],
               // 悬浮弹层自身已避让系统栏。
               if (widget.shrinkWrap)
                 const SliverToBoxAdapter(child: SizedBox(height: CampusGap.small))
-              else if (_items.isNotEmpty || _failed || _loading)
+              else if (_items.isNotEmpty)
                 const CampusScrollTail(),
             ],
           ),

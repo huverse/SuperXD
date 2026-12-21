@@ -17,7 +17,6 @@ import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
-import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
@@ -405,6 +404,7 @@ class _MangaHomeState extends State<_MangaHome> {
   final _scroll = [for (final _ in _Section.values) ScrollController(keepScrollOffset: false)];
   final _batch = MangaLibraryBatch();
   final _updates = GlobalKey<MangaUpdatesPageState>();
+  final _browseKey = GlobalKey<MangaBrowseViewState>();
   bool _searching = false;
   bool _clearing = false;
   bool get _incognito => widget.incognito;
@@ -488,8 +488,8 @@ class _MangaHomeState extends State<_MangaHome> {
   }
 
   void _reselect(int index) {
-    final controller = _scroll[index];
-    if (!controller.hasClients) return;
+    final controller = index == _Section.browse.index ? _browseKey.currentState?.activeController : _scroll[index];
+    if (controller == null || !controller.hasClients) return;
     if (MediaQuery.disableAnimationsOf(context)) {
       controller.jumpTo(0);
     } else {
@@ -575,6 +575,7 @@ class _MangaHomeState extends State<_MangaHome> {
         bookCount: _overview.totalCount,
       ),
       _Section.browse => MangaBrowseView(
+        key: _browseKey,
         runtime: runtime,
         service: service,
         controller: controller,
@@ -626,8 +627,7 @@ class _MangaHomeState extends State<_MangaHome> {
     final media = MediaQuery.of(context);
     final keyboard = media.viewInsets.bottom > 0;
     final handleSwipe = campusIos && _editing;
-    final bottom = media.padding.bottom + CampusGap.medium;
-    final reserved = CampusNavigationBar.heightOf(context) + CampusGap.small + bottom + CampusGap.medium;
+    final reserved = CampusFloatingBar.reservedOf(context);
     final body = media.copyWith(
       padding: media.padding.copyWith(bottom: reserved),
       viewPadding: media.viewPadding.copyWith(bottom: reserved),
@@ -663,25 +663,11 @@ class _MangaHomeState extends State<_MangaHome> {
                 ),
               ),
             ),
-            Positioned(
-              left: CampusGap.large,
-              right: CampusGap.large,
-              bottom: bottom,
-              child: Offstage(
-                offstage: keyboard,
-                child: TickerMode(
-                  enabled: !keyboard,
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 620),
-                      child: CampusToastAnchor(
-                        enabled: !keyboard,
-                        child: Material(type: MaterialType.transparency, child: _navigation(context)),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
+            CampusFloatingBar(
+              count: _Section.values.length,
+              keyboard: keyboard,
+              replacement: _batch.active,
+              child: Material(type: MaterialType.transparency, child: _navigation(context)),
             ),
           ],
         ),

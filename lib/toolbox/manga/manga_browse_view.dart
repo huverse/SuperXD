@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/manga_library_models.dart';
@@ -18,6 +20,7 @@ import 'package:superxd/toolbox/manga/manga_catalog.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_view.dart';
+import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_server_editor.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -43,7 +46,7 @@ class MangaBrowseView extends StatefulWidget {
   final VoidCallback onBack;
 
   @override
-  State<MangaBrowseView> createState() => _BrowseState();
+  MangaBrowseViewState createState() => MangaBrowseViewState();
 }
 
 class _Source {
@@ -73,7 +76,10 @@ typedef _Sources = ({
   Set<String> languages,
 });
 
-class _BrowseState extends State<MangaBrowseView> {
+class MangaBrowseViewState extends State<MangaBrowseView> {
+  final _pages = PageController(keepPage: false);
+  final _extensions = ScrollController();
+  final _migration = ScrollController();
   int _tab = 0;
   // null 跟随设置，空串为本次浏览临时放开全部语言。
   String? _language;
@@ -82,6 +88,20 @@ class _BrowseState extends State<MangaBrowseView> {
   late Future<_Sources> _sources = _load();
   final _sessions = <String, Future<bool>>{};
   MangaService get _service => widget.service;
+
+  ScrollController get activeController => switch (_tab) {
+    1 => _extensions,
+    2 => _migration,
+    _ => widget.controller,
+  };
+
+  @override
+  void dispose() {
+    _pages.dispose();
+    _extensions.dispose();
+    _migration.dispose();
+    super.dispose();
+  }
 
   Future<_Sources> _load() => readMangaData(() async {
     final workspace = _service.workspace;
@@ -116,10 +136,18 @@ class _BrowseState extends State<MangaBrowseView> {
   }
 
   void _select(int index) {
-    if (index == _tab || _busy != null) return;
+    if (_busy != null || !_pages.hasClients || !_pages.position.hasContentDimensions || _pages.page == index) return;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _pages.jumpToPage(index);
+    } else {
+      unawaited(_pages.animateToPage(index, duration: const Duration(milliseconds: 260), curve: Curves.easeOutCubic));
+    }
+  }
+
+  void _pageChanged(int index) {
     FocusScope.of(context).unfocus();
     setState(() => _tab = index);
-    if (index == 0) _reload();
+    if (widget.active && index == 0) _reload();
   }
 
   Future<void> _search() async {
@@ -498,6 +526,7 @@ class _BrowseState extends State<MangaBrowseView> {
     return CustomScrollView(
       key: const PageStorageKey('manga-sources'),
       controller: widget.controller,
+      physics: const AlwaysScrollableScrollPhysics(),
       slivers: [
         if (visible.length >= 4 && recent.isNotEmpty) _recent(recent),
         MangaBrowseSection<_Source>(
@@ -530,25 +559,36 @@ class _BrowseState extends State<MangaBrowseView> {
     );
   }
 
-  Widget _panel() => switch (_tab) {
-    1 => MangaExtensionsPage(
-      runtime: widget.runtime, service: _service, controller: widget.controller, active: widget.active,
-      incognito: widget.incognito, onSources: () => _select(0),
-    ),
-    2 => MangaMigrationView(
-      runtime: widget.runtime, service: _service, controller: widget.controller, active: widget.active,
-      incognito: widget.incognito,
-    ),
-    _ => FutureBuilder<_Sources>(
-      future: _sources,
-      builder: (_, snapshot) {
-        if (snapshot.hasError) return CampusLoadError(message: '无法读取图源', onRetry: _reload);
-        final data = snapshot.data;
-        if (data == null) return const CampusLoading(label: '读取图源');
-        return IgnorePointer(ignoring: snapshot.connectionState != ConnectionState.done, child: _content(data));
-      },
-    ),
-  };
+  Widget _panel() => PageView(
+    controller: _pages,
+    physics: _busy != null ? const NeverScrollableScrollPhysics() : null,
+    onPageChanged: _pageChanged,
+    children: [
+      _BrowsePanel(child: FutureBuilder<_Sources>(
+        future: _sources,
+        builder: (_, snapshot) {
+          final data = snapshot.data;
+          if (data == null) {
+            return mangaScrollPlaceholder(
+              controller: widget.controller,
+              child: snapshot.hasError
+                  ? CampusLoadError(message: '无法读取图源', onRetry: _reload)
+                  : const CampusLoading(label: '读取图源'),
+            );
+          }
+          return mangaReloadGuard(loading: snapshot.connectionState != ConnectionState.done, child: _content(data));
+        },
+      )),
+      _BrowsePanel(child: MangaExtensionsPage(
+        runtime: widget.runtime, service: _service, controller: _extensions, active: widget.active && _tab == 1,
+        incognito: widget.incognito, onSources: () => _select(0),
+      )),
+      _BrowsePanel(child: MangaMigrationView(
+        runtime: widget.runtime, service: _service, controller: _migration, active: widget.active && _tab == 2,
+        incognito: widget.incognito,
+      )),
+    ],
+  );
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -574,17 +614,41 @@ class _BrowseState extends State<MangaBrowseView> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              MangaTabs(
-                labels: const ['图源', '扩展', '迁移'],
-                selected: _tab,
-                equal: true,
-                onSelected: _select,
+              mangaReloadGuard(
+                loading: _busy != null,
+                child: MangaTabs(
+                  labels: const ['图源', '扩展', '迁移'],
+                  selected: _tab,
+                  equal: true,
+                  progress: _pages,
+                  onSelected: _select,
+                ),
               ),
-              Expanded(child: CampusScrollFade(bottom: MediaQuery.paddingOf(context).bottom, child: _panel())),
+              Expanded(child: _panel()),
             ],
           ),
         ),
       ),
     ),
   );
+}
+
+// 各页首次滑入才挂载。保留搜索条件和纵向位置，渐隐只跟随本页的滚动。
+class _BrowsePanel extends StatefulWidget {
+  const _BrowsePanel({required this.child});
+  final Widget child;
+
+  @override
+  State<_BrowsePanel> createState() => _BrowsePanelState();
+}
+
+class _BrowsePanelState extends State<_BrowsePanel> with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return CampusScrollFade(bottom: MediaQuery.paddingOf(context).bottom, child: widget.child);
+  }
 }

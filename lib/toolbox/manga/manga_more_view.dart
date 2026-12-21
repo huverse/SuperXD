@@ -376,6 +376,7 @@ class _MoreState extends State<MangaMoreView> {
     final lastBackup = math.max(overview.lastExportAt, _backup ?? 0);
     return ListView(
       controller: widget.controller,
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
       children: [
         _identity(queue),

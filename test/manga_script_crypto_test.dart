@@ -1,6 +1,8 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_script_crypto.dart';
 
 Uint8List _hex(String text) => Uint8List.fromList([
@@ -82,6 +84,36 @@ void main() {
     expect(result.length, size);
     expect(result.take(16), plain.take(16));
     expect(result.skip(size - 16), plain.skip(48));
+  });
+
+  final image = MangaImageDecryptSpec.fromJson({
+    'algorithm': 'aes-cbc', 'keyBase64': base64Encode(key), 'ivPrefixBytes': 16,
+  });
+
+  test('图片响应含 IV 恰好 32 MiB 仍可解密，多一块拒绝，脚本保留 2 MiB 上限', () {
+    const limit = 32 << 20;
+    final bytes = Uint8List(limit + 16);
+    final page = Uint8List.sublistView(bytes, 16);
+    // 首块沿用 NIST CBC 向量，末块沿用上面的 OpenSSL 单字节填充向量。
+    page.setAll(0, iv);
+    page.setAll(16, _hex('7649abac8119b246cee98e9b12e9197d'));
+    page.setAll(limit - 32, iv);
+    page.setAll(limit - 16, _hex('f944e9a5000ae04d3bf25729d3a99a53'));
+    final clear = mangaDecryptImage(page, image);
+    expect(clear.length, limit - 16 - 1);
+    expect(clear.take(16), plain.take(16));
+    expect(clear.skip(clear.length - 15), '123456789012345'.codeUnits);
+    expect(() => mangaDecryptImage(bytes, image), throwsFormatException);
+    expect(() => mangaAesDecrypt(Uint8List.sublistView(page, 16), key, iv: iv), throwsFormatException);
+  });
+
+  test('图片缺少 IV 或密文、长度未对齐和 PKCS7 损坏均拒绝', () {
+    for (final input in [
+      Uint8List(0), Uint8List(15), iv, Uint8List(31), Uint8List(33),
+      Uint8List.fromList([...iv, ..._hex('c92d386a2853e879786cb308fd2a9977')]),
+    ]) {
+      expect(() => mangaDecryptImage(input, image), throwsFormatException);
+    }
   });
 
   test('拒绝无效模式、长度、字节、IV 和超限密文', () {

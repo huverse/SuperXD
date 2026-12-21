@@ -1,15 +1,234 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
+import 'package:superxd/toolbox/manga/manga_page.dart';
+import 'package:superxd/toolbox/manga/manga_parts.dart';
+
+import 'manga_ui_support.dart';
+
+Finder _navigation(String label) => find.descendant(of: find.byType(CampusNavigationBar), matching: find.text(label));
+
+final _tabs = find.byWidgetPredicate((widget) => widget is MangaTabs && widget.equal);
+
+Finder _tab(String label) => find.descendant(of: _tabs, matching: find.text(label));
+
+Future<void> _withEmptyLibrary(WidgetTester tester, Future<void> Function() verify, {bool pushRoute = false}) async {
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = const Size(411, 870);
+  addTearDown(tester.view.reset);
+  final runtime = await openMangaTestRuntime(tester);
+  try {
+    final page = MangaPage(runtime: runtime);
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: pushRoute
+          ? Builder(builder: (context) => TextButton(
+              onPressed: () => Navigator.push(context, CampusPageRoute<void>(builder: (_) => page)),
+              child: const Text('百宝箱'),
+            ))
+          : page,
+    ));
+    if (pushRoute) await tester.tapWhenReady(find.text('百宝箱'));
+    await tester.see(find.text('书架还是空的'));
+    await verify();
+  } finally {
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.resolve(runtime.manga.close());
+  }
+}
 
 void main() {
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfiNoIsolate;
+  });
+
+  testWidgets('空库五栏及浏览三子栏的主列表都接受纵向拖拽', (tester) async {
+    await _withEmptyLibrary(tester, () async {
+      for (final (section, target, marker) in [
+        ('书架', null, '书架还是空的'),
+        ('更新', _navigation('更新'), '最近没有更新'),
+        ('历史', _navigation('历史'), '还没有阅读历史'),
+        ('浏览 · 图源', _navigation('浏览'), '本地图源'),
+        ('浏览 · 扩展', _tab('扩展'), '已安装'),
+        ('浏览 · 迁移', _tab('迁移'), '还没有可迁移的漫画'),
+        ('更多', _navigation('更多'), '设置'),
+      ]) {
+        if (target != null) await tester.tapWhenReady(target);
+        final content = find.text(marker).hitTestable();
+        await tester.see(content);
+        final position = Scrollable.of(tester.element(content), axis: Axis.vertical).position;
+        expect(position.physics.shouldAcceptUserOffset(position), isTrue, reason: section);
+        // 「更多」等即使有足够多的设置项，内容缩至一屏内也应接受下拉。
+        final short = position.copyWith(minScrollExtent: 0, maxScrollExtent: 0, pixels: 0);
+        expect(position.physics.shouldAcceptUserOffset(short), isTrue, reason: section);
+      }
+    });
+  });
+
+  testWidgets('浏览主区域左右滑、分栏条横拖与点按切换同一页', (tester) async {
+    await _withEmptyLibrary(tester, () async {
+      await tester.tapWhenReady(_navigation('浏览'));
+      const markers = ['本地图源', '已安装', '还没有可迁移的漫画'];
+      final pages = find.byType(PageView);
+      final indicator = find.descendant(of: _tabs, matching: find.byKey(const ValueKey('manga-tabs-indicator')));
+      Future<void> check(int index) async {
+        await tester.see(find.text(markers[index]).hitTestable());
+        expect(tester.widget<PageView>(pages).controller!.page, closeTo(index, .001));
+        expect(tester.widget<MangaTabs>(_tabs).selected, index);
+      }
+
+      await check(0);
+      final start = tester.getCenter(_tab('图源'));
+      final step = tester.getCenter(_tab('扩展')).dx - start.dx;
+      Color? labelColor(String label) => tester.widget<Text>(_tab(label)).style?.color;
+      final active = labelColor('图源');
+      final idle = labelColor('扩展');
+      expect(active, isNot(idle));
+      final slide = await tester.startGesture(tester.getCenter(pages));
+      await slide.moveBy(const Offset(-30, 0));
+      await slide.moveBy(const Offset(-120, 0));
+      await tester.pump();
+      final page = tester.widget<PageView>(pages).controller!.page!;
+      expect(page, inExclusiveRange(0, .5));
+      expect(tester.getCenter(indicator).dx, closeTo(start.dx + step * page, .01));
+      expect(labelColor('扩展'), Color.lerp(idle, active, page));
+      await slide.moveBy(const Offset(-150, 0));
+      await slide.up();
+      await check(1);
+      for (final (dx, index) in [(-300.0, 2), (300.0, 1), (300.0, 0)]) {
+        await tester.drag(pages, Offset(dx, 0));
+        await check(index);
+      }
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var clicks = 0;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'HapticFeedback.vibrate' && call.arguments == 'HapticFeedbackType.selectionClick') clicks++;
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+      final drag = await tester.startGesture(start);
+      await drag.moveBy(const Offset(24, 0));
+      for (final label in ['扩展', '迁移']) {
+        final target = tester.getCenter(_tab(label));
+        await drag.moveTo(target);
+        await tester.pump();
+        expect(tester.getCenter(indicator).dx, closeTo(target.dx, .01));
+      }
+      expect(clicks, 2);
+      await drag.up();
+      await tester.pump();
+      expect(tester.getCenter(indicator).dx, closeTo(start.dx + 2 * step, .01), reason: '松手首帧不跳回原栏');
+      await check(2);
+      await tester.tap(_tab('图源'));
+      await check(0);
+      final cancelled = await tester.startGesture(start);
+      await cancelled.moveTo(tester.getCenter(_tab('扩展')));
+      await tester.pump();
+      expect(tester.getCenter(indicator).dx, closeTo(start.dx + step, .01));
+      await cancelled.cancel();
+      await check(0);
+    });
+  });
+
+  testWidgets('浏览三子栏各自保留位置，重选底栏只滚动当前子栏', (tester) async {
+    await _withEmptyLibrary(tester, () async {
+      await tester.tapWhenReady(_navigation('浏览'));
+      await tester.see(find.text('本地图源').hitTestable());
+      // 短视口让三个子栏在空库状态下都有实际可滚动的距离。
+      tester.view.physicalSize = const Size(411, 270);
+      await tester.pumpAndSettle();
+      final vertical = find.descendant(of: find.byType(PageView), matching: find.byType(CustomScrollView))
+          .hitTestable(at: const Alignment(0, -.5));
+      ScrollPosition current() => tester.widget<CustomScrollView>(vertical).controller!.position;
+      final saved = <String, (ScrollPosition, double)>{};
+      Future<void> select(String label) async {
+        await tester.tap(_tab(label));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        if (!saved.containsKey(label)) {
+          final marker = const {'图源': '本地图源', '扩展': '已安装', '迁移': '还没有可迁移的漫画'}[label]!;
+          await tester.see(find.text(marker));
+        }
+        await tester.until(() => vertical.evaluate().length == 1 && current().maxScrollExtent > 0, '等待 $label 列表');
+      }
+
+      for (final label in ['图源', '扩展', '迁移']) {
+        await select(label);
+        final position = current();
+        expect(position.pixels, 0);
+        position.jumpTo(position.maxScrollExtent / 2);
+        await tester.pump();
+        saved[label] = (position, position.pixels);
+        expect(position.pixels, greaterThan(0), reason: label);
+      }
+      await select('扩展');
+      expect((current(), current().pixels), saved['扩展']);
+      await tester.tap(_navigation('浏览'));
+      await tester.pumpAndSettle();
+      expect(current().pixels, 0);
+      for (final label in ['图源', '迁移']) {
+        await select(label);
+        expect((current(), current().pixels), saved[label], reason: label);
+      }
+    });
+  });
+
+  testWidgets('iOS 在浏览正文右滑优先翻页，图源边界不误退，离开正文仍可侧滑返回', (tester) async {
+    await _withEmptyLibrary(tester, () async {
+      await tester.tapWhenReady(_navigation('浏览'));
+      await tester.tapWhenReady(_tab('扩展'));
+      await tester.see(find.text('已安装').hitTestable());
+      Future<void> swipe(double y) async {
+        await tester.timedDragFrom(Offset(24, y), const Offset(320, 0), const Duration(milliseconds: 450));
+        await tester.pumpAndSettle();
+      }
+      for (var i = 0; i < 2; i++) {
+        await swipe(330);
+        await tester.see(find.text('本地图源').hitTestable());
+        expect(tester.widget<PageView>(find.byType(PageView)).controller!.page, closeTo(0, .001));
+      }
+      await swipe(36);
+      expect(find.byType(MangaPage), findsNothing);
+      expect(find.text('百宝箱'), findsOneWidget);
+    }, pushRoute: true);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('书架分类条横拖只滚动，点击才切换分类', (tester) async {
+    final selected = <int>[];
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(
+        body: SizedBox(
+          width: 260,
+          child: MangaTabs(
+            labels: [for (var i = 0; i < 8; i++) '分类 $i'],
+            selected: 0,
+            onSelected: selected.add,
+          ),
+        ),
+      ),
+    ));
+    final last = find.text('分类 7').hitTestable();
+    expect(last, findsNothing);
+    await tester.drag(find.byType(MangaTabs), const Offset(-600, 0));
+    await tester.pumpAndSettle();
+    expect(selected, isEmpty);
+    await tester.tap(last);
+    await tester.pumpAndSettle();
+    expect(selected, [7]);
+  });
+
   test('八套配色在黑、白及彩色头图上三种文字实绘对比度均达 4.8', () {
     const palettes = [...CampusPalette.values, ...CampusPalette.darkValues];
     expect(palettes, hasLength(8));

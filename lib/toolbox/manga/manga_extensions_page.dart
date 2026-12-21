@@ -16,6 +16,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
+import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
@@ -66,6 +67,7 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
   final _search = TextEditingController();
   String _language = '';
   MangaExtensionRepoSummary? _changingRepo;
+  bool _dirty = false;
   bool get _changing => _changingRepo != null || widget.service.extensionUpdates.value != null;
 
   @override
@@ -82,7 +84,8 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
   }
 
   void _refreshCatalog() {
-    if (widget.active && !_changing) _reload();
+    _dirty = !widget.active;
+    if (!_dirty && !_changing) _reload();
   }
 
   @override
@@ -92,8 +95,10 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
     if (widget.service != oldWidget.service) {
       oldWidget.service.removeListener(_refreshCatalog);
       widget.service.addListener(_refreshCatalog);
+      _dirty = false;
       _catalog = _load();
-    } else if (widget.active && !oldWidget.active && !_changing) {
+    } else if (widget.active && _dirty && !_changing) {
+      _dirty = false;
       _catalog = _load();
     }
   }
@@ -323,6 +328,7 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
     return CustomScrollView(
       key: const PageStorageKey('manga-extensions'),
       controller: widget.controller,
+      physics: const AlwaysScrollableScrollPhysics(),
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       slivers: [
         if (searchable)
@@ -427,9 +433,15 @@ class _MangaExtensionsPageState extends State<MangaExtensionsPage> {
   Widget build(BuildContext context) => FutureBuilder<_Catalog>(
     future: _catalog,
     builder: (context, snapshot) {
-      if (snapshot.hasError) return CampusLoadError(message: '读取扩展失败', onRetry: _reload);
       final data = snapshot.data;
-      if (data == null) return const CampusLoading(label: '读取中');
+      if (data == null) {
+        return mangaScrollPlaceholder(
+          controller: widget.controller,
+          child: snapshot.hasError
+              ? CampusLoadError(message: '读取扩展失败', onRetry: _reload)
+              : const CampusLoading(label: '读取中'),
+        );
+      }
       // 重读权限期间保留位置，旧快照中的审批入口不可用。
       return mangaReloadGuard(
         loading: _changingRepo != null || snapshot.connectionState != ConnectionState.done,

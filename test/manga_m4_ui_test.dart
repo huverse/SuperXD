@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:superxd/application/network_preference.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_challenge.dart';
@@ -17,6 +18,8 @@ import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/local/network_mode_memory.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
@@ -131,6 +134,7 @@ class _Workspace extends Fake with MangaBatchWrites {
   int refreshed = 0;
   bool completeUpdate = false;
   bool localOnly = false;
+  Completer<List<MangaSourceGroup>>? pendingSources;
   int scans = 0;
   int checks = 0;
   final downloaded = <int>[];
@@ -194,10 +198,16 @@ class _Workspace extends Fake with MangaBatchWrites {
   @override
   Future<bool> hasSourceSession(String sourceId) async => sessions.contains(sourceId);
   @override
-  Future<List<MangaSourceGroup>> librarySources() async => [
-    const MangaSourceGroup(sourceId: MihonSourceId.local, name: '本地', count: 1),
-    if (!localOnly) const MangaSourceGroup(sourceId: MihonSourceId(99), name: '远端', count: 1),
-  ];
+  Future<List<MangaSourceGroup>> librarySources() async {
+    if (pendingSources case final pending?) {
+      pendingSources = null;
+      return pending.future;
+    }
+    return [
+      const MangaSourceGroup(sourceId: MihonSourceId.local, name: '本地', count: 1),
+      if (!localOnly) const MangaSourceGroup(sourceId: MihonSourceId(99), name: '远端', count: 1),
+    ];
+  }
   @override
   Future<MangaImportResult> scanLocal() async {
     scans++;
@@ -1361,6 +1371,76 @@ void main() {
     await tap(tester, '确认撤销');
     expect(find.text('最近迁移'), findsNothing);
     expect(workspace.rolledBack, 42);
+  });
+
+  Future<void> pullLibrary(WidgetTester tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.drag(find.text('星图'), const Offset(0, 330));
+  }
+
+  testWidgets('书架下拉按收藏来源选择本地重扫或远端更新', (tester) async {
+    workspace.localOnly = true;
+    workspace.completeUpdate = true;
+    await open(tester);
+    await pullLibrary(tester);
+    await tester.pumpAndSettle();
+    expect(workspace.scans, 1);
+    expect(workspace.checks, 0);
+    expect(find.text('共 1 本，6 章'), findsOneWidget);
+
+    workspace.localOnly = false;
+    runtime.manga.refresh();
+    await tester.pumpAndSettle();
+    await pullLibrary(tester);
+    await tester.pumpAndSettle();
+    expect(workspace.scans, 1);
+    expect(workspace.checks, 1);
+    expect(find.text('更新 2 本，跳过 4 本，失败 1 本'), findsOneWidget);
+  });
+
+  testWidgets('书架下拉期间切换仅本机取消远端检查，再次下拉只重扫本地', (tester) async {
+    final network = NetworkPreference(memory: FileNetworkModeMemory.memory());
+    addTearDown(network.dispose);
+    runtime = MangaTestRuntime(runtime.manga, network: network);
+    await open(tester);
+    await pullLibrary(tester);
+    await tester.see(find.byTooltip('停止'));
+    expect(workspace.checks, 1);
+    expect(workspace.updateCancelled, isFalse);
+    await network.setMode(NetworkMode.local);
+    await tester.pumpAndSettle();
+    expect(workspace.updateCancelled, isTrue);
+    await pullLibrary(tester);
+    await tester.pumpAndSettle();
+    expect(workspace.scans, 1);
+    expect(workspace.checks, 1);
+  });
+
+  testWidgets('书架下拉期间显示停止操作，离开书架取消远端检查', (tester) async {
+    await open(tester);
+    await pullLibrary(tester);
+    await tester.see(find.byTooltip('停止'));
+    expect(workspace.checks, 1);
+    expect(workspace.updateCancelled, isFalse);
+    await tap(tester, '浏览');
+    expect(workspace.updateCancelled, isTrue);
+  });
+
+  testWidgets('书架下拉等待读取收藏来源时退到后台，回到前台后也不发起远端检查', (tester) async {
+    await open(tester);
+    final pending = workspace.pendingSources = Completer<List<MangaSourceGroup>>();
+    workspace.completeUpdate = true;
+    await pullLibrary(tester);
+    await tester.until(() => workspace.pendingSources == null, '等待读取收藏来源');
+    final change = tester.binding.handleAppLifecycleStateChanged;
+    change(AppLifecycleState.inactive);
+    change(AppLifecycleState.hidden);
+    change(AppLifecycleState.inactive);
+    change(AppLifecycleState.resumed);
+    pending.complete(await workspace.librarySources());
+    await tester.pumpAndSettle();
+    expect(workspace.checks, 0);
+    expect(workspace.scans, 0);
   });
 
   testWidgets('更新空列表下拉与顶栏共用检查流程', (tester) async {

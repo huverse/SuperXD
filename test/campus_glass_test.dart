@@ -321,7 +321,20 @@ void main() {
         }
         final floating = campusLightGlassSpec(palette, role, CampusGlassTier.full, floating: true);
         if (role == CampusGlassRole.overlay) expect(floating.shadows, campusFloatingShadow);
-        if (role == CampusGlassRole.navigation) expect(floating.shadows, isNotEmpty);
+        if (role == CampusGlassRole.navigation) {
+          expect(floating.rimFlow, isNotNull);
+          for (final tier in [CampusGlassTier.full, CampusGlassTier.minimal]) {
+            final bar = campusLightGlassSpec(palette, role, tier, floating: true);
+            expect(campusGlassSettings(palette, role, tier, floating: true).saturation, 1);
+            expect([
+              for (final shadow in bar.shadows!) (shadow.blurRadius, shadow.offset),
+            ], [(8, const Offset(0, 2)), (palette.isDark ? 26 : 24, const Offset(0, 8))]);
+            final background = Color.alphaBlend(bar.fill, backdrop);
+            for (final color in [palette.onSurfaceVariant, palette.navAccent]) {
+              expect(contrast(color, background), greaterThanOrEqualTo(4.5), reason: '悬浮底栏 ${palette.id} dark=${palette.isDark} $tier');
+            }
+          }
+        }
       }
       final normal = campusLightGlassSpec(palette, CampusGlassRole.control, CampusGlassTier.full);
       final pressed = campusLightGlassSpec(palette, CampusGlassRole.control, CampusGlassTier.full, pressed: true);

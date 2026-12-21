@@ -1,8 +1,10 @@
 import 'dart:typed_data';
 
+import 'package:superxd/domain/manga_models.dart';
+
 const mangaAesCiphertextLimit = 2 << 20;
 
-/// 仅供图源脚本同步解码自带密钥的内容。CBC 和 ECB 不提供认证，
+/// 脚本同步助手独立限额。CBC 和 ECB 不提供认证，
 /// 查表实现也不保证恒定时间，不能用于保存凭据或处理应用密钥。
 Uint8List mangaAesDecrypt(
   List<int> ciphertext,
@@ -11,8 +13,32 @@ Uint8List mangaAesDecrypt(
   String mode = 'cbc',
   String padding = 'pkcs7',
 }) {
+  if (ciphertext.length > mangaAesCiphertextLimit) throw const FormatException('AES 参数无效');
+  return _decrypt(ciphertext, key, iv: iv, mode: mode, padding: padding);
+}
+
+/// 由宿主在后台解码带 IV 前缀的图片。响应上限包含 IV，分段只建视图。
+Uint8List mangaDecryptImage(Uint8List bytes, MangaImageDecryptSpec spec) {
+  if (bytes.length <= spec.ivPrefixBytes || bytes.length > mangaRemotePageByteLimit) {
+    throw const FormatException('图片密文长度无效');
+  }
+  return _decrypt(
+    Uint8List.sublistView(bytes, spec.ivPrefixBytes),
+    spec.keyBytes,
+    iv: Uint8List.sublistView(bytes, 0, spec.ivPrefixBytes),
+    mode: 'cbc',
+    padding: 'pkcs7',
+  );
+}
+
+Uint8List _decrypt(
+  List<int> ciphertext,
+  List<int> key, {
+  required List<int>? iv,
+  required String mode,
+  required String padding,
+}) {
   if (ciphertext.isEmpty ||
-      ciphertext.length > mangaAesCiphertextLimit ||
       ciphertext.length % 16 != 0 ||
       !const {16, 24, 32}.contains(key.length) ||
       !const {'cbc', 'ecb'}.contains(mode) ||

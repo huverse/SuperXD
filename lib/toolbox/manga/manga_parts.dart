@@ -1,8 +1,12 @@
+import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -228,18 +232,23 @@ class MangaTabs extends StatelessWidget {
     required this.selected,
     required this.onSelected,
     this.equal = false,
-  });
+    this.progress,
+  }) : assert(progress == null || equal);
 
   final List<String> labels;
   final int selected;
   final ValueChanged<int> onSelected;
   final bool equal;
+  final PageController? progress;
 
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final idle = Theme.of(context).textTheme.bodyMedium!;
-    final active = idle.copyWith(color: palette.onSurface, fontWeight: FontWeight.w600);
+    final active = idle.copyWith(
+      color: progress == null ? palette.onSurface : palette.accentText,
+      fontWeight: FontWeight.w600,
+    );
     final height = math.max(kMinInteractiveDimension, campusTextHeight(context, '字', style: active) + CampusGap.large);
     final duration = MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 260);
     final names = [
@@ -255,9 +264,29 @@ class MangaTabs extends StatelessWidget {
             for (final width in widths)
               equal ? bounds.maxWidth / names.length : math.max(kMinInteractiveDimension, width + CampusGap.section),
           ];
-          final line = math.min(slots[selected], widths[selected]);
-          final start = slots.take(selected).fold(0.0, (sum, width) => sum + width) + (slots[selected] - line) / 2;
-          final strip = Stack(
+          final indicator = IgnorePointer(
+            key: const ValueKey('manga-tabs-indicator'),
+            child: DecoratedBox(
+              decoration: ShapeDecoration(color: palette.accentText, shape: const StadiumBorder()),
+            ),
+          );
+          Widget followPage(Widget Function(double) build) {
+            final pages = progress;
+            if (pages == null) return build(selected.toDouble());
+            return ListenableBuilder(listenable: pages, builder: (_, _) => build(_tabProgress(pages, names.length)));
+          }
+
+          Widget label(int i) => followPage((page) => Text(
+            names[i],
+            semanticsLabel: labels[i],
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: progress == null
+                ? (i == selected ? active : idle)
+                : TextStyle.lerp(idle, active, (1 - (i - page).abs()).clamp(0.0, 1.0)),
+          ));
+
+          final child = Stack(
             children: [
               Row(
                 mainAxisSize: MainAxisSize.min,
@@ -281,15 +310,7 @@ class MangaTabs extends StatelessWidget {
                             },
                             child: Padding(
                               padding: const EdgeInsets.only(bottom: CampusGap.medium),
-                              child: Center(
-                                child: Text(
-                                  names[i],
-                                  semanticsLabel: labels[i],
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: i == selected ? active : idle,
-                                ),
-                              ),
+                              child: Center(child: label(i)),
                             ),
                           ),
                         ),
@@ -297,31 +318,128 @@ class MangaTabs extends StatelessWidget {
                     ),
                 ],
               ),
-              AnimatedPositionedDirectional(
-                duration: duration,
-                curve: Curves.easeOutCubic,
-                start: start,
-                width: line,
-                bottom: CampusGap.medium,
-                height: CampusGap.hairline,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: ShapeDecoration(color: palette.accentText, shape: const StadiumBorder()),
-                  ),
-                ),
-              ),
+              followPage((page) {
+                if (equal && progress != null) {
+                  final from = page.floor();
+                  final to = page.ceil();
+                  final line = math.min(slots.first, widths[from] + (widths[to] - widths[from]) * (page - from));
+                  return Positioned.directional(
+                    textDirection: Directionality.of(context),
+                    start: (page + .5) * slots.first - line / 2,
+                    width: line,
+                    bottom: CampusGap.medium,
+                    height: CampusGap.hairline,
+                    child: indicator,
+                  );
+                }
+                final line = math.min(slots[selected], widths[selected]);
+                final start = slots.take(selected).fold(0.0, (sum, width) => sum + width) + (slots[selected] - line) / 2;
+                return AnimatedPositionedDirectional(
+                  duration: duration,
+                  curve: Curves.easeOutCubic,
+                  start: start,
+                  width: line,
+                  bottom: CampusGap.medium,
+                  height: CampusGap.hairline,
+                  child: indicator,
+                );
+              }),
             ],
           );
-          if (equal) return strip;
+          if (progress case final pages?) {
+            return _PageTabs(
+              pages: pages, count: names.length, width: bounds.maxWidth, onSelected: onSelected, child: child,
+            );
+          }
+          if (equal) return child;
           return SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: CampusGap.tight),
-            child: Material(type: MaterialType.transparency, child: strip),
+            child: Material(type: MaterialType.transparency, child: child),
           );
         },
       ),
     );
   }
+}
+
+double _tabProgress(PageController pages, int count) {
+  final current = pages.hasClients && pages.position.hasContentDimensions ? pages.page : null;
+  return (current ?? pages.initialPage.toDouble()).clamp(0.0, count - 1.0);
+}
+
+class _PageTabs extends StatefulWidget {
+  const _PageTabs({
+    required this.pages,
+    required this.count,
+    required this.width,
+    required this.onSelected,
+    required this.child,
+  });
+  final PageController pages;
+  final int count;
+  final double width;
+  final ValueChanged<int> onSelected;
+  final Widget child;
+
+  @override
+  State<_PageTabs> createState() => _PageTabsState();
+}
+
+class _PageTabsState extends State<_PageTabs> {
+  Drag? _drag;
+  int _origin = 0;
+
+  bool get _ready => widget.pages.hasClients && widget.pages.position.hasContentDimensions;
+  double get _page => _tabProgress(widget.pages, widget.count);
+
+  void _start(DragStartDetails details) {
+    if (!_ready) return;
+    _origin = _page.round();
+    _drag = widget.pages.position.drag(details, () => _drag = null);
+  }
+
+  // 手指在分栏上移动一格，对应正文反向拖动一页。两处共用同一段拖动和松手吸附。
+  void _move(DragUpdateDetails details) {
+    final drag = _drag;
+    if (drag == null || !_ready || widget.width <= 0) return;
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final x = rtl ? widget.width - details.localPosition.dx : details.localPosition.dx;
+    final target = (x * widget.count / widget.width - .5).clamp(0.0, widget.count - 1.0);
+    final before = _page;
+    final delta = (before - target) * widget.pages.position.viewportDimension * (rtl ? -1 : 1);
+    drag.update(DragUpdateDetails(
+      globalPosition: details.globalPosition, delta: Offset(delta, 0), primaryDelta: delta,
+    ));
+    if (before.round() != _page.round()) {
+      unawaited(HapticFeedback.selectionClick().catchError((Object error, StackTrace stack) {
+        campusLog('[Manga] action=tabHaptic errorType=${error.runtimeType}\n$stack');
+      }));
+    }
+  }
+
+  void _finish({bool cancelled = false}) {
+    final drag = _drag;
+    if (drag == null) return;
+    drag.end(DragEndDetails(primaryVelocity: 0));
+    if (cancelled) widget.onSelected(_origin);
+  }
+
+  @override
+  Widget build(BuildContext context) => Listener(
+    // 横拖已赢得手势后，即使系统取消也会收到 dragEnd。提前恢复起始页。
+    onPointerCancel: (_) => _finish(cancelled: true),
+    child: GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      excludeFromSemantics: true,
+      dragStartBehavior: DragStartBehavior.down,
+      onHorizontalDragStart: _start,
+      onHorizontalDragUpdate: _move,
+      onHorizontalDragCancel: () => _finish(cancelled: true),
+      onHorizontalDragEnd: (_) => _finish(),
+      child: widget.child,
+    ),
+  );
 }
 
 /// 插画中心落在可视区 42%，矮屏先保证下方的操作完整可见，剩余高度不足时由外层列表滚动。

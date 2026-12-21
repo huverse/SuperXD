@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
@@ -215,6 +217,65 @@ void main() {
     expect(() => manifest.decodeCover({'url': url, 'uri': url}), throwsA(isA<MangaRemoteException>()));
     expect(() => manifest.decodeCover({'url': url, 'headers': {'cookie': 'a'}}), restricted);
     expect(() => manifest.decodePage({'uri': url, 'headers': {'host': 'example.com'}}), restricted);
+  });
+
+  group('逐页解密声明', () {
+    final manifest = _manifest();
+    const url = 'https://example.com/image/1';
+    const cbc = {'algorithm': 'aes-cbc', 'ivPrefixBytes': 16};
+    MangaRemotePageItem page(Object? decrypt) => manifest.decodePage({'url': url, 'decrypt': decrypt});
+
+    test('文本密钥按 UTF-8 字节补零或截断，规范 Base64 保留原长度，密钥只读', () {
+      final spec = page({...cbc, 'key': '图源'}).decrypt!;
+      expect(spec.algorithm, 'aes-cbc');
+      expect(spec.ivPrefixBytes, 16);
+      expect(spec.keyBytes, [...utf8.encode('图源'), ...List.filled(26, 0)]);
+      expect(() => spec.keyBytes[0] = 1, throwsUnsupportedError);
+      for (final text in ['页' * 11, '${'a' * 31}📚']) {
+        expect(page({...cbc, 'key': text}).decrypt!.keyBytes, utf8.encode(text).take(32));
+      }
+      for (final length in [16, 24, 32]) {
+        final bytes = List.generate(length, (i) => 255 - i);
+        expect(page({...cbc, 'keyBase64': base64Encode(bytes)}).decrypt!.keyBytes, bytes);
+      }
+    });
+
+    test('相同地址按有效密钥区分缓存，未声明解密沿用原键，地址仍按清单授权', () {
+      const spec = {...cbc, 'key': 'source-page-key'};
+      final encrypted = page(spec);
+      final cacheKey = encrypted.cacheKey('source');
+      final encoded = base64Encode(encrypted.decrypt!.keyBytes);
+      final equivalent = page({...cbc, 'keyBase64': encoded});
+      final different = page({...cbc, 'key': 'another-key'});
+      expect(encrypted.decrypt, equivalent.decrypt);
+      expect(encrypted.decrypt.hashCode, equivalent.decrypt.hashCode);
+      expect(encrypted.decrypt, isNot(different.decrypt));
+      expect(cacheKey, equivalent.cacheKey('source'));
+      expect(cacheKey, isNot(different.cacheKey('source')));
+      expect(cacheKey, isNot(manifest.decodePage(url).cacheKey('source')));
+      expect(cacheKey, isNot(contains(encoded)));
+      expect(cacheKey, isNot(contains(spec['key'])));
+      expect(() => manifest.decodePage({'url': 'https://example.com/books', 'decrypt': spec}), restricted);
+    });
+
+    test('无效算法、IV 前缀、密钥和非规范 Base64 均按坏页拒绝', () {
+      final encoded = base64Encode(List.filled(16, 255));
+      final corrupt = throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.corrupt));
+      for (final invalid in [
+        null, 'aes-cbc', cbc,
+        {...cbc, 'algorithm': 'aes-ecb', 'key': 'sample'},
+        {'algorithm': 'aes-cbc', 'key': 'sample'},
+        {...cbc, 'key': 'sample', 'padding': 'none'},
+        for (final iv in [0, 15, 17, 16.0, '16']) {...cbc, 'key': 'sample', 'ivPrefixBytes': iv},
+        {...cbc, 'key': ''}, {...cbc, 'key': 42}, {...cbc, 'key': 'sample', 'keyBase64': encoded},
+        for (final length in [0, 15, 17, 23, 25, 31, 33]) {...cbc, 'keyBase64': base64Encode(List.filled(length, 0))},
+        for (final value in [
+          '!!!', ' $encoded', encoded.replaceAll('/', '_'), encoded.replaceAll('=', ''), encoded.replaceFirst('w', 'x'),
+        ]) {...cbc, 'keyBase64': value},
+      ]) {
+        expect(() => page(invalid), corrupt, reason: '$invalid');
+      }
+    });
   });
 
   test('拒绝冒充外部来源、凭据、控制字符、重复名称、过长及非法请求头', () {

@@ -302,12 +302,7 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
             spacing: CampusGap.small,
             children: [
               CampusIcon(CampusIcons.success, size: 18, color: CampusPalette.of(context).primary),
-              Expanded(
-                child: Text(
-                  '${result.cancelled ? "已取消，" : ""}更新 ${result.updated} 本，跳过 ${result.skipped} 本，失败 ${result.failed} 本',
-                  style: style,
-                ),
-              ),
+              Expanded(child: Text(mangaUpdateSummary(result), style: style)),
             ],
           ),
         ),

@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
@@ -119,6 +121,58 @@ enum MangaErrorCode {
 
 typedef MangaBookKey = ({MangaSourceKey source, String bookId});
 typedef MangaChapterKey = ({MangaBookKey book, String chapterId});
+
+const mangaRemotePageByteLimit = 32 << 20;
+
+/// 仅在取页期间使用。密钥不进入阅读锚点、离线清单或错误信息。
+final class MangaImageDecryptSpec {
+  MangaImageDecryptSpec._(Uint8List bytes) : keyBytes = bytes.asUnmodifiableView();
+
+  static const _algorithm = 'aes-cbc';
+  static const _ivPrefixBytes = 16;
+  String get algorithm => _algorithm;
+  int get ivPrefixBytes => _ivPrefixBytes;
+  final Uint8List keyBytes;
+
+  factory MangaImageDecryptSpec.fromJson(Object? input) {
+    const invalid = FormatException('图片解密声明无效');
+    if (input is! Map<String, Object?> ||
+        input.length != 3 ||
+        input['algorithm'] != _algorithm ||
+        input['ivPrefixBytes'] is! int ||
+        input['ivPrefixBytes'] != _ivPrefixBytes) {
+      throw invalid;
+    }
+    final key = input['key'];
+    if (key is String && key.isNotEmpty) {
+      // 按字节截断。多读一个 UTF-16 码元，保留跨截断点的代理对。
+      final prefix = utf8.encoder.convert(key, 0, math.min(key.length, 33));
+      return MangaImageDecryptSpec._(Uint8List(32)..setRange(0, math.min(prefix.length, 32), prefix));
+    }
+    final encoded = input['keyBase64'];
+    if (encoded is! String || encoded.length > 44) throw invalid;
+    final Uint8List bytes;
+    try {
+      bytes = base64Decode(encoded);
+    } on FormatException {
+      throw invalid;
+    }
+    if (!const {16, 24, 32}.contains(bytes.length) || base64Encode(bytes) != encoded) throw invalid;
+    return MangaImageDecryptSpec._(bytes);
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (other is! MangaImageDecryptSpec || other.keyBytes.length != keyBytes.length) return false;
+    for (var i = 0; i < keyBytes.length; i++) {
+      if (keyBytes[i] != other.keyBytes[i]) return false;
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hashAll(keyBytes);
+}
 
 // 原始零基页序，不受拆页、拼页、裁边或窗口变化影响。revision 标记内容清单。
 final class PageRef {

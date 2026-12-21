@@ -45,7 +45,7 @@ Future<MangaTestRuntime> openMangaTestRuntime(WidgetTester tester, {DisplayOrien
 }
 
 class MangaTestRuntime extends ToolboxRuntime {
-  MangaTestRuntime(this.manga, {super.displayOrientation}) : super(catalog: (_) => const []);
+  MangaTestRuntime(this.manga, {super.displayOrientation, super.network}) : super(catalog: (_) => const []);
 
   final MangaService manga;
 
