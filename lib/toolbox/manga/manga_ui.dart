@@ -284,7 +284,7 @@ class MangaRemoteCover extends StatefulWidget {
 }
 
 class _MangaRemoteCoverState extends State<MangaRemoteCover> {
-  // 目录与搜源离页后释放路径，键为图源、地址和请求头的摘要。磁盘淘汰和清理由工作区核对。
+  // 目录与搜源离页后释放路径，键为图源、地址、请求头与解密声明的摘要。磁盘淘汰和清理由工作区核对。
   static const _maxPaths = 256;
   static final _paths = Expando<LinkedHashMap<String, String>>();
   Completer<void>? _cancel;
@@ -302,6 +302,7 @@ class _MangaRemoteCoverState extends State<MangaRemoteCover> {
     if (widget.service.workspace != oldWidget.service.workspace || widget.cacheScope != oldWidget.cacheScope ||
         widget.localPath != oldWidget.localPath || widget.instanceId != oldWidget.instanceId ||
         widget.paused != oldWidget.paused || widget.remote?.uri != oldWidget.remote?.uri ||
+        widget.remote?.decrypt != oldWidget.remote?.decrypt ||
         !mapEquals(widget.remote?.headers, oldWidget.remote?.headers)) {
       unawaited(_load());
     }

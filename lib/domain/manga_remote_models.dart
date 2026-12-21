@@ -237,13 +237,14 @@ String _imageKey(String instanceId, Uri uri, Map<String, String> headers, [Manga
   return sha256.convert(utf8.encode(jsonEncode(identity))).toString();
 }
 
-/// 地址与请求头只用于本次取图。缓存标识不暴露可能包含的授权参数。
+/// 地址、请求头与解密声明只用于本次取图。缓存标识不暴露可能包含的授权或密钥参数。
 final class MangaRemoteCoverRef {
-  const MangaRemoteCoverRef({required this.uri, this.headers = const {}});
+  const MangaRemoteCoverRef({required this.uri, this.headers = const {}, this.decrypt});
   final Uri uri;
   final Map<String, String> headers;
+  final MangaImageDecryptSpec? decrypt;
 
-  String cacheKey(String instanceId) => _imageKey(instanceId, uri, headers);
+  String cacheKey(String instanceId) => _imageKey(instanceId, uri, headers, decrypt);
 }
 
 final class MangaRemoteMangaItem {

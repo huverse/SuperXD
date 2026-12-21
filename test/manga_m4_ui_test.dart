@@ -1286,6 +1286,16 @@ void main() {
     workspace.covers.last.result.complete(null);
     await tester.pump();
     expect(current(), isNull);
+    final keyA = MangaImageDecryptSpec.fromJson({'algorithm': 'aes-cbc', 'key': 'key-a', 'ivPrefixBytes': 16});
+    final keyB = MangaImageDecryptSpec.fromJson({'algorithm': 'aes-cbc', 'key': 'key-b', 'ivPrefixBytes': 16});
+    await show('second', ref: MangaRemoteCoverRef(uri: remote.uri, headers: remote.headers, decrypt: keyA));
+    workspace.covers.last.result.complete(path);
+    await tester.pump();
+    expect(current(), path);
+    final beforeKeyChange = workspace.covers.length;
+    await show('second', ref: MangaRemoteCoverRef(uri: remote.uri, headers: remote.headers, decrypt: keyB));
+    expect(workspace.covers.length, beforeKeyChange + 1);
+    expect(current(), isNull);
     await show('first');
     expect(current(), isNull);
   });

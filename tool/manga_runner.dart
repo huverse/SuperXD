@@ -328,9 +328,7 @@ Future<Map<String, Object?>> runMangaCommand(List<String> arguments) async {
         'pages': result.length,
         'descramble': result.whereType<_Json>().where((page) => page['descramble'] != null).length,
       },
-      'result': method == 'pages' && result is List<Object?>
-          ? [for (final page in result) _pageSummary(page)]
-          : result,
+      'result': _redactResult(method, result),
     };
   } on MangaRemoteException {
     replay?.check();
@@ -340,12 +338,38 @@ Future<Map<String, Object?>> runMangaCommand(List<String> arguments) async {
   }
 }
 
-// 单步命令的结果会写入终端和构建日志。套件仍在内存里比较完整声明。
-Object? _pageSummary(Object? page) {
-  if (page is! _Json || page['decrypt'] is! _Json) return page;
-  final spec = page['decrypt'] as _Json;
+Object? _redactResult(String method, Object? result) {
+  if (method == 'pages' && result is List<Object?>) {
+    return [for (final page in result) _imageSummary(page)];
+  }
+  if (method == 'details') return _itemSummary(result);
+  if (result is _Json && result['items'] is List<Object?>) {
+    return {
+      ...result,
+      'items': [for (final item in result['items'] as List<Object?>) _itemSummary(item)],
+    };
+  }
+  return result;
+}
+
+Object? _itemSummary(Object? item) {
+  if (item is! _Json) return item;
+  final hasCover = item['cover'] is _Json;
+  final hasCoverUrl = item['coverUrl'] is _Json;
+  if (!hasCover && !hasCoverUrl) return item;
   return {
-    ...page,
+    ...item,
+    if (hasCover) 'cover': _imageSummary(item['cover']),
+    if (hasCoverUrl) 'coverUrl': _imageSummary(item['coverUrl']),
+  };
+}
+
+// 单步命令的结果会写入终端和构建日志。套件仍在内存里比较完整声明。
+Object? _imageSummary(Object? image) {
+  if (image is! _Json || image['decrypt'] is! _Json) return image;
+  final spec = image['decrypt'] as _Json;
+  return {
+    ...image,
     'decrypt': {'algorithm': spec['algorithm'], 'ivPrefixBytes': spec['ivPrefixBytes']},
   };
 }

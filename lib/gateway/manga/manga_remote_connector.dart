@@ -37,7 +37,11 @@ abstract class MangaRemoteConnector {
     MangaRemoteCoverRef cover, {
     MangaPurpose purpose = MangaPurpose.browse,
     Future<void>? cancel,
-  }) => page(MangaRemotePageItem(uri: cover.uri, headers: cover.headers), purpose: purpose, cancel: cancel);
+  }) => page(
+    MangaRemotePageItem(uri: cover.uri, headers: cover.headers, decrypt: cover.decrypt),
+    purpose: purpose,
+    cancel: cancel,
+  );
 
   Future<void> close();
 }

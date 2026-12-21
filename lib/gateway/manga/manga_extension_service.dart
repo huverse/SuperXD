@@ -840,7 +840,14 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
     MangaRemoteCoverRef cover, {
     MangaPurpose purpose = MangaPurpose.browse,
     Future<void>? cancel,
-  }) => executor.image(_request(purpose, cancel), package, source, cover.uri, headers: cover.headers);
+  }) => executor.image(
+    _request(purpose, cancel),
+    package,
+    source,
+    cover.uri,
+    headers: cover.headers,
+    decrypt: cover.decrypt,
+  );
 
   @override
   Future<void> close() async {

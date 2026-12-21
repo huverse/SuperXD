@@ -256,9 +256,17 @@ void main() {
       expect(cacheKey, isNot(contains(encoded)));
       expect(cacheKey, isNot(contains(spec['key'])));
       expect(() => manifest.decodePage({'url': 'https://example.com/books', 'decrypt': spec}), restricted);
+      final cover = manifest.decodeCover({'url': url, 'decrypt': spec})!;
+      expect(cover.decrypt, encrypted.decrypt);
+      expect(cover.cacheKey('source'), cacheKey);
+      expect(cover.cacheKey('source'), manifest.decodeCover({'uri': url, 'decrypt': {...cbc, 'keyBase64': encoded}})!.cacheKey('source'));
+      expect(cover.cacheKey('source'), isNot(manifest.decodeCover({'url': url, 'decrypt': {...cbc, 'key': 'another-key'}})!.cacheKey('source')));
+      expect(cover.cacheKey('source'), isNot(manifest.decodeCover(url)!.cacheKey('source')));
+      expect(() => manifest.decodeCover({'url': 'https://example.com/books', 'decrypt': spec}), restricted);
+      expect(() => manifest.decodeCover({'url': url, 'headers': {'cookie': 'a'}, 'decrypt': null}), restricted);
     });
 
-    test('无效算法、IV 前缀、密钥和非规范 Base64 均按坏页拒绝', () {
+    test('无效算法、IV 前缀、密钥和非规范 Base64 均按坏页或坏封面拒绝', () {
       final encoded = base64Encode(List.filled(16, 255));
       final corrupt = throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.corrupt));
       for (final invalid in [
@@ -274,6 +282,7 @@ void main() {
         ]) {...cbc, 'keyBase64': value},
       ]) {
         expect(() => page(invalid), corrupt, reason: '$invalid');
+        expect(() => manifest.decodeCover({'url': url, 'decrypt': invalid}), corrupt, reason: 'cover $invalid');
       }
     });
   });
