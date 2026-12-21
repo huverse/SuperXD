@@ -19,6 +19,7 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_route_probe.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sidecar_models.dart';
 import 'package:superxd/domain/manga_storage_location.dart';
@@ -509,6 +510,24 @@ final class _LocalWorkspace implements MangaWorkspacePort {
 
   @override
   Future<Map<String, String>> sourcePreferences(String instanceId) => _gateway.sourcePreferences(instanceId);
+
+  @override
+  Future<MangaSourceRoutes> sourceRoutes(String instanceId) => _gateway.sourceRoutes(instanceId);
+
+  @override
+  Future<MangaSourceRouteProbeReport> probeSourceRoutes(String instanceId, {Future<void>? cancel}) =>
+      _gateway.probeSourceRoutes(instanceId, cancel: cancel);
+
+  @override
+  Future<MangaSourceRouteProbeReport?> tryAutoFailoverRoute(String instanceId, {Future<void>? cancel}) =>
+      _gateway.tryAutoFailoverRoute(instanceId, cancel: cancel);
+
+  @override
+  Future<void> revertSourceRoutes(MangaSourceRouteProbeReport report) => _gateway.revertSourceRoutes(report);
+
+  @override
+  Stream<MangaSourceHealthSummary> probeEnabledSources({Future<void>? cancel}) =>
+      _gateway.probeEnabledSources(cancel: cancel);
 
   @override
   Future<List<MangaPluginFilterDef>> sourceFilters(String instanceId, {Future<void>? cancel}) =>

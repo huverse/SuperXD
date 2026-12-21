@@ -113,6 +113,32 @@ dart run tool/manga_runner.dart "$DEMO"
 - `referer`、`origin` 也禁止写入 `allowedHeaders`。脚本可按专门的来源规则设置它们，值必须是清单已授权主机和端口的 HTTPS 地址，不得带用户信息或片段。
 - 每次重定向都按新地址和实际方法重新检查，包括同站点跳转。默认只保留 `accept`、`accept-language`、`user-agent` 与宿主设置的 `accept-encoding`。其余请求头仅在目标规则明确声明时才可保留。已移除的值不会在后续跳转中恢复。
 
+### 线路与测速
+
+在 `sources[]` 的图源对象中可选填 `routes`。下例复用上文的 `cdn.example.com` 子域与 `/images/` 授权。脚本应按 `input.preferences.imageHost` 选取实际图床。
+
+```json
+{
+  "preferences": [{
+    "id":"imageHost","label":"图床线路","type":"choice",
+    "options":["a.cdn.example.com","b.cdn.example.com"],
+    "optionLabels":{"a.cdn.example.com":"线路一","b.cdn.example.com":"线路二"}
+  }],
+  "routes": [{
+    "prefId":"imageHost","label":"图床线路","kind":"image",
+    "options":[
+      {"value":"a.cdn.example.com","probeUri":"https://a.cdn.example.com/images/sample.png","method":"HEAD","purpose":"image"},
+      {"value":"b.cdn.example.com","probeUri":"https://b.cdn.example.com/images/","purpose":"image","expectedStatuses":[200,301,302,404]}
+    ]
+  }]
+}
+```
+
+- 每组 `prefId` 唯一，指向本图源的非敏感 `choice` 偏好。每个 `value` 必须是该偏好的选项，组内不能重复。显示名沿用偏好的 `optionLabels`。组名填 `label`，`kind` 可选 `api`、`site`、`reader`、`image` 或 `other`。
+- 每项的 `probeUri` 选稳定、公开、无副作用的 HTTPS 地址。方法 `method` 默认 `GET`，也可填 `HEAD`。两者都按 `GET` 校验已有 `network` 规则，主机、端口、路径与 `purpose`（`metadata` 或 `image`）均须匹配。可选 `headers` 遵循上述请求头授权。地址和请求头均不得携带凭据。
+- 默认将 2xx 和 3xx 视为可用。显式填写 `expectedStatuses` 时只接受列出的状态码。优先用小型样图。若图床没有固定公开样图，可在图片授权路径（不带查询参数）上加入 404，表示能连到图床节点。实际图片是否存在仍需读图时确认。
+- 省略 `routes` 时，宿主从普通选择偏好和已有授权推导线路。无法匹配探测地址的线路只供手动切换。测速仅由前台操作触发，仅本机模式下禁用。自动切换默认关闭。
+
 ## QuickJS 调用约定
 
 - 脚本调用一次 `defineMangaSource({…})`。每个方法同步接收 `(input, state)`，`input.source` 为 `stableId`，`input.preferences` 为普通偏好。每步重建引擎，不能跨步保存全局状态或 DOM 句柄。禁用 `eval` 与 `Function`，不返回 Promise。

@@ -71,6 +71,11 @@ final class MangaRequest {
 
   /// 仅手动重试在线单页时绕过已缓存的原图。
   final bool forceRefresh;
+
+  // 同一次目录读取可跨多个脚本步骤，任一步发起 POST 后禁止自动重放整次操作。
+  bool _hasPost = false;
+  bool get hasPost => _hasPost;
+  void markPost() => _hasPost = true;
   final Future<void> cancel;
   final Duration _timeout;
   final _elapsed = Stopwatch()..start();

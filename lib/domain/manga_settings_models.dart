@@ -25,6 +25,7 @@ final class MangaModuleSettings {
     this.autoDownloadExcludedCategories = const {},
     this.defaultSourceLanguages = const {},
     this.globalSearchConcurrency = 4,
+    this.autoSwitchFastestRoute = false,
     this.secureScreenMode = MangaSecureScreenMode.incognito,
     this.lockTimeoutMinutes = 0,
   });
@@ -52,6 +53,7 @@ final class MangaModuleSettings {
   final Set<int> autoDownloadExcludedCategories;
   final Set<String> defaultSourceLanguages;
   final int globalSearchConcurrency;
+  final bool autoSwitchFastestRoute;
   final MangaSecureScreenMode secureScreenMode;
   final int lockTimeoutMinutes;
 
@@ -74,6 +76,7 @@ final class MangaModuleSettings {
     Set<int>? autoDownloadExcludedCategories,
     Set<String>? defaultSourceLanguages,
     int? globalSearchConcurrency,
+    bool? autoSwitchFastestRoute,
     MangaSecureScreenMode? secureScreenMode,
     int? lockTimeoutMinutes,
   }) => MangaModuleSettings(
@@ -95,6 +98,7 @@ final class MangaModuleSettings {
     autoDownloadExcludedCategories: autoDownloadExcludedCategories ?? this.autoDownloadExcludedCategories,
     defaultSourceLanguages: defaultSourceLanguages ?? this.defaultSourceLanguages,
     globalSearchConcurrency: globalSearchConcurrency ?? this.globalSearchConcurrency,
+    autoSwitchFastestRoute: autoSwitchFastestRoute ?? this.autoSwitchFastestRoute,
     secureScreenMode: secureScreenMode ?? this.secureScreenMode,
     lockTimeoutMinutes: lockTimeoutMinutes ?? this.lockTimeoutMinutes,
   );
@@ -118,6 +122,7 @@ final class MangaModuleSettings {
     'autoDownloadExcludedCategories': autoDownloadExcludedCategories.toList()..sort(),
     'defaultSourceLanguages': defaultSourceLanguages.toList()..sort(),
     'globalSearchConcurrency': globalSearchConcurrency,
+    'autoSwitchFastestRoute': autoSwitchFastestRoute,
     'secureScreenMode': secureScreenMode.name,
     'lockTimeoutMinutes': lockTimeoutMinutes,
   };
@@ -164,6 +169,7 @@ final class MangaModuleSettings {
         values<String>('defaultSourceLanguages').where((code) => code.trim().isNotEmpty && code.length <= 24),
       ),
       globalSearchConcurrency: choice('globalSearchConcurrency', const {1, 2, 3, 4}, defaults.globalSearchConcurrency),
+      autoSwitchFastestRoute: flag('autoSwitchFastestRoute', defaults.autoSwitchFastestRoute),
       secureScreenMode: MangaSecureScreenMode.values.firstWhere(
         (mode) => mode.name == json['secureScreenMode'],
         orElse: () => defaults.secureScreenMode,

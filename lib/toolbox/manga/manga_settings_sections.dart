@@ -222,6 +222,13 @@ class _BrowseSettingsState extends _SettingsState<MangaBrowseSettingsPage, _Brow
         action('管理扩展仓库', CampusIcons.puzzle, () => push(MangaRepositoriesPage(runtime: widget.runtime, service: widget.service))),
         multi('默认图源语言', CampusIcons.web, {for (final lang in languages) lang: mangaLanguageLabel(lang)},
             selected, (v) => save(s.copyWith(defaultSourceLanguages: v)), emptyLabel: '全部语言'),
+        CampusSwitchTile(
+          title: const BalancedText('自动切至最快线路'),
+          subtitle: const Text('测速或当前线路失败时自动切换，并提示可切回'),
+          leading: CampusIcon(CampusIcons.speed, color: CampusPalette.of(context).primary),
+          value: s.autoSwitchFastestRoute,
+          onChanged: (v) => save(s.copyWith(autoSwitchFastestRoute: v)),
+        ),
         Padding(
           padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
           child: mangaRatingField(context, update.maxContentRating,

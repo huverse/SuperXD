@@ -99,13 +99,23 @@ enum MangaRemoteKind {
 enum MangaRemoteAuthKind { none, basic, bearer, apiKey }
 
 final class MangaRemoteException implements Exception {
-  const MangaRemoteException(this.message, {this.code = MangaErrorCode.network, this.retryAt, this.statusCode, this.challenge});
+  const MangaRemoteException(this.message, {
+    this.code = MangaErrorCode.network, this.retryAt, this.statusCode, this.challenge, this.hasPost = false,
+  });
 
   final String message;
   final MangaErrorCode code;
   final DateTime? retryAt;
   final int? statusCode;
   final MangaChallengeRequest? challenge;
+  final bool hasPost;
+
+  bool get canFailoverRoute => !hasPost && switch (code) {
+    MangaErrorCode.timeout || MangaErrorCode.rateLimited => true,
+    MangaErrorCode.network => statusCode == null || statusCode == 408 || statusCode! >= 500,
+    _ => false,
+  };
+
   @override
   String toString() => message;
 }

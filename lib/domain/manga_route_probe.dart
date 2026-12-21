@@ -1,0 +1,228 @@
+import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
+
+/// 已声明时只采用扩展给出的探测目标。旧包按规则的原始路径前缀探测，不猜业务接口。
+List<MangaPluginRouteGroupDef> deriveMangaSourceRouteGroups(
+  MangaPluginManifest manifest,
+  MangaPluginSourceDef source,
+) {
+  if (source.routes.isNotEmpty) return source.routes;
+  return List.unmodifiable(_legacyGroups(manifest, source));
+}
+
+/// 快捷切换保留未声明测速的线路偏好，例如仅通过请求头选择地区的图床。
+List<MangaPluginRouteGroupDef> mangaSourceRouteChoices(
+  MangaPluginManifest manifest,
+  MangaPluginSourceDef source,
+) {
+  final groups = deriveMangaSourceRouteGroups(manifest, source);
+  if (source.routes.isEmpty) return groups;
+  final declared = {for (final group in groups) group.prefId};
+  return List.unmodifiable([
+    for (final group in groups) _completeChoices(group, source),
+    ..._legacyGroups(manifest, source, manualOnly: true, omit: declared),
+  ]);
+}
+
+MangaPluginRouteGroupDef _completeChoices(MangaPluginRouteGroupDef group, MangaPluginSourceDef source) {
+  final pref = source.preferences.firstWhere((p) => p.id == group.prefId);
+  if (pref.options.length == group.options.length) return group;
+  return MangaPluginRouteGroupDef(
+    prefId: group.prefId,
+    label: group.label,
+    kind: group.kind,
+    options: List.unmodifiable([
+      ...group.options,
+      for (final value in pref.options)
+        if (!group.options.any((option) => option.value == value)) MangaPluginRouteOptionDef(value: value),
+    ]),
+  );
+}
+
+Iterable<MangaPluginRouteGroupDef> _legacyGroups(
+  MangaPluginManifest manifest,
+  MangaPluginSourceDef source, {
+  bool manualOnly = false,
+  Set<String> omit = const {},
+}) sync* {
+  for (final pref in source.preferences) {
+    if (pref.type != MangaPluginPreferenceType.choice || pref.sensitive || omit.contains(pref.id)) continue;
+    final id = pref.id.toLowerCase();
+    final kind = switch (id) {
+      'apihost' || 'apiline' || 'apiroute' => MangaPluginRouteKind.api,
+      'sitehost' || 'siteline' || 'site' => MangaPluginRouteKind.site,
+      'readerhost' || 'readerline' || 'readingline' => MangaPluginRouteKind.reader,
+      'coverhost' || 'imagehost' || 'imageline' || 'cdn' || 'cdnhost' => MangaPluginRouteKind.image,
+      _ => MangaPluginRouteKind.other,
+    };
+    final options = [for (final value in pref.options) _legacyOption(manifest, pref, kind, value)];
+    final matched = options.where((o) => o.probeUri != null);
+    if (matched.isEmpty && id != 'region' && id != 'line' && !id.endsWith('route') &&
+        !const {'apiline', 'siteline', 'readerline', 'readingline', 'imageline', 'cdnline'}.contains(id) &&
+        !_lineLabel(pref.label) && !pref.options.every((value) => _lineLabel(pref.labelOf(value)))) {
+      continue;
+    }
+    yield MangaPluginRouteGroupDef(
+      prefId: pref.id,
+      label: pref.label,
+      kind: matched.isNotEmpty && matched.every((o) => o.purpose == 'image') ? MangaPluginRouteKind.image : kind,
+      options: List.unmodifiable(manualOnly
+          ? pref.options.map((value) => MangaPluginRouteOptionDef(value: value))
+          : options),
+    );
+  }
+}
+
+bool _lineLabel(String label) => label.contains('线路') || label.contains('線路');
+
+MangaPluginRouteOptionDef _legacyOption(
+  MangaPluginManifest manifest,
+  MangaPluginPreferenceDef pref,
+  MangaPluginRouteKind kind,
+  String value,
+) {
+  final manual = MangaPluginRouteOptionDef(value: value);
+  final host = value.toLowerCase();
+  if (!host.contains('.') || !validMangaDnsHost(host) || host.endsWith('.lan')) return manual;
+  final purpose = kind == MangaPluginRouteKind.image ? 'image' : 'metadata';
+  MangaPluginRouteOptionDef? fallback;
+  for (final rule in manifest.network) {
+    if (!rule.methods.contains('GET')) continue;
+    if (rule.origin.host != host && (!rule.includeSubdomains || !host.endsWith('.${rule.origin.host}'))) continue;
+    final uri = rule.origin.replace(host: host, path: rule.pathPrefix);
+    if (!rule.allows(uri, 'GET', rule.purpose)) continue;
+    final option = MangaPluginRouteOptionDef(
+      value: value,
+      probeUri: uri,
+      purpose: rule.purpose,
+      expectedStatuses: rule.purpose == 'image' ? const {200, 204, 301, 302, 303, 307, 308, 404} : const {},
+    );
+    if (purpose == rule.purpose) return option;
+    fallback ??= option;
+  }
+  return fallback ?? manual;
+}
+
+/// 当前版本和非敏感偏好快照，供显示、切换及撤销时核对。
+final class MangaSourceRoutes {
+  const MangaSourceRoutes({
+    required this.source,
+    required this.groups,
+    required this.values,
+    required this.version,
+  });
+
+  final MangaPluginSourceDef source;
+  final List<MangaPluginRouteGroupDef> groups;
+  final Map<String, String> values;
+  final MangaPluginVersion version;
+}
+
+enum MangaRouteHealth {
+  available('可用'),
+  challengeRequired('需验证'),
+  rateLimited('限流'),
+  timeout('超时'),
+  unavailable('不可用'),
+  blocked('联网已限制');
+
+  const MangaRouteHealth(this.label);
+  final String label;
+}
+
+final class MangaRouteProbeResult {
+  const MangaRouteProbeResult({
+    required this.prefId,
+    required this.optionValue,
+    required this.optionLabel,
+    required this.health,
+    this.rttMs,
+    this.statusCode,
+    this.reason = '',
+    this.isCurrent = false,
+    this.isRecommended = false,
+    required this.checkedAt,
+  });
+
+  final String prefId;
+  final String optionValue;
+  final String optionLabel;
+  final MangaRouteHealth health;
+  final int? rttMs;
+  final int? statusCode;
+  final String reason;
+  final bool isCurrent;
+  final bool isRecommended;
+  final DateTime checkedAt;
+
+  MangaRouteProbeResult copyWith({bool? isCurrent, bool? isRecommended}) => MangaRouteProbeResult(
+    prefId: prefId,
+    optionValue: optionValue,
+    optionLabel: optionLabel,
+    health: health,
+    rttMs: rttMs,
+    statusCode: statusCode,
+    reason: reason,
+    isCurrent: isCurrent ?? this.isCurrent,
+    isRecommended: isRecommended ?? this.isRecommended,
+    checkedAt: checkedAt,
+  );
+}
+
+final class MangaRouteGroupReport {
+  const MangaRouteGroupReport({
+    required this.group,
+    required this.currentValue,
+    required this.results,
+    this.recommendedValue,
+    this.switchedToValue,
+    this.previousValue,
+  });
+
+  final MangaPluginRouteGroupDef group;
+  final String currentValue;
+  final List<MangaRouteProbeResult> results;
+  final String? recommendedValue;
+  final String? switchedToValue;
+  final String? previousValue;
+}
+
+final class MangaSourceRouteProbeReport {
+  const MangaSourceRouteProbeReport({
+    required this.instanceId,
+    required this.sourceName,
+    required this.groups,
+    required this.checkedAt,
+    this.autoSwitched = false,
+    this.version,
+  });
+
+  final String instanceId;
+  final String sourceName;
+  final List<MangaRouteGroupReport> groups;
+  final DateTime checkedAt;
+  final bool autoSwitched;
+  final MangaPluginVersion? version;
+}
+
+final class MangaSourceHealthSummary {
+  const MangaSourceHealthSummary({
+    required this.instanceId,
+    required this.sourceName,
+    required this.health,
+    this.bestRttMs,
+    required this.availableRoutes,
+    required this.totalRoutes,
+    required this.summary,
+    required this.checkedAt,
+  });
+
+  final String instanceId;
+  final String sourceName;
+  final MangaRouteHealth health;
+  final int? bestRttMs;
+  final int availableRoutes;
+  final int totalRoutes;
+  final String summary;
+  final DateTime checkedAt;
+}

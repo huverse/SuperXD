@@ -666,7 +666,6 @@ final class MangaScriptExecutor {
   final MangaRemoteHttp _http;
   final bool _shared;
   final _worker = _Worker();
-  final _windows = <String, List<DateTime>>{};
   bool _closed = false;
 
   static Set<String> _challengeHosts(MangaPluginManifest manifest, String host) => {
@@ -754,6 +753,7 @@ final class MangaScriptExecutor {
               : data;
         case NeedHttp(:final plan):
           continuation = result.continuation;
+          if (plan.method == 'POST') request.markPost();
           final response = await _send(
             budget, manifest, source, plan, 'metadata', cache: cache,
             chapterPage: entrypoint == 'chapters' && index > 0 && plan.method == 'GET',
@@ -860,23 +860,14 @@ final class MangaScriptExecutor {
         authorize: (uri, method, now) {
           if (_closed) throw _cancelled;
           if (budget.calls >= budget.maxCalls) throw _limit;
-          final pacing = manifest.pacing;
-          final window = _windows.putIfAbsent(manifest.id, () => []);
-          if (_windows.length > 64) _windows.remove(_windows.keys.first);
-          window.removeWhere((time) => !time.add(pacing.window).isAfter(now));
-          // 封面按需等待，尽量为用户打开详情和章节各留一次请求。等待本身不计入调用限额。
-          if (purpose == 'image' && budget.request.purpose == MangaPurpose.browse &&
-              window.isNotEmpty && window.length >= pacing.requests - 2) {
-            return window.first.add(pacing.window).difference(now);
-          }
-          if (window.length >= pacing.requests) {
-            final until = window.first.add(pacing.window);
-            // 快速翻页可在一次章节查询内耗尽清单窗口。续页发送前让出网络槽，保留首请求与 429 规则。
-            if (chapterPage && method == 'GET') return until.difference(now);
-            throw MangaRemoteException(mangaRetryMessage(until), code: MangaErrorCode.rateLimited, retryAt: until);
-          }
+          final wait = _http.reservePluginRequest(
+            manifest,
+            now,
+            reserve: purpose == 'image' && budget.request.purpose == MangaPurpose.browse ? 2 : 0,
+            wait: chapterPage && method == 'GET',
+          );
+          if (wait != null) return wait;
           budget.calls++;
-          window.add(now);
           return null;
         },
       );

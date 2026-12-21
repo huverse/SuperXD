@@ -39,6 +39,7 @@ const _settings = MangaModuleSettings(
   autoDownloadExcludedCategories: {8, 0},
   defaultSourceLanguages: {'zh', 'ja'},
   globalSearchConcurrency: 1,
+  autoSwitchFastestRoute: true,
   secureScreenMode: MangaSecureScreenMode.always,
   lockTimeoutMinutes: 30,
 );
@@ -56,6 +57,8 @@ void main() {
     expect((restored.deleteReadDelayHours, restored.globalSearchConcurrency, restored.lockTimeoutMinutes), (24, 1, 30));
     expect(restored.autoDownloadExcludedCategories, {0, 8});
     expect(restored.defaultSourceLanguages, {'ja', 'zh'});
+    expect(restored.autoSwitchFastestRoute, isTrue);
+    expect(restored.copyWith(autoSwitchFastestRoute: false).autoSwitchFastestRoute, isFalse);
     expect(restored.secureScreenMode, MangaSecureScreenMode.always);
     final standard = restored.copyWith(defaultCategoryId: 0);
     expect(MangaModuleSettings.fromJson(standard.toJson()).defaultCategoryId, 0);
@@ -65,6 +68,7 @@ void main() {
 
   test('旧版、未知和越界设置按字段回退，不覆盖其余有效设置', () {
     const defaults = MangaModuleSettings();
+    expect(defaults.autoSwitchFastestRoute, isFalse);
     expect(MangaModuleSettings.fromJson({}).toJson(), defaults.toJson());
     final parsed = MangaModuleSettings.fromJson({
       'unknown': 'future',
@@ -81,6 +85,7 @@ void main() {
       'autoDownloadExcludedCategories': [0, -1, 3, 3, '5'],
       'defaultSourceLanguages': ['', 'zh', null, 'zh'],
       'globalSearchConcurrency': 0,
+      'autoSwitchFastestRoute': 'true',
       'secureScreenMode': 'unknown',
       'lockTimeoutMinutes': 15,
     });
@@ -199,7 +204,9 @@ void main() {
     await first.close();
     final workspace = await openMangaGatewayWorkspace(base, network: null, vault: MemoryMangaRemoteVault());
     addTearDown(workspace.close);
-    expect((await workspace.moduleSettings()).defaultCategoryId, id);
+    final settings = await workspace.moduleSettings();
+    expect(settings.defaultCategoryId, id);
+    expect(settings.autoSwitchFastestRoute, isTrue);
     await workspace.deleteCategory(id);
     expect((await workspace.moduleSettings()).toJson(), _settings.copyWith(
       defaultCategoryId: null, autoDownloadExcludedCategories: {0},

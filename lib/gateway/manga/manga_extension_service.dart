@@ -611,6 +611,13 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
       if (field == null || !field.accepts(entry.value)) throw _invalid;
       (field.sensitive ? secret : plain)[entry.key] = entry.value;
     }
+    if (secret.isEmpty && plain.isNotEmpty) {
+      final routes = mangaSourceRouteChoices(package.manifest, source);
+      if (plain.keys.every((id) => routes.any((group) => group.prefId == id))) {
+        await _gate(() => _saveRoutes(source, plain), write: true);
+        return;
+      }
+    }
     await _invalidate({instanceId}, () async {
       if (secret.isNotEmpty) {
         final stored = await _preferences.read(instanceId);
@@ -619,6 +626,29 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
       await _db.savePluginPreferences(instanceId, {...await _db.pluginPreferences(instanceId), ...plain});
     });
   });
+
+  // 在工作区存储锁内更新。线路不改变授权，保留绑定和下载队列，已取到旧连接器的任务继续用原快照。
+  Future<void> _saveRoutes(MangaPluginSourceDef source, Map<String, String> changes, {void Function()? check}) async {
+    final id = source.instanceId;
+    final stored = await _db.pluginPreferences(id);
+    check?.call();
+    await _db.savePluginPreferences(id, {...stored, ...changes});
+    final binding = _bindings[id];
+    if (binding == null) return;
+    if (binding.connector case final _ScriptConnector previous) {
+      final next = _ScriptConnector(
+        _executor, previous.package, previous.source, {...previous.preferences, ...changes}, _filterCache,
+      );
+      // 用户已提交的动态筛选仍可校验。下次手动展开时按新线路取最新定义。
+      if (source.capabilities.contains(MangaPluginCapability.filters)) {
+        final old = _filterCache.read(previous._filterKey);
+        if (old != null && _filterCache.read(next._filterKey) == null) {
+          _filterCache.put(next._filterKey, (filters: old.filters, refreshAt: DateTime.utc(1970)));
+        }
+      }
+      binding.connector = next;
+    }
+  }
 
   Future<_Binding> _scriptBinding(String id) async {
     final (package, source) = await _source(id, running: true);
@@ -647,7 +677,7 @@ final class _FilterCache {
     if (_entries.length > 32) _entries.remove(_entries.keys.first);
   }
 
-  void remove(_FilterKey key) => _entries.remove(key);
+  void removeSource(String id) => _entries.removeWhere((key, _) => key.$1 == id);
 }
 
 /// 只让经过校验的展示名和不透明键进入书库，临时页链接留在当前会话。
@@ -727,28 +757,36 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
         if (!source.filters.any(accepts) && cached?.any(accepts) != true) throw _invalid;
       }
     }
-    if (uri != null) {
-      final request = _request(purpose, cancel);
-      final resolved = decodeMangaScriptLink(manifest, await _run(request, 'resolveLink', {
-        'url': uri.toString(),
-        'cursor': ?cursor,
-      }));
-      if (resolved.catalog case final catalog?) return catalog;
-      final key = resolved.mangaKey!;
-      final book = await _details(request, MangaRemoteMangaItem(id: key, title: key));
-      return MangaRemoteCatalogPage(items: [book]);
+    final request = _request(purpose, cancel);
+    try {
+      if (uri != null) {
+        final resolved = decodeMangaScriptLink(manifest, await _run(request, 'resolveLink', {
+          'url': uri.toString(),
+          'cursor': ?cursor,
+        }));
+        if (resolved.catalog case final catalog?) return catalog;
+        final key = resolved.mangaKey!;
+        final book = await _details(request, MangaRemoteMangaItem(id: key, title: key));
+        return MangaRemoteCatalogPage(items: [book]);
+      }
+      final action = query.isNotEmpty
+          ? 'search'
+          : latest
+          ? 'latest'
+          : 'popular';
+      final result = await _run(request, action, {
+        'query': query,
+        'cursor': cursor,
+        'filters': filters,
+      });
+      return decodeMangaScriptCatalog(manifest, result);
+    } on MangaRemoteException catch (error, stack) {
+      if (!request.hasPost) rethrow;
+      Error.throwWithStackTrace(MangaRemoteException(
+        error.message, code: error.code, statusCode: error.statusCode, retryAt: error.retryAt,
+        challenge: error.challenge, hasPost: true,
+      ), stack);
     }
-    final action = query.isNotEmpty
-        ? 'search'
-        : latest
-        ? 'latest'
-        : 'popular';
-    final result = await _run(_request(purpose, cancel), action, {
-      'query': query,
-      'cursor': cursor,
-      'filters': filters,
-    });
-    return decodeMangaScriptCatalog(manifest, result);
   }
 
   Future<MangaRemoteMangaItem> _details(
@@ -852,6 +890,6 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
   @override
   Future<void> close() async {
     _closed = true;
-    if (source.capabilities.contains(MangaPluginCapability.filters)) _filterCache.remove(_filterKey);
+    if (source.capabilities.contains(MangaPluginCapability.filters)) _filterCache.removeSource(source.instanceId);
   }
 }
