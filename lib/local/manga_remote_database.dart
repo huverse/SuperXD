@@ -1,5 +1,7 @@
 part of 'package:superxd/local/manga_database.dart';
 
+const _externalPathColumn = 'external_path TEXT';
+
 // 本机授权和下载状态只随主库复制到影子库。相同的 Mihon 源编号不能赋予备份内的书章联网能力。
 const _remoteSchema = [
   '''CREATE TABLE IF NOT EXISTS remote_source(
@@ -20,7 +22,8 @@ const _remoteSchema = [
   '''CREATE TABLE IF NOT EXISTS offline_chapter(
     chapter_id INTEGER PRIMARY KEY, manga_id INTEGER NOT NULL,
     page_count INTEGER NOT NULL CHECK(page_count>0), bytes INTEGER NOT NULL CHECK(bytes>0),
-    as_cbz INTEGER NOT NULL, pinned INTEGER NOT NULL, published_at TEXT NOT NULL, revision TEXT NOT NULL DEFAULT ''
+    as_cbz INTEGER NOT NULL, pinned INTEGER NOT NULL, published_at TEXT NOT NULL, revision TEXT NOT NULL DEFAULT '',
+    $_externalPathColumn
   )''',
   'CREATE INDEX IF NOT EXISTS offline_book ON offline_chapter(manga_id,chapter_id)',
   '''CREATE TABLE IF NOT EXISTS manga_pending_delete(
@@ -37,6 +40,7 @@ typedef MangaRemoteChapterLocation = ({
   int chapterId,
   int mangaId,
   String instanceId,
+  String sourceName,
   String mangaTitle,
   String chapterName,
   String mangaKey,
@@ -191,8 +195,9 @@ extension MangaRemoteDatabase on MangaDatabase {
     for (final ids in mangaChunks(chapterIds)) {
       final rows = await raw.rawQuery('''
         SELECT c.id,c.manga_id,c.remote_url,c.name,c.bookmark,c.is_read,m.title,
-               m.remote_url AS manga_url,r.instance_id
+               m.remote_url AS manga_url,r.instance_id,s.name AS source_name
         FROM chapter c JOIN manga m ON m.id=c.manga_id
+        JOIN source s ON s.id=m.source_id
         JOIN remote_binding b ON b.manga_id=m.id AND b.chapter_id=c.id
         JOIN $_boundSources r ON r.source_id=m.source_id
         WHERE c.id IN (${mangaSlots(ids.length)}) AND c.content_access IN (0,1)''', ids);
@@ -202,6 +207,7 @@ extension MangaRemoteDatabase on MangaDatabase {
           chapterId: id,
           mangaId: row['manga_id'] as int,
           instanceId: row['instance_id'] as String,
+          sourceName: row['source_name'] as String,
           mangaTitle: row['title'] as String,
           chapterName: row['name'] as String,
           mangaKey: row['manga_url'] as String,
@@ -467,6 +473,7 @@ extension MangaRemoteDatabase on MangaDatabase {
           'as_cbz': chapter.asCbz ? 1 : 0,
           'pinned': chapter.pinned ? 1 : 0,
           'revision': chapter.revision,
+          'external_path': _offlinePath(chapter.externalPath),
           'published_at': chapter.publishedAt.toUtc().toIso8601String(),
         });
         await tx.insert('download_task', _taskRow(task), conflictAlgorithm: ConflictAlgorithm.replace);
@@ -535,7 +542,11 @@ extension MangaRemoteDatabase on MangaDatabase {
   }
 
   // 同一工作区锁内检查在读租约和保护标记，再移除索引。在读章稍后复查。
-  Future<List<MangaOfflineChapter>> takeReadDeletions(DateTime now, bool Function(int) isReading) async {
+  Future<List<MangaOfflineChapter>> takeReadDeletions(
+    DateTime now,
+    bool Function(int) isReading, {
+    Future<bool> Function(MangaOfflineChapter)? deleteExternal,
+  }) async {
     final due = await raw.query(
       'manga_pending_delete', columns: ['chapter_id'], where: 'due_at<=?',
       whereArgs: [_deletionTime(now)], orderBy: 'due_at', limit: 64,
@@ -552,7 +563,8 @@ extension MangaRemoteDatabase on MangaDatabase {
       if (chapter.pinned || location == null || !location.read || location.bookmark) continue;
       if (isReading(chapter.chapterId)) {
         later.add(chapter.chapterId);
-      } else {
+      } else if (chapter.externalPath == null || (await deleteExternal?.call(chapter) ?? false)) {
+        // 外部文件删除失败时只撤销计划，保留离线索引，不按分钟重试。
         remove.add(chapter);
       }
     }
@@ -606,6 +618,19 @@ MangaRemoteServerSummary _remoteServer(Map<String, Object?> row) {
   return summary;
 }
 
+// 离线索引也用于读后删除。损坏的路径不能指向整本书、图源目录或其它防护范围。
+String? _offlinePath(String? path) {
+  if (path == null) return null;
+  final parts = path.split('/');
+  if (parts.length != 4) throw const FormatException('离线章节路径无效');
+  try {
+    MangaExternalPaths.validateRelativePath(parts, allowedRoots: const {'downloads'});
+  } on ArgumentError {
+    throw const FormatException('离线章节路径无效');
+  }
+  return path;
+}
+
 MangaOfflineChapter _offlineChapter(Map<String, Object?> row) => MangaOfflineChapter(
   chapterId: row['chapter_id'] as int,
   mangaId: row['manga_id'] as int,
@@ -614,6 +639,7 @@ MangaOfflineChapter _offlineChapter(Map<String, Object?> row) => MangaOfflineCha
   asCbz: row['as_cbz'] == 1,
   pinned: row['pinned'] == 1,
   revision: row['revision'] as String,
+  externalPath: _offlinePath(row['external_path'] as String?),
   publishedAt: DateTime.parse(row['published_at'] as String).toUtc(),
 );
 

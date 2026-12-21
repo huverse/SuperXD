@@ -4,7 +4,7 @@
 
 # 漫画工作区 manga
 
-- manga_gateway_workspace.dart 的 openMangaGatewayWorkspace 组合本地工作区、安全存储、连接器和章节下载队列。先读本地源或已发布的离线章节，仅限已下载时禁止读页回落远端，仅手动重试的阅读请求可跳过单页缓存。清除数据同时清理凭据和工作区文件。
+- manga_gateway_workspace.dart 的 openMangaGatewayWorkspace 组合本地工作区、安全存储、连接器和章节下载队列。先读本地源或已发布的离线章节，仅限已下载时禁止读页回落远端，仅手动重试的阅读请求可跳过单页缓存。清除数据同时清理凭据和工作区文件。MangaExternalStoragePort 由组合根注入，下载队列与本地源共用工作区的目录及物化缓存。
 - resolveRemoteCover 合并相同请求，最后一个订阅者离开时取消。仅本机和仅限已下载只读缓存，隐身不取封面。单书同步可填补书库空封面，失败保留书目。缓存见 local 的 MangaCoverCache。
 - manga_tracker_service.dart 处理六家直连追踪。验证账号后才保存令牌，授权挑战限时单用，仅接受本应用回调。MangaBaka 的个人令牌与 OAuth 使用不同请求头。自动追踪先回读，禁止创建收藏或回退进度，结果未知留待核对。见 manga_tracker_service_test.dart。
 - manga_enhanced_tracker.dart 复用自托管实例绑定与凭据回写章节进度，见 manga_m6_trackers_test.dart。
@@ -28,7 +28,7 @@
 - manga_remote_connector.dart 定义浏览、章节和读页接口，过滤可能含地址或凭据的标题。封面复用实例认证，脚本封面跳过 MangaImageResolver 的章节解析。页地址与请求头只在内存中传递。
 - manga_remote_connectors.dart 适配 Suwayomi GraphQL 与手选 REST、Komga、Kavita 并接入 OPDS。Kavita 的并发认证共用同一请求，密钥和令牌不得进入日志。
 - manga_opds.dart 读取 Atom 与 JSON 目录、同源 OpenSearch、归档和图片。XML 按事件解析，拒绝文档类型和外部实体。OPDS 归档按租约清理，整包同样受 pageLimit 限制。只保留最近一页，游标和待选目录引用各不超过 _maxItems 的两倍。
-- manga_download_queue.dart 按 downloadConcurrency 调度，仍受 MangaRemoteHttp 并发限制，优先保障阅读。队列上限见 MangaDownloadPreferences.maxTasks。启动时核对任务与文件，整队或单章暂停均保留已核验页，继续只唤醒已暂停任务，取消清除暂存。重启后由用户继续。
+- manga_download_queue.dart 按 downloadConcurrency 调度，仍受 MangaRemoteHttp 并发限制，优先保障阅读。队列上限见 MangaDownloadPreferences.maxTasks。启动时核对任务与文件，整队或单章暂停均保留已核验页，继续只唤醒已暂停任务，取消清除暂存。重启后由用户继续。外部章节发布使用图源、书名和章名。手动删除与读后删除须先核对授权和文件，成功后才清除索引。
 - 章节清单的请求头和重组声明参与续传摘要。逐页获取动态重组声明，暂停后沿用已核验页的布局，发布时核验完整布局。
 - 下载章清单与图片前按需复核 Wi-Fi。仅超时和临时网络失败退避重试，每章共用 downloadRetries 次，认证、限流、验证和写盘失败不重试。
 - 下载配额含已发布、暂存、在途页和打包副本，预留 MangaDownloadPreferences.headroomBytes。读后删除默认关闭，保护书签、已固定章节和在读租约。

@@ -136,7 +136,9 @@ Future<bool> _writeChapters(
       final args = [previous['id']];
       final groupsChanged = row['scanlators'] != '[]' && row['scanlators'] != previous['scanlators'];
       final update = <String, Object?>{
-        ...pages,
+        // 外部归档尚未按需展开。重扫同一文件时保留开章补全的页数和预览。
+        if (item.pageCount != 0 || previous['page_count'] == null || chapter.dateUpload != previous['date_upload'])
+          ...pages,
         'name': chapter.name,
         if (!imported) 'source_order': chapter.sourceOrder,
         if (chapter.dateUpload > 0) 'date_upload': chapter.dateUpload,

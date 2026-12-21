@@ -11,6 +11,7 @@ import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/manga_challenge.dart';
+import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
@@ -63,6 +64,11 @@ class _MangaStableInsetsState extends State<MangaStableInsets> {
   }
 }
 
+void showMangaScanResult(BuildContext context, MangaImportResult result) {
+  final skipped = result.skipped == 0 ? '' : '，跳过 ${result.skipped} 项';
+  showCampusToast(context, '共 ${result.mangaCount} 本，${result.chapterCount} 章$skipped');
+}
+
 String mangaRemoteError(Object? error, String fallback) {
   if (error is! MangaRemoteException) return fallback;
   final retryAt = error.retryAt;
@@ -91,6 +97,7 @@ String mangaSourceError(MangaErrorCode code, String fallback) => switch (code) {
   MangaErrorCode.unauthorized => '认证失败，请检查凭据',
   MangaErrorCode.restricted => '请检查联网设置与图源权限',
   MangaErrorCode.sourceMissing => '请重新配置图源',
+  MangaErrorCode.externalStorageUnavailable => '外部存储目录不可用，请检查授权',
   MangaErrorCode.unsupported => '图源不支持此操作',
   MangaErrorCode.timeout => '连接超时，请重试',
   MangaErrorCode.rateLimited => '请求过多，请稍后重试',

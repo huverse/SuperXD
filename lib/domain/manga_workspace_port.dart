@@ -10,6 +10,7 @@ import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sidecar_models.dart';
+import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_widget.dart';
@@ -207,6 +208,12 @@ abstract interface class MangaWorkspacePort
         MangaShelfInsightPort {
   Future<MangaModuleSettings> moduleSettings();
   Future<void> saveModuleSettings(MangaModuleSettings settings);
+  Future<MangaStorageLocation> storageLocation();
+  Future<MangaStorageLocation?> pickExternalStorage();
+  Future<MangaStorageLocation?> bindAppPublicStorage();
+
+  /// 只释放目录授权，外部漫画、下载与备份保留原位。
+  Future<void> resetStorageLocation();
   Future<MangaStorageBreakdown> storageBreakdown();
   Future<int> localMangaBytes();
 

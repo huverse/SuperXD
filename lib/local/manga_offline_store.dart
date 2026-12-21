@@ -6,11 +6,14 @@ import 'dart:typed_data';
 import 'package:archive/archive_io.dart' show ArchiveFile, ZipFileEncoder;
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_geometry.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_storage_location.dart';
+import 'package:superxd/local/manga_external_cache.dart';
 import 'package:superxd/local/manga_local_cover.dart';
 import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_local_source.dart';
@@ -23,6 +26,8 @@ const _pageLimit = 32 << 20;
 const _nativeCbzBytes = 64 << 20;
 const _maxCacheEntries = 4096;
 const _corrupt = FormatException('漫画页不完整或内容损坏');
+const _unavailable = MangaException(MangaErrorCode.externalStorageUnavailable, '外部存储目录不可用，请检查授权');
+const _changed = MangaException(MangaErrorCode.conflict, '外部章节已变更，请在文件管理器中确认');
 const _cancelled = MangaNativeException(MangaNativeStatus.cancelled);
 const _metadataName = 'ComicInfo.xml';
 const _layoutName = 'SuperXD-layout.json';
@@ -38,11 +43,20 @@ typedef MangaCachedPageLease = ({File file, Future<void> Function() release});
 String _partDigest(String image, Uint8List tail) =>
     tail.isEmpty ? image : sha256.convert([...image.codeUnits, ...tail]).toString();
 
-/// 工作区独占三个目录。队列串行修改同一章节，读图缓存与下载配额各自计量。
-/// 所有落盘身份均由本机主键或摘要派生，页名和 ComicInfo 不接收服务端文本。
+/// 队列串行修改同一章节，读图缓存与下载配额各自计量。
+/// 私有路径只用本机主键或摘要，外部章节用清洗后的展示名，页名和 ComicInfo 不接收服务端文本。
 final class MangaOfflineStore {
-  MangaOfflineStore(Directory baseDirectory, {int cacheLimit = pageCacheLimit, int nativeCbzBytes = _nativeCbzBytes})
-    : _offline = Directory(p.join(baseDirectory.path, 'offline')),
+  MangaOfflineStore(
+    Directory baseDirectory, {
+    int cacheLimit = pageCacheLimit,
+    int nativeCbzBytes = _nativeCbzBytes,
+    MangaExternalStoragePort? externalStorage,
+    MangaExternalCache? externalCache,
+  }) : _external = externalStorage,
+      _bridge = externalCache ?? (externalStorage == null
+          ? null
+          : MangaExternalCache(externalStorage, Directory(p.join(baseDirectory.path, 'cache', 'ext_bridge')))),
+      _offline = Directory(p.join(baseDirectory.path, 'offline')),
       _staging = Directory(p.join(baseDirectory.path, 'staging')),
       _cache = Directory(p.join(baseDirectory.path, 'cache', 'pages')),
       _nativeLimit = nativeCbzBytes.clamp(0, _nativeCbzBytes),
@@ -54,9 +68,12 @@ final class MangaOfflineStore {
   final Directory _offline;
   final Directory _staging;
   final Directory _cache;
+  final MangaExternalStoragePort? _external;
+  final MangaExternalCache? _bridge;
   final int _nativeLimit;
   final int _cacheLimit;
   final _packing = Lock();
+  final _storage = Lock();
   final _cacheLock = Lock();
   final _evicted = <File>[];
   late final _lru = MangaByteLruCache<String, File>(maxBytes: _cacheLimit, onEvict: _evicted.add);
@@ -73,6 +90,8 @@ final class MangaOfflineStore {
   int get usedBytes => _used;
   int get stagingBytes => _stagingBytes;
   int get cacheBytes => _lru.usedBytes;
+  // 选择目录须与发布、删除串行。锁内只涉及文件，不再进入工作区的数据库锁。
+  Future<T> withStorageLock<T>(Future<T> Function() action) => _storage.synchronized(action);
   int stagedBytes(int chapterId) => _staged[chapterId] ?? 0;
   MangaImageDescrambleSpec? stagedLayout(int chapterId, int index) => _parts[chapterId]![index].layout;
 
@@ -93,7 +112,10 @@ final class MangaOfflineStore {
       }
       await checkLocalDirectory(directory);
     }
-    final expected = {for (final item in published) _path(item.chapterId, item.asCbz): item};
+    final expected = {
+      for (final item in published)
+        if (item.externalPath == null) _path(item.chapterId, item.asCbz): item,
+    };
     _used = 0;
     final valid = <int>{};
     await for (final entry in _offline.list(followLinks: false)) {
@@ -105,6 +127,7 @@ final class MangaOfflineStore {
         valid.add(item.chapterId);
       }
     }
+    await _reconcileExternal(published.where((item) => item.externalPath != null), valid);
     _revisions.clear();
     _parts.clear();
     _layoutBytes.clear();
@@ -133,7 +156,90 @@ final class MangaOfflineStore {
     return valid;
   }
 
+  // 只在离线索引中附加目录身份及文件清单摘要。读页前还原原始版本，在线与离线共用阅读锚点。
+  static String _prefix(MangaStorageLocation location) =>
+      'external:${_hash(location.bindingId ?? location.displayPath)}:';
+
+  static List<String> _segments(MangaOfflineChapter chapter) {
+    final path = chapter.externalPath!.split('/');
+    MangaExternalPaths.validateRelativePath(path, allowedRoots: const {'downloads'});
+    if (path.length != 4) throw _corrupt;
+    return path;
+  }
+
+  Future<bool> canPublish() async {
+    try {
+      return (await _external?.currentLocation())?.available ?? true;
+    } catch (error, stack) {
+      campusLog('[MangaOffline] action=check_storage errorType=${error.runtimeType}\n$stack');
+      return false;
+    }
+  }
+
+  Future<String?> _boundPrefix() async {
+    final location = await _external?.currentLocation();
+    if (location == null || location.mode == MangaStorageMode.private) return null;
+    if (!location.available) throw _unavailable;
+    return _prefix(location);
+  }
+
+  Future<({String revision, String stamp})> _checkBinding(MangaOfflineChapter chapter) async {
+    final prefix = await _boundPrefix();
+    if (prefix == null || !chapter.revision.startsWith(prefix)) throw _unavailable;
+    final end = chapter.revision.indexOf(':', prefix.length);
+    if (end != prefix.length + 64) throw _corrupt;
+    return (revision: chapter.revision.substring(end + 1), stamp: chapter.revision.substring(prefix.length, end));
+  }
+
+  // 只核实当前已授权目录。撤销、换目录或服务暂时不可用，都不能把未知结果当作已删除。
+  Future<void> _reconcileExternal(Iterable<MangaOfflineChapter> chapters, Set<int> valid) async {
+    if (chapters.isEmpty) return;
+    String? prefix;
+    try {
+      prefix = await _boundPrefix();
+    } catch (error, stack) {
+      campusLog('[MangaOffline] action=location errorType=${error.runtimeType}\n$stack');
+    }
+    final books = <String, List<MangaOfflineChapter>>{};
+    for (final chapter in chapters) {
+      _used += chapter.bytes;
+      valid.add(chapter.chapterId);
+      if (prefix == null || !chapter.revision.startsWith(prefix)) continue;
+      final path = chapter.externalPath!;
+      (books[path.substring(0, path.lastIndexOf('/'))] ??= []).add(chapter);
+    }
+    // SAF 的 exists 需要逐层枚举子项。同一本书只枚举一次所在目录，避免按章重复跨通道扫描。
+    final missing = <MangaOfflineChapter>[];
+    try {
+      for (final book in books.values) {
+        final first = _segments(book.first);
+        final files = book.length == 1
+            ? null
+            : (await _external!.listEntries(first.sublist(0, 3), maxDepth: 1)).map((e) => e.name).toSet();
+        for (final chapter in book) {
+          final path = _segments(chapter);
+          if (files?.contains(path.last) == true || await _external!.exists(path)) continue;
+          missing.add(chapter);
+        }
+      }
+      if (missing.isEmpty || prefix != await _boundPrefix()) return;
+    } catch (error, stack) {
+      campusLog('[MangaOffline] action=reconcile errorType=${error.runtimeType}\n$stack');
+      return;
+    }
+    for (final chapter in missing) {
+      valid.remove(chapter.chapterId);
+      _used -= chapter.bytes;
+    }
+  }
+
   Future<bool> hasPublished(MangaOfflineChapter offline) async {
+    if (offline.externalPath != null) {
+      return withStorageLock(() async {
+        await _checkBinding(offline);
+        return _external!.exists(_segments(offline));
+      });
+    }
     await checkLocalDirectory(_offline);
     final path = _path(offline.chapterId, offline.asCbz);
     if (offline.asCbz) {
@@ -156,6 +262,18 @@ final class MangaOfflineStore {
   }
 
   Future<void> deletePublished(MangaOfflineChapter offline) async {
+    if (offline.externalPath != null) {
+      await withStorageLock(() async {
+        final binding = await _checkBinding(offline);
+        final path = _segments(offline);
+        if (await _external!.exists(path)) {
+          if (await _stamp(path, offline.asCbz, offline.bytes, offline.pageCount) != binding.stamp) throw _changed;
+          await _external.deleteEntry(path);
+        }
+        _used = (_used - offline.bytes).clamp(0, _used);
+      });
+      return;
+    }
     await checkLocalDirectory(_offline);
     final path = _path(offline.chapterId, offline.asCbz);
     if (await localType(path) == FileSystemEntityType.notFound) return;
@@ -228,13 +346,16 @@ final class MangaOfflineStore {
     }
   }
 
-  /// 临时成品与最终章节同盘。队列用 keepStaging 在数据库确认后才清理已核验的 .part，
-  /// 以便改名成功、落库前的暂停或进程退出仍能从完整的暂存页恢复。
+  /// 私有暂存先验图和封包，外部发布由存储端完成。队列用 keepStaging 保留已核验的 .part，
+  /// 以便发布成功、落库前的暂停或进程退出仍能从完整的暂存页恢复。
   Future<MangaOfflineChapter> publish({
     required int chapterId,
     required int mangaId,
     required int pageCount,
     required bool asCbz,
+    String sourceName = '',
+    String mangaTitle = '',
+    String chapterName = '',
     MangaPageLayouts? layouts,
     String revision = '',
     bool resolvedLayouts = false,
@@ -287,13 +408,49 @@ final class MangaOfflineStore {
             throw _corrupt;
           }
         }
-        await file.rename(path);
       } else {
         size = contentBytes;
         if (size > mangaLocalImportLimit) throw const MangaNativeException(MangaNativeStatus.limitExceeded);
-        await Directory(temp).rename(path);
       }
-      renamed = true;
+      final externalPath = await withStorageLock(() async {
+        final prefix = await _boundPrefix();
+        if (prefix == null) {
+          if (asCbz) {
+            await File(temp).rename(path);
+          } else {
+            await Directory(temp).rename(path);
+          }
+          renamed = true;
+          return null;
+        }
+        final storage = _external!;
+        var target = MangaExternalPaths.downloadPath(
+          sourceName: sourceName,
+          mangaTitle: mangaTitle,
+          chapterName: chapterName,
+          chapterId: chapterId,
+          asCbz: asCbz,
+        );
+        if (await storage.exists(target)) {
+          target = MangaExternalPaths.downloadPathDisambiguated(
+            sourceName: sourceName,
+            mangaTitle: mangaTitle,
+            chapterName: chapterName,
+            chapterId: chapterId,
+            asCbz: asCbz,
+          );
+          if (await storage.exists(target)) throw const MangaException(MangaErrorCode.conflict, '外部目录已有同名章节');
+        }
+        if (asCbz) {
+          await storage.writeFile(target, File(temp));
+        } else {
+          await storage.writeDirectory(target, Directory(temp));
+        }
+        final stamp = await _stamp(target, asCbz, size, pageCount);
+        revision = '$prefix$stamp:$revision';
+        await _delete(temp);
+        return target.join('/');
+      });
       if (!keepStaging) await clearStaging(chapterId);
       _used += size;
       return MangaOfflineChapter(
@@ -303,6 +460,7 @@ final class MangaOfflineStore {
         revision: revision,
         bytes: size,
         asCbz: asCbz,
+        externalPath: externalPath,
         publishedAt: DateTime.now().toUtc(),
       );
     } catch (_) {
@@ -314,10 +472,125 @@ final class MangaOfflineStore {
   Future<MangaBatch<MangaArchiveEntry>> _list(File file, MangaRequest request) =>
       MangaNativeArchiveAdapter(resolveArchive: (_, _) => file, temporaryDirectory: _staging).list(request, 'chapter');
 
-  Future<List<MangaLocalPage>> readerPages(MangaOfflineChapter offline, {MangaRequest? request}) async {
-    await checkLocalDirectory(_offline);
-    final path = _path(offline.chapterId, offline.asCbz);
-    final anchorRevision = offline.revision.split(_resolved).first;
+  Future<MangaExternalEntry> _externalArchive(List<String> path, int bytes) async {
+    final entry = await _external!.lookupEntry(path);
+    if (entry == null || entry.isDirectory || entry.size != bytes) throw _changed;
+    return entry;
+  }
+
+  // SAF 只取元数据，避免在发布和删除时各额外物化一遍整章。
+  Future<String> _stamp(List<String> path, bool asCbz, int bytes, int pageCount) async {
+    final List<MangaExternalEntry> files;
+    if (asCbz) {
+      files = [await _externalArchive(path, bytes)];
+    } else {
+      final entries = await _externalImages(path, bytes, pageCount);
+      files = [...entries.pages, ?entries.layout];
+    }
+    return _hash(jsonEncode([path, for (final entry in files) [entry.name, entry.size, entry.modifiedMs]]));
+  }
+
+  Future<({List<MangaExternalEntry> pages, MangaExternalEntry? layout})> _externalImages(
+    List<String> path, int expectedBytes, int pageCount,
+  ) async {
+    final entries = await _external!.listEntries(path, maxDepth: 1);
+    final pages = <MangaExternalEntry>[];
+    MangaExternalEntry? layout;
+    var bytes = 0;
+    for (final entry in entries) {
+      if (entry.isDirectory || entry.size <= 0) throw _changed;
+      bytes += entry.size;
+      if (entry.name == _layoutName) {
+        if (entry.size > MangaPageLayouts.maxBytes || layout != null) throw _changed;
+        layout = entry;
+      } else {
+        if (entry.size > _pageLimit || !isLocalImage(entry.name)) throw _changed;
+        pages.add(entry);
+      }
+    }
+    if (pages.length != pageCount || bytes != expectedBytes) throw _changed;
+    pages.sort((a, b) => a.name.compareTo(b.name));
+    for (final (index, entry) in pages.indexed) {
+      if (p.withoutExtension(entry.name) != _number(index)) throw _changed;
+    }
+    return (pages: pages, layout: layout);
+  }
+
+  Future<List<MangaLocalPage>> readerPages(
+    MangaOfflineChapter offline, {
+    MangaRequest? request,
+    void Function(Future<void> Function())? retainArchive,
+  }) async {
+    final job = request ?? mangaLocalRequest(MangaPurpose.read);
+    if (offline.externalPath == null) {
+      await checkLocalDirectory(_offline);
+      return _filePages(offline, _path(offline.chapterId, offline.asCbz), offline.revision, job);
+    }
+    return withStorageLock(() async {
+      final revision = (await _checkBinding(offline)).revision;
+      final path = _segments(offline);
+      if (!offline.asCbz) return _directoryPages(offline, path, revision, job);
+      final entry = await _externalArchive(path, offline.bytes);
+      final lease = await _bridge!.acquire(entry);
+      var retained = false;
+      try {
+        final pages = await _filePages(offline, lease.file.path, revision, job);
+        // 原生条目身份包含文件时间。保持整章租约，避免解码间隙被淘汰、重新物化后身份改变。
+        if (retainArchive != null) {
+          retainArchive(lease.release);
+          retained = true;
+        }
+        return pages;
+      } finally {
+        if (!retained) await lease.release();
+      }
+    });
+  }
+
+  String _folderRevision(MangaOfflineChapter chapter, String anchor) => anchor.isNotEmpty
+      ? anchor
+      : _hash('${chapter.chapterId}/${chapter.publishedAt.microsecondsSinceEpoch}');
+
+  Future<List<MangaLocalPage>> _directoryPages(
+    MangaOfflineChapter chapter, List<String> path, String revision, MangaRequest job,
+  ) async {
+    final files = await _externalImages(path, chapter.bytes, chapter.pageCount);
+    final anchor = _folderRevision(chapter, revision.split(_resolved).first);
+    List<MangaImageDescrambleSpec?>? specs;
+    if (files.layout case final entry?) {
+      final lease = await _bridge!.acquire(entry);
+      try {
+        final bytes = await readLocalFile(lease.file, MangaPageLayouts.maxBytes);
+        specs = await _readLayouts(job, bytes, revision, files.pages.length);
+      } finally {
+        await lease.release();
+      }
+    } else if (revision.contains(':')) {
+      throw _corrupt;
+    }
+    final result = <MangaLocalPage>[];
+    for (final (index, entry) in files.pages.indexed) {
+      final layout = specs?[index];
+      result.add(MangaLocalPage.deferred(
+        name: entry.name,
+        revision: anchor,
+        descramble: layout,
+        resolve: (_) => withStorageLock(() async {
+          await _checkBinding(chapter);
+          final lease = await _bridge!.acquire(entry);
+          return MangaLocalPage(
+            file: lease.file, name: entry.name, revision: anchor, descramble: layout, release: lease.release,
+          );
+        }),
+      ));
+    }
+    return List.unmodifiable(result);
+  }
+
+  Future<List<MangaLocalPage>> _filePages(
+    MangaOfflineChapter offline, String path, String storedRevision, MangaRequest job,
+  ) async {
+    final anchorRevision = storedRevision.split(_resolved).first;
     final pages = <MangaLocalPage>[];
     Uint8List? layouts;
     if (offline.asCbz) {
@@ -325,7 +598,6 @@ final class MangaOfflineStore {
       if (await checkLocalFile(file, mangaLocalImportLimit) != offline.bytes) {
         throw _corrupt;
       }
-      final job = request ?? mangaLocalRequest(MangaPurpose.read);
       final list = await _list(file, job);
       final revision = anchorRevision.isNotEmpty ? anchorRevision : list.revision;
       for (final item in list.items) {
@@ -342,9 +614,7 @@ final class MangaOfflineStore {
     } else {
       final dir = Directory(path);
       await checkLocalDirectory(dir);
-      final revision = anchorRevision.isNotEmpty
-          ? anchorRevision
-          : _hash('${offline.chapterId}/${offline.publishedAt.microsecondsSinceEpoch}');
+      final revision = _folderRevision(offline, anchorRevision);
       await for (final file in dir.list(followLinks: false)) {
         if (file is! File) throw _corrupt;
         if (p.basename(file.path) == _layoutName) {
@@ -357,10 +627,8 @@ final class MangaOfflineStore {
       pages.sort((a, b) => a.name.compareTo(b.name));
     }
     if (pages.isEmpty || pages.length != offline.pageCount) throw _corrupt;
-    if (offline.revision.contains(':') && layouts == null) throw _corrupt;
-    final specs = layouts == null ? null : await _readLayouts(
-      request ?? mangaLocalRequest(MangaPurpose.read), layouts, offline.revision, pages.length,
-    );
+    if (storedRevision.contains(':') && layouts == null) throw _corrupt;
+    final specs = layouts == null ? null : await _readLayouts(job, layouts, storedRevision, pages.length);
     for (final (index, page) in pages.indexed) {
       if (!isLocalImage(page.name) || p.withoutExtension(page.name) != _number(index)) {
         throw _corrupt;

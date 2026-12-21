@@ -159,7 +159,7 @@ void main() {
       await db.raw.setVersion(9);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 10);
+      expect(await db.raw.getVersion(), 11);
       final repos = await db.pluginRepos();
       final old = repos.first;
       expect((old.id, old.url, old.version, old.expiresAt), ('official', official, 6, expiry));
@@ -228,7 +228,7 @@ void main() {
       await db.raw.setVersion(7);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 10);
+      expect(await db.raw.getVersion(), 11);
       final prefs = await db.preferences();
       expect(prefs.downloadedOnly, !first);
       expect(prefs.downloaded, first ? MangaFilter.any : MangaFilter.exclude);
@@ -267,7 +267,7 @@ void main() {
       await db.raw.setVersion(6);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 10);
+      expect(await db.raw.getVersion(), 11);
       final state = await db.syncState(config);
       expect(state.summary.allowWeakEtagCompat, isFalse);
       expect(state.summary.remote!.kind, MangaRemoteValidatorKind.strongEtag);
@@ -287,7 +287,7 @@ void main() {
       await db.raw.setVersion(5);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 10);
+      expect(await db.raw.getVersion(), 11);
       expect((await db.library()).single.title, '原书');
       if (attempt == 0) {
         await db.raw.insert('manga_sync_state', {
@@ -359,7 +359,7 @@ void main() {
     await db.raw.setVersion(3);
     await db.close();
     await db.open(mustExist: true);
-    expect(await db.raw.getVersion(), 10);
+    expect(await db.raw.getVersion(), 11);
     final books = await db.library();
     expect(books, hasLength(18));
     for (final query in [

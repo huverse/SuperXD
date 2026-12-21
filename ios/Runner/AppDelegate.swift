@@ -30,6 +30,9 @@ import workmanager_apple
     // 到没到间隔由 Dart 判断（autoSyncDue），这里不限最早时刻，什么时候叫醒由系统定。后台引擎要自己注册插件（读账号库、会话与钥匙串）。
     WorkmanagerPlugin.setPluginRegistrantCallback { registry in
       GeneratedPluginRegistrant.register(with: registry)
+      if let registrar = registry.registrar(forPlugin: "SuperXDMangaExternalStorage") {
+        MangaExternalStorage.shared.register(messenger: registrar.messenger(), foreground: false)
+      }
     }
     WorkmanagerPlugin.registerPeriodicTask(withIdentifier: "com.superxd.superxd.autoSync")
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
@@ -57,6 +60,7 @@ import workmanager_apple
     captcha.register(messenger: messenger)
     mangaChallenge.register(messenger: messenger)
     mangaFiles.register(messenger: messenger)
+    MangaExternalStorage.shared.register(messenger: messenger, foreground: true)
     SensitiveClipboard.register(messenger: messenger)
     CourseBridge.register(messenger: messenger)
     dialogs.register(messenger: messenger)

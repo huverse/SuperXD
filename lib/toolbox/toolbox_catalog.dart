@@ -106,7 +106,7 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
       filePicker: runtime.mangaFilePicker,
     ),
     // 长文案：清除前列明凭据、文件和记录的范围。
-    clearedData: '漫画文件副本、封面、远端图源与凭据、扩展和仓库、图源偏好与密钥、离线下载、缓存、书架、分类、笔记、阅读与追踪记录、追踪授权与自动备份、WebDAV 凭据与加密密钥、续读卡片内容、待审项目和设置（请先保管恢复码）',
+    clearedData: '漫画文件副本、封面、远端图源与凭据、扩展和仓库、图源偏好与密钥、私有离线下载、缓存、书架、分类、笔记、阅读与追踪记录、追踪授权与私有备份、WebDAV 凭据与加密密钥、续读卡片内容、待审项目和设置（请先保管恢复码）。外部目录仅解除绑定，保留所有原件',
   ),
   // 生活（11-22 两层灰度、11-27 删掉开关，人工决策见 domain/feature_flags.dart）：校园生活服务的子模块列表，页面由框架列出（规则见 toolbox_module.dart）；
   // 一个看得见的子模块都没有时不出现。子模块在 lib/toolbox/life 下，各自登记在这里的 children。

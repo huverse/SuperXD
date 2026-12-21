@@ -21,6 +21,7 @@ import 'package:superxd/application/campus_widgets.dart';
 import 'package:superxd/application/network_preference.dart';
 import 'package:superxd/device/diagnostic_device.dart';
 import 'package:superxd/device/home_widget_publisher.dart';
+import 'package:superxd/device/manga_external_storage.dart';
 import 'package:superxd/device/manga_signed_verifier.dart';
 import 'package:superxd/device/sync_notifications.dart';
 import 'package:superxd/domain/auto_sync.dart';
@@ -332,6 +333,7 @@ BackgroundTaskRunner _headlessManga(Directory support, NetworkPolicy policy) {
       }
       return openMangaGatewayWorkspace(
         base,
+        externalStorage: DeviceMangaExternalStorage(baseDirectory: base),
         network: policy,
         background: true,
         appBuild: build,

@@ -280,11 +280,8 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     setState(() => _busy = true);
     final service = widget.service;
     try {
-      final result = await service.workspace.scanLocal();
-      service.refresh();
-      if (!mounted) return;
-      final skipped = result.skipped == 0 ? '' : '，跳过 ${result.skipped} 项';
-      showCampusToast(context, '共 ${result.mangaCount} 本，${result.chapterCount} 章$skipped');
+      final result = await service.scanLocal();
+      if (mounted) showMangaScanResult(context, result);
     } catch (error, stack) {
       if (mounted) showMangaError(context, error, stack, message: '刷新书架失败');
     } finally {

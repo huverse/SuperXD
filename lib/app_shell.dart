@@ -19,6 +19,7 @@ import 'package:superxd/application/app_moments.dart';
 import 'package:superxd/application/campus_timetable.dart';
 import 'package:superxd/device/display_orientation_device.dart';
 import 'package:superxd/device/manga_challenge_bridge.dart';
+import 'package:superxd/device/manga_external_storage.dart';
 import 'package:superxd/device/manga_file_picker.dart';
 import 'package:superxd/device/manga_oauth_callback.dart';
 import 'package:superxd/device/manga_signed_verifier.dart';
@@ -169,6 +170,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     catalog: toolboxCatalog,
     openMangaWorkspace: (base, {cacheDirectory}) async => openMangaGatewayWorkspace(
       base,
+      externalStorage: DeviceMangaExternalStorage(baseDirectory: base),
       cacheDirectory: cacheDirectory,
       network: widget.services.network,
       onWidgetChanged: _mangaWidget?.publish,

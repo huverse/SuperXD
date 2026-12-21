@@ -89,7 +89,7 @@ void main() {
     await db.raw.setVersion(4);
     await db.close();
     await db.open(mustExist: true);
-    expect(await db.raw.getVersion(), 10);
+    expect(await db.raw.getVersion(), 11);
     final map = await db.readingHeatmap(midnight, days: 2);
     expect(map.days.map((d) => d.day), ['2024-02-28', '2024-02-29']);
     expect(map.days.map((d) => d.sessions), [300, 1]);

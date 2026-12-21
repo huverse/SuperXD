@@ -17,6 +17,7 @@ import { GeneratedPluginRegistrant } from '../plugins/GeneratedPluginRegistrant'
 import { SuperXdBackgroundSyncPlugin } from '../plugins/SuperXdBackgroundSyncPlugin';
 import { SuperXdDiagnosticsPlugin } from '../plugins/SuperXdDiagnosticsPlugin';
 import { LIVE_VIEW_WORK_ID, SuperXdLiveViewPlugin } from '../plugins/SuperXdLiveViewPlugin';
+import { SuperXdMangaStoragePlugin } from '../plugins/SuperXdMangaStoragePlugin';
 import { SuperXdReminderPlugin } from '../plugins/SuperXdReminderPlugin';
 import { SuperXdSecureStoragePlugin } from '../plugins/SuperXdSecureStoragePlugin';
 import { SuperXdWidgetPlugin } from '../plugins/SuperXdWidgetPlugin';
@@ -211,6 +212,7 @@ export default class SuperXdSyncWorkAbility extends WorkSchedulerExtensionAbilit
           plugins.add(new SuperXdDiagnosticsPlugin());
           plugins.add(new SuperXdReminderPlugin());
           plugins.add(new SuperXdLiveViewPlugin());
+          plugins.add(new SuperXdMangaStoragePlugin());
           plugins.add(new SuperXdWidgetPlugin());
         }
 

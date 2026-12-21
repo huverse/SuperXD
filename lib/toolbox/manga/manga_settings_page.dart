@@ -9,6 +9,7 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
+import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
@@ -64,6 +65,8 @@ enum _Section {
   browse('浏览与图源', CampusIcons.compass, ['管理扩展仓库', '默认图源语言', '内容分级上限', '全局搜索', '全局搜源并发数']),
   tracking('追踪', CampusIcons.bookmark, ['进度同步', '读完自动同步进度', '仅 Wi-Fi 同步', '管理追踪账号', '直连', '增强', '迁移记录']),
   storage('数据与存储', CampusIcons.folder, [
+    '存储位置', '目录结构', '外部目录', '选择外部存储目录', '更换存储目录', '应用私有目录', '恢复默认私有目录',
+    '文件 App', '选择其他目录', '启用公共下载目录', 'local', 'downloads', 'autobackup', '外部副本',
     '存储占用', '本地漫画', '离线章节', '封面缓存', '读图缓存', '自动备份', '缓存清理', '清理读图页缓存', '清理孤立封面缓存',
     '本地管理', '导入归档', '导入文件夹', '重新扫描本地目录', '导入与备份', '恢复', '备份与侧车',
     '自动私有备份', '备份间隔', '保留份数', 'tachibk', 'sxdsidecar',
