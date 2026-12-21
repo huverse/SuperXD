@@ -140,13 +140,13 @@ dart run tool/manga_runner.dart "$DEMO"
 
 - 书目必填 `key`、`title`。书章键均使用稳定字符串 `[a-zA-Z0-9_:.~-]{1,512}`。标题等展示字段用纯文本，避免 HTML、地址和凭据。书目还可填 `author`、`status`（如 `ongoing`）、`tags`（字符串数组，兼容 `genre`）、`description`（兼容 `synopsis`，最多 4096 字符，可换行）、`cover`（兼容 `coverUrl`）。
 - `chapters[].scanlator` 是汉化组或分组名，例如“默认”“单行本”“番外”。缺失或为 `null` 时兼容 `group`。使用最长 120 字符的纯文本，去除首尾空白后为空则视为未分组。同步时按章节键更新分组，详情页可按组筛选。
-- 封面与页面均可返回绝对 HTTPS 地址字符串或 `{url,headers?}`。`uri` 可代替 `url`，二者只填一个。单张封面最多 8 MiB，直接给出最终地址，封面不调用 `resolveImage`。页面还可加 `descramble`，由宿主根据图像尺寸核验并重组。`resolveImage` 返回的同名请求头和分块声明覆盖页面原有值。发送前按最终地址校验合并后的请求头，越权时拒绝取图。
+- 封面与页面均可返回绝对 HTTPS 地址字符串或 `{url,headers?,decrypt?}`。`uri` 可代替 `url`，二者只填一个。单张封面最多 8 MiB，直接给出最终地址，封面不调用 `resolveImage`。页面还可加 `descramble`，由宿主根据图像尺寸核验并重组。`resolveImage` 返回的同名请求头和分块声明覆盖页面原有值。发送前按最终地址校验合并后的请求头，越权时拒绝取图。
 
 ### 加密图片
 
-- `pages` 的每页对象可附带 `decrypt: {algorithm: 'aes-cbc', key: 'demo', ivPrefixBytes: 16}`。`resolveImage` 也可返回该字段，提供时整体覆盖原声明，省略时沿用原声明。
+- `pages` 的每页对象与书目的 `cover`（兼容 `coverUrl`）对象均可附带 `decrypt: {algorithm: 'aes-cbc', key: 'demo', ivPrefixBytes: 16}`。`resolveImage` 也可返回该字段，提供时整体覆盖原声明，省略时沿用原声明。
 - `key` 和 `keyBase64` 只填一个。`key` 为非空字符串，按 UTF-8 编码后取前 32 字节，不足时在末尾补零。`keyBase64` 使用规范标准 Base64，解码后必须为 16、24 或 32 字节。
-- 响应体最多 32 MiB，前 16 字节是 IV，后接 AES-CBC 密文，填充为 PKCS#7。宿主识别到明文图片头时跳过解密。在线阅读和下载均在解密后验图，再按可选的 `descramble` 重组。缓存和离线 CBZ 只保存解密后的图片，不保存密钥。
+- 页面响应体最多 32 MiB，封面最多 8 MiB，前 16 字节是 IV，后接 AES-CBC 密文，填充为 PKCS#7。宿主识别到明文图片头时跳过解密。封面在解密后生成缩略图并仅缓存明文，在线阅读和下载在解密后验图并按可选的 `descramble` 重组；缓存、书库封面和离线 CBZ 均不保存密钥。
 
 ### 粘贴链接
 
@@ -219,7 +219,7 @@ dart run tool/manga_plugin_pack.dart "$DEMO" "$WORK/packages/demo.sxdmanga"
 dart run tool/manga_runner.dart --pkg "$WORK/packages/demo.sxdmanga" --suite "$DEMO/samples/suite.json"
 ```
 
-- `--op` 支持 `popular`、`latest`、`search`、`filters`、`resolveLink`、`details`、`chapters`、`pages` 和 `image`。搜索词、游标、图片地址分别用 `--query`、`--cursor`、`--image-url`。可重复使用 `--pref key=value` 和 `--filter key=value` 传清单已声明的普通偏好和筛选值。结果 JSON 包括耗时，`pages` 还报告页数与重组页数。单步输出的 `decrypt` 只保留算法与 IV 前缀长度，省略密钥。
+- `--op` 支持 `popular`、`latest`、`search`、`filters`、`resolveLink`、`details`、`chapters`、`pages` 和 `image`。搜索词、游标、图片地址分别用 `--query`、`--cursor`、`--image-url`。可重复使用 `--pref key=value` 和 `--filter key=value` 传清单已声明的普通偏好和筛选值。结果 JSON 包括耗时，`pages` 还报告页数与重组页数。单步输出的页面和封面 `decrypt` 只保留算法与 IV 前缀长度，省略密钥。
 
 ## 签发与验签
 

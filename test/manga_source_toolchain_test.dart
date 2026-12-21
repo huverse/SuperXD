@@ -360,6 +360,34 @@ void _sampleTests() {
     await expectLater(runMangaCommand([...image, '--live']), throwsFormatException);
     await expectLater(runMangaCommand([...command, 'popular', '--pref', 'unknown=value']), throwsFormatException);
   });
+
+  test('单步命令对目录、详情和解析链接中的封面解密密钥同样脱敏', () async {
+    final root = await Directory.systemTemp.createTemp('manga-cover-redact-');
+    addTearDown(() => root.delete(recursive: true));
+    final dir = await _sample(root);
+    const coverDecrypt = "decrypt:{algorithm:'aes-cbc', ivPrefixBytes:16, key:'secret-cover-key'}";
+    await File('${dir.path}/index.js').writeAsString('''
+const done = value => ({type: 'Done', value})
+const cover = {url: '$_image', $coverDecrypt}
+const item = {key: 'book', title: '星空', cover, coverUrl: cover}
+defineMangaSource({
+  popular: () => done({items: [item]}),
+  details: () => done(item),
+  resolveLink: () => done({items: [item]}),
+})
+''');
+    for (final args in [
+      ['--dir', dir.path, '--op', 'popular'],
+      ['--dir', dir.path, '--op', 'details', '--manga-key', 'book'],
+      ['--dir', dir.path, '--op', 'resolveLink', '--url', _link],
+    ]) {
+      final out = await runMangaCommand(args);
+      final encoded = jsonEncode(out);
+      expect(encoded, isNot(contains('secret-cover-key')));
+      expect(encoded, contains('"algorithm":"aes-cbc"'));
+      expect(encoded, contains('"ivPrefixBytes":16'));
+    }
+  });
 }
 
 // 目录签名

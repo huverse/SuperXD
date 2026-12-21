@@ -124,7 +124,7 @@ typedef MangaChapterKey = ({MangaBookKey book, String chapterId});
 
 const mangaRemotePageByteLimit = 32 << 20;
 
-/// 仅在取页期间使用。密钥不进入阅读锚点、离线清单或错误信息。
+/// 仅在取图期间使用。密钥不进入阅读锚点、封面缓存、离线清单或错误信息。
 final class MangaImageDecryptSpec {
   MangaImageDecryptSpec._(Uint8List bytes) : keyBytes = bytes.asUnmodifiableView();
 

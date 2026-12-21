@@ -21,7 +21,7 @@
 - manga_tracker_models.dart 以 Mihon 的 syncId 映射服务和状态码。统一回调地址和 MangaBaka 作品链接，兼容旧域名。账号摘要与授权请求不含令牌和 PKCE 校验串，追踪记录区分可同步与仅保留迁移记录。
 - manga_maintenance_models.dart 定义默认关闭的自动维护偏好、调度需求、私有备份摘要与按校园日历排列的阅读热力图。自动备份可以离线执行，新章下载不单独唤醒系统。
 - manga_remote_models.dart 定义自托管配置与无凭据摘要、目录和页引用、配置与 OPDS 链接存储端口、章节下载状态、离线记录与配额。MangaDownloadTask.running 统一队列操作与界面判断。parseMangaRemoteOrigin 限定 HTTPS 和本机回环例外。
-- MangaRemoteCoverRef 与 MangaRemotePageItem 按实例、地址和规范化请求头生成缓存键，声明解密的页另计入算法、IV 布局和密钥。manga_workspace_port.dart 的 resolveRemoteCover 仅返回已核验的本机路径。
+- MangaRemoteCoverRef 与 MangaRemotePageItem 按实例、地址、规范化请求头及可选解密声明（算法、IV 布局和密钥）生成缓存键。manga_workspace_port.dart 的 resolveRemoteCover 仅返回已核验的本机路径。
 - manga_reader_models.dart 定义阅读偏好（含双击缩放与缩放后先平移）、单漫设置、章节会话、原图锚点、进度提交和瓦片契约。新增偏好为默认值时省略，保持旧侧车摘要。读图与验图共用 MangaReaderPageProbe.maxWorkingBytes。会话的 onClose 在页面句柄归还后释放阅读租约。写 viewer_flags 只替换模式或方向对应的位。
 - MangaImageDescrambleSpec 在 manga_reader_models.dart 校验几何、置换、种子和变换，块数上限见 maxBlocks。manga_plugin_models.dart 的 decodePage 同时校验图片权限和声明。
 - manga_reader_geometry.dart 管 EXIF 坐标变换、整页底图与瓦片规划、拆页和双页配对、裁边、翻页热区与预取窗口。底图预算见 planReaderBaseTile，巨图仅取瓦片。MangaByteLruCache 按字节预留、修正和淘汰，绘制中的条目可锁定。缓存上限见 standardBytes 与 lowMemoryBytes。
@@ -32,7 +32,7 @@
 - MangaRepoSigningKey 校验 Ed25519 公钥并统一 SHA-256 指纹格式。manga_workspace_port.dart 的 MangaExtensionWorkspacePort 区分预览、同意添加、刷新和移除。仓库摘要的 signingKey 为空时仅接受官方签名，MangaOfficialSignerVerifier 可同时报告签名者。
 - MangaPluginNetworkRule 的 allowsOrigin 按 HTTPS 源和端口核对链接与来源头，实际请求还校验路径段、方法和用途。allowedHeadersFor 合并命中规则的自定义请求头，新增授权需重审。validateHeaders 共用于请求、页面和封面。
 - manga_remote_models.dart 的 MangaRemoteChapterItem.scanlator 保存可选汉化组或分组，长度上限见 maxScanlatorLength。
-- manga_models.dart 的 MangaImageDecryptSpec 校验逐页 AES-CBC 声明，密钥仅在内存中使用。manga_script_crypto.dart 共用 AES 解码，图片和脚本分别受 mangaRemotePageByteLimit 与 mangaAesCiphertextLimit 限制，只用于图源内容。
+- manga_models.dart 的 MangaImageDecryptSpec 校验封面与正文页的 AES-CBC 声明，密钥仅在内存中使用。manga_script_crypto.dart 共用 AES 解码，图片和脚本分别受 mangaRemotePageByteLimit 与 mangaAesCiphertextLimit 限制，只用于图源内容。
 - manga_text_normalize.dart 统一书架与搜索词的简繁、全角、假名折叠和首字母索引。迁源按标题相等、包含或相邻双字 Dice 评分。
 - manga_query.dart 解析并求值书架搜索表达式。支持短语、逻辑组合、字段与数值条件，非法或超过 MangaQuery.parse 限额的表达式按原文关键词匹配。
 - background_task.dart 定义消费者、周期合并、系统联网要求、执行预算与资源交接契约。BackgroundPlanScheduler 接收合并后的网络要求，组合根见 app_background_sync.dart。

@@ -775,14 +775,18 @@ final class MangaPluginManifest {
       throw const MangaRemoteException('扩展返回的图片引用无效', code: MangaErrorCode.corrupt);
     }
     final uri = imageUri(value['url'] ?? value['uri']);
-    return MangaRemoteCoverRef(
-      uri: uri,
-      headers: validateHeaders(
-        value['headers'],
-        allowReferer: true,
-        extraHeaders: allowedHeadersFor(uri, 'GET', 'image'),
-      ),
+    final headers = validateHeaders(
+      value['headers'],
+      allowReferer: true,
+      extraHeaders: allowedHeadersFor(uri, 'GET', 'image'),
     );
+    final MangaImageDecryptSpec? decrypt;
+    try {
+      decrypt = value.containsKey('decrypt') ? MangaImageDecryptSpec.fromJson(value['decrypt']) : null;
+    } on FormatException {
+      throw const MangaRemoteException('扩展返回的图片引用无效', code: MangaErrorCode.corrupt);
+    }
+    return MangaRemoteCoverRef(uri: uri, headers: headers, decrypt: decrypt);
   }
 
   MangaRemotePageItem decodePage(Object? value) {
@@ -792,7 +796,7 @@ final class MangaPluginManifest {
       return MangaRemotePageItem(
         uri: ref.uri,
         headers: ref.headers,
-        decrypt: data.containsKey('decrypt') ? MangaImageDecryptSpec.fromJson(data['decrypt']) : null,
+        decrypt: ref.decrypt,
         descramble: data.containsKey('descramble') ? MangaImageDescrambleSpec.fromJson(data['descramble']) : null,
       );
     } on FormatException {

@@ -661,6 +661,72 @@ defineMangaSource({
       });
     }
 
+    test('AES-CBC 加密封面与明文封面浏览、缓存与入架均不保存密钥，跳过 resolveImage', () async {
+      final encrypted = base64Decode(
+        'AAECAwQFBgcICQoLDA0ODxaJlIKUCrk0B6tHBqBJIBcQ4n8rgbJklTfnlLsOo8eG'
+        'OaLJ5QBuC3smJbNDInl3d4v2JVkENmodBRIcmUo2l6l7g2FvyWdxtKH4ySOv5Lf/'
+        'l0Yive51pcAk9aOrH0kTqNswXnqVAKQHE7BL/ezXTQMqRLMyN9NzvJNWzRWbJAn4',
+      );
+      final png = await File('test/fixtures/manga_native/page.png').readAsBytes();
+      const cdn = 'https://a.cdn.example.com';
+      await publish(2, '1.1.0', script: '''
+const done = value => ({type:'Done', value})
+const decrypt = {algorithm:'aes-cbc', ivPrefixBytes:16, key:'合成测试'}
+defineMangaSource({
+  popular: () => done({items:[
+    {key:'k1', title:'加密封面', cover:{url:'$cdn/c/enc', decrypt}},
+    {key:'k2', title:'明文透传', cover:{url:'$cdn/c/plain', decrypt}},
+    {key:'k3', title:'错误密钥', cover:{url:'$cdn/c/enc', decrypt:{...decrypt, key:'错误密钥'}}}
+  ]}),
+  details: input => done({key:input.mangaKey, title:'加密封面', cover:{url:'$cdn/c/enc', decrypt}}),
+  chapters: () => done([{key:'c', title:'第一话'}]),
+  resolveImage: () => ({type:'Fail', code:'corrupt'})
+})
+''', overrides: {
+        'pacing': {'requests': 30, 'windowMs': 10000},
+        'network': [
+          {'origin': cdn, 'methods': ['GET'], 'purpose': 'image', 'pathPrefix': '/c'},
+        ],
+        'sources': [
+          {'stableId': 'main', 'name': _name, 'language': 'zh', 'rating': 'teen',
+            'capabilities': ['popular', 'details', 'chapters', 'resolveImage']},
+        ],
+      });
+      final requests = <String>[];
+      image = (request) {
+        requests.add(request.url.path);
+        return http.Response.bytes(request.url.path == '/c/plain' ? png : encrypted, 200);
+      };
+      await workspace.installPlugin(await add(), _id);
+      await workspace.setPluginEnabled(_id, true);
+      final source = (await state()).manifest.sources.single.instanceId;
+      final items = (await workspace.browseSource(source)).items;
+      expect(items, hasLength(3));
+      final encCover = await workspace.resolveRemoteCover(source, items[0].cover!);
+      final plainCover = await workspace.resolveRemoteCover(source, items[1].cover!);
+      final wrongCover = await workspace.resolveRemoteCover(source, items[2].cover!);
+      expect(encCover, isNotNull);
+      expect(plainCover, isNotNull);
+      expect(wrongCover, isNull);
+      expect(requests, ['/c/enc', '/c/plain', '/c/enc']);
+      // 再次解析同一加密封面命中磁盘明文缓存，不重复联网。
+      expect(await workspace.resolveRemoteCover(source, items[0].cover!), encCover);
+      expect(requests, ['/c/enc', '/c/plain', '/c/enc']);
+      for (final filePath in [encCover!, plainCover!]) {
+        final bytes = await File(filePath).readAsBytes();
+        expect(bytes.take(8), [0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]);
+        expect(filePath, isNot(contains('合成测试')));
+      }
+      final id = await workspace.syncSourceManga(source, items[0]);
+      final record = (await workspace.manga(id))!;
+      expect(record.coverPath, isNotNull);
+      expect(record.coverPath, isNot(encCover));
+      await workspace.clearPageCache();
+      expect(await File(encCover).exists(), isFalse);
+      expect(await File(record.coverPath!).exists(), isTrue);
+      expect(requests, ['/c/enc', '/c/plain', '/c/enc']);
+    });
+
     test('篡改、长度不符或最低构建不满足均不能安装', () async {
       final id = await add();
       package[12] ^= 1;
