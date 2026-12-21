@@ -549,6 +549,9 @@ void _integration() {
   });
 
   checkPage('书架全选与反选只作用于当前分类已加载的漫画', (tester) async {
+    bool allSelected() => tester.widget<CampusGlassCircleButton>(
+      find.ancestor(of: find.byTooltip('全选'), matching: find.byType(CampusGlassCircleButton)),
+    ).active;
     await open(tester);
     await tester.longPress(cover(_title));
     await _see(tester, find.text('已选 1 本'));
@@ -557,12 +560,15 @@ void _integration() {
     expect(tester.widget<MangaCoverTile>(cover(_other)).selected, isTrue);
     await _tap(tester, find.byTooltip('全选'));
     await _see(tester, find.text('已选 2 本'));
+    expect(allSelected(), isTrue);
     await _tap(tester, find.byTooltip('反选'));
     await _see(tester, find.text('已选 0 本'));
+    expect(allSelected(), isFalse);
     await _tap(tester, find.text('短篇'));
     await _until(tester, () => find.byType(MangaCoverTile).evaluate().length == 1, '等待短篇分类');
     await _tap(tester, find.byTooltip('全选'));
     await _see(tester, find.text('已选 1 本'));
+    expect(allSelected(), isTrue);
     await tester.binding.handlePopRoute();
     await _see(tester, find.byTooltip('书架操作'));
     expect(find.byTooltip('反选'), findsNothing);

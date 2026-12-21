@@ -152,8 +152,9 @@ class ChaoxingRefreshButton extends StatelessWidget {
     child: CampusGlassCircleButton(
       label: loading ? '正在刷新' : '刷新',
       size: 44,
+      busy: loading,
       onPressed: loading ? null : onRefresh,
-      icon: loading ? const CampusLoader(size: 20, delay: Duration.zero) : const CampusIcon(CampusIcons.sync),
+      icon: const CampusIcon(CampusIcons.sync),
     ),
   );
 }

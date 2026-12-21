@@ -436,6 +436,7 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
               child: CampusGlassCircleButton(
                 label: _favorite ? '移出常用设备' : '收藏到常用设备',
                 size: 44,
+                active: _favorite,
                 onPressed: () => unawaited(_toggleFavorite()),
                 icon: CampusIcon(_favorite ? CampusIcons.unfavorite : CampusIcons.favorite),
               ),

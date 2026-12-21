@@ -4,6 +4,7 @@ import 'package:superxd/theme/campus_glass_press.dart';
 import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/glass_panel.dart';
 
 // [人工决策-2026-10-02 16:43:38] 主按钮紧凑玻璃胶囊、轻描边，视觉约38dp但触区至少48dp；按下液态鼓起、松手轻过冲回位（取代09-27的按压轻收缩），满档时手指处有高光；父玻璃内仍只做vibrancy，原生交互不变。
@@ -47,10 +48,12 @@ class CampusGlassButtonSurface extends StatelessWidget {
     this.round = false,
     this.neutral = false,
     this.tint,
+    this.circleStyle,
   });
   final Set<WidgetState> states;
   final Widget child;
   final bool round;
+  final CampusCircleStyle? circleStyle;
   // 选择标签：内容区未选时为中性底，不着主色，与操作按钮区分。
   final bool neutral;
   // 强调按钮的底色（accent 或 dangerFill），白字；为空是普通按钮。见 campusProminent、campusDestructive。
@@ -61,9 +64,9 @@ class CampusGlassButtonSurface extends StatelessWidget {
     final disabled = states.contains(WidgetState.disabled);
     final pressed = states.contains(WidgetState.pressed) && !disabled;
     final scope = GlassPanelScope.maybeOf(context);
-    // 内容区及实色浮层（如修改密码、验证码等 solid: true 弹窗或关闭玻璃档位）一律使用实底色调/强调胶囊（内收 97% 轻压），
+    // 普通按钮在内容区及实色浮层（如修改密码、验证码等 solid: true 弹窗或关闭玻璃档位）用实底色调/强调胶囊（内收 97% 轻压），
     // 不叠液态外扩与径向光斑，既符合非玻璃材质规范，也杜绝外扩被外层 StadiumBorder 裁剪或在退场淡出时产生四角暗影。
-    if ((scope == null && !CampusChrome.of(context)) || scope?.opaque == true) {
+    if (circleStyle == null && ((scope == null && !CampusChrome.of(context)) || scope?.opaque == true)) {
       final tint = this.tint;
       return tint != null ? CampusProminentSurface(states: states, color: tint, child: child) : CampusTonalSurface(states: states, neutral: neutral, child: child);
     }
@@ -79,14 +82,15 @@ class CampusGlassButtonSurface extends StatelessWidget {
           radius: 1000,
           contained: nested,
           reveal: overlayReveal,
-          glowColor: tier != CampusGlassTier.solid
+          glowColor: tier != CampusGlassTier.solid && scope?.opaque != true
               ? Colors.white.withValues(alpha: palette.isDark ? .22 : .34)
               : null,
           rimAccent: tint == null ? palette.accent : null,
           // 选中的标签在玻璃上再铺一层选中着色（浅激活色底加激活色实线细边，见 CampusPalette.selectedFill），与内容区的色调胶囊一致。
           builder: (context, contentScale) => CampusGlassSurface(
             round: true,
-            softOutline: !round,
+            softOutline: !round || circleStyle == CampusCircleStyle.disabled,
+            circleStyle: circleStyle,
             disabled: disabled,
             tint: tint,
             pressed: pressed,
@@ -105,6 +109,8 @@ class CampusGlassButtonSurface extends StatelessWidget {
   }
 }
 
+// [人工决策-2026-12-21 18:24:22] 顶栏圆钮选中用激活色配白图标，禁用保留浅磨砂，忙碌时保留原图标并在内沿显示进度。
+// 未知或零进度转动，减少动画时保留静态弧。普通按钮与选择标签沿用原材质。
 class CampusGlassCircleButton extends StatelessWidget {
   const CampusGlassCircleButton({
     super.key,
@@ -112,34 +118,95 @@ class CampusGlassCircleButton extends StatelessWidget {
     required this.label,
     required this.onPressed,
     this.size = 52,
+    this.active = false,
+    this.busy = false,
+    this.progress,
+    this.badge = false,
   });
   final Widget icon;
   final String label;
   final VoidCallback? onPressed;
   // 顶栏操作用44，视觉更轻；触区仍由按钮主题的padded保证至少48。
   final double size;
+  final bool active;
+  final bool busy;
+  // 仅忙碌时生效。未知或尚未开始计数时传 null 或 0。
+  final double? progress;
+  // 被动提醒点，读屏含义由调用方放在 label 里。
+  final bool badge;
+
+  // 忙碌时优先显示进度，能否停止仍由 onPressed 决定。空闲时沿用原图标主题。
+  CampusCircleStyle? get _style {
+    if (busy) return CampusCircleStyle.busy;
+    if (active) return CampusCircleStyle.active;
+    return onPressed == null ? CampusCircleStyle.disabled : null;
+  }
+
+  Widget _content(CampusPalette palette, CampusCircleStyle? style) {
+    final content = switch (style) {
+      CampusCircleStyle.busy => CampusProgressRing(size: size - 5, progress: progress, child: icon),
+      CampusCircleStyle.active => IconTheme.merge(data: const IconThemeData(color: Colors.white, opacity: 1), child: icon),
+      CampusCircleStyle.disabled => IconTheme.merge(
+        data: IconThemeData(color: palette.onSurfaceVariant.withValues(alpha: .42), opacity: 1),
+        child: icon,
+      ),
+      null => icon,
+    };
+    if (!badge) return content;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Center(child: content),
+        PositionedDirectional(
+          top: size * .12,
+          end: size * .12,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: palette.attentionText,
+              border: Border.all(color: palette.surface, width: 1.5),
+            ),
+            child: const SizedBox.square(dimension: 10),
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   // 读屏标签由按钮内的 Semantics 提供，提示框不再重复生成一个同名节点，避免读两遍。
   // 圆形按钮只用于顶栏操作和悬浮按钮，属于导航层，始终画玻璃（iOS 上是磨砂，见 native_glass.dart）。
-  Widget build(BuildContext context) => CampusChrome(child: Tooltip(
-    message: label,
-    excludeFromSemantics: true,
-    child: FilledButton(
-      onPressed: onPressed,
-      style: FilledButton.styleFrom(
-        shape: const CircleBorder(),
-        fixedSize: Size.square(size),
-        minimumSize: Size.square(size),
-        padding: EdgeInsets.zero,
-        backgroundBuilder: (context, states, child) => CampusGlassButtonSurface(
-          states: states,
-          round: true,
-          child: child!,
+  Widget build(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    final style = _style;
+    return CampusChrome(child: Tooltip(
+      message: label,
+      excludeFromSemantics: true,
+      child: FilledButton(
+        onPressed: onPressed,
+        style: FilledButton.styleFrom(
+          shape: const CircleBorder(),
+          fixedSize: Size.square(size),
+          minimumSize: Size.square(size),
+          padding: EdgeInsets.zero,
+          backgroundBuilder: (context, states, child) => CampusGlassButtonSurface(
+            states: states,
+            round: true,
+            circleStyle: style,
+            tint: style == CampusCircleStyle.active ? palette.accent : null,
+            child: child!,
+          ),
+        ),
+        child: Semantics(
+          label: label,
+          selected: active ? true : null,
+          value: busy ? CampusProgressRing.valueLabel(progress) : null,
+          excludeSemantics: true,
+          child: _content(palette, style),
         ),
       ),
-      child: Semantics(label: label, excludeSemantics: true, child: icon),
-    ),
-  ));
+    ));
+  }
 }
 
 // 内容区按钮的零静息控制器壳：首次挂载且未交互时不创建任何 AnimationController / Ticker；

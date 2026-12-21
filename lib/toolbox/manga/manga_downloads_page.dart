@@ -460,7 +460,8 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
           builder: (anchor) => CampusGlassCircleButton(
             size: 44,
             label: '下载操作',
-            icon: _clearing ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.manage),
+            busy: _clearing,
+            icon: const CampusIcon(CampusIcons.manage),
             onPressed: _clearing || _failed || _preferences == null ? null : () => _menu(anchor),
           ),
         ),

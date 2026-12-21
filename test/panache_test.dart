@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/lab/panache/panache_client.dart';
 import 'package:superxd/toolbox/lab/panache/panache_models.dart';
@@ -857,7 +858,8 @@ void main() {
       await tester.tap(find.text('上一页'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('保存 PNG'));
-      await _waitUntil(tester, () => publisher.published.isNotEmpty);
+      // 导出后还要等临时文件清理完成，顶栏才会退出忙碌态。
+      await _waitUntil(tester, () => publisher.published.isNotEmpty && find.byType(CampusProgressRing).evaluate().isEmpty);
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('返回'));
       await _waitUntil(tester, () => find.text('第 1 / 2 页').evaluate().isEmpty);

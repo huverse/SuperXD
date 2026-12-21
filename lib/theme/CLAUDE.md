@@ -51,12 +51,13 @@
   - CampusGlassGuard 通过 superxd/glass 对接 GlassGuard.kt、GlassGuard.swift。后者根据异常前台退出判断。点完整解除本版本限档。iOS 固定磨砂，无障碍实色，不按帧耗时升降也不限档。
   - campus_glass_probe.dart 的 CampusGlassProbe 在安卓前台无遮挡且底栏可见、档位稳定两秒后通过 PixelCopy 采样。近黑像素达到 97% 才报损坏、关闭并提示。正常档本进程不重测，隐藏时重置等待，iOS 与测试不接入。
   - campus_glass_material.dart 按导航、控件、浮层及配色生成 campusLightGlassSpec。悬浮底栏用近远双影，简化档只留轻模糊与细边，单层采样。开关和滑杆用 campusGlassSettings。改底色或提亮后，所有配色深浅两套的文字对比度至少 4.5:1。
-  - campus_glass_blend.dart：玻璃换档的过渡 CampusGlassBlend：玻璃内容层最底下铺同形状实色盖板，渐显到不透明后才换档、再渐隐。
+  - campus_glass_blend.dart 的 CampusGlassBlend 首次动画换档才创建控制器。玻璃内容层最底下铺同形状实色盖板，渐显到不透明后才换档、再渐隐。
   - campus_glass_surface.dart 提供 CampusGlassSurface、CampusOverlayGlass、CampusOverlayReveal 与 CampusGlassPresence。共用一个面板时用 CampusGlassPresence.content 只切换无玻璃的前景图文。
-  - campus_glass_button.dart 的 CampusGlassButtonSurface 视觉约 38dp、触区至少 48dp。导航用玻璃，内容用 CampusTonalSurface 或 CampusProminentSurface。_CampusButtonBox 保持子状态和树深，静息不挂控制器。CampusGlassCircleButton 限顶栏与悬浮。每屏或弹窗一个主操作，四级为强调、警示、普通、中性。句中用 campusLink。色调底文字至少 4.5:1。
+  - campus_glass_button.dart 的 CampusGlassButtonSurface 视觉约 38dp、触区至少 48dp。导航用玻璃，内容用 CampusTonalSurface 或 CampusProminentSurface。_CampusButtonBox 保持子状态和树深，静息不挂控制器。CampusGlassCircleButton 限顶栏与悬浮，选中、忙碌、禁用与提醒点见类上决策。每屏或弹窗一个主操作，四级为强调、警示、普通、中性。句中用 campusLink。色调底文字至少 4.5:1。
+  - campus_progress_ring.dart 的 CampusProgressRing 供圆钮和行内操作共用。确定进度平滑续接，未知进度只重绘弧线。动效资格跟随 CampusMotion。
   - campus_paste_button.dart：跨端「粘贴」按钮 CampusPasteButton。安卓与 iOS 走标准 Clipboard.getData 并在空剪贴板给轻提示；鸿蒙（campusOhos）遵循免受限 ACL 路线，在路由落定、无浮层遮挡且按钮完全位于安全视口内时，将按钮精确视觉胶囊坐标与不透明实底色同步至 superxd/paste_button（原生侧 SuperXdPasteButtonPlugin.ets 与 Index.ets）原位叠加系统 PasteButton 安全控件一步直粘，滚出视口、转场或浮层覆盖时自动撤下叠加并露出 Flutter 占位按钮。
   - campus_pull_button.dart：下拉触发的顶栏按钮 CampusPullButton（侧栏右上角的搜索）：平时是顶栏玻璃圆钮，往下拉时沿圆周描一圈激活色，到位铺满激活色、展开成带名字的胶囊；换图标时原地转过去；激活色画在玻璃上面一层，不给玻璃套半透明祖先；减少动画时不展开、不描圈。
-  - campus_glass_press.dart：玻璃控件的按压物理 CampusGlassPress（按下鼓起、微小跟手果冻偏移、快按速度脉冲与松手过冲回位，减少动画时不形变；玻璃档位下叠绘鸿蒙 pointLight 触点体积漫射光斑与边缘流光增亮，静息态零画布提交）。
+  - campus_glass_press.dart：玻璃控件的按压物理 CampusGlassPress（按下鼓起、微小跟手果冻偏移、快按速度脉冲与松手过冲回位，减少动画时不形变；玻璃档位下叠绘鸿蒙 pointLight 触点体积漫射光斑与边缘流光增亮，首次按压时才创建弹簧控制器，静息态零画布提交）。
   - campus_glass_controls.dart 的 CampusGlassChip 选中用 selectedFill、激活细边和主色文字，高对比度才加勾。选中与按钮合成一个语义节点。减少动画时避开零时长 AnimatedSize。unavailable 用空心虚线，禁点且名称写原因。
   - CampusSwitchTile 和 CampusSlider 在 iOS 用 Cupertino 控件，滑杆铺满，CampusSliderMarks 对齐拇指行程。读屏和未起拖取消可能缺少 onChangeEnd，调用方兜底保存。页面不用 ChoiceChip、FilterChip、SwitchListTile、Slider。
   - campus_glass_menu.dart：玻璃菜单 showCampusMenu（是路由：返回键关闭、读屏模态、登记层数；不用库的 GlassMenu，它直接插 OverlayEntry，返回键会退出底下的页面）与下拉字段 CampusMenuField。自绘菜单优先向下，限高为可用空间与屏高 56% 中较小者，长列表居中当前项、滚动边缘渐隐，普通项转入危险操作时分隔。下拉框展开时着色并转动箭头，减少动画时直接到位。页面不再直接用 DropdownButtonFormField、PopupMenuButton、showModalBottomSheet。
@@ -97,6 +98,7 @@
 
 - navigation_drag_test.dart 覆盖底栏拖动、跨栏图文复用、光随指动、弹性回位、栏目数变化与同一面板内的操作条切换。campus_glass_test.dart 检查悬浮栏双影、各配色对比度及自绘头图切换渐隐时保留滚动位置。
 - campus_smart_reach_test.dart：握姿订阅、动画、嵌套分享、动态启用与页面载荷和临时文件生命周期。
+- campus_glass_button_state_test.dart 检查圆钮与行内进度的弧线、读屏、合成对比度、动画收尾和浮层采样。
 - 玻璃与按钮：campus_glass_test.dart（含关闭档实色与显示自检、暂不可用的选择标签）、campus_glass_button_test.dart、campus_glass_menu_test.dart（锚点、限高、危险操作分隔、高对比度与下拉交互）。native_glass_test.dart 覆盖鸿蒙菜单和弹窗自绘、日期与外观通道，test_native_ui.mjs 覆盖原生日期颜色与回调、外观和材质能力。iOS 的系统组件分支也在 native_glass_test.dart（按 iOS 跑：系统弹窗、菜单的参数，开关滑杆与磨砂档、不建平台视图，系统底栏随推入与浮层交给原生的位置与显隐；原生长什么样只能在 iPhone 上看）。
 - 背景、配色与深色：atmosphere_test.dart（含 iOS 云雾每秒约 20 次、低电量停住、没人操作 8 秒停住与一碰接着走（漾开照旧有节拍）、半分辨率贴图同直接画对照、颗粒拼贴同逐点画对照）、dark_mode_test.dart（含提醒文字色、选中着色、标签色与激活色文字的对比度）、wallpaper_test.dart。
 - campus_motion_test.dart、transition_sync_test.dart、account_lifecycle_test.dart 守护动效、跟手返回和中间帧。campus_glass_test.dart 与 shell_layout_test.dart 守护提示条交互、锚点、读屏及底栏。

@@ -216,7 +216,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
                           CampusMenuItem(value: language, label: mangaLanguageLabel(language)),
                       ],
                       onChanged: (value) {
-                        update(() => _language = value == '*' ? null : value);
+                        update(() => _language = value == '*' || (defaults.isEmpty && value.isEmpty) ? null : value);
                         if (mounted) setState(() {});
                       },
                     ),
@@ -602,7 +602,11 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
           label: '全局搜源', size: 44, onPressed: _search, icon: const CampusIcon(CampusIcons.search),
         ),
         CampusGlassCircleButton(
-          label: '图源筛选', size: 44, onPressed: _filter, icon: const CampusIcon(CampusIcons.filter),
+          label: '图源筛选',
+          size: 44,
+          active: _language != null || _disabled,
+          onPressed: _filter,
+          icon: const CampusIcon(CampusIcons.filter),
         ),
       ],
     ),

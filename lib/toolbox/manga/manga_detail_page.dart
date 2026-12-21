@@ -896,6 +896,8 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
             CampusGlassCircleButton(
               size: 44,
               label: '全选',
+              active: _selected.isNotEmpty && _pages.values.any((page) => page.items.isNotEmpty) &&
+                  _pages.values.every((page) => page.items.every((chapter) => _selected.containsKey(chapter.id))),
               icon: const CampusIcon(CampusIcons.check),
               onPressed: _busy ? null : _selectLoaded,
             ),
@@ -920,14 +922,16 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
               CampusGlassCircleButton(
                 label: _refreshing ? '刷新中' : '刷新章节',
                 size: 44,
-                onPressed: _busy || _batch ? null : () => _refresh(book),
-                icon: _refreshing ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.sync),
+                busy: _refreshing,
+                onPressed: _busy || _batch || _refreshing ? null : () => _refresh(book),
+                icon: const CampusIcon(CampusIcons.sync),
               ),
             if (book != null)
               Builder(
                 builder: (anchor) => CampusGlassCircleButton(
                   size: 44,
-                  icon: _busy && !_refreshing ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.manage),
+                  busy: _busy && !_refreshing,
+                  icon: const CampusIcon(CampusIcons.manage),
                   label: _busy ? '处理中' : '漫画操作',
                   onPressed: _busy || _batch ? null : () => _menu(anchor, book),
                 ),

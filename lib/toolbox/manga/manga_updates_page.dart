@@ -370,11 +370,16 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
           onBack: selecting ? closeSelection : widget.onBack ?? () => Navigator.maybePop(context),
           incognito: widget.incognito,
           actions: selecting ? const [] : [
-            CampusGlassCircleButton(
-              label: cancel == null ? '检查更新' : '停止',
-              size: 44,
-              onPressed: _scanning ? null : cancel == null ? _run : cancel.isCompleted ? null : () => setState(_stop),
-              icon: CampusIcon(cancel == null ? CampusIcons.sync : CampusIcons.stop),
+            ValueListenableBuilder(
+              valueListenable: _progress,
+              builder: (_, progress, _) => CampusGlassCircleButton(
+                label: cancel == null ? '检查更新' : '停止',
+                size: 44,
+                busy: cancel != null || _scanning,
+                progress: cancel != null && progress != null && progress.total > 0 ? progress.completed / progress.total : null,
+                onPressed: _scanning ? null : cancel == null ? _run : cancel.isCompleted ? null : () => setState(_stop),
+                icon: CampusIcon(cancel == null ? CampusIcons.sync : CampusIcons.stop, size: cancel == null ? null : 16),
+              ),
             ),
             CampusGlassCircleButton(
               label: '预计日历',

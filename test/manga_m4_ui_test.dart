@@ -20,6 +20,7 @@ import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/local/network_mode_memory.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
@@ -1541,6 +1542,11 @@ void main() {
     await tap(tester, '关闭', tooltip: true);
     await tap(tester, '检查更新', tooltip: true);
     expect(find.text('已处理 1 / 2 本'), findsOneWidget);
+    final stop = tester.widget<CampusGlassCircleButton>(
+      find.ancestor(of: find.byTooltip('停止'), matching: find.byType(CampusGlassCircleButton)),
+    );
+    expect(stop.busy, isTrue);
+    expect(stop.progress, .5);
     await tap(tester, '停止', tooltip: true);
     expect(find.textContaining('已取消'), findsOneWidget);
     expect(find.text('更新到期'), findsNothing);

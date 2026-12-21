@@ -521,8 +521,11 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
           limit: limit,
         );
       },
-      sliverBuilder: (context, items) {
+      onItemsChanged: (items) {
         _visibleItems = items;
+        if (batch.active) setState(() {});
+      },
+      sliverBuilder: (context, items) {
         final tiles = mangaLibraryTiles(
           context,
           items: items,
@@ -561,6 +564,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
           CampusGlassCircleButton(
             label: '全选',
             size: 44,
+            active: _visibleItems.isNotEmpty && _visibleItems.every((item) => batch._selected.containsKey(item.id)),
             onPressed: ready && !batch._busy ? () => batch.selectAll(_visibleItems) : null,
             icon: const CampusIcon(CampusIcons.success),
           ),
@@ -574,40 +578,27 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
           CampusGlassCircleButton(
             label: widget.searching ? '收起搜索' : '搜索',
             size: 44,
+            active: widget.searching,
             onPressed: widget.onSearch,
             icon: CampusIcon(widget.searching ? CampusIcons.close : CampusIcons.search),
           ),
-          Stack(
-            children: [
-              CampusGlassCircleButton(
-                label: '筛选与排序',
-                size: 44,
-                onPressed: ready ? _settings : null,
-                icon: const CampusIcon(CampusIcons.filter),
-              ),
-              if (_filtered)
-                Positioned(
-                  top: CampusGap.small + CampusGap.hairline,
-                  right: CampusGap.small + CampusGap.hairline,
-                  child: IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(color: CampusPalette.of(context).attentionText, shape: BoxShape.circle),
-                      child: const SizedBox.square(dimension: CampusGap.small),
-                    ),
-                  ),
-                ),
-            ],
+          CampusGlassCircleButton(
+            label: '筛选与排序',
+            size: 44,
+            active: _filtered,
+            onPressed: ready ? _settings : null,
+            icon: const CampusIcon(CampusIcons.filter),
           ),
           if (_cancel case final cancel?)
-            CampusGlassCircleButton(
-              label: '停止',
-              size: 44,
-              onPressed: cancel.isCompleted ? null : () => setState(_stop),
-              icon: ValueListenableBuilder(
-                valueListenable: _progress,
-                builder: (_, progress, _) => MangaProgressRing(
-                  progress: progress, child: const CampusIcon(CampusIcons.stop, size: 18),
-                ),
+            ValueListenableBuilder(
+              valueListenable: _progress,
+              builder: (_, progress, _) => CampusGlassCircleButton(
+                label: '停止',
+                size: 44,
+                busy: true,
+                progress: progress > 0 ? progress : null,
+                onPressed: cancel.isCompleted ? null : () => setState(_stop),
+                icon: const CampusIcon(CampusIcons.stop, size: 16),
               ),
             )
           else
@@ -615,8 +606,9 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
               builder: (anchor) => CampusGlassCircleButton(
                 label: '书架操作',
                 size: 44,
+                busy: _busy,
                 onPressed: ready ? () => _menu(anchor) : null,
-                icon: _busy ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.manage),
+                icon: const CampusIcon(CampusIcons.manage),
               ),
             ),
         ],

@@ -37,7 +37,7 @@ class CampusGlassPress extends StatefulWidget {
 
 class _CampusGlassPressState extends State<CampusGlassPress>
     with SingleTickerProviderStateMixin {
-  late final _progress = AnimationController.unbounded(vsync: this);
+  AnimationController? _progress;
   final _touch = ValueNotifier<Offset?>(null);
   Size _lastSize = Size.zero;
 
@@ -54,16 +54,17 @@ class _CampusGlassPressState extends State<CampusGlassPress>
     if (oldWidget.pressed == widget.pressed) return;
     final spring = campusGlassSpring(context, release: !widget.pressed);
     if (spring == null) {
-      _progress.value = 0;
+      _progress?.value = 0;
       return;
     }
-    final velocity = !widget.pressed && _progress.value < .6
-        ? math.max(_progress.velocity, 3.2)
-        : _progress.velocity;
-    _progress.animateWith(
+    final progress = _progress ??= AnimationController.unbounded(vsync: this);
+    final velocity = !widget.pressed && progress.value < .6
+        ? math.max(progress.velocity, 3.2)
+        : progress.velocity;
+    progress.animateWith(
       SpringSimulation(
         spring,
-        _progress.value,
+        progress.value,
         widget.pressed ? 1 : 0,
         velocity,
       ),
@@ -72,7 +73,7 @@ class _CampusGlassPressState extends State<CampusGlassPress>
 
   @override
   void dispose() {
-    _progress.dispose();
+    _progress?.dispose();
     _touch.dispose();
     super.dispose();
   }
@@ -93,7 +94,7 @@ class _CampusGlassPressState extends State<CampusGlassPress>
     child: AnimatedBuilder(
       animation: Listenable.merge([_progress, _touch, widget.reveal]),
       builder: (context, _) {
-        final progress = _progress.value;
+        final progress = _progress?.value ?? 0.0;
         final contained = widget.contained;
         final swell = contained
             ? (1 - .03 * progress.clamp(0.0, 1.0))
