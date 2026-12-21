@@ -27,6 +27,7 @@
 - manga_updates_page.dart 管下拉和按钮检查、停止、更新范围、纯本地重扫与近一个月的更新流，长按多选只切换当前已加载并展开的章节，保留折叠项的选择。manga_upcoming_page.dart 只展示未来两周预测。日期按校园时区。
 - manga_chapter_download.dart 供书架和详情共用未读批量下载，更新和详情每个列表单订阅，按章通知可见按钮。支持排队、暂停、继续、取消、重试和删除离线，与队列共用删除确认并明确包含外部下载。
 - manga_browse_view.dart 用 PageView 保活图源、扩展与迁移，重选浏览只回顶当前子栏。管理图源分组、置顶、最近使用、筛选和内容分级。无痕模式不记最近使用。
+- manga_route_sheet.dart 提供选线、测速、自动切换与切回。manga_catalog.dart 只在前台目录临时失败时尝试一次换线和重读。manga_browse_view.dart 仅在本次浏览中保留最近一轮体检结果。交互见 manga_route_sheet_test.dart。
 - manga_server_editor.dart 按类型配置自托管实例，私有网络和首次连接须确认。manga_catalog.dart 管目录网格与列表、热门与最新切换、游标翻页、筛选和会话清除确认，与全局搜源共用目录下钻、封面及入架状态。两处仅打开筛选时读取动态定义，退场取消，缓存见 lib/gateway/CLAUDE.md。
 - manga_downloads_page.dart 展示章节队列、页进度和配额，支持整队或单章暂停和继续、取消、重试、置顶、置底、逐项调序和清空终态。可设置离线配额、CBZ 和读后删除。
 - manga_ui.dart 只允许当前前台路由经用户确认打开独立无痕验证窗口。验证完成后将白名单域名会话写入安全存储并立即清理窗口，目录、搜源、详情和阅读器按原操作重试一次，不自动弹窗。

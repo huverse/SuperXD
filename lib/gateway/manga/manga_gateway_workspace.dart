@@ -26,6 +26,7 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_route_probe.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sidecar_models.dart';
 import 'package:superxd/domain/manga_storage_location.dart';
@@ -39,6 +40,7 @@ import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
 import 'package:superxd/gateway/manga/manga_download_queue.dart';
 import 'package:superxd/gateway/manga/manga_remote_connectors.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
+import 'package:superxd/gateway/manga/manga_route_probe_service.dart';
 import 'package:superxd/gateway/manga/manga_script_arbiter.dart';
 import 'package:superxd/local/manga_auto_backup.dart';
 import 'package:superxd/local/manga_backup_service.dart';
@@ -61,6 +63,7 @@ import 'package:superxd/local/manga_workspace.dart';
 part 'package:superxd/gateway/manga/manga_enhanced_tracker.dart';
 part 'package:superxd/gateway/manga/manga_extension_service.dart';
 part 'package:superxd/gateway/manga/manga_maintenance.dart';
+part 'package:superxd/gateway/manga/manga_route_workspace.dart';
 part 'package:superxd/gateway/manga/manga_search_migration.dart';
 part 'package:superxd/gateway/manga/manga_tracker_service.dart';
 part 'package:superxd/gateway/manga/manga_webdav_sync.dart';
@@ -179,7 +182,7 @@ final class _Binding {
   final MangaRemoteServerConfig? config;
   final String host;
   final String cacheId;
-  final MangaRemoteConnector connector;
+  MangaRemoteConnector connector;
   final _pending = <Completer<void>, Completer<void>>{};
   bool _closed = false;
 
@@ -251,7 +254,7 @@ final class _CoverLoad {
 }
 
 final class _RemoteWorkspace extends _ExtensionService
-    with _SearchMigration, _TrackerService, _EnhancedTracker, _Maintenance
+    with _SearchMigration, _TrackerService, _EnhancedTracker, _Maintenance, _RouteWorkspace
     implements MangaWorkspaceRemote {
   _RemoteWorkspace(
     super.db,
@@ -396,6 +399,7 @@ final class _RemoteWorkspace extends _ExtensionService
   @override
   void _networkChanged() {
     super._networkChanged();
+    if (!_http.allowsProbe) _cancelRouteProbes();
     if (!_http.network.allows(NetworkService.mangaAuto)) cancelCovers();
   }
 
@@ -829,12 +833,14 @@ final class _RemoteWorkspace extends _ExtensionService
       if (_http.network case final Listenable changes) changes.removeListener(_networkChanged);
     }
     cancelCovers();
+    _cancelRouteProbes();
     _cancelWebDav();
     cancelMaintenance();
     try {
       await Future.wait([
         _syncLock.synchronized(() async {}),
         _stopDistribution(),
+        _routeProbes.close(),
         _stopTrackers(),
         if (_maintenanceDone != null) _maintenanceDone!.future,
         ?_pausingAutomatic,

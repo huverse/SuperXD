@@ -8,6 +8,7 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_route_probe.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sidecar_models.dart';
 import 'package:superxd/domain/manga_storage_location.dart';
@@ -70,6 +71,13 @@ abstract interface class MangaExtensionWorkspacePort {
   Future<void> rollbackPlugin(String pluginId);
   Future<void> uninstallPlugin(String pluginId);
   Future<Map<String, String>> sourcePreferences(String instanceId);
+
+  /// 线路面板只读非敏感偏好。测速和体检仅由前台操作发起，体检不会修改线路。
+  Future<MangaSourceRoutes> sourceRoutes(String instanceId);
+  Future<MangaSourceRouteProbeReport> probeSourceRoutes(String instanceId, {Future<void>? cancel});
+  Future<MangaSourceRouteProbeReport?> tryAutoFailoverRoute(String instanceId, {Future<void>? cancel});
+  Future<void> revertSourceRoutes(MangaSourceRouteProbeReport report);
+  Stream<MangaSourceHealthSummary> probeEnabledSources({Future<void>? cancel});
 
   /// 仅在手动打开筛选时读取。动态筛选不可用时保留上次结果或清单定义。
   Future<List<MangaPluginFilterDef>> sourceFilters(String instanceId, {Future<void>? cancel});

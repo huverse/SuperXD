@@ -209,10 +209,18 @@ void _settings() {
           await tester.until(() => selected(tester, '仅 Wi-Fi 下载'), '离线下载限制保存完成');
           expect((await tester.resolve(workspace.moduleSettings())).downloadWifiOnly, isTrue);
         case '浏览与图源':
+          const autoRoute = '自动切至最快线路';
+          await reveal(autoRoute);
+          expect(selected(tester, autoRoute), isFalse);
+          await tester.tapWhenReady(find.text(autoRoute));
+          await tester.until(() => selected(tester, autoRoute), '线路偏好保存完成');
+          await reveal(last);
           await tester.tapWhenReady(find.text(last));
           await tester.tapWhenReady(find.text('2'));
           await tester.see(find.text('2'));
-          expect((await tester.resolve(workspace.moduleSettings())).globalSearchConcurrency, 2);
+          final settings = await tester.resolve(workspace.moduleSettings());
+          expect(settings.globalSearchConcurrency, 2);
+          expect(settings.autoSwitchFastestRoute, isTrue);
         case '追踪':
           await tester.tapWhenReady(find.text('仅 Wi-Fi 同步'));
           await tester.until(() => !selected(tester, '仅 Wi-Fi 同步'), '追踪同步限制保存完成');
@@ -271,7 +279,7 @@ void _settings() {
     for (final (query, section) in const [
       ('角标', '书架'), ('双击', '阅读器'), ('常亮', '阅读器'), ('音量', '阅读器'),
       ('CBZ', '下载'), ('扩展仓库', '浏览与图源'), ('同步进度', '追踪'), ('备份', '数据与存储'),
-      ('拼音', '高级'), ('密码', '安全与隐私'),
+      ('拼音', '高级'), ('密码', '安全与隐私'), ('测速', '浏览与图源'), ('线路', '浏览与图源'),
     ]) {
       await search(query);
       expect(find.text(section), findsOneWidget);

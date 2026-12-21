@@ -178,7 +178,7 @@ final class MangaInstalledPluginSummary {
       license: '',
       network: const [],
       pacing: const MangaPluginPacingRule(),
-      sources: const [],
+      rawSources: const [],
     ),
     revoked: true,
     corrupted: true,
@@ -531,6 +531,60 @@ final class MangaPluginFilterDef {
   };
 }
 
+enum MangaPluginRouteKind { api, site, reader, image, other }
+
+final class MangaPluginRouteOptionDef {
+  const MangaPluginRouteOptionDef({
+    required this.value,
+    this.probeUri,
+    this.method = 'GET',
+    this.headers = const {},
+    this.purpose = 'metadata',
+    this.expectedStatuses = const {},
+  });
+
+  final String value;
+
+  /// 仅旧扩展推导出的手动切换项可为空。显式声明必须有受授权的探测地址。
+  final Uri? probeUri;
+  final String method;
+  final Map<String, String> headers;
+  final String purpose;
+
+  /// 空集接受任意 2xx/3xx。图床授权路径可另接受 404，仅代表边缘可达。
+  final Set<int> expectedStatuses;
+
+  Map<String, Object?> toJson() => {
+    'value': value,
+    'probeUri': ?probeUri?.toString(),
+    if (method != 'GET') 'method': method,
+    if (headers.isNotEmpty) 'headers': headers,
+    'purpose': purpose,
+    if (expectedStatuses.isNotEmpty) 'expectedStatuses': expectedStatuses.toList(),
+  };
+}
+
+final class MangaPluginRouteGroupDef {
+  const MangaPluginRouteGroupDef({
+    required this.prefId,
+    required this.label,
+    required this.kind,
+    required this.options,
+  });
+
+  final String prefId;
+  final String label;
+  final MangaPluginRouteKind kind;
+  final List<MangaPluginRouteOptionDef> options;
+
+  Map<String, Object?> toJson() => {
+    'prefId': prefId,
+    'label': label,
+    'kind': kind.name,
+    'options': [for (final option in options) option.toJson()],
+  };
+}
+
 final class MangaPluginSourceDef {
   MangaPluginSourceDef({
     required this.pluginId,
@@ -541,6 +595,7 @@ final class MangaPluginSourceDef {
     required this.capabilities,
     this.filters = const [],
     this.preferences = const [],
+    this.routes = const [],
     this.updateStrategy = UpdateStrategy.alwaysUpdate,
   });
 
@@ -552,6 +607,7 @@ final class MangaPluginSourceDef {
   final Set<MangaPluginCapability> capabilities;
   final List<MangaPluginFilterDef> filters;
   final List<MangaPluginPreferenceDef> preferences;
+  final List<MangaPluginRouteGroupDef> routes;
   final UpdateStrategy updateStrategy;
   late final MihonSourceId sourceId = MihonSourceId.computeDefaultId(
     'superxd.js.$pluginId.$stableId',
@@ -568,6 +624,7 @@ final class MangaPluginSourceDef {
     'capabilities': [for (final cap in capabilities) cap.name],
     if (filters.isNotEmpty) 'filters': [for (final field in filters) field.toJson()],
     if (preferences.isNotEmpty) 'preferences': [for (final field in preferences) field.toJson()],
+    if (routes.isNotEmpty) 'routes': [for (final group in routes) group.toJson()],
     if (updateStrategy != UpdateStrategy.alwaysUpdate) 'updateStrategy': updateStrategy.name,
   };
 }
@@ -692,8 +749,11 @@ final class MangaPluginManifest {
     required this.license,
     required this.network,
     required this.pacing,
-    required this.sources,
-  });
+    required List<Object?> rawSources,
+  }) {
+    final seen = <String>{};
+    sources = List.unmodifiable([for (final raw in rawSources) _source(this, _object(raw), seen)]);
+  }
 
   final String id;
   final String name;
@@ -703,7 +763,7 @@ final class MangaPluginManifest {
   final String license;
   final List<MangaPluginNetworkRule> network;
   final MangaPluginPacingRule pacing;
-  final List<MangaPluginSourceDef> sources;
+  late final List<MangaPluginSourceDef> sources;
   late final MangaPluginScope scope = MangaPluginScope._(this);
 
   Map<String, Object?> toJson() => {
@@ -754,6 +814,33 @@ final class MangaPluginManifest {
       result[key] = value;
     }
     return Map.unmodifiable(result);
+  }
+
+  /// 探测只用静态公开请求头。HEAD 借用同地址、同用途的 GET 授权。
+  Map<String, String> validateRouteHeaders(Uri uri, String method, String purpose, Object? headers) {
+    const invalid = MangaRemoteException('线路测速超出授权', code: MangaErrorCode.restricted);
+    if ((method != 'GET' && method != 'HEAD') ||
+        uri.host.endsWith('.lan') ||
+        !network.any((rule) => rule.allows(uri, 'GET', purpose))) {
+      throw invalid;
+    }
+    try {
+      if (uri.queryParameters.keys.any((key) => _credentialField.hasMatch(key) || _overrideMethod(key))) throw invalid;
+    } on FormatException {
+      throw invalid;
+    }
+    final result = validateHeaders(
+      headers,
+      allowReferer: true,
+      extraHeaders: allowedHeadersFor(uri, 'GET', purpose),
+    );
+    for (final entry in result.entries) {
+      if (_credentialField.hasMatch(entry.key) || _overrideMethod(entry.key) ||
+          (entry.key == 'referer' || entry.key == 'origin') && entry.value.contains('?')) {
+        throw invalid;
+      }
+    }
+    return result;
   }
 
   /// pages 兼容纯地址和逐页声明。脚本给出的原始地址与 resolveImage 结果都要通过同一权限检查。
@@ -815,7 +902,6 @@ final class MangaPluginManifest {
       _invalid();
     }
     final pacing = _object(data['pacing'] ?? const <String, Object?>{});
-    final seen = <String>{};
     return MangaPluginManifest._(
       id: id,
       name: _text(data['name'], 80),
@@ -827,9 +913,7 @@ final class MangaPluginManifest {
         requests: _integer(pacing['requests'] ?? 4, min: 1, max: 100),
         window: Duration(milliseconds: _integer(pacing['windowMs'] ?? 1000, min: 100, max: 600000)),
       ),
-      sources: List.unmodifiable([
-        for (final value in _list(data['sources'], 20, min: 1)) _source(id, _object(value), seen),
-      ]),
+      rawSources: _list(data['sources'], 20, min: 1),
     );
   }
 }
@@ -1129,6 +1213,14 @@ bool _wildcardHost(String host) {
 }
 
 final _headerName = RegExp(r'^[a-z0-9][a-z0-9-]{0,47}$', caseSensitive: false);
+final _credentialField = RegExp(
+  r'authorization|cookie|password|token|secret|session|(?:^|[-_])(?:auth|pwd|(?:api[-_]?)?key|signature)(?:$|[-_])',
+  caseSensitive: false,
+);
+
+bool _overrideMethod(String key) => const {
+  '_method', 'x-http-method-override', 'x-http-method', 'x-method-override', 'x-original-url', 'x-rewrite-url',
+}.contains(key.toLowerCase());
 
 bool _forbiddenHeader(String name) =>
     name.startsWith('proxy-') ||
@@ -1194,7 +1286,7 @@ Map<String, String> _optionLabels(Map<String, Object?> item, List<String> option
   return Map.unmodifiable({for (final entry in labels.entries) entry.key: _displayText(entry.value, 64)});
 }
 
-MangaPluginSourceDef _source(String pluginId, Map<String, Object?> row, Set<String> seen) {
+MangaPluginSourceDef _source(MangaPluginManifest manifest, Map<String, Object?> row, Set<String> seen) {
   final preferences = <MangaPluginPreferenceDef>[];
   final preferenceIds = <String>{};
   for (final raw in _list(row['preferences'] ?? const <Object?>[], 16)) {
@@ -1222,7 +1314,7 @@ MangaPluginSourceDef _source(String pluginId, Map<String, Object?> row, Set<Stri
     preferences.add(pref);
   }
   return MangaPluginSourceDef(
-    pluginId: pluginId,
+    pluginId: manifest.id,
     stableId: _unique(row['stableId'], seen, _stable),
     name: _text(row['name'], 80),
     language: _text(row['language'], 24),
@@ -1233,6 +1325,81 @@ MangaPluginSourceDef _source(String pluginId, Map<String, Object?> row, Set<Stri
     ]),
     filters: MangaPluginFilterDef.parseList(row['filters'] ?? const <Object?>[]),
     preferences: List.unmodifiable(preferences),
+    routes: row.containsKey('routes') ? _routes(manifest, preferences, row['routes']) : const [],
     updateStrategy: _enum(UpdateStrategy.values, row['updateStrategy'] ?? UpdateStrategy.alwaysUpdate.name),
+  );
+}
+
+List<MangaPluginRouteGroupDef> _routes(
+  MangaPluginManifest manifest,
+  List<MangaPluginPreferenceDef> preferences,
+  Object? raw,
+) {
+  final groups = <MangaPluginRouteGroupDef>[];
+  final ids = <String>{};
+  for (final value in _list(raw, preferences.length)) {
+    final item = _object(value);
+    final id = _unique(item['prefId'], ids, _field);
+    final pref = preferences.where((p) => p.id == id).firstOrNull;
+    if (pref == null || pref.sensitive || pref.type != MangaPluginPreferenceType.choice) _invalid();
+    final kind = _enum(MangaPluginRouteKind.values, item['kind']);
+    final seen = <String>{};
+    final options = <MangaPluginRouteOptionDef>[];
+    for (final row in _list(item['options'], pref.options.length, min: 1)) {
+      final option = _object(row);
+      final key = _text(option['value'], 80);
+      if (!pref.accepts(key) || !seen.add(key)) _invalid();
+      options.add(_routeOption(manifest, kind, key, option));
+    }
+    groups.add(MangaPluginRouteGroupDef(
+      prefId: id,
+      label: _displayText(item['label'], 64),
+      kind: kind,
+      options: List.unmodifiable(options),
+    ));
+  }
+  return List.unmodifiable(groups);
+}
+
+MangaPluginRouteOptionDef _routeOption(
+  MangaPluginManifest manifest,
+  MangaPluginRouteKind kind,
+  String value,
+  Map<String, Object?> row,
+) {
+  final input = _text(row['probeUri'], 2048);
+  // Uri 解析会折叠路径穿越，先按清单公网规则检查原始地址，再保留静态查询参数。
+  final base = _publicUri(input.split('?').first);
+  final uri = Uri.tryParse(input);
+  if (uri == null || base.host != uri.host || _unsafePath.hasMatch(input)) _invalid();
+  final method = row.containsKey('method') ? _text(row['method'], 4) : 'GET';
+  final purpose = _text(row['purpose'], 8);
+  final Map<String, String> headers;
+  try {
+    headers = manifest.validateRouteHeaders(
+      uri, method, purpose, row.containsKey('headers') ? _object(row['headers']) : null,
+    );
+  } on MangaRemoteException {
+    _invalid();
+  }
+  final statuses = <int>{};
+  if (row.containsKey('expectedStatuses')) {
+    for (final raw in _list(row['expectedStatuses'], 201, min: 1)) {
+      final code = _integer(raw, min: 200, max: 404);
+      if (!statuses.add(code)) _invalid();
+      if (code < 400) continue;
+      if (code != 404 || kind != MangaPluginRouteKind.image || purpose != 'image' || uri.hasQuery ||
+          !manifest.network.any((rule) => rule.allows(uri, 'GET', purpose))) {
+        _invalid();
+      }
+    }
+  }
+  return MangaPluginRouteOptionDef(
+    value: value,
+    probeUri: uri,
+    method: method,
+    purpose: purpose,
+    headers: headers,
+    expectedStatuses: Set.unmodifiable(statuses),
   );
 }

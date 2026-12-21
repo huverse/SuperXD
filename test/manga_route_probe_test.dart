@@ -1,0 +1,538 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_route_probe.dart';
+import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/gateway/manga/manga_remote_http.dart';
+import 'package:superxd/gateway/manga/manga_route_probe_service.dart';
+
+typedef _Json = Map<String, Object?>;
+
+_Json _rule(String host, String path, {bool image = false, bool wildcard = false}) => {
+  'origin': 'https://$host',
+  'pathPrefix': path,
+  'methods': ['GET'],
+  'purpose': image ? 'image' : 'metadata',
+  if (wildcard) 'includeSubdomains': true,
+};
+
+_Json _choice(String id, List<String> values) => {
+  'id': id, 'label': id, 'type': 'choice', 'options': values,
+};
+
+MangaPluginManifest _manifest({
+  String id = 'example.routes',
+  required List<_Json> network,
+  required List<_Json> preferences,
+  List<_Json>? routes,
+}) => MangaPluginManifest.decode({
+  'id': id, 'name': '线路样本', 'version': '1.0.0', 'apiVersion': 1, 'license': 'MIT',
+  'network': network,
+  'pacing': {'requests': 30, 'windowMs': 1000},
+  'sources': [
+    {
+      'stableId': id.split('.').last, 'name': '合成图源', 'language': 'zh', 'rating': 'everyone',
+      'capabilities': ['popular', 'pages'], 'preferences': preferences, 'routes': ?routes,
+    },
+  ],
+});
+
+const _first = {'value': 'a', 'probeUri': 'https://a.example.org/v1/catalog', 'purpose': 'metadata'};
+
+MangaPluginManifest _api({
+  List<String> options = const ['a', 'b'],
+  _Json? preference,
+  _Json group = const {},
+  _Json first = const {},
+}) => _manifest(
+  network: [
+    for (final key in options)
+      {..._rule('$key.example.org', '/v1'), 'allowedHeaders': ['platform', 'authorization', 'x-http-method-override']},
+  ],
+  preferences: [
+    preference ?? {..._choice('apiHost', options), 'optionLabels': {'a': '线路甲'}},
+  ],
+  routes: [
+    {
+      'prefId': 'apiHost', 'label': 'API 线路', 'kind': 'api',
+      'options': [
+        {..._first, ...first},
+        for (final key in options.skip(1))
+          {'value': key, 'probeUri': 'https://$key.example.org/v1/catalog', 'purpose': 'metadata'},
+      ],
+      ...group,
+    },
+  ],
+);
+
+final class _Policy implements NetworkPolicy {
+  _Policy(this.denied);
+  final NetworkService? denied;
+
+  @override
+  bool allows(NetworkService service) =>
+      denied == null ? networkModeAllows(NetworkMode.local, service) : denied != service;
+}
+
+MangaRouteProbeService _service(MockClient client, {NetworkPolicy network = const OnlineNetworkPolicy()}) {
+  final transport = MangaRemoteHttp(network: network, client: client);
+  addTearDown(transport.close);
+  final service = MangaRouteProbeService(transport);
+  addTearDown(service.close);
+  return service;
+}
+
+void main() {
+  group('图源线路清单', () {
+    test('GET 缺省、HEAD 复用 GET 请求头和路径授权，回写不扩大权限', () {
+      final manifest = _api(first: {'method': 'HEAD', 'headers': {'Platform': 'app'}});
+      final source = manifest.sources.single;
+      final group = deriveMangaSourceRouteGroups(manifest, source).single;
+      expect(group.kind, MangaPluginRouteKind.api);
+      expect(group.options.first.method, 'HEAD');
+      expect(group.options.first.headers, {'platform': 'app'});
+      expect(group.options.last.method, 'GET');
+      expect(group.options.last.probeUri, Uri.https('b.example.org', '/v1/catalog'));
+      expect(() => group.options.first.headers.clear(), throwsUnsupportedError);
+      expect(MangaPluginManifest.decode(manifest.toJson()).toJson(), manifest.toJson());
+      expect(manifest.scope.difference(_api().scope).isEmpty, isTrue);
+    });
+
+    test('拒绝不属于本图源的偏好、敏感选择、文本偏好和未知或重复的选项', () {
+      expect(() => _api(group: {'prefId': 'missing'}), throwsFormatException);
+      expect(() => _api(group: {'kind': 'invalid'}), throwsFormatException);
+      expect(() => _api(preference: {..._choice('apiHost', ['a', 'b']), 'sensitive': true}), throwsFormatException);
+      expect(() => _api(preference: {'id': 'apiHost', 'label': '接口', 'type': 'text'}), throwsFormatException);
+      for (final value in ['missing', 'b']) {
+        expect(() => _api(first: {'value': value}), throwsFormatException);
+      }
+    });
+
+    test('拒绝未授权地址、用途、方法、凭据与无效状态声明', () {
+      for (final patch in <_Json>[
+        for (final uri in [
+          'https://foreign.example.org/v1', 'http://a.example.org/v1', 'https://127.0.0.1/v1',
+          'https://10.0.0.1/v1', 'https://[::1]/v1', 'https://a.example.org:8443/v1',
+          'https://a.example.org/v10', 'https://a.example.org/v1/%2e%2e/v1',
+          'https://user@a.example.org/v1', 'https://a.example.org/v1?token=sample', 'https://a.example.org/v1?_method=POST',
+        ]) {'probeUri': uri},
+        {'method': 'POST'}, {'method': 'get'}, {'purpose': 'image'},
+        for (final header in ['Cookie', 'Authorization', 'x-unknown', 'x-http-method-override']) {'headers': {header: 'sample'}},
+        for (final code in [404, 429, 500]) {'expectedStatuses': [200, code]},
+      ]) {
+        expect(() => _api(first: patch), throwsFormatException, reason: '$patch');
+      }
+      expect(() => _manifest(
+        network: [{..._rule('a.example.org', '/v1'), 'methods': ['POST']}],
+        preferences: [_choice('apiHost', ['a'])],
+        routes: [
+          {
+            'prefId': 'apiHost', 'label': '接口', 'kind': 'api',
+            'options': [{..._first, 'method': 'HEAD'}],
+          },
+        ],
+      ), throwsFormatException);
+    });
+
+    test('旧扩展按 API、主站、阅读、通配封面和图床的 GET 授权推导，不把清晰度或敏感项当线路', () {
+      final manifest = _manifest(
+        network: [
+          _rule('api1.example.org', '/api/v3'), _rule('api2.example.org', '/api/comic/'),
+          _rule('site1.example.org', '/'), _rule('site2.example.org', '/'),
+          _rule('reader1.example.org', '/reader'), _rule('reader2.example.org', '/reader'),
+          _rule('cdn.example.org', '/', image: true, wildcard: true),
+          _rule('img1.example.org', '/images/', image: true), _rule('img2.example.org', '/images/', image: true),
+        ],
+        preferences: [
+          _choice('apiHost', ['api1.example.org', 'api2.example.org']),
+          _choice('siteHost', ['site1.example.org', 'site2.example.org']),
+          _choice('readerHost', ['reader1.example.org', 'reader2.example.org']),
+          _choice('coverHost', ['s1.cdn.example.org', 's2.cdn.example.org']),
+          _choice('imageHost', ['img1.example.org', 'img2.example.org']),
+          _choice('region', ['0', '1']), _choice('resolution', ['1200', '800']),
+          {..._choice('secretHost', ['site1.example.org', 'site2.example.org']), 'sensitive': true},
+        ],
+      );
+      final source = manifest.sources.single;
+      expect(source.toJson(), isNot(contains('routes')));
+      final groups = {for (final g in deriveMangaSourceRouteGroups(manifest, source)) g.prefId: g};
+      expect(groups.keys, unorderedEquals(['apiHost', 'siteHost', 'readerHost', 'coverHost', 'imageHost', 'region']));
+      expect(groups['region']!.options.every((o) => o.probeUri == null), isTrue);
+      expect(groups['coverHost']!.kind, MangaPluginRouteKind.image);
+      expect(groups['readerHost']!.kind, MangaPluginRouteKind.reader);
+      for (final group in groups.values.where((g) => g.prefId != 'region')) {
+        for (final option in group.options) {
+          expect(option.method, 'GET');
+          expect(option.probeUri!.host, option.value);
+          expect(manifest.network.any((r) => r.allows(option.probeUri!, 'GET', option.purpose)), isTrue);
+        }
+      }
+    });
+
+    test('未声明 routes 的非主机线路选项保留手动切换，不按规则顺序猜测主机', () {
+      final manifest = _manifest(
+        network: [
+          _rule('img-b.example.org', '/i/', image: true),
+          _rule('img-a.example.org', '/i/', image: true),
+        ],
+        preferences: [_choice('readingLine', ['line1', 'line2'])],
+      );
+      final group = deriveMangaSourceRouteGroups(manifest, manifest.sources.single).single;
+      expect(group.options.map((o) => o.value), ['line1', 'line2']);
+      expect(group.options.every((o) => o.probeUri == null), isTrue);
+    });
+
+    test('显式声明只测指定目标，遗漏的选项和地区保留手动切换', () {
+      final manifest = _manifest(
+        network: [_rule('a.example.org', '/v1'), _rule('b.example.org', '/v1')],
+        preferences: [
+          _choice('apiHost', ['a.example.org', 'b.example.org']),
+          _choice('region', ['0', '1']),
+        ],
+        routes: [
+          {
+            'prefId': 'apiHost', 'label': 'API 线路', 'kind': 'api',
+            'options': [{..._first, 'value': 'a.example.org'}],
+          },
+        ],
+      );
+      final source = manifest.sources.single;
+      expect(deriveMangaSourceRouteGroups(manifest, source).single.options.single.probeUri!.path, '/v1/catalog');
+      final choices = mangaSourceRouteChoices(manifest, source);
+      expect(choices.first.options.last.value, 'b.example.org');
+      expect(choices.first.options.last.probeUri, isNull);
+      expect(choices.last.prefId, 'region');
+      expect(choices.last.options.every((o) => o.probeUri == null), isTrue);
+    });
+  });
+
+  group('前台测速', () {
+    test('不同主机并发四路，按可用 RTT 推荐，重定向只看首跳，默认不写偏好', () async {
+      final manifest = _api(
+        options: ['a', 'b', 'c', 'd', 'e', 'f'],
+        first: {'method': 'HEAD', 'headers': {'Platform': 'app'}},
+      );
+      final requests = <http.Request>[];
+      final ready = Completer<void>();
+      var active = 0, peak = 0;
+      final service = _service(MockClient((request) async {
+        requests.add(request);
+        active++;
+        if (active > peak) peak = active;
+        if (active == 4 && !ready.isCompleted) ready.complete();
+        try {
+          await ready.future.timeout(const Duration(seconds: 2));
+          if (request.url.host == 'a.example.org') {
+            await Future<void>.delayed(const Duration(milliseconds: 40));
+            return http.Response('', 204);
+          }
+          if (request.url.host == 'b.example.org') {
+            return http.Response('', 302, headers: {'location': 'https://foreign.example.org/'});
+          }
+          return http.Response('', 502);
+        } finally {
+          active--;
+        }
+      }));
+      final report = await service.probe(manifest, manifest.sources.single, const {}, save: (_) async => fail('开关默认关闭'));
+      final group = report.groups.single;
+      expect(peak, 4);
+      expect(requests, hasLength(6));
+      expect(requests.every((r) => !r.followRedirects && r.bodyBytes.isEmpty), isTrue);
+      final head = requests.singleWhere((r) => r.method == 'HEAD');
+      expect(head.headers['platform'], 'app');
+      expect(group.currentValue, 'a');
+      expect(group.recommendedValue, 'b');
+      expect(group.switchedToValue, isNull);
+      expect(report.autoSwitched, isFalse);
+      final current = group.results.singleWhere((r) => r.isCurrent);
+      final best = group.results.singleWhere((r) => r.isRecommended);
+      expect(current.optionLabel, '线路甲');
+      expect(best.statusCode, 302);
+      expect(best.optionValue, 'b');
+      expect(best.rttMs!, lessThan(current.rttMs!));
+      expect(best.health, MangaRouteHealth.available);
+    });
+
+    test('区分挑战、限流、超时、授权失败和网络错误，429 冷却不重试，诊断不含原地址或异常正文', () async {
+      final manifest = _api(
+        options: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'],
+        first: {'probeUri': 'https://a.example.org/v1/catalog?limit=2'},
+      );
+      final previous = campusLog, diagnostic = campusDiagnostics;
+      final logs = <String>[];
+      campusLog = logs.add;
+      campusDiagnostics = true;
+      addTearDown(() {
+        campusLog = previous;
+        campusDiagnostics = diagnostic;
+      });
+      var limited = 0;
+      final service = _service(MockClient((request) async {
+        if (request.url.host == 'd.example.org') limited++;
+        return switch (request.url.host.split('.').first) {
+          'a' => http.Response('', 403, headers: {'cf-mitigated': 'challenge'}),
+          'b' => http.Response('<title>Just a moment', 503),
+          'c' => http.Response('window._cf_chl_opt = {}', 403),
+          'd' => http.Response('', 429, headers: {'retry-after': '60'}),
+          'e' => throw TimeoutException('synthetic-timeout'),
+          'f' => throw const SocketException('synthetic-socket'),
+          'g' => http.Response('synthetic-body', 502),
+          _ => http.Response('', 403),
+        };
+      }));
+      for (var i = 0; i < 2; i++) {
+        final report = await service.probe(manifest, manifest.sources.single, const {});
+        final group = report.groups.single;
+        expect(group.recommendedValue, isNull);
+        expect(group.results.where((r) => r.isRecommended), isEmpty);
+        expect(group.results.map((r) => r.health), [
+          MangaRouteHealth.challengeRequired, MangaRouteHealth.challengeRequired, MangaRouteHealth.challengeRequired,
+          MangaRouteHealth.rateLimited, MangaRouteHealth.timeout, MangaRouteHealth.unavailable,
+          MangaRouteHealth.unavailable, MangaRouteHealth.unavailable,
+        ]);
+        expect(group.results.last.statusCode, 403);
+        expect(group.results.map((r) => r.reason).join(), isNot(contains('synthetic-')));
+      }
+      expect(limited, 1);
+      expect(logs, isNotEmpty);
+      expect(logs.join(), isNot(contains(RegExp(r'example\.org|/v1/catalog|limit=2|synthetic-'))));
+    });
+
+    test('只看错误页前 32 KiB，识别跨块挑战标记并提前取消响应流', () async {
+      final manifest = _api();
+      final cancelled = <String>[];
+      final service = _service(MockClient.streaming((request, _) async {
+        final body = StreamController<List<int>>(onCancel: () => cancelled.add(request.url.host));
+        if (request.url.host == 'a.example.org') {
+          body.add('<title>Just a'.codeUnits);
+          body.add(' moment'.codeUnits);
+        } else {
+          body.add(List.filled(32 << 10, 32));
+          body.add('_cf_chl_opt'.codeUnits);
+        }
+        // 故意不结束响应，收到足够前缀后客户端必须主动取消。
+        return http.StreamedResponse(body.stream, 503, contentLength: 128 << 10);
+      }));
+      final report = await service.probe(manifest, manifest.sources.single, const {});
+      expect(cancelled, unorderedEquals(['a.example.org', 'b.example.org']));
+      expect(report.groups.single.results.map((r) => r.health), [
+        MangaRouteHealth.challengeRequired, MangaRouteHealth.unavailable,
+      ]);
+    });
+
+    test('只有图床无参数授权路径可以把 404 声明为边缘可达', () async {
+      MangaPluginManifest image(String path) => _manifest(
+        network: [_rule('cdn.example.org', '/img/', image: true)],
+        preferences: [_choice('imageHost', ['a', 'b'])],
+        routes: [
+          {
+            'prefId': 'imageHost', 'kind': 'image', 'label': '图床线路',
+            'options': [
+              {'value': 'a', 'purpose': 'image', 'probeUri': 'https://cdn.example.org$path', 'expectedStatuses': [200, 404]},
+              {'value': 'b', 'purpose': 'image', 'probeUri': 'https://cdn.example.org/img/sample.png'},
+            ],
+          },
+        ],
+      );
+      expect(() => image('/img/probe.jpg?v=1'), throwsFormatException);
+      expect(() => image('/other/probe.jpg'), throwsFormatException);
+      final manifest = image('/img/probe.jpg');
+      final service = _service(MockClient((_) async => http.Response('', 404)));
+      final report = await service.probe(manifest, manifest.sources.single, const {});
+      expect(report.groups.single.recommendedValue, 'a');
+      expect(report.groups.single.results.last.health, MangaRouteHealth.unavailable);
+    });
+
+    test('体检以声明的当前阅读线路为准，不回退至无关目录主机', () async {
+      final manifest = _manifest(
+        network: [
+          _rule('site.example.org', '/v1'),
+          _rule('img-a.example.org', '/i/', image: true),
+          _rule('img-b.example.org', '/i/', image: true),
+        ],
+        preferences: [_choice('readingLine', ['line1', 'line2'])],
+        routes: [
+          {
+            'prefId': 'readingLine',
+            'label': '阅读线路',
+            'kind': 'image',
+            'options': [
+              {'value': 'line1', 'probeUri': 'https://img-a.example.org/i/', 'purpose': 'image', 'expectedStatuses': [200, 404]},
+              {'value': 'line2', 'probeUri': 'https://img-b.example.org/i/', 'purpose': 'image', 'expectedStatuses': [200, 404]},
+            ],
+          },
+        ],
+      );
+      final source = manifest.sources.single;
+      final seen = <String>[];
+      final service = _service(MockClient((request) async {
+        seen.add(request.url.host);
+        return http.Response('', 404);
+      }));
+      final summary = await service.inspect(
+        MangaSourceDescriptor(
+          instanceId: source.instanceId, sourceId: source.sourceId, name: source.name, kind: MangaRuntimeKind.javascript,
+        ),
+        manifest: manifest, source: source, values: const {'readingLine': 'line2'},
+      );
+      expect(summary.health, MangaRouteHealth.available);
+      expect(seen, ['img-b.example.org']);
+    });
+
+    test('仅本机模式或任一服务被拒绝时零请求且不切换', () async {
+      final manifest = _api();
+      var requests = 0;
+      for (final denied in [null, NetworkService.mangaBrowse, NetworkService.mangaRemote, NetworkService.mangaAuto]) {
+        final service = _service(MockClient((_) async {
+          requests++;
+          return http.Response('', 200);
+        }), network: _Policy(denied));
+        final report = await service.probe(manifest, manifest.sources.single, const {}, autoSwitch: true,
+          save: (_) async => fail('不应自动切换'));
+        expect(report.groups.single.results.every((r) => r.health == MangaRouteHealth.blocked), isTrue);
+        expect(report.autoSwitched, isFalse);
+      }
+      expect(requests, 0);
+    });
+
+    test('自托管只访问已同意的 HTTPS 入口，私网需单独授权', () async {
+      final seen = <Uri>[];
+      final service = _service(MockClient((request) async {
+        seen.add(request.url);
+        return http.Response('', 200);
+      }));
+      Future<MangaRouteHealth> inspect(String origin, {bool allow = false, int consent = mangaRemoteConsentVersion}) async {
+        final config = MangaRemoteServerConfig(
+          instanceId: 'server', kind: MangaRemoteKind.komga, displayName: '合成书库', origin: Uri.parse(origin),
+          allowPrivateNetwork: allow, consentVersion: consent,
+        );
+        final summary = await service.inspect(
+          MangaSourceDescriptor(instanceId: config.instanceId, sourceId: config.summary.sourceId,
+            name: config.displayName, kind: MangaRuntimeKind.https),
+          server: config,
+        );
+        return summary.health;
+      }
+      expect(await inspect('https://shelf.example.org', consent: 0), MangaRouteHealth.blocked);
+      expect(await inspect('http://localhost', allow: true), MangaRouteHealth.blocked);
+      expect(await inspect('https://192.168.1.10'), MangaRouteHealth.blocked);
+      expect(seen, isEmpty);
+      expect(await inspect('https://192.168.1.10', allow: true), MangaRouteHealth.available);
+      expect(seen.single.host, '192.168.1.10');
+    });
+
+    test('取消终止在途和排队请求，不保存部分结果', () async {
+      final manifest = _api(options: ['a', 'b', 'c', 'd', 'e', 'f']);
+      final cancel = Completer<void>(), started = Completer<void>(), release = Completer<void>();
+      var requests = 0;
+      final service = _service(MockClient((_) async {
+        if (++requests == 4) started.complete();
+        await release.future;
+        return http.Response('', 200);
+      }));
+      final pending = service.probe(manifest, manifest.sources.single, const {}, cancel: cancel.future,
+        autoSwitch: true, save: (_) async => fail('取消后不应保存'));
+      try {
+        await started.future.timeout(const Duration(seconds: 2));
+        cancel.complete();
+        await expectLater(pending, throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.cancelled)));
+        expect(requests, 4);
+      } finally {
+        release.complete();
+      }
+    });
+  });
+
+  group('自动切换', () {
+    test('全部测速合并多组偏好写入，目录失败只探测并切换目录线路', () async {
+      final manifest = _manifest(
+        network: [
+          for (final key in ['a', 'b']) ...[
+            _rule('$key.example.org', '/v1'),
+            _rule('reader-$key.example.org', '/pages'),
+            _rule('$key.example.org', '/images', image: true),
+          ],
+        ],
+        preferences: [
+          _choice('apiHost', ['a.example.org', 'b.example.org']),
+          _choice('readerHost', ['reader-a.example.org', 'reader-b.example.org']),
+          _choice('coverHost', ['a.example.org', 'b.example.org']),
+        ],
+      );
+      final seen = <String>[];
+      final service = _service(MockClient((request) async {
+        seen.add(request.url.path);
+        return http.Response('', request.url.host.endsWith('a.example.org') ? 502 : 200);
+      }));
+      final writes = <Map<String, String>>[];
+      for (final failover in [false, true]) {
+        seen.clear();
+        writes.clear();
+        final report = await service.probe(manifest, manifest.sources.single, const {},
+          autoSwitch: true, failover: failover, save: (changes) async => writes.add(changes));
+        expect(report.autoSwitched, isTrue);
+        expect(writes.single, {
+          'apiHost': 'b.example.org',
+          if (!failover) ...{'readerHost': 'reader-b.example.org', 'coverHost': 'b.example.org'},
+        });
+        expect(seen, unorderedEquals(['/v1', '/v1', if (!failover) ...['/pages', '/pages', '/images', '/images']]));
+      }
+    });
+
+    test('故障时只保存变化的偏好，记录可撤销的前后值', () async {
+      final manifest = _api();
+      final service = _service(MockClient((request) async => http.Response('', request.url.host == 'a.example.org' ? 200 : 502)));
+      final writes = <Map<String, String>>[];
+      final preview = await service.probe(manifest, manifest.sources.single, const {'apiHost': 'b'},
+        save: (changes) async => writes.add(changes));
+      expect(preview.groups.single.recommendedValue, 'a');
+      expect(preview.autoSwitched, isFalse);
+      expect(writes, isEmpty);
+      final report = await service.probe(manifest, manifest.sources.single, const {'apiHost': 'b'},
+        autoSwitch: true, save: (changes) async => writes.add(changes));
+      expect(report.autoSwitched, isTrue);
+      expect(report.groups.single.previousValue, 'b');
+      expect(report.groups.single.switchedToValue, 'a');
+      expect(writes.single, {'apiHost': 'a'});
+      final next = await service.probe(manifest, manifest.sources.single, writes.single,
+        autoSwitch: true, save: (changes) async => writes.add(changes));
+      expect(next.autoSwitched, isFalse);
+      expect(writes, hasLength(1));
+    });
+
+    test('本机清单限频未发出请求，不把当前线路判为故障并切换', () async {
+      final manifest = MangaPluginManifest.decode({
+        ..._api().toJson(), 'pacing': {'requests': 2, 'windowMs': 60000},
+      });
+      final service = _service(MockClient((_) async => http.Response('', 200)));
+      final report = await service.probe(manifest, manifest.sources.single, const {'apiHost': 'b'},
+        autoSwitch: true, save: (_) async => fail('本机排队不应影响线路'));
+      final current = report.groups.single.results.last;
+      expect(current.isCurrent, isTrue);
+      expect(current.health, MangaRouteHealth.rateLimited);
+      expect(current.statusCode, isNull);
+      expect(report.autoSwitched, isFalse);
+    });
+
+    test('可用线路须同时快至少 20% 和 80 毫秒才切换', () {
+      MangaRouteProbeResult result(String key, int ms) => MangaRouteProbeResult(
+        prefId: 'apiHost', optionValue: key, optionLabel: key, health: MangaRouteHealth.available,
+        rttMs: ms, checkedAt: DateTime.utc(2026),
+      );
+      bool switchTo(int current, int best) => MangaRouteProbeService.shouldSwitch(result('a', current), result('b', best));
+      expect(switchTo(400, 320), isTrue);
+      expect(switchTo(500, 400), isTrue);
+      expect(switchTo(500, 401), isFalse);
+      expect(switchTo(200, 121), isFalse);
+      expect(switchTo(200, 120), isTrue);
+    });
+  });
+}

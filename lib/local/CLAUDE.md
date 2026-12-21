@@ -10,7 +10,7 @@
 - 非巨图底图直接解码，保留高分辨率共享帧。整帧格式每页共享同一采样倍率的细节解码，单帧上限见 _maxFrameBytes，工作区闲置帧上限见 _maxIdleFrames。普通 JPEG 按全图缩放后裁切，其他格式和重排遇到起点不对齐时逐块解码。
 - manga_tachibk_codec.dart 实现 Gzip 与裸 Protobuf 逐本读写。BackupLimits 限制输入、解压量、单条、元数据、字段数与深度。readMetadata 只作投影，完整预检用 inspect 或 decode。
 - 漫画备份解码回调只可写隔离区，整包校验通过前不得应用。偏好、仓库与签名键均待审，预检不会授权联网、调度或安装。
-- manga_workspace.dart 用 openLocalMangaWorkspace 组合本地源、阅读页、数据库与备份服务，通过注入的端口接入远端和离线章节。sourceFilters 仅转交网关，不持久化动态筛选。工作区位于应用支持目录的 toolbox/manga，鸿蒙物理库位于系统数据库目录的同名子目录。两处都随工具清除，不进系统备份或换机迁移。
+- manga_workspace.dart 用 openLocalMangaWorkspace 组合本地源、阅读页、数据库与备份服务，通过注入的端口接入远端和离线章节。动态筛选、线路测速与体检仅转交网关，不持久化结果。工作区位于应用支持目录的 toolbox/manga，鸿蒙物理库位于系统数据库目录的同名子目录。两处都随工具清除，不进系统备份或换机迁移。
 - manga_external_cache.dart 用 MangaByteLruCache 管理外部物化文件，容量和数量见 maxBytes、_maxFiles。按专用目录计量和清理，临时保留在读的超额文件，归还后立即回收。原件不参与淘汰。测试见 manga_external_cache_test.dart。
 - manga_external_local.dart 按层枚举外部 local，合并私有书目。书章同名时外部优先。归档页数在首次普通开章时补全，目录章逐页借用物化文件。导入仅发布已校验的暂存副本。
 - manga_external_storage_test.dart 覆盖路径、扫描、导入、解码、下载、计量、解除绑定与清除。工作区切换目录时与发布和删除互斥。清除仅撤授权并回收私有数据。
@@ -40,7 +40,7 @@
 - 单页导出按探测格式暂存 JPEG、PNG 或 WebP。iOS 保存 WebP 要转 JPEG，巨图在暂存前拒绝。
 - 工作区启动与关闭时收回导入暂存及专属缓存。开库时 SQLite 报损坏则读写报错，仍允许用户在百宝箱确认清除。远端队列对账失败保留本地书架和清除能力，见 manga_database_test.dart 与 manga_download_queue_test.dart。
 - manga_database.dart 管 manga.db。source 存图源，manga 按源与地址识别，chapter 按书与地址识别。category 的默认分类由触发器保护，manga_category 保存用户分类。指定分类和入架在同一事务完成。setChapters 分片提交已读和书签，每批只重算受影响的书。
-- manga_app_pref.settings 用 JSON 保存一份设备级漫画设置，旧记录缺读图上限时用默认档。升级按列补齐 manga_update_pref 的 skip_unstarted 和 refresh_metadata。删除分类同步清理入架、更新和自动下载规则中的引用。
+- manga_app_pref.settings 用 JSON 保存一份设备级漫画设置，含默认关闭的自动切线，旧记录缺读图上限时用默认档。升级按列补齐 manga_update_pref 的 skip_unstarted 和 refresh_metadata。删除分类同步清理入架、更新和自动下载规则中的引用。
 - manga_database.dart 分批重建检索字段与书架摘要。unreadDownloads 按选书顺序与队列容量取可下载的未读章。manga_workspace.dart 统计目录占用和清理孤立封面时不跟随符号链接，读图缓存清理交给 manga_offline_store.dart 跳过在读租约。
 - 设置漫画密码锁前先撤下桌面续读信息。开启后，阅读、恢复和 WebDAV 合并都只发布空卡片，关闭密码锁后恢复展示。
 - manga_shelf_insights.dart 管书架概览、图源分组、更新流与迁移历史。升级决策见 _shelfColumns。更新流和未读角标共用校园日界，仅收录入架后抓取的可见章。
