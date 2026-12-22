@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
@@ -16,6 +17,8 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_brand_icons.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
@@ -67,13 +70,13 @@ class _Source {
   bool get enabled => plugin?.enabled ?? true;
   String get subtitle {
     if (source case final extension?) {
-      return enabled ? '扩展 · ${mangaLanguageLabel(extension.language)}' : '扩展已停用';
+      return enabled ? mangaLanguageLabel(extension.language) : '扩展已停用';
     }
     return server?.kind.label ?? '导入归档、文件夹或图片';
   }
 }
 
-enum _Action { routes, edit, remove, clear, retry, verify, disable }
+enum _Action { pin, latest, session, routes, edit, remove, clear, retry, verify, disable }
 
 typedef _Sources = ({
   List<_Source> items,
@@ -94,11 +97,17 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
   String? _busy;
   late int _extensionRevision;
   late Future<_Sources> _sources = _load();
+  Future<_Sources>? _sessionSnapshot;
   final _sessions = <String, Future<bool>>{};
-  // 只保留最近一次体检，逐项完成时只刷新可见行的徽标。
-  final _health = <String, MangaSourceHealthSummary>{};
+  // 仅在回读期间沿用上次确认有会话的图源。
+  final _saved = <String>{};
+  // 上轮结果仅供重测期间占位，统计与停止后保留的结果都只取本轮。
+  var _health = <String, MangaSourceHealthSummary>{};
+  Map<String, MangaSourceHealthSummary>? _previousHealth;
   final _healthRevision = ValueNotifier(0);
   Completer<void>? _checking;
+  StreamSubscription<MangaSourceHealthSummary>? _healthSub;
+  AppLifecycleListener? _healthLifecycle;
   MangaService get _service => widget.service;
 
   ScrollController get activeController => switch (_tab) {
@@ -144,7 +153,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
   @override
   void dispose() {
     _service.removeListener(_extensionsChanged);
-    _stopHealth();
+    _stopHealth(rebuild: false);
     _healthRevision.dispose();
     _pages.dispose();
     _extensions.dispose();
@@ -180,7 +189,6 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
   // 重新进入图源栏还需更新最近使用和会话，与等待中的扩展变更共用一次读取。
   void _readSources() {
     if (!widget.active || _tab != 0 || _busy != null) return;
-    _sessions.clear();
     _sources = _load();
   }
 
@@ -188,11 +196,14 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
   void didUpdateWidget(MangaBrowseView oldWidget) {
     super.didUpdateWidget(oldWidget);
     final changed = oldWidget.service != widget.service;
-    if (!widget.active || changed) _stopHealth();
+    if (!widget.active || changed) _stopHealth(rebuild: false);
     if (changed) {
       oldWidget.service.removeListener(_extensionsChanged);
       _listenToExtensions();
       _health.clear();
+      _sessionSnapshot = null;
+      _sessions.clear();
+      _saved.clear();
     }
     if (widget.active && (!oldWidget.active || changed)) {
       _language = null;
@@ -203,21 +214,31 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (ModalRoute.isCurrentOf(context) != true) {
-      _stopHealth();
-      // 扩展详情可直接改偏好、升级和重装，旧线路的结果不能沿用。
-      if (_tab == 1) _clearScriptHealth();
-    }
+    if (ModalRoute.isCurrentOf(context) != true) _stopHealth(rebuild: false);
   }
 
-  void _clearScriptHealth() => _health.removeWhere((id, _) => id.startsWith('js_'));
+  void _clearScriptHealth() {
+    _health.removeWhere((id, _) => id.startsWith('js_'));
+    _healthRevision.value++;
+  }
 
-  void _stopHealth() {
+  void _stopHealth({bool rebuild = true}) {
     final cancel = _checking;
-    if (cancel != null && !cancel.isCompleted) cancel.complete();
+    if (cancel == null) return;
+    _checking = null;
+    _previousHealth = null;
+    if (!cancel.isCompleted) cancel.complete();
+    final sub = _healthSub;
+    _healthSub = null;
+    if (sub != null) unawaited(sub.cancel());
+    _healthLifecycle?.dispose();
+    _healthLifecycle = null;
+    // 原生菜单和应用退后台不会立即重建图源行，也不能等在途探测返回。
+    _healthRevision.value++;
+    if (rebuild && mounted) setState(() {});
   }
 
-  Future<void> _checkSources() async {
+  void _checkSources() {
     if (_busy != null || _checking != null || !widget.active || _tab != 0 ||
         ModalRoute.isCurrentOf(context) != true || !mangaRouteForeground(_service)) {
       return;
@@ -226,30 +247,50 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     final lifecycle = AppLifecycleListener(onInactive: _stopHealth, onHide: _stopHealth);
     setState(() {
       _checking = cancel;
-      _health.clear();
+      _previousHealth = _health;
+      _health = {};
+      _healthLifecycle = lifecycle;
     });
+    void finish() {
+      if (_checking != cancel) return;
+      _checking = null;
+      _previousHealth = null;
+      _healthSub = null;
+      _healthLifecycle?.dispose();
+      _healthLifecycle = null;
+      _healthRevision.value++;
+      if (mounted) setState(() {});
+    }
     try {
-      await for (final result in _service.workspace.probeEnabledSources(cancel: cancel.future)) {
-        if (!mounted || cancel.isCompleted) break;
-        _health[result.instanceId] = result;
-        _healthRevision.value++;
-      }
-      if (!mounted || cancel.isCompleted) return;
-      if (_health.isEmpty) {
-        showCampusToast(context, '没有已启用的远端图源');
-      } else if (_health.values.every((row) => row.health == MangaRouteHealth.blocked)) {
-        showCampusToast(context, MangaRouteHealth.blocked.label);
-      } else {
-        final available = _health.values.where((row) => row.health == MangaRouteHealth.available).length;
-        showCampusToast(context, '图源可用 $available/${_health.length}');
-      }
+      _healthSub = _service.workspace.probeEnabledSources(cancel: cancel.future).listen(
+        (result) {
+          if (!mounted || _checking != cancel || cancel.isCompleted) return;
+          _health[result.instanceId] = result;
+          _healthRevision.value++;
+        },
+        onError: (Object error, StackTrace stack) {
+          final active = _checking == cancel && !cancel.isCompleted;
+          finish();
+          if (active && mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '图源体检失败'));
+        },
+        onDone: () {
+          final active = _checking == cancel && !cancel.isCompleted;
+          finish();
+          if (!active || !mounted) return;
+          if (_health.isEmpty) {
+            showCampusToast(context, '没有已启用的远端图源');
+          } else if (_health.values.every((row) => row.health == MangaRouteHealth.blocked)) {
+            showCampusToast(context, MangaRouteHealth.blocked.label);
+          } else {
+            final available = _health.values.where((row) => row.health == MangaRouteHealth.available).length;
+            showCampusToast(context, '图源可用 $available/${_health.length}');
+          }
+        },
+        cancelOnError: true,
+      );
     } catch (error, stack) {
-      if (mounted && !cancel.isCompleted) {
-        showMangaError(context, error, stack, message: mangaRemoteError(error, '图源体检失败'));
-      }
-    } finally {
-      lifecycle.dispose();
-      if (mounted) setState(() => _checking = null);
+      finish();
+      if (mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '图源体检失败'));
     }
   }
 
@@ -409,10 +450,11 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     }
   });
 
-  void _routeChanged(_Source item) {
+  void _routeChanged(String id) {
     if (!mounted) return;
     setState(() {
-      _health.remove(item.id);
+      _health.remove(id);
+      _previousHealth?.remove(id);
     });
   }
 
@@ -421,13 +463,21 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     _stopHealth();
     await showMangaRouteSheet(
       context, _service, item.id, item.name, source: item.source,
-      display: widget.runtime.displayOrientation, onRouteChanged: () => _routeChanged(item),
+      display: widget.runtime.displayOrientation, onRouteChanged: () => _routeChanged(item.id),
     );
   }
 
-  Future<void> _runAction(_Source item, _Action action) async {
+  Future<void> _runAction(_Source item, _Action action, {bool pinned = false}) async {
     final service = _service;
     switch (action) {
+      case _Action.pin:
+        await _run(item.id, () => service.workspace.setSourcePinned(item.id, !pinned));
+      case _Action.latest:
+        if (_busy == null) await _catalog(item, latest: true);
+      case _Action.session:
+        setState(() {
+          _sessions.remove(item.id);
+        });
       case _Action.routes:
         await _routes(item);
       case _Action.edit:
@@ -464,11 +514,30 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     }
   }
 
-  Future<void> _menu(BuildContext anchor, _Source item, bool session) async {
+  Future<void> _menu(
+    BuildContext anchor,
+    _Source item, {
+    required bool pinned,
+    required bool session,
+    required bool sessionFailed,
+    required bool latest,
+  }) async {
     _stopHealth();
+    final service = _service;
+    final lockRevision = service.lockRevision;
+    final extensionRevision = service.extensionRevision;
     final result = await showCampusMenu<_Action>(
       anchor,
       items: [
+        CampusMenuItem(
+          value: _Action.pin,
+          label: pinned ? '取消置顶' : '置顶',
+          icon: pinned ? CampusIcons.unpin : CampusIcons.pin,
+        ),
+        if (latest)
+          const CampusMenuItem(value: _Action.latest, label: '最新', icon: CampusIcons.today),
+        if (sessionFailed)
+          const CampusMenuItem(value: _Action.session, label: '重新读取会话', icon: CampusIcons.sync),
         if (item.hasRoutes)
           const CampusMenuItem(value: _Action.routes, label: '线路与测速', icon: CampusIcons.speed),
         if (item.server != null)
@@ -479,7 +548,13 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
           const CampusMenuItem(value: _Action.remove, label: '删除图源', icon: CampusIcons.delete, destructive: true),
       ],
     );
-    if (mounted && result != null) await _runAction(item, result);
+    // 原生菜单可能跨过锁屏和解锁，也可能在批量更新完成后才返回。
+    if (result == null || !mounted || _service != service || !widget.active || _tab != 0 ||
+        ModalRoute.isCurrentOf(context) == false || !mangaRouteForeground(service) ||
+        service.lockRevision != lockRevision || service.extensionRevision != extensionRevision) {
+      return;
+    }
+    await _runAction(item, result, pinned: pinned);
   }
 
   Future<void> _catalog(_Source item, {bool latest = false, bool verify = false}) async {
@@ -487,7 +562,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     await openMangaCatalog(
       context, _service, widget.runtime, item.id, item.name,
       source: item.source, latest: latest, verify: verify, remember: !widget.incognito,
-      hasRoutes: item.hasRoutes, onRouteChanged: () => _routeChanged(item),
+      hasRoutes: item.hasRoutes, onRouteChanged: () => _routeChanged(item.id),
     );
     if (mounted) _reload();
   }
@@ -546,122 +621,197 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     );
   }
 
-  Widget _tile(_Source item, bool pinned) {
-    // 安全库按可见行读取，仅缓存本次快照的布尔值，不让凭据进入界面。
-    if (item.id == 'local') return _row(item, pinned, false);
-    return FutureBuilder<bool>(
-      future: _sessions.putIfAbsent(item.id, () => readMangaData(() => _service.workspace.hasSourceSession(item.id))),
-      builder: (_, status) => Column(
-        children: [
-          _row(item, pinned, status.data ?? false),
-          if (status.hasError)
-            CampusLoadError(
-              message: '读取验证会话失败',
-              onRetry: () => setState(() {
-                _sessions.remove(item.id);
-              }),
-            ),
-        ],
-      ),
-    );
+  // 安全库按可见行读取，仅缓存布尔值，不让凭据进入界面。
+  Future<bool> _session(String id) {
+    if (_sessions[id] case final current?) return current;
+    final workspace = _service.workspace;
+    late final Future<bool> read;
+    read = readMangaData(() => workspace.hasSourceSession(id)).then((saved) {
+      // 重读已经开始时，先前较慢的结果不能覆盖新值。
+      if (identical(_sessions[id], read)) {
+        if (saved) {
+          _saved.add(id);
+        } else {
+          _saved.remove(id);
+        }
+      }
+      return saved;
+    }, onError: (Object error, StackTrace stack) {
+      if (identical(_sessions[id], read)) _saved.remove(id);
+      Error.throwWithStackTrace(error, stack);
+    });
+    return _sessions[id] = read;
   }
 
-  Widget _healthBadge(_Source item) => ListenableBuilder(
+  Color _healthTone(CampusPalette palette, MangaSourceHealthSummary result) => switch (result.health) {
+    MangaRouteHealth.available => switch (result.bestRttMs ?? 0) {
+      > 900 => palette.danger,
+      >= 300 => palette.attentionText,
+      _ => palette.tagColors[2],
+    },
+    MangaRouteHealth.challengeRequired || MangaRouteHealth.rateLimited => palette.attentionText,
+    MangaRouteHealth.blocked => palette.onSurfaceVariant,
+    _ => palette.danger,
+  };
+
+  /// 需要验证时始终完整显示。放不下时先舍去语言，其余状态折行。
+  /// 体检结果排在最后，陆续返回时不推动前面的文字。
+  Widget _status(
+    _Source item,
+    double width, {
+    required bool challenge,
+    required bool session,
+    required bool sessionFailed,
+  }) => ListenableBuilder(
     listenable: _healthRevision,
-    builder: (_, _) {
-      final result = _health[item.id];
-      if (result == null) return const SizedBox.shrink();
-      final badge = MangaRouteHealthBadge(health: result.health, rttMs: result.bestRttMs);
-      if (!item.hasRoutes) return badge;
-      return Semantics(
-        label: '线路与测速',
-        button: true,
-        child: InkWell(
-          customBorder: const StadiumBorder(),
-          onTap: _busy == null ? () => _routes(item) : null,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
-            child: Align(alignment: Alignment.centerLeft, widthFactor: 1, child: badge),
-          ),
-        ),
+    builder: (context, _) {
+      const verify = '需要网页验证';
+      const shield = 16.0;
+      const dot = CampusGap.small;
+      final palette = CampusPalette.of(context);
+      final style = Theme.of(context).textTheme.bodyMedium!;
+      final health = item.enabled ? (_health[item.id] ?? _previousHealth?[item.id]) : null;
+      final rtt = health?.health == MangaRouteHealth.available ? health?.bestRttMs : null;
+      final latency = rtt == null ? health?.health.label : '$rtt ms';
+      final states = [if (sessionFailed) '会话读取失败' else if (session) '已保存会话'];
+
+      double measure(String value) => campusTextWidth(context, value, style: style);
+      final marked = [
+        if (challenge) shield + CampusGap.tight + measure(verify),
+        if (latency != null) dot + CampusGap.tight + measure(latency),
+      ];
+      final full = [...states, item.subtitle].join(' · ');
+      final occupied = marked.fold(0.0, (sum, run) => sum + run + CampusGap.small);
+      final keepLabel = !item.enabled || (marked.isEmpty && states.isEmpty) || occupied + measure(full) <= width;
+      final plain = keepLabel ? full : states.join(' · ');
+
+      Widget run(Widget mark, double size, String value, TextStyle style) => Row(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: CampusGap.tight,
+        children: [
+          Padding(padding: EdgeInsets.only(top: campusLineInset(context, size, style: style)), child: mark),
+          Flexible(child: BalancedText(value, style: style)),
+        ],
+      );
+      return Wrap(
+        spacing: CampusGap.small,
+        children: [
+          if (challenge)
+            run(
+              CampusIcon(CampusIcons.shieldAlert, size: shield, color: palette.attentionText),
+              shield, verify, style.copyWith(color: palette.attentionText),
+            ),
+          if (plain.isNotEmpty) DotSeparatedText(plain, style: style),
+          if (health != null && latency != null)
+            // [人工决策-2026-12-22 19:02:21] 行内延迟只读，测速统一从菜单的「线路与测速」进入。
+            // 只截住读数上的轻点，避免冒给整行打开目录。滚动和读屏仍然可用。
+            Semantics(
+              container: true,
+              child: GestureDetector(
+                excludeFromSemantics: true,
+                behavior: HitTestBehavior.opaque,
+                onTap: () {},
+                child: run(
+                  DecoratedBox(
+                    decoration: BoxDecoration(color: _healthTone(palette, health), shape: BoxShape.circle),
+                    child: const SizedBox.square(dimension: dot),
+                  ),
+                  dot, latency, style,
+                ),
+              ),
+            ),
+        ],
       );
     },
   );
 
-  Widget _row(_Source item, bool pinned, bool session) {
+  /// 每行固定保留操作槽，忙碌、会话回读和体检都不改变列宽。
+  Widget _row(_Source item, {required bool pinned, bool session = false, bool sessionFailed = false}) {
+    const glyph = 40.0;
+    const slot = kMinInteractiveDimension;
+    const latestLabel = '最新';
     final palette = CampusPalette.of(context);
     final text = Theme.of(context).textTheme;
+    final busy = _busy != null;
     final challenge = item.enabled && _service.needsVerification(item.id);
-    final menu = item.hasRoutes || item.server != null || session;
     final latest = item.enabled && !challenge && item.source?.capabilities.contains(MangaPluginCapability.latest) == true;
-    final check = item.enabled && item.id != 'local' && (_checking != null || _health.containsKey(item.id));
-    final showBelow = latest && (check || menu);
-    Widget latestButton() => TextButton.icon(
-      onPressed: _busy != null ? null : () => _catalog(item, latest: true),
-      icon: const CampusIcon(CampusIcons.today, size: 16),
-      label: const Text('最新'),
-    );
+    final latestColor = busy ? palette.onSurfaceVariant : palette.primary;
+    final latestStyle = text.bodyMedium?.copyWith(color: latestColor);
     return InkWell(
-      onTap: _busy != null ? null : () => _open(item),
+      onTap: busy ? null : () => _open(item),
       child: Container(
         constraints: const BoxConstraints(minHeight: 64),
         padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.small, CampusGap.tight, CampusGap.small),
-        child: Row(
-          children: [
-            _glyph(item),
-            const SizedBox(width: CampusGap.medium),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(item.name, maxLines: 2, overflow: TextOverflow.ellipsis, style: text.titleMedium),
-                  if (challenge)
-                    Row(
-                      children: [
-                        CampusIcon(CampusIcons.shieldAlert, size: 16, color: palette.attentionText),
-                        const SizedBox(width: CampusGap.tight),
-                        Expanded(
-                          child: Text('需要网页验证', style: text.bodyMedium?.copyWith(color: palette.attentionText)),
-                        ),
-                      ],
-                    )
-                  else
-                    Text(item.subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: text.bodyMedium),
-                  if (session) Text('已保存验证会话', style: text.bodyMedium),
-                  if (check || showBelow)
-                    Wrap(
-                      spacing: CampusGap.tight,
-                      runSpacing: CampusGap.tight,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        if (check) _healthBadge(item),
-                        if (showBelow) latestButton(),
-                      ],
-                    ),
-                ],
-              ),
-            ),
-            if (_busy == item.id)
-              const Padding(padding: EdgeInsets.all(CampusGap.medium), child: CampusLoader(size: 20))
-            else ...[
-              if (latest && !showBelow) latestButton(),
-              IconButton(
-                tooltip: pinned ? '取消置顶' : '置顶',
-                onPressed: _busy != null ? null : () => _run(
-                  item.id, () => _service.workspace.setSourcePinned(item.id, !pinned),
-                ),
-                icon: CampusIcon(pinned ? CampusIcons.unpin : CampusIcons.pin, color: palette.onSurfaceVariant),
-              ),
-              if (menu)
-                Builder(
-                  builder: (anchor) => IconButton(
-                    tooltip: '图源操作',
-                    onPressed: _busy == null ? () => _menu(anchor, item, session) : null,
-                    icon: CampusIcon(CampusIcons.manage, color: palette.onSurfaceVariant),
+        child: LayoutBuilder(
+          builder: (context, box) {
+            final latestWidth = math.max(
+              slot,
+              16 + CampusGap.tight + campusTextWidth(context, latestLabel, style: latestStyle) + CampusGap.small * 2,
+            );
+            final available = box.maxWidth - glyph - CampusGap.medium - slot;
+            // 标题至少留出五个汉字，否则「最新」收进菜单。
+            final inline = latest &&
+                available - latestWidth >= campusTextWidth(context, '图源标题字', style: text.titleMedium);
+            final titleWidth = math.max(0.0, inline ? available - latestWidth : available);
+            return Row(
+              children: [
+                _glyph(item),
+                const SizedBox(width: CampusGap.medium),
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      BalancedText(item.name, style: text.titleMedium),
+                      _status(
+                        item, titleWidth, challenge: challenge, session: session, sessionFailed: sessionFailed,
+                      ),
+                    ],
                   ),
                 ),
-            ],
-          ],
+                // [人工决策-2026-12-22 19:02:21] 行尾「最新」用图标加文字的轻量按钮，不画胶囊。
+                if (inline)
+                  Semantics(
+                    container: true,
+                    button: true,
+                    enabled: !busy,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(CampusGap.medium),
+                      onTap: busy ? null : () => _catalog(item, latest: true),
+                      child: SizedBox(
+                        width: latestWidth,
+                        height: math.max(slot, campusTextHeight(context, latestLabel, style: latestStyle)),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          spacing: CampusGap.tight,
+                          children: [
+                            CampusIcon(CampusIcons.today, size: 16, color: latestColor),
+                            Text(latestLabel, maxLines: 1, style: latestStyle),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                SizedBox.square(
+                  dimension: slot,
+                  child: Builder(
+                    builder: (anchor) => IconButton(
+                      tooltip: '图源操作',
+                      padding: EdgeInsets.zero,
+                      onPressed: busy ? null : () => _menu(
+                        anchor, item,
+                        pinned: pinned, session: session, sessionFailed: sessionFailed, latest: latest && !inline,
+                      ),
+                      icon: _busy == item.id
+                          ? const CampusLoader(size: 20)
+                          : CampusIcon(CampusIcons.manage, size: 20, color: palette.onSurfaceVariant),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
         ),
       ),
     );
@@ -721,6 +871,20 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
           item.id: item,
     };
     final pins = data.overview.pinnedSourceIds;
+    Widget tile(_Source item, bool pinned) {
+      // 分组列表会重建正在收起的旧行，不能为已移除的图源重新读取会话。
+      if (item.id == 'local' || !visible.containsKey(item.id)) return _row(item, pinned: pinned);
+      return FutureBuilder<bool>(
+        future: _session(item.id),
+        builder: (_, status) => _row(
+          item,
+          pinned: pinned,
+          session: status.connectionState == ConnectionState.waiting ? _saved.contains(item.id) : status.data == true,
+          sessionFailed: status.connectionState == ConnectionState.done && status.hasError,
+        ),
+      );
+    }
+
     final recent = [
       for (final id in data.overview.recentSourceIds.take(5))
         if (visible[id] case final item? when item.enabled) item,
@@ -730,26 +894,17 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
       controller: widget.controller,
       physics: const AlwaysScrollableScrollPhysics(),
       slivers: [
-        if (_checking != null)
-          SliverToBoxAdapter(
-            child: ListenableBuilder(
-              listenable: _healthRevision,
-              builder: (_, _) => CampusLoading(
-                label: _health.isEmpty ? '图源体检中' : '已体检 ${_health.length} 个图源', inline: true,
-              ),
-            ),
-          ),
         if (visible.length >= 4 && recent.isNotEmpty) _recent(recent),
         MangaBrowseSection<_Source>(
           title: '已置顶',
           items: [for (final item in visible.values) if (pins.contains(item.id)) item],
           keyOf: (item) => ValueKey(item.id),
-          row: (item) => _tile(item, true),
+          row: (item) => tile(item, true),
         ),
         MangaBrowseSection<_Source?>(
           title: '本地与自托管',
           items: [for (final item in visible.values) if (!pins.contains(item.id) && item.source == null) item, null],
-          keyOf: (item) => ValueKey(item?.id),
+          keyOf: (item) => item == null ? const ValueKey<String?>(null) : ValueKey(item.id),
           row: (item) => item == null
               ? MangaSettingRow(
                   label: '添加自托管服务',
@@ -757,13 +912,13 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
                   onTap: _busy == null ? _edit : null,
                   trailing: _busy == '' ? const CampusLoader(size: 20) : null,
                 )
-              : _tile(item, false),
+              : tile(item, false),
         ),
         MangaBrowseSection<_Source>(
           title: '扩展图源',
           items: [for (final item in visible.values) if (!pins.contains(item.id) && item.source != null) item],
           keyOf: (item) => ValueKey(item.id),
-          row: (item) => _tile(item, false),
+          row: (item) => tile(item, false),
         ),
         const CampusScrollTail(),
       ],
@@ -787,7 +942,14 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
                   : const CampusLoading(label: '读取图源'),
             );
           }
-          return mangaReloadGuard(loading: snapshot.connectionState != ConnectionState.done, child: _content(data));
+          final loading = snapshot.connectionState != ConnectionState.done;
+          // FutureBuilder 等待时仍会用旧列表构建一帧。只在最新快照上屏时重读会话、淘汰已移除项。
+          if (!loading && _sessionSnapshot != _sources) {
+            _sessionSnapshot = _sources;
+            _sessions.clear();
+            _saved.retainAll(data.items.map((item) => item.id));
+          }
+          return mangaReloadGuard(loading: loading, child: _content(data));
         },
       )),
       _BrowsePanel(child: MangaExtensionsPage(
@@ -795,17 +957,18 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
         runtime: widget.runtime, service: _service, controller: _extensions, active: widget.active && _tab == 1,
         incognito: widget.incognito, onSources: () => _select(0),
         onSelectionChanged: _selectionChanged,
+        onRouteChanged: _routeChanged,
       )),
       _BrowsePanel(child: MangaMigrationView(
         runtime: widget.runtime, service: _service, controller: _migration, active: widget.active && _tab == 2,
-        incognito: widget.incognito,
+        incognito: widget.incognito, onRouteChanged: _routeChanged,
       )),
     ],
   );
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: mangaAppBar(
+    appBar: _extensionsSelecting ? _extensionsPage.currentState!.selectionBar(context, onBack: widget.onBack) : mangaAppBar(
       context,
       '浏览',
       onBack: () {
@@ -822,8 +985,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
             label: _checking == null ? '图源体检' : '停止体检',
             size: 44,
             busy: _checking != null,
-            onPressed: _checking == null ? (_busy == null ? _checkSources : null)
-                : _checking!.isCompleted ? null : () => setState(_stopHealth),
+            onPressed: _checking == null ? (_busy == null ? _checkSources : null) : _stopHealth,
             icon: CampusIcon(_checking == null ? CampusIcons.speed : CampusIcons.stop, size: _checking == null ? null : 16),
           ),
         if (_tab == 0)

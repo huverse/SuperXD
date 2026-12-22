@@ -35,6 +35,7 @@ class MangaMigrationView extends StatefulWidget {
     required this.controller,
     this.active = true,
     this.incognito = false,
+    this.onRouteChanged,
   });
 
   final ToolboxRuntime runtime;
@@ -42,6 +43,7 @@ class MangaMigrationView extends StatefulWidget {
   final ScrollController controller;
   final bool active;
   final bool incognito;
+  final ValueChanged<String>? onRouteChanged;
 
   @override
   State<MangaMigrationView> createState() => _MangaMigrationViewState();
@@ -155,7 +157,10 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
       await Navigator.push(
         context,
         CampusPageRoute<void>(
-          builder: (_) => MangaMigrationPage(runtime: runtime, service: service, book: book, incognito: widget.incognito),
+          builder: (_) => MangaMigrationPage(
+            runtime: runtime, service: service, book: book, incognito: widget.incognito,
+            onRouteChanged: widget.onRouteChanged,
+          ),
         ),
       );
     } catch (error, stack) {
