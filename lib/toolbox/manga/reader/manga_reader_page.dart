@@ -24,6 +24,7 @@ import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
@@ -100,6 +101,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
   bool _privacyFailed = false;
   int _privacyGeneration = 0;
   bool _leaving = false;
+  PageRoute<dynamic>? _returnRoute;
   MediaQueryData? _readerMedia;
   EdgeInsets _canvasPadding = EdgeInsets.zero;
   bool _foreground = true;
@@ -178,17 +180,16 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
       }
     }
     setState(() => _last = _state);
-    if (!_loaded) {
-      _retained = false;
-    } else {
-      _retained = _viewportKey.currentContext != null;
+    // 跨帧核对目标章节时让原画布离屏保留，核对失败后继续沿用缩放和位移。
+    _retained = _reader.session != null && _viewportKey.currentContext != null;
+    if (_loaded) {
       final id = _reader.session!.chapter.mangaId;
       if (id != _titleId) {
         _titleId = id;
         _bookTitle.value = '';
         unawaited(_attempt('book_title', () async {
-          final book = await widget.service.workspace.manga(id);
-          if (mounted && !_leaving && id == _titleId) _bookTitle.value = book?.title ?? '';
+          final title = await _reader.bookTitle(id);
+          if (mounted && !_leaving && id == _titleId) _bookTitle.value = title;
         }));
       }
       _updateWindow();
@@ -312,9 +313,16 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
     }
   }
 
-  void _leave() {
+  void _leave({bool popped = false}) {
     if (_leaving) return;
     _leaving = true;
+    if (popped) {
+      // didPop 成功后栈顶已是调用页。谓词始终返回 true，只记录路由，不再弹出任何页面。
+      Navigator.of(context).popUntil((route) {
+        if (route is PageRoute<dynamic>) _returnRoute = route;
+        return true;
+      });
+    }
     for (final lease in _leases.toList()) {
       unawaited(_release(lease));
     }
@@ -333,9 +341,20 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
     // 隐身状态贯穿整个退场动画。等页面从树中移除后再退出安全窗口。
     if (_privacyGeneration > 0) unawaited(_unprotect());
     final onClosed = widget.onClosed;
+    final service = widget.service;
     unawaited(
       _attempt('close', () async {
         await _reader.close();
+        final message = _reader.exitProgressError;
+        final route = _returnRoute;
+        if (message != null && route != null && route.isCurrent) {
+          final caller = route.subtreeContext;
+          final lifecycle = WidgetsBinding.instance.lifecycleState;
+          if (caller != null && caller.mounted && (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
+              (!service.mangaPinEnabled || service.mangaUnlocked)) {
+            showCampusToast(caller, message);
+          }
+        }
         await onClosed?.call();
       }),
     );
@@ -563,6 +582,18 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
         onPageActions: _pageActions,
         onVerify: widget.service.challengeBridge == null ? null : _verify,
         hinge: hinge?.bounds.translate(-insets.left, -insets.top),
+        infoBar: _ready && _showInfo
+            ? FadeTransition(
+                opacity: ReverseAnimation(_hud),
+                child: MediaQuery.removeViewPadding(
+                  context: context,
+                  removeLeft: insets.left > 0,
+                  removeRight: insets.right > 0,
+                  removeBottom: insets.bottom > 0,
+                  child: _InfoBar(page: _reader.pageIndex + 1, total: _reader.pageCount),
+                ),
+              )
+            : null,
       ),
     );
   }
@@ -590,7 +621,7 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
 
   Widget _surface(BuildContext context) => PopScope<void>(
     onPopInvokedWithResult: (didPop, result) {
-      if (didPop) _leave();
+      if (didPop) _leave(popped: true);
     },
     child: CampusPrivacyGuard(
       enabled: _requiresPrivacy,
@@ -618,11 +649,6 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
                       excluding: !_reader.overlayVisible,
                       child: CampusOverlayReveal(animation: _hud, child: _overlay),
                     ),
-                  ),
-                if (_showInfo)
-                  FadeTransition(
-                    opacity: ReverseAnimation(_hud),
-                    child: _InfoBar(page: _reader.pageIndex + 1, total: _reader.pageCount),
                   ),
                 if (_reader.tapZonePreviewVisible)
                   Padding(
@@ -676,30 +702,39 @@ class _InfoBarState extends State<_InfoBar> {
     super.dispose();
   }
 
+  Widget _counter(BuildContext context, BoxConstraints box) {
+    const style = TextStyle(
+      color: Colors.white,
+      fontSize: CampusFontSize.secondary,
+      fontFeatures: [FontFeature.tabularFigures()],
+    );
+    final page = '第 ${widget.page} / ${widget.total} 页';
+    final time = formatCampusClock(DateTime.now());
+    final label = '$page · $time';
+    bool fits(String value) => campusTextWidth(context, value, style: style) <= box.maxWidth;
+    if (fits(label)) return Text(label, maxLines: 1, style: style);
+    final pages = fits(page) ? page : '${widget.page}/${widget.total}';
+    return Text('$pages\n$time', semanticsLabel: label, textAlign: TextAlign.center, style: style);
+  }
+
   @override
   Widget build(BuildContext context) => IgnorePointer(
     key: const ValueKey('manga-reader-info-bar'),
     child: Align(
       alignment: Alignment.bottomCenter,
       child: Padding(
-        padding: EdgeInsets.only(bottom: MediaQuery.viewPaddingOf(context).bottom + CampusGap.small),
+        padding: MediaQuery.viewPaddingOf(context).copyWith(top: 0) + const EdgeInsets.all(CampusGap.small),
         child: DecoratedBox(
           decoration: ShapeDecoration(
-            shape: StadiumBorder(side: BorderSide(color: Colors.white.withValues(alpha: .10), width: 0)),
-            color: Colors.black.withValues(alpha: .58),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(CampusGap.large),
+              side: BorderSide(color: Colors.white.withValues(alpha: .10), width: 0),
+            ),
+            color: Colors.black.withValues(alpha: .68),
           ),
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: CampusGap.tight, horizontal: CampusGap.medium),
-            child: Text(
-              '第 ${widget.page} / ${widget.total} 页 · ${formatCampusClock(DateTime.now())}',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: CampusFontSize.secondary,
-                fontFeatures: [FontFeature.tabularFigures()],
-              ),
-            ),
+            child: LayoutBuilder(builder: _counter),
           ),
         ),
       ),

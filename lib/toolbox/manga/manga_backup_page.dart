@@ -4,15 +4,16 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
-import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_import.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -51,7 +52,8 @@ String mangaRestoreSummary(MangaRestoreSummary result) => [
   '追踪冲突 ${result.conflicts} 条，待审 ${result.reviewCount} 项',
 ].join('\n');
 
-// [人工决策-2026-12-19 18:49:45] 「导入与备份」只从更多进入，书架空态直接开始导入。
+// [人工决策-2026-12-19 18:49:45] 书架空态直接开始导入。
+// [人工决策-2026-12-22 18:33:42] 「更多」与「数据与存储」均保留「导入与备份」入口。
 class MangaBackupPage extends StatefulWidget {
   const MangaBackupPage({super.key, required this.service, required this.runtime});
 
@@ -88,6 +90,7 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
   String? _localResult;
   String? _backupResult;
   String? _sidecarResult;
+  MangaBackupMirrorResult? _mirror;
 
   bool get _visible => mounted && ModalRoute.isCurrentOf(context) != false;
 
@@ -114,20 +117,51 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
     if (_visible) await showCampusNotice(context, summary, title: '恢复完成');
   }
 
+  String _exportSummary(String system) {
+    final mirror = switch (_mirror) {
+      MangaBackupMirrorResult.written => '外部副本已保存到 autobackup/',
+      MangaBackupMirrorResult.indexFailed => '外部副本已保存，备份清单登记异常',
+      MangaBackupMirrorResult.rotationFailed => '外部副本已保存，旧副本轮换异常',
+      MangaBackupMirrorResult.unknown => '外部副本写入结果未知，请核对 autobackup/',
+      MangaBackupMirrorResult.unconfirmed => '可能留下额外的未加密副本，请核对 autobackup/',
+      MangaBackupMirrorResult.unverified => '外部副本未通过复核，请检查 autobackup/',
+      MangaBackupMirrorResult.notWritten => '未写入外部副本，请检查存储目录',
+      MangaBackupMirrorResult.unbound || null => null,
+    };
+    return [system, ?mirror].join('\n');
+  }
+
   Future<void> _export() async {
-    final options = await showCampusSheet<MangaExportOptions>(context: context, builder: (_) => const _ExportSheet());
+    _mirror = null;
+    var mayMirror = true;
+    try {
+      mayMirror = (await widget.service.storageLocation()).mode == MangaStorageMode.external;
+    } catch (error, stack) {
+      campusLog('[Manga] action=export_location errorType=${error.runtimeType}\n$stack');
+    }
+    if (!mounted || !_visible) return;
+    final options = await showCampusSheet<MangaExportOptions>(
+      context: context,
+      builder: (_) => _ExportSheet(mayMirror: mayMirror, onMirrorResult: (result) => _mirror = result),
+    );
     if (options == null || !_visible) return;
+    setState(() => _backupResult = null);
     final uri = await widget.service.exportBackup(options);
     if (!mounted) return;
-    _backupResult = uri == null ? '未导出漫画备份' : '已导出漫画备份';
-    if (_visible && uri != null) {
-      showCampusToast(context, switch (campusOs) {
-        CampusOs.ios => '已保存到「文件」的 SuperXD 目录',
-        CampusOs.android => '已保存到 Download/SuperXD',
-        CampusOs.ohos => '已保存到系统下载目录',
-        CampusOs.other => '已保存 .tachibk 文件',
-      });
+    if (uri == null) {
+      _backupResult = _exportSummary('系统未返回保存位置，请先核对导出目录');
+      if (_visible) showCampusToast(context, _backupResult!);
+      return;
     }
+    _backupResult = _exportSummary('已导出漫画备份');
+    if (!_visible) return;
+    final location = switch (campusOs) {
+      CampusOs.ios => '已保存到「文件」的 SuperXD 目录',
+      CampusOs.android => '已保存到 Download/SuperXD',
+      CampusOs.ohos => '已保存到系统下载目录',
+      CampusOs.other => '已保存 .tachibk 文件',
+    };
+    showCampusToast(context, _exportSummary(location));
   }
 
   Future<void> _sidecar({required bool export}) async {
@@ -173,15 +207,15 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
       if (!await showCampusConfirm(context, title: '选择 .sxdsidecar', message: '即将解密并预检增强数据。', action: '选择侧车') || !_visible) {
         return;
       }
-      final restored = await withMangaSelection<bool>(service, (files) async {
-        if (!_visible) return false;
+      final restored = await withMangaSelection<String>(service, (files) async {
+        if (!_visible) return null;
         final report = await workspace.inspectSidecar(
           files.single.file,
           passphrase: phrase,
           useSyncKey: phrase == null,
           expectedBackupSha256: sha,
         );
-        if (!mounted || !_visible) return false;
+        if (!mounted || !_visible) return null;
         final mismatch = !report.backupSha256Matches;
         final ok = await showCampusConfirm(
           context,
@@ -194,9 +228,9 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
           action: mismatch ? '仍然恢复' : '确认恢复',
           destructive: mismatch,
         );
-        if (!ok || !_visible) return false;
+        if (!ok || !_visible) return null;
         setState(() => _restoring = true);
-        await workspace.restoreSidecar(
+        final result = await workspace.restoreSidecar(
           files.single.file,
           passphrase: phrase,
           useSyncKey: phrase == null,
@@ -204,10 +238,10 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
           allowHashMismatch: mismatch,
         );
         service.refresh(restored: true);
-        return true;
+        return result.scheduleFailed ? '已合并侧车数据，排程更新失败' : '已合并侧车数据';
       });
-      if (!mounted || restored != true) return;
-      _sidecarResult = '已合并侧车数据';
+      if (!mounted || restored == null) return;
+      _sidecarResult = restored;
     }
     if (_visible) showCampusToast(context, _sidecarResult!);
   }
@@ -241,7 +275,9 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
     } catch (error, stack) {
       final message = switch (action) {
         _Action.backup => _restoring ? '恢复失败，请重新预检' : '预检失败，请检查备份文件',
-        _Action.export => '导出失败，请检查可用空间',
+        _Action.export => _mirror == null
+            ? '生成备份失败，请检查可用空间'
+            : _exportSummary('系统导出异常，请先核对导出目录'),
         _Action.card => '无法打开桌面卡片管理',
         _Action.sidecar || _Action.encrypt => '侧车操作失败，请检查备份、口令或同步密钥',
         _ => action.kind!.failure(error),
@@ -283,12 +319,12 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(title, style: Theme.of(context).textTheme.titleMedium),
-        const SizedBox(height: CampusGap.small),
-        Wrap(spacing: CampusGap.small, runSpacing: CampusGap.tight, children: buttons),
+        Semantics(header: true, child: Text(title, style: Theme.of(context).textTheme.titleMedium)),
+        const SizedBox(height: CampusGap.medium),
+        Wrap(spacing: CampusGap.small, runSpacing: CampusGap.small, children: buttons),
         if (result != null) ...[
           const SizedBox(height: CampusGap.small),
-          Text(result, style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant)),
+          Text(result, style: Theme.of(context).textTheme.bodyMedium),
         ],
       ],
     ),
@@ -343,7 +379,10 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
 }
 
 class _ExportSheet extends StatefulWidget {
-  const _ExportSheet();
+  const _ExportSheet({required this.mayMirror, required this.onMirrorResult});
+
+  final bool mayMirror;
+  final ValueChanged<MangaBackupMirrorResult> onMirrorResult;
 
   @override
   State<_ExportSheet> createState() => _ExportSheetState();
@@ -366,6 +405,7 @@ class _ExportSheetState extends State<_ExportSheet> {
       tracking: _tracking,
       notes: _notes,
       includeNonFavorites: _all,
+      onMirrorResult: widget.onMirrorResult,
     ),
   );
 
@@ -385,7 +425,12 @@ class _ExportSheetState extends State<_ExportSheet> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Text('备份未加密，请妥善保管。漫画图片、自定义封面和待审项目不会导出。'),
+          const BalancedText('备份未加密，请妥善保管。漫画图片、自定义封面和待审项目不会导出。'),
+          if (widget.mayMirror) ...[
+            const SizedBox(height: CampusGap.small),
+            const BalancedText('先向已绑定的外部目录写入副本，与自动备份一起轮换。系统导出失败也不撤销。'),
+          ],
+          const SizedBox(height: CampusGap.small),
           _option('分类', _categories, (value) => _categories = value),
           _option('章节与进度', _chapters, (value) => _chapters = value),
           _option('阅读历史', _history, (value) => _history = value),
@@ -495,7 +540,7 @@ class _ReviewCardState extends State<_ReviewCard> {
     return ListTile(
       key: ValueKey(item.id),
       contentPadding: EdgeInsets.zero,
-      title: Text(item.label, maxLines: 2, overflow: TextOverflow.ellipsis),
+      title: Text(item.label),
       subtitle: Text(item.sensitive ? '$kind（敏感）' : kind),
       trailing: _more(id: item.id, last: last),
     );

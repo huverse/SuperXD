@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
@@ -16,6 +17,7 @@ import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -60,6 +62,7 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
 
   bool get _blocked => widget.runtime.network?.allows(NetworkService.mangaSync) == false;
   bool get _idle => _busy == null;
+  bool get _pinLocked => !mounted || widget.service.mangaPinEnabled && !widget.service.mangaUnlocked;
 
   @override
   void dispose() {
@@ -69,10 +72,12 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
     super.dispose();
   }
 
+  String _serverUrl(MangaWebDavSummary summary) => summary.serverUrl.isEmpty ? summary.serverOrigin : summary.serverUrl;
+
   Future<MangaWebDavSummary> _load() => readMangaData(() async {
     final summary = await widget.service.workspace.webDavSummary();
     if (mounted) {
-      _url.text = summary.serverUrl.isEmpty ? summary.serverOrigin : summary.serverUrl;
+      _url.text = _serverUrl(summary);
       _path.text = summary.remotePath;
       _user.text = summary.username;
       _password.clear();
@@ -104,9 +109,23 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
         if (reload) _ready = null;
         showCampusToast(context, message);
       }
+    } on MangaScheduleException catch (error, stack) {
+      _ready = null;
+      if (mounted) {
+        final message = switch (label) {
+          '保存配置' => '配置已保存，排程更新失败',
+          '移除配置' => '配置已移除，排程更新失败',
+          _ => '已停止自动同步，排程更新失败，密钥未更换',
+        };
+        showMangaError(context, error.cause, stack, message: message);
+      } else {
+        campusLog('[Manga] action=webdav_schedule errorType=${error.cause.runtimeType}\n$stack');
+      }
     } catch (error, stack) {
       if (mounted) {
+        if (label == '生成密钥' || label == '导入恢复码') _ready = null;
         final fallback = switch (label) {
+          '生成密钥' => '请核对密钥指纹，必要时重新导入恢复码',
           '导入恢复码' => '导入失败，请核对恢复码',
           '测试连接' || '保存配置' => '请检查 HTTPS 地址、目录、凭据和网络权限',
           _ => '操作失败，请检查配置与网络',
@@ -210,38 +229,78 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
       await workspace.importSyncKey(code.trim());
       return '恢复码已导入';
     }
-    final key = await workspace.generateSyncKey();
-    if (!mounted) return null;
-    await showCampusSheet<void>(
+    // PIN 锁屏返回会用 popUntil 清栈，绕过 PopScope。确认前只保留内存中的候选码，
+    // 不调用会立即替换密钥、重置同步状态的 generateSyncKey。
+    if (_pinLocked || ModalRoute.isCurrentOf(context) != true) return null;
+    final code = MangaSyncKey.generate().recoveryCode;
+    final saved = await _showRecoveryCode(code);
+    if (saved == null || !mounted || ModalRoute.isCurrentOf(context) != true) return null;
+    if (!saved) return '已取消生成密钥';
+    await workspace.importSyncKey(code);
+    return '已生成加密密钥';
+  }
+
+  Future<bool?> _showRecoveryCode(String code) {
+    var confirming = false;
+    return showCampusDialog<bool>(
       context: context,
-      builder: (sheet) => CampusPrivacyGuard(
-        child: MangaSheet(
-          title: '保存一次性恢复码',
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(CampusGap.large),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+      barrierDismissible: false,
+      builder: (dialog) => PopScope<bool>(
+        canPop: false,
+        onPopInvokedWithResult: (popped, _) async {
+          if (popped || confirming || _pinLocked) return;
+          confirming = true;
+          final discard = await showCampusConfirm(
+            dialog,
+            title: '放弃保存恢复码？',
+            message: '将取消生成新密钥，当前密钥和同步设置保持不变。',
+            cancel: '继续查看',
+            action: '放弃保存',
+            destructive: true,
+          );
+          confirming = false;
+          if (discard && !_pinLocked && dialog.mounted && ModalRoute.of(dialog)?.isCurrent == true) Navigator.pop(dialog, false);
+        },
+        child: CampusPrivacyGuard(
+          child: CampusGlassDialog(
+            scrollable: true,
+            title: Row(
               children: [
-                const Text('仅显示一次。请离线妥善保存，丢失后无法通过登录密码找回。'),
-                const SizedBox(height: CampusGap.medium),
-                Text(key.recoveryCode),
-                const SizedBox(height: CampusGap.medium),
-                mangaAction('复制恢复码', CampusIcons.copy, () async {
-                  try {
-                    await Clipboard.setData(ClipboardData(text: key.recoveryCode));
-                    if (sheet.mounted) showCampusToast(sheet, '已复制，请妥善保管并及时清空剪贴板');
-                  } catch (error, stack) {
-                    if (sheet.mounted) showMangaError(sheet, error, stack, message: '复制失败，请手动记录');
-                  }
-                }),
-                mangaAction('我已保存', CampusIcons.check, () => Navigator.pop(sheet), primary: true),
+                const Expanded(child: BalancedText('保存一次性恢复码')),
+                IconButton(
+                  tooltip: '关闭',
+                  onPressed: () => Navigator.maybePop(dialog),
+                  icon: const CampusIcon(CampusIcons.close),
+                ),
               ],
             ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: CampusGap.medium,
+              children: [
+                const BalancedText('仅显示一次。请离线妥善保存，确认后才启用新密钥。'),
+                Text(code, textAlign: TextAlign.center, style: Theme.of(dialog).textTheme.titleMedium),
+                mangaAction('复制恢复码', CampusIcons.copy, () async {
+                  if (_pinLocked || ModalRoute.of(dialog)?.isCurrent != true) return;
+                  try {
+                    await Clipboard.setData(ClipboardData(text: code));
+                    if (dialog.mounted) showCampusToast(dialog, '已复制，请妥善保管并及时清空剪贴板');
+                  } catch (error, stack) {
+                    if (dialog.mounted) showMangaError(dialog, error, stack, message: '复制失败，请手动记录');
+                  }
+                }),
+              ],
+            ),
+            actions: [
+              mangaAction('我已保存', CampusIcons.check, () {
+                if (!confirming && !_pinLocked && ModalRoute.of(dialog)?.isCurrent == true) Navigator.pop(dialog, true);
+              }, primary: true),
+            ],
           ),
         ),
       ),
     );
-    return '已生成加密密钥';
   }
 
   Future<MangaSyncResolution?> _resolve(MangaSyncConflict conflict, MangaWebDavSummary summary) {
@@ -250,25 +309,31 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
       context: context,
       builder: (sheet) {
         void choose(MangaSyncResolution resolution) => Navigator.pop(sheet, resolution);
+        final text = Theme.of(sheet).textTheme;
         return MangaSheet(
           title: '快照冲突',
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(CampusGap.large),
+            padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.tight, CampusGap.large, CampusGap.large),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: CampusGap.tight,
               children: [
-                Text('本机  ${conflict.localMangaCount} 本，${conflict.localChapterCount} 章'),
-                Text('上次同步  ${time(summary.lastSyncedAt)}\nETag  ${conflict.localEtag ?? '无'}'),
-                const SizedBox(height: CampusGap.medium),
+                Text('本机  ${conflict.localMangaCount} 本，${conflict.localChapterCount} 章', style: text.titleMedium),
+                Text('上次同步  ${time(summary.lastSyncedAt)}\nETag  ${conflict.localEtag ?? '无'}', style: text.bodyMedium),
+                const SizedBox(height: CampusGap.small),
                 Text(
                   conflict.remoteCreatedAt == null
                       ? '远端摘要不可用'
                       : '远端  ${conflict.remoteMangaCount} 本，${conflict.remoteChapterCount} 章',
+                  style: text.titleMedium,
                 ),
-                Text('创建时间  ${time(conflict.remoteCreatedAt)}\nETag  ${conflict.remoteEtag.isEmpty ? '无' : conflict.remoteEtag}'),
-                if (conflict.remoteSnapshotSha256 case final digest?) Text('远端密文摘要  ${digest.substring(0, 12)}'),
-                if (conflict.remoteKeyFingerprint.isNotEmpty) Text('远端密钥指纹  ${conflict.remoteKeyFingerprint}'),
-                const SizedBox(height: CampusGap.medium),
+                Text(
+                  '创建时间  ${time(conflict.remoteCreatedAt)}\nETag  ${conflict.remoteEtag.isEmpty ? '无' : conflict.remoteEtag}',
+                  style: text.bodyMedium,
+                ),
+                if (conflict.remoteSnapshotSha256 case final digest?) Text('远端密文摘要  ${digest.substring(0, 12)}', style: text.bodyMedium),
+                if (conflict.remoteKeyFingerprint.isNotEmpty) Text('远端密钥指纹  ${conflict.remoteKeyFingerprint}', style: text.bodyMedium),
+                const SizedBox(height: CampusGap.small),
                 if (conflict.remoteEtag.isNotEmpty || conflict.remoteSnapshotSha256 != null) ...[
                   mangaAction('以远端合并', CampusIcons.download, () => choose(MangaSyncResolution.applyRemoteMerge), primary: true),
                   mangaAction('使用远端', CampusIcons.sync, () => choose(MangaSyncResolution.useRemote)),
@@ -319,16 +384,18 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
     return result.message.isEmpty ? _status(result.status) : result.message;
   }
 
-  Widget _field(String label, TextEditingController controller, {bool password = false}) => Padding(
+  Widget _field(String label, TextEditingController controller, {bool password = false, String? helper}) => Padding(
     padding: EdgeInsets.only(top: campusFieldGap(context)),
     child: TextField(
       controller: controller,
       enabled: _idle,
+      keyboardType: controller == _url ? TextInputType.url : null,
+      textInputAction: password ? TextInputAction.done : TextInputAction.next,
       obscureText: password,
       enableSuggestions: false,
       enableIMEPersonalizedLearning: false,
       autocorrect: false,
-      decoration: InputDecoration(labelText: label),
+      decoration: InputDecoration(labelText: label, helperText: helper, helperMaxLines: 2),
       onChanged: (_) => setState(() {
         _dirty = true;
         if (controller == _url) _lan = false;
@@ -404,9 +471,25 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
 
   Widget _content(MangaWebDavSummary summary) {
     final keyed = summary.keyFingerprint.isNotEmpty;
+    // 与网关 _withCredentials 一致。开关变化不影响凭据，改回原目标仍可留空沿用。
+    final username = _user.text.trim();
+    final reusePassword = username.isNotEmpty &&
+        summary.configured &&
+        username == summary.username &&
+        _path.text.trim() == summary.remotePath &&
+        _url.text.trim() == _serverUrl(summary);
+    final needsPassword = !reusePassword && username.isNotEmpty && _password.text.isEmpty;
+    final passwordHint = switch ((reusePassword, needsPassword, summary.configured)) {
+      (true, _, _) => '留空沿用原密码',
+      (_, true, true) => '请重新填写密码',
+      (_, true, false) => '请填写密码',
+      _ => null,
+    };
     final available = summary.configured && !_dirty && keyed && !_blocked && _idle;
     final syncing = const ['立即同步', '推送', '拉取'].contains(_busy);
     final status = _blocked ? MangaSyncStatus.blockedLocalMode : summary.lastStatus;
+    final text = Theme.of(context).textTheme;
+    final attention = text.bodyMedium?.copyWith(color: CampusPalette.of(context).attentionText);
     return SingleChildScrollView(
       padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
       child: Column(
@@ -418,7 +501,7 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
               children: [
                 Row(
                   children: [
-                    Expanded(child: Text(_status(status), style: Theme.of(context).textTheme.titleMedium)),
+                    Expanded(child: BalancedText(_status(status), style: text.titleMedium)),
                     Builder(
                       builder: (anchor) => IconButton(
                         tooltip: '同步操作',
@@ -428,11 +511,20 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
                     ),
                   ],
                 ),
-                if (summary.remote?.kind == MangaRemoteValidatorKind.weakCompat) const Text('已核对远端密文，弱校验更新需手动推送。'),
-                if (summary.lastSyncedAt == null) const Text('含未收藏书目、笔记与历史，服务器可见时间、数量与密钥指纹。'),
-                if (summary.lastSyncedAt case final time?) Text(formatCampusRelative(time.toUtc().toIso8601String())),
-                if (summary.lastError.isNotEmpty) Text(summary.lastError),
-                if (_dirty) const Text('请先保存配置。'),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: CampusGap.tight,
+                  children: [
+                    if (summary.lastSyncedAt case final time?)
+                      Text('上次同步  ${formatCampusRelative(time.toUtc().toIso8601String())}', style: text.bodyMedium)
+                    else
+                      BalancedText('含未收藏书目、笔记与历史，服务器可见时间、数量与密钥指纹。', style: text.bodyMedium),
+                    if (summary.remote?.kind == MangaRemoteValidatorKind.weakCompat)
+                      BalancedText('已核对远端密文，弱校验更新需手动推送。', style: text.bodyMedium),
+                    if (summary.lastError.isNotEmpty) Text(summary.lastError, style: attention),
+                    if (_dirty) Text('请先保存配置。', style: text.bodyMedium),
+                  ],
+                ),
                 const SizedBox(height: CampusGap.medium),
                 FilledButton(
                   style: campusProminent,
@@ -456,7 +548,8 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
               _field('HTTPS 地址', _url),
               _field('远端目录', _path),
               _field('用户名', _user),
-              _field(summary.configured ? '密码（留空沿用）' : '密码', _password, password: true),
+              _field('密码', _password, password: true, helper: passwordHint),
+              const SizedBox(height: CampusGap.small),
               IgnorePointer(
                 ignoring: !_idle,
                 child: Column(
@@ -483,9 +576,10 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
                   ],
                 ),
               ),
+              const SizedBox(height: CampusGap.small),
               Wrap(
                 spacing: CampusGap.small,
-                runSpacing: CampusGap.tight,
+                runSpacing: CampusGap.small,
                 children: [
                   _button(
                     '测试连接',
@@ -494,13 +588,13 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
                       await widget.service.workspace.testWebDavConnection(_config());
                       return '连接成功';
                     },
-                    enabled: !_blocked,
+                    enabled: !_blocked && !needsPassword,
                     reload: false,
                   ),
                   _button('保存配置', CampusIcons.check, () async {
                     await widget.service.workspace.saveWebDavConfig(_config());
                     return '配置已保存';
-                  }, primary: _dirty),
+                  }, enabled: !needsPassword, primary: _dirty),
                 ],
               ),
             ],
@@ -515,11 +609,12 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
                 : null,
           ),
           _panel('密钥管理', CampusIcons.key, _keyOpen, () => setState(() => _keyOpen = !_keyOpen), [
-            Text(keyed ? '密钥指纹  ${summary.keyFingerprint}' : '尚未设置密钥'),
-            const SizedBox(height: CampusGap.small),
+            const SizedBox(height: CampusGap.tight),
+            Text(keyed ? '密钥指纹  ${summary.keyFingerprint}' : '尚未设置密钥', style: text.bodyMedium),
+            const SizedBox(height: CampusGap.medium),
             Wrap(
               spacing: CampusGap.small,
-              runSpacing: CampusGap.tight,
+              runSpacing: CampusGap.small,
               children: [
                 _button('生成密钥', CampusIcons.key, () => _key(generate: true, replace: keyed), enabled: !_dirty),
                 _button('导入恢复码', CampusIcons.installFile, () => _key(generate: false, replace: keyed), enabled: !_dirty),
@@ -534,8 +629,11 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
   @override
   Widget build(BuildContext context) {
     final network = widget.runtime.network;
+    const title = 'WebDAV 加密同步';
+    final media = MediaQuery.of(context);
+    final room = media.size.width - media.padding.horizontal - kToolbarHeight - CampusGap.large;
     return MangaToolPage(
-      title: 'WebDAV 加密同步',
+      title: campusTextWidth(context, title, style: Theme.of(context).textTheme.titleLarge) <= room ? title : '加密同步',
       maxWidth: 620,
       saving: !_idle,
       future: _ready ??= _load(),

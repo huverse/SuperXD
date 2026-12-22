@@ -395,7 +395,17 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   }
 
   Future<Uri?> exportBackup(MangaExportOptions options) async {
-    final uri = await _publish(() => workspace.exportBackup(options), extension: '.tachibk');
+    late final Future<void> Function() finish;
+    final uri = await _withExport(
+      () async {
+        final staged = await workspace.stageBackupDelivery(options);
+        finish = staged.finish;
+        return staged.file;
+      },
+      _publisher.publishExternal,
+      extension: '.tachibk',
+      afterDelivery: () => finish(),
+    );
     if (uri != null && _shutdown == null) {
       try {
         await workspace.recordBackupExport();
@@ -437,6 +447,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     Future<File> Function() stage,
     Future<T> Function({required String source, required String filename, required String mimeType}) deliver, {
     String? extension,
+    Future<void> Function()? afterDelivery,
   }) async {
     if (_shutdown != null) throw const ToolboxException('漫画服务已关闭');
     if (_publishing != null) throw const ToolboxException('已有文件正在导出');
@@ -464,6 +475,12 @@ class MangaService extends ChangeNotifier implements ToolboxService {
           mimeType: mime,
         );
       } finally {
+        try {
+          if (afterDelivery != null) await afterDelivery();
+        } catch (error, stack) {
+          // 不让复核失败覆盖系统交付的异常，也必须收回临时文件。
+          campusLog('[Manga] action=finish_export errorType=${error.runtimeType}\n$stack');
+        }
         try {
           if (await file.exists()) await file.delete();
         } catch (error, stack) {

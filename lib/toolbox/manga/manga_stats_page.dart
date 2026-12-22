@@ -1,14 +1,18 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show precisionErrorTolerance;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 
 import 'package:superxd/domain/manga_maintenance_models.dart';
+import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/manga/manga_history_view.dart' show mangaActivityEmpty;
+import 'package:superxd/toolbox/manga/manga_metrics.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
@@ -41,68 +45,62 @@ class _MangaStatsPageState extends State<MangaStatsPage> {
       _data = null;
     }),
     content: (data) {
-      final metrics = {
-        '阅读页数': '${data.totalPagesRead}',
-        '完成章节': '${data.totalChaptersCompleted}',
-        '活跃天数': '${data.activeDays}',
-        '当前连续': '${data.currentStreak} 天',
-      };
+      // 工作区会补齐区间内所有日期，空书库也有一整年的格子。
+      if (data.activeDays == 0 || data.days.isEmpty) {
+        return CustomScrollView(
+          slivers: [
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: mangaActivityEmpty(
+                context,
+                CampusIcons.weekGrid,
+                data.days.isEmpty ? '暂无阅读记录' : '近 ${data.days.length} 天暂无阅读记录',
+                subtitle: '无痕阅读不计入统计',
+              ),
+            ),
+            const CampusScrollTail(),
+          ],
+        );
+      }
       final theme = Theme.of(context).textTheme;
-      final secondary = TextStyle(fontSize: CampusFontSize.secondary, color: CampusPalette.of(context).onSurfaceVariant);
       return ListView(
         padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
         children: [
+          BalancedText('近 ${data.days.length} 天（北京时间）', style: theme.titleMedium),
+          const SizedBox(height: CampusGap.small),
           CampusSurface(
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('累计阅读时长', style: secondary),
-                Text(_duration(data.totalDurationMs), style: theme.headlineMedium),
-                const SizedBox(height: CampusGap.large),
-                LayoutBuilder(
-                  builder: (context, box) {
-                    final label = campusTextWidth(context, '完成章节', style: secondary);
-                    final needed = metrics.values.fold(label, (width, value) =>
-                        math.max(width, campusTextWidth(context, value, style: theme.titleMedium)));
-                    final count = [4, 2, 1].firstWhere(
-                      (n) => n * needed + (n - 1) * CampusGap.small <= box.maxWidth || n == 1,
-                    );
-                    return Wrap(
-                      spacing: CampusGap.small,
-                      runSpacing: CampusGap.medium,
-                      children: [
-                        for (final metric in metrics.entries)
-                          SizedBox(
-                            width: (box.maxWidth - CampusGap.small * (count - 1)) / count,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(metric.key, style: secondary),
-                                Text(metric.value, style: theme.titleMedium),
-                              ],
-                            ),
-                          ),
-                      ],
-                    );
-                  },
+                Text('累计阅读时长', style: theme.bodyMedium),
+                const SizedBox(height: CampusGap.tight),
+                BalancedText(
+                  _duration(data.totalDurationMs),
+                  style: theme.headlineMedium,
+                  textAlign: TextAlign.center,
                 ),
+                const SizedBox(height: CampusGap.large),
+                mangaMetrics(context, [
+                  ('阅读页数', '${data.totalPagesRead}', null),
+                  ('完成章节', '${data.totalChaptersCompleted}', null),
+                  ('活跃天数', '${data.activeDays}', null),
+                  ('当前连续', '${data.currentStreak} 天', null),
+                ]),
               ],
             ),
           ),
           const SizedBox(height: CampusGap.section),
-          Text('近 ${data.days.length} 天（北京时间）', style: theme.titleMedium),
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: CampusGap.small,
+            runSpacing: CampusGap.tight,
+            children: [
+              Text('阅读日历', style: theme.titleMedium),
+              Text('最长连续 ${data.longestStreak} 天', style: theme.bodyMedium),
+            ],
+          ),
           const SizedBox(height: CampusGap.small),
-          if (data.days.isNotEmpty)
-            CampusSurface(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _Calendar(days: data.days),
-                  const SizedBox(height: CampusGap.small),
-                  Text('最长连续 ${data.longestStreak} 天', style: secondary),
-                ],
-              ),
-            ),
+          CampusSurface(child: _Calendar(days: data.days)),
         ],
       );
     },
@@ -127,11 +125,12 @@ class _CalendarState extends State<_Calendar> {
     super.dispose();
   }
 
-  Widget _fade(BuildContext context, Widget? child) => ShaderMask(
+  // 切换高对比度只改遮罩，保持横向滚动节点和 _weeks 的单一绑定。
+  Widget _fade(bool highContrast, Widget child) => ShaderMask(
     blendMode: BlendMode.dstIn,
     shaderCallback: (bounds) {
       // reverse 使最新一周在右边。绘制时再读滚动范围，初次布局及窗口变化都能取到正确尺寸。
-      if (!_weeks.hasClients || !_weeks.position.hasContentDimensions || bounds.width <= 0) {
+      if (highContrast || !_weeks.hasClients || !_weeks.position.hasContentDimensions || bounds.width <= 0) {
         return const LinearGradient(colors: [Colors.white, Colors.white]).createShader(bounds);
       }
       final position = _weeks.position;
@@ -169,9 +168,34 @@ class _CalendarState extends State<_Calendar> {
     final start = weekday == DateTime.sunday ? 0 : weekday - 1;
     final labels = weekday == DateTime.sunday ? '日一二三四五六' : '一二三四五六日';
     final weeks = (days.length + start + 6) ~/ 7;
-    final cell = math.max(28.0, campusTextHeight(context, '日').ceilToDouble());
+    // 触摸和逐日语义共用同一套坐标，格子放不下时仍可横向滚动。
+    final cell = math.max(kMinInteractiveDimension, campusTextHeight(context, '日').ceilToDouble());
     final width = weeks * cell;
+    // 末月可能只占一列，标签按实际文字宽度向左让位，横拖时只检查月界。
+    final months = <(double, String, double)>[];
+    for (var i = 0; i < days.length; i++) {
+      if (i != 0 && !days[i].day.endsWith('-01')) continue;
+      final label = '${int.parse(days[i].day.substring(5, 7))}月';
+      final size = campusTextWidth(context, label).ceilToDouble();
+      final x = ((i + start) ~/ 7) * cell;
+      months.add((math.min(x, width - size), label, size));
+    }
+
+    // 窄屏只容得下约一个月。月初滑出屏幕后把月名留在左缘，直到下一月接替。
+    List<Widget> monthLabels(double left, double right) {
+      final result = <Widget>[];
+      for (final (index, (x, label, size)) in months.indexed) {
+        final end = index + 1 < months.length ? months[index + 1].$1 - CampusGap.tight : width;
+        final position = math.max(x, left);
+        if (position + size <= math.min(end, right) + precisionErrorTolerance) {
+          result.add(Positioned(left: position, child: Text(label)));
+        }
+      }
+      return result;
+    }
+
     final grid = _Heatmap(days, colors, cell, start, _selected, _select);
+    final gridSize = Size(width, cell * 7);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -195,11 +219,11 @@ class _CalendarState extends State<_Calendar> {
                   builder: (context, child) {
                     final visibleLeft = _weeks.hasClients && _weeks.position.hasContentDimensions
                         ? (_weeks.position.axisDirection == AxisDirection.left
-                            ? math.max(0.0, width - _weeks.position.viewportDimension - _weeks.offset)
+                            ? math.max(0.0, width - box.maxWidth - _weeks.offset)
                             : _weeks.offset)
                         : math.max(0.0, width - box.maxWidth);
                     return _fade(
-                      context,
+                      MediaQuery.highContrastOf(context),
                       SingleChildScrollView(
                         controller: _weeks,
                         scrollDirection: Axis.horizontal,
@@ -210,17 +234,10 @@ class _CalendarState extends State<_Calendar> {
                             SizedBox(
                               width: width,
                               height: campusTextHeight(context, '12月') + CampusGap.tight,
-                              child: Stack(
-                                children: [
-                                  for (var i = 0; i < days.length; i++)
-                                    if (days[i].day.endsWith('-01'))
-                                      if (((i + start) ~/ 7) * cell >= visibleLeft - 2)
-                                        Positioned(
-                                          left: ((i + start) ~/ 7) * cell,
-                                          child: Text('${int.parse(days[i].day.substring(5, 7))}月'),
-                                        ),
-                                ],
-                              ),
+                              child: Stack(children: monthLabels(
+                                visibleLeft > 0 ? visibleLeft + box.maxWidth * .08 : 0,
+                                visibleLeft + box.maxWidth,
+                              )),
                             ),
                             child!,
                           ],
@@ -233,9 +250,10 @@ class _CalendarState extends State<_Calendar> {
                     excludeFromSemantics: true,
                     onTapUp: (event) {
                       final p = event.localPosition;
+                      if (!(Offset.zero & gridSize).contains(p)) return;
                       _select((p.dx ~/ cell) * 7 + (p.dy ~/ cell) - start);
                     },
-                    child: CustomPaint(key: const ValueKey('manga-heatmap'), painter: grid, size: Size(width, cell * 7)),
+                    child: CustomPaint(key: const ValueKey('manga-heatmap'), painter: grid, size: gridSize),
                   ),
                 ),
               ),
@@ -259,8 +277,9 @@ class _CalendarState extends State<_Calendar> {
           ],
         ),
         const SizedBox(height: CampusGap.medium),
-        Text(selected.day, style: Theme.of(context).textTheme.titleMedium),
-        Text(_detail(selected)),
+        BalancedText(selected.day, style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: CampusGap.tight),
+        BalancedText(_detail(selected), style: Theme.of(context).textTheme.bodyMedium),
       ],
     );
   }
