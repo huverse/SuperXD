@@ -15,6 +15,43 @@ import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/theme/native_glass.dart';
+
+/// 编辑时 PopScope 会阻止路由跟手返回，首页和独立扩展管理页自行消费这次侧滑。
+class MangaEditingSwipe extends StatefulWidget {
+  const MangaEditingSwipe({super.key, required this.onBack, required this.child});
+
+  final VoidCallback? onBack;
+  final Widget child;
+
+  @override
+  State<MangaEditingSwipe> createState() => _MangaEditingSwipeState();
+}
+
+class _MangaEditingSwipeState extends State<MangaEditingSwipe> {
+  double _swipe = 0;
+
+  void _endSwipe(DragEndDetails details) {
+    final velocity = details.primaryVelocity ?? 0;
+    final direction = Directionality.of(context) == TextDirection.rtl ? -1 : 1;
+    final width = MediaQuery.sizeOf(context).width;
+    final back = velocity.abs() >= width ? velocity * direction > 0 : _swipe * direction > width / 2;
+    if (back) widget.onBack?.call();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = campusIos && widget.onBack != null;
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      excludeFromSemantics: true,
+      onHorizontalDragStart: enabled ? (_) => _swipe = 0 : null,
+      onHorizontalDragUpdate: enabled ? (details) => _swipe += details.primaryDelta! : null,
+      onHorizontalDragEnd: enabled ? _endSwipe : null,
+      child: widget.child,
+    );
+  }
+}
 
 AppBar mangaAppBar(
   BuildContext context,
@@ -366,11 +403,17 @@ class _PageTabsState extends State<_PageTabs> {
   Drag? _drag;
   int _origin = 0;
 
-  bool get _ready => widget.pages.hasClients && widget.pages.position.hasContentDimensions;
+  // IgnorePointer 只拦截新指针。另一指进入多选后，已按住分栏的手指也要遵守正文禁拖态。
+  bool get _canDrag {
+    if (!widget.pages.hasClients) return false;
+    final position = widget.pages.position;
+    return position.hasContentDimensions && position.physics.shouldAcceptUserOffset(position);
+  }
+
   double get _page => _tabProgress(widget.pages, widget.count);
 
   void _start(DragStartDetails details) {
-    if (!_ready) return;
+    if (!_canDrag) return;
     _origin = _page.round();
     _drag = widget.pages.position.drag(details, () => _drag = null);
   }
@@ -378,7 +421,11 @@ class _PageTabsState extends State<_PageTabs> {
   // 手指在分栏上移动一格，对应正文反向拖动一页。两处共用同一段拖动和松手吸附。
   void _move(DragUpdateDetails details) {
     final drag = _drag;
-    if (drag == null || !_ready || widget.width <= 0) return;
+    if (drag == null) return;
+    if (!_canDrag || widget.width <= 0) {
+      drag.cancel();
+      return;
+    }
     final rtl = Directionality.of(context) == TextDirection.rtl;
     final x = rtl ? widget.width - details.localPosition.dx : details.localPosition.dx;
     final target = (x * widget.count / widget.width - .5).clamp(0.0, widget.count - 1.0);

@@ -158,7 +158,10 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
         MangaRepoSigningKey? signer;
         final scope = _iconScopes.putIfAbsent(repo.id, Object.new);
         final catalog = await _catalog(repo, onVerified: (key) => signer = key);
+        // [人工决策-2026-12-22 17:39:57] 不兼容的扩展仍在目录提示需更新应用，禁止安装和更新。
+        final compatiblePluginIds = <String>{};
         for (final item in catalog.current.values) {
+          if (item.supportsAppBuild(_appBuild)) compatiblePluginIds.add(item.id);
           if (item.iconUrl != null) _iconGrants[item] = (scope: scope, expiresAt: catalog.expiresAt);
         }
         repos.add(
@@ -171,6 +174,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
             version: repo.version,
             expiresAt: repo.expiresAt,
             plugins: catalog.current.values.toList(),
+            compatiblePluginIds: Set.unmodifiable(compatiblePluginIds),
           ),
         );
       } catch (error, stack) {
@@ -451,9 +455,20 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
           pendingSha256: next.pending?.sha256,
         );
         if (!next.enabled || next.revoked) {
+          // 停用已提交，单个会话删除失败不能阻断同包其他图源的清理。
+          (Object, StackTrace)? failure;
           for (final source in manifest.sources) {
-            await _preferences.clearSession(source.instanceId);
+            try {
+              await _preferences.clearSession(source.instanceId);
+            } catch (error, stack) {
+              if (failure == null) {
+                failure = (error, stack);
+              } else {
+                campusLog('[Manga] action=clearExtensionSession errorType=${error.runtimeType}\n$stack');
+              }
+            }
           }
+          if (failure case (final error, final stack)) Error.throwWithStackTrace(error, stack);
         }
         if (next.previous == null && old?.previous != null) await _packages.remove(id, slot: 'previous');
         if (next.pending == null && old?.pending != null) await _packages.remove(id, slot: 'pending');
@@ -467,10 +482,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
         if (pluginId == _builtinId) throw _restricted;
         final catalog = await _catalog(await _repo(repoId));
         final offered = catalog.current[pluginId];
-        if (offered == null ||
-            offered.minAppBuild > _appBuild ||
-            offered.apiVersion != 1 ||
-            catalog.withdrawn(pluginId, offered.version)) {
+        if (offered == null || !offered.supportsAppBuild(_appBuild) || catalog.withdrawn(pluginId, offered.version)) {
           throw _restricted;
         }
         if (expectedVersion != null && expectedVersion != offered.version) throw _changed;
@@ -517,10 +529,13 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
         final pending = old.pending ?? (throw _missing);
         if (expectedVersion != null && expectedVersion != pending.manifest.version) throw _changed;
         final catalog = await _catalog(await _repo(old.repoId));
-        if (catalog.current[pluginId]?.sha256 != pending.sha256 ||
+        final offered = catalog.current[pluginId];
+        if (offered == null ||
+            offered.sha256 != pending.sha256 ||
             catalog.withdrawn(pluginId, pending.manifest.version)) {
           throw _changed;
         }
+        if (!offered.supportsAppBuild(_appBuild)) throw _restricted;
         await _activate(old, pending, old.repoId);
       });
 

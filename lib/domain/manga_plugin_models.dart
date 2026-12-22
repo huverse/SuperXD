@@ -117,6 +117,7 @@ final class MangaExtensionRepoSummary {
     this.verifiedSigner,
     this.version = 0,
     this.plugins = const [],
+    this.compatiblePluginIds,
     this.expiresAt,
   });
 
@@ -130,7 +131,13 @@ final class MangaExtensionRepoSummary {
   final MangaRepoSigningKey? verifiedSigner;
   final int version;
   final List<MangaCatalogPlugin> plugins;
+
+  /// 当前目录中兼容此应用的在架扩展，不持久化。未知构建号时只接受无最低构建要求的条目。
+  final Set<String>? compatiblePluginIds;
   final DateTime? expiresAt;
+
+  bool isCompatible(MangaCatalogPlugin plugin) =>
+      !plugin.withdrawn && (compatiblePluginIds?.contains(plugin.id) ?? plugin.supportsAppBuild(0));
 }
 
 final class MangaExtensionRepoPreview {
@@ -1019,6 +1026,8 @@ final class MangaCatalogPlugin {
   final List<String> languages;
   final String summary;
   final String changelog;
+
+  bool supportsAppBuild(int appBuild) => apiVersion == 1 && minAppBuild <= appBuild;
 
   /// 打包、签发和客户端读取共用同一校验。空字段不参与签发。
   static Map<String, String> parseMetadata(Map<String, Object?> row) {

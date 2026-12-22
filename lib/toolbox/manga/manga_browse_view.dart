@@ -40,6 +40,7 @@ class MangaBrowseView extends StatefulWidget {
     required this.controller,
     required this.incognito,
     required this.onBack,
+    this.onSelectionChanged,
   });
 
   final ToolboxRuntime runtime;
@@ -48,6 +49,7 @@ class MangaBrowseView extends StatefulWidget {
   final ScrollController controller;
   final bool incognito;
   final VoidCallback onBack;
+  final VoidCallback? onSelectionChanged;
 
   @override
   MangaBrowseViewState createState() => MangaBrowseViewState();
@@ -90,6 +92,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
   String? _language;
   bool _disabled = false;
   String? _busy;
+  late int _extensionRevision;
   late Future<_Sources> _sources = _load();
   final _sessions = <String, Future<bool>>{};
   // 只保留最近一次体检，逐项完成时只刷新可见行的徽标。
@@ -104,10 +107,43 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     _ => widget.controller,
   };
 
+  bool get _extensionsSelecting {
+    final page = _extensionsPage.currentState;
+    return widget.active && _tab == 1 && page != null && page.widget.service == _service && page.selecting;
+  }
+
+  bool get selecting => _extensionsSelecting;
   bool closeSelection() => _tab == 1 && (_extensionsPage.currentState?.closeSelection() ?? false);
+
+  void _selectionChanged() {
+    setState(() {});
+    widget.onSelectionChanged?.call();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _listenToExtensions();
+  }
+
+  void _listenToExtensions() {
+    _extensionRevision = _service.extensionRevision;
+    _service.addListener(_extensionsChanged);
+  }
+
+  void _extensionsChanged() {
+    if (_extensionRevision == _service.extensionRevision) return;
+    _extensionRevision = _service.extensionRevision;
+    // 迁移页也能切换扩展。先阻止旧探测回填，再丢弃脚本源结果，保留自托管体检。
+    _stopHealth();
+    _clearScriptHealth();
+    // 正在操作或离栏时，收尾或重回图源栏会统一读最新快照。
+    if (_busy == null && widget.active && _tab == 0) _reload();
+  }
 
   @override
   void dispose() {
+    _service.removeListener(_extensionsChanged);
     _stopHealth();
     _healthRevision.dispose();
     _pages.dispose();
@@ -117,9 +153,10 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
   }
 
   Future<_Sources> _load() => readMangaData(() async {
-    final workspace = _service.workspace;
+    final service = _service;
+    final workspace = service.workspace;
     final servers = await workspace.remoteServers();
-    final plugins = await workspace.installedPlugins();
+    final plugins = await service.installedExtensions();
     return (
       items: [
         const _Source(),
@@ -138,20 +175,28 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     );
   });
 
-  void _reload() => setState(() {
+  void _reload() => setState(_readSources);
+
+  // 重新进入图源栏还需更新最近使用和会话，与等待中的扩展变更共用一次读取。
+  void _readSources() {
+    if (!widget.active || _tab != 0 || _busy != null) return;
     _sessions.clear();
     _sources = _load();
-  });
+  }
 
   @override
   void didUpdateWidget(MangaBrowseView oldWidget) {
     super.didUpdateWidget(oldWidget);
     final changed = oldWidget.service != widget.service;
     if (!widget.active || changed) _stopHealth();
-    if (changed) _health.clear();
+    if (changed) {
+      oldWidget.service.removeListener(_extensionsChanged);
+      _listenToExtensions();
+      _health.clear();
+    }
     if (widget.active && (!oldWidget.active || changed)) {
       _language = null;
-      if (_tab == 0) _reload();
+      _readSources();
     }
   }
 
@@ -161,9 +206,11 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     if (ModalRoute.isCurrentOf(context) != true) {
       _stopHealth();
       // 扩展详情可直接改偏好、升级和重装，旧线路的结果不能沿用。
-      if (_tab == 1) _health.removeWhere((id, _) => id.startsWith('js_'));
+      if (_tab == 1) _clearScriptHealth();
     }
   }
+
+  void _clearScriptHealth() => _health.removeWhere((id, _) => id.startsWith('js_'));
 
   void _stopHealth() {
     final cancel = _checking;
@@ -207,7 +254,10 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
   }
 
   void _select(int index) {
-    if (_busy != null || !_pages.hasClients || !_pages.position.hasContentDimensions || _pages.page == index) return;
+    if (_busy != null || _extensionsSelecting || !_pages.hasClients ||
+        !_pages.position.hasContentDimensions || _pages.page == index) {
+      return;
+    }
     _stopHealth();
     if (MediaQuery.disableAnimationsOf(context)) {
       _pages.jumpToPage(index);
@@ -219,8 +269,10 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
   void _pageChanged(int index) {
     if (index != 0) _stopHealth();
     FocusScope.of(context).unfocus();
-    setState(() => _tab = index);
-    if (widget.active && index == 0) _reload();
+    setState(() {
+      _tab = index;
+      if (index == 0) _readSources();
+    });
   }
 
   Future<void> _search() async {
@@ -249,7 +301,10 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
           if (!plugin.corrupted && !plugin.revoked)
             for (final source in plugin.manifest.sources) mangaLanguageCode(source.language),
       }.toList()..sort();
-      if (!mounted || !widget.active || ModalRoute.isCurrentOf(context) != true) return;
+      if (!mounted || !widget.active || _tab != 0 || _service.workspace != workspace ||
+          ModalRoute.isCurrentOf(context) != true) {
+        return;
+      }
       var saving = false;
       await showCampusSheet<void>(
         context: context,
@@ -326,8 +381,12 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     } catch (error, stack) {
       if (mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '图源操作失败'));
     } finally {
-      _busy = null;
-      if (mounted) _reload();
+      if (mounted) {
+        setState(() {
+          _busy = null;
+          _readSources();
+        });
+      }
     }
   }
 
@@ -390,16 +449,16 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
           action: plugin != null ? '停用' : '删除',
           destructive: true,
         );
-        if (!agreed || !mounted) return;
+        if (!agreed || !mounted || _service != service) return;
         await _run(item.id, () async {
           if (plugin != null) {
-            await service.workspace.setPluginEnabled(plugin.id, false, expectedVersion: plugin.manifest.version);
+            await service.changeExtension(() => service.disableExtension(plugin));
           } else {
             await service.workspace.removeRemoteServer(item.id);
+            _health.remove(item.id);
+            service.setNeedsVerification(item.id, false);
+            service.refresh();
           }
-          _health.remove(item.id);
-          service.setNeedsVerification(item.id, false);
-          service.refresh();
           if (mounted) showCampusToast(context, plugin != null ? '扩展已停用' : '图源已删除');
         });
     }
@@ -713,7 +772,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
 
   Widget _panel() => PageView(
     controller: _pages,
-    physics: _busy != null ? const NeverScrollableScrollPhysics() : null,
+    physics: _busy != null || _extensionsSelecting ? const NeverScrollableScrollPhysics() : null,
     onPageChanged: _pageChanged,
     children: [
       _BrowsePanel(child: FutureBuilder<_Sources>(
@@ -735,6 +794,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
         key: _extensionsPage,
         runtime: widget.runtime, service: _service, controller: _extensions, active: widget.active && _tab == 1,
         incognito: widget.incognito, onSources: () => _select(0),
+        onSelectionChanged: _selectionChanged,
       )),
       _BrowsePanel(child: MangaMigrationView(
         runtime: widget.runtime, service: _service, controller: _migration, active: widget.active && _tab == 2,
@@ -766,13 +826,14 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
                 : _checking!.isCompleted ? null : () => setState(_stopHealth),
             icon: CampusIcon(_checking == null ? CampusIcons.speed : CampusIcons.stop, size: _checking == null ? null : 16),
           ),
-        CampusGlassCircleButton(
-          label: '图源筛选',
-          size: 44,
-          active: _language != null || _disabled,
-          onPressed: _filter,
-          icon: const CampusIcon(CampusIcons.filter),
-        ),
+        if (_tab == 0)
+          CampusGlassCircleButton(
+            label: '图源筛选',
+            size: 44,
+            active: _language != null || _disabled,
+            onPressed: _filter,
+            icon: const CampusIcon(CampusIcons.filter),
+          ),
       ],
     ),
     body: SafeArea(
@@ -784,7 +845,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               mangaReloadGuard(
-                loading: _busy != null,
+                loading: _busy != null || _extensionsSelecting,
                 child: MangaTabs(
                   labels: const ['图源', '扩展', '迁移'],
                   selected: _tab,

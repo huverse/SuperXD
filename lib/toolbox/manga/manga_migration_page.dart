@@ -73,24 +73,45 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
     final runtime = widget.runtime;
     final incognito = widget.incognito;
     if (extensions) {
+      final extensionsKey = GlobalKey<MangaExtensionsPageState>();
+      void closeSelection() => extensionsKey.currentState?.closeSelection();
       final addServer = await Navigator.push(context, CampusPageRoute<bool>(
         name: 'MangaExtensionsPage',
-        builder: (page) => Scaffold(
-          appBar: mangaAppBar(page, '扩展管理', onBack: () => Navigator.pop(page), incognito: incognito),
-          body: CampusScrollFade(
-            child: SafeArea(
-              bottom: false,
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 720),
-                  child: MangaExtensionsPage(
-                    runtime: runtime, service: service, controller: PrimaryScrollController.of(page),
-                    incognito: incognito, onSources: () => Navigator.pop(page, true),
+        builder: (page) => StatefulBuilder(
+          builder: (context, rebuild) {
+            final selecting = extensionsKey.currentState?.selecting ?? false;
+            return PopScope<bool>(
+              canPop: !selecting,
+              onPopInvokedWithResult: (popped, _) {
+                if (!popped && selecting) closeSelection();
+              },
+              child: MangaEditingSwipe(
+                onBack: selecting ? closeSelection : null,
+                child: Scaffold(
+                  appBar: mangaAppBar(
+                    page, '扩展管理', incognito: incognito,
+                    onBack: selecting ? closeSelection : () => Navigator.pop(page),
+                  ),
+                  body: CampusScrollFade(
+                    child: SafeArea(
+                      bottom: false,
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 720),
+                          child: MangaExtensionsPage(
+                            key: extensionsKey,
+                            runtime: runtime, service: service, controller: PrimaryScrollController.of(page),
+                            incognito: incognito, onSources: () => Navigator.pop(page, true),
+                            onSelectionChanged: () => rebuild(() {}),
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ),
-            ),
-          ),
+            );
+          },
         ),
       ));
       if (!mounted || ModalRoute.isCurrentOf(context) != true) return;
