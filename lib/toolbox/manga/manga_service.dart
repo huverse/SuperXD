@@ -134,8 +134,11 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   final _updatingAll = ValueNotifier<({int done, int total})?>(null);
   ValueListenable<({int done, int total})?> get extensionUpdates => _updatingAll;
 
+  final _togglingAll = ValueNotifier<({bool enabled, int done, int total})?>(null);
+  ValueListenable<({bool enabled, int done, int total})?> get extensionToggles => _togglingAll;
+
   Future<void> updateExtensions(List<({String repoId, MangaCatalogPlugin plugin})> offers) async {
-    if (_shutdown != null || _updatingAll.value != null || offers.isEmpty) return;
+    if (_shutdown != null || _updatingAll.value != null || _togglingAll.value != null || offers.isEmpty) return;
     _updatingAll.value = (done: 0, total: offers.length);
     try {
       for (final (index, offer) in offers.indexed) {
@@ -151,6 +154,36 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     } finally {
       if (_shutdown == null) {
         _updatingAll.value = null;
+        refresh();
+      }
+    }
+  }
+
+  Future<void> setExtensionsEnabled(
+    List<MangaInstalledPluginSummary> plugins, {
+    required bool enabled,
+  }) async {
+    if (_shutdown != null || _updatingAll.value != null || _togglingAll.value != null || plugins.isEmpty) return;
+    _togglingAll.value = (enabled: enabled, done: 0, total: plugins.length);
+    try {
+      for (final (index, plugin) in plugins.indexed) {
+        if (_shutdown != null) break;
+        try {
+          await workspace.setPluginEnabled(plugin.id, enabled, expectedVersion: plugin.manifest.version);
+          if (!enabled) {
+            for (final source in plugin.manifest.sources) {
+              setNeedsVerification(source.instanceId, false);
+            }
+          }
+        } catch (error, stack) {
+          // 单个扩展失败不阻断其余项。批次结束后按本机状态核对结果。
+          campusLog('[Manga] action=toggleExtension errorType=${error.runtimeType}\n$stack');
+        }
+        if (_shutdown == null) _togglingAll.value = (enabled: enabled, done: index + 1, total: plugins.length);
+      }
+    } finally {
+      if (_shutdown == null) {
+        _togglingAll.value = null;
         refresh();
       }
     }
@@ -348,6 +381,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
       }
     } finally {
       _updatingAll.dispose();
+      _togglingAll.dispose();
       dispose();
     }
   }
