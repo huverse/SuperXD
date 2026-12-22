@@ -191,6 +191,7 @@ mixin _SearchMigration on _ExtensionService {
           source: source,
           error: error is MangaRemoteException ? error.code : MangaErrorCode.corrupt,
           challenge: error is MangaRemoteException ? error.challenge : null,
+          retryAt: error is MangaRemoteException ? error.retryAt : null,
         );
       }
       if (_closed || stop.isCompleted) return;
@@ -228,11 +229,28 @@ mixin _SearchMigration on _ExtensionService {
         if (source.sourceId != book.data.source && (instanceId == null || instanceId == source.instanceId))
           source.instanceId,
     };
+    if (instanceId != null && targets.isEmpty) throw _missing;
     final candidates = <(String, String), MangaMigrationCandidate>{};
+    MangaRemoteException? firstFailure;
     for (final query in _titles(book)) {
       if (targets.isEmpty || _closed) break;
-      for (final hit in await aggregateSearch(query, instanceIds: targets)) {
-        if (hit.error != null) targets.remove(hit.source.instanceId);
+      final hits = await aggregateSearch(query, instanceIds: targets);
+      if (hits.length < targets.length) {
+        // 搜索期间图源可能被停用，不能把丢失的目标算作搜索成功。
+        targets.retainAll(hits.map((hit) => hit.source.instanceId));
+        firstFailure ??= _missing;
+      }
+      for (final hit in hits) {
+        if (hit.error case final code?) {
+          targets.remove(hit.source.instanceId);
+          firstFailure ??= MangaRemoteException(
+            '迁源搜索失败',
+            code: code,
+            challenge: hit.challenge,
+            retryAt: hit.retryAt,
+          );
+          continue;
+        }
         for (final item in hit.items.where((item) => item.navigationCursor == null).take(50)) {
           final key = (hit.source.instanceId, item.id);
           candidates.putIfAbsent(
@@ -242,6 +260,9 @@ mixin _SearchMigration on _ExtensionService {
         }
       }
     }
+    // 有可用候选时保留其它图源的成果。只有完整查完也没有候选，才是空结果。
+    if (_closed) throw _cancelled;
+    if (candidates.isEmpty && firstFailure != null) throw firstFailure;
     final sorted = candidates.values.toList()..sort((a, b) => b.score.compareTo(a.score));
     return sorted.take(100).toList();
   }

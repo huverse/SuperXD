@@ -1,3 +1,9 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+
+import 'package:superxd/domain/campus_crypto.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -102,6 +108,45 @@ final class MangaWebDavSummary {
   final DateTime? lastSyncedAt;
   final MangaSyncStatus lastStatus;
   final String lastError;
+}
+
+/// 仅在内存生成与校验，提交给工作区后才写入安全存储。
+final class MangaSyncKey {
+  MangaSyncKey._(Uint8List bytes, this.createdAt)
+    : key = bytes.asUnmodifiableView(),
+      fingerprint = _digest('fp', bytes).toString().substring(0, 16);
+
+  factory MangaSyncKey.generate() => MangaSyncKey._(secureRandomBytes(32), DateTime.now().toUtc());
+
+  factory MangaSyncKey.fromBytes(Uint8List bytes, DateTime createdAt) {
+    if (bytes.length != 32 || !createdAt.isUtc) throw const FormatException('漫画同步密钥格式错误');
+    return MangaSyncKey._(Uint8List.fromList(bytes), createdAt);
+  }
+
+  final Uint8List key;
+  final DateTime createdAt;
+  final String fingerprint;
+
+  static Digest _digest(String purpose, Uint8List key) => sha256.convert([...ascii.encode('SXD1-manga-key-$purpose\n'), ...key]);
+
+  String get recoveryCode {
+    final checksum = _digest('check', key).bytes.take(4);
+    final text = base64UrlNoPad([...key, ...checksum]);
+    return 'SXDM${[for (var i = 0; i < text.length; i += 4) '-${text.substring(i, i + 4)}'].join()}';
+  }
+
+  factory MangaSyncKey.parse(String recoveryCode) {
+    const error = MangaException(MangaErrorCode.unauthorized, '恢复码格式错误或校验失败');
+    final code = recoveryCode.trim();
+    // base64url 本身允许连字符，只能移除固定位置的分隔符。
+    if (code.length != 64 || !code.startsWith('SXDM-')) throw error;
+    final raw = [for (var i = 5; i < code.length; i += 5) code.substring(i, i + 4)].join();
+    final bytes = tryDecodeBase64UrlNoPad(raw, length: 36);
+    if (bytes == null) throw error;
+    final result = MangaSyncKey._(Uint8List.sublistView(bytes, 0, 32), DateTime.now().toUtc());
+    if (code != result.recoveryCode) throw error;
+    return result;
+  }
 }
 
 final class MangaSyncKeyBackup {

@@ -152,12 +152,12 @@ mixin _Maintenance on _SearchMigration, _TrackerService {
       }
       if (canStart() && backup) {
         final ok = await attempt('备份', () async {
-          await _gate(() async {
+          final entry = await _gate(() async {
             final current = await _db.maintenancePreferences();
             if (!current.autoBackup || !canStart()) throw _cancelled;
-            await _backups.createVerifiedBackup(_db, keepCount: current.backupKeepCount, keepGoing: active);
+            return _backups.createVerifiedBackup(_db, keepCount: current.backupKeepCount, keepGoing: active);
           });
-          return '已验证私有备份';
+          return entry.registrationSummary('已验证私有备份');
         });
         if (ok && active()) lastBackup = _clock().toUtc();
       } else if (backup) {
@@ -166,6 +166,7 @@ mixin _Maintenance on _SearchMigration, _TrackerService {
       if (canStart() && sync && canSync() && wifi) {
         await attempt('加密同步', () async {
           final result = await _runAutomaticWebDav(() => active() && canSync());
+          if (result.syncedAt != null && result.message.isNotEmpty) return result.message;
           return switch (result.status) {
             MangaSyncStatus.uploaded => '已上传加密快照',
             MangaSyncStatus.upToDate => '加密快照已是最新',
@@ -178,21 +179,36 @@ mixin _Maintenance on _SearchMigration, _TrackerService {
         summary.add('加密同步已跳过');
       }
       if (!active() || summary.isEmpty) return prefs;
-      final saved = await _gate(() async {
-        if (!active()) return prefs;
-        final result = await _db.recordMaintenanceRun(
-          lastUpdateAt: lastUpdate,
-          lastTrackAt: lastTrack,
-          lastBackupAt: lastBackup,
-          updateCursor: cursor,
-          lastSummary: summary.join('，'),
-        );
-        await _backups.writeSchedule(result);
-        return result;
-      });
-      if (active()) await _onMaintenanceChanged?.call(saved);
+      MangaMaintenancePreferences? saved;
+      try {
+        await _gate(() async {
+          if (!active()) return;
+          final result = await _db.recordMaintenanceRun(
+            lastUpdateAt: lastUpdate,
+            lastTrackAt: lastTrack,
+            lastBackupAt: lastBackup,
+            updateCursor: cursor,
+            lastSummary: summary.join('，'),
+          );
+          saved = result;
+          await _backups.writeSchedule(result);
+        });
+        if (active() && saved != null) await _onMaintenanceChanged?.call(saved!);
+      } catch (error, stack) {
+        // 各任务独立提交，排程更新失败也要保留本轮结果并等自动下载收尾。
+        final action = saved == null ? 'record' : 'schedule';
+        campusLog('[Manga] action=maintenance_$action errorType=${error.runtimeType}\n$stack');
+        summary.add(saved == null ? '维护记录和排程未确认' : '排程更新失败');
+        var latest = saved ?? prefs;
+        try {
+          latest = await _gate(_db.maintenancePreferences);
+        } catch (readError, readStack) {
+          campusLog('[Manga] action=maintenance_readback errorType=${readError.runtimeType}\n$readStack');
+        }
+        saved = latest.copyWith(lastSummary: summary.join('，'));
+      }
       if (active() && deadline != null) await _queue.waitAutomatic(network.future);
-      return saved;
+      return saved ?? prefs;
     } finally {
       timer?.cancel();
       try {

@@ -15,6 +15,7 @@ final class MangaSidecarInspectReport {
     required this.anchorCount,
     required this.readingDayCount,
     required this.keyMode,
+    this.scheduleFailed = false,
   });
 
   final MangaSidecarMeta meta;
@@ -23,6 +24,19 @@ final class MangaSidecarInspectReport {
   final int anchorCount;
   final int readingDayCount;
   final MangaSidecarKeyMode keyMode;
+
+  /// 仅恢复已提交但后台排程未能更新时设置，预检不触发排程。
+  final bool scheduleFailed;
+
+  MangaSidecarInspectReport withScheduleFailure() => MangaSidecarInspectReport(
+    meta: meta,
+    backupSha256Matches: backupSha256Matches,
+    bookSettingCount: bookSettingCount,
+    anchorCount: anchorCount,
+    readingDayCount: readingDayCount,
+    keyMode: keyMode,
+    scheduleFailed: true,
+  );
 }
 
 // 沿用阅读热力图的毫秒精度，level 在本机按合并后的数据重新计算。

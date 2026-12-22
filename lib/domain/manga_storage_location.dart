@@ -1,6 +1,13 @@
 import 'dart:io';
 
+export 'package:superxd/domain/manga_remote_models.dart' show MangaExternalWriteNotPublished;
+
 enum MangaStorageMode { private, external }
+
+/// 提供方可能已另名发布。不能视为拒写，也不能按请求名认领或删除文件。
+final class MangaExternalWriteUnconfirmed implements Exception {
+  const MangaExternalWriteUnconfirmed();
+}
 
 /// 授权失效时保留外部模式，方便用户重新选择原目录。展示路径不得用来读写文件。
 final class MangaStorageLocation {
@@ -12,6 +19,7 @@ final class MangaStorageLocation {
     this.supportsAppDocumentsShortcut = false,
     this.error,
     this.bindingId,
+    this.backupWarningRevision,
   });
 
   final MangaStorageMode mode;
@@ -23,6 +31,20 @@ final class MangaStorageLocation {
 
   /// 仅本机区分目录，供离线章与缓存核对。不得展示、写日志或导出。
   final String? bindingId;
+
+  /// 工作区记录过无法确认归属的外部标准副本。空串表示暂时无法核对清单。
+  final String? backupWarningRevision;
+
+  MangaStorageLocation withBackupWarning(String revision) => MangaStorageLocation(
+    mode: mode,
+    displayPath: displayPath,
+    available: available,
+    supportsCustomPicker: supportsCustomPicker,
+    supportsAppDocumentsShortcut: supportsAppDocumentsShortcut,
+    error: error,
+    bindingId: bindingId,
+    backupWarningRevision: revision,
+  );
 }
 
 final class MangaExternalEntry {
@@ -30,13 +52,15 @@ final class MangaExternalEntry {
     required this.relativePath,
     required this.name,
     required this.isDirectory,
-    this.size = 0,
+    this.size = -1,
     this.modifiedMs = 0,
   });
 
   final List<String> relativePath;
   final String name;
   final bool isDirectory;
+
+  /// 文件大小未知时为 -1，零字节表示确实为空。
   final int size;
   final int modifiedMs;
 }

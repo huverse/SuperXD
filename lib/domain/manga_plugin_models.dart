@@ -243,11 +243,12 @@ final class MangaSourceDescriptor {
 
 /// 一条对应一个图源，失败项不夹带服务端错误正文。
 final class MangaAggregateSearchHit {
-  const MangaAggregateSearchHit({required this.source, this.items = const [], this.error, this.challenge});
+  const MangaAggregateSearchHit({required this.source, this.items = const [], this.error, this.challenge, this.retryAt});
   final MangaSourceDescriptor source;
   final List<MangaRemoteMangaItem> items;
   final MangaErrorCode? error;
   final MangaChallengeRequest? challenge;
+  final DateTime? retryAt;
 }
 
 enum MangaMigrationConfidence { high, medium, low }

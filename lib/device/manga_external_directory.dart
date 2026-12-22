@@ -7,6 +7,103 @@ Future<void> _ensureDirectory(String path) async {
   if (await _type(path) != FileSystemEntityType.directory) throw _invalid;
 }
 
+/// 仅在测试的 IOOverrides 作用域内注入末次判空后的竞态。正常返回仍须走系统独占发布。
+@visibleForTesting
+abstract base class MangaPublishOverrides extends IOOverrides {
+  Future<void> beforePublish(FileSystemEntity staged, String destination);
+}
+
+/// File.rename 在 POSIX 上会替换迟到的同名原件。发布文件只能使用原子拒绝覆盖的系统调用。
+abstract final class _DesktopFilePublication {
+  static final _libc = Platform.isWindows ? DynamicLibrary.open('ucrtbase.dll') : DynamicLibrary.process();
+  static final _malloc = _libc.lookupFunction<Pointer<Uint8> Function(UintPtr), Pointer<Uint8> Function(int)>('malloc');
+  static final _free = _libc.lookupFunction<Void Function(Pointer<Uint8>), void Function(Pointer<Uint8>)>('free');
+  static final _errno = _libc.lookupFunction<Pointer<Int32> Function(), Pointer<Int32> Function()>(
+    Platform.isMacOS ? '__error' : '__errno_location',
+    isLeaf: true,
+  );
+  static final _renameAt2 = _libc.lookupFunction<
+    Int32 Function(Int32, Pointer<Uint8>, Int32, Pointer<Uint8>, Uint32),
+    int Function(int, Pointer<Uint8>, int, Pointer<Uint8>, int)
+  >('renameat2');
+  static final _renameExclusive = _libc.lookupFunction<
+    Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Uint32),
+    int Function(Pointer<Uint8>, Pointer<Uint8>, int)
+  >('renamex_np');
+  static final _link = _libc.lookupFunction<
+    Int32 Function(Pointer<Uint8>, Pointer<Uint8>),
+    int Function(Pointer<Uint8>, Pointer<Uint8>)
+  >('link');
+  static final _kernel = DynamicLibrary.open('kernel32.dll');
+  static final _moveFile = _kernel.lookupFunction<
+    Int32 Function(Pointer<Uint16>, Pointer<Uint16>, Uint32),
+    int Function(Pointer<Uint16>, Pointer<Uint16>, int)
+  >('MoveFileExW');
+  static final _lastError = _kernel.lookupFunction<Uint32 Function(), int Function()>('GetLastError', isLeaf: true);
+
+  static Never _failed(int code) {
+    if (Platform.isWindows ? code == 80 || code == 183 : code == 17) throw _storageConflict;
+    throw FileSystemException('外部文件发布失败', '', OSError('独占发布失败', code));
+  }
+
+  // 只有系统或文件系统不支持独占改名时才允许改用硬链接。旧 libc 可能没有 renameat2 符号。
+  static bool _tryRename(Pointer<Uint8> from, Pointer<Uint8> to, Pointer<Int32> errno) {
+    if (Platform.isLinux) {
+      if (!_libc.providesSymbol('renameat2')) return false;
+      const atFdcwd = -100;
+      const renameNoReplace = 1;
+      if (_renameAt2(atFdcwd, from, atFdcwd, to, renameNoReplace) == 0) return true;
+      final code = errno.value;
+      if (code == 38 || code == 22 || code == 95) return false; // ENOSYS, EINVAL, EOPNOTSUPP
+      _failed(code);
+    }
+    const renameExcl = 4;
+    if (_renameExclusive(from, to, renameExcl) == 0) return true;
+    final code = errno.value;
+    if (code == 45 || code == 22) return false; // ENOTSUP, EINVAL
+    _failed(code);
+  }
+
+  static Future<void> publish(File staged, String path) async {
+    final windows = Platform.isWindows;
+    if (!windows && !Platform.isLinux && !Platform.isMacOS) throw const FileSystemException('不支持独占发布');
+    // 两条路径共用一次分配，各自以零结尾。先解析释放函数，避免分配后查找符号失败。
+    final from = windows ? staged.path.codeUnits : utf8.encode(staged.path);
+    final to = windows ? path.codeUnits : utf8.encode(path);
+    final length = from.length + to.length + 2;
+    final free = _free;
+    final buffer = _malloc(length * (windows ? 2 : 1));
+    if (buffer == nullptr) throw const FileSystemException('无法分配文件路径');
+    try {
+      final List<int> units = windows ? buffer.cast<Uint16>().asTypedList(length) : buffer.asTypedList(length);
+      units.setAll(0, from);
+      units[from.length] = 0;
+      units.setAll(from.length + 1, to);
+      units[length - 1] = 0;
+      if (windows) {
+        final wide = buffer.cast<Uint16>();
+        final lastError = _lastError;
+        // 首次调用可能触发 JIT 解析，提前完成以免冲掉 MoveFileExW 的线程错误码。
+        lastError();
+        if (_moveFile(wide, wide + (from.length + 1), 0) == 0) _failed(lastError());
+        return;
+      }
+      final target = buffer + (from.length + 1);
+      final errno = _errno();
+      if (_tryRename(buffer, target, errno)) return;
+      if (_link(buffer, target) != 0) _failed(errno.value);
+    } finally {
+      free(buffer);
+    }
+    // link 已发布目标。这里只移除原暂存名，回收失败不能让调用方再次发布。
+    try {
+      await staged.delete();
+    } catch (error, stack) {
+      campusLog('[MangaStorage] action=unlinkStaged errorType=${error.runtimeType}\n$stack');
+    }
+  }
+}
+
 /// 桌面只持久化用户选择的根。解绑不打开外部目录，原件不参与应用缓存回收。
 final class _ExternalDirectory {
   _ExternalDirectory(this.base);
@@ -152,7 +249,7 @@ final class _ExternalDirectory {
       relativePath: parts,
       name: parts.last,
       isDirectory: stat.type == FileSystemEntityType.directory,
-      size: stat.type == FileSystemEntityType.file ? stat.size : 0,
+      size: stat.type == FileSystemEntityType.directory ? 0 : stat.size < 0 ? -1 : stat.size,
       modifiedMs: stat.modified.millisecondsSinceEpoch,
     );
   }
@@ -161,6 +258,7 @@ final class _ExternalDirectory {
     final file = File(await _resolve(parts));
     final stat = await file.stat();
     if (stat.type != FileSystemEntityType.file ||
+        stat.size < 0 ||
         stat.size > _maxFileBytes ||
         (size != null && stat.size != size) ||
         (modifiedMs != null && stat.modified.millisecondsSinceEpoch != modifiedMs)) {
@@ -199,32 +297,25 @@ final class _ExternalDirectory {
   Future<int> measure(List<String> dir) async {
     var total = 0;
     await for (final item in entries(dir, _maxDepth)) {
+      if (item.size < 0) throw const FileSystemException('无法确认外部文件大小');
       total += item.size;
     }
     return total;
   }
 
-  /// 源文件先在目标目录中流式写入独立暂存区，全部完成后再一次改名发布。
+  /// 源文件先在目标目录中流式写入独立暂存区，全部完成后再发布。
   Future<void> publish(List<String> parts, FileSystemEntity source) async {
-    await _noLinks(source);
-    final path = await _resolve(parts, createParents: true);
-    Future<void> checkVacant() async {
-      if (await _type(path) != FileSystemEntityType.notFound) {
-        throw const MangaException(MangaErrorCode.conflict, '外部目录已有同名文件');
-      }
+    Future<void> checkVacant(String path) async {
+      if (await _type(path) != FileSystemEntityType.notFound) throw _storageConflict;
     }
 
-    await checkVacant();
-    if (source is Directory && (p.equals(source.absolute.path, path) || p.isWithin(source.absolute.path, path))) {
-      throw _invalid;
-    }
     var remaining = _maxEntries;
     Future<FileSystemEntity> copy(FileSystemEntity item, String output, int depth) async {
       if (--remaining < 0 || depth > _maxDepth) throw const FormatException('漫画目录过大');
       final type = await _type(item.path);
       if (item is File && type == FileSystemEntityType.file) {
         final size = await item.length();
-        if (size > _maxFileBytes) throw const FormatException('漫画文件过大');
+        if (size < 0 || size > _maxFileBytes) throw const FormatException('漫画文件大小异常');
         final file = await File(output).create(exclusive: true);
         await item.openRead(0, size).pipe(file.openWrite());
         if (await file.length() != size || await item.length() != size) throw _invalid;
@@ -240,14 +331,76 @@ final class _ExternalDirectory {
       return directory;
     }
 
-    final temp = await Directory(p.dirname(path)).createTemp('.superxd-');
+    Directory? temp;
+    var publicationStarted = false;
     try {
-      final staged = await copy(source, p.join(temp.path, 'entry'), 0);
+      await _noLinks(source);
+      final path = await _resolve(parts, createParents: true);
+      await checkVacant(path);
+      if (source is Directory && (p.equals(source.absolute.path, path) || p.isWithin(source.absolute.path, path))) {
+        throw _invalid;
+      }
+      final folder = await Directory(p.dirname(path)).createTemp('.superxd-');
+      temp = folder;
+      final staged = await copy(source, p.join(folder.path, 'entry'), 0);
+      final original = await FileStat.stat(staged.path);
+      if (original.type != (staged is File ? FileSystemEntityType.file : FileSystemEntityType.directory)) throw _invalid;
       if (await _resolve(parts) != path) throw _invalid;
-      await checkVacant();
-      await staged.rename(path);
+      try {
+        await checkVacant(path);
+        publicationStarted = true;
+        final overrides = IOOverrides.current;
+        if (overrides is MangaPublishOverrides) await overrides.beforePublish(staged, path);
+        if (staged is File) {
+          await _DesktopFilePublication.publish(staged, path);
+        } else {
+          await staged.rename(path);
+        }
+      } catch (failure, stack) {
+        // 末次判空和系统独占发布均可能发现冲突。确认收回原位暂存后才能报告明确拒写。
+        final conflict = failure == _storageConflict || failure is PathExistsException;
+        temp = null;
+        try {
+          if (!conflict) {
+            if (await _resolve(parts) != path) throw _invalid;
+            await checkVacant(path);
+            // type 查不到也可能是目录失权。仅在异常路径枚举父目录，确认目标确实不存在。
+            var budget = _maxEntries;
+            await for (final entry in Directory(p.dirname(path)).list(followLinks: false)) {
+              if (--budget < 0 || p.equals(entry.path, path)) throw _invalid;
+            }
+            await checkVacant(path);
+          }
+          await _noLinks(folder);
+          if (await _type(staged.path) != original.type) throw _invalid;
+          final checked = await FileStat.stat(staged.path);
+          if (checked.type != original.type || checked.size != original.size ||
+              checked.modified != original.modified || checked.changed != original.changed) {
+            throw _invalid;
+          }
+          await staged.delete(recursive: staged is Directory);
+          await folder.delete();
+        } catch (error, cleanupStack) {
+          campusLog('[MangaStorage] action=verifyRename errorType=${error.runtimeType}\n$cleanupStack');
+          Error.throwWithStackTrace(const MangaExternalWriteUnconfirmed(), stack);
+        }
+        if (conflict) Error.throwWithStackTrace(_storageConflict, stack);
+        Error.throwWithStackTrace(const MangaExternalWriteNotPublished(), stack);
+      }
+    } catch (error, stack) {
+      // 导入与下载保留原有路径、格式校验异常。备份尚未改名时不能按丢失回执认领。
+      if (publicationStarted || error == _storageConflict || error is MangaExternalWriteUnconfirmed ||
+          (parts.first != 'autobackup' && error is FormatException)) {
+        rethrow;
+      }
+      Error.throwWithStackTrace(const MangaExternalWriteNotPublished(), stack);
     } finally {
-      if (await _type(temp.path) == FileSystemEntityType.directory) await temp.delete(recursive: true);
+      // 冲突或改名异常已单独回收。此处只收尾复制中断或成功发布留下的暂存区。
+      try {
+        if (temp != null && await _type(temp.path) == FileSystemEntityType.directory) await temp.delete(recursive: true);
+      } catch (error, stack) {
+        campusLog('[MangaStorage] action=cleanupPublish errorType=${error.runtimeType}\n$stack');
+      }
     }
   }
 

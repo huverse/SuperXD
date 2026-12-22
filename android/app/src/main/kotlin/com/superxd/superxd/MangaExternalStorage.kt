@@ -71,11 +71,19 @@ internal class MangaExternalStorage(private val activity: Activity) : MethodChan
                 Files.deleteIfExists(config.toPath())
                 null
             }
-            "listEntries", "statEntry", "copyToCache", "writeFile", "writeDirectory", "exists", "deleteEntry", "measureBytes" ->
+            "writeFile", "writeDirectory" -> dispatch(result) {
+                publish(call)
+                null
+            }
+            "listEntries", "statEntry", "copyToCache", "exists", "deleteEntry", "measureBytes" ->
                 dispatch(result) { operate(call) }
             else -> result.notImplemented()
         }
     }
+
+    private class StorageConflict : Exception()
+    private class StorageNotPublished(cause: Exception) : Exception(cause)
+    private class StorageUnconfirmed : Exception()
 
     private fun dispatch(result: MethodChannel.Result, task: () -> Any?) {
         worker.execute {
@@ -83,6 +91,12 @@ internal class MangaExternalStorage(private val activity: Activity) : MethodChan
                 check(!closed)
                 val answer = task()
                 main.post { if (!closed) result.success(answer) }
+            } catch (_: StorageConflict) {
+                main.post { if (!closed) result.error("STORAGE_CONFLICT", "外部目录已有同名文件", null) }
+            } catch (_: StorageNotPublished) {
+                main.post { if (!closed) result.error("STORAGE_NOT_PUBLISHED", "外部目录未写入", null) }
+            } catch (_: StorageUnconfirmed) {
+                main.post { if (!closed) result.error("STORAGE_UNCONFIRMED", "请检查外部目录是否有额外副本", null) }
             } catch (_: Exception) {
                 // 提供方异常可能带有 URI、文件名与系统路径。
                 main.post { if (!closed) result.error("STORAGE_FAILED", "外部目录操作失败，请检查授权和文件", null) }
@@ -198,9 +212,28 @@ internal class MangaExternalStorage(private val activity: Activity) : MethodChan
         return location(binding)
     }
 
-    private fun operate(call: MethodCall): Any? {
+    private fun checkedPath(call: MethodCall): List<String> {
         val path = requireNotNull(call.argument<List<*>>("relativePath")).map { it as String }
         require(path.size in 1..MAX_DEPTH && path.first() in roots && path.all(::safe))
+        return path
+    }
+
+    private fun publish(call: MethodCall) {
+        var tree: Tree? = null
+        try {
+            val path = checkedPath(call)
+            val source = File(requireNotNull(call.argument<String>("sourcePath")))
+            tree = Tree(checkNotNull(readBinding()).tree)
+            tree.publish(path, source, call.method == "writeDirectory", call.argument<Boolean>("replace") == true)
+        } catch (error: Exception) {
+            // 目录仍在加载或暂存失败时尚未发布，不能按请求名认领随后同步的原件。
+            if (tree?.publicationStarted == true || error is StorageConflict || error is StorageUnconfirmed) throw error
+            throw StorageNotPublished(error)
+        }
+    }
+
+    private fun operate(call: MethodCall): Any? {
+        val path = checkedPath(call)
         val tree = Tree(checkNotNull(readBinding()).tree)
         return when (call.method) {
             "exists" -> tree.lookup(path) != null
@@ -214,15 +247,15 @@ internal class MangaExternalStorage(private val activity: Activity) : MethodChan
             }
             "measureBytes" -> {
                 var size = 0L
-                tree.visit(path, MAX_DEPTH) { _, entry -> if (!entry.directory) size = Math.addExact(size, entry.size) }
+                tree.visit(path, MAX_DEPTH) { _, entry ->
+                    if (!entry.directory) {
+                        check(entry.size >= 0)
+                        size = Math.addExact(size, entry.size)
+                    }
+                }
                 size
             }
             "copyToCache" -> tree.copyToCache(path, call)
-            "writeFile", "writeDirectory" -> {
-                val source = File(requireNotNull(call.argument<String>("sourcePath")))
-                tree.publish(path, source, call.method == "writeDirectory", call.argument<Boolean>("replace") == true)
-                null
-            }
             "deleteEntry" -> {
                 tree.deleteEntry(path)
                 null
@@ -236,7 +269,7 @@ internal class MangaExternalStorage(private val activity: Activity) : MethodChan
         val name: String = cursor.getString(1)
         val mime: String = cursor.getString(2)
         val flags = cursor.getInt(3)
-        val size = cursor.getLong(4).coerceAtLeast(0)
+        val size = if (cursor.isNull(4)) -1L else cursor.getLong(4).coerceAtLeast(-1L)
         val modified = cursor.getLong(5).coerceAtLeast(0)
         val directory = mime == Document.MIME_TYPE_DIR
         val usable = !mime.endsWith("symlink", true) && !mime.endsWith("symbolic-link", true) &&
@@ -254,6 +287,8 @@ internal class MangaExternalStorage(private val activity: Activity) : MethodChan
     // 不拼接文档 ID。按父目录逐段找到唯一同名节点，再以授权树构建 URI。
     private inner class Tree(private val tree: Uri) {
         val root: Entry
+        var publicationStarted = false
+            private set
         private val buffer by lazy { ByteArray(64 * 1024) }
 
         init {
@@ -302,6 +337,26 @@ internal class MangaExternalStorage(private val activity: Activity) : MethodChan
                 match = it
             }
             return match
+        }
+
+        // 同名项即使尚未同步完成、不可读或不唯一，也足以确认本次拒写。
+        private fun requireVacant(parent: Entry, name: String, exceptId: String? = null) {
+            children(parent, name) {
+                if (it.id != exceptId) throw StorageConflict()
+                // 同一 ID 已在目标名下可见，不能再按暂存名回收。
+                throw StorageUnconfirmed()
+            }
+        }
+
+        // 复查或回收结果不明时，不能让上层按请求名认领可能属于用户的文件。
+        private fun verifyPublication(action: () -> Unit) {
+            try {
+                action()
+            } catch (conflict: StorageConflict) {
+                throw conflict
+            } catch (_: Exception) {
+                throw StorageUnconfirmed()
+            }
         }
 
         private fun create(parent: Entry, name: String, directory: Boolean): Entry {
@@ -369,7 +424,7 @@ internal class MangaExternalStorage(private val activity: Activity) : MethodChan
                 target.name.matches(cacheName) && !Files.isSymbolicLink(target.toPath()))
             check(cache.isDirectory || cache.mkdir())
             val entry = checkNotNull(lookup(path))
-            check(!entry.directory && entry.size <= MAX_BYTES)
+            check(!entry.directory && entry.size in 0L..MAX_BYTES)
             call.argument<Number>("expectedSize")?.let { check(it.toLong() == entry.size) }
             call.argument<Number>("expectedModifiedMs")?.let { check(it.toLong() == entry.modified) }
             // 换目录后不能复用同名文件。备份要按当前原件校验，提供方缺修改时间也不复用。
@@ -423,11 +478,17 @@ internal class MangaExternalStorage(private val activity: Activity) : MethodChan
             checkSource(path.first(), source, directory)
             val parent = checkNotNull(lookup(path.dropLast(1), mkdir = true))
             val name = path.last()
-            val existing = child(parent, name)
+            val existing = if (replace && !directory && path.first() == "downloads") {
+                child(parent, name)
+            } else {
+                requireVacant(parent, name)
+                null
+            }
             if (existing != null) {
-                // 上层发布前已完成消歧，默认拒绝覆盖。仅显式替换普通文件时使用 SAF 截断模式。
-                require(replace && !directory && !existing.directory && path.first() != "local")
+                // 上层发布前已完成消歧。仅显式替换普通下载文件时使用 SAF 截断模式。
+                if (existing.directory) throw StorageConflict()
                 check(DocumentsContract.isChildDocument(resolver, document(parent.id), document(existing.id)))
+                publicationStarted = true
                 write(source, existing)
                 return
             }
@@ -446,17 +507,54 @@ internal class MangaExternalStorage(private val activity: Activity) : MethodChan
                 }
             }
             val uri = document(temp.id)
-            try {
+            val renamed = try {
                 if (directory) fill(source, temp, 1) else write(source, temp)
-                check(!closed && child(parent, name) == null)
-                val renamed = checkNotNull(DocumentsContract.renameDocument(resolver, uri, name))
-                check(stat(renamed).name == name)
+                check(!closed)
+                requireVacant(parent, name)
+                publicationStarted = true
+                try {
+                    checkNotNull(DocumentsContract.renameDocument(resolver, uri, name))
+                } catch (failure: Exception) {
+                    // 提供方抛错或返回 null 后，连同名项也无法证明归属。只回收仍在原名的同一文档。
+                    try {
+                        val current = stat(uri)
+                        check(current.name == temp.name && current.directory == directory)
+                        requireVacant(parent, name, exceptId = temp.id)
+                        val checked = stat(uri)
+                        check(checked.name == temp.name && checked.directory == directory)
+                        check(DocumentsContract.deleteDocument(resolver, uri))
+                    } catch (_: Exception) {
+                        throw StorageUnconfirmed()
+                    }
+                    throw StorageNotPublished(failure)
+                }
             } catch (error: Exception) {
-                // 只回收本次新建、仍使用随机暂存名的条目；提供方可能已完成改名。
-                runCatching {
-                    if (stat(uri).name == temp.name) DocumentsContract.deleteDocument(resolver, uri)
+                // 改名后只对明确冲突执行通用清理，避免重复回收或把回执丢失误报成未发布。
+                if (publicationStarted && error !is StorageConflict) throw error
+                verifyPublication {
+                    if (stat(uri).name == temp.name) check(DocumentsContract.deleteDocument(resolver, uri))
+                    else check(publicationStarted)
                 }
                 throw error
+            }
+            verifyPublication {
+                // SAF 改名可能改变文档 ID。只使用返回的 URI，绝不按请求名回收。
+                val published = stat(renamed)
+                check(renamed == document(published.id) && published.id != parent.id && published.id != root.id)
+                check(published.directory == directory)
+                if (published.name != name) {
+                    // 提供方可能自动消歧。核对仍为该父目录中的另名条目，删除后确认该 ID 已消失。
+                    var found = false
+                    children(parent) {
+                        if (it.id == published.id) {
+                            check(!found && it.name == published.name && it.directory == directory && it.usable)
+                            found = true
+                        }
+                    }
+                    check(found && DocumentsContract.deleteDocument(resolver, renamed))
+                    children(parent) { check(it.id != published.id) }
+                    throw StorageConflict()
+                }
             }
         }
 

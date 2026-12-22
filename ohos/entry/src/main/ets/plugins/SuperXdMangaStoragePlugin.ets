@@ -14,6 +14,8 @@ const MAX_FILES = 10000;
 const MAX_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_DEPTH = 16;
 const CONFIG = 'external_storage.json';
+const STORAGE_CONFLICT = new Error('conflict');
+const STORAGE_UNCONFIRMED = new Error('unconfirmed');
 
 interface Binding {
   uri: string;
@@ -102,12 +104,20 @@ const modified = (stat: fileIo.Stat): number => {
   return nanos === undefined ? Math.floor(stat.mtime * 1000) : Number(nanos / 1000000n);
 };
 
+const fileSize = (stat: fileIo.Stat): number =>
+  Number.isSafeInteger(stat.size) && stat.size >= 0 ? stat.size : -1;
+
+const sameItem = (staged: fileIo.Stat, current: fileIo.Stat | null): boolean =>
+  current !== null && staged.ino > 0 && current.ino === staged.ino &&
+  current.isDirectory() === staged.isDirectory() && current.size === staged.size &&
+  current.mtime === staged.mtime && current.mtimeNs === staged.mtimeNs;
+
 const entry = (relative: string[], stat: fileIo.Stat): Entry => {
   return {
     name: relative[relative.length - 1],
     relativePath: relative,
     isDirectory: stat.isDirectory(),
-    size: stat.isDirectory() ? 0 : stat.size,
+    size: stat.isDirectory() ? 0 : fileSize(stat),
     modifiedMs: modified(stat),
   };
 };
@@ -124,39 +134,77 @@ const hash = (value: string): string => {
   return (util.generateRandomUUID(true) + util.generateRandomUUID(true)).replace(/-/g, '');
 };
 
-// 临时项与目标放在同一目录。先关闭文件再改名，失败只回收本次创建的临时项。
-const publish = async (target: string, folder: boolean, replace: boolean,
-  write: (temporary: string) => Promise<void>): Promise<void> => {
-  const temporary = target.substring(0, target.lastIndexOf('/')) + '/.manga-' + util.generateRandomUUID(true);
-  if (await inspect(temporary) || ((await inspect(target)) && !replace)) throw new Error('exists');
-  try {
-    await write(temporary);
-    if ((await inspect(target)) && !replace) throw new Error('conflict');
-    await fileIo.rename(temporary, target);
-  } catch (error) {
-    try {
-      if (await inspect(temporary)) {
-        if (folder) await fileIo.rmdir(temporary);
-        else await fileIo.unlink(temporary);
-      }
-    } catch (failure) {
-      hilog.warn(0, TAG, 'cleanup code=%{public}d', nativeErrorCode(failure));
-    }
-    throw error as Error;
-  }
-};
-
 class Transfer {
   private buffer: ArrayBuffer | null = null;
   private remaining: number = MAX_FILES;
-  private readonly active: () => boolean;
+  readonly active: () => boolean;
+  published: boolean = false;
 
   constructor(active: () => boolean) {
     this.active = active;
   }
 
+  private async removeTemporary(path: string, folder: boolean): Promise<void> {
+    if (folder) await fileIo.rmdir(path);
+    else await fileIo.unlink(path);
+  }
+
+  // 仅当原位已空、目标确为同一暂存项时，才能按已移动但回执丢失处理。
+  private async checkFailedMove(temporary: string, target: string, staged: fileIo.Stat): Promise<boolean> {
+    try {
+      const destination = await inspect(target);
+      const current = await inspect(temporary);
+      if (current === null && sameItem(staged, destination)) return true;
+      if (destination !== null || !sameItem(staged, current)) throw STORAGE_UNCONFIRMED;
+      await this.removeTemporary(temporary, staged.isDirectory());
+      return false;
+    } catch (failure) {
+      hilog.warn(0, TAG, 'checkMove code=%{public}d', nativeErrorCode(failure));
+      throw STORAGE_UNCONFIRMED;
+    }
+  }
+
+  // 临时项与目标放在同一目录。先关闭文件再改名，失败只回收本次创建的临时项。
+  async publish(target: string, folder: boolean, replace: boolean,
+    write: (temporary: string) => Promise<void>): Promise<void> {
+    const temporary = target.substring(0, target.lastIndexOf('/')) + '/.manga-' + util.generateRandomUUID(true);
+    if (await inspect(temporary)) throw new Error('temporary');
+    if ((await inspect(target)) && !replace) throw STORAGE_CONFLICT;
+    let staged: fileIo.Stat | null = null;
+    try {
+      await write(temporary);
+      const original = replace ? null : await inspect(temporary);
+      if (!replace && (!original || original.isDirectory() !== folder)) throw new Error('temporary');
+      const occupied = await inspect(target);
+      staged = original;
+      if (occupied && !replace) throw STORAGE_CONFLICT;
+      // 外部文件用拒绝覆盖模式，堵住最后一次判空与改名之间的同名竞态。
+      if (!replace && !folder) await fileIo.moveFile(temporary, target, 1);
+      else await fileIo.rename(temporary, target);
+      this.published = true;
+    } catch (error) {
+      const code = nativeErrorCode(error);
+      const conflict = error === STORAGE_CONFLICT ||
+        (staged !== null && (code === 13900015 || (folder && code === 13900032)));
+      if (staged !== null && !conflict) {
+        this.published = await this.checkFailedMove(temporary, target, staged);
+        throw error as Error;
+      }
+      try {
+        const current = await inspect(temporary);
+        if (staged && !sameItem(staged, current)) throw STORAGE_UNCONFIRMED;
+        if (current) await this.removeTemporary(temporary, folder);
+      } catch (failure) {
+        hilog.warn(0, TAG, 'cleanup code=%{public}d', nativeErrorCode(failure));
+        if (conflict) throw STORAGE_UNCONFIRMED;
+      }
+      if (conflict) throw STORAGE_CONFLICT;
+      throw error as Error;
+    }
+  }
+
   async copy(source: string, target: string, stat: fileIo.Stat): Promise<void> {
-    if (!stat.isFile() || stat.size > MAX_BYTES) throw new Error('file');
+    if (!stat.isFile() || fileSize(stat) < 0 || stat.size > MAX_BYTES) throw new Error('file');
     // 同一图册逐页复用缓冲区，纯枚举、计量和逐章核对不分配。
     if (this.buffer === null) this.buffer = new ArrayBuffer(64 * 1024);
     const buffer = this.buffer;
@@ -212,9 +260,11 @@ class Transfer {
         const next = destination === null ? null : destination + '/' + name;
         if (next !== null) await fileIo.mkdir(next);
         total += await this.walk(child, relative, depth - 1, entries, next, deleting);
-      } else {
+      } else if (destination !== null) {
+        await this.copy(child, destination + '/' + name, stat);
+      } else if (entries === null && !deleting) {
+        if (fileSize(stat) < 0) throw new Error('size');
         total += stat.size;
-        if (destination !== null) await this.copy(child, destination + '/' + name, stat);
       }
     }
     return total;
@@ -252,14 +302,27 @@ export class SuperXdMangaStoragePlugin implements FlutterPlugin, MethodCallHandl
     const active = (): boolean => channel !== null && channel === this.channel;
     this.pending = this.pending.then(async () => {
       if (!active()) return;
+      const transfer = new Transfer(active);
       try {
-        const response = await this.run(call, active);
+        const response = await this.run(call, transfer);
         if (!active()) return;
         if (response === undefined) result.notImplemented();
         else result.success(response);
       } catch (error) {
         if (!active()) return;
+        if (error === STORAGE_CONFLICT) {
+          result.error('STORAGE_CONFLICT', '外部目录已有同名文件', null);
+          return;
+        }
         hilog.warn(0, TAG, 'operation code=%{public}d', nativeErrorCode(error));
+        if (error === STORAGE_UNCONFIRMED) {
+          result.error('STORAGE_UNCONFIRMED', '请检查外部目录是否有额外副本', null);
+          return;
+        }
+        if (!transfer.published && (call.method === 'writeFile' || call.method === 'writeDirectory')) {
+          result.error('STORAGE_NOT_PUBLISHED', '外部目录未写入', null);
+          return;
+        }
         result.error('MANGA_STORAGE', '外部存储目录不可用，请检查授权', null);
       }
     });
@@ -299,26 +362,26 @@ export class SuperXdMangaStoragePlugin implements FlutterPlugin, MethodCallHandl
     return path;
   }
 
-  private async bind(active: () => boolean): Promise<Location | null> {
+  private async bind(transfer: Transfer): Promise<Location | null> {
     const context = SuperXdHostState.getInstance().getAbilityContext();
     if (!context) throw new Error('foreground');
     const options = new picker.DocumentSaveOptions();
     options.pickerMode = picker.DocumentPickerMode.DOWNLOAD;
     const uris = await new picker.DocumentViewPicker(context).save(options);
     if (uris.length === 0) return null;
-    if (!active()) throw new Error('detached');
+    if (!transfer.active()) throw new Error('detached');
     const uri = uris[0].replace(/\/+$/, '');
     const root = await this.root(uri, true);
     for (const name of ROOTS) await directory(root + '/' + name, true);
     const config = await this.config(true);
     if (!config) throw new Error('config');
     const binding: Binding = { uri: uri, bindingId: uri + '/Manga', displayPath: DISPLAY_PATH };
-    await publish(config, false, true, async (temporary: string) => {
+    await transfer.publish(config, false, true, async (temporary: string) => {
       const output = await fileIo.open(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.NOFOLLOW);
       try {
         const text = JSON.stringify(binding);
         if (await fileIo.write(output.fd, text) !== new util.TextEncoder().encodeInto(text).length) throw new Error('config');
-        if (!active()) throw new Error('detached');
+        if (!transfer.active()) throw new Error('detached');
       } finally {
         await fileIo.close(output);
       }
@@ -357,7 +420,7 @@ export class SuperXdMangaStoragePlugin implements FlutterPlugin, MethodCallHandl
     const stat = await inspect(source);
     if (!stat || stat.isDirectory() !== folder) throw new Error('source');
     await parents(root, segments, true);
-    await publish(root + '/' + segments.join('/'), folder, false, async (temporary: string) => {
+    await transfer.publish(root + '/' + segments.join('/'), folder, false, async (temporary: string) => {
       if (folder) {
         await fileIo.mkdir(temporary);
         await transfer.walk(source, [], MAX_DEPTH, null, temporary);
@@ -375,24 +438,24 @@ export class SuperXdMangaStoragePlugin implements FlutterPlugin, MethodCallHandl
     if (!target.startsWith(cache + '/') || !/^[a-f0-9]{64}(\.[A-Za-z0-9]{1,10})?$/.test(name)) throw new Error('cache');
     const size = call.argument('expectedSize') as number | null;
     const time = call.argument('expectedModifiedMs') as number | null;
-    if (!stat.isFile() || stat.size > MAX_BYTES || (size != null && size !== stat.size) ||
+    if (!stat.isFile() || fileSize(stat) < 0 || stat.size > MAX_BYTES || (size != null && size !== stat.size) ||
       (time != null && time !== modified(stat))) throw new Error('changed');
     await directory(cache, true);
     const key = hash(path + ':' + stat.size.toString() + ':' + modified(stat).toString());
     const output = cache + '/' + key + name.substring(64);
     const previous = await inspect(output);
     if (allowReuse && previous?.isFile() && previous.size === stat.size) return output;
-    await publish(output, false, true, (temporary: string) => transfer.copy(path, temporary, stat));
+    await transfer.publish(output, false, true, (temporary: string) => transfer.copy(path, temporary, stat));
     return output;
   }
 
-  private async run(call: MethodCall, active: () => boolean): Promise<Object | null | undefined> {
+  private async run(call: MethodCall, transfer: Transfer): Promise<Object | null | undefined> {
     switch (call.method) {
       case 'currentLocation':
         return this.current();
       case 'bindAppPublicDirectory':
       case 'pickExternalDirectory':
-        return this.bind(active);
+        return this.bind(transfer);
       case 'clearExternalDirectory': {
         // DOWNLOAD 没有单独的持久授权句柄，只丢弃应用私有绑定。
         const config = await this.config(false);
@@ -404,7 +467,6 @@ export class SuperXdMangaStoragePlugin implements FlutterPlugin, MethodCallHandl
     const uri = await this.readUri();
     if (uri === null) throw new Error('unbound');
     const root = await this.root(uri, false);
-    const transfer = new Transfer(active);
     if (call.method === 'writeFile' || call.method === 'writeDirectory') {
       await this.write(call, segments, root, transfer);
       return null;
@@ -429,13 +491,14 @@ export class SuperXdMangaStoragePlugin implements FlutterPlugin, MethodCallHandl
       }
       case 'measureBytes':
         if (stat === null) return 0;
+        if (stat.isFile() && fileSize(stat) < 0) throw new Error('size');
         return stat.isFile() ? stat.size : transfer.walk(path, segments, MAX_DEPTH);
       case 'deleteEntry':
         if (stat?.isDirectory()) {
           if (segments[0] === 'autobackup') throw new Error('backup');
           await transfer.walk(path, segments, MAX_DEPTH, null, null, true);
           // CoreFileKit 的 rmdir 连子项一起删除，不能借此清理可能已被其他进程写入的空父目录。
-          if (!active() || (await inspect(path))?.ino !== stat.ino) throw new Error('changed');
+          if (!transfer.active() || (await inspect(path))?.ino !== stat.ino) throw new Error('changed');
           await fileIo.rmdir(path);
         } else if (stat?.isFile()) {
           await fileIo.unlink(path);

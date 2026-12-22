@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
 import 'package:cryptography/cryptography.dart' as crypt;
 import 'package:cryptography/helpers.dart' show constantTimeBytesEquality;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -12,40 +11,9 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_sync_models.dart';
 
+export 'package:superxd/domain/manga_sync_models.dart' show MangaSyncKey;
+
 const _invalid = MangaException(MangaErrorCode.corrupt, '漫画同步安全存储损坏');
-
-final class MangaSyncKey {
-  MangaSyncKey._(Uint8List bytes, this.createdAt)
-    : key = bytes.asUnmodifiableView(),
-      fingerprint = _digest('fp', bytes).toString().substring(0, 16);
-
-  factory MangaSyncKey.generate() => MangaSyncKey._(secureRandomBytes(32), DateTime.now().toUtc());
-
-  final Uint8List key;
-  final DateTime createdAt;
-  final String fingerprint;
-
-  static Digest _digest(String purpose, Uint8List key) => sha256.convert([...ascii.encode('SXD1-manga-key-$purpose\n'), ...key]);
-
-  String get recoveryCode {
-    final checksum = _digest('check', key).bytes.take(4);
-    final text = base64UrlNoPad([...key, ...checksum]);
-    return 'SXDM${[for (var i = 0; i < text.length; i += 4) '-${text.substring(i, i + 4)}'].join()}';
-  }
-
-  factory MangaSyncKey.parse(String recoveryCode) {
-    const error = MangaException(MangaErrorCode.unauthorized, '恢复码格式错误或校验失败');
-    final code = recoveryCode.trim();
-    // base64url 本身允许连字符，只能移除固定位置的分隔符。
-    if (code.length != 64 || !code.startsWith('SXDM-')) throw error;
-    final raw = [for (var i = 5; i < code.length; i += 5) code.substring(i, i + 4)].join();
-    final bytes = tryDecodeBase64UrlNoPad(raw, length: 36);
-    if (bytes == null) throw error;
-    final result = MangaSyncKey._(Uint8List.sublistView(bytes, 0, 32), DateTime.now().toUtc());
-    if (code != result.recoveryCode) throw error;
-    return result;
-  }
-}
 
 /// 同步记录统一使用 record。读取或校验失败时保留原件，不生成新密钥或重置凭据。
 abstract base class _Vault<T> {
@@ -213,8 +181,8 @@ abstract base class MangaSyncKeyVault extends _Vault<MangaSyncKey> {
   MangaSyncKey _decode(Map<String, Object?> data) {
     final key = tryDecodeBase64UrlNoPad(data['key'] as String, length: 32);
     final date = DateTime.parse(data['createdAt'] as String);
-    if (key == null || !date.isUtc) throw _invalid;
-    final result = MangaSyncKey._(key, date);
+    if (key == null) throw _invalid;
+    final result = MangaSyncKey.fromBytes(key, date);
     if (result.fingerprint != data['fingerprint']) throw _invalid;
     return result;
   }
