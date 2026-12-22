@@ -9,25 +9,28 @@
 - manga_ports.dart 定义 MangaOAuthCallbackPort 和图源、页面资源、阅读解码、书架、追踪、备份、归档与脚本仲裁端口。MangaRequest 区分手动读图、预取和隐身。forceRefresh 仅供手动重取在线单页。每步脚本交还槽位后才等待外部操作。
 - manga_ports.dart 的 MangaFilePickerPort 选取文件和目录。MangaPickedFile 和 MangaPickedDirectory 仅对临时副本提供 sessionDirectory，回收使用 discardMangaPickSession。
 - manga_storage_location.dart 定义存储位置、授权目录条目与 MangaExternalStoragePort。MangaExternalStatPort 支持单项查询。MangaExternalPaths 统一相对路径、下载命名和删除白名单。MangaOfflineChapter.externalPath 为空时沿用私有目录。
+- MangaExternalEntry.size 用负值表示未知，零表示空文件。manga_remote_models.dart 的 MangaExternalWriteNotPublished 表示确认未发布，MangaExternalWriteUnconfirmed 表示可能留下额外副本。解除提醒只核对原目录与 backupWarningRevision。
 - manga_backup.dart 定义冻结基线的备份模型、字段存在性、预检报告、BackupLimits 与独立加密侧车元数据。
-- manga_library_models.dart 定义书架摘要、漫画、分类、章节、历史与追踪记录，界面偏好和筛选条件，以及导入、导出、恢复与审查模型。MangaResume 保存各入口共用的续读章节、页码与重读意图。remoteInstanceId 区分远端、移除源后的离线书与未绑定书目。
+- manga_library_models.dart 定义书架摘要、漫画、分类、章节、历史与追踪记录，界面偏好和筛选条件，以及导入、导出、恢复与审查模型。MangaExportOptions.onMirrorResult 在交付收尾后单次回报外部副本结果，不写入备份。MangaResume 保存各入口共用的续读章节、页码与重读意图。remoteInstanceId 区分远端、移除源后的离线书与未绑定书目。
 - manga_library_models.dart 的 isMangaImportFile 统一目录筛选，图片格式见 mangaImageExtensions，选择器上限见 mangaPickFileLimit、mangaPickDepthLimit 和 mangaPickByteLimit。
 - manga_settings_models.dart 定义设备级漫画设置、存储明细和目录筛选。defaultCategoryId 为空时有自定义分类才询问，零表示默认分类。MangaModuleSettings 的读图缓存档位见 pageCacheLimitsMb，设备偏好不参与侧车和 WebDAV 交换。
 - manga_workspace_port.dart 经 MangaWorkspacePort 提供批量归档、目录导入、已有本地书名查询、设置、密码锁与存储维护。整队暂停与继续只操作对应状态的任务，撤销迁源返回保留的追踪绑定数。读图、封面清理和数据库回收分别返回释放字节，重建和会话清理返回处理条数。
 - manga_workspace_port.dart 的 MangaShelfInsightPort 查询藏书总览、更新流、图源分组与迁移历史，记录置顶、最近使用及手动导出。对应模型见 manga_library_models.dart，downloadedOnly 只在本机生效。
-- manga_sidecar_models.dart 定义侧车的增强字段、绑定校验摘要与安全维护偏好。只按稳定书章标识匹配，自动开关不参与交换。
-- manga_sync_models.dart 限定 WebDAV HTTPS 目录，MangaRemoteValidator 区分强 ETag 与兼容校验，远端密文摘要与本机内容摘要分开。manga_widget.dart 只传最近一次非隐身阅读所需字段。
+- manga_sidecar_models.dart 定义侧车的增强字段、绑定校验摘要与安全维护偏好。恢复后的排程告警见 MangaSidecarInspectReport。只按稳定书章标识匹配，自动开关不参与交换。
+- manga_sync_models.dart 的 MangaSyncKey 负责在内存中生成和校验恢复码。同步限定 WebDAV HTTPS 目录，MangaRemoteValidator 区分强 ETag 与兼容校验，远端密文摘要与本机内容摘要分开。manga_widget.dart 只传最近一次非隐身阅读所需字段。
 - manga_workspace_port.dart 定义 MangaWorkspacePort 与工厂，供百宝箱按设备访问书架、阅读器与备份。远端图源与下载见 MangaRemoteWorkspacePort，扩展、搜索、迁源与更新见 MangaExtensionWorkspacePort，追踪、维护和阅读统计见 MangaM5WorkspacePort。侧车、同步、书单与桌面卡见 MangaM6WorkspacePort。WebDAV 确认须传回本次弹窗的冲突对象。
+- manga_workspace_port.dart 的 updateMaintenancePreferences 在写锁内应用单项设置。stageBackupDelivery 返回系统导出文件和交付后必须等待的 finish。
 - manga_tracker_models.dart 以 Mihon 的 syncId 映射服务和状态码。统一回调地址和 MangaBaka 作品链接，兼容旧域名。账号摘要与授权请求不含令牌和 PKCE 校验串，追踪记录区分可同步与仅保留迁移记录。
-- manga_maintenance_models.dart 定义默认关闭的自动维护偏好、调度需求、私有备份摘要与按校园日历排列的阅读热力图。自动备份可以离线执行，新章下载不单独唤醒系统。
+- manga_maintenance_models.dart 定义默认关闭的自动维护偏好、调度需求、私有备份摘要与按校园日历排列的阅读热力图。自动备份可以离线执行，新章下载不单独唤醒系统。外部副本登记失败由 mirrorRegistrationFailed 独立报告，维护记录和排程警告见 MangaBackupWarning 和 MangaScheduleException。
 - manga_remote_models.dart 定义自托管配置与无凭据摘要、目录和页引用、配置与 OPDS 链接存储端口、章节下载状态、离线记录与配额。MangaDownloadTask.running 统一队列操作与界面判断。parseMangaRemoteOrigin 限定 HTTPS 和本机回环例外。
 - manga_workspace_port.dart 的可选 MangaDownloadReceiptPort 回传本次实际入队的章节。manga_remote_models.dart 的 MangaDownloadSnapshot 随本次读后清理广播按书分组的移除编号。
 - MangaRemoteCoverRef 与 MangaRemotePageItem 按实例、地址、规范化请求头及可选解密声明（算法、IV 布局和密钥）生成缓存键。manga_workspace_port.dart 的 resolveRemoteCover 仅返回已核验的本机路径。
 - manga_reader_models.dart 定义阅读偏好（含双击缩放与缩放后先平移）、单漫设置、章节会话、原图锚点、进度提交和瓦片契约。新增偏好为默认值时省略，保持旧侧车摘要。读图与验图共用 MangaReaderPageProbe.maxWorkingBytes。会话的 onClose 在页面句柄归还后释放阅读租约。写 viewer_flags 只替换模式或方向对应的位。
+- manga_workspace_port.dart 的 canReuseReaderPrefetch 核对预读交接。openChapter 的 requireDownload 强制下载复验，verifyIndexedDownload 让邻章按当前离线索引核对文件。
 - MangaImageDescrambleSpec 在 manga_reader_models.dart 校验几何、置换、种子和变换，块数上限见 maxBlocks。manga_plugin_models.dart 的 decodePage 同时校验图片权限和声明。
 - manga_reader_geometry.dart 管 EXIF 坐标变换、整页底图与瓦片规划、拆页和双页配对、裁边、翻页热区与预取窗口。底图预算见 planReaderBaseTile，巨图仅取瓦片。MangaByteLruCache 按字节预留、修正和淘汰，缩容时在用条目保留至归还。缓存上限见 standardBytes 与 lowMemoryBytes。
 - manga_chapter_recognition.dart 从标题识别章节号，提供自然排序 compareNatural。splitMangaFileName 和 inferCommonMangaTitle 为单章与批量导入推断书名和章名。
-- manga_plugin_models.dart 定义扩展清单、签名目录与验签端口、分级、偏好、筛选、迁源和更新数据。MangaPluginScope 计算升级新增权限，开启 includeSubdomains 需重审，共享后缀限制见 _wildcardHost。
+- manga_plugin_models.dart 定义扩展清单、签名目录与验签端口、分级、偏好、筛选、迁源和更新数据。聚合搜索保留图源的 retryAt。MangaPluginScope 计算升级新增权限，开启 includeSubdomains 需重审，共享后缀限制见 _wildcardHost。
 - manga_plugin_models.dart 校验可选线路、只读探测目标与静态请求头。manga_route_probe.dart 按已有授权推导旧包线路，定义偏好快照、测速报告与体检摘要，端口见 MangaExtensionWorkspacePort。清单回归见 manga_route_probe_test.dart。
 - manga_ports.dart 的 MangaRequest 跟踪当前操作是否请求 POST。manga_remote_models.dart 的 canFailoverRoute 仅允许没有 POST 的临时目录故障触发自动换线。
 - manga_plugin_models.dart 的 MangaPluginFilterDef.parseList 共用静态与动态筛选校验，动态项可继承清单标签。偏好和筛选由 optionLabels 映射显示名、hint 提供提示，提交仍用选项原值。
