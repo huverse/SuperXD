@@ -47,7 +47,7 @@ import 'package:superxd/local/manga_sync_vault.dart';
 typedef MangaStorageGate = Future<T> Function<T>(Future<T> Function() action, {bool write});
 
 abstract interface class MangaWorkspaceRemote
-    implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort, MangaTrackerWorkspacePort, MangaM6RemotePort {
+    implements MangaDownloadReceiptPort, MangaExtensionWorkspacePort, MangaTrackerWorkspacePort, MangaM6RemotePort {
   Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing});
   void cancelMaintenance();
   Future<List<MangaLocalPage>> readerPages(MangaReaderLocation location, MangaRequest request);
@@ -177,7 +177,7 @@ Future<void> _prepareDirectory(Directory directory, {bool reset = false}) async 
   await directory.create(recursive: true);
 }
 
-final class _LocalWorkspace implements MangaWorkspacePort {
+final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptPort {
   _LocalWorkspace(
     this._base,
     this._storage,
@@ -682,7 +682,8 @@ final class _LocalWorkspace implements MangaWorkspacePort {
   }
 
   @override
-  Future<void> enqueueDownloads(Iterable<int> chapterIds) => _gateway.enqueueDownloads(chapterIds);
+  Future<void> enqueueDownloads(Iterable<int> chapterIds, {void Function(Set<int>)? onAdded}) =>
+      _gateway.enqueueDownloads(chapterIds, onAdded: onAdded);
 
   @override
   Future<void> pauseDownload(int chapterId) => _gateway.pauseDownload(chapterId);

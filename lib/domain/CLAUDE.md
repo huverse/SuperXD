@@ -21,6 +21,7 @@
 - manga_tracker_models.dart 以 Mihon 的 syncId 映射服务和状态码。统一回调地址和 MangaBaka 作品链接，兼容旧域名。账号摘要与授权请求不含令牌和 PKCE 校验串，追踪记录区分可同步与仅保留迁移记录。
 - manga_maintenance_models.dart 定义默认关闭的自动维护偏好、调度需求、私有备份摘要与按校园日历排列的阅读热力图。自动备份可以离线执行，新章下载不单独唤醒系统。
 - manga_remote_models.dart 定义自托管配置与无凭据摘要、目录和页引用、配置与 OPDS 链接存储端口、章节下载状态、离线记录与配额。MangaDownloadTask.running 统一队列操作与界面判断。parseMangaRemoteOrigin 限定 HTTPS 和本机回环例外。
+- manga_workspace_port.dart 的可选 MangaDownloadReceiptPort 回传本次实际入队的章节。manga_remote_models.dart 的 MangaDownloadSnapshot 随本次读后清理广播按书分组的移除编号。
 - MangaRemoteCoverRef 与 MangaRemotePageItem 按实例、地址、规范化请求头及可选解密声明（算法、IV 布局和密钥）生成缓存键。manga_workspace_port.dart 的 resolveRemoteCover 仅返回已核验的本机路径。
 - manga_reader_models.dart 定义阅读偏好（含双击缩放与缩放后先平移）、单漫设置、章节会话、原图锚点、进度提交和瓦片契约。新增偏好为默认值时省略，保持旧侧车摘要。读图与验图共用 MangaReaderPageProbe.maxWorkingBytes。会话的 onClose 在页面句柄归还后释放阅读租约。写 viewer_flags 只替换模式或方向对应的位。
 - MangaImageDescrambleSpec 在 manga_reader_models.dart 校验几何、置换、种子和变换，块数上限见 maxBlocks。manga_plugin_models.dart 的 decodePage 同时校验图片权限和声明。

@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -344,6 +345,17 @@ enum MangaDownloadStatus {
   authRequired,
   failed,
   cancelled,
+}
+
+/// 读后删除时随队列广播本批实际移除的索引。清空终态后任务列表可能完全不变。
+final class MangaDownloadSnapshot extends UnmodifiableListView<MangaDownloadTask> {
+  MangaDownloadSnapshot(Iterable<MangaDownloadTask> tasks, {required Map<int, Set<int>> removedByBook})
+      : removedByBook = Map.unmodifiable({
+          for (final entry in removedByBook.entries) entry.key: Set<int>.unmodifiable(entry.value),
+        }),
+        super(List<MangaDownloadTask>.of(tasks, growable: false));
+
+  final Map<int, Set<int>> removedByBook;
 }
 
 final class MangaDownloadTask {

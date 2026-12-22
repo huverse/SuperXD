@@ -1,19 +1,29 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show setEquals;
+import 'package:flutter/foundation.dart' show kDebugMode, setEquals;
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
-import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
+
+/// 调用方另核对所属栏目、服务实例和书目。弹层操作传弹层自己的路由。
+bool mangaCanAct(BuildContext context, MangaService service, int revision) {
+  final binding = WidgetsBinding.instance;
+  final state = binding.lifecycleState;
+  // 无宿主的组件测试可能从未收到生命周期事件。正式包只接受明确的前台状态。
+  final foreground = state == AppLifecycleState.resumed || (kDebugMode && state == null && binding.framesEnabled);
+  return foreground && context.mounted && service.restoreRevision == revision &&
+      (!service.mangaPinEnabled || service.mangaUnlocked) && ModalRoute.isCurrentOf(context) == true;
+}
 
 Future<bool> confirmMangaRemoveDownload(BuildContext context, {required bool published}) => showCampusConfirm(
   context,
@@ -24,10 +34,19 @@ Future<bool> confirmMangaRemoveDownload(BuildContext context, {required bool pub
 );
 
 /// 详情与书架共用，按选择顺序、书内话号填满本轮可用队列。
-Future<bool> downloadUnreadManga(BuildContext context, MangaWorkspacePort workspace, Iterable<int> mangaIds) async {
+Future<bool> downloadUnreadManga(
+  BuildContext context,
+  MangaService service,
+  Iterable<int> mangaIds, {
+  required bool Function() isCurrent,
+}) async {
+  final revision = service.restoreRevision;
+  bool canAct() => isCurrent() && mangaCanAct(context, service, revision);
+  if (!canAct()) return false;
   try {
+    final workspace = service.workspace;
     final (:ids, :limited) = await workspace.unreadDownloads(mangaIds.toSet());
-    if (!context.mounted || ModalRoute.isCurrentOf(context) != true) return false;
+    if (!context.mounted || !canAct()) return false;
     if (ids.isEmpty) {
       showCampusToast(context, limited ? '队列已满，请先清空已结束的下载' : '没有待下载的未读章节');
       return false;
@@ -38,12 +57,16 @@ Future<bool> downloadUnreadManga(BuildContext context, MangaWorkspacePort worksp
       message: limited ? '队列空间有限，本次仅下载 ${ids.length} 章。' : '按话号顺序下载 ${ids.length} 章。',
       action: '下载',
     );
-    if (!context.mounted || !ok) return false;
+    if (!ok || !canAct()) return false;
     await workspace.enqueueDownloads(ids);
-    if (context.mounted) showCampusToast(context, '已加入下载队列');
+    if (context.mounted && canAct()) showCampusToast(context, '已加入下载队列');
     return true;
   } catch (error, stack) {
-    if (context.mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '加入下载队列失败'));
+    if (context.mounted && canAct()) {
+      showMangaError(context, error, stack, message: mangaRemoteError(error, '加入下载队列失败'));
+    } else {
+      campusLog('[Manga] action=downloadUnread errorType=${error.runtimeType}\n$stack');
+    }
     return false;
   }
 }
@@ -52,11 +75,19 @@ typedef _Progress = (MangaDownloadStatus, int, int);
 
 /// 每个列表只有一个订阅。只给视口中的按钮分配通知器，页进度变化不重建列表。
 class MangaChapterDownloads extends StatefulWidget {
-  const MangaChapterDownloads({super.key, required this.service, required this.child, this.mangaId, this.onOfflineChanged});
+  const MangaChapterDownloads({
+    super.key,
+    required this.service,
+    required this.child,
+    this.mangaId,
+    this.active = true,
+    this.onOfflineChanged,
+  });
 
   final MangaService service;
   final Widget child;
   final int? mangaId;
+  final bool active;
   final FutureOr<void> Function({Set<int> deletedIds})? onOfflineChanged;
 
   @override
@@ -117,8 +148,7 @@ class _DownloadsState extends State<MangaChapterDownloads> {
       mounted && widget.service == service && _loadedRestore == restore && service.restoreRevision == restore;
 
   bool _canShowNotice(MangaService service, int restore) =>
-      _current(service, restore) && (!service.mangaPinEnabled || service.mangaUnlocked) &&
-      ModalRoute.isCurrentOf(context) != false;
+      _current(service, restore) && widget.active && mangaCanAct(context, service, restore);
 
   void _cancel() {
     unawaited(_subscription?.cancel().catchError(_error));
@@ -166,20 +196,25 @@ class _DownloadsState extends State<MangaChapterDownloads> {
     for (final button in _buttons) {
       button.progress.value = _tasks[button.widget.chapterId];
     }
-    if (!setEquals(published, _published)) {
+    final expired = tasks is MangaDownloadSnapshot ? tasks.removedByBook[widget.mangaId] : null;
+    if (expired != null || !setEquals(published, _published)) {
       _awaitingRemoval.removeWhere((id) => _published.contains(id) && !published.contains(id));
       _published = published;
       // 其他章节先发布时，索引可能还没删。合并到目标移除通知或删除收尾再读。
-      if (_awaitingRemoval.isNotEmpty) return;
+      if (_awaitingRemoval.isNotEmpty) {
+        // 读后删除已生效，不可等另一条手动删除完成，也不可替它消耗收尾核对。
+        if (expired != null) unawaited(_notifyOffline(deletedIds: expired));
+        return;
+      }
       _offlineSignalEpoch++;
-      _offlineRefresh = _notifyOffline();
+      _offlineRefresh = _notifyOffline(deletedIds: expired == null ? null : {..._deletes, ...expired});
     }
   }
 
   Future<bool> _notifyOffline({Set<int>? deletedIds}) async {
     final notice = ++_noticeEpoch;
     final deleted = deletedIds ?? Set<int>.of(_deletes);
-    final report = deleted.isEmpty;
+    final report = _deletes.isEmpty;
     final service = widget.service;
     final restore = _loadedRestore;
     try {
@@ -231,10 +266,17 @@ class _DownloadsState extends State<MangaChapterDownloads> {
 }
 
 class MangaChapterDownloadButton extends StatefulWidget {
-  const MangaChapterDownloadButton({super.key, required this.chapterId, required this.offline, this.enabled = true});
+  const MangaChapterDownloadButton({
+    super.key,
+    required this.chapterId,
+    required this.offline,
+    this.authoritativeOffline = false,
+    this.enabled = true,
+  });
 
   final int chapterId;
   final bool offline;
+  final bool authoritativeOffline;
   final bool enabled;
 
   @override
@@ -278,12 +320,27 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
     super.dispose();
   }
 
-  MangaDownloadStatus? _status(_Progress? task) => task?.$1 ?? (_hasSnapshot && widget.offline ? MangaDownloadStatus.published : null);
+  MangaDownloadStatus? _status(_Progress? task) {
+    final status = task?.$1;
+    final offline = _hasSnapshot && widget.offline;
+    if (widget.authoritativeOffline) {
+      // 删除收尾时沿用已核对的索引，预览和行内按钮都等同一份新快照。
+      if (offline) return MangaDownloadStatus.published;
+      return status == MangaDownloadStatus.published ? null : status;
+    }
+    return status ?? (offline ? MangaDownloadStatus.published : null);
+  }
+
+  bool _waitingForIndex(_Progress? task) => widget.authoritativeOffline &&
+      task?.$1 == MangaDownloadStatus.published && (!_hasSnapshot || !widget.offline);
 
   Future<void> _act(MangaDownloadStatus? status, MangaService service, int restore, int generation, int id) async {
+    if (!mounted) return;
+    final currentList = mangaListGuard(context);
     bool current() => mounted && _owner._generation == generation && widget.chapterId == id && _owner._current(service, restore);
     bool canShowResult() => current() && _owner._canShowNotice(service, restore);
-    bool canAct() => canShowResult() && widget.enabled && !_busy && !_owner._deletes.contains(id) && _status(progress.value) == status;
+    bool canAct() => currentList() && canShowResult() && widget.enabled && !_busy && !_owner._deletes.contains(id) &&
+        !_waitingForIndex(progress.value) && _status(progress.value) == status;
     if (!canAct()) return;
     final workspace = service.workspace;
     final delete = status == MangaDownloadStatus.published;
@@ -378,7 +435,7 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
           ('重试下载', CampusIcon(CampusIcons.sync, size: 20, color: palette.danger)),
         MangaDownloadStatus.published => ('已离线', CampusIcon(CampusIcons.success, size: 20, color: palette.onSurfaceVariant)),
       };
-      final blocked = !widget.enabled || _busy || (!_hasSnapshot && widget.offline && task == null) ||
+      final blocked = !widget.enabled || _busy || _waitingForIndex(task) || (!_hasSnapshot && widget.offline && task == null) ||
           status == MangaDownloadStatus.verifying || status == MangaDownloadStatus.archiving;
       return SizedBox.square(
         dimension: kMinInteractiveDimension,

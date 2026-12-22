@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -7,11 +8,33 @@ import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/toolbox/manga/manga_chapter_download.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
+// 发起页负责核对书目或批次。弹层接管当前路由后，仍沿用打开前的工作区代次。
+class _CategoryAccess {
+  _CategoryAccess(this.service, this._isCurrent) : _restore = service.restoreRevision;
+
+  final MangaService service;
+  final int _restore;
+  final bool Function() _isCurrent;
+
+  bool allowed(BuildContext context) => _isCurrent() && mangaCanAct(context, service, _restore);
+
+  void failed(BuildContext? context, Object error, StackTrace stack, {String message = '操作失败，请重试'}) {
+    if (context != null && allowed(context)) {
+      showMangaError(context, error, stack, message: message);
+    } else {
+      campusLog('[Manga] action=categoryPicker errorType=${error.runtimeType}\n$stack');
+    }
+  }
+}
+
 /// 详情与图源共用。选择分类前不改收藏，取消弹层时保持原样。
-Future<bool> addMangaToLibrary(BuildContext context, MangaService service, MangaRecord book) async {
+Future<bool> addMangaToLibrary(BuildContext context, MangaService service, MangaRecord book, {bool Function()? isCurrent}) async {
+  final access = _CategoryAccess(service, isCurrent ?? () => context.mounted);
+  if (!access.allowed(context)) return false;
   if (book.favorite) {
     showCampusToast(context, '已加入书架');
     return true;
@@ -20,7 +43,7 @@ Future<bool> addMangaToLibrary(BuildContext context, MangaService service, Manga
     final workspace = service.workspace;
     final target = (await workspace.moduleSettings()).defaultCategoryId;
     final categories = target == 0 ? const <MangaCategory>[] : await workspace.categories();
-    if (!context.mounted || ModalRoute.isCurrentOf(context) != true) return false;
+    if (!context.mounted || !access.allowed(context)) return false;
     final editable = categories.where((category) => !category.isDefault).toList();
     // 指定分类已删除时按「每次询问」处理，避免写入无效分类。
     final selected = editable.where((category) => category.id == target).firstOrNull;
@@ -28,7 +51,7 @@ Future<bool> addMangaToLibrary(BuildContext context, MangaService service, Manga
       return await showCampusSheet<bool>(
             context: context,
             builder: (_) => _CategoryPicker(
-              service: service,
+              access: access,
               mangaIds: {book.id},
               categories: categories,
               counts: {for (final id in book.categoryIds) id: 1},
@@ -40,10 +63,10 @@ Future<bool> addMangaToLibrary(BuildContext context, MangaService service, Manga
     // 移出书架和批量分配后可能已有分类，自动入架仅为尚未分类的书补默认值。
     await workspace.setFavorite({book.id}, true, categoryIds: book.categoryIds.isEmpty ? {if (selected != null) selected.id} : null);
     service.refresh();
-    if (context.mounted) showCampusToast(context, '已加入书架');
+    if (context.mounted && access.allowed(context)) showCampusToast(context, '已加入书架');
     return true;
   } catch (error, stack) {
-    if (context.mounted) showMangaError(context, error, stack, message: '加入书架失败');
+    access.failed(context.mounted ? context : null, error, stack, message: '加入书架失败');
     return false;
   }
 }
@@ -54,11 +77,13 @@ Future<bool> pickMangaCategories(
   MangaService service,
   Map<int, Set<int>> categoriesByManga, {
   bool addToLibrary = false,
+  bool Function()? isCurrent,
 }) async {
-  if (categoriesByManga.isEmpty) return false;
+  final access = _CategoryAccess(service, isCurrent ?? () => context.mounted);
+  if (categoriesByManga.isEmpty || !access.allowed(context)) return false;
   try {
     final categories = await service.workspace.categories();
-    if (!context.mounted) return false;
+    if (!context.mounted || !access.allowed(context)) return false;
     final counts = <int, int>{};
     for (final ids in categoriesByManga.values) {
       for (final id in ids) {
@@ -69,7 +94,7 @@ Future<bool> pickMangaCategories(
     return await showCampusSheet<bool>(
           context: context,
           builder: (_) => _CategoryPicker(
-            service: service,
+            access: access,
             mangaIds: selected,
             categories: categories,
             counts: counts,
@@ -78,21 +103,21 @@ Future<bool> pickMangaCategories(
         ) ??
         false;
   } catch (error, stack) {
-    if (context.mounted) showMangaError(context, error, stack);
+    access.failed(context.mounted ? context : null, error, stack);
     return false;
   }
 }
 
 class _CategoryPicker extends StatefulWidget {
   const _CategoryPicker({
-    required this.service,
+    required this.access,
     required this.mangaIds,
     required this.categories,
     required this.counts,
     this.addToLibrary = false,
   });
 
-  final MangaService service;
+  final _CategoryAccess access;
   final Set<int> mangaIds;
   final List<MangaCategory> categories;
   final Map<int, int> counts;
@@ -111,10 +136,11 @@ class _CategoryPickerState extends State<_CategoryPicker> {
 
   Future<void> _create() async {
     final field = _name.currentState;
-    if (_saving || field == null || !field.validate()) return;
+    final access = widget.access;
+    if (_saving || field == null || !access.allowed(context) || !field.validate()) return;
     final name = field.value!.trim();
     setState(() => _saving = true);
-    final service = widget.service;
+    final service = access.service;
     try {
       final id = await service.workspace.createCategory(name);
       service.refresh();
@@ -126,9 +152,8 @@ class _CategoryPickerState extends State<_CategoryPicker> {
         _saving = false;
       });
     } catch (error, stack) {
-      if (!mounted) return;
-      setState(() => _saving = false);
-      showMangaError(context, error, stack, message: '分类未创建，请重试');
+      if (mounted) setState(() => _saving = false);
+      access.failed(mounted ? context : null, error, stack, message: '分类未创建，请重试');
     }
   }
 
@@ -156,9 +181,10 @@ class _CategoryPickerState extends State<_CategoryPicker> {
   }
 
   Future<void> _save() async {
-    if (_saving) return;
+    final access = widget.access;
+    if (_saving || !access.allowed(context)) return;
     setState(() => _saving = true);
-    final service = widget.service;
+    final service = access.service;
     try {
       if (widget.addToLibrary) {
         await service.workspace.setFavorite(widget.mangaIds, true, categoryIds: {
@@ -174,12 +200,17 @@ class _CategoryPickerState extends State<_CategoryPicker> {
       }
       service.refresh();
       if (!mounted) return;
-      showCampusToast(context, widget.addToLibrary ? '已加入书架' : '分类已保存');
-      Navigator.pop(context, true);
+      if (access.allowed(context)) showCampusToast(context, widget.addToLibrary ? '已加入书架' : '分类已保存');
+      // 已生效的分类不能重复提交。若又打开其他页面，只收起本次分类弹层。
+      final route = ModalRoute.of<bool>(context);
+      if (route != null && route.isCurrent) {
+        Navigator.pop(context, true);
+      } else if (route != null && route.isActive) {
+        Navigator.of(context).removeRoute(route, true);
+      }
     } catch (error, stack) {
-      if (!mounted) return;
-      setState(() => _saving = false);
-      showMangaError(context, error, stack);
+      if (mounted) setState(() => _saving = false);
+      access.failed(mounted ? context : null, error, stack);
     }
   }
 

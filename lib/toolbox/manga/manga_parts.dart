@@ -68,6 +68,7 @@ AppBar mangaAppBar(
   return AppBar(
     centerTitle: false,
     titleSpacing: 0,
+    leadingWidth: closing ? kMinInteractiveDimension : null,
     leading: IconButton(
       tooltip: closing ? '关闭' : '返回',
       onPressed: onBack,

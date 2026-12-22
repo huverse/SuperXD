@@ -2,12 +2,15 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_import.dart';
 import 'package:superxd/toolbox/manga/manga_library_tiles.dart';
@@ -16,6 +19,8 @@ import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
+
+import 'manga_ui_support.dart';
 
 class _Publisher extends Fake implements ToolboxFilePublisher {}
 
@@ -263,5 +268,561 @@ void main() {
       expect(tapped, same(book));
       expect(tester.takeException(), isNull);
     }
+  });
+}
+
+class _ShelfWorkspace extends _Workspace {
+  MangaModuleSettings settings = const MangaModuleSettings();
+  List<MangaCategory> groups = const [
+    MangaCategory(id: 0, name: '默认', order: 0),
+    MangaCategory(id: 7, name: '短篇', order: 1),
+    MangaCategory(id: 8, name: '长篇', order: 2),
+  ];
+  final favorites = <int, Set<int>?>{};
+  bool failSecond = false;
+  Completer<MangaImportResult>? scan;
+  Completer<void>? pendingWrite;
+  Completer<List<MangaLibraryEntry>>? random;
+  Completer<void>? preview;
+  int previews = 0;
+  int writes = 0;
+
+  Future<void> _write() async {
+    writes++;
+    await pendingWrite?.future;
+  }
+
+  @override
+  Future<MangaModuleSettings> moduleSettings() async => settings;
+
+  @override
+  Future<void> saveModuleSettings(MangaModuleSettings value) async {
+    await _write();
+    settings = value;
+  }
+
+  @override
+  Future<void> savePreferences(MangaLibraryPreferences preferences) => _write();
+
+  @override
+  Future<List<MangaCategory>> categories() async => groups;
+
+  @override
+  Future<MangaLibraryPreferences> preferences() async => const MangaLibraryPreferences();
+
+  @override
+  Future<List<MangaLibraryEntry>> library({
+    MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
+    String query = '',
+    bool favorite = true,
+    bool downloadedOnly = false,
+    MihonSourceId? sourceId,
+    int? categoryId,
+    int offset = 0,
+    int limit = 100,
+  }) async {
+    if (preferences.sort == MangaSort.random) return (random = Completer<List<MangaLibraryEntry>>()).future;
+    return const [MangaLibraryEntry(id: 1, title: '合成星河')];
+  }
+
+  @override
+  Future<({List<int> ids, bool limited})> unreadDownloads(Set<int> mangaIds) async {
+    previews++;
+    await preview?.future;
+    return (ids: [23], limited: false);
+  }
+
+  @override
+  Future<void> enqueueDownloads(Iterable<int> chapterIds) async {
+    await _write();
+    enqueued.addAll(chapterIds);
+  }
+
+  @override
+  Future<void> setFavorite(Set<int> mangaIds, bool favorite, {Set<int>? categoryIds}) async {
+    await _write();
+    if (failSecond && mangaIds.contains(2)) throw StateError('模拟第二批失败');
+    expect(favorite, isTrue);
+    for (final id in mangaIds) {
+      expect(favorites.containsKey(id), isFalse, reason: '不重复提交已生效的书');
+      favorites[id] = categoryIds;
+    }
+  }
+
+  @override
+  Future<MangaImportResult> scanLocal() => (scan = Completer<MangaImportResult>()).future;
+}
+
+void mangaShelfBehaviorChecks() {
+  late _ShelfWorkspace workspace;
+  late MangaService service;
+  late MangaLibraryBatch batch;
+
+  setUp(() {
+    workspace = _ShelfWorkspace();
+    service = MangaService(workspace: workspace, publisher: _Publisher());
+    batch = MangaLibraryBatch();
+  });
+  tearDown(() {
+    batch.dispose();
+    service.dispose();
+  });
+
+  Future<void> shelf(WidgetTester tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 860);
+    addTearDown(tester.view.reset);
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: MangaLibraryView(
+        service: service, runtime: MangaTestRuntime(service), controller: controller, batch: batch,
+        active: true, searching: false, incognito: false, overview: const MangaModuleOverview(),
+        onBack: () {}, onSearch: () {}, onImport: () {}, onBrowse: () {}, onMore: () {},
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('合成星河'), findsOneWidget);
+  }
+
+  Future<void> tap(WidgetTester tester, Finder target) async {
+    await tester.ensureVisible(target);
+    await tester.pumpAndSettle();
+    await tester.tap(target);
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('M1 保活书架仅写弹层改过的显示字段，连续保存不回滚线路或其他显示项', (tester) async {
+    await shelf(tester);
+    workspace.settings = workspace.settings.copyWith(autoSwitchFastestRoute: true, showLocalBadge: false);
+    await tap(tester, find.byTooltip('筛选与排序'));
+    await tap(tester, find.text('显示'));
+    await tap(tester, find.text('未读角标'));
+    expect(workspace.settings.showUnreadBadge, isFalse);
+    expect(workspace.settings.autoSwitchFastestRoute, isTrue);
+    expect(workspace.settings.showLocalBadge, isFalse);
+    workspace.settings = workspace.settings.copyWith(defaultCategoryId: 7, showUnreadBadge: true);
+    await tap(tester, find.byTooltip('增加列数'));
+    expect(workspace.settings.portraitColumns, 2);
+    expect(workspace.settings.showUnreadBadge, isTrue);
+    expect(workspace.settings.showLocalBadge, isFalse);
+    expect(workspace.settings.defaultCategoryId, 7);
+    expect(workspace.settings.autoSwitchFastestRoute, isTrue);
+  });
+
+  Object enablePin() {
+    final owner = Object();
+    service.mangaPinEnabled = true;
+    service.reportAccess(owner, unlocked: true);
+    return owner;
+  }
+
+  Future<void> startScan(WidgetTester tester) async {
+    await shelf(tester);
+    await tap(tester, find.byTooltip('书架操作'));
+    await tester.tap(find.text('刷新书架'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(workspace.scan?.isCompleted, isFalse);
+  }
+
+  void checkScanFinished(WidgetTester tester) {
+    expect(tester.widget<CampusGlassCircleButton>(
+      find.ancestor(of: find.byTooltip('书架操作'), matching: find.byType(CampusGlassCircleButton)),
+    ).busy, isFalse);
+    expect(find.textContaining('共 37 本'), findsNothing);
+    expect(find.textContaining('89 章'), findsNothing);
+    expect(find.text('刷新书架失败'), findsNothing);
+  }
+
+  testWidgets('M2 书架重扫期间锁定，迟到结果不在锁屏上显示本数和章数', (tester) async {
+    final owner = enablePin();
+    await startScan(tester);
+    service.reportAccess(owner, unlocked: false);
+    workspace.scan!.complete(const MangaImportResult(mangaCount: 37, chapterCount: 89));
+    await tester.pumpAndSettle();
+    checkScanFinished(tester);
+  });
+
+  for (final fail in [false, true]) {
+    testWidgets('M2 无 PIN 书架后台重扫${fail ? "失败" : "成功"}不插入迟到提示', (tester) async {
+      await startScan(tester);
+      expect(service.mangaPinEnabled, isFalse);
+      final change = tester.binding.handleAppLifecycleStateChanged;
+      change(AppLifecycleState.inactive);
+      change(AppLifecycleState.hidden);
+      change(AppLifecycleState.paused);
+      if (fail) {
+        workspace.scan!.completeError(StateError('模拟扫描失败'));
+      } else {
+        workspace.scan!.complete(const MangaImportResult(mangaCount: 37, chapterCount: 89));
+      }
+      await tester.idle();
+      change(AppLifecycleState.hidden);
+      change(AppLifecycleState.inactive);
+      change(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      checkScanFinished(tester);
+    });
+  }
+
+  for (final display in [false, true]) {
+    testWidgets('M2 书架${display ? "显示" : "筛选"}设置保存失败，锁定后不提示', (tester) async {
+      final owner = enablePin();
+      await shelf(tester);
+      await tap(tester, find.byTooltip('筛选与排序'));
+      if (display) await tap(tester, find.text('显示'));
+      final option = find.text(display ? '未读角标' : '未读');
+      await tester.ensureVisible(option);
+      await tester.pumpAndSettle();
+      workspace.pendingWrite = Completer<void>();
+      await tester.tap(option);
+      await tester.pump();
+      expect(workspace.writes, 1);
+      service.reportAccess(owner, unlocked: false);
+      workspace.pendingWrite!.completeError(StateError('模拟保存失败'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('设置未保存'), findsNothing);
+    });
+  }
+
+  testWidgets('M2 随机选书失败，锁定后不提示', (tester) async {
+    final owner = enablePin();
+    await shelf(tester);
+    await tap(tester, find.byTooltip('书架操作'));
+    await tester.tap(find.text('随机来一本'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(workspace.random?.isCompleted, isFalse);
+    service.reportAccess(owner, unlocked: false);
+    workspace.random!.completeError(StateError('模拟选书失败'));
+    await tester.pumpAndSettle();
+    expect(find.text('随机选书失败'), findsNothing);
+  });
+
+  Future<void> confirm(WidgetTester tester) async {
+    await tap(tester, find.text('加入'));
+    await tap(tester, find.text('加入书架'));
+  }
+
+  Future<void> mountBatch(WidgetTester tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(body: SizedBox(
+        width: 320, height: 64,
+        child: ListenableBuilder(listenable: batch, builder: (_, _) => MangaBatchBar(batch: batch, service: service)),
+      )),
+    ));
+  }
+
+  Future<void> addBooks(WidgetTester tester, {bool onlyCategorized = false}) async {
+    batch.select(false);
+    batch.selectAll([
+      if (!onlyCategorized) const MangaLibraryEntry(id: 1, title: '河流'),
+      const MangaLibraryEntry(id: 2, title: '山川', categoryIds: {8}),
+    ]);
+    await mountBatch(tester);
+    await confirm(tester);
+  }
+
+  for (final fail in [false, true]) {
+    testWidgets('M2/M9 分类保存期间锁定，${fail ? "失败" : "成功"}时不提示且不继续写第二批', (tester) async {
+      final owner = enablePin();
+      await addBooks(tester);
+      await tap(tester, find.text('短篇'));
+      workspace.pendingWrite = Completer<void>();
+      await tester.tap(find.text('加入书架'));
+      await tester.pump();
+      expect(workspace.writes, 1);
+      service.reportAccess(owner, unlocked: false);
+      if (fail) {
+        workspace.pendingWrite!.completeError(StateError('模拟分类保存失败'));
+      } else {
+        workspace.pendingWrite!.complete();
+      }
+      await tester.pumpAndSettle();
+      expect(workspace.writes, 1);
+      expect(workspace.favorites, fail ? isEmpty : equals({1: {7}}));
+      expect(find.text('已加入书架'), findsNothing);
+      expect(find.text('操作失败，请重试'), findsNothing);
+      expect(find.text('分配分类'), fail ? findsOneWidget : findsNothing);
+      expect(batch.active, isTrue);
+      workspace.pendingWrite = null;
+      service.reportAccess(owner, unlocked: true);
+      if (fail) {
+        await tap(tester, find.text('加入书架'));
+      } else {
+        await confirm(tester);
+      }
+      expect(workspace.favorites, {1: {7}, 2: null});
+      expect(batch.active, isFalse);
+    });
+  }
+
+  for (final phase in ['预览', '确认', '入队']) {
+    testWidgets('M2 批量下载未读在$phase期间锁定，阻断后续操作和结果提示', (tester) async {
+      final owner = enablePin();
+      batch.select(true, const MangaLibraryEntry(id: 1, title: '河流'));
+      await mountBatch(tester);
+      workspace.preview = Completer<void>();
+      await tester.tap(find.text('下载未读'));
+      await tester.pump();
+      expect(workspace.previews, 1);
+      if (phase == '预览') service.reportAccess(owner, unlocked: false);
+      workspace.preview!.complete();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump(const Duration(milliseconds: 500));
+      if (phase != '预览') {
+        expect(find.text('下载未读章节？'), findsOneWidget);
+        if (phase == '确认') service.reportAccess(owner, unlocked: false);
+        workspace.pendingWrite = Completer<void>();
+        await tester.tap(find.text('下载'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(workspace.writes, phase == '入队' ? 1 : 0);
+        service.reportAccess(owner, unlocked: false);
+        workspace.pendingWrite!.complete();
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('下载未读章节？'), findsNothing);
+      expect(find.text('已加入下载队列'), findsNothing);
+      expect(workspace.enqueued, phase == '入队' ? [23] : isEmpty);
+    });
+  }
+
+  testWidgets('M9 自建默认分类只分给无分类书，已分类书保留原分类', (tester) async {
+    workspace.settings = const MangaModuleSettings(defaultCategoryId: 7);
+    await addBooks(tester);
+    expect(workspace.favorites, {1: {7}, 2: null});
+    expect(batch.active, isFalse);
+  });
+
+  testWidgets('M9 每次询问仅面向未分类书，取消时两组都不写', (tester) async {
+    await addBooks(tester);
+    expect(find.text('分配分类'), findsOneWidget);
+    expect(workspace.favorites, isEmpty);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(workspace.favorites, isEmpty);
+    expect(batch.active, isTrue);
+    await confirm(tester);
+    await tap(tester, find.text('短篇'));
+    await tap(tester, find.text('加入书架'));
+    expect(workspace.favorites, {1: {7}, 2: null});
+  });
+
+  testWidgets('M9 失效的自建默认分类改为询问，不能传入已删除编号', (tester) async {
+    workspace.settings = const MangaModuleSettings(defaultCategoryId: 99);
+    await addBooks(tester);
+    expect(workspace.favorites, isEmpty);
+    await tap(tester, find.text('短篇'));
+    await tap(tester, find.text('加入书架'));
+    expect(workspace.favorites, {1: {7}, 2: null});
+  });
+
+  testWidgets('M9 只有已分类书时跳过询问', (tester) async {
+    await addBooks(tester, onlyCategorized: true);
+    expect(workspace.favorites, {2: null});
+    expect(batch.active, isFalse);
+  });
+
+  for (final target in <int?>[0, null, 99]) {
+    testWidgets('M9 系统默认或没有自建分类时直接加入（$target）', (tester) async {
+      workspace.settings = MangaModuleSettings(defaultCategoryId: target);
+      if (target != 0) workspace.groups = [workspace.groups.first];
+      await addBooks(tester);
+      expect(workspace.favorites, {1: null, 2: null});
+      expect(batch.active, isFalse);
+    });
+  }
+
+  testWidgets('M9 混合分类第二批失败时只保留待处理项', (tester) async {
+    workspace.settings = const MangaModuleSettings(defaultCategoryId: 7);
+    workspace.failSecond = true;
+    await addBooks(tester);
+    expect(workspace.favorites, {1: {7}});
+    expect(batch.active, isTrue);
+    workspace.failSecond = false;
+    await tap(tester, find.text('加入'));
+    expect(find.text('将所选 1 本漫画加入书架？'), findsOneWidget);
+    await tap(tester, find.text('加入书架'));
+    expect(workspace.favorites, {1: {7}, 2: null});
+  });
+}
+
+void mangaPagedInteractionChecks() {
+  testWidgets('#11 输入期间立刻锁旧行，清空搜索后迟到的查询不重开旧组', (tester) async {
+    final service = MangaService(workspace: _Workspace(), publisher: _Publisher());
+    addTearDown(service.dispose);
+    final pending = Completer<List<String>>();
+    final queries = <String>[];
+    final taps = <String>[];
+    List<String> visible = [];
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(body: MangaPagedList<String>(
+        service: service, searching: true, hint: '搜索历史',
+        load: (query, _, _) async {
+          queries.add(query);
+          return query.isEmpty ? ['原书'] : pending.future;
+        },
+        onItemsChanged: (items) => visible = items,
+        sliverBuilder: (_, rows) => SliverToBoxAdapter(
+          child: TextButton(onPressed: () => taps.add(rows.first), child: Text(rows.first)),
+        ),
+        emptyBuilder: (_, _) => const Text('空'),
+      )),
+    ));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '山川');
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(queries, ['']);
+    expect(visible, isEmpty);
+    expect(find.text('原书'), findsOneWidget);
+    await tester.tapAt(tester.getCenter(find.text('原书')));
+    expect(taps, isEmpty);
+    await tester.pump(const Duration(milliseconds: 200));
+    final clear = find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '清空搜索');
+    expect(tester.getSize(clear).shortestSide, greaterThanOrEqualTo(48));
+    await tester.tap(clear);
+    await tester.pump(const Duration(milliseconds: 300));
+    pending.complete(['山川']);
+    await tester.pumpAndSettle();
+    expect(queries, ['', '山川', '']);
+    expect(visible, ['原书']);
+    await tester.tap(find.text('原书'));
+    expect(taps, ['原书']);
+  });
+
+  for (final changeFilter in [true, false]) {
+    testWidgets('#11 ${changeFilter ? "换组" : "原地回读"}中与失败时锁定旧行，保留滚动，重试只激活新行', (tester) async {
+      final service = MangaService(workspace: _Workspace(), publisher: _Publisher());
+      final scroll = ScrollController();
+      final focus = FocusNode();
+      final filter = ValueNotifier<int>(0);
+      addTearDown(service.dispose);
+      addTearDown(scroll.dispose);
+      addTearDown(focus.dispose);
+      addTearDown(filter.dispose);
+      List<String> visible = [];
+      final taps = <String>[];
+      final pending = Completer<List<String>>();
+      var call = 0;
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          body: ValueListenableBuilder(
+            valueListenable: filter,
+            builder: (_, value, _) => MangaPagedList<String>(
+              service: service, searching: false, hint: '', controller: scroll, filter: value,
+              load: (_, _, _) async {
+                call++;
+                if (call == 2) return pending.future;
+                return [for (var i = 0; i < 24; i++) '${call == 1 ? "旧" : "新"}书$i'];
+              },
+              onItemsChanged: (items) => visible = items,
+              sliverBuilder: (_, items) => SliverFixedExtentList.builder(
+                itemExtent: 60, itemCount: items.length,
+                itemBuilder: (_, index) {
+                  final label = items[index];
+                  return TextButton(
+                    focusNode: index == 5 ? focus : null,
+                    onPressed: () => taps.add(label),
+                    child: Text(label),
+                  );
+                },
+              ),
+              emptyBuilder: (_, _) => const Text('空'),
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      scroll.jumpTo(180);
+      focus.requestFocus();
+      await tester.pumpAndSettle();
+      expect(focus.hasFocus, isTrue);
+      expect(visible, hasLength(24));
+      final point = tester.getCenter(find.text('旧书5'));
+      final gesture = await tester.startGesture(point);
+      if (changeFilter) {
+        filter.value++;
+      } else {
+        service.refresh();
+        expect(visible, isEmpty);
+      }
+      await tester.pump();
+      await gesture.up();
+      expect(taps, isEmpty);
+      Future<void> blocked() async {
+        await tester.pump();
+        await tester.pump();
+        expect(visible, isEmpty);
+        expect(find.text('旧书5'), findsOneWidget);
+        expect(scroll.offset, 180);
+        expect(focus.hasFocus, isFalse);
+        await tester.tapAt(point);
+        focus.requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        expect(taps, isEmpty);
+        expect(call, 2);
+      }
+      await blocked();
+      pending.completeError(StateError('读取失败'));
+      await blocked();
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(scroll.offset, changeFilter ? 0 : 180);
+      expect(visible.first, '新书0');
+      await tester.tap(find.text('新书5'));
+      expect(taps, ['新书5']);
+    });
+  }
+
+  testWidgets('#11 追加失败时原有行还能操作，重试从失败页继续', (tester) async {
+    final service = MangaService(workspace: _Workspace(), publisher: _Publisher());
+    final scroll = ScrollController();
+    addTearDown(service.dispose);
+    addTearDown(scroll.dispose);
+    final offsets = <int>[];
+    var visible = 0;
+    var tapped = '';
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(body: MangaPagedList<String>(
+        service: service, searching: false, hint: '', controller: scroll,
+        load: (_, offset, limit) async {
+          offsets.add(offset);
+          if (offsets.length == 2) throw StateError('模拟追加失败');
+          return [for (var i = offset; i < offset + limit && i < 75; i++) '书$i'];
+        },
+        onItemsChanged: (items) => visible = items.length,
+        sliverBuilder: (_, items) => SliverFixedExtentList.builder(
+          itemExtent: 60, itemCount: items.length,
+          itemBuilder: (_, index) => TextButton(
+            onPressed: () => tapped = items[index], child: Text(items[index]),
+          ),
+        ),
+        emptyBuilder: (_, _) => const Text('空'),
+      )),
+    ));
+    await tester.pumpAndSettle();
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(visible, 60);
+    await tester.tap(find.text('书59'));
+    expect(tapped, '书59');
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+    expect(offsets, [0, 60, 60]);
+    expect(visible, 75);
   });
 }

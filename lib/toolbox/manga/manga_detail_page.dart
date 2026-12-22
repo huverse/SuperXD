@@ -38,6 +38,7 @@ import 'package:superxd/toolbox/manga/manga_chapter_download.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_library_settings.dart';
+import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_share_sheet.dart';
@@ -112,7 +113,11 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   _BatchAction? _operation;
   // 保留排序位置以便跨页选择区间，释放页时不持有完整记录。
   final _selected = <int, ({int index, bool bookmark})>{};
+  int? _downloadBookId;
   Set<int> _offline = {};
+  // 预览是独立路由，收到通知时再读当前详情的离线状态，不另存已下载集合。
+  final _previewRevision = ValueNotifier<int>(0);
+  bool _checkingPublication = false;
   int _offlineRevision = 0;
   int _committedOfflineRevision = 0;
   int _minValidOfflineRevision = 0;
@@ -167,6 +172,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     _hasNext = false;
     _filter = _readingOrder;
     _expanded = false;
+    _downloadBookId = null;
     _offline = {};
     _clearSelection();
     _operation = null;
@@ -181,7 +187,14 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     _pendingOfflineRequiredRevision = 0;
     _minValidOfflineRevision = 0;
     _offlineUncertain = false;
+    _checkingPublication = false;
     _pendingSingleDeletes.clear();
+    if (_snapshotGeneration > 1) {
+      // didUpdateWidget 也会切换书目，等当前帧结束后再让旧弹层失效。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _previewRevision.value++;
+      });
+    }
     unawaited(_load());
   }
 
@@ -190,8 +203,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       _loadedService == service && _loadedRestore == restore && _loadedMangaId == id && _book?.id == id;
 
   bool _canShowNotice(MangaService service, int restore) =>
-      mounted && widget.service == service && service.restoreRevision == restore &&
-      (!service.mangaPinEnabled || service.mangaUnlocked) && ModalRoute.isCurrentOf(context) != false;
+      mounted && widget.service == service && mangaCanAct(context, service, restore);
 
   // 其他写入、弹窗和区间查询也可能在恢复后才返回，不能再操作新书目的选择和忙态。
   bool Function() _snapshotGuard() {
@@ -208,6 +220,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     _titleOpacity.dispose();
     _heroVisible.dispose();
     _heroExtent.dispose();
+    _previewRevision.dispose();
     _scroll.dispose();
     super.dispose();
   }
@@ -264,8 +277,10 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       if (book == null) {
         setState(() {
           _book = null;
+          _downloadBookId = null;
           _clearSelection();
           _offline = {};
+          _previewRevision.value++;
           _pages.clear();
           _busy = false;
         });
@@ -278,6 +293,13 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         } catch (error, stack) {
           campusLog('[Manga] action=preparePublicBook errorType=${error.runtimeType}\n$stack');
         }
+        if (!current()) return;
+      }
+      // 读后删除只随当次通知发送。首次读索引前先让本书的下载订阅挂载，分页期间沿用同一订阅。
+      final downloadBookId = book.remoteInstanceId == null ? null : book.id;
+      if (_downloadBookId != downloadBookId) {
+        setState(() => _downloadBookId = downloadBookId);
+        await WidgetsBinding.instance.endOfFrame;
         if (!current()) return;
       }
       final offline = book.remoteInstanceId == null ? <int>{} : {...await _workspace.offlineChapterIds(book.id)};
@@ -301,7 +323,11 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         _knockText = knockText;
         _loadingPage = null;
         // 分页期间发起但失败的读取不能挡住本次有效快照，但早于单章删除失效点的旧快照不能解除不确定态。
-        if (revision > _committedOfflineRevision && revision >= _minValidOfflineRevision) {
+        if (_book == null && revision < _pendingOfflineRequiredRevision) {
+          // 首次分页期间收到变化，先封锁旧索引和续读，交由收尾统一补读。
+          _book = book;
+          _invalidateOffline();
+        } else if (revision > _committedOfflineRevision && revision >= _minValidOfflineRevision) {
           _book = book;
           _commitOffline(offline, revision);
         } else if (!book.downloadedOnly) {
@@ -329,6 +355,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         setState(() {
           _busy = false;
           _failed = true;
+          _downloadBookId = null;
         });
       }
       // 对同一批未被快照覆盖的通知最多补读一次，失败仍保留通知，等下次正常回读。
@@ -340,15 +367,26 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     }
   }
 
+  bool? _chapterOffline(int id) => _offlineUncertain || _checkingPublication ? null : _offline.contains(id);
+
+  void _invalidateOffline() {
+    _offlineUncertain = true;
+    _previewRevision.value++;
+  }
+
   void _commitOffline(Set<int> ids, int revision) {
     _committedOfflineRevision = revision;
     _offline = ids;
-    if (revision >= _pendingOfflineRequiredRevision) _pendingOfflineRefresh = false;
+    if (revision >= _pendingOfflineRequiredRevision) {
+      _pendingOfflineRefresh = false;
+      _checkingPublication = false;
+    }
     if (revision >= _minValidOfflineRevision && revision >= _pendingOfflineRequiredRevision) {
       _offlineUncertain = false;
       _pendingDeleteInvalidation = false;
       _pendingSingleDeletes.clear();
     }
+    _previewRevision.value++;
     final targets = _unreconciledDeleteTargets;
     if (targets == null) return;
     _selected.removeWhere((id, _) => targets.contains(id) && !ids.contains(id));
@@ -357,20 +395,27 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   }
 
   Future<void> _onOfflineChanged({Set<int> deletedIds = const {}}) async {
-    if (!mounted || _book == null) return;
+    if (!mounted || _downloadBookId == null) return;
     final fromDelete = deletedIds.isNotEmpty;
     _pendingOfflineRefresh = true;
     _pendingOfflineRequiredRevision = _offlineRevision + 1;
+    if (_book == null) return;
     if (fromDelete) {
       _pendingDeleteInvalidation = true;
       _pendingSingleDeletes.addAll(deletedIds);
       _minValidOfflineRevision = math.max(_minValidOfflineRevision, _pendingOfflineRequiredRevision);
       // 单章删除回读在途或与批量删除交错时立即封锁相关目标，直到权威快照提交。
       if (_deletingOffline) {
-        _offlineUncertain = true;
+        _invalidateOffline();
       } else {
-        setState(() => _offlineUncertain = true);
+        setState(_invalidateOffline);
       }
+    } else if (!_deletingOffline && !_reloadingAfterDelete) {
+      // 发布任务先于权威索引回读到达。删除收尾仍按既有规则保留已核对的有效快照。
+      setState(() {
+        _checkingPublication = true;
+        _previewRevision.value++;
+      });
     }
     if (!_deletingOffline) {
       await _refreshOffline(reportError: fromDelete || !_reloadingAfterDelete, fromDelete: fromDelete);
@@ -403,7 +448,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       if (invalidate && revision > _committedOfflineRevision &&
           deleteOp == _deleteOpSeq && _currentSnapshot(service, restore, current.id)) {
         _minValidOfflineRevision = math.max(_minValidOfflineRevision, revision + 1);
-        setState(() => _offlineUncertain = true);
+        setState(_invalidateOffline);
         if (reportError && _canShowNotice(service, restore)) rethrow;
       }
       campusLog('[Manga] action=refreshOffline errorType=${error.runtimeType}\n$stack');
@@ -503,7 +548,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     final current = _snapshotGuard();
     setState(() => _batch = true);
     try {
-      await downloadUnreadManga(context, _workspace, [widget.mangaId]);
+      await downloadUnreadManga(context, widget.service, [widget.mangaId], isCurrent: current);
     } finally {
       if (current()) setState(() => _batch = false);
     }
@@ -519,6 +564,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   }
 
   bool get _selectionUncertain {
+    if (_checkingPublication) return true;
     final targets = _unreconciledDeleteTargets;
     if (targets == null) return _offlineUncertain;
     return _selected.keys.any((id) => targets.contains(id) || _pendingSingleDeletes.contains(id));
@@ -574,6 +620,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       _busy = true;
       _mutating = true;
       _deletingOffline = true;
+      _checkingPublication = false;
       if (selection) _operation = _BatchAction.deleteOffline;
     });
     var refresh = false;
@@ -612,7 +659,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
             refresh = true;
             if (current()) {
               _minValidOfflineRevision = math.max(_minValidOfflineRevision, revision + 1);
-              _offlineUncertain = true;
+              _invalidateOffline();
               if (selection) (_unreconciledDeleteTargets ??= <int>{}).addAll(targets);
             }
           } else {
@@ -838,15 +885,15 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       if (current() && ok) await _save(() => _workspace.setFavorite({book.id}, false), '已移出书架');
       return;
     }
-    await _changeLibrary(() => addMangaToLibrary(context, widget.service, book));
+    await _changeLibrary((current) => addMangaToLibrary(context, widget.service, book, isCurrent: current));
   }
 
-  Future<void> _changeLibrary(Future<bool> Function() save) async {
+  Future<void> _changeLibrary(Future<bool> Function(bool Function() current) save) async {
     if (_busy || _mutating) return;
     final current = _snapshotGuard();
     _mutating = true;
     try {
-      final saved = await save();
+      final saved = await save(current);
       if (current() && saved) await _load(silent: true);
     } finally {
       if (current()) _mutating = false;
@@ -965,7 +1012,11 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   }
 
   Future<void> _categories(MangaRecord book) => _changeLibrary(
-    () => pickMangaCategories(context, widget.service, {book.id: book.categoryIds}, addToLibrary: !book.favorite),
+    (current) => pickMangaCategories(
+      context, widget.service, {book.id: book.categoryIds},
+      addToLibrary: !book.favorite,
+      isCurrent: current,
+    ),
   );
 
   Future<void> _filterChapters(MangaRecord book) async {
@@ -987,6 +1038,10 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     if (_busy || _openingReader || ModalRoute.isCurrentOf(context) != true) return;
     if (_book?.downloadedOnly == true && _offlineUncertain) {
       _retryOffline();
+      return;
+    }
+    if (_book?.downloadedOnly == true && _checkingPublication) {
+      showCampusToast(context, '正在核对离线状态');
       return;
     }
     if (!resume && _book?.downloadedOnly == true && _book?.remoteInstanceId != null && !_offline.contains(chapterId)) {
@@ -1018,7 +1073,16 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     final current = _snapshotGuard();
     final action = await showCampusSheet<_ChapterAction>(
       context: context,
-      builder: (_) => _ChapterPreview(chapter: chapter),
+      builder: (_) => ListenableBuilder(
+        listenable: _previewRevision,
+        builder: (_, _) => current()
+            ? _ChapterPreview(
+                chapter: chapter,
+                offline: _chapterOffline(chapter.id),
+                remote: _book!.remoteInstanceId != null,
+              )
+            : const MangaSheet(title: '章节已变更', child: SizedBox.shrink()),
+      ),
     );
     if (current() && action != null) await _chapterAction(chapter, index, action);
   }
@@ -1232,7 +1296,10 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       child: Scaffold(
         extendBodyBehindAppBar: true,
         appBar: _selecting ? mangaAppBar(
-          context, _selected.isEmpty ? '选择章节' : '已选 ${_selected.length} 章',
+          context,
+          _selected.isEmpty ? '选择章节' : mangaSelectionTitle(
+            context, _selected.length, '章', extraAction: _offlineUncertain || _selected.length == 1,
+          ),
           closing: true,
           incognito: false,
           onBack: _closeSelection,
@@ -1286,25 +1353,30 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
             const SizedBox(width: CampusGap.small),
           ],
         ),
-        body: book != null || (_snapshotGeneration == 1 && !_failed && _busy && widget.initialEntry != null)
-            ? _content(context, book)
-            : Center(
-                child: _failed
-                    ? CampusLoadError(message: '加载漫画失败', onRetry: _load)
-                    : _busy
-                    ? const CampusLoading(label: '加载漫画')
-                    : const Text('漫画不存在'),
-              ),
+        body: MangaChapterDownloads(
+          service: widget.service,
+          mangaId: _downloadBookId,
+          onOfflineChanged: _onOfflineChanged,
+          child: book != null || (_snapshotGeneration == 1 && !_failed && _busy && widget.initialEntry != null)
+              ? _content(context, book)
+              : Center(
+                  child: _failed
+                      ? CampusLoadError(message: '加载漫画失败', onRetry: _load)
+                      : _busy
+                      ? const CampusLoading(label: '加载漫画')
+                      : const Text('漫画不存在'),
+                ),
+        ),
       ),
     );
   }
 
   Widget _content(BuildContext context, MangaRecord? book) {
     final top = MediaQuery.paddingOf(context).top + kToolbarHeight;
-    final width = MediaQuery.sizeOf(context).width;
+    final width = MediaQuery.sizeOf(context).width - MediaQuery.paddingOf(context).horizontal;
     final buttonHeight = _selecting
         ? CampusNavigationBar.heightOf(context)
-        : 52.0 + math.max(0.0, campusLineGrowth(context, style: Theme.of(context).textTheme.bodyLarge));
+        : _primaryHeight(context, book, math.min(420, width - 2 * CampusGap.large));
     final bottom = MediaQuery.paddingOf(context).bottom + CampusGap.medium;
     final path = book == null ? widget.initialEntry?.coverPath : book.coverPath;
     final hero = path != null && !MediaQuery.highContrastOf(context);
@@ -1355,35 +1427,30 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                     bottom: bottom + buttonHeight,
                     child: child!,
                   ),
-                  child: MangaChapterDownloads(
-                    service: widget.service,
-                    mangaId: book?.remoteInstanceId == null ? null : book?.id,
-                    onOfflineChanged: _onOfflineChanged,
-                    child: CustomScrollView(
-                      controller: _scroll,
-                      slivers: [
-                        SliverToBoxAdapter(
-                          // 作者和快捷操作的按压反馈都画在头图之上。
-                          child: Material(type: MaterialType.transparency, child: _header(book, width >= 411 ? 124 : 120)),
-                        ),
-                        if (book == null)
-                          const SliverToBoxAdapter(child: Center(child: CampusLoader(size: 20)))
-                        else ...[
-                          SliverToBoxAdapter(child: _description(book)),
-                          SliverToBoxAdapter(child: _chapterTools(book)),
-                          if (_count > 0)
-                            SliverPadding(
-                              padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-                              sliver: CampusSliverCard(sliver: _chapters()),
-                            )
-                          else
-                            SliverToBoxAdapter(
-                              child: Center(child: Text(_filtered ? '没有符合条件的章节' : '暂无章节')),
-                            ),
-                          SliverToBoxAdapter(child: SizedBox(height: bottom + buttonHeight + CampusGap.medium)),
-                        ],
+                  child: CustomScrollView(
+                    controller: _scroll,
+                    slivers: [
+                      SliverToBoxAdapter(
+                        // 作者和快捷操作的按压反馈都画在头图之上。
+                        child: Material(type: MaterialType.transparency, child: _header(book, width)),
+                      ),
+                      if (book == null)
+                        const SliverToBoxAdapter(child: Center(child: CampusLoader(size: 20)))
+                      else ...[
+                        SliverToBoxAdapter(child: _description(book)),
+                        SliverToBoxAdapter(child: _chapterTools(book)),
+                        if (_count > 0)
+                          SliverPadding(
+                            padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+                            sliver: CampusSliverCard(sliver: _chapters()),
+                          )
+                        else
+                          SliverToBoxAdapter(
+                            child: Center(child: Text(_filtered ? '没有符合条件的章节' : '暂无章节')),
+                          ),
+                        SliverToBoxAdapter(child: SizedBox(height: bottom + buttonHeight + CampusGap.medium)),
                       ],
-                    ),
+                    ],
                   ),
                 ),
               ),
@@ -1391,8 +1458,8 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
           ),
         ),
         if (book != null) Positioned(
-          left: CampusGap.large,
-          right: CampusGap.large,
+          left: MediaQuery.paddingOf(context).left + CampusGap.large,
+          right: MediaQuery.paddingOf(context).right + CampusGap.large,
           bottom: bottom,
           child: Center(
             child: ConstrainedBox(
@@ -1409,7 +1476,6 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       _filter.unread != MangaFilter.any || _filter.bookmarked != MangaFilter.any || _book!.excludedScanlators.isNotEmpty;
 
   Widget _selectionBar(double height) {
-    final palette = CampusPalette.of(context);
     final uncertain = _selectionUncertain;
     bool enabled(_BatchAction action) => !_busy && _selected.isNotEmpty &&
         (!uncertain || (action != _BatchAction.deleteOffline && action != _BatchAction.download));
@@ -1432,29 +1498,23 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
             children: [
               for (final action in actions)
                 Expanded(
-                  flex: action == _BatchAction.read || action == _BatchAction.unread ? 3 : 2,
-                  child: Tooltip(
-                    message: action == _BatchAction.bookmark ? (marked ? '取消书签' : '添加书签') : action.label,
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(CampusGap.section),
-                      onTap: enabled(action) ? () => _applySelection(action) : null,
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        spacing: CampusGap.hairline,
-                        children: [
-                          if (_operation == action)
-                            const CampusLoader(size: 22)
-                          else
-                            CampusIcon(action.icon, size: 22, color: enabled(action) ? palette.primary : palette.onSurfaceVariant),
-                          Text(
-                            action.label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: CampusNavigationBar.labelStyle.copyWith(color: enabled(action) ? palette.onSurface : palette.onSurfaceVariant),
-                          ),
-                        ],
-                      ),
-                    ),
+                  flex: switch (action) {
+                    _BatchAction.read || _BatchAction.unread => 8,
+                    _BatchAction.deleteOffline => 7,
+                    _ => 5,
+                  },
+                  child: MangaBatchButton(
+                    action: action == _BatchAction.bookmark ? (marked ? '取消书签' : '添加书签') : action.label,
+                    label: action.label,
+                    compact: switch (action) {
+                      _BatchAction.read => '已读',
+                      _BatchAction.unread => '未读',
+                      _BatchAction.deleteOffline => '删除',
+                      _ => action.label,
+                    },
+                    icon: action.icon,
+                    busy: _operation == action,
+                    onTap: enabled(action) ? () => _applySelection(action) : null,
                   ),
                 ),
             ],
@@ -1462,6 +1522,31 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         ),
       ),
     );
+  }
+
+  MangaResume? _resumeTarget(MangaRecord book) {
+    // 静默回读尚未完成或失败时，不再开放已从索引移除的续读章节。
+    if (book.downloadedOnly && book.remoteInstanceId != null && !_offline.contains(book.resume?.chapterId)) return null;
+    return book.resume;
+  }
+
+  String _noTarget(MangaRecord book) => book.downloadedOnly ? '暂无可读的离线章节' : '暂无可阅读章节';
+
+  double _primaryHeight(BuildContext context, MangaRecord? book, double width) {
+    final theme = Theme.of(context);
+    final height = 52.0 + math.max(0.0, campusLineGrowth(context, style: theme.textTheme.bodyLarge));
+    if (book == null || _resumeTarget(book) != null || (book.downloadedOnly && _offlineUncertain)) return height;
+    // 离线空态在小屏大字号下可折行，列表尾部与渐隐区同量增高。
+    final style = theme.filledButtonTheme.style;
+    final padding = style?.padding?.resolve({}) ?? EdgeInsets.zero;
+    final painter = campusTextPainter(
+      context, _noTarget(book),
+      style: style?.textStyle?.resolve({}),
+      maxWidth: math.max(1, width - padding.horizontal - 20 - CampusGap.small),
+    );
+    final needed = painter.height.ceilToDouble() + padding.vertical;
+    painter.dispose();
+    return math.max(height, needed);
   }
 
   Widget _primaryAction(MangaRecord book, double height) {
@@ -1477,13 +1562,9 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         ),
       );
     }
-    // 静默回读尚未完成或失败时，不再开放已从索引移除的续读章节。
-    final target = book.downloadedOnly && book.remoteInstanceId != null && !_offline.contains(book.resume?.chapterId)
-        ? null
-        : book.resume;
+    final target = _resumeTarget(book);
     final verb = switch (target) {
-      null when book.downloadedOnly => '暂无可读的离线章节',
-      null => '暂无可阅读章节',
+      null => _noTarget(book),
       MangaResume(restart: true) => '重读',
       MangaResume(started: true) => '继续阅读',
       _ => '开始阅读',
@@ -1506,7 +1587,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
           spacing: CampusGap.small,
           children: [
             const CampusIcon(CampusIcons.resume, size: 20),
-            if (target == null) Flexible(child: Text(verb, maxLines: 1, overflow: TextOverflow.ellipsis)) else Text(verb),
+            if (target == null) Flexible(child: BalancedText(verb, textAlign: TextAlign.center)) else Text(verb),
             if (target != null && !target.restart && target.started && chapter != null)
               Flexible(child: Text(chapter, maxLines: 1, overflow: TextOverflow.ellipsis)),
           ],
@@ -1538,6 +1619,14 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     final path = book?.coverPath ?? entry?.coverPath;
     final palette = CampusPalette.of(context);
     final text = Theme.of(context).textTheme;
+    // 横屏控制头图高度，小屏大字号优先给书名和作者留出约五个汉字。
+    final height = MediaQuery.sizeOf(context).height;
+    final preferred = width >= 600 ? 148.0 : width >= 411 ? 124.0 : 120.0;
+    final limit = width > height ? math.min(preferred, height / 5) : preferred;
+    final coverWidth = math.min(
+      math.max(88.0, limit),
+      math.max(88.0, width - 3 * CampusGap.large - 5 * campusTextWidth(context, '字', style: text.titleLarge)),
+    );
     final code = book?.data.status ?? entry!.status;
     final status = code < 0 ? null : MangaStatus.values.elementAtOrNull(code);
     final language = book?.data.language ?? entry?.language;
@@ -1546,8 +1635,8 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       ?book?.data.artist ?? entry?.artist,
     }..remove('');
     Widget action(String label, IconData icon, VoidCallback onTap, {bool selected = false}) {
-      final color = selected ? palette.primary : palette.onSurfaceVariant;
-      final radius = BorderRadius.circular(14);
+      final color = selected ? palette.primary : palette.onSurface;
+      final radius = BorderRadius.circular(CampusGap.section - CampusGap.tight);
       return Expanded(
         child: Semantics(
           button: true,
@@ -1564,7 +1653,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                   mainAxisAlignment: MainAxisAlignment.center,
                   spacing: CampusGap.tight,
                   children: [
-                    CampusIcon(icon, size: 22, color: color),
+                    CampusIcon(icon, size: 22, color: selected ? palette.primary : palette.accentText),
                     BalancedText(
                       label,
                       textAlign: TextAlign.center,
@@ -1588,12 +1677,13 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
             spacing: CampusGap.large,
             children: [
               Container(
-                width: width,
-                height: width * 1.5,
+                width: coverWidth,
+                height: coverWidth * 1.5,
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(CampusGap.medium),
                   boxShadow: [
-                    BoxShadow(color: Colors.black.withValues(alpha: .18), blurRadius: 24, offset: const Offset(0, 8)),
+                    if (!MediaQuery.highContrastOf(context))
+                      BoxShadow(color: palette.onSurface.withValues(alpha: .12), blurRadius: 16, offset: const Offset(0, 6)),
                   ],
                 ),
                 child: MangaCoverTile(
@@ -1605,16 +1695,18 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
-                  spacing: CampusGap.small,
+                  spacing: CampusGap.tight,
                   children: [
                     Semantics(
                       key: _titleKey,
                       onLongPressHint: '复制书名',
                       child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
                         onLongPress: _selecting ? null : () => _copyTitle(title),
-                        child: MangaBookTitle(
-                          title,
-                          style: text.titleLarge?.copyWith(fontSize: CampusFontSize.title, height: 1.28, fontWeight: FontWeight.w600),
+                        child: Container(
+                          constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
+                          alignment: AlignmentDirectional.centerStart,
+                          child: MangaBookTitle(title, style: text.titleLarge),
                         ),
                       ),
                     ),
@@ -1622,10 +1714,13 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                       InkWell(
                         borderRadius: BorderRadius.circular(CampusGap.small),
                         onTap: _busy || _selecting ? null : () => _search(creator),
-                        child: Row(spacing: CampusGap.tight, children: [
-                          CampusIcon(CampusIcons.search, size: 16, color: palette.accentText),
-                          Flexible(child: Text(creator, maxLines: 1, overflow: TextOverflow.ellipsis, style: text.bodyMedium)),
-                        ]),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
+                          child: Row(spacing: CampusGap.tight, children: [
+                            CampusIcon(CampusIcons.search, size: 16, color: palette.accentText),
+                            Flexible(child: BalancedText(creator, style: text.bodyMedium?.copyWith(color: palette.onSurface))),
+                          ]),
+                        ),
                       ),
                     DotSeparatedText(
                       [
@@ -1641,17 +1736,23 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
             ],
           ),
           if (book != null && !_selecting)
-            Row(
-              spacing: CampusGap.tight,
-              children: [
-                action(book.favorite ? '已入架' : '加入书架', CampusIcons.favorite, () => _favorite(book), selected: book.favorite),
-                action('分类', CampusIcons.tags, () => _categories(book), selected: book.categoryIds.isNotEmpty),
-                action('追踪', CampusIcons.bookmark, () => _track(book), selected: book.tracks.isNotEmpty),
-                action('分享', CampusIcons.share, () => showCampusSheet<void>(
-                  context: context,
-                  builder: (_) => MangaShareListSheet(service: widget.service, runtime: widget.runtime, mangaId: book.id),
-                )),
-              ],
+            CampusSurface(
+              padding: const EdgeInsets.all(CampusGap.tight),
+              child: IntrinsicHeight(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: CampusGap.tight,
+                  children: [
+                    action(book.favorite ? '已入架' : '加入书架', CampusIcons.favorite, () => _favorite(book), selected: book.favorite),
+                    action('分类', CampusIcons.tags, () => _categories(book), selected: book.categoryIds.isNotEmpty),
+                    action('追踪', CampusIcons.bookmark, () => _track(book), selected: book.tracks.isNotEmpty),
+                    action('分享', CampusIcons.share, () => showCampusSheet<void>(
+                      context: context,
+                      builder: (_) => MangaShareListSheet(service: widget.service, runtime: widget.runtime, mangaId: book.id),
+                    )),
+                  ],
+                ),
+              ),
             ),
         ],
       ),
@@ -1687,11 +1788,11 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                 customBorder: const StadiumBorder(),
                 onTap: _busy || _selecting ? null : () => _search(genre),
                 child: Container(
-                  constraints: const BoxConstraints(minHeight: 36),
+                  constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
                   padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.tight),
                   child: Row(mainAxisSize: MainAxisSize.min, spacing: CampusGap.tight, children: [
                     CampusIcon(CampusIcons.search, size: 16, color: palette.accentText),
-                    Flexible(child: Text(genre, style: text, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    Flexible(child: BalancedText(genre, style: text)),
                   ]),
                 ),
               ),
@@ -1769,47 +1870,58 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   }
 
   Widget _chapterTools(MangaRecord book) => Padding(
-    padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+    padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.tight, CampusGap.large, CampusGap.small),
     child: LayoutBuilder(
       builder: (context, bounds) {
         final theme = Theme.of(context);
         final title = '章节 ${book.totalCount}';
+        final heading = Semantics(header: true, child: Text(title, style: theme.textTheme.titleMedium));
         final titleWidth = campusTextWidth(context, title, style: theme.textTheme.titleMedium);
         final labelWidth = campusTextWidth(context, '批量选择', style: theme.textButtonTheme.style?.textStyle?.resolve({}));
-        final toolsWidth = (_connected ? 2 : 1) * kMinInteractiveDimension + 18 + CampusGap.small + CampusGap.medium * 2;
+        final iconsWidth = (_connected ? 2 : 1) * kMinInteractiveDimension;
+        final inline = titleWidth + iconsWidth + kMinInteractiveDimension <= bounds.maxWidth;
+        final actionWidth = iconsWidth + labelWidth + 18 + CampusGap.small + CampusGap.medium * 2;
         final disabled = _busy || _batch || _selecting;
         final select = disabled || _count == 0 ? null : () => setState(() => _selecting = true);
-        return SizedBox(
-          height: kMinInteractiveDimension,
-          child: Row(
-            children: [
-              Expanded(child: Text(title, style: theme.textTheme.titleMedium)),
-              if (!_selecting) ...[
-                if (titleWidth + labelWidth + toolsWidth <= bounds.maxWidth)
-                  Tooltip(
-                    message: '批量管理章节',
-                    child: TextButton.icon(
-                      onPressed: select,
-                      icon: const CampusIcon(CampusIcons.logicgrid, size: 18),
-                      label: const Text('批量选择'),
-                    ),
-                  )
-                else
-                  IconButton(tooltip: '批量管理章节', onPressed: select, icon: const CampusIcon(CampusIcons.logicgrid)),
-                IconButton(
-                  tooltip: '筛选与排序',
-                  icon: CampusIcon(CampusIcons.filter, color: _filtered ? CampusPalette.of(context).accentText : null),
-                  onPressed: disabled ? null : () => _filterChapters(book),
+        const target = BoxConstraints.tightFor(width: kMinInteractiveDimension, height: kMinInteractiveDimension);
+        final tools = Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if ((inline ? titleWidth : 0) + actionWidth <= bounds.maxWidth)
+              Tooltip(
+                message: '批量管理章节',
+                child: TextButton.icon(
+                  onPressed: select,
+                  icon: const CampusIcon(CampusIcons.logicgrid, size: 18),
+                  label: const Text('批量选择'),
                 ),
-                if (_connected)
-                  IconButton(
-                    tooltip: '下载未读章节',
-                    onPressed: disabled || _offlineUncertain ? null : _downloadUnread,
-                    icon: _batch ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.download),
-                  ),
-              ],
-            ],
-          ),
+              )
+            else
+              IconButton(
+                tooltip: '批量管理章节', constraints: target,
+                onPressed: select, icon: const CampusIcon(CampusIcons.logicgrid),
+              ),
+            IconButton(
+              tooltip: '筛选与排序', constraints: target,
+              icon: CampusIcon(CampusIcons.filter, color: _filtered ? CampusPalette.of(context).accentText : null),
+              onPressed: disabled ? null : () => _filterChapters(book),
+            ),
+            if (_connected)
+              IconButton(
+                tooltip: '下载未读章节', constraints: target,
+                onPressed: disabled || _offlineUncertain || _checkingPublication ? null : _downloadUnread,
+                icon: _batch ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.download),
+              ),
+          ],
+        );
+        return ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
+          child: inline || _selecting
+              ? Row(children: [Expanded(child: heading), if (!_selecting) tools])
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [heading, Align(alignment: AlignmentDirectional.centerEnd, child: tools)],
+                ),
         );
       },
     ),
@@ -1854,8 +1966,8 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   Widget _chapterRow(MangaChapterRecord chapter, int index, int count) {
     const checkSize = 22.0;
     final selected = _selected.containsKey(chapter.id);
-    final offline = _offline.contains(chapter.id);
-    final hasDownload = _connected || offline;
+    final offline = _chapterOffline(chapter.id);
+    final hasDownload = _connected || _offline.contains(chapter.id);
     final group = chapter.scanlatorLabel;
     final previous = _at(index - 1);
     final gap = _filtered || _filter.sort != MangaChapterSort.number
@@ -1878,7 +1990,11 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       last: index == count - 1,
       child: Column(
         children: [
-          if (gap > 0) Text('可能缺少 $gap 话', style: text.bodyMedium),
+          if (gap > 0)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: CampusGap.tight, horizontal: CampusGap.medium),
+              child: Text('可能缺少 $gap 话', style: text.bodyMedium, textAlign: TextAlign.center),
+            ),
           _ChapterSwipe(
             key: ValueKey(chapter.id),
             chapter: chapter,
@@ -1902,28 +2018,30 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
+                          spacing: CampusGap.tight,
                           children: [
                             Row(
                               spacing: CampusGap.small,
                               children: [
                                 if (!chapter.read)
-                                  Container(width: 6, height: 6, decoration: BoxDecoration(color: palette.primary, shape: BoxShape.circle)),
+                                  Container(width: 6, height: 6, decoration: BoxDecoration(color: palette.accentText, shape: BoxShape.circle)),
                                 Expanded(
                                   child: Text(
                                     chapter.name,
-                                    style: text.bodyLarge?.copyWith(color: chapter.read ? palette.onSurfaceVariant : palette.onSurface),
-                                    maxLines: 1,
+                                    style: text.bodyLarge?.copyWith(
+                                      color: chapter.read ? palette.onSurfaceVariant : palette.onSurface,
+                                      fontWeight: chapter.read ? FontWeight.w400 : FontWeight.w600,
+                                    ),
+                                    maxLines: 2,
                                     overflow: TextOverflow.ellipsis,
                                   ),
                                 ),
                               ],
                             ),
                             if (info.isNotEmpty)
-                              Text(
-                                info.join(' · '),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: text.bodyMedium?.copyWith(color: palette.onSurfaceVariant),
+                              Padding(
+                                padding: EdgeInsetsDirectional.only(start: chapter.read ? 0 : 6 + CampusGap.small),
+                                child: DotSeparatedText(info.join(' · '), style: text.bodyMedium),
                               ),
                           ],
                         ),
@@ -1947,13 +2065,29 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                             child: selected ? const CampusIcon(CampusIcons.check, size: 16, color: Colors.white) : null,
                           ),
                         )
-                      else if (hasDownload)
-                        MangaChapterDownloadButton(
-                          key: ValueKey(chapter.id),
-                          chapterId: chapter.id,
-                          offline: offline,
-                          enabled: !_busy && !_offlineUncertain,
+                      else if (hasDownload) ...[
+                        Visibility(
+                          visible: offline != null,
+                          // 单章删除还在等待核对时保留按钮的 State，收尾仍由发起者处理。
+                          maintainState: true,
+                          child: MangaChapterDownloadButton(
+                            key: ValueKey(chapter.id),
+                            chapterId: chapter.id,
+                            // 删除收尾保留已核对的快照，后到的发布任务不能越过索引替换展示。
+                            authoritativeOffline: true,
+                            offline: offline == true,
+                            enabled: !_busy && offline != null,
+                          ),
                         ),
+                        if (offline == null)
+                          SizedBox.square(
+                            dimension: kMinInteractiveDimension,
+                            child: Tooltip(
+                              message: '离线状态待核对',
+                              child: CampusIcon(CampusIcons.warning, size: 20, color: palette.onSurfaceVariant),
+                            ),
+                          ),
+                      ],
                     ],
                   ),
                 ),
@@ -1961,6 +2095,71 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// 书架与章节共用。按底栏实际分配的宽度和受限字号决定短标签，读屏和长按始终给出完整动作。
+class MangaBatchButton extends StatelessWidget {
+  const MangaBatchButton({
+    super.key,
+    required this.action,
+    required this.label,
+    required this.compact,
+    required this.icon,
+    required this.busy,
+    required this.onTap,
+  });
+
+  final String action;
+  final String label;
+  final String compact;
+  final IconData icon;
+  final bool busy;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    final style = CampusNavigationBar.labelStyle.copyWith(
+      fontSize: CampusFontSize.secondary,
+      color: onTap == null ? palette.onSurfaceVariant : palette.onSurface,
+      fontWeight: FontWeight.w500,
+    );
+    return Semantics(
+      container: true,
+      button: true,
+      enabled: onTap != null,
+      label: action,
+      onTap: onTap,
+      child: Tooltip(
+        message: action,
+        excludeFromSemantics: true,
+        child: InkWell(
+          enableFeedback: false,
+          excludeFromSemantics: true,
+          borderRadius: BorderRadius.circular(CampusGap.section),
+          onTap: onTap,
+          child: ExcludeSemantics(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              spacing: CampusNavigationBar.iconLabelGap,
+              children: [
+                if (busy)
+                  const CampusLoader(size: CampusNavigationBar.iconSize)
+                else
+                  CampusIcon(icon, size: CampusNavigationBar.iconSize, color: onTap == null ? palette.onSurfaceVariant : palette.primary),
+                LayoutBuilder(
+                  builder: (context, bounds) {
+                    final fits = label == compact || campusTextWidth(context, label, style: style).ceil() <= bounds.maxWidth;
+                    return Text(fits ? label : compact, maxLines: 1, style: style);
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -2109,9 +2308,11 @@ class _ChapterSwipeState extends State<_ChapterSwipe> with SingleTickerProviderS
 }
 
 class _ChapterPreview extends StatelessWidget {
-  const _ChapterPreview({required this.chapter});
+  const _ChapterPreview({required this.chapter, required this.offline, required this.remote});
 
   final MangaChapterRecord chapter;
+  final bool? offline;
+  final bool remote;
 
   @override
   Widget build(BuildContext context) {
@@ -2141,7 +2342,9 @@ class _ChapterPreview extends StatelessWidget {
               chapter.read ? '已读' : '未读',
               if (chapter.bookmark) '已加书签',
               if (pages != null) '共 $pages 页',
-              if (chapter.offline) '已离线'
+              if (offline == null) '离线状态待核对'
+              else if (offline == true) '已离线'
+              else if (remote) '未下载'
               else if (chapter.pageNames.isNotEmpty)
                 archive ? '本地归档' : '本地图片'
               else if (pages == null) '无本地页清单',
@@ -2149,7 +2352,7 @@ class _ChapterPreview extends StatelessWidget {
           ),
           if (group.isNotEmpty) Text('汉化组 $group'),
           // 散图保留简短首图文件名，归档条目和目录路径不出现在预览中。
-          if (!archive && firstImage != null && firstImage.length <= 24 && !firstImage.contains(RegExp(r'[/\\:\x00-\x1f]')))
+          if (!remote && !archive && firstImage != null && firstImage.length <= 24 && !firstImage.contains(RegExp(r'[/\\:\x00-\x1f]')))
             Text(firstImage, maxLines: 1, overflow: TextOverflow.ellipsis),
           const SizedBox(height: CampusGap.medium),
           Wrap(
