@@ -31,7 +31,9 @@ import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
+import 'form_layout_support.dart' show loadCampusFonts;
 import 'manga_ui_support.dart' show MangaBatchWrites;
+import 'text_fit_support.dart' show findDotted, scanTexts;
 
 class _Publisher extends Fake implements ToolboxFilePublisher {}
 
@@ -243,7 +245,346 @@ class _Workspace extends Fake with MangaBatchWrites implements MangaChallengeBri
   Future<void> enqueueDownloads(Iterable<int> chapterIds) async => queued.addAll(chapterIds);
 
   @override
+  Future<({List<int> ids, bool limited})> unreadDownloads(Set<int> mangaIds) async => (ids: [0], limited: false);
+
+  @override
   Future<void> markPreviousRead(int chapterId) async => previous = chapterId;
+}
+
+// 远端记录故意保留查询当时的离线标记，下载通知只改索引，不替换目录里的对象。
+class _PreviewWorkspace extends _Workspace {
+  @override
+  MangaRecord record(int mangaId) => MangaRecord(
+    id: mangaId,
+    totalCount: 12000,
+    sourceName: '合成图源',
+    remoteInstanceId: 'test',
+    downloadedOnly: true,
+    resume: _resume,
+    data: BackupManga(
+      source: MihonSourceId.remote(7),
+      title: '山川',
+      url: 'book',
+      author: '合成画社',
+      genre: const ['旅行'],
+      favorite: false,
+    ),
+  );
+
+  @override
+  Future<List<MangaChapterRecord>> chapters(
+    int mangaId, {
+    MangaChapterFilter filter = const MangaChapterFilter(),
+    int offset = 0,
+    int limit = 100,
+  }) async {
+    offsets.add(offset);
+    final offline = available.contains(0);
+    final pending = nextPage;
+    nextPage = null;
+    if (pending != null) await pending.future;
+    return [
+      MangaChapterRecord(
+        id: 0,
+        mangaId: mangaId,
+        data: BackupChapter(url: 'book/0', name: '初遇', chapterNumber: 1, scanlator: '译制组', lastPageRead: 3),
+        offline: offline,
+      ),
+    ];
+  }
+}
+
+void checkMangaBatchButtons(WidgetTester tester, List<String> actions) {
+  expect(tester.takeException(), isNull);
+  final buttons = find.byType(MangaBatchButton);
+  expect(buttons, findsNWidgets(actions.length));
+  for (final (i, action) in actions.indexed) {
+    final ink = find.descendant(of: buttons.at(i), matching: find.byType(InkWell));
+    final bounds = tester.getRect(ink);
+    expect(bounds.shortestSide, greaterThanOrEqualTo(48), reason: '$action $bounds');
+    final text = find.descendant(of: ink, matching: find.byType(Text));
+    expect(text, findsOneWidget);
+    expect(tester.getRect(text).intersect(bounds), tester.getRect(text), reason: action);
+    final node = find.semantics.byLabel(action).evaluate().single;
+    expect(node.getSemanticsData().hasAction(SemanticsAction.tap), isTrue, reason: action);
+    expect(node.rect.shortestSide, greaterThanOrEqualTo(48), reason: action);
+  }
+  expect(scanTexts(tester).where((issue) => issue.kind.contains('clip') || issue.kind == 'truncate'), isEmpty);
+}
+
+void mangaDetailPolishChecks() {
+  Future<_PreviewWorkspace> open(WidgetTester tester, {
+    bool offline = false, double scale = 1, Completer<void>? firstPage,
+  }) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 800);
+    addTearDown(tester.view.reset);
+    final workspace = _PreviewWorkspace()
+      ..downloadedOnly = true
+      ..nextPage = firstPage;
+    if (offline) workspace.available.add(0);
+    addTearDown(workspace.tasks.close);
+    final service = MangaService(workspace: workspace, publisher: _Publisher());
+    addTearDown(service.dispose);
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
+        child: child!,
+      ),
+      home: MangaDetailPage(runtime: ToolboxRuntime(catalog: (_) => const []), service: service, mangaId: 1),
+    ));
+    if (firstPage == null) {
+      await tester.pumpAndSettle();
+    } else {
+      await tester.pump();
+      await tester.pump();
+    }
+    return workspace;
+  }
+
+  final published = MangaDownloadTask(
+    chapterId: 0, mangaId: 1, instanceId: 'test', title: '山川', chapterName: '初遇',
+    updatedAt: DateTime.utc(2026), status: MangaDownloadStatus.published,
+  );
+
+  testWidgets('#13 发布后长按显示已离线，预览停留期间移除索引即时撤下标签', (tester) async {
+    final workspace = await open(tester);
+    workspace.available.add(0);
+    workspace.tasks.add([published]);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('已离线'), findsOneWidget);
+    await tester.longPress(find.text('初遇'));
+    await tester.pumpAndSettle();
+    expect(findDotted('已离线', containing: true), findsOneWidget);
+    workspace.available.clear();
+    workspace.tasks.add([]);
+    await tester.pumpAndSettle();
+    expect(findDotted('已离线', containing: true), findsNothing);
+    expect(findDotted('未下载', containing: true), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('下载'), findsOneWidget);
+    expect(workspace.offsets, [0]);
+  });
+
+  testWidgets('#13 发布广播先到，核对期间预览与章节行不提前认定已离线', (tester) async {
+    final workspace = await open(tester);
+    final read = workspace.offlineReadPause = Completer<Set<int>>();
+    workspace.tasks.add([published]);
+    await tester.pumpAndSettle();
+    expect(workspace.offlineReadPause, isNull);
+    expect(find.byTooltip('已离线'), findsNothing);
+    expect(find.byTooltip('离线状态待核对'), findsOneWidget);
+    await tester.longPress(find.text('初遇'));
+    await tester.pumpAndSettle();
+    expect(findDotted('离线状态待核对', containing: true), findsOneWidget);
+    workspace.available.add(0);
+    read.complete({0});
+    await tester.pumpAndSettle();
+    expect(findDotted('已离线', containing: true), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('已离线'), findsOneWidget);
+    expect(workspace.offsets, [0]);
+  });
+
+  testWidgets('#13 首次分页挂起期间到期读后删除，章节行与预览均撤下已离线', (tester) async {
+    final page = Completer<void>();
+    final workspace = await open(tester, offline: true, firstPage: page);
+    expect(workspace.offlineReads, 1);
+    expect(workspace.offsets, [0]);
+    expect(workspace.nextPage, isNull);
+    expect(workspace.tasks.hasListener, isTrue);
+    workspace.available.clear();
+    workspace.tasks.add(MangaDownloadSnapshot([], removedByBook: {1: {0}}));
+    workspace.tasks.add([]);
+    await tester.pump();
+    final reconcile = workspace.offlineReadPause = Completer<Set<int>>();
+    page.complete();
+    await tester.pump();
+    await tester.pump();
+    expect(workspace.offlineReads, 2);
+    expect(find.byTooltip('离线状态待核对'), findsOneWidget);
+    expect(find.byTooltip('已离线'), findsNothing);
+    expect(find.text('开始阅读'), findsNothing);
+    reconcile.complete({...workspace.available});
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('下载'), findsOneWidget);
+    expect(find.byTooltip('已离线'), findsNothing);
+    expect(find.text('暂无可读的离线章节'), findsOneWidget);
+    await tester.longPress(find.text('初遇'));
+    await tester.pumpAndSettle();
+    expect(findDotted('未下载', containing: true), findsOneWidget);
+    expect(findDotted('已离线', containing: true), findsNothing);
+    expect(workspace.offlineReads, 2);
+    expect(workspace.offsets, [0]);
+  });
+
+  for (final fail in [false, true]) {
+    testWidgets('#13 终态清空后到期读后删除，核对${fail ? '失败' : '成功'}同步撤下预览和章节行旧离线态', (tester) async {
+      final workspace = await open(tester, offline: true);
+      workspace.tasks.add([published]);
+      await tester.pumpAndSettle();
+      workspace.tasks.add([]);
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('已离线'), findsOneWidget);
+      await tester.longPress(find.text('初遇'));
+      await tester.pumpAndSettle();
+      expect(findDotted('已离线', containing: true), findsOneWidget);
+      final reads = workspace.offlineReads;
+      workspace.tasks.add(MangaDownloadSnapshot([], removedByBook: {2: {8}}));
+      await tester.pumpAndSettle();
+      expect(workspace.offlineReads, reads, reason: '其他书到期不触发本书核对');
+      workspace.available.clear();
+      workspace.failOfflineRead = fail;
+      workspace.tasks.add(MangaDownloadSnapshot([], removedByBook: {1: {0}}));
+      await tester.pumpAndSettle();
+      expect(workspace.offlineReads, reads + 1);
+      expect(findDotted('已离线', containing: true), findsNothing);
+      expect(findDotted(fail ? '离线状态待核对' : '未下载', containing: true), findsOneWidget);
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('已离线'), findsNothing);
+      expect(find.byTooltip(fail ? '离线状态待核对' : '下载'), findsOneWidget);
+      expect(find.text('开始阅读'), findsNothing);
+      expect(workspace.offsets, [0]);
+      if (fail) {
+        workspace.failOfflineRead = false;
+        await tester.tap(find.byTooltip('刷新离线状态'));
+        await tester.pumpAndSettle();
+        expect(find.byTooltip('下载'), findsOneWidget);
+      }
+      expect(find.text('暂无可读的离线章节'), findsOneWidget);
+    });
+  }
+
+  testWidgets('#13 初始已离线，核对失败后预览不沿用旧值，索引恢复后与章节行一致', (tester) async {
+    final workspace = await open(tester, offline: true);
+    await tester.longPress(find.text('初遇'));
+    await tester.pumpAndSettle();
+    expect(findDotted('已离线', containing: true), findsOneWidget);
+    workspace.failOfflineRead = true;
+    workspace.tasks.add([published]);
+    await tester.pumpAndSettle();
+    expect(findDotted('离线状态待核对', containing: true), findsOneWidget);
+    expect(findDotted('已离线', containing: true), findsNothing);
+    expect(find.byTooltip('已离线'), findsNothing);
+    workspace.failOfflineRead = false;
+    workspace.available.clear();
+    workspace.tasks.add([]);
+    await tester.pumpAndSettle();
+    expect(findDotted('未下载', containing: true), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('下载'), findsOneWidget);
+    await tester.longPress(find.text('初遇'));
+    await tester.pumpAndSettle();
+    expect(findDotted('已离线', containing: true), findsNothing);
+    expect(workspace.offsets, [0]);
+  });
+
+  testWidgets('#13 索引回读期间多选不提交旧下载动作，回读完成切换为删离线', (tester) async {
+    final workspace = await open(tester);
+    final read = workspace.offlineReadPause = Completer<Set<int>>();
+    workspace.tasks.add([published]);
+    await tester.pumpAndSettle();
+    final unread = find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '下载未读章节');
+    expect(tester.widget<IconButton>(unread).onPressed, isNull);
+    await tester.longPress(find.text('初遇'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('多选章节'));
+    await tester.pumpAndSettle();
+    InkWell action(String label) => tester.widget<InkWell>(
+      find.ancestor(of: find.text(label), matching: find.byType(InkWell)).first,
+    );
+    expect(action('下载').onTap, isNull);
+    workspace.available.add(0);
+    read.complete({0});
+    await tester.pumpAndSettle();
+    expect(find.text('下载'), findsNothing);
+    expect(action('删离线').onTap, isNotNull);
+    expect(workspace.queued, isEmpty);
+    expect(workspace.deleteChapterCalls, isEmpty);
+  });
+
+  testWidgets('#13 预览中恢复工作区，复用的章节编号不能沿用旧操作', (tester) async {
+    final workspace = await open(tester, offline: true);
+    await tester.longPress(find.text('初遇'));
+    await tester.pumpAndSettle();
+    expect(findDotted('已离线', containing: true), findsOneWidget);
+    workspace.available.clear();
+    tester.widget<MangaDetailPage>(find.byType(MangaDetailPage)).service.refresh(restored: true);
+    await tester.pumpAndSettle();
+    expect(find.text('章节已变更'), findsOneWidget);
+    expect(findDotted('已离线', containing: true), findsNothing);
+    expect(find.text('标记已读'), findsNothing);
+    expect(workspace.readChanges, isEmpty);
+  });
+
+  for (final scale in [1.3, 2.0]) {
+    testWidgets('详情多选在 304dp 和 320dp × $scale 的下载、删离线与读屏操作', (tester) async {
+      await loadCampusFonts(tester);
+      final workspace = await open(tester, scale: scale);
+      final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+      scroll.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('批量管理章节'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('全选'));
+      await tester.pumpAndSettle();
+      for (final offline in [false, true]) {
+        if (offline) {
+          workspace.available.add(0);
+          workspace.tasks.add([published]);
+        }
+        for (final width in [304.0, 320.0]) {
+          tester.view.physicalSize = Size(width, 720);
+          await tester.pumpAndSettle();
+          checkMangaBatchButtons(tester, ['标记已读', '标记未读', '添加书签', offline ? '删离线' : '下载']);
+        }
+      }
+      tester.semantics.tap(find.semantics.byLabel('删离线'));
+      await tester.pumpAndSettle();
+      expect(find.text('删除离线章节？'), findsOneWidget);
+      expect(workspace.deleteChapterCalls, isEmpty);
+    });
+  }
+
+  for (final scale in [1.0, 1.3, 2.0]) {
+    testWidgets('详情头图、快捷操作与章节栏 $scale× 窄屏至横屏不裁字，触区至少 48dp', (tester) async {
+      await open(tester, scale: scale);
+      final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+      for (final size in [
+        for (final width in [304.0, 320.0, 360.0, 390.0, 411.0, 600.0, 720.0]) Size(width, 820),
+        const Size(720, 320),
+      ]) {
+        void check(Finder finder) {
+          final area = tester.getSize(finder);
+          expect(area.shortestSide, greaterThanOrEqualTo(48), reason: '$size $finder $area');
+        }
+        void checkText() {
+          expect(tester.takeException(), isNull, reason: '$size');
+          expect(scanTexts(tester).where((e) => e.kind.contains('clip') || e.kind == 'truncate'), isEmpty, reason: '$size');
+        }
+        scroll.jumpTo(0);
+        tester.view.physicalSize = size;
+        await tester.pumpAndSettle();
+        for (final label in ['合成画社', '加入书架', '分类', '追踪', '分享', '旅行']) {
+          check(find.ancestor(of: find.text(label), matching: find.byType(InkWell)).first);
+        }
+        check(find.byType(CampusToastAnchor));
+        checkText();
+        scroll.jumpTo(scroll.position.maxScrollExtent);
+        await tester.pumpAndSettle();
+        for (final label in ['批量管理章节', '筛选与排序', '下载未读章节']) {
+          check(find.byTooltip(label));
+        }
+        check(find.byType(MangaChapterDownloadButton));
+        checkText();
+      }
+    });
+  }
 }
 
 void main() {
@@ -980,6 +1321,22 @@ void main() {
       expect(find.text('删除离线章节？'), findsOneWidget);
     }
 
+    testWidgets('M2 未读下载确认期间详情切换书目又切回，旧确认不能入队', (tester) async {
+      await openOffline(tester, available: {});
+      await tester.tap(find.byTooltip('下载未读章节'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('下载未读章节？'), findsOneWidget);
+      for (final id in [2, 1]) {
+        detailPage.value = MangaDetailPage(runtime: detailPage.value.runtime, service: service, mangaId: id);
+        await tester.pumpAndSettle();
+      }
+      await tap(tester, '下载');
+      expect(workspace.queued, isEmpty);
+      expect(find.text('已加入下载队列'), findsNothing);
+      expect(chapterButton(0, '下载'), findsOneWidget);
+    });
+
     for (final change in ['替换服务', '恢复备份', '切换书目']) {
       testWidgets('B01 $change 清空选择和旧详情，旧确认不能删除复用编号的章节', (tester) async {
         await openOffline(tester);
@@ -1379,6 +1736,58 @@ void main() {
       expect(workspace.deleteMangaCalls, 1);
     });
 
+    for (final fail in [false, true]) {
+      testWidgets('#13 多选删除收尾分页挂起，新发布${fail ? '核对与补读都失败' : '核对成功'}时预览和章节行共用快照', (tester) async {
+        await openOffline(tester, available: {0, 2}, downloadedOnly: true);
+        await tap(tester, '批量管理章节');
+        await tap(tester, '章节 2');
+        final page = workspace.nextPage = Completer<void>();
+        await deleteSelection(tester);
+        expect(workspace.nextPage, isNull);
+        expectOffline({0});
+        final reads = workspace.offlineReads;
+        final notification = workspace.offlineReadPause = Completer<Set<int>>();
+        workspace.available.add(1);
+        await publish(tester, 1);
+        await tester.pumpAndSettle();
+        expect(workspace.offlineReadPause, isNull);
+        expect(chapterButton(1, '已离线'), findsNothing);
+        expect(chapterButton(1, '下载'), findsOneWidget);
+        final waiting = find.descendant(
+          of: find.ancestor(of: find.text('章节 1'), matching: find.byType(CampusCardRow)),
+          matching: find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '下载'),
+        );
+        expect(tester.widget<IconButton>(waiting).onPressed, isNull);
+        await tap(tester, '章节 1', preview: true);
+        expect(findDotted('未下载', containing: true), findsOneWidget);
+        if (fail) {
+          workspace.failOfflineRead = true;
+          notification.completeError(StateError('通知核对失败'));
+        } else {
+          notification.complete({0, 1});
+        }
+        await tester.pumpAndSettle();
+        page.complete();
+        await tester.pumpAndSettle();
+        expect(workspace.offlineReads, reads + (fail ? 2 : 1));
+        expect(findDotted(fail ? '未下载' : '已离线', containing: true), findsOneWidget);
+        await tester.tap(find.byTooltip('关闭'));
+        await tester.pumpAndSettle();
+        expect(chapterButton(0, '已离线'), findsOneWidget);
+        expect(chapterButton(1, fail ? '下载' : '已离线'), findsOneWidget);
+        expect(chapterButton(2, '下载'), findsOneWidget);
+        expect(resumeAt(0), findsOneWidget);
+        expect(workspace.deleteChapterCalls, [2]);
+        expect(workspace.queued, isEmpty);
+        if (fail) {
+          workspace.failOfflineRead = false;
+          workspace.tasks.add([]);
+          await tester.pumpAndSettle();
+          expectOffline({0, 1});
+        }
+      });
+    }
+
     testWidgets('B03 新通知读取失败保留已取回的有效快照，待处理通知只补读一次', (tester) async {
       await openOffline(tester, downloadedOnly: true);
       workspace.onDeleteManga = removeFirstThenFail;
@@ -1554,6 +1963,25 @@ void main() {
       await tester.pumpAndSettle();
       expect(workspace.offlineReads, reads + 1);
       expectOffline({1});
+      expect(refreshes, 1);
+    });
+
+    testWidgets('#13 到期删除立即核对，不消耗仍在途的单章删除收尾', (tester) async {
+      await openOffline(tester, downloadedOnly: true);
+      final pause = await pauseSingleDeletion(tester);
+      final reads = workspace.offlineReads;
+      workspace.available.remove(1);
+      workspace.tasks.add(MangaDownloadSnapshot([], removedByBook: {1: {1}}));
+      await tester.pump();
+      await tester.pump();
+      expect(chapterButton(1, '下载'), findsOneWidget);
+      expect(workspace.offlineReads, reads + 1);
+      pause.complete();
+      await tester.pumpAndSettle();
+      expectOffline({2});
+      expect(resumeAt(2), findsOneWidget);
+      expect(workspace.offlineReads, reads + 2);
+      expect(workspace.deleteChapterCalls, [0]);
       expect(refreshes, 1);
     });
 
