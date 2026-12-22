@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
@@ -126,7 +127,7 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
       _addedIds.removeWhere((key, _) => instanceId == null || key.$1 == instanceId);
 
   Future<void> _sync(String instanceId, MangaRemoteMangaItem item, _Open action) async {
-    if (_syncing != null) return;
+    if (syncing) return;
     FocusScope.of(context).unfocus();
     setState(() => _syncing = (item, action));
     try {
@@ -196,55 +197,44 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
     );
   }
 
-  Widget catalogSearch(TextEditingController controller, VoidCallback? search, {VoidCallback? cancel, bool enabled = true}) => Row(
-    spacing: CampusGap.small,
-    children: [
-      Expanded(
-        child: CampusSearchField(
-          controller: controller,
-          hint: '搜索漫画',
-          enabled: enabled && !syncing,
-          onSubmitted: (_) => search?.call(),
-        ),
-      ),
-      Tooltip(
-        message: cancel == null ? '搜索' : '取消搜索',
-        child: FilledButton.tonal(
-          style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: CampusGap.large)),
-          onPressed: cancel ?? search,
-          child: Text(cancel == null ? '搜索' : '取消'),
-        ),
-      ),
-    ],
-  );
-
-  Widget _status({required bool grid, bool busy = false}) {
-    final palette = CampusPalette.of(context);
-    final color = grid ? Colors.white : palette.accentText;
-    final text = Theme.of(context).textTheme.bodyMedium?.copyWith(
-      color: color,
-      fontSize: grid ? 11.5 : null,
-      fontWeight: grid ? FontWeight.w700 : FontWeight.w600,
-      height: grid ? 1.2 : null,
+  Widget catalogSearch(TextEditingController controller, VoidCallback? search, {VoidCallback? cancel, bool enabled = true}) {
+    const hint = '搜索漫画';
+    const searchLabel = '搜索';
+    const cancelLabel = '取消';
+    const padding = EdgeInsets.symmetric(horizontal: CampusGap.large);
+    final field = CampusSearchField(
+      controller: controller,
+      hint: hint,
+      enabled: enabled && !syncing,
+      onSubmitted: (_) => search?.call(),
     );
-    return Container(
-      decoration: grid
-          ? BoxDecoration(color: palette.accent, borderRadius: BorderRadius.circular(6))
-          : ShapeDecoration(color: palette.selectedFill, shape: const StadiumBorder()),
-      padding: grid
-          ? const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5)
-          : const EdgeInsets.symmetric(horizontal: CampusGap.small, vertical: CampusGap.tight),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        spacing: CampusGap.hairline,
-        children: [
-          if (busy)
-            CampusLoader(size: grid ? 13 : 16, color: color)
-          else
-            CampusIcon(CampusIcons.check, size: grid ? 13 : 16, color: color),
-          Flexible(child: Text('已在书架', style: text, maxLines: 1, overflow: TextOverflow.ellipsis)),
-        ],
+    final action = Tooltip(
+      message: cancel == null ? searchLabel : '取消搜索',
+      child: FilledButton.tonal(
+        style: FilledButton.styleFrom(padding: padding),
+        onPressed: cancel ?? search,
+        child: Text(cancel == null ? searchLabel : cancelLabel),
       ),
+    );
+    return LayoutBuilder(
+      builder: (context, box) {
+        final theme = Theme.of(context);
+        // CampusSearchField 前缀连间距占 48，空框末端还要计入 Material 3 描边的 gapPadding。
+        final hintStyle = theme.textTheme.bodyLarge!.merge(theme.inputDecorationTheme.hintStyle);
+        final fieldWidth = campusTextWidth(context, hint, style: hintStyle) +
+            kMinInteractiveDimension + CampusGap.large + const OutlineInputBorder().gapPadding;
+        // 按钮内的 Material 自设文字样式，不继承外层字距。切换为取消时保持原排布。
+        final buttonStyle = FilledButtonTheme.of(context).style?.textStyle?.resolve(const {})?.copyWith(inherit: false) ??
+            theme.textTheme.labelLarge;
+        final buttonWidth = math.max(
+          campusTextWidth(context, searchLabel, style: buttonStyle),
+          campusTextWidth(context, cancelLabel, style: buttonStyle),
+        ) + padding.horizontal;
+        if (box.maxWidth < fieldWidth + CampusGap.small + buttonWidth) {
+          return Column(crossAxisAlignment: CrossAxisAlignment.stretch, spacing: CampusGap.small, children: [field, action]);
+        }
+        return Row(spacing: CampusGap.small, children: [Expanded(child: field), action]);
+      },
     );
   }
 
@@ -269,7 +259,7 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
               path: path,
               title: item.title,
               plainPlaceholder: directory,
-              semanticLabel: [if (directory) '目录', item.title, if (inLibrary) '已在书架'].join('，'),
+              semanticLabel: [if (directory) '目录', item.title, if (inLibrary) _LibraryBadge.label].join('，'),
               onTap: open,
             )
           : directory && path == null
@@ -295,13 +285,13 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
               ),
             ),
             PositionedDirectional(
-              start: CampusGap.tight + CampusGap.hairline,
-              top: CampusGap.tight + CampusGap.hairline,
-              end: CampusGap.tight + CampusGap.hairline,
+              start: _LibraryBadge.inset,
+              top: _LibraryBadge.inset,
+              end: _LibraryBadge.inset,
               child: IgnorePointer(
                 child: Align(
                   alignment: AlignmentDirectional.centerStart,
-                  child: ExcludeSemantics(child: _status(grid: true, busy: opening)),
+                  child: ExcludeSemantics(child: _LibraryBadge(busy: opening)),
                 ),
               ),
             ),
@@ -327,7 +317,7 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
     final action = directory
         ? const CampusIcon(CampusIcons.next)
         : inLibrary
-        ? _status(grid: false, busy: opening)
+        ? _LibraryBadge(busy: opening)
         : OutlinedButton.icon(
             onPressed: add,
             style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium)),
@@ -356,6 +346,53 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+// [人工决策-2026-12-22 17:43:19] 目录和搜源共用主色实底标签，对勾表示已收藏，压在封面上也要保持可读。
+class _LibraryBadge extends StatelessWidget {
+  const _LibraryBadge({required this.busy});
+
+  final bool busy;
+  static const label = '已在书架';
+  static const inset = CampusGap.tight + CampusGap.hairline;
+  static const _padding = EdgeInsets.symmetric(horizontal: inset, vertical: CampusGap.hairline);
+  static const _iconSize = 14.0;
+  static const _spacing = CampusGap.hairline;
+
+  static TextStyle _style(BuildContext context) => Theme.of(context).textTheme.bodyMedium!.copyWith(
+    color: CampusPalette.of(context).primary,
+    fontSize: CampusFontSize.secondary,
+    fontWeight: FontWeight.w600,
+    height: 1.2,
+  );
+
+  static double gridWidth(BuildContext context) =>
+      campusTextWidth(context, label, style: _style(context)) + _iconSize + _spacing + _padding.horizontal + inset * 2;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = _style(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: campusSurfaceFill(context, selected: true, solid: true),
+        borderRadius: BorderRadius.circular(inset),
+      ),
+      child: Padding(
+        padding: _padding,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: _spacing,
+          children: [
+            if (busy)
+              CampusLoader(size: _iconSize, color: style.color)
+            else
+              CampusIcon(CampusIcons.check, size: _iconSize, color: style.color),
+            Flexible(child: Text(label, style: style)),
+          ],
+        ),
       ),
     );
   }
@@ -606,7 +643,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
       _filter = result.$1;
       _sourceFilters = result.$2;
     });
-    if (reload) _browse(submit: false);
+    if (reload) _browse();
   }
 
   Widget _header(bool enabled) => Padding(
@@ -623,12 +660,12 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
               if (value == _latest) return;
               _latest = value;
               _filter = _filter.copyWith(sort: '');
-              _browse(submit: false);
+              _browse();
             },
           ),
           const SizedBox(height: CampusGap.small),
         ],
-        catalogSearch(_search, enabled ? _browse : null, enabled: enabled),
+        catalogSearch(_search, enabled ? () => _browse(submit: true) : null, enabled: enabled),
       ],
     ),
   );
@@ -708,7 +745,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
     }
   }
 
-  void _browse({String? next, bool previous = false, bool submit = true}) {
+  void _browse({String? next, bool previous = false, bool submit = false}) {
     FocusScope.of(context).unfocus();
     setState(() {
       clearCatalogChanges();
@@ -722,10 +759,12 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
       } else {
         _back.clear();
         _cursor = widget.directory?.navigationCursor;
-        // 换榜和筛选只沿用已提交的搜索，不把输入中的文字发给图源。
-        if (submit) _query = _search.text.trim();
+        // 翻页、换榜和筛选沿用已提交的查询，只有主动搜索才读取并整理草稿。
+        if (submit) {
+          _query = _search.text.trim();
+          _search.text = _query;
+        }
       }
-      if (submit) _search.text = _query;
       _page = _load()..ignore();
     });
   }
@@ -754,8 +793,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
     return SliverLayoutBuilder(
       builder: (context, constraints) {
         const gap = CampusGap.small;
-        final style = Theme.of(context).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600);
-        final width = campusTextWidth(context, '已在书架', style: style) + 16 + CampusGap.hairline + gap * 3;
+        final width = _LibraryBadge.gridWidth(context);
         final columns = ((constraints.crossAxisExtent + gap) / (width + gap)).floor().clamp(1, 3);
         return SliverGrid.builder(
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(

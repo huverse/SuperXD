@@ -23,6 +23,7 @@ import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
@@ -661,6 +662,23 @@ Widget mangaSourceInput(
   void select(String next) => update(() => change(next));
   final label = field.sensitive ? '${field.label}（敏感）' : field.label;
   final input = switch (field.type) {
+    MangaPluginPreferenceType.toggle when filters => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: CampusGap.tight,
+      children: [
+        Text(label, style: Theme.of(context).textTheme.titleMedium),
+        CampusSegmented<String>(
+          values: const ['', 'true', 'false'],
+          selected: value,
+          label: (v) => switch (v) {
+            'true' => '开',
+            'false' => '关',
+            _ => '不限',
+          },
+          onSelected: select,
+        ),
+      ],
+    ),
     MangaPluginPreferenceType.toggle => CampusSwitchTile(
       contentPadding: EdgeInsets.zero,
       title: Text(label),

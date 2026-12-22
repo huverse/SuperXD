@@ -244,6 +244,7 @@ void main() {
     await tester.see(find.text('已在书架'));
     expect(tester.widget<MangaCoverTile>(cover).path, book.coverPath);
     expect(tester.widget<MangaCoverTile>(cover).title, book.title);
+    expect(find.bySemanticsLabel('${book.title}，已在书架'), findsOneWidget);
     expect(tester.getSize(cover).aspectRatio, closeTo(2 / 3, .001));
     final delegate = tester.widget<SliverGrid>(find.byType(SliverGrid)).gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
     expect(delegate.crossAxisCount, 3);
@@ -520,8 +521,10 @@ void main() {
     await tester.tapWhenReady(find.byTooltip('返回'));
     await tester.see(find.byTooltip('加入书架'));
     expect(find.text('已在书架'), findsNothing);
+    expect(find.bySemanticsLabel('$_title，已在书架'), findsNothing);
     await tester.tapWhenReady(find.byTooltip('加入书架'));
     await tester.see(find.text('已在书架'));
+    expect(find.bySemanticsLabel('$_title，已在书架'), findsOneWidget);
     await tester.tapWhenReady(find.byTooltip('切换列表'));
     await tester.see(find.text('已在书架'));
     expect((await tester.resolve(workspace.library())).single.title, _title);
