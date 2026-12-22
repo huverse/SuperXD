@@ -141,6 +141,59 @@ void main() {
     });
   });
 
+  for (final started in [false, true]) {
+    testWidgets('分栏${started ? "已开始拖动" : "按住未动"}时另一指进入多选，原指针不能切栏', (tester) async {
+      final pages = PageController(initialPage: 1);
+      addTearDown(pages.dispose);
+      var locked = false;
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          body: StatefulBuilder(builder: (_, setState) => Column(children: [
+            IgnorePointer(
+              ignoring: locked,
+              child: MangaTabs(
+                labels: const ['图源', '扩展', '迁移'],
+                selected: 1,
+                equal: true,
+                progress: pages,
+                onSelected: pages.jumpToPage,
+              ),
+            ),
+            TextButton(onPressed: () => setState(() => locked = true), child: const Text('多选')),
+            Expanded(child: PageView(
+              controller: pages,
+              physics: locked ? const NeverScrollableScrollPhysics() : null,
+              children: const [SizedBox(), SizedBox(), SizedBox()],
+            )),
+          ])),
+        ),
+      ));
+      final finger = await tester.startGesture(tester.getCenter(_tab('扩展')));
+      if (started) {
+        await finger.moveBy(const Offset(36, 0));
+        await tester.pump();
+        expect(pages.page, inExclusiveRange(1, 1.5));
+      }
+      await tester.tap(find.text('多选'));
+      await tester.pump();
+      expect(locked, isTrue);
+      var restarted = false;
+      final scrolling = pages.position.isScrollingNotifier;
+      scrolling.addListener(() {
+        if (scrolling.value) restarted = true;
+      });
+      await finger.moveTo(tester.getCenter(_tab('迁移')));
+      await tester.pumpAndSettle();
+      expect(restarted, isFalse);
+      expect(scrolling.value, isFalse);
+      expect(pages.page, closeTo(1, .001));
+      await finger.up();
+      await tester.pumpAndSettle();
+      expect(pages.page, closeTo(1, .001));
+    });
+  }
+
   testWidgets('浏览三子栏各自保留位置，重选底栏只滚动当前子栏', (tester) async {
     await _withEmptyLibrary(tester, () async {
       await tester.tapWhenReady(_navigation('浏览'));
