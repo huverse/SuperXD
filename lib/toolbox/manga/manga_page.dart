@@ -637,6 +637,7 @@ class _MangaHomeState extends State<_MangaHome> {
       onPopInvokedWithResult: (popped, _) {
         if (popped || _clearing) return;
         if (_section == _Section.updates && (_updates.currentState?.closeSelection() ?? false)) return;
+        if (_section == _Section.browse && (_browseKey.currentState?.closeSelection() ?? false)) return;
         if (_editing) {
           _back();
         } else {

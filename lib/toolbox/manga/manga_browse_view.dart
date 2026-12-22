@@ -83,6 +83,7 @@ typedef _Sources = ({
 class MangaBrowseViewState extends State<MangaBrowseView> {
   final _pages = PageController(keepPage: false);
   final _extensions = ScrollController();
+  final _extensionsPage = GlobalKey<MangaExtensionsPageState>();
   final _migration = ScrollController();
   int _tab = 0;
   // null 跟随设置，空串为本次浏览临时放开全部语言。
@@ -102,6 +103,8 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     2 => _migration,
     _ => widget.controller,
   };
+
+  bool closeSelection() => _tab == 1 && (_extensionsPage.currentState?.closeSelection() ?? false);
 
   @override
   void dispose() {
@@ -729,6 +732,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
         },
       )),
       _BrowsePanel(child: MangaExtensionsPage(
+        key: _extensionsPage,
         runtime: widget.runtime, service: _service, controller: _extensions, active: widget.active && _tab == 1,
         incognito: widget.incognito, onSources: () => _select(0),
       )),
