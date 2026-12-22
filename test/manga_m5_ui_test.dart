@@ -10,6 +10,7 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
@@ -54,6 +55,10 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   int pulls = 0;
   MangaMaintenancePreferences prefs = const MangaMaintenancePreferences();
   final backups = <MangaAutoBackupEntry>[];
+  MangaBackupWarning? backupWarning;
+  bool mirrorRegistrationFailed = false;
+  MangaStorageMode? storage = MangaStorageMode.private;
+  String? backupWarningRevision;
   bool unreadable = false;
   int restored = 0;
   int discarded = 0;
@@ -182,7 +187,17 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   Future<MangaMaintenancePreferences> maintenancePreferences() async => prefs;
 
   @override
-  Future<void> saveMaintenancePreferences(MangaMaintenancePreferences preferences) async => prefs = preferences;
+  Future<MangaStorageLocation> storageLocation() async =>
+      MangaStorageLocation(mode: storage ?? (throw const FormatException()), backupWarningRevision: backupWarningRevision);
+
+  @override
+  Future<void> acknowledgeBackupWarning(String revision) async {
+    expect(revision, backupWarningRevision);
+    backupWarningRevision = null;
+  }
+
+  @override
+  Future<void> updateMaintenancePreferences(MangaMaintenanceEdit edit) async => prefs = edit(prefs);
 
   @override
   Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing}) async {
@@ -203,6 +218,8 @@ class _Workspace extends Fake implements MangaWorkspacePort {
       sha256: '0' * 64,
       createdAt: DateTime.utc(2026),
       bytes: 1600,
+      warning: backupWarning,
+      mirrorRegistrationFailed: mirrorRegistrationFailed,
       mangaCount: 3,
       chapterCount: 24,
     );
@@ -265,15 +282,15 @@ void main() {
     addTearDown(service.dispose);
   });
 
-  Future<void> open(WidgetTester tester, Widget page, {bool narrow = false}) async {
+  Future<void> open(WidgetTester tester, Widget page, {bool narrow = false, bool extreme = false}) async {
     tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = narrow ? const Size(360, 740) : const Size(432, 960);
+    tester.view.physicalSize = extreme ? const Size(320, 640) : narrow ? const Size(360, 740) : const Size(432, 960);
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
       MaterialApp(
         theme: campusTheme(),
         builder: (context, child) => MediaQuery(
-          data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(narrow ? 1.3 : 1)),
+          data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(extreme ? 2 : narrow ? 1.3 : 1)),
           child: child!,
         ),
         home: page,
@@ -438,6 +455,89 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('2027-01-03'), findsOneWidget);
     expect(find.textContaining('1 分 2 秒，15 页，完成 2 章'), findsOneWidget);
+  });
+
+  testWidgets('外部备份在立即创建与自动开关附近均披露未加密内容，窄屏大字可操作', (tester) async {
+    workspace.storage = MangaStorageMode.external;
+    await open(tester, MangaMaintenancePage(service: service), extreme: true);
+    expect(find.text('立即创建私有备份'), findsNothing);
+    final notice = find.textContaining('副本未加密，可能含阅读历史、追踪和笔记');
+    expect(notice.first.hitTestable(), findsOneWidget);
+    await tap(tester, '立即创建备份');
+    expect(workspace.backups, hasLength(1));
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    final toggle = find.text('自动备份并保存外部副本');
+    await tester.scrollUntilVisible(toggle, 220, scrollable: find.byType(Scrollable).first);
+    await tester.pumpAndSettle();
+    expect(notice.last.hitTestable(), findsOneWidget);
+    await tap(tester, '自动备份并保存外部副本');
+    expect(workspace.prefs.autoBackup, isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('维护页提示外部副本归属未确认，核对后可解除提醒', (tester) async {
+    workspace.storage = MangaStorageMode.external;
+    workspace.backupWarningRevision = 'pending';
+    await open(tester, MangaMaintenancePage(service: service));
+    final warning = find.textContaining('有未确认的外部副本');
+    expect(warning, findsOneWidget);
+    await tap(tester, '已核对，解除提醒');
+    expect(warning, findsNothing);
+    expect(workspace.backupWarningRevision, isNull);
+  });
+
+  testWidgets('目录状态读取失败仍提示可能生成外部副本且允许关闭自动备份', (tester) async {
+    workspace.storage = null;
+    workspace.prefs = const MangaMaintenancePreferences(autoBackup: true);
+    await open(tester, MangaMaintenancePage(service: service));
+    expect(find.textContaining('无法核对存储位置'), findsOneWidget);
+    expect(find.textContaining('副本未加密'), findsWidgets);
+    await tap(tester, '立即创建备份');
+    expect(workspace.backups, hasLength(1));
+    expect(find.text('私有备份已创建，暂无法核对外部目录'), findsOneWidget);
+    expect(find.textContaining('请在 autobackup/ 核对外部副本'), findsNothing);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await tap(tester, '自动备份');
+    expect(workspace.prefs.autoBackup, isFalse);
+  });
+
+  testWidgets('维护页改 Wi-Fi 时保留页面打开后写入的维护结果和其他设置', (tester) async {
+    await open(tester, MangaMaintenancePage(service: service));
+    final latest = workspace.prefs.copyWith(
+      lastBackupAt: DateTime.utc(2026, 12, 21),
+      lastTrackAt: DateTime.utc(2026, 12, 20),
+      lastUpdateAt: DateTime.utc(2026, 12, 19),
+      lastSummary: '后台已完成维护',
+      backupKeepCount: 7,
+    );
+    workspace.prefs = latest;
+    await tap(tester, '仅 Wi-Fi');
+    expect(workspace.prefs.toJson(), latest.copyWith(wifiOnly: false).toJson());
+    expect(find.text('后台已完成维护'), findsOneWidget);
+  });
+
+  testWidgets('私有备份提交后排程失败，显示部分成功并回读备份列表', (tester) async {
+    workspace.backupWarning = MangaBackupWarning.schedule;
+    await open(tester, MangaMaintenancePage(service: service));
+    await tap(tester, '立即创建私有备份');
+    expect(find.textContaining('私有备份已创建，排程更新失败'), findsOneWidget);
+    expect(find.textContaining('创建备份失败'), findsNothing);
+    expect(workspace.backups, hasLength(1));
+    expect(find.text('3 本，24 章，2 KiB'), findsOneWidget);
+  });
+
+  testWidgets('外部副本登记失败和排程失败同时提示，保留已创建的私有备份', (tester) async {
+    workspace.storage = MangaStorageMode.external;
+    workspace.mirrorRegistrationFailed = true;
+    workspace.backupWarning = MangaBackupWarning.schedule;
+    await open(tester, MangaMaintenancePage(service: service));
+    await tap(tester, '立即创建备份');
+    expect(find.textContaining('私有备份已创建，外部副本登记失败'), findsOneWidget);
+    expect(find.textContaining('排程更新失败'), findsOneWidget);
+    expect(find.textContaining('请在 autobackup/ 核对外部副本'), findsNothing);
+    expect(workspace.backups, hasLength(1));
   });
 
   testWidgets('备份清单损坏不阻止撤销自动追踪', (tester) async {

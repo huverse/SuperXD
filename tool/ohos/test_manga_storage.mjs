@@ -15,6 +15,8 @@ const script = stripTypeScriptTypes([await read('plugins/NativeError.ets'), sour
 const chapter = ['downloads', '合成图源', '测试漫画', '第01话.cbz'];
 const backup = ['autobackup', 'auto_1_1234abcd.tachibk'];
 const localPage = ['local', '测试漫画', '第02话', '001.jpg'];
+const notPublished = 'STORAGE_NOT_PUBLISHED';
+const unconfirmed = 'STORAGE_UNCONFIRMED';
 
 const setup = async testContext => {
   const sandbox = await filesystem.mkdtemp(join(tmpdir(), 'superxd-manga-'));
@@ -68,6 +70,16 @@ const setup = async testContext => {
     async mkdir(path, recursive = false) { await filesystem.mkdir(path, { recursive }); },
     async rmdir(path) { await filesystem.rm(path, { recursive: true }); },
     rename: filesystem.rename,
+    async moveFile(source, target, mode) {
+      assert.equal(mode, 1);
+      try {
+        await filesystem.link(source, target);
+      } catch (error) {
+        if (error.code === 'EEXIST') error.code = 13900015;
+        throw error;
+      }
+      await filesystem.unlink(source);
+    },
     unlink: filesystem.unlink,
     async listFile(path, { listNum }) { return (await filesystem.readdir(path)).slice(0, listNum); },
     async readText(path) { return filesystem.readFile(path, 'utf8'); },
@@ -131,11 +143,11 @@ const setup = async testContext => {
   const attach = () => {
     const plugin = new Plugin();
     plugin.onAttachedToEngine({ getBinaryMessenger() {}, getApplicationContext: () => ability });
-    return (method, args = {}) => new Promise((resolve, reject) => {
+    return (method, args = {}, expectedError = 'MANGA_STORAGE') => new Promise((resolve, reject) => {
       plugin.onMethodCall({ method, argument: key => args[key] ?? null }, {
         success: value => resolve(structuredClone(value)),
         error(code, message, details) {
-          assert.equal(code, 'MANGA_STORAGE');
+          assert.equal(code, expectedError);
           assert.equal(details, null);
           assert.doesNotMatch(message, /\/|测试漫画|\.cbz|\.tachibk/);
           reject(new Error(code));
@@ -145,7 +157,7 @@ const setup = async testContext => {
     });
   };
   testContext.after(() => assert.equal(handles.size, 0));
-  return { call: attach(), attach, state, options, root, base, config, sourcePath, cachePath, chunks };
+  return { call: attach(), attach, state, options, root, base, config, sourcePath, cachePath, chunks, fileIo };
 };
 
 test('前后台注册漫画存储通道', async () => {
@@ -259,6 +271,29 @@ test('写入目录和归档，分层枚举、计量、分块缓存与下载和�
   assert.equal(await call('exists', { relativePath: localPage }), true);
 });
 
+test('备份元数据在单项查询和枚举中区分真实零字节与大小未知', async context => {
+  const { call, root, fileIo } = await setup(context);
+  await call('bindAppPublicDirectory');
+  const target = join(root, ...backup);
+  await filesystem.writeFile(target, '');
+  const inspect = fileIo.lstat;
+  for (const size of [0, -1, null, undefined]) {
+    fileIo.lstat = async path => {
+      const stat = await inspect(path);
+      if (path === target && size !== 0) stat.size = size;
+      return stat;
+    };
+    const metadata = await call('statEntry', { relativePath: backup });
+    assert.equal(metadata.size, size === 0 ? 0 : -1);
+    const rows = await call('listEntries', { relativePath: ['autobackup'] });
+    assert.deepEqual(rows, [metadata]);
+    for (const relativePath of [backup, ['autobackup']]) {
+      if (size === 0) assert.equal(await call('measureBytes', { relativePath }), 0);
+      else await assert.rejects(call('measureBytes', { relativePath }), { message: 'MANGA_STORAGE' });
+    }
+  }
+});
+
 test('拒绝根、本地源、越界操作和非法片段，保护用户原件', async context => {
   const { call, root, base, sourcePath, cachePath } = await setup(context);
   await call('bindAppPublicDirectory');
@@ -279,14 +314,14 @@ test('拒绝根、本地源、越界操作和非法片段，保护用户原件',
   for (const name of ['..', '.', '', '../local', 'a/b', 'a\\b', 'line\nfeed', 'nul\0char']) {
     const relativePath = ['downloads', name, 'chapter.cbz'];
     await assert.rejects(call('deleteEntry', { relativePath }));
-    await assert.rejects(call('writeFile', { relativePath, sourcePath }));
+    await assert.rejects(call('writeFile', { relativePath, sourcePath }, notPublished));
     await assert.rejects(call('exists', { relativePath }));
   }
-  await assert.rejects(call('writeFile', { relativePath: ['other', 'out'], sourcePath }));
-  await assert.rejects(call('writeFile', { relativePath: chapter, sourcePath: join(root, ...localPage) }));
+  await assert.rejects(call('writeFile', { relativePath: ['other', 'out'], sourcePath }, notPublished));
+  await assert.rejects(call('writeFile', { relativePath: chapter, sourcePath: join(root, ...localPage) }, notPublished));
   const privateDatabase = join(base, 'manga.db');
   await filesystem.writeFile(privateDatabase, 'private');
-  await assert.rejects(call('writeFile', { relativePath: chapter, sourcePath: privateDatabase }));
+  await assert.rejects(call('writeFile', { relativePath: chapter, sourcePath: privateDatabase }, notPublished));
   await assert.rejects(call('copyToCache', { relativePath: localPage, cachePath: sourcePath }));
   await assert.rejects(call('copyToCache', { relativePath: localPage, cachePath: cachePath + '/../outside' }));
   assert.equal(await filesystem.readFile(sourcePath, 'utf8'), 'download');
@@ -304,7 +339,7 @@ test('符号链接不能跳出目录，根被移走后状态保留为外部但�
   assert.equal(await call('measureBytes', { relativePath: ['downloads'] }), 0);
   await assert.rejects(call('deleteEntry', { relativePath }));
   await assert.rejects(call('statEntry', { relativePath }));
-  await assert.rejects(call('writeFile', { relativePath, sourcePath }));
+  await assert.rejects(call('writeFile', { relativePath, sourcePath }, notPublished));
   await assert.rejects(call('copyToCache', { relativePath, cachePath }));
   assert.equal(await filesystem.readFile(sourcePath, 'utf8'), 'private');
   await filesystem.writeFile(join(root, ...backup), 'backup');
@@ -329,8 +364,189 @@ test('短写拒绝发布，清理临时文件', async context => {
   await filesystem.mkdir(join(base, 'staging'));
   await filesystem.writeFile(sourcePath, 'content');
   state.shortWrite = true;
-  await assert.rejects(call('writeFile', { sourcePath, relativePath: chapter }));
+  await assert.rejects(call('writeFile', { sourcePath, relativePath: chapter }, notPublished), { message: notPublished });
   assert.deepEqual(await filesystem.readdir(join(root, ...chapter.slice(0, -1))), []);
+});
+
+for (const stage of ['失权', '首次判空', '暂存短写', '末次判空']) {
+  test(`备份在${stage}时失败，未发起发布并清理暂存`, async context => {
+    const { call, root, base, state, fileIo, chunks } = await setup(context);
+    await call('bindAppPublicDirectory');
+    const sourcePath = join(base, ...backup);
+    await filesystem.mkdir(dirname(sourcePath));
+    await filesystem.writeFile(sourcePath, 'backup');
+    const target = join(root, ...backup);
+    state.writable = stage !== '失权';
+    state.shortWrite = stage === '暂存短写';
+    const inspect = fileIo.lstat;
+    let queries = 0;
+    fileIo.lstat = async path => {
+      if (path === target) {
+        queries++;
+        if ((stage === '首次判空' && queries === 1) || (stage === '末次判空' && queries === 2)) {
+          throw Object.assign(new Error('query'), { code: 13900042 });
+        }
+      }
+      return inspect(path);
+    };
+    let moved = false;
+    fileIo.moveFile = async () => { moved = true; };
+    await assert.rejects(call('writeFile', { sourcePath, relativePath: backup }, notPublished),
+      { message: notPublished });
+    assert.equal(moved, false);
+    assert.equal(queries, stage === '失权' ? 0 : stage === '末次判空' ? 2 : 1);
+    assert.deepEqual(chunks, stage === '暂存短写' || stage === '末次判空' ? [6] : []);
+    assert.deepEqual(await filesystem.readdir(dirname(target)), []);
+  });
+}
+
+const trackCleanup = (fileIo, folder, cleanupFails) => {
+  const cleanup = folder ? 'rmdir' : 'unlink';
+  const remove = fileIo[cleanup];
+  const attempts = [];
+  fileIo[cleanup] = async path => {
+    attempts.push(path);
+    if (cleanupFails) throw Object.assign(new Error('cleanup'), { code: 13900012 });
+    await remove(path);
+  };
+  return attempts;
+};
+
+for (const operation of ['write', 'moveFile', 'rename']) {
+  for (const cleanupFails of [false, true]) {
+    const expected = cleanupFails ? unconfirmed : 'STORAGE_CONFLICT';
+    test(`${operation} 遇同名同内容原件，暂存清理${cleanupFails ? '失败' : '成功'}返回 ${expected}`, async context => {
+      const { call, root, base, fileIo } = await setup(context);
+      await call('bindAppPublicDirectory');
+      const folder = operation === 'rename';
+      const relativePath = folder ? localPage.slice(0, 2) : backup;
+      const sourcePath = folder ? join(base, 'local_import', localPage[1]) : join(base, ...backup);
+      const content = path => folder ? join(path, 'cover.jpg') : path;
+      await filesystem.mkdir(dirname(content(sourcePath)), { recursive: true });
+      await filesystem.writeFile(content(sourcePath), 'backup');
+      const target = join(root, ...relativePath);
+      const original = fileIo[operation];
+      let originalInode;
+      fileIo[operation] = async (...args) => {
+        if (folder) await filesystem.mkdir(target);
+        await filesystem.writeFile(content(target), 'backup', { flag: 'wx' });
+        originalInode = (await filesystem.stat(target)).ino;
+        if (folder) throw Object.assign(new Error('occupied'), { code: 13900032 });
+        return original(...args);
+      };
+      const attempts = trackCleanup(fileIo, folder, cleanupFails);
+      await assert.rejects(call(folder ? 'writeDirectory' : 'writeFile', { sourcePath, relativePath }, expected),
+        { message: expected });
+      assert.equal((await filesystem.stat(target)).ino, originalInode);
+      assert.equal(await filesystem.readFile(content(target), 'utf8'), 'backup');
+      assert.equal(attempts.length, 1);
+      const [temporary] = attempts;
+      assert.match(temporary, /\/\.manga-[^/]+$/);
+      if (cleanupFails) {
+        assert.equal(await filesystem.readFile(content(temporary), 'utf8'), 'backup');
+      } else {
+        assert.deepEqual(await filesystem.readdir(dirname(target)), [relativePath[1]]);
+      }
+    });
+  }
+}
+
+for (const operation of ['moveFile', 'rename']) {
+  for (const cleanupFails of [false, true]) {
+    const expected = cleanupFails ? unconfirmed : notPublished;
+    test(`${operation} 自身失败，原位暂存清理${cleanupFails ? '失败' : '成功'}返回 ${expected}`, async context => {
+      const { call, root, base, fileIo } = await setup(context);
+      await call('bindAppPublicDirectory');
+      const folder = operation === 'rename';
+      const relativePath = folder ? localPage.slice(0, 2) : backup;
+      const sourcePath = folder ? join(base, 'local_import', localPage[1]) : join(base, ...backup);
+      const source = folder ? join(sourcePath, 'cover.jpg') : sourcePath;
+      await filesystem.mkdir(dirname(source), { recursive: true });
+      await filesystem.writeFile(source, 'content');
+      let staged;
+      fileIo[operation] = async temporary => {
+        staged = temporary;
+        throw Object.assign(new Error('move'), { code: 13900042 });
+      };
+      const attempts = trackCleanup(fileIo, folder, cleanupFails);
+      await assert.rejects(call(folder ? 'writeDirectory' : 'writeFile', { sourcePath, relativePath }, expected),
+        { message: expected });
+      assert.match(staged, /\/\.manga-[^/]+$/);
+      assert.deepEqual(attempts, [staged]);
+      await assert.rejects(filesystem.access(join(root, ...relativePath)), { code: 'ENOENT' });
+      if (cleanupFails) {
+        assert.equal(await filesystem.readFile(folder ? join(staged, 'cover.jpg') : staged, 'utf8'), 'content');
+      } else {
+        await assert.rejects(filesystem.access(staged), { code: 'ENOENT' });
+      }
+    });
+  }
+}
+
+for (const fault of ['复查失败', '暂存失踪', '同名原件出现', '原件替代暂存']) {
+  test(`moveFile 抛错后${fault}，归属不明时隔离且不回收任何文件`, async context => {
+    const { call, root, base, fileIo } = await setup(context);
+    await call('bindAppPublicDirectory');
+    const sourcePath = join(base, ...backup);
+    await filesystem.mkdir(dirname(sourcePath));
+    await filesystem.writeFile(sourcePath, 'backup');
+    const target = join(root, ...backup);
+    const inspect = fileIo.lstat;
+    let staged;
+    fileIo.moveFile = async temporary => {
+      staged = temporary;
+      if (fault === '同名原件出现' || fault === '原件替代暂存') await filesystem.copyFile(sourcePath, target);
+      if (fault === '暂存失踪' || fault === '原件替代暂存') await filesystem.unlink(temporary);
+      throw Object.assign(new Error('move'), { code: 13900042 });
+    };
+    fileIo.lstat = async path => {
+      if (staged && fault === '复查失败' && path === target) throw new Error('query');
+      return inspect(path);
+    };
+    const attempts = [];
+    fileIo.unlink = async path => { attempts.push(path); };
+    await assert.rejects(call('writeFile', { sourcePath, relativePath: backup }, unconfirmed), { message: unconfirmed });
+    assert.ok(staged);
+    assert.deepEqual(attempts, []);
+    if (fault === '同名原件出现' || fault === '原件替代暂存') {
+      assert.equal(await filesystem.readFile(target, 'utf8'), 'backup');
+    }
+  });
+}
+
+test('备份已移动后回执丢失，保留普通错误供清单核对', async context => {
+  const { call, root, base, fileIo } = await setup(context);
+  await call('bindAppPublicDirectory');
+  const sourcePath = join(base, ...backup);
+  await filesystem.mkdir(dirname(sourcePath));
+  await filesystem.writeFile(sourcePath, 'backup');
+  const moveFile = fileIo.moveFile;
+  fileIo.moveFile = async (...args) => {
+    await moveFile(...args);
+    throw Object.assign(new Error('lost'), { code: 13900042 });
+  };
+  await assert.rejects(call('writeFile', { sourcePath, relativePath: backup }), { message: 'MANGA_STORAGE' });
+  assert.equal(await filesystem.readFile(join(root, ...backup), 'utf8'), 'backup');
+});
+
+test('目录暂存失败与改名成功后丢失回执分开报告', async context => {
+  const { call, root, base, fileIo, state } = await setup(context);
+  await call('bindAppPublicDirectory');
+  const sourcePath = join(base, 'local_import', localPage[1]);
+  await filesystem.mkdir(sourcePath, { recursive: true });
+  await filesystem.writeFile(join(sourcePath, 'cover.jpg'), 'cover');
+  const args = { sourcePath, relativePath: localPage.slice(0, 2) };
+  state.shortWrite = true;
+  await assert.rejects(call('writeDirectory', args, notPublished), { message: notPublished });
+  assert.deepEqual(await filesystem.readdir(join(root, 'local')), []);
+  state.shortWrite = false;
+  const rename = fileIo.rename;
+  fileIo.rename = async (...args) => {
+    await rename(...args);
+    throw Object.assign(new Error('lost'), { code: 13900042 });
+  };
+  await assert.rejects(call('writeDirectory', args), { message: 'MANGA_STORAGE' });
+  assert.equal(await filesystem.readFile(join(root, ...args.relativePath, 'cover.jpg'), 'utf8'), 'cover');
 });
 
 test('同名文件拒绝覆盖，导入源拒绝跨区和符号链接，手动备份只接收指定缓存中的备份包', async context => {
@@ -340,20 +556,21 @@ test('同名文件拒绝覆盖，导入源拒绝跨区和符号链接，手动�
   await filesystem.writeFile(sourcePath, 'new');
   await filesystem.mkdir(join(root, ...chapter.slice(0, -1)), { recursive: true });
   await filesystem.writeFile(join(root, ...chapter), 'original');
-  await assert.rejects(call('writeFile', { sourcePath, relativePath: chapter }));
+  await assert.rejects(call('writeFile', { sourcePath, relativePath: chapter }, 'STORAGE_CONFLICT'),
+    { message: 'STORAGE_CONFLICT' });
   assert.equal(await filesystem.readFile(join(root, ...chapter), 'utf8'), 'original');
   const book = join(base, 'local_import', '测试漫画');
   await filesystem.mkdir(book, { recursive: true });
   await filesystem.writeFile(join(book, 'cover.jpg'), 'cover');
-  await assert.rejects(call('writeDirectory', { sourcePath: book, relativePath: ['downloads', '图册'] }));
+  await assert.rejects(call('writeDirectory', { sourcePath: book, relativePath: ['downloads', '图册'] }, notPublished));
   await filesystem.symlink(sourcePath, join(book, 'chapter.cbz'));
-  await assert.rejects(call('writeDirectory', { sourcePath: book, relativePath: localPage.slice(0, 2) }));
+  await assert.rejects(call('writeDirectory', { sourcePath: book, relativePath: localPage.slice(0, 2) }, notPublished));
   assert.deepEqual(await filesystem.readdir(join(root, 'local')), []);
   const temp = join(dirname(dirname(cachePath)), 'manga_temp_1234');
   await filesystem.mkdir(temp);
   const manual = join(temp, 'manual.tachibk');
   await filesystem.writeFile(manual, 'export');
-  await assert.rejects(call('writeFile', { sourcePath: manual, relativePath: ['autobackup', 'other.txt'] }));
+  await assert.rejects(call('writeFile', { sourcePath: manual, relativePath: ['autobackup', 'other.txt'] }, notPublished));
   await call('writeFile', { sourcePath: manual, relativePath: backup });
   assert.equal(await filesystem.readFile(join(root, ...backup), 'utf8'), 'export');
 });

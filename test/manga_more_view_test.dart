@@ -1,0 +1,198 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
+import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_tracker_models.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/domain/share_card.dart';
+import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/manga/manga_categories_page.dart';
+import 'package:superxd/toolbox/manga/manga_more_view.dart';
+import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_shared_list_page.dart';
+import 'package:superxd/toolbox/manga/manga_upcoming_page.dart';
+
+import 'manga_ui_support.dart';
+import 'toolbox_test_support.dart';
+
+const _title = '合成星图与海上列车的漫长旅途（冬季特别篇）';
+
+class _Workspace extends Fake implements MangaWorkspacePort {
+  @override
+  Future<List<MangaLibraryEntry>> library({
+    MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
+    String query = '',
+    bool favorite = true,
+    bool downloadedOnly = false,
+    MihonSourceId? sourceId,
+    int? categoryId,
+    int offset = 0,
+    int limit = 100,
+  }) async => const [MangaLibraryEntry(id: 1, title: '星图')];
+
+  @override
+  Future<MangaReadingListShare> buildPublicReadingList(Iterable<int> mangaIds, {String listTitle = '我的漫画书单'}) async =>
+      MangaReadingListShare(
+        listTitle: listTitle,
+        createdAt: DateTime.utc(2025, 12, 18),
+        items: const [MangaReadingListItem(title: '星图', author: '合成作者', chapterCount: 120)],
+      );
+
+  @override
+  Future<List<MangaCategory>> categories() async => const [
+    MangaCategory(id: 1, name: _title, order: 1),
+  ];
+
+  @override
+  Future<List<MangaUpcomingEntry>> upcomingCalendar({int days = 30}) async {
+    final today = campusInstant();
+    return [MangaUpcomingEntry(mangaId: 1, title: _title, nextUpdate: today, day: today)];
+  }
+
+  @override
+  Future<int> localMangaBytes() async => 125 << 29;
+
+  @override
+  Stream<List<MangaDownloadTask>> watchDownloads() => Stream.value(const []);
+
+  @override
+  Future<MangaDownloadQuotaUsage> downloadQuota() async =>
+      const MangaDownloadQuotaUsage(quotaBytes: 128 << 30, usedBytes: 99 << 29);
+
+  @override
+  Future<MangaLibraryPreferences> preferences() async => const MangaLibraryPreferences();
+
+  @override
+  Future<MangaMaintenancePreferences> maintenancePreferences() async => const MangaMaintenancePreferences();
+
+  @override
+  Future<List<MangaTrackerAccountSummary>> trackerAccounts() async => const [];
+
+  @override
+  Future<MangaReadingHeatmap> readingHeatmap({int days = 366, DateTime? now}) async => const MangaReadingHeatmap(
+    days: [], totalDurationMs: 0, totalPagesRead: 0, totalChaptersCompleted: 0,
+    activeDays: 0, currentStreak: 0, longestStreak: 0, generatedDay: '2024-01-01',
+  );
+}
+
+void main() {
+  testWidgets('320dp 两倍字号下完整展示长分类、书单和日历书名，切换日期显示空态', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 640);
+    addTearDown(tester.view.reset);
+    final service = MangaService(workspace: _Workspace(), publisher: FakePublisher());
+    addTearDown(service.dispose);
+    final runtime = MangaTestRuntime(service);
+    final card = await service.workspace.buildPublicReadingList([1], listTitle: _title);
+    for (final page in [
+      MangaCategoriesPage(service: service),
+      MangaSharedListPage(runtime: runtime, card: card),
+      MangaUpcomingPage(service: service, runtime: runtime),
+    ]) {
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(2)),
+          child: child!,
+        ),
+        home: page,
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text(_title), findsOneWidget);
+      tester.checkMangaLayout('${page.runtimeType} 长标题');
+      if (page is MangaSharedListPage) {
+        await tester.checkMangaTarget(mangaActionButton('在全局搜源中查找'));
+        tester.checkMangaLayout('书单操作');
+      }
+    }
+    await tester.checkMangaTarget(find.ancestor(of: find.text('明天'), matching: find.byType(InkWell)));
+    await tester.tap(find.text('明天'));
+    await tester.pumpAndSettle();
+    expect(find.text('当天暂无预计更新'), findsOneWidget);
+  });
+
+  testWidgets('更多页按宽度和字号重排，概览读出完整数值，滚到底部各组摘要都不省略', (tester) async {
+    final runtime = MangaTestRuntime(MangaService(workspace: _Workspace(), publisher: FakePublisher()));
+    final controller = ScrollController();
+    addTearDown(runtime.manga.dispose);
+    addTearDown(controller.dispose);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final synced = DateTime.utc(2023, 12, 18, 3, 4);
+    final overview = MangaModuleOverview(
+      totalCount: 1234567,
+      lastExportAt: synced.millisecondsSinceEpoch,
+      lastSyncedAt: synced.millisecondsSinceEpoch,
+    );
+    final scroll = find.descendant(of: find.byType(ListView), matching: find.byType(Scrollable)).first;
+    for (final width in mangaLayoutWidths) {
+      for (final scale in mangaLayoutScales) {
+        tester.view.physicalSize = Size(width, 640);
+        await tester.pumpWidget(MaterialApp(
+          theme: campusTheme(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
+            child: child!,
+          ),
+          home: MangaMoreView(
+            service: runtime.manga,
+            runtime: runtime,
+            active: true,
+            onBack: () {},
+            onClearing: (_) {},
+            incognito: false,
+            controller: controller,
+            overview: overview,
+          ),
+        ));
+        controller.jumpTo(0);
+        await tester.pumpAndSettle();
+        for (final label in [
+          '藏书，1234567', '本地漫画，62.5 GiB', '离线缓存，49.5 GiB',
+          '上次同步，${formatCampusRelative(synced.toIso8601String())}',
+        ]) {
+          expect(find.bySemanticsLabel(label), findsOneWidget);
+        }
+        final reason = '$width dp × $scale';
+        tester.checkMangaLayout('$reason 概览');
+        for (final label in [
+          '设置', '下载队列', '分类管理', '阅读统计', '扩展仓库', '追踪服务',
+          'WebDAV 加密同步', '导入与备份', '公开书单分享', '后台维护与自动备份', '清除漫画数据',
+        ]) {
+          final row = find.ancestor(of: find.text(label), matching: find.byType(InkWell));
+          if (row.evaluate().isEmpty) {
+            await tester.scrollUntilVisible(row, 300, scrollable: scroll);
+            await tester.pumpAndSettle();
+          }
+          await tester.checkMangaTarget(row);
+          tester.checkMangaLayout('$reason $label');
+          if (label == '公开书单分享') {
+            await tester.tap(row);
+            await tester.pumpAndSettle();
+            await tester.tapWhenReady(find.text('星图'));
+            await tester.pumpAndSettle();
+            expect(find.textContaining('已选 1 / 20'), findsOneWidget);
+            await tester.checkMangaTarget(mangaActionButton('复制书单'));
+            final preview = mangaActionButton('预览');
+            await tester.checkMangaTarget(preview);
+            tester.checkMangaLayout('$reason 选书');
+            await tester.tap(preview);
+            await tester.pumpAndSettle();
+            expect(find.textContaining('我的漫画书单'), findsOneWidget);
+            tester.checkMangaLayout('$reason 公开内容预览');
+            for (var depth = 0; depth < 2; depth++) {
+              await tester.tap(find.byTooltip('关闭').last);
+              await tester.pumpAndSettle();
+            }
+          }
+        }
+        expect(find.text('清除漫画数据').hitTestable(), findsOneWidget);
+      }
+    }
+  });
+}
