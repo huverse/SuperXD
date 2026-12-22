@@ -36,6 +36,7 @@
 - manga_remote_connectors.dart 适配 Suwayomi GraphQL 与手选 REST、Komga、Kavita 并接入 OPDS。Kavita 的并发认证共用同一请求，密钥和令牌不得进入日志。
 - manga_opds.dart 读取 Atom 与 JSON 目录、同源 OpenSearch、归档和图片。XML 按事件解析，拒绝文档类型和外部实体。OPDS 归档按租约清理，整包同样受 pageLimit 限制。只保留最近一页，游标和待选目录引用各不超过 _maxItems 的两倍。
 - manga_download_queue.dart 按 downloadConcurrency 调度，仍受 MangaRemoteHttp 并发限制，优先保障阅读。队列上限见 MangaDownloadPreferences.maxTasks。启动先应用读图缓存上限再核对任务与文件，整队或单章暂停均保留已核验页，继续只唤醒已暂停任务，取消清除暂存。重启后由用户继续。外部章节发布使用图源、书名和章名。手动删除与读后删除须先核对授权和文件，成功后才清除索引。
+- manga_download_queue.dart 在串行区去重落库后、调度前发入队回执。到期删除即使没有终态任务也广播本批离线索引变化，回归见 manga_download_queue_test.dart。
 - 章节清单的请求头、解密与重组声明参与续传摘要。逐页获取动态声明，暂停后沿用已核验页的布局，发布时核验完整布局。解密密钥不入库。
 - 下载章清单与图片前按需复核 Wi-Fi。仅超时和临时网络失败退避重试，每章共用 downloadRetries 次，认证、限流、验证和写盘失败不重试。
 - 下载配额含已发布、暂存、在途页和打包副本，预留 MangaDownloadPreferences.headroomBytes。读后删除默认关闭，保护书签、已固定章节和在读租约。
