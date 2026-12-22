@@ -15,6 +15,7 @@ import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
@@ -318,13 +319,25 @@ void main() {
     expect(workspace.probes, 1);
   });
 
+  // 和扩展的只读批次进度不同，测速中的 mangaAction 必须仍能点按。
+  Future<void> stopProbe(WidgetTester tester, String label) async {
+    final text = find.text(label);
+    await tester.see(text);
+    final button = find.ancestor(of: text, matching: find.byWidgetPredicate((w) => w is ButtonStyleButton));
+    expect(tester.widget<ButtonStyleButton>(button).onPressed, isNotNull);
+    expect(find.descendant(of: button, matching: find.byType(CampusLoader)), findsOneWidget);
+    expect(button.hitTestable(), findsOneWidget);
+    await tester.tap(button);
+    await tester.pump();
+  }
+
   testWidgets('停止与退到后台都取消在途测速，恢复前台不重启', (tester) async {
     workspace.waitForCancel = true;
     await routes(tester);
     await tester.tapWhenReady(find.text('全部测速'));
     await tester.see(find.text('停止'));
     expect(tester.getSemantics(find.text('停止')), isSemantics(hasTapAction: true));
-    await tester.tap(find.text('停止'));
+    await stopProbe(tester, '停止');
     await tester.see(find.text('全部测速'));
     expect(workspace.cancelled, 1);
     await tester.tapWhenReady(find.text('全部测速'));
@@ -351,10 +364,11 @@ void main() {
     expect(tester.getSemantics(stop), isSemantics(hasTapAction: true));
     expect(workspace.failovers, 1);
     expect(workspace.cancelled, 0);
-    await tester.tap(stop);
+    await stopProbe(tester, '停止测速');
     await tester.see(find.text('重试'));
     expect(stop, findsNothing);
     expect(find.text('连接超时，请重试'), findsOneWidget);
+    expect(find.text('线路与测速'), findsOneWidget);
     expect(workspace.cancelled, 1);
     expect(workspace.failovers, 1);
     expect(workspace.current, _primary);
@@ -425,11 +439,16 @@ void main() {
     expect(workspace.reads, [_primary]);
   });
 
-  testWidgets('图源体检仅在点击时启动，点行内延迟直达线路面板', (tester) async {
+  testWidgets('图源体检仅在点击时启动，行内显示延迟，从图源操作进入线路与测速', (tester) async {
     await open(tester, catalog: false);
     await tester.tapWhenReady(find.byTooltip('图源体检'));
-    await tester.tapWhenReady(find.text('142 ms'));
+    final row = find.byKey(ValueKey(_source.instanceId));
+    await tester.see(find.descendant(of: row, matching: find.text('142 ms')));
+    expect(find.byType(MangaRouteSheet), findsNothing);
+    await tester.tapWhenReady(find.descendant(of: row, matching: find.byTooltip('图源操作')));
+    await tester.tapWhenReady(find.text('线路与测速'));
     await tester.see(find.byType(MangaRouteSheet));
+    expect(find.text('API 线路'), findsOneWidget);
     expect(workspace.checks, 1);
     expect(workspace.probes, 0);
     expect(workspace.reads, isEmpty);

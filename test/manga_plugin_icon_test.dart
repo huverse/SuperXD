@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
@@ -13,6 +14,7 @@ import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:superxd/device/manga_signed_verifier.dart';
 import 'package:superxd/device/signed_content.dart';
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
@@ -31,6 +33,7 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_brand_icons.dart';
 import 'package:superxd/toolbox/manga/manga_plugin_icon.dart';
+import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 import 'content_signing_support.dart';
 import 'manga_native_image_support.dart';
@@ -116,6 +119,49 @@ Future<Directory> _temporaryDirectory() async {
   final root = await Directory.systemTemp.createTemp('manga-icon-');
   addTearDown(() => root.delete(recursive: true));
   return root;
+}
+
+// 白底主体与黑色投影都写入 PNG，阈值由真实解码后的 alpha 判定。
+Uint8List _iconPng(int side, int Function(int x, int y) alpha) => mangaTestPng(side, side, (sink) {
+  for (var y = 0; y < side; y++) {
+    final row = Uint8List(1 + 4 * side);
+    for (var x = 0; x < side; x++) {
+      final a = alpha(x, y);
+      final offset = 1 + x * 4;
+      if (a >= 128) row.fillRange(offset, offset + 3, 255);
+      row[offset + 3] = a;
+    }
+    sink.add(row);
+  }
+});
+
+Uint8List _circlePng() => _iconPng(48, (x, y) {
+  final dx = x - 23.5, dy = y - 23.5;
+  return dx * dx + dy * dy <= 24 * 24 ? 255 : 0;
+});
+
+// 只控制开始时刻，仍由真正的探测器解码、缓存并释放像素。
+class _DelayedProbe extends MangaIconProbe {
+  final pending = <String, Completer<void>>{};
+
+  @override
+  Future<MangaIconMetrics> read(String path) async {
+    final start = pending[path] = Completer<void>();
+    await start.future;
+    return super.read(path);
+  }
+}
+
+List<ui.Image> _watchImages({void Function(int live)? onCreate}) {
+  final images = <ui.Image>[];
+  final previous = ui.Image.onCreate;
+  ui.Image.onCreate = (image) {
+    previous?.call(image);
+    images.add(image);
+    onCreate?.call(images.where((item) => !item.debugDisposed).length);
+  };
+  addTearDown(() => ui.Image.onCreate = previous);
+  return images;
 }
 
 void main() {
@@ -445,6 +491,248 @@ void main() {
     expect(calls, isEmpty);
   });
 
+  group('MangaIconProbe', () {
+    late Directory root;
+    setUp(() async {
+      root = await _temporaryDirectory();
+      MangaIconProbe.reset();
+    });
+    tearDown(MangaIconProbe.reset);
+
+    String write(String name, Uint8List bytes) {
+      final file = File('${root.path}/$name.png')..writeAsBytesSync(bytes);
+      return file.path;
+    }
+
+    test('白底满幅不缩小，淡投影不计入主体，alpha 128 计入而 127 不计入', () async {
+      final full = await MangaIconProbe.measure(write('full', _iconPng(48, (_, _) => 255)));
+      expect(full.scale, 1.0);
+      expect(full.shift, Offset.zero);
+      expect(full.content, const Size.square(1));
+      expect(full.hairline, isTrue);
+
+      final shadow = await MangaIconProbe.measure(write('shadow', _iconPng(48, (x, y) => x < 47 && y < 46 ? 255 : 24)));
+      expect(shadow.scale, closeTo(48 / 47, 1e-9));
+      expect(shadow.shift.dx, closeTo(.5 / 47, 1e-9));
+      expect(shadow.shift.dy, closeTo(1 / 47, 1e-9));
+      expect(shadow.content.height, closeTo(46 / 47, 1e-9));
+      expect(shadow.hairline, isTrue);
+
+      // 主体占边长的 83.33%，且左、上留白分别是 1、3 像素。
+      final inset = _iconPng(48, (x, y) => x >= 1 && x <= 40 && y >= 3 && y <= 42 ? 128 : 127);
+      final measured = await MangaIconProbe.measure(write('inset', inset));
+      expect(measured.scale, 1.2);
+      expect(measured.shift.dx, closeTo(3 / 40, 1e-9));
+      expect(measured.shift.dy, closeTo(1 / 40, 1e-9));
+      expect(measured.hairline, isTrue);
+
+      final tiny = await MangaIconProbe.measure(write('tiny', _iconPng(48, (x, y) => x < 12 && y < 8 ? 255 : 0)));
+      expect(tiny.scale, 1.22);
+      expect(tiny.content.width, closeTo(12 * 1.22 / 48, 1e-9));
+      expect(tiny.content.height, closeTo(8 * 1.22 / 48, 1e-9));
+    });
+
+    test('按主体包围盒计算覆盖率，88% 画线，87% 与圆形不画线', () async {
+      for (final holes in [12, 13]) {
+        // 只掏空内部，不改变 10×10 包围盒。
+        final bytes = _iconPng(20, (x, y) {
+          if (x >= 10 || y >= 10) return 0;
+          return x >= 1 && x <= 8 && y >= 1 && (y - 1) * 8 + x <= holes ? 0 : 255;
+        });
+        final result = await MangaIconProbe.measure(write('coverage-$holes', bytes));
+        expect(result.hairline, holes == 12);
+      }
+      final circle = await MangaIconProbe.measure(write('circle', _circlePng()));
+      expect(circle.scale, 1);
+      expect(circle.hairline, isFalse);
+    });
+
+    test('超大图等比缩至最长边 48，小图不放大，透明图提前返回也释放像素', () async {
+      final images = _watchImages();
+      final wide = await MangaIconProbe.measure(write('wide', mangaStrip(3072, 1536)));
+      expect(wide.content, const Size(1, .5));
+      final blank = await MangaIconProbe.measure(write('blank', _iconPng(13, (_, _) => 0)));
+      expect(blank.scale, 1);
+      expect(blank.hairline, isFalse);
+      expect(images.map((image) => (image.width, image.height)), [(48, 24), (13, 13)]);
+      expect(images.every((image) => image.debugDisposed), isTrue);
+    });
+
+    test('损坏 PNG 和缺失文件静默按原样展示，不污染缓存或占住队列', () async {
+      final previous = campusLog;
+      final logs = <String>[];
+      campusLog = logs.add;
+      addTearDown(() => campusLog = previous);
+      final broken = write('broken', _png.sublist(0, 12));
+      final probe = MangaIconProbe.instance;
+      for (final path in [broken, '${root.path}/missing.png']) {
+        final result = await probe.read(path);
+        expect(result.scale, 1.0);
+        expect(result.shift, Offset.zero);
+        expect(result.content, const Size.square(1));
+        expect(result.hairline, isFalse);
+        expect(probe.peek(path), isNull);
+      }
+      expect(logs, everyElement(contains('action=measureIcon')));
+      expect(logs, hasLength(2));
+      write('broken', _iconPng(24, (_, _) => 255));
+      expect((await probe.read(broken)).hairline, isTrue);
+      expect(probe.cached, 1);
+    });
+
+    test('同路径复用进行中和排队的任务，九条路径只放行四条，完成后回收所有像素', () async {
+      final probe = MangaIconProbe.instance;
+      final bytes = _iconPng(16, (_, _) => 255);
+      final paths = [for (var i = 0; i < 9; i++) write('job-$i', bytes)];
+      final counts = <int>[];
+      final images = _watchImages(onCreate: counts.add);
+      // 同一轮内提交，不在断言队列深度前让出事件循环。
+      final jobs = paths.map(probe.read).toList();
+      expect(probe.read(paths.first), same(jobs.first));
+      expect(probe.read(paths.last), same(jobs.last));
+      expect(probe.queued, 5);
+      final results = await Future.wait(jobs);
+      expect(results.every((metrics) => metrics.hairline), isTrue);
+      expect(probe.queued, 0);
+      expect(probe.cached, 9);
+      expect(await probe.read(paths.first), same(results.first));
+      expect(images, hasLength(9));
+      expect(counts, everyElement(inInclusiveRange(1, 4)));
+      expect(images.every((image) => image.debugDisposed), isTrue);
+    });
+
+    test('LRU 保留最近访问的 128 条，第 129 条挤掉最久未使用的一条', () async {
+      final probe = MangaIconProbe.instance;
+      final bytes = _iconPng(4, (_, _) => 255);
+      final paths = [for (var i = 0; i < 129; i++) write('lru-$i', bytes)];
+      final first = await probe.read(paths.first);
+      await probe.read(paths[1]);
+      await Future.wait(paths.skip(2).take(126).map(probe.read));
+      expect(probe.cached, 128);
+      expect(probe.peek(paths.first), same(first));
+      final last = await probe.read(paths.last);
+      expect(probe.cached, 128);
+      expect(probe.peek(paths[1]), isNull);
+      expect(probe.peek(paths.first), same(first));
+      expect(probe.peek(paths.last), same(last));
+    });
+
+    testWidgets('扩展图标只给矩形主体一条内发丝线，圆图无框，留白图放大后居中', (tester) async {
+      final white = write('white', _iconPng(48, (_, _) => 255));
+      final inset = write('inset', _iconPng(48, (x, y) => x < 40 && y < 36 ? 255 : 0));
+      final circle = write('circle', _circlePng());
+      final paths = [white, inset, circle];
+      final probe = MangaIconProbe.instance;
+      // 留白图首帧命中缓存，另两张等待组件异步应用度量。
+      await tester.resolve(probe.read(inset));
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: Center(child: Row(children: [
+          for (final path in paths) MangaPluginIcon(key: ValueKey(path), iconPath: path),
+        ])),
+      ));
+      await tester.until(
+        () => probe.cached == 3 &&
+            tester.widgetList<RawImage>(find.byType(RawImage)).where((w) => w.image != null).length == 3,
+        '等待三张合成扩展图标',
+      );
+      await tester.pump();
+      expect(find.byType(MangaIconFrame), findsNothing);
+      for (final path in paths) {
+        final icon = find.byKey(ValueKey(path));
+        final frame = find.descendant(of: icon, matching: find.byType(DecoratedBox));
+        if (path == circle) {
+          expect(frame, findsNothing);
+          continue;
+        }
+        expect(frame, findsOneWidget);
+        final decoration = tester.widget<DecoratedBox>(frame).decoration as ShapeDecoration;
+        final border = decoration.shape as RoundedSuperellipseBorder;
+        expect(border.side.width, .75);
+        expect(border.side.color, CampusPalette.values.first.onSurface.withValues(alpha: .09));
+        expect(tester.getCenter(frame), tester.getCenter(icon));
+        expect(tester.getSize(frame).width, closeTo(40, 1e-9));
+        expect(tester.getSize(frame).height, closeTo(path == inset ? 36 : 40, 1e-9));
+        if (path == inset) {
+          final cover = find.descendant(of: icon, matching: find.byType(MangaCover));
+          expect(tester.getSize(cover), const Size.square(48));
+          expect(tester.getCenter(cover) - tester.getCenter(icon), const Offset(4, 6));
+        }
+      }
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('命中度量缓存后文件失效，占位图原位显示且不继承放大、平移和描边', (tester) async {
+      final path = write('expired', _iconPng(48, (x, y) => x < 40 && y < 36 ? 255 : 0));
+      final probe = MangaIconProbe.instance;
+      // 只预热数值，确保 ImageCache 没有可复用的成功帧。
+      final metrics = await tester.resolve(probe.read(path));
+      expect(metrics.scale, greaterThan(1));
+      expect(metrics.shift, isNot(Offset.zero));
+      expect(metrics.hairline, isTrue);
+      write('expired', Uint8List(0));
+
+      Future<void> show(String file) => tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: Center(child: MangaPluginIcon(iconPath: file)),
+      ));
+      await show(path);
+      final icon = find.byType(MangaPluginIcon);
+      final fallback = find.byIcon(CampusIcons.image);
+      await tester.until(() => fallback.evaluate().isNotEmpty, '等待失效文件回退到占位图');
+      expect(probe.peek(path), same(metrics));
+      expect(tester.getCenter(fallback), tester.getCenter(icon));
+      final background = find.descendant(of: icon, matching: find.byType(ColoredBox));
+      expect(tester.getRect(background), tester.getRect(icon));
+      expect(find.descendant(of: icon, matching: find.byType(DecoratedBox)), findsNothing);
+
+      final replacement = write('replacement', _circlePng());
+      await show(replacement);
+      await tester.until(
+        () => probe.peek(replacement) != null &&
+            tester.widgetList<RawImage>(find.byType(RawImage)).any((w) => w.image != null),
+        '等待换图恢复显示',
+      );
+      expect(fallback, findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('换路径后旧结果不覆盖圆图，销毁后迟到的度量释放图片且不再刷新', (tester) async {
+      final probe = _DelayedProbe();
+      MangaIconProbe.instance = probe;
+      final old = write('old', _iconPng(32, (x, y) => x < 16 && y < 16 ? 255 : 0));
+      final circle = write('circle', _circlePng());
+      final last = write('last', _iconPng(19, (_, _) => 255));
+      Future<void> show(String path) async {
+        await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: Center(child: MangaPluginIcon(iconPath: path))));
+        await tester.until(
+          () => tester.widgetList<RawImage>(find.byType(RawImage)).any((w) => w.image != null),
+          '等待本机文件解码',
+        );
+      }
+
+      Future<void> release(String path) async {
+        probe.pending.remove(path)!.complete();
+        await tester.until(() => probe.peek(path) != null, '等待迟到的度量');
+        await tester.pump();
+      }
+
+      await show(old);
+      await show(circle);
+      await release(circle);
+      await release(old);
+      expect(probe.peek(old)!.hairline, isTrue);
+      expect(tester.getSize(find.byType(MangaCover)), const Size.square(40));
+      expect(find.descendant(of: find.byType(MangaPluginIcon), matching: find.byType(DecoratedBox)), findsNothing);
+      await show(last);
+      await tester.pumpWidget(const SizedBox.shrink());
+      final images = _watchImages();
+      await release(last);
+      expect(images.single.debugDisposed, isTrue);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
   testWidgets('扩展图标显示本机文件，无图标的旧包保留拼图', (tester) async {
     final path = File('test/fixtures/manga_native/page.png').absolute.path;
     await tester.pumpWidget(MaterialApp(
@@ -503,6 +791,16 @@ void main() {
       }
       for (final kind in MangaRemoteKind.values) {
         expect(tester.getSize(find.byKey(ValueKey(kind))), const Size.square(36));
+      }
+      final frames = find.byType(MangaIconFrame);
+      final count = MangaTrackerProvider.values.length + MangaRemoteKind.values.length;
+      expect(frames, findsNWidgets(count));
+      final borders = find.descendant(of: frames, matching: find.byType(DecoratedBox));
+      expect(borders, findsNWidgets(count));
+      for (final box in tester.widgetList<DecoratedBox>(borders)) {
+        expect(box.position, DecorationPosition.foreground);
+        final shape = (box.decoration as ShapeDecoration).shape as RoundedSuperellipseBorder;
+        expect(shape.side, BorderSide(color: palette.outlineSubtle, width: .75));
       }
       expect(find.byIcon(CampusIcons.course), findsOneWidget);
       expect(tester.takeException(), isNull);

@@ -463,6 +463,9 @@ void _integration() {
         await tester.pumpAndSettle();
       } else if (branch == '浏览') {
         await _see(tester, find.text('添加自托管服务'));
+        final local = find.byKey(const ValueKey('local'));
+        expect(find.descendant(of: local, matching: find.byTooltip('图源操作')), findsOneWidget);
+        expect(find.descendant(of: local, matching: find.byTooltip('置顶')), findsNothing);
         for (final tab in ['图源', '扩展', '迁移']) {
           expect(find.text(tab), findsOneWidget);
         }
