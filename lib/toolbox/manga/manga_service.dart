@@ -200,9 +200,59 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     _needsVerification.add(id);
   }
 
+  int _offlineRefreshEpoch = 0;
+  int get offlineRefreshEpoch => _offlineRefreshEpoch;
+
+  int _activeOfflineDeletes = 0;
+  bool get hasActiveOfflineDelete => _activeOfflineDeletes > 0;
+  final _offlineDeleteEnded = <VoidCallback>[];
+
+  VoidCallback addOfflineDeleteEndedListener(VoidCallback listener) {
+    _offlineDeleteEnded.add(listener);
+    return () => _offlineDeleteEnded.remove(listener);
+  }
+
   void refresh({bool restored = false}) {
     if (restored) _restoreRevision++;
     if (_shutdown == null) notifyListeners();
+  }
+
+  /// 离线章节删除收尾显式通知书库刷新，同时推进离线刷新代次避免首页下载流重复刷新。
+  void refreshOffline() {
+    _offlineRefreshEpoch++;
+    refresh();
+    if (_shutdown == null) {
+      for (final listener in List<VoidCallback>.of(_offlineDeleteEnded)) {
+        listener();
+      }
+    }
+  }
+
+  void beginOfflineDelete() {
+    _activeOfflineDeletes++;
+  }
+
+  /// 队列经异步广播与 Stream.multi 转交事件，先在删除作用域内让已入队快照进入首页监听链，
+  /// 结束后统一发布一次离线刷新，避免多选逐章刷新、无关业务刷新误抵消或首页重复刷新。
+  Future<void> endOfflineDelete({
+    required bool Function() shouldRefresh,
+    bool yieldEvent = true,
+  }) async {
+    try {
+      if (yieldEvent && _shutdown == null && shouldRefresh()) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    } finally {
+      if (_activeOfflineDeletes > 0) _activeOfflineDeletes--;
+      final refreshed = _shutdown == null && shouldRefresh();
+      if (refreshed) {
+        refreshOffline();
+      } else if (_shutdown == null && _activeOfflineDeletes == 0) {
+        for (final listener in List<VoidCallback>.of(_offlineDeleteEnded)) {
+          listener();
+        }
+      }
+    }
   }
 
   Future<MangaStorageLocation> storageLocation() => workspace.storageLocation();
