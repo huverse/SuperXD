@@ -9,6 +9,7 @@ import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
@@ -112,6 +113,7 @@ void main() {
   late MemoryMangaSyncKeyVault keys;
   late MangaSyncKeyBackup key;
   late List<String> logs;
+  var failSchedule = false;
 
   setUp(() async {
     base = await Directory.systemTemp.createTemp('manga-dav-');
@@ -128,6 +130,7 @@ void main() {
       campusDiagnostics = diagnostics;
     });
     server = _Server();
+    failSchedule = false;
     policy = _Policy();
     credentials = MemoryMangaSyncCredentialVault();
     keys = MemoryMangaSyncKeyVault();
@@ -138,6 +141,9 @@ void main() {
       syncVault: credentials,
       syncKeyVault: keys,
       client: MockClient(server.respond),
+      onMaintenanceChanged: (_) async {
+        if (failSchedule) throw StateError('schedule');
+      },
       wifiConnected: () async => true,
     );
     addTearDown(workspace.close);
@@ -169,6 +175,73 @@ void main() {
       expect(exposed, isNot(contains(value)));
     }
     expect(logs.join(), contains('/manga/webdav/snapshot'));
+  });
+
+  test('排程更新失败保留已提交配置、同步版本、远端预览警告与合并结果', () async {
+    failSchedule = true;
+    await expectLater(
+      workspace.saveWebDavConfig(const MangaWebDavConfig(serverUrl: _url, username: 'reader', autoSyncEnabled: true)),
+      throwsA(isA<MangaScheduleException>().having((e) => e.cause, 'cause', isA<StateError>())),
+    );
+    expect((await workspace.webDavSummary()).autoSyncEnabled, isTrue);
+    server.failManifest = true;
+    final upload = await workspace.syncWebDav(pushOnly: true);
+    expect(upload.status, MangaSyncStatus.uploaded);
+    expect(upload.message, contains('预览清单未确认'));
+    expect(upload.message, contains('排程更新失败'));
+    expect((await workspace.webDavSummary()).lastEtag, server.tag);
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.upToDate);
+    expect(server.puts, hasLength(1));
+    final category = (await workspace.categories()).singleWhere((c) => c.name == '合成分类');
+    await workspace.deleteCategory(category.id);
+    final pull = await workspace.syncWebDav(pullOnly: true);
+    expect(pull.status, MangaSyncStatus.downloaded);
+    expect(pull.restoreSummary, isNotNull);
+    expect(pull.message, contains('排程更新失败'));
+    expect((await workspace.categories()).map((c) => c.name), contains('合成分类'));
+    expect((await workspace.webDavSummary()).lastStatus, MangaSyncStatus.downloaded);
+    await expectLater(workspace.removeWebDavConfig(), throwsA(isA<MangaScheduleException>()));
+    expect((await workspace.webDavSummary()).configured, isFalse);
+  });
+
+  test('换密钥前撤销自动同步后排程失败，原密钥保持有效', () async {
+    await workspace.saveWebDavConfig(const MangaWebDavConfig(serverUrl: _url, username: 'reader', autoSyncEnabled: true));
+    expect((await workspace.webDavSummary()).autoSyncEnabled, isTrue);
+    failSchedule = true;
+    await expectLater(workspace.importSyncKey(MangaSyncKey.generate().recoveryCode), throwsA(isA<MangaScheduleException>()));
+    final current = await workspace.webDavSummary();
+    expect(current.autoSyncEnabled, isFalse);
+    expect(current.keyFingerprint, key.fingerprint);
+    expect((await keys.read())!.fingerprint, key.fingerprint);
+    expect(server.puts, isEmpty);
+  });
+
+  test('远端确认上传后本机状态写入失败，保留上传结果且不重发', () async {
+    final external = await openDatabase('${base.path}/manga.db', singleInstance: false);
+    try {
+      await external.execute('''CREATE TRIGGER reject_sync BEFORE UPDATE ON manga_sync_state
+        BEGIN SELECT RAISE(ABORT, 'record'); END''');
+    } finally {
+      await external.close();
+    }
+    final result = await workspace.syncWebDav(pushOnly: true);
+    expect(result.status, MangaSyncStatus.uploaded);
+    expect(result.message, contains('本机同步记录和排程未确认'));
+    expect(result.etag, server.tag);
+    expect(server.puts, hasLength(1));
+    expect((await workspace.webDavSummary()).lastEtag, isNull);
+  });
+
+  test('立即维护已提交私有备份，通知排程失败返回本轮结果和警告', () async {
+    await workspace.saveMaintenancePreferences(const MangaMaintenancePreferences(autoBackup: true));
+    failSchedule = true;
+    final result = await workspace.runMaintenanceNow();
+    expect(result.lastSummary, contains('已验证私有备份'));
+    expect(result.lastSummary, contains('排程更新失败'));
+    expect(await workspace.autoBackups(), hasLength(1));
+    final stored = await workspace.maintenancePreferences();
+    expect(stored.lastBackupAt, isNotNull);
+    expect(stored.lastBackupAt, result.lastBackupAt);
   });
 
   test('确认期间远端再变要重新确认，412 不提交本机 ETag', () async {

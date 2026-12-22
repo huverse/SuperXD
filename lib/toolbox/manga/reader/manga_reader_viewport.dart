@@ -26,9 +26,11 @@ class MangaReaderViewport extends StatefulWidget {
     required this.onPageActions,
     this.onVerify,
     this.hinge,
+    this.infoBar,
   });
 
   final Rect? hinge;
+  final Widget? infoBar;
   final MangaReaderController controller;
   final VoidCallback onToggleOverlay;
   final ValueChanged<int> onPageActions;
@@ -247,6 +249,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
     _reader.hideOverlay();
     _stopMotion();
     if (_edge == forward) {
+      _reader.pauseAutoScroll();
       unawaited(_reader.changeChapter(forward));
       return;
     }
@@ -271,6 +274,8 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
       unawaited(_turn.forward(from: 0));
     }
     setState(() => _edge = moved ? null : forward);
+    // 过渡卡没有正文提交帧，立即同步方向。向后进入的章首卡仍允许返回正文。
+    if (!moved) _reader.showPage(_reader.pageIndex, completed: forward);
   }
 
   void _scrollStep(Offset delta) {
@@ -311,14 +316,17 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
   }
 
   void _longPress(LongPressStartDetails details) {
-    if (_edge != null || _quickCandidate || _quickZoom || _consumeTap) return;
+    if (_quickCandidate || _quickZoom || _consumeTap) return;
     for (final page in _layout.pages) {
-      if (page.bounds.contains(details.localPosition) && !_reader.pageFailed(page.index) && _ready(page)) {
+      if (page.bounds.contains(details.localPosition) && _allowPageActions(page)) {
         widget.onPageActions(page.index);
         break;
       }
     }
   }
+
+  bool _allowPageActions(ReaderPagePlacement page) =>
+      _prefs.longTapMenu && _edge == null && !_reader.pageFailed(page.index) && _ready(page);
 
   void _pointerDown(PointerDownEvent event) {
     _quickZoom = false;
@@ -434,6 +442,8 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
       final pull = _layout.overscrollBeyondInline;
       final atBoundary = velocity < 0 ? _layout.atScrollEnd : _layout.atScrollStart;
       if (!_cancelled && pull.abs() > _chapterThreshold) {
+        // 切章核对时画布会离屏停帧。先归还弹性位移，失败或放弃也能从正常边缘继续。
+        setState(() => _layout.setOverscroll(0));
         unawaited(_reader.changeChapter(pull > 0));
       } else if (pull != 0) {
         _animate(_springDuration, (t) => _layout.setOverscroll(pull * (1 - t)));
@@ -496,7 +506,10 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
   }
 
   void _submit(List<ReaderPagePlacement> pages, int generation) {
-    if (!mounted || _reader.jumpGeneration != generation || _layout.pages != pages || _reader.session == null) return;
+    if (!mounted || _edge != null || _reader.jumpGeneration != generation ||
+        _layout.pages != pages || _reader.session == null) {
+      return;
+    }
     final viewport = Offset.zero & _layout.size;
     final visible = <int, List<MangaReaderTileSpec>>{};
     for (final page in pages) {
@@ -505,12 +518,11 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
       visible.update(page.index, (prior) => [...prior, ...page.tiles], ifAbsent: () => page.tiles);
     }
     _reader.requestTiles(visible, velocity: _velocity);
+    // 弹性位移不参与进度或完读，避免抬手切章时把临时拉伸位置写成续读锚点。
+    if (_layout.overscrollBeyondInline != 0) return;
     final completed = _canComplete(pages);
-    // 同组进度页完全离屏时，按当前屏上的原页保存续读锚点。
-    final focus = !_layout.continuous && _layout.focus.visibleSource.isEmpty
-        ? pages.firstWhere((page) => !page.visibleSource.isEmpty, orElse: () => _layout.focus)
-        : _layout.focus;
-    _reader.showPage(focus.index, completed: _layout.completed);
+    final focus = _layout.visibleFocus;
+    _reader.showPage(focus.index, completed: !_layout.canAdvance);
     if (focus.probe == null || _reader.pageFailed(focus.index) || !_ready(focus)) return;
     if (_prefs.eInk && _lastPage != null && _lastPage != focus.index) {
       _flash?.cancel();
@@ -642,7 +654,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
         color: bg,
         textStyle: theme.textTheme.bodyMedium!.copyWith(color: ink, height: 1.2),
         child: Align(
-          // 常驻页码和时钟在画布底部，页尾提示靠近正文，停稳后留出手势区和页码。
+          // 页尾提示靠近正文，停稳后留出底部手势区。
           alignment: compact ? Alignment.topCenter : Alignment.center,
           child: SingleChildScrollView(
             primary: false,
@@ -707,13 +719,24 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
       MediaQuery.devicePixelRatioOf(context),
       hingeWidth: widget.hinge?.width ?? 0,
       hingeLeft: widget.hinge?.left,
+      focusJumpInSpread: _reader.focusJumpInSpread,
     );
     if (_layout.continuous) _edge = null;
     final pages = _layout.pages;
     final indicators = <int>{};
     if (_edge == null) WidgetsBinding.instance.addPostFrameCallback((_) => _submit(pages, generation));
+    final focus = _layout.visibleFocus;
+    final bothVisible = !_layout.continuous &&
+        pages.length == 2 &&
+        pages.every((page) => page.bounds.overlaps(Offset.zero & size));
+    final allowPageActions = !bothVisible && _allowPageActions(focus);
     final canvas = Semantics(
+      container: true,
       label: _layout.label,
+      onTap: widget.onToggleOverlay,
+      onTapHint: _reader.overlayVisible ? '隐藏阅读菜单' : '显示阅读菜单',
+      onLongPress: allowPageActions ? () => widget.onPageActions(focus.index) : null,
+      onLongPressHint: allowPageActions ? '第 ${focus.index + 1} 页操作' : null,
       onIncrease: () => _step(true),
       onDecrease: () => _step(false),
       child: Listener(
@@ -723,6 +746,8 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
         onPointerCancel: _pointerEnd,
         onPointerSignal: _wheel,
         child: GestureDetector(
+          // 读屏激活始终切换菜单，避免系统合成的画布中心点击落入类 Kindle 的下一页热区。
+          excludeFromSemantics: true,
           behavior: HitTestBehavior.opaque,
           dragStartBehavior: DragStartBehavior.down,
           onTapUp: _tap,
@@ -765,6 +790,18 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
                         ),
                       if (_layout.continuous && _layout.inInlineHeader) _transition(false, bg),
                       if (_layout.continuous && _layout.inInlineFooter) _transition(true, bg),
+                      if (bothVisible)
+                        for (final page in pages)
+                          if (_allowPageActions(page))
+                            Positioned.fromRect(
+                              rect: page.bounds.intersect(Offset.zero & size),
+                              child: Semantics(
+                                container: true,
+                                label: '第 ${page.index + 1} 页',
+                                onLongPress: () => widget.onPageActions(page.index),
+                                onLongPressHint: '页面操作',
+                              ),
+                            ),
                       for (final page in pages)
                         if (page.bounds.overlaps(Offset.zero & size) &&
                             (_reader.pageFailed(page.index) || !_ready(page)) && indicators.add(page.index))
@@ -787,16 +824,21 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
         ),
       ),
     );
+    // 页尾卡片和信息栏按同一帧排版结果互斥，避免两行页码盖住换章按钮和提示。
+    final viewport = Stack(
+      fit: StackFit.expand,
+      children: [canvas, if (!_layout.inInlineFooter && widget.infoBar != null) widget.infoBar!],
+    );
     // iOS 路由在全屏识别单轴返回，双轴缩放识别器默认需两倍位移。横向阅读或放大时
     // 令内层与路由在相同阈值竞争，让画布优先处理；普通竖向阅读保留路由手势。
-    if (!campusIos) return canvas;
+    if (!campusIos) return viewport;
     final media = MediaQuery.of(context);
     final slop = media.gestureSettings.touchSlop ?? kTouchSlop;
     return MediaQuery(
       data: _layout.vertical && !_layout.wideContent
           ? media
           : media.copyWith(gestureSettings: DeviceGestureSettings(touchSlop: slop / 2)),
-      child: canvas,
+      child: viewport,
     );
   }
 

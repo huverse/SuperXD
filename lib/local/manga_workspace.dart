@@ -46,11 +46,21 @@ import 'package:superxd/local/manga_sync_vault.dart';
 /// 只把数据库访问交给工作区与影子恢复串行，网络请求和文件获取在队列外执行。
 typedef MangaStorageGate = Future<T> Function<T>(Future<T> Function() action, {bool write});
 
+// 在线页和外部下载都可能延迟取图，按整章记录实际取清单的来源。
+enum MangaReaderSource { local, offline, online }
+
+typedef MangaReaderFiles = ({List<MangaLocalPage> pages, MangaReaderSource source});
+
 abstract interface class MangaWorkspaceRemote
     implements MangaDownloadReceiptPort, MangaExtensionWorkspacePort, MangaTrackerWorkspacePort, MangaM6RemotePort {
   Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing});
   void cancelMaintenance();
-  Future<List<MangaLocalPage>> readerPages(MangaReaderLocation location, MangaRequest request);
+  Future<MangaReaderFiles> readerPages(
+    MangaReaderLocation location,
+    MangaRequest request, {
+    required bool requireDownload,
+    required bool verifyIndexedDownload,
+  });
   Future<void> releaseChapter(int chapterId, {required bool completed});
   Future<void> applyModuleSettings(MangaModuleSettings settings);
   void cancelCovers();
@@ -375,7 +385,12 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
       _invalidateSessions();
       await _db.applySidecarPayload(result.payload);
       await _publishWidget();
-      await _publishSchedule(await _db.maintenancePreferences());
+      try {
+        await _publishSchedule(await _db.maintenancePreferences());
+      } catch (error, stack) {
+        campusLog('[Manga] action=sidecar_schedule errorType=${error.runtimeType}\n$stack');
+        return result.report.withScheduleFailure();
+      }
       return result.report;
     });
   }
@@ -429,12 +444,17 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
   }
 
   @override
-  Future<void> saveMaintenancePreferences(MangaMaintenancePreferences preferences) {
+  Future<void> saveMaintenancePreferences(MangaMaintenancePreferences preferences) =>
+      updateMaintenancePreferences((_) => preferences);
+
+  @override
+  Future<void> updateMaintenancePreferences(MangaMaintenanceEdit edit) {
     // 先中断沿用旧授权的维护，再排队写入。不能等大包导出释放工作区锁才取消。
     cancelMaintenance();
     return _write(() async {
-      await _db.saveMaintenancePreferences(preferences);
-      await _publishSchedule(await _db.maintenancePreferences());
+      final latest = await _db.maintenancePreferences();
+      await _db.saveMaintenancePreferences(edit(latest));
+      await MangaScheduleException.afterCommit(() async => _publishSchedule(await _db.maintenancePreferences()));
     });
   }
 
@@ -454,8 +474,22 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
     final entry = await _autoBackup.createVerifiedBackup(
       _db, keepCount: prefs.backupKeepCount, keepGoing: () => _closing == null,
     );
-    final updated = await _db.recordMaintenanceRun(lastBackupAt: entry.createdAt, lastSummary: '已创建私有备份');
-    await _publishSchedule(updated);
+    // index.json 已提交。后续记录与排程各自报告，避免因提示失败重复创建并轮换。
+    late final MangaMaintenancePreferences updated;
+    try {
+      updated = await _db.recordMaintenanceRun(
+        lastBackupAt: entry.createdAt, lastSummary: entry.registrationSummary('已创建私有备份'),
+      );
+    } catch (error, stack) {
+      campusLog('[MangaBackup] action=record_run errorType=${error.runtimeType}\n$stack');
+      return entry.copyWith(warning: MangaBackupWarning.record);
+    }
+    try {
+      await _publishSchedule(updated);
+    } catch (error, stack) {
+      campusLog('[MangaBackup] action=schedule errorType=${error.runtimeType}\n$stack');
+      return entry.copyWith(warning: MangaBackupWarning.schedule);
+    }
     return entry;
   });
 
@@ -728,7 +762,7 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
   late final _covers = MangaCoverCache(Directory(p.join(_base.path, 'cache')));
   late final _icons = MangaPluginIconCache(Directory(p.join(_base.path, 'cache')));
   // 物理页清单仅附着于本次会话，工作区不延长其寿命。重开章节时重新核对本机清单。
-  final _pages = Expando<List<MangaLocalPage>>();
+  final _pages = Expando<MangaReaderFiles>();
   final _sessions = <int, WeakReference<MangaReaderChapterSession>>{};
   final _opening = <Completer<void>, Completer<void>>{};
   final _fileTasks = <Completer<void>>{};
@@ -771,8 +805,23 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
 
   Future<void>? _firstAccess;
 
+  // 仅在工作区串行锁内调用。旧清单与排程快照都不能作为本次删除的依据。
+  Future<int?> _mirrorKeepCount() async {
+    try {
+      return (await _db.maintenancePreferences()).backupKeepCount;
+    } catch (error, stack) {
+      campusLog('[MangaBackup] action=mirror_preferences errorType=${error.runtimeType}\n$stack');
+      return null;
+    }
+  }
+
+  Future<void> _resumeMirrors() async {
+    final keep = await _mirrorKeepCount();
+    if (keep != null) await _autoBackup.resumeMirrors(keepCount: keep);
+  }
+
   Future<void> _resumeExternalTasks() async {
-    await _run(_autoBackup.resumeMirrors);
+    await _run(_resumeMirrors);
     if (_closing != null) return;
     try {
       // 下载队列使用同一个数据库锁，须在工作区锁释放后再通知。
@@ -806,7 +855,15 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
       await _external?.currentLocation() ?? const MangaStorageLocation(mode: MangaStorageMode.private);
 
   @override
-  Future<MangaStorageLocation> storageLocation() => _run(_location);
+  Future<MangaStorageLocation> storageLocation() => _run(() async {
+    final location = await _location();
+    final warning = await _autoBackup.backupWarningRevision(location);
+    return warning == null ? location : location.withBackupWarning(warning);
+  });
+
+  @override
+  Future<void> acknowledgeBackupWarning(String revision) =>
+      _run(() async => _autoBackup.acknowledgeWarning(await _location(), revision));
 
   // 发布和删除与换绑互斥。对话框取消时维持原有目录与阅读会话。
   Future<MangaStorageLocation?> _bind({required bool shortcut}) => _run(() => _offline.withStorageLock(() async {
@@ -816,7 +873,7 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
     if (location != null) {
       _invalidateSessions();
       await _bridge?.clear();
-      await _autoBackup.resumeMirrors();
+      await _resumeMirrors();
     }
     return location;
   }));
@@ -1014,12 +1071,25 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
     });
   }
 
-  Future<List<MangaLocalPage>> _listPages(MangaReaderLocation location, MangaRequest request) =>
-      location.instanceId == null
-          ? _localPages(location, request, retainArchive: (release) {
-              (_localArchives[location.chapterId] ??= {}).add(release);
-            })
-          : _gateway.readerPages(location, request);
+  Future<MangaReaderFiles> _listPages(
+    MangaReaderLocation location,
+    MangaRequest request, {
+    bool requireDownload = false,
+    bool verifyIndexedDownload = false,
+  }) async {
+    if (location.instanceId != null) {
+      return _gateway.readerPages(
+        location,
+        request,
+        requireDownload: requireDownload,
+        verifyIndexedDownload: verifyIndexedDownload,
+      );
+    }
+    final pages = await _localPages(location, request, retainArchive: (release) {
+      (_localArchives[location.chapterId] ??= {}).add(release);
+    });
+    return (pages: pages, source: MangaReaderSource.local);
+  }
 
   final _localReaders = <int>{};
   final _localArchives = <int, Set<Future<void> Function()>>{};
@@ -1062,6 +1132,8 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
     int chapterId, {
     MangaChapterFilter filter = const MangaChapterFilter(sort: MangaChapterSort.number),
     bool prefetch = false,
+    bool requireDownload = false,
+    bool verifyIndexedDownload = false,
     bool incognito = false,
     Future<void>? cancel,
   }) async {
@@ -1098,7 +1170,13 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
 
     try {
       checkActive();
-      final pages = await _listPages(location, request);
+      final files = await _listPages(
+        location,
+        request,
+        requireDownload: requireDownload,
+        verifyIndexedDownload: verifyIndexedDownload,
+      );
+      final pages = files.pages;
       checkActive();
       final descriptors = List<MangaReaderPageDescriptor>.unmodifiable([
         for (final (index, page) in pages.indexed) MangaReaderPageDescriptor(pageIndex: index, name: page.name),
@@ -1114,7 +1192,7 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
           cacheLocalPreview: location.instanceId == null && !prefetch && !incognito,
         );
         checkActive();
-        _pages[session] = pages;
+        _pages[session] = files;
         _sessions.remove(chapterId);
         _sessions[chapterId] = WeakReference(session);
         if (_sessions.length > 3) _sessions.remove(_sessions.keys.first);
@@ -1128,6 +1206,27 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
         _opening.remove(signal);
         done.complete();
       }
+    }
+  }
+
+  @override
+  FutureOr<bool> canReuseReaderPrefetch(MangaReaderChapterSession session) {
+    final id = session.chapter.id;
+    if (_sessions[id]?.target != session) return false;
+    switch (_pages[session]?.source) {
+      case MangaReaderSource.local:
+        return true;
+      case MangaReaderSource.offline:
+      case null:
+        return false;
+      case MangaReaderSource.online:
+        // 预读后可能改为仅限已下载，或刚好发布了该章。只查本章，沿用工作区串行锁。
+        return _run(() async {
+          final location = await _db.readerLocation(id);
+          if (location.downloadedOnly || location.instanceId == null) return false;
+          final downloaded = await _db.existingOfflineChapterIds([id]);
+          return downloaded.isEmpty && _sessions[id]?.target == session;
+        });
     }
   }
 
@@ -1158,7 +1257,7 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
     if (session == null) return null;
     _sessions[chapterId] = reference!;
     if (mangaId != null && session.chapter.mangaId != mangaId) throw StateError('章节不属于这本漫画');
-    return _pages[session];
+    return _pages[session]?.pages;
   }
 
   Future<void> _releaseReader(int chapterId) async {
@@ -1196,7 +1295,7 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
       return (cached, location, remote);
     });
     try {
-      final list = pages ?? await _listPages(location!, request);
+      final list = pages ?? (await _listPages(location!, request)).pages;
       return (page: list[index], release: remote ? () => _releaseReader(chapterId) : null);
     } catch (_) {
       if (remote) await _releaseReader(chapterId);
@@ -1474,12 +1573,39 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
   Future<void> clearReviewItems({int? id}) => _write(() => _db.clearReviewItems(id: id));
 
   @override
-  Future<File> exportBackup(MangaExportOptions options) => _run(() async {
+  Future<File> exportBackup(MangaExportOptions options) async {
+    final staged = await stageBackupDelivery(options);
+    await staged.finish();
+    return staged.file;
+  }
+
+  @override
+  Future<({File file, Future<void> Function() finish})> stageBackupDelivery(MangaExportOptions options) => _run(() async {
     final file = await _backup.exportBackup(options);
+    var result = MangaBackupMirrorResult.unbound;
     if (_external != null) {
-      await _autoBackup.mirrorExport(file, keepCount: (await _db.maintenancePreferences()).backupKeepCount);
+      final keep = await _mirrorKeepCount();
+      result = keep == null
+          ? MangaBackupMirrorResult.notWritten
+          : await _autoBackup.mirrorExport(file, keepCount: keep, holdForDelivery: true);
     }
-    return file;
+    Future<void> finish() async {
+      if (result == MangaBackupMirrorResult.unknown) {
+        try {
+          result = await _run(() async => _autoBackup.finishDelivery(file, keepCount: await _mirrorKeepCount()));
+        } catch (error, stack) {
+          campusLog('[MangaBackup] action=finish_delivery errorType=${error.runtimeType}\n$stack');
+        }
+      }
+      try {
+        options.onMirrorResult?.call(result);
+      } catch (error, stack) {
+        campusLog('[MangaBackup] action=report_mirror errorType=${error.runtimeType}\n$stack');
+      }
+    }
+
+    Future<void>? finishing;
+    return (file: file, finish: () => finishing ??= finish());
   });
 
   @override

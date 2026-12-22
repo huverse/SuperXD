@@ -87,8 +87,9 @@ class _Awake extends WakelockPlusPlatformInterface {
 
 // 按页索引交替红绿，宽图左红右蓝。由真实的纹理转换和画笔画到屏幕，核对双页顺序和滤镜。
 class _Page implements MangaReaderPageHandle {
-  _Page(this.index, this.probe);
+  _Page(this.chapterId, this.index, this.probe);
 
+  final int chapterId;
   final int index;
   @override
   final MangaReaderPageProbe probe;
@@ -115,9 +116,10 @@ class _Page implements MangaReaderPageHandle {
 
 const _pages = 7;
 
-MangaChapterRecord _chapter(int id, {int pages = _pages}) => MangaChapterRecord(
+MangaChapterRecord _chapter(int id, {int pages = _pages, bool offline = false}) => MangaChapterRecord(
   id: id,
   mangaId: 11,
+  offline: offline,
   data: BackupChapter(url: 'book/$id', name: '合成第$id话', chapterNumber: id.toDouble()),
   pageCount: pages,
 );
@@ -133,6 +135,19 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   var probe = const MangaReaderPageProbe(width: 256, height: 416);
   MangaChapterAnchor? anchor;
   int? recent;
+  bool downloadedOnly = false;
+  bool remote = false;
+  bool failBookTitle = false;
+  int bookReads = 0;
+  final offline = <int>{};
+  final opened = <int>[];
+  final prefetched = <int>[];
+  final offlineSessions = <MangaReaderChapterSession>{};
+  final requiredDownloads = <int>[];
+  int? missingDownload;
+  final chapterChecks = <int, Completer<void>>{};
+  final releasedChapters = <int>[];
+  Completer<MangaWriteOutcome>? progress;
   int chapterCount = 2;
   int pageCount = _pages;
   int missingAfter = 0;
@@ -148,6 +163,9 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   Future<MangaReaderPreferences> readerPreferences() async => prefs;
 
   @override
+  Future<MangaLibraryPreferences> preferences() async => MangaLibraryPreferences(downloadedOnly: downloadedOnly);
+
+  @override
   Future<void> saveReaderPreferences(MangaReaderPreferences value) async => prefs = value;
 
   @override
@@ -157,20 +175,26 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   Future<void> saveBookReaderSettings(int mangaId, MangaBookReaderSettings value) async => book = value;
 
   @override
-  Future<MangaRecord> manga(int mangaId) async => MangaRecord(
-    id: mangaId,
-    recentChapterId: recent,
-    recentChapterName: recent == null ? null : _chapter(recent!).name,
-    resume: MangaResume(
-      chapterId: recent ?? 1,
-      chapterName: _chapter(recent ?? 1).name,
-      chapterNumber: (recent ?? 1).toDouble(),
-      started: recent != null,
-    ),
-    totalCount: 2,
-    unreadCount: 2,
-    data: BackupManga(source: MihonSourceId.local, title: '星海', url: 'book'),
-  );
+  Future<MangaRecord> manga(int mangaId) async {
+    bookReads++;
+    if (failBookTitle) throw StateError('书名查询失败');
+    return MangaRecord(
+      id: mangaId,
+      recentChapterId: recent,
+      recentChapterName: recent == null ? null : _chapter(recent!).name,
+      resume: MangaResume(
+        chapterId: recent ?? 1,
+        chapterName: _chapter(recent ?? 1).name,
+        chapterNumber: (recent ?? 1).toDouble(),
+        started: recent != null,
+      ),
+      totalCount: chapterCount,
+      unreadCount: chapterCount,
+      downloadedOnly: downloadedOnly,
+      remoteInstanceId: remote ? 'js_99' : null,
+      data: BackupManga(source: remote ? const MihonSourceId(99) : MihonSourceId.local, title: '星海', url: 'book'),
+    );
+  }
 
   @override
   Future<List<MangaChapterRecord>> chapters(
@@ -178,7 +202,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     MangaChapterFilter filter = const MangaChapterFilter(),
     int offset = 0,
     int limit = 100,
-  }) async => List.generate(chapterCount, (i) => _chapter(i + 1)).skip(offset).take(limit).toList();
+  }) async => List.generate(chapterCount, (i) => _chapter(i + 1, offline: offline.contains(i + 1))).skip(offset).take(limit).toList();
 
   @override
   Future<List<MangaHistoryRecord>> history({String query = '', int offset = 0, int limit = 100}) async => [
@@ -193,35 +217,57 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   ];
 
   @override
+  bool canReuseReaderPrefetch(MangaReaderChapterSession session) =>
+      !remote || (!offlineSessions.contains(session) && !downloadedOnly && !offline.contains(session.chapter.id));
+
+  @override
   Future<MangaReaderChapterSession> openChapter(
     int chapterId, {
     MangaChapterFilter filter = const MangaChapterFilter(sort: MangaChapterSort.number),
     Future<void>? cancel,
     bool incognito = false,
     bool prefetch = false,
-  }) async => MangaReaderChapterSession(
-    chapter: _chapter(chapterId, pages: pageCount),
-    pages: List.generate(pageCount, (i) => MangaReaderPageDescriptor(pageIndex: i, name: '$i.png')),
-    revision: 'revision-$chapterId',
-    anchor: anchor,
-    missingAfter: missingAfter,
-    next: chapterId == 1 ? _chapter(2) : null,
-    previous: chapterId == 2 ? _chapter(1) : null,
-  );
+    bool requireDownload = false,
+    bool verifyIndexedDownload = false,
+  }) async {
+    (prefetch ? prefetched : opened).add(chapterId);
+    if (requireDownload) requiredDownloads.add(chapterId);
+    final restricted = remote && downloadedOnly;
+    if ((restricted || requireDownload) && (!offline.contains(chapterId) || missingDownload == chapterId)) {
+      throw const MangaException(MangaErrorCode.restricted, '暂无可读的离线章节');
+    }
+    if (verifyIndexedDownload && offline.contains(chapterId) && missingDownload == chapterId) {
+      throw const MangaException(MangaErrorCode.conflict, '离线文件已变更');
+    }
+    if (chapterChecks[chapterId] case final check?) await check.future;
+    final session = MangaReaderChapterSession(
+      chapter: _chapter(chapterId, pages: pageCount),
+      onClose: () async => releasedChapters.add(chapterId),
+      pages: List.generate(pageCount, (i) => MangaReaderPageDescriptor(pageIndex: i, name: '$i.png')),
+      revision: 'revision-$chapterId',
+      anchor: anchor,
+      missingAfter: missingAfter,
+      next: chapterCount > 1 && chapterId == 1 && (!restricted || offline.contains(2)) ? _chapter(2) : null,
+      previous: chapterId == 2 ? _chapter(1) : null,
+    );
+    if (offline.contains(chapterId)) offlineSessions.add(session);
+    return session;
+  }
 
   @override
   Future<MangaReaderPageHandle> openReaderPage(int chapterId, int pageIndex, MangaRequest request) async {
     if (pageIndex == errorIndex && pageError != null) throw pageError!;
-    final handle = _Page(pageIndex, pageIndex == 1 && delayedPartner != null ? await delayedPartner! : probe);
+    final handle = _Page(chapterId, pageIndex, pageIndex == 1 && delayedPartner != null ? await delayedPartner! : probe);
     handles.add(handle);
     return handle;
   }
 
   @override
   Future<MangaWriteOutcome> commitReadingProgress(MangaReaderProgressCommit commit) async {
-    recent = commit.chapterId;
     commits.add(commit);
-    return MangaWriteOutcome.applied;
+    final outcome = progress == null ? MangaWriteOutcome.applied : await progress!.future;
+    if (outcome == MangaWriteOutcome.applied) recent = commit.chapterId;
+    return outcome;
   }
 
   @override
@@ -349,15 +395,22 @@ void main() {
     });
   });
 
-  Future<void> open(WidgetTester tester, {Widget? home, bool narrow = false, CampusPalette? palette}) async {
+  Future<void> open(
+    WidgetTester tester, {
+    Widget? home,
+    bool narrow = false,
+    CampusPalette? palette,
+    Size? size,
+    double? scale,
+  }) async {
     tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = narrow ? const Size(360, 730) : const Size(412, 820);
+    tester.view.physicalSize = size ?? (narrow ? const Size(360, 730) : const Size(412, 820));
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
       MaterialApp(
         theme: campusTheme(palette: palette),
         builder: (context, child) => MediaQuery(
-          data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(narrow ? 1.3 : 1)),
+          data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale ?? (narrow ? 1.3 : 1))),
           child: RepaintBoundary(key: _capture, child: child),
         ),
         home: home ?? MangaReaderPage(runtime: runtime, service: service, chapterId: 1),
@@ -481,6 +534,35 @@ void main() {
     await close(tester);
   });
 
+  Future<void> performAction(WidgetTester tester, String label, ui.SemanticsAction action) async {
+    final node = tester.getSemantics(find.bySemanticsLabel(label));
+    expect(node.getSemanticsData().hasAction(action), isTrue);
+    node.owner!.performAction(node.id, action);
+    await _settle(tester);
+  }
+
+  testWidgets('类 Kindle 画布读屏激活唤回菜单，翻页语义与触摸热区各自生效', (tester) async {
+    workspace.prefs = workspace.prefs.copyWith(tapLayout: MangaTapLayout.kindlish);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    Future<void> activate(ui.SemanticsAction action) => performAction(tester, '第 ${reader.pageIndex + 1} 页', action);
+
+    await activate(ui.SemanticsAction.increase);
+    expect(reader.pageIndex, 1);
+    expect(reader.overlayVisible, isFalse);
+    await activate(ui.SemanticsAction.tap);
+    expect(reader.pageIndex, 1);
+    expect(find.byTooltip('章节目录').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('阅读设置').hitTestable(), findsOneWidget);
+    await activate(ui.SemanticsAction.decrease);
+    expect(reader.pageIndex, 0);
+    await _tapCanvas(tester, tester.getCenter(_viewport));
+    expect(reader.pageIndex, 1);
+    expect(reader.overlayVisible, isFalse);
+    await close(tester);
+  });
+
   testWidgets('进度条两侧按阅读方向显示当前页和总页数，跳页后同步', (tester) async {
     await open(tester, narrow: true);
     await _tile(tester, workspace, 0);
@@ -514,6 +596,205 @@ void main() {
     await _settle(tester);
     expect(find.text('合成第70话').hitTestable(), findsOneWidget);
     await _tap(tester, find.byTooltip('关闭'));
+    await close(tester);
+  });
+
+  testWidgets('仅限已下载时目录保留全部章节，点未下载章不挂起当前画布，已下载可正常跳转', (tester) async {
+    workspace
+      ..remote = true
+      ..chapterCount = 3
+      ..offline.addAll([1, 3]);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    reader.jumpToPage(1);
+    final image = await _tile(tester, workspace, 1);
+    final active = reader.session;
+    workspace.downloadedOnly = true;
+    await _tap(tester, find.byTooltip('章节目录'));
+    await _tap(tester, find.byKey(const ValueKey('manga-reader-chapter-2')));
+    expect(find.text('本章尚未下载'), findsOneWidget);
+    expect(workspace.opened, [1]);
+    expect(reader.session, same(active));
+    expect(reader.pageIndex, 1);
+    expect(image.debugDisposed, isFalse);
+    expect(find.text('无法打开这一章'), findsNothing);
+    await _tap(tester, find.byTooltip('章节目录'));
+    await _tap(tester, find.byKey(const ValueKey('manga-reader-chapter-3')));
+    expect(reader.session?.chapter.id, 3);
+    expect(workspace.bookReads, 1, reason: '目录切章复用阅读器书名查询得到的来源');
+    await close(tester);
+  });
+
+  testWidgets('邻章预读成功后离线标记过期，目录点选时重新核对并保留原章页码', (tester) async {
+    workspace
+      ..downloadedOnly = true
+      ..remote = true
+      ..offline.addAll([1, 2]);
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    reader.jumpToPage(1);
+    await _tile(tester, workspace, 1);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(workspace.prefetched, [2]);
+    workspace.missingDownload = 2;
+    await _tap(tester, find.byTooltip('章节目录'));
+    await _tap(tester, find.byKey(const ValueKey('manga-reader-chapter-2')));
+    expect(workspace.opened, [1, 2]);
+    expect(workspace.releasedChapters, [2]);
+    expect(find.text('本章尚未下载'), findsOneWidget);
+    expect(reader.session?.chapter.id, 1);
+    expect(reader.pageIndex, 1);
+    expect(find.byTooltip('章节目录').hitTestable(), findsOneWidget);
+    await close(tester);
+  });
+
+  testWidgets('仅限已下载时通过下一章进入预读后缺页的章节也保留原章', (tester) async {
+    workspace
+      ..downloadedOnly = true
+      ..remote = true
+      ..offline.addAll([1, 2]);
+    await open(tester);
+    final reader = _reader(tester);
+    final active = reader.session;
+    await _tile(tester, workspace, 0);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(workspace.prefetched, [2]);
+    final check = workspace.chapterChecks[2] = Completer<void>();
+    await tester.tap(find.byTooltip('下一章'));
+    await tester.pump();
+    expect(workspace.opened, [1, 2]);
+    check.completeError(const MangaException(MangaErrorCode.conflict, '缺页'));
+    await _settle(tester);
+    expect(reader.session, same(active));
+    expect(workspace.releasedChapters, isNot(contains(1)));
+    expect(find.text('本章文件已变更，请核对离线文件'), findsOneWidget);
+    await close(tester);
+  });
+
+  for (final failTitle in [false, true]) {
+    testWidgets('${failTitle ? "书名查询失败且仅限已下载" : "默认在线模式"}，邻章首页预热后缺页也保留原章', (tester) async {
+      workspace
+        ..remote = true
+        ..failBookTitle = failTitle
+        ..downloadedOnly = failTitle
+        ..offline.addAll([1, 2])
+        ..pageCount = 3;
+      await open(tester);
+      final reader = _reader(tester);
+      final current = reader.session!;
+      expect(current.next!.offline, isFalse, reason: '邻章游标没有投影离线标记');
+      final image = await _tile(tester, workspace, 0);
+      await tester.pump(const Duration(milliseconds: 600));
+      for (var i = 0; i < 300 && !workspace.handles.any((h) => h.chapterId == 2 && h.closed); i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 3)));
+        await tester.pump();
+      }
+      expect(workspace.bookReads, 1);
+      final warm = workspace.handles.singleWhere((h) => h.chapterId == 2);
+      expect((warm.index, warm.closed), (0, true));
+      expect(warm.specs, isNotEmpty);
+      final check = workspace.chapterChecks[2] = Completer<void>();
+      await tester.tap(find.byTooltip('下一章'));
+      await tester.pump();
+      expect(workspace.requiredDownloads, [2]);
+      expect(workspace.releasedChapters, [2]);
+      check.completeError(const MangaException(MangaErrorCode.conflict, '第 3 页缺失'));
+      await _settle(tester);
+      expect(find.text('本章文件已变更，请核对离线文件'), findsOneWidget);
+      expect(reader.session, same(current));
+      expect(reader.pageIndex, 0);
+      expect(image.debugDisposed, isFalse);
+      expect(workspace.releasedChapters, isNot(contains(1)));
+      await close(tester);
+    });
+  }
+
+  testWidgets('书名查询失败后切到仅限已下载，直接开章也不能接管之前的在线预读', (tester) async {
+    workspace
+      ..remote = true
+      ..failBookTitle = true
+      ..offline.add(1);
+    await open(tester);
+    final reader = _reader(tester);
+    final current = reader.session;
+    await _tile(tester, workspace, 0);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(workspace.prefetched, [2]);
+    workspace.downloadedOnly = true;
+    await reader.openChapter(2);
+    await _settle(tester);
+    expect(workspace.requiredDownloads, [2]);
+    expect(workspace.releasedChapters, [2]);
+    expect(reader.session, same(current));
+    expect(find.text('本章尚未下载'), findsOneWidget);
+    await close(tester);
+  });
+
+  for (final (reason, error, message) in [
+    ('缺页', const MangaException(MangaErrorCode.conflict, '外部章节已变更'), '本章文件已变更，请核对离线文件'),
+    ('授权失效', const MangaException(MangaErrorCode.externalStorageUnavailable, '目录不可用'), '外部存储目录不可用，请检查授权'),
+    ('清单损坏', const FormatException('漫画页不完整或内容损坏'), '本章内容不完整或格式异常'),
+  ]) {
+    testWidgets('仅限已下载从目录打开非邻章，$reason 时保留原章租约、纹理和缩放，修复后可切章', (tester) async {
+      final check = Completer<void>();
+      workspace
+        ..downloadedOnly = true
+        ..remote = true
+        ..chapterCount = 3
+        ..offline.addAll([1, 2, 3])
+        ..chapterChecks[3] = check;
+      await open(tester);
+      await _tile(tester, workspace, 0);
+      final reader = _reader(tester);
+      final active = reader.session!;
+      expect(active.next?.id, 2);
+      reader.jumpToPage(1);
+      await _tile(tester, workspace, 1);
+      await _doubleTapCanvas(tester, tester.getCenter(_viewport));
+      if (!reader.overlayVisible) reader.toggleOverlay();
+      await _settle(tester);
+      final bounds = _firstPage(tester);
+      expect(bounds.width, greaterThan(tester.getSize(_viewport).width));
+      final image = reader.baseImage(1)!;
+      final third = find.byKey(const ValueKey('manga-reader-chapter-3'));
+      await _tap(tester, find.byTooltip('章节目录'));
+      await tester.tap(third);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(workspace.opened, [1, 3]);
+      expect(reader.loading, isTrue);
+      expect(reader.session, same(active));
+      expect(image.debugDisposed, isFalse);
+      expect(workspace.releasedChapters, isNot(contains(1)));
+      check.completeError(error);
+      await _settle(tester);
+      expect(find.text(message), findsOneWidget);
+      expect(find.text('无法打开这一章'), findsNothing);
+      expect(reader.session, same(active));
+      expect(reader.pageIndex, 1);
+      expect(reader.baseImage(1), same(image));
+      expect(_firstPage(tester), bounds);
+      expect(workspace.releasedChapters, isNot(contains(1)));
+
+      workspace.chapterChecks.remove(3);
+      await _tap(tester, find.byTooltip('章节目录'));
+      await _tap(tester, third);
+      expect(reader.session?.chapter.id, 3);
+      expect(workspace.releasedChapters.where((id) => id == 1), hasLength(1));
+      await close(tester);
+    });
+  }
+
+  testWidgets('仅限已下载允许目录切换本地章节', (tester) async {
+    workspace.downloadedOnly = true;
+    await open(tester);
+    await _tile(tester, workspace, 0);
+    await _tap(tester, find.byTooltip('章节目录'));
+    await _tap(tester, find.byKey(const ValueKey('manga-reader-chapter-2')));
+    expect(_reader(tester).session?.chapter.id, 2);
+    expect(find.text('本章尚未下载'), findsNothing);
     await close(tester);
   });
 
@@ -885,10 +1166,8 @@ void main() {
     await scroll.up();
     await _settle(tester);
     expect(tester.getBottomLeft(footer).dy, closeTo(730, .01));
-    expect(
-      tester.getBottomLeft(find.text('继续上拉进入下一章')).dy,
-      lessThan(tester.getTopLeft(find.textContaining('第 7 / 7 页 ·')).dy),
-    );
+    expect(find.byKey(const ValueKey('manga-reader-info-bar')), findsNothing);
+    expect(tester.getBottomLeft(find.text('继续上拉进入下一章')).dy, lessThanOrEqualTo(730 - 24));
     final pull = await tester.startGesture(const Offset(180, 480));
     await pull.moveBy(const Offset(0, -400));
     await tester.pump();
@@ -908,6 +1187,141 @@ void main() {
     await tester.pump(kDoubleTapMinTime);
     await close(tester);
   });
+
+  for (final mode in [MangaReadingMode.continuousVertical, MangaReadingMode.webtoon]) {
+    testWidgets('${mode.name} 上拉换章失败后恢复正常页尾，反向拖动不会再次换章', (tester) async {
+      workspace
+        ..prefs = workspace.prefs.copyWith(mode: mode)
+        ..probe = const MangaReaderPageProbe(width: 360, height: 1060)
+        ..pageCount = 1
+        ..remote = true
+        ..downloadedOnly = true
+        ..offline.addAll([1, 2]);
+      await open(tester, narrow: true);
+      await _tile(tester, workspace, 0);
+      final reader = _reader(tester);
+      final current = reader.session!;
+      final center = tester.getCenter(_viewport);
+      await _doubleTapCanvas(tester, center);
+      await tester.sendEventToBinding(PointerScrollEvent(position: center, scrollDelta: const Offset(0, 3000)));
+      await _settle(tester);
+      final footer = find.byKey(const ValueKey('manga-reader-inline-footer'));
+      expect(tester.getRect(footer).bottom, closeTo(730, .01));
+      final bounds = _firstPage(tester);
+      expect(bounds.width, greaterThan(360));
+      final image = reader.baseImage(0)!;
+      await reader.flushProgress();
+      final anchor = workspace.commits.last.anchor;
+      workspace.missingDownload = 2;
+      final pull = await tester.startGesture(const Offset(180, 480));
+      await pull.moveBy(const Offset(0, -400));
+      await tester.pump();
+      expect(find.text('松手进入下一章'), findsOneWidget);
+      await pull.up();
+      await _settle(tester);
+      expect(find.text('本章尚未下载'), findsOneWidget);
+      expect(tester.getRect(footer).bottom, closeTo(730, .01));
+      expect(_firstPage(tester), bounds);
+      expect(reader.baseImage(0), same(image));
+      expect(reader.session, same(current));
+      expect(workspace.releasedChapters, isNot(contains(1)));
+      await reader.flushProgress();
+      final kept = workspace.commits.last.anchor;
+      expect((kept.pageIndex, kept.x, kept.y), (anchor.pageIndex, anchor.x, anchor.y));
+      final reverse = await tester.startGesture(center);
+      await reverse.moveBy(const Offset(0, 60));
+      await tester.pump();
+      expect(tester.getRect(footer).bottom, greaterThan(730));
+      await reverse.up();
+      await _settle(tester);
+      expect(workspace.opened, [1, 2]);
+      expect(reader.session, same(current));
+      hideCampusToast();
+      await tester.pump(kDoubleTapMinTime);
+      await close(tester);
+    });
+
+    testWidgets('${mode.name} 连续短页逐页读屏跨帧保持焦点，续读后主动滚动才恢复跟随', (tester) async {
+      workspace
+        ..prefs = workspace.prefs.copyWith(mode: mode)
+        ..probe = const MangaReaderPageProbe(width: 320, height: 280)
+        ..pageCount = 3;
+      const size = Size(320, 640);
+      await open(tester, size: size);
+      final reader = _reader(tester);
+      reader.jumpToPage(2);
+      await _tile(tester, workspace, 2);
+      await _settle(tester);
+      expect(reader.pageIndex, 2);
+      for (final target in [1, 0, 1]) {
+        final action = target < reader.pageIndex ? ui.SemanticsAction.decrease : ui.SemanticsAction.increase;
+        await performAction(tester, '阅读进度', action);
+        await _tile(tester, workspace, target);
+        await tester.pump(const Duration(milliseconds: 64));
+        await reader.flushProgress();
+        expect(reader.pageIndex, target);
+        expect(workspace.commits.last.anchor.pageIndex, target);
+        expect(tester.getSemantics(find.bySemanticsLabel('阅读进度')).value, '第 ${target + 1} 页，共 3 页');
+      }
+      expect(reader.canAutoScroll, isFalse, reason: '末页在屏内，正文已不能向下滚动');
+      await close(tester);
+      workspace.anchor = workspace.commits.last.anchor;
+      await open(tester, size: size);
+      await _tile(tester, workspace, 1);
+      await _tile(tester, workspace, 2);
+      await _settle(tester);
+      final resumed = _reader(tester);
+      expect(resumed.pageIndex, 1);
+      await tester.sendEventToBinding(PointerScrollEvent(
+        position: tester.getCenter(_viewport),
+        scrollDelta: const Offset(0, 50),
+      ));
+      await _settle(tester);
+      expect(resumed.pageIndex, 2);
+      await close(tester);
+    });
+
+    testWidgets('${mode.name} 320dp 两倍字号的常驻信息栏在换章卡入屏时隐藏，退出后恢复', (tester) async {
+      workspace.prefs = workspace.prefs.copyWith(mode: mode, showInfoBar: true);
+      workspace.probe = const MangaReaderPageProbe(width: 320, height: 1000);
+      workspace.missingAfter = 2;
+      workspace.pageCount = 1001;
+      tester.view.viewPadding = const FakeViewPadding(bottom: 28);
+      await open(tester, size: const Size(320, 640), scale: 2);
+      await _tile(tester, workspace, 0);
+      final reader = _reader(tester);
+      reader.hideOverlay();
+      reader.jumpToPage(workspace.pageCount - 1);
+      await _tile(tester, workspace, workspace.pageCount - 1);
+      await _settle(tester);
+      final info = find.byKey(const ValueKey('manga-reader-info-bar'));
+      final footer = find.byKey(const ValueKey('manga-reader-inline-footer'));
+      final counter = find.descendant(of: info, matching: find.byType(Text));
+      expect(tester.widget<Text>(counter).data, contains('\n'));
+      expect(footer, findsNothing);
+      Future<void> wheel(double dy) async {
+        await tester.sendEventToBinding(PointerScrollEvent(position: tester.getCenter(_viewport), scrollDelta: Offset(0, dy)));
+        await tester.pump();
+      }
+
+      await wheel(400);
+      expect(footer, findsOneWidget);
+      expect(info, findsNothing);
+      await wheel(220);
+      expect(info, findsNothing);
+      expect(tester.getRect(footer).bottom, closeTo(640, .01));
+      final button = find.text('进入下一章').hitTestable();
+      expect(button, findsOneWidget);
+      final hint = tester.getRect(find.text('继续上拉进入下一章'));
+      expect(tester.getRect(button).bottom, lessThanOrEqualTo(hint.top));
+      expect(hint.bottom, lessThanOrEqualTo(640 - 28));
+      await wheel(-300);
+      expect(footer, findsNothing);
+      expect(info, findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await close(tester);
+    });
+  }
 
   for (final position in MangaProgressPosition.values) {
     testWidgets('${position.name} 进度条按住只预览，松手才跳页', (tester) async {
@@ -995,6 +1409,110 @@ void main() {
   });
 
   for (final mode in [MangaReadingMode.ltr, MangaReadingMode.rtl]) {
+    testWidgets('${mode.name} 末章双页读屏退到组首页，末组与过渡卡都停用自动滚动和常亮', (tester) async {
+      workspace
+        ..prefs = workspace.prefs.copyWith(
+          mode: mode,
+          doublePageMode: MangaDoublePageMode.always,
+          doublePageCoverAlone: false,
+          keepScreenOn: false,
+          autoScrollSeconds: 1,
+        )
+        ..chapterCount = 1
+        ..pageCount = 4;
+      await open(tester);
+      final reader = _reader(tester);
+      reader.jumpToPage(3);
+      await _tile(tester, workspace, 2);
+      await _tile(tester, workspace, 3);
+      await _settle(tester);
+      expect(reader.pageIndex, 3);
+      await performAction(tester, '阅读进度', ui.SemanticsAction.decrease);
+      expect(reader.pageIndex, 2);
+      final auto = find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '自动滚动');
+      expect(tester.widget<IconButton>(auto).onPressed, isNull);
+      reader.step(true);
+      await _settle(tester);
+      expect(find.text('后面没有章节了'), findsOneWidget);
+      reader.toggleOverlay();
+      await _settle(tester);
+      expect(tester.widget<IconButton>(auto).onPressed, isNull);
+      reader.toggleAutoScroll();
+      await tester.pump(const Duration(seconds: 4));
+      expect(reader.autoScrolling, isFalse);
+      expect(reader.overlayVisible, isTrue);
+      expect(awake.on, isFalse);
+      expect(workspace.opened, [1]);
+      await close(tester);
+    });
+
+    testWidgets('${mode.name} 双页读屏从第四页逐页退回上一组，视口回写与续读锚点都保留目标', (tester) async {
+      workspace.prefs = workspace.prefs.copyWith(
+        mode: mode,
+        doublePageMode: MangaDoublePageMode.always,
+        doublePageCoverAlone: false,
+      );
+      await open(tester);
+      final reader = _reader(tester);
+      reader.jumpToPage(3);
+      await _tile(tester, workspace, 2);
+      await _tile(tester, workspace, 3);
+      await _settle(tester);
+      expect(reader.pageIndex, 3);
+      for (final target in [2, 1, 0, 1, 2]) {
+        final action = target < reader.pageIndex ? ui.SemanticsAction.decrease : ui.SemanticsAction.increase;
+        await performAction(tester, '阅读进度', action);
+        await _tile(tester, workspace, target);
+        await tester.pump();
+        await reader.flushProgress();
+        expect(reader.pageIndex, target);
+        expect(workspace.commits.last.anchor.pageIndex, target);
+        expect(find.bySemanticsLabel(target < 2 ? '第 1 至 2 页' : '第 3 至 4 页'), findsOneWidget);
+        expect(tester.getSemantics(find.bySemanticsLabel('阅读进度')).value, '第 ${target + 1} 页，共 $_pages 页');
+      }
+      await close(tester);
+      workspace.anchor = workspace.commits.last.anchor;
+      await open(tester);
+      await _tile(tester, workspace, 2);
+      await _tile(tester, workspace, 3);
+      await _settle(tester);
+      expect(_reader(tester).pageIndex, 2, reason: '重新进入时保留本组前一页的读屏锚点');
+      await close(tester);
+    });
+
+    testWidgets('${mode.name} 同屏双页各有长按语义，伙伴页离屏时画布只操作当前可见页', (tester) async {
+      workspace.probe = const MangaReaderPageProbe(width: 800, height: 800);
+      workspace.prefs = workspace.prefs.copyWith(
+        mode: mode,
+        doublePageMode: MangaDoublePageMode.always,
+        doublePageCoverAlone: false,
+      );
+      await open(tester);
+      final reader = _reader(tester);
+      await _tile(tester, workspace, 0);
+      await _tile(tester, workspace, 1);
+      await _settle(tester);
+      Future<void> checkAction(String label, int page) async {
+        await performAction(tester, label, ui.SemanticsAction.longPress);
+        expect(find.text('第 $page 页'), findsOneWidget);
+        expect(find.text('设为封面'), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await _settle(tester);
+      }
+
+      await checkAction('第 1 页', 1);
+      await checkAction('第 2 页', 2);
+      await reader.updatePreferences(reader.preferences.copyWith(scaleMode: MangaScaleMode.fitHeight));
+      reader.jumpToPage(0);
+      await _settle(tester);
+      expect(await _pixel(tester), (255, 0, 0));
+      await checkAction('第 1 至 2 页', 1);
+      await performAction(tester, '阅读进度', ui.SemanticsAction.increase);
+      expect(await _pixel(tester), (0, 255, 0));
+      await checkAction('第 1 至 2 页', 2);
+      await close(tester);
+    });
+
     testWidgets('${mode.name} 双页适高跳到末组，屏外末页底图不记进度，读至末沿才完成', (tester) async {
       workspace.pageCount = 2;
       workspace.probe = const MangaReaderPageProbe(width: 800, height: 800);
@@ -1210,6 +1728,41 @@ void main() {
     expect(reader.overlayVisible, isFalse);
     await close(tester);
   });
+
+  for (final mode in [MangaReadingMode.continuousVertical, MangaReadingMode.webtoon]) {
+    testWidgets('${mode.name} 末页仍能滚动，抵达正文末端禁用按钮，滚回同页后恢复', (tester) async {
+      workspace.prefs = workspace.prefs.copyWith(mode: mode);
+      workspace.probe = const MangaReaderPageProbe(width: 412, height: 1000);
+      await open(tester);
+      final reader = _reader(tester);
+      reader.jumpToPage(_pages - 1);
+      await _tile(tester, workspace, _pages - 1);
+      await _settle(tester);
+      final auto = find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '自动滚动');
+      bool enabled() => tester.widget<IconButton>(auto).onPressed != null;
+      Future<void> scroll(double dy) async {
+        await tester.sendEventToBinding(PointerScrollEvent(position: tester.getCenter(_viewport), scrollDelta: Offset(0, dy)));
+        await _settle(tester);
+        reader.toggleOverlay();
+        await _settle(tester);
+        expect(reader.pageIndex, _pages - 1);
+      }
+
+      expect(enabled(), isTrue);
+      await scroll(180);
+      expect(_firstPage(tester).bottom, closeTo(tester.getSize(_viewport).height, .01));
+      expect(enabled(), isFalse);
+      reader.toggleAutoScroll();
+      expect(reader.autoScrolling, isFalse);
+      expect(reader.overlayVisible, isTrue);
+      await scroll(-80);
+      expect(enabled(), isTrue);
+      reader.toggleAutoScroll();
+      expect(reader.autoScrolling, isTrue);
+      reader.pauseAutoScroll();
+      await close(tester);
+    });
+  }
 
   testWidgets('条漫自动滚动停在正文末端，不进入章节提示', (tester) async {
     workspace.prefs = workspace.prefs.copyWith(mode: MangaReadingMode.webtoon, autoScrollSeconds: 1);
@@ -1539,6 +2092,55 @@ void main() {
     expect(find.text('灰阶'), findsNothing);
     await close(tester);
   });
+
+  for (final (scenario, rejected, movedOn) in [
+    ('系统返回，写入被拒', true, false),
+    ('按钮返回，写入异常', false, false),
+    ('系统返回，写入完成前另开页面', true, true),
+  ]) {
+    testWidgets('$scenario，退场进度只向仍在前台的调用页反馈', (tester) async {
+      const origin = Text('阅读入口');
+      await open(tester, home: const Scaffold(body: origin));
+      final navigator = Navigator.of(tester.element(find.byWidget(origin)));
+      unawaited(navigator.push(CampusPageRoute<void>(
+        builder: (_) => MangaReaderPage(runtime: runtime, service: service, chapterId: 1),
+      )));
+      await _settle(tester);
+      final reader = _reader(tester);
+      final progress = workspace.progress = Completer<MangaWriteOutcome>();
+      reader.jumpToPage(1);
+      await _tile(tester, workspace, 1);
+      expect(workspace.commits, isEmpty);
+      if (rejected) {
+        await tester.binding.handlePopRoute();
+      } else {
+        await tester.tap(find.byTooltip('返回'));
+      }
+      await _settle(tester);
+      expect(_viewport, findsNothing);
+      expect(find.byWidget(origin), findsOneWidget);
+      expect(workspace.commits.single.anchor.pageIndex, 1);
+      if (movedOn) {
+        unawaited(navigator.push(CampusPageRoute<void>(builder: (_) => const Scaffold(body: Text('另一页')))));
+        await _settle(tester);
+      }
+      if (rejected) {
+        progress.complete(MangaWriteOutcome.rejected);
+      } else {
+        progress.completeError(StateError('写入异常'));
+      }
+      await _waitForClose(tester, reader);
+      await _settle(tester);
+      expect(workspace.commits, hasLength(1));
+      if (movedOn) {
+        expect(find.text('另一页'), findsOneWidget);
+        expect(find.textContaining('阅读进度保存'), findsNothing);
+      } else {
+        expect(find.text(rejected ? '阅读进度保存失败' : '阅读进度保存结果未知，请核对'), findsOneWidget);
+      }
+      await close(tester);
+    });
+  }
 
   testWidgets('翻页防抖，后台与换章立即写锚点，恢复前台后可继续读，末页即时标记', (tester) async {
     await open(tester);

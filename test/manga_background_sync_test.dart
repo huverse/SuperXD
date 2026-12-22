@@ -181,6 +181,25 @@ void main() {
     expect((await reopened.maintenancePreferences()).lastBackupAt, schedule.lastBackupAt);
   });
 
+  test('创建备份期间排队修改 Wi-Fi 和保留份数，各次写入在工作区锁内合并最新状态', () async {
+    final workspace = await openLocalMangaWorkspace(base);
+    addTearDown(workspace.close);
+    await workspace.saveMaintenancePreferences(const MangaMaintenancePreferences(autoBackup: true));
+    final (entry, _, _) = await (
+      workspace.createAutoBackupNow(),
+      workspace.updateMaintenancePreferences((latest) => latest.copyWith(wifiOnly: false)),
+      workspace.updateMaintenancePreferences((latest) => latest.copyWith(backupKeepCount: 1)),
+    ).wait;
+    final prefs = await workspace.maintenancePreferences();
+    expect(prefs.lastSummary, '已创建私有备份');
+    expect(prefs.lastBackupAt, entry.createdAt);
+    expect(prefs.wifiOnly, isFalse);
+    expect(prefs.backupKeepCount, 1);
+    final schedule = await store.readSchedule();
+    expect(schedule.toJson(includeSummary: false), prefs.toJson(includeSummary: false));
+    expect(schedule.backupDue(entry.createdAt), isFalse);
+  });
+
   test('生产维护工厂读取仅本机偏好，独立开库，离线备份后立即归还工作区', () async {
     await policy.setMode(NetworkMode.local);
     final local = await openLocalMangaWorkspace(base);

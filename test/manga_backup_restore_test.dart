@@ -411,6 +411,40 @@ void main() {
       await expectClean();
     });
 
+    test('清单已提交但维护记录写入失败，返回本次备份和记录警告', () async {
+      await restore(_original());
+      final external = await openDatabase(mainFile.path, singleInstance: false);
+      try {
+        await external.execute('''CREATE TRIGGER reject_run BEFORE INSERT ON manga_maintenance_pref
+          BEGIN SELECT RAISE(ABORT, 'record'); END''');
+      } finally {
+        await external.close();
+      }
+      final saved = await workspace.createAutoBackupNow();
+      expect(saved.warning, MangaBackupWarning.record);
+      expect((await workspace.autoBackups()).single.sha256, saved.sha256);
+      expect((await workspace.maintenancePreferences()).lastBackupAt, isNull);
+    });
+
+    test('私有备份提交后排程快照写入失败，回读清单仍能预检这份备份', () async {
+      await restore(_original());
+      await Directory(p.join(base.path, 'maintenance_schedule.json.tmp')).create();
+      final saved = await workspace.createAutoBackupNow();
+      expect(saved.warning, MangaBackupWarning.schedule);
+      final persisted = (await workspace.autoBackups()).single;
+      expect(persisted.fileName, saved.fileName);
+      expect(persisted.warning, isNull);
+      expect((await workspace.maintenancePreferences()).lastBackupAt, saved.createdAt);
+      final preview = await workspace.inspectAutoBackup(saved.fileName);
+      expect(preview.plan.input.sha256, saved.sha256);
+      await workspace.discardBackup(preview);
+      await expectLater(
+        workspace.saveMaintenancePreferences(const MangaMaintenancePreferences(autoBackup: true)),
+        throwsA(isA<MangaScheduleException>().having((e) => e.cause, 'cause', isA<FileSystemException>())),
+      );
+      expect((await workspace.maintenancePreferences()).autoBackup, isTrue);
+    });
+
     test('只操作清单条目，备份被等长替换、清单损坏和越界文件名均拒绝', () async {
       await restore(_original());
       final entry = await workspace.createAutoBackupNow();

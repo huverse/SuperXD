@@ -16,6 +16,7 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_theme.dart';
@@ -42,9 +43,11 @@ class _Lease implements DisplayLease {
 
 class _Display extends Fake implements DisplayOrientationPort {
   final leases = <_Lease>[];
+  late DisplayOrientationRequest requested;
   Completer<void>? gate;
   @override
   DisplayLease acquire(Object owner, DisplayOrientationRequest orientation, DisplayUiChrome chrome) {
+    requested = orientation;
     final lease = _Lease(chrome, gate?.future ?? Future<void>.value());
     leases.add(lease);
     return lease;
@@ -228,6 +231,50 @@ void _checks() {
     expect(display.leases.last.chrome, DisplayUiChrome.edgeToEdge);
     expect(tester.state(viewport), same(state));
   }, display: display);
+
+  final orientation = _Display();
+  check('方向菜单实际点选只改方向位，跟随默认后读取新全局值并更新窗口', (tester, reader) async {
+    const otherBits = 0x4020ffc0 | 1;
+    final id = chapters.first.mangaId;
+    final stored = reader.book.viewerFlags & ~0x3f;
+    await reader.updateBook(const MangaBookReaderSettings(viewerFlags: otherBits | (5 << 3)));
+    await reader.updatePreferences(reader.preferences.copyWith(orientation: MangaReaderOrientation.lockedPortrait));
+    await tester.tapWhenReady(find.byTooltip('阅读设置'));
+
+    Future<void> select(String field, String label, int bits, DisplayOrientationRequest request) async {
+      await tester.tapWhenReady(find.byWidgetPredicate(
+        (widget) => widget is CampusMenuField<MangaReaderOrientation> && widget.label == field,
+      ));
+      await tester.tapWhenReady(find.text(label).last);
+      await tester.pumpAndSettle();
+      // 等待设置防抖，再用同一条写队列的进度提交等到 SQLite 写完。
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.resolve(reader.flushProgress());
+      expect(reader.book.viewerFlags, otherBits | (bits << 3), reason: label);
+      final saved = await tester.resolve(service.workspace.bookReaderSettings(id));
+      expect(saved.viewerFlags, stored | (bits << 3) | 1, reason: label);
+      expect(orientation.requested, request, reason: label);
+    }
+
+    await select('本书方向', '反向竖屏', 6, DisplayOrientationRequest.reversePortrait);
+    await select('本书方向', '跟随默认', 0, DisplayOrientationRequest.portraitLocked);
+    final original = await tester.resolve(service.workspace.readerPreferences());
+    expect(original.orientation, MangaReaderOrientation.lockedPortrait);
+    await select('默认屏幕方向', '横屏', 0, DisplayOrientationRequest.landscape);
+    final updated = await tester.resolve(service.workspace.readerPreferences());
+    expect(updated.orientation, MangaReaderOrientation.landscape);
+    await tester.tapWhenReady(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    await tester.tapWhenReady(find.byTooltip('屏幕方向'));
+    await tester.tapWhenReady(find.text('竖屏'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.resolve(reader.flushProgress());
+    expect(orientation.requested, DisplayOrientationRequest.portraitLocked);
+    expect(reader.book.viewerFlags, otherBits | (2 << 3));
+    expect((await tester.resolve(service.workspace.bookReaderSettings(id))).viewerFlags, stored | (2 << 3) | 1);
+    expect((await tester.resolve(service.workspace.readerPreferences())).orientation, MangaReaderOrientation.landscape);
+  }, display: orientation);
 
   check('本书设置和全局默认分组，双击缩放与缩放后先平移可分别关闭', (tester, reader) async {
     await tester.tapWhenReady(find.byTooltip('阅读设置'));
@@ -525,6 +572,29 @@ void _checks() {
     expect(find.text('星际航线'), findsOneWidget);
     expect(row(2), findsNothing);
     expect(reader.session!.chapter.read, isTrue);
+  });
+
+  check('320dp 两倍字号的常驻信息栏保留时钟和页数，避开系统手势区', (tester, reader) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.viewPadding = const FakeViewPadding(bottom: 28);
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    reader.hideOverlay();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    final counter = find.descendant(
+      of: find.byKey(const ValueKey('manga-reader-info-bar')),
+      matching: find.byType(Text),
+    );
+    final text = tester.widget<Text>(counter);
+    expect(text.semanticsLabel ?? text.data, matches(RegExp(r'^第 1 / 3 页 · \d{2}:\d{2}$')));
+    final paragraph = tester.renderObject<RenderParagraph>(
+      find.descendant(of: counter, matching: find.byType(RichText)),
+    );
+    expect(paragraph.didExceedMaxLines, isFalse);
+    expect(paragraph.textSize.width, lessThanOrEqualTo(paragraph.size.width + .5));
+    expect(tester.getRect(counter).bottom, lessThanOrEqualTo(640 - 28));
+    expect(tester.takeException(), isNull);
   });
 
   check('收起工具栏时常驻页码和时钟，热区预览变更后自动收起', (tester, reader) async {

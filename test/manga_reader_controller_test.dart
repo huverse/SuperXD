@@ -27,6 +27,9 @@ MangaChapterRecord _chapter(int id, {int lastPage = 2}) => MangaChapterRecord(
 class _Workspace extends Fake implements MangaWorkspacePort {
   final opened = <int>[];
   final prefetched = <int>[];
+  final indexedDownloads = <int>{};
+  final movedDownloads = <int>{};
+  final onlineFallbacks = <int>[];
   final released = <int>[];
   final releasesAtPrune = <List<int>>[];
 
@@ -66,15 +69,26 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   Future<MangaBookReaderSettings> bookReaderSettings(int mangaId) async => book;
 
   @override
+  bool canReuseReaderPrefetch(MangaReaderChapterSession session) => !indexedDownloads.contains(session.chapter.id);
+
+  @override
   Future<MangaReaderChapterSession> openChapter(
     int chapterId, {
     MangaChapterFilter filter = const MangaChapterFilter(),
     Future<void>? cancel,
     bool incognito = false,
     bool prefetch = false,
+    bool requireDownload = false,
+    bool verifyIndexedDownload = false,
   }) async {
     opened.add(chapterId);
     if (prefetch) prefetched.add(chapterId);
+    if (movedDownloads.contains(chapterId)) {
+      if (requireDownload || (verifyIndexedDownload && indexedDownloads.contains(chapterId))) {
+        throw const MangaException(MangaErrorCode.conflict, '离线文件已变更');
+      }
+      onlineFallbacks.add(chapterId);
+    }
     if (blockedChapter == chapterId) {
       await cancel;
       canceledChapter = chapterId;
@@ -264,6 +278,48 @@ void main() {
     expect(workspace.writes, hasLength(1), reason: '换章后旧 revision 不得覆盖新章');
     expect(reader.session, isNull);
   });
+
+  for (final prefetchAgain in [false, true]) {
+    testWidgets('默认在线模式移走整章，${prefetchAgain ? "重新预读后" : "立即"}再次点下一章均保留原章', (tester) async {
+      setupReader();
+      workspace.indexedDownloads.add(3);
+      await reader.load();
+      final current = reader.session!;
+      expect(current.next!.offline, isFalse);
+      reader.reportAnchor(_anchor(4));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(workspace.prefetched, [3]);
+      workspace.movedDownloads.add(3);
+
+      const message = '本章文件已变更，请核对离线文件';
+      await reader.changeChapter(true);
+      expect(errors, [message]);
+      expect(reader.session, same(current));
+      expect(workspace.released, [3]);
+      if (prefetchAgain) {
+        reader.setForeground(false, keepTextures: true);
+        reader.setForeground(true);
+        reader.reportAnchor(_anchor(4));
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(workspace.prefetched, [3, 3]);
+      }
+      await reader.changeChapter(true);
+      expect(errors, [message, message]);
+      expect(reader.session, same(current));
+      expect(reader.pageIndex, 4);
+      expect(workspace.onlineFallbacks, isEmpty);
+
+      if (prefetchAgain) {
+        workspace.indexedDownloads.remove(3);
+      } else {
+        workspace.movedDownloads.remove(3);
+      }
+      await reader.changeChapter(true);
+      expect(reader.session?.chapter.id, 3);
+      expect(workspace.onlineFallbacks, [if (prefetchAgain) 3]);
+      await reader.close();
+    });
+  }
 
   testWidgets('进入末三页只预热下一章首页，切章首次通知时探图和底图已就绪', (tester) async {
     setupReader();
@@ -511,6 +567,22 @@ void main() {
     expect(reader.autoScrolling, isFalse);
     reader.toggleAutoScroll();
     expect(reader.autoScrolling, isFalse, reason: '读完后不再空转');
+    await reader.close();
+  });
+
+  testWidgets('末章过渡卡请求下一章无目标时主动取消已有定时器', (tester) async {
+    setupReader();
+    workspace.lastChapter = true;
+    await reader.load();
+    var steps = 0;
+    reader.onStep = (_) => steps++;
+    reader.toggleAutoScroll();
+    expect(reader.autoScrolling, isTrue);
+    await reader.changeChapter(true);
+    expect(reader.autoScrolling, isFalse);
+    await tester.pump(Duration(seconds: reader.autoScrollSeconds * 3));
+    expect(steps, 0);
+    expect(workspace.opened, [2]);
     await reader.close();
   });
 

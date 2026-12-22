@@ -11,6 +11,7 @@ import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
@@ -197,11 +198,9 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
           CampusIcon(CampusIcons.tag, color: muted),
           const SizedBox(width: CampusGap.medium),
           Expanded(
-            child: Text(
-              category.name,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.bodyLarge,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: CampusGap.small),
+              child: BalancedText(category.name, style: Theme.of(context).textTheme.bodyLarge),
             ),
           ),
           if (category.isDefault)

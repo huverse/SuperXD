@@ -63,6 +63,15 @@ final class MangaExternalStorage: NSObject, UIDocumentPickerDelegate, UIAdaptive
       do {
         let value = try action()
         DispatchQueue.main.async { result(value) }
+      } catch MangaDirectory.Failure.conflict {
+        let failure = FlutterError(code: "STORAGE_CONFLICT", message: "外部目录已有同名文件", details: nil)
+        DispatchQueue.main.async { result(failure) }
+      } catch MangaDirectory.Failure.notPublished {
+        let failure = FlutterError(code: "STORAGE_NOT_PUBLISHED", message: "外部目录未写入", details: nil)
+        DispatchQueue.main.async { result(failure) }
+      } catch MangaDirectory.Failure.unconfirmed {
+        let failure = FlutterError(code: "STORAGE_UNCONFIRMED", message: "请检查外部目录是否有额外副本", details: nil)
+        DispatchQueue.main.async { result(failure) }
       } catch {
         let failure = FlutterError(code: "MANGA_STORAGE", message: "外部目录操作失败，请检查授权和文件", details: nil)
         DispatchQueue.main.async { result(failure) }
@@ -78,7 +87,7 @@ private struct MangaDirectory {
     let bookmark: Data? // JSONEncoder 以 Base64 编码。无书签时只认本应用的 Documents/Manga。
   }
 
-  private enum Failure: Error { case invalid }
+  enum Failure: Error { case invalid, conflict, notPublished, unconfirmed }
   private let files = FileManager.default
   private let roots = ["local", "downloads", "autobackup"]
   private let maxBytes = 2 << 30
@@ -110,7 +119,7 @@ private struct MangaDirectory {
 
   private func readBinding(_ config: URL) throws -> Binding? {
     guard let info = try inspect(config) else { return nil }
-    guard !info.folder, info.bytes <= 1 << 20 else { throw Failure.invalid }
+    guard !info.folder, info.bytes >= 0, info.bytes <= 1 << 20 else { throw Failure.invalid }
     let binding = try JSONDecoder().decode(Binding.self, from: Data(contentsOf: config))
     guard binding.bindingId.count == 64, !binding.displayPath.isEmpty else { throw Failure.invalid }
     return binding
@@ -187,11 +196,29 @@ private struct MangaDirectory {
         result = Result { try perform(url) }
       }
     }
-    guard failure == nil, let result else { throw Failure.invalid }
-    return try result.get()
+    // 协调器的错误不能掩盖改名失败后已核定的发布结果。
+    guard let result else { throw Failure.invalid }
+    let value = try result.get()
+    guard failure == nil else { throw Failure.invalid }
+    return value
   }
 
   func handle(_ method: String, _ args: [String: Any]) throws -> Any? {
+    // 书签解析、文件协调和暂存都可能先失败。只有发起独占改名后才可能丢失发布回执。
+    var publicationStarted = false
+    do {
+      return try perform(method, args) { publicationStarted = true }
+    } catch Failure.conflict {
+      throw Failure.conflict
+    } catch {
+      if !publicationStarted && (method == "writeFile" || method == "writeDirectory") {
+        throw Failure.notPublished
+      }
+      throw error
+    }
+  }
+
+  private func perform(_ method: String, _ args: [String: Any], beginPublication: @escaping () -> Void) throws -> Any? {
     if method == "bindAppPublicDirectory" { return try bind(nil) }
     let config = try support().appendingPathComponent("external_storage.json")
     if method == "clearExternalDirectory" {
@@ -237,8 +264,12 @@ private struct MangaDirectory {
         if let (folder, info) = try resolve(root, path) {
           guard info.folder else { throw Failure.invalid }
           try walk(folder, depth: depth) { _, parts, item in
-            bytes += item.bytes
-            if !measure { entries.append(item.entry(path + parts)) }
+            if measure {
+              guard item.bytes >= 0 else { throw Failure.invalid }
+              bytes += item.bytes
+            } else {
+              entries.append(item.entry(path + parts))
+            }
           }
         }
         if measure { return bytes }
@@ -251,7 +282,8 @@ private struct MangaDirectory {
         let isFolder = method == "writeDirectory"
         let origin = try privateSource(source, root: first, folder: isFolder)
         let parent = try directory(root, Array(path.dropLast()))
-        try publish(origin, to: parent.appendingPathComponent(name, isDirectory: isFolder), folder: isFolder)
+        let target = parent.appendingPathComponent(name, isDirectory: isFolder)
+        try publish(origin, to: target, folder: isFolder, beginPublication: beginPublication)
         return nil
       case "deleteEntry":
         guard let (target, info) = try resolve(root, path) else { return nil }
@@ -282,6 +314,8 @@ private struct MangaDirectory {
   }
 
   private struct Info: Equatable {
+    let device: dev_t
+    let inode: ino_t
     let folder: Bool
     let bytes: Int
     let modifiedMs: Int
@@ -305,7 +339,8 @@ private struct MangaDirectory {
     if type == mode_t(S_IFLNK) && skipLinks { return nil }
     guard type == mode_t(S_IFDIR) || type == mode_t(S_IFREG) else { throw Failure.invalid }
     let time = item.st_mtimespec
-    return Info(folder: type == mode_t(S_IFDIR), bytes: type == mode_t(S_IFREG) ? Int(item.st_size) : 0,
+    return Info(device: item.st_dev, inode: item.st_ino, folder: type == mode_t(S_IFDIR),
+                bytes: type == mode_t(S_IFREG) ? max(-1, Int(item.st_size)) : 0,
                 modifiedMs: time.tv_sec * 1000 + time.tv_nsec / 1_000_000)
   }
 
@@ -401,7 +436,7 @@ private struct MangaDirectory {
     let cache = try directory(system(.cachesDirectory), ["manga_ext_cache"])
     guard let requested = args["cachePath"] as? String,
           canonical((requested as NSString).deletingLastPathComponent) == canonical(cache.path),
-          info.bytes <= maxBytes else { throw Failure.invalid }
+          (0...maxBytes).contains(info.bytes) else { throw Failure.invalid }
     if let size = args["expectedSize"] as? Int, size != info.bytes { throw Failure.invalid }
     if let modified = args["expectedModifiedMs"] as? Int, modified != info.modifiedMs { throw Failure.invalid }
     let ext = source.pathExtension
@@ -419,14 +454,18 @@ private struct MangaDirectory {
     return target.path
   }
 
-  private func publish(_ source: URL, to target: URL, folder: Bool) throws {
-    guard try inspect(target) == nil else { throw Failure.invalid }
+  private func publish(_ source: URL, to target: URL, folder: Bool, beginPublication: (() -> Void)? = nil) throws {
+    guard try inspect(target) == nil else {
+      if beginPublication != nil { throw Failure.conflict }
+      throw Failure.invalid
+    }
     let temp = target.deletingLastPathComponent().appendingPathComponent(".superxd-\(UUID().uuidString)", isDirectory: folder)
     if folder {
       try files.createDirectory(at: temp, withIntermediateDirectories: false)
     } else {
       try copy(source, to: temp)
     }
+    let staged: Info
     do {
       if folder {
         try walk(source, depth: maxDepth, strict: true) { url, parts, info in
@@ -439,16 +478,36 @@ private struct MangaDirectory {
           }
         }
       }
-      // 同目录改名发布，若文件管理器已抢先创建同名目标则保留用户文件。
-      try files.moveItem(at: temp, to: target)
+      guard let beginPublication else {
+        try files.moveItem(at: temp, to: target)
+        return
+      }
+      // 判空后文件管理器仍可能抢先发布。同目录独占改名，绝不覆盖同名原件。
+      guard let original = try inspect(temp), original.folder == folder else { throw Failure.invalid }
+      staged = original
+      beginPublication()
     } catch {
       try? files.removeItem(at: temp)
       throw error
     }
+    if Darwin.renamex_np(temp.path, target.path, UInt32(RENAME_EXCL)) == 0 { return }
+    let conflict = errno == EEXIST
+    // 即使明确重名，暂存也可能留下完整的未加密副本。只回收原位同一项，失败时保留提醒。
+    do {
+      if !conflict {
+        guard try inspect(target) == nil else { throw Failure.unconfirmed }
+      }
+      guard try inspect(temp) == staged else { throw Failure.unconfirmed }
+      try files.removeItem(at: temp)
+    } catch {
+      throw Failure.unconfirmed
+    }
+    if conflict { throw Failure.conflict }
+    throw Failure.notPublished
   }
 
   private func copy(_ source: URL, to target: URL) throws {
-    guard let info = try inspect(source), !info.folder, info.bytes <= maxBytes else { throw Failure.invalid }
+    guard let info = try inspect(source), !info.folder, (0...maxBytes).contains(info.bytes) else { throw Failure.invalid }
     let read = Darwin.open(source.path, O_RDONLY | O_NOFOLLOW)
     guard read >= 0 else { throw Failure.invalid }
     let input = FileHandle(fileDescriptor: read, closeOnDealloc: true)

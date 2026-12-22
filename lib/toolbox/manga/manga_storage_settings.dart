@@ -109,7 +109,7 @@ class _StorageState extends _SettingsState<MangaStorageSettingsPage, _StorageSet
     final shortcut = location.supportsAppDocumentsShortcut;
     final canPick = location.supportsCustomPicker;
     final unavailable = external && !location.available;
-    const usage = '新导入、下载和备份将写入所选目录';
+    const usage = '新导入和下载将写入所选目录。标准备份会另存未加密副本，可能含历史、追踪和笔记。';
     final publicPath = shortcut ? '我的 iPhone › SuperXD › Manga' : '文件管理 › 下载 › SuperXD';
     final path = location.displayPath.isEmpty ? '外部目录' : location.displayPath;
     final service = widget.service;
@@ -134,7 +134,7 @@ class _StorageState extends _SettingsState<MangaStorageSettingsPage, _StorageSet
           shortcut ? '使用「文件」App 目录' : '启用公共下载目录',
           shortcut ? CampusIcons.installFile : CampusIcons.download,
           () => _scan(service.bindAppPublicStorage),
-          subtitle: external ? publicPath : '$publicPath\n$usage',
+          subtitle: '$publicPath\n$usage',
           notify: false,
         ),
       if (canPick)
@@ -142,15 +142,19 @@ class _StorageState extends _SettingsState<MangaStorageSettingsPage, _StorageSet
           shortcut ? '选择其他目录' : external ? '更换存储目录' : '选择外部存储目录',
           external ? CampusIcons.swapDevice : CampusIcons.open,
           () => _scan(service.pickExternalStorage),
-          subtitle: external || shortcut ? null : usage,
+          subtitle: usage,
           notify: false,
         ),
       if (external) action('恢复默认私有目录', CampusIcons.restore, _reset, notify: false),
     ]);
   }
 
-  Widget _size(String label, IconData icon, int? bytes) =>
-      MangaSettingRow(label: label, icon: icon, summary: bytes == null ? '—' : mangaByteSize(bytes));
+  Widget _size(String label, IconData icon, int? bytes) => MangaSettingRow(
+    label: label,
+    icon: icon,
+    summary: bytes == null ? '—' : mangaByteSize(bytes),
+    wrapSummary: true,
+  );
 
   @override
   List<Widget> sections(_StorageSettings data) {
@@ -191,25 +195,35 @@ class _StorageState extends _SettingsState<MangaStorageSettingsPage, _StorageSet
       ]),
       group('备份与侧车', [
         action('导入与备份', CampusIcons.exportLogs, () => push(MangaBackupPage(runtime: widget.runtime, service: widget.service))),
-        toggle(
-          external ? '自动备份并保存外部副本' : '自动私有备份',
-          external ? CampusIcons.copy : CampusIcons.lock,
-          prefs.autoBackup,
-          (v) => saveMaintenance(prefs.copyWith(autoBackup: v)),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            toggle(
+              external ? '自动备份并保存外部副本' : '自动私有备份',
+              external ? CampusIcons.copy : CampusIcons.lock,
+              prefs.autoBackup,
+              (v) => saveMaintenance((latest) => latest.copyWith(autoBackup: v)),
+            ),
+            if (external)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.medium),
+                child: BalancedText(mangaBackupMirrorNotice, style: Theme.of(context).textTheme.bodyMedium),
+              ),
+          ],
         ),
         choice(
           '备份间隔',
           CampusIcons.schulte,
           prefs.backupIntervalHours,
           {for (final hours in MangaMaintenancePreferences.backupIntervals) hours: '$hours 小时'},
-          (v) => saveMaintenance(prefs.copyWith(backupIntervalHours: v)),
+          (v) => saveMaintenance((latest) => latest.copyWith(backupIntervalHours: v)),
         ),
         choice(
           '保留份数',
           CampusIcons.hanoi,
           prefs.backupKeepCount,
           mangaBackupKeepOptions,
-          (v) => saveMaintenance(prefs.copyWith(backupKeepCount: v)),
+          (v) => saveMaintenance((latest) => latest.copyWith(backupKeepCount: v)),
         ),
       ]),
     ];

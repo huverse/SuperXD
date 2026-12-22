@@ -41,6 +41,7 @@ class MangaReaderController extends ChangeNotifier {
   MangaReaderChapterSession? session;
   MangaReaderPreferences preferences;
   MangaBookReaderSettings book = const MangaBookReaderSettings();
+  bool? _remoteBook;
   bool loading = true;
   bool failed = false;
   MangaChallengeRequest? chapterChallenge;
@@ -54,6 +55,7 @@ class MangaReaderController extends ChangeNotifier {
   int get pageCount => session?.pages.length ?? 0;
   int pageIndex = 0;
   int jumpGeneration = 0;
+  bool focusJumpInSpread = false;
   MangaChapterAnchor? initialAnchor;
   MangaReadingMode get mode => book.mode == MangaReadingMode.followDefault ? preferences.mode : book.mode;
   bool get _continuous => mode == MangaReadingMode.webtoon || mode == MangaReadingMode.continuousVertical;
@@ -90,6 +92,8 @@ class MangaReaderController extends ChangeNotifier {
   int _sequence = 0;
   bool _completed = false;
   bool _progressChanged = false;
+  String? _exitProgressError;
+  String? get exitProgressError => _exitProgressError;
 
   void Function(bool forward)? onStep;
   bool _autoScrolling = false;
@@ -98,13 +102,16 @@ class MangaReaderController extends ChangeNotifier {
   Timer? _tapZoneTimer;
   MangaTapLayout? _previewLayout;
   bool get autoScrolling => _autoScrolling;
+  bool get canAutoScroll => autoScrolling || (!_closed && !loading && !failed && _foreground && !_autoBlocked);
   bool get continuousAutoScroll => autoScrolling && _continuous;
   int get autoScrollSeconds => book.autoScrollSeconds ?? preferences.autoScrollSeconds;
   bool get _autoBlocked {
     if (pageFailed(pageIndex)) return true;
-    if (_continuous) return false;
+    // 读屏可选中末组的前一页。排版前暂按页码判断，排版后以能否继续平移或翻组为准。
+    final atEnd = _pageCompleted ?? (pageIndex == pageCount - 1);
+    if (_continuous) return atEnd;
     if (_textures?.failedSpread(pageIndex) ?? false) return true;
-    return _pageCompleted != false && pageIndex == pageCount - 1 && session?.next == null;
+    return atEnd && session?.next == null;
   }
   bool get tapZonePreviewVisible => _tapZoneTimer != null;
   MangaTapLayout get previewLayout => _previewLayout ?? tapLayout;
@@ -144,12 +151,12 @@ class MangaReaderController extends ChangeNotifier {
     }
   }
 
-  Future<void> load() {
+  Future<void> load({bool recheckOffline = false}) {
     if (_closed) return Future.value();
-    return _opening ??= _open().whenComplete(() => _opening = null);
+    return _opening ??= _open(recheckOffline: recheckOffline).whenComplete(() => _opening = null);
   }
 
-  Future<void> _open() async {
+  Future<void> _open({required bool recheckOffline}) async {
     loading = true;
     failed = false;
     chapterChallenge = null;
@@ -162,14 +169,22 @@ class MangaReaderController extends ChangeNotifier {
         preferences = saved.copyWith(incognito: _initialIncognito);
         _changed();
       }
-      final prefetched = _neighbors.remove(_target);
+      final prefetched = recheckOffline ? null : _neighbors.remove(_target);
       await _releaseNeighbors();
       next = await prefetched;
       if (_closed) return;
       final filter = _chapterFilter;
       if (next == null) {
         final cancel = _cancelOpen = Completer<void>();
-        next = await _workspace.openChapter(_target, filter: filter, cancel: cancel.future, incognito: incognito);
+        next = await _workspace.openChapter(
+          _target,
+          filter: filter,
+          cancel: cancel.future,
+          requireDownload: recheckOffline,
+          // 复验失败会释放所有预读。连续点选同一邻章仍由工作区按当前索引核对原件。
+          verifyIndexedDownload: session?.next?.id == _target || session?.previous?.id == _target,
+          incognito: incognito,
+        );
       } else if (_checkNeighbors(filter)) {
         // 在预取后读完或标记了上一章，重新核对反向邻章，避免反向跳回已筛掉的章节。
         next = await _workspace.refreshReaderNeighbors(next, filter);
@@ -188,8 +203,24 @@ class MangaReaderController extends ChangeNotifier {
       _activate(next);
     } catch (error, stack) {
       if (_closed) return;
-      failed = true;
+      // 目录状态与实际开章之间可能缺页或丢失授权。保留原章，只有图源验证仍需展示验证入口。
+      final current = session;
       if (error is MangaRemoteException) chapterChallenge = error.challenge;
+      if (current != null && chapterChallenge == null) {
+        _target = current.chapter.id;
+        initialAnchor = _anchor;
+        if (_foreground && _anchor != null) _readingTime.start();
+        final message = switch (error) {
+          MangaException(code: MangaErrorCode.restricted) => '本章尚未下载',
+          MangaRemoteException(code: MangaErrorCode.conflict) => '本章文件已变更，请核对离线文件',
+          FormatException() => '本章内容不完整或格式异常',
+          TimeoutException() => '打开章节超时，请重试',
+          _ => mangaRemoteError(error, '无法切换章节，请重试'),
+        };
+        _error('change_chapter', error, stack, message);
+        return;
+      }
+      failed = true;
       _error('open', error, stack);
       _remoteError(error);
     } finally {
@@ -215,6 +246,7 @@ class MangaReaderController extends ChangeNotifier {
     _progressChanged = false;
     _readingTime.reset();
     initialAnchor = restart ? null : next.anchor;
+    focusJumpInSpread = initialAnchor != null;
     _pageCompleted = null;
     _sequence = next.anchor?.sequence ?? 0;
     pageIndex = restart ? 0 : (initialAnchor?.pageIndex ?? next.chapter.data.lastPageRead).clamp(0, pageCount - 1);
@@ -291,6 +323,7 @@ class MangaReaderController extends ChangeNotifier {
         filter: _chapterFilter,
         cancel: cancel.future,
         prefetch: true,
+        verifyIndexedDownload: true,
         incognito: incognito,
       );
       if (cancel.isCompleted) {
@@ -317,17 +350,73 @@ class MangaReaderController extends ChangeNotifier {
 
   Future<void> changeChapter(bool forward) async {
     if (_reloading != null) await _reloading;
-    final chapter = forward ? session?.next : session?.previous;
-    if (chapter != null) await openChapter(chapter.id);
+    final current = session;
+    final chapter = forward ? current?.next : current?.previous;
+    if (_closed || loading) return;
+    if (chapter == null) {
+      pauseAutoScroll();
+      return;
+    }
+    await openChapter(chapter.id, recheckOffline: chapter.offline);
   }
 
-  Future<void> openChapter(int chapterId) async {
+  // 阅读路由只涉及同一本书，复用书名查询确定来源。下载限制仍在目录点选时读当前值。
+  Future<String> bookTitle(int mangaId) async {
+    final record = await _workspace.manga(mangaId);
+    if (record == null) return '';
+    _remoteBook = record.remoteInstanceId != null || !record.data.source.isLocal;
+    return record.title;
+  }
+
+  // 邻章查询已按下载限制筛选，目录则保留全部章节。交接前核对，避免挂起当前画布后才发现不可读。
+  Future<void> openDirectoryChapter(MangaChapterRecord chapter) async {
+    final current = session?.chapter;
+    if (_closed || loading || current == null || current.mangaId != chapter.mangaId || current.id == chapter.id) return;
+    if (!chapter.offline && _remoteBook != false) {
+      try {
+        if (_remoteBook == null) await bookTitle(chapter.mangaId);
+        if (_remoteBook == null) throw StateError('书目已失效');
+        final offlineOnly = _remoteBook! && (await _workspace.preferences()).downloadedOnly;
+        if (_closed || !_foreground || loading || session?.chapter.id != current.id) return;
+        if (offlineOnly) {
+          _onError?.call('本章尚未下载');
+          return;
+        }
+      } catch (error, stack) {
+        _error('check_chapter', error, stack, '无法核对章节下载状态');
+        return;
+      }
+    }
+    // 外部目录可在预读后失去授权、被替换或缺页。点选已下载章时重新查清单和文件。
+    await openChapter(chapter.id, recheckOffline: chapter.offline);
+  }
+
+  Future<void> openChapter(int chapterId, {bool recheckOffline = false}) async {
     if (_reloading != null) await _reloading;
     if (_closed || loading || session?.chapter.id == chapterId) return;
-    _stopAutoScroll();
-    final next = _nextChapter;
+    pauseAutoScroll();
+    // 邻章游标没有可靠的离线标记。首页底图与清单共用这道核对，不依赖书名查询成功。
+    final pending = _neighbors[chapterId];
+    if (!recheckOffline && pending != null) {
+      final current = session;
+      bool stale() => _closed || !_foreground || loading || session != current ||
+          _reloading != null || _neighbors[chapterId] != pending;
+      final candidate = _nextChapter?.chapter.id == chapterId ? _nextChapter : await pending;
+      if (stale()) return;
+      if (candidate != null) {
+        try {
+          final reuse = _workspace.canReuseReaderPrefetch(candidate);
+          recheckOffline = !(reuse is bool ? reuse : await reuse);
+        } catch (error, stack) {
+          if (!stale()) _error('check_neighbor', error, stack, '无法核对章节下载状态');
+          return;
+        }
+        if (stale()) return;
+      }
+    }
+    final next = recheckOffline ? null : _nextChapter;
     final warm = next?.chapter.id == chapterId ? _textures?.takeWarmPage(chapterId) : null;
-    _stopPrefetch(keep: chapterId);
+    _stopPrefetch(keep: recheckOffline ? null : chapterId);
     _readingTime.stop();
     _target = chapterId;
     _flushSettings();
@@ -340,11 +429,11 @@ class MangaReaderController extends ChangeNotifier {
       await pending;
       return;
     }
+    // 新章清单通过校验后由 _open 关闭旧纹理和租约。提前挂起会清空仍可使用的底图。
     loading = true;
-    _textures?.suspend();
     _changed();
     await flushProgress();
-    if (!_closed) await load();
+    if (!_closed) await load(recheckOffline: recheckOffline);
   }
 
   Future<void> _retireChapter(MangaReaderChapterSession? previous, MangaReaderTextures textures, int keep) async {
@@ -352,9 +441,10 @@ class MangaReaderController extends ChangeNotifier {
     await _release(previous);
   }
 
-  void jumpToPage(int index) {
+  void jumpToPage(int index, {bool focusInSpread = false}) {
     if (_closed || loading || index < 0 || index >= pageCount) return;
     pageIndex = index;
+    focusJumpInSpread = focusInSpread;
     _pageCompleted = null;
     initialAnchor = null;
     jumpGeneration++;
@@ -381,7 +471,7 @@ class MangaReaderController extends ChangeNotifier {
 
   void toggleAutoScroll() {
     if (autoScrolling) return pauseAutoScroll();
-    if (_closed || loading || failed || !_foreground || _autoBlocked) return;
+    if (!canAutoScroll) return;
     overlayVisible = false;
     _autoScrolling = true;
     _scheduleScroll();
@@ -444,13 +534,15 @@ class MangaReaderController extends ChangeNotifier {
     );
   }
 
-  // 请求中即可刷新页码，进度仍以实际显示出来的图片为准。
+  // 请求中即可刷新页码。completed 表示自动翻页或滚动已到正文尽头，过渡卡按所在方向判断。
+  // 完读提交由 reportAnchor 另行核对实际显示的图片。
   void showPage(int index, {bool? completed}) {
     if (_closed || !_foreground || loading || failed) return;
     if (pageIndex == index) {
       if (completed != null && completed != _pageCompleted) {
+        final blocked = _autoBlocked;
         _pageCompleted = completed;
-        if (autoScrolling && _autoBlocked) pauseAutoScroll();
+        if (blocked != _autoBlocked) _changed();
       }
       return;
     }
@@ -515,9 +607,21 @@ class MangaReaderController extends ChangeNotifier {
       readDuration: duration,
       completed: _completed,
     );
-    return _save('progress', '阅读进度保存失败', () async {
-      final outcome = await _workspace.commitReadingProgress(commit);
-      if (outcome != MangaWriteOutcome.applied) throw StateError(outcome.name);
+    return _writes = _writes.then((_) async {
+      var outcome = MangaWriteOutcome.unknown;
+      try {
+        outcome = await _workspace.commitReadingProgress(commit);
+        if (outcome != MangaWriteOutcome.applied) throw StateError(outcome.name);
+      } catch (error, stack) {
+        final message = switch (outcome) {
+          MangaWriteOutcome.unknown => '阅读进度保存结果未知，请核对',
+          MangaWriteOutcome.partial => '阅读进度仅部分保存，请核对',
+          _ => '阅读进度保存失败',
+        };
+        // 退场时防抖写入和已在队列中的提交都可能晚于页面销毁。只保留本次离场的提示。
+        if (!_foreground || _closed) _exitProgressError = message;
+        _error('progress', error, stack, message);
+      }
     });
   }
 
@@ -668,6 +772,7 @@ class MangaReaderController extends ChangeNotifier {
       unawaited(flushProgress());
       if (!keepTextures) _textures?.suspend();
     } else {
+      _exitProgressError = null;
       if (!incognito && _anchor != null && !loading && !failed) {
         _readingTime.start();
       }

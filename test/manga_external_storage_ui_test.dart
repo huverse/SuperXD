@@ -9,6 +9,8 @@ import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/manga/manga_backup_page.dart';
+import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 
@@ -23,6 +25,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   int picks = 0;
   int scans = 0;
   int resets = 0;
+  MangaMaintenancePreferences preferencesData = const MangaMaintenancePreferences();
 
   @override
   Future<MangaStorageLocation> storageLocation() async => location;
@@ -61,7 +64,13 @@ class _Workspace extends Fake implements MangaWorkspacePort {
       : const MangaStorageBreakdown();
 
   @override
-  Future<MangaMaintenancePreferences> maintenancePreferences() async => const MangaMaintenancePreferences();
+  Future<MangaMaintenancePreferences> maintenancePreferences() async => preferencesData;
+  @override
+  Future<void> updateMaintenancePreferences(MangaMaintenanceEdit edit) async {
+    preferencesData = edit(preferencesData);
+  }
+  @override
+  Future<List<MangaBackupReviewItem>> reviewItems({int offset = 0, int limit = 100}) async => const [];
   @override
   Future<MangaModuleSettings> moduleSettings() async => const MangaModuleSettings();
   @override
@@ -80,10 +89,12 @@ void main() {
     Future<void> Function(WidgetTester, _Workspace) verify, {
     MangaStorageLocation initial = const MangaStorageLocation(mode: MangaStorageMode.private),
     bool hub = false,
+    double width = 360,
+    double scale = 1.3,
   }) {
     testWidgets(title, (tester) async {
       tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(360, 800);
+      tester.view.physicalSize = Size(width, 800);
       addTearDown(tester.view.reset);
       final workspace = _Workspace(initial);
       final service = MangaService(workspace: workspace, publisher: FakePublisher());
@@ -93,7 +104,7 @@ void main() {
           MaterialApp(
             theme: campusTheme(),
             builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(1.3)),
+              data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
               child: child!,
             ),
             home: hub
@@ -118,18 +129,66 @@ void main() {
     }
     await tester.testTextInput.receiveAction(TextInputAction.search);
     await tester.see(find.text('应用私有目录'));
+    expect(find.textContaining('标准备份会另存未加密副本'), findsOneWidget);
     expect(find.text('恢复默认私有目录'), findsNothing);
     await tester.tapWhenReady(find.text('选择外部存储目录'));
     await tester.see(find.text('共 2 本，7 章'));
     expect(workspace.scans, 1);
     expect(find.text(_external), findsOneWidget);
     expect(find.text('目录结构'), findsOneWidget);
-    expect(find.textContaining('autobackup/'), findsOneWidget);
+    final structure = find.ancestor(of: find.text('目录结构'), matching: find.byType(MangaSettingRow));
+    expect(find.descendant(of: structure, matching: find.textContaining('autobackup/')), findsOneWidget);
     await tester.see(find.text('3 MiB'));
     await tester.tapWhenReady(find.text('更换存储目录'));
     await tester.see(find.text(_external));
     expect((workspace.picks, workspace.scans, workspace.resets), (2, 1, 0));
   }, hub: true);
+
+  check(
+    '320dp 双倍字号保留长路径与完整容量，自动备份说明外部副本，导入入口可用',
+    (tester, workspace) async {
+      final path = find.text(workspace.location.displayPath);
+      await tester.see(path);
+      final scroll = find.byType(Scrollable).first;
+      for (final target in [path, find.text('11 MiB'), find.text('自动备份并保存外部副本')]) {
+        await tester.scrollUntilVisible(target, 320, scrollable: scroll);
+        await tester.pumpAndSettle();
+        expect(target.hitTestable(), findsOneWidget);
+        tester.checkMangaLayout('320dp 双倍字号 $target');
+      }
+      final notice = find.textContaining('副本未加密');
+      expect(notice, findsOneWidget);
+      expect(tester.widget<Text>(notice).data, contains('阅读历史、追踪和笔记'));
+      await tester.tapWhenReady(find.text('自动备份并保存外部副本'));
+      expect(workspace.preferencesData.autoBackup, isTrue);
+      await tester.tapWhenReady(find.text('导入与备份'));
+      await tester.see(find.byType(MangaBackupPage));
+      expect(find.text('导入漫画'), findsOneWidget);
+    },
+    width: 320,
+    scale: 2,
+    initial: const MangaStorageLocation(
+      mode: MangaStorageMode.external,
+      displayPath: '内部存储/合成图书馆/长期阅读与归档/外部漫画目录/漫画与下载/收藏',
+    ),
+  );
+
+  check('保留份数菜单打开后后台完成备份，确认时只改份数', (tester, workspace) async {
+    await tester.see(find.text('应用私有目录'));
+    await tester.scrollUntilVisible(find.text('保留份数'), 320, scrollable: find.byType(Scrollable).first);
+    await tester.tapWhenReady(find.text('保留份数'));
+    await tester.see(find.text('5 份'));
+    final latest = workspace.preferencesData.copyWith(
+      lastSummary: '已创建私有备份',
+      lastBackupAt: DateTime.utc(2026, 12, 21),
+      wifiOnly: false,
+    );
+    workspace.preferencesData = latest;
+    await tester.tapWhenReady(find.text('5 份'));
+    await tester.pumpAndSettle();
+    expect(workspace.preferencesData.toJson(), latest.copyWith(backupKeepCount: 5).toJson());
+    expect(find.text('5 份'), findsOneWidget);
+  });
 
   check(
     '失效授权仍提示重选，恢复私有须确认且说明外部原件保留',
@@ -164,6 +223,13 @@ void main() {
         await tester.see(action);
         expect(find.text('选择其他目录'), ios ? findsOneWidget : findsNothing);
         expect(find.text('选择外部存储目录'), findsNothing);
+        for (final label in [action, if (ios) find.text('选择其他目录')]) {
+          final row = find.ancestor(of: label, matching: find.byType(MangaSettingRow));
+          expect(
+            find.descendant(of: row, matching: find.textContaining('标准备份会另存未加密副本，可能含历史、追踪和笔记')),
+            findsOneWidget,
+          );
+        }
         await tester.tapWhenReady(action);
         await tester.see(find.text('恢复默认私有目录'));
         expect(workspace.location.displayPath, ios ? '我的 iPhone › SuperXD › Manga' : '下载 › SuperXD › Manga');

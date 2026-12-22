@@ -750,18 +750,30 @@ final class _RemoteWorkspace extends _ExtensionService
   }
 
   @override
-  Future<List<MangaLocalPage>> readerPages(MangaReaderLocation location, MangaRequest request) async {
+  Future<MangaReaderFiles> readerPages(
+    MangaReaderLocation location,
+    MangaRequest request, {
+    required bool requireDownload,
+    required bool verifyIndexedDownload,
+  }) async {
     final chapterId = location.chapterId;
     final offline = await _gate(() => _db.offlineChapter(chapterId));
     if (offline != null && await _store.hasPublished(offline)) {
-      return _store.readerPages(
+      final pages = await _store.readerPages(
         offline,
         request: request,
         retainArchive: (release) => (_archives[chapterId] ??= {}).add(release),
       );
+      return (pages: pages, source: MangaReaderSource.offline);
+    }
+    // 邻章游标缺少离线标记。整章移走后按同一次索引查询拒开，避免预读时机决定是否联网。
+    if (offline != null && (requireDownload || verifyIndexedDownload)) {
+      throw const MangaException(MangaErrorCode.conflict, '离线文件已变更');
     }
     // 队列索引与文件可能在点击和开章之间失配。仅限已下载时禁止回退至图源。
-    if (location.downloadedOnly) throw const MangaException(MangaErrorCode.restricted, '暂无可读的离线章节');
+    if (requireDownload || location.downloadedOnly) {
+      throw const MangaException(MangaErrorCode.restricted, '暂无可读的离线章节');
+    }
     final binding = await _binding(location.instanceId!);
     return binding.use((stop) async {
       final pages = await binding.connector.pages(
@@ -777,15 +789,18 @@ final class _RemoteWorkspace extends _ExtensionService
       // 阅读器、进度锚点和导出只见页序与清单摘要，短期授权参数不参与书库身份。
       final revision = mangaRemoteRevision(location.instanceId!, location.mangaUrl, location.chapterUrl, pages);
       final incognito = request.incognito;
-      return [
-        for (final (index, page) in pages.indexed)
-          MangaLocalPage.deferred(
-            name: '${index + 1}',
-            revision: revision,
-            descramble: page.descramble,
-            resolve: (job) => _resolve(binding, incognito, revision, index, page, job),
-          ),
-      ];
+      return (
+        source: MangaReaderSource.online,
+        pages: [
+          for (final (index, page) in pages.indexed)
+            MangaLocalPage.deferred(
+              name: '${index + 1}',
+              revision: revision,
+              descramble: page.descramble,
+              resolve: (job) => _resolve(binding, incognito, revision, index, page, job),
+            ),
+        ],
+      );
     }, request: request);
   }
 

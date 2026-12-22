@@ -11,17 +11,25 @@
 - manga_tachibk_codec.dart 实现 Gzip 与裸 Protobuf 逐本读写。BackupLimits 限制输入、解压量、单条、元数据、字段数与深度。readMetadata 只作投影，完整预检用 inspect 或 decode。
 - 漫画备份解码回调只可写隔离区，整包校验通过前不得应用。偏好、仓库与签名键均待审，预检不会授权联网、调度或安装。
 - manga_workspace.dart 用 openLocalMangaWorkspace 组合本地源、阅读页、数据库与备份服务，通过注入的端口接入远端和离线章节。动态筛选、线路测速与体检仅转交网关，不持久化结果。工作区位于应用支持目录的 toolbox/manga，鸿蒙物理库位于系统数据库目录的同名子目录。两处都随工具清除，不进系统备份或换机迁移。
+- manga_workspace.dart 按会话记录实际清单来源。预读交接前核对下载限制与索引，按章复验见 lib/gateway/CLAUDE.md 和 manga_external_storage_test.dart。
 - manga_external_cache.dart 用 MangaByteLruCache 管理外部物化文件，容量和数量见 maxBytes、_maxFiles。按专用目录计量和清理，临时保留在读的超额文件，归还后立即回收。原件不参与淘汰。测试见 manga_external_cache_test.dart。
 - manga_external_local.dart 按层枚举外部 local，合并私有书目。书章同名时外部优先。归档页数在首次普通开章时补全，目录章逐页借用物化文件。导入仅发布已校验的暂存副本。
-- manga_external_storage_test.dart 覆盖路径、扫描、导入、解码、下载、计量、解除绑定与清除。工作区切换目录时与发布和删除互斥。清除仅撤授权并回收私有数据。
+- manga_external_storage_test.dart 覆盖路径、扫描、导入、解码、下载、离线文件失配、计量、解除绑定与清除。工作区切换目录时与发布和删除互斥。清除仅撤授权并回收私有数据。
 - manga_plugin_package.dart 校验扩展 ZIP 的条目、压缩方式、大小、CRC 与 UTF-8。清单、脚本和许可外可带一张 PNG 或 WebP，头尾和上限见 mangaPluginIconExtension、mangaPluginIconByteLimit。
 - manga_plugin_store.dart 管 plugins 下的扩展、图标和目录原文，临时写入后改名。上限见 mangaPluginInstallLimit、mangaRepositoryLimit。当前版、上版和待审版各留一份包及其图标，各仓库仅留最近目录。
 - manga_plugin_icon_cache.dart 共用原生探图和有界解码，目录图标按摘要存入 cache/manga_plugin_icons，独立额度见 maxBytes。与封面共用 manga_cover_cache.dart 的 MangaPreviewCache 和清理入口。回归见 manga_plugin_icon_test.dart。
 - manga_tracker_vault.dart 在 superxd_manga_tracker 按服务保存一份已核验账号和一份限时 OAuth 待办。待办只存状态摘要、PKCE 校验串、客户端编号和过期时间，换票前取走。账号损坏时保留原件。清除漫画工具时连同其它凭据清理。
-- manga_auto_backup.dart 独立读写 maintenance_schedule.json。autobackup 私有备份复读校验后改名，原子提交 index.json 后才清理旧清单中超出 backupKeepCount 的项。手动和自动镜像共用份数，私有 mirrors.json 只登记同一目录的待补写和已发布项，轮转前复核内容。见 manga_external_backup_test.dart。
+- manga_auto_backup.dart 独立读写 maintenance_schedule.json。autobackup 私有备份复读校验后改名，原子提交 index.json 后才清理旧清单中超出 backupKeepCount 的项。手动与自动镜像共用份数。
+- mirrors.json 按绑定摘要区分待补、待核对与已发布项，上限见 _Mirrors.maxTargets、maxCopies。只淘汰无待办的旧绑定。满额时 index.json 随私有条目保留原绑定摘要，恢复容量后只向原目录补写。
+- 写入前仅暂存一份 mirrors.json.intent。明确冲突或未发布时撤销意图，不按摘要认领。未发布的自动备份补写前仍须判空。残留意图和另名回收未确认项只在原绑定保留提醒，最近请求名上限见 maxCopies。用户核对后按版本解除，不操作外部文件。
+- 写后待核对项与轮换前的原件复查大小和摘要。保留区须全部有效才可淘汰，缺失、截空或损坏只撤旧认领，大小未知或读取失败保留登记。正式清单保存失败与旧副本轮换失败分开回报。见 manga_external_backup_test.dart。
+- mirrors.revoked 在复核前独立登记绑定摘要和文件名，上限见 _Mirrors.maxCopies。有效保留项和删除前暂不可读项解除保护。损坏、缺失、复核中断或已发出删除的项撤销认领，正式清单提交后才清理。删除回执丢失也不重试。
+- manga_backup_support.dart 模拟桌面改名和暂存回收失败、轮换时副本异常、清单保存阻塞、删除失败与删除后丢回执，供通道、清单与交付提示测试共用。
+- manga_workspace.dart 在首次访问、换绑及 stageBackupDelivery 交付收尾时，在串行锁内重读 backupKeepCount。读取失败暂停轮换，在途镜像交付结束后再核对。见 manga_backup_delivery_test.dart。
+- manga_workspace.dart 在写锁内合并最新维护偏好，区分备份或侧车提交与后续记录和排程。见 manga_background_sync_test.dart、manga_backup_restore_test.dart 和 manga_sidecar_test.dart。
 - manga_m6_database.dart 维护单行 manga_sync_state，升级保留旧强 ETag，新增兼容授权、校验类型、修改时间、密文摘要和长度。提取并按稳定标识合并侧车，逐日取阅读统计最大值，桌面卡共用 MangaResume 决策。手动标记、离线开关及当前书发布或删除离线章节时刷新续读。恢复只接纳白名单偏好。
 - manga_sidecar_codec.dart 用 SXDS1 绑定标准包摘要，口令或同步密钥独立派生，认证后限量解压。manga_sidecar_test.dart 守护往返、篡改、限额与合并。
-- manga_sync_vault.dart 将 WebDAV 配置存入 superxd_manga_sync，主密钥存入 superxd_manga_keys 的 record，损坏时报错，恢复码带校验。移除 WebDAV 配置保留密钥。
+- manga_sync_vault.dart 将 WebDAV 配置存入 superxd_manga_sync，主密钥存入 superxd_manga_keys 的 record，损坏时报错，恢复码校验见 domain 的 MangaSyncKey。移除 WebDAV 配置保留密钥。
 - 漫画密码的加盐摘要仅存于 superxd_manga_keys 的 manga_pin。重置同步密钥只删 record，关闭密码锁只删 manga_pin，清除工具数据时一起清除。
 - manga_m5_database.dart 读取追踪记录时规范化旧 MangaBaka 地址，保留备份原值。维护 manga_maintenance_pref 单行偏好与更新游标，manga_track_intent 按书和服务合并待同步进度，回读失败时移至队尾，解绑或更换作品时清除。以上数据和授权均不随标准包交换。
 - manga_reading_daily 按校园日界保留最近 366 个阅读日，随清空历史清除。旧历史按章将时长与页码计入末次阅读日。日增量和完成时的追踪意向与进度同事务，隐身不写入。

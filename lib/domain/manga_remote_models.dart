@@ -125,6 +125,11 @@ final class MangaException extends MangaRemoteException {
   const MangaException(MangaErrorCode code, super.message) : super(code: code);
 }
 
+/// 已确认未发布。即使随后出现同名同内容文件，也不能认领为本次写入。
+final class MangaExternalWriteNotPublished extends MangaException {
+  const MangaExternalWriteNotPublished() : super(MangaErrorCode.notPublished, '外部目录未写入');
+}
+
 /// 只在系统安全存储和当前进程保留。书架绑定不含地址或凭据的 instanceId。
 final class MangaRemoteServerConfig {
   MangaRemoteServerConfig({

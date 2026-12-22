@@ -11,7 +11,9 @@ import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
@@ -144,7 +146,14 @@ class _ShareState extends State<MangaShareListSheet> {
                     searching: false,
                     hint: '搜索书架',
                     load: (q, offset, limit) => widget.service.workspace.library(query: q, offset: offset, limit: limit),
-                    emptyBuilder: (_, _) => const Center(child: Text('书架暂无漫画')),
+                    emptyBuilder: (context, _) => Column(
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: CampusGap.small,
+                      children: [
+                        const CampusIcon(CampusIcons.library),
+                        Text('书架暂无漫画', style: Theme.of(context).textTheme.bodyMedium),
+                      ],
+                    ),
                     sliverBuilder: (_, items) => SliverList.builder(
                       itemCount: items.length,
                       itemBuilder: (context, index) {
@@ -152,7 +161,7 @@ class _ShareState extends State<MangaShareListSheet> {
                         final checked = _selection.contains(item.id);
                         return ListTile(
                           key: ValueKey(item.id),
-                          title: Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis),
+                          title: BalancedText(item.title),
                           trailing: CampusIcon(checked ? CampusIcons.check : CampusIcons.add),
                           selected: checked,
                           onTap: _busy ? null : () => _toggle(item.id),
@@ -163,7 +172,7 @@ class _ShareState extends State<MangaShareListSheet> {
                 ),
               ConstrainedBox(
                 constraints: BoxConstraints(maxHeight: constraints.maxHeight * .56),
-                child: SingleChildScrollView(child: _actions(card)),
+                child: CampusScrollFade(child: SingleChildScrollView(child: _actions(card))),
               ),
             ],
           ),
