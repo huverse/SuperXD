@@ -58,6 +58,12 @@ abstract interface class MangaRemoteWorkspacePort {
   Future<Set<int>> offlineChapterIds(int mangaId);
 }
 
+/// 可选的入队回执。串行去重并落库后、调度前同步交回本次新增的章节，调度失败不撤销回执。
+abstract interface class MangaDownloadReceiptPort implements MangaRemoteWorkspacePort {
+  @override
+  Future<void> enqueueDownloads(Iterable<int> chapterIds, {void Function(Set<int>)? onAdded});
+}
+
 abstract interface class MangaExtensionWorkspacePort {
   Future<List<MangaInstalledPluginSummary>> installedPlugins();
   Future<List<MangaExtensionRepoSummary>> extensionRepos();

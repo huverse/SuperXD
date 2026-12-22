@@ -1,12 +1,15 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_search_field.dart';
+import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 
@@ -22,6 +25,27 @@ Widget mangaScrollPlaceholder({required ScrollController controller, required Wi
   slivers: [_fill(child)],
 );
 
+// 行上的异步操作还要核对发起时的列表。即使新组已读完，也不能再打开旧章。
+bool Function() mangaListGuard(BuildContext context) {
+  final list = context.findAncestorStateOfType<_MangaPagedListState<Object?>>();
+  final generation = list?._generation;
+  return () => context.mounted && (list == null ||
+      (list.mounted && list.widget.active && !list._blocked && list._generation == generation));
+}
+
+// 详情单选时还有「标记此前已读」或离线刷新，书架与更新则给无痕图标留位。
+String mangaSelectionTitle(BuildContext context, int count, String unit, {bool extraAction = false}) {
+  final title = '已选 $count $unit';
+  final media = MediaQuery.of(context);
+  final actionsWidth = extraAction
+      ? 3 * kMinInteractiveDimension + CampusGap.medium + 2 * CampusGap.tight
+      : 2 * kMinInteractiveDimension + CampusGap.large + CampusGap.section;
+  final width = media.size.width - media.padding.horizontal - kMinInteractiveDimension - actionsWidth;
+  final needed = campusTextWidth(context, title, style: Theme.of(context).textTheme.titleLarge,
+      textScaler: media.textScaler.clamp(maxScaleFactor: 1.34));
+  return needed <= width ? title : '$count $unit';
+}
+
 /// 书架、历史与更新共享按需加载。每次只取下一页，单次驻留有上限。
 class MangaPagedList<T> extends StatefulWidget {
   const MangaPagedList({
@@ -33,6 +57,7 @@ class MangaPagedList<T> extends StatefulWidget {
     required this.sliverBuilder,
     required this.emptyBuilder,
     this.onItemsChanged,
+    this.onReload,
     this.header,
     this.refreshControl,
     this.filter,
@@ -51,6 +76,8 @@ class MangaPagedList<T> extends StatefulWidget {
   final Widget Function(BuildContext context, String query) emptyBuilder;
   // 顶栏批量操作跟随已加载范围。换组期间保留旧画面，但不能选中上组条目。
   final ValueChanged<List<T>>? onItemsChanged;
+  // 书架刷新要等整组回读完才报完成。空结果也算成功，过期和失败的回读除外。
+  final ValueChanged<Future<bool>>? onReload;
   final Widget? header;
   final Widget? refreshControl;
   final Object? filter;
@@ -65,23 +92,29 @@ class MangaPagedList<T> extends StatefulWidget {
   State<MangaPagedList<T>> createState() => _MangaPagedListState<T>();
 }
 
+enum _PageRequest { append, reload, change }
+
 class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
   static const _page = 60;
   static const _window = 10 * _page;
   final _items = <T>[];
+  final _pressed = <int>{};
   final _search = TextEditingController();
   final _focus = FocusNode();
   late ScrollController _scroll;
   Timer? _debounce;
   String _query = '';
   int _start = 0;
+  int _shownStart = 0;
   int _generation = 0;
   late int _restoreRevision;
   bool _more = true;
   bool _failed = false;
   bool _loading = false;
-  bool _replacing = false;
+  _PageRequest _request = _PageRequest.append;
   bool _dirty = false;
+
+  bool get _blocked => _request != _PageRequest.append && _items.isNotEmpty;
 
   @override
   void initState() {
@@ -121,7 +154,6 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
         _focus.requestFocus();
       } else {
         _search.clear();
-        _debounce?.cancel();
       }
     }
     if (widget.service != oldWidget.service) {
@@ -144,9 +176,9 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
   }
 
   void _changed() {
-    _debounce?.cancel();
-    if (_search.text.trim() == _query) return;
-    _debounce = Timer(const Duration(milliseconds: 250), _refresh);
+    if (!widget.searching || _search.text.trim() == _query) return;
+    // 防抖只推迟查库，输入变化当下就让旧响应、旧行与全选失效。
+    _goTo(0, debounce: true);
   }
 
   // 书签和笔记等原地更新不改变搜索范围。旧列表保留到新数据到齐，避免滚动位置
@@ -161,8 +193,9 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
       return _goTo(0, clear: true);
     }
     if (_query != _search.text.trim()) return _refresh();
-    _generation++;
-    unawaited(_load(replace: true));
+    if (_request == _PageRequest.change) return _goTo(_start);
+    _beginReplacement(_PageRequest.reload);
+    _loadReplacement();
   }
 
   void _refresh() => _goTo(0);
@@ -170,28 +203,58 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
   void _itemsChanged(List<T> items) {
     if (widget.onItemsChanged == null) return;
     final generation = _generation;
-    // 切换分类可由 didUpdateWidget 触发，避开父级构建阶段。
-    scheduleMicrotask(() {
+    void notify() {
       if (mounted && generation == _generation) widget.onItemsChanged?.call(List.unmodifiable(items));
-    });
+    }
+    // 父级构建触发的换组需要等本次构建结束，其他入口同步撤下旧范围。
+    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      scheduleMicrotask(notify);
+    } else {
+      notify();
+    }
   }
 
-  void _goTo(int start, {bool clear = false}) {
-    _dirty = !widget.active;
+  void _beginReplacement(_PageRequest request) {
     _debounce?.cancel();
+    _generation++;
+    _request = request;
+    _itemsChanged(<T>[]);
+    // IgnorePointer 只能拦截新的命中。换组前已按下的按钮也不能在松开时激活。
+    if (_pressed.isNotEmpty && _scroll.hasClients && !_scroll.position.isScrollingNotifier.value) {
+      for (final pointer in _pressed) {
+        WidgetsBinding.instance.cancelPointer(pointer);
+      }
+      _pressed.clear();
+    }
+  }
+
+  void _goTo(int start, {bool clear = false, bool debounce = false}) {
+    _dirty = !widget.active;
     _query = _search.text.trim();
     _start = start;
-    _generation++;
-    _itemsChanged(<T>[]);
-    _loading = false;
+    _beginReplacement(_PageRequest.change);
     if (clear || _dirty) {
       _items.clear();
-      _replacing = false;
+      _shownStart = 0;
     }
     if (_dirty) return;
     _restoreRevision = widget.service.restoreRevision;
     // 保留旧列表直到新页就绪，消除排序/筛选/切页时的空白帧与弹层高度抖动。
-    unawaited(_load(replace: true, freshPage: true, scrollTop: true));
+    if (debounce) {
+      setState(() {
+        _loading = true;
+        _failed = false;
+      });
+      _debounce = Timer(const Duration(milliseconds: 250), _loadReplacement);
+    } else {
+      _loadReplacement();
+    }
+  }
+
+  void _loadReplacement() {
+    final generation = _generation;
+    final pending = _load();
+    widget.onReload?.call(pending.then((_) => mounted && generation == _generation && !_failed));
   }
 
   void _nearEnd() {
@@ -200,11 +263,12 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     }
   }
 
-  Future<void> _load({bool replace = false, bool freshPage = false, bool scrollTop = false}) async {
+  Future<void> _load() async {
     final generation = _generation;
+    final replace = _request != _PageRequest.append;
+    final freshPage = _request == _PageRequest.change;
     setState(() {
       _loading = true;
-      _replacing = replace && _items.isNotEmpty;
       _failed = false;
     });
     try {
@@ -223,30 +287,31 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
       setState(() {
         if (replace) _items.clear();
         _items.addAll(next);
+        _shownStart = _start;
         _more = more;
         _loading = false;
-        _replacing = false;
+        _request = _PageRequest.append;
       });
       _itemsChanged(_items);
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !_scroll.hasClients) return;
-        if (scrollTop) _scroll.jumpTo(0);
+        if (!mounted || generation != _generation || !_scroll.hasClients) return;
+        if (freshPage) _scroll.jumpTo(0);
         _nearEnd();
       });
     } catch (error, stack) {
       campusLog('[Manga] action=loadPage errorType=${error.runtimeType}\n$stack');
       if (!mounted || generation != _generation) return;
       setState(() {
+        // 替换失败保留锁和目标页，追加失败仍能使用原页并从断点继续。
         _failed = true;
         _loading = false;
-        _replacing = false;
       });
     }
   }
 
   Widget _jump(int target, String label, IconData icon) => SliverToBoxAdapter(
     child: Center(
-      child: FilledButton.icon(onPressed: _loading ? null : () => _goTo(target), icon: CampusIcon(icon), label: Text(label)),
+      child: FilledButton.icon(onPressed: _loading || _blocked ? null : () => _goTo(target), icon: CampusIcon(icon), label: Text(label)),
     ),
   );
 
@@ -262,16 +327,44 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     );
   }
 
+  // 替换错误固定在可见区，长列表无需滚到页尾重试。浮层不挤压旧列表。
+  Widget _retryBar(BuildContext context) => Center(
+    child: Material(
+      color: campusSurfaceFill(context, solid: true),
+      borderRadius: BorderRadius.circular(CampusGap.section),
+      child: Padding(
+        padding: const EdgeInsetsDirectional.only(start: CampusGap.large),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: CampusGap.small,
+          children: [
+            const Flexible(child: Text('读取失败')),
+            TextButton.icon(onPressed: _reload, icon: const CampusIcon(CampusIcons.sync), label: const Text('重试')),
+          ],
+        ),
+      ),
+    ),
+  );
+
   Widget _searchBar(BuildContext context) {
     final child = widget.searching
         ? Padding(
             padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.tight),
-            child: CampusSearchField(
-              controller: _search,
-              focusNode: _focus,
-              hint: widget.hint,
-              enabled: widget.searchEnabled,
-              onSubmitted: (_) => _refresh(),
+            child: IconButtonTheme(
+              // 共用搜索框的清空图标使用 compact 密度。固定实际尺寸，不放大图标。
+              data: const IconButtonThemeData(style: ButtonStyle(
+                fixedSize: WidgetStatePropertyAll(Size.square(kMinInteractiveDimension)),
+              )),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
+                child: CampusSearchField(
+                  controller: _search,
+                  focusNode: _focus,
+                  hint: widget.hint,
+                  enabled: widget.searchEnabled,
+                  onSubmitted: (_) => _refresh(),
+                ),
+              ),
             ),
           )
         : const SizedBox.shrink();
@@ -285,46 +378,65 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
   }
 
   @override
-  Widget build(BuildContext context) => Column(
-    mainAxisSize: widget.shrinkWrap ? MainAxisSize.min : MainAxisSize.max,
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      _searchBar(context),
-      ?widget.header,
-      Flexible(
-        fit: widget.shrinkWrap ? FlexFit.loose : FlexFit.tight,
-        child: CampusScrollFade(
-          bottom: widget.shrinkWrap ? 0 : MediaQuery.paddingOf(context).bottom,
-          child: CustomScrollView(
-            controller: _scroll,
-            physics: widget.refreshControl == null
-                ? const AlwaysScrollableScrollPhysics()
-                : const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-            shrinkWrap: widget.shrinkWrap,
-            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-            slivers: [
-              ?widget.refreshControl,
-              if (_start > 0) _jump(_start - _window, '上一组', CampusIcons.previous),
-              if (_items.isEmpty)
-                _placeholder(context)
-              else ...[
-                widget.sliverBuilder(context, _items),
-                if (_failed)
-                  SliverToBoxAdapter(child: CampusLoadError(message: '读取失败', onRetry: _reload))
-                else if (_loading && !_replacing)
-                  const SliverToBoxAdapter(child: CampusLoading(label: '加载中'))
-                else if (_more && _items.length >= _window)
-                  _jump(_start + _window, '下一组', CampusIcons.next),
-              ],
-              // 悬浮弹层自身已避让系统栏。
-              if (widget.shrinkWrap)
-                const SliverToBoxAdapter(child: SizedBox(height: CampusGap.small))
-              else if (_items.isNotEmpty)
-                const CampusScrollTail(),
+  Widget build(BuildContext context) {
+    final blocked = _blocked;
+    final list = CampusScrollFade(
+      bottom: widget.shrinkWrap ? 0 : MediaQuery.paddingOf(context).bottom,
+      child: CustomScrollView(
+        controller: _scroll,
+        physics: widget.refreshControl == null
+            ? const AlwaysScrollableScrollPhysics()
+            : const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+        shrinkWrap: widget.shrinkWrap,
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        slivers: [
+          ?widget.refreshControl,
+          if (_shownStart > 0) _jump(_shownStart - _window, '上一组', CampusIcons.previous),
+          if (_items.isEmpty)
+            _placeholder(context)
+          else ...[
+            ExcludeFocus(
+              excluding: blocked,
+              child: SliverIgnorePointer(ignoring: blocked, sliver: widget.sliverBuilder(context, _items)),
+            ),
+            if (_failed && !blocked)
+              SliverToBoxAdapter(child: CampusLoadError(message: '读取失败', onRetry: _load))
+            else if (_loading && !blocked)
+              const SliverToBoxAdapter(child: CampusLoading(label: '加载中'))
+            else if (_more && _items.length >= _window)
+              _jump(_shownStart + _window, '下一组', CampusIcons.next),
+          ],
+          // 悬浮弹层自身已避让系统栏。
+          if (widget.shrinkWrap)
+            const SliverToBoxAdapter(child: SizedBox(height: CampusGap.small))
+          else if (_items.isNotEmpty)
+            const CampusScrollTail(),
+        ],
+      ),
+    );
+    return Column(
+      mainAxisSize: widget.shrinkWrap ? MainAxisSize.min : MainAxisSize.max,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _searchBar(context),
+        ?widget.header,
+        Flexible(
+          fit: widget.shrinkWrap ? FlexFit.loose : FlexFit.tight,
+          child: Stack(
+            fit: StackFit.passthrough,
+            alignment: Alignment.topCenter,
+            children: [
+              Listener(
+                onPointerDown: (event) => _pressed.add(event.pointer),
+                onPointerUp: (event) => _pressed.remove(event.pointer),
+                onPointerCancel: (event) => _pressed.remove(event.pointer),
+                child: list,
+              ),
+              if (blocked && _failed) Positioned(top: 0, left: 0, right: 0, child: _retryBar(context)),
             ],
           ),
         ),
-      ),
-    ],
-  );
+      ],
+    );
+  }
 }

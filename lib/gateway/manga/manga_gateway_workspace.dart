@@ -851,7 +851,8 @@ final class _RemoteWorkspace extends _ExtensionService
   @override
   Stream<List<MangaDownloadTask>> watchDownloads() => _queue.watchDownloads();
   @override
-  Future<void> enqueueDownloads(Iterable<int> chapterIds) => _queue.enqueueDownloads(chapterIds);
+  Future<void> enqueueDownloads(Iterable<int> chapterIds, {void Function(Set<int>)? onAdded}) =>
+      _queue.enqueueDownloads(chapterIds, onAdded: onAdded);
   @override
   Future<void> pauseDownload(int chapterId) => _queue.pauseDownload(chapterId);
   @override

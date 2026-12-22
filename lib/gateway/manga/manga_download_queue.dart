@@ -172,7 +172,7 @@ final class MangaDownloadQueue {
     cacheBytes: _store.cacheBytes,
   );
 
-  Future<void> enqueueDownloads(Iterable<int> chapterIds, {bool automatic = false}) {
+  Future<void> enqueueDownloads(Iterable<int> chapterIds, {bool automatic = false, void Function(Set<int>)? onAdded}) {
     final ids = <int>{};
     for (final id in chapterIds) {
       ids.add(id);
@@ -182,7 +182,10 @@ final class MangaDownloadQueue {
     }
     return _serial.synchronized(() async {
       ids.removeWhere((id) => _tasks[id] != null && _tasks[id]!.status != MangaDownloadStatus.cancelled);
-      if (ids.isEmpty) return;
+      if (ids.isEmpty) {
+        onAdded?.call(const <int>{});
+        return;
+      }
       final chapters = await _gate(() async {
         ids.removeAll(await _db.existingOfflineChapterIds(ids));
         return _db.remoteChapters(ids);
@@ -208,6 +211,8 @@ final class MangaDownloadQueue {
           ),
       ]);
       if (automatic) _automatic.addAll(ids);
+      // 不能从前后两份快照推断归属。此处已排除其他提交和离线索引，且写入已完成。
+      onAdded?.call(Set<int>.unmodifiable(ids));
       await _schedule();
     });
   }
@@ -679,7 +684,7 @@ final class MangaDownloadQueue {
       _clock().toUtc(), _isReading, deleteExternal: _deleteExternalAfterRead,
     ));
     try {
-      await _deleteFiles(removed);
+      await _deleteFiles(removed, afterRead: true);
     } finally {
       final next = await _gate(_db.nextReadDeletion);
       if (next != null && _closing == null) {
@@ -735,7 +740,7 @@ final class MangaDownloadQueue {
     if (failure case (final error, final stack)) Error.throwWithStackTrace(error, stack);
   });
 
-  Future<void> _deleteFiles(List<MangaOfflineChapter> removed) async {
+  Future<void> _deleteFiles(List<MangaOfflineChapter> removed, {bool afterRead = false}) async {
     if (removed.isEmpty) return;
     for (final chapter in removed) {
       _tasks.remove(chapter.chapterId);
@@ -746,7 +751,15 @@ final class MangaDownloadQueue {
       }
     } finally {
       if (_onOfflineChanged != null) await _offlineChanged({for (final chapter in removed) chapter.mangaId});
-      _notify();
+      if (afterRead && _events.hasListener) {
+        final removedByBook = <int, Set<int>>{};
+        for (final chapter in removed) {
+          (removedByBook[chapter.mangaId] ??= {}).add(chapter.chapterId);
+        }
+        _events.add(MangaDownloadSnapshot(_tasks.values, removedByBook: removedByBook));
+      } else {
+        _notify();
+      }
     }
   }
 
