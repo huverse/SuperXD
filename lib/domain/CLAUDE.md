@@ -31,6 +31,7 @@
 - manga_ports.dart 的 MangaRequest 跟踪当前操作是否请求 POST。manga_remote_models.dart 的 canFailoverRoute 仅允许没有 POST 的临时目录故障触发自动换线。
 - manga_plugin_models.dart 的 MangaPluginFilterDef.parseList 共用静态与动态筛选校验，动态项可继承清单标签。偏好和筛选由 optionLabels 映射显示名、hint 提供提示，提交仍用选项原值。
 - manga_plugin_models.dart 的 parseMangaAddRepoLink 校验 superxd-manga://add-repo 的公网 HTTPS 目录地址和可选公钥指纹。MangaExtensionCatalog.decode 去重 languages，MangaCatalogPlugin.parseMetadata 校验可选简介和更新说明。
+- manga_plugin_models.dart 的 MangaExtensionRepoSummary.isCompatible 读取当前仓库的兼容结果，缺省按构建号零判断。构建与 API 判定见 MangaCatalogPlugin.supportsAppBuild。
 - MangaCatalogPlugin 的可选图标限定为扩展包同源公网 HTTPS。manga_workspace_port.dart 的 resolvePluginIcon 仅交付核验后的路径，已安装图标由 MangaInstalledPluginSummary 和 MangaSourceDescriptor 提供。
 - MangaRepoSigningKey 校验 Ed25519 公钥并统一 SHA-256 指纹格式。manga_workspace_port.dart 的 MangaExtensionWorkspacePort 区分预览、同意添加、刷新和移除。仓库摘要的 signingKey 为空时仅接受官方签名，MangaOfficialSignerVerifier 可同时报告签名者。
 - MangaPluginNetworkRule 的 allowsOrigin 按 HTTPS 源和端口核对链接与来源头，实际请求还校验路径段、方法和用途。allowedHeadersFor 合并命中规则的自定义请求头，新增授权需重审。validateHeaders 共用于请求、页面和封面。

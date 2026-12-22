@@ -34,6 +34,7 @@ class MangaUpdatesPage extends StatefulWidget {
     this.controller,
     this.active = true,
     this.onBack,
+    this.onSelectionChanged,
     this.onBrowse,
     this.incognito = false,
     this.lastCheckedAt = 0,
@@ -44,6 +45,7 @@ class MangaUpdatesPage extends StatefulWidget {
   final ScrollController? controller;
   final bool active;
   final VoidCallback? onBack;
+  final VoidCallback? onSelectionChanged;
   final VoidCallback? onBrowse;
   final bool incognito;
   final int lastCheckedAt;
@@ -102,7 +104,7 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     if (_restoreRevision != widget.service.restoreRevision) {
       _restoreRevision = widget.service.restoreRevision;
       _expanded.clear();
-      setState(_selected.clear);
+      if (selecting) _changeSelection(_selected.clear);
     }
     final request = _sources = _readSources();
     unawaited(request.then((count) {
@@ -182,9 +184,17 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     }
   }
 
+  bool get selecting => _selected.isNotEmpty;
+
+  void _changeSelection(VoidCallback change) {
+    final wasSelecting = selecting;
+    setState(change);
+    if (wasSelecting != selecting) widget.onSelectionChanged?.call();
+  }
+
   bool closeSelection() {
-    if (_selected.isEmpty) return false;
-    if (_applying == null) setState(_selected.clear);
+    if (!selecting) return false;
+    if (_applying == null) _changeSelection(_selected.clear);
     return true;
   }
 
@@ -199,14 +209,14 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
   void _toggle(MangaUpdateEntry entry) {
     if (!_canSelect) return;
     if (_selected.isEmpty) unawaited(HapticFeedback.selectionClick());
-    setState(() => _selectEntry(entry, toggle: true));
+    _changeSelection(() => _selectEntry(entry, toggle: true));
   }
 
   // 折叠隐藏的章节和其他分页不参与切换，仍保留用户此前的选择。
   void _selectVisible({bool invert = false}) {
     if (!_canSelect || _selected.isEmpty) return;
     final toggle = invert || _allSelected;
-    setState(() {
+    _changeSelection(() {
       for (final row in _visible) {
         _selectEntry(row.entry, toggle: toggle);
       }
@@ -221,7 +231,9 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     setState(() => _applying = action);
     final service = widget.service;
     final revision = service.restoreRevision;
-    var completed = 0;
+    // 最后一批落库后还可能等待续读卡发布，收尾前保留选择态以消费返回。
+    final applied = <int>{};
+    var succeeded = false;
     try {
       if (download) {
         await service.workspace.enqueueDownloads(ids);
@@ -230,16 +242,11 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
           ids,
           read: action == _Action.read ? true : null,
           bookmark: action == _Action.bookmark ? true : null,
-          onApplied: (batch) {
-            for (final id in batch) {
-              _selected.remove(id);
-              completed++;
-            }
-          },
+          onApplied: applied.addAll,
         );
       }
       if (!mounted || widget.service != service || service.restoreRevision != revision) return;
-      _selected.clear();
+      succeeded = true;
       if (widget.active) {
         showCampusToast(context, switch (action) {
           _Action.read => '已标记已读',
@@ -249,12 +256,28 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
       }
     } catch (error, stack) {
       if (mounted && widget.service == service && service.restoreRevision == revision) {
-        final message = completed == 0 ? mangaRemoteError(error, '操作失败，请重试') : '已更新 $completed 章，其余章节可重试';
+        final message = switch (applied.length) {
+          0 => mangaRemoteError(error, '操作失败，请重试'),
+          final count when count == ids.length => '已更新 $count 章，后续处理失败',
+          final count => '已更新 $count 章，其余章节可重试',
+        };
         showMangaError(context, error, stack, message: message);
       }
     } finally {
-      if (mounted) setState(() => _applying = null);
-      if (completed > 0) service.refresh();
+      if (mounted) {
+        _changeSelection(() {
+          _applying = null;
+          if (widget.service != service || service.restoreRevision != revision) return;
+          if (succeeded) {
+            _selected.clear();
+          } else {
+            for (final id in applied) {
+              _selected.remove(id);
+            }
+          }
+        });
+      }
+      if (applied.isNotEmpty) service.refresh();
     }
   }
 
@@ -383,7 +406,6 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
   @override
   Widget build(BuildContext context) {
     final cancel = _cancel;
-    final selecting = _selected.isNotEmpty;
     return PopScope(
       canPop: !selecting,
       child: Scaffold(
@@ -391,7 +413,7 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
           context,
           selecting ? '已选 ${_selected.length} 章' : '更新',
           closing: selecting,
-          onBack: selecting ? closeSelection : widget.onBack ?? () => Navigator.maybePop(context),
+          onBack: widget.onBack ?? (selecting ? closeSelection : () => Navigator.maybePop(context)),
           incognito: widget.incognito,
           actions: selecting ? mangaSelectionActions(
             allSelected: _allSelected,

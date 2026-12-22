@@ -408,7 +408,6 @@ class _MangaHomeState extends State<_MangaHome> {
   bool _searching = false;
   bool _clearing = false;
   bool get _incognito => widget.incognito;
-  double _swipe = 0;
   int _revision = 0;
   var _overview = const MangaModuleOverview();
   StreamSubscription<List<MangaDownloadTask>>? _downloads;
@@ -658,10 +657,15 @@ class _MangaHomeState extends State<_MangaHome> {
     setState(() => _searching = !_searching);
   }
 
-  bool get _editing => _searching || _batch.active;
+  bool get _editing => _searching || _batch.active ||
+      (_section == _Section.updates && (_updates.currentState?.selecting ?? false)) ||
+      (_section == _Section.browse && (_browseKey.currentState?.selecting ?? false));
 
-  // [人工决策-2026-12-19 18:53:32] 先退出多选或搜索。左上返回及 iOS 侧滑直接离开，系统返回先回书架。
+  // [人工决策-2026-12-19 18:53:32] 普通浏览时左上返回及 iOS 侧滑直接离开，系统返回先回书架。
+  // [人工决策-2026-12-22 17:36:37] 三种返回都先退出书架、更新或扩展多选，以及当前搜索。
   void _back() {
+    if (_section == _Section.updates && (_updates.currentState?.closeSelection() ?? false)) return;
+    if (_section == _Section.browse && (_browseKey.currentState?.closeSelection() ?? false)) return;
     if (_batch.active) {
       _batch.close();
     } else if (_searching) {
@@ -669,15 +673,6 @@ class _MangaHomeState extends State<_MangaHome> {
     } else {
       _leave(context);
     }
-  }
-
-  // 编辑态由本页消费一次返回，普通浏览始终让 CampusPageRoute 自己处理跟手转场。
-  void _endSwipe(DragEndDetails details) {
-    final velocity = details.primaryVelocity ?? 0;
-    final direction = Directionality.of(context) == TextDirection.rtl ? -1 : 1;
-    final width = MediaQuery.sizeOf(context).width;
-    final back = velocity.abs() >= width ? velocity * direction > 0 : _swipe * direction > width / 2;
-    if (back && _editing && !_clearing) _back();
   }
 
   void _import() => unawaited(importLocalManga(context, widget.service));
@@ -708,6 +703,7 @@ class _MangaHomeState extends State<_MangaHome> {
       ),
       _Section.updates => MangaUpdatesPage(
         key: _updates,
+        onSelectionChanged: _selectionChanged,
         runtime: runtime,
         service: service,
         controller: controller,
@@ -732,6 +728,7 @@ class _MangaHomeState extends State<_MangaHome> {
       ),
       _Section.browse => MangaBrowseView(
         key: _browseKey,
+        onSelectionChanged: _selectionChanged,
         runtime: runtime,
         service: service,
         controller: controller,
@@ -782,7 +779,6 @@ class _MangaHomeState extends State<_MangaHome> {
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
     final keyboard = media.viewInsets.bottom > 0;
-    final handleSwipe = campusIos && _editing;
     final reserved = CampusFloatingBar.reservedOf(context);
     final body = media.copyWith(
       padding: media.padding.copyWith(bottom: reserved),
@@ -792,8 +788,6 @@ class _MangaHomeState extends State<_MangaHome> {
       canPop: !_clearing && !_editing && (campusIos || _section == _Section.library),
       onPopInvokedWithResult: (popped, _) {
         if (popped || _clearing) return;
-        if (_section == _Section.updates && (_updates.currentState?.closeSelection() ?? false)) return;
-        if (_section == _Section.browse && (_browseKey.currentState?.closeSelection() ?? false)) return;
         if (_editing) {
           _back();
         } else {
@@ -807,12 +801,8 @@ class _MangaHomeState extends State<_MangaHome> {
             Positioned.fill(
               child: MediaQuery(
                 data: keyboard ? media : body,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  excludeFromSemantics: true,
-                  onHorizontalDragStart: handleSwipe ? (_) => _swipe = 0 : null,
-                  onHorizontalDragUpdate: handleSwipe ? (details) => _swipe += details.primaryDelta! : null,
-                  onHorizontalDragEnd: handleSwipe ? _endSwipe : null,
+                child: MangaEditingSwipe(
+                  onBack: _editing && !_clearing ? _back : null,
                   child: AnimatedBranches(
                     index: _section.index,
                     children: [for (final section in _Section.values) _panel(section)],

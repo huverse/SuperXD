@@ -13,6 +13,8 @@
 - manga_background_runner.dart 先读维护快照，启用且到期才经所有权协调器开库。前台借用工作区，交还时只打断本轮。停机和交接见 manga_background_sync_test.dart。
 - manga_maintenance.dart 在本轮预算内依次处理书架、追踪、私有备份和可选的加密同步。自动同步按追踪周期检查，版本冲突时停写。仅本机允许到期的本地备份。书架以游标轮转，每轮最多更新 20 本、自动入队 20 章，自动下载逐跳检查 mangaAuto，iOS 入队前复核前台状态。
 - manga_extension_service.dart 的 inspectExtensionRepo 只预览，addExtensionRepo 经确认才绑定。目录刷新、缓存回读和安装均按仓库验签。移除后保留已安装包，停止目录更新和待审升级。
+- manga_extension_service.dart 的 extensionRepos 保留不兼容条目与原图标授权，按当前构建和 API 标记兼容性。安装与批准待审升级时复核，人工决策见 extensionRepos，回归见 manga_extension_catalog_test.dart。
+- manga_extension_service.dart 在停用落库后逐源清理验证会话，单源失败继续处理其余图源，最后传回首个错误。回归见 manga_extension_catalog_test.dart。
 - manga_extension_service.dart 校验签名目录、版本、撤回、构建号、许可证与包摘要，已安装扩展按来源仓库匹配升级。权限扩大只暂存，确认后生效。损坏包单独隔离。敏感偏好不进脚本。更改授权后撤销在途任务，已发布的离线章仍可读。
 - manga_route_workspace.dart 只在前台手动测速或目录故障时使用当前图源租约。体检只测一个入口，切线复核偏好和授权，撤销核对版本与现值。manga_extension_service.dart 对单纯换线只替换连接器，保留下载队列。
 - manga_route_probe_service.dart 按组推荐可用线路，自动切换阈值见 shouldSwitch。manga_remote_http.dart 的 probe 与脚本共用请求窗口和冷却，限时及验证页前缀见 _probeTimeout、_probePrefix。所有探测都检查 mangaBrowse、mangaRemote 和 mangaAuto。

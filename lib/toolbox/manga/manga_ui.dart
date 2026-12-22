@@ -78,6 +78,9 @@ void showMangaScanResult(BuildContext context, MangaImportResult result) {
 }
 
 String mangaRemoteError(Object? error, String fallback) {
+  if (error is MangaDisableFailure) {
+    return error.disabled ? '扩展已停用，验证会话清理失败' : '停用和验证会话清理结果待核对';
+  }
   if (error is! MangaRemoteException) return fallback;
   final retryAt = error.retryAt;
   if (retryAt != null) return mangaRetryMessage(retryAt);

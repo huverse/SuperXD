@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/application/network_preference.dart';
 import 'package:superxd/domain/campus_clock.dart';
@@ -15,6 +16,7 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_route_probe.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
@@ -23,6 +25,8 @@ import 'package:superxd/local/network_mode_memory.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/toolbox/manga/manga_browse_view.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
@@ -40,6 +44,12 @@ import 'manga_ui_support.dart';
 import 'text_fit_support.dart';
 
 class _Publisher extends Fake implements ToolboxFilePublisher {}
+
+class _BrowseService extends MangaService {
+  _BrowseService(_BatchExtensions workspace) : super(workspace: workspace, publisher: _Publisher());
+
+  bool get listening => hasListeners;
+}
 
 const _local = MangaSourceDescriptor(name: '本地', instanceId: 'local', kind: MangaRuntimeKind.local, sourceId: MihonSourceId.local);
 const _source = MangaSourceDescriptor(
@@ -214,6 +224,22 @@ class _Workspace extends Fake with MangaBatchWrites {
     scans++;
     return const MangaImportResult(mangaCount: 1, chapterCount: 6);
   }
+
+  Completer<void>? finishingChapters;
+  @override
+  Future<void> setChapters(
+    Set<int> chapterIds, {
+    bool? read,
+    bool? bookmark,
+    required void Function(Iterable<int>) onApplied,
+  }) async {
+    await super.setChapters(chapterIds, read: read, bookmark: bookmark, onApplied: onApplied);
+    if (finishingChapters case final pending?) {
+      finishingChapters = null;
+      await pending.future;
+    }
+  }
+
   @override
   Future<void> setChapter(int chapterId, {bool? read, bool? bookmark}) async {
     if (failChapter == chapterId) throw StateError('模拟写入失败');
@@ -573,6 +599,11 @@ class _Extensions extends _Workspace {
   Completer<void>? togglePause;
   String? fail;
   String? toggleFail;
+  bool useSampleRepo = true;
+  bool failAfterRevocation = false;
+  final minAppBuilds = <String, int>{};
+  final apiVersions = <String, int>{};
+  Set<String>? compatiblePluginIds;
   int reads = 0;
   int approvals = 0;
 
@@ -585,20 +616,54 @@ class _Extensions extends _Workspace {
     }
   }
 
+  void stageReview({bool revoked = false}) {
+    final current = installed['sample.review']!;
+    final next = _manifest(2, id: 'sample.review', name: '新月', language: 'zh');
+    installed['sample.review'] = MangaInstalledPluginSummary(
+      repoId: current.repoId,
+      revoked: revoked,
+      manifest: current.manifest,
+      pendingUpgrade: next,
+      pendingExpandedScope: next.scope.difference(current.manifest.scope),
+    );
+  }
+
+  void addBundled() {
+    installed['sample.builtin'] = MangaInstalledPluginSummary(
+      bundled: true,
+      manifest: _manifest(1, id: 'sample.builtin', name: '内置示例'),
+    );
+  }
+
   @override
   Future<List<MangaInstalledPluginSummary>> installedPlugins() async => installed.values.toList();
 
   @override
+  Future<void> refreshExtensionRepo(String repoId) async {
+    await super.refreshExtensionRepo(repoId);
+    if (!failAfterRevocation) return;
+    final plugin = installed['sample.books']!;
+    installed[plugin.id] = MangaInstalledPluginSummary(
+      repoId: repoId, manifest: plugin.manifest, revoked: true,
+    );
+    throw StateError('合成目录写入失败');
+  }
+
+  @override
   Future<List<MangaExtensionRepoSummary>> extensionRepos() async {
     reads++;
+    if (!useSampleRepo) return super.extensionRepos();
     return [
       MangaExtensionRepoSummary(
         id: 'catalog',
         url: Uri.parse('https://repo.example.com/catalog.json'),
+        compatiblePluginIds: compatiblePluginIds,
         plugins: [
           for (final (id, name, language) in entries)
             MangaCatalogPlugin(
               id: id, name: name, languages: [language],
+              minAppBuild: minAppBuilds[id] ?? 0,
+              apiVersion: apiVersions[id] ?? 1,
               version: const MangaPluginVersion(2, 0, 0),
               url: Uri.parse('https://repo.example.com/$id.sxdmanga'),
               sha256: '0' * 64, size: 200,
@@ -651,6 +716,85 @@ class _Extensions extends _Workspace {
   }
 }
 
+// 和网关一样，安装、启停和读取共用逐项锁。第二项写入时排队的读取先于第三项执行。
+class _BatchExtensions extends _Extensions {
+  final _changes = Lock();
+  final lastWrite = Completer<void>();
+  Completer<void>? pinPause;
+  Completer<void>? probePause;
+  String? failCleanup;
+  bool failNextPluginRead = false;
+  int sourceReads = 0;
+  int pluginReads = 0;
+  int sessionClears = 0;
+
+  @override
+  Future<List<MangaRemoteServerSummary>> remoteServers() async {
+    sourceReads++;
+    return super.remoteServers();
+  }
+
+  @override
+  Future<List<MangaInstalledPluginSummary>> installedPlugins() {
+    pluginReads++;
+    if (failNextPluginRead) {
+      failNextPluginRead = false;
+      return Future.error(StateError('合成回读失败'));
+    }
+    return _changes.synchronized(super.installedPlugins);
+  }
+
+  @override
+  Future<void> setPluginEnabled(String pluginId, bool enabled, {MangaPluginVersion? expectedVersion}) =>
+      _changes.synchronized(() async {
+        if (togglePause != null && toggleCalls.length == 2) await lastWrite.future;
+        await super.setPluginEnabled(pluginId, enabled, expectedVersion: expectedVersion);
+        if (!enabled && failCleanup == pluginId) throw StateError('不可回显的会话错误');
+      });
+
+  @override
+  Future<void> installPlugin(String repoId, String pluginId, {MangaPluginVersion? expectedVersion}) =>
+      _changes.synchronized(() async {
+        if (pluginId != 'sample.review') {
+          await super.installPlugin(repoId, pluginId, expectedVersion: expectedVersion);
+          return;
+        }
+        // 最后一项只改图源名，权限不变，升级后应在图源栏直接可见。
+        calls.add(pluginId);
+        await lastWrite.future;
+        final old = installed[pluginId]!.manifest;
+        installed[pluginId] = MangaInstalledPluginSummary(
+          repoId: repoId, enabled: true,
+          manifest: MangaPluginManifest.decode({
+            ...old.toJson(),
+            'version': expectedVersion.toString(),
+            'sources': [{...old.sources.single.toJson(), 'name': '新月书库'}],
+          }),
+        );
+      });
+
+  @override
+  Future<void> setSourcePinned(String instanceId, bool value) async {
+    await super.setSourcePinned(instanceId, value);
+    await pinPause?.future;
+  }
+
+  @override
+  Future<void> clearSourceSession(String sourceId) async => sessionClears++;
+
+  @override
+  Stream<MangaSourceHealthSummary> probeEnabledSources({Future<void>? cancel}) async* {
+    for (final (index, source) in installed.values.single.manifest.sources.indexed) {
+      // 模拟在途探测无法撤回，取消后仍交付最后一项。
+      if (index > 0 && probePause != null) await probePause!.future;
+      yield MangaSourceHealthSummary(
+        instanceId: source.instanceId, sourceName: source.name, health: MangaRouteHealth.available,
+        bestRttMs: 142, availableRoutes: 1, totalRoutes: 1, summary: '142 ms', checkedAt: DateTime.utc(2026),
+      );
+    }
+  }
+}
+
 class _QueueWorkspace extends Fake implements MangaWorkspacePort {
   final events = StreamController<List<MangaDownloadTask>>();
   final tasks = [
@@ -699,10 +843,12 @@ void main() {
     addTearDown(runtime.manga.dispose);
   });
 
-  Future<void> open(WidgetTester tester, {bool narrow = false}) async {
+  Future<void> open(WidgetTester tester, {bool narrow = false, bool pushRoute = false}) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = narrow ? const Size(360, 730) : const Size(411, 870);
     addTearDown(tester.view.reset);
+    final page = MangaPage(runtime: runtime);
     await tester.pumpWidget(
       MaterialApp(
         theme: campusTheme(),
@@ -710,9 +856,15 @@ void main() {
           data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(narrow ? 1.3 : 1)),
           child: child!,
         ),
-        home: MangaPage(runtime: runtime),
+        home: pushRoute
+            ? Builder(builder: (context) => TextButton(
+                onPressed: () => Navigator.push(context, CampusPageRoute<void>(builder: (_) => page)),
+                child: const Text('百宝箱'),
+              ))
+            : page,
       ),
     );
+    if (pushRoute) await tester.tap(find.text('百宝箱'));
     await tester.pumpAndSettle();
   }
 
@@ -837,6 +989,121 @@ void main() {
     return plugins;
   }
 
+  Future<void> confirmUpdates(WidgetTester tester, _Extensions plugins, int count, {bool cancel = false}) async {
+    await tester.tap(find.text('全部更新 ($count)'));
+    await tester.pump();
+    expect(plugins.calls, isEmpty);
+    await tester.pumpAndSettle();
+    expect(find.text('全部更新？'), findsOneWidget);
+    expect(find.text('将更新 $count 个扩展，切换版本会取消未完成的下载。新增权限需另行确认。'), findsOneWidget);
+    expect(plugins.calls, isEmpty);
+    expect(runtime.manga.extensionUpdates.value, isNull);
+    if (cancel) {
+      await tap(tester, '取消');
+      expect(plugins.calls, isEmpty);
+      expect(runtime.manga.extensionUpdates.value, isNull);
+      expect(find.textContaining('更新中 '), findsNothing);
+      return;
+    }
+    await tester.tap(find.widgetWithText(FilledButton, '更新'));
+    // 第二个安装可被挂起，等确认框退场即可，更新中的进度动画不会停。
+    await tester.pump();
+    for (var i = 0; i < 20 && find.text('全部更新？').evaluate().isNotEmpty; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(find.text('全部更新？'), findsNothing);
+    await tester.pump();
+  }
+
+  testWidgets('图源筛选只在图源栏显示，切栏保留语言与显示停用项，扩展仍可独立筛选', (tester) async {
+    await extensions(tester, setup: (plugins) {
+      final english = plugins.installed['sample.library']!;
+      plugins.installed[english.id] = MangaInstalledPluginSummary(repoId: english.repoId, manifest: english.manifest);
+    });
+    final filter = find.byTooltip('图源筛选');
+    expect(filter, findsNothing);
+    expect(find.text('搜索扩展'), findsOneWidget);
+    await tap(tester, '中文');
+    expect(find.text('星图'), findsOneWidget);
+    expect(find.text('North'), findsNothing);
+    await tap(tester, '图源');
+    expect(filter, findsOneWidget);
+    await tap(tester, '图源筛选', tooltip: true);
+    await tap(tester, '全部语言');
+    await tap(tester, '英语');
+    await tap(tester, '显示停用项');
+    await tap(tester, '关闭', tooltip: true);
+    expect(find.text('合成书库'), findsOneWidget);
+    expect(find.text('扩展已停用'), findsOneWidget);
+
+    await tap(tester, '迁移');
+    expect(filter, findsNothing);
+    await tap(tester, '扩展');
+    expect(filter, findsNothing);
+    expect(find.text('星图'), findsOneWidget);
+    expect(find.text('North'), findsNothing);
+    await tap(tester, '图源');
+    expect(filter, findsOneWidget);
+    expect(find.text('合成书库'), findsOneWidget);
+    expect(find.text('扩展已停用'), findsOneWidget);
+  });
+
+  testWidgets('扩展多选锁住正文横拖和分栏点按、横拖，完成后恢复切栏', (tester) async {
+    await extensions(tester);
+    await tap(tester, '批量选择');
+    final pages = find.byType(PageView);
+    final tabs = find.byWidgetPredicate((w) => w is MangaTabs && w.equal);
+    final source = tester.getCenter(find.text('图源'));
+    final extensionsTab = tester.getCenter(find.text('扩展'));
+    void checkLocked() {
+      expect(tester.widget<PageView>(pages).controller!.page, closeTo(1, .001));
+      expect(tester.widget<MangaTabs>(tabs).selected, 1);
+      expect(find.text('已选 0 项'), findsOneWidget);
+    }
+
+    // 选中数为零仍在多选模式。用坐标操作被锁住的分栏，拖动途中也不能带动正文。
+    await tester.tapAt(source);
+    await tester.pumpAndSettle();
+    checkLocked();
+    for (final (start, end) in [
+      (extensionsTab, source),
+      (tester.getCenter(pages) + const Offset(150, 0), tester.getCenter(pages) - const Offset(150, 0)),
+    ]) {
+      final drag = await tester.startGesture(start);
+      await drag.moveBy(const Offset(-30, 0));
+      await drag.moveTo(end);
+      await tester.pump();
+      checkLocked();
+      await drag.up();
+      await tester.pumpAndSettle();
+      checkLocked();
+    }
+    await tap(tester, '完成');
+    await tester.drag(pages, const Offset(-300, 0));
+    await tester.pumpAndSettle();
+    expect(tester.widget<MangaTabs>(tabs).selected, 2);
+    await tap(tester, '图源');
+    expect(tester.widget<MangaTabs>(tabs).selected, 0);
+  });
+
+  testWidgets('iOS 扩展多选时在分栏和正文右滑均只退出多选', (tester) async {
+    await open(tester, pushRoute: true);
+    await tap(tester, '浏览');
+    await tap(tester, '扩展');
+    final pages = find.byType(PageView);
+    for (final area in [find.text('扩展'), pages]) {
+      await tester.longPress(find.text('合成扩展'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 1 项'), findsOneWidget);
+      final start = Offset(24, tester.getCenter(area).dy);
+      await tester.timedDragFrom(start, const Offset(300, 0), const Duration(milliseconds: 450));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 1 项'), findsNothing);
+      expect(tester.widget<PageView>(pages).controller!.page, closeTo(1, .001));
+      expect(find.text('合成扩展').hitTestable(), findsOneWidget);
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
   testWidgets('扩展支持中文、拼音首字母、英文、编号和已安装图源搜索，按语言筛选并重置', (tester) async {
     final plugins = await extensions(tester);
     final reads = plugins.reads;
@@ -892,22 +1159,238 @@ void main() {
     expect(plugins.calls, isEmpty);
   });
 
+  void expectDisabled(WidgetTester tester, Finder label) {
+    final button = find.ancestor(of: label, matching: find.byWidgetPredicate((w) => w is ButtonStyleButton));
+    expect(tester.widget<ButtonStyleButton>(button).onPressed, isNull);
+  }
+
+  testWidgets('不兼容扩展在目录与详情提示更新应用，不能安装或更新，全部更新只提交兼容项', (tester) async {
+    final plugins = await extensions(tester, setup: (plugins) {
+      plugins.minAppBuilds['sample.books'] = 42;
+      plugins.minAppBuilds['sample.library'] = 43;
+      plugins.apiVersions['sample.ocean'] = 2;
+      plugins.compatiblePluginIds = {'sample.books', 'sample.review'};
+      plugins.pause.complete();
+    });
+    expect(find.text('全部更新 (2)'), findsOneWidget);
+    expect(find.text('可安装'), findsNothing);
+    expect(find.text('暂不可安装'), findsOneWidget);
+    for (final (key, name, action) in [
+      (const ValueKey('sample.library'), 'North', '更新'),
+      (const ValueKey(('catalog', 'sample.ocean')), 'Ocean', '安装'),
+    ]) {
+      final row = find.byKey(key);
+      expect(find.descendant(of: row, matching: find.textContaining('更新应用')), findsOneWidget);
+      expect(find.descendant(of: row, matching: find.text('可$action')), findsNothing);
+      await tap(tester, name);
+      final sheet = find.byType(MangaSheet);
+      expect(find.descendant(of: sheet, matching: find.textContaining('更新应用')), findsOneWidget);
+      expectDisabled(tester, find.descendant(of: sheet, matching: find.text(action)));
+      if (action == '更新') expect(find.text('启用扩展'), findsOneWidget);
+      await tap(tester, '关闭', tooltip: true);
+      expect(plugins.calls, isEmpty);
+    }
+    await confirmUpdates(tester, plugins, 2);
+    await tester.pumpAndSettle();
+    expect(plugins.calls, ['sample.books', 'sample.review']);
+    expect(plugins.installed['sample.library']!.manifest.version.major, 1);
+    expect(plugins.installed.containsKey('sample.ocean'), isFalse);
+    expect(find.textContaining('全部更新 ('), findsNothing);
+    expect(plugins.approvals, 0);
+  });
+
+  testWidgets('同版本目录标记为不兼容后不能批准待审升级，仍可管理当前版本', (tester) async {
+    final plugins = await extensions(tester, setup: (plugins) {
+      plugins.stageReview();
+      plugins.apiVersions['sample.review'] = 2;
+      plugins.compatiblePluginIds = {'sample.books', 'sample.library', 'sample.ocean'};
+    });
+    await tap(tester, '新月');
+    expect(find.descendant(of: find.byType(MangaSheet), matching: find.textContaining('更新应用')), findsWidgets);
+    expect(find.text('启用扩展'), findsOneWidget);
+    expectDisabled(tester, find.text('审核 2.0.0 新增权限'));
+    expect(plugins.approvals, 0);
+    expect(plugins.calls, isEmpty);
+  });
+
+  for (final (name, action, consent) in [
+    ('Ocean', '安装', '安装扩展'),
+    ('星图', '启用扩展', '同意启用'),
+    ('新月', '审核 2.0.0 新增权限', '批准升级'),
+  ]) {
+    testWidgets('扩展详情确认「$action」期间兼容性或吊销状态变化，迟到同意不写入', (tester) async {
+      final plugins = await extensions(tester, setup: (plugins) {
+        plugins.stageReview();
+        final books = plugins.installed['sample.books']!;
+        plugins.installed[books.id] = MangaInstalledPluginSummary(repoId: books.repoId, manifest: books.manifest);
+      });
+      await tap(tester, name);
+      final service = runtime.manga;
+      service.refresh();
+      await tester.pumpAndSettle();
+      await tap(tester, action);
+      expect(find.text(consent), findsOneWidget);
+      final revision = service.extensionRevision;
+      final books = plugins.installed['sample.books']!;
+      plugins.installed[books.id] = MangaInstalledPluginSummary(
+        repoId: books.repoId, manifest: books.manifest, revoked: true,
+      );
+      plugins.apiVersions['sample.review'] = 2;
+      plugins.apiVersions['sample.ocean'] = 2;
+      plugins.compatiblePluginIds = {'sample.library'};
+      service.refreshExtensions();
+      await tester.pumpAndSettle();
+      final sheet = find.byType(MangaSheet);
+      expect(find.descendant(of: sheet, matching: find.textContaining('重新核对')), findsOneWidget);
+      expect(find.descendant(of: sheet, matching: find.text(action)), findsNothing);
+      await tap(tester, consent);
+      expect(plugins.calls, isEmpty);
+      expect(plugins.toggleCalls, isEmpty);
+      expect(plugins.approvals, 0);
+      expect(service.extensionRevision, revision + 1);
+      expect(find.textContaining('重新核对'), findsOneWidget);
+      await tap(tester, '关闭', tooltip: true);
+      await tap(tester, name);
+      if (name == '星图') {
+        expect(find.text('已吊销，无法启用'), findsOneWidget);
+        expect(find.text(action), findsNothing);
+      } else {
+        expectDisabled(tester, find.descendant(of: sheet, matching: find.text(action)));
+      }
+    });
+  }
+
+  testWidgets('取消全部更新时不安装、不启动进度、不重读目录', (tester) async {
+    final plugins = await extensions(tester);
+    final reads = plugins.reads;
+    final revision = runtime.manga.extensionRevision;
+    await confirmUpdates(tester, plugins, 3, cancel: true);
+    expect(runtime.manga.extensionRevision, revision);
+    expect(plugins.reads, reads);
+    expect(find.text('全部更新 (3)').hitTestable(), findsOneWidget);
+  });
+
+  Future<void> unlockExtensions(WidgetTester tester) async {
+    for (final digit in '6789'.split('')) {
+      await tap(tester, digit);
+    }
+    await tap(tester, '解锁');
+    expect(runtime.manga.mangaUnlocked, isTrue);
+  }
+
+  Future<_Extensions> openPinExtensions(WidgetTester tester) async {
+    final plugins = _LockedExtensions();
+    runtime = MangaTestRuntime(MangaService(workspace: plugins, publisher: _Publisher()));
+    addTearDown(runtime.manga.dispose);
+    await open(tester);
+    await unlockExtensions(tester);
+    await tap(tester, '浏览');
+    await tap(tester, '扩展');
+    return plugins;
+  }
+
+  Future<void> lockExtensions(WidgetTester tester) async {
+    expect(runtime.manga.mangaUnlocked, isTrue);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.see(find.text('漫画已锁定'));
+    expect(runtime.manga.mangaUnlocked, isFalse);
+    expect(find.byType(MangaExtensionsPage, skipOffstage: false), findsOneWidget);
+  }
+
+  void expectNoBatchToast() {
+    // 提示条有可关闭的实时区域，密码键盘本身也有实时区域。
+    expect(find.byWidgetPredicate((w) =>
+        w is Semantics && w.properties.liveRegion == true && w.properties.onDismiss != null), findsNothing);
+  }
+
+  for (final unlock in [false, true]) {
+    testWidgets('iOS 全部更新原生确认挂起，${unlock ? "重新解锁后" : "锁定期间"}迟到同意不安装、不启动进度或提示', (tester) async {
+      final plugins = await openPinExtensions(tester);
+      plugins.pause.complete();
+      final service = runtime.manga;
+      final revision = service.extensionRevision;
+      var progressChanges = 0;
+      service.extensionUpdates.addListener(() => progressChanges++);
+      const channel = MethodChannel('superxd/native_ui');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final consent = Completer<int>();
+      final titles = <Object?>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method != 'alert') return null;
+        titles.add(call.arguments['title']);
+        return consent.future;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      await tap(tester, '全部更新 (3)');
+      expect(titles, ['全部更新？']);
+      await lockExtensions(tester);
+      if (unlock) await unlockExtensions(tester);
+      consent.complete(1);
+      await tester.pumpAndSettle();
+      expect(service.mangaUnlocked, unlock);
+      expect(plugins.calls, isEmpty);
+      expect(progressChanges, 0);
+      expect(service.extensionUpdates.value, isNull);
+      expect(service.extensionRevision, revision);
+      expectNoBatchToast();
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+  }
+
+  for (final action in ['更新', '停用']) {
+    testWidgets('全部$action进行中切后台锁定，批次结束不在锁屏显示结果', (tester) async {
+      final plugins = await openPinExtensions(tester);
+      final service = runtime.manga;
+      final revision = service.extensionRevision;
+      if (action == '更新') {
+        await confirmUpdates(tester, plugins, 3);
+      } else {
+        plugins.togglePause = plugins.pause;
+        await tap(tester, '全部停用 (3)');
+        await tester.tap(find.widgetWithText(FilledButton, '停用'));
+        await tester.until(
+          () => service.extensionToggles.value?.done == 1 && find.text('停用 3 个扩展？').evaluate().isEmpty,
+          '等待第二项停用和确认框退场',
+        );
+      }
+      expect(find.text('$action中 1/3'), findsOneWidget);
+      await lockExtensions(tester);
+      plugins.pause.complete();
+      await tester.pumpAndSettle();
+      expect(service.extensionRevision, revision + 1);
+      expect(service.extensionUpdates.value, isNull);
+      expect(service.extensionToggles.value, isNull);
+      expect(find.text('漫画已锁定'), findsOneWidget);
+      expectNoBatchToast();
+    });
+  }
+
   testWidgets('全部更新逐个下载，两个生效，一个新增权限保留旧版待审', (tester) async {
     final plugins = await extensions(tester);
     final reads = plugins.reads;
-    await tester.tap(find.text('全部更新 (3)'));
-    await tester.pump();
-    await tester.pump();
+    final revision = runtime.manga.extensionRevision;
+    await confirmUpdates(tester, plugins, 3);
     expect(find.text('更新中 1/3'), findsOneWidget);
     await tester.tap(find.text('更新中 1/3'));
     await tester.tap(find.text('星图'));
     await tester.pump();
     expect(find.text('启用扩展'), findsNothing);
     expect(plugins.calls, ['sample.books', 'sample.library']);
+    expect(runtime.manga.extensionRevision, revision);
     plugins.pause.complete();
     await tester.pumpAndSettle();
     expect(plugins.calls, ['sample.books', 'sample.library', 'sample.review']);
     expect(plugins.reads, reads + 1);
+    expect(runtime.manga.extensionRevision, revision + 1);
+    runtime.manga.refresh();
+    await tester.pumpAndSettle();
+    expect(plugins.reads, reads + 1, reason: '普通通知不重复验签目录');
     expect(plugins.approvals, 0);
     expect(find.text('待审更新'), findsOneWidget);
     expect(find.text('已更新 2 个扩展，1 个需确认新增权限'), findsOneWidget);
@@ -924,7 +1407,8 @@ void main() {
     plugins.fail = 'sample.books';
     plugins.pause.complete();
     await tap(tester, '中文');
-    await tap(tester, '全部更新 (2)');
+    await confirmUpdates(tester, plugins, 2);
+    await tester.pumpAndSettle();
     expect(plugins.calls, ['sample.books', 'sample.review']);
     expect(find.text('已更新 0 个扩展，1 个需确认新增权限，1 个更新失败'), findsOneWidget);
     expect(find.text('全部更新 (1)'), findsOneWidget);
@@ -1001,6 +1485,70 @@ void main() {
     expect(plugins.installed['sample.books']!.enabled, isFalse);
     expect(find.text('全部启用 (1)'), findsOneWidget);
     expect(find.text('全部停用 (1)'), findsOneWidget);
+  });
+
+  for (final enable in [false, true]) {
+    final action = enable ? '启用' : '停用';
+    testWidgets('扩展多选按${enable ? "搜索" : "语言"}筛选后只确认和$action当前匹配的扩展', (tester) async {
+      final plugins = await extensions(tester, setup: (plugins) {
+        if (!enable) return;
+        for (final id in ['sample.books', 'sample.library']) {
+          final current = plugins.installed[id]!;
+          plugins.installed[id] = MangaInstalledPluginSummary(repoId: current.repoId, manifest: current.manifest);
+        }
+      });
+      await tester.longPress(find.text('星图'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 1 项'), findsOneWidget);
+      if (enable) {
+        await tester.enterText(find.byType(TextField), 'NOR');
+        await tester.pumpAndSettle();
+      } else {
+        await tap(tester, '英语');
+      }
+      expect(find.text('星图'), findsNothing);
+      expect(find.text('已选 0 项'), findsOneWidget);
+      await tap(tester, 'North');
+      expect(find.text('已选 1 项'), findsOneWidget);
+      await tap(tester, '$action (1)');
+      expect(find.text('$action 1 个扩展？'), findsOneWidget);
+      expect(find.text('North 1.0.0'), findsOneWidget);
+      expect(find.text('星图 1.0.0'), findsNothing);
+      expect(plugins.toggleCalls, isEmpty);
+      await tap(tester, enable ? '同意启用' : '停用');
+      expect(plugins.toggleCalls, [('sample.library', enable, const MangaPluginVersion(1, 0, 0))]);
+      expect(plugins.installed['sample.books']!.enabled, !enable);
+      expect(plugins.installed['sample.library']!.enabled, enable);
+    });
+  }
+
+  testWidgets('扩展多选筛到零匹配时不能提交隐藏项', (tester) async {
+    final plugins = await extensions(tester);
+    await tester.longPress(find.text('星图'));
+    await tester.pumpAndSettle();
+    expect(find.text('停用 (1)'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '没有这个扩展');
+    await tester.pumpAndSettle();
+    expect(find.text('没有匹配的已安装扩展'), findsOneWidget);
+    expect(find.text('已选 0 项'), findsOneWidget);
+    for (final label in ['启用 (0)', '停用 (0)']) {
+      expectDisabled(tester, find.text(label));
+    }
+    expect(plugins.toggleCalls, isEmpty);
+  });
+
+  testWidgets('切换扩展筛选会清空多选，恢复筛选后不可提交先前隐藏项', (tester) async {
+    final plugins = await extensions(tester);
+    await tester.longPress(find.text('星图'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 项'), findsOneWidget);
+    await tap(tester, '英语');
+    expect(find.text('已选 0 项'), findsOneWidget);
+    await tap(tester, '全部');
+    expect(find.text('已选 0 项'), findsOneWidget);
+    expect(plugins.toggleCalls, isEmpty);
+    expect(find.text('停用 (0)'), findsOneWidget);
+    expectDisabled(tester, find.text('停用 (0)'));
   });
 
   testWidgets('扩展批量选择支持长按、全选取消全选与反选，排除损坏与吊销项，窄屏大字不溢出且返回先退出多选', (tester) async {
@@ -1082,9 +1630,7 @@ void main() {
 
   testWidgets('全部更新进行中阻止并发批量启停与进入批量选择', (tester) async {
     final plugins = await extensions(tester);
-    await tester.tap(find.text('全部更新 (3)'));
-    await tester.pump();
-    await tester.pump();
+    await confirmUpdates(tester, plugins, 3);
     expect(find.text('更新中 1/3'), findsOneWidget);
     await tester.tap(find.text('全部停用 (3)'));
     await tester.tap(find.text('批量选择'));
@@ -1100,6 +1646,8 @@ void main() {
 
   testWidgets('扩展安装、启用、权限扩大均须用户确认，支持回退与卸载', (tester) async {
     await open(tester);
+    final service = runtime.manga;
+    var revision = service.extensionRevision;
     await tap(tester, '浏览');
     await tap(tester, '扩展');
     expect(find.byType(MangaExtensionsPage), findsOneWidget);
@@ -1109,9 +1657,11 @@ void main() {
     await tap(tester, '启用扩展');
     await tap(tester, '取消');
     expect(workspace.enabled, isFalse);
+    expect(service.extensionRevision, revision);
     await tap(tester, '启用扩展');
     await tap(tester, '同意启用');
     expect(workspace.enabled, isTrue);
+    expect(service.extensionRevision, ++revision);
     await tap(tester, '添加签名仓库');
     await tester.enterText(find.widgetWithText(TextField, '仓库地址'), 'https://repo.example.com/catalog.json');
     await tap(tester, '检查仓库');
@@ -1123,6 +1673,7 @@ void main() {
     await tap(tester, '检查仓库');
     await tap(tester, '同意并添加');
     expect(workspace.repos, hasLength(1));
+    expect(service.extensionRevision, ++revision);
     expect(workspace.pinnedKey, isNull);
     expect(workspace.expectedFingerprint, isNull);
     await tap(tester, 'repo.example.com');
@@ -1132,10 +1683,12 @@ void main() {
     await tap(tester, '刷新仓库', tooltip: true);
     await tap(tester, '同意连接');
     expect(workspace.refreshed, 1);
+    expect(service.extensionRevision, ++revision);
     await tap(tester, '合成扩展');
     await tester.tap(find.widgetWithText(FilledButton, '更新'));
     await tester.pumpAndSettle();
     await tap(tester, '更新扩展');
+    expect(service.extensionRevision, ++revision);
     expect(find.text('待审更新'), findsOneWidget);
     expect(find.text('新增权限'), findsOneWidget);
     await tap(tester, '合成扩展');
@@ -1146,14 +1699,17 @@ void main() {
     await tap(tester, '审核 2.0.0 新增权限');
     await tap(tester, '批准升级');
     expect(workspace.approved, isTrue);
+    expect(service.extensionRevision, ++revision);
     await tap(tester, '合成扩展');
     await tap(tester, '回退至 1.0.0');
     await tap(tester, '回退');
     expect(workspace.approved, isFalse);
+    expect(service.extensionRevision, ++revision);
     await tap(tester, '合成扩展');
     await tap(tester, '卸载扩展');
     await tap(tester, '卸载');
     expect(workspace.removed, isTrue);
+    expect(service.extensionRevision, ++revision);
   });
 
   testWidgets('第三方仓库核对指纹后才固定公钥，可在更多页复制、刷新和确认移除', (tester) async {
@@ -1215,11 +1771,14 @@ void main() {
     expect(workspace.refreshed, 1);
     await tap(tester, '合成仓库');
     await tap(tester, '移除仓库');
+    final revision = runtime.manga.extensionRevision;
     await tap(tester, '取消');
     expect(workspace.repos, isNotEmpty);
+    expect(runtime.manga.extensionRevision, revision);
     await tap(tester, '移除仓库');
     await tap(tester, '移除');
     expect(workspace.repos, isEmpty);
+    expect(runtime.manga.extensionRevision, revision + 1);
     expect(workspace.removed, isFalse);
     expect(find.text('合成仓库'), findsNothing);
     await tester.binding.handlePopRoute();
@@ -1227,6 +1786,23 @@ void main() {
     await tap(tester, '浏览');
     expect(find.text('合成仓库'), findsNothing);
     expect(find.text('合成扩展'), findsOneWidget);
+  });
+
+  testWidgets('从更多刷新仓库，在吊销生效后保存目录失败，回到扩展栏仍能看到吊销结果', (tester) async {
+    final plugins = await extensions(tester, setup: (plugins) => plugins.failAfterRevocation = true);
+    expect(find.text('已吊销'), findsNothing);
+    await tap(tester, '更多');
+    await tap(tester, '扩展仓库');
+    await tap(tester, '刷新仓库', tooltip: true);
+    await tap(tester, '同意连接');
+    expect(plugins.refreshed, 1);
+    expect(plugins.installed['sample.books']!.revoked, isTrue);
+    expect(find.text('刷新仓库失败'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tap(tester, '浏览');
+    expect(find.text('已吊销'), findsOneWidget);
+    expect(find.text('全部停用 (2)'), findsOneWidget);
   });
 
   testWidgets('缓存失效后详情仍可核对本机固定的公钥，扩展数量标为未知', (tester) async {
@@ -1256,6 +1832,76 @@ void main() {
     expect(find.widgetWithText(FilledButton, '更新'), findsNothing);
   });
 
+  testWidgets('仅有停用的内置扩展时保留管理入口，首次引导可回图源和添加仓库', (tester) async {
+    final plugins = await extensions(tester, narrow: true, setup: (plugins) {
+      plugins.useSampleRepo = false;
+      plugins.installed.clear();
+      plugins.addBundled();
+    });
+    expect(find.text('已安装'), findsOneWidget);
+    expect(find.text('内置示例'), findsOneWidget);
+    expect(find.text('安装签名扩展'), findsOneWidget);
+    expect(find.text('添加自托管服务'), findsOneWidget);
+    await tap(tester, '内置示例');
+    expect(find.text('启用扩展'), findsOneWidget);
+    expect(find.text('卸载扩展'), findsNothing);
+    await tap(tester, '关闭', tooltip: true);
+    await tap(tester, '添加自托管服务');
+    expect(find.text('本地图源'), findsOneWidget);
+    await tap(tester, '扩展');
+    await tap(tester, '安装签名扩展');
+    await tester.enterText(find.widgetWithText(TextField, '仓库地址'), address);
+    await tap(tester, '检查仓库');
+    expect(plugins.repos, isEmpty);
+    await tap(tester, '同意并添加');
+    expect(plugins.repos, [Uri.parse(address)]);
+    expect(find.text('安装签名扩展'), findsNothing);
+    expect(find.text('添加自托管服务'), findsNothing);
+    expect(find.text('内置示例'), findsOneWidget);
+    expect(plugins.toggleCalls, isEmpty);
+    expect(plugins.calls, isEmpty);
+  });
+
+  for (final official in [true, false]) {
+    testWidgets('仅内置扩展与空的${official ? "官方" : "第三方"}仓库时按仓库类型显示首次引导，保留仓库管理', (tester) async {
+      await extensions(tester, setup: (plugins) {
+        plugins.useSampleRepo = false;
+        plugins.installed.clear();
+        plugins.addBundled();
+        plugins.repos.add(Uri.parse(address));
+        plugins.cached = false;
+        plugins.official = official;
+        if (!official) plugins.pinnedKey = plugins.signer;
+      });
+      expect(find.text('安装签名扩展'), official ? findsOneWidget : findsNothing);
+      expect(find.text('内置示例'), findsOneWidget);
+      expect(find.byTooltip('刷新仓库'), findsOneWidget);
+      await tap(tester, official ? 'repo.example.com' : '合成仓库');
+      expect(find.text('移除仓库'), findsOneWidget);
+    });
+  }
+
+  testWidgets('移除仓库后仍有外部扩展时不显示首次引导，内置和外部扩展可一起启用', (tester) async {
+    final plugins = await extensions(tester, setup: (plugins) {
+      plugins.useSampleRepo = false;
+      final books = plugins.installed['sample.books']!;
+      plugins.installed.clear();
+      plugins.addBundled();
+      plugins.installed[books.id] = MangaInstalledPluginSummary(repoId: books.repoId, manifest: books.manifest);
+    });
+    expect(find.text('安装签名扩展'), findsNothing);
+    expect(find.text('添加自托管服务'), findsNothing);
+    await tap(tester, '全部启用 (2)');
+    expect(find.text('内置示例 1.0.0'), findsOneWidget);
+    expect(find.text('星图 1.0.0'), findsOneWidget);
+    expect(plugins.toggleCalls, isEmpty);
+    await tap(tester, '同意启用');
+    expect(plugins.toggleCalls.map((call) => (call.$1, call.$2)), unorderedEquals([
+      ('sample.builtin', true), ('sample.books', true),
+    ]));
+    expect(find.text('全部停用 (2)'), findsOneWidget);
+  });
+
   testWidgets('无扩展时引导回图源或经签名仓库安装，未确认前不安装', (tester) async {
     workspace.removed = true;
     await open(tester, narrow: true);
@@ -1271,10 +1917,29 @@ void main() {
     await tap(tester, '合成扩展');
     await tap(tester, '安装');
     expect(workspace.removed, isTrue);
+    final revision = runtime.manga.extensionRevision;
     await tap(tester, '安装扩展');
+    expect(runtime.manga.extensionRevision, revision + 1);
     expect(workspace.removed, isFalse);
     expect(workspace.enabled, isFalse);
     expect(find.text('已安装'), findsOneWidget);
+  });
+
+  testWidgets('扩展当前版已吊销时标明旧版状态，不能直接启用但可审核安全新版', (tester) async {
+    final plugins = await extensions(tester, setup: (plugins) => plugins.stageReview(revoked: true));
+    final row = find.byKey(const ValueKey('sample.review'));
+    expect(find.descendant(of: row, matching: find.textContaining('已吊销')), findsOneWidget);
+    expect(find.descendant(of: row, matching: find.textContaining('1.0.0')), findsOneWidget);
+    expect(find.text('待审更新'), findsOneWidget);
+    await tap(tester, '新月');
+    expect(find.text('启用扩展'), findsNothing);
+    await tap(tester, '审核 2.0.0 新增权限');
+    expect(find.text('批准新增权限？'), findsOneWidget);
+    expect(find.textContaining('repo.example.com/books'), findsOneWidget);
+    expect(plugins.approvals, 0);
+    await tap(tester, '批准升级');
+    expect(plugins.approvals, 1);
+    expect(plugins.toggleCalls, isEmpty);
   });
 
   testWidgets('损坏扩展只展示稳定标识和卸载，不显示授权或偏好', (tester) async {
@@ -1671,7 +2336,7 @@ void main() {
     expect(find.text('共 1 本，6 章'), findsOneWidget);
   });
 
-  Future<void> openUpdates(WidgetTester tester) async {
+  Future<void> openUpdates(WidgetTester tester, {bool pushRoute = false}) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     workspace.updates.addAll([
       for (final id in [1, 2, 3])
@@ -1680,9 +2345,120 @@ void main() {
           fetchedAt: now, local: id == 1, offline: id == 2,
         ),
     ]);
-    await open(tester, narrow: true);
+    await open(tester, narrow: true, pushRoute: pushRoute);
     await tap(tester, '更新');
   }
+
+  for (final action in ['左上返回', '系统返回', 'iOS 侧滑']) {
+    final platform = TargetPlatformVariant.only(action == 'iOS 侧滑' ? TargetPlatform.iOS : TargetPlatform.android);
+
+    Future<void> triggerBack(WidgetTester tester) async {
+      switch (action) {
+        case '左上返回':
+          // 更新多选时左上按钮的读屏标签为「关闭」，其他页面用「返回」。
+          await tester.tap(find.byWidget(tester.widget<AppBar>(find.byType(AppBar)).leading!));
+          break;
+        case '系统返回':
+          await tester.binding.handlePopRoute();
+          break;
+        case 'iOS 侧滑':
+          await tester.timedDragFrom(const Offset(24, 36), const Offset(300, 0), const Duration(milliseconds: 450));
+          break;
+      }
+    }
+
+    Future<void> back(WidgetTester tester) async {
+      await triggerBack(tester);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> exitSelection(WidgetTester tester, String item, String selected, Type page) async {
+      await tester.longPress(find.text(item));
+      await tester.pumpAndSettle();
+      expect(find.text(selected), findsOneWidget);
+      await back(tester);
+      expect(find.text(selected), findsNothing);
+      expect(find.byType(page), findsOneWidget);
+      expect(find.text(item).hitTestable(), findsOneWidget);
+    }
+
+    Future<void> leaveHome(WidgetTester tester) async {
+      expect(find.byType(MangaPage), findsOneWidget);
+      await back(tester);
+      if (action == '系统返回') {
+        expect(find.byTooltip('书架操作'), findsOneWidget);
+        await back(tester);
+      }
+      expect(find.byType(MangaPage), findsNothing);
+      expect(find.text('百宝箱'), findsOneWidget);
+    }
+
+    testWidgets('浏览扩展多选时$action先退出多选，再按普通规则返回', (tester) async {
+      await open(tester, pushRoute: true);
+      await tap(tester, '浏览');
+      await tap(tester, '扩展');
+      await exitSelection(tester, '合成扩展', '已选 1 项', MangaExtensionsPage);
+      await leaveHome(tester);
+    }, variant: platform);
+
+    testWidgets('更新章节多选时$action先退出多选，再按普通规则返回', (tester) async {
+      await openUpdates(tester, pushRoute: true);
+      await exitSelection(tester, '第 1 话', '已选 1 章', MangaUpdatesPage);
+      expect(find.byTooltip('检查更新'), findsOneWidget);
+      await leaveHome(tester);
+    }, variant: platform);
+
+    testWidgets('更新标已读最后一批提交后等待收尾，$action仍由多选消费', (tester) async {
+      await openUpdates(tester, pushRoute: true);
+      await tester.longPress(find.text('第 1 话'));
+      await tester.pumpAndSettle();
+      await tap(tester, '全选', tooltip: true);
+      final pending = workspace.finishingChapters = Completer<void>();
+      await tester.tap(find.text('标已读'));
+      await tester.pump();
+      expect(workspace.finishingChapters, isNull);
+      expect(workspace.readChapters, [1, 2, 3]);
+      expect(find.byTooltip('关闭'), findsOneWidget);
+      await triggerBack(tester);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(MangaUpdatesPage), findsOneWidget);
+      expect(find.text('已选 3 章'), findsOneWidget);
+      pending.complete();
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('检查更新'), findsOneWidget);
+      expect(find.text('已选 3 章'), findsNothing);
+      await leaveHome(tester);
+    }, variant: platform);
+
+    testWidgets('迁移推入的扩展管理多选时$action先退出多选，再回到迁移', (tester) async {
+      workspace.localOnly = true;
+      await open(tester);
+      for (final label in ['浏览', '迁移', '本地', '星图', '前往扩展管理']) {
+        await tap(tester, label);
+      }
+      await exitSelection(tester, '合成扩展', '已选 1 项', MangaExtensionsPage);
+      await back(tester);
+      expect(find.byType(MangaExtensionsPage), findsNothing);
+      expect(find.byType(MangaMigrationPage), findsOneWidget);
+      expect(find.text('前往扩展管理'), findsOneWidget);
+    }, variant: platform);
+  }
+
+  testWidgets('标已读全部提交后收尾失败，退出多选且不提示重试已提交的章节', (tester) async {
+    await openUpdates(tester);
+    await tester.longPress(find.text('第 1 话'));
+    await tester.pumpAndSettle();
+    final pending = workspace.finishingChapters = Completer<void>();
+    await tester.tap(find.text('标已读'));
+    await tester.pump();
+    expect(workspace.finishingChapters, isNull);
+    pending.completeError(StateError('合成续读卡发布失败'));
+    await tester.pumpAndSettle();
+    expect(workspace.readChapters, [1]);
+    expect(find.text('已更新 1 章，后续处理失败'), findsOneWidget);
+    expect(find.byTooltip('检查更新'), findsOneWidget);
+  });
 
   testWidgets('更新全选可取消，反选与单项取消清空后退出，批量下载只取可下载项', (tester) async {
     await openUpdates(tester);
@@ -1804,6 +2580,311 @@ void main() {
     expect(find.text('已选 1 章'), findsOneWidget);
     await tap(tester, '书签');
     expect(workspace.bookmarks, [2]);
+  });
+
+  testWidgets('浏览换绑同修订号的服务后只监听新工作区，销毁释放监听', (tester) async {
+    final old = _BrowseService(_BatchExtensions());
+    final plugins = _BatchExtensions()..installed.remove('sample.review');
+    final current = _BrowseService(plugins);
+    final controller = ScrollController();
+    addTearDown(old.dispose);
+    addTearDown(current.dispose);
+    addTearDown(controller.dispose);
+    Future<void> bind(MangaService service) async {
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: MangaBrowseView(
+          runtime: MangaTestRuntime(service), service: service, controller: controller,
+          active: true, incognito: false, onBack: () {},
+        ),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    await bind(old);
+    expect(find.text('合成书库'), findsNWidgets(3));
+    expect(old.listening, isTrue);
+    await bind(current);
+    expect(old.listening, isFalse);
+    expect(current.listening, isTrue);
+    expect(find.text('合成书库'), findsNWidgets(2));
+    final reads = plugins.sourceReads;
+    old.refreshExtensions();
+    await tester.pumpAndSettle();
+    expect(plugins.sourceReads, reads);
+    await current.setExtensionsEnabled([plugins.installed.values.first], enabled: false);
+    await tester.pumpAndSettle();
+    expect(plugins.sourceReads, reads + 1);
+    expect(find.text('合成书库'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(current.listening, isFalse);
+  });
+
+  Future<void> openSources(WidgetTester tester, _BatchExtensions plugins) async {
+    runtime = MangaTestRuntime(MangaService(workspace: plugins, publisher: _Publisher(), challengeBridge: bridge));
+    addTearDown(runtime.manga.dispose);
+    await open(tester);
+    await tap(tester, '浏览');
+  }
+
+  for (final action in ['停用', '启用', '更新']) {
+    testWidgets('全部$action中切回图源，第二项写完后的快照在批末只补读一次', (tester) async {
+      final plugins = _BatchExtensions();
+      final updating = action == '更新';
+      final enabling = action == '启用';
+      if (enabling) {
+        plugins.installed.updateAll((_, plugin) => MangaInstalledPluginSummary(
+          repoId: plugin.repoId, manifest: plugin.manifest,
+        ));
+      }
+      final secondWrite = updating ? plugins.pause : (plugins.togglePause = Completer<void>());
+      await openSources(tester, plugins);
+      await tap(tester, '扩展');
+      final reads = plugins.pluginReads;
+      if (updating) {
+        await confirmUpdates(tester, plugins, 3);
+      } else {
+        await tap(tester, '全部$action (3)');
+        await tester.tap(find.widgetWithText(FilledButton, enabling ? '同意启用' : action));
+      }
+      await tester.until(
+        () => find.text('$action中 1/3').evaluate().isNotEmpty && find.text('图源').hitTestable().evaluate().isNotEmpty,
+        '等待第二项写入和确认框退场',
+      );
+      await tester.tap(find.text('图源'));
+      await tester.until(() => plugins.pluginReads > reads, '等待图源读取排到第二项写入之后');
+      secondWrite.complete();
+      final intermediate = updating ? 3 : enabling ? 2 : 1;
+      await tester.until(
+        () => (runtime.manga.extensionUpdates.value?.done ?? runtime.manga.extensionToggles.value?.done) == 2 &&
+            find.text('合成书库').evaluate().length == intermediate,
+        '第三项写入前应看到前两项已生效的图源快照',
+      );
+      expect(find.text('新月书库'), findsNothing);
+      plugins.lastWrite.complete();
+      await tester.pumpAndSettle();
+
+      const ids = ['sample.books', 'sample.library', 'sample.review'];
+      if (updating) {
+        expect(plugins.calls, ids);
+        expect(plugins.installed['sample.review']!.manifest.version.major, 2);
+        expect(find.text('新月书库'), findsOneWidget);
+        expect(find.text('合成书库'), findsNWidgets(2));
+      } else {
+        expect(plugins.toggleCalls, [for (final id in ids) (id, enabling, const MangaPluginVersion(1, 0, 0))]);
+        expect(plugins.installed.values.map((plugin) => plugin.enabled), everyElement(enabling));
+        expect(find.text('合成书库'), findsNWidgets(enabling ? 3 : 0));
+      }
+      expect(plugins.pluginReads, reads + 2);
+    });
+  }
+
+  testWidgets('图源置顶期间和离开图源栏期间的扩展变更分别合并补读，普通刷新不读图源', (tester) async {
+    final plugins = _BatchExtensions()..pinPause = Completer<void>();
+    await openSources(tester, plugins);
+    final service = runtime.manga;
+    final reads = plugins.sourceReads;
+    service.refresh();
+    await tester.pumpAndSettle();
+    expect(plugins.sourceReads, reads);
+
+    await tester.tap(find.byTooltip('置顶').first);
+    await tester.pump();
+    expect(plugins.pinned, {'local'});
+    for (final id in ['sample.books', 'sample.library']) {
+      await service.setExtensionsEnabled([plugins.installed[id]!], enabled: false);
+    }
+    await tester.pump();
+    expect(plugins.sourceReads, reads);
+    plugins.pinPause!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('合成书库'), findsOneWidget);
+    expect(plugins.sourceReads, reads + 1);
+
+    await tap(tester, '扩展');
+    await service.setExtensionsEnabled(plugins.installed.values.where((p) => !p.enabled).toList(), enabled: true);
+    await tester.pumpAndSettle();
+    expect(plugins.sourceReads, reads + 1);
+    await tap(tester, '图源');
+    expect(find.text('合成书库'), findsNWidgets(3));
+    expect(plugins.sourceReads, reads + 2);
+
+    await tap(tester, '书架');
+    await service.setExtensionsEnabled([plugins.installed['sample.review']!], enabled: false);
+    await tester.pumpAndSettle();
+    expect(plugins.sourceReads, reads + 2);
+    await tap(tester, '浏览');
+    expect(find.text('合成书库'), findsNWidgets(2));
+    expect(plugins.sourceReads, reads + 3);
+  });
+
+  MangaPluginManifest twoSources(_BatchExtensions plugins, {bool only = true}) {
+    final base = plugins.installed['sample.books']!.manifest;
+    final source = base.sources.single.toJson();
+    final manifest = MangaPluginManifest.decode({
+      ...base.toJson(),
+      'sources': [source, {...source, 'stableId': 'second', 'name': '第二书库'}],
+    });
+    if (only) plugins.installed.clear();
+    plugins.installed[base.id] = MangaInstalledPluginSummary(repoId: 'catalog', manifest: manifest, enabled: true);
+    return manifest;
+  }
+
+  testWidgets('待验证图源停用整个扩展，所有图源清验证标记和体检结果，重新启用不复现', (tester) async {
+    final plugins = _BatchExtensions();
+    final manifest = twoSources(plugins);
+    await openSources(tester, plugins);
+    final service = runtime.manga;
+    for (final source in manifest.sources) {
+      service.setNeedsVerification(source.instanceId, true);
+    }
+    await tap(tester, '图源体检', tooltip: true);
+    expect(find.text('需要网页验证'), findsNWidgets(2));
+    expect(find.text('142 ms'), findsNWidgets(2));
+    await tap(tester, '合成书库');
+    await tap(tester, '停用扩展');
+    final revision = service.extensionRevision;
+    final reads = plugins.sourceReads;
+    await tap(tester, '停用');
+    expect(service.extensionRevision, revision + 1);
+    expect(plugins.sourceReads, reads + 1);
+    final disabled = plugins.installed[manifest.id]!;
+    expect(disabled.enabled, isFalse);
+    expect(plugins.sessionClears, 0, reason: '持久会话由网关清理，界面无需重复提交');
+    for (final source in manifest.sources) {
+      expect(service.needsVerification(source.instanceId), isFalse, reason: source.name);
+    }
+    // 留在图源栏重新启用，避免打开扩展详情时顺带清空体检结果。
+    await service.setExtensionsEnabled([disabled], enabled: true);
+    await tester.pumpAndSettle();
+    expect(find.text('合成书库'), findsOneWidget);
+    expect(find.text('第二书库'), findsOneWidget);
+    expect(find.text('需要网页验证'), findsNothing);
+    expect(find.text('142 ms'), findsNothing);
+  });
+
+  for (final fromSource in [true, false]) {
+    testWidgets('${fromSource ? "图源菜单" : "扩展详情"}停用落库后清会话失败，清同包验证标记并提示部分失败', (tester) async {
+      final plugins = _BatchExtensions()..failCleanup = 'sample.books';
+      final manifest = twoSources(plugins);
+      await openSources(tester, plugins);
+      final service = runtime.manga;
+      for (final source in manifest.sources) {
+        service.setNeedsVerification(source.instanceId, true);
+      }
+      await tap(tester, '图源体检', tooltip: true);
+      expect(find.text('142 ms'), findsNWidgets(2));
+      if (fromSource) {
+        await tap(tester, '合成书库');
+        await tap(tester, '停用扩展');
+      } else {
+        await tap(tester, '扩展');
+        await tap(tester, '星图');
+        await tap(tester, '启用扩展');
+      }
+      await tap(tester, '停用');
+      expect(find.text('扩展已停用，验证会话清理失败'), findsOneWidget);
+      expect(find.textContaining('不可回显'), findsNothing);
+      expect(plugins.sessionClears, 0);
+      expect(plugins.toggleCalls, hasLength(1));
+      final disabled = plugins.installed[manifest.id]!;
+      expect(disabled.enabled, isFalse);
+      for (final source in manifest.sources) {
+        expect(service.needsVerification(source.instanceId), isFalse);
+      }
+      if (!fromSource) {
+        await tap(tester, '关闭', tooltip: true);
+        await tap(tester, '图源');
+      }
+      await service.setExtensionsEnabled([disabled], enabled: true);
+      await tester.pumpAndSettle();
+      expect(find.text('第二书库'), findsOneWidget);
+      expect(find.text('需要网页验证'), findsNothing);
+      expect(find.text('142 ms'), findsNothing);
+    });
+  }
+
+  testWidgets('批量停用区分会话清理失败与未停用，保留仍启用图源的验证状态', (tester) async {
+    final plugins = _BatchExtensions()
+      ..failCleanup = 'sample.books'
+      ..toggleFail = 'sample.library';
+    twoSources(plugins, only: false);
+    await openSources(tester, plugins);
+    final service = runtime.manga;
+    for (final plugin in plugins.installed.values) {
+      for (final source in plugin.manifest.sources) {
+        service.setNeedsVerification(source.instanceId, true);
+      }
+    }
+    await tap(tester, '扩展');
+    await tap(tester, '全部停用 (3)');
+    await tap(tester, '停用');
+    expect(find.text('已停用 2 个扩展，1 个停用失败，1 个扩展的验证会话清理失败'), findsOneWidget);
+    expect(find.textContaining('不可回显'), findsNothing);
+    expect(plugins.toggleCalls, hasLength(3));
+    expect(plugins.sessionClears, 0);
+    for (final plugin in plugins.installed.values) {
+      expect(plugin.enabled, plugin.id == 'sample.library');
+      for (final source in plugin.manifest.sources) {
+        expect(service.needsVerification(source.instanceId), plugin.enabled);
+      }
+    }
+  });
+
+  testWidgets('清会话报错且首次核对失败，批末目录仍能确认停用并清验证标记', (tester) async {
+    final plugins = _BatchExtensions()..failCleanup = 'sample.books';
+    final manifest = twoSources(plugins, only: false);
+    await openSources(tester, plugins);
+    await tap(tester, '扩展');
+    for (final source in manifest.sources) {
+      runtime.manga.setNeedsVerification(source.instanceId, true);
+    }
+    await tap(tester, '全部停用 (3)');
+    plugins.failNextPluginRead = true;
+    await tap(tester, '停用');
+    expect(plugins.failNextPluginRead, isFalse);
+    expect(find.text('已停用 3 个扩展，1 个扩展的验证会话清理失败'), findsOneWidget);
+    expect(plugins.sessionClears, 0);
+    for (final source in manifest.sources) {
+      expect(runtime.manga.needsVerification(source.instanceId), isFalse);
+    }
+  });
+
+  testWidgets('从迁移进入独立扩展管理，停用再启用后不恢复原体检结果', (tester) async {
+    final plugins = _BatchExtensions()..localOnly = true;
+    final manifest = twoSources(plugins);
+    await openSources(tester, plugins);
+    await tap(tester, '图源体检', tooltip: true);
+    expect(find.text('142 ms'), findsNWidgets(2));
+    for (final label in ['迁移', '本地', '星图', '前往扩展管理', '星图', '启用扩展', '停用']) {
+      await tap(tester, label);
+    }
+    expect(plugins.installed[manifest.id]!.enabled, isFalse);
+    await tap(tester, '星图');
+    await tap(tester, '启用扩展');
+    await tap(tester, '同意启用');
+    expect(plugins.installed[manifest.id]!.enabled, isTrue);
+    await tap(tester, '返回', tooltip: true);
+    await tap(tester, '返回', tooltip: true);
+    await tap(tester, '图源');
+    expect(find.text('第二书库'), findsOneWidget);
+    expect(find.text('142 ms'), findsNothing);
+  });
+
+  testWidgets('扩展修订到达后体检已完成项失效，迟到的旧结果也不能回填', (tester) async {
+    final plugins = _BatchExtensions()..probePause = Completer<void>();
+    twoSources(plugins);
+    await openSources(tester, plugins);
+    await tester.tap(find.byTooltip('图源体检'));
+    await tester.until(() => find.text('142 ms').evaluate().length == 1, '等待第一项体检');
+    runtime.manga.refreshExtensions();
+    await tester.pump();
+    expect(find.text('142 ms'), findsNothing);
+    plugins.probePause!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('第二书库'), findsOneWidget);
+    expect(find.text('142 ms'), findsNothing);
+    expect(find.textContaining('图源可用'), findsNothing);
   });
 
   testWidgets('显示停用图源后可进入扩展，置顶跨子栏保留且没有重复行', (tester) async {
@@ -1978,4 +3059,11 @@ class _LockedRepoWorkspace extends _Workspace {
   Future<bool> verifyMangaPin(String pin) async => pin == '6789';
   @override
   Future<MangaModuleSettings> moduleSettings() async => const MangaModuleSettings(lockTimeoutMinutes: 0);
+}
+
+class _LockedExtensions extends _Extensions {
+  @override
+  Future<bool> hasMangaPin() async => true;
+  @override
+  Future<bool> verifyMangaPin(String pin) async => pin == '6789';
 }

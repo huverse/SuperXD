@@ -21,6 +21,7 @@ import 'package:superxd/toolbox/manga/manga_catalog.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_plugin_icon.dart';
+import 'package:superxd/toolbox/manga/manga_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
@@ -34,6 +35,7 @@ class MangaExtensionsPage extends StatefulWidget {
     this.active = true,
     this.incognito = false,
     required this.onSources,
+    this.onSelectionChanged,
   });
 
   const MangaExtensionsPage.repositories({
@@ -41,7 +43,7 @@ class MangaExtensionsPage extends StatefulWidget {
     required this.runtime,
     required this.service,
     required this.controller,
-  }) : active = true, incognito = false, onSources = null;
+  }) : active = true, incognito = false, onSources = null, onSelectionChanged = null;
 
   final ToolboxRuntime runtime;
   final MangaService service;
@@ -49,12 +51,13 @@ class MangaExtensionsPage extends StatefulWidget {
   final bool active;
   final bool incognito;
   final VoidCallback? onSources;
+  final VoidCallback? onSelectionChanged;
 
   @override
   State<MangaExtensionsPage> createState() => MangaExtensionsPageState();
 }
 
-typedef _Offer = ({String repoId, MangaCatalogPlugin plugin});
+typedef _Offer = ({String repoId, MangaCatalogPlugin plugin, bool compatible});
 
 Widget _installedIcon(MangaInstalledPluginSummary plugin) => plugin.corrupted
     ? const SizedBox.square(dimension: 40, child: Center(child: CampusIcon(CampusIcons.warning)))
@@ -80,10 +83,12 @@ typedef _Catalog = ({
 class MangaExtensionsPageState extends State<MangaExtensionsPage> {
   late Future<_Catalog> _catalog = _load();
   final _search = TextEditingController();
+  String _query = '';
   String _language = '';
   MangaExtensionRepoSummary? _changingRepo;
-  bool _dirty = false;
+  int _catalogRevision = -1;
   bool _selecting = false;
+  bool get selecting => _selecting;
   final _selected = <String>{};
   bool get _changing =>
       _changingRepo != null ||
@@ -92,31 +97,30 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
 
   bool closeSelection() {
     if (!_selecting) return false;
-    if (!_changing) {
-      setState(() {
-        _selecting = false;
-        _selected.clear();
-      });
-    }
+    _exitSelection();
     return true;
   }
 
   @override
   void initState() {
     super.initState();
+    _search.addListener(_searchChanged);
     widget.service.addListener(_refreshCatalog);
   }
 
   @override
   void dispose() {
+    _search.removeListener(_searchChanged);
     widget.service.removeListener(_refreshCatalog);
     _search.dispose();
     super.dispose();
   }
 
+  // 下载队列等普通通知也会触发首页刷新，只在扩展修订变化时重新读取和验签。
+  bool get _needsCatalog => widget.active && !_changing && _catalogRevision != widget.service.extensionRevision;
+
   void _refreshCatalog() {
-    _dirty = !widget.active;
-    if (!_dirty && !_changing) _reload();
+    if (_needsCatalog) _reload();
   }
 
   @override
@@ -132,17 +136,16 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
       widget.service.addListener(_refreshCatalog);
       _selecting = false;
       _selected.clear();
-      _dirty = false;
       _catalog = _load();
-    } else if (widget.active && _dirty && !_changing) {
-      _dirty = false;
+    } else if (_needsCatalog) {
       _catalog = _load();
     }
   }
 
   Future<_Catalog> _load() => readMangaData(() async {
+    _catalogRevision = widget.service.extensionRevision;
     final workspace = widget.service.workspace;
-    final plugins = widget.onSources == null ? const <MangaInstalledPluginSummary>[] : await workspace.installedPlugins();
+    final plugins = widget.onSources == null ? const <MangaInstalledPluginSummary>[] : await widget.service.installedExtensions();
     final repos = await workspace.extensionRepos();
     final byId = {for (final p in plugins) p.id: p};
     final upgrades = <String, _Offer>{};
@@ -166,12 +169,16 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
       for (final item in repo.plugins) {
         if (item.withdrawn) continue;
         final plugin = byId[item.id];
-        final offer = (repoId: repo.id, plugin: item);
+        final offer = (repoId: repo.id, plugin: item, compatible: repo.isCompatible(item));
         if (plugin == null) {
           available.add(entry(offer, [item.id, item.name], item.languages));
-        } else if (plugin.repoId == repo.id && !plugin.corrupted &&
-            item.version.compareTo(plugin.pendingUpgrade?.version ?? plugin.manifest.version) > 0) {
-          upgrades[item.id] = offer;
+        } else if (plugin.repoId == repo.id && !plugin.corrupted) {
+          // 同一待审版本也可能在仓库刷新后提高构建或 API 要求，保留原因供详情禁用审批。
+          final pending = plugin.pendingUpgrade?.version;
+          if (item.version.compareTo(pending ?? plugin.manifest.version) > 0 ||
+              (!offer.compatible && item.version == pending)) {
+            upgrades[item.id] = offer;
+          }
         }
       }
     }
@@ -191,6 +198,24 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
 
   static bool _operable(MangaInstalledPluginSummary plugin) => !plugin.corrupted && !plugin.revoked;
 
+  // [人工决策-2026-12-22 17:36:37] 搜索和语言切换清空已选扩展，批量操作只提交当前匹配项。
+  void _searchChanged() {
+    final query = normalizeMangaSearchText(_search.text);
+    if (query == _query) return;
+    setState(() {
+      _query = query;
+      _selected.clear();
+    });
+  }
+
+  void _filterLanguage(String value) {
+    if (value == _language) return;
+    setState(() {
+      _language = value;
+      _selected.clear();
+    });
+  }
+
   void _enterSelection([String? initialId]) {
     if (_changing) return;
     FocusScope.of(context).unfocus();
@@ -198,6 +223,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
       _selecting = true;
       if (initialId != null) _selected.add(initialId);
     });
+    widget.onSelectionChanged?.call();
   }
 
   void _exitSelection() {
@@ -206,6 +232,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
       _selecting = false;
       _selected.clear();
     });
+    widget.onSelectionChanged?.call();
   }
 
   void _toggleSelected(String id) {
@@ -235,40 +262,47 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
     });
   }
 
+  bool _foreground(MangaService service) => widget.active && widget.service == service &&
+      ModalRoute.isCurrentOf(context) != false && mangaRouteForeground(service);
+
+  // 锁屏遮罩不改变当前路由，确认期间锁过屏或目录已变都须重新确认。
+  (int, int) get _batchRevision => (widget.service.lockRevision, widget.service.extensionRevision);
+
   Future<void> _toggleBatch(List<MangaInstalledPluginSummary> targets, {required bool enabled}) async {
     if (_changing || targets.isEmpty) return;
     FocusScope.of(context).unfocus();
-    if (!await _confirmBatchToggle(context, targets, enabled: enabled)) return;
-    if (!mounted || !widget.active || _changing) return;
     final service = widget.service;
-    if (_selecting) {
-      setState(() {
-        _selecting = false;
-        _selected.clear();
-      });
-    }
-    await service.setExtensionsEnabled(targets, enabled: enabled);
-    if (!mounted || !widget.active || widget.service != service) return;
+    final revision = _batchRevision;
+    if (!await _confirmBatchToggle(context, targets, enabled: enabled)) return;
+    if (!mounted || !_foreground(service) || _changing || revision != _batchRevision) return;
+    if (_selecting) _exitSelection();
+    final unchecked = await service.setExtensionsEnabled(targets, enabled: enabled);
+    if (!mounted || !_foreground(service)) return;
     final _Catalog data;
     try {
       data = await _catalog;
     } catch (_) {
-      if (mounted) showCampusToast(context, '无法核对操作结果，请重新读取');
+      if (mounted && _foreground(service)) {
+        showCampusToast(context, unchecked.isEmpty ? '无法核对操作结果，请重新读取' : '停用或验证会话清理失败，请重新核对');
+      }
       return;
     }
-    if (!mounted || !widget.active || ModalRoute.isCurrentOf(context) != true) return;
+    if (!mounted || !_foreground(service)) return;
     final ids = {for (final plugin in targets) plugin.id};
     var applied = 0;
+    var cleanupFailures = 0;
     for (final row in [...data.installed, ...data.pending]) {
       final plugin = row.item;
-      if (!ids.contains(plugin.id) || !_operable(plugin)) continue;
-      if (plugin.enabled == enabled) applied++;
+      if (!ids.contains(plugin.id) || plugin.corrupted || plugin.enabled != enabled) continue;
+      if (!enabled && unchecked.contains(plugin.id)) cleanupFailures++;
+      if (!plugin.revoked) applied++;
     }
     final failed = targets.length - applied;
     final verb = enabled ? '启用' : '停用';
     showCampusToast(context, [
       '已$verb $applied 个扩展',
       if (failed > 0) '$failed 个$verb失败',
+      if (cleanupFailures > 0) '$cleanupFailures 个扩展的验证会话清理失败',
     ].join('，'));
   }
 
@@ -276,18 +310,27 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
     if (_changing || offers.isEmpty) return;
     FocusScope.of(context).unfocus();
     final service = widget.service;
-    await service.updateExtensions(offers);
-    if (!mounted || !widget.active || widget.service != service) return;
-    // refresh 已触发本页重读。复用同一快照，不以下载成功代替权限审查或安装结果。
+    final revision = _batchRevision;
+    // [人工决策-2026-12-22 17:36:37] 全部更新前确认匹配数量和未完成下载的影响。
+    final agreed = await showCampusConfirm(
+      context,
+      title: '全部更新？',
+      message: '将更新 ${offers.length} 个扩展，切换版本会取消未完成的下载。新增权限需另行确认。',
+      action: '更新',
+    );
+    if (!agreed || !mounted || !_foreground(service) || _changing || revision != _batchRevision) return;
+    await service.updateExtensions([for (final offer in offers) (repoId: offer.repoId, plugin: offer.plugin)]);
+    if (!mounted || !_foreground(service)) return;
+    // 批末已触发本页重读。复用同一快照核对安装及权限审查结果。
     final _Catalog data;
     try {
       data = await _catalog;
     } catch (_) {
       // readMangaData 已记录错误，页面提供重试。
-      if (mounted) showCampusToast(context, '无法核对更新结果，请重新读取');
+      if (mounted && _foreground(service)) showCampusToast(context, '无法核对更新结果，请重新读取');
       return;
     }
-    if (!mounted || !widget.active || ModalRoute.isCurrentOf(context) != true) return;
+    if (!mounted || !_foreground(service)) return;
     final targets = {for (final offer in offers) offer.plugin.id: offer};
     var applied = 0;
     var pending = 0;
@@ -329,12 +372,9 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
     final remove = action == _RepoAction.remove;
     setState(() => _changingRepo = repo);
     try {
-      if (remove) {
-        await service.workspace.removeExtensionRepo(repo.id);
-      } else {
-        await service.workspace.refreshExtensionRepo(repo.id);
-      }
-      service.refresh();
+      await service.changeExtension(() => remove
+          ? service.workspace.removeExtensionRepo(repo.id)
+          : service.workspace.refreshExtensionRepo(repo.id));
       if (mounted && widget.active) showCampusToast(context, remove ? '已移除仓库' : '仓库已刷新');
     } catch (error, stack) {
       if (mounted) showMangaError(context, error, stack, message: _repoError(error, remove ? '移除仓库失败' : '刷新仓库失败'));
@@ -349,11 +389,14 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
     FocusScope.of(context).unfocus();
     final service = widget.service;
     final runtime = widget.runtime;
+    // 在推入前固定详情所依据的修订，添加仓库表单不依赖目录快照。
+    final revision = installed == null && offer == null ? null : service.extensionRevision;
     final result = await showCampusSheet<MangaPluginSourceDef>(
       context: context,
       builder: (_) => _ExtensionSheet(
         service: service,
         runtime: runtime,
+        revision: revision,
         installed: installed,
         offer: offer,
         onChanged: () {
@@ -361,7 +404,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
         },
       ),
     );
-    if (!mounted || result == null) return;
+    if (!mounted || result == null || revision != service.extensionRevision || !_foreground(service)) return;
     await openMangaCatalog(
       context, service, runtime, result.instanceId, result.name,
       source: result,
@@ -373,26 +416,28 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
 
   Widget _plugin(MangaInstalledPluginSummary plugin, _Offer? offer, {required bool busy}) {
     final pending = plugin.pendingUpgrade;
+    final version = plugin.revoked ? plugin.manifest.version : pending?.version ?? plugin.manifest.version;
     final verification = plugin.enabled && plugin.manifest.sources.any((s) => widget.service.needsVerification(s.instanceId));
     final state = switch (plugin) {
-      MangaInstalledPluginSummary(pendingUpgrade: != null) => '新增权限',
       MangaInstalledPluginSummary(corrupted: true) => '扩展损坏',
-      MangaInstalledPluginSummary(revoked: true) => '已吊销',
+      MangaInstalledPluginSummary(revoked: true) => pending == null ? '已吊销' : '当前版已吊销，${pending.version} 待审',
+      MangaInstalledPluginSummary(pendingUpgrade: != null) => '新增权限',
       _ when verification => '需要网页验证',
-      _ when offer != null => '可更新',
+      _ when offer?.compatible == true => '可更新',
       _ => plugin.enabled ? '已启用' : '已停用',
     };
     final operable = _operable(plugin);
     final selected = _selecting && operable && _selected.contains(plugin.id);
     return _row(
       plugin.corrupted ? plugin.id : plugin.manifest.name,
-      plugin.corrupted ? '' : '${plugin.bundled ? "内置 " : ""}${pending?.version ?? plugin.manifest.version}',
+      plugin.corrupted ? '' : '${plugin.bundled ? "内置 " : ""}$version',
       state,
       _selecting
           ? (operable && !busy ? () => _toggleSelected(plugin.id) : null)
           : () => _details(installed: plugin, offer: offer),
       onLongPress: !_selecting && operable && !busy ? () => _enterSelection(plugin.id) : null,
       icon: _installedIcon(plugin),
+      summary: offer?.compatible == false ? '升级需更新应用' : '',
       attention: pending != null || plugin.revoked || verification,
       selecting: _selecting,
       selected: selected,
@@ -462,7 +507,6 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
   }
 
   Widget _batchBar({
-    required List<MangaInstalledPluginSummary> allOperable,
     required List<MangaInstalledPluginSummary> operable,
     required ({bool enabled, int done, int total})? toggleProgress,
     required bool busy,
@@ -479,7 +523,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
       final palette = CampusPalette.of(context);
       final visibleIds = {for (final plugin in operable) plugin.id};
       final allVisibleSelected = visibleIds.isNotEmpty && visibleIds.every(_selected.contains);
-      final selectedPlugins = [for (final plugin in allOperable) if (_selected.contains(plugin.id)) plugin];
+      final selectedPlugins = [for (final plugin in operable) if (_selected.contains(plugin.id)) plugin];
       final selectedDisabled = [for (final plugin in selectedPlugins) if (!plugin.enabled) plugin];
       final selectedEnabled = [for (final plugin in selectedPlugins) if (plugin.enabled) plugin];
       return CampusSurface(
@@ -575,25 +619,24 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
   }
 
   Widget _content(_Catalog data) {
-    final empty = widget.onSources != null && data.installed.isEmpty && data.pending.isEmpty && data.repos.isEmpty;
+    // [人工决策-2026-12-22 17:36:37] 首次引导与随应用提供的参考源并存，内置扩展仍参与筛选和批操作。
+    final firstUse = widget.onSources != null && data.repos.every((repo) => repo.official) &&
+        !data.available.any((row) => row.item.compatible) &&
+        data.installed.every((row) => row.item.bundled) && data.pending.every((row) => row.item.bundled);
     final searchable = widget.onSources != null &&
         (data.installed.isNotEmpty || data.pending.isNotEmpty || data.available.isNotEmpty);
-    final query = normalizeMangaSearchText(_search.text);
     final languages = ['', ...data.languages];
     final language = languages.length > 2 && languages.contains(_language) ? _language : '';
     List<T> matches<T>(List<_Entry<T>> rows) => [
       for (final row in rows)
-        if ((language.isEmpty || row.languages.contains(language)) && row.search.contains(query)) row.item,
+        if ((language.isEmpty || row.languages.contains(language)) && row.search.contains(_query)) row.item,
     ];
     final pending = matches(data.pending);
     final installed = matches(data.installed);
     final available = matches(data.available);
     final upgrades = [
-      for (final plugin in [...pending, ...installed]) ?data.upgrades[plugin.id],
-    ];
-    final allOperable = [
-      for (final row in [...data.pending, ...data.installed])
-        if (_operable(row.item)) row.item,
+      for (final plugin in [...pending, ...installed])
+        if (data.upgrades[plugin.id] case final offer? when offer.compatible) offer,
     ];
     final operable = [
       for (final plugin in [...pending, ...installed])
@@ -627,7 +670,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
                         MangaTabs(
                           labels: ['全部', ...data.languages.map(mangaLanguageLabel)],
                           selected: languages.indexOf(language),
-                          onSelected: (index) => setState(() => _language = languages[index]),
+                          onSelected: (index) => _filterLanguage(languages[index]),
                         ),
                       if ((updateProgress != null || (!_selecting && upgrades.isNotEmpty)))
                         mangaAction(
@@ -638,7 +681,6 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
                         ),
                       if (toggleProgress != null || _selecting || operable.length >= 2)
                         _batchBar(
-                          allOperable: allOperable,
                           operable: operable,
                           toggleProgress: toggleProgress,
                           busy: busy,
@@ -648,7 +690,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
                         Center(
                           child: mangaAction('重置筛选', CampusIcons.restore, () {
                             _search.clear();
-                            setState(() => _language = '');
+                            _filterLanguage('');
                           }),
                         ),
                       ],
@@ -656,7 +698,15 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
                   ),
                 ),
               ),
-            if (empty)
+            for (final (title, plugins) in [('待审更新', pending), ('已安装', installed)])
+              MangaBrowseSection<MangaInstalledPluginSummary>(
+                key: ValueKey(title),
+                title: title,
+                items: plugins,
+                keyOf: (plugin) => ValueKey(plugin.id),
+                row: (plugin) => _plugin(plugin, data.upgrades[plugin.id], busy: busy),
+              ),
+            if (firstUse && !_selecting)
               MangaBrowseSection<String>(
                 items: const ['安装签名扩展', '添加自托管服务'],
                 keyOf: ValueKey.new,
@@ -665,50 +715,43 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
                   icon: label == '安装签名扩展' ? CampusIcons.download : CampusIcons.web,
                   onTap: label == '安装签名扩展' ? _details : widget.onSources,
                 ),
-              )
-            else ...[
-              for (final (title, plugins) in [('待审更新', pending), ('已安装', installed)])
-                MangaBrowseSection<MangaInstalledPluginSummary>(
-                  key: ValueKey(title),
-                  title: title,
-                  items: plugins,
-                  keyOf: (plugin) => ValueKey(plugin.id),
-                  row: (plugin) => _plugin(plugin, data.upgrades[plugin.id], busy: busy),
-                ),
-              if (!_selecting) ...[
+              ),
+            if (!_selecting) ...[
+              for (final compatible in [true, false])
                 MangaBrowseSection<_Offer>(
-                  title: '可安装',
-                  items: available,
+                  key: ValueKey(compatible),
+                  title: compatible ? '可安装' : '暂不可安装',
+                  items: [for (final offer in available) if (offer.compatible == compatible) offer],
                   keyOf: (offer) => ValueKey((offer.repoId, offer.plugin.id)),
                   row: (offer) => _row(
-                    offer.plugin.name, offer.plugin.version.toString(), '可安装', () => _details(offer: offer),
+                    offer.plugin.name, offer.plugin.version.toString(),
+                    compatible ? '可安装' : '需更新应用', () => _details(offer: offer),
                     icon: _availableIcon(widget.service, offer, active: widget.active),
                     summary: offer.plugin.summary,
                   ),
                 ),
-                MangaBrowseSection<MangaExtensionRepoSummary?>(
-                  title: '签名仓库',
-                  items: [...data.repos, null],
-                  keyOf: (repo) => ValueKey(repo?.id),
-                  row: (repo) => repo == null
-                      ? MangaSettingRow(label: '添加签名仓库', icon: CampusIcons.add, onTap: _details)
-                      : MangaSettingRow(
-                          label: repo.name ?? repo.url.host,
-                          icon: repo.official ? CampusIcons.privacy : CampusIcons.lock,
-                          subtitle: [
-                            repo.official ? '官方' : '第三方',
-                            'v${repo.version}',
-                            if (repo.signingKey?.fingerprint case final fp?) '指纹 ${fp.substring(0, 4)}…${fp.substring(60)}',
-                          ].join(' · '),
-                          onTap: () => _repoDetails(repo),
-                          trailing: IconButton(
-                            tooltip: '刷新仓库',
-                            onPressed: () => _refresh(repo),
-                            icon: _changingRepo == repo ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.sync),
-                          ),
+              MangaBrowseSection<MangaExtensionRepoSummary?>(
+                title: '签名仓库',
+                items: [...data.repos, if (!firstUse) null],
+                keyOf: (repo) => ValueKey(repo?.id),
+                row: (repo) => repo == null
+                    ? MangaSettingRow(label: '添加签名仓库', icon: CampusIcons.add, onTap: _details)
+                    : MangaSettingRow(
+                        label: repo.name ?? repo.url.host,
+                        icon: repo.official ? CampusIcons.privacy : CampusIcons.lock,
+                        subtitle: [
+                          repo.official ? '官方' : '第三方',
+                          'v${repo.version}',
+                          if (repo.signingKey?.fingerprint case final fp?) '指纹 ${fp.substring(0, 4)}…${fp.substring(60)}',
+                        ].join(' · '),
+                        onTap: () => _repoDetails(repo),
+                        trailing: IconButton(
+                          tooltip: '刷新仓库',
+                          onPressed: () => _refresh(repo),
+                          icon: _changingRepo == repo ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.sync),
                         ),
-                ),
-              ],
+                      ),
+              ),
             ],
             const CampusScrollTail(),
           ],
@@ -733,7 +776,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
       // 重读权限期间保留位置，旧快照中的审批入口不可用。
       return mangaReloadGuard(
         loading: _changingRepo != null || snapshot.connectionState != ConnectionState.done,
-        child: ListenableBuilder(listenable: _search, builder: (_, _) => _content(data)),
+        child: _content(data),
       );
     },
   );
@@ -822,11 +865,10 @@ Future<bool> promptAddMangaExtensionRepo(
     await showCampusWaiting(
       context,
       label: '正在添加仓库',
-      operation: () => service.workspace.addExtensionRepo(
+      operation: () => service.changeExtension(() => service.workspace.addExtensionRepo(
         url, consent: true, pinnedKey: preview.official ? null : preview.signingKey,
-      ),
+      )),
     );
-    service.refresh();
     if (context.mounted && canContinue?.call() != false) showCampusToast(context, '已添加扩展仓库');
     return true;
   } catch (error, stack) {
@@ -1003,6 +1045,7 @@ class _ExtensionSheet extends StatefulWidget {
   const _ExtensionSheet({
     required this.service,
     required this.runtime,
+    required this.revision,
     required this.onChanged,
     this.installed,
     this.offer,
@@ -1012,6 +1055,7 @@ class _ExtensionSheet extends StatefulWidget {
 
   final MangaService service;
   final ToolboxRuntime runtime;
+  final int? revision;
   final MangaInstalledPluginSummary? installed;
   final _Offer? offer;
 
@@ -1026,19 +1070,40 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
   String _address = '';
   String _fingerprint = '';
   final _sessions = <String, Future<bool>>{};
+  bool get _stale => widget.revision != null && widget.revision != widget.service.extensionRevision;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.revision != null) widget.service.addListener(_checkRevision);
+  }
+
+  void _checkRevision() {
+    if (!_stale) return;
+    widget.service.removeListener(_checkRevision);
+    setState(() {});
+  }
+
+  @override
+  void dispose() {
+    widget.service.removeListener(_checkRevision);
+    super.dispose();
+  }
 
   Future<void> _run(Object target, Future<void> Function() action, {String? success}) async {
-    if (!_ready) return;
+    // 所有安装、启停及审批确认返回后都在写入前复核，不能依赖弹层是否已重建。
+    if (!_ready || _stale || ModalRoute.isCurrentOf(context) == false || !mangaRouteForeground(widget.service)) return;
     final service = widget.service;
     setState(() => _busy = target);
     try {
-      await action();
-      service.refresh();
-      if (!mounted || ModalRoute.isCurrentOf(context) != true) return;
+      await service.changeExtension(action);
+      if (!mounted || ModalRoute.isCurrentOf(context) != true || !mangaRouteForeground(service)) return;
       Navigator.pop(context);
       if (success != null) showCampusToast(context, success);
     } catch (error, stack) {
-      if (mounted) showMangaError(context, error, stack, message: _repoError(error, '扩展操作失败'));
+      if (mounted && mangaRouteForeground(service)) {
+        showMangaError(context, error, stack, message: _repoError(error, '扩展操作失败'));
+      }
     } finally {
       if (mounted) setState(() => _busy = null);
     }
@@ -1125,11 +1190,9 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
     await _run(uninstall ? 'uninstall' : plugin.manifest, () async {
       if (uninstall) {
         await workspace.uninstallPlugin(plugin.id);
+        service.clearExtensionVerification(plugin);
       } else {
-        await workspace.setPluginEnabled(plugin.id, false, expectedVersion: plugin.manifest.version);
-      }
-      for (final source in plugin.manifest.sources) {
-        service.setNeedsVerification(source.instanceId, false);
+        await service.disableExtension(plugin);
       }
     });
   }
@@ -1143,20 +1206,18 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
     try {
       final prefs = await workspace.sourcePreferences(source.instanceId);
       final current = (await workspace.installedPlugins()).where((p) => p.id == source.pluginId).firstOrNull;
+      if (!mounted || _stale || ModalRoute.isCurrentOf(context) != true) return;
       if (current == null || current.revoked || current.corrupted || current.manifest.version != version) {
-        if (mounted && ModalRoute.isCurrentOf(context) == true) {
-          showCampusToast(context, '扩展已变化，请重新核对偏好');
-          widget.onChanged();
-          Navigator.pop(context);
-        }
+        showCampusToast(context, '扩展已变化，请重新核对偏好');
+        widget.onChanged();
+        Navigator.pop(context);
         return;
       }
-      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       await display?.setPrivacyCaptureSuppressed(owner, true);
       try {
-        if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+        if (!mounted || _stale || ModalRoute.of(context)?.isCurrent != true) return;
         final result = await showMangaSourceForm(context, source.name, source.preferences, prefs);
-        if (result == null || !mounted || ModalRoute.of(context)?.isCurrent != true) return;
+        if (result == null || !mounted || _stale || ModalRoute.of(context)?.isCurrent != true) return;
         if (mapEquals(prefs, result)) return;
         await workspace.saveSourcePreferences(source.instanceId, result, expectedVersion: version);
         if (mounted) showCampusToast(context, '图源偏好已保存');
@@ -1268,6 +1329,8 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
 
   List<Widget> _plugin(MangaInstalledPluginSummary plugin) {
     final manifest = plugin.manifest;
+    final offer = widget.offer;
+    final blocked = offer != null && !offer.compatible && offer.plugin.version == plugin.pendingUpgrade?.version;
     return [
       if (plugin.corrupted)
         const Text('扩展损坏，请卸载后重装')
@@ -1289,7 +1352,7 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
           mangaAction(
             '审核 ${pending.version} 新增权限',
             CampusIcons.privacy,
-            plugin.pendingExpandedScope != null ? () => _permission(plugin, upgrade: true) : null,
+            plugin.pendingExpandedScope != null && !blocked ? () => _permission(plugin, upgrade: true) : null,
             primary: true,
             busy: _busy == pending,
           ),
@@ -1316,6 +1379,16 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
     final title = plugin?.corrupted == true
         ? plugin!.id
         : plugin?.manifest.name ?? offer?.plugin.name ?? '添加签名仓库';
+    // 自己写入成功也会推进修订，弹层退场时保留原画面。
+    if (_stale && _ready && ModalRoute.of(context)?.isActive == true) {
+      return MangaSheet(
+        title: title,
+        child: const Padding(
+          padding: EdgeInsets.all(CampusGap.large),
+          child: Text('扩展已变化，请关闭后重新核对'),
+        ),
+      );
+    }
     return PopScope<MangaPluginSourceDef>(
       canPop: _ready,
       child: MangaSheet(
@@ -1361,13 +1434,15 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
                   Text('${offer.plugin.version}  ${offer.plugin.url.host}'),
                   if (plugin == null && offer.plugin.summary.isNotEmpty) Text(offer.plugin.summary),
                   if (plugin != null && offer.plugin.changelog.isNotEmpty) _changelog(offer.plugin.changelog),
-                  mangaAction(
-                    plugin == null ? '安装' : '更新',
-                    CampusIcons.download,
-                    () => _install(offer, plugin != null),
-                    primary: plugin?.pendingUpgrade == null,
-                    busy: _busy == offer.plugin,
-                  ),
+                  if (!offer.compatible) const Text('此版本需更新应用'),
+                  if (offer.plugin.version != plugin?.pendingUpgrade?.version)
+                    mangaAction(
+                      plugin == null ? '安装' : '更新',
+                      CampusIcons.download,
+                      offer.compatible ? () => _install(offer, plugin != null) : null,
+                      primary: plugin?.pendingUpgrade == null,
+                      busy: _busy == offer.plugin,
+                    ),
                 ],
                 if (plugin != null) ..._plugin(plugin),
               ],
