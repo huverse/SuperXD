@@ -315,8 +315,8 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
         if (downloadNotice == null) return;
         if (!mounted || widget.service != service || service.restoreRevision != revision) return;
         // 列表回读可能晚于入队，不能用旧离线标记清掉未提交项。新快照到达时再同步下载资格。
-        if (_visible.isEmpty || _selected.keys.any((id) => !ids.contains(id))) {
-          _selected.removeWhere((id, _) => ids.contains(id));
+        if (_selected.keys.any((id) => !ids.contains(id))) {
+          _changeSelection(() => _selected.removeWhere((id, _) => ids.contains(id)));
           if (_canShowNotice(service, revision)) showCampusToast(context, downloadNotice);
           return;
         }
