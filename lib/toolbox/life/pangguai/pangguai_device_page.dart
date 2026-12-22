@@ -58,9 +58,11 @@ class _PangguaiDevicePageState extends State<PangguaiDevicePage> {
   var _placing = false;
   String? _placeError;
   PangguaiLocationProblem? _location;
-  var _unsure = false;
+  PangguaiPlacement? _placement;
   // 下好单换成了订单页：首页的刷新交给订单页关掉时做，这一页不再通知。
   var _replaced = false;
+
+  bool get _locked => _placing || _replaced || _placement != null;
 
   @override
   void initState() {
@@ -81,6 +83,16 @@ class _PangguaiDevicePageState extends State<PangguaiDevicePage> {
     try {
       final code = widget.code;
       final goodsId = widget.goodsId ?? await widget.service.run<String>(widget.phone, (token) => widget.service.client.scan(token, code!));
+      if (!mounted) return;
+      // 先接回原请求，不依赖设备当前是否空闲、详情或档位能否读取。
+      final existing = widget.service.placement(widget.phone, goodsId);
+      if (existing != null) {
+        setState(() => _placement = existing);
+        await existing.settled;
+        if (!mounted) return;
+        setState(() => _placement = widget.service.placement(widget.phone, goodsId));
+        if (_placement != null) return;
+      }
       final result = await widget.service.inspect(widget.phone, goodsId);
       if (!mounted) return;
       setState(() {
@@ -125,7 +137,6 @@ class _PangguaiDevicePageState extends State<PangguaiDevicePage> {
       _price = null;
       _placeError = null;
       _location = null;
-      _unsure = false;
       _quoting = ready;
     });
     if (!ready) return;
@@ -154,6 +165,7 @@ class _PangguaiDevicePageState extends State<PangguaiDevicePage> {
   }
 
   void _choose({String? skuId, int? minutes}) {
+    if (_locked) return;
     setState(() {
       if (skuId != null && skuId != _skuId) {
         _skuId = skuId;
@@ -165,21 +177,18 @@ class _PangguaiDevicePageState extends State<PangguaiDevicePage> {
     unawaited(_quote());
   }
 
-  Future<void> _place() async {
-    final price = _price, sku = _sku, device = _device;
-    if (price == null || sku == null || device == null) return;
+  Future<void> _place(int price, int generation) async {
+    final sku = _sku, device = _device;
+    if (_locked || _quoting || price != _price || generation != _quoteGeneration || sku == null || device == null) return;
     setState(() {
       _placing = true;
       _placeError = null;
       _location = null;
-      _unsure = false;
     });
     try {
       final orderId = await widget.service.place(widget.phone, goodsId: device.goodsId, skuId: sku.id, minutes: _minutes, expected: price, quotedItems: pangguaiItems(device, sku, _minutes));
-      if (!mounted) return;
-      // 换成订单页（返回回到来的那一页），打开就开始付。
-      _replaced = true;
-      unawaited(Navigator.of(context).pushReplacement(CampusPageRoute(builder: (_) => PangguaiOrderPage(service: widget.service, phone: widget.phone, orderId: orderId, autoPay: true, onClose: widget.onClose))));
+      if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
+      _openOrder(orderId, expectedCents: price);
     } on PangguaiPriceChanged catch (changed) {
       if (mounted) {
         setState(() {
@@ -195,18 +204,32 @@ class _PangguaiDevicePageState extends State<PangguaiDevicePage> {
         });
       }
     } on PangguaiException catch (error) {
-      if (mounted) {
-        setState(() {
-          _placeError = error.message;
-          _unsure = error.failure == PangguaiFailure.unsure;
-        });
-      }
+      if (mounted) setState(() => _placeError = error.message);
     } catch (error, stack) {
       campusLog('[Pangguai] action=place errorType=${error.runtimeType}\n$stack');
       if (mounted) setState(() => _placeError = '没下成单，稍后再试');
     } finally {
-      if (mounted) setState(() => _placing = false);
+      if (mounted && !_replaced) {
+        setState(() {
+          _placing = false;
+          _placement = widget.service.placement(widget.phone, device.goodsId);
+        });
+      }
     }
+  }
+
+  void _openOrder(String orderId, {int? expectedCents}) {
+    if (_replaced || ModalRoute.of(context)?.isCurrent == false) return;
+    _replaced = true;
+    final page = PangguaiOrderPage(
+      service: widget.service,
+      phone: widget.phone,
+      orderId: orderId,
+      autoPay: expectedCents != null,
+      expectedCents: expectedCents,
+      onClose: widget.onClose,
+    );
+    unawaited(Navigator.of(context).pushReplacement(CampusPageRoute(builder: (_) => page)));
   }
 
   @override
@@ -220,13 +243,13 @@ class _PangguaiDevicePageState extends State<PangguaiDevicePage> {
       body: CampusScrollFade(
         child: SafeArea(
           bottom: false,
-          child: device == null
+          child: device == null && _placement == null
               ? (_error == null ? const Center(child: CampusLoading(label: '正在读取设备', network: true, remote: '胖乖生活')) : CampusLoadError(message: _error!, onRetry: () => unawaited(_load())))
               : ListView(
                   padding: campusScrollPadding(context, const EdgeInsets.all(16)),
                   children: [
-                    _header(context, device),
-                    if (device.unusable == null) ...[
+                    if (device == null) _action(context) else _header(context, device),
+                    if (device != null && device.unusable == null) ...[
                       const SizedBox(height: CampusGap.large),
                       if (_skus.isEmpty)
                         CampusSurface(padding: const EdgeInsets.all(20), child: Text('这台设备现在没有能选的档位', style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant)))
@@ -284,7 +307,7 @@ class _PangguaiDevicePageState extends State<PangguaiDevicePage> {
               key: ValueKey(sku.id),
               color: sku.id == _skuId ? palette.selectedFill : Colors.transparent,
               child: InkWell(
-                onTap: _placing || !sku.available ? null : () => _choose(skuId: sku.id),
+                onTap: _locked || !sku.available ? null : () => _choose(skuId: sku.id),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 20, vertical: CampusGap.medium),
                   child: Row(
@@ -332,7 +355,7 @@ class _PangguaiDevicePageState extends State<PangguaiDevicePage> {
                     label: each.available ? each.name : '${each.name} 暂不可用',
                     selected: each.id == _skuId,
                     unavailable: !each.available,
-                    onSelected: _placing ? null : (_) => _choose(skuId: each.id),
+                    onSelected: _locked ? null : (_) => _choose(skuId: each.id),
                   ),
               ],
             ),
@@ -354,7 +377,7 @@ class _PangguaiDevicePageState extends State<PangguaiDevicePage> {
                     key: ValueKey('${sku.id}-${tier.minutes}'),
                     label: '${tier.minutes} 分钟 ¥${lifeYuan(tier.price)}',
                     selected: tier.minutes == _minutes,
-                    onSelected: _placing ? null : (_) => _choose(minutes: tier.minutes),
+                    onSelected: _locked ? null : (_) => _choose(minutes: tier.minutes),
                   ),
               ],
             ),
@@ -366,30 +389,39 @@ class _PangguaiDevicePageState extends State<PangguaiDevicePage> {
   // 下单按钮与它下面原地的结果：价变了、要位置、结果不确定。
   Widget _action(BuildContext context) {
     final palette = CampusPalette.of(context);
-    final price = _price, location = _location, error = _placeError;
+    final placement = _placement;
+    if (placement != null) {
+      if (placement.placing) return const CampusLoading(label: '下单中', network: true, remote: '胖乖生活');
+      final orderId = placement.orderId;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(orderId == null ? '没等到下单结果，先到订单里核对，请勿重复下单' : '这台设备已有订单，请先核对', style: TextStyle(color: palette.onSurfaceVariant)),
+          const SizedBox(height: CampusGap.medium),
+          OutlinedButton.icon(
+            onPressed: orderId != null
+                ? () => _openOrder(orderId)
+                : () => unawaited(Navigator.of(context).push<void>(CampusPageRoute(builder: (_) => PangguaiOrdersPage(service: widget.service, phone: widget.phone)))),
+            icon: const CampusIcon(CampusIcons.orders),
+            label: const Text('看订单'),
+          ),
+        ],
+      );
+    }
+    final price = _price, generation = _quoteGeneration, location = _location, error = _placeError;
     final label = price == null ? (_quoting ? '正在算价' : '选好再下单') : '下单并付款 ¥${lifeYuan(price)}';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         FilledButton(
           style: campusProminent,
-          onPressed: price != null && !_placing && !_quoting ? () => unawaited(_place()) : null,
+          onPressed: price != null && !_locked && !_quoting ? () => unawaited(_place(price, generation)) : null,
           child: CampusBusyContent(busy: _placing || _quoting, label: label, busyLabel: _placing ? '下单中' : '正在算价', icon: const CampusIcon(CampusIcons.wallet)),
         ),
         if (error != null) ...[const SizedBox(height: CampusGap.medium), Text(error, style: TextStyle(color: palette.danger))],
         if (location == PangguaiLocationProblem.denied || location == PangguaiLocationProblem.disabled) ...[
           const SizedBox(height: CampusGap.small),
           Align(child: OutlinedButton.icon(onPressed: () => unawaited(widget.service.locator.openSettings(location!)), icon: const CampusIcon(CampusIcons.settings), label: const Text('去设置'))),
-        ],
-        if (_unsure) ...[
-          const SizedBox(height: CampusGap.small),
-          Align(
-            child: OutlinedButton.icon(
-              onPressed: () => unawaited(Navigator.of(context).push<void>(CampusPageRoute(builder: (_) => PangguaiOrdersPage(service: widget.service, phone: widget.phone)))),
-              icon: const CampusIcon(CampusIcons.orders),
-              label: const Text('看订单'),
-            ),
-          ),
         ],
       ],
     );

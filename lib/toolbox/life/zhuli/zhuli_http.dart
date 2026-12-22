@@ -23,7 +23,7 @@ class ZhuliHttp {
   final _brake = LifeHttpBrake();
 
   // 发一次签名的 GET，回复的 data（已解开 base64）；result 为假时按错误码与文案抛 ZhuliException。
-  Future<Object?> get(Uri base, String path, Map<String, Object?> params, {required String key, Map<String, Object> common = const {}}) async {
+  Future<Object?> get(Uri base, String path, Map<String, Object?> params, {required String key, Map<String, Object> common = const {}, bool paymentOrder = false}) async {
     final uri = base.replace(path: '${base.path}$path', queryParameters: zhuliQuery(params, key: key, common: common));
     if (_brake.blockedUntil(uri.host) case final until?) throw _blocked(until);
     final http.Response response;
@@ -64,6 +64,8 @@ class ZhuliHttp {
       campusLog('[Zhuli] action=json errorType=not_object path=$path');
       throw _unreadable;
     }
+    // 充值和买券建单只有明确的 result=false 才能按拒绝处理。缺字段时也不能触发重登重放。
+    if (paymentOrder && body['result'] != false) throw _unreadable;
     throw zhuliRejection(path, body);
   }
 

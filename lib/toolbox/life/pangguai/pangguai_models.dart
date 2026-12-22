@@ -70,6 +70,15 @@ int _int(Map<String, Object?> json, String field, {int? fallback}) => switch (js
 
 int _cents(Map<String, Object?> json, String field, {bool optional = false}) => lifeCents(json[field]) ?? (optional && json[field] == null ? 0 : _bad(field));
 
+// 分以下只允许补零，避免把 19.999 四舍五入后认作 20 元。
+final _paymentAmount = RegExp(r'^\d{1,12}(?:\.\d{1,2}0*)?$');
+
+int _paymentCents(Map<String, Object?> json, String field) {
+  final text = _text(json, field).trim();
+  if (!_paymentAmount.hasMatch(text)) _bad(field);
+  return lifeCents(text) ?? _bad(field);
+}
+
 // 胖乖与它的合作方回的时间都是不带时区的北京时间字符串（2026-11-27 21:42:40），是对方协议的写法、不是本应用的业务时区：
 // 在这里换成 UTC 绝对时刻再交给界面按校园时区显示。认不出（空、null）返回空。
 const pangguaiTimeZone = 'Asia/Shanghai';
@@ -226,14 +235,16 @@ String pangguaiItems(PangguaiDevice device, PangguaiSku sku, int? minutes) {
 }
 
 // 试算（/trade/preview/v4）的实付：唯一的应付来源，客户端不按单价自己乘。
-int decodePangguaiPrice(Object? data) => _cents(pangguaiObject(data), 'realPrice');
+int decodePangguaiPrice(Object? data) => _paymentCents(pangguaiObject(data), 'realPrice');
 
 // 下单回执（/trade/create）：{tradeType, tradeNo, orderId}，后面按 orderId 查详情、按详情里的 orderNo 付款。
 String decodePangguaiCreated(Object? data) {
   final orderId = _text(pangguaiObject(data), 'orderId');
-  if (orderId.isEmpty) _bad('orderId');
+  if (orderId.trim().isEmpty) _bad('orderId');
   return orderId;
 }
+
+enum PangguaiPayment { confirmed, failed, unknown }
 
 // 订单（/order/detail 与 /order/list 的一项；列表里没有付款时刻与预计结束时刻）。
 // 状态：0 待付款，1 已取消（自己取消的与没付被胖乖关掉的），2 使用中，3 已完成。
@@ -272,6 +283,24 @@ class PangguaiOrder {
   bool get cancelled => status == 1;
   bool get running => status == 2;
   bool get done => status == 3;
+  bool samePayment(PangguaiOrder other) => id == other.id && number == other.number && price == other.price;
+  PangguaiOrder asCancelled() => PangguaiOrder(id: id, number: number, status: 1, price: price, machine: machine, program: program, shop: shop, orgId: orgId, createdAt: createdAt);
+  // 列表可能没有付款时刻，完成后也不再给预计结束时刻。只在核对过同一笔付款后合并。
+  PangguaiOrder withDetailsFrom(PangguaiOrder previous) => PangguaiOrder(
+    id: id,
+    number: number,
+    status: status,
+    price: price,
+    machine: machine.isEmpty ? previous.machine : machine,
+    program: program.isEmpty ? previous.program : program,
+    shop: shop.isEmpty ? previous.shop : shop,
+    orgId: orgId.isEmpty ? previous.orgId : orgId,
+    createdAt: createdAt ?? previous.createdAt,
+    paidAt: paidAt ?? previous.paidAt,
+    endsAt: running ? endsAt ?? previous.endsAt : null,
+  );
+  // 付款后的核对只认订单终态。即便不可付款，未知码或只有付款时间也不能证明已经到账。
+  PangguaiPayment get payment => running || done ? PangguaiPayment.confirmed : cancelled ? PangguaiPayment.failed : PangguaiPayment.unknown;
   String get statusLabel => payable ? '待付款' : cancelled ? '已取消' : running ? '使用中' : done ? '已完成' : '状态 $status';
 }
 
@@ -286,11 +315,13 @@ String pangguaiLeft(Duration left) {
 
 PangguaiOrder decodePangguaiOrder(Object? data) {
   final json = pangguaiObject(data);
+  final id = _text(json, 'id'), number = _text(json, 'orderNo');
+  if (id.trim().isEmpty || number.trim().isEmpty) _bad('orderNo');
   return PangguaiOrder(
-    id: _text(json, 'id'),
-    number: _text(json, 'orderNo'),
+    id: id,
+    number: number,
     status: _int(json, 'orderStatus'),
-    price: _cents(json, 'payPrice'),
+    price: _paymentCents(json, 'payPrice'),
     machine: _text(json, 'machineName', optional: true),
     program: _text(json, 'machineFunctionName', optional: true),
     shop: _text(json, 'shopName', optional: true),
@@ -310,12 +341,39 @@ PangguaiOrder decodePangguaiOrder(Object? data) {
 bool decodePangguaiAlipayUsable(Object? data) => pangguaiRows(data).any((row) => row['method'] == 13 && row['useStatus'] == true);
 
 // 预支付（/pay/unify/prePay）给的支付串：只认支付宝 APP 支付（收款方是胖乖），别的不交给 SDK；支付串不进日志。
-String decodePangguaiPrepay(Object? data) {
-  final param = _text(pangguaiObject(data), 'prepayParam', optional: true);
-  if (param.isEmpty || param.length > 8192 || !param.contains('alipay.trade.app.pay')) {
-    throw const PangguaiException(PangguaiFailure.rejected, '这一单没拿到支付宝付款单，请在胖乖生活 App 里付', code: 'prepay');
+String decodePangguaiPrepay(Object? data, {required int expectedCents}) {
+  const refused = PangguaiException(PangguaiFailure.rejected, '这一单没拿到支付宝付款单，请在胖乖生活 App 里付', code: 'prepay');
+  final param = pangguaiObject(data)['prepayParam'];
+  if (param is! String || param.isEmpty || param.length > 8192 || expectedCents <= 0) throw refused;
+  try {
+    // 逐项读副本，拒绝被 Map 覆盖的重复字段。签名覆盖的原串逐字交给 SDK。
+    final params = <String, String>{};
+    final keyPattern = RegExp(r'^[a-zA-Z0-9_]+$');
+    for (final part in param.split('&')) {
+      final split = part.indexOf('=');
+      if (split <= 0) throw refused;
+      final key = part.substring(0, split);
+      if (!keyPattern.hasMatch(key) || params.containsKey(key)) throw refused;
+      params[key] = Uri.decodeQueryComponent(part.substring(split + 1));
+    }
+    final raw = params['biz_content'];
+    if (params['method'] != 'alipay.trade.app.pay' || raw == null) throw refused;
+    // v2.3 样本没有证明 out_trade_no 等于胖乖的 orderNo，只查重，不假定二者相等。
+    final seen = <String>{};
+    final biz = jsonDecode(raw, reviver: (key, value) {
+      if (key is String && (key == 'total_amount' || key == 'out_trade_no') && !seen.add(key)) throw refused;
+      return value;
+    });
+    if (biz is! Map) throw refused;
+    final amount = biz['total_amount'];
+    // 先限制精度，不能把多出来的厘四舍五入成用户确认的分值。
+    if (amount is! String || !_paymentAmount.hasMatch(amount) || lifeCents(amount) != expectedCents) throw refused;
+    return param;
+  } on FormatException {
+    throw refused;
+  } on ArgumentError {
+    throw refused;
   }
-  return param;
 }
 
 // 附近门店（/shop/nearby/list 的一项）：id 是 30 位字符串门店标识，orgId 是数字门店号；distance 是米。
