@@ -45,15 +45,23 @@ class _ZhuliRechargePageState extends State<ZhuliRechargePage> {
   // 选中的额度（分）；为空是在输其他金额。
   int? _quota;
   var _typing = false;
+  var _locked = false;
+  var _lockedText = '';
   int? _balance;
 
-  Future<({ZhuliConfig config, List<ZhuliQuota> quotas, int balance})> _read() => widget.service.run(widget.phone, (session) async {
-    final values = await Future.wait<Object>([widget.service.client.config(session), widget.service.client.quotas(session), widget.service.client.profile(session)]);
+  Future<({ZhuliConfig config, List<ZhuliQuota> quotas, int balance})> _read() async {
+    final service = widget.service, phone = widget.phone, client = service.client;
+    final values = await service.run(phone, (session) => Future.wait<Object>([client.config(session), client.quotas(session), client.profile(session)]));
     final quotas = values[1] as List<ZhuliQuota>;
-    _quota ??= quotas.firstOrNull?.value;
-    _typing = quotas.isEmpty;
+    if (mounted) {
+      final receipt = service.pendingPayment(phone, null);
+      _locked = receipt != null;
+      _quota = receipt?.cents ?? quotas.firstOrNull?.value;
+      _typing = !quotas.any((quota) => quota.value == _quota);
+      if (_typing && receipt != null) _custom.text = _lockedText = lifeYuan(receipt.cents);
+    }
     return (config: values[0] as ZhuliConfig, quotas: quotas, balance: (values[2] as ZhuliProfile).balance);
-  });
+  }
 
   @override
   void dispose() {
@@ -62,6 +70,28 @@ class _ZhuliRechargePageState extends State<ZhuliRechargePage> {
   }
 
   int? get _cents => _typing ? zhuliRechargeCents(_custom.text) : _quota;
+
+  bool _lockAmount(int cents) {
+    // 切档或输入与付款落在同一帧时，旧按钮上的金额已经失效。
+    if (_locked || cents != _cents) return false;
+    _lockedText = _custom.text;
+    setState(() => _locked = true);
+    return true;
+  }
+
+  void _unlockAmount() {
+    if (!mounted || !_locked) return;
+    setState(() => _locked = false);
+  }
+
+  void _choose(int? quota) {
+    // 同一帧内旧按钮仍可能收到点击，下单开始后也要在入口拦住。
+    if (_locked) return;
+    setState(() {
+      _typing = quota == null;
+      _quota = quota;
+    });
+  }
 
   Future<void> _refreshBalance() async {
     try {
@@ -73,31 +103,37 @@ class _ZhuliRechargePageState extends State<ZhuliRechargePage> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(
-      leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
-      title: const Text('充值'),
-    ),
-    body: CampusScrollFade(
-      child: SafeArea(
-        bottom: false,
-        child: FutureBuilder(
-          future: _ready,
-          builder: (context, snapshot) {
-            if (snapshot.hasError) {
-              final error = snapshot.error;
-              return CampusLoadError(message: error is ZhuliException ? error.message : '没读到充值信息', onRetry: () => setState(() {
-                _ready = _read();
-              }));
-            }
-            if (snapshot.connectionState != ConnectionState.done) return const Center(child: CampusLoading(label: '正在读取', network: true, remote: '住理生活'));
-            final data = snapshot.data!;
-            return ListView(padding: campusScrollPadding(context, const EdgeInsets.all(16)), children: [_balanceCard(context, _balance ?? data.balance), const SizedBox(height: CampusGap.large), _amountCard(context, data.config, data.quotas)]);
-          },
+  Widget build(BuildContext context) {
+    final ready = _ready;
+    return Scaffold(
+      appBar: AppBar(
+        leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
+        title: const Text('充值'),
+      ),
+      body: CampusScrollFade(
+        child: SafeArea(
+          bottom: false,
+          child: FutureBuilder(
+            future: ready,
+            builder: (context, snapshot) {
+              if (snapshot.connectionState != ConnectionState.done) return const Center(child: CampusLoading(label: '正在读取', network: true, remote: '住理生活'));
+              if (snapshot.hasError) {
+                final error = snapshot.error;
+                return CampusLoadError(message: error is ZhuliException ? error.message : '没读到充值信息', onRetry: () {
+                  if (_ready != ready) return;
+                  setState(() {
+                    _ready = _read();
+                  });
+                });
+              }
+              final data = snapshot.data!;
+              return ListView(padding: campusScrollPadding(context, const EdgeInsets.all(16)), children: [_balanceCard(context, _balance ?? data.balance), const SizedBox(height: CampusGap.large), _amountCard(context, data.config, data.quotas)]);
+            },
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 
   Widget _balanceCard(BuildContext context, int balance) => CampusSurface(
     padding: const EdgeInsets.all(20),
@@ -114,7 +150,7 @@ class _ZhuliRechargePageState extends State<ZhuliRechargePage> {
     final palette = CampusPalette.of(context);
     final secondary = TextStyle(color: palette.onSurfaceVariant);
     final closed = config.rechargeClosed ?? (config.alipay ? null : '这个学校没开支付宝付款');
-    if (closed != null) return CampusSurface(padding: const EdgeInsets.all(20), child: Text(closed, style: secondary));
+    if (closed != null && !_locked) return CampusSurface(padding: const EdgeInsets.all(20), child: Text(closed, style: secondary));
     final cents = _cents;
     final gift = _typing ? null : quotas.where((quota) => quota.value == _quota && quota.giftCount > 0).firstOrNull;
     return CampusSurface(
@@ -133,42 +169,99 @@ class _ZhuliRechargePageState extends State<ZhuliRechargePage> {
                   key: ValueKey(quota.value),
                   label: '¥${lifeYuan(quota.value).replaceAll('.00', '')}',
                   selected: !_typing && _quota == quota.value,
-                  onSelected: (_) => setState(() {
-                    _typing = false;
-                    _quota = quota.value;
-                  }),
+                  onSelected: _locked ? null : (_) => _choose(quota.value),
                 ),
-              CampusGlassChip(label: '其他金额', selected: _typing, onSelected: (_) => setState(() => _typing = true)),
+              CampusGlassChip(label: '其他金额', selected: _typing, onSelected: _locked ? null : (_) => _choose(null)),
             ],
           ),
           if (_typing) ...[
             SizedBox(height: campusFieldGap(context)),
             TextField(
               controller: _custom,
-              autofocus: true,
+              enabled: !_locked,
+              autofocus: !_locked,
               keyboardType: const TextInputType.numberWithOptions(decimal: true),
               inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')), LengthLimitingTextInputFormatter(6)],
               decoration: InputDecoration(
                 labelText: '金额（元）',
                 errorText: _custom.text.isNotEmpty && cents == null ? '${lifeYuan(zhuliRechargeMin)} 到 ${lifeYuan(zhuliRechargeMax)} 元，最多两位小数' : null,
               ),
-              onChanged: (_) => setState(() {}),
+              onChanged: (_) {
+                if (_locked) {
+                  _custom.text = _lockedText;
+                  return;
+                }
+                setState(() {});
+              },
             ),
           ],
           if (gift != null) Padding(padding: const EdgeInsets.only(top: CampusGap.small), child: Text('送 ${gift.giftCount} 张 ¥${lifeYuan(gift.giftMoney)} 的券', style: secondary)),
           const SizedBox(height: CampusGap.large),
           ZhuliCheckout(
-            key: ValueKey(cents),
             service: widget.service,
             phone: widget.phone,
-            label: cents == null ? '用支付宝付' : '用支付宝付 ¥${lifeYuan(cents)}',
-            enabled: cents != null,
-            order: (session) => widget.service.client.recharge(session, cents!),
-            paid: (session, orderId) async => (await widget.service.client.rechargeOrder(session, orderId)).paid,
+            cents: cents,
+            tryLock: _lockAmount,
+            onUnlock: _unlockAmount,
             pendingHint: '付款结果还在确认，稍后在订单的「充值」里看',
             onPaid: () => unawaited(_refreshBalance()),
           ),
         ],
+      ),
+    );
+  }
+}
+
+// 只读核对使用原回执，不依赖当前学校开关、在售商品或现价。明确关闭后也不在这里提供新付款。
+class ZhuliPendingButton extends StatelessWidget {
+  const ZhuliPendingButton({super.key, required this.service, required this.phone, required this.onClose, this.couponsOnly = false});
+  final ZhuliService service;
+  final String phone;
+  final VoidCallback onClose;
+  final bool couponsOnly;
+
+  @override
+  Widget build(BuildContext context) {
+    final receipts = service.pendingPayments(phone);
+    if (couponsOnly) receipts.remove(null);
+    if (receipts.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: CampusGap.medium),
+      child: FilledButton.icon(
+        icon: const CampusIcon(CampusIcons.sync),
+        label: const Text('核对付款结果'),
+        onPressed: () async {
+          await showCampusSheet<void>(
+            context: context,
+            builder: (context) => CampusSheetPanel(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final entry in receipts.entries) ...[
+                      Text('${entry.key == null ? '充值' : '买券'} ¥${lifeYuan(entry.value.cents)}', style: Theme.of(context).textTheme.titleMedium),
+                      if (entry.value.orderId case final id?) Text('订单号 $id'),
+                      const SizedBox(height: CampusGap.small),
+                      ZhuliCheckout(
+                        key: ObjectKey(entry.value),
+                        service: service,
+                        phone: phone,
+                        goodsId: entry.key,
+                        cents: entry.value.cents,
+                        enabled: false,
+                        pendingHint: '付款结果还在确认',
+                      ),
+                      const SizedBox(height: CampusGap.large),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          );
+          if (context.mounted) onClose();
+        },
       ),
     );
   }
@@ -193,12 +286,12 @@ class _ZhuliShopPageState extends State<ZhuliShopPage> {
 
   Future<void> _buy(ZhuliGoods goods) async {
     await showCampusSheet<void>(context: context, builder: (_) => _BuySheet(service: widget.service, phone: widget.phone, goods: goods));
-    if (mounted) {
-      setState(() {
-        _ready = _read();
-      });
-    }
+    if (mounted) _reload();
   }
+
+  void _reload() => setState(() {
+    _ready = _read();
+  });
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -209,34 +302,40 @@ class _ZhuliShopPageState extends State<ZhuliShopPage> {
     body: CampusScrollFade(
       child: SafeArea(
         bottom: false,
-        child: FutureBuilder(
-          future: _ready,
-          builder: (context, snapshot) {
-            final palette = CampusPalette.of(context);
-            if (snapshot.hasError) {
-              final error = snapshot.error;
-              return CampusLoadError(message: error is ZhuliException ? error.message : '没读到在卖的券', onRetry: () => setState(() {
-                _ready = _read();
-              }));
-            }
-            // 买完回来重读时照旧显示上一份（FutureBuilder 换了 future 仍留着上一份数据），不清空再出现（11-23 用户：页面闪）；只有第一次读才出加载。
-            final data = snapshot.data;
-            if (data == null) return const Center(child: CampusLoading(label: '正在读取', network: true, remote: '住理生活'));
-            if (!data.config.alipay) return Center(child: Text('这个学校没开支付宝付款', style: TextStyle(color: palette.onSurfaceVariant)));
-            if (data.goods.isEmpty) return Center(child: Text('现在没有在卖的券', style: TextStyle(color: palette.onSurfaceVariant)));
-            return ListView(
-              padding: campusScrollPadding(context, const EdgeInsets.all(16)),
-              children: [for (final goods in data.goods) Padding(key: ValueKey(goods.id), padding: const EdgeInsets.only(bottom: CampusGap.medium), child: _card(context, goods))],
-            );
-          },
+        child: Column(
+          children: [
+            ZhuliPendingButton(service: widget.service, phone: widget.phone, couponsOnly: true, onClose: _reload),
+            Expanded(child: _catalog()),
+          ],
         ),
       ),
     ),
   );
 
+  Widget _catalog() => FutureBuilder(
+    future: _ready,
+    builder: (context, snapshot) {
+      final palette = CampusPalette.of(context);
+      if (snapshot.hasError) {
+        final error = snapshot.error;
+        return CampusLoadError(message: error is ZhuliException ? error.message : '没读到在卖的券', onRetry: _reload);
+      }
+      // 买完回来重读时照旧显示上一份（FutureBuilder 换了 future 仍留着上一份数据），不清空再出现（11-23 用户：页面闪）；只有第一次读才出加载。
+      final data = snapshot.data;
+      if (data == null) return const Center(child: CampusLoading(label: '正在读取', network: true, remote: '住理生活'));
+      if (!data.config.rechargeShown || !data.config.alipay) return Center(child: Text('这个学校没开支付宝付款', style: TextStyle(color: palette.onSurfaceVariant)));
+      if (data.goods.isEmpty) return Center(child: Text('现在没有在卖的券', style: TextStyle(color: palette.onSurfaceVariant)));
+      return ListView(
+        padding: campusScrollPadding(context, const EdgeInsets.all(16)),
+        children: [for (final goods in data.goods) Padding(key: ValueKey(goods.id), padding: const EdgeInsets.only(bottom: CampusGap.medium), child: _card(context, goods))],
+      );
+    },
+  );
+
   Widget _card(BuildContext context, ZhuliGoods goods) {
     final secondary = TextStyle(color: CampusPalette.of(context).onSurfaceVariant);
     final unavailable = goods.unavailable;
+    final pending = widget.service.pendingPayment(widget.phone, goods.id) != null;
     return CampusSurface(
       padding: const EdgeInsets.all(20),
       child: Column(
@@ -248,9 +347,9 @@ class _ZhuliShopPageState extends State<ZhuliShopPage> {
           DotSeparatedText(zhuliGoodsDetail(goods).join(' · '), style: secondary),
           const SizedBox(height: CampusGap.medium),
           FilledButton.icon(
-            onPressed: unavailable == null ? () => unawaited(_buy(goods)) : null,
+            onPressed: !pending && unavailable == null ? () => unawaited(_buy(goods)) : null,
             icon: const CampusIcon(CampusIcons.shop),
-            label: Text(unavailable ?? '购买'),
+            label: Text(pending ? '待核对' : unavailable ?? '购买'),
           ),
         ],
       ),
@@ -290,11 +389,10 @@ class _BuySheet extends StatelessWidget {
               child: ZhuliCheckout(
                 service: service,
                 phone: phone,
-                label: '用支付宝付 ¥${lifeYuan(goods.price)}',
-                order: (session) => service.client.buyCoupon(session, goods.id),
-                paid: (session, orderId) => service.client.couponPaid(session, orderId),
+                cents: goods.price,
+                goodsId: goods.id,
+                enabled: goods.unavailable == null,
                 pendingHint: '付款结果还在确认，稍后在「优惠券」里看',
-                onPaid: () {},
               ),
             ),
           ],

@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'package:superxd/toolbox/life/life_money.dart';
 
 // 住理生活的数据类型。回复全是外部输入：decode* 逐项核对类型，不对抛 ZhuliException(invalidResponse)。
-// 金额一律按「分」的整数存（服务端给的是 18.4、"13.3900" 这类数或字符串，按十进制文本换算、四舍五入到分，不经浮点运算）。
+// 金额按十进制文本换算为整数分。支付与查单须精确到分，其他展示金额四舍五入。
 
 enum ZhuliFailure {
   // 没连上、断开、TLS 失败。
@@ -55,6 +55,15 @@ int _int(Map<String, Object?> json, String field, {int? fallback}) => switch (js
 };
 
 int _cents(Map<String, Object?> json, String field, {bool optional = false}) => lifeCents(json[field]) ?? (optional && json[field] == null ? 0 : _bad(field));
+
+// 分以下只允许补零，避免把 19.999 四舍五入后认作 20 元。
+final _paymentAmount = RegExp(r'^\d{1,12}(?:\.\d{1,2}0*)?$');
+
+int _paymentCents(Map<String, Object?> json, String field) {
+  final text = _text(json, field).trim();
+  if (!_paymentAmount.hasMatch(text)) _bad(field);
+  return lifeCents(text) ?? _bad(field);
+}
 
 Map<String, Object?> zhuliObject(Object? value) => value is Map ? value.cast<String, Object?>() : _bad('object');
 
@@ -224,7 +233,7 @@ class ZhuliQuota {
 
 List<ZhuliQuota> decodeZhuliQuotas(Object? data) => [
   for (final row in zhuliRows(data))
-    ZhuliQuota(value: _cents(row, 'quota'), giftCount: _int(row, 'cash_coupon_count', fallback: 0), giftMoney: _cents(row, 'cash_coupon_money', optional: true)),
+    ZhuliQuota(value: _paymentCents(row, 'quota'), giftCount: _int(row, 'cash_coupon_count', fallback: 0), giftMoney: _cents(row, 'cash_coupon_money', optional: true)),
 ];
 
 // 能买的券（get_cash_coupon_app，回数组）：售价与面额只给人看，下单不带金额（住理按商品定价）。
@@ -259,7 +268,7 @@ List<ZhuliGoods> decodeZhuliGoods(Object? data) => [
     ZhuliGoods(
       id: _text(row, 'id'),
       name: _text(row, 'name', optional: true),
-      price: _cents(row, 'price'),
+      price: _paymentCents(row, 'price'),
       money: _cents(row, 'money', optional: true),
       couponFirst: _int(row, 'use_order', fallback: 0) == 0,
       stock: _int(row, 'total_count', fallback: 0),
@@ -271,20 +280,71 @@ List<ZhuliGoods> decodeZhuliGoods(Object? data) => [
 // 下好的付款单（充值 createorder 与买券 buy_cash_coupon）：订单号与交给支付宝的支付串（5 分钟内有效）。
 // 只认支付宝 APP 支付串（method=alipay.trade.app.pay）；微信、农行安心付与扫码串本应用不接。支付串不进日志。
 class ZhuliPayOrder {
-  const ZhuliPayOrder({required this.orderId, required this.orderContent});
+  const ZhuliPayOrder._(this.orderId, this.cents, this.orderContent);
   final String orderId;
+  final int cents;
   final String orderContent;
 }
 
 ZhuliPayOrder decodeZhuliPayOrder(Object? data) {
   final json = zhuliObject(data);
-  final content = _text(json, 'order_content');
-  if (!content.contains('alipay.trade.app.pay')) throw const ZhuliException(ZhuliFailure.rejected, '住理给的不是支付宝付款单，换住理生活 App 付');
-  return ZhuliPayOrder(orderId: _text(json, 'order_id'), orderContent: content);
+  final id = json['order_id'], content = json['order_content'];
+  if (id is! String || id.isEmpty || id.trim() != id) _bad('order_id');
+  if (content is! String || content.isEmpty) _bad('order_content');
+  if (content.startsWith('{')) throw const ZhuliException(ZhuliFailure.rejected, '住理给的不是支付宝付款单，换住理生活 App 付');
+  try {
+    // 只解码副本。不能用会覆盖重复参数的 Map 解析器，避免本地与 SDK 读到不同的值。
+    final params = <String, String>{};
+    final keyPattern = RegExp(r'^[a-zA-Z0-9_]+$');
+    for (final part in content.split('&')) {
+      final split = part.indexOf('=');
+      if (split <= 0) _bad('order_content');
+      final key = part.substring(0, split);
+      if (!keyPattern.hasMatch(key) || params.containsKey(key)) _bad('order_content');
+      params[key] = Uri.decodeQueryComponent(part.substring(split + 1));
+    }
+    if (params['method'] != 'alipay.trade.app.pay') _bad('method');
+    final raw = params['biz_content'];
+    if (raw == null) _bad('biz_content');
+    final seen = <String>{};
+    final biz = zhuliObject(jsonDecode(raw, reviver: (key, value) {
+      if (key is String && (key == 'out_trade_no' || key == 'total_amount') && !seen.add(key)) _bad('biz_content');
+      return value;
+    }));
+    if (biz['out_trade_no'] != id) _bad('out_trade_no');
+    // 资料样本 07、14 均为十进制字符串。支付串不能把厘四舍五入后当成同一金额。
+    final amount = biz['total_amount'];
+    if (amount is! String || !_paymentAmount.hasMatch(amount)) _bad('total_amount');
+    final cents = lifeCents(amount);
+    if (cents == null || cents <= 0) _bad('total_amount');
+    return ZhuliPayOrder._(id, cents, content);
+  } on FormatException {
+    _bad('order_content');
+  } on ArgumentError {
+    _bad('order_content');
+  }
 }
 
-// 买的券到账没有（list_staff_cash_coupon_app 按订单号查，回调写进来之前 rows 为空）。
-bool decodeZhuliCouponPaid(Object? data) => zhuliRows(data, field: 'rows').any((row) => row['trade_status'] == 'TRADE_SUCCESS');
+enum ZhuliPayment { confirmed, failed, unknown }
+
+// 接入文档 §6.3–6.4 的 order_id 对应支付 out_trade_no。请求用 id 筛选，行里的 id 却是券实例号。
+ZhuliPayment decodeZhuliCouponPayment(Object? data, String orderId) {
+  bool conflicts(Map<String, Object?> value) =>
+      (value['order_id'] != null && value['order_id'] != orderId) || (value['out_trade_no'] != null && value['out_trade_no'] != orderId);
+  final rows = zhuliRows(data, field: 'rows');
+  if (orderId.trim().isEmpty || rows.isEmpty || conflicts(zhuliObject(data))) return ZhuliPayment.unknown;
+  final status = rows.first['trade_status'];
+  for (final row in rows) {
+    if ((row['order_id'] == null && row['out_trade_no'] == null) || conflicts(row) || row['trade_status'] != status) {
+      return ZhuliPayment.unknown;
+    }
+  }
+  return switch (status) {
+    'TRADE_SUCCESS' => ZhuliPayment.confirmed,
+    'TRADE_CLOSED' => ZhuliPayment.failed,
+    _ => ZhuliPayment.unknown,
+  };
+}
 
 // 我的优惠券的三栏（list_staff_cash_coupon_app 的入参组合；回复里 status 与 is_blance 恒为空，只能靠入参过滤）。
 enum ZhuliCouponTab {
@@ -351,32 +411,52 @@ List<ZhuliCouponRecord> decodeZhuliCouponRecords(Object? data) => [
 
 // 充值订单（列表一行，详情多几项）。状态见 zhuliRechargeStatus。
 class ZhuliRechargeOrder {
-  const ZhuliRechargeOrder({required this.outTradeNo, required this.value, required this.status, required this.createAt, this.tradeNo = '', this.payTime = '', this.rechargeType, this.balance});
+  const ZhuliRechargeOrder({required this.outTradeNo, required this.value, required this.status, required this.createAt, this.tradeStatus = '', this.tradeNo = '', this.payTime = '', this.rechargeType, this.balance});
   final String outTradeNo;
   final int value;
   final int status;
   final String createAt;
+  final String tradeStatus;
   final String tradeNo;
-  // 没付时住理写 2011-01-01 00:00:00。
   final String payTime;
   // 2 支付宝、3 微信、6 农行、10 云闪付。
   final int? rechargeType;
   // 到账后的余额（分）。
   final int? balance;
 
-  bool get paid => status == 0;
+  // 接入文档 §3.4。只有空值和明确的未付占位可与关闭状态并存。
+  bool get _unpaidTime => payTime.isEmpty || payTime == '2011-01-01 00:00:00' || payTime == '2011-01-01T00:00:00';
+
+  // 接入文档 §5.5、§5.7。成功回调可能先于状态更新，只接受明确组合，冲突和未知交易码均不解锁。
+  ZhuliPayment get payment => switch (status) {
+    0 when tradeStatus.isEmpty => ZhuliPayment.confirmed,
+    0 || 1 || 7 when tradeStatus == 'TRADE_SUCCESS' => ZhuliPayment.confirmed,
+    12 || 100 when _unpaidTime && (tradeStatus.isEmpty || tradeStatus == 'TRADE_CLOSED') => ZhuliPayment.failed,
+    _ => ZhuliPayment.unknown,
+  };
+
+  bool get paid => payment == ZhuliPayment.confirmed;
 }
 
 List<ZhuliRechargeOrder> decodeZhuliRechargeOrders(Object? data) => [
-  for (final row in zhuliRows(data, field: 'rows')) ZhuliRechargeOrder(outTradeNo: _text(row, 'out_trade_no'), value: _cents(row, 'recharge_value'), status: _int(row, 'status'), createAt: _text(row, 'create_at')),
+  for (final row in zhuliRows(data, field: 'rows'))
+    ZhuliRechargeOrder(
+      outTradeNo: _text(row, 'out_trade_no'),
+      value: _paymentCents(row, 'recharge_value'),
+      status: _int(row, 'status'),
+      tradeStatus: _text(row, 'trade_status', optional: true),
+      createAt: _text(row, 'create_at'),
+      payTime: _text(row, 'pay_time', optional: true),
+    ),
 ];
 
 ZhuliRechargeOrder decodeZhuliRechargeOrder(Object? data) {
   final row = zhuliObject(data);
   return ZhuliRechargeOrder(
     outTradeNo: _text(row, 'out_trade_no'),
-    value: _cents(row, 'recharge_value'),
+    value: _paymentCents(row, 'recharge_value'),
     status: _int(row, 'status'),
+    tradeStatus: _text(row, 'trade_status', optional: true),
     createAt: _text(row, 'create_at', optional: true),
     tradeNo: _text(row, 'trade_no', optional: true),
     payTime: _text(row, 'pay_time', optional: true),

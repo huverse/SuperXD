@@ -284,7 +284,7 @@ class _PangguaiPageState extends State<PangguaiPage> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(order.machine.isEmpty ? '设备订单' : order.machine, style: const TextStyle(fontSize: CampusFontSize.body, fontWeight: FontWeight.w600)),
-                    if (order.running && order.endsAt != null)
+                    if (order.running && order.endsAt != null && !_service.paymentPending(phone, order.id))
                       PangguaiCountdown(
                         endsAt: order.endsAt!,
                         now: _service.now,
@@ -294,7 +294,10 @@ class _PangguaiPageState extends State<PangguaiPage> {
                         ),
                       )
                     else
-                      DotSeparatedText([order.statusLabel, if (order.payable) '¥${lifeYuan(order.price)}'].join(' · '), style: TextStyle(color: palette.onSurfaceVariant)),
+                      DotSeparatedText([
+                        _service.paymentPending(phone, order.id) ? '付款待核对' : order.statusLabel,
+                        if (order.payable) '¥${lifeYuan(order.price)}',
+                      ].join(' · '), style: TextStyle(color: palette.onSurfaceVariant)),
                   ],
                 ),
               ),
