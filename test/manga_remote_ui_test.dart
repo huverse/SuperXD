@@ -23,6 +23,7 @@ import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/download/toolbox_download_manager.dart';
+import 'package:superxd/toolbox/manga/manga_browse_view.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -43,6 +44,8 @@ const _title = '远端星图';
 const _origin = 'https://books.example.org';
 const _key = 'synthetic-key';
 const _thumbnail = '/api/v1/series/s1/thumbnail';
+
+Finder _sourceActions(String id) => find.descendant(of: find.byKey(ValueKey(id)), matching: find.byTooltip('图源操作'));
 
 class _Network implements NetworkPolicy {
   NetworkMode mode = NetworkMode.online;
@@ -227,6 +230,14 @@ void main() {
     await tester.enter('API Key', _key);
   }
 
+  Future<String> savedSource(WidgetTester tester) async {
+    // 编辑器退出前显示名称仍在输入框中，等浏览列表读到新行再取实例编号。
+    await tester.see(find.descendant(of: find.byType(MangaBrowseView), matching: find.text(_name)));
+    final id = (await tester.resolve(vault.list())).single.instanceId;
+    await tester.see(_sourceActions(id));
+    return id;
+  }
+
   Future<void> importBook(WidgetTester tester) async {
     await tester.resolve(workspace.importImages(
       [File('test/fixtures/manga_native/page.png')], title: '本机星海', chapterName: '第一话',
@@ -315,9 +326,7 @@ void main() {
     expect(await tester.resolve(vault.list()), isEmpty);
     await tester.tapWhenReady(find.text('连接并保存'));
     await tester.tapWhenReady(find.text('同意连接'));
-    await tester.see(find.byTooltip('图源操作'));
-    await tester.see(find.text(_name));
-    final instanceId = (await tester.resolve(vault.list())).single.instanceId;
+    final instanceId = await savedSource(tester);
     final config = (await tester.resolve(vault.read(instanceId)))!;
     expect(config.allowPrivateNetwork, isFalse);
     expect(config.secret, _key);
@@ -347,6 +356,7 @@ void main() {
   });
 
   checkPage('窄屏大字确认私网权限，确认后连接并保存，编辑保留凭据，删除须确认', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     tester.view.physicalSize = const Size(360, 730);
     await open(tester, largeText: true);
     await addSource(tester);
@@ -363,25 +373,23 @@ void main() {
     await tester.tapWhenReady(find.text('允许'));
     await tester.tapWhenReady(find.text('连接并保存'));
     await tester.tapWhenReady(find.text('同意连接'));
-    await tester.see(find.byTooltip('图源操作'));
-    await tester.see(find.text(_name));
+    final id = await savedSource(tester);
     expect(server.requests.single.url.host, '192.168.1.20');
-    final id = (await tester.resolve(vault.list())).single.instanceId;
     expect((await tester.resolve(vault.read(id)))!.allowPrivateNetwork, isTrue);
-    await tester.tapWhenReady(find.byTooltip('图源操作'));
+    await tester.tapWhenReady(_sourceActions(id));
     await tester.tapWhenReady(find.text('编辑图源'));
     await tester.enter('显示名称', '私有书库');
     expect(tester.widget<TextField>(find.byType(TextField).last).obscureText, isTrue);
     await tester.tapWhenReady(find.text('连接并保存'));
     await tester.tapWhenReady(find.text('同意连接'));
-    await tester.see(find.byTooltip('图源操作'));
-    await tester.see(find.text('私有书库'));
+    await tester.see(find.descendant(of: find.byKey(ValueKey(id)), matching: find.text('私有书库')));
+    await tester.see(_sourceActions(id));
     expect((await tester.resolve(vault.read(id)))!.secret, _key);
-    await tester.tapWhenReady(find.byTooltip('图源操作'));
+    await tester.tapWhenReady(_sourceActions(id));
     await tester.tapWhenReady(find.text('删除图源'));
     await tester.tapWhenReady(find.text('取消'));
     expect(await tester.resolve(vault.read(id)), isNotNull);
-    await tester.tapWhenReady(find.byTooltip('图源操作'));
+    await tester.tapWhenReady(_sourceActions(id));
     await tester.tapWhenReady(find.text('删除图源'));
     await tester.tapWhenReady(find.text('删除'));
     await tester.until(() => find.text('私有书库').evaluate().isEmpty, '等待图源删除');
@@ -730,6 +738,7 @@ void main() {
   });
 
   checkPage('图源验证会话可见，取消保留，确认仅清理本图源', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.resolve(register());
     const id = 'synthetic-komga';
     final session = MangaChallengeSession.sanitize(
@@ -739,14 +748,18 @@ void main() {
     await tester.resolve(workspace.saveSourceSession(id, session));
     await open(tester);
     await tester.tapWhenReady(find.text('浏览'));
-    await tester.tapWhenReady(find.byTooltip('图源操作'));
+    final saved = find.descendant(of: find.byKey(const ValueKey(id)), matching: findDotted('已保存会话', containing: true));
+    await tester.see(saved);
+    await tester.tapWhenReady(_sourceActions(id));
     await tester.tapWhenReady(find.text('清除验证会话'));
     await tester.tapWhenReady(find.text('取消'));
     expect(await tester.resolve(workspace.hasSourceSession(id)), isTrue);
-    await tester.tapWhenReady(find.byTooltip('图源操作'));
+    expect(saved, findsOneWidget);
+    await tester.tapWhenReady(_sourceActions(id));
     await tester.tapWhenReady(find.text('清除验证会话'));
     await tester.tapWhenReady(find.text('清除'));
     await tester.see(find.text('验证会话已清除'));
+    await tester.until(() => saved.evaluate().isEmpty, '清除后重读图源会话');
     expect(await tester.resolve(workspace.hasSourceSession(id)), isFalse);
     expect(await tester.resolve(vault.read(id)), isNotNull);
     expect(server.requests, isEmpty);

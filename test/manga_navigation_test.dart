@@ -257,6 +257,33 @@ void main() {
     }, pushRoute: true);
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+  testWidgets('扩展反选至零仍锁住分栏，iOS 侧滑只收起多选顶栏', (tester) async {
+    await _withEmptyLibrary(tester, () async {
+      await tester.tapWhenReady(_navigation('浏览'));
+      await tester.tapWhenReady(_tab('扩展'));
+      final title = find.text('公开漫画目录');
+      await tester.see(title.hitTestable());
+      await tester.longPress(title);
+      await tester.pumpAndSettle();
+      final bar = find.byType(AppBar);
+      Finder inBar(Finder target) => find.descendant(of: bar, matching: target);
+      expect(inBar(find.text('已选 1 项')), findsOneWidget);
+      await tester.tap(inBar(find.byTooltip('反选')));
+      await tester.pumpAndSettle();
+      expect(inBar(find.text('已选 0 项')), findsOneWidget);
+      expect(find.text('已选 0 项'), findsOneWidget);
+      expect(inBar(find.byTooltip('全选')), findsOneWidget);
+      expect(inBar(find.byTooltip('关闭')), findsOneWidget);
+      expect(tester.widget<PageView>(find.byType(PageView)).physics, isA<NeverScrollableScrollPhysics>());
+      await tester.timedDragFrom(const Offset(24, 330), const Offset(320, 0), const Duration(milliseconds: 450));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 0 项'), findsNothing);
+      expect(inBar(find.text('浏览')), findsOneWidget);
+      expect(tester.widget<MangaTabs>(_tabs).selected, 1);
+      expect(title.hitTestable(), findsOneWidget);
+    }, pushRoute: true);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
   testWidgets('书架分类条横拖只滚动，点击才切换分类', (tester) async {
     final selected = <int>[];
     await tester.pumpWidget(MaterialApp(

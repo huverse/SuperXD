@@ -18,12 +18,16 @@
 - manga_trackers_page.dart 管追踪授权、逐书绑定、拉取、编辑推送及本机解绑。授权页入场前关闭恢复快照，退场后解除。支持范围见 manga_tracker_models.dart。
 - manga_brand_icons.dart 按追踪服务与自托管类型展示 Mihon 原图，OPDS 用通用书本。矢量按需无损解压，来源见 assets/third_party_notices.txt。
 - manga_plugin_icon.dart 用 MangaCover 显示本机图标，目录行离屏取消，旧包回退拼图。浏览、搜源和迁移复用图源标识。深浅色与取消测试见 manga_plugin_icon_test.dart。
+- manga_plugin_icon.dart 的 MangaIconProbe 异步量不透明主体，用于放大居中，并决定是否画内发丝线。只缓存数值，条数、并发与倍率上限见类内常量。度量失败按原样展示，显示失败的占位图保持原尺寸、居中且无描边。不套 MangaIconFrame，避免双框。
 - manga_sync_page.dart 管 WebDAV 设置、私网、弱校验兼容和自动同步同意、一次性恢复码、密钥指纹与版本冲突处理。进入前通过 manga_ui.dart 的 pushMangaPrivate 停用恢复快照，退出后解除。
 - manga_share_sheet.dart 通过工作区生成公开书单，预览、蓝牙、好友和鸿蒙分享使用同一卡片。数量和字节上限见 domain 的 share_card.dart。manga_shared_list_page.dart 只显示公开文字，点搜源时经 MangaAccessGuard 解锁并应用防截屏策略。
 - manga_stats_page.dart 绘制按校园日历分组的阅读热力图，点选或读屏可查看单日详情。日统计见 lib/local/CLAUDE.md。
 - manga_maintenance_page.dart 管维护开关、间隔、保留份数、立即运行与停止、私有备份预检和删除。恢复确认复用 manga_backup_page.dart。
 - manga_extensions_page.dart 供浏览、更多与设置共用。仓库详情可复制指纹、刷新和确认移除，保留已安装扩展。无第三方仓库和外部扩展时首次引导与内置源并存。吊销状态优先于待审更新，不兼容版本禁用安装与升级。
 - 扩展按名称、编号、图源名和语言筛选，切换筛选清空选择。全部更新、全部启停与多选启停仅处理匹配项且须确认。人工决策见 manga_extensions_page.dart。
+- 扩展工具行常态只占一行，批量操作收进右侧菜单，见 _toolRows。批次进度只读，不用 mangaAction 的忙碌按钮。列表把名称末尾的全角括号拆成副说明，搜索、读屏、详情与确认仍用原名。
+- 浏览与迁移推入的独立扩展管理共用 manga_extensions_page.dart 的 selectionBar。清空选择保留顶栏，返回先退出多选。仅有待审更新时仍提供批量菜单，吊销和损坏项不可选。
+- 目录回读期间禁用顶栏全选和反选，仍可关闭多选。manga_parts.dart 的 mangaAppBar 按实际余宽切换紧凑计数，保留完整读屏文案。
 - 批量确认和结果提示复核当前路由、前台和解锁状态。锁屏或目录修订变化后旧确认失效。扩展详情监听 extensionRevision，过期须关闭后重新核对。
 - manga_service.dart 的 updateExtensions 与 setExtensionsEnabled 共享进度。批末和单项写入 changeExtension 经 refreshExtensions 推进 extensionRevision，部分失败也回读。扩展页复用回读结果，新增权限另行批准。
 - manga_service.dart 停用报错后按已安装状态核对。确认停用时清同包全部内存验证标记，单项和批量均提示会话清理失败，持久会话只由网关清理。
@@ -34,8 +38,11 @@
 - manga_upcoming_page.dart 只展示未来两周预测。更新和预测日期按校园时区。
 - manga_chapter_download.dart 供书架和详情共用未读批量下载，更新和详情每个列表单订阅，按章通知可见按钮。支持排队、暂停、继续、取消、重试和删除离线，与队列共用删除确认并明确包含外部下载。单章删除等待发布任务移除触发的回读，无对应通知时主动核对，删除抛错也通知书库。
 - manga_browse_view.dart 用 PageView 保活图源、扩展与迁移。扩展多选时锁定正文和分栏条切换。重选浏览只回顶当前子栏。图源栏管理分组、置顶、最近使用、筛选和内容分级。无痕模式不记最近使用。
+- 图源行固定保留操作槽，置顶、线路与测速及会话重试都在菜单里。标题不足五个汉字宽时「最新」也收进菜单。轻量按钮与行内延迟只读的人工决策见 _row 与 _status。
+- 图源菜单返回时复核服务、活动分栏、当前路由、前台解锁和锁屏与扩展修订。会话仅在回读等待时沿用旧值，读取失败和移除图源时淘汰。
 - 图源栏监听 extensionRevision，立即停止旧体检并清除脚本图源结果。操作中或离栏时的变更合并到下一次回读。分栏拖动遵循正文禁拖状态，见 manga_parts.dart。
-- manga_route_sheet.dart 提供选线、测速、自动切换与切回。manga_catalog.dart 只在前台目录临时失败时尝试一次换线和重读。manga_browse_view.dart 仅在本次浏览中保留最近一轮体检结果。交互见 manga_route_sheet_test.dart。
+- 体检重测期间上轮结果逐项让位，本轮结束或停止只保留已完成项。浏览和迁移入口保存图源偏好或切换线路时只清除对应图源的结果，取消批量菜单不清除。
+- manga_route_sheet.dart 提供选线、测速、自动切换与切回。manga_catalog.dart 只在前台目录临时失败时尝试一次换线和重读。交互见 manga_route_sheet_test.dart。
 - manga_server_editor.dart 按类型配置自托管实例，私有网络和首次连接须确认。manga_catalog.dart 管目录网格与列表、热门与最新切换、游标翻页、筛选和会话清除确认，与全局搜源共用目录下钻、封面及入架状态。两处仅打开筛选时读取动态定义，退场取消，缓存见 lib/gateway/CLAUDE.md。
 - manga_downloads_page.dart 展示章节队列、页进度和配额，支持整队或单章暂停和继续、取消、重试、置顶、置底、逐项调序和清空终态。可设置离线配额、CBZ 和读后删除。
 - 详情、单章按钮与队列按服务和 restoreRevision 隔离快照、订阅和操作，详情另核对书目编号。切换后旧确认失效，普通书库刷新不重置选择，离线删除经 beginOfflineDelete/endOfflineDelete 与首页下载监听合并刷新。锁屏或非前台路由退场后删除与首页读取异常只记脱敏日志。
@@ -46,7 +53,7 @@
 - manga_ui.dart 的 mangaReloadGuard 在图源、扩展、MangaToolPage、分类与备份待审区回读时保留内容和滚动位置，阻止触摸和键盘操作旧数据。
 - manga_ui.dart 的 MangaRemoteCover 优先书库封面，缺失时经工作区解析，换书与销毁时取消。目录和搜源各自只记最近的缩略图路径，数量上限见 _maxPaths，磁盘缓存和联网策略见 lib/gateway/CLAUDE.md。
 - manga_library_view.dart 管分类、未收藏书目、表达式搜索、关键词搜源、当前筛选内随机选书与快捷续读。多选跨分类保留，批量下载未读、分配分类、改已读状态、移出或加入书架。
-- manga_ui.dart 的 mangaSelectionActions 供书架、详情和更新共用。全选再点取消全选，取消或反选清空后退出。
+- manga_ui.dart 的 mangaSelectionActions 供书架、详情、更新和扩展共用。全选再点取消全选，取消或反选清空后退出，扩展例外见 selectionBar。
 - 书架下拉按收藏来源决定更新或重扫，仅本机与仅限已下载只重扫本地。与更新栏共用 manga_ui.dart 的结果提示，见 manga_m4_ui_test.dart。
 - manga_library_tiles.dart 绘制紧凑网格、宽松网格、带续读页码的列表、纯封面及批量选择标记，按方向选择列数，按偏好显示角标和续读按钮。
 - manga_library_settings.dart 提供书架与章节共用的筛选排序面板。书架的筛选、排序和显示在等高面板即时保存，清除筛选保留排序，设备级开关优先于已离线筛选。章节待应用后统一查询。
@@ -77,11 +84,13 @@
 
 - manga_ui_test.dart 覆盖门禁、五栏入口矩阵、单分类零占位、书架、详情、历史、分类、归档与目录导入、单页系统分享、临时副本回收、备份与清除数据。manga_navigation_test.dart 守护五栏滚动、拖动与读屏、浏览子栏切换与回顶、头图对比度。
 - manga_ui_support.dart 提供漫画测试运行环境，协调本机文件操作和组件时钟。
+- manga_browse_geometry_test.dart 检查四边命中、折叠最新、迟到菜单、重复体检行高、会话回读、无痕多选计数、参考源原名、待审多选与批次读屏进度。
+- manga_plugin_icon_test.dart 用合成 PNG 检查主体边界、发丝线、缩放、去重、排队、淘汰、热缓存文件失效回退、换图与解码释放，另查原品牌边框。
 - manga_external_storage_ui_test.dart 覆盖存储位置搜索、各端入口、绑定后扫描和占用刷新、授权失效与恢复默认确认。
 - manga_mihon_parity_ui_test.dart 守护工具页回读与旧数据交互限制、设置搜索与回读、备份保留份数、窄屏、密码锁和 iOS 防截屏说明。manga_mihon_library_checks.dart 覆盖书架与图源目录，manga_mihon_reader_checks.dart 覆盖阅读器目录、拖动预取、缩放时底图像素、工具栏与系统栏联动、常亮、滤镜预览与连续换章。
 - manga_m6_ui_test.dart 守护同步冲突和本机模式、侧车摘要不匹配确认、书单预览与分享上限、追踪分组、宽屏双页与折痕避让。
 - manga_m5_ui_test.dart 覆盖追踪授权与快照保护、绑定和推送确认、迁移记录、热力图点选、维护开关与私有备份恢复和删除。
-- manga_m4_ui_test.dart 覆盖仓库深链解锁与确认、验签预览与移除、首次引导、扩展筛选与批次回读、锁屏迟到确认与提示、简介与更新说明、详情修订失效、吊销待审、验证会话部分失败、体检失效和多选返回。
+- manga_m4_ui_test.dart 覆盖仓库深链解锁与确认、验签预览与移除、首次引导、扩展筛选与批次回读、锁屏迟到确认与提示、简介与更新说明、详情修订失效、吊销待审、验证会话部分失败、体检失效、两处顶栏回读保护和多选返回。
 - 同文件另测图源置顶、偏好与动态筛选、游标翻页、封面取消与路径复用、分组搜索和重试、迁移入口与撤销、更新下拉和多选、同日展开、日历、存储摘要与队列调序。
 - manga_remote_ui_test.dart 覆盖桌面与历史离线续读不联网、实例同意与入架、目录与搜源封面及离线限制、搜源与详情验证、验证返回前台与会话清理、刷新章节、离线下载与删除、队列和配额交互、清除数据。
 - manga_contrast_test.dart 核对目录与搜源的入架标签对比度、字体缩放和网格列宽。manga_route_sheet_test.dart 核对线路状态对比度、窄屏排版、选线与两处测速取消。

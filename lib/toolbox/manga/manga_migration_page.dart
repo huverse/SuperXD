@@ -20,10 +20,18 @@ import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 class MangaMigrationPage extends StatefulWidget {
-  const MangaMigrationPage({super.key, required this.runtime, required this.service, required this.book, this.incognito = false});
+  const MangaMigrationPage({
+    super.key,
+    required this.runtime,
+    required this.service,
+    required this.book,
+    this.incognito = false,
+    this.onRouteChanged,
+  });
 
   final ToolboxRuntime runtime;
   final bool incognito;
+  final ValueChanged<String>? onRouteChanged;
   final MangaService service;
   final MangaRecord book;
 
@@ -72,6 +80,7 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
     final service = widget.service;
     final runtime = widget.runtime;
     final incognito = widget.incognito;
+    final onRouteChanged = widget.onRouteChanged;
     if (extensions) {
       final extensionsKey = GlobalKey<MangaExtensionsPageState>();
       void closeSelection() => extensionsKey.currentState?.closeSelection();
@@ -88,10 +97,9 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
               child: MangaEditingSwipe(
                 onBack: selecting ? closeSelection : null,
                 child: Scaffold(
-                  appBar: mangaAppBar(
-                    page, '扩展管理', incognito: incognito,
-                    onBack: selecting ? closeSelection : () => Navigator.pop(page),
-                  ),
+                  appBar: selecting
+                      ? extensionsKey.currentState!.selectionBar(page, onBack: closeSelection)
+                      : mangaAppBar(page, '扩展管理', incognito: incognito, onBack: () => Navigator.pop(page)),
                   body: CampusScrollFade(
                     child: SafeArea(
                       bottom: false,
@@ -102,6 +110,7 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
                             key: extensionsKey,
                             runtime: runtime, service: service, controller: PrimaryScrollController.of(page),
                             incognito: incognito, onSources: () => Navigator.pop(page, true),
+                            onRouteChanged: onRouteChanged,
                             onSelectionChanged: () => rebuild(() {}),
                           ),
                         ),

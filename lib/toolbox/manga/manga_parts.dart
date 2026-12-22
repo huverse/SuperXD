@@ -60,6 +60,7 @@ AppBar mangaAppBar(
   required bool incognito,
   List<Widget> actions = const [],
   bool closing = false,
+  String? compactTitle,
   int count = 0,
 }) {
   final palette = CampusPalette.of(context);
@@ -75,7 +76,24 @@ AppBar mangaAppBar(
     title: Row(
       spacing: CampusGap.tight + CampusGap.hairline,
       children: [
-        if (closing)
+        if (compactTitle != null)
+          Flexible(
+            child: LayoutBuilder(
+              builder: (context, box) {
+                // 在 AppBar 限制字号、扣除操作和无痕图标后量实际剩余宽度。
+                final style = text.titleLarge;
+                if (campusTextWidth(context, title, style: style) <= box.maxWidth) {
+                  return Text(title, style: style, maxLines: 1);
+                }
+                return Semantics(
+                  label: title,
+                  excludeSemantics: true,
+                  child: Text(compactTitle, style: style, maxLines: 1),
+                );
+              },
+            ),
+          )
+        else if (closing)
           Flexible(child: Text(title, style: text.titleLarge, maxLines: 1, overflow: TextOverflow.ellipsis))
         else
           Text(title, style: text.titleLarge, maxLines: 1),
