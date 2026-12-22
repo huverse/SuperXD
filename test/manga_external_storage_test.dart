@@ -82,7 +82,7 @@ Future<void> _decode(MangaWorkspacePort workspace, int id) async {
   }
 }
 
-Future<http.Response> _komga(http.Request request) async {
+Future<http.Response> _komga(http.Request request, List<String> bookIds) async {
   http.Response json(Object body) =>
       http.Response.bytes(utf8.encode(jsonEncode(body)), 200, headers: {'content-type': 'application/json'});
   return switch (request.url.pathSegments) {
@@ -94,19 +94,20 @@ Future<http.Response> _komga(http.Request request) async {
     }),
     ['api', 'v1', 'series', 's1', 'books'] => json({
       'content': [
-        {
-          'id': 'b1',
-          'name': '第1话',
-          'number': 1,
-          'media': {'pagesCount': 1},
-        },
+        for (final (index, id) in bookIds.indexed)
+          {
+            'id': id,
+            'name': '第${index + 1}话',
+            'number': index + 1,
+            'media': {'pagesCount': 1},
+          },
       ],
       'last': true,
     }),
-    ['api', 'v1', 'books', 'b1', 'pages'] => json([
+    ['api', 'v1', 'books', final id, 'pages'] when bookIds.contains(id) => json([
       {'number': 1},
     ]),
-    ['api', 'v1', 'books', 'b1', 'pages', '1'] => http.Response.bytes(
+    ['api', 'v1', 'books', final id, 'pages', '1'] when bookIds.contains(id) => http.Response.bytes(
       await _fixture('page.png').readAsBytes(),
       200,
       headers: {'content-type': 'image/png'},
@@ -115,7 +116,10 @@ Future<http.Response> _komga(http.Request request) async {
   };
 }
 
-Future<MangaChapterRecord> _download(MangaWorkspacePort workspace, {bool cbz = true}) async {
+Future<MangaChapterRecord> _download(MangaWorkspacePort workspace, {bool cbz = true}) async =>
+    (await _downloadChapters(workspace, cbz: cbz)).single;
+
+Future<List<MangaChapterRecord>> _downloadChapters(MangaWorkspacePort workspace, {required bool cbz}) async {
   await workspace.saveDownloadPreferences(MangaDownloadPreferences(saveAsCbz: cbz));
   await workspace.saveRemoteServer(
     MangaRemoteServerConfig(
@@ -130,15 +134,17 @@ Future<MangaChapterRecord> _download(MangaWorkspacePort workspace, {bool cbz = t
   );
   final catalog = await workspace.browseRemote('sample');
   final id = await workspace.syncRemoteManga('sample', catalog.items.single);
-  final chapter = (await workspace.chapters(id)).single;
-  await workspace.enqueueDownloads([chapter.id]);
-  final task = await workspace
-      .watchDownloads()
-      .expand((tasks) => tasks)
-      .firstWhere((item) => item.chapterId == chapter.id && !item.running)
-      .timeout(const Duration(seconds: 15));
-  expect(task.status, MangaDownloadStatus.published, reason: task.error);
-  return chapter;
+  final chapters = await workspace.chapters(id);
+  for (final chapter in chapters) {
+    await workspace.enqueueDownloads([chapter.id]);
+    final task = await workspace
+        .watchDownloads()
+        .expand((tasks) => tasks)
+        .firstWhere((item) => item.chapterId == chapter.id && !item.running)
+        .timeout(const Duration(seconds: 15));
+    expect(task.status, MangaDownloadStatus.published, reason: task.error);
+  }
+  return chapters;
 }
 
 void main() {
@@ -199,6 +205,7 @@ void main() {
     late DeviceMangaExternalStorage storage;
     late MangaWorkspacePort workspace;
     late MemoryMangaRemoteVault vault;
+    late List<String> bookIds;
     late int requests;
 
     late DateTime now;
@@ -216,7 +223,7 @@ void main() {
         now: () => now,
         client: MockClient((request) {
           requests++;
-          return _komga(request);
+          return _komga(request, bookIds);
         }),
       );
       addTearDown(workspace.close);
@@ -234,6 +241,7 @@ void main() {
       external = await Directory('${root.path}/公共目录').create();
       selection = external.path;
       vault = MemoryMangaRemoteVault();
+      bookIds = const ['b1'];
       requests = 0;
       now = DateTime.now().toUtc();
       await open();
@@ -612,6 +620,35 @@ void main() {
       await expectLater(workspace.deleteOfflineChapter(chapter.id), throwsA(isA<Exception>()));
       expect(await cbz.readAsBytes(), replaced);
       expect(await workspace.offlineChapterIds(chapter.mangaId), {chapter.id});
+    });
+
+    test('P15 清空终态任务后第二章被替换，整书删除只移除第一章文件和索引', () async {
+      bookIds = const ['b1', 'b2'];
+      await workspace.pickExternalStorage();
+      final chapters = await _downloadChapters(workspace, cbz: true);
+      final first = chapters.singleWhere((chapter) => chapter.name == '第1话');
+      final second = chapters.singleWhere((chapter) => chapter.name == '第2话');
+      final mangaId = first.mangaId;
+      expect(first.id, lessThan(second.id), reason: '整书按章节 ID 升序删除');
+      await workspace.clearFinishedDownloads();
+      expect(await workspace.downloads(), isEmpty);
+      expect(await workspace.offlineChapterIds(mangaId), {first.id, second.id});
+
+      final directory = '${external.path}/downloads/样本书库/星海';
+      final firstFile = File('$directory/第1话.cbz');
+      final secondFile = File('$directory/第2话.cbz');
+      expect(await firstFile.exists(), isTrue);
+      final replaced = List.filled(await secondFile.length(), 42);
+      await secondFile.writeAsBytes(replaced);
+      await secondFile.setLastModified(DateTime.utc(2001));
+      await expectLater(
+        workspace.deleteOfflineManga(mangaId),
+        throwsA(isA<MangaException>().having((e) => e.code, '错误码', MangaErrorCode.conflict)),
+      );
+      expect(await firstFile.exists(), isFalse);
+      expect(await secondFile.readAsBytes(), replaced);
+      expect(await workspace.offlineChapterIds(mangaId), {second.id});
+      expect(await workspace.downloads(), isEmpty);
     });
 
     test('到期备份和立即备份共同轮转，保留用户放入的同格式文件', () async {

@@ -265,7 +265,7 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
       if (!mounted || revision != _revision) return;
       if (_settings == null) {
         setState(() => _failed = true);
-      } else {
+      } else if ((!service.mangaPinEnabled || service.mangaUnlocked) && ModalRoute.isCurrentOf(context) != false) {
         showCampusToast(context, '漫画安全设置读取失败，请重新打开');
       }
     }
@@ -411,7 +411,8 @@ class _MangaHomeState extends State<_MangaHome> {
   double _swipe = 0;
   int _revision = 0;
   var _overview = const MangaModuleOverview();
-  StreamSubscription<({int bytes, Set<int> chapters})>? _downloads;
+  StreamSubscription<List<MangaDownloadTask>>? _downloads;
+  VoidCallback? _removeDeleteEnded;
 
   @override
   void initState() {
@@ -425,6 +426,8 @@ class _MangaHomeState extends State<_MangaHome> {
   @override
   void dispose() {
     widget.service.removeListener(_refresh);
+    _removeDeleteEnded?.call();
+    _removeDeleteEnded = null;
     unawaited(_downloads?.cancel().catchError(_downloadError));
     for (final controller in _scroll) {
       controller.dispose();
@@ -440,19 +443,168 @@ class _MangaHomeState extends State<_MangaHome> {
   void _observeDownloads() {
     try {
       final service = widget.service;
-      _downloads = service.watchDownloads()
-          .asyncMap((tasks) async => (
-            bytes: (await service.workspace.downloadQuota()).usedBytes,
-            chapters: {
-              for (final task in tasks)
-                if (task.status == MangaDownloadStatus.published) task.chapterId,
-            },
-          ))
-          .distinct((a, b) => a.bytes == b.bytes && setEquals(a.chapters, b.chapters))
-          .skip(1)
-          .listen((_) {
-            if (mounted && !_clearing) service.refresh();
-          }, onError: _downloadError);
+      var hasBaseline = false;
+      var baselineSeq = 0;
+      var lastBytes = 0;
+      var lastChapters = <int>{};
+      var hasStreamSnapshot = false;
+      var streamSeq = 0;
+      var lastStreamChapters = <int>{};
+      var checking = false;
+      var pending = false;
+      var pendingSeq = 0;
+      var pendingEpoch = 0;
+      var pendingChapters = <int>{};
+      var deferredAfterDelete = false;
+      var deferredEpoch = 0;
+      var deferredSeq = 0;
+      var deferredBytes = 0;
+      var deferredChapters = <int>{};
+      ({int epoch, Set<int> chapters})? syncTarget;
+      final newlyPublished = <int>{};
+
+      Future<void> drain() async {
+        if (checking) return;
+        checking = true;
+        try {
+          while (pending && mounted && !_clearing) {
+            pending = false;
+            final seq = pendingSeq;
+            final epoch = pendingEpoch;
+            final chapters = pendingChapters;
+            final published = Set<int>.of(newlyPublished);
+            newlyPublished.clear();
+            try {
+              final bytes = (await service.workspace.downloadQuota()).usedBytes;
+              if (!mounted || _clearing) return;
+              if (service.offlineRefreshEpoch != epoch) {
+                // 跨代过期配额绝不写回比较基线，避免污染新代次造成重复或遗漏刷新。
+                continue;
+              }
+              if (!hasBaseline) {
+                hasBaseline = true;
+                baselineSeq = seq;
+                lastBytes = bytes;
+                lastChapters = chapters;
+                continue;
+              }
+              if (service.hasActiveOfflineDelete) {
+                deferredAfterDelete = true;
+                deferredEpoch = epoch;
+                deferredSeq = seq;
+                deferredBytes = bytes;
+                deferredChapters = chapters;
+                newlyPublished.addAll(published);
+                if (!pending) {
+                  pendingSeq = seq;
+                  pendingChapters = chapters;
+                }
+                continue;
+              }
+              deferredAfterDelete = false;
+              final target = syncTarget;
+              if (target != null && target.epoch == epoch) {
+                // 显式离线刷新已覆盖删除终态快照；仅在收尾后确有新发布或章节集合继续变化时再刷新。
+                syncTarget = null;
+                baselineSeq = seq;
+                lastBytes = bytes;
+                lastChapters = chapters;
+                if (published.isNotEmpty || !setEquals(chapters, target.chapters)) {
+                  service.refresh();
+                }
+                continue;
+              }
+              if (published.isEmpty && bytes == lastBytes && setEquals(chapters, lastChapters)) {
+                baselineSeq = seq;
+                continue;
+              }
+              baselineSeq = seq;
+              lastBytes = bytes;
+              lastChapters = chapters;
+              service.refresh();
+            } catch (error, stack) {
+              _downloadError(error, stack);
+            }
+          }
+        } finally {
+          checking = false;
+        }
+      }
+
+      var lastObservedEpoch = service.offlineRefreshEpoch;
+      _removeDeleteEnded = service.addOfflineDeleteEndedListener(() {
+        if (!mounted || _clearing) return;
+        final epoch = service.offlineRefreshEpoch;
+        final epochAdvanced = epoch != lastObservedEpoch;
+        lastObservedEpoch = epoch;
+        if (epochAdvanced) {
+          final hadDeferred = deferredAfterDelete && deferredSeq == streamSeq;
+          deferredAfterDelete = false;
+          if (streamSeq == baselineSeq) {
+            // 删除未触发队列广播（例如冲突无变化），原基线仍然准确，不能吞掉后续独立读后删除。
+            syncTarget = null;
+          } else if (hadDeferred) {
+            baselineSeq = streamSeq;
+            lastBytes = deferredBytes;
+            lastChapters = deferredChapters;
+            syncTarget = null;
+            if (!pending) newlyPublished.clear();
+          } else {
+            // 仅按本次显式刷新时刻的快照同步基线，避免慢配额或重叠删除覆盖后续独立事件。
+            syncTarget = (epoch: epoch, chapters: Set<int>.of(lastStreamChapters));
+            if (!pending && !service.hasActiveOfflineDelete) {
+              newlyPublished.clear();
+              pendingSeq = streamSeq;
+              pendingEpoch = epoch;
+              pendingChapters = lastStreamChapters;
+              pending = true;
+              unawaited(drain());
+            }
+          }
+          return;
+        }
+        if (service.hasActiveOfflineDelete) return;
+        if (!deferredAfterDelete) {
+          final target = syncTarget;
+          if (target != null && target.epoch == epoch && !pending) {
+            newlyPublished.clear();
+            pendingSeq = streamSeq;
+            pendingEpoch = epoch;
+            pendingChapters = lastStreamChapters;
+            pending = true;
+            unawaited(drain());
+          }
+          return;
+        }
+        deferredAfterDelete = false;
+        if (epoch != deferredEpoch) return;
+        pendingSeq = streamSeq;
+        pendingEpoch = epoch;
+        pending = true;
+        unawaited(drain());
+      });
+
+      _downloads = service.watchDownloads().listen((tasks) {
+        final epoch = service.offlineRefreshEpoch;
+        final chapters = {
+          for (final task in tasks)
+            if (task.status == MangaDownloadStatus.published) task.chapterId,
+        };
+        if (pending && pendingEpoch != epoch) newlyPublished.clear();
+        if (hasStreamSnapshot) {
+          for (final id in chapters) {
+            if (!lastStreamChapters.contains(id)) newlyPublished.add(id);
+          }
+        }
+        hasStreamSnapshot = true;
+        streamSeq++;
+        lastStreamChapters = chapters;
+        pendingSeq = streamSeq;
+        pendingEpoch = epoch;
+        pendingChapters = chapters;
+        pending = true;
+        unawaited(drain());
+      }, onError: _downloadError);
     } catch (error, stack) {
       // 仅接入本地工作区时仍可正常打开书架。
       _downloadError(error, stack);
@@ -473,7 +625,11 @@ class _MangaHomeState extends State<_MangaHome> {
       setState(() => _overview = overview);
     } catch (error, stack) {
       campusLog('[Manga] action=overview errorType=${error.runtimeType}\n$stack');
-      if (mounted && !_clearing && revision == _revision) showCampusToast(context, '漫画概览读取失败');
+      if (mounted && !_clearing && revision == _revision &&
+          (!widget.service.mangaPinEnabled || widget.service.mangaUnlocked) &&
+          ModalRoute.isCurrentOf(context) != false) {
+        showCampusToast(context, '漫画概览读取失败');
+      }
     }
   }
 
