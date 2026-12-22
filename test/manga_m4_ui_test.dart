@@ -23,7 +23,10 @@ import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/local/network_mode_memory.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
@@ -356,7 +359,7 @@ class _Workspace extends Fake with MangaBatchWrites {
   @override
   Future<void> uninstallPlugin(String pluginId) async => removed = true;
   @override
-  Future<Map<String, String>> sourcePreferences(String instanceId) async => {'auth': 'synthetic'};
+  Future<Map<String, String>> sourcePreferences(String instanceId) async => {'auth': 'synthetic', ...saved};
   @override
   Future<void> saveSourcePreferences(String instanceId, Map<String, String> values, {MangaPluginVersion? expectedVersion}) async {
     expect(expectedVersion, const MangaPluginVersion(1, 0, 0));
@@ -402,10 +405,14 @@ class _Workspace extends Fake with MangaBatchWrites {
   }) async => const [];
 
   bool favorite = false;
+  Completer<void>? pendingSync;
   final scopes = <Set<String>?>[];
-  late final search = Completer<void>();
+  final aggregateQueries = <String>[];
+  void Function(MangaAggregateSearchHit)? searchResult;
+  late var search = Completer<void>();
   MangaRemoteCoverRef? cover;
   final cursors = <String?>[];
+  final catalogQueries = <String>[];
   final covers = <({String id, MangaRemoteCoverRef ref, Completer<String?> result})>[];
   final cancelledCovers = <int>[];
 
@@ -424,6 +431,12 @@ class _Workspace extends Fake with MangaBatchWrites {
   Completer<List<MangaPluginFilterDef>>? dynamicFilters;
   final filterRequests = <String>[];
   bool filtersCancelled = false;
+  @override
+  Future<MangaSourceRoutes> sourceRoutes(String instanceId) async {
+    final manifest = _manifest(1, dynamicFilters: dynamicFilters != null);
+    return MangaSourceRoutes(source: manifest.sources.single, groups: const [], values: const {}, version: manifest.version);
+  }
+
   @override
   Future<List<MangaPluginFilterDef>> sourceFilters(String instanceId, {Future<void>? cancel}) {
     filterRequests.add(instanceId);
@@ -449,7 +462,10 @@ class _Workspace extends Fake with MangaBatchWrites {
     Future<void>? cancel,
     void Function(MangaAggregateSearchHit)? onResult,
   }) async {
+    final first = scopes.isEmpty;
     scopes.add(instanceIds);
+    aggregateQueries.add(query);
+    searchResult = onResult;
     if (cancel != null) unawaited(cancel.then((_) => searchCancelled = true));
     if (instanceIds!.contains('local')) {
       onResult!(
@@ -469,7 +485,7 @@ class _Workspace extends Fake with MangaBatchWrites {
     await search.future;
     return [
       if (instanceIds.contains('js_99'))
-        if (scopes.length == 1)
+        if (first)
           const MangaAggregateSearchHit(source: _source, error: MangaErrorCode.timeout)
         else
           const MangaAggregateSearchHit(
@@ -507,17 +523,21 @@ class _Workspace extends Fake with MangaBatchWrites {
     this.filters = filters;
     if (cover != null) {
       cursors.add(cursor);
+      catalogQueries.add(query);
       return MangaRemoteCatalogPage(
         items: [MangaRemoteMangaItem(id: cursor ?? '1', title: cursor == null ? '上册' : '下册', cover: cover)],
         nextCursor: cursor == null ? 'opaque-2' : null,
       );
     }
-    return const MangaRemoteCatalogPage(items: []);
+    return MangaRemoteCatalogPage(items: [
+      if (filters['rank'] == 'week') const MangaRemoteMangaItem(id: 'week', title: '本周星图'),
+    ]);
   }
 
   @override
   Future<int> syncSourceManga(String instanceId, MangaRemoteMangaItem item, {bool favorite = true}) async {
     this.favorite = favorite;
+    if (pendingSync case final sync?) await sync.future;
     return 7;
   }
 
@@ -1964,6 +1984,8 @@ void main() {
     await tap(tester, '合成扩展');
     await tap(tester, '图源偏好', tooltip: true);
     final input = find.byWidgetPredicate((w) => w is TextField && w.obscureText);
+    final toggle = find.widgetWithText(CampusSwitchTile, '彩色');
+    expect(tester.widget<CampusSwitchTile>(toggle).value, isFalse);
     expect(input, findsOneWidget);
     expect(find.text('选择译本语言'), findsOneWidget);
     expect(find.text('zh'), findsNothing);
@@ -1974,6 +1996,11 @@ void main() {
     await tap(tester, '日文');
     await tap(tester, '保存');
     expect(workspace.saved, {'auth': 'synthetic-new', 'color': 'true', 'language': 'ja'});
+    await tap(tester, '图源偏好', tooltip: true);
+    expect(tester.widget<CampusSwitchTile>(toggle).value, isTrue);
+    await tap(tester, '彩色');
+    await tap(tester, '保存');
+    expect(workspace.saved, {'auth': 'synthetic-new', 'color': 'false', 'language': 'ja'});
   });
 
   testWidgets('全局搜源即时分组，单源重试不丢其他结果，支持入架和详情', (tester) async {
@@ -2035,17 +2062,18 @@ void main() {
     options: ['week'], optionLabels: {'week': '本周热门'}, hint: '按热度排名',
   );
 
-  testWidgets('全局搜源不预取动态选项，单选图源后点筛选才加载', (tester) async {
+  Future<void> applyDynamicSearch(WidgetTester tester) async {
     workspace.dynamicFilters = Completer<List<MangaPluginFilterDef>>()..complete([dynamicSort]);
-    workspace.search.complete();
     await open(tester);
     await tap(tester, '浏览');
     await tap(tester, '全局搜源', tooltip: true);
     await tester.enterText(find.byType(TextField), '星图');
-    await tap(tester, '搜索', tooltip: true);
+    await tester.tap(find.byTooltip('搜索'));
+    await tester.pump();
     expect(workspace.scopes.single, {'local', 'js_99'});
     await tester.tap(find.text('本地').first);
     await tester.pumpAndSettle();
+    expect(workspace.searchCancelled, isTrue);
     expect(workspace.filterRequests, isEmpty);
     await tap(tester, '筛选');
     expect(workspace.filterRequests, ['js_99']);
@@ -2054,11 +2082,123 @@ void main() {
     await tap(tester, '本周热门');
     await tap(tester, '应用筛选');
     expect(workspace.filters, {'rank': 'week'});
+    expect(find.text('本周星图'), findsOneWidget);
+  }
+
+  testWidgets('全局搜源加载动态定义同帧点加入书架，定义变空仍按当前关键词重搜', (tester) async {
+    await applyDynamicSearch(tester);
+    workspace.search.complete();
+    workspace.search = Completer<void>();
+    workspace.pendingSync = Completer<void>();
+    workspace.dynamicFilters = Completer<List<MangaPluginFilterDef>>();
+    await tester.enterText(find.byType(TextField), ' 新星图 ');
+    await tester.tap(find.text('已筛选'));
+    expect(workspace.filterRequests, ['js_99', 'js_99']);
+    // 不 pump，旧结果的入架按钮还没重建为禁用。
+    await tester.tap(find.text('加入书架').hitTestable());
+    workspace.dynamicFilters!.complete([]);
+    await tester.pump();
+    expect(workspace.favorite, isFalse);
+    expect(find.text('本周星图'), findsNothing);
+    expect(find.text('已筛选'), findsNothing);
+    expect(workspace.aggregateQueries, ['星图', '新星图']);
+    expect(workspace.scopes.last, {'js_99'});
+    workspace.pendingSync!.complete();
+    workspace.search.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('远端星图'), findsOneWidget);
+  });
+
+  testWidgets('全局搜源按需加载动态选项，定义变空时立即撤下旧结果并按当前关键词重搜', (tester) async {
+    await applyDynamicSearch(tester);
     workspace.dynamicFilters = Completer<List<MangaPluginFilterDef>>()..complete([]);
-    await tap(tester, '已筛选');
+    final cancelled = workspace.search;
+    final oldResult = workspace.searchResult!;
+    workspace.search = Completer<void>();
+    await tester.enterText(find.byType(TextField), ' 新星图 ');
+    await tester.tap(find.text('已筛选'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
     expect(find.text('已筛选'), findsNothing);
     expect(find.text('暂无筛选项'), findsOneWidget);
+    expect(find.text('本周星图'), findsNothing);
+    expect(workspace.aggregateQueries, ['星图', '新星图']);
+    expect(workspace.scopes.last, {'js_99'});
+    // 新请求尚无结果，旧回调与旧请求收尾都不能占用同一图源的分组或取消入口。
+    oldResult(const MangaAggregateSearchHit(source: _source, error: MangaErrorCode.timeout));
+    cancelled.complete();
+    await tester.pump();
+    expect(find.byTooltip('取消搜索').hitTestable(), findsOneWidget);
+    expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, '取消')).onPressed, isNotNull);
+    expect(find.text('连接超时，请重试'), findsNothing);
+    expect(find.text('重试'), findsNothing);
+    expect(find.text('远端星图'), findsNothing);
+    workspace.search.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('远端星图'), findsOneWidget);
+    expect(find.byTooltip('取消搜索'), findsNothing);
+    expect(find.text('重试'), findsNothing);
+    await tap(tester, '筛选');
+    expect(workspace.aggregateQueries, hasLength(2));
+    expect(find.text('远端星图'), findsOneWidget);
   });
+
+  for (final empty in [true, false]) {
+    testWidgets('全局搜源${empty ? '动态定义变空' : '手动恢复不限'}且关键词为空时清除分组，不发起空搜索', (tester) async {
+      await applyDynamicSearch(tester);
+      workspace.search.complete();
+      if (empty) workspace.dynamicFilters = Completer<List<MangaPluginFilterDef>>()..complete([]);
+      await tester.enterText(find.byType(TextField), '   ');
+      await tap(tester, '已筛选');
+      if (empty) {
+        expect(find.text('暂无筛选项'), findsOneWidget);
+      } else {
+        await tap(tester, '本周热门');
+        await tap(tester, '不限');
+        await tap(tester, '应用筛选');
+      }
+      expect(find.text('已筛选'), findsNothing);
+      expect(find.text('本周星图'), findsNothing);
+      expect(find.text('星图书库'), findsOneWidget);
+      expect(workspace.aggregateQueries, ['星图']);
+    });
+  }
+
+  for (final global in [true, false]) {
+    testWidgets('${global ? '全局搜源' : '目录'}布尔筛选可单独从开改为关再恢复不限，保留其他筛选', (tester) async {
+      final fields = [
+        _source.filters.single,
+        const MangaPluginFilterDef(id: 'color', label: '彩色', type: MangaPluginFilterType.toggle),
+      ];
+      if (global) {
+        workspace.dynamicFilters = Completer<List<MangaPluginFilterDef>>()..complete(fields);
+        await open(tester, narrow: true);
+        await tap(tester, '浏览');
+        await tap(tester, '全局搜源', tooltip: true);
+        await tap(tester, '本地');
+        await tap(tester, '筛选');
+      } else {
+        await openDynamicFilters(tester);
+        workspace.dynamicFilters!.complete(fields);
+        await tester.pumpAndSettle();
+      }
+      final toggle = find.byType(CampusSegmented<String>);
+      expect(tester.widget<CampusSegmented<String>>(toggle).selected, isEmpty);
+      await tester.tap(find.widgetWithText(CampusMenuField<String>, '不限'));
+      await tester.pumpAndSettle();
+      await tap(tester, '连载');
+      for (final (label, value) in const [('开', 'true'), ('关', 'false'), ('不限', '')]) {
+        await tap(tester, label);
+        await tap(tester, '应用筛选');
+        expect(workspace.filters, {'state': 'ongoing', if (value.isNotEmpty) 'color': value});
+        if (value.isNotEmpty) {
+          await tap(tester, global ? '已筛选' : '筛选', tooltip: !global);
+          expect(tester.widget<CampusSegmented<String>>(toggle).selected, value);
+          expect(find.text('连载'), findsOneWidget);
+        }
+      }
+    });
+  }
 
   testWidgets('无静态筛选的目录按需加载选项，显示说明和选项名，向图源传原始值', (tester) async {
     await openDynamicFilters(tester);
@@ -2088,6 +2228,29 @@ void main() {
     headers: const {'Referer': 'https://example.com/books'},
   );
   const path = 'test/fixtures/manga_native/page.png';
+
+  testWidgets('目录上下翻页只使用已提交的关键词，保留输入框里的新草稿', (tester) async {
+    workspace.enabled = true;
+    workspace.cover = remote;
+    await open(tester);
+    await tap(tester, '浏览');
+    await tap(tester, '合成书库');
+    final field = find.byType(TextField);
+    await tester.enterText(field, ' 星图 ');
+    await tap(tester, '搜索', tooltip: true);
+    await tester.enterText(field, '草稿甲');
+    await tap(tester, '下一页');
+    expect(tester.widget<TextField>(field).controller!.text, '草稿甲');
+    await tester.enterText(field, '草稿乙');
+    await tap(tester, '上一页');
+    expect(tester.widget<TextField>(field).controller!.text, '草稿乙');
+    expect(workspace.catalogQueries, ['', '星图', '星图', '星图']);
+    expect(workspace.cursors, [null, null, 'opaque-2', null]);
+    await tester.showKeyboard(field);
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    expect(workspace.catalogQueries.last, '草稿乙');
+  });
 
   testWidgets('扩展目录透传翻页游标，切页和离页撤销封面，忽略迟到结果', (tester) async {
     workspace.enabled = true;

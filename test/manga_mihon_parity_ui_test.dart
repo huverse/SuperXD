@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -400,8 +401,12 @@ void _settings() {
   });
 
   check('公开书单可以预览，点击查找时先解锁再加载图源和书名', (tester) async {
-    await tester.resolve(runtime.manga.workspace.setMangaPin('57182'));
     const title = '合成星图';
+    const localTitle = '$title续篇';
+    await tester.resolve(runtime.manga.workspace.importImages(
+      [File('test/fixtures/manga_native/page.png')], title: localTitle, chapterName: '第一话',
+    ));
+    await tester.resolve(runtime.manga.workspace.setMangaPin('57182'));
     final card = MangaReadingListShare(
       listTitle: '合成书单',
       items: const [MangaReadingListItem(title: title)],
@@ -418,9 +423,12 @@ void _settings() {
     await pin(tester, '57182');
     await tester.see(find.byType(MangaGlobalSearchPage));
     await tester.see(find.text(title));
+    await tester.see(find.text(localTitle));
+    expect(find.text('已在书架'), findsOneWidget);
     await background(tester);
     await tester.see(find.text('漫画已锁定'));
     expect(find.text(title).hitTestable(), findsNothing);
+    expect(find.text('已在书架').hitTestable(), findsNothing);
   });
 
   check('二次确认设置四位 PIN，短暂切后台保留页面，达到一分钟后须再次解锁', (tester) async {

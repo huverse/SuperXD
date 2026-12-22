@@ -1,9 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/display_orientation.dart';
+import 'package:superxd/domain/font_pack.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
@@ -13,12 +15,16 @@ import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
 import 'package:superxd/toolbox/manga/manga_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 
+import 'form_layout_support.dart';
 import 'manga_ui_support.dart';
+import 'text_fit_support.dart';
 import 'toolbox_test_support.dart';
 
 const _primary = 'primary.example.com';
@@ -179,6 +185,11 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   Future<MangaSourceRouteProbeReport?> tryAutoFailoverRoute(String instanceId, {Future<void>? cancel}) async {
     failovers++;
     if (!settings.autoSwitchFastestRoute || current == _backup) return null;
+    if (waitForCancel) {
+      await cancel!;
+      cancelled++;
+      throw const MangaRemoteException('已取消', code: MangaErrorCode.cancelled);
+    }
     return _report(switched: true);
   }
 
@@ -311,7 +322,9 @@ void main() {
     workspace.waitForCancel = true;
     await routes(tester);
     await tester.tapWhenReady(find.text('全部测速'));
-    await tester.tapWhenReady(find.text('停止'));
+    await tester.see(find.text('停止'));
+    expect(tester.getSemantics(find.text('停止')), isSemantics(hasTapAction: true));
+    await tester.tap(find.text('停止'));
     await tester.see(find.text('全部测速'));
     expect(workspace.cancelled, 1);
     await tester.tapWhenReady(find.text('全部测速'));
@@ -325,6 +338,28 @@ void main() {
     expect(workspace.cancelled, 2);
     expect(workspace.probes, 2);
     expect(workspace.reads, [_primary]);
+  });
+
+  testWidgets('目录超时自动测速时可点停止，取消一次并保留原错误和重试入口', (tester) async {
+    workspace.settings = workspace.settings.copyWith(autoSwitchFastestRoute: true);
+    workspace.failures.add(MangaErrorCode.timeout);
+    workspace.waitForCancel = true;
+    await open(tester, catalog: false);
+    await tester.tapWhenReady(find.text(_source.name));
+    final stop = find.text('停止测速');
+    await tester.see(stop);
+    expect(tester.getSemantics(stop), isSemantics(hasTapAction: true));
+    expect(workspace.failovers, 1);
+    expect(workspace.cancelled, 0);
+    await tester.tap(stop);
+    await tester.see(find.text('重试'));
+    expect(stop, findsNothing);
+    expect(find.text('连接超时，请重试'), findsOneWidget);
+    expect(workspace.cancelled, 1);
+    expect(workspace.failovers, 1);
+    expect(workspace.current, _primary);
+    expect(workspace.reads, [_primary]);
+    expect(workspace.writes, isEmpty);
   });
 
   testWidgets('目录超时只切换一次，切回后再次失败保留重试和测速入口', (tester) async {
@@ -409,5 +444,115 @@ void main() {
     await tester.see(find.byTooltip('图源体检'));
     expect(workspace.cancelled, 1);
     expect(find.text('142 ms'), findsOneWidget);
+  });
+
+  testWidgets('线路状态在八套深浅配色和高对比度下文字清晰，圆点保留延迟分档', (tester) async {
+    double contrast(Color a, Color b) {
+      final x = a.computeLuminance() + .05;
+      final y = b.computeLuminance() + .05;
+      return x > y ? x / y : y / x;
+    }
+
+    for (final palette in [...CampusPalette.values, ...CampusPalette.darkValues]) {
+      final tones = {
+        299: palette.tagColors[2],
+        300: palette.attentionText,
+        900: palette.attentionText,
+        901: palette.danger,
+      };
+      for (final high in [false, true]) {
+        await tester.pumpWidget(MaterialApp(
+          theme: campusTheme(palette: palette),
+          themeAnimationDuration: Duration.zero,
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(highContrast: high),
+            child: child!,
+          ),
+          home: Scaffold(
+            body: Column(children: [
+              for (final ms in tones.keys)
+                MangaRouteHealthBadge(health: MangaRouteHealth.available, rttMs: ms),
+              for (final health in MangaRouteHealth.values)
+                MangaRouteHealthBadge(health: health, statusCode: health == MangaRouteHealth.challengeRequired ? 403 : null),
+            ]),
+          ),
+        ));
+        await tester.pumpAndSettle();
+        for (final badge in tester.widgetList<MangaRouteHealthBadge>(find.byType(MangaRouteHealthBadge))) {
+          final scene = '${palette.id} ${palette.brightness} high=$high ${badge.health} ${badge.rttMs}';
+          final boxes = tester.widgetList<DecoratedBox>(
+            find.descendant(of: find.byWidget(badge), matching: find.byType(DecoratedBox)),
+          );
+          final fill = (boxes.first.decoration as ShapeDecoration).color!;
+          final dot = (boxes.last.decoration as BoxDecoration).color!;
+          expect(fill.a, 1, reason: scene);
+          expect(contrast(dot, fill), greaterThanOrEqualTo(3), reason: scene);
+          if (badge.rttMs != null) expect(dot, tones[badge.rttMs], reason: scene);
+          for (final label in [
+            if (badge.rttMs != null) '${badge.rttMs} ms' else badge.health.label,
+            if (badge.statusCode != null) '403',
+          ]) {
+            final style = tester.renderObject<RenderParagraph>(find.text(label)).text.style!;
+            expect(style.fontSize, CampusFontSize.secondary, reason: scene);
+            expect(style.color!.a, 1, reason: scene);
+            expect(contrast(style.color!, fill), greaterThanOrEqualTo(4.5), reason: scene);
+            if (high) expect(style.color, palette.onSurface, reason: scene);
+          }
+        }
+      }
+    }
+  });
+
+  testWidgets('线路面板在真实字体和窄屏大字下完整展示域名、测速和验证状态', (tester) async {
+    await loadCampusFonts(tester);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final service = MangaService(workspace: workspace, publisher: FakePublisher());
+    addTearDown(service.dispose);
+    for (final family in ['Maple Mono NF CN', fontPacks['serif']!.family]) {
+      for (final width in [320.0, 360.0, 411.0]) {
+        tester.view.physicalSize = Size(width, 720);
+        for (final scale in [1.0, 1.3, 2.0]) {
+          final scene = '$family ${width}dp ×$scale';
+          await tester.pumpWidget(MaterialApp(
+            theme: campusTheme(fontFamily: family),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
+              child: child!,
+            ),
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.bottomCenter,
+                child: MangaRouteSheet(service: service, instanceId: _source.instanceId, sourceName: _source.name),
+              ),
+            ),
+          ));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('全部测速'));
+          await tester.pumpAndSettle();
+          for (final (host, labels) in [
+            (_primary, ['主线路', '当前', '需验证', '403']),
+            (_backup, ['备用线路', '最快', '142 ms']),
+          ]) {
+            final row = find.byKey(ValueKey(('apiHost', host)));
+            await tester.scrollUntilVisible(row, 120);
+            await tester.pumpAndSettle();
+            final rect = tester.getRect(row);
+            expect(rect.height, greaterThanOrEqualTo(kMinInteractiveDimension), reason: scene);
+            for (final label in [host, ...labels]) {
+              final item = find.descendant(of: row, matching: find.text(label));
+              final box = tester.getRect(item);
+              expect(rect.contains(box.topLeft) && rect.contains(box.bottomRight), isTrue, reason: '$scene $label');
+              expect(tester.renderObject<RenderParagraph>(item).didExceedMaxLines, isFalse, reason: '$scene $label');
+            }
+            expect(scanTexts(tester).where((issue) => issue.text == host || labels.contains(issue.text)), isEmpty, reason: scene);
+          }
+          expect(tester.takeException(), isNull, reason: scene);
+          await tester.pumpWidget(const SizedBox.shrink());
+        }
+      }
+    }
+    expect(workspace.writes, isEmpty);
   });
 }
