@@ -4,6 +4,8 @@
 
 # 文件职责
 
+- toolbox_runtime.dart 的 cinemaModePrefStore 与 openAnimeGatewayWorkspace 分开注入。toolbox_module.dart 的 ToolboxShortcut.flag 由路由、侧栏与桌面入口共同核对，关闭后回到所属工具。电影院的两个原分段不变，动漫快捷入口见 cinema/CLAUDE.md。
+
 - 框架：
   - 漫画的图源凭据、追踪授权、WebDAV 凭据和密钥、私有备份、签名仓库、扩展及偏好、私有离线章节与缓存随本工具清除。外部存储只解除绑定。入口与清除提示见 toolbox_catalog.dart，私有下载队列和工作区见 manga/CLAUDE.md。
   - toolbox_runtime.dart：设备级组合根 ToolboxRuntime。卡片分享 shareCard、漫画文件选择器 mangaFilePicker、授权回调 mangaOAuthCallback、验证窗口 mangaChallengeBridge、续读卡 mangaWidget、窗口端口 displayOrientation 与漫画工作区工厂 openMangaWorkspace 由 app_shell.dart 注入，测试可省略。在应用支持目录的 toolbox 子目录下打开 toolbox.db、资源目录与下载目录；组装下载管理、后台传输与文件导出这些公共能力，不替任何工具组装业务对象；跟随前后台恢复下载。注册表由组合根传入，工具服务经 runtime.service 取用、退出时按接口统一关闭，打开失败不留缓存；提供 preparePreloadModules 按注册表 preload 声明在闲时打开服务、warmTextSamples 汇总已就绪 ToolboxWarmable 服务的字形预热样本，避免应用外壳耦合具体工具内部实现。组合根注入的能力：relayUrl（中转地址，只来自构建参数）、shareVideo（分享给好友，为空不显示入口，百宝箱不感知私信）、pickImage 与 pickImages（取图，缓存副本用完必须 discard）、扫码（给了 then 时扫码页直接换成要去的页面）、campusTimetable（本应用课表今天的课，只读，给学习通推断正在上的课；为空当没有课表）、pinShortcut（把工具登记的快捷入口放到桌面，系统不支持或测试时为空，页面据此不显示「添加到桌面」）、cinemaRules 与 versionCode（电影院的片源规则包，中转下发、device 层验签后的载荷，与本机构建号；没配中转时为空）、passes（积分时长券，人工决策见 domain/pass.dart；为空都不拦）、features（功能开关，同百宝箱首页与路由那份，工具里灰度中的一部分按它问，如电影院的解析；为空按各开关 fallback 判定）。

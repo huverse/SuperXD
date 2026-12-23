@@ -36,7 +36,9 @@ import 'package:superxd/domain/festival.dart';
 import 'package:superxd/domain/nearby_radio.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/schedule_store.dart';
+import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+import 'package:superxd/local/cinema_mode_store.dart';
 import 'package:superxd/local/display_settings.dart';
 import 'package:superxd/page/app_update_dialog.dart';
 import 'package:superxd/page/developer_notes_page.dart';
@@ -168,6 +170,11 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     pickImages: pickImagesCopy,
     // 工具与各自的服务都登记在注册表里；代签凭据包与私信共用同一个自建中转，地址同样只从构建参数来。
     catalog: toolboxCatalog,
+    cinemaModePrefStore: FileCinemaModePrefStore.lazy(getApplicationSupportDirectory),
+    openAnimeGatewayWorkspace: () async => openAnimeGatewayWorkspace(
+      await getApplicationSupportDirectory(),
+      network: widget.services.network ?? const OnlineNetworkPolicy(),
+    ),
     openMangaWorkspace: (base, {cacheDirectory}) async => openMangaGatewayWorkspace(
       base,
       externalStorage: DeviceMangaExternalStorage(baseDirectory: base),
@@ -204,6 +211,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     final port? => AppShortcuts(
       port: port,
       tools: _toolbox.modules,
+      features: _toolbox.features,
       pixelRatio: WidgetsBinding.instance.platformDispatcher.views.first.devicePixelRatio,
       cacheDirectory: widget.services.shortcutsCache,
       renderIcons: !campusIsIos && !campusIsOhos,

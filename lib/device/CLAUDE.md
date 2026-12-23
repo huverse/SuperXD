@@ -50,7 +50,7 @@
 - manga_challenge_bridge.dart 在联网模式打开用户确认的 HTTPS 隔离无痕验证窗口，限定声明白名单主机，不支持隔离时拒绝；关闭前仅提取白名单域名会话 Cookie 与 User-Agent 并立即销毁窗口数据区，见 manga_challenge_bridge_test.dart。原生文件见根索引。
 - manga_widget_publisher.dart 经鸿蒙桌面通道独立发布漫画续读卡与打开卡片管理，其它平台跳过。见 manga_widget_test.dart 与 test_schedule.mjs。
 - manga_signed_verifier.dart 限定 SignedContent.mangaPlugin 签名域，首次预览可校验仓库声明的公钥，刷新只用内置或该仓库已固定的公钥。人工决策见类注释，多签与跨域测试见 manga_extension_catalog_test.dart。
-- signed_content.dart：更新清单、开发者的话、灰度配置、电影院片源规则包及教务与漫画插件的签名校验（[人工决策] 在文件头）：信封 {signed: 载荷字节的 base64url, signatures: [{keyId, sig}]}，Ed25519，签名原文 = 内容类型的域前缀（SXD1-release、SXD1-notes、SXD1-rollout、SXD1-cinema、SXD1-eduplugin、SXD1-mangaplugin）+ 载荷字节；trustedSigningKeys 内置教务插件专用公钥及其它公钥及各自能签的内容（发版钥签清单，开发者的话钥签开发者的话、灰度配置与片源规则包，离线备用钥都能签，官方漫画目录当前只认这把钥），任一验过即可；openSignedEnvelope 是外部输入边界。签名与流水线核对在 tool/content_signing.dart（读这张表，私钥对不上就停）；换钥步骤见 CONTRIBUTING.md。签名挡不住冻结与回滚，不加过期时间。
+- signed_content.dart：更新清单、开发者的话、灰度配置、电影院片源规则包及教务、漫画与动漫插件的签名校验（[人工决策] 在文件头）：信封 {signed: 载荷字节的 base64url, signatures: [{keyId, sig}]}，Ed25519，签名原文 = 内容类型的域前缀（SXD1-release、SXD1-notes、SXD1-rollout、SXD1-cinema、SXD1-eduplugin、SXD1-mangaplugin、SXD1-animeplugin）+ 载荷字节；trustedSigningKeys 内置教务插件专用公钥及其它公钥及各自能签的内容（发版钥签清单，开发者的话钥签开发者的话、灰度配置与片源规则包，离线备用钥都能签，官方漫画目录与动漫扩展当前只认这把钥），任一验过即可；openSignedEnvelope 是外部输入边界。签名与流水线核对在 tool/content_signing.dart（读这张表，私钥对不上就停）；换钥步骤见 CONTRIBUTING.md。签名挡不住冻结与回滚，不加过期时间。
 - relay_app_health.dart：RelayAppHealthClient 实现健康回报与新版本反馈的端口 AppHealthClient（人工决策见 domain/app_health.dart）：POST /v1/app/health（另带启动档 launch 与慢帧档 frames，只有档位、没有的不带）与 /v1/app/feedback，免签名、不带任何标识，经 CampusHttp 发，单次 15 秒超时、回复上限 4KB、不重试；204 成功，429 是限流，其余 4xx 记成服务器拒收（健康回报不再重发）。
 - relay_rollout_feed.dart：RelayRolloutFeed 实现灰度配置的拉取端口 RolloutFeed（人工决策见 domain/rollout.dart）：先 GET 自建中转的第 2 版 /v1/app/flags（只有签名信封，开关带条件与参数），中转还没放第 2 版（信封为空）或旧中转回 404 时退回第 1 版 /v1/app/rollout（都免签名、不带任何标识）；第 2 版回复里不签名的 paused（健康回报自动暂停的分批更新）经 decodeRolloutPaused 带进配置，只少提示，经共用请求内核 CampusHttp：单次 15 秒超时、响应上限 64KB、不重试；decodeSignedRolloutConfig 只认 rollout 类信封验签通过的载荷（明文 flags 一律不用），中转还没放过配置时的「空列表不带信封」按空配置处理。11-20 起第 2 版带上次的版本号发条件请求（If-None-Match），304 给出没变，全量回复记下 ETag（人工决策见 domain/rollout.dart 的 RolloutSignals）。
 - relay_cinema_feed.dart：RelayCinemaFeed 取电影院的片源规则包（人工决策见 toolbox/cinema/cinema_service.dart 文件头）：GET 自建中转的 /v1/app/cinema（免签名、不带任何标识），经共用请求内核 CampusHttp（模块 cinema）：单次 15 秒超时、响应上限 512KB、不重试；只认 cinema 类信封验签通过的载荷，中转还没放规则包（信封为空）按拿不到处理；载荷的解析与校验在电影院自己那边。组合根经百宝箱运行时的 cinemaRules 交给电影院。
@@ -71,6 +71,8 @@
 - 权限只在用户操作时申请（打开提醒、点“开启通知”或“准时提醒”），启动时不弹权限。
 
 # 测试
+
+- anime_foundation_test.dart 通过 anime_platform_cases.dart 验证动漫扩展签名域隔离与公钥用途。
 
 - display_orientation_test.dart 验证窗口租约仲裁、异常回滚与隐身计数。方向调用范围见 shell_layout_test.dart，安卓实际截屏需设备验证。
 

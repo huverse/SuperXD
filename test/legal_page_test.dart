@@ -312,13 +312,14 @@ void main() {
         expect(rule.allMatches(extraction).length, 2, reason: 'data_extraction_rules 的云备份与换机迁移都要排除 $prefs');
       }
     }
-    // 本机诊断日志、开发者设置、教务插件与百宝箱（含漫画库、影子库和本地源）同样排除出系统备份与换机迁移。
+    // 本机诊断日志、开发者设置、教务插件与百宝箱（含漫画与动漫工作区）同样排除出系统备份与换机迁移。
     for (final rule in [
       '<exclude domain="external" path="logs/" />',
       '<exclude domain="file" path="logs/" />',
       '<exclude domain="file" path="developer.json" />',
       '<exclude domain="file" path="edu_plugins/" />',
       '<exclude domain="file" path="toolbox/" />',
+      '<exclude domain="root" path="databases/toolbox/anime/" />',
     ]) {
       expect(backup, contains(rule));
       expect(rule.allMatches(extraction).length, 2, reason: 'data_extraction_rules 的云备份与换机迁移都要有 $rule');
@@ -343,6 +344,7 @@ void main() {
       expect(excluded, contains("'$folder'"), reason: 'iOS 漏了排除 $folder');
     }
     expect(excluded, contains('deviceOnly'));
+    expect(excluded, contains("Directory(path.join(support.path, 'toolbox', 'anime'))"));
     expect(main, contains("File(path.join(deviceOnly.path, 'developer.json'))"));
     expect(main, contains("Directory(path.join((external ?? deviceOnly).path, 'logs'))"));
     // 私信库：第一个应用账号沿用的 social.db 与其余账号的 social 文件夹（social/social_spaces.dart），安卓两份规则与 iOS 都排除。
@@ -367,6 +369,8 @@ void main() {
     final excludes = (backupConfig['excludes'] as List<Object?>).cast<String>();
     for (final requiredPath in const [
       '/data/storage/el2/base/files/toolbox/',
+      '/data/storage/el2/base/files/toolbox/anime/',
+      '/data/storage/el2/base/haps/entry/files/toolbox/anime/',
       '/data/storage/el2/base/files/backgroundDownloaderTaskRecords/',
       '/data/storage/el2/base/files/backgroundDownloaderResumeData/',
       '/data/storage/el2/base/files/backgroundDownloaderDatabase/',
@@ -379,6 +383,7 @@ void main() {
       '/data/storage/el2/database/rdb/social/',
       '/data/storage/el2/database/rdb/social.db',
       '/data/storage/el2/database/rdb/toolbox/',
+      '/data/storage/el2/database/rdb/toolbox/anime/',
     ]) {
       expect(excludes, contains(requiredPath), reason: 'backup_config.json 漏排应用级路径 $requiredPath');
     }

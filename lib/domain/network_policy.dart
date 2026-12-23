@@ -52,6 +52,15 @@ enum NetworkService {
   mangaTracker, // 自动上报追踪
   mangaAuto, // 自动更新、下载和后台预取
   mangaSync, // WebDAV 同步
+  // [人工决策-2026-12-23 19:05:06] D5 仅本机只保留用户主动发起的公网 HTTPS 浏览、下载和弹幕。
+  animeBrowse,
+  animeDownload,
+  animeExtensions,
+  animeDanmaku,
+  animeTracker,
+  animeAuto,
+  animeSync,
+  animeWebResolve,
 }
 
 // 联网策略：这项服务现在能不能联网。
@@ -78,6 +87,7 @@ enum NetworkMode { online, local }
 const localModeDenied = {
   NetworkService.appAccount, NetworkService.social, NetworkService.challenge, NetworkService.unlock, NetworkService.festival, NetworkService.appHealth, NetworkService.eduPlugins,
   NetworkService.mangaExtensions, NetworkService.mangaTracker, NetworkService.mangaAuto, NetworkService.mangaSync,
+  NetworkService.animeExtensions, NetworkService.animeTracker, NetworkService.animeAuto, NetworkService.animeSync, NetworkService.animeWebResolve,
 };
 
 bool networkModeAllows(NetworkMode mode, NetworkService service) => mode == NetworkMode.online || !localModeDenied.contains(service);

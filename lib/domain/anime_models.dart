@@ -1,0 +1,674 @@
+enum CinemaMode { normal, anime }
+enum CinemaStartupMode { normal, anime, rememberLast }
+
+enum AnimeEpisodeKind { main, sp, ova, movie, recap, preview, other }
+enum AnimeFollowSort { recent, title, rating, airDate }
+enum AnimeFollowLayout { grid, list }
+enum AnimeSkipMode { off, ask, automatic }
+
+/// 0 是本机「未追番」，不作为收藏类型发给 Bangumi。
+enum AnimeFollowStatus {
+  none(0, '未追番'),
+  watching(3, '在看'),
+  wish(1, '想看'),
+  watched(2, '看过'),
+  onHold(4, '搁置'),
+  dropped(5, '抛弃');
+
+  const AnimeFollowStatus(this.bangumiId, this.label);
+  final int bangumiId;
+  final String label;
+
+  // 未知编号不能按 none 处理，避免同步时错误地移除追番。
+  static AnimeFollowStatus fromBangumiId(int id) => values.firstWhere(
+    (status) => status.bangumiId == id,
+    orElse: () => throw const FormatException('未知的追番状态'),
+  );
+}
+
+/// 内部标识不依赖追踪服务，离线番剧可以没有 Bangumi 编号。
+final class AnimeSubject {
+  const AnimeSubject({
+    required this.subjectId,
+    required this.title,
+    required this.updatedAt,
+    this.bangumiId,
+    this.titleCn = '',
+    this.coverUrl = '',
+    this.summary = '',
+    this.airDate,
+    this.airWeekday = 0,
+    this.rank = 0,
+    this.ratingScore = 0,
+    this.votes = 0,
+    this.votesCount = const {},
+    this.tags = const [],
+    this.aliases = const [],
+    this.totalEpisodes = 0,
+  });
+
+  final String subjectId;
+  final int? bangumiId;
+  final String title;
+  final String titleCn;
+  final String coverUrl;
+  final String summary;
+  final DateTime? airDate;
+
+  /// 周一至周日为 1 至 7，0 代表未知。
+  final int airWeekday;
+  final int rank;
+  final double ratingScore;
+  final int votes;
+
+  /// 评分档位（1 至 10）对应的票数。
+  final Map<String, int> votesCount;
+  final List<String> tags;
+  final List<String> aliases;
+  final int totalEpisodes;
+  final DateTime updatedAt;
+
+  String get displayTitle => titleCn.trim().isEmpty ? title : titleCn;
+
+  Map<String, Object?> toJson() => {
+    'subjectId': subjectId,
+    'bangumiId': ?bangumiId,
+    'title': title,
+    'titleCn': titleCn,
+    'coverUrl': coverUrl,
+    'summary': summary,
+    'airDate': ?airDate?.toUtc().toIso8601String(),
+    'airWeekday': airWeekday,
+    'rank': rank,
+    'ratingScore': ratingScore,
+    'votes': votes,
+    'votesCount': votesCount,
+    'tags': tags,
+    'aliases': aliases,
+    'totalEpisodes': totalEpisodes,
+    'updatedAt': updatedAt.toUtc().toIso8601String(),
+  };
+
+  factory AnimeSubject.fromJson(Map<String, Object?> json) => AnimeSubject(
+    subjectId: json.key('subjectId'),
+    bangumiId: json['bangumiId'] as int?,
+    title: json['title'] as String,
+    titleCn: json['titleCn'] as String,
+    coverUrl: json['coverUrl'] as String,
+    summary: json['summary'] as String,
+    airDate: json['airDate'] == null ? null : json.instant('airDate'),
+    airWeekday: json['airWeekday'] as int,
+    rank: json['rank'] as int,
+    ratingScore: (json['ratingScore'] as num).toDouble(),
+    votes: json['votes'] as int,
+    votesCount: Map<String, int>.unmodifiable(json['votesCount'] as Map<String, Object?>),
+    tags: json.strings('tags'),
+    aliases: json.strings('aliases'),
+    totalEpisodes: json['totalEpisodes'] as int,
+    updatedAt: json.instant('updatedAt'),
+  );
+}
+
+final class AnimeSeason {
+  const AnimeSeason({
+    required this.seasonId,
+    required this.subjectId,
+    this.seasonNumber = 1,
+    this.title = '',
+    this.airDate,
+    this.episodeCount = 0,
+  });
+
+  final String seasonId;
+  final String subjectId;
+  final int seasonNumber;
+  final String title;
+  final DateTime? airDate;
+  final int episodeCount;
+
+  Map<String, Object?> toJson() => {
+    'seasonId': seasonId,
+    'subjectId': subjectId,
+    'seasonNumber': seasonNumber,
+    'title': title,
+    'airDate': ?airDate?.toUtc().toIso8601String(),
+    'episodeCount': episodeCount,
+  };
+
+  factory AnimeSeason.fromJson(Map<String, Object?> json) => AnimeSeason(
+    seasonId: json.key('seasonId'),
+    subjectId: json.key('subjectId'),
+    seasonNumber: json['seasonNumber'] as int,
+    title: json['title'] as String,
+    airDate: json['airDate'] == null ? null : json.instant('airDate'),
+    episodeCount: json['episodeCount'] as int,
+  );
+}
+
+final class AnimeEpisode {
+  const AnimeEpisode({
+    required this.episodeId,
+    required this.subjectId,
+    required this.seasonId,
+    this.kind = AnimeEpisodeKind.main,
+    this.episodeNumber = 0,
+    this.sortOrder = 0,
+    this.title = '',
+    this.titleCn = '',
+    this.bangumiEpisodeId,
+    this.durationMs = 0,
+  });
+
+  final String episodeId;
+  final String subjectId;
+  final String seasonId;
+  final AnimeEpisodeKind kind;
+  final double episodeNumber;
+  final int sortOrder;
+  final String title;
+  final String titleCn;
+  final int? bangumiEpisodeId;
+  final int durationMs;
+
+  Map<String, Object?> toJson() => {
+    'episodeId': episodeId,
+    'subjectId': subjectId,
+    'seasonId': seasonId,
+    'kind': kind.name,
+    'episodeNumber': episodeNumber,
+    'sortOrder': sortOrder,
+    'title': title,
+    'titleCn': titleCn,
+    'bangumiEpisodeId': ?bangumiEpisodeId,
+    'durationMs': durationMs,
+  };
+
+  factory AnimeEpisode.fromJson(Map<String, Object?> json) => AnimeEpisode(
+    episodeId: json.key('episodeId'),
+    subjectId: json.key('subjectId'),
+    seasonId: json.key('seasonId'),
+    kind: AnimeEpisodeKind.values.byName(json['kind'] as String),
+    episodeNumber: (json['episodeNumber'] as num).toDouble(),
+    sortOrder: json['sortOrder'] as int,
+    title: json['title'] as String,
+    titleCn: json['titleCn'] as String,
+    bangumiEpisodeId: json['bangumiEpisodeId'] as int?,
+    durationMs: json['durationMs'] as int,
+  );
+}
+
+final class AnimeFollowQuery {
+  const AnimeFollowQuery({
+    this.status,
+    this.keyword = '',
+    this.sort = AnimeFollowSort.recent,
+    this.offset = 0,
+    this.limit = 50,
+  });
+
+  /// null 查询全部已追番剧。
+  final AnimeFollowStatus? status;
+  final String keyword;
+  final AnimeFollowSort sort;
+  final int offset;
+  final int limit;
+}
+
+final class AnimeFollowRecord {
+  const AnimeFollowRecord({
+    required this.subjectId,
+    required this.status,
+    required this.updatedAt,
+    this.score = 0,
+    this.comment = '',
+    this.tags = const [],
+    this.customGroup = '',
+    this.subject,
+  });
+
+  final String subjectId;
+  final AnimeFollowStatus status;
+  final int score;
+  final String comment;
+  final List<String> tags;
+  final String customGroup;
+  final DateTime updatedAt;
+
+  /// 列表联查的元数据，不在每条追番记录内重复存储。
+  final AnimeSubject? subject;
+
+  AnimeFollowRecord copyWith({
+    AnimeFollowStatus? status,
+    int? score,
+    String? comment,
+    List<String>? tags,
+    String? customGroup,
+    DateTime? updatedAt,
+    AnimeSubject? subject,
+  }) => AnimeFollowRecord(
+    subjectId: subjectId,
+    status: status ?? this.status,
+    score: score ?? this.score,
+    comment: comment ?? this.comment,
+    tags: tags ?? this.tags,
+    customGroup: customGroup ?? this.customGroup,
+    updatedAt: updatedAt ?? this.updatedAt,
+    subject: subject ?? this.subject,
+  );
+
+  Map<String, Object?> toJson() => {
+    'subjectId': subjectId,
+    'status': status.name,
+    'score': score,
+    'comment': comment,
+    'tags': tags,
+    'customGroup': customGroup,
+    'updatedAt': updatedAt.toUtc().toIso8601String(),
+  };
+
+  factory AnimeFollowRecord.fromJson(Map<String, Object?> json, {AnimeSubject? subject}) => AnimeFollowRecord(
+    subjectId: json.key('subjectId'),
+    status: AnimeFollowStatus.values.byName(json['status'] as String),
+    score: json['score'] as int,
+    comment: json['comment'] as String,
+    tags: json.strings('tags'),
+    customGroup: json['customGroup'] as String,
+    updatedAt: json.instant('updatedAt'),
+    subject: subject,
+  );
+}
+
+final class AnimeWatchProgress {
+  const AnimeWatchProgress({
+    required this.subjectId,
+    required this.episodeId,
+    required this.updatedAt,
+    this.sourceId = '',
+    this.roadKey = '',
+    this.episodeNumber = 0,
+    this.episodeTitle = '',
+    this.positionMs = 0,
+    this.durationMs = 0,
+    this.completed = false,
+    this.cutDurationMs = 0,
+    this.subject,
+  });
+
+  final String subjectId;
+  final String episodeId;
+  final String sourceId;
+  final String roadKey;
+  final double episodeNumber;
+  final String episodeTitle;
+  final int positionMs;
+  final int durationMs;
+  final bool completed;
+  final int cutDurationMs;
+  final DateTime updatedAt;
+  final AnimeSubject? subject;
+
+  /// 与普通影院一致，剩余时长同时不超过片长 5% 和三分钟才算看完。
+  static bool isCompleted({required int positionMs, required int durationMs}) {
+    final remaining = durationMs - positionMs;
+    return durationMs > 0 && remaining <= durationMs ~/ 20 && remaining <= 3 * Duration.millisecondsPerMinute;
+  }
+
+  Map<String, Object?> toJson() => {
+    'subjectId': subjectId,
+    'episodeId': episodeId,
+    'sourceId': sourceId,
+    'roadKey': roadKey,
+    'episodeNumber': episodeNumber,
+    'episodeTitle': episodeTitle,
+    'positionMs': positionMs,
+    'durationMs': durationMs,
+    'completed': completed,
+    'cutDurationMs': cutDurationMs,
+    'updatedAt': updatedAt.toUtc().toIso8601String(),
+  };
+
+  factory AnimeWatchProgress.fromJson(Map<String, Object?> json, {AnimeSubject? subject}) => AnimeWatchProgress(
+    subjectId: json.key('subjectId'),
+    episodeId: json.key('episodeId'),
+    sourceId: json['sourceId'] as String,
+    roadKey: json['roadKey'] as String,
+    episodeNumber: (json['episodeNumber'] as num).toDouble(),
+    episodeTitle: json['episodeTitle'] as String,
+    positionMs: json['positionMs'] as int,
+    durationMs: json['durationMs'] as int,
+    completed: json['completed'] as bool,
+    cutDurationMs: json['cutDurationMs'] as int,
+    updatedAt: json.instant('updatedAt'),
+    subject: subject,
+  );
+}
+
+/// 同一季的不同剪辑单独校准。null 表示尚未标记，片头从零开始有效。
+final class AnimeOpEdSegment {
+  const AnimeOpEdSegment({
+    required this.subjectId,
+    required this.seasonId,
+    required this.cutKey,
+    required this.updatedAt,
+    this.opStartMs,
+    this.opEndMs,
+    this.edStartMs,
+    this.edEndMs,
+    this.userCalibrated = false,
+  });
+
+  final String subjectId;
+  final String seasonId;
+  final String cutKey;
+  final int? opStartMs;
+  final int? opEndMs;
+  final int? edStartMs;
+  final int? edEndMs;
+  final bool userCalibrated;
+  final DateTime updatedAt;
+
+  Map<String, Object?> toJson() => {
+    'subjectId': subjectId,
+    'seasonId': seasonId,
+    'cutKey': cutKey,
+    'opStartMs': ?opStartMs,
+    'opEndMs': ?opEndMs,
+    'edStartMs': ?edStartMs,
+    'edEndMs': ?edEndMs,
+    'userCalibrated': userCalibrated,
+    'updatedAt': updatedAt.toUtc().toIso8601String(),
+  };
+
+  factory AnimeOpEdSegment.fromJson(Map<String, Object?> json) => AnimeOpEdSegment(
+    subjectId: json.key('subjectId'),
+    seasonId: json.key('seasonId'),
+    cutKey: json.key('cutKey'),
+    opStartMs: json['opStartMs'] as int?,
+    opEndMs: json['opEndMs'] as int?,
+    edStartMs: json['edStartMs'] as int?,
+    edEndMs: json['edEndMs'] as int?,
+    userCalibrated: json['userCalibrated'] as bool,
+    updatedAt: json.instant('updatedAt'),
+  );
+}
+
+final class AnimeSourceBinding {
+  const AnimeSourceBinding({
+    required this.subjectId,
+    required this.sourceId,
+    required this.sourceSubjectId,
+    required this.updatedAt,
+    this.roadKey = '',
+  });
+
+  final String subjectId;
+  final String sourceId;
+  final String sourceSubjectId;
+  final String roadKey;
+  final DateTime updatedAt;
+
+  Map<String, Object?> toJson() => {
+    'subjectId': subjectId,
+    'sourceId': sourceId,
+    'sourceSubjectId': sourceSubjectId,
+    'roadKey': roadKey,
+    'updatedAt': updatedAt.toUtc().toIso8601String(),
+  };
+
+  factory AnimeSourceBinding.fromJson(Map<String, Object?> json) => AnimeSourceBinding(
+    subjectId: json.key('subjectId'),
+    sourceId: json.key('sourceId'),
+    sourceSubjectId: json.key('sourceSubjectId'),
+    roadKey: json['roadKey'] as String,
+    updatedAt: json.instant('updatedAt'),
+  );
+}
+
+final class AnimeRouteStat {
+  const AnimeRouteStat({
+    required this.sourceId,
+    required this.roadKey,
+    required this.updatedAt,
+    this.successes = 0,
+    this.failures = 0,
+    this.firstFrameMs = 0,
+  });
+
+  final String sourceId;
+  final String roadKey;
+  final int successes;
+  final int failures;
+  final int firstFrameMs;
+  final DateTime updatedAt;
+
+  Map<String, Object?> toJson() => {
+    'sourceId': sourceId,
+    'roadKey': roadKey,
+    'successes': successes,
+    'failures': failures,
+    'firstFrameMs': firstFrameMs,
+    'updatedAt': updatedAt.toUtc().toIso8601String(),
+  };
+
+  factory AnimeRouteStat.fromJson(Map<String, Object?> json) => AnimeRouteStat(
+    sourceId: json.key('sourceId'),
+    roadKey: json.key('roadKey'),
+    successes: json['successes'] as int,
+    failures: json['failures'] as int,
+    firstFrameMs: json['firstFrameMs'] as int,
+    updatedAt: json.instant('updatedAt'),
+  );
+}
+
+final class AnimeDanmakuMap {
+  const AnimeDanmakuMap({
+    required this.subjectId,
+    required this.episodeId,
+    required this.danmakuId,
+    required this.updatedAt,
+    this.provider = '',
+    this.offsetMs = 0,
+  });
+
+  final String subjectId;
+  final String episodeId;
+  final String danmakuId;
+  final String provider;
+  final int offsetMs;
+  final DateTime updatedAt;
+
+  Map<String, Object?> toJson() => {
+    'subjectId': subjectId,
+    'episodeId': episodeId,
+    'danmakuId': danmakuId,
+    'provider': provider,
+    'offsetMs': offsetMs,
+    'updatedAt': updatedAt.toUtc().toIso8601String(),
+  };
+
+  factory AnimeDanmakuMap.fromJson(Map<String, Object?> json) => AnimeDanmakuMap(
+    subjectId: json.key('subjectId'),
+    episodeId: json.key('episodeId'),
+    danmakuId: json.key('danmakuId'),
+    provider: json['provider'] as String,
+    offsetMs: json['offsetMs'] as int,
+    updatedAt: json.instant('updatedAt'),
+  );
+}
+
+final class AnimeShieldRule {
+  const AnimeShieldRule({
+    required this.ruleId,
+    required this.pattern,
+    required this.updatedAt,
+    this.regex = false,
+    this.enabled = true,
+  });
+
+  final String ruleId;
+  final String pattern;
+  final bool regex;
+  final bool enabled;
+  final DateTime updatedAt;
+
+  Map<String, Object?> toJson() => {
+    'ruleId': ruleId,
+    'pattern': pattern,
+    'regex': regex,
+    'enabled': enabled,
+    'updatedAt': updatedAt.toUtc().toIso8601String(),
+  };
+
+  factory AnimeShieldRule.fromJson(Map<String, Object?> json) => AnimeShieldRule(
+    ruleId: json.key('ruleId'),
+    pattern: json.key('pattern'),
+    regex: json['regex'] as bool,
+    enabled: json['enabled'] as bool,
+    updatedAt: json.instant('updatedAt'),
+  );
+}
+
+final class AnimeSearchHistoryItem {
+  const AnimeSearchHistoryItem({required this.keyword, required this.updatedAt});
+
+  final String keyword;
+  final DateTime updatedAt;
+
+  Map<String, Object?> toJson() => {'keyword': keyword, 'updatedAt': updatedAt.toUtc().toIso8601String()};
+
+  factory AnimeSearchHistoryItem.fromJson(Map<String, Object?> json) =>
+      AnimeSearchHistoryItem(keyword: json.key('keyword'), updatedAt: json.instant('updatedAt'));
+}
+
+final class AnimeSettings {
+  const AnimeSettings({
+    this.startupMode = CinemaStartupMode.normal,
+    this.followLayout = AnimeFollowLayout.grid,
+    this.followSort = AnimeFollowSort.recent,
+    this.incognito = false,
+    this.skipMode = AnimeSkipMode.off,
+    this.danmakuEnabled = false,
+    this.danmakuOpacity = 0.8,
+    this.danmakuSpeed = 1,
+    this.danmakuFontSize = 20,
+    this.danmakuArea = 0.5,
+    this.offlineQuotaBytes = defaultOfflineQuotaBytes,
+  });
+
+  // [人工决策-2026-12-23 19:05:06] D8 动漫离线内容独立计量，私有目录默认 8 GiB。
+  static const defaultOfflineQuotaBytes = 8 << 30;
+  final CinemaStartupMode startupMode;
+  final AnimeFollowLayout followLayout;
+  final AnimeFollowSort followSort;
+  final bool incognito;
+  final AnimeSkipMode skipMode;
+  final bool danmakuEnabled;
+  final double danmakuOpacity;
+  final double danmakuSpeed;
+  final double danmakuFontSize;
+  final double danmakuArea;
+  final int offlineQuotaBytes;
+
+  AnimeSettings copyWith({
+    CinemaStartupMode? startupMode,
+    AnimeFollowLayout? followLayout,
+    AnimeFollowSort? followSort,
+    bool? incognito,
+    AnimeSkipMode? skipMode,
+    bool? danmakuEnabled,
+    double? danmakuOpacity,
+    double? danmakuSpeed,
+    double? danmakuFontSize,
+    double? danmakuArea,
+    int? offlineQuotaBytes,
+  }) => AnimeSettings(
+    startupMode: startupMode ?? this.startupMode,
+    followLayout: followLayout ?? this.followLayout,
+    followSort: followSort ?? this.followSort,
+    incognito: incognito ?? this.incognito,
+    skipMode: skipMode ?? this.skipMode,
+    danmakuEnabled: danmakuEnabled ?? this.danmakuEnabled,
+    danmakuOpacity: danmakuOpacity ?? this.danmakuOpacity,
+    danmakuSpeed: danmakuSpeed ?? this.danmakuSpeed,
+    danmakuFontSize: danmakuFontSize ?? this.danmakuFontSize,
+    danmakuArea: danmakuArea ?? this.danmakuArea,
+    offlineQuotaBytes: offlineQuotaBytes ?? this.offlineQuotaBytes,
+  );
+
+  Map<String, Object> toJson() => {
+    'startupMode': startupMode.name,
+    'followLayout': followLayout.name,
+    'followSort': followSort.name,
+    'incognito': incognito,
+    'skipMode': skipMode.name,
+    'danmakuEnabled': danmakuEnabled,
+    'danmakuOpacity': danmakuOpacity,
+    'danmakuSpeed': danmakuSpeed,
+    'danmakuFontSize': danmakuFontSize,
+    'danmakuArea': danmakuArea,
+    'offlineQuotaBytes': offlineQuotaBytes,
+  };
+
+  factory AnimeSettings.fromJson(Map<String, Object?> json) {
+    const defaults = AnimeSettings();
+    T option<T extends Enum>(String key, List<T> values, T fallback) =>
+        values.firstWhere((value) => value.name == json[key], orElse: () => fallback);
+    double positive(String key, double fallback, {double? max}) => switch (json[key]) {
+      num n when n.isFinite && n > 0 && (max == null || n <= max) => n.toDouble(),
+      _ => fallback,
+    };
+
+    return AnimeSettings(
+      startupMode: option('startupMode', CinemaStartupMode.values, defaults.startupMode),
+      followLayout: option('followLayout', AnimeFollowLayout.values, defaults.followLayout),
+      followSort: option('followSort', AnimeFollowSort.values, defaults.followSort),
+      // 无痕状态损坏时阻止历史写入，不能按默认值继续。
+      incognito: switch (json['incognito']) {
+        bool value => value,
+        _ when !json.containsKey('incognito') => defaults.incognito,
+        _ => throw const FormatException('无痕模式设置无效'),
+      },
+      skipMode: option('skipMode', AnimeSkipMode.values, defaults.skipMode),
+      danmakuEnabled: json['danmakuEnabled'] == true,
+      danmakuOpacity: positive('danmakuOpacity', defaults.danmakuOpacity, max: 1),
+      danmakuSpeed: positive('danmakuSpeed', defaults.danmakuSpeed),
+      danmakuFontSize: positive('danmakuFontSize', defaults.danmakuFontSize),
+      danmakuArea: positive('danmakuArea', defaults.danmakuArea, max: 1),
+      offlineQuotaBytes: switch (json['offlineQuotaBytes']) {
+        int n when n > 0 => n,
+        _ => defaultOfflineQuotaBytes,
+      },
+    );
+  }
+}
+
+final class AnimeWorkspaceStats {
+  const AnimeWorkspaceStats({
+    this.watchingCount = 0,
+    this.followCount = 0,
+    this.watchedEpisodes = 0,
+    this.ruleCount = 0,
+    this.cacheBytes = 0,
+  });
+
+  final int watchingCount;
+  final int followCount;
+  final int watchedEpisodes;
+  final int ruleCount;
+  final int cacheBytes;
+}
+
+extension on Map<String, Object?> {
+  String key(String name) => switch (this[name]) {
+    String value when value.trim().isNotEmpty => value,
+    _ => throw FormatException('动漫记录缺少 $name'),
+  };
+
+  List<String> strings(String name) => List<String>.unmodifiable(this[name] as List<Object?>);
+
+  DateTime instant(String name) {
+    final value = DateTime.tryParse(key(name));
+    if (value == null || !value.isUtc) throw FormatException('动漫记录时间无效 $name');
+    return value;
+  }
+}

@@ -28,6 +28,9 @@ abstract interface class FeatureGate {
 // 2026-12-21 起改为默认开启（保留开关作为远程急停）。
 const cinemaParseFlag = FeatureFlag('toolbox.cinema.parse', fallback: true);
 
+// [人工决策-2026-12-23 19:05:06] D11 动漫模式和快捷入口共用开关，开发期默认关闭。
+const animeFlag = FeatureFlag('toolbox.cinema.anime', fallback: false);
+
 // [人工决策-2026-11-22 18:46:09] 百宝箱的「生活」与它的子模块两层灰度（用户选「两层灰度，先给你测」，没选「生活直接上、子模块灰度」「都直接全量」）：
 // 生活的开关 toolbox.life 与每个子模块自己的开关（住理生活是 toolbox.life.zhuli，随子模块登记）都默认关，先在灰度配置里点名给开发者测再放量；
 // 子模块会动真钱（充值、买券、洗浴扣费），不随版本直接发给所有人。生活下面一个看得见的子模块都没有时，生活本身也不出现（toolboxVisible）。
@@ -53,4 +56,4 @@ const panacheFlag = FeatureFlag('toolbox.lab.panache', fallback: true);
 // [人工决策-2026-12-18 17:20:23] 1A 漫画是百宝箱的设备级独立工具，免教务登录；2026-12-21 起改为默认开启（保留开关作为远程急停）。
 const mangaFlag = FeatureFlag('toolbox.manga', fallback: true);
 
-const featureFlags = <FeatureFlag>[cinemaParseFlag, pangguaiFlag, panacheFlag, mangaFlag];
+const featureFlags = <FeatureFlag>[cinemaParseFlag, pangguaiFlag, panacheFlag, mangaFlag, animeFlag];

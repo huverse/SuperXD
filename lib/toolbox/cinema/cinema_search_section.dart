@@ -35,6 +35,7 @@ class CinemaSearchSection extends StatefulWidget {
 class _CinemaSearchSectionState extends State<CinemaSearchSection> {
   late final CinemaService _service = CinemaScope.of(context).service;
   late final _displayOrientation = CinemaScope.of(context).displayOrientation;
+  late final _modeEpoch = CinemaScope.of(context).modeEpoch;
   final _query = TextEditingController();
   // 先用首页准备时读好的，看完回来再重读。
   late List<CinemaHistory> _history = CinemaScope.of(context).history;
@@ -51,6 +52,13 @@ class _CinemaSearchSectionState extends State<CinemaSearchSection> {
   void initState() {
     super.initState();
     _query.addListener(_onQuery);
+    _modeEpoch?.addListener(_leaveNormal);
+  }
+
+  void _leaveNormal() {
+    if (_pendingKeyword == null) return;
+    _generation++;
+    _pendingKeyword = null;
   }
 
   // [人工决策-2026-11-20 22:54:48] 首页三项（用户全选推荐）：清空搜索框（点 × 或删光）就回到「看过的」并中断还没搜完的；
@@ -158,6 +166,7 @@ class _CinemaSearchSectionState extends State<CinemaSearchSection> {
   // [人工决策-2026-11-21 13:37:52] 先用本机记下的别的源（11-21 Codex 总交接第 6.5 节，用户说按最佳实践做）：看的时候把这部片的各个源记在本机
   // （cinema_store.dart 的 title_source，跟着看过的记录删），续播时一起放进片源菜单，记的源坏了直接换，记下的都不行再「找其他片源」联网搜。
   Future<void> _resume(CinemaHistory entry) async {
+    final visit = _modeEpoch?.value;
     final title = CinemaTitle(key: entry.key, name: entry.name, year: '', cover: entry.cover, remarks: '');
     final source = CinemaSourceRef(ruleId: entry.ruleId, source: entry.source, name: entry.name, remarks: '');
     title.addSource(source);
@@ -168,7 +177,7 @@ class _CinemaSearchSectionState extends State<CinemaSearchSection> {
     } catch (error, stack) {
       campusLog('[Cinema] action=title_sources errorType=${error.runtimeType}\n$stack');
     }
-    if (!mounted) return;
+    if (!mounted || visit != _modeEpoch?.value) return;
     final finished = entry.finished;
     await Navigator.push<void>(
       context,
@@ -197,6 +206,7 @@ class _CinemaSearchSectionState extends State<CinemaSearchSection> {
 
   @override
   void dispose() {
+    _modeEpoch?.removeListener(_leaveNormal);
     _cancel?.complete();
     _query.dispose();
     super.dispose();

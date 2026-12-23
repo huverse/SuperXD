@@ -10,7 +10,7 @@ import 'package:superxd/local/network_mode_memory.dart';
 // 联网偏好（人工决策见 lib/domain/network_policy.dart 的 11-16 22:24:59 那条）：本机记录、偏好与策略；私信停下在 social_service_test.dart，
 // 节日在 festival_test.dart，应用账号页在 app_account_test.dart，消息页在 social_ui_test.dart。
 void main() {
-  test('仅本机按登记关闭自动服务、保留手动漫画请求；联网全开', () {
+  test('仅本机按登记关闭自动服务、保留手动漫画和动漫请求；联网全开', () {
     for (final service in NetworkService.values) {
       expect(networkModeAllows(NetworkMode.online, service), isTrue, reason: '$service');
       expect(networkModeAllows(NetworkMode.local, service), !localModeDenied.contains(service), reason: '$service');
@@ -18,10 +18,12 @@ void main() {
     expect(localModeDenied, {
       NetworkService.appAccount, NetworkService.social, NetworkService.challenge, NetworkService.unlock, NetworkService.festival, NetworkService.appHealth, NetworkService.eduPlugins,
       NetworkService.mangaExtensions, NetworkService.mangaTracker, NetworkService.mangaAuto, NetworkService.mangaSync,
+      NetworkService.animeExtensions, NetworkService.animeTracker, NetworkService.animeAuto, NetworkService.animeSync, NetworkService.animeWebResolve,
     });
     for (final kept in [
       NetworkService.edu, NetworkService.appUpdate, NetworkService.appFeedback, NetworkService.diagnostics, NetworkService.rollout, NetworkService.developerNotes,
       NetworkService.mangaBrowse, NetworkService.mangaDownload, NetworkService.mangaRemote,
+      NetworkService.animeBrowse, NetworkService.animeDownload, NetworkService.animeDanmaku,
     ]) {
       expect(networkModeAllows(NetworkMode.local, kept), isTrue, reason: '$kept 仅本机下照常');
     }

@@ -355,7 +355,7 @@ bool toolboxVisible(ToolboxModule module, {UnlockAccess? unlocks, FeatureGate? f
 }
 
 // 路由门禁：路径上哪一层看不见就回到它的上一层（顶层工具回百宝箱首页）；不是工具页面或都看得见时返回空。
-// 路径最后一段不是子模块时是这一层登记的快捷入口，跟着所属模块走。
+// 快捷入口先看所属模块，再看入口自己的开关；关闭时回到所属模块。
 String? toolboxRedirect(List<ToolboxModule> modules, String location, {UnlockAccess? unlocks, FeatureGate? features}) {
   final segments = location.split('/');
   if (segments.length < 3 || segments[1] != 'toolbox') return null;
@@ -367,6 +367,10 @@ String? toolboxRedirect(List<ToolboxModule> modules, String location, {UnlockAcc
     if (module == null) return null;
     if (!toolboxVisible(module, unlocks: unlocks, features: features)) return back;
     back = toolboxPath(module);
+    if (depth == segments.length - 1) {
+      final shortcut = module.shortcuts.where((item) => item.id == segments.last).firstOrNull;
+      if (shortcut != null && !shortcut.visible(features)) return back;
+    }
     level = module.children;
   }
   return null;

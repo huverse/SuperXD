@@ -130,7 +130,8 @@ class _CinemaParseSectionState extends State<CinemaParseSection> {
                   spacing: CampusGap.small,
                   runSpacing: CampusGap.small,
                   children: [
-                    CampusPasteButton(enabled: !_parsing, onPasted: _applyPasted),
+                    // 切到动漫模式时普通页保留输入，鸿蒙系统粘贴按钮须随隐藏的页面撤下。
+                    CampusPasteButton(enabled: !_parsing && TickerMode.valuesOf(context).enabled, onPasted: _applyPasted),
                     FilledButton(
                       style: campusProminent,
                       onPressed: _parsing || _link.text.trim().isEmpty ? null : _parse,

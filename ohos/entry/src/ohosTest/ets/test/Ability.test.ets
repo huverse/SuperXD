@@ -262,16 +262,21 @@ export default function abilityTest(): void {
       const keep = app.filesDir + '/schools_fixture.json';
       const folder = app.filesDir + '/device_only/logs';
       const social = app.databaseDir + '/rdb/social';
+      const animeFiles = app.filesDir + '/toolbox/anime';
+      const animeDatabase = app.databaseDir + '/rdb/toolbox/anime';
       const registry = preferences.getPreferencesSync(app, { name: BACKUP_EXCLUSION_PREFS });
       const vault = preferences.getPreferencesSync(app, { name: 'superxd_test_fixture' });
       const testFile = app.preferencesDir + '/superxd_test_fixture';
-      if (!fs.accessSync(folder)) fs.mkdirSync(folder, true);
-      if (!fs.accessSync(social)) fs.mkdirSync(social, true);
-      for (const path of [keep, folder + '/sample', social + '/nearby.db']) {
+      const directories = [folder, social, animeFiles, animeDatabase];
+      for (const directory of directories) {
+        if (!fs.accessSync(directory)) fs.mkdirSync(directory, true);
+      }
+      for (const path of [keep, folder + '/sample', social + '/nearby.db', animeFiles + '/sample',
+        animeDatabase + '/anime.db', animeDatabase + '/anime.db-wal']) {
         const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
         fs.closeSync(file);
       }
-      registry.putSync(BACKUP_EXCLUSION_KEY, JSON.stringify([folder, social]));
+      registry.putSync(BACKUP_EXCLUSION_KEY, JSON.stringify(directories));
       await registry.flush();
       vault.putSync('test', 'fixture');
       await vault.flush();
@@ -287,8 +292,7 @@ export default function abilityTest(): void {
         checkSandbox();
         const after = JSON.parse(await extension.onRestoreEx({ code: 1, name: 'fixture' }, '')) as Record<string, Object>;
         expect(after['errorCode']).assertEqual(0);
-        expect(fs.accessSync(folder)).assertFalse();
-        expect(fs.accessSync(social)).assertFalse();
+        for (const directory of directories) expect(fs.accessSync(directory)).assertFalse();
         expect(fs.accessSync(testFile)).assertFalse();
         expect(fs.accessSync(keep)).assertTrue();
       } finally {

@@ -23,7 +23,9 @@ enum SignedContent {
   cinema('SXD1-cinema\n'),
   eduPlugin('SXD1-eduplugin\n'),
   // [人工决策-2026-12-18 17:20:23] 2C 漫画脚本独立签名域，专用钥签发前只认离线备用钥。
-  mangaPlugin('SXD1-mangaplugin\n');
+  mangaPlugin('SXD1-mangaplugin\n'),
+  // [人工决策-2026-12-23 19:05:06] D3 动漫扩展使用独立签名域。
+  animePlugin('SXD1-animeplugin\n');
 
   const SignedContent(this.domain);
   final String domain;
@@ -49,7 +51,7 @@ const trustedSigningKeys = [
   // [人工决策-2026-12-03 20:46:23] 教务插件由独立钥匙或离线备用钥签名。
   TrustedSigningKey('eduplugin-2026-12', 'qR6Smg7_bq8cVuDt39L0izPDaWLI85SqozVkxP3tk0g', {SignedContent.eduPlugin}),
   TrustedSigningKey('offline-2026-11', 'tab0o-Uwvm8JQs6WwxnuBKN3fVu4y2txxU-f9eKzs6o', {
-    SignedContent.release, SignedContent.notes, SignedContent.rollout, SignedContent.cinema, SignedContent.eduPlugin, SignedContent.mangaPlugin,
+    SignedContent.release, SignedContent.notes, SignedContent.rollout, SignedContent.cinema, SignedContent.eduPlugin, SignedContent.mangaPlugin, SignedContent.animePlugin,
   }),
 ];
 
