@@ -545,6 +545,97 @@ void main() {
       expect(await File('${output.path}/plugins/${other.sha256}.sxdanime').exists(), isFalse);
     });
 
+    group('跨进程签发', () {
+      late File key;
+
+      setUp(() async {
+        final random = Random.secure();
+        final seed = List.generate(32, (_) => random.nextInt(256));
+        const prefix = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+        key = await File('${root.path}/test.pem').writeAsString(
+          '-----BEGIN PRIVATE KEY-----\n${base64Encode([...prefix, ...seed])}\n-----END PRIVATE KEY-----\n',
+        );
+      });
+
+      Future<List<String>> arguments(int version, {File? previous}) async {
+        final config = await File('${root.path}/config-$version.json').writeAsString(
+          jsonEncode({
+            'repoId': _repo,
+            'version': version,
+            'baseUrl': _base,
+            'publishedAt': _published,
+            if (version == 3)
+              'withdrawn': [
+                {'id': _id, 'version': 1},
+              ],
+          }),
+        );
+        return [
+          '--input',
+          config.path,
+          '--packages',
+          packages.path,
+          '--output',
+          output.path,
+          '--signing-key',
+          key.path,
+          '--third-party',
+          '--key-id',
+          'test-key',
+          if (previous == null) '--first' else ...['--previous', previous.path],
+        ];
+      }
+
+      Future<ProcessResult> sign(List<String> args) =>
+          Process.run('dart', ['tool/anime_catalog.dart', ...args], environment: {'PUB_HOSTED_URL': 'https://pub.dev'});
+
+      Future<void> expectBusy(List<String> args) async {
+        final handle = await File('${output.path}/.catalog.lock').open(mode: FileMode.append);
+        try {
+          await handle.lock(FileLock.exclusive);
+          final result = await sign(args);
+          expect(result.exitCode, 1);
+          expect(result.stderr, contains('无法独占签发目录'));
+        } finally {
+          await handle.close();
+        }
+      }
+
+      test('另一进程持锁时首签和续签均不能落盘，释放后可签发', () async {
+        final first = await arguments(1);
+        await output.create();
+        await expectBusy(first);
+        expect(await catalog.exists(), isFalse);
+        expect(await Directory('${output.path}/plugins').exists(), isFalse);
+        await runAnimeCatalogCommand(first);
+        final original = await catalog.readAsBytes();
+        final second = await arguments(2, previous: catalog);
+        await expectBusy(second);
+        expect(await catalog.readAsBytes(), original);
+        await runAnimeCatalogCommand(second);
+        expect((await inspectAnimeCatalog(await catalog.readAsBytes())).catalog.version, 2);
+      });
+
+      test('同一快照并发续签只有一方提交，旧分支不能覆盖新版或丢失撤回', () async {
+        await runAnimeCatalogCommand(await arguments(1));
+        final first = await catalog.copy('${root.path}/previous.json');
+        final second = await arguments(2, previous: first);
+        final third = await arguments(3, previous: first);
+        final results = await Future.wait([sign(second), sign(third)]);
+        expect(results.map((result) => result.exitCode), unorderedEquals([0, 1]));
+        final rejected = results.singleWhere((result) => result.exitCode == 1);
+        expect(rejected.stderr, anyOf(contains('无法独占签发目录'), contains('--previous')));
+        final winner = results.first.exitCode == 0 ? 2 : 3;
+        final current = (await inspectAnimeCatalog(await catalog.readAsBytes())).catalog;
+        expect(current.version, winner);
+        if (winner == 2) await runAnimeCatalogCommand(await arguments(3, previous: catalog));
+        final latest = await catalog.readAsBytes();
+        expect((await inspectAnimeCatalog(latest)).catalog.plugins.single['withdrawn'], isTrue);
+        await expectLater(runAnimeCatalogCommand(second), throwsFormatException);
+        expect(await catalog.readAsBytes(), latest);
+      });
+    });
+
     test('仅含客户端整数版本的目录可以暂时省略扩展并重新收录', () async {
       final first = await publish(1);
       final payload = await DeviceAnimeSignedVerifier(keys: [signer.trusted]).verify(first);

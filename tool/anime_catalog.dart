@@ -207,8 +207,47 @@ Future<AnimeExtensionCatalog> buildAnimeCatalog({
   return catalog;
 }
 
-// 在同一文件系统暂存。包按摘要逐个复核，最后才替换目录，失败时旧目录仍可使用。
+// POSIX 的文件锁属于进程，工具入口所在的 isolate 还需防止并发重入。
+final _publishing = <String>{};
+
 Future<void> _publish(
+  Directory output,
+  Map<String, File> files,
+  Map<String, Uint8List> icons,
+  Uint8List bytes,
+  Uint8List? previous,
+) async {
+  if (await FileSystemEntity.isLink(p.normalize(output.path))) throw const FormatException('发布目录不能是符号链接');
+  await output.create(recursive: true);
+  final path = await output.resolveSymbolicLinks();
+  // 信封每次都由 rename 替换。锁文件独立且常驻，避免后来的进程锁住另一个文件。
+  final lock = File(p.join(path, '.catalog.lock'));
+  final type = await FileSystemEntity.type(lock.path, followLinks: false);
+  if (type != FileSystemEntityType.notFound && type != FileSystemEntityType.file) {
+    throw const FormatException('签发锁必须是普通文件');
+  }
+  const busy = FormatException('无法独占签发目录，请检查权限或等待其他签发任务结束');
+  if (!_publishing.add(path)) throw busy;
+  RandomAccessFile? handle;
+  try {
+    try {
+      handle = await lock.open(mode: FileMode.append);
+      await handle.lock(FileLock.exclusive);
+    } on FileSystemException {
+      throw busy;
+    }
+    await _publishLocked(Directory(path), files, icons, bytes, previous);
+  } finally {
+    try {
+      await handle?.close();
+    } finally {
+      _publishing.remove(path);
+    }
+  }
+}
+
+// 在同一文件系统暂存。包按摘要逐个复核，最后才替换目录，失败时旧目录仍可使用。
+Future<void> _publishLocked(
   Directory output,
   Map<String, File> files,
   Map<String, Uint8List> icons,
@@ -230,7 +269,7 @@ Future<void> _publish(
   await checkPrevious();
   final plugins = Directory(p.join(output.path, 'plugins'));
   final images = Directory(p.join(output.path, 'icons'));
-  for (final dir in [output, plugins, images]) {
+  for (final dir in [plugins, images]) {
     if (await FileSystemEntity.isLink(p.normalize(dir.path))) throw const FormatException('发布目录不能是符号链接');
     if (dir != images || icons.isNotEmpty) await dir.create(recursive: true);
   }
