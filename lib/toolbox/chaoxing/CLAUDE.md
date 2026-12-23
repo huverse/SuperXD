@@ -44,9 +44,9 @@
     - 二维码签到连续扫码，扫到就提交，过期检查只在取景页提示，过期以提交结果为准、那时再等新码（[人工决策] 在 _scanAndSign）；位置默认与签完问收藏见人工决策；开签前现拍的人脸只给这次用，签好再问存不存。
     - 时间行写「截止 今天 17:45 · 还剩 9 分钟」，一天以内才写还剩多久，弹层开着时每 30 秒自己刷新（_SignWindow）；全部签成功时轻触一次。
   - chaoxing_sign_location.dart：签到弹层里的位置选择（嵌着的地图、位置名称、收藏的选择标签、手动输入与管理收藏）；地图用不了时直接摊开经纬度并写明原因；状态归签到弹层。
-  - chaoxing_map_page.dart：地图选点：嵌在签到弹层里的 ChaoxingInlineMap 与全屏页 ChaoxingMapPage（带着弹层已选的位置打开即选中；favorite 模式给管理收藏添加用，不预选），只经地图端口操作地图。定位回报只在拿来选点时记日志。地图按 GCJ-02 画；默认选中顺序、不画精度圈、系统定位没开的提示（「去打开」经原生 LocationSettings.kt 跳系统定位设置，iOS 的 LocationSettings.swift 只能跳到本应用的设置页）与平面卫星切换见文件内人工决策；地图没加载出来时正中给「重试」。地图可用要构建时带高德 Web 端 key 与安全密钥、在安卓或 iOS 上（chaoxingMapAvailable），没带时不出地图入口。
+  - chaoxing_map_page.dart：地图选点：嵌在签到弹层里的 ChaoxingInlineMap 与全屏页 ChaoxingMapPage（带着弹层已选的位置打开即选中；favorite 模式给管理收藏添加用，不预选），只经地图端口操作地图。定位回报只在拿来选点时记日志。地图按 GCJ-02 画；默认选中顺序、不画精度圈、系统定位没开的提示（「去打开」经原生 LocationSettings.kt / SuperXdLocationPlugin.ets 跳系统定位设置，iOS 的 LocationSettings.swift 只能跳到本应用的设置页）与平面卫星切换见文件内人工决策；地图没加载出来时正中给「重试」。地图可用要构建时带高德 Web 端 key 与安全密钥、在安卓、iOS 或原生鸿蒙上（chaoxingMapAvailable），没带时不出地图入口；鸿蒙端请求 Permission.location 同时涵盖精确与模糊位置并在仅授模糊位置时回退放行，主动点「定位到我」时不复用旧坐标且权限均被拒时提供「去设置」。
   - chaoxing_map_view.dart：地图端口：选点页给出要画成的样子 ChaoxingMapScene（标记、范围圈、平面卫星、定位请求），ChaoxingMapView 按内容比较、只把变了的交给地图（覆盖物重画会闪）；地图回报点按、定位结果（已是 GCJ-02）与加载状态。实现可替换，测试注入假地图。
-  - chaoxing_web_map.dart：端口的网页版实现（[人工决策] 在文件头：删原生高德 SDK、改网页版）：内嵌网页装内置页面 assets/chaoxing_map/map.html（高德 JS API 2.0），经 JS 通道 SuperXdMap 收发 JSON。key 与安全密钥走构建参数 SUPERXD_AMAP_WEB_KEY、SUPERXD_AMAP_WEB_SECRET，不进源码，安全密钥在加载高德脚本前设置。页面装在 https://localhost 下（高德脚本里有 // 开头的地址，取位置要安全上下文），主框架只许停在这一页（chaoxingMapNavigation），页面的内容安全策略只放行 *.amap.com 与图块域名 *.is.autonavi.com；网页消息按外部输入逐项校验（chaoxingMapMessage：只认约定的几种、坐标与精度限范围、字符串限长限字符）。定位走网页的系统定位：安卓网页要位置时只给内置页、且应用已有定位权限才放行（不记住），iOS 用 Info.plist 的使用说明；拿到的 WGS-84 在本机换成 GCJ-02，不发给高德；回到前台时重新开始定位。拖动全归网页（EagerGestureRecognizer）。
+  - chaoxing_web_map.dart：端口的网页版实现（[人工决策] 在文件头：删原生高德 SDK、改网页版）：内嵌网页装内置页面 assets/chaoxing_map/map.html（高德 JS API 2.0），经 JS 通道 SuperXdMap 收发 JSON。key 与安全密钥走构建参数 SUPERXD_AMAP_WEB_KEY、SUPERXD_AMAP_WEB_SECRET，不进源码，安全密钥在加载高德脚本前设置。页面装在 https://localhost 下（高德脚本里有 // 开头的地址，取位置要安全上下文），主框架只许停在这一页（chaoxingMapNavigation），页面的内容安全策略只放行 *.amap.com 与图块域名 *.is.autonavi.com；网页消息按外部输入逐项校验（chaoxingMapMessage：只认约定的几种、坐标与精度限范围、字符串限长限字符）。定位：安卓与 iOS 走网页的系统定位（安卓网页要位置时只给内置页、且应用已有定位权限才放行，不记住；iOS 用 Info.plist 的使用说明）；鸿蒙因 webview_flutter_harmonyos 隔离在覆盖包导致网页定位默认被拒（code=1），改由 ChaoxingOhosLocator 复用原生通道 superxd/location（@kit.LocationKit）先快速取点、粗定位时再补一次高精度细化。拿到的 WGS-84 均在本机换成 GCJ-02，不发给高德；回到前台时按平台恢复定位（安卓/iOS 重新启动网页定位，鸿蒙在尚未取得足够精确结果或本轮失败时补发定位）。拖动全归网页（EagerGestureRecognizer）。
   - chaoxing_code_cells.dart：签到码格子 ChaoxingCodeCells：真正的输入框（EditableText，自己不接点按）藏在格子底下，点格子或缝隙都经 requestKeyboard 叫键盘（键盘被收起后输入框仍聚焦，只 requestFocus 不会再弹）；输错标红保留到重新输入（[人工决策] 在文件头）。
   - chaoxing_gesture_field.dart：手势签到的 3×3 图案输入与获取后的图案预览：用原始指针事件，不走手势竞技场（弹层的拖动关闭抢不走）；画错的图案标红留到下一次按下（[人工决策] 在文件头）。
   - chaoxing_captcha_dialog.dart：滑块验证弹窗，底图上拖缺口块，不通过自动换一张。
@@ -90,7 +90,7 @@
 
 - chaoxing_protocol_test.dart：协议、设备信息与设备码、学校单位、课表推断与坐标转换、人脸公钥与签名、验证码自动找缺口（合成题目 syntheticCaptcha 在 chaoxing_fake_server.dart）。
 - chaoxing_store_test.dart：本机库、上限与升级。chaoxing_batch_test.dart：多人连签的顺序、间隔、停止与强制。
-- chaoxing_map_test.dart：嵌着的地图与全屏选点（假地图：系统定位没开、默认选点跟着变准、范围圈不重画、加载失败重试、卫星图审图号）与网页版的纯逻辑（网页消息校验、导航拦截、页面填参、内置页面的内容安全策略与安全密钥先于脚本）。
+- chaoxing_map_test.dart：嵌着的地图与全屏选点（假地图：系统定位没开、默认选点跟着变准、范围圈不重画、加载失败重试、卫星图审图号、鸿蒙原生定位状态机与权限策略）与网页版的纯逻辑（网页消息校验、导航拦截、页面填参、内置页面的内容安全策略与安全密钥先于脚本）；鸿蒙原生 `SuperXdLocationPlugin.ets` 桥接测试见 `tool/ohos/test_location.mjs`。
 - chaoxing_face_crop_test.dart：鸿蒙取景框比例、旋转、翻转、缩放与确认取消。
 - chaoxing_ui_test.dart：界面流程（登录、各类签到、多人连签、代签导入、群聊、标签、人脸照片、签完问收藏），用 chaoxing_fake_server.dart 与 chaoxing_fake_hub.dart。
 - chaoxing_pack_test.dart、chaoxing_delegate_test.dart：凭据包编解码，两台设备之间的出示与导入（chaoxing_fake_hub.dart 是内存中转）。

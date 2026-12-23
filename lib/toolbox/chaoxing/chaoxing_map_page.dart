@@ -73,20 +73,47 @@ Future<bool> _locationServiceOn() async {
 // #locationLatitude 只出自 Doraemon 2023 年的代码，真实页面上从没见过；按地址的课要靠地理编码，精度不稳又要多一个 SDK 与数据去向。
 // 中文出界回复「不在可签到范围内，距教师指定签到地点X米」照旧认成出界、收紧偏移重试一次（chaoxing_signer.dart）。
 
+Future<PermissionStatus?>? _pendingLocationPermission;
+
+// 合并在途的定位权限申请：permission_handler_harmonyos 拒绝同时发起两次权限申请；
+// 多个入口并发请求时共享同一次原生调用，再由各调用方按自己的意图代次与 explain 决定后续动作与提示。
+Future<PermissionStatus?> _requestLocationPermission() {
+  final pending = _pendingLocationPermission;
+  if (pending != null) return pending;
+  final request = () async {
+    try {
+      if (campusIsOhos) {
+        // 鸿蒙 permission_handler_harmonyos 中 locationWhenInUse 仅申请模糊位置，
+        // location 才同时申请精确与模糊位置；用户仅给模糊位置时仍放行定位。
+        final precise = await Permission.location.request();
+        if (precise.isGranted || precise.isLimited) return precise;
+        final approximate = await Permission.locationWhenInUse.status;
+        return approximate.isGranted || approximate.isLimited ? approximate : precise;
+      }
+      return await Permission.locationWhenInUse.request();
+    } catch (error, stack) {
+      // 权限请求是原生调用，出错就按没有权限处理：照样能点选、选收藏或手输。
+      campusLog('[ChaoxingMap] action=locate errorType=${error.runtimeType}\n$stack');
+      return null;
+    }
+  }();
+  _pendingLocationPermission = request;
+  return request.whenComplete(() {
+    if (identical(_pendingLocationPermission, request)) _pendingLocationPermission = null;
+  });
+}
+
 // 申请定位权限（仅使用期间）。explain 为真（用户点了「定位到我」）时没给就说原因；进签到页的自动申请不打扰。
-Future<bool> _locationPermitted(BuildContext context, {required bool explain}) async {
-  final PermissionStatus status;
-  try {
-    status = await Permission.locationWhenInUse.request();
-  } catch (error, stack) {
-    // 权限请求是原生调用，出错就按没有权限处理：照样能点选、选收藏或手输。
-    campusLog('[ChaoxingMap] action=locate errorType=${error.runtimeType}\n$stack');
-    return false;
-  }
+Future<bool> _locationPermitted(BuildContext context, {required bool explain, bool Function()? stillCurrent}) async {
+  final status = await _requestLocationPermission();
+  if (status == null) return false;
+  if (!(stillCurrent?.call() ?? true)) return false;
   campusLog('[ChaoxingMap] action=locate permission=${status.name} explain=$explain');
   if (status.isGranted || status.isLimited) return true;
   if (explain && context.mounted) {
-    final blocked = status.isPermanentlyDenied;
+    // 鸿蒙 permission_handler_harmonyos 13.0.2 对位置权限拒授仅返回 denied 而不区分永久拒绝；
+    // 主动点击「定位到我」且精确与模糊权限均不可用时同样提供「去设置」（自动申请仍保持静默）。
+    final blocked = status.isPermanentlyDenied || campusIsOhos;
     showCampusToast(
       context,
       blocked ? '定位权限已关闭，可在系统设置里打开，也可以直接点选' : '没有定位权限，可以直接在地图上点选',
@@ -160,6 +187,24 @@ Widget _loadFailed(CampusPalette palette, VoidCallback? onRetry) => Center(
   ),
 );
 
+// 让外部页面（如签到弹层点选收藏、全屏选点返回）同步撤销嵌图正在进行的定位等待，
+// 消除 setState 到下帧 didUpdateWidget 之间旧定位回调覆盖外部选点的窗口。
+final class ChaoxingInlineMapController {
+  VoidCallback? _onExternalSelect;
+  int _externalEpoch = 0;
+
+  void _attach(VoidCallback callback) => _onExternalSelect = callback;
+
+  void _detach(VoidCallback callback) {
+    if (_onExternalSelect == callback) _onExternalSelect = null;
+  }
+
+  void cancelPendingLocate() {
+    _externalEpoch++;
+    _onExternalSelect?.call();
+  }
+}
+
 // 签到弹层里嵌的地图（位置签到默认用它选点，见文件头的人工决策）：点一下地图选点；右上角「定位到我」与「全屏」。
 // 建好就申请定位权限并开始定位；没有选中的位置时，第一次定位结果就是默认选中，之后 30 秒内更准的结果跟着换（自己点过地图就不再覆盖）。
 // 选中的位置从外面变了（选了收藏、全屏页选点）镜头跟过去；本组件报出去的点不再挪镜头，免得点哪儿跳哪儿。
@@ -171,6 +216,7 @@ class ChaoxingInlineMap extends StatefulWidget {
     required this.onExpand,
     this.rangeCenter,
     this.rangeMeters,
+    this.mapController,
     this.backend = const ChaoxingWebMap(),
   });
   final ChaoxingLocation? selected;
@@ -179,6 +225,7 @@ class ChaoxingInlineMap extends StatefulWidget {
   final VoidCallback? onExpand;
   final ChaoxingLocation? rangeCenter;
   final double? rangeMeters;
+  final ChaoxingInlineMapController? mapController;
   final ChaoxingMapBackend backend;
 
   static const height = 240.0;
@@ -189,11 +236,18 @@ class ChaoxingInlineMap extends StatefulWidget {
 
 class _ChaoxingInlineMapState extends State<ChaoxingInlineMap> {
   ChaoxingMapEngine? _map;
-  late final _listener = ChaoxingMapListener(onTap: _onTap, onFix: _onFix, onStatus: _onStatus);
+  late final _listener = ChaoxingMapListener(onTap: _onTap, onFix: _onFix, onStatus: _onStatus, onLocateFailed: _onLocateFailed);
   ChaoxingMapStatus _status = ChaoxingMapStatus.loading;
   bool _initialized = false;
   // 每次要（重新）开始定位就加一（见 ChaoxingMapScene.locateRequest）。
   int _locateRequest = 0;
+  // 页面层定位意图代次：每次新定位、手动点选或外部切选递增，使挂起中的权限/定位开关检查失效。
+  int _locateIntent = 0;
+  int _handledExternalEpoch = 0;
+  int _canceledExternalEpoch = 0;
+  bool _leaving = false;
+  ChaoxingMapPoint? _deferredCameraTarget;
+  late final VoidCallback _externalCancelCallback = _onExternalCancel;
   // 下一次定位结果要不要移镜头并选中：自动申请时只在还没选中位置时要，点「定位到我」时总要；自己点了地图就作罢。
   bool _wantFix = false;
   // 点了「定位到我」还在等结果：按钮原地转圈。
@@ -203,7 +257,7 @@ class _ChaoxingInlineMapState extends State<ChaoxingInlineMap> {
   bool _refining = false;
   Timer? _refineTimer;
   ChaoxingMapFix? _lastFix;
-  ChaoxingMapPoint? _reported;
+  ChaoxingLocation? _reportedLocation;
   double _reportedAccuracy = 0;
   Timer? _fixTimeout;
 
@@ -211,14 +265,52 @@ class _ChaoxingInlineMapState extends State<ChaoxingInlineMap> {
   void initState() {
     super.initState();
     _satellite.addListener(_onMapType);
+    final epoch = widget.mapController?._externalEpoch ?? 0;
+    _handledExternalEpoch = epoch;
+    _canceledExternalEpoch = epoch;
+    widget.mapController?._attach(_externalCancelCallback);
+  }
+
+  void _onExternalCancel() {
+    _canceledExternalEpoch = widget.mapController?._externalEpoch ?? _canceledExternalEpoch;
+    _locateIntent++;
+    _fixTimeout?.cancel();
+    _stopRefining();
+    if (!mounted) return;
+    if (_wantFix || _awaitingFix || _serviceOff) {
+      setState(() {
+        _wantFix = false;
+        _awaitingFix = false;
+        _serviceOff = false;
+      });
+    }
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    if (ModalRoute.of(context)?.isActive == false) {
+      _abandonLocating();
+      return;
+    }
     if (_initialized) return;
     _initialized = true;
     unawaited(_startLocating(explain: false));
+  }
+
+  // 所在路由（如签到弹层）确认退出时同步撤销挂起查询、计时器与原生后续细化，
+  // 覆盖按钮关闭、系统返回、点遮罩与下滑关闭；退场期间新挂载的嵌图也不再自动定位。
+  void _abandonLocating() {
+    if (_leaving) return;
+    _leaving = true;
+    _locateIntent++;
+    _wantFix = false;
+    _awaitingFix = false;
+    _serviceOff = false;
+    _deferredCameraTarget = null;
+    _fixTimeout?.cancel();
+    _stopRefining();
+    _map?.cancelLocate();
   }
 
   void _onMapType() {
@@ -234,44 +326,84 @@ class _ChaoxingInlineMapState extends State<ChaoxingInlineMap> {
   @override
   void didUpdateWidget(ChaoxingInlineMap oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(widget.mapController, oldWidget.mapController)) {
+      oldWidget.mapController?._detach(_externalCancelCallback);
+      final epoch = widget.mapController?._externalEpoch ?? 0;
+      _handledExternalEpoch = epoch;
+      _canceledExternalEpoch = epoch;
+      widget.mapController?._attach(_externalCancelCallback);
+    }
+    final externalEpoch = widget.mapController?._externalEpoch ?? _handledExternalEpoch;
+    final externalChanged = externalEpoch != _handledExternalEpoch;
+    if (externalChanged) _handledExternalEpoch = externalEpoch;
+    final alreadyCancelledByController = externalChanged && externalEpoch == _canceledExternalEpoch;
     final selected = widget.selected;
-    if (selected == null || selected == oldWidget.selected) return;
-    final target = _target(selected);
-    if (target == _reported) return;
-    // 外面换了位置（收藏、全屏选点）：之前等着的定位结果不再覆盖它，也不再跟着变准。
+    if (selected == null) return;
+    if (!externalChanged && identical(selected, oldWidget.selected)) return;
+    // 用对象身份区分自身回传与外部选点（含全屏确认同坐标的新对象），避免同坐标误跳过清理。
+    if (!externalChanged && identical(selected, _reportedLocation)) return;
+    if (alreadyCancelledByController) {
+      // 该次外部切选已在控制器回调中同步取消旧定位；若随后用户又主动点了「定位到我」，
+      // 且尚未因定位关闭停在 _serviceOff，先暂存镜头目标，等新定位失败时再补回，不误伤新定位意图。
+      final target = _target(selected);
+      if ((!_wantFix && !_awaitingFix) || _serviceOff) {
+        _deferredCameraTarget = null;
+        _map?.moveCamera(target, 17);
+      } else {
+        _deferredCameraTarget = target;
+      }
+      return;
+    }
+    // 无控制器兜底路径：取消等待并停止跟随，避免按钮继续转圈并在 15 秒后误报超时。
+    _deferredCameraTarget = null;
+    _locateIntent++;
+    _fixTimeout?.cancel();
     _wantFix = false;
+    _awaitingFix = false;
+    _serviceOff = false;
     _stopRefining();
-    _map?.moveCamera(target, 17);
+    _map?.moveCamera(_target(selected), 17);
   }
 
   @override
   void dispose() {
+    _abandonLocating();
+    widget.mapController?._detach(_externalCancelCallback);
     _satellite.removeListener(_onMapType);
-    _fixTimeout?.cancel();
-    _refineTimer?.cancel();
     super.dispose();
   }
 
   Future<void> _startLocating({required bool explain}) async {
-    if (!await _locationPermitted(context, explain: explain) || !mounted) return;
+    if (_leaving) return;
+    final intent = ++_locateIntent;
+    if (!await _locationPermitted(context, explain: explain, stillCurrent: () => !_leaving && intent == _locateIntent) ||
+        !mounted ||
+        _leaving ||
+        intent != _locateIntent) {
+      return;
+    }
     final known = _lastFix;
-    if (explain && known != null) {
+    // 鸿蒙采用单次原生定位而非持续 watchPosition，主动点「定位到我」必须发起新一轮定位，避免一直选中旧坐标。
+    if (explain && known != null && !campusIsOhos) {
       _startRefining();
       _report(known);
       return;
     }
     final serviceOn = await _locationServiceOn();
-    if (!mounted) return;
+    if (!mounted || _leaving || intent != _locateIntent) return;
+    final map = _map;
     setState(() {
-      _locateRequest++;
+      if (map == null) _locateRequest++;
       _wantFix = explain || widget.selected == null;
       _awaitingFix = explain && serviceOn;
       _serviceOff = !serviceOn;
     });
+    // 地图引擎已建好时同帧同步发起定位，使旧代次回调在下一帧重建前立即失效（无旧细化抢占窗口）。
+    map?.locate();
     if (!explain || !serviceOn) return;
     _fixTimeout?.cancel();
     _fixTimeout = Timer(_slowFix, () {
-      if (!mounted || !_awaitingFix) return;
+      if (!mounted || _leaving || !_awaitingFix || intent != _locateIntent) return;
       campusLog('[ChaoxingMap] action=locate result=slow');
       setState(() => _awaitingFix = false);
       showCampusToast(context, '定位有点慢，可以先在地图上点选');
@@ -280,16 +412,58 @@ class _ChaoxingInlineMapState extends State<ChaoxingInlineMap> {
 
   // 定位会持续回报位置：等着的那一次移镜头并选中；之后只在跟随窗口内、精度更好时换过去，别的不跟着拽，免得打断手动选点。
   void _onFix(ChaoxingMapFix fix) {
-    if (!mounted) return;
+    if (!mounted || _leaving) return;
     _lastFix = fix;
     if (_wantFix) {
       _logFixUsed(fix);
       _startRefining();
       _report(fix);
-    } else if (_refining && fix.accuracy > 0 && fix.accuracy < _reportedAccuracy) {
+    } else if (_refining && chaoxingAccuracyImproved(fix.accuracy, _reportedAccuracy)) {
       _logFixUsed(fix);
       _report(fix);
     }
+  }
+
+  void _onLocateFailed(String code) {
+    if (!mounted || _leaving) return;
+    _fixTimeout?.cancel();
+    final awaiting = _awaitingFix;
+    if (!_wantFix && !awaiting) return;
+    if (code == 'disabled') {
+      setState(() {
+        _awaitingFix = false;
+        _serviceOff = true;
+      });
+      if (_deferredCameraTarget case final target?) {
+        _deferredCameraTarget = null;
+        _map?.moveCamera(target, 17);
+      }
+      return;
+    }
+    setState(() {
+      _wantFix = false;
+      _awaitingFix = false;
+      _serviceOff = false;
+    });
+    if (_deferredCameraTarget case final target?) {
+      _deferredCameraTarget = null;
+      _map?.moveCamera(target, 17);
+    }
+    if (!awaiting) return;
+    if (code == 'denied') {
+      showCampusToast(
+        context,
+        '定位权限已关闭，可在系统设置里打开，也可以直接点选',
+        action: '去设置',
+        onAction: () => unawaited(
+          openAppSettings().then((_) {}, onError: (Object error, StackTrace stack) {
+            campusLog('[ChaoxingMap] action=open_settings errorType=${error.runtimeType}\n$stack');
+          }),
+        ),
+      );
+      return;
+    }
+    showCampusToast(context, '暂时取不到当前位置，可以先在地图上点选');
   }
 
   void _startRefining() {
@@ -305,28 +479,34 @@ class _ChaoxingInlineMapState extends State<ChaoxingInlineMap> {
 
   void _report(ChaoxingMapFix fix) {
     _fixTimeout?.cancel();
+    _deferredCameraTarget = null;
     setState(() {
       _wantFix = false;
       _awaitingFix = false;
       _serviceOff = false;
     });
     _map?.moveCamera(fix.point, 17);
-    _reported = fix.point;
+    final emitted = _gcjLocation(fix.point, '');
+    _reportedLocation = emitted;
     _reportedAccuracy = fix.accuracy;
-    widget.onPicked(_gcjLocation(fix.point, ''));
+    widget.onPicked(emitted);
   }
 
   // 自己点了就以点的为准，迟到的定位结果不再覆盖。
   void _onTap(ChaoxingMapPoint point) {
     if (!mounted) return;
+    _locateIntent++;
+    _deferredCameraTarget = null;
     _fixTimeout?.cancel();
     _stopRefining();
     setState(() {
       _wantFix = false;
       _awaitingFix = false;
+      _serviceOff = false;
     });
-    _reported = point;
-    widget.onPicked(_gcjLocation(point, ''));
+    final emitted = _gcjLocation(point, '');
+    _reportedLocation = emitted;
+    widget.onPicked(emitted);
   }
 
   @override
@@ -342,7 +522,11 @@ class _ChaoxingInlineMapState extends State<ChaoxingInlineMap> {
         : _wantFix
         ? '正在定位…'
         : '点一下地图选签到位置';
-    return SizedBox(
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) _abandonLocating();
+      },
+      child: SizedBox(
       height: ChaoxingInlineMap.height,
       child: ClipRRect(
         borderRadius: BorderRadius.circular(16),
@@ -434,6 +618,7 @@ class _ChaoxingInlineMapState extends State<ChaoxingInlineMap> {
           ],
         ),
       ),
+      ),
     );
   }
 }
@@ -494,11 +679,13 @@ class _ChaoxingMapPageState extends State<ChaoxingMapPage> {
   // 添加收藏时传进来的是最近一个收藏，只当镜头起点，不预选，免得一点就存出一个重复的收藏。
   late ChaoxingMapPoint? _picked = widget.favorite || widget.initial == null ? null : _target(widget.initial);
   ChaoxingMapEngine? _map;
-  late final _listener = ChaoxingMapListener(onTap: _onTap, onFix: _onFix, onStatus: _onStatus);
+  late final _listener = ChaoxingMapListener(onTap: _onTap, onFix: _onFix, onStatus: _onStatus, onLocateFailed: _onLocateFailed);
   ChaoxingMapStatus _status = ChaoxingMapStatus.loading;
   // 点过「定位到我」并拿到权限后开始定位。_wantFix：等下一次定位结果来移镜头并选中（自己点了地图就作罢）；
   // _awaitingFix：按钮原地转圈，最多 15 秒，过了只提示、不停止等待。
   int _locateRequest = 0;
+  int _locateIntent = 0;
+  bool _leaving = false;
   bool _wantFix = false;
   bool _awaitingFix = false;
   Timer? _fixTimeout;
@@ -522,30 +709,51 @@ class _ChaoxingMapPageState extends State<ChaoxingMapPage> {
 
   @override
   void dispose() {
+    _abandonLocating();
     _satellite.removeListener(_onMapType);
-    _fixTimeout?.cancel();
     _label.dispose();
     super.dispose();
+  }
+
+  // 路由确认退出时同步撤销挂起的权限/开关检查、慢提示计时器与原生后续细化，避免退场动画期间继续发起定位或向母页弹过期提示。
+  void _abandonLocating() {
+    if (_leaving) return;
+    _leaving = true;
+    _locateIntent++;
+    _wantFix = false;
+    _awaitingFix = false;
+    _fixTimeout?.cancel();
+    _map?.cancelLocate();
   }
 
   // 全屏页不自动定位：从签到弹层进来时已有选中的位置，要当前位置点「定位到我」（权限规则见文件头的人工决策）。
   // 系统定位关着时给「去打开」，按钮不转圈，打开回来的第一次定位结果照样选中。
   Future<void> _locate() async {
-    if (!await _locationPermitted(context, explain: true) || !mounted) return;
+    if (_leaving) return;
+    final intent = ++_locateIntent;
+    if (!await _locationPermitted(context, explain: true, stillCurrent: () => !_leaving && intent == _locateIntent) ||
+        !mounted ||
+        _leaving ||
+        intent != _locateIntent) {
+      return;
+    }
     final serviceOn = await _locationServiceOn();
-    if (!mounted) return;
+    if (!mounted || _leaving || intent != _locateIntent) return;
+    final map = _map;
     setState(() {
-      _locateRequest++;
+      if (map == null) _locateRequest++;
       _wantFix = true;
       _awaitingFix = serviceOn;
     });
+    // 同 ChaoxingInlineMap：同步触发 locate()，避免旧轮细化在重建前抢占本次主动定位。
+    map?.locate();
     if (!serviceOn) {
       showCampusToast(context, '手机定位没开，可以先在地图上点选', action: '去打开', onAction: _openLocationSettings);
       return;
     }
     _fixTimeout?.cancel();
     _fixTimeout = Timer(_slowFix, () {
-      if (!mounted || !_awaitingFix) return;
+      if (!mounted || _leaving || !_awaitingFix || intent != _locateIntent) return;
       campusLog('[ChaoxingMap] action=locate result=slow');
       setState(() => _awaitingFix = false);
       showCampusToast(context, '定位有点慢，可以先在地图上点选');
@@ -554,7 +762,7 @@ class _ChaoxingMapPageState extends State<ChaoxingMapPage> {
 
   // 定位会持续回报位置；只有点了「定位到我」后的第一次结果移镜头并选中，之后不跟着拽，免得打断手动选点。
   void _onFix(ChaoxingMapFix fix) {
-    if (!mounted || !_wantFix) return;
+    if (!mounted || _leaving || !_wantFix) return;
     _logFixUsed(fix);
     _fixTimeout?.cancel();
     setState(() {
@@ -565,9 +773,39 @@ class _ChaoxingMapPageState extends State<ChaoxingMapPage> {
     _map?.moveCamera(fix.point, 17);
   }
 
+  void _onLocateFailed(String code) {
+    if (!mounted || _leaving || !_awaitingFix) return;
+    _fixTimeout?.cancel();
+    if (code == 'disabled') {
+      setState(() => _awaitingFix = false);
+      showCampusToast(context, '手机定位没开，可以先在地图上点选', action: '去打开', onAction: _openLocationSettings);
+      return;
+    }
+    setState(() {
+      _wantFix = false;
+      _awaitingFix = false;
+    });
+    if (code == 'denied') {
+      showCampusToast(
+        context,
+        '定位权限已关闭，可在系统设置里打开，也可以直接点选',
+        action: '去设置',
+        onAction: () => unawaited(
+          openAppSettings().then((_) {}, onError: (Object error, StackTrace stack) {
+            campusLog('[ChaoxingMap] action=open_settings errorType=${error.runtimeType}\n$stack');
+          }),
+        ),
+      );
+      return;
+    }
+    showCampusToast(context, '暂时取不到当前位置，可以先在地图上点选');
+  }
+
   // 自己点了就以点的为准，迟到的定位结果不再覆盖。
   void _onTap(ChaoxingMapPoint point) {
     if (!mounted) return;
+    _locateIntent++;
+    _fixTimeout?.cancel();
     setState(() {
       _picked = point;
       _wantFix = false;
@@ -579,6 +817,7 @@ class _ChaoxingMapPageState extends State<ChaoxingMapPage> {
     final picked = _picked;
     final label = _label.text.trim();
     if (picked == null || widget.favorite && label.isEmpty) return;
+    _abandonLocating();
     Navigator.pop(context, _gcjLocation(picked, label.isEmpty ? '地图选点' : label));
   }
 
@@ -588,12 +827,19 @@ class _ChaoxingMapPageState extends State<ChaoxingMapPage> {
     final picked = _picked;
     // 落点：老师设的签到点 → 签到弹层里已选的位置 → 全国。
     final start = widget.rangeCenter ?? widget.initial;
-    return Scaffold(
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) _abandonLocating();
+      },
+      child: Scaffold(
       appBar: AppBar(
         title: Text(widget.favorite ? '添加收藏位置' : '在地图上选点'),
         leading: IconButton(
           tooltip: '返回',
-          onPressed: () => Navigator.pop(context),
+          onPressed: () {
+            _abandonLocating();
+            Navigator.pop(context);
+          },
           icon: const CampusIcon(CampusIcons.back),
         ),
         actions: [
@@ -686,6 +932,7 @@ class _ChaoxingMapPageState extends State<ChaoxingMapPage> {
             ),
           ),
         ],
+      ),
       ),
     );
   }
