@@ -14,6 +14,8 @@ import 'package:superxd/page/qr_scan_page.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 
+import 'button_action_support.dart';
+
 // 扫码页（人工决策见 qr_scan_page.dart 与 qr_camera.dart 文件头）。页面测试里没有相机时取景组件报相机打不开，识别结果直接调它的 onCode 喂进去；
 // 取景组件本身用假相机平台（_FakeCamera）吐合成的帧，核对测光、曝光调节、环境暗、点按对焦与切后台。
 Future<GlobalKey<NavigatorState>> _open(WidgetTester tester, QrScanPage page, {void Function(String? raw)? onPop}) async {
@@ -221,6 +223,16 @@ class _TrackingReader implements QrFallbackReader {
 
 void main() {
   group('扫码页', () {
+    testWidgets('读屏点击倍率后相机切到对应档位', (tester) async {
+      final camera = _fakeCamera()..maxZoom = 4;
+      await _open(tester, QrScanPage(accept: (_) => null));
+      tapThroughSemantics(tester, '拉近到 2 倍');
+      await tester.pump();
+      expect(camera.zooms.last, 2);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 1));
+    });
+
     testWidgets('相机开启八秒仍没认出时原地提示；业务拒绝提示优先，切后台与重开重计时', (tester) async {
       _fakeCamera();
       await _open(tester, QrScanPage(accept: (_) => '不是设备码'));

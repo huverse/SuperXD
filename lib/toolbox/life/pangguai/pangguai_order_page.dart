@@ -556,7 +556,7 @@ class _PangguaiOrdersPageState extends State<PangguaiOrdersPage> {
                       Center(
                         child: OutlinedButton.icon(
                           onPressed: _loading ? null : () => unawaited(_next()),
-                          icon: const CampusIcon(CampusIcons.expand),
+                          icon: _loading ? null : const CampusIcon(CampusIcons.expand),
                           label: CampusBusyContent(busy: _loading, label: '加载更多', busyLabel: '读取中'),
                         ),
                       ),

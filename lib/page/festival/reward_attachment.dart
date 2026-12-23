@@ -119,7 +119,7 @@ class _RewardAttachmentState extends State<RewardAttachment> {
     alignment: Alignment.centerLeft,
     child: FilledButton.icon(
       onPressed: _claiming ? null : onPressed,
-      icon: const CampusIcon(CampusIcons.gift),
+      icon: _claiming ? null : const CampusIcon(CampusIcons.gift),
       label: CampusBusyContent(busy: _claiming, label: label, busyLabel: '领取中'),
     ),
   );

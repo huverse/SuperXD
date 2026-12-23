@@ -727,13 +727,13 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
   );
 
   /// 每行固定保留操作槽，忙碌、会话回读和体检都不改变列宽。
-  Widget _row(_Source item, {required bool pinned, bool session = false, bool sessionFailed = false}) {
+  Widget _row(_Source item, {required bool pinned, bool session = false, bool sessionFailed = false, bool readingSession = false}) {
     const glyph = 40.0;
     const slot = kMinInteractiveDimension;
     const latestLabel = '最新';
     final palette = CampusPalette.of(context);
     final text = Theme.of(context).textTheme;
-    final busy = _busy != null;
+    final busy = readingSession || _busy != null;
     final challenge = item.enabled && _service.needsVerification(item.id);
     final latest = item.enabled && !challenge && item.source?.capabilities.contains(MangaPluginCapability.latest) == true;
     final latestColor = busy ? palette.onSurfaceVariant : palette.primary;
@@ -803,7 +803,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
                         anchor, item,
                         pinned: pinned, session: session, sessionFailed: sessionFailed, latest: latest && !inline,
                       ),
-                      icon: _busy == item.id
+                      icon: readingSession || _busy == item.id
                           ? const CampusLoader(size: 20)
                           : CampusIcon(CampusIcons.manage, size: 20, color: palette.onSurfaceVariant),
                     ),
@@ -876,12 +876,20 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
       if (item.id == 'local' || !visible.containsKey(item.id)) return _row(item, pinned: pinned);
       return FutureBuilder<bool>(
         future: _session(item.id),
-        builder: (_, status) => _row(
-          item,
-          pinned: pinned,
-          session: status.connectionState == ConnectionState.waiting ? _saved.contains(item.id) : status.data == true,
-          sessionFailed: status.connectionState == ConnectionState.done && status.hasError,
-        ),
+        builder: (_, status) {
+          final loading = status.connectionState != ConnectionState.done;
+          final saved = loading ? _saved.contains(item.id) : status.data == true;
+          return CampusReloadGuard(
+            loading: loading,
+            child: _row(
+              item,
+              pinned: pinned,
+              session: saved,
+              readingSession: loading && !saved && !status.hasData,
+              sessionFailed: !loading && status.hasError,
+            ),
+          );
+        },
       );
     }
 
@@ -933,23 +941,23 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
       _BrowsePanel(child: FutureBuilder<_Sources>(
         future: _sources,
         builder: (_, snapshot) {
+          final loading = snapshot.connectionState != ConnectionState.done;
           final data = snapshot.data;
           if (data == null) {
             return mangaScrollPlaceholder(
               controller: widget.controller,
-              child: snapshot.hasError
+              child: !loading && snapshot.hasError
                   ? CampusLoadError(message: '无法读取图源', onRetry: _reload)
                   : const CampusLoading(label: '读取图源'),
             );
           }
-          final loading = snapshot.connectionState != ConnectionState.done;
           // FutureBuilder 等待时仍会用旧列表构建一帧。只在最新快照上屏时重读会话、淘汰已移除项。
           if (!loading && _sessionSnapshot != _sources) {
             _sessionSnapshot = _sources;
             _sessions.clear();
             _saved.retainAll(data.items.map((item) => item.id));
           }
-          return mangaReloadGuard(loading: loading, child: _content(data));
+          return CampusReloadGuard(loading: loading, child: _content(data));
         },
       )),
       _BrowsePanel(child: MangaExtensionsPage(
@@ -1006,7 +1014,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              mangaReloadGuard(
+              CampusReloadGuard(
                 loading: _busy != null || _extensionsSelecting,
                 child: MangaTabs(
                   labels: const ['图源', '扩展', '迁移'],

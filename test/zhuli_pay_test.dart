@@ -27,6 +27,7 @@ import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 import 'toolbox_test_support.dart';
+import 'zhuli_test_support.dart';
 
 // 住理生活第三轮：充值与买券（用支付宝付，人工决策见 lib/toolbox/life/zhuli/zhuli_service.dart 文件头）。订单与支付串都是合成的。
 
@@ -43,6 +44,7 @@ String _alipay(String id, String amount) => _payString(jsonEncode({'out_trade_no
 // 假住理：登录、账户、配置、额度、券商品、下单与到账查询；记下每次请求。paidAfter 是第几次查到账时才算到账（为空就一直没到账）。
 class _FakePay {
   final requests = <Uri>[];
+  ZhuliReadRetry? retryRead;
   final valid = <String>{};
   var counter = 0;
   Map<String, Object?> config = {'recharge_enable': 1, 'recharge_display_enable': 1, 'recharge_unenable_desc': '关闭充值', 'alipay_enable': 1, 'bath_enable': 0};
@@ -53,6 +55,7 @@ class _FakePay {
   String? tradeStatus;
   Future<void>? waitLogin;
   Future<void>? waitOrder;
+  Future<void>? waitGoods;
   Future<void>? waitCheck;
   var offline = false;
   var loseCreatedReply = false;
@@ -78,6 +81,7 @@ class _FakePay {
 
   late final client = MockClient((request) async {
     requests.add(request.url);
+    if (retryRead?.path == request.url.path) await retryRead!.respond();
     final query = request.url.queryParameters;
     Map<String, Object?> ok(Object? data) => {'result': true, 'data': zhuliBase64(data is String ? data : jsonEncode(data))};
     Map<String, Object?> fail(String? code, [String? message]) => {'result': false, 'err_msg': code, 'msg': message, 'data': null};
@@ -97,6 +101,7 @@ class _FakePay {
         await waitOrder;
         if (loseCreatedReply) throw http.ClientException('模拟建单回复丢失');
       }
+      if (request.url.path == '/webapi/v1/cash_coupon/get_cash_coupon_app') await waitGoods;
       if (request.url.path == _checkPath) {
         await waitCheck;
         if (offline) throw http.ClientException('模拟断网');
@@ -488,6 +493,27 @@ void main() {
     }
 
     setUp(() => fake = _FakePay());
+
+    for (final shop in [false, true]) {
+      testWidgets('${shop ? '买券' : '充值'}首读失败后重试只显示加载态，不触发付款', (tester) async {
+        final payer = _FakePayer('9000');
+        final service = await signIn(tester, payer);
+        final read = ZhuliReadRetry(shop ? '/webapi/v1/cash_coupon/get_cash_coupon_app' : '/webapi/v1/recharge/list_recharge_quota');
+        fake.retryRead = read;
+        await tester.pumpWidget(MaterialApp(
+          theme: campusTheme(),
+          home: shop ? ZhuliShopPage(service: service, phone: _phone) : ZhuliRechargePage(service: service, phone: _phone),
+        ));
+        await _waitText(tester, '重试');
+        await read.retry(tester);
+        await _waitText(tester, shop ? '购买' : '用支付宝付 ¥20.00');
+        expect(fake.count(read.path), 2);
+        expect(fake.count(_createPath), 0);
+        expect(fake.count(_buyPath), 0);
+        expect(payer.orders, isEmpty);
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
 
     testWidgets('充值关闭与付款时间冲突或金额不是整分时只查原单，尾零金额到账才解锁', (tester) async {
       final payer = _FakePayer('6001');
@@ -963,6 +989,42 @@ void main() {
       await _settle(tester);
       expect(find.text('付款成功'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('买券关闭弹层回读时保留商品和滚动位置，禁止按旧价再次购买', (tester) async {
+      final payer = _FakePayer('9000');
+      final service = await signIn(tester, payer);
+      await tester.binding.setSurfaceSize(const Size(360, 480));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ZhuliShopPage(service: service, phone: _phone)));
+      await _waitText(tester, '购买');
+      final buy = find.text('购买');
+      final scroll = Scrollable.of(tester.element(buy));
+      scroll.position.jumpTo(40);
+      await tester.pumpAndSettle();
+      expect(scroll.position.pixels, 40);
+      await tester.tap(buy);
+      await _waitText(tester, '用支付宝付 ¥100.00');
+      await tester.pumpAndSettle();
+      final hold = Completer<void>();
+      fake.waitGoods = hold.future;
+      await tester.binding.handlePopRoute();
+      await _settle(tester, rounds: 8);
+      expect(fake.count('/webapi/v1/cash_coupon/get_cash_coupon_app'), 2);
+      expect(find.text('合成券'), findsOneWidget);
+      expect(scroll.position.pixels, 40);
+      expect(buy.hitTestable(), findsNothing);
+      expect(tester.getSemantics(buy), isSemantics(hasTapAction: false));
+      await tester.tapAt(tester.getCenter(buy));
+      await tester.pump();
+      expect(find.text('用支付宝付 ¥100.00'), findsNothing);
+      hold.complete();
+      await _settle(tester);
+      expect(Scrollable.of(tester.element(buy)), same(scroll));
+      expect(scroll.position.pixels, 40);
+      expect(buy.hitTestable(), findsOneWidget);
+      expect(fake.count(_buyPath), 0);
+      expect(payer.orders, isEmpty);
     });
 
     testWidgets('买券：只写售价、面额、先用谁与限购，限购买满与售罄不给买；弹层里同样三项、没有使用规则，付款区固定在弹层底部、是提示条锚点，付款后按订单号查券到账', (tester) async {

@@ -11,6 +11,20 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/curve_geometry.dart';
 
+/// 同一份数据回读时保持子树和滚动位置。IgnorePointer 保留读屏文字，移除点击等操作。
+class CampusReloadGuard extends StatelessWidget {
+  const CampusReloadGuard({super.key, required this.loading, required this.child});
+
+  final bool loading;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+    ignoring: loading,
+    child: ExcludeFocus(excluding: loading, child: child),
+  );
+}
+
 class CampusLoader extends StatefulWidget {
   const CampusLoader({
     super.key,

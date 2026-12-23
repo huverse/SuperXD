@@ -352,7 +352,7 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> with WidgetsBindingOb
             running ? _cancel : _busy ? null : _probe, primary: !running, busy: running,
           ),
           const SizedBox(height: CampusGap.small),
-          mangaReloadGuard(
+          CampusReloadGuard(
             loading: _busy,
             child: CampusSwitchTile(
               title: BalancedText('自动切至最快线路', style: text.bodyLarge),

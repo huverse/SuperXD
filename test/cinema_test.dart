@@ -21,6 +21,7 @@ import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interfac
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/feature_flags.dart';
+import 'package:superxd/domain/pass.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -34,6 +35,7 @@ import 'package:superxd/toolbox/cinema/cinema_http.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/cinema_models.dart';
 import 'package:superxd/toolbox/cinema/cinema_page.dart';
+import 'package:superxd/toolbox/cinema/cinema_parse_section.dart';
 import 'package:superxd/toolbox/cinema/cinema_playback_truth.dart';
 import 'package:superxd/toolbox/cinema/cinema_player_controls.dart';
 import 'package:superxd/toolbox/cinema/cinema_player_page.dart';
@@ -42,9 +44,11 @@ import 'package:superxd/toolbox/cinema/cinema_poster.dart';
 import 'package:superxd/toolbox/cinema/cinema_proxy.dart';
 import 'package:superxd/toolbox/cinema/cinema_rule.dart';
 import 'package:superxd/toolbox/cinema/cinema_rule_engine.dart';
+import 'package:superxd/toolbox/cinema/cinema_search_section.dart';
 import 'package:superxd/toolbox/cinema/cinema_service.dart';
 import 'package:superxd/toolbox/cinema/cinema_store.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
+import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 import 'package:superxd/toolbox/toolbox_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
@@ -610,6 +614,17 @@ void main() {
       }
       expect(requests, 0);
       await service.close();
+    });
+
+    test('核对同意期间换源，旧源未授权只报取消', () async {
+      final service = await open(() async => packageBytes());
+      addTearDown(service.close);
+      final rule = (await service.rules()).rules.first;
+      final cancel = Completer<void>();
+      final pending = service.chapters(rule, '7', cancel: cancel.future);
+      cancel.complete();
+      await expectLater(pending, throwsA(isA<http.RequestAbortedException>()));
+      await expectLater(service.chapters(rule, '7'), throwsA(isA<CinemaConsentNeeded>()));
     });
 
     // 11-22 Codex 复核 P1：同一个源换了接口主机或加了境外转发，搜索会重新问，续播与换源取选集却直接发给新地址。
@@ -1666,6 +1681,387 @@ void main() {
 
   // 人工决策见 cinema_page.dart 的 _onQuery 与 _historySlivers、cinema_episodes.dart、cinema_detail_page.dart 的 _onScroll（11-20 只留找片后的界面优化）。
   group('页面', () {
+    testWidgets('首页准备失败后重试立即收起错误和重试按钮', (tester) async {
+      final runtime = _RetryCinemaRuntime();
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: CinemaPage(runtime: runtime)));
+      runtime.attempts.single.completeError(const CinemaRuleException('第一次失败'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重试'));
+      await tester.pump();
+      expect(runtime.attempts, hasLength(2));
+      expect(find.byType(CampusLoading), findsOneWidget);
+      expect(find.byType(CampusLoadError), findsNothing);
+      expect(find.text('重试'), findsNothing);
+      runtime.attempts.last.completeError(const CinemaRuleException('第二次失败'));
+      await tester.pumpAndSettle();
+      expect(find.text('第二次失败'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final edit in ['清空', '改词', '改词再复原']) {
+      testWidgets('同意片源尚未写完时$edit，授权完成后不再搜索旧词', (tester) async {
+        final service = _PendingConsent();
+        await tester.pumpWidget(MaterialApp(
+          theme: campusTheme(),
+          home: Scaffold(
+            body: CinemaScope(
+              service: service,
+              history: const [],
+              busy: (_, _) {},
+              child: const CustomScrollView(slivers: [CinemaSearchSection()]),
+            ),
+          ),
+        ));
+        final field = find.byType(TextField);
+        await tester.enterText(field, '合成片名');
+        await tester.tap(find.text('搜索'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('同意并搜索'));
+        await tester.pumpAndSettle();
+        expect(service.grants, 1);
+        if (edit == '清空') {
+          await tester.tap(find.byTooltip('清空搜索'));
+        } else {
+          await tester.enterText(field, '另一个词');
+          if (edit == '改词再复原') await tester.enterText(field, '合成片名');
+        }
+        service.saved.complete();
+        await tester.pumpAndSettle();
+        expect(service.queries, isEmpty);
+        await tester.enterText(field, '重新提交');
+        await tester.tap(find.text('搜索'));
+        await tester.pumpAndSettle();
+        expect(service.queries, ['重新提交']);
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    Future<_PendingSearch> showPendingSearch(WidgetTester tester, {_CinemaPass? passes}) async {
+      final service = _PendingSearch();
+      final runtime = _SearchRuntime(service, passes);
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: CinemaPage(runtime: runtime)));
+      await tester.pump();
+      await tester.enterText(find.byType(TextField), '甲片');
+      await tester.tap(find.text('搜索'));
+      await tester.idle();
+      await tester.pump();
+      expect(find.text('甲片结果'), findsOneWidget);
+      expect(find.text('还在搜 1 个源'), findsOneWidget);
+      return service;
+    }
+
+    for (final outcome in ['改词', '拒绝', '授权查询失败', '首份快照前失败']) {
+      testWidgets('新词搜索$outcome，立即撤下旧结果与待搜源数', (tester) async {
+        final service = await showPendingSearch(tester);
+        // 上一轮没搜完，搜索按钮仍禁用，键盘可以直接提交新词。
+        await tester.enterText(find.byType(TextField), '乙片');
+        await tester.testTextInput.receiveAction(TextInputAction.search);
+        await tester.pump();
+        expect(service.cancelled, isTrue);
+        void expectCleared() {
+          expect(find.byType(CinemaPosterRow), findsNothing);
+          expect(find.textContaining('还在搜'), findsNothing);
+          expect(find.textContaining('「甲片」'), findsNothing);
+          expect(find.textContaining('「乙片」'), findsNothing);
+        }
+
+        expectCleared();
+        switch (outcome) {
+          case '改词':
+            await tester.enterText(find.byType(TextField), '丙片');
+            service.consent.complete(service.package.rules);
+          case '拒绝':
+            service.consent.complete(service.package.rules);
+            await tester.pumpAndSettle();
+            expect(find.text('使用第三方片源'), findsOneWidget);
+            await tester.tap(find.text('取消'));
+          case '授权查询失败':
+            service.consent.completeError(StateError('授权查询失败'));
+          case '首份快照前失败':
+            service.consent.complete(const []);
+        }
+        await tester.pumpAndSettle();
+        expectCleared();
+        expect(find.text('使用第三方片源'), findsNothing);
+        expect(service.queries, ['甲片', if (outcome == '首份快照前失败') '乙片']);
+        if (outcome == '授权查询失败') expect(find.text('拿不到片源规则，稍后再试'), findsOneWidget);
+        if (outcome == '首份快照前失败') expect(find.text('搜索没完成，稍后再试'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('搜索挂起时被时长券锁定，解锁后可立即切换分段', (tester) async {
+      final passes = _CinemaPass();
+      addTearDown(passes.events.close);
+      final service = await showPendingSearch(tester, passes: passes);
+      await tester.tap(find.text('解析'));
+      await tester.pump();
+      expect(find.text('视频页面地址'), findsNothing);
+      passes.setLocked(true);
+      await tester.pump();
+      expect(find.byType(CinemaSearchSection, skipOffstage: false), findsNothing);
+      expect(find.text('用积分换时长'), findsOneWidget);
+      expect(service.cancelled, isTrue);
+      passes.setLocked(false);
+      await tester.pump();
+      expect(find.text('片名'), findsOneWidget);
+      await tester.tap(find.text('解析'));
+      await tester.pump();
+      expect(find.text('视频页面地址'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    Future<_SwitchService> showSources(WidgetTester tester, {bool waitForStats = false}) async {
+      final service = _SwitchService();
+      if (!waitForStats) service.stats.complete(const {});
+      final title = CinemaTitle(key: 'switch', name: '合成剧', year: '', cover: '', remarks: '')
+        ..addSource(const CinemaSourceRef(ruleId: 'alpha', source: '1', name: '合成剧', remarks: ''))
+        ..addSource(const CinemaSourceRef(ruleId: 'beta', source: '2', name: '合成剧', remarks: ''));
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: CinemaDetailPage(service: service, title: title)));
+      await tester.pump();
+      return service;
+    }
+
+    CampusMenuField<CinemaSourceRef> sourceMenu(WidgetTester tester) => tester.widget<CampusMenuField<CinemaSourceRef>>(find.byType(CampusMenuField<CinemaSourceRef>));
+    FilledButton resumeButton(WidgetTester tester) => tester.widget<FilledButton>(find.widgetWithText(FilledButton, '接着看 旧集'));
+
+    testWidgets('片源菜单展开后统计重排，点原条目仍切到目标片源', (tester) async {
+      final service = await showSources(tester, waitForStats: true);
+      final alpha = sourceMenu(tester).value;
+      await tester.tap(find.byType(CampusMenuField<CinemaSourceRef>));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('另一资源'), findsOneWidget);
+      service.stats.complete({'beta': CinemaSourceStat(okAt: DateTime.utc(2026))});
+      await tester.idle();
+      await tester.pump();
+      expect(sourceMenu(tester).value.ruleId, 'beta');
+      await tester.tap(find.text('合成资源'));
+      await tester.pump();
+      expect(service.requests, ['beta', 'alpha']);
+      service.finish(0, '新集');
+      service.finish(1, '旧集');
+      await tester.pumpAndSettle();
+      expect(sourceMenu(tester).value, same(alpha));
+      expect(find.text('旧集'), findsOneWidget);
+      expect(find.text('新集'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    List<_FakeEngine> recordPlayers() {
+      final players = <_FakeEngine>[];
+      debugCinemaEngineFactory = (kind) {
+        final engine = _FakeEngine(kind);
+        players.add(engine);
+        return engine;
+      };
+      addTearDown(() => debugCinemaEngineFactory = null);
+      return players;
+    }
+
+    // 播放页在转场结束后才开始取选集，加载动画持续出帧。
+    Future<void> enterPlayer(WidgetTester tester) async {
+      await tester.pump();
+      for (var frame = 0; frame < 12; frame++) {
+        await tester.pump(const Duration(milliseconds: 100));
+        final pages = find.byType(CinemaPlayerPage, skipOffstage: false);
+        if (pages.evaluate().isNotEmpty && ModalRoute.of(tester.element(pages))!.animation!.isCompleted) return;
+      }
+      fail('播放页未完成转场');
+    }
+
+    testWidgets('历史先到，点接着看后统计将另一源排首位，播放页按历史源取选集', (tester) async {
+      final players = recordPlayers();
+      final service = await showSources(tester, waitForStats: true);
+      final alpha = sourceMenu(tester).value;
+      await tester.tap(find.text('接着看 旧集'));
+      expect(service.requests, isEmpty);
+      service.stats.complete({'beta': CinemaSourceStat(okAt: DateTime.utc(2026))});
+      await tester.idle();
+      expect(service.requests, ['beta']);
+      service.finish(0, '新集');
+      await enterPlayer(tester);
+      final page = tester.widget<CinemaPlayerPage>(find.byType(CinemaPlayerPage));
+      expect(page.source, same(alpha));
+      expect(page.roads, isNull);
+      expect(service.requests, ['beta', 'alpha']);
+      service.finish(1, '旧集');
+      await tester.pump();
+      expect(players.single.opens.single, ('https://media.example.com/1.mp4', const Duration(minutes: 1)));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('首读期间连点两次接着看只推入一次，复用同一片源的选集', (tester) async {
+      final players = recordPlayers();
+      final service = await showSources(tester);
+      final alpha = sourceMenu(tester).value;
+      await tester.tap(find.text('接着看 旧集'));
+      await tester.tap(find.text('接着看 旧集'));
+      await tester.pump();
+      expect(resumeButton(tester).onPressed, isNull);
+      service.finish(0, '旧集');
+      await enterPlayer(tester);
+      final page = tester.widget<CinemaPlayerPage>(find.byType(CinemaPlayerPage, skipOffstage: false));
+      expect(page.source, same(alpha));
+      expect(page.roads!.single.episodes.single.name, '旧集');
+      expect(service.requests, ['alpha']);
+      expect(players.single.opens.single, ('https://media.example.com/0.mp4', const Duration(minutes: 1)));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('接着看等待期间展开片源菜单，选集返回不越过菜单推入播放页', (tester) async {
+      final service = await showSources(tester);
+      await tester.tap(find.text('接着看 旧集'));
+      await tester.pump();
+      await tester.tap(find.byType(CampusMenuField<CinemaSourceRef>));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('另一资源'), findsOneWidget);
+      service.finish(0, '旧集');
+      await tester.pumpAndSettle();
+      expect(find.byType(CinemaPlayerPage, skipOffstage: false), findsNothing);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(resumeButton(tester).onPressed, isNotNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final cancelFirst in [false, true]) {
+      testWidgets('iOS 接着看等待时打开原生片源菜单，${cancelFirst ? '取消后' : '菜单仍打开时'}选集返回不推入播放页', (tester) async {
+        const nativeUi = MethodChannel('superxd/native_ui');
+        final messenger = tester.binding.defaultBinaryMessenger;
+        final menu = Completer<int?>();
+        var opened = 0;
+        messenger.setMockMethodCallHandler(nativeUi, (call) async {
+          if (call.method != 'menu') return null;
+          opened++;
+          return menu.future;
+        });
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        try {
+          final service = await showSources(tester);
+          expect(resumeButton(tester).onPressed, isNotNull);
+          await tester.tap(find.text('接着看 旧集'));
+          await tester.pump();
+          expect(resumeButton(tester).onPressed, isNull);
+          await tester.tap(find.byType(CampusMenuField<CinemaSourceRef>));
+          await tester.pump();
+          expect(opened, 1);
+          final route = ModalRoute.of(tester.element(find.byType(CinemaDetailPage)))!;
+          expect(route.isCurrent, isTrue);
+          if (cancelFirst) {
+            menu.complete(null);
+            await tester.idle();
+            await tester.pump();
+            expect(resumeButton(tester).onPressed, isNotNull);
+          }
+          service.finish(0, '旧集');
+          await tester.idle();
+          await tester.pump();
+          expect(route.isCurrent, isTrue);
+          expect(find.byType(CinemaPlayerPage, skipOffstage: false), findsNothing);
+          expect(find.text('旧集'), findsOneWidget);
+          if (!cancelFirst) {
+            expect(resumeButton(tester).onPressed, isNull);
+            tester.widget<CinemaEpisodeGrid>(find.byType(CinemaEpisodeGrid)).onPick(0);
+            await tester.idle();
+            expect(route.isCurrent, isTrue);
+            menu.complete(1);
+            await tester.idle();
+            expect(service.requests, ['alpha', 'beta']);
+            service.finish(1, '新集');
+            await tester.pumpAndSettle();
+            expect(find.text('新集'), findsOneWidget);
+          }
+          expect(resumeButton(tester).onPressed, isNotNull);
+          await tester.pumpWidget(const SizedBox());
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+          messenger.setMockMethodCallHandler(nativeUi, null);
+        }
+      });
+    }
+
+    testWidgets('手动换源先于播放统计返回时保留所选源，不重排、不取消也不重取', (tester) async {
+      final service = await showSources(tester, waitForStats: true);
+      expect(service.requests, isEmpty);
+      sourceMenu(tester).onChanged!(sourceMenu(tester).items.last.value);
+      await tester.pump();
+      expect(service.requests, ['beta']);
+      // 按此统计重排会让 beta 变成第一项，已选的下标 1 会指向 alpha。
+      service.stats.complete({'beta': CinemaSourceStat(okAt: DateTime.utc(2026))});
+      await tester.idle();
+      await tester.pump();
+      expect(sourceMenu(tester).items.map((item) => item.label), ['合成资源', '另一资源']);
+      expect(sourceMenu(tester).value.ruleId, 'beta');
+      expect(service.requests, ['beta']);
+      expect(service.cancelled, isEmpty);
+      service.finish(0, '新集');
+      await tester.pumpAndSettle();
+      expect(find.text('新集'), findsOneWidget);
+      expect(service.warmed, ['beta']);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final failed in [false, true]) {
+      testWidgets('首读时点接着看再切源，旧请求晚回${failed ? '失败' : '成功'}不进入播放页', (tester) async {
+        final service = await showSources(tester);
+        expect(service.requests, ['alpha']);
+        final navigator = Navigator.of(tester.element(find.byType(CinemaDetailPage)));
+        expect(resumeButton(tester).onPressed, isNotNull);
+        await tester.tap(find.text('接着看 旧集'));
+        await tester.pump();
+        expect(navigator.canPop(), isFalse);
+        sourceMenu(tester).onChanged!(sourceMenu(tester).items.last.value);
+        await tester.pump();
+        expect(service.requests, ['alpha', 'beta']);
+        expect(service.cancelled, ['alpha']);
+        service.finish(1, '新集');
+        await tester.pumpAndSettle();
+        expect(find.text('新集'), findsOneWidget);
+        if (failed) {
+          service.responses.first.completeError(const CinemaRuleException('旧源失败'));
+        } else {
+          service.finish(0, '旧集');
+        }
+        await tester.idle();
+        expect(navigator.canPop(), isFalse);
+        await tester.pump();
+        expect(service.warmed, ['beta']);
+        expect(find.byType(CinemaPlayerPage), findsNothing);
+        expect(find.text('新集'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('选集页换源等待时撤下旧集，重试期间不能重复提交', (tester) async {
+      final service = await showSources(tester);
+      service.finish(0, '旧集');
+      await tester.pumpAndSettle();
+      expect(find.text('旧集'), findsOneWidget);
+      expect(resumeButton(tester).onPressed, isNotNull);
+      sourceMenu(tester).onChanged!(sourceMenu(tester).items.last.value);
+      await tester.pump();
+      expect(find.byType(CinemaEpisodeGrid), findsNothing);
+      expect(find.byType(CampusLoading), findsOneWidget);
+      expect(resumeButton(tester).onPressed, isNull);
+      service.responses.last.completeError(const CinemaRuleException('读取失败'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重试'));
+      await tester.pump();
+      expect(service.requests, ['alpha', 'beta', 'beta']);
+      expect(find.byType(CampusLoading), findsOneWidget);
+      expect(find.byType(CampusLoadError), findsNothing);
+      expect(find.byType(CinemaEpisodeGrid), findsNothing);
+      expect(resumeButton(tester).onPressed, isNull);
+      service.finish(2, '新集');
+      await tester.pumpAndSettle();
+      expect(find.text('新集'), findsOneWidget);
+      expect(find.text('旧集'), findsNothing);
+      expect(resumeButton(tester).onPressed, isNotNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('选集网格：一格同宽（按这一段最长的集名）、超过 50 集分段只建当前一段、打开停在选中那集的一段、倒序从最后一集起、只有一集不给倒序', (tester) async {
       final picked = <int>[];
       List<CinemaEpisode> episodes(int count) => [for (var index = 0; index < count; index++) CinemaEpisode(name: index == 60 ? '第61集 特别篇' : '第${index + 1}集', url: 'https://media.example.com/$index.mp4')];
@@ -1840,12 +2236,11 @@ void main() {
       final title = CinemaTitle(key: 'movie', name: '合成电影', year: '', cover: '', remarks: '')..addSource(const CinemaSourceRef(ruleId: 'alpha', source: '1', name: '合成电影', remarks: ''));
       await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: CinemaDetailPage(service: service, title: title)));
       await settleUntil(tester, () => find.text('正片').evaluate().isNotEmpty);
-      CampusMenuField<int> menu() => tester.widget<CampusMenuField<int>>(find.byType(CampusMenuField<int>));
-      expect(menu().items, hasLength(1));
+      expect(sourceMenu(tester).items, hasLength(1));
       title.addSource(const CinemaSourceRef(ruleId: 'beta', source: '2', name: '合成电影', remarks: ''));
       await tester.pump();
-      expect([for (final item in menu().items) item.label], ['合成资源', '另一资源']);
-      expect(menu().value, 0);
+      expect([for (final item in sourceMenu(tester).items) item.label], ['合成资源', '另一资源']);
+      expect(sourceMenu(tester).value, same(title.sources.first));
       expect(find.textContaining('2 个源'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
@@ -2717,14 +3112,176 @@ void main() {
       await tester.tap(find.text('解析'));
       await tester.pump();
       expect(find.text('视频页面地址'), findsOneWidget);
+      CinemaScope.of(tester.element(find.byType(CinemaParseSection))).busy(CinemaParseSection.sectionId, true);
+      await tester.pump();
+      await tester.tap(find.text('找片'));
+      await tester.pump();
+      expect(find.text('视频页面地址'), findsOneWidget);
       gate.turn(cinemaParseFlag.id, enabled: false);
       await tester.pump();
       expect(find.text('解析'), findsNothing);
       expect(find.text('视频页面地址'), findsNothing);
       expect(find.text('片名'), findsOneWidget);
+      gate.turn(cinemaParseFlag.id, enabled: true);
+      await tester.pump();
+      expect(find.text('视频页面地址'), findsOneWidget);
+      await tester.tap(find.text('找片'));
+      await tester.pump();
+      expect(find.text('片名'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
   });
+}
+
+class _RetryCinemaRuntime extends ToolboxRuntime {
+  _RetryCinemaRuntime() : super(catalog: toolboxCatalog);
+  final attempts = <Completer<void>>[];
+
+  @override
+  Future<void> initialize() {
+    final attempt = Completer<void>();
+    attempts.add(attempt);
+    return attempt.future;
+  }
+}
+
+class _PendingConsent extends Fake implements CinemaService {
+  final saved = Completer<void>();
+  final queries = <String>[];
+  int grants = 0;
+
+  @override
+  Future<CinemaPackage> usable() async => decodeCinemaPackage(packageBytes());
+
+  @override
+  Future<List<CinemaRule>> unconsentedRules(CinemaPackage package) async => saved.isCompleted ? const [] : package.rules;
+
+  @override
+  Future<void> grantRules(Iterable<CinemaRule> rules) {
+    grants++;
+    return saved.future;
+  }
+
+  @override
+  Stream<CinemaSearchResult> search(String keyword, {Future<void>? cancel, bool fresh = false}) {
+    queries.add(keyword);
+    return const Stream.empty();
+  }
+}
+
+class _SearchRuntime extends ToolboxRuntime {
+  _SearchRuntime(this.cinema, PassAccess? passes) : super(catalog: toolboxCatalog, passes: passes);
+  final CinemaService cinema;
+
+  @override
+  bool get isInitialized => true;
+  @override
+  T? peekService<T extends ToolboxService>(String id) => id == CinemaService.serviceId ? cinema as T : null;
+}
+
+class _CinemaPass extends Fake implements PassAccess {
+  final events = StreamController<void>.broadcast(sync: true);
+  bool _locked = false;
+  void setLocked(bool value) {
+    _locked = value;
+    events.add(null);
+  }
+
+  @override
+  Stream<void> get changes => events.stream;
+  @override
+  bool locked(String id) => _locked;
+  @override
+  PassOffer offer(String id) => PassOffer(id: id, title: '电影院', price: 1, days: 1);
+  @override
+  DateTime? until(String id) => null;
+  @override
+  bool get canBuy => false;
+  @override
+  Future<void> refresh({bool force = false}) async {}
+}
+
+class _PendingSearch extends Fake implements CinemaService {
+  final queries = <String>[];
+  final consent = Completer<List<CinemaRule>>();
+  var cancelled = false;
+
+  @override
+  final CinemaPackage package = decodeCinemaPackage(packageBytes());
+  @override
+  List<CinemaHistory> peekHistory() => const [];
+  @override
+  Future<CinemaPackage> rules({bool force = false}) async => package;
+  @override
+  Future<CinemaPackage> usable() async => package;
+  @override
+  Future<List<CinemaRule>> unconsentedRules(CinemaPackage package) =>
+      queries.isEmpty ? Future.value(const <CinemaRule>[]) : consent.future;
+
+  @override
+  Stream<CinemaSearchResult> search(String keyword, {Future<void>? cancel, bool fresh = false}) async* {
+    queries.add(keyword);
+    if (queries.length > 1) throw StateError('首份快照前失败');
+    final title = CinemaTitle(key: 'first', name: '甲片结果', year: '', cover: '', remarks: '')
+      ..addSource(const CinemaSourceRef(ruleId: 'alpha', source: '1', name: '甲片结果', remarks: ''));
+    yield CinemaSearchResult(titles: [title], failures: const [], pending: 1);
+    await cancel;
+    cancelled = true;
+  }
+}
+
+class _SwitchHistory extends Fake implements CinemaStore {
+  @override
+  Future<CinemaHistory?> historyOf(String key, DateTime now) async =>
+      CinemaHistory(key: key, name: '合成剧', cover: '', ruleId: 'alpha', source: '1', road: 0, episode: 0, episodeName: '旧集', position: const Duration(minutes: 1), duration: const Duration(minutes: 30), updatedAt: now.toUtc());
+}
+
+// 单独控制统计和各次选集回复的顺序。收到取消后仍允许回包，验证页面自行丢弃旧结果。
+class _SwitchService extends Fake implements CinemaService {
+  final _rules = decodeCinemaPackage(packageBytes()).rules;
+  final stats = Completer<Map<String, CinemaSourceStat>>();
+  final requests = <String>[];
+  final responses = <Completer<List<CinemaRoad>>>[];
+  final cancelled = <String>[];
+  final warmed = <String>[];
+
+  @override
+  final store = _SwitchHistory();
+
+  @override
+  String? enginePreference;
+
+  @override
+  Future<CinemaPlayable> playable(String url, {CinemaRule? rule, bool playlist = false, bool fresh = false, Future<void>? cancel}) async =>
+      CinemaPlayable(uri: Uri.parse(url), headers: const {});
+
+  @override
+  void release(CinemaPlayable playable) {}
+
+  @override
+  CinemaRule? rule(String id) => _rules.firstWhere((rule) => rule.id == id);
+
+  @override
+  Map<String, CinemaSourceStat> get knownStats => const {};
+
+  @override
+  Future<Map<String, CinemaSourceStat>> sourceStats() => stats.future;
+
+  @override
+  Future<List<CinemaRoad>> chapters(CinemaRule rule, String source, {bool fresh = false, Future<void>? cancel, (DateTime, List<CinemaRoad>)? carried}) {
+    requests.add(rule.id);
+    unawaited(cancel?.then((_) => cancelled.add(rule.id)));
+    final response = Completer<List<CinemaRoad>>();
+    responses.add(response);
+    return response.future;
+  }
+
+  void finish(int index, String name) => responses[index].complete([
+    CinemaRoad(name: '线路', episodes: [CinemaEpisode(name: name, url: 'https://media.example.com/$index.mp4')]),
+  ]);
+
+  @override
+  Future<void> warm(String url, {CinemaRule? rule, Future<void>? cancel}) async => warmed.add(rule!.id);
 }
 
 class _RealHttp extends HttpOverrides {}

@@ -553,6 +553,7 @@ class _ReviewCardState extends State<_ReviewCard> {
       final items = snapshot.data?.items ?? const [];
       final offset = snapshot.data?.offset ?? _offset;
       final loaded = snapshot.connectionState == ConnectionState.done;
+      if (!loaded && items.isEmpty) return const CampusLoading(label: '读取待审项目', inline: true);
       if (items.isEmpty && !snapshot.hasError) return const SizedBox.shrink();
       final card = CampusSurface(
         margin: const EdgeInsets.only(top: CampusGap.medium),
@@ -597,7 +598,7 @@ class _ReviewCardState extends State<_ReviewCard> {
           ],
         ),
       );
-      return mangaReloadGuard(loading: !loaded || _saving, child: card);
+      return CampusReloadGuard(loading: !loaded || _saving, child: card);
     },
   );
 }

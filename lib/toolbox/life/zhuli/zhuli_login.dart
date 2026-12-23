@@ -386,7 +386,7 @@ class _ZhuliResetPageState extends State<ZhuliResetPage> {
                           valueListenable: _wait,
                           builder: (context, wait, _) => OutlinedButton.icon(
                             onPressed: busy || wait > 0 ? null : () => unawaited(_send()),
-                            icon: const CampusIcon(CampusIcons.messages),
+                            icon: _sending ? null : const CampusIcon(CampusIcons.messages),
                             label: CampusBusyContent(busy: _sending, label: wait > 0 ? '$wait 秒后重发' : '获取验证码', busyLabel: '发送中'),
                           ),
                         ),

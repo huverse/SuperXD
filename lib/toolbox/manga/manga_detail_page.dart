@@ -574,10 +574,8 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     if (!_busy && !_mutating) unawaited(_load(silent: true));
   }
 
-  Widget _offlineRetryButton() => CampusGlassCircleButton(
-    size: 44,
+  Widget _offlineRetryButton() => CampusRefreshButton(
     label: '刷新离线状态',
-    icon: const CampusIcon(CampusIcons.sync),
     onPressed: _busy ? null : _retryOffline,
   );
 
@@ -1333,22 +1331,16 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
             if (book != null && _offlineUncertain)
               _offlineRetryButton()
             else if (book != null && _connected)
-              CampusGlassCircleButton(
+              CampusRefreshButton(
                 label: _refreshing ? '刷新中' : '刷新章节',
-                size: 44,
                 busy: _refreshing,
-                onPressed: _busy || _batch || _refreshing ? null : () => _refresh(book),
-                icon: const CampusIcon(CampusIcons.sync),
+                onPressed: _busy || _batch ? null : () => _refresh(book),
               ),
             if (book != null)
-              Builder(
-                builder: (anchor) => CampusGlassCircleButton(
-                  size: 44,
-                  busy: _busy && !_refreshing,
-                  icon: const CampusIcon(CampusIcons.manage),
-                  label: _busy ? '处理中' : '漫画操作',
-                  onPressed: _busy || _batch ? null : () => _menu(anchor, book),
-                ),
+              CampusMenuButton(
+                busy: _busy && !_refreshing,
+                label: _busy ? '处理中' : '漫画操作',
+                onOpen: _busy || _batch ? null : (anchor) => _menu(anchor, book),
               ),
             const SizedBox(width: CampusGap.small),
           ],

@@ -146,7 +146,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
       widget.service.extensionUpdates.value != null ||
       widget.service.extensionToggles.value != null;
 
-  // 顶栏不在正文的 mangaReloadGuard 内。旧回调也要复核，回读时仍可关闭多选。
+  // 顶栏不在正文的 CampusReloadGuard 内。旧回调也要复核，回读时仍可关闭多选。
   bool get _canChangeSelection => mounted && widget.active && !_changing && !_catalogLoading &&
       _shown != null && _catalogRevision == widget.service.extensionRevision;
 
@@ -884,13 +884,13 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
       if (data == null) {
         return mangaScrollPlaceholder(
           controller: widget.controller,
-          child: snapshot.hasError
+          child: !loading && snapshot.hasError
               ? CampusLoadError(message: '读取扩展失败', onRetry: _reload)
               : const CampusLoading(label: '读取中'),
         );
       }
       // 重读权限期间保留位置，旧快照中的审批入口不可用。
-      return mangaReloadGuard(
+      return CampusReloadGuard(
         loading: _changingRepo != null || loading,
         child: _content(data),
       );
@@ -1434,6 +1434,7 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
         FutureBuilder<bool>(
           future: _sessions.putIfAbsent(id, () => readMangaData(() => service.workspace.hasSourceSession(id))),
           builder: (context, snapshot) {
+            if (snapshot.connectionState != ConnectionState.done) return const CampusLoading(label: '读取验证会话', inline: true);
             if (snapshot.hasError) {
               return CampusLoadError(
                 message: '读取验证会话失败',

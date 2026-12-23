@@ -121,6 +121,7 @@ void main() {
   }
 
   check('存储位置与子目录均可直接搜到，绑定后扫描并刷新占用，取消更换保留绑定', (tester, workspace) async {
+    await tester.see(find.byType(TextField));
     for (final keyword in ['存储位置', '外部目录', 'local', 'downloads', 'autobackup']) {
       await tester.enterText(find.byType(TextField), keyword);
       await tester.pump();

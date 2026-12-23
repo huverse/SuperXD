@@ -180,13 +180,13 @@ class _ZhuliPickPageState extends State<ZhuliPickPage> {
         child: FutureBuilder<List<Object>>(
           future: _items,
           builder: (context, snapshot) {
+            if (snapshot.connectionState != ConnectionState.done) return const Center(child: CampusLoading(label: '正在读取', network: true, remote: '住理生活'));
             if (snapshot.hasError) {
               final error = snapshot.error;
               return CampusLoadError(message: error is ZhuliException ? error.message : '没读到，稍后再试', onRetry: () => setState(() {
                 _items = _read();
               }));
             }
-            if (snapshot.connectionState != ConnectionState.done) return const Center(child: CampusLoading(label: '正在读取', network: true, remote: '住理生活'));
             final items = snapshot.data!;
             if (items.isEmpty) return Center(child: Text('这里没有设备', style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant)));
             return ListView(
@@ -208,7 +208,7 @@ class _ZhuliPickPageState extends State<ZhuliPickPage> {
                   Center(
                     child: TextButton.icon(
                       onPressed: _loadingMore ? null : () => unawaited(_loadMore()),
-                      icon: const CampusIcon(CampusIcons.expand),
+                      icon: _loadingMore ? null : const CampusIcon(CampusIcons.expand),
                       label: CampusBusyContent(busy: _loadingMore, label: '加载更多', busyLabel: '读取中'),
                     ),
                   ),

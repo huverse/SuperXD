@@ -29,7 +29,7 @@
   - challenge_rules.dart 集中注册挑战规则和 challengeGameTokens。碎片、改题位置、目标及步数从各游戏规则取得，不在这里分游戏写判定。协议和计分选择见文件头。
   - play_challenge.dart 构造关卡时解题一次，提供提交、回执 PlayVerdict、关名、碎片算式和步数提示。未知游戏、档位、题面或改写位置抛 FormatException，总览提示更新应用。
   - challenge_run.dart 的 ChallengeRunController 按服务器时间及罚时倒计时，处理开门、终章、结束与回前台刷新。按关内提交序号去重，丢回复时原样重交。同步服务端状态，页面关闭后不再通知。
-  - challenge_run_page.dart 画关卡图，同一节点只出现一次。门上展示算式，输错原地扣 20 秒，笔记留本机。计时只更新当前行，到点只拉一次，失败等回前台。提前结束须确认。
+  - challenge_run_page.dart 画关卡图，同一节点只出现一次。只有能进入、开门或重做的关卡提供读屏点击。门上展示算式，输错原地扣 20 秒，笔记留本机。计时只更新当前行，到点只拉一次，失败等回前台。提前结束须确认。
   - challenge_home.dart 处理登录引导、挑战目录、积分概览与进度。一次只开一局。开始前说明计时不暂停和门票开局即扣不退，积分不足不可开始，已有对局引导续玩。
   - points_page.dart 显示余额、30 天内临期积分、等级与分页流水。未配置门槛时隐藏等级。通过 UnlockAccess 确认购买，共用 unlockTerms。
 - playground_catalog.dart 决定游戏归类、顺序与计时，见文件头人工决策。playground_store.dart 以队列和临时文件替换写入 playground/playground.json，损坏当空，写失败记日志并保留内存状态。clear 对应应用账号页删除游乐场与积分数据。
@@ -38,8 +38,8 @@
   - PlayFrame 管操作栏、档位、状态和棋盘。换档有进度先确认，状态放不下整项换行，罚时预留位置，底栏用 CampusToastAnchor。前台走表按秒局部刷新，结果按 timeInTenths 决定是否显示十分之一秒并向下取整。
   - 挑战页写关名、档位和剩余时间，只能从头来。展示改写条件与步数限制，到点连同弹层回总览。共用档位色、棋盘外框和触感也在此文件。
 - play_controls.dart 提供 PlaySwipeRecognizer、PlayDirectionPad 与 PlayPinch。方向 0 上、1 右、2 下、3 左。棋盘触摸优先于 iOS 返回，双指缩放锚定手指中点。
-- play_result.dart 独立管理结果弹层。无效成绩说明原因，不给成功标识和触感。挑战在原处等核对或原样重交，成功展示碎片和加试，关闭回总览。
-- playground_page.dart 的 PlaygroundPage 显示最近与按子类排列的卡片，按最高难度档显示最好成绩。锁定 game.<游戏 id> 时展示条件、可购买先确认，不进最近，下架隐藏。挑战按需挂载并保留状态。
+- play_result.dart 独立管理结果弹层。无效成绩说明原因，不给成功标识和触感。挑战在原处等核对，失败后原样重交就恢复核对态，成功展示碎片和加试，关闭回总览。
+- playground_page.dart 的 PlaygroundPage 等本机记录就绪时显示加载态，随后列出最近与按子类排列的卡片，按最高难度档显示最好成绩。锁定 game.<游戏 id> 时展示条件、可购买先确认，不进最近，下架隐藏。挑战按需挂载并保留状态。
   - PlaygroundGameHost 等本机记录，转场结束再记最近。首题后台预生成最多等 firstPatience，画线入杯用 drawSteps 分帧验证。记录版本驱动局部更新，卡片图文隔离重绘，见 playground_ui_test.dart。
 
 # 关键规则
@@ -75,7 +75,7 @@
 - playground_schulte_test.dart 核对顺序与红黑交替、揭开计时、误点罚时、触摸与读屏。
 - playground_pour_test.dart 核对参考线、同机模拟、墨水、星级、障碍、分帧与后台暂停。
 - account_lifecycle_test.dart 核对免教务登录的入口与课表门禁。unlock_test.dart 检查卡片显隐、购买和解锁，编排见 lib/application/CLAUDE.md。
-- challenge_test.dart 覆盖签名、账号、门票、碎片、改题、门和终章、步数、加试、幂等提交、迟到回执、到点返回、等级及大字号布局。
+- challenge_test.dart 覆盖签名、账号、门票、碎片、改题、读屏开门和终章、步数、加试、幂等提交、重交等待、迟到回执、到点返回、等级及大字号布局。
 - challenge_vectors_test.dart 核对题面版本、题库分档、种子、碎片、最少步数与上限边界。服务端对拍、出题和积分见 server/test 下 challenge_judge、challenge_rules、challenge.e2e。
 
 # 人工决策检索

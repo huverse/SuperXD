@@ -261,7 +261,7 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
       }
       // 撤销写入已结束时，FutureBuilder 仍可能展示上一轮的记录。
       final groups = _groups;
-      return mangaReloadGuard(
+      return CampusReloadGuard(
         loading: loading,
         child: CustomScrollView(
           key: const PageStorageKey('manga-migration'),

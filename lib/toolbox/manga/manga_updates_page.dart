@@ -822,6 +822,7 @@ class _UpdateScopeState extends State<_UpdateScope> {
       child: FutureBuilder<_ScopeData>(
         future: _data,
         builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) return const CampusLoading(label: '读取中');
           if (snapshot.hasError) {
             return CampusLoadError(
               message: '无法读取更新设置',
@@ -830,8 +831,7 @@ class _UpdateScopeState extends State<_UpdateScope> {
               }),
             );
           }
-          final data = snapshot.data;
-          return data == null ? const CampusLoading(label: '读取中') : _preferences(data);
+          return _preferences(snapshot.data!);
         },
       ),
     ),

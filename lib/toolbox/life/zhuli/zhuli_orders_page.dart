@@ -161,7 +161,7 @@ class _ZhuliOrdersPageState extends State<ZhuliOrdersPage> {
                   Center(
                     child: TextButton.icon(
                       onPressed: loading ? null : () => unawaited(_load(_tab)),
-                      icon: const CampusIcon(CampusIcons.expand),
+                      icon: loading ? null : const CampusIcon(CampusIcons.expand),
                       label: CampusBusyContent(busy: loading, label: '加载更多', busyLabel: '读取中'),
                     ),
                   ),
@@ -231,13 +231,13 @@ class _DetailSheetState<T> extends State<_DetailSheet<T>> {
               child: FutureBuilder<T>(
                 future: _value,
                 builder: (context, snapshot) {
+                  if (snapshot.connectionState != ConnectionState.done) return const CampusLoading(label: '正在读取', inline: true);
                   if (snapshot.hasError) {
                     final error = snapshot.error;
                     return CampusLoadError(message: error is ZhuliException ? error.message : '没读到详情', onRetry: () => setState(() {
                       _value = widget.read();
                     }));
                   }
-                  if (snapshot.connectionState != ConnectionState.done) return const CampusLoading(label: '正在读取', inline: true);
                   return CampusFieldTable(rows: widget.rows(snapshot.data as T));
                 },
               ),

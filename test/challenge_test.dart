@@ -28,6 +28,7 @@ import 'package:superxd/playground/challenge/challenge_run_page.dart';
 import 'package:superxd/playground/challenge/play_challenge.dart';
 import 'package:superxd/playground/challenge/points_page.dart';
 import 'package:superxd/playground/play_frame.dart';
+import 'package:superxd/playground/play_result.dart';
 import 'package:superxd/playground/playground_catalog.dart';
 import 'package:superxd/playground/playground_page.dart';
 import 'package:superxd/playground/playground_store.dart';
@@ -42,8 +43,10 @@ import 'package:superxd/relay/relay_challenge_client.dart';
 import 'package:superxd/relay/relay_client.dart';
 import 'package:superxd/relay/relay_crypto.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 
+import 'button_action_support.dart';
 import 'form_layout_support.dart';
 import 'text_fit_support.dart';
 
@@ -588,6 +591,84 @@ void main() {
       expect(() => make(_levelJson('a', puzzle: const {'start': 'x'})), throwsFormatException);
     });
 
+    PlaySession<HanoiPuzzle, List<HanoiMove>> resultSession(Future<PlayVerdict> Function(Object?) submit) {
+      final session = PlaySession(
+        game: playgroundCatalog.firstWhere((game) => game.id == 'hanoi'),
+        rules: const HanoiRules(),
+        store: PlaygroundStore.memory(),
+        challenge: PlayChallenge(
+          level: _run().level('a'),
+          name: 'A 关',
+          deadline: DateTime.now().add(const Duration(minutes: 5)),
+          submit: submit,
+        ),
+      );
+      addTearDown(session.dispose);
+      return session;
+    }
+
+    testWidgets('挑战提交同步抛错、重交快速失败，弹层仍显示对应错误且无未处理异常', (tester) async {
+      var calls = 0;
+      late Future<PlayVerdict> failed;
+      final session = resultSession((_) {
+        if (++calls == 1) throw const ChallengeException(ChallengeFailure.network, '首次提交失败');
+        return failed = Future<PlayVerdict>.error(const ChallengeException(ChallengeFailure.network, '再次提交失败'));
+      });
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold()));
+      await session.finish(answer: hanoiSolution(_hanoi));
+      await tester.idle();
+      expect(tester.takeException(), isNull);
+      final result = showPlayResult(tester.element(find.byType(Scaffold)), session: session, newBest: false);
+      await tester.pumpAndSettle();
+      expect(find.text('首次提交失败'), findsOneWidget);
+      await tester.tap(find.text('重新交'));
+      await tester.idle(); // 新一帧的 FutureBuilder 还没有订阅。
+      expect(tester.takeException(), isNull);
+      expect(session.submission, same(failed));
+      await tester.pumpAndSettle();
+      expect(find.text('没交上'), findsOneWidget);
+      expect(find.text('首次提交失败'), findsNothing);
+      expect(find.text('再次提交失败'), findsOneWidget);
+      expect(find.text('重新交'), findsOneWidget);
+      await tester.tap(find.text('回到挑战'));
+      await tester.pumpAndSettle();
+      expect(await result, PlayResultChoice.close);
+    });
+
+    testWidgets('同帧两次触发重新交只提交一次，等待中撤下错误与重交入口', (tester) async {
+      final attempts = <Completer<PlayVerdict>>[];
+      final answers = <Object?>[];
+      final session = resultSession((answer) {
+        answers.add(answer);
+        attempts.add(Completer<PlayVerdict>());
+        return attempts.last.future;
+      });
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold()));
+      await session.finish(answer: hanoiSolution(_hanoi));
+      final result = showPlayResult(tester.element(find.byType(Scaffold)), session: session, newBest: false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      attempts.single.completeError(StateError('合成提交失败'));
+      await tester.pumpAndSettle();
+      final retry = tester.widget<FilledButton>(find.widgetWithText(FilledButton, '重新交')).onPressed!;
+      retry();
+      retry();
+      expect(attempts, hasLength(2));
+      expect(session.submission, same(attempts.last.future));
+      await tester.pump();
+      expect(answers, hasLength(2));
+      expect(answers.last, same(answers.first));
+      expect(find.text('正在交给服务器核对'), findsOneWidget);
+      expect(find.text('没交上'), findsNothing);
+      expect(find.text('重新交'), findsNothing);
+      attempts.last.complete(const PlayVerdict(correct: true, fragment: 7));
+      await tester.pumpAndSettle();
+      expect(find.text('A 关过了'), findsOneWidget);
+      await tester.tap(find.text('回到挑战'));
+      await tester.pumpAndSettle();
+      expect(await result, PlayResultChoice.close);
+    });
+
     // 到点退回挑战那一页：对局页上面开着弹层（玩法、24 点选数、逻辑网格选值）时连弹层一起收掉，不是只关弹层、留在 0:00 的棋盘上。
     testWidgets('到点退回挑战那一页：上面开着弹层也一起收掉；结果弹层开着时只退一层', (tester) async {
       final navigator = GlobalKey<NavigatorState>();
@@ -665,6 +746,50 @@ void main() {
   });
 
   group('挑战页面', () {
+    testWidgets('关卡卡片与读屏共用可执行条件，缺实现、锁定、失败和已结束均禁用', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(800, 1100));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final puzzle = const HanoiRules().encodePuzzle(_hanoi);
+      final run = _run(levels: [
+        _levelJson('a', puzzle: puzzle),
+        _levelJson('b', state: 'locked'),
+        _levelJson('c', state: 'failed'),
+        _levelJson('d', game: 'missing', puzzle: puzzle),
+        _levelJson('e', game: 'missing', state: 'gated', gate: {'op': 'sum', 'value': null}),
+        _levelJson('f', state: 'solved', puzzle: puzzle),
+        _levelJson('g', state: 'solved'),
+        _levelJson('h', state: 'gated', gate: {'op': 'sum', 'value': null}),
+        _levelJson('xa', state: 'solved', extraOf: 'a', puzzle: puzzle),
+      ]);
+      final hub = _Hub();
+      final controller = ChallengeRunController(hub: hub, run: run);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ChallengeRunPage(controller: controller, games: playgroundCatalog, store: PlaygroundStore.memory())));
+      void check(String label, {bool enabled = false}) {
+        final tile = _line(label);
+        final surface = find.descendant(of: tile, matching: find.byType(CampusSurface));
+        expect(tester.widget<CampusSurface>(surface).onTap != null, enabled, reason: label);
+        expect(tester.widget<Semantics>(tile).properties.onTap != null, enabled, reason: label);
+        if (!enabled) expectNoSemanticTap(label);
+      }
+
+      check('A 关，汉诺塔，入门，进入', enabled: true);
+      check('B 关，汉诺塔，入门，锁着');
+      check('C 关，汉诺塔，入门，没过');
+      check('D 关，missing，入门，进入');
+      check('E 关，missing，入门，开门');
+      check('F 关，汉诺塔，入门，过了', enabled: true);
+      check('G 关，汉诺塔，入门，过了');
+      check('H 关，汉诺塔，入门，开门', enabled: true);
+      check('加试，汉诺塔，入门，过了');
+      hub.ended = _run(running: false, result: {'points': 0, 'awarded': 0, 'ending': 'ended'});
+      await controller.end();
+      await tester.pump();
+      check('A 关，汉诺塔，入门，没做完');
+      check('B 关，冰面滑行，入门，过了');
+      check('C 关，24 点，入门，开门');
+    });
+
     testWidgets('这个版本认不得的一关：点了不进，提示更新应用', (tester) async {
       final run = _run(levels: [_levelJson('a', puzzle: const {'start': 'x'})]);
       final controller = ChallengeRunController(hub: _Hub(), run: run);
@@ -749,7 +874,7 @@ void main() {
 
       // 门：输错扣 20 秒、原地清空再输；输对关掉、提示门开了，箭头写出门上的数。
       hub.entries = [false, true];
-      await tester.tap(find.bySemanticsLabel('C 关，24 点，入门，开门'));
+      tapThroughSemantics(tester, 'C 关，24 点，入门，开门');
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));
       expect(find.text('C 关的门'), findsOneWidget);
@@ -834,6 +959,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500));
       expect(find.text('加试'), findsOneWidget);
       expect(find.bySemanticsLabel('加试，汉诺塔，入门，过了'), findsOneWidget);
+      expectNoSemanticTap('加试，汉诺塔，入门，过了');
       hub.entries = [true];
       await tester.tap(find.text('终章'));
       await tester.pump();

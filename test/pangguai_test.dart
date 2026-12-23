@@ -28,12 +28,14 @@ import 'package:superxd/toolbox/life/pangguai/pangguai_order_page.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_page.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_protocol.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_service.dart';
+import 'package:superxd/toolbox/life/pangguai/pangguai_shop_page.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_vault.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_water_page.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
+import 'button_action_support.dart';
 import 'toolbox_test_support.dart';
 
 // 胖乖生活（人工决策见 lib/toolbox/life/pangguai/pangguai_service.dart 文件头）：协议、数据、请求、服务与页面。数据全是合成的，设备号、订单号都是编的。
@@ -73,6 +75,8 @@ Map<String, String> _fields(http.Request request) {
 // 内存里的假胖乖：按路径回合成数据，记下每次请求。
 class _FakePangguai {
   final requests = <_Request>[];
+  final firstPages = <String, List<Map<String, Object?>>>{};
+  Completer<void>? holdNextPage;
   var needsCaptcha = false;
   // 下一次试算多加的钱（造「价变了」）。
   var bump = 0;
@@ -187,6 +191,11 @@ class _FakePangguai {
     final token = fields['token'] ?? '';
     if (!const {'/common/isNeedCaptcha', '/captcha/checkCaptcha', '/common/sms/sendCode', '/user/reg'}.contains(path) && (token.isEmpty || expired.contains(token))) {
       return _json(fail(2, '请先登录'));
+    }
+    if (firstPages[path] case final rows?) {
+      final first = (fields['page'] ?? fields['goodsPage']) == '1';
+      if (!first) await holdNextPage?.future;
+      return _json(ok({'total': rows.length, 'items': first ? rows : const <Object>[]}));
     }
     switch (path) {
       case '/common/isNeedCaptcha':
@@ -1764,6 +1773,39 @@ void main() {
       kit = _Kit();
     });
     tearDown(() => fixture.close());
+
+    testWidgets('附近门店、门店设备和订单读取下一页时只显示一个进度图标', (tester) async {
+      await tester.runAsync(kit.signIn);
+      await tester.binding.setSurfaceSize(const Size(400, 2400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      kit.fake.firstPages['/shop/nearby/list'] = [
+        for (var i = 0; i < PangguaiClient.shopPage; i++) {'id': 'S$i', 'name': '门店$i'},
+      ];
+      kit.fake.firstPages['/appointNew/near/newMachines'] = [
+        for (var i = 0; i < PangguaiClient.machinePage; i++) {'goodsId': 'G$i', 'goodsName': '设备$i', 'deviceWorkStatus': 10},
+      ];
+      kit.fake.firstPages['/order/list'] = [
+        for (var i = 0; i < PangguaiClient.orderPage; i++) {'id': 'O$i', 'orderNo': 'N$i', 'orderStatus': 9, 'payPrice': '1.00'},
+      ];
+
+      Future<void> loadMore() async {
+        kit.fake.holdNextPage = Completer<void>();
+        await tapBusyButton(tester);
+        kit.fake.holdNextPage!.complete();
+        await _settle(tester);
+        expect(find.text('加载更多'), findsNothing);
+      }
+
+      await show(tester, PangguaiNearbyPage(service: kit.service, phone: _phone));
+      await loadMore();
+      await tester.tap(find.text('门店0'));
+      await _settle(tester);
+      expect(find.byType(PangguaiShopPage), findsOneWidget);
+      await loadMore();
+      await tester.pumpWidget(const SizedBox());
+      await show(tester, PangguaiOrdersPage(service: kit.service, phone: _phone));
+      await loadMore();
+    });
 
     testWidgets('没登录时是登录表单：先同意，要人机验证时先弹验证再发码，60 秒后才能再发，登录后是账号卡', (tester) async {
       kit.fake.needsCaptcha = true;

@@ -672,15 +672,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
               ),
             )
           else
-            Builder(
-              builder: (anchor) => CampusGlassCircleButton(
-                label: '书架操作',
-                size: 44,
-                busy: _busy,
-                onPressed: ready ? () => _menu(anchor) : null,
-                icon: const CampusIcon(CampusIcons.manage),
-              ),
-            ),
+            CampusMenuButton(label: '书架操作', busy: _busy, onOpen: ready ? _menu : null),
         ],
       ),
       body: SafeArea(

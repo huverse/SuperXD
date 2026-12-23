@@ -350,20 +350,14 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     final child = widget.searching
         ? Padding(
             padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.tight),
-            child: IconButtonTheme(
-              // 共用搜索框的清空图标使用 compact 密度。固定实际尺寸，不放大图标。
-              data: const IconButtonThemeData(style: ButtonStyle(
-                fixedSize: WidgetStatePropertyAll(Size.square(kMinInteractiveDimension)),
-              )),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
-                child: CampusSearchField(
-                  controller: _search,
-                  focusNode: _focus,
-                  hint: widget.hint,
-                  enabled: widget.searchEnabled,
-                  onSubmitted: (_) => _refresh(),
-                ),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
+              child: CampusSearchField(
+                controller: _search,
+                focusNode: _focus,
+                hint: widget.hint,
+                enabled: widget.searchEnabled,
+                onSubmitted: (_) => _refresh(),
               ),
             ),
           )

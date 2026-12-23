@@ -77,12 +77,13 @@ Future<PlayResultChoice> _showLevelResult(BuildContext context, PlaySession<Obje
   await showCampusSheet<void>(context: context, builder: (context) => StatefulBuilder(builder: (context, setState) {
     final palette = CampusPalette.of(context);
     final secondary = TextStyle(fontSize: 14, color: palette.onSurfaceVariant);
+    final current = session.submission;
     return CampusSheetPanel(child: SingleChildScrollView(
       padding: const EdgeInsets.all(20),
-      child: FutureBuilder<PlayVerdict>(future: session.submission, builder: (context, snapshot) {
-        final verdict = snapshot.data;
-        final failed = snapshot.hasError;
-        final waiting = !failed && verdict == null;
+      child: FutureBuilder<PlayVerdict>(future: current, builder: (context, snapshot) {
+        final waiting = snapshot.connectionState != ConnectionState.done;
+        final verdict = waiting ? null : snapshot.data;
+        final failed = !waiting && snapshot.hasError;
         if ((verdict?.correct ?? false) && !cheered) {
           cheered = true;
           unawaited(HapticFeedback.successNotification());
@@ -114,7 +115,15 @@ Future<PlayResultChoice> _showLevelResult(BuildContext context, PlaySession<Obje
           ],
           const SizedBox(height: 20),
           if (failed) ...[
-            FilledButton.icon(style: campusProminent, onPressed: () => setState(session.resubmit), icon: const CampusIcon(CampusIcons.sync), label: const Text('重新交')),
+            FilledButton.icon(
+              style: campusProminent,
+              onPressed: () {
+                if (!identical(session.submission, current)) return;
+                setState(session.resubmit);
+              },
+              icon: const CampusIcon(CampusIcons.sync),
+              label: const Text('重新交'),
+            ),
             const SizedBox(height: 8),
           ],
           FilledButton.icon(

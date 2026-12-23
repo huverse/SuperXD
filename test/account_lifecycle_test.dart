@@ -65,6 +65,7 @@ import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 import 'package:superxd/toolbox/toolbox_page.dart';
 import 'app_update_fakes.dart';
+import 'button_action_support.dart';
 import 'toolbox_test_support.dart';
 
 void main() {
@@ -854,7 +855,8 @@ void main() {
     // 从新到旧；没读的标出来。
     expect(tester.getTopLeft(find.text('第二封')).dy, lessThan(tester.getTopLeft(find.text('第一封')).dy));
     expect(find.bySemanticsLabel(RegExp(r'^没读，第二封')), findsOneWidget);
-    await tester.tap(find.text('第二封')); await tester.pumpAndSettle();
+    tapThroughSemantics(tester, RegExp(r'^没读，第二封'));
+    await tester.pumpAndSettle();
     expect(find.text('第二封的正文\n\n第二段'), findsOneWidget);
     await tester.tap(find.byTooltip('返回')); await tester.pumpAndSettle();
     expect(find.bySemanticsLabel(RegExp(r'^没读，第二封')), findsNothing);

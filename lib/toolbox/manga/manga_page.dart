@@ -87,7 +87,8 @@ class _MangaPageState extends State<MangaPage> {
   Widget _content() => FutureBuilder<MangaService>(
     future: _ready,
     builder: (context, snapshot) {
-      final service = snapshot.connectionState == ConnectionState.done ? snapshot.data : null;
+      final loaded = snapshot.connectionState == ConnectionState.done;
+      final service = loaded ? snapshot.data : null;
       if (service != null) {
         return MangaAccessGuard(
           key: ObjectKey(service),
@@ -100,7 +101,7 @@ class _MangaPageState extends State<MangaPage> {
       }
       return Scaffold(
         appBar: mangaAppBar(context, '漫画', onBack: () => _leave(context), incognito: false),
-        body: snapshot.hasError
+        body: loaded && snapshot.hasError
             ? CampusLoadError(
                 message: '无法打开漫画库',
                 onRetry: () => setState(() {

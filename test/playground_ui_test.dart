@@ -22,6 +22,7 @@ import 'package:superxd/playground/puzzle/nonogram/nonogram_rules.dart';
 import 'package:superxd/playground/puzzle/pour/pour_page.dart';
 import 'package:superxd/playground/puzzle/pour/pour_rules.dart';
 import 'package:superxd/playground/puzzle_rules.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -60,6 +61,39 @@ Future<void> _hanoiTap(WidgetTester tester, HanoiMove move) async {
 }
 
 void main() {
+  testWidgets('游乐场等待本机记录只显示加载，旧 Store 迟到不覆盖新成绩', (tester) async {
+    final loading = _PendingStore();
+    final ready = PlaygroundStore.memory();
+    addTearDown(loading.dispose);
+    addTearDown(ready.dispose);
+    final game = _game('hanoi');
+    await ready.finish(game.id, PuzzleTier.entry, millis: 65000, at: DateTime.utc(2026));
+    Widget app(PlaygroundStore store) => MaterialApp(
+      theme: campusTheme(),
+      home: PlaygroundPage(store: store, games: [game], groups: playgroundGroups),
+    );
+    await tester.pumpWidget(app(loading));
+    final page = tester.element(find.byType(PlaygroundPage));
+    expect(find.byType(CampusLoading), findsOneWidget);
+    expect(find.text(game.name), findsNothing);
+    await tester.pumpWidget(app(ready));
+    await tester.pumpAndSettle();
+    expect(tester.element(find.byType(PlaygroundPage)), same(page));
+    expect(find.byType(CampusLoading), findsNothing);
+    expect(find.text(game.name), findsOneWidget);
+    expect(find.textContaining('1:05'), findsOneWidget);
+
+    loading.pending.complete();
+    await loading.finish(game.id, PuzzleTier.entry, millis: 42000, at: DateTime.utc(2026));
+    await tester.pumpAndSettle();
+    expect(find.byType(CampusLoading), findsNothing);
+    expect(find.textContaining('0:42'), findsNothing);
+    expect(find.textContaining('1:05'), findsOneWidget);
+    await ready.finish(game.id, PuzzleTier.entry, millis: 52000, at: DateTime.utc(2026));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('0:52'), findsOneWidget);
+  });
+
   testWidgets('密码破译系统返回时，卡片背景需要重画也不重画未变化的文字', (tester) async {
     final store = PlaygroundStore.memory();
     addTearDown(store.dispose);
@@ -821,6 +855,16 @@ void main() {
     expect(broken.best('hanoi', PuzzleTier.normal), isNull);
     expect(broken.recent, isEmpty);
   });
+}
+
+class _PendingStore extends PlaygroundStore {
+  _PendingStore() : super.memory();
+  final pending = Completer<void>();
+
+  @override
+  bool get isReady => pending.isCompleted;
+  @override
+  Future<void> get ready => pending.future;
 }
 
 // 数一数这个 isolate 里出了几道题（顶层变量每个 isolate 各一份，后台 isolate 里出的不算在这里）。

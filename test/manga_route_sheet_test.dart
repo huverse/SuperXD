@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/font_pack.dart';
+import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
@@ -17,11 +18,13 @@ import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
 import 'package:superxd/toolbox/manga/manga_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 import 'form_layout_support.dart';
 import 'manga_ui_support.dart';
@@ -82,6 +85,8 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   final writes = <Map<String, String>>[];
   final failures = <MangaErrorCode>[];
   Completer<void>? holdRead;
+  int itemCount = 1;
+  final synced = <(String, bool)>[];
   int probes = 0, cancelled = 0, failovers = 0, checks = 0, reverts = 0, fullReads = 0;
   bool waitForCancel = false;
 
@@ -142,9 +147,25 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     if (holdRead case final hold?) await hold.future;
     if (failures.isNotEmpty) throw MangaRemoteException('模拟失败', code: failures.removeAt(0));
     return MangaRemoteCatalogPage(items: [
-      MangaRemoteMangaItem(id: '1', title: current == _primary ? '星图' : '潮汐'),
+      MangaRemoteMangaItem(
+        id: '1', title: current == _primary ? '星图' : '潮汐', tags: const {'科幻'}, status: MangaStatus.completed,
+      ),
+      for (var i = 2; i <= itemCount; i++) MangaRemoteMangaItem(id: '$i', title: '卷$i'),
     ]);
   }
+
+  @override
+  Future<int> syncSourceManga(String instanceId, MangaRemoteMangaItem item, {bool favorite = true}) async {
+    synced.add((item.id, favorite));
+    return int.parse(item.id);
+  }
+
+  @override
+  Future<MangaRecord> manga(int mangaId) async => MangaRecord(
+    id: mangaId,
+    data: BackupManga(source: MihonSourceId.remote(1), url: 'book/$mangaId', title: '卷$mangaId', favorite: true),
+    coverPath: 'test/fixtures/manga_native/page.png',
+  );
 
   MangaSourceRouteProbeReport _report({required bool switched}) {
     final initial = current;
@@ -277,6 +298,211 @@ void main() {
     await tester.see(find.text('潮汐'));
   });
 
+  testWidgets('手动换线回读保留目录与滚动控件，旧条目不能打开或入架', (tester) async {
+    await routes(tester);
+    final hold = workspace.holdRead = Completer<void>();
+    await tester.tapWhenReady(find.text('备用线路'));
+    await tester.pumpAndSettle();
+    expect(workspace.reads, [_primary, _backup]);
+    await tester.tapWhenReady(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    final title = find.text('星图');
+    final add = find.text('加入书架');
+    final scroll = Scrollable.of(tester.element(title));
+    expect(title.hitTestable(), findsNothing);
+    expect(add.hitTestable(), findsNothing);
+    expect(tester.getSemantics(add), isSemantics(hasTapAction: false));
+    expect(find.byType(CampusLoading), findsNothing);
+    hold.complete();
+    await tester.pumpAndSettle();
+    expect(title, findsNothing);
+    expect(Scrollable.of(tester.element(find.text('潮汐'))), same(scroll));
+    expect(add.hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('连续换线保留非零滚动位置、入架和封面，仅最新目录成功替换时清除覆盖', (tester) async {
+    workspace.itemCount = 24;
+    await open(tester);
+    final title = find.text('卷5');
+    final row = find.ancestor(of: title, matching: find.byType(CampusSurface)).first;
+    final add = find.descendant(of: row, matching: find.text('加入书架'));
+    final badge = find.descendant(of: row, matching: find.text('已在书架'));
+    String? cover() => tester.widget<MangaRemoteCover>(find.descendant(of: row, matching: find.byType(MangaRemoteCover))).localPath;
+    final scroll = Scrollable.of(tester.element(title));
+    scroll.position.jumpTo(280);
+    await tester.pumpAndSettle();
+    expect(cover(), isNull);
+    await tester.tap(add);
+    await tester.pumpAndSettle();
+    // 同步后从本机书目读到已经入架，还有目录里没有的封面。
+    expect(workspace.synced, [('5', false)]);
+    expect(badge, findsOneWidget);
+    expect(cover(), 'test/fixtures/manga_native/page.png');
+    final offset = scroll.position.pixels;
+    expect(offset, greaterThan(0));
+
+    await tester.tapWhenReady(find.byTooltip('线路与测速'));
+    final first = workspace.holdRead = Completer<void>();
+    await tester.tapWhenReady(find.text('备用线路'));
+    expect(workspace.reads, [_primary, _backup]);
+    final last = workspace.holdRead = Completer<void>();
+    await tester.tapWhenReady(find.text('主线路'));
+    await tester.tapWhenReady(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(workspace.reads, [_primary, _backup, _primary]);
+    first.complete();
+    await tester.pumpAndSettle();
+    expect(Scrollable.of(tester.element(title)), same(scroll));
+    expect(scroll.position.pixels, offset);
+    expect(badge, findsOneWidget);
+    expect(cover(), 'test/fixtures/manga_native/page.png');
+    expect(add, findsNothing);
+    expect(tester.widget<CampusSurface>(row).onTap, isNull);
+
+    // 同一编号在新快照中未收藏，不能继续沿用旧的入架标记。
+    last.complete();
+    await tester.pumpAndSettle();
+    expect(Scrollable.of(tester.element(title)), same(scroll));
+    expect(scroll.position.pixels, offset);
+    expect(badge, findsNothing);
+    expect(cover(), isNull);
+    expect(add.hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('远端目录本页排序、标签和状态筛选及重置均保留入架标记与本机封面', (tester) async {
+    workspace.itemCount = 2;
+    await open(tester);
+    final title = find.text('星图');
+    final other = find.text('卷2');
+    final row = find.ancestor(of: title, matching: find.byType(CampusSurface)).first;
+    final add = find.descendant(of: row, matching: find.text('加入书架'));
+    final filter = find.byTooltip('筛选');
+    final apply = find.text('应用筛选');
+    void expectAdded() {
+      expect(find.descendant(of: row, matching: find.text('已在书架')), findsOneWidget);
+      expect(add, findsNothing);
+      final cover = find.descendant(of: row, matching: find.byType(MangaRemoteCover));
+      expect(tester.widget<MangaRemoteCover>(cover).localPath, 'test/fixtures/manga_native/page.png');
+      expect(workspace.reads, [_primary]);
+    }
+
+    await tester.tap(add);
+    await tester.pumpAndSettle();
+    expectAdded();
+    expect(tester.getTopLeft(title).dy, lessThan(tester.getTopLeft(other).dy));
+
+    await tester.tapWhenReady(filter);
+    await tester.tapWhenReady(find.text('默认排序'));
+    await tester.tapWhenReady(find.text('标题'));
+    await tester.tapWhenReady(apply);
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(title).dy, greaterThan(tester.getTopLeft(other).dy));
+    expectAdded();
+
+    await tester.tapWhenReady(filter);
+    final tags = find.descendant(of: find.byType(MangaSheet), matching: find.byType(TextField));
+    await tester.see(tags);
+    await tester.enterText(tags, '科幻');
+    await tester.tapWhenReady(apply);
+    await tester.pumpAndSettle();
+    expect(other, findsNothing);
+    expectAdded();
+
+    await tester.tapWhenReady(filter);
+    await tester.tapWhenReady(find.text('重置'));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(title).dy, lessThan(tester.getTopLeft(other).dy));
+    expectAdded();
+
+    await tester.tapWhenReady(filter);
+    await tester.tapWhenReady(find.text('全部状态'));
+    await tester.tapWhenReady(find.text('已完结'));
+    await tester.tapWhenReady(apply);
+    await tester.pumpAndSettle();
+    expect(other, findsNothing);
+    expectAdded();
+  });
+
+  testWidgets('同页回读失败和重试期间保留入架覆盖，改词立即清空', (tester) async {
+    workspace.settings = workspace.settings.copyWith(defaultCategoryId: 0);
+    await open(tester);
+    await tester.tap(find.text('加入书架'));
+    await tester.pumpAndSettle();
+    final badge = find.text('已在书架');
+    expect(badge, findsOneWidget);
+    workspace.failures.add(MangaErrorCode.network);
+    await tester.tap(find.text('搜索'));
+    await tester.pumpAndSettle();
+    expect(find.text('无法读取目录'), findsOneWidget);
+    expect(badge, findsOneWidget);
+    final row = find.ancestor(of: badge, matching: find.byType(CampusSurface)).first;
+    expect(tester.widget<CampusSurface>(row).onTap, isNull);
+    final retry = workspace.holdRead = Completer<void>();
+    await tester.tap(find.text('重试'));
+    await tester.pump();
+    expect(find.text('无法读取目录'), findsNothing);
+    expect(find.text('重试'), findsNothing);
+    expect(badge, findsOneWidget);
+    workspace.failures.add(MangaErrorCode.network);
+    retry.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('重试'), findsOneWidget);
+    expect(badge, findsOneWidget);
+    final changed = workspace.holdRead = Completer<void>();
+    await tester.enterText(find.byType(TextField), '新词');
+    await tester.tap(find.text('搜索'));
+    await tester.pump();
+    expect(badge, findsNothing);
+    expect(find.text('星图'), findsNothing);
+    expect(find.byType(CampusLoading), findsOneWidget);
+    changed.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('加入书架').hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('同词回读禁用按住的入架按钮，新快照不接受旧行操作', (tester) async {
+    workspace.settings = workspace.settings.copyWith(defaultCategoryId: 0);
+    await open(tester);
+    await tester.enterText(find.byType(TextField), '星');
+    await tester.tap(find.text('搜索'));
+    await tester.pumpAndSettle();
+    final row = find.ancestor(of: find.text('星图'), matching: find.byType(CampusSurface)).first;
+    final add = mangaActionButton('加入书架');
+    final oldOpen = tester.widget<CampusSurface>(row).onTap!;
+    final oldAdd = tester.widget<ButtonStyleButton>(add).onPressed!;
+    final hold = workspace.holdRead = Completer<void>();
+    final finger = await tester.startGesture(tester.getCenter(add), pointer: 1);
+    await tester.tap(find.text('搜索'), pointer: 2);
+    oldOpen();
+    await tester.pump();
+    expect(workspace.reads, [_primary, _primary, _primary]);
+    expect(tester.widget<CampusSurface>(row).onTap, isNull);
+    expect(tester.widget<ButtonStyleButton>(add).onPressed, isNull);
+    await finger.up();
+    await tester.pump();
+    expect(workspace.synced, isEmpty);
+
+    hold.complete();
+    await tester.pumpAndSettle();
+    oldAdd();
+    oldOpen();
+    await tester.pump();
+    expect(workspace.synced, isEmpty);
+    await tester.tap(add);
+    await tester.pumpAndSettle();
+    expect(workspace.synced, [('1', true)]);
+
+    final refresh = workspace.holdRead = Completer<void>();
+    await tester.tap(find.text('搜索'));
+    await tester.pump();
+    expect(find.text('已在书架'), findsOneWidget);
+    expect(add, findsNothing);
+    refresh.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('已在书架'), findsNothing);
+    expect(add.hitTestable(), findsOneWidget);
+  });
+
   testWidgets('更多图源设置仅编辑其他字段，不回写线路', (tester) async {
     final display = _Display();
     await routes(tester, display: display);
@@ -351,6 +577,22 @@ void main() {
     expect(workspace.cancelled, 2);
     expect(workspace.probes, 2);
     expect(workspace.reads, [_primary]);
+  });
+
+  testWidgets('同一目录回读超时保留旧行，顶栏可以停止测速', (tester) async {
+    workspace.settings = workspace.settings.copyWith(autoSwitchFastestRoute: true);
+    await open(tester);
+    workspace.failures.add(MangaErrorCode.timeout);
+    workspace.waitForCancel = true;
+    await tester.tapWhenReady(find.text('搜索'));
+    final stop = find.byTooltip('停止测速');
+    await tester.see(stop);
+    expect(find.text('星图'), findsOneWidget);
+    expect(find.text('加入书架').hitTestable(), findsNothing);
+    await tester.tap(stop);
+    await tester.see(find.text('重试'));
+    expect(workspace.cancelled, 1);
+    expect(workspace.reads, [_primary, _primary]);
   });
 
   testWidgets('目录超时自动测速时可点停止，取消一次并保留原错误和重试入口', (tester) async {

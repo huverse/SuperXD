@@ -12,7 +12,6 @@ import 'package:superxd/page/social_dialogs.dart';
 import 'package:superxd/social/friend_messaging.dart';
 import 'package:superxd/social/social_service.dart';
 import 'package:superxd/social/social_store.dart';
-import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -312,7 +311,7 @@ class _ConversationPageState extends State<ConversationPage> {
         actions: [
           if (friend != null) Padding(
             padding: const EdgeInsets.only(right: 12),
-            child: Builder(builder: (anchor) => CampusGlassCircleButton(label: '更多操作', size: 44, onPressed: () => _more(anchor), icon: const CampusIcon(CampusIcons.manage))),
+            child: CampusMenuButton(label: '更多操作', onOpen: _more),
           ),
         ],
       ),

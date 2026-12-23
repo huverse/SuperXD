@@ -282,7 +282,10 @@ class PlaySession<P, A> extends ChangeNotifier {
   }
 
   // 完成时那份答案没交上（连不上服务器）：原样再交一次（号码不变，服务器只算一次）。
-  void resubmit() => submission = challenge!.submit(_submitted);
+  void resubmit() {
+    // 弹层下一帧才订阅。先接住同步抛错和快速失败，仍把原 Future 交给它展示结果。
+    submission = Future<PlayVerdict>.sync(() => challenge!.submit(_submitted))..ignore();
+  }
 }
 
 // 备着的下一道题：种子先取好，另一个 isolate 出好后填上 draw。

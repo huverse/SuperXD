@@ -392,13 +392,13 @@ class _ExpressPageState extends State<ExpressPage> {
       child: FutureBuilder<void>(
         future: _ready,
         builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) return const Center(child: CampusLoading(label: '正在准备'));
           if (snapshot.hasError) {
             return CampusLoadError(message: '准备失败', onRetry: () => setState(() {
               _ready = _initialize();
             }));
           }
-          final controller = _controller;
-          if (controller == null) return const Center(child: CampusLoading(label: '正在准备'));
+          final controller = _controller!;
           // 内容作非定位子项（Stack 按它定尺寸、填满），隐藏 WebView 作 1px 定位子项（不影响尺寸、常驻绘制）。
           // 两种视图都是撑满整页高度的滚动区（内容不满一屏时空白处也能拉动），宽屏时限宽靠上居中。
           return Stack(
