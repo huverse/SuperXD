@@ -164,6 +164,10 @@
             android:process=":manga_challenge"
             android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Material.Light.NoActionBar"/>
+        <service
+            android:name=".AnimeMediaResolveService"
+            android:exported="false"
+            android:process=":anime_resolve"/>
         <!-- 人脸与拍照签到的照片裁剪（image_cropper 的 uCrop 页面） -->
         <activity
             android:name="com.yalantis.ucrop.UCropActivity"

@@ -3,6 +3,12 @@ import UIKit
 import UserNotifications
 import workmanager_apple
 
+// Runner 未编入独立桥时，保持通道缺失，让 Dart 返回 unsupported。
+@MainActor protocol AnimeResolveRegistering: AnyObject {
+  init()
+  func register(messenger: FlutterBinaryMessenger)
+}
+
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let files = ToolboxFileExporter()
@@ -17,6 +23,7 @@ import workmanager_apple
   private let mangaOAuth = MangaOAuthBridge()
   private let mangaChallenge = MangaChallengeBridge()
   private let mangaFiles = MangaFilePicker()
+  private let animeResolve = (NSClassFromString("SuperXDAnimeMediaResolveBridge") as? AnimeResolveRegistering.Type)?.init()
 
   override func application(
     _ application: UIApplication,
@@ -60,6 +67,7 @@ import workmanager_apple
     captcha.register(messenger: messenger)
     mangaChallenge.register(messenger: messenger)
     mangaFiles.register(messenger: messenger)
+    animeResolve?.register(messenger: messenger)
     MangaExternalStorage.shared.register(messenger: messenger, foreground: true)
     SensitiveClipboard.register(messenger: messenger)
     CourseBridge.register(messenger: messenger)

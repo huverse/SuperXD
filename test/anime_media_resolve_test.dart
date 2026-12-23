@@ -1,0 +1,516 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:superxd/device/anime_media_resolver.dart';
+import 'package:superxd/domain/anime_media_resolve.dart';
+import 'package:superxd/domain/campus_platform.dart';
+
+const _channel = MethodChannel('superxd/anime_resolve');
+const _site = 'anime.example.org';
+const _cdn = 'media.example.org';
+const _page = 'https://$_site/episode?number=1';
+const _hls = 'https://$_cdn/index.m3u8?part=1';
+const _mp4 = 'https://$_cdn/video.mp4';
+const _manifest = '#EXTM3U\n#EXTINF:8,\npart.ts\n#EXT-X-ENDLIST\n';
+
+AnimeMediaResolveRequest _request({
+  String? sessionId,
+  String page = _page,
+  Set<String> hosts = const {_site, _cdn},
+  String? userAgent,
+  String? referer,
+  bool legacy = false,
+  Duration? timeout,
+}) => AnimeMediaResolveRequest(
+  sessionId: sessionId,
+  episodePageUrl: Uri.parse(page),
+  allowedHosts: hosts,
+  userAgent: userAgent,
+  referer: referer == null ? null : Uri.parse(referer),
+  useLegacyIframeParser: legacy,
+  timeout: timeout ?? const Duration(seconds: 15),
+);
+
+Map<String, Object?> _candidate({
+  String url = _hls,
+  String method = 'GET',
+  String format = 'hls',
+  String source = 'fetch',
+  String? body,
+}) => {
+  'url': url,
+  'httpMethod': method,
+  'format': format,
+  'discoveredBy': source,
+  'manifestBody': ?body,
+};
+
+Map<Object?, Object?> _arguments(MethodCall call) => call.arguments as Map<Object?, Object?>;
+String _id(MethodCall call) => _arguments(call)['sessionId'] as String;
+
+Map<String, Object?> _found(MethodCall call, [List<Object?>? candidates]) => {
+  'sessionId': _id(call),
+  'status': 'found',
+  'candidates': candidates ?? [_candidate()],
+};
+
+List<AnimeMediaCandidate> _clean(List<Object?> raw, {bool allowHttpMedia = false, bool legacy = false}) =>
+    sanitizeAnimeResolveCandidates(raw, request: _request(legacy: legacy), allowHttpMedia: allowHttpMedia);
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  final calls = <MethodCall>[];
+  late DeviceAnimeMediaResolver resolver;
+  late bool allowed;
+
+  void mock(Future<Object?> Function(MethodCall call) respond) {
+    messenger.setMockMethodCallHandler(_channel, (call) {
+      calls.add(call);
+      return respond(call);
+    });
+  }
+
+  setUp(() {
+    debugCampusOsOverride = CampusOs.android;
+    allowed = true;
+    resolver = DeviceAnimeMediaResolver(canResolve: () => allowed);
+    calls.clear();
+    mock((call) async => call.method == 'resolve' ? _found(call) : null);
+  });
+
+  tearDown(() {
+    messenger.setMockMethodCallHandler(_channel, null);
+    debugCampusOsOverride = null;
+  });
+
+  test('默认预算为 15 秒、旧版 iframe 观察关闭，每次请求可用自己的编号撤销', () {
+    final request = AnimeMediaResolveRequest(episodePageUrl: Uri.parse(_page), allowedHosts: const {_site});
+    expect(request.timeout, const Duration(seconds: 15));
+    expect(request.useLegacyIframeParser, isFalse);
+    expect(request.sessionId, isNotEmpty);
+    expect(request.sessionId, isNot(_request().sessionId));
+  });
+
+  test('授权域名转小写并快照，后续修改入参不能放宽权限', () {
+    final hosts = {_site.toUpperCase(), _cdn};
+    final request = _request(hosts: hosts);
+    hosts.add('other.example.org');
+    expect(request.allowedHosts, {_site, _cdn});
+    expect(() => request.allowedHosts.add('other.example.org'), throwsUnsupportedError);
+    expect(sanitizeAnimeResolveCandidates([
+      _candidate(url: 'https://other.example.org/index.m3u8'), _candidate(),
+    ], request: request).single.url, Uri.parse(_hls));
+  });
+
+  test('只支持三端原生宿主，桌面不尝试打开通道', () async {
+    for (final os in [CampusOs.android, CampusOs.ios, CampusOs.ohos]) {
+      debugCampusOsOverride = os;
+      expect(resolver.isSupported, isTrue);
+    }
+    debugCampusOsOverride = CampusOs.other;
+    expect(resolver.isSupported, isFalse);
+    expect((await resolver.resolve(_request())).status, AnimeMediaResolveStatus.unsupported);
+    expect(calls, isEmpty);
+  });
+
+  test('极快回执不丢失，通道仅接收宿主固定脚本和限定字段', () async {
+    const referer = 'https://$_site/detail';
+    const agent = 'SuperXD-Test/1.0';
+    final request = _request(sessionId: 'episode-1', userAgent: agent, referer: referer, legacy: true);
+    final outcome = await resolver.resolve(request);
+    expect(calls.single.method, 'resolve');
+    final arguments = _arguments(calls.single);
+    expect(_id(calls.single), matches(RegExp(r'^[0-9a-f]{32}$')));
+    expect(arguments.keys, unorderedEquals([
+      'sessionId', 'episodePageUrl', 'allowedHosts', 'userAgent', 'referer',
+      'useLegacyIframeParser', 'timeoutMs', 'observerScript',
+    ]));
+    expect(arguments['episodePageUrl'], _page);
+    expect(arguments['allowedHosts'], unorderedEquals([_site, _cdn]));
+    expect(arguments['userAgent'], agent);
+    expect(arguments['referer'], referer);
+    expect(arguments['useLegacyIframeParser'], isTrue);
+    expect(arguments['timeoutMs'], inInclusiveRange(1, 15000));
+    expect(arguments['observerScript'], animeMediaObserverScript);
+    expect(outcome.status, AnimeMediaResolveStatus.found);
+    expect(outcome.elapsedMs, greaterThanOrEqualTo(0));
+    final candidate = outcome.candidates.single;
+    expect(candidate.url, Uri.parse(_hls));
+    expect(candidate.httpMethod, 'GET');
+    expect(candidate.format, AnimeMediaFormat.hls);
+    expect(candidate.discoveredBy, 'fetch');
+  });
+
+  test('仅本机禁止 WebView，入口不发给原生', () async {
+    allowed = false;
+    expect((await resolver.resolve(_request())).status, AnimeMediaResolveStatus.blocked);
+    expect(calls, isEmpty);
+  });
+
+  test('拒绝无效取消编号与超出原生定时器范围的预算', () async {
+    for (final request in [
+      _request(sessionId: ''), _request(sessionId: 'a\nb'),
+      _request(timeout: Duration.zero), _request(timeout: const Duration(milliseconds: 60001)),
+    ]) {
+      expect((await resolver.resolve(request)).status, AnimeMediaResolveStatus.blocked);
+    }
+    expect(calls, isEmpty);
+  });
+
+  test('入口必须为精确授权的 HTTPS 默认端口且不含凭据', () async {
+    for (final page in [
+      'http://$_site/', 'https://$_site:8443/', 'https://user@$_site/',
+      'https://child.$_site/', 'https://$_site.evil.example.org/', 'https://other.example.org/',
+      'file:///tmp/test', 'javascript:void(0)', 'blob:https://$_site/id', '/episode',
+    ]) {
+      expect((await resolver.resolve(_request(page: page))).status, AnimeMediaResolveStatus.blocked, reason: page);
+    }
+    expect(calls, isEmpty);
+  });
+
+  test('白名单即使显式声明也不能放行本机、私网、单段地址及混淆 IP', () async {
+    for (final host in [
+      'localhost', 'intranet', 'router.local', 'page.internal', 'x.localhost',
+      '127.0.0.1', '127.1', '0177.0.0.1', '0x7f.0.0.1', '2130706433',
+      '192.168.1.1', '172.16.1.1', '10.0.0.1', '169.254.169.254', '[::1]', '[::ffff:127.0.0.1]',
+    ]) {
+      final page = Uri.parse('https://$host/');
+      final request = _request(page: page.toString(), hosts: {page.host});
+      expect((await resolver.resolve(request)).status, AnimeMediaResolveStatus.blocked, reason: host);
+      expect(sanitizeAnimeResolveCandidates([_candidate(url: 'https://$host/a.m3u8')], request: request), isEmpty);
+    }
+    expect(calls, isEmpty);
+  });
+
+  test('白名单为空、超额、含通配符或不安全附加域名时整次拒绝', () async {
+    for (final hosts in [
+      <String>{}, {_site, '*.example.org'}, {_site, '127.0.0.1'}, {_site, 'a..example.org'},
+      {_site, for (var i = 0; i < 16; i++) 'cdn$i.example.org'},
+    ]) {
+      expect((await resolver.resolve(_request(hosts: hosts))).status, AnimeMediaResolveStatus.blocked);
+    }
+    expect(calls, isEmpty);
+  });
+
+  test('User-Agent 拦截换行、控制字符和超长值', () async {
+    for (final agent in ['Test\r\nX-Test: value', 'bad\u0000agent', 'a' * 513]) {
+      expect((await resolver.resolve(_request(userAgent: agent))).status, AnimeMediaResolveStatus.blocked);
+    }
+    expect(calls, isEmpty);
+  });
+
+  test('Referer 同样受白名单、公网和协议限制', () async {
+    for (final referer in ['https://other.example.org/', 'http://$_site/', 'https://127.0.0.1/']) {
+      expect((await resolver.resolve(_request(referer: referer))).status, AnimeMediaResolveStatus.blocked);
+    }
+    expect(calls, isEmpty);
+  });
+
+  test('来源页片段不进入 WebView 请求头和播放器候选', () async {
+    final outcome = await resolver.resolve(_request(referer: '$_page#private'));
+    expect(_arguments(calls.single)['referer'], _page);
+    expect(outcome.candidates.single.referer, Uri.parse(_page));
+  });
+
+  test('在途撤回授权后不交付候选', () async {
+    mock((call) async {
+      allowed = false;
+      return _found(call);
+    });
+    final outcome = await resolver.resolve(_request());
+    expect(outcome.status, AnimeMediaResolveStatus.blocked);
+    expect(outcome.candidates, isEmpty);
+  });
+
+  test('缺失插件降级为 unsupported', () async {
+    messenger.setMockMethodCallHandler(_channel, null);
+    final outcome = await resolver.resolve(_request());
+    expect(outcome.status, AnimeMediaResolveStatus.unsupported);
+    expect(outcome.candidates, isEmpty);
+  });
+
+  test('原生异常中包含链接与凭据时诊断只保留宿主定义的安全码', () async {
+    mock((call) async => throw PlatformException(code: 'error:$_page', message: 'Cookie: sample'));
+    final outcome = await resolver.resolve(_request());
+    expect(outcome.status, AnimeMediaResolveStatus.error);
+    expect(outcome.diagnosticCode, isNot(contains(_site)));
+    expect(outcome.diagnosticCode, isNot(contains('sample')));
+    expect(outcome.candidates, isEmpty);
+  });
+
+  test('非 found 回执丢弃夹带的候选和任意诊断内容', () async {
+    for (final status in AnimeMediaResolveStatus.values.where((value) => value != AnimeMediaResolveStatus.found)) {
+      mock((call) async => {..._found(call), 'status': status.name, 'diagnosticCode': _page});
+      final outcome = await resolver.resolve(_request());
+      expect(outcome.status, status);
+      expect(outcome.candidates, isEmpty);
+      expect(outcome.diagnosticCode, isNot(contains(_site)));
+    }
+  });
+
+  test('原生自报 found 仍须复核所有候选', () async {
+    mock((call) async => _found(call, [_candidate(url: 'https://127.0.0.1/live.m3u8'), _candidate()]));
+    expect((await resolver.resolve(_request())).candidates.single.url, Uri.parse(_hls));
+    mock((call) async => _found(call, [_candidate(url: 'blob:https://$_site/id')]));
+    final outcome = await resolver.resolve(_request());
+    expect(outcome.status, AnimeMediaResolveStatus.blocked);
+    expect(outcome.candidates, isEmpty);
+  });
+
+  test('平台回执若含 HTTP 直链，只有宿主策略显式授权才可交付', () async {
+    const url = 'http://$_cdn/clip.mp4';
+    mock((call) async => _found(call, [_candidate(url: url, format: 'mp4')]));
+    expect((await resolver.resolve(_request())).status, AnimeMediaResolveStatus.blocked);
+    final controlled = DeviceAnimeMediaResolver(canResolve: () => allowed, allowHttpMedia: true);
+    final media = (await controlled.resolve(_request(referer: _page))).candidates.single;
+    expect(media.url, Uri.parse(url));
+    expect(media.referer, isNull);
+    expect(_arguments(calls.last)['allowHttpMedia'], isTrue);
+    expect((await controlled.resolve(_request(page: 'http://$_site/'))).status, AnimeMediaResolveStatus.blocked);
+  });
+
+  testWidgets('显式取消先完成 Dart 会话，重复取消和迟到回执不产生第二次取消', (tester) async {
+    final native = Completer<Object?>();
+    final cancel = Completer<Object?>();
+    mock((call) => call.method == 'resolve' ? native.future : cancel.future);
+    final request = _request();
+    AnimeMediaResolveOutcome? outcome;
+    final result = resolver.resolve(request).then((value) => outcome = value);
+    await tester.pump();
+    await resolver.cancel('other');
+    expect(calls.single.method, 'resolve');
+    final stopping = resolver.cancel(request.sessionId);
+    await tester.pump();
+    expect(outcome?.status, AnimeMediaResolveStatus.cancelled);
+    expect(outcome?.candidates, isEmpty);
+    expect(calls.last.method, 'cancel');
+    expect(_arguments(calls.last), {'sessionId': _id(calls.first)});
+    cancel.complete(null);
+    native.complete(_found(calls.first));
+    await tester.pump();
+    await stopping;
+    await result;
+    await resolver.cancel(request.sessionId);
+    expect(calls, hasLength(2));
+  });
+
+  testWidgets('连续换集先取消旧会话再开新会话，旧结果不能覆盖新集', (tester) async {
+    final previous = Completer<Object?>();
+    final current = Completer<Object?>();
+    mock((call) async {
+      if (call.method == 'cancel') return null;
+      return calls.length == 1 ? previous.future : current.future;
+    });
+    final first = resolver.resolve(_request(sessionId: 'a'));
+    await tester.pump();
+    final second = resolver.resolve(_request(sessionId: 'b', page: 'https://$_site/episode?number=2'));
+    await tester.pump();
+    expect(calls.map((call) => call.method), ['resolve', 'cancel', 'resolve']);
+    expect(_id(calls[1]), _id(calls.first));
+    expect(_id(calls.last), isNot(_id(calls.first)));
+    expect((await first).status, AnimeMediaResolveStatus.cancelled);
+    previous.complete(_found(calls.first));
+    await tester.pump();
+    await resolver.cancel('a');
+    current.complete(_found(calls.last, [_candidate(url: _mp4, format: 'mp4', source: 'dom')]));
+    await tester.pump();
+    expect((await second).candidates.single.url, Uri.parse(_mp4));
+    expect(calls, hasLength(3));
+  });
+
+  test('同一调用方编号重用时原生会话号仍然一次一换', () async {
+    final request = _request(sessionId: 'same');
+    await resolver.resolve(request);
+    await resolver.resolve(request);
+    expect(calls, hasLength(2));
+    expect(_id(calls.first), isNot(_id(calls.last)));
+  });
+
+  testWidgets('跨适配器连续三次换集，旧窗口清理后只打开最后一集', (tester) async {
+    final firstNative = Completer<Object?>();
+    final closing = Completer<Object?>();
+    mock((call) async {
+      if (call.method == 'cancel') return closing.future;
+      return calls.length == 1 ? firstNative.future : _found(call);
+    });
+    final first = resolver.resolve(_request());
+    await tester.pump();
+    final second = resolver.resolve(_request());
+    final next = DeviceAnimeMediaResolver(canResolve: () => true);
+    final third = next.resolve(_request(page: 'https://$_site/third'));
+    await tester.pump();
+    expect((await first).status, AnimeMediaResolveStatus.cancelled);
+    expect((await second).status, AnimeMediaResolveStatus.cancelled);
+    expect(calls.map((call) => call.method), ['resolve', 'cancel']);
+    firstNative.complete(_found(calls.first));
+    closing.complete(null);
+    await tester.pump();
+    expect((await third).status, AnimeMediaResolveStatus.found);
+    expect(calls, hasLength(3));
+    expect(_arguments(calls.last)['episodePageUrl'], 'https://$_site/third');
+  });
+
+  testWidgets('等待上集清库时可超时，清库完成也不能补开过期页面', (tester) async {
+    final firstNative = Completer<Object?>();
+    final closing = Completer<Object?>();
+    mock((call) => call.method == 'resolve' ? firstNative.future : closing.future);
+    final first = resolver.resolve(_request());
+    await tester.pump();
+    final second = resolver.resolve(_request(timeout: const Duration(milliseconds: 80)));
+    await tester.pump(const Duration(milliseconds: 80));
+    expect((await first).status, AnimeMediaResolveStatus.cancelled);
+    expect((await second).status, AnimeMediaResolveStatus.timedOut);
+    firstNative.complete(_found(calls.first));
+    closing.complete(null);
+    await tester.pump();
+    expect(calls.map((call) => call.method), ['resolve', 'cancel']);
+  });
+
+  testWidgets('创建期就开始计时，原生卡住时按总预算取消并丢弃迟到结果', (tester) async {
+    final native = Completer<Object?>();
+    mock((call) async => call.method == 'resolve' ? native.future : null);
+    const timeout = Duration(milliseconds: 500);
+    final result = resolver.resolve(_request(timeout: timeout));
+    await tester.pump();
+    expect(_arguments(calls.single)['timeoutMs'], inInclusiveRange(1, timeout.inMilliseconds));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(calls, hasLength(1));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(calls.map((call) => call.method), ['resolve', 'cancel']);
+    expect(_id(calls.first), _id(calls.last));
+    final outcome = await result;
+    expect(outcome.status, AnimeMediaResolveStatus.timedOut);
+    expect(outcome.candidates, isEmpty);
+    native.complete(_found(calls.first));
+    await tester.pump();
+    expect(calls, hasLength(2));
+  });
+
+  testWidgets('回执上的 sessionId 不匹配时忽略，不提前结束当前会话', (tester) async {
+    mock((call) async => call.method == 'resolve' ? {..._found(call), 'sessionId': '0' * 32} : null);
+    AnimeMediaResolveOutcome? outcome;
+    final result = resolver.resolve(_request()).then((value) => outcome = value);
+    await tester.pump();
+    expect(outcome, isNull);
+    await tester.pump(const Duration(seconds: 15));
+    expect(outcome?.status, AnimeMediaResolveStatus.timedOut);
+    expect(calls.last.method, 'cancel');
+    expect(_id(calls.last), _id(calls.first));
+    await result;
+  });
+
+  group('候选二次过滤', () {
+    test('播放器只继承宿主核准的请求头，不采纳网页伪造的字段', () {
+      const referer = 'https://$_site/detail';
+      final request = _request(userAgent: 'SuperXD-Test/1.0', referer: referer);
+      final result = sanitizeAnimeResolveCandidates([
+        {..._candidate(), 'referer': 'https://evil.example.org/', 'userAgent': 'forged', 'cookie': 'sample'},
+      ], request: request);
+      expect(result.single.userAgent, request.userAgent);
+      expect(result.single.referer, request.referer);
+    });
+
+    test('拒绝非网页协议、用户信息、越权主机、端口与混淆地址', () {
+      for (final url in [
+        'blob:https://$_site/id', 'file:///tmp/a.mp4', 'javascript:void(0)', 'data:video/mp4,abc',
+        '//$_cdn/index.m3u8', 'https://$_site@$_cdn/a.m3u8', 'https://@$_cdn/a.m3u8',
+        'https://$_cdn:8443/a.m3u8', 'https://evil.$_cdn/a.m3u8', 'https://$_cdn.evil.example.org/a.m3u8',
+        'https://$_cdn./a.m3u8', 'https://$_cdn\\@other.example.org/a.m3u8', '$_hls\r\nX-Test: value',
+        'https://%6dedia.example.org/a.m3u8', 'https://$_cdn/%0d%0aX-Test:a', '$_hls${'x' * 8192}',
+      ]) {
+        expect(_clean([_candidate(url: url)]), isEmpty, reason: url);
+      }
+    });
+
+    test('原生不能开启 HTTP，宿主显式放行也仅接受白名单媒体直链', () {
+      final candidate = _candidate(url: 'http://$_cdn/a.mp4', format: 'mp4');
+      expect(_clean([candidate]), isEmpty);
+      expect(_clean([candidate], allowHttpMedia: true).single.format, AnimeMediaFormat.mp4);
+      for (final url in ['http://$_cdn/api', 'http://$_cdn:8080/a.mp4', 'http://127.0.0.1/a.mp4']) {
+        expect(_clean([_candidate(url: url)], allowHttpMedia: true), isEmpty);
+      }
+    });
+
+    test('非 GET 的 HLS 保留原始清单，支持无后缀接口', () {
+      for (final source in ['xhr', 'fetch']) {
+        final candidate = _candidate(url: 'https://$_cdn/api', method: 'POST', body: _manifest, source: source);
+        final result = _clean([candidate]).single;
+        expect(result.format, AnimeMediaFormat.hls);
+        expect(result.httpMethod, 'POST');
+        expect(result.manifestBody, _manifest);
+        expect(result.discoveredBy, source);
+      }
+    });
+
+    test('GET 候选不携带正文', () {
+      expect(_clean([_candidate(body: _manifest)]).single.manifestBody, isNull);
+    });
+
+    test('清单大小按 UTF-8 字节统计，正好 2 MiB 可用，再多一个字节拒绝', () {
+      const limit = 2 * 1024 * 1024;
+      final body = '#EXTM3U\n#片${'a' * (limit - 13)}\n';
+      expect(_clean([_candidate(method: 'POST', body: body)]), hasLength(1));
+      expect(_clean([_candidate(method: 'POST', body: '${body}b')]), isEmpty);
+      expect(_clean([_candidate(method: 'POST', body: '#EXTM3U\n${'a' * limit}')]), isEmpty);
+    });
+
+    test('非 GET 缺失清单、伪造标记、非 HLS 和不允许的方法都拒绝', () {
+      expect(_clean([
+        _candidate(method: 'POST'),
+        _candidate(method: 'POST', body: '<html>#EXTM3U</html>'),
+        _candidate(method: 'POST', body: '#EXTM3Uextra\n'),
+        _candidate(method: 'POST', url: _mp4, format: 'mp4'),
+        _candidate(method: 'DELETE', body: _manifest),
+      ]), isEmpty);
+    });
+
+    test('只接受契约中的来源，旧式 iframe 发现须单独开启', () {
+      expect(_clean([_candidate(source: 'unexpected')]), isEmpty);
+      expect(_clean([_candidate(source: 'iframe')]), isEmpty);
+      expect(_clean([_candidate(source: 'iframe')], legacy: true).single.discoveredBy, 'iframe');
+    });
+
+    test('畸形回执字段逐项丢弃，保留有效候选', () {
+      final result = _clean([
+        null, true, 1, 'url', <String, Object?>{}, {..._candidate(), 'url': 42},
+        {..._candidate(), 'httpMethod': false}, {..._candidate(), 'discoveredBy': 0},
+        {..._candidate(), 'format': 1}, _candidate(format: 'unexpected'),
+        _candidate(format: 'mp4', method: 'POST', body: _manifest),
+        _candidate(url: _mp4, format: 'mp4', source: 'intercept'),
+      ]);
+      expect(result.single.url, Uri.parse(_mp4));
+    });
+
+    test('同一地址多个来源只保留一次，不合并不同查询参数', () {
+      final result = _clean([
+        _candidate(), _candidate(source: 'intercept'), _candidate(url: 'https://$_cdn/index.m3u8?part=2'),
+      ]);
+      expect(result.map((candidate) => candidate.url.query), ['part=1', 'part=2']);
+    });
+
+    test('最多八条，优先保留后发现的 HLS 与 MP4', () {
+      final result = _clean([
+        for (var i = 0; i < 10; i++)
+          _candidate(url: 'https://$_cdn/clip$i.webm', format: 'other', source: 'dom'),
+        _candidate(url: _mp4, format: 'mp4', source: 'dom'),
+        _candidate(),
+      ]);
+      expect(result, hasLength(8));
+      expect(result.take(2).map((candidate) => candidate.format), [AnimeMediaFormat.hls, AnimeMediaFormat.mp4]);
+    });
+
+    test('畸形候选列表的遍历量有上限', () {
+      Iterable<Object?> oversized() sync* {
+        for (var i = 0; i < 64; i++) {
+          yield null;
+        }
+        fail('超出本次校验预算');
+      }
+
+      expect(sanitizeAnimeResolveCandidates(oversized(), request: _request()), isEmpty);
+    });
+  });
+}
