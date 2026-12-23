@@ -43,6 +43,10 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
   // 排好的片源（读到播放记录后排一次）。
   late List<CinemaSourceRef> _sources = widget.title.sources;
   late Future<List<CinemaRoad>> _roads = _start();
+  Future<List<CinemaRoad>>? _pendingReload;
+  Future<List<CinemaRoad>>? _opening;
+  int _playIntent = 0;
+  bool _pickingSource = false;
   CinemaHistory? _history;
   // 最近取到选集的片源与它的选集（「接着看」据此知道有没有下一集）。
   (CinemaSourceRef, List<CinemaRoad>)? _loaded;
@@ -56,6 +60,7 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
   late final StreamSubscription<void> _sourceChanges;
 
   CinemaSourceRef get _ref => _sources[_source];
+  bool get _canPlay => !_pickingSource && _pendingReload == null && !identical(_opening, _roads);
 
   @override
   void initState() {
@@ -88,10 +93,12 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
   Future<List<CinemaRoad>> _start() async {
     try {
       final stats = await widget.service.sourceStats();
-      if (mounted) setState(() => _sources = rankCinemaSources(widget.title.sources, stats));
+      // 手动选源可能先于统计返回。此时不再重排或发起第二次加载。
+      if (mounted && _cancel == null) setState(() => _sources = rankCinemaSources(widget.title.sources, stats));
     } catch (error, stack) {
       campusLog('[Cinema] action=source_stats errorType=${error.runtimeType}\n$stack');
     }
+    if (!mounted || _cancel != null) return const [];
     return _load();
   }
 
@@ -107,16 +114,18 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
   }
 
   Future<List<CinemaRoad>> _load({bool fresh = false}) async {
+    _cancel?.complete();
+    final cancel = _cancel = Completer<void>();
     final ref = _ref;
     final rule = widget.service.rule(ref.ruleId);
     if (rule == null) throw const CinemaRuleException('这个源已经下架，换一个源试试');
-    _cancel?.complete();
-    final cancel = _cancel = Completer<void>();
     // 源还没同意（换了接口主机或改走转发）当场问（人工决策见 cinema_consent.dart）。
     final roads = await cinemaChapters(context, widget.service, rule, ref.source, fresh: fresh, cancel: cancel.future, carried: ref.carried);
-    if (mounted) setState(() => _loaded = (ref, roads));
+    if (!mounted || cancel.isCompleted) return roads;
+    setState(() => _loaded = (ref, roads));
     // 预取接着看那一集（这个源看过且线路与集还在；看完了是下一集），没看过就第一集。复用首次读取，不重复查库。
     final history = await (_historyLoad ??= _reloadHistory());
+    if (!mounted || cancel.isCompleted) return roads;
     final resume = history != null && history.ruleId == ref.ruleId && history.source == ref.source && history.road < roads.length && history.episode < roads[history.road].episodes.length;
     final episode = resume ? roads[history.road].episodes[_resumeTarget(history, roads).episode] : roads.first.episodes.first;
     unawaited(widget.service.warm(episode.url, rule: rule, cancel: cancel.future));
@@ -132,29 +141,74 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
     return (road: history.road, episode: history.episode, start: Duration.zero, label: '从头看 ${history.episodeName}');
   }
 
-  void _pickSource(int index) => setState(() {
-    _source = index;
-    _road = 0;
-    _roads = _load();
-  });
+  // iOS 原生菜单不改变当前路由。打开时就撤销等待中的续播，取消菜单也不恢复旧意图。
+  void _onSourceMenuChanged(bool open) {
+    if (!mounted) return;
+    setState(() {
+      _pickingSource = open;
+      if (open) {
+        _playIntent++;
+        _opening = null;
+      }
+    });
+  }
+
+  void _pickSource(CinemaSourceRef ref) {
+    // 菜单打开期间统计可能重排，按打开时点中的片源找回现在的位置。
+    final index = _sources.indexOf(ref);
+    if (index < 0 || index == _source) return;
+    setState(() {
+      _source = index;
+      _road = 0;
+      _reload();
+    });
+  }
+
+  // 标题区的「接着看」在选集列表外。换源、重试时同步禁用，只让最新一轮解除禁用。
+  void _reload({bool fresh = false}) {
+    final pending = _pendingReload = _load(fresh: fresh);
+    _roads = pending.whenComplete(() {
+      if (!mounted || _pendingReload != pending) return;
+      setState(() {
+        _pendingReload = null;
+      });
+    })..ignore();
+  }
 
   // 播的是当前片源时把已取到的选集交给播放页；接着看别的源时播放页自己取（缓存里有就不发请求）。
   Future<void> _play(int road, int episode, {Duration start = Duration.zero, CinemaSourceRef? source}) async {
+    if (!_canPlay) return;
+    final intent = ++_playIntent;
+    final current = _roads;
     final ref = source ?? _ref;
-    List<CinemaRoad>? roads;
-    if (ref == _ref) {
-      try {
-        roads = await _roads;
-      } catch (_) {
-        roads = null;
+    setState(() {
+      _opening = current;
+    });
+    try {
+      List<CinemaRoad>? roads;
+      if (identical(ref, _ref)) {
+        try {
+          // 首读的 Future 包含统计排序，完成时加载的可能已经是另一个源。
+          final result = await current;
+          final loaded = _loaded;
+          if (loaded != null && identical(loaded.$1, ref) && identical(loaded.$2, result)) roads = result;
+        } catch (_) {
+          // 选集失败时仍由播放页按目标源重新取。
+        }
+      }
+      if (!mounted || intent != _playIntent || _pickingSource || !identical(current, _roads) || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
+      await Navigator.push<void>(
+        context,
+        CampusPageRoute(builder: (_) => CinemaPlayerPage.title(service: widget.service, displayOrientation: widget.displayOrientation, title: widget.title, source: ref, road: road, episode: episode, start: start, roads: roads)),
+      );
+      if (mounted) await (_historyLoad = _reloadHistory());
+    } finally {
+      if (mounted && intent == _playIntent) {
+        setState(() {
+          _opening = null;
+        });
       }
     }
-    if (!mounted) return;
-    await Navigator.push<void>(
-      context,
-      CampusPageRoute(builder: (_) => CinemaPlayerPage.title(service: widget.service, displayOrientation: widget.displayOrientation, title: widget.title, source: ref, road: road, episode: episode, start: start, roads: roads)),
-    );
-    await (_historyLoad = _reloadHistory());
   }
 
   @override
@@ -209,7 +263,7 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
                               const SizedBox(height: CampusGap.medium),
                               FilledButton.icon(
                                 style: campusProminent,
-                                onPressed: () => unawaited(_play(target.road, target.episode, start: target.start, source: resumeSource)),
+                                onPressed: _canPlay ? () => unawaited(_play(target.road, target.episode, start: target.start, source: resumeSource)) : null,
                                 icon: const CampusIcon(CampusIcons.resume),
                                 label: Text(target.label),
                               ),
@@ -222,13 +276,14 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
                   const SizedBox(height: CampusGap.section),
                   CampusSurface(
                     padding: EdgeInsets.fromLTRB(16, campusFieldGap(context), 16, 16),
-                    child: CampusMenuField<int>(
+                    child: CampusMenuField<CinemaSourceRef>(
                       label: '片源',
-                      value: _source,
+                      value: _ref,
                       items: [
-                        for (final (index, ref) in _sources.indexed)
-                          CampusMenuItem(value: index, label: cinemaSourceLabel(widget.service, ref)),
+                        for (final ref in _sources)
+                          CampusMenuItem(value: ref, label: cinemaSourceLabel(widget.service, ref)),
                       ],
+                      onOpenChanged: _onSourceMenuChanged,
                       onChanged: _pickSource,
                     ),
                   ),
@@ -236,6 +291,7 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
                   FutureBuilder<List<CinemaRoad>>(
                     future: _roads,
                     builder: (context, snapshot) {
+                      if (snapshot.connectionState != ConnectionState.done) return const CampusLoading(label: '正在取选集', inline: true, network: true, remote: '片源站');
                       if (snapshot.hasError) {
                         final error = snapshot.error;
                         return CampusLoadError(
@@ -244,13 +300,10 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
                             CinemaHttpException(:final message) => '这个源$message，换一个源试试',
                             _ => '选集没取到',
                           },
-                          onRetry: () => setState(() {
-                            _roads = _load(fresh: true);
-                          }),
+                          onRetry: () => setState(() => _reload(fresh: true)),
                         );
                       }
-                      final roads = snapshot.data;
-                      if (roads == null) return const CampusLoading(label: '正在取选集', inline: true, network: true, remote: '片源站');
+                      final roads = snapshot.requireData;
                       final road = _road.clamp(0, roads.length - 1);
                       // 上次看到的那集标成选中，点它从上次的位置接着看。
                       final resume = history != null && resumeSource == _ref && history.road == road ? history : null;

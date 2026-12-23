@@ -45,6 +45,7 @@ class _CinemaSearchSectionState extends State<CinemaSearchSection> {
   // 新的一次搜索顶掉旧的：中断还没回来的请求，旧结果不再写界面。
   Completer<void>? _cancel;
   var _generation = 0;
+  String? _pendingKeyword;
 
   @override
   void initState() {
@@ -58,10 +59,14 @@ class _CinemaSearchSectionState extends State<CinemaSearchSection> {
   // 连不上（连接失败、超时）、拒绝访问（401、403、407、429、451 与 Cloudflare 人机验证）、出错（别的）各一行，只有一组时就一行；
   // 仍只写源名，具体原因照旧只进日志（CinemaService.search）。分组见 CinemaFailureKind。
   void _onQuery() {
-    if (_query.text.isNotEmpty || (_result == null && !_searching)) return;
+    // 同意前尚未进入搜索态。改词即撤回这次提交，改回原词也得重新提交，单纯移动光标不影响。
+    final keyword = _query.text.trim();
+    if (keyword.isNotEmpty && (_pendingKeyword == null || _pendingKeyword == keyword)) return;
+    _pendingKeyword = null;
+    _generation++;
+    if (keyword.isNotEmpty || (_result == null && !_searching && _message == null)) return;
     _cancel?.complete();
     _cancel = null;
-    _generation++;
     setState(() {
       _result = null;
       _searched = null;
@@ -82,11 +87,12 @@ class _CinemaSearchSectionState extends State<CinemaSearchSection> {
   }
 
   // 还没同意过的源先问一次（cinema_consent.dart）；不同意就不搜。
-  Future<bool> _consentRules() async {
+  Future<bool> _consentRules(int generation) async {
     final package = await _service.usable();
+    if (!mounted || generation != _generation) return false;
     final missing = await _service.unconsentedRules(package);
     if (missing.isEmpty) return true;
-    if (!mounted) return false;
+    if (!mounted || generation != _generation) return false;
     return askCinemaConsent(context, _service, missing, action: '同意并搜索');
   }
 
@@ -96,29 +102,41 @@ class _CinemaSearchSectionState extends State<CinemaSearchSection> {
       setState(() => _message = keyword.isEmpty ? '输入片名' : '片名最多 80 个字');
       return;
     }
+    if (_pendingKeyword == keyword) return;
     FocusScope.of(context).unfocus();
-    try {
-      if (!await _consentRules() || !mounted) return;
-    } catch (error, stack) {
-      campusLog('[Cinema] action=consent errorType=${error.runtimeType}\n$stack');
-      if (mounted) setState(() => _message = '拿不到片源规则，稍后再试');
-      return;
-    }
     // 结果正显示着时再搜同一个词是「重新搜」，不用最近的搜索结果（人工决策见 CinemaService.searchCacheLifetime）。
     final fresh = !_searching && _result != null && _searched == keyword;
     _cancel?.complete();
-    final cancel = _cancel = Completer<void>();
-    final generation = ++_generation;
+    _cancel = null;
     setState(() {
       _message = null;
-      _searched = keyword;
+      if (!fresh) {
+        _result = null;
+        _searched = null;
+      }
     });
+    if (_searching) _setSearching(false);
+    final generation = ++_generation;
+    _pendingKeyword = keyword;
+    try {
+      if (!await _consentRules(generation) || !mounted || generation != _generation || _query.text.trim() != keyword) return;
+    } catch (error, stack) {
+      campusLog('[Cinema] action=consent errorType=${error.runtimeType}\n$stack');
+      if (mounted && generation == _generation) setState(() => _message = '拿不到片源规则，稍后再试');
+      return;
+    } finally {
+      if (generation == _generation) _pendingKeyword = null;
+    }
+    final cancel = _cancel = Completer<void>();
     _setSearching(true);
     try {
       // 边搜边显示（人工决策见 cinema_service.dart 的 pauseAfter）：每回来一个源换一份快照。
       await for (final result in _service.search(keyword, cancel: cancel.future, fresh: fresh)) {
         if (!mounted || generation != _generation) return;
-        setState(() => _result = result);
+        setState(() {
+          _searched = keyword;
+          _result = result;
+        });
       }
     } catch (error, stack) {
       campusLog('[Cinema] action=search errorType=${error.runtimeType}\n$stack');
