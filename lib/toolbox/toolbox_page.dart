@@ -144,6 +144,9 @@ class _ToolboxPageState extends State<ToolboxPage> {
       child: FutureBuilder<void>(
         future: _ready,
         builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const Center(child: CampusLoading(label: '正在准备百宝箱'));
+          }
           if (snapshot.hasError) {
             return CampusLoadError(
               message: '百宝箱暂未就绪',
@@ -151,9 +154,6 @@ class _ToolboxPageState extends State<ToolboxPage> {
                 _ready = widget.runtime.initialize();
               }),
             );
-          }
-          if (!widget.runtime.isInitialized && snapshot.connectionState != ConnectionState.done) {
-            return const Center(child: CampusLoading(label: '正在准备百宝箱'));
           }
           return ListenableBuilder(
             listenable: widget.runtime.downloads,

@@ -63,6 +63,7 @@
 
 # 测试
 
+- app_pr7_polish_test.dart 挂起百宝箱和解析历史的重试，核对等待期间撤下上次错误和重试入口。解析历史删除后回读用 CampusReloadGuard 保留滚动位置并禁用旧行。
 - toolbox_widget_test.dart、toolbox_download_test.dart：首页、注册表与下载管理。
 - toolbox_submodule_test.dart：子模块框架（真实注册表的 id 与路径不撞、段落不登记服务与入口、电影院两段、电影院与生活不经开关；路径与有自己路由的模块；显隐与路由门禁回上一层；清除父模块逐个清子模块；列表页与左滑清除）；子模块的快捷入口在 app_shortcuts_test.dart。
 - background_transfer_test.dart：安卓后台传输的插件状态换算、失败原因日志、进度与交给插件的任务参数（插件本身与原生下载只有设备实测）。

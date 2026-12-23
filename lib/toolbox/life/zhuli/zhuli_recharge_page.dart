@@ -316,7 +316,8 @@ class _ZhuliShopPageState extends State<ZhuliShopPage> {
     future: _ready,
     builder: (context, snapshot) {
       final palette = CampusPalette.of(context);
-      if (snapshot.hasError) {
+      final loading = snapshot.connectionState != ConnectionState.done;
+      if (!loading && snapshot.hasError) {
         final error = snapshot.error;
         return CampusLoadError(message: error is ZhuliException ? error.message : '没读到在卖的券', onRetry: _reload);
       }
@@ -325,9 +326,12 @@ class _ZhuliShopPageState extends State<ZhuliShopPage> {
       if (data == null) return const Center(child: CampusLoading(label: '正在读取', network: true, remote: '住理生活'));
       if (!data.config.rechargeShown || !data.config.alipay) return Center(child: Text('这个学校没开支付宝付款', style: TextStyle(color: palette.onSurfaceVariant)));
       if (data.goods.isEmpty) return Center(child: Text('现在没有在卖的券', style: TextStyle(color: palette.onSurfaceVariant)));
-      return ListView(
-        padding: campusScrollPadding(context, const EdgeInsets.all(16)),
-        children: [for (final goods in data.goods) Padding(key: ValueKey(goods.id), padding: const EdgeInsets.only(bottom: CampusGap.medium), child: _card(context, goods))],
+      return CampusReloadGuard(
+        loading: loading,
+        child: ListView(
+          padding: campusScrollPadding(context, const EdgeInsets.all(16)),
+          children: [for (final goods in data.goods) Padding(key: ValueKey(goods.id), padding: const EdgeInsets.only(bottom: CampusGap.medium), child: _card(context, goods))],
+        ),
       );
     },
   );

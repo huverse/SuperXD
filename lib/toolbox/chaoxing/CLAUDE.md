@@ -56,7 +56,7 @@
   - chaoxing_account_sheet.dart：多账号管理弹层：主账号置顶不可拖，其余合成一个列表拖动排序（拖起的卡片保持圆角，不用默认的直角投影）；⋯里改备注名、设置标签、设为主账号与删除；登录已失效的行点警示图标重输密码修复；说明行只标例外（[人工决策] 见 chaoxing_store.dart 的 ownerLabel）。
   - chaoxing_tag_sheet.dart：账号标签的显示、管理与设置；颜色名与主题的 tagColors 一一对应（[人工决策] 在文件头）。
   - chaoxing_location_sheet.dart：收藏位置的管理弹层：地图能用时可在全屏地图上添加（起名必填，满 50 个不能再加，[人工决策] 在文件头），改名与删除。
-  - chaoxing_share_page.dart：出示代签码页：二维码与倒计时（从发出投递时起算，只会比中转早到点）；重新生成、改附带照片或离开本页时作废上一张。
+  - chaoxing_share_page.dart 出示代签码，倒计时从投递时起算。重新生成、改附带照片或离页时立即撤下旧码并请求作废。投递期间改选按最新勾选补发，过期代次返回的码直接作废。
   - chaoxing_settings_sheet.dart：签到设置弹层（学校单位始终显示、只挂一个时只读，[人工决策] 在文件内；推断用哪份课表并只读写明这次实际用的哪份、模拟的客户端；点了就勾上，存的时候都不禁用，也不等列表）与修复账号时重输密码的对话框。
   - chaoxing_sign_notices.dart：签到弹层里的时间提示与签退提示；往期活动照样能签、提示可能记为迟到（[人工决策] 在文件内）。
   - chaoxing_activity_card.dart：各页共用的活动卡片、签到入口 ChaoxingSignLauncher、一组签到的列表页 ChaoxingActivitiesPage 与二级页刷新按钮（顶栏玻璃圆钮，刷新中在圆钮里原地转）；整页读取失败用 theme 的 CampusLoadError。
@@ -86,6 +86,7 @@
 
 # 测试
 
+- chaoxing_ticket_ui_test.dart 覆盖换码失败、生成中改选、离页后投递完成的作废处理和照片预览重试的加载态。
 - chaoxing_upgrade_test.dart：设备冲突的单次恢复、并发与重登持久化、旧库迁移，Cookie 与新线路的重发边界、人脸确认上限、静态码和新版凭据包。
 
 - chaoxing_protocol_test.dart：协议、设备信息与设备码、学校单位、课表推断与坐标转换、人脸公钥与签名、验证码自动找缺口（合成题目 syntheticCaptcha 在 chaoxing_fake_server.dart）。

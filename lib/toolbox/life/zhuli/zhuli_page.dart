@@ -216,12 +216,12 @@ class _ZhuliPageState extends State<ZhuliPage> {
         child: FutureBuilder<void>(
           future: _ready,
           builder: (context, snapshot) {
+            if (snapshot.connectionState != ConnectionState.done) return const Center(child: CampusLoading(label: '正在准备'));
             if (snapshot.hasError) {
               return CampusLoadError(message: '住理生活暂未就绪', onRetry: () => setState(() {
                 _ready = _initialize();
               }));
             }
-            if (snapshot.connectionState != ConnectionState.done) return const Center(child: CampusLoading(label: '正在准备'));
             final phone = _phone;
             if (phone == null) {
               return ListView(

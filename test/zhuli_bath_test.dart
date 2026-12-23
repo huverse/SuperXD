@@ -27,8 +27,10 @@ import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
+import 'button_action_support.dart';
 import 'text_fit_support.dart';
 import 'toolbox_test_support.dart';
+import 'zhuli_test_support.dart';
 
 // 住理生活第二轮：洗浴（人工决策见 lib/toolbox/life/zhuli/zhuli_service.dart 文件头）。设备、楼栋与蓝牙帧全是合成的。
 
@@ -59,6 +61,7 @@ Map<String, Object?> _device(int id, {String module = '4,6', int status = 0, int
 // 假住理：登录、账户与计费规则、券、配置、设备与楼栋、下单与关水、蓝牙命令帧；记下每次请求。
 class _FakeBath {
   final requests = <Uri>[];
+  ZhuliReadRetry? retryRead;
   final valid = <String>{};
   var counter = 0;
   Map<String, Object?> config = {'bath_enable': 1, 'minimum_consume_balance': 0.0, 'continue_use_on_min_consume_balance_enabled': 0, 'force_supply_time': 0};
@@ -75,12 +78,14 @@ class _FakeBath {
   String? expireOn;
   // 挂起 device/get_by_id 响应（验证查设备期间并行提前发起蓝牙预连接）。
   Completer<void>? holdDeviceGet;
+  Completer<void>? holdRoomPage;
 
   int count(String path) => requests.where((uri) => uri.path == path).length;
   Map<String, String> lastQuery(String path) => requests.lastWhere((uri) => uri.path == path).queryParameters;
 
   late final client = MockClient((request) async {
     requests.add(request.url);
+    if (retryRead?.path == request.url.path) await retryRead!.respond();
     final query = request.url.queryParameters;
     // 同真实服务端：data 一律 base64，命令帧是 base64 包着的十六进制串（不套 JSON）。
     Map<String, Object?> ok(Object? data) => {'result': true, 'data': zhuliBase64(data is String ? data : jsonEncode(data))};
@@ -103,6 +108,7 @@ class _FakeBath {
       if (request.url.path == '/webapi/v1/device/get_by_id' && holdDeviceGet != null) {
         await holdDeviceGet!.future;
       }
+      if (query['page_index'] == '2' && holdRoomPage != null) await holdRoomPage!.future;
       reply = switch (request.url.path) {
         '/webapi/v1/staff/get_user_detail_by_id' => ok({
           'balance': '17.4900',
@@ -130,7 +136,7 @@ class _FakeBath {
           {'id': 'R0', 'name': '200', 'device_count': {'normal_count': 0, 'total_room_device_count': 0}},
           {'id': 'R1', 'name': '201', 'device_count': {'normal_count': 0, 'total_room_device_count': 2}},
         ]),
-        '/webapi/v1/device/list_room_device_by_consume_type' => ok(devices.values.toList()),
+        '/webapi/v1/device/list_room_device_by_consume_type' => ok(query['page_index'] == '2' ? const <Object>[] : devices.values.toList()),
         '/webapi/v1/device/collect_gprs_device_status' => ok(null),
         '/webapi/v1/consume/create_order' => ok({'order_id': 'O1', 'status': 'created', 'balance': '12.4900', if (query['net_type'] == '4') 'app_bytes': _frame(3, 0xAB)}),
         '/webapi/v1/staff/get_bill_detail_by_id' => ok({
@@ -513,6 +519,34 @@ void main() {
     Future<void> signIn(WidgetTester tester) async {
       await tester.runAsync(() => service.signIn(_phone, _password));
     }
+
+    testWidgets('按楼栋选设备：首读重试撤下错误，读取下一页时按钮只显示进度图标', (tester) async {
+      await signIn(tester);
+      await tester.binding.setSurfaceSize(const Size(400, 3000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      for (var id = 103; fake.devices.length < ZhuliClient.roomDevicePage; id++) {
+        fake.devices[id] = _device(id);
+      }
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold(body: Text('选设备'))));
+      final buildings = ZhuliReadRetry('/webapi/v1/building/list_onlybuilding');
+      fake.retryRead = buildings;
+      final picked = zhuliPickDevice(tester.element(find.text('选设备')), service: service, phone: _phone);
+      await _settle(tester);
+      await buildings.retry(tester);
+      for (final place in ['1号楼', '2层', '201']) {
+        await _settle(tester);
+        await tester.tap(find.text(place));
+      }
+      await _settle(tester);
+      fake.holdRoomPage = Completer<void>();
+      await tapBusyButton(tester);
+      fake.holdRoomPage!.complete();
+      await _settle(tester);
+      expect(find.text('加载更多'), findsNothing);
+      await tester.tap(find.text('设备号 101'));
+      await _settle(tester);
+      expect(await picked, 101);
+    });
 
     testWidgets('云端设备：查完给人看设备、余额与券余额、预扣与单价；开水后等设备开、水开了计时；关水后原地显示这一单的账；开水、关水与完成都不是提示条锚点', (tester) async {
       await signIn(tester);

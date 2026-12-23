@@ -22,6 +22,8 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_activity_card.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_captcha_dialog.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_code_cells.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_controller.dart';
+import 'package:superxd/toolbox/chaoxing/chaoxing_face_controller.dart';
+import 'package:superxd/toolbox/chaoxing/chaoxing_face_sheet.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_gesture_field.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_course_page.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_http.dart';
@@ -43,6 +45,28 @@ import 'package:superxd/toolbox/toolbox_runtime.dart';
 import 'chaoxing_fake_hub.dart';
 import 'chaoxing_fake_server.dart';
 import 'toolbox_test_support.dart';
+
+class _PhotoAccount extends Fake implements ChaoxingAccountRecord {}
+
+class _PhotoPicker extends Fake implements ChaoxingController {
+  @override
+  final _PhotoPreviews faces = _PhotoPreviews();
+}
+
+class _PhotoPreviews extends Fake implements ChaoxingFaceController {
+  final requests = <Completer<Uint8List>>[];
+
+  @override
+  Future<List<ChaoxingFaceImage>> faceImages(ChaoxingAccountRecord record) async =>
+      const [ChaoxingFaceImage(objectId: 'photo', useCount: 0, failedBefore: false)];
+
+  @override
+  Future<Uint8List> faceImageBytes(String objectId) {
+    final request = Completer<Uint8List>();
+    requests.add(request);
+    return request.future;
+  }
+}
 
 Future<void> waitUntil(WidgetTester tester, bool Function() done) async {
   for (var attempt = 0; attempt < 200 && !done(); attempt++) {
@@ -257,6 +281,49 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('学习通签到'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('选人脸照片重试中再点原位不误选，照片操作菜单仍可打开', (tester) async {
+    usePhoneScreen(tester);
+    final picker = _PhotoPicker();
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold()));
+    final sheet = showChaoxingFaceSheet(
+      tester.element(find.byType(Scaffold)),
+      controller: picker,
+      record: _PhotoAccount(),
+      pickImage: null,
+      pick: true,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    final menu = find.byTooltip('照片操作');
+    final card = find.ancestor(of: menu, matching: find.byType(CampusSurface));
+    expect(tester.widget<CampusSurface>(card).onTap, isNull);
+    picker.faces.requests.single.completeError(StateError('模拟预览失败'));
+    await tester.pumpAndSettle();
+    final retry = find.byTooltip('重新加载照片');
+    final position = tester.getCenter(retry);
+    await tester.tapAt(position);
+    await tester.pump();
+    expect(retry, findsNothing);
+    expect(tester.widget<CampusSurface>(card).onTap, isNull);
+    await tester.tapAt(position);
+    await tester.pump();
+    expect(ModalRoute.of(tester.element(card))!.isCurrent, isTrue);
+    expect(picker.faces.requests, hasLength(2));
+    await tester.tap(menu);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('保存到本机'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    picker.faces.requests.last.complete(Uint8List.fromList(fake.facePhotoBytes));
+    await tester.pumpAndSettle();
+    expect(tester.widget<CampusSurface>(card).onTap, isNotNull);
+    await tester.tap(find.text('用过 0 次'));
+    await tester.pumpAndSettle();
+    expect(find.text('选这次用的人脸照片'), findsNothing);
+    expect(await sheet, 'photo');
   });
 
   testWidgets('未登录时先登录，登录后能完成签到码签到', (tester) async {
