@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_motion.dart';
@@ -14,6 +15,24 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
+
+/// 顶栏更多操作。将按钮自身交给 showCampusMenu 作锚点，菜单内容与异步校验留在页面。
+class CampusMenuButton extends StatelessWidget {
+  const CampusMenuButton({super.key, required this.label, required this.onOpen, this.busy = false});
+
+  final String label;
+  final ValueChanged<BuildContext>? onOpen;
+  final bool busy;
+
+  @override
+  Widget build(BuildContext context) => CampusGlassCircleButton(
+    label: label,
+    size: 44,
+    busy: busy,
+    onPressed: onOpen == null ? null : () => onOpen!(context),
+    icon: const CampusIcon(CampusIcons.manage),
+  );
+}
 
 class CampusMenuItem<T> {
   const CampusMenuItem({required this.value, required this.label, this.icon, this.destructive = false});
@@ -309,11 +328,14 @@ class CampusMenuField<T> extends StatefulWidget {
     required this.value,
     required this.items,
     required this.onChanged,
+    this.onOpenChanged,
   });
   final String label;
   final T value;
   final List<CampusMenuItem<T>> items;
   final ValueChanged<T>? onChanged;
+  // 打开和收起成对通知，含原生菜单取消、等待期间字段被卸载的情况。
+  final ValueChanged<bool>? onOpenChanged;
 
   @override
   State<CampusMenuField<T>> createState() => _CampusMenuFieldState<T>();
@@ -326,10 +348,16 @@ class _CampusMenuFieldState<T> extends State<CampusMenuField<T>> {
   Future<void> _pick() async {
     if (_open) return;
     setState(() => _open = true);
-    final value = await showCampusMenu<T>(context, items: widget.items, selected: widget.value, matchWidth: true);
-    if (!mounted) return;
-    setState(() => _open = false);
-    if (value != null && value != widget.value) widget.onChanged?.call(value);
+    final onOpenChanged = widget.onOpenChanged;
+    final T? value;
+    try {
+      onOpenChanged?.call(true);
+      value = await showCampusMenu<T>(context, items: widget.items, selected: widget.value, matchWidth: true);
+    } finally {
+      if (mounted) setState(() => _open = false);
+      onOpenChanged?.call(false);
+    }
+    if (mounted && value != null && value != widget.value) widget.onChanged?.call(value);
   }
 
   @override
