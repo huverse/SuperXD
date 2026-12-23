@@ -370,7 +370,8 @@ final class AnimeDownloadQueue {
       for (final job in _jobs.values) {
         job.request = null;
       }
-      await _changes.close();
+      // 文件和传输已收尾。暂停中的界面订阅要等恢复后才能消费 done，不能占住工作区清理。
+      unawaited(_changes.close());
     }
   }
 }

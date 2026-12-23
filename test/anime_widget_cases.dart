@@ -10,6 +10,8 @@ import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
+import 'package:superxd/local/anime_sync_vault.dart';
+import 'package:superxd/local/anime_tracker_vault.dart';
 import 'package:superxd/local/cinema_mode_store.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_motion.dart';
@@ -97,6 +99,9 @@ class _Cinema {
   final tools = ToolboxFixture();
   final gate = AnimeTestGate(enabled: true);
   late final prefs = FileCinemaModePrefStore(tools.directory);
+  final trackerVault = MemoryAnimeTrackerVault();
+  final syncCredentialVault = MemoryAnimeSyncCredentialVault();
+  final syncKeyVault = MemoryAnimeSyncKeyVault();
   final opened = <AnimeWorkspacePort>[];
   bool offline = false;
   _DeferredCinema? deferred;
@@ -118,7 +123,13 @@ class _Cinema {
       return Uint8List.fromList(packageBytes());
     },
     openAnimeGatewayWorkspace: () async {
-      final workspace = await openAnimeGatewayWorkspace(tools.directory, network: const OnlineNetworkPolicy());
+      final workspace = await openAnimeGatewayWorkspace(
+        tools.directory,
+        network: const OnlineNetworkPolicy(),
+        trackerVault: trackerVault,
+        syncCredentialVault: syncCredentialVault,
+        syncKeyVault: syncKeyVault,
+      );
       opened.add(workspace);
       return workspace;
     },

@@ -17,6 +17,8 @@ import 'package:superxd/app_session.dart';
 import 'package:superxd/app_shortcuts.dart';
 import 'package:superxd/application/app_moments.dart';
 import 'package:superxd/application/campus_timetable.dart';
+import 'package:superxd/device/anime_media_resolver.dart';
+import 'package:superxd/device/anime_signed_verifier.dart';
 import 'package:superxd/device/display_orientation_device.dart';
 import 'package:superxd/device/manga_challenge_bridge.dart';
 import 'package:superxd/device/manga_external_storage.dart';
@@ -171,10 +173,21 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     // 工具与各自的服务都登记在注册表里；代签凭据包与私信共用同一个自建中转，地址同样只从构建参数来。
     catalog: toolboxCatalog,
     cinemaModePrefStore: FileCinemaModePrefStore.lazy(getApplicationSupportDirectory),
-    openAnimeGatewayWorkspace: () async => openAnimeGatewayWorkspace(
-      await getApplicationSupportDirectory(),
-      network: widget.services.network ?? const OnlineNetworkPolicy(),
-    ),
+    openAnimeGatewayWorkspace: () async {
+      final NetworkPolicy network = widget.services.network ?? const OnlineNetworkPolicy();
+      return openAnimeGatewayWorkspace(
+        await getApplicationSupportDirectory(),
+        network: network,
+        appBuild: int.tryParse((await PackageInfo.fromPlatform()).buildNumber) ?? 0,
+        envelopeVerifier: const DeviceAnimeSignedVerifier().verify,
+        mediaResolver: DeviceAnimeMediaResolver(
+          canResolve: () => mounted &&
+              WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+              (widget.services.features?.isOn(animeFlag) ?? animeFlag.fallback) &&
+              network.allows(NetworkService.animeWebResolve),
+        ),
+      );
+    },
     openMangaWorkspace: (base, {cacheDirectory}) async => openMangaGatewayWorkspace(
       base,
       externalStorage: DeviceMangaExternalStorage(baseDirectory: base),

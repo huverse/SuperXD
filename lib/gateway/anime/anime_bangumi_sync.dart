@@ -296,8 +296,10 @@ final class AnimeBangumiSync {
 
   /// 在用户确认解除授权后调用，当前代次的在途请求不再提交。
   Future<void> disconnect() {
+    if (_closed) return Future.error(_cancelled);
     _invalidate();
     return _authChanges.synchronized(() async {
+      if (_closed) throw _cancelled;
       _invalidate();
       await _vault.remove();
     });

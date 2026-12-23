@@ -211,8 +211,16 @@ final class AnimeOfflineStore {
   }
 
   Future<void> _tail = Future.value();
+  bool _closed = false;
+
+  /// 下载队列已停止后撤销旧存储的文件访问权，避免旧页面操作新一代的同名目录。
+  Future<void> close() {
+    _closed = true;
+    return _tail;
+  }
 
   Future<T> _serial<T>(Future<T> Function() action) async {
+    if (_closed) throw StateError('动漫离线存储已关闭');
     final before = _tail;
     final done = Completer<void>();
     _tail = done.future;
@@ -755,6 +763,11 @@ final class AnimeOfflineStore {
 
   Future<Directory?> _verify(String key, {required bool clean}) async {
     final available = await _serial(() async {
+      // 清空工作区后尚无队列任务，首次只读查询不用重建下载目录。
+      if (await _type(_root.parent) == FileSystemEntityType.notFound ||
+          await _type(_root) == FileSystemEntityType.notFound) {
+        return false;
+      }
       await _checkRoot();
       if (await _type(_path(key, published: true)) ==
           FileSystemEntityType.notFound) {
@@ -836,6 +849,7 @@ final class AnimeOfflineStore {
   });
 
   Future<void> cleanCorrupt() async {
+    if (_closed) throw StateError('动漫离线存储已关闭');
     await _checkRoot();
     await for (final dir in _root.list(followLinks: false)) {
       final key = p.basename(dir.path);

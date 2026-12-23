@@ -161,6 +161,7 @@ class ToolboxRuntime with WidgetsBindingObserver {
   final ToolboxSignedFetch? cinemaRules;
   // 启动分流和动漫工作区独立于普通影院服务，直达动漫无需取片源规则。
   final CinemaModePrefStore? cinemaModePrefStore;
+  // 普通入口和快捷入口各借用一个句柄，嗅探、弹幕和清理共用工作区的联网策略与生命周期。
   final AnimeWorkspaceFactory? openAnimeGatewayWorkspace;
   final DisplayOrientationPort? displayOrientation;
   final MangaWorkspaceFactory? openMangaWorkspace;

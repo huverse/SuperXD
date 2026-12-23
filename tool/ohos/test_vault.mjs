@@ -103,6 +103,23 @@ test('八个命名空间并发写相同键，各自只清除自己的数据', as
   }
 });
 
+test('动漫与漫画并发写同名键，逐个清空动漫授权、凭据和密钥不影响其余库', async () => {
+  const { call, open, instance } = fixture();
+  const anime = ['superxd_anime_tracker', 'superxd_anime_sync', 'superxd_anime_keys'];
+  const names = [...anime, 'superxd_manga_tracker', 'superxd_manga_sync', 'superxd_manga_keys'];
+  await Promise.all(names.map(name => call(name, 'write', 'same', name)));
+  assert.equal(new Set(names.map(name => instance.keyAliasFor(name))).size, names.length);
+  for (const name of names) assert.equal(open(name).entries.size, 1);
+  const cleared = new Set();
+  for (const namespace of anime) {
+    await call(namespace, 'deleteAll');
+    cleared.add(namespace);
+    for (const name of names) {
+      assert.equal(await call(name, 'read', 'same'), cleared.has(name) ? null : name);
+    }
+  }
+});
+
 test('迁移中断后保留已写入的新值，重入时仅补未写入的条目', async () => {
   const { instance, call, open, prefix, Storage } = fixture();
   const old = open(legacyName);

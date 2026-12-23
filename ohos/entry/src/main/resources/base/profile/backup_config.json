@@ -14,6 +14,9 @@
     "/data/storage/el2/base/files/hiappevent/",
     "/data/storage/el2/base/cache/",
     "/data/storage/el2/base/preferences/",
+    "/data/storage/el2/base/preferences/superxd_anime_tracker",
+    "/data/storage/el2/base/preferences/superxd_anime_sync",
+    "/data/storage/el2/base/preferences/superxd_anime_keys",
     "/data/storage/el2/database/rdb/social/",
     "/data/storage/el2/database/rdb/social.db",
     "/data/storage/el2/database/rdb/social.db-wal",
@@ -34,6 +37,9 @@
     "/data/storage/el2/base/haps/entry/files/developer.json",
     "/data/storage/el2/base/haps/entry/files/hiappevent/",
     "/data/storage/el2/base/haps/entry/cache/",
-    "/data/storage/el2/base/haps/entry/preferences/"
+    "/data/storage/el2/base/haps/entry/preferences/",
+    "/data/storage/el2/base/haps/entry/preferences/superxd_anime_tracker",
+    "/data/storage/el2/base/haps/entry/preferences/superxd_anime_sync",
+    "/data/storage/el2/base/haps/entry/preferences/superxd_anime_keys"
   ]
 }

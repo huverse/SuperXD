@@ -93,6 +93,8 @@ final class DeviceAnimeMediaResolver implements AnimeMediaResolvePort {
     final session = _active;
     if (session != null && session.owner == this && session.request.sessionId == sessionId) {
       _abort(session, AnimeMediaResolveStatus.cancelled);
+      // Dart 结果立即取消，清除工作区时还要等原生清理回执或 _closeNative 超时。
+      await _closing;
     }
   }
 

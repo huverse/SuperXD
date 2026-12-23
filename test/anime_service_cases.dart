@@ -12,6 +12,7 @@ class _Workspace extends Fake implements AnimeWorkspacePort {
   final queries = <AnimeFollowQuery>[];
   final saved = <AnimeFollowRecord>[];
   var settings = const AnimeSettings();
+  var failCredentialClear = false;
   int closeCalls = 0;
 
   @override
@@ -28,6 +29,11 @@ class _Workspace extends Fake implements AnimeWorkspacePort {
       status: AnimeFollowStatus.watching,
     ));
   }
+
+  @override
+  Future<List<AnimeWatchProgress>> listHistory({String keyword = '', int offset = 0, int limit = 50}) async => [
+    AnimeWatchProgress(subjectId: '样本', episodeId: '1', updatedAt: DateTime.utc(2026)),
+  ];
 
   @override
   Future<void> saveSettings(AnimeSettings value) async {
@@ -49,6 +55,7 @@ class _Workspace extends Fake implements AnimeWorkspacePort {
   Future<void> clearAll() async {
     settings = const AnimeSettings();
     saved.clear();
+    if (failCredentialClear) throw StateError('动漫同步凭据清除失败');
   }
 
   @override
@@ -168,6 +175,27 @@ void animeServiceTests() {
     expect(service.followKeyword, '合成星图');
     expect(service.followStatus, isNull);
     expect(service.settings.followSort, AnimeFollowSort.title);
+  });
+
+  test('清库后凭据清除失败，仍撤下追番与历史并报告失败', () async {
+    final workspace = _Workspace()..failCredentialClear = true;
+    final prefs = _ModeStore();
+    final service = AnimeService(workspace: workspace, modePrefStore: prefs);
+    addTearDown(service.close);
+    expect(await service.addLocalFollow('样本'), isTrue);
+    expect(await service.searchHistory('样本'), isTrue);
+    expect(service.follows, isNotEmpty);
+    expect(service.watching, isNotEmpty);
+    expect(service.history, isNotEmpty);
+    expect(await service.clearAll(), isFalse);
+    expect(service.follows, isEmpty);
+    expect(service.watching, isEmpty);
+    expect(service.history, isEmpty);
+    expect(service.historyKeyword, isEmpty);
+    expect(service.busy, isFalse);
+    expect((prefs.startup, prefs.last), (CinemaStartupMode.normal, CinemaMode.normal));
+    workspace.failCredentialClear = false;
+    expect(await service.clearAll(), isTrue);
   });
 
   test('清除后撤销检索，停留在动漫页再选记住上次以当前模式为准', () async {

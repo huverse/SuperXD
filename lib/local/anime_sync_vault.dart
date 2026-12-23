@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:cryptography/helpers.dart' show constantTimeBytesEquality;
+import 'package:flutter/foundation.dart' show ChangeNotifier;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import 'package:superxd/domain/anime_sync_models.dart';
@@ -137,7 +138,7 @@ final class AnimeSyncKey {
 
 /// 同一进程的多个入口也要串行完成读取、核对和替换。存储报错或内容损坏
 /// 一律向上传递，只有用户明确清除时可以跳过读取。
-abstract base class _Vault<T> {
+abstract base class _Vault<T> extends ChangeNotifier {
   _Vault.secure(this._storage) : _memory = null;
   _Vault.memory(Map<String, String>? values) : _storage = null, _memory = values ?? {};
 
@@ -166,6 +167,8 @@ abstract base class _Vault<T> {
 
   Future<void> _store(T value) async {
     final raw = _encode(value);
+    // 写入结果未知时也不得再用旧密钥或旧凭据发送快照。
+    notifyListeners();
     if (_storage case final storage?) {
       await storage.write(key: 'record', value: raw);
     } else {
@@ -176,6 +179,7 @@ abstract base class _Vault<T> {
   Future<T?> read() => _lock.synchronized(_load);
 
   Future<void> deleteAll() => _lock.synchronized(() async {
+    notifyListeners();
     if (_storage case final storage?) {
       await storage.deleteAll();
     } else {

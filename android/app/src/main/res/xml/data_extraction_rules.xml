@@ -49,6 +49,13 @@
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_manga_sync.xml" />
         <exclude domain="sharedpref" path="superxd_manga_keys.xml" />
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_manga_keys.xml" />
+        <!-- 动漫追踪授权、同步凭据和同步密钥。 -->
+        <exclude domain="sharedpref" path="superxd_anime_tracker.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_anime_tracker.xml" />
+        <exclude domain="sharedpref" path="superxd_anime_sync.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_anime_sync.xml" />
+        <exclude domain="sharedpref" path="superxd_anime_keys.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_anime_keys.xml" />
         <!-- 应用账号的设备密钥同样只属于这台设备（一台设备一把，与私信身份分开），不随备份与换机迁移。 -->
         <exclude domain="sharedpref" path="superxd_account.xml" />
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_account.xml" />
@@ -106,6 +113,13 @@
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_manga_sync.xml" />
         <exclude domain="sharedpref" path="superxd_manga_keys.xml" />
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_manga_keys.xml" />
+        <!-- 动漫追踪授权、同步凭据和同步密钥。 -->
+        <exclude domain="sharedpref" path="superxd_anime_tracker.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_anime_tracker.xml" />
+        <exclude domain="sharedpref" path="superxd_anime_sync.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_anime_sync.xml" />
+        <exclude domain="sharedpref" path="superxd_anime_keys.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_anime_keys.xml" />
         <!-- 应用账号的设备密钥同样只属于这台设备（一台设备一把，与私信身份分开），不随备份与换机迁移。 -->
         <exclude domain="sharedpref" path="superxd_account.xml" />
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_account.xml" />

@@ -672,6 +672,25 @@ test('Android 独立进程只对应用内绑定开放，订阅先于加载，退
   assert.doesNotMatch(bridge, /addJavascriptInterface|getCookie\(|safeBrowsingEnabled = false|Log\.[diwe]\(/);
 });
 
+test('iOS 动漫桥在 Runner 组登记并由 Runner 的 Sources 编译', () => {
+  const project = readFileSync(new URL('../../ios/Runner.xcodeproj/project.pbxproj', import.meta.url), 'utf8')
+    .replace(/\/\*.*?\*\//g, '');
+  const objects = [...project.matchAll(/([A-F0-9]{24})\s*=\s*\{\s*isa = (\w+);([^{}]*)\};/g)]
+    .map(([, identifier, type, body]) => ({ identifier, type, body }));
+  const unique = (type, matches) => {
+    const entries = objects.filter(entry => entry.type === type && matches(entry));
+    assert.equal(entries.length, 1, type);
+    return entries[0];
+  };
+  const bridge = unique('PBXFileReference', entry => entry.body.includes('path = AnimeMediaResolveBridge.swift;'));
+  const group = unique('PBXGroup', entry => entry.body.includes('path = Runner;'));
+  assert.ok(group.body.includes(bridge.identifier), 'Runner 组缺少动漫桥');
+  const buildFile = unique('PBXBuildFile', entry => entry.body.includes('fileRef = ' + bridge.identifier));
+  const runner = unique('PBXNativeTarget', entry => entry.body.includes('name = Runner;'));
+  const sources = unique('PBXSourcesBuildPhase', entry => runner.body.includes(entry.identifier));
+  assert.ok(sources.body.includes(buildFile.identifier), 'Runner 编译列表缺少动漫桥');
+});
+
 test('iOS 独立无痕数据区覆盖所有框架，绑定消息先于加载，释放时拆除脚本与处理器', () => {
   const ios = name => readFileSync(new URL('../../ios/Runner/' + name + '.swift', import.meta.url), 'utf8');
   const bridge = ios('AnimeMediaResolveBridge');

@@ -1,0 +1,445 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart' show ChangeNotifier, TargetPlatform, debugDefaultTargetPlatformOverride;
+import 'package:flutter/services.dart' show MethodCall, MethodChannel, PlatformException;
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as path;
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'package:superxd/device/anime_media_resolver.dart';
+import 'package:superxd/device/anime_signed_verifier.dart';
+import 'package:superxd/device/signed_content.dart';
+import 'package:superxd/domain/anime_media_resolve.dart';
+import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart';
+import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/gateway/anime/anime_download_queue.dart';
+import 'package:superxd/gateway/anime/anime_gateway_http.dart';
+import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
+import 'package:superxd/gateway/anime/anime_source_router.dart';
+import 'package:superxd/gateway/anime/anime_syncplay_client.dart';
+import 'package:superxd/local/anime_offline_store.dart';
+import 'package:superxd/local/anime_sync_vault.dart';
+import 'package:superxd/local/anime_tracker_vault.dart';
+
+import 'content_signing_support.dart';
+
+class _Policy extends ChangeNotifier implements NetworkPolicy {
+  NetworkMode mode = NetworkMode.online;
+  final denied = <NetworkService>{};
+  final checks = <NetworkService>[];
+
+  void switchToLocal() {
+    mode = NetworkMode.local;
+    notifyListeners();
+  }
+
+  @override
+  bool allows(NetworkService service) {
+    checks.add(service);
+    return !denied.contains(service) && networkModeAllows(mode, service);
+  }
+}
+
+// 三个动漫库使用同一个 record 键，模拟原生通道才能查出命名空间串用或误删。
+class _Storage {
+  static const anime = {'superxd_anime_tracker', 'superxd_anime_sync', 'superxd_anime_keys'};
+  static const other = {
+    'superxd_manga_tracker': 'tracker',
+    'superxd_manga_sync': 'sync',
+    'superxd_manga_keys': 'keys',
+  };
+  final records = {...other};
+  final cleared = <String>{};
+  String? failDelete;
+
+  Future<Object?> handle(MethodCall call) async {
+    final args = call.arguments as Map<Object?, Object?>;
+    final options = args['options'] as Map<Object?, Object?>;
+    if (debugCampusOsOverride == CampusOs.ios) {
+      expect(options['accessibility'], 'first_unlock_this_device');
+    }
+    final namespace = (options['storageNamespace'] ?? options['accountName']) as String;
+    switch (call.method) {
+      case 'read':
+        return records[namespace];
+      case 'write':
+        records[namespace] = args['value'] as String;
+      case 'deleteAll':
+        if (namespace == failDelete) throw PlatformException(code: 'storage');
+        cleared.add(namespace);
+        records.remove(namespace);
+      default:
+        throw UnsupportedError(call.method);
+    }
+    return null;
+  }
+}
+
+const _episode = AnimeOfflineId(subjectId: 'a', episodeId: 'e', sourceId: 'demo', roadKey: 'main');
+const _config = AnimeWebDavConfig(endpointUrl: 'https://dav.example.org/');
+const _deadline = Duration(seconds: 5);
+const _secureChannel = MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
+const _resolveChannel = MethodChannel('superxd/anime_resolve');
+final _denied = throwsA(isA<AnimeGatewayException>().having((e) => e.code, 'code', AnimeGatewayError.denied));
+final _cancelled = throwsA(isA<AnimeGatewayException>().having((e) => e.code, 'code', AnimeGatewayError.cancelled));
+
+AnimeMediaResolveRequest _request() => AnimeMediaResolveRequest(
+  episodePageUrl: Uri.parse('https://anime.example.org/watch'),
+  allowedHosts: const {'anime.example.org'},
+);
+
+Future<AnimeSyncPlayClient> _room(AnimeGatewayWorkspace workspace) => workspace.openSyncPlay(
+  endpoint: Uri.parse('tls://room.example.org'),
+  username: 'demo',
+  room: 'room',
+  identity: SyncPlayIdentity(subjectId: 'a', episodeId: 'e', cutDurationMs: 60000),
+);
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  late Directory root;
+  late _Policy policy;
+  late _Storage storage;
+  late DeviceAnimeMediaResolver resolver;
+
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+  });
+
+  setUp(() async {
+    root = await Directory.systemTemp.createTemp('anime-wiring-');
+    addTearDown(() => root.delete(recursive: true));
+    policy = _Policy();
+    addTearDown(policy.dispose);
+    storage = _Storage();
+    resolver = DeviceAnimeMediaResolver(canResolve: () => true);
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    debugCampusOsOverride = CampusOs.android;
+    messenger.setMockMethodCallHandler(_secureChannel, storage.handle);
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(_secureChannel, null);
+      messenger.setMockMethodCallHandler(_resolveChannel, null);
+      debugCampusOsOverride = null;
+      debugDefaultTargetPlatformOverride = null;
+    });
+  });
+
+  Future<AnimeGatewayWorkspace> open({DeviceAnimeSignedVerifier verifier = const DeviceAnimeSignedVerifier()}) async {
+    final workspace = await openAnimeGatewayWorkspace(
+      root,
+      network: policy,
+      appBuild: 1,
+      mediaResolver: resolver,
+      envelopeVerifier: verifier.verify,
+    );
+    addTearDown(workspace.close);
+    return workspace;
+  }
+
+  test('未配置弹弹play 时不联网，浏览、图搜和下载分别检查当前用途', () async {
+    final workspace = await open();
+    expect(workspace.danDanConfigured, isFalse);
+    expect(await workspace.fetchDanmaku(123), isEmpty);
+    expect(policy.checks, isEmpty);
+    policy.denied.addAll({NetworkService.animeBrowse, NetworkService.animeDownload});
+    await expectLater(workspace.bangumi.fetchSubjectDetail(1), _denied);
+    expect(policy.checks.last, NetworkService.animeBrowse);
+    policy.checks.clear();
+    await expectLater(workspace.traceMoe.searchByImageUrl('https://image.example.org/demo.jpg'), _denied);
+    expect(policy.checks.last, NetworkService.animeBrowse);
+    policy.checks.clear();
+    expect(await workspace.media.onBeforeRequest!(), isFalse);
+    expect(policy.checks.single, NetworkService.animeBrowse);
+    final queue = workspace.downloads;
+    final failed = queue.changes.firstWhere((task) => task.status == AnimeDownloadStatus.failed);
+    await queue.enqueue(AnimeDownloadRequest(
+      id: _episode, kind: AnimeDownloadKind.mp4, url: Uri.parse('https://anime.example.org/episode.mp4'),
+    ));
+    expect((await failed.timeout(_deadline)).error, AnimeDownloadError.restricted);
+    expect(policy.checks.last, NetworkService.animeDownload);
+  });
+
+  test('切到仅本机后，已开的同步、追踪、一起看、扩展和网页解析都重新检查策略', () async {
+    final workspace = await open();
+    await workspace.syncCredentialVault.write(_config);
+    await workspace.syncKeyVault.generate();
+    final sync = await workspace.openWebDavSync();
+    final together = await _room(workspace);
+    var nativeCalls = 0;
+    messenger.setMockMethodCallHandler(_resolveChannel, (call) async {
+      nativeCalls++;
+      return null;
+    });
+    // 此处故意不发偏好变更通知，逐次门禁仍要生效。
+    policy.mode = NetworkMode.local;
+    policy.checks.clear();
+    await expectLater(sync.sync(AnimeSyncSnapshot()), _denied);
+    expect(policy.checks.last, NetworkService.animeSync);
+    await expectLater(workspace.openWebDavSync(), _denied);
+    await expectLater(together.connect(), throwsA(
+      isA<SyncPlayException>().having((e) => e.failure, 'failure', SyncPlayFailure.rejected),
+    ));
+    await expectLater(workspace.bangumiSync.beginOAuth(clientId: 'demo'), _denied);
+    expect(policy.checks.last, NetworkService.animeTracker);
+    expect(await workspace.trackerVault.takePending(), isNull);
+    await expectLater(workspace.extensions.fetchRepository('demo', Uri.parse('https://repo.example.org/')), _denied);
+    expect(policy.checks.last, NetworkService.animeExtensions);
+    final result = await workspace.mediaResolver.resolve(_request());
+    expect(result.status, AnimeMediaResolveStatus.blocked);
+    expect(policy.checks.last, NetworkService.animeWebResolve);
+    expect(nativeCalls, 0);
+  });
+
+  test('观察期间切到仅本机，原生返回的候选不再交付', () async {
+    final workspace = await open();
+    messenger.setMockMethodCallHandler(_resolveChannel, (call) async {
+      final args = call.arguments as Map<Object?, Object?>;
+      policy.mode = NetworkMode.local;
+      return {
+        'sessionId': args['sessionId'],
+        'status': 'found',
+        'candidates': [
+          {
+            'url': 'https://anime.example.org/watch.mp4',
+            'format': 'mp4',
+            'httpMethod': 'GET',
+            'discoveredBy': 'dom',
+          },
+        ],
+      };
+    });
+    final result = await workspace.mediaResolver.resolve(_request());
+    expect(policy.mode, NetworkMode.local);
+    expect(result.status, AnimeMediaResolveStatus.blocked);
+    expect(result.candidates, isEmpty);
+  });
+
+  test('偏好变更已发起原生取消，紧接着清除仍须等窗口交接完成', () async {
+    final workspace = await open();
+    final started = Completer<void>();
+    final cancelling = Completer<void>();
+    final acknowledged = Completer<void>();
+    final reply = Completer<Object?>();
+    messenger.setMockMethodCallHandler(_resolveChannel, (call) async {
+      if (call.method == 'resolve') {
+        started.complete();
+        return reply.future;
+      }
+      cancelling.complete();
+      await acknowledged.future;
+      reply.complete(null);
+      return null;
+    });
+    final active = workspace.mediaResolver.resolve(_request());
+    await started.future.timeout(_deadline);
+    policy.switchToLocal();
+    await cancelling.future.timeout(_deadline);
+    expect((await active).status, AnimeMediaResolveStatus.cancelled);
+    final clearing = workspace.clearAll();
+    try {
+      await pumpEventQueue();
+      expect(storage.cleared, isEmpty);
+    } finally {
+      acknowledged.complete();
+    }
+    await clearing.timeout(_deadline);
+    expect(storage.cleared, _Storage.anime);
+  });
+
+  test('下载与一起看的订阅暂停时工作区仍能关闭，恢复接收后各自收到结束事件', () async {
+    final workspace = await open();
+    final together = await _room(workspace);
+    final paused = [
+      for (final stream in <Stream<Object>>[workspace.downloads.changes, together.events, together.chats])
+        stream.listen(null)..pause(),
+    ];
+    for (final subscription in paused) {
+      addTearDown(subscription.cancel);
+    }
+    await workspace.close().timeout(_deadline);
+    final ended = Future.wait(paused.map((subscription) => subscription.asFuture<void>()));
+    for (final subscription in paused) {
+      subscription.resume();
+    }
+    await ended.timeout(_deadline);
+  });
+
+  test('路由器通过已启用的规则搜索，浏览门禁拒绝时不发起请求', () async {
+    final workspace = await open();
+    final ids = await workspace.extensions.importKazumi(jsonEncode({
+      'name': '合成动画',
+      'api': 10,
+      'baseURL': 'https://anime.example.org',
+      'searchURL': '/search?q=@keyword',
+      'searchList': '//a',
+    }));
+    final id = ids.single;
+    await workspace.extensions.setEnabled(id, true);
+    policy.denied.add(NetworkService.animeBrowse);
+    final hit = await workspace.router.retrySource(id, '合成', workspace.extensionSearch.source(id));
+    expect(hit.status, AnimeSearchStatus.denied);
+    expect(policy.checks.last, NetworkService.animeBrowse);
+  });
+
+  test('扩展目录通过设备验签，官方与固定公钥都拒绝同一把钥签的漫画或影院信封', () async {
+    final signing = await TestSigning.create();
+    final verifier = DeviceAnimeSignedVerifier(keys: signing.keys);
+    final workspace = await open(verifier: verifier);
+    const payload = <String, Object?>{
+      'format': 1, 'version': 1, 'repoId': 'demo', 'publishedAt': '2025-01-01T00:00:00Z', 'plugins': <Object?>[],
+    };
+    Future<Uint8List> seal(SignedContent content) async =>
+        utf8.encode(jsonEncode(await signing.seal(payload, content, [signing.offline])));
+    final signed = await seal(SignedContent.animePlugin);
+    await workspace.extensions.refreshRepository('demo', signed);
+    expect(await workspace.extensions.catalog('demo'), isEmpty);
+    final pin = signing.keys.singleWhere((key) => key.keyId == 'offline-test').publicKey;
+    const pinned = DeviceAnimeSignedVerifier(keys: []);
+    expect(await pinned.verify(signed, pinnedPublicKeyBase64: pin), utf8.encode(jsonEncode(payload)));
+    final unverified = throwsA(isA<SignedEnvelopeException>().having((e) => e.reason, 'reason', 'unverified'));
+    await expectLater(verifier.verify(signed, pinnedPublicKeyBase64: signing.keys.first.publicKey), unverified);
+    for (final content in [SignedContent.mangaPlugin, SignedContent.cinema]) {
+      final foreign = await seal(content);
+      await expectLater(verifier.verify(foreign), unverified);
+      await expectLater(pinned.verify(foreign, pinnedPublicKeyBase64: pin), unverified);
+      await expectLater(workspace.extensions.refreshRepository('demo', foreign), throwsFormatException);
+    }
+  });
+
+  test('iOS 只清理带有仅本机保护的动漫钥匙串命名空间', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    debugCampusOsOverride = CampusOs.ios;
+    final workspace = await open();
+    await workspace.clearAll();
+    expect(storage.cleared, _Storage.anime);
+    expect(storage.records, _Storage.other);
+  });
+
+  test('复用工作区不允许更换验签信任表或构建号，关闭其中一个入口不撤销另一个入口', () async {
+    final workspace = await open();
+    await expectLater(open(verifier: const DeviceAnimeSignedVerifier(keys: [])), throwsStateError);
+    await expectLater(openAnimeGatewayWorkspace(
+      root, network: policy, appBuild: 2, envelopeVerifier: const DeviceAnimeSignedVerifier().verify,
+    ), throwsStateError);
+    final other = await open();
+    final queue = workspace.downloads;
+    await workspace.close();
+    expect(other.downloads, same(queue));
+    await queue.start();
+    expect(() => workspace.bangumi, throwsStateError);
+  });
+
+  test('替换密钥或移除账号时立即撤销原有 WebDAV 会话', () async {
+    final workspace = await open();
+    await workspace.syncCredentialVault.write(_config);
+    await workspace.syncKeyVault.generate();
+    final beforeRotation = await workspace.openWebDavSync();
+    await workspace.syncKeyVault.rotate();
+    policy.denied.add(NetworkService.animeSync);
+    await expectLater(beforeRotation.sync(AnimeSyncSnapshot()), _cancelled);
+    policy.denied.remove(NetworkService.animeSync);
+    final beforeRemoval = await workspace.openWebDavSync();
+    await workspace.syncCredentialVault.deleteAll();
+    policy.denied.add(NetworkService.animeSync);
+    await expectLater(beforeRemoval.sync(AnimeSyncSnapshot()), _cancelled);
+  });
+
+  test('切到仅本机使旧追踪会话失效，旧客户端不能撤销当前授权', () async {
+    final workspace = await open();
+    final tracker = workspace.bangumiSync;
+    policy.switchToLocal();
+    await expectLater(tracker.beginOAuth(clientId: 'demo'), _cancelled);
+    await expectLater(workspace.bangumiSync.beginOAuth(clientId: 'demo'), _denied);
+    await workspace.trackerVault.save(const AnimeTrackerTokenRecord(
+      accessToken: 'sample', username: 'demo', nickname: '合成账号', authMode: AnimeTrackerAuthMode.pat,
+    ));
+    await expectLater(tracker.disconnect(), _cancelled);
+    expect((await workspace.trackerVault.read())?.username, 'demo');
+  });
+
+  test('单个凭据库清理失败会报告错误，其余库照常清除，重试可以收尾', () async {
+    final workspace = await open();
+    await workspace.saveSettings(const AnimeSettings(incognito: true));
+    await workspace.syncCredentialVault.write(_config);
+    storage.failDelete = 'superxd_anime_sync';
+    await expectLater(workspace.clearAll(), throwsA(isA<PlatformException>()));
+    expect(storage.cleared, {'superxd_anime_tracker', 'superxd_anime_keys'});
+    expect((await workspace.syncCredentialVault.read())?.endpointUrl, _config.endpointUrl);
+    expect((await workspace.loadSettings()).incognito, isFalse);
+    storage.failDelete = null;
+    await workspace.clearAll();
+    expect(storage.cleared, _Storage.anime);
+    expect(storage.records, _Storage.other);
+  });
+
+  test('多个入口共用离线队列，清除会终止嗅探、撤销租约、清空动漫三库和离线文件，仍能继续使用', () async {
+    final workspace = await open();
+    final other = await open();
+    final queue = workspace.downloads;
+    final store = workspace.offlineStore;
+    expect(other.downloads, same(queue));
+    expect(other.offlineStore, same(store));
+    await workspace.saveSettings(const AnimeSettings(incognito: true, offlineQuotaBytes: 2 << 30));
+    expect(store.quotaBytes, 2 << 30);
+    await queue.start();
+    final key = _episode.taskKey;
+    await store.stage(_episode);
+    await store.write(key, 'video.mp4', [1, 2, 3]);
+    await store.commit(key);
+    final offline = (await store.readable(key))!;
+    expect(store.usedBytes, greaterThan(0));
+
+    final cinema = File(path.join(root.path, 'toolbox', 'cinema', 'cinema.db'));
+    await cinema.parent.create();
+    await cinema.writeAsString('keep');
+    await workspace.trackerVault.save(const AnimeTrackerTokenRecord(
+      accessToken: 'sample', username: 'demo', nickname: '合成账号', authMode: AnimeTrackerAuthMode.pat,
+    ));
+    await workspace.syncCredentialVault.write(_config);
+    await workspace.syncKeyVault.generate();
+    expect(storage.records.keys.toSet(), {..._Storage.other.keys, ..._Storage.anime});
+    final sync = await workspace.openWebDavSync();
+
+    final media = workspace.media;
+    Future<Object> lease() => media.registerStream(
+      Uri.parse('https://anime.example.org/episode.mp4'), allowedHosts: {'anime.example.org'}, generation: 1,
+    );
+    await lease();
+    final started = Completer<void>();
+    final reply = Completer<Object?>();
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(_resolveChannel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'resolve') {
+        started.complete();
+        return reply.future;
+      }
+      reply.complete(null);
+      return null;
+    });
+    final active = workspace.mediaResolver.resolve(_request());
+    await started.future.timeout(_deadline);
+    await other.clearAll();
+    expect((await active).status, AnimeMediaResolveStatus.cancelled);
+    expect(calls, ['resolve', 'cancel']);
+    await expectLater(lease(), throwsStateError);
+    await expectLater(queue.start(), throwsStateError);
+    await expectLater(sync.sync(AnimeSyncSnapshot()), _cancelled);
+    await expectLater(store.deleteEpisode(key), throwsStateError);
+    expect(await offline.exists(), isFalse);
+    expect(storage.cleared, _Storage.anime);
+    expect(storage.records, _Storage.other);
+    expect(await cinema.readAsString(), 'keep');
+    expect((await workspace.loadSettings()).incognito, isFalse);
+    expect(await workspace.offlineStore.readable(key), isNull);
+    expect(workspace.offlineStore.usedBytes, 0);
+    expect(other.downloads, same(workspace.downloads));
+  });
+}

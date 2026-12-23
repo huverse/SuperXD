@@ -302,14 +302,21 @@ void main() {
       'superxd_credentials', 'superxd_social', 'superxd_chaoxing', 'superxd_pdd', 'superxd_account',
       'superxd_zhuli', 'superxd_pangguai', 'superxd_panache', 'superxd_manga_remote', 'superxd_manga_source',
       'superxd_manga_tracker', 'superxd_manga_sync', 'superxd_manga_keys',
+      'superxd_anime_tracker', 'superxd_anime_sync', 'superxd_anime_keys',
     ]));
     final backup = File('android/app/src/main/res/xml/backup_rules.xml').readAsStringSync();
     final extraction = File('android/app/src/main/res/xml/data_extraction_rules.xml').readAsStringSync();
+    final sections = {
+      for (final tag in ['cloud-backup', 'device-transfer'])
+        tag: RegExp('<$tag\\b[^>]*>(.*?)</$tag>', dotAll: true).firstMatch(extraction)!.group(1)!,
+    };
     for (final namespace in namespaces) {
       for (final prefs in ['$namespace.xml', 'FlutterSecureKeyStorage:$namespace.xml']) {
         final rule = '<exclude domain="sharedpref" path="$prefs" />';
         expect(backup, contains(rule), reason: 'backup_rules 漏了 $prefs');
-        expect(rule.allMatches(extraction).length, 2, reason: 'data_extraction_rules 的云备份与换机迁移都要排除 $prefs');
+        for (final section in sections.entries) {
+          expect(rule.allMatches(section.value).length, 1, reason: '${section.key} 应排除一次 $prefs');
+        }
       }
     }
     // 本机诊断日志、开发者设置、教务插件与百宝箱（含漫画与动漫工作区）同样排除出系统备份与换机迁移。
@@ -380,6 +387,7 @@ void main() {
       '/data/storage/el2/base/files/logs/',
       '/data/storage/el2/base/files/developer.json',
       '/data/storage/el2/base/preferences/',
+      '/data/storage/el2/base/haps/entry/preferences/',
       '/data/storage/el2/database/rdb/social/',
       '/data/storage/el2/database/rdb/social.db',
       '/data/storage/el2/database/rdb/toolbox/',
@@ -399,6 +407,11 @@ void main() {
         for (final match in RegExp(r"storageNamespace: '(\w+)'").allMatches(file.readAsStringSync())) match.group(1)!,
     };
     expect(RegExp(r"'(superxd_\w+)'").allMatches(vaultList).map((m) => m.group(1)), unorderedEquals(actual));
+    for (final namespace in actual.where((name) => name.startsWith('superxd_anime_'))) {
+      for (final prefix in ['', 'haps/entry/']) {
+        expect(excludes, contains('/data/storage/el2/base/${prefix}preferences/$namespace'));
+      }
+    }
     final backupExt = File('ohos/entry/src/main/ets/backup/SuperXdBackupExtension.ets').readAsStringSync();
     expect(backupExt, allOf(contains('onBackupEx'), contains('onRestoreEx'), contains('BACKUP_EXCLUSION_PREFS'), contains('BACKUP_EXCLUSION_KEY')));
 

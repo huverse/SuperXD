@@ -326,8 +326,10 @@ final class AnimeSyncPlayClient {
     });
   }
 
-  Future<void> close() async {
-    if (_disposed) return;
+  Future<void>? _closing;
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
     _disposed = true;
     _retryTimer?.cancel();
     _heartbeatTimer?.cancel();
@@ -338,7 +340,9 @@ final class AnimeSyncPlayClient {
     _playlist = const [];
     _pendingPings.clear();
     await wire?.stop(_closed);
-    await Future.wait([_events.close(), _chats.close()]);
+    // 已断开套接字。页面暂停订阅不应阻塞工作区退出。
+    unawaited(_events.close());
+    unawaited(_chats.close());
   }
 
   _Wire get _session {
