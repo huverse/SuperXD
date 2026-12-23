@@ -94,6 +94,7 @@ interface AnimeSnapshot {
   episodeLabel?: string;
   progressLabel?: string;
   timeZone?: string;
+  targetUntilMs?: number;
   items: Array<AnimeCardItem>;
 }
 
@@ -114,12 +115,17 @@ function animeText(value: string | undefined, limit: number): string {
   return value.trim();
 }
 
-// 只保留显示字段。来自目录或片源的对象即使带了额外属性，也不能原样写入桌面卡片偏好。
+// 除点名截止时刻外只保留显示字段，不把目录或片源对象原样写入桌面卡片偏好。
 function parseAnimeSnapshot(raw: string): AnimeSnapshot {
   if (raw.length > 8192) throw new Error('oversized anime snapshot');
   const input = JSON.parse(raw) as AnimeSnapshot;
   if (!Array.isArray(input?.items)) throw new Error('invalid anime snapshot');
   const result: AnimeSnapshot = { items: [] };
+  if (input.targetUntilMs !== undefined) {
+    if (!Number.isSafeInteger(input.targetUntilMs)) throw new Error('invalid anime target expiry');
+    if (Date.now() >= input.targetUntilMs) return result;
+    result.targetUntilMs = input.targetUntilMs;
+  }
   const title = animeText(input.title, 80);
   const episodeLabel = animeText(input.episodeLabel, 40);
   const progressLabel = animeText(input.progressLabel, 24);
@@ -439,6 +445,8 @@ export class CourseWidgetStore {
         : openPrefs(context)?.getSync(KEY_ANIME_SNAPSHOT, '') as string);
       if (!raw) return data;
       const anime = snapshot === undefined ? parseAnimeSnapshot(raw) : JSON.parse(raw) as AnimeSnapshot;
+      // 直接交付的快照可能在上一张卡片等待 FormKit 的过程中到期。
+      if (anime.targetUntilMs !== undefined && Date.now() >= anime.targetUntilMs) return data;
       if (dimension === 2) {
         if (anime.title && anime.episodeLabel && anime.progressLabel) {
           data.hasRecent = true;

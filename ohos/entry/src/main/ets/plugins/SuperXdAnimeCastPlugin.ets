@@ -83,6 +83,8 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
   private sessionGeneration: number = 0;
   // 授权在切集时立即失效，原生连接仍要等串行清理时主动停止。
   private connecting: boolean = false;
+  // 已通知 Flutter 静音。重选设备进入 connecting 时，上一台设备可能仍在投屏。
+  private casting: boolean = false;
   private controller: avSession.AVCastController | null = null;
   private file: fileIo.File | null = null;
   private current: Playback | null = null;
@@ -140,6 +142,8 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
       } catch (error) {
         warn(error);
       }
+      // prepare 被重选打断后若已退到后台，新选择器可能提前返回，不能把静音留到下次播放。
+      if (this.session === null && this.casting && this.channel === channel) await this.release();
       if (this.channel === channel) result.success(outcome);
     }).catch(warn);
   }
@@ -167,9 +171,8 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
       mediaUri = call.argument('mediaUri') as string;
       if (!isAnimeMediaLease(mediaUri) || !mediaUri.endsWith('/0.mp4')) return 'failed';
     }
-    // outputDeviceChange 不带媒体或选择器标识，同集重选也要隔离上一次未完成的连接。
     const changed = this.current?.url !== next.url || this.current?.metadata.assetId !== next.metadata.assetId ||
-      this.owner !== id || (pick && this.connecting);
+      this.owner !== id;
     let opened: fileIo.File | null = null;
     if (changed && !isAnimeMediaLease(next.url) && !publicMedia(next.url)) {
       if (!next.url.startsWith('/')) return 'failed';
@@ -180,12 +183,24 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
         await this.release();
         this.owner = id;
         this.file = opened;
+      } else if (pick && this.connecting) {
+        // outputDeviceChange 不带选择器标识，重选须隔离旧会话，但不能按同名路径重开文件。
+        await this.release(false, true);
       }
-      if (this.session === null) await this.create(context, channel);
+      if (this.session === null) {
+        this.current = null;
+        await this.create(context, channel);
+      }
       const session = this.session;
       if (session === null || this.channel !== channel) throw new Error('detached');
       await this.publish(session, next);
       if (pick && deviceInfo.sdkApiVersion >= 14) {
+        if (!this.fileCurrent(next.url)) {
+          // 保留本页的媒体身份，连续重选也不得从已被替换的路径重新取得描述符。
+          await this.disconnect(true);
+          this.closeFile();
+          return 'failed';
+        }
         if (!host.isForeground() || this.channel !== channel || host.getAbilityContext() !== context) {
           await this.release();
           return 'failed';
@@ -216,6 +231,7 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
     const request = this.requested;
     this.cancelRequest();
     if (request !== null && (this.connecting || this.controller === null)) {
+      this.casting = false;
       this.channel?.invokeMethod('castEnded', request.owner);
     }
   }
@@ -285,16 +301,18 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
           });
           await this.control(controller, null, next, request);
           if (!this.authorized(request)) {
-            await this.release();
+            // 由队列中的下一条命令判定是重选同一成品，还是切集并归还描述符。
+            await this.release(false, true);
             return;
           }
           this.connecting = false;
           this.cancelRequest();
+          this.casting = true;
           this.channel?.invokeMethod('casting', this.owner);
         } catch (error) {
           warn(error);
           if (this.authorized(request)) await this.disconnect(true);
-          else await this.release();
+          else await this.release(false, true);
         }
       }).catch(warn);
     });
@@ -329,11 +347,13 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
         assetId: next.metadata.assetId, title: next.metadata.title, subtitle: next.metadata.subtitle,
         duration: next.metadata.duration, startPosition: next.position, mediaType: 'VIDEO', mediaUri: request.mediaUri,
       };
+      if (!this.fileCurrent(request.url)) throw new Error('changed');
       if (this.file !== null) description.fdSrc = { fd: this.file.fd };
       // 同一 assetId 先 prepare，再 start。两步均带合法 mediaUri，离线文件另附只读描述符。
       const item: avSession.AVQueueItem = { itemId: 0, description: description };
       await bounded(controller.prepare(item));
       if (!this.authorized(request) || controller !== this.controller) return;
+      if (!this.fileCurrent(request.url)) throw new Error('changed');
       await bounded(controller.start(item));
     } else if (previous !== null) {
       // 只下发用户跳转，不把每次进度刷新变成远端 seek。
@@ -359,17 +379,17 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
     this.controller = null;
   }
 
-  private async disconnect(failed: boolean, stop: boolean = false): Promise<void> {
+  private async disconnect(failed: boolean, stop: boolean = false, keepMedia: boolean = false): Promise<void> {
     const session = this.session;
     const request = this.requested;
     const active = this.controller !== null;
-    // prepare 时已有控制器，但还未发出 casting。旧请求被重选取代时不能撤回新请求复用的租约。
-    const notify = request !== null || (active && !this.connecting);
+    const notify = request !== null || (this.casting && !keepMedia);
     const shouldStop = (failed || stop) && (active || this.connecting);
     this.connecting = false;
     this.unlisten();
     this.cancelRequest();
     if (notify) {
+      this.casting = false;
       this.channel?.invokeMethod(failed ? 'castFailed' : 'castEnded', request?.owner ?? this.owner);
     }
     if (shouldStop && session !== null) {
@@ -378,6 +398,19 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
       } catch (error) {
         warn(error);
       }
+    }
+  }
+
+  // 持有原描述符期间，同一私有目录下删除重下的文件不会沿用原 inode。
+  private fileCurrent(url: string): boolean {
+    if (!url.startsWith('/')) return true;
+    if (this.file === null) return false;
+    try {
+      const path = fileIo.lstatSync(url);
+      return path.isFile() && !path.isSymbolicLink() && path.ino === fileIo.statSync(this.file.fd).ino;
+    } catch (error) {
+      warn(error);
+      return false;
     }
   }
 
@@ -390,9 +423,8 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
     this.file = null;
   }
 
-  private async release(failed: boolean = false): Promise<void> {
+  private async release(failed: boolean = false, keepMedia: boolean = false): Promise<void> {
     const session = this.session;
-    this.current = null;
     if (session !== null) {
       // 即使底层复用会话对象，也不能再接收本代的设备或控制器回调。
       this.sessionGeneration++;
@@ -401,7 +433,9 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
       } catch (error) {
         warn(error);
       }
-      await this.disconnect(failed, true);
+    }
+    await this.disconnect(failed, true, keepMedia);
+    if (session !== null) {
       this.session = null;
       try {
         await bounded(session.deactivate());
@@ -414,7 +448,10 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
         warn(error);
       }
     }
-    this.closeFile();
-    this.owner = 0;
+    if (!keepMedia) {
+      this.current = null;
+      this.closeFile();
+      this.owner = 0;
+    }
   }
 }

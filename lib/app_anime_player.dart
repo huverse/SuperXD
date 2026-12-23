@@ -847,6 +847,7 @@ final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort 
     if (publication == null || !publication.isCurrent()) throw const FormatException('离线文件不可用');
     final args = await AnimePlayerArgs.fromDownload(
       directory: publication.directory,
+      isCurrent: publication.isCurrent,
       taskKey: key,
       subject: task.metadata?.subject ?? request.subject,
       episode: task.metadata?.episode ?? request.episode,

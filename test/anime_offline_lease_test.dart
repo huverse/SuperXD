@@ -6,8 +6,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
+import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/gateway/anime/anime_offline_lease.dart';
 import 'package:superxd/local/anime_offline_store.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_playback_session.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
 
 const _id = AnimeOfflineId(
   subjectId: 'a',
@@ -156,6 +159,54 @@ void main() {
     final lease = await AnimeOfflineLease.open(next, playlist.path);
     addTearDown(lease.close);
     expect((await read(await segment(lease))).bodyBytes, [7, 6, 5, 4, 3]);
+  });
+
+  test('离线 MP4 等待投屏时同键删除重下，旧播放页重选不能复用或重签租约', () async {
+    final key = _id.taskKey;
+    Future<AnimeOfflinePublication> publish(int value) async {
+      await store.deleteEpisode(key);
+      await store.stage(_id);
+      await store.write(key, 'video.mp4', [value]);
+      await store.commit(key);
+      return (await store.publication(key))!;
+    }
+
+    final original = await publish(1);
+    final args = await AnimePlayerArgs.fromDownload(
+      directory: original.directory,
+      isCurrent: original.isCurrent,
+      taskKey: key,
+      subject: AnimeSubject(subjectId: 'a', title: '星空', updatedAt: DateTime.utc(2026)),
+      episode: const AnimeEpisode(subjectId: 'a', episodeId: '1', seasonId: 's'),
+      sourceId: _id.sourceId,
+      roadKey: _id.roadKey,
+    );
+    final input = AnimePlayerInput(null, args.episode, args.offline);
+    addTearDown(input.release);
+    var bindings = 0, releases = 0;
+    Future<AnimePlayerMedia> bind(String path) async {
+      bindings++;
+      final lease = await AnimeOfflineLease.openMp4(original, path);
+      return AnimePlayerMedia(url: lease.url, release: () async {
+        releases++;
+        await lease.close();
+      });
+    }
+
+    await input.prepareCast(bind);
+    final first = input.castUri!;
+    await input.prepareCast(bind);
+    expect(input.castUri, first);
+    expect((await read(first)).bodyBytes, [1]);
+    final replacement = await publish(2);
+    expect(replacement.directory.path, original.directory.path);
+    expect(input.canCast, isFalse);
+    expect(input.castUri, isNull);
+    await expectLater(input.prepareCast(bind), throwsStateError);
+    await input.release();
+    expect(bindings, 1);
+    expect(releases, 1);
+    await expectLater(read(first), throwsA(isA<http.ClientException>()));
   });
 
   test('整番删除中断在途 MP4，后续 Range 和重签都不能读取新成品', () async {

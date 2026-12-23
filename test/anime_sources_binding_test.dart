@@ -339,10 +339,12 @@ defineAnimeSource({
       offlineEpisode: item.episode,
     );
     final previous = await downloads.offlineArgs(launch);
+    expect(previous.args.offline!.isCurrent?.call(), isTrue);
     expect(await downloads.offlinePath(item.taskKey), path);
     await downloads.deleteDownload(item.taskKey);
     await enqueue();
     expect(previous.publication.isCurrent(), isFalse);
+    expect(previous.args.offline!.isCurrent?.call(), isFalse);
     await expectLater(downloads.offlineArgs(launch), throwsFormatException);
     expect(await downloads.offlinePath(item.taskKey), path);
     expect((await downloads.offlineArgs(launch)).publication.isCurrent(), isTrue);

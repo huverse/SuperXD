@@ -60,7 +60,7 @@ class Rollouts extends ChangeNotifier implements FeatureGate {
   // 功能开关：被点名（没到期）的直接开；配置里有就看条件、再按放量判定，没有用调用方给的默认值（新功能默认关、要关停的老功能默认开）。
   bool enabled(String id, {required bool fallback}) {
     final now = _now();
-    if (memory.targetsOf(subject).any((target) => target.id == id && target.activeAt(now))) return true;
+    if (_activeTarget(id, now) != null) return true;
     final rule = memory.config.rules[id];
     if (rule == null) return fallback;
     final created = memory.accountCreatedOf(subject);
@@ -73,6 +73,16 @@ class Rollouts extends ChangeNotifier implements FeatureGate {
   @override
   bool isOn(FeatureFlag flag) => enabled(flag.id, fallback: flag.fallback);
 
+  RolloutTarget? _activeTarget(String id, DateTime now) {
+    for (final target in memory.targetsOf(subject)) {
+      if (target.id == id && target.activeAt(now)) return target;
+    }
+    return null;
+  }
+
+  // 只交出当前有效点名的截止时刻，已过期的点名不限制后续按规则发布的快照。
+  DateTime? targetUntil(FeatureFlag flag) => _activeTarget(flag.id, _now())?.until;
+
   // 到期时即使配置与点名一直返回 304，持有隐私数据的入口也要按同一时钟重新判定。
   Duration? nextReview(FeatureFlag flag) {
     final now = _now();
@@ -81,6 +91,7 @@ class Rollouts extends ChangeNotifier implements FeatureGate {
     for (final at in [
       for (final target in memory.targetsOf(subject))
         if (target.id == flag.id) target.until,
+      if (rule?.minAccountDays case final days?) memory.accountCreatedOf(subject)?.add(Duration(days: days)),
       if (rule != null) ...[rule.from, rule.until, for (final stage in rule.stages) stage.from],
     ]) {
       if (at != null && at.isAfter(now) && (next == null || at.isBefore(next))) next = at;

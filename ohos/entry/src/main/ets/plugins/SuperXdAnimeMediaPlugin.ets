@@ -85,7 +85,7 @@ interface AudioTrack {
 
 interface ResolutionAttempt {
   rejected?: number;
-  reported?: number;
+  terminalCode?: number;
   timer?: number;
 }
 
@@ -250,10 +250,11 @@ class AnimeMediaSession {
       const attempt = this.attempt;
       if (attempt) {
         const code = nativeErrorCode(error);
-        if (!unsupported(error) || (attempt.reported !== undefined && attempt.reported !== code)) {
+        if (!unsupported(error) || (attempt.terminalCode !== undefined && attempt.terminalCode !== code)) {
           this.clearAttempt();
-        } else {
-          attempt.reported = code;
+        } else if (player.state === 'error') {
+          // 播放态的同码告警不能留给稍后的网络或解码终止事件。
+          attempt.terminalCode = code;
         }
       }
       this.checkFailure(player);
@@ -401,8 +402,8 @@ class AnimeMediaSession {
         if (player.state === 'error') this.failPlayback();
       }, 250);
     }
-    if (!terminal || attempt.rejected === undefined || attempt.reported === undefined) return;
-    if (attempt.rejected !== attempt.reported || this.recovery) {
+    if (!terminal || attempt.rejected === undefined || attempt.terminalCode === undefined) return;
+    if (attempt.rejected !== attempt.terminalCode || this.recovery) {
       this.failPlayback();
       return;
     }

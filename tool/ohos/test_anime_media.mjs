@@ -307,7 +307,7 @@ test('未拒绝超分的普通终止错误只回收一次，迟到的播放和�
 });
 
 test('超分命令拒绝后不匹配或过期的错误不触发重播', async () => {
-  for (const reason of ['different', 'expired', 'missing', 'interrupted']) {
+  for (const reason of ['different', 'expired', 'missing', 'warningOnly', 'interrupted']) {
     const bridge = setup();
     await bridge.create();
     const [player] = bridge.players;
@@ -320,8 +320,9 @@ test('超分命令拒绝后不匹配或过期的错误不触发重播', async ()
       timer.callback();
     }
     if (reason === 'interrupted') player.emit('error', failure(5411003));
+    if (reason === 'warningOnly') player.emit('error', failure(801));
     player.change('error');
-    if (reason === 'missing') {
+    if (reason === 'missing' || reason === 'warningOnly') {
       const [timer] = bridge.timers.values();
       timer.callback();
     } else {
@@ -333,6 +334,34 @@ test('超分命令拒绝后不匹配或过期的错误不触发重播', async ()
     assert.equal(bridge.events.filter(event => event.error).length, 1);
     await bridge.detach();
     bridge.check();
+  }
+});
+
+test('超分拒绝后的同码播放告警不能匹配随后到达的 IO、网络或格式终止错误', async () => {
+  for (const [rejected, fatal] of [[801, 5400103], [5400102, 5411003], [5410003, 5400106], [5410004, 5400104]]) {
+    for (const stateFirst of [true, false]) {
+      const bridge = setup();
+      await bridge.create();
+      await bridge.call('play');
+      const [player] = bridge.players;
+      player.setSuperResolution = async () => { throw failure(rejected); };
+      await bridge.call('setSuperResolution', { enabled: true });
+      player.emit('error', failure(rejected));
+      assert.equal(player.state, 'playing');
+      assert.equal(bridge.events.at(-1).superResolutionSupported, false);
+      if (stateFirst) player.change('error');
+      else player.emit('error', failure(fatal));
+      await ready();
+      if (stateFirst) player.emit('error', failure(fatal));
+      else player.change('error');
+      await ready();
+      assert.equal(bridge.players.length, 1);
+      assert.equal(player.releases, 1);
+      assert.equal(bridge.events.filter(event => event.error).length, 1);
+      assert.equal(bridge.events.at(-1).playing, false);
+      await bridge.detach();
+      bridge.check();
+    }
   }
 });
 
@@ -390,8 +419,8 @@ test('重建中普通播放器准备失败立即回收并只报告一次终止�
   bridge.check();
 });
 
-test('超分开关拒绝后，错误码与状态异步到达的两种顺序均只重建一次普通播放器', async () => {
-  for (const code of [801, 5400102]) {
+test('超分开关拒绝后，终止错误码与状态回调异步到达的两种顺序均只重建一次普通播放器', async () => {
+  for (const code of [801, 5400102, 5410003, 5410004]) {
     for (const stateFirst of [true, false]) {
       const bridge = setup();
       await bridge.create();
@@ -402,11 +431,13 @@ test('超分开关拒绝后，错误码与状态异步到达的两种顺序均�
       assert.equal(bridge.events.at(-1).superResolutionSupported, false);
       assert.equal(bridge.players.length, 1);
       first.emit('timeUpdate', 32000);
-      if (stateFirst) first.change('error');
+      // 即便 stateChange 回调迟到，终止错误发生时 AVPlayer.state 也应为 error。
+      first.state = 'error';
+      if (stateFirst) first.emit('stateChange', 'error', 0);
       else first.emit('error', failure(code));
       await ready();
       if (stateFirst) first.emit('error', failure(code));
-      else first.change('error');
+      else first.emit('stateChange', 'error', 0);
       await ready();
       assert.equal(bridge.players.length, 2);
       const second = bridge.players[1];

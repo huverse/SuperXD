@@ -135,6 +135,45 @@ test('续播、今日更新、本周排期分别绑定，校园午夜后仅凭�
   assert.deepEqual(JSON.parse(sent.at(-1).data.rowsJson), [monday, sunday]);
 });
 
+test('Flutter 退出后，三种尺寸重读快照均在点名截止时刻回退为空态', async () => {
+  const first = widgets();
+  const targetUntilMs = first.clock.now + 1000;
+  await first.publish({...snapshot, targetUntilMs});
+  assert.equal(JSON.parse(first.values.get('anime_snapshot')).targetUntilMs, targetUntilMs);
+  const reopened = widgets(18, first.values);
+  reopened.clock.now = targetUntilMs - 1;
+  assert.equal(reopened.add('recent', 2).title, recent.title);
+  assert.deepEqual(JSON.parse(reopened.add('today', 3).rowsJson), [sunday]);
+  assert.deepEqual(JSON.parse(reopened.add('week', 4).rowsJson), [monday, sunday]);
+  reopened.clock.now = targetUntilMs;
+  for (const id of ['recent', 'today', 'week']) reopened.form.onUpdateForm(id);
+  for (const entry of reopened.sent) {
+    assert.equal(entry.data.hasRecent, false);
+    assert.equal(entry.data.title, '');
+    assert.equal(entry.data.rowsJson, '[]');
+  }
+  assert.equal(reopened.sent.length, 3);
+  assert.equal(reopened.add('new', 2).hasRecent, false);
+});
+
+test('更新多张卡片期间点名到期，后续交付与已过期的发布均为空态', async () => {
+  const {add, clock, formProvider, publish, sent, values} = widgets();
+  add('recent', 2);
+  add('week', 4);
+  const targetUntilMs = clock.now + 1000;
+  const update = formProvider.updateForm;
+  formProvider.updateForm = async (id, data) => {
+    await update(id, data);
+    clock.now = targetUntilMs;
+  };
+  await publish({...snapshot, targetUntilMs});
+  assert.equal(sent[0].data.hasRecent, true);
+  assert.equal(sent[1].data.rowsJson, '[]');
+  await publish({...snapshot, targetUntilMs});
+  assert.equal(sent[2].data.hasRecent, false);
+  assert.equal(values.has('anime_snapshot'), false);
+});
+
 test('主题按队列刷新所有种类，重开后保留续播，复用编号与删除不会串卡', async () => {
   const {add, publish, plugin, values, sent} = widgets();
   add('small', 2);
@@ -240,6 +279,7 @@ test('清空、损坏、超限与写失败均撤下旧内容，课表和漫画�
   for (const invalid of [
     '{', '{}', JSON.stringify({items: [], extra: 'x'.repeat(8192)}),
     JSON.stringify({...snapshot, timeZone: 'invalid/zone'}),
+    ...[null, 'invalid', 1.5].map(targetUntilMs => JSON.stringify({...recent, targetUntilMs, items: []})),
   ]) {
     await publish(snapshot);
     await assert.rejects(invoke(plugin, 'publishAnime', {snapshot: invalid}), /WIDGET_UPDATE_FAILED/);

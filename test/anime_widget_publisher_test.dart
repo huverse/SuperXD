@@ -136,12 +136,16 @@ void main() {
     AppAccounts? accounts,
     DateTime? until,
     DateTime Function()? now,
+    RolloutRule? rule,
+    bool targeted = true,
   }) async {
-    final memory = FileRolloutMemory.memory();
+    final memory = FileRolloutMemory.memory(
+      config: RolloutConfig({animeFlag.id: ?rule}),
+    );
     await memory.saveTargets(
       'a',
       RolloutTargets(
-        flags: [RolloutTarget(animeFlag.id, until: until)],
+        flags: [if (targeted) RolloutTarget(animeFlag.id, until: until)],
         accountCreatedAt: date,
       ),
     );
@@ -180,6 +184,7 @@ void main() {
     expect(lifecycle.enabled, isTrue);
     await lifecycle.publish(progress, const []);
     expect(snapshot()['title'], '星空');
+    expect(snapshot().containsKey('targetUntilMs'), isFalse);
     final current = lifecycle.beginPublication();
     await accounts.signOut();
     expect(snapshot(), empty);
@@ -190,17 +195,71 @@ void main() {
     expect(current(), isFalse);
   });
 
+  test('账号满天数后赶在定时核对前发布，退号仍撤卡并作废在途查询', () async {
+    final accounts = AppAccounts(client: _Accounts());
+    addTearDown(accounts.dispose);
+    await accounts.load();
+    final eligible = date.add(const Duration(days: 7));
+    var now = eligible.subtract(const Duration(minutes: 1));
+    final lifecycle = await watch(
+      accounts: accounts,
+      now: () => now,
+      targeted: false,
+      rule: RolloutRule(id: animeFlag.id, percent: 100, minAccountDays: 7),
+    );
+    expect(lifecycle.enabled, isFalse);
+    expect(snapshot(), empty);
+    final gate = lifecycle.features! as Rollouts;
+    expect(gate.nextReview(animeFlag), const Duration(minutes: 1));
+    now = eligible;
+    expect(lifecycle.enabled, isTrue);
+    await lifecycle.publish(progress, const []);
+    expect(snapshot()['title'], '星空');
+    expect(snapshot().containsKey('targetUntilMs'), isFalse);
+    final current = lifecycle.beginPublication();
+    await accounts.signOut();
+    expect(lifecycle.enabled, isFalse);
+    expect(snapshot(), empty);
+    expect(current(), isFalse);
+  });
+
+  test('退出应用账号后即使设备仍在灰度内也撤下原账号快照', () async {
+    final accounts = AppAccounts(client: _Accounts());
+    addTearDown(accounts.dispose);
+    await accounts.load();
+    final lifecycle = await watch(
+      accounts: accounts,
+      rule: RolloutRule(id: animeFlag.id, percent: 100),
+    );
+    await lifecycle.publish(progress, const []);
+    expect(snapshot()['title'], '星空');
+    await accounts.signOut();
+    expect(lifecycle.enabled, isTrue);
+    expect(snapshot(), empty);
+  });
+
   testWidgets('点名到期时无配置变更也自动撤卡', (tester) async {
     final until = date.add(const Duration(seconds: 3));
     var now = date;
     final lifecycle = await watch(until: until, now: () => now);
     await lifecycle.publish(progress, const []);
+    expect(snapshot()['targetUntilMs'], until.millisecondsSinceEpoch);
     await tester.pump(const Duration(seconds: 2));
     expect(snapshot()['title'], '星空');
     now = until;
     await tester.pump(const Duration(seconds: 1));
     expect(snapshot(), empty);
     expect(lifecycle.enabled, isFalse);
+  });
+
+  test('发布前点名恰好到期时不能发成无期限快照', () async {
+    var now = date;
+    final until = date.add(const Duration(days: 1));
+    final lifecycle = await watch(until: until, now: () => now);
+    expect(lifecycle.enabled, isTrue);
+    now = until;
+    await lifecycle.publish(progress, const []);
+    expect(snapshot(), empty);
   });
 
   test('点名在后台到期，恢复前台立即复核撤卡', () async {

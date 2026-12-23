@@ -171,11 +171,14 @@ final class AnimePlayerDownload {
     required this.path,
     required this.sourceId,
     required this.roadKey,
+    this.isCurrent,
     this.danmakuPath,
     this.subtitlePath,
     this.cutKey,
   });
   final String taskKey, path, sourceId, roadKey;
+  // 同键重下仍会使用原路径，校验的是进入播放页时的成品代次。
+  final bool Function()? isCurrent;
   final String? danmakuPath, subtitlePath, cutKey;
 }
 
@@ -222,6 +225,7 @@ final class AnimePlayerArgs {
     required AnimeEpisode episode,
     required String sourceId,
     required String roadKey,
+    bool Function()? isCurrent,
     String? cutKey,
     Duration? start,
   }) async {
@@ -246,6 +250,7 @@ final class AnimePlayerArgs {
         sourceId: sourceId,
         roadKey: roadKey,
         path: path,
+        isCurrent: isCurrent,
         cutKey: cutKey,
         danmakuPath: await find(['danmaku.json']),
         subtitlePath: await find(['subtitle.srt', 'subtitle.vtt', 'subtitle.ass']),

@@ -10,7 +10,7 @@ import 'package:superxd/domain/share_card.dart' show isPublicAnimeLabel;
 
 typedef AnimeWidgetSchedule = ({String title, int weekday, String? time});
 
-/// 桌面只接收显示字段。标题来自用户或上游，片源、标识和原始分集名称都不发给 FormKit。
+/// 桌面只接收显示字段和可选的点名截止时刻。片源、标识和原始分集名称都不发给 FormKit。
 final class AnimeWidgetPublisher {
   const AnimeWidgetPublisher();
 
@@ -36,6 +36,7 @@ final class AnimeWidgetPublisher {
   Future<void> publish({
     AnimeWatchProgress? recent,
     Iterable<AnimeWidgetSchedule> schedule = const [],
+    DateTime? targetUntil,
   }) async {
     if (!campusIsOhos) return;
     final days = List.generate(7, (_) => <Map<String, Object>>[]);
@@ -56,6 +57,7 @@ final class AnimeWidgetPublisher {
     final title = recent?.subject?.displayTitle.trim() ?? '';
     final snapshot = {
       'timeZone': campusTimeZone,
+      'targetUntilMs': ?targetUntil?.millisecondsSinceEpoch,
       if (recent != null && isPublicAnimeLabel(title, maxLength: 80)) ...{
         'title': title,
         'episodeLabel': _episode(recent),

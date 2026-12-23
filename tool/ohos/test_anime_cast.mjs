@@ -50,6 +50,8 @@ const setup = (options = {}) => {
   const stat = {
     isDirectory: () => true, isSymbolicLink: () => !!options.link, isFile: () => true, ino: 77, dev: 23,
   };
+  const opened = new Map();
+  let nextFd = 98;
   const Plugin = runInNewContext(script + '\nSuperXdAnimeCastPlugin', {
     deviceInfo: { sdkApiVersion: options.api ?? 14 },
     SuperXdHostState: { getInstance: () => ({
@@ -78,13 +80,18 @@ const setup = (options = {}) => {
     media: { PlaybackSpeed: { SPEED_FORWARD_1_50_X: 6 } },
     fileIo: {
       OpenMode: { READ_ONLY: 1, NOFOLLOW: 8 },
-      lstatSync: () => stat, statSync: () => stat,
+      lstatSync: () => ({ ...stat, ino: options.ino ?? stat.ino }),
+      statSync: fd => opened.get(fd),
       openSync(path, mode) {
         assert.equal(path, offline);
         assert.equal(mode, 9);
-        return { fd: 98 };
+        const fd = nextFd++;
+        const ino = options.ino ?? stat.ino;
+        opened.set(fd, { ...stat, ino });
+        calls.push(['open', ino]);
+        return { fd };
       },
-      closeSync(file) { calls.push(['close', file.fd]); },
+      closeSync(file) { opened.delete(file.fd); calls.push(['close', file.fd]); },
     },
     MethodChannel: class {
       constructor(_messenger, name) { assert.equal(name, 'superxd/anime_cast'); }
@@ -212,7 +219,55 @@ test('建立连接时切集、换源或换页会停止投屏，旧回调不能�
   }
 });
 
-test('同集连接中重开选择器复用租约，取消后旧连接不能开始投屏', async () => {
+test('已投屏后重选设备，连接中切集只结束旧投屏一次，迟到的连接不能接管新集', async () => {
+  for (const duringPrepare of [false, true]) {
+    const options = {};
+    const mock = setup(options);
+    await mock.invoke('openCastPicker');
+    await mock.output();
+    assert.deepEqual(mock.events, [['casting', 1]]);
+    const stale = mock.captureOutput();
+    await mock.invoke('openCastPicker');
+    await mock.output(0);
+    const change = { assetId: 'anime:2' };
+    let switched;
+    if (duringPrepare) {
+      options.onPrepare = () => { switched = mock.invoke('updatePlayback', change); };
+      await mock.output();
+    } else {
+      switched = mock.invoke('updatePlayback', change);
+    }
+    assert.equal(await switched, 'ok');
+    assert.deepEqual(mock.events, [['casting', 1], ['castEnded', 1]]);
+    stale(1, { devices: [{ castCategory: 1 }] });
+    await mock.plugin.pending;
+    await mock.invoke('dispose');
+    assert.deepEqual(mock.events, [['casting', 1], ['castEnded', 1]]);
+    assert.equal(mock.all('start').length, 1);
+    assert.equal(mock.all('stop').length, 1);
+  }
+});
+
+test('已投屏后在 prepare 中再次重选，退后台导致新选择器无法打开时也解除静音', async () => {
+  const options = {};
+  const mock = setup(options);
+  await mock.invoke('openCastPicker');
+  await mock.output();
+  await mock.invoke('openCastPicker');
+  let reopened;
+  options.onPrepare = () => {
+    reopened = mock.invoke('openCastPicker');
+    mock.background();
+  };
+  await mock.output();
+  assert.equal(await reopened, 'failed');
+  assert.deepEqual(mock.events, [['casting', 1], ['castEnded', 1]]);
+  await mock.invoke('dispose');
+  assert.equal(mock.all('destroy').length, 1);
+  assert.equal(mock.events.length, 2);
+});
+
+test('同集连接中重开选择器复用原描述符，取消后旧连接不能开始投屏', async () => {
   const mock = setup();
   const input = { url: offline, mediaUri };
   assert.equal(await mock.invoke('openCastPicker', input), 'ok');
@@ -228,7 +283,56 @@ test('同集连接中重开选择器复用租约，取消后旧连接不能开�
   assert.equal(mock.all('destroy').length, 1);
   assert.deepEqual(mock.events, [['castEnded', 1]]);
   await mock.invoke('dispose');
-  assert.deepEqual(mock.all('close'), [98, 98]);
+  assert.deepEqual(mock.all('open'), [77]);
+  assert.deepEqual(mock.all('close'), [98]);
+});
+
+test('离线 MP4 连接或准备中同键重下，重选不能打开同路径的新成品', async () => {
+  for (const duringPrepare of [false, true]) {
+    const options = {};
+    const mock = setup(options);
+    const input = { url: offline, mediaUri };
+    await mock.invoke('openCastPicker', input);
+    const stale = mock.captureOutput();
+    await mock.output(0);
+    let reopened;
+    const replace = () => {
+      options.ino = 78;
+      reopened = mock.invoke('openCastPicker', input);
+    };
+    if (duringPrepare) {
+      options.onPrepare = replace;
+      await mock.output();
+    } else {
+      replace();
+    }
+    assert.equal(await reopened, 'failed');
+    assert.equal(await mock.invoke('openCastPicker', input), 'failed');
+    stale(1, { devices: [{ castCategory: 1 }] });
+    await mock.plugin.pending;
+    await mock.invoke('dispose');
+    assert.deepEqual(mock.all('open'), [77]);
+    assert.deepEqual(mock.all('close'), [98]);
+    assert.equal(mock.all('select').length, 1);
+    assert.equal(mock.all('start').length, 0);
+  }
+});
+
+test('离线 MP4 在连接回调或 prepare 回执前被替换，旧请求不再交付', async () => {
+  for (const duringPrepare of [false, true]) {
+    const options = {};
+    const mock = setup(options);
+    await mock.invoke('openCastPicker', { url: offline, mediaUri });
+    await mock.output(0);
+    if (duringPrepare) options.onPrepare = () => { options.ino = 78; };
+    else options.ino = 78;
+    await mock.output();
+    assert.equal(mock.all('prepare').length, duringPrepare ? 1 : 0);
+    assert.equal(mock.all('start').length, 0);
+    assert.deepEqual(mock.events, [['castFailed', 1]]);
+    await mock.invoke('dispose');
+    assert.deepEqual(mock.all('close'), [98]);
+  }
 });
 
 test('同集准备投屏期间重选设备，旧控制器不能结束新请求的租约', async () => {
@@ -249,6 +353,8 @@ test('同集准备投屏期间重选设备，旧控制器不能结束新请求�
   assert.deepEqual(mock.events, [['casting', 1]]);
   await mock.invoke('dispose');
   assert.deepEqual(mock.events, [['casting', 1], ['castEnded', 1]]);
+  assert.deepEqual(mock.all('open'), [77]);
+  assert.deepEqual(mock.all('close'), [98]);
 });
 
 test('设备列表尚为空时收到连接中事件，切集仍撤销在建连接', async () => {
@@ -367,7 +473,7 @@ test('离线投屏发送只读描述符及受控回环，切换与引擎卸载�
   assert.ok(mock.detached());
   assert.equal(mock.all('stop').length, 2);
   assert.equal(mock.all('destroy').length, 2);
-  assert.deepEqual(mock.all('close'), [98, 98]);
+  assert.deepEqual(mock.all('close'), [98, 99]);
 });
 
 test('离线投屏 prepare 拒绝后不启动、不泄漏路径，关闭时归还描述符', async () => {

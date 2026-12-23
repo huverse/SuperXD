@@ -30,7 +30,7 @@
 
 - anime_play_launch.dart 统一选集、续看和离线入口，重复或缺号分集使用来源内摘要，不按位置推断跨源身份。anime_player_args.dart 为在线媒体接收回环租约，为离线成品定位视频、弹幕与字幕。
 - anime_ohos_media_engine.dart 适配 CinemaEngine，按物理像素同步画面尺寸，超分回显以系统事件为准。投屏时静音本机并在切集撤回旧授权，见 anime_device_player_test.dart。
-- anime_player_page.dart 管换集、换源、全屏和进度写入。退后台排队暂停，候选交接和失败回退复核前台代次。anime_playback_session.dart 串行执行命令并管理单次取流、内核与资源释放。
+- anime_player_page.dart 管换集、换源、全屏和进度写入。退后台排队暂停，候选交接和失败回退复核前台代次。anime_playback_session.dart 串行执行命令并管理媒体租约，投屏重选仍核对首次离线成品代次。见 anime_offline_lease_test.dart。
 - anime_player_controls.dart 管手势、进度和连播。anime_switch_source_sheet.dart 按统一分集匹配候选。anime_oped_bar.dart 按剪辑校准片头片尾，只在播放轴跳转。
 - anime_player_options.dart 根据 cinema_engine.dart 的 CinemaEngineExtras 提供轨道与画面设置。anime_shader_assets.dart 仅为 mpv 加载 Anime4K 细节恢复着色器，不改变分辨率。
 - anime_danmaku_sheet.dart 管弹幕导入、弹弹play 映射与偏移。anime_subtitle_sheet.dart 管字幕轨道和本机字幕。离线播放只读本机文件。

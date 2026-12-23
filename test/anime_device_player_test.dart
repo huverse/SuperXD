@@ -57,6 +57,7 @@ class _PlayerPort implements AnimeOhosMediaPort {
 class _Cast implements AnimeCastPort {
   final published = <AnimeCastMedia>[];
   AnimeCastMedia? opened;
+  Completer<AnimeCastResult>? pending;
   final castEvents = StreamController<bool>.broadcast();
   final failureEvents = StreamController<void>.broadcast();
   bool failNextUpdate = false;
@@ -81,6 +82,7 @@ class _Cast implements AnimeCastPort {
   @override
   Future<AnimeCastResult> open(AnimeCastMedia media) async {
     opened = media;
+    if (pending case final waiting?) return waiting.future;
     return AnimeCastResult.opened;
   }
   @override
@@ -92,6 +94,55 @@ class _Cast implements AnimeCastPort {
 }
 
 void main() {
+  testWidgets('投屏后重选设备期间切集，旧会话结束恢复新集音量，迟到的重选失败不影响播放', (tester) async {
+    final flow = FlowFixture();
+    final cast = _Cast();
+    final first = _PlayerPort(), next = _PlayerPort();
+    final players = [first, next];
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: AnimePlayerPage(
+          args: flow.args(),
+          workspace: flow.workspace,
+          createEngine: (_) => AnimeOhosMediaEngine(players.removeAt(0)),
+          setAwake: flow.setAwake,
+          cast: cast,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    cast.castEvents.add(true);
+    await tester.pump();
+    expect(first.args.last, {'volume': 0.0});
+
+    final reselect = cast.pending = Completer<AnimeCastResult>();
+    await tester.tap(find.byTooltip('播放设置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('投屏 / 外播'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('打开'));
+    await tester.pump();
+    expect(cast.opened?.subtitle, '第一集');
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('下一集'));
+    await tester.pumpAndSettle();
+    expect(cast.published.last.subtitle, '第二集');
+    expect(next.calls, containsAllInOrder(['create', 'setVolume', 'play']));
+    expect(next.args.first, {'volume': 0.0});
+
+    cast.castEvents.add(false);
+    await tester.pump();
+    expect(next.args.last, {'volume': 1.0});
+    reselect.complete(AnimeCastResult.failed);
+    await tester.pumpAndSettle();
+    expect(next.args.where((args) => args.containsKey('volume')).map((args) => args['volume']), [0.0, 1.0]);
+    expect(next.calls, isNot(contains('pause')));
+    expect(find.text('未能打开投屏或外播'), findsNothing);
+    await flow.close(tester);
+  });
+
   testWidgets('下一集解析挂起时同步旧集暂停与续播卡片，后台失败不恢复旧集', (tester) async {
     final cast = _Cast();
     final flow = FlowFixture();

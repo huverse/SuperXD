@@ -33,16 +33,24 @@ final class AnimePlayerInput {
   final AnimePlayerDownload? download;
   final _cancel = Completer<void>();
   AnimePlayerMedia? _media, _castMp4;
-  Uri? get castUri => _castMp4?.url;
+  bool get _publicationCurrent => download?.isCurrent?.call() ?? true;
+  Uri? get castUri => _publicationCurrent ? _castMp4?.url : null;
 
   /// 鸿蒙离线 MP4 仅在用户同意投屏后补签回环租约，本机播放始终走私有文件。
   Future<void> prepareCast(Future<AnimePlayerMedia> Function(String path)? bind) async {
-    if (bind == null || download == null || _media != null || _castMp4 != null || _cancel.isCompleted) return;
-    final lease = await bind(download!.path);
-    if (_cancel.isCompleted || _castMp4 != null) {
-      await lease.release();
-    } else {
-      _castMp4 = lease;
+    if (bind == null || download == null || _media != null || _cancel.isCompleted) return;
+    if (_castMp4 == null && _publicationCurrent) {
+      final lease = await bind(download!.path);
+      if (_cancel.isCompleted || _castMp4 != null) {
+        await lease.release();
+      } else {
+        _castMp4 = lease;
+      }
+    }
+    // 签发期间和重选设备前都可能发生同键重下，缓存命中也须核对首次校验的成品。
+    if (!_publicationCurrent) {
+      await releaseCast();
+      throw StateError('离线成品已撤销');
     }
   }
 
@@ -53,7 +61,7 @@ final class AnimePlayerInput {
   }
 
   Uri? get url => _media?.url;
-  bool get canCast => _media?.canCast ?? download?.path.endsWith('/video.mp4') == true;
+  bool get canCast => _publicationCurrent && (_media?.canCast ?? download?.path.endsWith('/video.mp4') == true);
   String get sourceId => source?.sourceId ?? download!.sourceId;
   String get roadKey => source?.roadKey ?? download!.roadKey;
 

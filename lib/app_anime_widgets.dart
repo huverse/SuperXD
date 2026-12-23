@@ -20,7 +20,7 @@ final class AnimeWidgetLifecycle {
   StreamSubscription<void>? _changes;
   Timer? _expiry;
   String? _accountId;
-  bool? _available;
+  bool _reviewed = false;
   bool _disposed = false;
   bool _pendingClear = false;
   int _revision = 0;
@@ -38,7 +38,7 @@ final class AnimeWidgetLifecycle {
   }
 
   void _accountChanged() {
-    if (_available == null || _accountId != accounts?.accountId) _review();
+    if (!_reviewed || _accountId != accounts?.accountId) _review();
   }
 
   void resume() => _review(resumed: true);
@@ -52,13 +52,15 @@ final class AnimeWidgetLifecycle {
         final delay = rollouts.nextReview(animeFlag);
         if (delay != null) _expiry = Timer(delay, _review);
       }
-      final previous = _available;
+      final firstReview = !_reviewed;
+      final leftAccount = _accountId != null && _accountId != accounts?.accountId;
+      _reviewed = true;
       _accountId = accounts?.accountId;
-      final available = _available = enabled;
       if (campusIsOhos) {
-        if (!available && previous != false || resumed && _pendingClear) {
+        // 账号满天数时，实时判定可能先于定时核对放行发布。退号或失权不能依赖上次的开关值。
+        if (leftAccount || !enabled || resumed && _pendingClear) {
           unawaited(_withdraw());
-        } else if (previous == null || resumed) {
+        } else if (firstReview || resumed) {
           // 上一进程可能在 FormKit 更新前退出。只补发原生持久标记仍在的空快照。
           unawaited(_withdraw(recover: true));
         }
@@ -99,13 +101,24 @@ final class AnimeWidgetLifecycle {
     AnimeWatchProgress? recent,
     Iterable<AnimeWidgetSchedule> schedule,
   ) async {
+    if (_disposed || accounts?.loaded == false) return;
+    // 先取截止时刻再核对权限，防止两次读取之间点名过期却发出无期限快照。
+    final targetUntil = switch (features) {
+      final Rollouts rollouts => rollouts.targetUntil(animeFlag),
+      _ => null,
+    };
+    if (features != null && !enabled) return clear();
     final delivery = ++_delivery;
     // 用户已退出无痕并提交新快照时，恢复前台只交原生队列复核待撤标记。
     // 不能在新快照后面再排一次无条件清空。
     final pending = _pendingClear;
     _pendingClear = false;
     try {
-      await _publisher.publish(recent: recent, schedule: schedule);
+      await _publisher.publish(
+        recent: recent,
+        schedule: schedule,
+        targetUntil: targetUntil,
+      );
     } catch (_) {
       if (delivery == _delivery) _pendingClear = pending;
       rethrow;
