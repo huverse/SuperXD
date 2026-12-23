@@ -1,6 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
+import 'package:superxd/domain/anime_maintenance_models.dart';
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
@@ -24,7 +28,7 @@ class AnimeSettingsPage extends StatelessWidget {
 
   final AnimeService service;
 
-  Widget _group(BuildContext context, String title, List<Widget> rows) => Column(
+  static Widget _group(BuildContext context, String title, List<Widget> rows) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     spacing: CampusGap.small,
     children: [
@@ -239,6 +243,20 @@ class AnimeSettingsPage extends StatelessWidget {
           [1, 2, 3, 4, 5, 6, 7, 8], (v) => '$v 路'),
     ]),
     const SizedBox(height: CampusGap.section),
+    if (service.ports.maintenance != null) ...[
+      ListenableBuilder(
+        listenable: service,
+        builder: (context, _) => switch (service.ports.maintenance) {
+          final port? => _MaintenanceGroup(
+            key: ValueKey((port, service.dataGeneration)),
+            service: service,
+            port: port,
+          ),
+          null => const SizedBox.shrink(),
+        },
+      ),
+      const SizedBox(height: CampusGap.section),
+    ],
     _appearance(context),
   ], dataMenu: true);
 
@@ -267,6 +285,104 @@ class AnimeSettingsPage extends StatelessWidget {
       ),
     ),
   );
+}
+
+class _MaintenanceGroup extends StatefulWidget {
+  const _MaintenanceGroup({super.key, required this.service, required this.port});
+
+  final AnimeService service;
+  final AnimeMaintenancePort port;
+
+  @override
+  State<_MaintenanceGroup> createState() => _MaintenanceGroupState();
+}
+
+class _MaintenanceGroupState extends State<_MaintenanceGroup> {
+  AnimeMaintenancePreferences? _saved;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    if (!_loading) setState(() => _loading = true);
+    try {
+      _saved = await widget.port.load();
+    } catch (error, stack) {
+      campusLog('[Anime] action=read_maintenance errorType=${error.runtimeType}\n$stack');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<bool> _save(AnimeMaintenancePreferences Function(AnimeMaintenancePreferences) edit) async {
+    String? notice;
+    final port = widget.port;
+    final ok = await widget.service.updateMaintenance(() async {
+      // 后台检查也会更新检查时间，写入前只改本次选中的偏好。
+      final latest = await port.load();
+      final next = edit(latest);
+      try {
+        await port.save(next);
+        _saved = next;
+      } on AnimeNotificationDenied {
+        _saved = latest;
+        notice = '未获得通知权限，请在系统设置中允许通知';
+      } on AnimeScheduleException {
+        _saved = next;
+        notice = '设置已保存，后台排程未确认';
+        rethrow;
+      }
+    });
+    if (mounted && notice != null) showCampusToast(context, notice!);
+    return ok || notice != null;
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimeSettingsPage._group(context, '追番更新提醒', [
+    if (_saved == null)
+      ListTile(
+        leading: _icon(context, CampusIcons.sync, saving: _loading),
+        title: Text(_loading ? '正在读取设置' : '读取设置失败，点按重试'),
+        onTap: _loading ? null : _load,
+      )
+    else ...[
+      _Toggle(
+        service: widget.service,
+        label: '新集播出时提醒',
+        icon: CampusIcons.reminder,
+        consent: '按设定间隔向 Bangumi 查询在追番剧的播出进度。',
+        read: (_) => _saved!.enabled,
+        save: (value) => _save((latest) => latest.copyWith(enabled: value)),
+      ),
+      _Choice<int>(
+        service: widget.service,
+        label: '检查频率',
+        icon: CampusIcons.timer,
+        read: (_) => _saved!.intervalHours,
+        values: AnimeMaintenancePreferences.intervals,
+        format: (hours) => '每 $hours 小时',
+        save: (value) => _save((latest) => latest.copyWith(intervalHours: value)),
+      ),
+      _Toggle(
+        service: widget.service,
+        label: '仅 Wi-Fi',
+        icon: CampusIcons.web,
+        read: (_) => _saved!.wifiOnly,
+        save: (value) => _save((latest) => latest.copyWith(wifiOnly: value)),
+      ),
+      _Toggle(
+        service: widget.service,
+        label: '校园免打扰时段静音',
+        icon: CampusIcons.mute,
+        read: (_) => _saved!.respectQuietHours,
+        save: (value) => _save((latest) => latest.copyWith(respectQuietHours: value)),
+      ),
+    ],
+  ]);
 }
 
 String _number(double value) => value.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
@@ -445,7 +561,16 @@ class _PreferenceState<T extends Object> extends State<_Preference<T>> {
 }
 
 class _Toggle extends _Preference<bool> {
-  const _Toggle({required super.service, required super.label, required super.icon, required super.read, required super.save});
+  const _Toggle({
+    required super.service,
+    required super.label,
+    required super.icon,
+    required super.read,
+    required super.save,
+    this.consent,
+  });
+
+  final String? consent;
 
   @override
   Widget control(BuildContext context, Widget leading, bool selected, ValueChanged<bool>? onChanged, GlobalKey anchor) => CampusGlassScope(
@@ -457,7 +582,13 @@ class _Toggle extends _Preference<bool> {
         leading: leading,
         title: BalancedText(label),
         value: selected,
-        onChanged: (value) => onChanged?.call(value),
+        onChanged: (value) async {
+          if (value && consent != null) {
+            final allowed = await showCampusConfirm(context, title: '允许自动联网？', message: consent!, action: '允许');
+            if (!allowed || !context.mounted) return;
+          }
+          onChanged?.call(value);
+        },
       ),
     ),
   );

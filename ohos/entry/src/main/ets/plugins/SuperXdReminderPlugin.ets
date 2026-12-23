@@ -25,6 +25,7 @@ const MAX_OHOS_REMINDERS = 28;
 // 代理任务编号与展示通知编号互相独立。相同 notificationId 会覆盖通知栏里的上一条。
 const COURSE_NOTIFICATION_BASE = 610000;
 const SYNC_NOTICE_ID = 620000;
+const ANIME_NOTICE_ID = 620001;
 
 interface ReminderItemInput {
   title: string;
@@ -89,6 +90,7 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
         });
         break;
       case 'showSyncNotice':
+      case 'showAnimeNotice':
         this.showSyncNotice(call, result);
         break;
       default:
@@ -133,8 +135,14 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
   }
 
   private async showSyncNotice(call: MethodCall, result: MethodResult): Promise<void> {
-    const title = (call.argument('title') as string | null) ?? '';
-    const body = (call.argument('body') as string | null) ?? '';
+    const anime = call.method === 'showAnimeNotice';
+    const count = anime ? ((call.argument('count') as number | null) ?? 0) : 0;
+    if (anime && (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0)) {
+      result.success(false);
+      return;
+    }
+    const title = anime ? '追番更新' : (call.argument('title') as string | null) ?? '';
+    const body = anime ? `有 ${count} 部在追番剧更新了` : (call.argument('body') as string | null) ?? '';
     if (title.length === 0 || body.length === 0) {
       result.success(false);
       return;
@@ -150,10 +158,11 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
       return;
     }
     try {
-      const agent = await this.buildSyncRecordsWantAgent();
+      const id = anime ? ANIME_NOTICE_ID : SYNC_NOTICE_ID;
+      const agent = await this.buildNoticeWantAgent(id);
       const request: notificationManager.NotificationRequest = {
-        id: SYNC_NOTICE_ID,
-        notificationSlotType: notificationManager.SlotType.SOCIAL_COMMUNICATION,
+        id: id,
+        notificationSlotType: anime ? notificationManager.SlotType.CONTENT_INFORMATION : notificationManager.SlotType.SOCIAL_COMMUNICATION,
         tapDismissed: true,
         wantAgent: agent ?? undefined,
         content: {
@@ -173,20 +182,20 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
     }
   }
 
-  private async buildSyncRecordsWantAgent(): Promise<WantAgent | null> {
+  private async buildNoticeWantAgent(id: number): Promise<WantAgent | null> {
     try {
+      const parameters: Record<string, Object> = id === ANIME_NOTICE_ID ?
+        { 'shortcutId': 'cinema.anime' } : { 'route': '/academic/records' };
       return await wantAgent.getWantAgent({
         wants: [
           {
             bundleName: this.bundleName,
             abilityName: 'EntryAbility',
-            parameters: {
-              route: '/academic/records',
-            },
+            parameters: parameters,
           },
         ],
         actionType: wantAgent.OperationType.START_ABILITY,
-        requestCode: SYNC_NOTICE_ID,
+        requestCode: id,
         actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG],
       });
     } catch (_) {

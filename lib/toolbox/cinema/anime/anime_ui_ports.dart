@@ -26,6 +26,10 @@ final class AnimeUiPorts {
     this.tracking,
     this.webDav,
     this.defaults,
+    this.maintenance,
+    this.onCleared,
+    this.publishAnimeWidget,
+    this.openAnimeFormManager,
   });
 
   final AnimeBrowsePort? browse;
@@ -38,6 +42,10 @@ final class AnimeUiPorts {
   final AnimeTrackingPort? tracking;
   final AnimeWebDavPort? webDav;
   final AnimeDefaultsPort? defaults;
+  final AnimeMaintenancePort? maintenance;
+  final Future<void> Function()? onCleared;
+  final Future<void> Function()? publishAnimeWidget;
+  final Future<bool> Function()? openAnimeFormManager;
 
   factory AnimeUiPorts.fromWorkspace(AnimeWorkspacePort workspace) {
     T? read<T>() => workspace is T ? workspace as T : null;

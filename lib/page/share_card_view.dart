@@ -1,14 +1,17 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 
 // 私信里的分享卡片：标题行（图标 + 类型）、内容摘要、一个操作按钮。新增卡片类型在这里加一个分支。
 class ShareCardView extends StatelessWidget {
-  const ShareCardView({super.key, required this.card, required this.outgoing, this.onOpenSchedule, this.onImportSchedule, this.onOpenVideo, this.onOpenMangaList});
+  const ShareCardView({super.key, required this.card, required this.outgoing, this.onOpenSchedule, this.onImportSchedule, this.onOpenVideo, this.onOpenMangaList, this.onOpenAnimeList});
   final ShareCard card;
   final bool outgoing;
   final VoidCallback? onOpenSchedule;
@@ -16,6 +19,17 @@ class ShareCardView extends StatelessWidget {
   final VoidCallback? onImportSchedule;
   final VoidCallback? onOpenVideo;
   final VoidCallback? onOpenMangaList;
+  final VoidCallback? onOpenAnimeList;
+
+  Future<void> _copyRoom(BuildContext context, AnimeSyncPlayShare invite) async {
+    try {
+      await Clipboard.setData(ClipboardData(text: invite.toPublicShareText()));
+      if (context.mounted) showCampusToast(context, '已复制房间信息');
+    } catch (error, stack) {
+      campusLog('[ShareCard] action=copy_room errorType=${error.runtimeType}\n$stack');
+      if (context.mounted) showCampusToast(context, '复制失败，请重试');
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -67,6 +81,28 @@ class ShareCardView extends StatelessWidget {
           for (final item in items.take(3))
             Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: secondary),
           action(CampusIcons.open, '查看书单', onOpenMangaList),
+        ],
+      ),
+      AnimeWatchListShare(:final items) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          header(CampusIcons.episodes, '${items.length} 部动漫'),
+          const SizedBox(height: CampusGap.small),
+          for (final item in items.take(3))
+            Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: secondary),
+          action(CampusIcons.open, '查看番单', onOpenAnimeList),
+        ],
+      ),
+      final AnimeSyncPlayShare invite => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          header(CampusIcons.cinema, '一起看邀请'),
+          const SizedBox(height: CampusGap.small),
+          Text(invite.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.titleMedium),
+          Text(invite.episodeLabel, style: secondary),
+          Text('房间 ${invite.room}', style: secondary),
+          Text('${invite.host}:${invite.port}', style: secondary),
+          action(CampusIcons.copy, '复制房间信息', () => _copyRoom(context, invite)),
         ],
       ),
       UnknownShare() => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [

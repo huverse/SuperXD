@@ -56,7 +56,11 @@ GoRouter buildRouter({required AppSession session, required AppServices services
       final page = tool.openShared?.call(card);
       if (page == null) continue;
       if (toolboxRedirect(tools, toolboxPath(tool), unlocks: unlocks, features: features) != null) break;
-      final name = card is MangaReadingListShare ? 'MangaSharedListPage' : 'SharedVideoPage';
+      final name = switch (card) {
+        AnimeWatchListShare() => 'AnimeSharedListPage',
+        MangaReadingListShare() => 'MangaSharedListPage',
+        _ => 'SharedVideoPage',
+      };
       Navigator.of(context, rootNavigator: true).push(CampusPageRoute<void>(name: name, builder: (_) => page));
       return;
     }
@@ -121,6 +125,7 @@ GoRouter buildRouter({required AppSession session, required AppServices services
     gateway: gateway,
     openVideo: openSharedCard,
     openMangaList: openSharedCard,
+    openAnimeList: openSharedCard,
     openAccount: openAccount,
   );
   final minePage = MinePage(

@@ -123,11 +123,54 @@ test('拒收非法协议、伪造来源和非授权动作，错误输入不覆�
   assert.doesNotMatch(source, /hilog|console\.|[Ll]og\./);
 });
 
-test('EntryAbility 先拦截漫画 OAuth 和仓库链接，再分发其它 Want', () => {
+const anime = 'superxd-anime://oauth/bangumi?code=synthetic&state=nonce';
+const plugins = 'superxd-plugins://add-repo?module=anime&url=' + encodeURIComponent('https://repo.example.com/catalog.json');
+
+test('动漫授权与插件中心共用一次性冷启动回调，两种仓库模块热启动原样交付', () => {
+  const { plugin, events, attach, take } = setup();
+  const want = { action, uri: anime, parameters: { route: 'nav.today' } };
+  assert.equal(plugin.consume(want), true);
+  assert.equal(want.uri, '');
+  assert.equal(Object.keys(want.parameters).length, 0);
+  attach();
+  assert.equal(take(), anime);
+  assert.equal(take(), null);
+  for (const uri of [plugins, plugins.replace('anime', 'manga') + '&fingerprint=' + 'AB'.repeat(32),
+    anime.replace('code=synthetic&state=nonce', 'state=nonce&iss=https%3A%2F%2Fbgm.tv&code=synthetic')]) {
+    assert.equal(plugin.consume({ action, uri }), true);
+    assert.deepEqual(events.pop(), ['callback', uri]);
+  }
+});
+
+test('动漫拒绝伪造授权、混淆路径与非法加仓参数，冷启有效回调不会被覆盖', () => {
+  const { plugin, events, attach, take } = setup();
+  const invalid = [
+    anime.replace('?', '#'), anime.replace('bangumi', '../bangumi'), anime.replace('oauth', 'user@oauth'),
+    anime.replace('oauth', 'oauth:443'), anime.replace('bangumi', 'anilist'), anime.replace('code', 'access_token'),
+    anime + '#fragment', anime + '&iss=https://evil.example', anime + '&state=duplicate',
+    anime + '%0a', anime + '%FF', anime + 'x'.repeat(8192), anime.replace('anime', 'plugins'),
+    plugins.replace('module=anime', 'module=other'), plugins.replace('add-repo', 'add-repo/..'),
+    plugins.replace('add-repo', 'user@add-repo'), plugins.replace('plugins', 'anime'),
+    plugins + '&module=manga', plugins + '&auto=1', plugins + '&fingerprint=abc',
+    plugins + '&url=duplicate', plugins + 'x'.repeat(4096), plugins + '#fragment',
+    ...['file:///private', 'http://repo.example', 'https://127.0.0.1', 'https://repo.lan', 'https://user@repo.example',
+      'https://repo.example/../catalog.json', 'https://repo.example/?token=hidden', 'https://repo.example:65536',
+    ].map(address => plugins.split('url=')[0] + 'url=' + encodeURIComponent(address)),
+  ];
+  attach();
+  plugin.consume({ action, uri: plugins });
+  for (const uri of invalid) assert.equal(plugin.consume({ action, uri }), true);
+  assert.equal(take(), plugins);
+  for (const uri of invalid) plugin.consume({ action, uri });
+  assert.equal(events.length, 0);
+});
+
+test('EntryAbility 先拦截漫画、动漫 OAuth 和仓库链接，再分发其它 Want', () => {
   const ability = JSON.parse(read('module.json5')).module.abilities.find(item => item.name === 'EntryAbility');
   assert.deepEqual(ability.skills.find(skill => skill.actions.includes(action)), {
     actions: [action], entities: ['entity.system.browsable'],
-    uris: [{ scheme: 'superxd-manga', host: 'oauth' }, { scheme: 'superxd-manga', host: 'add-repo' }],
+    uris: [{ scheme: 'superxd-manga', host: 'oauth' }, { scheme: 'superxd-manga', host: 'add-repo' },
+      { scheme: 'superxd-plugins', host: 'add-repo' }, { scheme: 'superxd-anime', host: 'oauth' }],
   });
   const entry = read('ets/entryability/EntryAbility.ets');
   assert.match(entry, /onCreate\(want:[^}]*this\.mangaOAuth\.consume\(want\)/);

@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -73,6 +75,7 @@ class AnimeMoreView extends StatelessWidget {
               trailing: CampusIcon(CampusIcons.next, color: colors.onSurfaceVariant, size: 20),
               onTap: () => service.pushPage(context, CampusPageRoute<void>(builder: (_) => page)),
             ),
+          if (campusIsOhos && service.ports.openAnimeFormManager != null) _AnimeCardTile(service: service),
         ],
       ),
     );
@@ -108,4 +111,40 @@ class AnimeMoreView extends StatelessWidget {
       ),
     ),
   );
+}
+
+class _AnimeCardTile extends StatefulWidget {
+  const _AnimeCardTile({required this.service});
+  final AnimeService service;
+
+  @override
+  State<_AnimeCardTile> createState() => _AnimeCardTileState();
+}
+
+class _AnimeCardTileState extends State<_AnimeCardTile> {
+  bool _opening = false;
+
+  Future<void> _open() async {
+    if (_opening) return;
+    setState(() => _opening = true);
+    try {
+      final ports = widget.service.ports;
+      await ports.publishAnimeWidget?.call();
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true || ports != widget.service.ports) return;
+      final opened = await ports.openAnimeFormManager?.call();
+      if (mounted && opened != true) showCampusToast(context, '请从系统卡片管理添加追番卡片');
+    } finally {
+      if (mounted) setState(() => _opening = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final icon = CampusIcon(CampusIcons.add, color: CampusPalette.of(context).primary);
+    return ListTile(
+      leading: _opening ? CampusProgressRing(size: 28, child: icon) : icon,
+      title: Text(_opening ? '正在打开' : '添加追番桌面卡片'),
+      onTap: _opening ? null : _open,
+    );
+  }
 }

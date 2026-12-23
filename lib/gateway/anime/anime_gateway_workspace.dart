@@ -15,6 +15,7 @@ import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_remote_models.dart' show MangaRemoteException, mangaHttpsOrigin;
 import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/gateway/anime/anime_bangumi_client.dart';
 import 'package:superxd/gateway/anime/anime_bangumi_sync.dart';
 import 'package:superxd/gateway/anime/anime_dandan_client.dart';
@@ -337,7 +338,7 @@ final class _Engines {
 }
 
 /// 工作区开关和本机操作均不联网，不受设备联网偏好变更影响。
-final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpdater, AnimeWorkspaceResets {
+final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpdater, AnimeWorkspaceResets, AnimeWatchListPort {
   AnimeGatewayWorkspace._(this._device, this._resolver);
 
   final _DeviceWorkspace _device;
@@ -597,6 +598,8 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
       _local.listEpisodes(subjectId, seasonId: seasonId);
 
   @override
+  Future<int> importWatchList(AnimeWatchListShare card) => _local.importWatchList(card);
+  @override
   Future<void> saveFollow(AnimeFollowRecord record) => _local.saveFollow(record);
   @override
   Future<AnimeFollowRecord?> loadFollow(String subjectId) => _local.loadFollow(subjectId);
@@ -608,6 +611,9 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
 
   @override
   Future<void> saveProgress(AnimeWatchProgress progress) => _local.saveProgress(progress);
+  @override
+  Future<Map<String, int>> countCompletedEpisodes(Set<String> subjectIds) =>
+      _local.countCompletedEpisodes(subjectIds);
   @override
   Future<AnimeWatchProgress?> loadProgress(String subjectId, String episodeId) =>
       _local.loadProgress(subjectId, episodeId);

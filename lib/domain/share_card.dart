@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:superxd/domain/anime_media_resolve.dart';
+import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -207,6 +209,206 @@ MangaReadingListShare _readingList(Map<String, Object?> json, Map<String, Object
   return MangaReadingListShare(listTitle: _text(body['listTitle'], '书单名称', max: 512), items: items, createdAt: date);
 }
 
+final _privateAnimeText = RegExp(
+  r'[\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff\\]|%[\da-f]{2}|//|www\.|'
+  r'(?:^|[\s=])/[^\s/]+/|\beyJ[\w-]+\.[\w-]+\.[\w-]+|\bSXDA-|'
+  r'(?:https?|file|data|fd|content|blob|javascript):|-----BEGIN|'
+  r'(?:cookie|token|password|passwd|passphrase|authorization|credential|sessionid|secret|private[ _-]?key|api[ _-]?key)\b|'
+  r'(?:key|auth|pass|pwd|sig|sign|signature|session|session[_-]?id|sid|sessdata|csrf|密码|口令|密钥)\s*[:=：]|'
+  r'\.(?:m3u8?|mp4|mkv|ts|mpd|webm|mov|flv|m4[vs]|avi)\b',
+  caseSensitive: false,
+);
+
+/// 标题、房间名等同样来自第三方，不能借展示字段带出地址或认证信息。
+bool isPublicAnimeLabel(String text, {int maxLength = 512}) =>
+    safeMangaRemoteText(text, maxLength: maxLength) && !_privateAnimeText.hasMatch(text);
+
+bool _publicAnimeHost(String value) {
+  final host = value.toLowerCase();
+  return validMangaDnsHost(host) && campusPublicUrl('https://$host', allowedHosts: {host}) != null;
+}
+
+// 参考页只保留公开标识和语言。拒绝任意跳转参数、签名路径与二次编码，不访问链接。
+bool _publicAnimePage(String raw) {
+  if (!isPublicMangaUrl(raw)) return false;
+  final uri = Uri.parse(raw);
+  if (!_publicAnimeHost(uri.host)) return false;
+  // 先核对原文，防止 Uri 折叠点段或忽略空参数名时隐藏敏感字段。
+  if (RegExp(r'/(?:\.|%2e){1,2}(?:/|\?|$)|[?&]=', caseSensitive: false).hasMatch(raw)) return false;
+  for (final segment in uri.pathSegments) {
+    if (segment.isEmpty) continue;
+    if (!isPublicAnimeLabel(segment, maxLength: 128) ||
+        _privateParameter.hasMatch(segment) ||
+        RegExp(r'[?&;=:#@/]').hasMatch(segment)) {
+      return false;
+    }
+  }
+  return uri.queryParametersAll.entries.every((entry) {
+    if (entry.value.length != 1) return false;
+    return switch (entry.key) {
+      'id' || 'page' || 'subject_id' => RegExp(r'^\d{1,10}$').hasMatch(entry.value.single),
+      'lang' => RegExp(r'^[a-zA-Z]{2,3}(?:-[a-zA-Z]{2,4})?$').hasMatch(entry.value.single),
+      _ => false,
+    };
+  });
+}
+
+// 未知版本仍按 UnknownShare 处理，已知版本拒绝夹带额外字段。
+void _animeFields(Map<String, Object?> map, Set<String> names) {
+  if (map.length > names.length || !names.containsAll(map.keys)) {
+    throw const ShareCardException('动漫卡片字段不正确');
+  }
+}
+
+void _animeBytes(Map<String, Object?> json, int limit) {
+  if (utf8.encode(jsonEncode(json)).length > limit) throw const ShareCardException('动漫卡片过大');
+}
+
+final class AnimeWatchListItem {
+  const AnimeWatchListItem({
+    required this.title,
+    this.bangumiId,
+    this.status = AnimeFollowStatus.watching,
+    this.watchedEpisodes = 0,
+    this.totalEpisodes = 0,
+    this.referenceUrl,
+  });
+
+  final String title;
+  final int? bangumiId;
+  final AnimeFollowStatus status;
+  final int watchedEpisodes;
+  final int totalEpisodes;
+  final String? referenceUrl;
+
+  Map<String, Object?> toJson() => {
+    'title': title,
+    'bangumiId': ?bangumiId,
+    'status': status.name,
+    'watchedEpisodes': watchedEpisodes,
+    'totalEpisodes': totalEpisodes,
+    'referenceUrl': ?referenceUrl,
+  };
+
+  factory AnimeWatchListItem._read(Map<String, Object?> row) {
+    _animeFields(row, const {'title', 'bangumiId', 'status', 'watchedEpisodes', 'totalEpisodes', 'referenceUrl'});
+    final status = AnimeFollowStatus.values.where((item) => item.name == row['status']).firstOrNull;
+    if (status == null) throw const ShareCardException('追番状态无效');
+    return AnimeWatchListItem(
+      title: _text(row['title'], '番剧名', max: 256),
+      bangumiId: row['bangumiId'] == null ? null : _integer(row['bangumiId'], '条目编号', min: 1, max: 0x7fffffff),
+      status: status,
+      watchedEpisodes: _integer(row['watchedEpisodes'], '已看集数', min: 0, max: 0x7fffffff),
+      totalEpisodes: _integer(row['totalEpisodes'], '总集数', min: 0, max: 0x7fffffff),
+      referenceUrl: row['referenceUrl'] == null ? null : _text(row['referenceUrl'], '参考页', max: 2048),
+    );
+  }
+}
+
+final class AnimeWatchListShare extends ShareCard {
+  AnimeWatchListShare({required List<AnimeWatchListItem> items}) : items = List.unmodifiable(items.take(maxItems + 1)) {
+    if (this.items.isEmpty || this.items.length > maxItems) throw const ShareCardException('番单需包含 1 到 20 部番剧');
+    for (final item in this.items) {
+      final id = item.bangumiId;
+      final url = item.referenceUrl;
+      if (!isPublicAnimeLabel(item.title, maxLength: 256) ||
+          item.status == AnimeFollowStatus.none ||
+          id != null && (id < 1 || id > 0x7fffffff) ||
+          item.watchedEpisodes < 0 || item.watchedEpisodes > 0x7fffffff ||
+          item.totalEpisodes < 0 || item.totalEpisodes > 0x7fffffff ||
+          item.totalEpisodes > 0 && item.watchedEpisodes > item.totalEpisodes ||
+          url != null && (url.length > 2048 || !_publicAnimePage(url))) {
+        throw const ShareCardException('请检查番剧名称、状态、集数和公开参考页');
+      }
+    }
+    encodeShareCard(this);
+  }
+
+  static const typeName = 'anime_watch_list';
+  static const maxItems = 20;
+  static const maxBytes = 16 * 1024;
+  final List<AnimeWatchListItem> items;
+  @override
+  String get type => typeName;
+  @override
+  int get version => 1;
+  @override
+  Map<String, Object?> toBody() => {'items': [for (final item in items) item.toJson()]};
+
+  String toPublicShareText() {
+    final text = StringBuffer('我的番单');
+    for (final (index, item) in items.indexed) {
+      text.write('\n${index + 1}. ${item.title} · ${item.status.label} · ${item.watchedEpisodes}');
+      if (item.totalEpisodes > 0) text.write('/${item.totalEpisodes}');
+      text.write(' 集');
+      if (item.referenceUrl != null) text.write('\n${item.referenceUrl}');
+    }
+    return text.toString();
+  }
+}
+
+final class AnimeSyncPlayShare extends ShareCard {
+  AnimeSyncPlayShare({
+    required this.host,
+    required this.port,
+    required this.room,
+    required this.title,
+    required this.episodeId,
+    required this.episodeLabel,
+    this.startTls = false,
+  }) {
+    if (host.length > 253 || !_publicAnimeHost(host) ||
+        port < 1 || port > 65535 ||
+        !isPublicAnimeLabel(room, maxLength: 64) || room != room.trim() ||
+        !isPublicAnimeLabel(title) || !isPublicAnimeLabel(episodeLabel, maxLength: 64) ||
+        !RegExp(r'^[A-Za-z0-9._:-]{1,64}$').hasMatch(episodeId) || !isPublicAnimeLabel(episodeId)) {
+      throw const ShareCardException('一起看邀请信息无效');
+    }
+    encodeShareCard(this);
+  }
+
+  static const typeName = 'anime_syncplay_invite';
+  static const maxBytes = 4 * 1024;
+  final String host, room, title, episodeId, episodeLabel;
+  final int port;
+  final bool startTls;
+  Uri get endpoint => Uri(scheme: startTls ? 'starttls' : 'tls', host: host, port: port);
+  @override
+  String get type => typeName;
+  @override
+  int get version => 1;
+  @override
+  Map<String, Object?> toBody() => {
+    'host': host, 'port': port, 'startTls': startTls, 'room': room,
+    'title': title, 'episodeId': episodeId, 'episodeLabel': episodeLabel,
+  };
+
+  String toPublicShareText() => '一起看 · $title · $episodeLabel\n$endpoint\n房间名 $room\n分集 $episodeId';
+}
+
+ShareCard _animeCard(Map<String, Object?> json, Map<String, Object?> body) {
+  _animeFields(json, const {'type', 'version', 'body'});
+  if (json['type'] == AnimeWatchListShare.typeName) {
+    _animeFields(body, const {'items'});
+    final rows = _list(body['items'], '番单', max: AnimeWatchListShare.maxItems);
+    final card = AnimeWatchListShare(items: [for (final row in rows) AnimeWatchListItem._read(_map(row, '番剧'))]);
+    _animeBytes(json, AnimeWatchListShare.maxBytes);
+    return card;
+  }
+  _animeFields(body, const {'host', 'port', 'startTls', 'room', 'title', 'episodeId', 'episodeLabel'});
+  final startTls = body['startTls'];
+  if (startTls is! bool) throw const ShareCardException('一起看连接方式无效');
+  return AnimeSyncPlayShare(
+    host: _text(body['host'], '主机名', max: 253),
+    port: _integer(body['port'], '端口', min: 1, max: 65535),
+    room: _text(body['room'], '房间名', max: 64),
+    title: _text(body['title'], '番剧名', max: 512),
+    episodeId: _text(body['episodeId'], '分集编号', max: 64),
+    episodeLabel: _text(body['episodeLabel'], '分集名', max: 64),
+    startTls: startTls,
+  );
+}
+
 // 本版本不认识的卡片：原样保留类型与版本，界面提示更新应用。
 // 已删掉的卡片类型（[人工决策-2026-11-16 17:05:21] 用户选定删掉私信里的「界面配置」卡片，取代上面 10-04 那条首批卡片里的界面配置）：
 // 收到旧版本发来的照样解开、显示「已不再支持」，不提示更新应用、也不能再发。
@@ -237,6 +439,8 @@ Map<String, Object?> encodeShareCard(ShareCard card) {
   if (card is UnknownShare || card is RetiredShare) throw const ShareCardException('不能发送未知卡片');
   final json = {'type': card.type, 'version': card.version, 'body': card.toBody()};
   if (card is MangaReadingListShare) _checkReadingListBytes(json);
+  if (card is AnimeWatchListShare) _animeBytes(json, AnimeWatchListShare.maxBytes);
+  if (card is AnimeSyncPlayShare) _animeBytes(json, AnimeSyncPlayShare.maxBytes);
   return json;
 }
 
@@ -246,6 +450,7 @@ ShareCard decodeShareCard(Object? json) {
   final version = _integer(map['version'], '卡片版本', min: 1, max: 1 << 30);
   final body = _map(map['body'], '卡片内容');
   return switch (type) {
+    AnimeWatchListShare.typeName || AnimeSyncPlayShare.typeName when version == 1 => _animeCard(map, body),
     MangaReadingListShare.typeName when version == 1 => _readingList(map, body),
     ScheduleShare.typeName when version == 1 => _schedule(body),
     final retired when retiredShareTypes.contains(retired) => RetiredShare(type: type, version: version),
@@ -256,6 +461,8 @@ ShareCard decodeShareCard(Object? json) {
 
 // 消息列表里的一行预览。
 String shareCardSummary(ShareCard card) => switch (card) {
+  AnimeWatchListShare(:final items) => '[番单] ${items.first.title} · ${items.length} 部',
+  AnimeSyncPlayShare(:final title) => '[一起看] $title',
   MangaReadingListShare(:final listTitle) => '[书单] $listTitle',
   ScheduleShare(:final term) => '[课表] ${term.label.isEmpty ? term.key : term.label}',
   RetiredShare() => '[已不再支持的卡片]',

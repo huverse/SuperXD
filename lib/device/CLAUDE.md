@@ -4,6 +4,11 @@
 
 # 文件职责
 
+- anime_ohos_media.dart 经 SuperXdAnimeMediaPlugin.ets 逐会话管理纹理、播放指令与事件。超分仅限 API 18 起，硬件拒绝后降级。见 anime_ohos_media_port_test.dart。
+- anime_cast.dart 校验媒体来源，安卓 AnimeCastBridge.kt 用选择器和单文件只读授权，iOS AnimeCastBridge.swift 仅切系统路由，鸿蒙 SuperXdAnimeCastPlugin.ets 维护视频会话与本集投屏授权。见 anime_cast_port_test.dart。
+- anime_widget_publisher.dart 通过 SuperXdWidgetPlugin.ets 发布续播摘要和校园周排期。AnimeCard.ets 三种尺寸只读展示字段，单日和整周上限见 CourseWidgetStore.ets。见 anime_widget_publisher_test.dart。
+- anime_external_export.dart 经工具文件通道发布私有成品，cache 下的临时导出目录串行使用、完成清理，下次导出回收异常残留。见 anime_export_test.dart。
+- manga_oauth_callback.dart 按原始入口和协议校验插件中心与动漫授权回调，再交对应收件箱。追番通知由 sync_notifications.dart 单独编号，仅显示更新数量，见 anime_notification_test.dart。
 - anime_signed_verifier.dart 的 DeviceAnimeSignedVerifier 只认 SignedContent.animePlugin。官方目录使用内置公钥，第三方按仓库固定公钥，见 lib/gateway/CLAUDE.md。
 - anime_media_resolver.dart 经 superxd/anime_resolve 调用三端前台观察桥，按会话交接、取消和复核候选地址。原生端校验宿主固定脚本摘要，只替换会话号与布尔参数。
 - 安卓 MainActivity.kt 通过 AnimeMediaResolveBridge.kt 绑定独立进程服务。iOS AppDelegate.swift 加载 Runner 编译的 AnimeMediaResolveBridge.swift，使用非持久化 WKWebView。

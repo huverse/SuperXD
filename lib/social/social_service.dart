@@ -613,7 +613,10 @@ class SocialService extends ChangeNotifier implements FriendMessaging {
     final friend = await session.store.friend(from);
     if (friend == null || friend.removed || !await verifyOpened(opened, decodeBase64UrlNoPad(friend.signPublicKey, length: 32))) return false;
     final card = decodeShareCard(msg['card']);
-    if (card is! VideoShare && card is! ScheduleShare && card is! MangaReadingListShare) return false;
+    if (card is! VideoShare && card is! ScheduleShare && card is! MangaReadingListShare &&
+        card is! AnimeWatchListShare && card is! AnimeSyncPlayShare) {
+      return false;
+    }
     if (await session.store.message(id) != null || !identical(_ready(), session)) return false;
     if (!await confirm(friend.displayName, shareCardSummary(card))) return false;
     return _switchLock.synchronized(() async {

@@ -10,6 +10,7 @@ import 'package:superxd/domain/sync_record.dart';
 // 固定一个编号，新的盖掉旧的、不堆一串；点开进学业页的同步记录（payload syncRecordsPayload，组合根接）。
 // 没有通知权限时什么也不做（权限在打开自动同步时申请）；后台同步那份引擎里也能发（插件在后台引擎里同样注册）。
 const syncRecordsPayload = 'sync_records';
+const animeUpdatesPayload = 'anime_updates';
 
 class SyncNotifications implements SyncNotices {
   SyncNotifications([FlutterLocalNotificationsPlugin? plugin]) : _plugin = plugin ?? FlutterLocalNotificationsPlugin();
@@ -19,6 +20,11 @@ class SyncNotifications implements SyncNotices {
   static const _id = 620000;
   static const _details = NotificationDetails(
     android: AndroidNotificationDetails('sync_result', '同步结果', channelDescription: '自动同步发现课表、成绩有变化时提醒', icon: 'ic_stat_reminder'),
+    iOS: DarwinNotificationDetails(),
+  );
+  static const _animeId = 620001;
+  static const _animeDetails = NotificationDetails(
+    android: AndroidNotificationDetails('anime_updates', '追番更新', icon: 'ic_stat_reminder'),
     iOS: DarwinNotificationDetails(),
   );
 
@@ -43,18 +49,40 @@ class SyncNotifications implements SyncNotices {
       }
       return;
     }
-    await initializeCampusNotifications(_plugin);
-    final allowed = switch ((_android, _ios)) {
-      (final android?, _) => await android.areNotificationsEnabled() ?? false,
-      (_, final ios?) => (await ios.checkPermissions())?.isEnabled ?? false,
-      _ => false,
-    };
-    if (!allowed) {
+    if (!await _allowed()) {
       campusLog('[SyncNotices] action=show skipped=permission');
       return;
     }
     await _plugin.show(id: _id, title: notice.title, body: notice.body, notificationDetails: _details, payload: syncRecordsPayload);
     campusLog('[SyncNotices] action=show changes=${record.changes.length}');
+  }
+
+  // 只接收本轮有新集的番剧数。系统通知与点击参数均不携带番剧、账号或播放信息。
+  Future<void> showAnime(int count, {bool Function()? keepGoing}) async {
+    if (count <= 0 || keepGoing?.call() == false) return;
+    if (campusIsOhos) {
+      final shown = await _ohosReminder.invokeMethod<bool>('showAnimeNotice', {'count': count});
+      if (shown != true) throw StateError('追番更新通知未送达');
+      return;
+    }
+    if (!await _allowed()) throw StateError('通知权限未开启');
+    if (keepGoing?.call() == false) return;
+    await _plugin.show(
+      id: _animeId,
+      title: '追番更新',
+      body: '有 $count 部在追番剧更新了',
+      notificationDetails: _animeDetails,
+      payload: animeUpdatesPayload,
+    );
+  }
+
+  Future<bool> _allowed() async {
+    await initializeCampusNotifications(_plugin);
+    return switch ((_android, _ios)) {
+      (final android?, _) => await android.areNotificationsEnabled() ?? false,
+      (_, final ios?) => (await ios.checkPermissions())?.isEnabled ?? false,
+      _ => false,
+    };
   }
 
   // 打开自动同步时顺带申请通知权限（同课前提醒，只在用户打开时问）；给了返回真。

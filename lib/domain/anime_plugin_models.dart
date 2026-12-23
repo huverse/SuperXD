@@ -1,10 +1,77 @@
 import 'package:superxd/domain/campus_crypto.dart';
-import 'package:superxd/domain/manga_remote_models.dart' show MangaRemoteException, mangaHttpsOrigin;
+import 'package:superxd/domain/manga_plugin_models.dart' show MangaAddRepoLink, parseMangaAddRepoLink;
+import 'package:superxd/domain/manga_remote_models.dart' show MangaRemoteException, mangaHttpsOrigin, validMangaDnsHost;
 
 // [人工决策-2026-12-23 19:05:06] D3 兼容 Kazumi JSON 与 SuperXD 签名扩展。规则格式和信任来源分开记录。
 enum AnimeRuleKind { kazumiJson, sxdAnime }
 
 enum AnimeExtensionTrust { userImported, officialSigned, thirdPartyPinned }
+
+/// 插件中心的两种仓库共用公开地址和 SHA-256 指纹格式。链接本身不授予信任。
+typedef AnimeAddRepoLink = MangaAddRepoLink;
+
+AnimeAddRepoLink? parseAnimeAddRepoLink(Uri uri) => _parsePluginLink(uri, 'anime')?.link;
+
+Uri? mangaRepoLinkFromPluginCenter(Uri uri) => _parsePluginLink(uri, 'manga')?.mangaUri;
+
+({MangaAddRepoLink link, Uri mangaUri})? _parsePluginLink(Uri uri, String module) {
+  try {
+    if (uri.scheme != 'superxd-plugins' ||
+        uri.authority != 'add-repo' ||
+        uri.path.isNotEmpty ||
+        uri.hasFragment ||
+        uri.toString().length > 4096) {
+      return null;
+    }
+    final fields = uri.queryParametersAll;
+    if (!const {'module', 'url', 'fingerprint'}.containsAll(fields.keys) ||
+        fields.values.any((values) => values.length != 1) ||
+        fields.length != uri.query.split('&').length ||
+        fields['module']?.single != module) {
+      return null;
+    }
+    final url = fields['url']?.single;
+    final fingerprint = fields['fingerprint']?.single;
+    if (url == null || fingerprint != null && !RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(fingerprint)) return null;
+    // 复用漫画的原始路径与公网检查。先检验参数原文，不能让 Uri 折叠目标中的上级目录。
+    final mangaUri = Uri(
+      scheme: 'superxd-manga',
+      host: 'add-repo',
+      queryParameters: {'url': url, 'fingerprint': ?fingerprint},
+    );
+    final link = parseMangaAddRepoLink(mangaUri);
+    if (link == null || !validMangaDnsHost(link.url.host)) return null;
+    return (link: link, mangaUri: mangaUri);
+  } on FormatException {
+    return null;
+  }
+}
+
+const animeBangumiRedirect = 'superxd-anime://oauth/bangumi';
+
+/// 保留回调原文的路径边界。有效期和一次性 state 由持有 PKCE 事务的工作区核对。
+Uri? parseAnimeBangumiCallback(String raw) {
+  if (raw.length > 8192 ||
+      !raw.startsWith('$animeBangumiRedirect?') ||
+      RegExp(r'[\x00-\x20\x7f\\#]|%(?![0-9A-Fa-f]{2})').hasMatch(raw)) {
+    return null;
+  }
+  try {
+    final uri = Uri.parse(raw);
+    final fields = uri.queryParametersAll;
+    if (!const {'code', 'state', 'iss'}.containsAll(fields.keys) ||
+        fields.values.any((values) => values.length != 1) ||
+        fields.length != uri.query.split('&').length ||
+        !RegExp(r'^[\x21-\x7e]+$').hasMatch(fields['code']?.single ?? '') ||
+        !RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(fields['state']?.single ?? '') ||
+        fields.containsKey('iss') && fields['iss']?.single != 'https://bgm.tv') {
+      return null;
+    }
+    return uri;
+  } on FormatException {
+    return null;
+  }
+}
 
 /// 仓库与授权来源均只记公开 HTTPS 地址，沿用领域层对本地地址和私网的限制。
 Uri _publicUrl(String raw) {

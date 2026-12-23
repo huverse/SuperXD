@@ -1,11 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import 'package:superxd/domain/anime_cast_port.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
@@ -18,6 +20,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_ohos_media_engine.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_playback_session.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_controls.dart';
@@ -53,8 +56,11 @@ class AnimePlayerPage extends StatefulWidget {
     this.openSyncplay,
     this.onCompleted,
     this.canSave,
+    this.publishAnimeWidget,
     this.savePng,
-    this.openExternal,
+    this.cast,
+    this.offlineHls,
+    this.castMp4,
     this.shaders = const AnimeShaderAssets(),
   });
 
@@ -71,9 +77,11 @@ class AnimePlayerPage extends StatefulWidget {
   final AnimeSyncplayOpen? openSyncplay;
   final Future<void> Function(AnimeWatchProgress progress)? onCompleted;
   final bool Function()? canSave;
+  final Future<void> Function()? publishAnimeWidget;
   final Future<bool> Function(Uint8List)? savePng;
   // 本地文件由宿主按平台授予只读权限，在线只传本机回环租约。
-  final Future<bool> Function(Uri)? openExternal;
+  final AnimeCastPort? cast;
+  final Future<AnimePlayerMedia> Function(String path)? offlineHls, castMp4;
   final AnimeShaderAssets shaders;
 
   AnimeSyncLock get _history => _progressQueues[workspace] ??= AnimeSyncLock();
@@ -119,7 +127,10 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   late final CinemaSaveSchedule _saves;
   late final AppLifecycleListener _lifecycle;
   DisplayLease? _lease;
-  Timer? _sleep;
+  Timer? _sleep, _castTimer;
+  StreamSubscription<void>? _castFailures;
+  StreamSubscription<bool>? _castChanges;
+  bool _casting = false;
   DateTime? _sleepUntil;
   CinemaFit _fit = CinemaFit.automatic;
   final _activePreset = ValueNotifier(AnimeShaderPreset.off);
@@ -145,6 +156,23 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   void initState() {
     super.initState();
     _saves = CinemaSaveSchedule(_save);
+    if (widget.cast case final cast? when cast.syncPlayback) {
+      _castFailures = cast.failures.listen((_) {
+        if (mounted && !_leaving) showCampusToast(context, '设备无法播放，请检查投屏连接');
+      });
+      _castChanges = cast.casting.listen((active) {
+        _casting = active;
+        if (!active && _current != null) {
+          unawaited(finishAnimePlayer('cast_release', _current!.input.releaseCast));
+        }
+        for (final engine in [_current?.engine, _candidate?.engine].whereType<AnimeOhosMediaEngine>()) {
+          unawaited(_action(() => engine.muteForCast(active)));
+        }
+      });
+      _castTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+        if (_available && _current!.playing) _syncCast();
+      });
+    }
     _lifecycle = AppLifecycleListener(
       onPause: _background,
       onHide: _background,
@@ -164,7 +192,11 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     _room.suspend();
     _syncAwake();
     unawaited(_saves.now());
-    if (_available) unawaited(_action(() => _current!.setPlaying(false)));
+    final sessions = <AnimePlaybackSession>{?_current, ?_candidate};
+    for (final session in sessions) {
+      if (session.playing) unawaited(_action(() => session.setPlaying(false)));
+    }
+    _syncCast();
   }
 
   void _syncAwake() {
@@ -224,6 +256,15 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   // 在切换前截取原线路的单条记录，异步等待时不再读可变的当前集。
   (AnimePlayerInput, int, int)? _lastSave;
   final _completed = <String>{};
+  bool _widgetDirty = false;
+
+  // 定时写只记脏标记。暂停、切集或退到后台时才让桌面回读最近一次成功写入。
+  void _publishProgress(AnimePlaybackSession session, Future<void> Function()? publish) {
+    if (!_widgetDirty || publish == null || _foreground && !_opening && !_leaving && session.playing) return;
+    _widgetDirty = false;
+    unawaited(finishAnimePlayer('publish_widget', publish));
+  }
+
   Future<void> _save({bool seek = false}) async {
     final session = _current;
     if (session == null || session.settings.incognito) return;
@@ -232,7 +273,12 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     final elapsed = math.max(0, session.position.inMilliseconds);
     final position = duration > 0 ? math.min(elapsed, duration) : elapsed;
     final key = (input, position, duration);
-    if (_lastSave == key || !seek && position <= 0 && _lastSave?.$1 != input) return;
+    final publish = widget.publishAnimeWidget;
+    if (_lastSave == key) {
+      _publishProgress(session, publish);
+      return;
+    }
+    if (!seek && position <= 0 && _lastSave?.$1 != input) return;
     _lastSave = key;
     final record = AnimeWatchProgress(
       subjectId: episode.subjectId,
@@ -256,6 +302,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         if (canSave?.call() != false) await workspace.saveProgress(record);
       });
       if (canSave?.call() == false) return;
+      _widgetDirty = true;
+      _publishProgress(session, publish);
       if (record.completed && completed != null && _completed.add(record.episodeId)) {
         unawaited(finishAnimePlayer('track_episode', () => completed(record)));
       }
@@ -278,6 +326,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       _checkDuration(session);
     }
     _syncAwake();
+    _syncCast();
     setState(() {});
   }
 
@@ -327,6 +376,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       if (old != null) {
         if (old.playing) await old.setPlaying(false);
         if (!_alive) return;
+        // 准备期间普通状态回调被屏蔽，旧集先暂停远端播放，失败时再由恢复路径同步。
+        _syncCast();
         await _saves.now();
         if (!_alive) return;
       }
@@ -359,10 +410,15 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         sendChat: widget.openSyncplay == null ? null : _room.sendChat,
       );
       _candidate = pending = next;
+      // 换源准备中的候选内核也会在播放前静音，旧投屏断开时再按新状态恢复。
+      if (_casting && next.engine is AnimeOhosMediaEngine) {
+        await (next.engine as AnimeOhosMediaEngine).muteForCast(true);
+        if (!_alive) return;
+      }
       // mpv 的 VideoController 在下一帧后初始化，旧画面静止时也要调度这一帧。
       setState(() {});
       if (!_foreground && source != null && !changeEngine) throw StateError('已退到后台');
-      await next.prepare(input.resolve(), const Duration(seconds: 65));
+      await next.prepare(input.resolve(widget.offlineHls), const Duration(seconds: 65));
       if (!_alive) return;
       await next.prepare(
         next.open(
@@ -399,6 +455,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       _announced = null;
       _undoSource = automatic ? old?.input.source : null;
       next.activate(() => showCampusToast(context, '未能读取离线字幕'));
+      _syncCast();
       _wasPlaying = next.playing;
       _syncAwake();
       _checkDuration(next);
@@ -445,6 +502,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     final session = _current!;
     await session.seek(target);
     if (!_available || session != _current) return;
+    _syncCast();
     await _save(seek: true);
     if (_available && session == _current) await _room.updatePlayback(doSeek: true);
   }
@@ -459,6 +517,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   Future<void> _rate(double rate) async {
     if (!_available) return;
     await _current!.setRate(rate);
+    _syncCast();
   }
 
   Future<void> _editDanmaku(AnimePlaybackSession session) async {
@@ -573,25 +632,79 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     }
   }
 
+  AnimeCastMedia _castMedia(AnimePlaybackSession session, {bool picker = false}) {
+    final input = session.input;
+    if (!input.canCast) throw StateError('该媒体仅可在本机播放');
+    final title = session.settings.incognito ? '动漫' : _title;
+    final episode = input.episode;
+    final key = [episode.subjectId, episode.episodeId, input.sourceId, input.roadKey];
+    return AnimeCastMedia(
+      assetId: sha256.convert(utf8.encode(jsonEncode(key))).toString(),
+      title: title,
+      subtitle: session.settings.incognito ? '' : _label(episode),
+      url: input.url?.toString() ?? input.download!.path,
+      mediaUri: picker ? input.castUri?.toString() : null,
+      duration: session.duration,
+      position: session.position,
+      playing: session.playing && _foreground,
+      rate: session.engine.state.rate,
+    );
+  }
+
+  // 慢设备上只保留一次待刷新，按实际播放状态补齐最新一帧。
+  bool _publishing = false, _dirty = false;
+  void _syncCast() {
+    final cast = widget.cast;
+    if (!_alive || _current?.input.canCast != true || cast == null || !cast.syncPlayback) return;
+    if (_publishing) {
+      _dirty = true;
+      return;
+    }
+    _publishing = true;
+    unawaited(finishAnimePlayer('cast_update', () async {
+      try {
+        await cast.updatePlayback(_castMedia(_current!));
+      } finally {
+        _publishing = false;
+        if (_dirty) {
+          _dirty = false;
+          _syncCast();
+        }
+      }
+    }));
+  }
+
   Future<void> _external(AnimePlaybackSession session) async {
     final input = session.input;
+    if (!input.canCast) return;
     if (!await showCampusConfirm(
       context,
-      title: '外部播放',
+      title: '投屏 / 外播',
       action: '打开',
-      message: input.download == null ? '将本次播放地址交给外部应用，离开播放页后地址失效。' : '将这集离线视频交给外部应用打开。',
+      message: input.download != null
+          ? '允许所选设备或应用打开这集离线视频。'
+          : '允许所选设备或应用播放本集，离开播放页后地址失效。',
     )) {
       return;
     }
-    if (!_available || session != _current) return;
-    final uri = input.url ?? Uri.file(input.download!.path);
-    final open = widget.openExternal;
-    final launched = open == null ? await launchUrl(uri, mode: LaunchMode.externalApplication) : await open(uri);
+    if (!_foreground || !_available || session != _current) return;
+    await input.prepareCast(widget.castMp4);
+    if (!_foreground || !_available || session != _current) {
+      await input.releaseCast();
+      return;
+    }
+    final result = await widget.cast!.open(_castMedia(session, picker: true));
+    if (result != AnimeCastResult.opened) await input.releaseCast();
     if (!mounted || _leaving || session != _current) return;
-    if (!launched) {
-      showCampusToast(context, '没有可用的外部播放器');
-    } else if (session.playing) {
-      await _play(false);
+    switch (result) {
+      case AnimeCastResult.opened:
+        break;
+      case AnimeCastResult.external:
+        if (session.playing) await _play(false);
+      case AnimeCastResult.unsupported:
+        showCampusToast(context, '当前设备不支持投屏或外播');
+      case AnimeCastResult.failed:
+        showCampusToast(context, '未能打开投屏或外播');
     }
   }
 
@@ -608,7 +721,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       onSleep: _sleepFor,
       sleepUntil: _sleepUntil,
       savePng: widget.savePng,
-      onExternal: session.input.url != null || widget.openExternal != null ? () => _external(session) : null,
+      onCast: widget.cast == null || !session.input.canCast ? null : () => _external(session),
     );
   }
 
@@ -627,6 +740,10 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     _leaving = true;
     _syncAwake();
     _lifecycle.dispose();
+    _castTimer?.cancel();
+    unawaited(_castFailures?.cancel());
+    unawaited(_castChanges?.cancel());
+    if (widget.cast case final cast?) unawaited(finishAnimePlayer('cast_dispose', cast.dispose));
     _sleep?.cancel();
     unawaited(_saves.now());
     _saves.dispose();

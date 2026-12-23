@@ -17,6 +17,7 @@ import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_share_sheet.dart';
 
 class AnimeFollowView extends StatelessWidget {
   const AnimeFollowView({super.key, required this.service, this.searchFocusNode});
@@ -275,6 +276,11 @@ class AnimeFollowView extends StatelessWidget {
         spacing: CampusGap.small,
         children: [
           Expanded(child: _filters(context)),
+          IconButton(
+            tooltip: '分享我的番单',
+            icon: const CampusIcon(CampusIcons.share),
+            onPressed: service.busy || rows.isEmpty ? null : () => showAnimeWatchListSheet(context, service),
+          ),
           IconButton.filledTonal(
             tooltip: '添加追番',
             icon: const CampusIcon(CampusIcons.add),

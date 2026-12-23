@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
+import 'package:superxd/domain/anime_export.dart';
 import 'package:superxd/domain/campus_log.dart';
 
 const _invalid = FormatException('动漫离线文件不完整或已损坏');
@@ -198,6 +199,9 @@ final class AnimeOfflineStore {
   static const defaultQuotaBytes = 8 << 30;
   static final strongTag = RegExp(r'^"[!#-~]{0,512}"$');
   final Directory _root;
+
+  /// 已发布动漫成品的私有根目录。仅供播放与导出核对路径。
+  Directory get root => _root;
   late final _staging = Directory(p.join(_root.path, '.staging'));
   final _tasks = <String, _Task>{};
   final _charges = <String, int>{};
@@ -214,9 +218,10 @@ final class AnimeOfflineStore {
   bool _closed = false;
 
   /// 下载队列已停止后撤销旧存储的文件访问权，避免旧页面操作新一代的同名目录。
-  Future<void> close() {
+  Future<void> close() async {
     _closed = true;
-    return _tail;
+    await _tail;
+    await Future.wait(_exports);
   }
 
   Future<T> _serial<T>(Future<T> Function() action) async {
@@ -789,6 +794,59 @@ final class AnimeOfflineStore {
 
   Future<Directory?> readable(String key) => _verify(key, clean: false);
 
+  final _exports = <Future<void>>{};
+
+  Future<List<AnimeExportKind>> exportChoices(String key) => _serial(() async {
+    await _checkRoot();
+    final files = (await _load(_path(key, published: true))).files;
+    return [
+      if (files.containsKey(_video)) AnimeExportKind.mp4,
+      if (files.containsKey(_playlist) && !files.keys.any((name) => name.endsWith('.key'))) AnimeExportKind.hls,
+      if (files.containsKey('danmaku.json')) ...[AnimeExportKind.danmakuJson, AnimeExportKind.danmakuXml],
+      if (files.keys.any((name) => name.startsWith('subtitle.'))) AnimeExportKind.subtitle,
+    ];
+  });
+
+  /// 持有本集读锁到原生复制结束，避免另一入口删除、重下或清空同名文件。
+  /// 导出弹幕与字幕时只核对本次读取的文件，不重复扫描数 GiB 的视频。
+  Future<bool> readForExport(
+    String key,
+    AnimeExportKind kind,
+    Future<bool> Function(File source) publish,
+  ) async {
+    final done = Completer<void>();
+    final dir = _path(key, published: true);
+    await _serial(() async {
+      await _checkRoot();
+      _readers[key] = (_readers[key] ?? 0) + 1;
+      _exports.add(done.future);
+    });
+    try {
+      final task = await _load(dir);
+      final files = task.files;
+      final name = switch (kind) {
+        AnimeExportKind.mp4 => _video,
+        AnimeExportKind.hls => _playlist,
+        AnimeExportKind.subtitle => files.keys.singleWhere((name) => name.startsWith('subtitle.')),
+        _ => 'danmaku.json',
+      };
+      final asset = files[name];
+      if (asset == null) throw _invalid;
+      final source = _file(dir, name);
+      if (kind == AnimeExportKind.hls) {
+        if (files.keys.any((name) => name.endsWith('.key'))) throw const AnimeProtectedMedia();
+        await _validate(dir, task);
+      } else if (!await _matches(source, asset)) {
+        throw _invalid;
+      }
+      return await publish(source);
+    } finally {
+      _releaseReader(key);
+      _exports.remove(done.future);
+      done.complete();
+    }
+  }
+
   Future<Directory?> _verify(String key, {required bool clean}) async {
     final available = await _serial(() async {
       // 清空工作区后尚无队列任务，首次只读查询不用重建下载目录。
@@ -819,11 +877,15 @@ final class AnimeOfflineStore {
       }
       return result;
     } finally {
-      if (_readers[key] == 1) {
-        _readers.remove(key);
-      } else {
-        _readers[key] = _readers[key]! - 1;
-      }
+      _releaseReader(key);
+    }
+  }
+
+  void _releaseReader(String key) {
+    if (_readers[key] == 1) {
+      _readers.remove(key);
+    } else {
+      _readers[key] = _readers[key]! - 1;
     }
   }
 

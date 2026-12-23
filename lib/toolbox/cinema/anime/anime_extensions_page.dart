@@ -27,8 +27,10 @@ import 'package:superxd/toolbox/cinema/anime/anime_rule_editor_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 
 class AnimeExtensionsPage extends StatefulWidget {
-  const AnimeExtensionsPage({super.key, required this.service});
+  const AnimeExtensionsPage({super.key, required this.service, this.initialLink, this.canContinue});
   final AnimeService service;
+  final AnimeAddRepoLink? initialLink;
+  final bool Function()? canContinue;
 
   @override
   State<AnimeExtensionsPage> createState() => _AnimeExtensionsPageState();
@@ -67,10 +69,23 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
     _generation = widget.service.dataGeneration;
     _search.addListener(_filter);
     if (_available) {
-      unawaited(_reload());
+      final link = widget.initialLink;
+      if (link != null) _tab = _Tab.repositories;
+      unawaited(_initialize(link));
     } else {
       _tab = _Tab.kazumi;
     }
+  }
+
+  Future<void> _initialize(AnimeAddRepoLink? link) async {
+    await _reload();
+    if (link == null || !mounted || _failed) return;
+    await waitForCampusRouteSettle(context);
+    if (!mounted || _busy || _tab != _Tab.repositories ||
+        ModalRoute.isCurrentOf(context) != true || !_canAdd()) {
+      return;
+    }
+    await _addRepo(link: link);
   }
 
   @override
@@ -378,9 +393,11 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
     ));
   }
 
-  Future<void> _addRepo() async {
-    final submission = await showAnimeAddRepoSheet(context);
-    if (submission == null || !mounted || _busy) return;
+  bool _canAdd() => _isCurrent() && (widget.canContinue?.call() ?? true);
+
+  Future<void> _addRepo({AnimeAddRepoLink? link}) async {
+    final submission = await showAnimeAddRepoSheet(context, link: link);
+    if (submission == null || !mounted || _busy || !_canAdd()) return;
     final repo = submission.repo;
     if (_repos.any((old) => old.repoId == repo.repoId)) {
       showCampusToast(context, '已存在同名仓库，请核对仓库 ID');
@@ -393,11 +410,11 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
         await _port.fetchRepository(
           repo,
           keyId: submission.keyId.isEmpty ? null : submission.keyId,
-          isCurrent: _isCurrent,
+          isCurrent: _canAdd,
         );
-        if (!_isCurrent()) return;
+        if (!_canAdd()) throw const AnimeSourceChanged();
         final existing = await workspace.listPluginRepos();
-        if (!_isCurrent()) return;
+        if (!_canAdd()) throw const AnimeSourceChanged();
         if (existing.any((item) => item.repoId == repo.repoId)) throw const AnimeSourceChanged();
         await workspace.savePluginRepo(repo);
         _expanded.add(repo.repoId);

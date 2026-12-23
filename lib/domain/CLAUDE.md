@@ -5,6 +5,10 @@
 
 # 文件职责
 
+- anime_ohos_media_port.dart 定义单路播放会话，anime_cast_port.dart 定义外播、投屏和播放状态。anime_export.dart 仅按任务键和文件种类授权导出。
+- anime_maintenance_models.dart 定义默认关闭的追番检查、允许的间隔和后台需求。门禁和后台预算见 lib/gateway/CLAUDE.md。
+- share_card.dart 的公开番单和一起看邀请分别按 maxItems、maxBytes 限制，拒绝凭据和私有链接。anime_workspace_port.dart 的 AnimeWatchListPort 只接受已验证番单，见 anime_share_card_test.dart。
+- anime_plugin_models.dart 的 parseAnimeAddRepoLink 与 parseAnimeBangumiCallback 校验模块、地址、指纹和授权参数。漫画链接由 mangaRepoLinkFromPluginCenter 复用既有通路。
 - anime_models.dart 定义影院启动模式、番季集身份、追番状态与 Bangumi 编号、进度和剪辑校准。AnimeSettings 管设备偏好与离线配额，AnimeDefault 限制播放、弹幕和下载选项的类型与范围。
 - anime_plugin_models.dart 区分规则格式与安装信任来源，保存授权范围与仓库公钥。解析请求与候选播放地址只在内存传递。
 - anime_workspace_port.dart 定义设备级 AnimeWorkspacePort。工厂返回扩展了嗅探与弹幕的 AnimeGatewayPort。CinemaModePrefStore 独立于两种影院的数据库。
@@ -53,7 +57,7 @@
 - manga_models.dart 的 MangaImageDecryptSpec 校验封面与正文页的 AES-CBC 声明，密钥仅在内存中使用。manga_script_crypto.dart 共用 AES 解码，图片和脚本分别受 mangaRemotePageByteLimit 与 mangaAesCiphertextLimit 限制，只用于图源内容。
 - manga_text_normalize.dart 统一书架与搜索词的简繁、全角、假名折叠和首字母索引。迁源按标题相等、包含或相邻双字 Dice 评分。
 - manga_query.dart 解析并求值书架搜索表达式。支持短语、逻辑组合、字段与数值条件，非法或超过 MangaQuery.parse 限额的表达式按原文关键词匹配。
-- background_task.dart 定义消费者、周期合并、系统联网要求、执行预算与资源交接契约。animeMaintenance 预留动漫维护入口。BackgroundPlanScheduler 接收合并后的网络要求，组合根见 app_background_sync.dart。
+- background_task.dart 定义消费者、周期合并、系统联网要求、执行预算与资源交接契约。animeMaintenance 用于追番更新检查。BackgroundPlanScheduler 接收合并后的网络要求，组合根见 app_background_sync.dart。
 - display_orientation.dart 定义方向、系统栏租约与隐身防截屏端口。平台适配见 display_orientation_device.dart。
 
 - edu_catalog.dart：教务签名目录的严格解析、配置学校选项、下载端口与授权范围子集比较（按路径段边界判断），数量和大小上限集中在这里。

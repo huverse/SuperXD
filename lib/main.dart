@@ -341,6 +341,7 @@ void main() async {
     // 都等会话恢复好、先回首页再推入（同快捷入口，见 app_shell.dart 的 _AccountAppState._onShortcut）。
     void openNotification(String? payload) {
       if (payload == syncRecordsPayload) notificationRoute.value = '/academic/records';
+      if (payload == animeUpdatesPayload) notificationRoute.value = '/toolbox/cinema/anime';
     }
     final notificationSubscription = campusNotificationTaps.stream.listen(openNotification);
     scope.register(notificationSubscription.cancel);
@@ -348,7 +349,12 @@ void main() async {
     final moments = AppMoments(notes: notes, festivals: festivals, autoSync: autoSync, updates: updates, timetable: () => campusTimetableToday(session.gateway, signedIn: session.loggedIn));
     scope.register(moments.dispose);
     final manga = bindMangaMaintenance(support, network, backgroundTasks, foregroundClaimed);
-    final services = AppServices(mangaMaintenance: manga, display: display, reminders: reminders, social: social, nearby: nearby, updates: updates, legal: legal, developer: developer, logs: logs, paintings: paintings, shortcuts: shortcuts, shortcutsCache: Directory(path.join(temporary.path, 'shortcuts')), notes: notes, festivals: festivals, appAccounts: appAccounts, diagnostics: diagnostics, challenges: challenges, unlocks: unlocks, playground: playground, leisure: leisure, moments: moments, autoSync: autoSync, health: health, network: network, features: rollouts, passes: passes, quickNav: quickNav, schools: schools);
+    final anime = bindAnimeMaintenance(
+      support, network, backgroundTasks, foregroundClaimed, features: rollouts,
+      timetable: moments.timetable, accounts: appAccounts,
+    );
+    scope.register(foregroundClaimed.detachAnime);
+    final services = AppServices(animeMaintenance: anime, mangaMaintenance: manga, display: display, reminders: reminders, social: social, nearby: nearby, updates: updates, legal: legal, developer: developer, logs: logs, paintings: paintings, shortcuts: shortcuts, shortcutsCache: Directory(path.join(temporary.path, 'shortcuts')), notes: notes, festivals: festivals, appAccounts: appAccounts, diagnostics: diagnostics, challenges: challenges, unlocks: unlocks, playground: playground, leisure: leisure, moments: moments, autoSync: autoSync, health: health, network: network, features: rollouts, passes: passes, quickNav: quickNav, schools: schools);
     final app = SuperXdApp(session: session, services: services, launch: launched, splashGone: splashGone, splashReveal: splashReveal);
     // 各功能在同意协议与政策之后、回到前台时做什么，统一挂在生命周期钩子上（见 app_lifecycle.dart）。
     final hooks = AppHooks(agreed: legal.agreed, policy: network, settled: settled);

@@ -17,6 +17,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_link_inbox.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_auth.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_port.dart';
@@ -47,12 +48,27 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
   bool _failed = false;
   bool _stop = false;
   bool _authorizing = false;
+  int _accountRevision = 0;
   int _done = 0;
   final _selected = <int>{};
 
   @override
   void initState() {
     super.initState();
+    AnimeLinkInbox.authorizationChanges.addListener(_reloadAuthorization);
+    unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    AnimeLinkInbox.authorizationChanges.removeListener(_reloadAuthorization);
+    super.dispose();
+  }
+
+  void _reloadAuthorization() {
+    if (!mounted) return;
+    setState(() => _loading = true);
+    _authBusy(false);
     unawaited(_load());
   }
 
@@ -64,9 +80,10 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
   }
 
   Future<void> _load() async {
+    final revision = ++_accountRevision;
     try {
       final account = await _tracker?.trackingAccount();
-      if (mounted) {
+      if (mounted && revision == _accountRevision) {
         setState(() {
           _account = account;
           _loading = _failed = false;
@@ -75,7 +92,7 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
       }
     } catch (error, stack) {
       campusLog('[AnimeTracker] action=account errorType=${error.runtimeType}\n$stack');
-      if (mounted) {
+      if (mounted && revision == _accountRevision) {
         setState(() {
           _loading = false;
           _failed = true;
@@ -135,14 +152,16 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
   }
 
   Future<void> _disconnect(BuildContext anchor) async {
-    if (_task != null || _authorizing) return;
+    if (_task != null || _authorizing || _loading) return;
+    // 浏览器回调可能在菜单或解绑确认期间换号，旧确认不能用于刚绑定的账号。
+    final revision = _accountRevision;
     final chosen = await showCampusMenu<bool>(
       anchor,
       items: const [
         CampusMenuItem(value: true, label: '解除绑定', icon: CampusIcons.unbind, destructive: true),
       ],
     );
-    if (chosen != true || !mounted || _authorizing) return;
+    if (chosen != true || !mounted || _authorizing || revision != _accountRevision) return;
     final confirmed = await showCampusConfirm(
       context,
       title: '解除 Bangumi 绑定？',
@@ -150,7 +169,9 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
       action: '解除绑定',
       destructive: true,
     );
-    if (confirmed && mounted) await _run(_Task.disconnect, _tracker!.disconnectTracker, success: '已解除绑定');
+    if (confirmed && mounted && revision == _accountRevision) {
+      await _run(_Task.disconnect, _tracker!.disconnectTracker, success: '已解除绑定');
+    }
   }
 
   Future<void> _retry(AnimeTrackingPending pending) => _run(_Task.retry, () async {

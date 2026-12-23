@@ -51,9 +51,11 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
     switch (call.method) {
       case 'publish':
       case 'publishManga':
+      case 'publishAnime':
       case 'theme': {
         const publish = call.method !== 'theme';
-        const manga = call.method === 'publishManga';
+        const name = call.method === 'publishAnime' ? 'anime_card'
+          : call.method === 'publishManga' ? 'manga_card' : 'course_card';
         const value = call.argument(publish ? 'snapshot' : 'theme') as string | null;
         if (typeof value !== 'string' || !value) {
           result.error('WIDGET_ARGUMENT', '卡片数据不完整', null);
@@ -62,17 +64,16 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
         // 主题与快照共享队列，旧的系统更新不能晚于新账号的更新提交。
         this.pending = this.pending.then(async () => {
           if (publish) {
-            let saved = false;
+            let snapshot = '';
             try {
-              CourseWidgetStore.saveSnapshot(ctx, value, manga);
-              saved = true;
+              snapshot = CourseWidgetStore.saveSnapshot(ctx, value, name);
             } finally {
               // 使用本次数据，避免回读失败把有效内容变成空卡片。写失败则撤下旧内容。
-              await this.refreshAllForms(ctx, [manga ? 'manga_card' : 'course_card'], saved ? value : '');
+              await this.refreshAllForms(ctx, [name], snapshot);
             }
           } else {
             CourseWidgetStore.saveTheme(ctx, value);
-            await this.refreshAllForms(ctx, ['course_card', 'toolbox_card', 'manga_card'], undefined, value);
+            await this.refreshAllForms(ctx, ['course_card', 'toolbox_card', 'manga_card', 'anime_card'], undefined, value);
           }
           result.success(null);
         }).catch((error: Error) => {
@@ -82,8 +83,10 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
         break;
       }
       case 'openFormManager':
+      case 'openAnimeFormManager':
       case 'openMangaFormManager': {
-        this.openFormManager(result, call.method === 'openMangaFormManager' ? 'manga_card' : 'course_card');
+        this.openFormManager(result, call.method === 'openAnimeFormManager' ? 'anime_card'
+          : call.method === 'openMangaFormManager' ? 'manga_card' : 'course_card');
         break;
       }
       default:

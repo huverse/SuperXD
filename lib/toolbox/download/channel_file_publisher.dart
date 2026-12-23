@@ -29,6 +29,11 @@ class ChannelFilePublisher implements ToolboxFilePublisher {
     if (campusIsAndroid || campusIsOhos) await _clear(await _shareDirectory());
   }
 
+  static Future<bool> shareText({required String title, required String text}) async {
+    if (campusIsOhos) return CampusOhosShare.shareText(title: title, text: text);
+    return await _channel.invokeMethod<bool>('shareText', {'text': text}) ?? false;
+  }
+
   static Future<bool> shareImage({
     required String source,
     required String filename,

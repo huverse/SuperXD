@@ -40,6 +40,7 @@
 		1C0F6DC51FBAD045E1A9C4D3 /* MangaOAuthBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 650D6FD24C3A4520EBD9A9DE /* MangaOAuthBridge.swift */; };
 		05AC714DC573B18F11BB11FF /* MangaChallengeBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A7C590F28B42A3F1FED053B /* MangaChallengeBridge.swift */; };
 		3AFE45511A1198E7F4A114C4 /* AnimeMediaResolveBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A67E350ACC6C693941F964F1 /* AnimeMediaResolveBridge.swift */; };
+		EA5B430F4A2E07FA05025E6F /* AnimeCastBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAAC61367ACC940C7425AB48 /* AnimeCastBridge.swift */; };
 		6BC0AF7275714D2DA5EC6575 /* MangaFilePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BDE92E5C38E4F78A1E94E53 /* MangaFilePicker.swift */; };
 		BF79F7FE57A96922375358CC /* MangaExternalStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 360EA4ED64F11651686ECA65 /* MangaExternalStorage.swift */; };
 		EFAC180E9A141478305BC1F1 /* MetricKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 47CE26B4D512D96051AE6C83 /* MetricKit.framework */; };
@@ -114,6 +115,7 @@
 		650D6FD24C3A4520EBD9A9DE /* MangaOAuthBridge.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MangaOAuthBridge.swift; sourceTree = "<group>"; };
 		1A7C590F28B42A3F1FED053B /* MangaChallengeBridge.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MangaChallengeBridge.swift; sourceTree = "<group>"; };
 		A67E350ACC6C693941F964F1 /* AnimeMediaResolveBridge.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AnimeMediaResolveBridge.swift; sourceTree = "<group>"; };
+		AAAC61367ACC940C7425AB48 /* AnimeCastBridge.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AnimeCastBridge.swift; sourceTree = "<group>"; };
 		7BDE92E5C38E4F78A1E94E53 /* MangaFilePicker.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MangaFilePicker.swift; sourceTree = "<group>"; };
 		360EA4ED64F11651686ECA65 /* MangaExternalStorage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MangaExternalStorage.swift; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
@@ -246,6 +248,7 @@
 				650D6FD24C3A4520EBD9A9DE /* MangaOAuthBridge.swift */,
 				1A7C590F28B42A3F1FED053B /* MangaChallengeBridge.swift */,
 				A67E350ACC6C693941F964F1 /* AnimeMediaResolveBridge.swift */,
+				AAAC61367ACC940C7425AB48 /* AnimeCastBridge.swift */,
 				7BDE92E5C38E4F78A1E94E53 /* MangaFilePicker.swift */,
 				360EA4ED64F11651686ECA65 /* MangaExternalStorage.swift */,
 				F09BF0B9070A15EB9E94412A /* NativeDialogs.swift */,
@@ -480,6 +483,7 @@
 				1C0F6DC51FBAD045E1A9C4D3 /* MangaOAuthBridge.swift in Sources */,
 				05AC714DC573B18F11BB11FF /* MangaChallengeBridge.swift in Sources */,
 				3AFE45511A1198E7F4A114C4 /* AnimeMediaResolveBridge.swift in Sources */,
+				EA5B430F4A2E07FA05025E6F /* AnimeCastBridge.swift in Sources */,
 				6BC0AF7275714D2DA5EC6575 /* MangaFilePicker.swift in Sources */,
 				BF79F7FE57A96922375358CC /* MangaExternalStorage.swift in Sources */,
 				8BC599F188E9698597E12906 /* NativeDialogs.swift in Sources */,

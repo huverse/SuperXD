@@ -7,6 +7,8 @@ import { window } from '@kit.ArkUI';
 import { WindowOrientation } from '../plugins/WindowOrientation';
 import { FlutterAbility, FlutterEngine, FlutterShellArgs } from '@ohos/flutter_ohos';
 import { GeneratedPluginRegistrant } from '../plugins/GeneratedPluginRegistrant';
+import { SuperXdAnimeMediaPlugin } from '../plugins/SuperXdAnimeMediaPlugin';
+import { SuperXdAnimeCastPlugin } from '../plugins/SuperXdAnimeCastPlugin';
 import { GuardedMangaChallengePlugin as SuperXdMangaChallengePlugin, SuperXdAnimeResolvePlugin } from '../plugins/SuperXdAnimeResolvePlugin';
 import { SuperXdAntiPeepPlugin } from '../plugins/SuperXdAntiPeepPlugin';
 import { SuperXdBackgroundSyncPlugin } from '../plugins/SuperXdBackgroundSyncPlugin';
@@ -91,6 +93,8 @@ export default class EntryAbility extends FlutterAbility {
       plugins.add(this.mangaOAuth);
       plugins.add(new SuperXdMangaChallengePlugin());
       plugins.add(new SuperXdAnimeResolvePlugin());
+      plugins.add(new SuperXdAnimeMediaPlugin());
+      plugins.add(new SuperXdAnimeCastPlugin());
       plugins.add(new SuperXdMangaFilesPlugin());
       plugins.add(new SuperXdMangaStoragePlugin());
       plugins.add(new SuperXdCalendarExportPlugin());

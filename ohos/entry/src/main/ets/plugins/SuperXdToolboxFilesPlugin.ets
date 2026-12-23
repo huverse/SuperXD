@@ -1,5 +1,6 @@
 import { nativeErrorCode } from './NativeError';
 import { common, Want, wantConstant } from '@kit.AbilityKit';
+import { util } from '@kit.ArkTS';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { filePreview } from '@kit.PreviewKit';
@@ -48,6 +49,17 @@ const EXTERNAL_MIMES = new Set<string>([
 ]);
 
 const UUID_REGEX = /^[a-f0-9-]{36}$/;
+const ANIME_SOURCE = /^toolbox\/anime\/(downloads\/[a-f0-9]{64}\/(video\.mp4|subtitle\.(srt|vtt|ass))|cache\/export_[A-Za-z0-9]{6}\/((backup|hls)\.zip|danmaku\.(json|xml)))$/;
+const ANIME_NAME = /^Anime_[a-f0-9]{32}\.[a-z0-9]+$/;
+const ANIME_EXTENSIONS: Record<string, string> = {
+  'video/mp4': 'mp4',
+  'application/zip': 'zip',
+  'application/json': 'json',
+  'application/xml': 'xml',
+  'application/x-subrip': 'srt',
+  'text/vtt': 'vtt',
+  'text/x-ssa': 'ass',
+};
 const PUBLISH_NAME_REGEX = /^SuperXD_[a-f0-9-]{36}\.(mp4|webm|mov|mkv|avi|jpg|png|webp|gif|mp3|m4a|aac|ogg|wav)$/;
 const EXTERNAL_NAME_REGEX = /^[^./\\:\x00-\x1F][^/\\:\x00-\x1F]{0,63}$/;
 
@@ -111,6 +123,9 @@ export class SuperXdToolboxFilesPlugin implements FlutterPlugin, MethodCallHandl
       case 'publishExternal':
         this.handlePublishExternal(call, result);
         break;
+      case 'publishAnime':
+        this.handlePublishAnime(call, result);
+        break;
       case 'open':
         this.handleOpen(call, result);
         break;
@@ -167,6 +182,73 @@ export class SuperXdToolboxFilesPlugin implements FlutterPlugin, MethodCallHandl
       return;
     }
     this.exportToDownloadDir(source, filename, result);
+  }
+
+  private async handlePublishAnime(call: MethodCall, result: MethodResult): Promise<void> {
+    const context = this.appContext;
+    const ability = SuperXdHostState.getInstance().getAbilityContext();
+    const source = call.argument('source') as string | null;
+    const filename = call.argument('filename') as string | null;
+    const mime = call.argument('mimeType') as string | null;
+    if (!context || !ability || typeof source !== 'string' || typeof filename !== 'string' || typeof mime !== 'string' ||
+      !source.startsWith(context.filesDir + '/') || !ANIME_SOURCE.test(source.slice(context.filesDir.length + 1)) ||
+      !ANIME_NAME.test(filename) || extensionOf(source) !== extensionOf(filename) || ANIME_EXTENSIONS[mime] !== extensionOf(filename)) {
+      result.error('FILE_OPERATION', '文件校验未通过', null);
+      return;
+    }
+    try {
+      const directory = await this.ensureDownloadDirUri(ability);
+      if (this.appContext !== context) throw new Error('detached');
+      const targetUri = directory + '/' + filename;
+      const target = new fileUri.FileUri(targetUri).path;
+      await this.copyAnime(context.filesDir, source, target);
+      result.success(targetUri);
+    } catch (error) {
+      hilog.error(0, TAG, 'publishAnime code=%{public}d', nativeErrorCode(error));
+      result.error('SAVE_FAILED', '保存失败，请重试', null);
+    }
+  }
+
+  // 目录逐级拒绝符号链接。开文件后复查身份，异步复制并关闭两个句柄后才发布。
+  private async copyAnime(root: string, source: string, target: string): Promise<void> {
+    const parts = source.slice(root.length + 1).split('/');
+    let parent = root;
+    for (let index = 0; index < parts.length - 1; index++) {
+      parent += '/' + parts[index];
+      const directory = await fileIo.lstat(parent);
+      if (directory.isSymbolicLink() || !directory.isDirectory()) throw new Error('directory');
+    }
+    const original = await fileIo.lstat(source);
+    if (original.isSymbolicLink() || !original.isFile() || original.size <= 0) throw new Error('source');
+    const temporary = target.substring(0, target.lastIndexOf('/')) + '/.anime-' + util.generateRandomUUID(true);
+    let created = false;
+    try {
+      const input = await fileIo.open(source, fileIo.OpenMode.READ_ONLY | fileIo.OpenMode.NOFOLLOW);
+      try {
+        const opened = await fileIo.stat(input.fd);
+        if (opened.ino !== original.ino || opened.size !== original.size || !opened.isFile()) throw new Error('changed');
+        const output = await fileIo.open(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.NOFOLLOW);
+        created = true;
+        try {
+          await fileIo.copyFile(input.fd, output.fd);
+          if ((await fileIo.stat(output.fd)).size !== original.size) throw new Error('size');
+        } finally {
+          await fileIo.close(output);
+        }
+      } finally {
+        await fileIo.close(input);
+      }
+      await fileIo.moveFile(temporary, target, 1);
+    } catch (error) {
+      if (created) {
+        try {
+          await fileIo.unlink(temporary);
+        } catch (cleanup) {
+          hilog.warn(0, TAG, 'discardAnime code=%{public}d', nativeErrorCode(cleanup));
+        }
+      }
+      throw error as Error;
+    }
   }
 
   private async ensureDownloadDirUri(abilityCtx: common.UIAbilityContext): Promise<string> {

@@ -21,14 +21,14 @@ typedef AnimePlayerResolve = Future<AnimePlayerMedia> Function(AnimeEpisode epis
 
 /// 在线只接收受控媒体网关的回环租约。取消解析和归还已交付的租约分开处理。
 final class AnimePlayerMedia {
-  AnimePlayerMedia({required this.url, required this._release, this.playlist = false}) {
+  AnimePlayerMedia({required this.url, required this._release, this.playlist = false, this.canCast = true}) {
     if (url.scheme != 'http' || url.host != '127.0.0.1' || !url.hasPort || url.port <= 0 || url.userInfo.isNotEmpty) {
       throw const FormatException('未授权的播放地址');
     }
   }
 
   final Uri url;
-  final bool playlist;
+  final bool playlist, canCast;
   final Future<void> Function() _release;
   Future<void>? _closing;
   Future<void> release() => _closing ??= Future.sync(_release);

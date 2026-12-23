@@ -21,11 +21,15 @@
 - anime_sync_page.dart 分开管理追踪与备份。anime_sync_bangumi_auth.dart 与 anime_sync_bangumi.dart 经 anime_sync_bangumi_port.dart 授权并同步。
 - anime_sync_bangumi_merge.dart 按预览合并收藏。分集单独核对真实编号，保留本机播放位置与剪辑。
 - anime_sync_webdav.dart 经 anime_sync_webdav_port.dart 配置并测试 WebDAV、同步快照和导出恢复加密备份。恢复码与冲突确认见 anime_sync_webdav_dialogs.dart。
+- anime_link_inbox.dart 将动漫加仓交到扩展确认页，授权回调交给当前追踪事务。漫画仍使用原收件箱。见 anime_deep_links_test.dart。
+- anime_share_sheet.dart 为番单与一起看邀请提供公开预览、复制和分享。anime_shared_list_page.dart 经确认导入并保留本机进度。见 anime_send_share_test.dart 和 anime_received_share_test.dart。
+- anime_more_view.dart 在鸿蒙提供追番桌面卡片入口。提醒开关和通知授权见 anime_maintenance_ui_test.dart，离线媒体、字幕弹幕与加密快照导出见 anime_export_test.dart 和 anime_ui_downloads.dart。
 - anime_foundation_test.dart 覆盖独立工作区、快捷入口与模式切换。anime_full_ui_test.dart 汇总五栏界面、选源、下载、扩展和同步用例。
 
 # 动漫播放器
 
 - anime_play_launch.dart 统一选集、续看和离线入口，重复或缺号分集使用来源内摘要，不按位置推断跨源身份。anime_player_args.dart 为在线媒体接收回环租约，为离线成品定位视频、弹幕与字幕。
+- anime_ohos_media_engine.dart 适配 CinemaEngine，按物理像素同步画面尺寸，超分回显以系统事件为准。投屏时静音本机并在切集撤回旧授权，见 anime_device_player_test.dart。
 - anime_player_page.dart 管换集、换源、全屏和进度写入。anime_playback_session.dart 管单次取流、内核与资源释放。新源打开失败可恢复原会话。
 - anime_player_controls.dart 管手势、进度和连播。anime_switch_source_sheet.dart 按统一分集匹配候选。anime_oped_bar.dart 按剪辑校准片头片尾，只在播放轴跳转。
 - anime_player_options.dart 根据 cinema_engine.dart 的 CinemaEngineExtras 提供轨道与画面设置。anime_shader_assets.dart 仅为 mpv 加载 Anime4K 细节恢复着色器，不改变分辨率。

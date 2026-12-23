@@ -21,6 +21,7 @@ import 'package:superxd/application/app_moments.dart';
 import 'package:superxd/application/campus_timetable.dart';
 import 'package:superxd/device/anime_media_resolver.dart';
 import 'package:superxd/device/anime_signed_verifier.dart';
+import 'package:superxd/device/anime_widget_publisher.dart';
 import 'package:superxd/device/display_orientation_device.dart';
 import 'package:superxd/device/manga_challenge_bridge.dart';
 import 'package:superxd/device/manga_external_storage.dart';
@@ -79,6 +80,8 @@ import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/status_bar_scroll.dart';
 import 'package:superxd/theme/wallpaper_tone.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_link_inbox.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_settings_port.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
@@ -178,7 +181,15 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     // 工具与各自的服务都登记在注册表里；代签凭据包与私信共用同一个自建中转，地址同样只从构建参数来。
     catalog: toolboxCatalog,
     cinemaModePrefStore: FileCinemaModePrefStore.lazy(getApplicationSupportDirectory),
-    bindAnimeUi: bindAnimeGatewayUi,
+    bindAnimeUi: (workspace) => bindAnimeGatewayUi(
+      workspace,
+      animeEnabled: () => mounted && (_toolbox.features?.isOn(animeFlag) ?? animeFlag.fallback),
+      maintenance: switch (widget.services.animeMaintenance) {
+        final binding? => AnimeMaintenancePort(load: binding.load, save: binding.save),
+        null => null,
+      },
+      onCleared: widget.services.animeMaintenance?.cleared,
+    ),
     openAnimePlayer: (context, service, request) => openAnimePlayer(
       context, service, request,
       displayOrientation: _toolbox.displayOrientation,
@@ -245,18 +256,31 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
 
   BuildContext? Function()? _navigatorContext;
   MangaOAuthInbox? _mangaOAuth;
+  AnimeLinkInbox? _animeLinks;
   StreamSubscription<void>? _mangaFeatures;
 
-  void _resumeOAuth() => _mangaOAuth?.resume();
+  void _resumeOAuth() {
+    _mangaOAuth?.resume();
+    _animeLinks?.resume();
+  }
+
+  Future<void> _clearAnimeWidget() async {
+    try {
+      await const AnimeWidgetPublisher().clear();
+    } catch (error, stack) {
+      campusLog('[AnimeWidget] action=clear errorType=${error.runtimeType}\n$stack');
+    }
+  }
 
   void _listenOAuth() {
     final port = _toolbox.mangaOAuthCallback;
     final legal = widget.services.legal;
     final features = _toolbox.features;
     if (port == null || legal == null || features == null) return;
-    bool canConsume() => mounted && _navigatorContext?.call()?.mounted == true &&
-        legal.agreedRevision != null && features.isOn(mangaFlag) &&
+    bool canOpen() => mounted && _navigatorContext?.call()?.mounted == true &&
+        legal.agreedRevision != null &&
         (widget.splashGone?.value ?? true) && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    bool canConsume() => canOpen() && features.isOn(mangaFlag);
     final inbox = _mangaOAuth = MangaOAuthInbox(
       canConsume: canConsume,
       openService: () async {
@@ -276,11 +300,24 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
         if (context != null && context.mounted) showCampusToast(context, message);
       },
     );
-    _mangaFeatures = features.changes.listen((_) => _resumeOAuth());
+    final links = _animeLinks = AnimeLinkInbox(
+      port: port,
+      runtime: _toolbox,
+      navigatorContext: () => _navigatorContext?.call(),
+      canOpen: canOpen,
+    );
+    var animeAvailable = features.isOn(animeFlag);
+    if (campusIsOhos && !animeAvailable) unawaited(_clearAnimeWidget());
+    _mangaFeatures = features.changes.listen((_) {
+      final available = features.isOn(animeFlag);
+      if (campusIsOhos && animeAvailable && !available) unawaited(_clearAnimeWidget());
+      animeAvailable = available;
+      _resumeOAuth();
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) => _resumeOAuth());
     widget.splashGone?.addListener(_resumeOAuth);
     unawaited(legal.agreed.then((_) => _resumeOAuth()));
-    unawaited(inbox.listen(port));
+    unawaited(inbox.listen(links));
   }
   Timer? _warmTimer;
   Timer? _shortcutTimer;
@@ -801,6 +838,8 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     unawaited(_mangaFeatures?.cancel());
     _mangaOAuth?.dispose();
     _mangaOAuth = null;
+    _animeLinks?.dispose();
+    _animeLinks = null;
     if (_splashListener case final listener?) {
       widget.splashGone?.removeListener(listener);
       _splashListener = null;

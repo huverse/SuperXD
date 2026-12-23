@@ -6,17 +6,24 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
+import 'package:superxd/device/anime_cast.dart';
+import 'package:superxd/device/anime_external_export.dart';
+import 'package:superxd/device/anime_ohos_media.dart';
+import 'package:superxd/domain/anime_cast_port.dart';
+import 'package:superxd/domain/anime_export.dart';
 import 'package:superxd/domain/anime_kazumi_rule.dart' as rule;
 import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_rule_origins.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_download_queue.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
 import 'package:superxd/gateway/anime/anime_media_gateway.dart';
+import 'package:superxd/gateway/anime/anime_offline_lease.dart';
 import 'package:superxd/gateway/anime/anime_syncplay_client.dart';
 import 'package:superxd/local/anime_offline_store.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -25,6 +32,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_sheet.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_port.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_ohos_media_engine.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_syncplay_sheet.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
@@ -35,7 +43,8 @@ Future<void> openAnimePlayer(
   AnimeService service,
   AnimePlayLaunchRequest request, {
   DisplayOrientationPort? displayOrientation,
-  CinemaEngine Function(CinemaEngineKind) createEngine = createCinemaEngine,
+  CinemaEngine Function(CinemaEngineKind)? createEngine,
+  AnimeCastPort? cast,
   Future<void> Function(bool)? setAwake,
   Future<bool> Function(Uint8List)? savePng,
 }) async {
@@ -79,17 +88,34 @@ Future<void> openAnimePlayer(
     rethrow;
   }
   if (!context.mounted || !current() || generation != service.dataGeneration || !_visible(context, service)) return;
+  final root = workspace.offlineStore.root;
   await AnimePlayerPage(
     args: args,
     workspace: workspace,
     displayOrientation: displayOrientation,
-    createEngine: createEngine,
+    createEngine: createEngine ?? (kind) => campusIsOhos
+        ? AnimeOhosMediaEngine(DeviceAnimeOhosMedia(offlineRoot: root))
+        : createCinemaEngine(kind),
+    cast: cast ?? (campusIsOhos || campusIsAndroid || campusIsIos ? DeviceAnimeCast(offlineRoot: root) : null),
+    offlineHls: campusIsOhos || campusIsAndroid || campusIsIos
+        ? (path) async {
+            final lease = await AnimeOfflineLease.open(root, path);
+            return AnimePlayerMedia(url: lease.url, playlist: true, canCast: lease.canCast, release: lease.close);
+          }
+        : null,
+    castMp4: campusIsOhos
+        ? (path) async {
+            final lease = await AnimeOfflineLease.openMp4(root, path);
+            return AnimePlayerMedia(url: lease.url, release: lease.close);
+          }
+        : null,
     setAwake: setAwake,
     savePng: savePng,
     loadSources: offline ? null : () => sources.alternatives(args),
     autoNextAllowed: () => workspace.allows(NetworkService.animeBrowse, userInitiated: false),
     danmakuAutoAllowed: () => workspace.allows(NetworkService.animeDanmaku, userInitiated: false),
     canSave: current,
+    publishAnimeWidget: ports.publishAnimeWidget,
     onCompleted: tracking.autoPush,
     searchDanDan: offline || !workspace.danDanConfigured
         ? null
@@ -101,7 +127,7 @@ Future<void> openAnimePlayer(
                   (title: match.animeTitle, episode: episode.episodeTitle, id: episode.episodeId),
             ];
           },
-    openSyncplay: _roomFactory(workspace),
+    openSyncplay: _roomFactory(workspace, service),
   ).push(context, trackRoute: service.trackRoute);
 }
 
@@ -124,7 +150,7 @@ Future<void> _chooseSource(BuildContext context, AnimeService service, AnimeSubj
 SyncPlayIdentity _identity(AnimeRoomIdentity value) =>
     SyncPlayIdentity(subjectId: value.subjectId, episodeId: value.episodeId, cutDurationMs: value.cutDurationMs);
 
-AnimeSyncplayOpen _roomFactory(AnimeGatewayWorkspace workspace) =>
+AnimeSyncplayOpen _roomFactory(AnimeGatewayWorkspace workspace, AnimeService service) =>
     ({required endpoint, required username, required room, required identity, password}) async {
       final client = await workspace.openSyncPlay(
         endpoint: endpoint,
@@ -134,6 +160,7 @@ AnimeSyncplayOpen _roomFactory(AnimeGatewayWorkspace workspace) =>
         password: password,
       );
       return AnimeSyncplayRoom(
+        shareCard: service.shareCard,
         events: client.events.map((event) {
           final id = event.identity;
           return AnimeRoomEvent(
@@ -630,7 +657,7 @@ AnimeMediaFormat? _mediaFormat(String address) {
   return null;
 }
 
-final class AnimeDownloadBinding implements AnimeDownloadsPort {
+final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort {
   AnimeDownloadBinding(this.workspace, this.sources);
 
   final AnimeGatewayWorkspace workspace;
@@ -760,6 +787,30 @@ final class AnimeDownloadBinding implements AnimeDownloadsPort {
   Future<void> deleteDownload(String taskKey) => workspace.downloads.deleteEpisode(taskKey);
   @override
   Future<void> deleteSubjectDownloads(String subjectId) => workspace.downloads.deleteSubject(subjectId);
+
+  AnimeOfflineId _completed(String key) {
+    final task = workspace.downloads.task(key);
+    if (task == null || task.status != AnimeDownloadStatus.completed) throw StateError('离线任务不可用');
+    return task.id;
+  }
+
+  @override
+  Future<List<AnimeExportKind>> exportChoices(String taskKey) async {
+    _completed(taskKey);
+    return workspace.offlineStore.exportChoices(taskKey);
+  }
+
+  @override
+  Future<bool> exportEpisode(String taskKey, AnimeExportKind kind, {required bool Function() current}) async {
+    if (!current()) return false;
+    final id = _completed(taskKey);
+    final generation = workspace.captureGeneration();
+    final store = workspace.offlineStore;
+    bool valid() => current() && generation() && identical(workspace.downloads.task(taskKey)?.id, id);
+    return store.readForExport(taskKey, kind, (file) {
+      return AnimeExternalExport(store.root.parent).episode(taskKey, kind, file, current: valid);
+    });
+  }
 
   @override
   Future<String?> offlinePath(String taskKey) async {
