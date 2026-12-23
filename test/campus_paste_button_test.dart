@@ -2,9 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:superxd/theme/campus_glass_menu.dart';
+import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_paste_button.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
 
@@ -19,6 +22,7 @@ void main() {
     pasteCalls.clear();
     clipboardText = null;
     campusOverlayDepth.value = 0;
+    campusOverlayMountedDepth.value = 0;
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(_pasteChannel, (call) async {
       pasteCalls.add(call);
@@ -35,6 +39,7 @@ void main() {
   tearDown(() {
     debugCampusOhosOverride = null;
     campusOverlayDepth.value = 0;
+    campusOverlayMountedDepth.value = 0;
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(_pasteChannel, null);
     messenger.setMockMethodCallHandler(SystemChannels.platform, null);
@@ -239,6 +244,11 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    expect(
+      pasteCalls.any((c) => c.method == 'hide' && ((c.arguments as Map)['id'] == firstId)),
+      isTrue,
+      reason: '次页接管所有权时须立即撤下首页旧粘贴按钮',
+    );
     final secondSync = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map).cast<String, Object?>();
     expect(secondSync['id'], isNot(firstId));
 
@@ -247,5 +257,188 @@ void main() {
     await tester.pumpAndSettle();
     final restoredSync = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map).cast<String, Object?>();
     expect(restoredSync['id'], firstId);
+  });
+
+  testWidgets('鸿蒙弹层、弹窗与菜单关闭动画期间保持撤下不提前闪白，彻底退场后才恢复原生叠加', (tester) async {
+    debugCampusOhosOverride = true;
+    final navigatorKey = GlobalKey<NavigatorState>();
+    late BuildContext pageContext;
+    final menuKey = GlobalKey();
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: navigatorKey,
+        theme: campusTheme(),
+        home: Scaffold(
+          appBar: AppBar(title: const Text('视频解析')),
+          body: Builder(
+            builder: (context) {
+              pageContext = context;
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(20, 80, 20, 0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    CampusPasteButton(onPasted: (_) {}),
+                    const SizedBox(height: 16),
+                    OutlinedButton(
+                      key: menuKey,
+                      onPressed: () {},
+                      child: const Text('锚点'),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(pasteCalls.where((c) => c.method == 'sync'), hasLength(1));
+
+    // 1) 真实底部弹层（showCampusSheet）：打开撤下；关闭第 0 帧 campusOverlayDepth 已归 0，
+    //    但退场动画与暗色遮罩尚未消失（campusOverlayMountedDepth == 1），期间绝不可提前 sync 闪白！
+    pasteCalls.clear();
+    final sheetFuture = showCampusSheet<void>(
+      context: pageContext,
+      builder: (_) => const CampusSheetPanel(child: SizedBox(height: 200, child: Text('解析设置'))),
+    );
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['hide']);
+    await tester.pumpAndSettle();
+    expect(campusOverlayDepth.value, 1);
+    expect(campusOverlayMountedDepth.value, 1);
+
+    pasteCalls.clear();
+    navigatorKey.currentState!.pop();
+    await tester.pump();
+    // didPop 立即归零 campusOverlayDepth（供玻璃栏恢复），但退场期间 mountedDepth 仍为 1。
+    expect(campusOverlayDepth.value, 0);
+    expect(campusOverlayMountedDepth.value, 1);
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(pasteCalls.where((c) => c.method == 'sync'), isEmpty, reason: '弹层退场动画与暗色遮罩仍在屏时禁止提前挂载原生粘贴按钮');
+
+    await tester.pumpAndSettle();
+    await sheetFuture;
+    expect(campusOverlayMountedDepth.value, 0);
+    expect(pasteCalls.map((c) => c.method), ['sync']);
+
+    // 2) 真实弹窗（CampusDialogRoute）：同样在退场动画完成后才恢复原生叠加。
+    pasteCalls.clear();
+    final dialogFuture = navigatorKey.currentState!.push<void>(
+      CampusDialogRoute<void>(
+        context: pageContext,
+        builder: (_) => const AlertDialog(content: Text('确认弹窗')),
+      ),
+    );
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['hide']);
+    await tester.pumpAndSettle();
+
+    pasteCalls.clear();
+    navigatorKey.currentState!.pop();
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(campusOverlayDepth.value, 0);
+    expect(campusOverlayMountedDepth.value, 1);
+    expect(pasteCalls.where((c) => c.method == 'sync'), isEmpty);
+
+    await tester.pumpAndSettle();
+    await dialogFuture;
+    expect(campusOverlayMountedDepth.value, 0);
+    expect(pasteCalls.map((c) => c.method), ['sync']);
+
+    // 3) 真实下拉菜单（showCampusMenu）：关闭动画期间不提前穿模，结束后恢复。
+    pasteCalls.clear();
+    final menuFuture = showCampusMenu<int>(
+      menuKey.currentContext!,
+      items: const [CampusMenuItem(value: 1, label: '自动')],
+    );
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['hide']);
+    await tester.pumpAndSettle();
+
+    pasteCalls.clear();
+    navigatorKey.currentState!.pop();
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(campusOverlayDepth.value, 0);
+    expect(campusOverlayMountedDepth.value, 1);
+    expect(pasteCalls.where((c) => c.method == 'sync'), isEmpty);
+
+    await tester.pumpAndSettle();
+    await menuFuture;
+    expect(campusOverlayMountedDepth.value, 0);
+    expect(pasteCalls.map((c) => c.method), ['sync']);
+
+    // 4) 嵌套浮层（弹层内开弹窗）：关弹窗后仍受外层弹层保护，两层都退场完毕才恢复。
+    pasteCalls.clear();
+    final outerSheet = showCampusSheet<void>(
+      context: pageContext,
+      builder: (_) => const CampusSheetPanel(child: SizedBox(height: 180, child: Text('外层弹层'))),
+    );
+    await tester.pumpAndSettle();
+    final innerDialog = navigatorKey.currentState!.push<void>(
+      CampusDialogRoute<void>(
+        context: pageContext,
+        builder: (_) => const AlertDialog(content: Text('内层弹窗')),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(campusOverlayMountedDepth.value, 2);
+
+    pasteCalls.clear();
+    navigatorKey.currentState!.pop(); // 关内层弹窗
+    await tester.pumpAndSettle();
+    await innerDialog;
+    expect(campusOverlayMountedDepth.value, 1);
+    expect(pasteCalls.where((c) => c.method == 'sync'), isEmpty);
+
+    navigatorKey.currentState!.pop(); // 关外层弹层
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(pasteCalls.where((c) => c.method == 'sync'), isEmpty);
+    await tester.pumpAndSettle();
+    await outerSheet;
+    expect(campusOverlayMountedDepth.value, 0);
+    expect(pasteCalls.map((c) => c.method), ['sync']);
+  });
+
+  testWidgets('鸿蒙占位按钮对齐原生线性粘贴图标与实底色，非鸿蒙保持标准图标不变', (tester) async {
+    debugCampusOhosOverride = true;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          appBar: AppBar(title: const Text('视频解析')),
+          body: Padding(
+            padding: const EdgeInsets.only(top: 80, left: 20),
+            child: CampusPasteButton(onPasted: (_) {}),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(OhosPasteGlyph), findsOneWidget);
+    expect(find.byType(CampusIcon), findsNothing);
+    final syncArgs = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map).cast<String, Object?>();
+    final box = tester.widget<DecoratedBox>(
+      find.descendant(of: find.byType(CampusPasteButton), matching: find.byType(DecoratedBox)).first,
+    );
+    final shape = box.decoration as ShapeDecoration;
+    expect(shape.color?.toARGB32(), syncArgs['bgColor']);
+
+    // 非鸿蒙平台保持原 Lucide CampusIcon(CampusIcons.paste)，不使用鸿蒙占位图标。
+    debugCampusOhosOverride = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        key: UniqueKey(),
+        theme: campusTheme(),
+        home: Scaffold(
+          body: Center(child: CampusPasteButton(onPasted: (_) {})),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.byType(OhosPasteGlyph), findsNothing);
+    expect(find.byType(CampusIcon), findsOneWidget);
   });
 }
