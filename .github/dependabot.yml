@@ -57,6 +57,17 @@ updates:
         patterns: ['*']
         update-types: [minor, patch]
 
+  # [人工决策-2026-12-23 21:32:46] QuickJS-NG 上游源码保持原样，CI 按 QUICKJS_SHA256SUMS 逐文件校验。
+  # SuperXD 不构建、不运行也不分发 docs，单独改文档锁文件会导致校验失败，此目录不提 Dependabot PR。
+  - package-ecosystem: npm
+    directory: /packages/superxd_qjs/src/quickjs/docs
+    schedule:
+      interval: monthly
+    # 上限只控制版本更新，安全更新 PR 另用 ignore 排除。
+    open-pull-requests-limit: 0
+    ignore:
+      - dependency-name: '*'
+
   - package-ecosystem: gradle
     directory: /android
     schedule:
