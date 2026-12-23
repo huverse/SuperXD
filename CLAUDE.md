@@ -26,7 +26,7 @@
 - 服务端在 server 运行 docker compose -f docker-compose.test.yml up -d --wait，再运行 npm test 和 npm run typecheck，覆盖境外转发。部署见 server/edge/deploy.sh。改 server/sql 跑 scripts/schema_drift_check.sh，线上升级只用 scripts/migrate_db.sh 和表结构台账。
 - 每轮一条 PR，按主题分提交。只有用户明确要求发版才在最后一次提交升版本。带新版本号合并到 main 会由 .github/workflows/release.yml 自动构建并发布安卓各架构和 iOS 未签名包，配置 OHOS_CLT_SHA256 时另发鸿蒙未签名 HAP。
 - 本机跑分析、所涉模块和两项全局测试，全量由 CI 运行。跳过 CI 合并前本机跑全量。必需检查为分析测试、中转、Android 和 iOS 构建，PR 的 iOS 路径例外见 ci.yml 的人工决策。
-- .github/dependabot.yml 管依赖更新。JitPack、华为和荣耀依赖升级后重生成校验文件，范围见 android/build.gradle.kts。iOS 锁文件、来源证明和供应链检查见 CONTRIBUTING.md。
+- .github/dependabot.yml 管依赖更新，QuickJS-NG 文档目录的例外见其中的人工决策。JitPack、华为和荣耀依赖升级后重生成校验文件，范围见 android/build.gradle.kts。iOS 锁文件、来源证明和供应链检查见 CONTRIBUTING.md。
 
 # 分层与依赖方向
 
