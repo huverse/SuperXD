@@ -20,10 +20,18 @@ import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 class MangaMigrationPage extends StatefulWidget {
-  const MangaMigrationPage({super.key, required this.runtime, required this.service, required this.book, this.incognito = false});
+  const MangaMigrationPage({
+    super.key,
+    required this.runtime,
+    required this.service,
+    required this.book,
+    this.incognito = false,
+    this.onRouteChanged,
+  });
 
   final ToolboxRuntime runtime;
   final bool incognito;
+  final ValueChanged<String>? onRouteChanged;
   final MangaService service;
   final MangaRecord book;
 
@@ -72,25 +80,47 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
     final service = widget.service;
     final runtime = widget.runtime;
     final incognito = widget.incognito;
+    final onRouteChanged = widget.onRouteChanged;
     if (extensions) {
+      final extensionsKey = GlobalKey<MangaExtensionsPageState>();
+      void closeSelection() => extensionsKey.currentState?.closeSelection();
       final addServer = await Navigator.push(context, CampusPageRoute<bool>(
         name: 'MangaExtensionsPage',
-        builder: (page) => Scaffold(
-          appBar: mangaAppBar(page, '扩展管理', onBack: () => Navigator.pop(page), incognito: incognito),
-          body: CampusScrollFade(
-            child: SafeArea(
-              bottom: false,
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 720),
-                  child: MangaExtensionsPage(
-                    runtime: runtime, service: service, controller: PrimaryScrollController.of(page),
-                    incognito: incognito, onSources: () => Navigator.pop(page, true),
+        builder: (page) => StatefulBuilder(
+          builder: (context, rebuild) {
+            final selecting = extensionsKey.currentState?.selecting ?? false;
+            return PopScope<bool>(
+              canPop: !selecting,
+              onPopInvokedWithResult: (popped, _) {
+                if (!popped && selecting) closeSelection();
+              },
+              child: MangaEditingSwipe(
+                onBack: selecting ? closeSelection : null,
+                child: Scaffold(
+                  appBar: selecting
+                      ? extensionsKey.currentState!.selectionBar(page, onBack: closeSelection)
+                      : mangaAppBar(page, '扩展管理', incognito: incognito, onBack: () => Navigator.pop(page)),
+                  body: CampusScrollFade(
+                    child: SafeArea(
+                      bottom: false,
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 720),
+                          child: MangaExtensionsPage(
+                            key: extensionsKey,
+                            runtime: runtime, service: service, controller: PrimaryScrollController.of(page),
+                            incognito: incognito, onSources: () => Navigator.pop(page, true),
+                            onRouteChanged: onRouteChanged,
+                            onSelectionChanged: () => rebuild(() {}),
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ),
-            ),
-          ),
+            );
+          },
         ),
       ));
       if (!mounted || ModalRoute.isCurrentOf(context) != true) return;

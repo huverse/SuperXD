@@ -57,12 +57,17 @@ void main() {
   late List<Uri> calls;
   late int code;
   late Future<void> Function(Uri)? onRequest;
+  final retryAt = campusMoment(campusToday(), 0).add(const Duration(days: 2, seconds: 37));
 
   Future<http.Response> send(http.Request request) async {
     final url = request.url;
     calls.add(url);
     await onRequest?.call(url);
     if (url.host == 'broken.example.org') return http.Response('', 500);
+    if (url.host == 'limited.example.org') {
+      return http.Response('', 429, headers: {'retry-after': HttpDate.format(retryAt)});
+    }
+    if (url.host == 'check.example.org') return http.Response('', 403, headers: {'cf-mitigated': 'challenge'});
     if (url.host == 'books.example.org') {
       if (url.path == '/api/v1/series') {
         return _json({
@@ -325,6 +330,47 @@ void main() {
     release.complete();
     expect(await pending, isEmpty);
     expect(calls.length, inInclusiveRange(2, 4));
+  });
+
+  test('迁源区分目标失效、搜索失败和正常空结果，部分失败仍保留其它图源的候选', () async {
+    final id = (await local()).mangaId;
+    await komga('broken', host: 'broken.example.org');
+    await expectLater(
+      workspace.findMigrationCandidates(id, instanceId: 'removed'),
+      throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.sourceMissing)),
+    );
+    final failed = throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.network));
+    await expectLater(workspace.findMigrationCandidates(id, instanceId: 'broken'), failed);
+    expect(calls.map((uri) => uri.host), ['broken.example.org']);
+    final candidates = await workspace.findMigrationCandidates(id);
+    expect(candidates.single.source.instanceId, _js);
+
+    metadata = {'title': '极地星图'};
+    expect(await workspace.findMigrationCandidates(id, instanceId: _js), isEmpty);
+    await expectLater(workspace.findMigrationCandidates(id), failed);
+  });
+
+  test('指定目标要求验证时保留错误码和验证请求，不自动重试', () async {
+    final id = (await local()).mangaId;
+    await komga('check', host: 'check.example.org');
+    await expectLater(
+      workspace.findMigrationCandidates(id, instanceId: 'check'),
+      throwsA(isA<MangaRemoteException>()
+          .having((e) => e.code, 'code', MangaErrorCode.challengeRequired)
+          .having((e) => e.challenge?.sourceId, 'sourceId', 'check')),
+    );
+    expect(calls.map((uri) => uri.host), ['check.example.org']);
+  });
+
+  test('指定迁移目标限流时透传原始冷却时刻，冷却内再查不发请求', () async {
+    final id = (await local()).mangaId;
+    await komga('limited', host: 'limited.example.org');
+    final limited = throwsA(isA<MangaRemoteException>()
+        .having((e) => e.code, 'code', MangaErrorCode.rateLimited)
+        .having((e) => e.retryAt, 'retryAt', retryAt));
+    await expectLater(workspace.findMigrationCandidates(id, instanceId: 'limited'), limited);
+    await expectLater(workspace.findMigrationCandidates(id, instanceId: 'limited'), limited);
+    expect(calls.map((uri) => uri.host), ['limited.example.org']);
   });
 
   test('候选按相似度排名，低置信只提示，过期预览拒绝，迁移并撤回进度、收藏、分类、笔记和封面', () async {

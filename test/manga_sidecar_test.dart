@@ -232,6 +232,31 @@ void main() {
     expect((await db.preferences()).view, MangaViewMode.list);
   });
 
+  test('侧车恢复后系统排程失败，设置仍已合并并返回独立警告', () async {
+    final dir = await Directory.systemTemp.createTemp('manga-sidecar-schedule-');
+    addTearDown(() => dir.delete(recursive: true));
+    final vault = MemoryMangaSyncKeyVault();
+    final key = MangaSyncKey.generate();
+    await vault.write(key);
+    final workspace = await openLocalMangaWorkspace(
+      Directory(p.join(dir.path, 'manga')),
+      syncKeyVault: vault,
+      onMaintenanceChanged: (_) async => throw StateError('schedule'),
+    );
+    addTearDown(workspace.close);
+    final file = File(p.join(dir.path, 'sample.sxdsidecar'));
+    await file.writeAsBytes(await const MangaSidecarCodec().encode(
+      _payload, backupSha256: _hash, syncKey: key.key,
+    ));
+    final preview = await workspace.inspectSidecar(file, useSyncKey: true, expectedBackupSha256: _hash);
+    expect(preview.scheduleFailed, isFalse);
+    final result = await workspace.restoreSidecar(file, useSyncKey: true, expectedBackupSha256: _hash);
+    expect(result.scheduleFailed, isTrue);
+    expect(result.meta.backupSha256, _hash);
+    expect((await workspace.maintenancePreferences()).backupKeepCount, 8);
+    expect((await workspace.readerPreferences()).cropBorders, isTrue);
+  });
+
   test('工作区校验原包，拒绝摘要错配，书单去私有地址，清除同步擦除桌面卡', () async {
     final dir = await Directory.systemTemp.createTemp('manga-sidecar-');
     addTearDown(() => dir.delete(recursive: true));

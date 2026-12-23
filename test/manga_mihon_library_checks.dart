@@ -521,7 +521,9 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     await tester.see(find.text('书库 zh'));
     expect(find.text('书库 en'), findsNothing);
     expect(find.text('本地图源'), findsOneWidget);
-    await tester.tapWhenReady(find.text('最新'));
+    final source = find.byKey(ValueKey(workspace.manifest.sources.first.instanceId));
+    expect(find.descendant(of: source, matching: find.byTooltip('图源操作')), findsOneWidget);
+    await tester.tapWhenReady(find.descendant(of: source, matching: find.text('最新')));
     await tester.see(find.text('新作'));
     expect(workspace.calls, [true]);
     await tester.tapWhenReady(find.text('热门'));

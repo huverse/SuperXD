@@ -39,12 +39,13 @@
   - campus_marquee.dart 的 CampusMarquee 只让放不下的单行文字滚动。停留后匀速首尾相接，达到 rounds 停在开头。宽度、内容或动效资格变化时重置。静止渐隐末尾，禁用动效时用 child 或省略。
   - campus_refresh.dart：下拉刷新 CampusRefreshControl（基于 CupertinoSliverRefreshControl），放在 CustomScrollView 第一个 sliver，指示器是曲线动效、至少停留 600ms。
   - campus_loading.dart 提供 CampusLoader、CampusLoading、CampusLoadError、CampusBusyContent 和 showCampusWaiting。过 campusLoadingDelay 才显示，联网等待超过 8 秒说明对象。失败原处可重试，等待弹窗跟随已有任务收尾。
+  - campus_loading.dart 的 CampusReloadGuard 用于同一对象回读，保留文字与滚动位置，阻止指针、键盘与读屏点击。首次加载和首错重试先显示加载态。
   - curve_geometry.dart：三种闭合曲线的几何与按弧长预采样。改编自 math-curve-loaders，不随项目以 GPL 再授权，见 assets/third_party_notices.txt 与文件内人工决策。
 - 玻璃：
   - native_glass.dart：鸿蒙播放器通过 setOhosCinemaLandscape 传达横片全屏意图，WindowOrientation.ets 按设备形态和窗口状态决定方向。系统组件按能力分流（[人工决策] 见文件头）：campusIos、campusOhos 分别识别 iOS 与鸿蒙，campusNativeOverlay 兼容原有引用、用于同步外观。campusNativeMenu 与 campusNativeAlert 仅 iOS 使用（17.4 起用 UIMenu，确认和提示用 UIAlertController），鸿蒙与安卓使用 Flutter 锚定菜单和玻璃弹窗。campusNativeDatePicker 保留 iOS 系统日历与鸿蒙系统滚轮（确定和选中文字跟随强调色，取消跟随深浅色）。campusSystemTabBar 在 iOS 26+（Liquid Glass）与 HarmonyOS API 23+（外挂原生 HdsTabs 悬浮沉浸光感 + 智感握姿左右跟手，API 版本经 campusOhosApiVersion 读取，启动时由 materialInfo 校准并通知已挂载的底栏、测试用 debugCampusOhosApiVersion）为真，iOS 16–18 与鸿蒙 API 17–22 自动回退自绘悬浮玻璃底栏。外观同步 NativeAppearanceSync（系统组件与状态栏跟应用的深浅色与控件激活色，组合根套在 MaterialApp.builder 里，鸿蒙单独传递 ThemeMode 并在跟随系统时解除原生颜色覆盖，dark_mode_test.dart 覆盖同色、异色切换）、低电量模式 nativeLowPower（iOS 低电量、安卓省电模式与 HarmonyOS 电源模式，组合根启动时经 watchNativeLowPower 要一次，之后原生在开关时发来；安卓侧是 PowerSave.kt，鸿蒙侧是 SuperXdNativeUiPlugin.ets）与 Surface 唤醒信号 nativeSurfaceWake（安卓侧 ResumeSurfaceGuard.kt、鸿蒙侧 EntryAbility onForeground 经同名通道 superxd/native_ui 发送 surfaceWake，Dart 侧立即调用 SchedulerBinding.scheduleForcedFrame() 并唤醒轻帧预热，打破白屏死等）；系统底栏 NativeTabBar：原生 UITabBar / HdsTabs 直接挂在 Flutter 视图上（不是平台视图，玻璃取样的是下面 Flutter 画的内容），本组件逐帧把壳页的位移（含侧栏推开的 shift）、新页面左边缘与显隐交给原生，自己只放一排读屏按钮，高度由原生排好后报上来；另有感知路由代理切轨的双向曲线包装 CampusRouteCurve（两端页面转场与系统底栏共用，消除返回尾段紧接推入时反向曲线锁死）。原生侧在 ios/Runner/NativeDialogs.swift、NativeGlassViews.swift 与 ohos/entry/src/main/ets/plugins/SuperXdNativeUiPlugin.ets、SuperXdTabBarPlugin.ets、pages/Index.ets。iOS 上不用平台视图做常驻组件（每帧多合成一层、转场时跟着挪位置掉帧、里面的系统玻璃取不到 Flutter 的背景）；没有玻璃档位，外观页不显示玻璃效果；带自定义内容的弹窗只压暗、不模糊整屏。
   - campus_smart_reach.dart：CampusSmartReachAnchor 仅在鸿蒙局部订阅并用切边弹簧跟手。CampusKnockShareScope 按路由可见性和 enabled 选取栈顶载荷，退栈恢复，最后一份撤销后清空。好友邀请经 SuperXdSharePlugin.ets 绑定有效期，test_share.mjs 模拟前后台、刷新和部分能力不可用。原生鸿蒙四件精品体验桥接（非鸿蒙平台零开销）：CampusSmartReach 订阅 SuperXdSmartReachPlugin（@kit.MultimodalAwarenessKit 智感握姿左右手实时状态与官方弹簧曲线 200/17、170/17）；CampusPrivacyGuard 接入 SuperXdAntiPeepPlugin（窗口防截屏 setWindowPrivacyMode + @kit.DeviceSecurityKit dlpAntiPeep 防窥注视实时模糊遮罩，用于恢复码弹窗、成绩页与漫画隐身阅读）；CampusOhosShare 与 CampusKnockShareScope 接入 SuperXdSharePlugin（@kit.ShareKit 碰一碰 knockShare、隔空传送 gesturesShare 与原生系统分享面板，绑定可分享页面生命周期且退后台自动注销）；CampusOhosWidget 经 `superxd/course_widget` 调用 API 18+ `formProvider.openFormManager` 一键拉起鸿蒙桌面课表卡片加桌页。
-  - campus_symbols.dart 的 campusSymbol 将 CampusIcons 映射到 SF Symbols，包含 manga 与 bookmark。新增系统菜单、底栏或顶栏圆钮的图标要与 campus_icons.dart 同步登记，否则系统组件不画图标。
-  - glass_panel.dart 的 GlassPanel 用于悬浮底栏。CampusTopBar 透明，安卓顶栏按钮共享稳定 BackdropKey，与跨分支底栏分开。CampusChrome 标记导航层，campusOverlayDepth 大于零时上下栏改实色。
+  - campus_symbols.dart 的 campusSymbol 将 CampusIcons 映射到 SF Symbols，包含 manga、bookmark、停止与多选。新增系统菜单、底栏或顶栏圆钮的图标要与 campus_icons.dart 同步登记，否则系统组件不画图标。
+  - glass_panel.dart 的 GlassPanel 用于悬浮底栏。CampusTopBar 透明，安卓顶栏按钮共享稳定 BackdropKey，与跨分支底栏分开。CampusChrome 标记导航层，campusOverlayDepth 大于零时上下栏改实色；campusOverlayMountedDepth 保留到浮层路由真正 dispose（退场动画与暗色遮罩消失）才归零，供鸿蒙顶层原生控件判断遮罩在场。
   - initializeCampusGlass 失败回退磨砂。开屏消失后用 warmCampusGlassPipelines 分拍预热，warmCampusTextSlice 和 warmCampusTextAtlas 按实际字号分帧预光栅化中文与图标。
   - campus_light_glass.dart 用 CampusLightGlass 做有界单遍背景模糊、通透底、斜面光和四段边缘流光。渐变按尺寸与颜色以有界 LRU 复用。父玻璃内用 vibrancy 和 CampusGlassMaterialize 同步显隐，避免子层二次模糊。
   - campus_glass_tier.dart 的 resolveCampusGlassTier 处理满档、磨砂与实色。无障碍或关闭用实色，简化、未就绪或限档用磨砂，完整模式锁满档。自动按 campusGlassBudgetMs 跟随刷新率，只在满档和磨砂间切换。CampusGlassScope 限制库档位，不改变树深。
@@ -55,17 +56,19 @@
   - campus_glass_surface.dart 提供 CampusGlassSurface、CampusOverlayGlass、CampusOverlayReveal 与 CampusGlassPresence。共用一个面板时用 CampusGlassPresence.content 只切换无玻璃的前景图文。
   - campus_glass_button.dart 的 CampusGlassButtonSurface 视觉约 38dp、触区至少 48dp。导航用玻璃，内容用 CampusTonalSurface 或 CampusProminentSurface。_CampusButtonBox 保持子状态和树深，静息不挂控制器。CampusGlassCircleButton 限顶栏与悬浮，选中、忙碌、禁用与提醒点见类上决策。每屏或弹窗一个主操作，四级为强调、警示、普通、中性。句中用 campusLink。色调底文字至少 4.5:1。
   - campus_progress_ring.dart 的 CampusProgressRing 供圆钮和行内操作共用。确定进度平滑续接，未知进度只重绘弧线。动效资格跟随 CampusMotion。
-  - campus_paste_button.dart：跨端「粘贴」按钮 CampusPasteButton。安卓与 iOS 走标准 Clipboard.getData 并在空剪贴板给轻提示；鸿蒙（campusOhos）遵循免受限 ACL 路线，在路由落定、无浮层遮挡且按钮完全位于安全视口内时，将按钮精确视觉胶囊坐标与不透明实底色同步至 superxd/paste_button（原生侧 SuperXdPasteButtonPlugin.ets 与 Index.ets）原位叠加系统 PasteButton 安全控件一步直粘，滚出视口、转场或浮层覆盖时自动撤下叠加并露出 Flutter 占位按钮。
+  - campus_glass_menu.dart 的 CampusMenuButton 以圆钮自身为菜单锚点。campus_glass_button.dart 的 CampusRefreshButton 忙碌时禁用并显示内圈。两者沿用 CampusGlassCircleButton。
+  - campus_paste_button.dart：跨端「粘贴」按钮 CampusPasteButton。安卓与 iOS 走标准 Clipboard.getData 并在空剪贴板给轻提示；鸿蒙（campusOhos）遵循免受限 ACL 路线，在路由落定、无浮层遮挡（同时检查 campusOverlayDepth 与 campusOverlayMountedDepth，避免弹层/弹窗/菜单退场动画期间提前闪白穿模）且按钮完全位于安全视口内时，将按钮精确视觉胶囊坐标与不透明实底色同步至 superxd/paste_button（原生侧 SuperXdPasteButtonPlugin.ets 与 Index.ets）原位叠加系统 PasteButton 安全控件一步直粘，滚出视口、转场或浮层覆盖时自动撤下叠加并露出对齐原生实底色、16dp 线性粘贴框图标与 6dp 间距的鸿蒙占位按钮。
   - campus_pull_button.dart：下拉触发的顶栏按钮 CampusPullButton（侧栏右上角的搜索）：平时是顶栏玻璃圆钮，往下拉时沿圆周描一圈激活色，到位铺满激活色、展开成带名字的胶囊；换图标时原地转过去；激活色画在玻璃上面一层，不给玻璃套半透明祖先；减少动画时不展开、不描圈。
   - campus_glass_press.dart：玻璃控件的按压物理 CampusGlassPress（按下鼓起、微小跟手果冻偏移、快按速度脉冲与松手过冲回位，减少动画时不形变；玻璃档位下叠绘鸿蒙 pointLight 触点体积漫射光斑与边缘流光增亮，首次按压时才创建弹簧控制器，静息态零画布提交）。
   - campus_glass_controls.dart 的 CampusGlassChip 选中用 selectedFill、激活细边和主色文字，高对比度才加勾。选中与按钮合成一个语义节点。减少动画时避开零时长 AnimatedSize。unavailable 用空心虚线，禁点且名称写原因。
   - CampusSwitchTile 和 CampusSlider 在 iOS 用 Cupertino 控件，滑杆铺满，CampusSliderMarks 对齐拇指行程。读屏和未起拖取消可能缺少 onChangeEnd，调用方兜底保存。页面不用 ChoiceChip、FilterChip、SwitchListTile、Slider。
-  - campus_glass_menu.dart：玻璃菜单 showCampusMenu（是路由：返回键关闭、读屏模态、登记层数；不用库的 GlassMenu，它直接插 OverlayEntry，返回键会退出底下的页面）与下拉字段 CampusMenuField。自绘菜单优先向下，限高为可用空间与屏高 56% 中较小者，长列表居中当前项、滚动边缘渐隐，普通项转入危险操作时分隔。下拉框展开时着色并转动箭头，减少动画时直接到位。页面不再直接用 DropdownButtonFormField、PopupMenuButton、showModalBottomSheet。
+  - campus_glass_menu.dart 的 showCampusMenu 在 iOS 用原生菜单，其他平台用弹出路由处理返回键、读屏模态和层数。库的 GlassMenu 直接插入 OverlayEntry，返回键会退出底下的页面。CampusMenuField 的 onOpenChanged 在展开前和收起后成对通知，取消也会收尾。
+  - 自绘菜单优先向下，限高为可用空间与屏高 56% 中较小者，长列表居中当前项、滚动边缘渐隐，普通项转入危险操作时分隔。下拉框展开时着色并转动箭头，减少动画时直接到位。页面不再直接用 DropdownButtonFormField、PopupMenuButton、showModalBottomSheet。
 - 通用组件：
   - campus_surface.dart 的 CampusSurface 在边距足够时默认不裁剪，贴边内容抗锯齿裁剪。可点击或长按的卡片有按钮语义。campusSurfaceFill 常态 91% 不透明，无障碍时实色。
   - 纯列表卡用零内边距，长列表用 CampusSliverCard 和 CampusCardRow。留白放进行内，按压与选中贴合首尾外角，单行裁四角。独立行和弹层选项用 campus_theme.dart 的列表项圆角，见 campus_surface_test.dart。
   - campus_segmented.dart 的 CampusSegmented 用于两至三项单选。优先等宽，再按文字宽度分配，最后才省略。高度为触区加一行字的实际增量。拖动只在跨中点时重建文字，避免重复落位。轻微纵偏仍提交一次，重复点击选中段也触发 onSelected，供完整档重试。
-  - campus_search_field.dart：搜索框 CampusSearchField：胶囊形、底色描边同卡片，占位文字不用浮动标签，有字时出「清空搜索」；成绩页与学习通群聊签到、按课程共用，页面不再自己拼搜索用的 TextField；要由调用方拿焦点时给 focusNode（侧栏进入搜索时弹键盘）。
+  - campus_search_field.dart 的 CampusSearchField 使用胶囊和占位文字，空框沿用紧凑前缀，有字时为清空按钮保留完整触区。调用方可传 focusNode 控制焦点。
   - campus_fog_scroll.dart 的 CampusFogScroll 让侧栏内容向顶部渐隐。未滚入时不挂遮罩，完整玻璃档用 ProgressiveBlur，保持固定槽位。透明过渡或不支持着色器时只淡出，滚动区内不放玻璃。不要用分段模糊，文字经过会有硬边。
   - campus_field_table.dart：详情里的「标签 值」两列行 CampusFieldTable（左列次要色按最宽标签对齐，值可选中复制，空值的行不画）；课程详情与成绩详情共用。
   - campus_prose.dart：按行排版的长说明 CampusProse（带 parse 有界行解析缓存与单行 buildLine，供长文页面按段懒加载构建；splitOnEntry 判断鸿蒙进场状态，paragraph 按 runLength 个完整字符分段绘制，仍用一个段落换行和读屏，theme_components_test.dart 守护）：「1. 正文」编号悬挂缩进，「登录：正文」冒号前的段内小标题半粗，以冒号结尾的整行是小节标题；协议、隐私政策、首次同意弹窗与学习通同意说明共用，文字原样显示。
@@ -96,6 +99,7 @@
 
 # 测试
 
+- app_pr7_polish_test.dart 检查原地回读、菜单锚点、刷新互斥、原生符号与搜索框空态高度和清空触区。
 - navigation_drag_test.dart 覆盖底栏拖动、跨栏图文复用、光随指动、弹性回位、栏目数变化与同一面板内的操作条切换。campus_glass_test.dart 检查悬浮栏双影、各配色对比度及自绘头图切换渐隐时保留滚动位置。
 - campus_smart_reach_test.dart：握姿订阅、动画、嵌套分享、动态启用与页面载荷和临时文件生命周期。
 - campus_glass_button_state_test.dart 检查圆钮与行内进度的弧线、读屏、合成对比度、动画收尾和浮层采样。

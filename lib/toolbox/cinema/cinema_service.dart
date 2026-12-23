@@ -513,12 +513,13 @@ class CinemaService implements ToolboxService {
   Future<List<CinemaRoad>> chapters(CinemaRule rule, String source, {bool fresh = false, Future<void>? cancel, (DateTime, List<CinemaRoad>)? carried}) async {
     var gone = false;
     unawaited(cancel?.then((_) => gone = true));
-    if (!await consented(rule)) {
+    final allowed = await consented(rule);
+    // 等授权记录时可能已经换源，取消优先于提示同意或发请求。
+    if (gone) throw http.RequestAbortedException();
+    if (!allowed) {
       campusLog('[Cinema] action=chapters consent=missing rule=${rule.id}');
       throw CinemaConsentNeeded(rule);
     }
-    // 核对的这段时间里这一处已经不等了：不再发请求（也不让它去中断别处还要的那一次）。
-    if (gone) throw http.RequestAbortedException();
     final key = _chaptersKey(rule, source);
     if (!fresh) {
       for (final entry in [_chapters[key], carried]) {

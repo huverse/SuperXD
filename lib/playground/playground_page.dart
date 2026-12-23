@@ -199,8 +199,8 @@ class _PlaygroundPageState extends State<PlaygroundPage> {
             TickerMode(
               enabled: !(hub != null && _challenge),
               child: FutureBuilder<void>(
-                future: widget.store.ready,
-                builder: (context, snapshot) => !widget.store.isReady && snapshot.connectionState != ConnectionState.done
+                future: widget.store.isReady ? null : widget.store.ready,
+                builder: (context, snapshot) => snapshot.connectionState == ConnectionState.waiting
                     ? const CampusLoading(label: '正在准备游乐场')
                     // LayoutBuilder 放在 store 监听外层：游戏纪录变更只刷新列表内容，不重复触发 campusTextWidth 列数重算。
                     : LayoutBuilder(

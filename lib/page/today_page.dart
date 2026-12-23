@@ -1477,8 +1477,10 @@ class _TodayReturn extends StatelessWidget {
       duration: duration,
       curve: campusSpringCurve,
       child: CampusGlassPresence(visible: visible, child: CampusChrome(child: Semantics(
+        container: true,
         label: '回今天',
         button: true,
+        onTap: onPressed,
         excludeSemantics: true,
         child: FilledButton.icon(
           key: const ValueKey('today-reset'),

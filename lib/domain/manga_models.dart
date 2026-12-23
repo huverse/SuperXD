@@ -117,6 +117,7 @@ enum MangaErrorCode {
   network,
   timeout,
   externalStorageUnavailable,
+  notPublished,
 }
 
 typedef MangaBookKey = ({MangaSourceKey source, String bookId});

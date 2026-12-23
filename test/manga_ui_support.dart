@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/display_orientation.dart';
@@ -11,7 +13,15 @@ import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
+import 'text_fit_support.dart';
 import 'toolbox_test_support.dart';
+
+const mangaLayoutWidths = [320.0, 360.0, 390.0, 411.0, 600.0, 720.0];
+const mangaLayoutScales = [1.0, 1.3, 2.0];
+
+Finder mangaActionButton(String label) => find.ancestor(
+  of: find.text(label), matching: find.bySubtype<ButtonStyleButton>(),
+);
 
 // 让单章失败可重复地落在批次边界，核对详情与更新页只重试尚未提交的部分。
 mixin MangaBatchWrites implements MangaWorkspacePort {
@@ -61,6 +71,37 @@ class MangaTestRuntime extends ToolboxRuntime {
 
 // 文件和原生任务走真实时钟，组件动画和工作区的后续微任务走测试时钟。
 extension MangaWidgetTest on WidgetTester {
+  void checkMangaLayout(String reason) {
+    final issues = scanTexts(this).where((issue) =>
+        issue.kind.startsWith('clip-') || issue.kind == 'parent-clip' || issue.kind == 'truncate');
+    expect(issues, isEmpty, reason: reason);
+    expect(takeException(), isNull, reason: reason);
+  }
+
+  // 传入实际控件。滚动列表允许屏边部分露出，滚到目标后须能完整容纳它的触区。
+  Future<Rect> checkMangaTarget(Finder target) async {
+    expect(target, findsOneWidget);
+    await Scrollable.ensureVisible(element(target), alignment: .5);
+    await pumpAndSettle();
+    final rect = getRect(target);
+    final reason = '$target $rect';
+    final control = widget(target);
+    if (control is ButtonStyleButton) expect(control.enabled, isTrue, reason: reason);
+    if (control is InkWell) expect(control.onTap, isNotNull, reason: reason);
+    expect(rect.shortestSide, greaterThanOrEqualTo(kMinInteractiveDimension - 1e-6), reason: reason);
+    var visible = Offset.zero & (view.physicalSize / view.devicePixelRatio);
+    for (var node = renderObject(target).parent; node != null; node = node.parent) {
+      if (node is RenderBox && (node is RenderAbstractViewport || node is RenderClipRect ||
+          node is RenderClipRRect || node is RenderClipRSuperellipse || node is RenderClipPath)) {
+        visible = visible.intersect(MatrixUtils.transformRect(node.getTransformTo(null), Offset.zero & node.size));
+      }
+    }
+    expect(visible.inflate(.5).contains(rect.topLeft) && visible.inflate(.5).contains(rect.bottomRight),
+        isTrue, reason: '$reason 超出可见范围 $visible');
+    expect(target.hitTestable(), findsOneWidget, reason: reason);
+    return rect;
+  }
+
   Future<void> until(bool Function() ready, String reason) async {
     for (var i = 0; !ready() && i < 750; i++) {
       await runAsync(() => Future<void>.delayed(const Duration(milliseconds: 4)));

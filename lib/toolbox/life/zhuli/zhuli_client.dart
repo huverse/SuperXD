@@ -96,8 +96,11 @@ class ZhuliClient {
   Future<List<ZhuliRechargeOrder>> rechargeOrders(ZhuliSession session, {required int page}) async =>
       decodeZhuliRechargeOrders(await _call(session, '/webapi/v1/recharge/list_order_app', {'page_index': page, 'page_size': rechargePage, 'status': 4, 'type': -1, 'staff_id': ''}));
 
-  Future<ZhuliRechargeOrder> rechargeOrder(ZhuliSession session, String outTradeNo) async =>
-      decodeZhuliRechargeOrder(await _call(session, '/webapi/v1/recharge/get_order_by_out_trade_no', {'out_trade_no': outTradeNo, 'staff_id': ''}));
+  Future<ZhuliRechargeOrder> rechargeOrder(ZhuliSession session, String outTradeNo) async {
+    final order = decodeZhuliRechargeOrder(await _call(session, '/webapi/v1/recharge/get_order_by_out_trade_no', {'out_trade_no': outTradeNo, 'staff_id': ''}));
+    if (order.outTradeNo != outTradeNo) throw const ZhuliException(ZhuliFailure.invalidResponse, '充值订单号不一致，稍后再查');
+    return order;
+  }
 
   // 消费订单：起止时刻必填，回来是数组、最多 20 条（见 consumePage）。
   Future<List<ZhuliConsumeRecord>> consumeRecords(ZhuliSession session, {required DateTime start, required DateTime end}) async =>
@@ -177,38 +180,45 @@ class ZhuliClient {
 
   Future<List<ZhuliQuota>> quotas(ZhuliSession session) async => decodeZhuliQuotas(await _call(session, '/webapi/v1/recharge/list_recharge_quota'));
 
+  Future<ZhuliPayOrder> _payOrder(ZhuliSession session, String path, Map<String, Object?> params) async {
+    final data = await http.get(session.base, path, params, key: session.key, common: session.common, paymentOrder: true);
+    // 住理已回成功，付款单无法使用也不能当作住理拒绝了建单。
+    try {
+      return decodeZhuliPayOrder(data);
+    } on ZhuliException catch (error) {
+      if (error.failure != ZhuliFailure.rejected) rethrow;
+      throw ZhuliException(ZhuliFailure.invalidResponse, error.message);
+    }
+  }
+
   // 充值下单：金额按分给（页面先限在 zhuliRechargeMin 到 zhuliRechargeMax、最多两位小数，住理只拒负数），只走支付宝；充给自己（staff_id 空）。
-  Future<ZhuliPayOrder> recharge(ZhuliSession session, int cents) async => decodeZhuliPayOrder(
-    await _call(session, '/webapi/v1/recharge/createorder', {
-      'rechargerecord': {
-        'user_id': session.userId,
-        'recharge_value': num.parse(lifeYuan(cents)),
-        'staff_id': '',
-        'isminiprogram': 'False',
-        'trade_type': 'APP',
-        'recharge_method': 'alipay',
-        'use_platform': _platformName,
-      },
-    }),
-  );
+  Future<ZhuliPayOrder> recharge(ZhuliSession session, int cents) => _payOrder(session, '/webapi/v1/recharge/createorder', {
+    'rechargerecord': {
+      'user_id': session.userId,
+      'recharge_value': num.parse(lifeYuan(cents)),
+      'staff_id': '',
+      'isminiprogram': 'False',
+      'trade_type': 'APP',
+      'recharge_method': 'alipay',
+      'use_platform': _platformName,
+    },
+  });
 
   Future<List<ZhuliGoods>> goods(ZhuliSession session) async => decodeZhuliGoods(await _call(session, '/webapi/v1/cash_coupon/get_cash_coupon_app', {'staff_id': ''}));
 
   // 买一张券：不带金额（住理按商品定价）、买给自己，只走支付宝。
-  Future<ZhuliPayOrder> buyCoupon(ZhuliSession session, String goodsId) async => decodeZhuliPayOrder(
-    await _call(session, '/webapi/v1/cash_coupon/buy_cash_coupon', {
-      'user_id': session.userId,
-      'cash_coupon_id': goodsId,
-      'staff_id': '',
-      'isminiprogram': 'False',
-      'trade_type': 'APP',
-      'pay_type': 'alipay',
-      'use_platform': _platformName,
-    }),
-  );
+  Future<ZhuliPayOrder> buyCoupon(ZhuliSession session, String goodsId) => _payOrder(session, '/webapi/v1/cash_coupon/buy_cash_coupon', {
+    'user_id': session.userId,
+    'cash_coupon_id': goodsId,
+    'staff_id': '',
+    'isminiprogram': 'False',
+    'trade_type': 'APP',
+    'pay_type': 'alipay',
+    'use_platform': _platformName,
+  });
 
-  Future<bool> couponPaid(ZhuliSession session, String orderId) async =>
-      decodeZhuliCouponPaid(await _call(session, '/webapi/v1/cash_coupon/list_staff_cash_coupon_app', {'id': orderId, 'staff_id': ''}));
+  Future<ZhuliPayment> couponPayment(ZhuliSession session, String orderId) async =>
+      decodeZhuliCouponPayment(await _call(session, '/webapi/v1/cash_coupon/list_staff_cash_coupon_app', {'id': orderId, 'staff_id': ''}), orderId);
 
   // 命令帧：20 字节的十六进制串（外部输入）。
   static String _frame(Object? data) => data is String && data.length == zhuliFrameLength * 2 ? data.toUpperCase() : throw const ZhuliException(ZhuliFailure.invalidResponse, '住理生活的返回看不懂，稍后再试');

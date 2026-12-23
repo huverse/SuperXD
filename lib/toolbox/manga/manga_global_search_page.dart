@@ -40,13 +40,18 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     final filters = source.dynamicFilters ? await loadFilters(source.instanceId) : source.filters;
     if (!mounted || filters == null || ModalRoute.isCurrentOf(context) != true) return;
     if (filters.isEmpty) {
-      if (_filters.isNotEmpty) setState(() => _filters = const {});
       showCampusToast(context, '暂无筛选项');
+      if (_filters.isEmpty) return;
+      _filters = const {};
+    } else {
+      final values = await showMangaSourceForm(context, '筛选', mangaFilterFields(filters), _filters, filters: true);
+      if (values == null || !mounted) return;
+      _filters = values;
+    }
+    if (_filters.isEmpty && _field.text.trim().isEmpty) {
+      setState(_resetSearch);
       return;
     }
-    final values = await showMangaSourceForm(context, '筛选', mangaFilterFields(filters), _filters, filters: true);
-    if (values == null || !mounted) return;
-    _filters = values;
     await _search();
   }
 
@@ -80,6 +85,15 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     _request?.complete();
     _request = null;
     _groups.removeWhere((_, value) => value == null);
+  }
+
+  void _resetSearch() {
+    _cancel();
+    _pauseCovers = false;
+    _groups.clear();
+    clearCatalogChanges();
+    _query = '';
+    _filters = const {};
   }
 
   Future<void> _search([String? retry]) async {
@@ -161,15 +175,13 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
               onSelected: syncing
                   ? null
                   : (value) => setState(() {
-                      _cancel();
-                      _groups.clear();
+                      _resetSearch();
                       if (value) {
                         _selected.add(source.instanceId);
                       } else {
                         _selected.remove(source.instanceId);
                       }
                       _single = _selected.length == 1 ? sources.firstWhere((s) => s.instanceId == _selected.single) : null;
-                      _filters = const {};
                     }),
             ),
           if (_single case final source? when source.kind == MangaRuntimeKind.javascript) ...[

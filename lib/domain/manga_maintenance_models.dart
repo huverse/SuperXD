@@ -1,5 +1,20 @@
 import 'package:superxd/domain/background_task.dart';
 
+/// 仅用于设置已提交、后续排程未确认的无返回值操作。调用方须回读当前设置。
+final class MangaScheduleException implements Exception {
+  const MangaScheduleException(this.cause);
+
+  final Object cause;
+
+  static Future<void> afterCommit(Future<void> Function() publish) async {
+    try {
+      await publish();
+    } catch (error, stack) {
+      Error.throwWithStackTrace(MangaScheduleException(error), stack);
+    }
+  }
+}
+
 final class MangaMaintenancePreferences {
   const MangaMaintenancePreferences({
     this.autoUpdate = false,
@@ -161,6 +176,8 @@ final class MangaMaintenancePreferences {
   }
 }
 
+enum MangaBackupWarning { record, schedule }
+
 final class MangaAutoBackupEntry {
   const MangaAutoBackupEntry({
     required this.fileName,
@@ -169,6 +186,8 @@ final class MangaAutoBackupEntry {
     required this.bytes,
     required this.mangaCount,
     required this.chapterCount,
+    this.warning,
+    this.mirrorRegistrationFailed = false,
   });
 
   final String fileName;
@@ -177,6 +196,26 @@ final class MangaAutoBackupEntry {
   final int bytes;
   final int mangaCount;
   final int chapterCount;
+
+  /// 本次提交后的维护警告，不写入私有备份清单。
+  final MangaBackupWarning? warning;
+
+  // 外部登记和维护记录可同时失败。回读列表时，仅仍有待登记绑定的条目保留此标志。
+  final bool mirrorRegistrationFailed;
+
+  String registrationSummary(String message) =>
+      mirrorRegistrationFailed ? '$message，外部副本登记失败，请核对旧目录后再选回原目录' : message;
+
+  MangaAutoBackupEntry copyWith({MangaBackupWarning? warning, bool? mirrorRegistrationFailed}) => MangaAutoBackupEntry(
+    fileName: fileName,
+    sha256: sha256,
+    createdAt: createdAt,
+    bytes: bytes,
+    mangaCount: mangaCount,
+    chapterCount: chapterCount,
+    warning: warning ?? this.warning,
+    mirrorRegistrationFailed: mirrorRegistrationFailed ?? this.mirrorRegistrationFailed,
+  );
 }
 
 final class MangaDailyReading {

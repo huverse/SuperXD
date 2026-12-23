@@ -11,6 +11,7 @@ import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
@@ -197,11 +198,9 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
           CampusIcon(CampusIcons.tag, color: muted),
           const SizedBox(width: CampusGap.medium),
           Expanded(
-            child: Text(
-              category.name,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.bodyLarge,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: CampusGap.small),
+              child: BalancedText(category.name, style: Theme.of(context).textTheme.bodyLarge),
             ),
           ),
           if (category.isDefault)
@@ -244,7 +243,7 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
           actions: [
             Padding(
               padding: const EdgeInsets.only(right: CampusGap.small),
-              child: mangaReloadGuard(
+              child: CampusReloadGuard(
                 loading: loading,
                 child: CampusGlassCircleButton(
                   label: '新建分类',
@@ -260,7 +259,7 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
         body: CampusScrollFade(
           child: SafeArea(
             bottom: false,
-            child: snapshot.hasError
+            child: !loading && snapshot.hasError
                 ? CampusLoadError(
                     message: '无法读取分类',
                     onRetry: () => setState(() {
@@ -272,7 +271,7 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
                 : Center(
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 720),
-                      child: mangaReloadGuard(
+                      child: CampusReloadGuard(
                         loading: loading,
                         child: ListView.builder(
                           padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),

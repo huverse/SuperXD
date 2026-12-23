@@ -12,9 +12,11 @@ import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
@@ -97,13 +99,15 @@ class MangaRouteHealthBadge extends StatelessWidget {
       MangaRouteHealth.blocked => palette.onSurfaceVariant,
       _ => palette.danger,
     };
-    final color = palette.isDark ? tone : Color.lerp(tone, palette.onSurface, .18)!;
+    // 体检列表、选中行与浮层的底色不同，先合成实底。小圆点保留分档色，文字向正文色收深或提亮。
+    final fill = Color.alphaBlend(tone.withValues(alpha: .08), palette.surface);
+    final color = MediaQuery.highContrastOf(context) ? palette.onSurface : Color.lerp(tone, palette.onSurface, .22)!;
     final available = health == MangaRouteHealth.available;
     final style = Theme.of(context).textTheme.bodyMedium?.copyWith(
-      color: color, fontWeight: FontWeight.bold, fontFeatures: const [FontFeature.tabularFigures()],
+      color: color, fontWeight: FontWeight.w600, fontFeatures: const [FontFeature.tabularFigures()],
     );
     return DecoratedBox(
-      decoration: ShapeDecoration(color: color.withValues(alpha: .08), shape: const StadiumBorder()),
+      decoration: ShapeDecoration(color: fill, shape: const StadiumBorder()),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: CampusGap.small, vertical: CampusGap.tight),
         child: Row(
@@ -111,7 +115,7 @@ class MangaRouteHealthBadge extends StatelessWidget {
           spacing: CampusGap.tight,
           children: [
             DecoratedBox(
-              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+              decoration: BoxDecoration(color: tone, shape: BoxShape.circle),
               child: const SizedBox.square(dimension: CampusGap.small),
             ),
             Flexible(
@@ -120,8 +124,7 @@ class MangaRouteHealthBadge extends StatelessWidget {
                 runSpacing: CampusGap.hairline,
                 alignment: WrapAlignment.center,
                 children: [
-                  Text(available && rttMs != null ? '$rttMs ms' : health.label,
-                      style: style, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  BalancedText(available && rttMs != null ? '$rttMs ms' : health.label, style: style),
                   if (!available && statusCode != null) Text('$statusCode', style: style),
                 ],
               ),
@@ -348,11 +351,12 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> with WidgetsBindingOb
             running ? '停止' : '全部测速', running ? CampusIcons.stop : CampusIcons.speed,
             running ? _cancel : _busy ? null : _probe, primary: !running, busy: running,
           ),
-          mangaReloadGuard(
+          const SizedBox(height: CampusGap.small),
+          CampusReloadGuard(
             loading: _busy,
             child: CampusSwitchTile(
-              title: const Text('自动切至最快线路'),
-              subtitle: const Text('测速或当前线路失败时自动切换，并提示可切回'),
+              title: BalancedText('自动切至最快线路', style: text.bodyLarge),
+              subtitle: BalancedText('测速或当前线路失败时自动切换，并提示可切回', style: text.bodyMedium),
               leading: _saving == 'auto' ? const CampusLoader(size: 20) : null,
               contentPadding: EdgeInsets.zero,
               value: _auto,
@@ -362,8 +366,8 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> with WidgetsBindingOb
         ],
         for (final group in groups.values) ...[
           Padding(
-            padding: const EdgeInsets.only(top: CampusGap.medium, bottom: CampusGap.tight),
-            child: Semantics(header: true, child: Text(group.label, style: text.titleMedium)),
+            padding: const EdgeInsets.only(top: CampusGap.large, bottom: CampusGap.small),
+            child: Semantics(header: true, child: BalancedText(group.label, style: text.titleMedium)),
           ),
           for (final option in group.options)
             _RouteRow(
@@ -377,7 +381,7 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> with WidgetsBindingOb
             ),
         ],
         if (other.isNotEmpty) ...[
-          const SizedBox(height: CampusGap.medium),
+          const SizedBox(height: CampusGap.large),
           mangaAction('更多图源设置', CampusIcons.settings, _busy ? null : () => _more(other), busy: _saving == 'more'),
         ],
         if (groups.isEmpty && other.isEmpty) const Text('暂无可切换的线路'),
@@ -420,70 +424,78 @@ class _RouteRow extends StatelessWidget {
   final bool saving;
   final VoidCallback? onTap;
 
-  Widget _details(BuildContext context, BoxConstraints box) {
-    final palette = CampusPalette.of(context);
+  Widget _details(BuildContext context) {
     final text = Theme.of(context).textTheme;
     final subtitle = option.probeUri?.host ?? option.value;
-    Widget pill(String value) => DecoratedBox(
-      decoration: ShapeDecoration(color: palette.surfaceSelected, shape: const StadiumBorder()),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: CampusGap.small, vertical: CampusGap.hairline),
-        child: Text(value, style: text.bodyMedium),
-      ),
-    );
-    final status = option.probeUri == null
-        ? Text('手动', style: text.bodyMedium?.copyWith(color: palette.onSurfaceVariant))
-        : result == null ? null : MangaRouteHealthBadge(
-            health: result!.health, rttMs: result!.rttMs, statusCode: result!.statusCode,
-          );
-    final title = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: CampusGap.tight,
+    final markers = [if (current) '当前', if (result?.isRecommended == true) '最快'];
+    // 按真实线路名、域名和测速结果排版。放不下时整块结果另起一行，保留状态码和完整域名。
+    return Wrap(
+      alignment: WrapAlignment.spaceBetween,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: CampusGap.medium,
+      runSpacing: CampusGap.tight,
       children: [
-        Wrap(
-          spacing: CampusGap.tight,
-          runSpacing: CampusGap.tight,
-          crossAxisAlignment: WrapCrossAlignment.center,
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          spacing: CampusGap.hairline,
           children: [
-            Text(label, style: text.bodyLarge, maxLines: 2, overflow: TextOverflow.ellipsis),
-            if (current) pill('当前'),
-            if (result?.isRecommended == true) pill('最快'),
+            Wrap(
+              spacing: CampusGap.small,
+              runSpacing: CampusGap.tight,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                BalancedText(label, style: text.bodyLarge, expandWhenWrapped: true),
+                if (markers.isNotEmpty)
+                  DotSeparatedText(markers.join(' · '), style: text.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
+              ],
+            ),
+            if (subtitle != label) Text(subtitle, style: text.bodyMedium),
           ],
         ),
-        if (subtitle != label)
-          Text(subtitle, style: text.bodyMedium?.copyWith(color: palette.onSurfaceVariant),
-              maxLines: 1, overflow: TextOverflow.ellipsis),
+        if (option.probeUri == null)
+          Text('手动', style: text.bodyMedium)
+        else if (result case final probe?)
+          MangaRouteHealthBadge(health: probe.health, rttMs: probe.rttMs, statusCode: probe.statusCode),
       ],
     );
-    if (status == null) return title;
-    final minimum = campusTextWidth(context, '线路名称 最快', style: text.bodyLarge) +
-        campusTextWidth(context, '联网已限制', style: text.bodyMedium) + CampusGap.section * 2;
-    if (box.maxWidth < minimum) {
-      return Column(crossAxisAlignment: CrossAxisAlignment.start, spacing: CampusGap.tight, children: [title, status]);
-    }
-    return Row(spacing: CampusGap.small, children: [Expanded(child: title), status]);
   }
 
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
+    final radius = BorderRadius.circular(CampusGap.medium);
+    final icon = current
+        ? MediaQuery.highContrastOf(context) ? CampusIcons.check : CampusIcons.web
+        : CampusIcons.swapDevice;
     return Semantics(
       button: true,
       selected: current,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(CampusGap.medium),
-        onTap: current ? null : onTap,
-        child: Container(
-          constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
-          padding: const EdgeInsets.symmetric(vertical: CampusGap.small),
-          child: Row(
-            spacing: CampusGap.small,
-            children: [
-              if (saving) const CampusLoader(size: 20)
-              else CampusIcon(current ? CampusIcons.success : CampusIcons.swapDevice, size: 20,
-                  color: current ? palette.onSurfaceVariant : palette.primary),
-              Expanded(child: LayoutBuilder(builder: _details)),
-            ],
+      enabled: !current && onTap != null,
+      child: Material(
+        color: current ? campusSurfaceFill(context, selected: true, solid: true) : Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: radius,
+          side: current ? palette.selectedEdge(width: 1) : BorderSide.none,
+        ),
+        child: InkWell(
+          borderRadius: radius,
+          onTap: current ? null : onTap,
+          child: Container(
+            constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
+            padding: const EdgeInsets.all(CampusGap.medium),
+            child: Row(
+              spacing: CampusGap.small,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: EdgeInsets.only(top: campusLineInset(context, 20, style: Theme.of(context).textTheme.bodyLarge)),
+                  child: saving
+                      ? const CampusLoader(size: 20)
+                      : CampusIcon(icon, size: 20, color: current ? palette.onSurfaceVariant : palette.primary),
+                ),
+                Expanded(child: _details(context)),
+              ],
+            ),
           ),
         ),
       ),

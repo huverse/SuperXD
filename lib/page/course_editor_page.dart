@@ -489,17 +489,20 @@ class _SlotDialogState extends State<_SlotDialog> {
       for (var week = 1; week <= _visibleWeeks; week++)
         Builder(builder: (context) {
           final selected = _weeks.contains(week);
+          void toggleWeek() => setState(() => selected ? _weeks.remove(week) : _weeks.add(week));
           return Semantics(
+            container: true,
             button: true,
             selected: selected,
             label: '第$week周',
+            onTap: toggleWeek,
             excludeSemantics: true,
             child: Material(
               color: selected ? palette.accent : palette.onSurface.withValues(alpha: .06),
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
               child: InkWell(
                 borderRadius: BorderRadius.circular(12),
-                onTap: () => setState(() => selected ? _weeks.remove(week) : _weeks.add(week)),
+                onTap: toggleWeek,
                 child: SizedBox(width: width, height: 48, child: Center(child: Text('$week', style: TextStyle(
                   fontSize: 16,
                   fontWeight: selected ? FontWeight.w600 : FontWeight.w500,

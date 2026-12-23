@@ -273,6 +273,62 @@ void main() {
     expect(cards.last.emptyHint, '暂无可读的离线章节');
   });
 
+  test('并发单章与批次只回执各自新增的章节，清空终态后仍按离线索引去重', () async {
+    await open();
+    remote.books = 2;
+    final ids = (await seed()).map((chapter) => chapter.id).toList();
+    final queue = workspace as MangaDownloadReceiptPort;
+    final receipts = <Set<int>>[];
+    await run(ids, action: () async {
+      await Future.wait([
+        queue.enqueueDownloads([ids.first], onAdded: receipts.add),
+        queue.enqueueDownloads(ids, onAdded: receipts.add),
+        queue.enqueueDownloads(ids, onAdded: receipts.add),
+      ]);
+    });
+    expect(receipts, [{ids.first}, {ids.last}, <int>{}]);
+    await workspace.clearFinishedDownloads();
+    await queue.enqueueDownloads(ids, onAdded: receipts.add);
+    expect(receipts, [{ids.first}, {ids.last}, <int>{}, <int>{}]);
+    expect(await workspace.downloads(), isEmpty);
+  });
+
+  test('清空终态任务后读后删除仍广播本批移除的索引，普通快照不重放', () async {
+    var clock = DateTime.utc(2026, 12, 19, 23, 30);
+    await open(now: () => clock);
+    remote.books = 2;
+    final chapters = await seed();
+    final chapter = chapters.first;
+    final ids = chapters.map((item) => item.id).toList();
+    await run(ids);
+    await workspace.clearFinishedDownloads();
+    await workspace.saveModuleSettings(const MangaModuleSettings(deleteReadDelayHours: 1));
+    await workspace.saveDownloadPreferences(const MangaDownloadPreferences(deleteAfterRead: true));
+    Future<void> finish(int id) async {
+      final session = await workspace.openChapter(id);
+      final commit = MangaReaderProgressCommit(
+        chapterId: id,
+        anchor: MangaChapterAnchor(pageIndex: 1, revision: session.revision, sequence: 1),
+        completed: true,
+        readAt: clock.millisecondsSinceEpoch,
+        readDuration: 1234,
+      );
+      expect(await workspace.commitReadingProgress(commit), MangaWriteOutcome.applied);
+      await session.onClose!();
+    }
+    await finish(chapter.id);
+    expect(await workspace.offlineChapterIds(chapter.mangaId), ids.toSet());
+    final notice = workspace.watchDownloads().firstWhere((tasks) => tasks is MangaDownloadSnapshot);
+    // 直接推进队列时钟。第二章释放租约时触发与定时器共用的到期清理。
+    clock = clock.add(const Duration(hours: 1));
+    await finish(ids.last);
+    final removed = await notice.timeout(_wait) as MangaDownloadSnapshot;
+    expect(removed, isEmpty);
+    expect(removed.removedByBook, {chapter.mangaId: {chapter.id}});
+    expect(await workspace.offlineChapterIds(chapter.mangaId), {ids.last});
+    expect(await workspace.watchDownloads().first, isNot(isA<MangaDownloadSnapshot>()));
+  });
+
   test('仅限已下载时邻章预取和离线文件缺失都不允许回退到服务器', () async {
     await open();
     remote.books = 2;

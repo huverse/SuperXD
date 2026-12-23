@@ -141,6 +141,59 @@ void main() {
     });
   });
 
+  for (final started in [false, true]) {
+    testWidgets('分栏${started ? "已开始拖动" : "按住未动"}时另一指进入多选，原指针不能切栏', (tester) async {
+      final pages = PageController(initialPage: 1);
+      addTearDown(pages.dispose);
+      var locked = false;
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          body: StatefulBuilder(builder: (_, setState) => Column(children: [
+            IgnorePointer(
+              ignoring: locked,
+              child: MangaTabs(
+                labels: const ['图源', '扩展', '迁移'],
+                selected: 1,
+                equal: true,
+                progress: pages,
+                onSelected: pages.jumpToPage,
+              ),
+            ),
+            TextButton(onPressed: () => setState(() => locked = true), child: const Text('多选')),
+            Expanded(child: PageView(
+              controller: pages,
+              physics: locked ? const NeverScrollableScrollPhysics() : null,
+              children: const [SizedBox(), SizedBox(), SizedBox()],
+            )),
+          ])),
+        ),
+      ));
+      final finger = await tester.startGesture(tester.getCenter(_tab('扩展')));
+      if (started) {
+        await finger.moveBy(const Offset(36, 0));
+        await tester.pump();
+        expect(pages.page, inExclusiveRange(1, 1.5));
+      }
+      await tester.tap(find.text('多选'));
+      await tester.pump();
+      expect(locked, isTrue);
+      var restarted = false;
+      final scrolling = pages.position.isScrollingNotifier;
+      scrolling.addListener(() {
+        if (scrolling.value) restarted = true;
+      });
+      await finger.moveTo(tester.getCenter(_tab('迁移')));
+      await tester.pumpAndSettle();
+      expect(restarted, isFalse);
+      expect(scrolling.value, isFalse);
+      expect(pages.page, closeTo(1, .001));
+      await finger.up();
+      await tester.pumpAndSettle();
+      expect(pages.page, closeTo(1, .001));
+    });
+  }
+
   testWidgets('浏览三子栏各自保留位置，重选底栏只滚动当前子栏', (tester) async {
     await _withEmptyLibrary(tester, () async {
       await tester.tapWhenReady(_navigation('浏览'));
@@ -201,6 +254,33 @@ void main() {
       await swipe(36);
       expect(find.byType(MangaPage), findsNothing);
       expect(find.text('百宝箱'), findsOneWidget);
+    }, pushRoute: true);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('扩展反选至零仍锁住分栏，iOS 侧滑只收起多选顶栏', (tester) async {
+    await _withEmptyLibrary(tester, () async {
+      await tester.tapWhenReady(_navigation('浏览'));
+      await tester.tapWhenReady(_tab('扩展'));
+      final title = find.text('公开漫画目录');
+      await tester.see(title.hitTestable());
+      await tester.longPress(title);
+      await tester.pumpAndSettle();
+      final bar = find.byType(AppBar);
+      Finder inBar(Finder target) => find.descendant(of: bar, matching: target);
+      expect(inBar(find.text('已选 1 项')), findsOneWidget);
+      await tester.tap(inBar(find.byTooltip('反选')));
+      await tester.pumpAndSettle();
+      expect(inBar(find.text('已选 0 项')), findsOneWidget);
+      expect(find.text('已选 0 项'), findsOneWidget);
+      expect(inBar(find.byTooltip('全选')), findsOneWidget);
+      expect(inBar(find.byTooltip('关闭')), findsOneWidget);
+      expect(tester.widget<PageView>(find.byType(PageView)).physics, isA<NeverScrollableScrollPhysics>());
+      await tester.timedDragFrom(const Offset(24, 330), const Offset(320, 0), const Duration(milliseconds: 450));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 0 项'), findsNothing);
+      expect(inBar(find.text('浏览')), findsOneWidget);
+      expect(tester.widget<MangaTabs>(_tabs).selected, 1);
+      expect(title.hitTestable(), findsOneWidget);
     }, pushRoute: true);
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 

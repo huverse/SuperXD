@@ -160,6 +160,7 @@ class MangaReaderLayout {
   MangaZoomStart? _appliedStart;
   Size size = Size.zero;
   int _index = 0;
+  int? _jumpFocus;
   PageHalf? _half;
   bool _backward = false;
   MangaChapterAnchor? _restore;
@@ -169,6 +170,13 @@ class MangaReaderLayout {
   Rect _content = Rect.zero;
   List<ReaderPagePlacement> pages = const [];
   late ReaderPagePlacement focus;
+
+  // 双页适高时组末页可能完全离屏，续读锚点和画布长按都跟随屏上原页。
+  ReaderPagePlacement get visibleFocus {
+    if (continuous || !focus.visibleSource.isEmpty) return focus;
+    if (_jumpFocus != null && focus.bounds.overlaps(Offset.zero & size)) return focus;
+    return pages.firstWhere((page) => !page.visibleSource.isEmpty, orElse: () => focus);
+  }
 
   bool get wideContent => _content.width > size.width + 1;
   bool get tallContent => _content.height > size.height + .01;
@@ -341,7 +349,13 @@ class MangaReaderLayout {
   double? _rightPaneStart;
   Offset get anchorCenter => _paneCenter ?? size.center(Offset.zero);
 
-  void layout(Size viewport, double pixelRatio, {double hingeWidth = 0, double? hingeLeft}) {
+  void layout(
+    Size viewport,
+    double pixelRatio, {
+    double hingeWidth = 0,
+    double? hingeLeft,
+    bool focusJumpInSpread = false,
+  }) {
     final session = reader.session!;
     final settings = (
       viewport,
@@ -373,6 +387,7 @@ class MangaReaderLayout {
       _half = reader.initialAnchor?.half;
       _backward = false;
       _reset(reader.initialAnchor);
+      _jumpFocus = focusJumpInSpread ? _index : null;
     } else if (settings != _settings) {
       // 同一张图重排时保留原图焦点，双页纠偏以阅读顺序首张定位。
       if (pages.isNotEmpty && _wasContinuous) {
@@ -427,6 +442,8 @@ class MangaReaderLayout {
 
   void _paged(Rect? hinge) {
     final spread = _spread();
+    // 读屏进度按原页增减，直到下一次翻组或平移前不让组末页覆盖所选页。
+    final progress = _jumpFocus ?? spread.progress;
     if (reader.probe(_index) != null) {
       _half = _split && _isWide(_index) ? _half ?? (_backward ? _secondHalf : _firstHalf) : null;
     }
@@ -435,7 +452,7 @@ class MangaReaderLayout {
       if (spread.right case final right?) _slice(right),
     ];
     if (hinge != null) {
-      _folded(slices, hinge, spread.progress);
+      _folded(slices, hinge, progress);
       return;
     }
     final sizes = [for (final s in slices) _fit(s, slices.length)];
@@ -446,6 +463,12 @@ class MangaReaderLayout {
       Offset(0, (height - sizes.first.height) / 2),
       if (sizes.length == 2) Offset(sizes.first.width, (height - sizes.last.height) / 2),
     ];
+    if (_jumpFocus != null && _offset == null && slices.length == 2 && width > size.width) {
+      // 适高双页可能比视口宽。让目标页的阅读起始边入屏，再由 _pagedOrigin 限位。
+      final i = slices.indexWhere((s) => s.index == progress);
+      final x = rtl ? size.width - sizes[i].width : 0.0;
+      origin = Offset(x - offsets[i].dx, origin.dy);
+    }
     if (_restore case final target?) {
       final i = slices.indexWhere((s) => s.index == target.pageIndex && s.probe != null);
       if (i != -1) {
@@ -457,7 +480,7 @@ class MangaReaderLayout {
     _content = origin & Size(width, height);
     if (slices.every((s) => s.probe != null)) _offset = origin;
     pages = [for (var i = 0; i < slices.length; i++) slices[i].place((origin + offsets[i]) & sizes[i])];
-    focus = pages.firstWhere((page) => page.index == spread.progress);
+    focus = pages.firstWhere((page) => page.index == progress);
   }
 
   // 两侧独立适配，即使折痕不在正中，缩放和平移也只裁剪到各自的屏幕。
@@ -607,6 +630,25 @@ class MangaReaderLayout {
     }
     _content = Rect.fromLTRB(x, visible.first.bounds.top, x + width, visible.last.bounds.bottom);
     pages = visible;
+    // 向前补齐短页会改变首个可见页和原点。只要读屏或续读指定的页仍在屏内，就沿用它。
+    if (_jumpFocus case final target?) {
+      final viewport = Offset.zero & size;
+      ReaderPagePlacement? selected;
+      for (final page in pages) {
+        if (page.index == target && page.bounds.overlaps(viewport)) {
+          selected ??= page;
+          if (page.half == reader.initialAnchor?.half) {
+            selected = page;
+            break;
+          }
+        }
+      }
+      if (selected != null) {
+        focus = selected;
+        return;
+      }
+      _jumpFocus = null;
+    }
     focus = atEnd
         ? pages.last
         : pages.firstWhere((page) => page.bounds.bottom >= size.height / 2, orElse: () => pages.last);
@@ -614,6 +656,7 @@ class MangaReaderLayout {
 
   void move(Offset change, {double? scale, Offset? focalPoint, bool elastic = false}) {
     if (pages.isEmpty) return;
+    _jumpFocus = null;
     var origin = (_offset ?? _content.topLeft) + change;
     if (scale != null && focalPoint != null) {
       _overscroll = 0;
@@ -643,20 +686,29 @@ class MangaReaderLayout {
     _restore = null;
   }
 
+  // 自动翻页与向前操作共用平移规则。读屏选中的原页不一定是当前页组的末页。
+  bool get canAdvance => continuous
+      ? !atEnd
+      : _last + 1 < reader.pageCount || _half == _firstHalf || _panDelta(true, false) != null;
+
+  Offset? _panDelta(bool forward, bool edgeSwipe) {
+    // 热区与按键先横向读完宽图，再纵向读完长图。放大后从边缘拖动直接翻页。
+    final right = forward != rtl;
+    final pan = _prefs.navigatePan && !edgeSwipe;
+    if (!continuous && pan && wideContent && (right ? !atRight : !atLeft)) {
+      final remaining = right ? _content.right - size.width : -_content.left;
+      return Offset((right ? -1 : 1) * math.min(size.width, remaining), 0);
+    } else if (continuous || (!edgeSwipe && (zoom == 1 || pan) && (forward ? !atBottom : !atTop))) {
+      return Offset(0, (forward ? -.9 : .9) * size.height);
+    }
+    return null;
+  }
+
   /// 返回 false 时才需要显示章节过渡页。
   bool step(bool forward, {void Function(Offset delta)? animateScroll, bool edgeSwipe = false}) {
     if (pages.isEmpty) return true;
     if (continuous && (forward ? atScrollEnd : atScrollStart)) return false;
-    // 热区与按键先横向读完宽图，再纵向读完长图。放大后从边缘拖动直接翻页。
-    final right = forward != rtl;
-    final pan = _prefs.navigatePan && !edgeSwipe;
-    Offset? delta;
-    if (!continuous && pan && wideContent && (right ? !atRight : !atLeft)) {
-      final remaining = right ? _content.right - size.width : -_content.left;
-      delta = Offset((right ? -1 : 1) * math.min(size.width, remaining), 0);
-    } else if (continuous || (!edgeSwipe && (zoom == 1 || pan) && (forward ? !atBottom : !atTop))) {
-      delta = Offset(0, (forward ? -.9 : .9) * size.height);
-    }
+    final delta = _panDelta(forward, edgeSwipe);
     if (delta != null) {
       if (animateScroll == null) {
         move(delta);
@@ -674,6 +726,7 @@ class MangaReaderLayout {
       _half = null;
       _backward = !forward;
     }
+    _jumpFocus = null;
     _reset();
     return true;
   }

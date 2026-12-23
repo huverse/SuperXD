@@ -32,6 +32,9 @@ bool isMangaImportFile(String name) {
   return mangaArchiveExtensions.contains(extension) || mangaImageExtensions.contains(extension);
 }
 
+/// 本次手动导出在外部 autobackup 目录的结果，独立于系统文件交付。
+enum MangaBackupMirrorResult { unbound, notWritten, unknown, unverified, written, rotationFailed, unconfirmed, indexFailed }
+
 final class MangaExportOptions {
   const MangaExportOptions({
     this.categories = true,
@@ -40,6 +43,7 @@ final class MangaExportOptions {
     this.tracking = true,
     this.notes = true,
     this.includeNonFavorites = false,
+    this.onMirrorResult,
   });
 
   final bool categories;
@@ -48,6 +52,9 @@ final class MangaExportOptions {
   final bool tracking;
   final bool notes;
   final bool includeNonFavorites;
+
+  /// 系统交付结束并核对外部副本后回报一次，不随备份序列化。
+  final void Function(MangaBackupMirrorResult)? onMirrorResult;
 }
 
 final class MangaBackupPlan {

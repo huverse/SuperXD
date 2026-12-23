@@ -52,11 +52,11 @@ enum _Section {
   ]),
   reader('阅读器', CampusIcons.course, [
     '默认阅读模式', '默认屏幕方向', '双页模式', '双页封面独立单页', '宽图处理', '缩放模式', '缩放起点',
-    '自动裁边', '显示与交互', '反转点击热区', '始终显示底部信息栏', '翻页过渡动画', '刘海屏铺满显示',
+    '缩放后先平移', '自动裁边', '显示与交互', '反转点击热区', '始终显示底部信息栏', '翻页过渡动画', '刘海屏铺满显示',
     '长按图片菜单', '双击缩放倍率', '进度条位置', '音量键翻页', '反转音量键', '屏幕常亮', '沉浸全屏',
     '低内存模式', '自动滚动默认间隔', '条漫与连续竖向', '左右留白边距', '允许双指缩出', '独立点击热区',
     '章节导航', '跳过已读章节', '跳过重复话号章节', '跳过筛选隐藏章节', '色彩与显示', '灰阶', '反色',
-    '自定义亮度', '阅读背景', '墨水屏翻页刷新', '颜色混合', '不透明度', '滤镜',
+    '自定义亮度', '阅读背景', '墨水屏翻页刷新', '滤镜与显示', '颜色滤镜', '颜色混合', '不透明度', '红', '绿', '蓝',
   ]),
   download('下载', CampusIcons.download, [
     '下载队列', '配额上限', '最大并发数', '失败重试次数', '仅 Wi-Fi 下载', '保存为 CBZ',
@@ -70,7 +70,7 @@ enum _Section {
     '存储占用', '本地漫画', '离线章节', '封面缓存', '读图缓存上限', '自动备份', '数据库', '总计',
     '缓存清理', '清理读图页缓存', '清理封面缓存', '回收数据库空间',
     '本地管理', '导入归档', '导入文件夹', '重新扫描本地目录', '导入与备份', '恢复', '备份与侧车',
-    '自动私有备份', '备份间隔', '保留份数', 'tachibk', 'sxdsidecar',
+    '自动私有备份', '自动备份并保存外部副本', '备份间隔', '保留份数', 'tachibk', 'sxdsidecar',
   ]),
   privacy('安全与隐私', CampusIcons.privacy, [
     '无痕模式', '防截屏策略', '截图', '漫画独立密码锁', '设置密码', '修改密码', '切后台自动锁定', '关闭密码锁', 'PIN',
@@ -120,6 +120,7 @@ class _SettingsHub extends State<MangaSettingsPage> {
     ).wait;
     final layout = mangaLibraryLayouts.firstWhere((item) => item.value == library.view).label;
     final mode = mangaReaderModeItems.firstWhere((item) => item.value == reader.mode).label;
+    final zoom = reader.doubleTapZoom ? '双击 ${reader.doubleTapScale.toStringAsFixed(1)}×' : '双击缩放已关闭';
     final languages = switch (s.defaultSourceLanguages.length) {
       0 => '全部语言',
       1 => mangaLanguageLabel(s.defaultSourceLanguages.first),
@@ -134,7 +135,7 @@ class _SettingsHub extends State<MangaSettingsPage> {
     final count = filters.where((value) => value != MangaFilter.any).length;
     return {
       _Section.library: '$layout · ${s.portraitColumns == 0 ? '自动列数' : '竖屏 ${s.portraitColumns} 列'}',
-      _Section.reader: '$mode · 双击 ${reader.doubleTapScale.toStringAsFixed(1)}×',
+      _Section.reader: '$mode · $zoom',
       _Section.download: '${mangaByteSize(download.quotaBytes)} · ${s.downloadWifiOnly ? '仅 Wi-Fi' : '${s.downloadConcurrency} 个并发'}',
       _Section.browse: '$languages · 并发 ${s.globalSearchConcurrency} 路',
       _Section.tracking: '${maintenance.autoTrack ? '自动同步' : '手动同步'} · ${maintenance.wifiOnly ? '仅 Wi-Fi' : '不限网络'}',
@@ -207,7 +208,6 @@ class _SettingsHub extends State<MangaSettingsPage> {
                             icon: s.icon,
                             label: s.label,
                             subtitle: labels?[s] ?? '—',
-                            subtitleMaxLines: 1,
                             onTap: () => _open(s),
                           ),
                       ]),
@@ -230,9 +230,16 @@ class _SettingsHub extends State<MangaSettingsPage> {
           constraints: const BoxConstraints(maxWidth: 620),
           child: FutureBuilder(
             future: _summaries,
-            builder: (context, snapshot) => ListenableBuilder(
-              listenable: _search, builder: (context, _) => _list(context, snapshot),
-            ),
+            builder: (context, snapshot) {
+              final loading = snapshot.connectionState != ConnectionState.done;
+              if (loading && !snapshot.hasData) return const CampusLoading(label: '读取设置');
+              return CampusReloadGuard(
+                loading: loading,
+                child: ListenableBuilder(
+                  listenable: _search, builder: (context, _) => _list(context, snapshot),
+                ),
+              );
+            },
           ),
         ),
       ),
@@ -278,6 +285,12 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
     try {
       await task();
       if (notify) service.refresh();
+    } on MangaScheduleException catch (error, stack) {
+      if (mounted) {
+        showMangaError(context, error.cause, stack, message: '设置已保存，排程更新失败');
+      } else {
+        campusLog('[Manga] action=settings_schedule errorType=${error.cause.runtimeType}\n$stack');
+      }
     } catch (error, stack) {
       if (mounted) {
         showMangaError(context, error, stack, message: mangaRemoteError(error, '操作未完成，请核对当前设置'));
@@ -300,12 +313,12 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
 
   Future<void> save(MangaModuleSettings value) => run(() => workspace.saveModuleSettings(value));
 
-  Future<void> saveMaintenance(MangaMaintenancePreferences value, {String? consent}) => run(() async {
+  Future<void> saveMaintenance(MangaMaintenanceEdit edit, {String? consent}) => run(() async {
     if (consent != null) {
       final ok = await showCampusConfirm(context, title: '允许自动联网？', message: consent, action: '允许');
       if (!ok || !mounted) return;
     }
-    await workspace.saveMaintenancePreferences(value);
+    await workspace.updateMaintenancePreferences(edit);
   }, notify: false);
 
   Future<void> push(Widget page) => Navigator.push(context, CampusPageRoute<void>(builder: (_) => page));
@@ -332,6 +345,7 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
     label: label,
     icon: icon,
     summary: summary,
+    wrapSummary: summary != null,
     subtitle: subtitle,
     onTap: () => run(task, label: label, notify: notify),
     trailing: _busy == label ? const CampusLoader(size: 20) : null,
@@ -350,6 +364,7 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
       label: label,
       icon: icon,
       summary: current.isEmpty ? emptyLabel : current.length == 1 ? options[current.first] : '已选 ${current.length} 项',
+      wrapSummary: true,
       onTap: () async {
         final choices = options.entries.toList(growable: false);
         final values = {...current};
@@ -468,6 +483,7 @@ class _SettingChoiceRowState<V> extends State<_SettingChoiceRow<V>> {
     label: widget.label,
     icon: widget.icon,
     summary: widget.options[widget.value],
+    wrapSummary: true,
     trailing: SizedBox(
       key: _anchor,
       height: kMinInteractiveDimension,

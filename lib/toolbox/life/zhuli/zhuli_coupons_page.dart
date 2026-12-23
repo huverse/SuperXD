@@ -119,7 +119,7 @@ class _ZhuliCouponsPageState extends State<ZhuliCouponsPage> {
                   Center(
                     child: TextButton.icon(
                       onPressed: list.loading ? null : () => unawaited(_load(_tab)),
-                      icon: const CampusIcon(CampusIcons.expand),
+                      icon: list.loading ? null : const CampusIcon(CampusIcons.expand),
                       label: CampusBusyContent(busy: list.loading, label: '加载更多', busyLabel: '读取中'),
                     ),
                   ),
@@ -221,6 +221,7 @@ class _CouponRecordsSheetState extends State<_CouponRecordsSheet> {
               child: FutureBuilder<List<ZhuliCouponRecord>>(
                 future: _records,
                 builder: (context, snapshot) {
+                  if (snapshot.connectionState != ConnectionState.done) return const CampusLoading(label: '正在读取', inline: true);
                   if (snapshot.hasError) {
                     final error = snapshot.error;
                     return SingleChildScrollView(
@@ -232,7 +233,6 @@ class _CouponRecordsSheetState extends State<_CouponRecordsSheet> {
                       ),
                     );
                   }
-                  if (snapshot.connectionState != ConnectionState.done) return const CampusLoading(label: '正在读取', inline: true);
                   final records = snapshot.data!;
                   if (records.isEmpty) return Padding(padding: const EdgeInsets.all(CampusGap.section), child: Center(heightFactor: 1, child: Text('这个月没有抵扣', style: TextStyle(color: palette.onSurfaceVariant))));
                   return ListView.separated(

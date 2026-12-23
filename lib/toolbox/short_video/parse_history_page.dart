@@ -153,6 +153,10 @@ class _ParseHistoryPageState extends State<ParseHistoryPage> {
       child: FutureBuilder<List<Map<String, Object?>>>(
         future: _rows,
         builder: (context, snapshot) {
+          final loading = snapshot.connectionState != ConnectionState.done;
+          if (loading && !snapshot.hasData) {
+            return const Center(child: CampusLoading(label: '读取历史'));
+          }
           if (snapshot.hasError) {
             return CampusLoadError(
               message: '读取失败',
@@ -161,26 +165,26 @@ class _ParseHistoryPageState extends State<ParseHistoryPage> {
               }),
             );
           }
-          if (!snapshot.hasData) {
-            return const Center(child: CampusLoading(label: '读取历史'));
-          }
           final rows = snapshot.data!;
           if (rows.isEmpty) return const Center(child: Text('还没有解析历史'));
-          return ListView.builder(
-            itemCount: rows.length,
-            itemBuilder: (context, index) {
-              final row = rows[index];
-              return ParseHistoryTile(
-                row: row,
-                providers: widget.providers,
-                onTap: () => Navigator.pop(context, row),
-                trailing: IconButton(
-                  tooltip: '删除此条',
-                  onPressed: () => _remove(row['id'] as String),
-                  icon: const CampusIcon(CampusIcons.delete),
-                ),
-              );
-            },
+          return CampusReloadGuard(
+            loading: loading,
+            child: ListView.builder(
+              itemCount: rows.length,
+              itemBuilder: (context, index) {
+                final row = rows[index];
+                return ParseHistoryTile(
+                  row: row,
+                  providers: widget.providers,
+                  onTap: () => Navigator.pop(context, row),
+                  trailing: IconButton(
+                    tooltip: '删除此条',
+                    onPressed: () => _remove(row['id'] as String),
+                    icon: const CampusIcon(CampusIcons.delete),
+                  ),
+                );
+              },
+            ),
           );
         },
       ),

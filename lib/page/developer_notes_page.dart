@@ -73,9 +73,11 @@ class _NoteCard extends StatelessWidget {
     final palette = CampusPalette.of(context);
     final date = formatCampusRelative(note.publishedAt.toIso8601String());
     return Semantics(
+      container: true,
       label: '${read ? '' : '没读，'}${note.title}，$date',
       excludeSemantics: true,
       button: true,
+      onTap: onOpen,
       child: CampusSurface(
         margin: const EdgeInsets.only(bottom: 16),
         padding: const EdgeInsets.fromLTRB(20, 16, 20, 18),

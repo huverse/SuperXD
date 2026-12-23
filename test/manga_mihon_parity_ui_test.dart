@@ -1,15 +1,19 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_theme.dart';
@@ -22,10 +26,13 @@ import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 import 'package:superxd/toolbox/manga/manga_shared_list_page.dart';
 import 'package:superxd/toolbox/manga/manga_sync_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_settings_sheet.dart';
 
 import 'manga_mihon_library_checks.dart';
 import 'manga_mihon_reader_checks.dart';
 import 'manga_ui_support.dart';
+import 'text_fit_support.dart';
 
 class _Display extends Fake implements DisplayOrientationPort {
   final owners = <Object>{};
@@ -48,6 +55,22 @@ void main() {
   registerMihonLibraryChecks();
   registerMihonReaderChecks();
   group('漫画设置与密码锁', _settings);
+
+  test('旧版方向位只在菜单合并，保留跟随默认、自由旋转与反向竖屏', () {
+    for (final (bits, expected) in const [
+      MangaReaderOrientation.followDefault,
+      MangaReaderOrientation.free,
+      MangaReaderOrientation.portrait,
+      MangaReaderOrientation.landscape,
+      MangaReaderOrientation.portrait,
+      MangaReaderOrientation.landscape,
+      MangaReaderOrientation.reversePortrait,
+    ].indexed) {
+      final stored = mangaViewerOrientationOf(bits << 3);
+      expect(mangaReaderOrientationChoice(stored), expected);
+      expect(withMangaViewerOrientation(0, stored), bits << 3);
+    }
+  });
 
   testWidgets('工具页回读保留原列表和滚动位置，旧审批按钮不可点', (tester) async {
     final approvals = <String>[];
@@ -269,7 +292,7 @@ void _settings() {
   check('设置按分组和关键词筛选，搜索直接进入命中分组并回读摘要', (tester) async {
     await open(tester);
     await hub(tester);
-    await tester.see(find.text('从右到左 · 双击 2.0×'));
+    await tester.see(findDotted('从右到左 · 双击 2.0×'));
     final field = find.byType(TextField);
     Future<void> search(String query) async {
       await tester.enterText(field, query);
@@ -278,6 +301,7 @@ void _settings() {
 
     for (final (query, section) in const [
       ('角标', '书架'), ('双击', '阅读器'), ('常亮', '阅读器'), ('音量', '阅读器'),
+      ('缩放后先平移', '阅读器'), ('颜色滤镜', '阅读器'), ('滤镜与显示', '阅读器'),
       ('CBZ', '下载'), ('扩展仓库', '浏览与图源'), ('同步进度', '追踪'), ('备份', '数据与存储'),
       ('拼音', '高级'), ('密码', '安全与隐私'), ('测速', '浏览与图源'), ('线路', '浏览与图源'),
     ]) {
@@ -295,12 +319,73 @@ void _settings() {
     await tester.tapWhenReady(find.text('仅 Wi-Fi 下载'));
     await tester.until(() => selected(tester, '仅 Wi-Fi 下载'), '下载偏好保存完成');
     await tester.binding.handlePopRoute();
-    await tester.see(find.text('2 GiB · 仅 Wi-Fi'));
+    await tester.see(findDotted('2 GiB · 仅 Wi-Fi'));
 
     await search('常亮');
     await tester.testTextInput.receiveAction(TextInputAction.search);
     await tester.see(find.byType(MangaReaderGlobalSettingsPage));
     await tester.see(find.text('默认阅读'));
+    final scroll = find.descendant(of: find.byType(ListView), matching: find.byType(Scrollable)).first;
+    await tester.scrollUntilVisible(find.text('双击缩放'), 350, scrollable: scroll);
+    await tester.tapWhenReady(find.text('双击缩放'));
+    final idle = find.byWidgetPredicate((w) => w is MangaToolPage<Object> && !w.saving);
+    await tester.until(() => idle.evaluate().isNotEmpty, '等待关闭双击缩放写入');
+    await tester.binding.handlePopRoute();
+    await tester.see(findDotted('从右到左 · 双击缩放已关闭'));
+    expect(findDotted('从右到左 · 双击 2.0×'), findsNothing);
+  });
+
+  check('方向菜单合并重复项，阅读设置三页签在各宽度与字号下完整可读', (tester) async {
+    // 旧版 viewerFlags 的方向位 5 表示 lockedLandscape，保留未知位与阅读模式。
+    const flags = 0x4020ffc0 | (5 << 3) | 1;
+    final reader = MangaReaderController(service: runtime.manga, chapterId: 1)
+      ..book = const MangaBookReaderSettings(viewerFlags: flags, autoScrollSeconds: 120)
+      ..preferences = MangaReaderPreferences.fromJson({
+        'orientation': 'lockedPortrait',
+        'tapLayout': 'kindlish',
+        'widePageMode': 'rotateCcw',
+        'filterColor': 0x33ffcc88,
+      });
+    addTearDown(reader.dispose);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold()));
+    final sheet = showMangaReaderSettings(
+      tester.element(find.byType(Scaffold)), reader, onDisplayPreview: (_) {},
+    );
+    await tester.see(find.text('本书方向'));
+    final fields = find.byType(CampusMenuField<MangaReaderOrientation>);
+    final choices = tester.widgetList<CampusMenuField<MangaReaderOrientation>>(fields).toList();
+    expect(choices.first.label, '本书方向');
+    expect(choices.first.value, MangaReaderOrientation.landscape);
+    expect(choices.first.items.map((item) => item.label), ['跟随默认', '自由旋转', '竖屏', '横屏', '反向竖屏']);
+    expect(choices.last.label, '默认屏幕方向');
+    expect(choices.last.value, MangaReaderOrientation.portrait);
+    expect(choices.last.items.map((item) => item.label), ['自由旋转', '竖屏', '横屏', '反向竖屏']);
+
+    for (final tab in ['模式', '通用', '滤镜与显示']) {
+      await tester.tapWhenReady(find.text(tab));
+      for (final width in [320.0, 360.0, 390.0, 411.0, 600.0, 720.0]) {
+        for (final scale in [1.0, 1.3, 2.0]) {
+          tester.view.physicalSize = Size(width, 640);
+          tester.platformDispatcher.textScaleFactorTestValue = scale;
+          await tester.pumpAndSettle();
+          final reason = '$tab $width dp × $scale';
+          expect(tester.takeException(), isNull, reason: reason);
+          expect(find.text(tab).hitTestable(), findsOneWidget, reason: reason);
+          final texts = find.descendant(of: find.byType(MangaSheet), matching: find.byType(Text));
+          for (final element in texts.evaluate()) {
+            final paragraph = element.findRenderObject();
+            if (paragraph is! RenderParagraph || !paragraph.hasSize) continue;
+            expect(paragraph.didExceedMaxLines, isFalse, reason: '$reason ${paragraph.text.toPlainText()}');
+          }
+        }
+      }
+    }
+    await tester.tapWhenReady(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    await sheet;
+    expect(reader.book.viewerFlags, flags);
+    expect(reader.preferences.toJson()['orientation'], 'lockedPortrait');
   });
 
   check('维护和存储在关闭自动备份时也共享保留份数，双向修改后均回读', (tester) async {
@@ -400,8 +485,12 @@ void _settings() {
   });
 
   check('公开书单可以预览，点击查找时先解锁再加载图源和书名', (tester) async {
-    await tester.resolve(runtime.manga.workspace.setMangaPin('57182'));
     const title = '合成星图';
+    const localTitle = '$title续篇';
+    await tester.resolve(runtime.manga.workspace.importImages(
+      [File('test/fixtures/manga_native/page.png')], title: localTitle, chapterName: '第一话',
+    ));
+    await tester.resolve(runtime.manga.workspace.setMangaPin('57182'));
     final card = MangaReadingListShare(
       listTitle: '合成书单',
       items: const [MangaReadingListItem(title: title)],
@@ -418,9 +507,12 @@ void _settings() {
     await pin(tester, '57182');
     await tester.see(find.byType(MangaGlobalSearchPage));
     await tester.see(find.text(title));
+    await tester.see(find.text(localTitle));
+    expect(find.text('已在书架'), findsOneWidget);
     await background(tester);
     await tester.see(find.text('漫画已锁定'));
     expect(find.text(title).hitTestable(), findsNothing);
+    expect(find.text('已在书架').hitTestable(), findsNothing);
   });
 
   check('二次确认设置四位 PIN，短暂切后台保留页面，达到一分钟后须再次解锁', (tester) async {

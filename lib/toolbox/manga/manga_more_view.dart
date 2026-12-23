@@ -21,6 +21,7 @@ import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_categories_page.dart';
 import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_maintenance_page.dart';
+import 'package:superxd/toolbox/manga/manga_metrics.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_settings_page.dart';
@@ -277,62 +278,16 @@ class _MoreState extends State<MangaMoreView> {
 
   Widget _identity(_Queue? queue) {
     final overview = widget.overview;
-    final text = Theme.of(context).textTheme;
-    final muted = CampusPalette.of(context).onSurfaceVariant;
-    Widget value(String label, String content, {String? spoken}) => Expanded(
-      child: Semantics(
-        container: true,
-        label: '$label，${spoken ?? content}',
-        excludeSemantics: true,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            LayoutBuilder(
-              builder: (context, constraints) {
-                final style = text.titleLarge!.copyWith(fontSize: CampusFontSize.dialogTitle, fontWeight: FontWeight.w600);
-                final compact = campusTextWidth(context, content, style: style) > constraints.maxWidth;
-                final compactStyle = style.copyWith(fontSize: CampusFontSize.body);
-                final joined = content.replaceAll(' ', '');
-                final fits = compact && campusTextWidth(context, joined, style: compactStyle) <= constraints.maxWidth;
-                return Text(
-                  fits ? joined : content,
-                  textAlign: TextAlign.center,
-                  style: compact ? compactStyle : style,
-                );
-              },
-            ),
-            const SizedBox(height: CampusGap.tight),
-            BalancedText(label, style: text.bodyMedium?.copyWith(color: muted), textAlign: TextAlign.center),
-          ],
-        ),
-      ),
-    );
     final synced = _time(overview.lastSyncedAt, '未同步');
-    final syncLabel = _shortTime(overview.lastSyncedAt, '未同步');
-    final items = [
-      value('藏书', '${overview.totalCount}'),
-      value('本地漫画', _localSize ?? '—'),
-      value('离线缓存', queue?.size ?? '—'),
-      value('上次同步', syncLabel, spoken: synced),
+    final values = [
+      ('藏书', '${overview.totalCount}', null),
+      ('本地漫画', _localSize ?? '—', null),
+      ('离线缓存', queue?.size ?? '—', null),
+      ('上次同步', _shortTime(overview.lastSyncedAt, '未同步'), synced),
     ];
-    Widget row(List<Widget> cells) => Row(
-      crossAxisAlignment: CrossAxisAlignment.baseline,
-      textBaseline: TextBaseline.alphabetic,
-      children: cells,
-    );
     return CampusSurface(
-      padding: const EdgeInsets.symmetric(vertical: CampusGap.medium),
-      child: LayoutBuilder(builder: (context, box) {
-        final minWidth = math.max(
-          campusTextWidth(context, '本地漫画', style: text.bodyMedium),
-          campusTextWidth(context, '999MiB', style: text.bodyLarge),
-        );
-        if (box.maxWidth / 4 >= minWidth + CampusGap.small) return row(items);
-        return Column(
-          spacing: CampusGap.medium,
-          children: [row(items.sublist(0, 2)), row(items.sublist(2))],
-        );
-      }),
+      padding: const EdgeInsets.all(CampusGap.medium),
+      child: mangaMetrics(context, values),
     );
   }
 
@@ -373,6 +328,7 @@ class _MoreState extends State<MangaMoreView> {
     final runtime = widget.runtime;
     final overview = widget.overview;
     final danger = CampusPalette.of(context).danger;
+    final trackers = _trackers == null ? '—' : _trackers == 0 ? '未绑定' : '已绑定 $_trackers 个';
     final lastBackup = math.max(overview.lastExportAt, _backup ?? 0);
     return ListView(
       controller: widget.controller,
@@ -385,24 +341,28 @@ class _MoreState extends State<MangaMoreView> {
           MangaSettingRow(
             label: '设置',
             icon: CampusIcons.settings,
+            wrapSummary: true,
             summary: '阅读、下载与隐私',
             onTap: () => _open(MangaSettingsPage(runtime: runtime, service: service, onClearData: _clear)),
           ),
           MangaSettingRow(
             label: '下载队列',
             icon: CampusIcons.download,
+            wrapSummary: true,
             summary: queue?.summary ?? '—',
             onTap: () => _open(MangaDownloadsPage(runtime: runtime, service: service)),
           ),
           MangaSettingRow(
             label: '分类管理',
             icon: CampusIcons.tags,
+            wrapSummary: true,
             summary: '${overview.categoryCounts.length} 个',
             onTap: () => _open(MangaCategoriesPage(service: service)),
           ),
           MangaSettingRow(
             label: '阅读统计',
             icon: CampusIcons.weekGrid,
+            wrapSummary: true,
             summary: _streak == null ? '—' : '连续 $_streak 天',
             onTap: () => _open(MangaStatsPage(service: service)),
           ),
@@ -416,13 +376,16 @@ class _MoreState extends State<MangaMoreView> {
           MangaSettingRow(
             label: '追踪服务',
             icon: CampusIcons.bookmark,
-            summary: _trackers == null ? '—' : _trackers == 0 ? '未绑定' : '已绑定 $_trackers 个',
+            summary: trackers,
+            // 有副标题的行通常把状态置于右侧，超过共用行的最小预留宽度才换行。
+            wrapSummary: campusTextWidth(context, trackers, style: Theme.of(context).textTheme.bodyMedium) > 68,
             subtitle: mangaTrackerSummary,
             onTap: () => _open(MangaTrackersPage(runtime: runtime, service: service)),
           ),
           MangaSettingRow(
             label: 'WebDAV 加密同步',
             icon: CampusIcons.lock,
+            wrapSummary: true,
             summary: overview.syncConflict ? '待处理' : _shortTime(overview.lastSyncedAt, '未同步'),
             attention: overview.syncConflict,
             onTap: () => _open(MangaSyncPage(runtime: runtime, service: service)),
@@ -430,6 +393,7 @@ class _MoreState extends State<MangaMoreView> {
           MangaSettingRow(
             label: '导入与备份',
             icon: CampusIcons.exportLogs,
+            wrapSummary: true,
             summary: _shortTime(lastBackup, '未备份'),
             onTap: () => _open(MangaBackupPage(runtime: runtime, service: service)),
           ),
@@ -443,6 +407,7 @@ class _MoreState extends State<MangaMoreView> {
           MangaSettingRow(
             label: '后台维护与自动备份',
             icon: CampusIcons.manageSchedule,
+            wrapSummary: true,
             summary: _maintenance == null ? '—' : _maintenance! ? '已开启' : '未开启',
             onTap: () => _open(MangaMaintenancePage(service: service)),
           ),

@@ -32,7 +32,7 @@ Rect? _clipOf(RenderBox paragraph) {
   Rect? clip;
   for (var node = paragraph.parent; node != null; node = node.parent) {
     if (node is RenderAbstractViewport || node is RenderSliver) break;
-    if (node is RenderClipRect || node is RenderClipRRect || node is RenderClipPath) {
+    if (node is RenderClipRect || node is RenderClipRRect || node is RenderClipRSuperellipse || node is RenderClipPath) {
       final box = node as RenderBox;
       final rect = box.localToGlobal(Offset.zero) & box.size;
       clip = clip == null ? rect : clip.intersect(rect);

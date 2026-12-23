@@ -333,7 +333,7 @@ extension _WebDav on _RemoteWorkspace {
         rethrow;
       }
       _pendingConflict = null;
-      await _refreshSyncSchedule();
+      await MangaScheduleException.afterCommit(_refreshSyncSchedule);
     });
   }
 
@@ -343,7 +343,7 @@ extension _WebDav on _RemoteWorkspace {
       await _gate(_db.removeSyncTarget, write: true);
       await _syncVault.deleteAll();
       _pendingConflict = null;
-      await _refreshSyncSchedule();
+      await MangaScheduleException.afterCommit(_refreshSyncSchedule);
     });
   }
 
@@ -353,7 +353,7 @@ extension _WebDav on _RemoteWorkspace {
       // 先撤掉旧密钥对应的自动写权限和覆盖凭据。新密钥第一次遇到远端数据须再次确认。
       await _gate(_db.resetSyncKeyState, write: true);
       _pendingConflict = null;
-      await _refreshSyncSchedule();
+      await MangaScheduleException.afterCommit(_refreshSyncSchedule);
       await _syncKeyVault.write(key);
     });
   }
@@ -558,8 +558,30 @@ extension _WebDav on _RemoteWorkspace {
     }
     // 后台任务只能更新持久化状态，不能替换前台弹窗正在确认的版本。
     if (!automatic) _pendingConflict = result.conflict;
-    await _gate(() => _db.recordSync(result, digest));
-    if (!automatic && result.syncedAt != null) await _refreshSyncSchedule();
+    var recorded = false;
+    try {
+      await _gate(() => _db.recordSync(result, digest));
+      recorded = true;
+      if (!automatic && result.syncedAt != null) await _refreshSyncSchedule();
+    } catch (error, stack) {
+      if (result.syncedAt == null) rethrow;
+      // 快照已确认或合并，不能改报同步失败或重发。保留预览警告和合并摘要。
+      final action = recorded ? 'schedule' : 'record';
+      campusLog('[MangaSync] action=$action errorType=${error.runtimeType}\n$stack');
+      final committed = result.message.isNotEmpty ? result.message : switch (result.status) {
+        MangaSyncStatus.uploaded => '已推送',
+        MangaSyncStatus.downloaded => '已合并远端快照',
+        _ => '已是最新',
+      };
+      final warning = recorded ? '排程更新失败' : '本机同步记录和排程未确认';
+      result = MangaSyncOutcome(
+        status: result.status,
+        remote: result.remote,
+        syncedAt: result.syncedAt,
+        restoreSummary: result.restoreSummary,
+        message: '$committed，$warning',
+      );
+    }
     campusLog('[MangaSync] action=finish status=${result.status.name}');
     return result;
   });

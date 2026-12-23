@@ -20,18 +20,20 @@ import 'package:superxd/toolbox/life/pangguai/pangguai_client.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_models.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_service.dart';
 
-enum _Pay { idle, preparing, paying, checking }
+// [人工决策-2026-12-22 18:32:06] Q13=A。交给支付宝后只认胖乖明确的订单终态。
+// 查单异常、仍待付款或未识别的状态均不能重新付款或取消，只能核对原单。
+enum _Pay { idle, preparing, paying, checking, unknown, cancelling }
 
-// 订单页：待付款时「用支付宝付」（⋯ 里取消）；付款：重查订单与收银台 → 拿支付宝串 → 交给支付宝 → 支付宝返回、回到前台或点「我已付款」时去胖乖查
-// （2 秒一次、最多 15 次，订单变成使用中或已完成就是付好了、变成已取消就停下；到账只认胖乖的订单，支付宝的结果码只作提示），支付宝报取消或失败时查一次没付就回到能再付的样子。
+// 订单页：待付款时「用支付宝付」（⋯ 里取消），付款后由 SDK 返回、回到前台或「我已付款」触发核对。
 // 付好后胖乖下发开机（客户端没有启动设备的接口）：使用中写预计几点结束与还剩多久（按胖乖给的目标时刻算，不按时长自己倒数；倒计时见 PangguaiCountdown），前台时每 15 秒再查一次，到点照样以状态为准。
 class PangguaiOrderPage extends StatefulWidget {
-  const PangguaiOrderPage({super.key, required this.service, required this.phone, required this.orderId, this.autoPay = false, this.onClose});
+  const PangguaiOrderPage({super.key, required this.service, required this.phone, required this.orderId, this.autoPay = false, this.expectedCents, this.onClose});
   final PangguaiService service;
   final String phone;
   final String orderId;
-  // 刚下好的单：打开就开始付。
+  // 自动付款只消费本次设备页已确认的试算金额，重进订单不恢复自动付款。
   final bool autoPay;
+  final int? expectedCents;
   // 被换页进来的（下单后从设备页换过来）：关掉时让首页刷新。
   final VoidCallback? onClose;
   @override
@@ -43,17 +45,52 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
   String? _error;
   String? _payError;
   var _pay = _Pay.idle;
-  // 支付宝报的结果码（这一次付款的）。
-  String? _status;
-  var _autoPay = false;
+  var _shortCheck = false;
+  var _loading = false;
   Timer? _poll;
+
+  bool get _canPay => !_loading && _pay == _Pay.idle && _order?.payable == true;
+  bool get _awaitingCheck => _pay == _Pay.unknown || _pay == _Pay.checking;
+
+  // 同号冲突时原始终态不代表已确认。日志、付款时刻、倒计时和自动刷新都以核对结论为准。
+  PangguaiPayment _paymentResult(PangguaiOrder order) => widget.service.paymentPending(widget.phone, order.id) ? PangguaiPayment.unknown : order.payment;
+
+  bool _confirmed(PangguaiOrder order) => !_awaitingCheck && _paymentResult(order) == PangguaiPayment.confirmed;
+
+  bool get _confirmedRunning {
+    final order = _order;
+    return order != null && order.running && _confirmed(order);
+  }
 
   @override
   void initState() {
     super.initState();
-    _autoPay = widget.autoPay;
     WidgetsBinding.instance.addObserver(this);
-    unawaited(_load());
+    final cancellation = widget.service.cancellation(widget.phone, widget.orderId);
+    if (cancellation != null) {
+      _pay = _Pay.cancelling;
+      unawaited(_resumeCancellation(cancellation));
+    } else {
+      unawaited(_load(autoPay: widget.autoPay));
+    }
+  }
+
+  Future<void> _resumeCancellation(Future<PangguaiOrder?> cancellation) async {
+    try {
+      final result = await cancellation;
+      if (!mounted) return;
+      if (result != null) {
+        _showOrder(result);
+      } else {
+        setState(() => _pay = _Pay.idle);
+        await _load();
+      }
+    } catch (error, stack) {
+      campusLog('[Pangguai] action=cancel_resume errorType=${error.runtimeType}\n$stack');
+      if (!mounted) return;
+      setState(() => _pay = _Pay.idle);
+      await _load();
+    }
   }
 
   @override
@@ -70,7 +107,7 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
       // 从支付宝回来：付没付都去胖乖查一次（SDK 的回调可能回不来）。
       if (_pay == _Pay.paying) {
         unawaited(_check());
-      } else if (_order?.running == true) {
+      } else if (_confirmedRunning) {
         unawaited(_load());
       }
     } else if (state == AppLifecycleState.paused) {
@@ -78,134 +115,199 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
     }
   }
 
-  Future<void> _load() async {
+  Future<PangguaiOrder> _readOrder() => widget.service.readOrder(widget.phone, widget.orderId, displayed: _order);
+
+  // 普通刷新与付款互斥，防止旧的待付款响应盖过查单结果。自动付款只消费首次打开的意图。
+  Future<void> _load({bool autoPay = false}) async {
+    if (_pay == _Pay.unknown || _pay == _Pay.paying) return _check();
+    if (_loading || _pay != _Pay.idle) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
-      final order = await widget.service.run(widget.phone, (token) => widget.service.client.order(token, widget.orderId));
+      final order = await _readOrder();
       if (!mounted) return;
-      setState(() {
-        _order = order;
-        _error = null;
-      });
-      _schedule();
-      if (_autoPay && order.payable) {
-        _autoPay = false;
-        unawaited(_payNow(fresh: order));
+      final previous = _order;
+      if (previous != null && _paymentResult(previous) != PangguaiPayment.unknown && _paymentResult(order) == PangguaiPayment.unknown) {
+        _schedule();
+        return;
       }
+      _showOrder(order);
     } on PangguaiException catch (error) {
-      if (mounted) setState(() => _error = error.message);
+      if (mounted) _readFailed(error.message);
+      return;
     } catch (error, stack) {
       campusLog('[Pangguai] action=order_load errorType=${error.runtimeType}\n$stack');
-      if (mounted) setState(() => _error = '没读到订单，稍后再试');
+      if (mounted) _readFailed('没读到订单，稍后再试');
+      return;
+    } finally {
+      if (mounted) setState(() => _loading = false);
     }
+    if (autoPay && _canPay && widget.expectedCents != null) {
+      if (_order!.price != widget.expectedCents) {
+        _preparationFailed('金额变成 ¥${lifeYuan(_order!.price)} 了，确认后再付');
+        return;
+      }
+      unawaited(_payNow(fresh: _order));
+    }
+  }
+
+  // 尚未交给支付宝就读单失败时，不能沿用旧的可付款快照。点重试只重读订单。
+  void _readFailed(String message) {
+    final pending = widget.service.pendingOrder(widget.phone, widget.orderId);
+    if (pending != null) {
+      _showOrder(pending);
+      return;
+    }
+    setState(() {
+      _error = message;
+      if (_order?.payable == true) _order = null;
+      _pay = _Pay.idle;
+    });
+  }
+
+  void _showOrder(PangguaiOrder order) {
+    final pending = widget.service.paymentPending(widget.phone, order.id);
+    setState(() {
+      _order = order;
+      _error = null;
+      _payError = null;
+      _pay = pending ? _Pay.unknown : _Pay.idle;
+    });
+    _schedule();
   }
 
   // 使用中：前台时每 15 秒再查一次（预计结束时刻会被设备改写、到点后要等状态变成已完成）；别的状态不查。倒计时自己每秒走。
   void _schedule() {
     _poll?.cancel();
-    if (_order?.running != true) return;
+    if (!_confirmedRunning) return;
     if (WidgetsBinding.instance.lifecycleState == null || WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
-      _poll = Timer(const Duration(seconds: 15), () => unawaited(_load()));
+      _poll = Timer(const Duration(seconds: 15), () {
+        if (_confirmedRunning) unawaited(_load());
+      });
     }
   }
 
-  // fresh：打开就付时页面刚读到的订单，付款前不再重查一次。
+  // 手动付款先核对，打开就付时复用刚读到的订单。两条路径都只把这次核对过的订单交给收银台。
   Future<void> _payNow({PangguaiOrder? fresh}) async {
-    final order = _order;
-    if (order == null || _pay != _Pay.idle) return;
+    if (!mounted || !_canPay || ModalRoute.of(context)?.isCurrent == false) return;
+    final order = _order!;
     setState(() {
       _pay = _Pay.preparing;
       _payError = null;
-      _status = null;
+      _shortCheck = false;
     });
-    final String param;
+    final PangguaiOrder latest;
     try {
-      param = await widget.service.prepay(widget.phone, order.id, expected: order.price, fresh: fresh);
-    } on PangguaiPriceChanged catch (changed) {
-      if (!mounted) return;
-      setState(() {
-        _pay = _Pay.idle;
-        _payError = '金额变成 ¥${lifeYuan(changed.price)} 了，确认后再付';
-      });
-      unawaited(_load());
-      return;
-    } on PangguaiException catch (error) {
-      if (mounted) _fail(error.message);
-      return;
+      latest = fresh ?? await _readOrder();
     } catch (error, stack) {
-      campusLog('[Pangguai] action=prepay errorType=${error.runtimeType}\n$stack');
-      if (mounted) _fail('没拿到付款单，稍后再试');
+      campusLog('[Pangguai] action=prepay_order errorType=${error.runtimeType}\n$stack');
+      if (mounted) _readFailed(error is PangguaiException ? error.message : '没读到订单，稍后再试');
       return;
     }
     if (!mounted) return;
+    if (!latest.payable || widget.service.paymentPending(widget.phone, latest.id)) {
+      _showOrder(latest);
+      return;
+    }
+    final String param;
+    try {
+      param = await widget.service.prepay(widget.phone, order.id, expected: fresh == null ? order.price : widget.expectedCents!, fresh: latest);
+    } on PangguaiPriceChanged catch (changed) {
+      if (!mounted) return;
+      _order = latest;
+      _preparationFailed('金额变成 ¥${lifeYuan(changed.price)} 了，确认后再付');
+      return;
+    } on PangguaiException catch (error) {
+      if (mounted) _preparationFailed(error.message);
+      return;
+    } catch (error, stack) {
+      campusLog('[Pangguai] action=prepay errorType=${error.runtimeType}\n$stack');
+      if (mounted) _preparationFailed('没拿到付款单，稍后再试');
+      return;
+    }
+    if (!mounted) return;
+    if (ModalRoute.of(context)?.isCurrent == false) return _preparationFailed('未发起付款');
+    if (!widget.service.beginPayment(widget.phone, latest)) {
+      setState(() => _pay = _Pay.unknown);
+      return;
+    }
     setState(() => _pay = _Pay.paying);
     campusLog('[Pangguai] action=pay_start');
     try {
       final status = await widget.service.alipay.pay(param);
-      campusLog('[Pangguai] action=pay_returned status=$status');
-      _status = status;
-      if (!mounted || _pay != _Pay.paying) return;
-      if (status == '6001') return _fail('已取消付款');
-      unawaited(_check());
+      if (!mounted) return;
+      _shortCheck = status == '6001' || status == '4000';
+      campusLog('[Pangguai] action=pay_returned shortCheck=$_shortCheck');
     } catch (error, stack) {
       campusLog('[Pangguai] action=pay errorType=${error.runtimeType}\n$stack');
-      if (mounted && _pay == _Pay.paying) unawaited(_check());
     }
+    if (mounted && _pay == _Pay.paying) await _check();
   }
 
-  void _fail(String message) => setState(() {
-    _pay = _Pay.idle;
+  // 仅限未交给 SDK 的准备阶段。
+  void _preparationFailed(String message) => setState(() {
+    _pay = widget.service.paymentPending(widget.phone, widget.orderId) ? _Pay.unknown : _Pay.idle;
     _payError = message;
   });
 
   Future<void> _check() async {
-    if (_pay == _Pay.checking) return;
-    setState(() => _pay = _Pay.checking);
-    for (var attempt = 0; attempt < 15; attempt++) {
+    if (_pay != _Pay.paying && _pay != _Pay.unknown) return;
+    final limit = _pay == _Pay.unknown ? 1 : 15;
+    setState(() {
+      _pay = _Pay.checking;
+      _payError = null;
+    });
+    for (var attempt = 1; attempt <= limit; attempt++) {
+      final PangguaiOrder order;
       try {
-        final order = await widget.service.run(widget.phone, (token) => widget.service.client.order(token, widget.orderId));
-        if (!order.payable) {
-          // 已取消（等太久胖乖关掉了）不是付好了：同样原地换成「已取消」、付款区收起，不当成付款成功。
-          campusLog('[Pangguai] action=${order.cancelled ? 'pay_closed' : 'pay_confirmed'} attempt=$attempt');
-          if (!mounted) return;
-          setState(() {
-            _order = order;
-            _pay = _Pay.idle;
-          });
-          // 状态原地变成使用中，就是看得见的结果，不另出提示条（付款区随之收起）。
-          _schedule();
-          return;
-        }
-      } catch (error) {
-        campusLog('[Pangguai] action=pay_check reason=${error.runtimeType}');
+        order = await _readOrder();
+      } catch (error, stack) {
+        campusLog('[Pangguai] action=pay_check attempt=$attempt errorType=${error.runtimeType}\n$stack');
+        break;
       }
-      if (_status case '6001' || '4000') break;
+      if (!mounted) return;
+      if (!order.payable) {
+        final result = _paymentResult(order);
+        final outcome = result == PangguaiPayment.unknown ? 'unconfirmed' : result.name;
+        campusLog('[Pangguai] action=pay_$outcome attempt=$attempt');
+        _showOrder(order);
+        return;
+      }
+      // 只对仍待付款的订单进行有限轮询。SDK 取消或失败时也必须先查一次。
+      if (_shortCheck || attempt == limit) break;
       await Future<void>.delayed(const Duration(seconds: 2));
       if (!mounted) return;
+      if (_shortCheck) break;
     }
     if (!mounted) return;
-    campusLog('[Pangguai] action=pay_unconfirmed status=$_status');
-    _fail(switch (_status) {
-      '6001' => '已取消付款',
-      '4000' => '付款没成功，可以再付一次',
-      _ => '还没查到付款结果，付过了就下拉刷新看看',
-    });
+    campusLog('[Pangguai] action=pay_unconfirmed');
+    setState(() => _pay = _Pay.unknown);
   }
 
   Future<void> _menu(BuildContext anchor) async {
+    if (!_canPay) return;
     final picked = await showCampusMenu<String>(anchor, items: const [CampusMenuItem(value: 'cancel', label: '取消订单', icon: CampusIcons.delete, destructive: true)]);
-    if (picked != 'cancel' || !mounted) return;
+    if (picked != 'cancel' || !mounted || !_canPay) return;
     final agreed = await showCampusConfirm(context, title: '取消订单', message: '这一单还没付，取消后从订单里拿掉。', action: '取消订单', cancel: '再想想', destructive: true);
-    if (!agreed || !mounted) return;
+    if (!agreed || !mounted || !_canPay) return;
+    setState(() => _pay = _Pay.cancelling);
     try {
-      await widget.service.cancel(widget.phone, widget.orderId);
-      if (!mounted) return;
+      await widget.service.cancel(widget.phone, widget.orderId, displayed: _order);
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       showCampusToast(context, '已取消');
       Navigator.pop(context);
+      return;
     } on PangguaiException catch (error) {
       if (mounted) showCampusToast(context, error.message);
     } catch (error, stack) {
       campusLog('[Pangguai] action=cancel errorType=${error.runtimeType}\n$stack');
       if (mounted) showCampusToast(context, '没取消成，稍后再试');
+    }
+    if (mounted) {
+      setState(() => _pay = _Pay.idle);
+      await _load();
     }
   }
 
@@ -217,7 +319,7 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
         leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
         title: const Text('订单'),
         actions: [
-          if (order != null && order.payable && _pay == _Pay.idle)
+          if (_canPay)
             Padding(
               padding: const EdgeInsets.only(right: 12),
               child: Builder(builder: (anchor) => CampusGlassCircleButton(label: '更多', size: 44, onPressed: () => unawaited(_menu(anchor)), icon: const CampusIcon(CampusIcons.manage))),
@@ -228,14 +330,21 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
         child: SafeArea(
           bottom: false,
           child: order == null
-              ? (_error == null ? const Center(child: CampusLoading(label: '正在读取订单', network: true, remote: '胖乖生活')) : CampusLoadError(message: _error!, onRetry: () => unawaited(_load())))
+              ? (_pay == _Pay.cancelling
+                  ? const Center(child: CampusLoading(label: '取消中', network: true, remote: '胖乖生活'))
+                  : _error == null
+                  ? const Center(child: CampusLoading(label: '正在读取订单', network: true, remote: '胖乖生活'))
+                  : CampusLoadError(message: _error!, onRetry: () => unawaited(_load())))
               : CustomScrollView(
                   physics: const AlwaysScrollableScrollPhysics(),
                   slivers: [
                     CampusRefreshControl(onRefresh: _load),
                     SliverPadding(
                       padding: campusScrollPadding(context, const EdgeInsets.all(16)),
-                      sliver: SliverList.list(children: [_summary(context, order), if (order.payable) ...[const SizedBox(height: CampusGap.large), _payment(context, order)]]),
+                      sliver: SliverList.list(children: [
+                        _summary(context, order),
+                        if (_awaitingCheck || order.payment == PangguaiPayment.unknown) ...[const SizedBox(height: CampusGap.large), _payment(context, order)],
+                      ]),
                     ),
                   ],
                 ),
@@ -247,7 +356,9 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
   Widget _summary(BuildContext context, PangguaiOrder order) {
     final palette = CampusPalette.of(context);
     final secondary = TextStyle(color: palette.onSurfaceVariant);
-    final endsAt = order.endsAt;
+    final confirmed = _confirmed(order);
+    final endsAt = confirmed && order.running ? order.endsAt : null;
+    final paidAt = confirmed ? order.paidAt : null;
     return CampusSurface(
       padding: const EdgeInsets.all(20),
       child: Column(
@@ -260,11 +371,11 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
             crossAxisAlignment: CrossAxisAlignment.baseline,
             textBaseline: TextBaseline.alphabetic,
             children: [
-              Expanded(child: Text(order.statusLabel, style: const TextStyle(fontSize: CampusFontSize.title, fontWeight: FontWeight.w600))),
+              Expanded(child: Text(_awaitingCheck ? '付款待核对' : order.statusLabel, style: const TextStyle(fontSize: CampusFontSize.title, fontWeight: FontWeight.w600))),
               Text('¥${lifeYuan(order.price)}', style: const TextStyle(fontSize: CampusFontSize.title, fontWeight: FontWeight.w600)),
             ],
           ),
-          if (order.running && endsAt != null) ...[
+          if (endsAt != null) ...[
             const SizedBox(height: CampusGap.small),
             PangguaiCountdown(
               endsAt: endsAt,
@@ -272,7 +383,7 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
               builder: (context, left) => DotSeparatedText('预计 ${formatCampusClock(endsAt, seconds: true)} 结束 · $left', style: secondary.copyWith(fontFeatures: const [FontFeature.tabularFigures()])),
             ),
           ],
-          if (order.paidAt case final paidAt?) ...[
+          if (paidAt != null) ...[
             const SizedBox(height: CampusGap.small),
             Text('${formatCampusRelative(paidAt.toIso8601String())} 付款', style: secondary),
           ],
@@ -292,9 +403,19 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
           _Pay.idle || _Pay.preparing => [
             FilledButton(
               style: campusProminent,
-              onPressed: _pay == _Pay.idle ? () => unawaited(_payNow()) : null,
+              onPressed: _canPay ? () => unawaited(_payNow()) : null,
               child: CampusBusyContent(busy: _pay == _Pay.preparing, label: '用支付宝付 ¥${lifeYuan(order.price)}', busyLabel: '准备付款', icon: const CampusIcon(CampusIcons.wallet)),
             ),
+          ],
+          _Pay.cancelling => [
+            const FilledButton(onPressed: null, child: CampusBusyContent(busy: true, label: '取消订单', busyLabel: '取消中', icon: CampusIcon(CampusIcons.delete))),
+          ],
+          _Pay.unknown => [
+            if (order.payment == PangguaiPayment.unknown) ...[
+              Text('付款结果还在确认，请勿重复付款', style: TextStyle(color: palette.onSurfaceVariant)),
+              const SizedBox(height: CampusGap.medium),
+            ],
+            FilledButton.icon(onPressed: () => unawaited(_check()), icon: const CampusIcon(CampusIcons.sync), label: const Text('再查一次')),
           ],
           _Pay.paying => [
             Text('在支付宝里付款，付完回到这里', style: TextStyle(color: palette.onSurfaceVariant)),
@@ -350,12 +471,12 @@ class _PangguaiOrdersPageState extends State<PangguaiOrdersPage> {
     });
     try {
       final page = _page + 1;
-      final result = await widget.service.run(widget.phone, (token) => widget.service.client.orders(token, page: page));
+      final orders = await widget.service.orderPage(widget.phone, page: page);
       if (!mounted) return;
       setState(() {
         _page = page;
-        _orders.addAll(result.orders.where((order) => !_orders.any((known) => known.id == order.id)));
-        _more = result.orders.length >= PangguaiClient.orderPage;
+        _orders.addAll(orders.where((order) => !_orders.any((known) => known.id == order.id)));
+        _more = orders.length >= PangguaiClient.orderPage;
       });
     } on PangguaiException catch (error) {
       if (mounted) setState(() => _error = error.message);
@@ -411,7 +532,11 @@ class _PangguaiOrdersPageState extends State<PangguaiOrdersPage> {
                                           children: [
                                             Text(order.machine.isEmpty ? '设备订单' : order.machine, style: const TextStyle(fontSize: CampusFontSize.body)),
                                             DotSeparatedText(
-                                              [order.statusLabel, '¥${lifeYuan(order.price)}', if (order.createdAt case final at?) formatCampusRelative(at.toIso8601String())].join(' · '),
+                                              [
+                                                widget.service.paymentPending(widget.phone, order.id) ? '付款待核对' : order.statusLabel,
+                                                '¥${lifeYuan(order.price)}',
+                                                if (order.createdAt case final at?) formatCampusRelative(at.toIso8601String()),
+                                              ].join(' · '),
                                               style: secondary,
                                             ),
                                           ],
@@ -431,7 +556,7 @@ class _PangguaiOrdersPageState extends State<PangguaiOrdersPage> {
                       Center(
                         child: OutlinedButton.icon(
                           onPressed: _loading ? null : () => unawaited(_next()),
-                          icon: const CampusIcon(CampusIcons.expand),
+                          icon: _loading ? null : const CampusIcon(CampusIcons.expand),
                           label: CampusBusyContent(busy: _loading, label: '加载更多', busyLabel: '读取中'),
                         ),
                       ),

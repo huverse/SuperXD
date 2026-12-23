@@ -23,6 +23,7 @@ import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
@@ -78,6 +79,9 @@ void showMangaScanResult(BuildContext context, MangaImportResult result) {
 }
 
 String mangaRemoteError(Object? error, String fallback) {
+  if (error is MangaDisableFailure) {
+    return error.disabled ? '扩展已停用，验证会话清理失败' : '停用和验证会话清理结果待核对';
+  }
   if (error is! MangaRemoteException) return fallback;
   final retryAt = error.retryAt;
   if (retryAt != null) return mangaRetryMessage(retryAt);
@@ -545,12 +549,6 @@ Widget mangaRatingField(BuildContext context, ContentRating rating, ValueChanged
   ),
 );
 
-/// 回读时保留列表和滚动位置，触摸和键盘都不能操作旧快照中的审批按钮。
-Widget mangaReloadGuard({required bool loading, required Widget child}) => IgnorePointer(
-  ignoring: loading,
-  child: ExcludeFocus(excluding: loading, child: child),
-);
-
 /// 管理与书目工具共用的本机数据入口。联网由页面中的显式操作发起。
 class MangaToolPage<T extends Object> extends StatelessWidget {
   const MangaToolPage({
@@ -592,15 +590,16 @@ class MangaToolPage<T extends Object> extends StatelessWidget {
               child: FutureBuilder<T>(
                 future: future,
                 builder: (context, snapshot) {
-                  if (snapshot.hasError) {
+                  final loading = snapshot.connectionState != ConnectionState.done;
+                  if (!loading && snapshot.hasError) {
                     return Center(
                       child: CampusLoadError(message: mangaRemoteError(snapshot.error, '读取失败'), onRetry: retry),
                     );
                   }
                   final data = snapshot.data;
                   if (data == null) return const Center(child: CampusLoading(label: '读取中'));
-                  return mangaReloadGuard(
-                    loading: snapshot.connectionState != ConnectionState.done,
+                  return CampusReloadGuard(
+                    loading: loading,
                     // 滚动渐隐会建立离屏层，避免开关在其中再采样背景。
                     child: CampusGlassScope(mode: CampusGlassMode.off, capped: false, child: content(data)),
                   );
@@ -658,6 +657,23 @@ Widget mangaSourceInput(
   void select(String next) => update(() => change(next));
   final label = field.sensitive ? '${field.label}（敏感）' : field.label;
   final input = switch (field.type) {
+    MangaPluginPreferenceType.toggle when filters => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: CampusGap.tight,
+      children: [
+        Text(label, style: Theme.of(context).textTheme.titleMedium),
+        CampusSegmented<String>(
+          values: const ['', 'true', 'false'],
+          selected: value,
+          label: (v) => switch (v) {
+            'true' => '开',
+            'false' => '关',
+            _ => '不限',
+          },
+          onSelected: select,
+        ),
+      ],
+    ),
     MangaPluginPreferenceType.toggle => CampusSwitchTile(
       contentPadding: EdgeInsets.zero,
       title: Text(label),

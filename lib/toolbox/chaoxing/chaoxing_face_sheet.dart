@@ -253,14 +253,17 @@ class _FaceTileState extends State<_FaceTile> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => FutureBuilder<Uint8List>(future: _bytes, builder: _tile);
+
+  Widget _tile(BuildContext context, AsyncSnapshot<Uint8List> snapshot) {
     final palette = CampusPalette.of(context);
     final image = widget.image;
     return CampusSurface(
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.fromLTRB(8, 8, 4, 8),
       radius: 16,
-      onTap: widget.onPick,
+      // 重试按钮消失后，原位置的第二次点击不能落到选照片的整卡上。
+      onTap: snapshot.connectionState == ConnectionState.done ? widget.onPick : null,
       child: Row(
         children: [
           ClipRRect(
@@ -268,25 +271,22 @@ class _FaceTileState extends State<_FaceTile> {
             child: SizedBox(
               width: 64,
               height: 64,
-              child: FutureBuilder<Uint8List>(
-                future: _bytes,
-                builder: (context, snapshot) => switch (snapshot) {
-                  AsyncSnapshot(hasData: true, :final data?) => Image.memory(
-                    data,
-                    fit: BoxFit.cover,
-                    gaplessPlayback: true,
-                    cacheWidth: (64 * MediaQuery.devicePixelRatioOf(context)).round(),
-                  ),
-                  AsyncSnapshot(hasError: true) => IconButton(
-                    tooltip: '重新加载照片',
-                    onPressed: () => setState(() {
-                      _bytes = _fetch();
-                    }),
-                    icon: const CampusIcon(CampusIcons.sync),
-                  ),
-                  _ => const Center(child: CampusLoader(size: 20, delay: Duration.zero)),
-                },
-              ),
+              child: switch (snapshot) {
+                AsyncSnapshot(connectionState: ConnectionState.done, :final data?) => Image.memory(
+                  data,
+                  fit: BoxFit.cover,
+                  gaplessPlayback: true,
+                  cacheWidth: (64 * MediaQuery.devicePixelRatioOf(context)).round(),
+                ),
+                AsyncSnapshot(connectionState: ConnectionState.done, hasError: true) => IconButton(
+                  tooltip: '重新加载照片',
+                  onPressed: () => setState(() {
+                    _bytes = _fetch();
+                  }),
+                  icon: const CampusIcon(CampusIcons.sync),
+                ),
+                _ => const Center(child: CampusLoader(size: 20, delay: Duration.zero)),
+              },
             ),
           ),
           const SizedBox(width: 12),

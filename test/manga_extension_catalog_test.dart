@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -10,6 +11,7 @@ import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:superxd/device/manga_signed_verifier.dart';
 import 'package:superxd/device/signed_content.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
@@ -84,6 +86,23 @@ class _Policy implements NetworkPolicy {
   NetworkMode mode = NetworkMode.online;
   @override
   bool allows(NetworkService service) => networkModeAllows(mode, service);
+}
+
+final class _SessionStorage extends MapView<String, String> {
+  _SessionStorage() : super(<String, String>{});
+
+  final failure = StateError('会话删除失败');
+  final attempts = <Object?>[];
+  String? blocked;
+
+  @override
+  String? remove(Object? key) {
+    if (blocked != null) {
+      attempts.add(key);
+      if (key == blocked) throw failure;
+    }
+    return super.remove(key);
+  }
 }
 
 void main() {
@@ -358,6 +377,7 @@ void main() {
     http.Response Function(http.Request)? image;
     late Uint8List envelope;
     late Uint8List package;
+    final restricted = throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.restricted));
     Future<void> publish(
       int serial,
       String version, {
@@ -366,6 +386,7 @@ void main() {
       SignedContent content = SignedContent.mangaPlugin,
       bool expired = false,
       Map<String, Object?>? overrides,
+      Map<String, int> catalogRequirements = const {},
       String? script,
     }) async {
       package = _zip(version, expand: expand, overrides: overrides,
@@ -386,16 +407,18 @@ void main() {
               'sha256': sha256.convert(package).toString(),
               'size': package.length,
               'withdrawn': withdrawn.contains(item),
+              ...catalogRequirements,
             },
         ],
       };
       envelope = utf8.encode(jsonEncode(await keys.seal(payload, content, [keys.offline])));
     }
 
-    Future<void> open() async {
+    Future<void> open({int appBuild = 1}) async {
       workspace = await openMangaGatewayWorkspace(
         root,
         network: policy,
+        appBuild: appBuild,
         vault: MemoryMangaRemoteVault(),
         sourceVault: vault,
         envelopeVerifier: DeviceMangaSignedVerifier(keys: keys.keys),
@@ -727,6 +750,45 @@ defineMangaSource({
       expect(requests, ['/c/enc', '/c/plain', '/c/enc']);
     });
 
+    test('构建不足时目录保留扩展但禁止下载，升级到最低构建后重新判断缓存目录', () async {
+      await publish(1, '1.0.0', catalogRequirements: {'minAppBuild': 2});
+      final id = await add();
+      final before = (await workspace.extensionRepos()).single;
+      expect(before.isCompatible(before.plugins.single), isFalse);
+      calls.clear();
+      await expectLater(workspace.installPlugin(id, _id), restricted);
+      expect(calls, isEmpty);
+
+      await workspace.close();
+      await open(appBuild: 2);
+      final after = (await workspace.extensionRepos()).single;
+      expect(after.isCompatible(after.plugins.single), isTrue);
+      final unknownBuild = MangaExtensionRepoSummary(id: id, url: _repo, plugins: after.plugins);
+      expect(unknownBuild.isCompatible(unknownBuild.plugins.single), isFalse);
+      expect(calls, isEmpty);
+      await workspace.installPlugin(id, _id);
+      expect((await state()).manifest.version.toString(), '1.0.0');
+    });
+
+    test('同一待审包的目录改为不支持的 API 时禁止下载和批准，保留当前版本', () async {
+      final id = await add();
+      await workspace.installPlugin(id, _id);
+      await publish(2, '1.1.0', expand: true);
+      await workspace.refreshExtensionRepo(id);
+      await workspace.installPlugin(id, _id);
+      expect((await state()).pendingUpgrade?.version.toString(), '1.1.0');
+
+      await publish(3, '1.1.0', expand: true, catalogRequirements: {'apiVersion': 2});
+      await workspace.refreshExtensionRepo(id);
+      final repo = (await workspace.extensionRepos()).single;
+      expect(repo.isCompatible(repo.plugins.single), isFalse);
+      calls.clear();
+      await expectLater(workspace.installPlugin(id, _id), restricted);
+      await expectLater(workspace.approvePluginUpgrade(_id), restricted);
+      expect(calls, isEmpty);
+      expect((await state()).manifest.version.toString(), '1.0.0');
+    });
+
     test('篡改、长度不符或最低构建不满足均不能安装', () async {
       final id = await add();
       package[12] ^= 1;
@@ -737,6 +799,37 @@ defineMangaSource({
       await workspace.refreshExtensionRepo(id);
       await expectLater(workspace.installPlugin(id, _id), throwsA(isA<MangaRemoteException>()));
       expect(await workspace.installedPlugins(), hasLength(1));
+    });
+
+    test('停用落库后首个会话删除失败，仍清理同包其他图源并传回原错误', () async {
+      await workspace.close();
+      final storage = _SessionStorage();
+      vault = MemoryMangaSourceVault(storage);
+      await open();
+      final source = (_manifest('1.0.0')['sources'] as List<Object?>).single as Map<String, Object?>;
+      await publish(1, '1.0.0', overrides: {
+        'sources': [
+          source,
+          {...source, 'stableId': 'second', 'name': '合成图源乙'},
+        ],
+      });
+      await workspace.installPlugin(await add(), _id);
+      await workspace.setPluginEnabled(_id, true);
+      final sources = (await state()).manifest.sources;
+      final session = MangaChallengeSession.sanitize(
+        rawCookies: {'books.example.org': 'fixture=session'},
+        allowedHosts: {'books.example.org'},
+      )!;
+      await workspace.saveSourceSession(sources.first.instanceId, session);
+      storage.blocked = storage.keys.single;
+      await workspace.saveSourceSession(sources.last.instanceId, session);
+      final sessionKeys = storage.keys.toList();
+
+      await expectLater(workspace.setPluginEnabled(_id, false), throwsA(same(storage.failure)));
+      expect((await state()).enabled, isFalse);
+      expect(storage.attempts, sessionKeys);
+      expect(await workspace.hasSourceSession(sources.first.instanceId), isTrue);
+      expect(await workspace.hasSourceSession(sources.last.instanceId), isFalse);
     });
 
     test('损坏文件隔离到单包，不阻塞同仓库其他扩展撤回及管理', () async {

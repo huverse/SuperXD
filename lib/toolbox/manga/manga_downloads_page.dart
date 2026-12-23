@@ -50,7 +50,10 @@ class MangaDownloadsPage extends StatefulWidget {
 enum _TaskAction { top, up, down, bottom, cancel, delete }
 
 class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
-  MangaWorkspacePort get _workspace => widget.service.workspace;
+  late MangaService _loadedService;
+  late int _loadedRestore;
+  int _generation = 0;
+  int _loadSeq = 0;
   StreamSubscription<List<MangaDownloadTask>>? _watch;
   List<MangaDownloadTask>? _tasks;
   MangaDownloadPreferences? _preferences;
@@ -65,38 +68,110 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
   @override
   void initState() {
     super.initState();
-    unawaited(_load());
+    widget.service.addListener(_checkRestore);
+    _bind(initial: true);
+  }
+
+  @override
+  void didUpdateWidget(MangaDownloadsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.service != widget.service) {
+      oldWidget.service.removeListener(_checkRestore);
+      widget.service.addListener(_checkRestore);
+    }
+    _checkRestore(initial: true);
+  }
+
+  void _checkRestore({bool initial = false}) {
+    if (_loadedService != widget.service || _loadedRestore != widget.service.restoreRevision) _bind(initial: initial);
+  }
+
+  void _bind({bool initial = false}) {
+    // 影子库可以复用章节 id。即使切回同一服务，旧菜单和在途操作也不能接管新队列。
+    _generation++;
+    _loadedService = widget.service;
+    _loadedRestore = _loadedService.restoreRevision;
+    _busy.clear();
+    _changingQueue = false;
+    _clearing = false;
+    unawaited(_load(notify: !initial));
   }
 
   @override
   void dispose() {
-    unawaited(_watch?.cancel().catchError(_error));
+    widget.service.removeListener(_checkRestore);
+    unawaited(_watch?.cancel().catchError(_logError));
     super.dispose();
   }
 
-  void _error(Object error, StackTrace stack) {
+  bool _current(MangaService service, int restore) =>
+      mounted && widget.service == service && service.restoreRevision == restore;
+
+  bool _canShowNotice(MangaService service, int restore) =>
+      _current(service, restore) && (!service.mangaPinEnabled || service.mangaUnlocked) &&
+      ModalRoute.isCurrentOf(context) != false;
+
+  bool _ownsQueue(int generation) => generation == _generation && _current(_loadedService, _loadedRestore);
+
+  bool _hasTasks(int generation) => _tasks != null && !_failed && _ownsQueue(generation);
+
+  bool _currentLoad(int seq) => seq == _loadSeq && _current(_loadedService, _loadedRestore);
+
+  void _logError(Object error, StackTrace stack) {
     campusLog('[Manga] action=downloads errorType=${error.runtimeType}\n$stack');
-    if (mounted) setState(() => _failed = true);
   }
 
-  Future<void> _load() async {
-    setState(() => _failed = false);
-    try {
-      await _watch?.cancel();
-      if (!mounted) return;
-      _preferences = await _workspace.downloadPreferences();
-      if (!mounted) return;
-      _watch = widget.service.watchDownloads().listen((tasks) {
-        if (!mounted) return;
-        setState(() => _tasks = tasks);
-        unawaited(_refreshQuota());
-      }, onError: _error);
-    } catch (error, stack) {
-      _error(error, stack);
+  void _loadError(int seq, Object error, StackTrace stack) {
+    _logError(error, stack);
+    if (_currentLoad(seq)) setState(() => _failed = true);
+  }
+
+  void _notice(int generation, String message) {
+    if (generation == _generation && _canShowNotice(_loadedService, _loadedRestore)) {
+      showCampusToast(context, message);
     }
   }
 
-  Future<void> _refreshQuota() async {
+  void _operationError(int generation, Object error, StackTrace stack, String fallback) {
+    _logError(error, stack);
+    _notice(generation, mangaRemoteError(error, fallback));
+  }
+
+  Future<void> _load({bool notify = true}) async {
+    // 读取失败后重试只替换订阅和快照，保留当前工作区仍在执行的操作。
+    final seq = ++_loadSeq;
+    final service = _loadedService;
+    final previous = _watch;
+    _watch = null;
+    void clear() {
+      _tasks = null;
+      _preferences = null;
+      _usage = null;
+      _readingQuota = false;
+      _quotaChanged = false;
+      _failed = false;
+    }
+    if (notify) {
+      setState(clear);
+    } else {
+      clear();
+    }
+    unawaited(previous?.cancel().catchError(_logError));
+    try {
+      final preferences = await service.workspace.downloadPreferences();
+      if (!_currentLoad(seq)) return;
+      _preferences = preferences;
+      _watch = service.watchDownloads().listen((tasks) {
+        if (!_currentLoad(seq)) return;
+        setState(() => _tasks = tasks);
+        unawaited(_refreshQuota(seq));
+      }, onError: (Object error, StackTrace stack) => _loadError(seq, error, stack));
+    } catch (error, stack) {
+      _loadError(seq, error, stack);
+    }
+  }
+
+  Future<void> _refreshQuota(int seq) async {
     if (_readingQuota) {
       _quotaChanged = true;
       return;
@@ -105,17 +180,20 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
     try {
       do {
         _quotaChanged = false;
-        final usage = await _workspace.downloadQuota();
-        if (mounted) setState(() => _usage = usage);
-      } while (mounted && _quotaChanged);
+        final usage = await _loadedService.workspace.downloadQuota();
+        if (!_currentLoad(seq)) return;
+        setState(() => _usage = usage);
+      } while (_quotaChanged);
     } catch (error, stack) {
-      _error(error, stack);
+      _loadError(seq, error, stack);
     } finally {
-      _readingQuota = false;
+      if (_currentLoad(seq)) _readingQuota = false;
     }
   }
 
-  Future<void> _menu(BuildContext anchor) async {
+  Future<void> _menu(BuildContext anchor, int generation) async {
+    if (!_hasTasks(generation)) return;
+    final service = _loadedService;
     final action = await showCampusMenu<bool>(
       anchor,
       items: const [
@@ -123,15 +201,30 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
         CampusMenuItem(value: true, label: '清空已结束', icon: CampusIcons.delete, destructive: true),
       ],
     );
-    if (action == null || !mounted) return;
+    if (action == null || !mounted || !_hasTasks(generation)) return;
     if (!action) {
+      final initial = _preferences!;
+      final restore = _loadedRestore;
       await showCampusSheet<void>(
         context: context,
-        builder: (_) => _DownloadSettings(
-          initial: _preferences!,
+        builder: (sheetContext) => _DownloadSettings(
+          initial: initial,
           save: (prefs) async {
-            await _workspace.saveDownloadPreferences(prefs);
-            if (mounted) setState(() => _preferences = prefs);
+            if (!_hasTasks(generation)) return false;
+            try {
+              await service.workspace.saveDownloadPreferences(prefs);
+              if (!_ownsQueue(generation)) return false;
+              setState(() => _preferences = prefs);
+              return true;
+            } catch (error, stack) {
+              _logError(error, stack);
+              if (generation == _generation && _current(service, restore) &&
+                  (!service.mangaPinEnabled || service.mangaUnlocked) &&
+                  sheetContext.mounted && ModalRoute.isCurrentOf(sheetContext) != false) {
+                showCampusToast(sheetContext, mangaRemoteError(error, '下载设置未保存'));
+              }
+              return false;
+            }
           },
         ),
       );
@@ -144,68 +237,73 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
       action: '清空',
       destructive: true,
     );
-    if (!ok || !mounted) return;
+    if (!ok || !_hasTasks(generation)) return;
     setState(() => _clearing = true);
     try {
-      await _workspace.clearFinishedDownloads();
-      if (mounted) showCampusToast(context, '已清空结束的记录');
+      await service.workspace.clearFinishedDownloads();
+      _notice(generation, '已清空结束的记录');
     } catch (error, stack) {
-      if (mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '操作失败，请重试'));
+      _operationError(generation, error, stack, '操作失败，请重试');
     } finally {
-      if (mounted) setState(() => _clearing = false);
+      if (_ownsQueue(generation)) setState(() => _clearing = false);
     }
   }
 
-  Future<void> _run(int id, Future<void> Function() action) async {
-    if (_changingQueue || _busy.contains(id)) return;
+  Future<void> _run(int generation, int id, Future<void> Function(MangaWorkspacePort workspace) action) async {
+    if (!_hasTasks(generation) || _changingQueue || _busy.contains(id)) return;
     setState(() => _busy.add(id));
     try {
-      await action();
+      await action(_loadedService.workspace);
     } catch (error, stack) {
-      if (mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '操作失败，请重试'));
+      _operationError(generation, error, stack, '操作失败，请重试');
     } finally {
-      if (mounted) setState(() => _busy.remove(id));
+      if (_ownsQueue(generation)) setState(() => _busy.remove(id));
     }
   }
 
-  Future<void> _toggleQueue(bool pause) async {
-    if (_changingQueue || _busy.isNotEmpty) return;
+  Future<void> _toggleQueue(int generation, bool pause) async {
+    if (!_hasTasks(generation) || _changingQueue || _busy.isNotEmpty) return;
+    final workspace = _loadedService.workspace;
     setState(() => _changingQueue = true);
     try {
       if (pause) {
-        await _workspace.pauseAllDownloads();
+        await workspace.pauseAllDownloads();
       } else {
-        await _workspace.resumeAllDownloads();
+        await workspace.resumeAllDownloads();
       }
     } catch (error, stack) {
-      if (mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '队列操作失败，请重试'));
+      _operationError(generation, error, stack, '队列操作失败，请重试');
     } finally {
-      if (mounted) setState(() => _changingQueue = false);
+      if (_ownsQueue(generation)) setState(() => _changingQueue = false);
     }
   }
 
-  Future<void> _reorder(int id, int to) async {
+  Future<void> _reorder(int generation, int id, int to) async {
+    if (!_hasTasks(generation)) return;
     final tasks = _tasks!;
     final from = tasks.indexWhere((task) => task.chapterId == id);
-    if (from < 0 || from == to || to >= tasks.length) return;
+    if (from < 0 || from == to || to < 0 || to >= tasks.length) return;
     final task = tasks[from];
     if (task.status == MangaDownloadStatus.published || task.status == MangaDownloadStatus.cancelled) return;
-    await _run(id, () async {
+    await _run(generation, id, (workspace) async {
       // 松手时就把行留在目标位置，失败时只回滚尚未被队列新快照取代的顺序。
       final order = tasks.toList();
       order.insert(to, order.removeAt(from));
       setState(() => _tasks = order);
       try {
-        await _workspace.moveDownload(id, to - from);
+        await workspace.moveDownload(id, to - from);
       } catch (_) {
-        if (mounted && identical(_tasks, order)) setState(() => _tasks = tasks);
+        if (_ownsQueue(generation) && identical(_tasks, order)) setState(() => _tasks = tasks);
         rethrow;
       }
     });
   }
 
-  Future<void> _actions(BuildContext anchor, MangaDownloadTask task, int index) async {
+  Future<void> _actions(BuildContext anchor, int generation, MangaDownloadTask task, int index) async {
+    if (!_hasTasks(generation)) return;
     final published = task.status == MangaDownloadStatus.published;
+    final service = _loadedService;
+    final restore = _loadedRestore;
     final action = await showCampusMenu<_TaskAction>(
       anchor,
       items: [
@@ -224,29 +322,35 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
         ],
       ],
     );
-    if (action == null || !mounted) return;
+    if (action == null || !mounted || !_hasTasks(generation)) return;
     final id = task.chapterId;
     switch (action) {
       case _TaskAction.top || _TaskAction.bottom:
-        await _reorder(id, action == _TaskAction.top ? 0 : _tasks!.length - 1);
+        await _reorder(generation, id, action == _TaskAction.top ? 0 : _tasks!.length - 1);
       case _TaskAction.up || _TaskAction.down:
-        await _run(id, () => _workspace.moveDownload(id, action == _TaskAction.up ? -1 : 1));
+        await _run(generation, id, (workspace) => workspace.moveDownload(id, action == _TaskAction.up ? -1 : 1));
       case _TaskAction.cancel || _TaskAction.delete:
         final ok = await confirmMangaRemoveDownload(context, published: published);
-        if (!mounted || !ok) return;
-        await _run(id, () async {
+        if (!ok || !_hasTasks(generation) || !_canShowNotice(service, restore)) return;
+        await _run(generation, id, (workspace) async {
           if (published) {
-            final service = widget.service;
-            await _workspace.deleteOfflineChapter(id);
-            service.refresh();
+            service.beginOfflineDelete();
+            try {
+              await workspace.deleteOfflineChapter(id);
+            } finally {
+              await service.endOfflineDelete(
+                shouldRefresh: () => service.restoreRevision == restore && generation == _generation,
+              );
+            }
           } else {
-            await _workspace.cancelDownload(id);
+            await workspace.cancelDownload(id);
           }
         });
     }
   }
 
   Widget _quota(MangaDownloadPreferences prefs, MangaDownloadQuotaUsage usage) {
+    final generation = _generation;
     final bytes = usage.usedBytes + usage.stagingBytes;
     final pause = _tasks!.any((task) => task.running);
     final resume = _tasks!.any((task) => task.status == MangaDownloadStatus.paused);
@@ -275,7 +379,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
             const SizedBox(height: CampusGap.medium),
             FilledButton.icon(
               style: campusProminent,
-              onPressed: _changingQueue || _busy.isNotEmpty ? null : () => _toggleQueue(pause),
+              onPressed: _changingQueue || _busy.isNotEmpty ? null : () => _toggleQueue(generation, pause),
               icon: _changingQueue ? const CampusLoader(size: 20) : CampusIcon(pause ? CampusIcons.pause : CampusIcons.resume),
               label: Text(_changingQueue ? '正在处理' : pause ? '全部暂停' : '继续队列'),
             ),
@@ -285,38 +389,40 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
     );
   }
 
-  Widget? _button(MangaDownloadTask task) {
+  Widget? _button(int generation, MangaDownloadTask task) {
     final id = task.chapterId;
     Widget action(String label, IconData icon, VoidCallback run) =>
         FilledButton.icon(onPressed: _changingQueue ? null : run, icon: CampusIcon(icon), label: Text(label));
     return switch (task.status) {
       MangaDownloadStatus.queued ||
       MangaDownloadStatus.resolving ||
-      MangaDownloadStatus.downloading => action('暂停', CampusIcons.pause, () => _run(id, () => _workspace.pauseDownload(id))),
-      MangaDownloadStatus.paused => action('继续', CampusIcons.resume, () => _run(id, () => _workspace.resumeDownload(id))),
+      MangaDownloadStatus.downloading => action('暂停', CampusIcons.pause, () => _run(generation, id, (w) => w.pauseDownload(id))),
+      MangaDownloadStatus.paused => action('继续', CampusIcons.resume, () => _run(generation, id, (w) => w.resumeDownload(id))),
       MangaDownloadStatus.authRequired ||
-      MangaDownloadStatus.failed => action('重试', CampusIcons.sync, () => _run(id, () => _workspace.retryDownload(id))),
-      MangaDownloadStatus.published => action(
-        '打开',
-        CampusIcons.course,
-        () => Navigator.push(
+      MangaDownloadStatus.failed => action('重试', CampusIcons.sync, () => _run(generation, id, (w) => w.retryDownload(id))),
+      MangaDownloadStatus.published => action('打开', CampusIcons.course, () {
+        if (!_hasTasks(generation)) return;
+        final service = _loadedService;
+        final runtime = widget.runtime;
+        unawaited(Navigator.push<void>(
           context,
           CampusPageRoute<void>(
-            builder: (_) => MangaReaderPage(runtime: widget.runtime, service: widget.service, chapterId: id),
+            builder: (_) => MangaReaderPage(runtime: runtime, service: service, chapterId: id),
           ),
-        ),
-      ),
+        ));
+      }),
       _ => null,
     };
   }
 
-  Widget _task(MangaDownloadTask task, int index) {
+  Widget _task(int generation, List<MangaDownloadTask> tasks, int index) {
+    final task = tasks[index];
     final palette = CampusPalette.of(context);
     final busy = _busy.contains(task.chapterId);
     final total = task.totalPages;
     final count = task.completedPages;
     final active = task.status != MangaDownloadStatus.cancelled;
-    final draggable = active && task.status != MangaDownloadStatus.published && _tasks!.length > 1;
+    final draggable = active && task.status != MangaDownloadStatus.published && tasks.length > 1;
     return Padding(
       padding: const EdgeInsets.fromLTRB(CampusGap.tight, CampusGap.small, CampusGap.tight, CampusGap.small),
       child: Column(
@@ -351,12 +457,12 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
                 ),
               ),
               const SizedBox(width: CampusGap.small),
-              if (busy) const CampusLoader(size: 20) else ?_button(task),
+              if (busy) const CampusLoader(size: 20) else ?_button(generation, task),
               if (active)
                 Builder(
                   builder: (anchor) => IconButton(
                     tooltip: '任务操作',
-                    onPressed: busy || _changingQueue ? null : () => _actions(anchor, task, index),
+                    onPressed: busy || _changingQueue ? null : () => _actions(anchor, generation, task, index),
                     icon: const CampusIcon(CampusIcons.manage),
                   ),
                 ),
@@ -399,6 +505,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
 
   Widget _body() {
     if (_failed) return CampusLoadError(message: '加载下载队列失败', onRetry: _load);
+    final generation = _generation;
     final tasks = _tasks;
     final prefs = _preferences;
     final usage = _usage;
@@ -427,8 +534,11 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
             padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
             sliver: CampusSliverCard(
               sliver: SliverReorderableList(
+                key: ValueKey(generation),
                 itemCount: tasks.length,
-                onReorderItem: (from, to) => _reorder(tasks[from].chapterId, to),
+                onReorderItem: (from, to) {
+                  if (from >= 0 && from < tasks.length) unawaited(_reorder(generation, tasks[from].chapterId, to));
+                },
                 proxyDecorator: (child, _, _) => CampusSurface(padding: EdgeInsets.zero, child: child),
                 itemBuilder: (context, index) => CampusCardRow(
                   key: ValueKey(tasks[index].chapterId),
@@ -437,7 +547,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
                   child: Column(
                     children: [
                       if (index > 0) Divider(indent: CampusGap.large, height: 1, color: CampusPalette.of(context).outlineSubtle),
-                      _task(tasks[index], index),
+                      _task(generation, tasks, index),
                     ],
                   ),
                 ),
@@ -457,13 +567,16 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
       leading: IconButton(tooltip: '返回', icon: const CampusIcon(CampusIcons.back), onPressed: () => Navigator.pop(context)),
       actions: [
         Builder(
-          builder: (anchor) => CampusGlassCircleButton(
-            size: 44,
-            label: '下载操作',
-            busy: _clearing,
-            icon: const CampusIcon(CampusIcons.manage),
-            onPressed: _clearing || _failed || _preferences == null ? null : () => _menu(anchor),
-          ),
+          builder: (anchor) {
+            final generation = _generation;
+            return CampusGlassCircleButton(
+              size: 44,
+              label: '下载操作',
+              busy: _clearing,
+              icon: const CampusIcon(CampusIcons.manage),
+              onPressed: _clearing || !_hasTasks(generation) ? null : () => _menu(anchor, generation),
+            );
+          },
         ),
         const SizedBox(width: CampusGap.small),
       ],
@@ -496,7 +609,7 @@ class _DownloadSettings extends StatefulWidget {
   const _DownloadSettings({required this.initial, required this.save});
 
   final MangaDownloadPreferences initial;
-  final Future<void> Function(MangaDownloadPreferences prefs) save;
+  final Future<bool> Function(MangaDownloadPreferences prefs) save;
 
   @override
   State<_DownloadSettings> createState() => _DownloadSettingsState();
@@ -514,10 +627,8 @@ class _DownloadSettingsState extends State<_DownloadSettings> {
     }
     setState(() => _saving = true);
     try {
-      await widget.save(next);
-      if (mounted) setState(() => _preferences = next);
-    } catch (error, stack) {
-      if (mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, '下载设置未保存'));
+      final saved = await widget.save(next);
+      if (mounted && saved) setState(() => _preferences = next);
     } finally {
       if (mounted) setState(() => _saving = false);
     }

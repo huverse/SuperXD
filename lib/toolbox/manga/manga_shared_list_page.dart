@@ -7,6 +7,7 @@ import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
@@ -48,40 +49,59 @@ class MangaSharedListPage extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: Text(card.listTitle)),
-    body: CampusScrollFade(
-      child: SafeArea(
-        bottom: false,
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 720),
-            child: ListView.builder(
-              padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
-              itemCount: card.items.length,
-              itemBuilder: (context, index) {
-                final item = card.items[index];
-                final status = item.status > 0 ? MangaStatus.values.elementAtOrNull(item.status) : null;
-                return CampusSurface(
-                  margin: const EdgeInsets.only(bottom: CampusGap.medium),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(item.title, style: Theme.of(context).textTheme.titleMedium),
-                      if (item.author.isNotEmpty) Text(item.author),
-                      if (status != null) Text(mangaStatusLabel(status)),
-                      if (item.chapterCount > 0) Text('共 ${item.chapterCount} 章'),
-                      if (item.referenceUrl?.isNotEmpty == true) Text(item.referenceUrl!),
-                      const SizedBox(height: CampusGap.small),
-                      mangaAction('在全局搜源中查找', CampusIcons.search, () => _find(context, item.title)),
-                    ],
-                  ),
-                );
-              },
+  Widget build(BuildContext context) {
+    final text = Theme.of(context).textTheme;
+    final media = MediaQuery.of(context);
+    final width = media.size.width - media.padding.horizontal - kToolbarHeight - CampusGap.large;
+    final longTitle = campusTextWidth(context, card.listTitle, style: text.titleLarge) > width;
+    return Scaffold(
+      appBar: AppBar(title: Text(longTitle ? '公开书单' : card.listTitle)),
+      body: CampusScrollFade(
+        child: SafeArea(
+          bottom: false,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: ListView.builder(
+                padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
+                itemCount: card.items.length + (longTitle ? 1 : 0),
+                itemBuilder: (context, index) {
+                  if (longTitle && index == 0) {
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: CampusGap.medium),
+                      child: Semantics(header: true, child: BalancedText(card.listTitle, style: text.titleLarge)),
+                    );
+                  }
+                  final item = card.items[longTitle ? index - 1 : index];
+                  final status = item.status > 0 ? MangaStatus.values.elementAtOrNull(item.status) : null;
+                  return CampusSurface(
+                    margin: const EdgeInsets.only(bottom: CampusGap.medium),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        BalancedText(item.title, style: text.titleMedium),
+                        if (item.author.isNotEmpty) Text(item.author, style: text.bodyMedium),
+                        if (status != null || item.chapterCount > 0)
+                          Wrap(
+                            spacing: CampusGap.medium,
+                            runSpacing: CampusGap.tight,
+                            children: [
+                              if (status != null) Text(mangaStatusLabel(status), style: text.bodyMedium),
+                              if (item.chapterCount > 0) Text('共 ${item.chapterCount} 章', style: text.bodyMedium),
+                            ],
+                          ),
+                        if (item.referenceUrl?.isNotEmpty == true) Text(item.referenceUrl!, style: text.bodyMedium),
+                        const SizedBox(height: CampusGap.medium),
+                        mangaAction('在全局搜源中查找', CampusIcons.search, () => _find(context, item.title)),
+                      ],
+                    ),
+                  );
+                },
+              ),
             ),
           ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:superxd/domain/manga_challenge.dart';
@@ -56,6 +57,12 @@ abstract interface class MangaRemoteWorkspacePort {
   Future<void> deleteOfflineChapter(int chapterId);
   Future<void> deleteOfflineManga(int mangaId);
   Future<Set<int>> offlineChapterIds(int mangaId);
+}
+
+/// 可选的入队回执。串行去重并落库后、调度前同步交回本次新增的章节，调度失败不撤销回执。
+abstract interface class MangaDownloadReceiptPort implements MangaRemoteWorkspacePort {
+  @override
+  Future<void> enqueueDownloads(Iterable<int> chapterIds, {void Function(Set<int>)? onAdded});
 }
 
 abstract interface class MangaExtensionWorkspacePort {
@@ -150,14 +157,23 @@ abstract interface class MangaTrackerWorkspacePort {
   Future<int> flushTrackerIntents();
 }
 
+/// 在工作区写锁内同步修改最新偏好，避免页面快照覆盖后台维护结果。
+typedef MangaMaintenanceEdit = MangaMaintenancePreferences Function(MangaMaintenancePreferences latest);
+
 abstract interface class MangaM5WorkspacePort implements MangaTrackerWorkspacePort {
   Future<List<MangaTrackerEntryView>> trackerEntries(int mangaId);
   Future<MangaMaintenancePreferences> maintenancePreferences();
+
+  /// 整体写入包含维护结果的快照。界面修改单项时使用 [updateMaintenancePreferences]。
   Future<void> saveMaintenancePreferences(MangaMaintenancePreferences preferences);
+  Future<void> updateMaintenancePreferences(MangaMaintenanceEdit edit);
   Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing});
   void cancelMaintenance();
   Future<List<MangaAutoBackupEntry>> autoBackups();
   Future<MangaAutoBackupEntry> createAutoBackupNow();
+
+  /// 用户核对原目录后只解除这一版提醒，不认领或删除任何外部文件。
+  Future<void> acknowledgeBackupWarning(String revision);
 
   /// 与手动导入共用 restoreBackup、discardBackup 和预检副本生命周期。
   Future<MangaBackupPlan> inspectAutoBackup(String fileName);
@@ -254,15 +270,21 @@ abstract interface class MangaWorkspacePort
     int mangaId,
     MangaBookReaderSettings settings,
   );
+  /// 邻章预读和切换传 verifyIndexedDownload，仍有离线索引时须读下载原件。
+  /// 已明确使用下载的会话传 requireDownload，即使索引消失也不能回落图源。
   Future<MangaReaderChapterSession> openChapter(
     int chapterId, {
     MangaChapterFilter filter = const MangaChapterFilter(
       sort: MangaChapterSort.number,
     ),
     bool prefetch = false,
+    bool requireDownload = false,
+    bool verifyIndexedDownload = false,
     bool incognito = false,
     Future<void>? cancel,
   });
+  /// 仅在预读来源与当前限制均允许时接管。返回 false 时须以 requireDownload 重新开章。
+  FutureOr<bool> canReuseReaderPrefetch(MangaReaderChapterSession session);
   /// 仅重查本机相邻章，沿用原会话的图片清单和阅读租约。
   Future<MangaReaderChapterSession> refreshReaderNeighbors(
     MangaReaderChapterSession session,
@@ -370,6 +392,9 @@ abstract interface class MangaWorkspacePort
 
   /// 文件只在导出期间有效，发布完成后由调用方负责删除。
   Future<File> exportBackup(MangaExportOptions options);
+
+  /// 系统交付在工作区锁外执行。成功、取消和异常均须等待 finish 复核外部副本。
+  Future<({File file, Future<void> Function() finish})> stageBackupDelivery(MangaExportOptions options);
 
   /// 关闭工作区并清除该模块的本机数据，清理完成后才允许重新打开。
   Future<void> clearData();

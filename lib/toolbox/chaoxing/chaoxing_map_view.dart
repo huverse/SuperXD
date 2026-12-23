@@ -8,6 +8,9 @@ typedef ChaoxingMapPoint = ({double latitude, double longitude});
 // 定位结果：已换成 GCJ-02；accuracy 是精度半径（米），0 表示不知道。
 typedef ChaoxingMapFix = ({ChaoxingMapPoint point, double accuracy});
 
+// 候选精度是否优于当前已采用精度：0 表示未知精度；已知精度优于未知，已知精度里数值更小更准。
+bool chaoxingAccuracyImproved(double candidate, double current) => candidate > 0 && (current <= 0 || candidate < current);
+
 // 签到范围圈：中心、半径（米）与颜色。
 typedef ChaoxingMapRange = ({ChaoxingMapPoint center, double meters, Color color});
 
@@ -26,10 +29,12 @@ enum ChaoxingMapStatus { loading, ready, failed }
 
 // 地图回报给选点页的事件。都在地图建好之后才会来，不会在建的那一刻同步回调。
 class ChaoxingMapListener {
-  const ChaoxingMapListener({required this.onTap, required this.onFix, required this.onStatus});
+  const ChaoxingMapListener({required this.onTap, required this.onFix, required this.onStatus, this.onLocateFailed});
   final ValueChanged<ChaoxingMapPoint> onTap;
   final ValueChanged<ChaoxingMapFix> onFix;
   final ValueChanged<ChaoxingMapStatus> onStatus;
+  // 鸿蒙原生单次定位首步失败时回报错误码（如 disabled / denied / unavailable），让页面结束等待或提示打开定位。
+  final ValueChanged<String>? onLocateFailed;
 }
 
 // 一张地图。画与移镜头都是视觉上的事，实现里出错只记日志、不打断选点。
@@ -40,6 +45,8 @@ abstract interface class ChaoxingMapEngine {
   void setSatellite(bool satellite);
   // 开始（或重新开始）定位，结果经 onFix 持续回报。
   void locate();
+  // 页面退出或不再需要后续定位时立即撤销在途定位与恢复资格。
+  void cancelLocate();
   void moveCamera(ChaoxingMapPoint target, double zoom);
   // 卫星图的审图号（高德的合规要求，卫星图上要标出来）；地图画好之前为空。
   String? get satelliteApproval;

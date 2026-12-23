@@ -32,11 +32,15 @@ class ChaoxingTicketPage extends StatefulWidget {
 }
 
 class _ChaoxingTicketPageState extends State<ChaoxingTicketPage> {
+  // 页面销毁后在途投递仍可能成功，保留作废所用的控制器。
+  late final _delegate = widget.controller.delegate;
+  int _generation = 0;
   // 当前出示的码；换码或离开页面时凭它的口令作废，旧码不再能被取走（轮换即作废，见服务端 revoke 的人工决策）。
   ({String ticket, String pickupId, String? revokeToken})? _issued;
   String? get _ticket => _issued?.ticket;
   String? _error;
   bool _creating = false;
+  bool _leaving = false;
   List<ChaoxingFaceImage> _faces = const [];
   final _attached = <String>{};
   // 当前这张码在本地算的到期时刻（同加好友二维码：倒计时 m:ss，到点盖上「已失效」）。
@@ -53,24 +57,40 @@ class _ChaoxingTicketPageState extends State<ChaoxingTicketPage> {
   @override
   void initState() {
     super.initState();
-    _loadFaces();
-    _create();
+    unawaited(_loadFaces());
+    unawaited(_create());
   }
 
   @override
   void dispose() {
-    _ticker?.cancel();
+    _abandon();
     _remaining.dispose();
-    _revoke(_issued);
     super.dispose();
   }
 
+  // 路由确认返回时页面还在退场，立即终止本轮投递和待补发的勾选。直接卸载由 dispose 兜底。
+  void _abandon() {
+    if (_leaving) return;
+    _leaving = true;
+    _generation++;
+    _withdraw();
+  }
+
+  void _withdraw() {
+    final old = _issued;
+    _issued = null;
+    _expiresAt = null;
+    _ticker?.cancel();
+    if (old != null) unawaited(_revoke(old));
+  }
+
   // 作废只是收尾：没作废成功（断网等）也不挡界面，码 10 分钟后照样过期。
-  void _revoke(({String ticket, String pickupId, String? revokeToken})? issued) {
-    if (issued == null) return;
-    widget.controller.delegate.revokeTicket(pickupId: issued.pickupId, revokeToken: issued.revokeToken).catchError((Object error, StackTrace stack) {
+  Future<void> _revoke(({String ticket, String pickupId, String? revokeToken}) issued) async {
+    try {
+      await _delegate.revokeTicket(pickupId: issued.pickupId, revokeToken: issued.revokeToken);
+    } catch (error, stack) {
       campusLog('[Chaoxing] action=ticket_revoke errorType=${error is ChaoxingFailure ? error.code.name : error.runtimeType}\n$stack');
-    });
+    }
   }
 
   Future<void> _loadFaces() async {
@@ -78,7 +98,7 @@ class _ChaoxingTicketPageState extends State<ChaoxingTicketPage> {
     if (record == null) return;
     try {
       final faces = await widget.controller.faces.faceImages(record);
-      if (mounted) setState(() => _faces = faces);
+      if (mounted && !_leaving) setState(() => _faces = faces);
     } catch (failure, stack) {
       campusLog('[Chaoxing] action=ticket_faces errorType=${failure.runtimeType}\n$stack');
     }
@@ -86,31 +106,44 @@ class _ChaoxingTicketPageState extends State<ChaoxingTicketPage> {
 
   // 改了附带的照片就重新生成一张码（旧码里的包已经封好，改不了）。
   void _toggleFace(String objectId) {
+    if (_leaving) return;
     setState(() => _attached.contains(objectId) ? _attached.remove(objectId) : _attached.add(objectId));
-    _create();
+    unawaited(_create());
   }
 
   Future<void> _create() async {
+    if (_leaving) return;
+    _generation++;
+    // 换码失败也不能恢复之前附带照片的码。
+    _withdraw();
     if (_creating) return;
     setState(() {
       _creating = true;
       _error = null;
     });
+    // 投递串行进行。等待期间改过勾选就只再投递最后一份，不重试已失败的同代请求。
+    while (mounted && !_leaving) {
+      final generation = _generation;
+      await _issue(generation);
+      if (generation == _generation) break;
+    }
+    if (mounted && !_leaving) setState(() => _creating = false);
+  }
+
+  Future<void> _issue(int generation) async {
     try {
       final issuedAt = widget.now();
-      final issued = await widget.controller.delegate.createTicket(faceObjectIds: _attached.toList());
-      if (!mounted) {
-        _revoke(issued);
+      final issued = await _delegate.createTicket(faceObjectIds: _attached.toList());
+      if (!mounted || _leaving || generation != _generation) {
+        unawaited(_revoke(issued));
         return;
       }
-      final previous = _issued;
       final expiresAt = issuedAt.add(chaoxingTicketLifetime);
       _expiresAt = expiresAt;
       _remaining.value = _computeRemaining();
       setState(() {
         _issued = issued;
       });
-      _ticker?.cancel();
       _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
         if (!mounted) return;
         final left = _computeRemaining();
@@ -118,19 +151,23 @@ class _ChaoxingTicketPageState extends State<ChaoxingTicketPage> {
         // 到点后不再每秒重画。
         if (left <= 0) _ticker?.cancel();
       });
-      _revoke(previous);
     } on ChaoxingFailure catch (failure) {
-      if (mounted) setState(() => _error = failure.message);
+      if (mounted && generation == _generation) setState(() => _error = failure.message);
     } catch (failure, stack) {
       campusLog('[Chaoxing] action=ticket errorType=${failure.runtimeType}\n$stack');
-      if (mounted) setState(() => _error = '代签码没生成出来，请稍后重试');
-    } finally {
-      if (mounted) setState(() => _creating = false);
+      if (mounted && generation == _generation) setState(() => _error = '代签码没生成出来，请稍后重试');
     }
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => PopScope<void>(
+    onPopInvokedWithResult: (didPop, _) {
+      if (didPop) setState(_abandon);
+    },
+    child: _page(context),
+  );
+
+  Widget _page(BuildContext context) {
     final colors = CampusPalette.of(context);
     // 二维码固定画在浅色配色的底上：深色模式下反色的二维码不少扫码器认不出。
     final light = CampusPalette.byId(colors.id);
@@ -162,7 +199,9 @@ class _ChaoxingTicketPageState extends State<ChaoxingTicketPage> {
                           border: Border.all(color: colors.outlineSubtle),
                         ),
                         padding: const EdgeInsets.all(12),
-                        child: ticket == null
+                        child: _leaving
+                            ? null
+                            : ticket == null
                             ? Center(
                                 child: _error == null
                                     ? const CampusLoading(label: '正在生成代签码', network: true, remote: '中转服务')
@@ -214,7 +253,7 @@ class _ChaoxingTicketPageState extends State<ChaoxingTicketPage> {
                       ),
                     const SizedBox(height: 8),
                     FilledButton(
-                      onPressed: _creating ? null : _create,
+                      onPressed: _creating || _leaving ? null : _create,
                       child: CampusBusyContent(busy: _creating, label: '重新生成', busyLabel: '正在生成', icon: const CampusIcon(CampusIcons.sync)),
                     ),
                   ],
@@ -232,7 +271,7 @@ class _ChaoxingTicketPageState extends State<ChaoxingTicketPage> {
                       CampusGlassChip(
                         label: '第 ${index + 1} 张',
                         selected: _attached.contains(face.objectId),
-                        onSelected: _creating ? null : (_) => _toggleFace(face.objectId),
+                        onSelected: _leaving ? null : (_) => _toggleFace(face.objectId),
                       ),
                   ],
                 ),

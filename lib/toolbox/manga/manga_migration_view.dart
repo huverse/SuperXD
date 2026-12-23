@@ -7,10 +7,10 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
-import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
@@ -35,6 +35,7 @@ class MangaMigrationView extends StatefulWidget {
     required this.controller,
     this.active = true,
     this.incognito = false,
+    this.onRouteChanged,
   });
 
   final ToolboxRuntime runtime;
@@ -42,6 +43,7 @@ class MangaMigrationView extends StatefulWidget {
   final ScrollController controller;
   final bool active;
   final bool incognito;
+  final ValueChanged<String>? onRouteChanged;
 
   @override
   State<MangaMigrationView> createState() => _MangaMigrationViewState();
@@ -80,7 +82,8 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
     super.dispose();
   }
 
-  Future<_Groups> _load() => readMangaData(() async {
+  // 同帧刷新可能在 FutureBuilder 订阅前替换请求。立即接住错误，当前请求仍交给界面展示。
+  Future<_Groups> _load() => readMangaData<_Groups>(() async {
     final workspace = widget.service.workspace;
     final sources = await workspace.librarySources();
     final descriptors = <MihonSourceId, MangaSourceDescriptor?>{};
@@ -97,7 +100,7 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
       }
     }
     return (sources: sources, descriptors: descriptors, history: await workspace.migrationHistory());
-  });
+  })..ignore();
 
   void _reload() {
     _dirty = !widget.active;
@@ -114,30 +117,32 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
     final id = await showCampusSheet<int>(
       context: context,
       builder: (sheet) => MangaSheet(
-        title: '从「${source.name}」选择漫画',
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxHeight: source.count * (56 + campusLineGrowth(sheet, style: Theme.of(sheet).textTheme.bodyLarge)) + CampusGap.large,
-          ),
-          child: MangaPagedList<MangaLibraryEntry>(
-            service: service,
-            searching: false,
-            hint: '选择漫画',
-            load: (_, offset, limit) => service.workspace.library(sourceId: source.sourceId, offset: offset, limit: limit),
-            emptyBuilder: (_, _) => const Center(child: Text('还没有收藏的漫画')),
-            sliverBuilder: (_, books) => SliverList.builder(
-              itemCount: books.length,
-              itemBuilder: (_, index) {
-                final book = books[index];
-                return ListTile(
-                  key: ValueKey(book.id),
-                  leading: const CampusIcon(CampusIcons.manga),
-                  title: Text(book.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-                  trailing: const CampusIcon(CampusIcons.next),
-                  onTap: () => Navigator.pop(sheet, book.id),
+        title: '选择漫画',
+        child: MangaPagedList<MangaLibraryEntry>(
+          service: service,
+          searching: false,
+          hint: '选择漫画',
+          shrinkWrap: true,
+          load: (_, offset, limit) => service.workspace.library(sourceId: source.sourceId, offset: offset, limit: limit),
+          emptyBuilder: (_, _) => const Center(child: Text('还没有收藏的漫画')),
+          sliverBuilder: (_, books) => SliverList.builder(
+            itemCount: books.length + 1,
+            itemBuilder: (context, index) {
+              // 长图源名随书目滚动，避免占满弹层的固定标题区。
+              if (index == 0) {
+                return Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.tight),
+                  child: BalancedText(source.name, style: Theme.of(context).textTheme.bodyMedium),
                 );
-              },
-            ),
+              }
+              final book = books[index - 1];
+              return MangaSettingRow(
+                key: ValueKey(book.id),
+                icon: CampusIcons.manga,
+                label: book.title,
+                onTap: () => Navigator.pop(sheet, book.id),
+              );
+            },
           ),
         ),
       ),
@@ -155,7 +160,10 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
       await Navigator.push(
         context,
         CampusPageRoute<void>(
-          builder: (_) => MangaMigrationPage(runtime: runtime, service: service, book: book, incognito: widget.incognito),
+          builder: (_) => MangaMigrationPage(
+            runtime: runtime, service: service, book: book, incognito: widget.incognito,
+            onRouteChanged: widget.onRouteChanged,
+          ),
         ),
       );
     } catch (error, stack) {
@@ -165,8 +173,8 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
     }
   }
 
-  Future<void> _undo(MangaMigrationRecord record) async {
-    if (_busy) return;
+  Future<void> _undo(MangaMigrationRecord record, Future<_Groups> groups) async {
+    if (_busy || groups != _groups) return;
     final ok = await showCampusConfirm(
       context,
       title: '撤销迁移？',
@@ -174,7 +182,11 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
       action: '确认撤销',
       destructive: true,
     );
-    if (!mounted || !ok) return;
+    if (!mounted || !ok || !widget.active || _busy) return;
+    if (groups != _groups) {
+      showCampusToast(context, '迁移记录已刷新，请重新确认');
+      return;
+    }
     setState(() => _undoing = record);
     final service = widget.service;
     try {
@@ -192,28 +204,31 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
     }
   }
 
-  Widget _history(MangaMigrationRecord record) {
+  Widget _history(MangaMigrationRecord record, VoidCallback? undo) {
+    final text = Theme.of(context).textTheme;
     final time = record.migratedAt == 0
         ? null
         : formatCampusRelative(DateTime.fromMillisecondsSinceEpoch(record.migratedAt, isUtc: true).toIso8601String());
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.medium),
-      child: Row(
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: CampusGap.medium,
+        runSpacing: CampusGap.small,
         children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(record.title, style: Theme.of(context).textTheme.titleMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
-                Text(
-                  ['${record.fromSource} → ${record.toSource}', ?time].join('\n'),
-                  style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant),
-                ),
-              ],
-            ),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: CampusGap.tight,
+            children: [
+              BalancedText(record.title, style: text.titleMedium),
+              DotSeparatedText(
+                ['${record.fromSource} → ${record.toSource}', ?time].join(' · '),
+                style: text.bodyMedium,
+              ),
+            ],
           ),
-          const SizedBox(width: CampusGap.small),
-          mangaAction('撤销', CampusIcons.undo, _busy ? null : () => _undo(record), busy: _undoing == record),
+          mangaAction('撤销', CampusIcons.undo, undo, busy: _undoing == record),
         ],
       ),
     );
@@ -223,32 +238,36 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
   Widget build(BuildContext context) => FutureBuilder<_Groups>(
     future: _groups,
     builder: (context, snapshot) {
+      final loading = snapshot.connectionState != ConnectionState.done;
       final data = snapshot.data;
       if (data == null) {
         return mangaScrollPlaceholder(
           controller: widget.controller,
-          child: snapshot.hasError
+          child: !loading && snapshot.hasError
               ? CampusLoadError(message: '读取迁移记录失败', onRetry: _reload)
               : const CampusLoading(label: '读取中'),
         );
       }
-      Widget empty() => mangaActivityEmpty(
-        context,
-        CampusIcons.swapDevice,
-        '还没有可迁移的漫画',
-        subtitle: '将漫画加入书架后，可在这里更换图源',
-      );
       if (data.sources.isEmpty && data.history.isEmpty) {
-        return mangaScrollPlaceholder(controller: widget.controller, child: empty());
+        return mangaScrollPlaceholder(
+          controller: widget.controller,
+          child: mangaActivityEmpty(
+            context,
+            CampusIcons.swapDevice,
+            '还没有可迁移的漫画',
+            subtitle: '将漫画加入书架后，可在这里更换图源',
+          ),
+        );
       }
-      return CustomScrollView(
-        key: const PageStorageKey('manga-migration'),
-        controller: widget.controller,
-        physics: const AlwaysScrollableScrollPhysics(),
-        slivers: [
-          if (data.sources.isEmpty)
-            SliverToBoxAdapter(child: empty())
-          else
+      // 撤销写入已结束时，FutureBuilder 仍可能展示上一轮的记录。
+      final groups = _groups;
+      return CampusReloadGuard(
+        loading: loading,
+        child: CustomScrollView(
+          key: const PageStorageKey('manga-migration'),
+          controller: widget.controller,
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
             MangaBrowseSection<MangaSourceGroup>(
               title: '选择图源',
               items: data.sources,
@@ -261,19 +280,25 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
                 },
                 label: source.name,
                 summary: '${source.count} 本',
+                wrapSummary: true,
                 onTap: _busy ? null : () => _select(source),
                 trailing: _opening == source ? const CampusLoader(size: 20) : null,
               ),
             ),
-          MangaBrowseSection<MangaMigrationRecord>(
-            title: '最近迁移',
-            items: data.history,
-            keyOf: (item) => ValueKey(item.migrationId),
-            indent: CampusGap.large,
-            row: _history,
-          ),
-          const CampusScrollTail(),
-        ],
+            MangaBrowseSection<MangaMigrationRecord>(
+              title: '最近迁移',
+              items: data.history,
+              keyOf: (item) => ValueKey(item.migrationId),
+              indent: CampusGap.large,
+              // 分组卡会把移除的条目保留到退场动画结束，期间也不恢复撤销。
+              row: (record) => _history(
+                record,
+                loading || _busy || !data.history.contains(record) ? null : () => _undo(record, groups),
+              ),
+            ),
+            const CampusScrollTail(),
+          ],
+        ),
       );
     },
   );

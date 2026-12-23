@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:superxd/theme/campus_glass_press.dart';
 import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
+import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/glass_panel.dart';
@@ -107,6 +108,24 @@ class CampusGlassButtonSurface extends StatelessWidget {
       },
     );
   }
+}
+
+/// 顶栏刷新期间禁止重复提交，进度沿用玻璃圆钮的内圈。
+class CampusRefreshButton extends StatelessWidget {
+  const CampusRefreshButton({super.key, required this.label, required this.onPressed, this.busy = false});
+
+  final String label;
+  final VoidCallback? onPressed;
+  final bool busy;
+
+  @override
+  Widget build(BuildContext context) => CampusGlassCircleButton(
+    label: label,
+    size: 44,
+    busy: busy,
+    onPressed: busy ? null : onPressed,
+    icon: const CampusIcon(CampusIcons.sync),
+  );
 }
 
 // [人工决策-2026-12-21 18:24:22] 顶栏圆钮选中用激活色配白图标，禁用保留浅磨砂，忙碌时保留原图标并在内沿显示进度。

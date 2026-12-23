@@ -158,6 +158,7 @@ class _CinemaPageState extends State<CinemaPage> {
         child: FutureBuilder<void>(
           future: _ready,
           builder: (context, snapshot) {
+            if (snapshot.connectionState != ConnectionState.done) return const Center(child: CampusLoading(label: '正在准备', network: true, remote: '中转服务'));
             if (snapshot.hasError) {
               final error = snapshot.error;
               return CampusLoadError(
@@ -167,10 +168,15 @@ class _CinemaPageState extends State<CinemaPage> {
                 }),
               );
             }
-            if (snapshot.connectionState != ConnectionState.done) return const Center(child: CampusLoading(label: '正在准备', network: true, remote: '中转服务'));
             final passes = widget.runtime.passes;
-            if (passes != null && passes.locked(CinemaService.passId)) return _passCard(context, passes);
+            if (passes != null && passes.locked(CinemaService.passId)) {
+              // 门禁会卸载所有分段，已卸载的搜索与解析不会再回报忙完。
+              _busy.clear();
+              return _passCard(context, passes);
+            }
             final sections = _sections;
+            // 远程关闭的分段同样会被卸载，重新开放时不沿用它之前的忙碌状态。
+            if (_busy.isNotEmpty) _busy.retainAll(sections.map((section) => section.id));
             final shown = sections.where((section) => section.id == _picked).firstOrNull ?? sections.firstOrNull;
             final until = passes?.until(CinemaService.passId);
             return CinemaScope(
@@ -240,7 +246,6 @@ class _CinemaPageState extends State<CinemaPage> {
   }
 
   Widget _header(BuildContext context, List<ToolboxModule> sections, ToolboxModule? shown, DateTime? until) {
-    final busy = sections.any((section) => _busy.contains(section.id));
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -249,7 +254,7 @@ class _CinemaPageState extends State<CinemaPage> {
             values: sections,
             label: (section) => section.name,
             selected: shown,
-            onSelected: busy ? null : (section) => setState(() => _picked = section.id),
+            onSelected: _busy.isNotEmpty ? null : (section) => setState(() => _picked = section.id),
           ),
           const SizedBox(height: CampusGap.medium),
         ],

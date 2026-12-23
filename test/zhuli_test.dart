@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -23,8 +24,10 @@ import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
+import 'button_action_support.dart';
 import 'text_fit_support.dart';
 import 'toolbox_test_support.dart';
+import 'zhuli_test_support.dart';
 
 // 住理生活第一轮（人工决策见 lib/toolbox/life/zhuli/zhuli_service.dart 文件头）：协议、数据、会话与页面。数据全是合成的。
 
@@ -33,6 +36,9 @@ const _phone = '13800000001', _other = '13800000002', _password = '123456';
 // 内存里的假住理：按路径回合成数据，data 照真实服务端写成 base64；记下每次请求的路径与参数。
 class _FakeZhuli {
   final requests = <Uri>[];
+  ZhuliReadRetry? retryRead;
+  Completer<void>? holdResponse;
+  var couponTotal = 1;
   final passwords = {_phone: _password, _other: '654321'};
   var sessionCounter = 0;
   // 当前有效的身份码（换了就让旧的回 login_timeout）。
@@ -53,6 +59,8 @@ class _FakeZhuli {
 
   late final client = MockClient((request) async {
     requests.add(request.url);
+    if (retryRead?.path == request.url.path) await retryRead!.respond();
+    if (holdResponse case final gate?) await gate.future;
     final query = request.url.queryParameters;
     Map<String, Object?> ok(Object? data) => {'result': true, 'data': zhuliBase64(jsonEncode(data)), 'msg': null};
     Map<String, Object?> fail(String? code, [String? message]) => {'result': false, 'err_msg': code, 'msg': message, 'data': {}};
@@ -75,7 +83,7 @@ class _FakeZhuli {
         '/webapi/v1/app_setting/get_config' => ok({'consume_order_display_cut_enable': 1, 'consume_order_display_cut_days': 30}),
         '/webapi/v1/consume/get_staff_last_record' => noRecord ? fail('error_record_not_exist') : ok(null),
         '/webapi/v1/cash_coupon/list_staff_cash_coupon_app' => ok(query['is_blance'] == '1'
-            ? {'rows': [{'id': 'Q1', 'cash_coupon_name': '合成券', 'balance': 176.35, 'total_money': 280.0, 'use_limit': 'bath', 'use_order': 0, 'start_at': '2026-09-30 11:37:49', 'expire_at': '2028-09-19 11:37:49', 'status': null, 'is_blance': null}], 'total_count': 1}
+            ? {'rows': [{'id': 'Q1', 'cash_coupon_name': '合成券', 'balance': 176.35, 'total_money': 280.0, 'use_limit': 'bath', 'use_order': 0, 'start_at': '2026-09-30 11:37:49', 'expire_at': '2028-09-19 11:37:49', 'status': null, 'is_blance': null}], 'total_count': couponTotal}
             : {'rows': <Object>[], 'total_count': 0}),
         '/webapi/v1/cash_coupon/list_staff_cash_coupon_record' => ok({'rows': [{'coupon_balance': 176.35, 'create_at': '2026-11-22 13:39:58', 'value': -0.14, 'consume_record_id': 'C0', 'consume_type': 'bath'}], 'total_count': 1}),
         '/webapi/v1/consume/list_record_by_staffid' => ok(consume.where((record) => (record['create_at']! as String).compareTo(query['end']!) < 0).take(20).toList()),
@@ -430,16 +438,27 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('优惠券：三栏、券上写余额面额适用与先后，点开按月看抵扣记录', (tester) async {
+    testWidgets('优惠券：三栏与券信息，按月抵扣记录首读失败后重试恢复', (tester) async {
       await tester.runAsync(() => service.signIn(_phone, _password));
+      fake.couponTotal = 2;
       await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ZhuliCouponsPage(service: service, phone: _phone)));
       await _settle(tester);
       expect(find.text('合成券'), findsOneWidget);
+      fake.holdResponse = Completer<void>();
+      await tapBusyButton(tester);
+      fake.couponTotal = 1;
+      fake.holdResponse!.complete();
+      await _settle(tester);
+      expect(find.text('加载更多'), findsNothing);
       // 说明行按「 · 」分项排（DotSeparatedText），按整句找。
       expect(find.byWidgetPredicate((widget) => widget is DotSeparatedText && widget.text == '面额 ¥280.00 · 适用洗浴 · 优先用券'), findsOneWidget);
+      final records = ZhuliReadRetry('/webapi/v1/cash_coupon/list_staff_cash_coupon_record');
+      fake.retryRead = records;
       await tester.tap(find.text('合成券'));
       await _settle(tester);
       expect(find.text('合成券的抵扣记录'), findsOneWidget);
+      await records.retry(tester);
+      await _settle(tester);
       expect(find.text('-0.14'), findsOneWidget);
       expect(find.text('余 176.35'), findsOneWidget);
       expect(fake.requests.last.queryParameters['date'], matches(RegExp(r'^\d{4}-\d{2}$')));
@@ -452,7 +471,7 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('订单：消费单按项目配置的天数查、用上一页最后一条的时刻翻页；充值单按页翻到底；点一条看详情', (tester) async {
+    testWidgets('订单：消费单按项目配置的天数查、用上一页最后一条的时刻翻页；充值单按页翻到底；消费详情首读重试', (tester) async {
       await tester.runAsync(() => service.signIn(_phone, _password));
       await tester.binding.setSurfaceSize(const Size(400, 3000));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -462,15 +481,21 @@ void main() {
       final first = fake.requests.lastWhere((uri) => uri.path == '/webapi/v1/consume/list_record_by_staffid').queryParameters;
       final start = DateTime.parse('${first['start']!.replaceFirst(' ', 'T')}+08:00'), end = DateTime.parse('${first['end']!.replaceFirst(' ', 'T')}+08:00');
       expect(end.difference(start).inDays, 30);
-      await tester.tap(find.text('加载更多'));
+      fake.holdResponse = Completer<void>();
+      await tapBusyButton(tester);
+      fake.holdResponse!.complete();
       await _settle(tester);
       expect(findDotted('洗浴 · 合成房间'), findsNWidgets(25));
       expect(find.text('加载更多'), findsNothing);
       expect(fake.requests.lastWhere((uri) => uri.path == '/webapi/v1/consume/list_record_by_staffid').queryParameters['end'], fake.consume[19]['create_at']);
 
+      final details = ZhuliReadRetry('/webapi/v1/staff/get_bill_detail_by_id');
+      fake.retryRead = details;
       await tester.tap(findDotted('洗浴 · 合成房间').first);
       await _settle(tester);
       expect(find.text('消费详情'), findsOneWidget);
+      await details.retry(tester);
+      await _settle(tester);
       expect(findDotted('2.34 升 · 21 秒'), findsOneWidget);
       expect(find.text('¥5.00'), findsOneWidget);
       expect(find.text('券 ¥0.14'), findsOneWidget);
@@ -498,7 +523,9 @@ void main() {
       await tester.tap(find.text('忘记密码'));
       await _settle(tester);
       expect(find.text('找回密码'), findsOneWidget);
-      await tester.tap(find.text('获取验证码'));
+      fake.holdResponse = Completer<void>();
+      await tapBusyButton(tester, label: '获取验证码', busyLabel: '发送中');
+      fake.holdResponse!.complete();
       await _settle(tester);
       expect(find.textContaining('秒后重发'), findsOneWidget);
       expect(fake.requests.last.queryParameters['phone'], _phone);

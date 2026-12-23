@@ -449,9 +449,11 @@ class _ZoomStep extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Semantics(
+    container: true,
     button: true,
     selected: selected,
     label: '拉近到 ${zoom.round()} 倍',
+    onTap: onPressed,
     excludeSemantics: true,
     child: GestureDetector(
       onTap: onPressed,

@@ -19,8 +19,9 @@ const SETTINGS_CHANNEL = 'superxd/location_settings';
 
 /**
  * HarmonyOS LocationKit bridge (`superxd/location` + `superxd/location_settings`):
- * Single-shot foreground WGS-84 fix for Pangguai store/order verification and
- * deep-link into HarmonyOS system location settings.
+ * Single-shot foreground WGS-84 fix (with optional accuracy priority & meter accuracy)
+ * for Pangguai store/order verification and Chaoxing check-in map, plus deep-link
+ * into HarmonyOS system location settings.
  */
 export class SuperXdLocationPlugin implements FlutterPlugin {
   private locationChannel: MethodChannel | null = null;
@@ -75,8 +76,12 @@ export class SuperXdLocationPlugin implements FlutterPlugin {
 
     const rawTimeout = (call.argument('timeoutMs') as number | null) ?? 10000;
     const timeoutMs = Math.min(Math.max(Math.round(rawTimeout), 1000), 15000);
+    const rawPriority = call.argument('priority') as string | null;
+    const locatingPriority = rawPriority === 'accuracy'
+      ? geoLocationManager.LocatingPriority.PRIORITY_ACCURACY
+      : geoLocationManager.LocatingPriority.PRIORITY_LOCATING_SPEED;
     const request: geoLocationManager.SingleLocationRequest = {
-      locatingPriority: geoLocationManager.LocatingPriority.PRIORITY_LOCATING_SPEED,
+      locatingPriority,
       locatingTimeoutMs: timeoutMs,
     };
 
@@ -85,6 +90,8 @@ export class SuperXdLocationPlugin implements FlutterPlugin {
         const out = new Map<string, Object>();
         out.set('latitude', loc.latitude);
         out.set('longitude', loc.longitude);
+        const accuracy = Number.isFinite(loc.accuracy) && loc.accuracy >= 0 ? loc.accuracy : 0;
+        out.set('accuracy', accuracy);
         result.success(out);
       }).catch((err: BusinessError) => {
         hilog.warn(0x0000, TAG, 'getCurrentLocation failed code=%{public}d', err.code);
@@ -100,6 +107,8 @@ export class SuperXdLocationPlugin implements FlutterPlugin {
       const be = err as BusinessError;
       if (be.code === 201) {
         result.error('denied', '未授予位置权限', null);
+      } else if (be.code === 3301100) {
+        result.error('disabled', '系统定位开关未开启', null);
       } else {
         result.error('unavailable', '定位服务暂不可用', null);
       }

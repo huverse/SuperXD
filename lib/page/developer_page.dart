@@ -322,6 +322,15 @@ class _DeveloperPageState extends State<DeveloperPage> {
 // 查看页的一行：时刻、全文与出现次数（「错误」按种类汇总时大于 1）。
 typedef _LogEntry = ({DateTime time, String text, int count});
 
+// FutureBuilder 换请求时沿用上次的快照。按切段代次隔离，快速切回也要等新列表。
+class _LogSnapshot {
+  _LogSnapshot(this.segmentRevision, this.records);
+
+  final int segmentRevision;
+  final List<_LogEntry> records;
+  final expanded = <_LogEntry>{};
+}
+
 // 查看日志：最新的在上，可在「全部」（开发者模式日志）与「错误」（平时也记的错误记录，按种类汇总、写出现几次）之间切换、按内容搜索；点一条展开全文，可复制。
 class DeveloperLogPage extends StatefulWidget {
   const DeveloperLogPage({super.key, required this.logs});
@@ -334,15 +343,22 @@ class DeveloperLogPage extends StatefulWidget {
 class _DeveloperLogPageState extends State<DeveloperLogPage> {
   final _search = TextEditingController();
   bool _errorsOnly = false;
-  late Future<List<_LogEntry>> _records = _load();
-  final _expanded = <_LogEntry>{};
+  int _segmentRevision = 0;
+  late Future<_LogSnapshot> _records = _load();
 
-  Future<List<_LogEntry>> _load() async => _errorsOnly
-      ? [for (final kind in await widget.logs.errorKinds()) (time: kind.last, text: kind.text, count: kind.count)]
-      : [for (final record in await widget.logs.recent(errorsOnly: false)) (time: record.time, text: record.text, count: 1)];
+  Future<_LogSnapshot> _load() async {
+    final revision = _segmentRevision;
+    final records = _errorsOnly
+        ? [for (final kind in await widget.logs.errorKinds()) (time: kind.last, text: kind.text, count: kind.count)]
+        : [for (final record in await widget.logs.recent(errorsOnly: false)) (time: record.time, text: record.text, count: 1)];
+    return _LogSnapshot(revision, records);
+  }
 
-  void _reload() => setState(() {
-    _expanded.clear();
+  void _reload([bool? errorsOnly]) => setState(() {
+    if (errorsOnly != null && errorsOnly != _errorsOnly) {
+      _errorsOnly = errorsOnly;
+      _segmentRevision++;
+    }
     _records = _load();
   });
 
@@ -359,13 +375,14 @@ class _DeveloperLogPageState extends State<DeveloperLogPage> {
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<List<_LogEntry>>(
+  Widget build(BuildContext context) => FutureBuilder<_LogSnapshot>(
     future: _records,
     builder: _scaffold,
   );
 
-  Widget _scaffold(BuildContext context, AsyncSnapshot<List<_LogEntry>> snapshot) {
-    final reading = snapshot.connectionState == ConnectionState.waiting;
+  Widget _scaffold(BuildContext context, AsyncSnapshot<_LogSnapshot> snapshot) {
+    final reading = snapshot.connectionState != ConnectionState.done;
+    final data = snapshot.data?.segmentRevision == _segmentRevision ? snapshot.data : null;
     final colors = CampusPalette.of(context);
     return Scaffold(
       appBar: AppBar(
@@ -374,12 +391,10 @@ class _DeveloperLogPageState extends State<DeveloperLogPage> {
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 12),
-            child: CampusGlassCircleButton(
+            child: CampusRefreshButton(
               label: '刷新',
-              size: 44,
-              busy: reading && snapshot.hasData,
+              busy: reading && data != null,
               onPressed: reading ? null : _reload,
-              icon: const CampusIcon(CampusIcons.sync),
             ),
           ),
         ],
@@ -391,34 +406,31 @@ class _DeveloperLogPageState extends State<DeveloperLogPage> {
             values: const [false, true],
             label: (errorsOnly) => errorsOnly ? '错误' : '全部',
             selected: _errorsOnly,
-            onSelected: (errorsOnly) {
-              _errorsOnly = errorsOnly;
-              _reload();
-            },
+            onSelected: _reload,
           ),
         ),
         Padding(padding: const EdgeInsets.fromLTRB(16, 12, 16, 4), child: CampusSearchField(controller: _search, hint: '搜索模块或内容')),
         Expanded(child: ListenableBuilder(
           listenable: _search,
           builder: (context, _) {
+            if (!reading && snapshot.hasError) return CampusLoadError(message: '日志读取没完成', onRetry: _reload);
+            if (data == null) return const Center(child: CampusLoading(label: '正在读取'));
             final query = _search.text.trim();
             // 不分大小写的正则直接找：每按一个键都要把上千条（不少带堆栈）过一遍，比逐条转小写再找快一倍以上，没找到时快得更多。
             final pattern = query.isEmpty ? null : RegExp(RegExp.escape(query), caseSensitive: false);
-            if (snapshot.hasError) return CampusLoadError(message: '日志读取没完成', onRetry: _reload);
-            final records = snapshot.data;
-            if (records == null) return const Center(child: CampusLoading(label: '正在读取'));
+            final records = data.records;
             final shown = pattern == null ? records : [for (final record in records) if (pattern.hasMatch(record.text)) record];
             if (shown.isEmpty) return Center(child: Text(records.isEmpty ? '还没有日志' : '没有匹配的日志', style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant)));
-            return CampusScrollFade(child: ListView.builder(
+            return CampusReloadGuard(loading: reading, child: CampusScrollFade(child: ListView.builder(
               padding: campusScrollPadding(context, const EdgeInsets.fromLTRB(16, 8, 16, 16)),
               itemCount: shown.length,
               itemBuilder: (context, index) {
                 final record = shown[index];
-                final open = _expanded.contains(record);
+                final open = data.expanded.contains(record);
                 return InkWell(
                   borderRadius: BorderRadius.circular(CampusGap.medium),
                   onTap: () => setState(() {
-                    if (!_expanded.remove(record)) _expanded.add(record);
+                    if (!data.expanded.remove(record)) data.expanded.add(record);
                   }),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(vertical: 8),
@@ -444,7 +456,7 @@ class _DeveloperLogPageState extends State<DeveloperLogPage> {
                   ),
                 );
               },
-            ));
+            )));
           },
         )),
       ])))),

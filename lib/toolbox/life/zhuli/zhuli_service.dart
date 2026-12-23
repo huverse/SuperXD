@@ -32,6 +32,86 @@ class ZhuliService implements ToolboxService {
   final _sessions = <String, ZhuliSession>{};
   final _logins = <String, Future<ZhuliSession>>{};
 
+  // 同一账号的充值共用一个待查位置，买券按商品区分。跨页面只留核对所需的信息，不保留支付串。
+  final _pending = <(String, String?), ZhuliReceipt>{};
+  // 同商品重购和同额充值也各有独立回执。核对结束后只留订单号和回执标识，随账号清理。
+  final _orderOwners = <(String, String), Object>{};
+
+  ZhuliReceipt? pendingPayment(String phone, String? goodsId) => _pending[(phone, goodsId)];
+
+  Map<String?, ZhuliReceipt> pendingPayments(String phone) => {
+    for (final entry in _pending.entries)
+      if (entry.key.$1 == phone) entry.key.$2: entry.value,
+  };
+
+  ZhuliReceipt rememberPayment(String phone, String? goodsId, ZhuliReceipt receipt) =>
+      _pending.putIfAbsent((phone, goodsId), () {
+        final orderId = receipt.orderId;
+        if (orderId != null) _orderOwners.putIfAbsent((phone, orderId), () => receipt._identity);
+        return receipt;
+      });
+
+  bool bindPaymentOrder(String phone, String? goodsId, ZhuliReceipt receipt, String orderId) {
+    if (!identical(pendingPayment(phone, goodsId), receipt)) return false;
+    if (receipt.orderId != null) return receipt.orderId == orderId && ownsPaymentOrder(phone, receipt);
+    // 同账号另有在途或丢失回复的建单时，不能按回复先后分配订单号。
+    if (_pending.entries.any((entry) => entry.key.$1 == phone && !identical(entry.value, receipt) && entry.value.orderId == null)) return false;
+    final owner = _orderOwners.putIfAbsent((phone, orderId), () => receipt._identity);
+    if (!identical(owner, receipt._identity)) return false;
+    receipt._orderId = orderId;
+    return true;
+  }
+
+  // 查单前再次核对，防止外部恢复或旧页面把同一终态交给两笔回执。
+  bool ownsPaymentOrder(String phone, ZhuliReceipt receipt) {
+    final orderId = receipt.orderId;
+    return orderId != null && identical(_orderOwners[(phone, orderId)], receipt._identity);
+  }
+
+  // 请求发出前占住这笔。离开页面时仍收尾，账号已移除时晚回的结果不能重新登记。
+  ({ZhuliReceipt receipt, Future<ZhuliPayOrder> order})? createPayment(String phone, String? goodsId, int cents) {
+    if (pendingPayment(phone, goodsId) != null) return null;
+    final receipt = rememberPayment(phone, goodsId, ZhuliReceipt._placing(cents));
+    return (receipt: receipt, order: _createOrder(phone, goodsId, receipt));
+  }
+
+  Future<ZhuliPayOrder> _createOrder(String phone, String? goodsId, ZhuliReceipt receipt) async {
+    var mayHaveOrder = false;
+    try {
+      final order = await run(phone, (session) async {
+        if (!identical(pendingPayment(phone, goodsId), receipt)) throw const ZhuliException(ZhuliFailure.notSignedIn, '请重新登录');
+        // 每次建单独立判定。明确拒绝后重登仍占住回执，直到真正重放才可能有新单。
+        mayHaveOrder = true;
+        try {
+          return await (goodsId == null ? client.recharge(session, receipt.cents) : client.buyCoupon(session, goodsId));
+        } on ZhuliException catch (error) {
+          const refused = {ZhuliFailure.sessionExpired, ZhuliFailure.notSignedIn, ZhuliFailure.captchaRequired, ZhuliFailure.rejected, ZhuliFailure.blocked};
+          if (refused.contains(error.failure)) mayHaveOrder = false;
+          rethrow;
+        }
+      });
+      if (order.cents != receipt.cents) {
+        // 内外单号一致但金额不符，隔离该号且不覆盖已有归属。退出后迟到的回复不能写回。
+        if (identical(pendingPayment(phone, goodsId), receipt)) _orderOwners.putIfAbsent((phone, order.orderId), Object.new);
+        throw const ZhuliException(ZhuliFailure.invalidResponse, '付款金额不一致');
+      }
+      if (!bindPaymentOrder(phone, goodsId, receipt, order.orderId)) {
+        throw const ZhuliException(ZhuliFailure.invalidResponse, '付款订单号与原单冲突');
+      }
+      return order;
+    } finally {
+      if (!mayHaveOrder) finishPayment(phone, goodsId, receipt);
+      receipt._placing?.complete();
+      receipt._placing = null;
+    }
+  }
+
+  void finishPayment(String phone, String? goodsId, ZhuliReceipt receipt) {
+    if (!identical(pendingPayment(phone, goodsId), receipt)) return;
+    if (receipt.orderId != null && !ownsPaymentOrder(phone, receipt)) return;
+    _pending.remove((phone, goodsId));
+  }
+
   // 子模块 id：路由（/toolbox/life/zhuli）、服务与同意记录共用，发出后不改。
   static const serviceId = 'life.zhuli';
   // 第一次登录前的同意说明的版本，说明有实质变化就加一档。
@@ -47,8 +127,12 @@ class ZhuliService implements ToolboxService {
   Future<ZhuliSession> signIn(String phone, String password, {String captcha = ''}) async {
     final state = await vault.load();
     final session = await client.login(phone, password, deviceToken: state.device, captcha: captcha);
-    final accounts = [ZhuliCredential(phone: phone, password: password), ...state.accounts.where((account) => account.phone != phone)];
-    await vault.save(ZhuliVaultState(accounts: accounts.take(zhuliAccountLimit).toList(), active: phone, device: state.device));
+    final accounts = [ZhuliCredential(phone: phone, password: password), ...state.accounts.where((account) => account.phone != phone)].take(zhuliAccountLimit).toList();
+    await vault.save(ZhuliVaultState(accounts: accounts, active: phone, device: state.device));
+    final retained = {for (final account in accounts) account.phone};
+    _pending.removeWhere((key, _) => !retained.contains(key.$1));
+    _orderOwners.removeWhere((key, _) => !retained.contains(key.$1));
+    _sessions.removeWhere((key, _) => !retained.contains(key));
     _sessions[phone] = session;
     return session;
   }
@@ -64,6 +148,8 @@ class ZhuliService implements ToolboxService {
     final accounts = [for (final account in state.accounts) if (account.phone != phone) account];
     await vault.save(ZhuliVaultState(accounts: accounts, active: state.active == phone ? accounts.firstOrNull?.phone : state.active, device: state.device));
     _sessions.remove(phone);
+    _pending.removeWhere((key, _) => key.$1 == phone);
+    _orderOwners.removeWhere((key, _) => key.$1 == phone);
   }
 
   // 带着这个账号的会话做一次请求：还没有会话先用记着的密码登录；会话过期（login_timeout，或别处登录换掉了签名密钥回 api_sign_error）自动重登一次再重放这一次
@@ -114,13 +200,31 @@ class ZhuliService implements ToolboxService {
   }
 
   @override
-  Future<void> close() async => client.close();
+  Future<void> close() async {
+    _pending.clear();
+    _orderOwners.clear();
+    client.close();
+  }
 
   // 清除数据：删掉安全存储里本工具的全部账号与密码、本机的设备列表（住理那边的账号、余额与订单都不动），内存里的会话一并丢掉。
   @override
   Future<void> clearData() async {
     _sessions.clear();
     await vault.deleteAll();
+    _pending.clear();
+    _orderOwners.clear();
     await devices.deleteAll();
   }
+}
+
+// 每笔独立，旧回调不能结束新一笔。建单结束仍无可信订单号时只引导核对已有订单。
+class ZhuliReceipt {
+  ZhuliReceipt(String orderId, this.cents) : _orderId = orderId;
+  ZhuliReceipt._placing(this.cents) : _placing = Completer<void>();
+  final _identity = Object();
+  Completer<void>? _placing;
+  Future<void>? get placing => _placing?.future;
+  String? _orderId;
+  String? get orderId => _orderId;
+  final int cents;
 }

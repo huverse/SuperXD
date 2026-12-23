@@ -216,12 +216,12 @@ class _ZhuliPageState extends State<ZhuliPage> {
         child: FutureBuilder<void>(
           future: _ready,
           builder: (context, snapshot) {
+            if (snapshot.connectionState != ConnectionState.done) return const Center(child: CampusLoading(label: '正在准备'));
             if (snapshot.hasError) {
               return CampusLoadError(message: '住理生活暂未就绪', onRetry: () => setState(() {
                 _ready = _initialize();
               }));
             }
-            if (snapshot.connectionState != ConnectionState.done) return const Center(child: CampusLoading(label: '正在准备'));
             final phone = _phone;
             if (phone == null) {
               return ListView(
@@ -296,9 +296,16 @@ class _ZhuliPageState extends State<ZhuliPage> {
   Widget _walletCard(BuildContext context) {
     final palette = CampusPalette.of(context);
     final profile = _profile, coupons = _coupons;
+    final phone = _phone!;
+    final pending = ZhuliPendingButton(service: _service, phone: phone, onClose: () => unawaited(_load()));
     if (profile == null || coupons == null) {
-      if (_error case final error?) return CampusLoadError(message: error, onRetry: () => unawaited(_load()));
-      return const CampusSurface(child: CampusLoading(label: '正在读取账户', inline: true, network: true, remote: '住理生活'));
+      return Column(children: [
+        if (_error case final error?)
+          CampusLoadError(message: error, onRetry: () => unawaited(_load()))
+        else
+          const CampusSurface(child: CampusLoading(label: '正在读取账户', inline: true, network: true, remote: '住理生活')),
+        pending,
+      ]);
     }
     Widget amount(String label, int cents, String? note) => Expanded(
       child: Column(
@@ -315,7 +322,6 @@ class _ZhuliPageState extends State<ZhuliPage> {
       await Navigator.of(context).push<void>(CampusPageRoute(builder: (_) => page()));
       if (mounted) unawaited(_load());
     }
-    final phone = _phone!;
     return CampusSurface(
       padding: const EdgeInsets.all(20),
       child: Column(
@@ -340,6 +346,7 @@ class _ZhuliPageState extends State<ZhuliPage> {
               ],
             ),
           ],
+          pending,
         ],
       ),
     );

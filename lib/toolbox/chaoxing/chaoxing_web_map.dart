@@ -10,6 +10,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/china_coordinates.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_map_view.dart';
 
@@ -152,6 +153,197 @@ void _quietly(Future<void> future, String action) => unawaited(
   }),
 );
 
+// 把鸿蒙原生 superxd/location 返回的 WGS-84 坐标校验并换算为 GCJ-02；非法值整条丢掉。
+ChaoxingMapFix? chaoxingOhosFix(Object? raw) {
+  if (raw is! Map) return null;
+  final latitude = _within(raw['latitude'], -90, 90);
+  final longitude = _within(raw['longitude'], -180, 180);
+  if (latitude == null || longitude == null) return null;
+  final rawAccuracy = raw['accuracy'];
+  final double accuracy;
+  if (rawAccuracy == null) {
+    accuracy = 0;
+  } else {
+    final parsed = _within(rawAccuracy, 0, 100000);
+    if (parsed == null) return null;
+    accuracy = parsed;
+  }
+  final converted = wgs84ToGcj02(latitude, longitude);
+  return (point: (latitude: converted.latitude, longitude: converted.longitude), accuracy: accuracy);
+}
+
+// 鸿蒙端 webview_flutter_harmonyos 隔离在 ohos 覆盖包内，主仓不直接依赖它，
+// 网页内 navigator.geolocation 会被插件默认以 code=1 拒绝。
+// 改为复用应用自带的 superxd/location（@kit.LocationKit）：先快速取点，粗定位时补一次高精度细化。
+@visibleForTesting
+final class ChaoxingOhosLocator {
+  ChaoxingOhosLocator({
+    required this.onFix,
+    this.onFailed,
+    MethodChannel? channel,
+    this.fastTimeoutMs = 10000,
+    this.refineTimeoutMs = 15000,
+    bool initiallyForeground = true,
+  }) : _channel = channel ?? const MethodChannel('superxd/location'),
+       _inForeground = initiallyForeground;
+
+  static const _preciseThresholdMeters = 20.0;
+
+  final ValueChanged<ChaoxingMapFix> onFix;
+  final ValueChanged<String>? onFailed;
+  final MethodChannel _channel;
+  final int fastTimeoutMs;
+  final int refineTimeoutMs;
+
+  bool _active = false;
+  bool _inForeground;
+  bool _inFlight = false;
+  bool _retryOnComplete = false;
+  bool _disposed = false;
+  int _generation = 0;
+  ChaoxingMapFix? _roundFix;
+  bool _roundFailed = false;
+
+  Future<void> start() {
+    if (_disposed) return Future<void>.value();
+    _active = true;
+    // 前后台状态只由生命周期维护；后台到达的定位意图先使旧代次失效并暂存，回到前台后再发起，避免后台定位。
+    if (!_inForeground) {
+      _generation++;
+      _inFlight = false;
+      _roundFix = null;
+      _roundFailed = false;
+      _retryOnComplete = false;
+      return Future<void>.value();
+    }
+    // 仅当本轮尚未拿到任何点且快速定位仍在途时合并重复触发；
+    // 已完成或已拿到点（含细化中）时启动新一轮并重置精度基准，避免主动重新定位复用旧坐标。
+    if (_inFlight && _roundFix == null) return Future<void>.value();
+    _roundFix = null;
+    _roundFailed = false;
+    _retryOnComplete = false;
+    return _run(preserveBest: false);
+  }
+
+  void onBackgrounded() {
+    _inForeground = false;
+  }
+
+  void onResumed() {
+    if (_disposed) return;
+    _inForeground = true;
+    if (!_active) return;
+    if (_inFlight) {
+      // 在途期间回到前台：记一次待补发，旧请求若失败或仍未拿准，收尾后立刻重取。
+      _retryOnComplete = true;
+      return;
+    }
+    final current = _roundFix;
+    if (!_roundFailed && current != null && current.accuracy > 0 && current.accuracy <= _preciseThresholdMeters) {
+      return;
+    }
+    _retryOnComplete = false;
+    unawaited(_run(preserveBest: true));
+  }
+
+  Future<void> _run({required bool preserveBest}) async {
+    _inFlight = true;
+    final generation = ++_generation;
+    final baseline = preserveBest ? _roundFix : null;
+    var retry = false;
+    try {
+      final first = await _request(priority: 'speed', timeoutMs: fastTimeoutMs);
+      if (_disposed || generation != _generation) return;
+      final fastFix = first.fix;
+      if (fastFix == null) {
+        if (baseline == null) _roundFix = null;
+        _roundFailed = true;
+        if (_retryOnComplete && _inForeground && _active) {
+          _retryOnComplete = false;
+          retry = true;
+          return;
+        }
+        // 后台失败不提前清除页面选点意图，等回到前台由 onResumed() 自动补发。
+        if (baseline == null && _inForeground) onFailed?.call(first.error ?? 'unavailable');
+        return;
+      }
+      final acceptFirst = baseline == null || chaoxingAccuracyImproved(fastFix.accuracy, baseline.accuracy);
+      final bestAfterFast = acceptFirst ? fastFix : baseline;
+      if (acceptFirst) {
+        _roundFix = fastFix;
+        _roundFailed = false;
+        onFix(fastFix);
+      }
+      final precise = bestAfterFast.accuracy > 0 && bestAfterFast.accuracy <= _preciseThresholdMeters;
+      if (precise) {
+        _retryOnComplete = false;
+        return;
+      }
+      // 仅在前台发起高精度细化，后台返回粗定位时等回到前台再补；
+      // 此处保留 _retryOnComplete 直至本轮细化结束，确保细化失败或仍未拿准时可消费一次恢复补发。
+      if (!_inForeground) return;
+      final refined = await _request(priority: 'accuracy', timeoutMs: refineTimeoutMs);
+      if (_disposed || generation != _generation) return;
+      final accurateFix = refined.fix;
+      if (accurateFix != null && chaoxingAccuracyImproved(accurateFix.accuracy, bestAfterFast.accuracy)) {
+        _roundFix = accurateFix;
+        _roundFailed = false;
+        onFix(accurateFix);
+        if (accurateFix.accuracy > 0 && accurateFix.accuracy <= _preciseThresholdMeters) {
+          _retryOnComplete = false;
+          return;
+        }
+      }
+      if (_retryOnComplete && _inForeground && _active) {
+        _retryOnComplete = false;
+        retry = true;
+      }
+    } finally {
+      if (generation == _generation) {
+        _inFlight = false;
+        if (retry && !_disposed && _active && _inForeground) {
+          unawaited(_run(preserveBest: true));
+        }
+      }
+    }
+  }
+
+  Future<({ChaoxingMapFix? fix, String? error})> _request({required String priority, required int timeoutMs}) async {
+    try {
+      final raw = await _channel.invokeMapMethod<String, Object?>('current', {
+        'timeoutMs': timeoutMs,
+        'priority': priority,
+      });
+      final fix = chaoxingOhosFix(raw);
+      if (fix == null) {
+        campusLog('[ChaoxingMap] action=locate errorType=invalid_fix');
+        return (fix: null, error: 'invalid_fix');
+      }
+      return (fix: fix, error: null);
+    } on PlatformException catch (error) {
+      campusLog('[ChaoxingMap] action=locate errorType=${error.code}');
+      return (fix: null, error: error.code);
+    } catch (error, stack) {
+      campusLog('[ChaoxingMap] action=locate errorType=${error.runtimeType}\n$stack');
+      return (fix: null, error: 'unavailable');
+    }
+  }
+
+  void cancel() {
+    _active = false;
+    _inFlight = false;
+    _retryOnComplete = false;
+    _roundFix = null;
+    _roundFailed = false;
+    _generation++;
+  }
+
+  void dispose() {
+    _disposed = true;
+    cancel();
+  }
+}
+
 // 生产用的地图：内嵌网页装内置页面（assets/chaoxing_map/map.html），页面里跑高德 JS API 2.0。
 class ChaoxingWebMap implements ChaoxingMapBackend {
   const ChaoxingWebMap();
@@ -183,6 +375,15 @@ class _WebMapEngine with WidgetsBindingObserver implements ChaoxingMapEngine {
       _quietly(platform.setGeolocationEnabled(true), 'geolocation_setup');
       _quietly(platform.setGeolocationPermissionsPromptCallbacks(onShowPrompt: _allowGeolocation), 'geolocation_setup');
     }
+    if (campusIsOhos) {
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      final inForeground = lifecycle == null || lifecycle == AppLifecycleState.resumed || lifecycle == AppLifecycleState.inactive;
+      _ohosLocator = ChaoxingOhosLocator(
+        onFix: _applyFix,
+        onFailed: _onLocateFailed,
+        initiallyForeground: inForeground,
+      );
+    }
     WidgetsBinding.instance.addObserver(this);
     unawaited(_load());
   }
@@ -190,6 +391,7 @@ class _WebMapEngine with WidgetsBindingObserver implements ChaoxingMapEngine {
   final _controller = WebViewController();
   final Color _background;
   final ChaoxingMapListener _listener;
+  ChaoxingOhosLocator? _ohosLocator;
   ChaoxingMapPoint _center;
   double _zoom;
   ChaoxingMapPoint? _marker;
@@ -227,7 +429,7 @@ class _WebMapEngine with WidgetsBindingObserver implements ChaoxingMapEngine {
     _run(_rangeScript());
     if (_here != null) _run(_hereScript());
     if (_satellite) _run(_satelliteScript());
-    if (_locating) _run(_locateScript);
+    if (_locating && _ohosLocator == null) _run(_locateScript);
   }
 
   // 只有内置页面这一帧算加载失败；图块这类子资源失败不管（地图自己会留空白、再拖动时重取）。
@@ -254,7 +456,27 @@ class _WebMapEngine with WidgetsBindingObserver implements ChaoxingMapEngine {
   // 系统定位关着时网页的定位停在出错上，不会自己恢复（原生地图的定位图层会）：回到前台时重新开始，去系统设置打开定位回来就能接着取到。
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_ohosLocator case final locator?) {
+      if (state == AppLifecycleState.resumed) {
+        locator.onResumed();
+      } else if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+        locator.onBackgrounded();
+      }
+      return;
+    }
     if (state == AppLifecycleState.resumed && _locating) _run(_locateScript);
+  }
+
+  void _applyFix(ChaoxingMapFix fix) {
+    if (_disposed) return;
+    _here = fix.point;
+    _run(_hereScript());
+    _listener.onFix(fix);
+  }
+
+  void _onLocateFailed(String code) {
+    if (_disposed) return;
+    _listener.onLocateFailed?.call(code);
   }
 
   void _onMessage(String raw) {
@@ -275,9 +497,7 @@ class _WebMapEngine with WidgetsBindingObserver implements ChaoxingMapEngine {
       // 换好的交回网页画当前位置的点（原生地图时定位图层自己画）。
       case ChaoxingMapLocated(:final latitude, :final longitude, :final accuracy):
         final converted = wgs84ToGcj02(latitude, longitude);
-        _here = (latitude: converted.latitude, longitude: converted.longitude);
-        _run(_hereScript());
-        _listener.onFix((point: _here!, accuracy: accuracy));
+        _applyFix((point: (latitude: converted.latitude, longitude: converted.longitude), accuracy: accuracy));
       case ChaoxingMapLocateFailed(:final code):
         campusLog('[ChaoxingMap] action=locate result=error code=$code');
       case ChaoxingMapBlocked(:final host):
@@ -322,7 +542,17 @@ class _WebMapEngine with WidgetsBindingObserver implements ChaoxingMapEngine {
   @override
   void locate() {
     _locating = true;
-    _run(_locateScript);
+    if (_ohosLocator case final locator?) {
+      unawaited(locator.start());
+    } else {
+      _run(_locateScript);
+    }
+  }
+
+  @override
+  void cancelLocate() {
+    _locating = false;
+    _ohosLocator?.cancel();
   }
 
   @override
@@ -344,6 +574,7 @@ class _WebMapEngine with WidgetsBindingObserver implements ChaoxingMapEngine {
   @override
   void dispose() {
     _disposed = true;
+    _ohosLocator?.dispose();
     WidgetsBinding.instance.removeObserver(this);
   }
 }

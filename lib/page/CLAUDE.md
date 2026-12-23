@@ -104,6 +104,7 @@
 
 # 关键规则
 
+- conversation_page.dart 与 nearby_page.dart 的更多操作由 CampusMenuButton 提供菜单锚点。developer_page.dart 的日志用 CampusRefreshButton，同段回读用 CampusReloadGuard 保留滚动位置，切段和首错重试显示加载态，见 app_pr7_polish_test.dart。
 - 异步结果写界面前先检查 mounted，涉及账号的再检查 isAccountCurrent；遇到 SESSION_EXPIRED 交给 onSessionExpired。
 - 分支页用 TickerMode 判断是否可见；今天分支重新可见时只刷新本地数据、不联网，并展示暂存的同步报告。
 - 页面通常只读本地，联网由用户发起。成绩页只同步成绩，刷新学期需点击。自动更新与已启用的自动同步由组合根或后台任务触发。私信由 SocialService 前台长轮询收取，refresh 同步通知，禁止在构建期间调用。
@@ -117,6 +118,7 @@
 
 # 测试
 
+- button_action_support.dart 驱动真实读屏动作。today_navigation_test.dart、account_lifecycle_test.dart、nearby_ui_test.dart、qr_scan_test.dart 和 schedule_editor_ui_test.dart 分别检查回今天、读信、进入会话、拉近和选周。
 - today_compass_test.dart：鸿蒙罗盘安全偏移、拖动时圆心不移和订阅释放。schedule_experience_test.dart 覆盖跟手回到今天。
 
 - 今天与课表：side_drawer_test.dart（今天页顶栏与三道横线、按钮与右滑拉出、点压暗处与返回关上、常用默认与编辑（勾上取消时滑到新位置、空了的分组标题淡出）、最近、下拉进搜索与搜索结果、按返回退出搜索后圈从头算、签名跟着滚动换成 Newsreader、从侧栏打开页面后合上、入口目录的显隐、常用与最近的规则与本机记录）、today_navigation_test.dart、today_date_transition_test.dart、schedule_experience_test.dart、schedule_editor_ui_test.dart、schedule_calendar_test.dart、course_clock_performance_test.dart、calendar_export_test.dart。
@@ -125,7 +127,7 @@
 - login_page_test.dart 查学校选择器按压与描边圆角一致。school_pages_test.dart 查选校、换校清密、自填校验和在用不可删。edu_password_ui_test.dart 查改密和验证码。
 - appearance_settings_test.dart、wallpaper_test.dart、legal_page_test.dart、about_page_test.dart、app_update_ui_test.dart 查外观、协议、许可与更新。painting_ui_test.dart 查预挂、首帧溶解和顺序调整。
 - app_account_test.dart 查注册、恢复码、扫码批准、诊断包、联网偏好与删除边界。account_lifecycle_test.dart 查账号入口、切换、节日、新信和游乐场门禁。
-- festival_test.dart 和 reward_sprites_test.dart 查舞台、红包、信件附件、按钮和贴图。nearby_ui_test.dart 查面对面状态与分享。
+- festival_test.dart 和 reward_sprites_test.dart 查舞台、红包、信件附件、按钮和贴图。领奖时仅显示一个进度图标。nearby_ui_test.dart 查面对面状态与分享，已发送的好友行没有重复发送动作。
 - social_ui_test.dart、share_card_test.dart 和 schedule_merge_test.dart 查接管、换设备、分享引导、卡片、好友课表合并及替换。
 - developer_mode_test.dart 查诊断包授权、状态与编号。edu_distribution_ui_test.dart 查目录分组、下载取消、授权重试、候选版本、切换和回滚。edu_plugins_ui_test.dart 查本机导入、权限与目的地、文件上限、删除、自检与运行日志。
 - qr_scan_test.dart 查权限、模式、去重、超时提示、手势、测光与生命周期。qr_tracking_test.dart 查选码、限幅、坐标和手动接管。qr_decode_test.dart 查真实模型、候选、限频和关闭，使用 qr_distant_blurred.png、qr_small_candidate.png、qr_tiny_candidate.png、qr_tight_edge.png 合成样本。

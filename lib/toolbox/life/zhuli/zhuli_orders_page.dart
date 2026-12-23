@@ -21,6 +21,25 @@ import 'package:superxd/toolbox/life/zhuli/zhuli_service.dart';
 
 enum _OrderTab { consume, recharge }
 
+// 列表与详情共用同一结论，交易状态冲突或与待核回执金额不符时不展示到账信息。
+({String label, bool paid}) _rechargeDisplay(ZhuliRechargeOrder order, ZhuliReceipt? receipt) {
+  const unknown = (label: '待核对', paid: false);
+  final pending = receipt?.orderId == order.outTradeNo;
+  if (pending && receipt?.cents != order.value) return unknown;
+  if (order.paid) return (label: '已到账', paid: true);
+  if (order.payment == ZhuliPayment.unknown) {
+    if (pending) return unknown;
+    // 没有待核回执的历史订单保留住理的排队、等待支付、冲账和退款标识。
+    final known = switch (order.status) {
+      1 || 7 => order.tradeStatus.isEmpty,
+      2 || 11 => true,
+      _ => false,
+    };
+    if (!known) return unknown;
+  }
+  return (label: zhuliRechargeStatus(order.status), paid: false);
+}
+
 // 消费订单默认往回查多少天（项目配置限制了天数时按配置）。
 const zhuliConsumeDays = 365;
 
@@ -98,6 +117,7 @@ class _ZhuliOrdersPageState extends State<ZhuliOrdersPage> {
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
+    final receipt = widget.service.pendingPayment(widget.phone, null);
     final loaded = _loaded.contains(_tab), loading = _loading.contains(_tab), error = _errors[_tab];
     final more = _tab == _OrderTab.consume ? _consumeEnd != null : _rechargePage != null;
     final empty = _tab == _OrderTab.consume ? _consume.isEmpty : _recharge.isEmpty;
@@ -136,12 +156,12 @@ class _ZhuliOrdersPageState extends State<ZhuliOrdersPage> {
                 if (_tab == _OrderTab.consume)
                   for (final record in _consume) _row(context, key: record.orderId, title: [zhuliConsumeType(record.consumeType), if (zhuliOrderDevice(record.orderId) case final device?) '设备号 $device' else if (record.deviceName.isNotEmpty) record.deviceName].join(' · '), time: record.createAt, status: zhuliConsumeStatus(record.status), money: record.money, sheet: () => _BillSheet(service: widget.service, phone: widget.phone, orderId: record.orderId))
                 else
-                  for (final order in _recharge) _row(context, key: order.outTradeNo, title: '充值', time: order.createAt, status: zhuliRechargeStatus(order.status), money: order.value, sheet: () => _RechargeSheet(service: widget.service, phone: widget.phone, outTradeNo: order.outTradeNo)),
+                  for (final order in _recharge) _row(context, key: order.outTradeNo, title: '充值', time: order.createAt, status: _rechargeDisplay(order, receipt).label, money: order.value, sheet: () => _RechargeSheet(service: widget.service, phone: widget.phone, outTradeNo: order.outTradeNo)),
                 if (more)
                   Center(
                     child: TextButton.icon(
                       onPressed: loading ? null : () => unawaited(_load(_tab)),
-                      icon: const CampusIcon(CampusIcons.expand),
+                      icon: loading ? null : const CampusIcon(CampusIcons.expand),
                       label: CampusBusyContent(busy: loading, label: '加载更多', busyLabel: '读取中'),
                     ),
                   ),
@@ -211,13 +231,13 @@ class _DetailSheetState<T> extends State<_DetailSheet<T>> {
               child: FutureBuilder<T>(
                 future: _value,
                 builder: (context, snapshot) {
+                  if (snapshot.connectionState != ConnectionState.done) return const CampusLoading(label: '正在读取', inline: true);
                   if (snapshot.hasError) {
                     final error = snapshot.error;
                     return CampusLoadError(message: error is ZhuliException ? error.message : '没读到详情', onRetry: () => setState(() {
                       _value = widget.read();
                     }));
                   }
-                  if (snapshot.connectionState != ConnectionState.done) return const CampusLoading(label: '正在读取', inline: true);
                   return CampusFieldTable(rows: widget.rows(snapshot.data as T));
                 },
               ),
@@ -266,15 +286,18 @@ class _RechargeSheet extends StatelessWidget {
   Widget build(BuildContext context) => _DetailSheet<ZhuliRechargeOrder>(
     title: '充值详情',
     read: () => service.run(phone, (session) => service.client.rechargeOrder(session, outTradeNo)),
-    rows: (order) => [
-      ('金额', '¥${lifeYuan(order.value)}'),
-      ('状态', zhuliRechargeStatus(order.status)),
-      if (order.rechargeType != null) ('支付方式', zhuliPayChannel(order.rechargeType)),
-      ('下单', zhuliShownTime(order.createAt)),
-      if (order.paid && zhuliMoment(order.payTime) != null) ('到账', zhuliShownTime(order.payTime)),
-      if (order.paid && order.balance != null) ('到账后余额', '¥${lifeYuan(order.balance!)}'),
-      ('订单号', order.outTradeNo),
-      if (order.tradeNo.isNotEmpty) ('交易号', order.tradeNo),
-    ],
+    rows: (order) {
+      final display = _rechargeDisplay(order, service.pendingPayment(phone, null));
+      return [
+        ('金额', '¥${lifeYuan(order.value)}'),
+        ('状态', display.label),
+        if (order.rechargeType != null) ('支付方式', zhuliPayChannel(order.rechargeType)),
+        ('下单', zhuliShownTime(order.createAt)),
+        if (display.paid && zhuliMoment(order.payTime) != null) ('到账', zhuliShownTime(order.payTime)),
+        if (display.paid && order.balance != null) ('到账后余额', '¥${lifeYuan(order.balance!)}'),
+        ('订单号', order.outTradeNo),
+        if (order.tradeNo.isNotEmpty) ('交易号', order.tradeNo),
+      ];
+    },
   );
 }

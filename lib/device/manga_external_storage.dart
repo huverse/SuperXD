@@ -1,8 +1,10 @@
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -22,6 +24,7 @@ const _maxFileBytes = 2 << 30;
 const _maxDepth = 16;
 const _invalid = FormatException('漫画存储目录返回的数据无效');
 const _expired = '目录授权已失效，请重新选择';
+const _storageConflict = MangaException(MangaErrorCode.conflict, '外部目录已有同名文件');
 
 /// 原生端持有目录授权，Dart 只传经校验的相对路径段。桌面直接访问所选目录。
 final class DeviceMangaExternalStorage
@@ -134,10 +137,10 @@ final class DeviceMangaExternalStorage
           'relativePath': List<Object?> segments,
           'name': String name,
           'isDirectory': bool isDirectory,
-          'size': int size,
+          'size': int? size,
           'modifiedMs': int modifiedMs,
         }
-        when size >= 0 && segments.length > dir.length && segments.length <= dir.length + depth) {
+        when (size == null || size >= -1) && segments.length > dir.length && segments.length <= dir.length + depth) {
       if (segments.last != name || segments.any((part) => part is! String)) throw _invalid;
       for (var i = 0; i < dir.length; i++) {
         if (segments[i] != dir[i]) throw _invalid;
@@ -146,7 +149,7 @@ final class DeviceMangaExternalStorage
         relativePath: _checked(segments.cast<String>()),
         name: name,
         isDirectory: isDirectory,
-        size: size,
+        size: size ?? -1,
         modifiedMs: modifiedMs,
       );
     }
@@ -207,7 +210,9 @@ final class DeviceMangaExternalStorage
     final path = _checked(relativePath, child: true);
     final base = _directory.base.path;
     final origin = source.absolute.path;
-    if (p.split(origin).contains('..') || p.equals(base, origin) || p.isWithin(origin, base)) throw _invalid;
+    // 备份的写入意图已落盘，本地拒绝源文件也必须明确撤销意图。
+    final invalidSource = path.first == 'autobackup' ? const MangaExternalWriteNotPublished() : _invalid;
+    if (p.split(origin).contains('..') || p.equals(base, origin) || p.isWithin(origin, base)) throw invalidSource;
     // 私有工作区只允许导出已验证的导入、下载暂存与标准备份。
     if (p.isWithin(base, origin)) {
       final parts = p.split(p.relative(origin, from: base));
@@ -221,13 +226,21 @@ final class DeviceMangaExternalStorage
               path.last.endsWith('.tachibk'),
         _ => false,
       };
-      if (!allowed || parts.length < 2) throw _invalid;
+      if (!allowed || parts.length < 2) throw invalidSource;
     }
     if (_desktop) return _desktopWrites.synchronized(() => _directory.publish(path, source));
-    await _channel.invokeMethod<void>(source is File ? 'writeFile' : 'writeDirectory', {
-      'relativePath': path,
-      'sourcePath': origin,
-    });
+    try {
+      await _channel.invokeMethod<void>(source is File ? 'writeFile' : 'writeDirectory', {
+        'relativePath': path,
+        'sourcePath': origin,
+      });
+    } on PlatformException catch (error) {
+      // 另名回收或冲突复查不明时，不能按请求名认领。普通回执丢失保留原始类型。
+      if (error.code == 'STORAGE_CONFLICT') throw _storageConflict;
+      if (error.code == 'STORAGE_NOT_PUBLISHED') throw const MangaExternalWriteNotPublished();
+      if (error.code == 'STORAGE_UNCONFIRMED') throw const MangaExternalWriteUnconfirmed();
+      rethrow;
+    }
   }
 
   @override

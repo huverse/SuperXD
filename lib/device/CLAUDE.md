@@ -41,8 +41,11 @@
 - edu_distribution_source.dart：来源表固定中转优先、GitHub Pages 其次，未配中转也用 Pages（huverse.github.io）。教务目录与插件按来源顺序经 CampusHttp 获取，目录 15 秒、eduCatalogEnvelopeLimit，包 1 分钟、目录声明大小且最大 1MiB。目录按 eduPlugin 域验签，包按声明的大小与哈希核对，下载可取消；多来源失败保留原字段错误，避免重复目录前缀。
 - manga_oauth_callback.dart 接收冷启动和热启动事件，核对原始路径，只交付追踪授权回调和经 parseMangaAddRepoLink 校验的仓库链接。manga_oauth_callback_test.dart 覆盖通道、门禁和重放。
 - manga_file_picker.dart 经 superxd/manga_files 选择文件或目录，校验 manga_pick 下的会话与文件路径。桌面经 file_selector 引用原件。通道、清理与越界检查见 manga_file_picker_test.dart。
-- manga_external_storage.dart 经 superxd/manga_storage 接入 MangaExternalStorage.kt、MangaExternalStorage.swift 与 SuperXdMangaStoragePlugin.ets。物化副本限系统缓存下的 manga_ext_cache，跨端协议与越界检查见 manga_external_channel_test.dart 和 test_manga_storage.mjs。
-- manga_external_directory.dart 负责桌面目录授权与原件访问。绑定仅记在私有 external_storage.json，拒绝链接和覆盖已有文件，解绑保留外部目录。桌面边界与集成见 manga_external_device_test.dart 和 manga_external_storage_test.dart。
+- manga_external_storage.dart 经 superxd/manga_storage 接入 MangaExternalStorage.kt、MangaExternalStorage.swift 与 SuperXdMangaStoragePlugin.ets。STORAGE_CONFLICT 映射为 MangaErrorCode.conflict。物化副本限系统缓存下的 manga_ext_cache，通道、冲突与越界检查见 manga_external_channel_test.dart 和 test_manga_storage.mjs。
+- 四端外部发布前失败按未发布处理。重名后须确认暂存回收才报冲突。其他改名失败仅在目标缺失且原位暂存回收成功时报告 STORAGE_NOT_PUBLISHED，复查或回收不明按 STORAGE_UNCONFIRMED 隔离。鸿蒙确认同一文件已移至目标时保留丢回执核对。
+- 安卓 SAF 改名抛错后复查原 URI 和同名项。成功返回另名文档时只按返回 URI 回收，确认该文档消失才报冲突。原生提供方竞态仍需设备复验。文件大小未知和空文件分别传递，计量不累加未知值。
+- manga_external_directory.dart 负责桌面目录授权与原件访问。绑定仅记在私有 external_storage.json，拒绝符号链接，解绑保留外部目录。边界与集成见 manga_external_device_test.dart 和 manga_external_storage_test.dart。
+- 桌面文件经 dart:ffi 独占发布。Linux 与 macOS 不支持独占改名时用硬链接拒绝覆盖，Windows 禁止替换。末次判空后迟到的原件与暂存回收见 manga_external_backup_test.dart。
 - MangaFilePicker.kt、MangaFilePicker.swift 与 SuperXdMangaFilesPlugin.ets 在各端流式复制到独立缓存会话，限制目录深度、文件数与总字节，失败回收。鸿蒙守护见 test_manga_files.mjs。
 - manga_challenge_bridge.dart 在联网模式打开用户确认的 HTTPS 隔离无痕验证窗口，限定声明白名单主机，不支持隔离时拒绝；关闭前仅提取白名单域名会话 Cookie 与 User-Agent 并立即销毁窗口数据区，见 manga_challenge_bridge_test.dart。原生文件见根索引。
 - manga_widget_publisher.dart 经鸿蒙桌面通道独立发布漫画续读卡与打开卡片管理，其它平台跳过。见 manga_widget_test.dart 与 test_schedule.mjs。

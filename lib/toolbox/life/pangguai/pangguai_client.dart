@@ -34,7 +34,11 @@ class PangguaiClient {
     return '$id';
   }
 
-  Future<PangguaiDevice> device(String token, String goodsId) async => decodePangguaiDevice(await _http.post('/goods/normal/details', {'goodsId': goodsId}, token: token));
+  Future<PangguaiDevice> device(String token, String goodsId) async {
+    final device = decodePangguaiDevice(await _http.post('/goods/normal/details', {'goodsId': goodsId}, token: token));
+    if (device.goodsId != goodsId) throw const PangguaiException(PangguaiFailure.invalidResponse, '设备编号不一致，请重新核对');
+    return device;
+  }
 
   Future<List<PangguaiSku>> skus(String token, String goodsId) async => decodePangguaiSkus(await _http.post('/goods/normal/skus', {'goodsId': goodsId}, token: token));
 
@@ -46,14 +50,18 @@ class PangguaiClient {
     try {
       return decodePangguaiCreated(await _http.post('/trade/create', {'items': items, 'promotions': '[]'}, token: token, risk: risk));
     } on PangguaiException catch (error) {
-      if (error.failure != PangguaiFailure.network && error.failure != PangguaiFailure.timeout) rethrow;
+      // 包括格式不符的成功码（例如字符串 0），不能把解析失败当作拒绝。
+      if (error.failure == PangguaiFailure.notSignedIn || error.failure == PangguaiFailure.blocked) rethrow;
+      if (error.failure == PangguaiFailure.rejected && (int.tryParse(error.code) ?? 0) != 0) rethrow;
       throw const PangguaiException(PangguaiFailure.unsure, '没等到下单结果，先到「订单」里看看有没有这一单，别重复下单');
     }
   }
 
   Future<PangguaiOrder> order(String token, String orderId) async {
     final order = decodePangguaiOrder(await _http.post('/order/detail', {'orderId': orderId}, token: token));
-    if (order.id != orderId) throw const PangguaiException(PangguaiFailure.invalidResponse, '胖乖生活的返回看不懂，稍后再试');
+    if (order.id != orderId) {
+      throw const PangguaiException(PangguaiFailure.invalidResponse, '胖乖生活的返回看不懂，稍后再试');
+    }
     return order;
   }
 
@@ -64,11 +72,23 @@ class PangguaiClient {
   Future<bool> alipayUsable(String token, PangguaiOrder order) async =>
       decodePangguaiAlipayUsable(await _http.post('/payChannelRoute/againPay', {'orderNo': order.number, 'shopId': order.orgId, 'confirmSelectedStatus': 'true'}, token: token));
 
-  Future<String> prepay(String token, String orderNo) async => decodePangguaiPrepay(await _http.post('/pay/unify/prePay', {'orderNo': orderNo, 'payType': '13', 'againFlag': '1'}, token: token));
+  Future<String> prepay(String token, String orderNo, {required int expectedCents}) async => decodePangguaiPrepay(
+    await _http.post('/pay/unify/prePay', {'orderNo': orderNo, 'payType': '13', 'againFlag': '1'}, token: token),
+    expectedCents: expectedCents,
+  );
 
   // 放弃付款：取消后订单变成 1（已取消；移交包当成「状态不变」，11-28 查明不是），接着隐藏（同官方的删除订单；不是退款，也不是解除占用）。
-  Future<void> cancel(String token, String orderId) async {
-    await _http.post('/order/cancel', {'orderId': orderId}, token: token);
+  Future<void> cancel(String token, String orderId, {required void Function() onCancelled}) async {
+    try {
+      await _http.post('/order/cancel', {'orderId': orderId}, token: token);
+    } on PangguaiException catch (error) {
+      // 取消也属于不可重发的写请求。错误类型的成功码（例如字符串 "0"）无法证明明确拒绝，必须保留待核对状态。
+      if (error.failure == PangguaiFailure.notSignedIn || error.failure == PangguaiFailure.blocked) rethrow;
+      if (error.failure == PangguaiFailure.rejected && (int.tryParse(error.code) ?? 0) != 0) rethrow;
+      throw const PangguaiException(PangguaiFailure.unsure, '没等到取消结果，先到「订单」里看看，别重复付款');
+    }
+    // 后一步隐藏失败也不能让已确认取消的单重新开放付款。
+    onCancelled();
     await _http.post('/order/hidden', {'orderId': orderId}, token: token);
   }
 

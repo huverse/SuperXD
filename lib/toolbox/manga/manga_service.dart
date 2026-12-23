@@ -32,6 +32,13 @@ final class _NoFilePicker implements MangaFilePickerPort {
   Future<MangaPickedDirectory?> pickDirectory() async => null;
 }
 
+/// 停用报错且会话清理未确认，保留原始错误和停用回读结果。
+final class MangaDisableFailure implements Exception {
+  const MangaDisableFailure(this.cause, {required this.disabled});
+  final Object cause;
+  final bool disabled;
+}
+
 /// 百宝箱持有工作区，切换教务账号或退出漫画页面不关闭它。
 class MangaService extends ChangeNotifier implements ToolboxService {
   MangaService({
@@ -72,6 +79,9 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   MangaSecureScreenMode secureScreenMode = MangaSecureScreenMode.incognito;
   final _access = <Object, bool>{};
   bool get mangaUnlocked => _shutdown == null && _access.isNotEmpty && !_access.containsValue(false);
+  // 原生确认可能比锁屏遮罩更晚返回。重新解锁也不沿用锁定前的批量授权。
+  int _lockRevision = 0;
+  int get lockRevision => _lockRevision;
   ValueChanged<bool>? _onUnlock;
 
   // 漫画首页、收到的书单搜源和仓库链接可能同时在栈中，离页时移除本入口。
@@ -79,6 +89,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     if (unlocked == null) {
       _access.remove(owner);
     } else {
+      if (!unlocked && mangaPinEnabled && mangaUnlocked) _lockRevision++;
       _access[owner] = unlocked;
     }
     if (!_access.containsValue(false)) _onUnlock?.call(_access.isNotEmpty);
@@ -130,7 +141,25 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   int _restoreRevision = 0;
   int get restoreRevision => _restoreRevision;
 
-  // 切换浏览子栏会销毁扩展页。工作区共享同一批次，逐项进度不触发整个书库重读。
+  int _extensionRevision = 0;
+  int get extensionRevision => _extensionRevision;
+
+  // 仓库写入失败前可能已吊销个别扩展，单包也可能已生效才在清会话时失败。
+  // 发起写入后统一按本机结果回读，批量操作只在整批收尾时通知一次。
+  Future<void> changeExtension(Future<void> Function() write) async {
+    try {
+      await write();
+    } finally {
+      refreshExtensions();
+    }
+  }
+
+  void refreshExtensions() {
+    _extensionRevision++;
+    refresh();
+  }
+
+  // 工作区共享同一批次，逐项进度不触发整个书库重读。
   final _updatingAll = ValueNotifier<({int done, int total})?>(null);
   ValueListenable<({int done, int total})?> get extensionUpdates => _updatingAll;
 
@@ -154,37 +183,79 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     } finally {
       if (_shutdown == null) {
         _updatingAll.value = null;
-        refresh();
+        refreshExtensions();
       }
     }
   }
 
-  Future<void> setExtensionsEnabled(
+  void clearExtensionVerification(MangaInstalledPluginSummary plugin) {
+    for (final source in plugin.manifest.sources) {
+      setNeedsVerification(source.instanceId, false);
+    }
+  }
+
+  // 停用后的首次核对也可能失败，图源与扩展下次回读仍要对齐内存标记。
+  Future<List<MangaInstalledPluginSummary>> installedExtensions() async {
+    final plugins = await workspace.installedPlugins();
+    if (_needsVerification.isNotEmpty) {
+      for (final plugin in plugins) {
+        if (!plugin.enabled && !plugin.corrupted) clearExtensionVerification(plugin);
+      }
+    }
+    return plugins;
+  }
+
+  // 网关先提交停用，再逐源清会话。只在写入报错时补读，整批失败项共用一次核对。
+  Future<Set<String>?> _checkDisabled(Set<String> ids) async {
+    if (ids.isEmpty || _shutdown != null) return const {};
+    try {
+      return {
+        for (final plugin in await installedExtensions())
+          if (ids.contains(plugin.id) && !plugin.enabled && !plugin.corrupted) plugin.id,
+      };
+    } catch (error, stack) {
+      campusLog('[Manga] action=checkDisabled errorType=${error.runtimeType}\n$stack');
+      return null;
+    }
+  }
+
+  Future<void> disableExtension(MangaInstalledPluginSummary plugin) async {
+    try {
+      await workspace.setPluginEnabled(plugin.id, false, expectedVersion: plugin.manifest.version);
+      clearExtensionVerification(plugin);
+    } catch (error, stack) {
+      final disabled = await _checkDisabled({plugin.id});
+      if (disabled != null && disabled.isEmpty) rethrow;
+      Error.throwWithStackTrace(MangaDisableFailure(error, disabled: disabled != null), stack);
+    }
+  }
+
+  /// 返回清会话失败或尚未核实的扩展编号，交给批末目录核对停用结果。
+  Future<Set<String>> setExtensionsEnabled(
     List<MangaInstalledPluginSummary> plugins, {
     required bool enabled,
   }) async {
-    if (_shutdown != null || _updatingAll.value != null || _togglingAll.value != null || plugins.isEmpty) return;
+    if (_shutdown != null || _updatingAll.value != null || _togglingAll.value != null || plugins.isEmpty) return const {};
+    final failedDisables = <String>{};
     _togglingAll.value = (enabled: enabled, done: 0, total: plugins.length);
     try {
       for (final (index, plugin) in plugins.indexed) {
         if (_shutdown != null) break;
         try {
           await workspace.setPluginEnabled(plugin.id, enabled, expectedVersion: plugin.manifest.version);
-          if (!enabled) {
-            for (final source in plugin.manifest.sources) {
-              setNeedsVerification(source.instanceId, false);
-            }
-          }
+          if (!enabled) clearExtensionVerification(plugin);
         } catch (error, stack) {
           // 单个扩展失败不阻断其余项。批次结束后按本机状态核对结果。
+          if (!enabled) failedDisables.add(plugin.id);
           campusLog('[Manga] action=toggleExtension errorType=${error.runtimeType}\n$stack');
         }
         if (_shutdown == null) _togglingAll.value = (enabled: enabled, done: index + 1, total: plugins.length);
       }
+      return await _checkDisabled(failedDisables) ?? failedDisables;
     } finally {
       if (_shutdown == null) {
         _togglingAll.value = null;
-        refresh();
+        refreshExtensions();
       }
     }
   }
@@ -200,9 +271,59 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     _needsVerification.add(id);
   }
 
+  int _offlineRefreshEpoch = 0;
+  int get offlineRefreshEpoch => _offlineRefreshEpoch;
+
+  int _activeOfflineDeletes = 0;
+  bool get hasActiveOfflineDelete => _activeOfflineDeletes > 0;
+  final _offlineDeleteEnded = <VoidCallback>[];
+
+  VoidCallback addOfflineDeleteEndedListener(VoidCallback listener) {
+    _offlineDeleteEnded.add(listener);
+    return () => _offlineDeleteEnded.remove(listener);
+  }
+
   void refresh({bool restored = false}) {
     if (restored) _restoreRevision++;
     if (_shutdown == null) notifyListeners();
+  }
+
+  /// 离线章节删除收尾显式通知书库刷新，同时推进离线刷新代次避免首页下载流重复刷新。
+  void refreshOffline() {
+    _offlineRefreshEpoch++;
+    refresh();
+    if (_shutdown == null) {
+      for (final listener in List<VoidCallback>.of(_offlineDeleteEnded)) {
+        listener();
+      }
+    }
+  }
+
+  void beginOfflineDelete() {
+    _activeOfflineDeletes++;
+  }
+
+  /// 队列经异步广播与 Stream.multi 转交事件，先在删除作用域内让已入队快照进入首页监听链，
+  /// 结束后统一发布一次离线刷新，避免多选逐章刷新、无关业务刷新误抵消或首页重复刷新。
+  Future<void> endOfflineDelete({
+    required bool Function() shouldRefresh,
+    bool yieldEvent = true,
+  }) async {
+    try {
+      if (yieldEvent && _shutdown == null && shouldRefresh()) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    } finally {
+      if (_activeOfflineDeletes > 0) _activeOfflineDeletes--;
+      final refreshed = _shutdown == null && shouldRefresh();
+      if (refreshed) {
+        refreshOffline();
+      } else if (_shutdown == null && _activeOfflineDeletes == 0) {
+        for (final listener in List<VoidCallback>.of(_offlineDeleteEnded)) {
+          listener();
+        }
+      }
+    }
   }
 
   Future<MangaStorageLocation> storageLocation() => workspace.storageLocation();
@@ -274,7 +395,17 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   }
 
   Future<Uri?> exportBackup(MangaExportOptions options) async {
-    final uri = await _publish(() => workspace.exportBackup(options), extension: '.tachibk');
+    late final Future<void> Function() finish;
+    final uri = await _withExport(
+      () async {
+        final staged = await workspace.stageBackupDelivery(options);
+        finish = staged.finish;
+        return staged.file;
+      },
+      _publisher.publishExternal,
+      extension: '.tachibk',
+      afterDelivery: () => finish(),
+    );
     if (uri != null && _shutdown == null) {
       try {
         await workspace.recordBackupExport();
@@ -316,6 +447,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     Future<File> Function() stage,
     Future<T> Function({required String source, required String filename, required String mimeType}) deliver, {
     String? extension,
+    Future<void> Function()? afterDelivery,
   }) async {
     if (_shutdown != null) throw const ToolboxException('漫画服务已关闭');
     if (_publishing != null) throw const ToolboxException('已有文件正在导出');
@@ -343,6 +475,12 @@ class MangaService extends ChangeNotifier implements ToolboxService {
           mimeType: mime,
         );
       } finally {
+        try {
+          if (afterDelivery != null) await afterDelivery();
+        } catch (error, stack) {
+          // 不让复核失败覆盖系统交付的异常，也必须收回临时文件。
+          campusLog('[Manga] action=finish_export errorType=${error.runtimeType}\n$stack');
+        }
         try {
           if (await file.exists()) await file.delete();
         } catch (error, stack) {
