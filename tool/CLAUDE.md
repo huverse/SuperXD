@@ -2,5 +2,5 @@
 
 - 通用工具与平台命令见仓库根 CLAUDE.md。anime_runner.dart 回放规则样本，anime_plugin_pack.dart 打包，anime_catalog.dart 生成签名目录。回归见 anime_source_toolchain_test.dart。
 - 在仓库根目录对 tool/ohos/test_*.mjs 逐份运行 node --test。使用本机 SDK 核对版本和类型，模拟测试不能替代真机编译和系统交互。
-- test_anime_media.mjs 检查纹理、超分降级和释放。test_anime_cast.mjs 检查投屏授权、输出设备变化和会话清理。
+- test_anime_media.mjs 检查纹理、告警与终止错误、超分降级和释放。test_anime_cast.mjs 检查投屏会话隔离、在途连接撤销和故障租约回收。
 - test_anime_widget.mjs 与 test_schedule.mjs 检查卡片登记、快照、尺寸和排程。深链与离线导出见 test_manga_oauth.mjs、test_toolbox_files.mjs。

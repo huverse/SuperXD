@@ -139,6 +139,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   bool _sleepExpired = false;
   int _backgroundGeneration = 0;
   bool get _canPlay => _foreground && !_sleepExpired;
+  bool _canResume(int generation) => _canPlay && generation == _backgroundGeneration;
   bool _applying = false, _brokenShader = false;
   bool _awake = false, _fullscreen = false, _opening = false, _foreground = true, _leaving = false;
   String? _error;
@@ -192,10 +193,10 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     _room.suspend();
     _syncAwake();
     unawaited(_saves.now());
-    final sessions = <AnimePlaybackSession>{?_current, ?_candidate};
-    for (final session in sessions) {
-      if (session.playing) unawaited(_action(() => session.setPlaying(false)));
-    }
+    // 播放回执可能仍在途。当前会话总是排队暂停，轮到命令执行时再读内核状态。
+    if (_current case final session?) unawaited(_action(() => session.setPlaying(false)));
+    // 还未起播的候选在准备完成时按代次复核，已在恢复字幕的候选立即暂停。
+    if (_candidate case final next? when next.playing) unawaited(_action(() => next.setPlaying(false)));
     _syncCast();
   }
 
@@ -315,9 +316,15 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   }
 
   void _changed(AnimePlaybackSession session) {
-    if (!_alive || session != _current || _opening) return;
-    if (_wasPlaying && !session.playing) unawaited(_saves.now());
+    if (!_alive || session != _current) return;
+    // 播放命令超时后，原生仍可能迟报起播。只在状态从暂停转为播放时补停，
+    // 同一状态的重复回调、缓冲更新和暂停失败都不触发重试。
+    if (!_foreground && !_wasPlaying && session.playing) {
+      unawaited(_action(() => session.setPlaying(false)));
+    }
+    if (!_opening && _wasPlaying && !session.playing) unawaited(_saves.now());
     _wasPlaying = session.playing;
+    if (_opening) return;
     if (session.failed) {
       _error = '播放失败，请重试或换源';
       session.recordRoute(false);
@@ -360,6 +367,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     bool reload = false,
   }) async {
     if (!_alive || _opening) return;
+    final generation = _backgroundGeneration;
     final old = _current;
     final changeEngine = kind != null && old != null && !old.failed;
     final same = old != null && episode.episodeId == old.input.episode.episodeId;
@@ -423,7 +431,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       await next.prepare(
         next.open(
           target.isNegative ? Duration.zero : target,
-          play: resume && _canPlay,
+          play: () => resume && _canResume(generation),
           rate: old?.engine.state.rate ?? settings.readDefault(AnimeDefault.playbackSpeed),
           volume: old?.engine.state.volume ?? 100,
         ),
@@ -441,7 +449,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         }
         if (!_alive) return;
       }
-      if (!_canPlay && next.playing) await next.setPlaying(false);
+      if (!_canResume(generation)) await next.setPlaying(false);
       if (!_alive) return;
       if (next.failed) throw const CinemaEngineException('内核准备失败');
       _current = next;
@@ -478,7 +486,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       }
       if (old != null && !old.failed) {
         if (_canPlay) unawaited(_room.resume(old.input.episode));
-        if (wasPlaying && _canPlay) unawaited(_action(() => old.setPlaying(true)));
+        if (wasPlaying) unawaited(_action(() => _resumePlaying(old, generation)));
         showCampusToast(context, '切换失败，已保留原视频');
       } else {
         _error = '播放失败，请重试或换源';
@@ -507,11 +515,15 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     if (_available && session == _current) await _room.updatePlayback(doSeek: true);
   }
 
+  Future<void> _resumePlaying(AnimePlaybackSession session, int generation) =>
+      session.setPlaying(true, canPlay: () => _available && session == _current && _canResume(generation));
+
   Future<void> _play(bool play) async {
     if (!_available || play && !_canPlay) return;
+    final generation = _backgroundGeneration;
     final session = _current!;
-    await session.setPlaying(play);
-    if (_available && session == _current) await _room.updatePlayback();
+    await (play ? _resumePlaying(session, generation) : session.setPlaying(false));
+    if (_available && session == _current && generation == _backgroundGeneration) await _room.updatePlayback();
   }
 
   Future<void> _rate(double rate) async {
@@ -529,9 +541,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     try {
       await session.comments.show(context);
     } finally {
-      if (pause && _available && _canPlay && _current == session && generation == _backgroundGeneration) {
-        await session.setPlaying(true);
-      }
+      if (pause) await _resumePlaying(session, generation);
     }
   }
 

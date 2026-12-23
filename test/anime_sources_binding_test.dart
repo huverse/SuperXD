@@ -300,7 +300,7 @@ defineAnimeSource({
     policy.denied.addAll(NetworkService.values);
     final path = await downloads.offlinePath(item.taskKey);
     expect(path, endsWith('video.mp4'));
-    final args = await downloads.offlineArgs(
+    final download = await downloads.offlineArgs(
       AnimePlayLaunchRequest(
         subject: item.subject,
         sourceId: item.sourceId,
@@ -309,7 +309,7 @@ defineAnimeSource({
         offlineEpisode: item.episode,
       ),
     );
-    final offline = args.offline!;
+    final offline = download.args.offline!;
     expect(offline.path, path);
     expect(await File(offline.path).readAsBytes(), ascii.encode(_video));
     final comments = AnimeDanmakuParser.parseCache(await File(offline.danmakuPath!).readAsString());
@@ -317,6 +317,35 @@ defineAnimeSource({
     expect(comments.single.text, '离线弹幕');
     expect(subtitles.cues.single.text, '离线字幕');
     expect(sent, ['/play/show-1.mp4', '/play/comments.json', '/play/subtitle.srt']);
+  });
+
+  test('离线校验后同键重新下载，旧页面和交接中的播放请求都不能认领新成品', () async {
+    await installSigned();
+    final request = await select('sample');
+    final downloads = AnimeDownloadBinding(workspace, sources);
+    Future<void> enqueue() async {
+      expect(await downloads.enqueueEpisode(request), isTrue);
+      await workspace.downloads.waitIdle().timeout(const Duration(seconds: 5));
+    }
+
+    await enqueue();
+    final item = downloads.downloadTasks.single;
+    final path = (await downloads.offlinePath(item.taskKey))!;
+    final launch = AnimePlayLaunchRequest(
+      subject: item.subject,
+      sourceId: item.sourceId,
+      roadKey: item.roadKey,
+      offlinePath: path,
+      offlineEpisode: item.episode,
+    );
+    final previous = await downloads.offlineArgs(launch);
+    expect(await downloads.offlinePath(item.taskKey), path);
+    await downloads.deleteDownload(item.taskKey);
+    await enqueue();
+    expect(previous.publication.isCurrent(), isFalse);
+    await expectLater(downloads.offlineArgs(launch), throwsFormatException);
+    expect(await downloads.offlinePath(item.taskKey), path);
+    expect((await downloads.offlineArgs(launch)).publication.isCurrent(), isTrue);
   });
 
   test('切源只匹配同番，同号番外和正片按统一分集编号区分', () async {

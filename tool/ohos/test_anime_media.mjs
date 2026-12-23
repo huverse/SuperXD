@@ -267,7 +267,76 @@ test('运行中切换超分或调整窗口不受支持时降级且继续播放',
   }
 });
 
-test('硬件错误使播放器失效时重建普通播放，沿用纹理并恢复进度、倍速和音量', async () => {
+test('播放中的非致命错误不改变播放状态或超分能力，仍可正常暂停', async () => {
+  const bridge = setup();
+  await bridge.create();
+  const [player] = bridge.players;
+  await bridge.call('play');
+  for (const code of [5411003, 5400103, 5400102, 801]) {
+    player.emit('error', failure(code));
+    assert.equal(bridge.events.at(-1).playing, true);
+    assert.equal(player.releases, 0);
+  }
+  assert.ok(!bridge.events.some(event => event.error || event.superResolutionSupported === false));
+  await bridge.call('pause');
+  assert.equal(player.state, 'paused');
+  await bridge.detach();
+  bridge.check();
+});
+
+test('未拒绝超分的普通终止错误只回收一次，迟到的播放和错误事件失效', async () => {
+  for (const code of [801, 5400102, 5411003]) {
+    const bridge = setup();
+    await bridge.create(offline);
+    const [player] = bridge.players;
+    await bridge.call('play');
+    await bridge.call('setSuperResolution', { enabled: true });
+    player.change('error');
+    player.emit('error', failure(code));
+    await ready();
+    assert.equal(player.releases, 1);
+    assert.equal(bridge.players.length, 1);
+    player.change('playing');
+    player.emit('error', failure(code));
+    assert.equal(bridge.events.filter(event => event.error).length, 1);
+    assert.equal(bridge.events.at(-1).playing, false);
+    await assert.rejects(bridge.call('play'));
+    await bridge.detach();
+    bridge.check();
+  }
+});
+
+test('超分命令拒绝后不匹配或过期的错误不触发重播', async () => {
+  for (const reason of ['different', 'expired', 'missing', 'interrupted']) {
+    const bridge = setup();
+    await bridge.create();
+    const [player] = bridge.players;
+    await bridge.call('play');
+    player.setSuperResolution = async () => { throw failure(801); };
+    await bridge.call('setSuperResolution', { enabled: true });
+    if (reason === 'expired') {
+      const [timer] = bridge.timers.values();
+      assert.ok(timer.delay > 0 && timer.delay < 1000);
+      timer.callback();
+    }
+    if (reason === 'interrupted') player.emit('error', failure(5411003));
+    player.change('error');
+    if (reason === 'missing') {
+      const [timer] = bridge.timers.values();
+      timer.callback();
+    } else {
+      player.emit('error', failure(reason === 'different' ? 5400102 : 801));
+    }
+    await ready();
+    assert.equal(bridge.players.length, 1);
+    assert.equal(player.releases, 1);
+    assert.equal(bridge.events.filter(event => event.error).length, 1);
+    await bridge.detach();
+    bridge.check();
+  }
+});
+
+test('超分命令与硬件终止错误匹配时重建普通播放，沿用纹理并恢复进度、倍速和音量', async () => {
   for (const code of [801, 5400102]) {
     const bridge = setup();
     await bridge.create(lease.replace('.mp4', '.m3u8'));
@@ -276,8 +345,12 @@ test('硬件错误使播放器失效时重建普通播放，沿用纹理并恢�
     await bridge.call('setRate', { rate: 1.5 });
     await bridge.call('setVolume', { volume: 0.6 });
     first.emit('timeUpdate', 67300);
-    first.change('error');
-    first.emit('error', failure(code));
+    first.setVideoWindowSize = async () => {
+      first.change('error');
+      first.emit('error', failure(code));
+      throw failure(code);
+    };
+    await bridge.call('setVideoWindowSize', { width: 1280, height: 720 });
     await ready();
     const second = bridge.players[1];
     assert.equal(first.releases, 1);
@@ -289,11 +362,32 @@ test('硬件错误使播放器失效时重建普通播放，沿用纹理并恢�
     assert.equal(second.state, 'playing');
     assert.ok(bridge.events.some(event => event.superResolutionSupported === false));
     assert.ok(!bridge.events.some(event => event.error));
+    second.change('error');
     second.emit('error', failure(5400103));
+    assert.equal(second.releases, 1);
     assert.equal(bridge.events.at(-1).error, true);
     await bridge.detach();
     bridge.check();
   }
+});
+
+test('重建中普通播放器准备失败立即回收并只报告一次终止错误', async () => {
+  const bridge = setup({ configure(player, order) {
+    if (order === 2) player.prepare = async () => { throw failure(5400103); };
+  } });
+  await bridge.create(offline);
+  await bridge.call('play');
+  const [first] = bridge.players;
+  first.setSuperResolution = async () => { throw failure(5410003); };
+  await bridge.call('setSuperResolution', { enabled: true });
+  first.change('error');
+  first.emit('error', failure(5410003));
+  await ready();
+  assert.equal(bridge.players.length, 2);
+  assert.equal(bridge.players[1].releases, 1);
+  assert.equal(bridge.events.filter(event => event.error).length, 1);
+  await bridge.detach();
+  bridge.check();
 });
 
 test('超分开关拒绝后，错误码与状态异步到达的两种顺序均只重建一次普通播放器', async () => {
@@ -330,6 +424,24 @@ test('超分开关拒绝后，错误码与状态异步到达的两种顺序均�
       bridge.check();
     }
   }
+});
+
+test('超分失效等待错误码时暂停，普通播放器重建后保持暂停', async () => {
+  const bridge = setup();
+  await bridge.create();
+  await bridge.call('play');
+  const [first] = bridge.players;
+  first.setSuperResolution = async () => { throw failure(5410003); };
+  await bridge.call('setSuperResolution', { enabled: true });
+  first.change('error');
+  await bridge.call('pause');
+  first.emit('error', failure(5410003));
+  await ready();
+  assert.equal(bridge.players.length, 2);
+  assert.equal(bridge.players[1].state, 'prepared');
+  assert.equal(bridge.events.at(-1).playing, false);
+  await bridge.detach();
+  bridge.check();
 });
 
 test('非法参数和非音轨索引不下发，失败后当前播放器仍可继续操作', async () => {
@@ -431,11 +543,29 @@ test('离线超分配置被硬件拒绝后关闭旧文件并用新的只读描�
 });
 
 test('准备失败不重试无关错误，回收播放器、私有文件和纹理，回执不泄漏地址', async () => {
+  for (const code of [5400103, 5400102, 801]) {
+    const bridge = setup({ configure(player) {
+      player.prepare = async () => { throw failure(code); };
+    } });
+    await assert.rejects(bridge.create(offline));
+    assert.equal(bridge.players.length, 1);
+    bridge.check();
+  }
+});
+
+test('准备期间的非致命错误不取消打开或降级超分', async () => {
   const bridge = setup({ configure(player) {
-    player.prepare = async () => { throw failure(5400103); };
+    player.prepare = async () => {
+      player.emit('error', failure(5400103));
+      player.change('prepared');
+    };
   } });
-  await assert.rejects(bridge.create(offline));
+  const state = await bridge.create();
+  assert.equal(state.superResolutionSupported, true);
   assert.equal(bridge.players.length, 1);
+  await bridge.call('play');
+  assert.equal(bridge.events.at(-1).playing, true);
+  await bridge.detach();
   bridge.check();
 });
 

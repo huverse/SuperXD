@@ -23,6 +23,7 @@ const setup = (options = {}) => {
   const calls = [];
   const record = method => async value => {
     calls.push([method, structuredClone(value)]);
+    if (method === 'prepare') options.onPrepare?.();
     if (method === options.fail) throw new Error('synthetic');
   };
   let output;
@@ -104,6 +105,7 @@ const setup = (options = {}) => {
   return {
     invoke, events, plugin, calls,
     all: name => calls.filter(([method]) => method === name).map(([, value]) => value),
+    captureOutput: () => output,
     output: (state = 1, castCategory = 1) => {
       output(state, { devices: [{ castCategory }] });
       return plugin.pending;
@@ -183,6 +185,112 @@ test('切集、同集换源或换页时终止旧投屏，晚到连接不传新�
       assert.equal(mock.all('stop').length, active ? 1 : 0);
       await mock.invoke('dispose', change);
     }
+  }
+});
+
+test('建立连接时切集、换源或换页会停止投屏，旧回调不能接管新选择器', async () => {
+  for (const change of [{ assetId: 'anime:2' }, { url: 'https://cdn.example.org/new.mp4' }, { sessionId: 2 }]) {
+    const mock = setup();
+    await mock.invoke('openCastPicker');
+    const stale = mock.captureOutput();
+    await mock.output(0);
+    assert.equal(await mock.invoke('updatePlayback', change), 'ok');
+    assert.equal(await mock.invoke('openCastPicker', change), 'ok');
+    for (const state of [1, 6]) {
+      stale(state, { devices: [{ castCategory: 1 }] });
+      await mock.plugin.pending;
+    }
+    assert.equal(mock.all('prepare').length, 0);
+    assert.equal(mock.all('stop').length, 1);
+    assert.equal(mock.all('destroy').length, 1);
+    assert.equal(mock.all('create').length, 2);
+    await mock.output();
+    assert.equal(mock.all('start').length, 1);
+    assert.equal(mock.all('start')[0].description.mediaUri, change.url ?? lease);
+    assert.deepEqual(mock.events.at(-1), ['casting', change.sessionId ?? 1]);
+    await mock.invoke('dispose', change);
+  }
+});
+
+test('同集连接中重开选择器复用租约，取消后旧连接不能开始投屏', async () => {
+  const mock = setup();
+  const input = { url: offline, mediaUri };
+  assert.equal(await mock.invoke('openCastPicker', input), 'ok');
+  const stale = mock.captureOutput();
+  await mock.output(0);
+  assert.equal(await mock.invoke('openCastPicker', input), 'ok');
+  assert.deepEqual(mock.events, []);
+  mock.dismiss();
+  stale(1, { devices: [{ castCategory: 1 }] });
+  await mock.plugin.pending;
+  assert.equal(mock.all('start').length, 0);
+  assert.equal(mock.all('stop').length, 1);
+  assert.equal(mock.all('destroy').length, 1);
+  assert.deepEqual(mock.events, [['castEnded', 1]]);
+  await mock.invoke('dispose');
+  assert.deepEqual(mock.all('close'), [98, 98]);
+});
+
+test('同集准备投屏期间重选设备，旧控制器不能结束新请求的租约', async () => {
+  const input = { url: offline, mediaUri };
+  let reopened;
+  const mock = setup({ onPrepare() { reopened ??= mock.invoke('openCastPicker', input); } });
+  await mock.invoke('openCastPicker', input);
+  const stale = mock.captureOutput();
+  await mock.output();
+  assert.equal(await reopened, 'ok');
+  stale(1, { devices: [{ castCategory: 1 }] });
+  await mock.plugin.pending;
+  assert.deepEqual(mock.events, []);
+  assert.equal(mock.all('start').length, 0);
+  assert.equal(mock.all('stop').length, 1);
+  assert.equal(mock.all('destroy').length, 1);
+  await mock.output();
+  assert.deepEqual(mock.events, [['casting', 1]]);
+  await mock.invoke('dispose');
+  assert.deepEqual(mock.events, [['casting', 1], ['castEnded', 1]]);
+});
+
+test('设备列表尚为空时收到连接中事件，切集仍撤销在建连接', async () => {
+  const mock = setup();
+  await mock.invoke('openCastPicker');
+  mock.captureOutput()(0, { devices: [] });
+  assert.equal(await mock.invoke('updatePlayback', { assetId: 'anime:2' }), 'ok');
+  assert.equal(mock.all('stop').length, 1);
+  await mock.invoke('dispose');
+});
+
+test('连接建立中销毁页面或卸载引擎，先停止投屏再销毁会话', async () => {
+  for (const detach of [false, true]) {
+    const mock = setup();
+    await mock.invoke('openCastPicker');
+    await mock.output(0);
+    if (detach) mock.plugin.onDetachedFromEngine();
+    else await mock.invoke('dispose');
+    await mock.plugin.pending;
+    assert.deepEqual(mock.calls.slice(-3).map(([method]) => method), ['stop', 'deactivate', 'destroy']);
+    assert.equal(mock.all('prepare').length, 0);
+  }
+});
+
+test('离线 MP4 选设备、连接中或已投屏时同步失败，只通知原页面释放一次租约', async () => {
+  for (const state of [null, 0, 1]) {
+    const options = {};
+    const mock = setup(options);
+    const input = { url: offline, sessionId: 7 };
+    assert.equal(await mock.invoke('openCastPicker', { ...input, mediaUri }), 'ok');
+    if (state !== null) await mock.output(state);
+    const stale = mock.captureOutput();
+    options.fail = 'state';
+    assert.equal(await mock.invoke('updatePlayback', input), 'failed');
+    stale(1, { devices: [{ castCategory: 1 }] });
+    await mock.plugin.pending;
+    assert.equal(await mock.invoke('dispose', input), 'ok');
+    assert.deepEqual(mock.events.filter(([name]) => name !== 'casting'), [['castFailed', 7]]);
+    assert.equal(mock.all('start').length, state === 1 ? 1 : 0);
+    assert.equal(mock.all('stop').length, state === null ? 0 : 1);
+    assert.equal(mock.all('destroy').length, 1);
+    assert.deepEqual(mock.all('close'), [98]);
   }
 });
 

@@ -112,6 +112,7 @@ class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
   final seeks = <Duration>[];
   final shaders = <List<String>>[];
   int toggles = 0;
+  Completer<void>? waitForToggle, waitForSeek;
 
   @override
   CinemaEngineState get state => CinemaEngineState(
@@ -150,18 +151,24 @@ class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
     _durations.add(next);
   }
 
+  void reportPlaying(bool playing) {
+    _active = playing;
+    _playing.add(playing);
+  }
+
   void fail() => _errors.add('测试错误');
   @override
   Future<void> seek(Duration target) async {
     seeks.add(target);
+    if (waitForSeek case final wait?) await wait.future;
     move(target);
   }
 
   @override
   Future<void> playOrPause() async {
     toggles++;
-    _active = !_active;
-    _playing.add(_active);
+    if (waitForToggle case final wait?) await wait.future;
+    reportPlaying(!_active);
   }
 
   @override

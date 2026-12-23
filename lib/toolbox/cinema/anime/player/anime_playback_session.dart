@@ -230,7 +230,7 @@ final class AnimePlaybackSession {
     if (!_identified.isCompleted) _identified.complete();
   }
 
-  Future<void> open(Duration start, {required bool play, required double rate, required double volume}) async {
+  Future<void> open(Duration start, {required bool Function() play, required double rate, required double volume}) async {
     _start = start;
     await input.open(engine, start);
     if (_disposed || failed) return;
@@ -239,7 +239,7 @@ final class AnimePlaybackSession {
       await _identified.future;
     }
     if (_disposed || failed) return;
-    if (!play && engine.state.playing) await engine.playOrPause();
+    if (!play() && engine.state.playing) await engine.playOrPause();
     if (!_disposed && engine.state.rate != rate) await engine.setRate(rate);
     if (!_disposed && engine.state.volume != volume) await engine.setVolume(volume);
     if (_disposed || failed) return;
@@ -313,7 +313,8 @@ final class AnimePlaybackSession {
     _tick();
   });
 
-  Future<void> setPlaying(bool value) => command(() async {
+  Future<void> setPlaying(bool value, {bool Function()? canPlay}) => command(() async {
+    if (value && canPlay?.call() == false) return;
     if (engine.state.playing != value) await engine.playOrPause();
     if (_disposed || failed) return;
     clock.update(playing: engine.state.playing);

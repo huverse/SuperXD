@@ -83,6 +83,14 @@ interface AudioTrack {
   selected: boolean;
 }
 
+interface ResolutionAttempt {
+  rejected?: number;
+  reported?: number;
+  timer?: number;
+}
+
+class ResolutionStrategyRejected extends Error {}
+
 interface MediaEvent {
   id?: number;
   textureId?: number;
@@ -126,8 +134,9 @@ class AnimeMediaSession {
   private releasing: Promise<void> | null = null;
   private recovery: Promise<void> | null = null;
   private closed = false;
+  private failed = false;
   private supported = false;
-  private resolutionRejected = false;
+  private attempt: ResolutionAttempt | null = null;
   private enabled = false;
   private playing = false;
   private lastPosition = 0;
@@ -153,6 +162,7 @@ class AnimeMediaSession {
   }
 
   private async releaseCurrent(): Promise<void> {
+    this.clearAttempt();
     const player = this.player;
     this.player = null;
     if (player) this.releasing = releasePlayer(player);
@@ -199,14 +209,17 @@ class AnimeMediaSession {
         this.send({ superResolutionEnabled: enabled });
       });
     }
-    if (source) {
-      await player.setMediaSource(source, strategy);
-    } else if (this.file) {
+    if (!source) {
+      if (!this.file) throw new Error('source');
       player.url = 'fd://' + this.file.fd;
       await initialized;
-      if (this.player === player && this.supported) await player.setPlaybackStrategy(strategy);
-    } else {
-      throw new Error('source');
+    }
+    try {
+      if (source) await player.setMediaSource(source, strategy);
+      else if (this.player === player && this.supported) await player.setPlaybackStrategy(strategy);
+    } catch (error) {
+      if (this.supported && unsupported(error)) throw new ResolutionStrategyRejected();
+      throw error as Error;
     }
   }
 
@@ -233,14 +246,17 @@ class AnimeMediaSession {
   private listen(player: media.AVPlayer): void {
     player.on('error', (error: BusinessError) => {
       if (this.player !== player) return;
-      if (this.cancelOpen) {
-        this.cancelOpen(error);
-      } else if ((this.supported || this.resolutionRejected) && unsupported(error)) {
-        this.disableResolution(player);
-      } else {
-        warn('playback', error);
-        this.send({ error: true, playing: false, buffering: false });
+      warn('playback', error);
+      const attempt = this.attempt;
+      if (attempt) {
+        const code = nativeErrorCode(error);
+        if (!unsupported(error) || (attempt.reported !== undefined && attempt.reported !== code)) {
+          this.clearAttempt();
+        } else {
+          attempt.reported = code;
+        }
       }
+      this.checkFailure(player);
     });
     player.on('timeUpdate', (position: number) => {
       if (this.player !== player || position < 0) return;
@@ -277,8 +293,9 @@ class AnimeMediaSession {
       player.on('stateChange', (state: media.AVPlayerState) => {
         if (this.player !== player) return;
         if (state === 'initialized') resolve();
-        if (state === 'error' && this.resolutionRejected) this.recoverOnce();
+        if (state === 'error') this.checkFailure(player);
         if (state === 'playing' || state === 'paused' || state === 'completed') {
+          if (this.attempt?.rejected !== undefined) this.clearAttempt();
           this.playing = state === 'playing';
           this.send({ playing: this.playing, completed: state === 'completed', buffering: false });
         }
@@ -311,7 +328,7 @@ class AnimeMediaSession {
     try {
       await this.openOnce();
     } catch (error) {
-      if (this.closed || !this.supported || !unsupported(error)) throw error as Error;
+      if (this.closed || !(error instanceof ResolutionStrategyRejected)) throw error as Error;
       // 初始化失败的 AVPlayer 不能直接重设数据源。释放后仅用普通策略重开一次。
       this.supported = false;
       this.enabled = false;
@@ -335,7 +352,6 @@ class AnimeMediaSession {
 
   private async restorePlayback(): Promise<void> {
     const position = this.lastPosition;
-    const playing = this.playing;
     await this.releaseCurrent();
     const state = await this.open();
     const player = this.player;
@@ -343,34 +359,66 @@ class AnimeMediaSession {
     this.setRate(player, this.rate);
     player.setVolume(this.volume);
     if (position > 0) player.seek(position);
-    state.position = position;
-    this.send(state);
-    if (playing) await player.play();
-  }
-
-  private disableResolution(player: media.AVPlayer): void {
+    if (this.playing) await player.play();
     if (this.player !== player) return;
-    if (this.supported) {
-      this.supported = false;
-      this.enabled = false;
-      this.resolutionRejected = true;
-      this.send({ superResolutionSupported: false, superResolutionEnabled: false });
-    }
-    // 系统可能先拒绝开关，再分两次送达错误码和状态。只在这一路确实失效时重建。
-    if (player.state === 'error') this.recoverOnce();
+    state.position = position;
+    state.playing = player.state === 'playing';
+    this.send(state);
   }
 
-  private recoverOnce(): void {
-    if (!this.resolutionRejected || this.recovery) return;
-    this.resolutionRejected = false;
+  private clearAttempt(): void {
+    const timer = this.attempt?.timer;
+    if (timer !== undefined) clearTimeout(timer);
+    this.attempt = null;
+  }
+
+  private failPlayback(): void {
+    if (this.failed || this.closed) return;
+    this.failed = true;
+    this.playing = false;
+    this.releaseCurrent().catch((error: Error) => warn('release', error));
+    this.send({ error: true, playing: false, buffering: false });
+  }
+
+  // AVPlayer 的 error 通知可能只是告警。只有真实终止且本次超分拒绝码与通知相符才重建。
+  private checkFailure(player: media.AVPlayer): void {
+    if (this.player !== player) return;
+    const terminal = player.state === 'error';
+    if (this.cancelOpen) {
+      if (terminal) this.cancelOpen(new Error('player'));
+      return;
+    }
+    const attempt = this.attempt;
+    if (!attempt) {
+      if (terminal) this.failPlayback();
+      return;
+    }
+    // 命令回执、错误码和状态可能乱序，短暂等待后丢弃未配对的回执。
+    if (attempt.timer === undefined) {
+      attempt.timer = setTimeout(() => {
+        if (this.attempt !== attempt || this.player !== player) return;
+        this.clearAttempt();
+        if (player.state === 'error') this.failPlayback();
+      }, 250);
+    }
+    if (!terminal || attempt.rejected === undefined || attempt.reported === undefined) return;
+    if (attempt.rejected !== attempt.reported || this.recovery) {
+      this.failPlayback();
+      return;
+    }
     this.recovery = this.restorePlayback().catch((error: Error) => {
       warn('recover', error);
-      this.send({ error: true, playing: false, buffering: false });
+      this.failPlayback();
+    }).finally(() => {
+      this.recovery = null;
     });
   }
 
   private async resolution(player: media.AVPlayer, call: MethodCall): Promise<void> {
     if (deviceInfo.sdkApiVersion >= 18 && this.supported) {
+      this.clearAttempt();
+      const attempt: ResolutionAttempt = {};
+      this.attempt = attempt;
       try {
         if (call.method === 'setSuperResolution') {
           const enabled = call.argument('enabled') as boolean;
@@ -381,10 +429,18 @@ class AnimeMediaSession {
           const height = numberArgument(call, 'height', 1, 65535);
           await player.setVideoWindowSize(Math.min(1920, Math.max(320, width)), Math.min(1080, Math.max(320, height)));
         }
-        return;
       } catch (error) {
         if (!unsupported(error)) throw error as Error;
-        this.disableResolution(player);
+        if (this.player !== player) return;
+        this.supported = false;
+        this.enabled = false;
+        this.send({ superResolutionSupported: false, superResolutionEnabled: false });
+        attempt.rejected = nativeErrorCode(error);
+      } finally {
+        if (this.attempt === attempt) {
+          if (attempt.rejected === undefined) this.clearAttempt();
+          this.checkFailure(player);
+        }
       }
     } else {
       this.send({ superResolutionSupported: false, superResolutionEnabled: false });
@@ -392,7 +448,9 @@ class AnimeMediaSession {
   }
 
   async command(call: MethodCall): Promise<void> {
-    await this.recovery;
+    // 退后台的暂停可能在等待错误码或重建期间到达，先撤销旧路的续播意图。
+    if (call.method === 'pause' && (this.recovery || this.player?.state === 'error')) this.playing = false;
+    if (this.recovery) await this.recovery;
     const player = this.player;
     if (!player || this.closed || this.cancelOpen) throw new Error('inactive');
     switch (call.method) {

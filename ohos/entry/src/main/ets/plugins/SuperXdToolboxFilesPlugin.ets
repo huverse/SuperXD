@@ -1,5 +1,5 @@
-import { nativeErrorCode } from './NativeError';
 import { common, Want, wantConstant } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -12,6 +12,8 @@ import {
   MethodChannel,
   MethodResult,
 } from '@ohos/flutter_ohos';
+
+import { nativeErrorCode } from './NativeError';
 import { SuperXdHostState } from './SuperXdHostState';
 
 const TAG = 'SuperXdToolboxFiles';
@@ -51,6 +53,11 @@ const EXTERNAL_MIMES = new Set<string>([
 const UUID_REGEX = /^[a-f0-9-]{36}$/;
 const ANIME_SOURCE = /^toolbox\/anime\/(downloads\/[a-f0-9]{64}\/(video\.mp4|subtitle\.(srt|vtt|ass))|cache\/export_[A-Za-z0-9]{6}\/((backup|hls)\.zip|danmaku\.(json|xml)))$/;
 const ANIME_NAME = /^Anime_[a-f0-9]{32}\.[a-z0-9]+$/;
+const ANIME_TEMP_NAME = /^\.anime-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const ANIME_TEMP_LIMIT = 32;
+const ANIME_TEMP_PREFS = 'superxd_anime_export';
+// Flutter 引擎重开时旧插件可能仍在复制，所有前台实例共享在途集合。
+const activeAnimeFiles = new Set<string>();
 const ANIME_EXTENSIONS: Record<string, string> = {
   'video/mp4': 'mp4',
   'application/zip': 'zip',
@@ -86,6 +93,45 @@ function extensionOf(filename: string): string {
   const dot = filename.lastIndexOf('.');
   return dot >= 0 ? filename.slice(dot + 1).toLowerCase() : '';
 }
+
+const animeFileIdentity = (directory: string, stat: fileIo.Stat): string => {
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.ino <= 0) return '';
+  return directory + '/' + stat.uid.toString() + ':' + stat.ino.toString();
+};
+
+// 只重建本次获权目录内的路径。已发布、已消失或被替换的文件只撤登记，失权或删除失败留待下次。
+const finishAnimeFile = async (store: preferences.Preferences, directory: string,
+  filename: string, identity: string, published: boolean): Promise<void> => {
+  try {
+    if (!published) {
+      const path = directory + '/' + filename;
+      try {
+        if (animeFileIdentity(directory, await fileIo.lstat(path)) === identity) await fileIo.unlink(path);
+      } catch (error) {
+        if (nativeErrorCode(error) !== 13900002) throw error as Error;
+      }
+    }
+    store.deleteSync(filename);
+    await store.flush();
+  } catch (error) {
+    hilog.warn(0, TAG, 'discardAnime code=%{public}d', nativeErrorCode(error));
+  }
+};
+
+const recoverAnimeFiles = async (context: common.Context, directory: string): Promise<void> => {
+  const store = preferences.getPreferencesSync(context, { name: ANIME_TEMP_PREFS });
+  for (const filename of Object.keys(store.getAllSync())) {
+    if (!ANIME_TEMP_NAME.test(filename) || activeAnimeFiles.has(filename)) continue;
+    const identity = store.getSync(filename, '');
+    if (typeof identity !== 'string' || identity.slice(0, identity.lastIndexOf('/')) !== directory) continue;
+    activeAnimeFiles.add(filename);
+    try {
+      await finishAnimeFile(store, directory, filename, identity, false);
+    } finally {
+      activeAnimeFiles.delete(filename);
+    }
+  }
+};
 
 /**
  * HarmonyOS file export & native PreviewKit bridge (`superxd/toolbox_files`):
@@ -201,7 +247,7 @@ export class SuperXdToolboxFilesPlugin implements FlutterPlugin, MethodCallHandl
       if (this.appContext !== context) throw new Error('detached');
       const targetUri = directory + '/' + filename;
       const target = new fileUri.FileUri(targetUri).path;
-      await this.copyAnime(context.filesDir, source, target);
+      await this.copyAnime(context, source, target);
       result.success(targetUri);
     } catch (error) {
       hilog.error(0, TAG, 'publishAnime code=%{public}d', nativeErrorCode(error));
@@ -210,7 +256,8 @@ export class SuperXdToolboxFilesPlugin implements FlutterPlugin, MethodCallHandl
   }
 
   // 目录逐级拒绝符号链接。开文件后复查身份，异步复制并关闭两个句柄后才发布。
-  private async copyAnime(root: string, source: string, target: string): Promise<void> {
+  private async copyAnime(context: common.Context, source: string, target: string): Promise<void> {
+    const root = context.filesDir;
     const parts = source.slice(root.length + 1).split('/');
     let parent = root;
     for (let index = 0; index < parts.length - 1; index++) {
@@ -220,16 +267,37 @@ export class SuperXdToolboxFilesPlugin implements FlutterPlugin, MethodCallHandl
     }
     const original = await fileIo.lstat(source);
     if (original.isSymbolicLink() || !original.isFile() || original.size <= 0) throw new Error('source');
-    const temporary = target.substring(0, target.lastIndexOf('/')) + '/.anime-' + util.generateRandomUUID(true);
-    let created = false;
+    const directory = target.substring(0, target.lastIndexOf('/'));
+    const filename = '.anime-' + util.generateRandomUUID(true);
+    const temporary = directory + '/' + filename;
+    if (!ANIME_TEMP_NAME.test(filename) || activeAnimeFiles.has(filename)) throw new Error('temporary');
+    let store: preferences.Preferences | null = null;
+    let identity = '';
+    activeAnimeFiles.add(filename);
     try {
+      store = preferences.getPreferencesSync(context, { name: ANIME_TEMP_PREFS });
+      if (store.hasSync(filename) || Object.keys(store.getAllSync()).length >= ANIME_TEMP_LIMIT) {
+        throw new Error('temporary');
+      }
       const input = await fileIo.open(source, fileIo.OpenMode.READ_ONLY | fileIo.OpenMode.NOFOLLOW);
       try {
         const opened = await fileIo.stat(input.fd);
         if (opened.ino !== original.ino || opened.size !== original.size || !opened.isFile()) throw new Error('changed');
-        const output = await fileIo.open(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.NOFOLLOW);
-        created = true;
         try {
+          await fileIo.lstat(temporary);
+          throw new Error('occupied');
+        } catch (error) {
+          if (nativeErrorCode(error) !== 13900002) throw error as Error;
+        }
+        const output = await fileIo.open(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.NOFOLLOW);
+        try {
+          const created = await fileIo.stat(output.fd);
+          if (created.size !== 0) throw new Error('occupied');
+          identity = animeFileIdentity(directory, created);
+          if (!identity || Object.keys(store.getAllSync()).length >= ANIME_TEMP_LIMIT) throw new Error('temporary');
+          // 暂存归属落盘后才开始大文件复制，异常退出后不依赖原引擎或 Dart 缓存。
+          store.putSync(filename, identity);
+          await store.flush();
           await fileIo.copyFile(input.fd, output.fd);
           if ((await fileIo.stat(output.fd)).size !== original.size) throw new Error('size');
         } finally {
@@ -238,32 +306,37 @@ export class SuperXdToolboxFilesPlugin implements FlutterPlugin, MethodCallHandl
       } finally {
         await fileIo.close(input);
       }
+      if (animeFileIdentity(directory, await fileIo.lstat(temporary)) !== identity) throw new Error('changed');
       await fileIo.moveFile(temporary, target, 1);
+      await finishAnimeFile(store, directory, filename, identity, true);
     } catch (error) {
-      if (created) {
-        try {
-          await fileIo.unlink(temporary);
-        } catch (cleanup) {
-          hilog.warn(0, TAG, 'discardAnime code=%{public}d', nativeErrorCode(cleanup));
-        }
-      }
+      if (store && identity) await finishAnimeFile(store, directory, filename, identity, false);
       throw error as Error;
+    } finally {
+      activeAnimeFiles.delete(filename);
     }
   }
 
   private async ensureDownloadDirUri(abilityCtx: common.UIAbilityContext): Promise<string> {
-    if (this.downloadDirUri !== null) {
-      return this.downloadDirUri;
+    if (this.downloadDirUri === null) {
+      const docPicker = new picker.DocumentViewPicker(abilityCtx);
+      const opts = new picker.DocumentSaveOptions();
+      opts.pickerMode = picker.DocumentPickerMode.DOWNLOAD;
+      const uris = await docPicker.save(opts);
+      if (uris.length === 0) {
+        throw new Error('DocumentViewPicker DOWNLOAD returned empty URI list');
+      }
+      this.downloadDirUri = uris[0];
     }
-    const docPicker = new picker.DocumentViewPicker(abilityCtx);
-    const opts = new picker.DocumentSaveOptions();
-    opts.pickerMode = picker.DocumentPickerMode.DOWNLOAD;
-    const uris = await docPicker.save(opts);
-    if (uris.length === 0) {
-      throw new Error('DocumentViewPicker DOWNLOAD returned empty URI list');
+    const directory = this.downloadDirUri;
+    if (this.appContext) {
+      try {
+        await recoverAnimeFiles(this.appContext, new fileUri.FileUri(directory).path);
+      } catch (error) {
+        hilog.warn(0, TAG, 'recoverAnime code=%{public}d', nativeErrorCode(error));
+      }
     }
-    this.downloadDirUri = uris[0];
-    return uris[0];
+    return directory;
   }
 
   private exportToDownloadDir(sourcePath: string, filename: string, result: MethodResult): void {

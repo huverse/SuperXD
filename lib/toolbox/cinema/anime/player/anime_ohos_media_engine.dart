@@ -17,7 +17,7 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
   final resolution = ValueNotifier<AnimeResolutionState>((supported: false, enabled: false));
   final _updates = StreamController<Map<Object?, Object?>>.broadcast();
   StreamSubscription<Map<Object?, Object?>>? _events;
-  bool _disposed = false;
+  bool _disposed = false, _terminated = false;
   String? _uri;
   int _position = 0, _duration = 0;
   double _rate = 1, _volume = 100;
@@ -66,10 +66,19 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
   );
 
   void _accept(Map<Object?, Object?> data) {
-    if (_disposed) return;
+    if (_disposed || _terminated) return;
     if (data['position'] case final int n when n >= 0) _position = n;
     if (data['duration'] case final int n when n >= 0) _duration = n;
     if (data['playing'] case final bool value) _playing = value;
+    // 原生确认终止后已回收 AVPlayer。单独的通道错误仍需允许会话实际暂停。
+    if (data['error'] == true && data['playing'] == false) {
+      _terminated = true;
+      _prepared = false;
+      resetSeeks();
+      resolution.value = (supported: false, enabled: false);
+      _updates.add(data);
+      return;
+    }
     if (data['audioTracks'] case final List<Object?> tracks) {
       _tracks = [
         for (final track in tracks)
@@ -114,7 +123,7 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
       },
     );
     _accept(await _port.create(uri));
-    if (_disposed) return;
+    if (_disposed || _terminated) return;
     if (_surface.value == null) throw const CinemaEngineException('未取得播放器纹理');
     _prepared = true;
     if (_muted) await setVolume(_volume);
@@ -133,6 +142,7 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
   }
 
   Future<void> _setPlaying(bool play) async {
+    if (_terminated) throw const CinemaEngineException('系统播放器已停止');
     await _port.command(play ? 'play' : 'pause');
     _accept({'playing': play});
   }

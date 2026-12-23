@@ -151,6 +151,55 @@ void main() {
     expect(await sent.single.file.parent.exists(), isFalse);
   });
 
+  test('HLS 导出拒绝初始化片上游自定义属性，整份不交给原生', () async {
+    await open({
+      'playlist.m3u8': '#EXTM3U\n#EXT-X-MAP:URI="seg_0.ts",X-API-KEY="sample"\n#EXTINF:5,\nseg_1.ts\n#EXT-X-ENDLIST\n',
+      'seg_0.ts': 'init',
+      'seg_1.ts': 'chunk',
+    });
+    expect(await exporter.exportChoices(key), contains(AnimeExportKind.hls));
+    await expectLater(export(AnimeExportKind.hls), throwsFormatException);
+    expect(sent, isEmpty);
+  });
+
+  test('HLS 导出逐标签核对属性，拒绝未知标签、错用属性、重复引用及密钥', () async {
+    await episode.create(recursive: true);
+    final source = File(p.join(episode.path, 'playlist.m3u8'));
+    await File(p.join(episode.path, 'seg_0.ts')).writeAsString('chunk');
+    final device = AnimeExternalExport(anime);
+    for (final (tag, failure) in [
+      ('#EXT-X-PART:DURATION=1,URI="seg_0.ts",X-SECRET="sample"', throwsFormatException),
+      ('#EXT-X-MAP:URI="seg_0.ts",IV=0x1234', throwsFormatException),
+      ('#EXT-X-MAP:URI="seg_0.ts",URI="seg_0.ts"', throwsFormatException),
+      ('#EXT-X-START:TIME-OFFSET=0,PRECISE=YES,X-AUTH="sample"', throwsFormatException),
+      ('#EXT-X-CUSTOM:sample', throwsFormatException),
+      ('#EXT-X-KEY:METHOD=AES-128,URI="key_0.key"', throwsA(isA<AnimeProtectedMedia>())),
+      ('#EXT-X-SESSION-KEY:METHOD=AES-128,URI="key_0.key"', throwsA(isA<AnimeProtectedMedia>())),
+    ]) {
+      await source.writeAsString('#EXTM3U\n$tag\n#EXTINF:5,\nseg_0.ts\n#EXT-X-ENDLIST\n');
+      await expectLater(device.episode(key, AnimeExportKind.hls, source, current: () => true), failure, reason: tag);
+    }
+    expect(sent, isEmpty);
+  });
+
+  test('HLS 导出保留初始化片、局部分片与字节范围，移除注释和标题', () async {
+    const tags =
+        '#EXT-X-START:TIME-OFFSET=-1.5,PRECISE=YES\n'
+        '#EXT-X-MAP:URI="seg_0.ts",BYTERANGE="4@0"\n'
+        '#EXT-X-PART:DURATION=1,URI="seg_1.ts",INDEPENDENT=YES\n';
+    await open({
+      'playlist.m3u8': '#EXTM3U\n# sample\n#EXT-X-KEY:METHOD=NONE\n$tags#EXTINF:5,sample\nseg_2.ts\n#EXT-X-ENDLIST\n',
+      'seg_0.ts': 'init',
+      'seg_1.ts': 'part',
+      'seg_2.ts': 'chunk',
+    });
+    expect(await export(AnimeExportKind.hls), isTrue);
+    final zip = ZipDecoder().decodeBytes(sent.single.bytes, verify: true);
+    expect(zip.map((entry) => entry.name), unorderedEquals(['playlist.m3u8', 'seg_0.ts', 'seg_1.ts', 'seg_2.ts']));
+    final clean = utf8.decode(zip.findFile('playlist.m3u8')!.content);
+    expect(clean, '#EXTM3U\n$tags#EXTINF:5,\nseg_2.ts\n#EXT-X-ENDLIST\n');
+  });
+
   test('受保护 HLS 禁止导出视频及密钥，仍允许单独导出字幕', () async {
     await open({
       'playlist.m3u8': '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key_0.key"\n#EXTINF:5,\nseg_0.ts\n#EXT-X-ENDLIST\n',

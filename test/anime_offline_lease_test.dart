@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -29,6 +30,7 @@ void main() {
   late File playlist;
   late IOClient player;
   late AnimeOfflineStore store;
+  late AnimeOfflinePublication publication;
 
   setUp(() async {
     root = await Directory.systemTemp.createTemp('anime-lease-');
@@ -45,7 +47,8 @@ void main() {
     await store.write(key, 'key_0.key', List.filled(16, 8));
     await store.write(key, 'playlist.m3u8', utf8.encode(_playlist));
     await store.commit(key);
-    episode = (await store.readable(key))!;
+    publication = (await store.publication(key))!;
+    episode = publication.directory;
     downloads = episode.parent;
     playlist = File('${episode.path}/playlist.m3u8');
     player = IOClient(
@@ -59,7 +62,7 @@ void main() {
 
   Future<AnimeOfflineLease> open([String? path]) async {
     final lease = await AnimeOfflineLease.open(
-      downloads,
+      publication,
       path ?? playlist.path,
     );
     addTearDown(lease.close);
@@ -100,9 +103,10 @@ void main() {
     await store.stage(movie);
     await store.write(key, 'video.mp4', bytes);
     await store.commit(key);
-    final dir = (await store.readable(key))!;
+    final moviePublication = (await store.publication(key))!;
+    final dir = moviePublication.directory;
     final file = File('${dir.path}/video.mp4');
-    final lease = await AnimeOfflineLease.openMp4(downloads, file.path);
+    final lease = await AnimeOfflineLease.openMp4(moviePublication, file.path);
     addTearDown(lease.close);
     expect(lease.canCast, isTrue);
     expect(lease.url.path, matches(RegExp(r'^/[\w-]{22}/[\w-]{22}/0\.mp4$')));
@@ -124,12 +128,76 @@ void main() {
       file.uri.toString(),
     ]) {
       await expectLater(
-        AnimeOfflineLease.openMp4(downloads, bad),
+        AnimeOfflineLease.openMp4(moviePublication, bad),
         throwsFormatException,
       );
     }
     await lease.close();
     await expectLater(read(lease.url), throwsA(isA<http.ClientException>()));
+  });
+
+  test('删除后同键重下 HLS，旧分片和迟到的租约申请同时失效', () async {
+    final key = _id.taskKey;
+    final first = await segment(await open());
+    final second = await segment(await open());
+    expect((await read(first)).bodyBytes, [3, 4, 5, 6, 7]);
+    await store.deleteEpisode(key);
+    await store.stage(_id);
+    await store.write(key, 'seg_1.ts', [7, 6, 5, 4, 3]);
+    await store.write(key, 'playlist.m3u8', ascii.encode(
+      '#EXTM3U\n#EXTINF:5,\nseg_1.ts\n#EXT-X-ENDLIST\n',
+    ));
+    await store.commit(key);
+    await expectLater(open(), throwsStateError);
+    for (final uri in [first, second]) {
+      await expectLater(read(uri), throwsA(isA<http.ClientException>()));
+    }
+    final next = (await store.publication(key))!;
+    final lease = await AnimeOfflineLease.open(next, playlist.path);
+    addTearDown(lease.close);
+    expect((await read(await segment(lease))).bodyBytes, [7, 6, 5, 4, 3]);
+  });
+
+  test('整番删除中断在途 MP4，后续 Range 和重签都不能读取新成品', () async {
+    const movie = AnimeOfflineId(
+      subjectId: 'a', episodeId: '2', sourceId: 'source', roadKey: 'r',
+    );
+    final key = movie.taskKey;
+    Future<AnimeOfflinePublication> publish(List<int> bytes) async {
+      await store.stage(movie);
+      await store.write(key, 'video.mp4', bytes);
+      await store.commit(key);
+      return (await store.publication(key))!;
+    }
+
+    // 收到响应头后先不消费正文，让传输在撤销时仍受回环背压。
+    final old = await publish(Uint8List(12 << 20)..first = 1);
+    final path = '${old.directory.path}/video.mp4';
+    final lease = await AnimeOfflineLease.openMp4(old, path);
+    addTearDown(lease.close);
+    final request = http.Request('GET', lease.url)..headers['range'] = 'bytes=0-';
+    final response = await player.send(request).timeout(_deadline);
+    expect(response.statusCode, 206);
+    await store.deleteSubject('a').timeout(_deadline);
+    await expectLater(response.stream.drain<void>().timeout(_deadline),
+        throwsA(isA<http.ClientException>()));
+    final current = await publish([1, 2, 3, 4]);
+    await expectLater(read(lease.url, range: 'bytes=0-3'), throwsA(isA<http.ClientException>()));
+    await expectLater(AnimeOfflineLease.openMp4(old, path), throwsStateError);
+    final replacement = await AnimeOfflineLease.openMp4(current, path);
+    addTearDown(replacement.close);
+    expect((await read(replacement.url, range: 'bytes=0-3')).bodyBytes, [1, 2, 3, 4]);
+  });
+
+  test('清空存储前撤销全部离线租约，同目录重开不复活', () async {
+    final uri = await segment(await open());
+    await store.close().timeout(_deadline);
+    final next = AnimeOfflineStore(downloads.parent);
+    addTearDown(next.close);
+    await next.initialize();
+    expect((await next.publication(_id.taskKey))!.isCurrent(), isTrue);
+    await expectLater(open(), throwsStateError);
+    await expectLater(read(uri), throwsA(isA<http.ClientException>()));
   });
 
   test('离线成品只把回环资源编号交给播放器，保留初始化片、密钥与分片', () async {

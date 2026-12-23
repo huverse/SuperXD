@@ -9,6 +9,7 @@ import 'package:uuid/uuid.dart';
 
 import 'package:superxd/domain/anime_danmaku_models.dart';
 import 'package:superxd/domain/anime_export.dart';
+import 'package:superxd/domain/anime_offline_playlist.dart';
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/campus_log.dart';
 
@@ -137,34 +138,11 @@ Future<File> _prepare(File source, File target, AnimeExportKind kind) => Isolate
 /// 清单已通过离线库的本地引用校验。移除标题与注释，不复制来源标识和未引用的文件。
 void _packPlaylist(File source, File target) {
   if (source.lengthSync() > 4 << 20) throw _invalid;
-  final segments = <String>{};
-  final playlist = StringBuffer();
-  final segment = RegExp(r'^seg_\d{1,5}\.ts$');
-  final uri = RegExp(r'URI="(seg_\d{1,5}\.ts)"');
-  final private = RegExp(r'://|cookie|token|authorization|\?', caseSensitive: false);
-  for (final raw in LineSplitter.split(source.readAsStringSync())) {
-    var line = raw.trim();
-    if (line.startsWith('#EXTINF:')) line = '${line.split(',').first},';
-    if (line.startsWith('#EXT-X-KEY:')) {
-      if (line != '#EXT-X-KEY:METHOD=NONE') throw const AnimeProtectedMedia();
-      continue;
-    }
-    if (!line.startsWith('#')) {
-      if (!segment.hasMatch(line)) throw _invalid;
-      segments.add(line);
-    } else if (line.startsWith('#EXT-X-MAP:') || line.startsWith('#EXT-X-PART:')) {
-      segments.add(uri.firstMatch(line)?[1] ?? (throw _invalid));
-    } else if (!line.startsWith('#EXT')) {
-      continue;
-    }
-    if (private.hasMatch(line)) throw _invalid;
-    playlist.writeln(line);
-  }
-  if (segments.isEmpty || segments.length > 16384) throw _invalid;
+  final playlist = sanitizeAnimeOfflinePlaylist(source.readAsStringSync(), forExport: true);
   final zip = ZipFileEncoder()..create(target.path, level: ZipFileEncoder.store);
   try {
-    zip.addArchiveFile(ArchiveFile.bytes('playlist.m3u8', utf8.encode(playlist.toString())));
-    for (final name in segments) {
+    zip.addArchiveFile(ArchiveFile.bytes('playlist.m3u8', utf8.encode(playlist.text)));
+    for (final name in playlist.resources) {
       final file = File(p.join(source.parent.path, name));
       if (FileSystemEntity.typeSync(file.path, followLinks: false) != FileSystemEntityType.file) throw _invalid;
       zip.addFileSync(file, name);

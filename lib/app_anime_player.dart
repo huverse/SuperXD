@@ -68,8 +68,15 @@ Future<void> openAnimePlayer(
     return;
   }
   final AnimePlayerArgs args;
+  AnimeOfflinePublication? verified;
   try {
-    args = offline ? await downloads.offlineArgs(request) : await sources.playerArgs(request, cancel: cancelled);
+    if (offline) {
+      final download = await downloads.offlineArgs(request);
+      args = download.args;
+      verified = download.publication;
+    } else {
+      args = await sources.playerArgs(request, cancel: cancelled);
+    }
   } on StateError {
     if (!resume || offline) rethrow;
     // 远端已看记录没有本机片源。旧来源已卸载或条目有变化时也由用户重新认领。
@@ -89,6 +96,7 @@ Future<void> openAnimePlayer(
   }
   if (!context.mounted || !current() || generation != service.dataGeneration || !_visible(context, service)) return;
   final root = workspace.offlineStore.root;
+  final publication = verified;
   await AnimePlayerPage(
     args: args,
     workspace: workspace,
@@ -97,15 +105,15 @@ Future<void> openAnimePlayer(
         ? AnimeOhosMediaEngine(DeviceAnimeOhosMedia(offlineRoot: root))
         : createCinemaEngine(kind),
     cast: cast ?? (campusIsOhos || campusIsAndroid || campusIsIos ? DeviceAnimeCast(offlineRoot: root) : null),
-    offlineHls: campusIsOhos || campusIsAndroid || campusIsIos
+    offlineHls: publication != null && (campusIsOhos || campusIsAndroid || campusIsIos)
         ? (path) async {
-            final lease = await AnimeOfflineLease.open(root, path);
+            final lease = await AnimeOfflineLease.open(publication, path);
             return AnimePlayerMedia(url: lease.url, playlist: true, canCast: lease.canCast, release: lease.close);
           }
         : null,
-    castMp4: campusIsOhos
+    castMp4: publication != null && campusIsOhos
         ? (path) async {
-            final lease = await AnimeOfflineLease.openMp4(root, path);
+            final lease = await AnimeOfflineLease.openMp4(publication, path);
             return AnimePlayerMedia(url: lease.url, release: lease.close);
           }
         : null,
@@ -664,7 +672,7 @@ final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort 
   final AnimeSourcesBinding sources;
 
   // 下载页校验完会立即请求播放。仅保留最后一份交接，避免对同一视频连续做两遍完整哈希。
-  ({AnimeOfflineId id, Directory directory})? _verified;
+  ({AnimeOfflineId id, AnimeOfflinePublication publication})? _verified;
 
   @override
   Stream<void> get downloadChanges => workspace.downloads.changes;
@@ -817,35 +825,38 @@ final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort 
     _verified = null;
     final task = workspace.downloads.task(taskKey);
     if (task == null || task.status != AnimeDownloadStatus.completed) return null;
-    final dir = await workspace.offlineStore.readable(taskKey);
-    if (dir == null || !identical(workspace.downloads.task(taskKey)?.id, task.id)) return null;
-    _verified = (id: task.id, directory: dir);
+    final publication = await workspace.offlineStore.publication(taskKey);
+    if (publication == null) return null;
+    final dir = publication.directory;
     final mp4 = p.join(dir.path, 'video.mp4');
-    return await File(mp4).exists() ? mp4 : p.join(dir.path, 'playlist.m3u8');
+    final path = await File(mp4).exists() ? mp4 : p.join(dir.path, 'playlist.m3u8');
+    if (!publication.isCurrent() || !identical(workspace.downloads.task(taskKey)?.id, task.id)) return null;
+    _verified = (id: task.id, publication: publication);
+    return path;
   }
 
-  Future<AnimePlayerArgs> offlineArgs(AnimePlayLaunchRequest request) async {
+  Future<({AnimePlayerArgs args, AnimeOfflinePublication publication})> offlineArgs(AnimePlayLaunchRequest request) async {
     final key = _id(request).taskKey;
     final task = workspace.downloads.task(key);
     final verified = _verified;
     _verified = null;
     if (task == null || task.status != AnimeDownloadStatus.completed) throw StateError('离线任务不可用');
-    final dir = verified != null && identical(verified.id, task.id)
-        ? verified.directory
-        : await workspace.offlineStore.readable(key);
-    if (dir == null) throw const FormatException('离线文件不可用');
+    final publication = request.offlinePath == null
+        ? await workspace.offlineStore.publication(key)
+        : identical(verified?.id, task.id) ? verified?.publication : null;
+    if (publication == null || !publication.isCurrent()) throw const FormatException('离线文件不可用');
     final args = await AnimePlayerArgs.fromDownload(
-      directory: dir,
+      directory: publication.directory,
       taskKey: key,
       subject: task.metadata?.subject ?? request.subject,
       episode: task.metadata?.episode ?? request.episode,
       sourceId: task.id.sourceId,
       roadKey: task.id.roadKey,
     );
-    if (!identical(workspace.downloads.task(key)?.id, task.id) ||
+    if (!publication.isCurrent() || !identical(workspace.downloads.task(key)?.id, task.id) ||
         request.offlinePath != null && request.offlinePath != args.offline!.path) {
       throw const FormatException('离线文件已变更');
     }
-    return args;
+    return (args: args, publication: publication);
   }
 }

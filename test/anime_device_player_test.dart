@@ -58,16 +58,26 @@ class _Cast implements AnimeCastPort {
   final published = <AnimeCastMedia>[];
   AnimeCastMedia? opened;
   final castEvents = StreamController<bool>.broadcast();
+  final failureEvents = StreamController<void>.broadcast();
+  bool failNextUpdate = false;
   bool closed = false;
 
   @override
   bool get syncPlayback => true;
   @override
-  Stream<void> get failures => const Stream.empty();
+  Stream<void> get failures => failureEvents.stream;
   @override
   Stream<bool> get casting => castEvents.stream;
   @override
-  Future<void> updatePlayback(AnimeCastMedia media) async => published.add(media);
+  Future<void> updatePlayback(AnimeCastMedia media) async {
+    published.add(media);
+    if (failNextUpdate) {
+      failNextUpdate = false;
+      castEvents.add(false);
+      failureEvents.add(null);
+      throw StateError('投屏状态同步失败');
+    }
+  }
   @override
   Future<AnimeCastResult> open(AnimeCastMedia media) async {
     opened = media;
@@ -77,6 +87,7 @@ class _Cast implements AnimeCastPort {
   Future<void> dispose() async {
     closed = true;
     await castEvents.close();
+    await failureEvents.close();
   }
 }
 
@@ -130,10 +141,10 @@ void main() {
     expect(cast.closed, isTrue);
   });
 
-  testWidgets('离线 MP4 本机直读，确认投屏后才签回环租约，取消时收回', (tester) async {
+  const path = '/private/video.mp4';
+  Future<(_Cast, FlowFixture)> openOfflineCast(WidgetTester tester) async {
     final cast = _Cast();
     final flow = FlowFixture();
-    const path = '/private/video.mp4';
     await tester.pumpWidget(
       MaterialApp(
         theme: campusTheme(),
@@ -167,9 +178,27 @@ void main() {
     expect(cast.opened?.url, path);
     expect(cast.opened?.mediaUri, _url);
     expect(flow.resolved, [path]);
+    return (cast, flow);
+  }
+
+  testWidgets('离线 MP4 本机直读，确认投屏后才签回环租约，取消时收回', (tester) async {
+    final (cast, flow) = await openOfflineCast(tester);
     cast.castEvents.add(false);
     await tester.pump();
     expect(flow.released, [path]);
+    await flow.close(tester);
+    expect(flow.released, [path]);
+  });
+
+  testWidgets('投屏待连接时定时同步失败，收到失败事件即释放离线 MP4 租约且只释放一次', (tester) async {
+    final (cast, flow) = await openOfflineCast(tester);
+    expect(flow.released, isEmpty);
+    cast.failNextUpdate = true;
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump();
+    expect(cast.failNextUpdate, isFalse);
+    expect(flow.released, [path]);
+    expect(flow.engine.state.playing, isTrue);
     await flow.close(tester);
     expect(flow.released, [path]);
   });
@@ -306,6 +335,32 @@ void main() {
     expect(await error, isNot(contains(_url)));
     expect(engine.state.playing, isFalse);
     expect(engine.state.position, const Duration(seconds: 45));
+  });
+
+  test('鸿蒙内核终止错误后丢弃迟到的播放回执和超分事件', () async {
+    await engine.open(_url, const {});
+    await engine.playOrPause();
+    final error = engine.stream.error.first;
+    final playing = engine.playOrPause();
+    port.updates.add({'error': true, 'playing': false, 'buffering': false});
+    port.updates.add({'playing': true, 'superResolutionEnabled': true});
+    await playing;
+    expect(await error, '系统播放器出错');
+    expect(engine.state.playing, isFalse);
+    expect(engine.resolution.value, (supported: false, enabled: false));
+    await expectLater(engine.playOrPause(), throwsA(isA<CinemaEngineException>()));
+    expect(port.calls, ['create', 'play', 'pause', 'play']);
+  });
+
+  test('鸿蒙媒体通道中断不伪造已暂停状态，允许会话实际暂停', () async {
+    await engine.open(_url, const {});
+    final error = engine.stream.error.first;
+    port.updates.add({'error': true});
+    expect(await error, '系统播放器出错');
+    expect(engine.state.playing, isTrue);
+    await engine.playOrPause();
+    expect(port.calls.last, 'pause');
+    expect(engine.state.playing, isFalse);
   });
 
   test('带请求头的链接不交给播放器，缺失纹理时不启动播放', () async {

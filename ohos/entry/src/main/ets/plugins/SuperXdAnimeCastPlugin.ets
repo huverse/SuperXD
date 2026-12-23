@@ -29,7 +29,6 @@ interface CastRequest {
   assetId: string;
   url: string;
   mediaUri: string;
-  connecting: boolean;
 }
 
 // 公网只接收不带查询、片段和认证信息的普通域名。私有源必须走受控租约。
@@ -81,6 +80,9 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
   private channel: MethodChannel | null = null;
   private pending: Promise<void> = Promise.resolve();
   private session: avSession.AVSession | null = null;
+  private sessionGeneration: number = 0;
+  // 授权在切集时立即失效，原生连接仍要等串行清理时主动停止。
+  private connecting: boolean = false;
   private controller: avSession.AVCastController | null = null;
   private file: fileIo.File | null = null;
   private current: Playback | null = null;
@@ -165,23 +167,18 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
       mediaUri = call.argument('mediaUri') as string;
       if (!isAnimeMediaLease(mediaUri) || !mediaUri.endsWith('/0.mp4')) return 'failed';
     }
+    // outputDeviceChange 不带媒体或选择器标识，同集重选也要隔离上一次未完成的连接。
     const changed = this.current?.url !== next.url || this.current?.metadata.assetId !== next.metadata.assetId ||
-      this.owner !== id;
+      this.owner !== id || (pick && this.connecting);
     let opened: fileIo.File | null = null;
     if (changed && !isAnimeMediaLease(next.url) && !publicMedia(next.url)) {
       if (!next.url.startsWith('/')) return 'failed';
       opened = openAnimeOffline(next.url, this.filesDir);
     }
-    // 一个 Ability 只能持有一个 AVSession。先交还上一页，旧页迟到的 dispose 不影响新页。
     try {
-      if (this.owner !== id) {
+      if (changed) {
         await this.release();
         this.owner = id;
-      } else if (changed) {
-        await this.disconnect(false, true);
-      }
-      if (changed) {
-        this.closeFile();
         this.file = opened;
       }
       if (this.session === null) await this.create(context, channel);
@@ -195,14 +192,14 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
         }
         this.cancelRequest();
         const request: CastRequest = {
-          owner: id, assetId: next.metadata.assetId, url: next.url, mediaUri: mediaUri, connecting: false,
+          owner: id, assetId: next.metadata.assetId, url: next.url, mediaUri: mediaUri,
         };
         this.requested = request;
         const picker = new avSession.AVCastPickerHelper(context);
         this.picker = picker;
         picker.on('pickerStateChange', (state: AVCastPickerState) => {
           if (state === AVCastPickerState.STATE_DISAPPEARING && this.requested === request &&
-            !request.connecting) this.abandon();
+            !this.connecting) this.abandon();
         });
         this.expires = setTimeout(() => this.abandon(), 60000);
         await bounded(picker.select({ sessionType: 'video' }));
@@ -210,7 +207,7 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
       return 'ok';
     } catch (error) {
       warn(error);
-      await this.release();
+      await this.release(true);
       return nativeErrorCode(error) === 801 ? 'unsupported' : 'failed';
     }
   }
@@ -218,7 +215,9 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
   private abandon(): void {
     const request = this.requested;
     this.cancelRequest();
-    if (request !== null && this.controller === null) this.channel?.invokeMethod('castEnded', request.owner);
+    if (request !== null && (this.connecting || this.controller === null)) {
+      this.channel?.invokeMethod('castEnded', request.owner);
+    }
   }
 
   private cancelRequest(): void {
@@ -249,20 +248,24 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
       throw error as Error;
     }
     const session = this.session;
+    const generation = this.sessionGeneration;
+    const current = (): boolean => this.session === session && this.sessionGeneration === generation &&
+      this.channel === channel;
     if (this.channel !== channel) throw new Error('detached');
     const extras: Record<string, Object> = { 'requireAbilityList': ['url-cast'] };
     await bounded(session.setExtras(extras));
     session.on('outputDeviceChange', (state: avSession.ConnectionState, device: avSession.OutputDeviceInfo) => {
-      if (this.session !== session || this.channel !== channel) return;
+      if (!current()) return;
       const request = this.requested;
       const remote = device?.devices?.some((item: avSession.DeviceInfo) =>
         item.castCategory === avSession.AVCastCategory.CATEGORY_REMOTE);
+      const connecting = state === avSession.ConnectionState.STATE_CONNECTING;
       const connected = remote && state === avSession.ConnectionState.STATE_CONNECTED;
-      if (remote && request !== null && this.authorized(request)) request.connecting = true;
-      if (state === avSession.ConnectionState.STATE_CONNECTING) return;
+      if ((connecting || connected) && request !== null && this.authorized(request)) this.connecting = true;
+      if (connecting) return;
       if (!connected) this.abandon();
       this.pending = this.pending.then(async () => {
-        if (this.session !== session || this.channel !== channel) return;
+        if (!current()) return;
         if (!connected) {
           await this.disconnect(false);
           return;
@@ -277,19 +280,21 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
           this.controller = controller;
           controller.on('error', () => {
             this.pending = this.pending.then(async () => {
-              if (this.controller === controller) await this.disconnect(true);
+              if (current() && this.controller === controller) await this.disconnect(true);
             }).catch(warn);
           });
           await this.control(controller, null, next, request);
           if (!this.authorized(request)) {
-            await this.disconnect(false, true);
+            await this.release();
             return;
           }
+          this.connecting = false;
           this.cancelRequest();
           this.channel?.invokeMethod('casting', this.owner);
         } catch (error) {
           warn(error);
-          await this.disconnect(true);
+          if (this.authorized(request)) await this.disconnect(true);
+          else await this.release();
         }
       }).catch(warn);
     });
@@ -355,13 +360,21 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
   }
 
   private async disconnect(failed: boolean, stop: boolean = false): Promise<void> {
+    const session = this.session;
+    const request = this.requested;
     const active = this.controller !== null;
+    // prepare 时已有控制器，但还未发出 casting。旧请求被重选取代时不能撤回新请求复用的租约。
+    const notify = request !== null || (active && !this.connecting);
+    const shouldStop = (failed || stop) && (active || this.connecting);
+    this.connecting = false;
     this.unlisten();
     this.cancelRequest();
-    if (failed || active) this.channel?.invokeMethod(failed ? 'castFailed' : 'castEnded', this.owner);
-    if ((failed || (active && stop)) && this.session !== null) {
+    if (notify) {
+      this.channel?.invokeMethod(failed ? 'castFailed' : 'castEnded', request?.owner ?? this.owner);
+    }
+    if (shouldStop && session !== null) {
       try {
-        await bounded(this.session.stopCasting());
+        await bounded(session.stopCasting());
       } catch (error) {
         warn(error);
       }
@@ -377,25 +390,19 @@ export class SuperXdAnimeCastPlugin implements FlutterPlugin, MethodCallHandler 
     this.file = null;
   }
 
-  private async release(): Promise<void> {
+  private async release(failed: boolean = false): Promise<void> {
     const session = this.session;
-    this.session = null;
     this.current = null;
     if (session !== null) {
+      // 即使底层复用会话对象，也不能再接收本代的设备或控制器回调。
+      this.sessionGeneration++;
       try {
         session.off('outputDeviceChange');
       } catch (error) {
         warn(error);
       }
-      const active = this.controller !== null;
-      await this.disconnect(false);
-      if (active) {
-        try {
-          await bounded(session.stopCasting());
-        } catch (error) {
-          warn(error);
-        }
-      }
+      await this.disconnect(failed, true);
+      this.session = null;
       try {
         await bounded(session.deactivate());
       } catch (error) {
