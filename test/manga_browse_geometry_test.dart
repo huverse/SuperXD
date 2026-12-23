@@ -269,9 +269,9 @@ Future<MangaService> _open(
   return service;
 }
 
-void _touch(WidgetTester tester, Finder target, {double minimum = kMinInteractiveDimension}) {
+void _touch(WidgetTester tester, Finder target) {
   final rect = tester.getRect(target);
-  expect(rect.shortestSide, greaterThanOrEqualTo(minimum - precisionErrorTolerance), reason: '$target 触区 $rect');
+  expect(rect.shortestSide, greaterThanOrEqualTo(kMinInteractiveDimension - precisionErrorTolerance), reason: '$target 触区 $rect');
   // 四边各内收 1dp，核对命中路径里的轻点手势。子按钮旁的整行也能点，只命中外层不算。
   final detector = find.descendant(of: target, matching: find.byType(GestureDetector)).first;
   expect(tester.widget<GestureDetector>(detector).onTap, isNotNull, reason: '$target');
@@ -421,15 +421,14 @@ void main() {
     }
   }
 
-  testWidgets('320dp 双倍字号下清空搜索的紧凑触区四边可点，点左缘清空并恢复列表', (tester) async {
+  testWidgets('320dp 双倍字号下清空搜索触区至少 48dp 且四边可点，点左缘清空并恢复列表', (tester) async {
     await _open(tester, _Workspace([_pinned, _plain]), extensions: true, size: const Size(320, 900), scale: 2);
     final field = find.byType(CampusSearchField);
     await tester.enterText(find.descendant(of: field, matching: find.byType(TextField)), _plain.manifest.name);
     await tester.pumpAndSettle();
     expect(_row(_pinned.id), findsNothing);
     final clear = find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '清空搜索');
-    // CampusSearchField 使用 VisualDensity.compact，后缀图标最小高度为 40dp。
-    _touch(tester, clear, minimum: 40);
+    _touch(tester, clear);
     await tester.tapAt(tester.getRect(clear).deflate(1).centerLeft);
     await tester.pumpAndSettle();
     expect(tester.widget<CampusSearchField>(field).controller.text, isEmpty);
@@ -725,6 +724,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(workspace.savedReads, 2);
     expect(saved, findsOneWidget);
+    expect(_menu(id).hitTestable(), findsNothing);
+    await tester.tapAt(tester.getCenter(_menu(id)));
+    await tester.pump();
+    expect(find.text('清除验证会话'), findsNothing);
     workspace.failSession = true;
     pause.complete();
     await tester.pumpAndSettle();
@@ -734,12 +737,17 @@ void main() {
     expect(find.text('清除验证会话'), findsNothing);
     final retry = workspace.sessionPause = Completer<void>();
     workspace.failSession = false;
-    await _tap(tester, find.text('重新读取会话'));
+    await tester.tap(find.text('重新读取会话'));
+    await tester.until(() => workspace.savedReads == 3 && find.text('重新读取会话').evaluate().isEmpty, '等重读开始并关闭菜单');
     expect(saved, findsNothing);
+    expect(_in(id, findDotted('会话读取失败', containing: true)), findsNothing);
+    expect(_in(id, find.byType(CampusLoader)), findsOneWidget);
+    expect(_menu(id).hitTestable(), findsNothing);
     expect(workspace.savedReads, 3);
     retry.complete();
     await tester.pumpAndSettle();
     expect(saved, findsOneWidget);
+    expect(_menu(id).hitTestable(), findsOneWidget);
   });
 
   testWidgets('移除图源后迟到的会话读取不会在重新添加时恢复旧状态', (tester) async {
@@ -762,7 +770,7 @@ void main() {
     final fresh = workspace.sessionPause = Completer<void>();
     workspace.plugins.add(_saved);
     service.refreshExtensions();
-    await tester.pumpAndSettle();
+    await tester.until(() => workspace.savedReads == 3, '等重新添加的图源开始读取会话');
     expect(_row(id), findsOneWidget);
     expect(workspace.savedReads, 3);
     expect(saved, findsNothing);

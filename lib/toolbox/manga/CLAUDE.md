@@ -51,7 +51,8 @@
 - manga_ui.dart 提供声明式偏好与筛选表单、内容分级、本机数据加载页、脱敏错误提示和封面组件。表单显示标签和提示，提交原值。布尔筛选可恢复不限并省略该键，偏好保留二态开关。
 - manga_catalog.dart 翻页沿用已提交的关键词，保留输入草稿。目录和全局搜源共用入架标签，测宽及配色决定见 _LibraryBadge。manga_global_search_page.dart 在动态定义变空时撤下旧筛选结果，有关键词才重搜。
 - manga_ui.dart 首帧复用在屏封面，旧封面先核对原图尺寸，备份中的远端缩略图不触发联网。MangaStableInsets 稳定漫画首页与详情页进出阅读器时的安全区。
-- manga_ui.dart 的 mangaReloadGuard 在图源、扩展、MangaToolPage、分类与备份待审区回读时保留内容和滚动位置，阻止触摸和键盘操作旧数据。
+- 图源与会话、扩展、MangaToolPage、设置摘要、迁移、分类与备份待审区回读共用主题的 CampusReloadGuard。无快照时先显示加载态，错误只在当前读取结束后显示。
+- manga_catalog.dart 按浏览范围保留同页滚动位置，回读期间禁用旧操作，顶栏仍可停止测速。翻页、切榜或修改已提交的查询时撤下旧目录。书架与详情的菜单和详情刷新沿用主题圆钮。
 - manga_ui.dart 的 MangaRemoteCover 优先书库封面，缺失时经工作区解析，换书与销毁时取消。目录和搜源各自只记最近的缩略图路径，数量上限见 _maxPaths，磁盘缓存和联网策略见 lib/gateway/CLAUDE.md。
 - manga_library_view.dart 管分类、未收藏书目、表达式搜索、关键词搜源、当前筛选内随机选书与快捷续读。多选跨分类保留，批量下载未读、分配分类、改已读状态、移出或加入书架。
 - manga_ui.dart 的 mangaSelectionActions 供书架、详情、更新和扩展共用。全选再点取消全选，取消或反选清空后退出，扩展例外见 selectionBar。
@@ -85,6 +86,8 @@
 
 # 测试
 
+- app_pr7_polish_test.dart、manga_m4_ui_test.dart 守护打开漫画、密码锁、工具页、设置、分类、备份、更新范围、图源和扩展的重试状态，以及返回设置时的滚动位置。
+- manga_route_sheet_test.dart 核对换线保留目录并禁用旧操作，远端目录本页排序、筛选和重置保留入架标记与本机封面。
 - manga_ui_test.dart 覆盖门禁、五栏入口矩阵、单分类零占位、书架、详情、历史、分类、归档与目录导入、单页系统分享、临时副本回收、备份与清除数据。manga_navigation_test.dart 守护五栏滚动、拖动与读屏、浏览子栏切换与回顶、头图对比度。
 - manga_ui_support.dart 提供漫画测试运行环境，协调本机文件操作和组件时钟。
 - manga_browse_geometry_test.dart 检查四边命中、折叠最新、迟到菜单、重复体检行高、会话回读、无痕多选计数、参考源原名、待审多选与批次读屏进度。

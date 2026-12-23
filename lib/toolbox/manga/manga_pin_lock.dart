@@ -263,6 +263,9 @@ class _MangaPinLockViewState extends State<MangaPinLockView> with SingleTickerPr
           child: FutureBuilder<void>(
             future: _ready,
             builder: (context, snapshot) {
+              if (snapshot.connectionState != ConnectionState.done) {
+                return const CampusLoading(label: '正在保护屏幕');
+              }
               if (snapshot.hasError) {
                 return CampusLoadError(
                   message: '屏幕保护开启失败',
@@ -270,9 +273,6 @@ class _MangaPinLockViewState extends State<MangaPinLockView> with SingleTickerPr
                     _ready = _protect();
                   }),
                 );
-              }
-              if (snapshot.connectionState != ConnectionState.done) {
-                return const CampusLoading(label: '正在保护屏幕');
               }
               return CampusScrollFade(
                 child: CustomScrollView(

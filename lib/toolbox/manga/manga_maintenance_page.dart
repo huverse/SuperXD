@@ -201,7 +201,7 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
     ),
   );
 
-  Widget _settings(MangaMaintenancePreferences p, MangaStorageMode? storage) => mangaReloadGuard(
+  Widget _settings(MangaMaintenancePreferences p, MangaStorageMode? storage) => CampusReloadGuard(
     loading: _busy != null,
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,

@@ -230,9 +230,16 @@ class _SettingsHub extends State<MangaSettingsPage> {
           constraints: const BoxConstraints(maxWidth: 620),
           child: FutureBuilder(
             future: _summaries,
-            builder: (context, snapshot) => ListenableBuilder(
-              listenable: _search, builder: (context, _) => _list(context, snapshot),
-            ),
+            builder: (context, snapshot) {
+              final loading = snapshot.connectionState != ConnectionState.done;
+              if (loading && !snapshot.hasData) return const CampusLoading(label: '读取设置');
+              return CampusReloadGuard(
+                loading: loading,
+                child: ListenableBuilder(
+                  listenable: _search, builder: (context, _) => _list(context, snapshot),
+                ),
+              );
+            },
           ),
         ),
       ),

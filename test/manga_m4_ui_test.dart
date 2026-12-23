@@ -7,6 +7,7 @@ import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/application/network_preference.dart';
 import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
@@ -26,10 +27,13 @@ import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
+import 'package:superxd/toolbox/manga/manga_categories_page.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
@@ -37,7 +41,9 @@ import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
+import 'package:superxd/toolbox/manga/manga_pin_lock.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/manga_upcoming_page.dart';
 import 'package:superxd/toolbox/manga/manga_updates_page.dart';
@@ -413,6 +419,7 @@ class _Workspace extends Fake with MangaBatchWrites {
   MangaRemoteCoverRef? cover;
   final cursors = <String?>[];
   final catalogQueries = <String>[];
+  Completer<void>? holdCatalog;
   final covers = <({String id, MangaRemoteCoverRef ref, Completer<String?> result})>[];
   final cancelledCovers = <int>[];
 
@@ -524,6 +531,7 @@ class _Workspace extends Fake with MangaBatchWrites {
     if (cover != null) {
       cursors.add(cursor);
       catalogQueries.add(query);
+      if (holdCatalog case final pending?) await pending.future;
       return MangaRemoteCatalogPage(
         items: [MangaRemoteMangaItem(id: cursor ?? '1', title: cursor == null ? '上册' : '下册', cover: cover)],
         nextCursor: cursor == null ? 'opaque-2' : null,
@@ -853,6 +861,93 @@ class _QueueWorkspace extends Fake implements MangaWorkspacePort {
   }
 }
 
+// 首次失败后挂起同一个入口的下一次读取，其他调用照常返回。
+class _RetryRead {
+  final pending = Completer<void>();
+  int attempts = 0;
+
+  Future<void> read() async {
+    if (++attempts == 1) throw StateError('合成读取失败');
+    await pending.future;
+  }
+}
+
+class _RetryWorkspace extends _Workspace {
+  _RetryRead? sources, reposRead, session, categoriesRead, settingsRead, review;
+  Completer<MangaLibraryPreferences>? pendingPreferences;
+  late final afterWrite = Completer<void>();
+  String? renamed;
+  bool cleared = false;
+
+  @override
+  Future<List<MangaRemoteServerSummary>> remoteServers() async {
+    await sources?.read();
+    return super.remoteServers();
+  }
+
+  @override
+  Future<List<MangaExtensionRepoSummary>> extensionRepos() async {
+    await reposRead?.read();
+    return super.extensionRepos();
+  }
+
+  @override
+  Future<bool> hasSourceSession(String sourceId) async {
+    await session?.read();
+    return super.hasSourceSession(sourceId);
+  }
+
+  @override
+  Future<List<MangaCategory>> categories() async {
+    await categoriesRead?.read();
+    if (renamed case final name?) {
+      await afterWrite.future;
+      return [MangaCategory(id: 2, name: name, order: 2)];
+    }
+    return super.categories();
+  }
+
+  @override
+  Future<void> renameCategory(int id, String name) async {
+    expect(id, 2);
+    renamed = name;
+  }
+
+  @override
+  Future<MangaLibraryPreferences> preferences() => pendingPreferences?.future ?? super.preferences();
+
+  @override
+  Future<MangaDownloadPreferences> downloadPreferences() async {
+    await settingsRead?.read();
+    return const MangaDownloadPreferences();
+  }
+
+  @override
+  Future<List<MangaBackupReviewItem>> reviewItems({int offset = 0, int limit = 100}) async {
+    await review?.read();
+    if (cleared) {
+      await afterWrite.future;
+      return const [];
+    }
+    return const [MangaBackupReviewItem(id: 1, kind: MangaReviewKind.preference, label: '合成偏好')];
+  }
+
+  @override
+  Future<void> clearReviewItems({int? id}) async {
+    expect(id, 1);
+    cleared = true;
+  }
+}
+
+class _RetryDisplay extends Fake implements DisplayOrientationPort {
+  final protection = _RetryRead();
+
+  @override
+  Future<void> setPrivacyCaptureSuppressed(Object owner, bool suppressed) async {
+    if (suppressed) await protection.read();
+  }
+}
+
 void main() {
   late _Workspace workspace;
   late MangaTestRuntime runtime;
@@ -899,6 +994,165 @@ void main() {
     await tester.tap(target);
     await tester.pumpAndSettle();
   }
+
+  group('首错重试', () {
+    late _RetryWorkspace reads;
+    setUp(() {
+      reads = _RetryWorkspace()..enabled = true;
+      runtime = MangaTestRuntime(MangaService(workspace: reads, publisher: _Publisher()));
+      addTearDown(runtime.manga.dispose);
+    });
+
+    Future<void> retry(WidgetTester tester, _RetryRead read, String ready) async {
+      final button = find.text('重试');
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      final target = tester.element(find.ancestor(
+        of: button, matching: find.bySubtype<FutureBuilder<dynamic>>(),
+      ).first);
+      Finder inTarget(Finder child) => find.descendant(
+        of: find.byElementPredicate((element) => identical(element, target)),
+        matching: child,
+      );
+      await tester.tap(button);
+      await tester.pump();
+      await tester.pump();
+      expect(read.attempts, 2);
+      expect(inTarget(find.byType(CampusLoading)), findsOneWidget);
+      expect(inTarget(find.byType(CampusLoadError)), findsNothing);
+      expect(inTarget(button), findsNothing);
+      read.pending.complete();
+      await tester.pumpAndSettle();
+      expect(inTarget(find.text(ready)), findsOneWidget);
+    }
+
+    testWidgets('密码锁重试屏幕保护时不挂载密码键盘', (tester) async {
+      final display = _RetryDisplay();
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaPinLockView(
+        service: runtime.manga, display: display, onBack: () {}, onAccepted: (_) {},
+      )));
+      await tester.pumpAndSettle();
+      expect(find.text('屏幕保护开启失败'), findsOneWidget);
+      expect(find.text('漫画已锁定'), findsNothing);
+      await retry(tester, display.protection, '漫画已锁定');
+    });
+
+    testWidgets('设置摘要重试时撤下原错误', (tester) async {
+      final settings = reads.settingsRead = _RetryRead();
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaSettingsPage(
+        service: runtime.manga, runtime: runtime, onClearData: (_) async {},
+      )));
+      await tester.pumpAndSettle();
+      expect(find.text('当前设置读取失败'), findsOneWidget);
+      await retry(tester, settings, '书架');
+    });
+
+    testWidgets('设置滚到底部进高级再返回，摘要回读保留原位置并禁用旧入口', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(400, 480);
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaSettingsPage(
+        service: runtime.manga, runtime: runtime, onClearData: (_) async {},
+      )));
+      await tester.pumpAndSettle();
+      final list = find.descendant(of: find.byType(ListView), matching: find.byType(Scrollable));
+      final scroll = tester.state<ScrollableState>(list);
+      scroll.position.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      final offset = scroll.position.pixels;
+      expect(offset, greaterThan(0));
+      final advanced = find.widgetWithText(MangaSettingRow, '高级');
+      await tester.tap(advanced);
+      await tester.pumpAndSettle();
+      expect(find.byType(MangaAdvancedSettingsPage), findsOneWidget);
+      final pending = reads.pendingPreferences = Completer<MangaLibraryPreferences>();
+      await tester.tap(find.byTooltip('返回'));
+      await tester.pumpAndSettle();
+      expect(find.byType(CampusLoading), findsNothing);
+      expect(tester.widget<MangaSettingRow>(advanced).subtitle, '无筛选 · 升序');
+      expect(advanced.hitTestable(), findsNothing);
+      expect(tester.state<ScrollableState>(list), same(scroll));
+      expect(scroll.position.pixels, offset);
+      pending.complete(const MangaLibraryPreferences(descending: true));
+      await tester.pumpAndSettle();
+      expect(tester.widget<MangaSettingRow>(advanced).subtitle, '无筛选 · 降序');
+      expect(advanced.hitTestable(), findsOneWidget);
+      expect(tester.state<ScrollableState>(list), same(scroll));
+      expect(scroll.position.pixels, offset);
+    });
+
+    testWidgets('分类首错重试，改名后回读保留旧行并同时阻断列表与顶栏操作', (tester) async {
+      final categories = reads.categoriesRead = _RetryRead();
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaCategoriesPage(service: runtime.manga)));
+      await tester.pumpAndSettle();
+      expect(find.text('无法读取分类'), findsOneWidget);
+      await retry(tester, categories, '科幻');
+      await tap(tester, '科幻');
+      await tester.enterText(find.byType(TextField), '星空');
+      await tap(tester, '保存');
+      expect(reads.renamed, '星空');
+      expect(find.text('科幻'), findsOneWidget);
+      expect(find.text('科幻').hitTestable(), findsNothing);
+      expect(find.byTooltip('分类操作').hitTestable(), findsNothing);
+      expect(find.byTooltip('新建分类').hitTestable(), findsNothing);
+      reads.afterWrite.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('星空').hitTestable(), findsOneWidget);
+      expect(find.byTooltip('新建分类').hitTestable(), findsOneWidget);
+    });
+
+    testWidgets('备份待审项目首错重试，忽略后回读保留待审项且不能重复操作', (tester) async {
+      final review = reads.review = _RetryRead();
+      await tester.binding.setSurfaceSize(const Size(480, 1200));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaBackupPage(service: runtime.manga, runtime: runtime)));
+      await tester.pumpAndSettle();
+      expect(find.text('待审项目'), findsOneWidget);
+      await retry(tester, review, '合成偏好');
+      await tap(tester, '待审项目操作', tooltip: true);
+      await tap(tester, '忽略此项');
+      await tap(tester, '忽略');
+      expect(reads.cleared, isTrue);
+      expect(find.text('合成偏好'), findsOneWidget);
+      expect(find.byTooltip('待审项目操作').hitTestable(), findsNothing);
+      expect(find.byTooltip('待审项目管理').hitTestable(), findsNothing);
+      reads.afterWrite.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('合成偏好'), findsNothing);
+      expect(find.text('待审项目'), findsNothing);
+    });
+
+    testWidgets('图源首错重试撤下原错误', (tester) async {
+      final sources = reads.sources = _RetryRead();
+      await open(tester);
+      await tap(tester, '浏览');
+      expect(find.text('无法读取图源'), findsOneWidget);
+      await retry(tester, sources, '合成书库');
+    });
+
+    testWidgets('扩展目录及扩展详情的验证会话分别重试', (tester) async {
+      final repos = reads.reposRead = _RetryRead();
+      await open(tester);
+      await tap(tester, '浏览');
+      await tap(tester, '扩展');
+      expect(find.text('读取扩展失败'), findsOneWidget);
+      await retry(tester, repos, '合成扩展');
+      final session = reads.session = _RetryRead();
+      reads.sessions.add(_manifest(1).sources.single.instanceId);
+      await tap(tester, '合成扩展');
+      expect(find.text('读取验证会话失败'), findsOneWidget);
+      await retry(tester, session, '已保存验证会话');
+    });
+
+    testWidgets('更新范围重试时不能重复读取分类', (tester) async {
+      await open(tester);
+      await tap(tester, '更新');
+      final categories = reads.categoriesRead = _RetryRead();
+      await tap(tester, '更新范围', tooltip: true);
+      expect(find.text('无法读取更新设置'), findsOneWidget);
+      await retry(tester, categories, '智能更新');
+    });
+  });
 
   const address = 'https://repo.example.com/catalog.json';
   Future<void> listenForRepo(WidgetTester tester, MangaTestRuntime runtime, _RepoLinks port) async {
@@ -2367,7 +2621,14 @@ void main() {
     expect(find.text('上册'), findsOneWidget);
     expect(workspace.covers.single.ref, same(remote));
     expect(workspace.covers.single.id, _manifest(1).sources.single.instanceId);
-    await tap(tester, '下一页');
+    final next = workspace.holdCatalog = Completer<void>();
+    await tester.tap(find.text('下一页'));
+    await tester.pump();
+    expect(find.text('上册'), findsNothing);
+    expect(find.text('下一页'), findsNothing);
+    expect(find.text('正在读取目录'), findsOneWidget);
+    next.complete();
+    await tester.pumpAndSettle();
     expect(find.text('下册'), findsOneWidget);
     expect(find.text('下一页'), findsNothing);
     expect(workspace.cancelledCovers, [0]);

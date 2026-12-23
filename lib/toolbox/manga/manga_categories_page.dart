@@ -243,7 +243,7 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
           actions: [
             Padding(
               padding: const EdgeInsets.only(right: CampusGap.small),
-              child: mangaReloadGuard(
+              child: CampusReloadGuard(
                 loading: loading,
                 child: CampusGlassCircleButton(
                   label: '新建分类',
@@ -259,7 +259,7 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
         body: CampusScrollFade(
           child: SafeArea(
             bottom: false,
-            child: snapshot.hasError
+            child: !loading && snapshot.hasError
                 ? CampusLoadError(
                     message: '无法读取分类',
                     onRetry: () => setState(() {
@@ -271,7 +271,7 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
                 : Center(
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 720),
-                      child: mangaReloadGuard(
+                      child: CampusReloadGuard(
                         loading: loading,
                         child: ListView.builder(
                           padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
