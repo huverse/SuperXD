@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- 修复中转服务构建工具依赖 minimatch 和 semver 的安全问题。QuickJS-NG 上游文档随源码整体验证，不再单独提文档依赖更新 PR。
 - 电影院新增默认关闭的动漫模式，可独立启动、管理本机追番与观看历史，支持无痕模式和单独清除动漫数据。
 - 电影院动漫模式接入 Kazumi 规则、签名扩展、线路检测、弹幕与字幕引擎，以及 Android、iOS 和鸿蒙的隔离网页媒体解析桥。新增 Bangumi 检索与追踪、以图搜番、离线下载、SyncPlay 一起看和加密 WebDAV 同步的底层支持。动漫凭据与漫画分开保存，均排除系统备份。
 - 跨模块共性主题组件沉淀与全应用高价值交互/状态缺陷清零：在 `lib/theme/` 沉淀 `CampusReloadGuard`、`CampusMenuButton`、`CampusRefreshButton`、iOS 原生 `stop.fill`/`checklist` 符号与 `CampusSearchField` 有字态 48dp 清空触区（保持空态与主壳 14 张基准图零偏移）；统一全应用 29 处 `FutureBuilder` 首载与原位回读保护、8 处忙碌图标切换与 6 处无障碍读屏标签；修复影院找片/详情片源菜单与在途续播竞态（含 iOS 原生菜单）及灰度开关忙碌残留、学习通代签码改选/离页即时撤销、漫画目录本页筛选保留入架与封面覆盖、挑战赛提交回调与解析历史/开发者日志原位刷新保护。
