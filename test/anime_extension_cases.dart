@@ -1,0 +1,838 @@
+part of 'anime_extension_router_test.dart';
+
+const _animeSigningDomain = 'SXD1-animeplugin\n';
+const _animePackageUrl = 'https://source.example.test/plugin.sxdanime';
+
+Map<String, Object?> _animeOffer(Uint8List bytes) {
+  final manifest = parseAnimePluginPackage(bytes).manifest;
+  return {
+    'id': manifest.id,
+    'version': manifest.version,
+    'url': _animePackageUrl,
+    'size': bytes.length,
+    'sha256': sha256.convert(bytes).toString(),
+  };
+}
+
+// 每轮即时生成 Ed25519 密钥，直接对指定签名域和原始 UTF-8 载荷签名。
+Future<Uint8List> _sealAnimeCatalog(
+  int serial,
+  List<Map<String, Object?>> plugins, {
+  String repoId = 'demo',
+  String domain = _animeSigningDomain,
+  String keyId = 'official',
+  required cryptography.SimpleKeyPair signer,
+  DateTime? expiresAt,
+  required DateTime publishedAt,
+}) async {
+  final payload = utf8.encode(
+    jsonEncode({
+      'format': 1,
+      'repoId': repoId,
+      'version': serial,
+      'publishedAt': publishedAt.toIso8601String(),
+      if (expiresAt != null) 'expiresAt': expiresAt.toIso8601String(),
+      'plugins': plugins,
+    }),
+  );
+  final signature = await cryptography.Ed25519().sign([
+    ...utf8.encode(domain),
+    ...payload,
+  ], keyPair: signer);
+  return utf8.encode(
+    jsonEncode({
+      'signed': base64UrlNoPad(payload),
+      'signatures': [
+        {'keyId': keyId, 'sig': base64UrlNoPad(signature.bytes)},
+      ],
+    }),
+  );
+}
+
+Future<void> installAnimeExample(
+  AnimeExtensionService service,
+  Uint8List bytes, {
+  required cryptography.SimpleKeyPair signer,
+  int serial = 1,
+}) async {
+  final offer = _animeOffer(bytes);
+  final envelope = await _sealAnimeCatalog(
+    serial,
+    [offer],
+    signer: signer,
+    publishedAt: DateTime.now().toUtc(),
+  );
+  await service.refreshRepository('demo', envelope);
+  await service.install('demo', offer['id']! as String, bytes: bytes);
+}
+
+void animeExtensionTests() {
+  group('动漫双轨扩展', () {
+    const repo = 'demo';
+    const id = 'sample';
+    final algorithm = cryptography.Ed25519();
+    final clock = DateTime.utc(2026, 12, 23);
+    late cryptography.SimpleKeyPair official, thirdParty;
+    late String officialKey;
+    late AnimeRepoKey pin;
+    late Directory root;
+    late AnimePluginStore store;
+    late AnimeExtensionService service;
+    late List<http.Request> requests;
+    Future<void> Function()? beforeResponse;
+    late bool online;
+    late http.Response response;
+    late Uint8List first;
+    late DateTime now;
+
+    Uint8List pack(
+      int version, {
+      bool expanded = false,
+      String text = 'a',
+      int minBuild = 0,
+    }) {
+      final manifest = animeManifest(version: version)
+        ..['minAppBuild'] = minBuild;
+      if (!expanded) {
+        manifest['capabilities'] = ['search'];
+        manifest.remove('routes');
+      }
+      return packAnimePlugin(
+        manifest: manifest,
+        script:
+            'defineAnimeSource({search:()=>({type:"Done",value:"$text"})});',
+        license: 'MIT',
+      );
+    }
+
+    Map<String, Object?> withdrawn(int version) => {
+      'id': id,
+      'version': version,
+      'withdrawn': true,
+    };
+
+    Future<Uint8List> seal(
+      int serial,
+      List<Map<String, Object?>> plugins, {
+      String repoId = repo,
+      String domain = _animeSigningDomain,
+      String keyId = 'official',
+      cryptography.SimpleKeyPair? signer,
+      DateTime? expiresAt,
+      DateTime? publishedAt,
+    }) => _sealAnimeCatalog(
+      serial,
+      plugins,
+      repoId: repoId,
+      domain: domain,
+      keyId: keyId,
+      signer: signer ?? official,
+      expiresAt: expiresAt,
+      publishedAt: publishedAt ?? clock.subtract(const Duration(days: 1)),
+    );
+
+    Future<Uint8List> thirdPartyCatalog(
+      int serial, {
+      String keyId = 'partner',
+    }) => seal(serial, [_animeOffer(first)], keyId: keyId, signer: thirdParty);
+
+    void open() {
+      store = AnimePluginStore(root);
+      service = AnimeExtensionService(
+        store: store,
+        appBuild: 42,
+        verify: AnimeEd25519Verifier({'official': officialKey}).call,
+        now: () => now,
+        onBeforeRequest: () => online,
+        client: MockClient((request) async {
+          requests.add(request);
+          await beforeResponse?.call();
+          return response;
+        }),
+      );
+    }
+
+    Future<void> publish(int serial, Uint8List bytes) async {
+      await service.refreshRepository(
+        repo,
+        await seal(serial, [_animeOffer(bytes)]),
+      );
+    }
+
+    Future<void> install(int serial, Uint8List bytes) async {
+      await publish(serial, bytes);
+      await service.install(repo, id, bytes: bytes);
+    }
+
+    Future<AnimeInstalledSource> source() async =>
+        (await service.installed()).single;
+    final conflict = throwsA(anyOf(isA<FormatException>(), isA<StateError>()));
+
+    setUpAll(() async {
+      official = await algorithm.newKeyPair();
+      thirdParty = await algorithm.newKeyPair();
+      officialKey = base64UrlNoPad((await official.extractPublicKey()).bytes);
+      pin = AnimeRepoKey(
+        keyId: 'partner',
+        publicKey: base64UrlNoPad((await thirdParty.extractPublicKey()).bytes),
+      );
+      first = pack(1);
+    });
+
+    setUp(() async {
+      root = await Directory.systemTemp.createTemp('anime-extensions-');
+      addTearDown(() => root.delete(recursive: true));
+      requests = [];
+      beforeResponse = null;
+      online = true;
+      response = http.Response.bytes(first, 200);
+      now = clock;
+      open();
+      addTearDown(() => service.close());
+    });
+
+    test('官方签名包只从目录指定位置下载，安装后保持停用', () async {
+      await publish(1, first);
+      await service.install(repo, id);
+      expect(requests.single.url.toString(), _animePackageUrl);
+      expect(requests.single.followRedirects, isFalse);
+      final item = await source();
+      expect(item.id, id);
+      expect(item.package!.sha256, sha256.convert(first).toString());
+      expect(item.enabled, isFalse);
+      expect(item.revoked, isFalse);
+      expect(item.pending, isNull);
+    });
+
+    test('联网拒绝不发请求，重定向不跟随也不安装', () async {
+      await publish(1, first);
+      online = false;
+      await expectLater(
+        service.install(repo, id),
+        throwsA(isA<AnimeGatewayException>()),
+      );
+      expect(requests, isEmpty);
+      online = true;
+      response = http.Response(
+        '',
+        302,
+        headers: {'location': 'https://redirect.example.test/'},
+      );
+      await expectLater(
+        service.install(repo, id),
+        throwsA(isA<AnimeGatewayException>()),
+      );
+      expect(requests, hasLength(1));
+      expect(await service.installed(), isEmpty);
+    });
+
+    test('未注入联网策略时只能用离线目录和包', () async {
+      final local = AnimeExtensionService(
+        store: store,
+        appBuild: 42,
+        now: () => now,
+        verify: AnimeEd25519Verifier({'official': officialKey}).call,
+        client: MockClient((request) async {
+          requests.add(request);
+          return response;
+        }),
+      );
+      addTearDown(local.close);
+      await local.refreshRepository(repo, await seal(1, [_animeOffer(first)]));
+      await expectLater(
+        local.install(repo, id),
+        throwsA(
+          isA<AnimeGatewayException>().having(
+            (e) => e.code,
+            'code',
+            AnimeGatewayError.denied,
+          ),
+        ),
+      );
+      expect(requests, isEmpty);
+      await local.install(repo, id, bytes: first);
+      expect((await local.installed()).single.enabled, isFalse);
+    });
+
+    test('目录也经联网门禁，验签后才公开可安装条目', () async {
+      final endpoint = Uri.https('source.example.test', '/index.json');
+      response = http.Response.bytes(await seal(1, [_animeOffer(first)]), 200);
+      online = false;
+      await expectLater(
+        service.fetchRepository(repo, endpoint),
+        throwsA(
+          isA<AnimeGatewayException>().having(
+            (e) => e.code,
+            'code',
+            AnimeGatewayError.denied,
+          ),
+        ),
+      );
+      expect(requests, isEmpty);
+      online = true;
+      await service.fetchRepository(repo, endpoint);
+      expect(requests.single.url, endpoint);
+      expect(requests.single.followRedirects, isFalse);
+      final plugin = (await service.catalog(repo)).single;
+      expect(plugin.id, id);
+      expect(plugin.sha256, sha256.convert(first).toString());
+      expect(await service.installed(), isEmpty);
+    });
+
+    test('包下载中目录仍可撤销，迟到的合法包不能写入', () async {
+      await publish(1, first);
+      final started = Completer<void>();
+      final allow = Completer<void>();
+      beforeResponse = () async {
+        started.complete();
+        await allow.future;
+      };
+      final result = expectLater(service.install(repo, id), throwsStateError);
+      try {
+        await started.future.timeout(const Duration(seconds: 5));
+        await service
+            .refreshRepository(repo, await seal(2, [withdrawn(1)]))
+            .timeout(const Duration(seconds: 5));
+      } finally {
+        allow.complete();
+        await result;
+      }
+      expect(await service.installed(), isEmpty);
+      expect(await service.catalog(repo), isEmpty);
+    });
+
+    test('下载期间卸载的扩展不会因旧请求返回而恢复', () async {
+      await install(1, first);
+      final next = pack(2);
+      await publish(2, next);
+      response = http.Response.bytes(next, 200);
+      beforeResponse = () => service.uninstall(id);
+      await expectLater(service.install(repo, id), throwsStateError);
+      expect(await service.installed(), isEmpty);
+    });
+
+    test('错误签名域、冒名公钥及跨仓载荷不能绑定仓库', () async {
+      for (final invalid in [
+        await seal(1, [_animeOffer(first)], domain: 'SXD1-mangaplugin\n'),
+        await seal(1, [_animeOffer(first)], signer: thirdParty),
+        await seal(1, [_animeOffer(first)], repoId: 'other'),
+      ]) {
+        await expectLater(
+          service.refreshRepository(repo, invalid),
+          throwsFormatException,
+        );
+      }
+      // 未验证的目录不应抢占首次绑定。
+      await service.refreshRepository(
+        repo,
+        await thirdPartyCatalog(1),
+        pinnedKey: pin,
+      );
+      await service.install(repo, id, bytes: first);
+      expect((await source()).id, id);
+    });
+
+    test('在验签后篡改载荷或转用同一签名均不能覆盖目录', () async {
+      final original = await seal(1, [_animeOffer(first)]);
+      await service.refreshRepository(repo, original);
+      final forged = jsonDecode(utf8.decode(original)) as Map<String, Object?>;
+      final replacement = await seal(2, [_animeOffer(pack(2))]);
+      forged['signed'] = (jsonDecode(
+        utf8.decode(replacement),
+      ) as Map<String, Object?>)['signed'];
+      await expectLater(
+        service.refreshRepository(repo, utf8.encode(jsonEncode(forged))),
+        throwsFormatException,
+      );
+      await service.install(repo, id, bytes: first);
+      expect((await source()).package!.manifest.version, 1);
+    });
+
+    test('自声明公钥不授信，显式固定后重启仍按原公钥复核', () async {
+      final initial = await thirdPartyCatalog(1);
+      final raw = jsonDecode(utf8.decode(initial)) as Map<String, Object?>;
+      raw['signers'] = [
+        {'keyId': pin.keyId, 'publicKey': pin.publicKey},
+      ];
+      await expectLater(
+        service.refreshRepository(repo, utf8.encode(jsonEncode(raw))),
+        throwsFormatException,
+      );
+      await service.refreshRepository(repo, initial, pinnedKey: pin);
+      service.close();
+      open();
+      await service.refreshRepository(repo, await thirdPartyCatalog(2));
+      await expectLater(
+        service.refreshRepository(repo, await seal(3, [_animeOffer(first)])),
+        conflict,
+      );
+      await service.install(repo, id, bytes: first);
+      expect((await source()).enabled, isFalse);
+    });
+
+    test('第三方公钥和标识必须同时匹配，拒绝换钥、重命名和冒签', () async {
+      await service.refreshRepository(
+        repo,
+        await thirdPartyCatalog(1),
+        pinnedKey: pin,
+      );
+      final replacement = AnimeRepoKey(
+        keyId: pin.keyId,
+        publicKey: officialKey,
+      );
+      final renamed = AnimeRepoKey(keyId: 'alias', publicKey: pin.publicKey);
+      final forged = await seal(2, [_animeOffer(first)], keyId: pin.keyId);
+      final alias = await thirdPartyCatalog(2, keyId: renamed.keyId);
+      await expectLater(
+        service.refreshRepository(repo, forged, pinnedKey: replacement),
+        conflict,
+      );
+      await expectLater(service.refreshRepository(repo, forged), conflict);
+      await expectLater(
+        service.refreshRepository(repo, alias, pinnedKey: renamed),
+        conflict,
+      );
+      await expectLater(service.refreshRepository(repo, alias), conflict);
+      await service.refreshRepository(repo, await thirdPartyCatalog(2));
+    });
+
+    test('官方仓库不能原地切为自签仓库', () async {
+      await publish(1, first);
+      await expectLater(
+        service.refreshRepository(
+          repo,
+          await thirdPartyCatalog(2),
+          pinnedKey: pin,
+        ),
+        conflict,
+      );
+      await publish(2, first);
+    });
+
+    test('多签不能把一项的固定标识和另一项的合法签名拼在一起', () async {
+      await service.refreshRepository(
+        repo,
+        await thirdPartyCatalog(1),
+        pinnedKey: pin,
+      );
+      final alias = await thirdPartyCatalog(2, keyId: 'alias');
+      final combined = jsonDecode(utf8.decode(alias)) as Map<String, Object?>;
+      (combined['signatures']! as List<Object?>).add({
+        'keyId': pin.keyId,
+        'sig': base64UrlNoPad(Uint8List(64)),
+      });
+      await expectLater(
+        service.refreshRepository(repo, utf8.encode(jsonEncode(combined))),
+        throwsFormatException,
+      );
+      await service.refreshRepository(repo, await thirdPartyCatalog(2));
+    });
+
+    test('目录过期或发布时间超前时拒绝，缓存安装时重新核对时限', () async {
+      for (final invalid in [
+        await seal(1, [_animeOffer(first)], expiresAt: now),
+        await seal(1, [
+          _animeOffer(first),
+        ], publishedAt: now.add(const Duration(days: 1))),
+      ]) {
+        await expectLater(service.refreshRepository(repo, invalid), conflict);
+      }
+      final expiry = now.add(const Duration(minutes: 1));
+      await service.refreshRepository(
+        repo,
+        await seal(1, [_animeOffer(first)], expiresAt: expiry),
+      );
+      now = expiry;
+      await expectLater(service.install(repo, id, bytes: first), conflict);
+      expect(await service.installed(), isEmpty);
+    });
+
+    test('目录拒收明文、本机地址、非法摘要和重复条目', () async {
+      final item = _animeOffer(first);
+      for (final malformed in [
+        [
+          {...item, 'url': 'http://source.example.test/a.sxdanime'},
+        ],
+        [
+          {...item, 'url': 'https://127.0.0.1/a.sxdanime'},
+        ],
+        [
+          {...item, 'sha256': 'ff'},
+        ],
+        [item, item],
+      ]) {
+        await expectLater(
+          service.refreshRepository(repo, await seal(1, malformed)),
+          throwsFormatException,
+        );
+      }
+      expect(requests, isEmpty);
+    });
+
+    test('重启后拒绝目录回放及同号异内容，保留已验证快照', () async {
+      await publish(5, first);
+      service.close();
+      open();
+      final next = pack(2);
+      await expectLater(publish(4, next), conflict);
+      await expectLater(publish(5, next), conflict);
+      await service.install(repo, id, bytes: first);
+      expect((await source()).package!.manifest.version, 1);
+    });
+
+    test('仓库索引丢失后同名新仓不能继承遗留包或启用授权', () async {
+      await install(1, first);
+      await service.setEnabled(id, true);
+      service.close();
+      await store.writeRegistry({});
+      open();
+      await expectLater(service.requireEnabled(id), throwsStateError);
+      final envelope = await thirdPartyCatalog(2);
+      await expectLater(
+        service.refreshRepository(repo, envelope, pinnedKey: pin),
+        throwsStateError,
+      );
+      expect((await source()).enabled, isFalse);
+      await service.uninstall(id);
+      await service.refreshRepository(repo, envelope, pinnedKey: pin);
+      await service.install(repo, id, bytes: first);
+      expect((await source()).enabled, isFalse);
+    });
+
+    test('缓存内容和摘要同时变化仍须复验签名', () async {
+      await publish(1, first);
+      final registry = await store.readRegistry();
+      final repositories = registry['repos'] as Map<String, Object?>;
+      final row = repositories[repo]! as Map<String, Object?>;
+      final forged = await seal(1, [_animeOffer(first)], signer: thirdParty);
+      row['envelope'] = utf8.decode(forged);
+      row['digest'] = sha256.convert(forged).toString();
+      await store.writeRegistry(registry);
+      await expectLater(service.catalog(repo), throwsFormatException);
+      await expectLater(service.install(repo, id), throwsFormatException);
+      expect(requests, isEmpty);
+      expect(await service.installed(), isEmpty);
+    });
+
+    test('仅提高目录号不能覆盖同版本包或把包降版', () async {
+      final second = pack(2);
+      await install(1, second);
+      for (final bad in [first, pack(2, text: 'b')]) {
+        await expectLater(publish(2, bad), throwsStateError);
+        expect(
+          (await source()).package!.sha256,
+          sha256.convert(second).toString(),
+        );
+      }
+    });
+
+    test('下载长度和摘要都要匹配，失败不会安装', () async {
+      await publish(1, first);
+      for (final corrupt in [
+        first.sublist(1),
+        Uint8List.fromList(first)..[0] ^= 1,
+      ]) {
+        await expectLater(service.install(repo, id, bytes: corrupt), conflict);
+        expect(await service.installed(), isEmpty);
+      }
+    });
+
+    test('包内版本和构建门槛均需复验', () async {
+      final future = pack(3, minBuild: 43);
+      final claimed = {..._animeOffer(first), 'version': 2};
+      await service.refreshRepository(repo, await seal(1, [claimed]));
+      await expectLater(service.install(repo, id, bytes: first), conflict);
+      await expectLater(install(2, future), conflict);
+      expect(await service.installed(), isEmpty);
+    });
+
+    test('目录构建门槛在发出包请求之前生效', () async {
+      final incompatible = {..._animeOffer(first), 'minAppBuild': 43};
+      await service.refreshRepository(repo, await seal(1, [incompatible]));
+      await expectLater(service.install(repo, id), conflict);
+      expect(requests, isEmpty);
+    });
+
+    test('同名包不能跨仓接管，另一仓吊销也不影响原仓', () async {
+      await install(1, first);
+      await service.setEnabled(id, true);
+      final other = pack(2);
+      await service.refreshRepository(
+        'other',
+        await seal(1, [_animeOffer(other)], repoId: 'other'),
+      );
+      await expectLater(service.install('other', id, bytes: other), conflict);
+      await service.refreshRepository(
+        'other',
+        await seal(2, [withdrawn(1)], repoId: 'other'),
+      );
+      final old = await source();
+      expect(old.enabled, isTrue);
+      expect(old.revoked, isFalse);
+      expect(old.package!.manifest.version, 1);
+    });
+
+    test('扩权只进待审，整批启停不能批准，显式批准需核对待审摘要', () async {
+      await install(1, first);
+      final second = pack(2, expanded: true);
+      await install(2, second);
+      await service.setEnabledAll([id], true);
+      final staged = await source();
+      expect(staged.enabled, isTrue);
+      expect(staged.package!.manifest.version, 1);
+      expect(staged.pending!.manifest.version, 2);
+      await expectLater(
+        service.approvePending(id, expectedSha256: staged.package!.sha256),
+        conflict,
+      );
+      await service.approvePending(id, expectedSha256: staged.pending!.sha256);
+      expect((await source()).package!.manifest.version, 2);
+      expect((await source()).pending, isNull);
+      await service.rollback(id);
+      expect((await source()).package!.manifest.version, 1);
+    });
+
+    test('恢复权限更大的上版时撤销原启用授权', () async {
+      await install(1, pack(1, expanded: true));
+      await service.setEnabled(id, true);
+      await install(2, pack(2));
+      expect((await source()).enabled, isTrue);
+      await service.rollback(id);
+      expect((await source()).package!.manifest.version, 1);
+      expect((await source()).enabled, isFalse);
+    });
+
+    test('新目录替换候选后不能批准已失效的待审包', () async {
+      await install(1, first);
+      await install(2, pack(2, expanded: true));
+      final staged = (await source()).pending!;
+      await publish(3, pack(3, expanded: true));
+      await expectLater(
+        service.approvePending(id, expectedSha256: staged.sha256),
+        conflict,
+      );
+      expect((await source()).package!.manifest.version, 1);
+    });
+
+    test('变更只通知一次，按最新授权读取执行包，吊销后立即失效', () async {
+      final changes = <String>[];
+      final watch = service.changes.listen(changes.add);
+      addTearDown(watch.cancel);
+      await install(1, first);
+      await expectLater(service.requireEnabled(id), throwsStateError);
+      await service.setEnabled(id, true);
+      await install(2, pack(2));
+      expect((await service.requireEnabled(id)).package!.manifest.version, 2);
+      expect(changes, [id, id, id]);
+      final later = <String>[];
+      final watchLater = service.changes.listen(later.add);
+      addTearDown(watchLater.cancel);
+      await service.refreshRepository(repo, await seal(3, [withdrawn(2)]));
+      await expectLater(service.requireEnabled(id), throwsStateError);
+      await service.uninstall(id);
+      expect(later, [id, id]);
+      expect(changes, [id, id, id, id, id]);
+    });
+
+    test('目录已提交但槽位尚未撤销时重启，在读取授权前重放', () async {
+      await install(1, first);
+      await service.setEnabled(id, true);
+      final slot = await root
+          .list(recursive: true, followLinks: false)
+          .where((entry) => entry.path.endsWith('.slots'))
+          .cast<File>()
+          .single;
+      final old = await slot.readAsBytes();
+      await service.refreshRepository(repo, await seal(2, [withdrawn(1)]));
+      service.close();
+      // 模拟索引已原子切换、槽位仍是旧文件的崩溃现场。
+      final registry = await store.readRegistry();
+      registry['revocations'] = {
+        'repo': repo,
+        'versions': {
+          id: [1],
+        },
+      };
+      await store.writeRegistry(registry);
+      await slot.writeAsBytes(old);
+      expect((await store.read(id))!.enabled, isTrue);
+      open();
+      await expectLater(service.requireEnabled(id), throwsStateError);
+      await expectLater(service.setEnabledAll([id], true), throwsStateError);
+      expect((await store.read(id))!.revoked, isTrue);
+      expect(await store.readRegistry(), isNot(contains('revocations')));
+    });
+
+    test('已吊销版本立即停用，重开后不能批量恢复或卸载重装', () async {
+      await install(1, first);
+      await service.setEnabled(id, true);
+      await service.refreshRepository(repo, await seal(2, [withdrawn(1)]));
+      expect((await source()).enabled, isFalse);
+      expect((await source()).revoked, isTrue);
+      service.close();
+      open();
+      await expectLater(service.setEnabledAll([id], true), conflict);
+      expect((await source()).enabled, isFalse);
+      await service.uninstall(id);
+      await expectLater(install(3, first), conflict);
+      expect(await service.installed(), isEmpty);
+    });
+
+    test('目录回退推荐版本不阻断吊销，用户仍可回滚本机上版', () async {
+      await install(1, first);
+      await install(2, pack(2));
+      await service.setEnabled(id, true);
+      await service.refreshRepository(
+        repo,
+        await seal(3, [withdrawn(2), _animeOffer(first)]),
+      );
+      final revoked = await source();
+      expect(revoked.revoked, isTrue);
+      expect(revoked.enabled, isFalse);
+      expect(await service.catalog(repo), isEmpty);
+      await expectLater(
+        service.install(repo, id, bytes: first),
+        throwsStateError,
+      );
+      await service.rollback(id);
+      final restored = await source();
+      expect(restored.package!.manifest.version, 1);
+      expect(restored.revoked, isFalse);
+      expect(restored.enabled, isFalse);
+    });
+
+    test('前版和候选同时被吊销，不能回滚或审批，当前版保持可用', () async {
+      await install(1, first);
+      await install(2, pack(2));
+      await service.setEnabled(id, true);
+      await install(3, pack(3, expanded: true));
+      final pending = (await source()).pending!;
+      await service.refreshRepository(
+        repo,
+        await seal(4, [withdrawn(1), withdrawn(3)]),
+      );
+      await expectLater(service.rollback(id), conflict);
+      await expectLater(
+        service.approvePending(id, expectedSha256: pending.sha256),
+        conflict,
+      );
+      expect((await source()).package!.manifest.version, 2);
+      expect((await source()).enabled, isTrue);
+    });
+
+    test('单个损坏包不能阻断其他包的撤回，仍能逐个卸载', () async {
+      await install(1, first);
+      final broken = await root
+          .list(recursive: true, followLinks: false)
+          .where((entry) => entry.path.endsWith('.slots'))
+          .cast<File>()
+          .single;
+      const otherId = 'second';
+      final other = packAnimePlugin(
+        manifest: animeManifest(id: otherId),
+        license: 'MIT',
+        script: 'defineAnimeSource({});',
+      );
+      await publish(2, other);
+      await service.install(repo, otherId, bytes: other);
+      await service.setEnabledAll([id, otherId], true);
+      await broken.writeAsBytes([1, 2, 3]);
+      expect((await service.requireEnabled(otherId)).id, otherId);
+      await service.refreshRepository(
+        repo,
+        await seal(3, [
+          withdrawn(1),
+          {...withdrawn(1), 'id': otherId},
+        ]),
+      );
+      final sources = await service.installed();
+      expect(sources, hasLength(2));
+      expect(sources.every((s) => s.revoked && !s.enabled), isTrue);
+      expect((await store.read(otherId))!.revoked, isTrue);
+      await service.uninstall(id);
+      expect((await source()).id, otherId);
+    });
+
+    test('Kazumi 分享导入去除凭据和验证脚本，重启仍默认停用', () async {
+      final raw = jsonEncode({
+        'name': '合成来源',
+        'api': 10,
+        'baseURL': 'https://source.example.test',
+        'searchApiConfig': {
+          'request': {
+            'headers': {'X-Token': 'remove', 'Accept': 'keep'},
+          },
+        },
+        'antiCrawlerConfig': {'captchaScript': 'remove'},
+      });
+      final imported = await service.importKazumi(
+        'kazumi://${base64Encode(utf8.encode(raw))}',
+      );
+      service.close();
+      open();
+      final item = await source();
+      expect(item.id, imported.single);
+      expect(item.package, isNull);
+      expect(item.enabled, isFalse);
+      final rule = item.rule!;
+      expect(rule.searchApiConfig.request.headers, {'Accept': 'keep'});
+      expect(rule.antiCrawlerConfig.captchaScript, isEmpty);
+      expect(exportRuleForShare(rule).warnings, isEmpty);
+    });
+
+    test('无签名规则同名覆盖后重新停用，批次内坏项整批拒绝', () async {
+      final original = (await service.importKazumi(
+        '{"name":"Rule","version":"1"}',
+      )).single;
+      await service.setEnabled(original, true);
+      expect((await source()).enabled, isTrue);
+      await expectLater(
+        service.importKazumi('[{"name":"new"},{"api":0}]'),
+        throwsFormatException,
+      );
+      expect((await source()).enabled, isTrue);
+      final replacement = (await service.importKazumi(
+        '{"name":"rule","version":"2"}',
+      )).single;
+      expect(replacement, original);
+      expect((await source()).enabled, isFalse);
+      expect((await source()).rule!.version, '2');
+      await service.uninstall(original);
+      expect(await service.installed(), isEmpty);
+    });
+
+    test('双轨同名可共存，按源和批量启停跨重启生效', () async {
+      await install(1, first);
+      final unsigned = (await service.importKazumi(
+        jsonEncode({'name': (await source()).name}),
+      )).single;
+      expect(unsigned, isNot(id));
+      await service.setEnabledAll([id, unsigned], true);
+      service.close();
+      open();
+      expect((await service.installed()).where((s) => s.enabled), hasLength(2));
+      await service.setEnabled(id, false);
+      expect(
+        (await service.installed()).singleWhere((s) => s.enabled).id,
+        unsigned,
+      );
+      await service.setEnabledAll([id, unsigned], false);
+      expect((await service.installed()).where((s) => s.enabled), isEmpty);
+      await service.uninstall(unsigned);
+      expect((await source()).id, id);
+      expect(requests, isEmpty);
+    });
+
+    test('整批启用预检包含不兼容规则时，不会先启用另一轨来源', () async {
+      await install(1, first);
+      final imported = await service.importKazumi('{"name":"未来规则","api":11}');
+      await expectLater(
+        service.setEnabledAll([id, ...imported], true),
+        throwsStateError,
+      );
+      final sources = await service.installed();
+      expect(sources, hasLength(2));
+      expect(sources.where((source) => source.enabled), isEmpty);
+    });
+  });
+}
