@@ -123,6 +123,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> {
                 children: [
                   AnimeCollectionCover(
                     subject: row.subject,
+                    allowImages: service.ports.browse?.autoBrowseAllowed == true,
                     width: 64,
                     progress: row.completed ? 1 : row.durationMs > 0 ? row.positionMs / row.durationMs : null,
                   ),

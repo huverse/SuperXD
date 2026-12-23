@@ -13,6 +13,7 @@
   - campusFieldGap 随浮标字号留空，campusSystemOverlay 保持系统栏透明。CampusScrollBehavior 弹性回弹、不拉伸玻璃，iOS 拖动收键盘。按压整块变暗不用水波。CampusBackground 仅作兼容。
   - campus_icons.dart 映射 Lucide。反选用 invertSelection，与 replaceSchedule 共用替换图标及系统符号。CampusIcon 负责静态图标和 iOS 返回尖角，CampusMorphIcon 仅切换时挂形变。启动用 configureCampusIcons 与 precacheCampusMorphIcons。CampusMenuGlyph 自绘两长一短的侧栏图标。
 - 背景：
+  - campus_hero_backdrop.dart 的 CampusHeroBackdrop 复用封面提供者，取首帧缩略图做模糊与对比度保护。高对比度或缺图时只用主题底色。见 anime_ui_hero.dart。
   - campus_background.dart 在 MaterialApp 上方只跑一份 CampusAtmosphere。CampusFogBackdrop 提供柔雾贴图及缩放系数。开浮层、转场、拖动、滚动和后台时暂停，空闲满 idleAfter 停止，恢复从同一相位继续。决策见 _ticking。
   - 云雾走 campusDecorTick，共用 AtmosphereCache。shaders/campus_fog.frag 单遍生成封顶 480px 贴图，未就绪回退 Canvas。iOS 以 10 位贴图和 shaders/campus_fog_blit.frag 在上屏时抖动，安卓在离屏时抖动。避免多层渐变叠出网格。
   - CampusWallpaper 按色调网格覆盖，高对比度隐藏。切换前按屏幕大小预解码再交叉淡化。FrostTexture 批画颗粒。CampusBackdrop 只在入场和转场垫同相位副本。恢复首帧轻暖层放 overlay 槽位。

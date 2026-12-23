@@ -745,6 +745,43 @@ void registerMediaTests() {
       await chunks.close();
     });
 
+    test('长视频已传首块后撤权，停止交付后续内容并撤销租约', () async {
+      var authorized = true;
+      final stopped = Completer<void>();
+      final chunks = StreamController<List<int>>(onCancel: stopped.complete);
+      final gateway = open(
+        stream: (_, _) async => http.StreamedResponse(chunks.stream, 200),
+      );
+      final lease = await gateway.registerStream(
+        _movie,
+        allowedHosts: _hosts,
+        generation: 1,
+        isAuthorized: () => authorized,
+      );
+      chunks.add(List.filled(8192, 71));
+      final response = await send(lease.url);
+      final first = Completer<void>();
+      final done = Completer<void>();
+      final received = <int>[];
+      final subscription = response.stream.listen(
+        (chunk) {
+          received.addAll(chunk);
+          if (!first.isCompleted) first.complete();
+        },
+        onError: (Object _) {},
+        onDone: done.complete,
+      );
+      addTearDown(subscription.cancel);
+      await first.future.timeout(_deadline);
+      authorized = false;
+      chunks.add(List.filled(8192, 72));
+      await stopped.future.timeout(_deadline);
+      await chunks.close();
+      await done.future.timeout(_deadline);
+      expect(received, everyElement(71));
+      expect((await get(lease.url)).statusCode, 404);
+    });
+
     test('close 可重复调用，回环端口关闭且无法再注册', () async {
       final gateway = open();
       final lease = await movie(gateway);

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show Listenable;
+import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:synchronized/synchronized.dart';
 
@@ -9,6 +10,7 @@ import 'package:superxd/domain/anime_danmaku_models.dart';
 import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_plugin_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_remote_models.dart' show MangaRemoteException, mangaHttpsOrigin;
@@ -45,6 +47,8 @@ Future<AnimeGatewayWorkspace> openAnimeGatewayWorkspace(
   AnimeTrackerVault? trackerVault,
   AnimeSyncCredentialVault? syncCredentialVault,
   AnimeSyncKeyVault? syncKeyVault,
+  // 仅供离线回放。各客户端独立关闭，生产环境沿用 CampusHttp.publicOnly。
+  http.Client Function()? createClient,
 }) => _lifecycle.synchronized(() async {
   final path = p.normalize(root.absolute.path);
   var device = _devices[path];
@@ -55,6 +59,7 @@ Future<AnimeGatewayWorkspace> openAnimeGatewayWorkspace(
         root: Directory(path),
         local: local,
         network: network,
+        createClient: createClient,
         appBuild: appBuild,
         verify: envelopeVerifier,
         tracker: trackerVault ?? SecureAnimeTrackerVault(),
@@ -68,6 +73,7 @@ Future<AnimeGatewayWorkspace> openAnimeGatewayWorkspace(
       rethrow;
     }
   } else if (!identical(network, device.network) ||
+      createClient != device.createClient ||
       appBuild != device.appBuild ||
       envelopeVerifier != device.verify ||
       trackerVault != null && !identical(trackerVault, device.tracker) ||
@@ -85,6 +91,7 @@ final class _DeviceWorkspace {
     required this.root,
     required this.local,
     required this.network,
+    required this.createClient,
     required this.appBuild,
     required this.verify,
     required this.tracker,
@@ -95,6 +102,8 @@ final class _DeviceWorkspace {
   final Directory root;
   final AnimeWorkspace local;
   final NetworkPolicy network;
+  final http.Client Function()? createClient;
+  final settingLock = Lock();
   final int appBuild;
   final AnimeEnvelopeVerifier? verify;
   final AnimeTrackerVault tracker;
@@ -107,7 +116,7 @@ final class _DeviceWorkspace {
   int syncGeneration = 0;
 
   Future<void> start() async {
-    engines = _Engines(this, (await local.loadSettings()).offlineQuotaBytes);
+    engines = _Engines(this, await local.loadSettings());
     try {
       // 只对账私有文件，恢复为暂停状态，不恢复上轮的网络地址和授权。
       await engines.downloads.start();
@@ -122,8 +131,7 @@ final class _DeviceWorkspace {
 
   void _invalidateSync() {
     syncGeneration++;
-    engines.webDav?.close();
-    engines.webDav = null;
+    engines.closeWebDav();
   }
 
   // 偏好回调不能阻塞通知。紧随其后的清除或关闭仍须等已发出的取消回执。
@@ -138,7 +146,12 @@ final class _DeviceWorkspace {
 
   void _networkChanged() {
     if (clearing) return;
-    if (!network.allows(NetworkService.animeTracker)) engines.resetTracker();
+    if (!network.allows(NetworkService.animeDownload)) _track(engines.downloads.pauseAll());
+    if (!network.allows(NetworkService.animeTracker)) {
+      engines.resetTracker();
+    } else if (!network.allows(NetworkService.animeAuto)) {
+      engines.stopAutoTracker();
+    }
     // 长连接和原生窗口无法靠下一次 HTTP 请求的门禁停止。
     if (!network.allows(NetworkService.animeSync)) {
       _invalidateSync();
@@ -151,8 +164,11 @@ final class _DeviceWorkspace {
     }
   }
 
-  Future<void> clear() async {
+  Future<void> clear(AnimeGatewayWorkspace owner) async {
     clearing = true;
+    for (final handle in handles) {
+      if (handle != owner) handle._externalClears.add(null);
+    }
     try {
       try {
         await Future.wait([engines.close(), ..._draining, for (final handle in handles) handle._stopResolver()]);
@@ -162,13 +178,17 @@ final class _DeviceWorkspace {
       }
     } finally {
       // 页面清除后可继续使用，旧客户端和旧队列不得再写入新目录。
-      engines = _Engines(this, AnimeSettings.defaultOfflineQuotaBytes);
+      engines = _Engines(this, const AnimeSettings());
       clearing = false;
     }
   }
 
   Future<void> release(AnimeGatewayWorkspace handle) async {
     handles.remove(handle);
+    // 订阅者可能已暂停，不能占住设备锁等待它恢复。
+    unawaited(handle._externalClears.close());
+    if (engines.roomOwner == handle) await engines.leaveRoom();
+    if (engines.webDavOwner == handle) engines.closeWebDav();
     if (handles.isNotEmpty) {
       await Future.wait([handle._stopResolver(), ..._draining]);
       return;
@@ -187,35 +207,56 @@ final class _DeviceWorkspace {
 
 /// 同一代共用一份路由请求窗口、扩展仓库和离线配额。只有用户发起同步或一起看才建立对应会话。
 final class _Engines {
-  _Engines(this.device, int quota) {
+  _Engines(this.device, this.settings) {
+    final createClient = device.createClient;
     bool browse() => allows(NetworkService.animeBrowse);
-    bangumi = AnimeBangumiClient(onBeforeRequest: browse);
-    traceMoe = AnimeTraceMoeClient(onBeforeRequest: browse);
+    bangumi = AnimeBangumiClient(client: createClient?.call(), onBeforeRequest: browse);
+    traceMoe = AnimeTraceMoeClient(client: createClient?.call(), onBeforeRequest: browse);
     const appId = String.fromEnvironment('SUPERXD_DANDAN_APPID');
     const secret = String.fromEnvironment('SUPERXD_DANDAN_SECRET');
     danDan = const AnimeDanDanSigner(appId: appId, appSecret: secret).enabled
         ? AnimeDanDanClient(
+            client: createClient?.call(),
             appId: appId,
             appSecret: secret,
             onBeforeRequest: () => allows(NetworkService.animeDanmaku),
           )
         : null;
-    media = AnimeMediaGateway(onBeforeRequest: browse);
+    media = AnimeMediaGateway(client: createClient?.call(), onBeforeRequest: browse);
     plugins = AnimePluginStore(device.root);
     extensions = AnimeExtensionService(
       store: plugins,
+      client: createClient?.call(),
       appBuild: device.appBuild,
       verify: device.verify ?? (_, {pinnedPublicKeyBase64}) async => throw const FormatException('未配置动漫验签'),
       onBeforeRequest: () => allows(NetworkService.animeExtensions),
     );
     final window = AnimeRequestWindow();
-    router = AnimeSourceRouter(onBeforeRequest: browse, window: window);
-    search = AnimeExtensionSearch(service: extensions, window: window, onBeforeRequest: browse);
-    offline = AnimeOfflineStore(Directory(p.join(device.root.path, 'toolbox', 'anime')), quotaBytes: quota);
-    downloads = AnimeDownloadQueue(store: offline, onBeforeRequest: () => allows(NetworkService.animeDownload));
+    router = AnimeSourceRouter(client: createClient?.call(), onBeforeRequest: browse, window: window);
+    search = AnimeExtensionSearch(
+      createClient: createClient,
+      service: extensions,
+      window: window,
+      onBeforeRequest: browse,
+    );
+    offline = AnimeOfflineStore(
+      Directory(p.join(device.root.path, 'toolbox', 'anime')),
+      quotaBytes: settings.offlineQuotaBytes,
+    );
+    downloads = AnimeDownloadQueue(
+      store: offline,
+      client: createClient?.call(),
+      episodeConcurrency: settings.readDefault(AnimeDefault.episodeConcurrency),
+      segmentConcurrency: settings.readDefault(AnimeDefault.segmentConcurrency),
+      onBeforeRequest: () => allows(NetworkService.animeDownload),
+      onBeforeDanmakuRequest: () => settings.danmakuEnabled && allows(NetworkService.animeDanmaku),
+      loadMetadata: device.local.loadDownloadMetadata,
+      danDan: danDan,
+    );
   }
 
   final _DeviceWorkspace device;
+  AnimeSettings settings;
   late final AnimeBangumiClient bangumi;
   late final AnimeTraceMoeClient traceMoe;
   late final AnimeDanDanClient? danDan;
@@ -229,15 +270,40 @@ final class _Engines {
   AnimeBangumiSync? _tracker;
   AnimeBangumiSync get bangumiSync => _tracker ??= AnimeBangumiSync(
     vault: device.tracker,
+    client: device.createClient?.call(),
     onBeforeRequest: () => allows(NetworkService.animeTracker),
   );
+  AnimeBangumiSync? _autoTracker;
+  AnimeBangumiSync get autoBangumiSync => _autoTracker ??= AnimeBangumiSync(
+    vault: device.tracker,
+    client: device.createClient?.call(),
+    onBeforeRequest: () async =>
+        (await device.tracker.read())?.autoPush == true &&
+        !settings.incognito &&
+        allows(NetworkService.animeAuto) &&
+        allows(NetworkService.animeTracker),
+  );
   AnimeWebDavSync? webDav;
+  AnimeGatewayWorkspace? webDavOwner;
   AnimeSyncPlayClient? room;
+  AnimeGatewayWorkspace? roomOwner;
   bool _closed = false;
 
   bool allows(NetworkService purpose) => !_closed && device.network.allows(purpose);
 
+  void closeWebDav() {
+    webDav?.close();
+    webDav = null;
+    webDavOwner = null;
+  }
+
+  void stopAutoTracker() {
+    _autoTracker?.close();
+    _autoTracker = null;
+  }
+
   void resetTracker() {
+    stopAutoTracker();
     _tracker?.close();
     _tracker = null;
   }
@@ -245,6 +311,7 @@ final class _Engines {
   Future<void> leaveRoom() async {
     final current = room;
     room = null;
+    roomOwner = null;
     await current?.close();
   }
 
@@ -255,7 +322,7 @@ final class _Engines {
     traceMoe.close();
     danDan?.close();
     resetTracker();
-    webDav?.close();
+    closeWebDav();
     extensions.close();
     await Future.wait([
       leases,
@@ -270,17 +337,27 @@ final class _Engines {
 }
 
 /// 工作区开关和本机操作均不联网，不受设备联网偏好变更影响。
-final class AnimeGatewayWorkspace implements AnimeGatewayPort {
+final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpdater, AnimeWorkspaceResets {
   AnimeGatewayWorkspace._(this._device, this._resolver);
 
   final _DeviceWorkspace _device;
   final AnimeMediaResolvePort? _resolver;
+  final _externalClears = StreamController<void>.broadcast(sync: true);
+  @override
+  Stream<void> get externalClears => _externalClears.stream;
+
   AnimeMediaResolveGuard? _guard;
   Future<void>? _closing;
 
   _DeviceWorkspace get _active {
     if (_closing != null || _device.clearing) throw StateError('动漫工作区已关闭或正在清除');
     return _device;
+  }
+
+  // 播放结束可晚于另一个入口的清除。旧会话即使仍在退场也不能再写进度。
+  bool Function() captureGeneration() {
+    final engines = _engines;
+    return () => _closing == null && !_device.clearing && identical(engines, _device.engines);
   }
 
   AnimeWorkspace get _local => _active.local;
@@ -295,6 +372,7 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort {
   AnimeDownloadQueue get downloads => _engines.downloads;
   AnimeOfflineStore get offlineStore => _engines.offline;
   AnimeBangumiSync get bangumiSync => _engines.bangumiSync;
+  AnimeBangumiSync get autoBangumiSync => _engines.autoBangumiSync;
   AnimeTrackerVault get trackerVault => _active.tracker;
   AnimeSyncCredentialVault get syncCredentialVault => _active.credentials;
   AnimeSyncKeyVault get syncKeyVault => _active.keys;
@@ -304,7 +382,7 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort {
 
   @override
   Future<List<AnimeDanmakuItem>> fetchDanmaku(int episodeId) async =>
-      await danDan?.fetchComments(episodeId) ?? const [];
+      await danDan?.fetchComments(episodeId, chConvert: currentSettings.readDefault(AnimeDefault.chConvert)) ?? const [];
 
   @override
   AnimeMediaResolvePort get mediaResolver {
@@ -321,18 +399,87 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort {
     await guard?.close();
   }
 
-  Future<AnimeWebDavSync> openWebDavSync() async {
+  Future<AnimeSyncState> readSyncState() async {
+    final sources = await extensions.installed();
+    final rules = <AnimePendingRule>[];
+    // 本机清单不记录安装时间，用固定起点以免每次读取都改变摘要。
+    final unknown = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    for (final source in sources) {
+      if (source.revoked) continue;
+      try {
+        rules.add(AnimePendingRule(
+          ruleId: source.id,
+          name: source.name,
+          kind: source.isKazumi ? AnimeRuleKind.kazumiJson.name : AnimeRuleKind.sxdAnime.name,
+          version: source.package?.manifest.version.toString() ?? '',
+          updatedAt: unknown,
+        ));
+      } on FormatException catch (error, stack) {
+        // 自定义规则名可能带链接或令牌。只跳过这份摘要，不影响其他分区的备份。
+        campusLog('[AnimeSync] action=omit_rule errorType=${error.runtimeType}\n$stack');
+      }
+    }
+    return _local.readSyncState(installed: rules);
+  }
+
+  // 恢复与本机偏好的读改写共用一把锁。新偏好生效后才允许下一次局部更新。
+  Future<void> commitSyncState(
+    AnimeSyncState previous,
+    AnimeSyncSnapshot snapshot, {
+    AnimeWebDavSync? session,
+    AnimeSyncCheckpoint? checkpoint,
+  }) => _active.settingLock.synchronized(() async {
+    final engines = _engines;
+    if ((session == null) != (checkpoint == null) || session != null && session != engines.webDav) {
+      throw const AnimeGatewayException(AnimeGatewayError.cancelled);
+    }
+    await _local.commitSyncState(previous, snapshot, checkpoint?.toJson());
+    if (!identical(snapshot, previous.snapshot)) {
+      final settings = await _local.loadSettings();
+      if (!engines._closed) _applySettings(engines, settings);
+    }
+  });
+
+  Future<void> testWebDavConnection({(String, String)? expectedAccount}) async {
+    final probe = await _webDav(probe: true, expectedAccount: expectedAccount);
+    try {
+      await probe.testConnection();
+    } finally {
+      final engines = _device.engines;
+      if (engines.webDav == probe) engines.closeWebDav();
+    }
+  }
+
+  Future<AnimeWebDavSync> openWebDavSync({(String, String)? expectedAccount, String? expectedFingerprint}) =>
+      _webDav(probe: false, expectedAccount: expectedAccount, expectedFingerprint: expectedFingerprint);
+
+  Future<AnimeWebDavSync> _webDav({
+    required bool probe,
+    (String, String)? expectedAccount,
+    String? expectedFingerprint,
+  }) async {
     final engines = _engines;
     final generation = _device.syncGeneration;
-    bool allowed() => generation == _device.syncGeneration && engines.allows(NetworkService.animeSync);
+    bool allowed() => _closing == null && generation == _device.syncGeneration && engines.allows(NetworkService.animeSync);
     if (!allowed()) throw const AnimeGatewayException(AnimeGatewayError.denied);
     final config = await syncCredentialVault.read();
-    final key = await syncKeyVault.read();
+    final key = probe ? AnimeSyncKey.generate() : await syncKeyVault.read();
     if (_closing != null) throw const AnimeGatewayException(AnimeGatewayError.cancelled);
     if (!allowed()) throw const AnimeGatewayException(AnimeGatewayError.denied);
-    engines.webDav?.close();
     if (config == null || key == null) throw StateError('尚未配置动漫同步账号或密钥');
-    return engines.webDav = AnimeWebDavSync(config: config, key: key, onBeforeRequest: allowed);
+    if (expectedAccount != null && expectedAccount != (config.endpointUrl, config.username) ||
+        expectedFingerprint != null && expectedFingerprint != key.fingerprint) {
+      throw StateError('当前配置已变更，请重新确认');
+    }
+    final next = AnimeWebDavSync(
+      config: config,
+      key: key,
+      client: _device.createClient?.call(),
+      onBeforeRequest: allowed,
+    );
+    engines.closeWebDav();
+    engines.webDavOwner = this;
+    return engines.webDav = next;
   }
 
   Future<AnimeSyncPlayClient> openSyncPlay({
@@ -344,14 +491,25 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort {
   }) => _lifecycle.synchronized(() async {
     final engines = _engines;
     await engines.leaveRoom();
-    return engines.room = AnimeSyncPlayClient(
+    final client = AnimeSyncPlayClient(
       endpoint: endpoint,
       username: username,
       room: room,
       identity: identity,
       password: password,
-      onBeforeConnect: () => engines.allows(NetworkService.animeSync),
+      onBeforeConnect: () => _closing == null && engines.allows(NetworkService.animeSync),
     );
+    engines.roomOwner = this;
+    return engines.room = client;
+  });
+
+  // 迟到的退出只释放原会话，另一个入口已经加入的新房间不受影响。
+  Future<void> leaveSyncPlay([AnimeSyncPlayClient? session]) => _lifecycle.synchronized(() async {
+    if (_closing == null && _engines.roomOwner == this && (session == null || identical(_engines.room, session))) {
+      await _engines.leaveRoom();
+    } else {
+      await session?.close();
+    }
   });
 
   static const _services = {
@@ -364,6 +522,13 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort {
     NetworkService.animeSync,
     NetworkService.animeWebResolve,
   };
+
+  bool allows(NetworkService service, {bool userInitiated = true}) =>
+      _closing == null &&
+      !_device.clearing &&
+      _services.contains(service) &&
+      _engines.allows(service) &&
+      (userInitiated || service != NetworkService.animeWebResolve && _engines.allows(NetworkService.animeAuto));
 
   // [人工决策-2026-12-23 19:05:06] D5 逐跳重问策略，自动任务还要获准后台联网，网页解析必须主动发起。
   // 此处只核对用途和公网 HTTPS 来源，连接阶段仍须由 CampusHttp.publicOnly 核对真实对端。
@@ -384,13 +549,38 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort {
   }
 
   @override
-  Future<AnimeSettings> loadSettings() => _local.loadSettings();
-  @override
-  Future<void> saveSettings(AnimeSettings settings) async {
-    final store = offlineStore;
-    await _local.saveSettings(settings);
-    store.quotaBytes = settings.offlineQuotaBytes > 0 ? settings.offlineQuotaBytes : AnimeSettings.defaultOfflineQuotaBytes;
+  AnimeSettings get currentSettings =>
+      _device.clearing || _closing != null ? const AnimeSettings() : _device.engines.settings;
+
+  void _applySettings(_Engines engines, AnimeSettings settings) {
+    engines.settings = settings;
+    engines.offline.quotaBytes = settings.offlineQuotaBytes > 0
+        ? settings.offlineQuotaBytes
+        : AnimeSettings.defaultOfflineQuotaBytes;
+    engines.downloads.updateConcurrency(
+      settings.readDefault(AnimeDefault.episodeConcurrency),
+      settings.readDefault(AnimeDefault.segmentConcurrency),
+    );
   }
+
+  @override
+  Future<AnimeSettings> loadSettings() => _active.settingLock.synchronized(() async {
+    final engines = _engines;
+    final settings = await _local.loadSettings();
+    if (!engines._closed) _applySettings(engines, settings);
+    return settings;
+  });
+
+  @override
+  Future<void> saveSettings(AnimeSettings settings) => updateSettings((_) => settings);
+
+  @override
+  Future<void> updateSettings(AnimeSettings Function(AnimeSettings) change) => _active.settingLock.synchronized(() async {
+    final engines = _engines;
+    final settings = change(engines.settings);
+    await _local.saveSettings(settings);
+    if (!engines._closed) _applySettings(engines, settings);
+  });
 
   @override
   Future<void> upsertSubject(AnimeSubject subject) => _local.upsertSubject(subject);
@@ -481,7 +671,7 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort {
   @override
   Future<void> clearAll() {
     if (_closing != null) return Future.error(StateError('动漫工作区已关闭'));
-    return _lifecycle.synchronized(_device.clear);
+    return _lifecycle.synchronized(() => _device.clear(this));
   }
 
   @override

@@ -43,6 +43,7 @@ class AnimePlayerControls extends StatefulWidget {
     required this.opEdBar,
     this.onNext,
     this.autoNext = true,
+    this.autoNextAllowed,
     this.onSource,
     this.error,
   });
@@ -51,6 +52,7 @@ class AnimePlayerControls extends StatefulWidget {
   final String title, subtitle;
   final String? error;
   final bool fullscreen, busy, autoNext;
+  final bool Function()? autoNextAllowed;
   final CinemaFit fit;
   final ValueChanged<CinemaFit> onFit;
   final ValueChanged<Duration> onSeek;
@@ -94,6 +96,7 @@ class _AnimePlayerControlsState extends State<AnimePlayerControls> with WidgetsB
     return (state == null || state == AppLifecycleState.resumed) &&
         ModalRoute.isCurrentOf(context) != false &&
         widget.autoNext &&
+        (widget.autoNextAllowed?.call() ?? true) &&
         widget.onNext != null &&
         !_menu &&
         !_dragging &&

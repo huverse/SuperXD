@@ -151,6 +151,7 @@ class AnimeFollowView extends StatelessWidget {
 
   Widget _card(BuildContext context, AnimeFollowRecord record, {double? coverWidth}) {
     final subject = record.subject;
+    final allowImages = service.ports.browse?.autoBrowseAllowed == true;
     final meta = <String>[
       if (subject != null && subject.ratingScore > 0) '${subject.ratingScore.toStringAsFixed(1)} 分',
       if (subject != null && subject.totalEpisodes > 0) '共 ${subject.totalEpisodes} 集',
@@ -178,7 +179,7 @@ class AnimeFollowView extends StatelessWidget {
             ? Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  AnimeCollectionCover(subject: subject, width: coverWidth, showScore: true),
+                  AnimeCollectionCover(subject: subject, width: coverWidth, showScore: true, allowImages: allowImages),
                   const SizedBox(height: CampusGap.small),
                   Expanded(child: Padding(padding: const EdgeInsets.symmetric(horizontal: CampusGap.tight), child: title)),
                   Row(
@@ -194,7 +195,7 @@ class AnimeFollowView extends StatelessWidget {
             : Row(
                 spacing: CampusGap.medium,
                 children: [
-                  AnimeCollectionCover(subject: subject, width: 60),
+                  AnimeCollectionCover(subject: subject, width: 60, allowImages: allowImages),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,

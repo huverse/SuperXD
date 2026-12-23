@@ -8,6 +8,7 @@ import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/campus_crypto.dart';
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_remote_models.dart' show safeMangaRemoteText;
 import 'package:superxd/domain/week.dart' show parseIsoDate;
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/local/anime_tracker_vault.dart';
@@ -44,11 +45,12 @@ typedef AnimeCollectionChange = ({
 
 /// 本轮只处理选定层。未选中的本机字段保持原样，推送时重新读取其远端值。
 final class AnimeCollectionMergeReport {
-  AnimeCollectionMergeReport._(this.layer, this.changes, [this._session, this._owner]);
+  AnimeCollectionMergeReport._(this.layer, this.changes, [this._session, this._owner, this.titles = const {}]);
   final _Session? _session;
   final _Owner? _owner;
   final AnimeCollectionLayer layer;
   final List<AnimeCollectionChange> changes;
+  final Map<int, String> titles;
 
   List<AnimeSyncCollection> get merged => [for (final change in changes) change.merged];
 
@@ -269,6 +271,7 @@ final class AnimeBangumiSync {
   int get _generation => _session.generation;
   bool _closed = false;
   Completer<void>? _active;
+  final _guards = <Completer<void>>{};
   static final _wire = AnimeSyncLock();
   static final _authChanges = AnimeSyncLock();
   static final _writes = AnimeSyncLock();
@@ -278,6 +281,20 @@ final class AnimeBangumiSync {
 
   void _check(int generation) {
     if (_closed || _generation != generation) throw _cancelled;
+  }
+
+  /// 持有预览时另一入口可能换号。仅返回有效性，不将授权内容交给页面。
+  bool Function() captureSession() {
+    final generation = _generation;
+    return () => !_closed && _generation == generation;
+  }
+
+  Future<void> setAutoPush(bool enabled, {required String username}) {
+    final owner = (generation: _generation, username: username);
+    return _authChanges.synchronized(() async {
+      final account = await _account(owner);
+      if (!await _vault.replaceIfCurrent(account, account.withAutoPush(enabled))) throw _cancelled;
+    });
   }
 
   void _invalidate() {
@@ -291,15 +308,32 @@ final class AnimeBangumiSync {
     _closed = true;
     final active = _active;
     if (active != null && !active.isCompleted) active.complete();
+    for (final guard in _guards) {
+      guard.complete();
+    }
     _http.close();
   }
 
+  Future<void> _checkAccess(int generation) async {
+    _check(generation);
+    final stop = Completer<void>();
+    _guards.add(stop);
+    try {
+      await checkAnimeAccess(_onBeforeRequest, stop.future, const Duration(seconds: 12));
+      _check(generation);
+    } finally {
+      _guards.remove(stop);
+    }
+  }
+
   /// 在用户确认解除授权后调用，当前代次的在途请求不再提交。
-  Future<void> disconnect() {
-    if (_closed) return Future.error(_cancelled);
-    _invalidate();
+  Future<void> disconnect({bool Function()? confirmed}) {
+    if (_closed || confirmed?.call() == false) return Future.error(_cancelled);
+    // 无界面确认的调用仍立即撤销在途换票。界面确认只针对当次授权，
+    // 若锁内已有换号操作，先等它提交，再核对确认时的代次。
+    if (confirmed == null) _invalidate();
     return _authChanges.synchronized(() async {
-      if (_closed) throw _cancelled;
+      if (_closed || confirmed?.call() == false) throw _cancelled;
       _invalidate();
       await _vault.remove();
     });
@@ -315,20 +349,23 @@ final class AnimeBangumiSync {
     _Data? body,
   }) => _wire.synchronized(() async {
     _check(generation);
-    final delay = _next - _elapsed.elapsed;
-    if (delay > Duration.zero) await Future<void>.delayed(delay);
-    _check(generation);
-    final wait = _session.cooldown?.difference(_now());
-    if (wait != null && wait > Duration.zero) {
-      throw AnimeGatewayException(AnimeGatewayError.rateLimited, statusCode: 429, retryAfter: wait);
-    }
     final stop = _session.active = _active = Completer<void>();
+    var started = false;
     try {
+      // 等待窗口时也响应关闭与解绑，取消后立即回收限频计时器。
+      final delay = _next - _elapsed.elapsed;
+      if (delay > Duration.zero) await stop.future.timeout(delay, onTimeout: () {});
+      _check(generation);
+      final wait = _session.cooldown?.difference(_now());
+      if (wait != null && wait > Duration.zero) {
+        throw AnimeGatewayException(AnimeGatewayError.rateLimited, statusCode: 429, retryAfter: wait);
+      }
+      // 先等凭据库，最后核对网络策略，避免读凭据期间撤回授权后仍出站。
+      if (owner != null && (await _account(owner)).accessToken != token) throw _cancelled;
       await checkAnimeAccess(_onBeforeRequest, stop.future, const Duration(seconds: 12));
       _check(generation);
-      // 等待限频或联网确认时，同一凭据库可能从其他入口完成解绑或轮换。
-      if (owner != null && (await _account(owner)).accessToken != token) throw _cancelled;
       // 写请求必须看到具体状态。202 等待执行，206 非完整结果，均不能确认本次提交。
+      started = true;
       final bytes = BytesBuilder(copy: false);
       final result = await _http.sendStream(
         method,
@@ -384,7 +421,7 @@ final class AnimeBangumiSync {
     } finally {
       _session.active = _active = null;
       // 网络策略也可异步等待。以上一响应收尾计时，避免放行后相邻请求撞车。
-      _next = _elapsed.elapsed + const Duration(milliseconds: 225);
+      if (started) _next = _elapsed.elapsed + const Duration(milliseconds: 225);
     }
   });
 
@@ -397,7 +434,7 @@ final class AnimeBangumiSync {
     if (clientId.isEmpty || clientId.length > 512 || RegExp(r'[^\x21-\x7e]').hasMatch(clientId)) throw _invalid;
     final generation = _generation;
     _check(generation);
-    await checkAnimeAccess(_onBeforeRequest, Completer<void>().future, const Duration(seconds: 12));
+    await _checkAccess(generation);
     final state = base64UrlNoPad(secureRandomBytes(32));
     final verifier = base64UrlNoPad(secureRandomBytes(32));
     final hash = await _stateHash(state);
@@ -580,8 +617,9 @@ final class AnimeBangumiSync {
               );
               if (fresh.username != owner.username) throw _auth;
               _check(owner.generation);
-              if (!await _vault.replaceIfCurrent(current, fresh)) throw _cancelled;
-              return fresh;
+              final renewed = fresh.withAutoPush(current.autoPush);
+              if (!await _vault.replaceIfCurrent(current, renewed)) throw _cancelled;
+              return renewed;
             } catch (error, stack) {
               // 只有换票本身明确被拒时才可稍后重试。换票后的 /me 失败不再使用旧刷新令牌。
               if (!exchanged &&
@@ -634,7 +672,7 @@ final class AnimeBangumiSync {
     _Owner owner,
     String suffix,
     int limit,
-    MapEntry<int, T> Function(_Data) parseRow,
+    MapEntry<int, T> Function(_Data, AnimeTrackerTokenRecord?) parseRow,
   ) async {
     final result = <int, T>{};
     int? total;
@@ -661,7 +699,7 @@ final class AnimeBangumiSync {
       total = count as int?;
       for (final row in rows) {
         if (row is! _Data) throw _badData;
-        final entry = parseRow(row);
+        final entry = parseRow(row, account);
         if (entry.value case final AnimeSyncCollection item) _rejectEcho(item, account!);
         if (result.containsKey(entry.key)) throw _badData;
         result[entry.key] = entry.value;
@@ -674,9 +712,22 @@ final class AnimeBangumiSync {
 
   Future<List<AnimeSyncCollection>> pullCollections() async => _pullCollections(await _owner());
 
-  Future<List<AnimeSyncCollection>> _pullCollections(_Owner owner) async {
-    final rows = await _pages(owner, '', 50, (row) {
+  Future<List<AnimeSyncCollection>> _pullCollections(_Owner owner, {Map<int, String>? titles}) async {
+    final rows = await _pages(owner, '', 50, (row, account) {
       final value = _collection(row);
+      // 标题随收藏分页返回，预览无需为每个远端条目另取详情。
+      final subject = row['subject'];
+      if (titles != null && account != null && subject is _Data) {
+        for (final field in ['name_cn', 'name']) {
+          final name = subject[field];
+          if (name is String && safeMangaRemoteText(name) &&
+              !name.contains(account.accessToken) &&
+              (account.refreshToken == null || !name.contains(account.refreshToken!))) {
+            titles[value.subjectId] = name;
+            break;
+          }
+        }
+      }
       return MapEntry(value.subjectId, value);
     });
     return List.unmodifiable(rows.values);
@@ -690,15 +741,18 @@ final class AnimeBangumiSync {
   }) async {
     final snapshot = local.toList();
     final owner = await _owner();
+    final titles = <int, String>{};
     final report = AnimeCollectionMergeReport.merge(
       local: snapshot,
-      remote: await _pullCollections(owner),
+      remote: await _pullCollections(owner, titles: titles),
       strategy: strategy,
       layer: layer,
     );
     _check(owner.generation);
-    return AnimeCollectionMergeReport._(layer, report.changes, _session, owner);
+    return AnimeCollectionMergeReport._(layer, report.changes, _session, owner, Map.unmodifiable(titles));
   }
+
+  Future<AnimeSyncCollection?> currentCollection(int id) async => _current(await _owner(), _id(id));
 
   Future<AnimeSyncCollection?> _current(_Owner owner, int id) async {
     try {
@@ -713,7 +767,7 @@ final class AnimeBangumiSync {
   }
 
   Future<Map<int, AnimeBangumiEpisodeStatus>> _episodes(_Owner owner, int subjectId) =>
-      _pages(owner, '/${_id(subjectId)}/episodes', 100, (row) {
+      _pages(owner, '/${_id(subjectId)}/episodes', 100, (row, _) {
         final episode = row['episode'];
         if (episode != null && episode is! _Data) throw _badData;
         final nested = episode as _Data?;
@@ -825,6 +879,10 @@ final class AnimeBangumiSync {
         }
       }
       if (before.isEmpty) return AnimeBangumiWriteResult.skipped;
+      // 拉取分集期间可能已经撤回自动联网或授权。明确禁止发送时不建立写入待办。
+      if (action == AnimeEpisodeAction.completed && single) {
+        await _checkAccess(owner.generation);
+      }
       return _commit(owner, _EpisodeIntent(subjectId, before, status, single));
     });
   }
@@ -888,10 +946,13 @@ final class AnimeBangumiSync {
       _writes.synchronized(() => _clear(confirmed._owner, confirmed._raw));
 
   /// 只有确认仍为写前状态才允许用户重试。部分成功只补剩余的真实分集。
-  Future<AnimeBangumiWriteResult> retryPending() async {
+  Future<AnimeBangumiWriteResult> retryPending({AnimeBangumiPending? confirmed}) async {
     final owner = await _owner();
     return _writes.synchronized(() async {
       final raw = await _vault.readIntent(owner.username);
+      if (confirmed != null && (owner != confirmed._owner || raw != confirmed._raw)) {
+        throw const AnimeBangumiWriteConflict();
+      }
       if (raw == null) return AnimeBangumiWriteResult.nothingPending;
       final intent = _Intent.decode(raw);
       switch (intent) {

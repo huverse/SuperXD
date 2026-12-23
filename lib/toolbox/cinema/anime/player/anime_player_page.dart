@@ -47,7 +47,12 @@ class AnimePlayerPage extends StatefulWidget {
     this.setAwake,
     this.now,
     this.searchDanDan,
+    this.loadSources,
+    this.autoNextAllowed,
+    this.danmakuAutoAllowed,
     this.openSyncplay,
+    this.onCompleted,
+    this.canSave,
     this.savePng,
     this.openExternal,
     this.shaders = const AnimeShaderAssets(),
@@ -61,7 +66,11 @@ class AnimePlayerPage extends StatefulWidget {
   final Future<void> Function(bool)? setAwake;
   final Duration Function()? now;
   final AnimeDanDanSearch? searchDanDan;
+  final Stream<List<AnimePlayerSource>> Function()? loadSources;
+  final bool Function()? autoNextAllowed, danmakuAutoAllowed;
   final AnimeSyncplayOpen? openSyncplay;
+  final Future<void> Function(AnimeWatchProgress progress)? onCompleted;
+  final bool Function()? canSave;
   final Future<bool> Function(Uint8List)? savePng;
   // 本地文件由宿主按平台授予只读权限，在线只传本机回环租约。
   final Future<bool> Function(Uri)? openExternal;
@@ -70,9 +79,11 @@ class AnimePlayerPage extends StatefulWidget {
   AnimeSyncLock get _history => _progressQueues[workspace] ??= AnimeSyncLock();
 
   /// 详情、历史与下载入口可在此返回后刷新。等转场和最后一笔进度完成，避免读到上一节拍。
-  Future<void> push(BuildContext context) async {
+  Future<void> push(BuildContext context, {void Function(Route<Object?>)? trackRoute}) async {
     final route = CampusPageRoute<void>(name: 'AnimePlayerPage', builder: (_) => this);
-    await Navigator.of(context).push(route);
+    trackRoute?.call(route);
+    // 整棵导航树被替换时没有 pop 回执，转场路由仍会在销毁时完成。
+    unawaited(Navigator.of(context).push(route));
     await route.completed;
     await _history.synchronized(() async {});
   }
@@ -115,6 +126,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   AnimeShaderPreset get _preset => _activePreset.value;
   set _preset(AnimeShaderPreset value) => _activePreset.value = value;
   bool _sleepExpired = false;
+  int _backgroundGeneration = 0;
   bool get _canPlay => _foreground && !_sleepExpired;
   bool _applying = false, _brokenShader = false;
   bool _awake = false, _fullscreen = false, _opening = false, _foreground = true, _leaving = false;
@@ -148,6 +160,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   void _background() {
     if (!_foreground) return;
     _foreground = false;
+    _backgroundGeneration++;
     _room.suspend();
     _syncAwake();
     unawaited(_saves.now());
@@ -210,11 +223,14 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
 
   // 在切换前截取原线路的单条记录，异步等待时不再读可变的当前集。
   (AnimePlayerInput, int, int)? _lastSave;
+  final _completed = <String>{};
   Future<void> _save({bool seek = false}) async {
     final session = _current;
     if (session == null || session.settings.incognito) return;
     final input = session.input, episode = input.episode;
-    final position = session.position.inMilliseconds, duration = session.duration.inMilliseconds;
+    final duration = math.max(0, session.duration.inMilliseconds);
+    final elapsed = math.max(0, session.position.inMilliseconds);
+    final position = duration > 0 ? math.min(elapsed, duration) : elapsed;
     final key = (input, position, duration);
     if (_lastSave == key || !seek && position <= 0 && _lastSave?.$1 != input) return;
     _lastSave = key;
@@ -233,8 +249,16 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       updatedAt: DateTime.now().toUtc(),
     );
     final workspace = widget.workspace;
+    final completed = widget.onCompleted;
+    final canSave = widget.canSave;
     try {
-      await widget._history.synchronized(() => workspace.saveProgress(record));
+      await widget._history.synchronized(() async {
+        if (canSave?.call() != false) await workspace.saveProgress(record);
+      });
+      if (canSave?.call() == false) return;
+      if (record.completed && completed != null && _completed.add(record.episodeId)) {
+        unawaited(finishAnimePlayer('track_episode', () => completed(record)));
+      }
     } catch (error, stack) {
       if (_lastSave == key) _lastSave = null;
       logAnimePlayer('save_progress', error, stack);
@@ -331,6 +355,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         },
         onShaderError: () => _shaderFailure(next),
         searchDanDan: widget.searchDanDan,
+        danmakuAutoAllowed: () => _alive && _foreground && (widget.danmakuAutoAllowed?.call() ?? true),
         sendChat: widget.openSyncplay == null ? null : _room.sendChat,
       );
       _candidate = pending = next;
@@ -343,7 +368,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         next.open(
           target.isNegative ? Duration.zero : target,
           play: resume && _canPlay,
-          rate: old?.engine.state.rate ?? 1,
+          rate: old?.engine.state.rate ?? settings.readDefault(AnimeDefault.playbackSpeed),
           volume: old?.engine.state.volume ?? 100,
         ),
         const Duration(seconds: 45),
@@ -436,12 +461,30 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     await _current!.setRate(rate);
   }
 
+  Future<void> _editDanmaku(AnimePlaybackSession session) async {
+    // 编辑弹幕不向整个房间广播暂停，原先暂停或后台中的视频也不自动恢复。
+    final generation = _backgroundGeneration;
+    final pause = session.playing && !_room.connected && session.comments.controller.config.pauseOnEdit;
+    if (pause) await session.setPlaying(false);
+    if (!mounted || !_available || _current != session) return;
+    try {
+      await session.comments.show(context);
+    } finally {
+      if (pause && _available && _canPlay && _current == session && generation == _backgroundGeneration) {
+        await session.setPlaying(true);
+      }
+    }
+  }
+
+  bool get _canSwitch => args.sources.length > 1 || _source != null && widget.loadSources != null;
+
   Future<void> _chooseSource() async {
     final source = _source;
     if (source == null || _opening) return;
     final selection = await showAnimeSwitchSourceSheet(
       context,
       sources: args.sources,
+      loadSources: widget.loadSources,
       current: source,
       episodeId: _episode.episodeId,
       workspace: widget.workspace,
@@ -623,7 +666,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
                         label: const Text('重新载入'),
                       ),
                     ),
-                    if (args.sources.length > 1)
+                    if (_canSwitch)
                       FilledButton.tonalIcon(
                         onPressed: _chooseSource,
                         icon: const CampusIcon(CampusIcons.swapDevice),
@@ -678,7 +721,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
               onSeek: (target) => _action(() => _seek(target)),
               onRate: (rate) => _action(() => _rate(rate)),
               onDanmaku: () {
-                if (_available) unawaited(session.comments.show(context));
+                if (_available) unawaited(_action(() => _editDanmaku(session)));
               },
               onSubtitle: () {
                 if (_available) unawaited(session.subtitles.show(context));
@@ -694,10 +737,11 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
               onSyncplay: () {
                 if (_available) unawaited(_room.show(context));
               },
-              onSource: args.sources.length > 1 ? _chooseSource : null,
+              onSource: _canSwitch ? _chooseSource : null,
               onSettings: _settings,
               onEpisodes: _chooseEpisode,
-              autoNext: _canPlay && _source?.canAutoNext == true,
+              autoNext: _canPlay && _source?.canAutoNext == true && session.settings.readDefault(AnimeDefault.autoNext),
+              autoNextAllowed: widget.autoNextAllowed,
               onNext: !_opening && _index + 1 < _episodes.length
                   ? () {
                       if (_foreground && ModalRoute.isCurrentOf(context) == true) _pick(_index + 1);
@@ -755,7 +799,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
             spacing: CampusGap.small,
             runSpacing: CampusGap.tight,
             children: [
-              if (args.sources.length > 1)
+              if (_canSwitch)
                 FilledButton.tonalIcon(
                   onPressed: _opening ? null : _chooseSource,
                   icon: const CampusIcon(CampusIcons.swapDevice),

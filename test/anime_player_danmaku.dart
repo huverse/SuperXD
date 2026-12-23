@@ -72,6 +72,7 @@ AnimeDanmakuSession _session(
   ValueNotifier<double>? avoid,
   Future<void> Function(String)? sendChat,
   AnimeDanDanSearch? searchDanDan,
+  bool Function()? danmakuAutoAllowed,
 }) {
   final start = tester?.binding.clock.now();
   final clock = AnimeMediaClock(
@@ -90,6 +91,7 @@ AnimeDanmakuSession _session(
     avoidBottomFraction: bottom,
     sendChat: sendChat,
     searchDanDan: searchDanDan,
+    danmakuAutoAllowed: danmakuAutoAllowed,
   );
   addTearDown(() {
     session.dispose();
@@ -109,6 +111,58 @@ Future<void> _play(WidgetTester tester, AnimeDanmakuSession session) async {
 
 void registerDanmakuTests() {
   group('播放器弹幕会话', () {
+    test('高级项应用于新弹幕会话，字幕避让与分集偏移优先', () async {
+      final workspace = _DanmakuWorkspace()..mapping = null;
+      workspace.settings = workspace.settings
+          .withDefault(AnimeDefault.top, false)
+          .withDefault(AnimeDefault.bottom, true)
+          .withDefault(AnimeDefault.offsetSec, -3)
+          .withDefault(AnimeDefault.gamer, false)
+          .withDefault(AnimeDefault.chConvert, 2)
+          .withDefault(AnimeDefault.avoidBottomFraction, .15)
+          .withDefault(AnimeDefault.maxOnScreen, 75);
+      final avoid = ValueNotifier<double>(0);
+      final session = _session(workspace, avoid: avoid);
+      await session.initialize();
+      final style = session.controller.config;
+      expect((style.top, style.bottom, style.offsetSec, style.chConvert, style.maxOnScreen), (false, true, -3, 2, 75));
+      expect(style.sources, isNot(contains(AnimeDanmakuSource.gamer)));
+      expect(style.avoidBottomFraction, .15);
+      avoid.value = .25;
+      await session.setOffset(500);
+      expect(session.controller.config.avoidBottomFraction, .25);
+      expect(session.controller.config.offsetSec, .5);
+    });
+
+    testWidgets('自动联网关闭时不预取弹幕，仍可手动加载映射分集', (tester) async {
+      final workspace = _DanmakuWorkspace();
+      final session = _session(workspace, tester: tester, danmakuAutoAllowed: () => false);
+      await session.initialize();
+      expect(workspace.requests, isEmpty);
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold()));
+      final sheet = session.show(tester.element(find.byType(Scaffold)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('弹弹play 分集 17'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('加载本集弹幕'));
+      await tester.pumpAndSettle();
+      expect(workspace.requests, [17]);
+      Navigator.of(tester.element(find.text('显示弹幕'))).pop();
+      await tester.pumpAndSettle();
+      await sheet;
+    });
+
+    test('只保留本机来源时不自动加载已映射的弹弹play 分集', () async {
+      final workspace = _DanmakuWorkspace();
+      workspace.settings = workspace.settings
+          .withDefault(AnimeDefault.danDan, false)
+          .withDefault(AnimeDefault.bilibili, false)
+          .withDefault(AnimeDefault.gamer, false);
+      final session = _session(workspace);
+      await session.initialize();
+      expect(workspace.requests, isEmpty);
+    });
+
     testWidgets('默认关闭时已有映射也不联网，面板打开后才请求并保存开关', (tester) async {
       final workspace = _DanmakuWorkspace()..settings = const AnimeSettings();
       final session = _session(workspace, tester: tester);

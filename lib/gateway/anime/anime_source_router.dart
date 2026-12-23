@@ -413,7 +413,7 @@ final class AnimeSourceRouter {
           try {
             return await _probe.run(
               ticket,
-              () => _measure(manifest, route, ticket),
+              () => _measure(manifest, route.id, route.url, ticket),
             );
           } finally {
             _jobs.remove(ticket);
@@ -427,20 +427,47 @@ final class AnimeSourceRouter {
     }
   }
 
+  /// 无签名规则只探测已授权搜索站点的根路径，不携带搜索词、查询参数或自定义请求头。
+  Future<AnimeRouteResult> probeOrigin(
+    String id,
+    Uri origin, {
+    required Future<void> cancel,
+  }) async {
+    if (_closed) throw _cancelled;
+    if (!animePublicHttps(origin) || origin.toString() != origin.origin) {
+      throw const AnimeGatewayException(AnimeGatewayError.denied);
+    }
+    final ticket = _Ticket();
+    _jobs[ticket] = id;
+    final external = cancel.asStream().listen(
+      (_) => ticket.cancel(),
+      onError: (Object _) => ticket.cancel(),
+    );
+    try {
+      return await _probe.run(
+        ticket,
+        () => _measure(null, 'origin', origin, ticket),
+      );
+    } finally {
+      _jobs.remove(ticket);
+      await external.cancel();
+    }
+  }
+
   Future<AnimeRouteResult> _measure(
-    AnimePluginManifest manifest,
-    AnimePluginRoute route,
+    AnimePluginManifest? manifest,
+    String routeId,
+    Uri url,
     _Ticket ticket,
   ) async {
     if (ticket.cancelled) throw _cancelled;
-    final url = route.url;
     final timer = Stopwatch()..start();
     int? status, rtt;
     var challenge = false;
     var restricted = false;
     var health = AnimeRouteHealth.unavailable;
     try {
-      if (!animePublicHttps(url) || !manifest.allows(url, 'GET')) {
+      if (!animePublicHttps(url) || manifest?.allows(url, 'GET') == false) {
         throw const AnimeGatewayException(AnimeGatewayError.denied);
       }
       var remaining = probeTimeout;
@@ -550,7 +577,7 @@ final class AnimeSourceRouter {
     }
     if (ticket.cancelled) throw _cancelled;
     return AnimeRouteResult(
-      route.id,
+      routeId,
       health,
       rttMs: rtt,
       statusCode: status,

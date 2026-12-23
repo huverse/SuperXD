@@ -71,7 +71,7 @@ class AnimeMoreView extends StatelessWidget {
               leading: CampusIcon(icon, color: colors.primary),
               title: Text(label),
               trailing: CampusIcon(CampusIcons.next, color: colors.onSurfaceVariant, size: 20),
-              onTap: () => Navigator.of(context).push(CampusPageRoute<void>(builder: (_) => page)),
+              onTap: () => service.pushPage(context, CampusPageRoute<void>(builder: (_) => page)),
             ),
         ],
       ),

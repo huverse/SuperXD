@@ -306,6 +306,20 @@ void registerFlowTests() {
   group('动漫播放页联动', () {
     const position = Duration(milliseconds: 71123);
 
+    testWidgets('默认倍速用于首次播放，编辑弹幕时暂停并在关闭后恢复', (tester) async {
+      final flow = FlowFixture();
+      flow.workspace.settings = flow.workspace.settings.withDefault(AnimeDefault.playbackSpeed, 1.5);
+      await flow.mount(tester);
+      expect(flow.engine.state.rate, 1.5);
+      expect(flow.engine.state.playing, isTrue);
+      await _tap(tester, '弹幕');
+      expect(flow.engine.state.playing, isFalse);
+      Navigator.of(tester.element(find.text('显示弹幕'))).pop();
+      await tester.pumpAndSettle();
+      expect(flow.engine.state.playing, isTrue);
+      await flow.close(tester);
+    });
+
     testWidgets('在线解析只打开所选集，关闭弹幕时即使已映射也不发请求', (tester) async {
       final flow = FlowFixture();
       await flow.mount(tester, args: flow.args(start: position));
@@ -415,6 +429,17 @@ void registerFlowTests() {
       expect(flow.engine.state.playing, isTrue);
       expect(flow.awake.last, isTrue);
       await flow.close(tester);
+    });
+
+    testWidgets('末帧稍超片长时历史仍能用于同步快照', (tester) async {
+      final flow = FlowFixture();
+      await flow.mount(tester);
+      flow.engine.move(flow.engine.duration + const Duration(milliseconds: 1));
+      await tester.pump();
+      await flow.close(tester);
+      final saved = flow.workspace.history.single;
+      expect(saved.positionMs, saved.durationMs);
+      expect(saved.completed, isTrue);
     });
 
     testWidgets('密集位置事件不逐次写历史，每十秒和离开时仅保存一条', (tester) async {

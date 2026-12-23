@@ -19,6 +19,8 @@ void animeSearchTests() {
       'baseURL': origin,
       'searchURL': '/search?q=@keyword',
       'searchList': '//a',
+      'chapterRoads': '//section',
+      'chapterResult': './/a',
     };
     late cryptography.SimpleKeyPair signer;
     late AnimeExtensionService service;
@@ -122,6 +124,113 @@ void animeSearchTests() {
       expect(result.items.single.sourceRef, '17');
     });
 
+    test('草稿可联测搜索和分集，不安装规则，每步重新检查联网权限', () async {
+      final draft = AnimeKazumiRule.fromJson(pageRule);
+      final cancel = Completer<void>().future;
+      final hits = await adapter.testSearch(draft, '合成', cancel);
+      final ref = hits.items.single.sourceRef;
+      allow = () => false;
+      await expectLater(
+        adapter.testChapters(draft, ref, cancel),
+        rejected(AnimeGatewayError.denied),
+      );
+      expect(sent, hasLength(1));
+      allow = () => true;
+      respond = (_) => http.Response(
+        '<section><a href="/media/2.mp4">EP2</a></section>',
+        200,
+      );
+      final result = await adapter.testChapters(draft, ref, cancel);
+      final episode = result.roads.single.episodes.single;
+      expect(sent.last.url.toString(), ref);
+      expect(episode.number, 2);
+      expect(episode.url, '$origin/media/2.mp4');
+      expect(result.trace.last.count, 1);
+      expect(await service.installed(), isEmpty);
+    });
+
+    test('分集 POST 把原始来源同时交给 JSON 正文和播放页模板', () async {
+      final id = await enableRule({
+        ...pageRule,
+        'chapterMode': 'api',
+        'chapterApiConfig': {
+          'request': {
+            'method': 'POST',
+            'url': '$origin/episodes',
+            'bodyType': 'json',
+            'body': {'ref': '@source'},
+          },
+          'episodePage': {'url': '$origin/play/@source/@episodeUrl'},
+        },
+      });
+      respond = (_) => http.Response(
+        '{"data":{"roads":[{"episodes":[{"name":"SP1","url":"a"}]}]}}',
+        200,
+      );
+      final result = await adapter.chapters(id, '42', Completer<void>().future);
+      expect(sent.single.method, 'POST');
+      expect(jsonDecode(utf8.decode(sent.single.bodyBytes)), {'ref': '42'});
+      final episode = result.roads.single.episodes.single;
+      expect(episode.url, '$origin/play/42/a');
+      expect(episode.kind, AnimeEpisodeKind.special);
+    });
+
+    test('分集入口不能用搜索结果扩权到其他域名', () async {
+      final id = await enableRule(pageRule);
+      final cancel = Completer<void>().future;
+      const ref = 'https://other.example.test/show/2';
+      await expectLater(
+        adapter.chapters(id, ref, cancel),
+        rejected(AnimeGatewayError.denied),
+      );
+      await expectLater(
+        adapter.testChapters(AnimeKazumiRule.fromJson(pageRule), ref, cancel),
+        rejected(AnimeGatewayError.denied),
+      );
+      expect(sent, isEmpty);
+    });
+
+    test('签名脚本分集与解析共用内部标识，拒收坏分集和停用后的请求', () async {
+      await enablePackage(
+        packAnimePlugin(
+          manifest: animeManifest(),
+          license: 'MIT',
+          script:
+              '''
+defineAnimeSource({
+  episodes: ({sourceRef}) => ({
+    type: 'Done',
+    value: [{name:'main', episodes: [
+      {name:'EP2', url:sourceRef === 'bad' ? null : sourceRef + '-2', number:2, kind:'regular'}
+    ]}]
+  }),
+  resolve: ({url}) => ({type:'Done', value:{url:'$origin/' + url + '.mp4'}})
+});
+''',
+        ),
+      );
+      final cancel = Completer<void>().future;
+      final result = await adapter.chapters(sample, 'show', cancel);
+      final episode = result.roads.single.episodes.single;
+      expect(episode.url, 'show-2');
+      expect(episode.kind, AnimeEpisodeKind.regular);
+      expect(episode.number, 2);
+      final input = {'url': episode.url};
+      expect(await adapter.resolve(sample, input, cancel), {
+        'url': '$origin/show-2.mp4',
+      });
+      await expectLater(
+        adapter.chapters(sample, 'bad', cancel),
+        rejected(AnimeGatewayError.invalidResponse),
+      );
+      await service.setEnabled(sample, false);
+      await expectLater(
+        adapter.resolve(sample, input, cancel),
+        rejected(AnimeGatewayError.denied),
+      );
+      expect(sent, isEmpty);
+    });
+
     test('无签名规则的 Host 覆写、回环与主机模板均不触网', () async {
       for (final config in [
         {
@@ -144,28 +253,33 @@ void animeSearchTests() {
       expect(sent, isEmpty);
     });
 
-    test('规则停用打断在途 HTTP，迟到的结果不会重新生效', () async {
-      final id = await enableRule(pageRule);
-      final pending = Completer<http.Response>();
-      final started = Completer<void>();
-      respond = (_) {
-        started.complete();
-        return pending.future;
-      };
-      final result = expectLater(
-        search(id),
-        rejected(AnimeGatewayError.cancelled),
-      );
-      await started.future.timeout(const Duration(seconds: 3));
-      try {
-        await service.setEnabled(id, false);
-        await result.timeout(const Duration(seconds: 2));
-      } finally {
-        pending.complete(http.Response('late', 200));
-      }
-      await expectLater(search(id), rejected(AnimeGatewayError.denied));
-      expect(sent, hasLength(1));
-    });
+    for (final chapters in [false, true]) {
+      test('规则停用打断在途${chapters ? '分集' : '搜索'}，迟到的结果不会重新生效', () async {
+        Future<Object> request(String id) => chapters
+            ? adapter.chapters(id, '$origin/show/2', Completer<void>().future)
+            : search(id);
+        final id = await enableRule(pageRule);
+        final pending = Completer<http.Response>();
+        final started = Completer<void>();
+        respond = (_) {
+          started.complete();
+          return pending.future;
+        };
+        final result = expectLater(
+          request(id),
+          rejected(AnimeGatewayError.cancelled),
+        );
+        await started.future.timeout(const Duration(seconds: 3));
+        try {
+          await service.setEnabled(id, false);
+          await result.timeout(const Duration(seconds: 2));
+        } finally {
+          pending.complete(http.Response('late', 200));
+        }
+        await expectLater(request(id), rejected(AnimeGatewayError.denied));
+        expect(sent, hasLength(1));
+      });
+    }
 
     test('签名声明式仍逐次检查联网策略，并与体检共享配额', () async {
       final bytes = packAnimePlugin(
@@ -319,6 +433,33 @@ void animeSearchTests() {
         packAnimePlugin(manifest: manifest, license: 'MIT', rule: pageRule),
       );
       await expectLater(search(sample), rejected(AnimeGatewayError.denied));
+      await expectLater(
+        adapter.chapters(sample, '$origin/show/2', Completer<void>().future),
+        rejected(AnimeGatewayError.denied),
+      );
+      expect(sent, isEmpty);
+    });
+
+    test('签名扩展只获搜索能力时拒绝调用分集和解析入口', () async {
+      await enablePackage(
+        packAnimePlugin(
+          manifest: animeManifest()..['capabilities'] = ['search'],
+          license: 'MIT',
+          script: '''
+const done = () => ({type:'Done', value:[]});
+defineAnimeSource({search:done, episodes:done, resolve:done});
+''',
+        ),
+      );
+      final cancel = Completer<void>().future;
+      await expectLater(
+        adapter.chapters(sample, 'show', cancel),
+        rejected(AnimeGatewayError.denied),
+      );
+      await expectLater(
+        adapter.resolve(sample, const <String, Object?>{}, cancel),
+        rejected(AnimeGatewayError.denied),
+      );
       expect(sent, isEmpty);
     });
 

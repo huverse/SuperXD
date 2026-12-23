@@ -67,15 +67,16 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> {
   _Week? _calendar;
   bool _loading = false;
   bool _failed = false;
+  bool _manualImages = false;
   int _request = 0;
 
   @override
   void initState() {
     super.initState();
-    if (_browse?.autoBrowseAllowed == true) unawaited(_load());
+    if (_browse?.autoBrowseAllowed == true) unawaited(_load(manual: false));
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool refresh = false, bool manual = true}) async {
     final ticket = ++_request;
     final season = _season;
     final browse = _browse;
@@ -85,11 +86,12 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> {
       _failed = false;
     });
     try {
-      final calendar = await browse.calendar(year: season?.year, quarter: season?.quarter);
+      final calendar = await browse.calendar(year: season?.year, quarter: season?.quarter, refresh: refresh);
       if (!mounted || ticket != _request) return;
       setState(() {
         _calendar = calendar;
         _loading = false;
+        _manualImages = manual;
       });
     } catch (error, stack) {
       if (!mounted || ticket != _request) return;
@@ -270,7 +272,7 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> {
           child: CustomScrollView(
             physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
             slivers: [
-              if (_browse != null) CampusRefreshControl(onRefresh: _load),
+              if (_browse != null) CampusRefreshControl(onRefresh: () => _load(refresh: true)),
               SliverToBoxAdapter(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -314,6 +316,7 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> {
                   subjects: visible,
                   statuses: statuses,
                   allowImages: !local || _browse?.autoBrowseAllowed == true,
+                  manualFrom: !local && _manualImages ? 0 : null,
                   onOpen: (subject) => openCollectionSubject(context, widget.service, subject),
                 )
               else if (!_loading)

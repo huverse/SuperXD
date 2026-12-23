@@ -34,7 +34,7 @@ Future<void> openCollectionSubject(BuildContext context, AnimeService service, A
     showCampusToast(context, '暂无番剧资料');
     return;
   }
-  await Navigator.push<void>(
+  await service.pushPage<void>(
     context,
     CampusPageRoute(builder: (_) => AnimeDetailPage(service: service, subject: subject)),
   );
@@ -69,13 +69,14 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
 
   AnimeService get _service => widget.service;
   AnimeDetailPort? get _port => _subject.bangumiId == null ? null : _service.ports.detail;
+  bool get _allowImages => _service.ports.detail?.browseAllowed == true;
 
   @override
   void initState() {
     super.initState();
     _scroll.addListener(_onScroll);
     unawaited(_readFollow());
-    if (_port != null) unawaited(_refresh());
+    if (_port != null) unawaited(_refresh(refresh: false));
   }
 
   @override
@@ -90,7 +91,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
     if (_scroll.hasClients) _collapsed.value = _scroll.offset >= _titleBottom;
   }
 
-  Future<void> _refresh() async {
+  Future<void> _refresh({bool refresh = true}) async {
     final port = _port;
     if (port == null || _loading) return;
     setState(() {
@@ -98,7 +99,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
       _detailFailed = false;
     });
     try {
-      final data = await port.fetchSubjectDetail(_subject.bangumiId!);
+      final data = await port.fetchSubjectDetail(_subject.bangumiId!, refresh: refresh);
       if (!mounted) return;
       if (data.subjectId != _subject.subjectId || data.bangumiId != _subject.bangumiId) {
         throw const FormatException('番剧编号不一致');
@@ -173,7 +174,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
 
   Future<void> _search(String tag) async {
     final service = _service;
-    await Navigator.push<void>(context, CampusPageRoute(builder: (_) => AnimeSearchPage(
+    await service.pushPage<void>(context, CampusPageRoute(builder: (_) => AnimeSearchPage(
       service: service,
       initialQuery: 'tag:$tag',
       literalTag: tag.contains(RegExp(r'[\s,:]')) ? tag : null,
@@ -203,7 +204,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           spacing: CampusGap.large,
           children: [
-            AnimeCollectionCover(subject: subject, width: width),
+            AnimeCollectionCover(subject: subject, width: width, allowImages: _allowImages),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -331,10 +332,15 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => AnimePosterScope(
+    detail: _service.ports.detail,
+    child: Builder(builder: _content),
+  );
+
+  Widget _content(BuildContext context) {
     final top = MediaQuery.paddingOf(context).top + kToolbarHeight;
     final width = math.min(150.0, MediaQuery.sizeOf(context).width * .31);
-    final cover = _subject.coverUrl;
+    final cover = _allowImages ? _subject.coverUrl : '';
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final header = _heading.currentContext?.findRenderObject() as RenderBox?;

@@ -5,12 +5,34 @@
 # 动漫模式
 
 - cinema_shell.dart 读独立模式偏好，按需挂载并保留两种模式。animeFlag 关闭直接展示 cinema_page.dart，普通影院准备规则与动漫开库互不等待。
-- anime_shell_page.dart 用 CampusNavigationBar 和 AnimatedBranches 管五栏与搜索。anime_service.dart 管设置、追番、历史、分页和退出收尾。存储约定见 lib/local/CLAUDE.md。
+- anime_shell_page.dart 用 CampusNavigationBar 和 AnimatedBranches 管五栏与搜索。anime_service.dart 按工作区绑定 anime_ui_ports.dart，管理追番、分页、播放返回刷新、清除后重绑和退出收尾。
+- 切换模式或栏目会取消续播准备。关闭开关时按工作区撤回动漫路由，保留覆盖其上的漫画页面。见 anime_app_integration_test.dart。
 - anime_follow_view.dart 管手动添加、追番分组、排序、布局与状态。anime_history_view.dart 按校园日分组，单删或清空要确认。共用搜索和分页见 anime_collection.dart。
 - 切换时 cinema_search_section.dart 撤回待确认的搜索与续播，cinema_parse_section.dart 撤下鸿蒙粘贴控件。动漫分支动画收尾后释放交互标记，隐藏面板暂停动画。
-- anime_discover_view.dart 和 anime_timeline_view.dart 提供本机在看入口。anime_more_view.dart 管统计、启动偏好与无痕。清除前提醒保管恢复码，部分失败时撤下旧记录并提示核对。
+- anime_browse_port.dart 向 anime_discover_view.dart、anime_timeline_view.dart 和 anime_search_page.dart 提供热门新番、排行榜、放送表和检索。仅本机时由用户主动加载。
+- anime_image_search_page.dart 通过 anime_image_port.dart 以图搜番。anime_poster_card.dart 的 AnimePosterScope 按当前可见页面区分手动与自动取图，详情头图见 lib/theme/CLAUDE.md。
+- anime_detail_page.dart 经 anime_detail_port.dart 取条目。anime_detail_rating.dart 管评分，anime_detail_tabs.dart 按需翻页读取分集与吐槽，anime_character_sheet.dart 展示角色详情。
+- anime_detail_related.dart 展示系列顺序和原作。前往漫画时复核入口开关，经路由跳转，保留复制书名。
+- anime_source_sheet.dart 经 anime_source_port.dart 聚合搜源、重搜、体检与取线路。anime_source_episodes.dart 管分段选集和批量入队。
+- anime_more_view.dart 提供统计和管理入口。anime_settings_page.dart 与 anime_settings_port.dart 管启动、无痕、播放和下载偏好，anime_settings_shield.dart 管屏蔽词。
+- anime_downloads_page.dart 经 anime_downloads_port.dart 订阅独立队列，按任务键操作，播放前复核成品。存储约定见 lib/local/CLAUDE.md。
+- anime_extensions_page.dart 经 anime_extensions_port.dart 管 Kazumi 规则与签名扩展。anime_extensions_repo.dart 收集仓库信息，anime_extensions_review.dart 展示权限变化。
+- anime_rule_editor_page.dart 编辑 anime_rule_draft.dart 中的草稿。anime_rule_diagnostics.dart 经 anime_rule_test_port.dart 测试搜索与选集，按请求确认，不授予安装权限。
+- anime_sync_page.dart 分开管理追踪与备份。anime_sync_bangumi_auth.dart 与 anime_sync_bangumi.dart 经 anime_sync_bangumi_port.dart 授权并同步。
+- anime_sync_bangumi_merge.dart 按预览合并收藏。分集单独核对真实编号，保留本机播放位置与剪辑。
+- anime_sync_webdav.dart 经 anime_sync_webdav_port.dart 配置并测试 WebDAV、同步快照和导出恢复加密备份。恢复码与冲突确认见 anime_sync_webdav_dialogs.dart。
+- anime_foundation_test.dart 覆盖独立工作区、快捷入口与模式切换。anime_full_ui_test.dart 汇总五栏界面、选源、下载、扩展和同步用例。
+
+# 动漫播放器
+
+- anime_play_launch.dart 统一选集、续看和离线入口，重复或缺号分集使用来源内摘要，不按位置推断跨源身份。anime_player_args.dart 为在线媒体接收回环租约，为离线成品定位视频、弹幕与字幕。
+- anime_player_page.dart 管换集、换源、全屏和进度写入。anime_playback_session.dart 管单次取流、内核与资源释放。新源打开失败可恢复原会话。
+- anime_player_controls.dart 管手势、进度和连播。anime_switch_source_sheet.dart 按统一分集匹配候选。anime_oped_bar.dart 按剪辑校准片头片尾，只在播放轴跳转。
+- anime_player_options.dart 根据 cinema_engine.dart 的 CinemaEngineExtras 提供轨道与画面设置。anime_shader_assets.dart 仅为 mpv 加载 Anime4K 细节恢复着色器，不改变分辨率。
+- anime_danmaku_sheet.dart 管弹幕导入、弹弹play 映射与偏移。anime_subtitle_sheet.dart 管字幕轨道和本机字幕。离线播放只读本机文件。
 - anime_danmaku_engine.dart 由单调媒体时钟驱动独立画布，播放器位置事件用于校时。弹幕控制器分配轨道，文字缓存上限见 textCacheCapacity。时钟、排轨与重绘见 anime_danmaku_subtitle_test.dart。
-- anime_foundation_test.dart 汇总平台契约、独立工作区、状态管理、快捷入口和双模式组件测试。普通模式回归见下方测试。
+- anime_syncplay_sheet.dart 只加入 TLS 房间，剧集身份不一致时拦截远端控制。聊天仅限会话内，保留上限见 AnimeSyncplayController 的 _messages。
+- anime_player_page_test.dart 汇总播放、切源回退、媒体租约、字幕弹幕、片头片尾、着色器、一起看与资源回收用例。普通模式回归见下方测试。
 
 # 文件职责
 

@@ -59,6 +59,8 @@ final class AnimeMediaGateway {
     Map<String, String> headers = const {},
     String? body,
     Future<void>? cancel,
+    bool Function(Uri)? allowTarget,
+    bool Function()? isAuthorized,
   }) => _register(
     (AnimeMediaKind.playlist, url.removeFragment()),
     allowedHosts,
@@ -66,6 +68,8 @@ final class AnimeMediaGateway {
     headers,
     cancel,
     body,
+    allowTarget,
+    isAuthorized,
   );
 
   Future<AnimeMediaLease> registerStream(
@@ -74,6 +78,8 @@ final class AnimeMediaGateway {
     required int generation,
     Map<String, String> headers = const {},
     Future<void>? cancel,
+    bool Function(Uri)? allowTarget,
+    bool Function()? isAuthorized,
   }) => _register(
     (AnimeMediaKind.stream, url.removeFragment()),
     allowedHosts,
@@ -81,6 +87,8 @@ final class AnimeMediaGateway {
     headers,
     cancel,
     null,
+    allowTarget,
+    isAuthorized,
   );
 
   Future<AnimeMediaLease> _register(
@@ -90,6 +98,8 @@ final class AnimeMediaGateway {
     Map<String, String> headers,
     Future<void>? cancel,
     String? body,
+    bool Function(Uri)? allowTarget,
+    bool Function()? isAuthorized,
   ) async {
     if (_closing != null) throw StateError('媒体网关已关闭');
     if (body != null &&
@@ -101,7 +111,9 @@ final class AnimeMediaGateway {
       throw ArgumentError('媒体主机名单超限');
     }
     final hosts = allowedHosts.map((s) => s.toLowerCase()).toSet();
-    if (!_allowed(root.$2, hosts)) throw ArgumentError('媒体地址无效或未授权');
+    if (!_allowed(root.$2, hosts) || allowTarget?.call(root.$2) == false) {
+      throw ArgumentError('媒体地址无效或未授权');
+    }
     final outgoing = _requestHeaders(headers);
     final id = _newId();
     var revoked = false;
@@ -118,6 +130,7 @@ final class AnimeMediaGateway {
     if (cancel != null) await Future<void>.value();
     if (revoked ||
         _closing != null ||
+        isAuthorized?.call() == false ||
         !(isGenerationCurrent?.call(generation) ?? true)) {
       throw StateError('媒体授权已失效');
     }
@@ -126,7 +139,16 @@ final class AnimeMediaGateway {
     }
     if (_leases.length >= _maxLeases) throw StateError('播放租约已满');
     final base = Uri.http('127.0.0.1:${server.port}', '/$_token/$id/');
-    final lease = _Lease(id, generation, base, hosts, outgoing, body);
+    final lease = _Lease(
+      id,
+      generation,
+      base,
+      hosts,
+      outgoing,
+      body,
+      allowTarget,
+      isAuthorized,
+    );
     final local = lease.localize(root.$2, root.$1);
     _leases[id] = lease;
     return AnimeMediaLease._(id, local, generation);
@@ -151,6 +173,7 @@ final class AnimeMediaGateway {
   bool _current(_Lease lease) =>
       _closing == null &&
       _leases[lease.id] == lease &&
+      (lease.isAuthorized?.call() ?? true) &&
       (isGenerationCurrent?.call(lease.generation) ?? true);
 
   void _check(_Lease lease, _Transfer transfer) {
@@ -187,7 +210,9 @@ final class AnimeMediaGateway {
         throw const _Failure(404);
       }
       final target = lease.lookup(parts[2]);
-      if (target == null) throw const _Failure(404);
+      if (target == null || !lease.permits(target.$2)) {
+        throw const _Failure(404);
+      }
       if (_active.length >= _maxRequests) throw const _Failure(503);
       activeLease = lease;
       _active.add(transfer);
@@ -287,7 +312,7 @@ final class AnimeMediaGateway {
     var url = target.$2;
     final visited = <Uri>{};
     for (var hop = 0; hop <= 5; hop++) {
-      if (!_allowed(url, lease.hosts) || !visited.add(url)) {
+      if (!lease.permits(url) || !visited.add(url)) {
         throw const _Failure(502);
       }
       _check(lease, transfer);
@@ -423,6 +448,8 @@ final class _Lease {
     this.hosts,
     this.headers,
     this.body,
+    this.allowTarget,
+    this.isAuthorized,
   );
   final String id;
   final int generation;
@@ -430,6 +457,13 @@ final class _Lease {
   final Set<String> hosts;
   final Map<String, String> headers;
   final String? body;
+  final bool Function(Uri)? allowTarget;
+  final bool Function()? isAuthorized;
+
+  // 主机白名单不能代替扩展对具体路径、请求头和授权代次的约束。
+  bool permits(Uri url) =>
+      _allowed(url, hosts) && (allowTarget?.call(url) ?? true);
+
   final active = <_Transfer>{};
   final targets = <_Target>[];
   final _names = <_Target, String>{};
@@ -448,7 +482,7 @@ final class _Lease {
 
   Uri localize(Uri uri, AnimeMediaKind kind) {
     final url = uri.removeFragment();
-    if (!_allowed(url, hosts)) throw const _Failure(502);
+    if (!permits(url)) throw const _Failure(502);
     final target = (kind, url);
     final name = _names.putIfAbsent(target, () {
       final size = url.toString().length;

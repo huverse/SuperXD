@@ -163,7 +163,7 @@ class AnimeSettingsPage extends StatelessWidget {
           leading: _icon(context, CampusIcons.filter),
           title: const BalancedText('弹幕高级设置'),
           trailing: const CampusIcon(CampusIcons.next, size: 20),
-          onTap: service.busy ? null : () => Navigator.push(context, CampusPageRoute<void>(builder: _advancedDanmaku)),
+          onTap: service.busy ? null : () => service.pushPage(context, CampusPageRoute<void>(builder: _advancedDanmaku)),
         ),
       ),
     ListenableBuilder(
@@ -172,7 +172,7 @@ class AnimeSettingsPage extends StatelessWidget {
         leading: _icon(context, CampusIcons.shieldAlert),
         title: const BalancedText('屏蔽词管理'),
         trailing: const CampusIcon(CampusIcons.next, size: 20),
-        onTap: service.busy ? null : () => Navigator.push(
+        onTap: service.busy ? null : () => service.pushPage(
           context,
           CampusPageRoute<void>(builder: (_) => AnimeShieldPage(workspace: service.workspace)),
         ),

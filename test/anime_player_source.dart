@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -55,7 +57,9 @@ Future<({_RouteWorkspace workspace, Future<_Choice?> result})> _open(
   WidgetTester tester,
   List<AnimePlayerSource> alternatives, {
   List<AnimeRouteStat> stats = const [],
+  Stream<List<AnimePlayerSource>> Function()? loadSources,
 }) async {
+  tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
   final current = _source('甲源');
   final workspace = _RouteWorkspace()..rows.addAll(stats);
   await tester.pumpWidget(const MaterialApp(home: Scaffold(body: Text('播放画面'))));
@@ -65,13 +69,83 @@ Future<({_RouteWorkspace workspace, Future<_Choice?> result})> _open(
     current: current,
     episodeId: 'episode',
     workspace: workspace,
+    loadSources: loadSources,
   );
-  await tester.pumpAndSettle();
+  if (loadSources == null) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+  }
   return (workspace: workspace, result: result);
 }
 
 void registerSourceTests() {
   group('动漫换源', () {
+    testWidgets('其他片源按批追加，同路去重、错集过滤，新增线路参加择优', (tester) async {
+      final results = StreamController<List<AnimePlayerSource>>();
+      var loads = 0;
+      final sheet = await _open(tester, [], loadSources: () {
+        loads++;
+        return results.stream;
+      });
+      expect(find.text('停止查找'), findsOneWidget);
+      final next = _source('乙源', road: '线路二', health: AnimePlayerHealth.ok);
+      results.add([_source('甲源'), _source('特别篇', episode: 'sp'), _source('乙源')]);
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('乙源'), findsOneWidget);
+      expect(find.text('特别篇'), findsNothing);
+      results.add([_source('乙源'), next]);
+      await results.close();
+      await tester.pumpAndSettle();
+      expect(find.text('乙源'), findsNWidgets(2));
+      expect(sheet.workspace.calls, ['甲源', '乙源']);
+      expect(loads, 1);
+      await tester.tap(find.text('自动择优'));
+      await tester.pumpAndSettle();
+      expect(await sheet.result, (source: next, automatic: true));
+    });
+
+    testWidgets('主动停止保留已找到的线路，可以继续手选', (tester) async {
+      final results = StreamController<List<AnimePlayerSource>>();
+      final next = _source('乙源');
+      final sheet = await _open(tester, [], loadSources: () => results.stream);
+      results.add([next]);
+      await tester.pump();
+      await tester.tap(find.text('停止查找'));
+      await tester.pumpAndSettle();
+      expect(results.hasListener, isFalse);
+      await tester.tap(find.text('乙源'));
+      await tester.pumpAndSettle();
+      expect(await sheet.result, (source: next, automatic: false));
+    });
+
+    testWidgets('手选已有片源立即取消其他线路查询', (tester) async {
+      final results = StreamController<List<AnimePlayerSource>>();
+      final next = _source('乙源');
+      final sheet = await _open(tester, [next], loadSources: () => results.stream);
+      expect(results.hasListener, isTrue);
+      await tester.tap(find.text('乙源'));
+      expect(results.hasListener, isFalse);
+      await tester.pumpAndSettle();
+      expect(await sheet.result, (source: next, automatic: false));
+    });
+
+    testWidgets('退后台取消换源请求，恢复后不自动重搜', (tester) async {
+      final results = StreamController<List<AnimePlayerSource>>();
+      final sheet = await _open(tester, [], loadSources: () => results.stream);
+      expect(results.hasListener, isTrue);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(results.hasListener, isFalse);
+      expect(find.text('已停止查找'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(await sheet.result, isNull);
+    });
+
     testWidgets('跨规则手选保留统一集身份，集号相同的其他番季和特别篇不出现', (tester) async {
       final next = _source('乙源');
       final sheet = await _open(tester, [

@@ -26,7 +26,10 @@ Future<void> showAnimeSourceSheet(
   required AnimeSubject subject,
 }) => showCampusSheet<void>(
   context: context,
-  builder: (_) => _SourceSheet(service: service, subject: subject),
+  builder: (context) {
+    service.trackRoute(ModalRoute.of(context)!);
+    return _SourceSheet(service: service, subject: subject);
+  },
 );
 
 class _SourceSheet extends StatefulWidget {
@@ -408,7 +411,7 @@ class _SourceSheetState extends State<_SourceSheet> with WidgetsBindingObserver 
             const Text('暂无已启用的片源'),
             FilledButton.icon(
               onPressed: () async {
-                await Navigator.of(context).push(CampusPageRoute<void>(
+                await widget.service.pushPage(context, CampusPageRoute<void>(
                   builder: (_) => AnimeExtensionsPage(service: widget.service),
                 ));
                 if (mounted && !_closed) await _load();

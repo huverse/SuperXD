@@ -88,7 +88,7 @@ class _SearchWorkspace extends FakeAnimeWorkspace implements AnimeBrowsePort {
   Future<void> clearSearchHistory() async => history.clear();
 
   @override
-  Future<AnimeSubjectsPage> discover({String? tag, int offset = 0, bool refresh = false}) async {
+  Future<AnimeSubjectsPage> discover({String? tag, int offset = 0, bool refresh = false, bool ranked = false}) async {
     tags.add((tag, offset));
     return (items: [_subject(offset + 1)], nextOffset: offset + 1, hasMore: offset == 0);
   }

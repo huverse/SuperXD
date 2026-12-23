@@ -128,7 +128,7 @@ class _AnimeImageSearchPageState extends State<AnimeImageSearchPage> {
 
   void _open(String title) {
     final search = AnimeSearchPage(service: widget.service, initialQuery: title, onOpen: widget.onOpen);
-    Navigator.of(context).push(CampusPageRoute<void>(builder: (_) => search));
+    widget.service.pushPage(context, CampusPageRoute<void>(builder: (_) => search));
   }
 
   Widget _action(_Input input) {
@@ -241,7 +241,12 @@ class _AnimeImageSearchPageState extends State<AnimeImageSearchPage> {
   );
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => AnimePosterScope(
+    detail: widget.service.ports.detail,
+    child: Builder(builder: _content),
+  );
+
+  Widget _content(BuildContext context) {
     final matches = _pending == null ? _matches : null;
     return Scaffold(
       appBar: AppBar(

@@ -1,6 +1,10 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as path;
+import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
@@ -20,6 +24,8 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav_dialogs.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav_port.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart' show pickAnimeSidecar;
+import 'package:superxd/toolbox/download/channel_file_publisher.dart';
 
 class AnimeWebDavPanel extends StatefulWidget {
   const AnimeWebDavPanel({super.key, required this.service, required this.onBusy});
@@ -31,7 +37,7 @@ class AnimeWebDavPanel extends StatefulWidget {
   State<AnimeWebDavPanel> createState() => _AnimeWebDavPanelState();
 }
 
-enum _Task { save, remove, generate, import, sync }
+enum _Task { save, remove, generate, import, sync, probe, backup, restore }
 
 class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
   final _url = TextEditingController();
@@ -112,6 +118,9 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
           _Task.save => '请核对地址、局域网授权和登录信息',
           _Task.remove => '未确认移除，请核对服务器配置',
           _Task.import => '请检查恢复码和当前密钥指纹',
+          _Task.probe => '连接失败，请检查联网设置、地址和凭据',
+          _Task.backup => '导出未完成，请检查密钥和存储空间',
+          _Task.restore => '恢复未完成，请检查备份和密钥指纹',
           _ => '生成未完成，请核对密钥指纹',
         });
       }
@@ -267,6 +276,49 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
     return null;
   }
 
+  Future<String?> _backup(AnimeBackupPort port) async {
+    final bytes = await port.exportBackup(_profile!.keyFingerprint);
+    if (!mounted) return null;
+    final directory = await (await getTemporaryDirectory()).createTemp('anime_export_');
+    try {
+      final filename = 'SuperXD_anime_${const Uuid().v4()}.zip';
+      final file = await File(path.join(directory.path, filename)).writeAsBytes(bytes, flush: true);
+      if (!mounted || ModalRoute.isCurrentOf(context) != true) return null;
+      final uri = await ChannelFilePublisher().publishExternal(
+        source: file.path,
+        filename: filename,
+        mimeType: 'application/zip',
+      );
+      return uri == null ? '已取消导出' : '已导出加密备份';
+    } finally {
+      try {
+        await directory.delete(recursive: true);
+      } catch (error, stack) {
+        campusLog('[AnimeSync] action=discard_backup errorType=${error.runtimeType}\n$stack');
+      }
+    }
+  }
+
+  Future<String?> _restore(AnimeBackupPort port) async {
+    final service = widget.service;
+    final bytes = await pickAnimeSidecar(port.maxBackupBytes);
+    if (bytes == null || !mounted) return null;
+    final restore = await port.previewBackup(bytes, _profile!.keyFingerprint);
+    if (!mounted || ModalRoute.isCurrentOf(context) != true) return null;
+    setState(() => _prompting = true);
+    final confirmed = await showCampusConfirm(
+      context,
+      title: '恢复动漫备份？',
+      message: '本机追番、进度和同步偏好会被备份覆盖。账号和离线文件保留。',
+      action: '覆盖本机',
+      destructive: true,
+    );
+    if (!confirmed || !mounted || ModalRoute.isCurrentOf(context) != true) return null;
+    setState(() => _prompting = false);
+    await restore();
+    return await service.load() ? '已恢复动漫备份' : '已恢复备份，本机列表刷新失败';
+  }
+
   Widget _button(_Task task, String label, IconData icon, Future<String?> Function() apply, {bool enabled = true}) {
     final busy = _task == task && !_prompting;
     final prominent = _dirty ? task == _Task.save : task == _Task.sync;
@@ -395,6 +447,11 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
                   else if (_status case final status?)
                     Text(status),
                   _button(_Task.sync, '立即同步', CampusIcons.sync, _sync, enabled: ready),
+                  if (_port case final AnimeBackupPort backup)
+                    _button(_Task.probe, '测试连接', CampusIcons.web, () async {
+                      await backup.testWebDavConnection();
+                      return '已连接 WebDAV 目录';
+                    }, enabled: !_dirty && profile.endpointUrl.isNotEmpty && profile.syncAllowed),
                 ],
               ),
             ),
@@ -412,6 +469,10 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
                     children: [
                       _button(_Task.generate, '生成恢复码', CampusIcons.key, () => _setKey(generate: true), enabled: !_dirty),
                       _button(_Task.import, '导入恢复码', CampusIcons.installFile, () => _setKey(generate: false), enabled: !_dirty),
+                      if (_port case final AnimeBackupPort backup) ...[
+                        _button(_Task.backup, '导出加密备份', CampusIcons.exportLogs, () => _backup(backup), enabled: keyed && !_dirty),
+                        _button(_Task.restore, '恢复备份', CampusIcons.download, () => _restore(backup), enabled: keyed && !_dirty),
+                      ],
                     ],
                   ),
                 ],

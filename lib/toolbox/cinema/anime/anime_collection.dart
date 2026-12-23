@@ -28,12 +28,14 @@ class AnimeCollectionCover extends StatelessWidget {
     required this.width,
     this.progress,
     this.showScore = false,
+    this.allowImages = true,
   });
 
   final AnimeSubject? subject;
   final double width;
   final double? progress;
   final bool showScore;
+  final bool allowImages;
 
   @override
   Widget build(BuildContext context) => ClipRRect(
@@ -44,7 +46,7 @@ class AnimeCollectionCover extends StatelessWidget {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          AnimePosterImage(url: subject?.coverUrl ?? ''),
+          AnimePosterImage(url: allowImages ? subject?.coverUrl ?? '' : ''),
           if (showScore && (subject?.ratingScore ?? 0) > 0)
             Positioned(
               left: CampusGap.tight,

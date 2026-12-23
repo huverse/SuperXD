@@ -97,6 +97,20 @@ Future<void> _setTimer(WidgetTester tester) async {
 
 void registerLifecycleTests() {
   group('动漫播放器生命周期', () {
+    testWidgets('编辑弹幕时切到后台，回前台后收起面板仍保持暂停', (tester) async {
+      final flow = FlowFixture();
+      await flow.mount(tester);
+      await tester.tap(find.byTooltip('弹幕'));
+      await tester.pumpAndSettle();
+      expect(flow.engine.state.playing, isFalse);
+      await _background(tester);
+      await _foreground(tester);
+      Navigator.pop(tester.element(find.text('显示弹幕')));
+      await tester.pumpAndSettle();
+      expect(flow.engine.state.playing, isFalse);
+      await flow.close(tester);
+    });
+
     testWidgets('切后台暂停、单条保存和释放常亮，返回前台不自行播放', (tester) async {
       final flow = FlowFixture();
       await flow.mount(tester);

@@ -57,6 +57,7 @@ class _ControlEngine extends Fake implements CinemaEngine {
 Future<_ControlEngine> _mount(
   WidgetTester tester, {
   bool playing = false,
+  bool Function()? autoNextAllowed,
   bool fullscreen = true,
   Size size = const Size(800, 450),
   double textScale = 1,
@@ -92,6 +93,7 @@ Future<_ControlEngine> _mount(
             onFullscreen: () => action('全屏'),
             onReload: () => action('重新载入'),
             onNext: () => action('下一集'),
+            autoNextAllowed: autoNextAllowed,
             onEpisodes: () => action('选集'),
             onSource: () => action('换源'),
             onDanmaku: () => action('弹幕'),
@@ -266,6 +268,20 @@ void registerControlsTests() {
       }
       expect(engine.actions, [...tips.take(tips.length - 1), '切换播放']);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('连播倒数中关闭自动联网立即取消，仍可手选下一集', (tester) async {
+      var allowed = true;
+      final engine = await _mount(tester, autoNextAllowed: () => allowed);
+      engine.completed.add(true);
+      await tester.pump();
+      expect(find.text('8 秒后播放下一集'), findsOneWidget);
+      allowed = false;
+      await tester.pump(const Duration(seconds: 9));
+      expect(engine.actions, isEmpty);
+      expect(find.textContaining('秒后播放下一集'), findsNothing);
+      await tester.tap(find.byTooltip('下一集'));
+      expect(engine.actions, ['下一集']);
     });
 
     testWidgets('切到后台取消连播，返回后不恢复旧倒数', (tester) async {

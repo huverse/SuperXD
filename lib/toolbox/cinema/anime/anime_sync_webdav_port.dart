@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 /// 只读摘要不含密码、密钥或恢复码。
 final class AnimeWebDavProfile {
   const AnimeWebDavProfile({
@@ -65,4 +67,12 @@ abstract interface class AnimeWebDavPort {
   Future<void> importWebDavCode(String code, {required String expectedFingerprint});
 
   Future<AnimeWebDavResult> syncWebDav();
+}
+
+/// 连接测试只读服务器目录。本机文件只在密钥指纹匹配时处理，确认前不落库。
+abstract interface class AnimeBackupPort {
+  Future<void> testWebDavConnection();
+  int get maxBackupBytes;
+  Future<Uint8List> exportBackup(String expectedFingerprint);
+  Future<Future<void> Function()> previewBackup(Uint8List bytes, String expectedFingerprint);
 }

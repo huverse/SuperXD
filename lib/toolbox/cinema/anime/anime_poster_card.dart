@@ -10,19 +10,73 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
+
+/// 每个页面或栏只持有一对检查函数，头图和封面仍可共用缓存。图片缓存仅弱引用页面。
+class AnimePosterScope extends StatefulWidget {
+  const AnimePosterScope({super.key, required this.detail, this.automatic, this.active = true, required this.child});
+
+  final AnimeDetailPort? detail;
+  final AnimeBrowsePort? automatic;
+  final bool active;
+  final Widget child;
+
+  @override
+  State<AnimePosterScope> createState() => _AnimePosterScopeState();
+}
+
+class _AnimePosterScopeState extends State<AnimePosterScope> {
+  late final _owner = WeakReference(this);
+  late final _manual = _guard(_owner, true);
+  late final _automatic = _guard(_owner, false);
+  ModalRoute<Object?>? _route;
+
+  static bool Function() _guard(WeakReference<_AnimePosterScopeState> owner, bool manual) => () {
+    final page = owner.target;
+    if (page == null || !page.mounted || !page.widget.active || page._route?.isCurrent == false) return false;
+    return manual ? page.widget.detail?.browseAllowed == true : page.widget.automatic?.autoBrowseAllowed == true;
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    _route = ModalRoute.of(context);
+    return _PosterAccess(
+      manual: _manual,
+      normal: widget.automatic == null ? _manual : _automatic,
+      active: widget.active && (_route?.isCurrent ?? true),
+      child: widget.child,
+    );
+  }
+}
+
+class _PosterAccess extends InheritedWidget {
+  const _PosterAccess({required this.manual, required this.normal, required this.active, required super.child});
+  final bool Function() manual, normal;
+  final bool active;
+  @override
+  bool updateShouldNotify(_PosterAccess oldWidget) =>
+      active != oldWidget.active || normal != oldWidget.normal || manual != oldWidget.manual;
+}
+
+bool _denyPoster() => false;
 
 ToolboxRemoteImage animePosterProvider(
   BuildContext context, {
   required String url,
   required double width,
   required double height,
+  bool manual = false,
 }) {
   final ratio = MediaQuery.devicePixelRatioOf(context);
+  final access = context.dependOnInheritedWidgetOfExactType<_PosterAccess>();
   return ToolboxRemoteImage(
     url,
     module: 'Anime',
+    publicOnly: true,
+    canRequest: access == null ? _denyPoster : manual ? access.manual : access.normal,
     targetWidth: (width * ratio).ceil(),
     targetHeight: (height * ratio).ceil(),
   );
@@ -30,9 +84,10 @@ ToolboxRemoteImage animePosterProvider(
 
 /// 父级给尺寸和裁剪形状，同一张海报的占位、加载和失败态保持布局不变。
 class AnimePosterImage extends StatelessWidget {
-  const AnimePosterImage({super.key, required this.url});
+  const AnimePosterImage({super.key, required this.url, this.manual = false});
 
   final String url;
+  final bool manual;
 
   @override
   Widget build(BuildContext context) {
@@ -47,10 +102,10 @@ class AnimePosterImage extends StatelessWidget {
       ),
       child: Center(child: CampusIcon(CampusIcons.cinema, color: palette.onSurfaceVariant)),
     );
-    if (url.isEmpty) return placeholder;
+    if (url.isEmpty || context.dependOnInheritedWidgetOfExactType<_PosterAccess>()?.active != true) return placeholder;
     return LayoutBuilder(
       builder: (context, box) => Image(
-        image: animePosterProvider(context, url: url, width: box.maxWidth, height: box.maxHeight),
+        image: animePosterProvider(context, url: url, width: box.maxWidth, height: box.maxHeight, manual: manual),
         fit: BoxFit.cover,
         excludeFromSemantics: true,
         frameBuilder: (_, child, frame, _) => frame == null ? placeholder : child,
@@ -148,6 +203,7 @@ class AnimePosterGrid extends StatelessWidget {
     required this.onOpen,
     this.statuses,
     this.allowImages = true,
+    this.manualFrom,
   });
 
   final AnimeService service;
@@ -155,6 +211,8 @@ class AnimePosterGrid extends StatelessWidget {
   final Map<String, AnimeFollowStatus>? statuses;
   final ValueChanged<AnimeSubject> onOpen;
   final bool allowImages;
+  // 主动加载更多只授权新页，不能把首屏的自动加载一同放行。
+  final int? manualFrom;
 
   @override
   Widget build(BuildContext context) {
@@ -191,6 +249,7 @@ class AnimePosterGrid extends StatelessWidget {
                 key: ValueKey(subject.subjectId),
                 subject: subject,
                 allowImages: allowImages,
+                manual: manualFrom != null && index >= manualFrom!,
                 style: style,
                 status: statuses[subject.subjectId] ?? AnimeFollowStatus.none,
                 onTap: () => onOpen(subject),
@@ -208,6 +267,7 @@ class _Poster extends StatelessWidget {
     super.key,
     required this.subject,
     required this.allowImages,
+    required this.manual,
     required this.style,
     required this.status,
     required this.onTap,
@@ -215,6 +275,7 @@ class _Poster extends StatelessWidget {
 
   final AnimeSubject subject;
   final bool allowImages;
+  final bool manual;
   final TextStyle style;
   final AnimeFollowStatus status;
   final VoidCallback onTap;
@@ -245,7 +306,7 @@ class _Poster extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    AnimePosterImage(url: allowImages ? subject.coverUrl : ''),
+                    AnimePosterImage(url: allowImages ? subject.coverUrl : '', manual: manual),
                     if (followed)
                       PositionedDirectional(
                         top: inset,

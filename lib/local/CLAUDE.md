@@ -7,12 +7,17 @@
 - cinema_mode_store.dart 的 FileCinemaModePrefStore 串行原子更新 toolbox/cinema/mode_pref.json，仅存启动模式与上次模式，缺失或损坏时回落普通模式，与两库无关。
 - anime_database.dart 管独立的 toolbox/anime/anime.db。鸿蒙物理库在 RDB 同名子目录，跳过日志与同步策略设置。索引按追番分组、最近使用和季集顺序排列。
 - anime_workspace.dart 的 openAnimeWorkspace 接受应用支持目录，同一设备各入口共享连接与清理锁。按番、季、集、剪辑、源与线路保留各自最新记录，清除时回收全部动漫数据，iOS 保留带备份排除标记的空目录。
+- 离线任务恢复时 loadDownloadMetadata 只按队列中的番与集分批查元数据，同一番剧只读一份简介。
+- anime_sync_store.dart 按行游标分批建快照。commitSyncState 在同一事务核对本机版本、恢复数据并替换 anime_sync_state 的唯一基线。
+- anime_sync_pending 按类型和编号保留待确认规则及屏蔽词删除标记。导入上限见 AnimeSyncSnapshot，本机删除标记不含原词，保留上限见 deleteShieldRule。
 - 进度按番与集原位更新，追番和历史在分页前检索排序。搜索词保留最近 searchHistoryLimit 条，无痕时不写搜索与观看历史。见 anime_foundation_test.dart。
 - 取消追番、单删或清空历史时，同事务回收本次失去最后一个关联的手填番剧。仍有追番、进度、季集、校准、源绑定或弹幕映射的保留。
-- 动漫缓存只统计 cache 目录且不跟随符号链接。anime_offline_store.dart 独立管理 downloads，按剧集、来源与线路隔离。成品、暂存和在途预扣共用 quotaBytes，按集或整番清除。
+- 动漫缓存只统计 cache 目录且不跟随符号链接。anime_offline_store.dart 按剧集、来源与线路管理 downloads。重启只读成品标签并核算占用，播放前由 readable 校验文件摘要。成品、暂存和在途预扣共用 quotaBytes，按集或整番清除。
 - anime_plugin_package.dart 预检扩展归档、清单、静态图标与网络权限，声明式规则和脚本互斥。anime_public_suffixes.dart 提供离线公共后缀表，来源与许可见文件头。
 - anime_plugin_store.dart 保留一份仓库索引和最多 animePluginInstallLimit 个扩展。每个扩展只留当前、上版和待确认包，回滚保留已核对的最高版本。
-- anime_tracker_vault.dart 在 superxd_anime_tracker 管 Bangumi 授权、换票待办和一份待核对写入。anime_sync_vault.dart 把 WebDAV 凭据与密钥分存于 superxd_anime_sync 和 superxd_anime_keys。三个命名空间均排除备份，与漫画隔离。
+- anime_tracker_vault.dart 在 superxd_anime_tracker 管 Bangumi 授权、换票待办和待核对写入。自动回写绑定本次授权，换票保留，重新登录或换号默认关闭。
+- anime_sync_vault.dart 把 WebDAV 凭据与密钥分存于 superxd_anime_sync 和 superxd_anime_keys。动漫凭据与密钥的命名空间均排除备份，与漫画隔离。
+- WebDAV 只对相同地址、目录和用户名复用密码。导入恢复码时在锁内核对当前密钥指纹。
 - manga_native_adapter.dart 的 MangaNativeArchiveAdapter 从注入的句柄解析器读取本机归档，提取后探图，默认计算摘要，阅读器可用 computeDigest 跳过回读。PageLease 只读且随取消或释放清理。MangaNativeImageService 按租约探测和解码瓦片。
 - 两者在工作 isolate 调用 superxd_manga_native，排队和执行共用 MangaRequest 时限，取消传到原生标记。常规任务与巨图解码分别由 _slots 和 _giantSlots 限并发。原生内存边界见包内 README.md。
 - manga_reader_codec.dart 持有阅读页句柄。目录图片直读，归档页用只读租约，在线页通过注入的解析器取得。导出或设封面可借同一清单与授权下的已开在线页，复验后使用，结束时归还。瓦片预算见 _tileRequest，巨图拒绝整帧解码。关闭时取消任务并回收租约。

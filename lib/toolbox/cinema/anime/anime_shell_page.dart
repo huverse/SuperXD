@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/theme/animated_branches.dart';
@@ -16,6 +17,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_discover_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_follow_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_history_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_more_view.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_timeline_view.dart';
 import 'package:superxd/toolbox/cinema/cinema_page.dart';
@@ -58,10 +60,29 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
   _Section _section = _Section.discover;
   AnimeService? _service;
   bool _loading = true;
+  StreamSubscription<void>? _features, _externalClears;
+
+  void _dismiss() {
+    final route = ModalRoute.of(context);
+    if (widget.active && route != null && route.isActive && !route.isCurrent) {
+      route.navigator?.popUntil((item) => item == route || item.settings is Page || item is CampusPageRoute);
+    }
+    _service?.dismissPages();
+  }
+
+  @override
+  void didUpdateWidget(AnimeShellPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.active) _service?.cancelPreparation();
+  }
 
   @override
   void initState() {
     super.initState();
+    _features = widget.runtime.features?.changes.listen((_) {
+      if (!mounted || !widget.active || widget.runtime.features!.isOn(animeFlag)) return;
+      _dismiss();
+    });
     unawaited(_open());
   }
 
@@ -75,12 +96,26 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
         workspace: await open(),
         modePrefStore: runtime.cinemaModePrefStore,
         onOpenPlayer: widget.onOpenPlayer,
-        bindUi: widget.bindUi,
+        launcher: runtime.openAnimePlayer,
+        bindUi: widget.bindUi ?? runtime.bindAnimeUi,
         pickImage: runtime.pickImage,
         mangaAvailable: runtime.openMangaWorkspace != null,
         mangaEnabled: () => runtime.features?.isOn(mangaFlag) ?? mangaFlag.fallback,
       );
       if (mounted && await service.load() && mounted) {
+        if (service.workspace case final AnimeWorkspaceResets resets) {
+          _externalClears = resets.externalClears.listen((_) {
+            if (!mounted || _service != service) return;
+            _dismiss();
+            unawaited(_externalClears?.cancel());
+            unawaited(service!.close());
+            setState(() {
+              _service = null;
+              _loading = true;
+            });
+            unawaited(_open());
+          });
+        }
         setState(() {
           _service = service;
           _loading = false;
@@ -97,6 +132,8 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
 
   @override
   void dispose() {
+    unawaited(_features?.cancel());
+    unawaited(_externalClears?.cancel());
     unawaited(_service?.close());
     _search.dispose();
     super.dispose();
@@ -104,6 +141,7 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
 
   void _select(_Section section) {
     if (section == _section) return;
+    _service?.cancelPreparation();
     FocusScope.of(context).unfocus();
     setState(() {
       _section = section;
@@ -132,21 +170,27 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
       enabled: widget.active,
       child: ExcludeFocus(
         excluding: section != _section,
-        child: switch (section) {
-          _Section.discover => AnimeDiscoverView(
-            key: ValueKey(service.dataGeneration),
-            service: service,
-            onShowWatching: _showWatching,
-          ),
-          _Section.timeline => AnimeTimelineView(
-            key: ValueKey(service.dataGeneration),
-            service: service,
-            onShowWatching: _showWatching,
-          ),
-          _Section.follow => AnimeFollowView(service: service, searchFocusNode: _search),
-          _Section.history => AnimeHistoryView(service: service),
-          _Section.more => AnimeMoreView(service: service),
-        },
+        child: AnimePosterScope(
+          key: ObjectKey(service.ports),
+          detail: service.ports.detail,
+          automatic: service.ports.browse,
+          active: widget.active && section == _section,
+          child: switch (section) {
+            _Section.discover => AnimeDiscoverView(
+              key: ValueKey(service.dataGeneration),
+              service: service,
+              onShowWatching: _showWatching,
+            ),
+            _Section.timeline => AnimeTimelineView(
+              key: ValueKey(service.dataGeneration),
+              service: service,
+              onShowWatching: _showWatching,
+            ),
+            _Section.follow => AnimeFollowView(service: service, searchFocusNode: _search),
+            _Section.history => AnimeHistoryView(service: service),
+            _Section.more => AnimeMoreView(service: service),
+          },
+        ),
       ),
     );
   }

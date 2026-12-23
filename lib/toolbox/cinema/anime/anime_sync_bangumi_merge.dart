@@ -18,26 +18,27 @@ typedef AnimeTrackingPlan = ({
 });
 
 // 本机追番不存可见性。仅比较时沿用远端标志，提交仍用引擎保留私密性的原始报告。
-AnimeTrackingChange _visibleChange(AnimeTrackingChange row) {
+AnimeTrackingChange _visibleChange(AnimeTrackingChange row, String? localTitle) {
   final local = row.local;
   final remote = row.remote;
-  if (local == null || remote == null || local.isPrivate != null || remote.isPrivate == null ||
-      row.direction == AnimeTrackingDirection.unchanged) {
-    return row;
+  var direction = row.direction;
+  if (local != null && remote != null && local.isPrivate == null && remote.isPrivate != null &&
+      direction != AnimeTrackingDirection.unchanged) {
+    final comparable = AnimeSyncCollection.fromJson({...local.toJson(), 'private': remote.isPrivate});
+    if (comparable.sameContent(remote)) direction = AnimeTrackingDirection.unchanged;
   }
-  final comparable = AnimeSyncCollection.fromJson({...local.toJson(), 'private': remote.isPrivate});
-  if (!comparable.sameContent(remote)) return row;
   return (
-    title: row.title,
+    title: localTitle ?? row.title,
     local: local,
     remote: remote,
     merged: row.merged,
-    direction: AnimeTrackingDirection.unchanged,
+    direction: direction,
   );
 }
 
 /// 供工作区适配器复用。收藏冲突由引擎仲裁，本机提交前逐项核对，分集另行预览。
-mixin AnimeTrackingMerge implements AnimeWorkspacePort, AnimeTrackingPort {
+mixin AnimeTrackingMerge implements AnimeTrackingPort {
+  AnimeWorkspacePort get workspace;
   Future<AnimeTrackingPlan> planTracking(List<AnimeSyncCollection> local, AnimeTrackingStrategy strategy);
 
   @override
@@ -45,7 +46,7 @@ mixin AnimeTrackingMerge implements AnimeWorkspacePort, AnimeTrackingPort {
     const pageSize = 200;
     final source = <int, AnimeFollowRecord>{};
     for (var offset = 0; ; offset += pageSize) {
-      final page = await listFollows(AnimeFollowQuery(offset: offset, limit: pageSize));
+      final page = await workspace.listFollows(AnimeFollowQuery(offset: offset, limit: pageSize));
       for (final item in page) {
         final id = item.subject?.bangumiId;
         if (id == null) continue;
@@ -65,7 +66,10 @@ mixin AnimeTrackingMerge implements AnimeWorkspacePort, AnimeTrackingPort {
           tags: row.tags,
         ),
     ], strategy);
-    final changes = plan.changes.map(_visibleChange).toList(growable: false);
+    final changes = [
+      for (final change in plan.changes)
+        _visibleChange(change, source[change.merged.subjectId]?.subject?.displayTitle),
+    ];
     final byId = {for (final row in changes) row.merged.subjectId: row};
     if (byId.length != plan.changes.length) throw StateError('重复的合并条目');
     Future<AnimeSubject> subject(int id) async {
@@ -94,7 +98,7 @@ mixin AnimeTrackingMerge implements AnimeWorkspacePort, AnimeTrackingPort {
               throw StateError('远端收藏已变化');
             }
           }
-          final current = await loadFollow(item.subjectId);
+          final current = await workspace.loadFollow(item.subjectId);
           if (!plan.sessionCurrent()) throw StateError('追踪授权已变化');
           final expected = source[id];
           if (current?.updatedAt != expected?.updatedAt || current?.subject?.bangumiId != expected?.subject?.bangumiId) {
@@ -105,7 +109,7 @@ mixin AnimeTrackingMerge implements AnimeWorkspacePort, AnimeTrackingPort {
               await plan.pushPlanned(id);
             case AnimeTrackingDirection.pull:
               final merged = row.merged;
-              await saveFollow(AnimeFollowRecord(
+              await workspace.saveFollow(AnimeFollowRecord(
                 subjectId: item.subjectId,
                 subject: item,
                 status: AnimeFollowStatus.fromBangumiId(merged.status.bangumiId),
@@ -131,10 +135,10 @@ mixin AnimeTrackingMerge implements AnimeWorkspacePort, AnimeTrackingPort {
   // [人工决策-2026-12-23 19:05:06] D9 分集进度只按真实 episode.id 同步。
   // 明确抛弃的分集不自动推进。只拉取已看状态，保留本机剪辑、线路和播放位置。
   Future<AnimeTrackingEpisodes> _planEpisodes(AnimeSubject subject, AnimeTrackingPlan plan) async {
-    if ((await loadSettings()).incognito) throw StateError('无痕模式');
+    if ((await workspace.loadSettings()).incognito) throw StateError('无痕模式');
     final id = subject.bangumiId!;
     final states = await plan.pullEpisodes(id);
-    final cached = await listEpisodes(subject.subjectId);
+    final cached = await workspace.listEpisodes(subject.subjectId);
     final byId = {for (final item in cached) if (item.bangumiEpisodeId != null) item.bangumiEpisodeId!: item};
     final localKeys = {for (final item in cached) item.episodeId: item.bangumiEpisodeId};
     final rows = <int, AnimeEpisode>{};
@@ -154,7 +158,7 @@ mixin AnimeTrackingMerge implements AnimeWorkspacePort, AnimeTrackingPort {
         throw StateError('分集关联冲突');
       }
       rows[realId] = episode;
-      final value = await loadProgress(subject.subjectId, episode.episodeId);
+      final value = await workspace.loadProgress(subject.subjectId, episode.episodeId);
       previous[realId] = value;
       if (value?.completed == true) {
         if (!state.watched && !state.dropped) push.add(realId);
@@ -170,13 +174,13 @@ mixin AnimeTrackingMerge implements AnimeWorkspacePort, AnimeTrackingPort {
       apply: () async {
         if (used || !plan.sessionCurrent()) throw StateError('请重新预览分集');
         used = true;
-        if ((await loadSettings()).incognito) throw StateError('无痕模式');
+        if ((await workspace.loadSettings()).incognito) throw StateError('无痕模式');
         final fresh = await plan.pullEpisodes(id);
         final remote = {for (final state in fresh) state.episode.bangumiEpisodeId: state};
         for (final key in push.followedBy(pull)) {
           final row = rows[key]!;
           final before = previous[key];
-          final current = await loadProgress(subject.subjectId, row.episodeId);
+          final current = await workspace.loadProgress(subject.subjectId, row.episodeId);
           final state = remote[key];
           if (before?.updatedAt != current?.updatedAt ||
               state == null || state.episode.subjectId != subject.subjectId ||
@@ -185,7 +189,7 @@ mixin AnimeTrackingMerge implements AnimeWorkspacePort, AnimeTrackingPort {
           }
         }
         for (var start = 0; start < push.length; start += 100) {
-          if ((await loadSettings()).incognito) throw StateError('无痕模式');
+          if ((await workspace.loadSettings()).incognito) throw StateError('无痕模式');
           if (!plan.sessionCurrent()) throw StateError('追踪授权已变化');
           await plan.pushEpisodes(id, push.skip(start).take(100).toList());
         }
@@ -193,16 +197,16 @@ mixin AnimeTrackingMerge implements AnimeWorkspacePort, AnimeTrackingPort {
           final row = rows[key]!;
           final before = previous[key];
           if (byId[key] == null) {
-            if ((await loadSettings()).incognito) throw StateError('无痕模式');
+            if ((await workspace.loadSettings()).incognito) throw StateError('无痕模式');
             if (!plan.sessionCurrent()) throw StateError('追踪授权已变化');
-            await upsertEpisode(row);
+            await workspace.upsertEpisode(row);
           }
-          if ((await loadProgress(subject.subjectId, row.episodeId))?.updatedAt != before?.updatedAt) {
+          if ((await workspace.loadProgress(subject.subjectId, row.episodeId))?.updatedAt != before?.updatedAt) {
             throw StateError('分集进度已变化');
           }
-          if ((await loadSettings()).incognito) throw StateError('无痕模式');
+          if ((await workspace.loadSettings()).incognito) throw StateError('无痕模式');
           if (!plan.sessionCurrent()) throw StateError('追踪授权已变化');
-          await saveProgress(AnimeWatchProgress(
+          await workspace.saveProgress(AnimeWatchProgress(
             subjectId: subject.subjectId,
             episodeId: row.episodeId,
             subject: subject,

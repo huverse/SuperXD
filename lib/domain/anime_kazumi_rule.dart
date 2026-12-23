@@ -988,7 +988,8 @@ AnimeRuleEpisode _episode(String title, String url, int index) {
     RegExp('[０-９]'),
     (m) => String.fromCharCode(m[0]!.codeUnitAt(0) - 0xfee0),
   );
-  final digits = _number.firstMatch(halfWidth)?[1];
+  // 空标题仅补展示文案，不能按列表下标猜出可同步的分集编号。
+  final digits = compact.isEmpty ? null : _number.firstMatch(halfWidth)?[1];
   final number = digits == null ? null : double.tryParse(digits);
   final kind = switch (name) {
     _ when _preview.hasMatch(name) => AnimeEpisodeKind.trailer,

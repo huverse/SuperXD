@@ -6,7 +6,7 @@ import 'package:superxd/domain/campus_platform.dart';
 final class AnimeDatabase {
   AnimeDatabase(this.dbPath);
 
-  static const version = 1;
+  static const version = 2;
   final String dbPath;
   Database? _database;
   Database get raw => _database ?? (throw StateError('动漫库尚未打开'));
@@ -29,6 +29,13 @@ final class AnimeDatabase {
             batch.execute(sql);
           }
           await batch.commit(noResult: true);
+        },
+        onUpgrade: (db, from, _) async {
+          if (from < 2) {
+            for (final sql in _syncSchema) {
+              await db.execute(sql);
+            }
+          }
         },
       ),
     );
@@ -94,4 +101,12 @@ const _schema = [
   'CREATE TABLE anime_plugin_repo (repo_id TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL)',
   'CREATE TABLE anime_rule (rule_id TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL)',
   'CREATE TABLE anime_setting (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)',
+  ..._syncSchema,
+];
+
+const _syncSchema = [
+  'CREATE TABLE anime_sync_state (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)',
+  '''CREATE TABLE anime_sync_pending (
+    kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind, id)
+  )''',
 ];

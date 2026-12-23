@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'package:superxd/domain/anime_kazumi_rule.dart';
+import 'package:superxd/domain/anime_rule_origins.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/ohos_selector_copy.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -53,27 +54,19 @@ String _changes(AnimeExtensionVersion current, AnimeExtensionVersion pending) {
 }
 
 String _kazumi(AnimeKazumiRule rule) {
-  String origin(String url) {
-    final uri = Uri.tryParse(url);
-    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty) return '地址待核对';
-    try {
-      return uri.origin;
-    } on FormatException {
-      return '地址待核对';
-    }
-  }
   final search = rule.searchApiConfig.request;
   final chapters = rule.chapterApiConfig.request;
   final api = rule.searchMode == 'api';
-  final target = api ? search.url : rule.searchUrl;
+  final origins = animeRuleOrigins(rule);
   final method = api ? search.method : rule.usePost ? 'POST' : 'GET';
   return [
     '未签名的 Kazumi 数据规则',
-    '搜索  $method ${origin(Uri.tryParse(target)?.isAbsolute == true ? target : rule.baseUrl)}',
+    '搜索  $method ${animeRuleSearchOrigin(rule) ?? '地址待核对'}',
     if (rule.chapterMode == 'api')
-      '分集  ${chapters.method} ${origin(chapters.url)}'
+      '分集  ${chapters.method} ${animeRuleChapterApiOrigin(rule) ?? '地址待核对'}'
     else
-      '分集  GET 搜索返回的详情页',
+      '分集  GET 仅限下列来源的详情页',
+    if (origins.isNotEmpty) '允许访问的来源\n${origins.join('\n')}',
     if (rule.useWebview) '需要时由你手动启动网页解析。',
     ...rule.warnings,
   ].join('\n');

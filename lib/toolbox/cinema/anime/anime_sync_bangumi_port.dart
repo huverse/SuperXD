@@ -1,3 +1,4 @@
+import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_sync_models.dart';
 
 enum AnimeTrackingStrategy { newestFirst, localFirst, remoteFirst }
@@ -50,4 +51,11 @@ abstract interface class AnimeTrackingPort {
   Future<void> completeOAuth(Uri callback);
   Future<void> disconnectTracker();
   Future<AnimeTrackingPreview> previewTracking(AnimeTrackingStrategy strategy);
+}
+
+/// 只操作最近一次读取的授权。重新绑定后不沿用前一账号的完播同步选择。
+abstract interface class AnimeAutoTrackingPort implements AnimeTrackingPort {
+  bool get autoPushEnabled;
+  Future<void> autoPush(AnimeWatchProgress progress);
+  Future<void> setAutoPush(bool enabled, {required String username});
 }

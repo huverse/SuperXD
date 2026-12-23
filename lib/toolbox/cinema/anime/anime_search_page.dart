@@ -275,7 +275,12 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) => AnimePosterScope(
+    detail: _service.ports.detail,
+    child: Builder(builder: _content),
+  );
+
+  Widget _content(BuildContext context) => Scaffold(
     appBar: AppBar(
       leading: IconButton(
         tooltip: '返回',

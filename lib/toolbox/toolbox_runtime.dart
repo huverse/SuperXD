@@ -3,7 +3,6 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
-import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 
@@ -20,6 +19,7 @@ import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/pass.dart';
 import 'package:superxd/domain/share_card.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/download/channel_file_publisher.dart';
 import 'package:superxd/toolbox/download/background_transfer.dart';
 import 'package:superxd/toolbox/download/http_transfer.dart';
@@ -29,6 +29,8 @@ import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 import 'package:superxd/toolbox/toolbox_resource_manager.dart';
 import 'package:superxd/toolbox/toolbox_store.dart';
+
+export 'package:superxd/toolbox/toolbox_models.dart' show ToolboxImagePick;
 
 // 把作品分享给好友：百宝箱不感知私信，由组合根注入（为空时不显示分享入口）。
 typedef ToolboxVideoShare = Future<void> Function(BuildContext context, VideoShare video);
@@ -40,14 +42,6 @@ typedef ToolboxTimetable = Future<CampusTimetable> Function();
 // hint 是取景页的提示语，accept 返回非空表示不认这个内容（原地提示），认下就把原文交回来；取消返回空。
 // 给了 then 时认下的码不交回（返回空），扫码页直接换成 then 的页面（只走一次转场，返回回到扫码前那一页；扫码洗浴用）。
 typedef ToolboxQrScan = Future<String?> Function(BuildContext context, String hint, String? Function(String raw) accept, {Widget Function(String raw)? then});
-
-// 取一张图（相册或相机）：取图与缓存副本清理在 page 层，百宝箱不依赖它，由组合根注入。
-// 返回压缩后的副本路径与 discard（删掉这次取图留在缓存里的副本），用完必须调用 discard；取消返回空。
-typedef ToolboxImagePick = Future<({String path, Future<void> Function() discard})?> Function({
-  required ImageSource source,
-  required double maxSide,
-  required int quality,
-});
 
 // 从相册一次选多张（最多 limit 张），清理规矩同 ToolboxImagePick；一张没选返回空。
 typedef ToolboxImagesPick = Future<({List<String> paths, Future<void> Function() discard})?> Function({
@@ -99,6 +93,8 @@ class ToolboxRuntime with WidgetsBindingObserver {
     this.cinemaRules,
     this.cinemaModePrefStore,
     this.openAnimeGatewayWorkspace,
+    this.bindAnimeUi,
+    this.openAnimePlayer,
     this.displayOrientation,
     this.openMangaWorkspace,
     this.versionCode,
@@ -125,6 +121,8 @@ class ToolboxRuntime with WidgetsBindingObserver {
     this.cinemaRules,
     this.cinemaModePrefStore,
     this.openAnimeGatewayWorkspace,
+    this.bindAnimeUi,
+    this.openAnimePlayer,
     this.displayOrientation,
     this.openMangaWorkspace,
     this.versionCode,
@@ -163,6 +161,8 @@ class ToolboxRuntime with WidgetsBindingObserver {
   final CinemaModePrefStore? cinemaModePrefStore;
   // 普通入口和快捷入口各借用一个句柄，嗅探、弹幕和清理共用工作区的联网策略与生命周期。
   final AnimeWorkspaceFactory? openAnimeGatewayWorkspace;
+  final AnimeUiBinding? bindAnimeUi;
+  final AnimePlayerLauncher? openAnimePlayer;
   final DisplayOrientationPort? displayOrientation;
   final MangaWorkspaceFactory? openMangaWorkspace;
   // 本机安装的构建号（规则包的最低客户端按它比）；为空（测试）当 0。

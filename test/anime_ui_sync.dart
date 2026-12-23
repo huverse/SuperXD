@@ -159,11 +159,22 @@ class _Tracker extends FakeAnimeWorkspace implements AnimeTrackingPort {
   }
 }
 
+class _AutoTracker extends _Tracker implements AnimeAutoTrackingPort {
+  @override
+  bool autoPushEnabled = false;
+
+  @override
+  Future<void> setAutoPush(bool enabled, {required String username}) async {
+    expect(username, 'demo');
+    autoPushEnabled = enabled;
+  }
+}
+
 class _Scene {
-  _Scene(this.tester);
+  _Scene(this.tester, [_Tracker? tracker]) : tracker = tracker ?? _Tracker();
 
   final WidgetTester tester;
-  final tracker = _Tracker();
+  final _Tracker tracker;
   late final service = AnimeService(workspace: tracker);
 
   Future<void> open({bool connected = true, bool pending = false}) async {
@@ -223,6 +234,21 @@ void main() => syncTests();
 
 void syncTests() {
   syncMergeTests();
+
+  testWidgets('自动完播开关按当前授权切换，页面重读已保存的值', (tester) async {
+    final tracker = _AutoTracker();
+    final scene = _Scene(tester, tracker);
+    try {
+      await scene.open();
+      for (final enabled in [true, false]) {
+        await scene.tap('完播后自动标为 Bangumi 已看');
+        expect(tracker.autoPushEnabled, enabled);
+      }
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await scene.service.close();
+    }
+  });
 
   _syncTest('PAT 空输入不消耗授权，验证后显示同步入口', (tester, scene) async {
     await scene.open(connected: false);

@@ -32,7 +32,7 @@ class AnimeBangumiPanel extends StatefulWidget {
   State<AnimeBangumiPanel> createState() => _AnimeBangumiPanelState();
 }
 
-enum _Task { disconnect, retry, discard, preview, apply, episodes, syncEpisodes }
+enum _Task { disconnect, retry, discard, preview, apply, episodes, syncEpisodes, autoPush }
 
 class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
   AnimeTrackingPort? get _tracker => widget.service.ports.tracking;
@@ -119,6 +119,7 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
       notice = switch (task) {
         _Task.preview || _Task.episodes => '读取失败，请检查联网权限和授权',
         _Task.disconnect => '解绑未确认，请核对授权',
+        _Task.autoPush => '设置未保存，请核对账号',
         _Task.discard => '待办未清除，请重新核对',
         _ => '同步未确认，请核对待办并重新预览',
       };
@@ -314,6 +315,21 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
       spacing: CampusGap.medium,
       children: [
         Text('收藏与分集', style: Theme.of(context).textTheme.titleMedium),
+        if (_tracker case final AnimeAutoTrackingPort tracker)
+          CampusGlassScope(
+            mode: CampusGlassMode.off,
+            capped: false,
+            child: IgnorePointer(
+              ignoring: _task != null,
+              child: CampusSwitchTile(
+                contentPadding: EdgeInsets.zero,
+                leading: _icon(_Task.autoPush, CampusIcons.sync),
+                title: const Text('完播后自动标为 Bangumi 已看'),
+                value: tracker.autoPushEnabled,
+                onChanged: (value) => _run(_Task.autoPush, () => tracker.setAutoPush(value, username: _account!.username)),
+              ),
+            ),
+          ),
         CampusGlassScope(
           mode: CampusGlassMode.off,
           capped: false,

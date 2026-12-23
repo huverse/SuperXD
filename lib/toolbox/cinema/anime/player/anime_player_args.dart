@@ -295,6 +295,9 @@ Future<Uint8List?> pickAnimeSidecar(int maxBytes) async {
 // 弹幕与片头片尾共用一份偏好。按工作区串行读改写，避免快速切换面板丢掉上一次设置。
 final _preferences = Expando<AnimeSyncLock>();
 Future<void> updateAnimePlayerSettings(AnimeWorkspacePort workspace, AnimeSettings Function(AnimeSettings) change) =>
-    (_preferences[workspace] ??= AnimeSyncLock()).synchronized(() async {
-      await workspace.saveSettings(change(await workspace.loadSettings()));
-    });
+    switch (workspace) {
+      final AnimeSettingsUpdater updater => updater.updateSettings(change),
+      _ => (_preferences[workspace] ??= AnimeSyncLock()).synchronized(() async {
+        await workspace.saveSettings(change(await workspace.loadSettings()));
+      }),
+    };

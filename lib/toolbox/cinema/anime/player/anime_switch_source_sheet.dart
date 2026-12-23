@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/anime_models.dart';
@@ -6,6 +8,7 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -28,24 +31,6 @@ extension on AnimePlayerSource {
     AnimePlayerHealth.unavailable => '不可用',
     null => null,
   };
-}
-
-// 按源读取一次本机统计。面板打开和择优都不发测速或解析请求。
-Future<_Stats> _readStats(AnimeWorkspacePort workspace, Iterable<AnimePlayerSource> sources) async {
-  final routes = sources.map((source) => source.route).toSet();
-  final result = <_Route, AnimeRouteStat>{};
-  for (final id in routes.map((route) => route.$1).toSet()) {
-    try {
-      for (final stat in await workspace.listRouteStats(id)) {
-        final route = (id, stat.roadKey);
-        if (stat.sourceId == id && routes.contains(route)) result[route] = stat;
-      }
-    } catch (error, stack) {
-      // 统计只用于辅助选择。单个片源的本机记录读不到时仍可手选。
-      campusLog('[AnimePlayer] action=route_stats errorType=${error.runtimeType}\n$stack');
-    }
-  }
-  return result;
 }
 
 // 用户明确要换源时才在备选线路中择优。优先工作区的实测健康和综合评分，
@@ -84,77 +69,188 @@ Future<({AnimePlayerSource source, bool automatic})?> showAnimeSwitchSourceSheet
   required AnimePlayerSource current,
   required String episodeId,
   required AnimeWorkspacePort workspace,
-}) {
-  // 禁止按集名或下标猜集，特别篇可能和正片共用一个序号。
-  final episode = current.episodes.where((item) => item.episodeId == episodeId).firstOrNull;
-  final routes = <_Route, AnimePlayerSource>{current.route: current};
-  final differences = <_Route, Duration>{};
-  if (episode != null) {
-    for (final source in sources) {
-      if (routes.containsKey(source.route)) continue;
-      final match = source.episodes.where((item) =>
-          item.subjectId == episode.subjectId &&
-          item.seasonId == episode.seasonId &&
-          item.episodeId == episodeId).firstOrNull;
-      if (match == null) continue;
-      routes[source.route] = source;
-      final difference = cinemaCutDiffers(
-        Duration(milliseconds: episode.durationMs),
-        Duration(milliseconds: match.durationMs),
+  Stream<List<AnimePlayerSource>> Function()? loadSources,
+}) => showCampusSheet<_Choice>(
+  context: context,
+  builder: (_) => _SwitchSheet(
+    current: current,
+    episode: current.episodes.where((item) => item.episodeId == episodeId).firstOrNull,
+    sources: sources,
+    workspace: workspace,
+    loadSources: loadSources,
+  ),
+);
+
+class _SwitchSheet extends StatefulWidget {
+  const _SwitchSheet({
+    required this.current,
+    required this.episode,
+    required this.sources,
+    required this.workspace,
+    required this.loadSources,
+  });
+
+  final AnimePlayerSource current;
+  final AnimeEpisode? episode;
+  final List<AnimePlayerSource> sources;
+  final AnimeWorkspacePort workspace;
+  final Stream<List<AnimePlayerSource>> Function()? loadSources;
+
+  @override
+  State<_SwitchSheet> createState() => _SwitchSheetState();
+}
+
+class _SwitchSheetState extends State<_SwitchSheet> with WidgetsBindingObserver {
+  final _options = <AnimePlayerSource>[];
+  final _routes = <_Route>{};
+  final _differences = <_Route, Duration>{};
+  final _stats = <_Route, AnimeRouteStat>{};
+  final _seenIds = <String>{};
+  int _reading = 0;
+  StreamSubscription<List<AnimePlayerSource>>? _search;
+  String? _message;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _append([widget.current, ...widget.sources]);
+    final load = widget.loadSources;
+    if (load == null || widget.episode == null || WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
+    try {
+      _search = load().listen(
+        (batch) => setState(() => _append(batch)),
+        onError: (Object error, StackTrace stack) => setState(() => _failed(error, stack)),
+        onDone: () => setState(() => _search = null),
       );
-      if (difference != null) differences[source.route] = difference;
+    } catch (error, stack) {
+      _failed(error, stack);
     }
   }
-  final options = routes.values.toList(growable: false);
-  final pending = _readStats(workspace, options);
-  return showCampusSheet<_Choice>(
-    context: context,
-    builder: (context) => CampusSheetPanel(
-      child: FutureBuilder<_Stats>(
-        future: pending,
-        builder: (context, snapshot) {
-          final stats = snapshot.data ?? const <_Route, AnimeRouteStat>{};
-          final best = _bestAlternative(options.skip(1), stats);
-          void select(AnimePlayerSource source, {bool automatic = false}) {
-            if (ModalRoute.isCurrentOf(context) == true) {
-              Navigator.pop<_Choice>(context, (source: source, automatic: automatic));
-            }
-          }
-          return ListView.builder(
-            shrinkWrap: true,
-            padding: const EdgeInsets.fromLTRB(CampusGap.medium, 0, CampusGap.medium, CampusGap.medium),
-            itemCount: options.length + 1,
-            itemBuilder: (context, index) {
-              if (index == 0) {
-                return Wrap(
-                  spacing: CampusGap.medium,
-                  runSpacing: CampusGap.tight,
-                  alignment: WrapAlignment.spaceBetween,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Text('切换片源', style: Theme.of(context).textTheme.titleLarge),
-                    if (options.length == 1)
-                      const Text('没有其他线路提供本集')
-                    else if (!snapshot.hasData)
-                      const CampusLoading(label: '读取线路记录', inline: true)
-                    else
-                      FilledButton.tonalIcon(
-                        icon: const CampusIcon(CampusIcons.speed),
-                        label: const Text('自动择优'),
-                        onPressed: best == null ? null : () => select(best, automatic: true),
-                      ),
-                  ],
-                );
-              }
-              final source = options[index - 1];
-              final selected = source.route == current.route;
-              return _SourceRow(
-                source: source,
-                stat: stats[source.route],
-                difference: differences[source.route],
-                onTap: selected ? null : () => select(source),
-              );
-            },
+
+  void _failed(Object error, StackTrace stack) {
+    campusLog('[AnimePlayer] action=search_sources errorType=${error.runtimeType}\n$stack');
+    _message = '查找其他片源失败';
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed && _search != null) _cancelSearch();
+  }
+
+  void _cancelSearch() {
+    _stop();
+    setState(() => _message = '已停止查找');
+  }
+
+  void _stop() {
+    final search = _search;
+    _search = null;
+    unawaited(search?.cancel().catchError((Object error, StackTrace stack) {
+      campusLog('[AnimePlayer] action=cancel_sources errorType=${error.runtimeType}\n$stack');
+    }));
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _stop();
+    super.dispose();
+  }
+
+  // 禁止按集名或下标猜集，特别篇可能和正片共用一个序号。新线路只追加，不移动已有项。
+  void _append(List<AnimePlayerSource> sources) {
+    final episode = widget.episode;
+    for (final source in sources) {
+      if (_routes.contains(source.route)) continue;
+      if (source != widget.current) {
+        if (episode == null) continue;
+        final match = source.episodes.where((item) =>
+            item.subjectId == episode.subjectId &&
+            item.seasonId == episode.seasonId &&
+            item.episodeId == episode.episodeId).firstOrNull;
+        if (match == null) continue;
+        final difference = cinemaCutDiffers(
+          Duration(milliseconds: episode.durationMs),
+          Duration(milliseconds: match.durationMs),
+        );
+        if (difference != null) _differences[source.route] = difference;
+      }
+      _routes.add(source.route);
+      _options.add(source);
+      if (_seenIds.add(source.sourceId)) unawaited(_readStats(source.sourceId));
+    }
+  }
+
+  // 同源各批次共用一份本机统计。打开和择优都不发测速或解析请求。
+  Future<void> _readStats(String id) async {
+    _reading++;
+    try {
+      for (final stat in await widget.workspace.listRouteStats(id)) {
+        if (stat.sourceId == id) _stats[(id, stat.roadKey)] = stat;
+      }
+    } catch (error, stack) {
+      campusLog('[AnimePlayer] action=route_stats errorType=${error.runtimeType}\n$stack');
+    } finally {
+      if (mounted) setState(() => _reading--);
+    }
+  }
+
+  void _select(AnimePlayerSource source, {bool automatic = false}) {
+    if (ModalRoute.isCurrentOf(context) == true) {
+      Navigator.pop<_Choice>(context, (source: source, automatic: automatic));
+    }
+  }
+
+  Widget _header() {
+    final best = _search == null && _reading == 0 ? _bestAlternative(_options.skip(1), _stats) : null;
+    return Wrap(
+      spacing: CampusGap.medium,
+      runSpacing: CampusGap.tight,
+      alignment: WrapAlignment.spaceBetween,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Text('切换片源', style: Theme.of(context).textTheme.titleLarge),
+        if (_search != null)
+          FilledButton.tonalIcon(
+            icon: const CampusProgressRing(size: 25, child: CampusIcon(CampusIcons.stop, size: 16)),
+            label: const Text('停止查找'),
+            onPressed: _cancelSearch,
+          )
+        else if (_options.length == 1)
+          Text(_message ?? '没有其他线路提供本集')
+        else if (_reading > 0)
+          const CampusLoading(label: '读取线路记录', inline: true)
+        else
+          FilledButton.tonalIcon(
+            icon: const CampusIcon(CampusIcons.speed),
+            label: const Text('自动择优'),
+            onPressed: best == null ? null : () => _select(best, automatic: true),
+          ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope<_Choice>(
+    onPopInvokedWithResult: (popped, _) {
+      if (popped) _stop();
+    },
+    child: CampusSheetPanel(
+      child: ListView.builder(
+        shrinkWrap: true,
+        padding: const EdgeInsets.fromLTRB(CampusGap.medium, 0, CampusGap.medium, CampusGap.medium),
+        itemCount: _options.length + 1,
+        itemBuilder: (context, index) {
+          if (index == 0) return _header();
+          final source = _options[index - 1];
+          return _SourceRow(
+            source: source,
+            stat: _stats[source.route],
+            difference: _differences[source.route],
+            onTap: source.route == widget.current.route ? null : () => _select(source),
           );
         },
       ),

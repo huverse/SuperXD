@@ -49,8 +49,13 @@ typedef AnimeRelatedBook = ({String title, String image, AnimeBookKind kind, Str
 /// watchOrder 包含当前条目。适配器按关系图的顺序还原条目，保留截断标记。
 typedef AnimeSeries = ({List<AnimeSubject> watchOrder, List<AnimeRelatedBook> books, bool truncated});
 
+/// 详情分集只读取当前页。片源自己的线路和选集仍从搜源入口获取。
+typedef AnimeEpisodesPage = ({List<AnimeEpisode> items, bool hasMore, int nextOffset});
+
 abstract interface class AnimeDetailPort {
-  Future<AnimeSubject> fetchSubjectDetail(int subjectId);
+  bool get browseAllowed;
+  Future<AnimeSubject> fetchSubjectDetail(int subjectId, {bool refresh = false});
+  Future<AnimeEpisodesPage> fetchSubjectEpisodes(int subjectId, {int offset = 0});
   Future<List<AnimeDetailComment>> fetchSubjectComments(int subjectId, {int limit = 20, int offset = 0});
   Future<List<AnimeCharacterProfile>> fetchSubjectCharacters(int subjectId);
   Future<AnimeCharacterProfile> fetchCharacterDetail(int characterId);

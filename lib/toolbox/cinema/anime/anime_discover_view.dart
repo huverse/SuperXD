@@ -40,6 +40,7 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
   AnimeBrowsePort? get _browse => widget.service.ports.browse;
 
   String? _tag;
+  bool _ranked = false;
   List<AnimeSubject> _items = const [];
   int? _next;
   int _ticket = 0;
@@ -47,14 +48,15 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
   bool _failed = false;
   bool _retryRefresh = false;
   bool _loaded = false;
+  int? _manualFrom;
 
   @override
   void initState() {
     super.initState();
-    if (_browse?.autoBrowseAllowed == true) unawaited(_fetch());
+    if (_browse?.autoBrowseAllowed == true) unawaited(_fetch(manual: false));
   }
 
-  Future<void> _fetch({bool append = false, bool refresh = false}) async {
+  Future<void> _fetch({bool append = false, bool refresh = false, bool manual = true}) async {
     final browse = _browse;
     if (browse == null || (append && (_loading || _next == null))) return;
     final ticket = ++_ticket;
@@ -64,11 +66,13 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
       _failed = false;
     });
     try {
-      final page = await browse.discover(tag: _tag, offset: offset, refresh: refresh);
+      final page = await browse.discover(tag: _tag, offset: offset, refresh: refresh, ranked: _ranked);
       if (!mounted || ticket != _ticket) return;
       // 一页可能被完整滤除；仍须按上游原始偏移提供下一页。
       final seen = <String>{};
       setState(() {
+        if (!append) _manualFrom = manual ? 0 : null;
+        if (append && manual) _manualFrom ??= _items.length;
         _items = [
           for (final subject in [if (append) ..._items, ...page.items])
             if (seen.add(subject.subjectId)) subject,
@@ -91,8 +95,9 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
     }
   }
 
-  void _choose(String? tag) {
-    if (tag == _tag) return;
+  void _choose(String? tag, {bool toggleRanking = false}) {
+    if (!toggleRanking && tag == _tag) return;
+    if (toggleRanking) _ranked = !_ranked;
     if (_browse == null) {
       setState(() => _tag = tag);
       return;
@@ -117,7 +122,7 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
               shape: StadiumBorder(side: BorderSide(color: CampusPalette.of(context).surfaceBorder)),
               child: InkWell(
                 customBorder: const StadiumBorder(),
-                onTap: () => Navigator.of(context).push(CampusPageRoute<void>(
+                onTap: () => service.pushPage(context, CampusPageRoute<void>(
                   builder: (_) => AnimeSearchPage(
                     service: service,
                     onOpen: (context, subject) => openCollectionSubject(context, service, subject),
@@ -143,9 +148,15 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
               ),
             ),
           ),
+          if (_browse != null)
+            IconButton.filledTonal(
+              tooltip: _ranked ? '查看热门新番' : '查看排行榜',
+              onPressed: () => _choose(_tag, toggleRanking: true),
+              icon: CampusIcon(_ranked ? CampusIcons.compass : CampusIcons.trophy),
+            ),
           IconButton.filledTonal(
             tooltip: '以图搜番',
-            onPressed: () => Navigator.of(context).push(CampusPageRoute<void>(
+            onPressed: () => service.pushPage(context, CampusPageRoute<void>(
               builder: (_) => AnimeImageSearchPage(
                 service: service,
                 onOpen: (context, subject) => openCollectionSubject(context, service, subject),
@@ -269,7 +280,7 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
                   ),
                   const SizedBox(height: CampusGap.medium),
                 ],
-                _heading(local ? '本机番剧' : '热门新番', CampusIcons.compass, watching: watching && recent.isEmpty),
+                _heading(local ? '本机番剧' : _ranked ? '排行榜' : '热门新番', _ranked ? CampusIcons.trophy : CampusIcons.compass, watching: watching && recent.isEmpty),
                 _filters(),
                 const SizedBox(height: CampusGap.medium),
               ],
@@ -280,6 +291,7 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
               service: service,
               subjects: subjects,
               allowImages: !local,
+              manualFrom: _manualFrom,
               onOpen: (subject) => openCollectionSubject(context, service, subject),
             ),
           SliverToBoxAdapter(

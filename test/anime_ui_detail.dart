@@ -43,6 +43,9 @@ AnimeSubject _title(int id) => AnimeSubject(
 
 class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBrowsePort {
   final commentRequests = <int>[];
+  final episodeRequests = <int>[];
+  @override
+  bool browseAllowed = true;
   final subjects = <int>[];
   bool failComments = false;
   bool failedProfile = false;
@@ -56,15 +59,30 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
   Future<void> saveFollow(AnimeFollowRecord next) => save.future;
 
   @override
-  Future<AnimeSubjectsPage> discover({String? tag, int offset = 0, bool refresh = false}) async {
+  Future<AnimeSubjectsPage> discover({String? tag, int offset = 0, bool refresh = false, bool ranked = false}) async {
     literalTag = tag;
     return (items: <AnimeSubject>[], hasMore: false, nextOffset: 0);
   }
 
   @override
-  Future<AnimeSubject> fetchSubjectDetail(int subjectId) async {
+  Future<AnimeSubject> fetchSubjectDetail(int subjectId, {bool refresh = false}) async {
     subjects.add(subjectId);
     return _title(subjectId);
+  }
+
+  @override
+  Future<AnimeEpisodesPage> fetchSubjectEpisodes(int subjectId, {int offset = 0}) async {
+    episodeRequests.add(offset);
+    return (
+      items: [
+        AnimeEpisode(
+          subjectId: 'bgm:$subjectId', seasonId: 's1', episodeId: 'bgmep:$offset',
+          episodeNumber: offset + 1.0, titleCn: '合成分集 $offset',
+        ),
+      ],
+      hasMore: offset == 0,
+      nextOffset: offset + 3,
+    );
   }
 
   @override
@@ -157,6 +175,22 @@ void main() => detailTests();
 
 void detailTests() {
   detailFollowTests();
+
+  testWidgets('详情分集按需请求，按原始响应偏移翻页，撤回浏览授权后不再读取', (tester) async {
+    final workspace = await _pump(tester);
+    expect(workspace.episodeRequests, isEmpty);
+    await _tap(tester, '分集');
+    expect(find.text('合成分集 0'), findsOneWidget);
+    await _tap(tester, '加载更多分集');
+    expect(workspace.episodeRequests, [0, 3]);
+    expect(find.text('合成分集 3'), findsOneWidget);
+    expect(find.text('加载更多分集'), findsNothing);
+    _layout(tester);
+    workspace.browseAllowed = false;
+    await _tap(tester, '吐槽');
+    expect(workspace.commentRequests, isEmpty);
+    expect(find.text('联网设置已关闭动漫浏览'), findsOneWidget);
+  });
 
   testWidgets('360dp 大字号下追番保存进度环留在当前胶囊上', (tester) async {
     final workspace = await _pump(tester);

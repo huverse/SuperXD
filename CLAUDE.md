@@ -32,7 +32,7 @@
 
 分层、导入、日志和同层隔离由 test/project_structure_test.dart 守护。lib 用 package:superxd/ 导入。反向依赖先调整职责。百宝箱工具、游乐场游戏只依赖本层根目录和登记的下载或挑战共用目录，同层互不依赖。
 
-- 根目录组合根：main.dart、app_services.dart、app_lifecycle.dart、app_shell.dart、router.dart、app_session.dart、app_diagnostics.dart、app_shortcuts.dart、app_background_sync.dart，可依赖任何层。
+- 根目录组合根可依赖任何层，文件职责见下方组合根与路由门禁。
 - page 依赖 domain、application、gateway、local、social、theme 与 app_session.dart。业务只经 CampusGateway 和 AccountAccess。外观页可用 DisplaySettings，开发者页可用开发者设置与本机日志。
 - toolbox 与 playground 只依赖 domain、theme。工具经注入分享、读取课表、取验签片源规则和时长券，灰度问 FeatureGate。游戏规则用纯 Dart，挑战与题库见 lib/playground/CLAUDE.md。
 - social 依赖 domain 与 relay。页面只用 SocialService 和 SocialCode。relay 只依赖 domain，负责设备签名、传输、校时及账号注销核对，各签名客户端由组合根注入。
@@ -47,6 +47,12 @@
 
 - app_shell.dart 经 ToolboxRuntime 注入独立的电影院模式偏好与 openAnimeGatewayWorkspace。动漫快捷入口、侧栏和搜索共用 animeFlag，关闭时直达回普通影院。鸿蒙静态长按菜单不打包灰度入口。见 lib/toolbox/cinema/CLAUDE.md。
 - app_shell.dart 向动漫工作区注入联网策略、DeviceAnimeMediaResolver 与 DeviceAnimeSignedVerifier。三端隔离观察桥见 lib/device/CLAUDE.md。协议、扩展、独立下载与同步见 lib/gateway/CLAUDE.md。组合根回归见 anime_integration_wiring_test.dart。
+- app_anime_binding.dart 用 bindAnimeGatewayUi 把当前工作区接到五栏界面。工具层只持有端口，见 lib/toolbox/cinema/CLAUDE.md。
+- app_anime_player.dart 绑定搜源、取流、独立下载、弹幕与一起看。openAnimePlayer 复用当前句柄，保存本机完播进度后异步回写 Bangumi。
+- anime_app_integration_test.dart 与 anime_app_ports.dart 覆盖工作区绑定、选集与续播、双模式切换、漫画跳转、联网和资源回收。
+- anime_catalog_binding_test.dart 覆盖目录、分集与关联。偏好并发与重开见 anime_defaults_binding_test.dart。
+- anime_sources_binding_test.dart 覆盖双轨片源播放、跨源匹配、撤权和网页门禁。扩展安装与草稿接线见 anime_extensions_binding_test.dart。
+- anime_tracking_binding_test.dart 覆盖换号、完播回写与待办。anime_webdav_binding_test.dart 覆盖凭据隔离、快照冲突、加密备份和恢复。
 - app_background_sync.dart 按用途过滤维护任务，教务先执行，单项失败继续下一项。动漫维护暂不登记需求。动漫目录、鸿蒙 RDB 与凭据的备份排除见 legal_page_test.dart、test_backup.mjs 和 test_vault.mjs。
 
 - main.dart 阶段 A 显示 page/painting_splash.dart，快捷入口不展示或轮换画作。阶段 B 并行本机初始化，前台先交接再开库，恢复会话后挂应用，失败可回滚重试。启动不访问教务，同意前不联网。见 local/painting_library.dart、local/font_packs.dart、ResumeSurfaceGuard.kt。

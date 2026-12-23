@@ -11,6 +11,8 @@ import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'package:superxd/app_anime_binding.dart';
+import 'package:superxd/app_anime_player.dart';
 import 'package:superxd/app_diagnostics.dart';
 import 'package:superxd/app_services.dart';
 import 'package:superxd/app_session.dart';
@@ -84,13 +86,16 @@ import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 // 应用外壳（组合根，从 main.dart 拆出来）：SuperXdApp 按账号代次重建账号应用，账号应用挂路由、打扰时机、协议与更新弹窗、快捷入口与通知的推入。
 // 奖品二维码存进相册（Download/SuperXD），用支付宝扫一扫从相册识别；临时文件放缓存、用完即删。
-Future<bool> saveRewardPicture(Uint8List png) async {
-  final file = File(path.join((await getTemporaryDirectory()).path, 'festival_reward.png'));
+Future<bool> saveRewardPicture(Uint8List png) => _savePicture(png, 'reward');
+
+Future<bool> _savePicture(Uint8List png, String kind) async {
+  final name = 'SuperXD-$kind-${DateTime.now().microsecondsSinceEpoch}.png';
+  final file = File(path.join((await getTemporaryDirectory()).path, name));
   try {
     await file.writeAsBytes(png, flush: true);
-    return await publishPicture(file, 'SuperXD-reward-${DateTime.now().millisecondsSinceEpoch}.png');
+    return await publishPicture(file, name);
   } catch (error, stack) {
-    campusLog('[Festival] action=save_qr errorType=${error.runtimeType}\n$stack');
+    campusLog('[Picture] action=save kind=$kind errorType=${error.runtimeType}\n$stack');
     return false;
   } finally {
     if (await file.exists()) await file.delete();
@@ -173,6 +178,12 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     // 工具与各自的服务都登记在注册表里；代签凭据包与私信共用同一个自建中转，地址同样只从构建参数来。
     catalog: toolboxCatalog,
     cinemaModePrefStore: FileCinemaModePrefStore.lazy(getApplicationSupportDirectory),
+    bindAnimeUi: bindAnimeGatewayUi,
+    openAnimePlayer: (context, service, request) => openAnimePlayer(
+      context, service, request,
+      displayOrientation: _toolbox.displayOrientation,
+      savePng: (png) => _savePicture(png, 'anime'),
+    ),
     openAnimeGatewayWorkspace: () async {
       final NetworkPolicy network = widget.services.network ?? const OnlineNetworkPolicy();
       return openAnimeGatewayWorkspace(

@@ -1,3 +1,7 @@
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
+
 import 'package:superxd/domain/anime_kazumi_rule.dart' as rule;
 import 'package:superxd/domain/anime_models.dart';
 
@@ -53,19 +57,19 @@ final class AnimePlayLaunchRequest {
     };
     final number = item?.number ?? progress?.episodeNumber ?? (episodeIndex + 1).toDouble();
     final label = number == number.truncate() ? number.truncate().toString() : number.toString();
-    // 同一线路的同号番外不能相互覆盖，换源时仍按类型与集号对齐。
-    var occurrence = 1;
-    if (entries != null && item != null) {
-      for (var i = 0; i < episodeIndex; i++) {
-        final previous = entries[i];
-        if (previous.kind == item.kind && (previous.number ?? i + 1) == number) occurrence++;
-      }
-    }
-    final suffix = occurrence > 1 ? ':$occurrence' : '';
+    // 缺号、同类型重号都没有跨源身份。每条线路只统计一次，选集、下载和房间共用编号。
+    final ambiguous = item != null &&
+        (item.number == null ||
+            (_repeats[road!] ??= _duplicates(entries!)).contains((item.kind, item.number!)));
+    final id = _episodeId ?? (ambiguous
+        ? 'src:${sha256.convert(utf8.encode(jsonEncode([
+            sourceId, roadKey, kind.name, item.number, episodeIndex, item.name,
+          ]))).toString().substring(0, 48)}'
+        : 'ep:${kind.name}:$label');
     return AnimeEpisode(
       subjectId: subject.subjectId,
       seasonId: 's1',
-      episodeId: _episodeId ?? 'ep:${kind.name}:$label$suffix',
+      episodeId: id,
       episodeNumber: number,
       kind: kind,
       sortOrder: episodeIndex,
@@ -73,4 +77,19 @@ final class AnimePlayLaunchRequest {
       durationMs: progress?.durationMs ?? 0,
     );
   }
+}
+
+typedef _EpisodeNumber = (rule.AnimeEpisodeKind, double);
+final _repeats = Expando<Set<_EpisodeNumber>>();
+
+Set<_EpisodeNumber> _duplicates(List<rule.AnimeRuleEpisode> episodes) {
+  final seen = <_EpisodeNumber>{};
+  final duplicates = <_EpisodeNumber>{};
+  for (final episode in episodes) {
+    if (episode.number case final number?) {
+      final key = (episode.kind, number);
+      if (!seen.add(key)) duplicates.add(key);
+    }
+  }
+  return duplicates;
 }

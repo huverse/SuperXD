@@ -115,8 +115,9 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
   ];
 
   @override
-  Future<AnimeSubjectsPage> discover({String? tag, int offset = 0, bool refresh = false}) async {
+  Future<AnimeSubjectsPage> discover({String? tag, int offset = 0, bool refresh = false, bool ranked = false}) async {
     requests.add((tag, offset, refresh));
+    if (ranked) return (items: [_entry(6, '榜单第一')], hasMore: false, nextOffset: 1);
     if (fail) throw StateError('合成故障');
     if (tag == '日常') return pending.future;
     if (tag != null) return (items: [_entry(5, '$tag 番剧')], hasMore: false, nextOffset: 1);
@@ -126,7 +127,7 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
   }
 
   @override
-  Future<Map<int, List<AnimeSubject>>> calendar({int? year, int? quarter}) async {
+  Future<Map<int, List<AnimeSubject>>> calendar({int? year, int? quarter, bool refresh = false}) async {
     calendars.add((year, quarter));
     if (fail) throw StateError('合成故障');
     if (year != null) return {1: [_entry(6, '季度番剧')]};
@@ -218,6 +219,17 @@ void discoverTests() {
     });
   });
 
+  testWidgets('推荐可按需切到排行榜并返回热门新番', (tester) async {
+    await _withBrowse(tester, (workspace, service) async {
+      await _tap(tester, find.byTooltip('查看排行榜'));
+      expect(find.text('榜单第一'), findsOneWidget);
+      expect(find.text('星轨'), findsNothing);
+      await _tap(tester, find.byTooltip('查看热门新番'));
+      expect(find.text('星轨'), findsOneWidget);
+      expect(find.text('榜单第一'), findsNothing);
+    });
+  });
+
   testWidgets('推荐海报可打开详情并保留标签与分页位置', (tester) async {
     await _withBrowse(tester, (workspace, service) async {
       await _tap(tester, find.text('加载更多'));
@@ -273,19 +285,23 @@ void discoverTests() {
       expect(find.text('山海相逢'), findsNothing);
       await _tap(tester, find.text('加载热门新番'));
       expect(workspace.requests, [(null, 0, false)]);
+      expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).manualFrom, 0);
       expect(find.text('星轨'), findsOneWidget);
     });
   });
 
   testWidgets('推荐分页沿用上游偏移，合并重复结果并支持下拉刷新', (tester) async {
     await _withBrowse(tester, (workspace, service) async {
+      expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).manualFrom, isNull);
       await _tap(tester, find.text('加载更多'));
       expect(workspace.requests.last, (null, 18, false));
+      expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).manualFrom, 2);
       expect(find.text('星轨'), findsOneWidget);
       expect(find.text('花开'), findsOneWidget);
       await tester.drag(find.text('热门新番'), const Offset(0, 450));
       await tester.pumpAndSettle();
       expect(workspace.requests.last, (null, 0, true));
+      expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).manualFrom, 0);
       expect(find.text('更新推荐'), findsOneWidget);
       expect(find.text('星轨'), findsNothing);
     });

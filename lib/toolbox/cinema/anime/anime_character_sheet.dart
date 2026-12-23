@@ -129,7 +129,12 @@ class _AnimeCharacterSheetState extends State<AnimeCharacterSheet> {
   }
 
   @override
-  Widget build(BuildContext context) => CampusSheetPanel(
+  Widget build(BuildContext context) => AnimePosterScope(
+    detail: widget.port,
+    child: Builder(builder: _content),
+  );
+
+  Widget _content(BuildContext context) => CampusSheetPanel(
     child: Column(
       mainAxisSize: MainAxisSize.min,
       children: [

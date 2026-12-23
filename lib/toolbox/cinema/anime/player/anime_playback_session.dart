@@ -76,6 +76,7 @@ final class AnimePlaybackSession {
     required this.onSeek,
     required this.sendChat,
     required this.searchDanDan,
+    bool Function()? danmakuAutoAllowed,
     Duration Function()? now,
   }) : clock = AnimeMediaClock(now: now) {
     subtitles = AnimeSubtitleController(clock: clock, engine: engine);
@@ -89,6 +90,7 @@ final class AnimePlaybackSession {
       avoidBottomFraction: subtitles.avoidBottomFraction,
       sendChat: sendChat,
       searchDanDan: searchDanDan,
+      danmakuAutoAllowed: danmakuAutoAllowed,
     );
     final streams = engine.stream;
     _subscriptions

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -55,6 +56,9 @@ AnimeTrackingEpisodeState _state(int index, {bool watched = false, bool dropped 
 );
 
 class _Merge extends FakeAnimeWorkspace with AnimeTrackingMerge {
+  @override
+  FakeAnimeWorkspace get workspace => this;
+
   int generation = 0;
   bool invalidateOnRead = false;
   bool incognitoOnMeta = false;
@@ -188,6 +192,43 @@ class _TrackerEngine extends _Merge {
 }
 
 void syncMergeTests() {
+  test('追踪正在等待下一次请求窗口时退出，取消限频计时器', () async {
+    final vault = MemoryAnimeTrackerVault();
+    await vault.save(const AnimeTrackerTokenRecord(
+      username: 'demo',
+      nickname: '账号甲',
+      accessToken: 'synthetic-demo-token',
+      authMode: AnimeTrackerAuthMode.pat,
+    ));
+    var sent = 0;
+    final engine = AnimeBangumiSync(
+      vault: vault,
+      onBeforeRequest: () => true,
+      client: MockClient((request) async {
+        sent++;
+        return http.Response('{"data":[]}', 200);
+      }),
+    );
+    addTearDown(engine.close);
+    expect(await engine.pullCollections(), isEmpty);
+    Timer? timer;
+    await runZoned(
+      () => expectLater(engine.pullCollections(), throwsA(isA<Exception>())),
+      zoneSpecification: ZoneSpecification(
+        createTimer: (self, parent, zone, duration, callback) {
+          final scheduled = parent.createTimer(zone, duration, callback);
+          if (duration <= const Duration(milliseconds: 225)) {
+            timer = scheduled;
+            scheduleMicrotask(engine.close);
+          }
+          return scheduled;
+        },
+      ),
+    );
+    expect(timer?.isActive, isFalse);
+    expect(sent, 1);
+  });
+
   test('Bangumi 合并器接真实追踪引擎，收藏与分集分开提交，回执确认后无待办', () async {
     final sent = <http.Request>[];
     final engine = AnimeBangumiSync(

@@ -53,7 +53,26 @@ class AnimeDanmakuSession extends ChangeNotifier {
     required this.avoidBottomFraction,
     this.sendChat,
     this.searchDanDan,
+    this.danmakuAutoAllowed,
   }) {
+    _sources = {
+      if (_settings.readDefault(AnimeDefault.danDan)) AnimeDanmakuSource.danDan,
+      if (_settings.readDefault(AnimeDefault.bilibili)) AnimeDanmakuSource.bilibili,
+      if (_settings.readDefault(AnimeDefault.gamer)) AnimeDanmakuSource.gamer,
+      if (_settings.readDefault(AnimeDefault.local)) AnimeDanmakuSource.local,
+      if (_settings.readDefault(AnimeDefault.room)) AnimeDanmakuSource.room,
+    };
+    _scroll = _settings.readDefault(AnimeDefault.scroll);
+    _top = _settings.readDefault(AnimeDefault.top);
+    _bottom = _settings.readDefault(AnimeDefault.bottom);
+    _color = _settings.readDefault(AnimeDefault.color);
+    _merge = _settings.readDefault(AnimeDefault.deduplication);
+    _followSpeed = _settings.readDefault(AnimeDefault.followSpeed);
+    _bold = _settings.readDefault(AnimeDefault.bold);
+    _massive = _settings.readDefault(AnimeDefault.massive);
+    _perSecond = _settings.readDefault(AnimeDefault.maxPerSecond);
+    _onScreen = _settings.readDefault(AnimeDefault.maxOnScreen);
+    _stroke = _settings.readDefault(AnimeDefault.strokeWidth);
     controller = AnimeDanmakuController(clock: clock, visible: _settings.danmakuEnabled, config: _config);
     avoidBottomFraction.addListener(_style);
   }
@@ -66,6 +85,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
   final ValueListenable<double> avoidBottomFraction;
   final Future<void> Function(String)? sendChat;
   final AnimeDanDanSearch? searchDanDan;
+  final bool Function()? danmakuAutoAllowed;
 
   late final AnimeDanmakuController controller;
   AnimeSettings _settings;
@@ -77,11 +97,10 @@ class AnimeDanmakuSession extends ChangeNotifier {
   List<AnimeDanmakuItem> _items = const [];
   List<AnimeDanmakuItem>? _filtered;
   final _sent = <AnimeDanmakuItem>[];
-  final _sources = AnimeDanmakuSource.values.toSet();
-  bool _scroll = true, _top = true, _bottom = false, _color = true, _merge = false, _followSpeed = true;
-  bool _bold = false, _massive = false;
-  int _perSecond = 30, _onScreen = 100;
-  double _stroke = 1.5;
+  late final Set<AnimeDanmakuSource> _sources;
+  late bool _scroll, _top, _bottom, _color, _merge, _followSpeed, _bold, _massive;
+  late int _perSecond, _onScreen;
+  late double _stroke;
   bool _disposed = false, _loading = false, _loaded = false;
   int _generation = 0;
   String? _error;
@@ -89,14 +108,9 @@ class AnimeDanmakuSession extends ChangeNotifier {
 
   bool get enabled => controller.visible;
   int get count => _items.length + _sent.length;
-  int get offsetMs => (_mapping?.offsetMs ?? 0).clamp(-180000, 180000);
+  int get offsetMs => _mapping?.offsetMs.clamp(-180000, 180000) ?? _settings.readDefault(AnimeDefault.offsetSec) * 1000;
   String? get error => _error;
-  int? get mappedId {
-    final mapping = _mapping;
-    if (mapping == null || !const {'', 'dandan', 'dandanplay'}.contains(mapping.provider.toLowerCase())) return null;
-    final id = int.tryParse(mapping.danmakuId.replaceFirst(RegExp('^dd:'), ''), radix: 10);
-    return id != null && id > 0 ? id : null;
-  }
+  int? get mappedId => _mapping?.danDanEpisodeId;
 
   AnimeGatewayPort? get _gateway {
     final port = workspace;
@@ -122,7 +136,10 @@ class AnimeDanmakuSession extends ChangeNotifier {
     area: _settings.danmakuArea,
     durationSec: 8 / _settings.danmakuSpeed,
     offsetSec: offsetMs / 1000,
-    avoidBottomFraction: avoidBottomFraction.value,
+    lineHeight: _settings.readDefault(AnimeDefault.lineHeight),
+    chConvert: _settings.readDefault(AnimeDefault.chConvert),
+    pauseOnEdit: _settings.readDefault(AnimeDefault.pauseOnEdit),
+    avoidBottomFraction: avoidBottomFraction.value.clamp(_settings.readDefault(AnimeDefault.avoidBottomFraction), 1.0),
   );
 
   void _style() {
@@ -210,9 +227,16 @@ class AnimeDanmakuSession extends ChangeNotifier {
     _sent.addAll(previous._sent);
   }
 
-  Future<void> initialize() async {
+  bool get _onlineSources =>
+      _sources.contains(AnimeDanmakuSource.danDan) ||
+      _sources.contains(AnimeDanmakuSource.bilibili) ||
+      _sources.contains(AnimeDanmakuSource.gamer);
+
+  Future<void> initialize({bool automatic = true}) async {
     if (!enabled || _disposed) return;
     await _ready;
+    if (_disposed || !enabled) return;
+    if (!offline && (!_onlineSources || automatic && danmakuAutoAllowed?.call() == false)) return;
     await _load();
   }
 
@@ -284,7 +308,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
     if (!value) _invalidate();
     _refresh();
     await _saveSettings();
-    if (value) await initialize();
+    if (value) await initialize(automatic: false);
   }
 
   Future<void> _saveMap({int? id, int? offset}) async {
@@ -751,6 +775,13 @@ class _DanmakuSheetState extends State<_DanmakuSheet> {
     title: Text(session.mappedId == null ? '选择弹弹play 分集' : '弹弹play 分集 ${session.mappedId}'),
     leading: const CampusIcon(CampusIcons.episodes),
     children: [
+      if (!session._loaded && !session._loading && !session._canRetry &&
+          session.mappedId != null && session._onlineSources)
+        TextButton.icon(
+          onPressed: _busy == null ? () => _run('load', session._load) : null,
+          icon: const CampusIcon(CampusIcons.sync),
+          label: const Text('加载本集弹幕'),
+        ),
       if (session.searchDanDan != null) ...[
         _input(_search, '番剧名称', '搜索弹弹play', CampusIcons.search, () => _run('search', _searchShows, failure: '番剧搜索失败')),
         if (_matches.isNotEmpty)

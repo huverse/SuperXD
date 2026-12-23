@@ -5,7 +5,7 @@ import 'package:superxd/domain/anime_danmaku_models.dart';
 
 /// 同一工作区内的异步写入按发起顺序执行。前一次失败只交给原调用方。
 final class AnimeSyncLock {
-  Future<void> _tail = Future.value();
+  Future<void>? _tail;
 
   Future<T> synchronized<T>(Future<T> Function() action) async {
     final previous = _tail;
@@ -15,6 +15,7 @@ final class AnimeSyncLock {
     try {
       return await action();
     } finally {
+      if (identical(_tail, done.future)) _tail = null;
       done.complete();
     }
   }

@@ -366,7 +366,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
   }
 
   Future<void> _edit([AnimeKazumiRule? rule]) async {
-    await Navigator.push(context, CampusPageRoute<bool>(
+    await widget.service.pushPage(context, CampusPageRoute<bool>(
       builder: (_) => AnimeRuleEditorPage(
         service: widget.service,
         initialRule: rule,

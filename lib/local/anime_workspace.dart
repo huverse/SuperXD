@@ -7,10 +7,13 @@ import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_plugin_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/local/anime_database.dart';
+
+part 'package:superxd/local/anime_sync_store.dart';
 
 final _stores = <String, _Store>{};
 
@@ -39,6 +42,8 @@ final class _Store {
   final Directory storage;
   final lock = Lock();
   int references = 0;
+  // 同库所有入口在此锁内交接。跨平台连接池可能切换物理连接，不能依赖 total_changes。
+  Object syncRevision = Object();
   late final database = AnimeDatabase(p.join(storage.path, 'anime.db'));
   bool _ready = false;
 
@@ -64,6 +69,7 @@ final class _Store {
   }
 
   Future<void> clear() async {
+    syncRevision = Object();
     await database.close();
     _ready = false;
     // 下一次读写再建库，清除之后可以直接离开，或者继续使用当前工作区。
@@ -152,6 +158,24 @@ const _localWithoutOtherLinks = '''
   AND NOT EXISTS (SELECT 1 FROM anime_source_binding WHERE subject_id=anime_subject.subject_id)
   AND NOT EXISTS (SELECT 1 FROM anime_danmaku_map WHERE subject_id=anime_subject.subject_id)''';
 
+Future<Map<(String, String), AnimeEpisode>> _readEpisodeBatch(DatabaseExecutor db, List<(String, String)> part) async {
+  final rows = await db.rawQuery(
+    '''
+        WITH wanted(subject_id, episode_id) AS (VALUES ${List.filled(part.length, '(?,?)').join(',')})
+        SELECT e.data FROM wanted w
+        JOIN anime_episode e ON e.subject_id=w.subject_id AND e.episode_id=w.episode_id''',
+    [
+      for (final (subject, episode) in part) ...[subject, episode],
+    ],
+  );
+  final episodes = <(String, String), AnimeEpisode>{};
+  for (final row in rows) {
+    final episode = AnimeEpisode.fromJson(_decode(row['data']));
+    episodes[(episode.subjectId, episode.episodeId)] = episode;
+  }
+  return episodes;
+}
+
 final class AnimeWorkspace implements AnimeWorkspacePort {
   AnimeWorkspace._(this._store);
 
@@ -175,7 +199,16 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
   @override
   Future<void> clearAll() => _locked(_store.clear);
 
-  Future<void> _put(String table, _Row columns, Object value) => _run((db) async {
+  Future<void> _write(Future<void> Function(Database db) operation) => _run((db) async {
+    // 写入结果未知时也撤销先前的覆盖许可。
+    try {
+      await operation(db);
+    } finally {
+      _store.syncRevision = Object();
+    }
+  });
+
+  Future<void> _put(String table, _Row columns, Object value) => _write((db) async {
     await db.insert(table, {...columns, 'data': jsonEncode(value)}, conflictAlgorithm: ConflictAlgorithm.replace);
   });
 
@@ -190,7 +223,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
         return rows.map((row) => read(_decode(row['data']))).toList();
       });
 
-  Future<void> _delete(String table, [String? where, List<Object?>? args]) => _run((db) async {
+  Future<void> _delete(String table, [String? where, List<Object?>? args]) => _write((db) async {
     await db.delete(table, where: where, whereArgs: args);
   });
 
@@ -203,7 +236,24 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
   Future<AnimeSettings> loadSettings() => _run(_settings);
 
   @override
-  Future<void> saveSettings(AnimeSettings settings) => _put('anime_setting', {'id': 1}, settings);
+  Future<void> saveSettings(AnimeSettings settings) => _write((db) => _savePreferences(db, settings));
+
+  Future<AnimeSyncState> readSyncState({List<AnimePendingRule> installed = const []}) =>
+      _run((db) => _readSyncState(db, _store.syncRevision, installed));
+
+  Future<void> commitSyncState(AnimeSyncState previous, AnimeSyncSnapshot snapshot, Map<String, Object?>? checkpoint) =>
+      _write(
+        (db) => db.transaction((tx) async {
+          if (!identical(previous._revision, _store.syncRevision)) {
+            throw StateError('同步期间本机数据已变化');
+          }
+          if (!identical(previous.snapshot, snapshot)) await _restoreSnapshot(tx, previous, snapshot);
+          await tx.insert('anime_sync_state', {
+            'id': 1,
+            'data': jsonEncode(checkpoint),
+          }, conflictAlgorithm: ConflictAlgorithm.replace);
+        }),
+      );
 
   /// 追番或历史携带的快照可能较旧，不能把另一个入口刚更新的番名和评分覆盖掉。
   Future<void> _saveSubject(DatabaseExecutor db, AnimeSubject subject) async {
@@ -227,7 +277,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
   }
 
   @override
-  Future<void> upsertSubject(AnimeSubject subject) => _run((db) => _saveSubject(db, subject));
+  Future<void> upsertSubject(AnimeSubject subject) => _write((db) => _saveSubject(db, subject));
 
   @override
   Future<AnimeSubject?> loadSubject(String subjectId) =>
@@ -261,10 +311,40 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
     args: [subjectId, ?seasonId],
   );
 
+  /// 离线恢复只查询本次队列的番和集。番剧简介按番读取一次，避免整季重复传输。
+  Future<Map<(String, String), ({AnimeSubject? subject, AnimeEpisode? episode})>> loadDownloadMetadata(
+    Set<(String, String)> ids,
+  ) => _run((db) async {
+    final subjects = <String, AnimeSubject>{};
+    final episodes = <(String, String), AnimeEpisode>{};
+    final names = ids.map((id) => id.$1).toSet().toList();
+    final keys = ids.toList();
+    // 兼容旧版 SQLite 的参数上限。
+    const size = 128;
+    for (var i = 0; i < names.length; i += size) {
+      final part = names.skip(i).take(size).toList();
+      final rows = await db.query(
+        'anime_subject',
+        columns: ['data'],
+        where: 'subject_id IN (${List.filled(part.length, '?').join(',')})',
+        whereArgs: part,
+      );
+      for (final row in rows) {
+        final subject = AnimeSubject.fromJson(_decode(row['data']));
+        subjects[subject.subjectId] = subject;
+      }
+    }
+    for (var i = 0; i < keys.length; i += size) {
+      final part = keys.skip(i).take(size).toList();
+      episodes.addAll(await _readEpisodeBatch(db, part));
+    }
+    return {for (final id in ids) id: (subject: subjects[id.$1], episode: episodes[id])};
+  });
+
   @override
   Future<void> saveFollow(AnimeFollowRecord record) {
     if (record.status == AnimeFollowStatus.none) return deleteFollow(record.subjectId);
-    return _run(
+    return _write(
       (db) => db.transaction((tx) async {
         if (record.subject case final subject?) {
           if (subject.subjectId != record.subjectId) throw const FormatException('追番编号不符');
@@ -287,7 +367,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
     return rows.isEmpty ? null : _follow(rows.single);
   });
 
-  Future<void> _removeRecord(String subjectId, {String? episodeId}) => _run(
+  Future<void> _removeRecord(String subjectId, {String? episodeId}) => _write(
     (db) => db.transaction((tx) async {
       final removed = episodeId == null
           ? await tx.delete('anime_follow', where: 'subject_id=?', whereArgs: [subjectId])
@@ -332,7 +412,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
   });
 
   @override
-  Future<void> saveProgress(AnimeWatchProgress progress) => _run(
+  Future<void> saveProgress(AnimeWatchProgress progress) => _write(
     (db) => db.transaction((tx) async {
       if ((await _settings(tx)).incognito) return;
       if (progress.subject case final subject?) {
@@ -381,7 +461,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
   Future<void> deleteHistory(String subjectId, String episodeId) => _removeRecord(subjectId, episodeId: episodeId);
 
   @override
-  Future<void> clearHistory() => _run(
+  Future<void> clearHistory() => _write(
     (db) => db.transaction((tx) async {
       // 清空前先用进度确定本次涉及的番剧，保留本就没有历史的其他记录。
       await tx.delete(
@@ -468,7 +548,20 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
   Future<List<AnimeShieldRule>> listShieldRules() => _list('anime_shield_rule', AnimeShieldRule.fromJson, 'rule_id');
 
   @override
-  Future<void> deleteShieldRule(String ruleId) => _delete('anime_shield_rule', 'rule_id=?', [ruleId]);
+  Future<void> deleteShieldRule(String ruleId) => _write(
+    (db) => db.transaction((tx) async {
+      if (await tx.delete('anime_shield_rule', where: 'rule_id=?', whereArgs: [ruleId]) == 0) return;
+      // 删除标记不含原词；限制最近一千条，避免反复编辑无限积累。
+      await tx.insert('anime_sync_pending', {
+        'kind': 'shield',
+        'id': ruleId,
+        'data': jsonEncode(AnimeSyncShield(ruleId: ruleId, updatedAt: DateTime.now().toUtc(), deleted: true)),
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      await tx.execute('''DELETE FROM anime_sync_pending WHERE rowid IN (
+      SELECT rowid FROM anime_sync_pending WHERE kind='shield' ORDER BY rowid DESC LIMIT -1 OFFSET 1000
+    )''');
+    }),
+  );
 
   @override
   Future<void> savePluginRepo(AnimePluginRepo repo) => _put('anime_plugin_repo', {'repo_id': repo.repoId}, repo);

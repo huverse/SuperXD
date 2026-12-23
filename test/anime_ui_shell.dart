@@ -8,6 +8,7 @@ import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_downloads_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_history_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_search_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_settings_page.dart';
@@ -67,7 +68,7 @@ class _Catalogue extends Fake implements AnimeBrowsePort {
   bool get autoBrowseAllowed => true;
 
   @override
-  Future<AnimeSubjectsPage> discover({String? tag, int offset = 0, bool refresh = false}) async =>
+  Future<AnimeSubjectsPage> discover({String? tag, int offset = 0, bool refresh = false, bool ranked = false}) async =>
       (items: [_sea], hasMore: false, nextOffset: 1);
 }
 
@@ -95,6 +96,26 @@ void shellTests() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
     expect(local.closed, 1);
+  });
+
+  testWidgets('从已有历史换集后，推荐和历史同时展示新集', (tester) async {
+    final local = _Local();
+    await animePump(tester, AnimeShellPage(
+      runtime: ToolboxRuntime(catalog: (_) => [], openAnimeGatewayWorkspace: () async => local),
+      onSwitchToNormal: () {},
+      onOpenPlayer: (request) async {
+        local.records.insert(0, _watch(_sky, episode: 'ep:main:3'));
+      },
+    ));
+    await tester.tap(find.byKey(ValueKey(_sky.subjectId)).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: find.byType(CampusNavigationBar), matching: find.text('历史')));
+    await tester.pumpAndSettle();
+    final service = tester.widget<AnimeHistoryView>(
+      find.byType(AnimeHistoryView, skipOffstage: false),
+    ).service;
+    expect(service.history.first.episodeId, 'ep:main:3');
+    expect(service.recentHistory.first.episodeId, 'ep:main:3');
   });
 
   testWidgets('360dp 大字号五栏最末入口可点，二级页返回仍停在更多', (tester) async {
