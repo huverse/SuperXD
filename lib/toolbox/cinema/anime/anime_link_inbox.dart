@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 
 import 'package:superxd/domain/anime_plugin_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/feature_flags.dart';
@@ -29,8 +30,9 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
   bool _disposed = false;
   bool get _enabled => runtime.features?.isOn(animeFlag) ?? animeFlag.fallback;
   bool _allowed() => !_disposed && _enabled && canOpen();
-  final _pending = <String, Uri>{};
-  final _timers = <String, Timer>{};
+  static const _maxPendingPerKind = 8;
+  final _pending = <Uri, Timer>{};
+  AnimeOAuthAttempt? _attempt;
   final _active = <String, Uri>{};
   CampusPageRoute<void>? _route;
   AnimeService? _service;
@@ -41,42 +43,38 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
   @override
   Future<Uri?> takePendingCallback() async {
     final uri = await port.takePendingCallback();
-    return uri != null && _forward(uri, cold: true) ? uri : null;
+    return uri != null && _forward(uri) ? uri : null;
   }
 
-  bool _forward(Uri uri, {bool cold = false}) {
+  bool _forward(Uri uri) {
     if (_disposed) return false;
     final kind = uri.scheme;
     if (kind == 'superxd-manga') return true;
     if (kind == 'superxd-plugins' ? parseAnimeAddRepoLink(uri) == null : parseAnimeBangumiCallback('$uri') == null) {
       return false;
     }
-    // 每类只留最新一份。后到的冷启动副本不能挤掉热启动授权。
-    if (cold && (_active.containsKey(kind) || _pending.containsKey(kind)) ||
-        _active[kind] == uri || _pending[kind] == uri) {
+    // 同一用途串行交付。重复或迟到的链接既不能替换已排队的回调，也不能延长它的有效期。
+    if (_active[kind] == uri || _pending.containsKey(uri) ||
+        _pending.keys.where((item) => item.scheme == kind).length >= _maxPendingPerKind) {
       return false;
     }
-    _pending[kind] = uri;
-    _timers.remove(kind)?.cancel();
-    _timers[kind] = Timer(const Duration(minutes: 10), () => _forget(kind));
+    _pending[uri] = Timer(const Duration(minutes: 10), () => _forget(uri));
     resume();
     return false;
   }
 
-  void _forget(String kind) {
-    _pending.remove(kind);
-    _timers.remove(kind)?.cancel();
-  }
+  void _forget(Uri uri) => _pending.remove(uri)?.cancel();
 
   void resume() {
     if (_disposed) return;
     if (!_enabled) {
+      _attempt?.cancel();
       _dismiss();
       return;
     }
     if (_pending.isEmpty || !canOpen()) return;
-    for (final kind in _pending.keys.toList()) {
-      if (!_active.containsKey(kind)) unawaited(_run(kind, _pending[kind]!));
+    for (final uri in _pending.keys.toList()) {
+      if (!_active.containsKey(uri.scheme)) unawaited(_run(uri));
     }
   }
 
@@ -86,16 +84,20 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
     if (context != null && context.mounted) showCampusToast(context, message);
   }
 
-  Future<void> _run(String kind, Uri uri) async {
+  Future<void> _run(Uri uri) async {
+    final kind = uri.scheme;
     _active[kind] = uri;
     AnimeService? service;
     final repo = parseAnimeAddRepoLink(uri);
+    final attempt = repo == null ? AnimeOAuthAttempt(() => !_disposed && _enabled) : null;
+    if (attempt != null) _attempt = attempt;
     try {
       final open = runtime.openAnimeGatewayWorkspace;
       if (open == null) throw StateError('动漫库未配置');
       service = AnimeService(workspace: await open(), bindUi: runtime.bindAnimeUi);
-      if (!_allowed() || _pending[kind] != uri) return;
-      _forget(kind);
+      if (attempt?.active == false) _forget(uri);
+      if (!_allowed() || !_pending.containsKey(uri)) return;
+      _forget(uri);
       if (repo != null) {
         await _openRepo(service, repo);
       } else {
@@ -104,15 +106,17 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
           _notice('请检查动漫追踪联网权限');
           return;
         }
-        await tracker.completeOAuth(uri);
+        if (!await tracker.completeSystemOAuth(uri, attempt!) || !attempt.active) return;
         _authRevision.value++;
         _notice('动漫 Bangumi 已连接');
       }
     } catch (error, stack) {
-      if (_pending[kind] == uri) _forget(kind);
+      _forget(uri);
+      if (attempt?.active == false) return;
       campusLog('[AnimeLinks] action=consume errorType=${error.runtimeType}\n$stack');
       _notice(repo == null ? 'Bangumi 授权未完成，请重新发起' : '无法打开动漫扩展仓库');
     } finally {
+      if (attempt != null) _attempt = null;
       await service?.close();
       _active.remove(kind);
       resume();
@@ -152,10 +156,10 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
 
   void dispose() {
     _disposed = true;
-    for (final timer in _timers.values) {
+    _attempt?.cancel();
+    for (final timer in _pending.values) {
       timer.cancel();
     }
-    _timers.clear();
     _pending.clear();
   }
 }

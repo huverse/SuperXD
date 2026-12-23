@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/device/manga_oauth_callback.dart';
 import 'package:superxd/domain/anime_plugin_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
@@ -39,6 +40,8 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeGatewayPort, AnimeEx
   int disconnects = 0;
   int reads = 0;
   final callbacks = <Uri>[];
+  final attempts = <AnimeOAuthAttempt>[];
+  Completer<bool>? exchange;
   @override
   Future<AnimeTrackingAccount?> trackingAccount() async {
     reads++;
@@ -47,7 +50,11 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeGatewayPort, AnimeEx
   @override
   Future<void> disconnectTracker() async => disconnects++;
   @override
-  Future<void> completeOAuth(Uri callback) async => callbacks.add(callback);
+  Future<bool> completeSystemOAuth(Uri callback, AnimeOAuthAttempt attempt) async {
+    callbacks.add(callback);
+    attempts.add(attempt);
+    return await exchange?.future ?? true;
+  }
   @override
   Future<void> close() async => closed++;
   @override
@@ -148,6 +155,75 @@ void main() {
     await tester.pumpAndSettle();
     expect(workspace.closed, 2);
     expect(find.text('原页面'), findsOneWidget);
+  });
+
+  testWidgets('后台授权回调按抵达顺序去重，迟到回调不覆盖当前回调且各自过期', (tester) async {
+    final workspace = _Workspace();
+    var foreground = false;
+    final inbox = AnimeLinkInbox(
+      port: port,
+      runtime: ToolboxRuntime(
+        catalog: (_) => [],
+        features: _Gate()..enabled = true,
+        openAnimeGatewayWorkspace: () async => workspace,
+      ),
+      navigatorContext: () => null,
+      canOpen: () => foreground,
+    );
+    addTearDown(inbox.dispose);
+    final subscription = inbox.callbacks.listen((_) => fail('授权回调不可转给漫画'));
+    addTearDown(subscription.cancel);
+    pending = _callback.replaceFirst('sample-state', 'expired');
+    await inbox.takePendingCallback();
+    await tester.pump(const Duration(minutes: 9));
+    final lateCallback = _callback.replaceFirst('sample-state', 'old');
+    for (final value in [_callback, _callback, lateCallback]) {
+      await messenger.handlePlatformMessage(
+        _channel.name, _channel.codec.encodeMethodCall(MethodCall('callback', value)), null,
+      );
+      await tester.pump();
+    }
+    await tester.pump(const Duration(minutes: 1));
+    expect(workspace.callbacks, isEmpty);
+    foreground = true;
+    inbox.resume();
+    await tester.pump();
+    expect(workspace.callbacks, [Uri.parse(_callback), Uri.parse(lateCallback)]);
+    expect(workspace.closed, 2);
+  });
+
+  testWidgets('自动换票期间灰度关闭再开启，迟到结果不触发授权变更', (tester) async {
+    final gate = _Gate()..enabled = true;
+    final workspace = _Workspace()..exchange = Completer<bool>();
+    final inbox = AnimeLinkInbox(
+      port: port,
+      runtime: ToolboxRuntime(catalog: (_) => [], features: gate, openAnimeGatewayWorkspace: () async => workspace),
+      navigatorContext: () => null,
+      canOpen: () => true,
+    );
+    addTearDown(inbox.dispose);
+    var changes = 0;
+    void changed() => changes++;
+    AnimeLinkInbox.authorizationChanges.addListener(changed);
+    addTearDown(() => AnimeLinkInbox.authorizationChanges.removeListener(changed));
+    pending = _callback;
+    await inbox.takePendingCallback();
+    await tester.pump();
+    expect(workspace.attempts.single.active, isTrue);
+    gate.enabled = false;
+    inbox.resume();
+    gate.enabled = true;
+    inbox.resume();
+    expect(workspace.attempts.single.active, isFalse);
+    workspace.exchange!.complete(true);
+    await tester.pump();
+    expect(changes, 0);
+    expect(workspace.closed, 1);
+    pending = _callback.replaceFirst('sample-state', 'new');
+    await inbox.takePendingCallback();
+    await tester.pump();
+    expect(workspace.attempts.last.active, isTrue);
+    expect(changes, 1);
   });
 
   testWidgets('解绑确认时收到新的 OAuth 回调，旧确认不能移除新授权', (tester) async {

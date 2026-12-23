@@ -49,6 +49,8 @@ abstract interface class AnimeTrackingPort {
   Future<void> connectPat(String token);
   Future<Uri> beginOAuth(String clientId);
   Future<void> completeOAuth(Uri callback);
+  /// 系统可能交付上一轮授权的回调。未匹配时静默忽略，保留当前事务。
+  Future<bool> completeSystemOAuth(Uri callback, AnimeOAuthAttempt attempt);
   Future<void> disconnectTracker();
   Future<AnimeTrackingPreview> previewTracking(AnimeTrackingStrategy strategy);
 }

@@ -108,7 +108,13 @@ abstract interface class AnimeExtensionsPort {
   Future<void> uninstall(String id, {required AnimeSourceExpectation expected});
   Future<void> rollback(String id, {required AnimeSourceExpectation expected});
   Future<List<String>> importKazumi(String input, {required AnimeSourceExpectation expected});
-  Future<void> fetchRepository(AnimePluginRepo repo, {String? keyId, required bool Function() isCurrent});
+  /// 添加时在持久化前最后一次核对 isCurrent，之后由工作区完成签名身份和列表登记。
+  Future<void> fetchRepository(
+    AnimePluginRepo repo, {
+    String? keyId,
+    bool adding = false,
+    required bool Function() isCurrent,
+  });
   Future<List<AnimeExtensionOffer>> catalog(String repoId);
   Future<void> install(String repoId, AnimeExtensionOffer offer, {required AnimeSourceExpectation expected});
   Future<void> approvePending(String id, {required String expectedSha256, required AnimeSourceExpectation expected});

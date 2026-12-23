@@ -46,7 +46,15 @@ final class DeviceMangaOAuthCallback implements MangaOAuthCallbackPort {
   @override
   Future<Uri?> takePendingCallback() async {
     try {
-      return _decode(await _channel.invokeMethod<Object>('takePending').timeout(const Duration(seconds: 3)));
+      final pending = await _channel.invokeMethod<Object>('takePending').timeout(const Duration(seconds: 3));
+      // 旧宿主返回单条。三端新宿主一次交接四类各至多四条，沿已订阅的通道依次分流。
+      if (pending is! List<Object?>) return _decode(pending);
+      final delivered = <Uri>{};
+      for (final raw in pending.take(16)) {
+        final uri = _decode(raw);
+        if (uri != null && delivered.add(uri)) _events.add(uri);
+      }
+      return null;
     } on MissingPluginException {
       // 桌面环境可手动粘贴回调。
       return null;

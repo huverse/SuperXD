@@ -454,7 +454,12 @@ final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestP
       workspace.extensions.importKazumi(input, check: _check(expected));
 
   @override
-  Future<void> fetchRepository(AnimePluginRepo repo, {String? keyId, required bool Function() isCurrent}) async {
+  Future<void> fetchRepository(
+    AnimePluginRepo repo, {
+    String? keyId,
+    bool adding = false,
+    required bool Function() isCurrent,
+  }) async {
     if (!isCurrent()) throw const AnimeSourceChanged();
     final key = repo.pinnedPublicKey;
     if (repo.trust == AnimeExtensionTrust.userImported || key == null && keyId != null) {
@@ -464,6 +469,7 @@ final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestP
     await workspace.extensions.fetchRepository(
       repo.repoId,
       repo.url,
+      registration: adding ? repo : null,
       pinnedKey: key != null && keyId != null ? AnimeRepoKey(keyId: keyId, publicKey: key) : null,
       checkIdentity: (pin) {
         if (!isCurrent() || pin?.publicKey != key) throw const AnimeSourceChanged();
@@ -592,6 +598,10 @@ final class AnimeTrackingBinding with AnimeTrackingMerge implements AnimeAutoTra
   Future<void> completeOAuth(Uri callback) async {
     await workspace.bangumiSync.completeOAuth(callback);
   }
+
+  @override
+  Future<bool> completeSystemOAuth(Uri callback, AnimeOAuthAttempt attempt) =>
+      workspace.bangumiSync.completeSystemOAuth(callback, attempt);
 
   @override
   Future<void> disconnectTracker() async {

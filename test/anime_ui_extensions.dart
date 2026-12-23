@@ -105,14 +105,18 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeExtensionsPort {
   Future<List<AnimePluginRepo>> listPluginRepos() async => repos;
 
   @override
-  Future<void> fetchRepository(AnimePluginRepo repo, {String? keyId, required bool Function() isCurrent}) async {
+  Future<void> fetchRepository(
+    AnimePluginRepo repo, {
+    String? keyId,
+    bool adding = false,
+    required bool Function() isCurrent,
+  }) async {
     fetched.add((repo.repoId, keyId));
     if (reject) throw const FormatException();
     await fetching?.future;
+    if (!isCurrent()) throw const AnimeSourceChanged();
+    if (adding) repos.add(repo);
   }
-
-  @override
-  Future<void> savePluginRepo(AnimePluginRepo repo) async => repos.add(repo);
 
   @override
   Future<List<AnimeExtensionOffer>> catalog(String repoId) async => [

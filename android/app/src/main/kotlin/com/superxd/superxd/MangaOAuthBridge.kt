@@ -6,16 +6,19 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import java.lang.ref.WeakReference
 import java.net.URLDecoder
 
-// 只留一条冷启动回调。Dart 先安装监听再取走待处理项，之后的回调直接推送。
+// Dart 先订阅再一次取走冷启动队列。四类入口各自限额，按收到的顺序交接。
 internal class MangaOAuthBridge(private val activity: Activity) {
     private val handler = Handler(Looper.getMainLooper())
-    private var pending: String? = null
-    private val expire = Runnable { pending = null }
+    private enum class Kind { MANGA_AUTH, MANGA_REPO, ANIME_AUTH, ANIME_REPO }
+    private class Pending(val kind: Kind, val value: String, val deadline: Long)
+    private val pending = mutableListOf<Pending>()
+    private val expire = Runnable { updatePending() }
     private var channel: MethodChannel? = null
     private var ready = false
 
@@ -53,11 +56,12 @@ internal class MangaOAuthBridge(private val activity: Activity) {
         channel = MethodChannel(messenger, "superxd/manga_oauth").also { channel ->
             channel.setMethodCallHandler { call, result ->
                 if (call.method == "takePending") {
-                    val value = pending
-                    pending = null
+                    val now = SystemClock.elapsedRealtime()
+                    val values = pending.filter { it.deadline > now }.map { it.value }
+                    pending.clear()
                     handler.removeCallbacks(expire)
                     ready = true
-                    result.success(value)
+                    result.success(values)
                 } else {
                     result.notImplemented()
                 }
@@ -76,22 +80,33 @@ internal class MangaOAuthBridge(private val activity: Activity) {
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return true
         if (intent.action != Intent.ACTION_VIEW) return true
         val value = uri.toString()
-        if (!validCallback(value)) return true
+        val kind = callbackKind(value) ?: return true
         if (ready) {
             channel?.invokeMethod("callback", value)
         } else {
-            pending = value
-            handler.removeCallbacks(expire)
-            handler.postDelayed(expire, 600_000L)
+            updatePending(Pending(kind, value, SystemClock.elapsedRealtime() + 600_000L))
         }
         onAccepted()
         return true
     }
 
+    private fun updatePending(item: Pending? = null) {
+        handler.removeCallbacks(expire)
+        val now = SystemClock.elapsedRealtime()
+        pending.removeAll { it.deadline <= now }
+        if (item != null && pending.none { it.value == item.value }) {
+            if (pending.count { it.kind == item.kind } >= 4) {
+                pending.removeAt(pending.indexOfFirst { it.kind == item.kind })
+            }
+            pending.add(item)
+        }
+        pending.firstOrNull()?.let { handler.postDelayed(expire, it.deadline - now) }
+    }
+
     fun close() {
         if (active?.get() === this) active = null
         handler.removeCallbacks(expire)
-        pending = null
+        pending.clear()
         ready = false
         channel?.setMethodCallHandler(null)
         channel = null
@@ -114,28 +129,39 @@ internal class MangaOAuthBridge(private val activity: Activity) {
                 host.split('.').all { it.matches(Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")) }
         }
 
-        fun validCallback(value: String): Boolean {
-            if (value.length > 8192) return false
-            if (value.startsWith("superxd-manga:")) return callback.matches(value)
+        fun callbackKind(value: String): Kind? {
+            if (value.length > 8192) return null
+            if (value.startsWith("superxd-manga:")) {
+                if (!callback.matches(value)) return null
+                return if (value.startsWith("superxd-manga://oauth/")) Kind.MANGA_AUTH else Kind.MANGA_REPO
+            }
             val repo = value.startsWith(repoPrefix)
-            if (if (repo) value.length > 4096 else !value.startsWith(animePrefix)) return false
-            if (value.any { it !in '!'..'~' || it == '#' || it == '\\' }) return false
+            if (if (repo) value.length > 4096 else !value.startsWith(animePrefix)) return null
+            if (value.any { it !in '!'..'~' || it == '#' || it == '\\' }) return null
             val parts = value.substringAfter('?').split('&')
-            if (parts.size !in 2..3) return false
+            if (parts.size !in 2..3) return null
             val fields = mutableMapOf<String, String>()
             for (part in parts) {
                 val key = part.substringBefore('=')
                 val field = try {
                     URLDecoder.decode(part.substringAfter('=', ""), "UTF-8")
                 } catch (_: IllegalArgumentException) {
-                    return false
+                    return null
                 }
-                if (field.isEmpty() || field.any { it !in '!'..'~' || it == '\\' } || fields.put(key, field) != null) return false
+                if (field.isEmpty() || field.any { it !in '!'..'~' || it == '\\' } || fields.put(key, field) != null) return null
             }
-            if (repo) return fields["module"] in setOf("anime", "manga") && validRepo(fields["url"] ?: "") &&
-                (fields.size == 2 || fields["fingerprint"]?.matches(Regex("[a-fA-F0-9]{64}")) == true)
-            return "code" in fields && fields["state"]?.matches(Regex("[a-zA-Z0-9_-]+")) == true &&
-                (fields.size == 2 || fields["iss"] == "https://bgm.tv")
+            if (repo) {
+                if (!validRepo(fields["url"] ?: "") ||
+                    (fields.size == 3 && fields["fingerprint"]?.matches(Regex("[a-fA-F0-9]{64}")) != true)) return null
+                return when (fields["module"]) {
+                    "anime" -> Kind.ANIME_REPO
+                    "manga" -> Kind.MANGA_REPO
+                    else -> null
+                }
+            }
+            if ("code" !in fields || fields["state"]?.matches(Regex("[a-zA-Z0-9_-]+")) != true ||
+                (fields.size == 3 && fields["iss"] != "https://bgm.tv")) return null
+            return Kind.ANIME_AUTH
         }
     }
 }

@@ -403,21 +403,16 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
       showCampusToast(context, '已存在同名仓库，请核对仓库 ID');
       return;
     }
-    final workspace = widget.service.workspace;
     await _change(
       'add',
       () async {
         await _port.fetchRepository(
           repo,
           keyId: submission.keyId.isEmpty ? null : submission.keyId,
+          adding: true,
           isCurrent: _canAdd,
         );
-        if (!_canAdd()) throw const AnimeSourceChanged();
-        final existing = await workspace.listPluginRepos();
-        if (!_canAdd()) throw const AnimeSourceChanged();
-        if (existing.any((item) => item.repoId == repo.repoId)) throw const AnimeSourceChanged();
-        await workspace.savePluginRepo(repo);
-        _expanded.add(repo.repoId);
+        if (_canAdd()) _expanded.add(repo.repoId);
       },
       success: '已添加签名仓库',
       failure: '添加失败，请核对仓库签名、地址和网络',

@@ -227,6 +227,7 @@ final class _Engines {
     plugins = AnimePluginStore(device.root);
     extensions = AnimeExtensionService(
       store: plugins,
+      repositoryIndex: device.local,
       client: createClient?.call(),
       appBuild: device.appBuild,
       verify: device.verify ?? (_, {pinnedPublicKeyBase64}) async => throw const FormatException('未配置动漫验签'),
@@ -662,7 +663,7 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
   @override
   Future<void> savePluginRepo(AnimePluginRepo repo) => _local.savePluginRepo(repo);
   @override
-  Future<List<AnimePluginRepo>> listPluginRepos() => _local.listPluginRepos();
+  Future<List<AnimePluginRepo>> listPluginRepos() => extensions.listRepositories();
   @override
   Future<void> deletePluginRepo(String repoId) => _local.deletePluginRepo(repoId);
   @override

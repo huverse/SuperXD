@@ -19,6 +19,7 @@ import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
 import 'package:superxd/local/anime_plugin_package.dart';
+import 'package:superxd/local/anime_plugin_store.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_review.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_play_launch.dart';
@@ -99,6 +100,7 @@ class _Transport implements NetworkPolicy {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  late Directory root;
   late _Transport transport;
   late AnimeGatewayWorkspace workspace;
   late AnimeExtensionBinding binding;
@@ -110,10 +112,7 @@ void main() {
     databaseFactory = databaseFactoryFfi;
   });
 
-  setUp(() async {
-    final root = await Directory.systemTemp.createTemp('anime-extension-binding-');
-    addTearDown(() => root.delete(recursive: true));
-    transport = _Transport();
+  Future<void> open() async {
     workspace = await openAnimeGatewayWorkspace(
       root,
       network: transport,
@@ -123,6 +122,13 @@ void main() {
     );
     addTearDown(workspace.close);
     binding = AnimeExtensionBinding(workspace);
+  }
+
+  setUp(() async {
+    root = await Directory.systemTemp.createTemp('anime-extension-binding-');
+    addTearDown(() => root.delete(recursive: true));
+    transport = _Transport();
+    await open();
   });
 
   Future<AnimeExtensionItem> installed() async => (await binding.installedSources()).single;
@@ -158,6 +164,60 @@ void main() {
     await binding.uninstall(item.id, expected: AnimeSourceExpectation.items([await installed()]));
     expect(await workspace.extensions.installed(), isEmpty);
     expect(transport.requests, isEmpty);
+  });
+
+  test('深链加仓在提交前退后台不固定身份，提交中退后台仍完成列表登记', () async {
+    final repo = await transport.publish(await TestSigning.create(), 1);
+    Future<void> add(bool Function() active) =>
+        binding.fetchRepository(repo, adding: true, keyId: 'offline-test', isCurrent: active);
+    await expectLater(add(() => transport.requests.isEmpty), changed);
+    expect(await workspace.listPluginRepos(), isEmpty);
+    await expectLater(binding.catalog(repo.repoId), throwsFormatException);
+
+    var foreground = true;
+    await add(() {
+      if (transport.requests.length == 2) scheduleMicrotask(() => foreground = false);
+      return foreground;
+    });
+    expect(foreground, isFalse);
+    expect((await workspace.listPluginRepos()).single.toJson(), repo.toJson());
+    expect((await binding.catalog(repo.repoId)).single.id, 'sample');
+    await expectLater(add(() => true), throwsStateError);
+    expect(await workspace.listPluginRepos(), hasLength(1));
+  });
+
+  test('加仓中断后重开离线补登记，已入库时只清理待办', () async {
+    final repo = await transport.publish(await TestSigning.create(), 1);
+    final store = AnimePluginStore(root);
+    final db = await databaseFactory.openDatabase(
+      '${root.path}/toolbox/anime/anime.db',
+      options: OpenDatabaseOptions(singleInstance: false),
+    );
+    addTearDown(db.close);
+    const interrupt = '''CREATE TRIGGER interrupt_registration BEFORE INSERT ON anime_plugin_repo
+      BEGIN SELECT RAISE(ABORT, 'interrupted'); END''';
+    await db.execute(interrupt);
+    await expectLater(
+      binding.fetchRepository(repo, adding: true, keyId: 'offline-test', isCurrent: () => true),
+      throwsA(isA<DatabaseException>()),
+    );
+    final interrupted = await store.readRegistry();
+    expect(interrupted['registration'], repo.toJson());
+    expect(await db.query('anime_plugin_repo'), isEmpty);
+    await workspace.close();
+    await db.execute('DROP TRIGGER interrupt_registration');
+    transport.denied.add(NetworkService.animeExtensions);
+    await open();
+    expect((await workspace.listPluginRepos()).single.toJson(), repo.toJson());
+    expect(await store.readRegistry(), isNot(contains('registration')));
+
+    // 若中断发生在 SQLite 提交之后，原登记仍存在，恢复过程不得再次插入。
+    await db.execute(interrupt);
+    await store.writeRegistry(interrupted);
+    expect((await binding.catalog(repo.repoId)).single.id, 'sample');
+    expect((await workspace.listPluginRepos()).single.toJson(), repo.toJson());
+    expect(await store.readRegistry(), isNot(contains('registration')));
+    expect(transport.requests, [repo.url]);
   });
 
   test('固定签名身份后安装，下载中授权变化拦截落盘，升级扩权须批准且可回滚', () async {

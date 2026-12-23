@@ -3,6 +3,21 @@ import 'dart:convert';
 
 import 'package:superxd/domain/anime_danmaku_models.dart';
 
+/// 每个系统回调独立持有一次授权。灰度撤回后，即使重新开启也不能继续旧请求。
+final class AnimeOAuthAttempt {
+  AnimeOAuthAttempt(this._enabled);
+
+  final bool Function() _enabled;
+  final _cancelled = Completer<void>();
+
+  bool get active => !_cancelled.isCompleted && _enabled();
+  Future<void> get cancelled => _cancelled.future;
+
+  void cancel() {
+    if (!_cancelled.isCompleted) _cancelled.complete();
+  }
+}
+
 /// 同一工作区内的异步写入按发起顺序执行。前一次失败只交给原调用方。
 final class AnimeSyncLock {
   Future<void>? _tail;

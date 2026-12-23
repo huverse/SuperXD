@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:http/http.dart' as http;
+import 'package:superxd/domain/anime_plugin_models.dart' show animeBangumiRedirect, parseAnimeBangumiCallback;
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/campus_crypto.dart';
 import 'package:superxd/domain/campus_http.dart';
@@ -258,7 +259,7 @@ final class AnimeBangumiSync {
            ? CampusHttp.publicOnly('AnimeBangumiSync')
            : CampusHttp('AnimeBangumiSync', client: client);
 
-  static final redirectUri = Uri.parse('superxd-anime://oauth/bangumi');
+  static final redirectUri = Uri.parse(animeBangumiRedirect);
   final AnimeTrackerVault _vault;
   final DateTime Function() _now;
   final CampusHttp _http;
@@ -279,8 +280,8 @@ final class AnimeBangumiSync {
   final _refreshing = <_Owner, Future<AnimeTrackerTokenRecord>>{};
   static Duration _next = Duration.zero;
 
-  void _check(int generation) {
-    if (_closed || _generation != generation) throw _cancelled;
+  void _check(int generation, [AnimeOAuthAttempt? attempt]) {
+    if (_closed || _generation != generation || attempt?.active == false) throw _cancelled;
   }
 
   /// 持有预览时另一入口可能换号。仅返回有效性，不将授权内容交给页面。
@@ -347,15 +348,20 @@ final class AnimeBangumiSync {
     _Owner? owner,
     Map<String, String>? form,
     _Data? body,
+    AnimeOAuthAttempt? attempt,
   }) => _wire.synchronized(() async {
-    _check(generation);
+    _check(generation, attempt);
     final stop = _session.active = _active = Completer<void>();
+    // 捕获本次请求的取消句柄，不撤回同一工作区的后续请求。
+    unawaited(attempt?.cancelled.then((_) {
+      if (!stop.isCompleted) stop.complete();
+    }));
     var started = false;
     try {
       // 等待窗口时也响应关闭与解绑，取消后立即回收限频计时器。
       final delay = _next - _elapsed.elapsed;
       if (delay > Duration.zero) await stop.future.timeout(delay, onTimeout: () {});
-      _check(generation);
+      _check(generation, attempt);
       final wait = _session.cooldown?.difference(_now());
       if (wait != null && wait > Duration.zero) {
         throw AnimeGatewayException(AnimeGatewayError.rateLimited, statusCode: 429, retryAfter: wait);
@@ -363,7 +369,7 @@ final class AnimeBangumiSync {
       // 先等凭据库，最后核对网络策略，避免读凭据期间撤回授权后仍出站。
       if (owner != null && (await _account(owner)).accessToken != token) throw _cancelled;
       await checkAnimeAccess(_onBeforeRequest, stop.future, const Duration(seconds: 12));
-      _check(generation);
+      _check(generation, attempt);
       // 写请求必须看到具体状态。202 等待执行，206 非完整结果，均不能确认本次提交。
       started = true;
       final bytes = BytesBuilder(copy: false);
@@ -392,7 +398,7 @@ final class AnimeBangumiSync {
             ? jsonEncode(body)
             : null,
       );
-      _check(generation);
+      _check(generation, attempt);
       if (owner != null && (await _account(owner)).accessToken != token) throw _cancelled;
       final status = result.head.statusCode;
       if (status == 429) {
@@ -408,7 +414,7 @@ final class AnimeBangumiSync {
     } on AnimeGatewayException {
       rethrow;
     } catch (error, stack) {
-      _check(generation);
+      _check(generation, attempt);
       final code = switch (error) {
         http.RequestAbortedException() => AnimeGatewayError.cancelled,
         CampusHttpPrivateAddress() => AnimeGatewayError.denied,
@@ -460,37 +466,44 @@ final class AnimeBangumiSync {
   Future<AnimeBangumiAccount> completeOAuth(Uri callback) => _authChanges.synchronized(() async {
     final generation = _generation;
     _check(generation);
-    // 回调只使用一次。包括过期、伪造、重复参数和上游拒绝在内，失败都不能重放。
+    // 用户手动提交仍先取走，校验失败也不可重放。
     final pending = await _vault.takePending();
-    if (pending == null) throw _invalid;
+    final uri = parseAnimeBangumiCallback(callback.toString());
+    if (pending == null || uri == null || await _stateHash(uri.queryParameters['state']!) != pending.stateHash) {
+      throw _invalid;
+    }
+    return _redeem(generation, pending, uri.queryParameters['code']!);
+  });
+
+  Future<bool> completeSystemOAuth(Uri callback, AnimeOAuthAttempt attempt) => _authChanges.synchronized(() async {
+    final generation = _generation;
+    _check(generation, attempt);
+    final uri = parseAnimeBangumiCallback(callback.toString());
+    if (uri == null) return false;
+    final hash = await _stateHash(uri.queryParameters['state']!);
+    _check(generation, attempt);
+    // 系统交付的无关、迟到或重复回调不能消耗新发起的授权。
+    final pending = await _vault.takePending(matchingStateHash: hash);
+    if (pending == null) return false;
+    await _redeem(generation, pending, uri.queryParameters['code']!, attempt: attempt);
+    return true;
+  });
+
+  Future<AnimeBangumiAccount> _redeem(
+    int generation,
+    AnimeTrackerPendingAuth pending,
+    String code, {
+    AnimeOAuthAttempt? attempt,
+  }) async {
     final remaining = pending.expiresAt.difference(_now());
-    if (remaining <= Duration.zero ||
-        remaining > _validity ||
-        callback.toString().length > 8192 ||
-        callback.hasFragment ||
-        !callback.toString().startsWith('$redirectUri?')) {
-      throw _invalid;
-    }
-    final fields = _parse(() => callback.queryParametersAll);
-    final code = fields['code']?.firstOrNull;
-    final state = fields['state']?.firstOrNull;
-    if (fields.values.any((values) => values.length != 1) ||
-        fields.containsKey('error') ||
-        fields.containsKey('iss') && fields['iss']!.single != 'https://bgm.tv' ||
-        code == null ||
-        code.isEmpty ||
-        RegExp(r'[^\x21-\x7e]').hasMatch(code) ||
-        state == null ||
-        await _stateHash(state) != pending.stateHash) {
-      throw _invalid;
-    }
+    if (remaining <= Duration.zero || remaining > _validity) throw _invalid;
     final record = await _exchange(generation, pending.clientId, {
       'grant_type': 'authorization_code',
       'code': code,
       'code_verifier': pending.verifier,
-    });
-    return _connect(generation, record);
-  });
+    }, attempt: attempt);
+    return _connect(generation, record, attempt: attempt);
+  }
 
   Future<AnimeBangumiAccount> connectPat(String token, {bool linkedFromShared = false}) =>
       _authChanges.synchronized(() async {
@@ -499,11 +512,14 @@ final class AnimeBangumiSync {
         return _connect(generation, record);
       });
 
-  Future<AnimeBangumiAccount> _connect(int generation, AnimeTrackerTokenRecord record) async {
-    _check(generation);
-    await _vault.discardPending();
-    _check(generation);
-    await _vault.save(record);
+  Future<AnimeBangumiAccount> _connect(
+    int generation,
+    AnimeTrackerTokenRecord record, {
+    AnimeOAuthAttempt? attempt,
+  }) async {
+    _check(generation, attempt);
+    if (record.authMode == AnimeTrackerAuthMode.pat) await _vault.discardPending();
+    await _vault.save(record, beforeCommit: () => _check(generation, attempt));
     _invalidate();
     return (
       username: record.username,
@@ -527,12 +543,14 @@ final class AnimeBangumiSync {
     Map<String, String> fields, {
     AnimeTrackerTokenRecord? previous,
     void Function()? onExchanged,
+    AnimeOAuthAttempt? attempt,
   }) async {
     final data = _object(
       await _send(
         generation,
         'POST',
         Uri.https('bgm.tv', '/oauth/access_token'),
+        attempt: attempt,
         form: {...fields, 'client_id': clientId, 'redirect_uri': redirectUri.toString()},
       ),
     );
@@ -543,6 +561,7 @@ final class AnimeBangumiSync {
     return _verify(
       generation,
       _secret(data['access_token']),
+      attempt: attempt,
       clientId: clientId,
       refresh: data['refresh_token'] == null ? previous?.refreshToken : _secret(data['refresh_token']),
       expires: seconds == null ? null : _now().toUtc().add(Duration(seconds: seconds)),
@@ -557,8 +576,9 @@ final class AnimeBangumiSync {
     String? refresh,
     DateTime? expires,
     required bool linkedFromShared,
+    AnimeOAuthAttempt? attempt,
   }) async {
-    final data = _object(await _send(generation, 'GET', Uri.https(_api, '/v0/me'), token: token));
+    final data = _object(await _send(generation, 'GET', Uri.https(_api, '/v0/me'), token: token, attempt: attempt));
     final username = data['username'];
     final nickname = data['nickname'] ?? username;
     bool echoes(String text) => text.contains(token) || refresh != null && text.contains(refresh);

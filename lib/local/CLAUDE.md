@@ -18,7 +18,7 @@
 - 动漫缓存只统计 cache 目录且不跟随符号链接。anime_offline_store.dart 按剧集、来源与线路管理 downloads。重启只读成品标签并核算占用，播放前由 readable 校验文件摘要。成品、暂存和在途预扣共用 quotaBytes，按集或整番清除。
 - anime_plugin_package.dart 预检扩展归档、清单、静态图标与网络权限，声明式规则和脚本互斥。anime_public_suffixes.dart 提供离线公共后缀表，来源与许可见文件头。
 - anime_plugin_store.dart 保留一份仓库索引和最多 animePluginInstallLimit 个扩展。每个扩展只留当前、上版和待确认包，回滚保留已核对的最高版本。
-- anime_tracker_vault.dart 在 superxd_anime_tracker 管 Bangumi 授权、换票待办和待核对写入。自动回写绑定本次授权，换票保留，重新登录或换号默认关闭。
+- anime_tracker_vault.dart 在 superxd_anime_tracker 管 Bangumi 授权、换票待办和待核对写入。锁内匹配并消费系统回调，凭据提交前复核授权。自动回写绑定本次授权，换票保留，重新登录或换号默认关闭。
 - anime_sync_vault.dart 把 WebDAV 凭据与密钥分存于 superxd_anime_sync 和 superxd_anime_keys。动漫凭据与密钥的命名空间均排除备份，与漫画隔离。
 - WebDAV 只对相同地址、目录和用户名复用密码。导入恢复码时在锁内核对当前密钥指纹。
 - manga_native_adapter.dart 的 MangaNativeArchiveAdapter 从注入的句柄解析器读取本机归档，提取后探图，默认计算摘要，阅读器可用 computeDigest 跳过回读。PageLease 只读且随取消或释放清理。MangaNativeImageService 按租约探测和解码瓦片。
