@@ -37,7 +37,10 @@ import 'dart:io';
 // 12-20 漫画模块 M5–M11 累计增长（零新增第三方依赖：追踪与热力图/维护 M5、WebDAV 加密同步与侧车/书单/双页 M6、过盾与原生拼图重组及液态玻璃重构 M7、
 // 三端流式导入与八分区设置/PIN 锁 M8、全模块交互与视觉精修 M9、ZIP 随机定位与零黑屏多分辨率阅读引擎 M10、原生网点 Box Filter 与单手缩放/原图分享及全模块体验打磨 M11；
 // 清除 build/app 同口径实测 100,402,348 B，较 M4 基线增加 961,540 B / 0.92 MiB，仅余 87 KiB 即将触及原上限）：按实测值更新基数并保留 1MiB 余量。
-const apkBudgetBytes = 100402348 + apkBudgetSlack;
+// 12-23 动漫模式 A0–A7 累计增长（零新增第三方依赖：双模式外壳与 anime.db PR #507、纯 Dart XPath/Kazumi Level 10/弹幕字幕/三端原生嗅探桥/双轨扩展/离线队列/SyncPlay/Bangumi 与 WebDAV 同步 PR #509、
+// 超级播放器与 10 份 MIT Anime4K GLSL 着色器 809,314 B 原始资产及五栏液态玻璃全链路界面 PR #510；CI 同口径实测 102,829,475 B / 98.07 MiB，较漫画 M11 基线增加 2,427,127 B / 2.31 MiB）：
+// 按实测值更新基数并保留 1MiB 工具链余量。
+const apkBudgetBytes = 102829475 + apkBudgetSlack;
 const apkBudgetSlack = 1024 * 1024;
 
 void main(List<String> args) {
