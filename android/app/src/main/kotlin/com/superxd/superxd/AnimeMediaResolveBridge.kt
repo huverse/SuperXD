@@ -60,7 +60,7 @@ private val labelPattern = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 private val privateSuffixes = setOf("localhost", "local", "internal", "lan", "localdomain", "home", "arpa", "onion")
 private val encodedControl = Regex("%(?:0[0-9a-f]|1[0-9a-f]|7f|5c)", RegexOption.IGNORE_CASE)
 
-private fun validAnimeHost(host: String): Boolean =
+internal fun validAnimeHost(host: String): Boolean =
     host.length <= 253 && '.' in host && host.split('.').all { labelPattern.matches(it) } &&
         host.substringAfterLast('.').first() in 'a'..'z' && host.substringAfterLast('.') !in privateSuffixes
 

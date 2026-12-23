@@ -9,7 +9,7 @@ const TAG = 'SuperXdFormAbility';
 
 /**
  * HarmonyOS FormKit ExtensionAbility providing 2x2 (desktop + standby),
- * 2x4, and 4x4 SuperXD course, toolbox and reading widgets.
+ * 2x4, and 4x4 SuperXD course, toolbox, reading and anime widgets.
  */
 export default class SuperXdFormAbility extends FormExtensionAbility {
   onAddForm(want: Want): formBindingData.FormBindingData {
@@ -29,7 +29,9 @@ export default class SuperXdFormAbility extends FormExtensionAbility {
   onUpdateForm(formId: string): void {
     let name = 'course_card';
     try {
-      if (CourseWidgetStore.getFormIds(this.context, 'manga_card').includes(formId)) {
+      if (CourseWidgetStore.getFormIds(this.context, 'anime_card').includes(formId)) {
+        name = 'anime_card';
+      } else if (CourseWidgetStore.getFormIds(this.context, 'manga_card').includes(formId)) {
         name = 'manga_card';
       } else if (CourseWidgetStore.getFormIds(this.context, 'toolbox_card').includes(formId)) {
         name = 'toolbox_card';

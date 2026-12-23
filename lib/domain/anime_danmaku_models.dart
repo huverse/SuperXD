@@ -126,6 +126,20 @@ abstract final class AnimeDanmakuParser {
     }
   }
 
+  /// 本机文件导入与导出使用相同的格式识别。
+  static List<AnimeDanmakuItem> parseFile(List<int> bytes) {
+    final text = utf8.decode(bytes).trimLeft();
+    if (text.startsWith('<')) return parseBilibiliXml(text);
+    if (text.startsWith('{') && text.contains('"comments"')) {
+      try {
+        return parseDanDanPlay(text);
+      } on FormatException {
+        // 缓存也可能包含名为 comments 的文本或附加字段。
+      }
+    }
+    return parseCache(text);
+  }
+
   static List<AnimeDanmakuItem> parseDanDanPlay(String body) {
     final json = _decode(body);
     if (json is! Map<String, dynamic>) throw const FormatException('弹幕响应缺少对象');

@@ -134,6 +134,23 @@ void main() {
     expect(logs, isEmpty);
   });
 
+  test('冷启动批量交接逐条校验并去重，漫画和动漫授权、加仓都只交付一次', () async {
+    final received = <Uri>[];
+    final subscription = _port.callbacks.listen(received.add);
+    addTearDown(subscription.cancel);
+    const manga = '$_sample?code=$_code&state=sample-state';
+    const anime = 'superxd-anime://oauth/bangumi?code=synthetic&state=nonce';
+    final repo = 'superxd-plugins://add-repo?module=anime&url=${Uri.encodeQueryComponent(_catalog)}';
+    cold = [manga, 17, '$anime&state=duplicate', repo, manga, anime, repo.replaceFirst('anime', 'manga')];
+    expect(await _port.takePendingCallback(), isNull);
+    expect(await _port.takePendingCallback(), isNull);
+    await pumpEventQueue();
+    expect(received.take(3), [Uri.parse(manga), Uri.parse(repo), Uri.parse(anime)]);
+    expect(received, hasLength(4));
+    expect(parseMangaAddRepoLink(received.last)?.url, Uri.parse(_catalog));
+    expect(logs, isEmpty);
+  });
+
   test('仓库冷、热启动只转交安全地址和有效指纹，重复或异常参数拒绝投递', () async {
     final received = <Uri>[];
     final subscription = _port.callbacks.listen(received.add);
@@ -252,6 +269,33 @@ void main() {
     expect(workspace.calls, 1);
     expect(find.textContaining('MangaBaka 已连接'), findsOneWidget);
     expect(find.byType(TodayPage), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await gate.updates.close();
+    session.dispose();
+    legal.dispose();
+    service.dispose();
+  });
+
+  testWidgets('动漫灰度关闭时，后到的动漫仓库链接不覆盖冷启动时的漫画授权', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final gate = _Gate()..enabled = true;
+    final workspace = _Workspace();
+    final service = MangaService(workspace: workspace, publisher: _Publisher());
+    final fixtures = pageFixtures();
+    final session = AppSession(FixtureAccounts(FixtureCampusGateway(readText: (name) async => fixtures[name]!), signedIn: true));
+    await session.restore();
+    final legal = LegalNoticeMemory.memory();
+    await legal.markAgreed(legalRevision);
+    cold = [
+      '$_sample?code=$_code&state=sample-state',
+      'superxd-plugins://add-repo?module=anime&url=${Uri.encodeQueryComponent(_catalog)}',
+    ];
+    await tester.pumpWidget(SuperXdApp(session: session, backgroundPhase: .18,
+      services: AppServices(features: gate, legal: legal, toolbox: _Runtime(service, gate))));
+    await tester.pumpAndSettle();
+    expect(workspace.calls, 1);
+    expect(find.textContaining('MangaBaka 已连接'), findsOneWidget);
+    expect(find.text('添加签名仓库'), findsNothing);
     await tester.pumpWidget(const SizedBox());
     await gate.updates.close();
     session.dispose();

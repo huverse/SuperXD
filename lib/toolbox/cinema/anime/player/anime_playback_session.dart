@@ -32,14 +32,49 @@ final class AnimePlayerInput {
   final AnimeEpisode episode;
   final AnimePlayerDownload? download;
   final _cancel = Completer<void>();
-  AnimePlayerMedia? _media;
+  AnimePlayerMedia? _media, _castMp4;
+  bool get _publicationCurrent => download?.isCurrent?.call() ?? true;
+  Uri? get castUri => _publicationCurrent ? _castMp4?.url : null;
+
+  /// 鸿蒙离线 MP4 仅在用户同意投屏后补签回环租约，本机播放始终走私有文件。
+  Future<void> prepareCast(Future<AnimePlayerMedia> Function(String path)? bind) async {
+    if (bind == null || download == null || _media != null || _cancel.isCompleted) return;
+    if (_castMp4 == null && _publicationCurrent) {
+      final lease = await bind(download!.path);
+      if (_cancel.isCompleted || _castMp4 != null) {
+        await lease.release();
+      } else {
+        _castMp4 = lease;
+      }
+    }
+    // 签发期间和重选设备前都可能发生同键重下，缓存命中也须核对首次校验的成品。
+    if (!_publicationCurrent) {
+      await releaseCast();
+      throw StateError('离线成品已撤销');
+    }
+  }
+
+  Future<void> releaseCast() async {
+    final previous = _castMp4;
+    _castMp4 = null;
+    await previous?.release();
+  }
+
   Uri? get url => _media?.url;
+  bool get canCast => _publicationCurrent && (_media?.canCast ?? download?.path.endsWith('/video.mp4') == true);
   String get sourceId => source?.sourceId ?? download!.sourceId;
   String get roadKey => source?.roadKey ?? download!.roadKey;
 
-  Future<void> resolve() async {
-    if (source == null || _media != null) return;
-    final media = await source!.resolve(episode, _cancel.future);
+  Future<void> resolve([Future<AnimePlayerMedia> Function(String path)? offlineHls]) async {
+    if (_media != null || _cancel.isCompleted) return;
+    final AnimePlayerMedia media;
+    if (source != null) {
+      media = await source!.resolve(episode, _cancel.future);
+    } else if (offlineHls != null && download!.path.endsWith('/playlist.m3u8')) {
+      media = await offlineHls(download!.path);
+    } else {
+      return;
+    }
     if (_cancel.isCompleted) {
       await media.release();
       return;
@@ -49,7 +84,7 @@ final class AnimePlayerInput {
 
   Future<void> open(CinemaEngine engine, Duration start) async {
     if (_cancel.isCompleted) throw StateError('已取消播放');
-    if (download case final file?) {
+    if (download case final file? when _media == null) {
       await engine.openLocal(file.path, start: start);
     } else {
       final media = _media!;
@@ -59,7 +94,7 @@ final class AnimePlayerInput {
 
   Future<void> release() async {
     if (!_cancel.isCompleted) _cancel.complete();
-    await _media?.release();
+    await Future.wait([if (_media case final lease?) lease.release(), releaseCast()]);
   }
 }
 
@@ -203,7 +238,7 @@ final class AnimePlaybackSession {
     if (!_identified.isCompleted) _identified.complete();
   }
 
-  Future<void> open(Duration start, {required bool play, required double rate, required double volume}) async {
+  Future<void> open(Duration start, {required bool Function() play, required double rate, required double volume}) async {
     _start = start;
     await input.open(engine, start);
     if (_disposed || failed) return;
@@ -212,7 +247,7 @@ final class AnimePlaybackSession {
       await _identified.future;
     }
     if (_disposed || failed) return;
-    if (!play && engine.state.playing) await engine.playOrPause();
+    if (!play() && engine.state.playing) await engine.playOrPause();
     if (!_disposed && engine.state.rate != rate) await engine.setRate(rate);
     if (!_disposed && engine.state.volume != volume) await engine.setVolume(volume);
     if (_disposed || failed) return;
@@ -286,7 +321,8 @@ final class AnimePlaybackSession {
     _tick();
   });
 
-  Future<void> setPlaying(bool value) => command(() async {
+  Future<void> setPlaying(bool value, {bool Function()? canPlay}) => command(() async {
+    if (value && canPlay?.call() == false) return;
     if (engine.state.playing != value) await engine.playOrPause();
     if (_disposed || failed) return;
     clock.update(playing: engine.state.playing);

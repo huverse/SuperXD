@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'package:superxd/domain/anime_plugin_models.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -39,7 +40,6 @@ enum _Method { pat, pkce }
 enum _Action { connect, begin, complete }
 
 class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
-  static const _redirect = 'superxd-anime://oauth/bangumi';
   final _token = TextEditingController();
   final _clientId = TextEditingController();
   final _callback = TextEditingController();
@@ -69,7 +69,7 @@ class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
     final token = _token.text.trim();
     final id = _clientId.text.trim();
     final raw = _callback.text.trim();
-    final callback = raw.length <= 8192 ? Uri.tryParse(raw) : null;
+    final callback = parseAnimeBangumiCallback(raw);
     if (action == _Action.connect && token.isEmpty) {
       showCampusToast(context, '请填写个人访问令牌');
       return;
@@ -79,8 +79,7 @@ class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
       return;
     }
     // 回调只可兑换一次，明显不完整的粘贴先在输入处提示，避免消耗授权。
-    if (action == _Action.complete &&
-        (callback == null || !raw.startsWith('$_redirect?') || callback.hasFragment || callback.query.isEmpty)) {
+    if (action == _Action.complete && callback == null) {
       showCampusToast(context, '请粘贴完整回调地址');
       return;
     }
@@ -170,11 +169,11 @@ class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
           ] else ...[
             const SizedBox(height: CampusGap.medium),
             Text('应用注册时的回调地址', style: secondary),
-            SelectableText(_redirect, style: secondary),
+            SelectableText(animeBangumiRedirect, style: secondary),
             _field('客户端 ID', _clientId, _Action.begin),
             _button(_Action.begin, CampusIcons.open, _started ? '重新授权' : '浏览器授权'),
             const SizedBox(height: CampusGap.large),
-            Text('授权后请在 10 分钟内粘贴完整回调地址。', style: secondary),
+            Text('未自动返回时，请在 10 分钟内粘贴完整回调地址。', style: secondary),
             _field('回调地址', _callback, _Action.complete),
             _button(_Action.complete, CampusIcons.check, '完成授权'),
           ],

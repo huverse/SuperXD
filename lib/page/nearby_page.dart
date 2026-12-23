@@ -31,12 +31,13 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 // 打开即开蓝牙（安卓按系统版本要附近设备或位置权限），上方原地写蓝牙的状态与下一步；好友行写在不在附近。
 // card 不为空时是从分享弹层来的：点一位在附近的好友就把这张卡发给他，每行原地显示发送中、已发送或失败。
 class NearbyPage extends StatefulWidget {
-  const NearbyPage({super.key, required this.nearby, this.card, this.gateway, this.openVideo, this.openMangaList, this.scan = scanNearbyInviteWithCamera});
+  const NearbyPage({super.key, required this.nearby, this.card, this.gateway, this.openVideo, this.openMangaList, this.openAnimeList, this.scan = scanNearbyInviteWithCamera});
   final NearbyService nearby;
   final ShareCard? card;
   final CampusGateway? gateway;
   final VideoOpener? openVideo;
   final MangaListOpener? openMangaList;
+  final AnimeListOpener? openAnimeList;
   final InviteScanner scan;
   @override
   State<NearbyPage> createState() => _NearbyPageState();
@@ -119,7 +120,7 @@ class _NearbyPageState extends State<NearbyPage> {
   }
 
   Future<void> _openConversation(String friendId) => Navigator.of(context).push(CampusPageRoute<void>(
-    builder: (_) => ConversationPage(social: _nearby, friendId: friendId, gateway: widget.gateway, openVideo: widget.openVideo, openMangaList: widget.openMangaList),
+    builder: (_) => ConversationPage(social: _nearby, friendId: friendId, gateway: widget.gateway, openVideo: widget.openVideo, openMangaList: widget.openMangaList, openAnimeList: widget.openAnimeList),
   ));
 
   Future<void> _sendCard(String friendId) async {

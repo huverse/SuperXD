@@ -34,6 +34,7 @@ class _Dav extends FakeAnimeWorkspace implements AnimeWebDavPort {
   int requests = 0;
   bool canDownload = true;
   AnimeWebDavStatus? status;
+  AnimeSyncTitleException? titleError;
   Completer<void>? gate;
   final busy = <bool>[];
   final resolved = <AnimeWebDavChoice>[];
@@ -76,6 +77,7 @@ class _Dav extends FakeAnimeWorkspace implements AnimeWebDavPort {
   Future<AnimeWebDavResult> syncWebDav() async {
     requests++;
     await gate?.future;
+    if (titleError case final error?) throw error;
     if (status case final value?) return AnimeWebDavReport(value);
     return AnimeWebDavConflict(
       canDownload: canDownload,
@@ -192,6 +194,15 @@ void _checkLayout(WidgetTester tester) {
 void main() => webdavTests();
 
 void webdavTests() {
+  testWidgets('WebDAV 同步遇旧番单坏标题时提示追番检索词', (tester) async {
+    final dav = _Dav()..titleError = AnimeSyncTitleException('local:shared:1a2b3c4d${'e' * 40}');
+    await _open(tester, dav);
+    await _tap(tester, '立即同步');
+    expect(find.textContaining('追番中搜索「1a2b3c4d」'), findsOneWidget);
+    expect(find.textContaining('核对网络'), findsNothing);
+    _checkLayout(tester);
+  });
+
   testWidgets('WebDAV 真密钥库按确认安装 SXDA 恢复码，拒绝校验失败的替换', (tester) async {
     final dav = _VaultDav();
     addTearDown(dav.keys.dispose);

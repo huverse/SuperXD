@@ -1,6 +1,10 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:superxd/app_anime_player.dart';
+import 'package:superxd/app_anime_widgets.dart';
+import 'package:superxd/device/anime_external_export.dart';
+import 'package:superxd/device/anime_widget_publisher.dart';
 import 'package:superxd/domain/anime_kazumi_rule.dart'
     show AnimeKazumiRule, AnimeRuleChaptersResult, AnimeRuleSearchResult;
 import 'package:superxd/domain/anime_models.dart';
@@ -9,6 +13,7 @@ import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_bangumi_client.dart' as catalog;
 import 'package:superxd/gateway/anime/anime_bangumi_sync.dart';
@@ -32,9 +37,16 @@ import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_ports.dart';
 
 /// 每个入口只借用自己的工作区句柄。清除后由 AnimeService 重新绑定新一代引擎。
-AnimeUiPorts bindAnimeGatewayUi(AnimeGatewayPort port) {
+AnimeUiPorts bindAnimeGatewayUi(
+  AnimeGatewayPort port, {
+  bool Function()? animeEnabled,
+  AnimeWidgetLifecycle? animeWidgets,
+  AnimeMaintenancePort? maintenance,
+  Future<void> Function()? onCleared,
+}) {
   if (port is! AnimeGatewayWorkspace) throw ArgumentError('需要完整的动漫工作区');
-  final catalog = AnimeCatalogBinding(port);
+  final card = campusIsOhos ? _AnimeCardBinding(port, animeEnabled, animeWidgets) : null;
+  final catalog = AnimeCatalogBinding(port, onCalendar: card?.updateCalendar);
   final extensions = AnimeExtensionBinding(port);
   final sources = AnimeSourcesBinding(port);
   return AnimeUiPorts(
@@ -48,13 +60,80 @@ AnimeUiPorts bindAnimeGatewayUi(AnimeGatewayPort port) {
     tracking: AnimeTrackingBinding(port),
     webDav: AnimeWebDavBinding(port),
     defaults: AnimeDefaultsBinding(port),
+    publishAnimeWidget: card?.publish,
+    openAnimeFormManager: card?.open,
+    maintenance: maintenance,
+    onCleared: () async {
+      // 清除时页面可能已退出，不能依赖重新绑定工作区或下一次发布才能撤下快照。
+      await Future.wait([
+        if (card != null) card.widgets.clear(),
+        if (onCleared != null) onCleared(),
+      ]);
+    },
   );
 }
 
-final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, AnimeImagePort {
-  const AnimeCatalogBinding(this.workspace);
+typedef AnimeCalendarWeek = Map<int, List<catalog.AnimeBangumiSubject>>;
+
+/// 每个句柄仅保留当前放送表的星期与钟点。卡片沿用页面结果，不另发网络请求。
+final class _AnimeCardBinding {
+  _AnimeCardBinding(this.workspace, bool Function()? enabled, AnimeWidgetLifecycle? lifecycle)
+    : current = workspace.captureGeneration(),
+      enabled = enabled ?? (lifecycle == null ? null : () => lifecycle.enabled),
+      widgets = lifecycle ?? _standalone;
 
   final AnimeGatewayWorkspace workspace;
+  static final _standalone = AnimeWidgetLifecycle();
+  final AnimeWidgetLifecycle widgets;
+  final bool Function()? enabled;
+  final bool Function() current;
+  bool get active => current() && (enabled?.call() ?? true);
+  static const _publisher = AnimeWidgetPublisher();
+  static const _watching = AnimeFollowQuery(status: AnimeFollowStatus.watching, limit: 100);
+  Map<int, (int, String?)>? _calendar;
+
+  void updateCalendar(AnimeCalendarWeek week) {
+    if (!active) return;
+    _calendar = {
+      for (final day in week.entries)
+        for (final entry in day.value) entry.id: (day.key, entry.airTime),
+    };
+    unawaited(publish().catchError((Object error, StackTrace stack) {
+      campusLog('[AnimeWidget] action=calendar errorType=${error.runtimeType}\n$stack');
+    }));
+  }
+
+  Iterable<AnimeWidgetSchedule> _schedule(List<AnimeFollowRecord> records) sync* {
+    for (final row in records) {
+      final item = row.subject;
+      if (item == null) continue;
+      final slot = _calendar?[item.bangumiId];
+      if (_calendar != null && item.bangumiId != null && slot == null) continue;
+      final day = item.airWeekday > 0 ? item.airWeekday : item.airDate == null ? 0 : campusInstant(item.airDate).weekday;
+      yield (title: item.displayTitle, weekday: slot?.$1 ?? day, time: slot?.$2);
+    }
+  }
+
+  Future<void> publish() async {
+    if (!current()) return;
+    if (workspace.currentSettings.incognito) return widgets.clear();
+    if (!active) return;
+    final currentPublication = widgets.beginPublication();
+    final (watching, history) = await (workspace.listFollows(_watching), workspace.listHistory(limit: 1)).wait;
+    // 另一入口清空或撤权时，旧的日历回调不得恢复已撤下的标题。
+    if (!currentPublication() || !active) return;
+    if (workspace.currentSettings.incognito) return widgets.clear();
+    await widgets.publish(history.firstOrNull, _schedule(watching));
+  }
+
+  Future<bool> open() async => active && await _publisher.openFormManager();
+}
+
+final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, AnimeImagePort {
+  const AnimeCatalogBinding(this.workspace, {this.onCalendar});
+
+  final AnimeGatewayWorkspace workspace;
+  final void Function(AnimeCalendarWeek)? onCalendar;
 
   @override
   bool get autoBrowseAllowed => workspace.allows(NetworkService.animeBrowse, userInitiated: false);
@@ -124,6 +203,7 @@ final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, Ani
       (final int y, final int q) => await workspace.bangumi.fetchSeasonCalendar(y, q, refresh: refresh),
       _ => throw const FormatException('年份和季度需同时指定'),
     };
+    if (year == null && quarter == null) onCalendar?.call(week);
     return week.map((day, list) => MapEntry(day, list.map(_subject).toList(growable: false)));
   }
 
@@ -379,7 +459,12 @@ final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestP
       workspace.extensions.importKazumi(input, check: _check(expected));
 
   @override
-  Future<void> fetchRepository(AnimePluginRepo repo, {String? keyId, required bool Function() isCurrent}) async {
+  Future<void> fetchRepository(
+    AnimePluginRepo repo, {
+    String? keyId,
+    bool adding = false,
+    required bool Function() isCurrent,
+  }) async {
     if (!isCurrent()) throw const AnimeSourceChanged();
     final key = repo.pinnedPublicKey;
     if (repo.trust == AnimeExtensionTrust.userImported || key == null && keyId != null) {
@@ -389,6 +474,7 @@ final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestP
     await workspace.extensions.fetchRepository(
       repo.repoId,
       repo.url,
+      registration: adding ? repo : null,
       pinnedKey: key != null && keyId != null ? AnimeRepoKey(keyId: keyId, publicKey: key) : null,
       checkIdentity: (pin) {
         if (!isCurrent() || pin?.publicKey != key) throw const AnimeSourceChanged();
@@ -517,6 +603,10 @@ final class AnimeTrackingBinding with AnimeTrackingMerge implements AnimeAutoTra
   Future<void> completeOAuth(Uri callback) async {
     await workspace.bangumiSync.completeOAuth(callback);
   }
+
+  @override
+  Future<bool> completeSystemOAuth(Uri callback, AnimeOAuthAttempt attempt) =>
+      workspace.bangumiSync.completeSystemOAuth(callback, attempt);
 
   @override
   Future<void> disconnectTracker() async {
@@ -687,6 +777,25 @@ final class AnimeWebDavBinding implements AnimeWebDavPort, AnimeBackupPort {
     final bytes = await dav.AnimeLocalBackup.encode(state.snapshot, key);
     await _backupKey(expectedFingerprint);
     return bytes;
+  }
+
+  @override
+  Future<bool> exportBackupToFile(String expectedFingerprint, {required bool Function() current}) async {
+    if (!current()) return false;
+    final generation = workspace.captureGeneration();
+    final exporter = AnimeExternalExport(workspace.offlineStore.root.parent);
+    final keys = workspace.syncKeyVault;
+    var changed = false;
+    void invalidate() => changed = true;
+    keys.addListener(invalidate);
+    try {
+      return await exporter.backup(
+        () => exportBackup(expectedFingerprint),
+        current: () => current() && generation() && !changed,
+      );
+    } finally {
+      keys.removeListener(invalidate);
+    }
   }
 
   @override

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 import 'package:synchronized/synchronized.dart';
@@ -11,7 +12,9 @@ import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/local/anime_database.dart';
+import 'package:superxd/local/anime_maintenance_store.dart';
 
 part 'package:superxd/local/anime_sync_store.dart';
 
@@ -44,6 +47,7 @@ final class _Store {
   int references = 0;
   // 同库所有入口在此锁内交接。跨平台连接池可能切换物理连接，不能依赖 total_changes。
   Object syncRevision = Object();
+  Object followRevision = Object();
   late final database = AnimeDatabase(p.join(storage.path, 'anime.db'));
   bool _ready = false;
 
@@ -176,7 +180,7 @@ Future<Map<(String, String), AnimeEpisode>> _readEpisodeBatch(DatabaseExecutor d
   return episodes;
 }
 
-final class AnimeWorkspace implements AnimeWorkspacePort {
+final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
   AnimeWorkspace._(this._store);
 
   static const searchHistoryLimit = 100;
@@ -197,12 +201,17 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
   Future<void> close() => _closing ??= _store.lock.synchronized(_store.release);
 
   @override
-  Future<void> clearAll() => _locked(_store.clear);
+  Future<void> clearAll() => _locked(() {
+    _store.followRevision = Object();
+    return AnimeMaintenanceStore.duringClear(_store.clear);
+  });
 
-  Future<void> _write(Future<void> Function(Database db) operation) => _run((db) async {
+  Future<T> _write<T>(Future<T> Function(Database db) operation, {bool changesFollows = false}) => _run((db) async {
+    // 先撤销其他入口正在检查的分页，避免等待 SQLite 期间仍用旧列表发请求或通知。
+    if (changesFollows) _store.followRevision = Object();
     // 写入结果未知时也撤销先前的覆盖许可。
     try {
-      await operation(db);
+      return await operation(db);
     } finally {
       _store.syncRevision = Object();
     }
@@ -253,6 +262,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
             'data': jsonEncode(checkpoint),
           }, conflictAlgorithm: ConflictAlgorithm.replace);
         }),
+        changesFollows: !identical(previous.snapshot, snapshot),
       );
 
   /// 追番或历史携带的快照可能较旧，不能把另一个入口刚更新的番名和评分覆盖掉。
@@ -341,6 +351,78 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
     return {for (final id in ids) id: (subject: subjects[id.$1], episode: episodes[id])};
   });
 
+  _Row _followColumns(AnimeFollowRecord record) => {
+    'subject_id': record.subjectId,
+    'status': record.status.name,
+    'updated_at': record.updatedAt.microsecondsSinceEpoch,
+    'search': _search([record.subjectId, ...record.tags, record.customGroup, record.comment]),
+    'data': jsonEncode(record),
+  };
+
+  // 好友的状态、进度和参考页只供预览。无 Bangumi 编号时用标题生成稳定的本机编号，重收不重复追番。
+  @override
+  Future<int> importWatchList(AnimeWatchListShare card) => _write(
+    (db) => db.transaction((tx) async {
+      final pending = <String, AnimeWatchListItem>{};
+      for (final item in card.items) {
+        final id = item.bangumiId == null
+            ? 'local:shared:${sha256.convert(utf8.encode(item.title.trim().toLowerCase())).toString().substring(0, 48)}'
+            : 'bgm:${item.bangumiId}';
+        pending.putIfAbsent(id, () => item);
+      }
+      final existing = await tx.query(
+        'anime_follow',
+        columns: ['subject_id'],
+        where: 'subject_id IN (${List.filled(pending.length, '?').join(',')})',
+        whereArgs: pending.keys.toList(),
+      );
+      for (final row in existing) {
+        pending.remove(row['subject_id']);
+      }
+      if (pending.isEmpty) return 0;
+      // 下方按编号保留旧条目。先核对实际会用于同步的旧番名，避免重新追番后阻断整份备份。
+      final localIds = pending.keys.where((id) => id.startsWith('local:')).toList();
+      if (localIds.isNotEmpty) {
+        final subjects = await tx.query(
+          'anime_subject',
+          columns: ['data'],
+          where: 'subject_id IN (${List.filled(localIds.length, '?').join(',')})',
+          whereArgs: localIds,
+        );
+        for (final row in subjects) {
+          final subject = AnimeSubject.fromJson(_decode(row['data']));
+          if (!AnimeSyncLocalFollow.isPortableTitle(subject.displayTitle)) {
+            throw AnimeSyncTitleException(subject.subjectId);
+          }
+        }
+      }
+      final batch = tx.batch();
+      final now = DateTime.now().toUtc();
+      for (final MapEntry(key: id, value: item) in pending.entries) {
+        final subject = AnimeSubject(
+          subjectId: id,
+          bangumiId: item.bangumiId,
+          title: item.title,
+          totalEpisodes: item.totalEpisodes,
+          updatedAt: now,
+        );
+        batch.insert('anime_subject', {
+          'subject_id': id,
+          'title': subject.title,
+          'rating': 0,
+          'updated_at': now.microsecondsSinceEpoch,
+          'search': _search([id, subject.title]),
+          'data': jsonEncode(subject),
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
+        final record = AnimeFollowRecord(subjectId: id, status: AnimeFollowStatus.watching, updatedAt: now);
+        batch.insert('anime_follow', _followColumns(record));
+      }
+      await batch.commit(noResult: true);
+      return pending.length;
+    }),
+    changesFollows: true,
+  );
+
   @override
   Future<void> saveFollow(AnimeFollowRecord record) {
     if (record.status == AnimeFollowStatus.none) return deleteFollow(record.subjectId);
@@ -350,14 +432,9 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
           if (subject.subjectId != record.subjectId) throw const FormatException('追番编号不符');
           await _saveSubject(tx, subject);
         }
-        await tx.insert('anime_follow', {
-          'subject_id': record.subjectId,
-          'status': record.status.name,
-          'updated_at': record.updatedAt.microsecondsSinceEpoch,
-          'search': _search([record.subjectId, ...record.tags, record.customGroup, record.comment]),
-          'data': jsonEncode(record),
-        }, conflictAlgorithm: ConflictAlgorithm.replace);
+        await tx.insert('anime_follow', _followColumns(record), conflictAlgorithm: ConflictAlgorithm.replace);
       }),
+      changesFollows: true,
     );
   }
 
@@ -384,6 +461,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
         whereArgs: [subjectId],
       );
     }),
+    changesFollows: episodeId == null,
   );
 
   @override
@@ -409,6 +487,22 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
       RangeError.checkNotNegative(query.offset),
     ]);
     return rows.map(_follow).toList();
+  });
+
+  /// 维护只取 Bangumi 编号。按主键接续，避免每轮读取全部追番元数据。
+  Future<({List<String> keys, bool Function() current})> watchingBangumiPage(String cursor, int limit) => _run((db) async {
+    final rows = await db.rawQuery(
+      '''SELECT subject_id FROM anime_follow
+         WHERE subject_id > ? AND subject_id GLOB 'bgm:[1-9]*'
+           AND status=? AND length(subject_id)<=14 AND substr(subject_id,5) NOT GLOB '*[^0-9]*'
+         ORDER BY subject_id LIMIT ?''',
+      [cursor, AnimeFollowStatus.watching.name, RangeError.checkValueInInterval(limit, 1, 64)],
+    );
+    final revision = _store.followRevision;
+    return (
+      keys: [for (final row in rows) row['subject_id'] as String],
+      current: () => _closing == null && identical(revision, _store.followRevision),
+    );
   });
 
   @override
@@ -438,6 +532,21 @@ final class AnimeWorkspace implements AnimeWorkspacePort {
       );
     }),
   );
+
+  @override
+  Future<Map<String, int>> countCompletedEpisodes(Set<String> subjectIds) {
+    RangeError.checkValueInInterval(subjectIds.length, 0, AnimeWatchListShare.maxItems);
+    if (subjectIds.isEmpty) return Future.value(const {});
+    final ids = subjectIds.toList(growable: false);
+    return _run((db) async {
+      final rows = await db.rawQuery(
+        '''SELECT subject_id, COUNT(*) AS watched FROM anime_progress
+           WHERE subject_id IN (${List.filled(ids.length, '?').join(',')}) AND completed=1 GROUP BY subject_id''',
+        ids,
+      );
+      return {for (final row in rows) row['subject_id'] as String: row['watched'] as int};
+    });
+  }
 
   @override
   Future<AnimeWatchProgress?> loadProgress(String subjectId, String episodeId) => _run((db) async {

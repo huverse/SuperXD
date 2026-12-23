@@ -37,6 +37,14 @@
       "value": "在桌面查看当前与下一节课的时间和教室"
     },
     {
+      "name": "widget_anime_name",
+      "value": "追番日历"
+    },
+    {
+      "name": "widget_anime_desc",
+      "value": "在桌面查看续播进度、今日更新与本周追番排期"
+    },
+    {
       "name": "shortcut_express_identity",
       "value": "取件身份码"
     },

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'package:superxd/domain/anime_export.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
@@ -118,7 +119,7 @@ class _Queue extends StatefulWidget {
   State<_Queue> createState() => _QueueState();
 }
 
-enum _Menu { priority, delete }
+enum _Menu { priority, export, delete }
 
 class _QueueState extends State<_Queue> {
   final _tasks = <String, AnimeDownloadItem>{};
@@ -225,6 +226,8 @@ class _QueueState extends State<_Queue> {
       items: [
         if (item.state == AnimeDownloadState.queued)
           const CampusMenuItem(value: _Menu.priority, label: '优先下载', icon: CampusIcons.arrowUp),
+        if (item.state == AnimeDownloadState.completed && _port is AnimeExportPort)
+          const CampusMenuItem(value: _Menu.export, label: '导出到本地文件', icon: CampusIcons.download),
         const CampusMenuItem(value: _Menu.delete, label: '删除本集', icon: CampusIcons.delete, destructive: true),
       ],
     );
@@ -239,7 +242,40 @@ class _QueueState extends State<_Queue> {
       );
       if (!confirmed || !mounted) return;
     }
-    await _run(item, menu: action);
+    if (anchor.mounted) await _run(item, menu: action, anchor: anchor);
+  }
+
+  Future<void> _export(BuildContext anchor, String key) async {
+    final exporter = _port as AnimeExportPort;
+    final choices = await exporter.exportChoices(key);
+    bool current() => mounted && _canPlay(key);
+    if (!current() || !anchor.mounted) return;
+    if (choices.isEmpty) throw const AnimeProtectedMedia();
+    final selected = await showCampusMenu<AnimeExportKind>(
+      anchor,
+      items: [
+        for (final choice in choices)
+          CampusMenuItem(
+            value: choice,
+            label: switch (choice) {
+              AnimeExportKind.mp4 => '视频 MP4',
+              AnimeExportKind.hls => '视频 HLS 压缩包',
+              AnimeExportKind.danmakuJson => '弹幕 JSON',
+              AnimeExportKind.danmakuXml => '弹幕 XML',
+              AnimeExportKind.subtitle => '字幕',
+            },
+            icon: switch (choice) {
+              AnimeExportKind.mp4 || AnimeExportKind.hls => CampusIcons.video,
+              AnimeExportKind.danmakuJson || AnimeExportKind.danmakuXml => CampusIcons.messages,
+              AnimeExportKind.subtitle => CampusIcons.terms,
+            },
+          ),
+      ],
+    );
+    if (selected == null || !current()) return;
+    final saved = await exporter.exportEpisode(key, selected, current: current);
+    if (!mounted || !_canPlay(key)) return;
+    showCampusToast(context, saved ? '已导出到本地文件' : '已取消导出');
   }
 
   Future<void> _play(AnimeDownloadItem item) async {
@@ -271,7 +307,7 @@ class _QueueState extends State<_Queue> {
   bool _canPlay(String key) =>
       !_failed && _tasks[key]?.state == AnimeDownloadState.completed && ModalRoute.isCurrentOf(context) != false;
 
-  Future<void> _run(AnimeDownloadItem item, {_Menu? menu}) async {
+  Future<void> _run(AnimeDownloadItem item, {_Menu? menu, BuildContext? anchor}) async {
     final key = item.taskKey;
     if (_failed || _busy.containsKey(key) || _deleting.contains(item.subject.subjectId) || !_tasks.containsKey(key)) return;
     if (menu == _Menu.priority && _tasks[key]?.state != AnimeDownloadState.queued) return;
@@ -284,6 +320,8 @@ class _QueueState extends State<_Queue> {
     try {
       if (menu == _Menu.delete) {
         await _port.deleteDownload(key);
+      } else if (menu == _Menu.export) {
+        await _export(anchor!, key);
       } else if (menu == _Menu.priority) {
         await _port.prioritizeDownload(key);
         if (mounted) showCampusToast(context, '已优先下载本集');
@@ -305,9 +343,11 @@ class _QueueState extends State<_Queue> {
             }
         }
       }
+    } on AnimeProtectedMedia {
+      if (mounted) showCampusToast(context, '受保护的分片仅限应用内播放');
     } catch (error, stack) {
       _log(error, stack);
-      if (mounted) showCampusToast(context, '操作失败，请重试');
+      if (mounted) showCampusToast(context, menu == _Menu.export ? '导出未完成，请检查文件和存储空间' : '操作失败，请重试');
     } finally {
       if (opening) _opening = false;
       _busy.remove(key);
@@ -447,7 +487,8 @@ class _Episode extends StatelessWidget {
     return CampusSurface(
       padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.small),
       margin: const EdgeInsets.only(bottom: CampusGap.small),
-      onTap: complete ? onPressed : null,
+      // 异步读取导出选项时，保留已完成行的 InkWell 和菜单锚点。忙碌时 onPressed 为空。
+      onTap: complete ? () => onPressed?.call() : null,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: CampusGap.tight,

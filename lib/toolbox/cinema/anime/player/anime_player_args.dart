@@ -21,14 +21,14 @@ typedef AnimePlayerResolve = Future<AnimePlayerMedia> Function(AnimeEpisode epis
 
 /// 在线只接收受控媒体网关的回环租约。取消解析和归还已交付的租约分开处理。
 final class AnimePlayerMedia {
-  AnimePlayerMedia({required this.url, required this._release, this.playlist = false}) {
+  AnimePlayerMedia({required this.url, required this._release, this.playlist = false, this.canCast = true}) {
     if (url.scheme != 'http' || url.host != '127.0.0.1' || !url.hasPort || url.port <= 0 || url.userInfo.isNotEmpty) {
       throw const FormatException('未授权的播放地址');
     }
   }
 
   final Uri url;
-  final bool playlist;
+  final bool playlist, canCast;
   final Future<void> Function() _release;
   Future<void>? _closing;
   Future<void> release() => _closing ??= Future.sync(_release);
@@ -171,11 +171,14 @@ final class AnimePlayerDownload {
     required this.path,
     required this.sourceId,
     required this.roadKey,
+    this.isCurrent,
     this.danmakuPath,
     this.subtitlePath,
     this.cutKey,
   });
   final String taskKey, path, sourceId, roadKey;
+  // 同键重下仍会使用原路径，校验的是进入播放页时的成品代次。
+  final bool Function()? isCurrent;
   final String? danmakuPath, subtitlePath, cutKey;
 }
 
@@ -222,6 +225,7 @@ final class AnimePlayerArgs {
     required AnimeEpisode episode,
     required String sourceId,
     required String roadKey,
+    bool Function()? isCurrent,
     String? cutKey,
     Duration? start,
   }) async {
@@ -246,6 +250,7 @@ final class AnimePlayerArgs {
         sourceId: sourceId,
         roadKey: roadKey,
         path: path,
+        isCurrent: isCurrent,
         cutKey: cutKey,
         danmakuPath: await find(['danmaku.json']),
         subtitlePath: await find(['subtitle.srt', 'subtitle.vtt', 'subtitle.ass']),

@@ -23,17 +23,19 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 
 // 由组合根接到百宝箱的工具注册表，页面层只识别卡片。
 typedef VideoOpener = void Function(BuildContext context, VideoShare video);
+typedef AnimeListOpener = void Function(BuildContext context, AnimeWatchListShare card);
 typedef MangaListOpener = void Function(BuildContext context, MangaReadingListShare card);
 
 // 与一位好友的私信会话：只有功能性卡片，没有文字聊天。底部操作栏发送课表，视频和书单从百宝箱分享。线上私信与面对面私信共用（FriendMessaging）。
 class ConversationPage extends StatefulWidget {
-  const ConversationPage({super.key, required this.social, required this.friendId, this.gateway, this.openVideo, this.openMangaList});
+  const ConversationPage({super.key, required this.social, required this.friendId, this.gateway, this.openVideo, this.openMangaList, this.openAnimeList});
   final FriendMessaging social;
   final String friendId;
   // 读取本机课表用于分享与对比；为空时不提供分享课表（未登录或测试）。
   final CampusGateway? gateway;
   final VideoOpener? openVideo;
   final MangaListOpener? openMangaList;
+  final AnimeListOpener? openAnimeList;
   @override
   State<ConversationPage> createState() => _ConversationPageState();
 }
@@ -181,7 +183,13 @@ class _ConversationPageState extends State<ConversationPage> {
         } else {
           widget.openMangaList!(context, card);
         }
-      case RetiredShare() || UnknownShare() || null:
+      case AnimeWatchListShare():
+        if (widget.openAnimeList == null) {
+          showCampusNotice(context, '当前环境无法打开番单');
+        } else {
+          widget.openAnimeList!(context, card);
+        }
+      case AnimeSyncPlayShare() || RetiredShare() || UnknownShare() || null:
         break;
     }
   }
@@ -283,6 +291,7 @@ class _ConversationPageState extends State<ConversationPage> {
                   },
                   onOpenVideo: () => _open(message),
                   onOpenMangaList: () => _open(message),
+                  onOpenAnimeList: () => _open(message),
                 ),
               ),
               // 48 触区贴卡片右上角，图标与标题行同高；卡片标题行左对齐且很短，不会被盖住。

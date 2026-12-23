@@ -99,6 +99,7 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
         launcher: runtime.openAnimePlayer,
         bindUi: widget.bindUi ?? runtime.bindAnimeUi,
         pickImage: runtime.pickImage,
+        shareCard: runtime.shareCard,
         mangaAvailable: runtime.openMangaWorkspace != null,
         mangaEnabled: () => runtime.features?.isOn(mangaFlag) ?? mangaFlag.fallback,
       );

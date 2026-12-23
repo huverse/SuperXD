@@ -1,0 +1,446 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:superxd/domain/anime_cast_port.dart';
+import 'package:superxd/domain/anime_ohos_media_port.dart';
+import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_ohos_media_engine.dart';
+import 'package:superxd/toolbox/cinema/cinema_engine.dart';
+
+import 'anime_player_flow.dart';
+
+const _url = 'http://127.0.0.1:8300/aaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbb/0.mp4';
+
+class _PlayerPort implements AnimeOhosMediaPort {
+  final updates = StreamController<Map<Object?, Object?>>.broadcast(sync: true);
+  final calls = <String>[];
+  final args = <Map<String, Object>>[];
+  Completer<Map<Object?, Object?>>? pending;
+  int releases = 0;
+
+  @override
+  Stream<Map<Object?, Object?>> get events => updates.stream;
+
+  @override
+  Future<Map<Object?, Object?>> create(String url) async {
+    calls.add('create');
+    if (pending case final waiting?) return waiting.future;
+    return {
+      'textureId': 37,
+      'width': 1280,
+      'height': 720,
+      'duration': 90000,
+      'superResolutionSupported': true,
+      'superResolutionEnabled': false,
+      'audioTracks': [
+        {'index': 2, 'label': '音轨甲', 'selected': true},
+        {'index': 4, 'label': '音轨乙', 'selected': false},
+      ],
+    };
+  }
+
+  @override
+  Future<void> command(String method, [Map<String, Object> arguments = const {}]) async {
+    calls.add(method);
+    args.add(arguments);
+  }
+
+  @override
+  Future<void> dispose() async {
+    releases++;
+    await updates.close();
+  }
+}
+
+class _Cast implements AnimeCastPort {
+  final published = <AnimeCastMedia>[];
+  AnimeCastMedia? opened;
+  Completer<AnimeCastResult>? pending;
+  final castEvents = StreamController<bool>.broadcast();
+  final failureEvents = StreamController<void>.broadcast();
+  bool failNextUpdate = false;
+  bool closed = false;
+
+  @override
+  bool get syncPlayback => true;
+  @override
+  Stream<void> get failures => failureEvents.stream;
+  @override
+  Stream<bool> get casting => castEvents.stream;
+  @override
+  Future<void> updatePlayback(AnimeCastMedia media) async {
+    published.add(media);
+    if (failNextUpdate) {
+      failNextUpdate = false;
+      castEvents.add(false);
+      failureEvents.add(null);
+      throw StateError('投屏状态同步失败');
+    }
+  }
+  @override
+  Future<AnimeCastResult> open(AnimeCastMedia media) async {
+    opened = media;
+    if (pending case final waiting?) return waiting.future;
+    return AnimeCastResult.opened;
+  }
+  @override
+  Future<void> dispose() async {
+    closed = true;
+    await castEvents.close();
+    await failureEvents.close();
+  }
+}
+
+void main() {
+  testWidgets('投屏后重选设备期间切集，旧会话结束恢复新集音量，迟到的重选失败不影响播放', (tester) async {
+    final flow = FlowFixture();
+    final cast = _Cast();
+    final first = _PlayerPort(), next = _PlayerPort();
+    final players = [first, next];
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: AnimePlayerPage(
+          args: flow.args(),
+          workspace: flow.workspace,
+          createEngine: (_) => AnimeOhosMediaEngine(players.removeAt(0)),
+          setAwake: flow.setAwake,
+          cast: cast,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    cast.castEvents.add(true);
+    await tester.pump();
+    expect(first.args.last, {'volume': 0.0});
+
+    final reselect = cast.pending = Completer<AnimeCastResult>();
+    await tester.tap(find.byTooltip('播放设置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('投屏 / 外播'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('打开'));
+    await tester.pump();
+    expect(cast.opened?.subtitle, '第一集');
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('下一集'));
+    await tester.pumpAndSettle();
+    expect(cast.published.last.subtitle, '第二集');
+    expect(next.calls, containsAllInOrder(['create', 'setVolume', 'play']));
+    expect(next.args.first, {'volume': 0.0});
+
+    cast.castEvents.add(false);
+    await tester.pump();
+    expect(next.args.last, {'volume': 1.0});
+    reselect.complete(AnimeCastResult.failed);
+    await tester.pumpAndSettle();
+    expect(next.args.where((args) => args.containsKey('volume')).map((args) => args['volume']), [0.0, 1.0]);
+    expect(next.calls, isNot(contains('pause')));
+    expect(find.text('未能打开投屏或外播'), findsNothing);
+    await flow.close(tester);
+  });
+
+  testWidgets('下一集解析挂起时同步旧集暂停与续播卡片，后台失败不恢复旧集', (tester) async {
+    final cast = _Cast();
+    final flow = FlowFixture();
+    final updates = <int>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: AnimePlayerPage(
+          args: flow.args(),
+          workspace: flow.workspace,
+          createEngine: flow.createEngine,
+          setAwake: flow.setAwake,
+          cast: cast,
+          publishAnimeWidget: () async => updates.add(flow.workspace.saved!.positionMs),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(cast.published.last.playing, isTrue);
+    flow.engine.move(const Duration(seconds: 71));
+    await tester.pump();
+    expect(updates, isEmpty);
+    final pending = flow.waitForSource = Completer<void>();
+    await tester.tap(find.byTooltip('下一集'));
+    await tester.pump();
+    await tester.pump();
+    expect(flow.resolved, ['a/ep1', 'a/ep2']);
+    expect(cast.published.last.playing, isFalse);
+    expect(cast.published.last.subtitle, '第一集');
+    expect(updates, [71000]);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    try {
+      flow.reject = true;
+      pending.complete();
+      await tester.pump();
+      expect(cast.published.last.playing, isFalse);
+    } finally {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    }
+    await tester.pump();
+    expect(cast.published.last.playing, isFalse);
+    await flow.close(tester);
+    expect(cast.closed, isTrue);
+  });
+
+  const path = '/private/video.mp4';
+  Future<(_Cast, FlowFixture)> openOfflineCast(WidgetTester tester) async {
+    final cast = _Cast();
+    final flow = FlowFixture();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: AnimePlayerPage(
+          args: AnimePlayerArgs.offline(
+            subject: flowSubject,
+            episode: flowEpisode,
+            download: const AnimePlayerDownload(taskKey: 'local', path: path, sourceId: 'a', roadKey: 'r'),
+          ),
+          workspace: flow.workspace,
+          createEngine: flow.createEngine,
+          setAwake: flow.setAwake,
+          cast: cast,
+          castMp4: (file) async {
+            flow.resolved.add(file);
+            return AnimePlayerMedia(url: Uri.parse(_url), release: () async => flow.released.add(file));
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(flow.engine.localPath, path);
+    expect(cast.published.last.mediaUri, isNull);
+    await tester.tap(find.byTooltip('播放设置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('投屏 / 外播'));
+    await tester.pumpAndSettle();
+    expect(flow.resolved, isEmpty);
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    expect(cast.opened?.url, path);
+    expect(cast.opened?.mediaUri, _url);
+    expect(flow.resolved, [path]);
+    return (cast, flow);
+  }
+
+  testWidgets('离线 MP4 本机直读，确认投屏后才签回环租约，取消时收回', (tester) async {
+    final (cast, flow) = await openOfflineCast(tester);
+    cast.castEvents.add(false);
+    await tester.pump();
+    expect(flow.released, [path]);
+    await flow.close(tester);
+    expect(flow.released, [path]);
+  });
+
+  testWidgets('投屏待连接时定时同步失败，收到失败事件即释放离线 MP4 租约且只释放一次', (tester) async {
+    final (cast, flow) = await openOfflineCast(tester);
+    expect(flow.released, isEmpty);
+    cast.failNextUpdate = true;
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump();
+    expect(cast.failNextUpdate, isFalse);
+    expect(flow.released, [path]);
+    expect(flow.engine.state.playing, isTrue);
+    await flow.close(tester);
+    expect(flow.released, [path]);
+  });
+
+  testWidgets('离线密钥租约只交给应用内核，不展示外播且不发送系统元数据', (tester) async {
+    final cast = _Cast();
+    final flow = FlowFixture();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: AnimePlayerPage(
+          args: AnimePlayerArgs.offline(
+            subject: flowSubject,
+            episode: flowEpisode,
+            download: const AnimePlayerDownload(
+              taskKey: 'offline',
+              path: '/private/playlist.m3u8',
+              sourceId: 'source',
+              roadKey: 'road',
+            ),
+          ),
+          workspace: flow.workspace,
+          createEngine: flow.createEngine,
+          setAwake: flow.setAwake,
+          cast: cast,
+          offlineHls: (_) async => AnimePlayerMedia(
+            url: Uri.parse(_url),
+            release: () async => flow.released.add('offline'),
+            canCast: false,
+            playlist: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(flow.engine.currentUri, _url);
+    await tester.tap(find.byTooltip('播放设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('投屏 / 外播'), findsNothing);
+    await tester.pump(const Duration(seconds: 6));
+    expect(cast.published, isEmpty);
+    await flow.close(tester);
+    expect(flow.released, ['offline']);
+  });
+
+  late _PlayerPort port;
+  late AnimeOhosMediaEngine engine;
+  setUp(() {
+    port = _PlayerPort();
+    engine = AnimeOhosMediaEngine(port);
+  });
+  tearDown(() => engine.dispose());
+
+  test('鸿蒙内核按起点准备后播放，切换音轨并保持投屏前音量', () async {
+    final CinemaEngine player = engine;
+    expect(player.kind, CinemaEngineKind.system);
+    await player.open(_url, const {}, start: const Duration(seconds: 5));
+    expect(port.calls, ['create', 'seek', 'play']);
+    expect(port.args.first, {'position': 5000});
+    expect(player.currentUri, _url);
+    expect(player.state.duration, const Duration(seconds: 90));
+    expect(player.state.playing, isTrue);
+    await player.playOrPause();
+    expect(port.calls.last, 'pause');
+    expect(player.state.playing, isFalse);
+    await player.playOrPause();
+    await player.setRate(1.5);
+    expect(port.args.last, {'rate': 1.5});
+    expect(player.state.rate, 1.5);
+    await player.setVolume(75);
+    expect(port.args.last, {'volume': .75});
+    await engine.muteForCast(true);
+    expect(port.args.last, {'volume': 0.0});
+    expect(player.state.volume, 75);
+    await engine.muteForCast(false);
+    expect(port.args.last, {'volume': .75});
+    expect(player.capabilities.audioTracks, isTrue);
+    expect((await player.audioTracks()).first.selected, isTrue);
+    await player.selectAudioTrack('4');
+    expect(port.args.last, {'index': 4});
+    expect((await player.audioTracks()).singleWhere((t) => t.selected).label, '音轨乙');
+    await expectLater(player.selectAudioTrack('3'), throwsA(isA<CinemaEngineException>()));
+    await player.seek(const Duration(minutes: 2));
+    expect(port.args.last, {'position': 90000});
+    await player.seek(const Duration(seconds: -1));
+    expect(port.args.last, {'position': 0});
+  });
+
+  testWidgets('独立纹理按物理像素同步窗口，仅以系统事件确认超分与降级', (tester) async {
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(devicePixelRatio: 2),
+        child: Center(
+          child: SizedBox(width: 320, height: 200, child: engine.view(fit: BoxFit.contain)),
+        ),
+      ),
+    );
+    expect(find.byType(Texture), findsNothing);
+    await engine.open(_url, const {});
+    await tester.pump();
+    expect(tester.widget<Texture>(find.byType(Texture)).textureId, 37);
+    expect(port.calls.last, 'setVideoWindowSize');
+    expect(port.args.last, {'width': 640, 'height': 360});
+    await engine.setVideoWindowSize(640, 360);
+    expect(port.calls.where((name) => name == 'setVideoWindowSize'), hasLength(1));
+    expect(engine.capabilities.systemSuperResolution, isTrue);
+    expect(engine.capabilities.shaders, isFalse);
+    await engine.setSuperResolution(true);
+    expect(port.args.last, {'enabled': true});
+    expect(engine.resolution.value.enabled, isFalse);
+    port.updates.add({'superResolutionEnabled': true});
+    expect(engine.resolution.value.enabled, isTrue);
+    await engine.setSuperResolution(false);
+    expect(port.args.last, {'enabled': false});
+    port.updates.add({'superResolutionSupported': false});
+    expect(engine.resolution.value, (supported: false, enabled: false));
+    await engine.setVideoWindowSize(800, 600);
+    expect(port.calls.last, 'setSuperResolution');
+    expect(engine.state.playing, isTrue);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  test('视频事件驱动进度、缓冲、播放结束与错误流，错误不转发原文', () async {
+    await engine.open(_url, const {});
+    final position = engine.stream.position.first;
+    final buffering = engine.stream.buffering.first;
+    final completed = engine.stream.completed.first;
+    final error = engine.stream.error.first;
+    port.updates.add({'position': 45000, 'buffering': true});
+    port.updates.add({'playing': false, 'completed': true, 'error': true, 'message': _url});
+    expect(await position, const Duration(seconds: 45));
+    expect(await buffering, isTrue);
+    expect(await completed, isTrue);
+    expect(await error, isNot(contains(_url)));
+    expect(engine.state.playing, isFalse);
+    expect(engine.state.position, const Duration(seconds: 45));
+  });
+
+  test('鸿蒙内核终止错误后丢弃迟到的播放回执和超分事件', () async {
+    await engine.open(_url, const {});
+    await engine.playOrPause();
+    final error = engine.stream.error.first;
+    final playing = engine.playOrPause();
+    port.updates.add({'error': true, 'playing': false, 'buffering': false});
+    port.updates.add({'playing': true, 'superResolutionEnabled': true});
+    await playing;
+    expect(await error, '系统播放器出错');
+    expect(engine.state.playing, isFalse);
+    expect(engine.resolution.value, (supported: false, enabled: false));
+    await expectLater(engine.playOrPause(), throwsA(isA<CinemaEngineException>()));
+    expect(port.calls, ['create', 'play', 'pause', 'play']);
+  });
+
+  test('鸿蒙媒体通道中断不伪造已暂停状态，允许会话实际暂停', () async {
+    await engine.open(_url, const {});
+    final error = engine.stream.error.first;
+    port.updates.add({'error': true});
+    expect(await error, '系统播放器出错');
+    expect(engine.state.playing, isTrue);
+    await engine.playOrPause();
+    expect(port.calls.last, 'pause');
+    expect(engine.state.playing, isFalse);
+  });
+
+  test('带请求头的链接不交给播放器，缺失纹理时不启动播放', () async {
+    await expectLater(engine.open(_url, const {'cookie': 'test'}), throwsA(isA<CinemaEngineException>()));
+    expect(port.calls, isEmpty);
+    port.pending = Completer<Map<Object?, Object?>>()..complete(const {});
+    await expectLater(engine.open(_url, const {}), throwsA(isA<CinemaEngineException>()));
+    expect(port.calls, ['create']);
+  });
+
+  test('投屏时换源的候选内核在开始播放前静音，结束投屏后恢复', () async {
+    await engine.muteForCast(true);
+    await engine.open(_url, const {});
+    expect(port.calls, ['create', 'setVolume', 'play']);
+    expect(port.args.first, {'volume': 0.0});
+    await engine.muteForCast(false);
+    expect(port.args.last, {'volume': 1.0});
+  });
+
+  test('创建中退出仅释放一次，忽略迟到的纹理与续播', () async {
+    final pending = port.pending = Completer<Map<Object?, Object?>>();
+    final opening = engine.open(_url, const {}, start: const Duration(seconds: 5));
+    await engine.dispose();
+    pending.complete({'textureId': 4});
+    await opening;
+    await engine.dispose();
+    expect(port.calls, ['create']);
+    expect(port.releases, 1);
+    expect(engine.currentUri, isNull);
+    expect(port.updates.hasListener, isFalse);
+  });
+}

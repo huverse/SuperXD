@@ -7,6 +7,7 @@ import 'package:uuid/uuid.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -14,6 +15,7 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_share_sheet.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 
 typedef AnimeRoomIdentity = ({String subjectId, String episodeId, int cutDurationMs});
@@ -63,6 +65,7 @@ final class AnimeSyncplayRoom {
     required this.setIdentity,
     required this.updatePlayback,
     required this.takeInvitation,
+    this.shareCard,
   });
 
   final Stream<AnimeRoomEvent> events;
@@ -81,6 +84,7 @@ final class AnimeSyncplayRoom {
 
   /// 用网关的 SyncPlayInvitation.take 校验和生成，邀请中没有服务器、凭据或媒体地址。
   final Map<String, String> Function(String title, String episode) takeInvitation;
+  final Future<void> Function(BuildContext context, ShareCard card)? shareCard;
 }
 
 void _log(String action, Object error, StackTrace stack) {
@@ -109,6 +113,7 @@ class AnimeSyncplayController extends ChangeNotifier {
   final Future<void> Function(bool) setPlaying;
   final Future<void> Function(double) setRate;
   AnimeSyncplayRoom? _room;
+  Uri? _endpoint;
   AnimeRoomIdentity? _announced;
   int _playbackVersion = 0;
   int _mediaVersion = 0;
@@ -230,6 +235,7 @@ class AnimeSyncplayController extends ChangeNotifier {
         return;
       }
       _room = client;
+      _endpoint = endpoint;
       _announced = identity;
       void failed(Object error, StackTrace stack) {
         _log('stream', error, stack);
@@ -389,11 +395,26 @@ class AnimeSyncplayController extends ChangeNotifier {
     await _room!.sendChat(text);
   }
 
-  String invitation() {
-    if (!connected) throw StateError('请先加入房间');
+  AnimeSyncPlayShare invitationCard() {
+    if (!connected || _switching || _announced != _identity) throw StateError('请等待剧集身份同步');
+    final endpoint = _endpoint!;
     final label = episode.titleCn.trim().isNotEmpty ? episode.titleCn : episode.title;
     final card = _room!.takeInvitation(title, label.trim().isEmpty ? '第 ${episode.episodeNumber} 集' : label);
-    return 'SuperXD 一起看\n${card['title']} · ${card['episode']}\n房间「${card['room']}」';
+    return AnimeSyncPlayShare(
+      host: endpoint.host,
+      port: endpoint.hasPort || endpoint.scheme == 'https' ? endpoint.port : 8999,
+      startTls: endpoint.scheme == 'syncplay' || endpoint.scheme == 'starttls',
+      room: card['room']!,
+      title: card['title']!,
+      episodeId: episode.episodeId,
+      episodeLabel: card['episode']!,
+    );
+  }
+
+  String invitation() {
+    // 直接复制保持精简，完整的服务器与分集信息只在用户打开预览后交付。
+    final card = invitationCard();
+    return 'SuperXD 一起看\n${card.title} · ${card.episodeLabel}\n房间「${card.room}」';
   }
 
   Future<void> leave() async {
@@ -402,6 +423,7 @@ class AnimeSyncplayController extends ChangeNotifier {
     _playbackVersion++;
     final client = _room, events = _events, chats = _chats;
     _room = null;
+    _endpoint = null;
     _announced = null;
     _events = null;
     _chats = null;
@@ -483,6 +505,15 @@ class _RoomSheetState extends State<_RoomSheet> {
     } catch (error, stack) {
       _log('invite', error, stack);
       if (mounted) showCampusToast(context, '无法复制邀请卡');
+    }
+  }
+
+  Future<void> _share() async {
+    try {
+      await showAnimeSharePreview(context, room.invitationCard(), room._room?.shareCard);
+    } catch (error, stack) {
+      _log('share', error, stack);
+      if (mounted) showCampusToast(context, '请核对公开服务器、房间名和剧集信息');
     }
   }
 
@@ -583,12 +614,18 @@ class _RoomSheetState extends State<_RoomSheet> {
         spacing: CampusGap.small,
         runSpacing: CampusGap.small,
         children: [
-          if (room.connected)
+          if (room.connected) ...[
             FilledButton.tonalIcon(
               onPressed: _copy,
               icon: const CampusIcon(CampusIcons.copy),
               label: const Text('复制邀请卡'),
             ),
+            FilledButton.tonalIcon(
+              onPressed: _share,
+              icon: const CampusIcon(CampusIcons.share),
+              label: const Text('分享一起看邀请'),
+            ),
+          ],
           TextButton.icon(
             onPressed: () {
               _text.clear();

@@ -129,6 +129,115 @@ void registerLifecycleTests() {
       await flow.close(tester);
     });
 
+    testWidgets('继续播放的回执在退后台后到达，串行补一次暂停', (tester) async {
+      final flow = FlowFixture();
+      await flow.mount(tester);
+      await tester.tap(find.byTooltip('暂停'));
+      await tester.pumpAndSettle();
+      final pending = flow.engine.waitForToggle = Completer<void>();
+      await tester.tap(find.byTooltip('播放'));
+      await tester.pump();
+      expect(flow.engine.toggles, 2);
+      expect(flow.engine.state.playing, isFalse);
+      await _background(tester);
+      try {
+        expect(flow.engine.toggles, 2);
+        pending.complete();
+        await tester.pump();
+        expect(flow.engine.toggles, 3);
+        expect(flow.engine.state.playing, isFalse);
+      } finally {
+        await _foreground(tester);
+      }
+      expect(flow.engine.state.playing, isFalse);
+      expect(flow.awake.last, isFalse);
+      await flow.close(tester);
+    });
+
+    for (final rejected in [false, true]) {
+      testWidgets('播放超时后后台收到迟到的播放事件，${rejected ? '暂停失败不循环重试' : '重复事件只补一次暂停'}', (tester) async {
+        final flow = FlowFixture();
+        await flow.mount(tester);
+        await tester.tap(find.byTooltip('暂停'));
+        await tester.pumpAndSettle();
+        final pending = flow.engine.waitForToggle = Completer<void>();
+        await tester.tap(find.byTooltip('播放'));
+        await tester.pump();
+        await _background(tester);
+        try {
+          pending.completeError(TimeoutException('等待播放超时'));
+          await tester.pump();
+          expect(flow.engine.toggles, 2);
+          expect(flow.engine.state.playing, isFalse);
+          final pause = flow.engine.waitForToggle = Completer<void>();
+          flow.engine.reportPlaying(true);
+          await tester.pump();
+          expect(flow.engine.toggles, 3);
+          flow.engine.reportPlaying(true);
+          await tester.pump();
+          if (rejected) {
+            pause.completeError(TimeoutException('等待暂停超时'));
+          } else {
+            pause.complete();
+          }
+          await tester.pump();
+          flow.engine.buffering.add(true);
+          await tester.pump();
+          expect(flow.engine.toggles, 3);
+          expect(flow.engine.state.playing, rejected);
+        } finally {
+          await _foreground(tester);
+          await flow.close(tester);
+        }
+      });
+    }
+
+    testWidgets('播放排在跳转之后，跨前后台的旧命令不再启动内核', (tester) async {
+      final flow = FlowFixture();
+      await flow.mount(tester);
+      await tester.tap(find.byTooltip('暂停'));
+      await tester.pumpAndSettle();
+      final pending = flow.engine.waitForSeek = Completer<void>();
+      await tester.tap(find.byType(Slider));
+      await tester.pump();
+      expect(flow.engine.seeks, hasLength(1));
+      await tester.tap(find.byTooltip('播放'));
+      await tester.pump();
+      await _background(tester);
+      await _foreground(tester);
+      pending.complete();
+      await tester.pumpAndSettle();
+      expect(flow.engine.toggles, 1);
+      expect(flow.engine.state.playing, isFalse);
+      await tester.tap(find.byTooltip('播放'));
+      await tester.pump();
+      expect(flow.engine.state.playing, isTrue);
+      await flow.close(tester);
+    });
+
+    for (final reject in [false, true]) {
+      testWidgets('切集等待期间切后台再返回，${reject ? '失败回退原集' : '新集准备完毕'}仍保持暂停', (tester) async {
+        final flow = FlowFixture();
+        await flow.mount(tester);
+        final old = flow.engine;
+        final pending = flow.waitForSource = Completer<void>();
+        await tester.tap(find.byTooltip('下一集'));
+        await tester.pump();
+        expect(flow.resolved, ['a/ep1', 'a/ep2']);
+        await _background(tester);
+        await _foreground(tester);
+        flow.reject = reject;
+        pending.complete();
+        await tester.pumpAndSettle();
+        final active = reject ? old : flow.engine;
+        expect(active.disposed, isFalse);
+        expect(active.currentUri, endsWith(reject ? 'a/ep1' : 'a/ep2'));
+        expect(active.state.playing, isFalse);
+        expect(flow.awake.last, isFalse);
+        await flow.close(tester);
+      });
+    }
+
     testWidgets('离开前台时不广播暂停，忽略远端播放，返回后只响应新指令', (tester) async {
       final flow = FlowFixture();
       final room = _Room();

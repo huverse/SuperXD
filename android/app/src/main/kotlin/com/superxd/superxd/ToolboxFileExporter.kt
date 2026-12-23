@@ -30,6 +30,11 @@ class ToolboxFileExporter(private val activity: Activity) : MethodChannel.Method
             "application/x-sxdsidecar" to "sxdsidecar")
         // 一次性导出只放行图片、PDF、压缩包与漫画备份。
         private val externalMimes = setOf("image/jpeg", "image/png", "image/webp", "application/pdf", "application/zip", "application/x-tachibk", "application/x-sxdsidecar")
+        private val animeExtensions = mapOf("video/mp4" to "mp4", "application/zip" to "zip",
+            "application/json" to "json", "application/xml" to "xml", "application/x-subrip" to "srt",
+            "text/vtt" to "vtt", "text/x-ssa" to "ass")
+        private val animeSource = Regex("""toolbox/anime/(downloads/[a-f0-9]{64}/(video\.mp4|subtitle\.(srt|vtt|ass))|cache/export_[A-Za-z0-9]{6}/((backup|hls)\.zip|danmaku\.(json|xml)))""")
+        private val animeName = Regex("""Anime_[a-f0-9]{32}\.[a-z0-9]+""")
         // 一次性导出的文件名：不得含路径分隔符、冒号与控制字符，不得以点开头（隐藏文件），64 字以内且带扩展名。
         private val externalName = Regex("^[^./\\\\:\\p{Cntrl}][^/\\\\:\\p{Cntrl}]{0,63}$")
     }
@@ -61,6 +66,37 @@ class ToolboxFileExporter(private val activity: Activity) : MethodChannel.Method
                     require(mime in externalMimes && extensions[mime] == filename.substringAfterLast('.'))
                     dispatch(Export(source, filename, mime, result))
                 }
+                "publishAnime" -> {
+                    // 单独核对动漫成品和本轮导出缓存，不向通用下载或一次性导出开放动漫目录。
+                    val raw = requireNotNull(call.argument<String>("source"))
+                    val filename = requireNotNull(call.argument<String>("filename"))
+                    val mime = requireNotNull(call.argument<String>("mimeType"))
+                    val root = activity.filesDir.canonicalFile
+                    val prefix = requireNotNull(listOf(activity.filesDir.path + "/", root.path + "/").firstOrNull { raw.startsWith(it) })
+                    val relative = raw.substring(prefix.length)
+                    require(relative.matches(animeSource) && filename.matches(animeName))
+                    val source = File(root, relative)
+                    require(File(raw).canonicalFile == source && source.isFile && source.length() > 0)
+                    require(animeExtensions[mime] == source.extension && source.extension == filename.substringAfterLast('.'))
+                    dispatch(Export(source, filename, mime, result))
+                }
+                "shareText" -> {
+                    val text = (call.arguments as? Map<*, *>)?.get("text") as? String
+                    if (text == null || text.length > 16 * 1024 || text.isBlank() || text.toByteArray(Charsets.UTF_8).size > 16 * 1024 ||
+                        activity.isFinishing || activity.isDestroyed || !activity.hasWindowFocus()) {
+                        result.success(false)
+                        return
+                    }
+                    val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+                    val opened = try {
+                        activity.startActivity(Intent.createChooser(send, "分享文本"))
+                        true
+                    } catch (error: RuntimeException) {
+                        logFailure("shareText", error)
+                        false
+                    }
+                    result.success(opened)
+                }
                 "shareImage" -> {
                     // 只授权这一张临时页。沿用日历导出的只读缓存根，不扩大 FileProvider 范围。
                     val root = File(activity.cacheDir.canonicalFile, "calendar_export/manga_share")
@@ -90,9 +126,14 @@ class ToolboxFileExporter(private val activity: Activity) : MethodChannel.Method
                 else -> result.notImplemented()
             }
         } catch (error: Exception) {
-            Log.e("ToolboxFiles", "action=${call.method}", error)
+            logFailure(call.method, error)
             result.error("FILE_OPERATION", "文件操作未完成", null)
         }
+    }
+
+    // 系统错误消息可能包含私有文件路径或 Intent 内容，只保留类型和堆栈。
+    private fun logFailure(action: String, error: Throwable) {
+        Log.e("ToolboxFiles", "action=$action errorType=${error.javaClass.simpleName}\n${error.stackTrace.joinToString("\n")}")
     }
 
     private fun dispatch(export: Export) = executor.execute { publishMedia(export) }
@@ -131,10 +172,10 @@ class ToolboxFileExporter(private val activity: Activity) : MethodChannel.Method
             val uri = created
             main.post { export.result.success(uri.toString()) }
         } catch (error: Throwable) {
-            Log.e("ToolboxFiles", "action=publish", error)
+            logFailure("publish", error)
             created?.let { uri ->
                 try { resolver.delete(uri, null, null) }
-                catch (cleanup: Exception) { Log.e("ToolboxFiles", "action=cleanup", cleanup) }
+                catch (cleanup: Exception) { logFailure("cleanup", cleanup) }
             }
             main.post { export.result.error("SAVE_FAILED", "保存失败，请重试", null) }
         }

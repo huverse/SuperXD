@@ -10,6 +10,7 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_ohos_media_engine.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_shader_assets.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 import 'package:superxd/toolbox/cinema/cinema_poster.dart';
@@ -24,6 +25,7 @@ Future<void> showAnimePlayerOptions(
   required DateTime? sleepUntil,
   ValueListenable<AnimeShaderPreset>? activePreset,
   Future<void> Function()? onExternal,
+  Future<void> Function()? onCast,
   Future<bool> Function(Uint8List png)? savePng,
 }) async {
   final kind = await showCampusSheet<CinemaEngineKind>(
@@ -36,6 +38,7 @@ Future<void> showAnimePlayerOptions(
       onSleep: onSleep,
       sleepUntil: sleepUntil,
       onExternal: onExternal,
+      onCast: onCast,
       savePng: savePng,
     ),
   );
@@ -51,6 +54,7 @@ class _Options extends StatefulWidget {
     required this.onSleep,
     required this.sleepUntil,
     required this.onExternal,
+    required this.onCast,
     required this.savePng,
   });
 
@@ -60,7 +64,7 @@ class _Options extends StatefulWidget {
   final Future<bool> Function(AnimeShaderPreset) onPreset;
   final ValueChanged<Duration?> onSleep;
   final DateTime? sleepUntil;
-  final Future<void> Function()? onExternal;
+  final Future<void> Function()? onExternal, onCast;
   final Future<bool> Function(Uint8List png)? savePng;
 
   @override
@@ -242,6 +246,24 @@ class _OptionsState extends State<_Options> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text('播放设置', style: Theme.of(context).textTheme.titleLarge),
+        if (widget.onCast case final cast?)
+          _section('设备', [
+            _button('投屏 / 外播', CampusIcons.swapDevice, () => _run(_Action.external, cast),
+                loading: _busy == _Action.external),
+          ]),
+        if (_player case final AnimeOhosMediaEngine engine)
+          ValueListenableBuilder<AnimeResolutionState>(
+            valueListenable: engine.resolution,
+            builder: (_, state, _) => _section('系统硬件超分（AVPlayer API 18+）', [
+              if (!state.supported)
+                const Text('当前设备或视频不支持')
+              else
+                for (final enabled in [true, false])
+                  _button(enabled ? '开启' : '关闭', CampusIcons.parse,
+                      () => _run(_Action.preset, () => engine.setSuperResolution(enabled)),
+                      selected: state.enabled == enabled),
+            ], action: _Action.preset),
+          ),
         if (cinemaSupportsMpv) ...[
           _section('播放内核', [
             for (final kind in cinemaAvailableEngines)

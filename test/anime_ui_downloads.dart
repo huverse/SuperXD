@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+import 'package:superxd/domain/anime_export.dart';
 import 'package:superxd/domain/anime_kazumi_rule.dart' as rule;
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
@@ -116,7 +117,7 @@ AnimeDownloadItem _task(
   needsSource: needsSource,
 );
 
-class _Queue extends Fake implements AnimeWorkspacePort, AnimeDownloadsPort {
+class _Queue extends Fake implements AnimeWorkspacePort, AnimeDownloadsPort, AnimeExportPort {
   _Queue(this.downloadTasks);
   final _events = StreamController<void>.broadcast();
   final actions = <String>[];
@@ -125,6 +126,17 @@ class _Queue extends Fake implements AnimeWorkspacePort, AnimeDownloadsPort {
   AnimeSettings stored = const AnimeSettings();
   Completer<String?>? verification;
   Completer<void>? pausing;
+  final choices = Completer<List<AnimeExportKind>>();
+
+  @override
+  Future<List<AnimeExportKind>> exportChoices(String taskKey) => choices.future;
+
+  @override
+  Future<bool> exportEpisode(String taskKey, AnimeExportKind kind, {required bool Function() current}) async {
+    if (!current()) return false;
+    actions.add('export/$taskKey/${kind.name}');
+    return true;
+  }
 
   @override
   List<AnimeDownloadItem> downloadTasks;
@@ -246,6 +258,23 @@ void _downloadTest(
 void main() => downloadsTests();
 
 void downloadsTests() {
+  _downloadTest('导出选项跨帧返回时保留分集菜单锚点，选择后只导出指定文件', [
+    _task(1, AnimeDownloadState.completed),
+  ], (tester, queue) async {
+    await _press(tester, find.byTooltip('分集操作'));
+    await tester.tap(find.text('导出到本地文件'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(queue.actions, isEmpty);
+    queue.choices.complete([AnimeExportKind.mp4, AnimeExportKind.danmakuXml]);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('视频 MP4'), findsOneWidget);
+    await _press(tester, find.text('弹幕 XML'));
+    expect(queue.actions, ['export/task1/danmakuXml']);
+    expect(find.text('已导出到本地文件'), findsOneWidget);
+  });
+
   testWidgets('真实队列和离线存储经页面重试、校验播放、确认删除并归还配额', (tester) async {
     final root = Directory.systemTemp.createTempSync('anime-ui-offline-');
     addTearDown(() => root.delete(recursive: true));

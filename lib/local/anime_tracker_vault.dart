@@ -96,10 +96,10 @@ typedef AnimeTrackerPendingAuth = ({String stateHash, String verifier, String cl
 
 abstract interface class AnimeTrackerVault {
   Future<AnimeTrackerTokenRecord?> read();
-  Future<void> save(AnimeTrackerTokenRecord record);
+  Future<void> save(AnimeTrackerTokenRecord record, {void Function()? beforeCommit});
   Future<bool> replaceIfCurrent(AnimeTrackerTokenRecord before, AnimeTrackerTokenRecord after);
   Future<void> savePending(AnimeTrackerPendingAuth pending);
-  Future<AnimeTrackerPendingAuth?> takePending();
+  Future<AnimeTrackerPendingAuth?> takePending({String? matchingStateHash});
   Future<void> discardPending();
   Future<String?> readIntent(String username);
   Future<bool> compareAndSetIntent(String username, String? before, String? after);
@@ -195,11 +195,12 @@ abstract base class _TrackerVault implements AnimeTrackerVault {
   Future<AnimeTrackerTokenRecord?> read() => _lock.synchronized(() async => (await _load()).account);
 
   @override
-  Future<void> save(AnimeTrackerTokenRecord record) => _lock.synchronized(() async {
+  Future<void> save(AnimeTrackerTokenRecord record, {void Function()? beforeCommit}) => _lock.synchronized(() async {
     final state = await _load();
     if (state.intent != null && state.account?.username != record.username) {
       throw StateError('切换账号前请核对待推送记录');
     }
+    beforeCommit?.call();
     await _store(state..account = record);
   });
 
@@ -221,9 +222,10 @@ abstract base class _TrackerVault implements AnimeTrackerVault {
   });
 
   @override
-  Future<AnimeTrackerPendingAuth?> takePending() => _lock.synchronized(() async {
+  Future<AnimeTrackerPendingAuth?> takePending({String? matchingStateHash}) => _lock.synchronized(() async {
     final state = await _load();
     final pending = state.pending;
+    if (matchingStateHash != null && pending?.stateHash != matchingStateHash) return null;
     if (pending != null) await _store(state..pending = null);
     return pending;
   });

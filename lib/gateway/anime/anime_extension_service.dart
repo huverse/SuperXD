@@ -5,6 +5,8 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:superxd/domain/anime_kazumi_rule.dart';
+import 'package:superxd/domain/anime_plugin_models.dart';
+import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_crypto.dart';
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
@@ -273,6 +275,7 @@ final class AnimeExtensionService {
     required this._store,
     required this.appBuild,
     required this._verify,
+    this._repositoryIndex,
     http.Client? client,
     this.onBeforeRequest,
     DateTime Function()? now,
@@ -282,6 +285,7 @@ final class AnimeExtensionService {
            : CampusHttp('animeExtensions', client: client);
 
   final AnimePluginStore _store;
+  final AnimeWorkspacePort? _repositoryIndex;
   final int appBuild;
   final AnimeEnvelopeVerifier _verify;
   final DateTime Function() _now;
@@ -368,11 +372,37 @@ final class AnimeExtensionService {
     final registry = _Registry(
       data.isEmpty ? {'format': 1, 'repos': <String, Object?>{}, 'rules': <String, Object?>{}} : data,
     );
-    // 进程若中断在目录和槽位两次原子提交之间，先重放撤回，再允许任何查询或启用。
-    if (data.containsKey('revocations')) await _revoke(registry, _object(data['revocations']));
+    await _finishCommit(registry, data);
     _checkOpen();
     return action(registry);
   });
+
+  AnimeWorkspacePort get _index => _repositoryIndex ?? (throw StateError('未配置动漫仓库列表'));
+
+  Future<List<AnimePluginRepo>> listRepositories() => _run((_) => _index.listPluginRepos());
+
+  // 身份、目录和待办一次原子替换。进程中断后，任何查询或启用都先重放撤回和登记。
+  Future<void> _finishCommit(_Registry registry, _Json data) async {
+    if (!data.containsKey('revocations') && !data.containsKey('registration')) return;
+    if (data.containsKey('revocations')) await _revoke(registry, _object(data['revocations']));
+    if (data.containsKey('registration')) {
+      final repo = AnimePluginRepo.fromJson(_object(data['registration']));
+      final row = _object(registry.repos[_id(repo.repoId)]);
+      if (!row.containsKey('pin') || repo.trust == AnimeExtensionTrust.userImported ||
+          repo.pinnedPublicKey != AnimeRepoKey._read(row['pin'])?.publicKey) {
+        throw _invalid;
+      }
+      // SQLite 可能已提交，回读后只补缺失项，不覆盖同名仓库。
+      final existing = (await _index.listPluginRepos()).where((item) => item.repoId == repo.repoId).firstOrNull;
+      if (existing == null) {
+        await _index.savePluginRepo(repo);
+      } else if (existing.url != repo.url || existing.trust != repo.trust ||
+          existing.pinnedPublicKey != repo.pinnedPublicKey) {
+        throw StateError('仓库登记冲突');
+      }
+    }
+    await _store.writeRegistry(registry.json);
+  }
 
   Future<void> _revoke(_Registry registry, _Json intent) async {
     final repo = _id(intent['repo']);
@@ -398,7 +428,6 @@ final class AnimeExtensionService {
       }
       await _store.withdrawAll(id, revoked, repoId: repo);
     }
-    await _store.writeRegistry(registry.json);
   }
 
   Future<_Catalog> _open(String repoId, Uint8List bytes, AnimeRepoKey? key) async {
@@ -429,6 +458,7 @@ final class AnimeExtensionService {
     String repoId,
     Uint8List envelope, {
     AnimeRepoKey? pinnedKey,
+    AnimePluginRepo? registration,
     void Function(AnimeRepoKey?)? checkIdentity,
   }) async {
     _id(repoId);
@@ -468,10 +498,24 @@ final class AnimeExtensionService {
         'repo': repoId,
         'versions': {for (final entry in catalog.withdrawn.entries) entry.key: entry.value.toList()},
       };
+      if (registration != null) {
+        if (registration.repoId != repoId || registration.trust == AnimeExtensionTrust.userImported ||
+            registration.pinnedPublicKey != key?.publicKey) {
+          throw _invalid;
+        }
+        if ((await _index.listPluginRepos()).any((item) => item.repoId == repoId)) {
+          throw StateError('同名仓库已存在');
+        }
+      }
+      final data = {
+        ...registry.json,
+        if (catalog.withdrawn.isNotEmpty) 'revocations': intent,
+        if (registration != null) 'registration': registration.toJson(),
+      };
       _checkOpen();
       checkIdentity?.call(key);
-      await _store.writeRegistry({...registry.json, if (catalog.withdrawn.isNotEmpty) 'revocations': intent});
-      if (catalog.withdrawn.isNotEmpty) await _revoke(registry, intent);
+      await _store.writeRegistry(data);
+      await _finishCommit(registry, data);
     });
   }
 
@@ -479,13 +523,16 @@ final class AnimeExtensionService {
     String repoId,
     Uri uri, {
     AnimeRepoKey? pinnedKey,
+    AnimePluginRepo? registration,
     void Function(AnimeRepoKey?)? checkIdentity,
   }) async {
     _id(repoId);
+    if (registration != null && registration.url != uri) throw _invalid;
     await refreshRepository(
       repoId,
       await _fetch(uri, _maxEnvelope),
       pinnedKey: pinnedKey,
+      registration: registration,
       checkIdentity: checkIdentity,
     );
   }

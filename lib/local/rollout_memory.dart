@@ -32,7 +32,8 @@ class FileRolloutMemory implements RolloutMemory {
   String? _targetsEtag;
   final _lock = Lock();
 
-  static Future<FileRolloutMemory> open(File file) async {
+  static Future<FileRolloutMemory> open(File file, {bool readOnly = false}) async {
+    final target = readOnly ? null : file;
     try {
       if (await file.exists()) {
         final json = jsonDecode(await file.readAsString());
@@ -47,15 +48,15 @@ class FileRolloutMemory implements RolloutMemory {
               final Object targets => _tryTargets(targets),
               null => null,
             };
-            return FileRolloutMemory._(file, installId, decodeRolloutConfig(config), fetchedAt, etag, subject, level, joined.cast<String>(), targets, targets == null ? null : _etagOf(json['targetsEtag']));
+            return FileRolloutMemory._(target, installId, decodeRolloutConfig(config), fetchedAt, etag, subject, level, joined.cast<String>(), targets, targets == null ? null : _etagOf(json['targetsEtag']));
           }
-          return FileRolloutMemory._(file, installId, decodeRolloutConfig(config), fetchedAt, etag);
+          return FileRolloutMemory._(target, installId, decodeRolloutConfig(config), fetchedAt, etag);
         }
       }
     } catch (error, stack) {
       campusLog('[Rollouts] action=memory_read errorType=${error.runtimeType}\n$stack');
     }
-    final memory = FileRolloutMemory._(file, base64UrlNoPad(secureRandomBytes(16)), RolloutConfig.empty, null, null);
+    final memory = FileRolloutMemory._(target, base64UrlNoPad(secureRandomBytes(16)), RolloutConfig.empty, null, null);
     await memory._write();
     return memory;
   }

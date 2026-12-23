@@ -26,6 +26,7 @@ class MainActivity : FlutterActivity() {
     private var forwardedOAuth = false
     private var mangaChallenge: MangaChallengeBridge? = null
     private var animeResolve: AnimeMediaResolveBridge? = null
+    private val animeCast = AnimeCastBridge(this)
     private var mangaFiles: MangaFilePicker? = null
     private var mangaStorage: MangaExternalStorage? = null
 
@@ -62,6 +63,8 @@ class MainActivity : FlutterActivity() {
         animeResolve = AnimeMediaResolveBridge(this)
         MethodChannel(messenger, "superxd/anime_resolve")
             .setMethodCallHandler(animeResolve)
+        MethodChannel(messenger, "superxd/anime_cast")
+            .setMethodCallHandler(animeCast)
         mangaFiles = MangaFilePicker(this)
         MethodChannel(messenger, "superxd/manga_files")
             .setMethodCallHandler(mangaFiles)
@@ -138,12 +141,14 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         animeResolve?.onResume()
+        animeCast.onResume()
         mangaOAuth.markActive()
         resumeSurfaceGuard?.onResume()
     }
 
     override fun onPause() {
         animeResolve?.onPause()
+        animeCast.onPause()
         // 须在 super.onPause() 前发起异步尾帧抓取，确保 Surface 仍存活。
         resumeSurfaceGuard?.onPause()
         super.onPause()
@@ -184,6 +189,7 @@ class MainActivity : FlutterActivity() {
         mangaOAuth.close()
         mangaChallenge?.close()
         animeResolve?.onPause()
+        animeCast.onPause()
         mangaFiles?.close()
         mangaStorage?.close()
         resumeSurfaceGuard?.close()

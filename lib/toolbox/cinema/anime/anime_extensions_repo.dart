@@ -24,11 +24,12 @@ String animeRepoFingerprint(String publicKey) {
   return [for (var i = 0; i < digest.length; i += 8) digest.substring(i, i + 8)].join(' ');
 }
 
-Future<AnimeRepoSubmission?> showAnimeAddRepoSheet(BuildContext context) =>
-    showCampusSheet<AnimeRepoSubmission>(context: context, builder: (_) => const _AddRepoSheet());
+Future<AnimeRepoSubmission?> showAnimeAddRepoSheet(BuildContext context, {AnimeAddRepoLink? link}) =>
+    showCampusSheet<AnimeRepoSubmission>(context: context, builder: (_) => _AddRepoSheet(link));
 
 class _AddRepoSheet extends StatefulWidget {
-  const _AddRepoSheet();
+  const _AddRepoSheet(this.link);
+  final AnimeAddRepoLink? link;
 
   @override
   State<_AddRepoSheet> createState() => _AddRepoSheetState();
@@ -38,7 +39,7 @@ class _AddRepoSheetState extends State<_AddRepoSheet> {
   static final _repoPattern = RegExp(r'^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$');
   static final _keyPattern = RegExp(r'^[a-z0-9][a-z0-9._-]{0,31}$');
   final _id = TextEditingController();
-  final _url = TextEditingController();
+  late final _url = TextEditingController(text: widget.link?.url.toString());
   final _keyId = TextEditingController();
   final _key = TextEditingController();
   bool _thirdParty = true;
@@ -68,6 +69,12 @@ class _AddRepoSheetState extends State<_AddRepoSheet> {
     }
     if (key != null && tryDecodeBase64UrlNoPad(key, length: 32) == null) {
       showCampusToast(context, '请填写无填充的 Base64url 格式 Ed25519 公钥');
+      return;
+    }
+    final expected = widget.link?.fingerprint;
+    if (expected != null &&
+        (key == null || animeRepoFingerprint(key).replaceAll(' ', '').toUpperCase() != expected)) {
+      showCampusToast(context, '公钥指纹与链接不符');
       return;
     }
 
@@ -119,6 +126,7 @@ class _AddRepoSheetState extends State<_AddRepoSheet> {
         padding: EdgeInsets.only(top: campusFieldGap(context)),
         child: TextField(
           controller: controller,
+          readOnly: controller == _url && widget.link != null,
           textDirection: TextDirection.ltr,
           autocorrect: false,
           enableSuggestions: false,
@@ -154,12 +162,15 @@ class _AddRepoSheetState extends State<_AddRepoSheet> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                CampusSegmented<bool>(
-                  values: const [true, false],
-                  label: (thirdParty) => thirdParty ? '第三方' : '官方',
-                  selected: _thirdParty,
-                  onSelected: (thirdParty) => setState(() => _thirdParty = thirdParty),
-                ),
+                if (widget.link?.fingerprint case final fingerprint?)
+                  Text('链接中的 SHA-256 指纹\n$fingerprint')
+                else
+                  CampusSegmented<bool>(
+                    values: const [true, false],
+                    label: (thirdParty) => thirdParty ? '第三方' : '官方',
+                    selected: _thirdParty,
+                    onSelected: (thirdParty) => setState(() => _thirdParty = thirdParty),
+                  ),
                 _field(_id, '仓库 ID'),
                 _field(_url, '目录 URL', hint: 'https://', last: !_thirdParty),
                 if (_thirdParty) ...[

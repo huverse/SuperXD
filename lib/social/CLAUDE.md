@@ -26,7 +26,7 @@
   - 好友换了设备：核对好友列表时把 movedFrom 指着本机好友的改挂过来、确认提示，再给它发一条 profile（自己的昵称，失败只记日志）；收到不认识的发件人先核对一次；发送被拒 NOT_FRIEND 先核对，改挂了的报 FRIEND_MOVED（点重发即到新设备），还在旧号上的才算已解除。收到 profile 只认好友、验签后改昵称。
   - enable 生成身份、保存昵称、挂到当前应用账号；disable 先删服务端设备再清本机（中转已不认这台设备、或已被别的手机接管时照样清本机）。
   - 签名请求都经 _authorized：中转回 UNAUTHORIZED（从旧备份恢复、400 天不活跃被清、被别的手机接管）时重新挂账号一次再重放这一次，几个请求同时遇到时共用一次；挂账号得到在另一台手机上或账号没了就转状态、不重放。
-  - exportSystemCard / receiveSystemCard 是课表、视频与公开漫画书单的独立系统传输入口。只给一个有效私信好友加密签名，编码后最多 90 KiB，五分钟有效，验签并确认后才写入现有私信库。social_service_test.dart 覆盖篡改、重放、换账号及书单往返。面对面书单见 nearby_ui_test.dart。
+  - exportSystemCard / receiveSystemCard 支持课表、视频、公开书单、番单和一起看邀请。动漫私信、加密系统传输与蓝牙回归见 anime_social_share_card_test.dart。只给一个有效私信好友加密签名，编码后最多 90 KiB，五分钟有效，验签并确认后才写入现有私信库。social_service_test.dart 覆盖篡改、重放、换账号及书单往返。面对面书单见 nearby_ui_test.dart。
   - createInvite / redeem 扫码加好友；refresh 拉信箱、解密验签、入库后再确认删除；send / retry 发送卡片；removeFriend、setRemark、markRead、deleteMessage。
   - polling 为真时就绪后在前台持续长轮询（每次挂起 longPollWait 25 秒，有新消息立即返回），回到前台先拉一次并核对好友，进入后台不再发起；网络失败指数退避（2 秒起、上限 60 秒，实际等待在这一档的一半到整档之间随机，随机源可注入，[人工决策] 在 liveRetryDelay），空响应快于 5 秒时等满 5 秒防空转；断网与超时连续失败到 liveFailureLimit（5 次）那次才记一条错误，之前只记不算错误的一行（[人工决策] 在 liveFailureLimit）。应用里开启，测试关闭。页面不再自己定时拉取。
 

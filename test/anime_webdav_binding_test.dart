@@ -13,6 +13,7 @@ import 'package:superxd/domain/anime_kazumi_rule.dart' show AnimeKazumiRule, exp
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
 import 'package:superxd/gateway/anime/anime_webdav_sync.dart' as dav;
@@ -253,6 +254,51 @@ void main() {
     expect(await workspace.listShieldRules(), isEmpty);
     expect(server.version, 2);
     expect((await port.syncWebDav() as AnimeWebDavReport).status, AnimeWebDavStatus.upToDate);
+  });
+
+  test('无编号番单导入前核对同键旧番名，失败时整单不写入', () async {
+    const item = AnimeWatchListItem(title: '合成星河');
+    final list = AnimeWatchListShare(items: const [item]);
+    expect(await workspace.importWatchList(list), 1);
+    final id = (await workspace.listFollows()).single.subjectId;
+    await workspace.deleteFollow(id);
+    await workspace.upsertSubject(
+      AnimeSubject(subjectId: id, title: item.title, titleCn: 'C:/作品', updatedAt: _date),
+    );
+    final mixed = AnimeWatchListShare(items: const [AnimeWatchListItem(title: '合成星海', bangumiId: 42), item]);
+    await expectLater(workspace.importWatchList(mixed), throwsA(isA<AnimeSyncTitleException>()));
+    expect(await workspace.listFollows(), isEmpty);
+    expect(await workspace.loadSubject('bgm:42'), isNull);
+    expect((await workspace.readSyncState()).snapshot.localFollows, isEmpty);
+  });
+
+  test('旧番单坏标题在备份、恢复与同步时可定位，移除后恢复正常', () async {
+    await configure();
+    final key = await keys.generate();
+    final list = AnimeWatchListShare(items: const [AnimeWatchListItem(title: '合成星河')]);
+    expect(await workspace.importWatchList(list), 1);
+    final backup = await port.exportBackup(key.fingerprint);
+    final follow = (await workspace.listFollows()).single;
+    final id = follow.subjectId;
+    await workspace.upsertSubject(
+      AnimeSubject(subjectId: id, title: 'C:/作品', updatedAt: follow.updatedAt.add(const Duration(seconds: 1))),
+    );
+    final searchKey = id.split(':').last.substring(0, 8);
+    final blocked = throwsA(
+      isA<AnimeSyncTitleException>()
+          .having((e) => e.searchKey, '追番检索词', searchKey)
+          .having((e) => e.toString(), '不回显原文', isNot(contains('C:/作品'))),
+    );
+    await expectLater(port.exportBackup(key.fingerprint), blocked);
+    await expectLater(port.previewBackup(backup, key.fingerprint), blocked);
+    await expectLater(port.syncWebDav(), blocked);
+    expect(server.requests, isEmpty);
+    expect((await workspace.listFollows(AnimeFollowQuery(keyword: searchKey))).single.subjectId, id);
+    await workspace.deleteFollow(id);
+    final restore = await port.previewBackup(backup, key.fingerprint);
+    await restore();
+    expect((await workspace.readSyncState()).snapshot.localFollows.single.title, '合成星河');
+    expect((await port.syncWebDav() as AnimeWebDavReport).status, AnimeWebDavStatus.uploaded);
   });
 
   test('无网盘配置时本地加密备份可往返，损坏与过期覆盖确认均拒绝写入', () async {
