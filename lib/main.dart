@@ -387,6 +387,7 @@ void main() async {
       unawaited(excludeFromBackup(
         folders: [
           for (final folder in ['toolbox', 'backgroundDownloaderTaskRecords', 'backgroundDownloaderResumeData', 'backgroundDownloaderDatabase', 'font_packs', 'edu_plugins']) Directory(path.join(support.path, folder)),
+          Directory(path.join(support.path, 'toolbox', 'anime')),
           deviceOnly,
           Directory(path.join(socialDirectory, SocialSpaces.accountFolder)),
         ],

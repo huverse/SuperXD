@@ -106,7 +106,7 @@ void main() {
       final app = await claimAccountStore();
       addTearDown(app.disposeForTest);
       final autoSync = _RecordingAutoSync()..failure = StateError('合成失败');
-      final runner = _MangaRunner((ownership, keepGoing) async {
+      final runner = _MaintenanceRunner((ownership, keepGoing) async {
         expect(autoSync.started.isCompleted, isTrue);
         expect(keepGoing(), isTrue);
       });
@@ -117,6 +117,42 @@ void main() {
       app.attach(autoSync, policy: NetworkPreference(memory: FileNetworkModeMemory.memory(mode: NetworkMode.local)));
       expect(await forwardAutoSync(DateTime.now().add(const Duration(seconds: 20))), isTrue);
       expect(runner.runs, 1);
+    });
+
+    test('教务结束后才执行维护，各自核对策略，前一个消费者失败不阻断后一个', () async {
+      final app = await claimAccountStore();
+      addTearDown(app.disposeForTest);
+      final sync = _RecordingAutoSync();
+      addTearDown(sync.dispose);
+      late bool Function() previous;
+      var previousStillActive = true;
+      final manga = _MaintenanceRunner((_, keepGoing) async {
+        previous = keepGoing;
+        throw StateError('合成失败');
+      });
+      final anime = _MaintenanceRunner((_, _) async {
+        previousStillActive = previous();
+      }, consumer: BackgroundConsumerId.animeMaintenance);
+      app.registerRunner(manga);
+      app.registerRunner(anime);
+      app.attach(sync);
+      Future<bool> run() => forwardAutoSync(DateTime.now().add(const Duration(seconds: 20)));
+      final pending = run();
+      await sync.started.future.timeout(const Duration(seconds: 5));
+      expect((manga.runs, anime.runs), (0, 0));
+      sync.gate.complete();
+      expect(await pending, isTrue);
+      expect((manga.runs, manga.cancels, anime.runs), (1, 1, 1));
+      expect(previousStillActive, isFalse);
+      expect(logs.any((entry) => entry.contains('consumer=mangaMaintenance errorType=StateError')), isTrue);
+      app.attach(sync, policy: _AnimeOnlyPolicy());
+      expect(await run(), isTrue);
+      expect((manga.runs, anime.runs), (1, 2));
+      final local = NetworkPreference(memory: FileNetworkModeMemory.memory(mode: NetworkMode.local));
+      addTearDown(local.dispose);
+      app.attach(sync, policy: local);
+      expect(await run(), isTrue);
+      expect((manga.runs, anime.runs), (1, 2));
     });
   });
 
@@ -165,7 +201,7 @@ void main() {
       final owner = _Handle(onRelease: () => releaseGate.future);
       final started = Completer<void>();
       final cancelled = Completer<void>();
-      final runner = _MangaRunner((ownership, keepGoing) async {
+      final runner = _MaintenanceRunner((ownership, keepGoing) async {
         await ownership.openResource(() async => owner);
         started.complete();
         await cancelled.future;
@@ -191,7 +227,7 @@ void main() {
       releaseGate.complete();
       expect(await done, isTrue);
       expect(events.current, isTrue);
-      final next = _MangaRunner((ownership, keepGoing) async {
+      final next = _MaintenanceRunner((ownership, keepGoing) async {
         stop.send(true);
         await pumpEventQueue();
         expect(keepGoing(), isTrue);
@@ -522,6 +558,7 @@ void main() {
           openGateway: open, includeMaintenance: true);
         expect(await File(path.join(base.path, 'manga.db')).exists(), isFalse);
         expect(await base.exists(), manifest);
+        expect(await Directory(path.join(support.path, 'toolbox', 'anime')).exists(), isFalse);
       }
     });
 
@@ -543,7 +580,7 @@ void main() {
 
     test('无教务登录时独立跑漫画，跳过教务时完全不开账号库，开库失败也不阻断漫画', () async {
       final owner = _Handle();
-      final runner = _MangaRunner((ownership, keepGoing) async {
+      final runner = _MaintenanceRunner((ownership, keepGoing) async {
         expect(keepGoing(), isTrue);
         await ownership.openResource(() async => owner);
       });
@@ -575,7 +612,7 @@ void main() {
 
     test('预留 3 秒收尾，剩余不足最小执行单元或仅本机时不开漫画库', () async {
       agree();
-      final runner = _MangaRunner((_, _) async => fail('不能执行'), minimumBudget: const Duration(seconds: 2));
+      final runner = _MaintenanceRunner((_, _) async => fail('不能执行'), minimumBudget: const Duration(seconds: 2));
       Future<void> run(int seconds) => headlessAutoSync(
         DateTime.now().add(Duration(seconds: seconds)), support: support, openGateway: open, runners: [runner],
       );
@@ -597,7 +634,7 @@ void main() {
           await Future<void>.delayed(Duration.zero);
           active--;
         });
-        final runner = _MangaRunner((ownership, keepGoing) async {
+        final runner = _MaintenanceRunner((ownership, keepGoing) async {
           await ownership.openResource(() async {
             active++;
             if (active > peak) peak = active;
@@ -637,7 +674,7 @@ void main() {
       final owner = _Handle();
       final late = Completer<void>();
       final finished = Completer<bool>();
-      final runner = _MangaRunner((ownership, keepGoing) async {
+      final runner = _MaintenanceRunner((ownership, keepGoing) async {
         await ownership.openResource(() async => owner);
         await late.future;
         finished.complete(keepGoing());
@@ -980,15 +1017,20 @@ class _Handle implements BackgroundResourceOwner {
   }
 }
 
-class _MangaRunner implements BackgroundTaskRunner {
-  _MangaRunner(this.run, {this.minimumBudget = Duration.zero, this.onCancel});
+class _AnimeOnlyPolicy implements NetworkPolicy {
+  @override
+  bool allows(NetworkService service) => service == NetworkService.animeAuto;
+}
+
+class _MaintenanceRunner implements BackgroundTaskRunner {
+  _MaintenanceRunner(this.run, {this.consumer = BackgroundConsumerId.mangaMaintenance, this.minimumBudget = Duration.zero, this.onCancel});
   final Future<void> Function(BackgroundOwnershipCoordinator, bool Function()) run;
   final void Function()? onCancel;
   int runs = 0;
   int cancels = 0;
 
   @override
-  BackgroundConsumerId get consumer => BackgroundConsumerId.mangaMaintenance;
+  final BackgroundConsumerId consumer;
   @override
   final Duration minimumBudget;
 

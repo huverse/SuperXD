@@ -2,6 +2,10 @@
 
 - 教务网关组合 edu 和 local，实现 domain 端口 CampusGateway 并管理账号生命周期。对上层返回 GatewayResult，按类型把异常转为 GatewayCode。漫画工作区独立于教务账号，见下文。
 
+# 动漫工作区 anime
+
+- anime_gateway_workspace.dart 的 openAnimeGatewayWorkspace 组合设备级本地工作区与联网策略。allowsRequest 逐次核对动漫用途、用户主动操作与公网 HTTPS 来源，自动请求加查 animeAuto。打开与读写本地库不触网。见 anime_foundation_test.dart。
+
 # 漫画工作区 manga
 
 - manga_gateway_workspace.dart 的 openMangaGatewayWorkspace 组合本地工作区、安全存储、连接器和章节下载队列。先读本地源或已发布的离线章节，仅限已下载时禁止读页回落远端，仅手动重试的阅读请求可跳过单页缓存。清除数据同时清理凭据和工作区文件。MangaExternalStoragePort 由组合根注入，下载队列与本地源共用工作区的目录及物化缓存。

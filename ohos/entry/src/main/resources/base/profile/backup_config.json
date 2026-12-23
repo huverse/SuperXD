@@ -2,6 +2,7 @@
   "allowToBackupRestore": true,
   "excludes": [
     "/data/storage/el2/base/files/toolbox/",
+    "/data/storage/el2/base/files/toolbox/anime/",
     "/data/storage/el2/base/files/backgroundDownloaderTaskRecords/",
     "/data/storage/el2/base/files/backgroundDownloaderResumeData/",
     "/data/storage/el2/base/files/backgroundDownloaderDatabase/",
@@ -20,7 +21,9 @@
     "/data/storage/el2/database/rdb/social.db-dwr",
     "/data/storage/el2/database/rdb/social.db-compare",
     "/data/storage/el2/database/rdb/toolbox/",
+    "/data/storage/el2/database/rdb/toolbox/anime/",
     "/data/storage/el2/base/haps/entry/files/toolbox/",
+    "/data/storage/el2/base/haps/entry/files/toolbox/anime/",
     "/data/storage/el2/base/haps/entry/files/backgroundDownloaderTaskRecords/",
     "/data/storage/el2/base/haps/entry/files/backgroundDownloaderResumeData/",
     "/data/storage/el2/base/haps/entry/files/backgroundDownloaderDatabase/",

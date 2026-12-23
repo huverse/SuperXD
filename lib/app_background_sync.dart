@@ -345,10 +345,14 @@ BackgroundTaskRunner _headlessManga(Directory support, NetworkPolicy policy) {
 
 const _headlessRunnerFactories = [_headlessManga];
 
-// 仅本机时普通网络消费者全部跳过。含本机备份的消费者须使用同样受限的策略。
+// 教务已先单独执行。漫画本机备份须使用同样受限的策略。动漫到 A8 才注册需求与执行器。
 Iterable<BackgroundTaskRunner> _allowedRunners(Iterable<BackgroundTaskRunner> runners, NetworkPolicy policy) =>
-    runners.where((runner) => policy.allows(NetworkService.mangaAuto) ||
-        runner is MangaBackgroundRunner && !runner.network.allows(NetworkService.mangaAuto));
+    runners.where((runner) => switch (runner.consumer) {
+      BackgroundConsumerId.eduAutoSync => false,
+      BackgroundConsumerId.mangaMaintenance => policy.allows(NetworkService.mangaAuto) ||
+          runner is MangaBackgroundRunner && !runner.network.allows(NetworkService.mangaAuto),
+      BackgroundConsumerId.animeMaintenance => policy.allows(NetworkService.animeAuto),
+    });
 
 // 应用不在时自己跑一轮：路径与前台一致（iOS 的库在应用支持目录，iOS/鸿蒙日志与开发者设置在 device_only），没同意协议与政策时不联网；错误照样进本机错误记录。
 // 跑着跑着用户打开了应用（前台登记了端口）就在下一检查点让给前台，不让两份引擎同时动一个账号库、抢同一个教务会话。
@@ -525,7 +529,6 @@ class _ResourceScope implements BackgroundOwnershipCoordinator {
   Future<void> runAdditional(Iterable<BackgroundTaskRunner> runners, DateTime deadline, bool Function() keepGoing) async {
     final until = deadline.subtract(_stopGrace);
     for (final runner in runners) {
-      if (runner.consumer == BackgroundConsumerId.eduAutoSync) continue;
       if (released || !keepGoing()) break;
       final remaining = until.difference(DateTime.now());
       if (remaining <= Duration.zero || remaining < runner.minimumBudget) {
@@ -536,11 +539,14 @@ class _ResourceScope implements BackgroundOwnershipCoordinator {
       final timeout = Timer(remaining, stop);
       try {
         await track(() => runner.runIfDue(
-          deadline: until, keepGoing: () => !released && keepGoing() && DateTime.now().isBefore(until), ownership: this,
+          deadline: until,
+          keepGoing: () => identical(_running, runner) && !released && keepGoing() && DateTime.now().isBefore(until),
+          ownership: this,
         ));
-      } catch (_) {
-        stop();
-        rethrow;
+      } catch (error, stack) {
+        // 单个消费者失败只取消自己的在途请求。系统停止、索回与预算耗尽仍终止整轮。
+        _cancel(runner.cancel);
+        campusLog('[AutoSync] action=maintenance consumer=${runner.consumer.name} errorType=${error.runtimeType}\n$stack');
       } finally {
         timeout.cancel();
       }

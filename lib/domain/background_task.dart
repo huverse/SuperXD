@@ -1,5 +1,6 @@
 // [人工决策-2026-12-18 17:20:23] 7C 教务与漫画共用一个系统周期任务和交接入口，各自判定是否启用和到期。
-enum BackgroundConsumerId { eduAutoSync, mangaMaintenance }
+// [人工决策-2026-12-23 19:05:06] D8 为动漫维护预留同一调度入口，教务仍最先执行。
+enum BackgroundConsumerId { eduAutoSync, mangaMaintenance, animeMaintenance }
 
 class BackgroundDemand {
   const BackgroundDemand({

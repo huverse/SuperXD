@@ -4,6 +4,8 @@
     <exclude domain="sharedpref" path="FlutterSecureKeyStorage:superxd_credentials.xml" />
     <exclude domain="sharedpref" path="FlutterSecureStorage.xml" />
     <exclude domain="file" path="toolbox/" />
+    <!-- 动漫工作区在上面的 toolbox 内，数据库目录也按设备隔离，包含日志和共享内存文件。 -->
+    <exclude domain="root" path="databases/toolbox/anime/" />
     <exclude domain="file" path="backgroundDownloaderTaskRecords/" />
     <exclude domain="file" path="backgroundDownloaderResumeData/" />
     <exclude domain="file" path="backgroundDownloaderDatabase/" />

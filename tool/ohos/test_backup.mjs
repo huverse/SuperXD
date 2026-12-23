@@ -57,8 +57,23 @@ test('备份声明和恢复清理覆盖相同的本机数据，目录边界不�
     assert.equal(extension.isCoveredByStaticExcludes(base+suffix),false);
   }
   await extension.onRestoreEx({code: 1, name:'test'}, '');
-  const files = rules.filter(s => !s.endsWith('/preferences/') && !s.endsWith('/cache/')).map(s => s.replace(/\/$/,''));
-  assert.deepEqual(removed.filter(s => !s.includes('/preferences/')).sort(),files.sort());
+  // 恢复时按最外层目录清理，已随父目录删除的子目录不重复删。
+  const roots = rules
+    .filter(path => !path.endsWith('/preferences/') && !path.endsWith('/cache/'))
+    .filter(path => !rules.some(parent => parent !== path && parent.endsWith('/') && path.startsWith(parent)))
+    .map(path => path.replace(/\/$/, ''));
+  assert.deepEqual(removed.filter(path => !path.includes('/preferences/')).sort(), roots.sort());
+});
+
+test('动漫工作区的文件、RDB 和日志均由静态规则及恢复清理覆盖', async () => {
+  const database = '/data/storage/el2/database/rdb/toolbox/anime/';
+  const paths = [base + 'files/toolbox/anime/', base + 'haps/entry/files/toolbox/anime/', database];
+  for (const path of paths) assert.ok(rules.includes(path), path);
+  const {extension, removed} = fixture([...paths, database + 'anime.db', database + 'anime.db-wal']);
+  const audit = JSON.parse(await extension.onBackupEx(''));
+  assert.equal(audit.errorCode, 0);
+  await extension.onRestoreEx({code: 1, name: 'test'}, '');
+  for (const path of paths) assert.ok(removed.some(parent => path.startsWith(parent + '/')), path);
 });
 
 test('单项删除失败继续清理其他目录，并返回失败',async () => {
