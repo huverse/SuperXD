@@ -68,7 +68,7 @@ dependencies:
   barcode_widget: ^2.0.4
   webview_flutter: ^4.10.0
   webview_flutter_android: ^4.14.1
-  flutter_zxing: ^3.1.1
+  flutter_zxing: ^4.2.0
   wxscan: ^0.1.7
   camera: ^0.12.2
   package_info_plus: ^10.2.2
