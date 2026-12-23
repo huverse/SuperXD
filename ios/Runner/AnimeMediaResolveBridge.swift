@@ -4,9 +4,8 @@ import UIKit
 import WebKit
 
 // [人工决策-2026-12-23 19:05:06] 动漫只在前台用独立无痕窗口，只注入宿主内置观察脚本。
-@objc(SuperXDAnimeMediaResolveBridge)
 @MainActor
-final class AnimeMediaResolveBridge: NSObject, AnimeResolveRegistering {
+final class AnimeMediaResolveBridge {
   private var active: AnimeResolveSession?
 
   func register(messenger: FlutterBinaryMessenger) {
