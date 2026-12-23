@@ -3,6 +3,21 @@ import 'dart:convert';
 
 import 'package:superxd/domain/anime_danmaku_models.dart';
 
+/// 每个系统回调独立持有一次授权。灰度撤回后，即使重新开启也不能继续旧请求。
+final class AnimeOAuthAttempt {
+  AnimeOAuthAttempt(this._enabled);
+
+  final bool Function() _enabled;
+  final _cancelled = Completer<void>();
+
+  bool get active => !_cancelled.isCompleted && _enabled();
+  Future<void> get cancelled => _cancelled.future;
+
+  void cancel() {
+    if (!_cancelled.isCompleted) _cancelled.complete();
+  }
+}
+
 /// 同一工作区内的异步写入按发起顺序执行。前一次失败只交给原调用方。
 final class AnimeSyncLock {
   Future<void>? _tail;
@@ -86,14 +101,15 @@ final _privateText = RegExp(
   caseSensitive: false,
 );
 
+bool _validText(String value, int max, {bool empty = false, bool portable = true}) =>
+    value.length <= 2 * max &&
+    (empty || value.trim().isNotEmpty) &&
+    !_badControl.hasMatch(value) &&
+    value.runes.length <= max &&
+    (!portable || !_privateText.hasMatch(value));
+
 void _text(String value, int max, {bool empty = false, bool portable = true}) {
-  if (value.length > 2 * max ||
-      (!empty && value.trim().isEmpty) ||
-      _badControl.hasMatch(value) ||
-      value.runes.length > max ||
-      portable && _privateText.hasMatch(value)) {
-    throw _invalid;
-  }
+  if (!_validText(value, max, empty: empty, portable: portable)) throw _invalid;
 }
 
 final _identifier = RegExp(r'^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,191}$');
@@ -157,6 +173,16 @@ List<String> _tags(_Json row) {
   return tags.cast<String>();
 }
 
+/// 旧番名可能包含路径或凭据，只给出能在追番列表搜到的本机编号片段。
+final class AnimeSyncTitleException extends FormatException {
+  AnimeSyncTitleException(String subjectId)
+    : searchKey = _local.firstMatch(subjectId)?[1],
+      super('追番名称无法同步');
+
+  static final _local = RegExp(r'^local:(?:shared:)?([0-9a-f]{8})[0-9a-f-]{28,40}$');
+  final String? searchKey;
+}
+
 /// 本机手动追番保留稳定编号和名称，未关联的条目不能交给 Bangumi 推送。
 final class AnimeSyncLocalFollow extends _Follow<String> {
   AnimeSyncLocalFollow({
@@ -169,9 +195,11 @@ final class AnimeSyncLocalFollow extends _Follow<String> {
     super.tags,
   }) {
     _checkId(subjectId);
-    _text(title, 256);
+    if (!isPortableTitle(title)) throw AnimeSyncTitleException(subjectId);
     _checkPortable();
   }
+
+  static bool isPortableTitle(String title) => _validText(title, 256);
 
   final String title;
 

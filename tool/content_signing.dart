@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:superxd/device/anime_signed_verifier.dart';
 import 'package:superxd/device/edu_distribution_source.dart';
 import 'package:superxd/device/manga_signed_verifier.dart';
 
@@ -16,6 +17,10 @@ import 'package:superxd/domain/developer_note.dart';
 import 'package:superxd/domain/rollout.dart';
 import 'package:superxd/domain/edu_plugin.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/gateway/anime/anime_gateway_http.dart' show animePublicUri;
+import 'package:superxd/local/anime_plugin_package.dart' show animePluginByteLimit, validAnimePluginId;
+
+import 'anime_plugin_pack.dart' show parseAnimeMetadata, readAnimeFile;
 
 // 更新清单与开发者的话的签名与核对（人工决策见 lib/device/signed_content.dart）。release_manifest.dart、developer_notes.dart 用它签名；
 // 流水线签完再用它的 check-release、check-notes 按客户端源码里内置的公钥与客户端的解析代码验一遍，对不上就停。
@@ -28,6 +33,7 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 //   dart run tool/content_signing.dart check-cinema <cinema.json>
 //   dart run tool/content_signing.dart check-edu <catalog.json>
 //   dart run tool/content_signing.dart check-manga <catalog.json> [--third-party]
+//   PUB_HOSTED_URL=https://pub.dev dart run tool/content_signing.dart check-anime <catalog.json> [--third-party]
 //   dart run tool/content_signing.dart public-key <私钥.pem>      换钥时取新钥的公钥，写进 lib/device/signed_content.dart
 const releaseAbis = ['arm64-v8a', 'armeabi-v7a', 'x86_64'];
 
@@ -200,6 +206,16 @@ Future<void> main(List<String> args) async {
           'version=${result.catalog.version} plugins=${result.catalog.current.length} '
           'keyId=${result.signer.keyId} fingerprint=${result.signer.formattedFingerprint}',
         );
+      case ['check-anime', final path]:
+        final catalog = await checkAnimeCatalog(await readAnimeEnvelope(File(path)));
+        stdout.writeln('[AnimeCatalog] action=verify mode=official version=${catalog.version} plugins=${catalog.current.length}');
+      case ['check-anime', final path, '--third-party']:
+        final result = await inspectAnimeCatalog(await readAnimeEnvelope(File(path)));
+        stdout.writeln(
+          '[AnimeCatalog] action=verify mode=${result.official ? 'official' : 'third_party'} '
+          'version=${result.catalog.version} plugins=${result.catalog.current.length} '
+          'keyId=${result.signer.keyId} fingerprint=${result.signer.formattedFingerprint}',
+        );
       case ['check-edu', final path]:
         final source = RelayEduDistribution(const []);
         try {
@@ -211,7 +227,7 @@ Future<void> main(List<String> args) async {
       case ['public-key', final path]:
         stdout.writeln(await publicKeyOfSeed(seedFromPem(await File(path).readAsString())));
       default:
-        stderr.writeln('usage: dart run tool/content_signing.dart check-release <file> --channel <channel> | check-notes <file> | check-rollout <file> | check-flags <file> | check-cinema <file> | check-edu <file> | check-manga <file> [--third-party] | public-key <pem>');
+        stderr.writeln('usage: PUB_HOSTED_URL=https://pub.dev dart run tool/content_signing.dart check-release <file> --channel <channel> | check-notes <file> | check-rollout <file> | check-flags <file> | check-cinema <file> | check-edu <file> | check-manga <file> [--third-party] | check-anime <file> [--third-party] | public-key <pem>');
         exitCode = 64;
     }
   } on FormatException catch (error) {
@@ -227,4 +243,213 @@ Future<void> main(List<String> args) async {
     stderr.writeln('[ContentSigning] failed errorType=CinemaRuleException reason=${error.message}');
     exitCode = 1;
   }
+}
+
+const _animeLimit = 2 << 20;
+const _badCatalog = FormatException('动漫目录格式无效');
+typedef _Row = Map<String, Object?>;
+
+Future<Uint8List> readAnimeEnvelope(File file) async {
+  try {
+    return await readAnimeFile(file, _animeLimit);
+  } on FileSystemException {
+    throw const FormatException('无法读取动漫目录文件');
+  }
+}
+
+_Row _animeJson(Uint8List bytes) {
+  try {
+    final value = jsonDecode(utf8.decode(bytes));
+    if (value is _Row) return value;
+  } on FormatException {
+    // 解析错误中可能含外部提供的原文。
+  }
+  throw _badCatalog;
+}
+
+_Row _animeEnvelope(Uint8List bytes) {
+  if (bytes.isEmpty || bytes.first == 0xef || bytes.length > _animeLimit) throw _badCatalog;
+  return _animeJson(bytes);
+}
+
+DateTime _animeTime(Object? raw) {
+  if (raw is! String || !RegExp(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$').hasMatch(raw)) {
+    throw _badCatalog;
+  }
+  final value = DateTime.tryParse(raw);
+  if (value == null || !raw.startsWith(value.toIso8601String().substring(0, 19))) throw _badCatalog;
+  return value;
+}
+
+bool _isHash(Object? value) => value is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(value);
+
+void _animeAssets(_Row row) {
+  final url = row['url'];
+  final size = row['size'];
+  final build = row['minAppBuild'] ?? 0;
+  final uri = url is String ? animePublicUri(url) : null;
+  if (uri == null ||
+      uri.hasQuery ||
+      !_isHash(row['sha256']) ||
+      size is! int ||
+      size < 1 ||
+      size > animePluginByteLimit ||
+      build is! int ||
+      build < 0 ||
+      build > 0x7fffffff) {
+    throw _badCatalog;
+  }
+  if (row.containsKey('iconUrl') || row.containsKey('iconSha256')) {
+    final hash = row['iconSha256'];
+    final icon = row['iconUrl'];
+    if (!_isHash(hash) ||
+        icon is! String ||
+        !{'png', 'webp'}.any((ext) => uri.resolve('../icons/$hash.$ext').toString() == icon)) {
+      throw _badCatalog;
+    }
+  }
+}
+
+MangaPluginVersion animeSemver(Map<String, Object?> row) {
+  try {
+    return MangaPluginVersion.parse(row.containsKey('semver') ? row['semver'] : "${row['version']}.0.0");
+  } on FormatException {
+    throw const FormatException('动漫扩展的 semver 无效');
+  }
+}
+
+// 应用内的 _Catalog 仅在 AnimeExtensionService 写仓库时可用。命令行只读解析相同字段，
+// 同时保留客户端不存储的签发说明、图标和跨期最高版。真实安装与撤回见工具链测试。
+final class AnimeExtensionCatalog {
+  AnimeExtensionCatalog._(this.repoId, this.version);
+  final String repoId;
+  final int version;
+  final plugins = <_Row>[];
+  final current = <String, _Row>{};
+  final latest = <String, _Row>{};
+
+  static AnimeExtensionCatalog decode(Uint8List payload, {bool allowExpired = false}) {
+    if (payload.length > 1 << 20) throw _badCatalog;
+    final data = _animeJson(payload);
+    final repo = data['repoId'];
+    final version = data['version'];
+    final entries = data['plugins'];
+    final history = data['history'] ?? const [];
+    if (data['format'] is! int ||
+        data['format'] != 1 ||
+        repo is! String ||
+        !validAnimePluginId(repo) ||
+        version is! int ||
+        version <= 0 ||
+        version > 0x1fffffffffffff ||
+        entries is! List<Object?> ||
+        entries.length > 200 ||
+        history is! List<Object?> ||
+        history.length > 1024) {
+      throw _badCatalog;
+    }
+    final now = DateTime.now().toUtc();
+    final published = _animeTime(data['publishedAt']);
+    final expiry = data['expiresAt'] == null ? null : _animeTime(data['expiresAt']);
+    if (published.isAfter(now.add(const Duration(minutes: 5))) ||
+        expiry != null && (!expiry.isAfter(published) || !allowExpired && !expiry.isAfter(now))) {
+      throw const FormatException('动漫目录不在有效期内');
+    }
+    final catalog = AnimeExtensionCatalog._(repo, version);
+    final seen = <(String, int)>{};
+    final absent = <String>{};
+    for (final (index, row) in [...entries, ...history].indexed) {
+      if (row is! _Row) throw _badCatalog;
+      final id = row['id'];
+      final number = row['version'];
+      if (id is! String ||
+          !validAnimePluginId(id) ||
+          number is! int ||
+          number < 1 ||
+          number > 0x7fffffff ||
+          !seen.add((id, number))) {
+        throw _badCatalog;
+      }
+      final prior = catalog.latest[id];
+      final newer = prior == null || number > (prior['version'] as int);
+      animeSemver(row);
+      if (index >= entries.length) {
+        if (!newer ||
+            !absent.add(id) ||
+            catalog.current.containsKey(id) ||
+            !_isHash(row['sha256']) ||
+            row.containsKey('withdrawn')) {
+          throw _badCatalog;
+        }
+      } else {
+        if (row.containsKey('withdrawn') && row['withdrawn'] is! bool) throw _badCatalog;
+        parseAnimeMetadata(row);
+        if (row['withdrawn'] != true) {
+          if (catalog.current.containsKey(id)) throw _badCatalog;
+          _animeAssets(row);
+          catalog.current[id] = row;
+        }
+        catalog.plugins.add(row);
+      }
+      if (newer) catalog.latest[id] = row;
+    }
+    if (catalog.latest.length > 1024 || catalog.current.keys.any((id) => catalog.latest[id] != catalog.current[id])) {
+      throw _badCatalog;
+    }
+    return catalog;
+  }
+}
+
+Future<AnimeExtensionCatalog> checkAnimeCatalog(
+  Uint8List bytes, {
+  List<TrustedSigningKey> keys = trustedSigningKeys,
+  TrustedSigningKey? pinnedKey,
+  bool allowExpired = false,
+}) async {
+  final envelope = _animeEnvelope(bytes);
+  // 与 AnimeExtensionService._open 一致。设备验签回调只接收公钥，入口另查唯一的签名标识。
+  if (pinnedKey != null) {
+    final signatures = envelope['signatures'];
+    if (!pinnedKey.contents.contains(SignedContent.animePlugin) ||
+        signatures is! List<Object?> ||
+        signatures.length != 1 ||
+        signatures.single is! _Row ||
+        (signatures.single as _Row)['keyId'] != pinnedKey.keyId) {
+      throw const SignedEnvelopeException('unverified');
+    }
+  }
+  final payload = await DeviceAnimeSignedVerifier(keys: keys)
+      .verify(envelope, pinnedPublicKeyBase64: pinnedKey?.publicKey);
+  return AnimeExtensionCatalog.decode(payload, allowExpired: allowExpired);
+}
+
+// 自荐公钥只用于预览。续签必须把本次私钥对应的身份交给 checkAnimeCatalog。
+Future<({AnimeExtensionCatalog catalog, MangaRepoSigningKey signer, bool official})> inspectAnimeCatalog(
+  Uint8List bytes,
+) async {
+  final envelope = _animeEnvelope(bytes);
+  const verifier = DeviceAnimeSignedVerifier();
+  for (final key in trustedSigningKeys.where((key) => key.contents.contains(SignedContent.animePlugin))) {
+    try {
+      final payload = await DeviceAnimeSignedVerifier(keys: [key]).verify(envelope);
+      return (
+        catalog: AnimeExtensionCatalog.decode(payload),
+        signer: MangaRepoSigningKey(keyId: key.keyId, publicKey: key.publicKey),
+        official: true,
+      );
+    } on SignedEnvelopeException catch (error) {
+      if (error.reason != 'unverified') rethrow;
+    }
+  }
+  if (envelope
+      case {
+        'signatures': [{'keyId': final String id}],
+        'signers': [{'keyId': final String declared, 'publicKey': final String publicKey}],
+      }
+      when declared == id) {
+    final signer = MangaRepoSigningKey(keyId: id, publicKey: publicKey);
+    final payload = await verifier.verify(envelope, pinnedPublicKeyBase64: signer.publicKey);
+    return (catalog: AnimeExtensionCatalog.decode(payload), signer: signer, official: false);
+  }
+  throw const SignedEnvelopeException('unverified');
 }

@@ -682,13 +682,17 @@ test('iOS 动漫桥在 Runner 组登记并由 Runner 的 Sources 编译', () => 
     assert.equal(entries.length, 1, type);
     return entries[0];
   };
-  const bridge = unique('PBXFileReference', entry => entry.body.includes('path = AnimeMediaResolveBridge.swift;'));
   const group = unique('PBXGroup', entry => entry.body.includes('path = Runner;'));
-  assert.ok(group.body.includes(bridge.identifier), 'Runner 组缺少动漫桥');
-  const buildFile = unique('PBXBuildFile', entry => entry.body.includes('fileRef = ' + bridge.identifier));
   const runner = unique('PBXNativeTarget', entry => entry.body.includes('name = Runner;'));
   const sources = unique('PBXSourcesBuildPhase', entry => runner.body.includes(entry.identifier));
-  assert.ok(sources.body.includes(buildFile.identifier), 'Runner 编译列表缺少动漫桥');
+  const delegate = readFileSync(new URL('../../ios/Runner/AppDelegate.swift', import.meta.url), 'utf8');
+  for (const name of ['AnimeMediaResolveBridge', 'AnimeCastBridge']) {
+    const bridge = unique('PBXFileReference', entry => entry.body.includes('path = ' + name + '.swift;'));
+    assert.ok(group.body.includes(bridge.identifier), 'Runner 组缺少 ' + name);
+    const buildFile = unique('PBXBuildFile', entry => entry.body.includes('fileRef = ' + bridge.identifier));
+    assert.ok(sources.body.includes(buildFile.identifier), 'Runner 编译列表缺少 ' + name);
+    assert.ok(delegate.includes('= ' + name + '()'), 'AppDelegate 必须直接创建 ' + name);
+  }
 });
 
 test('iOS 独立无痕数据区覆盖所有框架，绑定消息先于加载，释放时拆除脚本与处理器', () => {

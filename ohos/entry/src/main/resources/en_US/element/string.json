@@ -33,6 +33,14 @@
       "value": "View current and next classes on your Home screen"
     },
     {
+      "name": "widget_anime_name",
+      "value": "Anime Watchlist"
+    },
+    {
+      "name": "widget_anime_desc",
+      "value": "Resume an episode or check today's releases and your weekly schedule"
+    },
+    {
       "name": "shortcut_express_identity",
       "value": "Parcel ID Code"
     },

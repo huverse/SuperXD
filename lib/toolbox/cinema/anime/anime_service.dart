@@ -7,6 +7,7 @@ import 'package:uuid/uuid.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_play_launch.dart';
@@ -32,6 +33,7 @@ class AnimeService extends ChangeNotifier {
     this.onOpenPlayer,
     this._launcher,
     this.pickImage,
+    this.shareCard,
     this._mangaAvailable = false,
     this._mangaEnabled,
   });
@@ -47,6 +49,7 @@ class AnimeService extends ChangeNotifier {
   final AnimeOpenPlayer? onOpenPlayer;
   final AnimePlayerLauncher? _launcher;
   final ToolboxImagePick? pickImage;
+  final Future<void> Function(BuildContext context, ShareCard card)? shareCard;
   final bool _mangaAvailable;
   final bool Function()? _mangaEnabled;
   bool get mangaAvailable => _mangaAvailable && (_mangaEnabled?.call() ?? true);
@@ -209,6 +212,8 @@ class AnimeService extends ChangeNotifier {
   Future<bool> updateSettings(AnimeSettings Function(AnimeSettings) change) =>
       _run('settings', () => _save(change));
 
+  Future<bool> updateMaintenance(Future<void> Function() task) => _run('update_maintenance', task);
+
   Future<bool> saveDefault<T extends Object>(AnimeDefault<T> key, T value) =>
       _run('save_default', () async {
         await ports.defaults!.saveDefault(key, value);
@@ -254,6 +259,16 @@ class AnimeService extends ChangeNotifier {
   int _writes = 0;
   bool get busy => _writes != 0;
 
+  Future<bool> _publishWidget() async {
+    try {
+      await ports.publishAnimeWidget?.call();
+      return true;
+    } catch (error, stack) {
+      campusLog('[AnimeWidget] action=publish errorType=${error.runtimeType}\n$stack');
+      return false;
+    }
+  }
+
   // 清空与关库须等本页发起的读写全部结束。过期查询在轮到执行前、结果返回后各检查一次。
   Future<bool> _run(String action, Future<void> Function() task, {bool write = true}) {
     if (_closing != null) return Future.value(false);
@@ -266,6 +281,13 @@ class AnimeService extends ChangeNotifier {
         campusLog('[Anime] action=$action errorType=${error.runtimeType}\n$stack');
         return false;
       } finally {
+        // 回读持久化状态。清空全部数据另走 onCleared，退出页面也会撤下旧快照。
+        if (_ports != null && const {
+          'load', 'refresh_progress', 'save_follow', 'add_follow', 'delete_follow',
+          'delete_history', 'clear_history', 'settings',
+        }.contains(action)) {
+          await _publishWidget();
+        }
         if (write) _writes--;
         if (_closing == null) notifyListeners();
       }
@@ -426,8 +448,17 @@ class AnimeService extends ChangeNotifier {
     _settings = settings.copyWith(startupMode: mode);
   });
 
-  Future<bool> setIncognito(bool value) =>
-      _run('incognito', () => _save((s) => s.copyWith(incognito: value)));
+  // 返回值只表示偏好是否已保存。桌面撤卡失败时无痕仍生效，单独通知本次操作的界面。
+  Future<bool> setIncognito(bool value, {VoidCallback? onWidgetClearFailed}) async {
+    var clearFailed = false;
+    final saved = await _run('incognito', () async {
+      await _save((s) => s.copyWith(incognito: value));
+      final published = await _publishWidget();
+      clearFailed = value && !published;
+    });
+    if (clearFailed) onWidgetClearFailed?.call();
+    return saved;
+  }
 
   Future<bool> sortFollows(AnimeFollowSort sort) => _run('sort', () async {
     await _save((s) => s.copyWith(followSort: sort));
@@ -442,6 +473,7 @@ class AnimeService extends ChangeNotifier {
 
   Future<bool> clearAll() => _run('clear_all', () async {
     _dataGeneration++;
+    final onCleared = ports.onCleared;
     try {
       await Future.wait([
         _workspace.clearAll(),
@@ -463,7 +495,11 @@ class AnimeService extends ChangeNotifier {
       _settings = const AnimeSettings();
       // 清除会替换整个离线队列和授权会话。重绑失败时仍可操作本机数据。
       _ports = const AnimeUiPorts();
-      if (_closing == null) _ports = _bindPorts();
+      try {
+        await onCleared?.call();
+      } finally {
+        if (_closing == null) _ports = _bindPorts();
+      }
     }
   });
 

@@ -5,6 +5,10 @@
 # 文件职责
 
 - cinema_mode_store.dart 的 FileCinemaModePrefStore 串行原子更新 toolbox/cinema/mode_pref.json，仅存启动模式与上次模式，缺失或损坏时回落普通模式，与两库无关。
+- anime_maintenance_store.dart 在动漫目录内原子保存偏好、轮转游标与已播基线，保留上限见 AnimeMaintenanceStore.limit。清空时共享锁并作废旧版本。后台读取灰度用 rollout_memory.dart 的只读模式。
+- anime_workspace.dart 的在看分页随追番写入、导入、恢复或清空失效。番单导入在事务内去重并校验实际保留的无编号番名，见 anime_webdav_binding_test.dart。
+- anime_maintenance_store.dart 在锁内准备临时文件并确认投递状态，明确未发送时保留原水位和检查时间，见 anime_maintenance_test.dart。
+- anime_offline_store.dart 在读锁内捕获成品代次，删除、重发和清空前先撤销租约并等传输结束。导出锁定分集至原生回执，见 anime_export_test.dart。
 - anime_database.dart 管独立的 toolbox/anime/anime.db。鸿蒙物理库在 RDB 同名子目录，跳过日志与同步策略设置。索引按追番分组、最近使用和季集顺序排列。
 - anime_workspace.dart 的 openAnimeWorkspace 接受应用支持目录，同一设备各入口共享连接与清理锁。按番、季、集、剪辑、源与线路保留各自最新记录，清除时回收全部动漫数据，iOS 保留带备份排除标记的空目录。
 - 离线任务恢复时 loadDownloadMetadata 只按队列中的番与集分批查元数据，同一番剧只读一份简介。
@@ -15,7 +19,7 @@
 - 动漫缓存只统计 cache 目录且不跟随符号链接。anime_offline_store.dart 按剧集、来源与线路管理 downloads。重启只读成品标签并核算占用，播放前由 readable 校验文件摘要。成品、暂存和在途预扣共用 quotaBytes，按集或整番清除。
 - anime_plugin_package.dart 预检扩展归档、清单、静态图标与网络权限，声明式规则和脚本互斥。anime_public_suffixes.dart 提供离线公共后缀表，来源与许可见文件头。
 - anime_plugin_store.dart 保留一份仓库索引和最多 animePluginInstallLimit 个扩展。每个扩展只留当前、上版和待确认包，回滚保留已核对的最高版本。
-- anime_tracker_vault.dart 在 superxd_anime_tracker 管 Bangumi 授权、换票待办和待核对写入。自动回写绑定本次授权，换票保留，重新登录或换号默认关闭。
+- anime_tracker_vault.dart 在 superxd_anime_tracker 管 Bangumi 授权、换票待办和待核对写入。锁内匹配并消费系统回调，凭据提交前复核授权。自动回写绑定本次授权，换票保留，重新登录或换号默认关闭。
 - anime_sync_vault.dart 把 WebDAV 凭据与密钥分存于 superxd_anime_sync 和 superxd_anime_keys。动漫凭据与密钥的命名空间均排除备份，与漫画隔离。
 - WebDAV 只对相同地址、目录和用户名复用密码。导入恢复码时在锁内核对当前密钥指纹。
 - manga_native_adapter.dart 的 MangaNativeArchiveAdapter 从注入的句柄解析器读取本机归档，提取后探图，默认计算摘要，阅读器可用 computeDigest 跳过回读。PageLease 只读且随取消或释放清理。MangaNativeImageService 按租约探测和解码瓦片。

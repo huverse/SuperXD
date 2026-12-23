@@ -2,6 +2,7 @@ import 'package:superxd/domain/anime_danmaku_models.dart';
 import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_plugin_models.dart';
+import 'package:superxd/domain/share_card.dart';
 
 /// 仅访问轻量偏好。普通模式和动漫模式的数据库都不参与启动分流。
 abstract interface class CinemaModePrefStore {
@@ -23,6 +24,12 @@ abstract interface class AnimeSettingsUpdater {
 /// 同一设备的另一个入口开始清除时撤回旧页面，重新开库会等清除结束。
 abstract interface class AnimeWorkspaceResets {
   Stream<void> get externalClears;
+}
+
+/// 分享只按本次勾选的番剧汇总完播集数。接收方确认后一次导入整个番单。
+abstract interface class AnimeWatchListPort {
+  Future<Map<String, int>> countCompletedEpisodes(Set<String> subjectIds);
+  Future<int> importWatchList(AnimeWatchListShare card);
 }
 
 /// 页面只接收经过工作区授权的能力，不直接持有原生窗口、凭据或传输客户端。

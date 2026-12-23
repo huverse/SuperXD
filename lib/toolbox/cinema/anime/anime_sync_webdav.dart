@@ -1,11 +1,8 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:path/path.dart' as path;
-import 'package:path_provider/path_provider.dart';
-import 'package:uuid/uuid.dart';
 
+import 'package:superxd/domain/anime_sync_models.dart' show AnimeSyncTitleException;
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
@@ -25,7 +22,6 @@ import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav_dialogs.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav_port.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart' show pickAnimeSidecar;
-import 'package:superxd/toolbox/download/channel_file_publisher.dart';
 
 class AnimeWebDavPanel extends StatefulWidget {
   const AnimeWebDavPanel({super.key, required this.service, required this.onBusy});
@@ -111,7 +107,15 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
       if (!mounted) return;
       if (task != _Task.sync && error is! FormatException) await _load();
       if (!mounted) return;
-      if (task == _Task.sync) {
+      if (error is AnimeSyncTitleException) {
+        final key = error.searchKey;
+        final hint = key == null ? '有番名无法同步，请检查本机追番' : '番名无法同步，请在追番中搜索「$key」并取消追番';
+        if (task == _Task.sync) {
+          _status = hint;
+        } else {
+          showCampusToast(context, hint);
+        }
+      } else if (task == _Task.sync) {
         _status = '同步未完成，请核对网络和服务器配置';
       } else {
         showCampusToast(context, switch (task) {
@@ -277,26 +281,11 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
   }
 
   Future<String?> _backup(AnimeBackupPort port) async {
-    final bytes = await port.exportBackup(_profile!.keyFingerprint);
-    if (!mounted) return null;
-    final directory = await (await getTemporaryDirectory()).createTemp('anime_export_');
-    try {
-      final filename = 'SuperXD_anime_${const Uuid().v4()}.zip';
-      final file = await File(path.join(directory.path, filename)).writeAsBytes(bytes, flush: true);
-      if (!mounted || ModalRoute.isCurrentOf(context) != true) return null;
-      final uri = await ChannelFilePublisher().publishExternal(
-        source: file.path,
-        filename: filename,
-        mimeType: 'application/zip',
-      );
-      return uri == null ? '已取消导出' : '已导出加密备份';
-    } finally {
-      try {
-        await directory.delete(recursive: true);
-      } catch (error, stack) {
-        campusLog('[AnimeSync] action=discard_backup errorType=${error.runtimeType}\n$stack');
-      }
-    }
+    final saved = await port.exportBackupToFile(
+      _profile!.keyFingerprint,
+      current: () => mounted && ModalRoute.isCurrentOf(context) == true,
+    );
+    return saved ? '已导出加密备份' : '已取消导出';
   }
 
   Future<String?> _restore(AnimeBackupPort port) async {
@@ -470,7 +459,7 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
                       _button(_Task.generate, '生成恢复码', CampusIcons.key, () => _setKey(generate: true), enabled: !_dirty),
                       _button(_Task.import, '导入恢复码', CampusIcons.installFile, () => _setKey(generate: false), enabled: !_dirty),
                       if (_port case final AnimeBackupPort backup) ...[
-                        _button(_Task.backup, '导出加密备份', CampusIcons.exportLogs, () => _backup(backup), enabled: keyed && !_dirty),
+                        _button(_Task.backup, '导出到本地文件', CampusIcons.exportLogs, () => _backup(backup), enabled: keyed && !_dirty),
                         _button(_Task.restore, '恢复备份', CampusIcons.download, () => _restore(backup), enabled: keyed && !_dirty),
                       ],
                     ],

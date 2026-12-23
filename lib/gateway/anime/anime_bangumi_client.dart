@@ -2,6 +2,7 @@ import 'dart:collection';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
+import 'package:superxd/domain/campus_clock.dart' show clockMinutes;
 import 'package:superxd/gateway/anime/anime_bangumi_query.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 
@@ -59,6 +60,7 @@ final class AnimeBangumiSubject {
     required this.aliases,
     required this.date,
     required this.weekday,
+    required this.airTime,
     required this.rank,
     required this.score,
     required this.votes,
@@ -80,6 +82,9 @@ final class AnimeBangumiSubject {
 
   /// 1 为星期一，7 为星期日。上游未给放送日且日期不可用时为 0。
   final int weekday;
+
+  /// 上游未给出明确的放送钟点时保持为空，首播日期的零点不能当作更新时间。
+  final String? airTime;
   final int rank;
   final double score;
   final int votes;
@@ -109,10 +114,11 @@ Iterable<String> _labels(Object? values) sync* {
   }
 }
 
-AnimeBangumiSubject _subject(_Json row, {int? weekday}) {
+AnimeBangumiSubject _subject(_Json row, {int? weekday, _Json? entry}) {
   final id = _int(row['id']);
   if (id < 1) throw _badResponse;
   final airtime = _map(row['airtime']);
+  final time = _first([_map(entry?['airtime'])['time'], entry?['air_time'], airtime['time'], row['air_time']]);
   final date = _first([row['date'], airtime['date'], row['air_date']]);
   final rating = _map(row['rating']);
   final counts = rating['count'];
@@ -145,6 +151,7 @@ AnimeBangumiSubject _subject(_Json row, {int? weekday}) {
         if (field['key'] == '别名') ..._labels(field['values'] ?? field['value']),
     }),
     date: date,
+    airTime: clockMinutes(time) == null ? null : time.padLeft(5, '0'),
     weekday:
         weekday ??
         _weekday(
@@ -377,7 +384,7 @@ final class AnimeBangumiClient {
         for (final day in calendar.keys) {
           final seen = <int>{};
           for (final row in _rows(days['$day'] ?? const [])) {
-            final item = _subject(_map(row['subject'] ?? row), weekday: day);
+            final item = _subject(_map(row['subject'] ?? row), weekday: day, entry: row);
             if (item.type == 2 && !item.nsfw && seen.add(item.id)) {
               calendar[day]!.add(item);
             }

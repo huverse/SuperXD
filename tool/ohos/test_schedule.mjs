@@ -68,6 +68,32 @@ function reminders(api = {}) {
   return {active,service,replace,values,notificationManager,plugin};
 }
 
+test('追番先查权限，投递后异常回报未知，教务通知仍返回未送达', async () => {
+  const {plugin, notificationManager} = reminders();
+  let checks = 0, attempts = 0;
+  notificationManager.isNotificationEnabled = async () => ++checks > 1;
+  notificationManager.SlotType.CONTENT_INFORMATION = 2;
+  notificationManager.publish = async request => {
+    attempts++;
+    if (attempts > 1) throw new Error('unconfirmed');
+    assert.equal(request.id, 620001);
+    assert.equal(request.content.normal.text, '有 2 部在追番剧更新了');
+  };
+  assert.equal((await invoke(plugin, 'capability')).get('notifications'), false);
+  assert.equal((await invoke(plugin, 'capability')).get('notifications'), true);
+  assert.equal(await invoke(plugin, 'showAnimeNotice', {count: 0}), false);
+  // 构造通知失败时尚未向系统投递。
+  assert.equal(await invoke(plugin, 'showAnimeNotice', {count: 2}), false);
+  assert.equal(attempts, 0);
+  notificationManager.ContentType = {NOTIFICATION_CONTENT_BASIC_TEXT: 1};
+  assert.equal(await invoke(plugin, 'showAnimeNotice', {count: 2}), true);
+  await assert.rejects(invoke(plugin, 'showAnimeNotice', {count: 2}), /ANIME_NOTICE_UNCONFIRMED/);
+  assert.equal(checks, 2);
+  assert.equal(await invoke(plugin, 'showSyncNotice', {title: '同步', body: '完成'}), false);
+  assert.equal(checks, 3);
+  assert.equal(attempts, 3);
+});
+
 for (const name of ['org.example.selfsigned', '']) {
   const expected = name || 'com.superxd.superxd';
   const ctx = {applicationInfo: {name}, getApplicationContext: () => ctx};

@@ -12,9 +12,13 @@ const KEY_TOOLBOX_IDS = 'toolbox_form_ids';
 const KEY_FORM_IDS = 'form_ids';
 const KEY_MANGA_FORM_IDS = 'manga_form_ids';
 const KEY_MANGA_SNAPSHOT = 'manga_snapshot';
-const FORM_KEYS: Array<string> = [KEY_FORM_IDS, KEY_TOOLBOX_IDS, KEY_MANGA_FORM_IDS];
+const KEY_ANIME_FORM_IDS = 'anime_form_ids';
+const KEY_ANIME_SNAPSHOT = 'anime_snapshot';
+const KEY_ANIME_CLEAR_PENDING = 'anime_clear_pending';
+const FORM_KEYS: Array<string> = [KEY_FORM_IDS, KEY_TOOLBOX_IDS, KEY_MANGA_FORM_IDS, KEY_ANIME_FORM_IDS];
 
 function formKey(name: string): string {
+  if (name === 'anime_card') return KEY_ANIME_FORM_IDS;
   if (name === 'manga_card') return KEY_MANGA_FORM_IDS;
   return name === 'toolbox_card' ? KEY_TOOLBOX_IDS : KEY_FORM_IDS;
 }
@@ -77,6 +81,78 @@ export interface MangaCardBindData extends WidgetBindData {
   chapterName: string;
   pageLabel: string;
   emptyHint: string;
+}
+
+interface AnimeCardItem {
+  weekday: number;
+  title: string;
+  time: string;
+}
+
+interface AnimeSnapshot {
+  title?: string;
+  episodeLabel?: string;
+  progressLabel?: string;
+  timeZone?: string;
+  targetUntilMs?: number;
+  items: Array<AnimeCardItem>;
+}
+
+export interface AnimeCardBindData extends WidgetBindData {
+  hasRecent: boolean;
+  title: string;
+  episodeLabel: string;
+  progressLabel: string;
+  rowsJson: string;
+  emptyHint: string;
+}
+
+function animeText(value: string | undefined, limit: number): string {
+  if (typeof value !== 'string' || value.length > limit ||
+    /[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\\]|\/\/|https?:|%2f|cookie|token|authorization|bearer|password|secret|(?:key|sign|auth|session)\s*=/i.test(value)) {
+    return '';
+  }
+  return value.trim();
+}
+
+// 除点名截止时刻外只保留显示字段，不把目录或片源对象原样写入桌面卡片偏好。
+function parseAnimeSnapshot(raw: string): AnimeSnapshot {
+  if (raw.length > 8192) throw new Error('oversized anime snapshot');
+  const input = JSON.parse(raw) as AnimeSnapshot;
+  if (!Array.isArray(input?.items)) throw new Error('invalid anime snapshot');
+  const result: AnimeSnapshot = { items: [] };
+  if (input.targetUntilMs !== undefined) {
+    if (!Number.isSafeInteger(input.targetUntilMs)) throw new Error('invalid anime target expiry');
+    if (Date.now() >= input.targetUntilMs) return result;
+    result.targetUntilMs = input.targetUntilMs;
+  }
+  const title = animeText(input.title, 80);
+  const episodeLabel = animeText(input.episodeLabel, 40);
+  const progressLabel = animeText(input.progressLabel, 24);
+  if (title && episodeLabel && progressLabel) {
+    result.title = title;
+    result.episodeLabel = episodeLabel;
+    result.progressLabel = progressLabel;
+  }
+  if (input.items.length === 0) return result;
+  const zone = input.timeZone;
+  if (typeof zone !== 'string' || zone.length > 64 || !zone) throw new Error('missing campus zone');
+  result.timeZone = new Intl.DateTimeFormat('en-US', { timeZone: zone }).resolvedOptions().timeZone;
+  const counts: Array<number> = [0, 0, 0, 0, 0, 0, 0, 0];
+  for (const item of input.items) {
+    const name = animeText(item?.title, 80);
+    if (!name || !Number.isInteger(item.weekday) || item.weekday < 1 || item.weekday > 7 ||
+      typeof item.time !== 'string' || !/^(?:待定|(?:[01]\d|2[0-3]):[0-5]\d)$/.test(item.time) ||
+      counts[item.weekday] >= 3) continue;
+    counts[item.weekday]++;
+    result.items.push({ weekday: item.weekday, title: name, time: item.time });
+  }
+  result.items.sort((left: AnimeCardItem, right: AnimeCardItem) => {
+    if (left.weekday !== right.weekday) return left.weekday - right.weekday;
+    if (left.time === right.time) return 0;
+    return left.time < right.time ? -1 : 1;
+  });
+  return result;
 }
 
 export interface CourseCardBindData extends WidgetBindData {
@@ -160,29 +236,54 @@ function widgetColors(context: common.Context, themeRaw: string): WidgetColors {
 
 export class CourseWidgetStore {
   // 账号切换时即使持久化失败，也不能在下次刷新时重新读出旧账号的课。
-  private static snapshotInvalid: boolean = false;
+  private static invalidSnapshots: Set<string> = new Set<string>();
 
-  private static mangaInvalid: boolean = false;
-
-  static saveSnapshot(context: common.Context, json: string, manga: boolean = false): void {
-    const key = manga ? KEY_MANGA_SNAPSHOT : KEY_SNAPSHOT;
-    if (manga) CourseWidgetStore.mangaInvalid = true;
-    else CourseWidgetStore.snapshotInvalid = true;
+  static saveSnapshot(context: common.Context, json: string, name: string = 'course_card'): string {
+    const key = name === 'anime_card' ? KEY_ANIME_SNAPSHOT : name === 'manga_card' ? KEY_MANGA_SNAPSHOT : KEY_SNAPSHOT;
+    CourseWidgetStore.invalidSnapshots.add(key);
     const store = openPrefs(context);
     if (!store) throw new Error('widget preferences unavailable');
     try {
-      if (manga && (JSON.parse(json) as MangaCardBindData)?.hasReading !== true) {
-        store.deleteSync(key);
-      } else {
-        store.putSync(key, json);
+      let snapshot = json;
+      if (key === KEY_ANIME_SNAPSHOT) {
+        const anime = parseAnimeSnapshot(json);
+        snapshot = anime.title || anime.items.length > 0 ? JSON.stringify(anime) : '';
+      } else if (key === KEY_MANGA_SNAPSHOT && (JSON.parse(json) as MangaCardBindData)?.hasReading !== true) {
+        snapshot = '';
+      }
+      if (snapshot) store.putSync(key, snapshot);
+      else store.deleteSync(key);
+      if (key === KEY_ANIME_SNAPSHOT) {
+        // 空快照与待撤标记一起落盘。FormKit 更新未确认时，重启仍可重发空状态。
+        if (snapshot) store.deleteSync(KEY_ANIME_CLEAR_PENDING);
+        else store.putSync(KEY_ANIME_CLEAR_PENDING, true);
       }
       store.flushSync();
-      if (manga) CourseWidgetStore.mangaInvalid = false;
-      else CourseWidgetStore.snapshotInvalid = false;
+      CourseWidgetStore.invalidSnapshots.delete(key);
+      return snapshot;
     } catch (error) {
       // 写入失败时优先移除旧快照。删除失败仍由调用方发布空状态并报告失败。
       store.deleteSync(key);
       store.flushSync();
+      throw error as Error;
+    }
+  }
+
+  static animeClearPending(context: common.Context): boolean {
+    const store = openPrefs(context);
+    if (!store) throw new Error('widget preferences unavailable');
+    return store.getSync(KEY_ANIME_CLEAR_PENDING, false) === true;
+  }
+
+  static confirmAnimeClear(context: common.Context): void {
+    const store = openPrefs(context);
+    if (!store) throw new Error('widget preferences unavailable');
+    try {
+      store.deleteSync(KEY_ANIME_CLEAR_PENDING);
+      store.flushSync();
+    } catch (error) {
+      // deleteSync 已先改内存，落盘未确认时仍要让同一进程的下次前台复核看到待撤。
+      store.putSync(KEY_ANIME_CLEAR_PENDING, true);
       throw error as Error;
     }
   }
@@ -318,8 +419,54 @@ export class CourseWidgetStore {
     snapshot?: string, theme?: string): WidgetBindData {
     if (name === 'toolbox_card') return CourseWidgetStore.buildWidgetData(context, dimension, theme);
     if (name === 'manga_card') return CourseWidgetStore.buildMangaBindData(context, dimension, snapshot, theme);
+    if (name === 'anime_card') return CourseWidgetStore.buildAnimeBindData(context, dimension, snapshot, theme);
     return CourseWidgetStore.buildBindData(context, dimension, snapshot, theme,
       formId ? CourseWidgetStore.getDayOffset(context, formId) : 0);
+  }
+
+  static buildAnimeBindData(context: common.Context, dimension: number, snapshot?: string,
+    theme?: string): AnimeCardBindData {
+    const colors = CourseWidgetStore.buildWidgetData(context, dimension, theme);
+    const data: AnimeCardBindData = {
+      dimension: dimension,
+      bgHex: colors.bgHex,
+      textHex: colors.textHex,
+      subHex: colors.subHex,
+      accentHex: colors.accentHex,
+      emptyHint: dimension === 2 ? '暂无续播记录' : dimension === 3 ? '今天没有更新' : '暂无追番排期',
+      hasRecent: false,
+      title: '',
+      episodeLabel: '',
+      progressLabel: '',
+      rowsJson: '[]',
+    };
+    try {
+      const raw = snapshot ?? (CourseWidgetStore.invalidSnapshots.has(KEY_ANIME_SNAPSHOT) ? ''
+        : openPrefs(context)?.getSync(KEY_ANIME_SNAPSHOT, '') as string);
+      if (!raw) return data;
+      const anime = snapshot === undefined ? parseAnimeSnapshot(raw) : JSON.parse(raw) as AnimeSnapshot;
+      // 直接交付的快照可能在上一张卡片等待 FormKit 的过程中到期。
+      if (anime.targetUntilMs !== undefined && Date.now() >= anime.targetUntilMs) return data;
+      if (dimension === 2) {
+        if (anime.title && anime.episodeLabel && anime.progressLabel) {
+          data.hasRecent = true;
+          data.title = anime.title;
+          data.episodeLabel = anime.episodeLabel;
+          data.progressLabel = anime.progressLabel;
+        }
+      } else if (dimension === 3 && anime.items.length > 0) {
+        // 系统跨日刷新时仍使用 Dart 发布的校园时区，不依赖设备的本地时间。
+        const formatter = new Intl.DateTimeFormat('en-US', { timeZone: anime.timeZone, weekday: 'short' });
+        const day = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(formatter.format(Date.now())) + 1;
+        data.rowsJson = JSON.stringify(anime.items.filter((item: AnimeCardItem) => item.weekday === day));
+      } else if (dimension === 4) {
+        data.rowsJson = JSON.stringify(anime.items);
+      }
+    } catch (error) {
+      if (theme !== undefined) throw error as Error;
+      hilog.warn(0x0000, TAG, 'read anime failed code=%{public}d', nativeErrorCode(error));
+    }
+    return data;
   }
 
   static buildMangaBindData(context: common.Context, dimension: number, snapshot?: string,
@@ -338,7 +485,7 @@ export class CourseWidgetStore {
       pageLabel: '',
     };
     try {
-      const raw = snapshot ?? (CourseWidgetStore.mangaInvalid ? ''
+      const raw = snapshot ?? (CourseWidgetStore.invalidSnapshots.has(KEY_MANGA_SNAPSHOT) ? ''
         : openPrefs(context)?.getSync(KEY_MANGA_SNAPSHOT, '') as string);
       if (!raw) return data;
       const reading = JSON.parse(raw) as MangaCardBindData;
@@ -364,7 +511,7 @@ export class CourseWidgetStore {
     let themeRaw = paletteJson ?? '';
     if (store !== null) {
       try {
-        if (snapshot === undefined && !CourseWidgetStore.snapshotInvalid) {
+        if (snapshot === undefined && !CourseWidgetStore.invalidSnapshots.has(KEY_SNAPSHOT)) {
           snapshotRaw = store.getSync(KEY_SNAPSHOT, '') as string;
         }
         if (paletteJson === undefined) themeRaw = store.getSync(KEY_THEME, '') as string;

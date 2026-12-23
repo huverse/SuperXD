@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -654,6 +655,22 @@ void _vaultTests() {
     expect((await second.read())!.username, tracker.username);
   });
 
+  test('系统按状态摘要原子取票，错配不写回且两个入口只能消费一次', () async {
+    final values = <String, String>{};
+    final first = MemoryAnimeTrackerVault(values: values);
+    final second = MemoryAnimeTrackerVault(values: values);
+    await first.savePending(pending);
+    final previous = values.values.single;
+    expect(await second.takePending(matchingStateHash: 'unrelated'), isNull);
+    expect(values.values.single, previous);
+    final result = await Future.wait([
+      first.takePending(matchingStateHash: pending.stateHash),
+      second.takePending(matchingStateHash: pending.stateHash),
+    ]);
+    expect(result.whereType<AnimeTrackerPendingAuth>().single, pending);
+    expect(values, isEmpty);
+  });
+
   test('损坏的 PKCE 待办拒绝使用也保留原记录', () async {
     final values = <String, String>{};
     final accounts = MemoryAnimeTrackerVault(values: values);
@@ -864,6 +881,17 @@ void _vaultTests() {
   });
 }
 
+class _TrackerStorage extends MapView<String, String> {
+  _TrackerStorage() : super({});
+
+  void Function()? onRead;
+  @override
+  String? operator [](Object? key) {
+    onRead?.call();
+    return super[key];
+  }
+}
+
 void _bangumiTests() {
   final stamp = DateTime.utc(2026, 12, 23);
   final rejected = throwsA(isA<AnimeGatewayException>());
@@ -994,6 +1022,89 @@ void _bangumiTests() {
     expect((await vault.read())?.refreshToken, 'fake-refresh');
     await expectLater(sync.completeOAuth(callback(auth)), rejected);
     expect(requests, hasLength(2));
+  });
+  test('系统回调迟到不消耗重新授权，当前回调只可兑换一次', () async {
+    final sync = gateway((r) async => r.method == 'POST' ? reply({'access_token': 'new-token'}) : me());
+    final old = callback(await sync.beginOAuth(clientId: 'first'));
+    final current = callback(await sync.beginOAuth(clientId: 'second'));
+    Future<bool> accept(Uri uri) => sync.completeSystemOAuth(uri, AnimeOAuthAttempt(() => true));
+    expect(await accept(old), isFalse);
+    expect(await accept(Uri.parse('$current&state=duplicate')), isFalse);
+    expect(requests, isEmpty);
+    expect(await Future.wait([accept(current), accept(current)]), [true, false]);
+    expect(requests.map((r) => r.url.path), ['/oauth/access_token', '/v0/me']);
+    expect(requests.first.bodyFields['client_id'], 'second');
+    expect((await vault.read())?.accessToken, 'new-token');
+  });
+  test('系统回调匹配过期待办后不能倒拨时钟重放', () async {
+    final sync = gateway((_) async => fail('过期待办不能换票'));
+    final uri = callback(await sync.beginOAuth(clientId: 'demo-id'));
+    now = now.add(const Duration(minutes: 10));
+    await expectLater(sync.completeSystemOAuth(uri, AnimeOAuthAttempt(() => true)), rejected);
+    now = stamp;
+    expect(await sync.completeSystemOAuth(uri, AnimeOAuthAttempt(() => true)), isFalse);
+    expect(requests, isEmpty);
+  });
+  for (final path in ['/oauth/access_token', '/v0/me']) {
+    test('自动授权等待 $path 时撤销灰度，停止后续请求且不覆盖已有凭据', () async {
+      final received = Completer<void>();
+      final response = Completer<void>();
+      final sync = gateway((r) async {
+        if (r.url.path == path) {
+          received.complete();
+          await response.future;
+        }
+        return r.method == 'POST' ? reply({'access_token': 'new-token'}) : me();
+      });
+      final uri = callback(await sync.beginOAuth(clientId: 'demo-id'));
+      var enabled = true;
+      final attempt = AnimeOAuthAttempt(() => enabled);
+      final current = sync.captureSession();
+      final done = expectLater(sync.completeSystemOAuth(uri, attempt), failure(AnimeGatewayError.cancelled));
+      await received.future;
+      enabled = false;
+      if (path == '/oauth/access_token') {
+        attempt.cancel();
+        enabled = true;
+      }
+      response.complete();
+      await done;
+      expect(requests.map((r) => r.url.path), ['/oauth/access_token', if (path == '/v0/me') path]);
+      expect((await vault.read())?.accessToken, token);
+      expect(await vault.takePending(), isNull);
+      expect(current(), isTrue);
+    });
+  }
+  test('自动授权验证等待联网许可时灰度到期不再发出请求', () async {
+    var enabled = true;
+    final sync = gateway(
+      (r) async => reply({'access_token': 'new-token'}),
+      guard: () async {
+        if (requests.isNotEmpty) enabled = false;
+        return true;
+      },
+    );
+    final uri = callback(await sync.beginOAuth(clientId: 'demo-id'));
+    await expectLater(sync.completeSystemOAuth(uri, AnimeOAuthAttempt(() => enabled)), failure(AnimeGatewayError.cancelled));
+    expect(requests.single.url.path, '/oauth/access_token');
+    expect((await vault.read())?.accessToken, token);
+  });
+  test('自动授权提交锁内回读期间灰度到期，保留原账号', () async {
+    final previous = (await vault.read())!;
+    final storage = _TrackerStorage();
+    vault = MemoryAnimeTrackerVault(values: storage);
+    await vault.save(previous);
+    var enabled = true;
+    final sync = gateway((r) async {
+      if (r.method == 'POST') return reply({'access_token': 'new-token'});
+      storage.onRead = () => enabled = false;
+      return me();
+    });
+    final uri = callback(await sync.beginOAuth(clientId: 'demo-id'));
+    await expectLater(sync.completeSystemOAuth(uri, AnimeOAuthAttempt(() => enabled)), failure(AnimeGatewayError.cancelled));
+    expect(enabled, isFalse);
+    expect(requests.map((r) => r.url.path), ['/oauth/access_token', '/v0/me']);
+    expect((await vault.read())?.accessToken, token);
   });
   for (final mode in ['过期', '伪造状态', '重复参数', '其它回调', '签发方不符', '倒拨时间']) {
     test('PKCE $mode 在校验前已消费', () async {

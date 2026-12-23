@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:superxd/domain/anime_danmaku_models.dart';
@@ -17,22 +15,9 @@ import 'package:superxd/toolbox/cinema/anime/danmaku/anime_danmaku_engine.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
 import 'package:uuid/uuid.dart';
 
-List<AnimeDanmakuItem> _parse(Uint8List bytes) {
-  final text = utf8.decode(bytes).trimLeft();
-  if (text.startsWith('<')) return AnimeDanmakuParser.parseBilibiliXml(text);
-  if (text.startsWith('{') && text.contains('"comments"')) {
-    try {
-      return AnimeDanmakuParser.parseDanDanPlay(text);
-    } on FormatException {
-      // 缓存也可能包含名为 comments 的文本或附加字段。
-    }
-  }
-  return AnimeDanmakuParser.parseCache(text);
-}
-
 Future<List<AnimeDanmakuItem>> _decode(Uint8List bytes) async {
   if (bytes.length > AnimeDanmakuParser.maxBytes) throw const FormatException();
-  return bytes.length < 128 * 1024 ? _parse(bytes) : compute(_parse, bytes);
+  return bytes.length < 128 * 1024 ? AnimeDanmakuParser.parseFile(bytes) : compute(AnimeDanmakuParser.parseFile, bytes);
 }
 
 String _pattern(AnimeShieldRule rule) => rule.regex ? '/${rule.pattern}/' : rule.pattern;

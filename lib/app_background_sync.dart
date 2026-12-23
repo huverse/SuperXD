@@ -14,33 +14,44 @@ import 'package:synchronized/synchronized.dart';
 import 'package:workmanager/workmanager.dart';
 
 import 'package:superxd/app_lifecycle.dart';
-import 'package:superxd/app_services.dart' show MangaMaintenanceBinding, openEduSchools, eduAdaptersOf;
+import 'package:superxd/app_services.dart' show AnimeMaintenanceBinding, MangaMaintenanceBinding, openEduSchools, eduAdaptersOf, relayBase;
 import 'package:superxd/app_session.dart';
+import 'package:superxd/application/app_accounts.dart';
 import 'package:superxd/application/auto_sync.dart';
+import 'package:superxd/application/campus_timetable.dart';
 import 'package:superxd/application/campus_widgets.dart';
 import 'package:superxd/application/network_preference.dart';
+import 'package:superxd/application/rollouts.dart';
 import 'package:superxd/device/diagnostic_device.dart';
 import 'package:superxd/device/home_widget_publisher.dart';
 import 'package:superxd/device/manga_external_storage.dart';
 import 'package:superxd/device/manga_signed_verifier.dart';
 import 'package:superxd/device/sync_notifications.dart';
+import 'package:superxd/domain/anime_maintenance_models.dart';
 import 'package:superxd/domain/auto_sync.dart';
 import 'package:superxd/domain/background_task.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/course_occurrence.dart';
+import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/account_gateway.dart';
+import 'package:superxd/gateway/anime/anime_background_runner.dart';
+import 'package:superxd/gateway/maintenance_network.dart';
 import 'package:superxd/gateway/manga/manga_background_runner.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/account_store.dart';
+import 'package:superxd/local/anime_maintenance_store.dart';
 import 'package:superxd/local/credential_store.dart';
 import 'package:superxd/local/developer_settings.dart';
 import 'package:superxd/local/diagnostic_log.dart';
 import 'package:superxd/local/legal_notice_memory.dart';
 import 'package:superxd/local/manga_auto_backup.dart';
 import 'package:superxd/local/network_mode_memory.dart';
+import 'package:superxd/local/rollout_memory.dart';
+import 'package:superxd/relay/app_account_vault.dart';
 
 // 自动同步的组合根接线（人工决策见 domain/auto_sync.dart）。系统后台任务每次都另起一份 Flutter 引擎跑 autoSyncDispatcher
 // （HarmonyOS 由 SuperXdSyncWorkAbility 优先转交前台引擎，应用未运行时启动无界面引擎跑 ohosAutoSyncEntrypoint）：
@@ -88,6 +99,11 @@ class BackgroundTaskScheduler implements BackgroundSyncScheduler {
   Future<void> updateManga(MangaMaintenancePreferences preferences) {
     final demand = preferences.toBackgroundDemand(now: DateTime.now());
     return demand == null ? remove(BackgroundConsumerId.mangaMaintenance) : update(demand);
+  }
+
+  Future<void> updateAnime(AnimeMaintenancePreferences preferences) {
+    final demand = preferences.toBackgroundDemand(now: DateTime.now());
+    return demand == null ? remove(BackgroundConsumerId.animeMaintenance) : update(demand);
   }
 
   Future<void> _apply() {
@@ -343,9 +359,119 @@ BackgroundTaskRunner _headlessManga(Directory support, NetworkPolicy policy) {
   );
 }
 
-const _headlessRunnerFactories = [_headlessManga];
+// 调度和用户保存共享锁。系统排程失败时偏好已生效，调用方回读当前设置。
+AnimeMaintenanceBinding bindAnimeMaintenance(
+  Directory support,
+  NetworkPolicy policy,
+  BackgroundTaskScheduler scheduler,
+  ForegroundSync foreground, {
+  required FeatureGate features,
+  required Future<CampusTimetable> Function() timetable,
+  AppAccounts? accounts,
+  SyncNotifications? notifications,
+}) {
+  final notices = notifications ?? SyncNotifications();
+  final store = AnimeMaintenanceStore(support);
+  final changes = Lock();
+  final saves = Lock();
+  var generation = 0;
+  bool enabled() => (accounts?.loaded ?? true) && features.isOn(animeFlag);
+  Future<void> refresh() => changes.synchronized(() async {
+    final preferences = await store.read();
+    if (preferences.enabled) await scheduler.updateAnime(preferences);
+  });
+  final runner = AnimeBackgroundRunner(
+    support: support,
+    network: policy,
+    enabled: enabled,
+    timetable: timetable,
+    onWifi: maintenanceWifiConnected,
+    notify: notices.showAnime,
+    onChecked: refresh,
+  );
+  foreground.registerRunner(runner);
+  foreground._restoreAnime = refresh;
+  void checkAccess() {
+    // 灰度和联网策略只控制执行，不改用户的周期偏好，协议同意前也不触碰系统排程。
+    if (!enabled() || !policy.allows(NetworkService.animeAuto) || !policy.allows(NetworkService.animeBrowse)) runner.cancel();
+  }
+  final subscription = features.changes.listen((_) => checkAccess());
+  if (policy case final Listenable listenable) listenable.addListener(checkAccess);
+  accounts?.addListener(checkAccess);
+  foreground._detachAnime = () {
+    generation++;
+    if (policy case final Listenable listenable) listenable.removeListener(checkAccess);
+    accounts?.removeListener(checkAccess);
+    runner.cancel();
+    return subscription.cancel();
+  };
+  return (
+    load: store.read,
+    save: (preferences) {
+      final expected = generation;
+      void ensureCurrent() {
+        if (generation != expected) throw StateError('动漫偏好已清除');
+      }
+      // 权限对话框不能阻塞清除。保存按发起顺序执行，清除后旧对话框返回也不能重建偏好。
+      return saves.synchronized(() async {
+        ensureCurrent();
+        if (preferences.enabled && !(await store.read()).enabled) {
+          ensureCurrent();
+          if (!await notices.request()) throw const AnimeNotificationDenied();
+        }
+        await changes.synchronized(() async {
+          ensureCurrent();
+          runner.cancel();
+          final committed = await store.save(preferences);
+          ensureCurrent();
+          try {
+            await scheduler.updateAnime(committed);
+          } catch (error, stack) {
+            Error.throwWithStackTrace(AnimeScheduleException(error), stack);
+          }
+        });
+      });
+    },
+    cleared: () {
+      generation++;
+      runner.cancel();
+      return changes.synchronized(() async {
+        await Future.wait([store.clear(), scheduler.remove(BackgroundConsumerId.animeMaintenance)]);
+      });
+    },
+  );
+}
 
-// 教务已先单独执行。漫画本机备份须使用同样受限的策略。动漫到 A8 才注册需求与执行器。
+// 仅在偏好启用且已到期时读取本机灰度、账号和构建号，不拉配置，不把灰度写回磁盘。
+Future<AnimeMaintenanceGate> _backgroundAnimeGate(Directory support) async {
+  const limit = Duration(seconds: 2);
+  final memory = await FileRolloutMemory.open(File(path.join(support.path, 'rollout.json')), readOnly: true);
+  final account = relayBase() == null ? null : (await SecureAppAccountVault().read(appAccountSlot).timeout(limit))?.accountId;
+  final info = await PackageInfo.fromPlatform().timeout(limit);
+  final rollouts = Rollouts(
+    memory: memory,
+    channel: appFlavor ?? 'development',
+    platform: campusRelayPlatform,
+    versionCode: int.parse(info.buildNumber),
+    accountId: () => account,
+  );
+  return (enabled: () => rollouts.isOn(animeFlag), dispose: rollouts.dispose);
+}
+
+BackgroundTaskRunner _headlessAnime(Directory support, NetworkPolicy policy, AccountGateway? gateway) =>
+    AnimeBackgroundRunner(
+      support: support,
+      network: policy,
+      enabled: () => animeFlag.fallback,
+      openGate: () => _backgroundAnimeGate(support),
+      timetable: () async => gateway == null
+          ? const CampusTimetable([], gap: TimetableGap.signedOut)
+          : campusTimetableToday(gateway, signedIn: gateway.activeSession != null),
+      onWifi: maintenanceWifiConnected,
+      notify: SyncNotifications().showAnime,
+    );
+
+// 教务已先单独执行。漫画本机备份须使用同样受限的策略。动漫检查自行另核对浏览权限和灰度。
 Iterable<BackgroundTaskRunner> _allowedRunners(Iterable<BackgroundTaskRunner> runners, NetworkPolicy policy) =>
     runners.where((runner) => switch (runner.consumer) {
       BackgroundConsumerId.eduAutoSync => false,
@@ -419,9 +545,10 @@ Future<void> headlessAutoSync(
   final timer = Timer(deadline.difference(DateTime.now()), ownership.stop);
   bool keepGoing() => !_stopped && !ownership.released && DateTime.now().isBefore(deadline) && IsolateNameServer.lookupPortByName(_portName) == null;
   try {
+    AccountGateway? campus;
     if (runEducation && keepGoing()) {
       try {
-        final gateway = await ownership.open(openGateway);
+        final gateway = campus = await ownership.open(openGateway);
         if (gateway != null && keepGoing()) {
           await ownership.track(() => _runEducation(gateway, keepGoing));
         }
@@ -434,7 +561,10 @@ Future<void> headlessAutoSync(
       try {
         final consumers = [
           ...runners,
-          if (includeMaintenance) for (final create in _headlessRunnerFactories) create(support, policy),
+          if (includeMaintenance) ...[
+            _headlessManga(support, policy),
+            _headlessAnime(support, policy, campus),
+          ],
         ];
         await ownership.runAdditional(_allowedRunners(consumers, policy), deadline, keepGoing);
       } finally {
@@ -722,6 +852,8 @@ class ForegroundSync {
   VoidCallback? _activeCancelRequests;
 
   bool _resourcesConfirmed = false;
+  Future<void> Function()? _restoreAnime;
+  Future<void> Function()? _detachAnime;
   final _runners = <BackgroundConsumerId, BackgroundTaskRunner>{};
   NetworkPolicy _policy = const OnlineNetworkPolicy();
 
@@ -839,7 +971,18 @@ class ForegroundSync {
   @visibleForTesting
   void disposeForTest() => _dispose();
 
+  Future<void> detachAnime() async {
+    final cleanup = _detachAnime;
+    _detachAnime = null;
+    _restoreAnime = null;
+    _runners.remove(BackgroundConsumerId.animeMaintenance);
+    await cleanup?.call();
+  }
+
   void _dispose() {
+    unawaited(detachAnime().catchError((Object error, StackTrace stack) {
+      campusLog('[Anime] action=detach errorType=${error.runtimeType}\n$stack');
+    }));
     if (campusIsOhos && IsolateNameServer.lookupPortByName(_portName) == _port.sendPort) {
       _ohosBgSyncChannel.setMethodCallHandler(null);
     }
@@ -904,7 +1047,14 @@ void watchAutoSync(AppSession session, AutoSync autoSync, AppHooks hooks, Foregr
         await catchUp();
       }
     }, service: NetworkService.eduAuto, background: true);
-    // 先恢复漫画需求，避免未登录时教务撤销系统已有的漫画排程。
+    // 先恢复动漫、漫画需求，避免未登录时教务撤销系统已有的排程。
+    if (foreground.resourcesConfirmed) {
+      try {
+        await foreground._restoreAnime?.call();
+      } catch (error, stack) {
+        campusLog('[Anime] action=restore_schedule errorType=${error.runtimeType}\n$stack');
+      }
+    }
     if (autoSync.scheduler case final BackgroundTaskScheduler scheduler when mangaSupport != null && foreground.resourcesConfirmed) {
       try {
         final preferences = await MangaAutoBackupStore(_mangaBase(mangaSupport)).readSchedule();

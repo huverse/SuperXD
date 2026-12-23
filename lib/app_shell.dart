@@ -13,6 +13,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'package:superxd/app_anime_binding.dart';
 import 'package:superxd/app_anime_player.dart';
+import 'package:superxd/app_anime_widgets.dart';
 import 'package:superxd/app_diagnostics.dart';
 import 'package:superxd/app_services.dart';
 import 'package:superxd/app_session.dart';
@@ -79,6 +80,8 @@ import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/status_bar_scroll.dart';
 import 'package:superxd/theme/wallpaper_tone.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_link_inbox.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_settings_port.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
@@ -178,7 +181,15 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     // 工具与各自的服务都登记在注册表里；代签凭据包与私信共用同一个自建中转，地址同样只从构建参数来。
     catalog: toolboxCatalog,
     cinemaModePrefStore: FileCinemaModePrefStore.lazy(getApplicationSupportDirectory),
-    bindAnimeUi: bindAnimeGatewayUi,
+    bindAnimeUi: (workspace) => bindAnimeGatewayUi(
+      workspace,
+      animeWidgets: _animeWidgets,
+      maintenance: switch (widget.services.animeMaintenance) {
+        final binding? => AnimeMaintenancePort(load: binding.load, save: binding.save),
+        null => null,
+      },
+      onCleared: widget.services.animeMaintenance?.cleared,
+    ),
     openAnimePlayer: (context, service, request) => openAnimePlayer(
       context, service, request,
       displayOrientation: _toolbox.displayOrientation,
@@ -245,18 +256,27 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
 
   BuildContext? Function()? _navigatorContext;
   MangaOAuthInbox? _mangaOAuth;
-  StreamSubscription<void>? _mangaFeatures;
+  AnimeLinkInbox? _animeLinks;
+  late final _animeWidgets = AnimeWidgetLifecycle(
+    features: _toolbox.features,
+    accounts: widget.services.appAccounts,
+    onChange: _resumeOAuth,
+  );
 
-  void _resumeOAuth() => _mangaOAuth?.resume();
+  void _resumeOAuth() {
+    _mangaOAuth?.resume();
+    _animeLinks?.resume();
+  }
 
   void _listenOAuth() {
     final port = _toolbox.mangaOAuthCallback;
     final legal = widget.services.legal;
     final features = _toolbox.features;
     if (port == null || legal == null || features == null) return;
-    bool canConsume() => mounted && _navigatorContext?.call()?.mounted == true &&
-        legal.agreedRevision != null && features.isOn(mangaFlag) &&
+    bool canOpen() => mounted && _navigatorContext?.call()?.mounted == true &&
+        legal.agreedRevision != null &&
         (widget.splashGone?.value ?? true) && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    bool canConsume() => canOpen() && features.isOn(mangaFlag);
     final inbox = _mangaOAuth = MangaOAuthInbox(
       canConsume: canConsume,
       openService: () async {
@@ -276,11 +296,16 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
         if (context != null && context.mounted) showCampusToast(context, message);
       },
     );
-    _mangaFeatures = features.changes.listen((_) => _resumeOAuth());
+    final links = _animeLinks = AnimeLinkInbox(
+      port: port,
+      runtime: _toolbox,
+      navigatorContext: () => _navigatorContext?.call(),
+      canOpen: canOpen,
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) => _resumeOAuth());
     widget.splashGone?.addListener(_resumeOAuth);
     unawaited(legal.agreed.then((_) => _resumeOAuth()));
-    unawaited(inbox.listen(port));
+    unawaited(inbox.listen(links));
   }
   Timer? _warmTimer;
   Timer? _shortcutTimer;
@@ -306,6 +331,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     WidgetsBinding.instance.addObserver(this);
     nativeSurfaceWake.addListener(_onSurfaceWake);
     _listenOAuth();
+    _animeWidgets.start();
     widget.services.mangaMaintenance?.register(() async {
       if (!mounted) throw StateError('应用外壳已关闭');
       await _toolbox.initialize();
@@ -494,7 +520,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
       return;
     }
     if (state != AppLifecycleState.resumed) return;
-    _resumeOAuth();
+    _animeWidgets.resume();
     // 熄屏解锁或切回前台时立即下发强制帧，避免 paused→resumed 边界上的帧门控竞态把首帧推迟到系统超时。
     SchedulerBinding.instance.scheduleForcedFrame();
     // 后台或熄屏返回首 1.5s 暂缓液态玻璃掉帧计数，避免 OS 回收后的首几帧把玻璃质量误降级。
@@ -798,9 +824,11 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     WidgetsBinding.instance.removeObserver(this);
     nativeSurfaceWake.removeListener(_onSurfaceWake);
     widget.splashGone?.removeListener(_resumeOAuth);
-    unawaited(_mangaFeatures?.cancel());
+    _animeWidgets.dispose();
     _mangaOAuth?.dispose();
     _mangaOAuth = null;
+    _animeLinks?.dispose();
+    _animeLinks = null;
     if (_splashListener case final listener?) {
       widget.splashGone?.removeListener(listener);
       _splashListener = null;

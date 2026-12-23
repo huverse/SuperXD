@@ -74,5 +74,6 @@ abstract interface class AnimeBackupPort {
   Future<void> testWebDavConnection();
   int get maxBackupBytes;
   Future<Uint8List> exportBackup(String expectedFingerprint);
+  Future<bool> exportBackupToFile(String expectedFingerprint, {required bool Function() current});
   Future<Future<void> Function()> previewBackup(Uint8List bytes, String expectedFingerprint);
 }

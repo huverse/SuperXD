@@ -4,6 +4,8 @@
 
 # 文件职责
 
+- rollouts.dart 的 nextReview 按灰度时钟计算点名、账号满天数和规则变化的下次复核时间。targetUntil 提供有效点名的截止时刻，供 app_anime_widgets.dart 发布快照。
+
 - edu_plugins.dart：设备级插件安装、删除、契约自检、开发者模式可用性与通知；接收字节和选择器给出的文件名，按包内容校验，使用 domain 注入的存储、读包、自检端口；日志仅内存，每插件最多 eduPluginLogLimit 条。
 
 - edu_schools.dart：设备级学校注册表 EduSchools（人工决策在类上）：本机加载、稳定排序、搜索、逐字段校验、自填增删和最近选校（自填学校所属插件停用、不兼容、下架或已删除时仍列在暂不可用并允许删除，loginSchool 只选可用学校）；删除前经注入回调查询账号占用，变更排队且保存成功后才通知；withSchoolBinding 在同一锁内核对学校并执行登录落库，人工决策在方法上。

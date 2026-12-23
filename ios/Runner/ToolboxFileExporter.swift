@@ -16,6 +16,11 @@ final class ToolboxFileExporter: NSObject, QLPreviewControllerDataSource {
   ]
   // 一次性导出只放行图片、PDF、压缩包与漫画备份。漫画备份和 PDF 一样存到「文件」。
   private static let externalMimes: Set<String> = ["image/jpeg", "image/png", "image/webp", "application/pdf", "application/zip", "application/x-tachibk", "application/x-sxdsidecar"]
+  private static let animeExtensions = [
+    "video/mp4": "mp4", "application/zip": "zip", "application/json": "json", "application/xml": "xml",
+    "application/x-subrip": "srt", "text/vtt": "vtt", "text/x-ssa": "ass",
+  ]
+  private static let animeSource = #"^toolbox/anime/(downloads/[a-f0-9]{64}/(video\.mp4|subtitle\.(srt|vtt|ass))|cache/export_[A-Za-z0-9]{6}/((backup|hls)\.zip|danmaku\.(json|xml)))\z"#
   // 系统相册收得下的格式；webp 先转成 JPEG 再存。
   private static let photoMimes: Set<String> = ["image/jpeg", "image/png", "image/gif", "image/webp"]
   private static let videoMimes: Set<String> = ["video/mp4", "video/quicktime"]
@@ -53,6 +58,45 @@ final class ToolboxFileExporter: NSObject, QLPreviewControllerDataSource {
         } else {
           export(source, filename: filename, mime: mime, result: result)
         }
+      case "publishAnime":
+        let root = Self.supportDirectory()
+        let canonical = root.resolvingSymlinksInPath().path + "/"
+        guard let raw = arguments["source"] as? String,
+              let prefix = [root.path + "/", canonical].first(where: { raw.hasPrefix($0) }),
+              let filename = arguments["filename"] as? String,
+              filename.range(of: #"^Anime_[a-f0-9]{32}\.[a-z0-9]+\z"#, options: .regularExpression) != nil,
+              let mime = arguments["mimeType"] as? String, Self.animeExtensions[mime] == (filename as NSString).pathExtension
+        else { throw ExportError.invalid }
+        let relative = String(raw.dropFirst(prefix.count))
+        guard relative.range(of: Self.animeSource, options: .regularExpression) != nil else { throw ExportError.invalid }
+        let source = try Self.file(raw, inside: root)
+        let details = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard source.path == canonical + relative, source.pathExtension == (filename as NSString).pathExtension,
+              details.isRegularFile == true, (details.fileSize ?? 0) > 0 else { throw ExportError.invalid }
+        // 此入口明确导出到「文件」。视频不申请相册权限，加密包不弹分享面板。
+        export(source, filename: filename, mime: mime, result: result, documentsOnly: true)
+      case "shareText":
+        guard let text = arguments["text"] as? String, text.utf8.count <= 16 * 1024,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+          result(false)
+          return
+        }
+        DispatchQueue.main.async {
+          guard let presenter = UIApplication.shared.topViewController,
+                let view = presenter.viewIfLoaded, view.window?.windowScene?.activationState == .foregroundActive,
+                presenter.presentedViewController == nil, !(presenter is UIActivityViewController),
+                !presenter.isBeingPresented, !presenter.isBeingDismissed else {
+            result(false)
+            return
+          }
+          let controller = UIActivityViewController(activityItems: [text], applicationActivities: nil)
+          if let popover = controller.popoverPresentationController {
+            popover.sourceView = view
+            popover.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+          }
+          controller.completionWithItemsHandler = { _, completed, _, _ in result(completed) }
+          presenter.present(controller, animated: true)
+        }
       case "shareImage":
         let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let source = try Self.file(arguments["source"], inside: cache)
@@ -76,8 +120,8 @@ final class ToolboxFileExporter: NSObject, QLPreviewControllerDataSource {
     }
   }
 
-  private func export(_ source: URL, filename: String, mime: String, result: @escaping FlutterResult) {
-    if Self.photoMimes.contains(mime) || Self.videoMimes.contains(mime) {
+  private func export(_ source: URL, filename: String, mime: String, result: @escaping FlutterResult, documentsOnly: Bool = false) {
+    if !documentsOnly && (Self.photoMimes.contains(mime) || Self.videoMimes.contains(mime)) {
       saveToPhotos(source, filename: filename, mime: mime, result: result)
     } else {
       worker.async {
