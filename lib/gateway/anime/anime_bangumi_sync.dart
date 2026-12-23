@@ -644,7 +644,7 @@ final class AnimeBangumiSync {
       final raw = await _apiCall(
         owner,
         'GET',
-        '/v0/users/${owner.username}/collections$suffix',
+        '/v0/users/${suffix.isEmpty ? owner.username : '-'}/collections$suffix',
         query: {if (suffix.isEmpty) 'subject_type': '2', 'limit': '$limit', 'offset': '$offset'},
       );
       final data = _object(raw);
@@ -1009,7 +1009,7 @@ final class _EpisodeIntent implements _Intent {
       ? ('PUT', '/v0/users/-/collections/-/episodes/${before.keys.single}', {'type': status.bangumiId})
       : (
           'PATCH',
-          '/v0/users/$username/collections/$subjectId/episodes',
+          '/v0/users/-/collections/$subjectId/episodes',
           {'episode_id': before.keys.toList(), 'type': status.bangumiId},
         );
 }

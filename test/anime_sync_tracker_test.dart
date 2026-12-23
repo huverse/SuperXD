@@ -1264,7 +1264,7 @@ void _bangumiTests() {
             ], total: 101),
     );
     final episodes = await sync.pullEpisodes(77);
-    expect(requests.last.url.path, '/v0/users/viewer/collections/77/episodes');
+    expect(requests.last.url.path, '/v0/users/-/collections/77/episodes');
     expect(requests.last.url.queryParameters, {'limit': '100', 'offset': '100'});
     expect(episodes.take(4).map((e) => e.status), AnimeBangumiEpisodeStatus.values);
     expect(episodes.last.bangumiEpisodeId, 908);
@@ -1287,7 +1287,7 @@ void _bangumiTests() {
     );
     await sync.pushEpisodes(77, [501, 517, 604, 799, 501]);
     expect(requests.last.method, 'PATCH');
-    expect(requests.last.url.path, '/v0/users/viewer/collections/77/episodes');
+    expect(requests.last.url.path, '/v0/users/-/collections/77/episodes');
     expect(jsonDecode(requests.last.body), {
       'episode_id': [501, 517],
       'type': 2,
