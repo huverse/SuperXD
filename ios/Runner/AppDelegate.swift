@@ -17,6 +17,7 @@ import workmanager_apple
   private let mangaOAuth = MangaOAuthBridge()
   private let mangaChallenge = MangaChallengeBridge()
   private let mangaFiles = MangaFilePicker()
+  private let animeResolve = AnimeMediaResolveBridge()
 
   override func application(
     _ application: UIApplication,
@@ -60,6 +61,7 @@ import workmanager_apple
     captcha.register(messenger: messenger)
     mangaChallenge.register(messenger: messenger)
     mangaFiles.register(messenger: messenger)
+    animeResolve.register(messenger: messenger)
     MangaExternalStorage.shared.register(messenger: messenger, foreground: true)
     SensitiveClipboard.register(messenger: messenger)
     CourseBridge.register(messenger: messenger)

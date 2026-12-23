@@ -38,7 +38,7 @@
 - social 依赖 domain 与 relay。页面只用 SocialService 和 SocialCode。relay 只依赖 domain，负责设备签名、传输、校时及账号注销核对，各签名客户端由组合根注入。
 - application 应用编排：可依赖 domain、gateway。
 - device 设备能力：系统通知、桌面小组件、应用更新等适配器，只实现 domain 端口、只依赖 domain，由组合根注入；页面不直接依赖。
-- gateway 管账号生命周期、教务网关与独立漫画工作区，可依赖 domain、edu、local。
+- gateway 管账号生命周期、教务网关与彼此独立的漫画、动漫工作区，可依赖 domain、edu、local。
 - edu 教务协议与页面解析、local 本地存储：都只依赖 domain。
 - domain 领域核心：纯 Dart 的类型、端口与规则，只依赖自身。
 - theme 主题与通用视觉组件：只依赖自身，外加日志出口 domain/campus_log.dart。
@@ -46,7 +46,8 @@
 # 组合根与路由门禁
 
 - app_shell.dart 经 ToolboxRuntime 注入独立的电影院模式偏好与 openAnimeGatewayWorkspace。动漫快捷入口、侧栏和搜索共用 animeFlag，关闭时直达回普通影院。鸿蒙静态长按菜单不打包灰度入口。见 lib/toolbox/cinema/CLAUDE.md。
-- app_background_sync.dart 按用途过滤维护任务，教务先执行，单项失败继续下一项。动漫维护暂不登记需求。动漫目录与鸿蒙 RDB 的备份排除见 legal_page_test.dart 和 test_backup.mjs。
+- app_shell.dart 向动漫工作区注入联网策略、DeviceAnimeMediaResolver 与 DeviceAnimeSignedVerifier。三端隔离观察桥见 lib/device/CLAUDE.md。协议、扩展、独立下载与同步见 lib/gateway/CLAUDE.md。组合根回归见 anime_integration_wiring_test.dart。
+- app_background_sync.dart 按用途过滤维护任务，教务先执行，单项失败继续下一项。动漫维护暂不登记需求。动漫目录、鸿蒙 RDB 与凭据的备份排除见 legal_page_test.dart、test_backup.mjs 和 test_vault.mjs。
 
 - main.dart 阶段 A 显示 page/painting_splash.dart，快捷入口不展示或轮换画作。阶段 B 并行本机初始化，前台先交接再开库，恢复会话后挂应用，失败可回滚重试。启动不访问教务，同意前不联网。见 local/painting_library.dart、local/font_packs.dart、ResumeSurfaceGuard.kt。
 - app_services.dart 创建 AppServices。前后台用 openEduSchools 加载学校，删除和登录绑定共用锁。签名客户端经 RelayWiring.transportFor 按 domain/network_policy.dart 限制联网。清理、时长券和节日见 leisure.dart、pass.dart、festival_catalog.dart。
@@ -74,7 +75,9 @@
 7. 凭据：用户明确勾选记住账号且认证成功后才写入系统安全存储（关闭后在账号页重新开启也要先登录核对成功）；业务 SQLite、账号索引和日志一律不存密码；用户关闭记住账号或主动退出时立即删除凭据。应用账号的密码与恢复码在本机用中转公钥封装后才发出，中转只存 scrypt 哈希；教务密码与摘要都不出手机（人工决策见 domain/app_account.dart）。
 8. 教务插件目录、当前与上版包、待办及同意记录，百宝箱、下载、游乐场本机成绩、联网偏好、外观和字体包、更新记录与安装包、法务同意和修订号、开发者设置与日志均按设备保留。切换教务账号不清学习通、住理生活或胖乖生活账号。
    - 私信身份、好友与本机库按应用账号隔离，切换或退出不清，删除条件见下。面对面身份和库属设备，已并入的好友仅限对应应用账号，注销时删。见 lib/social/CLAUDE.md。
-   - 系统安全存储的每个命名空间（记住账号、私信身份、应用账号、学习通、拼多多、住理生活、胖乖生活、手写文档、漫画远端图源、追踪授权、同步凭据、同步密钥和扩展敏感偏好）、本机日志目录、下载的字体包目录 font_packs、教务插件目录 edu_plugins 与开发者设置 developer.json 都排除出云备份与设备迁移，新增命名空间要同时加进两份备份规则，iOS 上还要给同名的 IOSOptions（仅本机级别），排除的目录同步加进 main.dart 的 excludeFromBackup，test/legal_page_test.dart 守护。
+   - 系统安全存储的所有命名空间均排除云备份与设备迁移，含记住账号、私信身份、应用账号、学习通、拼多多、住理生活、胖乖生活、手写文档、漫画远端图源与扩展敏感偏好，以及漫画和动漫各自的追踪授权、同步凭据与同步密钥。
+   - 同样排除本机日志目录、下载的字体包目录 font_packs、教务插件目录 edu_plugins 与开发者设置 developer.json。
+   - 新增命名空间同步更新安卓两份备份规则和鸿蒙 backup_config.json，iOS 给同名的仅本机级别 IOSOptions。排除的目录同步加进 main.dart 的 excludeFromBackup。守护见 legal_page_test.dart。
    - 桌面小组件显示的是当前账号的课，跟着账号切换，退出登录即清空；只有它的配色跟随设备设置。
    - 自定义壁纸只经系统照片选择器读用户选中的一张，复制到应用私有目录，不上传、不申请存储权限。
    - 百宝箱不读取教务凭据或 cookie；学习通密码与 cookie 只进系统安全存储，本机不存签到记录。学习通的原始设备信息与 OAID 只在登录、补用户信息时现取，加密后只发给学习通，不落库；账号另存随机设备标识、使用机型与设备码，随代签包分享。

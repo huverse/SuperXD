@@ -215,12 +215,16 @@ class AnimeService extends ChangeNotifier {
   });
 
   Future<bool> clearAll() => _run('clear_all', () async {
-    await _workspace.clearAll();
     try {
-      await _modePrefStore?.saveStartupMode(CinemaStartupMode.normal);
-      await _modePrefStore?.saveLastMode(CinemaMode.normal);
+      await Future.wait([
+        _workspace.clearAll(),
+        if (_modePrefStore case final store?) ...[
+          store.saveStartupMode(CinemaStartupMode.normal),
+          store.saveLastMode(CinemaMode.normal),
+        ],
+      ]);
     } finally {
-      // 即使偏好写入失败也不能再展示被清空的内容。收尾时一并撤回等待期间排队的检索。
+      // 凭据或偏好清除失败时，本机库可能已清空。撤回旧数据和等待期间排队的检索，仍由 _run 报告失败。
       _follows.resetSearch();
       _history.resetSearch();
       _followStatus = null;

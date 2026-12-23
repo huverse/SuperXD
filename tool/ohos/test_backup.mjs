@@ -10,6 +10,7 @@ const source = readFileSync(new URL('ets/backup/SuperXdBackupExtension.ets', roo
 const script = stripTypeScriptTypes(source.replace(/^import [^;]+;/gm, '').replace('export default class', 'class'));
 const rules = JSON.parse(readFileSync(new URL('resources/base/profile/backup_config.json', root), 'utf8')).excludes;
 const base = '/data/storage/el2/base/';
+const animeVaults = ['superxd_anime_tracker', 'superxd_anime_sync', 'superxd_anime_keys'];
 
 function fixture(dynamic = [], failed = null) {
   const removed = [];
@@ -26,7 +27,7 @@ function fixture(dynamic = [], failed = null) {
       accessSync: () => true,
       lstatSync: () => ({isDirectory: () => false}),
       statSync: () => ({isDirectory: () => false}),
-      listFileSync: () => ['ordinary.xml', 'superxd_account.xml', 'FlutterSecureStorage.xml'],
+      listFileSync: () => ['ordinary.xml', 'superxd_account.xml', 'FlutterSecureStorage.xml', ...animeVaults],
       unlinkSync: remove, rmdirSync: remove,
     },
   });
@@ -74,6 +75,16 @@ test('动漫工作区的文件、RDB 和日志均由静态规则及恢复清理�
   assert.equal(audit.errorCode, 0);
   await extension.onRestoreEx({code: 1, name: 'test'}, '');
   for (const path of paths) assert.ok(removed.some(parent => path.startsWith(parent + '/')), path);
+});
+
+test('动漫凭据和密钥在应用与模块两级均排除备份，恢复时清除旧副本', async () => {
+  const paths = [base, base + 'haps/entry/'].flatMap(prefix =>
+    animeVaults.map(namespace => prefix + 'preferences/' + namespace));
+  const {extension, removed} = fixture(paths);
+  for (const path of paths) assert.ok(rules.includes(path), path);
+  assert.equal(JSON.parse(await extension.onBackupEx('')).errorCode, 0);
+  assert.equal(JSON.parse(await extension.onRestoreEx({code: 1, name: 'test'}, '')).errorCode, 0);
+  for (const path of paths) assert.ok(removed.includes(path), path);
 });
 
 test('单项删除失败继续清理其他目录，并返回失败',async () => {

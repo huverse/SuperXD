@@ -8,7 +8,8 @@
 - anime_shell_page.dart 用 CampusNavigationBar 和 AnimatedBranches 管五栏与搜索。anime_service.dart 管设置、追番、历史、分页和退出收尾。存储约定见 lib/local/CLAUDE.md。
 - anime_follow_view.dart 管手动添加、追番分组、排序、布局与状态。anime_history_view.dart 按校园日分组，单删或清空要确认。共用搜索和分页见 anime_collection.dart。
 - 切换时 cinema_search_section.dart 撤回待确认的搜索与续播，cinema_parse_section.dart 撤下鸿蒙粘贴控件。动漫分支动画收尾后释放交互标记，隐藏面板暂停动画。
-- anime_discover_view.dart 和 anime_timeline_view.dart 提供本机在看入口。anime_more_view.dart 管统计、启动偏好、无痕与单独清除动漫数据。
+- anime_discover_view.dart 和 anime_timeline_view.dart 提供本机在看入口。anime_more_view.dart 管统计、启动偏好与无痕。清除前提醒保管恢复码，部分失败时撤下旧记录并提示核对。
+- anime_danmaku_engine.dart 由单调媒体时钟驱动独立画布，播放器位置事件用于校时。弹幕控制器分配轨道，文字缓存上限见 textCacheCapacity。时钟、排轨与重绘见 anime_danmaku_subtitle_test.dart。
 - anime_foundation_test.dart 汇总平台契约、独立工作区、状态管理、快捷入口和双模式组件测试。普通模式回归见下方测试。
 
 # 文件职责

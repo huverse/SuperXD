@@ -4,6 +4,10 @@
 
 # 文件职责
 
+- anime_signed_verifier.dart 的 DeviceAnimeSignedVerifier 只认 SignedContent.animePlugin。官方目录使用内置公钥，第三方按仓库固定公钥，见 lib/gateway/CLAUDE.md。
+- anime_media_resolver.dart 经 superxd/anime_resolve 调用三端前台观察桥，按会话交接、取消和复核候选地址。原生端校验宿主固定脚本摘要，只替换会话号与布尔参数。
+- 安卓 MainActivity.kt 通过 AnimeMediaResolveBridge.kt 绑定独立进程服务。iOS AppDelegate.swift 加载 Runner 编译的 AnimeMediaResolveBridge.swift，使用非持久化 WKWebView。
+- 鸿蒙 EntryAbility.ets 注册 SuperXdAnimeResolvePlugin.ets，AnimeResolveDialog.ets 使用无痕 ArkWeb，与漫画验证窗口互斥。
 - display_orientation_device.dart 的 DeviceDisplayOrientation 串行应用方向与系统栏租约，鸿蒙复用主窗口策略。安卓隐身状态经 MainActivity.kt 交给 ResumeSurfaceGuard.kt 使尾帧失效并保护窗口。
 - 鸿蒙经 SuperXdAntiPeepPlugin.ets 串行等待隐私窗口确认，同一持有者去重。页面租约与防窥组件独立计数，见 display_orientation_test.dart 和 test_anti_peep.mjs。
 
@@ -73,6 +77,7 @@
 # 测试
 
 - anime_foundation_test.dart 通过 anime_platform_cases.dart 验证动漫扩展签名域隔离与公钥用途。
+- anime_media_resolve_test.dart 守护平台通道、授权主机、超时与取消。test_anime_resolve.mjs 核对三端模板摘要、iOS 编译登记与鸿蒙窗口收尾。
 
 - display_orientation_test.dart 验证窗口租约仲裁、异常回滚与隐身计数。方向调用范围见 shell_layout_test.dart，安卓实际截屏需设备验证。
 

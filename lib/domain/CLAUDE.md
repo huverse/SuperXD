@@ -1,12 +1,17 @@
 # domain 领域核心
 
-定位：纯 Dart，不依赖 Flutter，也不依赖项目内其他层。外部包只有五个：uuid 用于生成版本 id，timezone 用于校园时区，crypto 用于日历事件 UID 和 Mihon 源编号，http 用于共用的有界请求内核，cryptography 用于共用的 Ed25519 验签。私信的分享卡片协议也在这里（share_card.dart），供 social、page、toolbox、local 共用。业务端口 CampusGateway 和全部视图类型都定义在这里，供 page、application、gateway 共用。
+- 纯 Dart，不依赖 Flutter 或项目内其他层。share_card.dart 定义私信分享卡片协议，供 social、page、toolbox、local 共用。业务端口 CampusGateway 和视图类型供 page、application、gateway 共用。
+- uuid 生成版本 id，timezone 定义校园时区，crypto 计算摘要，http 用于共用的有界请求内核，cryptography 用于 Ed25519 验签，html 解析动漫规则响应。
 
 # 文件职责
 
 - anime_models.dart 定义影院启动模式、番季集身份、追番状态与 Bangumi 编号、进度和剪辑校准。设备偏好与离线配额见 AnimeSettings。
 - anime_plugin_models.dart 区分规则格式与安装信任来源，保存授权范围与仓库公钥。解析请求与候选播放地址只在内存传递。
-- anime_workspace_port.dart 定义设备级 AnimeWorkspacePort 与工厂。CinemaModePrefStore 独立于两种影院的数据库。
+- anime_workspace_port.dart 定义设备级 AnimeWorkspacePort。工厂返回扩展了嗅探与弹幕的 AnimeGatewayPort。CinemaModePrefStore 独立于两种影院的数据库。
+- anime_kazumi_rule.dart 管 Kazumi 规则导入、脱敏分享、请求构造与 HTML 和 API 响应解析。规则脚本字段仅保留作往返和告警。anime_xpath.dart 限制表达式与 DOM 规模，同一响应共用查询预算。
+- anime_media_resolve.dart 定义隔离观察端口、授权主机与候选媒体校验。改 animeMediaObserverScript 须同步三端模板摘要，见 lib/device/CLAUDE.md。
+- anime_danmaku_models.dart 管弹幕解析、合并、屏蔽预编译和弹弹play 签名。anime_subtitle_parser.dart 按字节与条数限制 SRT、WebVTT、ASS 和 SSA 字幕。
+- anime_sync_models.dart 的 AnimeSyncSnapshot 按 _rowLimit 限制总记录数，分区合并进度、收藏和偏好等数据。规则仅恢复成待确认条目，凭据和执行权限不入快照。
 - manga_models.dart 区分内部漫画源身份与 MihonSourceId，跨脚本与平台传十进制字符串。页引用、只读租约与阅读锚点均按原始页序定位。
 - manga_challenge.dart 定义手动验证请求和隔离窗口端口。扩展交互标记限定单次重跑、同一图源、同一版本与操作。图源异常和聚合搜索失败可携带请求。
 - manga_ports.dart 定义 MangaOAuthCallbackPort 和图源、页面资源、阅读解码、书架、追踪、备份、归档与脚本仲裁端口。MangaRequest 区分手动读图、预取和隐身。forceRefresh 仅供手动重取在线单页。每步脚本交还槽位后才等待外部操作。
@@ -166,6 +171,7 @@
 # 测试
 
 - anime_foundation_test.dart 守护动漫灰度、联网矩阵、追番编号、完播阈值、扩展信任与工作区持久化。
+- anime_xpath_rule_test.dart 守护受限 XPath、规则兼容与分享脱敏。anime_danmaku_subtitle_test.dart 覆盖弹幕和字幕。快照合并与拒收边界见 anime_sync_tracker_test.dart。
 
 - manga_domain_test.dart 守护漫画源编号、阅读锚点、章节访问状态、追踪标识与自动维护调度。备份互操作见 local 的 manga_tachibk_codec_test.dart。
 - manga_plugin_network_test.dart 覆盖通配子域、权限重审、请求头并集、禁用头、限额、图片引用和解密声明。manga_script_crypto_test.dart 核对 NIST SP 800-38A 向量、填充与图片和脚本各自的输入上限。

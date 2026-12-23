@@ -54,14 +54,14 @@ class _AnimeMoreViewState extends State<AnimeMoreView> {
     final proceed = await showCampusConfirm(
       context,
       title: '清除动漫数据？',
-      message: '会删除本机的追番、历史、规则、下载和动漫设置。普通影院数据保留。',
+      message: '会删除本机追番、历史、规则、下载和设置，下次默认进入普通模式。普通影院数据保留。',
       action: '继续',
     );
     if (!proceed || !mounted || service.busy) return;
     final confirmed = await showCampusConfirm(
       context,
       title: '确认清除动漫数据？',
-      message: '清除后无法恢复。下次打开电影院默认进入普通模式。',
+      message: '本机的动漫授权、同步凭据和密钥也会删除，无法撤销。请先保管好恢复码。',
       action: '确认清除',
       destructive: true,
     );

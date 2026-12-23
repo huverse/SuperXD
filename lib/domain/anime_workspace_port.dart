@@ -1,3 +1,5 @@
+import 'package:superxd/domain/anime_danmaku_models.dart';
+import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_plugin_models.dart';
 
@@ -10,7 +12,14 @@ abstract interface class CinemaModePrefStore {
 }
 
 /// 组合根负责定位设备目录，页面仅在进入动漫模式时打开工作区。
-typedef AnimeWorkspaceFactory = Future<AnimeWorkspacePort> Function();
+typedef AnimeWorkspaceFactory = Future<AnimeGatewayPort> Function();
+
+/// 页面只接收经过工作区授权的能力，不直接持有原生窗口、凭据或传输客户端。
+abstract interface class AnimeGatewayPort implements AnimeWorkspacePort {
+  AnimeMediaResolvePort get mediaResolver;
+  bool get danDanConfigured;
+  Future<List<AnimeDanmakuItem>> fetchDanmaku(int episodeId);
+}
 
 // [人工决策-2026-12-23 19:05:06] D2 动漫工作区属于设备，按番、季、集和剪辑版本标识，独立于普通影院。
 abstract interface class AnimeWorkspacePort {
