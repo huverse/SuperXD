@@ -1,0 +1,299 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/gateway/anime/anime_gateway_http.dart';
+
+import 'anime_gateway_bangumi.dart' show registerBangumiTests;
+import 'anime_gateway_dandan.dart' show registerDanDanTests;
+import 'anime_gateway_media.dart' show registerMediaTests;
+import 'anime_gateway_trace.dart' show registerTraceTests;
+
+Matcher _error(AnimeGatewayError code) =>
+    isA<AnimeGatewayException>().having((e) => e.code, 'code', code);
+
+void main() {
+  registerBangumiTests();
+  registerTraceTests();
+  registerDanDanTests();
+  registerMediaTests();
+
+  group('动漫请求内核', () {
+    final url = Uri.https('host.example', '/private-path', {
+      'q': 'query-value',
+    });
+
+    test('仅放行公网 HTTPS，拒绝混合进制、本机别名、映射地址和 NAT64 内网', () {
+      for (final value in [
+        'http://host.example',
+        'https://someone@host.example',
+        'https://host.example:0',
+        'https://host.example:65536',
+        'https://host.example/#data',
+        'https://本机',
+        'https://printer',
+        'https://a.lan',
+        'https://a.local',
+        'https://a.localhost',
+        'https://a.internal',
+        'https://127.0.0.1.',
+        'https://127.1',
+        'https://2130706433',
+        'https://0x7f000001',
+        'https://0x7f.0.0.1',
+        'https://0177.0.0.1',
+        'https://169.254.169.254',
+        'https://198.18.0.1',
+        'https://100.64.0.1',
+        'https://[::1]',
+        'https://[::ffff:127.0.0.1]',
+        'https://[64:ff9b::c0a8:1]',
+        'https://[fd00::123]',
+      ]) {
+        expect(animePublicHttps(Uri.parse(value)), isFalse, reason: value);
+      }
+      expect(animePublicHttps(url), isTrue);
+      expect(animePublicHttps(Uri.parse('https://8.8.8.8:8443/')), isTrue);
+      expect(
+        animePublicHttps(Uri.parse('https://[2606:4700:4700::1111]')),
+        isTrue,
+      );
+    });
+
+    test('策略拒绝不建请求，异常不会把调用方错误文本带出', () async {
+      var sent = 0;
+      final gateway = AnimeGatewayHttp(
+        'Test',
+        onBeforeRequest: () => throw StateError('private'),
+        client: MockClient((request) async {
+          sent++;
+          return http.Response('', 200);
+        }),
+      );
+      addTearDown(gateway.close);
+      await expectLater(
+        gateway.send('GET', url, action: 'detail'),
+        throwsA(_error(AnimeGatewayError.denied)),
+      );
+      expect(sent, 0);
+    });
+
+    test('联网策略同步返回 false 时拒绝访问', () async {
+      var sent = 0;
+      final gateway = AnimeGatewayHttp(
+        'Test',
+        onBeforeRequest: () => false,
+        client: MockClient((request) async {
+          sent++;
+          return http.Response('', 200);
+        }),
+      );
+      addTearDown(gateway.close);
+      await expectLater(
+        gateway.send('GET', url, action: 'detail'),
+        throwsA(_error(AnimeGatewayError.denied)),
+      );
+      expect(sent, 0);
+    });
+
+    test('策略尚未返回时能撤销，旧策略通过也不补发，下一代可继续', () async {
+      final pending = Completer<bool>();
+      var sent = 0;
+      final gateway = AnimeGatewayHttp(
+        'Test',
+        onBeforeRequest: () => pending.future,
+        client: MockClient((request) async {
+          sent++;
+          return http.Response('ok', 200);
+        }),
+      );
+      addTearDown(gateway.close);
+      final first = gateway.send('GET', url, action: 'detail');
+      gateway.cancelPending();
+      await expectLater(first, throwsA(_error(AnimeGatewayError.cancelled)));
+      pending.complete(true);
+      expect(await gateway.send('GET', url, action: 'detail'), 'ok');
+      expect(sent, 1);
+      gateway.close();
+      await expectLater(
+        gateway.send('GET', url, action: 'detail'),
+        throwsA(_error(AnimeGatewayError.cancelled)),
+      );
+    });
+
+    test('传输不响应时仍按时返回且只访问一次', () async {
+      final lateReply = Completer<http.Response>();
+      var sent = 0;
+      final gateway = AnimeGatewayHttp(
+        'Test',
+        client: MockClient((request) {
+          sent++;
+          return lateReply.future;
+        }),
+      );
+      addTearDown(gateway.close);
+      await expectLater(
+        gateway.send(
+          'GET',
+          url,
+          action: 'detail',
+          timeout: const Duration(milliseconds: 30),
+        ),
+        throwsA(_error(AnimeGatewayError.timeout)),
+      );
+      lateReply.complete(http.Response('late', 200));
+      expect(sent, 1);
+    });
+
+    test('拒绝跳转与限流大正文时保留状态并解析 Retry-After', () async {
+      var sent = 0;
+      final gateway = AnimeGatewayHttp(
+        'Test',
+        client: MockClient((request) async {
+          sent++;
+          expect(request.followRedirects, isFalse);
+          return sent == 1
+              ? http.Response(
+                  'redirect',
+                  307,
+                  headers: {'location': 'https://other.example/'},
+                )
+              : http.Response(
+                  'rate limit',
+                  429,
+                  headers: {'Retry-After': '23'},
+                );
+        }),
+      );
+      addTearDown(gateway.close);
+      await expectLater(
+        gateway.send('GET', url, action: 'detail', limit: 1),
+        throwsA(_error(AnimeGatewayError.http)),
+      );
+      await expectLater(
+        gateway.send('GET', url, action: 'detail', limit: 1),
+        throwsA(
+          isA<AnimeGatewayException>()
+              .having((e) => e.statusCode, 'statusCode', 429)
+              .having(
+                (e) => e.retryAfter,
+                'retryAfter',
+                const Duration(seconds: 23),
+              ),
+        ),
+      );
+      expect(sent, 2);
+    });
+
+    test('Retry-After 兼容 HTTP 日期，畸形、负值、溢出与缺失不伪造冷却', () {
+      final future = HttpDate.format(
+        DateTime.now().toUtc().add(const Duration(minutes: 1)),
+      );
+      expect(animeRetryAfter(future)?.inSeconds, inInclusiveRange(57, 60));
+      expect(animeRetryAfter('Wed, 21 Oct 2015 07:28:00 GMT'), Duration.zero);
+      for (final invalid in [null, '', '-1', '0x10', 'foo', '9' * 18]) {
+        expect(animeRetryAfter(invalid), isNull);
+      }
+    });
+
+    test('成功响应仍受长度与严格 UTF-8 校验约束', () async {
+      var sent = 0;
+      final gateway = AnimeGatewayHttp(
+        'Test',
+        client: MockClient(
+          (request) async => ++sent == 1
+              ? http.Response('too long', 200)
+              : http.Response.bytes([0xff], 200),
+        ),
+      );
+      addTearDown(gateway.close);
+      await expectLater(
+        gateway.send('GET', url, action: 'search', limit: 2),
+        throwsA(_error(AnimeGatewayError.tooLarge)),
+      );
+      await expectLater(
+        gateway.send('GET', url, action: 'search'),
+        throwsA(_error(AnimeGatewayError.invalidResponse)),
+      );
+    });
+
+    test('开发者诊断和网络异常只保留固定动作，不透出地址、用户输入和认证信息', () async {
+      final messages = <String>[];
+      final log = campusLog;
+      final diagnostics = campusDiagnostics;
+      addTearDown(() {
+        campusLog = log;
+        campusDiagnostics = diagnostics;
+      });
+      campusLog = messages.add;
+      campusDiagnostics = true;
+      final gateway = AnimeGatewayHttp(
+        'Test',
+        client: MockClient((request) async {
+          throw http.ClientException(
+            'token-value ${request.body}',
+            request.url,
+          );
+        }),
+      );
+      addTearDown(gateway.close);
+      try {
+        await gateway.send(
+          'POST',
+          url,
+          action: 'search',
+          headers: {
+            'Authorization': 'Bearer token-value',
+            'X-Signature': 'test-signature',
+          },
+          body: 'sample-keyword',
+        );
+        fail('应返回网络错误');
+      } on AnimeGatewayException catch (error) {
+        expect(error.code, AnimeGatewayError.network);
+        expect(messages.single, contains('path=/search '));
+        for (final sensitive in [
+          'host.example',
+          'private-path',
+          'query-value',
+          'token-value',
+          'test-signature',
+          'sample-keyword',
+        ]) {
+          expect('$messages $error', isNot(contains(sensitive)));
+        }
+      }
+    });
+
+    test('TTL 从写入算起，替换、LRU 淘汰和总权重同时生效', () {
+      var now = DateTime.utc(2026);
+      final cache = AnimeTtlCache<int, String>(
+        capacity: 2,
+        maxWeight: 4,
+        ttl: const Duration(minutes: 1),
+        now: () => now,
+      );
+      cache.put(1, 'A', weight: 2);
+      cache.put(2, 'B', weight: 1);
+      now = now.add(const Duration(seconds: 50));
+      expect(cache.get(1), 'A');
+      cache.put(3, 'C', weight: 1);
+      expect(cache.get(2), isNull);
+      now = now.add(const Duration(seconds: 10));
+      expect(cache.get(1), isNull);
+      expect(cache.get(3), 'C');
+      cache.put(4, 'D', weight: 4);
+      expect(cache.get(3), isNull);
+      cache.put(4, 'E', weight: 2);
+      cache.put(5, 'F', weight: 2);
+      expect(cache.get(4), 'E');
+      cache.put(4, 'G', weight: 5);
+      expect(cache.get(4), isNull);
+      cache.clear();
+      expect(cache.get(5), isNull);
+    });
+  });
+}
