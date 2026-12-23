@@ -29,6 +29,7 @@ class ChaoxingSignLocation extends StatelessWidget {
     required this.onMapPicked,
     this.rangeCenter,
     this.rangeMeters,
+    this.mapController,
   });
   final ChaoxingController controller;
   final bool manual;
@@ -44,6 +45,7 @@ class ChaoxingSignLocation extends StatelessWidget {
   final ValueChanged<ChaoxingLocation> onMapPicked;
   final ChaoxingLocation? rangeCenter;
   final double? rangeMeters;
+  final ChaoxingInlineMapController? mapController;
 
   @override
   Widget build(BuildContext context) {
@@ -111,6 +113,7 @@ class ChaoxingSignLocation extends StatelessWidget {
             onExpand: busy ? null : onPickOnMap,
             rangeCenter: rangeCenter,
             rangeMeters: rangeMeters,
+            mapController: mapController,
           ),
           SizedBox(height: campusFieldGap(context)),
           _nameField(),

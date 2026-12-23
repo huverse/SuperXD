@@ -100,6 +100,7 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
   bool _codeWrong = false;
   bool _manualLocation = false;
   ChaoxingLocation? _savedLocation;
+  final _inlineMap = ChaoxingInlineMapController();
   // 签完问收藏时收藏了这次的位置（随签到结果交回，见 ChaoxingSignSummary）。
   bool _locationSaved = false;
   ChaoxingQrFeed? _feed;
@@ -335,6 +336,7 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
     // 收藏只走签到成功后的「收藏这次的位置？」询问（500 米内已有收藏不问）。取代选点即收藏的旧做法。
     // [人工决策-2026-10-15 19:42:58] 用户选了补齐参考项目的两处：管理收藏里可以主动在地图上添加（见 chaoxing_location_sheet.dart），
     // 签完的询问多一个「这附近不再问」（见 _offerSaveLocation）。这里地图选点仍然不自动收藏。
+    _inlineMap.cancelPendingLocate();
     setState(() {
       _savedLocation = chosen;
       _address.text = chosen.address;
@@ -1051,11 +1053,17 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
             longitude: _longitude,
             address: _address,
             busy: _busy,
-            onManual: (manual) => setState(() => _manualLocation = manual),
-            onSelect: (location) => setState(() {
-              _savedLocation = location;
-              _address.text = location.address;
-            }),
+            onManual: (manual) {
+              if (manual) _inlineMap.cancelPendingLocate();
+              setState(() => _manualLocation = manual);
+            },
+            onSelect: (location) {
+              _inlineMap.cancelPendingLocate();
+              setState(() {
+                _savedLocation = location;
+                _address.text = location.address;
+              });
+            },
             onSave: () => unawaited(_saveLocation()),
             onPickOnMap: () => unawaited(_pickOnMap()),
             // 地图点出来的位置不带名称，名称框里写的照旧用。
@@ -1065,6 +1073,7 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
             }),
             rangeCenter: _rangeCenter,
             rangeMeters: info.locationRange.toDouble(),
+            mapController: _inlineMap,
           ),
         ],
         if (_needsCode) ...[
