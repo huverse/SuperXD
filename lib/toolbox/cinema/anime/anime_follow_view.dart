@@ -13,16 +13,10 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
-
-const _statuses = {
-  AnimeFollowStatus.watching: CampusIcons.resume,
-  AnimeFollowStatus.wish: CampusIcons.bookmark,
-  AnimeFollowStatus.watched: CampusIcons.success,
-  AnimeFollowStatus.onHold: CampusIcons.pause,
-  AnimeFollowStatus.dropped: CampusIcons.stop,
-};
 
 class AnimeFollowView extends StatelessWidget {
   const AnimeFollowView({super.key, required this.service, this.searchFocusNode});
@@ -62,8 +56,16 @@ class AnimeFollowView extends StatelessWidget {
             ],
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(dialog), child: const Text('取消')),
-            FilledButton(onPressed: submit, child: const Text('添加')),
+            TextButton.icon(
+              onPressed: () => Navigator.pop(dialog),
+              icon: const CampusIcon(CampusIcons.close),
+              label: const Text('取消'),
+            ),
+            FilledButton.icon(
+              onPressed: submit,
+              icon: const CampusIcon(CampusIcons.add),
+              label: const Text('添加'),
+            ),
           ],
         );
       },
@@ -97,7 +99,7 @@ class AnimeFollowView extends StatelessWidget {
       anchor,
       selected: record.status,
       items: [
-        for (final entry in _statuses.entries)
+        for (final entry in animeFollowIcons.entries)
           CampusMenuItem(value: entry.key, label: entry.key.label, icon: entry.value),
         const CampusMenuItem(
           value: AnimeFollowStatus.none,
@@ -131,11 +133,11 @@ class AnimeFollowView extends StatelessWidget {
     child: Row(
       spacing: CampusGap.small,
       children: [
-        for (final status in <AnimeFollowStatus?>[null, ..._statuses.keys])
+        for (final status in <AnimeFollowStatus?>[null, ...animeFollowIcons.keys])
           CampusGlassChip(
             label: status?.label ?? '全部',
             selected: service.followStatus == status,
-            leading: CampusIcon(_statuses[status] ?? CampusIcons.library, size: 16),
+            leading: CampusIcon(animeFollowIcons[status] ?? CampusIcons.library, size: 16),
             onSelected: (selected) async {
               if (!selected && service.follows.isNotEmpty) return;
               if (!await service.filterFollows(status) && context.mounted) {
@@ -147,21 +149,17 @@ class AnimeFollowView extends StatelessWidget {
     ),
   );
 
-  Widget _card(BuildContext context, AnimeFollowRecord record, {required bool grid}) {
+  Widget _card(BuildContext context, AnimeFollowRecord record, {double? coverWidth}) {
     final subject = record.subject;
     final meta = <String>[
       if (subject != null && subject.ratingScore > 0) '${subject.ratingScore.toStringAsFixed(1)} 分',
       if (subject != null && subject.totalEpisodes > 0) '共 ${subject.totalEpisodes} 集',
+      if (record.score > 0) '我评 ${record.score} 分',
     ];
     final palette = CampusPalette.of(context);
     final text = Theme.of(context).textTheme;
     final title = Text(_title(record), style: text.titleMedium, maxLines: 2, overflow: TextOverflow.ellipsis);
-    final description = Text(
-      [record.status.label, ...meta].join(' · '),
-      style: text.bodyMedium?.copyWith(color: palette.onSurfaceVariant),
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-    );
+    final secondary = text.bodyMedium?.copyWith(color: palette.onSurfaceVariant);
     final more = Builder(
       builder: (anchor) => IconButton(
         tooltip: '管理追番',
@@ -169,30 +167,46 @@ class AnimeFollowView extends StatelessWidget {
         onPressed: service.busy ? null : () => _manage(context, anchor, record),
       ),
     );
-    final mark = CampusIcon(_statuses[record.status] ?? CampusIcons.bookmark, color: palette.primary);
+    final mark = CampusIcon(animeFollowIcons[record.status] ?? CampusIcons.bookmark, color: palette.onSurfaceVariant, size: 16);
     return Builder(
       key: ValueKey(record.subjectId),
       builder: (anchor) => CampusSurface(
+        onTap: service.busy ? null : () => openCollectionSubject(context, service, subject),
         onLongPress: service.busy ? null : () => _manage(context, anchor, record),
-        padding: const EdgeInsets.all(CampusGap.medium),
-        child: grid
+        padding: const EdgeInsets.all(CampusGap.small),
+        child: coverWidth != null
             ? Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Row(children: [mark, const Spacer(), more]),
-                  Expanded(child: title),
-                  description,
+                  AnimeCollectionCover(subject: subject, width: coverWidth, showScore: true),
+                  const SizedBox(height: CampusGap.small),
+                  Expanded(child: Padding(padding: const EdgeInsets.symmetric(horizontal: CampusGap.tight), child: title)),
+                  Row(
+                    spacing: CampusGap.tight,
+                    children: [
+                      mark,
+                      Expanded(child: Text(record.status.label, style: secondary, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                      more,
+                    ],
+                  ),
                 ],
               )
             : Row(
                 spacing: CampusGap.medium,
                 children: [
-                  mark,
+                  AnimeCollectionCover(subject: subject, width: 60),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       spacing: CampusGap.tight,
-                      children: [title, description],
+                      children: [
+                        title,
+                        Row(
+                          spacing: CampusGap.tight,
+                          children: [mark, Flexible(child: Text(record.status.label, style: secondary))],
+                        ),
+                        if (meta.isNotEmpty) DotSeparatedText(meta.join(' · '), style: secondary),
+                      ],
                     ),
                   ),
                   more,
@@ -206,22 +220,27 @@ class AnimeFollowView extends StatelessWidget {
     final text = Theme.of(context).textTheme;
     final minimum = math.max(
       140.0,
-      campusTextWidth(context, '标题约六个字', style: text.titleMedium) + CampusGap.medium * 2,
+      campusTextWidth(context, '在看', style: text.bodyMedium) + kMinInteractiveDimension +
+          16 + CampusGap.tight * 2 + CampusGap.small * 2,
     );
-    final height = CampusGap.medium * 2 + kMinInteractiveDimension + CampusGap.small +
-        campusTextHeight(context, '字', style: text.titleMedium) * 2 +
-        campusTextHeight(context, '字', style: text.bodyMedium);
+    final caption = CampusGap.small * 3 + campusTextHeight(context, '字', style: text.titleMedium) * 2 +
+        math.max(kMinInteractiveDimension, campusTextHeight(context, '字', style: text.bodyMedium));
     return SliverLayoutBuilder(
-      builder: (context, constraints) => SliverGrid.builder(
-        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: math.max(1, ((constraints.crossAxisExtent + CampusGap.medium) / (minimum + CampusGap.medium)).floor()),
-          mainAxisExtent: height,
-          crossAxisSpacing: CampusGap.medium,
-          mainAxisSpacing: CampusGap.medium,
-        ),
-        itemCount: rows.length,
-        itemBuilder: (_, index) => _card(context, rows[index], grid: true),
-      ),
+      builder: (context, constraints) {
+        final width = constraints.crossAxisExtent + CampusGap.medium;
+        final count = math.max(1, (width / (minimum + CampusGap.medium)).floor());
+        final cover = width / count - CampusGap.medium - CampusGap.small * 2;
+        return SliverGrid.builder(
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: count,
+            mainAxisExtent: cover * 1.5 + caption,
+            crossAxisSpacing: CampusGap.medium,
+            mainAxisSpacing: CampusGap.medium,
+          ),
+          itemCount: rows.length,
+          itemBuilder: (_, index) => _card(context, rows[index], coverWidth: cover),
+        );
+      },
     );
   }
 
@@ -272,7 +291,7 @@ class AnimeFollowView extends StatelessWidget {
           ? _grid(context, rows)
           : SliverList.separated(
               itemCount: rows.length,
-              itemBuilder: (_, index) => _card(context, rows[index], grid: false),
+              itemBuilder: (_, index) => _card(context, rows[index]),
               separatorBuilder: (_, _) => const SizedBox(height: CampusGap.small),
             ),
     );

@@ -1,104 +1,393 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
+import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_progress_ring.dart';
+import 'package:superxd/theme/campus_refresh.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_image_search_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_search_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/toolbox_image.dart';
 
-class AnimeDiscoverView extends StatelessWidget {
+const _tags = [
+  '日常', '原创', '校园', '搞笑', '奇幻', '百合', '恋爱', '悬疑',
+  '热血', '后宫', '机战', '轻改', '偶像', '治愈', '异世界',
+];
+
+class AnimeDiscoverView extends StatefulWidget {
   const AnimeDiscoverView({super.key, required this.service, required this.onShowWatching});
 
   final AnimeService service;
   final VoidCallback onShowWatching;
 
   @override
-  Widget build(BuildContext context) => AnimeWatchingPanel(
-    icon: CampusIcons.compass,
-    empty: '暂无推荐',
-    onShowWatching: onShowWatching,
-    children: [
-      for (final item in service.watching)
-        Text(
-          item.subject?.displayTitle ?? item.subjectId,
-          style: Theme.of(context).textTheme.bodyLarge,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-        ),
-    ],
-  );
+  State<AnimeDiscoverView> createState() => _AnimeDiscoverViewState();
 }
 
-/// 推荐与时间表只预览最近的本机在看记录。查看完整列表时交给追番页分页读取。
-class AnimeWatchingPanel extends StatelessWidget {
-  const AnimeWatchingPanel({
-    super.key,
-    required this.icon,
-    required this.empty,
-    required this.onShowWatching,
-    required this.children,
-  });
+class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
+  AnimeBrowsePort? get _browse => widget.service.ports.browse;
 
-  final IconData icon;
-  final String empty;
-  final VoidCallback onShowWatching;
-  final List<Widget> children;
+  String? _tag;
+  List<AnimeSubject> _items = const [];
+  int? _next;
+  int _ticket = 0;
+  bool _loading = false;
+  bool _failed = false;
+  bool _retryRefresh = false;
+  bool _loaded = false;
 
   @override
-  Widget build(BuildContext context) {
-    final colors = CampusPalette.of(context);
-    final text = Theme.of(context).textTheme;
-    return CampusScrollFade(
-      bottom: MediaQuery.paddingOf(context).bottom,
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 720),
-          child: ListView(
-            padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
-            children: [
-              if (children.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: CampusGap.section),
-                  child: Column(
-                    spacing: CampusGap.medium,
-                    children: [
-                      CampusIcon(icon, color: colors.onSurfaceVariant, size: 36),
-                      Text(empty, style: text.bodyLarge?.copyWith(color: colors.onSurfaceVariant)),
-                    ],
+  void initState() {
+    super.initState();
+    if (_browse?.autoBrowseAllowed == true) unawaited(_fetch());
+  }
+
+  Future<void> _fetch({bool append = false, bool refresh = false}) async {
+    final browse = _browse;
+    if (browse == null || (append && (_loading || _next == null))) return;
+    final ticket = ++_ticket;
+    final offset = append ? _next! : 0;
+    setState(() {
+      _loading = true;
+      _failed = false;
+    });
+    try {
+      final page = await browse.discover(tag: _tag, offset: offset, refresh: refresh);
+      if (!mounted || ticket != _ticket) return;
+      // 一页可能被完整滤除；仍须按上游原始偏移提供下一页。
+      final seen = <String>{};
+      setState(() {
+        _items = [
+          for (final subject in [if (append) ..._items, ...page.items])
+            if (seen.add(subject.subjectId)) subject,
+        ];
+        _next = page.hasMore && page.nextOffset > offset ? page.nextOffset : null;
+        _loading = false;
+        _loaded = true;
+      });
+    } catch (error, stack) {
+      if (!mounted || ticket != _ticket) return;
+      campusLog('[Anime] action=discover errorType=${error.runtimeType}\n$stack');
+      setState(() {
+        _loading = false;
+        _failed = true;
+        _retryRefresh = refresh;
+      });
+      if (refresh && _items.isNotEmpty && TickerMode.valuesOf(context).enabled) {
+        showCampusToast(context, '刷新失败，已保留上次推荐');
+      }
+    }
+  }
+
+  void _choose(String? tag) {
+    if (tag == _tag) return;
+    if (_browse == null) {
+      setState(() => _tag = tag);
+      return;
+    }
+    _tag = tag;
+    _items = const [];
+    _next = null;
+    _loaded = false;
+    unawaited(_fetch());
+  }
+
+  Widget _search() {
+    final service = widget.service;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+      child: Row(
+        spacing: CampusGap.small,
+        children: [
+          Expanded(
+            child: Material(
+              color: campusSurfaceFill(context),
+              shape: StadiumBorder(side: BorderSide(color: CampusPalette.of(context).surfaceBorder)),
+              child: InkWell(
+                customBorder: const StadiumBorder(),
+                onTap: () => Navigator.of(context).push(CampusPageRoute<void>(
+                  builder: (_) => AnimeSearchPage(
+                    service: service,
+                    onOpen: (context, subject) => openCollectionSubject(context, service, subject),
                   ),
-                )
-              else
-                CampusSurface(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: CampusGap.medium,
+                )),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.medium),
+                  child: Row(
+                    spacing: CampusGap.small,
                     children: [
-                      Wrap(
-                        alignment: WrapAlignment.spaceBetween,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        spacing: CampusGap.small,
-                        runSpacing: CampusGap.small,
-                        children: [
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            spacing: CampusGap.small,
-                            children: [
-                              CampusIcon(icon, color: colors.primary),
-                              Flexible(child: Text('最近在看', style: text.titleMedium)),
-                            ],
+                      CampusIcon(CampusIcons.search, color: CampusPalette.of(context).primary, size: 20),
+                      Flexible(
+                        child: Text(
+                          '搜索番剧',
+                          style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                            color: CampusPalette.of(context).onSurfaceVariant,
                           ),
-                          FilledButton.icon(
-                            onPressed: onShowWatching,
-                            icon: const CampusIcon(CampusIcons.bookmark),
-                            label: const Text('查看在看'),
-                          ),
-                        ],
+                        ),
                       ),
-                      ...children,
                     ],
                   ),
                 ),
+              ),
+            ),
+          ),
+          IconButton.filledTonal(
+            tooltip: '以图搜番',
+            onPressed: () => Navigator.of(context).push(CampusPageRoute<void>(
+              builder: (_) => AnimeImageSearchPage(
+                service: service,
+                onOpen: (context, subject) => openCollectionSubject(context, service, subject),
+              ),
+            )),
+            icon: const CampusIcon(CampusIcons.scanImage),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _heading(String title, IconData icon, {bool watching = false}) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+    child: Wrap(
+      spacing: CampusGap.small,
+      runSpacing: CampusGap.tight,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      alignment: WrapAlignment.spaceBetween,
+      children: [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: CampusGap.small,
+          children: [
+            CampusIcon(icon, color: CampusPalette.of(context).primary, size: 20),
+            Flexible(child: Text(title, style: Theme.of(context).textTheme.titleMedium)),
+          ],
+        ),
+        if (watching)
+          TextButton.icon(
+            onPressed: widget.onShowWatching,
+            icon: const CampusIcon(CampusIcons.bookmark),
+            label: const Text('查看在看'),
+          ),
+      ],
+    ),
+  );
+
+  Widget _filters() => SingleChildScrollView(
+    padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+    scrollDirection: Axis.horizontal,
+    child: Row(
+      spacing: CampusGap.small,
+      children: [
+        for (final tag in <String?>[null, ..._tags])
+          CampusGlassChip(
+            label: tag ?? '全部',
+            selected: tag == _tag,
+            leading: CampusIcon(tag == null ? CampusIcons.services : CampusIcons.tag, size: 16),
+            onSelected: (selected) => _choose(selected ? tag : null),
+          ),
+      ],
+    ),
+  );
+
+  List<AnimeSubject> _local(List<AnimeWatchProgress> recent) {
+    final seen = <String>{};
+    final subjects = [
+      for (final record in widget.service.watching) record.subject,
+      for (final record in recent) record.subject,
+    ];
+    return [
+      for (final subject in subjects.whereType<AnimeSubject>())
+        if (seen.add(subject.subjectId) && (_tag == null || subject.tags.contains(_tag))) subject,
+    ];
+  }
+
+  Widget _footer(List<AnimeSubject> items) {
+    if (_loading) {
+      return const Center(child: CampusProgressRing(size: 36, child: CampusIcon(CampusIcons.compass)));
+    }
+    if (_failed || _next != null || !_loaded && _browse != null) {
+      return Center(
+        child: OutlinedButton.icon(
+          onPressed: () => _failed && _retryRefresh ? _fetch(refresh: true) : _fetch(append: _next != null),
+          icon: CampusIcon(_failed ? CampusIcons.sync : CampusIcons.expand),
+          label: Text(_failed ? '重试' : _next != null ? '加载更多' : '加载热门新番'),
+        ),
+      );
+    }
+    if (items.isNotEmpty) return const SizedBox.shrink();
+    return Center(child: Text('暂无推荐', style: Theme.of(context).textTheme.bodyLarge));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final service = widget.service;
+    final recent = service.settings.incognito ? const <AnimeWatchProgress>[] : service.recentHistory;
+    final watching = service.watching.isNotEmpty;
+    final showCovers = _browse?.autoBrowseAllowed == true;
+    final local = _browse == null;
+    final subjects = local ? _local(recent) : _items;
+    return CampusScrollFade(
+      bottom: MediaQuery.paddingOf(context).bottom,
+      child: CustomScrollView(
+        physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+        slivers: [
+          if (_browse != null) CampusRefreshControl(onRefresh: () => _fetch(refresh: true)),
+          SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _search(),
+                if (recent.isNotEmpty) ...[
+                  _heading('继续观看', CampusIcons.history, watching: watching),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+                    child: Row(
+                      spacing: CampusGap.medium,
+                      children: [
+                        for (final item in recent)
+                          _ResumePoster(
+                            key: ValueKey(item.subjectId),
+                            service: service,
+                            progress: item,
+                            showCovers: showCovers,
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: CampusGap.medium),
+                ],
+                _heading(local ? '本机番剧' : '热门新番', CampusIcons.compass, watching: watching && recent.isEmpty),
+                _filters(),
+                const SizedBox(height: CampusGap.medium),
+              ],
+            ),
+          ),
+          if (subjects.isNotEmpty)
+            AnimePosterGrid(
+              service: service,
+              subjects: subjects,
+              allowImages: !local,
+              onOpen: (subject) => openCollectionSubject(context, service, subject),
+            ),
+          SliverToBoxAdapter(
+            child: Padding(padding: const EdgeInsets.all(CampusGap.large), child: _footer(subjects)),
+          ),
+          const CampusScrollTail(),
+        ],
+      ),
+    );
+  }
+}
+
+class _ResumePoster extends StatefulWidget {
+  const _ResumePoster({super.key, required this.service, required this.progress, required this.showCovers});
+  final bool showCovers;
+  final AnimeService service;
+  final AnimeWatchProgress progress;
+
+  @override
+  State<_ResumePoster> createState() => _ResumePosterState();
+}
+
+class _ResumePosterState extends State<_ResumePoster> {
+  bool _busy = false;
+
+  Future<void> _resume() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await widget.service.resume(context, widget.progress);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final record = widget.progress;
+    final title = record.subject?.displayTitle ?? record.subjectId;
+    // 同步来的已看分集可能没有播放时间。沿用历史页的完播标记，点击从头重播。
+    final progress = record.completed
+        ? 1.0
+        : record.durationMs > 0
+        ? (record.positionMs / record.durationMs).clamp(0.0, 1.0)
+        : 0.0;
+    final play = record.completed ? CampusIcons.restore : CampusIcons.resume;
+    final number = record.episodeNumber.toString().replaceFirst(RegExp(r'\.0$'), '');
+    final episode = record.episodeTitle.isNotEmpty
+        ? record.episodeTitle
+        : record.episodeNumber > 0
+        ? '第 $number 集'
+        : record.completed ? '已看完' : '继续播放';
+    final style = Theme.of(context).textTheme.bodyMedium;
+    final palette = CampusPalette.of(context);
+    const width = 108.0;
+    return Semantics(
+      label: record.completed
+          ? '重新播放，$title，$episode'
+          : '继续观看，$title，$episode，已看 ${(progress * 100).round()}%',
+      button: true,
+      enabled: !_busy,
+      onTap: _busy ? null : _resume,
+      excludeSemantics: true,
+      child: SizedBox(
+        width: width,
+        child: ToolboxImageButton(
+          onTap: _resume,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ClipRRect(
+                borderRadius: ToolboxImageButton.borderRadius,
+                child: AspectRatio(
+                  aspectRatio: 2 / 3,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      AnimePosterImage(url: widget.showCovers ? record.subject?.coverUrl ?? '' : ''),
+                      PositionedDirectional(
+                        bottom: CampusGap.medium,
+                        end: CampusGap.small,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(shape: BoxShape.circle, color: palette.surface),
+                          child: SizedBox.square(
+                            dimension: 32,
+                            child: _busy
+                                ? CampusProgressRing(size: 32, child: CampusIcon(play))
+                                : CampusIcon(play, size: 18, color: palette.primary),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        bottom: 0,
+                        left: 0,
+                        right: 0,
+                        child: LinearProgressIndicator(
+                          value: progress,
+                          minHeight: CampusGap.tight,
+                          backgroundColor: palette.surfaceSelected,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: CampusGap.tight),
+              Text(title, style: style?.copyWith(fontWeight: FontWeight.w600), maxLines: 1, overflow: TextOverflow.ellipsis),
+              Text(episode, style: style?.copyWith(color: palette.onSurfaceVariant), maxLines: 1, overflow: TextOverflow.ellipsis),
             ],
           ),
         ),

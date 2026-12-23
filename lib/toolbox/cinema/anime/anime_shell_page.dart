@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/theme/animated_branches.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -23,7 +24,17 @@ import 'package:superxd/toolbox/toolbox_runtime.dart';
 enum _Section { discover, timeline, follow, history, more }
 
 class AnimeShellPage extends StatefulWidget {
-  const AnimeShellPage({super.key, required this.runtime, required this.onSwitchToNormal, this.active = true});
+  const AnimeShellPage({
+    super.key,
+    required this.runtime,
+    required this.onSwitchToNormal,
+    this.active = true,
+    this.onOpenPlayer,
+    this.bindUi,
+  });
+
+  final AnimeOpenPlayer? onOpenPlayer;
+  final AnimeUiBinding? bindUi;
 
   final ToolboxRuntime runtime;
   final VoidCallback onSwitchToNormal;
@@ -63,6 +74,11 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
       service = AnimeService(
         workspace: await open(),
         modePrefStore: runtime.cinemaModePrefStore,
+        onOpenPlayer: widget.onOpenPlayer,
+        bindUi: widget.bindUi,
+        pickImage: runtime.pickImage,
+        mangaAvailable: runtime.openMangaWorkspace != null,
+        mangaEnabled: () => runtime.features?.isOn(mangaFlag) ?? mangaFlag.fallback,
       );
       if (mounted && await service.load() && mounted) {
         setState(() {
@@ -117,8 +133,16 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
       child: ExcludeFocus(
         excluding: section != _section,
         child: switch (section) {
-          _Section.discover => AnimeDiscoverView(service: service, onShowWatching: _showWatching),
-          _Section.timeline => AnimeTimelineView(service: service, onShowWatching: _showWatching),
+          _Section.discover => AnimeDiscoverView(
+            key: ValueKey(service.dataGeneration),
+            service: service,
+            onShowWatching: _showWatching,
+          ),
+          _Section.timeline => AnimeTimelineView(
+            key: ValueKey(service.dataGeneration),
+            service: service,
+            onShowWatching: _showWatching,
+          ),
           _Section.follow => AnimeFollowView(service: service, searchFocusNode: _search),
           _Section.history => AnimeHistoryView(service: service),
           _Section.more => AnimeMoreView(service: service),
