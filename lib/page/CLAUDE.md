@@ -33,7 +33,7 @@
   - schedule_week_grid.dart：垂直周课表网格 ScheduleWeekGrid（[人工决策] 在文件头，今天页周课表模式与好友分享课表共用）：吸顶月/星期/日期栏（今日高亮胶囊、点日期切日，非教学范围内日期仅展示不可选）、左侧节次与作息起止时间轴、按本周实际有课最大节次自适应行数（至少 4 节，不被作息表 10/12 节或超出范围的非本周晚课撑出底端空排），并按当前字体族、字号缩放（0.80–1.32×）与本周卡片实测换行高度动态调整单节行高与外框总高（标准字号 4–12 节尽量一屏尽览、调大字号时同步长高保信息完整并平滑滚动）；单遍自绘纵横分割线与上午/下午/晚上作息分隔线、按学期课程去重排序轮转分配 10 组高分离度 OKLCH 色相（同课跨周固定且不撞色，深浅八套配色对比度 ≥ 4.5:1）、非本周空位淡显、重叠课角标与选择弹层、课程块与可选日期格完整挂接读屏 onTap 语义、今日高亮/上课中边框/半透实时时间线统一由 LiveClock 与前台恢复同步驱动（跨午夜不脱节）；独立滚动模式包 ScrollEdgeFade 与底栏安全区留白，嵌入模式（embedded）可放进外层列表。
   - side_drawer.dart 的 SideDrawerPanel 只在本次启动首次打开时写签名，滚动切换 Newsreader，合上或推页立即停。常用排在最近之前并去重。改动见类上人工决策。
   - 下拉搜索到位展开为全屏，弹键盘，退出重置进度。空查询列最近与分组，有内容时搜名字和别名。CampusFogScroll 模糊随转场撤掉，推页先记最近再冻结重排，完全覆盖后合侧栏。
-  - quick_entry.dart 提供 QuickEntry 和 QuickCatalog。router.dart 汇总目录，灰度或解锁变化重读。quick_edit_page.dart 勾选即存、拖动排序，暂不可见项留在末尾。用 CampusMove 做换位。
+  - quick_entry.dart 提供 QuickEntry 和 QuickCatalog。router.dart 汇总目录。quick_edit_page.dart 编辑时也随灰度或解锁变化重读，勾选即存、拖动排序，暂不可见项留在末尾。用 CampusMove 做换位。
   - today_day_navigation.dart 管上下拖动切日，阈值 64、上限 120。today_date_transition.dart 将日期与正文按同一进度交接，平移内的透明度紧贴重绘边界。
   - course_cards.dart 的 CourseDayCards 共用有课卡和虚线空档，按 classMoment 切状态，时长用 classDuration。开始前突出上课时刻，之后突出下课时刻。留不下六个课名字时把时刻并入第一行。空档按时长对数增高。revealNow 滚到当前或下一节。showCourseDetail 给课表页编辑入口，读屏整卡一句，见 _CourseCardBody。
   - live_clock.dart 的 LiveClock 整分唤醒，后台暂停。测试用 LiveClock.fixed，秒级更新只在真实时钟下启动。date_rail.dart 的 DateRail 按两行实际字宽定格，边距固定，逐项可点可读。

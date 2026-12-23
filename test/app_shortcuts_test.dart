@@ -12,6 +12,8 @@ import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 
+import 'anime_shortcut_cases.dart' show AnimeTestGate;
+
 class _FakePort implements AppShortcutPort {
   final published = <List<AppShortcut>>[];
   final pinned = <AppShortcut>[];
@@ -34,6 +36,16 @@ class _FakePort implements AppShortcutPort {
   Stream<String> get launches => launchEvents.stream;
 }
 
+class _DelayedPort extends _FakePort {
+  final release = Completer<void>();
+
+  @override
+  Future<void> publish(List<AppShortcut> shortcuts) async {
+    if (shortcuts.any((item) => item.id == 'cinema.anime')) await release.future;
+    await super.publish(shortcuts);
+  }
+}
+
 final _tools = [
   ToolboxModule(
     id: 'demo',
@@ -46,6 +58,71 @@ final _tools = [
 ];
 
 void main() {
+  testWidgets('系统菜单替换期间关闭开关，迟到的发布不会覆盖最新菜单', (tester) async {
+    final gate = AnimeTestGate(enabled: true);
+    final port = _DelayedPort();
+    final runtime = ToolboxRuntime(catalog: toolboxCatalog, features: gate);
+    final shortcuts = AppShortcuts(port: port, tools: runtime.modules, pixelRatio: 1, features: gate, renderIcons: false);
+    addTearDown(runtime.close);
+    addTearDown(gate.close);
+    addTearDown(port.launchEvents.close);
+    addTearDown(shortcuts.dispose);
+    final starting = shortcuts.start();
+    await tester.pump();
+    gate.enable(false);
+    await tester.pump();
+    expect(port.published, isEmpty);
+    shortcuts.open('cinema.anime');
+    expect(shortcuts.pending.value, '/toolbox/cinema');
+    port.release.complete();
+    await starting;
+    await tester.pump();
+    expect(port.published, hasLength(2));
+    expect(port.published.last.map((item) => item.id), isNot(contains('cinema.anime')));
+  });
+
+  testWidgets('动漫入口随开关更新系统菜单和固定权限，已固定的入口在冷启动和热启动均能回到普通影院', (tester) async {
+    final gate = AnimeTestGate();
+    final port = _FakePort();
+    final runtime = ToolboxRuntime(catalog: toolboxCatalog, features: gate);
+    final shortcuts = AppShortcuts(port: port, tools: runtime.modules, pixelRatio: 1, features: gate, renderIcons: false);
+    addTearDown(runtime.close);
+    addTearDown(gate.close);
+    addTearDown(port.launchEvents.close);
+    addTearDown(shortcuts.dispose);
+    Iterable<String> ids() => port.published.last.map((entry) => entry.id);
+
+    shortcuts.open('cinema.anime');
+    expect(shortcuts.pending.value, '/toolbox/cinema');
+    shortcuts.pending.value = null;
+    await shortcuts.start();
+    expect(ids(), unorderedEquals(['express.identity', 'life.zhuli.scan']));
+    expect(await shortcuts.pin('cinema', 'anime'), isFalse);
+    expect(port.pinned, isEmpty);
+
+    gate.enable(true);
+    await tester.pump();
+    expect(ids(), contains('cinema.anime'));
+    expect(await shortcuts.pin('cinema', 'anime'), isTrue);
+    expect(port.pinned.single.label, '动漫模式');
+    port.launchEvents.add('cinema.anime');
+    await tester.pump();
+    expect(shortcuts.pending.value, '/toolbox/cinema/anime');
+    shortcuts.pending.value = null;
+
+    gate.enable(true);
+    await tester.pump();
+    expect(port.published, hasLength(2), reason: '无关配置变更不占用系统发布次数');
+    gate.enable(false);
+    port.launchEvents.add('cinema.anime');
+    await tester.pump();
+    expect(ids(), isNot(contains('cinema.anime')));
+    expect(shortcuts.pending.value, '/toolbox/cinema');
+    shortcuts.pending.value = null;
+    shortcuts.open('/toolbox/cinema/anime');
+    expect(shortcuts.pending.value, '/toolbox/cinema');
+  });
+
   test('小艺与桌面卡片只允许登记的直达目标，路径与真实目录一致', () {
     final tools = ToolboxRuntime(catalog: toolboxCatalog).modules;
     final shortcuts = AppShortcuts(port: _FakePort(), tools: tools, pixelRatio: 1);

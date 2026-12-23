@@ -195,9 +195,14 @@ GPL 的例外：下文第四节所述 math-curve-loaders 改编部分（lib/them
 
 三、参考与借鉴
 
-Kazumi（https://github.com/Predidit/Kazumi，参考版本 d464ac9d96809d68e929f25d015f9f2c40ad7326）
+Kazumi（https://github.com/Predidit/Kazumi，普通影院参考版本 d464ac9d96809d68e929f25d015f9f2c40ad7326，动漫模式参考 v2.5.1，提交 50fa1d77）
 许可：GPL-3.0
-用途：百宝箱「电影院」的规则写法与规则引擎（API 模式：请求模板、限定写法的 JSONPath、分隔串选集）移植自它的 lib/plugins 与 lib/services/plugin，播放清单去广告的判定改编自它的 M3u8AdFilter；按本项目的分层与写法改写，随本项目以 GPL-3.0 分发。片源规则与片源内容不随代码授予任何授权。
+用途：百宝箱「电影院」的规则写法与规则引擎（API 模式的请求模板、限定写法的 JSONPath、分隔串选集）移植自它的 lib/plugins 与 lib/services/plugin，按本项目的分层与写法改写，随本项目以 GPL-3.0 分发。早期播放清单去广告判定改编自 M3u8AdFilter，现已移除。片源规则与片源内容不随代码授予任何授权。
+动漫模式参考其导航、追番与观看历史交互，独立实现，未使用其 Pixiv 图标或 MiSans 字体。
+
+KazumiRules（https://github.com/Predidit/KazumiRules，参考提交 c825b5b4）
+许可：MIT
+用途：动漫模式兼容规则的格式参考。本应用未内置该仓库的番源规则。
 
 flutter_video_parse（https://github.com/zhao004/flutter_video_parse，参考版本 b9ffe59ae4c9fe4b3e9c75b047538a267fed8ee9）与 dart_video_parse（https://github.com/zhao004/dart_video_parse，参考版本 191e42cf08b20663e65c00a02f706c0b9ecf0ffc）
 许可：MIT，Copyright (c) 2026 zhao004

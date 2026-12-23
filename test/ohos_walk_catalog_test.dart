@@ -66,6 +66,7 @@ void main() {
       expect(await redirect('/toolbox/lab'), '/toolbox');
       expect(await redirect('/toolbox/lab/panache'), '/toolbox');
       expect(await redirect('/toolbox/manga'), '/toolbox');
+      expect(await redirect('/toolbox/cinema/anime'), '/toolbox/cinema');
       expect(await redirect('/toolbox/life/pangguai'), '/toolbox/life');
       gate.enabled = true;
       for (final path in paths) {
@@ -114,9 +115,11 @@ void main() {
     expect(entries['games'], hasLength(playgroundCatalog.length));
     final config = jsonDecode(File('ohos/entry/src/main/resources/base/profile/shortcuts_config.json').readAsStringSync()) as Map;
     final shortcuts = (config['shortcuts'] as List).cast<Map<String, dynamic>>();
+    // 鸿蒙长按菜单在打包时固定，不能随运行时灰度变化，仅纳入不带开关的快捷入口。
     expect(shortcuts.map((s) => s['shortcutId']), unorderedEquals([
       for (final tool in tools)
-        for (final shortcut in tool.shortcuts) '${tool.id}.${shortcut.id}',
+        for (final shortcut in tool.shortcuts)
+          if (shortcut.flag == null) '${tool.id}.${shortcut.id}',
     ]));
     final app = jsonDecode(File('ohos/AppScope/app.json5').readAsStringSync()) as Map;
     for (final shortcut in shortcuts) {

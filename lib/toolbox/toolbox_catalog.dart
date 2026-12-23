@@ -1,11 +1,12 @@
 import 'package:flutter/widgets.dart';
 import 'package:go_router/go_router.dart';
 
+import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_page.dart';
-import 'package:superxd/toolbox/cinema/cinema_page.dart';
+import 'package:superxd/toolbox/cinema/cinema_shell.dart';
 import 'package:superxd/toolbox/cinema/cinema_parse_section.dart';
 import 'package:superxd/toolbox/cinema/cinema_search_section.dart';
 import 'package:superxd/toolbox/cinema/cinema_service.dart';
@@ -70,7 +71,7 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
     id: CinemaService.serviceId,
     name: '电影院',
     icon: CampusIcons.cinema,
-    builder: (context) => CinemaPage(runtime: runtime),
+    builder: (context) => CinemaShell(runtime: runtime),
     openService: (context) => CinemaService.open(
       context,
       feed: switch (runtime.cinemaRules) {
@@ -80,6 +81,16 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
       relay: runtime.relayUrl,
     ),
     clearedData: '片源规则、片源同意与看过的记录（再用要重新同意）',
+    // [人工决策-2026-12-23 19:05:06] D1 动漫模式直达由电影院登记，不占用找片与解析的分段。
+    shortcuts: [
+      ToolboxShortcut(
+        id: 'anime',
+        label: '动漫模式',
+        icon: CampusIcons.episodes,
+        flag: animeFlag,
+        builder: (context) => CinemaShell(runtime: runtime, initialMode: CinemaMode.anime),
+      ),
+    ],
     // 首页里的几段（子模块，人工决策见 cinema_page.dart 的 _sections）：共用电影院的服务与数据，不各自登记服务与快捷入口。
     children: [
       ToolboxModule(id: CinemaSearchSection.sectionId, name: '找片', icon: CampusIcons.search, builder: (context) => const CinemaSearchSection()),

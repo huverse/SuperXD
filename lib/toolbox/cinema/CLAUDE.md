@@ -2,6 +2,15 @@
 
 定位：百宝箱里的在线影视（11-27 起不经功能开关、一直显示，人工决策见 domain/feature_flags.dart）：多源搜索、选集、播放与云解析（解析默认开启，保留开关 toolbox.cinema.parse 远程急停；规则包第 4 版起没有云解析源，媒体直链可直接播放，人工决策见 domain/feature_flags.dart），规则写法借鉴 Kazumi（GPL-3.0，出处见 assets/third_party_notices.txt）。搜索、选集、解析与取流在手机上直连第三方片源（国内连不上的源的搜索与选集经开发者部署在 Cloudflare 上的境外转发，Worker 在 server/edge/cinema_forward.ts，人工决策见 cinema_rule.dart 的 CinemaRule.forward），自建中转只发签名的片源规则包，另替片名目录型的源（不给按片名搜的，如 wsy）查片名对应的编号（服务端 src/modules/cinema_catalog）；规则包不进公开仓库，维护者本机签名后上传（tool/cinema_rules.dart、tool/cinema_publish.sh）。四项用户选择与服务器负担的取舍见 cinema_service.dart 文件头的人工决策。
 
+# 动漫模式
+
+- cinema_shell.dart 读独立模式偏好，按需挂载并保留两种模式。animeFlag 关闭直接展示 cinema_page.dart，普通影院准备规则与动漫开库互不等待。
+- anime_shell_page.dart 用 CampusNavigationBar 和 AnimatedBranches 管五栏与搜索。anime_service.dart 管设置、追番、历史、分页和退出收尾。存储约定见 lib/local/CLAUDE.md。
+- anime_follow_view.dart 管手动添加、追番分组、排序、布局与状态。anime_history_view.dart 按校园日分组，单删或清空要确认。共用搜索和分页见 anime_collection.dart。
+- 切换时 cinema_search_section.dart 撤回待确认的搜索与续播，cinema_parse_section.dart 撤下鸿蒙粘贴控件。动漫分支动画收尾后释放交互标记，隐藏面板暂停动画。
+- anime_discover_view.dart 和 anime_timeline_view.dart 提供本机在看入口。anime_more_view.dart 管统计、启动偏好、无痕与单独清除动漫数据。
+- anime_foundation_test.dart 汇总平台契约、独立工作区、状态管理、快捷入口和双模式组件测试。普通模式回归见下方测试。
+
 # 文件职责
 
 - cinema_rule.dart：规则包的外部输入边界 decodeCinemaPackage（验签后的载荷字节 → CinemaPackage）：规则 CinemaRule 是 Kazumi 的 API 模式（请求模板 CinemaRequest、搜索 CinemaSearchConfig（11-21 起可写分类路径 categoryPath，规则包第 6 版写的是 type_name，旧版本忽略）、选集 CinemaChapterConfig 的 delimited 与 nested 两种）加电影院的扩展（规则 id、海报年份备注路径；11-20 起搜索配置可带 chapters：搜索回复每一条自带的剧集，路径相对每条记录、格式同选集，旧版本忽略）；云解析 CinemaParser（回复的业务码按字符串比，地址可按 CinemaCipher 的 AES-128-CBC 解密）。11-20 起片名目录型的源放在顶层 catalogRules（CinemaCatalogConfig：给中转抓片名用的 update 请求，带 @hours、@page，手机只核对写法；搜索请求用 @ids），解出来接在普通源后面、同一个列表；1.0.0-alpha.34 不认这个字段、照旧只用普通源。11-21 起规则包顶层可写境外转发地址 forward（只认 https，不带端口与查询串），规则写 forward: true 的搜索与选集经它（只支持 GET），同意的主体 host 带上转发主机（改走转发要重新同意），旧版本忽略这两个字段、照旧直连。JSONPath 只认 Kazumi 限定的写法（validateCinemaJsonPath）；上限 cinemaRuleLimit（两种合计）、cinemaParserLimit、cinemaPackageMaxBytes，不合格整包不用。

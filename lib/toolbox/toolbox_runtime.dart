@@ -7,6 +7,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 
+import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/course_occurrence.dart';
@@ -96,6 +97,8 @@ class ToolboxRuntime with WidgetsBindingObserver {
     this.campusTimetable,
     this.pinShortcut,
     this.cinemaRules,
+    this.cinemaModePrefStore,
+    this.openAnimeGatewayWorkspace,
     this.displayOrientation,
     this.openMangaWorkspace,
     this.versionCode,
@@ -120,6 +123,8 @@ class ToolboxRuntime with WidgetsBindingObserver {
     this.campusTimetable,
     this.pinShortcut,
     this.cinemaRules,
+    this.cinemaModePrefStore,
+    this.openAnimeGatewayWorkspace,
     this.displayOrientation,
     this.openMangaWorkspace,
     this.versionCode,
@@ -154,6 +159,9 @@ class ToolboxRuntime with WidgetsBindingObserver {
   final ToolboxTimetable? campusTimetable;
   final ToolboxShortcutPin? pinShortcut;
   final ToolboxSignedFetch? cinemaRules;
+  // 启动分流和动漫工作区独立于普通影院服务，直达动漫无需取片源规则。
+  final CinemaModePrefStore? cinemaModePrefStore;
+  final AnimeWorkspaceFactory? openAnimeGatewayWorkspace;
   final DisplayOrientationPort? displayOrientation;
   final MangaWorkspaceFactory? openMangaWorkspace;
   // 本机安装的构建号（规则包的最低客户端按它比）；为空（测试）当 0。

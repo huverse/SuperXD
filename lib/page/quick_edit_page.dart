@@ -27,16 +27,49 @@ class QuickEditPage extends StatefulWidget {
 }
 
 class _QuickEditPageState extends State<QuickEditPage> {
-  late final _entries = widget.catalog.entries();
-  late final _saved = widget.nav.prefs.pinned ?? widget.catalog.defaults;
-  late final _visible = {for (final entry in _entries) entry.id};
-  late final _pinned = [for (final id in _saved) ?_entries.where((entry) => entry.id == id).firstOrNull];
-  late final _groups = {for (final entry in _entries) entry.group};
+  late List<QuickEntry> _entries;
+  late List<String> _saved;
+  late Map<String, QuickEntry> _byId;
+  late List<QuickEntry> _pinned;
+  late Set<String> _groups;
+  final _changes = <StreamSubscription<void>>[];
   final _moves = GlobalKey<CampusMoveScopeState>();
+
+  @override
+  void initState() {
+    super.initState();
+    _readCatalog(widget.catalog.entries());
+    for (final changes in widget.catalog.changes) {
+      _changes.add(changes.listen((_) {
+        if (!mounted) return;
+        final entries = widget.catalog.entries();
+        if (entries.length != _byId.length || entries.any((entry) => !_byId.containsKey(entry.id))) {
+          setState(() => _readCatalog(entries));
+        }
+      }));
+    }
+  }
+
+  // 编辑期间也可能收回开关。以最新保存的顺序重新筛选，暂不可见的常用项仍随下次保存保留。
+  void _readCatalog(List<QuickEntry> entries) {
+    _entries = entries;
+    _saved = widget.nav.prefs.pinned ?? widget.catalog.defaults;
+    _byId = {for (final entry in entries) entry.id: entry};
+    _pinned = [for (final id in _saved) ?_byId[id]];
+    _groups = {for (final entry in _entries) entry.group};
+  }
+
+  @override
+  void dispose() {
+    for (final subscription in _changes) {
+      unawaited(subscription.cancel());
+    }
+    super.dispose();
+  }
 
   Future<void> _save() async {
     try {
-      await widget.nav.pin([for (final entry in _pinned) entry.id, for (final id in _saved) if (!_visible.contains(id)) id]);
+      await widget.nav.pin([for (final entry in _pinned) entry.id, for (final id in _saved) if (!_byId.containsKey(id)) id]);
     } catch (error, stack) {
       campusLog('[QuickNav] action=pin errorType=${error.runtimeType}\n$stack');
       if (mounted) showCampusToast(context, '保存失败，请重试');
@@ -44,6 +77,7 @@ class _QuickEditPageState extends State<QuickEditPage> {
   }
 
   void _toggle(QuickEntry entry) {
+    if (_byId[entry.id] != entry) return;
     _moves.currentState!.move(() => setState(() {
       if (!_pinned.remove(entry)) _pinned.add(entry);
     }));
@@ -69,6 +103,7 @@ class _QuickEditPageState extends State<QuickEditPage> {
         SliverPadding(
           padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
           sliver: SliverReorderableList(
+            key: ObjectKey(_pinned),
             itemCount: _pinned.length,
             // 拖起的卡片保持圆角，投影只画在卡片本身（让出下边距），同开屏画作的播放顺序页。
             proxyDecorator: (child, index, animation) => Stack(children: [

@@ -94,7 +94,8 @@ GoRouter buildRouter({required AppSession session, required AppServices services
     for (final tool in pages)
       if (toolboxRedirect(tools, toolboxPath(tool), unlocks: unlocks, features: features) == null) ...[
         QuickEntry(id: toolboxPath(tool), title: tool.name, icon: tool.icon, group: '百宝箱', keywords: _quickAliases[tool.id] ?? const [], open: (context) => context.push(toolboxPath(tool))),
-        for (final shortcut in tool.shortcuts) QuickEntry(id: '${toolboxPath(tool)}/${shortcut.id}', title: shortcut.label, icon: shortcut.icon, group: '百宝箱', open: (context) => context.push('${toolboxPath(tool)}/${shortcut.id}')),
+        for (final shortcut in tool.shortcuts)
+          if (shortcut.visible(features)) QuickEntry(id: '${toolboxPath(tool)}/${shortcut.id}', title: shortcut.label, icon: shortcut.icon, group: '百宝箱', open: (context) => context.push('${toolboxPath(tool)}/${shortcut.id}')),
       ],
     QuickEntry(id: '/playground', title: '游乐场', icon: CampusIcons.playground, group: '游乐场', keywords: const ['游戏', '挑战', '积分'], open: (context) => context.push('/playground')),
     for (final game in playgroundCatalog)
