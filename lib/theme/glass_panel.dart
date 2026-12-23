@@ -19,6 +19,10 @@ final campusGlassReady = ValueNotifier(false);
 // 正在显示的弹窗层数；大于0时顶栏和底栏改实色，不让弹窗玻璃叠在栏玻璃上，也省下弹窗背后的玻璃渲染。
 final campusOverlayDepth = ValueNotifier(0);
 
+// 仍在导航栈上（含退场动画与暗色遮罩尚未消失期间）的浮层路由深度：install 加一、真正 dispose 才减一。
+// 供鸿蒙顶层原生控件（如 CampusPasteButton）判断暗色遮罩是否完全退出，避免 didPop 第 0 帧提前闪白穿模。
+final campusOverlayMountedDepth = ValueNotifier(0);
+
 // 路由增删可能发生在构建期，此时延到帧末再通知，避免构建中触发重建；其余时刻立即生效。
 void shiftCampusOverlayDepth(int delta) {
   final binding = SchedulerBinding.instance;
@@ -29,16 +33,28 @@ void shiftCampusOverlayDepth(int delta) {
   }
 }
 
-// 浮层路由（弹窗、弹层、菜单）的层数登记：装入时加一；开始关闭（didPop）就减一，栏和遮罩一起恢复玻璃，
-// 不等关闭动画结束、遮罩已消失才突然换回；没经过 pop 被直接移除时在 dispose 补减，只减一次。
+void shiftCampusOverlayMountedDepth(int delta) {
+  final binding = SchedulerBinding.instance;
+  if (binding.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+    binding.addPostFrameCallback((_) => campusOverlayMountedDepth.value += delta);
+  } else {
+    campusOverlayMountedDepth.value += delta;
+  }
+}
+
+// 浮层路由（弹窗、弹层、菜单）的层数登记：装入时加一；开始关闭（didPop）就减 campusOverlayDepth，栏和遮罩一起恢复玻璃，
+// 不等关闭动画结束、遮罩已消失才突然换回；而 campusOverlayMountedDepth 保留到 dispose（退场动画彻底结束、遮罩消失）才减一。
 mixin CampusOverlayDepthRoute<T> on Route<T> {
   bool _counted = false;
+  bool _mountedCounted = false;
 
   @override
   void install() {
     super.install();
     _counted = true;
+    _mountedCounted = true;
     shiftCampusOverlayDepth(1);
+    shiftCampusOverlayMountedDepth(1);
   }
 
   @override
@@ -50,6 +66,7 @@ mixin CampusOverlayDepthRoute<T> on Route<T> {
   @override
   void dispose() {
     _release();
+    _releaseMounted();
     super.dispose();
   }
 
@@ -57,6 +74,12 @@ mixin CampusOverlayDepthRoute<T> on Route<T> {
     if (!_counted) return;
     _counted = false;
     shiftCampusOverlayDepth(-1);
+  }
+
+  void _releaseMounted() {
+    if (!_mountedCounted) return;
+    _mountedCounted = false;
+    shiftCampusOverlayMountedDepth(-1);
   }
 }
 
