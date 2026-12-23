@@ -178,7 +178,8 @@ abstract base class _Vault<T> extends ChangeNotifier {
 
   Future<T?> read() => _lock.synchronized(_load);
 
-  Future<void> deleteAll() => _lock.synchronized(() async {
+  Future<void> deleteAll({bool Function(T?)? matches}) => _lock.synchronized(() async {
+    if (matches != null && !matches(await _load())) throw StateError('当前配置已变更，请重新确认');
     notifyListeners();
     if (_storage case final storage?) {
       await storage.deleteAll();
@@ -221,8 +222,27 @@ abstract base class AnimeSyncCredentialVault extends _Vault<AnimeWebDavConfig> {
     };
   }
 
-  Future<void> write(AnimeWebDavConfig config) => _Vault._lock.synchronized(() async {
-    await _load();
+  Future<void> write(
+    AnimeWebDavConfig config, {
+    bool reusePassword = false,
+    (String, String)? expectedAccount,
+  }) => _Vault._lock.synchronized(() async {
+    final current = await _load();
+    if (expectedAccount != null && expectedAccount != (current?.endpointUrl ?? '', current?.username ?? '')) {
+      throw StateError('当前配置已变更，请重新确认');
+    }
+    if (reusePassword) {
+      if (current == null || current.endpointUrl != config.endpointUrl || current.username != config.username) {
+        throw _badConfig;
+      }
+      return _store(AnimeWebDavConfig(
+        endpointUrl: config.endpointUrl,
+        username: config.username,
+        password: current.password,
+        allowWeakEtag: config.allowWeakEtag,
+        lanConsentOrigin: config.lanConsentOrigin,
+      ));
+    }
     await _store(config);
   });
 }
@@ -270,9 +290,16 @@ abstract base class AnimeSyncKeyVault extends _Vault<AnimeSyncKey> {
     return _install(AnimeSyncKey.generate());
   });
 
-  Future<AnimeSyncKey> importRecoveryCode(String code, {bool replaceExisting = false}) => _Vault._lock.synchronized(() async {
+  Future<AnimeSyncKey> importRecoveryCode(
+    String code, {
+    bool replaceExisting = false,
+    String? expectedFingerprint,
+  }) => _Vault._lock.synchronized(() async {
     final imported = AnimeSyncKey.parse(code);
     final current = await _load();
+    if (expectedFingerprint != null && (current?.fingerprint ?? '') != expectedFingerprint) {
+      throw StateError('当前密钥已变更，请重新确认');
+    }
     if (current != null) {
       if (constantTimeBytesEquality.equals(current.key, imported.key)) return current;
       if (!replaceExisting) throw StateError('替换现有密钥前请确认');

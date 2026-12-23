@@ -14,6 +14,17 @@ abstract interface class CinemaModePrefStore {
 /// 组合根负责定位设备目录，页面仅在进入动漫模式时打开工作区。
 typedef AnimeWorkspaceFactory = Future<AnimeGatewayPort> Function();
 
+/// 同一设备的多个工作区入口共用最新偏好和读改写队列。
+abstract interface class AnimeSettingsUpdater {
+  AnimeSettings get currentSettings;
+  Future<void> updateSettings(AnimeSettings Function(AnimeSettings) change);
+}
+
+/// 同一设备的另一个入口开始清除时撤回旧页面，重新开库会等清除结束。
+abstract interface class AnimeWorkspaceResets {
+  Stream<void> get externalClears;
+}
+
 /// 页面只接收经过工作区授权的能力，不直接持有原生窗口、凭据或传输客户端。
 abstract interface class AnimeGatewayPort implements AnimeWorkspacePort {
   AnimeMediaResolvePort get mediaResolver;

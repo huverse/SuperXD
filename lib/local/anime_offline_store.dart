@@ -305,6 +305,33 @@ final class AnimeOfflineStore {
     return [for (final task in _tasks.values) task.id];
   });
 
+  /// 复用对账时找到的目录，只读成品身份，不提前扫描视频内容。播放前仍须经 readable 复验。
+  Future<List<AnimeOfflineId>> publishedIds({
+    required int limit,
+    required Set<String> exclude,
+  }) => _serial(() async {
+    await _checkRoot();
+    final result = <AnimeOfflineId>[];
+    for (final key in _charges.keys) {
+      if (result.length >= limit) break;
+      if (_tasks.containsKey(key) || exclude.contains(key)) continue;
+      try {
+        final task = await _load(_path(key, published: true));
+        if (task.files.containsKey(_video) ==
+            task.files.containsKey(_playlist)) {
+          throw _invalid;
+        }
+        result.add(task.id);
+      } on FormatException catch (error, stack) {
+        // 无法核实身份的成品仍计入配额，交由显式清理回收。
+        campusLog(
+          '[AnimeOffline] action=read_published errorType=${error.runtimeType}\n$stack',
+        );
+      }
+    }
+    return result;
+  });
+
   Future<void> _restore(String key, Directory dir, _Task task) async {
     // 发布中断可能只改了部分文件名。以发布前写入的摘要还原暂存命名。
     final staged = <String, _Asset>{};
@@ -629,7 +656,7 @@ final class AnimeOfflineStore {
   }
 
   /// 整集逐片核验和改名仅锁本任务。只有最后一次目录改名会改变离线可见性。
-  Future<void> commit(String key) async {
+  Future<void> commit(String key, {void Function()? beforePublish}) async {
     final dir = _path(key);
     final target = _path(key, published: true);
     final task = await _serial(() async {
@@ -657,6 +684,7 @@ final class AnimeOfflineStore {
             throw _invalid;
           }
           if (_used > _quota) throw const AnimeOfflineQuotaExceeded();
+          beforePublish?.call();
           await dir.rename(target.path);
           _tasks.remove(key);
         });

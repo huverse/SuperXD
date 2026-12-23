@@ -5,10 +5,12 @@
 
 # 文件职责
 
-- anime_models.dart 定义影院启动模式、番季集身份、追番状态与 Bangumi 编号、进度和剪辑校准。设备偏好与离线配额见 AnimeSettings。
+- anime_models.dart 定义影院启动模式、番季集身份、追番状态与 Bangumi 编号、进度和剪辑校准。AnimeSettings 管设备偏好与离线配额，AnimeDefault 限制播放、弹幕和下载选项的类型与范围。
 - anime_plugin_models.dart 区分规则格式与安装信任来源，保存授权范围与仓库公钥。解析请求与候选播放地址只在内存传递。
 - anime_workspace_port.dart 定义设备级 AnimeWorkspacePort。工厂返回扩展了嗅探与弹幕的 AnimeGatewayPort。CinemaModePrefStore 独立于两种影院的数据库。
+- AnimeSettingsUpdater 供多入口共享偏好读改写。AnimeWorkspaceResets 通知其他入口撤回旧页面，清除后重新开库。
 - anime_kazumi_rule.dart 管 Kazumi 规则导入、脱敏分享、请求构造与 HTML 和 API 响应解析。规则脚本字段仅保留作往返和告警。anime_xpath.dart 限制表达式与 DOM 规模，同一响应共用查询预算。
+- anime_rule_origins.dart 从当前规则生效的模板提取固定 HTTPS 来源。启用确认、选集与播放共用，变量和返回的链接不能扩大授权。
 - anime_media_resolve.dart 定义隔离观察端口、授权主机与候选媒体校验。改 animeMediaObserverScript 须同步三端模板摘要，见 lib/device/CLAUDE.md。
 - anime_danmaku_models.dart 管弹幕解析、合并、屏蔽预编译和弹弹play 签名。anime_subtitle_parser.dart 按字节与条数限制 SRT、WebVTT、ASS 和 SSA 字幕。
 - anime_sync_models.dart 的 AnimeSyncSnapshot 按 _rowLimit 限制总记录数，分区合并进度、收藏和偏好等数据。规则仅恢复成待确认条目，凭据和执行权限不入快照。

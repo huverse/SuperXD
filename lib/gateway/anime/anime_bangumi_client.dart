@@ -162,7 +162,7 @@ AnimeBangumiSubject _subject(_Json row, {int? weekday}) {
 }
 
 /// 翻页使用上游原始条数，不能用去重和筛选后的列表长度推算偏移。
-final class AnimeBangumiPage extends UnmodifiableListView<AnimeBangumiSubject> {
+final class AnimeBangumiPage<T> extends UnmodifiableListView<T> {
   AnimeBangumiPage._(
     super.items,
     this.rawCount,
@@ -242,6 +242,7 @@ final class AnimeBangumiClient {
     T Function(Object? data) parse, {
     Map<String, String>? params,
     Map<String, Object>? body,
+    bool refresh = false,
   }) async {
     final generation = _http.generation;
     _http.checkGeneration(generation);
@@ -252,7 +253,7 @@ final class AnimeBangumiClient {
     );
     final encoded = body == null ? null : jsonEncode(body);
     final key = (uri, encoded);
-    final hit = _cache.get(key);
+    final hit = refresh ? null : _cache.get(key);
     final raw =
         hit ??
         await _http.send(
@@ -278,11 +279,12 @@ final class AnimeBangumiClient {
     }
   }
 
-  Future<AnimeBangumiPage> _subjects({
+  Future<AnimeBangumiPage<AnimeBangumiSubject>> _subjects({
     required int limit,
     required int offset,
     required Set<int> excludeIds,
     AnimeBangumiSearchQuery? query,
+    bool refresh = false,
   }) async {
     final params = _page(limit, offset);
     final weekdays = query?.weekdays ?? const <int>[];
@@ -297,7 +299,7 @@ final class AnimeBangumiClient {
     // v0 无 ID 过滤器。精确定位直接读取详情，不把数字作为关键词提交。
     if (query?.id case final id?) {
       if (offset > 0) return AnimeBangumiPage._([], 0, 1, offset, limit);
-      final item = await fetchSubjectDetail(id);
+      final item = await fetchSubjectDetail(id, refresh: refresh);
       return AnimeBangumiPage._([if (include(item)) item], 1, 1, offset, limit);
     }
     if (query == null) params['type'] = '2';
@@ -322,42 +324,48 @@ final class AnimeBangumiClient {
       },
       params: params,
       body: query?.toBody(),
+      refresh: refresh,
     );
   }
 
-  Future<AnimeBangumiPage> searchSubjects(
+  Future<AnimeBangumiPage<AnimeBangumiSubject>> searchSubjects(
     AnimeBangumiSearchQuery query, {
     int limit = 20,
     int offset = 0,
     Set<int> excludeIds = const {},
+    bool refresh = false,
   }) => _subjects(
     query: query,
     limit: limit,
     offset: offset,
     excludeIds: excludeIds,
+    refresh: refresh,
   );
 
-  Future<AnimeBangumiPage> fetchTrending({
+  Future<AnimeBangumiPage<AnimeBangumiSubject>> fetchTrending({
     int limit = 24,
     int offset = 0,
     Set<int> excludeIds = const {},
-  }) => _subjects(limit: limit, offset: offset, excludeIds: excludeIds);
+    bool refresh = false,
+  }) => _subjects(limit: limit, offset: offset, excludeIds: excludeIds, refresh: refresh);
 
   /// 换一批时传上一页的 nextOffset，并把已展示的 ID 放入 excludeIds。
-  Future<AnimeBangumiPage> fetchByTag(
+  Future<AnimeBangumiPage<AnimeBangumiSubject>> fetchByTag(
     String tag, {
     int limit = 24,
     int offset = 0,
     String sort = 'heat',
     Set<int> excludeIds = const {},
+    bool refresh = false,
   }) => searchSubjects(
     AnimeBangumiSearchQuery.byTag(tag, sort: sort),
     limit: limit,
     offset: offset,
     excludeIds: excludeIds,
+    refresh: refresh,
   );
 
-  Future<Map<int, List<AnimeBangumiSubject>>> fetchCurrentCalendar() =>
+  Future<Map<int, List<AnimeBangumiSubject>>> fetchCurrentCalendar({bool refresh = false}) =>
       _read('calendar', '/p1/calendar', (payload) {
         final days = _map(_map(payload)['data'] ?? payload);
         if (!days.keys.any(
@@ -376,7 +384,7 @@ final class AnimeBangumiClient {
           }
         }
         return calendar;
-      });
+      }, refresh: refresh);
 
   /// 热度以评分人数计，热度或评分相同的条目按 ID 升序。
   Future<Map<int, List<AnimeBangumiSubject>>> fetchSeasonCalendar(
@@ -384,6 +392,7 @@ final class AnimeBangumiClient {
     int quarter, {
     int maxPages = 8,
     String sort = 'heat',
+    bool refresh = false,
   }) async {
     if (maxPages < 1 ||
         maxPages > 100 ||
@@ -401,6 +410,7 @@ final class AnimeBangumiClient {
         offset: offset,
         limit: 100,
         excludeIds: seen,
+        refresh: refresh,
       );
       _http.checkGeneration(generation);
       for (final subject in result) {
@@ -427,12 +437,12 @@ final class AnimeBangumiClient {
     for (var i = 1; i <= 7; i++) i: [],
   };
 
-  Future<AnimeBangumiSubject> fetchSubjectDetail(int subjectId) =>
+  Future<AnimeBangumiSubject> fetchSubjectDetail(int subjectId, {bool refresh = false}) =>
       _read('subject', '/p1/subjects/${_id(subjectId)}', (value) {
         final subject = _subject(_map(value));
         if (subject.id != subjectId) throw _badResponse;
         return subject;
-      });
+      }, refresh: refresh);
 
   Future<List<AnimeBangumiCharacter>> fetchSubjectCharacters(int subjectId) =>
       _read(
@@ -472,7 +482,7 @@ final class AnimeBangumiClient {
     params: _page(limit, offset),
   );
 
-  Future<List<AnimeBangumiEpisode>> fetchEpisodes(
+  Future<AnimeBangumiPage<AnimeBangumiEpisode>> fetchEpisodes(
     int subjectId, {
     int limit = 100,
     int offset = 0,
@@ -480,7 +490,21 @@ final class AnimeBangumiClient {
   }) => _read(
     'episodes',
     '/v0/episodes',
-    (data) => _episodes(_rows(data)),
+    (data) {
+      final rows = _rows(data);
+      final total = _map(data)['total'];
+      if (rows.length > limit || rows.any((row) =>
+          row.containsKey('subject_id') && _int(row['subject_id']) != subjectId)) {
+        throw _badResponse;
+      }
+      return AnimeBangumiPage._(
+        _episodes(rows),
+        rows.length,
+        total is int && total >= 0 ? total : null,
+        offset,
+        limit,
+      );
+    },
     params: {
       'subject_id': '${_id(subjectId)}',
       ..._page(limit, offset),

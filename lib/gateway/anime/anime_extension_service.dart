@@ -212,6 +212,7 @@ final class AnimeInstalledSource {
     required this.name,
     required this.enabled,
     this.revoked = false,
+    this.canRollback = false,
     this.repoId,
     this.package,
     this.pending,
@@ -220,12 +221,15 @@ final class AnimeInstalledSource {
 
   final String id, name;
   final String? repoId;
-  final bool enabled, revoked;
+  final bool enabled, revoked, canRollback;
   final AnimePluginPackage? package, pending;
   final AnimeKazumiRule? rule;
 
   bool get isKazumi => repoId == null && rule != null;
 }
+
+/// 在仓库互斥区内复核用户确认时的目标。只读本次要修改的来源，缺失项不在列表中。
+typedef AnimeSourceCheck = void Function(List<AnimeInstalledSource> sources);
 
 String _kazumiId(AnimeKazumiRule rule) {
   final name = rule.name.trim().toLowerCase();
@@ -287,11 +291,19 @@ final class AnimeExtensionService {
   final AnimeBeforeRequest? onBeforeRequest;
   final _changes = StreamController<String>.broadcast(sync: true);
   final _pending = <Completer<void>>{};
+  final _grants = <String, Object>{};
   bool _closed = false;
 
   Stream<String> get changes => _changes.stream;
 
+  /// 在 requireEnabled 成功后取本轮授权。停用再启用也不能恢复旧媒体租约。
+  bool Function() validWhileUnchanged(String id) {
+    final grant = _grants[id];
+    return () => !_closed && grant != null && identical(_grants[id], grant);
+  }
+
   void _changed(String id) {
+    _grants.remove(id);
     if (!_closed) _changes.add(id);
   }
 
@@ -302,6 +314,7 @@ final class AnimeExtensionService {
   void close() {
     if (_closed) return;
     _closed = true;
+    _grants.clear();
     for (final cancel in _pending) {
       cancel.complete();
     }
@@ -412,7 +425,12 @@ final class AnimeExtensionService {
   }
 
   /// 第一次绑定时不传 [pinnedKey] 只尝试官方公钥，之后始终沿用已绑定的身份。
-  Future<void> refreshRepository(String repoId, Uint8List envelope, {AnimeRepoKey? pinnedKey}) async {
+  Future<void> refreshRepository(
+    String repoId,
+    Uint8List envelope, {
+    AnimeRepoKey? pinnedKey,
+    void Function(AnimeRepoKey?)? checkIdentity,
+  }) async {
     _id(repoId);
     if (envelope.length > _maxEnvelope) throw _invalid;
     final bytes = Uint8List.fromList(envelope).asUnmodifiableView();
@@ -451,14 +469,25 @@ final class AnimeExtensionService {
         'versions': {for (final entry in catalog.withdrawn.entries) entry.key: entry.value.toList()},
       };
       _checkOpen();
+      checkIdentity?.call(key);
       await _store.writeRegistry({...registry.json, if (catalog.withdrawn.isNotEmpty) 'revocations': intent});
       if (catalog.withdrawn.isNotEmpty) await _revoke(registry, intent);
     });
   }
 
-  Future<void> fetchRepository(String repoId, Uri uri, {AnimeRepoKey? pinnedKey}) async {
+  Future<void> fetchRepository(
+    String repoId,
+    Uri uri, {
+    AnimeRepoKey? pinnedKey,
+    void Function(AnimeRepoKey?)? checkIdentity,
+  }) async {
     _id(repoId);
-    await refreshRepository(repoId, await _fetch(uri, _maxEnvelope), pinnedKey: pinnedKey);
+    await refreshRepository(
+      repoId,
+      await _fetch(uri, _maxEnvelope),
+      pinnedKey: pinnedKey,
+      checkIdentity: checkIdentity,
+    );
   }
 
   Future<_Catalog> _cached(_Registry registry, String repoId) async {
@@ -484,16 +513,23 @@ final class AnimeExtensionService {
     return item;
   }
 
-  Future<void> install(String repoId, String pluginId, {Uint8List? bytes}) async {
+  Future<void> install(
+    String repoId,
+    String pluginId, {
+    Uint8List? bytes,
+    AnimeSourceCheck? check,
+    void Function(AnimeCatalogPlugin)? checkOffer,
+  }) async {
     if (bytes != null && bytes.length > animePluginByteLimit) throw _invalid;
     final Uint8List input;
     String? original;
     if (bytes == null) {
       final offered = await _run((registry) async {
         final item = await _offer(registry, repoId, pluginId);
-        final old = await _store.read(pluginId);
+        checkOffer?.call(item);
+        final old = await _target(registry, pluginId, check);
         if (old != null && old.repoId != repoId) throw StateError('动漫扩展仓库不符');
-        original = old?.current.sha256;
+        original = old?.package?.sha256;
         return item;
       });
       input = await _fetch(offered.url, offered.size);
@@ -502,8 +538,10 @@ final class AnimeExtensionService {
     }
     await _run((registry) async {
       final item = await _offer(registry, repoId, pluginId);
+      checkOffer?.call(item);
+      final old = await _target(registry, pluginId, check);
       // 下载期间可能已卸载或回滚，旧请求不能在完成后重新安装。
-      if (bytes == null && (await _store.read(pluginId))?.current.sha256 != original) {
+      if (bytes == null && old?.package?.sha256 != original) {
         throw StateError('动漫扩展已变化');
       }
       if (input.length != item.size || _digest(input) != item.sha256) throw _invalid;
@@ -515,29 +553,36 @@ final class AnimeExtensionService {
     });
   }
 
-  Future<void> approvePending(String id, {required String expectedSha256}) => _run((registry) async {
-    final state = await _store.read(id);
+  Future<void> approvePending(
+    String id, {
+    required String expectedSha256,
+    AnimeSourceCheck? check,
+  }) => _run((registry) async {
+    final state = await _target(registry, id, check);
     final pending = state?.pending;
-    if (state == null || pending == null || pending.sha256 != expectedSha256) {
+    final repo = state?.repoId;
+    if (repo == null || pending == null || pending.sha256 != expectedSha256) {
       throw StateError('待审扩展已变化');
     }
-    final offered = await _offer(registry, state.repoId, id);
+    final offered = await _offer(registry, repo, id);
     offered._checkPackage(pending, appBuild);
     _checkOpen();
     await _store.approvePending(id, expectedSha256: expectedSha256);
     _changed(id);
   });
 
-  Future<void> rollback(String id) => _run((registry) async {
-    final previous = (await _store.read(id))?.previous;
-    if (previous == null || previous.manifest.minAppBuild > appBuild) throw StateError('没有可回滚版本');
+  Future<void> rollback(String id, {AnimeSourceCheck? check}) => _run((registry) async {
+    final source = await _target(registry, id, check);
+    if (source?.canRollback != true) throw StateError('没有可回滚版本');
     await _store.rollback(id);
     _changed(id);
   });
 
-  Future<List<String>> importKazumi(String input) => _run((registry) async {
+  Future<List<String>> importKazumi(String input, {AnimeSourceCheck? check}) => _run((registry) async {
+    final rules = importKazumiRules(input);
+    await _checkTargets(registry, rules.map(_kazumiId).toSet(), check);
     final ids = <String>[];
-    for (final rule in importKazumiRules(input)) {
+    for (final rule in rules) {
       final id = _kazumiId(rule);
       // 数据规则也必须清理凭据头和不可执行的验证码脚本。覆盖同名规则重新征得启用同意。
       registry.rules[id] = {'rule': jsonDecode(exportRuleForShare(rule).json), 'enabled': false};
@@ -549,9 +594,10 @@ final class AnimeExtensionService {
     return ids;
   });
 
-  Future<AnimeInstalledSource> _installed(_Registry registry, String id) async {
-    if (id.startsWith('kazumi:')) return registry.imported(id);
-    final state = await _store.read(id) ?? (throw StateError('动漫扩展未安装'));
+  Future<AnimeInstalledSource?> _find(_Registry registry, String id) async {
+    if (id.startsWith('kazumi:')) return registry.rules.containsKey(id) ? registry.imported(id) : null;
+    final state = await _store.read(id);
+    if (state == null) return null;
     final package = state.current;
     final repo = registry.repos[state.repoId];
     final latest = repo is _Json && repo.containsKey('pin') ? _object(repo['latest'])[id] : null;
@@ -566,16 +612,28 @@ final class AnimeExtensionService {
       package: package,
       rule: package.rule,
       pending: state.pending,
+      canRollback: state.previous != null && state.previous!.manifest.minAppBuild <= appBuild,
       enabled: known && state.enabled && !state.revoked && package.manifest.minAppBuild <= appBuild,
       revoked: state.revoked || !known,
     );
   }
 
-  Future<List<AnimeInstalledSource>> installed() => _run((registry) async {
+  Future<AnimeInstalledSource> _installed(_Registry registry, String id) async =>
+      await _find(registry, id) ?? (throw StateError('动漫扩展未安装'));
+
+  Future<AnimeInstalledSource?> _target(_Registry registry, String id, AnimeSourceCheck? check) async {
+    final source = await _find(registry, id);
+    check?.call([?source]);
+    _checkOpen();
+    return source;
+  }
+
+  Future<List<AnimeInstalledSource>> _sources(_Registry registry, Iterable<String> ids) async {
     final result = <AnimeInstalledSource>[];
-    for (final id in [...await _store.list(), ...registry.rules.keys]) {
+    for (final id in ids) {
       try {
-        result.add(await _installed(registry, id));
+        final source = await _find(registry, id);
+        if (source != null) result.add(source);
       } on FormatException catch (error, stack) {
         // 单个坏包仍可卸载，不进入可运行列表，也不影响其他来源。
         campusLog('[Anime] action=quarantineExtension errorType=${error.runtimeType}\n$stack');
@@ -583,23 +641,38 @@ final class AnimeExtensionService {
       }
     }
     return List.unmodifiable(result);
-  });
+  }
+
+  Future<void> _checkTargets(_Registry registry, Iterable<String> ids, AnimeSourceCheck? check) async {
+    if (check == null) return;
+    check(await _sources(registry, ids));
+    _checkOpen();
+  }
+
+  Future<List<AnimeInstalledSource>> installed() =>
+      _run((registry) async => _sources(registry, [...await _store.list(), ...registry.rules.keys]));
 
   Future<AnimeInstalledSource> requireEnabled(String id) => _run((registry) async {
     final source = await _installed(registry, id);
     _checkOpen();
     if (!source.enabled) throw StateError('动漫来源未启用');
+    _grants.putIfAbsent(id, Object.new);
     return source;
   });
 
   Future<void> setEnabled(String id, bool enabled) => setEnabledAll([id], enabled);
 
-  Future<void> setEnabledAll(Iterable<String> ids, bool enabled) => _run((registry) async {
+  Future<void> setEnabledAll(Iterable<String> ids, bool enabled, {AnimeSourceCheck? check}) => _run((registry) async {
     final plugins = <String>[];
     final imported = <String>[];
+    final targets = ids.toSet();
+    final sources = await _sources(registry, targets);
+    check?.call(sources);
+    _checkOpen();
+    if (sources.length != targets.length) throw StateError('动漫扩展未安装');
     // 先检查整批。即使存在待审版，也只处理当前版的启用位。
-    for (final id in ids.toSet()) {
-      final source = await _installed(registry, id);
+    for (final source in sources) {
+      final id = source.id;
       if (enabled &&
           (source.revoked ||
               source.rule?.requiresNewerEngine == true ||
@@ -623,7 +696,8 @@ final class AnimeExtensionService {
     }
   });
 
-  Future<void> uninstall(String id) => _run((registry) async {
+  Future<void> uninstall(String id, {AnimeSourceCheck? check}) => _run((registry) async {
+    await _checkTargets(registry, [id], check);
     if (id.startsWith('kazumi:')) {
       registry.rules.remove(id);
       await _store.writeRegistry(registry.json);

@@ -253,11 +253,48 @@ void main() {
     expect(storage.cleared, _Storage.anime);
   });
 
+  test('房间只随发起入口离开，迟到的关闭不影响新入口', () async {
+    final first = await open();
+    final second = await open();
+    final old = await _room(first);
+    await first.close();
+    expect(old.connect, throwsStateError);
+
+    final current = await _room(second);
+    await first.leaveSyncPlay(old);
+    policy.denied.add(NetworkService.animeSync);
+    await expectLater(current.connect(), throwsA(
+      isA<SyncPlayException>().having((error) => error.failure, '联网门禁', SyncPlayFailure.rejected),
+    ));
+    await second.leaveSyncPlay();
+    expect(current.connect, throwsStateError);
+  });
+
+  test('另一入口清除时，旧播放器立即失去写入资格且设置仍可读', () async {
+    final first = await open();
+    final other = await open();
+    final current = first.captureGeneration();
+    var events = 0;
+    final resets = first.externalClears.listen((_) {
+      events++;
+      expect(current(), isFalse);
+      expect(first.currentSettings.readDefault(AnimeDefault.playbackSpeed), 1);
+    });
+    addTearDown(resets.cancel);
+    await first.updateSettings((settings) => settings.withDefault(AnimeDefault.playbackSpeed, 2.0));
+    expect(current(), isTrue);
+    await other.clearAll();
+    expect(events, 1);
+    expect(current(), isFalse);
+    expect(first.captureGeneration()(), isTrue);
+    expect(first.currentSettings.readDefault(AnimeDefault.playbackSpeed), 1);
+  });
+
   test('下载与一起看的订阅暂停时工作区仍能关闭，恢复接收后各自收到结束事件', () async {
     final workspace = await open();
     final together = await _room(workspace);
     final paused = [
-      for (final stream in <Stream<Object>>[workspace.downloads.changes, together.events, together.chats])
+      for (final stream in <Stream<void>>[workspace.downloads.changes, together.events, together.chats, workspace.externalClears])
         stream.listen(null)..pause(),
     ];
     for (final subscription in paused) {

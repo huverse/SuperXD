@@ -1,0 +1,754 @@
+import 'dart:typed_data';
+
+import 'package:superxd/app_anime_player.dart';
+import 'package:superxd/domain/anime_kazumi_rule.dart'
+    show AnimeKazumiRule, AnimeRuleChaptersResult, AnimeRuleSearchResult;
+import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_plugin_models.dart' show AnimeExtensionTrust, AnimePluginRepo;
+import 'package:superxd/domain/anime_sync_models.dart';
+import 'package:superxd/domain/anime_workspace_port.dart';
+import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/gateway/anime/anime_bangumi_client.dart' as catalog;
+import 'package:superxd/gateway/anime/anime_bangumi_sync.dart';
+import 'package:superxd/gateway/anime/anime_extension_service.dart';
+import 'package:superxd/gateway/anime/anime_gateway_http.dart';
+import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
+import 'package:superxd/gateway/anime/anime_trace_moe_client.dart';
+import 'package:superxd/gateway/anime/anime_webdav_sync.dart' as dav;
+import 'package:superxd/local/anime_plugin_package.dart' show AnimePluginPackage;
+import 'package:superxd/local/anime_sync_vault.dart';
+import 'package:superxd/local/anime_tracker_vault.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_image_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_rule_test_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_settings_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_merge.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_ports.dart';
+
+/// 每个入口只借用自己的工作区句柄。清除后由 AnimeService 重新绑定新一代引擎。
+AnimeUiPorts bindAnimeGatewayUi(AnimeGatewayPort port) {
+  if (port is! AnimeGatewayWorkspace) throw ArgumentError('需要完整的动漫工作区');
+  final catalog = AnimeCatalogBinding(port);
+  final extensions = AnimeExtensionBinding(port);
+  final sources = AnimeSourcesBinding(port);
+  return AnimeUiPorts(
+    browse: catalog,
+    detail: catalog,
+    images: catalog,
+    sources: sources,
+    extensions: extensions,
+    ruleTest: extensions,
+    downloads: AnimeDownloadBinding(port, sources),
+    tracking: AnimeTrackingBinding(port),
+    webDav: AnimeWebDavBinding(port),
+    defaults: AnimeDefaultsBinding(port),
+  );
+}
+
+final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, AnimeImagePort {
+  const AnimeCatalogBinding(this.workspace);
+
+  final AnimeGatewayWorkspace workspace;
+
+  @override
+  bool get autoBrowseAllowed => workspace.allows(NetworkService.animeBrowse, userInitiated: false);
+
+  @override
+  bool get browseAllowed => workspace.allows(NetworkService.animeBrowse);
+
+  String _image(String raw) => raw.isNotEmpty && browseAllowed ? animePublicUri(raw)?.toString() ?? '' : '';
+
+  AnimeSubject _subject(catalog.AnimeBangumiSubject item) {
+    if (item.type != 2 || item.nsfw) throw const AnimeGatewayException(AnimeGatewayError.invalidResponse);
+    final date = item.date;
+    final validDate =
+        RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(date) &&
+        DateTime.tryParse('${date}T00:00:00Z')?.toIso8601String().startsWith(date) == true;
+    return AnimeSubject(
+      subjectId: 'bgm:${item.id}',
+      bangumiId: item.id,
+      title: item.name,
+      titleCn: item.nameCn,
+      coverUrl: _image(item.image),
+      summary: item.summary,
+      airDate: validDate ? campusMoment(date, 0) : null,
+      airWeekday: item.weekday,
+      rank: item.rank,
+      ratingScore: item.score,
+      votes: item.votes,
+      votesCount: {
+        for (final (i, count) in item.ratingCounts.indexed)
+          if (count > 0) '${i + 1}': count,
+      },
+      tags: item.tags,
+      aliases: item.aliases,
+      totalEpisodes: item.episodes,
+      updatedAt: DateTime.now().toUtc(),
+    );
+  }
+
+  AnimeSubjectsPage _page(catalog.AnimeBangumiPage<catalog.AnimeBangumiSubject> page) =>
+      (items: page.map(_subject).toList(growable: false), hasMore: page.hasMore, nextOffset: page.nextOffset);
+
+  @override
+  Future<AnimeSubjectsPage> discover({String? tag, int offset = 0, bool refresh = false, bool ranked = false}) async {
+    final client = workspace.bangumi;
+    if (tag != null) {
+      return _page(await client.fetchByTag(tag, offset: offset, refresh: refresh, sort: ranked ? 'rank' : 'heat'));
+    }
+    if (!ranked) return _page(await client.fetchTrending(offset: offset, refresh: refresh));
+    return _page(
+      await client.searchSubjects(
+        catalog.AnimeBangumiSearchQuery.parse('sort:rank'),
+        offset: offset,
+        limit: 24,
+        refresh: refresh,
+      ),
+    );
+  }
+
+  @override
+  Future<AnimeSubjectsPage> searchSubjects(String query, {int offset = 0}) async =>
+      _page(await workspace.bangumi.searchSubjects(catalog.AnimeBangumiSearchQuery.parse(query), offset: offset));
+
+  @override
+  Future<Map<int, List<AnimeSubject>>> calendar({int? year, int? quarter, bool refresh = false}) async {
+    final week = switch ((year, quarter)) {
+      (null, null) => await workspace.bangumi.fetchCurrentCalendar(refresh: refresh),
+      (final int y, final int q) => await workspace.bangumi.fetchSeasonCalendar(y, q, refresh: refresh),
+      _ => throw const FormatException('年份和季度需同时指定'),
+    };
+    return week.map((day, list) => MapEntry(day, list.map(_subject).toList(growable: false)));
+  }
+
+  @override
+  Future<AnimeSubject> fetchSubjectDetail(int subjectId, {bool refresh = false}) async =>
+      _subject(await workspace.bangumi.fetchSubjectDetail(subjectId, refresh: refresh));
+
+  AnimeDetailComment _comment(catalog.AnimeBangumiComment item) => AnimeDetailComment(
+    content: item.content,
+    nickname: item.nickname,
+    avatar: _image(item.avatar),
+    rate: item.rate,
+    createdAt: item.timestamp > 0 && item.timestamp <= 8640000000000
+        ? DateTime.fromMillisecondsSinceEpoch(item.timestamp * 1000, isUtc: true)
+        : null,
+    replies: item.replies.map(_comment).toList(growable: false),
+  );
+
+  @override
+  Future<List<AnimeDetailComment>> fetchSubjectComments(int subjectId, {int limit = 20, int offset = 0}) async =>
+      (await workspace.bangumi.fetchSubjectComments(
+        subjectId,
+        limit: limit,
+        offset: offset,
+      )).map(_comment).toList(growable: false);
+
+  @override
+  Future<List<AnimeDetailComment>> fetchCharacterComments(int characterId) async =>
+      (await workspace.bangumi.fetchCharacterComments(characterId)).map(_comment).toList(growable: false);
+
+  AnimeCharacterProfile _character(catalog.AnimeBangumiCharacter item) => AnimeCharacterProfile(
+    id: item.id,
+    name: item.nameCn.isEmpty ? item.name : item.nameCn,
+    originalName: item.name,
+    relation: item.relation,
+    image: _image(item.image),
+    summary: item.summary,
+    actors: [
+      for (final actor in item.actors)
+        (
+          id: actor.id,
+          name: actor.nameCn.isEmpty ? actor.name : actor.nameCn,
+          image: _image(actor.image),
+          positions: const ['配音'],
+        ),
+    ],
+  );
+
+  @override
+  Future<List<AnimeCharacterProfile>> fetchSubjectCharacters(int subjectId) async =>
+      (await workspace.bangumi.fetchSubjectCharacters(subjectId)).map(_character).toList(growable: false);
+
+  @override
+  Future<AnimeCharacterProfile> fetchCharacterDetail(int characterId) async =>
+      _character(await workspace.bangumi.fetchCharacterDetail(characterId));
+
+  @override
+  Future<List<AnimePerson>> fetchSubjectStaff(int subjectId) async => [
+    for (final person in await workspace.bangumi.fetchSubjectStaff(subjectId))
+      (
+        id: person.id,
+        name: person.nameCn.isEmpty ? person.name : person.nameCn,
+        image: _image(person.image),
+        positions: person.positions,
+      ),
+  ];
+
+  AnimeBookKind _bookKind(catalog.AnimeBangumiSubject item) {
+    final manga = item.tags.any(const {'漫画', '漫畫', 'マンガ'}.contains);
+    final novel = item.tags.any(const {'小说', '小說', '轻小说', '輕小說', 'ライトノベル'}.contains);
+    if (manga == novel) return AnimeBookKind.unknown;
+    return manga ? AnimeBookKind.manga : AnimeBookKind.novel;
+  }
+
+  @override
+  Future<AnimeSeries> fetchRelationGraph(int subjectId) async {
+    final client = workspace.bangumi;
+    final graph = await client.fetchRelationGraph(subjectId);
+    final root = _subject(graph.subjects[subjectId] ?? await client.fetchSubjectDetail(subjectId));
+    return (
+      watchOrder: [
+        for (final id in graph.watchOrder)
+          if (id == subjectId) root else if (graph.subjects[id] case final item? when !item.nsfw) _subject(item),
+      ],
+      books: [
+        for (final book in graph.relatedBooks)
+          if (!book.nsfw && book.title.isNotEmpty)
+            (title: book.title, image: _image(book.image), relation: book.relation, kind: _bookKind(book)),
+      ],
+      truncated: graph.truncated,
+    );
+  }
+
+  static AnimeEpisodeKind _kind(catalog.AnimeBangumiEpisode row) => switch (row.kind) {
+    catalog.AnimeBangumiEpisodeKind.normal => AnimeEpisodeKind.main,
+    catalog.AnimeBangumiEpisodeKind.sp => AnimeEpisodeKind.sp,
+    catalog.AnimeBangumiEpisodeKind.ova => AnimeEpisodeKind.ova,
+    catalog.AnimeBangumiEpisodeKind.preview => AnimeEpisodeKind.preview,
+    _ => AnimeEpisodeKind.other,
+  };
+
+  static AnimeEpisode _episode(int subjectId, catalog.AnimeBangumiEpisode row, int index, {bool match = false}) {
+    final number = row.ep ?? row.sort;
+    final kind = _kind(row);
+    final label = number == number.truncate() ? number.truncate().toString() : number.toString();
+    return AnimeEpisode(
+      subjectId: 'bgm:$subjectId',
+      seasonId: 's1',
+      episodeId: match ? 'ep:${kind.name}:$label' : 'bgmep:${row.id}',
+      bangumiEpisodeId: row.id,
+      kind: kind,
+      episodeNumber: number,
+      sortOrder: index,
+      title: row.name,
+      titleCn: row.nameCn,
+    );
+  }
+
+  @override
+  Future<AnimeEpisodesPage> fetchSubjectEpisodes(int subjectId, {int offset = 0}) async {
+    final page = await workspace.bangumi.fetchEpisodes(subjectId, offset: offset);
+    return (
+      items: [for (final (i, row) in page.indexed) _episode(subjectId, row, offset + i)],
+      nextOffset: page.nextOffset,
+      hasMore: page.hasMore,
+    );
+  }
+
+  // 追踪对齐前先核对完整目录。同号分集、缺号及片头片尾只能按真实 ID 区分，不能推断播放记录。
+  Future<List<AnimeEpisode>> catalogEpisodes(int subjectId, {bool userInitiated = true}) async {
+    final client = workspace.bangumi;
+    final rows = <int, catalog.AnimeBangumiEpisode>{};
+    final counts = <(AnimeEpisodeKind, double), int>{};
+    var offset = 0;
+    const maxPages = 40;
+    for (var index = 0; ; index++) {
+      if (index >= maxPages) throw const AnimeGatewayException(AnimeGatewayError.tooLarge);
+      if (!workspace.allows(NetworkService.animeBrowse, userInitiated: userInitiated)) {
+        throw const AnimeGatewayException(AnimeGatewayError.denied);
+      }
+      final page = await client.fetchEpisodes(subjectId, offset: offset);
+      for (final row in page) {
+        if (rows.containsKey(row.id)) throw const AnimeGatewayException(AnimeGatewayError.invalidResponse);
+        rows[row.id] = row;
+        counts.update((_kind(row), row.ep ?? row.sort), (n) => n + 1, ifAbsent: () => 1);
+      }
+      offset = page.nextOffset;
+      if (!page.hasMore) {
+        if (rows.length != offset || page.total != null && offset != page.total) {
+          throw const AnimeGatewayException(AnimeGatewayError.invalidResponse);
+        }
+        break;
+      }
+    }
+    return rows.values.indexed
+        .map((entry) {
+          final (i, row) = entry;
+          final number = row.ep ?? row.sort;
+          final kind = _kind(row);
+          final match = number > 0 && kind != AnimeEpisodeKind.other && counts[(kind, number)] == 1;
+          return _episode(subjectId, row, i, match: match);
+        })
+        .toList(growable: false);
+  }
+
+  static AnimeImageMatch _match(AnimeTraceResult row) => AnimeImageMatch(
+    title: row.title,
+    similarity: row.similarity,
+    episodes: row.episodes,
+    from: row.from,
+    to: row.to,
+    image: row.image,
+  );
+
+  @override
+  Future<List<AnimeImageMatch>> searchByImageBytes(Uint8List bytes) async =>
+      (await workspace.traceMoe.searchByImageBytes(bytes)).map(_match).toList(growable: false);
+
+  @override
+  Future<List<AnimeImageMatch>> searchByImageUrl(String url) async =>
+      (await workspace.traceMoe.searchByImageUrl(url)).map(_match).toList(growable: false);
+}
+
+/// 将扩展包映射为授权摘要。脚本和归档不会交给页面，确认的版本在服务持锁期间复查。
+final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestPort {
+  const AnimeExtensionBinding(this.workspace);
+  final AnimeGatewayWorkspace workspace;
+
+  AnimeExtensionVersion? _version(AnimePluginPackage? package) {
+    if (package == null) return null;
+    final manifest = package.manifest;
+    return (
+      version: manifest.version,
+      sha256: package.sha256,
+      changelog: manifest.changelog,
+      mode: manifest.mode,
+      maxContentRating: manifest.maxContentRating,
+      capabilities: manifest.capabilities,
+      network: [
+        for (final scope in manifest.network)
+          (
+            origin: scope.origin,
+            pathPrefix: scope.pathPrefix,
+            methods: scope.methods,
+            allowedHeaders: scope.allowedHeaders,
+            includeSubdomains: scope.includeSubdomains,
+          ),
+      ],
+      pacing: manifest.pacing,
+    );
+  }
+
+  AnimeExtensionItem _item(AnimeInstalledSource source) {
+    final package = source.package;
+    final manifest = package?.manifest;
+    return AnimeExtensionItem(
+      id: source.id,
+      name: source.name,
+      enabled: source.enabled,
+      revoked: source.revoked,
+      compatible: manifest == null || manifest.minAppBuild <= workspace.extensions.appBuild,
+      canProbe: source.enabled && (manifest == null ? source.isKazumi : manifest.routes.isNotEmpty),
+      canRollback: source.canRollback,
+      repoId: source.repoId,
+      rule: source.isKazumi ? source.rule : null,
+      current: _version(package),
+      pending: _version(source.pending),
+      icon: package?.iconBytes,
+    );
+  }
+
+  AnimeSourceCheck _check(AnimeSourceExpectation expected) =>
+      (sources) => expected.verify(sources.map(_item));
+
+  @override
+  Future<List<AnimeExtensionItem>> installedSources() async =>
+      (await workspace.extensions.installed()).map(_item).toList(growable: false);
+
+  @override
+  Future<void> setEnabledAll(Iterable<String> ids, bool enabled, {required AnimeSourceExpectation expected}) =>
+      workspace.extensions.setEnabledAll(ids, enabled, check: _check(expected));
+
+  @override
+  Future<void> uninstall(String id, {required AnimeSourceExpectation expected}) =>
+      workspace.extensions.uninstall(id, check: _check(expected));
+
+  @override
+  Future<void> rollback(String id, {required AnimeSourceExpectation expected}) =>
+      workspace.extensions.rollback(id, check: _check(expected));
+
+  @override
+  Future<List<String>> importKazumi(String input, {required AnimeSourceExpectation expected}) =>
+      workspace.extensions.importKazumi(input, check: _check(expected));
+
+  @override
+  Future<void> fetchRepository(AnimePluginRepo repo, {String? keyId, required bool Function() isCurrent}) async {
+    if (!isCurrent()) throw const AnimeSourceChanged();
+    final key = repo.pinnedPublicKey;
+    if (repo.trust == AnimeExtensionTrust.userImported || key == null && keyId != null) {
+      throw const FormatException('请核对仓库类型与签名身份');
+    }
+    // 第三方初次绑定时固定公钥和标识。刷新只有公钥，必须与服务已经固定的身份一致。
+    await workspace.extensions.fetchRepository(
+      repo.repoId,
+      repo.url,
+      pinnedKey: key != null && keyId != null ? AnimeRepoKey(keyId: keyId, publicKey: key) : null,
+      checkIdentity: (pin) {
+        if (!isCurrent() || pin?.publicKey != key) throw const AnimeSourceChanged();
+      },
+    );
+  }
+
+  AnimeExtensionOffer _offer(AnimeCatalogPlugin item) => (
+    id: item.id,
+    version: item.version,
+    sha256: item.sha256,
+    url: item.url,
+    compatible: item.minAppBuild <= workspace.extensions.appBuild,
+  );
+
+  @override
+  Future<List<AnimeExtensionOffer>> catalog(String repoId) async =>
+      (await workspace.extensions.catalog(repoId)).map(_offer).toList(growable: false);
+
+  @override
+  Future<void> install(String repoId, AnimeExtensionOffer offer, {required AnimeSourceExpectation expected}) =>
+      workspace.extensions.install(
+        repoId,
+        offer.id,
+        check: _check(expected),
+        checkOffer: (item) {
+          if (_offer(item) != offer) throw const AnimeSourceChanged();
+        },
+      );
+
+  @override
+  Future<void> approvePending(String id, {required String expectedSha256, required AnimeSourceExpectation expected}) =>
+      workspace.extensions.approvePending(id, expectedSha256: expectedSha256, check: _check(expected));
+
+  @override
+  Future<AnimeRuleSearchResult> testSearch(AnimeKazumiRule rule, String keyword, Future<void> cancel) =>
+      workspace.extensionSearch.testSearch(rule, keyword, cancel);
+
+  @override
+  Future<AnimeRuleChaptersResult> testChapters(AnimeKazumiRule rule, String sourceRef, Future<void> cancel) =>
+      workspace.extensionSearch.testChapters(rule, sourceRef, cancel);
+}
+
+final class AnimeDefaultsBinding implements AnimeDefaultsPort {
+  const AnimeDefaultsBinding(this.workspace);
+  final AnimeGatewayWorkspace workspace;
+
+  @override
+  T currentDefault<T extends Object>(AnimeDefault<T> key) => workspace.currentSettings.readDefault(key);
+
+  @override
+  Future<void> saveDefault<T extends Object>(AnimeDefault<T> key, T value) =>
+      workspace.updateSettings((settings) => settings.withDefault(key, value));
+}
+
+final class AnimeTrackingBinding with AnimeTrackingMerge implements AnimeAutoTrackingPort {
+  AnimeTrackingBinding(this.workspace);
+
+  @override
+  final AnimeGatewayWorkspace workspace;
+  late final _catalog = AnimeCatalogBinding(workspace);
+  bool Function()? _session;
+  bool _autoPush = false;
+
+  bool Function() _displayedSession() {
+    final current = _session;
+    if (current == null || !current()) throw StateError('请重新读取授权');
+    return current;
+  }
+
+  @override
+  bool get autoPushEnabled => _autoPush && _session?.call() == true;
+
+  @override
+  Future<void> setAutoPush(bool enabled, {required String username}) async {
+    _displayedSession();
+    await workspace.bangumiSync.setAutoPush(enabled, username: username);
+    _autoPush = enabled;
+  }
+
+  @override
+  Future<AnimeTrackingAccount?> trackingAccount() async {
+    final tracker = workspace.bangumiSync;
+    final current = tracker.captureSession();
+    final account = await workspace.trackerVault.read();
+    if (account == null) {
+      _session = null;
+      _autoPush = false;
+      return null;
+    }
+    final pending = await tracker.pendingWrite();
+    if (!current()) throw StateError('追踪授权已变化');
+    _session = current;
+    _autoPush = account.autoPush;
+    return (
+      nickname: account.nickname,
+      username: account.username,
+      pkce: account.authMode == AnimeTrackerAuthMode.oauthPkce,
+      needsReauth: account.needsReauth,
+      pending: pending == null
+          ? null
+          : (
+              subjectId: pending.subjectId,
+              collection: pending.collection,
+              episodeIds: pending.episodeIds,
+              retry: () async {
+                if (pending.collection == null && workspace.currentSettings.incognito) {
+                  throw StateError('无痕模式');
+                }
+                await tracker.retryPending(confirmed: pending);
+              },
+              discard: () => tracker.discardPending(pending),
+            ),
+    );
+  }
+
+  @override
+  Future<void> connectPat(String token) async {
+    await workspace.bangumiSync.connectPat(token);
+  }
+
+  @override
+  Future<Uri> beginOAuth(String clientId) => workspace.bangumiSync.beginOAuth(clientId: clientId);
+
+  @override
+  Future<void> completeOAuth(Uri callback) async {
+    await workspace.bangumiSync.completeOAuth(callback);
+  }
+
+  @override
+  Future<void> disconnectTracker() async {
+    await workspace.bangumiSync.disconnect(confirmed: _displayedSession());
+  }
+
+  @override
+  Future<AnimeTrackingPlan> planTracking(List<AnimeSyncCollection> local, AnimeTrackingStrategy strategy) async {
+    final tracker = workspace.bangumiSync;
+    final current = _displayedSession();
+    final report = await tracker.planCollections(local, strategy: AnimeCollectionStrategy.values.byName(strategy.name));
+    return (
+      changes: [
+        for (final row in report.changes)
+          (
+            title: report.titles[row.merged.subjectId] ?? 'Bangumi #${row.merged.subjectId}',
+            local: row.local,
+            remote: row.remote,
+            merged: row.merged,
+            direction: switch (row.decision) {
+              AnimeCollectionDecision.keepLocal || AnimeCollectionDecision.localOnly => AnimeTrackingDirection.push,
+              AnimeCollectionDecision.takeRemote || AnimeCollectionDecision.remoteOnly => AnimeTrackingDirection.pull,
+              AnimeCollectionDecision.unchanged => AnimeTrackingDirection.unchanged,
+            },
+          ),
+      ],
+      sessionCurrent: current,
+      currentCollection: tracker.currentCollection,
+      pushPlanned: (int id) async {
+        await tracker.pushPlanned(report, id);
+      },
+      subject: _catalog.fetchSubjectDetail,
+      pullEpisodes: (int id) async {
+        if (!current() || workspace.currentSettings.incognito) throw StateError('请重新预览分集');
+        final states = await tracker.pullEpisodes(id);
+        if (!current() || workspace.currentSettings.incognito) throw StateError('请重新预览分集');
+        final byId = {for (final row in await _catalog.catalogEpisodes(id)) row.bangumiEpisodeId!: row};
+        if (!current() || workspace.currentSettings.incognito) throw StateError('请重新预览分集');
+        return [
+          for (final state in states)
+            (
+              episode: byId[state.bangumiEpisodeId] ?? (throw StateError('分集目录已变化')),
+              watched: state.status == AnimeBangumiEpisodeStatus.watched,
+              dropped: state.status == AnimeBangumiEpisodeStatus.dropped,
+            ),
+        ];
+      },
+      pushEpisodes: (int id, List<int> ids) async {
+        await tracker.pushEpisodes(id, ids);
+      },
+    );
+  }
+
+  @override
+  Future<void> autoPush(AnimeWatchProgress progress) async {
+    bool allowed() =>
+        workspace.allows(NetworkService.animeTracker, userInitiated: false) && !workspace.currentSettings.incognito;
+    try {
+      if (!progress.completed || !allowed()) return;
+      final tracker = workspace.autoBangumiSync;
+      final current = tracker.captureSession();
+      final account = await workspace.trackerVault.read();
+      if (account == null || !account.autoPush || account.needsReauth || !current()) return;
+      final saved = await workspace.loadProgress(progress.subjectId, progress.episodeId);
+      final id = saved?.subject?.bangumiId;
+      if (id == null || saved?.completed != true || !allowed() || !current()) return;
+      AnimeEpisode? match(Iterable<AnimeEpisode> episodes) => episodes
+          .where((row) => row.subjectId == progress.subjectId && row.episodeId == progress.episodeId)
+          .singleOrNull;
+      final cached = match(await workspace.listEpisodes(progress.subjectId));
+      if (!allowed() || !current()) return;
+      final episode = cached?.bangumiEpisodeId != null
+          ? cached
+          : match(await _catalog.catalogEpisodes(id, userInitiated: false));
+      final episodeId = episode?.bangumiEpisodeId;
+      if (episodeId == null || !allowed() || !current()) return;
+      // 再由授权引擎核对该分集属于本番，跳过远端已看或抛弃的分集。
+      await tracker.pushEpisode(id, episodeId);
+    } catch (error, stack) {
+      campusLog('[AnimeTracker] action=auto_push errorType=${error.runtimeType}\n$stack');
+    }
+  }
+}
+
+final class AnimeWebDavBinding implements AnimeWebDavPort, AnimeBackupPort {
+  AnimeWebDavBinding(this.workspace);
+
+  final AnimeGatewayWorkspace workspace;
+  (String, String)? _shownAccount;
+  String? _shownFingerprint;
+
+  @override
+  Future<AnimeWebDavProfile> readWebDavProfile() async {
+    final config = await workspace.syncCredentialVault.read();
+    final key = await workspace.syncKeyVault.read();
+    _shownAccount = (config?.endpointUrl ?? '', config?.username ?? '');
+    _shownFingerprint = key?.fingerprint ?? '';
+    return AnimeWebDavProfile(
+      endpointUrl: config?.endpointUrl ?? '',
+      username: config?.username ?? '',
+      allowWeakEtag: config?.allowWeakEtag ?? false,
+      lanConsentOrigin: config?.lanConsentOrigin,
+      keyFingerprint: key?.fingerprint ?? '',
+      syncAllowed: workspace.allows(NetworkService.animeSync),
+    );
+  }
+
+  @override
+  Future<void> saveWebDavConfig({
+    required String endpointUrl,
+    required String username,
+    required String? password,
+    required bool allowWeakEtag,
+    required String? lanConsentOrigin,
+  }) async {
+    await workspace.syncCredentialVault.write(
+      AnimeWebDavConfig(
+        endpointUrl: endpointUrl,
+        username: username,
+        password: password ?? '',
+        allowWeakEtag: allowWeakEtag,
+        lanConsentOrigin: lanConsentOrigin,
+      ),
+      reusePassword: password == null,
+      expectedAccount: _shownAccount,
+    );
+    _shownAccount = (endpointUrl, username);
+  }
+
+  @override
+  Future<void> forgetWebDavConfig() async {
+    final expected = _shownAccount;
+    await workspace.syncCredentialVault.deleteAll(
+      matches: (current) => current != null && expected == (current.endpointUrl, current.username),
+    );
+    _shownAccount = ('', '');
+  }
+
+  @override
+  Future<String> generateWebDavCode() async => AnimeSyncKey.generate().recoveryCode;
+
+  @override
+  Future<void> importWebDavCode(String code, {required String expectedFingerprint}) async {
+    final key = await workspace.syncKeyVault.importRecoveryCode(
+      code,
+      replaceExisting: expectedFingerprint.isNotEmpty,
+      expectedFingerprint: expectedFingerprint,
+    );
+    _shownFingerprint = key.fingerprint;
+  }
+
+  @override
+  Future<void> testWebDavConnection() => workspace.testWebDavConnection(expectedAccount: _shownAccount);
+
+  @override
+  int get maxBackupBytes => dav.AnimeLocalBackup.maxBytes;
+
+  Future<AnimeSyncKey> _backupKey(String fingerprint) async {
+    final key = await workspace.syncKeyVault.read();
+    if (key == null || key.fingerprint != fingerprint) throw StateError('请重新核对密钥指纹');
+    return key;
+  }
+
+  @override
+  Future<Uint8List> exportBackup(String expectedFingerprint) async {
+    final key = await _backupKey(expectedFingerprint);
+    final state = await workspace.readSyncState();
+    final bytes = await dav.AnimeLocalBackup.encode(state.snapshot, key);
+    await _backupKey(expectedFingerprint);
+    return bytes;
+  }
+
+  @override
+  Future<Future<void> Function()> previewBackup(Uint8List bytes, String expectedFingerprint) async {
+    final key = await _backupKey(expectedFingerprint);
+    final before = await workspace.readSyncState();
+    final snapshot = await dav.AnimeLocalBackup.decode(bytes, key);
+    return () async {
+      await _backupKey(expectedFingerprint);
+      await workspace.commitSyncState(before, snapshot);
+    };
+  }
+
+  @override
+  Future<AnimeWebDavResult> syncWebDav() => _sync();
+
+  Future<AnimeWebDavResult> _sync({
+    dav.AnimeWebDavSync? session,
+    dav.AnimeSyncConflict? conflict,
+    AnimeWebDavChoice? choice,
+  }) async {
+    try {
+      final client =
+          session ??
+          await workspace.openWebDavSync(expectedAccount: _shownAccount, expectedFingerprint: _shownFingerprint);
+      // 每次确认都重新读取本机快照，服务端版本与本机摘要交给同一会话二次核对。
+      final local = await workspace.readSyncState();
+      final checkpoint = local.checkpoint;
+      final result = await client.sync(
+        local.snapshot,
+        previous: checkpoint == null ? null : dav.AnimeSyncCheckpoint.fromJson(checkpoint),
+        confirmedConflict: conflict,
+        resolution: choice == null ? null : dav.AnimeSyncResolution.values.byName(choice.name),
+      );
+      if (result is dav.AnimeSyncConflict) {
+        if (!result.canConfirm) return const AnimeWebDavReport(AnimeWebDavStatus.writeUnknown);
+        return AnimeWebDavConflict(
+          reason: AnimeWebDavReason.values.byName(result.reason.name),
+          canDownload: result.canDownload,
+          resolve: (value) => _sync(session: client, conflict: result, choice: value),
+        );
+      }
+      final success = result as dav.AnimeSyncSuccess;
+      if (success.status != dav.AnimeWebDavStatus.upToDate) {
+        await workspace.commitSyncState(local, success.snapshot, session: client, checkpoint: success.checkpoint);
+      }
+      return AnimeWebDavReport(
+        AnimeWebDavStatus.values.byName(success.status.name),
+        manifestWarning: success.manifestWarning,
+      );
+    } on AnimeGatewayException catch (error) {
+      if (error.code == AnimeGatewayError.denied) return const AnimeWebDavReport(AnimeWebDavStatus.denied);
+      rethrow;
+    } on dav.AnimeWebDavException catch (error) {
+      final status = switch (error.code) {
+        dav.AnimeWebDavError.wrongKey => AnimeWebDavStatus.wrongKey,
+        dav.AnimeWebDavError.strongEtagRequired => AnimeWebDavStatus.strongEtagRequired,
+        dav.AnimeWebDavError.writeUnknown => AnimeWebDavStatus.writeUnknown,
+        _ => null,
+      };
+      if (status == null) rethrow;
+      return AnimeWebDavReport(status);
+    }
+  }
+}

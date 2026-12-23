@@ -4,7 +4,8 @@
 
 # 文件职责
 
-- toolbox_runtime.dart 的 cinemaModePrefStore 与 openAnimeGatewayWorkspace 分开注入。toolbox_module.dart 的 ToolboxShortcut.flag 由路由、侧栏与桌面入口共同核对，关闭后回到所属工具。电影院的两个原分段不变，动漫快捷入口见 cinema/CLAUDE.md。
+- toolbox_runtime.dart 分别接收影院模式偏好、动漫工作区工厂、界面绑定和播放入口。动漫走独立队列，见 cinema/CLAUDE.md。
+- toolbox_module.dart 的 ToolboxShortcut.flag 由路由、侧栏与桌面入口共同核对，关闭后回到所属工具。电影院保留原有两个分段。
 
 - 框架：
   - 漫画的图源凭据、追踪授权、WebDAV 凭据和密钥、私有备份、签名仓库、扩展及偏好、私有离线章节与缓存随本工具清除。外部存储只解除绑定。入口与清除提示见 toolbox_catalog.dart，私有下载队列和工作区见 manga/CLAUDE.md。
@@ -12,10 +13,13 @@
   - toolbox_catalog.dart：工具注册表 toolboxCatalog，工具与子模块只在这一处登记（名称、图标、页面、资源、服务与快捷入口），路由按这里的 id 生成免登录的工具路由与快捷入口路由；工具 id 全处统一（路由、服务、同意记录同一个 id，[人工决策] 在文件头）。电影院的 children 是首页的找片与解析两段，生活的 children 是它的子模块（住理生活 life.zhuli、胖乖生活 life.pangguai，后者登记开关 toolbox.life.pangguai），实验室的 children 是测试性子模块（手写文档 lab.panache，登记开关 toolbox.lab.panache）。
   - toolbox_module.dart：ToolboxModule 描述一个工具或子模块：id、名称、图标、页面构造器（由框架列出子模块的父模块不给）、可选的按需资源、可选的服务打开函数 openService（登记了就要给 clearedData 写明清除数据会删什么）、可选的好友分享卡片入口 openShared 与常用功能的快捷入口 shortcuts（ToolboxShortcut：工具内唯一且不改的 id、名字、图标与直达的页面；长按应用图标的菜单与「添加到桌面」都按它生成，接线在组合根 app_shortcuts.dart，谷歌建议全应用不超过 4 个），灰度中的工具登记的功能开关 flag（开着才显示与能进路由）、可选的列表顶部提示 notice（如实验室的实验性功能提示），以及子模块 children（[人工决策] 在类上：子模块 id 写成「父 id.子 id」、路由按点分层；父模块不给页面时框架列出子模块、子模块各有路由，给了页面时自己摆子模块、子模块没有路由）。树的工具函数 toolboxPath、toolboxTree、toolboxRoutable（有自己路由的）、toolboxClearable 与 toolboxClearedData（清除父模块时按子模块逐个清、逐个写）。ToolboxServiceContext 是框架交给工具服务的公共能力。
   - toolbox_page.dart：百宝箱首页 ToolboxPage（给了 parent 时是这个父模块的子模块列表，标题是父模块的名字，同一套卡片与左滑，一个都看不见时写「暂时没有可用的功能」）：有按需资源的工具可「卸载」，有本机数据的工具（自己或子模块登记了 openService）可「清除数据」；入口只有卡片左滑露出的圆角按钮（卡片右侧一律「›」，读屏操作菜单里有同一操作），点了须确认，同一时刻只开一张（人工决策见 _tile）；隐藏的工具（解锁 toolbox.<工具 id>，子模块是 toolbox.<父 id.子 id>，toolboxUnlockId，规则见服务端 unlock_rules.ts）对当前账号锁着时不显示入口，组合根经路由注入 UnlockAccess；灰度中的工具开关没开不显示（FeatureGate，同经路由注入）；由框架列出子模块的父模块一个看得见的子模块都没有时也不显示。首页与路由同一规则 toolboxVisible；路由门禁 toolboxRedirect 让看不见的那一层回到它的上一层。
-  - toolbox_models.dart：公共模型与接口：ToolboxException、ToolboxCancellation、ToolboxResource、ToolboxDownloadRequest、ToolboxDownload 及其状态机（origin 是发起工具的附加信息，下载管理原样存取），接口 ToolboxTransfer、ToolboxFilePublisher、ToolboxService（close 与 clearData）及可选字形预热接口 ToolboxWarmable。
+  - toolbox_models.dart 定义取图回调 ToolboxImagePick、ToolboxException、ToolboxCancellation、ToolboxResource、ToolboxDownloadRequest、ToolboxDownload 及其状态机。下载管理原样存取工具附加的 origin。
+  - 公共接口有 ToolboxTransfer、ToolboxFilePublisher、ToolboxService（close 与 clearData）及可选字形预热接口 ToolboxWarmable。
   - toolbox_store.dart：toolbox.db：downloads（下载记录）、consent（按来源与版本记录同意，清除工具数据时按工具 id 撤销）、resources（已装的按需资源）。旧版本的 toolbox_preferences、parse_history 属于短视频，由短视频库打开时搬走后删表。
   - toolbox_resource_manager.dart：重型按需资源的安装、校验（版本、sha256、字节数）与卸载；每个工具只留当前版本，卸载只删本工具的资源、不删用户已导出的文件。
-  - toolbox_image.dart：小网络图 ToolboxRemoteImage（学习通头像与课程封面、电影院海报）：每个模块共用一份 CampusHttp（随进程存在，跨图片复用连接）、同时最多取 concurrency 张（[人工决策] 在类上；测试注入的客户端仍是每次一份、用完关掉），并在系统临时目录按模块保留有界磁盘缓存（clearDiskCache 在工具清除数据时清掉）；视频打开或卡住缓冲时经 ToolboxImageGate 先等（最多 10 秒，播放优先，[人工决策] 在类上，电影院播放页 hold 与 release）；经共用内核取字节（整次 15 秒、上限 2MB、请求记录带模块名），逐跳只认公网 https、最多跳 5 次，按铺满边长 side 物理像素的方块解码（不按原图），取失败的从图片缓存拿掉、不自动重试；lib 里不许用 Flutter 自带的 Image.network、NetworkImage（test/project_structure_test.dart 守护）。
+  - toolbox_image.dart 的 ToolboxRemoteImage 按模块和 publicOnly 共用 CampusHttp，测试客户端用完即关。限并发与播放优先的人工决策见类头和 ToolboxImageGate。并发、时限与响应上限见 concurrency、timeout、limit。
+  - 小图逐跳检查公网 HTTPS，排队后、跳转前和交付前重查 canRequest。按实际显示尺寸解码，失败移出图片缓存，不自动重试。临时目录按模块限量缓存，清除用 clearDiskCache。
+  - 禁止用 Image.network 和 NetworkImage，见 project_structure_test.dart。传输隔离和排队撤权见 toolbox_image_test.dart。
   - toolbox_url.dart：toolboxPublicUrl 只接受公开的 http 或 https 地址（拒绝本机、内网、带凭据或非标准端口，anyPort 时不限端口（电影院的媒体地址），长度上限 8192；地址判定用 domain/campus_http.dart 的 campusPublicAddress）；shortVideoInput 从分享文案中提取唯一的作品链接。
 - life 生活根目录（子模块共用，子模块之间不互引）：
   - life_money.dart：金额换算 lifeCents（数或十进制文本按文本换成分、四舍五入，不经浮点）与 lifeYuan（分写成两位小数的元）。

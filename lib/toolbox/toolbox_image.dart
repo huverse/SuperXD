@@ -53,6 +53,8 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
     int? targetWidth,
     int? targetHeight,
     this.client,
+    this.publicOnly = false,
+    this.canRequest,
   }) : assert(side != null || (targetWidth != null && targetHeight != null)),
        targetWidth = targetWidth ?? side ?? 0,
        targetHeight = targetHeight ?? side ?? 0,
@@ -66,6 +68,9 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   final int targetHeight;
   // 测试注入（每次取图一份、取完关掉）；为空用这个模块共用的那份（transportFor）。
   final http.Client Function()? client;
+  final bool publicOnly;
+  // 图片键会进入 Flutter 缓存。回调须避免强持有页面，排队结束和跳转时重查授权。
+  final bool Function()? canRequest;
 
   static const timeout = Duration(seconds: 15);
   static const limit = 2 * 1024 * 1024;
@@ -73,14 +78,15 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   static const _diskMaxFiles = 240;
   static const _diskMaxBytes = 24 * 1024 * 1024;
   static final _inFlutterTest = Platform.environment.containsKey('FLUTTER_TEST');
-  static final _shared = <String, CampusHttp>{};
+  static final _shared = <(String, bool), CampusHttp>{};
   static final _pool = Pool(concurrency);
   static Directory? _resolvedCacheRoot;
   static bool _prunedOnce = false;
 
   // 一个模块共用的那份（随进程存在，不关）。
   @visibleForTesting
-  static CampusHttp transportFor(String module) => _shared.putIfAbsent(module, () => CampusHttp(module));
+  static CampusHttp transportFor(String module, {bool publicOnly = false}) =>
+      _shared.putIfAbsent((module, publicOnly), () => publicOnly ? CampusHttp.publicOnly(module) : CampusHttp(module));
 
   // 清掉本机临时目录里的图片缓存（工具「清除数据」时按模块清）。
   static Future<void> clearDiskCache([String? module]) async {
@@ -190,7 +196,9 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
 
   static Future<ui.Codec> _load(ToolboxRemoteImage key, ImageDecoderCallback decode) async {
     final injected = key.client;
-    final transport = injected == null ? transportFor(key.module) : CampusHttp(key.module, client: injected());
+    final transport = injected == null
+        ? transportFor(key.module, publicOnly: key.publicOnly)
+        : CampusHttp(key.module, client: injected());
     try {
       Uint8List? cachedBytes;
       File? diskFile;
@@ -217,7 +225,8 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       }
       // 播放优先（见 ToolboxImageGate）：视频在打开或卡住缓冲时先等一等，再排进同时取的上限里。
       await ToolboxImageGate.wait();
-      final fetched = await _pool.withResource(() => _fetch(transport, key.url));
+      final fetched = await _pool.withResource(() => _fetch(transport, key));
+      key._checkAccess();
       if (injected == null && diskFile != null) {
         unawaited(_writeDiskCache(diskFile, fetched));
       }
@@ -242,10 +251,15 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
     }
   }
 
-  static Future<Uint8List> _fetch(CampusHttp client, String url) async {
+  void _checkAccess() {
+    if (canRequest?.call() == false) throw const FormatException('图片访问已撤回');
+  }
+
+  static Future<Uint8List> _fetch(CampusHttp client, ToolboxRemoteImage key) async {
     final watch = Stopwatch()..start();
-    var uri = toolboxPublicUrl(url, httpsOnly: true);
+    var uri = toolboxPublicUrl(key.url, httpsOnly: true);
     for (var hop = 0; hop < 5; hop++) {
+      key._checkAccess();
       final response = await client.send('GET', uri, timeout: timeout - watch.elapsed, limit: limit, followRedirects: false);
       if (response.isRedirect) {
         final location = response.headers['location'];
@@ -264,11 +278,13 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       other is ToolboxRemoteImage &&
       other.url == url &&
       other.module == module &&
+      other.publicOnly == publicOnly &&
+      other.canRequest == canRequest &&
       other.targetWidth == targetWidth &&
       other.targetHeight == targetHeight;
 
   @override
-  int get hashCode => Object.hash(url, module, targetWidth, targetHeight);
+  int get hashCode => Object.hash(url, module, targetWidth, targetHeight, publicOnly, canRequest);
 }
 
 // [人工决策-2026-11-21 14:04:30] 播放优先（11-21 Codex 总交接第 7.5 节，用户说按最佳实践做）：电影院播放页在打开视频、卡住缓冲时 hold，

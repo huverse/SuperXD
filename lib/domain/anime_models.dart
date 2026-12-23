@@ -477,6 +477,12 @@ final class AnimeDanmakuMap {
   final int offsetMs;
   final DateTime updatedAt;
 
+  int? get danDanEpisodeId {
+    if (!const {'', 'dandan', 'dandanplay'}.contains(provider.toLowerCase())) return null;
+    final id = int.tryParse(danmakuId.replaceFirst(RegExp('^dd:'), ''), radix: 10);
+    return id != null && id > 0 ? id : null;
+  }
+
   Map<String, Object?> toJson() => {
     'subjectId': subjectId,
     'episodeId': episodeId,
@@ -540,6 +546,74 @@ final class AnimeSearchHistoryItem {
       AnimeSearchHistoryItem(keyword: json.key('keyword'), updatedAt: json.instant('updatedAt'));
 }
 
+/// 播放器和离线队列的附加偏好。基础项仍使用工作区已有的 AnimeSettings。
+/// 显式区分参数类型，避免误把倍速当作整数或将开关作为数值写回。
+enum AnimeDefault<T extends Object> {
+  playbackSpeed<double>(1),
+  autoNext<bool>(true),
+  episodeConcurrency<int>(2),
+  segmentConcurrency<int>(3),
+  scroll<bool>(true),
+  top<bool>(true),
+  bottom<bool>(false),
+  danDan<bool>(true),
+  bilibili<bool>(true),
+  gamer<bool>(true),
+  local<bool>(true),
+  room<bool>(true),
+  color<bool>(true),
+  massive<bool>(false),
+  deduplication<bool>(false),
+  followSpeed<bool>(true),
+  bold<bool>(false),
+  lineHeight<double>(1.6),
+  strokeWidth<double>(1.5),
+  avoidBottomFraction<double>(0),
+  offsetSec<int>(0),
+  maxOnScreen<int>(100),
+  maxPerSecond<int>(30),
+  chConvert<int>(0),
+  pauseOnEdit<bool>(true);
+
+  const AnimeDefault(this.initial);
+  final T initial;
+
+  // 旧版或损坏的值只回退对应项。枚举同时限制允许持久化的键与数值范围。
+  T? _decode(Object? raw) {
+    final value = initial is double && raw is num ? raw.toDouble() : raw;
+    if (value is! T) return null;
+    if (value is bool) return value;
+    if (value is! num || !value.isFinite) return null;
+    final (min, max) = switch (this) {
+      playbackSpeed => (.5, 3),
+      episodeConcurrency => (1, 5),
+      segmentConcurrency => (1, 8),
+      lineHeight => (1, 3),
+      strokeWidth => (0, 3),
+      avoidBottomFraction => (0, .5),
+      offsetSec => (-30, 30),
+      maxOnScreen => (10, 500),
+      maxPerSecond => (1, 100),
+      chConvert => (0, 2),
+      _ => throw StateError('未知的数值设置'),
+    };
+    return value >= min && value <= max ? value : null;
+  }
+}
+
+final class AnimeDefaultValues {
+  const AnimeDefaultValues._(this._values);
+
+  final Map<AnimeDefault<Object>, Object> _values;
+
+  factory AnimeDefaultValues._decode(Object? raw) {
+    if (raw is! Map<String, Object?>) return const AnimeDefaultValues._({});
+    return AnimeDefaultValues._({
+      for (final key in AnimeDefault.values) key: ?key._decode(raw[key.name]),
+    });
+  }
+}
+
 final class AnimeSettings {
   const AnimeSettings({
     this.startupMode = CinemaStartupMode.normal,
@@ -553,6 +627,7 @@ final class AnimeSettings {
     this.danmakuFontSize = 20,
     this.danmakuArea = 0.5,
     this.offlineQuotaBytes = defaultOfflineQuotaBytes,
+    this._defaults = const AnimeDefaultValues._({}),
   });
 
   // [人工决策-2026-12-23 19:05:06] D8 动漫离线内容独立计量，私有目录默认 8 GiB。
@@ -568,6 +643,15 @@ final class AnimeSettings {
   final double danmakuFontSize;
   final double danmakuArea;
   final int offlineQuotaBytes;
+  final AnimeDefaultValues _defaults;
+
+  T readDefault<T extends Object>(AnimeDefault<T> key) => (_defaults._values[key] as T?) ?? key.initial;
+
+  AnimeSettings withDefault<T extends Object>(AnimeDefault<T> key, T value) {
+    final checked = key._decode(value);
+    if (checked == null) throw ArgumentError.value(value, key.name);
+    return copyWith(defaults: AnimeDefaultValues._({..._defaults._values, key: checked}));
+  }
 
   AnimeSettings copyWith({
     CinemaStartupMode? startupMode,
@@ -581,6 +665,7 @@ final class AnimeSettings {
     double? danmakuFontSize,
     double? danmakuArea,
     int? offlineQuotaBytes,
+    AnimeDefaultValues? defaults,
   }) => AnimeSettings(
     startupMode: startupMode ?? this.startupMode,
     followLayout: followLayout ?? this.followLayout,
@@ -593,6 +678,7 @@ final class AnimeSettings {
     danmakuFontSize: danmakuFontSize ?? this.danmakuFontSize,
     danmakuArea: danmakuArea ?? this.danmakuArea,
     offlineQuotaBytes: offlineQuotaBytes ?? this.offlineQuotaBytes,
+    defaults: defaults ?? _defaults,
   );
 
   Map<String, Object> toJson() => {
@@ -607,6 +693,7 @@ final class AnimeSettings {
     'danmakuFontSize': danmakuFontSize,
     'danmakuArea': danmakuArea,
     'offlineQuotaBytes': offlineQuotaBytes,
+    if (_defaults._values.isNotEmpty) 'defaults': {for (final item in _defaults._values.entries) item.key.name: item.value},
   };
 
   factory AnimeSettings.fromJson(Map<String, Object?> json) {
@@ -619,6 +706,7 @@ final class AnimeSettings {
     };
 
     return AnimeSettings(
+      defaults: AnimeDefaultValues._decode(json['defaults']),
       startupMode: option('startupMode', CinemaStartupMode.values, defaults.startupMode),
       followLayout: option('followLayout', AnimeFollowLayout.values, defaults.followLayout),
       followSort: option('followSort', AnimeFollowSort.values, defaults.followSort),

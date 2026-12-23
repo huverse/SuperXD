@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart' show Archive, ArchiveFile, CompressionType, InputMemoryStream, ZipDirectory, ZipEncoder;
 import 'package:cryptography/cryptography.dart';
 import 'package:http/http.dart' as http;
 
@@ -155,6 +156,40 @@ abstract final class AnimeWebDavCodec {
           throw _corrupt;
         }
       });
+}
+
+/// 一次性文件导出沿用三端已有的 ZIP 通道。包内只有一个未再压缩的 SXDW1，
+/// 使用固定本地路径做认证，备份与恢复均无需网盘地址。
+abstract final class AnimeLocalBackup {
+  static const _path = 'SuperXD/anime/snapshot.sxdw';
+  static const maxBytes = AnimeWebDavCodec.maxFileBytes + 1024;
+
+  static Future<Uint8List> encode(AnimeSyncSnapshot snapshot, AnimeSyncKey key) async {
+    final bytes = await AnimeWebDavCodec.encode(snapshot, key: key, remotePath: '/$_path');
+    return Isolate.run(() {
+      final archive = Archive()..add(ArchiveFile.bytes(_path, bytes)..compression = CompressionType.none);
+      return ZipEncoder().encodeBytes(archive, level: 0);
+    });
+  }
+
+  static Future<AnimeSyncSnapshot> decode(Uint8List bytes, AnimeSyncKey key) async {
+    if (bytes.length > maxBytes) throw _corrupt;
+    final sealed = await Isolate.run(() {
+      try {
+        final entry = ZipDirectory().headers(InputMemoryStream(bytes), verify: true).single;
+        final file = entry.file;
+        if (file == null || entry.filename != _path || entry.compressionMethod != 0 ||
+            file.flags.isOdd || file.isCompressed || entry.uncompressedSize > AnimeWebDavCodec.maxFileBytes ||
+            entry.uncompressedSize != entry.compressedSize) {
+          throw _corrupt;
+        }
+        return file.getStream(decompress: false).toUint8List();
+      } catch (_) {
+        throw _corrupt;
+      }
+    });
+    return AnimeWebDavCodec.decode(sealed, key: key, remotePath: '/$_path');
+  }
 }
 
 final _etag = RegExp(r'^(?:W/)?"[\x21\x23-\x7e\x80-\xff]*"$');
@@ -309,6 +344,18 @@ final class AnimeWebDavSync {
     if (_closed) throw const AnimeGatewayException(AnimeGatewayError.cancelled);
   }
 
+  /// 仅读取已配置目录自身的属性。无需创建同步目录、读取快照或持有已有主密钥。
+  Future<void> testConnection() => _lock.synchronized(() async {
+    _check();
+    final stop = _stop = Completer<void>();
+    try {
+      await _send('PROPFIND', _config.endpointUri);
+    } finally {
+      if (!stop.isCompleted) stop.complete();
+      _stop = null;
+    }
+  });
+
   Future<CampusHttpStreamHead> _send(
     String method,
     Uri uri, {
@@ -335,6 +382,7 @@ final class AnimeWebDavSync {
           if (_config.username.isNotEmpty)
             'Authorization': 'Basic ${base64.encode(utf8.encode('${_config.username}:${_config.password}'))}',
           if (method == 'GET' || method == 'HEAD') 'Cache-Control': 'no-cache',
+          if (method == 'PROPFIND') 'Depth': '0',
           if (body != null) 'Content-Type': preview ? 'application/json' : 'application/octet-stream',
           if (body != null && replace == null) 'If-None-Match': '*',
           if (_strong(replace?.etag))
@@ -361,7 +409,7 @@ final class AnimeWebDavSync {
       if (status == 412) throw const _PreconditionFailed();
       if (status == 404 && (method == 'GET' || method == 'HEAD') ||
           status == 405 && method == 'MKCOL' ||
-          status == 200 ||
+          (method == 'PROPFIND' ? status == 207 : status == 200) ||
           body != null && (status == 201 || status == 204) ||
           method == 'MKCOL' && status == 201) {
         return result.head;

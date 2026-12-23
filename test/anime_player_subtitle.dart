@@ -1,0 +1,275 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/cinema/anime/danmaku/anime_danmaku_engine.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_subtitle_sheet.dart';
+import 'package:superxd/toolbox/cinema/cinema_engine.dart';
+
+const _srt = '1\n00:00:01,000 --> 00:00:02,000\n合成字幕\n';
+
+class _SubtitleEngine extends Fake implements CinemaEngine, CinemaEngineExtras {
+  final captions = StreamController<String>.broadcast(sync: true);
+  final selections = <String?>[];
+  Duration? delay;
+
+  @override
+  CinemaEngineKind get kind => CinemaEngineKind.mpv;
+
+  @override
+  CinemaEngineCapabilities get capabilities =>
+      const CinemaEngineCapabilities(subtitleTracks: true, subtitleText: true);
+
+  @override
+  Stream<String> takeSubtitleText() => captions.stream;
+
+  @override
+  Future<List<CinemaTrack>> subtitleTracks() async => [
+    CinemaTrack(id: '1', label: '轨道甲', selected: selections.lastOrNull == '1'),
+  ];
+
+  @override
+  Future<void> selectSubtitleTrack(String? id) async => selections.add(id);
+
+  @override
+  Future<void> setSubtitleDelay(Duration delay) async => this.delay = delay;
+}
+
+Future<(_SubtitleEngine, AnimeMediaClock, AnimeSubtitleController)> _mount(
+  WidgetTester tester,
+) async {
+  final origin = tester.binding.clock.now();
+  final clock = AnimeMediaClock(
+    now: () => tester.binding.clock.now().difference(origin),
+  );
+  final engine = _SubtitleEngine();
+  final subtitles = AnimeSubtitleController(clock: clock, engine: engine);
+  addTearDown(() async {
+    subtitles.dispose();
+    clock.dispose();
+    await engine.captions.close();
+  });
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(
+        body: Stack(fit: StackFit.expand, children: [subtitles.overlay()]),
+      ),
+    ),
+  );
+  return (engine, clock, subtitles);
+}
+
+void registerSubtitleTests() {
+  group('动漫播放器字幕', () {
+    testWidgets('暂停前后拖动按左闭右开显示 SRT，空档释放弹幕底部', (tester) async {
+      final (_, clock, subtitles) = await _mount(tester);
+      await subtitles.loadText(_srt);
+      for (final ms in [999, 1000, 2000, 1999, 0]) {
+        clock.update(position: Duration(milliseconds: ms), seek: true);
+        await tester.pump();
+        final active = ms >= 1000 && ms < 2000;
+        expect(find.text('合成字幕'), active ? findsWidgets : findsNothing);
+        expect(
+          subtitles.avoidBottomFraction.value,
+          active ? greaterThan(0) : equals(0),
+        );
+      }
+      expect(clock.playing, isFalse);
+    });
+
+    testWidgets('WebVTT 在两次位置回报之间跟随倍速和缓冲', (tester) async {
+      final (_, clock, subtitles) = await _mount(tester);
+      await subtitles.loadText(
+        'WEBVTT\n\n00:00.100 --> 00:00.300\n<b>短句</b>\n',
+      );
+      clock.update(playing: true, playbackRate: 2);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(find.text('短句'), findsWidgets);
+      clock.update(buffering: true);
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('短句'), findsWidgets);
+      clock.update(buffering: false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('短句'), findsNothing);
+      clock.update(playing: false);
+    });
+
+    testWidgets('ASS 取消样式标签、保留换行，正负毫秒偏移立即重算', (tester) async {
+      final (_, clock, subtitles) = await _mount(tester);
+      await subtitles.loadText(r'''[Events]
+Format: Start, End, Text
+Dialogue: 0:00:01.00,0:00:02.00,{\an2}上行\N下行''');
+      clock.update(position: const Duration(milliseconds: 1001));
+      await subtitles.setOffsetMs(1);
+      await tester.pump();
+      expect(find.text('上行\n下行'), findsWidgets);
+      await subtitles.setOffsetMs(2);
+      await tester.pump();
+      expect(find.text('上行\n下行'), findsNothing);
+      await subtitles.setOffsetMs(-998);
+      await tester.pump();
+      expect(find.text('上行\n下行'), findsWidgets);
+      await subtitles.setOffsetMs(-999);
+      await tester.pump();
+      expect(find.text('上行\n下行'), findsNothing);
+    });
+
+    testWidgets('字幕偏移受解析器上限约束，重叠双语按原顺序显示', (tester) async {
+      final (_, clock, subtitles) = await _mount(tester);
+      await subtitles.loadText(
+        '$_srt\n2\n00:00:01,000 --> 00:00:02,500\nSecond\n',
+      );
+      await subtitles.setOffsetMs(40001);
+      expect(subtitles.offsetMs, 30000);
+      clock.update(position: const Duration(seconds: 31));
+      await tester.pump();
+      expect(find.text('合成字幕\nSecond'), findsWidgets);
+      clock.update(position: const Duration(seconds: 32));
+      await tester.pump();
+      expect(find.text('Second'), findsWidgets);
+      await subtitles.setOffsetMs(-40001);
+      expect(subtitles.offsetMs, -30000);
+    });
+
+    testWidgets('离线缓存文件可直接导入，后续坏字幕不覆盖可用轨道', (tester) async {
+      final (_, clock, subtitles) = await _mount(tester);
+      await tester.runAsync(() async {
+        final dir = await Directory.systemTemp.createTemp('anime_subtitles_');
+        try {
+          final file = await File('${dir.path}/subtitle.srt')
+              .writeAsString(_srt);
+          await subtitles.loadFile(file.path);
+        } finally {
+          await dir.delete(recursive: true);
+        }
+      });
+      await expectLater(subtitles.loadText('无效字幕'), throwsFormatException);
+      clock.update(position: const Duration(seconds: 1));
+      await tester.pump();
+      expect(find.text('合成字幕'), findsWidgets);
+    });
+
+    testWidgets('面板选中内嵌字幕，毫秒偏移交给内核，关闭后不再显示', (tester) async {
+      final (engine, _, subtitles) = await _mount(tester);
+      final context = tester.element(find.byType(Scaffold));
+      final closed = subtitles.show(context);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('轨道甲'));
+      await tester.pump();
+      await tester.tap(find.text('轨道甲'));
+      await tester.pumpAndSettle();
+      expect(engine.selections.last, '1');
+      await tester.ensureVisible(find.byType(TextField));
+      await tester.enterText(find.byType(TextField), '137');
+      await tester.pump();
+      await tester.tap(find.byTooltip('应用偏移'));
+      await tester.pumpAndSettle();
+      expect(engine.delay, const Duration(milliseconds: 137));
+      await tester.ensureVisible(find.byTooltip('关闭面板'));
+      await tester.pump();
+      await tester.tap(find.byTooltip('关闭面板'));
+      await tester.pumpAndSettle();
+      await closed;
+      engine.captions.add('内嵌');
+      await tester.pump();
+      expect(find.text('内嵌'), findsWidgets);
+      expect(subtitles.avoidBottomFraction.value, greaterThan(0));
+      await subtitles.selectEmbedded(null);
+      await tester.pump();
+      expect(engine.selections.last, isNull);
+      expect(find.text('内嵌'), findsNothing);
+      expect(subtitles.avoidBottomFraction.value, 0);
+    });
+
+    testWidgets('切到外挂时停用内嵌，旧轨晚到的文本不能覆盖外挂', (tester) async {
+      final (engine, clock, subtitles) = await _mount(tester);
+      await subtitles.selectEmbedded('1');
+      engine.captions.add('内嵌字幕');
+      await tester.pump();
+      expect(find.text('内嵌字幕'), findsWidgets);
+      await subtitles.loadText(_srt);
+      expect(engine.selections.last, isNull);
+      engine.captions.add('晚到字幕');
+      clock.update(position: const Duration(seconds: 1));
+      await tester.pump();
+      expect(find.text('合成字幕'), findsWidgets);
+      expect(find.text('晚到字幕'), findsNothing);
+      expect(find.text('内嵌字幕'), findsNothing);
+      await subtitles.selectEmbedded('1');
+      await tester.pump();
+      expect(find.text('晚到字幕'), findsNothing);
+      expect(find.text('合成字幕'), findsNothing);
+      engine.captions.add('新轨道');
+      await tester.pump();
+      expect(find.text('新轨道'), findsWidgets);
+    });
+
+    testWidgets('调整字号、描边和底距后，弹幕避让跟随字幕位置', (tester) async {
+      final (_, clock, subtitles) = await _mount(tester);
+      await subtitles.loadText(_srt);
+      clock.update(position: const Duration(seconds: 1));
+      subtitles.setStyle(fontSize: 18, stroke: 0, bottom: .05);
+      await tester.pump();
+      final cue = find.text('合成字幕');
+      expect(cue, findsOneWidget);
+      final bottom = tester.getBottomLeft(cue).dy;
+      final reserved = subtitles.avoidBottomFraction.value;
+      subtitles.setStyle(fontSize: 30, stroke: 3, bottom: .35);
+      await tester.pump();
+      expect(tester.getBottomLeft(cue.first).dy, lessThan(bottom));
+      expect(tester.widget<Text>(cue.last).style?.fontSize, 30);
+      expect(cue, findsNWidgets(2));
+      expect(subtitles.avoidBottomFraction.value, greaterThan(reserved));
+    });
+
+    testWidgets('同集换源沿用外挂、偏移和样式，旧画面移除后仍可显示', (tester) async {
+      final (_, _, old) = await _mount(tester);
+      await old.loadText(_srt);
+      await old.setOffsetMs(-123);
+      old.setStyle(fontSize: 31, stroke: 0);
+      final (engine, clock, subtitles) = await _mount(tester);
+      await subtitles.restoreFrom(old);
+      expect(subtitles.hasExternalTrack, isTrue);
+      expect(engine.selections, [null]);
+      expect(subtitles.offsetMs, -123);
+      clock.update(position: const Duration(milliseconds: 876));
+      await tester.pump();
+      expect(find.text('合成字幕'), findsNothing);
+      clock.update(position: const Duration(milliseconds: 877));
+      await tester.pump();
+      expect(tester.widget<Text>(find.text('合成字幕')).style?.fontSize, 31);
+    });
+
+    testWidgets('换内核保留外挂和用户关闭的选择，避免离线字幕再次打开', (tester) async {
+      final (_, _, old) = await _mount(tester);
+      await old.loadText(_srt);
+      await old.selectEmbedded(null);
+      final (engine, clock, subtitles) = await _mount(tester);
+      await subtitles.restoreFrom(old);
+      expect(subtitles.hasExternalTrack, isTrue);
+      expect(engine.selections, [null]);
+      engine.captions.add('新源默认内嵌');
+      clock.update(position: const Duration(seconds: 1));
+      await tester.pump();
+      expect(find.text('合成字幕'), findsNothing);
+      expect(find.text('新源默认内嵌'), findsNothing);
+    });
+
+    testWidgets('内嵌轨编号不跨源复用，只继承偏移', (tester) async {
+      final (_, _, old) = await _mount(tester);
+      await old.selectEmbedded('1');
+      await old.setOffsetMs(45);
+      final (engine, _, subtitles) = await _mount(tester);
+      await subtitles.restoreFrom(old);
+      expect(subtitles.hasExternalTrack, isFalse);
+      expect(engine.delay, const Duration(milliseconds: 45));
+      expect(engine.selections, isEmpty);
+    });
+  });
+}

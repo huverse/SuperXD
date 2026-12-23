@@ -22,6 +22,7 @@ final class AnimeTrackerTokenRecord {
     this.clientId,
     this.linkedFromShared = false,
     this.needsReauth = false,
+    this.autoPush = false,
   });
 
   final String accessToken;
@@ -33,6 +34,21 @@ final class AnimeTrackerTokenRecord {
   final String? clientId;
   final bool linkedFromShared;
   final bool needsReauth;
+  // 跟随本次授权保存。解除绑定、重新登录或切换账号均需重新开启。
+  final bool autoPush;
+
+  AnimeTrackerTokenRecord withAutoPush(bool enabled) => AnimeTrackerTokenRecord(
+    accessToken: accessToken,
+    username: username,
+    nickname: nickname,
+    authMode: authMode,
+    refreshToken: refreshToken,
+    expiresAt: expiresAt,
+    clientId: clientId,
+    linkedFromShared: linkedFromShared,
+    needsReauth: needsReauth,
+    autoPush: enabled,
+  );
 
   void _validate() {
     if (!_visible(accessToken) ||
@@ -55,6 +71,7 @@ final class AnimeTrackerTokenRecord {
     'clientId': ?clientId,
     'linkedFromShared': linkedFromShared,
     'needsReauth': needsReauth,
+    if (autoPush) 'autoPush': true,
   };
 
   factory AnimeTrackerTokenRecord._decode(Map<String, Object?> data) => AnimeTrackerTokenRecord(
@@ -67,6 +84,7 @@ final class AnimeTrackerTokenRecord {
     clientId: data['clientId'] as String?,
     linkedFromShared: data['linkedFromShared'] as bool,
     needsReauth: data['needsReauth'] as bool,
+    autoPush: data['autoPush'] as bool? ?? false,
   );
 }
 

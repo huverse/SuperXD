@@ -1,5 +1,15 @@
 import 'dart:async';
 
+import 'package:image_picker/image_picker.dart' show ImageSource;
+
+// 取一张图（相册或相机）：取图与缓存副本清理在 page 层，百宝箱不依赖它，由组合根注入。
+// 返回压缩后的副本路径与 discard（删掉这次取图留在缓存里的副本），用完必须调用 discard；取消返回空。
+typedef ToolboxImagePick = Future<({String path, Future<void> Function() discard})?> Function({
+  required ImageSource source,
+  required double maxSide,
+  required int quality,
+});
+
 class ToolboxException implements Exception {
   const ToolboxException(this.message);
   final String message;

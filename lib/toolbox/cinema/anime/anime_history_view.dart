@@ -5,18 +5,40 @@ import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/cinema_poster.dart';
 
-class AnimeHistoryView extends StatelessWidget {
+class AnimeHistoryView extends StatefulWidget {
   const AnimeHistoryView({super.key, required this.service});
 
   final AnimeService service;
+
+  @override
+  State<AnimeHistoryView> createState() => _AnimeHistoryViewState();
+}
+
+class _AnimeHistoryViewState extends State<AnimeHistoryView> {
+  AnimeService get service => widget.service;
+  (String, String)? _opening;
+  bool get _busy => service.busy || _opening != null;
+
+  Future<void> _resume(AnimeWatchProgress row) async {
+    if (_busy) return;
+    FocusScope.of(context).unfocus();
+    setState(() => _opening = (row.subjectId, row.episodeId));
+    try {
+      await service.resume(context, row);
+    } finally {
+      if (mounted) setState(() => _opening = null);
+    }
+  }
 
   Future<void> _clear(BuildContext context, BuildContext anchor) async {
     final clear = await showCampusMenu<bool>(
@@ -25,7 +47,7 @@ class AnimeHistoryView extends StatelessWidget {
         CampusMenuItem(value: true, label: '清空历史', icon: CampusIcons.delete, destructive: true),
       ],
     );
-    if (clear != true || !context.mounted || service.busy) return;
+    if (clear != true || !context.mounted || _busy) return;
     final confirmed = await showCampusConfirm(
       context,
       title: '清空全部观看历史？',
@@ -33,7 +55,7 @@ class AnimeHistoryView extends StatelessWidget {
       action: '清空',
       destructive: true,
     );
-    if (!confirmed || !context.mounted || service.busy) return;
+    if (!confirmed || !context.mounted || _busy) return;
     final ok = await service.clearHistory();
     if (context.mounted) showCampusToast(context, ok ? '已清空观看历史' : '清空失败，请重试');
   }
@@ -46,7 +68,7 @@ class AnimeHistoryView extends StatelessWidget {
       action: '删除',
       destructive: true,
     );
-    if (!confirmed || !context.mounted || service.busy) return;
+    if (!confirmed || !context.mounted || _busy) return;
     final ok = await service.deleteHistory(row);
     if (!ok && context.mounted) showCampusToast(context, '删除失败，请重试');
   }
@@ -56,6 +78,7 @@ class AnimeHistoryView extends StatelessWidget {
   static String _episode(AnimeWatchProgress row) {
     if (row.episodeTitle.isNotEmpty) return row.episodeTitle;
     final number = row.episodeNumber;
+    if (number <= 0) return '未命名分集';
     return '第 ${number == number.truncate() ? number.toInt() : number} 集';
   }
 
@@ -78,6 +101,7 @@ class AnimeHistoryView extends StatelessWidget {
       itemBuilder: (_, index) {
         final row = rows[index];
         final first = index == 0 || day(index - 1) != day(index);
+        final play = CampusIcon(row.completed ? CampusIcons.restore : CampusIcons.resume);
         return Column(
           key: ValueKey((row.subjectId, row.episodeId)),
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -91,11 +115,18 @@ class AnimeHistoryView extends StatelessWidget {
                 ),
               ),
             CampusSurface(
-              padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.medium, CampusGap.small, CampusGap.medium),
+              onTap: _busy ? null : () => openCollectionSubject(context, service, row.subject),
+              padding: const EdgeInsets.all(CampusGap.small),
               margin: const EdgeInsets.only(bottom: CampusGap.small),
               child: Row(
                 spacing: CampusGap.small,
                 children: [
+                  AnimeCollectionCover(
+                    subject: row.subject,
+                    allowImages: service.ports.browse?.autoBrowseAllowed == true,
+                    width: 64,
+                    progress: row.completed ? 1 : row.durationMs > 0 ? row.positionMs / row.durationMs : null,
+                  ),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -107,10 +138,22 @@ class AnimeHistoryView extends StatelessWidget {
                       ],
                     ),
                   ),
-                  IconButton(
-                    tooltip: '删除历史',
-                    icon: const CampusIcon(CampusIcons.delete),
-                    onPressed: service.busy ? null : () => _delete(context, row),
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton.filledTonal(
+                        tooltip: row.completed ? '重新播放' : '继续播放',
+                        onPressed: _busy ? null : () => _resume(row),
+                        icon: _opening == (row.subjectId, row.episodeId)
+                            ? CampusProgressRing(size: 28, child: play)
+                            : play,
+                      ),
+                      IconButton(
+                        tooltip: '删除历史',
+                        icon: const CampusIcon(CampusIcons.delete),
+                        onPressed: _busy ? null : () => _delete(context, row),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -131,7 +174,7 @@ class AnimeHistoryView extends StatelessWidget {
       Builder(
         builder: (anchor) => IconButton(
           tooltip: '历史管理',
-          onPressed: service.busy || service.history.isEmpty ? null : () => _clear(context, anchor),
+          onPressed: _busy || service.history.isEmpty ? null : () => _clear(context, anchor),
           icon: const CampusIcon(CampusIcons.manage),
         ),
       ),

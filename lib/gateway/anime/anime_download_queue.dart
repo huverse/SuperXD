@@ -1,18 +1,27 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 
+import 'package:superxd/domain/anime_danmaku_models.dart';
+import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/gateway/anime/anime_dandan_client.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_media_playlist.dart';
 import 'package:superxd/local/anime_offline_store.dart';
 
 enum AnimeDownloadKind { hls, mp4 }
+
+typedef AnimeDownloadMetadata = ({
+  AnimeSubject? subject,
+  AnimeEpisode? episode,
+});
 
 enum AnimeDownloadStatus {
   queued,
@@ -42,6 +51,13 @@ final class AnimeDownloadRequest {
     Set<String>? allowedHosts,
     Map<String, String> headers = const {},
     this.bandwidth,
+    this.metadata,
+    this.sourceName = '',
+    this.roadName = '',
+    this.allowTarget,
+    this.authorized,
+    this.danDanEpisodeId,
+    this.chConvert = 0,
     this.danmaku,
     this.subtitle,
     this.subtitleFormat = 'srt',
@@ -50,6 +66,14 @@ final class AnimeDownloadRequest {
          (allowedHosts ?? {url.host}).map((host) => host.toLowerCase()),
        ) {
     if ((bandwidth != null && bandwidth! <= 0) ||
+        danDanEpisodeId != null && (danDanEpisodeId! <= 0 || danmaku != null) ||
+        chConvert < 0 ||
+        chConvert > 2 ||
+        metadata?.subject != null &&
+            metadata!.subject!.subjectId != id.subjectId ||
+        metadata?.episode != null &&
+            (metadata!.episode!.subjectId != id.subjectId ||
+                metadata!.episode!.episodeId != id.episodeId) ||
         this.allowedHosts.length > 128 ||
         this.allowedHosts.any((host) => host.length > 253) ||
         !const {'srt', 'ass', 'vtt'}.contains(subtitleFormat)) {
@@ -63,6 +87,12 @@ final class AnimeDownloadRequest {
   final Set<String> allowedHosts;
   final Map<String, String> headers;
   final int? bandwidth;
+  final AnimeDownloadMetadata? metadata;
+  final String sourceName, roadName;
+  final bool Function(Uri)? allowTarget;
+  final bool Function()? authorized;
+  final int? danDanEpisodeId;
+  final int chConvert;
   final Uri? danmaku;
   final Uri? subtitle;
   final String subtitleFormat;
@@ -86,7 +116,9 @@ final class AnimeDownloadRequest {
   }
 
   void _check(Uri target) {
-    if (!animePublicHttps(target) || !allowedHosts.contains(target.host)) {
+    if (!animePublicHttps(target) ||
+        !allowedHosts.contains(target.host) ||
+        allowTarget?.call(target) == false) {
       throw AnimeDownloadError.restricted;
     }
   }
@@ -96,26 +128,49 @@ final class AnimeDownloadRequest {
 final class AnimeDownloadTask {
   const AnimeDownloadTask._(
     this.id,
+    this.taskKey,
     this.status,
     this.error,
     this.receivedBytes,
+    this.metadata,
+    this.needsSource,
+    this.sourceName,
+    this.roadName,
   );
   final AnimeOfflineId id;
-  String get taskKey => id.taskKey;
+  final String taskKey;
   final AnimeDownloadStatus status;
   final AnimeDownloadError? error;
   final int receivedBytes;
+  final AnimeDownloadMetadata? metadata;
+  final bool needsSource;
+  final String sourceName, roadName;
 }
 
 final class _Job {
   _Job(this.id, this.status, [this.request]);
   final AnimeOfflineId id;
+  // 大队列的进度每次刷新都要读取所有任务，稳定键只在首次使用时求一次摘要。
+  late final String taskKey = id.taskKey;
   AnimeDownloadStatus status;
   AnimeDownloadRequest? request;
+  AnimeDownloadMetadata? metadata;
+  String sourceName = '', roadName = '';
   AnimeDownloadError? error;
   int received = 0;
-  AnimeDownloadTask get snapshot =>
-      AnimeDownloadTask._(id, status, error, received);
+  AnimeDownloadTask get snapshot => AnimeDownloadTask._(
+    id,
+    taskKey,
+    status,
+    error,
+    received,
+    metadata,
+    (status == AnimeDownloadStatus.paused ||
+            status == AnimeDownloadStatus.failed) &&
+        (request == null || request!.authorized?.call() == false),
+    sourceName,
+    roadName,
+  );
 }
 
 /// [人工决策-2026-12-23 19:05:06] 动漫独立队列。每个工作区持有一份，重启不自动联网。
@@ -124,15 +179,18 @@ final class AnimeDownloadQueue {
   AnimeDownloadQueue({
     required this._store,
     required this.onBeforeRequest,
+    this.onBeforeDanmakuRequest,
+    this.danDan,
+    this.loadMetadata,
     http.Client? client,
     int episodeConcurrency = 2,
     int segmentConcurrency = 3,
-  }) : episodeConcurrency = RangeError.checkValueInInterval(
+  }) : _episodeConcurrency = RangeError.checkValueInInterval(
          episodeConcurrency,
          1,
          5,
        ),
-       segmentConcurrency = RangeError.checkValueInInterval(
+       _segmentConcurrency = RangeError.checkValueInInterval(
          segmentConcurrency,
          1,
          8,
@@ -144,8 +202,27 @@ final class AnimeDownloadQueue {
   static const maxTasks = 512;
   final AnimeOfflineStore _store;
   final AnimeBeforeRequest onBeforeRequest;
-  final int episodeConcurrency;
-  final int segmentConcurrency;
+  final AnimeBeforeRequest? onBeforeDanmakuRequest;
+  final AnimeDanDanClient? danDan;
+  final Future<Map<(String, String), AnimeDownloadMetadata>> Function(
+    Set<(String, String)>,
+  )?
+  loadMetadata;
+  int _episodeConcurrency;
+  int _segmentConcurrency;
+  int get episodeConcurrency => _episodeConcurrency;
+  int get segmentConcurrency => _segmentConcurrency;
+
+  // 不打断在途下载。提高上限时立即调度排队中的任务，降档时等现有任务自然结束。
+  void updateConcurrency(int episodes, int segments) {
+    RangeError.checkValueInInterval(episodes, 1, 5);
+    RangeError.checkValueInInterval(segments, 1, 8);
+    final previous = _episodeConcurrency;
+    _episodeConcurrency = episodes;
+    _segmentConcurrency = segments;
+    if (episodes > previous) _pump();
+  }
+
   final CampusHttp _http;
   final _jobs = <String, _Job>{};
   final _active = <String, _Transfer>{};
@@ -169,6 +246,40 @@ final class AnimeDownloadQueue {
     for (final id in await _store.initialize()) {
       _jobs[id.taskKey] = _Job(id, AnimeDownloadStatus.paused);
     }
+    await _restoreCompleted(notify: false);
+  }
+
+  // 旧版满队列只移除了成品的内存记录。删除腾出位置后，补入磁盘上尚未展示的旧成品。
+  Future<void> _restoreCompleted({required bool notify}) async {
+    final published = await _store.publishedIds(
+      limit: maxTasks - _jobs.length,
+      exclude: _jobs.keys.toSet(),
+    );
+    for (final id in published) {
+      _jobs[id.taskKey] = _Job(id, AnimeDownloadStatus.completed);
+    }
+    final jobs = notify
+        ? [for (final id in published) _jobs[id.taskKey]!]
+        : _jobs.values;
+    if (jobs.isEmpty) return;
+    try {
+      final rows = await loadMetadata?.call({
+        for (final job in jobs) (job.id.subjectId, job.id.episodeId),
+      });
+      for (final job in jobs) {
+        job.metadata = rows?[(job.id.subjectId, job.id.episodeId)];
+      }
+    } catch (error, stack) {
+      // 标签读取失败仍允许用户按任务标识播放与删除离线文件。
+      campusLog(
+        '[AnimeDownload] action=metadata errorType=${error.runtimeType}\n$stack',
+      );
+    }
+    if (notify) {
+      for (final job in jobs) {
+        _changes.add(job.snapshot);
+      }
+    }
   }
 
   Future<void> _command(Future<void> Function() action) {
@@ -187,14 +298,11 @@ final class AnimeDownloadQueue {
     final old = _jobs[key];
     if (old != null && old.status != AnimeDownloadStatus.completed) return;
     if (_jobs.length >= maxTasks && old == null) {
-      final done = _jobs.values
-          .where((job) => job.status == AnimeDownloadStatus.completed)
-          .firstOrNull;
-      if (done == null) throw StateError('动漫下载队列已满');
-      _jobs.remove(done.id.taskKey);
+      throw StateError('动漫下载队列已满');
     }
     if (await _store.readable(key) != null) {
-      final job = _Job(request.id, AnimeDownloadStatus.completed);
+      final job = _Job(request.id, AnimeDownloadStatus.completed)
+        ..metadata = request.metadata ?? old?.metadata;
       _jobs[key] = job;
       _changes.add(job.snapshot);
       return;
@@ -204,7 +312,12 @@ final class AnimeDownloadQueue {
   });
 
   Future<void> _queue(_Job job) async {
-    final key = job.id.taskKey;
+    job.metadata = job.request?.metadata ?? job.metadata;
+    if (job.request case final request?) {
+      job.sourceName = request.sourceName;
+      job.roadName = request.roadName;
+    }
+    final key = job.taskKey;
     try {
       await _store.stage(job.id);
       job.status = AnimeDownloadStatus.queued;
@@ -238,8 +351,8 @@ final class AnimeDownloadQueue {
     try {
       await transfer.download();
       transfer.check();
-      // 进入整集提交后以落盘结果为准，取消不删除已发布副本。
-      await _store.commit(key);
+      // 校验清单与文件可能耗时，提交成品目录前再核对一次授权。
+      await _store.commit(key, beforePublish: transfer.check);
       job.request = null;
       job.status = AnimeDownloadStatus.completed;
     } catch (error, stack) {
@@ -278,6 +391,12 @@ final class AnimeDownloadQueue {
 
   Future<void> pause(String key) => _command(() => _pause(key));
 
+  Future<void> pauseAll() => _command(_pauseAll);
+
+  Future<void> _pauseAll() async {
+    await Future.wait([..._pending, ..._active.keys].map(_pause));
+  }
+
   Future<void> _pause(String key) async {
     final job = _jobs[key];
     if (job == null) return;
@@ -297,34 +416,36 @@ final class AnimeDownloadQueue {
     final job = _jobs[key];
     if (job == null || job.status == AnimeDownloadStatus.completed) return;
     await _store.discard(key);
-    _removeJob(key);
+    await _removeJobs([key]);
   });
 
   /// 删除入口先让在途下载收尾，再连同暂停记录一起清理，允许用户立即重新入队。
   Future<void> deleteEpisode(String key) => _command(() async {
     await _pause(key);
     await _store.deleteEpisode(key);
-    _removeJob(key);
+    await _removeJobs([key]);
   });
 
   Future<void> deleteSubject(String subjectId) => _command(() async {
     final keys = [
       for (final job in _jobs.values)
-        if (job.id.subjectId == subjectId) job.id.taskKey,
+        if (job.id.subjectId == subjectId) job.taskKey,
     ];
     await Future.wait(keys.map(_pause));
     await _store.deleteSubject(subjectId);
-    for (final key in keys) {
-      _removeJob(key);
-    }
+    await _removeJobs(keys);
   });
 
-  void _removeJob(String key) {
-    final job = _jobs.remove(key);
-    if (job == null) return;
-    job.status = AnimeDownloadStatus.cancelled;
-    job.error = null;
-    _changes.add(job.snapshot);
+  Future<void> _removeJobs(List<String> keys) async {
+    final full = _jobs.length >= maxTasks;
+    for (final key in keys) {
+      final job = _jobs.remove(key);
+      if (job == null) continue;
+      job.status = AnimeDownloadStatus.cancelled;
+      job.error = null;
+      _changes.add(job.snapshot);
+    }
+    if (full && _jobs.length < maxTasks) await _restoreCompleted(notify: true);
   }
 
   Future<void> resume(String key, {AnimeDownloadRequest? request}) =>
@@ -364,7 +485,7 @@ final class AnimeDownloadQueue {
     try {
       await _commands;
       await _startup;
-      await Future.wait([..._pending, ..._active.keys].map(_pause));
+      await _pauseAll();
     } finally {
       _http.close();
       for (final job in _jobs.values) {
@@ -385,9 +506,7 @@ String _digest(String value) => sha256.convert(utf8.encode(value)).toString();
 
 /// 每个 HTTP 调用有独立的取消信号。结束后立即移除，避免长清单累计数千个监听。
 final class _Transfer {
-  _Transfer(this.queue, this.job)
-    : request = job.request!,
-      key = job.id.taskKey;
+  _Transfer(this.queue, this.job) : request = job.request!, key = job.taskKey;
   final AnimeDownloadQueue queue;
   final _Job job;
   final AnimeDownloadRequest request;
@@ -415,6 +534,9 @@ final class _Transfer {
 
   void check() {
     if (_stopped) throw AnimeDownloadError.network;
+    if (request.authorized?.call() == false) {
+      throw AnimeDownloadError.restricted;
+    }
   }
 
   Future<Uri> _get(
@@ -424,6 +546,7 @@ final class _Transfer {
     FutureOr<void> Function(CampusHttpStreamHead, Uri)? onHeaders,
     Map<String, String> Function(Uri)? headers,
     bool streaming = false,
+    bool danmaku = false,
   }) async {
     final visited = <Uri>{};
     var forwardHeaders = url.origin == request.url.origin;
@@ -439,7 +562,12 @@ final class _Transfer {
           call.future,
           _idleTimeout,
         );
+        final guard = queue.onBeforeDanmakuRequest;
+        if (danmaku && guard != null) {
+          await checkAnimeAccess(guard, call.future, _idleTimeout);
+        }
         check();
+        request._check(url);
         final result = await queue._http.sendStream(
           'GET',
           url,
@@ -514,9 +642,18 @@ final class _Transfer {
     throw _invalid;
   }
 
-  Future<(Uri, Uint8List)> _bytes(Uri target, int limit) async {
+  Future<(Uri, Uint8List)> _bytes(
+    Uri target,
+    int limit, {
+    bool danmaku = false,
+  }) async {
     final bytes = BytesBuilder(copy: false);
-    final finalUrl = await _get(target, limit: limit, onChunk: bytes.add);
+    final finalUrl = await _get(
+      target,
+      limit: limit,
+      onChunk: bytes.add,
+      danmaku: danmaku,
+    );
     return (finalUrl, bytes.takeBytes());
   }
 
@@ -540,6 +677,10 @@ final class _Transfer {
           request.danmaku?.toString(),
           request.subtitle?.toString(),
           request.subtitleFormat,
+          if (request.danDanEpisodeId != null) ...[
+            request.danDanEpisodeId,
+            request.chConvert,
+          ],
         ]),
       ),
     );
@@ -556,6 +697,9 @@ final class _Transfer {
     if (request.danmaku case final url?) {
       await _sidecar(url, 'danmaku.json', json: true);
     }
+    if (request.danDanEpisodeId case final episodeId?) {
+      await _mappedDanmaku(episodeId);
+    }
     if (request.subtitle case final url?) {
       await _sidecar(url, 'subtitle.${request.subtitleFormat}', json: false);
     }
@@ -564,7 +708,11 @@ final class _Transfer {
   Future<void> _sidecar(Uri url, String name, {required bool json}) async {
     check();
     if (await store.hasFile(key, name)) return;
-    final (_, data) = await _bytes(url, json ? 8 << 20 : 2 << 20);
+    final (_, data) = await _bytes(
+      url,
+      json ? 8 << 20 : 2 << 20,
+      danmaku: json,
+    );
     final text = utf8.decode(data).trim();
     if (text.isEmpty || text.toLowerCase().startsWith('<html')) throw _invalid;
     if (json) {
@@ -574,6 +722,37 @@ final class _Transfer {
       }
     }
     await store.write(key, name, data);
+  }
+
+  /// 已映射的弹幕复用带签名的客户端。暂停只撤回本次消费，不取消播放器共用的请求。
+  Future<void> _mappedDanmaku(int episodeId) async {
+    check();
+    if (await store.hasFile(key, 'danmaku.json')) return;
+    final client = queue.danDan;
+    if (client == null) throw AnimeDownloadError.restricted;
+    final call = Completer<void>();
+    _pending.add(call);
+    try {
+      check();
+      await checkAnimeAccess(queue.onBeforeRequest, call.future, _idleTimeout);
+      if (queue.onBeforeDanmakuRequest case final guard?) {
+        await checkAnimeAccess(guard, call.future, _idleTimeout);
+      }
+      check();
+      final items = await Future.any([
+        client.fetchComments(episodeId, chConvert: request.chConvert),
+        call.future.then<List<AnimeDanmakuItem>>(
+          (_) => throw AnimeDownloadError.network,
+        ),
+      ]);
+      check();
+      final data = await Isolate.run(() => utf8.encode(jsonEncode(items)));
+      check();
+      if (data.length > AnimeDanmakuParser.maxBytes) throw _invalid;
+      await store.write(key, 'danmaku.json', data);
+    } finally {
+      _pending.remove(call);
+    }
   }
 
   /// 续传的验证器绑定最终地址。重定向到别处时不外发原服务器的 ETag。

@@ -1,0 +1,57 @@
+import 'package:superxd/domain/anime_workspace_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_downloads_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_image_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_rule_test_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_settings_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav_port.dart';
+
+/// 组合根可按句柄注入各引擎适配器，不要求网关反向依赖界面。
+/// 适配器借用工作区资源，清除后仍从同一工作区取新一代引擎。
+typedef AnimeUiBinding = AnimeUiPorts Function(AnimeGatewayPort workspace);
+
+final class AnimeUiPorts {
+  const AnimeUiPorts({
+    this.browse,
+    this.detail,
+    this.images,
+    this.sources,
+    this.extensions,
+    this.ruleTest,
+    this.downloads,
+    this.tracking,
+    this.webDav,
+    this.defaults,
+  });
+
+  final AnimeBrowsePort? browse;
+  final AnimeDetailPort? detail;
+  final AnimeImagePort? images;
+  final AnimeSourcePort? sources;
+  final AnimeExtensionsPort? extensions;
+  final AnimeRuleTestPort? ruleTest;
+  final AnimeDownloadsPort? downloads;
+  final AnimeTrackingPort? tracking;
+  final AnimeWebDavPort? webDav;
+  final AnimeDefaultsPort? defaults;
+
+  factory AnimeUiPorts.fromWorkspace(AnimeWorkspacePort workspace) {
+    T? read<T>() => workspace is T ? workspace as T : null;
+    return AnimeUiPorts(
+      browse: read<AnimeBrowsePort>(),
+      detail: read<AnimeDetailPort>(),
+      images: read<AnimeImagePort>(),
+      sources: read<AnimeSourcePort>(),
+      extensions: read<AnimeExtensionsPort>(),
+      ruleTest: read<AnimeRuleTestPort>(),
+      downloads: read<AnimeDownloadsPort>(),
+      tracking: read<AnimeTrackingPort>(),
+      webDav: read<AnimeWebDavPort>(),
+      defaults: read<AnimeDefaultsPort>(),
+    );
+  }
+}

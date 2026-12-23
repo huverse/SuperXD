@@ -82,6 +82,45 @@ void main() {
     info.dispose();
   });
 
+  testWidgets('公网图片传输独立复用，排队期间撤权不发首跳，首跳后撤权不跟随', (tester) async {
+    final public = ToolboxRemoteImage.transportFor('Anime', publicOnly: true);
+    expect(ToolboxRemoteImage.transportFor('Anime', publicOnly: true), same(public));
+    expect(ToolboxRemoteImage.transportFor('Anime'), isNot(same(public)));
+    await tester.runAsync(() async {
+      final gate = Completer<void>();
+      final full = Completer<void>();
+      final requests = <String>[];
+      var allowed = true;
+      Future<http.Response> handler(http.Request request) async {
+        requests.add(request.url.path);
+        if (request.url.path == '/redirect') {
+          allowed = false;
+          return http.Response('', 302, headers: {'location': '/blocked'}, isRedirect: true);
+        }
+        if (requests.length == ToolboxRemoteImage.concurrency) full.complete();
+        await gate.future;
+        return http.Response('', 503);
+      }
+      Future<Object> start(String name) => load(ToolboxRemoteImage(
+        'https://poster.example.test/$name', module: 'Anime', side: 44,
+        publicOnly: true, canRequest: () => allowed, client: () => MockClient(handler),
+      ));
+      final running = [for (var i = 0; i < ToolboxRemoteImage.concurrency; i++) start('$i')];
+      await full.future.timeout(const Duration(seconds: 3));
+      final waiting = start('waiting');
+      await Future<void>.delayed(Duration.zero);
+      allowed = false;
+      gate.complete();
+      await Future.wait(running);
+      expect(await waiting, isA<FormatException>());
+      expect(requests, isNot(contains('/waiting')));
+      allowed = true;
+      requests.clear();
+      expect(await start('redirect'), isA<FormatException>());
+      expect(requests, ['/redirect']);
+    });
+  });
+
   testWidgets('只认公网 https：明文、内网与跳到内网的都不取', (tester) async {
     var calls = 0;
     final client = MockClient((request) async {

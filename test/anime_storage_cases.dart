@@ -6,6 +6,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_plugin_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
@@ -126,18 +127,75 @@ void animeStorageTests() {
       expect(allowed(NetworkService.cinema), isFalse);
     });
 
-    test('首版独立建表，追番写入失败同时回滚条目', () async {
+    test('首版动漫库迁移保留历史、设备偏好并补齐同步基线', () async {
+      final old = await open();
+      await old.saveProgress(_progress('ep1', 11));
+      await old.saveSettings(const AnimeSettings(incognito: true));
+      await old.close();
+      final db = await databaseFactory.openDatabase(dbPath);
+      try {
+        await db.execute('DROP TABLE anime_sync_state');
+        await db.execute('DROP TABLE anime_sync_pending');
+        await db.setVersion(1);
+      } finally {
+        await db.close();
+      }
+      final current = await open();
+      final state = await current.readSyncState();
+      expect(state.snapshot.progress.single.positionMs, 11000);
+      expect(state.checkpoint, isNull);
+      expect((await current.loadSettings()).incognito, isTrue);
+      await current.commitSyncState(state, state.snapshot, {'version': 1});
+      expect((await current.readSyncState()).checkpoint, {'version': 1});
+      await expectLater(current.commitSyncState(state, state.snapshot, null), throwsStateError);
+    });
+
+    test('跨批次恢复只写快照字段，保留本机线路并拒绝另一入口修改前的旧确认', () async {
+      final workspace = await open();
+      final other = await open();
+      final before = await workspace.readSyncState();
+      expect(before.snapshot.preferences, isEmpty);
+      await other.saveProgress(AnimeWatchProgress(
+        subjectId: 'bgm:42', episodeId: 'ep:main:257', sourceId: 'existing',
+        roadKey: 'road:2', episodeNumber: 257, updatedAt: _date,
+      ));
+      await expectLater(workspace.commitSyncState(before, before.snapshot, null), throwsStateError);
+      final backup = AnimeSyncSnapshot(
+        progress: [
+          for (var i = 1; i <= 257; i++)
+            AnimeSyncProgress(
+              subjectId: 'bgm:42', episodeId: 'ep:main:$i', bangumiEpisodeId: 1000 + i,
+              updatedAt: _date, positionMs: 7000, durationMs: 10000,
+            ),
+        ],
+        collections: [
+          AnimeSyncCollection(subjectId: 43, updatedAt: _date, status: AnimeSyncStatus.wish, isPrivate: true),
+        ],
+        pendingRules: [
+          AnimePendingRule(ruleId: 'demo', kind: 'sxdAnime', name: '合成扩展', updatedAt: _date),
+        ],
+      );
+      await workspace.commitSyncState(await workspace.readSyncState(), backup, null);
+      expect((await workspace.loadSubject('bgm:42'))?.bangumiId, 42);
+      final previous = await workspace.loadProgress('bgm:42', 'ep:main:257');
+      expect((previous?.sourceId, previous?.roadKey), ('existing', 'road:2'));
+      expect((await workspace.loadProgress('bgm:42', 'ep:main:200'))?.episodeNumber, 200);
+      expect(await workspace.listInstalledRules(), isEmpty);
+      expect((await workspace.readSyncState()).snapshot.toJson(), backup.toJson());
+    });
+
+    test('动漫库独立建表，追番写入失败同时回滚条目', () async {
       await File(dbPath).parent.create(recursive: true);
       final db = AnimeDatabase(dbPath);
       await db.open();
       try {
-        expect(await db.raw.getVersion(), 1);
+        expect(await db.raw.getVersion(), 2);
         final tables = await db.raw.rawQuery("SELECT name FROM sqlite_master WHERE type='table'");
         expect(tables.map((row) => row['name']), containsAll([
           'anime_subject', 'anime_season', 'anime_episode', 'anime_follow',
           'anime_progress', 'anime_segment', 'anime_source_binding', 'anime_route_stat',
           'anime_danmaku_map', 'anime_shield_rule', 'anime_search_history',
-          'anime_plugin_repo', 'anime_rule', 'anime_setting',
+          'anime_plugin_repo', 'anime_rule', 'anime_setting', 'anime_sync_state', 'anime_sync_pending',
         ]));
         await db.raw.execute('''CREATE TRIGGER fail_follow BEFORE INSERT ON anime_follow
             BEGIN SELECT RAISE(ABORT, 'fixture'); END''');

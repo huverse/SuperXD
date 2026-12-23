@@ -132,6 +132,8 @@ void animeDownloadTests() {
       int segments = 3,
       int? quota,
       FutureOr<bool> Function()? before,
+      FutureOr<bool> Function()? beforeDanmaku,
+      AnimeDanDanClient? danDan,
     }) async {
       store = quota == null
           ? AnimeOfflineStore(root)
@@ -139,6 +141,8 @@ void animeDownloadTests() {
       queue = AnimeDownloadQueue(
         store: store,
         onBeforeRequest: before ?? () => true,
+        onBeforeDanmakuRequest: beforeDanmaku,
+        danDan: danDan,
         client: _DownloadClient(server.port, sent),
         episodeConcurrency: episodes,
         segmentConcurrency: segments,
@@ -362,6 +366,7 @@ void animeDownloadTests() {
       expect(sent, isEmpty);
       expect(queue.tasks.single.status, AnimeDownloadStatus.paused);
       expect(queue.tasks.single.taskKey, req.id.taskKey);
+      expect(queue.tasks.single.needsSource, isTrue);
       await queue.resume(req.id.taskKey, request: req);
       await published(req);
       expect(sent, hasLength(1));
@@ -377,9 +382,62 @@ void animeDownloadTests() {
       await queue.close();
       await open();
       expect(store.usedBytes, charged);
+      expect(queue.tasks.single.taskKey, req.id.taskKey);
+      expect(queue.tasks.single.status, AnimeDownloadStatus.completed);
       await download(req);
       expect(sent, hasLength(1));
       expect(queue.tasks, hasLength(1));
+    });
+
+    test('重启只恢复可核实的成品身份，播放时才校验视频摘要', () async {
+      await open();
+      final req = movie();
+      final folder = await download(req);
+      final other = await download(movie(id: identity(episode: 'e2')));
+      await queue.close();
+      final video = File('${folder.path}/video.mp4');
+      video.writeAsStringSync('x' * video.lengthSync());
+      File('${other.path}/meta.json').writeAsStringSync('{}');
+      await open(before: () => false);
+      expect(queue.tasks.single.taskKey, req.id.taskKey);
+      expect(queue.tasks.single.status, AnimeDownloadStatus.completed);
+      expect(await store.readable(req.id.taskKey), isNull);
+      expect(other.existsSync(), isTrue);
+      expect(sent, hasLength(2));
+    });
+
+    test('旧成品超出容量时不被新任务挤掉，删除后补齐并通知', () async {
+      await open();
+      final folder = await download(movie());
+      await queue.close();
+      final metadata =
+          jsonDecode(read(folder, 'meta.json')) as Map<String, dynamic>;
+      final video = File('${folder.path}/video.mp4');
+      for (var i = 0; i < AnimeDownloadQueue.maxTasks; i++) {
+        final id = identity(episode: 'legacy_$i');
+        final dir = Directory('${folder.parent.path}/${id.taskKey}')
+          ..createSync();
+        metadata['id'] = [id.subjectId, id.episodeId, id.sourceId, id.roadKey];
+        File('${dir.path}/meta.json').writeAsStringSync(jsonEncode(metadata));
+        video.copySync('${dir.path}/video.mp4');
+      }
+      await open();
+      final loaded = queue.tasks.map((t) => t.taskKey).toSet();
+      expect(loaded, hasLength(AnimeDownloadQueue.maxTasks));
+      await expectLater(
+        queue.enqueue(movie(id: identity(episode: 'new'))),
+        throwsStateError,
+      );
+      expect(queue.tasks.map((t) => t.taskKey).toSet(), loaded);
+      final next = queue.changes.firstWhere(
+        (t) => t.status == AnimeDownloadStatus.completed,
+      );
+      await queue.deleteEpisode(loaded.first);
+      final restored = await next.timeout(_downloadDeadline);
+      expect(loaded, isNot(contains(restored.taskKey)));
+      expect(queue.tasks, hasLength(AnimeDownloadQueue.maxTasks));
+      expect(await store.readable(restored.taskKey), isNotNull);
+      expect(sent, hasLength(1));
     });
 
     for (final damage in ['缺片', '同大小替换', '符号链接']) {
@@ -1069,6 +1127,132 @@ void animeDownloadTests() {
       gate.complete();
       await download(req);
       expect(sent, hasLength(2));
+    });
+
+    test('签名扩展的路径限制同样约束同主机下载重定向', () async {
+      await open();
+      reply = (r) {
+        r.response.statusCode = 302;
+        r.response.headers.set('location', '/private/video.mp4');
+      };
+      await failed(
+        AnimeDownloadRequest(
+          id: identity(),
+          url: media('public/video.mp4'),
+          kind: AnimeDownloadKind.mp4,
+          allowTarget: (uri) => uri.path.startsWith('/public/'),
+        ),
+        AnimeDownloadError.restricted,
+      );
+      expect(paths(), ['/public/video.mp4']);
+    });
+
+    test('长视频传输中扩展停用，后续块不能继续写入或交付成品', () async {
+      await open();
+      final gate = hold();
+      var enabled = true;
+      reply = (r) async {
+        r.response
+          ..bufferOutput = false
+          ..write(_mp4Start);
+        await r.response.flush();
+        await gate.future;
+        r.response.write(_mp4End);
+      };
+      final request = AnimeDownloadRequest(
+        id: identity(),
+        url: media('video.mp4'),
+        kind: AnimeDownloadKind.mp4,
+        authorized: () => enabled,
+      );
+      await queue.enqueue(request);
+      await _waitDownload(
+        () => queue.tasks.single.receivedBytes == _mp4Start.length,
+      );
+      enabled = false;
+      gate.complete();
+      await idle();
+      final failed = queue.tasks.single;
+      expect(failed.error, AnimeDownloadError.restricted);
+      expect(failed.needsSource, isTrue);
+      expect(failed.receivedBytes, _mp4Start.length);
+      expect(await store.readable(failed.taskKey), isNull);
+    });
+
+    test('撤回下载许可时暂停活跃与排队任务，清空在途请求后不再调度', () async {
+      await open(episodes: 1);
+      final gate = hold();
+      reply = (r) async {
+        await gate.future;
+        r.response.write(_mp4Start + _mp4End);
+      };
+      await queue.enqueue(movie());
+      await queue.enqueue(movie(id: identity(episode: 'e2')));
+      await _waitDownload(() => sent.isNotEmpty);
+      await queue.pauseAll().timeout(_downloadDeadline);
+      gate.complete();
+      await idle();
+      expect(queue.tasks, hasLength(2));
+      expect(
+        queue.tasks.map((task) => task.status),
+        everyElement(AnimeDownloadStatus.paused),
+      );
+      expect(sent, hasLength(1));
+    });
+
+    test('附件重定向前撤回弹幕权限，阻止后续请求和发布', () async {
+      var allowed = true;
+      await open(beforeDanmaku: () => allowed);
+      reply = (r) {
+        if (r.uri.path == '/danmaku') {
+          allowed = false;
+          r.response.statusCode = 302;
+          r.response.headers.set('location', '/comments');
+        } else {
+          r.response.write(_mp4Start + _mp4End);
+        }
+      };
+      await failed(movie(extras: true), AnimeDownloadError.restricted);
+      expect(paths(), ['/video.mp4', '/danmaku']);
+    });
+
+    test('弹弹play 用映射编号签名取回并发布可供播放器解析的本地缓存', () async {
+      final danDan = AnimeDanDanClient(
+        appId: 'demo',
+        appSecret: 'test-only',
+        client: _DownloadClient(server.port, sent),
+      );
+      addTearDown(danDan.close);
+      var allowed = false;
+      await open(danDan: danDan, beforeDanmaku: () => allowed);
+      reply = (r) {
+        if (r.uri.path == '/api/v2/comment/12') {
+          r.response.add(
+            utf8.encode('{"comments":[{"p":"2.5,5,255,[Gamer]","m":"离线"}]}'),
+          );
+        } else {
+          r.response.write(_mp4Start + _mp4End);
+        }
+      };
+      final request = AnimeDownloadRequest(
+        id: identity(),
+        url: media('video.mp4'),
+        kind: AnimeDownloadKind.mp4,
+        danDanEpisodeId: 12,
+        chConvert: 1,
+      );
+      await failed(request, AnimeDownloadError.restricted);
+      expect(paths(), ['/video.mp4']);
+      allowed = true;
+      await queue.retry(request.id.taskKey);
+      final dir = await published(request);
+      expect(paths(), ['/video.mp4', '/api/v2/comment/12']);
+      expect(sent.last.url.queryParameters['chConvert'], '1');
+      expect(sent.last.headers['x-signature'], isNotEmpty);
+      final item = AnimeDanmakuParser.parseCache(read(dir, 'danmaku.json'))
+          .single;
+      expect(item.text, '离线');
+      expect(item.timeSec, 2.5);
     });
   });
 }
