@@ -131,8 +131,9 @@ class AnimeMediaSession {
   private player: media.AVPlayer | null = null;
   private file: fileIo.File | null = null;
   private cancelOpen: ((error: Error) => void) | null = null;
-  private releasing: Promise<void> | null = null;
-  private recovery: Promise<void> | null = null;
+  private releasing: Promise<void> = Promise.resolve();
+  private recovery: Promise<void> = Promise.resolve();
+  private recovering = false;
   private closed = false;
   private failed = false;
   private supported = false;
@@ -403,15 +404,17 @@ class AnimeMediaSession {
       }, 250);
     }
     if (!terminal || attempt.rejected === undefined || attempt.terminalCode === undefined) return;
-    if (attempt.rejected !== attempt.terminalCode || this.recovery) {
+    if (attempt.rejected !== attempt.terminalCode || this.recovering) {
       this.failPlayback();
       return;
     }
+    this.recovering = true;
     this.recovery = this.restorePlayback().catch((error: Error) => {
       warn('recover', error);
       this.failPlayback();
     }).finally(() => {
-      this.recovery = null;
+      this.recovering = false;
+      this.recovery = Promise.resolve();
     });
   }
 
@@ -450,8 +453,8 @@ class AnimeMediaSession {
 
   async command(call: MethodCall): Promise<void> {
     // 退后台的暂停可能在等待错误码或重建期间到达，先撤销旧路的续播意图。
-    if (call.method === 'pause' && (this.recovery || this.player?.state === 'error')) this.playing = false;
-    if (this.recovery) await this.recovery;
+    if (call.method === 'pause' && (this.recovering || this.player?.state === 'error')) this.playing = false;
+    await this.recovery;
     const player = this.player;
     if (!player || this.closed || this.cancelOpen) throw new Error('inactive');
     switch (call.method) {
